@@ -1,6 +1,6 @@
 /*
- * tripi_gemma4.h - Pure-C 4-Complex Heterogeneous Gemma-4 E2B Engine
- * (Zhouyi V3 NPU TNPU0003 + 7x Cortex-A720 + Mali-G720 GPU + Bounded-KV + DSpark).
+ * tripi_gemma4.h - Pure-C 4-Complex Heterogeneous Gemma-4 Engine (E2B / E4B)
+ * (Zhouyi V3 NPU TNPU0003/TNPU0004 + 7x Cortex-A720 + Mali-G720 GPU + Bounded-KV + DFlash/DSpark).
  */
 #ifndef TRIPI_GEMMA4_H
 #define TRIPI_GEMMA4_H
@@ -23,6 +23,20 @@ typedef struct {
     int32_t  H;
     int32_t  PLE;
     int32_t  vocab;
+    int32_t  NH;
+    int32_t  NKV;
+    int32_t  FF;
+    int32_t  ff_double_wide;
+    int32_t  own_lim;
+    int32_t  swa_stride;
+    int32_t  kv_src_swa;
+    int32_t  kv_src_glob;
+    int32_t  vsame_glob;
+    int32_t  w_swa;
+    int32_t  hd_swa;
+    int32_t  hd_glob;
+    int32_t  max_ctx;
+    float    final_logit_softcap;
     int32_t  max_m;
     int32_t  ple_rows;
     int32_t  global_kv_window;
@@ -32,7 +46,7 @@ typedef struct {
     int32_t  tmax_rope;
     int32_t  n_aux_layers;
     int32_t  aux_layers[8];
-    uint64_t kv_payload_bytes;     /* Exact 20,054,016 B = 19.125 MiB FP16 KV rings */
+    uint64_t kv_payload_bytes;     /* Exact FP16 Bounded-KV ring payload bytes (19.125 MiB E2B, 55.5 MiB E4B) */
     uint64_t chain_pack_bytes;
     uint64_t head_pack_bytes;
     uint64_t npu_wbuf_bytes;

@@ -121,7 +121,9 @@ TriPiDense27BRunner *tripi_dense27b_open(
                 sub4_ffn = (gt == 10 || gt == 16 || gt == 17 || gt == 19 ||
                             gt == 22 || gt == 29 || gt == 34 || gt == 42 || gt == 142);
             }
-            r->m1_use_cpu = (r->info.fmt == TRIPI_NPU_DENSE_FMT_TERN) || sub4_ffn;
+            /* Very deep models (>=80 layers, e.g. Quokka-40B) must stay on NPU at M=1 to avoid faulting
+             * NPU-owned GGUF weight pages into RAM on 32 GB boards. */
+            r->m1_use_cpu = (model_nl < 80) && ((r->info.fmt == TRIPI_NPU_DENSE_FMT_TERN) || sub4_ffn);
         }
     }
     int cur_nt = tripi_v2_get_active_threads();
@@ -365,10 +367,19 @@ int tripi_dense27b_forward_chunk(
     tripi_v2_moe_get_loopres_info(&lr);
 
     if (!lr.active) {
-        for (int l = 0; l < nl; l++) {
-            int rc = dense27b_run_layer(r, gi, m_geom, l, l, (l + 1 < nl) ? (l + 1) : -1,
-                                        n, pos0, use_dual_attn, use_dual_wo);
-            if (rc != 0) return rc;
+        const int n_loops   = tripi_v2_moe_num_loops();
+        const int skip_norm = tripi_v2_moe_skip_loop_final_norm();
+        for (int lp = 0; lp < n_loops; lp++) {
+            for (int l = 0; l < nl; l++) {
+                const int next_l = (l + 1 < nl) ? (l + 1) : ((lp + 1 < n_loops) ? 0 : -1);
+                int rc = dense27b_run_layer(r, gi, m_geom, l, lp * nl + l, next_l,
+                                            n, pos0, use_dual_attn, use_dual_wo);
+                if (rc != 0) return rc;
+                tripi_v2_moe_apply_relay_if_needed(l, n);
+            }
+            if (lp + 1 < n_loops && !skip_norm) {
+                tripi_v2_moe_apply_inter_loop_norm(n);
+            }
         }
         tripi_v2_moe_capture_final_aux(n);
     } else {

@@ -29,7 +29,7 @@ TriPi `v1.2.0` is the current minor release of the 100% Pure-C11 and Vulkan SPIR
 - **RULER 128K Verified:** At constant `19.12 MiB` resident FP16 KV on Gemma 4 E2B, lifts 10-task live RULER 128K from `0.0%` KV-only to **`90.0%` strict** retrieval-only (`100.0%` with opt-in stats) and achieves **`84.64%` Track B** (`97.27%` non-aggregation) / **`97.69%` Track C** across `1,300` fresh unseen samples on all 13 official NVIDIA/RULER tasks.
 
 ### 6. Full `v1.0.0` Board Qualification
-- **15-Model / 43-Target Scoreboard (`bench/v1_pure_c_full_scoreboard.json`, `bench/bonsai25_vs_loyal6gb_scoreboard.json`):** `43/43` passed (`0` failures, `0` NPU fallbacks) at `2600 MHz`, including head-to-head PrismML Bonsai 2.5 27B vs Loyal AI Loyal 6GB (`25.45-25.57 pp512`, `9.00x` `llama.cpp`).
+- **15-Model / 43-Target Scoreboard (`bench/scoreboard.json`):** `43/43` passed (`0` failures, `0` NPU fallbacks) at `2600 MHz`, including head-to-head PrismML Bonsai 2.5 27B vs Loyal AI Loyal 6GB (`25.45-25.57 pp512`, `9.00x` `llama.cpp`).
 - **Automated Verification:** Clean `make clean && make -j8 all` (`0` compiler warnings), `make strict-test` (`24/24` PASS, `0` skipped, `0` failed), and `make sanitize` (ASan + UBSan clean).
 
 ---
@@ -57,6 +57,12 @@ TriPi `v1.2.0` is the current minor release of the 100% Pure-C11 and Vulkan SPIR
 - **FP32 Multi-Head Depth-Attention Router & `A_FULL` Virtual State Slots (`csrc/tripi_v2.c`):** Allocates separate Pass-2..R KV cache, ShortConv, and Gated DeltaNet states (`nl_mem = nl + (R-1)*(loop_end-loop_start)`) with full speculative snapshot, rollback, replay, tree-verify path compaction, and `Q8_0` KV reallocation support. Uses 4-token-per-weight-row tiled `a_q`/`b_q` query projections and linear `vld1q_f32_x4` value mixing.
 - **3-Way Zhouyi V3 NPU + Mali-G720 GPU Head + Stock `Qwen3.8-27B-DFlash2` (`csrc/tripi_dense27b.c`):** Loops physical layers `[16..48)` across the existing 64-layer NPU WBUF (`6,016 MiB`, zero extra NPU RAM, collision-free `47 -> 16` ping-pong wrap, bit-compatible with Qwen3.8-27B's prebuilt weight-free `TNPU0002` graph) with exact post-Pass-`R` and post-exit aux hidden-state capture for zero-retraining `DFlash2` speculation (`10.12 tok/s pp512` plain / `10.00` spec, **`3.91* tok/s`** chat `tg128` GeoMean, **`5.05*`** math, `16/16` exact greedy parity).
 - **Hardened Verification & Tooling:** LoopRes telemetry in `tripi-cli --inspect`, `tripi-server /health`, and `tripi-bench` (`sabi-noema-1.5-{cpu,accel}-{plain,spec}`), chunk-safe `tripi_v2_moe_get_last_x` for `n > 64` GPU-head prefills, fail-closed batch/slot/MoE-NPU guards, `17/17` `make sanitize` (ASan+UBSan) PASS, and `34/34` `make strict-test` PASS (`0` skipped, `0` failed).
+
+---
+
+## Shipped Since `v1.2.0` (`BOARD-VERIFIED`)
+
+- **Six-Model Architecture & 5-Complex Expansion (`22` Models / `63` Verified Targets):** Added native runtime, NPU packing/compilation, verification (`35/35` strict-board, `18/18` ASan+UBSan), and unified `tripi-bench` scoreboard coverage (`bench/scoreboard.json`, `63/63` PASS, `0` fallbacks) for **Matilda Quokka 1 (`40B`, `96L` + FP32 Affine Relay, `TNPU0002` + GPU Head)**, **Nanbeige4.3-3B (`22L` x2 Loop + SentencePiece BPE-by-score + `TNPU0002` + DFlash2)**, **LFM3-1.7B (7-tap ShortConv + SWA + scalar gate + partial RoPE)**, **NVIDIA Nemotron-3.5-Bolt-E4B-4GB (Gemma-4 E4B `TNPU0004` + `M=1..12` Valhall `Q4_g128` 3-way GPU Head + Vision + DFlash)**, **FLUNG-8B (TextDiT continuous-latent flow-matching block-diffusion `L=128` + `Q5_1`/`Q4_1` + balanced `flung-q4t` `TNPU0002`)**, and **ZAYA1.5-8B-Diffusion (`40L` `16E top-1` CCA + EDA + skip-expert + `TNPU0001` + GPU Head + opt-in lossless `single_forward`)**.
 
 ---
 

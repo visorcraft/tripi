@@ -69,8 +69,8 @@ endif
 V4_SRCS    := csrc/tripi_runtime.c csrc/tripi_workspace.c csrc/tripi_sequence.c csrc/tripi_v4_model.c
 PUREC_SRCS := csrc/tripi_gguf.c csrc/tripi_hash.c csrc/tripi_pack_cache.c csrc/tripi_planner.c \
               csrc/tripi_tokenizer.c csrc/tripi_pld.c csrc/tripi_json.c csrc/tripi_safetensors.c \
-              csrc/tripi_drafter.c csrc/tripi_dense27b.c csrc/tripi_gemma4.c csrc/tripi_mm.c \
-              csrc/tripi_engine_c.c
+              csrc/tripi_drafter.c csrc/tripi_dense27b.c csrc/tripi_gemma4.c csrc/tripi_flung.c \
+              csrc/tripi_mm.c csrc/tripi_engine_c.c
 
 PUREC_OBJS     := $(patsubst csrc/%.c,$(OBJ)/%.o,$(PUREC_SRCS))
 PUREC_SAN_OBJS := $(patsubst csrc/%.c,$(SAN_OBJ)/%.o,$(PUREC_SRCS))
@@ -284,6 +284,7 @@ sanitize: check-version $(SPVS) $(BUILD_SAN)/tripi-test-san $(BUILD_SAN)/tripi-p
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter iq1m_fast_and_q2k_smmla
 	$(SAN_ENV) TRIPI_TEST_CIX_LIB=./$(BUILD_SAN)/libtripi_cix.so ./$(BUILD_SAN)/tripi-test-san --filter w2_fused_topk_parity
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter loopres_router_and_state
+	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter six_models_architectures
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter f29_abi_visibility_paths
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter gguf_tokenizer_utf8_chat
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter engine_safety_0a

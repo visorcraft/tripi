@@ -86,6 +86,10 @@ static void print_usage(const char *prog) {
         "  --drafter-k <n>            External drafter block draft length (0 = auto)\n"
         "  --drafter-vocab <n>        External drafter hot vocab size (0 = auto)\n"
         "  --solospec <dir>           Optional SoloSpec LoRA adapter directory\n"
+        "  --draft-heads <path>       Optional ZAYA1.5 draft-heads.safetensors path\n"
+        "  --flung-steps <n>          FLUNG-8B denoiser steps (0 = model default 64)\n"
+        "  --flung-stable-stop <n>    FLUNG-8B early-stop streak (0 = off, default: 4)\n"
+        "  --zaya-sf / --no-zaya-sf   Enable/disable ZAYA1.5 single_forward diffusion decode\n"
         "  --mmproj <path>            Optional multimodal mmproj GGUF (vision/video)\n"
         "  --image <path>             Optional still image path (PNG/JPG/BMP/PPM)\n"
         "  --video <path>             Optional video path (H264/HEVC/IVF/MP4 via Linlon VPU)\n"
@@ -303,6 +307,20 @@ int main(int argc, char **argv) {
             cfg.drafter_head_vocab = atoi(argv[++i]);
         } else if (strcmp(a, "--solospec") == 0 && i + 1 < argc) {
             cfg.solospec_dir = argv[++i];
+        } else if (strcmp(a, "--draft-heads") == 0 && i + 1 < argc) {
+            cfg.draft_heads_path = argv[++i];
+            gp.use_zaya_sf = true;
+            gp.zaya_sf_policy = TRIPI_POLICY_ON;
+        } else if (strcmp(a, "--flung-steps") == 0 && i + 1 < argc) {
+            gp.flung_steps = atoi(argv[++i]);
+        } else if (strcmp(a, "--flung-stable-stop") == 0 && i + 1 < argc) {
+            gp.flung_stable_stop = atoi(argv[++i]);
+        } else if (strcmp(a, "--zaya-sf") == 0) {
+            gp.use_zaya_sf = true;
+            gp.zaya_sf_policy = TRIPI_POLICY_ON;
+        } else if (strcmp(a, "--no-zaya-sf") == 0) {
+            gp.use_zaya_sf = false;
+            gp.zaya_sf_policy = TRIPI_POLICY_OFF;
         } else if (strcmp(a, "--mmproj") == 0 && i + 1 < argc) {
             mmproj_path = argv[++i];
         } else if (strcmp(a, "--image") == 0 && i + 1 < argc) {
@@ -354,8 +372,8 @@ int main(int argc, char **argv) {
             cfg.gpu_head_policy = TRIPI_POLICY_OFF;
             cfg.gpu_head_frac = 0.0f;
         } else if (strcmp(a, "--no-spec") == 0) {
-            gp.use_mtp = gp.use_pld = gp.use_eagle3 = gp.use_drafter = false;
-            gp.mtp_policy = gp.pld_policy = gp.eagle3_policy = gp.drafter_policy = TRIPI_POLICY_OFF;
+            gp.use_mtp = gp.use_pld = gp.use_eagle3 = gp.use_drafter = gp.use_zaya_sf = false;
+            gp.mtp_policy = gp.pld_policy = gp.eagle3_policy = gp.drafter_policy = gp.zaya_sf_policy = TRIPI_POLICY_OFF;
         } else if (strcmp(a, "--npu-force") == 0) {
             cfg.npu_policy = TRIPI_POLICY_ON;
         } else if (strcmp(a, "--eager-npu") == 0) {
@@ -414,6 +432,7 @@ int main(int argc, char **argv) {
             gp.mtp_k = atoi(argv[++i]);
         } else if (strcmp(a, "--pld") == 0) {
             gp.use_pld = true;
+            gp.pld_policy = TRIPI_POLICY_ON;
         } else if (strcmp(a, "--pld-k") == 0 && i + 1 < argc) {
             gp.pld_k = atoi(argv[++i]);
         } else if (strcmp(a, "--eagle3-spec") == 0) {
@@ -630,6 +649,7 @@ int main(int argc, char **argv) {
     TriPiGenStats st;
     int rc = tripi_engine_generate_embeds(eng, prompt_ids, prompt_embeds, n_prompt, &gp, cli_token_cb, &sctx,
                                           &gen_ids, &n_gen, &st);
+    tripi_engine_info(eng, &info);
     double total_s = mono_sec() - t_total0;
     double rss_mib = 0.0, hwm_mib = 0.0;
     tripi_proc_mem_mib(&rss_mib, &hwm_mib);

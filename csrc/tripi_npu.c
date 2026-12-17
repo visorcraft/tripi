@@ -2476,11 +2476,11 @@ double tripi_npu_dense_wait(TriPiNpuDense27B *npu) {
 }
 
 /* ============================================================================
- * TNPU0003 (Gemma-4 E2B 4-Complex Runtime)
+ * TNPU0003 / TNPU0004 (Gemma-4 4-Complex Runtime)
  * ============================================================================ */
 struct TriPiNpuGemma4 {
     NpuDev                dev;
-    TriPiG4BundleHeader   hdr;
+    TriPiG4BundleHeaderV4 hdr;
     TriPiNpuG4Info        info;
     TriPiG4GraphDesc     *graphs;
     uint32_t              n_graphs;
@@ -2492,22 +2492,192 @@ struct TriPiNpuGemma4 {
     uint32_t              n_steps;
 };
 
-int tripi_npu_g4_validate_buffer(const uint8_t *data, size_t file_size,
-                                 TriPiG4BundleHeader *out_hdr, char *err_buf, size_t err_cap) {
+static void g4_hdr_v3_to_v4(const TriPiG4BundleHeader *v3, TriPiG4BundleHeaderV4 *v4) {
+    memset(v4, 0, sizeof(*v4));
+    memcpy(v4->magic, v3->magic, 8);
+    v4->version          = v3->version;
+    v4->header_bytes     = v3->header_bytes;
+    v4->nl               = v3->nl;
+    v4->H                = v3->H;
+    v4->PLE              = v3->PLE;
+    v4->vocab            = v3->vocab;
+    v4->kv_is_f16        = v3->kv_is_f16;
+    v4->global_kv_window = v3->global_kv_window;
+    v4->global_kv_sinks  = v3->global_kv_sinks;
+    v4->local_kv_ring    = v3->local_kv_ring;
+    v4->global_kv_ring   = v3->global_kv_ring;
+    v4->n_kv_layers      = (v3->n_kv_layers > 0 && v3->n_kv_layers <= 16) ? v3->n_kv_layers : 15;
+    v4->n_aux_layers     = v3->n_aux_layers;
+    /* Gemma-4 E2B TNPU0003 defaults */
+    v4->NH                  = 8;
+    v4->NKV                 = 1;
+    v4->FF                  = 6144;
+    v4->ff_double_wide      = 1;
+    v4->own_lim             = v4->n_kv_layers;
+    v4->swa_stride          = 5;
+    v4->kv_src_swa          = 13;
+    v4->kv_src_glob         = 14;
+    v4->vsame_glob          = 1;
+    v4->w_swa               = 512;
+    v4->hd_swa              = 256;
+    v4->hd_glob             = 512;
+    v4->max_ctx             = 131072;
+    v4->final_logit_softcap = 30.0f;
+    v4->swa_mask            = 0ULL;
+    for (int l = 0; l < v3->nl && l < 64; l++) {
+        if ((l % 5) != 4) v4->swa_mask |= (1ULL << l);
+    }
+
+    v4->n_bufs           = v3->n_bufs;
+    v4->n_relocs         = v3->n_relocs;
+    v4->n_graphs         = v3->n_graphs;
+    v4->n_jobs           = v3->n_jobs;
+    v4->n_patches        = v3->n_patches;
+    v4->n_chain_steps    = v3->n_chain_steps;
+    v4->bid_gm           = v3->bid_gm;
+    v4->bid_x_in         = v3->bid_x_in;
+    v4->bid_ple_in       = v3->bid_ple_in;
+    v4->bid_h_out        = v3->bid_h_out;
+    v4->bid_x_l14        = v3->bid_x_l14;
+    v4->bid_req_lines    = v3->bid_req_lines;
+    v4->bid_ack_word     = v3->bid_ack_word;
+    v4->bid_head_out     = v3->bid_head_out;
+    for (int i = 0; i < 16; i++) {
+        v4->bid_kv_k[i] = v3->bid_kv_k[i];
+        v4->bid_kv_v[i] = v3->bid_kv_v[i];
+    }
+    for (int i = 16; i < TRIPI_NPU_G4_MAX_KV_LAYERS; i++) {
+        v4->bid_kv_k[i] = -1;
+        v4->bid_kv_v[i] = -1;
+    }
+    for (int i = 0; i < 8; i++) {
+        v4->bid_aux[i]    = v3->bid_aux[i];
+        v4->aux_layers[i] = v3->aux_layers[i];
+    }
+    v4->gm_text_pages     = v3->gm_text_pages;
+    v4->preload_tcb_bid   = v3->preload_tcb_bid;
+    v4->preload_tcb_off   = v3->preload_tcb_off;
+    v4->preload_ntasks    = v3->preload_ntasks;
+    v4->off_bufs          = v3->off_bufs;
+    v4->off_relocs        = v3->off_relocs;
+    v4->off_graphs        = v3->off_graphs;
+    v4->off_jobs          = v3->off_jobs;
+    v4->off_patches       = v3->off_patches;
+    v4->off_chain_steps   = v3->off_chain_steps;
+    v4->off_payload       = v3->off_payload;
+    memcpy(v4->pack_sha256, v3->pack_sha256, 32);
+    v4->bid_posb          = v3->bid_posb;
+    v4->bid_ple_tok       = v3->bid_ple_tok;
+    v4->bid_cs_local      = v3->bid_cs_local;
+    v4->bid_cs_global     = v3->bid_cs_global;
+    v4->tmax_rope         = v3->tmax_rope;
+    v4->head_n_npu        = v3->head_n_npu;
+    v4->rope_theta_local  = v3->rope_theta_local;
+    v4->rope_theta_global = v3->rope_theta_global;
+}
+
+static void g4_hdr_v4_to_v3(const TriPiG4BundleHeaderV4 *v4, TriPiG4BundleHeader *v3) {
+    memset(v3, 0, sizeof(*v3));
+    memcpy(v3->magic, v4->magic, 8);
+    v3->version          = v4->version;
+    v3->header_bytes     = v4->header_bytes;
+    v3->nl               = v4->nl;
+    v3->H                = v4->H;
+    v3->PLE              = v4->PLE;
+    v3->vocab            = v4->vocab;
+    v3->kv_is_f16        = v4->kv_is_f16;
+    v3->global_kv_window = v4->global_kv_window;
+    v3->global_kv_sinks  = v4->global_kv_sinks;
+    v3->local_kv_ring    = v4->local_kv_ring;
+    v3->global_kv_ring   = v4->global_kv_ring;
+    v3->n_kv_layers      = v4->n_kv_layers;
+    v3->n_aux_layers     = v4->n_aux_layers;
+    v3->n_bufs           = v4->n_bufs;
+    v3->n_relocs         = v4->n_relocs;
+    v3->n_graphs         = v4->n_graphs;
+    v3->n_jobs           = v4->n_jobs;
+    v3->n_patches        = v4->n_patches;
+    v3->n_chain_steps    = v4->n_chain_steps;
+    v3->bid_gm           = v4->bid_gm;
+    v3->bid_x_in         = v4->bid_x_in;
+    v3->bid_ple_in       = v4->bid_ple_in;
+    v3->bid_h_out        = v4->bid_h_out;
+    v3->bid_x_l14        = v4->bid_x_l14;
+    v3->bid_req_lines    = v4->bid_req_lines;
+    v3->bid_ack_word     = v4->bid_ack_word;
+    v3->bid_head_out     = v4->bid_head_out;
+    for (int i = 0; i < 16; i++) {
+        v3->bid_kv_k[i] = v4->bid_kv_k[i];
+        v3->bid_kv_v[i] = v4->bid_kv_v[i];
+    }
+    for (int i = 0; i < 8; i++) {
+        v3->bid_aux[i]    = v4->bid_aux[i];
+        v3->aux_layers[i] = v4->aux_layers[i];
+    }
+    v3->gm_text_pages     = v4->gm_text_pages;
+    v3->preload_tcb_bid   = v4->preload_tcb_bid;
+    v3->preload_tcb_off   = v4->preload_tcb_off;
+    v3->preload_ntasks    = v4->preload_ntasks;
+    v3->off_bufs          = v4->off_bufs;
+    v3->off_relocs        = v4->off_relocs;
+    v3->off_graphs        = v4->off_graphs;
+    v3->off_jobs          = v4->off_jobs;
+    v3->off_patches       = v4->off_patches;
+    v3->off_chain_steps   = v4->off_chain_steps;
+    v3->off_payload       = v4->off_payload;
+    memcpy(v3->pack_sha256, v4->pack_sha256, 32);
+    v3->bid_posb          = v4->bid_posb;
+    v3->bid_ple_tok       = v4->bid_ple_tok;
+    v3->bid_cs_local      = v4->bid_cs_local;
+    v3->bid_cs_global     = v4->bid_cs_global;
+    v3->tmax_rope         = v4->tmax_rope;
+    v3->head_n_npu        = v4->head_n_npu;
+    v3->rope_theta_local  = v4->rope_theta_local;
+    v3->rope_theta_global = v4->rope_theta_global;
+}
+
+int tripi_npu_g4_validate_buffer_v4(const uint8_t *data, size_t file_size,
+                                    TriPiG4BundleHeaderV4 *out_hdr, char *err_buf, size_t err_cap) {
     if (!data || file_size < sizeof(TriPiG4BundleHeader)) {
-        set_err(err_buf, err_cap, "TNPU0003 bundle truncated"); return -1;
+        set_err(err_buf, err_cap, "TNPU0003/TNPU0004 bundle truncated"); return -1;
     }
-    TriPiG4BundleHeader h;
-    memcpy(&h, data, sizeof(h));
-    if (memcmp(h.magic, TRIPI_NPU_G4_MAGIC, 8) != 0 || h.version != 1u ||
-        h.header_bytes != sizeof(TriPiG4BundleHeader)) {
-        set_err(err_buf, err_cap, "bad TNPU0003 magic/version/header_bytes"); return -2;
+    TriPiG4BundleHeaderV4 h;
+    size_t min_hdr_bytes = 0;
+    if (memcmp(data, TRIPI_NPU_G4_V4_MAGIC, 8) == 0) {
+        if (file_size < sizeof(TriPiG4BundleHeaderV4)) {
+            set_err(err_buf, err_cap, "TNPU0004 bundle truncated"); return -1;
+        }
+        memcpy(&h, data, sizeof(h));
+        if (h.version != 1u || h.header_bytes != sizeof(TriPiG4BundleHeaderV4)) {
+            set_err(err_buf, err_cap, "bad TNPU0004 version/header_bytes"); return -2;
+        }
+        min_hdr_bytes = sizeof(TriPiG4BundleHeaderV4);
+        if (h.own_lim <= 0) h.own_lim = h.n_kv_layers;
+        if (h.w_swa <= 0)   h.w_swa   = 512;
+        if (h.hd_swa <= 0)  h.hd_swa  = 256;
+        if (h.hd_glob <= 0) h.hd_glob = 512;
+        if (h.max_ctx <= 0) h.max_ctx = 131072;
+    } else if (memcmp(data, TRIPI_NPU_G4_MAGIC, 8) == 0) {
+        TriPiG4BundleHeader h3;
+        memcpy(&h3, data, sizeof(h3));
+        if (h3.version != 1u || h3.header_bytes != sizeof(TriPiG4BundleHeader)) {
+            set_err(err_buf, err_cap, "bad TNPU0003 version/header_bytes"); return -2;
+        }
+        g4_hdr_v3_to_v4(&h3, &h);
+        min_hdr_bytes = sizeof(TriPiG4BundleHeader);
+    } else {
+        set_err(err_buf, err_cap, "bad TNPU0003/TNPU0004 magic"); return -2;
     }
+
     if (h.nl <= 0 || h.nl > 128 || h.H <= 0 || h.vocab <= 0 ||
+        h.NH <= 0 || h.NKV <= 0 || (h.NH % h.NKV) != 0 || h.FF <= 0 ||
+        h.n_kv_layers <= 0 || h.n_kv_layers > TRIPI_NPU_G4_MAX_KV_LAYERS ||
+        h.own_lim <= 0 || h.own_lim > h.nl || h.own_lim > TRIPI_NPU_G4_MAX_KV_LAYERS ||
+        h.swa_stride <= 0 ||
         h.n_bufs == 0 || h.n_bufs > 16384 || h.n_graphs == 0 || h.n_graphs > 512 ||
         h.n_jobs == 0 || h.n_jobs > 65536 || h.n_relocs > 4000000u ||
         h.n_patches > 1000000u || h.n_chain_steps > 100000u) {
-        set_err(err_buf, err_cap, "invalid TNPU0003 geometry/counts"); return -4;
+        set_err(err_buf, err_cap, "invalid TNPU0003/TNPU0004 geometry/counts"); return -4;
     }
     uint64_t sb=0, sr=0, sgr=0, sjb=0, sp=0, ss=0, eb=0, er=0, egr=0, ejb=0, ep=0, es=0;
     if (!u64_mul_ok(h.n_bufs,        sizeof(TriPiNpuBufDesc),      &sb)  ||
@@ -2516,14 +2686,14 @@ int tripi_npu_g4_validate_buffer(const uint8_t *data, size_t file_size,
         !u64_mul_ok(h.n_jobs,        sizeof(TriPiNpuJobDesc),      &sjb) ||
         !u64_mul_ok(h.n_patches,     sizeof(TriPiNpuRuntimePatch), &sp)  ||
         !u64_mul_ok(h.n_chain_steps, sizeof(TriPiG4ChainStepDesc), &ss)  ||
-        h.off_bufs        < sizeof(h) || !u64_add_ok(h.off_bufs,        sb,  &eb)  || eb  > file_size ||
-        h.off_relocs      < sizeof(h) || !u64_add_ok(h.off_relocs,      sr,  &er)  || er  > file_size ||
-        h.off_graphs      < sizeof(h) || !u64_add_ok(h.off_graphs,      sgr, &egr) || egr > file_size ||
-        h.off_jobs        < sizeof(h) || !u64_add_ok(h.off_jobs,        sjb, &ejb) || ejb > file_size ||
-        h.off_patches     < sizeof(h) || !u64_add_ok(h.off_patches,     sp,  &ep)  || ep  > file_size ||
-        h.off_chain_steps < sizeof(h) || !u64_add_ok(h.off_chain_steps, ss,  &es)  || es  > file_size ||
-        h.off_payload     < sizeof(h) || h.off_payload > file_size) {
-        set_err(err_buf, err_cap, "TNPU0003 section tables OOB"); return -11;
+        h.off_bufs        < min_hdr_bytes || !u64_add_ok(h.off_bufs,        sb,  &eb)  || eb  > file_size ||
+        h.off_relocs      < min_hdr_bytes || !u64_add_ok(h.off_relocs,      sr,  &er)  || er  > file_size ||
+        h.off_graphs      < min_hdr_bytes || !u64_add_ok(h.off_graphs,      sgr, &egr) || egr > file_size ||
+        h.off_jobs        < min_hdr_bytes || !u64_add_ok(h.off_jobs,        sjb, &ejb) || ejb > file_size ||
+        h.off_patches     < min_hdr_bytes || !u64_add_ok(h.off_patches,     sp,  &ep)  || ep  > file_size ||
+        h.off_chain_steps < min_hdr_bytes || !u64_add_ok(h.off_chain_steps, ss,  &es)  || es  > file_size ||
+        h.off_payload     < min_hdr_bytes || h.off_payload > file_size) {
+        set_err(err_buf, err_cap, "TNPU0003/TNPU0004 section tables OOB"); return -11;
     }
     const TriPiNpuBufDesc      *bdescs  = (const TriPiNpuBufDesc      *)(data + h.off_bufs);
     const TriPiNpuReloc        *relocs  = (const TriPiNpuReloc        *)(data + h.off_relocs);
@@ -2553,8 +2723,16 @@ int tripi_npu_g4_validate_buffer(const uint8_t *data, size_t file_size,
     return 0;
 }
 
-int tripi_npu_g4_validate_file(const char *npu_cache_dir, const char *bundle_name,
-                               TriPiG4BundleHeader *out_hdr, char *err_buf, size_t err_cap) {
+int tripi_npu_g4_validate_buffer(const uint8_t *data, size_t file_size,
+                                 TriPiG4BundleHeader *out_hdr, char *err_buf, size_t err_cap) {
+    TriPiG4BundleHeaderV4 h4;
+    int rc = tripi_npu_g4_validate_buffer_v4(data, file_size, &h4, err_buf, err_cap);
+    if (rc == 0 && out_hdr) g4_hdr_v4_to_v3(&h4, out_hdr);
+    return rc;
+}
+
+int tripi_npu_g4_validate_file_v4(const char *npu_cache_dir, const char *bundle_name,
+                                  TriPiG4BundleHeaderV4 *out_hdr, char *err_buf, size_t err_cap) {
     if (!npu_cache_dir || !npu_cache_dir[0]) return -1;
     if (!bundle_name || !bundle_name[0]) bundle_name = "tripi_gemma4.tnpu";
     char bp[1024];
@@ -2566,8 +2744,8 @@ int tripi_npu_g4_validate_file(const char *npu_cache_dir, const char *bundle_nam
     uint8_t *mm = (uint8_t *)mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
     if (mm == MAP_FAILED) return -3;
-    TriPiG4BundleHeader h;
-    int rc = tripi_npu_g4_validate_buffer(mm, (size_t)st.st_size, &h, err_buf, err_cap);
+    TriPiG4BundleHeaderV4 h;
+    int rc = tripi_npu_g4_validate_buffer_v4(mm, (size_t)st.st_size, &h, err_buf, err_cap);
     if (rc != 0) { munmap(mm, (size_t)st.st_size); return rc; }
     const TriPiNpuBufDesc *bdescs = (const TriPiNpuBufDesc *)(mm + h.off_bufs);
     const uint8_t *pay = mm + h.off_payload;
@@ -2593,6 +2771,14 @@ int tripi_npu_g4_validate_file(const char *npu_cache_dir, const char *bundle_nam
     return 0;
 }
 
+int tripi_npu_g4_validate_file(const char *npu_cache_dir, const char *bundle_name,
+                               TriPiG4BundleHeader *out_hdr, char *err_buf, size_t err_cap) {
+    TriPiG4BundleHeaderV4 h4;
+    int rc = tripi_npu_g4_validate_file_v4(npu_cache_dir, bundle_name, &h4, err_buf, err_cap);
+    if (rc == 0 && out_hdr) g4_hdr_v4_to_v3(&h4, out_hdr);
+    return rc;
+}
+
 int tripi_npu_g4_validate_dir(const char *npu_cache_dir,
                               TriPiG4BundleHeader *out_hdr, char *err_buf, size_t err_cap) {
     return tripi_npu_g4_validate_file(npu_cache_dir, "tripi_gemma4.tnpu", out_hdr, err_buf, err_cap);
@@ -2610,8 +2796,8 @@ TriPiNpuGemma4 *tripi_npu_g4_open_file(const char *npu_cache_dir, const char *bu
                                        char *err_buf, size_t err_cap) {
     double t0 = mono_sec();
     if (!bundle_name || !bundle_name[0]) bundle_name = "tripi_gemma4.tnpu";
-    TriPiG4BundleHeader h;
-    if (tripi_npu_g4_validate_file(npu_cache_dir, bundle_name, &h, err_buf, err_cap) != 0) return NULL;
+    TriPiG4BundleHeaderV4 h;
+    if (tripi_npu_g4_validate_file_v4(npu_cache_dir, bundle_name, &h, err_buf, err_cap) != 0) return NULL;
     char bp[1024];
     snprintf(bp, sizeof(bp), "%s/%s", npu_cache_dir, bundle_name);
     int fd = open(bp, O_RDONLY);
@@ -2621,7 +2807,7 @@ TriPiNpuGemma4 *tripi_npu_g4_open_file(const char *npu_cache_dir, const char *bu
     uint8_t *mm = (uint8_t *)mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
     if (mm == MAP_FAILED) return NULL;
-    if (tripi_npu_g4_validate_buffer(mm, (size_t)st.st_size, &h, err_buf, err_cap) != 0) {
+    if (tripi_npu_g4_validate_buffer_v4(mm, (size_t)st.st_size, &h, err_buf, err_cap) != 0) {
         munmap(mm, (size_t)st.st_size); return NULL;
     }
 
@@ -2650,7 +2836,7 @@ TriPiNpuGemma4 *tripi_npu_g4_open_file(const char *npu_cache_dir, const char *bu
                                 (const TriPiNpuBufDesc *)(mm + h.off_bufs), h.n_bufs,
                                 (const TriPiNpuReloc *)(mm + h.off_relocs), h.n_relocs,
                                 mm + h.off_payload, npu_cache_dir) != 0) {
-        set_err(err_buf, err_cap, "TNPU0003 DMA alloc/reloc failed"); goto fail;
+        set_err(err_buf, err_cap, "TNPU0003/TNPU0004 DMA alloc/reloc failed"); goto fail;
     }
     munmap(mm, (size_t)st.st_size);
     mm = NULL;
@@ -2695,14 +2881,14 @@ TriPiNpuGemma4 *tripi_npu_g4_open_file(const char *npu_cache_dir, const char *bu
     }
     /* Map all zero-CMA pinned WBUF+SLOT chunks (weights + RoPE) into SMMU ASID0 and release write-combine VAs */
     if (dev_map_all_pinned(&npu->dev, true) != 0) {
-        set_err(err_buf, err_cap, "TNPU0003 pinned WBUF SLOT_MAP failed"); goto fail;
+        set_err(err_buf, err_cap, "TNPU0003/TNPU0004 pinned WBUF SLOT_MAP failed"); goto fail;
     }
 
     double gm_preload_s = 0.0;
     if (h.gm_text_pages > 0 && h.preload_tcb_bid >= 0 && h.preload_ntasks > 0) {
         double t_gm0 = mono_sec();
         if (dev_submit_and_wait(&npu->dev, (uint32_t)h.preload_tcb_bid, h.preload_tcb_off, h.preload_ntasks) != 0) {
-            set_err(err_buf, err_cap, "TNPU0003 SYNC_TO_GM preload failed"); goto fail;
+            set_err(err_buf, err_cap, "TNPU0003/TNPU0004 SYNC_TO_GM preload failed"); goto fail;
         }
         gm_preload_s = mono_sec() - t_gm0;
     }
@@ -2710,6 +2896,14 @@ TriPiNpuGemma4 *tripi_npu_g4_open_file(const char *npu_cache_dir, const char *bu
     TriPiNpuG4Info *in = &npu->info;
     memset(in, 0, sizeof(*in));
     in->nl = h.nl; in->H = h.H; in->PLE = h.PLE; in->vocab = h.vocab; in->kv_is_f16 = h.kv_is_f16;
+    in->NH = h.NH; in->NKV = h.NKV; in->FF = h.FF; in->ff_double_wide = h.ff_double_wide;
+    in->own_lim = h.own_lim; in->swa_stride = h.swa_stride;
+    in->kv_src_swa = h.kv_src_swa; in->kv_src_glob = h.kv_src_glob;
+    in->vsame_glob = h.vsame_glob; in->w_swa = h.w_swa;
+    in->hd_swa = h.hd_swa; in->hd_glob = h.hd_glob;
+    in->max_ctx = h.max_ctx;
+    in->final_logit_softcap = h.final_logit_softcap;
+    in->swa_mask = h.swa_mask;
     in->global_kv_window = h.global_kv_window; in->global_kv_sinks = h.global_kv_sinks;
     in->local_kv_ring = h.local_kv_ring; in->global_kv_ring = h.global_kv_ring;
     in->n_kv_layers = h.n_kv_layers; in->n_aux_layers = h.n_aux_layers;
@@ -2738,7 +2932,7 @@ TriPiNpuGemma4 *tripi_npu_g4_open_file(const char *npu_cache_dir, const char *bu
         uint64_t denom = (uint64_t)h.nl * (uint64_t)h.PLE * 4ULL;
         in->ple_rows = (denom > 0 && ple_bytes >= denom) ? (int32_t)(ple_bytes / denom) : max_m;
     }
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < h.n_kv_layers && i < TRIPI_NPU_G4_MAX_KV_LAYERS; i++) {
         in->va_kv_k[i] = opt_buf_va(&npu->dev, h.bid_kv_k[i]);
         in->va_kv_v[i] = opt_buf_va(&npu->dev, h.bid_kv_v[i]);
     }

@@ -628,15 +628,18 @@ static int build_dense27b_tnpu(const char *cache_dir, const int *geom_list, int 
     int64_t had_bs64   = tripi_json_get_i64(root, "hadamard_bs", 0);
     const char *fstr   = tripi_json_get_str(root, "fmt", "q4t");
     const char *tstr   = tripi_json_get_str(root, "tscale", "f16");
+    const char *astr   = tripi_json_get_str(root, "arch", "");
     bool is_tern       = (strcmp(fstr, "tern") == 0);
     bool is_q4t        = (strcmp(fstr, "q4t") == 0);
     bool is_f16_sc     = (strcmp(tstr, "f16") == 0);
-    char fstr_copy[16], tstr_copy[16];
+    char fstr_copy[16], tstr_copy[16], astr_copy[32];
     snprintf(fstr_copy, sizeof(fstr_copy), "%s", fstr);
     snprintf(tstr_copy, sizeof(tstr_copy), "%s", tstr);
+    snprintf(astr_copy, sizeof(astr_copy), "%s", astr ? astr : "");
     TriPiV3GemmFmt gfmt = is_tern ? TRIPI_V3_GEMM_TERN : TRIPI_V3_GEMM_Q4T;
     tripi_json_free(root);
     fstr = fstr_copy;
+    int64_t attn_min = (strcmp(astr_copy, "flung") == 0 || strcmp(astr_copy, "nanbeige") == 0) ? 48 : 4096;
 
     if (!is_tern && !is_q4t) {
         fprintf(stderr, "tripi-build-tnpu: unsupported Dense-27B fmt='%s' in %s/meta.json (expected 'q4t' or 'tern')\n",
@@ -654,7 +657,7 @@ static int build_dense27b_tnpu(const char *cache_dir, const int *geom_list, int 
         S_gu64 <= 0 || S_dn64 <= 0 || S_ap64 < 0 || S_wo64 < 0 ||
         ng_gu64 < 0 || ng_gu64 > 65536 || ng_dn64 < 0 || ng_dn64 > 65536 ||
         ng_ap64 < 0 || ng_ap64 > 65536 || ng_wo64 < 0 || ng_wo64 > 65536 ||
-        (attn_npu64 < 0 || (attn_npu64 > 0 && (attn_npu64 < 4096 || attn_npu64 > 1048576 || (attn_npu64 % 16) != 0))) ||
+        (attn_npu64 < 0 || (attn_npu64 > 0 && (attn_npu64 < attn_min || attn_npu64 > 1048576 || (attn_npu64 % 16) != 0))) ||
         (wo_k64 < 0 || wo_k64 > 1048576) ||
         (wo_npu64 < 0 || (wo_npu64 > 0 && (wo_npu64 > H64 || (wo_npu64 % 16) != 0 || wo_k64 <= 0 || (wo_k64 % 128) != 0))) ||
         (had_bs64 < 0 || had_bs64 > 65536) ||
@@ -745,8 +748,8 @@ static int build_dense27b_tnpu(const char *cache_dir, const int *geom_list, int 
 
     for (int gi = 0; gi < n_geoms; gi++) {
         int m = geom_list[gi];
-        if (m <= 0 || (m > 12 && (m % 12) != 0)) {
-            fprintf(stderr, "tripi-build-tnpu: invalid Dense-27B geom M=%d (must be 1..12 or a positive multiple of 12)\n", m);
+        if (m <= 0 || (m > 12 && (m % 24) != 0)) {
+            fprintf(stderr, "tripi-build-tnpu: invalid Dense-27B geom M=%d (must be 1..12 or a positive multiple of 24)\n", m);
             tripi_v3_bundle_destroy(b);
             return -1;
         }
@@ -1115,7 +1118,7 @@ static int npz_find_array(const uint8_t *zip, size_t zlen, const char *name,
 }
 
 /* ============================================================================
- * Gemma-4 E2B TNPU0003 Builder (--mode gemma4 --cache <dir>)
+ * Gemma-4 TNPU0003 / TNPU0004 Builder (--mode gemma4 --cache <dir>)
  * ============================================================================ */
 typedef struct {
     TriPiV3GemmFmt fmt;
@@ -1131,6 +1134,7 @@ typedef struct {
     bool         vsame;
     int          hd;
     int          ff;
+    int          ff_idx;
     int          kv_src;
     int          goff_kv;
     G4LinearSpec lin[6]; /* 0=qkv/q, 1=o, 2=gu, 3=dn, 4=pg, 5=pp */
@@ -1152,16 +1156,17 @@ typedef struct {
     int32_t iid_rms_raw_h[2];    int32_t bid_d_rms_raw_h[2];
     int32_t iid_rms_raw_o[2][2]; int32_t bid_d_rms_raw_o[2][2]; /* [hi][ki]: hi=0 HD256, hi=1 HD512 */
     int32_t iid_pnss;            int32_t iid_pnap; int32_t bid_d_pnres;
-    int32_t iid_geglu[2][2];     int32_t bid_d_geglu[2][2];     /* [ffi][ki]: ffi=0 FF6144, ffi=1 FF12288 */
+    int32_t iid_geglu[4][2];     int32_t bid_d_geglu[4][2];     /* [ffi][ki]: unique FF dims present */
     int32_t iid_gmul[2];         int32_t bid_d_gmul[2];
     int32_t iid_ple_mix;         int32_t bid_d_ple_mix;
     int32_t iid_ple_mix_kv;      int32_t bid_d_ple_mix_kv;
-    int32_t iid_un_q[2];         int32_t bid_d_un_q[2];         /* 0=2048, 1=4096 */
-    int32_t iid_un_kv[2];        int32_t bid_d_un_kv[2];        /* 0=512@43, 1=1024@86 */
+    int32_t iid_un_q[2];         int32_t bid_d_un_q[2];         /* 0=SWA, 1=Global */
+    int32_t iid_un_kv[2];        int32_t bid_d_un_kv[2];        /* 0=SWA, 1=Global */
     int32_t iid_kvd[2];          int32_t bid_d_kvd[2];          /* 0=local, 1=global */
     int32_t iid_part[2];         int32_t bid_d_part[2];         /* 0=local, 1=global */
     int32_t iid_comb[2];         int32_t bid_d_comb[2];         /* 0=local, 1=global */
     int32_t iid_head_top;
+    int32_t iid_copy_h;
 } G4GeomKernels;
 
 typedef struct {
@@ -1189,43 +1194,64 @@ static int g4_cpu_fmt_of(TriPiV3GemmFmt fmt) {
     return 0;
 }
 
-/* Boosted CIX P1 4-complex NPU group split matching tripi_packed/chain_*.bin manifests */
+static int g4_round12_clamp(int val, int ng_total) {
+    if (ng_total <= 0) return 0;
+    int r = ((val + 6) / 12) * 12;
+    if (r < 12) r = (ng_total >= 12) ? 12 : ng_total;
+    if (r > ng_total) {
+        r = (ng_total / 12) * 12;
+        if (r <= 0) r = ng_total;
+    }
+    return r;
+}
+
+/* Boosted CIX P1 4-complex NPU group split matching E2B manifests and proportional for E4B+ */
 static int g4_default_ng_npu(bool own, int kind, int ng_total, int m, TriPiV3GemmFmt fmt) {
     bool is_q4  = (fmt == TRIPI_V3_GEMM_Q4M || fmt == TRIPI_V3_GEMM_Q4T || fmt == TRIPI_V3_GEMM_TERN);
     bool is_q4t = (fmt == TRIPI_V3_GEMM_Q4T || fmt == TRIPI_V3_GEMM_TERN);
     if (kind == 2) { /* gu */
-        if (is_q4t) {
-            if (m >= 24) return (ng_total == 256) ? 96  : 192;
-            if (m >= 9)  return (ng_total == 256) ? 84  : 168;
-            return (ng_total == 256) ? 96 : 192; /* identical M=1..8 NPU/CPU split for lossless DSpark parity */
+        if (ng_total == 256 || ng_total == 512) {
+            if (is_q4t) {
+                if (m >= 24) return (ng_total == 256) ? 96  : 192;
+                if (m >= 9)  return (ng_total == 256) ? 84  : 168;
+                return (ng_total == 256) ? 96 : 192; /* identical M=1..8 NPU/CPU split for lossless DSpark parity */
+            }
+            if (is_q4) return (ng_total == 256) ? 84 : 168;
+            if (ng_total == 256) {
+                if (m == 1) return 84;
+                if (m <= 4) return 96;
+                return 108;
+            } else {
+                if (m == 1) return 168;
+                if (m <= 4) return 192;
+                return 204;
+            }
         }
-        if (is_q4) {
-            return (ng_total == 256) ? 84 : 168;
-        }
-        if (ng_total == 256) {
-            if (m == 1) return 84;
-            if (m <= 4) return 96;
-            return 108;
-        } else {
-            if (m == 1) return 168;
-            if (m <= 4) return 192;
-            return 204;
-        }
+        int num = 96;
+        if (is_q4t)      num = (m >= 9 && m < 24) ? 84 : 96;
+        else if (is_q4)  num = 84;
+        else             num = (m == 1) ? 84 : ((m <= 4) ? 96 : 108);
+        return g4_round12_clamp((ng_total * num) / 256, ng_total);
     }
-    if (kind == 3) return 12; /* dn */
+    if (kind == 3 || kind == 5 || kind == 1) { /* dn, pp, o */
+        if (ng_total <= 36) return (ng_total >= 12) ? 12 : ng_total;
+        return g4_round12_clamp((ng_total * 12) / 32, ng_total);
+    }
     if (kind == 4) return 0;  /* pg: 100% CPU L2-resident */
-    if (kind == 5) return 12; /* pp */
-    if (kind == 1) return 12; /* o */
     if (kind == 0) {          /* qkv / q */
         if (!own) {
             if (is_q4 && !is_q4t) return 12; /* keep Q4M/CPU split identical across M=1..8 for lossless parity */
             if (is_q4 && m >= 5) return 12;
             return (ng_total <= 48) ? 12 : 24;
         }
-        return (ng_total <= 60) ? 12 : 24;
+        if (ng_total <= 60)  return 12;
+        if (ng_total <= 108) return 24;
+        return g4_round12_clamp((ng_total * 24) / 97, ng_total);
     }
     if (kind == 6) {          /* ple */
-        return (m <= 4) ? 60 : 72;
+        int e2b_n = (m <= 4) ? 60 : 72;
+        if (ng_total == 187) return e2b_n;
+        return g4_round12_clamp((ng_total * e2b_n) / 187, ng_total);
     }
     return ng_total;
 }
@@ -1234,10 +1260,16 @@ static int g4_default_ng_gpu(int kind, int ng_total, int m, int ng_npu, int cpu_
     if (cpu_fmt != 1 || m < 24) return 0;
     int g = 0;
     if (kind == 2) {
-        if (m >= 48) g = (ng_total == 256) ? 8 : 20;
-        else         g = (ng_total == 256) ? 8 : 16;
+        if (ng_total == 256)      g = 8;
+        else if (ng_total == 512) g = (m >= 48) ? 20 : 16;
+        else {
+            int raw = (m >= 48) ? ((ng_total * 20) / 512) : ((ng_total * 16) / 512);
+            g = (raw / 4) * 4;
+            if (g < 4) g = 4;
+        }
     } else if (kind == 3) {
-        g = 2;
+        g = (ng_total <= 36) ? 2 : 4;
+        if (g > 16) g = 16; /* keep gpu_N = g*48 <= 768 for tripi_cix gc_part */
     }
     if (g > ng_total - ng_npu) g = ng_total - ng_npu;
     return (g > 0) ? g : 0;
@@ -1258,6 +1290,12 @@ static void g4_default_head_split(TriPiV3GemmFmt head_fmt, int m, int vocab,
         if (m <= 1)      { n_npu = 88704; n_gpu = 0; }
         else if (m <= 4) { n_npu = 89856; n_gpu = 0; }
         else             { n_npu = 91008; n_gpu = 0; }
+    }
+    if (vocab != 262144 && vocab > 0) {
+        n_npu = (int)(((int64_t)n_npu * vocab) / 262144);
+        n_npu = (n_npu / 48) * 48;
+        n_gpu = (int)(((int64_t)n_gpu * vocab) / 262144);
+        n_gpu = (n_gpu / 48) * 48;
     }
     if (n_npu > vocab) n_npu = vocab;
     if (n_npu + n_gpu > vocab) n_gpu = vocab - n_npu;
@@ -1294,6 +1332,7 @@ static int g4_append_vec(uint8_t **slab, size_t *len, size_t *cap,
 
 typedef struct {
     bool        split_mode;
+    int         nl;
     int32_t     bid_req_lines;
     int32_t     bid_ack_word;
     int32_t     iid_cpu_ack;
@@ -1379,7 +1418,7 @@ static int g4_emit_split_gemm(
     desc.gpu_sk     = gpu_sk;
     desc.bid_a_mir  = bid_a;
     desc.bid_ct     = bid_ct;
-    desc.weight_idx = (kind == 6) ? (35 * 6) : (l_idx * 6 + kind);
+    desc.weight_idx = (kind == 6) ? (sc->nl * 6) : (l_idx * 6 + kind);
     return g4_steps_push(sc->steps, &desc);
 }
 
@@ -1414,7 +1453,7 @@ static int g4_emit_layer_ops(
     bool skip_kv_write
 ) {
     const int hi   = ly->swa ? 0 : 1;
-    const int ffi  = (ly->ff == 6144) ? 0 : 1;
+    const int ffi  = ly->ff_idx;
     const bool sp  = (sc && sc->split_mode);
     #define KI_OF(ks_v) ((m <= 12) ? 0 : (((ks_v) == 8) ? 0 : 1))
 
@@ -1773,21 +1812,99 @@ static int build_gemma4_tnpu(const char *cache_dir, const char *gguf_override,
     int H     = (int)tripi_json_get_i64(root, "H", 1536);
     int PLE   = (int)tripi_json_get_i64(root, "PLE", 256);
     int vocab = (int)tripi_json_get_i64(root, "vocab", 262144);
-    if (NL != 35 || H != 1536 || PLE != 256 || vocab <= 0) {
-        fprintf(stderr, "tripi-build-tnpu: unsupported Gemma-4 shape NL=%d H=%d PLE=%d vocab=%d\n", NL, H, PLE, vocab);
+    bool is_e2b_legacy = (NL == 35 && H == 1536 && PLE == 256);
+    int NH             = (int)tripi_json_get_i64(root, "NH", 8);
+    int NKV            = (int)tripi_json_get_i64(root, "NKV", 1);
+    int FF             = (int)tripi_json_get_i64(root, "FF", is_e2b_legacy ? 6144 : 10240);
+    int ff_double_wide = (int)tripi_json_get_i64(root, "ff_double_wide", is_e2b_legacy ? 1 : 0);
+    int own_lim        = (int)tripi_json_get_i64(root, "own_lim", is_e2b_legacy ? 15 : NL);
+    int swa_stride     = (int)tripi_json_get_i64(root, "swa_stride", is_e2b_legacy ? 5 : 6);
+    int W_SWA          = (int)tripi_json_get_i64(root, "w_swa", 512);
+    int HD_SWA         = (int)tripi_json_get_i64(root, "hd_swa", 256);
+    int HD_GLOB        = (int)tripi_json_get_i64(root, "hd_glob", 512);
+    int max_ctx        = (int)tripi_json_get_i64(root, "max_ctx", 131072);
+    int vsame_glob_cfg = (int)tripi_json_get_i64(root, "vsame_glob", -1);
+    int kv_src_swa_cfg = (int)tripi_json_get_i64(root, "kv_src_swa", -1);
+    int kv_src_glo_cfg = (int)tripi_json_get_i64(root, "kv_src_glob", -1);
+    float final_logit_softcap = (float)tripi_json_get_num(root, "final_logit_softcap", 30.0);
+    float rope_theta_local    = (float)tripi_json_get_num(root, "rope_theta_local", 10000.0);
+    float rope_theta_global   = (float)tripi_json_get_num(root, "rope_theta_global", 1000000.0);
+
+    if (NL < 2 || NL > 64 || H <= 0 || (H % 128) != 0 || H * 4 + 64 > 32704 ||
+        PLE != 256 || vocab <= 0 || NH <= 0 || NKV <= 0 || (NH % NKV) != 0 ||
+        FF <= 0 || (FF % 128) != 0 || own_lim < 2 || own_lim > NL ||
+        own_lim > TRIPI_NPU_G4_MAX_KV_LAYERS || swa_stride <= 0 ||
+        W_SWA <= 0 || HD_SWA != 256 || HD_GLOB != 512) {
+        fprintf(stderr, "tripi-build-tnpu: unsupported Gemma-4 shape NL=%d H=%d PLE=%d FF=%d NH=%d NKV=%d own=%d hd=%d/%d vocab=%d\n",
+                NL, H, PLE, FF, NH, NKV, own_lim, HD_SWA, HD_GLOB, vocab);
         tripi_json_free(root);
         return -1;
     }
-    if (n_aux < 0 || n_aux > 8) {
-        fprintf(stderr, "tripi-build-tnpu: invalid --aux count %d (expected 0..8)\n", n_aux);
-        tripi_json_free(root);
-        return -1;
-    }
-    for (int ai = 0; ai < n_aux; ai++) {
-        if (aux_list[ai] < 0 || aux_list[ai] >= NL) {
-            fprintf(stderr, "tripi-build-tnpu: --aux layer index %d out of range [0..%d)\n", aux_list[ai], NL);
+
+    int eff_aux_list[8];
+    int eff_n_aux = n_aux;
+    if (n_aux < 0) {
+        if (NL == 35) {
+            static const int def_e2b[5] = { 1, 11, 21, 31, 33 };
+            memcpy(eff_aux_list, def_e2b, sizeof(def_e2b));
+            eff_n_aux = 5;
+        } else if (NL == 42) {
+            static const int def_e4b[5] = { 5, 11, 17, 23, 35 };
+            memcpy(eff_aux_list, def_e4b, sizeof(def_e4b));
+            eff_n_aux = 5;
+        } else {
+            eff_n_aux = 0;
+        }
+    } else {
+        if (n_aux > 8) {
+            fprintf(stderr, "tripi-build-tnpu: invalid --aux count %d (expected 0..8)\n", n_aux);
             tripi_json_free(root);
             return -1;
+        }
+        for (int ai = 0; ai < n_aux; ai++) eff_aux_list[ai] = aux_list[ai];
+    }
+    for (int ai = 0; ai < eff_n_aux; ai++) {
+        if (eff_aux_list[ai] < 0 || eff_aux_list[ai] >= NL) {
+            fprintf(stderr, "tripi-build-tnpu: --aux layer index %d out of range [0..%d)\n", eff_aux_list[ai], NL);
+            tripi_json_free(root);
+            return -1;
+        }
+        for (int aj = 0; aj < ai; aj++) {
+            if (eff_aux_list[aj] == eff_aux_list[ai]) {
+                fprintf(stderr, "tripi-build-tnpu: duplicate --aux layer index %d\n", eff_aux_list[ai]);
+                tripi_json_free(root);
+                return -1;
+            }
+        }
+    }
+
+    bool is_swa_arr[64];
+    uint64_t swa_mask = 0ULL;
+    const TriPiJson *swa_arr_j = tripi_json_get(root, "is_swa");
+    if (swa_arr_j && swa_arr_j->type == TRIPI_JSON_ARRAY && tripi_json_len(swa_arr_j) >= (size_t)NL) {
+        for (int l = 0; l < NL; l++) {
+            const TriPiJson *it = tripi_json_at(swa_arr_j, (size_t)l);
+            bool sw = false;
+            if (it) {
+                if (it->type == TRIPI_JSON_BOOL)        sw = it->v.b;
+                else if (it->type == TRIPI_JSON_NUMBER) sw = (it->v.num != 0.0);
+            }
+            is_swa_arr[l] = sw;
+            if (sw && l < 64) swa_mask |= (1ULL << l);
+        }
+    } else {
+        for (int l = 0; l < NL; l++) {
+            bool sw = ((l % swa_stride) != (swa_stride - 1));
+            is_swa_arr[l] = sw;
+            if (sw && l < 64) swa_mask |= (1ULL << l);
+        }
+    }
+    int kv_src_swa = kv_src_swa_cfg;
+    int kv_src_glob = kv_src_glo_cfg;
+    if (kv_src_swa < 0 || kv_src_glob < 0) {
+        for (int l = 0; l < own_lim; l++) {
+            if (is_swa_arr[l]) { if (kv_src_swa_cfg < 0) kv_src_swa = l; }
+            else               { if (kv_src_glo_cfg < 0) kv_src_glob = l; }
         }
     }
 
@@ -1817,12 +1934,11 @@ static int build_gemma4_tnpu(const char *cache_dir, const char *gguf_override,
     for (int gi = 0; gi < n_geoms; gi++) {
         if (geom_list[gi] > max_m) max_m = geom_list[gi];
     }
-    const int NH = 8, NKV = 1, W_SWA = 512;
     const int PLE_ROWS = (max_m > 12) ? max_m : 12;
-    const int LOCAL_RING = 576;     /* W_SWA (512) + 48 + 16 */
+    const int LOCAL_RING = W_SWA + 48 + 16; /* W_SWA (512) + 48 + 16 = 576 */
     const int GLOBAL_WIN = 2048;
     const int GLOBAL_SINK = 64;
-    const int GLOBAL_RING = 2112;   /* 2048 + 48 + 16 */
+    const int GLOBAL_RING = GLOBAL_WIN + 48 + 16; /* 2048 + 48 + 16 = 2112 */
     const int TMAX_ROPE = 40960;
     const float EPS = 1e-6f;
     const int max_nrb = (max_m <= 12) ? 2 : (max_m / 12);
@@ -1981,16 +2097,33 @@ static int build_gemma4_tnpu(const char *cache_dir, const char *gguf_override,
     fmt_used[ple_fmt]  = true;
     fmt_used[head_fmt] = true;
 
-    /* Parse all 35 layers from GGUF (or legacy L{l}_small.npz) and register external weight buffers */
-    G4LayerInfo layers[35];
+    /* Parse all NL layers from GGUF (or legacy L{l}_small.npz) and register external weight buffers */
+    G4LayerInfo layers[64];
     memset(layers, 0, sizeof(layers));
+    int ff_vals[4] = { 0, 0, 0, 0 };
+    int n_ff_vals = 0;
+    int max_ff = FF;
+    int max_layer_ng = ng_ple;
+    int max_k = H;
+    if (NH * HD_GLOB > max_k) max_k = NH * HD_GLOB;
+    int first_swa_own = -1, first_glob_own = -1;
+
     for (int l = 0; l < NL; l++) {
         G4LayerInfo *ly = &layers[l];
-        ly->swa    = (l % 5 != 4);
-        ly->own    = (l < 15);
-        ly->hd     = ly->swa ? 256 : 512;
-        ly->ff     = (l < 15) ? 6144 : 12288;
-        ly->kv_src = ly->own ? l : (ly->swa ? 13 : 14);
+        ly->swa    = is_swa_arr[l];
+        ly->own    = (l < own_lim);
+        ly->hd     = ly->swa ? HD_SWA : HD_GLOB;
+        ly->ff     = (!ly->own && ff_double_wide) ? (2 * FF) : FF;
+        ly->kv_src = ly->own ? l : (ly->swa ? kv_src_swa : kv_src_glob);
+        if (ly->kv_src < 0 || ly->kv_src >= own_lim) {
+            fprintf(stderr, "tripi-build-tnpu: invalid kv_src=%d for layer %d (own_lim=%d)\n",
+                    ly->kv_src, l, own_lim);
+            goto fail_g4;
+        }
+        if (ly->own) {
+            if (ly->swa && first_swa_own < 0)  first_swa_own  = l;
+            if (!ly->swa && first_glob_own < 0) first_glob_own = l;
+        }
 
         if (use_gguf_small) {
             char tname[96];
@@ -2004,6 +2137,11 @@ static int build_gemma4_tnpu(const char *cache_dir, const char *gguf_override,
             if (g4_append_gguf_vec_plus_scalar(g_src, tname, (size_t)H, 1.0f, &small_slab, &small_len, &small_cap, &ly->off_wv_attn) != 0) goto fail_g4;
             snprintf(tname, sizeof(tname), "blk.%d.post_ffw_norm.weight", l);
             if (g4_append_gguf_vec_plus_scalar(g_src, tname, (size_t)H, 1.0f, &small_slab, &small_len, &small_cap, &ly->off_wv_ffw) != 0) goto fail_g4;
+
+            const TriPiGgufTensor *tg_ff = tripi_gguf_find_tensor_fmt(g_src, "blk.%d.ffn_gate.weight", l);
+            if (tg_ff && tg_ff->ndims == 2 && tg_ff->dims[1] > 0) {
+                ly->ff = (int)tg_ff->dims[1];
+            }
 
             float layer_sc = 1.0f;
             snprintf(tname, sizeof(tname), "blk.%d.layer_output_scale.weight", l);
@@ -2075,6 +2213,22 @@ static int build_gemma4_tnpu(const char *cache_dir, const char *gguf_override,
             free(zbuf);
         }
 
+        int ffi = -1;
+        for (int fi = 0; fi < n_ff_vals; fi++) {
+            if (ff_vals[fi] == ly->ff) { ffi = fi; break; }
+        }
+        if (ffi < 0) {
+            if (n_ff_vals >= 4) {
+                fprintf(stderr, "tripi-build-tnpu: too many distinct FF widths (>4)\n");
+                goto fail_g4;
+            }
+            ffi = n_ff_vals++;
+            ff_vals[ffi] = ly->ff;
+        }
+        ly->ff_idx = ffi;
+        if (ly->ff > max_ff) max_ff = ly->ff;
+        if (ly->ff > max_k)  max_k  = ly->ff;
+
         char lkey[16];
         snprintf(lkey, sizeof(lkey), "%d", l);
         const TriPiJson *lfmt_obj = layers_obj ? tripi_json_get(layers_obj, lkey) : NULL;
@@ -2102,6 +2256,8 @@ static int build_gemma4_tnpu(const char *cache_dir, const char *gguf_override,
             fmt_used[ls->fmt] = true;
             ls->ng = ngs[k];
             ls->K  = ks_dim[k];
+            if (ls->ng > max_layer_ng) max_layer_ng = ls->ng;
+            if (ls->K  > max_k)        max_k        = ls->K;
             uint64_t wb = (uint64_t)ls->ng * (uint64_t)tripi_v3_gemm_b_group_bytes(ls->fmt, ls->ks, 3, ls->K / (4 * ls->ks));
             char rel[64], fullp[1024];
             snprintf(rel, sizeof(rel), "L%d_%s.bin", l, lnames[k]);
@@ -2118,13 +2274,21 @@ static int build_gemma4_tnpu(const char *cache_dir, const char *gguf_override,
         }
     }
 
+    if (first_swa_own < 0 || first_glob_own < 0) {
+        fprintf(stderr, "tripi-build-tnpu: expected both SWA and Global KV-owning layers (first_swa=%d first_glob=%d)\n",
+                first_swa_own, first_glob_own);
+        goto fail_g4;
+    }
+    int vsame_glob = (vsame_glob_cfg >= 0) ? (vsame_glob_cfg != 0 ? 1 : 0)
+                                           : (layers[first_glob_own].vsame ? 1 : 0);
+
     /* Pack all small layer vectors into a single DMA buffer */
     if (g_src) { tripi_gguf_close(g_src); g_src = NULL; }
     int32_t bid_small = tripi_v3_bundle_add_buf(b, small_len, TRIPI_V3_MM_STATIC, 0, small_slab, small_len);
     free(small_slab); small_slab = NULL;
     if (bid_small < 0) goto fail_g4;
 
-    /* Allocate persistent activation, PLE, KV (19.125 MiB FP16 exact!), RoPE (WBUF_PINNED), aux, and scratch buffers */
+    /* Allocate persistent activation, PLE, bounded FP16 KV rings, RoPE (WBUF_PINNED), aux, and scratch buffers */
     uint64_t row_h_bytes = (uint64_t)max_phys_m * (uint64_t)H * 4ULL;
     int32_t bid_x_in    = tripi_v3_bundle_add_buf(b, row_h_bytes, TRIPI_V3_MM_REUSE, 0, NULL, 0);
     int32_t bid_h_out   = tripi_v3_bundle_add_buf(b, row_h_bytes, TRIPI_V3_MM_REUSE, 0, NULL, 0);
@@ -2134,9 +2298,9 @@ static int build_gemma4_tnpu(const char *cache_dir, const char *gguf_override,
     int32_t bid_ple_in  = tripi_v3_bundle_add_buf(b, (uint64_t)NL * PLE_ROWS * PLE * 4ULL, TRIPI_V3_MM_REUSE, 0, NULL, 0);
     int32_t bid_ple_tok = tripi_v3_bundle_add_buf(b, (uint64_t)PLE_ROWS * NL * PLE * 4ULL, TRIPI_V3_MM_REUSE, 0, NULL, 0);
     int32_t bid_posb    = tripi_v3_bundle_add_buf(b, 16ULL * 4ULL, TRIPI_V3_MM_REUSE, 0, NULL, 0);
-    int32_t pidx_init[35];
+    int32_t pidx_init[64];
     for (int l = 0; l < NL; l++) pidx_init[l] = l * PLE_ROWS * PLE;
-    int32_t bid_pidx_all = tripi_v3_bundle_add_buf(b, sizeof(pidx_init), TRIPI_V3_MM_STATIC, 0, pidx_init, sizeof(pidx_init));
+    int32_t bid_pidx_all = tripi_v3_bundle_add_buf(b, (size_t)NL * sizeof(int32_t), TRIPI_V3_MM_STATIC, 0, pidx_init, (size_t)NL * sizeof(int32_t));
     int32_t bid_head_out = tripi_v3_bundle_add_buf(b, 12ULL * 12ULL * 4ULL * 4ULL, TRIPI_V3_MM_REUSE, 0, NULL, 0);
 
     int32_t bid_req_lines = -1, bid_ack_word = -1, iid_cpu_ack = -1, bid_d_cpu_ack = -1;
@@ -2152,29 +2316,30 @@ static int build_gemma4_tnpu(const char *cache_dir, const char *gguf_override,
         bid_d_cpu_ack = tripi_v3_bundle_add_buf(b, dl_ack, TRIPI_V3_MM_REUSE, 0, db_ack, dl_ack);
         tripi_v3_image_free(&im_ack); free(db_ack);
     }
-    G4SplitCtx sctx = { split_mode, bid_req_lines, bid_ack_word, iid_cpu_ack, bid_d_cpu_ack, &step_list };
+    G4SplitCtx sctx = { split_mode, NL, bid_req_lines, bid_ack_word, iid_cpu_ack, bid_d_cpu_ack, &step_list };
 
     /* RoPE cos/sin tables in zero-CMA pinned WBUF+SLOT (populated at runtime by tripi_npu_g4_open) */
-    int32_t bid_cs_local  = tripi_v3_bundle_add_buf(b, (uint64_t)TMAX_ROPE * 256ULL * 4ULL,
+    int32_t bid_cs_local  = tripi_v3_bundle_add_buf(b, (uint64_t)TMAX_ROPE * (uint64_t)HD_SWA  * 4ULL,
                                                     TRIPI_V3_MM_STATIC, TRIPI_NPU_BFLAG_WBUF_PINNED, NULL, 0);
-    int32_t bid_cs_global = tripi_v3_bundle_add_buf(b, (uint64_t)TMAX_ROPE * 512ULL * 4ULL,
+    int32_t bid_cs_global = tripi_v3_bundle_add_buf(b, (uint64_t)TMAX_ROPE * (uint64_t)HD_GLOB * 4ULL,
                                                     TRIPI_V3_MM_STATIC, TRIPI_NPU_BFLAG_WBUF_PINNED, NULL, 0);
 
-    int32_t bid_kv_k[16], bid_kv_v[16];
-    for (int i = 0; i < 16; i++) { bid_kv_k[i] = -1; bid_kv_v[i] = -1; }
-    for (int l = 0; l < 15; l++) {
-        uint64_t kvb = layers[l].swa ? ((uint64_t)LOCAL_RING * NKV * 256ULL * 2ULL)
-                                     : ((uint64_t)GLOBAL_RING * NKV * 512ULL * 2ULL);
+    int32_t bid_kv_k[TRIPI_NPU_G4_MAX_KV_LAYERS], bid_kv_v[TRIPI_NPU_G4_MAX_KV_LAYERS];
+    for (int i = 0; i < TRIPI_NPU_G4_MAX_KV_LAYERS; i++) { bid_kv_k[i] = -1; bid_kv_v[i] = -1; }
+    for (int l = 0; l < own_lim; l++) {
+        uint64_t kvb = layers[l].swa ? ((uint64_t)LOCAL_RING  * (uint64_t)NKV * (uint64_t)HD_SWA  * 2ULL)
+                                     : ((uint64_t)GLOBAL_RING * (uint64_t)NKV * (uint64_t)HD_GLOB * 2ULL);
         bid_kv_k[l] = tripi_v3_bundle_add_buf(b, kvb, TRIPI_V3_MM_REUSE, 0, NULL, 0);
         bid_kv_v[l] = tripi_v3_bundle_add_buf(b, kvb, TRIPI_V3_MM_REUSE, 0, NULL, 0);
     }
 
     int32_t bid_aux[8], aux_layers[8];
     for (int i = 0; i < 8; i++) { bid_aux[i] = -1; aux_layers[i] = -1; }
-    if (n_aux > 8) n_aux = 8;
-    for (int i = 0; i < n_aux; i++) {
-        aux_layers[i] = aux_list[i];
+    bool aux_has_last = false;
+    for (int i = 0; i < eff_n_aux; i++) {
+        aux_layers[i] = eff_aux_list[i];
         bid_aux[i]    = tripi_v3_bundle_add_buf(b, row_h_bytes, TRIPI_V3_MM_REUSE, 0, NULL, 0);
+        if (aux_layers[i] == NL - 1) aux_has_last = true;
     }
 
     /* Shared GEMM / attention / norm scratch buffers sized across all geometries */
@@ -2182,7 +2347,7 @@ static int build_gemma4_tnpu(const char *cache_dir, const char *gguf_override,
     for (int gi = 0; gi < n_geoms; gi++) {
         for (int hi = 0; hi < 2; hi++) {
             TriPiG4AttnCfg ac;
-            if (tripi_g4_attn_cfg(NH, NKV, hi ? 512 : 256, geom_list[gi], &ac) != 0) goto fail_g4;
+            if (tripi_g4_attn_cfg(NH, NKV, hi ? HD_GLOB : HD_SWA, geom_list[gi], &ac) != 0) goto fail_g4;
             if ((uint64_t)ac.part_floats > max_part_f) max_part_f = (uint64_t)ac.part_floats;
         }
     }
@@ -2197,14 +2362,14 @@ static int build_gemma4_tnpu(const char *cache_dir, const char *gguf_override,
         }
     }
     uint64_t ct_head_bytes  = (uint64_t)max_head_ng * 2ULL * 576ULL * 4ULL;
-    uint64_t ct_layer_bytes = 512ULL * (uint64_t)max_nrb * 576ULL * 4ULL;
+    uint64_t ct_layer_bytes = (uint64_t)max_layer_ng * (uint64_t)max_nrb * 576ULL * 4ULL;
     uint64_t ct_big_bytes   = (ct_head_bytes > ct_layer_bytes) ? ct_head_bytes : ct_layer_bytes;
-    uint64_t a_big_bytes    = (uint64_t)(12288 / 128) * (uint64_t)(max_nrb > 2 ? max_nrb : 2) * 3072ULL;
+    uint64_t a_big_bytes    = (uint64_t)(max_k / 128) * (uint64_t)(max_nrb > 2 ? max_nrb : 2) * 3072ULL;
     int32_t bid_ct_big  = tripi_v3_bundle_add_buf(b, ct_big_bytes, TRIPI_V3_MM_REUSE, 0, NULL, 0);
     int32_t bid_a_big   = tripi_v3_bundle_add_buf(b, a_big_bytes,  TRIPI_V3_MM_REUSE, 0, NULL, 0);
-    int32_t bid_q_rows  = tripi_v3_bundle_add_buf(b, (uint64_t)max_phys_m * (uint64_t)(NH * 512) * 4ULL, TRIPI_V3_MM_REUSE, 0, NULL, 0);
-    int32_t bid_kv_rows = tripi_v3_bundle_add_buf(b, (uint64_t)max_phys_m * (uint64_t)(2 * NKV * 512) * 4ULL, TRIPI_V3_MM_REUSE, 0, NULL, 0);
-    int32_t bid_o_rows  = tripi_v3_bundle_add_buf(b, (uint64_t)max_phys_m * (uint64_t)(NH * 512) * 4ULL, TRIPI_V3_MM_REUSE, 0, NULL, 0);
+    int32_t bid_q_rows  = tripi_v3_bundle_add_buf(b, (uint64_t)max_phys_m * (uint64_t)(NH * HD_GLOB) * 4ULL, TRIPI_V3_MM_REUSE, 0, NULL, 0);
+    int32_t bid_kv_rows = tripi_v3_bundle_add_buf(b, (uint64_t)max_phys_m * (uint64_t)(2 * NKV * HD_GLOB) * 4ULL, TRIPI_V3_MM_REUSE, 0, NULL, 0);
+    int32_t bid_o_rows  = tripi_v3_bundle_add_buf(b, (uint64_t)max_phys_m * (uint64_t)(NH * HD_GLOB) * 4ULL, TRIPI_V3_MM_REUSE, 0, NULL, 0);
     int32_t bid_ga_part = tripi_v3_bundle_add_buf(b, max_part_f * 4ULL, TRIPI_V3_MM_REUSE, 0, NULL, 0);
     int32_t bid_rms_rec = tripi_v3_bundle_add_buf(b, (uint64_t)max_phys_m * 16ULL * 4ULL, TRIPI_V3_MM_REUSE, 0, NULL, 0);
     int32_t bid_pn_ss   = tripi_v3_bundle_add_buf(b, (uint64_t)max_nrb * 12ULL * 16ULL * 4ULL, TRIPI_V3_MM_REUSE, 0, NULL, 0);
@@ -2214,9 +2379,16 @@ static int build_gemma4_tnpu(const char *cache_dir, const char *gguf_override,
 
     bool ks8_used  = fmt_used[TRIPI_V3_GEMM_Q8];
     bool ks32_used = (fmt_used[TRIPI_V3_GEMM_Q4M] || fmt_used[TRIPI_V3_GEMM_Q4T] || fmt_used[TRIPI_V3_GEMM_TERN]);
+    bool emit_v4   = (own_lim > 16 || NL != 35 || H != 1536 || PLE != 256 ||
+                      NH != 8 || NKV != 1 || FF != 6144 || ff_double_wide != 1 ||
+                      own_lim != 15 || swa_stride != 5 || kv_src_swa != 13 ||
+                      kv_src_glob != 14 || vsame_glob != 1 || W_SWA != 512 ||
+                      HD_SWA != 256 || HD_GLOB != 512 ||
+                      final_logit_softcap < 29.999f || final_logit_softcap > 30.001f);
 
-    fprintf(stderr, "[tripi-build-tnpu] Building TNPU0003 Gemma-4 E2B (%s, split=%d, %d geoms, %d aux, head=%s, ple=%s)...\n",
-            cache_dir, split_mode ? 1 : 0, n_geoms, n_aux, head_fmt_s, ple_fmt_s);
+    fprintf(stderr, "[tripi-build-tnpu] Building %s Gemma-4 %dL(own=%d) H=%d FF=%d(dw=%d) NH=%d NKV=%d (%s, split=%d, %d geoms, %d aux, head=%s, ple=%s)...\n",
+            emit_v4 ? "TNPU0004" : "TNPU0003", NL, own_lim, H, FF, ff_double_wide, NH, NKV,
+            cache_dir, split_mode ? 1 : 0, n_geoms, eff_n_aux, head_fmt_s, ple_fmt_s);
 
     int hdr_head_n_npu = vocab;
     if (split_mode) {
@@ -2224,6 +2396,9 @@ static int build_gemma4_tnpu(const char *cache_dir, const char *gguf_override,
         g4_default_head_split(head_fmt, 1, vocab, &hn, &hg, &hc);
         hdr_head_n_npu = hn;
     }
+
+    int kr_swa = (layers[first_swa_own].vsame  ? 1 : 2) * NKV * HD_SWA;
+    int kr_glo = (layers[first_glob_own].vsame ? 1 : 2) * NKV * HD_GLOB;
 
     for (int gi = 0; gi < n_geoms; gi++) {
         int m = geom_list[gi];
@@ -2267,10 +2442,11 @@ static int build_gemma4_tnpu(const char *cache_dir, const char *gguf_override,
         if (m <= 12) {
             REG_CL_DESC(tripi_g4_emit_rms_a32f_ex_cl(H, m, nrb, 32, true,  split_mode, &_im, &_db, &_dl, err, sizeof(err)), gk.iid_rms_norm_h[0], gk.bid_d_rms_norm_h[0]);
             REG_CL_DESC(tripi_g4_emit_rms_a32f_ex_cl(H, m, nrb, 32, false, split_mode, &_im, &_db, &_dl, err, sizeof(err)), gk.iid_rms_raw_h[0],  gk.bid_d_rms_raw_h[0]);
-            REG_CL_DESC(tripi_g4_emit_rms_a32f_ex_cl(NH * 256, m, nrb, 32, false, split_mode, &_im, &_db, &_dl, err, sizeof(err)), gk.iid_rms_raw_o[0][0], gk.bid_d_rms_raw_o[0][0]);
-            REG_CL_DESC(tripi_g4_emit_rms_a32f_ex_cl(NH * 512, m, nrb, 32, false, split_mode, &_im, &_db, &_dl, err, sizeof(err)), gk.iid_rms_raw_o[1][0], gk.bid_d_rms_raw_o[1][0]);
-            REG_CL_DESC(tripi_g4_emit_geglu_ex_cl(6144,  nrb, m, 32, split_mode, &_im, &_db, &_dl, err, sizeof(err)), gk.iid_geglu[0][0], gk.bid_d_geglu[0][0]);
-            REG_CL_DESC(tripi_g4_emit_geglu_ex_cl(12288, nrb, m, 32, split_mode, &_im, &_db, &_dl, err, sizeof(err)), gk.iid_geglu[1][0], gk.bid_d_geglu[1][0]);
+            REG_CL_DESC(tripi_g4_emit_rms_a32f_ex_cl(NH * HD_SWA,  m, nrb, 32, false, split_mode, &_im, &_db, &_dl, err, sizeof(err)), gk.iid_rms_raw_o[0][0], gk.bid_d_rms_raw_o[0][0]);
+            REG_CL_DESC(tripi_g4_emit_rms_a32f_ex_cl(NH * HD_GLOB, m, nrb, 32, false, split_mode, &_im, &_db, &_dl, err, sizeof(err)), gk.iid_rms_raw_o[1][0], gk.bid_d_rms_raw_o[1][0]);
+            for (int ffi = 0; ffi < n_ff_vals; ffi++) {
+                REG_CL_DESC(tripi_g4_emit_geglu_ex_cl(ff_vals[ffi], nrb, m, 32, split_mode, &_im, &_db, &_dl, err, sizeof(err)), gk.iid_geglu[ffi][0], gk.bid_d_geglu[ffi][0]);
+            }
             REG_CL_DESC(tripi_g4_emit_gmul_ex_cl(PLE, nrb, m, 32, split_mode, &_im, &_db, &_dl, err, sizeof(err)), gk.iid_gmul[0], gk.bid_d_gmul[0]);
             if (split_mode) {
                 REG_CL_DESC(tripi_g4_emit_rms_a32f_ex_cl(H, m, nrb, 32, true, false, &_im, &_db, &_dl, err, sizeof(err)), gk.iid_rms_norm_h_head, gk.bid_d_rms_norm_h_head);
@@ -2285,10 +2461,11 @@ static int build_gemma4_tnpu(const char *cache_dir, const char *gguf_override,
                 int ks = (ki == 0) ? 8 : 32;
                 REG_CL_DESC(tripi_g4_emit_rms_a32f_ex_cl(H, m, nrb, ks, true,  split_mode, &_im, &_db, &_dl, err, sizeof(err)), gk.iid_rms_norm_h[ki], gk.bid_d_rms_norm_h[ki]);
                 REG_CL_DESC(tripi_g4_emit_rms_a32f_ex_cl(H, m, nrb, ks, false, split_mode, &_im, &_db, &_dl, err, sizeof(err)), gk.iid_rms_raw_h[ki],  gk.bid_d_rms_raw_h[ki]);
-                REG_CL_DESC(tripi_g4_emit_rms_a32f_ex_cl(NH * 256, m, nrb, ks, false, split_mode, &_im, &_db, &_dl, err, sizeof(err)), gk.iid_rms_raw_o[0][ki], gk.bid_d_rms_raw_o[0][ki]);
-                REG_CL_DESC(tripi_g4_emit_rms_a32f_ex_cl(NH * 512, m, nrb, ks, false, split_mode, &_im, &_db, &_dl, err, sizeof(err)), gk.iid_rms_raw_o[1][ki], gk.bid_d_rms_raw_o[1][ki]);
-                REG_CL_DESC(tripi_g4_emit_geglu_ex_cl(6144,  nrb, m, ks, split_mode, &_im, &_db, &_dl, err, sizeof(err)), gk.iid_geglu[0][ki], gk.bid_d_geglu[0][ki]);
-                REG_CL_DESC(tripi_g4_emit_geglu_ex_cl(12288, nrb, m, ks, split_mode, &_im, &_db, &_dl, err, sizeof(err)), gk.iid_geglu[1][ki], gk.bid_d_geglu[1][ki]);
+                REG_CL_DESC(tripi_g4_emit_rms_a32f_ex_cl(NH * HD_SWA,  m, nrb, ks, false, split_mode, &_im, &_db, &_dl, err, sizeof(err)), gk.iid_rms_raw_o[0][ki], gk.bid_d_rms_raw_o[0][ki]);
+                REG_CL_DESC(tripi_g4_emit_rms_a32f_ex_cl(NH * HD_GLOB, m, nrb, ks, false, split_mode, &_im, &_db, &_dl, err, sizeof(err)), gk.iid_rms_raw_o[1][ki], gk.bid_d_rms_raw_o[1][ki]);
+                for (int ffi = 0; ffi < n_ff_vals; ffi++) {
+                    REG_CL_DESC(tripi_g4_emit_geglu_ex_cl(ff_vals[ffi], nrb, m, ks, split_mode, &_im, &_db, &_dl, err, sizeof(err)), gk.iid_geglu[ffi][ki], gk.bid_d_geglu[ffi][ki]);
+                }
                 REG_CL_DESC(tripi_g4_emit_gmul_ex_cl(PLE, nrb, m, ks, split_mode, &_im, &_db, &_dl, err, sizeof(err)), gk.iid_gmul[ki], gk.bid_d_gmul[ki]);
             }
         }
@@ -2302,19 +2479,28 @@ static int build_gemma4_tnpu(const char *cache_dir, const char *gguf_override,
             gk.bid_d_pnres = tripi_v3_bundle_add_buf(b, dl, TRIPI_V3_MM_REUSE, 0, db, dl);
             tripi_v3_image_free(&im_ss); tripi_v3_image_free(&im_ap); free(db);
         }
-        REG_CL_DESC(tripi_g4_emit_ple_mix_cl(NL, PLE, H, nrb, EPS, m, PLE_ROWS, NL, &_im, &_db, &_dl, err, sizeof(err)), gk.iid_ple_mix,    gk.bid_d_ple_mix);
-        REG_CL_DESC(tripi_g4_emit_ple_mix_cl(NL, PLE, H, nrb, EPS, m, PLE_ROWS, 14, &_im, &_db, &_dl, err, sizeof(err)), gk.iid_ple_mix_kv, gk.bid_d_ple_mix_kv);
-        REG_CL_DESC(tripi_g4_emit_rows32d_cl(NH * 256, nrb, m, 0,  &_im, &_db, &_dl, err, sizeof(err)), gk.iid_un_q[0],  gk.bid_d_un_q[0]);
-        REG_CL_DESC(tripi_g4_emit_rows32d_cl(NH * 512, nrb, m, 0,  &_im, &_db, &_dl, err, sizeof(err)), gk.iid_un_q[1],  gk.bid_d_un_q[1]);
-        REG_CL_DESC(tripi_g4_emit_rows32d_cl(2 * NKV * 256, nrb, m, layers[0].goff_kv, &_im, &_db, &_dl, err, sizeof(err)), gk.iid_un_kv[0], gk.bid_d_un_kv[0]);
-        REG_CL_DESC(tripi_g4_emit_rows32d_cl(2 * NKV * 512, nrb, m, layers[4].goff_kv, &_im, &_db, &_dl, err, sizeof(err)), gk.iid_un_kv[1], gk.bid_d_un_kv[1]);
-        REG_CL_DESC(tripi_g4_emit_gattn_kvd_f16_cl(NKV, 256, EPS, m, 2 * NKV * 256, layers[0].vsame, LOCAL_RING,  0,           &_im, &_db, &_dl, err, sizeof(err)), gk.iid_kvd[0], gk.bid_d_kvd[0]);
-        REG_CL_DESC(tripi_g4_emit_gattn_kvd_f16_cl(NKV, 512, EPS, m, 2 * NKV * 512, layers[4].vsame, GLOBAL_RING, GLOBAL_SINK, &_im, &_db, &_dl, err, sizeof(err)), gk.iid_kvd[1], gk.bid_d_kvd[1]);
-        REG_CL_DESC(tripi_g4_emit_gattn_part_f16_cl(NH, NKV, 256, EPS, m, NH * 256, W_SWA,      LOCAL_RING,  0,           &_im, &_db, &_dl, err, sizeof(err)), gk.iid_part[0], gk.bid_d_part[0]);
-        REG_CL_DESC(tripi_g4_emit_gattn_part_f16_cl(NH, NKV, 512, EPS, m, NH * 512, GLOBAL_WIN, GLOBAL_RING, GLOBAL_SINK, &_im, &_db, &_dl, err, sizeof(err)), gk.iid_part[1], gk.bid_d_part[1]);
-        REG_CL_DESC(tripi_g4_emit_gattn_comb_f16_cl(NH, NKV, 256, m, &_im, &_db, &_dl, err, sizeof(err)), gk.iid_comb[0], gk.bid_d_comb[0]);
-        REG_CL_DESC(tripi_g4_emit_gattn_comb_f16_cl(NH, NKV, 512, m, &_im, &_db, &_dl, err, sizeof(err)), gk.iid_comb[1], gk.bid_d_comb[1]);
+        REG_CL_DESC(tripi_g4_emit_ple_mix_cl(NL, PLE, H, nrb, EPS, m, PLE_ROWS, NL,          &_im, &_db, &_dl, err, sizeof(err)), gk.iid_ple_mix,    gk.bid_d_ple_mix);
+        REG_CL_DESC(tripi_g4_emit_ple_mix_cl(NL, PLE, H, nrb, EPS, m, PLE_ROWS, own_lim - 1, &_im, &_db, &_dl, err, sizeof(err)), gk.iid_ple_mix_kv, gk.bid_d_ple_mix_kv);
+        REG_CL_DESC(tripi_g4_emit_rows32d_cl(NH * HD_SWA,  nrb, m, 0,  &_im, &_db, &_dl, err, sizeof(err)), gk.iid_un_q[0],  gk.bid_d_un_q[0]);
+        REG_CL_DESC(tripi_g4_emit_rows32d_cl(NH * HD_GLOB, nrb, m, 0,  &_im, &_db, &_dl, err, sizeof(err)), gk.iid_un_q[1],  gk.bid_d_un_q[1]);
+        REG_CL_DESC(tripi_g4_emit_rows32d_cl(kr_swa, nrb, m, layers[first_swa_own].goff_kv,  &_im, &_db, &_dl, err, sizeof(err)), gk.iid_un_kv[0], gk.bid_d_un_kv[0]);
+        REG_CL_DESC(tripi_g4_emit_rows32d_cl(kr_glo, nrb, m, layers[first_glob_own].goff_kv, &_im, &_db, &_dl, err, sizeof(err)), gk.iid_un_kv[1], gk.bid_d_un_kv[1]);
+        REG_CL_DESC(tripi_g4_emit_gattn_kvd_f16_cl(NKV, HD_SWA,  EPS, m, kr_swa, layers[first_swa_own].vsame,  LOCAL_RING,  0,           &_im, &_db, &_dl, err, sizeof(err)), gk.iid_kvd[0], gk.bid_d_kvd[0]);
+        REG_CL_DESC(tripi_g4_emit_gattn_kvd_f16_cl(NKV, HD_GLOB, EPS, m, kr_glo, layers[first_glob_own].vsame, GLOBAL_RING, GLOBAL_SINK, &_im, &_db, &_dl, err, sizeof(err)), gk.iid_kvd[1], gk.bid_d_kvd[1]);
+        REG_CL_DESC(tripi_g4_emit_gattn_part_f16_cl(NH, NKV, HD_SWA,  EPS, m, NH * HD_SWA,  W_SWA,      LOCAL_RING,  0,           &_im, &_db, &_dl, err, sizeof(err)), gk.iid_part[0], gk.bid_d_part[0]);
+        REG_CL_DESC(tripi_g4_emit_gattn_part_f16_cl(NH, NKV, HD_GLOB, EPS, m, NH * HD_GLOB, GLOBAL_WIN, GLOBAL_RING, GLOBAL_SINK, &_im, &_db, &_dl, err, sizeof(err)), gk.iid_part[1], gk.bid_d_part[1]);
+        REG_CL_DESC(tripi_g4_emit_gattn_comb_f16_cl(NH, NKV, HD_SWA,  m, &_im, &_db, &_dl, err, sizeof(err)), gk.iid_comb[0], gk.bid_d_comb[0]);
+        REG_CL_DESC(tripi_g4_emit_gattn_comb_f16_cl(NH, NKV, HD_GLOB, m, &_im, &_db, &_dl, err, sizeof(err)), gk.iid_comb[1], gk.bid_d_comb[1]);
         #undef REG_CL_DESC
+
+        if (aux_has_last) {
+            TriPiV3Image im_cp;
+            if (tripi_g4_emit_copy_f32_cl(m * H, &im_cp, err, sizeof(err)) != 0) {
+                fprintf(stderr, "tripi-build-tnpu: copy_f32 M=%d failed: %s\n", m, err); goto fail_g4;
+            }
+            gk.iid_copy_h = tripi_v3_bundle_add_image(b, &im_cp, false);
+            tripi_v3_image_free(&im_cp);
+        }
 
         int head_npu_m = vocab, head_gpu_m = 0, head_cpu_m = 0;
         if (m <= 12) {
@@ -2327,7 +2513,7 @@ static int build_gemma4_tnpu(const char *cache_dir, const char *gguf_override,
             tripi_v3_image_free(&im_ht);
         }
 
-        /* Graph A1 & A2: PLE (full 35L) and PLE_KV (truncated 14L for KV-only prefill) */
+        /* Graph A1 & A2: PLE (full NL) and PLE_KV (truncated own_lim-1 layers for KV-only prefill) */
         for (int ple_kv = 0; ple_kv < 2; ple_kv++) {
             uint32_t s_first = step_list.n;
             tripi_v3_bundle_chain_begin(b);
@@ -2352,7 +2538,7 @@ static int build_gemma4_tnpu(const char *cache_dir, const char *gguf_override,
                 if (tripi_v3_bundle_chain_add_cl(b, gk.iid_rms_raw_h[ki_ple], 12, a_rx, 4, 3, NULL, NULL) < 0) goto fail_g4;
             }
             G4LinearSpec ple_ls = { ple_fmt, ple_ks, ng_ple, ple_k, bid_w_ple };
-            int ng_ple_eff = ple_kv ? ((14 * PLE + 47) / 48) : ng_ple; /* 75 vs 187 */
+            int ng_ple_eff = ple_kv ? (((own_lim - 1) * PLE + 47) / 48) : ng_ple;
             if (g4_emit_split_gemm(b, &gk, &sctx, &ple_ls, -1, 6, false, nrb, m, ng_ple_eff, false, 0, bid_a_big, bid_ct_big) != 0) goto fail_g4;
 
             TriPiV3Arg a_pm[6] = {
@@ -2372,63 +2558,82 @@ static int build_gemma4_tnpu(const char *cache_dir, const char *gguf_override,
             };
         }
 
-        /* Graph B: FULL_35L (single fused 35-layer TCB chain = 1 ioctl, zero mid-pass stalls!) */
+        /* Graph B: FULL (single fused NL-layer TCB chain; always terminates in bid_h_out for odd or even NL!) */
         {
             uint32_t j_first = tripi_v3_bundle_n_jobs(b);
             uint32_t s_first = step_list.n;
             tripi_v3_bundle_chain_begin(b);
+            int32_t cur_x = bid_x_in;
             for (int l = 0; l < NL; l++) {
-                int prev_aux = -1, cur_aux = -1;
-                for (int ai = 0; ai < n_aux; ai++) {
-                    if (aux_layers[ai] == l - 1) prev_aux = ai;
-                    if (aux_layers[ai] == l)     cur_aux  = ai;
+                int cur_aux = -1;
+                for (int ai = 0; ai < eff_n_aux; ai++) {
+                    if (aux_layers[ai] == l) cur_aux = ai;
                 }
-                int32_t xi = (l == 0) ? bid_x_in : ((prev_aux >= 0) ? bid_aux[prev_aux] : ((l % 2 == 0) ? bid_x_in : bid_h_out));
-                int32_t xo = (cur_aux >= 0) ? bid_aux[cur_aux] : ((l % 2 == 0) ? bid_h_out : bid_x_in);
+                int32_t xi = cur_x;
+                int32_t xo;
+                if (l == NL - 1)      xo = bid_h_out;
+                else if (cur_aux >= 0) xo = bid_aux[cur_aux];
+                else                  xo = (xi == bid_x_in) ? bid_h_out : bid_x_in;
                 int src = layers[l].kv_src;
                 int32_t cs = layers[l].swa ? bid_cs_local : bid_cs_global;
                 if (g4_emit_layer_ops(b, &gk, &sctx, &layers[l], m, nrb, xi, xo, bid_x1, bid_x2, bid_small,
                                       bid_kv_k[src], bid_kv_v[src], cs, bid_posb, bid_ple_in,
                                       bid_pidx_all, l, bid_ct_big, bid_a_big, bid_q_rows, bid_kv_rows,
                                       bid_o_rows, bid_ga_part, bid_rms_rec, bid_pn_ss, false, false) != 0) goto fail_g4;
+                if (l == NL - 1 && cur_aux >= 0) {
+                    TriPiV3Arg a_cp[3] = {
+                        tripi_v3_arg_buf((uint32_t)bid_aux[cur_aux], 0),
+                        tripi_v3_arg_buf((uint32_t)bid_h_out, 0),
+                        tripi_v3_arg_u32(0),
+                    };
+                    if (tripi_v3_bundle_chain_add_cl(b, gk.iid_copy_h, 12, a_cp, 3, 2, NULL, NULL) < 0) goto fail_g4;
+                }
+                cur_x = xo;
             }
             if (tripi_v3_bundle_chain_end(b) < 0) goto fail_g4;
             graphs[n_graphs++] = (TriPiG4GraphDesc){ TRIPI_G4_GRAPH_FULL_35L, m, phys_m, nrb, j_first, 1, 0, 0, s_first, step_list.n - s_first };
         }
 
-        /* Graph C: KV_ONLY_15L (single fused 15-layer TCB chain: L0..13 full -> L13 writes bid_x_l14 -> L14 KV-write-only!) */
+        /* Graph C: KV_ONLY (L0..own_lim-2 full -> L(own_lim-2) writes bid_x_l14 -> L(own_lim-1) KV-write-only!) */
         {
             uint32_t j_first = tripi_v3_bundle_n_jobs(b);
             uint32_t s_first = step_list.n;
             tripi_v3_bundle_chain_begin(b);
-            for (int l = 0; l < 15; l++) {
-                int32_t xi = (l == 14) ? bid_x_l14 : ((l % 2 == 0) ? bid_x_in : bid_h_out);
-                int32_t xo = (l == 13) ? bid_x_l14 : ((l % 2 == 0) ? bid_h_out : bid_x_in);
+            int32_t cur_x = bid_x_in;
+            for (int l = 0; l < own_lim; l++) {
+                int32_t xi = cur_x;
+                int32_t xo;
+                if (l == own_lim - 2)      xo = bid_x_l14;
+                else if (l == own_lim - 1) xo = bid_h_out; /* unused: kv_write_only=true */
+                else                       xo = (xi == bid_x_in) ? bid_h_out : bid_x_in;
                 int src = layers[l].kv_src;
                 int32_t cs = layers[l].swa ? bid_cs_local : bid_cs_global;
                 if (g4_emit_layer_ops(b, &gk, &sctx, &layers[l], m, nrb, xi, xo, bid_x1, bid_x2, bid_small,
                                       bid_kv_k[src], bid_kv_v[src], cs, bid_posb, bid_ple_in,
                                       bid_pidx_all, l, bid_ct_big, bid_a_big, bid_q_rows, bid_kv_rows,
-                                      bid_o_rows, bid_ga_part, bid_rms_rec, bid_pn_ss, (l == 14), false) != 0) goto fail_g4;
+                                      bid_o_rows, bid_ga_part, bid_rms_rec, bid_pn_ss, (l == own_lim - 1), false) != 0) goto fail_g4;
+                cur_x = xo;
             }
             if (tripi_v3_bundle_chain_end(b) < 0) goto fail_g4;
             graphs[n_graphs++] = (TriPiG4GraphDesc){ TRIPI_G4_GRAPH_KV_ONLY_15L, m, phys_m, nrb, j_first, 1, 0, 0, s_first, step_list.n - s_first };
         }
 
-        /* Graph D: CONT_L14_34 (single fused 21-layer TCB chain: M==1 L14 post-KV + L15..34 -> bid_h_out) */
+        /* Graph D: CONT (M==1: L(own_lim-1) post-KV reading bid_x_in + L(own_lim)..L(NL-1) -> bid_h_out) */
         if (m == 1) {
             uint32_t j_first = tripi_v3_bundle_n_jobs(b);
             uint32_t s_first = step_list.n;
             tripi_v3_bundle_chain_begin(b);
-            for (int l = 14; l < NL; l++) {
-                int32_t xi = (l % 2 == 0) ? bid_x_in : bid_h_out;
-                int32_t xo = (l % 2 == 0) ? bid_h_out : bid_x_in;
+            int32_t cur_x = bid_x_in;
+            for (int l = own_lim - 1; l < NL; l++) {
+                int32_t xi = cur_x;
+                int32_t xo = (l == NL - 1) ? bid_h_out : ((xi == bid_x_in) ? bid_h_out : bid_x_in);
                 int src = layers[l].kv_src;
                 int32_t cs = layers[l].swa ? bid_cs_local : bid_cs_global;
                 if (g4_emit_layer_ops(b, &gk, &sctx, &layers[l], m, nrb, xi, xo, bid_x1, bid_x2, bid_small,
                                       bid_kv_k[src], bid_kv_v[src], cs, bid_posb, bid_ple_in,
                                       bid_pidx_all, l, bid_ct_big, bid_a_big, bid_q_rows, bid_kv_rows,
-                                      bid_o_rows, bid_ga_part, bid_rms_rec, bid_pn_ss, false, (l == 14)) != 0) goto fail_g4;
+                                      bid_o_rows, bid_ga_part, bid_rms_rec, bid_pn_ss, false, (l == own_lim - 1)) != 0) goto fail_g4;
+                cur_x = xo;
             }
             if (tripi_v3_bundle_chain_end(b) < 0) goto fail_g4;
             graphs[n_graphs++] = (TriPiG4GraphDesc){ TRIPI_G4_GRAPH_CONT_L14_34, m, phys_m, nrb, j_first, 1, 0, 0, s_first, step_list.n - s_first };
@@ -2484,8 +2689,8 @@ static int build_gemma4_tnpu(const char *cache_dir, const char *gguf_override,
             }
             graphs[n_graphs++] = (TriPiG4GraphDesc){ TRIPI_G4_GRAPH_HEAD, m, phys_m, nrb, (uint32_t)j_hd, 1, 0, 0, s_first, step_list.n - s_first };
         }
-        fprintf(stderr, "  compiled Gemma-4 M=%d (PLE + PLE_KV + FULL_35L + KV_ONLY_15L%s%s)\n",
-                m, (m == 1) ? " + CONT_L14_34" : "", (m <= 12) ? " + HEAD" : "");
+        fprintf(stderr, "  compiled Gemma-4 M=%d (PLE + PLE_KV + FULL_%dL + KV_ONLY_%dL%s%s)\n",
+                m, NL, own_lim, (m == 1) ? " + CONT" : "", (m <= 12) ? " + HEAD" : "");
     }
 
     if (tripi_v3_bundle_finalize_gm(b) != 0) {
@@ -2499,59 +2704,148 @@ static int build_gemma4_tnpu(const char *cache_dir, const char *gguf_override,
     uint32_t n_relocs = tripi_v3_bundle_n_relocs(b);
     uint32_t n_jobs   = tripi_v3_bundle_n_jobs(b);
 
-    TriPiG4BundleHeader hdr;
-    memset(&hdr, 0, sizeof(hdr));
-    memcpy(hdr.magic, TRIPI_NPU_G4_MAGIC, 8);
-    hdr.version          = 1u;
-    hdr.header_bytes     = (uint32_t)sizeof(hdr);
-    hdr.nl               = NL;
-    hdr.H                = H;
-    hdr.PLE              = PLE;
-    hdr.vocab            = vocab;
-    hdr.kv_is_f16        = 1;
-    hdr.global_kv_window = GLOBAL_WIN;
-    hdr.global_kv_sinks  = GLOBAL_SINK;
-    hdr.local_kv_ring    = LOCAL_RING;
-    hdr.global_kv_ring   = GLOBAL_RING;
-    hdr.n_kv_layers      = 15;
-    hdr.n_aux_layers     = n_aux;
-    hdr.n_bufs           = n_bufs;
-    hdr.n_relocs         = n_relocs;
-    hdr.n_graphs         = n_graphs;
-    hdr.n_jobs           = n_jobs;
-    hdr.n_patches        = 0;
-    hdr.n_chain_steps    = step_list.n;
-    hdr.bid_gm           = tripi_v3_bundle_gm_bid(b);
-    hdr.bid_x_in         = bid_x_in;
-    hdr.bid_ple_in       = bid_ple_in;
-    hdr.bid_h_out        = bid_h_out;
-    hdr.bid_x_l14        = bid_x_l14;
-    hdr.bid_req_lines    = bid_req_lines;
-    hdr.bid_ack_word     = bid_ack_word;
-    hdr.bid_head_out     = bid_head_out;
-    for (int i = 0; i < 16; i++) { hdr.bid_kv_k[i] = bid_kv_k[i]; hdr.bid_kv_v[i] = bid_kv_v[i]; }
-    for (int i = 0; i < 8; i++)  { hdr.bid_aux[i]  = bid_aux[i];  hdr.aux_layers[i] = aux_layers[i]; }
-    hdr.gm_text_pages     = tripi_v3_bundle_gm_text_pages(b);
-    hdr.preload_tcb_bid   = tripi_v3_bundle_preload_tcb_bid(b);
-    hdr.preload_tcb_off   = tripi_v3_bundle_preload_tcb_off(b);
-    hdr.preload_ntasks    = tripi_v3_bundle_preload_ntasks(b);
-    hdr.bid_posb          = bid_posb;
-    hdr.bid_ple_tok       = bid_ple_tok;
-    hdr.bid_cs_local      = bid_cs_local;
-    hdr.bid_cs_global     = bid_cs_global;
-    hdr.tmax_rope         = TMAX_ROPE;
-    hdr.head_n_npu        = hdr_head_n_npu;
-    hdr.rope_theta_local  = 10000.0f;
-    hdr.rope_theta_global = 1000000.0f;
+    size_t hdr_sz = emit_v4 ? sizeof(TriPiG4BundleHeaderV4) : sizeof(TriPiG4BundleHeader);
+    uint64_t off = align_up_u64((uint64_t)hdr_sz, 16ULL);
+    uint64_t off_bufs        = off; off = align_up_u64(off + (uint64_t)n_bufs       * sizeof(TriPiNpuBufDesc),     16ULL);
+    uint64_t off_relocs      = off; off = align_up_u64(off + (uint64_t)n_relocs     * sizeof(TriPiNpuReloc),       16ULL);
+    uint64_t off_graphs      = off; off = align_up_u64(off + (uint64_t)n_graphs     * sizeof(TriPiG4GraphDesc),    16ULL);
+    uint64_t off_jobs        = off; off = align_up_u64(off + (uint64_t)n_jobs       * sizeof(TriPiNpuJobDesc),     16ULL);
+    uint64_t off_patches     = off;
+    uint64_t off_chain_steps = off; off = align_up_u64(off + (uint64_t)step_list.n  * sizeof(TriPiG4ChainStepDesc), 16ULL);
+    uint64_t off_payload     = off;
 
-    uint64_t off = align_up_u64(sizeof(hdr), 16ULL);
-    hdr.off_bufs        = off; off = align_up_u64(off + (uint64_t)n_bufs       * sizeof(TriPiNpuBufDesc),     16ULL);
-    hdr.off_relocs      = off; off = align_up_u64(off + (uint64_t)n_relocs     * sizeof(TriPiNpuReloc),       16ULL);
-    hdr.off_graphs      = off; off = align_up_u64(off + (uint64_t)n_graphs     * sizeof(TriPiG4GraphDesc),    16ULL);
-    hdr.off_jobs        = off; off = align_up_u64(off + (uint64_t)n_jobs       * sizeof(TriPiNpuJobDesc),     16ULL);
-    hdr.off_patches     = off;
-    hdr.off_chain_steps = off; off = align_up_u64(off + (uint64_t)step_list.n  * sizeof(TriPiG4ChainStepDesc), 16ULL);
-    hdr.off_payload     = off;
+    TriPiG4BundleHeader hdr3;
+    TriPiG4BundleHeaderV4 hdr4;
+    memset(&hdr3, 0, sizeof(hdr3));
+    memset(&hdr4, 0, sizeof(hdr4));
+    if (emit_v4) {
+        memcpy(hdr4.magic, TRIPI_NPU_G4_V4_MAGIC, 8);
+        hdr4.version             = 1u;
+        hdr4.header_bytes        = (uint32_t)sizeof(hdr4);
+        hdr4.nl                  = NL;
+        hdr4.H                   = H;
+        hdr4.PLE                 = PLE;
+        hdr4.vocab               = vocab;
+        hdr4.kv_is_f16           = 1;
+        hdr4.global_kv_window    = GLOBAL_WIN;
+        hdr4.global_kv_sinks     = GLOBAL_SINK;
+        hdr4.local_kv_ring       = LOCAL_RING;
+        hdr4.global_kv_ring      = GLOBAL_RING;
+        hdr4.n_kv_layers         = own_lim;
+        hdr4.n_aux_layers        = eff_n_aux;
+        hdr4.NH                  = NH;
+        hdr4.NKV                 = NKV;
+        hdr4.FF                  = FF;
+        hdr4.ff_double_wide      = ff_double_wide;
+        hdr4.own_lim             = own_lim;
+        hdr4.swa_stride          = swa_stride;
+        hdr4.kv_src_swa          = kv_src_swa;
+        hdr4.kv_src_glob         = kv_src_glob;
+        hdr4.vsame_glob          = vsame_glob;
+        hdr4.w_swa               = W_SWA;
+        hdr4.hd_swa              = HD_SWA;
+        hdr4.hd_glob             = HD_GLOB;
+        hdr4.max_ctx             = max_ctx;
+        hdr4.final_logit_softcap = final_logit_softcap;
+        hdr4.swa_mask            = swa_mask;
+        hdr4.n_bufs              = n_bufs;
+        hdr4.n_relocs            = n_relocs;
+        hdr4.n_graphs            = n_graphs;
+        hdr4.n_jobs              = n_jobs;
+        hdr4.n_patches           = 0;
+        hdr4.n_chain_steps       = step_list.n;
+        hdr4.bid_gm              = tripi_v3_bundle_gm_bid(b);
+        hdr4.bid_x_in            = bid_x_in;
+        hdr4.bid_ple_in          = bid_ple_in;
+        hdr4.bid_h_out           = bid_h_out;
+        hdr4.bid_x_l14           = bid_x_l14;
+        hdr4.bid_req_lines       = bid_req_lines;
+        hdr4.bid_ack_word        = bid_ack_word;
+        hdr4.bid_head_out        = bid_head_out;
+        for (int i = 0; i < TRIPI_NPU_G4_MAX_KV_LAYERS; i++) {
+            hdr4.bid_kv_k[i] = bid_kv_k[i];
+            hdr4.bid_kv_v[i] = bid_kv_v[i];
+        }
+        for (int i = 0; i < 8; i++) {
+            hdr4.bid_aux[i]    = bid_aux[i];
+            hdr4.aux_layers[i] = aux_layers[i];
+        }
+        hdr4.gm_text_pages     = tripi_v3_bundle_gm_text_pages(b);
+        hdr4.preload_tcb_bid   = tripi_v3_bundle_preload_tcb_bid(b);
+        hdr4.preload_tcb_off   = tripi_v3_bundle_preload_tcb_off(b);
+        hdr4.preload_ntasks    = tripi_v3_bundle_preload_ntasks(b);
+        hdr4.off_bufs          = off_bufs;
+        hdr4.off_relocs        = off_relocs;
+        hdr4.off_graphs        = off_graphs;
+        hdr4.off_jobs          = off_jobs;
+        hdr4.off_patches       = off_patches;
+        hdr4.off_chain_steps   = off_chain_steps;
+        hdr4.off_payload       = off_payload;
+        hdr4.bid_posb          = bid_posb;
+        hdr4.bid_ple_tok       = bid_ple_tok;
+        hdr4.bid_cs_local      = bid_cs_local;
+        hdr4.bid_cs_global     = bid_cs_global;
+        hdr4.tmax_rope         = TMAX_ROPE;
+        hdr4.head_n_npu        = hdr_head_n_npu;
+        hdr4.rope_theta_local  = rope_theta_local;
+        hdr4.rope_theta_global = rope_theta_global;
+    } else {
+        memcpy(hdr3.magic, TRIPI_NPU_G4_MAGIC, 8);
+        hdr3.version           = 1u;
+        hdr3.header_bytes      = (uint32_t)sizeof(hdr3);
+        hdr3.nl                = NL;
+        hdr3.H                 = H;
+        hdr3.PLE               = PLE;
+        hdr3.vocab             = vocab;
+        hdr3.kv_is_f16         = 1;
+        hdr3.global_kv_window  = GLOBAL_WIN;
+        hdr3.global_kv_sinks   = GLOBAL_SINK;
+        hdr3.local_kv_ring     = LOCAL_RING;
+        hdr3.global_kv_ring    = GLOBAL_RING;
+        hdr3.n_kv_layers       = own_lim;
+        hdr3.n_aux_layers      = eff_n_aux;
+        hdr3.n_bufs            = n_bufs;
+        hdr3.n_relocs          = n_relocs;
+        hdr3.n_graphs          = n_graphs;
+        hdr3.n_jobs            = n_jobs;
+        hdr3.n_patches         = 0;
+        hdr3.n_chain_steps     = step_list.n;
+        hdr3.bid_gm            = tripi_v3_bundle_gm_bid(b);
+        hdr3.bid_x_in          = bid_x_in;
+        hdr3.bid_ple_in        = bid_ple_in;
+        hdr3.bid_h_out         = bid_h_out;
+        hdr3.bid_x_l14         = bid_x_l14;
+        hdr3.bid_req_lines     = bid_req_lines;
+        hdr3.bid_ack_word      = bid_ack_word;
+        hdr3.bid_head_out      = bid_head_out;
+        for (int i = 0; i < 16; i++) {
+            hdr3.bid_kv_k[i] = bid_kv_k[i];
+            hdr3.bid_kv_v[i] = bid_kv_v[i];
+        }
+        for (int i = 0; i < 8; i++) {
+            hdr3.bid_aux[i]    = bid_aux[i];
+            hdr3.aux_layers[i] = aux_layers[i];
+        }
+        hdr3.gm_text_pages     = tripi_v3_bundle_gm_text_pages(b);
+        hdr3.preload_tcb_bid   = tripi_v3_bundle_preload_tcb_bid(b);
+        hdr3.preload_tcb_off   = tripi_v3_bundle_preload_tcb_off(b);
+        hdr3.preload_ntasks    = tripi_v3_bundle_preload_ntasks(b);
+        hdr3.off_bufs          = off_bufs;
+        hdr3.off_relocs        = off_relocs;
+        hdr3.off_graphs        = off_graphs;
+        hdr3.off_jobs          = off_jobs;
+        hdr3.off_patches       = off_patches;
+        hdr3.off_chain_steps   = off_chain_steps;
+        hdr3.off_payload       = off_payload;
+        hdr3.bid_posb          = bid_posb;
+        hdr3.bid_ple_tok       = bid_ple_tok;
+        hdr3.bid_cs_local      = bid_cs_local;
+        hdr3.bid_cs_global     = bid_cs_global;
+        hdr3.tmax_rope         = TMAX_ROPE;
+        hdr3.head_n_npu        = hdr_head_n_npu;
+        hdr3.rope_theta_local  = rope_theta_local;
+        hdr3.rope_theta_global = rope_theta_global;
+    }
 
     const char *bname = split_mode ? "tripi_gemma4_split.tnpu" : "tripi_gemma4.tnpu";
     char out_p[1024], tmp_p[1060];
@@ -2567,14 +2861,18 @@ static int build_gemma4_tnpu(const char *cache_dir, const char *gguf_override,
         if ((sz) > 0) { if (write_all_fd(fd, (ptr), (size_t)(sz)) != 0) goto io_err_g4; cur += (sz); } \
     } while (0)
 
-    if (write_all_fd(fd, &hdr, sizeof(hdr)) != 0) goto io_err_g4;
-    cur = sizeof(hdr);
-    WR_SEC(tripi_v3_bundle_bufs(b),   (uint64_t)n_bufs      * sizeof(TriPiNpuBufDesc),     hdr.off_bufs);
-    WR_SEC(tripi_v3_bundle_relocs(b), (uint64_t)n_relocs    * sizeof(TriPiNpuReloc),       hdr.off_relocs);
-    WR_SEC(graphs,                    (uint64_t)n_graphs    * sizeof(TriPiG4GraphDesc),    hdr.off_graphs);
-    WR_SEC(tripi_v3_bundle_jobs(b),   (uint64_t)n_jobs      * sizeof(TriPiNpuJobDesc),     hdr.off_jobs);
-    WR_SEC(step_list.items,           (uint64_t)step_list.n * sizeof(TriPiG4ChainStepDesc), hdr.off_chain_steps);
-    WR_SEC(pay,                       pay_len,                                             hdr.off_payload);
+    if (emit_v4) {
+        if (write_all_fd(fd, &hdr4, sizeof(hdr4)) != 0) goto io_err_g4;
+    } else {
+        if (write_all_fd(fd, &hdr3, sizeof(hdr3)) != 0) goto io_err_g4;
+    }
+    cur = (uint64_t)hdr_sz;
+    WR_SEC(tripi_v3_bundle_bufs(b),   (uint64_t)n_bufs      * sizeof(TriPiNpuBufDesc),     off_bufs);
+    WR_SEC(tripi_v3_bundle_relocs(b), (uint64_t)n_relocs    * sizeof(TriPiNpuReloc),       off_relocs);
+    WR_SEC(graphs,                    (uint64_t)n_graphs    * sizeof(TriPiG4GraphDesc),    off_graphs);
+    WR_SEC(tripi_v3_bundle_jobs(b),   (uint64_t)n_jobs      * sizeof(TriPiNpuJobDesc),     off_jobs);
+    WR_SEC(step_list.items,           (uint64_t)step_list.n * sizeof(TriPiG4ChainStepDesc), off_chain_steps);
+    WR_SEC(pay,                       pay_len,                                             off_payload);
     #undef WR_SEC
 
     fsync(fd);
@@ -2584,13 +2882,15 @@ static int build_gemma4_tnpu(const char *cache_dir, const char *gguf_override,
     tripi_v3_bundle_destroy(b);
     tripi_json_free(root);
 
-    TriPiG4BundleHeader vh;
-    if (tripi_npu_g4_validate_file(cache_dir, bname, &vh, err, sizeof(err)) != 0) {
-        fprintf(stderr, "tripi-build-tnpu: TNPU0003 self-validation failed: %s\n", err);
+    TriPiG4BundleHeaderV4 vh;
+    if (tripi_npu_g4_validate_file_v4(cache_dir, bname, &vh, err, sizeof(err)) != 0) {
+        fprintf(stderr, "tripi-build-tnpu: %s self-validation failed: %s\n",
+                emit_v4 ? "TNPU0004" : "TNPU0003", err);
         return -1;
     }
-    fprintf(stderr, "[tripi-build-tnpu] OK: wrote & validated %s (%.2f MiB, bufs=%u, relocs=%u, graphs=%u, jobs=%u, steps=%u, gm_pages=%u)\n",
-            out_p, (double)cur / (1024.0 * 1024.0), vh.n_bufs, vh.n_relocs, vh.n_graphs, vh.n_jobs, vh.n_chain_steps, vh.gm_text_pages);
+    fprintf(stderr, "[tripi-build-tnpu] OK: wrote & validated %s (%s, %.2f MiB, bufs=%u, relocs=%u, graphs=%u, jobs=%u, steps=%u, gm_pages=%u)\n",
+            out_p, emit_v4 ? "TNPU0004" : "TNPU0003", (double)cur / (1024.0 * 1024.0),
+            vh.n_bufs, vh.n_relocs, vh.n_graphs, vh.n_jobs, vh.n_chain_steps, vh.gm_text_pages);
     return 0;
 
 io_err_g4:
@@ -3258,7 +3558,7 @@ int main(int argc, char **argv) {
     const char *out_path = NULL;
     const char *geoms_str = NULL;
     const char *ladder_str = NULL;
-    const char *aux_str = "1,11,21,31,33";
+    const char *aux_str = NULL;
     MoeBuildCfg moe_cfg;
     memset(&moe_cfg, 0, sizeof(moe_cfg));
     bool use_gm = true;
@@ -3328,9 +3628,12 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "gemma4") == 0) {
         int gl[TRIPI_NPU_MAX_GEOMS], al[8];
         int ng = parse_int_csv(geoms_str ? geoms_str : (split_mode ? "1,4,8,12,24,48" : "1,4,8,12"), gl, TRIPI_NPU_MAX_GEOMS);
-        int na = (aux_str && aux_str[0] && strcmp(aux_str, "none") != 0) ? parse_int_csv(aux_str, al, 8) : 0;
+        int na = -1;
+        if (aux_str != NULL) {
+            na = (aux_str[0] && strcmp(aux_str, "none") != 0) ? parse_int_csv(aux_str, al, 8) : 0;
+            if (na < 0) { fprintf(stderr, "invalid --aux\n"); return 1; }
+        }
         if (ng <= 0) { fprintf(stderr, "invalid --geoms\n"); return 1; }
-        if (na < 0)  { fprintf(stderr, "invalid --aux\n"); return 1; }
         return build_gemma4_tnpu(cache_dir, gguf_path, gl, ng, al, na, use_gm, split_mode) == 0 ? 0 : 1;
     }
 

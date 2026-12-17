@@ -1,0 +1,56 @@
+# Changelog
+
+All notable changes to TriPi are documented in this file.
+
+## Unreleased
+
+### Added
+- **Six New Model Architectures & 5-Complex Acceleration:**
+  - **Matilda Quokka 1 (`40B`, `96L` hybrid GDN + Gated-Attn + FP32 Affine Relay):** Full GGUF loader, post-L43 FP32 affine relay (`tripi_v2.c`), 3-Way Zhouyi V3 NPU (`dense-q4t`, `ff_npu=5376`) + Mali-G720 GPU LM Head + 7x/8x A720 execution (`6.79 pp512` `+10.8%`, `1.82 tok/s` chat `tg128` GeoMean `+9.0%`, `-3.1 GiB` host RSS).
+  - **Nanbeige4.3-3B (`22L` `num_loops=2` + inter-loop norm -> `44` effective layers):** Native 2-loop dense execution, exact max-heap SentencePiece BPE-by-score tokenizer (`csrc/tripi_tokenizer.c`), 3-Way Zhouyi V3 NPU FFN pack (`ff_npu=6144`) + Mali-G720 GPU LM Head + official `Nanbeige4.3-3B-DFlash2` speculation (`56.07 pp512` `+33.9%`, `13.77* tok/s` chat `tg128` GeoMean `+55.6%`, `14.62*` math).
+  - **LFM3-1.7B (`24L` hybrid 7-tap ShortConv + SWA/Full GQA):** 7-tap ShortConv state kernel, sandwich norms, scalar `attn_gate`, partial RoPE (`rope_freqs.weight`), and `QAD-Q4_0` (`239.15 pp512`, `36.39 tok/s` GeoMean, `1.15 GiB` RSS) / `Q4_K_M` (`209.77 / 33.50`) / `Q8_0` support.
+  - **NVIDIA Nemotron-3.5-Bolt-E4B-4GB (`42L` Gemma-4 E4B `TNPU0004` + Vision + DFlash):** Generalized `TNPU0004` Gemma-4 E4B NPU bundle (`42L`, `own=24`, `H=2560`, `FF=10240`, `PLE=256`, `vsame=false`, `softcap=30.0`), 3-way `Q4_g128` NPU+GPU+CPU LM head (`M=1..12`), `proj_dim=2560` vision pipeline, and native `DFlash` drafter (`243.24 pp512` plain, `20.77* tok/s` chat `tg128` GeoMean with DFlash `k=3`).
+  - **FLUNG-8B (`34L` TextDiT Continuous-Latent Flow-Matching Block-Diffusion):** Dedicated semi-autoregressive block-diffusion engine (`csrc/tripi_flung.c`, `L=128` latent blocks, 32/64-step ODE denoising with early stable-stop), `Q5_1`/`Q4_1` quant kernels, and balanced `flung-q4t` Zhouyi V3 NPU offload (`ff_npu=1536, attn_npu=1536, wo_npu=0`: `76.09 pp512`, `1.92 tok/s` `tg128` NPU / `2.43` CPU GeoMean).
+  - **ZAYA1.5-8B-Diffusion (`40L` `16E top-1` CCA + EDA + Skip-Expert MoE):** Compressed Convolutional Attention (CCA), pre-folded residual scaling, nonlinear cross-layer EDA router with 17th skip-expert class (`169.70 pp512`, `29.38 tok/s` GeoMean CPU), `TNPU0001` NPU prefill offload (`split_e=8`) + Mali-G720 GPU LM head (`26.86 tok/s`), and opt-in lossless `single_forward` parallel diffusion (`8.00* tok/s`, `tau=1.95`, `--draft-heads` / `TRIPI_ZAYA_SF=1`).
+- **Verification & Benchmarks:** Added `six_models_architectures` test (`18/18` ASan+UBSan `make sanitize` PASS, `35/35` `make strict-test` PASS), consolidated all fleet scoreboards into a single canonical `bench/scoreboard.json` (`22` models, `63/63` targets PASS, `0` skipped, `0` failed, `0` NPU fallbacks), and added comma-separated `--filter` support to `tripi-bench`.
+
+### Fixed
+- **Zhouyi V3 `pnss_nrb` / `pnap_nrb` VLIW Loop-Unroll Blowup (`csrc/tripi_g4_kernels.c`):** Vectorized `pnss_nrb` to 6 `float8` registers with `NOUNROLL`, preventing LLVM 11 assembly blowup (`120K -> ~200` lines), fixing `M=48` Nemotron Bolt prefill and vision output.
+- **Gemma-4 Cold 3-Way LM Head & `M=9..12` Guard (`csrc/tripi_gemma4.c`, `csrc/tripi_cix.c`):** Switched `q4t` cold LM head initialization to `tripi_head_init_q4_g128_3way` (full `M=1..12` Valhall `Q4_g128` 3-way GPU head with coherent flag-spin), added `M=9..12` CPU-folding for legacy `Q8_0` GPU heads, and guarded `S.cbs[M] != VK_NULL_HANDLE` in `tripi_head_launch`/`tripi_head_wait`.
+- **ZAYA1.5 `single_forward` RoPE Offset (`csrc/tripi_engine_c.c`):** Fixed relative vs absolute `pos_arr` passed into `tripi_v2_moe_set_solospec_mask`.
+- **CLI Lazy NPU Telemetry (`csrc/tripi_cli.c`):** Refreshed `tripi_engine_info()` after generation so `--bench` JSON reports lazy-initialized `has_npu` accurately.
+
+---
+
+## v1.2.0
+
+### Added
+- **Native LoopRes Recurrent-Depth Architecture (`sabicap/sabi-noema-1.5`):** Full fail-closed LoopRes `R=2` (`L16..48` -> `96` effective layers) across CPU (`libtripi_v2.so`), 3-Way Zhouyi V3 NPU + Mali-G720 GPU Head (`csrc/tripi_dense27b.c`, zero extra WBUF RAM via `47 -> 16` ping-pong wrap, directly compatible with Qwen3.8-27B's weight-free `TNPU0002` graph), and stock `Qwen3.8-27B-DFlash2` speculation (`10.12 tok/s pp512` plain / `10.00` spec, `3.91* tok/s` chat `tg128` GeoMean, `5.05*` math, `16/16` exact greedy parity).
+- **Tiled FP32 Depth-Attention Router & Hardened Verification:** 4-token-per-weight-row tiled `a_q`/`b_q` query projections, linear `vld1q_f32_x4` depth-attention value mixing, separate `A_FULL` virtual KV/GDN/conv state rollback and tree-verify replay, chunk-safe `tripi_v2_moe_get_last_x` for `n > 64` GPU-head prefills, fail-closed batch/slot/MoE-NPU guards, `17/17` ASan+UBSan PASS, and `34/34` strict-board tests PASS.
+
+---
+
+## v1.1.0
+
+### Performance
+- **27B Ternary & Dense NPU+Spec Breakthrough (`+26%` to `+52%` GeoMean):** Phase-adaptive `7T <-> 8T` threading (`F9`), calibrated draft widths (`F8`), and 8-core ternary verification eliminate the NPU-vs-decode trade-off:
+  - **Bonsai 2.5 27B** (`NPU + MTP`): `6.38 -> 8.55 tok/s` GeoMean (`+34.0%`, `math 9.37`, `pp512 25.59`).
+  - **Loyal 6GB** (`NPU + DFlash2`): `5.64 -> 8.47 tok/s` GeoMean (`+50.2%`, `math 10.23`, `pp512 25.51`).
+  - **Qwen3.8-27B** (`NPU + GPU + DFlash2`): `4.30 -> 5.42 tok/s` GeoMean (`+26.0%`, `pp512 17.08`).
+- **Fleet-Wide Speculation, Fused Top-K & Auto-MTP Defaults:** Calibrated `drafter_k` lifted **Gemma 4 E2B** DSpark `+24.7%` to `+32.4%` (`42.47 / 38.07 / 28.29 tok/s`) and **Qwen3-30B** DSpark `+35.1%`; fused parallel `Q8_0` top-k logits (`W2`) lifted sampled Gemma-4 `+10.2%` to `+16.8%` with exact parity; `tripi-cli` and `tripi-server` now auto-enable lossless built-in GGUF MTP (Bonsai 2.5 `blk.64`, Qwen4 `blk.40`) on greedy requests (`--no-spec` disables).
+
+### Added & Changed
+- **Serving, Streaming, Vision/Hash & Runtime Kernel Upgrades:** Mixed prefill/decode continuous batching + tamper-checked persistent checkpoints (`0.46 MiB`), dual-priority `demand_q`/`prefetch_q` `io_uring` + `eventfd` NVMe streaming (`gpt-oss-120b` `+8.4% pp512` / `+9.9% tg64` to `4.67 tok/s`), ARMv9 `HWCAP_SHA2` (`8.7x-10.3x` SHA-256 at `1,863 MiB/s`), Mali-G720 `F16`/`Q8_0` vision offload (`-19.6%` Qwen3.8 / `-18.9%` Bonsai), `IQ1_M` / `Q2_K` SMMLA + fused GDN + GQA M=1 Flash-Decoding, and runtime ACPI/DT CPU topology auto-detection (`perf_mode.sh` + runtime core discovery).
+- **Build Graph, Shared-Library ABI, Packaging & MongrelDB `v0.70.1`:** Object-file `-MMD -MP` build (`43` objects vs `99`, `0` warnings), `SONAME` + load-time `tripi_v2_check_abi()`, `-fvisibility=hidden` + explicit linker export maps (`0` symbol preemption), 11 orphan shaders pruned (`32` live), `$ORIGIN`-relative relocatable binaries + safe `make install`/`uninstall`, verified concurrent serving rules, and `MongrelDB v0.70.1`.
+
+---
+
+## v1.0.1 - v1.0.2
+
+- **NPU Tooling, Prebuilt Bundles & Core Kernels:** Added 12 prebuilt weight-free `TNPU0001` (MoE) and `TNPU0002` (Dense-27B) release assets, GGUF-direct Gemma-4 `.tnpu` graph compilation (`tripi-build-tnpu --mode gemma4` without `.npz`), Dense-27B `tscale` enforcement, GQA M=1 Flash-Decoding (`1.8x-3.3x` faster attention at 4K-8K), A520 linear recall vectorization (`3.2x-4.1x`), and zero-alloc warm decode verification.
+
+---
+
+## v1.0.0
+
+- **Initial Public Release:** Standalone C11 + Vulkan SPIR-V 5-complex inference runtime for Orange Pi 6 Plus (CIX P1 / Sky1), covering 15 models / 43 verified benchmark targets (`0` failures, `0` NPU fallbacks), Direct-C `/dev/aipu` Zhouyi V3 NPU replay (`TNPU0001/2/3`), Mali-G720 GPU LM head & ViT, Linlon VPU video decode, `io_uring` NVMe streaming (`gpt-oss-120b`, `Qwen3.8-Flash-Next`), bounded `19.12 MiB` KV + Cortex-A520 MongrelDB recall (`90.0%-100.0%` RULER 128K), continuous batching HTTP/SSE server, and offline NPU/stream packers.

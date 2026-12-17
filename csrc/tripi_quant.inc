@@ -12,7 +12,9 @@
 #define TRIPI_GGML_F32     0
 #define TRIPI_GGML_F16     1
 #define TRIPI_GGML_Q4_0    2
+#define TRIPI_GGML_Q4_1    3
 #define TRIPI_GGML_Q5_0    6
+#define TRIPI_GGML_Q5_1    7
 #define TRIPI_GGML_Q8_0    8
 #define TRIPI_GGML_Q2_K    10
 #define TRIPI_GGML_Q3_K    11
@@ -1359,6 +1361,39 @@ static inline void tripi_dequant_row(const uint8_t * restrict w_row, int ggml_ty
         }
         return;
     }
+    if (ggml_type == TRIPI_GGML_Q4_1) {
+        const int nb = K / 32;
+        for (int b = 0; b < nb; b++) {
+            const uint8_t *wb = w_row + (size_t)b * 20u;
+            uint16_t hd, hm; memcpy(&hd, wb, 2); memcpy(&hm, wb + 2, 2);
+            const float d = tripi_fp16_to_f32(hd), m = tripi_fp16_to_f32(hm);
+            const uint8_t *qs = wb + 4;
+            float *y = out + (size_t)b * 32u;
+            for (int j = 0; j < 16; j++) {
+                y[j]      = d * (float)(qs[j] & 0x0Fu) + m;
+                y[j + 16] = d * (float)(qs[j] >> 4)    + m;
+            }
+        }
+        return;
+    }
+    if (ggml_type == TRIPI_GGML_Q5_1) {
+        const int nb = K / 32;
+        for (int b = 0; b < nb; b++) {
+            const uint8_t *wb = w_row + (size_t)b * 24u;
+            uint16_t hd, hm; uint32_t qh;
+            memcpy(&hd, wb, 2); memcpy(&hm, wb + 2, 2); memcpy(&qh, wb + 4, 4);
+            const float d = tripi_fp16_to_f32(hd), m = tripi_fp16_to_f32(hm);
+            const uint8_t *qs = wb + 8;
+            float *y = out + (size_t)b * 32u;
+            for (int j = 0; j < 16; j++) {
+                const uint8_t xh0 = (uint8_t)(((qh >> j) << 4) & 0x10u);
+                const uint8_t xh1 = (uint8_t)((qh >> (j + 12)) & 0x10u);
+                y[j]      = d * (float)((qs[j] & 0x0Fu) | xh0) + m;
+                y[j + 16] = d * (float)((qs[j] >> 4)    | xh1) + m;
+            }
+        }
+        return;
+    }
     if (ggml_type == TRIPI_GGML_Q2_0 || ggml_type == TRIPI_GGML_PQ2_0) {
         const int qk = (ggml_type == TRIPI_GGML_PQ2_0) ? 128 : 64;
         const int bbytes = 2 + qk / 4;
@@ -1396,7 +1431,9 @@ static inline int tripi_ggml_row_type_supported(int ggml_type, int K) {
         case TRIPI_GGML_F16:
         case TRIPI_GGML_BF16:    be = 1;   break;
         case TRIPI_GGML_Q4_0:
+        case TRIPI_GGML_Q4_1:
         case TRIPI_GGML_Q5_0:
+        case TRIPI_GGML_Q5_1:
         case TRIPI_GGML_Q8_0:
         case TRIPI_GGML_IQ4_NL:
         case TRIPI_GGML_MXFP4:   be = 32;  break;
@@ -1426,7 +1463,9 @@ static inline size_t tripi_ggml_row_bytes(int ggml_type, int K) {
         case TRIPI_GGML_F16:     return (size_t)K * 2;
         case TRIPI_GGML_BF16:    return (size_t)K * 2;
         case TRIPI_GGML_Q4_0:    return (size_t)(K / 32) * 18;
+        case TRIPI_GGML_Q4_1:    return (size_t)(K / 32) * 20;
         case TRIPI_GGML_Q5_0:    return (size_t)(K / 32) * 22;
+        case TRIPI_GGML_Q5_1:    return (size_t)(K / 32) * 24;
         case TRIPI_GGML_Q8_0:    return (size_t)(K / 32) * 34;
         case TRIPI_GGML_Q2_K:    return (size_t)(K / 256) * 84;
         case TRIPI_GGML_Q3_K:    return (size_t)(K / 256) * 110;

@@ -29,6 +29,7 @@ typedef enum {
     TRIPI_FAMILY_QWEN4  = 2,
     TRIPI_FAMILY_GPTOSS = 3,
     TRIPI_FAMILY_GEMMA4 = 4,
+    TRIPI_FAMILY_FLUNG  = 5,
 } TriPiModelFamily;
 
 typedef struct {
@@ -37,6 +38,7 @@ typedef struct {
     const char *mtp_gguf_path;     /* optional standalone MTP GGUF for MoE/Dense-27B */
     const char *drafter_path;      /* optional external DSpark/DFlash/DFlash2 dir or GGUF */
     const char *solospec_dir;      /* optional SoloSpec LoRA adapter dir */
+    const char *draft_heads_path;  /* optional ZAYA1.5 draft-heads.safetensors (auto-discovered if NULL) */
     const char *tstream_path;      /* optional .tstream pack for NVMe streaming */
     const char *npu_cache_dir;     /* optional Zhouyi V3 NPU pack directory (Phase 2) */
     const char *spv_dir;           /* optional SPIR-V shader dir for Mali-G720 GPU head */
@@ -93,6 +95,10 @@ typedef struct {
     TriPiPolicy pld_policy;        /* -1 = auto, 0 = off, 1 = on */
     TriPiPolicy eagle3_policy;     /* -1 = auto, 0 = off, 1 = on */
     TriPiPolicy drafter_policy;    /* -1 = auto, 0 = off, 1 = on */
+    TriPiPolicy zaya_sf_policy;    /* -1 = auto (on if draft-heads loaded), 0 = off, 1 = on */
+    bool        use_zaya_sf;       /* explicit ZAYA1.5 single_forward toggle */
+    int         flung_steps;       /* FLUNG-8B denoiser steps (0 = model default 64) */
+    int         flung_stable_stop; /* FLUNG-8B early-stop streak (< 0 = model default 4, 0 = off) */
     int         max_pf_chunk;      /* 0 = backend physical chunk size, >0 = explicit chunk cap (e.g. 1 for seam tests) */
     const char *const *stop_strings;
     int         n_stop_strings;
@@ -174,12 +180,14 @@ typedef struct {
     bool             has_eagle3;
     bool             has_drafter;
     bool             has_solospec;
+    bool             has_zaya_heads;
     bool             has_gpu_head;
     bool             has_stream;
     bool             has_npu;
     bool             can_batch;
     bool             has_recurrent;
     bool             has_loopres;
+    int32_t          num_loops;
     int32_t          loopres_num_loops;
     int32_t          loopres_loop_start;
     int32_t          loopres_loop_end;

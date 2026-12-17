@@ -430,20 +430,27 @@ int tripi_g4_emit_pnres_cl(int c, int nrb, int real, float eps,
                            uint8_t **out_desc, size_t *out_desc_len,
                            char *err, size_t err_cap) {
     if (real > 12) {
-        if (c <= 0 || (c % 48) != 0 || real != 12 * nrb || (nrb != 2 && nrb != 4)) return -1;
-        int ng = c / 48;
+        if (c <= 0 || (c % 16) != 0 || real != 12 * nrb || (nrb != 2 && nrb != 4)) return -1;
+        int ng = (c + 47) / 48;
+        int tl = 48 * ng - c;
+        int tw = 48 - tl;
         int cb = 2304;
         int xo = cb;
         int so = xo + 12 * 48 * 4;
         int wo = so + 12 * 64;
         if (wo + 48 * 4 > 32704) return -1;
-        TriPiV3DescSpec ds[4] = {
+        TriPiV3DescSpec ds[6] = {
             { 2304u, 0, 0, 0 },
             { (uint32_t)(12 * 48 * 4), (uint32_t)(48 * 4), (uint32_t)(c * 4), (uint32_t)(48 * 4) },
             { 12u * 64u, 0, 0, 0 },
             { 48u * 4u, 0, 0, 0 },
+            { (uint32_t)(12 * tw * 4), (uint32_t)(tw * 4), (uint32_t)(c * 4), (uint32_t)(tw * 4) },
+            { (uint32_t)(tw * 4), 0, 0, 0 },
         };
-        if (tripi_v3_desc_slots(ds, 4, out_desc, out_desc_len) != 0) return -1;
+        if (tripi_v3_desc_slots(ds, tl ? 6 : 4, out_desc, out_desc_len) != 0) return -1;
+
+        char tail_cond[64] = "";
+        if (tl) snprintf(tail_cond, sizeof(tail_cond), "if (g * 48 + s * 16 < %d) ", c);
 
         TriPiV3Sb sb;
         tripi_v3_sb_init(&sb, 6144);
@@ -451,60 +458,119 @@ int tripi_g4_emit_pnres_cl(int c, int nrb, int real, float eps,
         tripi_v3_sb_printf(&sb,
             "__kernel void pnss_nrb(__global float* restrict ss, __global float* restrict ct, __global int* restrict desc, const int core_id) {\n"
             "  int g0 = core_id * %d / 12, g1 = (core_id + 1) * %d / 12;\n"
-            "  for (int rb = 0; rb < %d; rb++) {\n"
-            "    float4 acc[12]; for (int r = 0; r < 12; r++) acc[r] = (float4){0.0f, 0.0f, 0.0f, 0.0f};\n"
-            "    for (int g = g0; g < g1; g++) {\n"
+            "  NOUNROLL for (int rb = 0; rb < %d; rb++) {\n"
+            "    float8 a0 = BC(0.0f), a1 = BC(0.0f), a2 = BC(0.0f), a3 = BC(0.0f), a4 = BC(0.0f), a5 = BC(0.0f);\n"
+            "    NOUNROLL for (int g = g0; g < g1; g++) {\n"
             "      DMA_FILL(0, DESC(desc, 0), 0, (int)(ct + g * %d + rb * 576)); DMA_WAIT(0);\n"
-            "      for (int s = 0; s < 3; s++) {\n"
+            "      NOUNROLL for (int s = 0; s < 3; s++) %s{\n"
             "        __global float* q = LSF(0) + s * 192;\n"
-            "        for (int jt = 0; jt < 4; jt++) for (int r = 0; r < 12; r++) {\n"
-            "          float4 v = *(__global float4*)(q + (r / 4) * 64 + jt * 16 + (r %% 4) * 4); acc[r] += v * v;\n"
+            "        NOUNROLL for (int jt = 0; jt < 4; jt++) {\n"
+            "          __global float* p0 = q + jt * 16;\n"
+            "          float8 v0 = *(__global float8*)(p0 +   0); a0 += v0 * v0;\n"
+            "          float8 v1 = *(__global float8*)(p0 +   8); a1 += v1 * v1;\n"
+            "          float8 v2 = *(__global float8*)(p0 +  64); a2 += v2 * v2;\n"
+            "          float8 v3 = *(__global float8*)(p0 +  72); a3 += v3 * v3;\n"
+            "          float8 v4 = *(__global float8*)(p0 + 128); a4 += v4 * v4;\n"
+            "          float8 v5 = *(__global float8*)(p0 + 136); a5 += v5 * v5;\n"
             "        }\n"
             "      }\n"
             "    }\n"
-            "    float o[16];\n"
-            "    for (int r = 0; r < 16; r++) o[r] = (r < 12) ? (acc[r][0] + acc[r][1] + acc[r][2] + acc[r][3]) : 0.0f;\n"
-            "    for (int r = 0; r < 16; r += 4) *(__global float4*)(ss + (rb * 12 + core_id) * 16 + r) = (float4){o[r], o[r+1], o[r+2], o[r+3]};\n"
+            "    __global float* so = ss + (rb * 12 + core_id) * 16;\n"
+            "    *(__global float4*)(so +  0) = (float4){ a0[0]+a0[1]+a0[2]+a0[3], a0[4]+a0[5]+a0[6]+a0[7], a1[0]+a1[1]+a1[2]+a1[3], a1[4]+a1[5]+a1[6]+a1[7] };\n"
+            "    *(__global float4*)(so +  4) = (float4){ a2[0]+a2[1]+a2[2]+a2[3], a2[4]+a2[5]+a2[6]+a2[7], a3[0]+a3[1]+a3[2]+a3[3], a3[4]+a3[5]+a3[6]+a3[7] };\n"
+            "    *(__global float4*)(so +  8) = (float4){ a4[0]+a4[1]+a4[2]+a4[3], a4[4]+a4[5]+a4[6]+a4[7], a5[0]+a5[1]+a5[2]+a5[3], a5[4]+a5[5]+a5[6]+a5[7] };\n"
+            "    *(__global float4*)(so + 12) = (float4){ 0.0f, 0.0f, 0.0f, 0.0f };\n"
             "  }\n"
             "  DMA_WAIT_ALL();\n"
             "}\n",
-            ng, ng, nrb, nrb * 576);
+            ng, ng, nrb, nrb * 576, tail_cond);
         int rc = tripi_v3_compile_cl(sb.data, out_pnss, err, err_cap);
         tripi_v3_sb_free(&sb);
         if (rc != 0) return rc;
 
-        tripi_v3_sb_init(&sb, 6144);
+        tripi_v3_sb_init(&sb, 8192);
         tripi_v3_sb_puts(&sb, G4_CL_PRELUDE);
-        tripi_v3_sb_printf(&sb,
-            "__kernel void pnap_nrb(__global float* restrict out, __global float* restrict x, __global float* restrict ct, __global float* restrict wv, __global float* restrict ss, __global int* restrict desc, const int core_id) {\n"
-            "  float sc = wv[%d]; float4 s4 = (float4){sc, sc, sc, sc};\n"
-            "  __global float* C = LSF(0); __global float* X = LSF(%d); __global float* S = LSF(%d); __global float* Wl = LSF(%d);\n"
-            "  for (int rb = 0; rb < %d; rb++) {\n"
-            "    float inv[12];\n"
-            "    DMA_FILL(2, DESC(desc, 2), %d, (int)(ss + rb * 192)); DMA_WAIT(2);\n"
-            "    for (int r = 0; r < 12; r++) {\n"
-            "      float sm = 0.0f; for (int t = 0; t < 12; t++) sm += S[t * 16 + r];\n"
-            "      inv[r] = 1.0f / __builtin_sqrtf(sm * %.10ef + %.10ef);\n"
-            "    }\n"
-            "    for (int g = core_id; g < %d; g += 12) {\n"
-            "      DMA_FILL(0, DESC(desc, 0), 0, (int)(ct + g * %d + rb * 576));\n"
-            "      DMA_FILL(1, DESC(desc, 1), %d, (int)(x + rb * 12 * %d + g * 48));\n"
-            "      DMA_FILL(3, DESC(desc, 3), %d, (int)(wv + g * 48));\n"
-            "      DMA_WAIT(0); DMA_WAIT(1); DMA_WAIT(3);\n"
-            "      for (int k = 0; k < 48; k += 4) {\n"
-            "        __global float* q = C + (k / 16) * 192 + ((k %% 16) / 4) * 16;\n"
-            "        float4 w4 = *(__global float4*)(Wl + k);\n"
-            "        for (int r = 0; r < 12; r++) {\n"
-            "          float4 iv = (float4){inv[r], inv[r], inv[r], inv[r]};\n"
-            "          *(__global float4*)(X + r * 48 + k) = (*(__global float4*)(X + r * 48 + k) + *(__global float4*)(q + (r / 4) * 64 + (r %% 4) * 4) * iv * w4) * s4;\n"
-            "        }\n"
-            "      }\n"
-            "      DMA_DRAIN(3, DESC(desc, 1), %d, (int)(out + rb * 12 * %d + g * 48)); DMA_WAIT(3);\n"
-            "    }\n"
-            "  }\n"
-            "  DMA_WAIT_ALL();\n"
-            "}\n",
-            c, xo, so, wo, nrb, so, 1.0 / (double)c, (double)eps, ng, nrb * 576, xo, c, wo, xo, c);
+        if (tl) {
+            tripi_v3_sb_printf(&sb,
+                "__kernel void pnap_nrb(__global float* restrict out, __global float* restrict x, __global float* restrict ct, __global float* restrict wv, __global float* restrict ss, __global int* restrict desc, const int core_id) {\n"
+                "  float sc = wv[%d]; float4 s4 = (float4){sc, sc, sc, sc};\n"
+                "  __global float* C = LSF(0); __global float* X = LSF(%d); __global float* S = LSF(%d); __global float* Wl = LSF(%d);\n"
+                "  NOUNROLL for (int rb = 0; rb < %d; rb++) {\n"
+                "    float inv[12];\n"
+                "    DMA_FILL(2, DESC(desc, 2), %d, (int)(ss + rb * 192)); DMA_WAIT(2);\n"
+                "    NOUNROLL for (int r = 0; r < 12; r++) {\n"
+                "      float sm = 0.0f; for (int t = 0; t < 12; t++) sm += S[t * 16 + r];\n"
+                "      inv[r] = 1.0f / __builtin_sqrtf(sm * %.10ef + %.10ef);\n"
+                "    }\n"
+                "    NOUNROLL for (int g = core_id; g < %d; g += 12) {\n"
+                "      if (g == %d) {\n"
+                "        DMA_FILL(0, DESC(desc, 0), 0, (int)(ct + g * %d + rb * 576));\n"
+                "        DMA_FILL(1, DESC(desc, 4), %d, (int)(x + rb * 12 * %d + g * 48));\n"
+                "        DMA_FILL(3, DESC(desc, 5), %d, (int)(wv + g * 48));\n"
+                "        DMA_WAIT(0); DMA_WAIT(1); DMA_WAIT(3);\n"
+                "        NOUNROLL for (int k = 0; k < %d; k += 4) {\n"
+                "          __global float* q = C + (k / 16) * 192 + ((k %% 16) / 4) * 16;\n"
+                "          float4 w4 = *(__global float4*)(Wl + k);\n"
+                "          NOUNROLL for (int r = 0; r < 12; r++) {\n"
+                "            float4 iv = (float4){inv[r], inv[r], inv[r], inv[r]};\n"
+                "            *(__global float4*)(X + r * %d + k) = (*(__global float4*)(X + r * %d + k) + *(__global float4*)(q + (r / 4) * 64 + (r %% 4) * 4) * iv * w4) * s4;\n"
+                "          }\n"
+                "        }\n"
+                "        DMA_DRAIN(3, DESC(desc, 4), %d, (int)(out + rb * 12 * %d + g * 48)); DMA_WAIT(3);\n"
+                "      } else {\n"
+                "        DMA_FILL(0, DESC(desc, 0), 0, (int)(ct + g * %d + rb * 576));\n"
+                "        DMA_FILL(1, DESC(desc, 1), %d, (int)(x + rb * 12 * %d + g * 48));\n"
+                "        DMA_FILL(3, DESC(desc, 3), %d, (int)(wv + g * 48));\n"
+                "        DMA_WAIT(0); DMA_WAIT(1); DMA_WAIT(3);\n"
+                "        NOUNROLL for (int k = 0; k < 48; k += 4) {\n"
+                "          __global float* q = C + (k / 16) * 192 + ((k %% 16) / 4) * 16;\n"
+                "          float4 w4 = *(__global float4*)(Wl + k);\n"
+                "          NOUNROLL for (int r = 0; r < 12; r++) {\n"
+                "            float4 iv = (float4){inv[r], inv[r], inv[r], inv[r]};\n"
+                "            *(__global float4*)(X + r * 48 + k) = (*(__global float4*)(X + r * 48 + k) + *(__global float4*)(q + (r / 4) * 64 + (r %% 4) * 4) * iv * w4) * s4;\n"
+                "          }\n"
+                "        }\n"
+                "        DMA_DRAIN(3, DESC(desc, 1), %d, (int)(out + rb * 12 * %d + g * 48)); DMA_WAIT(3);\n"
+                "      }\n"
+                "    }\n"
+                "  }\n"
+                "  DMA_WAIT_ALL();\n"
+                "}\n",
+                c, xo, so, wo, nrb, so, 1.0 / (double)c, (double)eps, ng, ng - 1,
+                nrb * 576, xo, c, wo, tw, tw, tw, xo, c,
+                nrb * 576, xo, c, wo, xo, c);
+        } else {
+            tripi_v3_sb_printf(&sb,
+                "__kernel void pnap_nrb(__global float* restrict out, __global float* restrict x, __global float* restrict ct, __global float* restrict wv, __global float* restrict ss, __global int* restrict desc, const int core_id) {\n"
+                "  float sc = wv[%d]; float4 s4 = (float4){sc, sc, sc, sc};\n"
+                "  __global float* C = LSF(0); __global float* X = LSF(%d); __global float* S = LSF(%d); __global float* Wl = LSF(%d);\n"
+                "  NOUNROLL for (int rb = 0; rb < %d; rb++) {\n"
+                "    float inv[12];\n"
+                "    DMA_FILL(2, DESC(desc, 2), %d, (int)(ss + rb * 192)); DMA_WAIT(2);\n"
+                "    NOUNROLL for (int r = 0; r < 12; r++) {\n"
+                "      float sm = 0.0f; for (int t = 0; t < 12; t++) sm += S[t * 16 + r];\n"
+                "      inv[r] = 1.0f / __builtin_sqrtf(sm * %.10ef + %.10ef);\n"
+                "    }\n"
+                "    NOUNROLL for (int g = core_id; g < %d; g += 12) {\n"
+                "      DMA_FILL(0, DESC(desc, 0), 0, (int)(ct + g * %d + rb * 576));\n"
+                "      DMA_FILL(1, DESC(desc, 1), %d, (int)(x + rb * 12 * %d + g * 48));\n"
+                "      DMA_FILL(3, DESC(desc, 3), %d, (int)(wv + g * 48));\n"
+                "      DMA_WAIT(0); DMA_WAIT(1); DMA_WAIT(3);\n"
+                "      NOUNROLL for (int k = 0; k < 48; k += 4) {\n"
+                "        __global float* q = C + (k / 16) * 192 + ((k %% 16) / 4) * 16;\n"
+                "        float4 w4 = *(__global float4*)(Wl + k);\n"
+                "        NOUNROLL for (int r = 0; r < 12; r++) {\n"
+                "          float4 iv = (float4){inv[r], inv[r], inv[r], inv[r]};\n"
+                "          *(__global float4*)(X + r * 48 + k) = (*(__global float4*)(X + r * 48 + k) + *(__global float4*)(q + (r / 4) * 64 + (r %% 4) * 4) * iv * w4) * s4;\n"
+                "        }\n"
+                "      }\n"
+                "      DMA_DRAIN(3, DESC(desc, 1), %d, (int)(out + rb * 12 * %d + g * 48)); DMA_WAIT(3);\n"
+                "    }\n"
+                "  }\n"
+                "  DMA_WAIT_ALL();\n"
+                "}\n",
+                c, xo, so, wo, nrb, so, 1.0 / (double)c, (double)eps, ng, nrb * 576, xo, c, wo, xo, c);
+        }
         rc = tripi_v3_compile_cl(sb.data, out_pnap, err, err_cap);
         tripi_v3_sb_free(&sb);
         return rc;
@@ -562,9 +628,9 @@ int tripi_g4_emit_pnres_cl(int c, int nrb, int real, float eps,
         "  float4 acc[%d]; for (int r = 0; r < %d; r++) acc[r] = (float4){0.0f, 0.0f, 0.0f, 0.0f};\n"
         "  if (gn > 0) {\n"
         "    DMA_FILL(0, DESC(desc, gn - 1), 0, (int)(ct + g0 * %d)); DMA_WAIT(0);\n"
-        "    for (int gg = 0; gg < gn; gg++) for (int s = 0; s < 3; s++) %s{\n"
+        "    NOUNROLL for (int gg = 0; gg < gn; gg++) NOUNROLL for (int s = 0; s < 3; s++) %s{\n"
         "      __global float* q = LSF(0) + (gg * %d + s) * %d;\n"
-        "      for (int jt = 0; jt < 4; jt++) for (int r = 0; r < %d; r++) {\n"
+        "      NOUNROLL for (int jt = 0; jt < 4; jt++) for (int r = 0; r < %d; r++) {\n"
         "        float4 v = *(__global float4*)(q + (r / 4) * 64 + jt * 16 + (r %% 4) * 4); acc[r] += v * v;\n"
         "      }\n"
         "    }\n"

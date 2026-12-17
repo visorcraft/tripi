@@ -14,12 +14,13 @@
 static const char SPIECE_UNDERLINE[3] = { (char)0xE2, (char)0x96, (char)0x81 };
 
 static const char *const KNOWN_SPECIALS[] = {
-    "<|im_start|>", "<|im_end|>", "<|endoftext|>",
+    "<|im_start|>", "<|im_end|>", "<|endoftext|>", "<|startoftext|>",
     "<|begin_of_text|>", "<|end_of_text|>",
     "<|start_header_id|>", "<|end_header_id|>",
     "<|eot_id|>", "<|eom_id|>",
     "<start_of_turn>", "<end_of_turn>",
-    "<|turn>", "<turn|>", "<|thought>", "<thought|>",
+    "<|turn>", "<turn|>", "<|think|>", "<|thought>", "<thought|>",
+    "<|channel>", "<channel|>",
     "<think>", "</think>", "<tool_call>", "</tool_call>",
     "<|vision_start|>", "<|vision_end|>", "<|image_pad|>", "<|video_pad|>",
     "<|image>", "<|image|>", "<image|>", "<|video>", "<video|>",
@@ -104,8 +105,10 @@ struct TriPiTokenizer {
     int32_t       eot_id;
     int32_t       pad_id;
     int32_t       unk_id;
+    int32_t       mask_id;
     bool          add_bos;
     bool          add_space_prefix;
+    bool          spm_is_bpe;  /* SentencePiece BPE by scores[] (-rank), e.g. llama/mistral/nanbeige/ernie */
 };
 
 static inline uint64_t fnv1a_mem(const void *p, size_t n) {
@@ -259,10 +262,12 @@ static bool str_in_list(const char *s, const char *const *lst) {
 }
 
 static bool arch_default_add_bos(const char *arch, TriPiTokMode mode) {
-    if (strcmp(arch, "llama") == 0 || strcmp(arch, "gemma4") == 0 || strcmp(arch, "ernie4_5") == 0) return true;
+    if (strcmp(arch, "llama") == 0 || strcmp(arch, "gemma4") == 0 || strcmp(arch, "ernie4_5") == 0 ||
+        strcmp(arch, "nanbeige") == 0 || strcmp(arch, "zaya1") == 0) return true;
     if (strcmp(arch, "qwen2") == 0 || strcmp(arch, "qwen3") == 0 || strcmp(arch, "qwen3moe") == 0 ||
         strcmp(arch, "qwen35") == 0 || strcmp(arch, "qwen35moe") == 0 || strcmp(arch, "qwen4exp") == 0 ||
-        strcmp(arch, "smallthinker") == 0 || strcmp(arch, "lfm2moe") == 0 || strcmp(arch, "gpt-oss") == 0) {
+        strcmp(arch, "quokka") == 0 || strcmp(arch, "smallthinker") == 0 || strcmp(arch, "lfm2moe") == 0 ||
+        strcmp(arch, "lfm3") == 0 || strcmp(arch, "flung") == 0 || strcmp(arch, "gpt-oss") == 0) {
         return false;
     }
     return (mode == TRIPI_TOK_MODE_SPM || mode == TRIPI_TOK_MODE_SPM_BPE);
@@ -447,6 +452,7 @@ TriPiTokenizer *tripi_tok_from_gguf(const TriPiGguf *g) {
     tok->eos_id = (int32_t)tripi_gguf_get_i64(g, "tokenizer.ggml.eos_token_id", -1);
     tok->eot_id = (int32_t)tripi_gguf_get_i64(g, "tokenizer.ggml.eot_token_id", -1);
     tok->pad_id = (int32_t)tripi_gguf_get_i64(g, "tokenizer.ggml.padding_token_id", -1);
+    tok->mask_id = (int32_t)tripi_gguf_get_i64(g, "tokenizer.ggml.mask_token_id", -1);
     int32_t unk = (int32_t)tripi_gguf_get_i64(g, "tokenizer.ggml.unknown_token_id", 0);
     tok->unk_id = (unk >= 0 && unk < V) ? unk : 0;
 
@@ -515,9 +521,23 @@ TriPiTokenizer *tripi_tok_from_gguf(const TriPiGguf *g) {
     }
     free(is_ctrl);
 
-    /* SPM max byte length + compact open-addressed byte trie (F13) */
+    /* Detect SentencePiece BPE-by-score (llama.cpp LLAMA_VOCAB_TYPE_SPM: scores are -merge_rank).
+     * Unigram Viterbi is only used for t5/ugm models or small log-prob tables without BPE rank scores. */
+    if (tok->mode == TRIPI_TOK_MODE_SPM && tok->scores) {
+        float min_sc = 0.0f;
+        for (int32_t i = 0; i < V; i++) {
+            if (tok->scores[i] < min_sc) min_sc = tok->scores[i];
+        }
+        bool is_ugm = (strcasecmp(mtype, "t5") == 0 || strcasecmp(mtype, "ugm") == 0 ||
+                       strcasecmp(mtype, "unigram") == 0);
+        if (!is_ugm && (strcasecmp(mtype, "llama") == 0 || min_sc < -100.0f)) {
+            tok->spm_is_bpe = true;
+        }
+    }
+
+    /* SPM max byte length + compact open-addressed byte trie (F13, Unigram Viterbi only) */
     tok->max_spm_bytes = 1;
-    if (tok->mode == TRIPI_TOK_MODE_SPM) {
+    if (tok->mode == TRIPI_TOK_MODE_SPM && !tok->spm_is_bpe) {
         size_t tot_spm_bytes = 0;
         for (int32_t i = 0; i < V; i++) {
             if (tok->tok_len[i] == 0 || tok->byte_id_to_val[i] >= 0) continue;
@@ -644,6 +664,7 @@ int32_t      tripi_tok_eos_id(const TriPiTokenizer *tok) { return tok ? tok->eos
 int32_t      tripi_tok_eot_id(const TriPiTokenizer *tok) { return tok ? tok->eot_id : -1; }
 int32_t      tripi_tok_pad_id(const TriPiTokenizer *tok) { return tok ? tok->pad_id : -1; }
 int32_t      tripi_tok_unk_id(const TriPiTokenizer *tok) { return tok ? tok->unk_id : 0; }
+int32_t      tripi_tok_mask_id(const TriPiTokenizer *tok) { return tok ? tok->mask_id : -1; }
 bool         tripi_tok_add_bos_default(const TriPiTokenizer *tok) { return tok ? tok->add_bos : false; }
 const char  *tripi_tok_arch(const TriPiTokenizer *tok) { return tok ? tok->arch : ""; }
 
@@ -1320,12 +1341,156 @@ static void encode_spm_viterbi_segment(const TriPiTokenizer *tok, const char *te
     free(norm);
 }
 
+typedef struct {
+    float    score;
+    int32_t  left;
+    int32_t  right;
+    uint32_t alen;
+    uint32_t blen;
+} SpmCand;
+
+static inline bool spm_cand_better(const SpmCand *a, const SpmCand *b) {
+    if (a->score != b->score) return a->score > b->score;
+    return a->left < b->left;
+}
+
+static void spm_heap_push(SpmCand **heap, int *sz, int *cap, SpmCand c) {
+    if (*sz >= *cap) {
+        int ncap = (*cap == 0) ? 256 : (*cap * 2);
+        SpmCand *nh = (SpmCand *)realloc(*heap, (size_t)ncap * sizeof(SpmCand));
+        if (!nh) return;
+        *heap = nh;
+        *cap  = ncap;
+    }
+    int idx = (*sz)++;
+    SpmCand *h = *heap;
+    while (idx > 0) {
+        int par = (idx - 1) >> 1;
+        if (!spm_cand_better(&c, &h[par])) break;
+        h[idx] = h[par];
+        idx = par;
+    }
+    h[idx] = c;
+}
+
+static SpmCand spm_heap_pop(SpmCand *h, int *sz) {
+    SpmCand top = h[0];
+    int n = --(*sz);
+    if (n > 0) {
+        SpmCand last = h[n];
+        int idx = 0;
+        for (;;) {
+            int l = (idx << 1) + 1;
+            if (l >= n) break;
+            int r = l + 1;
+            int best = (r < n && spm_cand_better(&h[r], &h[l])) ? r : l;
+            if (!spm_cand_better(&h[best], &last)) break;
+            h[idx] = h[best];
+            idx = best;
+        }
+        h[idx] = last;
+    }
+    return top;
+}
+
+static inline bool spm_bpe_token_valid(const TriPiTokenizer *tok, int32_t tid) {
+    if (tid < 0 || tid >= tok->vocab_size) return false;
+    if (tok->byte_id_to_val[tid] >= 0) return false;
+    if (tok->is_special_id[tid]) return false;
+    if (tok->tok_types && (tok->tok_types[tid] == 3 || tok->tok_types[tid] == 5)) return false;
+    return true;
+}
+
+/* Exact SentencePiece BPE-by-score (llama.cpp LLAMA_VOCAB_TYPE_SPM: scores[] = -merge_rank). */
+static void encode_spm_score_bpe_segment(const TriPiTokenizer *tok, const char *text, size_t len, bool prepend_space, IntVec *out) {
+    if (len == 0) return;
+    size_t nlen = 0;
+    char *norm = spiece_normalize(text, len, prepend_space && tok->add_space_prefix, &nlen);
+    if (!norm) return;
+
+    BpeSym *syms = (BpeSym *)malloc((nlen + 1) * sizeof(BpeSym));
+    if (!syms) { free(norm); return; }
+    int n_syms = 0;
+    for (size_t p = 0; p < nlen; ) {
+        uint32_t cp = 0;
+        size_t cl = utf8_decode_one(norm + p, nlen - p, &cp);
+        syms[n_syms].off  = (uint32_t)p;
+        syms[n_syms].len  = (uint32_t)cl;
+        syms[n_syms].prev = n_syms - 1;
+        syms[n_syms].next = n_syms + 1;
+        n_syms++;
+        p += cl;
+    }
+    if (n_syms == 0) { free(syms); free(norm); return; }
+    syms[n_syms - 1].next = -1;
+
+    int hcap = n_syms * 2 + 16;
+    int hsz = 0;
+    SpmCand *heap = (SpmCand *)malloc((size_t)hcap * sizeof(SpmCand));
+    if (heap) {
+        for (int i = 0; i >= 0; i = syms[i].next) {
+            int j = syms[i].next;
+            if (j < 0) break;
+            int32_t tid = tok_lookup(tok, norm + syms[i].off, syms[i].len + syms[j].len);
+            if (spm_bpe_token_valid(tok, tid)) {
+                SpmCand c = { tok->scores[tid], i, j, syms[i].len, syms[j].len };
+                spm_heap_push(&heap, &hsz, &hcap, c);
+            }
+        }
+        while (hsz > 0) {
+            SpmCand top = spm_heap_pop(heap, &hsz);
+            int i = top.left;
+            int j = top.right;
+            if (syms[i].len != top.alen || syms[i].next != j || syms[j].len != top.blen) continue;
+
+            syms[i].len += syms[j].len;
+            syms[j].len = 0;
+            int jn = syms[j].next;
+            syms[i].next = jn;
+            if (jn >= 0) syms[jn].prev = i;
+
+            int ip = syms[i].prev;
+            if (ip >= 0 && syms[ip].len > 0) {
+                int32_t tid = tok_lookup(tok, norm + syms[ip].off, syms[ip].len + syms[i].len);
+                if (spm_bpe_token_valid(tok, tid)) {
+                    SpmCand nc = { tok->scores[tid], ip, i, syms[ip].len, syms[i].len };
+                    spm_heap_push(&heap, &hsz, &hcap, nc);
+                }
+            }
+            if (jn >= 0 && syms[jn].len > 0) {
+                int32_t tid = tok_lookup(tok, norm + syms[i].off, syms[i].len + syms[jn].len);
+                if (spm_bpe_token_valid(tok, tid)) {
+                    SpmCand nc = { tok->scores[tid], i, jn, syms[i].len, syms[jn].len };
+                    spm_heap_push(&heap, &hsz, &hcap, nc);
+                }
+            }
+        }
+        free(heap);
+    }
+
+    for (int i = 0; i >= 0; i = syms[i].next) {
+        if (syms[i].len == 0) continue;
+        int32_t tid = tok_lookup(tok, norm + syms[i].off, syms[i].len);
+        if (spm_bpe_token_valid(tok, tid)) {
+            iv_push(out, tid);
+        } else if (syms[i].len == 3 && memcmp(norm + syms[i].off, SPIECE_UNDERLINE, 3) == 0) {
+            encode_utf8_bytes_fallback(tok, " ", 1, out);
+        } else {
+            encode_utf8_bytes_fallback(tok, norm + syms[i].off, syms[i].len, out);
+        }
+    }
+    free(syms);
+    free(norm);
+}
+
 static void encode_plain(const TriPiTokenizer *tok, const char *text, size_t len, bool prepend_space, IntVec *out) {
     if (len == 0) return;
     if (tok->mode == TRIPI_TOK_MODE_BPE) {
         encode_bpe_segment(tok, text, len, out);
     } else if (tok->mode == TRIPI_TOK_MODE_SPM_BPE) {
         encode_spm_bpe_segment(tok, text, len, prepend_space, out);
+    } else if (tok->spm_is_bpe && tok->scores) {
+        encode_spm_score_bpe_segment(tok, text, len, prepend_space, out);
     } else {
         encode_spm_viterbi_segment(tok, text, len, prepend_space, out);
     }
@@ -1636,7 +1801,11 @@ static const char *resolve_template_id(const char *arch, const char *override) {
     if (!arch) return "chatml";
     if (strcmp(arch, "qwen4exp") == 0) return "qwen4";
     if (strcmp(arch, "qwen35") == 0 || strcmp(arch, "qwen35moe") == 0 ||
-        strcmp(arch, "qwen3moe") == 0 || strcmp(arch, "qwen3") == 0) return "qwen35";
+        strcmp(arch, "qwen3moe") == 0 || strcmp(arch, "qwen3") == 0 ||
+        strcmp(arch, "quokka") == 0 || strcmp(arch, "nanbeige") == 0) return "qwen35";
+    if (strcmp(arch, "lfm3") == 0) return "lfm3";
+    if (strcmp(arch, "flung") == 0) return "flung";
+    if (strcmp(arch, "zaya1") == 0) return "zaya1";
     if (strcmp(arch, "gemma4") == 0 || strcmp(arch, "gemma3n") == 0) return "gemma4";
     if (strcmp(arch, "gemma3") == 0 || strcmp(arch, "gemma2") == 0) return "gemma";
     if (strcmp(arch, "llama") == 0) return "llama3";
@@ -1647,6 +1816,7 @@ static const char *resolve_template_id(const char *arch, const char *override) {
 
 const char *const *tripi_chat_stop_strings(const char *arch, const char *template_override) {
     static const char *const STOP_CHATML[]  = { "<|im_end|>", "<|endoftext|>", NULL };
+    static const char *const STOP_ZAYA1[]   = { "<|im_end|>", "<eos>", NULL };
     static const char *const STOP_GEMMA4[]  = { "<turn|>", "<eos>", NULL };
     static const char *const STOP_GEMMA[]   = { "<end_of_turn>", "<eos>", NULL };
     static const char *const STOP_LLAMA3[]  = { "<|eot_id|>", "<|end_of_text|>", NULL };
@@ -1655,6 +1825,7 @@ const char *const *tripi_chat_stop_strings(const char *arch, const char *templat
     static const char *const STOP_PLAIN[]   = { "\nUser:", "</s>", NULL };
 
     const char *tid = resolve_template_id(arch, template_override);
+    if (strcmp(tid, "zaya1") == 0)   return STOP_ZAYA1;
     if (strcmp(tid, "gemma4") == 0)  return STOP_GEMMA4;
     if (strcmp(tid, "gemma") == 0)   return STOP_GEMMA;
     if (strcmp(tid, "llama3") == 0)  return STOP_LLAMA3;
@@ -1702,16 +1873,54 @@ char *tripi_chat_render(
             sb_str(&sb, c); sb_str(&sb, "<|im_end|>\n");
         }
         sb_str(&sb, enable_thinking ? "<|im_start|>assistant\n<think>\n" : "<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    } else if (strcmp(tid, "lfm3") == 0) {
+        sb_str(&sb, "<|startoftext|>");
+        for (int i = 0; i < n_msgs; i++) {
+            const char *role = msgs[i].role ? msgs[i].role : "user";
+            const char *c    = msgs[i].content ? msgs[i].content : "";
+            if (strcmp(role, "developer") == 0) role = "system";
+            sb_str(&sb, "<|im_start|>"); sb_str(&sb, role); sb_str(&sb, "\n");
+            if (strcmp(role, "assistant") == 0 && strstr(c, "<think>") == NULL) sb_str(&sb, "<think></think>");
+            sb_str(&sb, c); sb_str(&sb, "<|im_end|>\n");
+        }
+        sb_str(&sb, enable_thinking ? "<|im_start|>assistant\n<think>" : "<|im_start|>assistant\n<think></think>");
+    } else if (strcmp(tid, "flung") == 0) {
+        for (int i = 0; i < n_msgs; i++) {
+            const char *role = msgs[i].role ? msgs[i].role : "user";
+            const char *c    = msgs[i].content ? msgs[i].content : "";
+            if (strcmp(role, "developer") == 0) role = "system";
+            sb_str(&sb, "<|im_start|>"); sb_str(&sb, role); sb_str(&sb, "\n");
+            sb_str(&sb, c); sb_str(&sb, "<|im_end|>\n");
+        }
+        sb_str(&sb, "<|im_start|>assistant\n");
+    } else if (strcmp(tid, "zaya1") == 0) {
+        bool has_sys = (n_msgs > 0 && msgs[0].role &&
+                        (strcmp(msgs[0].role, "system") == 0 || strcmp(msgs[0].role, "developer") == 0));
+        if (!has_sys) sb_str(&sb, "<|im_start|>system\n<|im_end|>\n");
+        for (int i = 0; i < n_msgs; i++) {
+            const char *role = msgs[i].role ? msgs[i].role : "user";
+            const char *c    = msgs[i].content ? msgs[i].content : "";
+            if (strcmp(role, "developer") == 0) role = "system";
+            sb_str(&sb, "<|im_start|>"); sb_str(&sb, role); sb_str(&sb, "\n");
+            sb_str(&sb, c); sb_str(&sb, "<|im_end|>\n");
+        }
+        sb_str(&sb, enable_thinking ? "<|im_start|>assistant\n<think>\n" : "<|im_start|>assistant\n<think></think>\n\n");
     } else if (strcmp(tid, "gemma4") == 0) {
+        bool has_sys = (n_msgs > 0 && msgs[0].role &&
+                        (strcmp(msgs[0].role, "system") == 0 || strcmp(msgs[0].role, "developer") == 0));
+        if (enable_thinking && !has_sys) {
+            sb_str(&sb, "<|turn>system\n<|think|>\n<turn|>\n");
+        }
         for (int i = 0; i < n_msgs; i++) {
             const char *role = msgs[i].role ? msgs[i].role : "user";
             const char *c    = msgs[i].content ? msgs[i].content : "";
             if (strcmp(role, "developer") == 0) role = "system";
             if (strcmp(role, "assistant") == 0) role = "model";
             sb_str(&sb, "<|turn>"); sb_str(&sb, role); sb_str(&sb, "\n");
+            if (i == 0 && enable_thinking && strcmp(role, "system") == 0) sb_str(&sb, "<|think|>\n");
             sb_str(&sb, c); sb_str(&sb, "<turn|>\n");
         }
-        sb_str(&sb, enable_thinking ? "<|turn>model\n<|thought>\n" : "<|turn>model\n");
+        sb_str(&sb, "<|turn>model\n");
     } else if (strcmp(tid, "gemma") == 0) {
         for (int i = 0; i < n_msgs; i++) {
             const char *role = msgs[i].role ? msgs[i].role : "user";

@@ -34,6 +34,7 @@ int32_t      tripi_tok_eos_id(const TriPiTokenizer *tok);
 int32_t      tripi_tok_eot_id(const TriPiTokenizer *tok);
 int32_t      tripi_tok_pad_id(const TriPiTokenizer *tok);
 int32_t      tripi_tok_unk_id(const TriPiTokenizer *tok);
+int32_t      tripi_tok_mask_id(const TriPiTokenizer *tok);
 bool         tripi_tok_add_bos_default(const TriPiTokenizer *tok);
 bool         tripi_tok_is_eos(const TriPiTokenizer *tok, int32_t id);
 const char  *tripi_tok_piece(const TriPiTokenizer *tok, int32_t id, uint32_t *out_len);

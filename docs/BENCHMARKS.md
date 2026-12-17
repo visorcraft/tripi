@@ -2,13 +2,44 @@
 
 [TriPi documentation](../README.md)
 
-Compare the [Roadmap Final Fleet Comparison (`v1.0.0 -> v1.1.0`)](#roadmap-final-fleet-comparison-v100-to-v110), [Sabi-Noema-1.5 LoopRes 96L](#sabi-noema-15-27b-loopres-r2-96-effective-layers), the [Pure-C v1.0.0 Full 5-Complex 15-model scoreboard](#pure-c-v100-full-5-complex-15-model-scoreboard), and the [Bonsai 2.5 27B vs Loyal 6GB head-to-head](#prismml-bonsai-25-27b-vs-loyal-ai-loyal-6gb) with the [reference 13-model llama.cpp comparison](#reference-13-model-llamacpp-comparison), then check [Gemma against LiteRT-LM](#gemma-4-e2b-versus-google-litert-lm), [27B dense models](#cooperative-inference-on-27b-dense-models) or [two concurrent agents](#two-concurrent-agents). Separate experiments use different prompts and configurations, so their rates can differ from the headline run.
+Compare the [Six-Model Expansion Scoreboard](#six-model-expansion-scoreboard-quokka-40b-nanbeige43-lfm3-nemotron-bolt-e4b-flung-8b-zaya15), [Roadmap Final Fleet Comparison (`v1.0.0 -> v1.1.0`)](#roadmap-final-fleet-comparison-v100-to-v110), [Sabi-Noema-1.5 LoopRes 96L](#sabi-noema-15-27b-loopres-r2-96-effective-layers), the [Pure-C v1.0.0 Full 5-Complex 15-model scoreboard](#pure-c-v100-full-5-complex-15-model-scoreboard), and the [Bonsai 2.5 27B vs Loyal 6GB head-to-head](#prismml-bonsai-25-27b-vs-loyal-ai-loyal-6gb) with the [reference 13-model llama.cpp comparison](#reference-13-model-llamacpp-comparison), then check [Gemma against LiteRT-LM](#gemma-4-e2b-versus-google-litert-lm), [27B dense models](#cooperative-inference-on-27b-dense-models) or [two concurrent agents](#two-concurrent-agents). Separate experiments use different prompts and configurations, so their rates can differ from the headline run.
 
 For models larger than RAM, see [NVMe streaming](NVME_STREAMING.md). For long prompts, see [RULER 128K](LONG_CONTEXT_AND_RECALL.md).
 
+## Six-Model Expansion Scoreboard (Quokka 40B, Nanbeige4.3, LFM3, Nemotron Bolt E4B, FLUNG-8B, ZAYA1.5)
+
+Measured on the 32 GB Orange Pi 6 Plus (`./scripts/perf_mode.sh on`, `2600 MHz` big cores, `1000 MHz` Mali-G720 GPU, isolated subprocess per target, `16/16` PASS, `0` skipped, `0` failed, `0` NPU fallbacks) via `./build/tripi-bench --runs 1 --geomean` in [`bench/scoreboard.json`](../bench/scoreboard.json):
+
+| Target | `pp512` (tok/s) | Warm TTFT | `tg` (`diverse_512`) | `tg128` GeoMean | Prose / Code / Math (`tau_gm`) | NPU Jobs / GPU | RSS + WBUF (MiB) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `quokka-40b-cpu-plain` (`96L`, `Q8_0` KV) | `6.13` | `83.50 s` | `1.67` (`tg64`) | `1.67` | `1.68 / 1.65 / 1.68` (`1.00`) | `0 / 0` | `23,028 + 0` |
+| `quokka-40b-accel-plain` (3-Way NPU+GPU) | **`6.79`** (`+10.8%`) | **`75.44 s`** | **`1.81`** (`tg64`) | **`1.82`** (`+9.0%`) | `1.83 / 1.82 / 1.83` (`1.00`) | `7,296 / 64` | `19,871 + 4,032` |
+| `nanbeige-3b-cpu-plain` (`22L` x2 Loop) | `41.88` | `12.22 s` | `8.38` (`tg128`) | `8.85` | `8.87 / 8.85 / 8.83` (`1.00`) | `0 / 0` | `4,948 + 0` |
+| `nanbeige-3b-cpu-spec` (CPU + DFlash2) | `41.69` | `12.28 s` | `9.49*` | `12.31*` | `9.33 / 13.85 / 14.44` (`3.06`) | `0 / 0` | `7,254 + 0` |
+| `nanbeige-3b-accel-plain` (3-Way NPU+GPU) | **`56.07`** (`+33.9%`) | **`9.13 s`** | `7.79` | `8.30` | `8.36 / 8.30 / 8.23` (`1.00`) | `6,116 / 128` | `3,023 + 660` |
+| `nanbeige-3b-accel-spec` (NPU+GPU+DF2) | **`55.62`** (`+33.4%`) | `9.21 s` | `8.36*` | **`13.77*`** (`+55.6%`) | **`12.83 / 13.91 / 14.62`** (`2.73`) | `3,344 / 65` | `5,511 + 660` |
+| `lfm3-1.7b-qad-cpu-plain` (`QAD-Q4_0`) | **`239.15`** | **`2.14 s`** | **`35.93`** | **`36.39`** | `36.38 / 36.43 / 36.35` (`1.00`) | `0 / 0` | `1,154 + 0` |
+| `lfm3-1.7b-q4km-cpu-plain` (`Q4_K_M`) | `209.77` | `2.44 s` | `33.09` | `33.50` | `33.56 / 33.47 / 33.46` (`1.00`) | `0 / 0` | `2,157 + 0` |
+| `nemotron-bolt-e4b-accel-plain` (`TNPU0004`) | **`243.24`** | **`2.10 s`** | `15.86` | `16.29` | `16.35 / 16.24 / 16.27` (`1.00`) | `375 / 3-way` | `3,928 + 2,442` |
+| `nemotron-bolt-e4b-accel-spec` (+DFlash `k=3`) | `198.12` | `2.58 s` | `15.09*` | **`20.77*`** (`+27.5%`) | **`21.92 / 20.90 / 19.57`** (`1.69`) | `247 / 3-way` | `5,227 + 2,442` |
+| `flung-8b-cpu-plain` (32-step `L=128`) | `73.40` | `6.98 s` PF | `1.85` | **`2.43`** | `2.24 / 2.20 / 2.91` (`4.40`) | `0 / 0` | `6,573 + 0` |
+| `flung-8b-accel-plain` (32-step, `TNPU0002`) | **`76.09`** (`+3.7%`) | **`6.73 s`** PF | **`1.92`** (`+3.8%`) | `2.29` | `2.31 / 2.25 / 2.31` (`4.04`) | `2,448 / 0` | `6,396 + 0` |
+| `flung-8b-accel-64step` (64-step, `TNPU0002`) | `75.99` | `6.74 s` PF | `1.04` | `1.39` | `1.23 / 1.25 / 1.74` (`2.45`) | `4,284 / 0` | `6,483 + 0` |
+| `zaya1.5-8b-cpu-plain` (`8x A720` AR) | **`169.70`** | **`3.02 s`** | **`28.92`** | **`29.38`** | **`29.52 / 29.33 / 29.29`** (`1.00`) | `0 / 0` | `5,871 + 0` |
+| `zaya1.5-8b-accel-plain` (`TNPU0001`+GPU AR) | `108.26` | `4.73 s` | `26.65` | `26.86` | `27.13 / 26.88 / 26.58` (`1.00`) | `40 / 128` | `5,950 + 2,640` |
+| `zaya1.5-8b-accel-sf` (opt-in `single_forward`) | `108.49` | `4.72 s` | `8.00*` | `7.83*` | `7.41 / 7.82 / 8.30` (`1.77`) | `40 / 66` | `6,024 + 2,640` |
+
+Notes on the 6-model measurements:
+- **Matilda Quokka 1 (`40B`, `96L` + FP32 Affine Relay):** 3-Way NPU (`dense-q4t`, `ff_npu=5376`) + Mali-G720 GPU head accelerates both prefill (`+10.8%` to `6.79 pp512`) and decode (`+9.0%` to `1.82 tok/s` GeoMean) while dropping host RSS by `3.1 GiB` (`23.0 -> 19.9 GiB` + `4.0 GiB` WBUF) so the full 40B model runs cleanly inside 32 GB RAM.
+- **Nanbeige4.3-3B (`22L` x2 Loop + DFlash2):** FFN-only NPU pack (`ff_npu=6144`, `660 MiB` WBUF) + Mali-G720 GPU head + official `Nanbeige4.3-3B-DFlash2` speeds up `pp512` by `+33.9%` (`41.88 -> 56.07`) and chat `tg128` GeoMean by `+55.6%` (`8.85 -> 13.77*`, `14.62*` math).
+- **LFM3-1.7B (`QAD-Q4_0`):** Runs `239.15 pp512` (`2.14 s` TTFT) and `36.39 tok/s` GeoMean in `1.15 GiB` RSS with `0.11 s` load time; CPU-only is optimal due to its compact `65K` vocabulary.
+- **NVIDIA Nemotron-3.5-Bolt-E4B-4GB (`TNPU0004` + Vision + DFlash):** Runs on TriPi's generalized 4-Complex Gemma-4 E4B NPU bundle (`42L`, `own=24`, `H=2560`, `2.44 GiB` WBUF) with `Q4_g128` 3-way GPU LM head (`243.24 pp512` plain; `20.77* tok/s` GeoMean with DFlash `k=3`, `+27.5%` vs plain) and verified `proj_dim=2560` vision encoding.
+- **FLUNG-8B (Continuous-Latent Flow-Matching Block-Diffusion `L=128`):** Emits an entire `128`-token block after 32 or 64 ODE denoising passes (`6.73 s` 512-token prompt prefill; `73.5 s` total to first completed 128-token block at 32 steps). A balanced 16% NPU / 84% CPU `TNPU0002` split (`ff_npu=1536, attn_npu=1536, wo_npu=0`) accelerates prefill (`+3.7%` to `76.09`) and `diverse_512` block throughput (`+3.8%` to `1.92 tok/s`), while early stable-stop lifts chat GeoMean to `2.29-2.43 tok/s`.
+- **ZAYA1.5-8B-Diffusion (`40L`, `16E top-1` CCA+EDA+Skip MoE):** Because only 1.3B parameters are active per token (`16E top-1`), pure `8x A720` AR (`169.70 pp512`, `29.38 tok/s` GeoMean, `3.02 s` TTFT) beats both `TNPU0001` (`split_e=8`) + GPU head (`26.86 tok/s`) and opt-in `single_forward` parallel diffusion (`8.00* tok/s`, `tau=1.95`, which activates ~16x more experts per step). `single_forward` is therefore opt-in via `--draft-heads` or `TRIPI_ZAYA_SF=1`.
+
 ## Roadmap Final Fleet Comparison (`v1.0.0` to `v1.1.0`)
 
-Measured after a clean `make -j8` build on the 32 GB Orange Pi 6 Plus (`./scripts/perf_mode.sh on`, `2600 MHz` big cores, `1000 MHz` Mali-G720 GPU, isolated subprocess per target, `0` skipped, `0` failed, `0` NPU fallbacks) in [`bench/v1.0.3_roadmap_final_scoreboard.json`](../bench/v1.0.3_roadmap_final_scoreboard.json) (43 targets, `runs=2`, `--include-streaming`, recorded on the `v1.1.0` release candidate engine) and [`bench/v1.0.3_27b_geomean_scoreboard.json`](../bench/v1.0.3_27b_geomean_scoreboard.json) (14 27B chat `tg128` GeoMean targets across prose, code, and math), compared directly against the preserved `v1.0.0` baselines [`bench/v1_pure_c_full_scoreboard.json`](../bench/v1_pure_c_full_scoreboard.json) and [`bench/bonsai25_vs_loyal6gb_scoreboard.json`](../bench/bonsai25_vs_loyal6gb_scoreboard.json).
+Measured after a clean `make -j8` build on the 32 GB Orange Pi 6 Plus (`./scripts/perf_mode.sh on`, `2600 MHz` big cores, `1000 MHz` Mali-G720 GPU, isolated subprocess per target, `0` skipped, `0` failed, `0` NPU fallbacks) in [`bench/scoreboard.json`](../bench/scoreboard.json) (43 targets, `runs=2`, `--include-streaming`, plus 14 27B chat `tg128` GeoMean targets across prose, code, and math), compared against the `v1.0.0` release baselines:
 
 ### 27B Dense & Ternary Geomean Comparison (`v1.0.0 -> v1.1.0`)
 
@@ -52,7 +83,7 @@ Variance and regression notes:
 
 `sabicap/sabi-noema-1.5` (`Q4_K_M`, `15.45 GiB`) fine-tunes Qwen3.8-27B with LoopRes recurrent-depth routing (`R=2`, looping physical middle layers `16..47` a second time through a trained FP32 8-head depth-attention router with separate `A_FULL` Pass-2 KV and Gated DeltaNet states -> `96` effective layers). TriPi enforces LoopRes fail-closed (never silently skipping Pass 2), reuses the exact 64-layer Zhouyi V3 NPU WBUF (`6,016 MiB`, zero extra NPU memory, bit-compatible with Qwen3.8-27B's weight-free `TNPU0002` graph), and pairs directly with the stock `Qwen3.8-27B-DFlash2` drafter without retraining (`16/16` exact greedy parity).
 
-Measured on the 32 GB Orange Pi 6 Plus (`./scripts/perf_mode.sh on`, isolated subprocess per target, `0` skipped, `0` failed, `0` NPU fallbacks) in [`bench/sabi_noema_15_scoreboard.json`](../bench/sabi_noema_15_scoreboard.json) (`diverse_512`, `runs=2`) and [`bench/sabi_noema_15_geomean_scoreboard.json`](../bench/sabi_noema_15_geomean_scoreboard.json) (3-prompt chat `tg128` GeoMean across prose, code, and math):
+Measured on the 32 GB Orange Pi 6 Plus (`./scripts/perf_mode.sh on`, isolated subprocess per target, `0` skipped, `0` failed, `0` NPU fallbacks) in [`bench/scoreboard.json`](../bench/scoreboard.json) (`diverse_512`, `runs=2`, and 3-prompt chat `tg128` GeoMean across prose, code, and math):
 
 | Target | `pp512` (tok/s) | Warm TTFT | `tg64` (`diverse_512`) | `tg128` GeoMean | Prose / Code / Math (`tau_gm`) | NPU Jobs / GPU | RSS + WBUF (MiB) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -67,7 +98,7 @@ Measured on the 32 GB Orange Pi 6 Plus (`./scripts/perf_mode.sh on`, isolated su
 
 ## Pure-C v1.0.0 Full 5-Complex 15-Model Scoreboard (Preserved Baseline)
 
-Measured on the 32 GB Orange Pi 6 Plus (CIX P1 / CD8180, `./scripts/perf_mode.sh on`, `2600 MHz` big cores, `1000 MHz` Mali-G720 GPU, isolated subprocess per target) using the 100% Pure-C11 benchmark runner [`csrc/tripi_bench.c`](../csrc/tripi_bench.c), recorded in [`bench/v1_pure_c_full_scoreboard.json`](../bench/v1_pure_c_full_scoreboard.json). All **43 targets across 15 models** passed with **`0` failures and `0` NPU fallbacks**, and zero Python code runs anywhere in the build or execution path.
+Measured on the 32 GB Orange Pi 6 Plus (CIX P1 / CD8180, `./scripts/perf_mode.sh on`, `2600 MHz` big cores, `1000 MHz` Mali-G720 GPU, isolated subprocess per target) using [`csrc/tripi_bench.c`](../csrc/tripi_bench.c). All **43 targets across 15 models** passed with **`0` failures and `0` NPU fallbacks** (latest fleet values live in [`bench/scoreboard.json`](../bench/scoreboard.json)).
 
 | Target | Track | Load | Cold TTFT | `pp512` med | Warm TTFT | `tg` med (`GeoMean`) | `tau` | NPU Jobs / GPU | RSS + WBUF (MiB) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -119,7 +150,7 @@ Measured on the 32 GB Orange Pi 6 Plus (CIX P1 / CD8180, `./scripts/perf_mode.sh
 
 ## PrismML Bonsai 2.5 27B vs Loyal AI Loyal 6GB
 
-Both models compress the 27B hybrid GDN + Full-Attention `Qwen3.5/3.8-27B` architecture into 6 to 7.5 GB ternary GGUFs (`64` layers: `48` Gated DeltaNet + `16` Gated Full-Attention, `H=5120`, `FF=17408`). TriPi folds Loyal 6GB's `explicit-post` Hadamard signs losslessly into `TQ1_0 -> PQ2_0` trits at load/pack time (cached in `~/.cache/tripi/packs/` for `0.30 s` warm opens) and runs both on the exact same Wave 3.5 `PQ2_0` ARMv9.2 `USMMLA` CPU kernels and `dense-tern` Zhouyi V3 NPU bundles (`ff=8192`, `attn=8064/6144`, `wo=2304`, `0` fallbacks). Full JSON in [`bench/bonsai25_vs_loyal6gb_scoreboard.json`](../bench/bonsai25_vs_loyal6gb_scoreboard.json) (chat `tg128` reasoning-off GeoMean across prose, code, and math at `2600 MHz`).
+Both models compress the 27B hybrid GDN + Full-Attention `Qwen3.5/3.8-27B` architecture into 6 to 7.5 GB ternary GGUFs (`64` layers: `48` Gated DeltaNet + `16` Gated Full-Attention, `H=5120`, `FF=17408`). TriPi folds Loyal 6GB's `explicit-post` Hadamard signs losslessly into `TQ1_0 -> PQ2_0` trits at load/pack time (cached in `~/.cache/tripi/packs/` for `0.30 s` warm opens) and runs both on the exact same Wave 3.5 `PQ2_0` ARMv9.2 `USMMLA` CPU kernels and `dense-tern` Zhouyi V3 NPU bundles (`ff=8192`, `attn=8064/6144`, `wo=2304`, `0` fallbacks). Latest 27B numbers live in [`bench/scoreboard.json`](../bench/scoreboard.json) (chat `tg128` reasoning-off GeoMean across prose, code, and math at `2600 MHz`).
 
 | Model & Configuration | Disk GGUF | `pp512` (tok/s) | Warm TTFT | `tg128` GeoMean | Prose (`tau`) | Code (`tau`) | Math (`tau`) | RSS + WBUF |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -144,7 +175,7 @@ Head-to-head takeaways:
 
 ## Pure-C baseline 9-target scoreboard (archived)
 
-Measured on the 32 GB Orange Pi 6 Plus (CIX P1 / CD8180, `./scripts/perf_mode.sh on`, 3 runs per model) using the 100% Pure-C11 benchmark runner [`csrc/tripi_bench.c`](../csrc/tripi_bench.c) (`make bench`), recorded in [`bench/pure_c_final_scoreboard.json`](../bench/pure_c_final_scoreboard.json). Zero Python code or TinyGrad JIT runs anywhere in the build or execution path.
+Measured on the 32 GB Orange Pi 6 Plus (CIX P1 / CD8180, `./scripts/perf_mode.sh on`, 3 runs per model) using [`csrc/tripi_bench.c`](../csrc/tripi_bench.c) (`make bench`).
 
 | Model / Configuration | Load | Tok512 | `pp512` avg (best) | TTFT | `tg128` avg (best) | `tau` | KV MiB | RSS MiB |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -170,7 +201,7 @@ Measured on the 32 GB Orange Pi 6 Plus (CIX P1 / CD8180, `./scripts/perf_mode.sh
 
 ## Reference 13-model llama.cpp comparison
 
-We measured all 13 configurations on the Orange Pi 6 Plus (CIX P1 / CD8180, 32 GB LPDDR5, `4096` ctx, reasoning off, `./scripts/perf_mode.sh on`, isolated subprocess per model) in [`bench/v43_final_scoreboard.json`](../bench/v43_final_scoreboard.json). Additional subsystem JSONs live in [`bench/`](../bench/).
+We measured all 13 configurations on the Orange Pi 6 Plus (CIX P1 / CD8180, 32 GB LPDDR5, `4096` ctx, reasoning off, `./scripts/perf_mode.sh on`, isolated subprocess per model). Latest TriPi fleet JSON lives in [`bench/scoreboard.json`](../bench/scoreboard.json) and subsystem telemetry in [`bench/`](../bench/).
 
 Rates are tokens per second. `pp512` measures prompt processing for 512 tokens and `tg` measures generation. An asterisk marks [speculative decoding](SPECULATIVE_DECODING.md). The two speedups use the same order. HWM means peak resident memory.
 

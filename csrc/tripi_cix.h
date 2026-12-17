@@ -263,6 +263,21 @@ void tripi_dspark_set_tree_cal(int enable, const float *w0, const float *ws);
 void tripi_dspark_set_litetree(int mode, const float *w0_10, const float *ws_10);
 void tripi_dspark_set_carry(const int32_t *carry_toks, int n_carry, float carry_alpha);
 
+/* ZAYA1.5 single_forward diffusion draft head + rank-256 Markov head */
+int  tripi_zaya_draft_init(
+    int H, int rank, int w1_vocab, int head_fmt, int head_N, const int32_t *head_ids,
+    const uint8_t *head_w,
+    const int8_t *mk_w1_wq, const uint16_t *mk_w1_ws,
+    const int8_t *mk_w2_wq, const uint16_t *mk_w2_ws
+);
+void tripi_zaya_draft_step(
+    const float *h_canvas, int n_draft, int32_t prev_tok,
+    float temp, float draft_temp_scale, uint64_t *rng_state,
+    int32_t *out_toks, float *out_q_probs,
+    double *out_head_ms, double *out_mk_ms
+);
+void tripi_zaya_draft_free(void);
+
 // Phase 9: Mali-G720 Runtime Capability Discovery + Cooperative Attention & Shared-Expert Offload
 typedef struct {
     char     device_name[128];

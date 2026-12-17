@@ -141,22 +141,44 @@ void    tripi_v2_dense_logits(const float *h_normed, float *out_logits);
 typedef struct {
     const float   *attn_norm;     // [H]
     const float   *ffn_norm;      // [H]
+    const float   *post_attn_norm; // [H] optional sandwich post-mixer RMSNorm (LFM3)
+    const float   *post_ffw_norm;  // [H] optional sandwich post-FFN RMSNorm (LFM3)
     const float   *q_norm;        // [HD] or NULL
     const float   *k_norm;        // [HD] or NULL
-    const float   *router_w;      // [NE, H] float32 (NULL if is_dense_ffn)
-    const float   *router_bias;   // [NE] float32 or NULL (LFM2 exp_probs_b.bias)
+    const float   *router_w;      // [NE, H] (or [router_hidden, H] when router_type==1) float32 (NULL if is_dense_ffn)
+    const float   *router_bias;   // [NE] (or [NE+1] when router_type==1) float32 or NULL
 
-    // Attention OR ShortConv OR Gated DeltaNet mixer weights
-    int32_t        is_conv;       // 0 = GQA attention, 1 = LFM2 3-tap ShortConv, 2 = Qwen3.5 Gated DeltaNet
+    // Attention OR ShortConv OR Gated DeltaNet OR Zaya CCA mixer weights
+    int32_t        is_conv;       // 0 = GQA attention, 1 = LFM2/LFM3 ShortConv, 2 = Qwen3.5/Quokka GDN, 3 = Zaya CCA
     const uint8_t *wq, *wk, *wv, *wo; // if is_conv==1: wq=in_proj, wo=out_proj; if ==2: wq=attn_qkv, wk=attn_gate, wo=ssm_out
     int32_t        tq, tk, tv, to;
     const uint8_t *wq_pf, *wk_pf, *wv_pf, *wo_pf;
     int32_t        tq_pf, tk_pf, tv_pf, to_pf;
-    const uint8_t *wattn_gate;    // separate [NH*HD, H] attention output gate when attn_q_gated == 2 (MiniCPM5 MoE)
+    const uint8_t *wattn_gate;    // [NH*HD, H] when attn_q_gated==2 (MiniCPM5 MoE) or [NH, H] when attn_q_gated==3 (LFM3)
     int32_t        tattn_gate;
     const uint8_t *wattn_gate_pf;
     int32_t        tattn_gate_pf;
     const float   *conv_w;        // [dconv, C] transposed conv tap weights (tap j * C + d) if is_conv >= 1
+
+    // Zaya1.5 CCA + Residual Scaling + Nonlinear Cross-Layer EDA Router (NULL if unused)
+    const float   *cca_conv_dw_b;  // [(NH+NKV)*HD] F32 depthwise conv bias
+    const float   *cca_conv_grp_w; // [2, NH+NKV, HD, HD] F32 grouped conv weights
+    const float   *cca_conv_grp_b; // [(NH+NKV)*HD] F32 grouped conv bias
+    const float   *cca_temp;       // [NKV] F32 per-KV-head L2-norm key temperature
+    const float   *attn_res_hs;    // [H] F32 post-attn hidden scale
+    const float   *attn_res_s;     // [H] F32 post-attn residual scale
+    const float   *attn_res_b;     // [H] F32 post-attn pre-folded bias
+    const float   *ffn_res_hs;     // [H] F32 post-FFN hidden scale
+    const float   *ffn_res_s;      // [H] F32 post-FFN residual scale
+    const float   *ffn_res_b;      // [H] F32 post-FFN pre-folded bias
+    const float   *router_inp_b;   // [router_hidden] F32 ffn_gate_inp.bias
+    const float   *router_eda;     // [router_hidden] F32 ffn_router_eda.weight (NULL at L0)
+    const float   *router_norm;    // [router_hidden] F32 ffn_router_norm.weight
+    const float   *router_fc1_w;   // [router_hidden, router_hidden] F32
+    const float   *router_fc1_b;   // [router_hidden] F32
+    const float   *router_fc2_w;   // [router_hidden, router_hidden] F32
+    const float   *router_fc2_b;   // [router_hidden] F32
+    const float   *router_out_w;   // [NE + 1, router_hidden] F32 (last row = skip expert)
 
     // Qwen3.5 Gated DeltaNet extra parameters (NULL if is_conv != 2)
     const uint8_t *ssm_alpha_w;   // [NV, H]
@@ -201,12 +223,24 @@ typedef struct {
     int32_t router_func;          // 0 = softmax, 1 = sigmoid
     int32_t swa_window;           // 0 = none, 4096 = SmallThinker
     int32_t rope_dim;             // 0 = full HD, 64 = Qwen3.5 partial RoPE
-    int32_t attn_q_gated;         // 0 = standard Q, 1 = Qwen3.5 interleaved [Q|gate], 2 = separate attn_gate (MiniCPM5 MoE)
-    int32_t gdn_nk, gdn_nv, gdn_dk, gdn_dv, gdn_dconv; // Qwen3.5 Gated DeltaNet dims (0 if unused)
+    int32_t attn_q_gated;         // 0 = standard Q, 1 = Qwen3.5/Quokka interleaved [Q|gate], 2 = [NH*HD, H] gate (MiniCPM5), 3 = [NH, H] per-head scalar gate (LFM3)
+    int32_t gdn_nk, gdn_nv, gdn_dk, gdn_dv, gdn_dconv; // Qwen3.5/Quokka Gated DeltaNet dims (0 if unused)
+    int32_t shortconv_l_cache;    // 0 or 3 = LFM2 3-tap ShortConv, 7 = LFM3 7-tap ShortConv
+    int32_t relay_after_layer;    // layer index after which affine Relay runs (active iff relay_w != NULL)
+    int32_t num_loops;            // 0 or 1 = standard single pass, >= 2 = full-model recurrent loop (Nanbeige4.3-3B)
+    int32_t skip_loop_final_norm; // 0 = apply out_norm between loops when num_loops > 1, 1 = skip
+    int32_t router_type;          // 0 = standard linear router, 1 = Zaya1.5 nonlinear EDA router (+ skip expert)
+    int32_t router_hidden;        // router MLP hidden dim (256 for Zaya1.5)
     float   eps;
     float   rope_theta;
     float   rope_theta_swa;
     float   expert_weights_scale; // 0.0f or 1.0f = unscaled; e.g. 3.66f for MiniCPM5 MoE
+    const float   *rope_freq_factors; // optional [HD/2] F32 full-attn RoPE freq divisors (LFM3 rope_freqs.weight)
+    const uint8_t *relay_w;       // optional [H, H] affine Relay weight (Matilda Quokka 1, F32)
+    int32_t        relay_type;
+    const float   *relay_b;       // optional [H] F32 affine Relay bias
+    const float   *res_scale_in_w; // optional [H] F32 input residual scale weight (Zaya1.5)
+    const float   *res_scale_in_b; // optional [H] F32 input residual scale bias (Zaya1.5)
     const uint8_t *tok_embd;
     int32_t        tok_embd_type;
     const float   *out_norm;
@@ -295,8 +329,15 @@ int     tripi_v2_moe_cpu_layer_prep_npu_ex(
 void    tripi_v2_moe_run_cpu_exps_cur(int layer, int n, const int32_t *top_ids, const float *top_wts, int exp_lo, int exp_hi);
 void    tripi_v2_moe_merge_npu_xb(int n, const float *npu_xb_va);
 void    tripi_v2_moe_merge_npu_delta(int n, const float *npu_delta_va);
+void    tripi_v2_moe_merge_npu_delta_layer(int layer, int n, const float *npu_delta_va);
 void    tripi_v2_moe_merge_npu_delta_folded(int n, int g_fold, const float *npu_delta_va);
 void    tripi_v2_moe_get_last_x(int n, float *out_x_raw, float *out_h_norm);
+void    tripi_v2_moe_apply_relay_if_needed(int l_w, int n);
+void    tripi_v2_moe_apply_inter_loop_norm(int n);
+int     tripi_v2_moe_num_loops(void);
+int     tripi_v2_moe_skip_loop_final_norm(void);
+void    tripi_v2_moe_set_zaya_canvas(int canvas_start, int canvas_rows, int anchor_row);
+void    tripi_v2_moe_zaya_commit_cca(int n_acc);
 
 // Track 2A / Watch Your Norms (EMNLP 2026 Eq. 4 token_alpha & Eq. 3 global_alpha) / SoloSpec MoE Controls
 //   topk_override: 0 = model default (k_train), else active r (e.g. 4, 6, 16)

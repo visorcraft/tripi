@@ -41,6 +41,7 @@
 #include "tripi_paths.h"
 #include "tripi_engine_c.h"
 #include "tripi_dense27b.h"
+#include "tripi_flung.h"
 #include "tripi_gemma4.h"
 #include "tripi_drafter.h"
 #include "tripi_gguf.h"
@@ -7007,6 +7008,501 @@ static int test_loopres_router_and_state(void) {
     return 0;
 }
 
+static int test_six_models_architectures(void) {
+    uint32_t s = 0x51600001u;
+    int32_t seq[8] = { 1, 4, 2, 7, 3, 6, 0, 5 };
+
+    /* 1. LFM3-1.7B: 7-tap ShortConv + SWA/full GQA + sandwich norms + per-head scalar gate + rope_freqs */
+    {
+        const int NL = 2, H = 64, NH = 4, NKV = 2, HD = 16, FF = 128, VOCAB = 32, TMAX = 32;
+        const int Q_DIM = NH * HD, KV_DIM = NKV * HD;
+        tripi_v2_init_pool(2, NULL);
+        float *tok_embd = (float *)calloc((size_t)VOCAB * H, sizeof(float));
+        float *out_norm = (float *)calloc((size_t)H, sizeof(float));
+        float *output_w = (float *)calloc((size_t)VOCAB * H, sizeof(float));
+        float *rfreqs   = (float *)calloc((size_t)(HD / 2), sizeof(float));
+        EXPECT(tok_embd && out_norm && output_w && rfreqs, "lfm3 alloc");
+        for (int i = 0; i < VOCAB * H; i++) { tok_embd[i] = lr_test_val(++s); output_w[i] = lr_test_val(++s); }
+        for (int i = 0; i < H; i++) out_norm[i] = 1.0f + 0.05f * lr_test_val(++s);
+        for (int i = 0; i < HD / 4; i++) rfreqs[i] = 1.0f; /* zero-tail partial RoPE on second half */
+
+        TriPiMoeLayer layers[2];
+        memset(layers, 0, sizeof(layers));
+        void *allocs[64];
+        int na = 0;
+        for (int l = 0; l < NL; l++) {
+            float *an = (float *)calloc(H, sizeof(float));
+            float *fn = (float *)calloc(H, sizeof(float));
+            float *pan = (float *)calloc(H, sizeof(float));
+            float *pfn = (float *)calloc(H, sizeof(float));
+            float *wg = (float *)calloc((size_t)FF * H, sizeof(float));
+            float *wu = (float *)calloc((size_t)FF * H, sizeof(float));
+            float *wd = (float *)calloc((size_t)H * FF, sizeof(float));
+            for (int i = 0; i < H; i++) {
+                an[i] = 1.0f + 0.05f * lr_test_val(++s);
+                fn[i] = 1.0f + 0.05f * lr_test_val(++s);
+                pan[i] = 1.0f + 0.05f * lr_test_val(++s);
+                pfn[i] = 1.0f + 0.05f * lr_test_val(++s);
+            }
+            for (int i = 0; i < FF * H; i++) { wg[i] = lr_test_val(++s) * 0.3f; wu[i] = lr_test_val(++s) * 0.3f; wd[i] = lr_test_val(++s) * 0.3f; }
+            layers[l].attn_norm = allocs[na++] = an;
+            layers[l].ffn_norm  = allocs[na++] = fn;
+            layers[l].post_attn_norm = allocs[na++] = pan;
+            layers[l].post_ffw_norm  = allocs[na++] = pfn;
+            layers[l].is_dense_ffn = 1;
+            layers[l].ff_exp = FF;
+            layers[l].wgate_exps = (const uint8_t *)(allocs[na++] = wg);
+            layers[l].wup_exps   = (const uint8_t *)(allocs[na++] = wu);
+            layers[l].wdown_exps = (const uint8_t *)(allocs[na++] = wd);
+            if (l == 0) {
+                layers[l].is_conv = 1;
+                float *win = (float *)calloc((size_t)(3 * H) * H, sizeof(float));
+                float *wout = (float *)calloc((size_t)H * H, sizeof(float));
+                float *cw = (float *)calloc((size_t)7 * H, sizeof(float));
+                for (int i = 0; i < 3 * H * H; i++) win[i] = lr_test_val(++s) * 0.3f;
+                for (int i = 0; i < H * H; i++)     wout[i] = lr_test_val(++s) * 0.3f;
+                for (int i = 0; i < 7 * H; i++)     cw[i] = lr_test_val(++s) * 0.5f;
+                layers[l].wq = (const uint8_t *)(allocs[na++] = win);
+                layers[l].wo = (const uint8_t *)(allocs[na++] = wout);
+                layers[l].conv_w = allocs[na++] = cw;
+            } else {
+                layers[l].is_conv = 0;
+                layers[l].use_rope = 1;
+                float *qn = (float *)calloc(HD, sizeof(float));
+                float *kn = (float *)calloc(HD, sizeof(float));
+                float *wq = (float *)calloc((size_t)Q_DIM * H, sizeof(float));
+                float *wk = (float *)calloc((size_t)KV_DIM * H, sizeof(float));
+                float *wv = (float *)calloc((size_t)KV_DIM * H, sizeof(float));
+                float *wo = (float *)calloc((size_t)H * Q_DIM, sizeof(float));
+                float *ag = (float *)calloc((size_t)NH * H, sizeof(float));
+                for (int i = 0; i < HD; i++) { qn[i] = 1.0f; kn[i] = 1.0f; }
+                for (int i = 0; i < Q_DIM * H; i++)  { wq[i] = lr_test_val(++s) * 0.3f; wo[i] = lr_test_val(++s) * 0.3f; }
+                for (int i = 0; i < KV_DIM * H; i++) { wk[i] = lr_test_val(++s) * 0.3f; wv[i] = lr_test_val(++s) * 0.3f; }
+                for (int i = 0; i < NH * H; i++)     ag[i] = lr_test_val(++s) * 0.5f;
+                layers[l].q_norm = allocs[na++] = qn;
+                layers[l].k_norm = allocs[na++] = kn;
+                layers[l].wq = (const uint8_t *)(allocs[na++] = wq);
+                layers[l].wk = (const uint8_t *)(allocs[na++] = wk);
+                layers[l].wv = (const uint8_t *)(allocs[na++] = wv);
+                layers[l].wo = (const uint8_t *)(allocs[na++] = wo);
+                layers[l].wattn_gate = (const uint8_t *)(allocs[na++] = ag);
+            }
+        }
+        TriPiMoeSpec sp;
+        memset(&sp, 0, sizeof(sp));
+        sp.nl = NL; sp.H = H; sp.NH = NH; sp.NKV = NKV; sp.HD = HD; sp.FF = FF;
+        sp.vocab = VOCAB; sp.tmax = TMAX;
+        sp.rope_type = 1; sp.attn_q_gated = 3; sp.shortconv_l_cache = 7;
+        sp.eps = 1e-5f; sp.rope_theta = 100000.0f;
+        sp.rope_freq_factors = rfreqs;
+        sp.tok_embd = (const uint8_t *)tok_embd; sp.out_norm = out_norm;
+        sp.output_w = (const uint8_t *)output_w; sp.layers = layers;
+        EXPECT(tripi_v2_moe_init(&sp) == 0, "lfm3 init");
+        float hb[64], hs[64], lb[32], ls[32];
+        tripi_v2_moe_reset_kv();
+        (void)tripi_v2_moe_prefill(seq, 8, 0, hb, 0);
+        tripi_v2_moe_logits(hb, lb);
+        tripi_v2_moe_reset_kv();
+        for (int t = 0; t < 8; t++) (void)tripi_v2_moe_step(seq[t], t, hs, 0, -1, NULL);
+        tripi_v2_moe_logits(hs, ls);
+        float err = 0.0f;
+        for (int i = 0; i < VOCAB; i++) { float e = fabsf(lb[i] - ls[i]); if (e > err) err = e; }
+        EXPECT(err < 1e-4f, "lfm3 7-tap/sandwich/scalar-gate prefill-vs-step err=%.2e", err);
+        tripi_v2_moe_free();
+        tripi_v2_shutdown();
+        for (int i = 0; i < na; i++) free(allocs[i]);
+        free(rfreqs); free(output_w); free(out_norm); free(tok_embd);
+    }
+
+    /* 2. Nanbeige4.3-3B (num_loops=2 + inter-loop norm) & Matilda Quokka 1 (F32 affine Relay) */
+    {
+        const int NL = 2, H = 64, NH = 4, NKV = 2, HD = 16, FF = 128, VOCAB = 32, TMAX = 32;
+        const int Q_DIM = NH * HD, KV_DIM = NKV * HD;
+        tripi_v2_init_pool(2, NULL);
+        float *tok_embd = (float *)calloc((size_t)VOCAB * H, sizeof(float));
+        float *out_norm = (float *)calloc((size_t)H, sizeof(float));
+        float *output_w = (float *)calloc((size_t)VOCAB * H, sizeof(float));
+        float *relay_w  = (float *)calloc((size_t)H * H, sizeof(float));
+        float *relay_b  = (float *)calloc((size_t)H, sizeof(float));
+        EXPECT(tok_embd && out_norm && output_w && relay_w && relay_b, "nb/qk alloc");
+        for (int i = 0; i < VOCAB * H; i++) { tok_embd[i] = lr_test_val(++s); output_w[i] = lr_test_val(++s); }
+        for (int i = 0; i < H; i++) { out_norm[i] = 1.0f + 0.05f * lr_test_val(++s); relay_b[i] = lr_test_val(++s) * 0.2f; }
+        for (int i = 0; i < H * H; i++) relay_w[i] = lr_test_val(++s) * 0.35f;
+
+        TriPiMoeLayer layers[2];
+        memset(layers, 0, sizeof(layers));
+        void *allocs[64];
+        int na = 0;
+        for (int l = 0; l < NL; l++) {
+            float *an = (float *)calloc(H, sizeof(float));
+            float *fn = (float *)calloc(H, sizeof(float));
+            float *wq = (float *)calloc((size_t)Q_DIM * H, sizeof(float));
+            float *wk = (float *)calloc((size_t)KV_DIM * H, sizeof(float));
+            float *wv = (float *)calloc((size_t)KV_DIM * H, sizeof(float));
+            float *wo = (float *)calloc((size_t)H * Q_DIM, sizeof(float));
+            float *wg = (float *)calloc((size_t)FF * H, sizeof(float));
+            float *wu = (float *)calloc((size_t)FF * H, sizeof(float));
+            float *wd = (float *)calloc((size_t)H * FF, sizeof(float));
+            for (int i = 0; i < H; i++) { an[i] = 1.0f; fn[i] = 1.0f; }
+            for (int i = 0; i < Q_DIM * H; i++)  { wq[i] = lr_test_val(++s) * 0.3f; wo[i] = lr_test_val(++s) * 0.3f; }
+            for (int i = 0; i < KV_DIM * H; i++) { wk[i] = lr_test_val(++s) * 0.3f; wv[i] = lr_test_val(++s) * 0.3f; }
+            for (int i = 0; i < FF * H; i++)     { wg[i] = lr_test_val(++s) * 0.3f; wu[i] = lr_test_val(++s) * 0.3f; wd[i] = lr_test_val(++s) * 0.3f; }
+            layers[l].attn_norm = allocs[na++] = an;
+            layers[l].ffn_norm  = allocs[na++] = fn;
+            layers[l].use_rope = 1;
+            layers[l].is_dense_ffn = 1;
+            layers[l].ff_exp = FF;
+            layers[l].wq = (const uint8_t *)(allocs[na++] = wq);
+            layers[l].wk = (const uint8_t *)(allocs[na++] = wk);
+            layers[l].wv = (const uint8_t *)(allocs[na++] = wv);
+            layers[l].wo = (const uint8_t *)(allocs[na++] = wo);
+            layers[l].wgate_exps = (const uint8_t *)(allocs[na++] = wg);
+            layers[l].wup_exps   = (const uint8_t *)(allocs[na++] = wu);
+            layers[l].wdown_exps = (const uint8_t *)(allocs[na++] = wd);
+        }
+
+        /* 2a. Nanbeige 2-loop with inter-loop norm and NORM RoPE */
+        TriPiMoeSpec sp;
+        memset(&sp, 0, sizeof(sp));
+        sp.nl = NL; sp.H = H; sp.NH = NH; sp.NKV = NKV; sp.HD = HD; sp.FF = FF;
+        sp.vocab = VOCAB; sp.tmax = TMAX;
+        sp.rope_type = 0; sp.num_loops = 2; sp.skip_loop_final_norm = 0;
+        sp.eps = 1e-6f; sp.rope_theta = 1000000.0f;
+        sp.tok_embd = (const uint8_t *)tok_embd; sp.out_norm = out_norm;
+        sp.output_w = (const uint8_t *)output_w; sp.layers = layers;
+        EXPECT(tripi_v2_moe_init(&sp) == 0, "nanbeige 2-loop init");
+        EXPECT(tripi_v2_moe_num_loops() == 2 && tripi_v2_moe_skip_loop_final_norm() == 0, "nanbeige loop accessors");
+        float hb[64], hs[64], lb[32], ls[32], l_norelay[32];
+        tripi_v2_moe_reset_kv();
+        (void)tripi_v2_moe_prefill(seq, 6, 0, hb, 0);
+        tripi_v2_moe_logits(hb, lb);
+        tripi_v2_moe_reset_kv();
+        for (int t = 0; t < 6; t++) (void)tripi_v2_moe_step(seq[t], t, hs, 0, -1, NULL);
+        tripi_v2_moe_logits(hs, ls);
+        float err = 0.0f;
+        for (int i = 0; i < VOCAB; i++) { float e = fabsf(lb[i] - ls[i]); if (e > err) err = e; }
+        EXPECT(err < 1e-4f, "nanbeige 2-loop prefill-vs-step err=%.2e", err);
+        tripi_v2_moe_free();
+
+        /* 2b. Quokka F32 Relay after layer 0 */
+        sp.num_loops = 1; sp.rope_type = 1; sp.relay_w = NULL; sp.relay_b = NULL;
+        EXPECT(tripi_v2_moe_init(&sp) == 0, "quokka no-relay init");
+        tripi_v2_moe_reset_kv();
+        (void)tripi_v2_moe_prefill(seq, 6, 0, hb, 0);
+        tripi_v2_moe_logits(hb, l_norelay);
+        tripi_v2_moe_free();
+
+        sp.relay_after_layer = 0; sp.relay_w = (const uint8_t *)relay_w; sp.relay_type = 0; sp.relay_b = relay_b;
+        EXPECT(tripi_v2_moe_init(&sp) == 0, "quokka relay init");
+        tripi_v2_moe_reset_kv();
+        (void)tripi_v2_moe_prefill(seq, 6, 0, hb, 0);
+        tripi_v2_moe_logits(hb, lb);
+        tripi_v2_moe_reset_kv();
+        for (int t = 0; t < 6; t++) (void)tripi_v2_moe_step(seq[t], t, hs, 0, -1, NULL);
+        tripi_v2_moe_logits(hs, ls);
+        err = 0.0f;
+        float rdiff = 0.0f;
+        for (int i = 0; i < VOCAB; i++) {
+            float e = fabsf(lb[i] - ls[i]); if (e > err) err = e;
+            float d = fabsf(lb[i] - l_norelay[i]); if (d > rdiff) rdiff = d;
+        }
+        EXPECT(err < 1e-4f, "quokka relay prefill-vs-step err=%.2e", err);
+        EXPECT(rdiff > 1e-2f, "quokka relay must modify logits (diff=%.2e)", rdiff);
+        tripi_v2_moe_free();
+        tripi_v2_shutdown();
+        for (int i = 0; i < na; i++) free(allocs[i]);
+        free(relay_b); free(relay_w); free(output_w); free(out_norm); free(tok_embd);
+    }
+
+    /* 3. ZAYA1.5-8B-Diffusion: CCA + res_scale + nonlinear EDA router + skip expert + single_forward canvas commit */
+    {
+        const int NL = 2, H = 64, NH = 4, NKV = 2, HD = 16, NE = 4, TOPK = 1, FF = 64, R = 16, VOCAB = 32, TMAX = 32;
+        const int Q_DIM = NH * HD, KV_DIM = NKV * HD, N_QK = (NH + NKV) * HD;
+        tripi_v2_init_pool(2, NULL);
+        float *tok_embd = (float *)calloc((size_t)VOCAB * H, sizeof(float));
+        float *out_norm = (float *)calloc((size_t)H, sizeof(float));
+        float *output_w = (float *)calloc((size_t)VOCAB * H, sizeof(float));
+        float *rs_in_w  = (float *)calloc((size_t)H, sizeof(float));
+        float *rs_in_b  = (float *)calloc((size_t)H, sizeof(float));
+        EXPECT(tok_embd && out_norm && output_w && rs_in_w && rs_in_b, "zaya alloc");
+        for (int i = 0; i < VOCAB * H; i++) { tok_embd[i] = lr_test_val(++s); output_w[i] = lr_test_val(++s); }
+        for (int i = 0; i < H; i++) { out_norm[i] = 1.0f; rs_in_w[i] = 0.9f + 0.1f * lr_test_val(++s); rs_in_b[i] = 0.05f * lr_test_val(++s); }
+
+        TriPiMoeLayer layers[2];
+        memset(layers, 0, sizeof(layers));
+        void *allocs[128];
+        int na = 0;
+        for (int l = 0; l < NL; l++) {
+            float *an = (float *)calloc(H, sizeof(float));
+            float *fn = (float *)calloc(H, sizeof(float));
+            float *wq = (float *)calloc((size_t)Q_DIM * H, sizeof(float));
+            float *wk = (float *)calloc((size_t)KV_DIM * H, sizeof(float));
+            float *wv = (float *)calloc((size_t)KV_DIM * H, sizeof(float));
+            float *wo = (float *)calloc((size_t)H * Q_DIM, sizeof(float));
+            float *dw = (float *)calloc((size_t)2 * N_QK, sizeof(float));
+            float *dwb = (float *)calloc((size_t)N_QK, sizeof(float));
+            float *gw = (float *)calloc((size_t)2 * (NH + NKV) * HD * HD, sizeof(float));
+            float *gb = (float *)calloc((size_t)N_QK, sizeof(float));
+            float *ct = (float *)calloc((size_t)NKV, sizeof(float));
+            float *ahs = (float *)calloc(H, sizeof(float));
+            float *ars = (float *)calloc(H, sizeof(float));
+            float *arb = (float *)calloc(H, sizeof(float));
+            float *fhs = (float *)calloc(H, sizeof(float));
+            float *frs = (float *)calloc(H, sizeof(float));
+            float *frb = (float *)calloc(H, sizeof(float));
+            float *rw  = (float *)calloc((size_t)R * H, sizeof(float));
+            float *rib = (float *)calloc(R, sizeof(float));
+            float *red = (l > 0) ? (float *)calloc(R, sizeof(float)) : NULL;
+            float *rn  = (float *)calloc(R, sizeof(float));
+            float *fc1 = (float *)calloc((size_t)R * R, sizeof(float));
+            float *fc1b = (float *)calloc(R, sizeof(float));
+            float *fc2 = (float *)calloc((size_t)R * R, sizeof(float));
+            float *fc2b = (float *)calloc(R, sizeof(float));
+            float *rout = (float *)calloc((size_t)(NE + 1) * R, sizeof(float));
+            float *rbias = (float *)calloc((size_t)(NE + 1), sizeof(float));
+            float *wg = (float *)calloc((size_t)NE * FF * H, sizeof(float));
+            float *wu = (float *)calloc((size_t)NE * FF * H, sizeof(float));
+            float *wd = (float *)calloc((size_t)NE * H * FF, sizeof(float));
+            for (int i = 0; i < H; i++) {
+                an[i] = 1.0f; fn[i] = 1.0f;
+                ahs[i] = 0.8f; ars[i] = 0.9f; arb[i] = 0.01f * lr_test_val(++s);
+                fhs[i] = 0.8f; frs[i] = 0.9f; frb[i] = 0.01f * lr_test_val(++s);
+            }
+            for (int i = 0; i < Q_DIM * H; i++)  { wq[i] = lr_test_val(++s) * 0.3f; wo[i] = lr_test_val(++s) * 0.3f; }
+            for (int i = 0; i < KV_DIM * H; i++) { wk[i] = lr_test_val(++s) * 0.3f; wv[i] = lr_test_val(++s) * 0.3f; }
+            for (int i = 0; i < 2 * N_QK; i++)   dw[i] = lr_test_val(++s) * 0.4f;
+            for (int i = 0; i < N_QK; i++)       { dwb[i] = lr_test_val(++s) * 0.1f; gb[i] = lr_test_val(++s) * 0.1f; }
+            for (int i = 0; i < 2 * (NH + NKV) * HD * HD; i++) gw[i] = lr_test_val(++s) * 0.2f;
+            for (int i = 0; i < NKV; i++)        ct[i] = 1.0f + 0.1f * (float)i;
+            for (int i = 0; i < R * H; i++)      rw[i] = lr_test_val(++s) * 0.3f;
+            for (int i = 0; i < R; i++)          { rib[i] = lr_test_val(++s) * 0.1f; rn[i] = 1.0f; fc1b[i] = 0.05f; fc2b[i] = 0.05f; if (red) red[i] = 0.5f; }
+            for (int i = 0; i < R * R; i++)      { fc1[i] = lr_test_val(++s) * 0.3f; fc2[i] = lr_test_val(++s) * 0.3f; }
+            for (int i = 0; i < (NE + 1) * R; i++) rout[i] = lr_test_val(++s) * 0.3f;
+            if (l == 1) rbias[NE] = 5.0f; /* Force skip-expert class on layer 1 */
+            for (int i = 0; i < NE * FF * H; i++) { wg[i] = lr_test_val(++s) * 0.3f; wu[i] = lr_test_val(++s) * 0.3f; wd[i] = lr_test_val(++s) * 0.3f; }
+
+            layers[l].attn_norm = allocs[na++] = an; layers[l].ffn_norm = allocs[na++] = fn;
+            layers[l].is_conv = 3; layers[l].use_rope = 1; layers[l].ff_exp = FF;
+            layers[l].wq = (const uint8_t *)(allocs[na++] = wq); layers[l].wk = (const uint8_t *)(allocs[na++] = wk);
+            layers[l].wv = (const uint8_t *)(allocs[na++] = wv); layers[l].wo = (const uint8_t *)(allocs[na++] = wo);
+            layers[l].conv_w = allocs[na++] = dw; layers[l].cca_conv_dw_b = allocs[na++] = dwb;
+            layers[l].cca_conv_grp_w = allocs[na++] = gw; layers[l].cca_conv_grp_b = allocs[na++] = gb;
+            layers[l].cca_temp = allocs[na++] = ct;
+            layers[l].attn_res_hs = allocs[na++] = ahs; layers[l].attn_res_s = allocs[na++] = ars; layers[l].attn_res_b = allocs[na++] = arb;
+            layers[l].ffn_res_hs  = allocs[na++] = fhs; layers[l].ffn_res_s  = allocs[na++] = frs; layers[l].ffn_res_b  = allocs[na++] = frb;
+            layers[l].router_w = allocs[na++] = rw; layers[l].router_inp_b = allocs[na++] = rib;
+            if (red) layers[l].router_eda = allocs[na++] = red;
+            layers[l].router_norm = allocs[na++] = rn;
+            layers[l].router_fc1_w = allocs[na++] = fc1; layers[l].router_fc1_b = allocs[na++] = fc1b;
+            layers[l].router_fc2_w = allocs[na++] = fc2; layers[l].router_fc2_b = allocs[na++] = fc2b;
+            layers[l].router_out_w = allocs[na++] = rout; layers[l].router_bias = allocs[na++] = rbias;
+            layers[l].wgate_exps = (const uint8_t *)(allocs[na++] = wg);
+            layers[l].wup_exps   = (const uint8_t *)(allocs[na++] = wu);
+            layers[l].wdown_exps = (const uint8_t *)(allocs[na++] = wd);
+            layers[l].gate_stride = (uint64_t)FF * H * sizeof(float);
+            layers[l].up_stride   = (uint64_t)FF * H * sizeof(float);
+            layers[l].down_stride = (uint64_t)H * FF * sizeof(float);
+        }
+        TriPiMoeSpec sp;
+        memset(&sp, 0, sizeof(sp));
+        sp.nl = NL; sp.H = H; sp.NH = NH; sp.NKV = NKV; sp.HD = HD; sp.NE = NE; sp.TOPK = TOPK; sp.FF = FF;
+        sp.vocab = VOCAB; sp.tmax = TMAX;
+        sp.rope_type = 1; sp.rope_dim = 8; sp.router_type = 1; sp.router_hidden = R;
+        sp.eps = 1e-5f; sp.rope_theta = 10000.0f;
+        sp.res_scale_in_w = rs_in_w; sp.res_scale_in_b = rs_in_b;
+        sp.tok_embd = (const uint8_t *)tok_embd; sp.out_norm = out_norm;
+        sp.output_w = (const uint8_t *)output_w; sp.layers = layers;
+        EXPECT(tripi_v2_moe_init(&sp) == 0, "zaya1 init");
+
+        /* 3a. Prefill vs step-by-step AR parity */
+        float hb[64], hs[64], lb[32], ls[32];
+        tripi_v2_moe_reset_kv();
+        (void)tripi_v2_moe_prefill(seq, 6, 0, hb, 0);
+        tripi_v2_moe_logits(hb, lb);
+        tripi_v2_moe_reset_kv();
+        for (int t = 0; t < 6; t++) (void)tripi_v2_moe_step(seq[t], t, hs, 0, -1, NULL);
+        tripi_v2_moe_logits(hs, ls);
+        float err = 0.0f;
+        for (int i = 0; i < VOCAB; i++) { float e = fabsf(lb[i] - ls[i]); if (e > err) err = e; }
+        EXPECT(err < 1e-4f, "zaya1 CCA+EDA prefill-vs-step err=%.2e", err);
+
+        /* 3b. single_forward canvas isolation + CCA commit matches exact AR */
+        float h_ar6[64], h_ar7[64], l_ar6[32], l_ar7[32];
+        tripi_v2_moe_reset_kv();
+        for (int t = 0; t < 4; t++) (void)tripi_v2_moe_step(seq[t], t, hs, 0, -1, NULL);
+        (void)tripi_v2_moe_step(seq[4], 4, hs, 0, -1, NULL);
+        (void)tripi_v2_moe_step(seq[5], 5, h_ar6, 0, -1, NULL);
+        tripi_v2_moe_logits(h_ar6, l_ar6);
+        (void)tripi_v2_moe_step(seq[6], 6, h_ar7, 0, -1, NULL);
+        tripi_v2_moe_logits(h_ar7, l_ar7);
+
+        tripi_v2_moe_reset_kv();
+        (void)tripi_v2_moe_prefill(seq, 4, 0, hs, 0);
+        int32_t sf_toks[7] = { seq[4], seq[5], 31, 4, 4, 4, 4 };
+        int32_t sf_pos[7]  = { 0, 1, 2, 1, 2, 3, 4 }; /* Relative offsets from pos0=4 */
+        uint8_t bm[49];
+        memset(bm, 0, sizeof(bm));
+        for (int i = 0; i < 3; i++) for (int j = 0; j <= i; j++) bm[i * 7 + j] = 1;
+        for (int i = 3; i < 7; i++) { bm[i * 7 + 0] = 1; for (int j = 3; j < 7; j++) bm[i * 7 + j] = 1; }
+        tripi_v2_moe_set_solospec_mask(2, 7, bm, sf_pos, NULL);
+        tripi_v2_moe_set_zaya_canvas(3, 4, 0);
+        (void)tripi_v2_moe_prefill(sf_toks, 7, 4, NULL, 0);
+        tripi_v2_moe_set_zaya_canvas(0, 0, 0);
+        tripi_v2_moe_set_solospec_mask(0, 0, NULL, NULL, NULL);
+        float h_sf[7 * 64], l_sf5[32], h_sf6[64], l_sf6[32];
+        tripi_v2_moe_get_all_h_norm(7, h_sf);
+        tripi_v2_moe_logits(h_sf + 1 * H, l_sf5);
+        /* Commit 2 accepted verify rows (seq[4], seq[5]) then advance seq[6] at pos=6 */
+        tripi_v2_moe_zaya_commit_cca(2);
+        (void)tripi_v2_moe_step(seq[6], 6, h_sf6, 0, -1, NULL);
+        tripi_v2_moe_logits(h_sf6, l_sf6);
+        float e_sf5 = 0.0f, e_sf6 = 0.0f;
+        for (int i = 0; i < VOCAB; i++) {
+            float d5 = fabsf(l_sf5[i] - l_ar6[i]); if (d5 > e_sf5) e_sf5 = d5;
+            float d6 = fabsf(l_sf6[i] - l_ar7[i]); if (d6 > e_sf6) e_sf6 = d6;
+        }
+        EXPECT(e_sf5 < 1e-4f && e_sf6 < 1e-4f, "zaya1 single_forward canvas/commit parity err=(%.2e, %.2e)", e_sf5, e_sf6);
+
+        tripi_v2_moe_free();
+        tripi_v2_shutdown();
+        for (int i = 0; i < na; i++) free(allocs[i]);
+        free(rs_in_b); free(rs_in_w); free(output_w); free(out_norm); free(tok_embd);
+    }
+
+    /* 4. FLUNG-8B TextDiT synthetic lifecycle + Q5_1/Q4_1 dequant + deterministic generation */
+    {
+        const int NL = 2, H = 64, FF = 128, NH = 2, NKV = 2, HD = 32, VOCAB = 32, TD = 32, BLK = 8;
+        TriPiFlungSpec fsp;
+        tripi_flung_spec_default(&fsp);
+        fsp.nl = NL; fsp.H = H; fsp.FF = FF; fsp.NH = NH; fsp.NKV = NKV; fsp.HD = HD;
+        fsp.vocab = VOCAB; fsp.max_context = 64; fsp.max_kv = 64; fsp.time_embed_dim = TD;
+        fsp.block_size = BLK; fsp.default_steps = 4; fsp.default_stable_stop = 2;
+        fsp.eos_id = 30; fsp.eot_id = 31; fsp.n_threads = 2; fsp.prepack_weights = 0;
+
+        void *fa[96];
+        int nfa = 0;
+#define FALLOC(n_el, sc) ({ \
+    float *_p = (float *)calloc((size_t)(n_el), sizeof(float)); \
+    for (int _i = 0; _i < (n_el); _i++) _p[_i] = lr_test_val(++s) * (sc); \
+    fa[nfa++] = _p; _p; })
+        float *te = FALLOC(VOCAB * H, 0.5f);
+        float *scw = FALLOC(H * 2 * H, 0.2f), *scb = FALLOC(H, 0.05f);
+        float *tiw = FALLOC(H * TD, 0.2f), *tib = FALLOC(H, 0.05f);
+        float *tow = FALLOC(H * H, 0.2f), *tob = FALLOC(H, 0.05f);
+        float *triw = FALLOC(H * TD, 0.2f), *trib = FALLOC(H, 0.05f);
+        float *trow = FALLOC(H * H, 0.2f), *trob = FALLOC(H, 0.05f);
+        float *fhw = FALLOC(H * H, 0.2f), *fhb = FALLOC(H, 0.05f);
+        float *ow  = FALLOC(VOCAB * H, 0.2f), *ob = FALLOC(VOCAB, 0.05f);
+        fsp.tok_embd       = (TriPiFlungTensor){ .ptr = (const uint8_t *)te,   .nbytes = (uint64_t)VOCAB * H * 4u,  .ggml_type = 0 };
+        fsp.self_cond_w    = (TriPiFlungTensor){ .ptr = (const uint8_t *)scw,  .nbytes = (uint64_t)H * 2 * H * 4u,  .ggml_type = 0 }; fsp.self_cond_b    = scb;
+        fsp.time_in_w      = (TriPiFlungTensor){ .ptr = (const uint8_t *)tiw,  .nbytes = (uint64_t)H * TD * 4u,     .ggml_type = 0 }; fsp.time_in_b      = tib;
+        fsp.time_out_w     = (TriPiFlungTensor){ .ptr = (const uint8_t *)tow,  .nbytes = (uint64_t)H * H * 4u,      .ggml_type = 0 }; fsp.time_out_b     = tob;
+        fsp.time_ref_in_w  = (TriPiFlungTensor){ .ptr = (const uint8_t *)triw, .nbytes = (uint64_t)H * TD * 4u,     .ggml_type = 0 }; fsp.time_ref_in_b  = trib;
+        fsp.time_ref_out_w = (TriPiFlungTensor){ .ptr = (const uint8_t *)trow, .nbytes = (uint64_t)H * H * 4u,      .ggml_type = 0 }; fsp.time_ref_out_b = trob;
+        fsp.flow_head_w    = (TriPiFlungTensor){ .ptr = (const uint8_t *)fhw,  .nbytes = (uint64_t)H * H * 4u,      .ggml_type = 0 }; fsp.flow_head_b    = fhb;
+        fsp.output_w       = (TriPiFlungTensor){ .ptr = (const uint8_t *)ow,   .nbytes = (uint64_t)VOCAB * H * 4u,  .ggml_type = 0 }; fsp.output_b       = ob;
+
+        TriPiFlungLayerSpec fl[2];
+        memset(fl, 0, sizeof(fl));
+        for (int l = 0; l < NL; l++) {
+            float *am = FALLOC(3 * H * H, 0.2f), *fm = FALLOC(3 * H * H, 0.2f);
+            float *qkv = FALLOC(3 * H * H, 0.2f), *ao = FALLOC(H * H, 0.2f);
+            float *fu = FALLOC(2 * FF * H, 0.2f), *fd = FALLOC(H * FF, 0.2f);
+            float *qn = FALLOC(HD, 0.05f), *kn = FALLOC(HD, 0.05f);
+            for (int i = 0; i < HD; i++) { qn[i] += 1.0f; kn[i] += 1.0f; }
+            fl[l].attn_mod    = (TriPiFlungTensor){ .ptr = (const uint8_t *)am,  .nbytes = (uint64_t)3 * H * H * 4u,  .ggml_type = 0 };
+            fl[l].ffn_mod     = (TriPiFlungTensor){ .ptr = (const uint8_t *)fm,  .nbytes = (uint64_t)3 * H * H * 4u,  .ggml_type = 0 };
+            fl[l].attn_qkv    = (TriPiFlungTensor){ .ptr = (const uint8_t *)qkv, .nbytes = (uint64_t)3 * H * H * 4u,  .ggml_type = 0 };
+            fl[l].attn_output = (TriPiFlungTensor){ .ptr = (const uint8_t *)ao,  .nbytes = (uint64_t)H * H * 4u,      .ggml_type = 0 };
+            fl[l].ffn_up      = (TriPiFlungTensor){ .ptr = (const uint8_t *)fu,  .nbytes = (uint64_t)2 * FF * H * 4u, .ggml_type = 0 };
+            fl[l].ffn_down    = (TriPiFlungTensor){ .ptr = (const uint8_t *)fd,  .nbytes = (uint64_t)H * FF * 4u,     .ggml_type = 0 };
+            fl[l].q_norm = qn; fl[l].k_norm = kn;
+        }
+#undef FALLOC
+        fsp.layers = fl;
+        char ferr[256] = {0};
+        TriPiFlung *flung = tripi_flung_create(&fsp, ferr, sizeof(ferr));
+        EXPECT(flung != NULL, "flung create failed: %s", ferr);
+        TriPiFlungGenParams fgp;
+        tripi_flung_gen_params_default(&fgp);
+        fgp.max_new_tokens = 8; fgp.steps = 4; fgp.stable_stop = 2; fgp.seed = 1973;
+        int32_t out1[16], out2[16];
+        int n1 = 0, n2 = 0;
+        TriPiFlungStats st1, st2;
+        EXPECT(tripi_flung_generate(flung, seq, 4, &fgp, NULL, NULL, NULL, out1, 16, &n1, &st1) == 0, "flung gen1");
+        EXPECT(tripi_flung_generate(flung, seq, 4, &fgp, NULL, NULL, NULL, out2, 16, &n2, &st2) == 0, "flung gen2");
+        EXPECT(n1 > 0 && n1 == n2 && memcmp(out1, out2, (size_t)n1 * sizeof(int32_t)) == 0,
+               "flung deterministic generation parity (n1=%d n2=%d)", n1, n2);
+        tripi_flung_destroy(flung);
+        for (int i = 0; i < nfa; i++) free(fa[i]);
+
+        /* Verify Q5_1 (type 7) and Q4_1 (type 3) dequantizers */
+        uint8_t q51[24] = {0};
+        uint16_t one_f16 = 0x3C00u, half_f16 = 0x3800u; /* d=1.0, m=0.5 */
+        memcpy(q51, &one_f16, 2); memcpy(q51 + 2, &half_f16, 2);
+        uint32_t qh_bits = (1u << 0) | (1u << 16); /* +16 on elem 0 and elem 16 */
+        memcpy(q51 + 4, &qh_bits, 4);
+        q51[8] = 0x23u; /* lo=3 (+16=19), hi=2 (+16=18) */
+        float dq[32];
+        tripi_v2_dequant_rows_f32(q51, 7, (const int32_t[]){0}, 1, 32, dq);
+        EXPECT(fabsf(dq[0] - 19.5f) < 1e-4f && fabsf(dq[16] - 18.5f) < 1e-4f && fabsf(dq[1] - 0.5f) < 1e-4f,
+               "Q5_1 dequant mismatch: dq[0]=%.2f dq[16]=%.2f dq[1]=%.2f", dq[0], dq[16], dq[1]);
+    }
+
+    /* 5. Gemma-4 E4B TNPU0004 (Nemotron-3.5-Bolt-E4B) header validation & fail-closed rejection */
+    {
+        size_t bsz = sizeof(TriPiG4BundleHeaderV4) + 256u;
+        uint8_t *buf = (uint8_t *)calloc(1, bsz);
+        EXPECT(buf != NULL, "tnpu0004 alloc");
+        TriPiG4BundleHeaderV4 *h = (TriPiG4BundleHeaderV4 *)buf;
+        memcpy(h->magic, "TNPU0004", 8);
+        h->version = 1u; h->header_bytes = sizeof(TriPiG4BundleHeaderV4);
+        h->nl = 42; h->H = 2560; h->PLE = 256; h->vocab = 262144;
+        h->n_kv_layers = 24; h->n_aux_layers = 5;
+        h->NH = 8; h->NKV = 2; h->FF = 10240; h->ff_double_wide = 0;
+        h->own_lim = 24; h->swa_stride = 6; h->kv_src_swa = 22; h->kv_src_glob = 23;
+        h->vsame_glob = 0; h->w_swa = 512; h->hd_swa = 256; h->hd_glob = 512; h->max_ctx = 131072;
+        h->final_logit_softcap = 30.0f;
+        h->n_bufs = 1; h->n_graphs = 1; h->n_jobs = 1;
+        h->off_bufs = sizeof(TriPiG4BundleHeaderV4);
+        h->off_relocs = h->off_bufs + sizeof(TriPiNpuBufDesc);
+        h->off_graphs = h->off_relocs;
+        h->off_jobs = h->off_graphs + sizeof(TriPiG4GraphDesc);
+        h->off_patches = h->off_jobs + sizeof(TriPiNpuJobDesc);
+        h->off_chain_steps = h->off_patches;
+        h->off_payload = h->off_chain_steps;
+        h->bid_x_in = 0; h->bid_h_out = 0; h->bid_x_l14 = 0;
+        h->bid_ple_in = 0; h->bid_req_lines = 0; h->bid_ack_word = 0; h->bid_head_out = 0;
+        h->bid_gm = -1; h->preload_tcb_bid = -1;
+        for (int i = 0; i < TRIPI_NPU_G4_MAX_KV_LAYERS; i++) { h->bid_kv_k[i] = (i < 24) ? 0 : -1; h->bid_kv_v[i] = (i < 24) ? 0 : -1; }
+        for (int i = 0; i < 8; i++) { h->bid_aux[i] = (i < 5) ? 0 : -1; h->aux_layers[i] = (i < 5) ? (5 + i * 6) : -1; }
+        TriPiNpuBufDesc *bd = (TriPiNpuBufDesc *)(buf + h->off_bufs);
+        bd->nbytes = 4096;
+        TriPiG4GraphDesc *gd = (TriPiG4GraphDesc *)(buf + h->off_graphs);
+        gd->kind = TRIPI_G4_GRAPH_FULL_35L; gd->real_m = 1; gd->job_first = 0; gd->n_jobs = 1;
+        TriPiNpuJobDesc *jd = (TriPiNpuJobDesc *)(buf + h->off_jobs);
+        jd->tcb_bid = 0; jd->tcb_off = 0; jd->ntasks = 1;
+
+        TriPiG4BundleHeaderV4 out_h;
+        char err[256] = {0};
+        EXPECT(tripi_npu_g4_validate_buffer_v4(buf, bsz, &out_h, err, sizeof(err)) == 0,
+               "valid TNPU0004 E4B rejected: %s", err);
+        EXPECT(out_h.nl == 42 && out_h.H == 2560 && out_h.FF == 10240 && out_h.own_lim == 24 &&
+               out_h.vsame_glob == 0 && fabsf(out_h.final_logit_softcap - 30.0f) < 1e-5f,
+               "TNPU0004 parsed E4B geometry mismatch");
+        /* Fail-closed checks */
+        h->own_lim = 45; /* > nl */
+        EXPECT(tripi_npu_g4_validate_buffer_v4(buf, bsz, &out_h, err, sizeof(err)) != 0,
+               "TNPU0004 must reject own_lim > nl");
+        h->own_lim = 24;
+        h->header_bytes = 128; /* truncated header_bytes */
+        EXPECT(tripi_npu_g4_validate_buffer_v4(buf, bsz, &out_h, err, sizeof(err)) != 0,
+               "TNPU0004 must reject invalid header_bytes");
+        free(buf);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     {
         uint32_t abi_got = 0, abi_exp = 0;
@@ -7033,6 +7529,7 @@ int main(int argc, char **argv) {
         { "f22_gqa_m1_flashdecoding",     test_f22_gqa_m1_flashdecoding },
         { "w2_fused_topk_parity",         test_w2_fused_topk_parity },
         { "loopres_router_and_state",     test_loopres_router_and_state },
+        { "six_models_architectures",     test_six_models_architectures },
         { "f29_abi_visibility_paths",     test_f29_abi_visibility_paths },
         { "gguf_tokenizer_utf8_chat",     test_gguf_and_tokenizer },
         { "recall_mongreldb_a520",        test_recall_mongreldb },

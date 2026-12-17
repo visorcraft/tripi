@@ -47,11 +47,11 @@ Run the idempotent Pure-C build script (compiles all SPIR-V shaders, shared C li
 Or drive `make` directly:
 
 ```bash
-make clean && make -j8     # Compile all libraries, SPIR-V shaders, and Pure-C binaries (0 warnings)
-make test                  # Run the full Pure-C test suite (build/tripi-test)
-make strict-test           # Run all 34 board-verified tests with zero skips allowed
-make sanitize              # Build and run all 17 ASan + UBSan checks
-make bench                 # Run the Pure-C 15-model benchmark suite (build/tripi-bench)
+make clean && make -j8     # Compile all libraries, SPIR-V shaders, and native binaries (0 warnings)
+make test                  # Run the full test suite (build/tripi-test)
+make strict-test           # Run all 35 board-verified tests with zero skips allowed
+make sanitize              # Build and run all 18 ASan + UBSan checks
+make bench                 # Run the 22-model ARM64 benchmark suite (build/tripi-bench)
 ```
 
 Useful installer flags:
@@ -111,6 +111,40 @@ All GGUF metadata loading, single/multi-shard mmap, BPE/SPM tokenization, chat t
   --drafter /path/to/Qwen3.8-27B-DFlash2-Q4_K_M.gguf \
   --gpu-head-frac 0.25 --chat \
   -p "Write a C11 LRU cache." -n 128
+
+# 6. Run Matilda Quokka 1 (40B, 96L + Relay) with 3-Way NPU + Mali-G720 GPU Head + Q8_0 KV
+./build/tripi-cli \
+  -m /path/to/Matilda-Quokka-1-40B-Q4_K_M.gguf \
+  --npu-cache /path/to/matilda-quokka-1-npu-q4t \
+  --kv-type q8_0 --gpu-head-frac 0.25 --chat \
+  -p "Summarize ARMv9 memory ordering." -n 128
+
+# 7. Run Nanbeige4.3-3B (22L x2 Loop) with 3-Way NPU + GPU Head + official DFlash2
+./build/tripi-cli \
+  -m /path/to/Nanbeige4.3-3B-Q4_K_M.gguf \
+  --npu-cache /path/to/nanbeige4.3-3b-npu-ffn \
+  --drafter /path/to/Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf \
+  --gpu-head-frac 0.40 --chat \
+  -p "Write a C11 binary heap." -n 128
+
+# 8. Run NVIDIA Nemotron-3.5-Bolt-E4B-4GB (TNPU0004) with DFlash k=3 (and optional --image)
+./build/tripi-cli \
+  -m /path/to/Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf \
+  --npu-cache /path/to/nemotron-3.5-bolt-e4b-npu-q4t \
+  --drafter /path/to/Nemotron-3.5-Bolt-E4B-DFlash-BF16.gguf \
+  --drafter-k 3 --chat -p "Explain speculative decoding." -n 128
+
+# 9. Run FLUNG-8B (continuous-latent block-diffusion, L=128) with balanced TNPU0002 offload
+./build/tripi-cli \
+  -m /path/to/FLUNG-8B-5.6G-Q5_K_M.gguf \
+  --npu-cache /path/to/flung-8b-npu-q4t \
+  --flung-steps 32 --chat -p "Write a Python Fibonacci function." -n 128
+
+# 10. Run LFM3-1.7B or ZAYA1.5-8B-Diffusion (CPU optimal; opt-in ZAYA single_forward via --draft-heads)
+./build/tripi-cli -m /path/to/LFM3-1.7B-QAD-Q4_0.gguf --chat -p "Hello!" -n 128
+./build/tripi-cli -m /path/to/Zaya1.5-8B-Diffusion-Q4_K_M.gguf --chat -p "Hello!" -n 128
+# Optional lossless ZAYA1.5 parallel single_forward mode:
+# ./build/tripi-cli -m /path/to/Zaya1.5-8B-Diffusion-Q4_K_M.gguf --draft-heads /path/to/draft-heads.safetensors --chat -p "Hello!" -n 128
 ```
 
 ---
@@ -148,11 +182,28 @@ Pack GGUF weights for MoE, Dense-27B, or Gemma 4 in Pure C (`build/tripi-pack-np
   --mode dense-tern --ff-npu 8192 --attn-npu 8064 --wo-npu 2304 --threads 8
 ./build/tripi-build-tnpu --mode dense27b --cache /path/to/loyal-npu
 
-# 3. Gemma 4 E2B (gemma4-q4t, gemma4-rco, or gemma4-q8) + TNPU0003 split graph bundle:
+# 3. Gemma 4 E2B (`TNPU0003`) or NVIDIA Nemotron-3.5-Bolt-E4B (`TNPU0004`) + split graph bundle:
 #    (tripi-build-tnpu reads 1D norm/scale vectors directly from the source GGUF recorded in gemma4.json;
 #     pass -m /path/to/gemma4.gguf if you moved the GGUF after packing)
 ./build/tripi-pack-npu -m /path/to/gemma-4-E2B-it-Q8_0.gguf -o /path/to/gemma4-npu --mode gemma4-q4t --gsq-clip
 ./build/tripi-build-tnpu --mode gemma4 --cache /path/to/gemma4-npu --split
+
+# 4. Matilda Quokka 1 (40B), Nanbeige4.3-3B (22L x2 Loop), FLUNG-8B (TextDiT), and ZAYA1.5-8B:
+./build/tripi-pack-npu -m /path/to/Matilda-Quokka-1-40B-Q4_K_M.gguf -o /path/to/quokka-npu \
+  --mode dense-q4t --ff-npu 5376 --attn-npu 0 --wo-npu 0 --threads 8
+./build/tripi-build-tnpu --mode dense27b --cache /path/to/quokka-npu
+
+./build/tripi-pack-npu -m /path/to/Nanbeige4.3-3B-Q4_K_M.gguf -o /path/to/nanbeige-npu \
+  --mode dense-q4t --ff-npu 6144 --attn-npu 0 --wo-npu 0 --threads 8
+./build/tripi-build-tnpu --mode dense27b --cache /path/to/nanbeige-npu
+
+./build/tripi-pack-npu -m /path/to/FLUNG-8B-5.6G-Q5_K_M.gguf -o /path/to/flung-npu \
+  --mode flung-q4t --ff-npu 1536 --attn-npu 1536 --wo-npu 0 --threads 8
+./build/tripi-build-tnpu --mode dense27b --cache /path/to/flung-npu
+
+./build/tripi-pack-npu -m /path/to/Zaya1.5-8B-Diffusion-Q4_K_M.gguf -o /path/to/zaya-npu \
+  --mode moe-q4m --split-e 8 --threads 8
+./build/tripi-build-tnpu --mode moe --cache /path/to/zaya-npu
 ```
 
 **Quantization independence & NPU packing notes:**
@@ -190,7 +241,12 @@ gunzip -c tripi_dense27b_q4t_ff9984_attn6144_wo0_hdmd0.tnpu.gz \
 | **Qwen3.8-27B, Sabi-Noema-1.5 LoopRes** (`Q4_K_M`, `Q4_K_S`, etc.) | `dense-q4t --ff-npu 9984 --attn-npu 6144` | `64 / 5120 / 17408` (`wo_npu=0, hdmd=0`) | `tripi_dense27b_q4t_ff9984_attn6144_wo0_hdmd0.tnpu.gz` |
 | **Qwen3.8-27B** (extended attn+wo split) | `dense-q4t --ff-npu 9984 --attn-npu 8064 --wo-npu 2304` | `64 / 5120 / 17408` (`wo_k=6144, hdmd=0`) | `tripi_dense27b_q4t_ff9984_attn8064_wo2304_hdmd0.tnpu.gz` |
 | **Ternary-Bonsai-2.5-27B, Loyal 6GB** (`PQ2_0` / `TQ1_0`) | `dense-tern --ff-npu 8192 --attn-npu 8064 --wo-npu 2304` | `64 / 5120 / 17408` (`wo_k=6144, hdmd=1024`) | `tripi_dense27b_tern_ff8192_attn8064_wo2304_hdmd1024.tnpu.gz` |
-| **Gemma 4 E2B** (`Q8_0`, `Q4_K_M`, `Q4_K_S`) | `gemma4-q4t` / `gemma4-rco` / `gemma4-q8` (`--gsq-clip`) | `35 / 1536 / 6144-12288 / PLE=256 / V=262144` | Build locally via `tripi-build-tnpu --mode gemma4 --cache <dir> --split` (embeds model norm vectors) |
+| **Gemma 4 E2B** (`Q8_0`, `Q4_K_M`, `Q4_K_S`) | `gemma4-q4t` / `gemma4-rco` / `gemma4-q8` (`--gsq-clip`) | `35 / 1536 / 6144-12288 / PLE=256 / V=262144` | Build locally via `tripi-build-tnpu --mode gemma4 --cache <dir> --split` (`TNPU0003`) |
+| **NVIDIA Nemotron-3.5-Bolt-E4B-4GB** (`Q4_K_M`, etc.) | `gemma4-q4t` | `42 (own=24) / 2560 / 10240 / PLE=256 / V=262144` | Build locally via `tripi-build-tnpu --mode gemma4 --cache <dir> --split` (`TNPU0004`) |
+| **Matilda Quokka 1** (`40B`, `Q4_K_M`) | `dense-q4t --ff-npu 5376 --attn-npu 0 --wo-npu 0` | `96 / 5120 / 17408` (`4.03 GiB` WBUF) | Build locally via `tripi-build-tnpu --mode dense27b --cache <dir>` (`TNPU0002`) |
+| **Nanbeige4.3-3B** (`22L` x2 Loop, `Q4_K_M`) | `dense-q4t --ff-npu 6144 --attn-npu 0 --wo-npu 0` | `22 / 3072 / 10752` (`660 MiB` WBUF) | Build locally via `tripi-build-tnpu --mode dense27b --cache <dir>` (`TNPU0002`) |
+| **FLUNG-8B** (`34L` TextDiT, `Q5_K_M` / `IQ4_XS`) | `flung-q4t --ff-npu 1536 --attn-npu 1536 --wo-npu 0` | `34 / 3584 / 9600` (`geoms=12,24,48,144`) | Build locally via `tripi-build-tnpu --mode dense27b --cache <dir>` (`TNPU0002`) |
+| **ZAYA1.5-8B-Diffusion** (`40L` MoE, `Q4_K_M`) | `moe-q4m --split-e 8` | `40 / 2048 / 2048 / 16 / 1` (`2.64 GiB` WBUF) | Build locally via `tripi-build-tnpu --mode moe --cache <dir>` (`TNPU0001`) |
 
 ### Offline Cortex-A520 Repository Indexing (`build/tripi-index`)
 Pre-index a code repository or document tree into a `MongrelDB v0.70.1` store (with optional HNSW embeddings and Repo-PLD tokenization):

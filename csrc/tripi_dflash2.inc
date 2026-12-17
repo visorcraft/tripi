@@ -1259,7 +1259,7 @@ static inline void df_prep_mk_pe(int32_t prev_tok, int K) {
 static inline float df_dspark_conf(int bi, int32_t prev_tok) {
     if (!DF.conf_w) return 0.5f;
     df_dequant_q8_row(DF.mk_w1_wq, DF.mk_w1_ws, prev_tok, DF.rank, 1.0f, DF.mk_pe);
-    const float *hb = DF.h_buf + (size_t)bi * DF.H;
+    const float *hb = DF.h_buf + (size_t)(bi + (DF.sample_from_anchor ? 0 : 1)) * DF.H;
     float32x4_t a0 = vdupq_n_f32(0), a1 = vdupq_n_f32(0);
     for (int j = 0; j < DF.H; j += 8) {
         a0 = vfmaq_f32(a0, vld1q_f32(hb + j),     vld1q_f32(DF.conf_w + j));
@@ -1758,7 +1758,7 @@ static void worker_run_dflash2(WorkerState *w) {
                 int n_draft_f = (DF.in_n_draft > 0 && DF.in_n_draft <= max_d_f) ? DF.in_n_draft : max_d_f;
                 for (int b = tid; b < n_draft_f; b += nt) {
                     int sr = b + row_off_f;
-                    df_res_add_rms_norm_row(DF.x_buf + (size_t)sr * H, DF.h_buf + (size_t)sr * H, DF.out_norm, H, DF.eps, DF.h_buf + (size_t)b * H);
+                    df_res_add_rms_norm_row(DF.x_buf + (size_t)sr * H, DF.h_buf + (size_t)sr * H, DF.out_norm, H, DF.eps, DF.h_buf + (size_t)sr * H);
                 }
             }
         } else {
@@ -1785,7 +1785,7 @@ static void worker_run_dflash2(WorkerState *w) {
     // DSPARK STAGE 3 + 4: Native 32K Draft Head + Sequential Markov + ConfidenceHead!
     // -----------------------------------------------------------------
     if (DF.is_dspark) {
-        df_quant_x_parallel(DF.h_buf, n_draft, H, DF.head_fmt, tid, nt);
+        df_quant_x_parallel(DF.h_buf + (size_t)row_off * H, n_draft, H, DF.head_fmt, tid, nt);
         df_barrier(&ls);
         int fuse_head_tree = (DF.job_mode == 2 && DF.mk_w2_wq && DF.mk_w2_norm && DF.mk_w1_wq && DF.mk_n_blk > 0);
         if (fuse_head_tree) {
@@ -2845,4 +2845,353 @@ static void tripi_dflash2_free(void) {
     free(DF.attn_buf); free(DF.gu_buf); free(DF.act_buf); free(DF.fc_buf); free(DF.kv_tmp); free(DF.proj_h); free(DF.attn_scores);
     free(DF.xq_i8mm); free(DF.xs_vec); free(DF.xs_us); free(DF.xsum_us);
     memset(&DF, 0, sizeof(DF));
+}
+
+// =========================================================================
+// ZAYA1.5 single_forward Diffusion Draft Head + Rank-256 Markov Head
+// Shares TriPi's 7-thread Cortex-A720 worker pool (Q4_g128/Q8 USMMLA +
+// exact Cauchy-Schwarz pruned zero-dequant NEON SDOT Markov decoding).
+// =========================================================================
+typedef struct {
+    int            active;
+    int            H, rank, w1_vocab, head_fmt, head_N;
+    int32_t       *head_ids;
+    uint8_t       *head_w;
+    const int8_t  *mk_w1_wq;
+    const uint16_t *mk_w1_ws;
+    const int8_t  *mk_w2_wq;
+    const uint16_t *mk_w2_ws;
+    float         *mk_w2_norm;
+    float         *base_logits;   // [8, head_N]
+    float         *tmp_logits;    // [head_N] for stochastic softmax
+    int8_t        *xq_i8mm;       // [4, H/32, 64]
+    float         *xs_vec;        // [4, H/32, 4]
+    float         *xs_us;         // [4, H/32, 4]
+    float         *xsum_us;       // [4, H/32, 4]
+
+    volatile int   bar_cnt, bar_sense;
+    const float   *in_h;
+    int            in_n_draft;
+    int32_t        prev_tok;
+    float          temp;
+    float          draft_temp_scale;
+    uint64_t      *rng_state;
+    int32_t       *out_toks;
+    float         *out_q_probs;
+    double         t_head_ms, t_mk_ms;
+
+    const int8_t  *pe_q8;
+    float          pe_sc[DF_MAX_RANK / 32] __attribute__((aligned(16)));
+    float          pe_norm;
+    float          seed_v;
+    int32_t        seed_i;
+    float          best_v[MAX_THREADS];
+    int32_t        best_i[MAX_THREADS];
+    float          part_max[MAX_THREADS];
+    double         part_sum[MAX_THREADS];
+    float          g_max;
+} ZayaDraftState;
+
+static ZayaDraftState ZD;
+
+static inline void zd_barrier(int *local_sense) {
+    *local_sense ^= 1;
+    int s = *local_sense;
+    if (__atomic_add_fetch(&ZD.bar_cnt, 1, __ATOMIC_ACQ_REL) == S.nt) {
+        __atomic_store_n(&ZD.bar_cnt, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&ZD.bar_sense, s, __ATOMIC_RELEASE);
+    } else {
+        while (__atomic_load_n(&ZD.bar_sense, __ATOMIC_ACQUIRE) != s) {
+            __asm__ volatile("yield" ::: "memory");
+        }
+    }
+}
+
+static inline uint64_t zd_xorshift64(uint64_t *st) {
+    uint64_t x = *st ? *st : 0x9e3779b97f4a7c15ULL;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *st = x;
+    return x * 2685821657736338717ULL;
+}
+
+static void worker_run_zaya_draft(WorkerState *w) {
+    int tid = w->tid, nt = S.nt, ls = 0;
+    int H = ZD.H, rank = ZD.rank, N = ZD.head_N, M = ZD.in_n_draft;
+    if (M <= 0 || M > 8 || N <= 0) return;
+
+    double t0 = (tid == 0) ? now_s() : 0.0;
+    df_quant_x_parallel(ZD.in_h, M, H, ZD.head_fmt, tid, nt);
+    zd_barrier(&ls);
+    df_gemm_run(ZD.head_w, ZD.head_fmt, N, H, M, ZD.base_logits, tid);
+    zd_barrier(&ls);
+
+    double t1 = (tid == 0) ? now_s() : 0.0;
+    if (tid == 0) ZD.t_head_ms = (t1 - t0) * 1e3;
+
+    int has_mk = (ZD.mk_w1_wq && ZD.mk_w1_ws && ZD.mk_w2_wq && ZD.mk_w2_ws && ZD.mk_w2_norm && rank > 0);
+    int r0 = (int)(N * S.w_pref[tid] + 0.5);
+    int r1 = (int)(N * S.w_pref[tid + 1] + 0.5);
+    if (tid == nt - 1) r1 = N;
+    int n_q = N / 4;
+    int q0 = (int)(n_q * S.w_pref[tid] + 0.5);
+    int q1 = (int)(n_q * S.w_pref[tid + 1] + 0.5);
+    if (tid == nt - 1) q1 = n_q;
+
+    for (int bi = 0; bi < M; bi++) {
+        const float *bl = ZD.base_logits + (size_t)bi * N;
+        if (tid == 0 && has_mk) {
+            int32_t pt = ZD.prev_tok;
+            if (pt < 0 || pt >= ZD.w1_vocab) pt = 0;
+            int nb = rank / 32;
+            const int8_t *q1p = ZD.mk_w1_wq + (size_t)pt * rank;
+            const __fp16 *s1p = (const __fp16 *)ZD.mk_w1_ws + (size_t)pt * nb;
+            ZD.pe_q8 = q1p;
+            for (int b = 0; b < nb; b++) ZD.pe_sc[b] = (float)s1p[b];
+            float n2 = df_dot_q8_q8(q1p, ZD.pe_sc, ZD.mk_w1_wq, ZD.mk_w1_ws, pt, rank);
+            ZD.pe_norm = sqrtf(n2 > 0.0f ? n2 : 0.0f) * 1.0005f;
+        }
+
+        if (ZD.temp <= 0.0f) {
+            /* Exact greedy argmax with Cauchy-Schwarz pruned Markov SDOT */
+            float ubv = -3.4e38f;
+            int32_t ubi = r0;
+            for (int r = r0; r < r1; r++) {
+                if (bl[r] > ubv) { ubv = bl[r]; ubi = r; }
+            }
+            ZD.best_v[tid] = ubv;
+            ZD.best_i[tid] = ubi;
+            zd_barrier(&ls);
+
+            if (has_mk) {
+                if (tid == 0) {
+                    float sv = -3.4e38f;
+                    int32_t si = 0;
+                    for (int t = 0; t < nt; t++) {
+                        int32_t cid = ZD.best_i[t];
+                        float v = bl[cid] + df_dot_q8_q8(ZD.pe_q8, ZD.pe_sc, ZD.mk_w2_wq, ZD.mk_w2_ws, cid, rank);
+                        if (v > sv) { sv = v; si = cid; }
+                    }
+                    ZD.seed_v = sv;
+                    ZD.seed_i = si;
+                }
+                zd_barrier(&ls);
+
+                const float *wn = ZD.mk_w2_norm;
+                const float32x4_t vpn = vdupq_n_f32(ZD.pe_norm);
+                const int8_t *q1p = ZD.pe_q8;
+                const float *s1p = ZD.pe_sc;
+                float bv = ZD.seed_v;
+                int32_t bid = ZD.seed_i;
+                for (int q = q0; q < q1; q++) {
+                    int r = q * 4;
+                    float32x4_t vbl = vld1q_f32(bl + r);
+                    float32x4_t vub = vfmaq_f32(vbl, vpn, vld1q_f32(wn + r));
+                    if (__builtin_expect(vmaxvq_f32(vub) <= bv, 1)) continue;
+                    float ub[4];
+                    vst1q_f32(ub, vub);
+                    for (int k = 0; k < 4; k++) {
+                        if (ub[k] > bv) {
+                            float val = bl[r + k] + df_dot_q8_q8(q1p, s1p, ZD.mk_w2_wq, ZD.mk_w2_ws, r + k, rank);
+                            if (val > bv) { bv = val; bid = r + k; }
+                        }
+                    }
+                }
+                ZD.best_v[tid] = bv;
+                ZD.best_i[tid] = bid;
+                zd_barrier(&ls);
+            }
+
+            if (tid == 0) {
+                float bv = -3.4e38f;
+                int32_t did = 0;
+                for (int t = 0; t < nt; t++) {
+                    if (ZD.best_v[t] > bv) { bv = ZD.best_v[t]; did = ZD.best_i[t]; }
+                }
+                int32_t gtok = ZD.head_ids ? ZD.head_ids[did] : did;
+                ZD.out_toks[bi] = gtok;
+                if (ZD.out_q_probs) ZD.out_q_probs[bi] = 1.0f;
+                ZD.prev_tok = gtok;
+            }
+            zd_barrier(&ls);
+        } else {
+            /* Exact stochastic sampling from calibrated q_i = softmax((base + markov) / (T * scale)) */
+            zd_barrier(&ls);
+            float inv_t = 1.0f / (ZD.temp * (ZD.draft_temp_scale > 1e-4f ? ZD.draft_temp_scale : 1.0f));
+            float mx = -3.4e38f;
+            const int8_t *q1p = ZD.pe_q8;
+            const float *s1p = ZD.pe_sc;
+            for (int r = r0; r < r1; r++) {
+                float v = bl[r];
+                if (has_mk) v += df_dot_q8_q8(q1p, s1p, ZD.mk_w2_wq, ZD.mk_w2_ws, r, rank);
+                v *= inv_t;
+                ZD.tmp_logits[r] = v;
+                if (v > mx) mx = v;
+            }
+            ZD.part_max[tid] = mx;
+            zd_barrier(&ls);
+
+            if (tid == 0) {
+                float gm = -3.4e38f;
+                for (int t = 0; t < nt; t++) if (ZD.part_max[t] > gm) gm = ZD.part_max[t];
+                ZD.g_max = gm;
+            }
+            zd_barrier(&ls);
+
+            float gm = ZD.g_max;
+            float32x4_t vgm = vdupq_n_f32(gm);
+            double lsum = 0.0;
+            int r = r0;
+            for (; r + 4 <= r1; r += 4) {
+                float32x4_t ev = df_fast_expf4(vsubq_f32(vld1q_f32(ZD.tmp_logits + r), vgm));
+                vst1q_f32(ZD.tmp_logits + r, ev);
+                lsum += (double)vaddvq_f32(ev);
+            }
+            for (; r < r1; r++) {
+                float ev = expf(ZD.tmp_logits[r] - gm);
+                ZD.tmp_logits[r] = ev;
+                lsum += (double)ev;
+            }
+            ZD.part_sum[tid] = lsum;
+            zd_barrier(&ls);
+
+            if (tid == 0) {
+                double tot = 0.0;
+                for (int t = 0; t < nt; t++) tot += ZD.part_sum[t];
+                double u = ((double)(zd_xorshift64(ZD.rng_state) >> 11) * (1.0 / 9007199254740992.0)) * tot;
+                int win_t = nt - 1;
+                double acc = 0.0;
+                for (int t = 0; t < nt; t++) {
+                    if (acc + ZD.part_sum[t] >= u) { win_t = t; break; }
+                    acc += ZD.part_sum[t];
+                }
+                int wr0 = (int)(N * S.w_pref[win_t] + 0.5);
+                int wr1 = (win_t == nt - 1) ? N : (int)(N * S.w_pref[win_t + 1] + 0.5);
+                int32_t picked = (wr1 > wr0) ? (wr1 - 1) : 0;
+                for (int i = wr0; i < wr1; i++) {
+                    acc += (double)ZD.tmp_logits[i];
+                    if (acc >= u) { picked = i; break; }
+                }
+                int32_t gtok = ZD.head_ids ? ZD.head_ids[picked] : picked;
+                ZD.out_toks[bi] = gtok;
+                if (ZD.out_q_probs) {
+                    ZD.out_q_probs[bi] = (tot > 0.0) ? (float)((double)ZD.tmp_logits[picked] / tot) : 0.0f;
+                }
+                ZD.prev_tok = gtok;
+            }
+            zd_barrier(&ls);
+        }
+    }
+
+    if (tid == 0) ZD.t_mk_ms = (now_s() - t1) * 1e3;
+}
+
+int tripi_zaya_draft_init(
+    int H, int rank, int w1_vocab, int head_fmt, int head_N, const int32_t *head_ids,
+    const uint8_t *head_w,
+    const int8_t *mk_w1_wq, const uint16_t *mk_w1_ws,
+    const int8_t *mk_w2_wq, const uint16_t *mk_w2_ws
+) {
+    if (!S.pool_ready) tripi_init_pool(7, NULL);
+    if (ZD.active) tripi_zaya_draft_free();
+    memset(&ZD, 0, sizeof(ZD));
+    if (H <= 0 || head_N <= 0 || (head_N & 3) != 0 || !head_w || rank < 0 || rank > DF_MAX_RANK) return -1;
+
+    ZD.active   = 1;
+    ZD.H        = H;
+    ZD.rank     = rank;
+    ZD.w1_vocab = w1_vocab;
+    ZD.head_fmt = head_fmt;
+    ZD.head_N   = head_N;
+    if (head_ids) ZD.head_ids = alloc_copy64(head_ids, (size_t)head_N * sizeof(int32_t));
+    size_t r4_hH = df_row_bytes_for_4(H, head_fmt);
+    ZD.head_w = alloc_copy64(head_w, (size_t)(head_N / 4) * r4_hH);
+    ZD.mk_w1_wq = mk_w1_wq;
+    ZD.mk_w1_ws = mk_w1_ws;
+    ZD.mk_w2_wq = mk_w2_wq;
+    ZD.mk_w2_ws = mk_w2_ws;
+
+    if (mk_w2_wq && mk_w2_ws && rank > 0) {
+        ZD.mk_w2_norm = aligned_alloc(64, ((size_t)head_N * 4u + 63u) & ~63ULL);
+        float tmp[DF_MAX_RANK] __attribute__((aligned(16)));
+        for (int r = 0; r < head_N; r++) {
+            df_dequant_q8_row(mk_w2_wq, mk_w2_ws, r, rank, 1.0f, tmp);
+            float32x4_t n2 = vdupq_n_f32(0.0f);
+            for (int j = 0; j < rank; j += 4) {
+                float32x4_t v = vld1q_f32(tmp + j);
+                n2 = vfmaq_f32(n2, v, v);
+            }
+            ZD.mk_w2_norm[r] = sqrtf(vaddvq_f32(n2));
+        }
+    }
+
+    ZD.base_logits = aligned_alloc(64, ((size_t)8 * (size_t)head_N * 4u + 63u) & ~63ULL);
+    ZD.tmp_logits  = aligned_alloc(64, ((size_t)head_N * 4u + 63u) & ~63ULL);
+    int nb = H / 32;
+    ZD.xq_i8mm = aligned_alloc(64, (size_t)4 * (size_t)nb * 64u);
+    ZD.xs_vec  = aligned_alloc(64, (size_t)4 * (size_t)nb * 16u);
+    ZD.xs_us   = aligned_alloc(64, (size_t)4 * (size_t)nb * 16u);
+    ZD.xsum_us = aligned_alloc(64, (size_t)4 * (size_t)nb * 16u);
+    if (!ZD.head_w || !ZD.base_logits || !ZD.tmp_logits || !ZD.xq_i8mm || !ZD.xs_vec || !ZD.xs_us || !ZD.xsum_us) {
+        tripi_zaya_draft_free();
+        return -1;
+    }
+    return 0;
+}
+
+void tripi_zaya_draft_step(
+    const float *h_canvas, int n_draft, int32_t prev_tok,
+    float temp, float draft_temp_scale, uint64_t *rng_state,
+    int32_t *out_toks, float *out_q_probs,
+    double *out_head_ms, double *out_mk_ms
+) {
+    if (!ZD.active || !h_canvas || !out_toks || n_draft <= 0) return;
+    if (n_draft > 8) n_draft = 8;
+    uint64_t local_rng = 0x123456789abcdef0ULL;
+    ZD.in_h             = h_canvas;
+    ZD.in_n_draft       = n_draft;
+    ZD.prev_tok         = prev_tok;
+    ZD.temp             = temp;
+    ZD.draft_temp_scale = draft_temp_scale;
+    ZD.rng_state        = rng_state ? rng_state : &local_rng;
+    ZD.out_toks         = out_toks;
+    ZD.out_q_probs      = out_q_probs;
+    ZD.bar_cnt          = 0;
+    ZD.bar_sense        = 0;
+    ZD.t_head_ms = ZD.t_mk_ms = 0.0;
+
+    int8_t *sv_xq  = DF.xq_i8mm;
+    float  *sv_xv  = DF.xs_vec;
+    float  *sv_xu  = DF.xs_us;
+    float  *sv_xsm = DF.xsum_us;
+    DF.xq_i8mm = ZD.xq_i8mm;
+    DF.xs_vec  = ZD.xs_vec;
+    DF.xs_us   = ZD.xs_us;
+    DF.xsum_us = ZD.xsum_us;
+
+    dispatch_pool(JOB_ZAYA_DRAFT);
+    wait_pool();
+
+    DF.xq_i8mm = sv_xq;
+    DF.xs_vec  = sv_xv;
+    DF.xs_us   = sv_xu;
+    DF.xsum_us = sv_xsm;
+
+    if (out_head_ms) *out_head_ms = ZD.t_head_ms;
+    if (out_mk_ms)   *out_mk_ms   = ZD.t_mk_ms;
+}
+
+void tripi_zaya_draft_free(void) {
+    if (!ZD.active) return;
+    free(ZD.head_ids);
+    free(ZD.head_w);
+    free(ZD.mk_w2_norm);
+    free(ZD.base_logits);
+    free(ZD.tmp_logits);
+    free(ZD.xq_i8mm);
+    free(ZD.xs_vec);
+    free(ZD.xs_us);
+    free(ZD.xsum_us);
+    memset(&ZD, 0, sizeof(ZD));
 }

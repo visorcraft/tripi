@@ -302,6 +302,9 @@ typedef struct {
     int         prefetch_mode;
     int         ple_cache_mib;
     int         n_decode;
+    int         drafter_k;
+    int         flung_steps;
+    const char *rel_draft_heads;
 } BenchTarget;
 
 /* Build an exact n_target-token prompt without underflow; measure real tokenization latency on exact text */
@@ -362,119 +365,157 @@ static int32_t *make_exact_prompt(const TriPiTokenizer *tok, const char *base_te
 static const BenchTarget TARGETS[] = {
     /* 1. ERNIE-4.5-0.3B (tiny dense: 6T optimal) */
     { "ernie-4.5-0.3b-cpu-plain",     "cpu-plain",   "bench_models/ernie-4.5-0.3b/ERNIE-4.5-0.3B-PT-Q8_0.gguf",
-      NULL, NULL, NULL, 6, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128 },
+      NULL, NULL, NULL, 6, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
     /* 2. LFM2-8B-A1B */
     { "lfm2-8b-a1b-cpu-plain",        "cpu-plain",   "bench_models/lfm2-8b-a1b/LFM2-8B-A1B-Q4_K_M.gguf",
-      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128 },
+      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
     /* 3. SmallThinker-21B-A3B */
     { "smallthinker-21b-cpu-plain",   "cpu-plain",   "bench_models/smallthinker-21b-a3b/SmallThinker-21B-A3B-Instruct.Q3_K_S.gguf",
-      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128 },
+      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
     /* 4. MiniCPM5-15B-A2.5B (CPU vs Zhouyi V3 NPU split=64) */
     { "minicpm5-15b-cpu-plain",       "cpu-plain",   "bench_models/minicpm5-15b-a2.5b/MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
-      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128 },
+      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
     { "minicpm5-15b-accel-plain",     "accel-plain", "bench_models/minicpm5-15b-a2.5b/MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
-      "minicpm5-15b-npu112", NULL, NULL, 8, 2048, 0, 0.0f, 64, false, false, false, false, 0.0, 0, 0, 128 },
+      "minicpm5-15b-npu112", NULL, NULL, 8, 2048, 0, 0.0f, 64, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
     { "minicpm5-15b-accel-spec",      "accel-spec",  "bench_models/minicpm5-15b-a2.5b/MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
-      "minicpm5-15b-npu112", NULL, NULL, 8, 2048, 0, 0.0f, 64, false, true,  false, false, 0.0, 0, 0, 128 },
+      "minicpm5-15b-npu112", NULL, NULL, 8, 2048, 0, 0.0f, 64, false, true,  false, false, 0.0, 0, 0, 128, 0, 0, NULL },
     /* 5. Qwen3-30B-A3B (CPU plain, CPU+PLD adaptive backoff, CPU+DSpark) */
     { "qwen3-30b-a3b-cpu-plain",      "cpu-plain",   "bench_models/qwen3-30b-a3b/Qwen3-30B-A3B-Q4_K_M.gguf",
-      NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128 },
+      NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
     { "qwen3-30b-a3b-cpu-spec",       "cpu-spec",    "bench_models/qwen3-30b-a3b/Qwen3-30B-A3B-Q4_K_M.gguf",
-      NULL, NULL, "drafters/qwen3-30b-dspark", 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128 },
+      NULL, NULL, "drafters/qwen3-30b-dspark", 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
     /* 6. Qwen3.5-35B-A3B (CPU plain, CPU+DSpark, NPU plain, NPU+DSpark) */
     { "qwen3.5-35b-a3b-cpu-plain",    "cpu-plain",   "bench_models/qwen3.5-35b-a3b/Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf",
-      NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128 },
+      NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
     { "qwen3.5-35b-a3b-cpu-spec",     "cpu-spec",    "bench_models/qwen3.5-35b-a3b/Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf",
-      NULL, NULL, "drafters/qwen35-35b-dspark", 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128 },
+      NULL, NULL, "drafters/qwen35-35b-dspark", 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
     { "qwen3.5-35b-a3b-accel-plain",  "accel-plain", "bench_models/qwen3.5-35b-a3b/Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf",
-      "qwen35-35b-a3b-npu", NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128 },
+      "qwen35-35b-a3b-npu", NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
     { "qwen3.5-35b-a3b-accel-spec",   "accel-spec",  "bench_models/qwen3.5-35b-a3b/Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf",
-      "qwen35-35b-a3b-npu", NULL, "drafters/qwen35-35b-dspark", 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128 },
+      "qwen35-35b-a3b-npu", NULL, "drafters/qwen35-35b-dspark", 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
     /* 7. Qwen4-35B-A3B GSQ-RCO-IQ3_XXS (with 64 MiB resident PLE cache + MTP + NPU) */
     { "qwen4-35b-rco-cpu-plain",      "cpu-plain",   "bench_models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
-      NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 64, 128 },
+      NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 64, 128, 0, 0, NULL },
     { "qwen4-35b-rco-cpu-spec",       "cpu-spec",    "bench_models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
-      NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, true,  true,  false, false, 0.0, 0, 64, 128 },
+      NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, true,  true,  false, false, 0.0, 0, 64, 128, 0, 0, NULL },
     { "qwen4-35b-rco-accel-plain",    "accel-plain", "bench_models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
-      "qwen4-gsq-rco-npu", NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 64, 128 },
+      "qwen4-gsq-rco-npu", NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 64, 128, 0, 0, NULL },
     { "qwen4-35b-rco-accel-spec",     "accel-spec",  "bench_models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
-      "qwen4-gsq-rco-npu", NULL, NULL, 8, 2048, 1, 0.0f, 0, true,  true,  false, false, 0.0, 0, 64, 128 },
+      "qwen4-gsq-rco-npu", NULL, NULL, 8, 2048, 1, 0.0f, 0, true,  true,  false, false, 0.0, 0, 64, 128, 0, 0, NULL },
     /* 8. Qwen4-35B-A3B UD-IQ2_S */
     { "qwen4-35b-iq2s-cpu-plain",     "cpu-plain",   "bench_models/qwen4-35b-a3b-iq2s/Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf",
-      NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 64, 128 },
+      NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 64, 128, 0, 0, NULL },
     { "qwen4-35b-iq2s-accel-spec",    "accel-spec",  "bench_models/qwen4-35b-a3b-iq2s/Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf",
-      "qwen4-35b-a3b-iq2s-npu160", NULL, NULL, 8, 2048, 1, 0.0f, 0, true,  true,  false, false, 0.0, 0, 64, 128 },
+      "qwen4-35b-a3b-iq2s-npu160", NULL, NULL, 8, 2048, 1, 0.0f, 0, true,  true,  false, false, 0.0, 0, 64, 128, 0, 0, NULL },
     /* 9. Qwen4-35B-A3B UD-IQ4_NL */
     { "qwen4-35b-iq4nl-cpu-plain",    "cpu-plain",   "bench_models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf",
-      NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 64, 128 },
+      NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 64, 128, 0, 0, NULL },
     { "qwen4-35b-iq4nl-accel-spec",   "accel-spec",  "bench_models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf",
-      "qwen4-35b-a3b-iq4nl-npu112", NULL, NULL, 8, 2048, 1, 0.0f, 0, true,  true,  false, false, 0.0, 0, 64, 128 },
+      "qwen4-35b-a3b-iq4nl-npu112", NULL, NULL, 8, 2048, 1, 0.0f, 0, true,  true,  false, false, 0.0, 0, 64, 128, 0, 0, NULL },
     /* 10. Qwen3.8-27B Dense (CPU vs 3-way NPU q4t + GPU head + DFlash2) */
     { "qwen3.8-27b-cpu-plain",        "cpu-plain",   "qwen3.8-27b/Qwen3.8-27B-UD-Q4_K_M.gguf",
-      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64 },
+      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64, 0, 0, NULL },
     { "qwen3.8-27b-cpu-spec",         "cpu-spec",    "qwen3.8-27b/Qwen3.8-27B-UD-Q4_K_M.gguf",
-      NULL, NULL, "qwen3.8-27b/Qwen3.8-27B-DFlash2-Q4_K_M.gguf", 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64 },
+      NULL, NULL, "qwen3.8-27b/Qwen3.8-27B-DFlash2-Q4_K_M.gguf", 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64, 0, 0, NULL },
     { "qwen3.8-27b-accel-plain",      "accel-plain", "qwen3.8-27b/Qwen3.8-27B-UD-Q4_K_M.gguf",
-      "qwen3.8-27b-npu-q4t", NULL, NULL, 7, 2048, 0, 0.25f, 0, false, false, false, false, 0.0, 0, 0, 64 },
+      "qwen3.8-27b-npu-q4t", NULL, NULL, 7, 2048, 0, 0.25f, 0, false, false, false, false, 0.0, 0, 0, 64, 0, 0, NULL },
     { "qwen3.8-27b-accel-spec",       "accel-spec",  "qwen3.8-27b/Qwen3.8-27B-UD-Q4_K_M.gguf",
-      "qwen3.8-27b-npu-q4t", NULL, "qwen3.8-27b/Qwen3.8-27B-DFlash2-Q4_K_M.gguf", 7, 2048, 0, 0.25f, 0, false, false, false, false, 0.0, 0, 0, 64 },
+      "qwen3.8-27b-npu-q4t", NULL, "qwen3.8-27b/Qwen3.8-27B-DFlash2-Q4_K_M.gguf", 7, 2048, 0, 0.25f, 0, false, false, false, false, 0.0, 0, 0, 64, 0, 0, NULL },
     /* 10b. Sabi-Noema-1.5 27B LoopRes R=2 (96 effective layers, Qwen3.8-27B + DFlash2) */
     { "sabi-noema-1.5-cpu-plain",     "cpu-plain",   "sabi-noema-1.5/sabi-noema-1.5-Q4_K_M.gguf",
-      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64 },
+      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64, 0, 0, NULL },
     { "sabi-noema-1.5-cpu-spec",      "cpu-spec",    "sabi-noema-1.5/sabi-noema-1.5-Q4_K_M.gguf",
-      NULL, NULL, "qwen3.8-27b/Qwen3.8-27B-DFlash2-Q4_K_M.gguf", 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64 },
+      NULL, NULL, "qwen3.8-27b/Qwen3.8-27B-DFlash2-Q4_K_M.gguf", 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64, 0, 0, NULL },
     { "sabi-noema-1.5-accel-plain",   "accel-plain", "sabi-noema-1.5/sabi-noema-1.5-Q4_K_M.gguf",
-      "sabi-noema-1.5-npu-q4t", NULL, NULL, 7, 2048, 0, 0.25f, 0, false, false, false, false, 0.0, 0, 0, 64 },
+      "sabi-noema-1.5-npu-q4t", NULL, NULL, 7, 2048, 0, 0.25f, 0, false, false, false, false, 0.0, 0, 0, 64, 0, 0, NULL },
     { "sabi-noema-1.5-accel-spec",    "accel-spec",  "sabi-noema-1.5/sabi-noema-1.5-Q4_K_M.gguf",
-      "sabi-noema-1.5-npu-q4t", NULL, "qwen3.8-27b/Qwen3.8-27B-DFlash2-Q4_K_M.gguf", 7, 2048, 0, 0.25f, 0, false, false, false, false, 0.0, 0, 0, 64 },
+      "sabi-noema-1.5-npu-q4t", NULL, "qwen3.8-27b/Qwen3.8-27B-DFlash2-Q4_K_M.gguf", 7, 2048, 0, 0.25f, 0, false, false, false, false, 0.0, 0, 0, 64, 0, 0, NULL },
     /* 11. Ternary-Bonsai-2.5-27B Dense (CPU vs NPU tern + MTP + DFlash2) */
     { "bonsai-27b-cpu-plain",         "cpu-plain",   "ternary-bonsai-2.5-27b/Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf",
-      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64 },
+      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64, 0, 0, NULL },
     { "bonsai-27b-cpu-spec",          "cpu-spec",    "ternary-bonsai-2.5-27b/Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf",
-      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, true,  false, false, false, 0.0, 0, 0, 64 },
+      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, true,  false, false, false, 0.0, 0, 0, 64, 0, 0, NULL },
     { "bonsai-27b-cpu-dflash2",       "cpu-spec",    "ternary-bonsai-2.5-27b/Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf",
-      NULL, NULL, "qwen3.8-27b/Qwen3.8-27B-DFlash2-Q4_K_M.gguf", 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64 },
+      NULL, NULL, "qwen3.8-27b/Qwen3.8-27B-DFlash2-Q4_K_M.gguf", 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64, 0, 0, NULL },
     { "bonsai-27b-accel-plain",       "accel-plain", "ternary-bonsai-2.5-27b/Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf",
-      "bonsai25-27b-npu-tern-v3", NULL, NULL, 7, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64 },
+      "bonsai25-27b-npu-tern-v3", NULL, NULL, 7, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64, 0, 0, NULL },
     { "bonsai-27b-accel-spec",        "accel-spec",  "ternary-bonsai-2.5-27b/Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf",
-      "bonsai25-27b-npu-tern-v3", NULL, NULL, 7, 2048, 0, 0.0f, 0, true,  false, false, false, 0.0, 0, 0, 64 },
+      "bonsai25-27b-npu-tern-v3", NULL, NULL, 7, 2048, 0, 0.0f, 0, true,  false, false, false, 0.0, 0, 0, 64, 0, 0, NULL },
     { "bonsai-27b-accel-dflash2",     "accel-spec",  "ternary-bonsai-2.5-27b/Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf",
-      "bonsai25-27b-npu-tern-v3", NULL, "qwen3.8-27b/Qwen3.8-27B-DFlash2-Q4_K_M.gguf", 7, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64 },
+      "bonsai25-27b-npu-tern-v3", NULL, "qwen3.8-27b/Qwen3.8-27B-DFlash2-Q4_K_M.gguf", 7, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64, 0, 0, NULL },
     /* 11b. Loyal 6GB 27B Ternary TQ1_0 + explicit-post Hadamard (CPU vs NPU tern + DFlash2) */
     { "loyal-6gb-cpu-plain",          "cpu-plain",   "loyal-6gb/loyal-6gb.gguf",
-      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64 },
+      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64, 0, 0, NULL },
     { "loyal-6gb-cpu-spec",           "cpu-spec",    "loyal-6gb/loyal-6gb.gguf",
-      NULL, NULL, "qwen3.8-27b/Qwen3.8-27B-DFlash2-Q4_K_M.gguf", 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64 },
+      NULL, NULL, "qwen3.8-27b/Qwen3.8-27B-DFlash2-Q4_K_M.gguf", 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64, 0, 0, NULL },
     { "loyal-6gb-accel-plain",        "accel-plain", "loyal-6gb/loyal-6gb.gguf",
-      "loyal-6gb-npu-tern", NULL, NULL, 7, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64 },
+      "loyal-6gb-npu-tern", NULL, NULL, 7, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64, 0, 0, NULL },
     { "loyal-6gb-accel-spec",         "accel-spec",  "loyal-6gb/loyal-6gb.gguf",
-      "loyal-6gb-npu-tern", NULL, "qwen3.8-27b/Qwen3.8-27B-DFlash2-Q4_K_M.gguf", 7, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64 },
+      "loyal-6gb-npu-tern", NULL, "qwen3.8-27b/Qwen3.8-27B-DFlash2-Q4_K_M.gguf", 7, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64, 0, 0, NULL },
     /* 12. Gemma-4 E2B 4-Complex Hetero (fast / balanced / lossless x plain & DSpark) */
     { "gemma4-fast-accel-plain",      "accel-plain", "gemma-4/gemma-4-E2B-it-Q8_0.gguf",
-      "gemma4-e2b-npu-q4t-hgsq0", NULL, NULL, 7, 4096, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128 },
+      "gemma4-e2b-npu-q4t-hgsq0", NULL, NULL, 7, 4096, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
     { "gemma4-fast-accel-spec",       "accel-spec",  "gemma-4/gemma-4-E2B-it-Q8_0.gguf",
-      "gemma4-e2b-npu-q4t-hgsq0", NULL, "gemma-4/gemma-4-E2B-it-dspark-Q8_0.gguf", 7, 4096, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128 },
+      "gemma4-e2b-npu-q4t-hgsq0", NULL, "gemma-4/gemma-4-E2B-it-dspark-Q8_0.gguf", 7, 4096, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
     { "gemma4-balanced-accel-plain",  "accel-plain", "gemma-4/gemma-4-E2B-it-Q8_0.gguf",
-      "gemma4-e2b-npu-rco-v5", NULL, NULL, 7, 4096, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128 },
+      "gemma4-e2b-npu-rco-v5", NULL, NULL, 7, 4096, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
     { "gemma4-balanced-accel-spec",   "accel-spec",  "gemma-4/gemma-4-E2B-it-Q8_0.gguf",
-      "gemma4-e2b-npu-rco-v5", NULL, "gemma-4/gemma-4-E2B-it-dspark-Q8_0.gguf", 7, 4096, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128 },
+      "gemma4-e2b-npu-rco-v5", NULL, "gemma-4/gemma-4-E2B-it-dspark-Q8_0.gguf", 7, 4096, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
     { "gemma4-lossless-accel-plain",  "accel-plain", "gemma-4/gemma-4-E2B-it-Q8_0.gguf",
-      "gemma4-e2b-npu", NULL, NULL, 7, 4096, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128 },
+      "gemma4-e2b-npu", NULL, NULL, 7, 4096, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
     { "gemma4-lossless-accel-spec",   "accel-spec",  "gemma-4/gemma-4-E2B-it-Q8_0.gguf",
-      "gemma4-e2b-npu", NULL, "gemma-4/gemma-4-E2B-it-dspark-Q8_0.gguf", 7, 4096, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128 },
+      "gemma4-e2b-npu", NULL, "gemma-4/gemma-4-E2B-it-dspark-Q8_0.gguf", 7, 4096, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
     /* 13. gpt-oss-120b MXFP4 (Tiered NVMe Streaming + Eagle3) */
     { "gpt-oss-120b-stream-plain",    "cpu-plain",   "streaming_models/gpt-oss-120b/gpt-oss-120b-MXFP4.gguf",
-      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, true,  14.0, 2, 0, 64 },
+      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, true,  14.0, 2, 0, 64, 0, 0, NULL },
     { "gpt-oss-120b-stream-spec",     "cpu-spec",    "streaming_models/gpt-oss-120b/gpt-oss-120b-MXFP4.gguf",
-      NULL, "streaming_models/gpt-oss-120b/eagle3-gpt-oss-120b-Q8_0.gguf", NULL, 8, 2048, 0, 0.0f, 0, false, false, true, true, 14.0, 2, 0, 64 },
+      NULL, "streaming_models/gpt-oss-120b/eagle3-gpt-oss-120b-Q8_0.gguf", NULL, 8, 2048, 0, 0.0f, 0, false, false, true, true, 14.0, 2, 0, 64, 0, 0, NULL },
     /* 14. Qwen3.8-Flash-Next GSQ-RCO-Q2_0 (Tiered NVMe Streaming) */
     { "qwen3.8-flash-stream-plain",   "cpu-plain",   "streaming_models/qwen38-flash-next/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf",
-      NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, true,  14.0, 4, 64, 64 },
+      NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, true,  14.0, 4, 64, 64, 0, 0, NULL },
+    /* 15. Matilda Quokka 1 40B (96L GDN + Gated-Attn + F32 Relay, CPU vs NPU+GPU) */
+    { "quokka-40b-cpu-plain",         "cpu-plain",   "matilda-quokka-1/Matilda-Quokka-1-40B-Q4_K_M.gguf",
+      NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64, 0, 0, NULL },
+    { "quokka-40b-accel-plain",       "accel-plain", "matilda-quokka-1/Matilda-Quokka-1-40B-Q4_K_M.gguf",
+      "matilda-quokka-1-npu-q4t", NULL, NULL, 7, 2048, 1, 0.35f, 0, false, false, false, false, 0.0, 0, 0, 64, 0, 0, NULL },
+    /* 16. Nanbeige4.3-3B (22L x 2 loops + inter-loop norm + DFlash2 + NPU FFN + GPU head) */
+    { "nanbeige-3b-cpu-plain",        "cpu-plain",   "nanbeige4.3-3b/Nanbeige4.3-3B-Q4_K_M.gguf",
+      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
+    { "nanbeige-3b-cpu-spec",         "cpu-spec",    "nanbeige4.3-3b/Nanbeige4.3-3B-Q4_K_M.gguf",
+      NULL, NULL, "nanbeige4.3-3b/Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf", 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
+    { "nanbeige-3b-accel-plain",      "accel-plain", "nanbeige4.3-3b/Nanbeige4.3-3B-Q4_K_M.gguf",
+      "nanbeige4.3-3b-npu-ffn", NULL, NULL, 7, 2048, 0, 0.40f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
+    { "nanbeige-3b-accel-spec",       "accel-spec",  "nanbeige4.3-3b/Nanbeige4.3-3B-Q4_K_M.gguf",
+      "nanbeige4.3-3b-npu-ffn", NULL, "nanbeige4.3-3b/Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf", 7, 2048, 0, 0.40f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
+    /* 17. LFM3-1.7B (24L 7-tap ShortConv + SWA/Full GQA + scalar attn_gate) */
+    { "lfm3-1.7b-qad-cpu-plain",      "cpu-plain",   "lfm3-1.7b/LFM3-1.7B-QAD-Q4_0.gguf",
+      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
+    { "lfm3-1.7b-q4km-cpu-plain",     "cpu-plain",   "lfm3-1.7b/LFM3-1.7B-Q4_K_M.gguf",
+      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
+    /* 18. NVIDIA Nemotron-3.5-Bolt-E4B-4GB (Gemma-4 E4B TNPU0004 42L + DFlash K=3) */
+    { "nemotron-bolt-e4b-accel-plain","accel-plain", "nemotron-3.5-bolt-e4b/Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf",
+      "nemotron-3.5-bolt-e4b-npu-q4t", NULL, NULL, 7, 4096, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
+    { "nemotron-bolt-e4b-accel-spec", "accel-spec",  "nemotron-3.5-bolt-e4b/Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf",
+      "nemotron-3.5-bolt-e4b-npu-q4t", NULL, "nemotron-3.5-bolt-e4b/Nemotron-3.5-Bolt-E4B-DFlash-BF16.gguf", 7, 4096, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 3, 0, NULL },
+    /* 19. FLUNG-8B (34L TextDiT continuous-latent flow-matching block-diffusion, L=128) */
+    { "flung-8b-cpu-plain",           "cpu-plain",   "flung-8b/FLUNG-8B-5.6G-Q5_K_M.gguf",
+      NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 32, NULL },
+    { "flung-8b-accel-plain",         "accel-plain", "flung-8b/FLUNG-8B-5.6G-Q5_K_M.gguf",
+      "flung-8b-npu-q4t", NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 32, NULL },
+    { "flung-8b-accel-64step",        "accel-plain", "flung-8b/FLUNG-8B-5.6G-Q5_K_M.gguf",
+      "flung-8b-npu-q4t", NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 64, NULL },
+    /* 20. ZAYA1.5-8B-Diffusion (40L 16E top-1 CCA+EDA MoE: CPU vs NPU+GPU AR vs single_forward) */
+    { "zaya1.5-8b-cpu-plain",         "cpu-plain",   "zaya1.5-8b-diffusion/Zaya1.5-8B-Diffusion-Q4_K_M.gguf",
+      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
+    { "zaya1.5-8b-accel-plain",       "accel-plain", "zaya1.5-8b-diffusion/Zaya1.5-8B-Diffusion-Q4_K_M.gguf",
+      "zaya1.5-8b-npu-q4m", NULL, NULL, 8, 2048, 0, 0.50f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
+    { "zaya1.5-8b-accel-sf",          "accel-spec",  "zaya1.5-8b-diffusion/Zaya1.5-8B-Diffusion-Q4_K_M.gguf",
+      "zaya1.5-8b-npu-q4m", NULL, NULL, 8, 2048, 0, 0.50f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, "zaya1.5-8b-diffusion/draft-heads.safetensors" },
 };
 
 static int run_one_target_json(const BenchTarget *bt, const char *root, int runs, int n_prompt,
                                bool geomean_suite, TriPiJsonBuf *jb) {
-    char gguf_path[1024], npu_dir[1024], npu_bundle[1060], npu_d27[1060], npu_g4[1060], npu_g4s[1060], e3_path[1024], dr_path[1024];
+    char gguf_path[1024], npu_dir[1024], npu_bundle[1060], npu_d27[1060], npu_g4[1060], npu_g4s[1060], e3_path[1024], dr_path[1024], dh_path[1024];
     snprintf(gguf_path, sizeof(gguf_path), "%s/%s", root, bt->rel_gguf);
     if (!file_exists(gguf_path)) {
         fprintf(stderr, "[bench] SKIP %-28s (model not found)\n", bt->id);
@@ -516,6 +557,10 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
         snprintf(dr_path, sizeof(dr_path), "%s/%s", root, bt->rel_drafter);
         if (path_exists(dr_path)) cfg.drafter_path = dr_path;
     }
+    if (bt->rel_draft_heads && bt->rel_draft_heads[0]) {
+        snprintf(dh_path, sizeof(dh_path), "%s/%s", root, bt->rel_draft_heads);
+        if (file_exists(dh_path)) cfg.draft_heads_path = dh_path;
+    }
 
     double t_launch = mono_sec();
     TriPiEngine *eng = tripi_engine_create(&cfg);
@@ -542,7 +587,12 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
     gp.mtp_policy     = bt->use_mtp ? TRIPI_POLICY_ON : TRIPI_POLICY_OFF;
     gp.pld_policy     = bt->use_pld ? TRIPI_POLICY_ON : TRIPI_POLICY_OFF;
     gp.drafter_policy = (cfg.drafter_path != NULL) ? TRIPI_POLICY_ON : TRIPI_POLICY_OFF;
-    gp.drafter_k      = 0; /* auto: native drafter block_size - 1 */
+    gp.drafter_k      = bt->drafter_k; /* 0 = auto native drafter block_size - 1 */
+    if (bt->flung_steps > 0) gp.flung_steps = bt->flung_steps;
+    if (cfg.draft_heads_path != NULL) {
+        gp.use_zaya_sf    = true;
+        gp.zaya_sf_policy = TRIPI_POLICY_ON;
+    }
 
     /* Run 0 measures cold-process first-token latency (load + first prefill) */
     TriPiGenStats cold_st;
@@ -890,7 +940,7 @@ int main(int argc, char **argv) {
         }
     }
     char default_out[256];
-    snprintf(default_out, sizeof(default_out), "bench/v%s_pure_c_full_scoreboard.json", TRIPI_VERSION);
+    snprintf(default_out, sizeof(default_out), "bench/scoreboard.json");
     const char *out_path = default_out;
     const char *filter   = NULL;
     const char *child_id = NULL;
@@ -953,7 +1003,23 @@ int main(int argc, char **argv) {
     int n_skipped = 0;
     for (size_t i = 0; i < sizeof(TARGETS) / sizeof(TARGETS[0]); i++) {
         if (TARGETS[i].stream_mode && !include_stream && !filter) continue;
-        if (filter && !strstr(TARGETS[i].id, filter)) continue;
+        if (filter) {
+            bool matched = false;
+            const char *p = filter;
+            while (*p) {
+                const char *c = strchr(p, ',');
+                size_t tok_l = c ? (size_t)(c - p) : strlen(p);
+                if (tok_l > 0 && tok_l < 128) {
+                    char tok[128];
+                    memcpy(tok, p, tok_l);
+                    tok[tok_l] = '\0';
+                    if (strstr(TARGETS[i].id, tok)) { matched = true; break; }
+                }
+                if (!c) break;
+                p = c + 1;
+            }
+            if (!matched) continue;
+        }
 
         if (in_process) {
             TriPiJsonBuf item;

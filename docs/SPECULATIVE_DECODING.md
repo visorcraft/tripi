@@ -33,7 +33,7 @@ Tree Verify (`TriPiVerifyTree` in [`csrc/tripi_spec.inc`](../csrc/tripi_spec.inc
 ./build/tripi-cli -m /path/to/Qwen4-35B-A3B-00001-of-00002.gguf --kv-type q8_0 --mtp --pld --prompt "..." -n 128
 ```
 
-In Pure-C `v1.0.0` (`bench/v1_pure_c_full_scoreboard.json`), `Qwen4-35B-A3B` Hybrid PLD+MTP reaches **`17.26* tok/s` (`tau=2.95`)** on diverse prose (up to `18.64-21.08* tok/s` on structured prompts in `bench/pure_c_final_scoreboard.json`).
+In `v1.0.0` (`bench/scoreboard.json`), `Qwen4-35B-A3B` Hybrid PLD+MTP reaches **`17.26* tok/s` (`tau=2.95`)** on diverse prose (up to `18.64-21.08* tok/s` on structured prompts).
 
 Historical draft-cost and Repo-PLD measurements on Orange Pi 6 Plus:
 - **Draft-cost & Adaptive Skipping ([`bench/v4_draft_cost_results.json`](../bench/v4_draft_cost_results.json)):** `100% EXACT` greedy parity across all workloads; `PromptLookupDrafter` reaches **`124.05 tok/s` (`1.284x`)** on `open_ended` and **`94.71 tok/s` (`1.049x`)** with adaptive skipping on `code_edit`, while external draft verification (`ERNIE Q4_K_M -> Q8_0`) reaches `4.70 acc/pass` exact parity.

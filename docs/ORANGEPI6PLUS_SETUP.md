@@ -180,7 +180,7 @@ TriPi is 100% Pure-C11 + Vulkan SPIR-V with **zero Python runtime or build depen
 make test
 
 # 3. Run the Pure-C fleet benchmark suite across all models & accelerators:
-./build/tripi-bench --runs 3 --include-streaming -o bench/v1_pure_c_full_scoreboard.json
+./build/tripi-bench --runs 3 --include-streaming -o bench/scoreboard.json
 
 # 4. Restore power-saving clocks when done:
 ./scripts/perf_mode.sh off

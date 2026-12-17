@@ -120,6 +120,48 @@ void tripi_solospec_close(TriPiSoloSpecAdapter *ss);
 int  tripi_solospec_rank(const TriPiSoloSpecAdapter *ss);
 float tripi_solospec_scale(const TriPiSoloSpecAdapter *ss);
 
+/* ============================================================================
+ * Pure-C ZAYA1.5 Single-Forward Diffusion Draft + Markov Heads (draft-heads.safetensors)
+ * ============================================================================ */
+typedef struct {
+    int32_t  H;
+    int32_t  rank;
+    int32_t  vocab;
+    int32_t  head_N;
+    int32_t  head_fmt;
+    uint64_t pack_bytes;
+    double   load_s;
+} TriPiZayaHeadsInfo;
+
+typedef struct TriPiZayaHeads TriPiZayaHeads;
+
+TriPiZayaHeads *tripi_zaya_heads_open(
+    const char *safetensors_path,
+    const TriPiTokenizer *target_tok,
+    int target_vocab,
+    int H,
+    int head_fmt,
+    int head_vocab,
+    char *err_buf,
+    size_t err_cap
+);
+
+void tripi_zaya_heads_info(const TriPiZayaHeads *zh, TriPiZayaHeadsInfo *out);
+void tripi_zaya_heads_draft(
+    TriPiZayaHeads *zh,
+    const float *h_canvas,
+    int n_draft,
+    int32_t prev_tok,
+    float temp,
+    float draft_temp_scale,
+    uint64_t *rng_state,
+    int32_t *out_toks,
+    float *out_q_probs,
+    double *out_head_ms,
+    double *out_mk_ms
+);
+void tripi_zaya_heads_close(TriPiZayaHeads *zh);
+
 #ifdef __cplusplus
 }
 #endif

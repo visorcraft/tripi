@@ -602,6 +602,7 @@ enum {
     JOB_DFLASH2 = 7,
     JOB_LOGITS_Q8_FP32 = 8,
     JOB_TOPK_Q8_FP32 = 9,
+    JOB_ZAYA_DRAFT = 10,
     JOB_STOP = -1
 };
 
@@ -3745,6 +3746,8 @@ static void worker_run_mtp_full_chain(WorkerState *w) {
 
 static void worker_run_dflash2(WorkerState *w);
 static void tripi_dflash2_free(void);
+static void worker_run_zaya_draft(WorkerState *w);
+void        tripi_zaya_draft_free(void);
 
 static inline float q8_0_f16_scale(const uint8_t *blk) {
     uint16_t sh;
@@ -3974,6 +3977,7 @@ static void *pool_worker_fn(void *arg) {
             if (q0 < q1) pack_q4_g128_from_q8_range(S.pk_wq, S.pk_ws, S.pk_scol, S.pk_hdiag, q0, q1, S.pk_K, S.pk_dst, S.pk_use_gsq);
         }
         else if (jt == JOB_DFLASH2) worker_run_dflash2(w);
+        else if (jt == JOB_ZAYA_DRAFT) worker_run_zaya_draft(w);
         else if (jt == JOB_LOGITS_Q8_FP32) {
             int r0 = (int)(S.lq8_V * S.w_pref[w->tid] + 0.5);
             int r1 = (int)(S.lq8_V * S.w_pref[w->tid + 1] + 0.5);
@@ -4382,6 +4386,16 @@ static int init_gpu_head(const char *spv_dir, int K,
     } else {
         uint32_t max_wg = (gpu_buf_N + 127) / 128;
         S.gpu_max_nsg = max_wg * 8;
+    }
+
+    for (int m = 1; m <= 12; m++) S.cbs[m] = VK_NULL_HANDLE;
+    if (is_q4 != 2) {
+        for (int m = 9; m <= 12; m++) {
+            if (S.splits[m].gpu_N > 0) {
+                fprintf(stderr, "[tripi_cix] legacy GPU head (is_q4=%d) does not support M=%d (max M=8)\n", is_q4, m);
+                return -1;
+            }
+        }
     }
 
     int rc = ensure_vk_init();
@@ -4859,7 +4873,7 @@ void tripi_head_launch(const float *h_raw, const float *w_out, float eps, int M)
         return;
     }
     const TriPiHeadSplit *sp = &S.splits[M];
-    int run_gpu = S.use_gpu && sp->gpu_N > 0;
+    int run_gpu = S.use_gpu && sp->gpu_N > 0 && S.cbs[M] != VK_NULL_HANDLE;
     int run_cpu = S.use_cpu_head && sp->cpu_N > 0;
     if (!run_gpu && !run_cpu) return;
 
@@ -5020,7 +5034,7 @@ void tripi_head_wait(int M, float *gpu_max, int32_t *gpu_id, float *cpu_max, int
         return;
     }
     const TriPiHeadSplit *sp = &S.splits[M];
-    int run_gpu = S.use_gpu && sp->gpu_N > 0;
+    int run_gpu = S.use_gpu && sp->gpu_N > 0 && S.cbs[M] != VK_NULL_HANDLE;
     int run_cpu = S.use_cpu_head && sp->cpu_N > 0;
     for (int m = 0; m < M; m++) {
         gpu_max[m] = -3.4e38f; gpu_id[m] = -1;
@@ -5746,6 +5760,7 @@ double tripi_bench_gemm(const uint8_t *w_packed, int fmt, int N, int K, int M,
 
 void tripi_shutdown(void) {
     tripi_dflash2_free();
+    tripi_zaya_draft_free();
     if (S.pool_ready) {
         if (S.prep_a520_ready) {
             __atomic_store_n(&S.prep_a520_epoch, -1, __ATOMIC_RELEASE);

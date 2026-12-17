@@ -21,12 +21,14 @@ extern "C" {
 #pragma GCC visibility push(default)
 #endif
 
-#define TRIPI_NPU_MAGIC       "TNPU0001"
-#define TRIPI_NPU_DENSE_MAGIC "TNPU0002"
-#define TRIPI_NPU_G4_MAGIC    "TNPU0003"
-#define TRIPI_NPU_MAX_SLOTS   2
-#define TRIPI_NPU_MAX_LADDER  16
-#define TRIPI_NPU_MAX_GEOMS   16
+#define TRIPI_NPU_MAGIC           "TNPU0001"
+#define TRIPI_NPU_DENSE_MAGIC     "TNPU0002"
+#define TRIPI_NPU_G4_MAGIC        "TNPU0003"
+#define TRIPI_NPU_G4_V4_MAGIC     "TNPU0004"
+#define TRIPI_NPU_G4_MAX_KV_LAYERS 32
+#define TRIPI_NPU_MAX_SLOTS       2
+#define TRIPI_NPU_MAX_LADDER      16
+#define TRIPI_NPU_MAX_GEOMS       16
 
 /* Buffer flags */
 #define TRIPI_NPU_BFLAG_GM_WINDOW   (1u << 0) /* 4 MiB aligned GM window (allocate 8 MiB, align to 4 MiB) */
@@ -333,7 +335,7 @@ int    tripi_npu_dense_submit_async(TriPiNpuDense27B *npu, int phase, int layer,
 double tripi_npu_dense_wait(TriPiNpuDense27B *npu);
 
 /* ============================================================================
- * TNPU0003: Gemma-4 E2B 4-Complex Runtime (FULL_35L / KV_ONLY_15L / L14->34)
+ * TNPU0003 / TNPU0004: Gemma-4 4-Complex Runtime (FULL / KV_ONLY / CONT)
  * ============================================================================ */
 enum {
     TRIPI_G4_GRAPH_FULL_35L    = 0,
@@ -342,6 +344,9 @@ enum {
     TRIPI_G4_GRAPH_HEAD        = 3,
     TRIPI_G4_GRAPH_PLE         = 4,
     TRIPI_G4_GRAPH_PLE_KV      = 5,
+    TRIPI_G4_GRAPH_FULL        = TRIPI_G4_GRAPH_FULL_35L,
+    TRIPI_G4_GRAPH_KV_ONLY     = TRIPI_G4_GRAPH_KV_ONLY_15L,
+    TRIPI_G4_GRAPH_CONT        = TRIPI_G4_GRAPH_CONT_L14_34,
 };
 
 enum {
@@ -416,6 +421,86 @@ typedef struct __attribute__((packed)) {
 _Static_assert(sizeof(TriPiG4BundleHeader) == 448, "TriPiG4BundleHeader ABI size mismatch");
 
 typedef struct __attribute__((packed)) {
+    char     magic[8];          /* "TNPU0004" */
+    uint32_t version;           /* 1 */
+    uint32_t header_bytes;      /* sizeof(TriPiG4BundleHeaderV4) */
+
+    int32_t  nl;
+    int32_t  H;
+    int32_t  PLE;
+    int32_t  vocab;
+    int32_t  kv_is_f16;
+    int32_t  global_kv_window;
+    int32_t  global_kv_sinks;
+    int32_t  local_kv_ring;
+    int32_t  global_kv_ring;
+    int32_t  n_kv_layers;
+    int32_t  n_aux_layers;
+    int32_t  NH;
+    int32_t  NKV;
+    int32_t  FF;
+    int32_t  ff_double_wide;    /* 1 if shared-KV layers double FF (E2B), 0 if uniform (E4B) */
+    int32_t  own_lim;           /* Number of KV-owning layers (= n_kv_layers) */
+    int32_t  swa_stride;        /* SWA period (5 for E2B, 6 for E4B) */
+    int32_t  kv_src_swa;        /* Shared-KV source layer for SWA (13 for E2B, 22 for E4B) */
+    int32_t  kv_src_glob;       /* Shared-KV source layer for Global (14 for E2B, 23 for E4B) */
+    int32_t  vsame_glob;        /* 1 if global KV-owning layers alias V=K (E2B), 0 if explicit V (E4B) */
+    int32_t  w_swa;             /* Sliding window size (e.g. 512) */
+    int32_t  hd_swa;            /* Local SWA head dim (256) */
+    int32_t  hd_glob;           /* Global head dim (512) */
+    int32_t  max_ctx;           /* Model context length (e.g. 131072) */
+    float    final_logit_softcap; /* Final logit softcap (30.0f for Gemma 4, 0.0f disables) */
+    uint32_t reserved0;
+    uint64_t swa_mask;          /* Bit l == 1 iff layer l uses SWA (0 => derive from swa_stride) */
+
+    uint32_t n_bufs;
+    uint32_t n_relocs;
+    uint32_t n_graphs;
+    uint32_t n_jobs;
+    uint32_t n_patches;
+    uint32_t n_chain_steps;
+
+    int32_t  bid_gm;
+    int32_t  bid_x_in;
+    int32_t  bid_ple_in;
+    int32_t  bid_h_out;
+    int32_t  bid_x_l14;         /* Preserved boundary activation entering layer (own_lim - 1) */
+    int32_t  bid_req_lines;
+    int32_t  bid_ack_word;
+    int32_t  bid_head_out;
+
+    int32_t  bid_kv_k[TRIPI_NPU_G4_MAX_KV_LAYERS]; /* Up to 32 KV-owning K-cache buffers (-1 unused) */
+    int32_t  bid_kv_v[TRIPI_NPU_G4_MAX_KV_LAYERS]; /* Up to 32 KV-owning V-cache buffers (-1 unused) */
+    int32_t  bid_aux[8];        /* Aux hidden capture DMA buffers (-1 unused) */
+    int32_t  aux_layers[8];
+
+    uint32_t gm_text_pages;
+    int32_t  preload_tcb_bid;
+    uint32_t preload_tcb_off;
+    uint32_t preload_ntasks;
+
+    uint64_t off_bufs;
+    uint64_t off_relocs;
+    uint64_t off_graphs;
+    uint64_t off_jobs;
+    uint64_t off_patches;
+    uint64_t off_chain_steps;
+    uint64_t off_payload;
+    uint8_t  pack_sha256[32];
+    int32_t  bid_posb;          /* Persistent [16] int32 pos / tree / block-mask buffer (-1 unused) */
+    int32_t  bid_ple_tok;       /* Persistent [PLE_ROWS * NL * PLE] f32 token PLE input (-1 unused) */
+    int32_t  bid_cs_local;      /* Runtime-generated local RoPE [tmax_rope][256] f32 (-1 unused) */
+    int32_t  bid_cs_global;     /* Runtime-generated global RoPE [tmax_rope][512] f32 (-1 unused) */
+    int32_t  tmax_rope;         /* RoPE table capacity in positions (e.g. 40960) */
+    int32_t  head_n_npu;        /* Vocab rows computed by NPU HEAD graph (default vocab) */
+    float    rope_theta_local;  /* Default 10000.0f */
+    float    rope_theta_global; /* Default 1000000.0f */
+    uint64_t reserved[4];
+} TriPiG4BundleHeaderV4;
+
+_Static_assert(sizeof(TriPiG4BundleHeaderV4) == 672, "TriPiG4BundleHeaderV4 ABI size mismatch");
+
+typedef struct __attribute__((packed)) {
     int32_t  kind;              /* TRIPI_G4_GRAPH_* */
     int32_t  real_m;
     int32_t  phys_m;
@@ -466,6 +551,11 @@ typedef struct TriPiNpuGemma4 TriPiNpuGemma4;
 
 typedef struct {
     int32_t  nl, H, PLE, vocab, kv_is_f16;
+    int32_t  NH, NKV, FF, ff_double_wide, own_lim;
+    int32_t  swa_stride, kv_src_swa, kv_src_glob, vsame_glob;
+    int32_t  w_swa, hd_swa, hd_glob, max_ctx;
+    float    final_logit_softcap;
+    uint64_t swa_mask;
     int32_t  global_kv_window, global_kv_sinks, local_kv_ring, global_kv_ring;
     int32_t  n_kv_layers, n_aux_layers;
     void    *va_x_in;
@@ -484,8 +574,8 @@ typedef struct {
     int32_t  is_split;
     float    rope_theta_local;
     float    rope_theta_global;
-    void    *va_kv_k[16];
-    void    *va_kv_v[16];
+    void    *va_kv_k[TRIPI_NPU_G4_MAX_KV_LAYERS];
+    void    *va_kv_v[TRIPI_NPU_G4_MAX_KV_LAYERS];
     void    *va_aux[8];
     int32_t  aux_layers[8];
     double   load_s;
@@ -495,8 +585,12 @@ typedef struct {
 
 int  tripi_npu_g4_validate_buffer(const uint8_t *data, size_t file_size,
                                   TriPiG4BundleHeader *out_hdr, char *err_buf, size_t err_cap);
+int  tripi_npu_g4_validate_buffer_v4(const uint8_t *data, size_t file_size,
+                                     TriPiG4BundleHeaderV4 *out_hdr, char *err_buf, size_t err_cap);
 int  tripi_npu_g4_validate_file(const char *npu_cache_dir, const char *bundle_name,
                                 TriPiG4BundleHeader *out_hdr, char *err_buf, size_t err_cap);
+int  tripi_npu_g4_validate_file_v4(const char *npu_cache_dir, const char *bundle_name,
+                                   TriPiG4BundleHeaderV4 *out_hdr, char *err_buf, size_t err_cap);
 int  tripi_npu_g4_validate_dir(const char *npu_cache_dir,
                                TriPiG4BundleHeader *out_hdr, char *err_buf, size_t err_cap);
 
