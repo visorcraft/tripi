@@ -8,6 +8,7 @@
 #include <sched.h>
 #include <vulkan/vulkan.h>
 #include "tripi_cix.h"
+#include "tripi_paths.h"
 
 #define VK_CHECK(x) do { VkResult r = (x); if (r) { fprintf(stderr, "VK ERR %d at line %d\n", r, __LINE__); exit(1); } } while(0)
 
@@ -125,9 +126,16 @@ int main(void) {
     VBuf *hb[6] = { &bwq, &bws, &bxq, &bxs, &bomax, &boid };
     VBuf *rb[4] = { &bomax, &boid, &bfmax, &bfid };
     VBuf *fb[1] = { &bflag };
-    VPipe p_head = mk_vpipe("build/valhall_head_q4_g128_m8.spv", 6, hb, 24);
-    VPipe p_red  = mk_vpipe("build/valhall_head_reduce.spv",     4, rb, 8);
-    VPipe p_nop  = mk_vpipe("build/valhall_nop.spv",             1, fb, 4);
+    char p_head_path[1280], p_red_path[1280], p_nop_path[1280];
+    if (!tripi_resolve_spv_file(NULL, "valhall_head_q4_g128_m8.spv", p_head_path, sizeof(p_head_path)) ||
+        !tripi_resolve_spv_file(NULL, "valhall_head_reduce.spv",     p_red_path,  sizeof(p_red_path))  ||
+        !tripi_resolve_spv_file(NULL, "valhall_nop.spv",             p_nop_path,  sizeof(p_nop_path))) {
+        fprintf(stderr, "SPIR-V shader dir not found (set TRIPI_SPV_DIR)\n");
+        return 1;
+    }
+    VPipe p_head = mk_vpipe(p_head_path, 6, hb, 24);
+    VPipe p_red  = mk_vpipe(p_red_path,  4, rb, 8);
+    VPipe p_nop  = mk_vpipe(p_nop_path,  1, fb, 4);
 
     // Real Q8 source for tripi_head_init_fmt(..., cpu_fmt=1 -> exact 7x A720 Q4_g128 fused-argmax head!)
     int8_t   *wq_src = aligned_alloc(64, (size_t)MAX_CPU_N * K);
@@ -157,7 +165,9 @@ int main(void) {
 
             TriPiHeadSplit splits[13] = {0};
             splits[M] = (TriPiHeadSplit){ 0, 0, 0, cN };
-            if (tripi_head_init_fmt("build", (int)K, 0, 0, NULL, NULL, 0, cN, wq_src, ws_src, splits, 1) != 0) {
+            char spv_dir[1024];
+            const char *sd = tripi_resolve_spv_dir(NULL, spv_dir, sizeof(spv_dir));
+            if (!sd || tripi_head_init_fmt(sd, (int)K, 0, 0, NULL, NULL, 0, cN, wq_src, ws_src, splits, 1) != 0) {
                 fprintf(stderr, "tripi_head_init_fmt failed\n"); exit(1);
             }
 

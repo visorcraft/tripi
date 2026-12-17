@@ -7,6 +7,10 @@
 extern "C" {
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define TRIPI_VIS_ARCH_GEMMA4V 1  // Gemma 4 E2B / E4B Vision (RMSNorm + Q/K/V norm + 2D NeoX RoPE + QAT clamp + AvgPool)
 #define TRIPI_VIS_ARCH_QWEN3VL 2  // Qwen4-35B-A3B / Qwen3.5-VL (LayerNorm + 2D M-RoPE + 2x2 spatial merger MLP)
 #define TRIPI_VIS_ARCH_SIGLIP  3  // SigLIP / LFM2-VL / Gemma3 / ERNIE-VL (LayerNorm + pixel-unshuffle / avgpool / MLP)
@@ -100,6 +104,10 @@ int tripi_vision_encode(
     float *out_embeds,
     int max_out_tokens
 );
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #ifdef __cplusplus
 }

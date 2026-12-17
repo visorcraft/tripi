@@ -8,6 +8,7 @@
 #include <time.h>
 #include <sched.h>
 #include <vulkan/vulkan.h>
+#include "tripi_paths.h"
 
 #define VK_CHECK(x) do { VkResult r = (x); if (r) { fprintf(stderr, "VK ERR %d at line %d\n", r, __LINE__); exit(1); } } while(0)
 
@@ -47,7 +48,8 @@ int main(int argc, char **argv) {
     int M = 48, N = 12288, K = 1536;
     double max_secs = 0.0;    /* 0 = run until SIGTERM */
     int sleep_us = 0;         /* pacing delay between batches (us) */
-    const char *spv_path = "build/valhall_q4_v10_sg_8x2_lr.spv";
+    const char *spv_path = NULL;
+    char spv_buf[1280];
 
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--cpu") && i + 1 < argc) pin_cpu = atoi(argv[++i]);
@@ -57,6 +59,13 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--secs") && i + 1 < argc) max_secs = atof(argv[++i]);
         else if (!strcmp(argv[i], "--sleep-us") && i + 1 < argc) sleep_us = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--spv") && i + 1 < argc) spv_path = argv[++i];
+    }
+    if (!spv_path) {
+        spv_path = tripi_resolve_spv_file(NULL, "valhall_q4_v10_sg_8x2_lr.spv", spv_buf, sizeof(spv_buf));
+        if (!spv_path) {
+            fprintf(stderr, "SPIR-V shader dir not found (pass --spv or set TRIPI_SPV_DIR)\n");
+            return 1;
+        }
     }
 
     if (pin_cpu >= 0) {

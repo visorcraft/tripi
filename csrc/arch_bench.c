@@ -13,6 +13,7 @@
 #include <sys/syscall.h>
 #include <linux/futex.h>
 #include <limits.h>
+#include "tripi_paths.h"
 
 #define VK_CHECK(x) do { VkResult r = (x); if (r) { fprintf(stderr, "VK ERR %d at line %d\n", r, __LINE__); exit(1); } } while(0)
 
@@ -114,8 +115,14 @@ static void bench_splitk_and_fused(void) {
 
     VBuf *p1b[5] = { &bwq, &bws, &bxq, &bxs, &bpart };
     VBuf *p2b[2] = { &bpart, &bout };
-    VPipe p_sk  = mk_vpipe("build/valhall_gemm8_splitk.spv", 5, p1b, 16);
-    VPipe p_red = mk_vpipe("build/valhall_splitk_red.spv", 2, p2b, 8);
+    char spv_sk[1280], spv_red[1280];
+    if (!tripi_resolve_spv_file(NULL, "valhall_gemm8_splitk.spv", spv_sk,  sizeof(spv_sk)) ||
+        !tripi_resolve_spv_file(NULL, "valhall_splitk_red.spv",   spv_red, sizeof(spv_red))) {
+        fprintf(stderr, "SPIR-V shader dir not found (set TRIPI_SPV_DIR)\n");
+        exit(1);
+    }
+    VPipe p_sk  = mk_vpipe(spv_sk,  5, p1b, 16);
+    VPipe p_red = mk_vpipe(spv_red, 2, p2b, 8);
 
     float ref0 = 0.0f;
     uint32_t sks[5] = { 1, 2, 4, 8, 16 };
@@ -176,7 +183,7 @@ static void bench_splitk_and_fused(void) {
     VPipe l_p_gu[4];
     for (int l = 0; l < n_distinct; l++) {
         VBuf *ba[5] = { &lwq[l], &lws[l], &bxq, &bxs, &lout };
-        l_p_gu[l] = mk_vpipe("build/valhall_gemm8_splitk.spv", 5, ba, 16);
+        l_p_gu[l] = mk_vpipe(spv_sk, 5, ba, 16);
     }
     int layer_counts[3] = { 1, 5, 10 };
     for (int li = 0; li < 3; li++) {

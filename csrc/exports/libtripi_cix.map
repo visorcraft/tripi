@@ -1,0 +1,6 @@
+{
+    global:
+        tripi_*;
+    local:
+        *;
+};

@@ -12,6 +12,10 @@
 extern "C" {
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define TRIPI_V4_ABI_VERSION 0x00040000u
 #define TRIPI_V4_MAX_THREADS 8
 #define TRIPI_V4_MAX_BATCH   16
@@ -317,6 +321,10 @@ float    tripi_v4_mxfp4_dot_f32(const uint8_t *src, const float *x, int K);
 int      tripi_v4_fp8_e4m3_dequant(const uint8_t *src, int n, float scale, float *dst);
 int      tripi_v4_fp8_e5m2_dequant(const uint8_t *src, int n, float scale, float *dst);
 int      tripi_v4_verify_tree_validate(const TriPiVerifyTree *tree);
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #ifdef __cplusplus
 }

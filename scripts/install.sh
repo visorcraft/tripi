@@ -67,17 +67,19 @@ log_err()  { printf '[err]  %s\n' "$*" >&2; }
 ARCH="$(uname -m)"
 log_info "Host: $(uname -s) ${ARCH} ($(nproc 2>/dev/null || echo '?') CPUs)"
 
+CHECK_FAIL=0
 if command -v "$CC" >/dev/null 2>&1; then
     log_ok "C compiler: $($CC --version | head -n 1)"
 else
     log_err "C compiler not found: $CC"
-    exit 1
+    CHECK_FAIL=1
 fi
 
 if command -v "$GLSLC" >/dev/null 2>&1; then
     log_ok "SPIR-V compiler: $($GLSLC --version | head -n 1)"
 else
-    log_warn "glslc not found (Vulkan SPIR-V shaders require shaderc/glslc)"
+    log_err "glslc not found (Vulkan SPIR-V shaders require shaderc/glslc)"
+    CHECK_FAIL=1
 fi
 
 if [[ -f /usr/include/liburing.h ]]; then
@@ -97,7 +99,12 @@ else
 fi
 
 if [[ "$CHECK_ONLY" -eq 1 ]]; then
-    exit 0
+    exit "$CHECK_FAIL"
+fi
+
+if [[ "$CHECK_FAIL" -ne 0 ]]; then
+    log_err "Missing required build dependencies (gcc and/or glslc)"
+    exit 1
 fi
 
 cd "$REPO_ROOT"
@@ -106,17 +113,17 @@ if [[ "$CLEAN_BUILD" -eq 1 ]]; then
     make clean
 fi
 
-log_info "Building TriPi Pure-C engine with make -j${JOBS} ..."
-make -j"${JOBS}" all
+log_info "Building TriPi Pure-C engine with make -j${JOBS} CC=${CC} GLSLC=${GLSLC} ..."
+make -j"${JOBS}" CC="$CC" GLSLC="$GLSLC" all
 log_ok "Build complete:"
 ls -lh build/tripi-* build/libtripi_*.so
 
 if [[ "$SKIP_TEST" -eq 0 ]]; then
     if [[ "$STRICT_TEST" -eq 1 ]]; then
         log_info "Running strict Pure-C board test suite (make strict-test) ..."
-        make strict-test
+        make CC="$CC" GLSLC="$GLSLC" strict-test
     else
         log_info "Running Pure-C test suite (make test; use --strict-test on a provisioned board to fail on skips) ..."
-        make test
+        make CC="$CC" GLSLC="$GLSLC" test
     fi
 fi

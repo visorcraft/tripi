@@ -7,6 +7,7 @@
 #include <time.h>
 #include <sched.h>
 #include <vulkan/vulkan.h>
+#include "tripi_paths.h"
 
 #define VK_CHECK(x) do { VkResult r = (x); if (r) { fprintf(stderr, "VK ERR %d at line %d\n", r, __LINE__); exit(1); } } while(0)
 
@@ -124,8 +125,13 @@ static void __attribute__((unused)) bench_peaks(void) {
     VBuf bout = mk_vbuf_mt(4096, 1);
     VBuf *a0[2] = { &bin0, &bout };
     VBuf *a1[2] = { &bin1, &bout };
-    VPipe p0 = mk_vpipe("build/valhall_peak_probe.spv", 2, a0, 16);
-    VPipe p1 = mk_vpipe("build/valhall_peak_probe.spv", 2, a1, 16);
+    char spv_peak[1280];
+    if (!tripi_resolve_spv_file(NULL, "valhall_peak_probe.spv", spv_peak, sizeof(spv_peak))) {
+        fprintf(stderr, "SPIR-V shader dir not found (set TRIPI_SPV_DIR)\n");
+        exit(1);
+    }
+    VPipe p0 = mk_vpipe(spv_peak, 2, a0, 16);
+    VPipe p1 = mk_vpipe(spv_peak, 2, a1, 16);
 
     VkCommandBuffer cb;
     VkCommandBufferAllocateInfo ai = { .sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool=pool, .level=VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount=1 };
@@ -264,10 +270,18 @@ static void bench_kernels(const char *label, uint32_t N, uint32_t K, uint32_t SK
     free(u_nk); free(s_ng); free(xf32);
 
     VBuf *ai_arr[5] = { bwq_use, bws_use, &bxq, &bxs, &bout };
-    VPipe p_v14 = mk_vpipe("build/valhall_q4_v14_sg_4x2_iacc.spv", 5, ai_arr, 16);
-    VPipe p_v15 = mk_vpipe("build/valhall_q4_v15_sg_8x2_iacc.spv", 5, ai_arr, 16);
-    VPipe p_v16 = mk_vpipe("build/valhall_q4_v16_sg_4x3_iacc.spv", 5, ai_arr, 16);
-    VPipe p_v17 = mk_vpipe("build/valhall_q4_v17_sg_6x2_iacc.spv", 5, ai_arr, 16);
+    char spv_v14[1280], spv_v15[1280], spv_v16[1280], spv_v17[1280];
+    if (!tripi_resolve_spv_file(NULL, "valhall_q4_v14_sg_4x2_iacc.spv", spv_v14, sizeof(spv_v14)) ||
+        !tripi_resolve_spv_file(NULL, "valhall_q4_v15_sg_8x2_iacc.spv", spv_v15, sizeof(spv_v15)) ||
+        !tripi_resolve_spv_file(NULL, "valhall_q4_v16_sg_4x3_iacc.spv", spv_v16, sizeof(spv_v16)) ||
+        !tripi_resolve_spv_file(NULL, "valhall_q4_v17_sg_6x2_iacc.spv", spv_v17, sizeof(spv_v17))) {
+        fprintf(stderr, "SPIR-V shader dir not found (set TRIPI_SPV_DIR)\n");
+        exit(1);
+    }
+    VPipe p_v14 = mk_vpipe(spv_v14, 5, ai_arr, 16);
+    VPipe p_v15 = mk_vpipe(spv_v15, 5, ai_arr, 16);
+    VPipe p_v16 = mk_vpipe(spv_v16, 5, ai_arr, 16);
+    VPipe p_v17 = mk_vpipe(spv_v17, 5, ai_arr, 16);
 
     uint32_t Ms[4] = { 8, 12, 24, 48 };
     const char *knames[4] = { "V14_4x2_I ", "V15_8x2_I ", "V16_4x3_I ", "V17_6x2_I " };

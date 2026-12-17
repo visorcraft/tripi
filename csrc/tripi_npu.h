@@ -1,5 +1,5 @@
 /*
- * tripi_npu.h - Direct-C /dev/aipu Zhouyi V3 NPU Replay Runtime (Zero Python, Zero TinyGrad!).
+ * tripi_npu.h - Direct-C11 /dev/aipu Zhouyi V3 NPU Replay Runtime.
  *
  * Loads pre-compiled .tnpu binary graph bundles (TRIPI_NPU_BUNDLE_V1) and packed
  * L{l}_{gate,up,down}.bin weights directly into /dev/aipu DMA buffers + 2 ping-pong
@@ -15,6 +15,10 @@
 
 #ifdef __cplusplus
 extern "C" {
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
 #endif
 
 #define TRIPI_NPU_MAGIC       "TNPU0001"
@@ -515,6 +519,10 @@ int tripi_npu_g4_run_graph(TriPiNpuGemma4 *npu, int kind, int real_m,
                            uint32_t pos, uint32_t seq_len, uint32_t kv_ring_pos,
                            const uint8_t *block_mask_opt, size_t block_mask_bytes,
                            double *out_exec_s);
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #ifdef __cplusplus
 }

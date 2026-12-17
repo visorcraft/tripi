@@ -7,6 +7,7 @@
 #include <time.h>
 #include <sched.h>
 #include <vulkan/vulkan.h>
+#include "tripi_paths.h"
 
 #define VK_CHECK(x) do { VkResult r = (x); if (r) { fprintf(stderr, "VK ERR %d at line %d\n", r, __LINE__); exit(1); } } while(0)
 
@@ -133,7 +134,12 @@ static void bench_submit_latency(void) {
     volatile uint32_t *flag = (volatile uint32_t *)bflag.map;
     *flag = 0;
     VBuf *arr[1] = { &bflag };
-    VPipe p_nop = mk_vpipe("build/valhall_nop.spv", 1, arr, 4);
+    char spv_nop[1280];
+    if (!tripi_resolve_spv_file(NULL, "valhall_nop.spv", spv_nop, sizeof(spv_nop))) {
+        fprintf(stderr, "SPIR-V shader dir not found (set TRIPI_SPV_DIR)\n");
+        exit(1);
+    }
+    VPipe p_nop = mk_vpipe(spv_nop, 1, arr, 4);
 
     VkCommandBuffer cbs[2];
     VkCommandBufferAllocateInfo ai = { .sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool=pool, .level=VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount=2 };
@@ -290,8 +296,14 @@ static void bench_q4_gemm_shape(const char *label, uint32_t N, uint32_t K, const
 
     VBuf *arr_i[5] = { &bwq, &bws, &bxq, &bxs, &bout };
     VBuf *arr_f[4] = { &bwq, &bws, &bxf, &bout };
-    VPipe p_idot = mk_vpipe("build/valhall_q4_g128_idot.spv", 5, arr_i, 16);
-    VPipe p_fp16 = mk_vpipe("build/valhall_q4_g128_fp16.spv", 4, arr_f, 16);
+    char spv_idot[1280], spv_fp16[1280];
+    if (!tripi_resolve_spv_file(NULL, "valhall_q4_g128_idot.spv", spv_idot, sizeof(spv_idot)) ||
+        !tripi_resolve_spv_file(NULL, "valhall_q4_g128_fp16.spv", spv_fp16, sizeof(spv_fp16))) {
+        fprintf(stderr, "SPIR-V shader dir not found (set TRIPI_SPV_DIR)\n");
+        exit(1);
+    }
+    VPipe p_idot = mk_vpipe(spv_idot, 5, arr_i, 16);
+    VPipe p_fp16 = mk_vpipe(spv_fp16, 4, arr_f, 16);
 
     VkCommandBuffer cb;
     VkCommandBufferAllocateInfo ai = { .sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool=pool, .level=VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount=1 };

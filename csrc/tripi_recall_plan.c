@@ -6,6 +6,7 @@
 #define _GNU_SOURCE
 
 #include "tripi_recall_plan.h"
+#include "tripi_paths.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -406,15 +407,28 @@ static bool resolve_mongrel_path(const char *override_path, char *out, size_t ca
     if (file_exists(override_path)) { snprintf(out, cap, "%s", override_path); return true; }
     const char *env = getenv("TRIPI_MONGRELDB_LIB");
     if (file_exists(env)) { snprintf(out, cap, "%s", env); return true; }
+    char exe[1024], cand[1280];
+    if (tripi_exe_dir(exe, sizeof(exe)) == 0) {
+        static const char *EXE_RELS[] = {
+            "libmongreldb.so",
+            "../lib/libmongreldb.so",
+            "../vendor/mongreldb/libmongreldb.so",
+            "../vendor/mongreldb/lib/libmongreldb.so",
+            "../vendor/mongreldb/mongreldb-native/lib/libmongreldb.so",
+        };
+        for (size_t i = 0; i < sizeof(EXE_RELS) / sizeof(EXE_RELS[0]); i++) {
+            snprintf(cand, sizeof(cand), "%s/%s", exe, EXE_RELS[i]);
+            if (file_exists(cand)) { snprintf(out, cap, "%s", cand); return true; }
+        }
+    }
     static const char *CANDS[] = {
-        "vendor/mongreldb/libmongreldb.so",
-        "vendor/mongreldb/lib/libmongreldb.so",
-        "vendor/mongreldb/mongreldb-native/lib/libmongreldb.so",
-        "build/libmongreldb.so",
+        TRIPI_INSTALL_LIBDIR "/libmongreldb.so",
         "/usr/local/lib/libmongreldb.so",
     };
     for (size_t i = 0; i < sizeof(CANDS) / sizeof(CANDS[0]); i++) {
-        if (file_exists(CANDS[i])) { snprintf(out, cap, "%s", CANDS[i]); return true; }
+        if (file_exists(CANDS[i])) {
+            return (tripi_copy_str(out, cap, CANDS[i]) == 0);
+        }
     }
     return false;
 }
@@ -428,14 +442,10 @@ TriPiRecallStore *tripi_recall_store_open_ex(
     const char *embed_gguf_path
 ) {
     if (!db_dir || !db_dir[0]) return NULL;
-    char mdb_path[512];
-    if (!resolve_mongrel_path(mongrel_lib_path, mdb_path, sizeof(mdb_path))) {
-        fprintf(stderr, "[tripi_recall_plan] libmongreldb.so not found\n");
-        return NULL;
-    }
-    char tr_path[512];
-    snprintf(tr_path, sizeof(tr_path), "%s/libtripi_recall.so", (lib_dir && lib_dir[0]) ? lib_dir : "build");
-    if (!file_exists(tr_path)) snprintf(tr_path, sizeof(tr_path), "libtripi_recall.so");
+    char mdb_path[1280];
+    mdb_path[0] = '\0';
+    bool has_mdb_path = resolve_mongrel_path(mongrel_lib_path, mdb_path, sizeof(mdb_path));
+    const char *eff_mdb_path = has_mdb_path ? mdb_path : "libmongreldb.so";
 
     TriPiRecallStore *rs = (TriPiRecallStore *)calloc(1, sizeof(TriPiRecallStore));
     if (!rs) return NULL;
@@ -443,10 +453,11 @@ TriPiRecallStore *tripi_recall_store_open_ex(
     rs->embed_dim = (embed_dim > 0) ? embed_dim : 0;
     rs->df_tab    = (DfSlot *)calloc(DF_BUCKETS, sizeof(DfSlot));
 
-    rs->dl_mdb = dlopen(mdb_path, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
-    rs->dl_tr  = dlopen(tr_path,  RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
+    rs->dl_mdb = dlopen(eff_mdb_path, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
+    rs->dl_tr  = tripi_dlopen_lib(lib_dir, "libtripi_recall.so", RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
     if (!rs->dl_mdb || !rs->dl_tr || !rs->df_tab) {
-        fprintf(stderr, "[tripi_recall_plan] dlopen failed: %s\n", dlerror());
+        fprintf(stderr, "[tripi_recall_plan] dlopen failed (%s): %s\n",
+                eff_mdb_path, dlerror());
         tripi_recall_store_close(rs);
         return NULL;
     }
@@ -546,7 +557,7 @@ TriPiRecallStore *tripi_recall_store_open_ex(
     uint64_t cnt = 0;
     if (rs->mdb_table_count(rs->tbl, &cnt) == MDB_OK) rs->next_cid = (int64_t)cnt;
 
-    rs->tr_ctx = tr_init(mdb_path);
+    rs->tr_ctx = tr_init(eff_mdb_path);
     if (!rs->tr_ctx) { tripi_recall_store_close(rs); return NULL; }
     return rs;
 }

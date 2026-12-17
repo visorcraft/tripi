@@ -70,7 +70,7 @@ At 128K context (`131,072` tokens, `19.12 MiB` resident FP16 KV), Cortex-A520 `M
 | Repack an MoE GGUF into `.tstream` for NVMe streaming | `./build/tripi-pack-stream /path/to/model.gguf -o /path/to/model_4k.tstream` |
 | Pack MoE or Dense-27B GGUF weights for Zhouyi V3 NPU | `./build/tripi-pack-npu --mode dense-tern -m /path/to/model.gguf -o /path/to/npu_dir` |
 | Compile a `.tnpu` binary replay graph (`TNPU0001/2/3`) | `./build/tripi-build-tnpu --mode dense27b --cache /path/to/npu_dir` |
-| Run the Pure-C automated verification suite (`30/30` strict board) | `make strict-test` |
+| Run the Pure-C automated verification suite (`33/33` strict board) | `make strict-test` |
 | Run the Pure-C ARM64 fleet benchmark suite | `make bench` |
 
 ## Quick start
@@ -82,6 +82,8 @@ From the repository root, install system prerequisites, compile all C11 librarie
 ./scripts/install.sh
 ./scripts/perf_mode.sh on
 make test
+# Optional system install (relocatable via $ORIGIN rpath + share/tripi/shaders):
+# sudo make install PREFIX=/usr/local
 ```
 
 Replace the example path with your GGUF (for multi-shard GGUFs, pass the `-00001-of-NNNNN.gguf` shard):
@@ -126,12 +128,13 @@ For [out-of-core MoE models](docs/NVME_STREAMING.md) larger than RAM, pack exper
 - [scripts/](scripts/) and [driver/](driver/) contain bash setup utilities, clock/governor scripts (`perf_mode.sh`), and `aipu.ko` driver patches.
 - [bench/](bench/) stores verified ARM64 JSON benchmark scoreboards and telemetry.
 - [docs/](docs/) contains architecture, setup, benchmark, long-context recall, speculative decoding, and NVMe streaming documentation.
-- [recipes/](recipes/) holds model quantization and packing notes.
+- [recipes/](recipes/) holds Gemma-4 mixed-precision JSON quantization recipes (`recipes/rco_v*.json`) for `tripi-pack-npu --mode gemma4-rco --recipe <file>`.
 
 ## Key environment variables
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
+| `TRIPI_SPV_DIR` / `TRIPI_LIB_DIR` | auto (`$ORIGIN`) | Override SPIR-V shader or shared-library lookup directory |
 | `TRIPI_MODELS_DIR` | `~/ai_models` | Root directory for GGUF checkpoints and optional NPU `.tnpu` packs |
 | `TRIPI_MONGRELDB_LIB` | `vendor/mongreldb/...` | Path to optional `libmongreldb.so` (`MongrelDB v0.70.0`) for Cortex-A520 recall |
 | `TRIPI_GLOBAL_KV_WINDOW` / `TRIPI_GLOBAL_KV_SINKS` | `2048` / `64` | Bounded-KV window and sink count (`19.12 MiB` @ 1M+ on Gemma 4 E2B) |

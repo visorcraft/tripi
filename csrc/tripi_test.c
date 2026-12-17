@@ -14,6 +14,7 @@
 #define _GNU_SOURCE
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -37,6 +38,7 @@
 #include <unistd.h>
 
 #include "tripi_cpu_topo.h"
+#include "tripi_paths.h"
 #include "tripi_engine_c.h"
 #include "tripi_dense27b.h"
 #include "tripi_gemma4.h"
@@ -73,6 +75,105 @@ static bool g_strict_board = false;
 static bool path_is_file(const char *p) {
     struct stat st;
     return (p && stat(p, &st) == 0 && S_ISREG(st.st_mode));
+}
+
+static const char *test_resolve_bin(const char *name, char *buf, size_t cap) {
+    if (!buf || cap == 0) return "";
+    buf[0] = '\0';
+    const char *env_dir = getenv("TRIPI_BIN_DIR");
+    if (env_dir && env_dir[0] &&
+        tripi_join_path(buf, cap, env_dir, name) == 0 && path_is_file(buf)) {
+        return buf;
+    }
+    char exe[1024];
+    if (tripi_exe_dir(exe, sizeof(exe)) == 0) {
+        if (tripi_join_path(buf, cap, exe, name) == 0 && path_is_file(buf)) return buf;
+    }
+    buf[0] = '\0';
+    return buf;
+}
+
+/* Safe argument-vector subprocess execution without shell interpolation (M6).
+ * Returns waitpid status (use WIFEXITED/WEXITSTATUS), or -1 on fork/wait error. */
+static int run_argv_wait(const char *const argv[], const char *stderr_path) {
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            (void)dup2(devnull, STDOUT_FILENO);
+            if (!stderr_path) (void)dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        if (stderr_path) {
+            int efd = open(stderr_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (efd >= 0) {
+                (void)dup2(efd, STDERR_FILENO);
+                close(efd);
+            }
+        }
+        execv(argv[0], (char *const *)argv);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    return status;
+}
+
+static int run_argv_ok(const char *const argv[], const char *stderr_path) {
+    int st = run_argv_wait(argv, stderr_path);
+    return (st >= 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : -1;
+}
+
+static int symlink_dir_bins(const char *src_dir, const char *dst_dir) {
+    DIR *d = opendir(src_dir);
+    if (!d) return -1;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        size_t len = strlen(de->d_name);
+        if (len < 4 || strcmp(de->d_name + len - 4, ".bin") != 0) continue;
+        char sp[1280], dp[1280];
+        if (tripi_join_path(sp, sizeof(sp), src_dir, de->d_name) != 0 ||
+            tripi_join_path(dp, sizeof(dp), dst_dir, de->d_name) != 0) {
+            closedir(d);
+            return -1;
+        }
+        (void)unlink(dp);
+        if (symlink(sp, dp) != 0) {
+            closedir(d);
+            return -1;
+        }
+    }
+    closedir(d);
+    return 0;
+}
+
+static int rewrite_json_gguf_field(const char *json_path, const char *new_gguf) {
+    FILE *f = fopen(json_path, "rb");
+    if (!f) return -1;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    rewind(f);
+    if (sz <= 0 || sz > 1024 * 1024) { fclose(f); return -1; }
+    char *buf = (char *)malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return -1; }
+    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) { free(buf); fclose(f); return -1; }
+    buf[sz] = '\0';
+    fclose(f);
+    char *key = strstr(buf, "\"gguf\"");
+    char *q1 = key ? strchr(key + 6, '"') : NULL;
+    char *q2 = q1 ? strchr(q1 + 1, '"') : NULL;
+    if (!q1 || !q2) { free(buf); return -1; }
+    FILE *out = fopen(json_path, "wb");
+    if (!out) { free(buf); return -1; }
+    fwrite(buf, 1, (size_t)(q1 + 1 - buf), out);
+    fputs(new_gguf, out);
+    fputs(q2, out);
+    fclose(out);
+    free(buf);
+    return 0;
 }
 
 static bool path_is_dir(const char *p) {
@@ -585,7 +686,7 @@ static int test_recall_mongreldb(void) {
     char db_dir[] = "/tmp/tripi_ctest_recall_XXXXXX";
     if (!mkdtemp(db_dir)) return -1;
 
-    TriPiRecallStore *rs = tripi_recall_store_open(db_dir, "build", NULL, true);
+    TriPiRecallStore *rs = tripi_recall_store_open(db_dir, NULL, NULL, true);
     if (!rs) {
         fprintf(stderr, "  [SKIP] libmongreldb.so not present, skipping recall test\n");
         rmdir(db_dir);
@@ -759,7 +860,9 @@ static int test_http_sse_server(void) {
     char root[512], model_path[1024];
     resolve_models_root(root, sizeof(root));
     snprintf(model_path, sizeof(model_path), "%s/bench_models/ernie-4.5-0.3b/ERNIE-4.5-0.3B-PT-Q8_0.gguf", root);
-    if (!path_is_file(model_path) || !path_is_file("build/tripi-server")) { g_skip++; return 0; }
+    char srv_bin[1280];
+    test_resolve_bin("tripi-server", srv_bin, sizeof(srv_bin));
+    if (!path_is_file(model_path) || !path_is_file(srv_bin)) { g_skip++; return 0; }
 
     int port = find_free_port();
     EXPECT(port > 0, "find free TCP port");
@@ -777,7 +880,7 @@ static int test_http_sse_server(void) {
         freopen("/dev/null", "w", stdout);
         freopen("/dev/null", "w", stderr);
         char *args[] = {
-            "build/tripi-server",
+            srv_bin,
             "-m", model_path,
             "--host", "127.0.0.1",
             "--port", port_s,
@@ -789,7 +892,7 @@ static int test_http_sse_server(void) {
             "--threads", "8",
             NULL
         };
-        execv("build/tripi-server", args);
+        execv(srv_bin, args);
         _exit(127);
     }
 
@@ -924,16 +1027,18 @@ static int test_npu_q4m_packer(void) {
     resolve_models_root(root, sizeof(root));
     snprintf(gguf_p, sizeof(gguf_p), "%s/bench_models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", root);
     snprintf(ref_p,  sizeof(ref_p),  "%s/qwen4-gsq-rco-npu/L0_gate.bin", root);
-    if (!path_is_file(gguf_p) || !path_is_file(ref_p) || !path_is_file("build/tripi-pack-npu")) {
+    char pack_bin[1280];
+    test_resolve_bin("tripi-pack-npu", pack_bin, sizeof(pack_bin));
+    if (!path_is_file(gguf_p) || !path_is_file(ref_p) || !path_is_file(pack_bin)) {
         g_skip++;
         return 0;
     }
 
     char out_dir[] = "/tmp/tripi_npu_pack_test_XXXXXX";
     EXPECT(mkdtemp(out_dir) != NULL, "mkdtemp npu pack dir");
-    char cmd[2048];
-    snprintf(cmd, sizeof(cmd), "./build/tripi-pack-npu -m %s -o %s --split-e 2 --max-layers 1 >/dev/null 2>&1", gguf_p, out_dir);
-    int rc = system(cmd);
+    char cmd[512];
+    const char *pack_argv[] = { pack_bin, "-m", gguf_p, "-o", out_dir, "--split-e", "2", "--max-layers", "1", NULL };
+    int rc = run_argv_ok(pack_argv, NULL);
     if (rc != 0) {
         snprintf(cmd, sizeof(cmd), "rm -rf %s", out_dir);
         (void)system(cmd);
@@ -1274,14 +1379,17 @@ static int test_tnpu0001_validation_0a2(void) {
     if (!tc_dir || !tc_dir[0]) tc_dir = "/usr/share/cix/lib/onnxruntime";
     char tc_so[512];
     snprintf(tc_so, sizeof(tc_so), "%s/libaiputoolchain.so", tc_dir);
-    if (access("build/tripi-build-tnpu", X_OK) == 0 && access(tc_so, R_OK) == 0) {
+    char build_tnpu_bin[1280];
+    test_resolve_bin("tripi-build-tnpu", build_tnpu_bin, sizeof(build_tnpu_bin));
+    if (access(build_tnpu_bin, X_OK) == 0 && access(tc_so, R_OK) == 0) {
         char out_tnpu[128];
         snprintf(out_tnpu, sizeof(out_tnpu), "/tmp/tripi_test_moe_%ld.tnpu", (long)getpid());
-        char bcmd[512];
-        snprintf(bcmd, sizeof(bcmd),
-                 "build/tripi-build-tnpu --mode moe -o %s --nl 27 --H 2048 --FF 512 --NE 160 --TOPK 16 --split-e 112 --ladder 64,112 >/dev/null 2>&1",
-                 out_tnpu);
-        EXPECT(system(bcmd) == 0, "tripi-build-tnpu --mode moe failed");
+        const char *b_argv[] = {
+            build_tnpu_bin, "--mode", "moe", "-o", out_tnpu,
+            "--nl", "27", "--H", "2048", "--FF", "512", "--NE", "160",
+            "--TOPK", "16", "--split-e", "112", "--ladder", "64,112", NULL
+        };
+        EXPECT(run_argv_ok(b_argv, NULL) == 0, "tripi-build-tnpu --mode moe failed");
         FILE *tf = fopen(out_tnpu, "rb");
         EXPECT(tf != NULL, "open built tripi_moe.tnpu");
         fseek(tf, 0, SEEK_END);
@@ -2843,7 +2951,7 @@ static int test_gemma4_hetero_4(void) {
             /* 5b. 128K MongrelDB v0.70.0 needle rescue paired with Gemma-4 generation */
             char db_dir[128];
             snprintf(db_dir, sizeof(db_dir), "/tmp/tripi_g4_128k_%d", (int)getpid());
-            TriPiRecallStore *rs = tripi_recall_store_open(db_dir, "build", NULL, true);
+            TriPiRecallStore *rs = tripi_recall_store_open(db_dir, NULL, NULL, true);
             EXPECT(rs != NULL, "open MongrelDB v0.70.0 recall store for 128K Gemma-4 needle rescue");
             {
                 /* Build ~128K-token (~530 KB) haystack with needle buried at 55% depth */
@@ -3058,7 +3166,7 @@ static int test_mm_vision_vpu_5(void) {
         return 0;
     }
 
-    TriPiMmContext *mm = tripi_mm_open(g4_mm, "build", "build", -1, "/dev/video0", 8, 0.24f, 1, 240, err, sizeof(err));
+    TriPiMmContext *mm = tripi_mm_open(g4_mm, NULL, NULL, -1, "/dev/video0", 8, 0.24f, 1, 240, err, sizeof(err));
     EXPECT(mm != NULL, "tripi_mm_open Gemma-4V failed: %s", err);
     TriPiMmInfo mmi;
     tripi_mm_info(mm, &mmi);
@@ -3295,7 +3403,7 @@ static int test_mm_vision_vpu_5(void) {
 
     /* 4. Qwen3VL mmproj test (27L ViT, 2D M-RoPE, 2x2 merger, Mali GPU attach, odd 137x91 image) */
     if (stat(q4_mm, &st_mm) == 0) {
-        TriPiMmContext *qmm = tripi_mm_open(q4_mm, "build", "build", 0, NULL, 8, 0.24f, 1, 256, err, sizeof(err));
+        TriPiMmContext *qmm = tripi_mm_open(q4_mm, NULL, NULL, 0, NULL, 8, 0.24f, 1, 256, err, sizeof(err));
         EXPECT(qmm != NULL, "tripi_mm_open Qwen3VL failed: %s", err);
         TriPiMmInfo qmi;
         tripi_mm_info(qmm, &qmi);
@@ -3328,8 +3436,8 @@ static int test_mm_vision_vpu_5(void) {
         size_t f16_ref_nf = 0;
         for (int mi = 0; mi < 2; mi++) {
             if (stat(mm_paths[mi], &st_mm) != 0) continue;
-            TriPiMmContext *cmm = tripi_mm_open(mm_paths[mi], "build", "build", 0, NULL, 8, 0.0f, 1, 256, err, sizeof(err));
-            TriPiMmContext *gmm = tripi_mm_open(mm_paths[mi], "build", "build", 0, NULL, 8, 0.24f, 1, 256, err, sizeof(err));
+            TriPiMmContext *cmm = tripi_mm_open(mm_paths[mi], NULL, NULL, 0, NULL, 8, 0.0f, 1, 256, err, sizeof(err));
+            TriPiMmContext *gmm = tripi_mm_open(mm_paths[mi], NULL, NULL, 0, NULL, 8, 0.24f, 1, 256, err, sizeof(err));
             EXPECT(cmm != NULL && gmm != NULL, "Phase 7 %s open failed: %s", mm_names[mi], err);
             TriPiMmInfo gmi;
             tripi_mm_info(gmm, &gmi);
@@ -3554,7 +3662,7 @@ static int test_scheduler_sse_recall_6(void) {
         snprintf(src_dir, sizeof(src_dir), "/tmp/tripi_m6_src_%d",  (int)getpid());
         snprintf(idx_db,  sizeof(idx_db),  "/tmp/tripi_m6_idx_%d",  (int)getpid());
 
-        TriPiRecallStore *rs = tripi_recall_store_open_ex(db_dir, "build", NULL, true, 128, NULL);
+        TriPiRecallStore *rs = tripi_recall_store_open_ex(db_dir, NULL, NULL, true, 128, NULL);
         EXPECT(rs != NULL, "tripi_recall_store_open_ex HNSW 128-dim failed");
         EXPECT(tripi_recall_store_embed_dim(rs) == 128, "expected embed_dim=128");
 
@@ -3622,10 +3730,15 @@ static int test_scheduler_sse_recall_6(void) {
         EXPECT(fp != NULL, "create index fixture");
         fprintf(fp, "# Notes\nThe Zhouyi V3 scheduler key is ZV3_INDEX_OK_616.\n");
         fclose(fp);
+        char idx_bin[1280];
+        test_resolve_bin("tripi-index", idx_bin, sizeof(idx_bin));
+        EXPECT(path_is_file(idx_bin), "tripi-index binary missing next to tripi-test");
+        const char *idx_argv[] = {
+            idx_bin, "--out", idx_db, "--overwrite", "--embed-dim", "128", "--json", src_dir, NULL
+        };
+        EXPECT(run_argv_ok(idx_argv, NULL) == 0, "tripi-index CLI failed");
         char cmd[1024];
-        snprintf(cmd, sizeof(cmd), "./build/tripi-index --out %s --overwrite --embed-dim 128 --json %s >/dev/null", idx_db, src_dir);
-        EXPECT(system(cmd) == 0, "tripi-index CLI failed");
-        TriPiRecallStore *irs = tripi_recall_store_open_ex(idx_db, "build", NULL, false, 128, NULL);
+        TriPiRecallStore *irs = tripi_recall_store_open_ex(idx_db, NULL, NULL, false, 128, NULL);
         EXPECT(irs != NULL && tripi_recall_store_chunk_count(irs) >= 1, "reopen tripi-index store");
         EXPECT(tripi_recall_store_query(irs, "ZV3_INDEX_OK_616", 16, 2, true, &hits, &nh) == 0 && nh >= 1 &&
                strstr(hits[0].text, "kernel_notes.md") != NULL,
@@ -3927,7 +4040,9 @@ static int test_scheduler_sse_recall_6(void) {
 
     /* 4. Live tripi-server: /v1/recall/compress + /v1/recall/range + Non-Blocking Backpressured SSE +
      *    Incomplete-HTTP + Blocked-SSE SIGTERM Clean Shutdown! */
-    if (path_is_file(ernie_path) && path_is_file("./build/tripi-server")) {
+    char m6_srv_bin[1280];
+    test_resolve_bin("tripi-server", m6_srv_bin, sizeof(m6_srv_bin));
+    if (path_is_file(ernie_path) && path_is_file(m6_srv_bin)) {
         int port = 18973 + (getpid() % 500);
         char port_s[16], rdir[128];
         snprintf(port_s, sizeof(port_s), "%d", port);
@@ -3938,7 +4053,7 @@ static int test_scheduler_sse_recall_6(void) {
         if (pid == 0) {
             int dn = open("/dev/null", O_WRONLY);
             if (dn >= 0) { dup2(dn, STDOUT_FILENO); dup2(dn, STDERR_FILENO); close(dn); }
-            execl("./build/tripi-server", "tripi-server",
+            execl(m6_srv_bin, "tripi-server",
                   "-m", ernie_path,
                   "--port", port_s,
                   "--tmax", "512",
@@ -4184,8 +4299,9 @@ static int test_npu_packers_2b2(void) {
     resolve_models_root(root, sizeof(root));
     const char *pack_bin  = getenv("TRIPI_TEST_PACK_BIN");
     const char *build_bin = getenv("TRIPI_TEST_BUILD_BIN");
-    if (!pack_bin  || !pack_bin[0])  pack_bin  = "./build/tripi-pack-npu";
-    if (!build_bin || !build_bin[0]) build_bin = "./build/tripi-build-tnpu";
+    char pack_bin_buf[1280], build_bin_buf[1280];
+    if (!pack_bin  || !pack_bin[0])  pack_bin  = test_resolve_bin("tripi-pack-npu",   pack_bin_buf,  sizeof(pack_bin_buf));
+    if (!build_bin || !build_bin[0]) build_bin = test_resolve_bin("tripi-build-tnpu", build_bin_buf, sizeof(build_bin_buf));
     EXPECT(path_is_file(pack_bin),  "tripi-pack-npu binary missing: %s", pack_bin);
     EXPECT(path_is_file(build_bin), "tripi-build-tnpu binary missing: %s", build_bin);
 
@@ -4206,9 +4322,9 @@ static int test_npu_packers_2b2(void) {
                   "\"down_hadamard\":false,\"hadamard_bs\":0,\"fmt\":\"q4t\",\"tscale\":\"f32\"}\n", mf);
             fclose(mf);
         }
-        snprintf(cmd, sizeof(cmd), "%s --mode dense27b --cache %s > /dev/null 2>%s", build_bin, out_dir, ep);
-        int rc = system(cmd);
-        EXPECT(WIFEXITED(rc) && WEXITSTATUS(rc) != 0, "dense27b tscale=f32 must exit non-zero");
+        const char *d27_argv[] = { build_bin, "--mode", "dense27b", "--cache", out_dir, NULL };
+        int rc = run_argv_wait(d27_argv, ep);
+        EXPECT(rc >= 0 && WIFEXITED(rc) && WEXITSTATUS(rc) != 0, "dense27b tscale=f32 must exit non-zero");
         EXPECT(file_contains_str(ep, "require tscale=f16"), "dense27b tscale=f32 missing diagnostic");
 
         /* 0b. Dense-27B attn_npu < 6144 (below GDN gate width) must be rejected */
@@ -4221,8 +4337,8 @@ static int test_npu_packers_2b2(void) {
                   "\"down_hadamard\":false,\"hadamard_bs\":0,\"fmt\":\"q4t\",\"tscale\":\"f16\"}\n", mf);
             fclose(mf);
         }
-        rc = system(cmd);
-        EXPECT(WIFEXITED(rc) && WEXITSTATUS(rc) != 0, "dense27b attn_npu=3072 must exit non-zero");
+        rc = run_argv_wait(d27_argv, ep);
+        EXPECT(rc >= 0 && WIFEXITED(rc) && WEXITSTATUS(rc) != 0, "dense27b attn_npu=3072 must exit non-zero");
         EXPECT(file_contains_str(ep, "invalid meta.json"), "dense27b attn_npu=3072 missing diagnostic");
 
         /* 0c. Dense-27B ff_npu > FF and wo_npu > H must be rejected */
@@ -4235,8 +4351,8 @@ static int test_npu_packers_2b2(void) {
                   "\"down_hadamard\":false,\"hadamard_bs\":0,\"fmt\":\"q4t\",\"tscale\":\"f16\"}\n", mf);
             fclose(mf);
         }
-        rc = system(cmd);
-        EXPECT(WIFEXITED(rc) && WEXITSTATUS(rc) != 0, "dense27b ff_npu>FF must exit non-zero");
+        rc = run_argv_wait(d27_argv, ep);
+        EXPECT(rc >= 0 && WIFEXITED(rc) && WEXITSTATUS(rc) != 0, "dense27b ff_npu>FF must exit non-zero");
         EXPECT(file_contains_str(ep, "invalid meta.json"), "dense27b ff_npu>FF missing diagnostic");
 
         /* 0d. Dense-27B unknown fmt must be rejected */
@@ -4249,8 +4365,8 @@ static int test_npu_packers_2b2(void) {
                   "\"down_hadamard\":false,\"hadamard_bs\":0,\"fmt\":\"bogus\",\"tscale\":\"f16\"}\n", mf);
             fclose(mf);
         }
-        rc = system(cmd);
-        EXPECT(WIFEXITED(rc) && WEXITSTATUS(rc) != 0, "dense27b unknown fmt must exit non-zero");
+        rc = run_argv_wait(d27_argv, ep);
+        EXPECT(rc >= 0 && WIFEXITED(rc) && WEXITSTATUS(rc) != 0, "dense27b unknown fmt must exit non-zero");
         EXPECT(file_contains_str(ep, "unsupported Dense-27B fmt"), "dense27b unknown fmt missing diagnostic");
         snprintf(cmd, sizeof(cmd), "rm -rf %s", out_dir);
         (void)system(cmd);
@@ -4267,19 +4383,19 @@ static int test_npu_packers_2b2(void) {
                   "\"gguf\":\"/nonexistent/moved_gemma4.gguf\"}\n", gf);
             fclose(gf);
         }
-        snprintf(cmd, sizeof(cmd), "%s --mode gemma4 --cache %s --geoms 1 --aux 1,11, > /dev/null 2>%s", build_bin, out_dir, ep);
-        rc = system(cmd);
-        EXPECT(WIFEXITED(rc) && WEXITSTATUS(rc) != 0, "gemma4 malformed --aux must exit non-zero");
+        const char *g4_badaux_argv[] = { build_bin, "--mode", "gemma4", "--cache", out_dir, "--geoms", "1", "--aux", "1,11,", NULL };
+        rc = run_argv_wait(g4_badaux_argv, ep);
+        EXPECT(rc >= 0 && WIFEXITED(rc) && WEXITSTATUS(rc) != 0, "gemma4 malformed --aux must exit non-zero");
         EXPECT(file_contains_str(ep, "invalid --aux"), "gemma4 malformed --aux diagnostic");
 
-        snprintf(cmd, sizeof(cmd), "%s --mode gemma4 --cache %s --geoms 1 --aux 40 > /dev/null 2>%s", build_bin, out_dir, ep);
-        rc = system(cmd);
-        EXPECT(WIFEXITED(rc) && WEXITSTATUS(rc) != 0, "gemma4 out-of-range --aux must exit non-zero");
+        const char *g4_oaux_argv[] = { build_bin, "--mode", "gemma4", "--cache", out_dir, "--geoms", "1", "--aux", "40", NULL };
+        rc = run_argv_wait(g4_oaux_argv, ep);
+        EXPECT(rc >= 0 && WIFEXITED(rc) && WEXITSTATUS(rc) != 0, "gemma4 out-of-range --aux must exit non-zero");
         EXPECT(file_contains_str(ep, "out of range"), "gemma4 out-of-range --aux diagnostic");
 
-        snprintf(cmd, sizeof(cmd), "%s --mode gemma4 --cache %s --geoms 1 > /dev/null 2>%s", build_bin, out_dir, ep);
-        rc = system(cmd);
-        EXPECT(WIFEXITED(rc) && WEXITSTATUS(rc) != 0, "gemma4 missing GGUF must exit cleanly non-zero");
+        const char *g4_nog_argv[] = { build_bin, "--mode", "gemma4", "--cache", out_dir, "--geoms", "1", NULL };
+        rc = run_argv_wait(g4_nog_argv, ep);
+        EXPECT(rc >= 0 && WIFEXITED(rc) && WEXITSTATUS(rc) != 0, "gemma4 missing GGUF must exit cleanly non-zero");
         EXPECT(file_contains_str(ep, "failed to open Gemma-4 GGUF"), "gemma4 missing GGUF diagnostic");
         /* Add truncated stale outside_small.npz without readable GGUF: must also fail cleanly */
         {
@@ -4290,8 +4406,8 @@ static int test_npu_packers_2b2(void) {
             fputs("not-a-valid-npz", nf);
             fclose(nf);
         }
-        rc = system(cmd);
-        EXPECT(WIFEXITED(rc) && WEXITSTATUS(rc) != 0, "gemma4 incomplete NPZ must exit cleanly non-zero");
+        rc = run_argv_wait(g4_nog_argv, ep);
+        EXPECT(rc >= 0 && WIFEXITED(rc) && WEXITSTATUS(rc) != 0, "gemma4 incomplete NPZ must exit cleanly non-zero");
         EXPECT(file_contains_str(ep, "invalid outside_small.npz"), "gemma4 corrupt NPZ diagnostic");
         snprintf(cmd, sizeof(cmd), "rm -rf %s", out_dir);
         (void)system(cmd);
@@ -4305,10 +4421,11 @@ static int test_npu_packers_2b2(void) {
         snprintf(ref_dir, sizeof(ref_dir), "%s/bonsai25-27b-npu-tern-v3", root);
         snprintf(out_dir, sizeof(out_dir), "/tmp/tripi_2b2_tern_%d", (int)getpid());
         if (path_is_file(gguf) && path_is_dir(ref_dir)) {
-            snprintf(cmd, sizeof(cmd),
-                "%s --mode dense-tern -m %s -o %s --ff-npu 8192 --attn-npu 8064 --wo-npu 2304 --layers 0-0 2>/dev/null",
-                pack_bin, gguf, out_dir);
-            EXPECT(system(cmd) == 0, "tripi-pack-npu --mode dense-tern failed");
+            const char *tern_argv[] = {
+                pack_bin, "--mode", "dense-tern", "-m", gguf, "-o", out_dir,
+                "--ff-npu", "8192", "--attn-npu", "8064", "--wo-npu", "2304", "--layers", "0-0", NULL
+            };
+            EXPECT(run_argv_ok(tern_argv, NULL) == 0, "tripi-pack-npu --mode dense-tern failed");
             const char *files[5] = { "L0_gate.bin", "L0_up.bin", "L0_down.bin", "L0_attn.bin", "L0_wo.bin" };
             for (int i = 0; i < 5; i++) {
                 char pa[1200], pb[1200];
@@ -4331,10 +4448,11 @@ static int test_npu_packers_2b2(void) {
         snprintf(ref_dir, sizeof(ref_dir), "%s/qwen3.8-27b-npu-q4t", root);
         snprintf(out_dir, sizeof(out_dir), "/tmp/tripi_2b2_q4t_%d", (int)getpid());
         if (path_is_file(gguf) && path_is_dir(ref_dir)) {
-            snprintf(cmd, sizeof(cmd),
-                "%s --mode dense-q4t -m %s -o %s --ff-npu 9984 --attn-npu 6144 --layers 0-0 2>/dev/null",
-                pack_bin, gguf, out_dir);
-            EXPECT(system(cmd) == 0, "tripi-pack-npu --mode dense-q4t failed");
+            const char *q4t_argv[] = {
+                pack_bin, "--mode", "dense-q4t", "-m", gguf, "-o", out_dir,
+                "--ff-npu", "9984", "--attn-npu", "6144", "--layers", "0-0", NULL
+            };
+            EXPECT(run_argv_ok(q4t_argv, NULL) == 0, "tripi-pack-npu --mode dense-q4t failed");
             const char *files[4] = { "L0_gate.bin", "L0_up.bin", "L0_down.bin", "L0_attn.bin" };
             for (int i = 0; i < 4; i++) {
                 char pa[1200], pb[1200];
@@ -4350,10 +4468,11 @@ static int test_npu_packers_2b2(void) {
 
             /* 2b. dense-q4t extended attn_npu=8064 (attn_gate + attn_qkv tail) + wo_npu=2304 exact tail decode check */
             snprintf(out_dir, sizeof(out_dir), "/tmp/tripi_2b2_q4t_8064_%d", (int)getpid());
-            snprintf(cmd, sizeof(cmd),
-                "%s --mode dense-q4t -m %s -o %s --ff-npu 9984 --attn-npu 8064 --wo-npu 2304 --layers 0-0 2>/dev/null",
-                pack_bin, gguf, out_dir);
-            EXPECT(system(cmd) == 0, "tripi-pack-npu --mode dense-q4t --attn-npu 8064 --wo-npu 2304 failed");
+            const char *q4t8_argv[] = {
+                pack_bin, "--mode", "dense-q4t", "-m", gguf, "-o", out_dir,
+                "--ff-npu", "9984", "--attn-npu", "8064", "--wo-npu", "2304", "--layers", "0-0", NULL
+            };
+            EXPECT(run_argv_ok(q4t8_argv, NULL) == 0, "tripi-pack-npu --mode dense-q4t --attn-npu 8064 --wo-npu 2304 failed");
             {
                 char pa[1200], pw[1200], pb[1200], jm[1200];
                 struct stat sa, sw;
@@ -4444,10 +4563,10 @@ static int test_npu_packers_2b2(void) {
         if (path_is_file(gguf) && path_is_dir(ref_q8)) {
             /* 3a. gemma4-q8 byte-exact check */
             snprintf(out_dir, sizeof(out_dir), "/tmp/tripi_2b2_g4q8_%d", (int)getpid());
-            snprintf(cmd, sizeof(cmd),
-                "%s --mode gemma4-q8 -m %s -o %s --max-layers 1 --no-head 2>/dev/null",
-                pack_bin, gguf, out_dir);
-            EXPECT(system(cmd) == 0, "tripi-pack-npu --mode gemma4-q8 failed");
+            const char *g4q8_argv[] = {
+                pack_bin, "--mode", "gemma4-q8", "-m", gguf, "-o", out_dir, "--max-layers", "1", "--no-head", NULL
+            };
+            EXPECT(run_argv_ok(g4q8_argv, NULL) == 0, "tripi-pack-npu --mode gemma4-q8 failed");
             const char *gfiles[7] = { "L0_qkv.bin", "L0_o.bin", "L0_gu.bin", "L0_dn.bin", "L0_pg.bin", "L0_pp.bin", "ple_proj_q8.bin" };
             for (int i = 0; i < 7; i++) {
                 char pa[1200], pb[1200];
@@ -4464,10 +4583,10 @@ static int test_npu_packers_2b2(void) {
             /* 3b. gemma4-q4t exact size check + partial-repack cross-checkpoint & invalid recipe rejection */
             if (path_is_dir(ref_q4t)) {
                 snprintf(out_dir, sizeof(out_dir), "/tmp/tripi_2b2_g4q4t_%d", (int)getpid());
-                snprintf(cmd, sizeof(cmd),
-                    "%s --mode gemma4-q4t --gsq-clip -m %s -o %s --max-layers 1 --no-head 2>/dev/null",
-                    pack_bin, gguf, out_dir);
-                EXPECT(system(cmd) == 0, "tripi-pack-npu --mode gemma4-q4t failed");
+                const char *g4q4t_argv[] = {
+                    pack_bin, "--mode", "gemma4-q4t", "--gsq-clip", "-m", gguf, "-o", out_dir, "--max-layers", "1", "--no-head", NULL
+                };
+                EXPECT(run_argv_ok(g4q4t_argv, NULL) == 0, "tripi-pack-npu --mode gemma4-q4t failed");
                 for (int i = 0; i < 6; i++) {
                     char pa[1200], pb[1200];
                     snprintf(pa, sizeof(pa), "%s/%s", out_dir, gfiles[i]);
@@ -4487,11 +4606,11 @@ static int test_npu_packers_2b2(void) {
                     fputs("{\"NL\":35,\"H\":1536,\"PLE\":256,\"vocab\":262144,\"model_fingerprint\":\"0000000000000000\"}\n", jf);
                     fclose(jf);
                 }
-                snprintf(cmd, sizeof(cmd),
-                    "%s --mode gemma4-q4t -m %s -o %s --max-layers 1 --no-head > /dev/null 2>%s",
-                    pack_bin, gguf, out_dir, ep);
-                int r1_rc = system(cmd);
-                EXPECT(WIFEXITED(r1_rc) && WEXITSTATUS(r1_rc) != 0, "partial repack over different fingerprint must fail");
+                const char *r1_argv[] = {
+                    pack_bin, "--mode", "gemma4-q4t", "-m", gguf, "-o", out_dir, "--max-layers", "1", "--no-head", NULL
+                };
+                int r1_rc = run_argv_wait(r1_argv, ep);
+                EXPECT(r1_rc >= 0 && WIFEXITED(r1_rc) && WEXITSTATUS(r1_rc) != 0, "partial repack over different fingerprint must fail");
                 EXPECT(file_contains_str(ep, "refusing partial repack"), "partial repack mismatch diagnostic");
 
                 /* Recipe with unsupported head format ('tern') must fail before packing (R6) */
@@ -4501,11 +4620,13 @@ static int test_npu_packers_2b2(void) {
                     fputs("{\"head\":\"tern\"}\n", rf);
                     fclose(rf);
                 }
-                snprintf(cmd, sizeof(cmd),
-                    "%s --mode gemma4-rco --recipe %s -m %s -o %s_badrcp --max-layers 1 --no-head > /dev/null 2>%s",
-                    pack_bin, rp, gguf, out_dir, ep);
-                int r6_rc = system(cmd);
-                EXPECT(WIFEXITED(r6_rc) && WEXITSTATUS(r6_rc) != 0, "unsupported head recipe format must fail");
+                char bad_rcp_dir[320];
+                snprintf(bad_rcp_dir, sizeof(bad_rcp_dir), "%s_badrcp", out_dir);
+                const char *r6_argv[] = {
+                    pack_bin, "--mode", "gemma4-rco", "--recipe", rp, "-m", gguf, "-o", bad_rcp_dir, "--max-layers", "1", "--no-head", NULL
+                };
+                int r6_rc = run_argv_wait(r6_argv, ep);
+                EXPECT(r6_rc >= 0 && WIFEXITED(r6_rc) && WEXITSTATUS(r6_rc) != 0, "unsupported head recipe format must fail");
                 EXPECT(file_contains_str(ep, "unsupported Gemma-4 format"), "unsupported head recipe diagnostic");
 
                 fprintf(stderr, "    [2B.2 gemma4-q4t] 6/6 L0 streams exact + cross-checkpoint & bad-recipe guards PASS!\n");
@@ -4516,10 +4637,10 @@ static int test_npu_packers_2b2(void) {
             /* 3c. gemma4-rco mixed-precision check */
             {
                 snprintf(out_dir, sizeof(out_dir), "/tmp/tripi_2b2_g4rco_%d", (int)getpid());
-                snprintf(cmd, sizeof(cmd),
-                    "%s --mode gemma4-rco -m %s -o %s --max-layers 2 --no-head 2>/dev/null",
-                    pack_bin, gguf, out_dir);
-                EXPECT(system(cmd) == 0, "tripi-pack-npu --mode gemma4-rco failed");
+                const char *rco_argv[] = {
+                    pack_bin, "--mode", "gemma4-rco", "-m", gguf, "-o", out_dir, "--max-layers", "2", "--no-head", NULL
+                };
+                EXPECT(run_argv_ok(rco_argv, NULL) == 0, "tripi-pack-npu --mode gemma4-rco failed");
                 char jp[320];
                 snprintf(jp, sizeof(jp), "%s/gemma4.json", out_dir);
                 TriPiJson *gj = tripi_json_parse_file(jp);
@@ -4533,12 +4654,16 @@ static int test_npu_packers_2b2(void) {
             /* 3d. Gemma-4 GGUF-direct build (zero .npz files, auto-discovery without -m, stale NPZ immunity, -m override) */
             if (path_is_dir(ref_q4t) && has_zhouyi_toolchain()) {
                 snprintf(out_dir, sizeof(out_dir), "/tmp/tripi_2b2_g4nonpz_%d", (int)getpid());
-                snprintf(cmd, sizeof(cmd),
-                    "%s --mode gemma4-q4t --gsq-clip -m %s -o %s --max-layers 1 --no-head 2>/dev/null && "
-                    "for f in %s/*.bin; do ln -sf \"$f\" %s/\"$(basename \"$f\")\"; done && "
-                    "%s --mode gemma4 --cache %s --geoms 1,4 --split 2>/dev/null",
-                    pack_bin, gguf, out_dir, ref_q4t, out_dir, build_bin, out_dir);
-                EXPECT(system(cmd) == 0, "tripi-build-tnpu --mode gemma4 zero-npz auto-GGUF (no -m) build failed");
+                const char *pk_argv[] = {
+                    pack_bin, "--mode", "gemma4-q4t", "--gsq-clip", "-m", gguf, "-o", out_dir, "--max-layers", "1", "--no-head", NULL
+                };
+                const char *b14_argv[] = {
+                    build_bin, "--mode", "gemma4", "--cache", out_dir, "--geoms", "1,4", "--split", NULL
+                };
+                EXPECT(run_argv_ok(pk_argv, NULL) == 0 &&
+                       symlink_dir_bins(ref_q4t, out_dir) == 0 &&
+                       run_argv_ok(b14_argv, NULL) == 0,
+                       "tripi-build-tnpu --mode gemma4 zero-npz auto-GGUF (no -m) build failed");
                 char derr[256] = {0};
                 TriPiG4BundleHeader g4h;
                 EXPECT(tripi_npu_g4_validate_file(out_dir, "tripi_gemma4_split.tnpu", &g4h, derr, sizeof(derr)) == 0,
@@ -4557,18 +4682,24 @@ static int test_npu_packers_2b2(void) {
                     fputs("stale-corrupt-npz", nf);
                     fclose(nf);
                 }
-                snprintf(cmd, sizeof(cmd),
-                    "%s --mode gemma4 --cache %s --geoms 1 --split 2>/dev/null", build_bin, out_dir);
-                EXPECT(system(cmd) == 0, "tripi-build-tnpu --mode gemma4 must prefer readable GGUF over stale outside_small.npz");
+                const char *b1_argv[] = {
+                    build_bin, "--mode", "gemma4", "--cache", out_dir, "--geoms", "1", "--split", NULL
+                };
+                EXPECT(run_argv_ok(b1_argv, NULL) == 0, "tripi-build-tnpu --mode gemma4 must prefer readable GGUF over stale outside_small.npz");
 
                 /* Explicit -m override must recover when recorded gguf path was moved */
-                snprintf(cmd, sizeof(cmd),
-                    "rm -f %s/outside_small.npz && "
-                    "sed 's|\"gguf\": \"[^\"]*\"|\"gguf\": \"/nonexistent/moved_g4.gguf\"|' %s/gemma4.json > %s/gemma4.json.tmp && "
-                    "mv %s/gemma4.json.tmp %s/gemma4.json && "
-                    "%s --mode gemma4 --cache %s --geoms 1 --split -m %s 2>/dev/null",
-                    out_dir, out_dir, out_dir, out_dir, out_dir, build_bin, out_dir, gguf);
-                EXPECT(system(cmd) == 0, "tripi-build-tnpu --mode gemma4 -m override failed");
+                {
+                    char npzp[320], gjp[320];
+                    snprintf(npzp, sizeof(npzp), "%s/outside_small.npz", out_dir);
+                    snprintf(gjp,  sizeof(gjp),  "%s/gemma4.json", out_dir);
+                    (void)unlink(npzp);
+                    EXPECT(rewrite_json_gguf_field(gjp, "/nonexistent/moved_g4.gguf") == 0,
+                           "rewrite gemma4.json gguf path");
+                }
+                const char *bm_argv[] = {
+                    build_bin, "--mode", "gemma4", "--cache", out_dir, "--geoms", "1", "--split", "-m", gguf, NULL
+                };
+                EXPECT(run_argv_ok(bm_argv, NULL) == 0, "tripi-build-tnpu --mode gemma4 -m override failed");
                 fprintf(stderr, "    [2B.2 gemma4-nonpz] zero-.npz auto-GGUF + stale-NPZ immunity + -m override PASS!\n");
                 snprintf(cmd, sizeof(cmd), "rm -rf %s", out_dir);
                 (void)system(cmd);
@@ -4596,8 +4727,8 @@ static int test_strict_board_matrix_7(void) {
 
     /* 1. Global CIX head M=13 / M=0 / NULL guard inside libtripi_cix.so */
     {
-        void *dl = dlopen("./build/libtripi_cix.so", RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
-        EXPECT(dl != NULL, "dlopen build/libtripi_cix.so failed: %s", dlerror());
+        void *dl = tripi_dlopen_lib(NULL, "libtripi_cix.so", RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
+        EXPECT(dl != NULL, "dlopen libtripi_cix.so failed: %s", dlerror());
         typedef void (*fn_hl_t)(const float *, const float *, float, int);
         fn_hl_t hl = (fn_hl_t)dlsym(dl, "tripi_head_launch");
         EXPECT(hl != NULL, "dlsym tripi_head_launch failed");
@@ -4983,7 +5114,7 @@ static int test_recall_linear_concurrent_f3(void) {
     /* F3: Verify exact rolling UTF-8 char/line metadata across overlapping chunks + concurrent reader availability */
     char dir[] = "/tmp/tripi_test_f3_XXXXXX";
     EXPECT(mkdtemp(dir) != NULL, "f3 mkdtemp");
-    TriPiRecallStore *rs = tripi_recall_store_open(dir, "build", NULL, true);
+    TriPiRecallStore *rs = tripi_recall_store_open(dir, NULL, NULL, true);
     if (!rs) { rmdir(dir); g_skip++; return 0; }
 
     /* Seed initial doc so concurrent reader can query continuously */
@@ -5619,8 +5750,7 @@ static int test_w2_fused_topk_parity(void) {
         dl = dlopen(env_lib, RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
         EXPECT(dl != NULL, "W2 dlopen TRIPI_TEST_CIX_LIB=%s (%s)", env_lib, dlerror());
     } else {
-        dl = dlopen("build/libtripi_cix.so", RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
-        if (!dl) dl = dlopen("libtripi_cix.so", RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
+        dl = tripi_dlopen_lib(NULL, "libtripi_cix.so", RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
         EXPECT(dl != NULL, "W2 dlopen libtripi_cix.so (%s)", dlerror());
     }
 
@@ -5937,7 +6067,89 @@ static int test_w2_fused_topk_parity(void) {
     return 0;
 }
 
+/* Phase 10 F29b: ABI version check, symbol visibility (no tripi_sha256 leak in libtripi_npu),
+ * and $ORIGIN/exe-dir deploy path resolution when running from /tmp (outside repo dir). */
+static int test_f29_abi_visibility_paths(void) {
+    /* F29.3: v2 ABI positive + mismatch rejection, and v4 ABI check */
+    uint32_t got = 0, exp = 0;
+    EXPECT(tripi_v2_check_abi(&got, &exp) == 0 && got == TRIPI_V2_ABI_VERSION && exp == TRIPI_V2_ABI_VERSION,
+           "F29.3 v2 ABI check failed (got=0x%08x exp=0x%08x)", got, exp);
+    uint32_t mis_got = 0;
+    EXPECT(tripi_v2_check_abi_expected(TRIPI_V2_ABI_VERSION ^ 1u, &mis_got) != 0 && mis_got == TRIPI_V2_ABI_VERSION,
+           "F29.3 v2 ABI mismatch must be rejected (got=0x%08x)", mis_got);
+    EXPECT(tripi_v4_abi_version() == TRIPI_V4_ABI_VERSION,
+           "F29.3 v4 ABI check failed (got=0x%08x exp=0x%08x)", tripi_v4_abi_version(), TRIPI_V4_ABI_VERSION);
+
+    /* F29.2: libtripi_npu.so must export tripi_npu_* but NOT tripi_sha256_* (zero symbol preemption!) */
+    void *dl_npu = tripi_dlopen_lib(NULL, "libtripi_npu.so", RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
+    EXPECT(dl_npu != NULL, "F29.2 dlopen libtripi_npu.so (%s)", dlerror());
+    EXPECT(dlsym(dl_npu, "tripi_npu_graph_abi_fingerprint") != NULL, "F29.2 tripi_npu public symbol missing");
+    EXPECT(dlsym(dl_npu, "tripi_sha256_init") == NULL,
+           "F29.2 symbol preemption leak: libtripi_npu.so still exports tripi_sha256_init");
+    EXPECT(dlsym(dl_npu, "tripi_sha256_update") == NULL,
+           "F29.2 symbol preemption leak: libtripi_npu.so still exports tripi_sha256_update");
+    EXPECT(dlsym(dl_npu, "tripi_sha256_final") == NULL,
+           "F29.2 symbol preemption leak: libtripi_npu.so still exports tripi_sha256_final");
+
+    /* H1 regression guard: libtripi_v4.so must export all tripi_kv_* public functions */
+    void *dl_v4 = tripi_dlopen_lib(NULL, "libtripi_v4.so", RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
+    EXPECT(dl_v4 != NULL, "F29.2 dlopen libtripi_v4.so (%s)", dlerror());
+    EXPECT(dlsym(dl_v4, "tripi_kv_head_bytes") != NULL &&
+           dlsym(dl_v4, "tripi_kv_cache_init") != NULL &&
+           dlsym(dl_v4, "tripi_kv_cache_free") != NULL &&
+           dlsym(dl_v4, "tripi_kv_cache_reset") != NULL &&
+           dlsym(dl_v4, "tripi_kv_cache_copy_prefix") != NULL &&
+           dlsym(dl_v4, "tripi_kv_cache_write_row") != NULL &&
+           dlsym(dl_v4, "tripi_kv_cache_read_row") != NULL &&
+           dlsym(dl_v4, "tripi_kv_cache_compact_rows") != NULL,
+           "F29.2 libtripi_v4.so missing public tripi_kv_* exports");
+
+    /* M4 regression guard: path truncation must fail cleanly (return NULL and clear buffer) */
+    char tiny[8];
+    EXPECT(tripi_resolve_spv_dir("/some/very/long/shader/path", tiny, sizeof(tiny)) == NULL && tiny[0] == '\0',
+           "F29.9 truncated spv override must return NULL");
+    EXPECT(tripi_resolve_lib_dir("/some/very/long/library/path", tiny, sizeof(tiny)) == NULL && tiny[0] == '\0',
+           "F29.9 truncated lib override must return NULL");
+
+    /* Override precedence: explicit > env > $ORIGIN */
+    char ov_buf[1024];
+    const char *old_spv_env = getenv("TRIPI_SPV_DIR");
+    char saved_spv[1024];
+    bool had_spv = (old_spv_env != NULL);
+    if (had_spv) snprintf(saved_spv, sizeof(saved_spv), "%s", old_spv_env);
+    setenv("TRIPI_SPV_DIR", "/env/spv/dir", 1);
+    EXPECT(tripi_resolve_spv_dir("/explicit/spv", ov_buf, sizeof(ov_buf)) != NULL &&
+           strcmp(ov_buf, "/explicit/spv") == 0, "F29.9 explicit override must beat env");
+    EXPECT(tripi_resolve_spv_dir(NULL, ov_buf, sizeof(ov_buf)) != NULL &&
+           strcmp(ov_buf, "/env/spv/dir") == 0, "F29.9 TRIPI_SPV_DIR env override failed");
+    if (had_spv) setenv("TRIPI_SPV_DIR", saved_spv, 1); else unsetenv("TRIPI_SPV_DIR");
+
+    /* F29.9: Out-of-tree CWD (/tmp) must still resolve lib & spv dirs via /proc/self/exe (never CWD "build") */
+    char old_cwd[1024];
+    EXPECT(getcwd(old_cwd, sizeof(old_cwd)) != NULL, "F29.9 getcwd");
+    EXPECT(chdir("/tmp") == 0, "F29.9 chdir /tmp");
+    char lib_dir[1024], spv_dir[1024];
+    const char *lr = tripi_resolve_lib_dir(NULL, lib_dir, sizeof(lib_dir));
+    const char *sr = tripi_resolve_spv_dir(NULL, spv_dir, sizeof(spv_dir));
+    void *dl_cix = tripi_dlopen_lib(NULL, "libtripi_cix.so", RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
+    int has_spv = sr && (tripi_dir_has_file(sr, "valhall_head_reduce.spv") ||
+                         tripi_dir_has_file(sr, "valhall_vis_bf16.spv"));
+    (void)chdir(old_cwd);
+    EXPECT(lr != NULL && strcmp(lr, "build") != 0 && dl_cix != NULL,
+           "F29.9 out-of-tree lib_dir resolution failed (lib_dir=%s)", lr ? lr : "(null)");
+    EXPECT(sr != NULL && strcmp(sr, "build") != 0 && has_spv,
+           "F29.9 out-of-tree spv_dir resolution failed (spv_dir=%s)", sr ? sr : "(null)");
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    {
+        uint32_t abi_got = 0, abi_exp = 0;
+        if (tripi_v2_check_abi(&abi_got, &abi_exp) != 0) {
+            fprintf(stderr, "tripi-test: libtripi_v2 ABI mismatch: runtime=0x%08x expected=0x%08x\n", abi_got, abi_exp);
+            return 1;
+        }
+    }
     const char *filter = NULL;
     for (int a = 1; a < argc; a++) {
         if (strcmp(argv[a], "--filter") == 0 && a + 1 < argc) filter = argv[++a];
@@ -5955,6 +6167,7 @@ int main(int argc, char **argv) {
         { "iq1m_fast_and_q2k_smmla",      test_iq1m_fast_and_q2k_smmla },
         { "f22_gqa_m1_flashdecoding",     test_f22_gqa_m1_flashdecoding },
         { "w2_fused_topk_parity",         test_w2_fused_topk_parity },
+        { "f29_abi_visibility_paths",     test_f29_abi_visibility_paths },
         { "gguf_tokenizer_utf8_chat",     test_gguf_and_tokenizer },
         { "recall_mongreldb_a520",        test_recall_mongreldb },
         { "recall_linear_concurrent_f3",  test_recall_linear_concurrent_f3 },

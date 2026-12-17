@@ -1,0 +1,8 @@
+{
+    global:
+        tripi_crc32c;
+        tripi_stream_*;
+        tripi_v2_*;
+    local:
+        *;
+};

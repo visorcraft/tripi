@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "tripi_cix.h"
 #include "tripi_cpu_topo.h"
+#include "tripi_paths.h"
 
 #include <arm_neon.h>
 #include <limits.h>
@@ -4369,6 +4370,9 @@ int tripi_head_init(const char *spv_dir, int K,
 static int init_gpu_head(const char *spv_dir, int K,
                          uint32_t gpu_buf_off, uint32_t gpu_buf_N, int is_q4,
                          const void *w0, const void *w1, const void *w2) {
+    char spv_buf[1024];
+    spv_dir = tripi_resolve_spv_dir(spv_dir, spv_buf, sizeof(spv_buf));
+    if (!spv_dir) return -1;
     S.use_gpu = 1;
     S.gpu_head_q4 = is_q4;
     S.gpu_buf_off = gpu_buf_off;
@@ -4447,7 +4451,7 @@ static int init_gpu_head(const char *spv_dir, int K,
             }
         }
 
-        char p8[512], pr[512], pn[512];
+        char p8[1280], pr[1280], pn[1280];
         snprintf(p8, sizeof(p8), "%s/valhall_head_q4_g128_m8.spv", spv_dir);
         snprintf(pr, sizeof(pr), "%s/valhall_head_reduce.spv",     spv_dir);
         snprintf(pn, sizeof(pn), "%s/valhall_nop.spv",             spv_dir);
@@ -4564,7 +4568,7 @@ static int init_gpu_head(const char *spv_dir, int K,
     S.b_fmax = mk_vbuf(64);
     S.b_fid  = mk_vbuf(64);
 
-    char p1[512], p4[512], p8[512], pr[512];
+    char p1[1280], p4[1280], p8[1280], pr[1280];
     const char *pfx = is_q4 ? "valhall_head_q4" : "valhall_head";
     snprintf(p1, sizeof(p1), "%s/%s_m1.spv", spv_dir, pfx);
     snprintf(p4, sizeof(p4), "%s/%s_m4.spv", spv_dir, pfx);
@@ -5110,6 +5114,9 @@ static void *vk_a520_worker_fn(void *arg) {
 
 int tripi_gpu_chain_init(const char *spv_dir, size_t total_wq_bytes, size_t total_ws_bytes,
                         int max_M, int max_out_floats) {
+    char spv_buf[1024];
+    spv_dir = tripi_resolve_spv_dir(spv_dir, spv_buf, sizeof(spv_buf));
+    if (!spv_dir) return -1;
     if (!S.pool_ready) tripi_init_pool(7, NULL);
     int rc = ensure_vk_init();
     if (rc != 0) return rc;
@@ -5128,7 +5135,7 @@ int tripi_gpu_chain_init(const char *spv_dir, size_t total_wq_bytes, size_t tota
     S.gc_flag = mk_vbuf(64);
     *(uint32_t *)S.gc_flag.map = 0;
 
-    char p_gu[512], p_dn[512], p_guw[512], p_dnw[512], p_red[512], p_nop[512];
+    char p_gu[1280], p_dn[1280], p_guw[1280], p_dnw[1280], p_red[1280], p_nop[1280];
     snprintf(p_gu,  sizeof(p_gu),  "%s/valhall_chain_q4_gu.spv",      spv_dir);
     snprintf(p_dn,  sizeof(p_dn),  "%s/valhall_chain_q4_dn.spv",      spv_dir);
     snprintf(p_guw, sizeof(p_guw), "%s/valhall_chain_q4_gu_ws48.spv", spv_dir);

@@ -194,7 +194,7 @@ make test
 | :--- | :--- | :--- |
 | `PermissionError` or slow `fd-poll` (`+63 µs/job`) | `/dev/cpu_dma_latency` is `0600` | Run `./scripts/perf_mode.sh on` or add Fix A udev rule |
 | `aipu` IRQs `> 10,000` per 64t prefill | `TRIPI_TCB_INTER_IRQ_MASK` disabled | Keep default `TRIPI_TCB_INTER_IRQ_MASK=0x11c` |
-| `OSError: [Errno 12]` (`alloc_iova failed ASID 0`) at `32K` | Extra `M=24` geometry warmed at `tmax >= 20000` | Warm `[1, 4, 8, 12, 48]` (automatic in `cli.py`/`server.py`) or add `--kv-int8` |
+| `ENOMEM` (`alloc_iova failed ASID 0`) at `32K` | Extra `M=24` geometry warmed at `tmax >= 20000` | Warm `[1, 4, 8, 12, 48]` (automatic in `tripi-cli`/`tripi-server`) or add `--kv-int8` |
 | Prefill `15–25%` below benchmark | `cpufreq/boost=0`, `schedutil`, or `72 MHz` GPU | Run `./scripts/perf_mode.sh on` and verify thermals |
 | `SIGILL` loading `libtripi_cix.so` | Compiled on non-ARMv9.2 host | Compile natively on Orange Pi 6 Plus (`make clean && make -j8`) |
 | Board hangs mid-run | Wrote NPU devfreq sysfs or `kill -9` on PanVK | Reboot and strictly follow Section 2 Safety Rules |

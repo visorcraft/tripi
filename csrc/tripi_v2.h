@@ -9,9 +9,22 @@
 extern "C" {
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define TRIPI_V2_ABI_VERSION 0x00040000u
 
 uint32_t tripi_v2_abi_version(void);
+static inline int tripi_v2_check_abi_expected(uint32_t expected, uint32_t *out_got) {
+    uint32_t got = tripi_v2_abi_version();
+    if (out_got) *out_got = got;
+    return (got == expected) ? 0 : -1;
+}
+static inline int tripi_v2_check_abi(uint32_t *out_got, uint32_t *out_expected) {
+    if (out_expected) *out_expected = TRIPI_V2_ABI_VERSION;
+    return tripi_v2_check_abi_expected(TRIPI_V2_ABI_VERSION, out_got);
+}
 int      tripi_v2_attn_f16_run(
     const float *q_all, const uint16_t *k_cache, const uint16_t *v_cache,
     float *out_all, int NH, int NKV, int HD, int M, int pos0,
@@ -805,6 +818,10 @@ void    tripi_v2_eagle3_encode(const float *feats_3h, int M, float *out_g);
 void    tripi_v2_eagle3_feed_batch(const int32_t *toks, const float *g_rows, int M, int pos0);
 int32_t tripi_v2_eagle3_step(int32_t tok, int pos, const float *g_in, float *out_h_next,
                              int head_r0, int head_r1, float *out_best_val);
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #ifdef __cplusplus
 }

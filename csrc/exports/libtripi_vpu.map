@@ -1,0 +1,7 @@
+{
+    global:
+        tripi_vpu_*;
+        tripi_rgb8_to_chw_f32;
+    local:
+        *;
+};

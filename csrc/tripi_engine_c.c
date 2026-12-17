@@ -3,6 +3,7 @@
  */
 #define _GNU_SOURCE
 #include "tripi_engine_c.h"
+#include "tripi_paths.h"
 #include "tripi_dense27b.h"
 #include "tripi_drafter.h"
 #include "tripi_gemma4.h"
@@ -605,12 +606,14 @@ static int init_gpu_head(TriPiEngine *eng, const TriPiGgufTensor *out_t, float f
     int gpu_N = (frac >= 0.999f) ? ((V / 256) * 256) : (((int)((double)V * (double)frac) / 256) * 256);
     if (gpu_N <= 0 || gpu_N > V) return 0;
 
-    char lib_path[512];
-    const char *sdir = (eng->cfg.spv_dir && eng->cfg.spv_dir[0]) ? eng->cfg.spv_dir : "build";
-    snprintf(lib_path, sizeof(lib_path), "%s/libtripi_cix.so", sdir);
+    char sdir_buf[1024];
+    const char *sdir = tripi_resolve_spv_dir(eng->cfg.spv_dir, sdir_buf, sizeof(sdir_buf));
+    if (!sdir) {
+        fprintf(stderr, "tripi_engine: warning: SPIR-V shader dir unavailable, staying on CPU head\n");
+        return -1;
+    }
     /* libtripi_cix.so owns process-lifetime worker threads; keep it resident via RTLD_NODELETE. */
-    void *dl = dlopen(lib_path, RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
-    if (!dl) dl = dlopen("libtripi_cix.so", RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
+    void *dl = tripi_dlopen_lib(NULL, "libtripi_cix.so", RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
     if (!dl) {
         fprintf(stderr, "tripi_engine: warning: libtripi_cix.so unavailable (%s), staying on CPU head\n", dlerror());
         return -1;
@@ -2577,6 +2580,12 @@ static bool engine_try_lazy_npu_init(TriPiEngine *eng) {
 
 TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
     if (!cfg || !cfg->gguf_path || !cfg->gguf_path[0]) return NULL;
+    uint32_t abi_got = 0, abi_exp = 0;
+    if (tripi_v2_check_abi(&abi_got, &abi_exp) != 0) {
+        fprintf(stderr, "tripi_engine: libtripi_v2 ABI mismatch: runtime=0x%08x expected=0x%08x (rebuild binaries and shared libraries together)\n",
+                abi_got, abi_exp);
+        return NULL;
+    }
     if (!tripi_policy_valid(cfg->npu_policy) ||
         !tripi_policy_valid(cfg->gpu_head_policy) ||
         !tripi_policy_valid(cfg->bounded_kv_policy)) {

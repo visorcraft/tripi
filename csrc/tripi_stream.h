@@ -8,6 +8,10 @@
 extern "C" {
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 // ============================================================================
 // TriPi Tiered NVMe Expert & N-Gram Weight Store (csrc/tripi_stream.h)
 //
@@ -218,6 +222,10 @@ int tripi_stream_ple_fetch_raw(
 
 // CRC32C utility (ARMv8 hardware CRC32C when available)
 uint32_t tripi_crc32c(uint32_t crc, const void *data, size_t len);
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #ifdef __cplusplus
 }

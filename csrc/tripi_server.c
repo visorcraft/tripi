@@ -36,6 +36,7 @@
 #include <unistd.h>
 
 #include "tripi_engine_c.h"
+#include "tripi_v2.h"
 #include "tripi_hash.h"
 #include "tripi_json.h"
 #include "tripi_mm.h"
@@ -1547,6 +1548,13 @@ static void print_usage(const char *prog) {
 }
 
 int main(int argc, char **argv) {
+    {
+        uint32_t abi_got = 0, abi_exp = 0;
+        if (tripi_v2_check_abi(&abi_got, &abi_exp) != 0) {
+            fprintf(stderr, "tripi-server: libtripi_v2 ABI mismatch: runtime=0x%08x expected=0x%08x\n", abi_got, abi_exp);
+            return 1;
+        }
+    }
     signal(SIGINT,  on_signal);
     signal(SIGTERM, on_signal);
     signal(SIGPIPE, SIG_IGN);
@@ -1720,7 +1728,7 @@ int main(int argc, char **argv) {
         cpu_set_t saved_mask;
         bool has_saved = (pthread_getaffinity_np(pthread_self(), sizeof(saved_mask), &saved_mask) == 0);
         server_pin_a520_worker();
-        srv.recall = tripi_recall_store_open_ex(recall_dir, "build", NULL, recall_ow, recall_edim, recall_egguf);
+        srv.recall = tripi_recall_store_open_ex(recall_dir, NULL, NULL, recall_ow, recall_edim, recall_egguf);
         if (has_saved) (void)pthread_setaffinity_np(pthread_self(), sizeof(saved_mask), &saved_mask);
         if (!srv.recall) {
             fprintf(stderr, "[tripi-server] warning: failed to open recall store at %s\n", recall_dir);
@@ -1728,7 +1736,7 @@ int main(int argc, char **argv) {
     }
     if (mmproj_path && mmproj_path[0]) {
         char merr[256] = {0};
-        srv.mm = tripi_mm_open(mmproj_path, "build", cfg.spv_dir ? cfg.spv_dir : "build",
+        srv.mm = tripi_mm_open(mmproj_path, NULL, cfg.spv_dir,
                                use_vpu, vpu_dev, cfg.n_threads > 0 ? cfg.n_threads : 8,
                                vis_gfrac, vis_gmode, vis_size, merr, sizeof(merr));
         if (!srv.mm) {

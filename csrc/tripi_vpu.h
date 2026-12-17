@@ -7,6 +7,10 @@
 extern "C" {
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /* VPU codec FourCC selectors for Linlon amvx (/dev/video0) */
 #define TRIPI_VPU_CODEC_H264 0x34363248u  /* 'H264' */
 #define TRIPI_VPU_CODEC_HEVC 0x43564548u  /* 'HEVC' */
@@ -164,6 +168,10 @@ void tripi_rgb8_to_chw_f32(
     const float mean[3],
     const float std[3]
 );
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #ifdef __cplusplus
 }

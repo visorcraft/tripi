@@ -6,6 +6,7 @@
 #include "tripi_drafter.h"
 #include "tripi_cix.h"
 #include "tripi_cpu_topo.h"
+#include "tripi_paths.h"
 #include "tripi_hash.h"
 #include "tripi_json.h"
 #include "tripi_pack_cache.h"
@@ -152,12 +153,9 @@ struct TriPiDrafter {
 };
 
 static int dr_bind_cix(TriPiDrafter *dr, const char *spv_dir, char *err, size_t err_cap) {
-    char lib_path[512];
-    const char *sdir = (spv_dir && spv_dir[0]) ? spv_dir : "build";
-    snprintf(lib_path, sizeof(lib_path), "%s/libtripi_cix.so", sdir);
+    (void)spv_dir;
     /* libtripi_cix.so owns process-lifetime worker threads; keep it resident via RTLD_NODELETE. */
-    void *dl = dlopen(lib_path, RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
-    if (!dl) dl = dlopen("libtripi_cix.so", RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
+    void *dl = tripi_dlopen_lib(NULL, "libtripi_cix.so", RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
     if (!dl) {
         dr_set_err(err, err_cap, "failed to load libtripi_cix.so: %s", dlerror());
         return -1;

@@ -7,6 +7,7 @@
 #include "tripi_gemma4.h"
 #include "tripi_cix.h"
 #include "tripi_json.h"
+#include "tripi_paths.h"
 #include "tripi_v2.h"
 
 #include <dirent.h>
@@ -483,11 +484,8 @@ static int cold_pack_chain_slot(TriPiGemma4Runner *r, const TriPiGguf *gguf, int
 }
 
 static int g4_load_cix_symbols(TriPiGemma4Runner *r, const char *spv_dir, char *err, size_t err_cap) {
-    char lp[512];
-    const char *sd = (spv_dir && spv_dir[0]) ? spv_dir : "build";
-    snprintf(lp, sizeof(lp), "%s/libtripi_cix.so", sd);
-    void *dl = dlopen(lp, RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
-    if (!dl) dl = dlopen("libtripi_cix.so", RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
+    (void)spv_dir;
+    void *dl = tripi_dlopen_lib(NULL, "libtripi_cix.so", RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
     if (!dl) {
         set_err(err, err_cap, "libtripi_cix.so unavailable (%s)", dlerror());
         return -1;
@@ -657,8 +655,9 @@ static int g4_setup_split_weights_and_chains(TriPiGemma4Runner *r, const char *c
             n_cand++;
         }
         if (n_cand > 0) {
-            const char *sd = (spv_dir && spv_dir[0]) ? spv_dir : "build";
-            if (r->fn_gpu_chain_init(sd, tot_wq_b, tot_ws_b, 48, max_out_f) == 0) {
+            char sd_buf[1024];
+            const char *sd = tripi_resolve_spv_dir(spv_dir, sd_buf, sizeof(sd_buf));
+            if (sd && r->fn_gpu_chain_init(sd, tot_wq_b, tot_ws_b, 48, max_out_f) == 0) {
                 int added = 0;
                 for (int w = 0; w < G4_N_WEIGHTS; w++) {
                     if (gpu_N_req[w] <= 0) continue;
@@ -759,7 +758,8 @@ static int g4_setup_split_weights_and_chains(TriPiGemma4Runner *r, const char *c
     if (any_split_head) {
         uint32_t gpu_buf_N = (gpu_buf_end > gpu_buf_off) ? (gpu_buf_end - gpu_buf_off) : 0u;
         uint32_t cpu_buf_N = (cpu_buf_end > cpu_buf_off) ? (cpu_buf_end - cpu_buf_off) : 0u;
-        const char *sd = (spv_dir && spv_dir[0]) ? spv_dir : "build";
+        char sd_buf[1024];
+        const char *sd = tripi_resolve_spv_dir(spv_dir, sd_buf, sizeof(sd_buf));
         int gpu_fmt = (gpu_buf_N > 0 && head_fmt == 1) ? 2 : 0;
 
         char h_json[1024], h_bin[1024];

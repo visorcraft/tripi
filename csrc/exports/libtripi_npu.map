@@ -1,0 +1,6 @@
+{
+    global:
+        tripi_npu_*;
+    local:
+        *;
+};

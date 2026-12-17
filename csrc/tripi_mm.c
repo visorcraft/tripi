@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 
 #include "tripi_mm.h"
+#include "tripi_paths.h"
 
 #include <ctype.h>
 #include <dlfcn.h>
@@ -1183,17 +1184,7 @@ static void mm_cache_store(TriPiMmContext *mm, const char key_hex[TRIPI_SHA256_H
  * 4. TriPiMmContext Lifecycle & Still Image Encoding
  * ============================================================================ */
 static void *open_shared_lib(const char *lib_dir, const char *soname) {
-    char p[1024];
-    void *h = NULL;
-    if (lib_dir && lib_dir[0]) {
-        snprintf(p, sizeof(p), "%s/%s", lib_dir, soname);
-        h = dlopen(p, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
-        if (h) return h;
-    }
-    snprintf(p, sizeof(p), "build/%s", soname);
-    h = dlopen(p, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
-    if (h) return h;
-    return dlopen(soname, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
+    return tripi_dlopen_lib(lib_dir, soname, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
 }
 
 static const float *mm_f32_tensor(TriPiMmContext *mm, const char *name) {
@@ -1454,11 +1445,12 @@ TriPiMmContext *tripi_mm_open(
     /* Optional Mali-G720 GPU vision shader attach */
     if (gpu_frac > 0.01f && mm->fn_vis_gpu_attach_ex) {
         int mid = (gpu_mode == 2) ? 2 : 1;
-        const char *sd = (spv_dir && spv_dir[0]) ? spv_dir : "build";
-        char spv[1024];
-        snprintf(spv, sizeof(spv), "%s/%s", sd, (mid == 2) ? "valhall_vis_i8.spv" : "valhall_vis_bf16.spv");
+        char sd_buf[1024];
+        const char *sd = tripi_resolve_spv_dir(spv_dir, sd_buf, sizeof(sd_buf));
+        char spv[1280];
         struct stat st;
-        if (stat(spv, &st) == 0 && mm->fn_vis_gpu_attach_ex(sp, spv, gpu_frac, 1024, mid) == 0) {
+        if (sd && tripi_join_path(spv, sizeof(spv), sd, (mid == 2) ? "valhall_vis_i8.spv" : "valhall_vis_bf16.spv") == 0 &&
+            stat(spv, &st) == 0 && mm->fn_vis_gpu_attach_ex(sp, spv, gpu_frac, 1024, mid) == 0) {
             mm->info.gpu_active = true;
         }
     }

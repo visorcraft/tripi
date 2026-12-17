@@ -31,6 +31,7 @@
 #include "tripi_pmu.h"
 #include "tripi_recall_plan.h"
 #include "tripi_tokenizer.h"
+#include "tripi_v2.h"
 #include "tripi_version.h"
 
 #ifndef TRIPI_GIT_REV
@@ -823,7 +824,7 @@ static int run_child_isolated(const char *self_exe, const char *target_id, int r
 static void bench_recall(TriPiJsonBuf *jb) {
     char db_dir[] = "/tmp/tripi_bench_recall_XXXXXX";
     if (!mkdtemp(db_dir)) return;
-    TriPiRecallStore *rs = tripi_recall_store_open(db_dir, "build", NULL, true);
+    TriPiRecallStore *rs = tripi_recall_store_open(db_dir, NULL, NULL, true);
     if (!rs) { rmdir(db_dir); return; }
 
     size_t corp_cap = 262144;
@@ -872,6 +873,13 @@ static void bench_recall(TriPiJsonBuf *jb) {
 }
 
 int main(int argc, char **argv) {
+    {
+        uint32_t abi_got = 0, abi_exp = 0;
+        if (tripi_v2_check_abi(&abi_got, &abi_exp) != 0) {
+            fprintf(stderr, "tripi-bench: libtripi_v2 ABI mismatch: runtime=0x%08x expected=0x%08x\n", abi_got, abi_exp);
+            return 1;
+        }
+    }
     char default_out[256];
     snprintf(default_out, sizeof(default_out), "bench/v%s_pure_c_full_scoreboard.json", TRIPI_VERSION);
     const char *out_path = default_out;

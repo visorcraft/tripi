@@ -8,6 +8,10 @@
 extern "C" {
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 // Per-geometry adaptive 3-way LM head split specification (M = 1..8)
 typedef struct {
     uint32_t gpu_row_off; // global token ID where GPU slice starts
@@ -329,6 +333,10 @@ void tripi_q8_0_fp32_logits(const uint8_t *emb_q8_0, const float *hn, int V, int
 int  tripi_q8_0_fp32_topk(const uint8_t *emb_q8_0, const float *hn, int V, int H,
                           int top_k, float repeat_penalty, const int32_t *recent_ids, int n_recent,
                           int32_t *out_ids, float *out_vals);
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #ifdef __cplusplus
 }

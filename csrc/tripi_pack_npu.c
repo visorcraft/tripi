@@ -2091,6 +2091,13 @@ static void print_usage(const char *prog) {
 }
 
 int main(int argc, char **argv) {
+    {
+        uint32_t abi_got = 0, abi_exp = 0;
+        if (tripi_v2_check_abi(&abi_got, &abi_exp) != 0) {
+            fprintf(stderr, "tripi-pack-npu: libtripi_v2 ABI mismatch: runtime=0x%08x expected=0x%08x\n", abi_got, abi_exp);
+            return 1;
+        }
+    }
     const char *gguf_path   = NULL;
     const char *out_dir     = NULL;
     const char *mode        = "moe-q4m";

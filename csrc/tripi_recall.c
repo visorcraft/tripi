@@ -17,6 +17,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#define TRIPI_RECALL_API __attribute__((visibility("default")))
+#else
+#define TRIPI_RECALL_API
+#endif
+
 /* Exact MongrelDB v0.70.0 C ABI subset (from crates/mongreldb-ffi/include/mongreldb.h) */
 
 #define MDB_OK 0
@@ -233,7 +239,7 @@ typedef struct {
         memcpy(&(ctx)->field, &_p, sizeof(_p));                        \
     } while (0)
 
-tripi_recall_ctx_t *tripi_recall_init(const char *libmongreldb_path) {
+TRIPI_RECALL_API tripi_recall_ctx_t *tripi_recall_init(const char *libmongreldb_path) {
     if (!libmongreldb_path || !libmongreldb_path[0]) return NULL;
     tripi_recall_ctx_t *ctx = (tripi_recall_ctx_t *)calloc(1, sizeof(*ctx));
     if (!ctx) return NULL;
@@ -266,7 +272,7 @@ tripi_recall_ctx_t *tripi_recall_init(const char *libmongreldb_path) {
     return ctx;
 }
 
-void tripi_recall_reset_df(tripi_recall_ctx_t *ctx) {
+TRIPI_RECALL_API void tripi_recall_reset_df(tripi_recall_ctx_t *ctx) {
     if (!ctx) return;
     pthread_rwlock_wrlock(&ctx->df_lock);
     if (ctx->df_used && ctx->df_cap > 0) {
@@ -340,7 +346,7 @@ static uint32_t df_lookup_unlocked(const tripi_recall_ctx_t *ctx, uint32_t term_
     return 0u;
 }
 
-uint32_t tripi_recall_term_df(tripi_recall_ctx_t *ctx, uint32_t term_hash) {
+TRIPI_RECALL_API uint32_t tripi_recall_term_df(tripi_recall_ctx_t *ctx, uint32_t term_hash) {
     if (!ctx) return 0u;
     pthread_rwlock_rdlock(&ctx->df_lock);
     uint32_t v = df_lookup_unlocked(ctx, term_hash);
@@ -348,7 +354,7 @@ uint32_t tripi_recall_term_df(tripi_recall_ctx_t *ctx, uint32_t term_hash) {
     return v;
 }
 
-uint64_t tripi_recall_doc_count(tripi_recall_ctx_t *ctx) {
+TRIPI_RECALL_API uint64_t tripi_recall_doc_count(tripi_recall_ctx_t *ctx) {
     if (!ctx) return 0u;
     pthread_rwlock_rdlock(&ctx->df_lock);
     uint64_t d = ctx->df_docs;
@@ -356,7 +362,7 @@ uint64_t tripi_recall_doc_count(tripi_recall_ctx_t *ctx) {
     return d;
 }
 
-int32_t tripi_recall_df_batch(
+TRIPI_RECALL_API int32_t tripi_recall_df_batch(
     tripi_recall_ctx_t *ctx,
     const uint32_t *hashes,
     size_t count,
@@ -374,7 +380,7 @@ int32_t tripi_recall_df_batch(
     return 0;
 }
 
-size_t tripi_recall_export_df(
+TRIPI_RECALL_API size_t tripi_recall_export_df(
     tripi_recall_ctx_t *ctx,
     uint64_t *out_docs,
     uint32_t *out_keys,
@@ -399,7 +405,7 @@ size_t tripi_recall_export_df(
     return sz;
 }
 
-int32_t tripi_recall_import_df(
+TRIPI_RECALL_API int32_t tripi_recall_import_df(
     tripi_recall_ctx_t *ctx,
     uint64_t docs,
     const uint32_t *keys,
@@ -457,7 +463,7 @@ int32_t tripi_recall_import_df(
     return 0;
 }
 
-void tripi_recall_free(tripi_recall_ctx_t *ctx) {
+TRIPI_RECALL_API void tripi_recall_free(tripi_recall_ctx_t *ctx) {
     if (!ctx) return;
     if (ctx->df_lock_init) {
         pthread_rwlock_destroy(&ctx->df_lock);
@@ -774,7 +780,7 @@ static void *encode_worker_thread(void *arg) {
     return NULL;
 }
 
-int32_t tripi_recall_bulk_load_flat(
+TRIPI_RECALL_API int32_t tripi_recall_bulk_load_flat(
     tripi_recall_ctx_t *ctx,
     mongreldb_table_t *tbl,
     int64_t start_cid,
@@ -975,7 +981,7 @@ typedef struct {
     size_t    tok_total_elems;
 } tripi_recall_result_t;
 
-void tripi_recall_result_free(tripi_recall_result_t *r) {
+TRIPI_RECALL_API void tripi_recall_result_free(tripi_recall_result_t *r) {
     if (!r) return;
     free(r->chunk_ids);
     free(r->pos_starts);
@@ -1219,7 +1225,7 @@ static tripi_recall_result_t *run_search_once(
  *       2 = ann,    3 = hybrid (sparse + ann RRF)
  * max_pos: < 0 disables max_pos filtering.
  */
-tripi_recall_result_t *tripi_recall_query_flat_ex(
+TRIPI_RECALL_API tripi_recall_result_t *tripi_recall_query_flat_ex(
     tripi_recall_ctx_t *ctx,
     mongreldb_table_t *tbl,
     int mode,
@@ -1442,7 +1448,7 @@ tripi_recall_result_t *tripi_recall_query_flat_ex(
     return res;
 }
 
-tripi_recall_result_t *tripi_recall_query_flat(
+TRIPI_RECALL_API tripi_recall_result_t *tripi_recall_query_flat(
     tripi_recall_ctx_t *ctx,
     mongreldb_table_t *tbl,
     int mode,
@@ -1533,11 +1539,11 @@ static inline uint8_t stats_lower_byte(uint8_t b) {
     return (b >= 'A' && b <= 'Z') ? (uint8_t)(b + 32u) : b;
 }
 
-tripi_stats_t *tripi_stats_create(void) {
+TRIPI_RECALL_API tripi_stats_t *tripi_stats_create(void) {
     return (tripi_stats_t *)calloc(1, sizeof(tripi_stats_t));
 }
 
-void tripi_stats_reset(tripi_stats_t *st) {
+TRIPI_RECALL_API void tripi_stats_reset(tripi_stats_t *st) {
     if (!st) return;
     if (st->slots && st->cap > 0) {
         memset(st->slots, 0, st->cap * sizeof(tripi_term_slot_t));
@@ -1549,7 +1555,7 @@ void tripi_stats_reset(tripi_stats_t *st) {
     st->distinct_terms = 0;
 }
 
-void tripi_stats_free(tripi_stats_t *st) {
+TRIPI_RECALL_API void tripi_stats_free(tripi_stats_t *st) {
     if (!st) return;
     free(st->slots);
     free(st->arena);
@@ -1644,7 +1650,7 @@ static int stats_record_term(tripi_stats_t *st, const uint8_t *tok, size_t len) 
     return 0;
 }
 
-int32_t tripi_stats_ingest_utf8(
+TRIPI_RECALL_API int32_t tripi_stats_ingest_utf8(
     tripi_stats_t *st,
     const uint8_t *text,
     size_t len,
@@ -1670,7 +1676,7 @@ int32_t tripi_stats_ingest_utf8(
     return 0;
 }
 
-int32_t tripi_stats_import_counts(
+TRIPI_RECALL_API int32_t tripi_stats_import_counts(
     tripi_stats_t *st,
     const uint8_t *text_buf,
     size_t text_buf_len,
@@ -1713,7 +1719,7 @@ int32_t tripi_stats_import_counts(
     return 0;
 }
 
-uint64_t tripi_stats_term_count(const tripi_stats_t *st, const uint8_t *term, size_t len) {
+TRIPI_RECALL_API uint64_t tripi_stats_term_count(const tripi_stats_t *st, const uint8_t *term, size_t len) {
     if (!st || !term || len == 0 || st->cap == 0) return 0u;
     if (len > TRIPI_STATS_MAX_TERM_LEN) len = TRIPI_STATS_MAX_TERM_LEN;
     uint8_t low[TRIPI_STATS_MAX_TERM_LEN];
@@ -1732,7 +1738,7 @@ uint64_t tripi_stats_term_count(const tripi_stats_t *st, const uint8_t *term, si
     return 0u;
 }
 
-void tripi_stats_summary(const tripi_stats_t *st, uint64_t *out_total, uint64_t *out_distinct) {
+TRIPI_RECALL_API void tripi_stats_summary(const tripi_stats_t *st, uint64_t *out_total, uint64_t *out_distinct) {
     if (out_total) *out_total = st ? st->total_terms : 0u;
     if (out_distinct) *out_distinct = st ? st->distinct_terms : 0u;
 }
@@ -1754,7 +1760,7 @@ static int cmp_stats_rank_desc(const void *a, const void *b) {
     return 0;
 }
 
-void tripi_stats_result_free(tripi_term_result_t *res) {
+TRIPI_RECALL_API void tripi_stats_result_free(tripi_term_result_t *res) {
     if (!res) return;
     free(res->text_buf);
     free(res->text_offs);
@@ -1763,7 +1769,7 @@ void tripi_stats_result_free(tripi_term_result_t *res) {
     free(res);
 }
 
-tripi_term_result_t *tripi_stats_top_terms(
+TRIPI_RECALL_API tripi_term_result_t *tripi_stats_top_terms(
     const tripi_stats_t *st,
     size_t k,
     int include_numeric,

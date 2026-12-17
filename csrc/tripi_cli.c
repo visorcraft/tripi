@@ -22,6 +22,7 @@
 #include <time.h>
 
 #include "tripi_engine_c.h"
+#include "tripi_v2.h"
 #include "tripi_gguf.h"
 #include "tripi_json.h"
 #include "tripi_mm.h"
@@ -93,7 +94,7 @@ static void print_usage(const char *prog) {
         "  --vision-size <n>          Aligned vision target size (default: projector native)\n"
         "  --tstream <path>           Optional .tstream NVMe expert pack\n"
         "  --npu-cache <dir>          Optional Zhouyi V3 NPU pack dir\n"
-        "  --spv-dir <dir>            SPIR-V shader dir for Mali-G720 GPU head (default: build)\n"
+        "  --spv-dir <dir>            SPIR-V shader dir for Mali-G720 GPU head (default: auto via $ORIGIN)\n"
         "  --threads <n>              Worker threads (default: 0 = planner auto)\n"
         "  --tmax <n>                 Max sequence length (default: 4096)\n"
         "  --kv-type <f16|q8_0>       KV cache dtype (default: planner auto)\n"
@@ -234,6 +235,13 @@ static int run_tokenize(const char *model_path, const char *text, size_t text_le
 }
 
 int main(int argc, char **argv) {
+    {
+        uint32_t abi_got = 0, abi_exp = 0;
+        if (tripi_v2_check_abi(&abi_got, &abi_exp) != 0) {
+            fprintf(stderr, "tripi-cli: libtripi_v2 ABI mismatch: runtime=0x%08x expected=0x%08x\n", abi_got, abi_exp);
+            return 1;
+        }
+    }
     signal(SIGINT, handle_sigint);
     signal(SIGTERM, handle_sigint);
 
@@ -497,7 +505,7 @@ int main(int argc, char **argv) {
             return 2;
         }
         char merr[256] = {0};
-        mm = tripi_mm_open(mmproj_path, "build", cfg.spv_dir ? cfg.spv_dir : "build",
+        mm = tripi_mm_open(mmproj_path, NULL, cfg.spv_dir,
                            use_vpu, "/dev/video0", cfg.n_threads > 0 ? cfg.n_threads : 8,
                            0.24f, 1, vis_size, merr, sizeof(merr));
         if (!mm) {

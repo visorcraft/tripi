@@ -23,6 +23,7 @@
 #include "tripi_json.h"
 #include "tripi_recall_plan.h"
 #include "tripi_tokenizer.h"
+#include "tripi_v2.h"
 #include "tripi_version.h"
 
 typedef struct {
@@ -166,7 +167,7 @@ static void print_usage(const char *prog) {
         "  --embed-dim <n>           Enable HNSW dense embedding column (e.g. 128; default: 0)\n"
         "  --embed-gguf <path>       Optional local GGUF embedding model for HNSW vectors\n"
         "  --model <path>            Optional GGUF model to tokenize chunks for Repo-PLD\n"
-        "  --lib-dir <dir>           Directory containing libtripi_recall.so (default: build)\n"
+        "  --lib-dir <dir>           Directory containing libtripi_recall.so (default: auto via $ORIGIN)\n"
         "  --json                    Print JSON summary to stdout\n"
         "  -v, --verbose             Log each indexed file to stderr\n"
         "  -V, --version             Print version and exit\n",
@@ -174,8 +175,15 @@ static void print_usage(const char *prog) {
 }
 
 int main(int argc, char **argv) {
+    {
+        uint32_t abi_got = 0, abi_exp = 0;
+        if (tripi_v2_check_abi(&abi_got, &abi_exp) != 0) {
+            fprintf(stderr, "tripi-index: libtripi_v2 ABI mismatch: runtime=0x%08x expected=0x%08x\n", abi_got, abi_exp);
+            return 1;
+        }
+    }
     const char *out_dir     = NULL;
-    const char *lib_dir     = "build";
+    const char *lib_dir     = NULL;
     const char *model_path  = NULL;
     const char *embed_gguf  = NULL;
     bool        overwrite   = false;

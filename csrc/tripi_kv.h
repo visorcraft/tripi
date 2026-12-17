@@ -9,6 +9,10 @@
 extern "C" {
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 typedef enum {
     TRIPI_KV_F16  = 0,
     TRIPI_KV_Q8_0 = 1,
@@ -55,6 +59,10 @@ int    tripi_kv_cache_read_row(
 int    tripi_kv_cache_compact_rows(
     TriPiKvCache *kv, uint32_t base_pos, const int32_t *src_offsets, uint32_t n_keep
 );
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #ifdef __cplusplus
 }

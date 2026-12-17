@@ -16,6 +16,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
+#include "tripi_paths.h"
 
 #define AIPU_IOCTL_MAGIC 'A'
 struct aipu_dma_buf_request { int fd; uint64_t bytes; uint64_t exec_id; };
@@ -163,7 +164,9 @@ int main(void) {
 
                 // Run real valhall_chain_sk_red.spv writing 20*48*48 = 46,080 floats (184 KB) directly into imported NPU dma_buf!
                 size_t spv_sz = 0;
-                uint32_t *spv = load_spv("build/valhall_chain_sk_red.spv", &spv_sz);
+                char spv_path[1280];
+                const char *spv_file = tripi_resolve_spv_file(NULL, "valhall_chain_sk_red.spv", spv_path, sizeof(spv_path));
+                uint32_t *spv = spv_file ? load_spv(spv_file, &spv_sz) : NULL;
                 if (spv && cpu_map != MAP_FAILED) {
                     const uint32_t M = 48, N_run = 960, SK = 2, gstride = 2304;
                     const size_t part_bytes = (size_t)SK * M * N_run * 4;
