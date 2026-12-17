@@ -388,7 +388,52 @@ void    tripi_v2_moe_dense_attn_wo_merge_prep(int layer, int n, int wo_npu, cons
 void    tripi_v2_moe_dense_ffn_slice(int layer, int n, int ff_lo, int ff_hi);
 void    tripi_v2_moe_dense_merge(int n, const float *npu_dout_va, const float *gpu_dout_opt);
 void    tripi_v2_moe_capture_final_aux(int n);
+void    tripi_v2_moe_capture_aux_at(int aux_id, int n);
 void    tripi_v2_moe_get_all_h_norm(int n, float *out_h_norm);
+
+// LoopRes Recurrent-Depth Routing (Sabi-Noema-1.5 / arXiv:2611.31094, A_FULL virtual slots)
+typedef struct {
+    int32_t num_loops;        // R >= 2 (0 or 1 = disabled)
+    int32_t max_loops;        // >= num_loops
+    int32_t loop_start;       // inclusive physical layer index (e.g. 16)
+    int32_t loop_end;         // exclusive physical layer index (e.g. 48; (loop_end - loop_start) % 4 == 0)
+    int32_t window;           // W (0 = unbounded, else previous W completed loops)
+    int32_t include_prelude;  // 1 = include h_pre anchor (bank slot 0)
+    int32_t query_rank;       // low-rank token query dim (0 = pseudo-query only, e.g. 128)
+    int32_t exit_attn;        // 1 = apply exit LoopRes route after final superblock of pass r == R
+    int32_t num_heads;        // multi-head depth attention heads (H % num_heads == 0, e.g. 8)
+    int32_t granularity_loop; // 0 = "superblock" (4-layer blocks), 1 = "loop"
+    // Borrowed FP32 weight pointers (must outlive tripi_v2_moe_free())
+    const float *norm_key;    // [H] (pre-added 1.0 + weight)
+    const float *norm_query;  // [H] or NULL if query_rank == 0
+    const float *k_loop;      // [1 + max_loops * num_sb, H]
+    const float *w_pseudo;    // [max(1, max_loops - 1), num_sites, H]
+    const float *rel_bias;    // [num_sites, num_heads, 1 + max_loops * num_sb]
+    const float *a_q;         // [num_sites, query_rank, H] or NULL if query_rank == 0
+    const float *b_q;         // [num_sites, H, query_rank] or NULL if query_rank == 0
+} TriPiLoopResSpec;
+
+typedef struct {
+    int32_t active;
+    int32_t num_loops;
+    int32_t max_loops;
+    int32_t loop_start;
+    int32_t loop_end;
+    int32_t num_sb;
+    int32_t window;
+    int32_t include_prelude;
+    int32_t query_rank;
+    int32_t exit_attn;
+    int32_t num_heads;
+    int32_t granularity_loop;
+    int32_t nl_mem;           // physical nl + (num_loops - 1) * (loop_end - loop_start)
+    int32_t bank_cap;         // allocated chunk token capacity in LoopRes bank
+} TriPiLoopResInfo;
+
+int     tripi_v2_moe_set_loopres(const TriPiLoopResSpec *spec);
+void    tripi_v2_moe_get_loopres_info(TriPiLoopResInfo *out);
+int     tripi_v2_moe_loopres_store_bank(int slot, int n);
+int     tripi_v2_moe_loopres_route(int pass_idx, int site_idx, int n);
 
 // Native 1-Layer Qwen3.5 / Qwen3.8 / Ternary-Bonsai-2.5 MTP Drafter (100% lossless!)
 typedef struct {

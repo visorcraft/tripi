@@ -1197,6 +1197,173 @@ static void init_moe_mtp(TriPiEngine *eng, int nl) {
     }
 }
 
+static bool gguf_has_loopres_tensors(const TriPiGguf *g) {
+    if (!g) return false;
+    return tripi_gguf_find_tensor(g, "loopres.norm_key.weight")   != NULL ||
+           tripi_gguf_find_tensor(g, "loopres.norm_query.weight") != NULL ||
+           tripi_gguf_find_tensor(g, "loopres.k_loop.weight")     != NULL ||
+           tripi_gguf_find_tensor(g, "loopres.w_pseudo.weight")   != NULL ||
+           tripi_gguf_find_tensor(g, "loopres.rel_bias.weight")   != NULL ||
+           tripi_gguf_find_tensor(g, "loopres.a_q.weight")        != NULL ||
+           tripi_gguf_find_tensor(g, "loopres.b_q.weight")        != NULL;
+}
+
+static int init_moe_loopres(TriPiEngine *eng, int nl, int H) {
+    const TriPiGguf *g = eng->gguf;
+    int64_t num_loops = tripi_gguf_arch_i64(g, "loopres.num_loops", 0);
+    bool has_tensors = gguf_has_loopres_tensors(g);
+    if (num_loops < 2) {
+        if (has_tensors) {
+            fprintf(stderr,
+                    "tripi_engine: error: GGUF contains loopres.* tensors but loopres.num_loops=%lld (<2); "
+                    "refusing to silently skip LoopRes pass\n",
+                    (long long)num_loops);
+            return -1;
+        }
+        return 0;
+    }
+
+    int64_t max_loops       = tripi_gguf_arch_i64(g, "loopres.max_loops", num_loops);
+    if (max_loops < num_loops) max_loops = num_loops;
+    int64_t loop_start      = tripi_gguf_arch_i64(g, "loopres.loop_start", -1);
+    int64_t loop_end        = tripi_gguf_arch_i64(g, "loopres.loop_end", -1);
+    int64_t window          = tripi_gguf_arch_i64(g, "loopres.window", 1);
+    bool    include_prelude = tripi_gguf_arch_bool(g, "loopres.include_prelude", true);
+    int64_t query_rank      = tripi_gguf_arch_i64(g, "loopres.query_rank", 0);
+    bool    exit_attn       = tripi_gguf_arch_bool(g, "loopres.exit_attn", true);
+    int64_t num_heads       = tripi_gguf_arch_i64(g, "loopres.num_heads", 1);
+    int     gran_loop       = 0;
+
+    const TriPiGgufKv *kv_gran = tripi_gguf_arch_kv(g, "loopres.granularity");
+    if (kv_gran) {
+        if (kv_gran->vtype != TRIPI_GGUF_TYPE_STRING || !kv_gran->v.str.data) {
+            fprintf(stderr, "tripi_engine: error: loopres.granularity must be a string\n");
+            return -1;
+        }
+        if (strcmp(kv_gran->v.str.data, "loop") == 0) {
+            gran_loop = 1;
+        } else if (strcmp(kv_gran->v.str.data, "superblock") == 0) {
+            gran_loop = 0;
+        } else {
+            fprintf(stderr, "tripi_engine: error: unsupported loopres.granularity='%s'\n", kv_gran->v.str.data);
+            return -1;
+        }
+    }
+
+    if (num_loops > 16 || max_loops > 16 ||
+        loop_start < 0 || loop_start >= loop_end || loop_end > nl ||
+        ((loop_end - loop_start) % 4) != 0 ||
+        window < 0 || query_rank < 0 ||
+        num_heads < 1 || (H % (int)num_heads) != 0) {
+        fprintf(stderr,
+                "tripi_engine: error: invalid LoopRes metadata (R=%lld max=%lld L%lld..%lld nl=%d H=%d heads=%lld q_rank=%lld W=%lld)\n",
+                (long long)num_loops, (long long)max_loops, (long long)loop_start, (long long)loop_end,
+                nl, H, (long long)num_heads, (long long)query_rank, (long long)window);
+        return -1;
+    }
+
+    const int64_t num_sb         = (loop_end - loop_start) / 4;
+    const int64_t num_sites      = num_sb + (exit_attn ? 1 : 0);
+    const int64_t num_pass_slots = (max_loops > 1) ? (max_loops - 1) : 1;
+    const int64_t num_key_ids    = 1 + max_loops * num_sb;
+    const int64_t num_rel_slots  = 1 + max_loops * num_sb;
+
+    const TriPiGgufTensor *t_nk = tripi_gguf_find_tensor(g, "loopres.norm_key.weight");
+    const TriPiGgufTensor *t_kl = tripi_gguf_find_tensor(g, "loopres.k_loop.weight");
+    const TriPiGgufTensor *t_wp = tripi_gguf_find_tensor(g, "loopres.w_pseudo.weight");
+    const TriPiGgufTensor *t_rb = tripi_gguf_find_tensor(g, "loopres.rel_bias.weight");
+    if (!t_nk || !t_kl || !t_wp || !t_rb) {
+        fprintf(stderr, "tripi_engine: error: missing required LoopRes router tensors in GGUF\n");
+        return -1;
+    }
+    if (t_nk->ndims != 1 || (int64_t)t_nk->dims[0] != H ||
+        t_kl->ndims != 2 || (int64_t)t_kl->dims[0] != H || (int64_t)t_kl->dims[1] != num_key_ids ||
+        t_wp->ndims != 3 || (int64_t)t_wp->dims[0] != H || (int64_t)t_wp->dims[1] != num_sites || (int64_t)t_wp->dims[2] != num_pass_slots) {
+        fprintf(stderr, "tripi_engine: error: LoopRes core tensor shape mismatch\n");
+        return -1;
+    }
+    bool rb_ok = (t_rb->ndims == 3 &&
+                  (int64_t)t_rb->dims[0] == num_rel_slots &&
+                  (int64_t)t_rb->dims[1] == num_heads &&
+                  (int64_t)t_rb->dims[2] == num_sites) ||
+                 (num_heads == 1 && t_rb->ndims == 2 &&
+                  (int64_t)t_rb->dims[0] == num_rel_slots &&
+                  (int64_t)t_rb->dims[1] == num_sites);
+    if (!rb_ok) {
+        fprintf(stderr, "tripi_engine: error: loopres.rel_bias.weight shape mismatch\n");
+        return -1;
+    }
+
+    const TriPiGgufTensor *t_nq = NULL, *t_aq = NULL, *t_bq = NULL;
+    if (query_rank > 0) {
+        t_nq = tripi_gguf_find_tensor(g, "loopres.norm_query.weight");
+        t_aq = tripi_gguf_find_tensor(g, "loopres.a_q.weight");
+        t_bq = tripi_gguf_find_tensor(g, "loopres.b_q.weight");
+        if (!t_nq || !t_aq || !t_bq) {
+            fprintf(stderr, "tripi_engine: error: missing LoopRes query_rank=%lld tensors in GGUF\n", (long long)query_rank);
+            return -1;
+        }
+        if (t_nq->ndims != 1 || (int64_t)t_nq->dims[0] != H ||
+            t_aq->ndims != 3 || (int64_t)t_aq->dims[0] != H || (int64_t)t_aq->dims[1] != query_rank || (int64_t)t_aq->dims[2] != num_sites ||
+            t_bq->ndims != 3 || (int64_t)t_bq->dims[0] != query_rank || (int64_t)t_bq->dims[1] != H || (int64_t)t_bq->dims[2] != num_sites) {
+            fprintf(stderr, "tripi_engine: error: LoopRes query tensor shape mismatch\n");
+            return -1;
+        }
+    }
+
+    TriPiLoopResSpec lrs;
+    memset(&lrs, 0, sizeof(lrs));
+    lrs.num_loops        = (int32_t)num_loops;
+    lrs.max_loops        = (int32_t)max_loops;
+    lrs.loop_start       = (int32_t)loop_start;
+    lrs.loop_end         = (int32_t)loop_end;
+    lrs.window           = (int32_t)window;
+    lrs.include_prelude  = include_prelude ? 1 : 0;
+    lrs.query_rank       = (int32_t)query_rank;
+    lrs.exit_attn        = exit_attn ? 1 : 0;
+    lrs.num_heads        = (int32_t)num_heads;
+    lrs.granularity_loop = gran_loop;
+
+    lrs.norm_key = keep_f32_tensor(&eng->keep, g, "loopres.norm_key.weight");
+    lrs.k_loop   = keep_f32_tensor(&eng->keep, g, "loopres.k_loop.weight");
+    lrs.w_pseudo = keep_f32_tensor(&eng->keep, g, "loopres.w_pseudo.weight");
+    lrs.rel_bias = keep_f32_tensor(&eng->keep, g, "loopres.rel_bias.weight");
+    if (!lrs.norm_key || !lrs.k_loop || !lrs.w_pseudo || !lrs.rel_bias) {
+        fprintf(stderr, "tripi_engine: error: failed to allocate LoopRes FP32 router tensors\n");
+        return -1;
+    }
+    if (query_rank > 0) {
+        lrs.norm_query = keep_f32_tensor(&eng->keep, g, "loopres.norm_query.weight");
+        lrs.a_q        = keep_f32_tensor(&eng->keep, g, "loopres.a_q.weight");
+        lrs.b_q        = keep_f32_tensor(&eng->keep, g, "loopres.b_q.weight");
+        if (!lrs.norm_query || !lrs.a_q || !lrs.b_q) {
+            fprintf(stderr, "tripi_engine: error: failed to allocate LoopRes FP32 query tensors\n");
+            return -1;
+        }
+    }
+
+    if (tripi_v2_moe_set_loopres(&lrs) != 0) {
+        fprintf(stderr, "tripi_engine: error: tripi_v2_moe_set_loopres failed\n");
+        return -1;
+    }
+
+    TriPiLoopResInfo lri;
+    tripi_v2_moe_get_loopres_info(&lri);
+    eng->info.has_loopres          = true;
+    eng->info.loopres_num_loops    = lri.num_loops;
+    eng->info.loopres_loop_start   = lri.loop_start;
+    eng->info.loopres_loop_end     = lri.loop_end;
+    eng->info.loopres_effective_nl = lri.nl_mem;
+    if (eng->cfg.log_plan) {
+        fprintf(stderr,
+                "tripi_engine: LoopRes active (R=%d, max=%d, L%d..%d, effective_layers=%d, heads=%d, q_rank=%d, W=%d, pre=%d, exit=%d, gran=%s)\n",
+                lri.num_loops, lri.max_loops, lri.loop_start, lri.loop_end, lri.nl_mem,
+                lri.num_heads, lri.query_rank, lri.window, lri.include_prelude, lri.exit_attn,
+                lri.granularity_loop ? "loop" : "superblock");
+    }
+    return 0;
+}
+
 static int load_moe_family(TriPiEngine *eng) {
     const TriPiGguf *g = eng->gguf;
     const char *arch = tripi_gguf_arch(g);
@@ -1601,8 +1768,10 @@ static int load_moe_family(TriPiEngine *eng) {
 
     tripi_v2_moe_set_next_kv_config(eng->cfg.kv_type, eng->cfg.kv_window, eng->cfg.kv_sinks);
     if (tripi_v2_moe_init(sp) != 0) return -1;
+    eng->info.family = TRIPI_FAMILY_MOE;
 
     init_moe_hadamard(eng, nl);
+    if (init_moe_loopres(eng, nl, H) != 0) return -1;
     if (eng->cfg.load_mtp && (has_builtin_mtp || (eng->cfg.mtp_gguf_path && eng->cfg.mtp_gguf_path[0]))) {
         init_moe_mtp(eng, nl);
     }
@@ -2222,6 +2391,10 @@ static int engine_attach_npu_internal(TriPiEngine *eng, TriPiNpuMoe *npu, bool t
         fprintf(stderr, "tripi_engine: refusing TNPU attachment on NVMe-streaming model (%s)\n", eng->info.arch);
         return -2;
     }
+    if (eng->info.has_loopres) {
+        fprintf(stderr, "tripi_engine: refusing TNPU0001 MoE attachment on LoopRes model (%s)\n", eng->info.arch);
+        return -2;
+    }
     if ((eng->info.family != TRIPI_FAMILY_MOE && eng->info.family != TRIPI_FAMILY_QWEN4) ||
         !arch_supports_tnpu_moe(eng->info.arch)) {
         fprintf(stderr, "tripi_engine: architecture '%s' does not support TNPU0001 MoE runner\n", eng->info.arch);
@@ -2465,7 +2638,10 @@ static bool discover_dense27b_cache(const TriPiEngine *eng, char out_dir[1024]) 
                    tname && strcmp(tname, "PQ2_0") == 0);
     bool is_tq1 = (g0 && tripi_ggml_type_info(g0->ggml_type, &tname, NULL, NULL) == 0 &&
                    tname && strcmp(tname, "TQ1_0") == 0);
-    const char *sub = is_tq1 ? "loyal-6gb-npu-tern" : (is_pq2 ? "bonsai25-27b-npu-tern-v3" : "qwen3.8-27b-npu-q4t");
+    bool is_loopres = (tripi_gguf_arch_i64(eng->gguf, "loopres.num_loops", 0) >= 2);
+    const char *sub = is_tq1 ? "loyal-6gb-npu-tern"
+                    : (is_pq2 ? "bonsai25-27b-npu-tern-v3"
+                    : (is_loopres ? "sabi-noema-1.5-npu-q4t" : "qwen3.8-27b-npu-q4t"));
 
     /* Search ancestor directories of GGUF (models/<model>/<file>.gguf -> models/<sub>) and $TRIPI_MODELS_DIR */
     const char *roots[4];
@@ -2756,6 +2932,15 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
         }
     }
 
+    if (target_fam != TRIPI_FAMILY_MOE &&
+        (tripi_gguf_arch_i64(eng->gguf, "loopres.num_loops", 0) >= 2 || gguf_has_loopres_tensors(eng->gguf))) {
+        fprintf(stderr,
+                "tripi_engine: error: LoopRes model detected on arch=%s (unsupported family); refusing to silently skip Pass 2\n",
+                arch);
+        tripi_engine_destroy(eng);
+        return NULL;
+    }
+
     int rc = -1;
     if (target_fam == TRIPI_FAMILY_GEMMA4)      rc = load_gemma4(eng);
     else if (target_fam == TRIPI_FAMILY_QWEN4)  rc = load_qwen4(eng);
@@ -2770,6 +2955,7 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
     eng->plan.mem.host_anon_bytes += eng->info.kv_bytes;
 
     eng->info.can_batch = (!eng->info.has_stream &&
+                           !eng->info.has_loopres &&
                            ((eng->info.family == TRIPI_FAMILY_MOE && eng->info.NE > 0) ||
                             eng->info.family == TRIPI_FAMILY_QWEN4));
     eng->info.kv_window = eng->cfg.kv_window;
@@ -2821,10 +3007,18 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
                 if (!has_output_w && strcmp(t->name, "token_embd.weight") == 0) act_b += (double)t->nbytes;
                 continue;
             }
+            double mult = 1.0;
+            if (eng->info.has_loopres && strncmp(t->name, "blk.", 4) == 0) {
+                char *endp = NULL;
+                long lid = strtol(t->name + 4, &endp, 10);
+                if (endp && *endp == '.' && lid >= eng->info.loopres_loop_start && lid < eng->info.loopres_loop_end) {
+                    mult = (double)eng->info.loopres_num_loops;
+                }
+            }
             if (strstr(t->name, "_exps.") && eng->info.NE > 0 && eng->info.TOPK > 0) {
-                act_b += (double)t->nbytes * ((double)eng->info.TOPK / (double)eng->info.NE);
+                act_b += mult * (double)t->nbytes * ((double)eng->info.TOPK / (double)eng->info.NE);
             } else {
-                act_b += (double)t->nbytes;
+                act_b += mult * (double)t->nbytes;
             }
         }
         eng->est_active_bytes_per_tok = act_b;
@@ -2889,7 +3083,8 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
 
     bool want_npu = (eng->cfg.npu_cache_dir && eng->cfg.npu_cache_dir[0] &&
                      eng->cfg.npu_policy != TRIPI_POLICY_OFF &&
-                     !eng->info.has_stream && arch_supports_tnpu_moe(eng->info.arch) &&
+                     !eng->info.has_stream && !eng->info.has_loopres &&
+                     arch_supports_tnpu_moe(eng->info.arch) &&
                      (eng->info.family == TRIPI_FAMILY_QWEN4 || eng->info.family == TRIPI_FAMILY_MOE));
     if (want_npu) {
         TriPiNpuBundleHeader nhdr;
@@ -2991,7 +3186,7 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
         dw.cpu_threads  = eng->plan.cpu.n_threads;
         dw.cpu_bytes    = eng->est_active_bytes_per_tok;
         dw.cpu_bw_scale = 0.80;
-        dw.serial_ms    = (double)eng->info.nl * 0.08;
+        dw.serial_ms    = (double)(eng->info.has_loopres ? eng->info.loopres_effective_nl : eng->info.nl) * 0.08;
         TriPiPlacementEst de = tripi_planner_estimate_op(&eng->plan.bw, &dw);
         eng->plan.est_decode_step_ms = de.total_ms;
 
@@ -3512,8 +3707,10 @@ int tripi_engine_prefill_embeds_ex(TriPiEngine *eng, const int32_t *ids, const f
                 (void)tripi_v2_set_active_threads(tripi_v2_get_spawned_threads());
                 if (embeds_opt) tripi_v2_moe_prefill_embeds(ids, embeds_opt, n, pos0, h, 0);
                 else            tripi_v2_moe_prefill(ids, n, pos0, h, 0);
-                tripi_v2_moe_get_last_x(n, eng->x_raw_buf, h);
-                if (engine_check_backend_err(eng) == 0) tok = run_moe_head(eng, eng->x_raw_buf, h);
+                if (engine_check_backend_err(eng) == 0) {
+                    tripi_v2_moe_get_last_x(0, eng->x_raw_buf, h);
+                    tok = run_moe_head(eng, eng->x_raw_buf, h);
+                }
             } else {
                 (void)tripi_v2_set_active_threads(tripi_v2_get_spawned_threads());
                 if (embeds_opt) tok = tripi_v2_moe_prefill_embeds(ids, embeds_opt, n, pos0, h, do_head ? 1 : 0);
@@ -3667,7 +3864,7 @@ int32_t tripi_engine_step(TriPiEngine *eng, int32_t tok, int pos, float *out_h) 
 }
 
 int tripi_engine_save_live_slot(TriPiEngine *eng, int slot_id, int n_pos) {
-    if (!eng || slot_id < 0 || n_pos < 0) return -1;
+    if (!eng || eng->info.has_loopres || slot_id < 0 || n_pos < 0) return -1;
     if (eng->info.family == TRIPI_FAMILY_QWEN4) {
         return tripi_v2_q4_slot_save(slot_id, n_pos, eng->h_nextn_buf);
     }
@@ -4230,6 +4427,11 @@ int tripi_engine_generate_embeds_ex(
             free(aux_pf);
         } else {
             int eff_chunk = 512;
+            if (eng->info.has_loopres) {
+                TriPiLoopResInfo lri;
+                tripi_v2_moe_get_loopres_info(&lri);
+                if (lri.bank_cap > 0 && lri.bank_cap < eff_chunk) eff_chunk = lri.bank_cap;
+            }
             if (gp.max_pf_chunk > 0 && gp.max_pf_chunk < eff_chunk) eff_chunk = gp.max_pf_chunk;
             size_t aux_stride = (size_t)di.n_aux * (size_t)eng->info.H;
             float *aux_pf = (float *)aligned64_alloc((size_t)eff_chunk * aux_stride * sizeof(float));
@@ -4297,6 +4499,11 @@ int tripi_engine_generate_embeds_ex(
         /* Chunked prefill + exact N-1 shifted-token MoE MTP priming (arbitrary length & chunk size >= 1!) */
         int H = eng->info.H;
         int eff_chunk = 512;
+        if (eng->info.has_loopres) {
+            TriPiLoopResInfo lri;
+            tripi_v2_moe_get_loopres_info(&lri);
+            if (lri.bank_cap > 0 && lri.bank_cap < eff_chunk) eff_chunk = lri.bank_cap;
+        }
         if (eng->npu_runner) {
             TriPiNpuMoeInfo ni;
             tripi_npu_moe_info(eng->npu_runner, &ni);

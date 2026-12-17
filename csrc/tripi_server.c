@@ -564,13 +564,15 @@ static void handle_health(ServerState *srv, int fd) {
     tripi_jb_cstr(&jb, srv->info.arch);
     tripi_jb_printf(&jb,
         ",\"tmax\":%d,\"vocab\":%d,\"has_npu\":%s,\"has_gpu_head\":%s"
-        ",\"has_mtp\":%s,\"has_recall\":%s,\"multimodal_ready\":%s,\"vision_gpu_active\":%s"
+        ",\"has_mtp\":%s,\"has_loopres\":%s,\"effective_nl\":%d,\"has_recall\":%s,\"multimodal_ready\":%s,\"vision_gpu_active\":%s"
         ",\"vpu_enabled\":%s,\"can_batch\":%s,\"effective_batch_cap\":%d"
         ",\"kv_mib\":%.2f,\"rss_mib\":%.2f,\"uptime_s\":%.1f}",
         srv->info.tmax, srv->info.vocab,
         srv->info.has_npu ? "true" : "false",
         srv->info.has_gpu_head ? "true" : "false",
         srv->info.has_mtp ? "true" : "false",
+        srv->info.has_loopres ? "true" : "false",
+        srv->info.has_loopres ? srv->info.loopres_effective_nl : srv->info.nl,
         srv->recall ? "true" : "false",
         srv->mm ? "true" : "false",
         (srv->mm && srv->mm_info.gpu_active) ? "true" : "false",
@@ -1791,12 +1793,18 @@ int main(int argc, char **argv) {
                              : (gp.use_mtp ? "on" : "off"));
     fprintf(stderr,
             "[tripi-server] Pure-C server listening on http://%s:%d (model=%s arch=%s "
-            "load=%.1fms eff_B=%d npu=%d gpu_head=%d mtp_policy=%s has_mtp=%d pld=%d recall=%d rss=%.1f MiB)\n",
+            "load=%.1fms eff_B=%d npu=%d gpu_head=%d mtp_policy=%s has_mtp=%d pld=%d recall=%d",
             host, port, srv.model_name, srv.info.arch, srv.info.load_s * 1e3,
             sst.effective_batch_cap,
             srv.info.has_npu ? 1 : 0, srv.info.has_gpu_head ? 1 : 0,
             mtp_pol_s, srv.info.has_mtp ? 1 : 0, gp.use_pld ? 1 : 0,
-            srv.recall ? 1 : 0, rss);
+            srv.recall ? 1 : 0);
+    if (srv.info.has_loopres) {
+        fprintf(stderr, " loopres=R%d(L%d..%d->%dL)",
+                srv.info.loopres_num_loops, srv.info.loopres_loop_start,
+                srv.info.loopres_loop_end, srv.info.loopres_effective_nl);
+    }
+    fprintf(stderr, " rss=%.1f MiB)\n", rss);
 
     while (!g_shutdown) {
         struct pollfd pfds[2];

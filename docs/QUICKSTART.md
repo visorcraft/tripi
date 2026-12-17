@@ -49,8 +49,8 @@ Or drive `make` directly:
 ```bash
 make clean && make -j8     # Compile all libraries, SPIR-V shaders, and Pure-C binaries (0 warnings)
 make test                  # Run the full Pure-C test suite (build/tripi-test)
-make strict-test           # Run all 33 board-verified tests with zero skips allowed
-make sanitize              # Build and run all 16 ASan + UBSan checks
+make strict-test           # Run all 34 board-verified tests with zero skips allowed
+make sanitize              # Build and run all 17 ASan + UBSan checks
 make bench                 # Run the Pure-C 15-model benchmark suite (build/tripi-bench)
 ```
 
@@ -103,6 +103,14 @@ All GGUF metadata loading, single/multi-shard mmap, BPE/SPM tokenization, chat t
   --npu-cache /path/to/qwen35-35b-a3b-npu \
   --kv-type q8_0 --kv-window 2048 --kv-sinks 64 --pld --tmax 16384 \
   -p "Explain cache locality on ARMv9 CPUs." -n 128
+
+# 5. Run Sabi-Noema-1.5 (27B LoopRes R=2, 96 effective layers) with 3-Way NPU + GPU Head + Qwen3.8-27B DFlash2
+./build/tripi-cli \
+  -m /path/to/sabi-noema-1.5-Q4_K_M.gguf \
+  --npu-cache /path/to/sabi-noema-1.5-npu-q4t \
+  --drafter /path/to/Qwen3.8-27B-DFlash2-Q4_K_M.gguf \
+  --gpu-head-frac 0.25 --chat \
+  -p "Write a C11 LRU cache." -n 128
 ```
 
 ---
@@ -149,7 +157,7 @@ Pack GGUF weights for MoE, Dense-27B, or Gemma 4 in Pure C (`build/tripi-pack-np
 
 **Quantization independence & NPU packing notes:**
 - **MoE (`--mode moe-q4m` / `TNPU0001`):** `tripi-pack-npu --mode moe-q4m` dequantizes any supported GGUF quantization (`IQ2_XXS`, `IQ3_XXS`, `Q4_K_S`, `Q4_K_M`, `IQ4_NL`, etc.) into the NPU's `q4m` weight format. The `tripi_moe.tnpu` graph contains **zero model weights** and works with any GGUF quant as long as the model geometry (`nl`, `H`, `FF`, `NE`, `TOPK`) and `--split-e` match. Supported TNPU0001 architectures: `qwen3moe`, `qwen35moe`, `qwen4exp`, `minicpm5_moe` (LFM2, SmallThinker, and gpt-oss run CPU / NVMe streaming).
-- **Dense-27B (`--mode dense-q4t` / `--mode dense-tern` / `TNPU0002`):** Works on any supported quant of Qwen3.5/Qwen3.8 27B (`nl=64, H=5120, FF=17408`). Always keep the default `--tscale f16` (the Zhouyi V3 VLIW GEMM kernels require `f16` scale tables). The `tripi_dense27b.tnpu` graph also contains **zero model weights** and depends only on the packing geometry (`fmt`, `ff_npu`, `attn_npu`, `wo_npu`, `down_hadamard`).
+- **Dense-27B (`--mode dense-q4t` / `--mode dense-tern` / `TNPU0002`):** Works on any supported quant of Qwen3.5/Qwen3.8 27B (`nl=64, H=5120, FF=17408`), including LoopRes variants such as `sabicap/sabi-noema-1.5` (which runs 96 effective layers across the same 64 physical layer buffers with zero extra WBUF RAM). Always keep the default `--tscale f16` (the Zhouyi V3 VLIW GEMM kernels require `f16` scale tables). The `tripi_dense27b.tnpu` graph also contains **zero model weights** and depends only on the packing geometry (`fmt`, `ff_npu`, `attn_npu`, `wo_npu`, `down_hadamard`).
 - **Gemma 4 E2B (`--mode gemma4-{q4t,rco,q8}` / `TNPU0003`):** Works on any supported Gemma 4 E2B GGUF (`Q8_0`, `Q4_K_M`, `Q4_K_S`, etc.). `tripi-build-tnpu --mode gemma4` reads the small 1D norm/scale vectors directly from the source GGUF (no `.npz` files required). Because `tripi_gemma4_split.tnpu` embeds those model norm vectors, build it against your local GGUF (or transfer it from a compatible CIX build host); split mode also requires `build/libtripi_cix.so`.
 - **MiniCPM5-15B-A2.5B runtime split cap:** MiniCPM5 packs `112` or `128` experts into its NPU cache (`--split-e 112` or `128`), while its folded `TOPK=16 -> 8` runtime defaults to an effective NPU offload cap of `64` experts unless explicitly overridden with `--split-e <N>` on `tripi-cli` / `tripi-server`.
 - On MoE models, the NPU accelerates prefill only (M=1 decode runs on the 8x A720 cores directly from the GGUF, so larger quants read more bytes per token and leave less RAM headroom for pinned NPU weight buffers). For Qwen3.5-35B-A3B specifically, pure 8-core CPU slightly edges out NPU+CPU (`~114 tok/s` pp512 CPU vs `~105 tok/s` NPU+CPU); the largest NPU gains are on Gemma 4 E2B, Dense-27B (Qwen3.8-27B, Bonsai 2.5, Loyal 6GB), and MiniCPM5-15B-A2.5B.
@@ -179,7 +187,7 @@ gunzip -c tripi_dense27b_q4t_ff9984_attn6144_wo0_hdmd0.tnpu.gz \
 | **MiniCPM5-15B-A2.5B** (**packer default**) | `moe-q4m --split-e 128` | `27 / 2048 / 512 / 160 / 8 (16)` (`1` leading dense; ladder `80..304`) | `tripi_moe_minicpm5-15b_nl27_H2048_FF512_NE160_K8_split128.tnpu.gz` |
 | **Qwen3-30B-A3B** | `moe-q4m --split-e 64` | `48 / 2048 / 768 / 128 / 8` (ladder `64..224`) | `tripi_moe_qwen3-30b_nl48_H2048_FF768_NE128_K8_split64.tnpu.gz` |
 | **Qwen3-30B-A3B** | `moe-q4m --split-e 80` | `48 / 2048 / 768 / 128 / 8` (ladder `80..240`) | `tripi_moe_qwen3-30b_nl48_H2048_FF768_NE128_K8_split80.tnpu.gz` |
-| **Qwen3.8-27B** (`Q4_K_M`, `Q4_K_S`, etc.) | `dense-q4t --ff-npu 9984 --attn-npu 6144` | `64 / 5120 / 17408` (`wo_npu=0, hdmd=0`) | `tripi_dense27b_q4t_ff9984_attn6144_wo0_hdmd0.tnpu.gz` |
+| **Qwen3.8-27B, Sabi-Noema-1.5 LoopRes** (`Q4_K_M`, `Q4_K_S`, etc.) | `dense-q4t --ff-npu 9984 --attn-npu 6144` | `64 / 5120 / 17408` (`wo_npu=0, hdmd=0`) | `tripi_dense27b_q4t_ff9984_attn6144_wo0_hdmd0.tnpu.gz` |
 | **Qwen3.8-27B** (extended attn+wo split) | `dense-q4t --ff-npu 9984 --attn-npu 8064 --wo-npu 2304` | `64 / 5120 / 17408` (`wo_k=6144, hdmd=0`) | `tripi_dense27b_q4t_ff9984_attn8064_wo2304_hdmd0.tnpu.gz` |
 | **Ternary-Bonsai-2.5-27B, Loyal 6GB** (`PQ2_0` / `TQ1_0`) | `dense-tern --ff-npu 8192 --attn-npu 8064 --wo-npu 2304` | `64 / 5120 / 17408` (`wo_k=6144, hdmd=1024`) | `tripi_dense27b_tern_ff8192_attn8064_wo2304_hdmd1024.tnpu.gz` |
 | **Gemma 4 E2B** (`Q8_0`, `Q4_K_M`, `Q4_K_S`) | `gemma4-q4t` / `gemma4-rco` / `gemma4-q8` (`--gsq-clip`) | `35 / 1536 / 6144-12288 / PLE=256 / V=262144` | Build locally via `tripi-build-tnpu --mode gemma4 --cache <dir> --split` (embeds model norm vectors) |

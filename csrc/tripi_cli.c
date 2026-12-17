@@ -176,6 +176,20 @@ static int run_inspect(const char *model_path) {
                         tripi_tok_eos_id(tok),
                         tripi_tok_add_bos_default(tok) ? "true" : "false");
     }
+    int64_t lr_r = tripi_gguf_arch_i64(g, "loopres.num_loops", 0);
+    if (lr_r >= 2) {
+        int64_t lr_s = tripi_gguf_arch_i64(g, "loopres.loop_start", 0);
+        int64_t lr_e = tripi_gguf_arch_i64(g, "loopres.loop_end", 0);
+        int64_t nl_b = tripi_gguf_base_block_count(g, NULL);
+        int64_t eff_nl = (lr_e > lr_s) ? (nl_b + (lr_r - 1) * (lr_e - lr_s)) : nl_b;
+        tripi_jb_printf(&jb,
+                        ",\"loopres_num_loops\":%lld,\"loopres_loop_start\":%lld,"
+                        "\"loopres_loop_end\":%lld,\"loopres_effective_nl\":%lld,"
+                        "\"loopres_heads\":%lld,\"loopres_query_rank\":%lld",
+                        (long long)lr_r, (long long)lr_s, (long long)lr_e, (long long)eff_nl,
+                        (long long)tripi_gguf_arch_i64(g, "loopres.num_heads", 1),
+                        (long long)tripi_gguf_arch_i64(g, "loopres.query_rank", 0));
+    }
     tripi_jb_puts(&jb, "}\n");
     fwrite(jb.buf, 1, jb.len, stdout);
     tripi_jb_free(&jb);

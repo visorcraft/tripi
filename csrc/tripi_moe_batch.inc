@@ -55,7 +55,7 @@ void tripi_v2_moe_slot_free_all(void) {
 }
 
 static int moe_slot_ensure_internal(int slot_id, int min_cap, int need_spec) {
-    if (!M.active || slot_id < 0 || slot_id >= MOE_MAX_SLOTS) return -1;
+    if (!M.active || M.loopres_active || slot_id < 0 || slot_id >= MOE_MAX_SLOTS) return -1;
     const TriPiMoeSpec *s = &M.spec;
     const int nl = s->nl, H = s->H;
     const size_t kv_rb = v2_kv_row_bytes(s->NKV, s->HD, M.kv_type);
@@ -202,7 +202,7 @@ int tripi_v2_moe_slot_copy(int dst_slot, int src_slot) {
 }
 
 int tripi_v2_moe_slot_save(int slot_id, int n_pos) {
-    if (!M.active || slot_id < 0 || slot_id >= MOE_MAX_SLOTS || n_pos < 0 || n_pos > M.spec.tmax) return -1;
+    if (!M.active || M.loopres_active || slot_id < 0 || slot_id >= MOE_MAX_SLOTS || n_pos < 0 || n_pos > M.spec.tmax) return -1;
     if (M.kv_ring_cap > 0) return -2; /* Bounded-KV ring slots use single-stream ring layout */
     if (moe_slot_ensure_internal(slot_id, n_pos + 16, 0) != 0) return -3;
     V2MoeStateSlot *dst = &MOE_SLOTS[slot_id];
@@ -263,7 +263,7 @@ size_t tripi_v2_moe_slot_serialized_size(int slot_id) {
 
 int tripi_v2_moe_slot_serialize(int slot_id, void *buf, size_t buf_cap, size_t *out_bytes) {
     if (out_bytes) *out_bytes = 0;
-    if (!M.active || !buf || slot_id < 0 || slot_id >= MOE_MAX_SLOTS || !MOE_SLOTS[slot_id].allocated) return -1;
+    if (!M.active || M.loopres_active || !buf || slot_id < 0 || slot_id >= MOE_MAX_SLOTS || !MOE_SLOTS[slot_id].allocated) return -1;
     if (M.kv_ring_cap > 0) return -2;
     const V2MoeStateSlot *src = &MOE_SLOTS[slot_id];
     const int n_pos = src->n_pos;
@@ -301,7 +301,7 @@ int tripi_v2_moe_slot_serialize(int slot_id, void *buf, size_t buf_cap, size_t *
 
 int tripi_v2_moe_slot_deserialize(int slot_id, const void *buf, size_t len, int *out_n_pos) {
     if (out_n_pos) *out_n_pos = 0;
-    if (!M.active || !buf || len < 16u || slot_id < 0 || slot_id >= MOE_MAX_SLOTS) return -1;
+    if (!M.active || M.loopres_active || !buf || len < 16u || slot_id < 0 || slot_id >= MOE_MAX_SLOTS) return -1;
     if (M.kv_ring_cap > 0) return -2;
     const uint8_t *p = (const uint8_t *)buf;
     int32_t hdr[4];
@@ -355,7 +355,7 @@ static int moe_validate_batch_slots(int B, const int32_t *slot_ids) {
 }
 
 int tripi_v2_moe_batch_snapshot(int B, const int32_t *slot_ids) {
-    if (!M.active || moe_validate_batch_slots(B, slot_ids) != 0) return -1;
+    if (!M.active || M.loopres_active || moe_validate_batch_slots(B, slot_ids) != 0) return -1;
     const TriPiMoeSpec *s = &M.spec;
     const int nl = s->nl, H = s->H;
     const int gdn_c = (s->gdn_nv > 0) ? (2 * s->gdn_nk * s->gdn_dk + s->gdn_nv * s->gdn_dv) : 0;
@@ -423,7 +423,7 @@ static void v2_moe_slot_gdn_replay_task(int tid, int nt, void *p) {
 int tripi_v2_moe_batch_commit(
     int B, const int32_t *slot_ids, const int32_t *pos0s, const int32_t *n_accs, const int32_t *m_vers
 ) {
-    if (!M.active || moe_validate_batch_slots(B, slot_ids) != 0 || !pos0s || !n_accs || !m_vers) return -1;
+    if (!M.active || M.loopres_active || moe_validate_batch_slots(B, slot_ids) != 0 || !pos0s || !n_accs || !m_vers) return -1;
     const TriPiMoeSpec *s = &M.spec;
     const int nl = s->nl, H = s->H;
     const int NK = s->gdn_nk, NV = s->gdn_nv, DK = s->gdn_dk, DV = s->gdn_dv;
@@ -506,6 +506,10 @@ int tripi_v2_moe_batch_forward(
     int32_t *out_argmax_opt, float *out_h_final_opt
 ) {
     if (!M.active || moe_validate_batch_slots(B, slot_ids) != 0 || !pos0s || !lens || !flat_ids) return -1;
+    if (M.loopres_active) {
+        M_STREAM_LAST_ERR = -7;
+        return -7;
+    }
     if (M_STREAM_STORE != NULL) {
         M_STREAM_LAST_ERR = -7;
         return -7;

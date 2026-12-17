@@ -283,6 +283,7 @@ sanitize: check-version $(SPVS) $(BUILD_SAN)/tripi-test-san $(BUILD_SAN)/tripi-p
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter q3k_fast_slice_alignment
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter iq1m_fast_and_q2k_smmla
 	$(SAN_ENV) TRIPI_TEST_CIX_LIB=./$(BUILD_SAN)/libtripi_cix.so ./$(BUILD_SAN)/tripi-test-san --filter w2_fused_topk_parity
+	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter loopres_router_and_state
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter f29_abi_visibility_paths
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter gguf_tokenizer_utf8_chat
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter engine_safety_0a

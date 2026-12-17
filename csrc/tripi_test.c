@@ -2967,6 +2967,88 @@ static int test_dense27b_hetero_3(void) {
         tripi_engine_destroy(eng);
     }
 
+    /* 3. Sabi-Noema-1.5 LoopRes R=2 (96 effective layers): 3-Way Hetero Plain vs DFlash2 exact greedy parity */
+    {
+        char sabi_gguf[1024], sabi_npu[1024];
+        snprintf(sabi_gguf, sizeof(sabi_gguf), "%s/sabi-noema-1.5/sabi-noema-1.5-Q4_K_M.gguf", mroot);
+        snprintf(sabi_npu,  sizeof(sabi_npu),  "%s/sabi-noema-1.5-npu-q4t", mroot);
+        struct stat st_s, st_sn;
+        if (stat(sabi_gguf, &st_s) == 0 && stat(sabi_npu, &st_sn) == 0 && stat(qwen_dflash, &st_b) == 0) {
+            TriPiEngineConfig cfg;
+            tripi_engine_config_default(&cfg);
+            cfg.gguf_path       = sabi_gguf;
+            cfg.npu_cache_dir   = sabi_npu;
+            cfg.npu_policy      = TRIPI_POLICY_ON;
+            cfg.eager_npu       = 1;
+            cfg.drafter_path    = qwen_dflash;
+            cfg.tmax            = 1024;
+            cfg.pack_attn       = 0;
+            cfg.pack_experts    = 0;
+            cfg.gpu_head_policy = TRIPI_POLICY_ON;
+            cfg.gpu_head_frac   = 0.25f;
+
+            TriPiEngine *eng = tripi_engine_create(&cfg);
+            EXPECT(eng != NULL, "create Sabi-Noema-1.5 LoopRes 3-way hetero engine");
+            TriPiEngineInfo einfo;
+            tripi_engine_info(eng, &einfo);
+            EXPECT(einfo.has_loopres && einfo.loopres_num_loops == 2 &&
+                   einfo.loopres_loop_start == 16 && einfo.loopres_loop_end == 48 &&
+                   einfo.loopres_effective_nl == 96 && !einfo.can_batch,
+                   "Sabi-Noema-1.5 LoopRes metadata mismatch (has=%d R=%d L%d..%d eff=%d batch=%d)",
+                   einfo.has_loopres, einfo.loopres_num_loops, einfo.loopres_loop_start,
+                   einfo.loopres_loop_end, einfo.loopres_effective_nl, einfo.can_batch);
+            EXPECT(einfo.has_npu && einfo.has_drafter && einfo.has_gpu_head,
+                   "Sabi-Noema-1.5 3-way active (npu=%d df2=%d gpu=%d)",
+                   einfo.has_npu, einfo.has_drafter, einfo.has_gpu_head);
+
+            const char *prompt = "Write a concise Python function to compute the 20th Fibonacci number:\n```python\ndef fib(n):\n";
+            int32_t *pids = NULL;
+            int np = tripi_tok_encode(tripi_engine_tokenizer(eng), prompt, strlen(prompt), 1, true, &pids);
+            EXPECT(np > 4 && pids != NULL, "encode Sabi-Noema prompt");
+
+            TriPiGenParams gp;
+            tripi_gen_params_default(&gp);
+            gp.max_new        = 16;
+            gp.temperature    = 0.0f;
+            gp.mtp_policy     = TRIPI_POLICY_OFF;
+            gp.pld_policy     = TRIPI_POLICY_OFF;
+            gp.drafter_policy = TRIPI_POLICY_OFF;
+
+            int32_t *out_plain = NULL, *out_df2 = NULL;
+            int n_plain = 0, n_df2 = 0;
+            TriPiGenStats st_p, st_d;
+            EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp, NULL, NULL, &out_plain, &n_plain, &st_p) == 0,
+                   "Sabi-Noema-1.5 plain 3-way generate");
+            EXPECT(st_p.npu_jobs_completed > 0 && st_p.gpu_head_dispatches > 0 && st_p.npu_fallback_layers == 0,
+                   "Sabi-Noema-1.5 plain used NPU+GPU cleanly (npu=%llu gpu=%llu fb=%llu)",
+                   (unsigned long long)st_p.npu_jobs_completed,
+                   (unsigned long long)st_p.gpu_head_dispatches,
+                   (unsigned long long)st_p.npu_fallback_layers);
+
+            gp.drafter_policy = TRIPI_POLICY_ON;
+            EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp, NULL, NULL, &out_df2, &n_df2, &st_d) == 0,
+                   "Sabi-Noema-1.5 DFlash2 3-way generate");
+            EXPECT(n_plain >= 8 && n_plain == n_df2 &&
+                   st_d.npu_jobs_completed > 0 && st_d.gpu_head_dispatches > 0 && st_d.npu_fallback_layers == 0,
+                   "Sabi-Noema-1.5 DFlash2 len=%d/%d npu=%llu gpu=%llu fb=%llu",
+                   n_df2, n_plain, (unsigned long long)st_d.npu_jobs_completed,
+                   (unsigned long long)st_d.gpu_head_dispatches,
+                   (unsigned long long)st_d.npu_fallback_layers);
+            int eq = 0;
+            for (int i = 0; i < n_plain && i < n_df2; i++) if (out_plain[i] == out_df2[i]) eq++;
+            fprintf(stderr, "    [3 Sabi-Noema-1.5 LoopRes] plain: pp=%.1f tok/s, dec=%.2f tok/s (npu=%llu gpu=%llu) | DFlash2: dec=%.2f tok/s (%.2f tok/pass, npu=%llu gpu=%llu) | parity=%d/%d\n",
+                    st_p.pp_tps, st_p.decode_tps, (unsigned long long)st_p.npu_jobs_completed, (unsigned long long)st_p.gpu_head_dispatches,
+                    st_d.decode_tps, st_d.toks_per_pass, (unsigned long long)st_d.npu_jobs_completed, (unsigned long long)st_d.gpu_head_dispatches,
+                    eq, n_plain);
+            EXPECT(eq == n_plain, "Sabi-Noema-1.5 DFlash2 3-way exact greedy parity %d/%d", eq, n_plain);
+
+            free(out_plain);
+            free(out_df2);
+            free(pids);
+            tripi_engine_destroy(eng);
+        }
+    }
+
     return 0;
 }
 
@@ -6350,6 +6432,581 @@ static int test_f29_abi_visibility_paths(void) {
     return 0;
 }
 
+/* ============================================================================
+ * LoopRes Recurrent-Depth Router, Virtual A_FULL State, Aux Capture & Rollback
+ * (100% synthetic, zero external files, ASan + UBSan verified)
+ * ============================================================================ */
+static float lr_test_val(uint64_t seed) {
+    seed ^= seed >> 33;
+    seed *= 0xff51afd7ed558ccdULL;
+    seed ^= seed >> 33;
+    seed *= 0xc4ceb9fe1a85ec53ULL;
+    seed ^= seed >> 33;
+    return ((float)(int32_t)(seed & 0xFFFFu) / 32768.0f - 1.0f) * 0.25f;
+}
+
+static void lr_ref_rmsnorm(const float *x, const float *w, int H, float eps, float *y) {
+    double ss = 0.0;
+    for (int i = 0; i < H; i++) ss += (double)x[i] * (double)x[i];
+    float inv = 1.0f / sqrtf((float)(ss / (double)H) + eps);
+    for (int i = 0; i < H; i++) y[i] = x[i] * inv * w[i];
+}
+
+static void lr_ref_route(
+    const TriPiLoopResSpec *ls,
+    int H, float eps,
+    float *const *bank_v,
+    int pass_idx, int site_idx, int n,
+    float *out
+) {
+    const int S = (ls->loop_end - ls->loop_start) / 4;
+    const int num_sites = S + (ls->exit_attn ? 1 : 0);
+    const int num_pass_slots = (ls->max_loops > 1) ? (ls->max_loops - 1) : 1;
+    const int num_key_ids = 1 + ls->max_loops * S;
+    const int num_rel_slots = 1 + ls->max_loops * S;
+    int slots[64], kids[64], rids[64], K = 0;
+
+    if (ls->include_prelude) { slots[K] = 0; kids[K] = 0; rids[K] = 0; K++; }
+    int r_start = (ls->window == 0) ? 1 : ((pass_idx > ls->window) ? (pass_idx - ls->window) : 1);
+    for (int rp = r_start; rp < pass_idx; rp++) {
+        int lag = pass_idx - rp;
+        if (!ls->granularity_loop) {
+            for (int sp = 0; sp < S; sp++) {
+                int sl = 1 + (rp - 1) * S + sp;
+                slots[K] = sl;
+                kids[K]  = (sl < num_key_ids) ? sl : (num_key_ids - 1);
+                rids[K]  = (1 + lag * S + sp < num_rel_slots) ? (1 + lag * S + sp) : (num_rel_slots - 1);
+                K++;
+            }
+        } else {
+            int sp = S - 1;
+            int sl = 1 + (rp - 1) * S + sp;
+            slots[K] = sl;
+            kids[K]  = (sl < num_key_ids) ? sl : (num_key_ids - 1);
+            rids[K]  = (1 + lag * S + sp < num_rel_slots) ? (1 + lag * S + sp) : (num_rel_slots - 1);
+            K++;
+        }
+    }
+    if (site_idx > 0) {
+        if (!ls->granularity_loop) {
+            int su = (site_idx >= S) ? S : site_idx;
+            for (int sc = 0; sc < su; sc++) {
+                int sl = 1 + (pass_idx - 1) * S + sc;
+                slots[K] = sl;
+                kids[K]  = (sl < num_key_ids) ? sl : (num_key_ids - 1);
+                rids[K]  = (1 + sc < num_rel_slots) ? (1 + sc) : (num_rel_slots - 1);
+                K++;
+            }
+        } else {
+            int sc = S - 1;
+            int sl = 1 + (pass_idx - 1) * S + sc;
+            slots[K] = sl;
+            kids[K]  = (sl < num_key_ids) ? sl : (num_key_ids - 1);
+            rids[K]  = (1 + sc < num_rel_slots) ? (1 + sc) : (num_rel_slots - 1);
+            K++;
+        }
+    }
+
+    int p_idx = (pass_idx - 2 < num_pass_slots - 1) ? (pass_idx - 2) : (num_pass_slots - 1);
+    const float *w_ps = ls->w_pseudo + ((size_t)p_idx * num_sites + site_idx) * H;
+    const float *h_curr = bank_v[slots[K - 1]];
+    int nh = ls->num_heads, dh = H / nh;
+    float scale = 1.0f / sqrtf((float)dh);
+    float q_row[128], hc_n[128], qm[64], kn[128], lg[64], al[64];
+
+    for (int t = 0; t < n; t++) {
+        memcpy(q_row, w_ps, (size_t)H * sizeof(float));
+        if (ls->query_rank > 0) {
+            lr_ref_rmsnorm(h_curr + (size_t)t * H, ls->norm_query, H, eps, hc_n);
+            const float *aq = ls->a_q + (size_t)site_idx * ls->query_rank * H;
+            const float *bq = ls->b_q + (size_t)site_idx * H * ls->query_rank;
+            for (int r = 0; r < ls->query_rank; r++) {
+                float s = 0.0f;
+                for (int d = 0; d < H; d++) s += hc_n[d] * aq[(size_t)r * H + d];
+                qm[r] = s / (1.0f + expf(-s));
+            }
+            for (int d = 0; d < H; d++) {
+                float s = 0.0f;
+                for (int r = 0; r < ls->query_rank; r++) s += qm[r] * bq[(size_t)d * ls->query_rank + r];
+                q_row[d] += s;
+            }
+        }
+        for (int h = 0; h < nh; h++) {
+            float ml = -1e30f;
+            for (int j = 0; j < K; j++) {
+                lr_ref_rmsnorm(bank_v[slots[j]] + (size_t)t * H, ls->norm_key, H, eps, kn);
+                const float *kl = ls->k_loop + (size_t)kids[j] * H;
+                float dot = 0.0f;
+                for (int i = 0; i < dh; i++) {
+                    int idx = h * dh + i;
+                    dot += q_row[idx] * (kn[idx] + kl[idx]);
+                }
+                float b = ls->rel_bias[((size_t)site_idx * nh + h) * num_rel_slots + rids[j]];
+                lg[j] = dot * scale + b;
+                if (lg[j] > ml) ml = lg[j];
+            }
+            float se = 0.0f;
+            for (int j = 0; j < K; j++) { al[j] = expf(lg[j] - ml); se += al[j]; }
+            for (int j = 0; j < K; j++) al[j] /= se;
+            for (int i = 0; i < dh; i++) {
+                int idx = h * dh + i;
+                float acc = 0.0f;
+                for (int j = 0; j < K; j++) acc += al[j] * bank_v[slots[j]][(size_t)t * H + idx];
+                out[(size_t)t * H + idx] = acc;
+            }
+        }
+    }
+}
+
+static int test_loopres_router_and_state(void) {
+    EXPECT(tripi_v2_init_pool(2, NULL) == 0, "loopres init pool");
+
+    /* Build a miniature 16-layer Qwen3.5-style hybrid GDN + Full Gated Attn dense model */
+    const int NL = 16, H = 64, NH = 2, NKV = 2, HD = 32, FF = 64, VOCAB = 32, TMAX = 96;
+    const int GDN_NK = 2, GDN_NV = 4, GDN_DK = 16, GDN_DV = 16, GDN_DCONV = 4;
+    const int GDN_C = 2 * GDN_NK * GDN_DK + GDN_NV * GDN_DV; /* 128 */
+    const int GDN_Z = GDN_NV * GDN_DV;                       /* 64 */
+    const int Q_DIM = NH * HD;                               /* 64 */
+    const int KV_DIM = NKV * HD;                             /* 64 */
+
+    float *tok_embd = (float *)calloc((size_t)VOCAB * H, sizeof(float));
+    float *out_norm = (float *)calloc((size_t)H, sizeof(float));
+    float *output_w = (float *)calloc((size_t)VOCAB * H, sizeof(float));
+    TriPiMoeLayer *layers = (TriPiMoeLayer *)calloc((size_t)NL, sizeof(TriPiMoeLayer));
+    float **l_allocs = (float **)calloc((size_t)NL * 18u, sizeof(float *));
+    int n_allocs = 0;
+    EXPECT(tok_embd && out_norm && output_w && layers && l_allocs, "loopres synth base alloc");
+
+    uint64_t s = 1234567ULL;
+    for (int i = 0; i < VOCAB * H; i++) tok_embd[i] = lr_test_val(++s);
+    for (int i = 0; i < H; i++)         out_norm[i] = 1.0f + 0.05f * lr_test_val(++s);
+    for (int i = 0; i < VOCAB * H; i++) output_w[i] = lr_test_val(++s);
+
+    for (int l = 0; l < NL; l++) {
+        TriPiMoeLayer *L = &layers[l];
+        int is_gdn = ((l % 4) != 3) ? 1 : 0;
+        L->is_conv = is_gdn ? 2 : 0;
+        L->is_dense_ffn = 1;
+        L->use_rope = is_gdn ? 0 : 1;
+        L->ff_exp = FF;
+
+        float *an = (float *)calloc((size_t)H, sizeof(float));
+        float *fn = (float *)calloc((size_t)H, sizeof(float));
+        for (int i = 0; i < H; i++) { an[i] = 1.0f + 0.05f * lr_test_val(++s); fn[i] = 1.0f + 0.05f * lr_test_val(++s); }
+        L->attn_norm = l_allocs[n_allocs++] = an;
+        L->ffn_norm  = l_allocs[n_allocs++] = fn;
+
+        if (is_gdn) {
+            float *wqkv = (float *)calloc((size_t)GDN_C * H, sizeof(float));
+            float *wgt  = (float *)calloc((size_t)GDN_Z * H, sizeof(float));
+            float *wo   = (float *)calloc((size_t)H * GDN_Z, sizeof(float));
+            float *cw   = (float *)calloc((size_t)GDN_DCONV * GDN_C, sizeof(float));
+            float *aw   = (float *)calloc((size_t)GDN_NV * H, sizeof(float));
+            float *bw   = (float *)calloc((size_t)GDN_NV * H, sizeof(float));
+            float *sa   = (float *)calloc((size_t)GDN_NV, sizeof(float));
+            float *dt   = (float *)calloc((size_t)GDN_NV, sizeof(float));
+            float *sn   = (float *)calloc((size_t)GDN_DV, sizeof(float));
+            for (int i = 0; i < GDN_C * H; i++)         wqkv[i] = lr_test_val(++s) * 0.4f;
+            for (int i = 0; i < GDN_Z * H; i++)         wgt[i]  = lr_test_val(++s) * 0.4f;
+            for (int i = 0; i < H * GDN_Z; i++)         wo[i]   = lr_test_val(++s) * 0.4f;
+            for (int i = 0; i < GDN_DCONV * GDN_C; i++) cw[i]   = lr_test_val(++s) * 0.5f;
+            for (int i = 0; i < GDN_NV * H; i++)        { aw[i] = lr_test_val(++s) * 0.3f; bw[i] = lr_test_val(++s) * 0.3f; }
+            for (int i = 0; i < GDN_NV; i++)            { sa[i] = -0.35f - 0.1f * (float)i; dt[i] = -0.2f + 0.1f * (float)i; }
+            for (int i = 0; i < GDN_DV; i++)            sn[i] = 1.0f + 0.05f * lr_test_val(++s);
+            L->wq = (const uint8_t *)(l_allocs[n_allocs++] = wqkv);
+            L->wk = (const uint8_t *)(l_allocs[n_allocs++] = wgt);
+            L->wo = (const uint8_t *)(l_allocs[n_allocs++] = wo);
+            L->conv_w = l_allocs[n_allocs++] = cw;
+            L->ssm_alpha_w = (const uint8_t *)(l_allocs[n_allocs++] = aw);
+            L->ssm_beta_w  = (const uint8_t *)(l_allocs[n_allocs++] = bw);
+            L->ssm_a       = l_allocs[n_allocs++] = sa;
+            L->ssm_dt_bias = l_allocs[n_allocs++] = dt;
+            L->ssm_norm    = l_allocs[n_allocs++] = sn;
+        } else {
+            float *qn = (float *)calloc((size_t)HD, sizeof(float));
+            float *kn = (float *)calloc((size_t)HD, sizeof(float));
+            float *wq = (float *)calloc((size_t)(2 * Q_DIM) * H, sizeof(float));
+            float *wk = (float *)calloc((size_t)KV_DIM * H, sizeof(float));
+            float *wv = (float *)calloc((size_t)KV_DIM * H, sizeof(float));
+            float *wo = (float *)calloc((size_t)H * Q_DIM, sizeof(float));
+            for (int i = 0; i < HD; i++)              { qn[i] = 1.0f + 0.05f * lr_test_val(++s); kn[i] = 1.0f + 0.05f * lr_test_val(++s); }
+            for (int i = 0; i < 2 * Q_DIM * H; i++)   wq[i] = lr_test_val(++s) * 0.4f;
+            for (int i = 0; i < KV_DIM * H; i++)      { wk[i] = lr_test_val(++s) * 0.4f; wv[i] = lr_test_val(++s) * 0.4f; }
+            for (int i = 0; i < H * Q_DIM; i++)       wo[i] = lr_test_val(++s) * 0.4f;
+            L->q_norm = l_allocs[n_allocs++] = qn;
+            L->k_norm = l_allocs[n_allocs++] = kn;
+            L->wq = (const uint8_t *)(l_allocs[n_allocs++] = wq);
+            L->wk = (const uint8_t *)(l_allocs[n_allocs++] = wk);
+            L->wv = (const uint8_t *)(l_allocs[n_allocs++] = wv);
+            L->wo = (const uint8_t *)(l_allocs[n_allocs++] = wo);
+        }
+        float *wg = (float *)calloc((size_t)FF * H, sizeof(float));
+        float *wu = (float *)calloc((size_t)FF * H, sizeof(float));
+        float *wd = (float *)calloc((size_t)H * FF, sizeof(float));
+        for (int i = 0; i < FF * H; i++) { wg[i] = lr_test_val(++s) * 0.35f; wu[i] = lr_test_val(++s) * 0.35f; wd[i] = lr_test_val(++s) * 0.35f; }
+        L->wgate_exps = (const uint8_t *)(l_allocs[n_allocs++] = wg);
+        L->wup_exps   = (const uint8_t *)(l_allocs[n_allocs++] = wu);
+        L->wdown_exps = (const uint8_t *)(l_allocs[n_allocs++] = wd);
+    }
+
+    TriPiMoeSpec sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.nl = NL; sp.H = H; sp.NH = NH; sp.NKV = NKV; sp.HD = HD; sp.FF = FF;
+    sp.vocab = VOCAB; sp.tmax = TMAX;
+    sp.rope_type = 1; sp.rope_dim = 16; sp.attn_q_gated = 1;
+    sp.gdn_nk = GDN_NK; sp.gdn_nv = GDN_NV; sp.gdn_dk = GDN_DK; sp.gdn_dv = GDN_DV; sp.gdn_dconv = GDN_DCONV;
+    sp.eps = 1e-6f; sp.rope_theta = 10000.0f;
+    sp.tok_embd = (const uint8_t *)tok_embd; sp.tok_embd_type = 0;
+    sp.out_norm = out_norm;
+    sp.output_w = (const uint8_t *)output_w; sp.output_type = 0;
+    sp.layers = layers;
+
+    EXPECT(tripi_v2_moe_init(&sp) == 0, "loopres synth moe_init");
+    uint64_t kv_r1 = tripi_v2_moe_get_kv_bytes();
+
+    /* 1. Baseline R=1 logits */
+    int32_t seq[16] = { 1, 5, 3, 9, 2, 7, 4, 8, 6, 11, 13, 0, 15, 10, 12, 14 };
+    float h_r1[64], logits_r1[32];
+    tripi_v2_moe_reset_kv();
+    (void)tripi_v2_moe_prefill(seq, 6, 0, h_r1, 0);
+    tripi_v2_moe_logits(h_r1, logits_r1);
+
+    /* Allocate LoopRes weights covering max_loops=3, L4..12 (num_sb=2, num_sites=3, num_key_ids=7, heads=4, q_rank=8) */
+    const int MAX_L = 3, LSTART = 4, LEND = 12, NUM_SITES = 3, PASS_SLOTS = 2, KEY_IDS = 7, HEADS = 4, QRANK = 8;
+    float *lr_nk = (float *)calloc((size_t)H, sizeof(float));
+    float *lr_nq = (float *)calloc((size_t)H, sizeof(float));
+    float *lr_kl = (float *)calloc((size_t)KEY_IDS * H, sizeof(float));
+    float *lr_wp = (float *)calloc((size_t)PASS_SLOTS * NUM_SITES * H, sizeof(float));
+    float *lr_rb = (float *)calloc((size_t)NUM_SITES * HEADS * KEY_IDS, sizeof(float));
+    float *lr_aq = (float *)calloc((size_t)NUM_SITES * QRANK * H, sizeof(float));
+    float *lr_bq = (float *)calloc((size_t)NUM_SITES * H * QRANK, sizeof(float));
+    EXPECT(lr_nk && lr_nq && lr_kl && lr_wp && lr_rb && lr_aq && lr_bq, "loopres weight alloc");
+
+    for (int i = 0; i < H; i++)                             { lr_nk[i] = 1.0f + 0.1f * lr_test_val(++s); lr_nq[i] = 1.0f + 0.1f * lr_test_val(++s); }
+    for (int i = 0; i < KEY_IDS * H; i++)                   lr_kl[i] = lr_test_val(++s);
+    for (int i = 0; i < PASS_SLOTS * NUM_SITES * H; i++)    lr_wp[i] = lr_test_val(++s);
+    for (int i = 0; i < NUM_SITES * HEADS * KEY_IDS; i++)   lr_rb[i] = lr_test_val(++s) * 2.0f;
+    for (int i = 0; i < NUM_SITES * QRANK * H; i++)         lr_aq[i] = lr_test_val(++s);
+    for (int i = 0; i < NUM_SITES * H * QRANK; i++)         lr_bq[i] = lr_test_val(++s);
+
+    TriPiLoopResSpec lrs;
+    memset(&lrs, 0, sizeof(lrs));
+    lrs.num_loops = 2; lrs.max_loops = MAX_L; lrs.loop_start = LSTART; lrs.loop_end = LEND;
+    lrs.window = 2; lrs.include_prelude = 1; lrs.query_rank = QRANK; lrs.exit_attn = 1;
+    lrs.num_heads = HEADS; lrs.granularity_loop = 0;
+    lrs.norm_key = lr_nk; lrs.norm_query = lr_nq; lrs.k_loop = lr_kl;
+    lrs.w_pseudo = lr_wp; lrs.rel_bias = lr_rb; lrs.a_q = lr_aq; lrs.b_q = lr_bq;
+
+    /* 2. Fail-closed validation checks */
+    {
+        TriPiLoopResSpec bad = lrs;
+        bad.loop_end = 11; /* (11 - 4) % 4 != 0 */
+        EXPECT(tripi_v2_moe_set_loopres(&bad) < 0, "loopres reject non-multiple-of-4 core");
+        bad = lrs; bad.num_heads = 3; /* 64 % 3 != 0 */
+        EXPECT(tripi_v2_moe_set_loopres(&bad) < 0, "loopres reject non-divisible heads");
+        bad = lrs; bad.norm_key = NULL;
+        EXPECT(tripi_v2_moe_set_loopres(&bad) < 0, "loopres reject NULL norm_key");
+        bad = lrs; bad.a_q = NULL;
+        EXPECT(tripi_v2_moe_set_loopres(&bad) < 0, "loopres reject NULL a_q when query_rank>0");
+        bad = lrs; bad.loop_end = NL + 4;
+        EXPECT(tripi_v2_moe_set_loopres(&bad) < 0, "loopres reject loop_end > nl");
+    }
+
+    /* 3. Enable R=2 superblock LoopRes and verify metadata + 1.5x KV/state size */
+    EXPECT(tripi_v2_moe_set_loopres(&lrs) == 0, "loopres enable R=2 superblock");
+    TriPiLoopResInfo lri;
+    tripi_v2_moe_get_loopres_info(&lri);
+    EXPECT(lri.active == 1 && lri.num_loops == 2 && lri.nl_mem == 24 && lri.num_sb == 2,
+           "loopres info mismatch (active=%d R=%d nl_mem=%d sb=%d)", lri.active, lri.num_loops, lri.nl_mem, lri.num_sb);
+    uint64_t kv_r2 = tripi_v2_moe_get_kv_bytes();
+    EXPECT(kv_r2 > kv_r1 && kv_r2 * 2ULL == kv_r1 * 3ULL,
+           "loopres kv_bytes must scale 1.5x for 16->24 layers (r1=%llu r2=%llu)",
+           (unsigned long long)kv_r1, (unsigned long long)kv_r2);
+
+    /* 4. Exact standalone FP32 router parity vs scalar reference (Config A: superblock, query_rank=8, heads=4, pre=1, exit=1) */
+    {
+        const int NT = 5;
+        float *bank_v[5];
+        for (int sl = 0; sl < 5; sl++) {
+            bank_v[sl] = (float *)calloc((size_t)NT * H, sizeof(float));
+            for (int i = 0; i < NT * H; i++) bank_v[sl][i] = lr_test_val(++s) * 2.0f;
+            tripi_v2_moe_embed_override(bank_v[sl], NT);
+            EXPECT(tripi_v2_moe_loopres_store_bank(sl, NT) == 0, "store bank slot %d", sl);
+        }
+        int32_t aux0[1] = { 0 };
+        tripi_v2_moe_set_aux_layers(aux0, 1);
+        float *got_all = (float *)calloc((size_t)NT * H, sizeof(float));
+        float *ref_all = (float *)calloc((size_t)NT * H, sizeof(float));
+        for (int site = 0; site < NUM_SITES; site++) {
+            EXPECT(tripi_v2_moe_loopres_route(2, site, NT) == 0, "route Config A site=%d", site);
+            tripi_v2_moe_capture_aux_at(0, NT);
+            tripi_v2_moe_get_aux(got_all, NT);
+            lr_ref_route(&lrs, H, sp.eps, bank_v, 2, site, NT, ref_all);
+            float max_err = 0.0f;
+            for (int i = 0; i < NT * H; i++) {
+                float e = fabsf(got_all[i] - ref_all[i]);
+                if (e > max_err) max_err = e;
+            }
+            EXPECT(max_err < 1e-5f, "loopres Config A site=%d max_err=%.2e", site, max_err);
+        }
+        /* M3 fail-closed checks: re-storing slot 0 invalidates slots 1..4; missing slot must fail route */
+        tripi_v2_moe_embed_override(bank_v[0], NT);
+        EXPECT(tripi_v2_moe_loopres_store_bank(0, NT) == 0, "M3 re-store slot 0");
+        EXPECT(tripi_v2_moe_loopres_route(2, 0, NT) < 0, "M3 stale/missing bank slots must fail closed");
+        free(got_all); free(ref_all);
+        for (int sl = 0; sl < 5; sl++) free(bank_v[sl]);
+        tripi_v2_moe_set_aux_layers(NULL, 0);
+    }
+
+    /* 5. Exact standalone FP32 router parity (Config B: R=3, granularity=loop, query_rank=0, pre=0, exit=1, window=0, heads=2) */
+    {
+        TriPiLoopResSpec lrs_b = lrs;
+        lrs_b.num_loops = 3; lrs_b.max_loops = 3; lrs_b.window = 0;
+        lrs_b.include_prelude = 0; lrs_b.query_rank = 0; lrs_b.exit_attn = 1;
+        lrs_b.num_heads = 2; lrs_b.granularity_loop = 1;
+        lrs_b.norm_query = NULL; lrs_b.a_q = NULL; lrs_b.b_q = NULL;
+        EXPECT(tripi_v2_moe_set_loopres(&lrs_b) == 0, "loopres enable Config B R=3");
+        tripi_v2_moe_get_loopres_info(&lri);
+        EXPECT(lri.active == 1 && lri.nl_mem == 32, "Config B nl_mem=32 (got %d)", lri.nl_mem);
+        const int NT = 3;
+        float *bank_v[7];
+        for (int sl = 0; sl < 7; sl++) {
+            bank_v[sl] = (float *)calloc((size_t)NT * H, sizeof(float));
+            for (int i = 0; i < NT * H; i++) bank_v[sl][i] = lr_test_val(++s) * 2.0f;
+            tripi_v2_moe_embed_override(bank_v[sl], NT);
+            EXPECT(tripi_v2_moe_loopres_store_bank(sl, NT) == 0, "Config B store bank %d", sl);
+        }
+        int32_t aux0[1] = { 0 };
+        tripi_v2_moe_set_aux_layers(aux0, 1);
+        float *got_all = (float *)calloc((size_t)NT * H, sizeof(float));
+        float *ref_all = (float *)calloc((size_t)NT * H, sizeof(float));
+        for (int pass = 2; pass <= 3; pass++) {
+            /* Test entry site=0 (window=0 unbounded) AND exit site=2 (granularity_loop=1 + exit_attn=1) */
+            const int sites_b[2] = { 0, 2 };
+            for (int si = 0; si < 2; si++) {
+                int site = sites_b[si];
+                EXPECT(tripi_v2_moe_loopres_route(pass, site, NT) == 0, "route Config B pass=%d site=%d", pass, site);
+                tripi_v2_moe_capture_aux_at(0, NT);
+                tripi_v2_moe_get_aux(got_all, NT);
+                lr_ref_route(&lrs_b, H, sp.eps, bank_v, pass, site, NT, ref_all);
+                float max_err = 0.0f;
+                for (int i = 0; i < NT * H; i++) {
+                    float e = fabsf(got_all[i] - ref_all[i]);
+                    if (e > max_err) max_err = e;
+                }
+                EXPECT(max_err < 1e-5f, "loopres Config B pass=%d site=%d max_err=%.2e", pass, site, max_err);
+            }
+        }
+        free(got_all); free(ref_all);
+        for (int sl = 0; sl < 7; sl++) free(bank_v[sl]);
+        tripi_v2_moe_set_aux_layers(NULL, 0);
+    }
+
+    /* Restore Config A (R=2 superblock) for full forward, aux, rollback, and Q8_0 KV checks */
+    EXPECT(tripi_v2_moe_set_loopres(&lrs) == 0, "loopres restore Config A");
+
+    /* 6. Batch prefill vs step-by-step M=1 parity + Pass-2 active check + aux capture parity */
+    int32_t aux_ids[5] = { 0, 4, 8, 12, 16 };
+    tripi_v2_moe_set_aux_layers(aux_ids, 5);
+    float *aux_batch = (float *)calloc(6u * 5u * H, sizeof(float));
+    float *aux_step  = (float *)calloc(1u * 5u * H, sizeof(float));
+    float h_batch[64], h_batch_next[64], logits_batch[32], logits_batch_next[32];
+    float h_step[64],  h_step_next[64],  logits_step[32],  logits_step_next[32];
+
+    tripi_v2_moe_reset_kv();
+    (void)tripi_v2_moe_prefill(seq, 6, 0, h_batch, 0);
+    tripi_v2_moe_get_aux(aux_batch, 6);
+    tripi_v2_moe_logits(h_batch, logits_batch);
+    (void)tripi_v2_moe_step(seq[6], 6, h_batch_next, 0, -1, NULL);
+    tripi_v2_moe_logits(h_batch_next, logits_batch_next);
+
+    /* Confirm Pass 2 actually changed logits vs R=1 */
+    float diff_r1_r2 = 0.0f;
+    for (int i = 0; i < VOCAB; i++) {
+        float d = fabsf(logits_batch[i] - logits_r1[i]);
+        if (d > diff_r1_r2) diff_r1_r2 = d;
+    }
+    EXPECT(diff_r1_r2 > 1e-2f, "LoopRes R=2 must materially differ from R=1 (diff=%.4e)", diff_r1_r2);
+
+    /* Step-by-step M=1 over the exact same 7 tokens */
+    tripi_v2_moe_reset_kv();
+    for (int t = 0; t < 6; t++) {
+        (void)tripi_v2_moe_step(seq[t], t, h_step, 0, -1, NULL);
+        if (t == 5) tripi_v2_moe_get_aux(aux_step, 1);
+    }
+    tripi_v2_moe_logits(h_step, logits_step);
+    (void)tripi_v2_moe_step(seq[6], 6, h_step_next, 0, -1, NULL);
+    tripi_v2_moe_logits(h_step_next, logits_step_next);
+
+    float max_pf_err = 0.0f, max_next_err = 0.0f, max_aux_err = 0.0f, max_emb_err = 0.0f;
+    for (int i = 0; i < VOCAB; i++) {
+        float e0 = fabsf(logits_batch[i] - logits_step[i]);
+        float e1 = fabsf(logits_batch_next[i] - logits_step_next[i]);
+        if (e0 > max_pf_err)   max_pf_err = e0;
+        if (e1 > max_next_err) max_next_err = e1;
+    }
+    for (int i = 0; i < 5 * H; i++) {
+        float ea = fabsf(aux_batch[5 * 5 * H + i] - aux_step[i]);
+        if (ea > max_aux_err) max_aux_err = ea;
+    }
+    for (int i = 0; i < H; i++) {
+        float ee = fabsf(aux_batch[5 * 5 * H + i] - tok_embd[(size_t)seq[5] * H + i]);
+        if (ee > max_emb_err) max_emb_err = ee;
+    }
+    EXPECT(max_pf_err < 1e-4f && max_next_err < 1e-4f,
+           "loopres batch-vs-step logits mismatch (pf=%.2e next=%.2e)", max_pf_err, max_next_err);
+    EXPECT(max_aux_err < 1e-4f && max_emb_err < 1e-6f,
+           "loopres aux capture mismatch (aux=%.2e emb=%.2e)", max_aux_err, max_emb_err);
+
+    /* 7. Speculative snapshot -> verify_batch(M=5) -> commit_spec_state (partial accept n_acc=2 AND full accept n_acc=5) */
+    {
+        int32_t ver_part[5] = { seq[6], seq[7], 29, 30, 31 }; /* positions 6,7 accepted; 8,9,10 rejected! */
+        int32_t ver_full[5] = { seq[6], seq[7], seq[8], seq[9], seq[10] };
+        int32_t gids[5];
+        float h_clean_p[64], h_spec_p[64], l_clean_p[32], l_spec_p[32];
+        float h_clean_f[64], h_spec_f[64], l_clean_f[32], l_spec_f[32];
+
+        /* Clean reference after seq[0..8] (for partial accept n_acc=2 -> next tok seq[8] at pos=8) */
+        tripi_v2_moe_reset_kv();
+        for (int t = 0; t <= 8; t++) (void)tripi_v2_moe_step(seq[t], t, h_clean_p, 0, -1, NULL);
+        tripi_v2_moe_logits(h_clean_p, l_clean_p);
+        /* Continue to seq[11] at pos=11 (for full accept n_acc=5 -> next tok seq[11] at pos=11) */
+        for (int t = 9; t <= 11; t++) (void)tripi_v2_moe_step(seq[t], t, h_clean_f, 0, -1, NULL);
+        tripi_v2_moe_logits(h_clean_f, l_clean_f);
+
+        /* Partial accept (n_acc=2 of M=5): exercises Pass-1 + Pass-2 GDN/KV rollback & replay! */
+        tripi_v2_moe_reset_kv();
+        (void)tripi_v2_moe_prefill(seq, 6, 0, NULL, 0);
+        tripi_v2_moe_snapshot_state();
+        tripi_v2_moe_verify_batch(ver_part, 5, 6, gids, NULL);
+        tripi_v2_moe_commit_spec_state(ver_part, 6, 2, 5);
+        (void)tripi_v2_moe_step(seq[8], 8, h_spec_p, 0, -1, NULL);
+        tripi_v2_moe_logits(h_spec_p, l_spec_p);
+
+        float max_p_err = 0.0f;
+        for (int i = 0; i < VOCAB; i++) {
+            float e = fabsf(l_spec_p[i] - l_clean_p[i]);
+            if (e > max_p_err) max_p_err = e;
+        }
+        EXPECT(max_p_err < 1e-4f, "loopres partial-accept rollback/replay mismatch (err=%.2e)", max_p_err);
+
+        /* Full accept (n_acc=5 of M=5): exercises Pass-1 + Pass-2 O(1) GDN buffer swap! */
+        tripi_v2_moe_reset_kv();
+        (void)tripi_v2_moe_prefill(seq, 6, 0, NULL, 0);
+        tripi_v2_moe_snapshot_state();
+        tripi_v2_moe_verify_batch(ver_full, 5, 6, gids, NULL);
+        tripi_v2_moe_commit_spec_state(ver_full, 6, 5, 5);
+        (void)tripi_v2_moe_step(seq[11], 11, h_spec_f, 0, -1, NULL);
+        tripi_v2_moe_logits(h_spec_f, l_spec_f);
+
+        float max_f_err = 0.0f;
+        for (int i = 0; i < VOCAB; i++) {
+            float e = fabsf(l_spec_f[i] - l_clean_f[i]);
+            if (e > max_f_err) max_f_err = e;
+        }
+        EXPECT(max_f_err < 1e-4f, "loopres full-accept swap mismatch (err=%.2e)", max_f_err);
+
+        /* Tree path commit (tripi_v2_moe_commit_spec_path) across Pass-1 + Pass-2 KV & GDN */
+        int32_t tree_toks[4] = { seq[6], 29, seq[7], 31 };
+        int32_t tree_pos[4]  = { 0, 1, 1, 2 }; /* relative offsets from pos0=6 */
+        int32_t tree_par[4]  = { -1, 0, 0, 2 };
+        uint8_t tree_mask[16] = {
+            1, 0, 0, 0,
+            1, 1, 0, 0,
+            1, 0, 1, 0,
+            1, 0, 1, 1
+        };
+        int32_t acc_path[2] = { 0, 2 }; /* seq[6] -> seq[7] */
+        float h_tree[64], l_tree[32];
+        tripi_v2_moe_reset_kv();
+        (void)tripi_v2_moe_prefill(seq, 6, 0, NULL, 0);
+        tripi_v2_moe_snapshot_state();
+        EXPECT(tripi_v2_moe_set_solospec_mask(2, 4, tree_mask, tree_pos, tree_par) == 0, "loopres set tree mask");
+        tripi_v2_moe_verify_batch(tree_toks, 4, 6, gids, NULL);
+        tripi_v2_moe_set_solospec_mask(0, 0, NULL, NULL, NULL);
+        tripi_v2_moe_commit_spec_path(acc_path, 6, 2);
+        (void)tripi_v2_moe_step(seq[8], 8, h_tree, 0, -1, NULL);
+        tripi_v2_moe_logits(h_tree, l_tree);
+        float max_t_err = 0.0f;
+        for (int i = 0; i < VOCAB; i++) {
+            float e = fabsf(l_tree[i] - l_clean_p[i]);
+            if (e > max_t_err) max_t_err = e;
+        }
+        EXPECT(max_t_err < 1e-4f, "loopres commit_spec_path mismatch (err=%.2e)", max_t_err);
+    }
+
+    /* 7b. B1 regression (n > bank_cap=64 prefill + get_last_x) & M1 fail-closed batch/slot checks */
+    {
+        int32_t seq70[70];
+        for (int i = 0; i < 70; i++) seq70[i] = (i * 7 + 3) % VOCAB;
+        float h_pf70[64], h_lx70[64], h_lx0[64], x_raw0[64];
+        tripi_v2_moe_reset_kv();
+        (void)tripi_v2_moe_prefill(seq70, 70, 0, h_pf70, 0);
+        tripi_v2_moe_get_last_x(70, NULL, h_lx70);
+        tripi_v2_moe_get_last_x(0, x_raw0, h_lx0);
+        float e70 = 0.0f, e0 = 0.0f;
+        for (int i = 0; i < H; i++) {
+            float d1 = fabsf(h_lx70[i] - h_pf70[i]);
+            float d2 = fabsf(h_lx0[i]  - h_pf70[i]);
+            if (d1 > e70) e70 = d1;
+            if (d2 > e0)  e0  = d2;
+        }
+        EXPECT(e70 < 1e-6f && e0 < 1e-6f, "B1 n=70 get_last_x mismatch (e70=%.2e e0=%.2e)", e70, e0);
+
+        /* M1 fail-closed checks on slot/batch APIs under LoopRes */
+        int32_t sids[1] = { 0 }, pos0s[1] = { 0 }, lens[1] = { 1 }, fids[1] = { 1 };
+        EXPECT(tripi_v2_moe_slot_save(0, 6) < 0, "M1 slot_save must reject LoopRes");
+        EXPECT(tripi_v2_moe_batch_forward(1, sids, pos0s, lens, fids, 0, NULL, NULL) < 0,
+               "M1 batch_forward must reject LoopRes");
+        tripi_v2_moe_clear_error();
+
+        /* Verify aux[loop_end=12] directly captures post-exit-router state (differs when exit_attn=0) */
+        TriPiLoopResSpec lrs_noexit = lrs;
+        lrs_noexit.exit_attn = 0;
+        EXPECT(tripi_v2_moe_set_loopres(&lrs_noexit) == 0, "loopres disable exit_attn for aux check");
+        float *aux_noexit = (float *)calloc(6u * 5u * H, sizeof(float));
+        tripi_v2_moe_reset_kv();
+        (void)tripi_v2_moe_prefill(seq, 6, 0, NULL, 0);
+        tripi_v2_moe_get_aux(aux_noexit, 6);
+        float aux12_diff = 0.0f;
+        for (int i = 0; i < H; i++) {
+            float d = fabsf(aux_batch[(5 * 5 + 3) * H + i] - aux_noexit[(5 * 5 + 3) * H + i]);
+            if (d > aux12_diff) aux12_diff = d;
+        }
+        free(aux_noexit);
+        EXPECT(aux12_diff > 1e-2f, "aux[loop_end=12] must reflect exit_attn output (diff=%.2e)", aux12_diff);
+        EXPECT(tripi_v2_moe_set_loopres(&lrs) == 0, "loopres restore Config A after exit_attn check");
+    }
+
+    /* 8. Q8_0 KV reallocation preserves all nl_mem virtual KV slots cleanly */
+    {
+        EXPECT(tripi_v2_moe_configure_kv(1, 0, 0) == 0, "loopres configure Q8_0 KV");
+        float h_q8[64], l_q8[32];
+        tripi_v2_moe_reset_kv();
+        (void)tripi_v2_moe_prefill(seq, 6, 0, h_q8, 0);
+        tripi_v2_moe_logits(h_q8, l_q8);
+        float max_q8_err = 0.0f;
+        for (int i = 0; i < VOCAB; i++) {
+            float e = fabsf(l_q8[i] - logits_batch[i]);
+            if (e > max_q8_err) max_q8_err = e;
+        }
+        EXPECT(max_q8_err < 5e-2f, "loopres Q8_0 KV logits error too large (err=%.2e)", max_q8_err);
+    }
+
+    /* 9. Disable LoopRes cleanly shrinks virtual states back to nl */
+    EXPECT(tripi_v2_moe_set_loopres(NULL) == 0, "loopres disable cleanly");
+    tripi_v2_moe_get_loopres_info(&lri);
+    EXPECT(lri.active == 0 && lri.nl_mem == NL, "loopres post-disable nl_mem=%d", lri.nl_mem);
+
+    free(aux_batch); free(aux_step);
+    tripi_v2_moe_free();
+    tripi_v2_shutdown();
+    free(lr_nk); free(lr_nq); free(lr_kl); free(lr_wp); free(lr_rb); free(lr_aq); free(lr_bq);
+    for (int i = 0; i < n_allocs; i++) free(l_allocs[i]);
+    free(l_allocs); free(layers); free(output_w); free(out_norm); free(tok_embd);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     {
         uint32_t abi_got = 0, abi_exp = 0;
@@ -6375,6 +7032,7 @@ int main(int argc, char **argv) {
         { "iq1m_fast_and_q2k_smmla",      test_iq1m_fast_and_q2k_smmla },
         { "f22_gqa_m1_flashdecoding",     test_f22_gqa_m1_flashdecoding },
         { "w2_fused_topk_parity",         test_w2_fused_topk_parity },
+        { "loopres_router_and_state",     test_loopres_router_and_state },
         { "f29_abi_visibility_paths",     test_f29_abi_visibility_paths },
         { "gguf_tokenizer_utf8_chat",     test_gguf_and_tokenizer },
         { "recall_mongreldb_a520",        test_recall_mongreldb },

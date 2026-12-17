@@ -213,6 +213,116 @@ static void zero_pad_hin(float *va_hin, int n, int m_geom, int stride) {
     memset(va_hin + (size_t)n * (size_t)stride, 0, pad_bytes);
 }
 
+static int dense27b_run_layer(
+    TriPiDense27BRunner *r,
+    int gi,
+    int m_geom,
+    int l_w,
+    int l_m,
+    int next_l_w,
+    int n,
+    int pos0,
+    bool use_dual_attn,
+    bool use_dual_wo
+) {
+    const TriPiNpuDenseInfo *in = &r->info;
+    float *va_hin         = (float *)in->va_hin;
+    const float *va_dout  = (const float *)in->va_dout[gi];
+    const float *va_aout  = (const float *)in->va_aout[gi];
+    const float *va_woout = (const float *)in->va_woout[gi];
+    const int H           = in->H;
+    const int FF          = in->FF;
+    const int ff_npu      = in->ff_npu;
+    const int an_m        = (in->attn_npu > 0 && va_aout) ? in->attn_npu_m[gi] : 0;
+
+    double ta0 = mono_sec();
+    if (use_dual_attn) {
+        tripi_v2_moe_dense_attn_start(l_m, n, pos0, va_hin);
+        zero_pad_hin(va_hin, n, m_geom, H);
+        if (tripi_npu_dense_submit_async(r->npu, TRIPI_NPU_DENSE_PHASE_ATTN, l_w, m_geom) != 0) {
+            r->last_error = -12;
+            return -12;
+        }
+        tripi_v2_moe_dense_attn_cpu(l_m, n, pos0, an_m);
+        double tw0 = mono_sec();
+        double dt_na = tripi_npu_dense_wait(r->npu);
+        double tw1 = mono_sec();
+        if (dt_na < 0.0) {
+            r->last_error = -13;
+            return -13;
+        }
+        r->stats.npu_exec_s += dt_na;
+        r->stats.exposed_npu_wait_s += (tw1 - tw0);
+
+        if (use_dual_wo) {
+            double two0 = mono_sec();
+            tripi_v2_moe_dense_attn_finish_pre_wo(l_m, n, pos0, an_m, va_aout, va_hin);
+            zero_pad_hin(va_hin, n, m_geom, in->wo_k);
+            if (tripi_npu_dense_submit_async(r->npu, TRIPI_NPU_DENSE_PHASE_WO, l_w, m_geom) != 0) {
+                r->last_error = -12;
+                return -12;
+            }
+            tripi_v2_moe_dense_attn_wo_cpu(l_m, n, in->wo_npu);
+            double tww0 = mono_sec();
+            double dt_wo = tripi_npu_dense_wait(r->npu);
+            double tww1 = mono_sec();
+            if (dt_wo < 0.0) {
+                r->last_error = -13;
+                return -13;
+            }
+            r->stats.npu_exec_s += dt_wo;
+            r->stats.exposed_npu_wait_s += (tww1 - tww0);
+            r->stats.wo_s += (tww1 - two0);
+            tripi_v2_moe_dense_attn_wo_merge_prep(l_m, n, in->wo_npu, va_woout, va_hin);
+        } else {
+            tripi_v2_moe_dense_attn_finish_prep(l_m, n, pos0, an_m, va_aout, va_hin);
+        }
+        zero_pad_hin(va_hin, n, m_geom, H);
+    } else {
+        tripi_v2_moe_dense_attn_prep(l_m, n, pos0, va_hin, NULL);
+        zero_pad_hin(va_hin, n, m_geom, H);
+    }
+    double ta1 = mono_sec();
+    r->stats.attn_s += (ta1 - ta0);
+
+    /* Phase 3: FFN (NPU [0..ff_npu) || 7x A720 [ff_npu..FF)) */
+    double tb0 = mono_sec();
+    if (tripi_npu_dense_submit_async(r->npu, TRIPI_NPU_DENSE_PHASE_FFN, l_w, m_geom) != 0) {
+        r->last_error = -12;
+        return -12;
+    }
+    double tc0 = mono_sec();
+    tripi_v2_moe_dense_ffn_slice(l_m, n, ff_npu, FF);
+    double tc1 = mono_sec();
+    r->stats.cpu_ffn_s += (tc1 - tc0);
+
+    double dt_nf = tripi_npu_dense_wait(r->npu);
+    double tb1 = mono_sec();
+    if (dt_nf < 0.0) {
+        r->last_error = -13;
+        return -13;
+    }
+    r->stats.npu_exec_s += dt_nf;
+    r->stats.exposed_npu_wait_s += (tb1 - tc1);
+    r->stats.ffn_wall_s += (tb1 - tb0);
+
+    if (next_l_w >= 0) {
+        if (tripi_npu_dense_prefetch_async(r->npu, next_l_w) != 0) {
+            r->last_error = -11;
+            return -11;
+        }
+    }
+    tripi_v2_moe_dense_merge(n, va_dout, NULL);
+    r->stats.merge_s += (mono_sec() - tb1);
+    r->stats.layers_run++;
+
+    if (tripi_v2_moe_get_last_error() != 0) {
+        r->last_error = tripi_v2_moe_get_last_error();
+        return r->last_error;
+    }
+    return 0;
+}
+
 int tripi_dense27b_forward_chunk(
     TriPiDense27BRunner *r,
     const int32_t *ids_opt,
@@ -239,9 +349,6 @@ int tripi_dense27b_forward_chunk(
     if (!va_hin || !va_dout) return -1;
 
     const int nl     = in->nl;
-    const int H      = in->H;
-    const int FF     = in->FF;
-    const int ff_npu = in->ff_npu;
     const int an_m   = (in->attn_npu > 0 && va_aout) ? in->attn_npu_m[gi] : 0;
     const bool use_dual_attn = (an_m > 0);
     const bool use_dual_wo   = (use_dual_attn && in->wo_npu > 0 && in->wo_enabled[gi] && va_woout != NULL);
@@ -254,95 +361,98 @@ int tripi_dense27b_forward_chunk(
         return -11;
     }
 
-    for (int l = 0; l < nl; l++) {
-        double ta0 = mono_sec();
-        if (use_dual_attn) {
-            tripi_v2_moe_dense_attn_start(l, n, pos0, va_hin);
-            zero_pad_hin(va_hin, n, m_geom, H);
-            if (tripi_npu_dense_submit_async(r->npu, TRIPI_NPU_DENSE_PHASE_ATTN, l, m_geom) != 0) {
-                r->last_error = -12;
-                return -12;
-            }
-            tripi_v2_moe_dense_attn_cpu(l, n, pos0, an_m);
-            double tw0 = mono_sec();
-            double dt_na = tripi_npu_dense_wait(r->npu);
-            double tw1 = mono_sec();
-            if (dt_na < 0.0) {
-                r->last_error = -13;
-                return -13;
-            }
-            r->stats.npu_exec_s += dt_na;
-            r->stats.exposed_npu_wait_s += (tw1 - tw0);
+    TriPiLoopResInfo lr;
+    tripi_v2_moe_get_loopres_info(&lr);
 
-            if (use_dual_wo) {
-                double two0 = mono_sec();
-                tripi_v2_moe_dense_attn_finish_pre_wo(l, n, pos0, an_m, va_aout, va_hin);
-                zero_pad_hin(va_hin, n, m_geom, in->wo_k);
-                if (tripi_npu_dense_submit_async(r->npu, TRIPI_NPU_DENSE_PHASE_WO, l, m_geom) != 0) {
-                    r->last_error = -12;
-                    return -12;
+    if (!lr.active) {
+        for (int l = 0; l < nl; l++) {
+            int rc = dense27b_run_layer(r, gi, m_geom, l, l, (l + 1 < nl) ? (l + 1) : -1,
+                                        n, pos0, use_dual_attn, use_dual_wo);
+            if (rc != 0) return rc;
+        }
+        tripi_v2_moe_capture_final_aux(n);
+    } else {
+        const int loop_start = lr.loop_start;
+        const int loop_end   = lr.loop_end;
+        const int R          = lr.num_loops;
+        const int num_sb     = lr.num_sb;
+        const int core_len   = loop_end - loop_start;
+
+        tripi_v2_moe_capture_aux_at(0, n);
+
+        /* 1. Prelude: physical layers [0, loop_start) */
+        for (int l = 0; l < loop_start; l++) {
+            int rc = dense27b_run_layer(r, gi, m_geom, l, l, l + 1, n, pos0, use_dual_attn, use_dual_wo);
+            if (rc != 0) return rc;
+            tripi_v2_moe_capture_aux_at(l + 1, n);
+        }
+        if (tripi_v2_moe_loopres_store_bank(0, n) != 0) {
+            r->last_error = -14;
+            return -14;
+        }
+
+        /* 2. Recurrent core pass r == 1 (physical state slots) */
+        for (int sb = 0; sb < num_sb; sb++) {
+            const int sb_base = loop_start + 4 * sb;
+            for (int k = 0; k < 4; k++) {
+                const int l = sb_base + k;
+                const int next_l = (l + 1 < loop_end) ? (l + 1) : loop_start;
+                int rc = dense27b_run_layer(r, gi, m_geom, l, l, next_l, n, pos0, use_dual_attn, use_dual_wo);
+                if (rc != 0) return rc;
+            }
+            if (tripi_v2_moe_loopres_store_bank(1 + sb, n) != 0) {
+                r->last_error = -14;
+                return -14;
+            }
+        }
+
+        /* 3. Recurrent core passes r = 2..R (LoopRes routing + A_FULL virtual state slots) */
+        for (int pass = 2; pass <= R; pass++) {
+            for (int sb = 0; sb < num_sb; sb++) {
+                if (!lr.granularity_loop || sb == 0) {
+                    if (tripi_v2_moe_loopres_route(pass, sb, n) != 0) {
+                        r->last_error = -14;
+                        return -14;
+                    }
                 }
-                tripi_v2_moe_dense_attn_wo_cpu(l, n, in->wo_npu);
-                double tww0 = mono_sec();
-                double dt_wo = tripi_npu_dense_wait(r->npu);
-                double tww1 = mono_sec();
-                if (dt_wo < 0.0) {
-                    r->last_error = -13;
-                    return -13;
+                const int sb_base = loop_start + 4 * sb;
+                for (int k = 0; k < 4; k++) {
+                    const int l   = sb_base + k;
+                    const int l_m = nl + (pass - 2) * core_len + (l - loop_start);
+                    const int next_l = (l + 1 < loop_end) ? (l + 1)
+                                     : ((pass < R) ? loop_start
+                                     : ((loop_end < nl) ? loop_end : -1));
+                    int rc = dense27b_run_layer(r, gi, m_geom, l, l_m, next_l, n, pos0, use_dual_attn, use_dual_wo);
+                    if (rc != 0) return rc;
+                    if (pass == R && (l + 1) < loop_end) {
+                        tripi_v2_moe_capture_aux_at(l + 1, n);
+                    }
                 }
-                r->stats.npu_exec_s += dt_wo;
-                r->stats.exposed_npu_wait_s += (tww1 - tww0);
-                r->stats.wo_s += (tww1 - two0);
-                tripi_v2_moe_dense_attn_wo_merge_prep(l, n, in->wo_npu, va_woout, va_hin);
-            } else {
-                tripi_v2_moe_dense_attn_finish_prep(l, n, pos0, an_m, va_aout, va_hin);
+                if (tripi_v2_moe_loopres_store_bank(1 + (pass - 1) * num_sb + sb, n) != 0) {
+                    r->last_error = -14;
+                    return -14;
+                }
             }
-            zero_pad_hin(va_hin, n, m_geom, H);
-        } else {
-            tripi_v2_moe_dense_attn_prep(l, n, pos0, va_hin, NULL);
-            zero_pad_hin(va_hin, n, m_geom, H);
-        }
-        double ta1 = mono_sec();
-        r->stats.attn_s += (ta1 - ta0);
-
-        /* Phase 3: FFN (NPU [0..ff_npu) || 7x A720 [ff_npu..FF)) */
-        double tb0 = mono_sec();
-        if (tripi_npu_dense_submit_async(r->npu, TRIPI_NPU_DENSE_PHASE_FFN, l, m_geom) != 0) {
-            r->last_error = -12;
-            return -12;
-        }
-        double tc0 = mono_sec();
-        tripi_v2_moe_dense_ffn_slice(l, n, ff_npu, FF);
-        double tc1 = mono_sec();
-        r->stats.cpu_ffn_s += (tc1 - tc0);
-
-        double dt_nf = tripi_npu_dense_wait(r->npu);
-        double tb1 = mono_sec();
-        if (dt_nf < 0.0) {
-            r->last_error = -13;
-            return -13;
-        }
-        r->stats.npu_exec_s += dt_nf;
-        r->stats.exposed_npu_wait_s += (tb1 - tc1);
-        r->stats.ffn_wall_s += (tb1 - tb0);
-
-        if (l + 1 < nl) {
-            if (tripi_npu_dense_prefetch_async(r->npu, l + 1) != 0) {
-                r->last_error = -11;
-                return -11;
+            if (pass == R && lr.exit_attn) {
+                if (tripi_v2_moe_loopres_route(pass, num_sb, n) != 0) {
+                    r->last_error = -14;
+                    return -14;
+                }
+            }
+            if (pass == R) {
+                tripi_v2_moe_capture_aux_at(loop_end, n);
             }
         }
-        tripi_v2_moe_dense_merge(n, va_dout, NULL);
-        r->stats.merge_s += (mono_sec() - tb1);
-        r->stats.layers_run++;
 
-        if (tripi_v2_moe_get_last_error() != 0) {
-            r->last_error = tripi_v2_moe_get_last_error();
-            return r->last_error;
+        /* 4. Coda: physical layers [loop_end, nl) */
+        for (int l = loop_end; l < nl; l++) {
+            int rc = dense27b_run_layer(r, gi, m_geom, l, l, (l + 1 < nl) ? (l + 1) : -1,
+                                        n, pos0, use_dual_attn, use_dual_wo);
+            if (rc != 0) return rc;
+            tripi_v2_moe_capture_aux_at(l + 1, n);
         }
     }
 
-    tripi_v2_moe_capture_final_aux(n);
     r->stats.chunks_run++;
     return 0;
 }

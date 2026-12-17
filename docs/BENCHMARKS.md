@@ -2,7 +2,7 @@
 
 [TriPi documentation](../README.md)
 
-Compare the [Roadmap Final Fleet Comparison (`v1.0.0 -> v1.1.0`)](#roadmap-final-fleet-comparison-v100-to-v110), the [Pure-C v1.0.0 Full 5-Complex 15-model scoreboard](#pure-c-v100-full-5-complex-15-model-scoreboard), and the [Bonsai 2.5 27B vs Loyal 6GB head-to-head](#prismml-bonsai-25-27b-vs-loyal-ai-loyal-6gb) with the [reference 13-model llama.cpp comparison](#reference-13-model-llamacpp-comparison), then check [Gemma against LiteRT-LM](#gemma-4-e2b-versus-google-litert-lm), [27B dense models](#cooperative-inference-on-27b-dense-models) or [two concurrent agents](#two-concurrent-agents). Separate experiments use different prompts and configurations, so their rates can differ from the headline run.
+Compare the [Roadmap Final Fleet Comparison (`v1.0.0 -> v1.1.0`)](#roadmap-final-fleet-comparison-v100-to-v110), [Sabi-Noema-1.5 LoopRes 96L](#sabi-noema-15-27b-loopres-r2-96-effective-layers), the [Pure-C v1.0.0 Full 5-Complex 15-model scoreboard](#pure-c-v100-full-5-complex-15-model-scoreboard), and the [Bonsai 2.5 27B vs Loyal 6GB head-to-head](#prismml-bonsai-25-27b-vs-loyal-ai-loyal-6gb) with the [reference 13-model llama.cpp comparison](#reference-13-model-llamacpp-comparison), then check [Gemma against LiteRT-LM](#gemma-4-e2b-versus-google-litert-lm), [27B dense models](#cooperative-inference-on-27b-dense-models) or [two concurrent agents](#two-concurrent-agents). Separate experiments use different prompts and configurations, so their rates can differ from the headline run.
 
 For models larger than RAM, see [NVMe streaming](NVME_STREAMING.md). For long prompts, see [RULER 128K](LONG_CONTEXT_AND_RECALL.md).
 
@@ -47,6 +47,23 @@ Variance and regression notes:
 - **`lfm2-8b-a1b-cpu-plain` (`tg 35.80 -> 30.88` median):** Cold page-cache run 1 (`tg_min=25.83`) averaged into `runs=2`; warm run 2 hit **`35.93 tok/s`** (`+0.3%` vs `v1.0.0`'s `35.82`).
 - **`qwen4-35b-iq4nl-accel-spec` (`tg 15.37 -> 13.96`):** `pp512` improved (`94.50 -> 95.19`) and `pass_p50_ms` was unchanged (`138.8 ms`), while `tau_med` shifted `2.153 -> 1.954` on one tie-break (`qwen4-35b-rco-accel-spec` and `qwen4-35b-iq2s-accel-spec` held identical `tau_med` `1.924` and `2.396`).
 - **Reversibility toggles for changed defaults:** `--drafter-k 7` (reverts `F8`), `TRIPI_SCHED_MIXED_PF_CHUNK=511` (reverts `F16`), `TRIPI_STREAM_F18=0` (reverts `F18`), `TRIPI_SHA256_SCALAR=1` (reverts `F10`), `TRIPI_VIS_GPU_F16=0` / `TRIPI_VIS_GPU_Q80=0` (reverts `F11`), `TRIPI_F9_PHASE_THREADS=0` (reverts `F9`), `TRIPI_W2_FUSED_TOPK=0` (reverts `W2`), and `--no-spec` (disables automatic built-in MTP in `tripi-cli`/`tripi-server`).
+
+## Sabi-Noema-1.5 (27B LoopRes R=2, 96 Effective Layers)
+
+`sabicap/sabi-noema-1.5` (`Q4_K_M`, `15.45 GiB`) fine-tunes Qwen3.8-27B with LoopRes recurrent-depth routing (`R=2`, looping physical middle layers `16..47` a second time through a trained FP32 8-head depth-attention router with separate `A_FULL` Pass-2 KV and Gated DeltaNet states -> `96` effective layers). TriPi enforces LoopRes fail-closed (never silently skipping Pass 2), reuses the exact 64-layer Zhouyi V3 NPU WBUF (`6,016 MiB`, zero extra NPU memory, bit-compatible with Qwen3.8-27B's weight-free `TNPU0002` graph), and pairs directly with the stock `Qwen3.8-27B-DFlash2` drafter without retraining (`16/16` exact greedy parity).
+
+Measured on the 32 GB Orange Pi 6 Plus (`./scripts/perf_mode.sh on`, isolated subprocess per target, `0` skipped, `0` failed, `0` NPU fallbacks) in [`bench/sabi_noema_15_scoreboard.json`](../bench/sabi_noema_15_scoreboard.json) (`diverse_512`, `runs=2`) and [`bench/sabi_noema_15_geomean_scoreboard.json`](../bench/sabi_noema_15_geomean_scoreboard.json) (3-prompt chat `tg128` GeoMean across prose, code, and math):
+
+| Target | `pp512` (tok/s) | Warm TTFT | `tg64` (`diverse_512`) | `tg128` GeoMean | Prose / Code / Math (`tau_gm`) | NPU Jobs / GPU | RSS + WBUF (MiB) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `sabi-noema-1.5-cpu-plain` (`8x A720`) | `6.15` | `83.21 s` | `1.70` | `1.71` | `1.71 / 1.72 / 1.71` (`1.00`) | `0 / 0` | `15,685 + 0` |
+| `sabi-noema-1.5-cpu-spec` (CPU + DFlash2 `k=3`) | `6.14` | `83.32 s` | `2.55*` | `2.88*` | `2.26 / 2.95 / 3.59` (`2.69`) | `0 / 0` | `17,788 + 0` |
+| `sabi-noema-1.5-accel-plain` (3-Way NPU+GPU) | **`10.12`** | **`50.57 s`** | `1.79` | `1.79` | `1.75 / 1.76 / 1.86` (`1.00`) | `14,400 / 64` | `10,908 + 6,016` |
+| `sabi-noema-1.5-accel-spec` (3-Way NPU+GPU+DF2 `k=3`) | **`10.00`** | **`51.20 s`** | **`3.62*`** | **`3.91*`** | **`3.11 / 3.80 / 5.05`** (`2.66`) | `9,408 / 26` | `12,832 + 6,016` |
+| *Ref: `qwen3.8-27b-accel-spec` (64L, NPU+GPU+DF2 `k=3`)* | `17.08` | `29.98 s` | `3.95*` | `5.42*` | `4.77 / 5.60 / 5.97` (`2.55`) | `5,888 / 28` | `12,721 + 6,016` |
+
+- **3-Way NPU + Mali-G720 GPU Head + DFlash2** speeds up `pp512` by **`+64.6%`** (`6.15 -> 10.12 tok/s` plain, `10.00` spec) and chat `tg128` GeoMean by **`+129%`** over CPU plain (`1.71 -> 3.91* tok/s`, **`+35.8%`** over CPU+DFlash2 `2.88* tok/s`) while reducing host RSS by `2.8 GiB` (`15.3 -> 12.5 GiB` + `5.88 GiB` NPU WBUF).
+- **Auto `drafter_k=3` (`M=4`) vs wider blocks:** Empirical sweep across prose/code/math confirmed auto `k=3` wins GeoMean (`+7.6%` vs `k=5`, `+8.0%` vs `k=7`), while `--drafter-k 7` reaches `5.57* tok/s` on math-heavy prompts.
 
 ## Pure-C v1.0.0 Full 5-Complex 15-Model Scoreboard (Preserved Baseline)
 

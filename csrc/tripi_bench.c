@@ -418,6 +418,15 @@ static const BenchTarget TARGETS[] = {
       "qwen3.8-27b-npu-q4t", NULL, NULL, 7, 2048, 0, 0.25f, 0, false, false, false, false, 0.0, 0, 0, 64 },
     { "qwen3.8-27b-accel-spec",       "accel-spec",  "qwen3.8-27b/Qwen3.8-27B-UD-Q4_K_M.gguf",
       "qwen3.8-27b-npu-q4t", NULL, "qwen3.8-27b/Qwen3.8-27B-DFlash2-Q4_K_M.gguf", 7, 2048, 0, 0.25f, 0, false, false, false, false, 0.0, 0, 0, 64 },
+    /* 10b. Sabi-Noema-1.5 27B LoopRes R=2 (96 effective layers, Qwen3.8-27B + DFlash2) */
+    { "sabi-noema-1.5-cpu-plain",     "cpu-plain",   "sabi-noema-1.5/sabi-noema-1.5-Q4_K_M.gguf",
+      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64 },
+    { "sabi-noema-1.5-cpu-spec",      "cpu-spec",    "sabi-noema-1.5/sabi-noema-1.5-Q4_K_M.gguf",
+      NULL, NULL, "qwen3.8-27b/Qwen3.8-27B-DFlash2-Q4_K_M.gguf", 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64 },
+    { "sabi-noema-1.5-accel-plain",   "accel-plain", "sabi-noema-1.5/sabi-noema-1.5-Q4_K_M.gguf",
+      "sabi-noema-1.5-npu-q4t", NULL, NULL, 7, 2048, 0, 0.25f, 0, false, false, false, false, 0.0, 0, 0, 64 },
+    { "sabi-noema-1.5-accel-spec",    "accel-spec",  "sabi-noema-1.5/sabi-noema-1.5-Q4_K_M.gguf",
+      "sabi-noema-1.5-npu-q4t", NULL, "qwen3.8-27b/Qwen3.8-27B-DFlash2-Q4_K_M.gguf", 7, 2048, 0, 0.25f, 0, false, false, false, false, 0.0, 0, 0, 64 },
     /* 11. Ternary-Bonsai-2.5-27B Dense (CPU vs NPU tern + MTP + DFlash2) */
     { "bonsai-27b-cpu-plain",         "cpu-plain",   "ternary-bonsai-2.5-27b/Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf",
       NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64 },

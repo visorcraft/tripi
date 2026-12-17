@@ -179,6 +179,11 @@ typedef struct {
     bool             has_npu;
     bool             can_batch;
     bool             has_recurrent;
+    bool             has_loopres;
+    int32_t          loopres_num_loops;
+    int32_t          loopres_loop_start;
+    int32_t          loopres_loop_end;
+    int32_t          loopres_effective_nl;
     char             model_fp[65];
     char             tok_fp[65];
     double           load_s;
