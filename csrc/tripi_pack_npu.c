@@ -31,6 +31,7 @@
 #include "tripi_hash.h"
 #include "tripi_io.h"
 #include "tripi_json.h"
+#include "tripi_time.h"
 #include "tripi_v2.h"
 #include "tripi_version.h"
 
@@ -39,12 +40,6 @@
 #define TRIPI_GGML_Q8_0  8
 #define TRIPI_GGML_TQ1_0 34
 #define TRIPI_GGML_PQ2_0 142
-
-static double mono_sec(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
-}
 
 static inline uint16_t f32_to_f16_rne(float x) {
     __fp16 h = (__fp16)x;
@@ -793,14 +788,14 @@ static int run_moe_q4m(TriPiGguf *g, const char *out_dir, int split_e, int max_l
     }
     for (int r = 0; r < (FF > H ? FF : H); r++) row_ids[r] = r;
 
-    double t0 = mono_sec();
+    double t0 = tripi_mono_sec();
     fprintf(stderr, "[tripi-pack-npu:moe-q4m] arch=%s %dL H=%d FF=%d NE=%d split_e=%d S_gu=%zu S_dn=%zu\n",
             arch, nl, H, FF, NE, split_e, S_gu, S_dn);
 
     const char *kinds[3] = { "gate", "up", "down" };
     for (int l = 0; l < nl_run; l++) {
         int blk = leading_dense + l;
-        double tl0 = mono_sec();
+        double tl0 = tripi_mono_sec();
         for (int ki = 0; ki < 3; ki++) {
             int N_mat = (ki < 2) ? FF : H;
             int K_mat = (ki < 2) ? H  : FF;
@@ -867,7 +862,7 @@ static int run_moe_q4m(TriPiGguf *g, const char *out_dir, int split_e, int max_l
             }
             if (!tgu || ki == 1) tripi_gguf_fadvise_tensor(g, t, 4);
         }
-        fprintf(stderr, "[tripi-pack-npu:moe-q4m] L%02d/%02d done in %.2fs\n", l + 1, nl, mono_sec() - tl0);
+        fprintf(stderr, "[tripi-pack-npu:moe-q4m] L%02d/%02d done in %.2fs\n", l + 1, nl, tripi_mono_sec() - tl0);
     }
 
     uint64_t total_bytes = (uint64_t)nl * (uint64_t)split_e * (2ULL * (uint64_t)S_gu + (uint64_t)S_dn);
@@ -911,7 +906,7 @@ static int run_moe_q4m(TriPiGguf *g, const char *out_dir, int split_e, int max_l
         return 1;
     }
 
-    fprintf(stderr, "[tripi-pack-npu:moe-q4m] DONE (%.2f GB) in %.2fs\n", (double)total_bytes / 1e9, mono_sec() - t0);
+    fprintf(stderr, "[tripi-pack-npu:moe-q4m] DONE (%.2f GB) in %.2fs\n", (double)total_bytes / 1e9, tripi_mono_sec() - t0);
     return 0;
 }
 
@@ -1088,7 +1083,7 @@ static int run_dense_27b(TriPiGguf *g, const char *gguf_path, const char *out_di
     for (int r = 0; r < max_rows; r++) row_ids[r] = r;
 
     float max_sc_seen = 0.0f;
-    double t0 = mono_sec();
+    double t0 = tripi_mono_sec();
     if (!tscale_f16) {
         fprintf(stderr,
                 "[tripi-pack-npu:%s] warning: --tscale f32 is incompatible with tripi-build-tnpu --mode dense27b "
@@ -1100,7 +1095,7 @@ static int run_dense_27b(TriPiGguf *g, const char *gguf_path, const char *out_di
 
     const char *fks[3] = { "gate", "up", "down" };
     for (int l = l_start; l <= l_end; l++) {
-        double tl0 = mono_sec();
+        double tl0 = tripi_mono_sec();
         char dn_name[64];
         snprintf(dn_name, sizeof(dn_name), "blk.%d.ffn_down.weight", l);
         bool layer_has_hdmd_dn = (hdmd_bs > 1 && gguf_hdmd_has_weight(g, dn_name));
@@ -1536,7 +1531,7 @@ static int run_dense_27b(TriPiGguf *g, const char *gguf_path, const char *out_di
 
         if (l == l_start || l == l_end || ((l - l_start) % 8 == 0)) {
             fprintf(stderr, "[tripi-pack-npu:%s] L%02d/%02d done in %.2fs\n",
-                    is_tern ? "dense-tern" : "dense-q4t", l, l_end, mono_sec() - tl0);
+                    is_tern ? "dense-tern" : "dense-q4t", l, l_end, tripi_mono_sec() - tl0);
         }
     }
 
@@ -1579,7 +1574,7 @@ static int run_dense_27b(TriPiGguf *g, const char *gguf_path, const char *out_di
         return 1;
     }
 
-    fprintf(stderr, "[tripi-pack-npu:%s] DONE in %.2fs\n", is_tern ? "dense-tern" : "dense-q4t", mono_sec() - t0);
+    fprintf(stderr, "[tripi-pack-npu:%s] DONE in %.2fs\n", is_tern ? "dense-tern" : "dense-q4t", tripi_mono_sec() - t0);
     return 0;
 }
 
@@ -1945,7 +1940,7 @@ static int run_gemma4(TriPiGguf *g, const char *gguf_path, const char *out_dir,
         return 1;
     }
 
-    double t0 = mono_sec();
+    double t0 = tripi_mono_sec();
     fprintf(stderr, "[tripi-pack-npu:%s] %dL (run %d, own=%d) H=%d FF=%d(dw=%d) NH=%d NKV=%d PLE=%d swa_stride=%d vsame_glob=%d vocab=%d head=%s ple=%s\n",
             mode, nl, nl_run, own_lim, H, FF_base, ff_double_wide, NH, NKV, PLE,
             swa_stride, vsame_glob, vocab, head_fmt, ple_fmt);
@@ -2044,7 +2039,7 @@ static int run_gemma4(TriPiGguf *g, const char *gguf_path, const char *out_dir,
             if (wrc != 0) { tripi_json_free(recipe); return 1; }
         }
         if (l == nl_run - 1 || (l % 7 == 6)) {
-            fprintf(stderr, "[tripi-pack-npu:%s] packed through L%02d in %.2fs\n", mode, l, mono_sec() - t0);
+            fprintf(stderr, "[tripi-pack-npu:%s] packed through L%02d in %.2fs\n", mode, l, tripi_mono_sec() - t0);
         }
     }
 
@@ -2201,7 +2196,7 @@ static int run_gemma4(TriPiGguf *g, const char *gguf_path, const char *out_dir,
         fprintf(stderr, "error: failed to write %s\n", jp);
         return 1;
     }
-    fprintf(stderr, "[tripi-pack-npu:%s] DONE in %.2fs\n", mode, mono_sec() - t0);
+    fprintf(stderr, "[tripi-pack-npu:%s] DONE in %.2fs\n", mode, tripi_mono_sec() - t0);
     return 0;
 }
 

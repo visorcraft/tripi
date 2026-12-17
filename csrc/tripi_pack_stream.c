@@ -22,13 +22,8 @@
 #include "tripi_io.h"
 #include "tripi_json.h"
 #include "tripi_stream.h"
+#include "tripi_time.h"
 #include "tripi_v2.h"
-
-static double mono_sec(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
-}
 
 static inline uint64_t align_up(uint64_t x, uint64_t a) {
     return (x + a - 1u) & ~(a - 1u);
@@ -94,7 +89,7 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    double t0 = mono_sec();
+    double t0 = tripi_mono_sec();
     TriPiGguf *g = tripi_gguf_open(gguf_path);
     if (!g) {
         fprintf(stderr, "error: failed to open GGUF %s\n", gguf_path);
@@ -264,7 +259,7 @@ int main(int argc, char **argv) {
         free(bg); free(bu); free(bd); free(bgb); free(bub); free(bdb);
         posix_fadvise(out_fd, 0, (off_t)cur_off, POSIX_FADV_DONTNEED);
         if ((l + 1) % 8 == 0 || l == nl - 1) {
-            double dt = mono_sec() - t0;
+            double dt = tripi_mono_sec() - t0;
             fprintf(stderr, "[tripi-pack-stream] layer %d/%d (%.2f GB, %.2f GB/s)\n",
                     l + 1, nl, (double)total_written / 1e9, (double)total_written / 1e9 / (dt > 1e-6 ? dt : 1e-6));
         }
@@ -290,7 +285,7 @@ int main(int argc, char **argv) {
         goto fail_closed;
     }
 
-    double elapsed = mono_sec() - t0;
+    double elapsed = tripi_mono_sec() - t0;
     double pad_pct = total_useful ? (100.0 * (double)(total_written - total_useful) / (double)total_useful) : 0.0;
 
     /*

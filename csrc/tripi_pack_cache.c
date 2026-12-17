@@ -5,6 +5,7 @@
 
 #include "tripi_pack_cache.h"
 #include "tripi_io.h"
+#include "tripi_paths.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -92,13 +93,14 @@ static int resolve_cache_path(const char *model_fp, const char *pack_kind, char 
     char dir[768];
     if (env && env[0]) {
         if (strcmp(env, "0") == 0 || strcmp(env, "off") == 0 || strcmp(env, "none") == 0) return -1;
-        snprintf(dir, sizeof(dir), "%s", env);
+        if (tripi_copy_str(dir, sizeof(dir), env) != 0) return -1;
     } else {
         const char *home = getenv("HOME");
         if (home && home[0]) {
-            snprintf(dir, sizeof(dir), "%s/.cache/tripi/packs", home);
+            int nd = snprintf(dir, sizeof(dir), "%s/.cache/tripi/packs", home);
+            if (nd < 0 || (size_t)nd >= sizeof(dir)) return -1;
         } else {
-            snprintf(dir, sizeof(dir), "/tmp/tripi_packs");
+            if (tripi_copy_str(dir, sizeof(dir), "/tmp/tripi_packs") != 0) return -1;
         }
     }
     if (create_dir && mkdir_p(dir) != 0) return -1;

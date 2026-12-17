@@ -44,6 +44,7 @@
 #include "tripi_pld.h"
 #include "tripi_recall_plan.h"
 #include "tripi_scheduler.h"
+#include "tripi_time.h"
 #include "tripi_tokenizer.h"
 #include "tripi_version.h"
 
@@ -59,12 +60,6 @@ static void on_signal(int sig) {
         ssize_t r = write(efd, &one, sizeof(one));
         (void)r;
     }
-}
-
-static double mono_sec(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
 static int send_all(int fd, const void *buf, size_t len) {
@@ -581,7 +576,7 @@ static void handle_health(ServerState *srv, int fd) {
         srv->info.can_batch ? "true" : "false",
         sst.effective_batch_cap,
         (double)srv->info.kv_bytes / (1024.0 * 1024.0),
-        rss, mono_sec() - srv->start_time);
+        rss, tripi_mono_sec() - srv->start_time);
     send_http_json(fd, 200, "OK", jb.buf, jb.len);
     tripi_jb_free(&jb);
 }
@@ -635,7 +630,7 @@ static void handle_metrics(ServerState *srv, int fd) {
         ",\"sse_pauses\":%llu,\"sse_cancels\":%llu"
         ",\"recall_chunks\":%llu,\"recall_embed_dim\":%d,\"recall_ingests\":%llu,\"recall_queries\":%llu,\"recall_compresses\":%llu"
         ",\"kv_mib\":%.2f,\"rss_mib\":%.2f,\"hwm_mib\":%.2f}",
-        mono_sec() - srv->start_time, srv->info.load_s * 1e3,
+        tripi_mono_sec() - srv->start_time, srv->info.load_s * 1e3,
         (unsigned long long)rtot, (unsigned long long)rok, (unsigned long long)rerr,
         (unsigned long long)ptot, (unsigned long long)gtot,
         avg_pp, avg_dec,
@@ -680,13 +675,13 @@ static void handle_recall_ingest(ServerState *srv, int fd, const HttpReq *req) {
     int chunk_chars    = (int)tripi_json_get_i64(j, "chunk_chars", 1200);
     int overlap_chars  = (int)tripi_json_get_i64(j, "overlap_chars", 200);
 
-    double t0 = mono_sec();
+    double t0 = tripi_mono_sec();
     int n_chunks = tripi_recall_store_ingest(
         srv->recall, doc_id, jt->v.str.s, jt->v.str.len,
         tripi_engine_tokenizer(srv->eng),
         tripi_engine_pld(srv->eng),
         chunk_chars, overlap_chars);
-    double dt_ms = (mono_sec() - t0) * 1e3;
+    double dt_ms = (tripi_mono_sec() - t0) * 1e3;
     tripi_json_free(j);
 
     if (n_chunks < 0) {
@@ -729,9 +724,9 @@ static void handle_recall_query(ServerState *srv, int fd, const HttpReq *req) {
 
     TriPiRecallHit *hits = NULL;
     int n_hits = 0;
-    double t0 = mono_sec();
+    double t0 = tripi_mono_sec();
     int rc = tripi_recall_store_query(srv->recall, jq->v.str.s, jq->v.str.len, top_k, allow_fm, &hits, &n_hits);
-    double dt_ms = (mono_sec() - t0) * 1e3;
+    double dt_ms = (tripi_mono_sec() - t0) * 1e3;
 
     if (rc != 0) {
         tripi_json_free(j);
@@ -1668,7 +1663,7 @@ int main(int argc, char **argv) {
     srv.recall_top_k          = recall_k;
     srv.default_include_stats = inc_stats;
     srv.max_body_bytes        = max_body;
-    srv.start_time            = mono_sec();
+    srv.start_time            = tripi_mono_sec();
     pthread_mutex_init(&srv.stat_mu, NULL);
     pthread_mutex_init(&srv.ptok_mu, NULL);
     pthread_mutex_init(&srv.conn_mu, NULL);
