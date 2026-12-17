@@ -161,6 +161,31 @@ int tripi_gemma4_verify_batch(
 /* Advance physical KV position by `n_commit` after `tripi_gemma4_verify_batch()`. */
 void tripi_gemma4_commit_pos(TriPiGemma4Runner *r, int n_commit);
 
+/* Fused parallel top-k sampled logits (W2: avoids writing/reading 1 MiB FP32 logits buffer). */
+typedef struct {
+    int32_t        top_k;          /* 1..256 */
+    float          repeat_penalty; /* <= 1.0001f means none */
+    const int32_t *recent_ids;
+    int            n_recent;
+    int32_t       *out_ids;        /* caller buffer [top_k], sorted desc by (val, -id) */
+    float         *out_vals;       /* caller buffer [top_k], sorted desc by (val, -id) */
+    int32_t        n_out;
+} TriPiG4Topk;
+
+bool tripi_gemma4_has_fused_topk(const TriPiGemma4Runner *r);
+int  tripi_gemma4_prefill_topk(
+    TriPiGemma4Runner *r,
+    const float *embeds_opt,
+    const int32_t *ids,
+    int n,
+    TriPiG4Topk *topk
+);
+int  tripi_gemma4_step_topk(
+    TriPiGemma4Runner *r,
+    int32_t tok,
+    TriPiG4Topk *topk
+);
+
 int tripi_gemma4_is_quarantined(const TriPiGemma4Runner *r);
 int tripi_gemma4_last_error(const TriPiGemma4Runner *r);
 

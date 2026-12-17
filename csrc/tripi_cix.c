@@ -600,8 +600,14 @@ enum {
     JOB_PACK_Q4 = 6,
     JOB_DFLASH2 = 7,
     JOB_LOGITS_Q8_FP32 = 8,
+    JOB_TOPK_Q8_FP32 = 9,
     JOB_STOP = -1
 };
+
+typedef struct {
+    int32_t id;
+    float   val;
+} CixTopkCand;
 
 typedef struct {
     int tid;
@@ -613,6 +619,9 @@ typedef struct {
     float   mtp_max;
     int32_t mtp_id;
     double  mtp_sum;
+    // Fused top-k per-worker candidate heap (W2)
+    CixTopkCand tk_heap[256];
+    int         tk_n;
 } WorkerState;
 
 static struct {
@@ -812,11 +821,15 @@ static struct {
     uint8_t        *pk_dst;
     int             pk_N, pk_K, pk_use_gsq;
 
-    // Parallel Q8_0 x FP32 full-vocab logits job args (F1)
+    // Parallel Q8_0 x FP32 full-vocab logits job args (F1) & fused top-k args (W2)
     const uint8_t  *lq8_emb;
     const float    *lq8_hn;
     float          *lq8_out;
     int             lq8_V, lq8_H;
+    int             tk_k;
+    float           tk_rp;
+    int32_t         tk_rec[64];
+    int             tk_n_rec;
 } S;
 
 // =========================================================================
@@ -3814,6 +3827,123 @@ static void q8_0_fp32_logits_range(const uint8_t *emb, const float *hn, int v0, 
     }
 }
 
+static inline int cix_cand_worse(CixTopkCand a, CixTopkCand b) {
+    int na = isnan(a.val), nb = isnan(b.val);
+    if (na != nb) return na;
+    if (na) return a.id > b.id;
+    return (a.val < b.val) || (a.val == b.val && a.id > b.id);
+}
+
+static int cix_cand_cmp_desc(const void *pa, const void *pb) {
+    CixTopkCand a = *(const CixTopkCand *)pa;
+    CixTopkCand b = *(const CixTopkCand *)pb;
+    if (cix_cand_worse(a, b)) return 1;
+    if (cix_cand_worse(b, a)) return -1;
+    return 0;
+}
+
+static inline void cix_topk_push(CixTopkCand *heap, int *n_io, int k, int32_t id, float val) {
+    CixTopkCand c = { id, val };
+    int n = *n_io;
+    if (n < k) {
+        int idx = n++;
+        heap[idx] = c;
+        while (idx > 0) {
+            int p = (idx - 1) >> 1;
+            if (!cix_cand_worse(heap[idx], heap[p])) break;
+            CixTopkCand tmp = heap[p]; heap[p] = heap[idx]; heap[idx] = tmp;
+            idx = p;
+        }
+        *n_io = n;
+        return;
+    }
+    if (!cix_cand_worse(heap[0], c)) return;
+    heap[0] = c;
+    int idx = 0;
+    for (;;) {
+        int l = (idx << 1) + 1;
+        if (l >= n) break;
+        int w = l;
+        int r = l + 1;
+        if (r < n && cix_cand_worse(heap[r], heap[l])) w = r;
+        if (!cix_cand_worse(heap[w], heap[idx])) break;
+        CixTopkCand tmp = heap[idx]; heap[idx] = heap[w]; heap[w] = tmp;
+        idx = w;
+    }
+}
+
+static int q8_0_fp32_topk_range(const uint8_t *emb, const float *hn, int v0, int v1, int H,
+                                int k, float rp, const int32_t *rec, int n_rec,
+                                CixTopkCand *heap) {
+    const int nb = H / 32;
+    const size_t row_bytes = (size_t)nb * 34u;
+    int rp_cur = 0;
+    while (rp_cur < n_rec && rec[rp_cur] < v0) rp_cur++;
+    int n_heap = 0;
+    int v = v0;
+    for (; v + 4 <= v1; v += 4) {
+        const uint8_t *r0 = emb + (size_t)(v + 0) * row_bytes;
+        const uint8_t *r1 = emb + (size_t)(v + 1) * row_bytes;
+        const uint8_t *r2 = emb + (size_t)(v + 2) * row_bytes;
+        const uint8_t *r3 = emb + (size_t)(v + 3) * row_bytes;
+        float32x4_t a0 = vdupq_n_f32(0.0f);
+        float32x4_t a1 = vdupq_n_f32(0.0f);
+        float32x4_t a2 = vdupq_n_f32(0.0f);
+        float32x4_t a3 = vdupq_n_f32(0.0f);
+        for (int b = 0; b < nb; b++) {
+            const size_t boff = (size_t)b * 34u;
+            if (b + 4 < nb) {
+                __builtin_prefetch(r0 + boff + 136u, 0, 0);
+                __builtin_prefetch(r1 + boff + 136u, 0, 0);
+                __builtin_prefetch(r2 + boff + 136u, 0, 0);
+                __builtin_prefetch(r3 + boff + 136u, 0, 0);
+            }
+            const float *xb = hn + (size_t)b * 32u;
+            float32x4_t x0 = vld1q_f32(xb +  0), x1 = vld1q_f32(xb +  4);
+            float32x4_t x2 = vld1q_f32(xb +  8), x3 = vld1q_f32(xb + 12);
+            float32x4_t x4 = vld1q_f32(xb + 16), x5 = vld1q_f32(xb + 20);
+            float32x4_t x6 = vld1q_f32(xb + 24), x7 = vld1q_f32(xb + 28);
+            const uint8_t *b0 = r0 + boff, *b1 = r1 + boff, *b2 = r2 + boff, *b3 = r3 + boff;
+            a0 = vfmaq_n_f32(a0, q8_0_block_dot_f32x4(b0, x0, x1, x2, x3, x4, x5, x6, x7), q8_0_f16_scale(b0));
+            a1 = vfmaq_n_f32(a1, q8_0_block_dot_f32x4(b1, x0, x1, x2, x3, x4, x5, x6, x7), q8_0_f16_scale(b1));
+            a2 = vfmaq_n_f32(a2, q8_0_block_dot_f32x4(b2, x0, x1, x2, x3, x4, x5, x6, x7), q8_0_f16_scale(b2));
+            a3 = vfmaq_n_f32(a3, q8_0_block_dot_f32x4(b3, x0, x1, x2, x3, x4, x5, x6, x7), q8_0_f16_scale(b3));
+        }
+        float vals[4] = { vaddvq_f32(a0), vaddvq_f32(a1), vaddvq_f32(a2), vaddvq_f32(a3) };
+        if (__builtin_expect(rp_cur < n_rec && v + 3 >= rec[rp_cur], 0)) {
+            for (int j = 0; j < 4; j++) {
+                if (rp_cur < n_rec && v + j == rec[rp_cur]) {
+                    vals[j] = (vals[j] > 0.0f) ? (vals[j] / rp) : (vals[j] * rp);
+                    rp_cur++;
+                }
+            }
+        }
+        for (int j = 0; j < 4; j++) {
+            cix_topk_push(heap, &n_heap, k, v + j, vals[j]);
+        }
+    }
+    for (; v < v1; v++) {
+        const uint8_t *r0 = emb + (size_t)v * row_bytes;
+        float32x4_t a0 = vdupq_n_f32(0.0f);
+        for (int b = 0; b < nb; b++) {
+            const float *xb = hn + (size_t)b * 32u;
+            float32x4_t x0 = vld1q_f32(xb +  0), x1 = vld1q_f32(xb +  4);
+            float32x4_t x2 = vld1q_f32(xb +  8), x3 = vld1q_f32(xb + 12);
+            float32x4_t x4 = vld1q_f32(xb + 16), x5 = vld1q_f32(xb + 20);
+            float32x4_t x6 = vld1q_f32(xb + 24), x7 = vld1q_f32(xb + 28);
+            const uint8_t *b0 = r0 + (size_t)b * 34u;
+            a0 = vfmaq_n_f32(a0, q8_0_block_dot_f32x4(b0, x0, x1, x2, x3, x4, x5, x6, x7), q8_0_f16_scale(b0));
+        }
+        float val = vaddvq_f32(a0);
+        if (__builtin_expect(rp_cur < n_rec && v == rec[rp_cur], 0)) {
+            val = (val > 0.0f) ? (val / rp) : (val * rp);
+            rp_cur++;
+        }
+        cix_topk_push(heap, &n_heap, k, v, val);
+    }
+    return n_heap;
+}
+
 // =========================================================================
 // Unified Persistent Worker Loop (0% idle CPU via futex!)
 // =========================================================================
@@ -3848,6 +3978,15 @@ static void *pool_worker_fn(void *arg) {
             int r1 = (int)(S.lq8_V * S.w_pref[w->tid + 1] + 0.5);
             if (w->tid == S.nt - 1) r1 = S.lq8_V;
             if (r0 < r1) q8_0_fp32_logits_range(S.lq8_emb, S.lq8_hn, r0, r1, S.lq8_H, S.lq8_out);
+        }
+        else if (jt == JOB_TOPK_Q8_FP32) {
+            int r0 = (int)(S.lq8_V * S.w_pref[w->tid] + 0.5);
+            int r1 = (int)(S.lq8_V * S.w_pref[w->tid + 1] + 0.5);
+            if (w->tid == S.nt - 1) r1 = S.lq8_V;
+            w->tk_n = (r0 < r1)
+                    ? q8_0_fp32_topk_range(S.lq8_emb, S.lq8_hn, r0, r1, S.lq8_H,
+                                           S.tk_k, S.tk_rp, S.tk_rec, S.tk_n_rec, w->tk_heap)
+                    : 0;
         }
 
         int done = __atomic_add_fetch(&S.job_done, 1, __ATOMIC_RELEASE);
@@ -3970,6 +4109,75 @@ void tripi_q8_0_fp32_logits(const uint8_t *emb_q8_0, const float *hn, int V, int
         return;
     }
     q8_0_fp32_logits_range(emb_q8_0, hn, 0, V, H, out_logits);
+}
+
+int tripi_q8_0_fp32_topk(const uint8_t *emb_q8_0, const float *hn, int V, int H,
+                         int top_k, float repeat_penalty, const int32_t *recent_ids, int n_recent,
+                         int32_t *out_ids, float *out_vals) {
+    if (!emb_q8_0 || !hn || !out_ids || !out_vals || V <= 0 || H <= 0 || (H & 31) != 0 ||
+        top_k < 1 || top_k > 256) {
+        return -1;
+    }
+    int k = (top_k < V) ? top_k : V;
+    int32_t rec_sorted[64];
+    int n_rec = 0;
+    float rp = (repeat_penalty > 1.0001f) ? repeat_penalty : 1.0f;
+    if (rp > 1.0001f && recent_ids && n_recent > 0) {
+        int look = (n_recent > 64) ? 64 : n_recent;
+        int32_t tmp[64];
+        for (int i = 0; i < look; i++) tmp[i] = recent_ids[n_recent - look + i];
+        for (int i = 1; i < look; i++) {
+            int32_t x = tmp[i];
+            int j = i - 1;
+            while (j >= 0 && tmp[j] > x) { tmp[j + 1] = tmp[j]; j--; }
+            tmp[j + 1] = x;
+        }
+        for (int i = 0; i < look; i++) {
+            if (tmp[i] >= 0 && tmp[i] < V && (n_rec == 0 || tmp[i] != rec_sorted[n_rec - 1])) {
+                rec_sorted[n_rec++] = tmp[i];
+            }
+        }
+    }
+
+    if (S.pool_ready && V >= 256) {
+        S.lq8_emb  = emb_q8_0;
+        S.lq8_hn   = hn;
+        S.lq8_out  = NULL;
+        S.lq8_V    = V;
+        S.lq8_H    = H;
+        S.tk_k     = k;
+        S.tk_rp    = rp;
+        S.tk_n_rec = n_rec;
+        if (n_rec > 0) memcpy(S.tk_rec, rec_sorted, (size_t)n_rec * sizeof(int32_t));
+        dispatch_pool(JOB_TOPK_Q8_FP32);
+        wait_pool();
+
+        CixTopkCand merged[MAX_THREADS * 256];
+        int n_merged = 0;
+        for (int t = 0; t < S.nt; t++) {
+            int wn = S.ws[t].tk_n;
+            if (wn > 0) {
+                memcpy(merged + n_merged, S.ws[t].tk_heap, (size_t)wn * sizeof(CixTopkCand));
+                n_merged += wn;
+            }
+        }
+        qsort(merged, (size_t)n_merged, sizeof(CixTopkCand), cix_cand_cmp_desc);
+        int n_ret = (k < n_merged) ? k : n_merged;
+        for (int i = 0; i < n_ret; i++) {
+            out_ids[i]  = merged[i].id;
+            out_vals[i] = merged[i].val;
+        }
+        return n_ret;
+    }
+
+    CixTopkCand heap[256];
+    int n_got = q8_0_fp32_topk_range(emb_q8_0, hn, 0, V, H, k, rp, rec_sorted, n_rec, heap);
+    qsort(heap, (size_t)n_got, sizeof(CixTopkCand), cix_cand_cmp_desc);
+    for (int i = 0; i < n_got; i++) {
+        out_ids[i]  = heap[i].id;
+        out_vals[i] = heap[i].val;
+    }
+    return n_got;
 }
 
 // =========================================================================

@@ -141,7 +141,10 @@ $(BUILD_SAN)/libtripi_vpu.so: csrc/tripi_vpu.c csrc/tripi_vpu.h | $(BUILD_SAN)
 $(BUILD_SAN)/libtripi_recall.so: csrc/tripi_recall.c | $(BUILD_SAN)
 	$(CC) $(SAN_FLAGS) -shared -fPIC csrc/tripi_recall.c -o $@ -ldl -lm -pthread
 
-SAN_LIBS := $(BUILD_SAN)/libtripi_v2.so $(BUILD_SAN)/libtripi_v4.so $(BUILD_SAN)/libtripi_npu.so $(BUILD_SAN)/libtripi_vpu.so $(BUILD_SAN)/libtripi_recall.so
+$(BUILD_SAN)/libtripi_cix.so: csrc/tripi_cix.c csrc/tripi_cix.h csrc/tripi_dflash2.inc csrc/tripi_gpu_v4.inc | $(BUILD_SAN)
+	$(CC) $(SAN_FLAGS) -shared -fPIC csrc/tripi_cix.c -o $@ -lvulkan -lm -pthread
+
+SAN_LIBS := $(BUILD_SAN)/libtripi_v2.so $(BUILD_SAN)/libtripi_v4.so $(BUILD_SAN)/libtripi_npu.so $(BUILD_SAN)/libtripi_vpu.so $(BUILD_SAN)/libtripi_recall.so $(BUILD_SAN)/libtripi_cix.so
 $(BUILD_SAN)/tripi-test-san: csrc/tripi_test.c csrc/tripi_scheduler.c csrc/tripi_recall_plan.c $(PUREC_SRCS) $(PUREC_HDRS) $(SAN_LIBS) | $(BUILD_SAN)
 	$(CC) $(SAN_FLAGS) csrc/tripi_test.c csrc/tripi_scheduler.c csrc/tripi_recall_plan.c $(PUREC_SRCS) -L$(BUILD_SAN) -Wl,-rpath,'$$ORIGIN' -ltripi_v2 -ltripi_v4 -ltripi_npu -ltripi_vpu -ldl -lm -pthread -o $@
 
@@ -162,6 +165,7 @@ sanitize: check-version $(BUILD_SAN)/tripi-test-san $(BUILD_SAN)/tripi-pack-npu-
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter phase7_sha256_hw
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter q3k_fast_slice_alignment
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter iq1m_fast_and_q2k_smmla
+	$(SAN_ENV) TRIPI_TEST_CIX_LIB=./$(BUILD_SAN)/libtripi_cix.so ./$(BUILD_SAN)/tripi-test-san --filter w2_fused_topk_parity
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter gguf_tokenizer_utf8_chat
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter engine_safety_0a
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter planner_policy_mem_0c

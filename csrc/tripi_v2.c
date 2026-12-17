@@ -57,10 +57,6 @@ typedef struct {
     V2TaskFn    fn;
     void       *ctx;
 
-    // Saved caller affinity before pinning worker 0 (so non-inference threads can restore full mask)
-    cpu_set_t orig_cpus;
-    int       has_orig_cpus;
-
     // Sleep fallback when idle > 15 ms so idle CPU is 0%
     pthread_mutex_t mu;
     pthread_cond_t  cv;
@@ -69,6 +65,12 @@ typedef struct {
 } V2Pool;
 
 static V2Pool P;
+
+// Saved caller affinity before pinning worker 0 (mutex-guarded & owner-checked across threads/shutdown)
+static pthread_mutex_t g_v2_aff_mu = PTHREAD_MUTEX_INITIALIZER;
+static cpu_set_t       g_v2_orig_cpus;
+static pthread_t       g_v2_orig_owner;
+static int             g_v2_has_orig_cpus = 0;
 
 static void v2_pin_cpu(int cpu) {
     if (cpu < 0) return;
@@ -250,9 +252,14 @@ int tripi_v2_init_pool(int n_threads, const int *cpu_ids) {
     atomic_store(&P.resume_gen, 0);
     atomic_store(&P.sleeping, 0);
 
-    CPU_ZERO(&P.orig_cpus);
-    if (pthread_getaffinity_np(pthread_self(), sizeof(P.orig_cpus), &P.orig_cpus) == 0) {
-        P.has_orig_cpus = 1;
+    cpu_set_t saved_cpus;
+    CPU_ZERO(&saved_cpus);
+    if (pthread_getaffinity_np(pthread_self(), sizeof(saved_cpus), &saved_cpus) == 0) {
+        pthread_mutex_lock(&g_v2_aff_mu);
+        g_v2_orig_cpus = saved_cpus;
+        g_v2_orig_owner = pthread_self();
+        g_v2_has_orig_cpus = 1;
+        pthread_mutex_unlock(&g_v2_aff_mu);
     }
 
     v2_pin_cpu(P.cpu_ids[0]);
@@ -320,8 +327,18 @@ void tripi_v2_pin_caller(void) {
 }
 
 void tripi_v2_restore_caller_affinity(void) {
-    if (!P.has_orig_cpus) return;
-    pthread_setaffinity_np(pthread_self(), sizeof(P.orig_cpus), &P.orig_cpus);
+    cpu_set_t restore_set;
+    int do_restore = 0;
+    pthread_mutex_lock(&g_v2_aff_mu);
+    if (g_v2_has_orig_cpus && pthread_equal(pthread_self(), g_v2_orig_owner)) {
+        restore_set = g_v2_orig_cpus;
+        g_v2_has_orig_cpus = 0;
+        do_restore = 1;
+    }
+    pthread_mutex_unlock(&g_v2_aff_mu);
+    if (do_restore) {
+        pthread_setaffinity_np(pthread_self(), sizeof(restore_set), &restore_set);
+    }
 }
 
 void tripi_v2_shutdown(void) {
@@ -337,9 +354,10 @@ void tripi_v2_shutdown(void) {
     pthread_cond_destroy(&P.cv);
     pthread_mutex_destroy(&P.mu);
     P.initialized = 0;
-    if (P.has_orig_cpus) {
-        pthread_setaffinity_np(pthread_self(), sizeof(P.orig_cpus), &P.orig_cpus);
-    }
+    tripi_v2_restore_caller_affinity();
+    pthread_mutex_lock(&g_v2_aff_mu);
+    g_v2_has_orig_cpus = 0;
+    pthread_mutex_unlock(&g_v2_aff_mu);
 }
 
 // ============================================================================
@@ -4091,11 +4109,18 @@ typedef struct {
     _Atomic int    next_row;
 } V2StochPrepCtx;
 
+static inline int v2_cand_worse(float va, int32_t ia, float vb, int32_t ib) {
+    int na = isnan(va), nb = isnan(vb);
+    if (na != nb) return na;
+    if (na) return ia > ib;
+    return (va < vb) || (va == vb && ia > ib);
+}
+
 static inline void v2_minheap_down(float *vals, int32_t *ids, int k, int idx) {
     while (1) {
         int l = 2 * idx + 1, r = l + 1, sm = idx;
-        if (l < k && vals[l] < vals[sm]) sm = l;
-        if (r < k && vals[r] < vals[sm]) sm = r;
+        if (l < k && v2_cand_worse(vals[l], ids[l], vals[sm], ids[sm])) sm = l;
+        if (r < k && v2_cand_worse(vals[r], ids[r], vals[sm], ids[sm])) sm = r;
         if (sm == idx) break;
         float tv = vals[idx]; vals[idx] = vals[sm]; vals[sm] = tv;
         int32_t ti = ids[idx]; ids[idx] = ids[sm]; ids[sm] = ti;
@@ -4176,7 +4201,7 @@ static void v2_stoch_prep_task(int tid, int nt, void *p) {
         const float inv_t = 1.0f / temp;
         const int tk_in = c->top_ks[b];
         const float top_p = c->top_ps[b];
-        const int is_topk = (tk_in > 0 && tk_in <= 64);
+        const int is_topk = (tk_in > 0 && tk_in <= V2_STOCH_MAX_SUP);
         const int K = is_topk ? tk_in : V2_STOCH_MAX_SUP;
         const int k_eff = (K < V) ? K : V;
 
@@ -4195,7 +4220,7 @@ static void v2_stoch_prep_task(int tid, int nt, void *p) {
                 if (bmax <= thresh16) continue;
                 for (int j = 0; j < 16; j++) {
                     float val = (float)row[i + j];
-                    if (val > thresh) {
+                    if (v2_cand_worse(h_vals[0], h_ids[0], val, i + j)) {
                         h_vals[0] = val; h_ids[0] = i + j;
                         v2_minheap_down(h_vals, h_ids, k_eff, 0);
                         thresh = h_vals[0]; thresh16 = (__fp16)thresh;
@@ -4204,7 +4229,7 @@ static void v2_stoch_prep_task(int tid, int nt, void *p) {
             }
             for (; i < V; i++) {
                 float val = (float)row[i];
-                if (val > thresh) {
+                if (v2_cand_worse(h_vals[0], h_ids[0], val, i)) {
                     h_vals[0] = val; h_ids[0] = i;
                     v2_minheap_down(h_vals, h_ids, k_eff, 0);
                     thresh = h_vals[0];
@@ -4222,7 +4247,7 @@ static void v2_stoch_prep_task(int tid, int nt, void *p) {
                 if (vmaxvq_f32(vmaxq_f32(m0, m1)) <= thresh) continue;
                 for (int j = 0; j < 16; j++) {
                     float val = row[i + j];
-                    if (val > thresh) {
+                    if (v2_cand_worse(h_vals[0], h_ids[0], val, i + j)) {
                         h_vals[0] = val; h_ids[0] = i + j;
                         v2_minheap_down(h_vals, h_ids, k_eff, 0);
                         thresh = h_vals[0];
@@ -4231,7 +4256,7 @@ static void v2_stoch_prep_task(int tid, int nt, void *p) {
             }
             for (; i < V; i++) {
                 float val = row[i];
-                if (val > thresh) {
+                if (v2_cand_worse(h_vals[0], h_ids[0], val, i)) {
                     h_vals[0] = val; h_ids[0] = i;
                     v2_minheap_down(h_vals, h_ids, k_eff, 0);
                     thresh = h_vals[0];
@@ -4252,16 +4277,34 @@ static void v2_stoch_prep_task(int tid, int nt, void *p) {
         sup->z_cut = -1e30f;
         sup->nuc_inv = 1.0f;
 
+        if (!isfinite(rmax)) {
+            sup->ids[0] = h_ids[0];
+            sup->probs[0] = 1.0f;
+            sup->n_sup = 1;
+            sup->exact = 1;
+            sup->inv_sum_exp = 1.0f;
+            continue;
+        }
+
         if (is_topk) {
-            // Exact top-k (+ optional top-p) softmax directly on K <= 64 logits (zero vocab-wide exp!)
+            // Exact top-k (+ optional top-p) softmax directly on K <= 256 logits (zero vocab-wide exp!)
             float sum = 0.0f;
             for (int i = 0; i < k_eff; i++) {
-                float e = expf((h_vals[i] - rmax) * inv_t);
+                float e = isnan(h_vals[i]) ? 0.0f : expf((h_vals[i] - rmax) * inv_t);
+                if (!isfinite(e)) e = 0.0f;
                 sup->ids[i] = h_ids[i];
                 sup->probs[i] = e;
                 sum += e;
             }
-            float inv = 1.0f / (sum > 0.0f ? sum : 1.0f);
+            if (!(sum > 0.0f) || !isfinite(sum)) {
+                sup->ids[0] = h_ids[0];
+                sup->probs[0] = 1.0f;
+                sup->n_sup = 1;
+                sup->exact = 1;
+                sup->inv_sum_exp = 1.0f;
+                continue;
+            }
+            float inv = 1.0f / sum;
             for (int i = 0; i < k_eff; i++) sup->probs[i] *= inv;
 
             int keep = k_eff;
@@ -4286,6 +4329,7 @@ static void v2_stoch_prep_task(int tid, int nt, void *p) {
             float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
             float32x4_t acc2 = vdupq_n_f32(0.0f), acc3 = vdupq_n_f32(0.0f);
             int i = 0;
+            float tot = 0.0f;
             if (c->is_f16) {
                 const __fp16 *row = ((const __fp16 *)c->logits) + (size_t)row_idx * V;
                 for (; i + 16 <= V; i += 16) {
@@ -4296,9 +4340,18 @@ static void v2_stoch_prep_task(int tid, int nt, void *p) {
                     acc2 = vaddq_f32(acc2, v2_fast_exp_f32x4(vmulq_f32(vsubq_f32(vcvt_f32_f16(vget_low_f16(h1)),  vrm), vit)));
                     acc3 = vaddq_f32(acc3, v2_fast_exp_f32x4(vmulq_f32(vsubq_f32(vcvt_f32_f16(vget_high_f16(h1)), vrm), vit)));
                 }
-                float tot = vaddvq_f32(vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3)));
+                tot = vaddvq_f32(vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3)));
                 for (; i < V; i++) tot += expf(((float)row[i] - rmax) * inv_t);
-                sup->inv_sum_exp = 1.0f / (tot > 0.0f ? tot : 1.0f);
+                if (!(tot > 0.0f) || !isfinite(tot)) {
+                    tot = 0.0f;
+                    for (int j = 0; j < V; j++) {
+                        float fv = (float)row[j];
+                        if (!isnan(fv)) {
+                            float e = expf((fv - rmax) * inv_t);
+                            if (isfinite(e)) tot += e;
+                        }
+                    }
+                }
             } else {
                 const float *row = ((const float *)c->logits) + (size_t)row_idx * V;
                 for (; i + 16 <= V; i += 16) {
@@ -4307,15 +4360,35 @@ static void v2_stoch_prep_task(int tid, int nt, void *p) {
                     acc2 = vaddq_f32(acc2, v2_fast_exp_f32x4(vmulq_f32(vsubq_f32(vld1q_f32(row + i + 8),  vrm), vit)));
                     acc3 = vaddq_f32(acc3, v2_fast_exp_f32x4(vmulq_f32(vsubq_f32(vld1q_f32(row + i + 12), vrm), vit)));
                 }
-                float tot = vaddvq_f32(vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3)));
+                tot = vaddvq_f32(vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3)));
                 for (; i < V; i++) tot += expf((row[i] - rmax) * inv_t);
-                sup->inv_sum_exp = 1.0f / (tot > 0.0f ? tot : 1.0f);
+                if (!(tot > 0.0f) || !isfinite(tot)) {
+                    tot = 0.0f;
+                    for (int j = 0; j < V; j++) {
+                        float fv = row[j];
+                        if (!isnan(fv)) {
+                            float e = expf((fv - rmax) * inv_t);
+                            if (isfinite(e)) tot += e;
+                        }
+                    }
+                }
             }
+            if (!(tot > 0.0f) || !isfinite(tot)) {
+                sup->ids[0] = h_ids[0];
+                sup->probs[0] = 1.0f;
+                sup->n_sup = 1;
+                sup->exact = 1;
+                sup->inv_sum_exp = 1.0f;
+                continue;
+            }
+            sup->inv_sum_exp = 1.0f / tot;
             float cum = 0.0f;
             int keep = 0;
             const float tp = (top_p > 0.0f && top_p < 1.0f) ? top_p : 1.0f;
             for (int k = 0; k < k_eff; k++) {
-                float p = expf((h_vals[k] - rmax) * inv_t) * sup->inv_sum_exp;
+                float e = isnan(h_vals[k]) ? 0.0f : expf((h_vals[k] - rmax) * inv_t);
+                if (!isfinite(e)) e = 0.0f;
+                float p = e * sup->inv_sum_exp;
                 sup->ids[k] = h_ids[k];
                 sup->probs[k] = p;
                 cum += p;
@@ -4356,22 +4429,24 @@ static int32_t v2_sample_full_vocab_exact(
     double rsum = 0.0;
     for (int v = 0; v < V; v++) {
         float z = v2_row_logit(is_f16, logits, row_idx, V, v);
-        if (z < sup->z_cut) continue;
+        if (isnan(z) || z < sup->z_cut) continue;
         float pv = expf((z - sup->row_max) * inv_t) * sup->inv_sum_exp * sup->nuc_inv;
+        if (!isfinite(pv)) continue;
         if (subtract_q) {
             pv -= v2_lookup_q(v, draft_tok, q_ids, q_probs, Q_width);
             if (pv < 0.0f) pv = 0.0f;
         }
         rsum += (double)pv;
     }
-    if (rsum <= 1e-12) return sup->ids[0];
+    if (!(rsum > 1e-12) || !isfinite(rsum)) return sup->ids[0];
     double target = (double)v2_xorshift_f32(rng_st) * rsum;
     double acc = 0.0;
     int32_t last_ok = sup->ids[0];
     for (int v = 0; v < V; v++) {
         float z = v2_row_logit(is_f16, logits, row_idx, V, v);
-        if (z < sup->z_cut) continue;
+        if (isnan(z) || z < sup->z_cut) continue;
         float pv = expf((z - sup->row_max) * inv_t) * sup->inv_sum_exp * sup->nuc_inv;
+        if (!isfinite(pv)) continue;
         if (subtract_q) {
             pv -= v2_lookup_q(v, draft_tok, q_ids, q_probs, Q_width);
             if (pv < 0.0f) pv = 0.0f;
@@ -6991,9 +7066,10 @@ void tripi_v2_moe_run_experts_batch(
 
     // Fine-grained Small-M (2..8) MoE path (now supports packed LFM2 experts + fused L1 singletons!)
     const int sm_pk_mode = v2_sm_packed_mode(); // 1=packed in sm_task when available, 0=raw in sm_task, -1=legacy bypass
-    const int sm_gu_packed    = (sm_pk_mode == 1 && gu_packed && FF <= 4096);
-    const int sm_dn_packed_q8 = (sm_pk_mode == 1 && dn_packed_q8 && H <= 4096);
-    const int sm_dn_packed_q4 = (sm_pk_mode == 1 && dn_packed_q4 && H <= 4096);
+    const int allow_sm_pk = (sm_pk_mode == 1 && !M.in_verify);
+    const int sm_gu_packed    = (allow_sm_pk && gu_packed && FF <= 4096);
+    const int sm_dn_packed_q8 = (allow_sm_pk && dn_packed_q8 && H <= 4096);
+    const int sm_dn_packed_q4 = (allow_sm_pk && dn_packed_q4 && H <= 4096);
     const int sm_gu_ok = (sm_pk_mode < 0) ? ((!gu_packed) && (raw_gu_usmmla || raw_gu_iq_smmla))
                                           : (sm_gu_packed || raw_gu_usmmla || raw_gu_iq_smmla);
     const int sm_dn_ok = (sm_pk_mode < 0) ? ((!dn_packed) && (raw_dn_usmmla || raw_dn_iq_smmla))

@@ -232,6 +232,9 @@ int     tripi_engine_save_live_slot(TriPiEngine *eng, int slot_id, int n_pos);
 void    tripi_canonicalize_sampler(const TriPiGenParams *in, int vocab, TriPiCanonSampler *out);
 int32_t tripi_engine_sample(const float *logits, int vocab, const TriPiGenParams *p, uint64_t *rng_state,
                             const int32_t *recent_ids, int n_recent);
+/* Sample directly from pre-ranked descending top-k candidates (1..256, repeat penalty already applied). */
+int32_t tripi_engine_sample_topk(const int32_t *top_ids, const float *top_vals, int n_top, int vocab,
+                                 const TriPiGenParams *p, uint64_t *rng_state);
 
 /* Extended generation with optional cooperative yield predicate and in/out sampler RNG state. */
 int tripi_engine_generate_embeds_ex(

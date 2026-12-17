@@ -321,8 +321,14 @@ int  tripi_gpu_shared_bank_submit(int layer, const float *h_in, int M);
 int  tripi_gpu_shared_bank_wait_add(int M, float *out_accum);
 void tripi_gpu_shared_bank_free(void);
 
-// Parallel 7x A720 NEON FP32-activation Q8_0 full-vocab logits (F1: exact FP32 activation math)
+// Parallel 7x A720 NEON FP32-activation Q8_0 full-vocab logits (F1: exact FP32 activation math).
+// Threading contract: single-submitter / non-reentrant on the shared libtripi_cix worker pool.
 void tripi_q8_0_fp32_logits(const uint8_t *emb_q8_0, const float *hn, int V, int H, float *out_logits);
+// Parallel 7x A720 fused Q8_0 x FP32 top-k selection (W2: exact FP32 math + repeat penalty, 1 <= top_k <= 256).
+// Threading contract: single-submitter / non-reentrant on the shared libtripi_cix worker pool.
+int  tripi_q8_0_fp32_topk(const uint8_t *emb_q8_0, const float *hn, int V, int H,
+                          int top_k, float repeat_penalty, const int32_t *recent_ids, int n_recent,
+                          int32_t *out_ids, float *out_vals);
 
 #ifdef __cplusplus
 }

@@ -22,6 +22,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -5486,6 +5487,456 @@ typedef struct {
     int (*fn)(void);
 } TestCase;
 
+typedef struct {
+    int32_t id;
+    float   val;
+} W2RefCand;
+
+static int w2_ref_worse(float va, int32_t ia, float vb, int32_t ib) {
+    int na = isnan(va), nb = isnan(vb);
+    if (na != nb) return na;
+    if (na) return ia > ib;
+    return (va < vb) || (va == vb && ia > ib);
+}
+
+static int w2_ref_cmp_desc(const void *pa, const void *pb) {
+    const W2RefCand *a = (const W2RefCand *)pa;
+    const W2RefCand *b = (const W2RefCand *)pb;
+    if (w2_ref_worse(a->val, a->id, b->val, b->id)) return 1;
+    if (w2_ref_worse(b->val, b->id, a->val, a->id)) return -1;
+    return 0;
+}
+
+static uint64_t w2_ref_splitmix64(uint64_t *st) {
+    uint64_t z = (*st += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+/* Independent brute-force reference ranker + sampler for W2 parity verification */
+static int w2_ref_rank_topk(const float *logits, int V, int k, float rp,
+                            const int32_t *hist, int n_hist,
+                            int32_t *out_ids, float *out_vals) {
+    W2RefCand *all = (W2RefCand *)malloc((size_t)V * sizeof(W2RefCand));
+    if (!all) return -1;
+    int look = (hist && n_hist > 0) ? ((n_hist > 64) ? 64 : n_hist) : 0;
+    for (int i = 0; i < V; i++) {
+        float v = logits[i];
+        if (rp > 1.0001f && look > 0) {
+            for (int r = n_hist - look; r < n_hist; r++) {
+                if (hist[r] == i) {
+                    v = (v > 0.0f) ? (v / rp) : (v * rp);
+                    break;
+                }
+            }
+        }
+        all[i].id = i;
+        all[i].val = v;
+    }
+    qsort(all, (size_t)V, sizeof(W2RefCand), w2_ref_cmp_desc);
+    int got = (k < V) ? k : V;
+    for (int i = 0; i < got; i++) {
+        out_ids[i]  = all[i].id;
+        out_vals[i] = all[i].val;
+    }
+    free(all);
+    return got;
+}
+
+static int32_t w2_ref_sample_topk(const int32_t *ids, const float *vals, int n,
+                                  float temp, float top_p, uint64_t *rng) {
+    if (temp <= 1e-6f || n == 1) {
+        if (temp > 1e-6f) (void)w2_ref_splitmix64(rng);
+        return ids[0];
+    }
+    if (!isfinite(vals[0])) {
+        (void)w2_ref_splitmix64(rng);
+        return ids[0];
+    }
+    float inv_t = 1.0f / temp;
+    float probs[256];
+    double sum = 0.0;
+    for (int i = 0; i < n; i++) {
+        float e = isnan(vals[i]) ? 0.0f : expf((vals[i] - vals[0]) * inv_t);
+        if (!isfinite(e)) e = 0.0f;
+        probs[i] = e;
+        sum += (double)e;
+    }
+    if (!(sum > 0.0) || !isfinite(sum)) {
+        (void)w2_ref_splitmix64(rng);
+        return ids[0];
+    }
+    float inv_s = (float)(1.0 / sum);
+    for (int i = 0; i < n; i++) probs[i] *= inv_s;
+    int cut = n;
+    if (top_p > 0.0f && top_p < 1.0f) {
+        double acc = 0.0;
+        for (int i = 0; i < n; i++) {
+            acc += (double)probs[i];
+            if (acc >= (double)top_p) { cut = i + 1; break; }
+        }
+    }
+    double csum = 0.0;
+    for (int i = 0; i < cut; i++) csum += (double)probs[i];
+    double u = ((double)(w2_ref_splitmix64(rng) >> 11) * (1.0 / 9007199254740992.0)) * csum;
+    double acc = 0.0;
+    for (int i = 0; i < cut; i++) {
+        acc += (double)probs[i];
+        if (u <= acc) return ids[i];
+    }
+    return ids[cut - 1];
+}
+
+typedef struct {
+    int       pin_cpu;
+    cpu_set_t before;
+    cpu_set_t after;
+    int       rc_get0;
+    int       rc_get1;
+} W2AffProbe;
+
+static void *w2_other_thread_restore_fn(void *arg) {
+    W2AffProbe *pr = (W2AffProbe *)arg;
+    CPU_ZERO(&pr->before);
+    CPU_ZERO(&pr->after);
+    /* Pin helper thread to pin_cpu so it differs from multi-CPU orig_cpus, then call restore */
+    cpu_set_t pin0;
+    CPU_ZERO(&pin0);
+    CPU_SET(pr->pin_cpu, &pin0);
+    (void)pthread_setaffinity_np(pthread_self(), sizeof(pin0), &pin0);
+    pr->rc_get0 = pthread_getaffinity_np(pthread_self(), sizeof(pr->before), &pr->before);
+    tripi_v2_restore_caller_affinity();
+    pr->rc_get1 = pthread_getaffinity_np(pthread_self(), sizeof(pr->after), &pr->after);
+    return NULL;
+}
+
+/* Phase 9 W2: fused Q8_0 x FP32 top-k selection parity vs independent brute-force + full F1 logits */
+static int test_w2_fused_topk_parity(void) {
+    const char *env_lib = getenv("TRIPI_TEST_CIX_LIB");
+    void *dl = NULL;
+    if (env_lib && env_lib[0]) {
+        dl = dlopen(env_lib, RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
+        EXPECT(dl != NULL, "W2 dlopen TRIPI_TEST_CIX_LIB=%s (%s)", env_lib, dlerror());
+    } else {
+        dl = dlopen("build/libtripi_cix.so", RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
+        if (!dl) dl = dlopen("libtripi_cix.so", RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
+        EXPECT(dl != NULL, "W2 dlopen libtripi_cix.so (%s)", dlerror());
+    }
+
+    typedef int  (*cix_init_fn)(int, const int *);
+    typedef void (*cix_shut_fn)(void);
+    typedef void (*cix_logits_fn)(const uint8_t *, const float *, int, int, float *);
+    typedef int  (*cix_topk_fn)(const uint8_t *, const float *, int, int, int, float,
+                                const int32_t *, int, int32_t *, float *);
+    cix_init_fn   fn_init   = (cix_init_fn)dlsym(dl, "tripi_init_pool");
+    cix_shut_fn   fn_shut   = (cix_shut_fn)dlsym(dl, "tripi_shutdown");
+    cix_logits_fn fn_logits = (cix_logits_fn)dlsym(dl, "tripi_q8_0_fp32_logits");
+    cix_topk_fn   fn_topk   = (cix_topk_fn)dlsym(dl, "tripi_q8_0_fp32_topk");
+    EXPECT(fn_init && fn_shut && fn_logits && fn_topk, "W2 resolve libtripi_cix symbols");
+
+    const int V = 4099; /* Deliberately non-multiple of 4 & worker count */
+    const int H = 64;
+    const int nb = H / 32;
+    const size_t row_bytes = (size_t)nb * 34u;
+    uint8_t *emb = (uint8_t *)calloc((size_t)V, row_bytes);
+    float *hn    = (float *)calloc((size_t)H, sizeof(float));
+    float *full  = (float *)calloc((size_t)V, sizeof(float));
+    EXPECT(emb && hn && full, "W2 alloc");
+
+    for (int i = 0; i < H; i++) hn[i] = (float)(((i * 7) % 13) - 6) * 0.125f;
+    uint16_t one_h  = 0x3c00u; /* fp16 +1.0 */
+    uint16_t sml_h  = 0x2e66u; /* fp16 ~0.1 */
+    uint16_t qnan_h = 0x7e00u; /* fp16 qNaN */
+    uint16_t pinf_h = 0x7c00u; /* fp16 +Inf */
+    uint16_t ninf_h = 0xfc00u; /* fp16 -Inf */
+
+    /* Invalid top_k values (0 and 257) must reject cleanly */
+    int32_t bad_ids[4]; float bad_vals[4];
+    EXPECT(fn_topk(emb, hn, V, H, 0, 1.0f, NULL, 0, bad_ids, bad_vals) < 0, "W2 reject k=0");
+    EXPECT(fn_topk(emb, hn, V, H, 257, 1.0f, NULL, 0, bad_ids, bad_vals) < 0, "W2 reject k=257");
+
+    /* History > 64 entries with duplicates, negative IDs, and >= V OOB IDs inside the last-64 window */
+    int32_t hist[80];
+    for (int i = 0; i < 80; i++) hist[i] = (i < 16) ? (10 + i) : ((i * 37) % V);
+    hist[20] = -5;
+    hist[21] = V + 10;
+    hist[50] = -1;
+    hist[51] = V;
+    hist[78] = 5;
+    hist[79] = 5; /* duplicate */
+
+    const int ks[3] = { 1, 40, 256 };
+    const float rps[2] = { 1.0f, 1.25f };
+    const float temps[2] = { 0.0f, 0.7f };
+
+    /* 1. Full parity vs independent brute-force reference + tripi_engine_sample across ST/MT & 3 distributions */
+    for (int mt = 0; mt < 2; mt++) {
+        if (mt == 1) EXPECT(fn_init(4, NULL) == 0, "W2 init 4-worker pool");
+        for (int dist = 0; dist < 3; dist++) {
+            for (int v = 0; v < V; v++) {
+                uint8_t *row = emb + (size_t)v * row_bytes;
+                for (int b = 0; b < nb; b++) {
+                    uint8_t *blk = row + (size_t)b * 34u;
+                    uint16_t sc = (dist == 1) ? sml_h : one_h;
+                    memcpy(blk, &sc, 2);
+                    int8_t *qs = (int8_t *)(blk + 2);
+                    if (dist == 0) {
+                        int8_t base = (v == 5 || v == 1337 || v == 3999) ? 90 : (int8_t)(((v * 17 + b * 31) % 61) - 30);
+                        for (int j = 0; j < 32; j++) qs[j] = (int8_t)((base + ((j * 5 + v) % 7) - 3));
+                    } else if (dist == 1) {
+                        for (int j = 0; j < 32; j++) qs[j] = 12;
+                    } else {
+                        int8_t lvl = (int8_t)((v % 6) * 15 - 30);
+                        for (int j = 0; j < 32; j++) qs[j] = lvl;
+                    }
+                }
+            }
+            fn_logits(emb, hn, V, H, full);
+
+            for (int ki = 0; ki < 3; ki++) {
+                int k = ks[ki];
+                for (int ri = 0; ri < 2; ri++) {
+                    float rp = rps[ri];
+                    int32_t tids[256], ref_ids[256];
+                    float   tvals[256], ref_vals[256];
+                    int got = fn_topk(emb, hn, V, H, k, rp, hist, 80, tids, tvals);
+                    int rgot = w2_ref_rank_topk(full, V, k, rp, hist, 80, ref_ids, ref_vals);
+                    EXPECT(got == k && rgot == k, "W2 got=%d rgot=%d k=%d", got, rgot, k);
+                    for (int j = 0; j < got; j++) {
+                        EXPECT(tids[j] == ref_ids[j] &&
+                               memcmp(&tvals[j], &ref_vals[j], sizeof(float)) == 0,
+                               "W2 candidate bit mismatch mt=%d dist=%d k=%d rp=%.2f j=%d (id %d vs %d, val %.6g vs %.6g)",
+                               mt, dist, k, rp, j, tids[j], ref_ids[j], tvals[j], ref_vals[j]);
+                    }
+                    for (int ti = 0; ti < 2; ti++) {
+                        TriPiGenParams gp;
+                        tripi_gen_params_default(&gp);
+                        gp.temperature = temps[ti];
+                        gp.top_k = k;
+                        gp.top_p = 0.92f;
+                        gp.repeat_penalty = rp;
+                        for (uint64_t seed = 101; seed <= 105; seed++) {
+                            uint64_t r_ref = seed, r_full = seed, r_fused = seed;
+                            int32_t tok_ref   = w2_ref_sample_topk(ref_ids, ref_vals, rgot, gp.temperature, gp.top_p, &r_ref);
+                            int32_t tok_full  = tripi_engine_sample(full, V, &gp, &r_full, hist, 80);
+                            int32_t tok_fused = tripi_engine_sample_topk(tids, tvals, got, V, &gp, &r_fused);
+                            EXPECT(tok_full == tok_ref && tok_fused == tok_ref &&
+                                   r_full == r_ref && r_fused == r_ref,
+                                   "W2 parity mismatch mt=%d dist=%d k=%d rp=%.2f T=%.1f seed=%llu (ref=%d full=%d fused=%d)",
+                                   mt, dist, k, rp, temps[ti], (unsigned long long)seed, tok_ref, tok_full, tok_fused);
+                        }
+                    }
+                }
+            }
+            for (int fk = 0; fk <= 257; fk += 257) {
+                TriPiGenParams gp;
+                tripi_gen_params_default(&gp);
+                gp.temperature = 0.7f; gp.top_k = fk; gp.top_p = 0.95f; gp.repeat_penalty = 1.15f;
+                uint64_t r1 = 777, r2 = 777;
+                int32_t t1 = tripi_engine_sample(full, V, &gp, &r1, hist, 80);
+                int32_t t2 = tripi_engine_sample(full, V, &gp, &r2, hist, 80);
+                EXPECT(t1 == t2 && r1 == r2 && t1 >= 0 && t1 < V, "W2 full-path k=%d deterministic", fk);
+            }
+        }
+        if (mt == 1) fn_shut();
+    }
+
+    /* 2. Small-V edge cases (V < k and V == k) */
+    const int small_vs[2] = { 13, 40 };
+    for (int si = 0; si < 2; si++) {
+        int sv = small_vs[si];
+        fn_logits(emb, hn, sv, H, full);
+        int32_t tids[64], rids[64];
+        float   tvals[64], rvals[64];
+        int got  = fn_topk(emb, hn, sv, H, 40, 1.2f, hist, 80, tids, tvals);
+        int rgot = w2_ref_rank_topk(full, sv, 40, 1.2f, hist, 80, rids, rvals);
+        EXPECT(got == sv && rgot == sv, "W2 small-V sv=%d got=%d", sv, got);
+        for (int j = 0; j < got; j++) {
+            EXPECT(tids[j] == rids[j] && memcmp(&tvals[j], &rvals[j], sizeof(float)) == 0,
+                   "W2 small-V bit mismatch sv=%d j=%d", sv, j);
+        }
+        TriPiGenParams gp;
+        tripi_gen_params_default(&gp);
+        gp.temperature = 0.7f; gp.top_k = 40; gp.top_p = 0.9f; gp.repeat_penalty = 1.2f;
+        uint64_t rf = 999, rt = 999;
+        int32_t tf = tripi_engine_sample(full, sv, &gp, &rf, hist, 80);
+        int32_t tt = tripi_engine_sample_topk(tids, tvals, got, sv, &gp, &rt);
+        EXPECT(tf == tt && rf == rt, "W2 small-V sample parity sv=%d (%d vs %d)", sv, tf, tt);
+    }
+
+    /* 3. Non-finite (mixed NaN, all NaN, +Inf/-Inf) total-order parity across fused + full + greedy + softmax */
+    {
+        float hn_pos[64];
+        for (int i = 0; i < H; i++) hn_pos[i] = 1.0f;
+        const int nv = 6;
+        /* Case 3a: [NaN, 2.0, 1.0, NaN, 2.0, -1.0] -> exact order: id1(2.0), id4(2.0), id2(1.0), id5(-1.0), id0(NaN), id3(NaN) */
+        const uint16_t sc_mix[6] = { qnan_h, one_h, one_h, qnan_h, one_h, one_h };
+        const int8_t   qs_mix[6] = { 1, 2, 1, 1, 2, -1 };
+        for (int v = 0; v < nv; v++) {
+            uint8_t *row = emb + (size_t)v * row_bytes;
+            for (int b = 0; b < nb; b++) {
+                uint8_t *blk = row + (size_t)b * 34u;
+                memcpy(blk, &sc_mix[v], 2);
+                memset(blk + 2, (b == 0) ? (uint8_t)qs_mix[v] : 0, 32);
+            }
+        }
+        fn_logits(emb, hn_pos, nv, H, full);
+        int32_t tids[8], rids[8];
+        float   tvals[8], rvals[8];
+        int32_t nan_hist[2] = { 0, 1 };
+        for (int ki = 0; ki < 2; ki++) {
+            int k = (ki == 0) ? 1 : nv;
+            int got  = fn_topk(emb, hn_pos, nv, H, k, 1.25f, nan_hist, 2, tids, tvals);
+            int rgot = w2_ref_rank_topk(full, nv, k, 1.25f, nan_hist, 2, rids, rvals);
+            EXPECT(got == k && rgot == k, "W2 mixed-NaN got=%d k=%d", got, k);
+            for (int j = 0; j < got; j++) {
+                EXPECT(tids[j] == rids[j] &&
+                       ((isnan(tvals[j]) && isnan(rvals[j])) ||
+                        memcmp(&tvals[j], &rvals[j], sizeof(float)) == 0),
+                       "W2 mixed-NaN rank mismatch k=%d j=%d (%d vs %d)", k, j, tids[j], rids[j]);
+            }
+            for (int ti = 0; ti < 2; ti++) {
+                TriPiGenParams gp;
+                tripi_gen_params_default(&gp);
+                gp.temperature = (ti == 0) ? 0.0f : 0.7f;
+                gp.top_k = k; gp.top_p = 0.95f; gp.repeat_penalty = 1.25f;
+                uint64_t r1 = 55, r2 = 55;
+                int32_t t1 = tripi_engine_sample(full, nv, &gp, &r1, nan_hist, 2);
+                int32_t t2 = tripi_engine_sample_topk(tids, tvals, got, nv, &gp, &r2);
+                EXPECT(t1 == t2 && r1 == r2 &&
+                       ((ti == 0 && t1 == rids[0]) || (ti == 1 && !isnan(full[t1]))),
+                       "W2 mixed-NaN sample parity k=%d T=%.1f (%d vs %d)", k, gp.temperature, t1, t2);
+            }
+        }
+        /* Case 3b: All-NaN & +Inf/-Inf deterministic smallest-ID fallback */
+        const uint16_t edge_sc[3][4] = {
+            { qnan_h, qnan_h, qnan_h, qnan_h },
+            { pinf_h, pinf_h, one_h,  ninf_h },
+            { ninf_h, ninf_h, ninf_h, ninf_h }
+        };
+        for (int ci = 0; ci < 3; ci++) {
+            for (int v = 0; v < 4; v++) {
+                uint8_t *row = emb + (size_t)v * row_bytes;
+                for (int b = 0; b < nb; b++) {
+                    uint8_t *blk = row + (size_t)b * 34u;
+                    memcpy(blk, &edge_sc[ci][v], 2);
+                    memset(blk + 2, 1, 32);
+                }
+            }
+            fn_logits(emb, hn_pos, 4, H, full);
+            int got = fn_topk(emb, hn_pos, 4, H, 4, 1.0f, NULL, 0, tids, tvals);
+            EXPECT(got == 4 && tids[0] == 0, "W2 nonfinite ci=%d top0=%d", ci, tids[0]);
+            for (int ti = 0; ti < 2; ti++) {
+                TriPiGenParams gp;
+                tripi_gen_params_default(&gp);
+                gp.temperature = (ti == 0) ? 0.0f : 0.7f;
+                gp.top_k = 4; gp.top_p = 0.95f; gp.repeat_penalty = 1.0f;
+                uint64_t r1 = 88, r2 = 88;
+                int32_t t1 = tripi_engine_sample(full, 4, &gp, &r1, NULL, 0);
+                int32_t t2 = tripi_engine_sample_topk(tids, tvals, got, 4, &gp, &r2);
+                EXPECT(t1 == 0 && t2 == 0 && r1 == r2, "W2 nonfinite sample ci=%d T=%.1f (%d vs %d)", ci, gp.temperature, t1, t2);
+            }
+            /* Full-vocab Case B (top_k=0) must also deterministically return 0 */
+            TriPiGenParams gpf;
+            tripi_gen_params_default(&gpf);
+            gpf.temperature = 0.7f; gpf.top_k = 0; gpf.top_p = 0.95f;
+            uint64_t r3 = 88;
+            int32_t t3 = tripi_engine_sample(full, 4, &gpf, &r3, NULL, 0);
+            EXPECT(t3 == 0 && r3 != 88, "W2 nonfinite full-vocab ci=%d tok=%d", ci, t3);
+        }
+        /* Case 3c: Leading NaN with exact zero RNG draw must NEVER select NaN token 0 */
+        {
+            float l_nan0[2] = { NAN, 1.0f };
+            TriPiGenParams gp0;
+            tripi_gen_params_default(&gp0);
+            gp0.temperature = 1.0f; gp0.top_k = 0; gp0.top_p = 1.0f;
+            uint64_t s0 = 0x61c8864680b583ebULL;
+            int32_t t0 = tripi_engine_sample(l_nan0, 2, &gp0, &s0, NULL, 0);
+            EXPECT(t0 == 1, "W2 leading NaN zero-draw must pick finite token 1 (got %d)", t0);
+        }
+        /* Case 3d: v2_verify_stochastic_batch top_k=100 strictly stays within top-100 & +Inf selects id=0 */
+        {
+            float v2l[2 * 320];
+            for (int r = 0; r < 2; r++) {
+                for (int v = 0; v < 320; v++) v2l[r * 320 + v] = (v < 100) ? 2.0f : 1.0f;
+            }
+            int32_t kd[1] = { 1 }, dtok[1] = { 250 }, tk100[1] = { 100 };
+            int32_t nacc[1] = { 0 }, bonus[1] = { -1 };
+            float tm[1] = { 1.0f }, tp[1] = { 1.0f };
+            uint64_t vr[1] = { 12345ULL };
+            /* Draft token 250 is outside top-100 -> must NEVER be accepted, bonus must be in [0..99]! */
+            EXPECT(tripi_v2_verify_stochastic_batch_f32(1, 320, 2, 1, 0, v2l, kd, dtok, NULL, NULL,
+                                                        tm, tk100, tp, vr, nacc, bonus) == 0,
+                   "W2 v2 stoch verify top_k=100 rc");
+            EXPECT(nacc[0] == 0 && bonus[0] >= 0 && bonus[0] < 100,
+                   "W2 v2 stoch top_k=100 leaked outside top-k (nacc=%d bonus=%d)", nacc[0], bonus[0]);
+
+            float inf_l[2 * 8] = { INFINITY, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+                                   INFINITY, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
+            int32_t d0[1] = { 1 }, tk4[1] = { 4 };
+            nacc[0] = 0; bonus[0] = -1; vr[0] = 777ULL;
+            EXPECT(tripi_v2_verify_stochastic_batch_f32(1, 8, 2, 1, 0, inf_l, kd, d0, NULL, NULL,
+                                                        tm, tk4, tp, vr, nacc, bonus) == 0,
+                   "W2 v2 stoch +Inf rc");
+            EXPECT(nacc[0] == 0 && bonus[0] == 0,
+                   "W2 v2 stoch +Inf must select id=0 (nacc=%d bonus=%d)", nacc[0], bonus[0]);
+
+            /* Leading NaN in wide full-vocab (V=320, top_k=0, top_p=1) must not poison rsum to V-1 */
+            float nan_wide[2 * 320];
+            for (int r = 0; r < 2; r++) {
+                nan_wide[r * 320 + 0] = NAN;
+                for (int v = 1; v < 320; v++) nan_wide[r * 320 + v] = 0.0f;
+            }
+            int32_t tk0[1] = { 0 }, dnan[1] = { 0 };
+            int seen_non_last = 0;
+            for (uint64_t sd = 1; sd <= 8; sd++) {
+                nacc[0] = 0; bonus[0] = -1; vr[0] = sd;
+                EXPECT(tripi_v2_verify_stochastic_batch_f32(1, 320, 2, 1, 0, nan_wide, kd, dnan, NULL, NULL,
+                                                            tm, tk0, tp, vr, nacc, bonus) == 0,
+                       "W2 v2 stoch wide-NaN rc");
+                EXPECT(nacc[0] == 0 && bonus[0] >= 1 && bonus[0] < 320,
+                       "W2 v2 stoch wide-NaN picked invalid tok=%d", bonus[0]);
+                if (bonus[0] != 319) seen_non_last = 1;
+            }
+            EXPECT(seen_non_last == 1, "W2 v2 stoch wide-NaN stuck on last token 319");
+        }
+    }
+
+    /* 4. Owner-checked tripi_v2_restore_caller_affinity() regression (M1) */
+    {
+        cpu_set_t orig_mask, after_mask;
+        CPU_ZERO(&orig_mask); CPU_ZERO(&after_mask);
+        if (pthread_getaffinity_np(pthread_self(), sizeof(orig_mask), &orig_mask) == 0 &&
+            CPU_COUNT(&orig_mask) >= 2) {
+            int cpus2[2] = { 0, 1 };
+            int found = 0;
+            for (int c = 0; c < CPU_SETSIZE && found < 2; c++) {
+                if (CPU_ISSET(c, &orig_mask)) cpus2[found++] = c;
+            }
+            EXPECT(tripi_v2_init_pool(2, cpus2) == 0, "W2 v2 pool init for affinity check");
+            /* Cross-thread restore call must NOT clobber helper thread's affinity */
+            W2AffProbe pr;
+            memset(&pr, 0, sizeof(pr));
+            pr.pin_cpu = cpus2[0];
+            pthread_t th;
+            EXPECT(pthread_create(&th, NULL, w2_other_thread_restore_fn, &pr) == 0, "W2 spawn aff probe");
+            pthread_join(th, NULL);
+            EXPECT(pr.rc_get0 == 0 && pr.rc_get1 == 0 && CPU_EQUAL(&pr.before, &pr.after),
+                   "W2 cross-thread restore must not clobber other thread affinity");
+            /* Owner restore must recover full original mask */
+            tripi_v2_restore_caller_affinity();
+            EXPECT(pthread_getaffinity_np(pthread_self(), sizeof(after_mask), &after_mask) == 0 &&
+                   CPU_EQUAL(&orig_mask, &after_mask),
+                   "W2 owner restore recovered original CPU mask");
+            tripi_v2_shutdown();
+        }
+    }
+
+    free(emb); free(hn); free(full);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *filter = NULL;
     for (int a = 1; a < argc; a++) {
@@ -5503,6 +5954,7 @@ int main(int argc, char **argv) {
         { "q3k_fast_slice_alignment",     test_q3k_fast_slice_alignment },
         { "iq1m_fast_and_q2k_smmla",      test_iq1m_fast_and_q2k_smmla },
         { "f22_gqa_m1_flashdecoding",     test_f22_gqa_m1_flashdecoding },
+        { "w2_fused_topk_parity",         test_w2_fused_topk_parity },
         { "gguf_tokenizer_utf8_chat",     test_gguf_and_tokenizer },
         { "recall_mongreldb_a520",        test_recall_mongreldb },
         { "recall_linear_concurrent_f3",  test_recall_linear_concurrent_f3 },
