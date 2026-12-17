@@ -7,7 +7,7 @@
  *   3. TriPi v4 runtime lifecycle, resource counters, MXFP4/FP8/Tree validation
  *   4. Hardware CRC32C & NVMe StreamStore bounded lifecycle
  *   5. GGUF single & multi-shard reader + BPE/SPM tokenizer roundtrip & streaming UTF-8
- *   6. Cortex-A520 MongrelDB v0.70.0 Recall ingest, FM-index, and Sparse BM25 query
+ *   6. Cortex-A520 MongrelDB v0.70.1 Recall ingest, FM-index, and Sparse BM25 query
  *   7. Pure-C Dense GQA & MoE inference determinism, stop strings, and sampling seed parity
  *   8. Pure-C HTTP/1.1 + SSE Server (health, auth, models, recall, chat, SSE, metrics, SIGTERM)
  */
@@ -254,59 +254,6 @@ static int test_pld(void) {
     EXPECT(src == 1 && got >= 2 && out[0] == 777 && out[1] == 888, "L1 priority over L2");
 
     tripi_pld_destroy(pld);
-    return 0;
-}
-
-/* ============================================================================
- * 3. TriPi v4 Runtime Lifecycle, Quant, and Tree Validation Tests
- * ============================================================================ */
-static int test_v4_runtime(void) {
-    EXPECT(tripi_v4_abi_version() == TRIPI_V4_ABI_VERSION, "v4 ABI version");
-
-    TriPiRuntimeConfig cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.abi_version  = TRIPI_V4_ABI_VERSION;
-    cfg.struct_size  = sizeof(cfg);
-    cfg.worker_count = 4;
-    cfg.cpu_ids[0] = 9; cfg.cpu_ids[1] = 10; cfg.cpu_ids[2] = 11; cfg.cpu_ids[3] = 5;
-
-    TriPiRuntime *rt = NULL;
-    EXPECT(tripi_runtime_create(&cfg, &rt) == TRIPI_OK && rt != NULL, "v4 runtime create");
-    TriPiRuntimeStats st;
-    EXPECT(tripi_runtime_stats(rt, &st) == TRIPI_OK, "v4 runtime stats");
-    EXPECT(st.worker_count == 4 && st.live_models == 0, "v4 initial stats");
-
-    /* MXFP4 dequant & dot check (all-zero block = 0.0) */
-    uint8_t mxfp4_zero[17];
-    memset(mxfp4_zero, 0, sizeof(mxfp4_zero));
-    mxfp4_zero[0] = 127; /* E8M0 scale = 1.0 */
-    float dst32[32], x32[32];
-    for (int i = 0; i < 32; i++) x32[i] = 1.0f;
-    EXPECT(tripi_v4_mxfp4_dequant_row(mxfp4_zero, 32, dst32) == TRIPI_OK, "mxfp4 dequant");
-    EXPECT(fabsf(tripi_v4_mxfp4_dot_f32(mxfp4_zero, x32, 32)) < 1e-6f, "mxfp4 dot zero");
-
-    /* FP8 E4M3 dequant check (0x38 = 1.0) */
-    uint8_t fp8[4] = { 0x38, 0xB8, 0x00, 0x40 }; /* 1.0, -1.0, 0.0, 2.0 */
-    float fp8_out[4];
-    EXPECT(tripi_v4_fp8_e4m3_dequant(fp8, 4, 1.0f, fp8_out) == TRIPI_OK, "fp8 e4m3 dequant");
-    EXPECT(fabsf(fp8_out[0] - 1.0f) < 1e-5f && fabsf(fp8_out[1] + 1.0f) < 1e-5f && fabsf(fp8_out[3] - 2.0f) < 1e-5f,
-           "fp8 e4m3 values");
-
-    /* Tree verify validator check */
-    TriPiVerifyTree tree;
-    memset(&tree, 0, sizeof(tree));
-    tree.count = 4;
-    tree.parent[0] = -1; tree.parent[1] = 0; tree.parent[2] = 1; tree.parent[3] = 0;
-    tree.depth[0]  = 0;  tree.depth[1]  = 1; tree.depth[2]  = 2; tree.depth[3]  = 1;
-    tree.ancestor_mask[0] = 0x1;
-    tree.ancestor_mask[1] = 0x3;
-    tree.ancestor_mask[2] = 0x7;
-    tree.ancestor_mask[3] = 0x9;
-    EXPECT(tripi_v4_verify_tree_validate(&tree) == TRIPI_OK, "valid verify tree");
-    tree.parent[1] = 2; /* cycle / non-topological -> must reject */
-    EXPECT(tripi_v4_verify_tree_validate(&tree) != TRIPI_OK, "invalid verify tree rejected");
-
-    tripi_runtime_destroy(rt);
     return 0;
 }
 
@@ -680,7 +627,7 @@ static int test_gguf_and_tokenizer(void) {
 }
 
 /* ============================================================================
- * 6. Cortex-A520 MongrelDB v0.70.0 Recall Store Test
+ * 6. Cortex-A520 MongrelDB v0.70.1 Recall Store Test
  * ============================================================================ */
 static int test_recall_mongreldb(void) {
     char db_dir[] = "/tmp/tripi_ctest_recall_XXXXXX";
@@ -1017,63 +964,6 @@ cleanup:
     snprintf(cmd, sizeof(cmd), "rm -rf %s", recall_dir);
     (void)system(cmd);
     return rc;
-}
-
-/* ============================================================================
- * 9. Pure-C NPU q4m Weight Packer Byte-Exact Verification
- * ============================================================================ */
-static int test_npu_q4m_packer(void) {
-    char root[512], gguf_p[1024], ref_p[1024];
-    resolve_models_root(root, sizeof(root));
-    snprintf(gguf_p, sizeof(gguf_p), "%s/bench_models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", root);
-    snprintf(ref_p,  sizeof(ref_p),  "%s/qwen4-gsq-rco-npu/L0_gate.bin", root);
-    char pack_bin[1280];
-    test_resolve_bin("tripi-pack-npu", pack_bin, sizeof(pack_bin));
-    if (!path_is_file(gguf_p) || !path_is_file(ref_p) || !path_is_file(pack_bin)) {
-        g_skip++;
-        return 0;
-    }
-
-    char out_dir[] = "/tmp/tripi_npu_pack_test_XXXXXX";
-    EXPECT(mkdtemp(out_dir) != NULL, "mkdtemp npu pack dir");
-    char cmd[512];
-    const char *pack_argv[] = { pack_bin, "-m", gguf_p, "-o", out_dir, "--split-e", "2", "--max-layers", "1", NULL };
-    int rc = run_argv_ok(pack_argv, NULL);
-    if (rc != 0) {
-        snprintf(cmd, sizeof(cmd), "rm -rf %s", out_dir);
-        (void)system(cmd);
-        EXPECT(false, "tripi-pack-npu exited with %d", rc);
-    }
-
-    char gen_p[1024];
-    snprintf(gen_p, sizeof(gen_p), "%s/L0_gate.bin", out_dir);
-    FILE *fg = fopen(gen_p, "rb");
-    FILE *fr = fopen(ref_p, "rb");
-    EXPECT(fg && fr, "open generated & reference L0_gate.bin");
-    fseek(fg, 0, SEEK_END);
-    long sz = ftell(fg);
-    rewind(fg);
-    EXPECT(sz == 2 * 675840L, "expected 2 * 675840 bytes (got %ld)", sz);
-
-    uint8_t *bg = (uint8_t *)malloc((size_t)sz);
-    uint8_t *br = (uint8_t *)malloc((size_t)sz);
-    size_t rg = fread(bg, 1, (size_t)sz, fg);
-    size_t rr = fread(br, 1, (size_t)sz, fr);
-    fclose(fg);
-    fclose(fr);
-
-    int diff_bytes = 0;
-    for (long i = 0; i < sz; i++) {
-        if (bg[i] != br[i]) diff_bytes++;
-    }
-    free(bg);
-    free(br);
-    snprintf(cmd, sizeof(cmd), "rm -rf %s", out_dir);
-    (void)system(cmd);
-
-    EXPECT(rg == (size_t)sz && rr == (size_t)sz && diff_bytes == 0,
-           "Pure-C q4m packer must be 100%% byte-identical to reference (diff_bytes=%d)", diff_bytes);
-    return 0;
 }
 
 /* ============================================================================
@@ -1430,11 +1320,17 @@ static int test_planner_policy_mem_0c(void) {
     tripi_planner_select_cpus(TRIPI_CPU_PHASE_MOE_DECODE, 0, &p_moe);
     tripi_planner_select_cpus(TRIPI_CPU_PHASE_COOP_3WAY,  0, &p_coop);
     EXPECT(p_tiny.n_threads >= 1 && p_moe.n_threads >= 1 && p_coop.n_threads >= 1, "valid CPU plans");
+
+    /* The planner falls back to device-tree IDs when topology detection fails. */
+    const TriPiCpuTopo *topo = tripi_cpu_topo();
+    if (p_moe.is_cix_p1 && topo->valid) {
+        EXPECT(p_coop.n_threads == 7 && p_coop.cpu_ids[0] == tripi_cpu_topo()->workers[0], "CIX P1 coop uses 7x A720 (device tree: {9..11,5..8})");
+    } else if (p_moe.is_cix_p1) {
+        EXPECT(p_coop.n_threads == 7 && p_coop.cpu_ids[0] == 9, "CIX P1 coop uses the device-tree fallback");
+    }
     if (p_moe.is_cix_p1) {
-        const TriPiCpuTopo *topo = tripi_cpu_topo(); /* legacy device-tree ids apply when detection is invalid */
         EXPECT(p_tiny.n_threads == 6, "CIX P1 tiny dense uses 6x A720");
         EXPECT(p_moe.n_threads == 8, "CIX P1 MoE uses 8x A720");
-        EXPECT(p_coop.n_threads == 7 && p_coop.cpu_ids[0] == (topo->valid ? topo->workers[0] : 9), "CIX P1 coop uses 7x A720 (device tree: {9..11,5..8})");
         EXPECT(p_moe.vk_submit_cpu != p_moe.npu_host_cpu, "Vulkan and NPU host CPUs must not collide");
         EXPECT(p_coop.npu_host_cpu == (topo->valid ? topo->host : 0) && p_coop.vk_submit_cpu == (topo->valid ? topo->vk : 1), "3-way coop NPU host and Vulkan submit follow the detected layout (device tree: cpu0, cpu1)");
     }
@@ -1611,9 +1507,13 @@ static int test_planner_policy_mem_0c(void) {
         int32_t np = tripi_tok_encode(tok, "Cache locality on ARM:", 22, -1, true, &pids);
         EXPECT(np > 0, "encode prompt");
 
-        /* Invalid per-request policy must fail cleanly */
+        /* Invalid per-request policy must fail cleanly; default C API & AUTO without native MTP stay OFF */
         TriPiGenParams bgp;
         tripi_gen_params_default(&bgp);
+        EXPECT(bgp.mtp_policy == TRIPI_POLICY_OFF && !tripi_engine_mtp_enabled(eng, &bgp),
+               "C API default mtp_policy must be OFF");
+        bgp.mtp_policy = TRIPI_POLICY_AUTO;
+        EXPECT(!tripi_engine_mtp_enabled(eng, &bgp), "AUTO without native MTP tensors must stay false");
         bgp.mtp_policy = 5;
         EXPECT(tripi_engine_generate_ids(eng, pids, np, &bgp, NULL, NULL, NULL, NULL, NULL) < 0,
                "invalid mtp_policy=5 must reject");
@@ -1658,6 +1558,116 @@ static int test_planner_policy_mem_0c(void) {
         free(pids);
         tripi_engine_destroy(eng);
     }
+    return 0;
+}
+
+/* ============================================================================
+ * 3. TriPi v4 Runtime Lifecycle, Quant, and Tree Validation Tests
+ * ============================================================================ */
+static int test_v4_runtime(void) {
+    EXPECT(tripi_v4_abi_version() == TRIPI_V4_ABI_VERSION, "v4 ABI version");
+
+    TriPiRuntimeConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.abi_version  = TRIPI_V4_ABI_VERSION;
+    cfg.struct_size  = sizeof(cfg);
+    cfg.worker_count = 4;
+    cfg.cpu_ids[0] = 9; cfg.cpu_ids[1] = 10; cfg.cpu_ids[2] = 11; cfg.cpu_ids[3] = 5;
+
+    TriPiRuntime *rt = NULL;
+    EXPECT(tripi_runtime_create(&cfg, &rt) == TRIPI_OK && rt != NULL, "v4 runtime create");
+    TriPiRuntimeStats st;
+    EXPECT(tripi_runtime_stats(rt, &st) == TRIPI_OK, "v4 runtime stats");
+    EXPECT(st.worker_count == 4 && st.live_models == 0, "v4 initial stats");
+
+    /* MXFP4 dequant & dot check (all-zero block = 0.0) */
+    uint8_t mxfp4_zero[17];
+    memset(mxfp4_zero, 0, sizeof(mxfp4_zero));
+    mxfp4_zero[0] = 127; /* E8M0 scale = 1.0 */
+    float dst32[32], x32[32];
+    for (int i = 0; i < 32; i++) x32[i] = 1.0f;
+    EXPECT(tripi_v4_mxfp4_dequant_row(mxfp4_zero, 32, dst32) == TRIPI_OK, "mxfp4 dequant");
+    EXPECT(fabsf(tripi_v4_mxfp4_dot_f32(mxfp4_zero, x32, 32)) < 1e-6f, "mxfp4 dot zero");
+
+    /* FP8 E4M3 dequant check (0x38 = 1.0) */
+    uint8_t fp8[4] = { 0x38, 0xB8, 0x00, 0x40 }; /* 1.0, -1.0, 0.0, 2.0 */
+    float fp8_out[4];
+    EXPECT(tripi_v4_fp8_e4m3_dequant(fp8, 4, 1.0f, fp8_out) == TRIPI_OK, "fp8 e4m3 dequant");
+    EXPECT(fabsf(fp8_out[0] - 1.0f) < 1e-5f && fabsf(fp8_out[1] + 1.0f) < 1e-5f && fabsf(fp8_out[3] - 2.0f) < 1e-5f,
+           "fp8 e4m3 values");
+
+    /* Tree verify validator check */
+    TriPiVerifyTree tree;
+    memset(&tree, 0, sizeof(tree));
+    tree.count = 4;
+    tree.parent[0] = -1; tree.parent[1] = 0; tree.parent[2] = 1; tree.parent[3] = 0;
+    tree.depth[0]  = 0;  tree.depth[1]  = 1; tree.depth[2]  = 2; tree.depth[3]  = 1;
+    tree.ancestor_mask[0] = 0x1;
+    tree.ancestor_mask[1] = 0x3;
+    tree.ancestor_mask[2] = 0x7;
+    tree.ancestor_mask[3] = 0x9;
+    EXPECT(tripi_v4_verify_tree_validate(&tree) == TRIPI_OK, "valid verify tree");
+    tree.parent[1] = 2; /* cycle / non-topological -> must reject */
+    EXPECT(tripi_v4_verify_tree_validate(&tree) != TRIPI_OK, "invalid verify tree rejected");
+
+    tripi_runtime_destroy(rt);
+    return 0;
+}
+
+/* ============================================================================
+ * 9. Pure-C NPU q4m Weight Packer Byte-Exact Verification
+ * ============================================================================ */
+static int test_npu_q4m_packer(void) {
+    char root[512], gguf_p[1024], ref_p[1024];
+    resolve_models_root(root, sizeof(root));
+    snprintf(gguf_p, sizeof(gguf_p), "%s/bench_models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", root);
+    snprintf(ref_p,  sizeof(ref_p),  "%s/qwen4-gsq-rco-npu/L0_gate.bin", root);
+    char pack_bin[1280];
+    test_resolve_bin("tripi-pack-npu", pack_bin, sizeof(pack_bin));
+    if (!path_is_file(gguf_p) || !path_is_file(ref_p) || !path_is_file(pack_bin)) {
+        g_skip++;
+        return 0;
+    }
+
+    char out_dir[] = "/tmp/tripi_npu_pack_test_XXXXXX";
+    EXPECT(mkdtemp(out_dir) != NULL, "mkdtemp npu pack dir");
+    char cmd[512];
+    const char *pack_argv[] = { pack_bin, "-m", gguf_p, "-o", out_dir, "--split-e", "2", "--max-layers", "1", NULL };
+    int rc = run_argv_ok(pack_argv, NULL);
+    if (rc != 0) {
+        snprintf(cmd, sizeof(cmd), "rm -rf %s", out_dir);
+        (void)system(cmd);
+        EXPECT(false, "tripi-pack-npu exited with %d", rc);
+    }
+
+    char gen_p[1024];
+    snprintf(gen_p, sizeof(gen_p), "%s/L0_gate.bin", out_dir);
+    FILE *fg = fopen(gen_p, "rb");
+    FILE *fr = fopen(ref_p, "rb");
+    EXPECT(fg && fr, "open generated & reference L0_gate.bin");
+    fseek(fg, 0, SEEK_END);
+    long sz = ftell(fg);
+    rewind(fg);
+    EXPECT(sz == 2 * 675840L, "expected 2 * 675840 bytes (got %ld)", sz);
+
+    uint8_t *bg = (uint8_t *)malloc((size_t)sz);
+    uint8_t *br = (uint8_t *)malloc((size_t)sz);
+    size_t rg = fread(bg, 1, (size_t)sz, fg);
+    size_t rr = fread(br, 1, (size_t)sz, fr);
+    fclose(fg);
+    fclose(fr);
+
+    int diff_bytes = 0;
+    for (long i = 0; i < sz; i++) {
+        if (bg[i] != br[i]) diff_bytes++;
+    }
+    free(bg);
+    free(br);
+    snprintf(cmd, sizeof(cmd), "rm -rf %s", out_dir);
+    (void)system(cmd);
+
+    EXPECT(rg == (size_t)sz && rr == (size_t)sz && diff_bytes == 0,
+           "Pure-C q4m packer must be 100%% byte-identical to reference (diff_bytes=%d)", diff_bytes);
     return 0;
 }
 
@@ -1924,16 +1934,160 @@ static int test_spec_parity_sampler_1a(void) {
             gp_mtp.mtp_k = 3;
             gp_mtp.max_pf_chunk = 1; /* Explicit physical chunk size = 1 seam test! */
 
-            int32_t *o_plain = NULL, *o_mtp = NULL;
-            int n_plain = 0, n_mtp = 0;
-            TriPiGenStats st_mtp;
-            EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp_plain, NULL, NULL, &o_plain, &n_plain, NULL) == 0, "Qwen4 plain");
+            int32_t *o_plain = NULL, *o_mtp = NULL, *o_auto = NULL;
+            int n_plain = 0, n_mtp = 0, n_auto = 0;
+            TriPiGenStats st_plain, st_mtp, st_auto;
+            EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp_plain, NULL, NULL, &o_plain, &n_plain, &st_plain) == 0, "Qwen4 plain");
             EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp_mtp,   NULL, NULL, &o_mtp,   &n_mtp,   &st_mtp) == 0, "Qwen4 MTP chunk=1");
             EXPECT(n_plain == n_mtp, "Qwen4 MTP count (%d vs %d)", n_plain, n_mtp);
             for (int i = 0; i < n_plain; i++) {
                 EXPECT(o_plain[i] == o_mtp[i], "Qwen4 MTP chunk=1 parity mismatch at tok %d (%d vs %d)", i, o_plain[i], o_mtp[i]);
             }
-            free(o_plain); free(o_mtp); free(pids);
+
+            /* Auto-MTP (MTP-only, PLD disabled): exact parity + length finish_reason + guards */
+            TriPiGenParams gp_auto = gp_plain;
+            gp_auto.mtp_policy = TRIPI_POLICY_AUTO;
+            gp_auto.use_pld    = false;
+            gp_auto.pld_policy = TRIPI_POLICY_OFF;
+            gp_auto.mtp_k      = 3;
+            EXPECT(tripi_engine_mtp_enabled(eng, &gp_auto), "Qwen4 built-in MTP must enable under AUTO");
+            EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp_auto, NULL, NULL, &o_auto, &n_auto, &st_auto) == 0,
+                   "Qwen4 AUTO MTP-only");
+            EXPECT(n_auto == n_plain && st_auto.drafted > 0 && st_auto.accepted > 0 &&
+                   st_auto.pld_l1_accepted == 0 && st_auto.pld_l2_accepted == 0,
+                   "Qwen4 AUTO MTP-only drafted=%llu accepted=%llu pld=%llu/%llu",
+                   (unsigned long long)st_auto.drafted, (unsigned long long)st_auto.accepted,
+                   (unsigned long long)st_auto.pld_l1_accepted,
+                   (unsigned long long)st_auto.pld_l2_accepted);
+            for (int i = 0; i < n_plain; i++) {
+                EXPECT(o_plain[i] == o_auto[i], "Qwen4 AUTO MTP-only parity mismatch at tok %d (%d vs %d)", i, o_plain[i], o_auto[i]);
+            }
+            /* Sweep consecutive max_new budgets to guarantee hitting an accepted draft exactly at budget */
+            bool hit_length_check = false;
+            for (int b = 4; b <= 9 && b <= n_plain; b++) {
+                if (tripi_tok_is_eos(tripi_engine_tokenizer(eng), o_plain[b - 1])) continue;
+                TriPiGenParams gp_len = gp_auto;
+                gp_len.max_new = b;
+                TriPiGenStats st_len;
+                int32_t *o_len = NULL;
+                int n_len = 0;
+                EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp_len, NULL, NULL, &o_len, &n_len, &st_len) == 0,
+                       "Qwen4 AUTO MTP budget=%d", b);
+                bool ok_len = (n_len == b && strcmp(st_len.finish_reason, "length") == 0 &&
+                               memcmp(o_len, o_plain, (size_t)b * sizeof(int32_t)) == 0);
+                free(o_len);
+                EXPECT(ok_len, "Qwen4 AUTO budget=%d finish=%s n=%d", b, st_len.finish_reason, n_len);
+                hit_length_check = true;
+            }
+            EXPECT(hit_length_check, "Qwen4 AUTO length-budget check must execute");
+            fprintf(stderr, "    [1A Qwen4 AUTO MTP-only] plain=%.2f tok/s | AUTO MTP=%.2f tok/s (tau=%.2f, drafted=%llu, finish=%s) | parity=%d/%d\n",
+                    st_plain.decode_tps, st_auto.decode_tps, st_auto.toks_per_pass,
+                    (unsigned long long)st_auto.drafted, st_auto.finish_reason, n_auto, n_plain);
+
+            /* Stop string inside generated prefix: must stop cleanly with finish_reason="stop" */
+            {
+                char stop_buf[128] = {0};
+                int stop_idx = -1;
+                for (int si = 2; si < n_plain; si++) {
+                    size_t sl = 0;
+                    char *piece = tripi_tok_decode(tripi_engine_tokenizer(eng), &o_plain[si], 1, true, &sl);
+                    if (piece && sl >= 2 && sl < sizeof(stop_buf) && piece[0] != '\0') {
+                        memcpy(stop_buf, piece, sl + 1);
+                        stop_idx = si;
+                    }
+                    free(piece);
+                    if (stop_idx >= 0) break;
+                }
+                EXPECT(stop_idx >= 0, "Qwen4 stop candidate token must exist");
+                const char *stops[1] = { stop_buf };
+                TriPiGenParams gp_stop = gp_auto;
+                gp_stop.stop_strings   = stops;
+                gp_stop.n_stop_strings = 1;
+                int32_t *o_stop = NULL;
+                int n_stop = 0;
+                TriPiGenStats st_stop;
+                int src = tripi_engine_generate_ids(eng, pids, np, &gp_stop, NULL, NULL, &o_stop, &n_stop, &st_stop);
+                bool ok_stop = (src == 0 && strcmp(st_stop.finish_reason, "stop") == 0 &&
+                                n_stop > 0 && n_stop <= stop_idx + 1);
+                free(o_stop);
+                EXPECT(ok_stop, "Qwen4 AUTO stop inside draft: rc=%d reason=%s n=%d stop_idx=%d",
+                       src, st_stop.finish_reason, n_stop, stop_idx);
+            }
+
+            /* AUTO guards: temperature>0 (seeded parity vs OFF), repeat_penalty>1, max_new=1, multimodal */
+            {
+                TriPiGenParams gp_samp = gp_auto;
+                gp_samp.max_new = 6;
+                gp_samp.temperature = 0.7f;
+                gp_samp.seed = 777ULL;
+                EXPECT(!tripi_engine_mtp_enabled(eng, &gp_samp), "AUTO must disable MTP when temp>0");
+                int32_t *os_auto = NULL, *os_off = NULL;
+                int ns_auto = 0, ns_off = 0;
+                TriPiGenStats sts_auto;
+                int rc1 = tripi_engine_generate_ids(eng, pids, np, &gp_samp, NULL, NULL, &os_auto, &ns_auto, &sts_auto);
+                gp_samp.mtp_policy = TRIPI_POLICY_OFF;
+                int rc2 = tripi_engine_generate_ids(eng, pids, np, &gp_samp, NULL, NULL, &os_off, &ns_off, NULL);
+                bool ok_samp = (rc1 == 0 && rc2 == 0 && sts_auto.drafted == 0 &&
+                                ns_auto == ns_off && memcmp(os_auto, os_off, (size_t)ns_auto * sizeof(int32_t)) == 0);
+                free(os_auto); free(os_off);
+                EXPECT(ok_samp, "Qwen4 AUTO vs OFF temp=0.7 seeded parity & 0 drafts");
+
+                TriPiGenParams gp_rep = gp_auto;
+                gp_rep.max_new = 4;
+                gp_rep.repeat_penalty = 1.1f;
+                EXPECT(!tripi_engine_mtp_enabled(eng, &gp_rep), "AUTO must disable MTP when repeat_penalty>1");
+                TriPiGenStats st_rep;
+                EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp_rep, NULL, NULL, NULL, NULL, &st_rep) == 0 &&
+                       st_rep.drafted == 0, "Qwen4 AUTO repeat_penalty=1.1 must have 0 drafts");
+
+                TriPiGenParams gp_one = gp_auto;
+                gp_one.max_new = 1;
+                EXPECT(!tripi_engine_mtp_enabled(eng, &gp_one), "AUTO must disable MTP when max_new==1");
+                TriPiGenStats st_one;
+                EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp_one, NULL, NULL, NULL, NULL, &st_one) == 0 &&
+                       st_one.drafted == 0, "Qwen4 AUTO max_new=1 must have 0 drafts");
+
+                /* Multimodal AUTO exclusion: prompt_embeds != NULL must not auto-enable MTP */
+                float *dummy_emb = (float *)calloc((size_t)np * (size_t)info.H, sizeof(float));
+                EXPECT(dummy_emb != NULL, "alloc dummy_emb");
+                TriPiGenParams gp_mm = gp_auto;
+                gp_mm.max_new = 3;
+                TriPiGenStats st_mm;
+                int mm_rc = tripi_engine_generate_embeds_ex(eng, pids, dummy_emb, np, &gp_mm,
+                                                            NULL, NULL, NULL, NULL, NULL, NULL, NULL, &st_mm);
+                free(dummy_emb);
+                EXPECT(mm_rc == 0 && st_mm.drafted == 0,
+                       "Qwen4 AUTO with prompt_embeds must disable MTP (rc=%d drafted=%llu)",
+                       mm_rc, (unsigned long long)st_mm.drafted);
+
+                /* Idle scheduler AUTO routing must select single-stream MTP with exact parity */
+                TriPiSchedulerConfig scfg;
+                tripi_scheduler_config_default(&scfg);
+                scfg.max_batch = 2;
+                scfg.max_total_slots = 4;
+                scfg.max_prefix_slots = 0;
+                TriPiScheduler *sched = tripi_scheduler_create(eng, &scfg);
+                EXPECT(sched != NULL, "create Qwen4 scheduler for AUTO MTP check");
+                TriPiSchedSubmit sub;
+                memset(&sub, 0, sizeof(sub));
+                sub.prompt_ids = pids;
+                sub.n_prompt   = np;
+                sub.gp         = gp_auto;
+                TriPiSchedReq *req = tripi_scheduler_submit(sched, &sub);
+                int32_t *o_sc = NULL;
+                int n_sc = 0;
+                TriPiGenStats st_sc;
+                memset(&st_sc, 0, sizeof(st_sc));
+                int wrc = req ? tripi_sched_req_wait_done(req, &o_sc, &n_sc, &st_sc) : -1;
+                if (req) tripi_sched_req_release(req);
+                tripi_scheduler_destroy(sched);
+                bool ok_sc = (req != NULL && wrc == 0 && n_sc == n_plain && st_sc.drafted > 0 &&
+                              memcmp(o_sc, o_plain, (size_t)n_plain * sizeof(int32_t)) == 0);
+                free(o_sc);
+                EXPECT(ok_sc, "Qwen4 idle scheduler AUTO MTP parity/drafted=%llu (wrc=%d)",
+                       (unsigned long long)st_sc.drafted, wrc);
+            }
+            free(o_plain); free(o_mtp); free(o_auto); free(pids);
         }
         tripi_engine_destroy(eng);
     }
@@ -2612,18 +2766,55 @@ static int test_dense27b_hetero_3(void) {
                "Bonsai plain hetero generate");
         EXPECT(st_p.npu_jobs_completed > 0, "Bonsai plain hetero used NPU (jobs=%llu)", (unsigned long long)st_p.npu_jobs_completed);
 
-        gp.mtp_policy = TRIPI_POLICY_ON;
+        gp.mtp_policy = TRIPI_POLICY_AUTO;
         gp.mtp_k      = 3;
+        EXPECT(tripi_engine_mtp_enabled(eng, &gp), "Bonsai built-in MTP must enable under AUTO");
         EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp, NULL, NULL, &out_mtp, &n_mtp, &st_m) == 0,
-               "Bonsai MTP hetero generate");
-        EXPECT(n_plain == n_mtp && st_m.npu_jobs_completed > 0, "Bonsai MTP len=%d/%d jobs=%llu",
-               n_mtp, n_plain, (unsigned long long)st_m.npu_jobs_completed);
+               "Bonsai MTP AUTO hetero generate");
+        EXPECT(n_plain == n_mtp && st_m.npu_jobs_completed > 0 && st_m.drafted > 0,
+               "Bonsai MTP AUTO len=%d/%d jobs=%llu drafted=%llu",
+               n_mtp, n_plain, (unsigned long long)st_m.npu_jobs_completed, (unsigned long long)st_m.drafted);
+        EXPECT(n_plain == gp.max_new && !tripi_tok_is_eos(tripi_engine_tokenizer(eng), out_plain[n_plain - 1]),
+               "Bonsai 32-tok fixture expected to hit max_new budget");
+        EXPECT(strcmp(st_m.finish_reason, "length") == 0,
+               "Bonsai MTP exact max_new must report length (got %s)", st_m.finish_reason);
         int m_eq = 0;
         for (int i = 0; i < n_plain && i < n_mtp; i++) if (out_plain[i] == out_mtp[i]) m_eq++;
-        fprintf(stderr, "    [3 Bonsai-27B] plain: pp=%.1f tok/s, dec=%.2f tok/s (jobs=%llu) | MTP: dec=%.2f tok/s (%.2f tok/pass, jobs=%llu) | parity=%d/%d\n",
+        fprintf(stderr, "    [3 Bonsai-27B] plain: pp=%.1f tok/s, dec=%.2f tok/s (jobs=%llu) | MTP(AUTO): dec=%.2f tok/s (%.2f tok/pass, jobs=%llu, finish=%s) | parity=%d/%d\n",
                 st_p.pp_tps, st_p.decode_tps, (unsigned long long)st_p.npu_jobs_completed,
-                st_m.decode_tps, st_m.toks_per_pass, (unsigned long long)st_m.npu_jobs_completed, m_eq, n_plain);
-        EXPECT(m_eq == n_plain, "Bonsai MTP exact greedy parity %d/%d", m_eq, n_plain);
+                st_m.decode_tps, st_m.toks_per_pass, (unsigned long long)st_m.npu_jobs_completed,
+                st_m.finish_reason, m_eq, n_plain);
+        EXPECT(m_eq == n_plain, "Bonsai MTP AUTO exact greedy parity %d/%d", m_eq, n_plain);
+
+        /* Verify Bonsai MTP stop-string inside generated prefix reports "stop" with zero overrun */
+        {
+            char stop_buf[128] = {0};
+            int stop_idx = -1;
+            for (int si = 3; si < n_plain; si++) {
+                size_t sl = 0;
+                char *piece = tripi_tok_decode(tripi_engine_tokenizer(eng), &out_plain[si], 1, true, &sl);
+                if (piece && sl >= 2 && sl < sizeof(stop_buf) && piece[0] != '\0') {
+                    memcpy(stop_buf, piece, sl + 1);
+                    stop_idx = si;
+                }
+                free(piece);
+                if (stop_idx >= 0) break;
+            }
+            EXPECT(stop_idx >= 0, "Bonsai stop candidate token must exist");
+            const char *stops[1] = { stop_buf };
+            TriPiGenParams gp_st = gp;
+            gp_st.stop_strings   = stops;
+            gp_st.n_stop_strings = 1;
+            int32_t *o_st = NULL;
+            int n_st = 0;
+            TriPiGenStats st_st;
+            int src = tripi_engine_generate_ids(eng, pids, np, &gp_st, NULL, NULL, &o_st, &n_st, &st_st);
+            bool ok_st = (src == 0 && strcmp(st_st.finish_reason, "stop") == 0 &&
+                          n_st > 0 && n_st <= stop_idx + 1);
+            free(o_st);
+            EXPECT(ok_st, "Bonsai MTP stop inside draft: rc=%d reason=%s n=%d stop_idx=%d",
+                   src, st_st.finish_reason, n_st, stop_idx);
+        }
 
         /* 1d. Capture Bonsai normalized hidden states (M=1 and M=4) for Hadamard GPU head parity check */
         float *h_ref = (float *)malloc(4u * (size_t)einfo.H * sizeof(float));
@@ -2738,10 +2929,27 @@ static int test_dense27b_hetero_3(void) {
                "Qwen3.8-27B plain used NPU+GPU (npu=%llu gpu=%llu)",
                (unsigned long long)st_p.npu_jobs_completed, (unsigned long long)st_p.gpu_head_dispatches);
 
+        /* Standalone --mtp-gguf must stay OFF under AUTO and remain ON under explicit ON */
+        if (einfo.has_mtp && cfg.mtp_gguf_path) {
+            TriPiGenParams gp_sa = gp;
+            gp_sa.mtp_policy = TRIPI_POLICY_AUTO;
+            EXPECT(!tripi_engine_mtp_enabled(eng, &gp_sa),
+                   "standalone --mtp-gguf must NOT auto-enable under TRIPI_POLICY_AUTO");
+            gp_sa.mtp_policy = TRIPI_POLICY_ON;
+            EXPECT(tripi_engine_mtp_enabled(eng, &gp_sa),
+                   "standalone --mtp-gguf must remain enabled under explicit TRIPI_POLICY_ON");
+        }
+
+        /* External drafter must retain precedence even when BOTH MTP ON (k=2) and drafter ON (k=7) */
+        gp.mtp_policy     = TRIPI_POLICY_ON;
+        gp.mtp_k          = 2;
         gp.drafter_policy = TRIPI_POLICY_ON;
         gp.drafter_k      = 7;
         EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp, NULL, NULL, &out_df2, &n_df2, &st_d) == 0,
                "Qwen3.8-27B DFlash2 3-way generate");
+        EXPECT(st_d.passes > 0 && st_d.drafted > st_d.passes * 3,
+               "external drafter (k=7) must retain precedence over MTP (k=2): drafted=%d passes=%d",
+               st_d.drafted, st_d.passes);
         EXPECT(n_plain >= 16 && n_plain == n_df2 && st_d.npu_jobs_completed > 0 && st_d.gpu_head_dispatches > 0,
                "Qwen3.8-27B DFlash2 len=%d/%d npu=%llu gpu=%llu",
                n_df2, n_plain, (unsigned long long)st_d.npu_jobs_completed, (unsigned long long)st_d.gpu_head_dispatches);
@@ -2948,11 +3156,11 @@ static int test_gemma4_hetero_4(void) {
             free(long_ids);
             tripi_gemma4_set_rebase_limit(g4, 36864);
 
-            /* 5b. 128K MongrelDB v0.70.0 needle rescue paired with Gemma-4 generation */
+            /* 5b. 128K MongrelDB v0.70.1 needle rescue paired with Gemma-4 generation */
             char db_dir[128];
             snprintf(db_dir, sizeof(db_dir), "/tmp/tripi_g4_128k_%d", (int)getpid());
             TriPiRecallStore *rs = tripi_recall_store_open(db_dir, NULL, NULL, true);
-            EXPECT(rs != NULL, "open MongrelDB v0.70.0 recall store for 128K Gemma-4 needle rescue");
+            EXPECT(rs != NULL, "open MongrelDB v0.70.1 recall store for 128K Gemma-4 needle rescue");
             {
                 /* Build ~128K-token (~530 KB) haystack with needle buried at 55% depth */
                 const char *filler = "Operational telemetry log entry confirming nominal LPDDR5 bus latency, "

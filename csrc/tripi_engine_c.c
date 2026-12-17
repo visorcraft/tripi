@@ -280,9 +280,22 @@ void tripi_gen_params_default(TriPiGenParams *p) {
     p->pld_min_n      = 3;
     p->eagle3_k       = 4;
     p->draft_vocab    = 65536;
-    p->mtp_policy     = TRIPI_POLICY_OFF; /* Native spec defaults OFF until verified parity */
+    p->mtp_policy     = TRIPI_POLICY_OFF; /* Library default OFF; CLI/server opt into TRIPI_POLICY_AUTO */
     p->pld_policy     = TRIPI_POLICY_OFF;
     p->eagle3_policy  = TRIPI_POLICY_OFF;
+}
+
+bool tripi_engine_mtp_enabled(const TriPiEngine *eng, const TriPiGenParams *gp) {
+    if (!eng || !gp || !eng->info.has_mtp) return false;
+    if (eng->info.family != TRIPI_FAMILY_QWEN4 &&
+        eng->info.family != TRIPI_FAMILY_MOE) return false;
+    if (gp->temperature > 1e-6f || gp->repeat_penalty > 1.0001f || gp->max_new <= 1) return false;
+    if (gp->mtp_policy == TRIPI_POLICY_ON) return true;
+    if (gp->mtp_policy == TRIPI_POLICY_OFF) return gp->use_mtp;
+    if (gp->mtp_policy == TRIPI_POLICY_AUTO) {
+        return (eng->mtp_gguf == NULL && !eng->info.has_stream);
+    }
+    return false;
 }
 
 /* ============================================================================
@@ -4141,17 +4154,18 @@ int tripi_engine_generate_embeds_ex(
                  ? *io_rng_state
                  : (gp.seed ? gp.seed : 42ULL);
     bool greedy = (gp.temperature <= 1e-6f && gp.repeat_penalty <= 1.0001f);
-    /* Re-resolve speculation per request (skip priming when max_new <= 1; AUTO stays OFF until 1A parity). */
+    /* Re-resolve speculation per request (skip priming when max_new <= 1; AUTO enables native built-in MTP). */
     bool can_spec = (greedy && gp.max_new > 1);
-    bool want_mtp    = (gp.mtp_policy == TRIPI_POLICY_ON)    || (gp.mtp_policy == TRIPI_POLICY_OFF && gp.use_mtp);
+    bool want_mtp    = tripi_engine_mtp_enabled(eng, &gp) &&
+                       !(gp.mtp_policy == TRIPI_POLICY_AUTO && prompt_embeds_opt != NULL);
     bool want_pld    = (gp.pld_policy == TRIPI_POLICY_ON)    || (gp.pld_policy == TRIPI_POLICY_OFF && gp.use_pld);
     bool want_eagle3 = (gp.eagle3_policy == TRIPI_POLICY_ON) || (gp.eagle3_policy == TRIPI_POLICY_OFF && gp.use_eagle3);
     bool want_draft  = (gp.drafter_policy == TRIPI_POLICY_ON)|| (gp.drafter_policy == TRIPI_POLICY_OFF && gp.use_drafter);
     bool use_drafter = (eng->drafter != NULL && want_draft && can_spec &&
                         (eng->info.family == TRIPI_FAMILY_MOE || eng->info.family == TRIPI_FAMILY_QWEN4 ||
                          eng->info.family == TRIPI_FAMILY_GEMMA4));
-    bool use_q4_mtp  = (!use_drafter && eng->info.family == TRIPI_FAMILY_QWEN4  && eng->info.has_mtp    && want_mtp    && can_spec);
-    bool use_moe_mtp = (!use_drafter && eng->info.family == TRIPI_FAMILY_MOE    && eng->info.has_mtp    && want_mtp    && can_spec);
+    bool use_q4_mtp  = (!use_drafter && eng->info.family == TRIPI_FAMILY_QWEN4  && want_mtp);
+    bool use_moe_mtp = (!use_drafter && eng->info.family == TRIPI_FAMILY_MOE    && want_mtp);
     bool use_eagle3  = (!use_drafter && eng->info.family == TRIPI_FAMILY_GPTOSS && eng->info.has_eagle3 && want_eagle3 && can_spec);
     bool use_pld     = (want_pld && can_spec &&
                         (eng->info.family == TRIPI_FAMILY_QWEN4 ||
@@ -4716,13 +4730,19 @@ int tripi_engine_generate_embeds_ex(
             int a = 1;
             while (a < m_ver && toks[a] == g_ids[a - 1]) a++;
 
-            /* Check early stop within accepted draft tokens (include stopping token j itself!) */
+            /* Check early stop within accepted draft tokens (distinguish EOS from max_new budget!) */
             int a_commit = a;
-            bool hit_stop = false;
+            bool hit_eos = false;
+            bool hit_max = false;
             for (int j = 1; j < a; j++) {
-                if (n_out + j >= gp.max_new || tripi_tok_is_eos(eng->tok, toks[j])) {
+                if (tripi_tok_is_eos(eng->tok, toks[j])) {
                     a_commit = j + 1;
-                    hit_stop = true;
+                    hit_eos = true;
+                    break;
+                }
+                if (n_out + j >= gp.max_new) {
+                    a_commit = j + 1;
+                    hit_max = true;
                     break;
                 }
             }
@@ -4747,14 +4767,14 @@ int tripi_engine_generate_embeds_ex(
                 out[n_out++] = toks[j];
                 if (emit_token(&ec, eng->tok, toks[j])) { term = true; break; }
             }
-            if (!term && !hit_stop && n_out < gp.max_new) {
+            if (!term && !hit_eos && !hit_max && n_out < gp.max_new) {
                 int32_t bonus = g_ids[a_commit - 1];
                 out[n_out++] = bonus;
                 if (emit_token(&ec, eng->tok, bonus)) term = true;
                 cur = bonus;
             } else {
                 cur = toks[a_commit - 1];
-                if (hit_stop) term = true;
+                if (hit_eos) term = true;
             }
             record_pass(&ec, (now_sec() - t_pass0) * 1e3, (double)(n_out - n_before));
             pos += a_commit;
@@ -4854,13 +4874,19 @@ int tripi_engine_generate_embeds_ex(
             int a = 1;
             while (a < m_ver && toks[a] == g_ids[a - 1]) a++;
 
-            /* Compute exact committed prefix BEFORE mutating KV/GDN/MTP/PLD state (include stopping token j!) */
+            /* Compute exact committed prefix BEFORE mutating KV/GDN/MTP/PLD state (distinguish EOS from max_new!) */
             int a_commit = a;
-            bool hit_stop = false;
+            bool hit_eos = false;
+            bool hit_max = false;
             for (int j = 1; j < a; j++) {
-                if (n_out + j >= gp.max_new || tripi_tok_is_eos(eng->tok, toks[j])) {
+                if (tripi_tok_is_eos(eng->tok, toks[j])) {
                     a_commit = j + 1;
-                    hit_stop = true;
+                    hit_eos = true;
+                    break;
+                }
+                if (n_out + j >= gp.max_new) {
+                    a_commit = j + 1;
+                    hit_max = true;
                     break;
                 }
             }
@@ -4884,14 +4910,14 @@ int tripi_engine_generate_embeds_ex(
                 out[n_out++] = toks[j];
                 if (emit_token(&ec, eng->tok, toks[j])) { term = true; break; }
             }
-            if (!term && !hit_stop && n_out < gp.max_new) {
+            if (!term && !hit_eos && !hit_max && n_out < gp.max_new) {
                 int32_t bonus = g_ids[a_commit - 1];
                 out[n_out++] = bonus;
                 if (emit_token(&ec, eng->tok, bonus)) term = true;
                 cur = bonus;
             } else {
                 cur = toks[a_commit - 1];
-                if (hit_stop) term = true;
+                if (hit_eos) term = true;
             }
             record_pass(&ec, (now_sec() - t_pass0) * 1e3, (double)(n_out - n_before));
             memcpy(h_cur, h_all + (size_t)(a_commit - 1) * (size_t)H, (size_t)H * sizeof(float));

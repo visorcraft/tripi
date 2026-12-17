@@ -195,6 +195,7 @@ typedef bool (*TriPiYieldCheck)(void *user);
 
 void         tripi_engine_config_default(TriPiEngineConfig *cfg);
 void         tripi_gen_params_default(TriPiGenParams *p);
+bool         tripi_engine_mtp_enabled(const TriPiEngine *eng, const TriPiGenParams *gp);
 
 TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg);
 void         tripi_engine_destroy(TriPiEngine *eng);

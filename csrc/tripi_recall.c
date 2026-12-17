@@ -1,5 +1,5 @@
 /*
- * tripi_recall.c - Low-level C fast path for TriPi Cortex-A520 MongrelDB v0.70.0 Recall.
+ * tripi_recall.c - Low-level C fast path for TriPi Cortex-A520 MongrelDB v0.70.1 Recall.
  *
  * Eliminates Python ctypes per-row struct marshalling during bulk ingest and query
  * decoding by driving `libmongreldb.so` directly via `dlopen` in compiled C, with
@@ -23,7 +23,7 @@
 #define TRIPI_RECALL_API
 #endif
 
-/* Exact MongrelDB v0.70.0 C ABI subset (from crates/mongreldb-ffi/include/mongreldb.h) */
+/* Exact MongrelDB v0.70.1 C ABI subset (from crates/mongreldb-ffi/include/mongreldb.h) */
 
 #define MDB_OK 0
 

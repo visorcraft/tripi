@@ -10,7 +10,7 @@ Step-by-step guide to build, verify, and run **TriPi CIX P1 Engine (100% Pure-C1
 
 ## 1. Prerequisites
 
-TriPi has **zero Python runtime or build dependencies**. Plain CPU execution on the 8x Armv9.2 Cortex-A720 cores runs any supported GGUF model out of the box with only `gcc` and `make`. Adding the optional Zhouyi V3 NPU driver, Mali-G720 PanVK Vulkan stack, Linlon VPU, `liburing`, and MongrelDB `v0.70.0` unlocks full 5-complex heterogeneous acceleration.
+TriPi has **zero Python runtime or build dependencies**. Plain CPU execution on the 8x Armv9.2 Cortex-A720 cores runs any supported GGUF model out of the box with only `gcc` and `make`. Adding the optional Zhouyi V3 NPU driver, Mali-G720 PanVK Vulkan stack, Linlon VPU, `liburing`, and MongrelDB `v0.70.1` unlocks full 5-complex heterogeneous acceleration.
 
 | Component | Required? | Reference Configuration |
 | :--- | :--- | :--- |
@@ -21,7 +21,7 @@ TriPi has **zero Python runtime or build dependencies**. Plain CPU execution on 
 | **Zhouyi V3 NPU Driver** | Optional (NPU offload) | [`visorcraft/sky1-zhouyi-v3-driver`](https://github.com/visorcraft/sky1-zhouyi-v3-driver) zero-copy `aipu.ko` (`/dev/aipu`) on Linux `6.19+` DT (`acpi=off`). Runtime inference only needs `aipu.ko` + a `.tnpu` bundle. |
 | **Zhouyi V3 Toolchain (`libaiputoolchain.so`)** | Optional (building `.tnpu` bundles only) | Shipped at `/usr/share/cix/lib/onnxruntime/` by the aarch64 CIX vendor package `cix-npu-onnxruntime` (preinstalled in the official Orange Pi 6 Plus CIX Debian/Ubuntu image; requires sibling `libaipu_buildingtool.so` and `libaiputoolchain_core.so`, and does **not** link or require `libAIPUOGB.so.1`). Override with `ZHOUYI_TOOLCHAIN_DIR`. **Not required** for `tripi-cli`, `tripi-server`, `tripi-pack-npu`, or when using prebuilt weight-free MoE/Dense-27B `.tnpu` release assets. Building Gemma 4 E2B `TNPU0003` bundles locally does require `libaiputoolchain.so`. |
 | **Linlon VPU** | Optional (hardware video) | `/dev/video0` (`amvx` V4L2 M2M) for zero-copy H.264/HEVC to `RGBM` DMA-BUF decode |
-| **MongrelDB `v0.70.0`** | Optional (1M+ recall) | `libmongreldb.so` placed under `vendor/mongreldb/` or set via `TRIPI_MONGRELDB_LIB` |
+| **MongrelDB `v0.70.1`** | Optional (1M+ recall) | `libmongreldb.so` placed under `vendor/mongreldb/` or set via `TRIPI_MONGRELDB_LIB` |
 
 Install OS build dependencies on Orange Pi 6 Plus:
 
@@ -184,7 +184,7 @@ gunzip -c tripi_dense27b_q4t_ff9984_attn6144_wo0_hdmd0.tnpu.gz \
 | **Gemma 4 E2B** (`Q8_0`, `Q4_K_M`, `Q4_K_S`) | `gemma4-q4t` / `gemma4-rco` / `gemma4-q8` (`--gsq-clip`) | `35 / 1536 / 6144-12288 / PLE=256 / V=262144` | Build locally via `tripi-build-tnpu --mode gemma4 --cache <dir> --split` (embeds model norm vectors) |
 
 ### Offline Cortex-A520 Repository Indexing (`build/tripi-index`)
-Pre-index a code repository or document tree into a `MongrelDB v0.70.0` store (with optional HNSW embeddings and Repo-PLD tokenization):
+Pre-index a code repository or document tree into a `MongrelDB v0.70.1` store (with optional HNSW embeddings and Repo-PLD tokenization):
 
 ```bash
 ./build/tripi-index --out ~/.cache/tripi/recall_db --overwrite --embed-dim 128 \
@@ -195,7 +195,7 @@ Pre-index a code repository or document tree into a `MongrelDB v0.70.0` store (w
 
 ## 5. Serving Over HTTP/1.1 + SSE with `build/tripi-server`
 
-Start the standalone Pure-C OpenAI-compatible HTTP/1.1 + SSE server with optional Bearer auth, Direct-C NPU offload, Hybrid PLD+MTP speculation, and Cortex-A520 `MongrelDB v0.70.0` recall:
+Start the standalone Pure-C OpenAI-compatible HTTP/1.1 + SSE server with optional Bearer auth, Direct-C NPU offload, Hybrid PLD+MTP speculation, and Cortex-A520 `MongrelDB v0.70.1` recall:
 
 ```bash
 ./build/tripi-server \
@@ -240,5 +240,5 @@ Stop any running server gracefully with **`Ctrl+C`** (`SIGINT`) or `kill -TERM <
 | Environment Variable | Default | Description |
 | :--- | :--- | :--- |
 | `TRIPI_MODELS_DIR` | `~/ai_models` | Root directory for GGUFs and NPU caches (used by `tripi-test` and `tripi-bench`) |
-| `TRIPI_MONGRELDB_LIB` | `vendor/mongreldb/libmongreldb.so` | Path to `libmongreldb.so` (`MongrelDB v0.70.0`) for Cortex-A520 recall |
+| `TRIPI_MONGRELDB_LIB` | `vendor/mongreldb/libmongreldb.so` | Path to `libmongreldb.so` (`MongrelDB v0.70.1`) for Cortex-A520 recall |
 | `ZHOUYI_TOOLCHAIN_DIR` | `/usr/share/cix/lib/onnxruntime` | Directory containing `libaiputoolchain.so` (and sibling `libaipu_buildingtool.so`, `libaiputoolchain_core.so`) for offline `tripi-build-tnpu` synthesis only |

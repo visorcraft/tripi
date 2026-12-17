@@ -106,7 +106,7 @@ static void print_usage(const char *prog) {
         "  --cpu-only                 Disable NPU and GPU accelerators\n"
         "  --no-npu                   Disable Zhouyi V3 NPU\n"
         "  --no-gpu                   Disable Mali-G720 GPU LM head\n"
-        "  --no-spec                  Disable all speculative decoding\n"
+        "  --no-spec                  Disable all speculative decoding, including automatic MTP\n"
         "  --npu-force                Force NPU policy ON\n"
         "  --eager-npu                Initialize NPU eagerly at startup (default: lazy)\n"
         "  --log-plan                 Print resolved planner summary to stderr\n"
@@ -130,9 +130,9 @@ static void print_usage(const char *prog) {
         "  --top-p <f>                Top-P nucleus sampling (default: 0.95)\n"
         "  --repeat-penalty <f>       Repetition penalty (default: 1.0)\n"
         "  --seed <u64>               PRNG seed (default: 42)\n"
-        "  --mtp                      Enable native MTP speculative decoding\n"
+        "  --mtp                      Explicitly enable MTP (built-in MTP defaults to auto)\n"
         "  --mtp-k <n>                MTP draft length (default: 3)\n"
-        "  --pld                      Enable Two-Level L1+L2 PLD speculative decoding\n"
+        "  --pld                      Enable Two-Level L1+L2 PLD speculative decoding (default: off)\n"
         "  --pld-k <n>                PLD max draft length (default: 6)\n"
         "  --eagle3-spec              Enable Eagle3 speculative decoding on gpt-oss\n"
         "  --eagle3-k <n>             Eagle3 draft length (default: 4)\n"
@@ -249,6 +249,7 @@ int main(int argc, char **argv) {
     TriPiGenParams gp;
     tripi_engine_config_default(&cfg);
     tripi_gen_params_default(&gp);
+    gp.mtp_policy = TRIPI_POLICY_AUTO;
 
     const char *prompt        = NULL;
     const char *prompt_file   = NULL;
@@ -394,6 +395,7 @@ int main(int argc, char **argv) {
             gp.seed = strtoull(argv[++i], NULL, 10);
         } else if (strcmp(a, "--mtp") == 0) {
             gp.use_mtp = true;
+            gp.mtp_policy = TRIPI_POLICY_ON;
         } else if (strcmp(a, "--mtp-k") == 0 && i + 1 < argc) {
             gp.mtp_k = atoi(argv[++i]);
         } else if (strcmp(a, "--pld") == 0) {

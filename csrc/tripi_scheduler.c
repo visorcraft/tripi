@@ -1155,7 +1155,7 @@ static bool req_wants_single_stream(const TriPiScheduler *s, const TriPiSchedReq
      * (NPU prefill, GPU head, MTP/Drafter/SoloSpec), preserve full single-stream accelerator path. */
     if (s->n_active == 0 && n_waiting == 0 && r->prefix_len < 16 &&
         (s->info.has_npu || s->info.has_gpu_head || s->info.has_drafter ||
-         s->info.has_solospec || (s->info.has_mtp && r->gp.use_mtp))) {
+         s->info.has_solospec || tripi_engine_mtp_enabled(s->eng, &r->gp))) {
         return true;
     }
     return false;

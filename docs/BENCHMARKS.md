@@ -2,11 +2,53 @@
 
 [TriPi documentation](../README.md)
 
-Compare the [Pure-C v1.0.0 Full 5-Complex 15-model scoreboard](#pure-c-v100-full-5-complex-15-model-scoreboard) and the [Bonsai 2.5 27B vs Loyal 6GB head-to-head](#prismml-bonsai-25-27b-vs-loyal-ai-loyal-6gb) with the [reference 13-model llama.cpp comparison](#reference-13-model-llamacpp-comparison), then check [Gemma against LiteRT-LM](#gemma-4-e2b-versus-google-litert-lm), [27B dense models](#cooperative-inference-on-27b-dense-models) or [two concurrent agents](#two-concurrent-agents). Separate experiments use different prompts and configurations, so their rates can differ from the headline run.
+Compare the [Roadmap Final Fleet Comparison (`v1.0.0 -> v1.0.3`)](#roadmap-final-fleet-comparison-v100-to-v103), the [Pure-C v1.0.0 Full 5-Complex 15-model scoreboard](#pure-c-v100-full-5-complex-15-model-scoreboard), and the [Bonsai 2.5 27B vs Loyal 6GB head-to-head](#prismml-bonsai-25-27b-vs-loyal-ai-loyal-6gb) with the [reference 13-model llama.cpp comparison](#reference-13-model-llamacpp-comparison), then check [Gemma against LiteRT-LM](#gemma-4-e2b-versus-google-litert-lm), [27B dense models](#cooperative-inference-on-27b-dense-models) or [two concurrent agents](#two-concurrent-agents). Separate experiments use different prompts and configurations, so their rates can differ from the headline run.
 
 For models larger than RAM, see [NVMe streaming](NVME_STREAMING.md). For long prompts, see [RULER 128K](LONG_CONTEXT_AND_RECALL.md).
 
-## Pure-C v1.0.0 Full 5-Complex 15-Model Scoreboard
+## Roadmap Final Fleet Comparison (`v1.0.0` to `v1.0.3`)
+
+Measured after a clean `make -j8` build on the 32 GB Orange Pi 6 Plus (`./scripts/perf_mode.sh on`, `2600 MHz` big cores, `1000 MHz` Mali-G720 GPU, isolated subprocess per target, `0` skipped, `0` failed, `0` NPU fallbacks) in [`bench/v1.0.3_roadmap_final_scoreboard.json`](../bench/v1.0.3_roadmap_final_scoreboard.json) (43 targets, `runs=2`, `--include-streaming`) and [`bench/v1.0.3_27b_geomean_scoreboard.json`](../bench/v1.0.3_27b_geomean_scoreboard.json) (14 27B chat `tg128` GeoMean targets across prose, code, and math), compared directly against the preserved `v1.0.0` baselines [`bench/v1_pure_c_full_scoreboard.json`](../bench/v1_pure_c_full_scoreboard.json) and [`bench/bonsai25_vs_loyal6gb_scoreboard.json`](../bench/bonsai25_vs_loyal6gb_scoreboard.json).
+
+### 27B Dense & Ternary Geomean Comparison (`v1.0.0 -> v1.0.3`)
+
+Phase-adaptive `7T <-> 8T` threading (`F9`), calibrated draft widths (`F8`), and 8-core ARMv9.2 ternary verification eliminate the previous NPU-vs-decode trade-off on 27B models:
+
+| Target | `v1.0.0` `pp512` | `v1.0.3` `pp512` | `v1.0.0` `tg128` GM | `v1.0.3` `tg128` GM (`Δ`) | Prose / Code / Math | RSS + WBUF (MiB) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `bonsai-27b-accel-spec` (NPU + MTP) | `25.25` | **`25.59`** | `6.38*` | **`8.55*`** (**`+34.0%`**) | `8.18 / 8.16 / 9.37` | `7,535 + 3,200` |
+| `loyal-6gb-accel-spec` (NPU + DFlash2) | `25.24` | **`25.51`** | `5.64*` | **`8.47*`** (**`+50.2%`**) | `6.93 / 8.56 / 10.23` | `9,896 + 3,200` |
+| `loyal-6gb-cpu-spec` (CPU + DFlash2) | `17.55` | `17.17` | `6.49*` | **`8.42*`** (**`+29.7%`**) | `7.21 / 8.04 / 10.29` | `10,224 + 0` |
+| `bonsai-27b-cpu-dflash2` (CPU + DFlash2) | `17.44` | `17.44` | `6.34*` | **`8.41*`** (**`+32.6%`**) | `7.41 / 8.74 / 9.19` | `9,134 + 0` |
+| `bonsai-27b-accel-dflash2` (NPU + DFlash2) | `25.10` | **`25.45`** | `5.51*` | **`8.37*`** (**`+51.9%`**) | `7.38 / 8.73 / 9.10` | `8,598 + 3,200` |
+| `bonsai-27b-cpu-spec` (CPU + MTP) | `17.41` | `17.15` | `8.23*` | **`8.27*`** (`+0.5%`) | `7.73 / 8.00 / 9.14` | `7,625 + 0` |
+| `bonsai-27b-accel-plain` (NPU plain) | `25.15` | **`25.73`** | `4.95` | **`5.32`** (**`+7.5%`**) | `5.33 / 5.32 / 5.32` | `7,036 + 3,200` |
+| `loyal-6gb-accel-plain` (NPU plain) | `25.45` | **`25.76`** | `4.76` | **`5.17`** (**`+8.6%`**) | `5.17 / 5.17 / 5.17` | `7,599 + 3,200` |
+| `qwen3.8-27b-accel-spec` (NPU+GPU+DF2) | `16.65` | **`17.08`** | `4.30*` | **`5.42*`** (**`+26.0%`**) | `4.77 / 5.60 / 5.97` | `12,721 + 6,016` |
+| `qwen3.8-27b-cpu-spec` (CPU + DF2) | `11.54` | **`11.70`** | `4.01*` | **`4.54*`** (**`+13.2%`**) | `4.16 / 4.78 / 4.72` | `17,722 + 0` |
+
+### Key Fleet-Wide Deltas (`diverse_512`, `runs=2`)
+
+| Target | `v1.0.0` `pp512` -> `v1.0.3` | `v1.0.0` `tg` -> `v1.0.3` (`Δ`) | Notes |
+| :--- | ---: | ---: | :--- |
+| `gemma4-fast-accel-spec` (DSpark) | `419.74 -> 406.97` | `34.06 ->` **`42.47`** (**`+24.7%`**) | `F8` auto `k=3` (`M=4` NPU graph) |
+| `gemma4-balanced-accel-spec` (DSpark) | `397.19 -> 396.23` | `29.12 ->` **`38.07`** (**`+30.7%`**) | `F8` auto `k=3` |
+| `gemma4-lossless-accel-spec` (DSpark) | `292.63 -> 291.71` | `21.37 ->` **`28.29`** (**`+32.4%`**) | `F8` auto `k=3` (100% bit-exact) |
+| `qwen3-30b-a3b-cpu-spec` (DSpark) | `72.67 ->` **`73.86`** | `9.75 ->` **`13.17`** (**`+35.1%`**) | `F8` auto `k=2` + `F22` GQA |
+| `qwen3.5-35b-a3b-cpu-spec` (DSpark) | `112.19 -> 107.71` | `14.07 ->` **`15.55`** (**`+10.5%`**) | `F8` auto `k=2` + `F22` GQA |
+| `qwen3.5-35b-a3b-accel-spec` (NPU+DSpark) | `103.69 ->` **`107.17`** | `14.00 ->` **`14.97`** (**`+6.9%`**) | `F8` auto `k=2` + NPU prefill |
+| `gpt-oss-120b-stream-plain` (NVMe) | `11.60 ->` **`12.58`** (`+8.4%`) | `4.25 ->` **`4.67`** (**`+9.9%`**) | `F18` priority `io_uring` + `eventfd` |
+| `ernie-4.5-0.3b-cpu-plain` | `921.90 -> 921.88` | `85.66 ->` **`90.63`** (**`+5.8%`**) | `F13` trie + `F22` GQA |
+| `qwen3-30b-a3b-cpu-plain` | `73.12 -> 71.78` | `16.55 ->` **`17.45`** (**`+5.4%`**) | `F22` GQA (`+35.4%` at 4K ctx) |
+| `minicpm5-15b-accel-plain` | `120.76 ->` **`123.76`** | `21.08 ->` **`21.83`** (**`+3.6%`**) | `F22` GQA + Direct-C NPU |
+| `qwen3.8-flash-stream-plain` (NVMe) | `14.28 ->` **`15.02`** (`+5.2%`) | `7.45 -> 7.33` (`-1.6%`) | `-4.6 GiB` RSS (`5.53 GiB`), `-15.6%` p99 |
+
+Variance and regression notes:
+- **`lfm2-8b-a1b-cpu-plain` (`tg 35.80 -> 30.88` median):** Cold page-cache run 1 (`tg_min=25.83`) averaged into `runs=2`; warm run 2 hit **`35.93 tok/s`** (`+0.3%` vs `v1.0.0`'s `35.82`).
+- **`qwen4-35b-iq4nl-accel-spec` (`tg 15.37 -> 13.96`):** `pp512` improved (`94.50 -> 95.19`) and `pass_p50_ms` was unchanged (`138.8 ms`), while `tau_med` shifted `2.153 -> 1.954` on one tie-break (`qwen4-35b-rco-accel-spec` and `qwen4-35b-iq2s-accel-spec` held identical `tau_med` `1.924` and `2.396`).
+- **Reversibility toggles for changed defaults:** `--drafter-k 7` (reverts `F8`), `TRIPI_SCHED_MIXED_PF_CHUNK=511` (reverts `F16`), `TRIPI_STREAM_F18=0` (reverts `F18`), `TRIPI_SHA256_SCALAR=1` (reverts `F10`), `TRIPI_VIS_GPU_F16=0` / `TRIPI_VIS_GPU_Q80=0` (reverts `F11`), `TRIPI_F9_PHASE_THREADS=0` (reverts `F9`), `TRIPI_W2_FUSED_TOPK=0` (reverts `W2`), and `--no-spec` (disables automatic built-in MTP in `tripi-cli`/`tripi-server`).
+
+## Pure-C v1.0.0 Full 5-Complex 15-Model Scoreboard (Preserved Baseline)
 
 Measured on the 32 GB Orange Pi 6 Plus (CIX P1 / CD8180, `./scripts/perf_mode.sh on`, `2600 MHz` big cores, `1000 MHz` Mali-G720 GPU, isolated subprocess per target) using the 100% Pure-C11 benchmark runner [`csrc/tripi_bench.c`](../csrc/tripi_bench.c), recorded in [`bench/v1_pure_c_full_scoreboard.json`](../bench/v1_pure_c_full_scoreboard.json). All **43 targets across 15 models** passed with **`0` failures and `0` NPU fallbacks**, and zero Python code runs anywhere in the build or execution path.
 

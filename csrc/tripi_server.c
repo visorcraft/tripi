@@ -7,7 +7,7 @@
  *   GET  /metrics              - Runtime latency, throughput, scheduler, prefix cache & recall metrics
  *   POST /v1/chat/completions  - OpenAI chat completions (SSE streaming + non-streaming, split-prefix)
  *   POST /v1/completions       - OpenAI text completions (SSE streaming + non-streaming)
- *   POST /v1/recall/ingest     - Ingest document into Cortex-A520 MongrelDB v0.70.0 + L2 Repo-PLD
+ *   POST /v1/recall/ingest     - Ingest document into Cortex-A520 MongrelDB v0.70.1 + L2 Repo-PLD
  *   POST /v1/recall/query      - Query Cortex-A520 MongrelDB recall store (coords + optional IDF distill)
  *   POST /v1/recall/compress   - Compress verbose tool output into Pure-C ToolOutputArchive + recall
  *   POST /v1/recall/range      - Recover exact 1-based line range & UTF-8 coordinates from archive_id
@@ -1532,8 +1532,8 @@ static void print_usage(const char *prog) {
         "  --gpu-head-frac <f>        Mali-G720 GPU LM head fraction\n"
         "  --cpu-only / --no-npu / --no-gpu / --no-spec / --npu-force\n"
         "  --eager-npu / --lazy-npu / --log-plan\n"
-        "  --mtp / --mtp-k <n>        Enable native MTP speculative decoding\n"
-        "  --pld / --pld-k <n>        Enable L1+L2 PLD speculative decoding\n"
+        "  --mtp / --mtp-k <n>        Explicitly enable MTP (built-in MTP defaults to auto; --no-spec disables)\n"
+        "  --pld / --pld-k <n>        Enable L1+L2 PLD speculative decoding (default: off)\n"
         "  --eagle3 <path>            Optional Eagle3 GGUF (for gpt-oss)\n"
         "  --drafter <path>           Optional DSpark/DFlash/DFlash2 drafter dir or GGUF\n"
         "  --solospec <dir>           Optional SoloSpec LoRA adapter directory\n"
@@ -1564,6 +1564,7 @@ int main(int argc, char **argv) {
     TriPiSchedulerConfig scfg;
     tripi_engine_config_default(&cfg);
     tripi_gen_params_default(&gp);
+    gp.mtp_policy = TRIPI_POLICY_AUTO;
     tripi_scheduler_config_default(&scfg);
     cfg.eager_npu = 1;
     gp.max_new = 512;
@@ -1666,7 +1667,7 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--io-backend") == 0 && i + 1 < argc) cfg.io_backend = atoi(argv[++i]);
         else if (strcmp(a, "--prefetch-mode") == 0 && i + 1 < argc) cfg.prefetch_mode = atoi(argv[++i]);
         else if (strcmp(a, "--ple-cache-mb") == 0 && i + 1 < argc) cfg.ple_cache_mib = atoi(argv[++i]);
-        else if (strcmp(a, "--mtp") == 0) gp.use_mtp = true;
+        else if (strcmp(a, "--mtp") == 0) { gp.use_mtp = true; gp.mtp_policy = TRIPI_POLICY_ON; }
         else if (strcmp(a, "--mtp-k") == 0 && i + 1 < argc) gp.mtp_k = atoi(argv[++i]);
         else if (strcmp(a, "--pld") == 0) gp.use_pld = true;
         else if (strcmp(a, "--pld-k") == 0 && i + 1 < argc) gp.pld_k = atoi(argv[++i]);
@@ -1785,13 +1786,16 @@ int main(int argc, char **argv) {
     tripi_scheduler_stats(srv.sched, &sst);
     double rss = 0, hwm = 0;
     tripi_proc_mem_mib(&rss, &hwm);
+    const char *mtp_pol_s = (gp.mtp_policy == TRIPI_POLICY_ON) ? "on"
+                          : ((gp.mtp_policy == TRIPI_POLICY_AUTO) ? "auto"
+                             : (gp.use_mtp ? "on" : "off"));
     fprintf(stderr,
             "[tripi-server] Pure-C server listening on http://%s:%d (model=%s arch=%s "
-            "load=%.1fms eff_B=%d npu=%d gpu_head=%d mtp=%d pld=%d recall=%d rss=%.1f MiB)\n",
+            "load=%.1fms eff_B=%d npu=%d gpu_head=%d mtp_policy=%s has_mtp=%d pld=%d recall=%d rss=%.1f MiB)\n",
             host, port, srv.model_name, srv.info.arch, srv.info.load_s * 1e3,
             sst.effective_batch_cap,
             srv.info.has_npu ? 1 : 0, srv.info.has_gpu_head ? 1 : 0,
-            (srv.info.has_mtp && gp.use_mtp) ? 1 : 0, gp.use_pld ? 1 : 0,
+            mtp_pol_s, srv.info.has_mtp ? 1 : 0, gp.use_pld ? 1 : 0,
             srv.recall ? 1 : 0, rss);
 
     while (!g_shutdown) {

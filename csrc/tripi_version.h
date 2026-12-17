@@ -9,6 +9,6 @@
 #define TRIPI_VERSION_PATCH 3
 #define TRIPI_VERSION       "1.0.3"
 
-#define TRIPI_MONGRELDB_VERSION "0.70.0"
+#define TRIPI_MONGRELDB_VERSION "0.70.1"
 
 #endif /* TRIPI_VERSION_H */
