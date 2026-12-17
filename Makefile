@@ -202,14 +202,14 @@ $(BUILD)/tripi-test: $(OBJ)/tripi_test.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_r
 $(BUILD)/arch_bench: $(OBJ)/arch_bench.o $(SPVS) | $(BUILD)
 	$(CC) $(CFLAGS) $(OBJ)/arch_bench.o -o $@ $(LDFLAGS)
 
-$(BUILD)/gpu_gemm_bench: $(OBJ)/gpu_gemm_bench.o $(SPVS) | $(BUILD)
-	$(CC) $(CFLAGS) $(OBJ)/gpu_gemm_bench.o -o $@ $(LDFLAGS)
+$(BUILD)/gpu_gemm_bench: $(OBJ)/gpu_gemm_bench.o $(OBJ)/gpu_bench_common.o $(SPVS) | $(BUILD)
+	$(CC) $(CFLAGS) $(OBJ)/gpu_gemm_bench.o $(OBJ)/gpu_bench_common.o -o $@ $(LDFLAGS)
 
-$(BUILD)/gpu_tune_bench: $(OBJ)/gpu_tune_bench.o $(SPVS) | $(BUILD)
-	$(CC) $(CFLAGS) $(OBJ)/gpu_tune_bench.o -o $@ $(LDFLAGS)
+$(BUILD)/gpu_tune_bench: $(OBJ)/gpu_tune_bench.o $(OBJ)/gpu_bench_common.o $(SPVS) | $(BUILD)
+	$(CC) $(CFLAGS) $(OBJ)/gpu_tune_bench.o $(OBJ)/gpu_bench_common.o -o $@ $(LDFLAGS)
 
-$(BUILD)/gpu_head_bench: $(OBJ)/gpu_head_bench.o $(BUILD)/libtripi_cix.so $(SPVS) | $(BUILD)
-	$(CC) $(CFLAGS) $(OBJ)/gpu_head_bench.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_cix -o $@ $(LDFLAGS)
+$(BUILD)/gpu_head_bench: $(OBJ)/gpu_head_bench.o $(OBJ)/gpu_bench_common.o $(BUILD)/libtripi_cix.so $(SPVS) | $(BUILD)
+	$(CC) $(CFLAGS) $(OBJ)/gpu_head_bench.o $(OBJ)/gpu_bench_common.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_cix -o $@ $(LDFLAGS)
 
 $(BUILD)/gpu_stream_worker: $(OBJ)/gpu_stream_worker.o $(SPVS) | $(BUILD)
 	$(CC) $(CFLAGS) $(OBJ)/gpu_stream_worker.o -o $@ $(LDFLAGS)
