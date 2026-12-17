@@ -1,6 +1,6 @@
-# TriPi Release History & Engineering Record (`v1.0.0` - `v1.1.0`)
+# TriPi Release History & Engineering Record (`v1.0.0` - `v1.2.0`)
 
-TriPi `v1.1.0` is the current minor release of the 100% Pure-C11 and Vulkan SPIR-V 5-complex LLM inference engine for the Orange Pi 6 Plus (CIX P1 / CD8180 Sky1 SoC), building on the initial `v1.0.0` release across all 10 roadmap phases. All core subsystems, hardware packers, upstream ecosystem integrations (`MongrelDB v0.70.1`, `sky1-zhouyi-v3-driver`), multimodal vision/video pipelines, out-of-core NVMe MoE streaming, and 15-model / 43-target benchmarks are unit-tested and hardware-verified on the board.
+TriPi `v1.2.0` is the current minor release of the 100% Pure-C11 and Vulkan SPIR-V 5-complex LLM inference engine for the Orange Pi 6 Plus (CIX P1 / CD8180 Sky1 SoC), adding native LoopRes recurrent-depth execution (`sabicap/sabi-noema-1.5`, 96 effective layers) on top of the `v1.1.0` roadmap release. All core subsystems, hardware packers, upstream ecosystem integrations (`MongrelDB v0.70.1`, `sky1-zhouyi-v3-driver`), multimodal vision/video pipelines, out-of-core NVMe MoE streaming, and 16-model / 47-target benchmarks are unit-tested and hardware-verified on the board.
 
 ---
 
@@ -51,6 +51,15 @@ TriPi `v1.1.0` is the current minor release of the 100% Pure-C11 and Vulkan SPIR
 
 ---
 
-## Future Hardware-Dependent Opportunities (`v1.2+`)
+## Shipped in `v1.2.0` (`BOARD-VERIFIED`)
+
+- **Native LoopRes Recurrent-Depth Architecture (`sabicap/sabi-noema-1.5`, 96 Effective Layers):** Parses and validates `<arch>.loopres.*` GGUF metadata and FP32 router tensors (`loopres.*`), failing closed if metadata/tensors are invalid or present on an unsupported architecture so Pass 2 is never silently skipped.
+- **FP32 Multi-Head Depth-Attention Router & `A_FULL` Virtual State Slots (`csrc/tripi_v2.c`):** Allocates separate Pass-2..R KV cache, ShortConv, and Gated DeltaNet states (`nl_mem = nl + (R-1)*(loop_end-loop_start)`) with full speculative snapshot, rollback, replay, tree-verify path compaction, and `Q8_0` KV reallocation support. Uses 4-token-per-weight-row tiled `a_q`/`b_q` query projections and linear `vld1q_f32_x4` value mixing.
+- **3-Way Zhouyi V3 NPU + Mali-G720 GPU Head + Stock `Qwen3.8-27B-DFlash2` (`csrc/tripi_dense27b.c`):** Loops physical layers `[16..48)` across the existing 64-layer NPU WBUF (`6,016 MiB`, zero extra NPU RAM, collision-free `47 -> 16` ping-pong wrap, bit-compatible with Qwen3.8-27B's prebuilt weight-free `TNPU0002` graph) with exact post-Pass-`R` and post-exit aux hidden-state capture for zero-retraining `DFlash2` speculation (`10.12 tok/s pp512` plain / `10.00` spec, **`3.91* tok/s`** chat `tg128` GeoMean, **`5.05*`** math, `16/16` exact greedy parity).
+- **Hardened Verification & Tooling:** LoopRes telemetry in `tripi-cli --inspect`, `tripi-server /health`, and `tripi-bench` (`sabi-noema-1.5-{cpu,accel}-{plain,spec}`), chunk-safe `tripi_v2_moe_get_last_x` for `n > 64` GPU-head prefills, fail-closed batch/slot/MoE-NPU guards, `17/17` `make sanitize` (ASan+UBSan) PASS, and `34/34` `make strict-test` PASS (`0` skipped, `0` failed).
+
+---
+
+## Future Hardware-Dependent Opportunities (`v1.3+`)
 1. **Full Multi-GB DeepSeek/Kimi MLA Checkpoints & Trained EAGLE-3 Drafters:** Kernel and manifest infrastructure is shipped and verified; end-to-end throughput tuning activates as compatible checkpoints are staged on Orange Pi 6 Plus.
 2. **PanVK Driver Evolution:** Re-evaluate Mali-G720 Split-K GPU attention crossover on future Mesa `panvk` releases and larger `M >= 4` batched decode regimes.
