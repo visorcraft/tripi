@@ -49,9 +49,9 @@ Or drive `make` directly:
 ```bash
 make clean && make -j8     # Compile all libraries, SPIR-V shaders, and Pure-C binaries (0 warnings)
 make test                  # Run the full Pure-C test suite (build/tripi-test)
-make strict-test           # Run all 27 board-verified tests with zero skips allowed
-make sanitize              # Build and run ASan + UBSan checks on core C parsers/planners
-make bench                 # Run the Pure-C 14-model benchmark suite (build/tripi-bench)
+make strict-test           # Run all 33 board-verified tests with zero skips allowed
+make sanitize              # Build and run all 16 ASan + UBSan checks
+make bench                 # Run the Pure-C 15-model benchmark suite (build/tripi-bench)
 ```
 
 Useful installer flags:
@@ -86,6 +86,7 @@ All GGUF metadata loading, single/multi-shard mmap, BPE/SPM tokenization, chat t
 ./build/tripi-cli -m /path/to/model.gguf --inspect
 
 # 2. Run single-prompt generation with chat template
+#    (models with a built-in GGUF MTP head such as Bonsai 2.5 or Qwen4 auto-enable lossless MTP on greedy runs; pass --no-spec to disable)
 ./build/tripi-cli -m /path/to/model.gguf --chat \
   -p "What is the capital of Portugal?" -n 128
 
@@ -155,7 +156,7 @@ Pack GGUF weights for MoE, Dense-27B, or Gemma 4 in Pure C (`build/tripi-pack-np
 - MoE and Dense-27B fall back to CPU with a clear `stderr` warning and hint if `--npu-cache` is missing its `.tnpu` bundle or fails validation. Gemma 4 E2B requires a compatible `TNPU0003` bundle and fails to load without one.
 
 #### Supported NPU Models, Recommended Pack Flags & Prebuilt Weight-Free `.tnpu` Assets
-Prebuilt, weight-free `TNPU0001` (MoE) and `TNPU0002` (Dense-27B) bundles are attached to the [`v1.0.2` GitHub release](https://github.com/visorcraft/tripi/releases/tag/v1.0.2) (verified against `SHA256SUMS_tnpu.txt`). Match the exact `--split-e` (for MoE) or `--ff-npu / --attn-npu / --wo-npu` (for Dense-27B) you passed to `tripi-pack-npu`, decompress into your NPU cache directory, and run:
+Prebuilt, weight-free `TNPU0001` (MoE) and `TNPU0002` (Dense-27B) bundles are attached to the [`v1.1.0` GitHub release](https://github.com/visorcraft/tripi/releases/tag/v1.1.0) (verified against `SHA256SUMS_tnpu.txt`). Match the exact `--split-e` (for MoE) or `--ff-npu / --attn-npu / --wo-npu` (for Dense-27B) you passed to `tripi-pack-npu`, decompress into your NPU cache directory, and run:
 
 ```bash
 # Example (MoE):

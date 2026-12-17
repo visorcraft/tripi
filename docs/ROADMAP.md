@@ -1,6 +1,6 @@
-# TriPi `v1.0.0`: Initial Release & Engineering Record
+# TriPi Release History & Engineering Record (`v1.0.0` - `v1.1.0`)
 
-TriPi `v1.0.0` is the initial public release of the 100% Pure-C11 and Vulkan SPIR-V 5-complex LLM inference engine for the Orange Pi 6 Plus (CIX P1 / CD8180 Sky1 SoC). All core subsystems, hardware packers, upstream ecosystem integrations (`MongrelDB v0.70.1`, `sky1-zhouyi-v3-driver`), multimodal vision/video pipelines, out-of-core NVMe MoE streaming, and 15-model / 43-target benchmarks are unit-tested and hardware-verified on the board.
+TriPi `v1.1.0` is the current minor release of the 100% Pure-C11 and Vulkan SPIR-V 5-complex LLM inference engine for the Orange Pi 6 Plus (CIX P1 / CD8180 Sky1 SoC), building on the initial `v1.0.0` release across all 10 roadmap phases. All core subsystems, hardware packers, upstream ecosystem integrations (`MongrelDB v0.70.1`, `sky1-zhouyi-v3-driver`), multimodal vision/video pipelines, out-of-core NVMe MoE streaming, and 15-model / 43-target benchmarks are unit-tested and hardware-verified on the board.
 
 ---
 
@@ -34,19 +34,23 @@ TriPi `v1.0.0` is the initial public release of the 100% Pure-C11 and Vulkan SPI
 
 ---
 
-## Shipped in `v1.0.1` - `v1.0.3` (`BOARD-VERIFIED`)
+## Shipped in `v1.0.1` - `v1.0.2` (`BOARD-VERIFIED`)
 
-- **`v1.0.1` - `v1.0.2` (NPU Tooling, Prebuilt Bundles & Core Kernels):** Added prebuilt weight-free `TNPU0001` (MoE) and `TNPU0002` (Dense-27B) release assets, GGUF-direct Gemma-4 `.tnpu` graph compilation (`tripi-build-tnpu --mode gemma4` without `.npz`), Dense-27B `tscale` enforcement, GQA M=1 Flash-Decoding (`1.8x-3.3x` faster attention at 4K-8K), A520 linear recall vectorization (`3.2x-4.1x`), and zero-alloc warm decode verification.
-- **`v1.0.3` (Serving, Streaming, Vision/Hash & Phase-Adaptive Threading):**
-  - **Serving & Scheduler:** Mixed prefill/decode continuous batching, SSE lock/JSON cleanup, deterministic stochastic yield parity, and tamper-checked persistent session checkpoints (`0.46 MiB`, exact cold restore).
-  - **NVMe Streaming:** Dual-priority `demand_q`/`prefetch_q` `io_uring` scheduler with queued-prefetch promotion, `eventfd + IORING_OP_POLL_ADD` wakeup, and fail-closed CRC/I/O cache unmapping (`gpt-oss-120b` `+2.5%` decode / `-9.4%` p99; `Qwen3.8-Flash-Next` `-15.6%` p99).
-  - **Vision & Hashing:** Runtime-dispatched ARMv9 SHA2 crypto extensions (`8.7x-10.3x` faster SHA-256, `1,863 MiB/s`), parallel NEON vision quantization + clamping, fused RoPE + head-major KV packing, and Mali-G720 `F16`/`Q8_0` vision offload (`-19.6%` Qwen3.8-F16, `-18.9%` Bonsai-Q8_0 at `256x256`, higher `Q8_0` fidelity vs unquantized `F16`).
-  - **Phase-Adaptive Threading, Qwen4 Split & Fused Top-K Logits:** Zero-overhead `tripi_v2_set_active_threads` (`7T` NPU prefill <-> `8T` CPU M=1 decode) recovers `cpu0` (2.6 GHz) for Dense-27B CPU decode (`+5.6%` Bonsai 2.5 `4.86 -> 5.13 tok/s`, `+7.8%` Loyal 6GB `4.62 -> 4.98 tok/s`, exact parity), `prefill_q4_hetero` honors `--split-e` (`+9.8%` Qwen4-35B-RCO prefill vs CPU at `split_e=64`), and fused parallel `Q8_0` top-k logits (`TRIPI_W2_FUSED_TOPK=1`) accelerate sampled Gemma-4 E2B decode `+10.2%` (`k=40`) to `+16.8%` (`k=256`) with exact seeded parity.
-  - **Build Graph, Shared-Library ABI & Relocatable Packaging:** Object-file `-MMD -MP` build graph with optional `ccache`, `SONAME` (`libtripi_*.so.1`) + load-time `tripi_v2_check_abi()`, `-fvisibility=hidden` + explicit linker `--version-script` export maps (zero symbol preemption), 11 orphan shaders pruned, `$ORIGIN`-relative library/shader resolution + `make install`/`uninstall`, verified concurrent serving rules, and `33/33` strict-board tests + `16/16` ASan+UBSan sanitizer tests.
+- **NPU Tooling, Prebuilt Bundles & Core Kernels:** Added 12 prebuilt weight-free `TNPU0001` (MoE) and `TNPU0002` (Dense-27B) release assets, GGUF-direct Gemma-4 `.tnpu` graph compilation (`tripi-build-tnpu --mode gemma4` without `.npz`), Dense-27B `tscale` enforcement, GQA M=1 Flash-Decoding (`1.8x-3.3x` faster attention at 4K-8K), A520 linear recall vectorization (`3.2x-4.1x`), and zero-alloc warm decode verification.
 
 ---
 
-## Future Hardware-Dependent Opportunities (`v1.1+`)
+## Shipped in `v1.1.0` (`BOARD-VERIFIED`)
+
+- **27B Ternary & Dense NPU+Spec Breakthrough (`+26%` to `+52%` GeoMean):** Phase-adaptive `7T <-> 8T` threading (`tripi_v2_set_active_threads` parking `cpu0` during NPU prefill and waking all 8 A720 cores for CPU decode/verify), calibrated speculation draft widths (`F8`), and 8-core ARMv9.2 ternary verification lift **Bonsai 2.5 27B** (`NPU + MTP`) `6.38 -> 8.55 tok/s` GeoMean (`+34.0%`, `math 9.37`, `pp512 25.59`), **Loyal 6GB** (`NPU + DFlash2`) `5.64 -> 8.47 tok/s` GeoMean (`+50.2%`, `math 10.23`, `pp512 25.51`), and **Qwen3.8-27B** (`NPU + GPU + DFlash2`) `4.30 -> 5.42 tok/s` GeoMean (`+26.0%`, `pp512 17.08`).
+- **Built-in Auto-MTP Default, Fleet Speculation & Fused Top-K Logits:** `tripi-cli` and `tripi-server` now auto-enable lossless built-in GGUF MTP (Bonsai 2.5 `blk.64`, Qwen4 `blk.40`) on greedy `max_new > 1` runs (`--no-spec` disables; `--mtp` forces ON), with exact `"length"` vs `"stop"` `finish_reason` handling. Calibrated `drafter_k` lifts Gemma 4 E2B DSpark `+24.7%` to `+32.4%` (`42.47 / 38.07 / 28.29 tok/s`) and Qwen3-30B DSpark `+35.1%`; fused parallel `Q8_0` top-k logits (`TRIPI_W2_FUSED_TOPK=1`) lift sampled Gemma-4 decode `+10.2%` to `+16.8%` with exact parity.
+- **Serving, Scheduler & Runtime Topology:** Mixed prefill/decode continuous batching, SSE lock/JSON cleanup, deterministic stochastic yield parity, tamper-checked persistent session checkpoints (`0.46 MiB`, exact cold restore), runtime ACPI/DT big/little CPU topology and GPU devfreq discovery (`perf_mode.sh` + runtime thread pinning), and verified multi-instance concurrent serving rules.
+- **NVMe Streaming:** Dual-priority `demand_q`/`prefetch_q` `io_uring` scheduler with queued-prefetch promotion, `eventfd + IORING_OP_POLL_ADD` wakeup, and fail-closed CRC/I/O cache unmapping (`gpt-oss-120b` `+8.4% pp512` / `+9.9% tg64` to `4.67 tok/s`; `Qwen3.8-Flash-Next` `-4.6 GiB` RSS and `-15.6%` p99).
+- **Vision, Quant Kernels, Hashing & Qwen4 Split:** Runtime-dispatched ARMv9 SHA2 crypto extensions (`8.7x-10.3x` faster SHA-256, `1,863 MiB/s`), parallel NEON vision quantization + clamping, fused RoPE + head-major KV packing, Mali-G720 `F16`/`Q8_0` vision offload (`-19.6%` Qwen3.8-F16, `-18.9%` Bonsai-Q8_0), `IQ1_M` / `Q2_K` SMMLA + fused Qwen3.5 GDN + Zhouyi V3 `dense-q4t` `SWIGLU_UPJ_V2` support, `prefill_q4_hetero` honoring `--split-e` (`+9.8%` Qwen4-35B-RCO prefill vs CPU), and CIX P1 simultaneous-load bandwidth planner (`B6`).
+- **Build Graph, Shared-Library ABI, Relocatable Packaging & MongrelDB `v0.70.1`:** Object-file `-MMD -MP` build graph (`43` objects vs `99`, `0` warnings) with optional `ccache`, `SONAME` (`libtripi_*.so.1`) + load-time `tripi_v2_check_abi()`, `-fvisibility=hidden` + explicit linker `--version-script` export maps (zero symbol preemption), 11 orphan shaders pruned (`32` live), `$ORIGIN`-relative library/shader resolution + safe `make install`/`uninstall`, `MongrelDB v0.70.1`, `16/16` ASan+UBSan PASS, and `33/33` strict-board tests PASS.
+
+---
+
+## Future Hardware-Dependent Opportunities (`v1.2+`)
 1. **Full Multi-GB DeepSeek/Kimi MLA Checkpoints & Trained EAGLE-3 Drafters:** Kernel and manifest infrastructure is shipped and verified; end-to-end throughput tuning activates as compatible checkpoints are staged on Orange Pi 6 Plus.
 2. **PanVK Driver Evolution:** Re-evaluate Mali-G720 Split-K GPU attention crossover on future Mesa `panvk` releases and larger `M >= 4` batched decode regimes.
-3. **NPU Adaptive Verify Thresholds for Ternary 27B:** Auto-route `M <= 4` ternary MTP verify to 8x A720 `USMMLA` while keeping `M >= 8` prefill and DFlash2 on 3-Way Zhouyi V3 NPU for combined peak `pp512` (`25.4+ tok/s`) and peak `MTP` decode (`8.2+ tok/s`).

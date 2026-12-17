@@ -2,19 +2,19 @@
 
 [TriPi documentation](../README.md)
 
-Compare the [Roadmap Final Fleet Comparison (`v1.0.0 -> v1.0.3`)](#roadmap-final-fleet-comparison-v100-to-v103), the [Pure-C v1.0.0 Full 5-Complex 15-model scoreboard](#pure-c-v100-full-5-complex-15-model-scoreboard), and the [Bonsai 2.5 27B vs Loyal 6GB head-to-head](#prismml-bonsai-25-27b-vs-loyal-ai-loyal-6gb) with the [reference 13-model llama.cpp comparison](#reference-13-model-llamacpp-comparison), then check [Gemma against LiteRT-LM](#gemma-4-e2b-versus-google-litert-lm), [27B dense models](#cooperative-inference-on-27b-dense-models) or [two concurrent agents](#two-concurrent-agents). Separate experiments use different prompts and configurations, so their rates can differ from the headline run.
+Compare the [Roadmap Final Fleet Comparison (`v1.0.0 -> v1.1.0`)](#roadmap-final-fleet-comparison-v100-to-v110), the [Pure-C v1.0.0 Full 5-Complex 15-model scoreboard](#pure-c-v100-full-5-complex-15-model-scoreboard), and the [Bonsai 2.5 27B vs Loyal 6GB head-to-head](#prismml-bonsai-25-27b-vs-loyal-ai-loyal-6gb) with the [reference 13-model llama.cpp comparison](#reference-13-model-llamacpp-comparison), then check [Gemma against LiteRT-LM](#gemma-4-e2b-versus-google-litert-lm), [27B dense models](#cooperative-inference-on-27b-dense-models) or [two concurrent agents](#two-concurrent-agents). Separate experiments use different prompts and configurations, so their rates can differ from the headline run.
 
 For models larger than RAM, see [NVMe streaming](NVME_STREAMING.md). For long prompts, see [RULER 128K](LONG_CONTEXT_AND_RECALL.md).
 
-## Roadmap Final Fleet Comparison (`v1.0.0` to `v1.0.3`)
+## Roadmap Final Fleet Comparison (`v1.0.0` to `v1.1.0`)
 
-Measured after a clean `make -j8` build on the 32 GB Orange Pi 6 Plus (`./scripts/perf_mode.sh on`, `2600 MHz` big cores, `1000 MHz` Mali-G720 GPU, isolated subprocess per target, `0` skipped, `0` failed, `0` NPU fallbacks) in [`bench/v1.0.3_roadmap_final_scoreboard.json`](../bench/v1.0.3_roadmap_final_scoreboard.json) (43 targets, `runs=2`, `--include-streaming`) and [`bench/v1.0.3_27b_geomean_scoreboard.json`](../bench/v1.0.3_27b_geomean_scoreboard.json) (14 27B chat `tg128` GeoMean targets across prose, code, and math), compared directly against the preserved `v1.0.0` baselines [`bench/v1_pure_c_full_scoreboard.json`](../bench/v1_pure_c_full_scoreboard.json) and [`bench/bonsai25_vs_loyal6gb_scoreboard.json`](../bench/bonsai25_vs_loyal6gb_scoreboard.json).
+Measured after a clean `make -j8` build on the 32 GB Orange Pi 6 Plus (`./scripts/perf_mode.sh on`, `2600 MHz` big cores, `1000 MHz` Mali-G720 GPU, isolated subprocess per target, `0` skipped, `0` failed, `0` NPU fallbacks) in [`bench/v1.0.3_roadmap_final_scoreboard.json`](../bench/v1.0.3_roadmap_final_scoreboard.json) (43 targets, `runs=2`, `--include-streaming`, recorded on the `v1.1.0` release candidate engine) and [`bench/v1.0.3_27b_geomean_scoreboard.json`](../bench/v1.0.3_27b_geomean_scoreboard.json) (14 27B chat `tg128` GeoMean targets across prose, code, and math), compared directly against the preserved `v1.0.0` baselines [`bench/v1_pure_c_full_scoreboard.json`](../bench/v1_pure_c_full_scoreboard.json) and [`bench/bonsai25_vs_loyal6gb_scoreboard.json`](../bench/bonsai25_vs_loyal6gb_scoreboard.json).
 
-### 27B Dense & Ternary Geomean Comparison (`v1.0.0 -> v1.0.3`)
+### 27B Dense & Ternary Geomean Comparison (`v1.0.0 -> v1.1.0`)
 
 Phase-adaptive `7T <-> 8T` threading (`F9`), calibrated draft widths (`F8`), and 8-core ARMv9.2 ternary verification eliminate the previous NPU-vs-decode trade-off on 27B models:
 
-| Target | `v1.0.0` `pp512` | `v1.0.3` `pp512` | `v1.0.0` `tg128` GM | `v1.0.3` `tg128` GM (`Δ`) | Prose / Code / Math | RSS + WBUF (MiB) |
+| Target | `v1.0.0` `pp512` | `v1.1.0` `pp512` | `v1.0.0` `tg128` GM | `v1.1.0` `tg128` GM (`Δ`) | Prose / Code / Math | RSS + WBUF (MiB) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `bonsai-27b-accel-spec` (NPU + MTP) | `25.25` | **`25.59`** | `6.38*` | **`8.55*`** (**`+34.0%`**) | `8.18 / 8.16 / 9.37` | `7,535 + 3,200` |
 | `loyal-6gb-accel-spec` (NPU + DFlash2) | `25.24` | **`25.51`** | `5.64*` | **`8.47*`** (**`+50.2%`**) | `6.93 / 8.56 / 10.23` | `9,896 + 3,200` |
@@ -29,7 +29,7 @@ Phase-adaptive `7T <-> 8T` threading (`F9`), calibrated draft widths (`F8`), and
 
 ### Key Fleet-Wide Deltas (`diverse_512`, `runs=2`)
 
-| Target | `v1.0.0` `pp512` -> `v1.0.3` | `v1.0.0` `tg` -> `v1.0.3` (`Δ`) | Notes |
+| Target | `v1.0.0` `pp512` -> `v1.1.0` | `v1.0.0` `tg` -> `v1.1.0` (`Δ`) | Notes |
 | :--- | ---: | ---: | :--- |
 | `gemma4-fast-accel-spec` (DSpark) | `419.74 -> 406.97` | `34.06 ->` **`42.47`** (**`+24.7%`**) | `F8` auto `k=3` (`M=4` NPU graph) |
 | `gemma4-balanced-accel-spec` (DSpark) | `397.19 -> 396.23` | `29.12 ->` **`38.07`** (**`+30.7%`**) | `F8` auto `k=3` |

@@ -9,7 +9,7 @@ A drafter proposes tokens. The target checks them in a batch and commits the acc
 | Method | How it proposes tokens |
 | :--- | :--- |
 | Prompt lookup decoding (PLD) | Pure-C Two-Level hash-indexed drafter (`csrc/tripi_pld.c`) reusing continuations from local prompt/output history (L1) and optional A520-indexed repo spans (L2). |
-| Native multi-token prediction (MTP) | Uses a built-in prediction head (`--mtp`), including Qwen4 `blk.40`, and combines seamlessly with PLD (`--mtp --pld` Hybrid mode). |
+| Native multi-token prediction (MTP) | Uses a built-in GGUF prediction head (e.g., Bonsai 2.5 `blk.64`, Qwen4 `blk.40`). Auto-enabled by default on greedy `tripi-cli` / `tripi-server` runs (`--no-spec` disables, `--mtp` forces ON, `--mtp --pld` combines with PLD). |
 | Eagle3 | Pure-C Eagle3 speculative verification path (`--eagle3-spec` in `csrc/tripi_engine_c.c` + `csrc/tripi_gptoss.inc`). |
 | DFlash2 | A separate lightweight drafter (`csrc/tripi_dflash2.inc`), including `z-lab/Qwen3.8-27B-DFlash2` for 27B models. |
 | DSpark | Gemma uses tree proposals with prompt lookup (`csrc/tripi_dflash2.inc`). Qwen3.5 uses `jinzex/DSpark`. |
