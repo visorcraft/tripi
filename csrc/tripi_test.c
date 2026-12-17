@@ -7503,6 +7503,502 @@ static int test_six_models_architectures(void) {
     return 0;
 }
 
+/* ============================================================================
+ * refactor: gen (Phase 2.1 stop-matching characterization)
+ * ============================================================================ */
+typedef struct {
+    TriPiJsonBuf jb;
+    int          cb_calls;
+    int          cancel_after;
+} StopCharCbAcc;
+
+static int stop_char_cb(int32_t tok_id, const char *piece, size_t len, void *user) {
+    (void)tok_id;
+    StopCharCbAcc *a = (StopCharCbAcc *)user;
+    if (a->cancel_after > 0 && a->cb_calls >= a->cancel_after) return 1;
+    a->cb_calls++;
+    if (len > 0) tripi_jb_raw(&a->jb, piece, len);
+    return 0;
+}
+
+static void stop_char_drain_cb(int32_t tok_id, const char *data, size_t len, void *user) {
+    (void)tok_id;
+    StopCharCbAcc *a = (StopCharCbAcc *)user;
+    a->cb_calls++;
+    if (len > 0) tripi_jb_raw(&a->jb, data, len);
+}
+
+/* Reproduces the baseline tripi_engine_c.c suffix-only tail[256] matcher */
+static bool stop_char_legacy_direct_push(
+    char tail[256], size_t *tail_len,
+    const char *piece, size_t plen,
+    const char *const *stops, int n_stops
+) {
+    if (plen == 0) return false;
+    if (plen >= 256u) {
+        memcpy(tail, piece + plen - 256u, 256u);
+        *tail_len = 256u;
+    } else {
+        if (*tail_len + plen > 256u) {
+            size_t drop = *tail_len + plen - 256u;
+            memmove(tail, tail + drop, *tail_len - drop);
+            *tail_len -= drop;
+        }
+        memcpy(tail + *tail_len, piece, plen);
+        *tail_len += plen;
+    }
+    if (!stops || n_stops <= 0) return false;
+    for (int i = 0; i < n_stops; i++) {
+        const char *ss = stops[i];
+        if (!ss || !ss[0]) continue;
+        size_t sl = strlen(ss);
+        if (sl <= *tail_len && memcmp(tail + *tail_len - sl, ss, sl) == 0) return true;
+    }
+    return false;
+}
+
+/* Reproduces the baseline tripi_scheduler.c strstr rolling-tail matcher */
+static bool stop_char_legacy_sched_push(
+    char **buf, size_t *len, size_t *cap,
+    const char *piece, size_t plen,
+    const char *const *stops, int n_stops
+) {
+    if (!stops || n_stops <= 0 || plen == 0) return false;
+    if (*len + plen + 1u > *cap) {
+        size_t nc = (*len + plen + 256u) * 2u;
+        char *nb = (char *)realloc(*buf, nc);
+        if (!nb) return false;
+        *buf = nb;
+        *cap = nc;
+    }
+    memcpy(*buf + *len, piece, plen);
+    *len += plen;
+    (*buf)[*len] = '\0';
+    for (int i = 0; i < n_stops; i++) {
+        if (stops[i] && stops[i][0] && strstr(*buf, stops[i])) return true;
+    }
+    if (*len > 1024u) {
+        memmove(*buf, *buf + (*len - 512u), 512u);
+        *len = 512u;
+        (*buf)[*len] = '\0';
+    }
+    return false;
+}
+
+typedef struct {
+    const char *name;
+    const char *pieces[6];
+    int         n_pieces;
+    const char *stops[4];
+    int         n_stops;
+    int         migrate_after; /* >= 0: switch from direct to sched after this piece */
+    int         exp_direct_stop;
+    int         exp_sched_stop;
+    int         exp_migrated_stop;
+} StopCharRow;
+
+static int test_stop_matching_char_2(void) {
+    /* 1. Table-driven piece-level characterization of baseline direct vs batched/migrated */
+    char long_a[300];
+    char long_stop[302];
+    memset(long_a, 'a', sizeof(long_a));
+    long_a[sizeof(long_a) - 1] = '\0'; /* 299 'a's */
+    memcpy(long_stop, long_a, 299);
+    long_stop[299] = 'b';
+    long_stop[300] = '\0'; /* 300 bytes (> 256 direct tail) */
+
+    const StopCharRow rows[] = {
+        {
+            "boundary_exact",
+            { "hello ", "END", "after" }, 3,
+            { "END" }, 1, -1,
+            1, 1, 1
+        },
+        {
+            "mid_piece_ab_cENDtail",
+            { "ab", "cENDtail", "more" }, 3,
+            { "END" }, 1, -1,
+            -1, 1, -1 /* baseline divergence: direct misses mid-piece, batched matches at 1 */
+        },
+        {
+            "split_pieces_xE_N_Dy_migrated",
+            { "xE", "N", "Dy", "z" }, 4,
+            { "END" }, 1, 1,
+            -1, 2, 2 /* baseline divergence: direct misses, batched & migrated match at 2 */
+        },
+        {
+            "split_pieces_exact_end",
+            { "xE", "N", "D", "z" }, 4,
+            { "END" }, 1, 1,
+            2, 2, 2
+        },
+        {
+            "overlapping_aba",
+            { "ab", "ab", "a" }, 3,
+            { "aba" }, 1, -1,
+            2, 1, 2 /* baseline divergence: "abab" contains "aba" internally at 1, suffix at 2 */
+        },
+        {
+            "long_partial_gt_256",
+            { long_a, "b", "c" }, 3,
+            { long_stop }, 1, -1,
+            -1, 1, -1 /* baseline divergence: direct tail[256] drops prefix of 300B stop */
+        },
+        {
+            "empty_stop_entries",
+            { "hello", "world" }, 2,
+            { "", NULL }, 2, -1,
+            -1, -1, -1
+        },
+        {
+            "no_stops",
+            { "alpha", "beta" }, 2,
+            { NULL }, 0, -1,
+            -1, -1, -1
+        },
+        {
+            "utf8_multibyte_stop_split",
+            { "hi \xF0\x9F", "\x9A\x80!", "ok" }, 3,
+            { "\xF0\x9F\x9A\x80" }, 1, 0,
+            -1, 1, 1 /* baseline divergence: emoji followed by '!' is mid-piece */
+        },
+    };
+
+    for (size_t ri = 0; ri < sizeof(rows) / sizeof(rows[0]); ri++) {
+        const StopCharRow *row = &rows[ri];
+
+        /* Direct baseline */
+        char dtail[256];
+        size_t dlen = 0;
+        int d_stop = -1;
+        for (int i = 0; i < row->n_pieces; i++) {
+            if (stop_char_legacy_direct_push(dtail, &dlen, row->pieces[i], strlen(row->pieces[i]),
+                                             row->stops, row->n_stops)) {
+                d_stop = i;
+                break;
+            }
+        }
+        EXPECT(d_stop == row->exp_direct_stop,
+               "row %s direct stop=%d expected=%d", row->name, d_stop, row->exp_direct_stop);
+
+        /* Scheduler baseline */
+        char *sbuf = NULL;
+        size_t slen = 0, scap = 0;
+        int s_stop = -1;
+        for (int i = 0; i < row->n_pieces; i++) {
+            if (stop_char_legacy_sched_push(&sbuf, &slen, &scap, row->pieces[i], strlen(row->pieces[i]),
+                                            row->stops, row->n_stops)) {
+                s_stop = i;
+                break;
+            }
+        }
+        free(sbuf);
+        EXPECT(s_stop == row->exp_sched_stop,
+               "row %s sched stop=%d expected=%d", row->name, s_stop, row->exp_sched_stop);
+
+        /* Migrated baseline (direct until migrate_after, then reconstruct tail and switch to sched) */
+        if (row->migrate_after >= 0) {
+            char mdtail[256];
+            size_t mdlen = 0;
+            char *msbuf = NULL;
+            size_t mslen = 0, mscap = 0;
+            int m_stop = -1;
+            bool in_sched = false;
+            for (int i = 0; i < row->n_pieces; i++) {
+                const char *p = row->pieces[i];
+                size_t pl = strlen(p);
+                if (!in_sched) {
+                    if (stop_char_legacy_direct_push(mdtail, &mdlen, p, pl, row->stops, row->n_stops)) {
+                        m_stop = i;
+                        break;
+                    }
+                    if (i == row->migrate_after) {
+                        in_sched = true;
+                        /* Reconstruct rolling tail from prior emitted pieces */
+                        size_t tot = 0;
+                        for (int j = 0; j <= i; j++) tot += strlen(row->pieces[j]);
+                        msbuf = (char *)malloc(tot + 1u);
+                        EXPECT(msbuf != NULL, "migrated buf alloc");
+                        mslen = 0;
+                        mscap = tot + 1u;
+                        for (int j = 0; j <= i; j++) {
+                            size_t jl = strlen(row->pieces[j]);
+                            memcpy(msbuf + mslen, row->pieces[j], jl);
+                            mslen += jl;
+                        }
+                        msbuf[mslen] = '\0';
+                    }
+                } else {
+                    if (stop_char_legacy_sched_push(&msbuf, &mslen, &mscap, p, pl, row->stops, row->n_stops)) {
+                        m_stop = i;
+                        break;
+                    }
+                }
+            }
+            free(msbuf);
+            EXPECT(m_stop == row->exp_migrated_stop,
+                   "row %s migrated stop=%d expected=%d", row->name, m_stop, row->exp_migrated_stop);
+        }
+    }
+
+    /* 2. Real-engine cross-mode characterization on LFM2-8B-A1B (direct vs batched vs migrated) */
+    char root[512], lfm_path[1024];
+    resolve_models_root(root, sizeof(root));
+    snprintf(lfm_path, sizeof(lfm_path), "%s/bench_models/lfm2-8b-a1b/LFM2-8B-A1B-Q4_K_M.gguf", root);
+    if (!path_is_file(lfm_path)) { g_skip++; return 0; }
+
+    TriPiEngineConfig ecfg;
+    tripi_engine_config_default(&ecfg);
+    ecfg.gguf_path       = lfm_path;
+    ecfg.tmax            = 512;
+    ecfg.n_threads       = 4;
+    ecfg.kv_type         = 1;
+    ecfg.npu_policy      = TRIPI_POLICY_OFF;
+    ecfg.gpu_head_policy = TRIPI_POLICY_OFF;
+    TriPiEngine *eng = tripi_engine_create(&ecfg);
+    EXPECT(eng != NULL, "stop_char create LFM2 engine");
+
+    const TriPiTokenizer *tok = tripi_engine_tokenizer(eng);
+    const char *prompt = "The capital city of France is";
+    int32_t *pids = NULL;
+    int32_t np = tripi_tok_encode(tok, prompt, strlen(prompt), -1, true, &pids);
+    EXPECT(np > 0 && pids != NULL, "stop_char encode prompt");
+
+    TriPiSchedulerConfig scfg;
+    tripi_scheduler_config_default(&scfg);
+    scfg.max_batch        = 4;
+    scfg.force_batch_path = true;
+    TriPiScheduler *sched = tripi_scheduler_create(eng, &scfg);
+    EXPECT(sched != NULL, "stop_char create scheduler");
+
+    /* 2a. Baseline run with NO stop strings (direct vs batched parity) */
+    TriPiGenParams gp;
+    tripi_gen_params_default(&gp);
+    gp.max_new        = 16;
+    gp.temperature    = 0.0f;
+    gp.repeat_penalty = 1.0f;
+    gp.use_pld        = false;
+
+    int32_t *ref_ids = NULL;
+    int ref_n = 0;
+    TriPiGenStats ref_st;
+    memset(&ref_st, 0, sizeof(ref_st));
+    StopCharCbAcc dir_acc;
+    memset(&dir_acc, 0, sizeof(dir_acc));
+    tripi_jb_init(&dir_acc.jb, 256u);
+    EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp, stop_char_cb, &dir_acc,
+                                     &ref_ids, &ref_n, &ref_st) == 0 && ref_n == 16,
+           "stop_char direct no-stop run (n=%d)", ref_n);
+    EXPECT(strcmp(ref_st.finish_reason, "length") == 0,
+           "stop_char direct no-stop finish_reason=%s", ref_st.finish_reason);
+
+    TriPiSchedSubmit sub;
+    memset(&sub, 0, sizeof(sub));
+    sub.prompt_ids = pids;
+    sub.n_prompt   = np;
+    sub.stream     = true;
+    sub.gp         = gp;
+    TriPiSchedReq *rq0 = tripi_scheduler_submit(sched, &sub);
+    EXPECT(rq0 != NULL, "stop_char submit batched no-stop");
+    StopCharCbAcc bat_acc;
+    memset(&bat_acc, 0, sizeof(bat_acc));
+    tripi_jb_init(&bat_acc.jb, 256u);
+    int wfd0 = tripi_sched_req_wake_fd(rq0);
+    for (;;) {
+        int drc = tripi_sched_req_drain_chunks(rq0, stop_char_drain_cb, &bat_acc);
+        if (drc < 0) break;
+        if (drc == 0) {
+            struct pollfd pfd = { wfd0, POLLIN, 0 };
+            (void)poll(&pfd, 1, 50);
+            uint64_t tmp = 0;
+            ssize_t rr = read(wfd0, &tmp, sizeof(tmp));
+            (void)rr;
+        }
+    }
+    int32_t *bat_ids = NULL;
+    int bat_n = 0;
+    TriPiGenStats bat_st;
+    memset(&bat_st, 0, sizeof(bat_st));
+    EXPECT(tripi_sched_req_wait_done(rq0, &bat_ids, &bat_n, &bat_st) == 0 && bat_n == ref_n,
+           "stop_char batched no-stop wait");
+    EXPECT(memcmp(bat_ids, ref_ids, (size_t)ref_n * sizeof(int32_t)) == 0, "no-stop ID parity");
+    EXPECT(bat_acc.jb.len == dir_acc.jb.len &&
+           memcmp(bat_acc.jb.buf, dir_acc.jb.buf, dir_acc.jb.len) == 0,
+           "no-stop byte parity");
+    EXPECT(strcmp(bat_st.finish_reason, "length") == 0, "batched no-stop finish_reason=%s", bat_st.finish_reason);
+    free(bat_ids);
+    tripi_sched_req_release(rq0);
+    tripi_jb_free(&dir_acc.jb);
+    tripi_jb_free(&bat_acc.jb);
+
+    /* Find a token index k >= 2 whose decoded piece has length >= 3 so we can test
+     * both a boundary stop (exact piece) and a mid-piece stop (prefix of piece[k]). */
+    char pieces[16][64];
+    size_t plens[16];
+    memset(pieces, 0, sizeof(pieces));
+    memset(plens, 0, sizeof(plens));
+    TriPiStreamDecoder sdec;
+    tripi_sdec_init(&sdec, tok, true);
+    int target_k = -1;
+    for (int i = 0; i < ref_n; i++) {
+        plens[i] = tripi_sdec_push(&sdec, ref_ids[i], pieces[i], sizeof(pieces[i]));
+        if (target_k < 0 && i >= 2 && i < ref_n - 2 && plens[i] >= 3u) {
+            /* Ensure this prefix does not already occur earlier in decoded output */
+            char mid[64];
+            memcpy(mid, pieces[i], plens[i] - 1u);
+            mid[plens[i] - 1u] = '\0';
+            char prefix_text[512];
+            size_t pt = 0;
+            for (int j = 0; j < i && pt + plens[j] < sizeof(prefix_text) - 1u; j++) {
+                memcpy(prefix_text + pt, pieces[j], plens[j]);
+                pt += plens[j];
+            }
+            prefix_text[pt] = '\0';
+            if (strstr(prefix_text, mid) == NULL && strstr(prefix_text, pieces[i]) == NULL) {
+                target_k = i;
+            }
+        }
+    }
+    EXPECT(target_k >= 2, "stop_char could not find suitable multi-byte piece in greedy output");
+
+    /* 2b. Boundary stop (exact piece[target_k]): direct and batched match identically */
+    {
+        const char *stops_b[1] = { pieces[target_k] };
+        TriPiGenParams gpb = gp;
+        gpb.stop_strings = stops_b;
+        gpb.n_stop_strings = 1;
+
+        int32_t *d_ids = NULL, *b_ids = NULL;
+        int d_n = 0, b_n = 0;
+        TriPiGenStats d_st, b_st;
+        memset(&d_st, 0, sizeof(d_st));
+        memset(&b_st, 0, sizeof(b_st));
+        StopCharCbAcc da, ba;
+        memset(&da, 0, sizeof(da));
+        memset(&ba, 0, sizeof(ba));
+        tripi_jb_init(&da.jb, 128u);
+        tripi_jb_init(&ba.jb, 128u);
+
+        EXPECT(tripi_engine_generate_ids(eng, pids, np, &gpb, stop_char_cb, &da,
+                                         &d_ids, &d_n, &d_st) == 0,
+               "boundary direct run");
+
+        TriPiSchedSubmit sb = sub;
+        sb.gp = gpb;
+        TriPiSchedReq *rq = tripi_scheduler_submit(sched, &sb);
+        EXPECT(rq != NULL, "boundary batched submit");
+        int wfd = tripi_sched_req_wake_fd(rq);
+        for (;;) {
+            int drc = tripi_sched_req_drain_chunks(rq, stop_char_drain_cb, &ba);
+            if (drc < 0) break;
+            if (drc == 0) {
+                struct pollfd pfd = { wfd, POLLIN, 0 };
+                (void)poll(&pfd, 1, 50);
+                uint64_t tmp = 0;
+                ssize_t rr = read(wfd, &tmp, sizeof(tmp));
+                (void)rr;
+            }
+        }
+        EXPECT(tripi_sched_req_wait_done(rq, &b_ids, &b_n, &b_st) == 0, "boundary batched wait");
+        EXPECT(d_n == target_k + 1 && b_n == target_k + 1,
+               "boundary stop count mismatch (d=%d b=%d exp=%d)", d_n, b_n, target_k + 1);
+        EXPECT(strcmp(d_st.finish_reason, "stop") == 0 && strcmp(b_st.finish_reason, "stop") == 0,
+               "boundary finish_reason (d=%s b=%s)", d_st.finish_reason, b_st.finish_reason);
+        EXPECT(da.jb.len == ba.jb.len && memcmp(da.jb.buf, ba.jb.buf, da.jb.len) == 0,
+               "boundary streamed bytes mismatch");
+        free(d_ids); free(b_ids);
+        tripi_jb_free(&da.jb); tripi_jb_free(&ba.jb);
+        tripi_sched_req_release(rq);
+    }
+
+    /* 2c. Mid-piece stop (prefix of piece[target_k], NOT a suffix):
+     * Demonstrates the baseline direct-vs-batched divergence! */
+    {
+        char mid_stop[64];
+        memcpy(mid_stop, pieces[target_k], plens[target_k] - 1u);
+        mid_stop[plens[target_k] - 1u] = '\0';
+        const char *stops_m[1] = { mid_stop };
+        TriPiGenParams gpm = gp;
+        gpm.stop_strings = stops_m;
+        gpm.n_stop_strings = 1;
+
+        int32_t *d_ids = NULL, *b_ids = NULL;
+        int d_n = 0, b_n = 0;
+        TriPiGenStats d_st, b_st;
+        memset(&d_st, 0, sizeof(d_st));
+        memset(&b_st, 0, sizeof(b_st));
+        StopCharCbAcc da, ba;
+        memset(&da, 0, sizeof(da));
+        memset(&ba, 0, sizeof(ba));
+        tripi_jb_init(&da.jb, 128u);
+        tripi_jb_init(&ba.jb, 128u);
+
+        EXPECT(tripi_engine_generate_ids(eng, pids, np, &gpm, stop_char_cb, &da,
+                                         &d_ids, &d_n, &d_st) == 0,
+               "mid-piece direct run");
+
+        TriPiSchedSubmit sm = sub;
+        sm.gp = gpm;
+        TriPiSchedReq *rq = tripi_scheduler_submit(sched, &sm);
+        EXPECT(rq != NULL, "mid-piece batched submit");
+        int wfd = tripi_sched_req_wake_fd(rq);
+        for (;;) {
+            int drc = tripi_sched_req_drain_chunks(rq, stop_char_drain_cb, &ba);
+            if (drc < 0) break;
+            if (drc == 0) {
+                struct pollfd pfd = { wfd, POLLIN, 0 };
+                (void)poll(&pfd, 1, 50);
+                uint64_t tmp = 0;
+                ssize_t rr = read(wfd, &tmp, sizeof(tmp));
+                (void)rr;
+            }
+        }
+        EXPECT(tripi_sched_req_wait_done(rq, &b_ids, &b_n, &b_st) == 0, "mid-piece batched wait");
+        /* Baseline behavior: direct suffix-only misses mid-piece stop, batched catches it */
+        EXPECT(b_n == target_k + 1 && strcmp(b_st.finish_reason, "stop") == 0,
+               "mid-piece batched should stop at %d (got n=%d reason=%s)",
+               target_k + 1, b_n, b_st.finish_reason);
+        EXPECT(d_n == 16 && strcmp(d_st.finish_reason, "length") == 0,
+               "baseline mid-piece direct expected to miss stop (got n=%d reason=%s)",
+               d_n, d_st.finish_reason);
+        fprintf(stderr, "    [Phase 2.1 char] mid-piece stop='%s' (piece[%d]='%s'): direct_n=%d(%s) vs batched_n=%d(%s)\n",
+                mid_stop, target_k, pieces[target_k], d_n, d_st.finish_reason, b_n, b_st.finish_reason);
+        free(d_ids); free(b_ids);
+        tripi_jb_free(&da.jb); tripi_jb_free(&ba.jb);
+        tripi_sched_req_release(rq);
+    }
+
+    /* 2d. Cancellation & empty stop entry check */
+    {
+        const char *empty_stops[1] = { "" };
+        TriPiGenParams gpc = gp;
+        gpc.stop_strings = empty_stops;
+        gpc.n_stop_strings = 1;
+        int32_t *c_ids = NULL;
+        int c_n = 0;
+        TriPiGenStats c_st;
+        memset(&c_st, 0, sizeof(c_st));
+        StopCharCbAcc ca;
+        memset(&ca, 0, sizeof(ca));
+        ca.cancel_after = 3;
+        tripi_jb_init(&ca.jb, 128u);
+        EXPECT(tripi_engine_generate_ids(eng, pids, np, &gpc, stop_char_cb, &ca,
+                                         &c_ids, &c_n, &c_st) == 0,
+               "cancel + empty stop run");
+        EXPECT(strcmp(c_st.finish_reason, "cancelled") == 0 && ca.cb_calls == 3,
+               "cancel + empty stop expected cancelled at 3 (got %s calls=%d)",
+               c_st.finish_reason, ca.cb_calls);
+        free(c_ids);
+        tripi_jb_free(&ca.jb);
+    }
+
+    free(ref_ids);
+    free(pids);
+    tripi_scheduler_destroy(sched);
+    tripi_engine_destroy(eng);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     {
         uint32_t abi_got = 0, abi_exp = 0;
@@ -7552,6 +8048,8 @@ int main(int argc, char **argv) {
         { "npu_q4m_packer_byte_exact",    test_npu_q4m_packer },
         { "npu_packers_2b2",              test_npu_packers_2b2 },
         { "strict_board_matrix_7",        test_strict_board_matrix_7 },
+        /* refactor: gen */
+        { "stop_matching_char_2",         test_stop_matching_char_2 },
     };
 
     printf("=== TriPi Pure-C Test Suite%s ===\n", g_strict_board ? " (--strict-board)" : "");
