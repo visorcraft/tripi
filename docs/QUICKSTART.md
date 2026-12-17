@@ -215,7 +215,7 @@ Pack GGUF weights for MoE, Dense-27B, or Gemma 4 in Pure C (`build/tripi-pack-np
 - MoE and Dense-27B fall back to CPU with a clear `stderr` warning and hint if `--npu-cache` is missing its `.tnpu` bundle or fails validation. Gemma 4 E2B requires a compatible `TNPU0003` bundle and fails to load without one.
 
 #### Supported NPU Models, Recommended Pack Flags & Prebuilt Weight-Free `.tnpu` Assets
-Prebuilt, weight-free `TNPU0001` (MoE) and `TNPU0002` (Dense-27B) bundles are attached to the [`v1.2.0` GitHub release](https://github.com/visorcraft/tripi/releases/tag/v1.2.0) (verified against `SHA256SUMS_tnpu.txt`). Match the exact `--split-e` (for MoE) or `--ff-npu / --attn-npu / --wo-npu` (for Dense-27B) you passed to `tripi-pack-npu`, decompress into your NPU cache directory, and run:
+Prebuilt, weight-free `TNPU0001` (MoE) and `TNPU0002` (Dense-27B / Quokka / Nanbeige / FLUNG) bundles are attached to the [`v1.3.0` GitHub release](https://github.com/visorcraft/tripi/releases/tag/v1.3.0) (verified against `SHA256SUMS_tnpu.txt`). Match the exact `--split-e` (for MoE) or `--ff-npu / --attn-npu / --wo-npu` (for Dense/FLUNG) you passed to `tripi-pack-npu`, decompress into your NPU cache directory, and run:
 
 ```bash
 # Example (MoE):
@@ -243,10 +243,10 @@ gunzip -c tripi_dense27b_q4t_ff9984_attn6144_wo0_hdmd0.tnpu.gz \
 | **Ternary-Bonsai-2.5-27B, Loyal 6GB** (`PQ2_0` / `TQ1_0`) | `dense-tern --ff-npu 8192 --attn-npu 8064 --wo-npu 2304` | `64 / 5120 / 17408` (`wo_k=6144, hdmd=1024`) | `tripi_dense27b_tern_ff8192_attn8064_wo2304_hdmd1024.tnpu.gz` |
 | **Gemma 4 E2B** (`Q8_0`, `Q4_K_M`, `Q4_K_S`) | `gemma4-q4t` / `gemma4-rco` / `gemma4-q8` (`--gsq-clip`) | `35 / 1536 / 6144-12288 / PLE=256 / V=262144` | Build locally via `tripi-build-tnpu --mode gemma4 --cache <dir> --split` (`TNPU0003`) |
 | **NVIDIA Nemotron-3.5-Bolt-E4B-4GB** (`Q4_K_M`, etc.) | `gemma4-q4t` | `42 (own=24) / 2560 / 10240 / PLE=256 / V=262144` | Build locally via `tripi-build-tnpu --mode gemma4 --cache <dir> --split` (`TNPU0004`) |
-| **Matilda Quokka 1** (`40B`, `Q4_K_M`) | `dense-q4t --ff-npu 5376 --attn-npu 0 --wo-npu 0` | `96 / 5120 / 17408` (`4.03 GiB` WBUF) | Build locally via `tripi-build-tnpu --mode dense27b --cache <dir>` (`TNPU0002`) |
-| **Nanbeige4.3-3B** (`22L` x2 Loop, `Q4_K_M`) | `dense-q4t --ff-npu 6144 --attn-npu 0 --wo-npu 0` | `22 / 3072 / 10752` (`660 MiB` WBUF) | Build locally via `tripi-build-tnpu --mode dense27b --cache <dir>` (`TNPU0002`) |
-| **FLUNG-8B** (`34L` TextDiT, `Q5_K_M` / `IQ4_XS`) | `flung-q4t --ff-npu 1536 --attn-npu 1536 --wo-npu 0` | `34 / 3584 / 9600` (`geoms=12,24,48,144`) | Build locally via `tripi-build-tnpu --mode dense27b --cache <dir>` (`TNPU0002`) |
-| **ZAYA1.5-8B-Diffusion** (`40L` MoE, `Q4_K_M`) | `moe-q4m --split-e 8` | `40 / 2048 / 2048 / 16 / 1` (`2.64 GiB` WBUF) | Build locally via `tripi-build-tnpu --mode moe --cache <dir>` (`TNPU0001`) |
+| **Matilda Quokka 1** (`40B`, `Q4_K_M`) | `dense-q4t --ff-npu 5376 --attn-npu 0 --wo-npu 0` | `96 / 5120 / 17408` (`4.03 GiB` WBUF) | `tripi_dense27b_quokka-40b_q4t_ff5376_attn0_wo0_hdmd0.tnpu.gz` |
+| **Nanbeige4.3-3B** (`22L` x2 Loop, `Q4_K_M`) | `dense-q4t --ff-npu 6144 --attn-npu 0 --wo-npu 0` | `22 / 3072 / 10752` (`660 MiB` WBUF) | `tripi_dense27b_nanbeige43-3b_q4t_ff6144_attn0_wo0_hdmd0.tnpu.gz` |
+| **FLUNG-8B** (`34L` TextDiT, `Q5_K_M` / `IQ4_XS`) | `flung-q4t --ff-npu 1536 --attn-npu 1536 --wo-npu 0` | `34 / 3584 / 9600` (`geoms=12,24,48,144`) | `tripi_dense27b_flung-8b_q4t_ff1536_attn1536_wo0_hdmd0.tnpu.gz` |
+| **ZAYA1.5-8B-Diffusion** (`40L` MoE, `Q4_K_M`) | `moe-q4m --split-e 8` | `40 / 2048 / 2048 / 16 / 1` (`2.64 GiB` WBUF) | `tripi_moe_zaya15-8b_nl40_H2048_FF2048_NE16_K1_split8.tnpu.gz` |
 
 ### Offline Cortex-A520 Repository Indexing (`build/tripi-index`)
 Pre-index a code repository or document tree into a `MongrelDB v0.70.1` store (with optional HNSW embeddings and Repo-PLD tokenization):

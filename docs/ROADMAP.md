@@ -1,6 +1,6 @@
-# TriPi Release History & Engineering Record (`v1.0.0` - `v1.2.0`)
+# TriPi Release History & Engineering Record (`v1.0.0` - `v1.3.0`)
 
-TriPi `v1.2.0` is the current minor release of the 100% Pure-C11 and Vulkan SPIR-V 5-complex LLM inference engine for the Orange Pi 6 Plus (CIX P1 / CD8180 Sky1 SoC), adding native LoopRes recurrent-depth execution (`sabicap/sabi-noema-1.5`, 96 effective layers) on top of the `v1.1.0` roadmap release. All core subsystems, hardware packers, upstream ecosystem integrations (`MongrelDB v0.70.1`, `sky1-zhouyi-v3-driver`), multimodal vision/video pipelines, out-of-core NVMe MoE streaming, and 16-model / 47-target benchmarks are unit-tested and hardware-verified on the board.
+TriPi `v1.3.0` is the current minor release of the C11 and Vulkan SPIR-V 5-complex LLM inference engine for the Orange Pi 6 Plus (CIX P1 / CD8180 Sky1 SoC), expanding support across 22 models / 63 verified benchmark targets (`bench/scoreboard.json`) with six new model architectures (Matilda Quokka 1 40B, Nanbeige4.3-3B, LFM3-1.7B, NVIDIA Nemotron-3.5-Bolt-E4B-4GB, FLUNG-8B continuous-latent block-diffusion, and ZAYA1.5-8B-Diffusion). All core subsystems, hardware packers, upstream ecosystem integrations (`MongrelDB v0.70.1`, `sky1-zhouyi-v3-driver`), multimodal vision/video pipelines, and out-of-core NVMe MoE streaming are unit-tested and hardware-verified on the board.
 
 ---
 
@@ -60,12 +60,12 @@ TriPi `v1.2.0` is the current minor release of the 100% Pure-C11 and Vulkan SPIR
 
 ---
 
-## Shipped Since `v1.2.0` (`BOARD-VERIFIED`)
+## Shipped in `v1.3.0` (`BOARD-VERIFIED`)
 
 - **Six-Model Architecture & 5-Complex Expansion (`22` Models / `63` Verified Targets):** Added native runtime, NPU packing/compilation, verification (`35/35` strict-board, `18/18` ASan+UBSan), and unified `tripi-bench` scoreboard coverage (`bench/scoreboard.json`, `63/63` PASS, `0` fallbacks) for **Matilda Quokka 1 (`40B`, `96L` + FP32 Affine Relay, `TNPU0002` + GPU Head)**, **Nanbeige4.3-3B (`22L` x2 Loop + SentencePiece BPE-by-score + `TNPU0002` + DFlash2)**, **LFM3-1.7B (7-tap ShortConv + SWA + scalar gate + partial RoPE)**, **NVIDIA Nemotron-3.5-Bolt-E4B-4GB (Gemma-4 E4B `TNPU0004` + `M=1..12` Valhall `Q4_g128` 3-way GPU Head + Vision + DFlash)**, **FLUNG-8B (TextDiT continuous-latent flow-matching block-diffusion `L=128` + `Q5_1`/`Q4_1` + balanced `flung-q4t` `TNPU0002`)**, and **ZAYA1.5-8B-Diffusion (`40L` `16E top-1` CCA + EDA + skip-expert + `TNPU0001` + GPU Head + opt-in lossless `single_forward`)**.
 
 ---
 
-## Future Hardware-Dependent Opportunities (`v1.3+`)
+## Future Hardware-Dependent Opportunities (`v1.4+`)
 1. **Full Multi-GB DeepSeek/Kimi MLA Checkpoints & Trained EAGLE-3 Drafters:** Kernel and manifest infrastructure is shipped and verified; end-to-end throughput tuning activates as compatible checkpoints are staged on Orange Pi 6 Plus.
 2. **PanVK Driver Evolution:** Re-evaluate Mali-G720 Split-K GPU attention crossover on future Mesa `panvk` releases and larger `M >= 4` batched decode regimes.

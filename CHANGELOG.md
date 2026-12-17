@@ -2,7 +2,7 @@
 
 All notable changes to TriPi are documented in this file.
 
-## Unreleased
+## v1.3.0
 
 ### Added
 - **Six New Model Architectures & 5-Complex Acceleration:**
