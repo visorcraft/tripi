@@ -214,6 +214,8 @@ struct TriPiEngine {
     double             run_npu_exposed_wait_s;
     double             est_active_bytes_per_tok;
     double             drafter_bytes_per_pass;
+    double             moe_exp_bytes_per_e;
+    double             moe_exp_weights_per_e;
     uint64_t           gemma4_wbuf_bytes;
 
     /* Resolved planner state, model fingerprint, persistent pack cache & lazy NPU admission */
@@ -584,6 +586,17 @@ static inline uint16_t eng_f32_to_f16_u16(float x) {
     return u;
 }
 
+static bool engine_gpu_head_wants_q4(const TriPiGgufTensor *out_t, bool has_q4_fn) {
+    if (!out_t || !has_q4_fn) return false;
+    bool default_q4 = (out_t->ggml_type == 13 || out_t->ggml_type == 12 || out_t->ggml_type == 11 ||
+                       out_t->ggml_type == 10 || out_t->ggml_type == 2  || out_t->ggml_type == 20 ||
+                       out_t->ggml_type == 29 || out_t->ggml_type == 16 || out_t->ggml_type == 17);
+    const char *fmt_env = getenv("TRIPI_GPU_HEAD_FMT");
+    if (fmt_env && strcmp(fmt_env, "q8") == 0) return false;
+    if (fmt_env && strcmp(fmt_env, "q4") == 0) return true;
+    return default_q4;
+}
+
 static int init_gpu_head(TriPiEngine *eng, const TriPiGgufTensor *out_t, float frac) {
     if (!out_t || frac <= 0.0f) return 0;
     double t_gh0 = now_sec();
@@ -619,14 +632,7 @@ static int init_gpu_head(TriPiEngine *eng, const TriPiGgufTensor *out_t, float f
 
     /* Choose Q4_g32 tail-vocab GPU head ([V - gpu_N .. V)) for sub-6-bit heads (Q5_K/Q4_K/Q3_K/Q2_K/IQ*)
      * so GPU uses 5.0 bpw (instead of 8.5 bpw Q8) while CPU preserves exact native precision on [0..V-gpu_N). */
-    bool default_q4 = (gh->head_init_q4 != NULL) &&
-                      (out_t->ggml_type == 13 || out_t->ggml_type == 12 || out_t->ggml_type == 11 ||
-                       out_t->ggml_type == 10 || out_t->ggml_type == 2 || out_t->ggml_type == 20 ||
-                       out_t->ggml_type == 29 || out_t->ggml_type == 16 || out_t->ggml_type == 17);
-    const char *fmt_env = getenv("TRIPI_GPU_HEAD_FMT");
-    bool use_q4 = default_q4;
-    if (fmt_env && strcmp(fmt_env, "q8") == 0) use_q4 = false;
-    else if (fmt_env && strcmp(fmt_env, "q4") == 0 && gh->head_init_q4 != NULL) use_q4 = true;
+    bool use_q4 = engine_gpu_head_wants_q4(out_t, gh->head_init_q4 != NULL);
 
     int32_t gpu_row_off = (use_q4 && gpu_N < V) ? (V - gpu_N) : 0;
     int32_t cpu_r0 = (gpu_row_off > 0) ? 0 : gpu_N;
@@ -2650,7 +2656,27 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
                             : ((is_dense27b_npu_cand || target_fam == TRIPI_FAMILY_GEMMA4)
                                ? TRIPI_CPU_PHASE_COOP_3WAY : TRIPI_CPU_PHASE_MOE_DECODE);
     tripi_planner_select_cpus(cpu_phase, eng->cfg.n_threads, &eng->plan.cpu);
+    tripi_planner_init_bw_profile(eng->plan.cpu.is_cix_p1, &eng->plan.bw);
+    eng->plan.rec_moe_split_e = -1;
     eng->cfg.n_threads = eng->plan.cpu.n_threads;
+
+    /* B6 calibrated M=1 head split estimate (honors TRIPI_GPU_HEAD_FMT; used when
+     * gpu_head_policy == ON without explicit gpu_head_frac, and logged in --log-plan). */
+    {
+        const TriPiGgufTensor *out_t = tripi_gguf_find_tensor(eng->gguf, "output.weight");
+        if (!out_t) out_t = tripi_gguf_find_tensor(eng->gguf, "token_embd.weight");
+        if (out_t && out_t->ndims >= 2 && out_t->nbytes > 0) {
+            double k_dim = (double)out_t->dims[0];
+            double v_dim = (double)out_t->dims[1];
+            bool use_q4_gpu = engine_gpu_head_wants_q4(out_t, true);
+            double gpu_full_b = use_q4_gpu ? (v_dim * k_dim * (5.0 / 8.0))
+                                           : (v_dim * (k_dim + (k_dim / 32.0) * 2.0));
+            double cpu_scale = (out_t->ggml_type == 8 /* Q8_0 */) ? 0.96 : 0.85;
+            eng->plan.rec_gpu_head_frac = tripi_planner_recommend_gpu_head_frac(
+                &eng->plan.bw, (double)out_t->nbytes, gpu_full_b, 1, cpu_scale,
+                &eng->plan.est_head_cpu_ms, &eng->plan.est_head_split_ms);
+        }
+    }
 
     if (eng->cfg.kv_type < 0) {
         bool prefer_q8_kv = (strcmp(arch, "qwen4exp") == 0 ||
@@ -2671,7 +2697,11 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
         eng->plan.bounded_kv_enabled = (eng->cfg.kv_window > 0);
     }
 
-    if (eng->cfg.gpu_head_policy == TRIPI_POLICY_OFF && eng->cfg.gpu_head_frac <= 0.0f) {
+    if (eng->cfg.gpu_head_policy == TRIPI_POLICY_ON && eng->cfg.gpu_head_frac <= 0.0f) {
+        /* TRIPI_POLICY_ON with gpu_head_frac <= 0 requests B6 calibrated placement (may select 0.0 on
+         * small vocabularies where GPU dispatch latency outweighs split savings). */
+        eng->cfg.gpu_head_frac = eng->plan.rec_gpu_head_frac;
+    } else if (eng->cfg.gpu_head_policy == TRIPI_POLICY_OFF && eng->cfg.gpu_head_frac <= 0.0f) {
         eng->cfg.gpu_head_frac = 0.0f;
     } else if (eng->cfg.gpu_head_policy == TRIPI_POLICY_OFF) {
         /* Explicit gpu_head_frac > 0 with default zero-init gpu_head_policy keeps backward compat */
@@ -2920,6 +2950,49 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
             eng->info.has_solospec = true;
         } else {
             fprintf(stderr, "tripi_engine: warning: solospec load failed (%s)\n", serr);
+        }
+    }
+
+    /* Reflect actual GPU head init result in resolved plan (for non-Gemma families) */
+    if (eng->info.family != TRIPI_FAMILY_GEMMA4) {
+        eng->plan.gpu_head_enabled = eng->gpu_head.active;
+        if (!eng->gpu_head.active) eng->plan.gpu_head_frac = 0.0f;
+    }
+
+    /* B6 CPU-equivalent active-byte decode baseline + prefill MoE NPU split recommendation */
+    {
+        TriPiOpWorkload dw;
+        memset(&dw, 0, sizeof(dw));
+        dw.phase        = TRIPI_PHASE_DECODE;
+        dw.kernel_class = (eng->info.NE > 0) ? TRIPI_KERNEL_ROUTED_MOE : TRIPI_KERNEL_DENSE_FFN;
+        dw.batch_m      = 1;
+        dw.cpu_threads  = eng->plan.cpu.n_threads;
+        dw.cpu_bytes    = eng->est_active_bytes_per_tok;
+        dw.cpu_bw_scale = 0.80;
+        dw.serial_ms    = (double)eng->info.nl * 0.08;
+        TriPiPlacementEst de = tripi_planner_estimate_op(&eng->plan.bw, &dw);
+        eng->plan.est_decode_step_ms = de.total_ms;
+
+        if (eng->info.NE > 16 && eng->info.TOPK > 0 && eng->info.H > 0) {
+            const TriPiGgufTensor *g0 = NULL, *u0 = NULL, *d0 = NULL;
+            for (int ml = 0; ml < eng->info.nl && !d0; ml++) {
+                const TriPiGgufTensor *tg = tripi_gguf_find_tensor_fmt(eng->gguf, "blk.%d.ffn_gate_exps.weight", ml);
+                const TriPiGgufTensor *tu = tripi_gguf_find_tensor_fmt(eng->gguf, "blk.%d.ffn_up_exps.weight", ml);
+                const TriPiGgufTensor *td = tripi_gguf_find_tensor_fmt(eng->gguf, "blk.%d.ffn_down_exps.weight", ml);
+                if (tg && tu && td) { g0 = tg; u0 = tu; d0 = td; }
+            }
+            if (g0 && u0 && d0) {
+                double e_bytes = (double)(g0->nbytes + u0->nbytes + d0->nbytes) / (double)eng->info.NE;
+                double ff_exp = (double)g0->dims[1];
+                double e_w = 3.0 * (double)eng->info.H * ff_exp;
+                double npu_e_bytes = e_w * (4.125 / 8.0);
+                eng->moe_exp_bytes_per_e   = e_bytes;
+                eng->moe_exp_weights_per_e = e_w;
+                if (eng->plan.bw.calibrated_cix_p1) {
+                    eng->plan.rec_moe_split_e = tripi_planner_recommend_moe_split_e(
+                        &eng->plan.bw, eng->info.NE, eng->info.TOPK, e_bytes, npu_e_bytes, e_w, 48, 0.82);
+                }
+            }
         }
     }
 
@@ -3199,10 +3272,23 @@ static int prefill_moe_hetero(TriPiEngine *eng, const int32_t *ids, const float 
     if (max_cur < 1) max_cur = 1;
 
     int eff_split = ni.split_e;
-    if (eng->cfg.split_e > 0 && eng->cfg.split_e <= ni.split_e) {
+    bool valid_explicit_split = (eng->cfg.split_e > 0 && eng->cfg.split_e <= ni.split_e);
+    if (valid_explicit_split) {
         eff_split = eng->cfg.split_e;
-    } else if (g_fold > 1 && eng->info.NE == 160 && eff_split > 64) {
-        eff_split = 64;
+    } else {
+        const char *b6_env = getenv("TRIPI_B6_AUTO_SPLIT");
+        if (b6_env && b6_env[0] && atoi(b6_env) > 0 && eng->plan.bw.calibrated_cix_p1 &&
+            eng->moe_exp_bytes_per_e > 0.0 && eng->moe_exp_weights_per_e > 0.0) {
+            int eff_m = (n < max_cur) ? n : max_cur;
+            double npu_e_bytes = eng->moe_exp_weights_per_e * (4.125 / 8.0);
+            int rec_se = tripi_planner_recommend_moe_split_e(
+                &eng->plan.bw, eng->info.NE, eng->info.TOPK,
+                eng->moe_exp_bytes_per_e, npu_e_bytes, eng->moe_exp_weights_per_e, eff_m, 0.82);
+            if (rec_se >= 0 && rec_se <= eff_split) eff_split = rec_se;
+        }
+        if (g_fold > 1 && eng->info.NE == 160 && eff_split > 64) {
+            eff_split = 64;
+        }
     }
 
     int first_wbuf = -1;
@@ -3244,7 +3330,7 @@ static int prefill_moe_hetero(TriPiEngine *eng, const int32_t *ids, const float 
                 }
                 if (src != 0) use_npu = false; /* Pre-execution argument rejection only */
             }
-            if (!is_dense && !use_npu && eff_split > 0) eng->run_npu_fallbacks++;
+            if (!is_dense && !use_npu && eff_split > 0 && s_need != 0) eng->run_npu_fallbacks++;
             int cpu_lo = use_npu ? eff_split : 0;
             tripi_v2_moe_run_cpu_exps_cur(l, cur, eng->npu_top_ids, eng->npu_top_wts, cpu_lo, eng->info.NE);
             if (engine_check_backend_err(eng) != 0) {
@@ -3296,6 +3382,17 @@ static int prefill_q4_hetero(TriPiEngine *eng, const int32_t *ids, const float *
     int eff_split = ni.split_e;
     if (eng->cfg.split_e > 0 && eng->cfg.split_e <= ni.split_e) {
         eff_split = eng->cfg.split_e;
+    } else {
+        const char *b6_env = getenv("TRIPI_B6_AUTO_SPLIT");
+        if (b6_env && b6_env[0] && atoi(b6_env) > 0 && eng->plan.bw.calibrated_cix_p1 &&
+            eng->moe_exp_bytes_per_e > 0.0 && eng->moe_exp_weights_per_e > 0.0) {
+            int eff_m = (n < ni.chunk_m) ? n : ni.chunk_m;
+            double npu_e_bytes = eng->moe_exp_weights_per_e * (4.125 / 8.0);
+            int rec_se = tripi_planner_recommend_moe_split_e(
+                &eng->plan.bw, eng->info.NE, eng->info.TOPK,
+                eng->moe_exp_bytes_per_e, npu_e_bytes, eng->moe_exp_weights_per_e, eff_m, 0.82);
+            if (rec_se >= 0 && rec_se <= eff_split) eff_split = rec_se;
+        }
     }
 
     int done = 0, last_cur = 0;
@@ -3328,7 +3425,7 @@ static int prefill_q4_hetero(TriPiEngine *eng, const int32_t *ids, const float *
                 }
                 if (src != 0) use_npu = false;
             }
-            if (!use_npu && eff_split > 0) eng->run_npu_fallbacks++;
+            if (!use_npu && eff_split > 0 && s_need != 0) eng->run_npu_fallbacks++;
             int cpu_lo = use_npu ? eff_split : 0;
             tripi_v2_q4_run_cpu_exps_cur(l, cur, eng->npu_top_ids, eng->npu_top_wts, cpu_lo, eng->info.NE);
             if (engine_check_backend_err(eng) != 0) {

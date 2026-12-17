@@ -1370,6 +1370,110 @@ static int test_planner_policy_mem_0c(void) {
     EXPECT(!tripi_mem_ledger_can_admit(&sim, 7ULL << 30, 500ULL << 20), "500MiB CMA exceeds 512-32 reserve");
     EXPECT(!tripi_mem_ledger_can_admit(&sim, 8ULL << 30, 0), "8GiB host exceeds 10-2.5GiB headroom");
 
+    /* 3b. Phase 8 B6: calibrated simultaneous-load bandwidth profile & piecewise critical-path model */
+    {
+        TriPiBwProfile cix, gen;
+        tripi_planner_init_bw_profile(true, &cix);
+        tripi_planner_init_bw_profile(false, &gen);
+        EXPECT(cix.calibrated_cix_p1 && !gen.calibrated_cix_p1, "B6 profile flags");
+        /* Asymmetric contention: GPU suffers far more under CPU load than NPU does */
+        EXPECT(cix.bw_gbps[1][TRIPI_DEV_CPU | TRIPI_DEV_GPU] < cix.bw_gbps[1][TRIPI_DEV_GPU] * 0.30,
+               "B6 GPU QoS throttling under CPU load captured");
+        EXPECT(cix.bw_gbps[2][TRIPI_DEV_CPU | TRIPI_DEV_NPU] > cix.bw_gbps[2][TRIPI_DEV_NPU] * 0.90,
+               "B6 NPU holds >90%% BW under CPU load");
+        /* Piecewise overlap model matches measured 570.4MB Q8 head sweep:
+         * 50/50 split must predict SLOWER than CPU-only due to GPU QoS throttling, while ~10-16% wins. */
+        double full_q8 = 131072.0 * (4096.0 + 128.0 * 2.0);
+        TriPiOpWorkload w0, w12, w50;
+        memset(&w0, 0, sizeof(w0));
+        w0.phase = TRIPI_PHASE_DECODE; w0.kernel_class = TRIPI_KERNEL_HEAD; w0.batch_m = 1;
+        w0.cpu_threads = 8; w0.cpu_bytes = full_q8; w0.cpu_bw_scale = 0.95;
+        w12 = w0; w12.cpu_threads = 7; w12.cpu_bytes = full_q8 * 0.88; w12.gpu_bytes = full_q8 * 0.12; w12.reduce_ms = 0.03;
+        w50 = w0; w50.cpu_threads = 7; w50.cpu_bytes = full_q8 * 0.50; w50.gpu_bytes = full_q8 * 0.50; w50.reduce_ms = 0.03;
+        TriPiPlacementEst e0 = tripi_planner_estimate_op(&cix, &w0);
+        TriPiPlacementEst e12 = tripi_planner_estimate_op(&cix, &w12);
+        TriPiPlacementEst e50 = tripi_planner_estimate_op(&cix, &w50);
+        EXPECT(e12.total_ms < e0.total_ms, "B6 ~12%% GPU head split beats CPU-only (%.2f vs %.2f)", e12.total_ms, e0.total_ms);
+        EXPECT(e50.total_ms > e0.total_ms, "B6 naive 50%% GPU head split loses to CPU-only (%.2f vs %.2f)", e50.total_ms, e0.total_ms);
+        double h_cpu = 0.0, h_best = 0.0;
+        float rec_big = tripi_planner_recommend_gpu_head_frac(&cix, full_q8, full_q8, 1, 0.95, &h_cpu, &h_best);
+        EXPECT(rec_big >= 0.08f && rec_big <= 0.18f && h_best < h_cpu,
+               "B6 recommends ~10-16%% GPU head split on large Q8 head (got %.2f)", rec_big);
+        /* Tiny head (ERNIE 112 MB): fixed GPU launch overhead outweighs gain -> recommend 0.0 */
+        float rec_small = tripi_planner_recommend_gpu_head_frac(&cix, 112e6, 112e6, 1, 0.95, NULL, NULL);
+        EXPECT(rec_small == 0.0f, "B6 disables GPU head on small 112MB head (got %.2f)", rec_small);
+        /* Generic non-CIX host never enables CIX-calibrated GPU head split */
+        EXPECT(tripi_planner_recommend_gpu_head_frac(&gen, full_q8, full_q8, 1, 0.95, NULL, NULL) == 0.0f,
+               "B6 generic host returns 0.0");
+        /* Sub-4-bit Dense M=1 (Loyal-6GB TQ1_0 56.8MB vs Q4T 137.8MB at f=0.573) stays CPU-only */
+        EXPECT(!tripi_planner_recommend_npu_m1(&cix, 56.8e6, 137.8e6, 0.573, 0.80),
+               "B6 keeps sub-4-bit Loyal-6GB M=1 decode on CPU 8T");
+        /* MoE prefill split_e: M=1..15 returns 0 (B7), M=16/48 Qwen4-RCO recommends 48..96 (not 128) */
+        EXPECT(tripi_planner_recommend_moe_split_e(&cix, 256, 8, 1.48e6, 1.62e6, 3.146e6, 1, 0.82) == 0,
+               "B6 M=1 MoE keeps split_e=0");
+        EXPECT(tripi_planner_recommend_moe_split_e(&cix, 256, 8, 1.48e6, 1.62e6, 3.146e6, 15, 0.82) == 0,
+               "B6 M=15 MoE stays CPU-only");
+        int se_q4_16 = tripi_planner_recommend_moe_split_e(&cix, 256, 8, 1.48e6, 1.62e6, 3.146e6, 16, 0.82);
+        int se_q4 = tripi_planner_recommend_moe_split_e(&cix, 256, 8, 1.48e6, 1.62e6, 3.146e6, 48, 0.82);
+        EXPECT(se_q4_16 >= 0 && se_q4 >= 48 && se_q4 <= 96,
+               "B6 Qwen4-RCO prefill split_e valid (m16=%d m48=%d)", se_q4_16, se_q4);
+
+        /* Analytical exact piecewise 2-device & 3-device overlap + compute-only + zero-work checks */
+        TriPiOpWorkload zw;
+        memset(&zw, 0, sizeof(zw));
+        TriPiPlacementEst ez = tripi_planner_estimate_op(&cix, &zw);
+        EXPECT(ez.total_ms == 0.0 && ez.cpu_ms == 0.0 && ez.gpu_ms == 0.0 && ez.npu_ms == 0.0,
+               "B6 zero-work returns 0.0");
+
+        /* Compute-only (bytes=0, ops>0): must NOT be dropped to 0.0; default cpu_threads==0 == 8T */
+        TriPiOpWorkload co0, co8;
+        memset(&co0, 0, sizeof(co0));
+        co0.kernel_class = TRIPI_KERNEL_DENSE_FFN;
+        co0.batch_m = 16;
+        co0.cpu_ops = 640e9; /* 640 GFLOP at 8T: 560*(8/7) = 640 GOPS -> 1000.0 ms + 0.04 launch */
+        co8 = co0; co8.cpu_threads = 8;
+        TriPiPlacementEst eco0 = tripi_planner_estimate_op(&cix, &co0);
+        TriPiPlacementEst eco8 = tripi_planner_estimate_op(&cix, &co8);
+        EXPECT(fabs(eco0.cpu_ms - 1000.04) < 0.05 && fabs(eco0.cpu_ms - eco8.cpu_ms) < 1e-6,
+               "B6 compute-only + default 8T consistency (%.3f vs %.3f)", eco0.cpu_ms, eco8.cpu_ms);
+
+        /* Analytical 2-device piecewise tail acceleration: CPU finishes at t_c, GPU accelerates to ISO */
+        TriPiBwProfile syn;
+        memset(&syn, 0, sizeof(syn));
+        syn.calibrated_cix_p1 = true;
+        syn.cpu_8t_iso_gbps = 40.0;
+        syn.bw_gbps[0][TRIPI_DEV_CPU] = 40.0;
+        syn.bw_gbps[0][TRIPI_DEV_CPU | TRIPI_DEV_GPU] = 40.0;
+        syn.bw_gbps[0][TRIPI_DEV_CPU | TRIPI_DEV_NPU] = 40.0;
+        syn.bw_gbps[0][TRIPI_DEV_CPU | TRIPI_DEV_GPU | TRIPI_DEV_NPU] = 30.0;
+        syn.bw_gbps[1][TRIPI_DEV_GPU] = 20.0;
+        syn.bw_gbps[1][TRIPI_DEV_CPU | TRIPI_DEV_GPU] = 5.0;
+        syn.bw_gbps[1][TRIPI_DEV_GPU | TRIPI_DEV_NPU] = 10.0;
+        syn.bw_gbps[1][TRIPI_DEV_CPU | TRIPI_DEV_GPU | TRIPI_DEV_NPU] = 5.0;
+        syn.bw_gbps[2][TRIPI_DEV_NPU] = 20.0;
+        syn.bw_gbps[2][TRIPI_DEV_CPU | TRIPI_DEV_NPU] = 20.0;
+        syn.bw_gbps[2][TRIPI_DEV_GPU | TRIPI_DEV_NPU] = 20.0;
+        syn.bw_gbps[2][TRIPI_DEV_CPU | TRIPI_DEV_GPU | TRIPI_DEV_NPU] = 20.0;
+        syn.launch_ms[1][TRIPI_KERNEL_HEAD] = 1.0;
+        /* CPU: 200 MB @ 40 = 5.0ms. GPU: launch 1.0ms, during [1..5] reads 4*5=20MB, rem 40MB @ 20 = 2.0ms -> 7.0ms */
+        TriPiOpWorkload a2;
+        memset(&a2, 0, sizeof(a2));
+        a2.kernel_class = TRIPI_KERNEL_HEAD; a2.batch_m = 1; a2.cpu_threads = 7;
+        a2.cpu_bytes = 200e6; a2.gpu_bytes = 60e6;
+        TriPiPlacementEst ea2 = tripi_planner_estimate_op(&syn, &a2);
+        EXPECT(fabs(ea2.cpu_ms - 5.0) < 1e-4 && fabs(ea2.gpu_ms - 7.0) < 1e-4 && fabs(ea2.total_ms - 7.0) < 1e-4,
+               "B6 analytical 2-device piecewise overlap (cpu=%.4f gpu=%.4f)", ea2.cpu_ms, ea2.gpu_ms);
+        /* Simultaneous 3-device completion: CPU 60MB @ 30=2.0ms, GPU 10MB @ 5=2.0ms (launch 0), NPU 40MB @ 20=2.0ms */
+        syn.launch_ms[1][TRIPI_KERNEL_HEAD] = 0.0;
+        TriPiOpWorkload a3;
+        memset(&a3, 0, sizeof(a3));
+        a3.kernel_class = TRIPI_KERNEL_HEAD; a3.batch_m = 1; a3.cpu_threads = 7;
+        a3.cpu_bytes = 60e6; a3.gpu_bytes = 10e6; a3.npu_bytes = 40e6;
+        TriPiPlacementEst ea3 = tripi_planner_estimate_op(&syn, &a3);
+        EXPECT(fabs(ea3.cpu_ms - 2.0) < 1e-4 && fabs(ea3.gpu_ms - 2.0) < 1e-4 && fabs(ea3.npu_ms - 2.0) < 1e-4,
+               "B6 simultaneous 3-device completion (%.4f/%.4f/%.4f)", ea3.cpu_ms, ea3.gpu_ms, ea3.npu_ms);
+    }
+
     /* 4. Engine integration: invalid policy rejection + tiny dense 6-thread auto + stochastic body-only parity */
     char root[512], ernie_path[1024];
     resolve_models_root(root, sizeof(root));
