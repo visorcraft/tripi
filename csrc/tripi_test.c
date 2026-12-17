@@ -37,6 +37,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "tripi_affinity.h"
 #include "tripi_cpu_topo.h"
 #include "tripi_paths.h"
 #include "tripi_engine_c.h"
@@ -7767,6 +7768,99 @@ static int test_stream_pack_publication(void) {
     return 0;
 }
 
+/* ============================================================================
+ * Phase 1.2: Shared recall/server affinity policy & child-process mask check
+ * ============================================================================ */
+#ifdef __linux__
+static int verify_child_affinity(const char *env_val, int pre_pin_cpu,
+                                 const int *expect_cpus, int n_expect) {
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        if (pre_pin_cpu >= 0) {
+            cpu_set_t pre;
+            CPU_ZERO(&pre);
+            CPU_SET(pre_pin_cpu, &pre);
+            if (pthread_setaffinity_np(pthread_self(), sizeof(pre), &pre) != 0) _exit(10);
+        }
+        if (env_val == NULL) unsetenv("TRIPI_RECALL_CPUS");
+        else setenv("TRIPI_RECALL_CPUS", env_val, 1);
+
+        tripi_pin_recall_a520();
+
+        cpu_set_t got;
+        CPU_ZERO(&got);
+        if (pthread_getaffinity_np(pthread_self(), sizeof(got), &got) != 0) _exit(11);
+        cpu_set_t want;
+        CPU_ZERO(&want);
+        for (int i = 0; i < n_expect; i++) CPU_SET(expect_cpus[i], &want);
+        if (!CPU_EQUAL(&got, &want)) _exit(12);
+        _exit(0);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) return -1;
+    return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
+}
+#endif
+
+static int test_recall_affinity_policy(void) {
+    TriPiAffinityMask m;
+
+    /* 1. Unset -> default {2, 3, 4} */
+    tripi_affinity_parse_recall_cpus(NULL, 64, &m);
+    EXPECT(!m.inherit && m.used_default && m.count == 3, "unset default count");
+    EXPECT(tripi_affinity_mask_has(&m, 2) && tripi_affinity_mask_has(&m, 3) &&
+           tripi_affinity_mask_has(&m, 4) && !tripi_affinity_mask_has(&m, 0),
+           "unset default cpus");
+
+    /* 2. Empty -> default {2, 3, 4} */
+    tripi_affinity_parse_recall_cpus("", 64, &m);
+    EXPECT(!m.inherit && m.used_default && m.count == 3, "empty default count");
+    EXPECT(tripi_affinity_mask_has(&m, 2) && tripi_affinity_mask_has(&m, 3) &&
+           tripi_affinity_mask_has(&m, 4), "empty default cpus");
+
+    /* 3. "none" and "inherit" -> inherit=1 */
+    tripi_affinity_parse_recall_cpus("none", 64, &m);
+    EXPECT(m.inherit == 1 && m.count == 0, "none -> inherit");
+    tripi_affinity_parse_recall_cpus("inherit", 64, &m);
+    EXPECT(m.inherit == 1 && m.count == 0, "inherit -> inherit");
+
+    /* 4. Separators (comma, space, tab) and duplicates, independent of host CPU count */
+    tripi_affinity_parse_recall_cpus(" 0, 1\t5, 1 , 19 ", 64, &m);
+    EXPECT(!m.inherit && !m.used_default && m.count == 4, "sep/dedup count=%d", m.count);
+    EXPECT(tripi_affinity_mask_has(&m, 0) && tripi_affinity_mask_has(&m, 1) &&
+           tripi_affinity_mask_has(&m, 5) && tripi_affinity_mask_has(&m, 19),
+           "sep/dedup cpus");
+
+    /* 5. Invalid / out-of-range -> fallback default {2, 3, 4} */
+    tripi_affinity_parse_recall_cpus("bogus", 64, &m);
+    EXPECT(!m.inherit && m.used_default && m.count == 3, "invalid fallback");
+    tripi_affinity_parse_recall_cpus("-1, 64, 99999", 64, &m);
+    EXPECT(!m.inherit && m.used_default && m.count == 3, "out-of-range fallback");
+
+    /* 6. Partial valid before non-numeric token stops at non-numeric (preserves original loop) */
+    tripi_affinity_parse_recall_cpus("1,foo,4", 64, &m);
+    EXPECT(!m.inherit && !m.used_default && m.count == 1 && tripi_affinity_mask_has(&m, 1),
+           "stop at non-numeric token");
+
+#ifdef __linux__
+    /* 7. Child-process actual CPU mask verification on the board */
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu >= 5) {
+        const int exp_def[3] = { 2, 3, 4 };
+        const int exp_ovr[2] = { 1, 3 };
+        const int exp_c0[1]  = { 0 };
+        const int exp_c1[1]  = { 1 };
+        EXPECT(verify_child_affinity(NULL,      -1, exp_def, 3) == 0, "child unset -> {2,3,4}");
+        EXPECT(verify_child_affinity("",        -1, exp_def, 3) == 0, "child empty -> {2,3,4}");
+        EXPECT(verify_child_affinity("1, 3",    -1, exp_ovr, 2) == 0, "child override -> {1,3}");
+        EXPECT(verify_child_affinity("none",     0, exp_c0,  1) == 0, "child none preserves {0}");
+        EXPECT(verify_child_affinity("inherit",  1, exp_c1,  1) == 0, "child inherit preserves {1}");
+    }
+#endif
+    return 0;
+}
+
 int main(int argc, char **argv) {
     {
         uint32_t abi_got = 0, abi_exp = 0;
@@ -7819,6 +7913,7 @@ int main(int argc, char **argv) {
         /* refactor: io */
         { "io_atomic_write",              test_io_atomic_write },
         { "stream_pack_publication",      test_stream_pack_publication },
+        { "recall_affinity_policy",       test_recall_affinity_policy },
     };
 
     printf("=== TriPi Pure-C Test Suite%s ===\n", g_strict_board ? " (--strict-board)" : "");

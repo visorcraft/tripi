@@ -35,6 +35,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "tripi_affinity.h"
 #include "tripi_engine_c.h"
 #include "tripi_v2.h"
 #include "tripi_hash.h"
@@ -1396,36 +1397,8 @@ typedef struct {
     int          conn_slot;
 } ConnTask;
 
-static void server_pin_a520_worker(void) {
-#ifdef __linux__
-    const char *e = getenv("TRIPI_RECALL_CPUS");
-    if (e && (strcmp(e, "none") == 0 || strcmp(e, "inherit") == 0)) return;
-    cpu_set_t cs;
-    CPU_ZERO(&cs);
-    int nset = 0;
-    if (e && e[0]) {
-        const char *p = e;
-        while (*p) {
-            while (*p == ' ' || *p == ',' || *p == '\t') p++;
-            if (!*p) break;
-            char *endp = NULL;
-            long v = strtol(p, &endp, 10);
-            if (endp == p) break;
-            if (v >= 0 && v < CPU_SETSIZE) { CPU_SET((int)v, &cs); nset++; }
-            p = endp;
-        }
-    }
-    if (nset == 0) {
-        CPU_SET(2, &cs);
-        CPU_SET(3, &cs);
-        CPU_SET(4, &cs);
-    }
-    (void)pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
-#endif
-}
-
 static void *conn_worker(void *arg) {
-    server_pin_a520_worker();
+    tripi_pin_recall_a520();
     ConnTask *ct = (ConnTask *)arg;
     ServerState *srv = ct->srv;
     int fd   = ct->client_fd;
@@ -1730,7 +1703,7 @@ int main(int argc, char **argv) {
     if (recall_dir && recall_dir[0]) {
         cpu_set_t saved_mask;
         bool has_saved = (pthread_getaffinity_np(pthread_self(), sizeof(saved_mask), &saved_mask) == 0);
-        server_pin_a520_worker();
+        tripi_pin_recall_a520();
         srv.recall = tripi_recall_store_open_ex(recall_dir, NULL, NULL, recall_ow, recall_edim, recall_egguf);
         if (has_saved) (void)pthread_setaffinity_np(pthread_self(), sizeof(saved_mask), &saved_mask);
         if (!srv.recall) {

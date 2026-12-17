@@ -17,6 +17,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "tripi_affinity.h"
+
 #if defined(__GNUC__) || defined(__clang__)
 #define TRIPI_RECALL_API __attribute__((visibility("default")))
 #else
@@ -626,35 +628,6 @@ static bool augment_sparse_blob_with_compounds(
     return true;
 }
 
-/* ── Explicit Cortex-A520 affinity helper for recall workers (configurable via TRIPI_RECALL_CPUS) ── */
-static void recall_pin_a520(void) {
-#ifdef __linux__
-    const char *e = getenv("TRIPI_RECALL_CPUS");
-    if (e && (strcmp(e, "none") == 0 || strcmp(e, "inherit") == 0)) return;
-    cpu_set_t cs;
-    CPU_ZERO(&cs);
-    int nset = 0;
-    if (e && e[0]) {
-        const char *p = e;
-        while (*p) {
-            while (*p == ' ' || *p == ',' || *p == '\t') p++;
-            if (!*p) break;
-            char *endp = NULL;
-            long v = strtol(p, &endp, 10);
-            if (endp == p) break;
-            if (v >= 0 && v < CPU_SETSIZE) { CPU_SET((int)v, &cs); nset++; }
-            p = endp;
-        }
-    }
-    if (nset == 0) {
-        CPU_SET(2, &cs);
-        CPU_SET(3, &cs);
-        CPU_SET(4, &cs);
-    }
-    (void)pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
-#endif
-}
-
 /* ── Parallel sparse-encode worker (explicitly pinned to Cortex-A520 recall cores) ── */
 
 typedef struct {
@@ -775,7 +748,7 @@ static void encode_worker_run(encode_job_t *j) {
 }
 
 static void *encode_worker_thread(void *arg) {
-    recall_pin_a520();
+    tripi_pin_recall_a520();
     encode_worker_run((encode_job_t *)arg);
     return NULL;
 }
