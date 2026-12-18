@@ -5896,11 +5896,7 @@ int tripi_engine_generate_embeds_handoff(
             st.passes++;
 
             int n_before = n_out;
-            bool term = false;
-            for (int j = 0; j < a && n_out < gp.max_new; j++) {
-                out[n_out++] = d_toks[j];
-                if (emit_token(&ec, eng->tok, d_toks[j])) { term = true; break; }
-            }
+            bool term = emit_spec_accepted(&ec, eng->tok, d_toks, a, out, &n_out, gp.max_new);
             if (!term && n_out < gp.max_new) {
                 out[n_out++] = t_new;
                 if (emit_token(&ec, eng->tok, t_new)) term = true;
