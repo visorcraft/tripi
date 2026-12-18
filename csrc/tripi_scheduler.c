@@ -81,6 +81,7 @@ struct TriPiSchedReq {
     char               ctx_key[TRIPI_SHA256_HEX];
     char               prefix_key[TRIPI_SHA256_HEX];
     bool               pin_checkpoint;
+    bool               save_turn_checkpoint;
     bool               stream;
     TriPiGenParams     gp;
     char             **stop_copies;
@@ -1004,8 +1005,8 @@ static void req_finish(TriPiScheduler *s, TriPiSchedReq *r, int rc, const char *
     char     turn_key[TRIPI_SHA256_HEX];
     turn_key[0] = '\0';
     int32_t turn_pos = 0;
-    if (rc == 0 && !was_cancel && r->slot_id >= 0 && r->prefix_len >= 16 &&
-        r->pos > r->prefix_len && r->pos <= r->n_prompt + r->n_gen &&
+    if (rc == 0 && !was_cancel && r->slot_id >= 0 && r->save_turn_checkpoint &&
+        r->prefix_len >= 16 && r->pos > r->prefix_len && r->pos <= r->n_prompt + r->n_gen &&
         s->cfg.max_prefix_slots > 0 && r->ctx_key[0]) {
         turn_pos = r->pos;
         turn_toks = (int32_t *)malloc((size_t)turn_pos * sizeof(int32_t));
@@ -2184,8 +2185,9 @@ TriPiSchedReq *tripi_scheduler_submit(TriPiScheduler *s, const TriPiSchedSubmit 
     r->pinned_entry_idx = -1;
     r->wake_efd         = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     r->t_submit         = sched_mono_sec();
-    r->stream           = sub->stream;
-    r->pin_checkpoint   = sub->pin_checkpoint;
+    r->stream               = sub->stream;
+    r->pin_checkpoint       = sub->pin_checkpoint;
+    r->save_turn_checkpoint = sub->save_turn_checkpoint;
     r->gp               = sub->gp;
     r->rng_state        = sub->gp.seed ? sub->gp.seed : 42ULL;
     r->high_water_bytes = s->cfg.sse_high_water_bytes;

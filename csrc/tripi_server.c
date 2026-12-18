@@ -1347,9 +1347,10 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
     sub.prompt_ids     = prompt_ids;
     sub.prompt_embeds  = prompt_embeds;
     sub.n_prompt       = n_prompt;
-    sub.prefix_len     = prefix_tok_len;
-    sub.pin_checkpoint = pin_ckpt;
-    sub.stream         = stream;
+    sub.prefix_len           = prefix_tok_len;
+    sub.pin_checkpoint       = pin_ckpt;
+    sub.save_turn_checkpoint = (is_chat && !mprep.has_media && prefix_tok_len >= 16);
+    sub.stream               = stream;
     sub.gp             = gp;
     snprintf(sub.prefix_id.template_id, sizeof(sub.prefix_id.template_id), "%s",
              tmpl ? tmpl : srv->info.arch);

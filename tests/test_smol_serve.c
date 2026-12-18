@@ -461,9 +461,10 @@ int test_smol_serve_sched_multiturn(void) {
 
         TriPiSchedSubmit sub;
         memset(&sub, 0, sizeof(sub));
-        sub.prompt_ids = t1_ids[a];
-        sub.n_prompt   = t1_n[a];
-        sub.prefix_len = sys_n;
+        sub.prompt_ids           = t1_ids[a];
+        sub.n_prompt             = t1_n[a];
+        sub.prefix_len           = sys_n;
+        sub.save_turn_checkpoint = true;
         snprintf(sub.prefix_id.template_id, sizeof(sub.prefix_id.template_id), "qwen35");
         snprintf(sub.prefix_id.tenant_id, sizeof(sub.prefix_id.tenant_id), "default");
         sub.gp = gp;
@@ -496,9 +497,10 @@ int test_smol_serve_sched_multiturn(void) {
 
         TriPiSchedSubmit sub;
         memset(&sub, 0, sizeof(sub));
-        sub.prompt_ids = t2_ids[a];
-        sub.n_prompt   = t2_n[a];
-        sub.prefix_len = prev_len;
+        sub.prompt_ids           = t2_ids[a];
+        sub.n_prompt             = t2_n[a];
+        sub.prefix_len           = prev_len;
+        sub.save_turn_checkpoint = true;
         snprintf(sub.prefix_id.template_id, sizeof(sub.prefix_id.template_id), "qwen35");
         snprintf(sub.prefix_id.tenant_id, sizeof(sub.prefix_id.tenant_id), "default");
         sub.gp = gp;
