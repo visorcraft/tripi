@@ -35,6 +35,22 @@ char *tripi_tools_render_qwen35(
     size_t *out_len
 );
 
+typedef enum {
+    TRIPI_TOOL_FMT_JSON = 0,
+    TRIPI_TOOL_FMT_XML  = 1,
+} TriPiToolFormat;
+
+char *tripi_tools_render_qwen4(
+    const TriPiJson *jmsgs,
+    const TriPiJson *jtools,
+    const TriPiJson *jtool_choice,
+    TriPiToolFormat format,
+    const char *effort,
+    bool add_generation_prompt,
+    size_t max_msgs,
+    size_t *out_len
+);
+
 /* Find the largest safe prefix-checkpoint message count (< len(jmsgs)) for multi-turn
  * conversations (stopping before the final user message or trailing tool-response group).
  */

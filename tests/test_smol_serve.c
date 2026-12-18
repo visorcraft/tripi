@@ -680,3 +680,104 @@ int test_qwen_json_tool_stream(void) {
     tripi_jb_free(&sc.content);
     return 0;
 }
+
+int test_qwen4_tool_render(void) {
+    static const char *const TOOLS =
+        "[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\","
+        "\"description\":\"Get weather\",\"parameters\":{\"type\":\"object\","
+        "\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}]";
+    const char *tool_json =
+        "{\"type\":\"function\",\"function\":{\"name\":\"get_weather\","
+        "\"description\":\"Get weather\",\"parameters\":{\"type\":\"object\","
+        "\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}";
+
+    /* No tools: byte-identical to tripi_chat_render for both think modes. */
+    {
+        const char *msgs_json = "[{\"role\":\"system\",\"content\":\"Be terse.\"},{\"role\":\"user\",\"content\":\"Hi\"}]";
+        TriPiJson *jm = tripi_json_parse(msgs_json, strlen(msgs_json));
+        EXPECT(jm != NULL, "parse identity msgs");
+        TriPiChatMessage msgs[2];
+        msgs[0].role = "system"; msgs[0].content = "Be terse.";
+        msgs[1].role = "user";   msgs[1].content = "Hi";
+        size_t llen = 0, rlen = 0;
+        char *legacy = tripi_chat_render("qwen4exp", NULL, msgs, 2, false, &llen);
+        char *got = tripi_tools_render_qwen4(jm, NULL, NULL, TRIPI_TOOL_FMT_JSON, "off", true, 0, &rlen);
+        EXPECT(got && legacy && strcmp(got, legacy) == 0, "off identity\nGOT:\n%s\nLEGACY:\n%s",
+               got ? got : "(null)", legacy ? legacy : "(null)");
+        free(got); free(legacy);
+        legacy = tripi_chat_render("qwen4exp", NULL, msgs, 2, true, &llen);
+        got = tripi_tools_render_qwen4(jm, NULL, NULL, TRIPI_TOOL_FMT_JSON, "high", true, 0, &rlen);
+        EXPECT(got && legacy && strcmp(got, legacy) == 0, "high identity\nGOT:\n%s", got ? got : "(null)");
+        free(got); free(legacy);
+        tripi_json_free(jm);
+    }
+
+    TriPiJson *jt = tripi_json_parse(TOOLS, strlen(TOOLS));
+    TriPiJson *jm = tripi_json_parse("[{\"role\":\"user\",\"content\":\"Hi\"}]", strlen("[{\"role\":\"user\",\"content\":\"Hi\"}]"));
+    EXPECT(jt && jm, "parse tools case");
+    size_t rlen = 0;
+    char *got = tripi_tools_render_qwen4(jm, jt, NULL, TRIPI_TOOL_FMT_JSON, "off", true, 0, &rlen);
+    const char *exp_json =
+        "<|im_start|>system\nReasoning effort is set to off.\n\n"
+        "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+        "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+    EXPECT(got != NULL && strncmp(got, exp_json, strlen(exp_json)) == 0, "json tools header");
+    EXPECT(strstr(got, tool_json) != NULL, "tool schema embedded");
+    EXPECT(strstr(got,
+        "</tools>\n\nFor each function call, return a json object with function name and arguments "
+        "within <tool_call></tool_call> XML tags:\n<tool_call>\n"
+        "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n"
+        "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>") != NULL,
+        "json example and generation prefill:\n%s", got ? got : "(null)");
+    EXPECT(strstr(got, "<IMPORTANT>") == NULL, "qwen4 json prompt has no qwen35 IMPORTANT block");
+    free(got);
+
+    got = tripi_tools_render_qwen4(jm, jt, NULL, TRIPI_TOOL_FMT_XML, "low", true, 0, &rlen);
+    EXPECT(got && strstr(got, "Reasoning effort is set to low.") != NULL, "low effort");
+    EXPECT(strstr(got, "If you choose to call a function, use exactly this format:\n<tool_call>\n"
+                       "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n"
+                       "</parameter>\n</function>\n</tool_call><|im_end|>\n") != NULL,
+           "official xml example");
+    EXPECT(strcmp(got + strlen(got) - strlen("<|im_start|>assistant\n<think>"),
+                  "<|im_start|>assistant\n<think>") == 0, "low/high prefill opens think");
+    free(got);
+
+    TriPiJson *jc = tripi_json_parse("\"none\"", 6);
+    got = tripi_tools_render_qwen4(jm, jt, jc, TRIPI_TOOL_FMT_JSON, "off", true, 0, &rlen);
+    EXPECT(got && strstr(got, "# Tools") == NULL, "tool_choice none omits tools");
+    EXPECT(strcmp(got,
+        "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+        "<|im_start|>user\nHi<|im_end|>\n"
+        "<|im_start|>assistant\n<think></think>") == 0, "none matches bare qwen4");
+    free(got);
+    tripi_json_free(jc);
+    tripi_json_free(jm);
+    tripi_json_free(jt);
+
+    const char *loop =
+        "[{\"role\":\"user\",\"content\":\"Read a.c\"},"
+        "{\"role\":\"assistant\",\"content\":\"Checking.\",\"tool_calls\":["
+          "{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.c\\\"}\"}}"
+        "]},"
+        "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"int a;\"}]";
+    jm = tripi_json_parse(loop, strlen(loop));
+    got = tripi_tools_render_qwen4(jm, NULL, NULL, TRIPI_TOOL_FMT_JSON, "off", true, 0, &rlen);
+    EXPECT(got && strstr(got,
+        "<|im_start|>assistant\n<think></think>Checking.\n"
+        "<tool_call>\n{\"name\":\"read\",\"arguments\":{\"path\":\"a.c\"}}\n</tool_call><|im_end|>\n"
+        "<|im_start|>tool\nint a;<|im_end|>\n"
+        "<|im_start|>assistant\n<think></think>") != NULL,
+        "json history loop:\n%s", got ? got : "(null)");
+    free(got);
+
+    /* Prefix slice is a byte prefix of the full prompt. */
+    got = tripi_tools_render_qwen4(jm, NULL, NULL, TRIPI_TOOL_FMT_JSON, "off", true, 0, &rlen);
+    size_t plen = 0;
+    char *pre = tripi_tools_render_qwen4(jm, NULL, NULL, TRIPI_TOOL_FMT_JSON, "off", false, 1, &plen);
+    EXPECT(got && pre && plen > 0 && plen < rlen && memcmp(got, pre, plen) == 0, "prefix is a byte prefix");
+    EXPECT(pre && strstr(pre, "<|im_start|>assistant\n<think></think>") == NULL, "prefix has no generation prefill");
+    free(got);
+    free(pre);
+    tripi_json_free(jm);
+    return 0;
+}
