@@ -27,6 +27,9 @@ void tripi_v3_cl_append_prelude(TriPiV3Sb *sb, bool with_g4_ext);
 void tripi_v3_cl_append_exp2_d4(TriPiV3Sb *sb);
 void tripi_v3_cl_append_rms_a32f_compact_raw_body(TriPiV3Sb *sb, int nsl, int x0,
                                                   int xs, int o0, int ob, int iqr);
+void tripi_v3_cl_append_gated_act_a32d_compact_body(TriPiV3Sb *sb, const char *act_fn,
+                                                    int nch, int up_j, int npr, int gb,
+                                                    int out0, int ob, int iqr);
 
 int tripi_g4_attn_cfg(int nh, int nkv, int hd, int m, TriPiG4AttnCfg *out);
 

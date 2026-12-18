@@ -123,6 +123,54 @@ void tripi_v3_cl_append_rms_a32f_compact_raw_body(TriPiV3Sb *sb, int nsl, int x0
         o0, 512 * iqr, o0 + ob, 512 * iqr);
 }
 
+void tripi_v3_cl_append_gated_act_a32d_compact_body(TriPiV3Sb *sb, const char *act_fn,
+                                                    int nch, int up_j, int npr, int gb,
+                                                    int out0, int ob, int iqr) {
+    tripi_v3_sb_printf(sb,
+        "  if (core_id < %d) {\n"
+        "    int nk = (%d - core_id + 11) / 12;\n"
+        "    { int j0_ = 4 * core_id, ju_ = j0_ + %d;\n"
+        "      DMA_FILL(0, DESC(desc, 0), 0, (int)(ct + (j0_ / 3) * %d));\n"
+        "      DMA_FILL(2, DESC(desc, 0), %d, (int)(ct + (ju_ / 3) * %d)); }\n"
+        "    for (int k = 0; k < nk; k++) {\n"
+        "      int p = k & 1;\n"
+        "      if (k >= 2) { if (p == 0) DMA_WAIT(3); else DMA_WAIT(2); }\n"
+        "      if (k + 1 < nk) {\n"
+        "        int j0_ = 4 * (core_id + (k + 1) * 12), ju_ = j0_ + %d;\n"
+        "        if (p == 0) { DMA_FILL(1, DESC(desc, 0), %d, (int)(ct + (j0_ / 3) * %d)); DMA_FILL(3, DESC(desc, 0), %d, (int)(ct + (ju_ / 3) * %d)); }\n"
+        "        else        { DMA_FILL(0, DESC(desc, 0), 0, (int)(ct + (j0_ / 3) * %d)); DMA_FILL(2, DESC(desc, 0), %d, (int)(ct + (ju_ / 3) * %d)); }\n"
+        "      }\n"
+        "      if (p == 0) { DMA_WAIT(0); DMA_WAIT(2); } else { DMA_WAIT(1); DMA_WAIT(3); }\n"
+        "      if (k >= 1) {\n"
+        "        if (p == 0) DMA_DRAIN(2, DESC(desc, 1), %d, (int)(out + (core_id + (k - 1) * 12) * %d));\n"
+        "        else        DMA_DRAIN(3, DESC(desc, 1), %d, (int)(out + (core_id + (k - 1) * 12) * %d));\n"
+        "      }\n"
+        "      __global float* G = LSF(p * %d); __global float* U = G + %d; __global half* O = LSH(%d + p * %d);\n"
+        "      int j0 = 4 * (core_id + k * 12), ju0 = j0 + %d;\n"
+        "      for (int jj = 0; jj < 4; jj++) {\n"
+        "        int j = j0 + jj, ju = ju0 + jj;\n"
+        "        __global float* g = G + ((j / 3 - j0 / 3) * %d + j %% 3) * %d;\n"
+        "        __global float* q = U + ((ju / 3 - ju0 / 3) * %d + ju %% 3) * %d;\n"
+        "        for (int i = 0; i < %d; i++) for (int cq = 0; cq < 4; cq++) {\n"
+        "          __global float* gg = g + i * 64 + cq * 16; __global float* qq = q + i * 64 + cq * 16;\n"
+        "          float8 t01 = %s(*(__global float8*)(gg), *(__global float8*)(qq));\n"
+        "          float8 t23 = %s(*(__global float8*)(gg + 8), *(__global float8*)(qq + 8));\n"
+        "          *(__global half16*)(O + ((4 * jj + cq) * %d + i) * 16) = CVT16(t01, t23);\n"
+        "        }\n"
+        "      }\n"
+        "    }\n"
+        "    if ((nk - 1) & 1) DMA_DRAIN(1, DESC(desc, 1), %d, (int)(out + (core_id + (nk - 1) * 12) * %d));\n"
+        "    else              DMA_DRAIN(0, DESC(desc, 1), %d, (int)(out + (core_id + (nk - 1) * 12) * %d));\n"
+        "  }\n"
+        "  DMA_WAIT_ALL();\n",
+        nch, nch, up_j, npr * 192, gb, npr * 192,
+        up_j, 2 * gb, npr * 192, 3 * gb, npr * 192, npr * 192, gb, npr * 192,
+        out0 + ob, 256 * iqr, out0, 256 * iqr,
+        2 * gb, gb / 4, out0, ob, up_j,
+        npr, 64 * iqr, npr, 64 * iqr, iqr, act_fn, act_fn, iqr,
+        out0 + ob, 256 * iqr, out0, 256 * iqr);
+}
+
 static void sb_append_g4_prelude(TriPiV3Sb *sb) {
     tripi_v3_cl_append_prelude(sb, true);
 }
@@ -829,51 +877,10 @@ int tripi_g4_emit_geglu_ex_cl(int m_dim, int nrb, int real, int ks, bool fold_re
     sb_append_g4_prelude(&sb);
     sb_append_g4_exp_gelu(&sb);
     tripi_v3_sb_printf(&sb,
-        "__kernel void geglu_a32d(__global half* restrict out, __global float* restrict ct, __global int* restrict desc%s, const int core_id) {\n"
-        "  if (core_id < %d) {\n"
-        "    int nk = (%d - core_id + 11) / 12;\n"
-        "    { int j0_ = 4 * core_id, ju_ = j0_ + %d;\n"
-        "      DMA_FILL(0, DESC(desc, 0), 0, (int)(ct + (j0_ / 3) * %d));\n"
-        "      DMA_FILL(2, DESC(desc, 0), %d, (int)(ct + (ju_ / 3) * %d)); }\n"
-        "    for (int k = 0; k < nk; k++) {\n"
-        "      int p = k & 1;\n"
-        "      if (k >= 2) { if (p == 0) DMA_WAIT(3); else DMA_WAIT(2); }\n"
-        "      if (k + 1 < nk) {\n"
-        "        int j0_ = 4 * (core_id + (k + 1) * 12), ju_ = j0_ + %d;\n"
-        "        if (p == 0) { DMA_FILL(1, DESC(desc, 0), %d, (int)(ct + (j0_ / 3) * %d)); DMA_FILL(3, DESC(desc, 0), %d, (int)(ct + (ju_ / 3) * %d)); }\n"
-        "        else        { DMA_FILL(0, DESC(desc, 0), 0, (int)(ct + (j0_ / 3) * %d)); DMA_FILL(2, DESC(desc, 0), %d, (int)(ct + (ju_ / 3) * %d)); }\n"
-        "      }\n"
-        "      if (p == 0) { DMA_WAIT(0); DMA_WAIT(2); } else { DMA_WAIT(1); DMA_WAIT(3); }\n"
-        "      if (k >= 1) {\n"
-        "        if (p == 0) DMA_DRAIN(2, DESC(desc, 1), %d, (int)(out + (core_id + (k - 1) * 12) * %d));\n"
-        "        else        DMA_DRAIN(3, DESC(desc, 1), %d, (int)(out + (core_id + (k - 1) * 12) * %d));\n"
-        "      }\n"
-        "      __global float* G = LSF(p * %d); __global float* U = G + %d; __global half* O = LSH(%d + p * %d);\n"
-        "      int j0 = 4 * (core_id + k * 12), ju0 = j0 + %d;\n"
-        "      for (int jj = 0; jj < 4; jj++) {\n"
-        "        int j = j0 + jj, ju = ju0 + jj;\n"
-        "        __global float* g = G + ((j / 3 - j0 / 3) * %d + j %% 3) * %d;\n"
-        "        __global float* q = U + ((ju / 3 - ju0 / 3) * %d + ju %% 3) * %d;\n"
-        "        for (int i = 0; i < %d; i++) for (int cq = 0; cq < 4; cq++) {\n"
-        "          __global float* gg = g + i * 64 + cq * 16; __global float* qq = q + i * 64 + cq * 16;\n"
-        "          float8 t01 = gl(*(__global float8*)(gg), *(__global float8*)(qq));\n"
-        "          float8 t23 = gl(*(__global float8*)(gg + 8), *(__global float8*)(qq + 8));\n"
-        "          *(__global half16*)(O + ((4 * jj + cq) * %d + i) * 16) = CVT16(t01, t23);\n"
-        "        }\n"
-        "      }\n"
-        "    }\n"
-        "    if ((nk - 1) & 1) DMA_DRAIN(1, DESC(desc, 1), %d, (int)(out + (core_id + (nk - 1) * 12) * %d));\n"
-        "    else              DMA_DRAIN(0, DESC(desc, 1), %d, (int)(out + (core_id + (nk - 1) * 12) * %d));\n"
-        "  }\n"
-        "  DMA_WAIT_ALL();\n"
-        "%s"
-        "}\n",
-        req_args, nch, nch, m_dim / 16, npr * 192, gb, npr * 192,
-        m_dim / 16, 2 * gb, npr * 192, 3 * gb, npr * 192, npr * 192, gb, npr * 192,
-        out0 + ob, 256 * iqr, out0, 256 * iqr,
-        2 * gb, gb / 4, out0, ob, m_dim / 16,
-        npr, 64 * iqr, npr, 64 * iqr, iqr, iqr,
-        out0 + ob, 256 * iqr, out0, 256 * iqr, req_tail);
+        "__kernel void geglu_a32d(__global half* restrict out, __global float* restrict ct, __global int* restrict desc%s, const int core_id) {\n",
+        req_args);
+    tripi_v3_cl_append_gated_act_a32d_compact_body(&sb, "gl", nch, m_dim / 16, npr, gb, out0, ob, iqr);
+    tripi_v3_sb_printf(&sb, "%s}\n", req_tail);
     int rc = tripi_v3_compile_cl(sb.data, out_img, err, err_cap);
     tripi_v3_sb_free(&sb);
     return rc;
