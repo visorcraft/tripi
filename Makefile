@@ -315,6 +315,9 @@ sanitize: check-version $(SPVS) $(BUILD_SAN)/tripi-test-san $(BUILD_SAN)/tripi-p
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter io_atomic_write
 	$(SAN_ENV) TRIPI_TEST_PACK_STREAM_BIN=./$(BUILD_SAN)/tripi-pack-stream-san ./$(BUILD_SAN)/tripi-test-san --filter stream_pack_publication
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter recall_affinity_policy
+	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter bfmmla_4rows_m8_parity
+	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter stop_matching_char_2
+	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter sampler_isolation_3
 
 # ---- Install / Uninstall ----
 install: check-version $(SPVS) $(LIBS_SO) $(LIBS) $(BINS)
