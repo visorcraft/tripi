@@ -603,3 +603,80 @@ int test_qwen_json_tool_parse(void) {
     tripi_tool_parse_result_free(&res);
     return 0;
 }
+
+int test_qwen_json_tool_stream(void) {
+    const char *text =
+        "Plan.\n</think>\n\n"
+        "Reading.\n"
+        "<tool_call>\n"
+        "{\"name\": \"read\", \"arguments\": {\"path\": \"a.c\", \"limit\": 10}}\n"
+        "</tool_call>\n"
+        "<tool_call>\n"
+        "{\"name\":\"bash\",\"arguments\":{}}\n"
+        "</tool_call>";
+
+    TriPiToolParseResult res;
+    EXPECT(tripi_tools_parse_output(text, strlen(text), NULL, 11, 0, &res) == 0, "batch rc");
+
+    StreamCollect sc;
+    memset(&sc, 0, sizeof(sc));
+    tripi_jb_init(&sc.reasoning, 64);
+    tripi_jb_init(&sc.content, 64);
+    TriPiToolStreamParser sp;
+    tripi_tool_stream_init(&sp, NULL, 11, 0, true, true, on_sse_delta, &sc);
+    size_t n = strlen(text);
+    for (size_t i = 0; i < n; i++) tripi_tool_stream_feed(&sp, text + i, 1u);
+    tripi_tool_stream_finish(&sp);
+
+    EXPECT(sp.n_tool_calls == 2 && sc.n_heads == 2 && sc.n_args == 2,
+           "1-byte stream n=%d heads=%d args=%d", sp.n_tool_calls, sc.n_heads, sc.n_args);
+    EXPECT(strcmp(sc.reasoning.buf, "Plan.\n") == 0, "reasoning '%s'", sc.reasoning.buf);
+    EXPECT(sc.content.buf && strcmp(sc.content.buf, "Reading.\n") == 0,
+           "content '%s'", sc.content.buf ? sc.content.buf : "(null)");
+    EXPECT(strcmp(sc.names[0], res.calls[0].name) == 0 && strcmp(sc.args[0], res.calls[0].arguments) == 0,
+           "stream call 0");
+    EXPECT(strcmp(sc.args[0], "{\"path\":\"a.c\",\"limit\":10}") == 0, "canonical args");
+    EXPECT(strcmp(sc.names[1], "bash") == 0 && strcmp(sc.args[1], "{}") == 0, "second call");
+    tripi_tool_stream_free(&sp);
+    tripi_jb_free(&sc.reasoning);
+    tripi_jb_free(&sc.content);
+    tripi_tool_parse_result_free(&res);
+
+    /* HEAD is emitted once "name" is complete, before </tool_call>. */
+    memset(&sc, 0, sizeof(sc));
+    tripi_jb_init(&sc.reasoning, 32);
+    tripi_jb_init(&sc.content, 32);
+    tripi_tool_stream_init(&sp, NULL, 12, 0, true, false, on_sse_delta, &sc);
+    const char *partial = "<tool_call>\n{\"name\":\"read\",\"arguments\":";
+    tripi_tool_stream_feed(&sp, partial, strlen(partial));
+    EXPECT(sc.n_heads == 1 && sc.n_args == 0 && strcmp(sc.names[0], "read") == 0,
+           "early head heads=%d args=%d name=%s", sc.n_heads, sc.n_args, sc.names[0]);
+    const char *rest = "{\"path\":\"z\"}}\n</tool_call>";
+    tripi_tool_stream_feed(&sp, rest, strlen(rest));
+    tripi_tool_stream_finish(&sp);
+    EXPECT(sc.n_args == 1 && strcmp(sc.args[0], "{\"path\":\"z\"}") == 0, "args after close");
+    tripi_tool_stream_free(&sp);
+    tripi_jb_free(&sc.reasoning);
+    tripi_jb_free(&sc.content);
+
+    /* 3-byte splits across tags, plus a malformed block that stays content. */
+    const char *chunked =
+        "<tool_call>\n{\"name\":\"read\",\"arguments\":{\"path\":\"a.c\"}}\n</tool_call>"
+        "<tool_call>\nNOPE\n</tool_call>";
+    memset(&sc, 0, sizeof(sc));
+    tripi_jb_init(&sc.reasoning, 32);
+    tripi_jb_init(&sc.content, 64);
+    tripi_tool_stream_init(&sp, NULL, 13, 0, true, false, on_sse_delta, &sc);
+    n = strlen(chunked);
+    for (size_t i = 0; i < n; i += 3u) {
+        size_t ch = (i + 3u <= n) ? 3u : (n - i);
+        tripi_tool_stream_feed(&sp, chunked + i, ch);
+    }
+    tripi_tool_stream_finish(&sp);
+    EXPECT(sp.n_tool_calls == 1 && strcmp(sc.names[0], "read") == 0, "one good call");
+    EXPECT(sc.content.buf && strstr(sc.content.buf, "NOPE") != NULL, "bad block kept");
+    tripi_tool_stream_free(&sp);
+    tripi_jb_free(&sc.reasoning);
+    tripi_jb_free(&sc.content);
+    return 0;
+}

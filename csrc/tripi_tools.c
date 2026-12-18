@@ -874,6 +874,81 @@ void tripi_tool_stream_init(
     p->cb_user     = cb_user;
 }
 
+/* Scan one JSON string starting at buf[i] == '"'.
+ * Returns 1 and sets *val and *vlen to the raw interior (escapes still present),
+ * 0 if the closing quote is not in buf yet, -1 if i does not point at a quote.
+ */
+static int scan_json_string(const char *buf, size_t len, size_t i,
+                            const char **val, size_t *vlen, size_t *out_i) {
+    if (i >= len || buf[i] != '"') return -1;
+    i++;
+    size_t start = i;
+    while (i < len) {
+        if (buf[i] == '\\') {
+            if (i + 1u >= len) return 0;
+            i += 2u;
+            continue;
+        }
+        if (buf[i] == '"') {
+            *val = buf + start;
+            *vlen = (size_t)(i - start);
+            *out_i = i + 1u;
+            return 1;
+        }
+        i++;
+    }
+    return 0;
+}
+
+/* 1: first object key is a complete unescaped "name" string (copied to out).
+ * 0: need more bytes. -1: not this shape (wait for </tool_call> and full parse).
+ * Names that contain a backslash skip the early head; the close path unescapes.
+ */
+static int json_first_name_ready(const char *buf, size_t len, char *out, size_t cap) {
+    size_t i = 0;
+    while (i < len && is_ascii_ws(buf[i])) i++;
+    if (i >= len) return 0;
+    if (buf[i] != '{') return -1;
+    i++;
+    while (i < len && is_ascii_ws(buf[i])) i++;
+    if (i >= len) return 0;
+    const char *key = NULL;
+    size_t klen = 0;
+    size_t ni = 0;
+    int ks = scan_json_string(buf, len, i, &key, &klen, &ni);
+    if (ks == 0) return 0;
+    if (ks < 0) return -1;
+    if (klen != 4 || memcmp(key, "name", 4) != 0 || memchr(key, '\\', klen) != NULL) return -1;
+    i = ni;
+    while (i < len && is_ascii_ws(buf[i])) i++;
+    if (i >= len) return 0;
+    if (buf[i] != ':') return -1;
+    i++;
+    while (i < len && is_ascii_ws(buf[i])) i++;
+    if (i >= len) return 0;
+    const char *val = NULL;
+    size_t vlen = 0;
+    int vs = scan_json_string(buf, len, i, &val, &vlen, &ni);
+    if (vs == 0) return 0;
+    if (vs < 0 || vlen == 0 || vlen + 1u > cap || memchr(val, '\\', vlen) != NULL) return -1;
+    memcpy(out, val, vlen);
+    out[vlen] = '\0';
+    return 1;
+}
+
+static void ts_emit_tool_head(TriPiToolStreamParser *p) {
+    if (!p->cb) return;
+    TriPiSseDelta d;
+    memset(&d, 0, sizeof(d));
+    d.kind = TRIPI_SSE_DELTA_TOOL_HEAD;
+    d.tool_index = p->n_tool_calls;
+    d.id = p->cur_id;
+    d.name = p->cur_name;
+    d.data = "";
+    d.len = 0;
+    p->cb(&d, p->cb_user);
+}
+
 static void ts_pump(TriPiToolStreamParser *p) {
     for (;;) {
         if (p->buf_len == 0) return;
@@ -926,6 +1001,7 @@ static void ts_pump(TriPiToolStreamParser *p) {
                 }
                 ts_buf_consume(p, before + 11u);
                 p->state = TS_STATE_TOOL_CALL;
+                p->body_kind = 0;
                 p->emitted_head = false;
                 p->cur_id[0] = '\0';
                 p->cur_name[0] = '\0';
@@ -952,8 +1028,36 @@ static void ts_pump(TriPiToolStreamParser *p) {
         if (p->state == TS_STATE_TOOL_CALL) {
             bool allowed = (p->max_calls <= 0 || p->n_tool_calls < p->max_calls);
 
-            /* Emit HEAD delta as soon as <function=NAME> is complete */
-            if (allowed && !p->emitted_head) {
+            if (p->body_kind == 0) {
+                size_t i = 0;
+                while (i < p->buf_len && is_ascii_ws(p->buf[i])) i++;
+                if (i >= p->buf_len) return;
+                if (p->buf[i] == '{') {
+                    p->body_kind = 2;
+                } else if (p->buf[i] == '<') {
+                    size_t remain = p->buf_len - i;
+                    if (remain < 10u && memcmp(p->buf + i, "<function=", remain) == 0) return;
+                    if (remain < 12u && memcmp(p->buf + i, "</tool_call>", remain) == 0) return;
+                    if (remain >= 10u && memcmp(p->buf + i, "<function=", 10u) == 0) p->body_kind = 1;
+                    else p->body_kind = -1;
+                } else {
+                    p->body_kind = -1;
+                }
+            }
+
+            if (p->body_kind == 2 && allowed && !p->emitted_head) {
+                char name[256];
+                int nr = json_first_name_ready(p->buf, p->buf_len, name, sizeof(name));
+                if (nr == 1) {
+                    snprintf(p->cur_name, sizeof(p->cur_name), "%s", name);
+                    snprintf(p->cur_id, sizeof(p->cur_id), "call_%llu_%d",
+                             (unsigned long long)p->req_seq, p->n_tool_calls);
+                    p->emitted_head = true;
+                    ts_emit_tool_head(p);
+                }
+            }
+
+            if (p->body_kind == 1 && allowed && !p->emitted_head) {
                 const char *fn_open = mem_find(p->buf, p->buf_len, "<function=", 10u);
                 if (fn_open) {
                     const char *ns = fn_open + 10u;
@@ -968,17 +1072,7 @@ static void ts_pump(TriPiToolStreamParser *p) {
                             snprintf(p->cur_id, sizeof(p->cur_id), "call_%llu_%d",
                                      (unsigned long long)p->req_seq, p->n_tool_calls);
                             p->emitted_head = true;
-                            if (p->cb) {
-                                TriPiSseDelta d;
-                                memset(&d, 0, sizeof(d));
-                                d.kind       = TRIPI_SSE_DELTA_TOOL_HEAD;
-                                d.tool_index = p->n_tool_calls;
-                                d.id         = p->cur_id;
-                                d.name       = p->cur_name;
-                                d.data       = "";
-                                d.len        = 0;
-                                p->cb(&d, p->cb_user);
-                            }
+                            ts_emit_tool_head(p);
                         }
                     }
                 }
@@ -988,49 +1082,48 @@ static void ts_pump(TriPiToolStreamParser *p) {
             if (!tc_close) return;
 
             size_t inner_len = (size_t)(tc_close - p->buf);
-            if (allowed) {
-                char *fname = NULL, *fargs = NULL;
-                if (parse_single_tool_call_inner(p->buf, inner_len, p->jtools, &fname, &fargs) == 0) {
+            if (allowed && (p->body_kind == 1 || p->body_kind == 2)) {
+                char *fname = NULL;
+                char *fargs = NULL;
+                int parsed = (p->body_kind == 2)
+                    ? parse_json_tool_call_inner(p->buf, inner_len, &fname, &fargs)
+                    : parse_single_tool_call_inner(p->buf, inner_len, p->jtools, &fname, &fargs);
+                if (parsed == 0) {
                     if (!p->emitted_head) {
                         snprintf(p->cur_id, sizeof(p->cur_id), "call_%llu_%d",
                                  (unsigned long long)p->req_seq, p->n_tool_calls);
                         snprintf(p->cur_name, sizeof(p->cur_name), "%s", fname);
                         p->emitted_head = true;
-                        if (p->cb) {
-                            TriPiSseDelta dh;
-                            memset(&dh, 0, sizeof(dh));
-                            dh.kind       = TRIPI_SSE_DELTA_TOOL_HEAD;
-                            dh.tool_index = p->n_tool_calls;
-                            dh.id         = p->cur_id;
-                            dh.name       = p->cur_name;
-                            dh.data       = "";
-                            dh.len        = 0;
-                            p->cb(&dh, p->cb_user);
-                        }
+                        ts_emit_tool_head(p);
                     }
-                    if (p->cb) {
+                    if (p->cb && fargs) {
                         TriPiSseDelta da;
                         memset(&da, 0, sizeof(da));
-                        da.kind       = TRIPI_SSE_DELTA_TOOL_ARGS;
+                        da.kind = TRIPI_SSE_DELTA_TOOL_ARGS;
                         da.tool_index = p->n_tool_calls;
-                        da.id         = p->cur_id;
-                        da.name       = p->cur_name;
-                        da.data       = fargs;
-                        da.len        = strlen(fargs);
+                        da.id = p->cur_id;
+                        da.name = p->cur_name;
+                        da.data = fargs;
+                        da.len = strlen(fargs);
                         p->cb(&da, p->cb_user);
                     }
                     p->n_tool_calls++;
                     free(fname);
                     free(fargs);
                 } else if (!p->emitted_head) {
-                    /* Malformed block with no head emitted: fall back to content */
                     ts_emit_text(p, TRIPI_SSE_DELTA_CONTENT, "<tool_call>", 11u);
                     ts_emit_text(p, TRIPI_SSE_DELTA_CONTENT, p->buf, inner_len + 12u);
                 }
+            } else if (!allowed) {
+                /* Drop the extra call. Same as the previous XML cap. */
+            } else if (!p->emitted_head) {
+                ts_emit_text(p, TRIPI_SSE_DELTA_CONTENT, "<tool_call>", 11u);
+                ts_emit_text(p, TRIPI_SSE_DELTA_CONTENT, p->buf, inner_len + 12u);
             }
 
             ts_buf_consume(p, inner_len + 12u);
             p->state = TS_STATE_TEXT;
+            p->body_kind = 0;
             p->emitted_head = false;
             continue;
         }

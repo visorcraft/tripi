@@ -94,6 +94,7 @@ typedef struct {
     int              max_calls;
     bool             parse_tools;
     int              state; /* 0=THINK, 1=TEXT, 2=TOOL_CALL */
+    int              body_kind; /* 0 unknown, 1 xml <function=>, 2 json object, -1 other */
     int              n_tool_calls;
     bool             emitted_head;
     bool             skip_leading_nl;
