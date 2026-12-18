@@ -325,6 +325,16 @@ sanitize: check-version $(SPVS) $(BUILD_SAN)/tripi-test-san $(BUILD_SAN)/tripi-p
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter smol_serve_sched_multiturn
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter pixel_core_unit
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter pixel_wire_tokenizer_utf8
+	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter qwen_json_tool_parse
+	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter qwen_json_tool_stream
+	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter qwen4_tool_render
+	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter chatml_json_tool_render
+	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter qwen_tool_route
+	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter tool_call_id_order
+	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter tool_choice_required
+	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter json_schema_subset
+	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter openai_usage_object
+	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter openai_error_object
 
 # ---- Install / Uninstall ----
 install: check-version $(SPVS) $(LIBS_SO) $(LIBS) $(BINS)

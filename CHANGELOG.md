@@ -10,6 +10,9 @@ All notable changes to TriPi are documented in this file.
   - Added persistent 8-core Cortex-A720 worker pool with `Q8_0` SDOT (`M=1`, global `W3` `K=1232 -> 1248` padding, `257 -> 264` masked channel heads), `I8MM SMMLA` stage-grouped continuous batching (`B=1..64`), and adaptive byte-level PLD with exact KV rollback.
   - Added identity byte tokenizer adapter (`TRIPI_TOK_MODE_BYTES`, `0..255` + `EOS=256`, length-aware decode, raw UTF-8 pass-through with no invented chat template, RFC-3629 UTF-8 SSE buffering with trailing incomplete byte drop), `768`-byte context limit validation in `tripi-cli` / `tripi-server`, and `--pixel-quant <auto|bf16|q8>` / `--pixel-strict` options.
   - Added 4 `tripi-bench` targets (`pixellm-10m-{bf16,q8,q8-pld,q8-batch8}`) merged into `bench/scoreboard.json` (`24` models, `71` targets): `4,915.8 B/s` (`1,228.9 tok-eq/s`) BF16, **`7,407.6 B/s`** (`1,851.9 tok-eq/s`) `Q8_0` SDOT, and **`17,883.9 agg B/s`** (`4,471.0 tok-eq/s`) `B=8` `I8MM SMMLA` in `38-40 MiB` RSS.
+- **Qwen JSON Tool Calls & OpenAI Chat Completions Compatibility (`csrc/tripi_tools.{h,c}`, `csrc/tripi_server.c`, `csrc/tripi_scheduler.{h,c}`, `csrc/tripi_generate.c`, `tests/test_smol_serve.c`):**
+  - Added JSON `<tool_call>` parsing and incremental SSE `delta.tool_calls` streaming alongside Qwen3.5 XML, plus Qwen4 (JSON default, XML opt-in) and ChatML JSON prompt renderers with `tripi_tools_route` dispatch and `tool_call_id` response ordering.
+  - Added `tool_choice` enforcement (`required` prompt directive, named-call result filtering, and `parallel_tool_calls: false` post-closer early stop), top-level `reasoning_effort`, post-generation JSON Schema subset validation for `response_format` and `function.strict`, `prompt_tokens_details.cached_tokens` with a separate streaming `usage` chunk, `GET /v1/models/{id}`, and OpenAI error `code`/`param` reporting for unsupported fields.
 
 ---
 
