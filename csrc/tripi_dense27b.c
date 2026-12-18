@@ -565,3 +565,94 @@ int tripi_dense27b_verify_body(
     tripi_v2_moe_get_all_h_norm(m_ver, out_h_all);
     return 0;
 }
+
+int tripi_dense27b_batch_forward(
+    TriPiDense27BRunner *r,
+    int B,
+    const int32_t *slot_ids,
+    const int32_t *pos0s,
+    const int32_t *lens,
+    const int32_t *flat_ids,
+    int is_verify,
+    int emit_all_h,
+    float *out_h_final_opt,
+    int32_t *out_argmax_opt
+) {
+    if (!r || !r->npu || B <= 0 || !slot_ids || !pos0s || !lens || !flat_ids) return -1;
+    if (tripi_npu_dense_is_quarantined(r->npu)) {
+        r->last_error = -2;
+        return -2;
+    }
+    int total_n = 0;
+    for (int b = 0; b < B; b++) {
+        if (lens[b] <= 0) return -1;
+        total_n += lens[b];
+    }
+    int m_geom = tripi_dense27b_pick_verify_geom(r, total_n);
+    if (m_geom <= 0) return -1;
+    int gi = tripi_npu_dense_geom_index(r->npu, m_geom);
+    if (gi < 0) return -1;
+
+    const TriPiNpuDenseInfo *in = &r->info;
+    float *va_hin        = (float *)in->va_hin;
+    const float *va_dout = (const float *)in->va_dout[gi];
+    if (!va_hin || !va_dout) return -1;
+
+    if (r->coop_threads > 0) (void)tripi_v2_set_active_threads(r->coop_threads);
+    int brc = tripi_v2_moe_batch_begin(B, slot_ids, pos0s, lens, flat_ids, is_verify);
+    if (brc != total_n) return (brc < 0) ? brc : -1;
+
+    const int nl     = in->nl;
+    const int H      = in->H;
+    const int FF     = in->FF;
+    const int ff_npu = in->ff_npu;
+
+    if (tripi_npu_dense_prefetch_async(r->npu, 0) != 0) {
+        r->last_error = -11;
+        return -11;
+    }
+
+    for (int l = 0; l < nl; l++) {
+        double ta0 = mono_sec();
+        tripi_v2_moe_batch_attn_prep(l, B, slot_ids, pos0s, lens, is_verify, va_hin);
+        zero_pad_hin(va_hin, total_n, m_geom, H);
+        r->stats.attn_s += (mono_sec() - ta0);
+
+        double tb0 = mono_sec();
+        if (tripi_npu_dense_submit_async(r->npu, TRIPI_NPU_DENSE_PHASE_FFN, l, m_geom) != 0) {
+            r->last_error = -12;
+            return -12;
+        }
+        double tc0 = mono_sec();
+        tripi_v2_moe_dense_ffn_slice(l, total_n, ff_npu, FF);
+        double tc1 = mono_sec();
+        r->stats.cpu_ffn_s += (tc1 - tc0);
+
+        double dt_nf = tripi_npu_dense_wait(r->npu);
+        double tb1 = mono_sec();
+        if (dt_nf < 0.0) {
+            r->last_error = -13;
+            return -13;
+        }
+        r->stats.npu_exec_s += dt_nf;
+        r->stats.exposed_npu_wait_s += (tb1 - tc1);
+        r->stats.ffn_wall_s += (tb1 - tb0);
+
+        if (l + 1 < nl) {
+            if (tripi_npu_dense_prefetch_async(r->npu, l + 1) != 0) {
+                r->last_error = -11;
+                return -11;
+            }
+        }
+        tripi_v2_moe_dense_merge(total_n, va_dout, NULL);
+        r->stats.merge_s += (mono_sec() - tb1);
+        r->stats.layers_run++;
+        if (tripi_v2_moe_get_last_error() != 0) {
+            r->last_error = tripi_v2_moe_get_last_error();
+            return r->last_error;
+        }
+    }
+
+    tripi_v2_moe_batch_end(B, slot_ids, pos0s, lens, is_verify, emit_all_h, out_h_final_opt, out_argmax_opt);
+    return 0;
+}

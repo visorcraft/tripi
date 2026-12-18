@@ -526,6 +526,18 @@ int     tripi_v2_moe_batch_forward(
     const int32_t *flat_ids, int is_verify,
     int32_t *out_argmax_opt, float *out_h_final_opt
 );
+int     tripi_v2_moe_batch_begin(
+    int B, const int32_t *slot_ids, const int32_t *pos0s, const int32_t *lens,
+    const int32_t *flat_ids, int is_verify
+);
+void    tripi_v2_moe_batch_attn_prep(
+    int layer, int B, const int32_t *slot_ids, const int32_t *pos0s, const int32_t *lens,
+    int is_verify, float *npu_hin_va
+);
+void    tripi_v2_moe_batch_end(
+    int B, const int32_t *slot_ids, const int32_t *pos0s, const int32_t *lens,
+    int is_verify, int emit_all_h, float *out_h_final_opt, int32_t *out_argmax_opt
+);
 void    tripi_v2_moe_head_batch_logits_f16(const float *h_all, int M_tok, uint16_t *out_logits_f16);
 
 // ============================================================================
