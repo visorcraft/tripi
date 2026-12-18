@@ -968,3 +968,30 @@ int test_tool_choice_required(void) {
     tripi_json_free(jm);
     return 0;
 }
+
+int test_json_schema_subset(void) {
+    const char *schema =
+        "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"city\"],"
+        "\"properties\":{\"city\":{\"type\":\"string\"},\"n\":{\"type\":\"integer\",\"minimum\":0}}}";
+    const char *good = "{\"city\":\"Paris\",\"n\":2}";
+    const char *bad_extra = "{\"city\":\"Paris\",\"zip\":1}";
+    const char *bad_type = "{\"city\":\"Paris\",\"n\":1.5}";
+    TriPiJson *js = tripi_json_parse(schema, strlen(schema));
+    TriPiJson *jg = tripi_json_parse(good, strlen(good));
+    TriPiJson *je = tripi_json_parse(bad_extra, strlen(bad_extra));
+    TriPiJson *jt = tripi_json_parse(bad_type, strlen(bad_type));
+    char err[128];
+    EXPECT(tripi_schema_validate(jg, js, err, sizeof(err)) == 0, "good object");
+    EXPECT(tripi_schema_validate(je, js, err, sizeof(err)) != 0, "extra property");
+    EXPECT(tripi_schema_validate(jt, js, err, sizeof(err)) != 0, "integer rejects 1.5");
+    const char *oneof = "{\"oneOf\":[{\"type\":\"string\"}]}";
+    TriPiJson *ju = tripi_json_parse(oneof, strlen(oneof));
+    EXPECT(tripi_schema_validate(jg, ju, err, sizeof(err)) != 0, "oneOf unsupported");
+    EXPECT(strstr(err, "unsupported schema keyword") != NULL, "err text");
+    tripi_json_free(ju);
+    tripi_json_free(jt);
+    tripi_json_free(je);
+    tripi_json_free(jg);
+    tripi_json_free(js);
+    return 0;
+}

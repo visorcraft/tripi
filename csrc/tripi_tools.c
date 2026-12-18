@@ -7,6 +7,7 @@
 #include "tripi_tools.h"
 
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1368,6 +1369,161 @@ int tripi_tool_close_count(char carry[16], size_t *carry_len, const char *piece,
     if (keep > 0 && piece) memcpy(carry, piece + n - keep, keep);
     if (carry_len) *carry_len = keep;
     return found;
+}
+
+static void schema_err(char *err, size_t cap, const char *msg) {
+    if (!err || cap == 0) return;
+    snprintf(err, cap, "%s", msg);
+}
+
+static bool json_text_equal(const TriPiJson *a, const TriPiJson *b) {
+    TriPiJsonBuf xa, xb;
+    tripi_jb_init(&xa, 64);
+    tripi_jb_init(&xb, 64);
+    tripi_jb_json(&xa, a);
+    tripi_jb_json(&xb, b);
+    bool eq = xa.buf && xb.buf && strcmp(xa.buf, xb.buf) == 0;
+    tripi_jb_free(&xa);
+    tripi_jb_free(&xb);
+    return eq;
+}
+
+int tripi_schema_validate(const TriPiJson *value, const TriPiJson *schema, char *err, size_t err_cap) {
+    if (!value || !schema || schema->type != TRIPI_JSON_OBJECT) {
+        schema_err(err, err_cap, "schema must be an object");
+        return -1;
+    }
+    if (tripi_json_get(schema, "oneOf") || tripi_json_get(schema, "anyOf") || tripi_json_get(schema, "$ref")) {
+        schema_err(err, err_cap, "unsupported schema keyword");
+        return -1;
+    }
+    const TriPiJson *jtype = tripi_json_get(schema, "type");
+    if (jtype && jtype->type == TRIPI_JSON_ARRAY) {
+        schema_err(err, err_cap, "unsupported schema keyword");
+        return -1;
+    }
+    if (jtype && jtype->type == TRIPI_JSON_STRING) {
+        const char *t = jtype->v.str.s ? jtype->v.str.s : "";
+        bool ok = false;
+        if (strcmp(t, "object") == 0) ok = value->type == TRIPI_JSON_OBJECT;
+        else if (strcmp(t, "array") == 0) ok = value->type == TRIPI_JSON_ARRAY;
+        else if (strcmp(t, "string") == 0) ok = value->type == TRIPI_JSON_STRING;
+        else if (strcmp(t, "boolean") == 0) ok = value->type == TRIPI_JSON_BOOL;
+        else if (strcmp(t, "null") == 0) ok = value->type == TRIPI_JSON_NULL;
+        else if (strcmp(t, "number") == 0) ok = value->type == TRIPI_JSON_NUMBER;
+        else if (strcmp(t, "integer") == 0) {
+            ok = value->type == TRIPI_JSON_NUMBER && trunc(value->v.num) == value->v.num;
+        } else {
+            schema_err(err, err_cap, "unsupported schema keyword");
+            return -1;
+        }
+        if (!ok) { schema_err(err, err_cap, "type mismatch"); return -1; }
+    }
+    if (value->type == TRIPI_JSON_NUMBER) {
+        const TriPiJson *mn = tripi_json_get(schema, "minimum");
+        const TriPiJson *mx = tripi_json_get(schema, "maximum");
+        if (mn && mn->type == TRIPI_JSON_NUMBER && value->v.num < mn->v.num) {
+            schema_err(err, err_cap, "below minimum"); return -1;
+        }
+        if (mx && mx->type == TRIPI_JSON_NUMBER && value->v.num > mx->v.num) {
+            schema_err(err, err_cap, "above maximum"); return -1;
+        }
+    }
+    const TriPiJson *jenum = tripi_json_get(schema, "enum");
+    if (jenum && jenum->type == TRIPI_JSON_ARRAY) {
+        bool hit = false;
+        for (size_t i = 0; i < jenum->v.arr.len; i++) {
+            if (json_text_equal(value, jenum->v.arr.items[i])) { hit = true; break; }
+        }
+        if (!hit) { schema_err(err, err_cap, "not in enum"); return -1; }
+    }
+    const TriPiJson *props = tripi_json_get(schema, "properties");
+    if (value->type == TRIPI_JSON_OBJECT && props && props->type == TRIPI_JSON_OBJECT) {
+        const TriPiJson *req = tripi_json_get(schema, "required");
+        if (req && req->type == TRIPI_JSON_ARRAY) {
+            for (size_t i = 0; i < req->v.arr.len; i++) {
+                const TriPiJson *rk = req->v.arr.items[i];
+                if (!rk || rk->type != TRIPI_JSON_STRING || !tripi_json_get(value, rk->v.str.s)) {
+                    schema_err(err, err_cap, "missing required");
+                    return -1;
+                }
+            }
+        }
+        const TriPiJson *add = tripi_json_get(schema, "additionalProperties");
+        bool closed = add && add->type == TRIPI_JSON_BOOL && add->v.b == false;
+        for (size_t i = 0; i < value->v.obj.len; i++) {
+            const char *key = value->v.obj.keys[i] ? value->v.obj.keys[i] : "";
+            const TriPiJson *ps = tripi_json_get(props, key);
+            if (!ps) {
+                if (closed) { schema_err(err, err_cap, "additional property"); return -1; }
+                continue;
+            }
+            if (tripi_schema_validate(value->v.obj.vals[i], ps, err, err_cap) != 0) return -1;
+        }
+    }
+    const TriPiJson *items = tripi_json_get(schema, "items");
+    if (value->type == TRIPI_JSON_ARRAY && items && items->type == TRIPI_JSON_OBJECT) {
+        for (size_t i = 0; i < value->v.arr.len; i++) {
+            if (tripi_schema_validate(value->v.arr.items[i], items, err, err_cap) != 0) return -1;
+        }
+    }
+    return 0;
+}
+
+char *tripi_tools_apply_response_format(char *prompt, size_t *io_len, const TriPiJson *jrf) {
+    if (!prompt || !jrf || jrf->type != TRIPI_JSON_OBJECT) return prompt;
+    const char *rft = tripi_json_get_str(jrf, "type", NULL);
+    if (!rft || (strcmp(rft, "json_object") != 0 && strcmp(rft, "json_schema") != 0)) return prompt;
+
+    const TriPiJson *schema = NULL;
+    if (strcmp(rft, "json_schema") == 0) {
+        const TriPiJson *js = tripi_json_get(jrf, "json_schema");
+        if (js && js->type == TRIPI_JSON_OBJECT) {
+            const TriPiJson *inner = tripi_json_get(js, "schema");
+            if (inner && inner->type == TRIPI_JSON_OBJECT) schema = inner;
+            else if (tripi_json_get(js, "type") || tripi_json_get(js, "properties")) schema = js;
+        }
+    }
+
+    TriPiJsonBuf instr;
+    tripi_jb_init(&instr, 256u);
+    if (!instr.buf) return prompt;
+    tripi_jb_puts(&instr, "Respond with a single JSON value and no Markdown fence.");
+    if (schema) {
+        tripi_jb_putc(&instr, '\n');
+        tripi_jb_json(&instr, schema);
+    }
+
+    size_t plen = io_len ? *io_len : strlen(prompt);
+    TriPiJsonBuf out;
+    tripi_jb_init(&out, plen + instr.len + 64u);
+    if (!out.buf) { tripi_jb_free(&instr); return prompt; }
+
+    const char *sys_open = "<|im_start|>system\n";
+    size_t sys_open_len = 19u;
+    const char *im_end = "<|im_end|>\n";
+    if (plen >= sys_open_len && memcmp(prompt, sys_open, sys_open_len) == 0) {
+        const char *endp = mem_find(prompt + sys_open_len, plen - sys_open_len, im_end, 11u);
+        if (endp) {
+            size_t head = (size_t)(endp - prompt);
+            tripi_jb_raw(&out, prompt, head);
+            tripi_jb_puts(&out, "\n\n");
+            tripi_jb_raw(&out, instr.buf, instr.len);
+            tripi_jb_raw(&out, endp, plen - head);
+        } else {
+            tripi_jb_raw(&out, prompt, plen);
+        }
+    } else {
+        tripi_jb_puts(&out, "<|im_start|>system\n");
+        tripi_jb_raw(&out, instr.buf, instr.len);
+        tripi_jb_puts(&out, "<|im_end|>\n");
+        tripi_jb_raw(&out, prompt, plen);
+    }
+    tripi_jb_free(&instr);
+    if (!out.buf) return prompt;
+    free(prompt);
+    if (io_len) *io_len = out.len;
+    return out.buf;
 }
 
 /* ============================================================================

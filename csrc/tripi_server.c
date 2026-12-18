@@ -342,11 +342,15 @@ typedef struct {
     size_t                 sfx_len;
     bool                   is_chat;
     TriPiToolStreamParser *tsparser;
+    TriPiJsonBuf          *rf_content;
 } SseAppendCtx;
 
 static void sse_emit_delta_cb(const TriPiSseDelta *d, void *user) {
     SseAppendCtx *c = (SseAppendCtx *)user;
     if (d->kind == TRIPI_SSE_DELTA_CONTENT) {
+        if (c->rf_content && d->data && d->len > 0) {
+            tripi_jb_raw(c->rf_content, d->data, d->len);
+        }
         tripi_jb_raw(c->tx, c->pfx, c->pfx_len);
         tripi_jb_str(c->tx, d->data, d->len);
         tripi_jb_raw(c->tx, c->sfx, c->sfx_len);
@@ -384,10 +388,101 @@ static void sse_append_chunk_cb(int32_t tok_id, const char *piece, size_t plen, 
     tripi_jb_raw(c->tx, c->sfx, c->sfx_len);
 }
 
+static const TriPiJson *rf_extract_schema(const TriPiJson *jrf, int *out_mode) {
+    if (out_mode) *out_mode = 0;
+    if (!jrf || jrf->type != TRIPI_JSON_OBJECT) return NULL;
+    const char *rft = tripi_json_get_str(jrf, "type", NULL);
+    if (!rft) return NULL;
+    if (strcmp(rft, "json_object") == 0) {
+        if (out_mode) *out_mode = 1;
+        return NULL;
+    }
+    if (strcmp(rft, "json_schema") == 0) {
+        if (out_mode) *out_mode = 2;
+        const TriPiJson *js = tripi_json_get(jrf, "json_schema");
+        if (js && js->type == TRIPI_JSON_OBJECT) {
+            const TriPiJson *inner = tripi_json_get(js, "schema");
+            if (inner && inner->type == TRIPI_JSON_OBJECT) return inner;
+            if (tripi_json_get(js, "type") || tripi_json_get(js, "properties")) return js;
+        }
+    }
+    return NULL;
+}
+
+static bool rf_validate_content(const char *content, size_t len, int rf_mode, const TriPiJson *rf_schema) {
+    if (rf_mode == 0 || !content || len == 0) return true;
+    TriPiJson *parsed = tripi_json_parse(content, len);
+    if (!parsed) return false;
+    bool ok = true;
+    if (rf_mode == 2 && rf_schema) {
+        ok = (tripi_schema_validate(parsed, rf_schema, NULL, 0) == 0);
+    }
+    tripi_json_free(parsed);
+    return ok;
+}
+
+static void server_validate_strict_tools(TriPiToolParseResult *tpres, const TriPiJson *jtools) {
+    if (!tpres || tpres->n_calls <= 0 || !jtools || jtools->type != TRIPI_JSON_ARRAY) return;
+    int w = 0;
+    for (int i = 0; i < tpres->n_calls; i++) {
+        const char *cname = tpres->calls[i].name ? tpres->calls[i].name : "";
+        const char *cargs = tpres->calls[i].arguments ? tpres->calls[i].arguments : "";
+        const TriPiJson *strict_params = NULL;
+        bool is_strict = false;
+        for (size_t t = 0; t < jtools->v.arr.len; t++) {
+            const TriPiJson *tool = jtools->v.arr.items[t];
+            if (!tool || tool->type != TRIPI_JSON_OBJECT) continue;
+            const TriPiJson *fn = tripi_json_get(tool, "function");
+            if (!fn || fn->type != TRIPI_JSON_OBJECT) fn = tool;
+            const char *tname = tripi_json_get_str(fn, "name", NULL);
+            if (tname && strcmp(tname, cname) == 0) {
+                is_strict = tripi_json_get_bool(fn, "strict", false);
+                if (is_strict) strict_params = tripi_json_get(fn, "parameters");
+                break;
+            }
+        }
+        bool keep = true;
+        if (is_strict) {
+            TriPiJson *parsed = tripi_json_parse(cargs, strlen(cargs));
+            if (!parsed) {
+                keep = false;
+            } else if (strict_params && strict_params->type == TRIPI_JSON_OBJECT) {
+                if (tripi_schema_validate(parsed, strict_params, NULL, 0) != 0) keep = false;
+            }
+            tripi_json_free(parsed);
+        }
+        if (keep) {
+            if (w != i) tpres->calls[w] = tpres->calls[i];
+            w++;
+        } else {
+            TriPiJsonBuf eb;
+            tripi_jb_init(&eb, (tpres->content ? strlen(tpres->content) : 0u) + strlen(cargs) + 64u);
+            if (eb.buf) {
+                if (tpres->content && tpres->content[0]) {
+                    tripi_jb_puts(&eb, tpres->content);
+                    tripi_jb_putc(&eb, '\n');
+                }
+                tripi_jb_puts(&eb, "<schema_error name=\"");
+                tripi_jb_puts(&eb, cname);
+                tripi_jb_puts(&eb, "\">");
+                tripi_jb_puts(&eb, cargs);
+                tripi_jb_puts(&eb, "</schema_error>");
+                free(tpres->content);
+                tpres->content = eb.buf;
+            }
+            free(tpres->calls[i].id);
+            free(tpres->calls[i].name);
+            free(tpres->calls[i].arguments);
+        }
+    }
+    tpres->n_calls = w;
+}
+
 static int pump_sse_nonblocking(int fd, TriPiSchedReq *sreq, const char *req_id,
                                 const char *model_name, long created, bool is_chat,
                                 bool include_stats, bool include_usage,
-                                const TriPiJson *jtools, uint64_t req_seq,
+                                const TriPiJson *jtools, const TriPiJson *jresponse_format,
+                                uint64_t req_seq,
                                 int max_tool_calls, bool parse_tools, bool starts_in_think,
                                 const TriPiMmPrepared *mprep,
                                 TriPiGenStats *out_stats) {
@@ -432,8 +527,14 @@ static int pump_sse_nonblocking(int fd, TriPiSchedReq *sreq, const char *req_id,
     }
 
     TriPiToolStreamParser tsparser;
+    int rf_mode = 0;
+    const TriPiJson *rf_schema = is_chat ? rf_extract_schema(jresponse_format, &rf_mode) : NULL;
+    TriPiJsonBuf rf_content;
+    memset(&rf_content, 0, sizeof(rf_content));
+    if (is_chat && rf_mode != 0) tripi_jb_init(&rf_content, 256u);
     SseAppendCtx sctx = { &tx, env_hdr.buf, env_hdr.len, env_pfx.buf, env_pfx.len,
-                          env_sfx, env_sfx_len, is_chat, NULL };
+                          env_sfx, env_sfx_len, is_chat, NULL,
+                          (is_chat && rf_mode != 0) ? &rf_content : NULL };
     if (is_chat) {
         tripi_tool_stream_init(&tsparser, jtools, req_seq, max_tool_calls,
                                parse_tools, starts_in_think, sse_emit_delta_cb, &sctx);
@@ -483,6 +584,11 @@ static int pump_sse_nonblocking(int fd, TriPiSchedReq *sreq, const char *req_id,
                     const char *raw_reason = out_stats->finish_reason[0] ? out_stats->finish_reason : "stop";
                     const char *fin_reason = (tsparser.n_tool_calls > 0 && strcmp(raw_reason, "length") != 0)
                                            ? "tool_calls" : raw_reason;
+                    if (rf_mode != 0 && strcmp(raw_reason, "length") != 0 &&
+                        rf_content.buf && rf_content.len > 0 &&
+                        !rf_validate_content(rf_content.buf, rf_content.len, rf_mode, rf_schema)) {
+                        fin_reason = "content_filter";
+                    }
                     tripi_jb_raw(&tx, env_hdr.buf, env_hdr.len);
                     tripi_jb_puts(&tx, ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":");
                     tripi_jb_cstr(&tx, fin_reason);
@@ -563,6 +669,7 @@ static int pump_sse_nonblocking(int fd, TriPiSchedReq *sreq, const char *req_id,
     }
 
     if (is_chat) tripi_tool_stream_free(&tsparser);
+    tripi_jb_free(&rf_content);
     tripi_jb_free(&tx);
     tripi_jb_free(&env_pfx);
     tripi_jb_free(&env_hdr);
@@ -1078,6 +1185,7 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
     }
     const TriPiJson *jtools       = tripi_json_get(j, "tools");
     const TriPiJson *jtool_choice = tripi_json_get(j, "tool_choice");
+    const TriPiJson *jresponse_format = tripi_json_get(j, "response_format");
     bool parallel_tools           = tripi_json_get_bool(j, "parallel_tool_calls", true);
     int  max_tool_calls           = parallel_tools ? 0 : 1;
     bool has_tools                = (jtools && jtools->type == TRIPI_JSON_ARRAY && jtools->v.arr.len > 0);
@@ -1207,6 +1315,10 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
                 }
                 prompt_buf = tripi_tools_render_qwen35(jmsgs, jtools, jtool_choice,
                                                        enable_think, true, 0, &prompt_len);
+            }
+            if (jresponse_format) {
+                if (prefix_buf) prefix_buf = tripi_tools_apply_response_format(prefix_buf, &prefix_str_len, jresponse_format);
+                if (prompt_buf) prompt_buf = tripi_tools_apply_response_format(prompt_buf, &prompt_len, jresponse_format);
             }
         } else {
         size_t nm = has_media ? (size_t)mprep.n_messages : jmsgs->v.arr.len;
@@ -1449,7 +1561,7 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
 
     if (stream) {
         int prc = pump_sse_nonblocking(fd, sreq, req_id, srv->model_name, created, is_chat,
-                                       include_stats, include_usage, jtools, seq,
+                                       include_stats, include_usage, jtools, jresponse_format, seq,
                                        max_tool_calls, parse_tools, enable_think,
                                        &mprep, &st);
         bool prefix_hit = tripi_sched_req_was_prefix_hit(sreq);
@@ -1511,11 +1623,14 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
     tripi_jb_cstr(&jb, srv->model_name);
     if (is_chat) {
         const char *raw_reason = st.finish_reason[0] ? st.finish_reason : "stop";
+        int rf_mode = 0;
+        const TriPiJson *rf_schema = rf_extract_schema(jresponse_format, &rf_mode);
         if (parse_tools) {
             TriPiToolParseResult tpres;
             memset(&tpres, 0, sizeof(tpres));
             (void)tripi_tools_parse_output(text, text_len, jtools, seq, max_tool_calls, &tpres);
             tripi_tools_keep_named_calls(&tpres, tripi_tool_choice_forced_name(jtool_choice));
+            server_validate_strict_tools(&tpres, jtools);
             tripi_jb_puts(&jb, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
             if (tpres.content && tpres.content[0]) {
                 tripi_jb_cstr(&jb, tpres.content);
@@ -1544,6 +1659,11 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
             }
             const char *fin_reason = (tpres.n_calls > 0 && strcmp(raw_reason, "length") != 0)
                                    ? "tool_calls" : raw_reason;
+            if (rf_mode != 0 && strcmp(raw_reason, "length") != 0 &&
+                tpres.content && tpres.content[0] &&
+                !rf_validate_content(tpres.content, strlen(tpres.content), rf_mode, rf_schema)) {
+                fin_reason = "content_filter";
+            }
             tripi_jb_puts(&jb, "},\"finish_reason\":");
             tripi_jb_cstr(&jb, fin_reason);
             tripi_jb_puts(&jb, "}]");
@@ -1558,8 +1678,13 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
                 tripi_jb_puts(&jb, ",\"reasoning_content\":");
                 tripi_jb_str(&jb, rs, rl);
             }
+            const char *fin_reason = raw_reason;
+            if (rf_mode != 0 && strcmp(raw_reason, "length") != 0 &&
+                as && al > 0 && !rf_validate_content(as, al, rf_mode, rf_schema)) {
+                fin_reason = "content_filter";
+            }
             tripi_jb_puts(&jb, "},\"finish_reason\":");
-            tripi_jb_cstr(&jb, raw_reason);
+            tripi_jb_cstr(&jb, fin_reason);
             tripi_jb_puts(&jb, "}]");
         }
     } else {

@@ -85,6 +85,7 @@ int test_chatml_json_tool_render(void);
 int test_qwen_tool_route(void);
 int test_tool_call_id_order(void);
 int test_tool_choice_required(void);
+int test_json_schema_subset(void);
 int test_smol_serve_sched_multiturn(void);
 /* pixelLM-10M core */
 int test_pixel_core_unit(void);
