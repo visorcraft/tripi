@@ -7679,8 +7679,6 @@ static int test_stop_matching_char_2(void) {
     tripi_engine_config_default(&ecfg);
     ecfg.gguf_path       = lfm_path;
     ecfg.tmax            = 512;
-    ecfg.n_threads       = 4;
-    ecfg.kv_type         = 1;
     ecfg.npu_policy      = TRIPI_POLICY_OFF;
     ecfg.gpu_head_policy = TRIPI_POLICY_OFF;
     TriPiEngine *eng = tripi_engine_create(&ecfg);
@@ -8086,8 +8084,6 @@ static int test_spec_emit_contract_3(void) {
     tripi_engine_config_default(&ecfg);
     ecfg.gguf_path       = lfm_path;
     ecfg.tmax            = 512;
-    ecfg.n_threads       = 4;
-    ecfg.kv_type         = 1;
     ecfg.npu_policy      = TRIPI_POLICY_OFF;
     ecfg.gpu_head_policy = TRIPI_POLICY_OFF;
     TriPiEngine *eng = tripi_engine_create(&ecfg);
@@ -8133,8 +8129,11 @@ static int test_spec_emit_contract_3(void) {
         EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp_spec, NULL, NULL,
                                          &spec_ids, &spec_n, &spec_st) == 0 && spec_n == plain_n,
                "spec_emit spec run (n=%d)", spec_n);
-        EXPECT(memcmp(spec_ids, plain_ids, (size_t)plain_n * sizeof(int32_t)) == 0,
-               "spec_emit greedy ID parity");
+        for (int i = 0; i < plain_n; i++) {
+            EXPECT(spec_ids[i] == plain_ids[i],
+                   "spec_emit greedy ID parity at tok %d (spec=%d plain=%d, drafted=%d acc=%d)",
+                   i, spec_ids[i], plain_ids[i], spec_st.drafted, spec_st.accepted);
+        }
         EXPECT(strcmp(spec_st.finish_reason, plain_st.finish_reason) == 0,
                "spec_emit finish_reason parity (%s vs %s)", spec_st.finish_reason, plain_st.finish_reason);
         EXPECT(spec_st.accepted == spec_st.pld_l1_accepted + spec_st.pld_l2_accepted + spec_st.mtp_accepted,
