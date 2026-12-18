@@ -72,5 +72,8 @@ int test_recall_affinity_policy(void);
 int test_scheduler_sse_recall_6(void);
 int test_phase5_serving_sched_b1(void);
 int test_http_sse_server(void);
+/* refactor: smol-engine */
+int test_smol_engine_api_and_kv(void);
+int test_smol_engine_batched_ckpt(void);
 
 #endif /* TRIPI_TEST_HARNESS_H */
