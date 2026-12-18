@@ -1,0 +1,66 @@
+# Qwen3-30B-A3B
+
+[Model Index](README.md) | [TriPi Documentation](../../README.md)
+
+## At-a-Glance Card
+
+| Property | Value |
+| :--- | :--- |
+| **Quant / Format** | GGUF `Q4_K_M` (`18.56 GB` on disk; prepacked `.tpack` cache for `233 ms` warm loads) |
+| **Architecture / Params** | `qwen3moe` (30B total / 3B active MoE: 48 layers, `H=2048`, `FF=768`, `NE=128`, `TOPK=8`) |
+| **RAM + NPU WBUF Footprint** | CPU plain: `14,848.6 MiB` (`14.50 GiB`) RSS (`102.0 MiB` `Q8_0` KV @ `tmax=2048`); CPU+DSpark: `15,421.8 MiB` RSS; `0 MiB` NPU WBUF |
+| **NPU / Stream Prep** | Optional prebuilt `tripi_moe_qwen3-30b_nl48_H2048_FF768_NE128_K8_split64.tnpu.gz` (or `split80.tnpu.gz`) from [`v1.5.0` release](https://github.com/visorcraft/tripi/releases/tag/v1.5.0) + `tripi-pack-npu --mode moe-q4m --split-e 64` |
+| **Drafter / Vision / Tools / Streaming** | Optional `--pld` (adaptive WYN/PLD) or DSpark (`drafters/qwen3-30b-dspark`), continuous batching (`--max-batch 4`), no vision/NVMe streaming |
+| **Best Verified `pp512` / Warm TTFT / `tg`** | **`73.86 tok/s`** (CPU+DSpark, `71.78` CPU plain) / **`6.93 s`** (`6,931.90 ms`) / **`17.45 tok/s`** (`tg128`, CPU plain `Q8_0` KV) |
+
+## Optimal Setup & Commands
+
+### Preparation
+
+Download `Qwen3-30B-A3B-Q4_K_M.gguf`. CPU-only with `--kv-type q8_0` is the recommended configuration (`14.50 GiB` RSS, `233 ms` warm `.tpack` load).
+
+Optional `TNPU0001` NPU pack (for prefill offload when RAM allows):
+
+```bash
+./build/tripi-pack-npu -m /path/to/Qwen3-30B-A3B-Q4_K_M.gguf \
+  -o /path/to/qwen3-30b-npu --mode moe-q4m --split-e 64 --threads 8
+gunzip -c tripi_moe_qwen3-30b_nl48_H2048_FF768_NE128_K8_split64.tnpu.gz \
+  > /path/to/qwen3-30b-npu/tripi_moe.tnpu
+```
+
+### Recommended `tripi-cli`
+
+```bash
+# Recommended: 8x A720 CPU + Q8_0 KV (17.45 tg128, 14.50 GiB RSS, 0.23 s load)
+./build/tripi-cli -m /path/to/Qwen3-30B-A3B-Q4_K_M.gguf \
+  --kv-type q8_0 -t 8 --tmax 8192 --chat \
+  -p "Explain GQA memory bandwidth savings on ARMv9." -n 128
+
+# Optional adaptive PLD for code-editing / structured prompts
+./build/tripi-cli -m /path/to/Qwen3-30B-A3B-Q4_K_M.gguf \
+  --kv-type q8_0 --pld -t 8 --tmax 8192 --chat \
+  -p "Refactor this C function." -n 128
+```
+
+### Recommended `tripi-server`
+
+```bash
+./build/tripi-server -m /path/to/Qwen3-30B-A3B-Q4_K_M.gguf \
+  --kv-type q8_0 --pld --max-batch 4 --tmax 16384 \
+  --host 127.0.0.1 --port 8000
+```
+
+## Mode & Speed Trade-Offs
+
+Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `8x A720`, `tmax=2048`, `Q8_0` KV `102.0 MiB`, `tg128`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
+
+| Target | Mode | `pp512` (tok/s) | Warm TTFT | `tg128` Med (tok/s) | `tau` | Load | RSS + WBUF (MiB) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `qwen3-30b-a3b-cpu-plain` | `8x A720` CPU (`Q8_0` KV) | `71.78` | `7.14 s` | **`17.45`** | `1.00` | `233 ms` | `14,848.6 + 0` |
+| `qwen3-30b-a3b-cpu-spec` | CPU + DSpark (`k=2`) | **`73.86`** | **`6.93 s`** | `13.17*` | `1.79` | `6,521 ms` | `15,421.8 + 0` |
+
+## Model-Specific Notes & Gotchas
+
+- **Always enable `--kv-type q8_0`:** Across all 48 attention layers, `Q8_0` KV cuts 32K KV RAM by `-46.9%` (`3,072 -> 1,632 MiB`, `99.2%` Top-1, `KL 0.0070`) and speeds up attention by `1.30x-1.62x` at 16K-32K context.
+- **Plain CPU vs DSpark vs PLD:** On `diverse_512`, plain CPU (`17.45 tok/s`) outperforms DSpark (`13.17* tok/s`, `tau=1.79`) and loads `28x` faster (`233 ms` vs `6.52 s`). Use `--pld` when editing code or structured documents (`20.80* tok/s` on repetitive prompts).
+- **Prebuilt NPU asset split cap:** Use `--split-e 64` or `--split-e 80` to match the prebuilt release `.tnpu.gz` assets (or run `tripi-build-tnpu --mode moe` locally for `--split-e 128`).

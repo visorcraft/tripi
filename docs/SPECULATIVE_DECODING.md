@@ -35,7 +35,7 @@ Tree Verify (`TriPiVerifyTree` in [`csrc/tripi_spec.inc`](../csrc/tripi_spec.inc
 
 In `v1.0.0` (`bench/scoreboard.json`), `Qwen4-35B-A3B` Hybrid PLD+MTP reaches **`17.26* tok/s` (`tau=2.95`)** on diverse prose (up to `18.64-21.08* tok/s` on structured prompts).
 
-Historical draft-cost and Repo-PLD measurements on Orange Pi 6 Plus:
+Historical draft-cost and Repo-PLD measurements on 32 GB CIX P1:
 - **Draft-cost & Adaptive Skipping ([`bench/v4_draft_cost_results.json`](../bench/v4_draft_cost_results.json)):** `100% EXACT` greedy parity across all workloads; `PromptLookupDrafter` reaches **`124.05 tok/s` (`1.284x`)** on `open_ended` and **`94.71 tok/s` (`1.049x`)** with adaptive skipping on `code_edit`, while external draft verification (`ERNIE Q4_K_M -> Q8_0`) reaches `4.70 acc/pass` exact parity.
 - **Two-Level Repo-PLD ([`bench/phase2_3_fleet_recall_results.json`](../bench/phase2_3_fleet_recall_results.json), `min_ngram=3`, `k=6`, `96` tokens):** On `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`, L2 indexed corpus tokens lifted the code mean from **`11.88 -> 13.18 tok/s` (`+11.0%`)** and jumped a bounded-outline implementation task (`bounded_kv_outline_edit`) from `12.21` plain / `11.76` L1-only to **`15.82 tok/s` (`1.295x` vs plain, `+34.5%` vs L1)** with `0` false L2 proposals on the negative prose control.
 

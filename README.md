@@ -1,7 +1,7 @@
 <p align="center"><img src="docs/assets/tripi-mascot-512.png" alt="TriPi mascot" width="220"></p>
 <h1 align="center">TriPi</h1>
 
-**Heterogeneous LLM inference engine for the Orange Pi 6 Plus (CIX P1 / Sky1).**
+**Heterogeneous LLM inference engine for CIX P1 (Sky1 / CD8180) systems.**
 
 TriPi coordinates all five hardware complexes on the CIX P1 SoC.
 The Zhouyi V3 NPU and Cortex-A720 cores share model layers through direct `/dev/aipu` ioctls, the Mali-G720 GPU handles large vocabulary projections and vision, and the Linlon VPU decodes video.
@@ -13,7 +13,8 @@ Start with any supported GGUF, build with `make -j8`, and run directly from nati
 | I want to... | Guide |
 | :--- | :--- |
 | Build TriPi and send a first request | [Quick Start](docs/QUICKSTART.md) |
-| Set up drivers, permissions, and clocks safely | [Orange Pi 6 Plus setup](docs/ORANGEPI6PLUS_SETUP.md) |
+| Pick the optimal setup and commands for any supported model | [Model guides](docs/models/README.md) |
+| Set up drivers, permissions, and clocks safely | [CIX P1 (Sky1) setup](docs/ORANGEPI6PLUS_SETUP.md) |
 | Compare fleet benchmarks across supported models | [Benchmarks](docs/BENCHMARKS.md) |
 | Understand the 19.12 MiB KV cache and RULER 128K | [Long context and recall](docs/LONG_CONTEXT_AND_RECALL.md) |
 | Choose PLD, MTP, DFlash2, DSpark, or SoloSpec | [Speculative decoding](docs/SPECULATIVE_DECODING.md) |
@@ -26,36 +27,36 @@ Start with any supported GGUF, build with `make -j8`, and run directly from nati
 
 ## Headline benchmarks
 
-Measured on the 32 GB Orange Pi 6 Plus (CIX P1 / CD8180, `./scripts/perf_mode.sh on`, isolated subprocess per target, `0` skipped, `0` failed, `0` NPU fallbacks) via `./build/tripi-bench` in [bench/scoreboard.json](bench/scoreboard.json). Rates are tokens per second (`pp512` = 512-token prompt, `tg` = generation, `*` = lossless speculative verification, `GeoMean` = 3-prompt chat `tg128` prose/code/math).
+Measured on a 32 GB CIX P1 (Sky1 / CD8180; Orange Pi 6 Plus reference board, `./scripts/perf_mode.sh on`, isolated subprocess per target, `0` skipped, `0` failed, `0` NPU fallbacks) via `./build/tripi-bench` in [bench/scoreboard.json](bench/scoreboard.json). Rates are tokens per second (`pp512` = 512-token prompt, `tg` = generation, `*` = lossless speculative verification, `GeoMean` = 3-prompt chat `tg128` prose/code/math).
 
 | Model | Best `pp512` (CPU -> Full Accel) | Warm TTFT | Best `tg` (Plain / Spec) | Accelerators & Memory (`RSS` + `WBUF`) |
 | :--- | ---: | ---: | ---: | :--- |
-| **pixelLM-10M** `BF16` / `Q8_0` (SafeTensors, byte-level) | `4,726 B/s` (`pp6`, `14.9 KB/s` `pp512`) | `1.27 ms` | **`7,407.6 B/s`** (`1,851.9 tok-eq/s`, **`17,883.9 agg B/s`** `B=8`) | `8x A720` L3-resident (`38 MiB` RSS) |
-| ERNIE-4.5-0.3B-PT `Q8_0` | `921.88` (CPU 6T) | `0.56 s` | **`90.63`** (`tg128`) | `6x A720` (`0.84 GiB`) |
-| Gemma 4 E2B-it (`fast` / `balanced` / `lossless`) | **`656.45`** / `613.89` / `464.62` | `0.78 s` | `27.52` / **`42.47*`** (`38.07*` bal / `28.29*` loss) | 4-Complex NPU (`408` jobs) + `7x A720` (`1.01 + 1.23 GiB`) |
-| **NVIDIA Nemotron-3.5-Bolt-E4B-4GB** `Q4_K_M` | **`243.24`** (`198.12` spec) | `2.10 s` | `16.29` / **`20.77*`** GeoMean (DFlash `k=3`) | 4-Complex `TNPU0004` (`375` jobs) + Mali GPU Head + `7x A720` (`3.84 + 2.38 GiB`) |
-| **LFM3-1.7B** `QAD-Q4_0` (`Q4_K_M`) | **`239.15`** (`209.77` `Q4_K_M`) | `2.14 s` | **`36.39`** GeoMean (`33.50` `Q4_K_M`) | `8x A720` (`1.13 GiB`) |
-| **ZAYA1.5-8B-Diffusion** `Q4_K_M` | **`169.70`** (`108.26` NPU+GPU) | `3.02 s` | **`29.38`** GeoMean (`26.86` NPU+GPU, `8.00*` `sf`) | `8x A720` / `TNPU0001` + GPU Head (`5.73 GiB`) |
-| LFM2-8B-A1B `Q4_K_M` | `152.82` warm (`141.49` med) | `3.35 s` | **`35.93`** warm (`30.88` med, `tg128`) | `8x A720` (`9.59 GiB`) |
-| MiniCPM5-15B-A2.5B `Q4_K_M` | `101.95` -> **`123.76`** (`+21.4%`) | `4.14 s` | **`21.83`** (`tg128`) | Direct-C NPU (`54` jobs) + `8x A720` (`8.59 + 5.80 GiB`) |
-| Qwen3.5-35B-A3B `UD-IQ2_XXS` | **`107.71`** (`107.17` NPU) | `4.75 s` | **`17.34`** (`17.05` NPU, `Q8_0` KV) | Direct-C NPU (`40` jobs) + `8x A720` (`9.21 + 10.94 GiB`) |
-| Qwen4-35B-A3B `UD-IQ4_NL` | `94.81` -> **`95.19`** (NPU) | `5.38 s` | `12.33` / **`13.96*`** (Auto-MTP) | Direct-C NPU (`40` jobs) + `8x A720` (`14.82 + 8.59 GiB`) |
-| Qwen4-35B-A3B `GSQ-RCO-IQ3_XXS` | `81.25` (`77.19` NPU) | `6.30 s` | `12.25` / **`17.17*`** (PLD+MTP) | Direct-C NPU (`40` jobs, `-1.6 GiB` RSS) + `8x A720` |
-| Qwen4-35B-A3B `GSQ-RCO-IQ2_S` | `77.66` (`76.04` NPU) | `6.59 s` | `13.37` / **`15.02*`** (Auto-MTP) | Direct-C NPU (`40` jobs) + `8x A720` (`9.40 + 12.11 GiB`) |
-| SmallThinker-21B-A3B `Q3_K_S` | `78.03` (CPU 8T) | `6.56 s` | **`16.58`** (`tg128`) | `8x A720` `Q3K_FAST` (`9.27 GiB`) |
-| **FLUNG-8B** `Q5_K_M` (Block-Diffusion `L=128`) | `73.40` -> **`76.09`** (NPU) | `6.73 s` PF | **`2.43`** CPU / `2.29` NPU GeoMean (`1.92` `tg128`, 32-step) | `TNPU0002` (`2,448` jobs) + `8x A720` (`6.25 GiB`) |
-| Qwen3-30B-A3B `Q4_K_M` | `73.86` (CPU 8T) | `6.93 s` | **`17.45`** (`tg128`) | `8x A720` `Q8_0` KV (`14.50 GiB`) |
-| **Nanbeige4.3-3B** `Q4_K_M` (`22L` x2 Loop) | `41.88` -> **`56.07`** (`+33.9%`, `55.62` spec) | `9.13 s` | `8.85` / **`13.77*`** GeoMean (`14.62*` math, NPU+GPU+DF2) | 3-Way NPU (`3,344` jobs) + Mali GPU Head + `7x A720` (`5.38 + 0.64 GiB`) |
-| **SmolSwarm-9B** `Q4_K_M` (`32L` GDN 3:1 + Vision) | `31.78` -> **`45.97`** (`+44.7%`, `45.91` spec) | `11.14 s` | `8.97` / **`9.15*`** GeoMean (`9.54*` code, `23.20` B=4) | 3-Way NPU (`8,768` jobs) + Mali GPU Head + `Q8_0` KV (`3.82 + 1.56 GiB`) |
-| **PrismML Bonsai 2.5 27B** (`PQ2_0-mtp`, 27B) | `17.58` -> **`25.73`** (`25.59` spec, `9.06x` `llama.cpp`) | `19.90 s` | `5.33` / **`8.55*`** GeoMean (`9.37*` math, NPU+Auto-MTP) | 3-Way NPU (`2,240` jobs) + `7x/8x A720` (`7.36 + 3.13 GiB`) |
-| **Loyal AI Loyal 6GB** (`TQ1_0`, 27B) | `17.70` -> **`25.81`** (`25.51` spec, `9.09x` `llama.cpp`) | `19.84 s` | `5.18` / **`8.47*`** GeoMean (**`10.23*`** math, NPU+DF2) | 3-Way NPU (`2,240` jobs) + `7x/8x A720` (`9.66 + 3.13 GiB`) |
-| Qwen3.8-27B `UD-Q4_K_M` (27B) | `11.76` -> **`17.14`** (`+45.7%`, `4.10x` `llama.cpp`) | `29.87 s` | `2.59` / **`5.42*`** GeoMean (`5.97*` math, NPU+GPU+DF2) | 3-Way NPU + Mali-G720 GPU Head (`12.42 + 5.88 GiB`) |
-| **Sabi-Noema-1.5** `Q4_K_M` (27B LoopRes `96L`) | `6.15` -> **`10.12`** (`10.00` spec, `+64.6%` vs CPU) | `50.57 s` | `1.79` / **`3.91*`** GeoMean (`5.05*` math, NPU+GPU+DF2) | 3-Way NPU (`9,408` jobs) + Mali GPU Head (`12.53 + 5.88 GiB`) |
-| **Matilda Quokka 1** `40B Q4_K_M` (`96L` + Relay) | `6.13` -> **`6.79`** (`+10.8%`) | `75.44 s` | `1.67` -> **`1.82`** GeoMean (`+9.0%`) | 3-Way NPU (`7,296` jobs) + Mali GPU Head (`19.41 + 3.94 GiB`) |
-| Qwen3.8-Flash-Next `GSQ-RCO-Q2_0` (NVMe) | `15.02` (`16.65` best) | `34.51 s` | `7.33` (`tg64`, `io_uring`, `-15.6%` p99) | `8x A720` + A520 NVMe Stream (`5.53 GiB`) |
-| gpt-oss-120b `MXFP4` (NVMe) | `12.58` (`13.01` best) | `40.73 s` | **`4.67`** (`tg64`, `io_uring`) | `8x A720` + A520 NVMe Stream (`15.19 GiB`) |
+| [**pixelLM-10M**](docs/models/pixellm-10m.md) `BF16` / `Q8_0` (SafeTensors, byte-level) | `4,726 B/s` (`pp6`, `14.9 KB/s` `pp512`) | `1.27 ms` | **`7,407.6 B/s`** (`1,851.9 tok-eq/s`, **`17,883.9 agg B/s`** `B=8`) | `8x A720` L3-resident (`38 MiB` RSS) |
+| [ERNIE-4.5-0.3B-PT](docs/models/ernie-4.5-0.3b.md) `Q8_0` | `921.88` (CPU 6T) | `0.56 s` | **`90.63`** (`tg128`) | `6x A720` (`0.84 GiB`) |
+| [Gemma 4 E2B-it](docs/models/gemma-4-e2b.md) (`fast` / `balanced` / `lossless`) | **`656.45`** / `613.89` / `464.62` | `0.78 s` | `27.52` / **`42.47*`** (`38.07*` bal / `28.29*` loss) | 4-Complex NPU (`408` jobs) + `7x A720` (`1.01 + 1.23 GiB`) |
+| [**NVIDIA Nemotron-3.5-Bolt-E4B-4GB**](docs/models/nemotron-3.5-bolt-e4b.md) `Q4_K_M` | **`243.24`** (`198.12` spec) | `2.10 s` | `16.29` / **`20.77*`** GeoMean (DFlash `k=3`) | 4-Complex `TNPU0004` (`375` jobs) + Mali GPU Head + `7x A720` (`3.84 + 2.38 GiB`) |
+| [**LFM3-1.7B**](docs/models/lfm3-1.7b.md) `QAD-Q4_0` (`Q4_K_M`) | **`239.15`** (`209.77` `Q4_K_M`) | `2.14 s` | **`36.39`** GeoMean (`33.50` `Q4_K_M`) | `8x A720` (`1.13 GiB`) |
+| [**ZAYA1.5-8B-Diffusion**](docs/models/zaya1.5-8b-diffusion.md) `Q4_K_M` | **`169.70`** (`108.26` NPU+GPU) | `3.02 s` | **`29.38`** GeoMean (`26.86` NPU+GPU, `8.00*` `sf`) | `8x A720` / `TNPU0001` + GPU Head (`5.73 GiB`) |
+| [LFM2-8B-A1B](docs/models/lfm2-8b-a1b.md) `Q4_K_M` | `152.82` warm (`141.49` med) | `3.35 s` | **`35.93`** warm (`30.88` med, `tg128`) | `8x A720` (`9.59 GiB`) |
+| [MiniCPM5-15B-A2.5B](docs/models/minicpm5-15b-a2.5b.md) `Q4_K_M` | `101.95` -> **`123.76`** (`+21.4%`) | `4.14 s` | **`21.83`** (`tg128`) | Direct-C NPU (`54` jobs) + `8x A720` (`8.59 + 5.80 GiB`) |
+| [Qwen3.5-35B-A3B](docs/models/qwen3.5-35b-a3b.md) `UD-IQ2_XXS` | **`107.71`** (`107.17` NPU) | `4.75 s` | **`17.34`** (`17.05` NPU, `Q8_0` KV) | Direct-C NPU (`40` jobs) + `8x A720` (`9.21 + 10.94 GiB`) |
+| [Qwen4-35B-A3B `UD-IQ4_NL`](docs/models/qwen4-35b-a3b-iq4-nl.md) | `94.81` -> **`95.19`** (NPU) | `5.38 s` | `12.33` / **`13.96*`** (Auto-MTP) | Direct-C NPU (`40` jobs) + `8x A720` (`14.82 + 8.59 GiB`) |
+| [Qwen4-35B-A3B `GSQ-RCO-IQ3_XXS`](docs/models/qwen4-35b-a3b-iq3-xxs.md) | `81.25` (`77.19` NPU) | `6.30 s` | `12.25` / **`17.17*`** (PLD+MTP) | Direct-C NPU (`40` jobs, `-1.6 GiB` RSS) + `8x A720` |
+| [Qwen4-35B-A3B `GSQ-RCO-IQ2_S`](docs/models/qwen4-35b-a3b-iq2-s.md) | `77.66` (`76.04` NPU) | `6.59 s` | `13.37` / **`15.02*`** (Auto-MTP) | Direct-C NPU (`40` jobs) + `8x A720` (`9.40 + 12.11 GiB`) |
+| [SmallThinker-21B-A3B](docs/models/smallthinker-21b-a3b.md) `Q3_K_S` | `78.03` (CPU 8T) | `6.56 s` | **`16.58`** (`tg128`) | `8x A720` `Q3K_FAST` (`9.27 GiB`) |
+| [**FLUNG-8B**](docs/models/flung-8b.md) `Q5_K_M` (Block-Diffusion `L=128`) | `73.40` -> **`76.09`** (NPU) | `6.73 s` PF | **`2.43`** CPU / `2.29` NPU GeoMean (`1.92` `tg128`, 32-step) | `TNPU0002` (`2,448` jobs) + `8x A720` (`6.25 GiB`) |
+| [Qwen3-30B-A3B](docs/models/qwen3-30b-a3b.md) `Q4_K_M` | `73.86` (CPU 8T) | `6.93 s` | **`17.45`** (`tg128`) | `8x A720` `Q8_0` KV (`14.50 GiB`) |
+| [**Nanbeige4.3-3B**](docs/models/nanbeige4.3-3b.md) `Q4_K_M` (`22L` x2 Loop) | `41.88` -> **`56.07`** (`+33.9%`, `55.62` spec) | `9.13 s` | `8.85` / **`13.77*`** GeoMean (`14.62*` math, NPU+GPU+DF2) | 3-Way NPU (`3,344` jobs) + Mali GPU Head + `7x A720` (`5.38 + 0.64 GiB`) |
+| [**SmolSwarm-9B**](docs/models/smolswarm-9b.md) `Q4_K_M` (`32L` GDN 3:1 + Vision) | `31.78` -> **`45.97`** (`+44.7%`, `45.91` spec) | `11.14 s` | `8.97` / **`9.15*`** GeoMean (`9.54*` code, `23.20` B=4) | 3-Way NPU (`8,768` jobs) + Mali GPU Head + `Q8_0` KV (`3.82 + 1.56 GiB`) |
+| [**PrismML Bonsai 2.5 27B**](docs/models/bonsai-2.5-27b.md) (`PQ2_0-mtp`, 27B) | `17.58` -> **`25.73`** (`25.59` spec, `9.06x` `llama.cpp`) | `19.90 s` | `5.33` / **`8.55*`** GeoMean (`9.37*` math, NPU+Auto-MTP) | 3-Way NPU (`2,240` jobs) + `7x/8x A720` (`7.36 + 3.13 GiB`) |
+| [**Loyal AI Loyal 6GB**](docs/models/loyal-6gb.md) (`TQ1_0`, 27B) | `17.70` -> **`25.81`** (`25.51` spec, `9.09x` `llama.cpp`) | `19.84 s` | `5.18` / **`8.47*`** GeoMean (**`10.23*`** math, NPU+DF2) | 3-Way NPU (`2,240` jobs) + `7x/8x A720` (`9.66 + 3.13 GiB`) |
+| [Qwen3.8-27B](docs/models/qwen3.8-27b.md) `UD-Q4_K_M` (27B) | `11.76` -> **`17.14`** (`+45.7%`, `4.10x` `llama.cpp`) | `29.87 s` | `2.59` / **`5.42*`** GeoMean (`5.97*` math, NPU+GPU+DF2) | 3-Way NPU + Mali-G720 GPU Head (`12.42 + 5.88 GiB`) |
+| [**Sabi-Noema-1.5**](docs/models/sabi-noema-1.5.md) `Q4_K_M` (27B LoopRes `96L`) | `6.15` -> **`10.12`** (`10.00` spec, `+64.6%` vs CPU) | `50.57 s` | `1.79` / **`3.91*`** GeoMean (`5.05*` math, NPU+GPU+DF2) | 3-Way NPU (`9,408` jobs) + Mali GPU Head (`12.53 + 5.88 GiB`) |
+| [**Matilda Quokka 1**](docs/models/matilda-quokka-1.md) `40B Q4_K_M` (`96L` + Relay) | `6.13` -> **`6.79`** (`+10.8%`) | `75.44 s` | `1.67` -> **`1.82`** GeoMean (`+9.0%`) | 3-Way NPU (`7,296` jobs) + Mali GPU Head (`19.41 + 3.94 GiB`) |
+| [Qwen3.8-Flash-Next](docs/models/qwen3.8-flash-next.md) `GSQ-RCO-Q2_0` (NVMe) | `15.02` (`16.65` best) | `34.51 s` | `7.33` (`tg64`, `io_uring`, `-15.6%` p99) | `8x A720` + A520 NVMe Stream (`5.53 GiB`) |
+| [gpt-oss-120b](docs/models/gpt-oss-120b.md) `MXFP4` (NVMe) | `12.58` (`13.01` best) | `40.73 s` | **`4.67`** (`tg64`, `io_uring`) | `8x A720` + A520 NVMe Stream (`15.19 GiB`) |
 
-Key architecture highlights on Orange Pi 6 Plus:
+Key architecture highlights on CIX P1 (Sky1):
 - **5-complex execution:** Direct-C `/dev/aipu` bundles (`TNPU0001` MoE, `TNPU0002` Dense-27B / SmolSwarm-9B / Quokka / Nanbeige / FLUNG, `TNPU0003` Gemma-4 E2B, `TNPU0004` Gemma-4 E4B), Vulkan Mali-G720 GPU LM Head & ViT, Linlon VPU `/dev/video0` DMA-BUF hardware video decode, native DSpark/DFlash2/SoloSpec drafters, continuous batching (`tripi-server`), persistent `.tpack` weight cache (`0.13-0.30 s` warm 27B load), runtime ACPI/DT CPU topology detection, and Cortex-A520 `MongrelDB v0.70.1` recall (`20.44 ms` ingest, **`0.068 ms`** FM-Index, **`0.111 ms`** Sparse BM25, `20/20` hits).
 - **6 GB Ternary 27B head-to-head (Loyal 6GB vs Bonsai 2.5 27B):** Both convert cleanly into TriPi's Wave 3.5 ternary CPU `USMMLA` and 3-Way Zhouyi V3 NPU kernels (`25.81` vs `25.73 tok/s pp512`). With phase-adaptive `7T <-> 8T` threading and 8-core ternary verify, both achieve peak prefill and peak decode in a single NPU+Spec run: **Bonsai 2.5** (`7.54 GB` disk) hits **`8.55*` GeoMean** (`9.37*` math, `25.59 pp512`) automatically via its built-in `blk.64` Auto-MTP head with zero extra drafter RAM, while **Loyal 6GB** (`6.16 GB` disk) hits **`8.47*` GeoMean** and **`10.23*` math** (`25.51 pp512`) with `Qwen3.8-27B-DFlash2`.
 - **Startup & tokenization:** Fast mmap GGUF open, native BPE/SentencePiece tokenization (`17.5-200 us`), and Direct-C `.tnpu` binary replay cut cold-to-ready startup time cleanly.

@@ -1,6 +1,6 @@
 # TriPi CIX P1 Engine: Quick Start Guide
 
-Step-by-step guide to build, verify, and run **TriPi CIX P1 Engine (100% Pure-C11 + Vulkan SPIR-V)** on **Orange Pi 6 Plus (CIX P1 / CD8180 Sky1)**.
+Step-by-step guide to build, verify, and run **TriPi** (C11 + Vulkan SPIR-V) on **CIX P1 (Sky1 / CD8180)** systems.
 
 > **Board Safety Rules (Read First):**
 > 1. **NEVER** write to Zhouyi NPU devfreq sysfs (`/sys/class/devfreq/*aipu*`): firmware boots the NPU at full `1.2 GHz` automatically, and writing NPU devfreq nodes can hang the SoC.
@@ -14,16 +14,16 @@ TriPi has **zero Python runtime or build dependencies**. Plain CPU execution on 
 
 | Component | Required? | Reference Configuration |
 | :--- | :--- | :--- |
-| **Board / CPU** | Required | Orange Pi 6 Plus (CIX P1 / Sky1, 8x A720 + 4x A520), 32-64 GB LPDDR5, active fan/heatsink |
+| **Board / CPU** | Required | CIX P1 / CD8180 Sky1 (8x A720 + 4x A520), 32-64 GB LPDDR5, active fan/heatsink |
 | **Toolchain** | Required | `gcc` (Armv9.2 `i8mm`+`dotprod`), `make` |
 | **GPU / Vulkan** | Recommended | Mainline `panthor` + Mesa `26.2.7+` `panvk` (`/dev/dri/renderD128`), `libvulkan-dev`, `glslc` |
 | **NVMe io_uring** | Recommended | `liburing-dev` (enables `io_uring + O_DIRECT` out-of-core MoE streaming) |
 | **Zhouyi V3 NPU Driver** | Optional (NPU offload) | [`visorcraft/sky1-zhouyi-v3-driver`](https://github.com/visorcraft/sky1-zhouyi-v3-driver) zero-copy `aipu.ko` (`/dev/aipu`) on Linux `6.19+` DT (`acpi=off`). Runtime inference only needs `aipu.ko` + a `.tnpu` bundle. |
-| **Zhouyi V3 Toolchain (`libaiputoolchain.so`)** | Optional (building `.tnpu` bundles only) | Shipped at `/usr/share/cix/lib/onnxruntime/` by the aarch64 CIX vendor package `cix-npu-onnxruntime` (preinstalled in the official Orange Pi 6 Plus CIX Debian/Ubuntu image; requires sibling `libaipu_buildingtool.so` and `libaiputoolchain_core.so`, and does **not** link or require `libAIPUOGB.so.1`). Override with `ZHOUYI_TOOLCHAIN_DIR`. **Not required** for `tripi-cli`, `tripi-server`, `tripi-pack-npu`, or when using prebuilt weight-free MoE/Dense-27B `.tnpu` release assets. Building Gemma 4 E2B `TNPU0003` bundles locally does require `libaiputoolchain.so`. |
+| **Zhouyi V3 Toolchain (`libaiputoolchain.so`)** | Optional (building `.tnpu` bundles only) | Shipped at `/usr/share/cix/lib/onnxruntime/` by the aarch64 CIX vendor package `cix-npu-onnxruntime` (preinstalled in the official CIX Debian/Ubuntu image; requires sibling `libaipu_buildingtool.so` and `libaiputoolchain_core.so`, and does **not** link or require `libAIPUOGB.so.1`). Override with `ZHOUYI_TOOLCHAIN_DIR`. **Not required** for `tripi-cli`, `tripi-server`, `tripi-pack-npu`, or when using prebuilt weight-free MoE/Dense-27B `.tnpu` release assets. Building Gemma 4 E2B `TNPU0003` bundles locally does require `libaiputoolchain.so`. |
 | **Linlon VPU** | Optional (hardware video) | `/dev/video0` (`amvx` V4L2 M2M) for zero-copy H.264/HEVC to `RGBM` DMA-BUF decode |
 | **MongrelDB `v0.70.1`** | Optional (1M+ recall) | `libmongreldb.so` placed under `vendor/mongreldb/` or set via `TRIPI_MONGRELDB_LIB` |
 
-Install OS build dependencies on Orange Pi 6 Plus:
+Install OS build dependencies on CIX P1 Linux:
 
 ```bash
 sudo apt update && sudo apt install -y \
@@ -38,7 +38,7 @@ For udev rules, `/dev/cpu_dma_latency`, `aipu.ko` installation (`./driver/reload
 ## 2. Build, Test & Peak Clocks
 
 ### Build and Test
-Run the idempotent Pure-C build script (compiles all SPIR-V shaders, shared C libraries, and standalone binaries, then runs `make test`):
+Run the idempotent build script (compiles all SPIR-V shaders, shared C libraries, and standalone binaries, then runs `make test`):
 
 ```bash
 ./scripts/install.sh
@@ -78,6 +78,8 @@ Restore power-saving defaults when finished:
 ---
 
 ## 3. Running Models with `build/tripi-cli`
+
+For model-specific optimal setup, NPU/NVMe prep, verified speed trade-offs, and gotchas across all 24 supported models, see the [Model guides](models/README.md).
 
 All GGUF metadata loading, single/multi-shard mmap, BPE/SPM tokenization, chat templating, inference, speculative decoding, and Direct-C `/dev/aipu` NPU replay run inside standalone zero-Python binaries:
 
@@ -180,7 +182,7 @@ Repack routed MoE experts into 4 KiB (or 2 MiB) aligned contiguous extents with 
 ### Zhouyi V3 NPU Weight Packs & `.tnpu` Bundles
 Pack GGUF weights for MoE, Dense-27B, or Gemma 4 in Pure C (`build/tripi-pack-npu`), and synthesize `TNPU0001` (MoE), `TNPU0002` (Dense-27B), or `TNPU0003` (Gemma 4) replay bundles in Pure C (`build/tripi-build-tnpu`):
 
-> **About `tripi-build-tnpu` and `libaiputoolchain.so`:** `tripi-build-tnpu` generates Zhouyi V3 OpenCL C kernels, VLIW GEMM assembly, ELF32 relocations, and fused TCB chains in Pure C, and calls `btaipucc` / `btaipuas` inside the vendor aarch64 `libaiputoolchain.so` (shipped in `cix-npu-onnxruntime` at `/usr/share/cix/lib/onnxruntime/` on the Orange Pi 6 Plus CIX vendor image; `libAIPUOGB.so.1` is **not** required on aarch64; override directory via `ZHOUYI_TOOLCHAIN_DIR`). If you are on a mainline image without `cix-npu-onnxruntime`, you do **not** need `libaiputoolchain.so` for MoE (`TNPU0001`) or Dense-27B (`TNPU0002`): download a matching weight-free `.tnpu.gz` from the GitHub release below. Gemma 4 E2B (`TNPU0003`) embeds its small 1D norm vectors inside the bundle, so build it locally with `libaiputoolchain.so` (or copy the generated bundle from a compatible CIX build environment); split Gemma 4 execution also requires `build/libtripi_cix.so`.
+> **About `tripi-build-tnpu` and `libaiputoolchain.so`:** `tripi-build-tnpu` generates Zhouyi V3 OpenCL C kernels, VLIW GEMM assembly, ELF32 relocations, and fused TCB chains in C, and calls `btaipucc` / `btaipuas` inside the vendor aarch64 `libaiputoolchain.so` (shipped in `cix-npu-onnxruntime` at `/usr/share/cix/lib/onnxruntime/` on the CIX vendor Debian/Ubuntu image; `libAIPUOGB.so.1` is **not** required on aarch64; override directory via `ZHOUYI_TOOLCHAIN_DIR`). If you are on a mainline image without `cix-npu-onnxruntime`, you do **not** need `libaiputoolchain.so` for MoE (`TNPU0001`) or Dense-27B (`TNPU0002`): download a matching weight-free `.tnpu.gz` from the GitHub release below. Gemma 4 E2B (`TNPU0003`) embeds its small 1D norm vectors inside the bundle, so build it locally with `libaiputoolchain.so` (or copy the generated bundle from a compatible CIX build environment); split Gemma 4 execution also requires `build/libtripi_cix.so`.
 
 ```bash
 # 1. MoE q4m expert pack + TNPU0001 graph bundle (default --split-e is 128 for Qwen3.5/Qwen4/MiniCPM5;
@@ -282,7 +284,7 @@ Pre-index a code repository or document tree into a `MongrelDB v0.70.1` store (w
 
 ## 5. Serving Over HTTP/1.1 + SSE with `build/tripi-server`
 
-Start the standalone Pure-C OpenAI-compatible HTTP/1.1 + SSE server with optional Bearer auth, Direct-C NPU offload, Hybrid PLD+MTP speculation, and Cortex-A520 `MongrelDB v0.70.1` recall:
+Start the standalone OpenAI-compatible HTTP/1.1 + SSE server with optional Bearer auth, Direct-C NPU offload, Hybrid PLD+MTP speculation, and Cortex-A520 `MongrelDB v0.70.1` recall:
 
 ```bash
 ./build/tripi-server \
@@ -379,7 +381,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 pi --provider llamacpp --model qwen3.5-9b --thinking off
 ```
 
-Measured on Orange Pi 6 Plus (`SmolSwarm-9B-Q4_K_M`, Zhouyi V3 NPU + Mali-G720 GPU head + Q8_0 KV, `perf_mode on`):
+Measured on 32 GB CIX P1 (`SmolSwarm-9B-Q4_K_M`, Zhouyi V3 NPU + Mali-G720 GPU head + Q8_0 KV, `perf_mode on`):
 - Continuous batching aggregate decode: `8.68 tok/s` (`B=1`), `13.22 tok/s` (`B=2`), `22.16 tok/s` (`B=4`, `2.55x` scaling).
 - 4-agent x 3-turn tool-calling session (`12/12` tool-call turns): Turn 2/3 mean TTFT drops from `30.3 s / 26.7 s` (`--ctx-checkpoints 0`) to `3.58 s / 3.47 s` (`--ctx-checkpoints 8`, `7.7x-8.5x` faster TTFT), cutting end-to-end 4-agent wall time from `209.9 s` to `91.4 s` (`2.30x` faster).
 

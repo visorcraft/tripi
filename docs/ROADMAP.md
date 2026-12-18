@@ -1,12 +1,12 @@
 # TriPi Release History & Engineering Record (`v1.0.0` - `v1.5.0`)
 
-TriPi `v1.5.0` is the current minor release of the C11 and Vulkan SPIR-V 5-complex LLM inference engine for the Orange Pi 6 Plus (CIX P1 / CD8180 Sky1 SoC), covering 24 models / 71 verified benchmark targets (`bench/scoreboard.json`) with the tokenizer-free `summerAIO/pixelLM-10M` byte-level backend (`7.4 KB/s` single-stream `Q8_0` SDOT / `18.1 KB/s` `B=8` `I8MM` in `38 MiB` RSS) and full Qwen JSON tool calls + OpenAI chat-completions compatibility (`Qwen4` / `ChatML` renderers, `tool_choice`, `reasoning_effort`, `response_format` / `function.strict`, `cached_tokens`, and OpenAI error codes). All core subsystems, hardware packers, upstream ecosystem integrations (`MongrelDB v0.70.1`, `sky1-zhouyi-v3-driver`), multimodal vision/video pipelines, and out-of-core NVMe MoE streaming are unit-tested and hardware-verified on the board.
+TriPi `v1.5.0` is the current minor release of the C11 and Vulkan SPIR-V 5-complex LLM inference engine for CIX P1 (CD8180 Sky1) systems, covering 24 models / 71 verified benchmark targets (`bench/scoreboard.json`) with the tokenizer-free `summerAIO/pixelLM-10M` byte-level backend (`7.4 KB/s` single-stream `Q8_0` SDOT / `18.1 KB/s` `B=8` `I8MM` in `38 MiB` RSS) and full Qwen JSON tool calls + OpenAI chat-completions compatibility (`Qwen4` / `ChatML` renderers, `tool_choice`, `reasoning_effort`, `response_format` / `function.strict`, `cached_tokens`, and OpenAI error codes). All core subsystems, hardware packers, upstream ecosystem integrations (`MongrelDB v0.70.1`, `sky1-zhouyi-v3-driver`), multimodal vision/video pipelines, and out-of-core NVMe MoE streaming are unit-tested and hardware-verified on the board.
 
 ---
 
 ## Shipped in `v1.0.0` (`BOARD-VERIFIED`)
 
-### 1. 100% Pure-C11 Zero-Python 5-Complex Runtime
+### 1. Native C11 5-Complex Runtime
 - **Zero Python Anywhere in Repository (`0` `.py` files):** All runtime orchestration, GGUF parsing, tokenization, offline packers, continuous batching, OpenAI HTTP/SSE serving, verification tests, and benchmarks are written in native C11 (`csrc/`) + Vulkan GLSL SPIR-V (`shaders/`) + POSIX Bash (`scripts/`).
 - **Zero-Copy GGUF Reader, Tokenizer & Persistent Pack Cache (`tripi_gguf.c`, `tripi_tokenizer.c`, `tripi_pack_cache.c`, `tripi_planner.c`):** Single and split-shard GGUF v2/v3 mmap reader (`10x-19.6x` faster open), native BPE / SPM-BPE / SentencePiece Viterbi tokenizer (`66-200 us` per 512 tokens, 100% token-ID parity), architecture-aware chat templates (`qwen35`, `qwen4`, `gemma4`, `llama3`, `ernie4_5`, `harmony`, ChatML), content-hashed `~/.cache/tripi/packs/*.tpack` cache (`0.05-0.30 s` warm loads), and CIX P1 core-topology + CMA/RAM planner.
 
@@ -82,5 +82,5 @@ TriPi `v1.5.0` is the current minor release of the C11 and Vulkan SPIR-V 5-compl
 ---
 
 ## Future Hardware-Dependent Opportunities (`v1.6+`)
-1. **Full Multi-GB DeepSeek/Kimi MLA Checkpoints & Trained EAGLE-3 Drafters:** Kernel and manifest infrastructure is shipped and verified; end-to-end throughput tuning activates as compatible checkpoints are staged on Orange Pi 6 Plus.
+1. **Full Multi-GB DeepSeek/Kimi MLA Checkpoints & Trained EAGLE-3 Drafters:** Kernel and manifest infrastructure is shipped and verified; end-to-end throughput tuning activates as compatible checkpoints are staged on CIX P1 hardware.
 2. **PanVK Driver Evolution:** Re-evaluate Mali-G720 Split-K GPU attention crossover on future Mesa `panvk` releases and larger `M >= 4` batched decode regimes.

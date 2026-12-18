@@ -1,0 +1,71 @@
+# Qwen3.5-35B-A3B
+
+[Model Index](README.md) | [TriPi Documentation](../../README.md)
+
+## At-a-Glance Card
+
+| Property | Value |
+| :--- | :--- |
+| **Quant / Format** | GGUF `UD-IQ2_XXS` (`10.66 GB` on disk; other `qwen35moe` quants such as `Q4_K_M` also supported) |
+| **Architecture / Params** | `qwen35moe` (35B total / 3B active hybrid GDN + Full-Attn MoE: 40 layers, `H=2048`, `FF=512`, `NE=256`, `TOPK=8`) |
+| **RAM + NPU WBUF Footprint** | CPU plain: `9,749.0 MiB` (`9.52 GiB`) RSS; NPU plain: `9,432.8 MiB` (`9.21 GiB`) RSS + `11,200.0 MiB` (`10.94 GiB`) WBUF (`21.25 MiB` `Q8_0` KV) |
+| **NPU / Stream Prep** | Optional prebuilt `tripi_moe_qwen35-qwen4-35b_nl40_H2048_FF512_NE256_K8_split128.tnpu.gz` (or `split112`/`144`/`160`) from [`v1.5.0` release](https://github.com/visorcraft/tripi/releases/tag/v1.5.0) + `tripi-pack-npu --mode moe-q4m --split-e 128` |
+| **Drafter / Vision / Tools / Streaming** | Optional `--pld` or DSpark (`jinzex/DSpark`), Qwen3.5 XML tool calling, vision (`--mmproj`, `420.7 ms` ViT @ `256x256`), continuous batching (`B=4` reaches `31.16 agg tok/s`) |
+| **Best Verified `pp512` / Warm TTFT / `tg`** | **`107.71 tok/s`** (CPU+DSpark, `107.17` NPU) / **`4.75 s`** (`4,753.74 ms`) / **`17.34 tok/s`** (CPU plain, `17.05` NPU, `Q8_0` KV) |
+
+## Optimal Setup & Commands
+
+### Preparation
+
+Download `Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf`. CPU-only is recommended for lowest RAM and fastest startup (`254 ms` warm `.tpack` load).
+
+Optional `TNPU0001` NPU pack (for diverse long-prompt prefill offload):
+
+```bash
+./build/tripi-pack-npu -m /path/to/Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf \
+  -o /path/to/qwen35-35b-a3b-npu --mode moe-q4m --split-e 128 --threads 8
+gunzip -c tripi_moe_qwen35-qwen4-35b_nl40_H2048_FF512_NE256_K8_split128.tnpu.gz \
+  > /path/to/qwen35-35b-a3b-npu/tripi_moe.tnpu
+```
+
+### Recommended `tripi-cli`
+
+```bash
+# Recommended: 8x A720 CPU + Q8_0 KV + PLD (104-108 pp512, 17.34+ tg128, 9.5 GiB RSS)
+./build/tripi-cli -m /path/to/Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf \
+  --kv-type q8_0 --pld -t 8 --tmax 8192 --chat \
+  -p "Explain cache locality on ARMv9 CPUs." -n 128
+
+# Optional bounded Q8_0 KV ring + Direct-C NPU
+./build/tripi-cli -m /path/to/Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf \
+  --npu-cache /path/to/qwen35-35b-a3b-npu \
+  --kv-type q8_0 --kv-window 2048 --kv-sinks 64 --pld --tmax 16384 --chat \
+  -p "Explain cache locality on ARMv9 CPUs." -n 128
+```
+
+### Recommended `tripi-server`
+
+```bash
+./build/tripi-server -m /path/to/Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf \
+  --kv-type q8_0 --pld --max-batch 4 --tmax 16384 \
+  --host 127.0.0.1 --port 8000
+```
+
+## Mode & Speed Trade-Offs
+
+Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `8x A720`, `tmax=2048`, `Q8_0` KV `21.25 MiB`, `tg128`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
+
+| Target | Mode | `pp512` (tok/s) | Warm TTFT | `tg128` Med (tok/s) | `tau` | NPU Jobs | Load | RSS + WBUF (MiB) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `qwen3.5-35b-a3b-cpu-plain` | `8x A720` CPU | `104.29` | `4.92 s` | **`17.34`** | `1.00` | `0` | `254 ms` | `9,749.0 + 0` |
+| `qwen3.5-35b-a3b-cpu-spec` | CPU + DSpark | **`107.71`** | **`4.75 s`** | `15.55*` | `1.95` | `0` | `4,863 ms` | `10,535.9 + 0` |
+| `qwen3.5-35b-a3b-accel-plain` | Direct-C NPU | `105.47` | `4.85 s` | `17.05` | `1.00` | `40` | `9,878 ms` | `9,432.8 + 11,200.0` |
+| `qwen3.5-35b-a3b-accel-spec` | NPU + DSpark | `107.17` | `4.78 s` | `14.97*` | `1.87` | `40` | `9,018 ms` | `10,991.3 + 11,200.0` |
+
+## Model-Specific Notes & Gotchas
+
+- **CPU vs NPU trade-off:** Pure `8x A720` CPU matches or slightly beats NPU+CPU on `UD-IQ2_XXS` (`17.34` vs `17.05 tok/s` `tg128`, `104.29` vs `105.47 tok/s` `pp512`) while saving `10.94 GiB` of NPU WBUF RAM and `~9.6 s` of NPU open time.
+- **Drafter choice:** DSpark (`k=2`) shines on math/structured prompts (up to `22.21 tok/s` math), but on `diverse_512` prose (`tau=1.95`) plain CPU (`17.34 tok/s`) or `--pld` (`21.94* tok/s` on structured text) is faster and uses zero extra drafter RAM.
+- **Always use `--kv-type q8_0`:** Cuts 32K KV RAM to `26.56 MiB` bounded (`KL 0.000112`) and keeps `tmax=2048` KV at `21.25 MiB`.
+- **Tool calling & vision:** Supports Qwen3.5 XML tool calling in `tripi-server` and multimodal vision (`--mmproj`, `420.7 ms` ViT @ `256x256`).
+- **Continuous batching:** `B=4` NEON decode reaches `31.16 agg tok/s` (`2.21x` scaling).

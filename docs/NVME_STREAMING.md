@@ -2,7 +2,7 @@
 
 [TriPi documentation](../README.md)
 
-On a 32 GB Orange Pi 6 Plus, TriPi ran models roughly 2x to 3x larger than memory by keeping frequently used experts in RAM and reading the rest from SSD. The largest file was 85.7 GB. The [experiment log](../bench/nvme_streaming_experiment_log.md) records the controlled comparisons and the reported ratios against 30.6 GiB usable RAM.
+On a 32 GB CIX P1 system, TriPi ran models roughly 2x to 3x larger than memory by keeping frequently used experts in RAM and reading the rest from SSD. The largest file was 85.7 GB. The [experiment log](../bench/nvme_streaming_experiment_log.md) records the controlled comparisons and the reported ratios against 30.6 GiB usable RAM.
 
 ## Pack and run
 
@@ -36,7 +36,7 @@ ARMv9.2 `__crc32cd` checks data integrity. Under a 6 GiB cap, [forced Qwen4-35B-
 
 Rates are tokens per second for 512-token prefill and generation. The stock baseline uses memory mapping.
 
-| Target Model (>RAM on 32 GB Orange Pi 6 Plus) | Size / RAM Ratio | Stock `llama.cpp` mmap (`pp512` / `tg`) | **`TriPi NVMe Stream`** (`pp512` / `tg`) | Speedup (`pp512` / `tg`) | Top-1 vs `llama.cpp` | Hit Rate / I/O Stall / Peak RSS |
+| Target Model (>RAM on 32 GB CIX P1) | Size / RAM Ratio | Stock `llama.cpp` mmap (`pp512` / `tg`) | **`TriPi NVMe Stream`** (`pp512` / `tg`) | Speedup (`pp512` / `tg`) | Top-1 vs `llama.cpp` | Hit Rate / I/O Stall / Peak RSS |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
 | **`gpt-oss-120b`** (`MXFP4`, 117B / 5.1B active, 36L 128E top-4) | `63.4 GB` (`2.07x`) | `13.48 / 2.11` *(stock `--repack 1` OOMs. `pp4096 = 10.14`)* | **`28.05 / 4.78-4.96`** (`pp4096 = 23.75`) | **`2.08x / 2.26x`** | `45/48` (`93.8%`, `KL=0.124`) | `77.7%` hit (`pf2_markov`), `70.6%` stall, `0.647 GB/tok`, `22.9 GiB` HWM (`62-65%` of sustained SSD ceiling) |
 | **`Qwen3.8-Flash-Next`** (`GSQ-RCO Q2_0`, 125B + 51.2B 3-gram PLE, 48L 512E top-10) | `66.4 GB` (`2.17x`) | `6.48 / 4.40` *(`pp4096` >600s timeout)* | **`20.16 / 7.50`** (`pp4096 = 18.62`) | **`3.11x / 1.71x`** | **`48/48` (`100.0%`, `KL=0.009`)** | `99.2%` expert hit (`pf2_stat_ple`), `100%` PLE hit, `0.6%` stall, `0.013 GB/tok`, `24.37 GiB` HWM |

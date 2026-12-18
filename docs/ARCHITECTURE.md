@@ -1,6 +1,6 @@
 # TriPi CIX P1 Engine Architecture & CIX P1 Silicon Characterization
 
-## 1. Hardware Topology (Orange Pi 6 Plus / CIX P1 / CD8180 Sky1)
+## 1. Hardware Topology (CIX P1 / CD8180 Sky1)
 
 - **LPDDR5-6400 Fabric:** 4× 32-bit channels (128-bit bus, `ddrc0..3_dficlk = 800 MHz`), `102.4 GB/s` theoretical peak, **`~70.2 GB/s`** empirical simultaneous multi-master ceiling (`47.7 GB/s` decode roofline on 2-way NPU + 7× A720).
 - **Arm China Zhouyi V3 NPU (`14260000.aipu`):** 1 cluster × 3 cores × 4 TECs (12 hardware tasks), `1.2 GHz` sysclk, `750 MHz` memclk, `4 MiB` shared GM SRAM, `32 KiB` LSRAM/TEC, behind `arm-smmu-v3` (4× 4 GiB ASID windows). Effective streaming ceiling: `~19.0 GB/s` (`Q8_0`): **0% DDR slowdown** under simultaneous CPU/GPU saturation.
@@ -217,7 +217,7 @@ TriPi consolidates the entire 5-complex stack into standalone C11 + Vulkan SPIR-
 
 ## 6. Concurrent Model & Mixed-Workload Serving Rules (Board-Verified)
 
-Board experiments on the 32 GiB Orange Pi 6 Plus establish clear operating boundaries for multi-request and multi-model serving:
+Board experiments on a 32 GiB CIX P1 system establish clear operating boundaries for multi-request and multi-model serving:
 
 - **Default Single-Process Mixed Serving (`F16` + `F17`):** Keep one `tripi-server` process for mixed short-decode + long-prefill traffic. Interleaved mixed prefill chunking (`TRIPI_SCHED_MIXED_PF_CHUNK`, default `128`) bounds p99 decode pauses from `~3.9 s` (`c511`) down to `~1.06 s` while preserving aggregate throughput and full 8-core 4K TTFT (`31.35 s` vs `46.52 s` when splitting 4T decode + 4T prefill across two processes, `+48.4%` worse TTFT and `+38.4%` worse total wall time). Tuning `TRIPI_SCHED_MIXED_PF_CHUNK` down to `64` or `32` further lowers p99 tail pauses (`599 ms` / `373 ms`) at the cost of higher median inter-token latency (`461 ms` / `289 ms`).
 - **Disjoint Core Pinning for Multi-Instance Serving:** Because `tripi_v2_init_pool` pins workers to Cortex-A720 cores (`cpu0, 5..11`), running two unpinned CPU server instances collides on the same cores. Pinning two CPU-only instances to disjoint 4-core A720 sets with `taskset -c 0,9-11 ... --threads 4` and `taskset -c 5-8 ... --threads 4` cuts two-request wall time by `21.6%` on `LFM2-8B-A1B` (`15.41 s -> 12.08 s`, `39.09 agg tok/s`) and `31.1%` on `ERNIE-4.5-0.3B` (`10.72 s -> 7.39 s`, `120.85 agg tok/s`), while sharing read-only mmap weight pages via `MAP_SHARED` (`PSS 10.23 GiB` total for two `LFM2-8B-A1B` instances vs `9.84 GiB` isolated).

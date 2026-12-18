@@ -1,6 +1,6 @@
-# Orange Pi 6 Plus (CIX P1 / Sky1) OS, Driver & Hardware Setup Guide
+# CIX P1 (Sky1) OS, Driver & Hardware Setup Guide
 
-This guide documents **every OS, kernel, driver, permission, governor, IOVA, and safety fix** discovered while building `TriPi` (`v1.5.0`) on the Orange Pi 6 Plus (CIX P1 / CD8180 Sky1 SoC). Following these steps ensures your board reproduces our exact **`811.4 tok/s` (`256t`) / `743.4 tok/s` (`pp512`) Gemma 4 E2B prefill**, **`79-100 tok/s` speculative decode**, **`19.12 MiB` Bounded-KV `32K->1M+` (`452 tok/s` PF / `45.8 tok/s` spec)**, **`28.52 tok/s` continuous-batched Qwen4-35B-A3B (`47.49 s` Weschera two-agent)**, **`Q8_0` 48-layer KV cache (`-46.9%` RAM, `1.30x-1.62x` faster)**, and **27B Dense Three-Phase Hetero + LoopRes 96L + 4-Accel VPU/GPU Vision** safely and reliably.
+This guide documents **every OS, kernel, driver, permission, governor, IOVA, and safety fix** discovered while building `TriPi` (`v1.5.0`) on CIX P1 (CD8180 Sky1) Linux hardware. Following these steps ensures your board reproduces our exact **`811.4 tok/s` (`256t`) / `743.4 tok/s` (`pp512`) Gemma 4 E2B prefill**, **`79-100 tok/s` speculative decode**, **`19.12 MiB` Bounded-KV `32K->1M+` (`452 tok/s` PF / `45.8 tok/s` spec)**, **`28.52 tok/s` continuous-batched Qwen4-35B-A3B (`47.49 s` Weschera two-agent)**, **`Q8_0` 48-layer KV cache (`-46.9%` RAM, `1.30x-1.62x` faster)**, and **27B Dense Three-Phase Hetero + LoopRes 96L + 4-Accel VPU/GPU Vision** safely and reliably.
 
 ---
 
@@ -8,7 +8,7 @@ This guide documents **every OS, kernel, driver, permission, governor, IOVA, and
 
 | Component | Tested Reference Configuration |
 | :--- | :--- |
-| **Board / SoC** | Orange Pi 6 Plus (CIX P1 / CD8180 Sky1), 32-64 GB LPDDR5-6400 |
+| **Board / SoC** | CIX P1 / CD8180 Sky1 (32-64 GB LPDDR5-6400) |
 | **CPU Topology** | 12-core Armv9.2-A (`fp16`, `i8mm`, `dotprod`, `sve2`): `cpu0` (A720 @ 2.6 GHz, NPU IRQ/host), `cpu1` (A520 @ 1.8 GHz, dedicated Vulkan submit+poll helper), `cpu2..4` (3× A520 @ 1.8 GHz), `cpu5..8` (4× A720 @ 2.2–2.3 GHz), `cpu9..11` (3× A720 @ 2.5–2.6 GHz) |
 | **NPU** | Arm China Zhouyi V3 / X2 (`14260000.aipu`), 3 cores × 4 TECs = 12 TECs, `1.2 GHz` sysclk, `750 MHz` memclk, `4 MiB` shared GM SRAM (`gm0_size = 4194304`), `arm-smmu-v3` (4× 4 GiB ASID windows) |
 | **GPU** | Arm Mali-G720 Immortalis MC10 (`15000000.gpu`), 10 cores @ up to `1000 MHz` |
@@ -166,7 +166,7 @@ cd /path/to/tripi
 make clean && make -j8
 ```
 
-TriPi is 100% Pure-C11 + Vulkan SPIR-V with **zero Python runtime or build dependencies**. All inference (`build/tripi-cli`), OpenAI HTTP/1.1 + SSE serving (`build/tripi-server`), Direct-C `/dev/aipu` Zhouyi V3 NPU replay (`build/libtripi_npu.so`), NVMe `.tstream` repacking (`build/tripi-pack-stream`), Zhouyi V3 `q4m` weight packing (`build/tripi-pack-npu`), testing (`build/tripi-test`), and benchmarking (`build/tripi-bench`) compile natively with `gcc` and `glslc`.
+TriPi is built in C11 + Vulkan SPIR-V with **zero Python runtime or build dependencies**. All inference (`build/tripi-cli`), OpenAI HTTP/1.1 + SSE serving (`build/tripi-server`), Direct-C `/dev/aipu` Zhouyi V3 NPU replay (`build/libtripi_npu.so`), NVMe `.tstream` repacking (`build/tripi-pack-stream`), Zhouyi V3 `q4m` weight packing (`build/tripi-pack-npu`), testing (`build/tripi-test`), and benchmarking (`build/tripi-bench`) compile natively with `gcc` and `glslc`.
 
 ### Reproducing Exact Milestone Numbers
 
@@ -176,10 +176,10 @@ TriPi is 100% Pure-C11 + Vulkan SPIR-V with **zero Python runtime or build depen
 # 1. Verify zero-copy /dev/aipu <-> PanVK dma-buf interop (expect mismatches_raw=0 & rc=0):
 ./build/dmabuf_ct_probe
 
-# 2. Run the full Pure-C test suite (JSON, PLD, v4, CRC32C, tokenizer, MongrelDB recall, determinism, HTTP/SSE server, NPU packer):
+# 2. Run the full native test suite (JSON, PLD, v4, CRC32C, tokenizer, MongrelDB recall, determinism, HTTP/SSE server, NPU packer):
 make test
 
-# 3. Run the Pure-C fleet benchmark suite across all models & accelerators:
+# 3. Run the native fleet benchmark suite across all models & accelerators:
 ./build/tripi-bench --runs 3 --include-streaming -o bench/scoreboard.json
 
 # 4. Restore power-saving clocks when done:
@@ -196,5 +196,5 @@ make test
 | `aipu` IRQs `> 10,000` per 64t prefill | `TRIPI_TCB_INTER_IRQ_MASK` disabled | Keep default `TRIPI_TCB_INTER_IRQ_MASK=0x11c` |
 | `ENOMEM` (`alloc_iova failed ASID 0`) at `32K` | Extra `M=24` geometry warmed at `tmax >= 20000` | Warm `[1, 4, 8, 12, 48]` (automatic in `tripi-cli`/`tripi-server`) or add `--kv-int8` |
 | Prefill `15–25%` below benchmark | `cpufreq/boost=0`, `schedutil`, or `72 MHz` GPU | Run `./scripts/perf_mode.sh on` and verify thermals |
-| `SIGILL` loading `libtripi_cix.so` | Compiled on non-ARMv9.2 host | Compile natively on Orange Pi 6 Plus (`make clean && make -j8`) |
+| `SIGILL` loading `libtripi_cix.so` | Compiled on non-ARMv9.2 host | Compile natively on CIX P1 (`make clean && make -j8`) |
 | Board hangs mid-run | Wrote NPU devfreq sysfs or `kill -9` on PanVK | Reboot and strictly follow Section 2 Safety Rules |

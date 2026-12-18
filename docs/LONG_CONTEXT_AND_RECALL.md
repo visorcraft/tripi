@@ -151,7 +151,7 @@ curl -s http://127.0.0.1:8000/v1/recall/query \
   -d '{"query":"Direct-C NPU replay","top_k":3}'
 ```
 
-Measured on Orange Pi 6 Plus ([`bench/scoreboard.json`](../bench/scoreboard.json), [`bench/phase2_3_fleet_recall_results.json`](../bench/phase2_3_fleet_recall_results.json), [`bench/semantic_recall_results.json`](../bench/semantic_recall_results.json)):
+Measured on 32 GB CIX P1 ([`bench/scoreboard.json`](../bench/scoreboard.json), [`bench/phase2_3_fleet_recall_results.json`](../bench/phase2_3_fleet_recall_results.json), [`bench/semantic_recall_results.json`](../bench/semantic_recall_results.json)):
 - **Pure-C `v1.0.0` A520 recall microbench (`tripi-bench`):** `80` chunks (`79.8 KB`) ingested in **`20.44 ms`**, FM-Index query **`0.068 ms`** (`20/20`), Sparse BM25 query **`0.111 ms`** (`20/20`).
 - **Codebase indexing (`MongrelDB v0.70.1`):** `123` files (`2,242` chunks, `4.3 MB`) indexed in **`1.679 s`** (`4.4x` faster than pre-compaction baseline), **`4.703 MB`** on disk (`-59.7%`), cold reopen + first query **`227.25 ms`** (`9.0x` faster), read-only close **`3.03 ms`**, and **`8/8`** exact symbol accuracy.
 - **Local GGUF semantic hybrid recall:** Embedding chunks and queries locally with `ERNIE-4.5-0.3B-PT-Q8_0.gguf` (`0.328 s` load, `256`-dim) lifted paraphrase + exact-symbol recall from `3/4` sparse-only to **`4/4` hybrid** while keeping exact symbol queries protected (`2/2` top-1).
