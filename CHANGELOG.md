@@ -2,6 +2,17 @@
 
 All notable changes to TriPi are documented in this file.
 
+## Unreleased
+
+### Added
+- **`summerAIO/pixelLM-10M` Tokenizer-Free Byte-Level Backend & Full Integration (`csrc/tripi_pixel.{h,c}`, `csrc/tripi_pixel_{q8,batch}.inc`, `csrc/tripi_tokenizer.c`, `csrc/tripi_engine_c.c`, `csrc/tripi_generate.c`, `csrc/tripi_scheduler.c`, `csrc/tripi_cli.c`, `csrc/tripi_server.c`, `csrc/tripi_bench.c`, `tests/test_pixel.c`, `tests/test_pixel_wire.c`):**
+  - Added `TRIPI_FAMILY_PIXELLM` with direct `model.safetensors` + `config.json` loading (directory or file path detected before GGUF open), `24` virtual global KV layers + `6` local KV layers, load-time global AdaLN precomputation (`252 KiB` FP32), per-patch batched local AdaLN, exact 8-state RFC-3629 UTF-8 FSM (`EOS=256`), empty-prompt learned BOS, and embedded `0x00` support.
+  - Added persistent 8-core Cortex-A720 worker pool with `Q8_0` SDOT (`M=1`, global `W3` `K=1232 -> 1248` padding, `257 -> 264` masked channel heads), `I8MM SMMLA` stage-grouped continuous batching (`B=1..64`), and adaptive byte-level PLD with exact KV rollback.
+  - Added identity byte tokenizer adapter (`TRIPI_TOK_MODE_BYTES`, `0..255` + `EOS=256`, length-aware decode, raw UTF-8 pass-through with no invented chat template, RFC-3629 UTF-8 SSE buffering with trailing incomplete byte drop), `768`-byte context limit validation in `tripi-cli` / `tripi-server`, and `--pixel-quant <auto|bf16|q8>` / `--pixel-strict` options.
+  - Added 4 `tripi-bench` targets (`pixellm-10m-{bf16,q8,q8-pld,q8-batch8}`) merged into `bench/scoreboard.json` (`24` models, `71` targets): `4,915.8 B/s` (`1,228.9 tok-eq/s`) BF16, **`7,407.6 B/s`** (`1,851.9 tok-eq/s`) `Q8_0` SDOT, and **`17,883.9 agg B/s`** (`4,471.0 tok-eq/s`) `B=8` `I8MM SMMLA` in `38-40 MiB` RSS.
+
+---
+
 ## v1.4.0
 
 ### Added

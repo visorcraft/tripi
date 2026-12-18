@@ -30,6 +30,7 @@ Measured on the 32 GB Orange Pi 6 Plus (CIX P1 / CD8180, `./scripts/perf_mode.sh
 
 | Model | Best `pp512` (CPU -> Full Accel) | Warm TTFT | Best `tg` (Plain / Spec) | Accelerators & Memory (`RSS` + `WBUF`) |
 | :--- | ---: | ---: | ---: | :--- |
+| **pixelLM-10M** `BF16` / `Q8_0` (SafeTensors, byte-level) | `4,726 B/s` (`pp6`, `14.9 KB/s` `pp512`) | `1.27 ms` | **`7,407.6 B/s`** (`1,851.9 tok-eq/s`, **`17,883.9 agg B/s`** `B=8`) | `8x A720` L3-resident (`38 MiB` RSS) |
 | ERNIE-4.5-0.3B-PT `Q8_0` | `921.88` (CPU 6T) | `0.56 s` | **`90.63`** (`tg128`) | `6x A720` (`0.84 GiB`) |
 | Gemma 4 E2B-it (`fast` / `balanced` / `lossless`) | **`656.45`** / `613.89` / `464.62` | `0.78 s` | `27.52` / **`42.47*`** (`38.07*` bal / `28.29*` loss) | 4-Complex NPU (`408` jobs) + `7x A720` (`1.01 + 1.23 GiB`) |
 | **NVIDIA Nemotron-3.5-Bolt-E4B-4GB** `Q4_K_M` | **`243.24`** (`198.12` spec) | `2.10 s` | `16.29` / **`20.77*`** GeoMean (DFlash `k=3`) | 4-Complex `TNPU0004` (`375` jobs) + Mali GPU Head + `7x A720` (`3.84 + 2.38 GiB`) |
@@ -74,7 +75,7 @@ At 128K context (`131,072` tokens, `19.12 MiB` resident FP16 KV), Cortex-A520 `M
 | Repack an MoE GGUF into `.tstream` for NVMe streaming | `./build/tripi-pack-stream /path/to/model.gguf -o /path/to/model_4k.tstream` |
 | Pack MoE, Dense, FLUNG, or Gemma 4 GGUF weights for Zhouyi V3 NPU | `./build/tripi-pack-npu --mode dense-tern -m /path/to/model.gguf -o /path/to/npu_dir` |
 | Compile a `.tnpu` binary replay graph (`TNPU0001/2/3/4`) | `./build/tripi-build-tnpu --mode dense27b --cache /path/to/npu_dir` |
-| Run the automated verification suite (`47/47` strict board) | `make strict-test` |
+| Run the automated verification suite (`51/51` strict board) | `make strict-test` |
 | Run the ARM64 fleet benchmark suite | `make bench` |
 
 ## Quick start

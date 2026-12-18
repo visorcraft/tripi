@@ -49,9 +49,9 @@ Or drive `make` directly:
 ```bash
 make clean && make -j8     # Compile all libraries, SPIR-V shaders, and native binaries (0 warnings)
 make test                  # Run the full test suite (build/tripi-test)
-make strict-test           # Run all 35 board-verified tests with zero skips allowed
-make sanitize              # Build and run all 18 ASan + UBSan checks
-make bench                 # Run the 22-model ARM64 benchmark suite (build/tripi-bench)
+make strict-test           # Run all 51 board-verified tests with zero skips allowed
+make sanitize              # Build and run all 30 ASan + UBSan checks
+make bench                 # Run the 24-model ARM64 benchmark suite (build/tripi-bench)
 ```
 
 Useful installer flags:
@@ -89,6 +89,11 @@ All GGUF metadata loading, single/multi-shard mmap, BPE/SPM tokenization, chat t
 #    (models with a built-in GGUF MTP head such as Bonsai 2.5 or Qwen4 auto-enable lossless MTP on greedy runs; pass --no-spec to disable)
 ./build/tripi-cli -m /path/to/model.gguf --chat \
   -p "What is the capital of Portugal?" -n 128
+
+# 2b. Run pixelLM-10M directly from its SafeTensors directory or model.safetensors (tokenizer-free UTF-8 bytes)
+./build/tripi-cli -m /path/to/pixellm-10m --pixel-quant q8 -p "Hello world" -n 120 --temp 0
+./build/tripi-cli -m /path/to/pixellm-10m/model.safetensors --pixel-quant bf16 -p "" -n 120 --temp 0
+./build/tripi-server -m /path/to/pixellm-10m --host 127.0.0.1 --port 8000 --max-batch 8 --pixel-quant q8
 
 # 3. Run Qwen4-35B-A3B (2-shard split) with Direct-C /dev/aipu NPU + Q8_0 KV + Hybrid PLD+MTP
 ./build/tripi-cli \

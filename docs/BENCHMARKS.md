@@ -6,6 +6,24 @@ Compare the [Six-Model Expansion Scoreboard](#six-model-expansion-scoreboard-quo
 
 For models larger than RAM, see [NVMe streaming](NVME_STREAMING.md). For long prompts, see [RULER 128K](LONG_CONTEXT_AND_RECALL.md).
 
+## pixelLM-10M (10.30M Tokenizer-Free Byte-Level Looped Video-DiT x PixelOmni, SafeTensors)
+
+Measured on the 32 GB Orange Pi 6 Plus (`./scripts/perf_mode.sh on`, `2600 MHz` big cores, isolated subprocess per target, `runs=3`, `4/4` PASS, `0` skipped, `0` failed) via `./build/tripi-bench --runs 3 --filter pixellm-10m` in [`bench/scoreboard.json`](../bench/scoreboard.json) (direct `model.safetensors` + `config.json` loading with no GGUF conversion, `768`-byte max context, `5.26 MiB` KV per stream, primary metric **generated `bytes/s`**, secondary metric token-equivalent/s at `~4 B/tok`):
+
+| Target | Mode | `pp` (`B/s`) | Warm TTFT | `tg120` Median (`bytes/s`) | Best (`bytes/s`) | Token-Eq/s (`~4 B/tok`) | RSS (MiB) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pixellm-10m-bf16` | `8x A720` BF16 (`B=1`) | `3,239.4` | `1.86 ms` | `4,915.8` | `4,919.5` | `1,228.9` | `28.5` |
+| `pixellm-10m-q8` | `8x A720` `Q8_0` SDOT (`B=1`) | `4,725.6` | `1.27 ms` | **`7,407.6`** | **`7,477.5`** | **`1,851.9`** | `38.0` |
+| `pixellm-10m-q8-pld` | `8x A720` `Q8_0` + PLD (`B=1`) | `4,992.5` | `1.21 ms` | `5,787.4` | `5,791.0` | `1,446.8` | `40.2` |
+| `pixellm-10m-q8-batch8` | `8x A720` `Q8_0` I8MM (`B=8`) | `4,747.0` | `1.26 ms` | **`17,883.9 agg`** | **`17,912.3 agg`** | **`4,471.0`** | `38.6` |
+
+Additional pixelLM-10M board characterization (`perf_mode.sh on`, `8x A720`, `Q8_0` unless noted):
+- **PyTorch BF16 parity & `Q8_0` quality:** Strict BF16 matches PyTorch `global_h`/`pctx` to `0.0000` max diff, `0.12500` worst first-step logit diff across 17 reference traces (EN/JA/ZH/FR/emoji/code, all `len % 6` alignments, empty prompt, embedded `0x00`), held-out byte NLL `2.839582` vs PyTorch `2.838433`. `Q8_0` (with global `W3` `K=1232 -> 1248` zero-padding and `257 -> 264` masked channel heads) holds NLL `2.837501` (`0.0021` delta vs BF16).
+- **Worker scaling (`B=1`, `plen=48`, `gen=120`):** BF16 scales from `1,271 B/s` (`1t`) to `2,195` (`2t`), `3,334` (`4t`), `4,281` (`6t`), `4,771` (`7t`), and `4,973 B/s` (`8t`). `Q8_0` SDOT scales from `1,674 B/s` (`1t`) to `3,126` (`2t`), `5,401` (`4t`), `6,452` (`6t`), `6,999` (`7t`), and `7,489 B/s` (`8t`).
+- **Continuous batching scaling (wall time incl. prefill, `plen=48`, `gen=120/stream`):** `5,918` (`B=1`), `7,477` (`B=2`), `10,845` (`B=4`), `12,870` (`B=8`), `14,589` (`B=16`), `15,166` (`B=32`), and `15,108 agg B/s` (`B=64`); pure decode at `B=8` reaches `17,883.9 agg B/s`.
+- **Prompt lengths, multilingual, & PLD:** Prefill reaches `14,373-14,940 prompt B/s` at `plen=512` (`34-36 ms` TTFT); empty prompt (`plen=0`) decodes at `7,403 B/s` (`7,501 B/s` with PLD at `77.1%` acceptance on repetitive katakana loops), and JA/ZH/FR/emoji/code prompts sustain `7,196-7,471 B/s`. On non-repetitive prose (`pixellm-10m-q8-pld`), adaptive PLD falls back cleanly (`5,787 B/s`).
+- **Hardware placement (CPU vs GPU/NPU):** All active `Q8_0` weights (`~7.4 MiB`) plus BF16 KV fit inside CIX P1's `12 MiB` shared L3 cache. Because Mali-G720 coherent dispatch overhead (`16.1 us` x `~150` dependent projections/patch = `2.42 ms/patch`) and Zhouyi V3 `/dev/aipu` submit latency exceed the entire `0.80 ms/patch` A720 latency, L3-resident Cortex-A720 NEON wins across `B=1..64` while keeping GPU and NPU idle.
+
 ## SmolSwarm-9B (32L GDN 3:1 + Gated Full-Attn + Vision + B=4 Batched)
 
 Measured on the 32 GB Orange Pi 6 Plus (`./scripts/perf_mode.sh on`, `2600 MHz` big cores, `1000 MHz` Mali-G720 GPU, isolated subprocess per target, `4/4` PASS, `0` skipped, `0` failed, `0` NPU fallbacks) via `./build/tripi-bench --runs 1 --geomean --filter smolswarm-9b` in [`bench/scoreboard.json`](../bench/scoreboard.json) (`Q8_0` KV auto-default, `dense-q4t` `TNPU0002` with `ff_npu=5632, attn_npu=4096, wo_npu=1536`, Mali-G720 `gpu_head_frac=0.25`):

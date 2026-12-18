@@ -93,6 +93,11 @@ Empirically verified on `6.19.0-sky1-latest.r5` (with `uint64_t exec_id` ABI ext
 - **AIPU → PanVK:** `AIPU_IOCTL_ALLOC_DMA_BUF(2 MB)` → `VK_EXT_external_memory_dma_buf` import → live `valhall_chain_sk_red.spv` writes `46,080` floats (`184 KB`) straight into NPU ASID_0 DDR with **`0 / 46,080` mismatches** (`188 µs` avg20, no `DMA_BUF_IOCTL_SYNC` needed).
 - **PanVK → AIPU:** `vkGetMemoryFdKHR` → `AIPU_IOCTL_ATTACH_DMA_BUF` succeeds (`rc=0`, single contiguous 2 MiB SMMU IOVA).
 
+### 3.7 Tokenizer-Free Byte-Level `pixelLM-10M` Backend (`csrc/tripi_pixel.{h,c}`, `csrc/tripi_pixel_{q8,batch}.inc`)
+- **Direct SafeTensors Loader & Identity Byte Adapter:** `tripi_engine_create()` detects `summerAIO/pixelLM-10M` directories or `model.safetensors` files before GGUF open, instantiating `TRIPI_FAMILY_PIXELLM` with an identity byte tokenizer (`0..255` raw bytes + `EOS=256`, length-aware decode preserving `0x00`, no invented chat template or special tokens, `errors="ignore"` UTF-8 SSE buffering).
+- **Hierarchical Virtual-Layer KV & AdaLN Precomputation:** Maps `12` global loops x `2` blocks into `24` virtual global KV layers (`7 x 128 x 64` BF16, `5.25 MiB`) and `3` local loops x `2` blocks into `6` virtual local KV layers (`4 x 2 x 64` BF16, `12 KiB`). Precomputes all global AdaLN modulations (`12 x 2 x 6 x 448`, `252 KiB` FP32) at load time, batches local AdaLN (`M=3`) per 6-byte patch, skips the local decoder on completed prompt patches during prefill, and applies exact pos-0 (`y = v0`) and pos-1 2-element sigmoid attention shortcuts.
+- **L3-Resident ARMv9.2 `Q8_0` SDOT / `I8MM SMMLA` Execution:** Active `Q8_0` weights (`~7.4 MiB`, zero-padding global FFN `W3` `K=1232 -> 1248` for 32-element groups and padding `257`-class channel heads to `264` with masked sampling) stay inside CIX P1's `12 MiB` shared L3 cache across a persistent 8-core A720 worker pool (`7,407.6 B/s` `B=1` SDOT, `17,883.9 agg B/s` `B=8` stage-grouped I8MM SMMLA). Profiling confirmed pure A720 NEON avoids Mali-G720 (`2.42 ms/patch` dispatch overhead) and Zhouyi V3 submit latency across `B=1..64`.
+
 ---
 
 ## 4. Multi-Architecture Kernel Engine (`libtripi_v2.so`)
