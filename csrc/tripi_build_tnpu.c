@@ -28,52 +28,20 @@
 /* ============================================================================
  * Shared Zhouyi V3 OpenCL C Vector/DMA Prelude (exact match to vec_f16.py & qwen38_kernels.py)
  * ============================================================================ */
-static const char *V3_CL_PRELUDE =
-    "typedef float float8 __attribute__((__vector_size__(32)));\n"
-    "typedef int int8v __attribute__((__vector_size__(32)));\n"
-    "typedef short short16 __attribute__((__vector_size__(32)));\n"
-    "typedef char char32 __attribute__((__vector_size__(32)));\n"
-    "typedef bool bool8 __attribute__((ext_vector_type(8)));\n"
-    "typedef float float4 __attribute__((__vector_size__(16)));\n"
-    "typedef half half8 __attribute__((__vector_size__(16)));\n"
-    "typedef half half16 __attribute__((__vector_size__(32)));\n"
-    "typedef half half4 __attribute__((__vector_size__(8)));\n"
-    "#define ALL ((bool8)(1))\n"
-    "#define VMAX(a, b) __builtin_aipu_max_tfp32_tfp32_pw((a), (a), (b), ALL)\n"
-    "#define VMIN(a, b) __builtin_aipu_min_tfp32_tfp32_pw((a), (a), (b), ALL)\n"
-    "#define VRCP(x)    __builtin_aipu_rcp_tfp32_pw((x), (x), ALL)\n"
-    "#define VRSQRT(x)  __builtin_aipu_rsqrt_tfp32_pw((x), (x), ALL)\n"
-    "#define VRINT(x)   __builtin_aipu_rint_tfp32_pw((x), (x), ALL)\n"
-    "#define VF(n)      __builtin_aipu_cvt_tfp32_tw(n)\n"
-    "#define VI(x)      __builtin_aipu_cvt_tw_tfp32(x)\n"
-    "#define VSCAL2(x, n) __builtin_aipu_scal2_tfp32_tfp32_pw((x), (x), (n), ALL)\n"
-    "#define BC(v)      ((float8){(v), (v), (v), (v), (v), (v), (v), (v)})\n"
-    "#define CVT16(lo, hi) __builtin_aipu_cvtd_tfp16_tfp32_tfp32((lo), (hi))\n"
-    "#define F8(a, b) __builtin_shufflevector((a), (b), 0, 1, 2, 3, 4, 5, 6, 7)\n"
-    "#define LSRAM_BASE 0xFA000000\n"
-    "#define LSF(off) ((__global float*)(LSRAM_BASE + (off)))\n"
-    "#define LSH(off) ((__global half*)(LSRAM_BASE + (off)))\n"
-    "#define DMA_FILL(flag, desc, ls_off, ext)  __builtin_aipu_dma_inter(0, (flag) * 257, 0, 4, 0, 1, 0, (desc), LSRAM_BASE + (ls_off), (ext))\n"
-    "#define DMA_DRAIN(flag, desc, ls_off, ext) __builtin_aipu_dma_inter(0, (flag) * 257, 0, 4, 0, 0, 0, (desc), LSRAM_BASE + (ls_off), (ext))\n"
-    "#define DMA_WAIT(flag) __builtin_aipu_wfe_inter(~(1 << (flag)), 1)\n"
-    "#define DMA_WAIT_ALL() __builtin_aipu_wfe_inter(0, 2)\n"
-    "#define DESC(d, i) ((int)(d) + 64 * (i))\n"
-    "#define ROWS2(a, b) ((float8){(a), (a), (a), (a), (b), (b), (b), (b)})\n"
-    "#define NOUNROLL _Pragma(\"clang loop unroll(disable)\")\n";
-
-static const char *V3_CL_EXP_SW =
-    "static inline __attribute__((always_inline)) float8 exp2_d4(float8 t) {\n"
-    "  t = VMAX(t, BC(-126.0f)); t = VMIN(t, BC(126.0f));\n"
-    "  float8 k = VRINT(t); float8 f = t - k;\n"
-    "  float8 p = BC(9.618129e-3f);\n"
-    "  p = p * f + BC(5.550411e-2f); p = p * f + BC(2.402265e-1f);\n"
-    "  p = p * f + BC(6.931472e-1f); p = p * f + BC(1.0f);\n"
-    "  return VSCAL2(p, VI(k));\n"
-    "}\n"
+static const char *V3_CL_SW =
     "static inline __attribute__((always_inline)) float8 sw(float8 u, float8 q) {\n"
     "  float8 e = exp2_d4(BC(-1.4426950408889634f) * u);\n"
     "  return u * VRCP(BC(1.0f) + e) * q;\n"
     "}\n";
+
+static void sb_append_v3_prelude(TriPiV3Sb *sb) {
+    tripi_v3_cl_append_prelude(sb, false);
+}
+
+static void sb_append_v3_exp_sw(TriPiV3Sb *sb) {
+    tripi_v3_cl_append_exp2_d4(sb);
+    tripi_v3_sb_puts(sb, V3_CL_SW);
+}
 
 static const char *V3_CL_H8X2 =
     "#define EXTE(a, b) __builtin_aipu_exte_tfp32_tfp32((a), (b))\n"
@@ -96,7 +64,7 @@ static int emit_rms_pack_cl(int c, int nrb, int real, bool compact,
                             char *err, size_t err_cap) {
     TriPiV3Sb sb;
     tripi_v3_sb_init(&sb, 8192);
-    tripi_v3_sb_puts(&sb, V3_CL_PRELUDE);
+    sb_append_v3_prelude(&sb);
 
     if (compact) {
         int nsl = c / 128;
@@ -210,8 +178,8 @@ static int emit_swiglu_cl(int m_dim, int nrb, int real, bool compact, bool down_
                           char *err, size_t err_cap) {
     TriPiV3Sb sb;
     tripi_v3_sb_init(&sb, 12288);
-    tripi_v3_sb_puts(&sb, V3_CL_PRELUDE);
-    tripi_v3_sb_puts(&sb, V3_CL_EXP_SW);
+    sb_append_v3_prelude(&sb);
+    sb_append_v3_exp_sw(&sb);
 
     if (down_hadamard) {
         tripi_v3_sb_puts(&sb, V3_CL_H8X2);
@@ -495,7 +463,7 @@ static int emit_rows_unpack_cl(int c, int nrb, int real, bool compact,
 
     TriPiV3Sb sb;
     tripi_v3_sb_init(&sb, 8192);
-    tripi_v3_sb_puts(&sb, V3_CL_PRELUDE);
+    sb_append_v3_prelude(&sb);
     if (compact) {
         int cb = rdg * 2304;
         tripi_v3_sb_printf(&sb,
@@ -2923,7 +2891,7 @@ static int emit_moe_gather_a_cl(int H, int S, int rb,
 
     TriPiV3Sb sb;
     tripi_v3_sb_init(&sb, 4096);
-    tripi_v3_sb_puts(&sb, V3_CL_PRELUDE);
+    sb_append_v3_prelude(&sb);
     tripi_v3_sb_printf(&sb,
         "__kernel void moe_gather_a(__global half* restrict a, __global float* restrict h_in,\n"
         "                           __global int* restrict tok, __global int* restrict desc, const int core_id) {\n"
@@ -2979,8 +2947,8 @@ static int emit_moe_swiglu_d_cl(int S, int rb, int FF,
 
     TriPiV3Sb sb;
     tripi_v3_sb_init(&sb, 6144);
-    tripi_v3_sb_puts(&sb, V3_CL_PRELUDE);
-    tripi_v3_sb_puts(&sb, V3_CL_EXP_SW);
+    sb_append_v3_prelude(&sb);
+    sb_append_v3_exp_sw(&sb);
     tripi_v3_sb_puts(&sb,
         "#define CTILE(C, g0, col, i) ((C) + ((col) / 48 - (g0)) * 576 + (((col) % 48) / 16) * 192 + ((i) * 4 + ((col) % 16) / 4) * 16)\n");
     tripi_v3_sb_printf(&sb,
@@ -3038,7 +3006,7 @@ static int emit_moe_slot_rows_cl(int S, int rb, int ng_dn, int H,
 
     TriPiV3Sb sb;
     tripi_v3_sb_init(&sb, 4096);
-    tripi_v3_sb_puts(&sb, V3_CL_PRELUDE);
+    sb_append_v3_prelude(&sb);
     tripi_v3_sb_printf(&sb,
         "__kernel void moe_slot_rows(__global float* restrict y, __global float* restrict ct,\n"
         "                            __global float* restrict wrow, __global int* restrict desc, const int core_id) {\n"
@@ -3086,7 +3054,7 @@ static int emit_moe_rows_sum_delta_cl(int chunk_m, int npu_topk, int H,
 
     TriPiV3Sb sb;
     tripi_v3_sb_init(&sb, 4096);
-    tripi_v3_sb_puts(&sb, V3_CL_PRELUDE);
+    sb_append_v3_prelude(&sb);
     tripi_v3_sb_printf(&sb,
         "__kernel void moe_rows_sum_delta(__global float* restrict delta_out, __global float* restrict y,\n"
         "                                 __global int* restrict ent, __global int* restrict desc, const int core_id) {\n"
