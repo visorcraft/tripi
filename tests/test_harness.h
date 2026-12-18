@@ -87,6 +87,7 @@ int test_tool_call_id_order(void);
 int test_tool_choice_required(void);
 int test_json_schema_subset(void);
 int test_openai_usage_object(void);
+int test_openai_error_object(void);
 int test_smol_serve_sched_multiturn(void);
 /* pixelLM-10M core */
 int test_pixel_core_unit(void);

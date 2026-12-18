@@ -1535,6 +1535,22 @@ void tripi_format_usage(TriPiJsonBuf *jb, int prompt_tokens, int completion_toke
         prompt_tokens, completion_tokens, prompt_tokens + completion_tokens, cached_tokens);
 }
 
+void tripi_format_error(TriPiJsonBuf *jb, const char *type, const char *code,
+                        const char *param, const char *message) {
+    if (!jb) return;
+    tripi_jb_puts(jb, "{\"error\":{\"message\":");
+    tripi_jb_cstr(jb, message ? message : "");
+    tripi_jb_puts(jb, ",\"type\":");
+    tripi_jb_cstr(jb, type ? type : "invalid_request_error");
+    tripi_jb_puts(jb, ",\"param\":");
+    if (param) tripi_jb_cstr(jb, param);
+    else tripi_jb_puts(jb, "null");
+    tripi_jb_puts(jb, ",\"code\":");
+    if (code) tripi_jb_cstr(jb, code);
+    else tripi_jb_puts(jb, "null");
+    tripi_jb_puts(jb, "}}");
+}
+
 /* ============================================================================
  * Incremental SSE Streaming Tool-Call Parser
  * ============================================================================ */

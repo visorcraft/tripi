@@ -27,7 +27,7 @@ TriPi ships a standalone Pure-C11 OpenAI-compatible HTTP/1.1 + SSE server (`buil
 
 Supported HTTP endpoints:
 - `GET /health` (liveness, version, active accelerators, KV & RSS telemetry)
-- `GET /v1/models` (OpenAI model metadata)
+- `GET /v1/models` (OpenAI model metadata; `GET /v1/models/{id}` returns the served model, and chat requests reject `n` other than 1, `logprobs`, non-empty `logit_bias`, non-zero penalties, and the audio/modalities fields)
 - `GET /metrics` (throughput, request/token totals, scheduler batch & prefix-cache hit/miss/eviction counters, SSE backpressure pauses/cancels, recall chunk count, RSS/HWM)
 - `POST /v1/chat/completions` (streaming SSE + non-streaming, chat templates, OpenAI `tools` / `tool_choice` / `parallel_tool_calls` / `role:"tool"` / `tool_calls`, with Qwen3.5 XML for the Qwen3.5 family and Qwen4 JSON (or `chat_template_kwargs.tool_call_format: "xml"`) for `qwen4exp`, parsed for both non-streaming and SSE `delta.tool_calls`, `chat_template_kwargs.enable_thinking`, `stream_options.include_usage`, `<think>` reasoning split, multimodal `image_url`/`video_url`, optional `"use_recall": true`, optional `"include_tripi_stats": true` or `--include-tripi-stats`)
 - `POST /v1/completions` (raw text completions, SSE + non-streaming)

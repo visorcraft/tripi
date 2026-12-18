@@ -1011,3 +1011,21 @@ int test_openai_usage_object(void) {
     tripi_jb_free(&jb);
     return 0;
 }
+
+int test_openai_error_object(void) {
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, 128);
+    tripi_format_error(&jb, "invalid_request_error", "unsupported_parameter", "n", "n > 1 is not supported");
+    EXPECT(jb.buf && strcmp(jb.buf,
+        "{\"error\":{\"message\":\"n > 1 is not supported\",\"type\":\"invalid_request_error\","
+        "\"param\":\"n\",\"code\":\"unsupported_parameter\"}}") == 0,
+        "error json: %s", jb.buf ? jb.buf : "(null)");
+    tripi_jb_free(&jb);
+    tripi_jb_init(&jb, 128);
+    tripi_format_error(&jb, NULL, NULL, NULL, "nope");
+    EXPECT(jb.buf && strstr(jb.buf, "\"param\":null") && strstr(jb.buf, "\"code\":null") &&
+           strstr(jb.buf, "\"type\":\"invalid_request_error\""),
+           "null param and code: %s", jb.buf ? jb.buf : "(null)");
+    tripi_jb_free(&jb);
+    return 0;
+}

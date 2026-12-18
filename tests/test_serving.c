@@ -718,6 +718,7 @@ int test_scheduler_sse_recall_6(void) {
             if (dn >= 0) { dup2(dn, STDOUT_FILENO); dup2(dn, STDERR_FILENO); close(dn); }
             execl(m6_srv_bin, "tripi-server",
                   "-m", ernie_path,
+                  "--model-name", "ernie",
                   "--port", port_s,
                   "--tmax", "512",
                   "--threads", "6",

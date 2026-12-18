@@ -104,11 +104,35 @@ static void send_http_json(int fd, int status, const char *status_text, const ch
 }
 
 static void send_http_error(int fd, int status, const char *status_text, const char *msg) {
+    const char *type = "invalid_request_error";
+    const char *code = NULL;
+    if (status == 401) {
+        code = "invalid_api_key";
+    } else if (status == 404) {
+        code = "not_found";
+    } else if (status == 413) {
+        code = "request_too_large";
+    } else if (status == 503) {
+        type = "server_error";
+        code = "service_unavailable";
+    } else if (status >= 500 && status < 600) {
+        type = "server_error";
+        code = "internal_error";
+    }
     TriPiJsonBuf jb;
     tripi_jb_init(&jb, 256);
-    tripi_jb_puts(&jb, "{\"error\":{\"message\":");
-    tripi_jb_cstr(&jb, msg);
-    tripi_jb_puts(&jb, ",\"type\":\"invalid_request_error\"}}");
+    tripi_format_error(&jb, type, code, NULL, msg);
+    send_http_json(fd, status, status_text, jb.buf, jb.len);
+    tripi_jb_free(&jb);
+}
+
+static void send_http_error_param(int fd, int status, const char *status_text,
+                                  const char *param, const char *msg) {
+    const char *code = (param && strcmp(param, "model") == 0)
+                     ? "model_not_found" : "unsupported_parameter";
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, 256);
+    tripi_format_error(&jb, "invalid_request_error", code, param, msg);
     send_http_json(fd, status, status_text, jb.buf, jb.len);
     tripi_jb_free(&jb);
 }
@@ -753,13 +777,19 @@ static void handle_health(ServerState *srv, int fd) {
     tripi_jb_free(&jb);
 }
 
+static void jb_model_object(TriPiJsonBuf *jb, ServerState *srv) {
+    tripi_jb_puts(jb, "{\"id\":");
+    tripi_jb_cstr(jb, srv->model_name);
+    tripi_jb_printf(jb, ",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"tripi\",\"max_model_len\":%d}",
+                    (long)time(NULL), srv->info.tmax);
+}
+
 static void handle_models(ServerState *srv, int fd) {
     TriPiJsonBuf jb;
     tripi_jb_init(&jb, 512);
-    tripi_jb_puts(&jb, "{\"object\":\"list\",\"data\":[{\"id\":");
-    tripi_jb_cstr(&jb, srv->model_name);
-    tripi_jb_printf(&jb, ",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"tripi\",\"max_model_len\":%d}]}",
-                    (long)time(NULL), srv->info.tmax);
+    tripi_jb_puts(&jb, "{\"object\":\"list\",\"data\":[");
+    jb_model_object(&jb, srv);
+    tripi_jb_puts(&jb, "]}");
     send_http_json(fd, 200, "OK", jb.buf, jb.len);
     tripi_jb_free(&jb);
 }
@@ -1166,6 +1196,80 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
     if (!j || j->type != TRIPI_JSON_OBJECT) {
         tripi_json_free(j);
         send_http_error(fd, 400, "Bad Request", "invalid JSON request body");
+        return;
+    }
+
+    const char *req_model = tripi_json_get_str(j, "model", NULL);
+    if (req_model && req_model[0] && strcmp(req_model, srv->model_name) != 0) {
+        tripi_json_free(j);
+        send_http_error_param(fd, 400, "Bad Request", "model", "requested model does not match served model");
+        return;
+    }
+    const TriPiJson *jn = tripi_json_get(j, "n");
+    if (jn && jn->type != TRIPI_JSON_NULL && (jn->type != TRIPI_JSON_NUMBER || jn->v.num != 1.0)) {
+        tripi_json_free(j);
+        send_http_error_param(fd, 400, "Bad Request", "n", "only n=1 is supported");
+        return;
+    }
+    const TriPiJson *jlp = tripi_json_get(j, "logprobs");
+    if (jlp && ((jlp->type == TRIPI_JSON_BOOL && jlp->v.b) ||
+                (jlp->type == TRIPI_JSON_NUMBER && jlp->v.num != 0.0))) {
+        tripi_json_free(j);
+        send_http_error_param(fd, 400, "Bad Request", "logprobs", "logprobs is not supported");
+        return;
+    }
+    const TriPiJson *jlb = tripi_json_get(j, "logit_bias");
+    if (jlb && jlb->type == TRIPI_JSON_OBJECT && jlb->v.obj.len > 0) {
+        tripi_json_free(j);
+        send_http_error_param(fd, 400, "Bad Request", "logit_bias", "logit_bias is not supported");
+        return;
+    }
+    const TriPiJson *jpp = tripi_json_get(j, "presence_penalty");
+    if (jpp && jpp->type != TRIPI_JSON_NULL && (jpp->type != TRIPI_JSON_NUMBER || jpp->v.num != 0.0)) {
+        tripi_json_free(j);
+        send_http_error_param(fd, 400, "Bad Request", "presence_penalty", "non-zero presence_penalty is not supported");
+        return;
+    }
+    const TriPiJson *jfp = tripi_json_get(j, "frequency_penalty");
+    if (jfp && jfp->type != TRIPI_JSON_NULL && (jfp->type != TRIPI_JSON_NUMBER || jfp->v.num != 0.0)) {
+        tripi_json_free(j);
+        send_http_error_param(fd, 400, "Bad Request", "frequency_penalty", "non-zero frequency_penalty is not supported");
+        return;
+    }
+    const TriPiJson *jmod = tripi_json_get(j, "modalities");
+    if (jmod && jmod->type != TRIPI_JSON_NULL) {
+        tripi_json_free(j);
+        send_http_error_param(fd, 400, "Bad Request", "modalities", "modalities is not supported");
+        return;
+    }
+    const TriPiJson *jaud = tripi_json_get(j, "audio");
+    if (jaud && jaud->type != TRIPI_JSON_NULL) {
+        tripi_json_free(j);
+        send_http_error_param(fd, 400, "Bad Request", "audio", "audio is not supported");
+        return;
+    }
+    const TriPiJson *jpred = tripi_json_get(j, "prediction");
+    if (jpred && jpred->type != TRIPI_JSON_NULL) {
+        tripi_json_free(j);
+        send_http_error_param(fd, 400, "Bad Request", "prediction", "prediction is not supported");
+        return;
+    }
+    const TriPiJson *jbo = tripi_json_get(j, "best_of");
+    if (jbo && jbo->type != TRIPI_JSON_NULL) {
+        tripi_json_free(j);
+        send_http_error_param(fd, 400, "Bad Request", "best_of", "best_of is not supported");
+        return;
+    }
+    const TriPiJson *jecho = tripi_json_get(j, "echo");
+    if (jecho && jecho->type == TRIPI_JSON_BOOL && jecho->v.b) {
+        tripi_json_free(j);
+        send_http_error_param(fd, 400, "Bad Request", "echo", "echo is not supported");
+        return;
+    }
+    const TriPiJson *jsfx = tripi_json_get(j, "suffix");
+    if (jsfx && jsfx->type == TRIPI_JSON_STRING && jsfx->v.str.len > 0) {
+        tripi_json_free(j);
+        send_http_error_param(fd, 400, "Bad Request", "suffix", "suffix is not supported");
         return;
     }
 
@@ -1803,6 +1907,17 @@ static void *conn_worker(void *arg) {
         handle_recall_compress(srv, fd, &req);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/v1/recall/range") == 0) {
         handle_recall_range(srv, fd, &req);
+    } else if (strcmp(req.method, "GET") == 0 && strncmp(req.path, "/v1/models/", 11) == 0) {
+        const char *id = req.path + 11;
+        if (id[0] && strcmp(id, srv->model_name) == 0) {
+            TriPiJsonBuf jb;
+            tripi_jb_init(&jb, 512);
+            jb_model_object(&jb, srv);
+            send_http_json(fd, 200, "OK", jb.buf, jb.len);
+            tripi_jb_free(&jb);
+        } else {
+            send_http_error(fd, 404, "Not Found", "model not found");
+        }
     } else {
         send_http_error(fd, 404, "Not Found", "endpoint not found");
     }
