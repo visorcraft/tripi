@@ -4451,15 +4451,7 @@ static inline int q4_layer_pool_stride(int l) {
 }
 
 static int q4_validate_batch_slots(int B, const int32_t *sids) {
-    if (B <= 0 || B > Q4_MAX_BATCH || !sids) return -1;
-    uint32_t seen = 0;
-    for (int b = 0; b < B; b++) {
-        int sid = sids[b];
-        if (sid < 0 || sid >= Q4_MAX_SLOTS) return -2;
-        if (seen & (1u << sid)) return -3; // duplicate slot ID forbidden (prevents GDN data races!)
-        seen |= (1u << sid);
-    }
-    return 0;
+    return v2_validate_batch_slots(B, Q4_MAX_BATCH, Q4_MAX_SLOTS, sids);
 }
 
 static int q4_slot_ensure_internal(int slot_id, int min_cap, int need_spec) {

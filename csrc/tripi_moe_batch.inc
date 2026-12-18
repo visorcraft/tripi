@@ -343,15 +343,7 @@ int tripi_v2_moe_slot_deserialize(int slot_id, const void *buf, size_t len, int 
 }
 
 static int moe_validate_batch_slots(int B, const int32_t *slot_ids) {
-    if (B <= 0 || B > MOE_MAX_BATCH || !slot_ids) return -1;
-    uint32_t seen = 0;
-    for (int b = 0; b < B; b++) {
-        int sid = slot_ids[b];
-        if (sid < 0 || sid >= MOE_MAX_SLOTS) return -2;
-        if (seen & (1u << sid)) return -3;
-        seen |= (1u << sid);
-    }
-    return 0;
+    return v2_validate_batch_slots(B, MOE_MAX_BATCH, MOE_MAX_SLOTS, slot_ids);
 }
 
 int tripi_v2_moe_batch_snapshot(int B, const int32_t *slot_ids) {
