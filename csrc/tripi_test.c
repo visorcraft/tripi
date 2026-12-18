@@ -185,6 +185,9 @@ int main(int argc, char **argv) {
         /* refactor: smol-engine */
         { "smol_engine_api_and_kv",       test_smol_engine_api_and_kv },
         { "smol_engine_batched_ckpt",     test_smol_engine_batched_ckpt },
+        /* refactor: smol-serve */
+        { "smol_serve_template_tools",    test_smol_serve_template_and_tools },
+        { "smol_serve_tool_parse_stream", test_smol_serve_tool_parse_and_stream },
     };
 
     printf("=== TriPi Pure-C Test Suite%s ===\n", g_strict_board ? " (--strict-board)" : "");

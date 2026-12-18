@@ -1,0 +1,988 @@
+/*
+ * tripi_tools.c - Qwen3.5 / SmolSwarm-9B chat template rendering and XML tool-call
+ *                 parsing (non-streaming and incremental SSE streaming).
+ */
+#define _GNU_SOURCE
+
+#include "tripi_tools.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static bool is_ascii_ws(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+}
+
+static void trim_span(const char *s, size_t len, const char **out_s, size_t *out_len) {
+    size_t a = 0;
+    while (a < len && is_ascii_ws(s[a])) a++;
+    size_t b = len;
+    while (b > a && is_ascii_ws(s[b - 1])) b--;
+    *out_s   = s + a;
+    *out_len = b - a;
+}
+
+static char *dup_span(const char *s, size_t len) {
+    char *out = (char *)malloc(len + 1u);
+    if (!out) return NULL;
+    if (len > 0) memcpy(out, s, len);
+    out[len] = '\0';
+    return out;
+}
+
+static const char *mem_find(const char *hay, size_t hlen, const char *needle, size_t nlen) {
+    if (nlen == 0) return hay;
+    if (hlen < nlen) return NULL;
+    for (size_t i = 0; i + nlen <= hlen; i++) {
+        if (hay[i] == needle[0] && memcmp(hay + i, needle, nlen) == 0) return hay + i;
+    }
+    return NULL;
+}
+
+static const char *mem_rfind(const char *hay, size_t hlen, const char *needle, size_t nlen) {
+    if (nlen == 0) return hay + hlen;
+    if (hlen < nlen) return NULL;
+    for (size_t i = hlen - nlen + 1u; i > 0; i--) {
+        size_t pos = i - 1u;
+        if (hay[pos] == needle[0] && memcmp(hay + pos, needle, nlen) == 0) return hay + pos;
+    }
+    return NULL;
+}
+
+/* ============================================================================
+ * Qwen3.5 / SmolSwarm-9B Chat Template Renderer
+ * Matches HuggingFaceSwarms/SmolSwarm-9B chat_template.jinja exactly.
+ * ============================================================================ */
+static void render_content_node(const TriPiJson *jc, TriPiJsonBuf *out) {
+    if (!jc || jc->type == TRIPI_JSON_NULL) return;
+    if (jc->type == TRIPI_JSON_STRING) {
+        tripi_jb_raw(out, jc->v.str.s ? jc->v.str.s : "", jc->v.str.len);
+        return;
+    }
+    if (jc->type == TRIPI_JSON_ARRAY) {
+        for (size_t i = 0; i < jc->v.arr.len; i++) {
+            const TriPiJson *it = jc->v.arr.items[i];
+            if (!it || it->type != TRIPI_JSON_OBJECT) continue;
+            const char *itype = tripi_json_get_str(it, "type", "");
+            if (tripi_json_get(it, "image") || tripi_json_get(it, "image_url") ||
+                strcmp(itype, "image") == 0) {
+                tripi_jb_puts(out, "<|vision_start|><|image_pad|><|vision_end|>");
+            } else if (tripi_json_get(it, "video") || strcmp(itype, "video") == 0) {
+                tripi_jb_puts(out, "<|vision_start|><|video_pad|><|vision_end|>");
+            } else {
+                const TriPiJson *jt = tripi_json_get(it, "text");
+                if (jt && jt->type == TRIPI_JSON_STRING) {
+                    tripi_jb_raw(out, jt->v.str.s ? jt->v.str.s : "", jt->v.str.len);
+                }
+            }
+        }
+    }
+}
+
+static char *render_content_trimmed(const TriPiJson *jc, size_t *out_len) {
+    TriPiJsonBuf tmp;
+    tripi_jb_init(&tmp, 128u);
+    render_content_node(jc, &tmp);
+    const char *ts = NULL;
+    size_t tl = 0;
+    if (tmp.buf) trim_span(tmp.buf, tmp.len, &ts, &tl);
+    char *res = dup_span(ts ? ts : "", tl);
+    tripi_jb_free(&tmp);
+    if (out_len) *out_len = res ? tl : 0;
+    return res;
+}
+
+static bool is_system_role(const char *role) {
+    return role && (strcmp(role, "system") == 0 || strcmp(role, "developer") == 0);
+}
+
+static bool tool_choice_is_none(const TriPiJson *jtool_choice) {
+    return jtool_choice && jtool_choice->type == TRIPI_JSON_STRING &&
+           jtool_choice->v.str.s && strcmp(jtool_choice->v.str.s, "none") == 0;
+}
+
+static const char *tool_choice_forced_name(const TriPiJson *jtool_choice) {
+    if (!jtool_choice || jtool_choice->type != TRIPI_JSON_OBJECT) return NULL;
+    const TriPiJson *jfn = tripi_json_get(jtool_choice, "function");
+    if (jfn && jfn->type == TRIPI_JSON_OBJECT) {
+        const char *name = tripi_json_get_str(jfn, "name", NULL);
+        if (name && name[0]) return name;
+    }
+    const char *name = tripi_json_get_str(jtool_choice, "name", NULL);
+    return (name && name[0]) ? name : NULL;
+}
+
+static bool tool_matches_filter(const TriPiJson *tool, const char *forced_name) {
+    if (!forced_name) return true;
+    if (!tool || tool->type != TRIPI_JSON_OBJECT) return false;
+    const TriPiJson *jfn = tripi_json_get(tool, "function");
+    const char *name = (jfn && jfn->type == TRIPI_JSON_OBJECT)
+                     ? tripi_json_get_str(jfn, "name", NULL)
+                     : tripi_json_get_str(tool, "name", NULL);
+    return name && strcmp(name, forced_name) == 0;
+}
+
+size_t tripi_tools_prefix_msg_count(const TriPiJson *jmsgs) {
+    if (!jmsgs || jmsgs->type != TRIPI_JSON_ARRAY || jmsgs->v.arr.len <= 1u) return 0;
+    size_t n = jmsgs->v.arr.len;
+    const TriPiJson *last = jmsgs->v.arr.items[n - 1u];
+    const char *last_role = (last && last->type == TRIPI_JSON_OBJECT)
+                          ? tripi_json_get_str(last, "role", "user")
+                          : "user";
+    if (strcmp(last_role, "tool") == 0) {
+        /* Stop right before the trailing contiguous group of tool responses */
+        size_t i = n - 1u;
+        while (i > 0) {
+            const TriPiJson *prev = jmsgs->v.arr.items[i - 1u];
+            const char *pr = (prev && prev->type == TRIPI_JSON_OBJECT)
+                           ? tripi_json_get_str(prev, "role", "")
+                           : "";
+            if (strcmp(pr, "tool") != 0) break;
+            i--;
+        }
+        return i;
+    }
+    /* Otherwise stop before the final user message */
+    for (size_t i = n; i > 0; i--) {
+        const TriPiJson *m = jmsgs->v.arr.items[i - 1u];
+        if (!m || m->type != TRIPI_JSON_OBJECT) continue;
+        const char *role = tripi_json_get_str(m, "role", "user");
+        if (strcmp(role, "user") == 0) return i - 1u;
+    }
+    return 0;
+}
+
+static void render_tool_call_args_obj(const TriPiJson *jargs, TriPiJsonBuf *jb) {
+    if (!jargs || jargs->type != TRIPI_JSON_OBJECT) return;
+    for (size_t k = 0; k < jargs->v.obj.len; k++) {
+        const char *aname = jargs->v.obj.keys[k] ? jargs->v.obj.keys[k] : "";
+        const TriPiJson *aval = jargs->v.obj.vals[k];
+        tripi_jb_puts(jb, "<parameter=");
+        tripi_jb_puts(jb, aname);
+        tripi_jb_puts(jb, ">\n");
+        if (aval) {
+            if (aval->type == TRIPI_JSON_STRING) {
+                tripi_jb_raw(jb, aval->v.str.s ? aval->v.str.s : "", aval->v.str.len);
+            } else {
+                tripi_jb_json(jb, aval);
+            }
+        }
+        tripi_jb_puts(jb, "\n</parameter>\n");
+    }
+}
+
+char *tripi_tools_render_qwen35(
+    const TriPiJson *jmsgs,
+    const TriPiJson *jtools,
+    const TriPiJson *jtool_choice,
+    bool enable_thinking,
+    bool add_generation_prompt,
+    size_t max_msgs,
+    size_t *out_len
+) {
+    if (out_len) *out_len = 0;
+    if (!jmsgs || jmsgs->type != TRIPI_JSON_ARRAY || jmsgs->v.arr.len == 0) return NULL;
+
+    size_t total_msgs = jmsgs->v.arr.len;
+    size_t limit = (max_msgs > 0 && max_msgs < total_msgs) ? max_msgs : total_msgs;
+
+    /* Compute ns.last_query_index over the full conversation (matches chat_template.jinja) */
+    size_t last_query_index = total_msgs - 1u;
+    for (size_t ri = total_msgs; ri > 0; ri--) {
+        size_t idx = ri - 1u;
+        const TriPiJson *m = jmsgs->v.arr.items[idx];
+        if (!m || m->type != TRIPI_JSON_OBJECT) continue;
+        const char *role = tripi_json_get_str(m, "role", "user");
+        if (strcmp(role, "user") == 0) {
+            size_t clen = 0;
+            char *c = render_content_trimmed(tripi_json_get(m, "content"), &clen);
+            bool is_tool_resp = (c && clen >= 31u &&
+                                 memcmp(c, "<tool_response>", 15u) == 0 &&
+                                 memcmp(c + clen - 16u, "</tool_response>", 16u) == 0);
+            free(c);
+            if (!is_tool_resp) {
+                last_query_index = idx;
+                break;
+            }
+        }
+    }
+
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, 2048u);
+    if (!jb.buf) return NULL;
+
+    /* Determine active tools (honoring tool_choice="none" and forced function filter) */
+    bool include_tools = (jtools && jtools->type == TRIPI_JSON_ARRAY && jtools->v.arr.len > 0 &&
+                          !tool_choice_is_none(jtool_choice));
+    const char *forced_name = include_tools ? tool_choice_forced_name(jtool_choice) : NULL;
+    if (forced_name) {
+        bool any_match = false;
+        for (size_t i = 0; i < jtools->v.arr.len; i++) {
+            if (tool_matches_filter(jtools->v.arr.items[i], forced_name)) {
+                any_match = true;
+                break;
+            }
+        }
+        if (!any_match) forced_name = NULL;
+    }
+
+    const TriPiJson *m0 = jmsgs->v.arr.items[0];
+    const char *m0_role = (m0 && m0->type == TRIPI_JSON_OBJECT)
+                        ? tripi_json_get_str(m0, "role", "user")
+                        : "user";
+
+    if (include_tools) {
+        tripi_jb_puts(&jb, "<|im_start|>system\n");
+        tripi_jb_puts(&jb, "# Tools\n\nYou have access to the following functions:\n\n<tools>");
+        for (size_t i = 0; i < jtools->v.arr.len; i++) {
+            const TriPiJson *t = jtools->v.arr.items[i];
+            if (!tool_matches_filter(t, forced_name)) continue;
+            tripi_jb_putc(&jb, '\n');
+            tripi_jb_json(&jb, t);
+        }
+        tripi_jb_puts(&jb, "\n</tools>");
+        tripi_jb_puts(&jb,
+            "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+            "<tool_call>\n"
+            "<function=example_function_name>\n"
+            "<parameter=example_parameter_1>\n"
+            "value_1\n"
+            "</parameter>\n"
+            "<parameter=example_parameter_2>\n"
+            "This is the value for the second parameter\n"
+            "that can span\n"
+            "multiple lines\n"
+            "</parameter>\n"
+            "</function>\n"
+            "</tool_call>\n\n"
+            "<IMPORTANT>\n"
+            "Reminder:\n"
+            "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
+            "- Required parameters MUST be specified\n"
+            "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
+            "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
+            "</IMPORTANT>");
+        if (is_system_role(m0_role)) {
+            size_t slen = 0;
+            char *sc = render_content_trimmed(tripi_json_get(m0, "content"), &slen);
+            if (sc && slen > 0) {
+                tripi_jb_puts(&jb, "\n\n");
+                tripi_jb_raw(&jb, sc, slen);
+            }
+            free(sc);
+        }
+        tripi_jb_puts(&jb, "<|im_end|>\n");
+    } else if (is_system_role(m0_role)) {
+        size_t slen = 0;
+        char *sc = render_content_trimmed(tripi_json_get(m0, "content"), &slen);
+        tripi_jb_puts(&jb, "<|im_start|>system\n");
+        if (sc && slen > 0) tripi_jb_raw(&jb, sc, slen);
+        tripi_jb_puts(&jb, "<|im_end|>\n");
+        free(sc);
+    }
+
+    for (size_t i = 0; i < limit; i++) {
+        const TriPiJson *m = jmsgs->v.arr.items[i];
+        if (!m || m->type != TRIPI_JSON_OBJECT) continue;
+        const char *role = tripi_json_get_str(m, "role", "user");
+
+        if (is_system_role(role)) {
+            if (i == 0) continue;
+            size_t slen = 0;
+            char *sc = render_content_trimmed(tripi_json_get(m, "content"), &slen);
+            tripi_jb_puts(&jb, "<|im_start|>system\n");
+            if (sc && slen > 0) tripi_jb_raw(&jb, sc, slen);
+            tripi_jb_puts(&jb, "<|im_end|>\n");
+            free(sc);
+            continue;
+        }
+
+        size_t clen = 0;
+        char *content = render_content_trimmed(tripi_json_get(m, "content"), &clen);
+        if (!content) {
+            tripi_jb_free(&jb);
+            return NULL;
+        }
+
+        if (strcmp(role, "user") == 0) {
+            tripi_jb_puts(&jb, "<|im_start|>user\n");
+            tripi_jb_raw(&jb, content, clen);
+            tripi_jb_puts(&jb, "<|im_end|>\n");
+        } else if (strcmp(role, "assistant") == 0) {
+            const char *rc_ptr = "";
+            size_t      rc_len = 0;
+            const char *c_ptr  = content;
+            size_t      c_len  = clen;
+
+            const TriPiJson *jrc = tripi_json_get(m, "reasoning_content");
+            if (jrc && jrc->type == TRIPI_JSON_STRING && jrc->v.str.s) {
+                trim_span(jrc->v.str.s, jrc->v.str.len, &rc_ptr, &rc_len);
+            } else {
+                const char *close_t = mem_find(content, clen, "</think>", 8u);
+                if (close_t) {
+                    const char *pre_end = close_t;
+                    while (pre_end > content && pre_end[-1] == '\n') pre_end--;
+                    const char *open_t = mem_rfind(content, (size_t)(pre_end - content), "<think>", 7u);
+                    const char *rstart = open_t ? (open_t + 7u) : content;
+                    while (rstart < pre_end && *rstart == '\n') rstart++;
+                    trim_span(rstart, (size_t)(pre_end - rstart), &rc_ptr, &rc_len);
+
+                    const char *post = close_t + 8u;
+                    const char *cend = content + clen;
+                    while (post < cend && *post == '\n') post++;
+                    c_ptr = post;
+                    c_len = (size_t)(cend - post);
+                }
+            }
+
+            if (i > last_query_index) {
+                tripi_jb_puts(&jb, "<|im_start|>assistant\n<think>\n");
+                tripi_jb_raw(&jb, rc_ptr, rc_len);
+                tripi_jb_puts(&jb, "\n</think>\n\n");
+                tripi_jb_raw(&jb, c_ptr, c_len);
+            } else {
+                tripi_jb_puts(&jb, "<|im_start|>assistant\n");
+                tripi_jb_raw(&jb, c_ptr, c_len);
+            }
+
+            const TriPiJson *jtcs = tripi_json_get(m, "tool_calls");
+            if (jtcs && jtcs->type == TRIPI_JSON_ARRAY && jtcs->v.arr.len > 0) {
+                const char *ct_ptr = NULL;
+                size_t ct_len = 0;
+                trim_span(c_ptr, c_len, &ct_ptr, &ct_len);
+
+                for (size_t ti = 0; ti < jtcs->v.arr.len; ti++) {
+                    const TriPiJson *tc = jtcs->v.arr.items[ti];
+                    if (!tc || tc->type != TRIPI_JSON_OBJECT) continue;
+                    const TriPiJson *jfn = tripi_json_get(tc, "function");
+                    if (jfn && jfn->type == TRIPI_JSON_OBJECT) tc = jfn;
+                    const char *fname = tripi_json_get_str(tc, "name", "");
+                    if (ti == 0) {
+                        if (ct_len > 0) tripi_jb_puts(&jb, "\n\n<tool_call>\n<function=");
+                        else            tripi_jb_puts(&jb, "<tool_call>\n<function=");
+                    } else {
+                        tripi_jb_puts(&jb, "\n<tool_call>\n<function=");
+                    }
+                    tripi_jb_puts(&jb, fname);
+                    tripi_jb_puts(&jb, ">\n");
+
+                    const TriPiJson *jargs = tripi_json_get(tc, "arguments");
+                    if (jargs) {
+                        if (jargs->type == TRIPI_JSON_OBJECT) {
+                            render_tool_call_args_obj(jargs, &jb);
+                        } else if (jargs->type == TRIPI_JSON_STRING && jargs->v.str.s && jargs->v.str.len > 0) {
+                            TriPiJson *parsed_args = tripi_json_parse(jargs->v.str.s, jargs->v.str.len);
+                            if (parsed_args && parsed_args->type == TRIPI_JSON_OBJECT) {
+                                render_tool_call_args_obj(parsed_args, &jb);
+                            }
+                            tripi_json_free(parsed_args);
+                        }
+                    }
+                    tripi_jb_puts(&jb, "</function>\n</tool_call>");
+                }
+            }
+            tripi_jb_puts(&jb, "<|im_end|>\n");
+        } else if (strcmp(role, "tool") == 0) {
+            const char *prev_role = "";
+            if (i > 0) {
+                const TriPiJson *pm = jmsgs->v.arr.items[i - 1u];
+                if (pm && pm->type == TRIPI_JSON_OBJECT) prev_role = tripi_json_get_str(pm, "role", "");
+            }
+            const char *next_role = "";
+            if (i + 1u < limit) {
+                const TriPiJson *nm = jmsgs->v.arr.items[i + 1u];
+                if (nm && nm->type == TRIPI_JSON_OBJECT) next_role = tripi_json_get_str(nm, "role", "");
+            }
+            if (i == 0 || strcmp(prev_role, "tool") != 0) {
+                tripi_jb_puts(&jb, "<|im_start|>user");
+            }
+            tripi_jb_puts(&jb, "\n<tool_response>\n");
+            tripi_jb_raw(&jb, content, clen);
+            tripi_jb_puts(&jb, "\n</tool_response>");
+            if (i + 1u == limit || strcmp(next_role, "tool") != 0) {
+                tripi_jb_puts(&jb, "<|im_end|>\n");
+            }
+        } else {
+            /* Unknown role fallback */
+            tripi_jb_puts(&jb, "<|im_start|>");
+            tripi_jb_puts(&jb, role);
+            tripi_jb_putc(&jb, '\n');
+            tripi_jb_raw(&jb, content, clen);
+            tripi_jb_puts(&jb, "<|im_end|>\n");
+        }
+
+        free(content);
+    }
+
+    if (add_generation_prompt) {
+        tripi_jb_puts(&jb, "<|im_start|>assistant\n");
+        if (enable_thinking) {
+            tripi_jb_puts(&jb, "<think>\n");
+        } else {
+            tripi_jb_puts(&jb, "<think>\n\n</think>\n\n");
+        }
+    }
+
+    if (!jb.buf) return NULL;
+    if (out_len) *out_len = jb.len;
+    return jb.buf;
+}
+
+/* ============================================================================
+ * Schema-Aware Parameter Typing & Single <tool_call> Block Parser
+ * ============================================================================ */
+static const char *lookup_param_schema_type(const TriPiJson *jtools, const char *fn_name, const char *param_name) {
+    if (!jtools || jtools->type != TRIPI_JSON_ARRAY || !fn_name || !param_name) return NULL;
+    for (size_t i = 0; i < jtools->v.arr.len; i++) {
+        const TriPiJson *t = jtools->v.arr.items[i];
+        if (!t || t->type != TRIPI_JSON_OBJECT) continue;
+        const TriPiJson *fn = tripi_json_get(t, "function");
+        if (!fn || fn->type != TRIPI_JSON_OBJECT) fn = t;
+        const char *name = tripi_json_get_str(fn, "name", NULL);
+        if (!name || strcmp(name, fn_name) != 0) continue;
+        const TriPiJson *params = tripi_json_get(fn, "parameters");
+        if (!params || params->type != TRIPI_JSON_OBJECT) return NULL;
+        const TriPiJson *props = tripi_json_get(params, "properties");
+        if (!props || props->type != TRIPI_JSON_OBJECT) return NULL;
+        const TriPiJson *prop = tripi_json_get(props, param_name);
+        if (!prop || prop->type != TRIPI_JSON_OBJECT) return NULL;
+        const char *ptype = tripi_json_get_str(prop, "type", NULL);
+        return ptype;
+    }
+    return NULL;
+}
+
+static void emit_param_json_value(TriPiJsonBuf *jb, const char *val, size_t vlen, const char *schema_type) {
+    if (schema_type && strcmp(schema_type, "string") == 0) {
+        tripi_jb_str(jb, val, vlen);
+        return;
+    }
+
+    const char *ts = NULL;
+    size_t tl = 0;
+    trim_span(val, vlen, &ts, &tl);
+
+    if (schema_type && strcmp(schema_type, "boolean") == 0) {
+        if ((tl == 4u && (memcmp(ts, "true", 4u) == 0 || memcmp(ts, "True", 4u) == 0))) {
+            tripi_jb_raw(jb, "true", 4u);
+            return;
+        }
+        if ((tl == 5u && (memcmp(ts, "false", 5u) == 0 || memcmp(ts, "False", 5u) == 0))) {
+            tripi_jb_raw(jb, "false", 5u);
+            return;
+        }
+        tripi_jb_str(jb, val, vlen);
+        return;
+    }
+
+    if (schema_type && (strcmp(schema_type, "integer") == 0 || strcmp(schema_type, "number") == 0)) {
+        if (tl > 0) {
+            TriPiJson *jn = tripi_json_parse(ts, tl);
+            if (jn && jn->type == TRIPI_JSON_NUMBER) {
+                tripi_jb_json(jb, jn);
+                tripi_json_free(jn);
+                return;
+            }
+            tripi_json_free(jn);
+        }
+        tripi_jb_str(jb, val, vlen);
+        return;
+    }
+
+    if (schema_type && (strcmp(schema_type, "object") == 0 || strcmp(schema_type, "array") == 0)) {
+        if (tl > 0) {
+            TriPiJson *jo = tripi_json_parse(ts, tl);
+            if (jo && ((strcmp(schema_type, "object") == 0 && jo->type == TRIPI_JSON_OBJECT) ||
+                       (strcmp(schema_type, "array") == 0 && jo->type == TRIPI_JSON_ARRAY))) {
+                tripi_jb_json(jb, jo);
+                tripi_json_free(jo);
+                return;
+            }
+            tripi_json_free(jo);
+        }
+        tripi_jb_str(jb, val, vlen);
+        return;
+    }
+
+    /* No explicit schema type: infer JSON object/array/boolean/null/number safely, else string */
+    if (tl > 0) {
+        if (tl == 4u && memcmp(ts, "True", 4u) == 0) { tripi_jb_raw(jb, "true", 4u); return; }
+        if (tl == 5u && memcmp(ts, "False", 5u) == 0) { tripi_jb_raw(jb, "false", 5u); return; }
+        char c0 = ts[0];
+        if (c0 == '{' || c0 == '[' || c0 == 't' || c0 == 'f' || c0 == 'n' ||
+            c0 == '-' || isdigit((unsigned char)c0)) {
+            TriPiJson *jp = tripi_json_parse(ts, tl);
+            if (jp && jp->type != TRIPI_JSON_STRING) {
+                tripi_jb_json(jb, jp);
+                tripi_json_free(jp);
+                return;
+            }
+            tripi_json_free(jp);
+        }
+    }
+    tripi_jb_str(jb, val, vlen);
+}
+
+/* Parse interior of one <tool_call>...</tool_call> block.
+ * Returns 0 on success (caller frees *out_name and *out_args), -1 if malformed.
+ */
+static int parse_single_tool_call_inner(
+    const char *inner,
+    size_t inner_len,
+    const TriPiJson *jtools,
+    char **out_name,
+    char **out_args
+) {
+    *out_name = NULL;
+    *out_args = NULL;
+
+    const char *fn_open = mem_find(inner, inner_len, "<function=", 10u);
+    if (!fn_open) return -1;
+    const char *name_s = fn_open + 10u;
+    const char *inner_end = inner + inner_len;
+    const char *fn_gt = mem_find(name_s, (size_t)(inner_end - name_s), ">", 1u);
+    if (!fn_gt) return -1;
+
+    const char *tn_s = NULL;
+    size_t tn_len = 0;
+    trim_span(name_s, (size_t)(fn_gt - name_s), &tn_s, &tn_len);
+    if (tn_len == 0) return -1;
+
+    char *fname = dup_span(tn_s, tn_len);
+    if (!fname) return -1;
+
+    const char *body_s = fn_gt + 1u;
+    const char *fn_close = mem_rfind(body_s, (size_t)(inner_end - body_s), "</function>", 11u);
+    const char *body_e = fn_close ? fn_close : inner_end;
+
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, 256u);
+    if (!jb.buf) { free(fname); return -1; }
+    tripi_jb_putc(&jb, '{');
+
+    int n_params = 0;
+    const char *cur = body_s;
+    while (cur < body_e) {
+        const char *p_open = mem_find(cur, (size_t)(body_e - cur), "<parameter=", 11u);
+        if (!p_open) break;
+        const char *pk_s = p_open + 11u;
+        const char *p_gt = mem_find(pk_s, (size_t)(body_e - pk_s), ">", 1u);
+        if (!p_gt) break;
+
+        const char *tk_s = NULL;
+        size_t tk_len = 0;
+        trim_span(pk_s, (size_t)(p_gt - pk_s), &tk_s, &tk_len);
+
+        const char *val_s = p_gt + 1u;
+        const char *p_close = mem_find(val_s, (size_t)(body_e - val_s), "</parameter>", 12u);
+        if (!p_close) break;
+
+        const char *val_e = p_close;
+        /* Strip exactly ONE leading newline and ONE trailing newline (preserves multiline indentation) */
+        if (val_s < val_e && val_s[0] == '\r') val_s++;
+        if (val_s < val_e && val_s[0] == '\n') val_s++;
+        if (val_e > val_s && val_e[-1] == '\n') val_e--;
+        if (val_e > val_s && val_e[-1] == '\r') val_e--;
+
+        if (tk_len > 0) {
+            char *pkey = dup_span(tk_s, tk_len);
+            if (pkey) {
+                if (n_params > 0) tripi_jb_putc(&jb, ',');
+                tripi_jb_str(&jb, pkey, tk_len);
+                tripi_jb_putc(&jb, ':');
+                const char *stype = lookup_param_schema_type(jtools, fname, pkey);
+                emit_param_json_value(&jb, val_s, (size_t)(val_e - val_s), stype);
+                n_params++;
+                free(pkey);
+            }
+        }
+        cur = p_close + 12u;
+    }
+
+    tripi_jb_putc(&jb, '}');
+    if (!jb.buf) { free(fname); return -1; }
+    *out_name = fname;
+    *out_args = jb.buf;
+    return 0;
+}
+
+/* ============================================================================
+ * Non-Streaming Full Output Parser
+ * ============================================================================ */
+void tripi_tool_parse_result_free(TriPiToolParseResult *res) {
+    if (!res) return;
+    free(res->reasoning_content);
+    free(res->content);
+    for (int i = 0; i < res->n_calls; i++) {
+        free(res->calls[i].id);
+        free(res->calls[i].name);
+        free(res->calls[i].arguments);
+    }
+    free(res->calls);
+    memset(res, 0, sizeof(*res));
+}
+
+int tripi_tools_parse_output(
+    const char *text,
+    size_t len,
+    const TriPiJson *jtools,
+    uint64_t req_seq,
+    int max_calls,
+    TriPiToolParseResult *out
+) {
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    if (!text || len == 0) return 0;
+
+    /* 1. Extract optional <think>...</think> prefix */
+    const char *cur = text;
+    const char *end = text + len;
+    const char *close_t = mem_find(cur, (size_t)(end - cur), "</think>", 8u);
+    if (close_t) {
+        const char *open_t = mem_find(cur, (size_t)(close_t - cur), "<think>", 7u);
+        const char *rs = open_t ? (open_t + 7u) : cur;
+        const char *ts = NULL;
+        size_t tl = 0;
+        trim_span(rs, (size_t)(close_t - rs), &ts, &tl);
+        if (tl > 0) out->reasoning_content = dup_span(ts, tl);
+        cur = close_t + 8u;
+        while (cur < end && (*cur == '\n' || *cur == '\r')) cur++;
+    }
+
+    /* 2. Scan for <tool_call>...</tool_call> blocks and collect any surrounding text */
+    TriPiJsonBuf cbuf;
+    tripi_jb_init(&cbuf, (size_t)(end - cur) + 16u);
+    if (!cbuf.buf) { tripi_tool_parse_result_free(out); return -1; }
+
+    int cap = 0;
+    while (cur < end) {
+        const char *tc_open = mem_find(cur, (size_t)(end - cur), "<tool_call>", 11u);
+        if (!tc_open) {
+            tripi_jb_raw(&cbuf, cur, (size_t)(end - cur));
+            break;
+        }
+        if (tc_open > cur) {
+            tripi_jb_raw(&cbuf, cur, (size_t)(tc_open - cur));
+        }
+        const char *inner_s = tc_open + 11u;
+        const char *tc_close = mem_find(inner_s, (size_t)(end - inner_s), "</tool_call>", 12u);
+        if (!tc_close) {
+            /* Unclosed block: preserve as raw text rather than silently dropping */
+            tripi_jb_raw(&cbuf, tc_open, (size_t)(end - tc_open));
+            break;
+        }
+
+        if (max_calls <= 0 || out->n_calls < max_calls) {
+            char *fname = NULL, *fargs = NULL;
+            if (parse_single_tool_call_inner(inner_s, (size_t)(tc_close - inner_s), jtools, &fname, &fargs) == 0) {
+                if (out->n_calls >= cap) {
+                    int ncap = cap ? cap * 2 : 4;
+                    TriPiParsedToolCall *nc = (TriPiParsedToolCall *)realloc(
+                        out->calls, (size_t)ncap * sizeof(TriPiParsedToolCall));
+                    if (!nc) {
+                        free(fname);
+                        free(fargs);
+                        tripi_jb_free(&cbuf);
+                        tripi_tool_parse_result_free(out);
+                        return -1;
+                    }
+                    out->calls = nc;
+                    cap = ncap;
+                }
+                char idbuf[64];
+                snprintf(idbuf, sizeof(idbuf), "call_%llu_%d", (unsigned long long)req_seq, out->n_calls);
+                out->calls[out->n_calls].id        = strdup(idbuf);
+                out->calls[out->n_calls].name      = fname;
+                out->calls[out->n_calls].arguments = fargs;
+                out->n_calls++;
+            } else {
+                /* Malformed <tool_call> block: preserve as text */
+                tripi_jb_raw(&cbuf, tc_open, (size_t)((tc_close + 12u) - tc_open));
+            }
+        }
+        cur = tc_close + 12u;
+    }
+
+    if (out->n_calls > 0) {
+        const char *ts = NULL;
+        size_t tl = 0;
+        trim_span(cbuf.buf, cbuf.len, &ts, &tl);
+        if (tl > 0) out->content = dup_span(ts, tl);
+    } else if (cbuf.len > 0) {
+        out->content = dup_span(cbuf.buf, cbuf.len);
+    }
+    tripi_jb_free(&cbuf);
+    return 0;
+}
+
+/* ============================================================================
+ * Incremental SSE Streaming Tool-Call Parser
+ * ============================================================================ */
+enum {
+    TS_STATE_THINK     = 0,
+    TS_STATE_TEXT      = 1,
+    TS_STATE_TOOL_CALL = 2,
+};
+
+static void ts_buf_append(TriPiToolStreamParser *p, const char *s, size_t n) {
+    if (n == 0) return;
+    if (p->buf_len + n + 1u > p->buf_cap) {
+        size_t ncap = p->buf_cap ? p->buf_cap * 2u : 512u;
+        while (ncap < p->buf_len + n + 1u) ncap *= 2u;
+        char *nb = (char *)realloc(p->buf, ncap);
+        if (!nb) return;
+        p->buf = nb;
+        p->buf_cap = ncap;
+    }
+    memcpy(p->buf + p->buf_len, s, n);
+    p->buf_len += n;
+    p->buf[p->buf_len] = '\0';
+}
+
+static void ts_buf_consume(TriPiToolStreamParser *p, size_t n) {
+    if (n >= p->buf_len) {
+        p->buf_len = 0;
+        if (p->buf) p->buf[0] = '\0';
+        return;
+    }
+    memmove(p->buf, p->buf + n, p->buf_len - n);
+    p->buf_len -= n;
+    p->buf[p->buf_len] = '\0';
+}
+
+/* Return length of longest suffix of buf that is a strict prefix of tag. */
+static size_t partial_tag_suffix(const char *buf, size_t blen, const char *tag, size_t tlen) {
+    size_t max_k = (blen < tlen - 1u) ? blen : (tlen - 1u);
+    for (size_t k = max_k; k > 0; k--) {
+        if (memcmp(buf + blen - k, tag, k) == 0) return k;
+    }
+    return 0;
+}
+
+static void ts_emit_text(TriPiToolStreamParser *p, TriPiSseDeltaKind kind, const char *s, size_t n) {
+    if (!p->cb || n == 0) return;
+    TriPiSseDelta d;
+    memset(&d, 0, sizeof(d));
+    d.kind = kind;
+    d.data = s;
+    d.len  = n;
+    p->cb(&d, p->cb_user);
+}
+
+void tripi_tool_stream_init(
+    TriPiToolStreamParser *p,
+    const TriPiJson *jtools,
+    uint64_t req_seq,
+    int max_calls,
+    bool parse_tools,
+    bool starts_in_think,
+    TriPiSseDeltaCb cb,
+    void *cb_user
+) {
+    memset(p, 0, sizeof(*p));
+    p->jtools      = jtools;
+    p->req_seq     = req_seq;
+    p->max_calls   = max_calls;
+    p->parse_tools = parse_tools;
+    p->state       = starts_in_think ? TS_STATE_THINK : TS_STATE_TEXT;
+    p->cb          = cb;
+    p->cb_user     = cb_user;
+}
+
+static void ts_pump(TriPiToolStreamParser *p) {
+    for (;;) {
+        if (p->buf_len == 0) return;
+
+        if (p->state == TS_STATE_THINK) {
+            const char *close_t = mem_find(p->buf, p->buf_len, "</think>", 8u);
+            if (close_t) {
+                size_t before = (size_t)(close_t - p->buf);
+                if (before > 0) ts_emit_text(p, TRIPI_SSE_DELTA_REASONING, p->buf, before);
+                ts_buf_consume(p, before + 8u);
+                p->state = TS_STATE_TEXT;
+                p->skip_leading_nl = true;
+                continue;
+            }
+            size_t hold = partial_tag_suffix(p->buf, p->buf_len, "</think>", 8u);
+            size_t emit = p->buf_len - hold;
+            if (emit > 0) {
+                ts_emit_text(p, TRIPI_SSE_DELTA_REASONING, p->buf, emit);
+                ts_buf_consume(p, emit);
+            }
+            return;
+        }
+
+        if (p->state == TS_STATE_TEXT) {
+            if (p->skip_leading_nl) {
+                size_t skip = 0;
+                while (skip < p->buf_len && (p->buf[skip] == '\n' || p->buf[skip] == '\r')) skip++;
+                if (skip > 0) ts_buf_consume(p, skip);
+                if (p->buf_len == 0) return;
+                p->skip_leading_nl = false;
+            }
+
+            if (!p->parse_tools) {
+                ts_emit_text(p, TRIPI_SSE_DELTA_CONTENT, p->buf, p->buf_len);
+                ts_buf_consume(p, p->buf_len);
+                return;
+            }
+
+            const char *tc_open = mem_find(p->buf, p->buf_len, "<tool_call>", 11u);
+            if (tc_open) {
+                size_t before = (size_t)(tc_open - p->buf);
+                /* Trim pure whitespace between consecutive tool calls */
+                if (p->n_tool_calls > 0) {
+                    const char *ts = NULL;
+                    size_t tl = 0;
+                    trim_span(p->buf, before, &ts, &tl);
+                    if (tl > 0) ts_emit_text(p, TRIPI_SSE_DELTA_CONTENT, p->buf, before);
+                } else if (before > 0) {
+                    ts_emit_text(p, TRIPI_SSE_DELTA_CONTENT, p->buf, before);
+                }
+                ts_buf_consume(p, before + 11u);
+                p->state = TS_STATE_TOOL_CALL;
+                p->emitted_head = false;
+                p->cur_id[0] = '\0';
+                p->cur_name[0] = '\0';
+                continue;
+            }
+
+            size_t hold = partial_tag_suffix(p->buf, p->buf_len, "<tool_call>", 11u);
+            /* If we already emitted a tool call, hold whitespace so inter-call newlines don't leak as content */
+            if (p->n_tool_calls > 0) {
+                bool all_ws = true;
+                for (size_t i = 0; i < p->buf_len - hold; i++) {
+                    if (!is_ascii_ws(p->buf[i])) { all_ws = false; break; }
+                }
+                if (all_ws) return;
+            }
+            size_t emit = p->buf_len - hold;
+            if (emit > 0) {
+                ts_emit_text(p, TRIPI_SSE_DELTA_CONTENT, p->buf, emit);
+                ts_buf_consume(p, emit);
+            }
+            return;
+        }
+
+        if (p->state == TS_STATE_TOOL_CALL) {
+            bool allowed = (p->max_calls <= 0 || p->n_tool_calls < p->max_calls);
+
+            /* Emit HEAD delta as soon as <function=NAME> is complete */
+            if (allowed && !p->emitted_head) {
+                const char *fn_open = mem_find(p->buf, p->buf_len, "<function=", 10u);
+                if (fn_open) {
+                    const char *ns = fn_open + 10u;
+                    const char *gt = mem_find(ns, (size_t)((p->buf + p->buf_len) - ns), ">", 1u);
+                    if (gt) {
+                        const char *tn_s = NULL;
+                        size_t tn_len = 0;
+                        trim_span(ns, (size_t)(gt - ns), &tn_s, &tn_len);
+                        if (tn_len > 0 && tn_len < sizeof(p->cur_name)) {
+                            memcpy(p->cur_name, tn_s, tn_len);
+                            p->cur_name[tn_len] = '\0';
+                            snprintf(p->cur_id, sizeof(p->cur_id), "call_%llu_%d",
+                                     (unsigned long long)p->req_seq, p->n_tool_calls);
+                            p->emitted_head = true;
+                            if (p->cb) {
+                                TriPiSseDelta d;
+                                memset(&d, 0, sizeof(d));
+                                d.kind       = TRIPI_SSE_DELTA_TOOL_HEAD;
+                                d.tool_index = p->n_tool_calls;
+                                d.id         = p->cur_id;
+                                d.name       = p->cur_name;
+                                d.data       = "";
+                                d.len        = 0;
+                                p->cb(&d, p->cb_user);
+                            }
+                        }
+                    }
+                }
+            }
+
+            const char *tc_close = mem_find(p->buf, p->buf_len, "</tool_call>", 12u);
+            if (!tc_close) return;
+
+            size_t inner_len = (size_t)(tc_close - p->buf);
+            if (allowed) {
+                char *fname = NULL, *fargs = NULL;
+                if (parse_single_tool_call_inner(p->buf, inner_len, p->jtools, &fname, &fargs) == 0) {
+                    if (!p->emitted_head) {
+                        snprintf(p->cur_id, sizeof(p->cur_id), "call_%llu_%d",
+                                 (unsigned long long)p->req_seq, p->n_tool_calls);
+                        snprintf(p->cur_name, sizeof(p->cur_name), "%s", fname);
+                        p->emitted_head = true;
+                        if (p->cb) {
+                            TriPiSseDelta dh;
+                            memset(&dh, 0, sizeof(dh));
+                            dh.kind       = TRIPI_SSE_DELTA_TOOL_HEAD;
+                            dh.tool_index = p->n_tool_calls;
+                            dh.id         = p->cur_id;
+                            dh.name       = p->cur_name;
+                            dh.data       = "";
+                            dh.len        = 0;
+                            p->cb(&dh, p->cb_user);
+                        }
+                    }
+                    if (p->cb) {
+                        TriPiSseDelta da;
+                        memset(&da, 0, sizeof(da));
+                        da.kind       = TRIPI_SSE_DELTA_TOOL_ARGS;
+                        da.tool_index = p->n_tool_calls;
+                        da.id         = p->cur_id;
+                        da.name       = p->cur_name;
+                        da.data       = fargs;
+                        da.len        = strlen(fargs);
+                        p->cb(&da, p->cb_user);
+                    }
+                    p->n_tool_calls++;
+                    free(fname);
+                    free(fargs);
+                } else if (!p->emitted_head) {
+                    /* Malformed block with no head emitted: fall back to content */
+                    ts_emit_text(p, TRIPI_SSE_DELTA_CONTENT, "<tool_call>", 11u);
+                    ts_emit_text(p, TRIPI_SSE_DELTA_CONTENT, p->buf, inner_len + 12u);
+                }
+            }
+
+            ts_buf_consume(p, inner_len + 12u);
+            p->state = TS_STATE_TEXT;
+            p->emitted_head = false;
+            continue;
+        }
+    }
+}
+
+void tripi_tool_stream_feed(TriPiToolStreamParser *p, const char *piece, size_t len) {
+    if (!p || !piece || len == 0) return;
+    ts_buf_append(p, piece, len);
+    ts_pump(p);
+}
+
+void tripi_tool_stream_finish(TriPiToolStreamParser *p) {
+    if (!p || p->buf_len == 0) return;
+    if (p->state == TS_STATE_THINK) {
+        ts_emit_text(p, TRIPI_SSE_DELTA_REASONING, p->buf, p->buf_len);
+    } else if (p->state == TS_STATE_TEXT) {
+        if (p->n_tool_calls > 0) {
+            const char *ts = NULL;
+            size_t tl = 0;
+            trim_span(p->buf, p->buf_len, &ts, &tl);
+            if (tl > 0) ts_emit_text(p, TRIPI_SSE_DELTA_CONTENT, p->buf, p->buf_len);
+        } else {
+            ts_emit_text(p, TRIPI_SSE_DELTA_CONTENT, p->buf, p->buf_len);
+        }
+    } else if (p->state == TS_STATE_TOOL_CALL && !p->emitted_head) {
+        ts_emit_text(p, TRIPI_SSE_DELTA_CONTENT, "<tool_call>", 11u);
+        ts_emit_text(p, TRIPI_SSE_DELTA_CONTENT, p->buf, p->buf_len);
+    }
+    ts_buf_consume(p, p->buf_len);
+}
+
+void tripi_tool_stream_free(TriPiToolStreamParser *p) {
+    if (!p) return;
+    free(p->buf);
+    p->buf = NULL;
+    p->buf_len = p->buf_cap = 0;
+}
