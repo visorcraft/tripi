@@ -38,6 +38,7 @@
 #include <unistd.h>
 
 #include "tripi_cpu_topo.h"
+#include "tripi_arm_bfmmla.h"
 #include "tripi_paths.h"
 #include "tripi_engine_c.h"
 #include "tripi_dense27b.h"
@@ -7503,6 +7504,83 @@ static int test_six_models_architectures(void) {
     return 0;
 }
 
+/* refactor: kernels */
+static int test_bfmmla_4rows_m8(void) {
+#ifdef __ARM_FEATURE_BF16_VECTOR_ARITHMETIC
+    const int nk4_cases[] = { 0, 1, 2, 3, 4, 5, 7, 8, 9 };
+    const size_t n_nk4 = sizeof(nk4_cases) / sizeof(nk4_cases[0]);
+    for (size_t ci = 0; ci < n_nk4; ci++) {
+        const int nk4 = nk4_cases[ci];
+        const int K = nk4 * 4;
+        uint16_t w_u16[4][36];
+        uint16_t xp_u16[4 * 9 * 8];
+        memset(w_u16, 0, sizeof(w_u16));
+        memset(xp_u16, 0, sizeof(xp_u16));
+        for (int r = 0; r < 4; r++) {
+            for (int k = 0; k < K; k++) {
+                float v = (float)(((r + 1) * 3 + (k % 7) - 3)) * 0.25f;
+                uint32_t bits;
+                memcpy(&bits, &v, sizeof(bits));
+                w_u16[r][k] = (uint16_t)(bits >> 16);
+            }
+        }
+        for (int mp = 0; mp < 4; mp++) {
+            for (int g = 0; g < nk4; g++) {
+                for (int lane = 0; lane < 2; lane++) {
+                    int m = mp * 2 + lane;
+                    for (int j = 0; j < 4; j++) {
+                        int k = g * 4 + j;
+                        float v = (float)(((m + 1) * 5 - (k % 5) - 2)) * 0.5f;
+                        uint32_t bits;
+                        memcpy(&bits, &v, sizeof(bits));
+                        xp_u16[(mp * nk4 + g) * 8 + lane * 4 + j] = (uint16_t)(bits >> 16);
+                    }
+                }
+            }
+        }
+        for (int mpairs = 1; mpairs <= 4; mpairs++) {
+            const float sentinel = -1234.5f;
+            float out[4][8];
+            for (int r = 0; r < 4; r++) {
+                for (int m = 0; m < 8; m++) out[r][m] = sentinel;
+            }
+            tripi_bfmmla_4rows_m8(
+                (const bfloat16_t *)w_u16[0], (const bfloat16_t *)w_u16[1],
+                (const bfloat16_t *)w_u16[2], (const bfloat16_t *)w_u16[3],
+                (const bfloat16_t *)xp_u16, nk4, mpairs,
+                out[0], out[1], out[2], out[3]
+            );
+            for (int r = 0; r < 4; r++) {
+                for (int m = 0; m < mpairs * 2; m++) {
+                    int mp = m / 2;
+                    int lane = m & 1;
+                    float ref = 0.0f;
+                    for (int g = 0; g < nk4; g++) {
+                        for (int j = 0; j < 4; j++) {
+                            uint32_t wb = (uint32_t)w_u16[r][g * 4 + j] << 16;
+                            uint32_t xb = (uint32_t)xp_u16[(mp * nk4 + g) * 8 + lane * 4 + j] << 16;
+                            float wf, xf;
+                            memcpy(&wf, &wb, sizeof(wf));
+                            memcpy(&xf, &xb, sizeof(xf));
+                            ref += wf * xf;
+                        }
+                    }
+                    EXPECT(fabsf(out[r][m] - ref) <= 1e-4f,
+                           "bfmmla_4rows_m8 mismatch nk4=%d mpairs=%d r=%d m=%d got=%.6f ref=%.6f",
+                           nk4, mpairs, r, m, out[r][m], ref);
+                }
+                for (int m = mpairs * 2; m < 8; m++) {
+                    EXPECT(out[r][m] == sentinel,
+                           "bfmmla_4rows_m8 overwrote inactive lane nk4=%d mpairs=%d r=%d m=%d",
+                           nk4, mpairs, r, m);
+                }
+            }
+        }
+    }
+#endif
+    return 0;
+}
+
 int main(int argc, char **argv) {
     {
         uint32_t abi_got = 0, abi_exp = 0;
@@ -7552,6 +7630,8 @@ int main(int argc, char **argv) {
         { "npu_q4m_packer_byte_exact",    test_npu_q4m_packer },
         { "npu_packers_2b2",              test_npu_packers_2b2 },
         { "strict_board_matrix_7",        test_strict_board_matrix_7 },
+        /* refactor: kernels */
+        { "bfmmla_4rows_m8_parity",       test_bfmmla_4rows_m8 },
     };
 
     printf("=== TriPi Pure-C Test Suite%s ===\n", g_strict_board ? " (--strict-board)" : "");
