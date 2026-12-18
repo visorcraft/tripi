@@ -654,6 +654,7 @@ static int dr_init_from_gguf(TriPiDrafter *dr, const char *gguf_path, const TriP
     int NKV = (int)tripi_gguf_arch_i64(dg, "attention.head_count_kv", NH);
     int HD  = (int)tripi_gguf_arch_i64(dg, "attention.key_length", NH > 0 ? H / NH : 128);
     int B   = (int)tripi_gguf_arch_i64(dg, "block_size", 8);
+    if (B > 8) B = 8; /* DFlash2 NEON USMMLA microkernels run up to M=8 in a single weight pass */
     float eps   = (float)tripi_gguf_arch_f64(dg, "attention.layer_norm_rms_epsilon", 1e-6);
     float theta = (float)tripi_gguf_arch_f64(dg, "rope.freq_base", 10000000.0);
     float emb_scale = (float)tripi_gguf_arch_f64(dg, "embedding_scale", 1.0);

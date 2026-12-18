@@ -746,6 +746,7 @@ int tripi_v2_moe_batch_begin(
         float *xt = M.x_buf + (size_t)t * H;
         tripi_dequant_row(s->tok_embd + (size_t)flat_ids[t] * emb_rb, s->tok_embd_type, H, xt);
         if (inv_emb) v2_hdmd_inverse_row(xt, H);
+        if (s->embd_rms_norm) v2_rmsnorm(xt, NULL, H, s->eps, xt);
     }
     M.prof.calls++;
     M.prof.tokens_exec += (uint64_t)total_n;

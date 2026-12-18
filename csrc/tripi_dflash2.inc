@@ -10,7 +10,7 @@
 // =========================================================================
 
 #define DF_MAX_NL   8
-#define DF_MAX_H    5120
+#define DF_MAX_H    8192
 #define DF_MAX_FF   20480
 #define DF_MAX_B    8
 #define DF_MAX_TOPK 32

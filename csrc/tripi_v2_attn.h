@@ -39,9 +39,16 @@ static inline void v2_rmsnorm(const float *x, const float *w, int H, float eps, 
     float ss = vaddvq_f32(vaddq_f32(acc0, acc1));
     float inv = 1.0f / sqrtf(ss / (float)H + eps);
     float32x4_t vinv = vdupq_n_f32(inv);
-    for (int i = 0; i < H; i += 8) {
-        vst1q_f32(out + i,     vmulq_f32(vmulq_f32(vld1q_f32(x + i),     vinv), vld1q_f32(w + i)));
-        vst1q_f32(out + i + 4, vmulq_f32(vmulq_f32(vld1q_f32(x + i + 4), vinv), vld1q_f32(w + i + 4)));
+    if (w) {
+        for (int i = 0; i < H; i += 8) {
+            vst1q_f32(out + i,     vmulq_f32(vmulq_f32(vld1q_f32(x + i),     vinv), vld1q_f32(w + i)));
+            vst1q_f32(out + i + 4, vmulq_f32(vmulq_f32(vld1q_f32(x + i + 4), vinv), vld1q_f32(w + i + 4)));
+        }
+    } else {
+        for (int i = 0; i < H; i += 8) {
+            vst1q_f32(out + i,     vmulq_f32(vld1q_f32(x + i),     vinv));
+            vst1q_f32(out + i + 4, vmulq_f32(vld1q_f32(x + i + 4), vinv));
+        }
     }
 }
 

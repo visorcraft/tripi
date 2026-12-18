@@ -937,10 +937,11 @@ static int run_dense_27b(TriPiGguf *g, const char *gguf_path, const char *out_di
     }
     int req_align = (hdmd_bs > 1) ? hdmd_bs : 128;
     if (ff_npu <= 0) {
-        if (strcmp(arch, "flung") == 0)         ff_npu = 5760;
-        else if (strcmp(arch, "nanbeige") == 0) ff_npu = 6144;
-        else if (strcmp(arch, "quokka") == 0)   ff_npu = 8192;
-        else                                    ff_npu = is_tern ? 8192 : 9984;
+        if (strcmp(arch, "flung") == 0)             ff_npu = 5760;
+        else if (strcmp(arch, "nanbeige") == 0)     ff_npu = 6144;
+        else if (strcmp(arch, "quokka") == 0)       ff_npu = 8192;
+        else if (strcmp(arch, "muse-glimmer") == 0) ff_npu = 11264;
+        else                                        ff_npu = is_tern ? 8192 : 9984;
     }
     if (nl <= 0 || H <= 0 || FF <= 0 || ff_npu > FF || (ff_npu % req_align) != 0 || (H % 128) != 0 ||
         attn_npu < 0 || (attn_npu > 0 && (attn_npu % 16) != 0) ||
@@ -1247,10 +1248,10 @@ static int run_dense_27b(TriPiGguf *g, const char *gguf_path, const char *out_di
 
         /* Optional attn_npu (GDN attn_gate [+ attn_qkv tail], fused attn_qkv_gate, Full-Attn attn_q[:attn_npu], or FLUNG fused attn_qkv[:attn_npu]) */
         if (attn_npu > 0) {
-            const TriPiGgufTensor *tg = tripi_gguf_find_tensor_fmt(g, "blk.%d.attn_gate.weight", l);
-            const TriPiGgufTensor *tqz = (!tg) ? tripi_gguf_find_tensor_fmt(g, "blk.%d.attn_qkv_gate.weight", l) : NULL;
-            const TriPiGgufTensor *tq_plain = (!tg && !tqz) ? tripi_gguf_find_tensor_fmt(g, "blk.%d.attn_q.weight", l) : NULL;
-            const TriPiGgufTensor *tqkv_plain = (!tg && !tqz && !tq_plain) ? tripi_gguf_find_tensor_fmt(g, "blk.%d.attn_qkv.weight", l) : NULL;
+            const TriPiGgufTensor *tq_plain = tripi_gguf_find_tensor_fmt(g, "blk.%d.attn_q.weight", l);
+            const TriPiGgufTensor *tg = (!tq_plain) ? tripi_gguf_find_tensor_fmt(g, "blk.%d.attn_gate.weight", l) : NULL;
+            const TriPiGgufTensor *tqz = (!tq_plain && !tg) ? tripi_gguf_find_tensor_fmt(g, "blk.%d.attn_qkv_gate.weight", l) : NULL;
+            const TriPiGgufTensor *tqkv_plain = (!tq_plain && !tg && !tqz) ? tripi_gguf_find_tensor_fmt(g, "blk.%d.attn_qkv.weight", l) : NULL;
             bool is_gdn = (tg != NULL || tqz != NULL);
             char anm[64];
             snprintf(anm, sizeof(anm),

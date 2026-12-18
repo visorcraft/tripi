@@ -81,7 +81,7 @@ PUREC_SAN_OBJS := $(patsubst csrc/%.c,$(SAN_OBJ)/%.o,$(PUREC_SRCS))
 TEST_SRCS     := tests/test_json.c tests/test_pld_tok.c tests/test_quant.c \
                  tests/test_stream_io.c tests/test_engine_spec.c tests/test_npu.c \
                  tests/test_mm_recall.c tests/test_serving.c tests/test_smol_engine.c tests/test_smol_serve.c \
-                 tests/test_pixel.c tests/test_pixel_wire.c tests/test_glimmer_tools.c
+                 tests/test_pixel.c tests/test_pixel_wire.c tests/test_glimmer_tools.c tests/test_glimmer.c
 TEST_OBJS     := $(patsubst tests/%.c,$(TEST_OBJ)/%.o,$(TEST_SRCS))
 TEST_SAN_OBJS := $(patsubst tests/%.c,$(SAN_TEST_OBJ)/%.o,$(TEST_SRCS))
 

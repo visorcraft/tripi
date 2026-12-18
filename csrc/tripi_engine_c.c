@@ -385,7 +385,8 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
                strcmp(arch, "qwen35") == 0 || strcmp(arch, "smallthinker") == 0 ||
                strcmp(arch, "lfm2moe") == 0 || strcmp(arch, "minicpm5_moe") == 0 ||
                strcmp(arch, "lfm3") == 0 || strcmp(arch, "nanbeige") == 0 ||
-               strcmp(arch, "quokka") == 0 || strcmp(arch, "zaya1") == 0) {
+               strcmp(arch, "quokka") == 0 || strcmp(arch, "zaya1") == 0 ||
+               strcmp(arch, "muse-glimmer") == 0) {
         target_fam = TRIPI_FAMILY_MOE;
     } else {
         target_fam = TRIPI_FAMILY_DENSE;
@@ -401,7 +402,8 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
 
     /* Resolve evidence-driven defaults: CPU phase, KV dtype, Bounded-KV policy, GPU head */
     bool is_tiny_dense = (target_fam == TRIPI_FAMILY_DENSE && gguf_total_bytes < (1536ULL << 20));
-    bool is_dense27b_arch = (strcmp(arch, "qwen35") == 0 || strcmp(arch, "quokka") == 0 || strcmp(arch, "nanbeige") == 0);
+    bool is_dense27b_arch = (strcmp(arch, "qwen35") == 0 || strcmp(arch, "quokka") == 0 ||
+                             strcmp(arch, "nanbeige") == 0 || strcmp(arch, "muse-glimmer") == 0);
     bool is_dense27b_npu_cand = (target_fam == TRIPI_FAMILY_MOE && ne == 0 && is_dense27b_arch &&
                                  eng->cfg.npu_policy != TRIPI_POLICY_OFF &&
                                  tripi_eng_discover_dense27b_cache(eng, eng->dense27b_dir));
@@ -436,6 +438,7 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
                              strcmp(arch, "qwen35moe") == 0 ||
                              strcmp(arch, "qwen35") == 0 ||
                              strcmp(arch, "quokka") == 0 ||
+                             strcmp(arch, "muse-glimmer") == 0 ||
                              strcmp(arch, "flung") == 0 ||
                              (strcmp(arch, "qwen3moe") == 0 && gguf_total_bytes > (10ULL << 30)));
         eng->cfg.kv_type = prefer_q8_kv ? 1 : 0;

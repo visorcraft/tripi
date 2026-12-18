@@ -247,6 +247,10 @@ typedef struct {
     const uint8_t *output_w;
     int32_t        output_type;
     const TriPiMoeLayer *layers;
+    int32_t        embd_rms_norm;           // 1 = unit-weight RMSNorm on token embeddings before layer 0 (Muse Glimmer)
+    float          post_norm_eps;           // 0.0f = use eps, >0.0f = eps for post_attn_norm / post_ffw_norm (e.g. 1e-8f)
+    float          logit_scale;             // 0.0f or 1.0f = unscaled, else multiply logits by logit_scale
+    float          final_logit_softcapping; // 0.0f = off, else cap * tanh(logit / cap)
 } TriPiMoeSpec;
 
 int     tripi_v2_moe_init(const TriPiMoeSpec *spec);
@@ -428,6 +432,7 @@ void    tripi_v2_moe_dense_attn_wo_cpu(int layer, int n, int wo_npu);
 void    tripi_v2_moe_dense_attn_wo_merge_prep(int layer, int n, int wo_npu, const float *npu_wo_va, float *npu_hin_va);
 void    tripi_v2_moe_dense_ffn_slice(int layer, int n, int ff_lo, int ff_hi);
 void    tripi_v2_moe_dense_merge(int n, const float *npu_dout_va, const float *gpu_dout_opt);
+void    tripi_v2_moe_dense_merge_layer(int layer, int n, const float *npu_dout_va, const float *gpu_dout_opt);
 void    tripi_v2_moe_capture_final_aux(int n);
 void    tripi_v2_moe_capture_aux_at(int aux_id, int n);
 void    tripi_v2_moe_get_all_h_norm(int n, float *out_h_norm);

@@ -209,6 +209,8 @@ int main(int argc, char **argv) {
         { "glimmer_inkling2_tokenizer",   test_glimmer_inkling2_tokenizer },
         { "glimmer_chat_template",        test_glimmer_chat_template },
         { "glimmer_atem_parse_stream",    test_glimmer_atem_parse_and_stream },
+        /* Muse-Glimmer-1.5 core */
+        { "glimmer_math_parity",          test_glimmer_math_parity },
     };
 
     printf("=== TriPi Pure-C Test Suite%s ===\n", g_strict_board ? " (--strict-board)" : "");

@@ -530,6 +530,15 @@ static const BenchTarget TARGETS[] = {
       NULL, NULL, NULL, 8, 768, 0, 0.0f, 0, false, true,  false, false, 0.0, 0, 0, 120, 0, 0, NULL },
     { "pixellm-10m-q8-batch8",        "cpu-batch8",  "pixellm-10m/model.safetensors",
       NULL, NULL, NULL, 8, 768, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 120, 0, 0, NULL },
+    /* 23. Muse-Glimmer-1.5-30B (52L 3:1 SWA+RoPE / Full+NoPE gated attn + sandwich norm + NPU dense-q4t + GPU head + DFlash2) */
+    { "muse-glimmer-1.5-cpu-plain",   "cpu-plain",   "muse-glimmer-1.5/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
+    { "muse-glimmer-1.5-cpu-spec",    "cpu-spec",    "muse-glimmer-1.5/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      NULL, NULL, "muse-glimmer-1.5/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 3, 0, NULL },
+    { "muse-glimmer-1.5-accel-plain", "accel-plain", "muse-glimmer-1.5/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "muse-glimmer-1.5-npu-q4t", NULL, NULL, 7, 2048, 1, 0.12f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
+    { "muse-glimmer-1.5-accel-spec",  "accel-spec",  "muse-glimmer-1.5/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "muse-glimmer-1.5-npu-q4t", NULL, "muse-glimmer-1.5/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", 7, 2048, 1, 0.12f, 0, false, false, false, false, 0.0, 0, 0, 128, 3, 0, NULL },
 };
 
 static const char PROMPT_PIXELLM[] = "Hello ";

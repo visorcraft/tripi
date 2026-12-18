@@ -99,5 +99,7 @@ int test_pixel_wire_engine_and_limits(void);
 int test_glimmer_inkling2_tokenizer(void);
 int test_glimmer_chat_template(void);
 int test_glimmer_atem_parse_and_stream(void);
+/* Muse-Glimmer-1.5 core */
+int test_glimmer_math_parity(void);
 
 #endif /* TRIPI_TEST_HARNESS_H */

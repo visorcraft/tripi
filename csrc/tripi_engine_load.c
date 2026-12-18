@@ -949,8 +949,9 @@ int tripi_eng_load_moe_family(TriPiEngine *eng) {
     int router_type = 0, router_hidden = 0;
     const bool is_lfm3     = (strcmp(arch, "lfm3") == 0);
     const bool is_nanbeige = (strcmp(arch, "nanbeige") == 0);
-    const bool is_quokka   = (strcmp(arch, "quokka") == 0);
-    const bool is_zaya1    = (strcmp(arch, "zaya1") == 0);
+    const bool is_quokka       = (strcmp(arch, "quokka") == 0);
+    const bool is_zaya1        = (strcmp(arch, "zaya1") == 0);
+    const bool is_muse_glimmer = (strcmp(arch, "muse-glimmer") == 0);
 
     if (strcmp(arch, "smallthinker") == 0) {
         pre_attn_router = 1;
@@ -976,6 +977,10 @@ int tripi_eng_load_moe_family(TriPiEngine *eng) {
         router_type   = 1; /* Nonlinear cross-layer EDA router with 17th skip-expert class */
         router_hidden = (int)tripi_gguf_arch_i64(g, "router_hidden_size", 256);
         norm_topk     = 0;
+    } else if (is_muse_glimmer) {
+        rope_type    = 0; /* NORM interleaved pairs (LLAMA_ROPE_TYPE_NORM) */
+        attn_q_gated = 2; /* separate [NH*HD, H] attn_gate.weight */
+        swa_win      = (int)tripi_gguf_arch_i64(g, "attention.sliding_window", 2048);
     } else if (strcmp(arch, "minicpm5_moe") == 0) {
         attn_q_gated = 2;
         int gf = (int)tripi_gguf_arch_i64(g, "expert_gating_func", 2);
@@ -995,13 +1000,13 @@ int tripi_eng_load_moe_family(TriPiEngine *eng) {
         }
     }
 
-    const TriPiGgufKv *kv_swa_pat = is_lfm3 ? tripi_gguf_arch_kv(g, "attention.sliding_window_pattern") : NULL;
+    const TriPiGgufKv *kv_swa_pat = (is_lfm3 || is_muse_glimmer) ? tripi_gguf_arch_kv(g, "attention.sliding_window_pattern") : NULL;
     const char *q35_pa = getenv("TRIPI_QWEN35_PACK_ATTN");
     bool q35_auto_pa = (strcmp(arch, "qwen35") == 0 && eng->plan.mem.file_map_bytes > 0 &&
                         eng->plan.mem.file_map_bytes <= (4ULL << 30));
     bool do_pack_attn = (eng->cfg.pack_attn >= 0) ? (eng->cfg.pack_attn != 0) :
                         (q35_pa && q35_pa[0] ? (atoi(q35_pa) != 0) :
-                         ((strcmp(arch, "qwen35") != 0 && !is_quokka) || q35_auto_pa));
+                         ((strcmp(arch, "qwen35") != 0 && !is_quokka && !is_muse_glimmer) || q35_auto_pa));
     bool do_pack_experts = (eng->cfg.pack_experts >= 0) ? (eng->cfg.pack_experts != 0) : (strcmp(arch, "lfm2moe") == 0);
     eng->leading_dense   = leading_dense;
     bool pack_q3k        = (strcmp(arch, "smallthinker") == 0);
@@ -1228,7 +1233,7 @@ int tripi_eng_load_moe_family(TriPiEngine *eng) {
             MAYBE_ADD_TQ1(tg, &L->wgate_exps, &L->tgate);
             MAYBE_ADD_TQ1(tu, &L->wup_exps,   &L->tup);
             MAYBE_ADD_TQ1(td, &L->wdown_exps, &L->tdown);
-            if (do_pack_attn && strcmp(arch, "qwen35") != 0 && !is_quokka) {
+            if (do_pack_attn && strcmp(arch, "qwen35") != 0 && !is_quokka && !is_muse_glimmer) {
                 if (tg->ggml_type != 29) pack_batch_add(&pbatch, tg->ggml_type, tg->ptr, (int)tg->dims[1], (int)tg->dims[0], 1, 0, &L->wgate_pf_exps, &L->tgate_pf, NULL);
                 if (tu->ggml_type != 29) pack_batch_add(&pbatch, tu->ggml_type, tu->ptr, (int)tu->dims[1], (int)tu->dims[0], 1, 0, &L->wup_pf_exps,   &L->tup_pf,   NULL);
                 if (td->ggml_type != 29) pack_batch_add(&pbatch, td->ggml_type, td->ptr, (int)td->dims[1], (int)td->dims[0], 1, 0, &L->wdown_pf_exps, &L->tdown_pf, NULL);
@@ -1337,12 +1342,12 @@ int tripi_eng_load_moe_family(TriPiEngine *eng) {
             }
         }
 
-        if (is_lfm3 && swa_win > 0 && kv_swa_pat && kv_swa_pat->vtype == TRIPI_GGUF_TYPE_ARRAY && (uint64_t)l < kv_swa_pat->v.arr.count) {
+        if ((is_lfm3 || is_muse_glimmer) && swa_win > 0 && kv_swa_pat && kv_swa_pat->vtype == TRIPI_GGUF_TYPE_ARRAY && (uint64_t)l < kv_swa_pat->v.arr.count) {
             L->is_swa = (tripi_gguf_arr_i64(&kv_swa_pat->v.arr, (uint64_t)l) != 0) ? 1 : 0;
         } else {
-            L->is_swa = (strcmp(arch, "smallthinker") == 0 && swa_win > 0 && (l % 4 != 3)) ? 1 : 0;
+            L->is_swa = ((strcmp(arch, "smallthinker") == 0 || is_muse_glimmer) && swa_win > 0 && (l % 4 != 3)) ? 1 : 0;
         }
-        L->use_rope = 1;
+        L->use_rope = is_muse_glimmer ? L->is_swa : 1;
     }
 #undef MAYBE_ADD_TQ1
 #undef MAYBE_ADD_TQ1_SLICE
@@ -1396,6 +1401,12 @@ int tripi_eng_load_moe_family(TriPiEngine *eng) {
     sp->router_hidden = router_hidden;
     if (is_lfm3) {
         sp->rope_freq_factors = keep_f32_tensor(&eng->keep, g, "rope_freqs.weight");
+    }
+    if (is_muse_glimmer) {
+        sp->embd_rms_norm           = 1;
+        sp->post_norm_eps           = 1e-8f;
+        sp->logit_scale             = (float)tripi_gguf_arch_f64(g, "logit_scale", 1.0);
+        sp->final_logit_softcapping = (float)tripi_gguf_arch_f64(g, "final_logit_softcapping", 0.0);
     }
     if (is_zaya1) {
         sp->res_scale_in_w = keep_f32_tensor(&eng->keep, g, "res_scale_in.weight");

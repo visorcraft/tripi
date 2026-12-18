@@ -314,7 +314,7 @@ static int dense27b_run_layer(
             return -11;
         }
     }
-    tripi_v2_moe_dense_merge(n, va_dout, NULL);
+    tripi_v2_moe_dense_merge_layer(l_m, n, va_dout, NULL);
     r->stats.merge_s += (mono_sec() - tb1);
     r->stats.layers_run++;
 
@@ -644,7 +644,7 @@ int tripi_dense27b_batch_forward(
                 return -11;
             }
         }
-        tripi_v2_moe_dense_merge(total_n, va_dout, NULL);
+        tripi_v2_moe_dense_merge_layer(l, total_n, va_dout, NULL);
         r->stats.merge_s += (mono_sec() - tb1);
         r->stats.layers_run++;
         if (tripi_v2_moe_get_last_error() != 0) {

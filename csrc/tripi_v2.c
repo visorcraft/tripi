@@ -7732,8 +7732,9 @@ static void v2_moe_run_layer_attn_ex(int l, int n, int pos0, const int32_t *earl
         }
     } else {
         if (L->post_attn_norm) {
+            const float pn_eps = (s->post_norm_eps > 0.0f) ? s->post_norm_eps : s->eps;
             for (int t = 0; t < n; t++) {
-                v2_rmsnorm(M.o_buf + (size_t)t * H, L->post_attn_norm, H, s->eps, M.o_buf + (size_t)t * H);
+                v2_rmsnorm(M.o_buf + (size_t)t * H, L->post_attn_norm, H, pn_eps, M.o_buf + (size_t)t * H);
             }
         }
         for (int i = 0; i < n * H; i += 4) {
@@ -8166,8 +8167,9 @@ static void v2_moe_run_single_layer(
         }
         v2_linear_batch(wd, td, H, dff, n, M.dense_gate, M.o_buf, H);
         if (L->post_ffw_norm) {
+            const float pn_eps = (s->post_norm_eps > 0.0f) ? s->post_norm_eps : s->eps;
             for (int t = 0; t < n; t++) {
-                v2_rmsnorm(M.o_buf + (size_t)t * H, L->post_ffw_norm, H, s->eps, M.o_buf + (size_t)t * H);
+                v2_rmsnorm(M.o_buf + (size_t)t * H, L->post_ffw_norm, H, pn_eps, M.o_buf + (size_t)t * H);
             }
         }
         for (int i = 0; i < n * H; i += 4) {
@@ -8394,12 +8396,19 @@ static void v2_moe_forward_chunk_ex(const int32_t *ids, const float *embeds_opt,
 
     if (embeds_opt) {
         memcpy(M.x_buf, embeds_opt, (size_t)n * H * sizeof(float));
+        if (s->embd_rms_norm) {
+            for (int t = 0; t < n; t++) {
+                float *xt = M.x_buf + (size_t)t * H;
+                v2_rmsnorm(xt, NULL, H, s->eps, xt);
+            }
+        }
     } else {
         const int inv_emb = (M.hdmd_block_size > 0 && (M.hdmd_global_mask & TRIPI_HDMD_EMBD));
         for (int t = 0; t < n; t++) {
             float *xt = M.x_buf + (size_t)t * H;
             tripi_dequant_row(s->tok_embd + (size_t)ids[t] * emb_rb, s->tok_embd_type, H, xt);
             if (inv_emb) v2_hdmd_inverse_row(xt, H);
+            if (s->embd_rms_norm) v2_rmsnorm(xt, NULL, H, s->eps, xt);
         }
     }
     v2_zaya_apply_res_scale_in(n);
@@ -8602,6 +8611,15 @@ void tripi_v2_moe_logits(const float *h_normed, float *out_logits) {
     float h_rot[V2_MAX_K];
     const float *h_in = v2_hdmd_prep_head_row(h_normed, h_rot, s->H);
     v2_run_head_slice(s->output_w, s->output_type, s->vocab, s->H, h_in, 0, s->vocab, NULL, out_logits);
+    if (s->logit_scale > 0.0f && s->logit_scale != 1.0f) {
+        const float ls = s->logit_scale;
+        for (int i = 0; i < s->vocab; i++) out_logits[i] *= ls;
+    }
+    if (s->final_logit_softcapping > 0.0f) {
+        const float cap = s->final_logit_softcapping;
+        const float inv_cap = 1.0f / cap;
+        for (int i = 0; i < s->vocab; i++) out_logits[i] = cap * tanhf(out_logits[i] * inv_cap);
+    }
 }
 
 // ============================================================================
@@ -8873,6 +8891,7 @@ void tripi_v2_moe_embed_batch(const int32_t *ids, int n) {
         float *xt = M.x_buf + (size_t)t * H;
         tripi_dequant_row(s->tok_embd + (size_t)ids[t] * emb_rb, s->tok_embd_type, H, xt);
         if (inv_emb) v2_hdmd_inverse_row(xt, H);
+        if (s->embd_rms_norm) v2_rmsnorm(xt, NULL, H, s->eps, xt);
     }
     v2_zaya_apply_res_scale_in(n);
 }
@@ -8880,6 +8899,12 @@ void tripi_v2_moe_embed_batch(const int32_t *ids, int n) {
 void tripi_v2_moe_embed_override(const float *embeds, int n) {
     M.last_chunk_n = n;
     memcpy(M.x_buf, embeds, (size_t)n * M.spec.H * sizeof(float));
+    if (M.spec.embd_rms_norm) {
+        for (int t = 0; t < n; t++) {
+            float *xt = M.x_buf + (size_t)t * M.spec.H;
+            v2_rmsnorm(xt, NULL, M.spec.H, M.spec.eps, xt);
+        }
+    }
     v2_zaya_apply_res_scale_in(n);
 }
 
@@ -9317,6 +9342,11 @@ void tripi_v2_moe_dense_attn_cpu(int layer, int n, int pos0, int attn_npu) {
             v2_linear_batch(wq + q_off_b, tq, rem_q, H, n,
                             (lmask & TRIPI_HDMD_WQ) ? M.hdmd_buf : M.h_buf, dst_q, tot_q);
         }
+        if (s->attn_q_gated == 2 && L->wattn_gate) {
+            const uint8_t *wg_a = (n > 1 && L->wattn_gate_pf) ? L->wattn_gate_pf : L->wattn_gate;
+            const int      tg_a = (n > 1 && L->wattn_gate_pf) ? L->tattn_gate_pf : L->tattn_gate;
+            v2_linear_batch(wg_a, tg_a, q_dim, H, n, M.h_buf, M.gdn_z, q_dim);
+        }
         v2_linear_batch(wk, tk, kv_dim, H, n, (lmask & TRIPI_HDMD_WK) ? M.hdmd_buf : M.h_buf, M.k_buf, kv_dim);
         v2_linear_batch(wv, tv, kv_dim, H, n, (lmask & TRIPI_HDMD_WV) ? M.hdmd_buf : M.h_buf, M.v_buf, kv_dim);
         const float *rc = (L->is_swa && M.rope_cos_swa) ? M.rope_cos_swa : M.rope_cos;
@@ -9473,6 +9503,12 @@ static void v2_dense_attn_post_npu(
     const int      to = (n > 1 && L->wo_pf) ? L->to_pf : L->to;
     v2_linear_batch(wo, to, H, wo_k, n, o_in, M.o_buf, H);
     v2_moe_apply_solospec_lora(l_w, o_in, wo_k, n, M.o_buf, H);
+    if (L->post_attn_norm) {
+        const float pn_eps = (s->post_norm_eps > 0.0f) ? s->post_norm_eps : s->eps;
+        for (int t = 0; t < n; t++) {
+            v2_rmsnorm(M.o_buf + (size_t)t * H, L->post_attn_norm, H, pn_eps, M.o_buf + (size_t)t * H);
+        }
+    }
     const int do_hdmd = (lmask & (TRIPI_HDMD_GATE | TRIPI_HDMD_UP)) ? 1 : 0;
     V2DenseNormHdmdCopyCtx nc = {
         M.x_buf, M.o_buf, NULL, 0, 1, L->ffn_norm, M.h_buf, M.hdmd_buf,
@@ -9519,10 +9555,24 @@ void tripi_v2_moe_dense_attn_wo_merge_prep(int layer, int n, int wo_npu, const f
     const int H = s->H;
     const uint32_t lmask = v2_hdmd_layer_mask(l_w);
     const int do_hdmd = (lmask & (TRIPI_HDMD_GATE | TRIPI_HDMD_UP)) ? 1 : 0;
+    const int do_inval = v2_npu_nc_maint_enabled();
+    if (L->post_attn_norm) {
+        if (wo_npu > 0 && npu_wo_va) {
+            V2BurstReadCtx bc = { M.o_buf, npu_wo_va, n, wo_npu, H, do_inval };
+            if (n * wo_npu >= 4096 && P.nt > 1) v2_parallel(v2_burst_read_task, &bc);
+            else v2_burst_read_task(0, 1, &bc);
+        }
+        const float pn_eps = (s->post_norm_eps > 0.0f) ? s->post_norm_eps : s->eps;
+        for (int t = 0; t < n; t++) {
+            v2_rmsnorm(M.o_buf + (size_t)t * H, L->post_attn_norm, H, pn_eps, M.o_buf + (size_t)t * H);
+        }
+        wo_npu = 0;
+        npu_wo_va = NULL;
+    }
     V2DenseNormHdmdCopyCtx nc = {
         M.x_buf, M.o_buf, (wo_npu > 0) ? npu_wo_va : NULL, wo_npu, 1, L->ffn_norm, M.h_buf, M.hdmd_buf,
         do_hdmd ? v2_hdmd_find_signs(H) : NULL, M.hdmd_block_size, do_hdmd, do_hdmd,
-        npu_hin_va, n, H, s->eps, v2_npu_nc_maint_enabled()
+        npu_hin_va, n, H, s->eps, do_inval
     };
     if (n >= 4 && P.nt > 1) v2_parallel(v2_dense_norm_hdmd_copy_task, &nc);
     else                    v2_dense_norm_hdmd_copy_task(0, 1, &nc);
@@ -9690,6 +9740,39 @@ void tripi_v2_moe_dense_merge(int n, const float *npu_dout_va, const float *gpu_
     V2DenseMergeCtx mc = { M.x_buf, M.o_buf, npu_dout_va, gpu_dout_opt, tot, v2_npu_nc_maint_enabled() };
     if (tot >= 4096 && P.nt > 1) v2_parallel(v2_dense_merge_task, &mc);
     else v2_dense_merge_task(0, 1, &mc);
+}
+
+void tripi_v2_moe_dense_merge_layer(int layer, int n, const float *npu_dout_va, const float *gpu_dout_opt) {
+    const TriPiMoeSpec *s = &M.spec;
+    const int l_w = v2_moe_phys_layer(layer);
+    const TriPiMoeLayer *L = &M.layers[l_w];
+    if (!L->post_ffw_norm) {
+        tripi_v2_moe_dense_merge(n, npu_dout_va, gpu_dout_opt);
+        return;
+    }
+    const int H = s->H;
+    const int tot = n * H;
+    const int do_inval = v2_npu_nc_maint_enabled();
+    if (npu_dout_va && do_inval) {
+        uintptr_t a = (uintptr_t)npu_dout_va & ~(uintptr_t)63;
+        uintptr_t end = ((uintptr_t)(npu_dout_va + tot) + 63) & ~(uintptr_t)63;
+        for (uintptr_t p0 = a; p0 < end; p0 += 64) __asm__ volatile("dc civac, %0" :: "r"(p0) : "memory");
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    if (npu_dout_va && gpu_dout_opt) {
+        for (int i = 0; i < tot; i++) M.o_buf[i] += npu_dout_va[i] + gpu_dout_opt[i];
+    } else if (npu_dout_va) {
+        for (int i = 0; i < tot; i++) M.o_buf[i] += npu_dout_va[i];
+    } else if (gpu_dout_opt) {
+        for (int i = 0; i < tot; i++) M.o_buf[i] += gpu_dout_opt[i];
+    }
+    const float pn_eps = (s->post_norm_eps > 0.0f) ? s->post_norm_eps : s->eps;
+    for (int t = 0; t < n; t++) {
+        v2_rmsnorm(M.o_buf + (size_t)t * H, L->post_ffw_norm, H, pn_eps, M.o_buf + (size_t)t * H);
+    }
+    for (int i = 0; i < tot; i += 4) {
+        vst1q_f32(M.x_buf + i, vaddq_f32(vld1q_f32(M.x_buf + i), vld1q_f32(M.o_buf + i)));
+    }
 }
 
 void tripi_v2_moe_capture_final_aux(int n) {
@@ -9992,8 +10075,9 @@ int tripi_v2_moe_cpu_layer_prep_npu_ex(
         }
     } else {
         if (L->post_attn_norm) {
+            const float pn_eps = (s->post_norm_eps > 0.0f) ? s->post_norm_eps : s->eps;
             for (int t = 0; t < n; t++) {
-                v2_rmsnorm(M.o_buf + (size_t)t * H, L->post_attn_norm, H, s->eps, M.o_buf + (size_t)t * H);
+                v2_rmsnorm(M.o_buf + (size_t)t * H, L->post_attn_norm, H, pn_eps, M.o_buf + (size_t)t * H);
             }
         }
         for (int i = 0; i < n * H; i += 4) {

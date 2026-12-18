@@ -537,6 +537,7 @@ bool tripi_eng_discover_dense27b_cache(const TriPiEngine *eng, char out_dir[1024
     bool is_qwen35_9b = (strcmp(arch, "qwen35") == 0 && exp_nl == 32 && exp_H == 4096 && exp_FF == 12288);
     const char *sub = (strcmp(arch, "quokka") == 0) ? "matilda-quokka-1-npu-q4t"
                     : (strcmp(arch, "nanbeige") == 0) ? "nanbeige4.3-3b-npu-q4t"
+                    : (strcmp(arch, "muse-glimmer") == 0) ? "muse-glimmer-1.5-npu-q4t"
                     : (strcmp(arch, "flung") == 0) ? "flung-8b-npu-q4t"
                     : (is_tq1 ? "loyal-6gb-npu-tern"
                     : (is_pq2 ? "bonsai25-27b-npu-tern-v3"
