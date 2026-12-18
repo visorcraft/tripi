@@ -1430,6 +1430,75 @@ static void worker_run_head(WorkerState *w, int is_a520) {
 // =========================================================================
 // WORKER KERNEL 2: In-Chain NPU <-> CPU FFN Co-Execution (Q8_0, M=1..8)
 // =========================================================================
+static inline void chain_quant_g128_rb_fast(
+    const __fp16 *am_rb, int rb, int g, int n_g128, int K, int nb, int do_gpu,
+    int8_t *xq_i8mm, float *xs_us, float *xsum_us, int8_t *gpu_xq, float *gpu_xs
+) {
+    int mp_base = rb * 6;
+    float16x8_t mx01[3] = { vdupq_n_f16(0), vdupq_n_f16(0), vdupq_n_f16(0) };
+    float16x8_t mx23[3] = { vdupq_n_f16(0), vdupq_n_f16(0), vdupq_n_f16(0) };
+    for (int q = 0; q < 32; q++) {
+        const __fp16 *pq = am_rb + (size_t)q * 48;
+        mx01[0] = vmaxq_f16(mx01[0], vabsq_f16(vld1q_f16(pq +  0)));
+        mx23[0] = vmaxq_f16(mx23[0], vabsq_f16(vld1q_f16(pq +  8)));
+        mx01[1] = vmaxq_f16(mx01[1], vabsq_f16(vld1q_f16(pq + 16)));
+        mx23[1] = vmaxq_f16(mx23[1], vabsq_f16(vld1q_f16(pq + 24)));
+        mx01[2] = vmaxq_f16(mx01[2], vabsq_f16(vld1q_f16(pq + 32)));
+        mx23[2] = vmaxq_f16(mx23[2], vabsq_f16(vld1q_f16(pq + 40)));
+    }
+    for (int rq = 0; rq < 3; rq++) {
+        float scs[4];
+        scs[0] = vmaxvq_f32(vcvt_f32_f16(vget_low_f16(mx01[rq])))  / 127.0f;
+        scs[1] = vmaxvq_f32(vcvt_f32_f16(vget_high_f16(mx01[rq]))) / 127.0f;
+        scs[2] = vmaxvq_f32(vcvt_f32_f16(vget_low_f16(mx23[rq])))  / 127.0f;
+        scs[3] = vmaxvq_f32(vcvt_f32_f16(vget_high_f16(mx23[rq]))) / 127.0f;
+        for (int pair = 0; pair < 2; pair++) {
+            float sc0 = scs[pair * 2], sc1 = scs[pair * 2 + 1];
+            float32x4_t vi0 = vdupq_n_f32(sc0 > 0.0f ? (1.0f / sc0) : 0.0f);
+            float32x4_t vi1 = vdupq_n_f32(sc1 > 0.0f ? (1.0f / sc1) : 0.0f);
+            int mp_g = mp_base + rq * 2 + pair;
+            int m0_g = rb * 12 + rq * 4 + pair * 2;
+            int8_t *gx0 = do_gpu ? (gpu_xq + (size_t)m0_g * K + (size_t)g * 128) : NULL;
+            int8_t *gx1 = do_gpu ? (gpu_xq + (size_t)(m0_g + 1) * K + (size_t)g * 128) : NULL;
+            int32_t s0 = 0, s1 = 0;
+            const __fp16 *pr_base = am_rb + (size_t)rq * 16 + pair * 8;
+            for (int sb = 0; sb < 4; sb++) {
+                int b = g * 4 + sb;
+                int8_t *dst = xq_i8mm + ((size_t)mp_g * nb + b) * 64;
+                for (int c = 0; c < 4; c++) {
+                    int q0 = sb * 8 + c * 2;
+                    const __fp16 *pa = pr_base + (size_t)q0 * 48;
+                    float16x8_t ha = vld1q_f16(pa), hb = vld1q_f16(pa + 48);
+                    int32x4_t i0a = vcvtnq_s32_f32(vmulq_f32(vcvt_f32_f16(vget_low_f16(ha)), vi0));
+                    int32x4_t i0b = vcvtnq_s32_f32(vmulq_f32(vcvt_f32_f16(vget_low_f16(hb)), vi0));
+                    int8x8_t q_0 = vqmovn_s16(vcombine_s16(vqmovn_s32(i0a), vqmovn_s32(i0b)));
+                    int32x4_t i1a = vcvtnq_s32_f32(vmulq_f32(vcvt_f32_f16(vget_high_f16(ha)), vi1));
+                    int32x4_t i1b = vcvtnq_s32_f32(vmulq_f32(vcvt_f32_f16(vget_high_f16(hb)), vi1));
+                    int8x8_t q_1 = vqmovn_s16(vcombine_s16(vqmovn_s32(i1a), vqmovn_s32(i1b)));
+                    vst1q_s8(dst + c * 16, vcombine_s8(q_0, q_1));
+                    s0 += vaddlv_s8(q_0);
+                    s1 += vaddlv_s8(q_1);
+                    if (do_gpu) {
+                        vst1_s8(gx0 + sb * 32 + c * 8, q_0);
+                        vst1_s8(gx1 + sb * 32 + c * 8, q_1);
+                    }
+                }
+            }
+            float sum0 = (float)s0 * sc0, sum1 = (float)s1 * sc1;
+            float *xu = xs_us + ((size_t)mp_g * n_g128 + g) * 4;
+            xu[0] = sc0; xu[1] = sc1; xu[2] = sc0; xu[3] = sc1;
+            float *xsm = xsum_us + ((size_t)mp_g * n_g128 + g) * 4;
+            xsm[0] = -8.0f * sum0; xsm[1] = -8.0f * sum1; xsm[2] = -8.0f * sum0; xsm[3] = -8.0f * sum1;
+            if (do_gpu) {
+                float *gxs0 = gpu_xs + ((size_t)m0_g * n_g128 + g) * 2;
+                gxs0[0] = sc0; gxs0[1] = -8.0f * sum0;
+                float *gxs1 = gpu_xs + ((size_t)(m0_g + 1) * n_g128 + g) * 2;
+                gxs1[0] = sc1; gxs1[1] = -8.0f * sum1;
+            }
+        }
+    }
+}
+
 static inline void chain_prep_a_g128_one(const TriPiChainStep *st, int g, int nrb, int n_g128, int K, int nb) {
     size_t sl_bytes = (size_t)nrb * 3072;
     const uint8_t *src = (const uint8_t *)st->a_mir + (size_t)g * sl_bytes;
@@ -1445,69 +1514,11 @@ static inline void chain_prep_a_g128_one(const TriPiChainStep *st, int g, int nr
     int do_gpu = (st->gpu_N > 0 && S.use_gpu_chain);
     for (int rb = 0; rb < nrb; rb++) {
         const __fp16 *am_rb = (const __fp16 *)local_a + (size_t)rb * 1536;
-        int mp_base = rb * 6;
-        float16x8_t mx01[3] = { vdupq_n_f16(0), vdupq_n_f16(0), vdupq_n_f16(0) };
-        float16x8_t mx23[3] = { vdupq_n_f16(0), vdupq_n_f16(0), vdupq_n_f16(0) };
-        for (int q = 0; q < 32; q++) {
-            const __fp16 *pq = am_rb + (size_t)q * 48;
-            mx01[0] = vmaxq_f16(mx01[0], vabsq_f16(vld1q_f16(pq +  0)));
-            mx23[0] = vmaxq_f16(mx23[0], vabsq_f16(vld1q_f16(pq +  8)));
-            mx01[1] = vmaxq_f16(mx01[1], vabsq_f16(vld1q_f16(pq + 16)));
-            mx23[1] = vmaxq_f16(mx23[1], vabsq_f16(vld1q_f16(pq + 24)));
-            mx01[2] = vmaxq_f16(mx01[2], vabsq_f16(vld1q_f16(pq + 32)));
-            mx23[2] = vmaxq_f16(mx23[2], vabsq_f16(vld1q_f16(pq + 40)));
-        }
-        for (int rq = 0; rq < 3; rq++) {
-            float scs[4];
-            scs[0] = vmaxvq_f32(vcvt_f32_f16(vget_low_f16(mx01[rq])))  / 127.0f;
-            scs[1] = vmaxvq_f32(vcvt_f32_f16(vget_high_f16(mx01[rq]))) / 127.0f;
-            scs[2] = vmaxvq_f32(vcvt_f32_f16(vget_low_f16(mx23[rq])))  / 127.0f;
-            scs[3] = vmaxvq_f32(vcvt_f32_f16(vget_high_f16(mx23[rq]))) / 127.0f;
-            for (int pair = 0; pair < 2; pair++) {
-                float sc0 = scs[pair * 2], sc1 = scs[pair * 2 + 1];
-                float32x4_t vi0 = vdupq_n_f32(sc0 > 0.0f ? (1.0f / sc0) : 0.0f);
-                float32x4_t vi1 = vdupq_n_f32(sc1 > 0.0f ? (1.0f / sc1) : 0.0f);
-                int mp_g = mp_base + rq * 2 + pair;
-                int m0_g = rb * 12 + rq * 4 + pair * 2;
-                int8_t *gx0 = do_gpu ? ((int8_t *)S.gc_xq.map + (size_t)m0_g * K + (size_t)g * 128) : NULL;
-                int8_t *gx1 = do_gpu ? ((int8_t *)S.gc_xq.map + (size_t)(m0_g + 1) * K + (size_t)g * 128) : NULL;
-                int32_t s0 = 0, s1 = 0;
-                const __fp16 *pr_base = am_rb + (size_t)rq * 16 + pair * 8;
-                for (int sb = 0; sb < 4; sb++) {
-                    int b = g * 4 + sb;
-                    int8_t *dst = S.chain_xq_i8mm + ((size_t)mp_g * nb + b) * 64;
-                    for (int c = 0; c < 4; c++) {
-                        int q0 = sb * 8 + c * 2;
-                        const __fp16 *pa = pr_base + (size_t)q0 * 48;
-                        float16x8_t ha = vld1q_f16(pa), hb = vld1q_f16(pa + 48);
-                        int32x4_t i0a = vcvtnq_s32_f32(vmulq_f32(vcvt_f32_f16(vget_low_f16(ha)), vi0));
-                        int32x4_t i0b = vcvtnq_s32_f32(vmulq_f32(vcvt_f32_f16(vget_low_f16(hb)), vi0));
-                        int8x8_t q_0 = vqmovn_s16(vcombine_s16(vqmovn_s32(i0a), vqmovn_s32(i0b)));
-                        int32x4_t i1a = vcvtnq_s32_f32(vmulq_f32(vcvt_f32_f16(vget_high_f16(ha)), vi1));
-                        int32x4_t i1b = vcvtnq_s32_f32(vmulq_f32(vcvt_f32_f16(vget_high_f16(hb)), vi1));
-                        int8x8_t q_1 = vqmovn_s16(vcombine_s16(vqmovn_s32(i1a), vqmovn_s32(i1b)));
-                        vst1q_s8(dst + c * 16, vcombine_s8(q_0, q_1));
-                        s0 += vaddlv_s8(q_0);
-                        s1 += vaddlv_s8(q_1);
-                        if (do_gpu) {
-                            vst1_s8(gx0 + sb * 32 + c * 8, q_0);
-                            vst1_s8(gx1 + sb * 32 + c * 8, q_1);
-                        }
-                    }
-                }
-                float sum0 = (float)s0 * sc0, sum1 = (float)s1 * sc1;
-                float *xu = S.chain_xs_us + ((size_t)mp_g * n_g128 + g) * 4;
-                xu[0] = sc0; xu[1] = sc1; xu[2] = sc0; xu[3] = sc1;
-                float *xsm = S.chain_xsum_us + ((size_t)mp_g * n_g128 + g) * 4;
-                xsm[0] = -8.0f * sum0; xsm[1] = -8.0f * sum1; xsm[2] = -8.0f * sum0; xsm[3] = -8.0f * sum1;
-                if (do_gpu) {
-                    float *gxs0 = (float *)S.gc_xs.map + ((size_t)m0_g * n_g128 + g) * 2;
-                    gxs0[0] = sc0; gxs0[1] = -8.0f * sum0;
-                    float *gxs1 = (float *)S.gc_xs.map + ((size_t)(m0_g + 1) * n_g128 + g) * 2;
-                    gxs1[0] = sc1; gxs1[1] = -8.0f * sum1;
-                }
-            }
-        }
+        chain_quant_g128_rb_fast(
+            am_rb, rb, g, n_g128, K, nb, do_gpu,
+            S.chain_xq_i8mm, S.chain_xs_us, S.chain_xsum_us,
+            (int8_t *)S.gc_xq.map, (float *)S.gc_xs.map
+        );
     }
 }
 
@@ -1619,70 +1630,12 @@ static void chain_prep_a(const TriPiChainStep *st, int tid, int nt) {
                 const __fp16 *am_rb = (const __fp16 *)local_a + (size_t)rb * 1536;
                 int mp_base = rb * 6;
                 if ((st->fmt == 1 || st->fmt == 3) && S.fast_prep) {
-                    // Zero-buffer NEON FP16-max + single-pass direct-interleave quantize (0 stack row_f/row_q!)
-                    float16x8_t mx01[3] = { vdupq_n_f16(0), vdupq_n_f16(0), vdupq_n_f16(0) };
-                    float16x8_t mx23[3] = { vdupq_n_f16(0), vdupq_n_f16(0), vdupq_n_f16(0) };
-                    for (int q = 0; q < 32; q++) {
-                        const __fp16 *pq = am_rb + (size_t)q * 48;
-                        mx01[0] = vmaxq_f16(mx01[0], vabsq_f16(vld1q_f16(pq +  0)));
-                        mx23[0] = vmaxq_f16(mx23[0], vabsq_f16(vld1q_f16(pq +  8)));
-                        mx01[1] = vmaxq_f16(mx01[1], vabsq_f16(vld1q_f16(pq + 16)));
-                        mx23[1] = vmaxq_f16(mx23[1], vabsq_f16(vld1q_f16(pq + 24)));
-                        mx01[2] = vmaxq_f16(mx01[2], vabsq_f16(vld1q_f16(pq + 32)));
-                        mx23[2] = vmaxq_f16(mx23[2], vabsq_f16(vld1q_f16(pq + 40)));
-                    }
                     int do_gpu = (st->gpu_N > 0 && S.use_gpu_chain);
-                    for (int rq = 0; rq < 3; rq++) {
-                        float scs[4];
-                        scs[0] = vmaxvq_f32(vcvt_f32_f16(vget_low_f16(mx01[rq])))  / 127.0f;
-                        scs[1] = vmaxvq_f32(vcvt_f32_f16(vget_high_f16(mx01[rq]))) / 127.0f;
-                        scs[2] = vmaxvq_f32(vcvt_f32_f16(vget_low_f16(mx23[rq])))  / 127.0f;
-                        scs[3] = vmaxvq_f32(vcvt_f32_f16(vget_high_f16(mx23[rq]))) / 127.0f;
-                        for (int pair = 0; pair < 2; pair++) {
-                            float sc0 = scs[pair * 2], sc1 = scs[pair * 2 + 1];
-                            float32x4_t vi0 = vdupq_n_f32(sc0 > 0.0f ? (1.0f / sc0) : 0.0f);
-                            float32x4_t vi1 = vdupq_n_f32(sc1 > 0.0f ? (1.0f / sc1) : 0.0f);
-                            int mp_g = mp_base + rq * 2 + pair;
-                            int m0_g = rb * 12 + rq * 4 + pair * 2;
-                            int8_t *gx0 = do_gpu ? ((int8_t *)S.gc_xq.map + (size_t)m0_g * K + (size_t)g * 128) : NULL;
-                            int8_t *gx1 = do_gpu ? ((int8_t *)S.gc_xq.map + (size_t)(m0_g + 1) * K + (size_t)g * 128) : NULL;
-                            int32_t s0 = 0, s1 = 0;
-                            const __fp16 *pr_base = am_rb + (size_t)rq * 16 + pair * 8;
-                            for (int sb = 0; sb < 4; sb++) {
-                                int b = g * 4 + sb;
-                                int8_t *dst = S.chain_xq_i8mm + ((size_t)mp_g * nb + b) * 64;
-                                for (int c = 0; c < 4; c++) {
-                                    int q0 = sb * 8 + c * 2;
-                                    const __fp16 *pa = pr_base + (size_t)q0 * 48;
-                                    float16x8_t ha = vld1q_f16(pa), hb = vld1q_f16(pa + 48);
-                                    int32x4_t i0a = vcvtnq_s32_f32(vmulq_f32(vcvt_f32_f16(vget_low_f16(ha)), vi0));
-                                    int32x4_t i0b = vcvtnq_s32_f32(vmulq_f32(vcvt_f32_f16(vget_low_f16(hb)), vi0));
-                                    int8x8_t q_0 = vqmovn_s16(vcombine_s16(vqmovn_s32(i0a), vqmovn_s32(i0b)));
-                                    int32x4_t i1a = vcvtnq_s32_f32(vmulq_f32(vcvt_f32_f16(vget_high_f16(ha)), vi1));
-                                    int32x4_t i1b = vcvtnq_s32_f32(vmulq_f32(vcvt_f32_f16(vget_high_f16(hb)), vi1));
-                                    int8x8_t q_1 = vqmovn_s16(vcombine_s16(vqmovn_s32(i1a), vqmovn_s32(i1b)));
-                                    vst1q_s8(dst + c * 16, vcombine_s8(q_0, q_1));
-                                    s0 += vaddlv_s8(q_0);
-                                    s1 += vaddlv_s8(q_1);
-                                    if (do_gpu) {
-                                        vst1_s8(gx0 + sb * 32 + c * 8, q_0);
-                                        vst1_s8(gx1 + sb * 32 + c * 8, q_1);
-                                    }
-                                }
-                            }
-                            float sum0 = (float)s0 * sc0, sum1 = (float)s1 * sc1;
-                            float *xu = S.chain_xs_us + ((size_t)mp_g * n_g128 + g) * 4;
-                            xu[0] = sc0; xu[1] = sc1; xu[2] = sc0; xu[3] = sc1;
-                            float *xsm = S.chain_xsum_us + ((size_t)mp_g * n_g128 + g) * 4;
-                            xsm[0] = -8.0f * sum0; xsm[1] = -8.0f * sum1; xsm[2] = -8.0f * sum0; xsm[3] = -8.0f * sum1;
-                            if (do_gpu) {
-                                float *gxs0 = (float *)S.gc_xs.map + ((size_t)m0_g * n_g128 + g) * 2;
-                                gxs0[0] = sc0; gxs0[1] = -8.0f * sum0;
-                                float *gxs1 = (float *)S.gc_xs.map + ((size_t)(m0_g + 1) * n_g128 + g) * 2;
-                                gxs1[0] = sc1; gxs1[1] = -8.0f * sum1;
-                            }
-                        }
-                    }
+                    chain_quant_g128_rb_fast(
+                        am_rb, rb, g, n_g128, K, nb, do_gpu,
+                        S.chain_xq_i8mm, S.chain_xs_us, S.chain_xsum_us,
+                        (int8_t *)S.gc_xq.map, (float *)S.gc_xs.map
+                    );
                 } else if (st->fmt == 1 || st->fmt == 3) {
                     float row_f[12][128] __attribute__((aligned(16)));
                     for (int q = 0; q < 32; q++) {
