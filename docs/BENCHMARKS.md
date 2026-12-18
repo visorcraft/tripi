@@ -23,6 +23,7 @@ Additional SmolSwarm-9B engine measurements (`SmolSwarm-9B-Q4_K_M.gguf` unless n
 - **Batched `B=4` decode & GDN+KV turn checkpoints (`tripi_engine_batch_forward`):** `20.08 agg tok/s` on CPU (100% bit-exact vs single-stream) and **`23.20 agg tok/s`** on NPU+GPU (`3.03x` single-stream CPU plain), with `50.76 MiB` serialized GDN+KV turn-boundary checkpoints and exact rollback on partial verify.
 - **128K context (`--tmax 131072 --kv-type q8_0`):** Only `8` of `32` layers hold KV, requiring `2,176 MiB` (`2.125 GiB`) KV and `6,064 MiB` total RSS (`0` NPU fallbacks).
 - **Vision (`mmproj-BF16.gguf`):** `43.14 tok/s` prefill (`603` tokens), `7.96 tok/s` decode, `0` NPU fallbacks, exact OCR on `smolswarm-banner.png`.
+- **4-Agent OpenAI Team Serving (`tripi-server --max-batch 4 --ctx-checkpoints 4`, NPU+GPU, `Q8_0` KV):** Concurrent decode scales from `8.68 tok/s` (`B=1`) to `13.22` (`B=2`) and **`22.16 agg tok/s`** (`B=4`, `2.55x`). Across a 4-agent x 3-turn tool-calling benchmark (`12/12` tool calls), GDN+KV turn-boundary prefix reuse cuts Turn 2/3 TTFT from `30.3 s / 26.7 s` to `3.58 s / 3.47 s` (**`8.46x / 7.70x`** faster) and total end-to-end wall time from `209.9 s` to `91.4 s` (**`2.30x`** faster).
 
 ## Six-Model Expansion Scoreboard (Quokka 40B, Nanbeige4.3, LFM3, Nemotron Bolt E4B, FLUNG-8B, ZAYA1.5)
 
