@@ -2,7 +2,7 @@
 
 All notable changes to TriPi are documented in this file.
 
-## Unreleased
+## v1.5.0
 
 ### Added
 - **`summerAIO/pixelLM-10M` Tokenizer-Free Byte-Level Backend & Full Integration (`csrc/tripi_pixel.{h,c}`, `csrc/tripi_pixel_{q8,batch}.inc`, `csrc/tripi_tokenizer.c`, `csrc/tripi_engine_c.c`, `csrc/tripi_generate.c`, `csrc/tripi_scheduler.c`, `csrc/tripi_cli.c`, `csrc/tripi_server.c`, `csrc/tripi_bench.c`, `tests/test_pixel.c`, `tests/test_pixel_wire.c`):**

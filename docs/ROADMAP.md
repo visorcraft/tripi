@@ -1,6 +1,6 @@
-# TriPi Release History & Engineering Record (`v1.0.0` - `v1.4.0`)
+# TriPi Release History & Engineering Record (`v1.0.0` - `v1.5.0`)
 
-TriPi `v1.4.0` is the current minor release of the C11 and Vulkan SPIR-V 5-complex LLM inference engine for the Orange Pi 6 Plus (CIX P1 / CD8180 Sky1 SoC), covering 23 models / 67 verified benchmark targets (`bench/scoreboard.json`) with full SmolSwarm-9B 3-way NPU+GPU + `B=4` batched serving, OpenAI tool calling (`tools` / streaming `delta.tool_calls`) and Pi/`pi-swarm` drop-in compatibility, multi-turn GDN+KV prefix checkpoints, and a modularized engine, kernel, and test architecture. All core subsystems, hardware packers, upstream ecosystem integrations (`MongrelDB v0.70.1`, `sky1-zhouyi-v3-driver`), multimodal vision/video pipelines, and out-of-core NVMe MoE streaming are unit-tested and hardware-verified on the board.
+TriPi `v1.5.0` is the current minor release of the C11 and Vulkan SPIR-V 5-complex LLM inference engine for the Orange Pi 6 Plus (CIX P1 / CD8180 Sky1 SoC), covering 24 models / 71 verified benchmark targets (`bench/scoreboard.json`) with the tokenizer-free `summerAIO/pixelLM-10M` byte-level backend (`7.4 KB/s` single-stream `Q8_0` SDOT / `18.1 KB/s` `B=8` `I8MM` in `38 MiB` RSS) and full Qwen JSON tool calls + OpenAI chat-completions compatibility (`Qwen4` / `ChatML` renderers, `tool_choice`, `reasoning_effort`, `response_format` / `function.strict`, `cached_tokens`, and OpenAI error codes). All core subsystems, hardware packers, upstream ecosystem integrations (`MongrelDB v0.70.1`, `sky1-zhouyi-v3-driver`), multimodal vision/video pipelines, and out-of-core NVMe MoE streaming are unit-tested and hardware-verified on the board.
 
 ---
 
@@ -74,6 +74,13 @@ TriPi `v1.4.0` is the current minor release of the C11 and Vulkan SPIR-V 5-compl
 
 ---
 
-## Future Hardware-Dependent Opportunities (`v1.5+`)
+## Shipped in `v1.5.0` (`BOARD-VERIFIED`)
+
+- **`summerAIO/pixelLM-10M` Tokenizer-Free Byte-Level Backend (`24` Models / `71` Targets):** Direct `model.safetensors` + `config.json` loading (`csrc/tripi_pixel.{h,c}`, `TRIPI_FAMILY_PIXELLM`), `24` virtual global KV layers + `6` local KV layers, load-time precomputed global AdaLN (`252 KiB`), persistent 8-core Cortex-A720 worker pool with `Q8_0` SDOT (`M=1`, global `W3` `K=1232 -> 1248` pad, `257 -> 264` masked channel heads), `I8MM SMMLA` stage-grouped continuous batching (`B=1..64`), adaptive byte-level PLD, identity byte tokenizer (`TRIPI_TOK_MODE_BYTES`, RFC-3629 UTF-8 FSM & SSE buffering), empty-prompt learned BOS, and `768`-byte context enforcement (`7,412 B/s` single-stream `Q8_0` = `1,853 tok-eq/s`, `18,144 agg B/s` `B=8` `I8MM` = `4,536 tok-eq/s`, `38 MiB` RSS).
+- **Qwen JSON Tool Calls & OpenAI Chat Completions Compatibility:** Added JSON `<tool_call>` parsing and incremental SSE `delta.tool_calls` streaming alongside Qwen3.5 XML, Qwen4 (JSON default, XML opt-in) and ChatML JSON prompt renderers, `tool_call_id` result ordering, `tool_choice` enforcement + `parallel_tool_calls: false` early stop, top-level `reasoning_effort`, post-generation JSON Schema subset validation for `response_format` and `function.strict`, `prompt_tokens_details.cached_tokens` + separate SSE usage chunk, `GET /v1/models/{id}`, OpenAI error `code`/`param` on unsupported fields, `40/40` ASan+UBSan `make sanitize` PASS, and `61/61` `make strict-test` PASS (`0` ABI/perf regressions).
+
+---
+
+## Future Hardware-Dependent Opportunities (`v1.6+`)
 1. **Full Multi-GB DeepSeek/Kimi MLA Checkpoints & Trained EAGLE-3 Drafters:** Kernel and manifest infrastructure is shipped and verified; end-to-end throughput tuning activates as compatible checkpoints are staged on Orange Pi 6 Plus.
 2. **PanVK Driver Evolution:** Re-evaluate Mali-G720 Split-K GPU attention crossover on future Mesa `panvk` releases and larger `M >= 4` batched decode regimes.
