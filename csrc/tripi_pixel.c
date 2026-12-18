@@ -6,14 +6,17 @@
  *   - 24 virtual global KV layers (12 loops x 2 blocks) + 6 local KV layers (3 loops x 2 blocks)
  *   - Exact 6-byte patch / 3-byte pixel scheduling with conditional R -> G -> B channel heads
  *   - Exact 8-state RFC-3629 UTF-8 finite-state machine (EOS_ID = 256 valid only in state 0)
- *   - Strict PyTorch BF16 parity path (all 17 numerical parity invariants)
- *   - Fast incremental prefill (skips local decoder on completed prompt patches)
- *   - Speculative verification with exact global/local KV rollback
- *   - Batched step / generate interface
+ *   - Load-time global AdaLN precomputation + per-patch batched M=3 local AdaLN
+ *   - Local pos-0 attention skip & pos-1 2-element sigmoid attention
+ *   - Persistent patch-level Cortex-A720 worker pool with clock-weighted row partitions
+ *     and cache-line-separated atomic spin barriers
+ *   - Strict PyTorch BF16 parity path & fast ARMv9.2 BFDOT/BFMMLA path
  */
 #define _GNU_SOURCE
 
 #include "tripi_pixel.h"
+#include "tripi_arm_bfmmla.h"
+#include "tripi_cpu_topo.h"
 #include "tripi_json.h"
 #include "tripi_safetensors.h"
 #include "tripi_time.h"
@@ -21,6 +24,8 @@
 #include <ctype.h>
 #include <errno.h>
 #include <math.h>
+#include <pthread.h>
+#include <sched.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,6 +59,15 @@
 #define PX_RMS_EPS      1e-6f
 #define PX_ROPE_THETA   10000.0f
 #define PX_ATTN_SCALE   0.125f /* 1.0f / sqrtf(64.0f) */
+#define PX_MAX_THREADS  8
+
+/* Optional A/B compile flags for P0-3 benchmarking */
+#ifndef TRIPI_PIXEL_USE_LUTS
+#define TRIPI_PIXEL_USE_LUTS 0
+#endif
+#ifndef TRIPI_PIXEL_USE_CH_FUSION
+#define TRIPI_PIXEL_USE_CH_FUSION 0
+#endif
 
 /* ---- Helpers ---- */
 
@@ -72,6 +86,14 @@ static void *px_alloc_aligned(size_t nbytes) {
     if (posix_memalign(&p, 64, sz) != 0) return NULL;
     memset(p, 0, sz);
     return p;
+}
+
+static inline void px_cpu_yield(void) {
+#if defined(__aarch64__)
+    __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+    __asm__ volatile("pause" ::: "memory");
+#endif
 }
 
 static inline uint16_t px_f32_to_bf16(float f) {
@@ -165,6 +187,212 @@ int tripi_pixel_utf8_state_after_bytes(int state, const uint8_t *bytes, size_t n
     return state;
 }
 
+/* ---- Persistent Patch-Level Cortex-A720 Worker Pool ---- */
+
+typedef void (*PxJobFn)(int tid, int n_active, void *arg);
+
+typedef struct __attribute__((aligned(64))) {
+    uint64_t done_seq;
+    int      tid;
+    int      cpu_id;
+    long     freq_khz;
+    pthread_t th;
+    struct PxPool *pool;
+} PxWorker;
+
+typedef struct PxPool {
+    int             n_threads; /* total threads including lead (tid 0) */
+    int             n_workers; /* n_threads - 1 */
+    int             shutdown;
+    int             awake;     /* 1 = workers spin-wait, 0 = workers sleep on cond */
+
+    uint64_t        job_seq __attribute__((aligned(64)));
+    PxJobFn         job_fn;
+    void           *job_arg;
+    int             job_active;
+
+    PxWorker        workers[PX_MAX_THREADS]; /* index 0 = lead info, 1..n_workers = threads */
+    float           cum_weight[PX_MAX_THREADS + 1][PX_MAX_THREADS + 1]; /* [n_active][tid] */
+
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    pthread_mutex_t use_mu;
+} PxPool;
+
+static void *px_worker_main(void *arg) {
+    PxWorker *w = (PxWorker *)arg;
+    PxPool *p = w->pool;
+    int tid = w->tid;
+
+#if defined(__linux__)
+    if (w->cpu_id >= 0) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(w->cpu_id, &set);
+        (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+    }
+#endif
+
+    uint64_t seen = 0;
+    for (;;) {
+        uint64_t cur = __atomic_load_n(&p->job_seq, __ATOMIC_ACQUIRE);
+        if (cur != seen) {
+            seen = cur;
+            if (__atomic_load_n(&p->shutdown, __ATOMIC_ACQUIRE)) break;
+            int n_act = p->job_active;
+            if (tid < n_act && p->job_fn) {
+                p->job_fn(tid, n_act, p->job_arg);
+            }
+            __atomic_store_n(&w->done_seq, seen, __ATOMIC_RELEASE);
+            continue;
+        }
+        if (__atomic_load_n(&p->shutdown, __ATOMIC_ACQUIRE)) break;
+        if (__atomic_load_n(&p->awake, __ATOMIC_ACQUIRE)) {
+            px_cpu_yield();
+            continue;
+        }
+        pthread_mutex_lock(&p->mu);
+        while (!__atomic_load_n(&p->awake, __ATOMIC_ACQUIRE) &&
+               !__atomic_load_n(&p->shutdown, __ATOMIC_ACQUIRE) &&
+               __atomic_load_n(&p->job_seq, __ATOMIC_ACQUIRE) == seen) {
+            pthread_cond_wait(&p->cv, &p->mu);
+        }
+        pthread_mutex_unlock(&p->mu);
+    }
+    return NULL;
+}
+
+static PxPool *px_pool_create(int req_threads) {
+    const TriPiCpuTopo *topo = tripi_cpu_topo();
+    int n_threads = req_threads;
+    if (n_threads <= 0) {
+        n_threads = (topo->valid && topo->n_big >= 8) ? 8 : 4;
+    }
+    if (n_threads > PX_MAX_THREADS) n_threads = PX_MAX_THREADS;
+    if (n_threads < 1) n_threads = 1;
+
+    PxPool *p = (PxPool *)px_alloc_aligned(sizeof(*p));
+    if (!p) return NULL;
+    p->n_threads = n_threads;
+    p->n_workers = n_threads - 1;
+    pthread_mutex_init(&p->mu, NULL);
+    pthread_cond_init(&p->cv, NULL);
+    pthread_mutex_init(&p->use_mu, NULL);
+
+    /* Assign big cores (fastest first) and read max frequencies for static clock-weighted splits */
+    for (int i = 0; i < n_threads; i++) {
+        p->workers[i].tid = i;
+        p->workers[i].pool = p;
+        p->workers[i].cpu_id = -1;
+        p->workers[i].freq_khz = 2200000;
+        if (topo->valid) {
+            int cpu = (i == 0) ? topo->host : topo->workers[i - 1];
+            p->workers[i].cpu_id = cpu;
+            char fpath[96];
+            snprintf(fpath, sizeof(fpath),
+                     "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", cpu);
+            long f = tripi_topo_read_long(fpath, 2200000);
+            if (f > 0) p->workers[i].freq_khz = f;
+        }
+    }
+
+    /* Precompute cumulative clock weights for every active thread count 1..n_threads */
+    for (int na = 1; na <= n_threads; na++) {
+        double sum = 0.0;
+        for (int i = 0; i < na; i++) sum += (double)p->workers[i].freq_khz;
+        double acc = 0.0;
+        p->cum_weight[na][0] = 0.0f;
+        for (int i = 0; i < na; i++) {
+            acc += (double)p->workers[i].freq_khz;
+            p->cum_weight[na][i + 1] = (float)(acc / sum);
+        }
+        p->cum_weight[na][na] = 1.0f;
+    }
+
+    for (int i = 1; i < n_threads; i++) {
+        if (pthread_create(&p->workers[i].th, NULL, px_worker_main, &p->workers[i]) != 0) {
+            p->n_threads = i;
+            p->n_workers = i - 1;
+            break;
+        }
+    }
+    return p;
+}
+
+static void px_pool_destroy(PxPool *p) {
+    if (!p) return;
+    pthread_mutex_lock(&p->mu);
+    __atomic_store_n(&p->shutdown, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->awake, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->job_seq, p->job_seq + 1u, __ATOMIC_RELEASE);
+    pthread_cond_broadcast(&p->cv);
+    pthread_mutex_unlock(&p->mu);
+    for (int i = 1; i < p->n_threads; i++) {
+        pthread_join(p->workers[i].th, NULL);
+    }
+    pthread_mutex_destroy(&p->use_mu);
+    pthread_cond_destroy(&p->cv);
+    pthread_mutex_destroy(&p->mu);
+    free(p);
+}
+
+static void px_pool_enter(PxPool *p) {
+    if (!p || p->n_threads <= 1) return;
+    pthread_mutex_lock(&p->use_mu);
+    pthread_mutex_lock(&p->mu);
+    __atomic_store_n(&p->awake, 1, __ATOMIC_RELEASE);
+    pthread_cond_broadcast(&p->cv);
+    pthread_mutex_unlock(&p->mu);
+}
+
+static void px_pool_leave(PxPool *p) {
+    if (!p || p->n_threads <= 1) return;
+    __atomic_store_n(&p->awake, 0, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&p->use_mu);
+}
+
+static inline void px_pool_dispatch(PxPool *p, PxJobFn fn, void *arg, int req_active) {
+    int na = req_active;
+    if (!p || p->n_threads <= 1 || na <= 1) {
+        fn(0, 1, arg);
+        return;
+    }
+    if (na > p->n_threads) na = p->n_threads;
+    p->job_fn = fn;
+    p->job_arg = arg;
+    p->job_active = na;
+    uint64_t next_seq = p->job_seq + 1u;
+    __atomic_store_n(&p->job_seq, next_seq, __ATOMIC_RELEASE);
+
+    /* Lead thread executes slice 0 immediately */
+    fn(0, na, arg);
+
+    /* Wait for active workers on their own cache lines (zero RMW contention) */
+    for (int i = 1; i < na; i++) {
+        while (__atomic_load_n(&p->workers[i].done_seq, __ATOMIC_ACQUIRE) < next_seq) {
+            px_cpu_yield();
+        }
+    }
+}
+
+/* Compute clock-weighted aligned row partition [r0, r1) for worker tid of n_active */
+static inline void px_row_partition(const PxPool *p, int tid, int n_active,
+                                    int N, int align, int *r0, int *r1) {
+    if (n_active <= 1) {
+        *r0 = 0;
+        *r1 = N;
+        return;
+    }
+    int nb = N / align;
+    int b0 = (int)(p->cum_weight[n_active][tid] * (float)nb + 0.5f);
+    int b1 = (int)(p->cum_weight[n_active][tid + 1] * (float)nb + 0.5f);
+    *r0 = (tid == 0) ? 0 : b0 * align;
+    *r1 = (tid + 1 == n_active) ? N : b1 * align;
+    if (*r0 > N) *r0 = N;
+    if (*r1 > N) *r1 = N;
+    if (*r1 < *r0) *r1 = *r0;
+}
+
 /* ---- Model Structures ---- */
 
 typedef struct {
@@ -190,6 +418,7 @@ struct TriPiPixelModel {
     TriPiSafetensors *st;
     TriPiPixelInfo    info;
     int32_t           use_pld_default;
+    PxPool           *pool;
 
     int32_t           g_inter;
     int32_t           l_inter;
@@ -227,7 +456,23 @@ struct TriPiPixelModel {
     /* Precomputed global AdaLN modulations: [global_loops][global_layers][6 * global_dim] */
     float            *global_mod;
 
-    /* Precomputed RoPE cos/sin (rounded to BF16 -> FP32 to match PyTorch BF16 exactness) */
+#if TRIPI_PIXEL_USE_LUTS
+    /* Optional precomputed byte LUTs: [6][256][448] and [3][256][256] BF16 */
+    uint16_t         *patch_lut;
+    uint16_t         *pixel_lut;
+#endif
+
+#if TRIPI_PIXEL_USE_CH_FUSION
+    /* Optional algebraic channel-head fusion:
+     * ch_fused_w: [771, 256] BF16 (stacked ch_head_w[0..2])
+     * g_from_r[256][257], b_from_r[256][257], b_from_g[256][257] FP32 */
+    uint16_t         *ch_fused_w;
+    float            *g_from_r;
+    float            *b_from_r;
+    float            *b_from_g;
+#endif
+
+    /* Precomputed RoPE cos/sin */
     float             g_rope_cos[PX_MAX_PATCHES][PX_HD];
     float             g_rope_sin[PX_MAX_PATCHES][PX_HD];
     float             l_rope_cos[PX_PATCH_PIXELS][PX_HD];
@@ -242,32 +487,29 @@ struct TriPiPixelState {
     int32_t  utf8_state;
     uint64_t rng_state;
 
-    /* Virtual KV caches stored in BF16 (matches PyTorch KV precision) */
-    /* global_k/v: [24][7][128][64] */
+    /* Virtual KV caches stored in BF16 */
     uint16_t *global_k;
     uint16_t *global_v;
-    int32_t   g_kv_len; /* number of computed global patches 0..128 */
+    int32_t   g_kv_len;
 
-    /* Cached pctx per patch: [128][256] */
     float    *pctx_cache;
 
-    /* local_k/v: [6][4][2][64] */
     uint16_t *local_k;
     uint16_t *local_v;
-    int32_t   l_patch;   /* patch index for local KV/mod/hp, or -1 */
-    int32_t   l_kv_len;  /* 0, 1, or 2 */
+    int32_t   l_patch;
+    int32_t   l_kv_len;
 
-    /* Per-patch local AdaLN modulations: [3][2][6 * 256] */
     float    *local_mod;
-    /* Post-local_norm hidden states for pixel 0 and pixel 1: [2][256] */
     float     hp[2][PX_MAX_LD];
 
-    /* Debug trace for parity checks */
-    TriPiPixelDebugTrace dbg;
+#if TRIPI_PIXEL_USE_CH_FUSION
+    /* Cached base logits [3][257] for current pixel when channel fusion is enabled */
+    float     ch_base_logits[3][257];
+    int32_t   ch_base_patch;
+    int32_t   ch_base_lidx;
+#endif
 
-    /* Scratch buffers for single-step / prefill */
-    float    *scratch;
-    size_t    scratch_cap;
+    TriPiPixelDebugTrace dbg;
 };
 
 /* ---- Config & Probe ---- */
@@ -388,40 +630,46 @@ static float *px_bf16_dup_f32(const uint16_t *src, size_t n) {
     return dst;
 }
 
-/* ---- Core Math Primitives (BF16 Parity & Fast Paths) ---- */
+/* ---- Core Math Primitives (BF16 Parity & Fast NEON Paths) ---- */
 
-static void px_bf16_matvec(const uint16_t *w, const float *bias,
-                           const float *x, float *y, int N, int K,
-                           int strict_parity) {
+static inline void px_f32_to_bf16_vec(const float * restrict x, uint16_t * restrict dst, int K) {
 #if defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC)
-    /* Convert x to BF16 once for hardware BFDOT when K % 8 == 0 */
-    if ((K & 7) == 0 && K <= 2560) {
-        bfloat16_t x_bf[2560] __attribute__((aligned(64)));
-        for (int k = 0; k < K; k++) {
-            uint16_t b = px_f32_to_bf16(x[k]);
-            memcpy(&x_bf[k], &b, sizeof(b));
-        }
-        int n = 0;
-        for (; n + 4 <= N; n += 4) {
+    int k = 0;
+    for (; k + 8 <= K; k += 8) {
+        bfloat16x4_t lo = vcvt_bf16_f32(vld1q_f32(x + k));
+        bfloat16x4_t hi = vcvt_bf16_f32(vld1q_f32(x + k + 4));
+        vst1q_bf16((bfloat16_t *)(dst + k), vcombine_bf16(lo, hi));
+    }
+    for (; k < K; k++) dst[k] = px_f32_to_bf16(x[k]);
+#else
+    for (int k = 0; k < K; k++) dst[k] = px_f32_to_bf16(x[k]);
+#endif
+}
+
+/* Row-sliced BF16 matvec using pre-converted x_bf[K] */
+static void px_bf16_matvec_rows(const uint16_t * restrict w, const float * restrict bias,
+                                const uint16_t * restrict x_bf, float * restrict y,
+                                int r0, int r1, int K, int strict_parity) {
+#if defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC)
+    if ((K & 7) == 0) {
+        const bfloat16_t *xb = (const bfloat16_t *)x_bf;
+        int n = r0;
+        for (; n + 4 <= r1; n += 4) {
             const bfloat16_t *w0 = (const bfloat16_t *)(w + (size_t)(n + 0) * (size_t)K);
             const bfloat16_t *w1 = (const bfloat16_t *)(w + (size_t)(n + 1) * (size_t)K);
             const bfloat16_t *w2 = (const bfloat16_t *)(w + (size_t)(n + 2) * (size_t)K);
             const bfloat16_t *w3 = (const bfloat16_t *)(w + (size_t)(n + 3) * (size_t)K);
-            float32x4_t a0 = vdupq_n_f32(0.0f);
-            float32x4_t a1 = vdupq_n_f32(0.0f);
-            float32x4_t a2 = vdupq_n_f32(0.0f);
-            float32x4_t a3 = vdupq_n_f32(0.0f);
+            float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+            float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
             for (int k = 0; k < K; k += 8) {
-                bfloat16x8_t xv = vld1q_bf16(x_bf + k);
+                bfloat16x8_t xv = vld1q_bf16(xb + k);
                 a0 = vbfdotq_f32(a0, vld1q_bf16(w0 + k), xv);
                 a1 = vbfdotq_f32(a1, vld1q_bf16(w1 + k), xv);
                 a2 = vbfdotq_f32(a2, vld1q_bf16(w2 + k), xv);
                 a3 = vbfdotq_f32(a3, vld1q_bf16(w3 + k), xv);
             }
-            float s0 = vaddvq_f32(a0);
-            float s1 = vaddvq_f32(a1);
-            float s2 = vaddvq_f32(a2);
-            float s3 = vaddvq_f32(a3);
+            float s0 = vaddvq_f32(a0), s1 = vaddvq_f32(a1);
+            float s2 = vaddvq_f32(a2), s3 = vaddvq_f32(a3);
             if (bias) {
                 s0 += bias[n + 0]; s1 += bias[n + 1];
                 s2 += bias[n + 2]; s3 += bias[n + 3];
@@ -432,11 +680,11 @@ static void px_bf16_matvec(const uint16_t *w, const float *bias,
             }
             y[n + 0] = s0; y[n + 1] = s1; y[n + 2] = s2; y[n + 3] = s3;
         }
-        for (; n < N; n++) {
+        for (; n < r1; n++) {
             const bfloat16_t *wn = (const bfloat16_t *)(w + (size_t)n * (size_t)K);
             float32x4_t a0 = vdupq_n_f32(0.0f);
             for (int k = 0; k < K; k += 8) {
-                a0 = vbfdotq_f32(a0, vld1q_bf16(wn + k), vld1q_bf16(x_bf + k));
+                a0 = vbfdotq_f32(a0, vld1q_bf16(wn + k), vld1q_bf16(xb + k));
             }
             float s = vaddvq_f32(a0);
             if (bias) s += bias[n];
@@ -446,21 +694,177 @@ static void px_bf16_matvec(const uint16_t *w, const float *bias,
         return;
     }
 #endif
-    for (int n = 0; n < N; n++) {
+    for (int n = r0; n < r1; n++) {
         const uint16_t *wn = w + (size_t)n * (size_t)K;
         float acc = 0.0f;
-        for (int k = 0; k < K; k++) {
-            float xv = strict_parity ? px_bf16_round(x[k]) : x[k];
-            acc += px_bf16_to_f32(wn[k]) * xv;
-        }
+        for (int k = 0; k < K; k++) acc += px_bf16_to_f32(wn[k]) * px_bf16_to_f32(x_bf[k]);
         if (bias) acc += bias[n];
         if (strict_parity) acc = px_bf16_round(acc);
         y[n] = acc;
     }
 }
 
-static void px_rmsnorm(const float *x, const float *w, float *y, int dim, int strict_parity) {
+static void px_bf16_matvec(const uint16_t *w, const float *bias,
+                           const float *x, float *y, int N, int K,
+                           int strict_parity) {
+    uint16_t x_bf[2560] __attribute__((aligned(64)));
+    px_f32_to_bf16_vec(x, x_bf, K);
+    px_bf16_matvec_rows(w, bias, x_bf, y, 0, N, K, strict_parity);
+}
+
+/* Fused SwiGLU w12 slice: computes swiglu[i] = silu(w12_gate[i] . x) * (w12_val[i] . x)
+ * for i in [r0, r1) where inter is the half-width. */
+static void px_bf16_swiglu_w12_rows(const uint16_t * restrict w12,
+                                    const uint16_t * restrict x_bf,
+                                    float * restrict swiglu,
+                                    int r0, int r1, int inter, int K, int strict_parity) {
+    const uint16_t *wg = w12;
+    const uint16_t *wv = w12 + (size_t)inter * (size_t)K;
+#if defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC)
+    if ((K & 7) == 0) {
+        const bfloat16_t *xb = (const bfloat16_t *)x_bf;
+        int i = r0;
+        for (; i + 2 <= r1; i += 2) {
+            const bfloat16_t *g0 = (const bfloat16_t *)(wg + (size_t)(i + 0) * (size_t)K);
+            const bfloat16_t *g1 = (const bfloat16_t *)(wg + (size_t)(i + 1) * (size_t)K);
+            const bfloat16_t *v0 = (const bfloat16_t *)(wv + (size_t)(i + 0) * (size_t)K);
+            const bfloat16_t *v1 = (const bfloat16_t *)(wv + (size_t)(i + 1) * (size_t)K);
+            float32x4_t ag0 = vdupq_n_f32(0.0f), ag1 = vdupq_n_f32(0.0f);
+            float32x4_t av0 = vdupq_n_f32(0.0f), av1 = vdupq_n_f32(0.0f);
+            for (int k = 0; k < K; k += 8) {
+                bfloat16x8_t xv = vld1q_bf16(xb + k);
+                ag0 = vbfdotq_f32(ag0, vld1q_bf16(g0 + k), xv);
+                ag1 = vbfdotq_f32(ag1, vld1q_bf16(g1 + k), xv);
+                av0 = vbfdotq_f32(av0, vld1q_bf16(v0 + k), xv);
+                av1 = vbfdotq_f32(av1, vld1q_bf16(v1 + k), xv);
+            }
+            float sg0 = vaddvq_f32(ag0), sg1 = vaddvq_f32(ag1);
+            float sv0 = vaddvq_f32(av0), sv1 = vaddvq_f32(av1);
+            if (strict_parity) {
+                sg0 = px_bf16_round(px_silu(px_bf16_round(sg0)));
+                sg1 = px_bf16_round(px_silu(px_bf16_round(sg1)));
+                swiglu[i + 0] = px_bf16_round(sg0 * px_bf16_round(sv0));
+                swiglu[i + 1] = px_bf16_round(sg1 * px_bf16_round(sv1));
+            } else {
+                swiglu[i + 0] = px_silu(sg0) * sv0;
+                swiglu[i + 1] = px_silu(sg1) * sv1;
+            }
+        }
+        for (; i < r1; i++) {
+            const bfloat16_t *g0 = (const bfloat16_t *)(wg + (size_t)i * (size_t)K);
+            const bfloat16_t *v0 = (const bfloat16_t *)(wv + (size_t)i * (size_t)K);
+            float32x4_t ag0 = vdupq_n_f32(0.0f), av0 = vdupq_n_f32(0.0f);
+            for (int k = 0; k < K; k += 8) {
+                bfloat16x8_t xv = vld1q_bf16(xb + k);
+                ag0 = vbfdotq_f32(ag0, vld1q_bf16(g0 + k), xv);
+                av0 = vbfdotq_f32(av0, vld1q_bf16(v0 + k), xv);
+            }
+            float sg0 = vaddvq_f32(ag0), sv0 = vaddvq_f32(av0);
+            if (strict_parity) {
+                swiglu[i] = px_bf16_round(px_bf16_round(px_silu(px_bf16_round(sg0))) * px_bf16_round(sv0));
+            } else {
+                swiglu[i] = px_silu(sg0) * sv0;
+            }
+        }
+        return;
+    }
+#endif
+    for (int i = r0; i < r1; i++) {
+        const uint16_t *g0 = wg + (size_t)i * (size_t)K;
+        const uint16_t *v0 = wv + (size_t)i * (size_t)K;
+        float ag = 0.0f, av = 0.0f;
+        for (int k = 0; k < K; k++) {
+            float xv = px_bf16_to_f32(x_bf[k]);
+            ag += px_bf16_to_f32(g0[k]) * xv;
+            av += px_bf16_to_f32(v0[k]) * xv;
+        }
+        if (strict_parity) {
+            swiglu[i] = px_bf16_round(px_bf16_round(px_silu(px_bf16_round(ag))) * px_bf16_round(av));
+        } else {
+            swiglu[i] = px_silu(ag) * av;
+        }
+    }
+}
+
+/* Batched BF16 GEMM Y[M, N] = X[M, K] @ W[N, K]^T + bias[N] using BFMMLA for M <= 8 */
+static void px_bf16_gemm_smallm(const uint16_t *w, const float *bias,
+                                const float *x, float *y, int M, int N, int K,
+                                int strict_parity) {
+#if defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC)
+    if (!strict_parity && M >= 2 && M <= 8 && (K & 3) == 0 && K <= 1280) {
+        int nk4 = K / 4;
+        int mpairs = (M + 1) / 2;
+        bfloat16_t x_pairs[4 * 320 * 8] __attribute__((aligned(64)));
+        for (int p = 0; p < mpairs; p++) {
+            int m0 = 2 * p;
+            int m1 = (m0 + 1 < M) ? (m0 + 1) : m0;
+            const float *r0 = x + (size_t)m0 * (size_t)K;
+            const float *r1 = x + (size_t)m1 * (size_t)K;
+            bfloat16_t *dst = x_pairs + (size_t)p * (size_t)nk4 * 8u;
+            for (int g = 0; g < nk4; g++) {
+                bfloat16x4_t v0 = vcvt_bf16_f32(vld1q_f32(r0 + g * 4));
+                bfloat16x4_t v1 = vcvt_bf16_f32(vld1q_f32(r1 + g * 4));
+                vst1q_bf16(dst + (size_t)g * 8u, vcombine_bf16(v0, v1));
+            }
+        }
+        int n = 0;
+        for (; n + 4 <= N; n += 4) {
+            float o0[8] = {0}, o1[8] = {0}, o2[8] = {0}, o3[8] = {0};
+            tripi_bfmmla_4rows_m8(
+                (const bfloat16_t *)(w + (size_t)(n + 0) * (size_t)K),
+                (const bfloat16_t *)(w + (size_t)(n + 1) * (size_t)K),
+                (const bfloat16_t *)(w + (size_t)(n + 2) * (size_t)K),
+                (const bfloat16_t *)(w + (size_t)(n + 3) * (size_t)K),
+                x_pairs, nk4, mpairs, o0, o1, o2, o3);
+            float b0 = bias ? bias[n + 0] : 0.0f;
+            float b1 = bias ? bias[n + 1] : 0.0f;
+            float b2 = bias ? bias[n + 2] : 0.0f;
+            float b3 = bias ? bias[n + 3] : 0.0f;
+            for (int m = 0; m < M; m++) {
+                float *ym = y + (size_t)m * (size_t)N + n;
+                ym[0] = o0[m] + b0; ym[1] = o1[m] + b1;
+                ym[2] = o2[m] + b2; ym[3] = o3[m] + b3;
+            }
+        }
+        for (; n < N; n++) {
+            for (int m = 0; m < M; m++) {
+                float s = 0.0f;
+                const uint16_t *wn = w + (size_t)n * (size_t)K;
+                const float *xm = x + (size_t)m * (size_t)K;
+                for (int k = 0; k < K; k++) s += px_bf16_to_f32(wn[k]) * xm[k];
+                if (bias) s += bias[n];
+                y[(size_t)m * (size_t)N + n] = s;
+            }
+        }
+        return;
+    }
+#endif
+    for (int m = 0; m < M; m++) {
+        px_bf16_matvec(w, bias, x + (size_t)m * (size_t)K,
+                       y + (size_t)m * (size_t)N, N, K, strict_parity);
+    }
+}
+
+static void px_rmsnorm(const float *x, const float * restrict w,
+                       float *y, int dim, int strict_parity) {
     float ss = 0.0f;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if (!strict_parity && (dim & 3) == 0) {
+        float32x4_t acc = vdupq_n_f32(0.0f);
+        for (int i = 0; i < dim; i += 4) {
+            float32x4_t v = vld1q_f32(x + i);
+            acc = vfmaq_f32(acc, v, v);
+        }
+        ss = vaddvq_f32(acc);
+        float inv = 1.0f / sqrtf(ss / (float)dim + PX_RMS_EPS);
+        float32x4_t vinv = vdupq_n_f32(inv);
+        for (int i = 0; i < dim; i += 4) {
+            float32x4_t v = vmulq_f32(vmulq_f32(vld1q_f32(x + i), vinv), vld1q_f32(w + i));
+            vst1q_f32(y + i, v);
+        }
+        return;
+    }
+#endif
     for (int i = 0; i < dim; i++) ss += x[i] * x[i];
     float inv = 1.0f / sqrtf(ss / (float)dim + PX_RMS_EPS);
     if (strict_parity) {
@@ -469,54 +873,115 @@ static void px_rmsnorm(const float *x, const float *w, float *y, int dim, int st
             y[i] = px_bf16_round(xn * w[i]);
         }
     } else {
-        for (int i = 0; i < dim; i++) {
-            y[i] = (x[i] * inv) * w[i];
-        }
+        for (int i = 0; i < dim; i++) y[i] = (x[i] * inv) * w[i];
     }
 }
 
-static void px_rmsnorm_mod(const float *x, const float *w,
-                           const float *shift, const float *scale,
-                           float *y, int dim, int strict_parity) {
+/* Fused RMSNorm + AdaLN modulation + BF16 conversion into x_bf */
+static void px_rmsnorm_mod_bf16(const float * restrict x, const float * restrict w,
+                                const float * restrict shift, const float * restrict scale,
+                                uint16_t * restrict out_bf, int dim, int strict_parity) {
     float ss = 0.0f;
+#if defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC)
+    if (!strict_parity && (dim & 7) == 0) {
+        float32x4_t acc = vdupq_n_f32(0.0f);
+        for (int i = 0; i < dim; i += 4) {
+            float32x4_t v = vld1q_f32(x + i);
+            acc = vfmaq_f32(acc, v, v);
+        }
+        ss = vaddvq_f32(acc);
+        float32x4_t vinv = vdupq_n_f32(1.0f / sqrtf(ss / (float)dim + PX_RMS_EPS));
+        float32x4_t vone = vdupq_n_f32(1.0f);
+        for (int i = 0; i < dim; i += 8) {
+            float32x4_t xn0 = vmulq_f32(vmulq_f32(vld1q_f32(x + i), vinv), vld1q_f32(w + i));
+            float32x4_t xn1 = vmulq_f32(vmulq_f32(vld1q_f32(x + i + 4), vinv), vld1q_f32(w + i + 4));
+            float32x4_t y0 = vfmaq_f32(vld1q_f32(shift + i), xn0, vaddq_f32(vone, vld1q_f32(scale + i)));
+            float32x4_t y1 = vfmaq_f32(vld1q_f32(shift + i + 4), xn1, vaddq_f32(vone, vld1q_f32(scale + i + 4)));
+            vst1q_bf16((bfloat16_t *)(out_bf + i), vcombine_bf16(vcvt_bf16_f32(y0), vcvt_bf16_f32(y1)));
+        }
+        return;
+    }
+#endif
     for (int i = 0; i < dim; i++) ss += x[i] * x[i];
     float inv = 1.0f / sqrtf(ss / (float)dim + PX_RMS_EPS);
     if (strict_parity) {
         for (int i = 0; i < dim; i++) {
             float xn = px_bf16_round(px_bf16_round(x[i] * inv) * w[i]);
             float sc = px_bf16_round(1.0f + scale[i]);
-            y[i] = px_bf16_round(px_bf16_round(xn * sc) + shift[i]);
+            float m = px_bf16_round(px_bf16_round(xn * sc) + shift[i]);
+            out_bf[i] = px_f32_to_bf16(m);
         }
     } else {
         for (int i = 0; i < dim; i++) {
             float xn = (x[i] * inv) * w[i];
-            y[i] = xn * (1.0f + scale[i]) + shift[i];
+            out_bf[i] = px_f32_to_bf16(xn * (1.0f + scale[i]) + shift[i]);
         }
     }
 }
 
-static void px_rope_apply(float *v, const float *cos_p, const float *sin_p,
-                          int hd, int strict_parity) {
+static void px_rope_apply(float * restrict v, const float * restrict cos_p,
+                          const float * restrict sin_p, int hd, int strict_parity) {
     int half = hd / 2;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if (!strict_parity && (half & 3) == 0) {
+        for (int i = 0; i < half; i += 4) {
+            float32x4_t x0 = vld1q_f32(v + i);
+            float32x4_t x1 = vld1q_f32(v + i + half);
+            float32x4_t c  = vld1q_f32(cos_p + i);
+            float32x4_t s  = vld1q_f32(sin_p + i);
+            vst1q_f32(v + i,        vfmsq_f32(vmulq_f32(x0, c), x1, s));
+            vst1q_f32(v + i + half, vfmaq_f32(vmulq_f32(x1, c), x0, s));
+        }
+        return;
+    }
+#endif
     if (strict_parity) {
         for (int i = 0; i < half; i++) {
-            float x0 = v[i];
-            float x1 = v[i + half];
-            float c = cos_p[i];
-            float s = sin_p[i];
+            float x0 = v[i], x1 = v[i + half];
+            float c = cos_p[i], s = sin_p[i];
             v[i]        = px_bf16_round(px_bf16_round(x0 * c) + px_bf16_round((-x1) * s));
             v[i + half] = px_bf16_round(px_bf16_round(x1 * c) + px_bf16_round(x0 * s));
         }
     } else {
         for (int i = 0; i < half; i++) {
-            float x0 = v[i];
-            float x1 = v[i + half];
-            float c = cos_p[i];
-            float s = sin_p[i];
+            float x0 = v[i], x1 = v[i + half];
+            float c = cos_p[i], s = sin_p[i];
             v[i]        = x0 * c - x1 * s;
             v[i + half] = x1 * c + x0 * s;
         }
     }
+}
+
+static inline float px_dot_bf16_64(const uint16_t * restrict a, const uint16_t * restrict b) {
+#if defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC)
+    float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
+    const bfloat16_t *ab = (const bfloat16_t *)a;
+    const bfloat16_t *bb = (const bfloat16_t *)b;
+    for (int d = 0; d < 64; d += 16) {
+        acc0 = vbfdotq_f32(acc0, vld1q_bf16(ab + d),     vld1q_bf16(bb + d));
+        acc1 = vbfdotq_f32(acc1, vld1q_bf16(ab + d + 8), vld1q_bf16(bb + d + 8));
+    }
+    return vaddvq_f32(vaddq_f32(acc0, acc1));
+#else
+    float s = 0.0f;
+    for (int d = 0; d < 64; d++) s += px_bf16_to_f32(a[d]) * px_bf16_to_f32(b[d]);
+    return s;
+#endif
+}
+
+static inline void px_axpy_bf16_64(float * restrict y, float w, const uint16_t * restrict v) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    float32x4_t vw = vdupq_n_f32(w);
+    for (int d = 0; d < 64; d += 8) {
+        uint16x8_t vb = vld1q_u16(v + d);
+        uint32x4_t lo = vshll_n_u16(vget_low_u16(vb), 16);
+        uint32x4_t hi = vshll_n_u16(vget_high_u16(vb), 16);
+        vst1q_f32(y + d,     vfmaq_f32(vld1q_f32(y + d),     vw, vreinterpretq_f32_u32(lo)));
+        vst1q_f32(y + d + 4, vfmaq_f32(vld1q_f32(y + d + 4), vw, vreinterpretq_f32_u32(hi)));
+    }
+#else
+    for (int d = 0; d < 64; d++) y[d] += w * px_bf16_to_f32(v[d]);
+#endif
 }
 
 /* ---- Precomputation at Load Time ---- */
@@ -531,9 +996,9 @@ static void px_init_rope(float cos_tbl[][PX_HD], float sin_tbl[][PX_HD], int max
             float f = (float)((double)pos * inv_freq[i]);
             float c = px_bf16_round(cosf(f));
             float s = px_bf16_round(sinf(f));
-            cos_tbl[pos][i]            = c;
+            cos_tbl[pos][i]             = c;
             cos_tbl[pos][i + PX_HD / 2] = c;
-            sin_tbl[pos][i]            = s;
+            sin_tbl[pos][i]             = s;
             sin_tbl[pos][i + PX_HD / 2] = s;
         }
     }
@@ -558,6 +1023,68 @@ static void px_precompute_global_mod(TriPiPixelModel *m) {
         }
     }
 }
+
+#if TRIPI_PIXEL_USE_LUTS
+static int px_precompute_luts(TriPiPixelModel *m) {
+    int gd = m->info.global_dim;
+    int ld = m->info.local_dim;
+    m->patch_lut = (uint16_t *)px_alloc_aligned((size_t)PX_BPP * 256u * (size_t)gd * sizeof(uint16_t));
+    m->pixel_lut = (uint16_t *)px_alloc_aligned(3u * 256u * (size_t)ld * sizeof(uint16_t));
+    if (!m->patch_lut || !m->pixel_lut) return -1;
+
+    for (int slot = 0; slot < PX_BPP; slot++) {
+        for (int b = 0; b < 256; b++) {
+            const uint16_t *emb = m->byte_embed_w + (size_t)b * PX_BYTE_EMB;
+            uint16_t *dst = m->patch_lut + ((size_t)slot * 256u + (size_t)b) * (size_t)gd;
+            for (int r = 0; r < gd; r++) {
+                const uint16_t *wrow = m->patch_proj_w + (size_t)r * (PX_BPP * PX_BYTE_EMB) +
+                                       (size_t)slot * PX_BYTE_EMB;
+                float acc = 0.0f;
+                for (int k = 0; k < PX_BYTE_EMB; k++) acc += px_bf16_to_f32(wrow[k]) * px_bf16_to_f32(emb[k]);
+                dst[r] = px_f32_to_bf16(acc);
+            }
+        }
+    }
+    for (int slot = 0; slot < 3; slot++) {
+        for (int b = 0; b < 256; b++) {
+            const uint16_t *emb = m->byte_embed_w + (size_t)b * PX_BYTE_EMB;
+            uint16_t *dst = m->pixel_lut + ((size_t)slot * 256u + (size_t)b) * (size_t)ld;
+            for (int r = 0; r < ld; r++) {
+                const uint16_t *wrow = m->pixel_in_w + (size_t)r * (3 * PX_BYTE_EMB) +
+                                       (size_t)slot * PX_BYTE_EMB;
+                float acc = 0.0f;
+                for (int k = 0; k < PX_BYTE_EMB; k++) acc += px_bf16_to_f32(wrow[k]) * px_bf16_to_f32(emb[k]);
+                dst[r] = px_f32_to_bf16(acc);
+            }
+        }
+    }
+    return 0;
+}
+#endif
+
+#if TRIPI_PIXEL_USE_CH_FUSION
+static int px_precompute_ch_fusion(TriPiPixelModel *m) {
+    int ld = m->info.local_dim;
+    m->ch_fused_w = (uint16_t *)px_alloc_aligned(3u * 257u * (size_t)ld * sizeof(uint16_t));
+    m->g_from_r   = (float *)px_alloc_aligned(256u * 257u * sizeof(float));
+    m->b_from_r   = (float *)px_alloc_aligned(256u * 257u * sizeof(float));
+    m->b_from_g   = (float *)px_alloc_aligned(256u * 257u * sizeof(float));
+    if (!m->ch_fused_w || !m->g_from_r || !m->b_from_r || !m->b_from_g) return -1;
+
+    for (int c = 0; c < 3; c++) {
+        memcpy(m->ch_fused_w + (size_t)c * 257u * (size_t)ld,
+               m->ch_head_w[c], 257u * (size_t)ld * sizeof(uint16_t));
+    }
+    for (int b = 0; b < 256; b++) {
+        const uint16_t *er = m->cond_r_w + (size_t)b * (size_t)ld;
+        const uint16_t *eg = m->cond_g_w + (size_t)b * (size_t)ld;
+        px_bf16_matvec_rows(m->ch_head_w[1], NULL, er, m->g_from_r + (size_t)b * 257u, 0, 257, ld, 0);
+        px_bf16_matvec_rows(m->ch_head_w[2], NULL, er, m->b_from_r + (size_t)b * 257u, 0, 257, ld, 0);
+        px_bf16_matvec_rows(m->ch_head_w[2], NULL, eg, m->b_from_g + (size_t)b * 257u, 0, 257, ld, 0);
+    }
+    return 0;
+}
+#endif
 
 /* ---- Model Open / Destroy ---- */
 
@@ -699,12 +1226,11 @@ TriPiPixelModel *tripi_pixel_open(const char *path, const TriPiPixelConfig *cfg_
     m->info.local_heads     = local_heads;
     m->info.local_layers    = local_layers;
     m->info.local_loops     = local_loops;
-    m->info.n_threads       = (cfg.n_threads > 0) ? cfg.n_threads : 1;
     m->info.strict_parity   = cfg.strict_parity ? 1 : 0;
-    m->info.quant_mode      = TRIPI_PIXEL_QUANT_BF16; /* P0-2 baseline; Q8_0 added in P0-4 */
+    m->info.quant_mode      = TRIPI_PIXEL_QUANT_BF16; /* Q8_0 added in P0-4 */
     m->use_pld_default      = cfg.use_pld ? 1 : 0;
-    m->g_inter              = (global_dim * 11) / 4; /* int(448 * 2.75) = 1232 */
-    m->l_inter              = (local_dim * 11) / 4;  /* int(256 * 2.75) = 704 */
+    m->g_inter              = (global_dim * 11) / 4;
+    m->l_inter              = (local_dim * 11) / 4;
 
     uint64_t n_params = 0;
     m->byte_embed_w = px_require_bf16(st, "byte_embed.weight", 2, 256, PX_BYTE_EMB, 0, &n_params, err_buf, err_cap);
@@ -786,11 +1312,35 @@ TriPiPixelModel *tripi_pixel_open(const char *path, const TriPiPixelConfig *cfg_
     px_init_rope(m->l_rope_cos, m->l_rope_sin, patch_pixels);
     px_precompute_global_mod(m);
 
+#if TRIPI_PIXEL_USE_LUTS
+    if (px_precompute_luts(m) != 0) {
+        px_set_err(err_buf, err_cap, "OOM allocating byte LUTs");
+        tripi_pixel_destroy(m);
+        return NULL;
+    }
+#endif
+#if TRIPI_PIXEL_USE_CH_FUSION
+    if (px_precompute_ch_fusion(m) != 0) {
+        px_set_err(err_buf, err_cap, "OOM allocating channel fusion tables");
+        tripi_pixel_destroy(m);
+        return NULL;
+    }
+#endif
+
+    m->pool = px_pool_create(cfg.n_threads);
+    if (!m->pool) {
+        px_set_err(err_buf, err_cap, "failed to create worker pool");
+        tripi_pixel_destroy(m);
+        return NULL;
+    }
+    m->info.n_threads = m->pool->n_threads;
+
     return m;
 }
 
 void tripi_pixel_destroy(TriPiPixelModel *m) {
     if (!m) return;
+    px_pool_destroy(m->pool);
     for (int i = 0; i < PX_MAX_GLAYERS; i++) px_free_block(&m->g_blocks[i]);
     for (int i = 0; i < PX_MAX_LLAYERS; i++) px_free_block(&m->l_blocks[i]);
     for (int c = 0; c < 3; c++) free(m->ch_head_b_f32[c]);
@@ -801,6 +1351,16 @@ void tripi_pixel_destroy(TriPiPixelModel *m) {
     free(m->local_loop_cond_f32);
     free(m->local_norm_f32);
     free(m->global_mod);
+#if TRIPI_PIXEL_USE_LUTS
+    free(m->patch_lut);
+    free(m->pixel_lut);
+#endif
+#if TRIPI_PIXEL_USE_CH_FUSION
+    free(m->ch_fused_w);
+    free(m->g_from_r);
+    free(m->b_from_r);
+    free(m->b_from_g);
+#endif
     if (m->st) tripi_st_close(m->st);
     free(m);
 }
@@ -819,6 +1379,10 @@ TriPiPixelState *tripi_pixel_state_create(const TriPiPixelModel *m) {
     st->model = m;
     st->l_patch = -1;
     st->rng_state = 1973ULL;
+#if TRIPI_PIXEL_USE_CH_FUSION
+    st->ch_base_patch = -1;
+    st->ch_base_lidx = -1;
+#endif
 
     size_t g_kv_elems = (size_t)PX_MAX_GVDEPTH * (size_t)PX_MAX_GNH *
                         (size_t)PX_MAX_PATCHES * (size_t)PX_HD;
@@ -848,6 +1412,10 @@ void tripi_pixel_state_reset(TriPiPixelState *st) {
     st->l_patch = -1;
     st->l_kv_len = 0;
     st->dbg.valid = 0;
+#if TRIPI_PIXEL_USE_CH_FUSION
+    st->ch_base_patch = -1;
+    st->ch_base_lidx = -1;
+#endif
 }
 
 void tripi_pixel_state_destroy(TriPiPixelState *st) {
@@ -858,7 +1426,6 @@ void tripi_pixel_state_destroy(TriPiPixelState *st) {
     free(st->local_k);
     free(st->local_v);
     free(st->local_mod);
-    free(st->scratch);
     free(st);
 }
 
@@ -876,7 +1443,7 @@ int tripi_pixel_get_debug_trace(const TriPiPixelState *st, TriPiPixelDebugTrace 
     return 0;
 }
 
-/* ---- Single-Step Global & Local Forward ---- */
+/* ---- Parallel Job Contexts for Persistent Worker Pool ---- */
 
 static inline uint16_t *px_gkv_ptr(uint16_t *base, int vdepth, int head, int pos) {
     size_t idx = ((((size_t)vdepth * (size_t)PX_MAX_GNH + (size_t)head) *
@@ -890,12 +1457,146 @@ static inline uint16_t *px_lkv_ptr(uint16_t *base, int vdepth, int head, int pos
     return base + idx;
 }
 
-static void px_run_block_step(const PxBlock *blk, const float *mod6,
+typedef struct {
+    const PxPool   *pool;
+    const uint16_t *w;
+    const float    *bias;
+    const uint16_t *x_bf;
+    float          *y;
+    int             N;
+    int             K;
+    int             strict;
+} PxMatvecJob;
+
+static void px_job_bf16_matvec(int tid, int na, void *arg) {
+    PxMatvecJob *j = (PxMatvecJob *)arg;
+    int r0, r1;
+    px_row_partition(j->pool, tid, na, j->N, 4, &r0, &r1);
+    px_bf16_matvec_rows(j->w, j->bias, j->x_bf, j->y, r0, r1, j->K, j->strict);
+}
+
+typedef struct {
+    const PxPool   *pool;
+    const uint16_t *w12;
+    const uint16_t *x_bf;
+    float          *swiglu;
+    int             inter;
+    int             K;
+    int             strict;
+} PxSwigluJob;
+
+static void px_job_bf16_swiglu(int tid, int na, void *arg) {
+    PxSwigluJob *j = (PxSwigluJob *)arg;
+    int r0, r1;
+    px_row_partition(j->pool, tid, na, j->inter, 4, &r0, &r1);
+    px_bf16_swiglu_w12_rows(j->w12, j->x_bf, j->swiglu, r0, r1, j->inter, j->K, j->strict);
+}
+
+typedef struct {
+    const PxBlock  *blk;
+    float          *q_all;
+    float          *k_all;
+    float          *v_all;
+    float          *attn_out;
+    const float    *cos_p;
+    const float    *sin_p;
+    uint16_t       *kv_k;
+    uint16_t       *kv_v;
+    int             NH;
+    int             vdepth;
+    int             pos;
+    int             strict;
+    int             is_local;
+} PxAttnHeadsJob;
+
+static void px_job_attn_heads(int tid, int na, void *arg) {
+    PxAttnHeadsJob *j = (PxAttnHeadsJob *)arg;
+    int seq_len = j->pos + 1;
+    for (int h = tid; h < j->NH; h += na) {
+        float *qh = j->q_all + h * PX_HD;
+        float *kh = j->k_all + h * PX_HD;
+        float *vh = j->v_all + h * PX_HD;
+        float *yh = j->attn_out + h * PX_HD;
+
+        uint16_t *k_dst = j->is_local ? px_lkv_ptr(j->kv_k, j->vdepth, h, j->pos)
+                                      : px_gkv_ptr(j->kv_k, j->vdepth, h, j->pos);
+        uint16_t *v_dst = j->is_local ? px_lkv_ptr(j->kv_v, j->vdepth, h, j->pos)
+                                      : px_gkv_ptr(j->kv_v, j->vdepth, h, j->pos);
+
+        /* Always compute rotated K and store K, V */
+        px_rmsnorm(kh, j->blk->k_norm_f32, kh, PX_HD, j->strict);
+        px_rope_apply(kh, j->cos_p, j->sin_p, PX_HD, j->strict);
+        px_f32_to_bf16_vec(kh, k_dst, PX_HD);
+        px_f32_to_bf16_vec(vh, v_dst, PX_HD);
+
+        /* Pos-0 shortcut (valid for both global pos 0 and local pos 0!):
+         * 1 visible value -> y = v0, skip Q norm/RoPE/scoring/softmax! */
+        if (seq_len == 1) {
+            if (j->strict) {
+                for (int d = 0; d < PX_HD; d++) yh[d] = px_bf16_to_f32(v_dst[d]);
+            } else {
+                memcpy(yh, vh, PX_HD * sizeof(float));
+            }
+            continue;
+        }
+
+        px_rmsnorm(qh, j->blk->q_norm_f32, qh, PX_HD, j->strict);
+        px_rope_apply(qh, j->cos_p, j->sin_p, PX_HD, j->strict);
+        uint16_t q_bf[PX_HD] __attribute__((aligned(64)));
+        px_f32_to_bf16_vec(qh, q_bf, PX_HD);
+
+        /* Local pos-1 2-element sigmoid shortcut (fast mode) */
+        if (j->is_local && seq_len == 2 && !j->strict) {
+            const uint16_t *k0 = px_lkv_ptr(j->kv_k, j->vdepth, h, 0);
+            const uint16_t *v0 = px_lkv_ptr(j->kv_v, j->vdepth, h, 0);
+            float dot0 = px_dot_bf16_64(q_bf, k0);
+            float dot1 = px_dot_bf16_64(q_bf, k_dst);
+            float a = 1.0f / (1.0f + expf(-((dot0 - dot1) * PX_ATTN_SCALE)));
+            float b = 1.0f - a;
+            for (int d = 0; d < PX_HD; d++) {
+                yh[d] = a * px_bf16_to_f32(v0[d]) + b * vh[d];
+            }
+            continue;
+        }
+
+        float scores[PX_MAX_PATCHES];
+        float max_s = -1e30f;
+        for (int t = 0; t < seq_len; t++) {
+            const uint16_t *kt = j->is_local ? px_lkv_ptr(j->kv_k, j->vdepth, h, t)
+                                             : px_gkv_ptr(j->kv_k, j->vdepth, h, t);
+            float dot = px_dot_bf16_64(q_bf, kt);
+            float sc = dot * PX_ATTN_SCALE;
+            scores[t] = sc;
+            if (sc > max_s) max_s = sc;
+        }
+        float sum_e = 0.0f;
+        for (int t = 0; t < seq_len; t++) {
+            scores[t] = expf(scores[t] - max_s);
+            sum_e += scores[t];
+        }
+        float inv_e = 1.0f / sum_e;
+        memset(yh, 0, PX_HD * sizeof(float));
+        for (int t = 0; t < seq_len; t++) {
+            float w = scores[t] * inv_e;
+            if (j->strict) w = px_bf16_round(w);
+            const uint16_t *vt = j->is_local ? px_lkv_ptr(j->kv_v, j->vdepth, h, t)
+                                             : px_gkv_ptr(j->kv_v, j->vdepth, h, t);
+            px_axpy_bf16_64(yh, w, vt);
+        }
+        if (j->strict) {
+            for (int d = 0; d < PX_HD; d++) yh[d] = px_bf16_round(yh[d]);
+        }
+    }
+}
+
+/* ---- Single-Step Global & Local Forward ---- */
+
+static void px_run_block_step(const TriPiPixelModel *m, const PxBlock *blk, const float *mod6,
                               float *x, int H, int NH, int inter,
                               const float *cos_p, const float *sin_p,
                               uint16_t *kv_k_base, uint16_t *kv_v_base,
-                              int vdepth, int max_pos, int pos,
-                              int strict_parity, int is_local) {
+                              int vdepth, int pos, int strict_parity, int is_local) {
+    if (H <= 0 || inter <= 0) return;
     const float *s1  = mod6 + 0 * H;
     const float *sc1 = mod6 + 1 * H;
     const float *g1  = mod6 + 2 * H;
@@ -903,83 +1604,42 @@ static void px_run_block_step(const PxBlock *blk, const float *mod6,
     const float *sc2 = mod6 + 4 * H;
     const float *g2  = mod6 + 5 * H;
 
-    float mod_x[PX_MAX_GD];
-    float qkv[3 * PX_MAX_GD];
-    float attn_out[PX_MAX_GD];
-    float proj_out[PX_MAX_GD];
-    float w12_out[2 * PX_MAX_GINTER];
-    float swiglu[PX_MAX_GINTER];
-    if (H <= 0 || inter <= 0) return;
+    uint16_t mod_bf[PX_MAX_GD] __attribute__((aligned(64)));
+    float    qkv[3 * PX_MAX_GD] __attribute__((aligned(64)));
+    float    attn_out[PX_MAX_GD] __attribute__((aligned(64)));
+    uint16_t attn_bf[PX_MAX_GD] __attribute__((aligned(64)));
+    float    proj_out[PX_MAX_GD] __attribute__((aligned(64)));
+    float    swiglu[PX_MAX_GINTER] __attribute__((aligned(64)));
+    uint16_t swiglu_bf[PX_MAX_GINTER] __attribute__((aligned(64)));
 
-    /* 1. Pre-attn RMSNorm + AdaLN modulation */
-    px_rmsnorm_mod(x, blk->n1_f32, s1, sc1, mod_x, H, strict_parity);
+    int n_act = is_local ? (m->pool->n_threads > 4 ? 4 : m->pool->n_threads) : m->pool->n_threads;
 
-    /* 2. QKV projection */
-    px_bf16_matvec(blk->qkv_w, NULL, mod_x, qkv, 3 * H, H, strict_parity);
+    /* 1. Fused RMSNorm + AdaLN modulation + BF16 conversion */
+    px_rmsnorm_mod_bf16(x, blk->n1_f32, s1, sc1, mod_bf, H, strict_parity);
 
-    float *q_all = qkv;
-    float *k_all = qkv + H;
-    float *v_all = qkv + 2 * H;
-
-    /* 3. Per-head QK-norm + RoPE + KV write + causal attention */
-    int seq_len = pos + 1;
-    for (int h = 0; h < NH; h++) {
-        float *qh = q_all + h * PX_HD;
-        float *kh = k_all + h * PX_HD;
-        float *vh = v_all + h * PX_HD;
-        float *yh = attn_out + h * PX_HD;
-
-        px_rmsnorm(qh, blk->q_norm_f32, qh, PX_HD, strict_parity);
-        px_rmsnorm(kh, blk->k_norm_f32, kh, PX_HD, strict_parity);
-        px_rope_apply(qh, cos_p, sin_p, PX_HD, strict_parity);
-        px_rope_apply(kh, cos_p, sin_p, PX_HD, strict_parity);
-
-        uint16_t *k_dst = is_local ? px_lkv_ptr(kv_k_base, vdepth, h, pos)
-                                   : px_gkv_ptr(kv_k_base, vdepth, h, pos);
-        uint16_t *v_dst = is_local ? px_lkv_ptr(kv_v_base, vdepth, h, pos)
-                                   : px_gkv_ptr(kv_v_base, vdepth, h, pos);
-        for (int d = 0; d < PX_HD; d++) {
-            k_dst[d] = px_f32_to_bf16(kh[d]);
-            v_dst[d] = px_f32_to_bf16(vh[d]);
-        }
-
-        if (seq_len == 1) {
-            for (int d = 0; d < PX_HD; d++) yh[d] = px_bf16_to_f32(v_dst[d]);
-        } else {
-            float scores[PX_MAX_PATCHES];
-            float max_s = -1e30f;
-            for (int t = 0; t < seq_len; t++) {
-                const uint16_t *kt = is_local ? px_lkv_ptr(kv_k_base, vdepth, h, t)
-                                              : px_gkv_ptr(kv_k_base, vdepth, h, t);
-                float dot = 0.0f;
-                for (int d = 0; d < PX_HD; d++) dot += qh[d] * px_bf16_to_f32(kt[d]);
-                float sc = dot * PX_ATTN_SCALE;
-                scores[t] = sc;
-                if (sc > max_s) max_s = sc;
-            }
-            float sum_e = 0.0f;
-            for (int t = 0; t < seq_len; t++) {
-                scores[t] = expf(scores[t] - max_s);
-                sum_e += scores[t];
-            }
-            float inv_e = 1.0f / sum_e;
-            for (int d = 0; d < PX_HD; d++) yh[d] = 0.0f;
-            for (int t = 0; t < seq_len; t++) {
-                float w = scores[t] * inv_e;
-                if (strict_parity) w = px_bf16_round(w);
-                const uint16_t *vt = is_local ? px_lkv_ptr(kv_v_base, vdepth, h, t)
-                                              : px_gkv_ptr(kv_v_base, vdepth, h, t);
-                for (int d = 0; d < PX_HD; d++) yh[d] += w * px_bf16_to_f32(vt[d]);
-            }
-            if (strict_parity) {
-                for (int d = 0; d < PX_HD; d++) yh[d] = px_bf16_round(yh[d]);
-            }
-        }
-        (void)max_pos;
+    /* 2. QKV projection (skip Q rows at pos == 0!) */
+    if (pos == 0 && !strict_parity) {
+        PxMatvecJob qkv_j = { m->pool, blk->qkv_w + (size_t)H * (size_t)H, NULL,
+                              mod_bf, qkv + H, 2 * H, H, strict_parity };
+        px_pool_dispatch(m->pool, px_job_bf16_matvec, &qkv_j, n_act);
+    } else {
+        PxMatvecJob qkv_j = { m->pool, blk->qkv_w, NULL, mod_bf, qkv, 3 * H, H, strict_parity };
+        px_pool_dispatch(m->pool, px_job_bf16_matvec, &qkv_j, n_act);
     }
 
+    /* 3. Per-head QK-norm + RoPE + KV write + causal attention */
+    PxAttnHeadsJob ah_j = {
+        blk, qkv, qkv + H, qkv + 2 * H, attn_out,
+        cos_p, sin_p, kv_k_base, kv_v_base,
+        NH, vdepth, pos, strict_parity, is_local
+    };
+    int attn_thr = (pos == 0) ? 1 : (n_act < NH ? n_act : NH);
+    px_pool_dispatch(m->pool, px_job_attn_heads, &ah_j, attn_thr);
+
     /* 4. Output projection + gated residual (raw g1, NO sigmoid) */
-    px_bf16_matvec(blk->out_w, NULL, attn_out, proj_out, H, H, strict_parity);
+    px_f32_to_bf16_vec(attn_out, attn_bf, H);
+    PxMatvecJob out_j = { m->pool, blk->out_w, NULL, attn_bf, proj_out, H, H, strict_parity };
+    px_pool_dispatch(m->pool, px_job_bf16_matvec, &out_j, n_act);
     if (strict_parity) {
         for (int i = 0; i < H; i++) {
             x[i] = px_bf16_round(x[i] + px_bf16_round(g1[i] * proj_out[i]));
@@ -988,22 +1648,16 @@ static void px_run_block_step(const PxBlock *blk, const float *mod6,
         for (int i = 0; i < H; i++) x[i] += g1[i] * proj_out[i];
     }
 
-    /* 5. Pre-FFN RMSNorm + AdaLN modulation */
-    px_rmsnorm_mod(x, blk->n2_f32, s2, sc2, mod_x, H, strict_parity);
+    /* 5. Fused Pre-FFN RMSNorm + AdaLN modulation + BF16 conversion */
+    px_rmsnorm_mod_bf16(x, blk->n2_f32, s2, sc2, mod_bf, H, strict_parity);
 
-    /* 6. SwiGLU: w12 -> SiLU(first_half) * second_half -> w3 */
-    px_bf16_matvec(blk->w12_w, NULL, mod_x, w12_out, 2 * inter, H, strict_parity);
-    if (strict_parity) {
-        for (int i = 0; i < inter; i++) {
-            float sg = px_bf16_round(px_silu(w12_out[i]));
-            swiglu[i] = px_bf16_round(sg * w12_out[inter + i]);
-        }
-    } else {
-        for (int i = 0; i < inter; i++) {
-            swiglu[i] = px_silu(w12_out[i]) * w12_out[inter + i];
-        }
-    }
-    px_bf16_matvec(blk->w3_w, NULL, swiglu, proj_out, H, inter, strict_parity);
+    /* 6. Fused SwiGLU w12 -> w3 + gated residual */
+    PxSwigluJob sw_j = { m->pool, blk->w12_w, mod_bf, swiglu, inter, H, strict_parity };
+    px_pool_dispatch(m->pool, px_job_bf16_swiglu, &sw_j, n_act);
+
+    px_f32_to_bf16_vec(swiglu, swiglu_bf, inter);
+    PxMatvecJob w3_j = { m->pool, blk->w3_w, NULL, swiglu_bf, proj_out, H, inter, strict_parity };
+    px_pool_dispatch(m->pool, px_job_bf16_matvec, &w3_j, n_act);
     if (strict_parity) {
         for (int i = 0; i < H; i++) {
             x[i] = px_bf16_round(x[i] + px_bf16_round(g2[i] * proj_out[i]));
@@ -1017,20 +1671,31 @@ static void px_compute_global_patch(const TriPiPixelModel *m, TriPiPixelState *s
     int gd = m->info.global_dim;
     int ld = m->info.local_dim;
     int strict = m->info.strict_parity;
-    float gx[PX_MAX_GD];
+    float gx[PX_MAX_GD] __attribute__((aligned(64)));
 
     if (p_idx == 0) {
         memcpy(gx, m->bos_patch_f32, (size_t)gd * sizeof(float));
     } else {
-        float emb_cat[PX_BPP * PX_BYTE_EMB];
         const uint8_t *prev_bytes = st->raw + (p_idx - 1) * PX_BPP;
-        for (int b = 0; b < PX_BPP; b++) {
-            const uint16_t *row = m->byte_embed_w + (size_t)prev_bytes[b] * PX_BYTE_EMB;
-            for (int d = 0; d < PX_BYTE_EMB; d++) {
-                emb_cat[b * PX_BYTE_EMB + d] = px_bf16_to_f32(row[d]);
+#if TRIPI_PIXEL_USE_LUTS
+        if (!strict) {
+            memset(gx, 0, (size_t)gd * sizeof(float));
+            for (int b = 0; b < PX_BPP; b++) {
+                const uint16_t *row = m->patch_lut + ((size_t)b * 256u + (size_t)prev_bytes[b]) * (size_t)gd;
+                for (int d = 0; d < gd; d++) gx[d] += px_bf16_to_f32(row[d]);
             }
+        } else
+#endif
+        {
+            uint16_t emb_cat[PX_BPP * PX_BYTE_EMB] __attribute__((aligned(64)));
+            for (int b = 0; b < PX_BPP; b++) {
+                memcpy(emb_cat + b * PX_BYTE_EMB,
+                       m->byte_embed_w + (size_t)prev_bytes[b] * PX_BYTE_EMB,
+                       PX_BYTE_EMB * sizeof(uint16_t));
+            }
+            px_bf16_matvec_rows(m->patch_proj_w, NULL, emb_cat, gx, 0, gd,
+                                PX_BPP * PX_BYTE_EMB, strict);
         }
-        px_bf16_matvec(m->patch_proj_w, NULL, emb_cat, gx, gd, PX_BPP * PX_BYTE_EMB, strict);
     }
 
     int gl = m->info.global_loops;
@@ -1039,14 +1704,13 @@ static void px_compute_global_patch(const TriPiPixelModel *m, TriPiPixelState *s
         for (int blk = 0; blk < gb; blk++) {
             int vdepth = loop * gb + blk;
             const float *mod6 = m->global_mod + (size_t)vdepth * (size_t)(6 * gd);
-            px_run_block_step(&m->g_blocks[blk], mod6, gx, gd, m->info.global_heads,
+            px_run_block_step(m, &m->g_blocks[blk], mod6, gx, gd, m->info.global_heads,
                               m->g_inter, m->g_rope_cos[p_idx], m->g_rope_sin[p_idx],
-                              st->global_k, st->global_v, vdepth, m->info.max_patches,
-                              p_idx, strict, 0);
+                              st->global_k, st->global_v, vdepth, p_idx, strict, 0);
         }
     }
 
-    float gh[PX_MAX_GD];
+    float gh[PX_MAX_GD] __attribute__((aligned(64)));
     px_rmsnorm(gx, m->global_norm_f32, gh, gd, strict);
     float *pctx = st->pctx_cache + (size_t)p_idx * (size_t)ld;
     px_bf16_matvec(m->global_to_local_w, m->global_to_local_b_f32, gh, pctx, ld, gd, strict);
@@ -1057,6 +1721,7 @@ static void px_compute_global_patch(const TriPiPixelModel *m, TriPiPixelState *s
     st->g_kv_len = p_idx + 1;
 }
 
+/* Per-patch batched M=3 local AdaLN computation */
 static void px_prepare_local_patch(const TriPiPixelModel *m, TriPiPixelState *st, int p_idx) {
     if (st->l_patch == p_idx) return;
     int ld = m->info.local_dim;
@@ -1065,17 +1730,22 @@ static void px_prepare_local_patch(const TriPiPixelModel *m, TriPiPixelState *st
     int strict = m->info.strict_parity;
     const float *pctx = st->pctx_cache + (size_t)p_idx * (size_t)ld;
 
-    float lc_silu[PX_MAX_LD];
+    float lc_silu[PX_MAX_LLOOPS][PX_MAX_LD] __attribute__((aligned(64)));
     for (int loop = 0; loop < ll; loop++) {
         const float *llc = m->local_loop_cond_f32 + (size_t)loop * (size_t)ld;
         for (int i = 0; i < ld; i++) {
             float c = strict ? px_bf16_round(pctx[i] + llc[i]) : (pctx[i] + llc[i]);
-            lc_silu[i] = strict ? px_bf16_round(px_silu(c)) : px_silu(c);
+            lc_silu[loop][i] = strict ? px_bf16_round(px_silu(c)) : px_silu(c);
         }
-        for (int blk = 0; blk < lb; blk++) {
+    }
+
+    float tmp_mod[PX_MAX_LLOOPS][6 * PX_MAX_LD] __attribute__((aligned(64)));
+    for (int blk = 0; blk < lb; blk++) {
+        px_bf16_gemm_smallm(m->l_blocks[blk].adaln_w, m->l_blocks[blk].adaln_b_f32,
+                            &lc_silu[0][0], &tmp_mod[0][0], ll, 6 * ld, ld, strict);
+        for (int loop = 0; loop < ll; loop++) {
             float *dst = st->local_mod + ((size_t)loop * (size_t)lb + (size_t)blk) * (size_t)(6 * ld);
-            px_bf16_matvec(m->l_blocks[blk].adaln_w, m->l_blocks[blk].adaln_b_f32,
-                           lc_silu, dst, 6 * ld, ld, strict);
+            memcpy(dst, tmp_mod[loop], (size_t)(6 * ld) * sizeof(float));
         }
     }
     st->l_patch = p_idx;
@@ -1087,32 +1757,31 @@ static void px_compute_local_pixel(const TriPiPixelModel *m, TriPiPixelState *st
     int ld = m->info.local_dim;
     int strict = m->info.strict_parity;
     const float *pctx = st->pctx_cache + (size_t)p_idx * (size_t)ld;
-    float lx[PX_MAX_LD];
+    float lx[PX_MAX_LD] __attribute__((aligned(64)));
 
-    if (l_idx == 0) {
-        if (p_idx == 0) {
-            memcpy(lx, m->bos_pixel_f32, (size_t)ld * sizeof(float));
-        } else {
-            float emb3[3 * PX_BYTE_EMB];
-            const uint8_t *prev_pix = st->raw + p_idx * PX_BPP - 3;
-            for (int b = 0; b < 3; b++) {
-                const uint16_t *row = m->byte_embed_w + (size_t)prev_pix[b] * PX_BYTE_EMB;
-                for (int d = 0; d < PX_BYTE_EMB; d++) {
-                    emb3[b * PX_BYTE_EMB + d] = px_bf16_to_f32(row[d]);
-                }
-            }
-            px_bf16_matvec(m->pixel_in_w, NULL, emb3, lx, ld, 3 * PX_BYTE_EMB, strict);
-        }
+    if (l_idx == 0 && p_idx == 0) {
+        memcpy(lx, m->bos_pixel_f32, (size_t)ld * sizeof(float));
     } else {
-        float emb3[3 * PX_BYTE_EMB];
-        const uint8_t *cur_pix0 = st->raw + p_idx * PX_BPP;
-        for (int b = 0; b < 3; b++) {
-            const uint16_t *row = m->byte_embed_w + (size_t)cur_pix0[b] * PX_BYTE_EMB;
-            for (int d = 0; d < PX_BYTE_EMB; d++) {
-                emb3[b * PX_BYTE_EMB + d] = px_bf16_to_f32(row[d]);
+        const uint8_t *src_pix = (l_idx == 0) ? (st->raw + p_idx * PX_BPP - 3)
+                                              : (st->raw + p_idx * PX_BPP);
+#if TRIPI_PIXEL_USE_LUTS
+        if (!strict) {
+            memset(lx, 0, (size_t)ld * sizeof(float));
+            for (int b = 0; b < 3; b++) {
+                const uint16_t *row = m->pixel_lut + ((size_t)b * 256u + (size_t)src_pix[b]) * (size_t)ld;
+                for (int d = 0; d < ld; d++) lx[d] += px_bf16_to_f32(row[d]);
             }
+        } else
+#endif
+        {
+            uint16_t emb3[3 * PX_BYTE_EMB] __attribute__((aligned(64)));
+            for (int b = 0; b < 3; b++) {
+                memcpy(emb3 + b * PX_BYTE_EMB,
+                       m->byte_embed_w + (size_t)src_pix[b] * PX_BYTE_EMB,
+                       PX_BYTE_EMB * sizeof(uint16_t));
+            }
+            px_bf16_matvec_rows(m->pixel_in_w, NULL, emb3, lx, 0, ld, 3 * PX_BYTE_EMB, strict);
         }
-        px_bf16_matvec(m->pixel_in_w, NULL, emb3, lx, ld, 3 * PX_BYTE_EMB, strict);
     }
 
     if (strict) {
@@ -1127,10 +1796,9 @@ static void px_compute_local_pixel(const TriPiPixelModel *m, TriPiPixelState *st
         for (int blk = 0; blk < lb; blk++) {
             int vdepth = loop * lb + blk;
             const float *mod6 = st->local_mod + (size_t)vdepth * (size_t)(6 * ld);
-            px_run_block_step(&m->l_blocks[blk], mod6, lx, ld, m->info.local_heads,
+            px_run_block_step(m, &m->l_blocks[blk], mod6, lx, ld, m->info.local_heads,
                               m->l_inter, m->l_rope_cos[l_idx], m->l_rope_sin[l_idx],
-                              st->local_k, st->local_v, vdepth, m->info.patch_pixels,
-                              l_idx, strict, 1);
+                              st->local_k, st->local_v, vdepth, l_idx, strict, 1);
         }
     }
 
@@ -1140,7 +1808,6 @@ static void px_compute_local_pixel(const TriPiPixelModel *m, TriPiPixelState *st
     st->l_kv_len = l_idx + 1;
 }
 
-/* Ensure global KV + local KV/hp are ready to predict byte at st->raw_len. */
 static int px_ensure_ready(TriPiPixelModel *m, TriPiPixelState *st,
                            int *out_g_passes, int *out_l_passes) {
     if (st->raw_len >= m->info.max_bytes) return -1;
@@ -1168,10 +1835,44 @@ static int px_compute_logits_ready(const TriPiPixelModel *m, TriPiPixelState *st
     int strict = m->info.strict_parity;
     int pi = st->raw_len / 3;
     int ci = st->raw_len % 3;
+    int p_idx = pi / m->info.patch_pixels;
     int l_idx = pi % m->info.patch_pixels;
     const float *hp = st->hp[l_idx];
-    float h_in[PX_MAX_LD];
 
+#if TRIPI_PIXEL_USE_CH_FUSION
+    if (!strict) {
+        if (st->ch_base_patch != p_idx || st->ch_base_lidx != l_idx) {
+            uint16_t hp_bf[PX_MAX_LD] __attribute__((aligned(64)));
+            px_f32_to_bf16_vec(hp, hp_bf, ld);
+            float base_all[3 * 257];
+            PxMatvecJob ch_j = { m->pool, m->ch_fused_w, NULL, hp_bf, base_all, 3 * 257, ld, 0 };
+            int ch_thr = (m->pool->n_threads >= 2) ? 2 : 1;
+            px_pool_dispatch(m->pool, px_job_bf16_matvec, &ch_j, ch_thr);
+            for (int c = 0; c < 3; c++) {
+                for (int k = 0; k < 257; k++) {
+                    st->ch_base_logits[c][k] = base_all[c * 257 + k] + m->ch_head_b_f32[c][k];
+                }
+            }
+            st->ch_base_patch = p_idx;
+            st->ch_base_lidx = l_idx;
+        }
+        if (ci == 0) {
+            memcpy(out_logits, st->ch_base_logits[0], 257 * sizeof(float));
+        } else if (ci == 1) {
+            const float *gr = m->g_from_r + (size_t)st->raw[st->raw_len - 1] * 257u;
+            for (int k = 0; k < 257; k++) out_logits[k] = st->ch_base_logits[1][k] + gr[k];
+        } else {
+            const float *br = m->b_from_r + (size_t)st->raw[st->raw_len - 2] * 257u;
+            const float *bg = m->b_from_g + (size_t)st->raw[st->raw_len - 1] * 257u;
+            for (int k = 0; k < 257; k++) out_logits[k] = st->ch_base_logits[2][k] + br[k] + bg[k];
+        }
+        memcpy(st->dbg.last_logits, out_logits, 257 * sizeof(float));
+        st->dbg.valid = 1;
+        return 0;
+    }
+#endif
+    (void)p_idx;
+    float h_in[PX_MAX_LD];
     if (ci == 0) {
         px_bf16_matvec(m->ch_head_w[0], m->ch_head_b_f32[0], hp, out_logits, 257, ld, strict);
     } else if (ci == 1) {
@@ -1215,8 +1916,8 @@ static int px_cmp_prob_desc(const void *a, const void *b) {
 static int px_sample_class(const float logits[257], int utf8_state,
                            const TriPiPixelGenParams *params, uint64_t *rng_state) {
     px_utf8_init_table();
-    float temp = params ? params->temperature : 0.0f;
-    int top_k  = params ? params->top_k : 0;
+    float temp  = params ? params->temperature : 0.0f;
+    int   top_k = params ? params->top_k : 0;
     float top_p = params ? params->top_p : 0.85f;
 
     if (temp <= 0.0f) {
@@ -1232,7 +1933,6 @@ static int px_sample_class(const float logits[257], int utf8_state,
         return best_id;
     }
 
-    /* Softmax over valid classes */
     float max_l = -1e38f;
     for (int c = 0; c < TRIPI_PIXEL_VOCAB_SIZE; c++) {
         if (g_utf8_trans[utf8_state][c] < 0) continue;
@@ -1256,10 +1956,8 @@ static int px_sample_class(const float logits[257], int utf8_state,
     for (int i = 0; i < n_valid; i++) items[i].prob *= inv_sum;
 
     qsort(items, (size_t)n_valid, sizeof(PxProbIdx), px_cmp_prob_desc);
-
     if (top_k > 0 && top_k < n_valid) n_valid = top_k;
 
-    /* Exact PyTorch top-p: remove classes where cumulative mass BEFORE the class exceeds top_p */
     float cum = 0.0f;
     int keep = 0;
     float kept_sum = 0.0f;
@@ -1295,17 +1993,21 @@ int tripi_pixel_prefill(TriPiPixelModel *m, TriPiPixelState *st,
         st->utf8_state = tripi_pixel_utf8_state_after_bytes(0, prompt, prompt_len);
     }
     if (st->raw_len < m->info.max_bytes) {
-        /* Compute all global patches 0..p_idx (skipping local decoder on completed patches!)
-         * and prepare local pixel up to current l_idx. */
-        return px_ensure_ready(m, st, NULL, NULL);
+        px_pool_enter(m->pool);
+        int rc = px_ensure_ready(m, st, NULL, NULL);
+        px_pool_leave(m->pool);
+        return rc;
     }
     return 0;
 }
 
 int tripi_pixel_logits(TriPiPixelModel *m, TriPiPixelState *st, float out_logits[257]) {
     if (!m || !st || !out_logits) return -1;
-    if (px_ensure_ready(m, st, NULL, NULL) != 0) return -1;
-    return px_compute_logits_ready(m, st, out_logits);
+    px_pool_enter(m->pool);
+    int rc = px_ensure_ready(m, st, NULL, NULL);
+    if (rc == 0) rc = px_compute_logits_ready(m, st, out_logits);
+    px_pool_leave(m->pool);
+    return rc;
 }
 
 int tripi_pixel_accept_byte(TriPiPixelModel *m, TriPiPixelState *st, uint8_t byte_val) {
@@ -1324,9 +2026,13 @@ int tripi_pixel_step(TriPiPixelModel *m, TriPiPixelState *st,
         *out_class_id = TRIPI_PIXEL_EOS_ID;
         return 0;
     }
-    if (px_ensure_ready(m, st, NULL, NULL) != 0) return -1;
+    px_pool_enter(m->pool);
+    int rc = px_ensure_ready(m, st, NULL, NULL);
     float logits[257];
-    px_compute_logits_ready(m, st, logits);
+    if (rc == 0) px_compute_logits_ready(m, st, logits);
+    px_pool_leave(m->pool);
+    if (rc != 0) return -1;
+
     int cid = px_sample_class(logits, st->utf8_state, params, &st->rng_state);
     *out_class_id = cid;
     if (cid >= 0 && cid < 256) {
@@ -1337,21 +2043,22 @@ int tripi_pixel_step(TriPiPixelModel *m, TriPiPixelState *st,
     return 0;
 }
 
-/* Roll back state to target_len preserving all still-valid global and local KV entries. */
 static void px_rollback_state(TriPiPixelState *st, int target_len, int target_utf8_state) {
     st->raw_len = target_len;
     st->utf8_state = target_utf8_state;
     int new_p = target_len / PX_BPP;
     int new_l = (target_len % PX_BPP) / 3;
-    /* Global KV entry at patch new_p depends only on patch new_p - 1, so keep 0..new_p! */
     if (st->g_kv_len > new_p + 1) st->g_kv_len = new_p + 1;
     if (st->l_patch != new_p) {
         st->l_patch = -1;
         st->l_kv_len = 0;
     } else if (new_l == 0 && st->l_kv_len > 1) {
-        /* Pixel 0 depends only on patch new_p - 1 and pctx[new_p]; invalidate pixel 1 only. */
         st->l_kv_len = 1;
     }
+#if TRIPI_PIXEL_USE_CH_FUSION
+    st->ch_base_patch = -1;
+    st->ch_base_lidx = -1;
+#endif
 }
 
 int tripi_pixel_verify(TriPiPixelModel *m, TriPiPixelState *st,
@@ -1366,10 +2073,14 @@ int tripi_pixel_verify(TriPiPixelModel *m, TriPiPixelState *st,
         return 0;
     }
 
+    px_pool_enter(m->pool);
     size_t n_acc = 0;
     for (size_t i = 0; i <= draft_len; i++) {
         if (st->raw_len >= m->info.max_bytes) break;
-        if (px_ensure_ready(m, st, NULL, NULL) != 0) return -1;
+        if (px_ensure_ready(m, st, NULL, NULL) != 0) {
+            px_pool_leave(m->pool);
+            return -1;
+        }
         float logits[257];
         px_compute_logits_ready(m, st, logits);
         int cid = px_sample_class(logits, st->utf8_state, params, &st->rng_state);
@@ -1379,20 +2090,16 @@ int tripi_pixel_verify(TriPiPixelModel *m, TriPiPixelState *st,
         }
         uint8_t b = (uint8_t)cid;
         out_accepted[n_acc++] = b;
-        int prev_len = st->raw_len;
-        int prev_utf8 = st->utf8_state;
         st->raw[st->raw_len++] = b;
         int nxt = tripi_pixel_utf8_next_state(st->utf8_state, cid);
         st->utf8_state = (nxt >= 0) ? nxt : 0;
 
         if (i < draft_len && b != draft[i]) {
-            /* Exact rollback of any speculative suffix (none added beyond prev_len+1 here) */
-            (void)prev_len;
-            (void)prev_utf8;
             px_rollback_state(st, st->raw_len, st->utf8_state);
             break;
         }
     }
+    px_pool_leave(m->pool);
     *out_n_accepted = n_acc;
     return 0;
 }
@@ -1404,6 +2111,9 @@ int tripi_pixel_generate(TriPiPixelModel *m, TriPiPixelState *st,
                          TriPiPixelByteCb cb, void *cb_user,
                          TriPiPixelStats *out_stats) {
     if (!m || !st) return -1;
+    if (prompt_len > 0 && !prompt) return -1;
+    if (prompt_len > (size_t)m->info.max_bytes) return -1;
+
     TriPiPixelGenParams params;
     if (params_in) params = *params_in;
     else tripi_pixel_gen_params_default(&params);
@@ -1415,8 +2125,21 @@ int tripi_pixel_generate(TriPiPixelModel *m, TriPiPixelState *st,
     memset(&stats, 0, sizeof(stats));
     stats.prompt_bytes = (int32_t)prompt_len;
 
+    px_pool_enter(m->pool);
+
     double t0 = tripi_mono_sec();
-    if (tripi_pixel_prefill(m, st, prompt, prompt_len) != 0) return -1;
+    tripi_pixel_state_reset(st);
+    if (prompt_len > 0) {
+        memcpy(st->raw, prompt, prompt_len);
+        st->raw_len = (int32_t)prompt_len;
+        st->utf8_state = tripi_pixel_utf8_state_after_bytes(0, prompt, prompt_len);
+    }
+    if (st->raw_len < m->info.max_bytes) {
+        if (px_ensure_ready(m, st, &stats.global_passes, &stats.local_passes) != 0) {
+            px_pool_leave(m->pool);
+            return -1;
+        }
+    }
     double t1 = tripi_mono_sec();
     stats.prefill_s = t1 - t0;
 
@@ -1430,7 +2153,10 @@ int tripi_pixel_generate(TriPiPixelModel *m, TriPiPixelState *st,
             break;
         }
         int g_p = 0, l_p = 0;
-        if (px_ensure_ready(m, st, &g_p, &l_p) != 0) return -1;
+        if (px_ensure_ready(m, st, &g_p, &l_p) != 0) {
+            px_pool_leave(m->pool);
+            return -1;
+        }
         stats.global_passes += g_p;
         stats.local_passes  += l_p;
 
@@ -1454,6 +2180,8 @@ int tripi_pixel_generate(TriPiPixelModel *m, TriPiPixelState *st,
 
         if (cb && cb(b, cb_user) != 0) break;
     }
+
+    px_pool_leave(m->pool);
 
     double t2 = tripi_mono_sec();
     stats.generated_bytes = n_gen;
