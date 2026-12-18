@@ -64,25 +64,19 @@
 #include "tripi_v2.h"
 #include "tripi_v4.h"
 #include "tripi_version.h"
+#include "../tests/test_harness.h"
 
 static int g_pass = 0;
 static int g_fail = 0;
-static int g_skip = 0;
-static bool g_strict_board = false;
+int        g_skip = 0;
+bool       g_strict_board = false;
 
-#define EXPECT(cond, msg, ...) do { \
-    if (!(cond)) { \
-        fprintf(stderr, "  [FAIL] %s:%d: " msg "\n", __FILE__, __LINE__, ##__VA_ARGS__); \
-        return -1; \
-    } \
-} while (0)
-
-static bool path_is_file(const char *p) {
+bool path_is_file(const char *p) {
     struct stat st;
     return (p && stat(p, &st) == 0 && S_ISREG(st.st_mode));
 }
 
-static const char *test_resolve_bin(const char *name, char *buf, size_t cap) {
+const char *test_resolve_bin(const char *name, char *buf, size_t cap) {
     if (!buf || cap == 0) return "";
     buf[0] = '\0';
     const char *env_dir = getenv("TRIPI_BIN_DIR");
@@ -100,7 +94,7 @@ static const char *test_resolve_bin(const char *name, char *buf, size_t cap) {
 
 /* Safe argument-vector subprocess execution without shell interpolation (M6).
  * Returns waitpid status (use WIFEXITED/WEXITSTATUS), or -1 on fork/wait error. */
-static int run_argv_wait(const char *const argv[], const char *stderr_path) {
+int run_argv_wait(const char *const argv[], const char *stderr_path) {
     pid_t pid = fork();
     if (pid < 0) return -1;
     if (pid == 0) {
@@ -127,7 +121,7 @@ static int run_argv_wait(const char *const argv[], const char *stderr_path) {
     return status;
 }
 
-static int run_argv_ok(const char *const argv[], const char *stderr_path) {
+int run_argv_ok(const char *const argv[], const char *stderr_path) {
     int st = run_argv_wait(argv, stderr_path);
     return (st >= 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : -1;
 }
@@ -181,54 +175,33 @@ static int rewrite_json_gguf_field(const char *json_path, const char *new_gguf) 
     return 0;
 }
 
-static bool path_is_dir(const char *p) {
+bool path_is_dir(const char *p) {
     struct stat st;
     return (p && stat(p, &st) == 0 && S_ISDIR(st.st_mode));
 }
 
-static void resolve_models_root(char *out, size_t cap) {
+void resolve_models_root(char *out, size_t cap) {
     const char *env = getenv("TRIPI_MODELS_DIR");
     if (env && env[0]) { snprintf(out, cap, "%s", env); return; }
     const char *home = getenv("HOME");
     snprintf(out, cap, "%s/ai_models", home ? home : ".");
 }
 
-/* ============================================================================
- * 1. JSON Parser & Writer Fuzz Tests
- * ============================================================================ */
-static int test_json(void) {
-    const char *src = "{\"name\":\"TriPi\\nC11\",\"nums\":[1,2.5,-3],\"ok\":true,\"nil\":null,\"nested\":{\"k\":\"v\\\"q\"}}";
-    TriPiJson *j = tripi_json_parse(src, strlen(src));
-    EXPECT(j != NULL && j->type == TRIPI_JSON_OBJECT, "parse valid object");
-    EXPECT(strcmp(tripi_json_get_str(j, "name", ""), "TriPi\nC11") == 0, "unescape newline");
-    EXPECT(tripi_json_get_bool(j, "ok", false) == true, "bool true");
-    const TriPiJson *arr = tripi_json_get(j, "nums");
-    EXPECT(arr && tripi_json_len(arr) == 3, "array len 3");
-    EXPECT(fabs(tripi_json_at(arr, 1)->v.num - 2.5) < 1e-6, "array float 2.5");
-    const TriPiJson *nst = tripi_json_get(j, "nested");
-    EXPECT(strcmp(tripi_json_get_str(nst, "k", ""), "v\"q") == 0, "nested quote escape");
-    tripi_json_free(j);
-
-    /* Fuzz malformed inputs (must return NULL cleanly, never crash) */
-    const char *bad[] = { "", "{", "{\"a\":", "[1,2", "\"unclosed", "{\"a\":1} trailing", "tru", "1e99999999999" };
-    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
-        TriPiJson *b = tripi_json_parse(bad[i], strlen(bad[i]));
-        if (i < 7) EXPECT(b == NULL, "malformed json %zu should fail", i);
-        tripi_json_free(b);
-    }
-
-    /* Builder roundtrip with control chars & quotes */
-    TriPiJsonBuf jb;
-    tripi_jb_init(&jb, 64);
-    tripi_jb_puts(&jb, "{\"txt\":");
-    tripi_jb_cstr(&jb, "line1\nline2\t\"quoted\"\\slash");
-    tripi_jb_puts(&jb, "}");
-    TriPiJson *rt = tripi_json_parse(jb.buf, jb.len);
-    EXPECT(rt != NULL, "re-parse builder output");
-    EXPECT(strcmp(tripi_json_get_str(rt, "txt", ""), "line1\nline2\t\"quoted\"\\slash") == 0, "roundtrip string");
-    tripi_json_free(rt);
-    tripi_jb_free(&jb);
-    return 0;
+bool file_contains_str(const char *path, const char *needle) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0 || sz > 262144L) { fclose(f); return false; }
+    char *buf = (char *)malloc((size_t)sz + 1u);
+    if (!buf) { fclose(f); return false; }
+    size_t got = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    buf[got] = '\0';
+    bool found = (strstr(buf, needle) != NULL);
+    free(buf);
+    return found;
 }
 
 /* ============================================================================
@@ -4527,23 +4500,6 @@ static int compare_files_exact(const char *p1, const char *p2, size_t *out_sz, s
     fclose(f1); fclose(f2);
     if (out_diff) *out_diff = diffs;
     return (diffs == 0) ? 0 : 1;
-}
-
-static bool file_contains_str(const char *path, const char *needle) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return false;
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (sz <= 0 || sz > 262144L) { fclose(f); return false; }
-    char *buf = (char *)malloc((size_t)sz + 1u);
-    if (!buf) { fclose(f); return false; }
-    size_t got = fread(buf, 1, (size_t)sz, f);
-    fclose(f);
-    buf[got] = '\0';
-    bool found = (strstr(buf, needle) != NULL);
-    free(buf);
-    return found;
 }
 
 static bool has_zhouyi_toolchain(void) {
