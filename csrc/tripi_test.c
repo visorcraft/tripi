@@ -8217,6 +8217,100 @@ static int test_spec_emit_contract_3(void) {
     return 0;
 }
 
+/* Phase 3.3 isolated sampler characterization: fixed seeds, greedy ties, invalid params,
+ * recent-token penalties, vocabulary edges, repeatability, and RNG draw order. */
+static int test_sampler_isolation_3(void) {
+    /* 1. Canonicalization of invalid / boundary parameters */
+    {
+        TriPiGenParams gp;
+        tripi_gen_params_default(&gp);
+        gp.temperature = -1.0f;
+        gp.top_k = -5;
+        gp.top_p = 0.0f;
+        gp.repeat_penalty = 0.5f;
+        TriPiCanonSampler cs;
+        tripi_canonicalize_sampler(&gp, 16, &cs);
+        EXPECT(cs.temperature == 0.0f && cs.top_k == 0 && cs.top_p == 1.0f &&
+               cs.repeat_penalty == 1.0f && cs.greedy && !cs.stoch_verify_supported,
+               "canonicalize invalid params failed");
+
+        gp.temperature = 0.7f;
+        gp.top_k = 32; /* >= vocab=16 -> collapses to 0 */
+        gp.top_p = 1.5f;
+        tripi_canonicalize_sampler(&gp, 16, &cs);
+        EXPECT(cs.top_k == 0 && cs.top_p == 1.0f && !cs.greedy && cs.stoch_verify_supported,
+               "canonicalize vocab-edge params failed");
+    }
+
+    /* 2. Greedy ties (lower token ID wins) and NaN handling */
+    {
+        TriPiGenParams gp;
+        tripi_gen_params_default(&gp);
+        gp.temperature = 0.0f;
+        gp.repeat_penalty = 1.0f;
+        float tie_logits[4] = { 1.0f, 3.5f, 3.5f, 2.0f };
+        EXPECT(tripi_engine_sample(tie_logits, 4, &gp, NULL, NULL, 0) == 1, "greedy tie should pick lower id 1");
+
+        float nan_logits[3] = { NAN, -2.0f, NAN };
+        EXPECT(tripi_engine_sample(nan_logits, 3, &gp, NULL, NULL, 0) == 1, "greedy NaN should pick finite id 1");
+    }
+
+    /* 3. Recent-token repeat penalty on positive and negative logits */
+    {
+        TriPiGenParams gp;
+        tripi_gen_params_default(&gp);
+        gp.temperature = 0.0f;
+        gp.repeat_penalty = 2.0f;
+        float pos_logits[3] = { 3.0f, 2.0f, 1.0f };
+        int32_t rec_pos[2] = { 0, 99 }; /* 99 out of range ignored; 0 becomes 1.5 < 2.0 */
+        EXPECT(tripi_engine_sample(pos_logits, 3, &gp, NULL, rec_pos, 2) == 1, "positive logit repeat penalty");
+
+        float neg_logits[3] = { -1.0f, -1.5f, -3.0f };
+        int32_t rec_neg[1] = { 0 }; /* -1.0 * 2.0 = -2.0 < -1.5 */
+        EXPECT(tripi_engine_sample(neg_logits, 3, &gp, NULL, rec_neg, 1) == 1, "negative logit repeat penalty");
+    }
+
+    /* 4. Vocabulary edges (vocab=1, NULL/0 safety) + exact RNG draw order parity */
+    {
+        EXPECT(tripi_engine_sample(NULL, 0, NULL, NULL, NULL, 0) == 0, "null logits edge");
+        TriPiGenParams gp;
+        tripi_gen_params_default(&gp);
+        gp.temperature = 0.8f;
+        gp.top_k = 1;
+        float one[1] = { 0.5f };
+        uint64_t r1 = 12345ULL, r2 = 12345ULL;
+        int32_t id1 = tripi_engine_sample(one, 1, &gp, &r1, NULL, 0);
+        int32_t tids[1] = { 0 };
+        int32_t id2 = tripi_engine_sample_topk(tids, one, 1, 1, &gp, &r2);
+        EXPECT(id1 == 0 && id2 == 0 && r1 == r2 && r1 != 12345ULL,
+               "vocab=1 RNG draw order parity (r1=%llu r2=%llu)",
+               (unsigned long long)r1, (unsigned long long)r2);
+    }
+
+    /* 5. Fixed-seed repeatability & sample vs sample_topk exact parity */
+    {
+        TriPiGenParams gp;
+        tripi_gen_params_default(&gp);
+        gp.temperature = 0.9f;
+        gp.top_k = 4;
+        gp.top_p = 0.85f;
+        gp.repeat_penalty = 1.0f;
+        float logits[6] = { 0.2f, 2.5f, 1.8f, -0.5f, 2.1f, 0.9f };
+        int32_t top_ids[4]   = { 1, 4, 2, 5 };
+        float   top_vals[4]  = { 2.5f, 2.1f, 1.8f, 0.9f };
+
+        uint64_t ra = 987654321ULL, rb = 987654321ULL, rc = 987654321ULL;
+        for (int step = 0; step < 32; step++) {
+            int32_t a = tripi_engine_sample(logits, 6, &gp, &ra, NULL, 0);
+            int32_t b = tripi_engine_sample(logits, 6, &gp, &rb, NULL, 0);
+            int32_t c = tripi_engine_sample_topk(top_ids, top_vals, 4, 6, &gp, &rc);
+            EXPECT(a == b && a == c && ra == rb && ra == rc,
+                   "step %d sampler parity mismatch (a=%d b=%d c=%d)", step, a, b, c);
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     {
         uint32_t abi_got = 0, abi_exp = 0;
@@ -8269,6 +8363,7 @@ int main(int argc, char **argv) {
         /* refactor: gen */
         { "stop_matching_char_2",         test_stop_matching_char_2 },
         { "spec_emit_contract_3",         test_spec_emit_contract_3 },
+        { "sampler_isolation_3",          test_sampler_isolation_3 },
     };
 
     printf("=== TriPi Pure-C Test Suite%s ===\n", g_strict_board ? " (--strict-board)" : "");
