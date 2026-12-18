@@ -56,6 +56,7 @@
 #include "tripi_recall_plan.h"
 #include "tripi_safetensors.h"
 #include "tripi_stream.h"
+#include "tripi_stop_match.h"
 #include "tripi_tokenizer.h"
 #include "tripi_v2.h"
 #include "tripi_v4.h"
@@ -7528,63 +7529,6 @@ static void stop_char_drain_cb(int32_t tok_id, const char *data, size_t len, voi
     if (len > 0) tripi_jb_raw(&a->jb, data, len);
 }
 
-/* Reproduces the baseline tripi_engine_c.c suffix-only tail[256] matcher */
-static bool stop_char_legacy_direct_push(
-    char tail[256], size_t *tail_len,
-    const char *piece, size_t plen,
-    const char *const *stops, int n_stops
-) {
-    if (plen == 0) return false;
-    if (plen >= 256u) {
-        memcpy(tail, piece + plen - 256u, 256u);
-        *tail_len = 256u;
-    } else {
-        if (*tail_len + plen > 256u) {
-            size_t drop = *tail_len + plen - 256u;
-            memmove(tail, tail + drop, *tail_len - drop);
-            *tail_len -= drop;
-        }
-        memcpy(tail + *tail_len, piece, plen);
-        *tail_len += plen;
-    }
-    if (!stops || n_stops <= 0) return false;
-    for (int i = 0; i < n_stops; i++) {
-        const char *ss = stops[i];
-        if (!ss || !ss[0]) continue;
-        size_t sl = strlen(ss);
-        if (sl <= *tail_len && memcmp(tail + *tail_len - sl, ss, sl) == 0) return true;
-    }
-    return false;
-}
-
-/* Reproduces the baseline tripi_scheduler.c strstr rolling-tail matcher */
-static bool stop_char_legacy_sched_push(
-    char **buf, size_t *len, size_t *cap,
-    const char *piece, size_t plen,
-    const char *const *stops, int n_stops
-) {
-    if (!stops || n_stops <= 0 || plen == 0) return false;
-    if (*len + plen + 1u > *cap) {
-        size_t nc = (*len + plen + 256u) * 2u;
-        char *nb = (char *)realloc(*buf, nc);
-        if (!nb) return false;
-        *buf = nb;
-        *cap = nc;
-    }
-    memcpy(*buf + *len, piece, plen);
-    *len += plen;
-    (*buf)[*len] = '\0';
-    for (int i = 0; i < n_stops; i++) {
-        if (stops[i] && stops[i][0] && strstr(*buf, stops[i])) return true;
-    }
-    if (*len > 1024u) {
-        memmove(*buf, *buf + (*len - 512u), 512u);
-        *len = 512u;
-        (*buf)[*len] = '\0';
-    }
-    return false;
-}
-
 typedef struct {
     const char *name;
     const char *pieces[6];
@@ -7667,75 +7611,63 @@ static int test_stop_matching_char_2(void) {
     for (size_t ri = 0; ri < sizeof(rows) / sizeof(rows[0]); ri++) {
         const StopCharRow *row = &rows[ri];
 
-        /* Direct baseline */
-        char dtail[256];
-        size_t dlen = 0;
+        /* Direct baseline (extracted matcher with suffix_only=true) */
+        TriPiStopMatcher dm;
+        EXPECT(tripi_stop_match_init(&dm, row->stops, row->n_stops, true) == 0,
+               "row %s direct matcher init", row->name);
+        if (row->n_stops == 0 || (row->stops[0] && row->stops[0][0] == '\0')) {
+            EXPECT(dm.buf == NULL && dm.stop_lens == NULL, "row %s no-stop must skip alloc", row->name);
+        }
         int d_stop = -1;
         for (int i = 0; i < row->n_pieces; i++) {
-            if (stop_char_legacy_direct_push(dtail, &dlen, row->pieces[i], strlen(row->pieces[i]),
-                                             row->stops, row->n_stops)) {
-                d_stop = i;
-                break;
-            }
+            int mr = tripi_stop_match_push(&dm, row->pieces[i], strlen(row->pieces[i]));
+            EXPECT(mr >= 0, "row %s direct push err", row->name);
+            if (mr > 0) { d_stop = i; break; }
         }
+        tripi_stop_match_free(&dm);
         EXPECT(d_stop == row->exp_direct_stop,
                "row %s direct stop=%d expected=%d", row->name, d_stop, row->exp_direct_stop);
 
-        /* Scheduler baseline */
-        char *sbuf = NULL;
-        size_t slen = 0, scap = 0;
+        /* Scheduler baseline (extracted matcher with suffix_only=false) */
+        TriPiStopMatcher sm;
+        EXPECT(tripi_stop_match_init(&sm, row->stops, row->n_stops, false) == 0,
+               "row %s sched matcher init", row->name);
         int s_stop = -1;
         for (int i = 0; i < row->n_pieces; i++) {
-            if (stop_char_legacy_sched_push(&sbuf, &slen, &scap, row->pieces[i], strlen(row->pieces[i]),
-                                            row->stops, row->n_stops)) {
-                s_stop = i;
-                break;
-            }
+            int mr = tripi_stop_match_push(&sm, row->pieces[i], strlen(row->pieces[i]));
+            EXPECT(mr >= 0, "row %s sched push err", row->name);
+            if (mr > 0) { s_stop = i; break; }
         }
-        free(sbuf);
+        tripi_stop_match_free(&sm);
         EXPECT(s_stop == row->exp_sched_stop,
                "row %s sched stop=%d expected=%d", row->name, s_stop, row->exp_sched_stop);
 
-        /* Migrated baseline (direct until migrate_after, then reconstruct tail and switch to sched) */
+        /* Migrated baseline (direct until migrate_after, then seed sched matcher) */
         if (row->migrate_after >= 0) {
-            char mdtail[256];
-            size_t mdlen = 0;
-            char *msbuf = NULL;
-            size_t mslen = 0, mscap = 0;
+            TriPiStopMatcher mdm, msm;
+            EXPECT(tripi_stop_match_init(&mdm, row->stops, row->n_stops, true) == 0, "row %s mdm init", row->name);
+            EXPECT(tripi_stop_match_init(&msm, row->stops, row->n_stops, false) == 0, "row %s msm init", row->name);
             int m_stop = -1;
             bool in_sched = false;
             for (int i = 0; i < row->n_pieces; i++) {
                 const char *p = row->pieces[i];
                 size_t pl = strlen(p);
                 if (!in_sched) {
-                    if (stop_char_legacy_direct_push(mdtail, &mdlen, p, pl, row->stops, row->n_stops)) {
-                        m_stop = i;
-                        break;
-                    }
+                    int mr = tripi_stop_match_push(&mdm, p, pl);
+                    EXPECT(mr >= 0, "row %s mdm push", row->name);
+                    if (mr > 0) { m_stop = i; break; }
                     if (i == row->migrate_after) {
                         in_sched = true;
-                        /* Reconstruct rolling tail from prior emitted pieces */
-                        size_t tot = 0;
-                        for (int j = 0; j <= i; j++) tot += strlen(row->pieces[j]);
-                        msbuf = (char *)malloc(tot + 1u);
-                        EXPECT(msbuf != NULL, "migrated buf alloc");
-                        mslen = 0;
-                        mscap = tot + 1u;
-                        for (int j = 0; j <= i; j++) {
-                            size_t jl = strlen(row->pieces[j]);
-                            memcpy(msbuf + mslen, row->pieces[j], jl);
-                            mslen += jl;
-                        }
-                        msbuf[mslen] = '\0';
+                        EXPECT(tripi_stop_match_seed(&msm, mdm.buf, mdm.len) == 0, "row %s msm seed", row->name);
                     }
                 } else {
-                    if (stop_char_legacy_sched_push(&msbuf, &mslen, &mscap, p, pl, row->stops, row->n_stops)) {
-                        m_stop = i;
-                        break;
-                    }
+                    int mr = tripi_stop_match_push(&msm, p, pl);
+                    EXPECT(mr >= 0, "row %s msm push", row->name);
+                    if (mr > 0) { m_stop = i; break; }
                 }
             }
-            free(msbuf);
+            tripi_stop_match_free(&mdm);
+            tripi_stop_match_free(&msm);
             EXPECT(m_stop == row->exp_migrated_stop,
                    "row %s migrated stop=%d expected=%d", row->name, m_stop, row->exp_migrated_stop);
         }
