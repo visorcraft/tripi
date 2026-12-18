@@ -144,6 +144,48 @@ static int emit_rms_pack_cl(int c, int nrb, int real, bool compact,
     return rc;
 }
 
+static void sb_append_had_sw_block_body(TriPiV3Sb *sb, int up_off) {
+    tripi_v3_sb_printf(sb,
+        "          if (p == 0) { DMA_FILL(1, DESC(desc, 0), 17920, (int)(x + off)); DMA_FILL(3, DESC(desc, 0), 18688, (int)(x + off + %d)); }\n"
+        "          else        { DMA_FILL(0, DESC(desc, 0), 16384, (int)(x + off)); DMA_FILL(2, DESC(desc, 0), 17152, (int)(x + off + %d)); }\n"
+        "        }\n"
+        "        if (p == 0) { DMA_WAIT(0); DMA_WAIT(2); } else { DMA_WAIT(1); DMA_WAIT(3); }\n"
+        "        __global float8* G = (__global float8*)LSF(16384 + p * 1536);\n"
+        "        __global float8* U = G + 24;\n"
+        "        int d = (g0 + j) * 48 - base;\n"
+        "        int lo = d < 0 ? -d : 0;\n"
+        "        int hi = d + 48 > 1024 ? 1024 - d : 48;\n"
+        "        for (int a = lo; a < hi; a += 8) {\n"
+        "          int t = a / 2, k = d + a;\n"
+        "          float8 v0 = sw(G[t], U[t]); float8 v1 = sw(G[t+1], U[t+1]);\n"
+        "          float8 w0 = sw(G[t+2], U[t+2]); float8 w1 = sw(G[t+3], U[t+3]);\n"
+        "          *(__global float8*)(L + k)        = EXTL(v0, w0);\n"
+        "          *(__global float8*)(L + 1024 + k) = EXTH(v0, w0);\n"
+        "          *(__global float8*)(L + 2048 + k) = EXTL(v1, w1);\n"
+        "          *(__global float8*)(L + 3072 + k) = EXTH(v1, w1);\n"
+        "        }\n"
+        "      }\n"
+        "      for (int r = 0; r < 4; ++r) {\n"
+        "        __global float8* R = (__global float8*)(L + r * 1024);\n"
+        "        for (int k = 0; k < 128; k += 2) h8x2(R + k);\n"
+        "        for (int h = 1; h < 64; h *= 4)\n"
+        "          for (int j = 0; j < 128; j += 4 * h)\n"
+        "            for (int k = j; k < j + h; ++k) {\n"
+        "              float8 a = R[k], v = R[k+h], w = R[k+2*h], z = R[k+3*h];\n"
+        "              float8 s = a+v, t = a-v, y = w+z, f = w-z;\n"
+        "              R[k]=s+y; R[k+h]=t+f; R[k+2*h]=s-y; R[k+3*h]=t-f;\n"
+        "            }\n"
+        "        for (int k = 0; k < 64; ++k) { float8 a = R[k], v = R[k+64]; R[k] = a+v; R[k+64] = a-v; }\n"
+        "      }\n"
+        "      for (int k = 0; k < 1024; k += 8) {\n"
+        "        float8 a = *(__global float8*)(L + k), v = *(__global float8*)(L + 1024 + k);\n"
+        "        float8 w = *(__global float8*)(L + 2048 + k), z = *(__global float8*)(L + 3072 + k);\n"
+        "        *(__global half16*)(O + 4 * k)      = CVT16(EXTL(a, v), EXTL(w, z));\n"
+        "        *(__global half16*)(O + 4 * k + 16) = CVT16(EXTH(a, v), EXTH(w, z));\n"
+        "      }\n",
+        up_off, up_off);
+}
+
 static int emit_swiglu_cl(int m_dim, int nrb, int real, bool compact, bool down_hadamard,
                           TriPiV3Image *out_img, uint8_t **out_desc, size_t *out_desc_len,
                           char *err, size_t err_cap) {
@@ -175,44 +217,10 @@ static int emit_swiglu_cl(int m_dim, int nrb, int real, bool compact, bool down_
                 "      for (int j = 0; j < 22; ++j) {\n"
                 "        int p = j & 1;\n"
                 "        if (j < 21) {\n"
-                "          int off = (g0 + j + 1) * %d + i * 64;\n"
-                "          if (p == 0) { DMA_FILL(1, DESC(desc, 0), 17920, (int)(x + off)); DMA_FILL(3, DESC(desc, 0), 18688, (int)(x + off + %d)); }\n"
-                "          else        { DMA_FILL(0, DESC(desc, 0), 16384, (int)(x + off)); DMA_FILL(2, DESC(desc, 0), 17152, (int)(x + off + %d)); }\n"
-                "        }\n"
-                "        if (p == 0) { DMA_WAIT(0); DMA_WAIT(2); } else { DMA_WAIT(1); DMA_WAIT(3); }\n"
-                "        __global float8* G = (__global float8*)LSF(16384 + p * 1536);\n"
-                "        __global float8* U = G + 24;\n"
-                "        int d = (g0 + j) * 48 - base;\n"
-                "        int lo = d < 0 ? -d : 0;\n"
-                "        int hi = d + 48 > 1024 ? 1024 - d : 48;\n"
-                "        for (int a = lo; a < hi; a += 8) {\n"
-                "          int t = a / 2, k = d + a;\n"
-                "          float8 v0 = sw(G[t], U[t]); float8 v1 = sw(G[t+1], U[t+1]);\n"
-                "          float8 w0 = sw(G[t+2], U[t+2]); float8 w1 = sw(G[t+3], U[t+3]);\n"
-                "          *(__global float8*)(L + k)        = EXTL(v0, w0);\n"
-                "          *(__global float8*)(L + 1024 + k) = EXTH(v0, w0);\n"
-                "          *(__global float8*)(L + 2048 + k) = EXTL(v1, w1);\n"
-                "          *(__global float8*)(L + 3072 + k) = EXTH(v1, w1);\n"
-                "        }\n"
-                "      }\n"
-                "      for (int r = 0; r < 4; ++r) {\n"
-                "        __global float8* R = (__global float8*)(L + r * 1024);\n"
-                "        for (int k = 0; k < 128; k += 2) h8x2(R + k);\n"
-                "        for (int h = 1; h < 64; h *= 4)\n"
-                "          for (int j = 0; j < 128; j += 4 * h)\n"
-                "            for (int k = j; k < j + h; ++k) {\n"
-                "              float8 a = R[k], v = R[k+h], w = R[k+2*h], z = R[k+3*h];\n"
-                "              float8 s = a+v, t = a-v, y = w+z, f = w-z;\n"
-                "              R[k]=s+y; R[k+h]=t+f; R[k+2*h]=s-y; R[k+3*h]=t-f;\n"
-                "            }\n"
-                "        for (int k = 0; k < 64; ++k) { float8 a = R[k], v = R[k+64]; R[k] = a+v; R[k+64] = a-v; }\n"
-                "      }\n"
-                "      for (int k = 0; k < 1024; k += 8) {\n"
-                "        float8 a = *(__global float8*)(L + k), v = *(__global float8*)(L + 1024 + k);\n"
-                "        float8 w = *(__global float8*)(L + 2048 + k), z = *(__global float8*)(L + 3072 + k);\n"
-                "        *(__global half16*)(O + 4 * k)      = CVT16(EXTL(a, v), EXTL(w, z));\n"
-                "        *(__global half16*)(O + 4 * k + 16) = CVT16(EXTH(a, v), EXTH(w, z));\n"
-                "      }\n"
+                "          int off = (g0 + j + 1) * %d + i * 64;\n",
+                nb, iqr, nrb * 576, up_off, nrb * 576);
+            sb_append_had_sw_block_body(&sb, up_off);
+            tripi_v3_sb_printf(&sb,
                 "      for (int s = 0; s < 8; ++s) {\n"
                 "        int dst = (8 * b + s) * %d + i * 16;\n"
                 "        DMA_DRAIN(3, DESC(desc, 1), 19456 + s * 1024, (int)(out + dst));\n"
@@ -222,7 +230,7 @@ static int emit_swiglu_cl(int m_dim, int nrb, int real, bool compact, bool down_
                 "  }\n"
                 "  DMA_WAIT_ALL();\n"
                 "}\n",
-                nb, iqr, nrb * 576, up_off, nrb * 576, up_off, up_off, 512 * iqr);
+                512 * iqr);
         } else {
             TriPiV3DescSpec ds[2] = {
                 { 768u, 256u, 768u, 256u },
@@ -242,44 +250,10 @@ static int emit_swiglu_cl(int m_dim, int nrb, int real, bool compact, bool down_
                 "      for (int j = 0; j < 22; ++j) {\n"
                 "        int p = j & 1;\n"
                 "        if (j < 21) {\n"
-                "          int off = ((g0 + j + 1) * %d + rb) * 576 + i * 64;\n"
-                "          if (p == 0) { DMA_FILL(1, DESC(desc, 0), 17920, (int)(x + off)); DMA_FILL(3, DESC(desc, 0), 18688, (int)(x + off + %d)); }\n"
-                "          else        { DMA_FILL(0, DESC(desc, 0), 16384, (int)(x + off)); DMA_FILL(2, DESC(desc, 0), 17152, (int)(x + off + %d)); }\n"
-                "        }\n"
-                "        if (p == 0) { DMA_WAIT(0); DMA_WAIT(2); } else { DMA_WAIT(1); DMA_WAIT(3); }\n"
-                "        __global float8* G = (__global float8*)LSF(16384 + p * 1536);\n"
-                "        __global float8* U = G + 24;\n"
-                "        int d = (g0 + j) * 48 - base;\n"
-                "        int lo = d < 0 ? -d : 0;\n"
-                "        int hi = d + 48 > 1024 ? 1024 - d : 48;\n"
-                "        for (int a = lo; a < hi; a += 8) {\n"
-                "          int t = a / 2, k = d + a;\n"
-                "          float8 v0 = sw(G[t], U[t]); float8 v1 = sw(G[t+1], U[t+1]);\n"
-                "          float8 w0 = sw(G[t+2], U[t+2]); float8 w1 = sw(G[t+3], U[t+3]);\n"
-                "          *(__global float8*)(L + k)        = EXTL(v0, w0);\n"
-                "          *(__global float8*)(L + 1024 + k) = EXTH(v0, w0);\n"
-                "          *(__global float8*)(L + 2048 + k) = EXTL(v1, w1);\n"
-                "          *(__global float8*)(L + 3072 + k) = EXTH(v1, w1);\n"
-                "        }\n"
-                "      }\n"
-                "      for (int r = 0; r < 4; ++r) {\n"
-                "        __global float8* R = (__global float8*)(L + r * 1024);\n"
-                "        for (int k = 0; k < 128; k += 2) h8x2(R + k);\n"
-                "        for (int h = 1; h < 64; h *= 4)\n"
-                "          for (int j = 0; j < 128; j += 4 * h)\n"
-                "            for (int k = j; k < j + h; ++k) {\n"
-                "              float8 a = R[k], v = R[k+h], w = R[k+2*h], z = R[k+3*h];\n"
-                "              float8 s = a+v, t = a-v, y = w+z, f = w-z;\n"
-                "              R[k]=s+y; R[k+h]=t+f; R[k+2*h]=s-y; R[k+3*h]=t-f;\n"
-                "            }\n"
-                "        for (int k = 0; k < 64; ++k) { float8 a = R[k], v = R[k+64]; R[k] = a+v; R[k+64] = a-v; }\n"
-                "      }\n"
-                "      for (int k = 0; k < 1024; k += 8) {\n"
-                "        float8 a = *(__global float8*)(L + k), v = *(__global float8*)(L + 1024 + k);\n"
-                "        float8 w = *(__global float8*)(L + 2048 + k), z = *(__global float8*)(L + 3072 + k);\n"
-                "        *(__global half16*)(O + 4 * k)      = CVT16(EXTL(a, v), EXTL(w, z));\n"
-                "        *(__global half16*)(O + 4 * k + 16) = CVT16(EXTH(a, v), EXTH(w, z));\n"
-                "      }\n"
+                "          int off = ((g0 + j + 1) * %d + rb) * 576 + i * 64;\n",
+                tot_u, nb, nb, nrb, up_off, nrb);
+            sb_append_had_sw_block_body(&sb, up_off);
+            tripi_v3_sb_printf(&sb,
                 "      for (int s = 0; s < 8; ++s) {\n"
                 "        int dst = ((8 * b + s) * %d + rb) * 1536 + i * 16;\n"
                 "        DMA_DRAIN(3, DESC(desc, 1), 19456 + s * 1024, (int)(out + dst));\n"
@@ -289,7 +263,7 @@ static int emit_swiglu_cl(int m_dim, int nrb, int real, bool compact, bool down_
                 "  }\n"
                 "  DMA_WAIT_ALL();\n"
                 "}\n",
-                tot_u, nb, nb, nrb, up_off, nrb, up_off, up_off, nrb);
+                nrb);
         }
     } else if (compact) {
         int iqr   = (real + 3) / 4;
