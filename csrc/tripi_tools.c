@@ -751,6 +751,95 @@ char *tripi_tools_render_json_chatml(
     return jb.buf;
 }
 
+static bool route_arch_qwen35(const char *a) {
+    return a && (strcmp(a, "qwen35") == 0 || strcmp(a, "qwen35moe") == 0 ||
+                 strcmp(a, "qwen3") == 0 || strcmp(a, "qwen3moe") == 0 ||
+                 strcmp(a, "quokka") == 0 || strcmp(a, "nanbeige") == 0);
+}
+
+int tripi_tools_route(
+    const char *arch,
+    const char *template_override,
+    const TriPiJson *chat_template_kwargs,
+    bool request_enable_thinking,
+    bool enable_thinking_explicit,
+    TriPiToolRoute *out
+) {
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    out->format = TRIPI_TOOL_FMT_JSON;
+
+    const char *fmt = NULL;
+    const char *effort_kw = NULL;
+    if (chat_template_kwargs && chat_template_kwargs->type == TRIPI_JSON_OBJECT) {
+        const TriPiJson *jf = tripi_json_get(chat_template_kwargs, "tool_call_format");
+        if (jf) {
+            if (jf->type != TRIPI_JSON_STRING || !jf->v.str.s) { out->err = 2; return 0; }
+            fmt = jf->v.str.s;
+            if (strcmp(fmt, "json") != 0 && strcmp(fmt, "xml") != 0) { out->err = 2; return 0; }
+        }
+        const TriPiJson *je = tripi_json_get(chat_template_kwargs, "reasoning_effort");
+        if (je) {
+            if (je->type != TRIPI_JSON_STRING || !je->v.str.s) { out->err = 2; return 0; }
+            effort_kw = je->v.str.s;
+            if (strcmp(effort_kw, "off") != 0 && strcmp(effort_kw, "low") != 0 &&
+                strcmp(effort_kw, "high") != 0 && strcmp(effort_kw, "xhigh") != 0) {
+                out->err = 2;
+                return 0;
+            }
+        }
+    }
+
+    if (enable_thinking_explicit && effort_kw) {
+        bool effort_off = strcmp(effort_kw, "off") == 0;
+        if (request_enable_thinking && effort_off) { out->err = 1; return 0; }
+        if (!request_enable_thinking && !effort_off) { out->err = 1; return 0; }
+    }
+
+    const char *resolved_effort = effort_kw
+        ? effort_kw
+        : (request_enable_thinking ? "high" : "off");
+    snprintf(out->effort, sizeof(out->effort), "%s", resolved_effort);
+    out->enable_thinking = strcmp(resolved_effort, "off") != 0;
+
+    const char *tid = (template_override && template_override[0]) ? template_override : NULL;
+    bool qwen35 = (tid && strcmp(tid, "qwen35") == 0) || (!tid && route_arch_qwen35(arch));
+    bool qwen4  = (tid && strcmp(tid, "qwen4") == 0) || (!tid && arch && strcmp(arch, "qwen4exp") == 0);
+
+    if (!fmt) {
+        if (qwen35) {
+            out->shell = TRIPI_TOOL_SHELL_QWEN35;
+            out->format = TRIPI_TOOL_FMT_XML;
+        } else if (qwen4) {
+            out->shell = TRIPI_TOOL_SHELL_QWEN4;
+            out->format = TRIPI_TOOL_FMT_JSON;
+        } else {
+            out->shell = TRIPI_TOOL_SHELL_LEGACY;
+        }
+        return 0;
+    }
+    if (strcmp(fmt, "json") == 0) {
+        if (qwen35) { out->err = 2; return 0; }
+        if (qwen4) {
+            out->shell = TRIPI_TOOL_SHELL_QWEN4;
+            out->format = TRIPI_TOOL_FMT_JSON;
+        } else {
+            out->shell = TRIPI_TOOL_SHELL_CHATML;
+            out->format = TRIPI_TOOL_FMT_JSON;
+        }
+        return 0;
+    }
+    /* fmt == "xml" */
+    if (qwen4) {
+        out->shell = TRIPI_TOOL_SHELL_QWEN4;
+        out->format = TRIPI_TOOL_FMT_XML;
+    } else {
+        out->shell = TRIPI_TOOL_SHELL_QWEN35;
+        out->format = TRIPI_TOOL_FMT_XML;
+    }
+    return 0;
+}
+
 /* ============================================================================
  * Schema-Aware Parameter Typing & Single <tool_call> Block Parser
  * ============================================================================ */

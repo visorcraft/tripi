@@ -1068,6 +1068,9 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
     if (jctk && jctk->type == TRIPI_JSON_OBJECT && tripi_json_get(jctk, "enable_thinking")) {
         enable_think = tripi_json_get_bool(jctk, "enable_thinking", enable_think);
     }
+    bool enable_think_explicit =
+        tripi_json_get(j, "enable_thinking") != NULL ||
+        (jctk && jctk->type == TRIPI_JSON_OBJECT && tripi_json_get(jctk, "enable_thinking") != NULL);
     bool include_usage = true;
     const TriPiJson *jso = tripi_json_get(j, "stream_options");
     if (jso && jso->type == TRIPI_JSON_OBJECT && tripi_json_get(jso, "include_usage")) {
@@ -1103,6 +1106,9 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
 
     char *prompt_buf = NULL;
     size_t prompt_len = 0;
+    TriPiToolRoute route;
+    memset(&route, 0, sizeof(route));
+    bool use_qwen4_prompt = false;
     char *prefix_buf = NULL;
     size_t prefix_str_len = 0;
     char *recall_block = NULL;
@@ -1138,15 +1144,19 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
             }
         }
 
-        bool is_qwen35_tmpl = false;
-        if (tmpl && tmpl[0]) {
-            is_qwen35_tmpl = (strcmp(tmpl, "qwen35") == 0);
-        } else {
-            const char *a = srv->info.arch;
-            is_qwen35_tmpl = (strcmp(a, "qwen35") == 0 || strcmp(a, "qwen35moe") == 0 ||
-                              strcmp(a, "qwen3moe") == 0 || strcmp(a, "qwen3") == 0 ||
-                              strcmp(a, "quokka") == 0 || strcmp(a, "nanbeige") == 0);
+        if (!has_media && !use_recall) {
+            if (tripi_tools_route(srv->info.arch, tmpl, jctk, enable_think, enable_think_explicit, &route) != 0 ||
+                route.err != 0) {
+                tripi_json_free(j);
+                send_http_error(fd, 400, "Bad Request",
+                    route.err == 1
+                        ? "enable_thinking conflicts with reasoning_effort"
+                        : "tool_call_format must be json or xml; reasoning_effort must be off, low, high, or xhigh; qwen35 templates accept only xml");
+                return;
+            }
+            if (route.shell == TRIPI_TOOL_SHELL_QWEN4) enable_think = route.enable_thinking;
         }
+
         bool has_tool_msgs = false;
         if (!has_media) {
             for (size_t i = 0; i < jmsgs->v.arr.len; i++) {
@@ -1159,16 +1169,44 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
                 }
             }
         }
-        if (is_qwen35_tmpl && !tool_choice_none) parse_tools = (has_tools || has_tool_msgs);
+        if (!has_media && !use_recall && route.shell != TRIPI_TOOL_SHELL_LEGACY && !tool_choice_none) {
+            parse_tools = (has_tools || has_tool_msgs);
+        } else if (!has_media && !use_recall) {
+            parse_tools = false;
+        }
 
-        if (!has_media && !use_recall && (is_qwen35_tmpl || has_tools || has_tool_msgs)) {
+        bool qwen4_special_effort = (route.shell == TRIPI_TOOL_SHELL_QWEN4 &&
+                                     strcmp(route.effort, "off") != 0 &&
+                                     strcmp(route.effort, "high") != 0);
+        bool use_tool_prompt = (!has_media && !use_recall && route.shell != TRIPI_TOOL_SHELL_LEGACY &&
+                                (route.shell == TRIPI_TOOL_SHELL_QWEN35 || qwen4_special_effort ||
+                                 has_tools || has_tool_msgs ||
+                                 (jctk && tripi_json_get(jctk, "tool_call_format") != NULL)));
+        if (use_tool_prompt) {
             size_t pmsgs = tripi_tools_prefix_msg_count(jmsgs);
-            if (pmsgs > 0) {
-                prefix_buf = tripi_tools_render_qwen35(jmsgs, jtools, jtool_choice,
-                                                       enable_think, false, pmsgs, &prefix_str_len);
+            if (route.shell == TRIPI_TOOL_SHELL_QWEN4) {
+                use_qwen4_prompt = true;
+                if (pmsgs > 0) {
+                    prefix_buf = tripi_tools_render_qwen4(jmsgs, jtools, jtool_choice, route.format,
+                                                          route.effort, false, pmsgs, &prefix_str_len);
+                }
+                prompt_buf = tripi_tools_render_qwen4(jmsgs, jtools, jtool_choice, route.format,
+                                                      route.effort, true, 0, &prompt_len);
+            } else if (route.shell == TRIPI_TOOL_SHELL_CHATML) {
+                if (pmsgs > 0) {
+                    prefix_buf = tripi_tools_render_json_chatml(jmsgs, jtools, jtool_choice, enable_think,
+                                                                false, pmsgs, &prefix_str_len);
+                }
+                prompt_buf = tripi_tools_render_json_chatml(jmsgs, jtools, jtool_choice, enable_think,
+                                                            true, 0, &prompt_len);
+            } else {
+                if (pmsgs > 0) {
+                    prefix_buf = tripi_tools_render_qwen35(jmsgs, jtools, jtool_choice,
+                                                           enable_think, false, pmsgs, &prefix_str_len);
+                }
+                prompt_buf = tripi_tools_render_qwen35(jmsgs, jtools, jtool_choice,
+                                                       enable_think, true, 0, &prompt_len);
             }
-            prompt_buf = tripi_tools_render_qwen35(jmsgs, jtools, jtool_choice,
-                                                   enable_think, true, 0, &prompt_len);
         } else {
         size_t nm = has_media ? (size_t)mprep.n_messages : jmsgs->v.arr.len;
         TriPiChatMessage *msgs = (TriPiChatMessage *)calloc(nm + 2u, sizeof(TriPiChatMessage));
@@ -1369,6 +1407,9 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
     sub.gp             = gp;
     snprintf(sub.prefix_id.template_id, sizeof(sub.prefix_id.template_id), "%s",
              tmpl ? tmpl : srv->info.arch);
+    if (use_qwen4_prompt) {
+        snprintf(sub.prefix_id.template_id, sizeof(sub.prefix_id.template_id), "qwen4:%s", route.effort);
+    }
     sub.prefix_id.enable_thinking = enable_think;
     if (mprep.has_media) {
         snprintf(sub.prefix_id.media_digest, sizeof(sub.prefix_id.media_digest), "%s", mprep.media_digest);

@@ -61,6 +61,30 @@ char *tripi_tools_render_json_chatml(
     size_t *out_len
 );
 
+typedef enum {
+    TRIPI_TOOL_SHELL_LEGACY = 0, /* tripi_chat_render */
+    TRIPI_TOOL_SHELL_QWEN35 = 1,
+    TRIPI_TOOL_SHELL_QWEN4  = 2,
+    TRIPI_TOOL_SHELL_CHATML = 3, /* tripi_tools_render_json_chatml */
+} TriPiToolShell;
+
+typedef struct {
+    TriPiToolShell  shell;
+    TriPiToolFormat format;
+    char            effort[8];     /* qwen4 only; otherwise "" */
+    bool            enable_thinking;
+    int             err;           /* 0 ok, 1 thinking/effort conflict, 2 bad tool_call_format */
+} TriPiToolRoute;
+
+int tripi_tools_route(
+    const char *arch,
+    const char *template_override,
+    const TriPiJson *chat_template_kwargs,
+    bool request_enable_thinking,
+    bool enable_thinking_explicit,
+    TriPiToolRoute *out
+);
+
 /* Find the largest safe prefix-checkpoint message count (< len(jmsgs)) for multi-turn
  * conversations (stopping before the final user message or trailing tool-response group).
  */

@@ -828,3 +828,50 @@ int test_chatml_json_tool_render(void) {
     tripi_json_free(jm);
     return 0;
 }
+
+int test_qwen_tool_route(void) {
+    TriPiToolRoute r;
+    EXPECT(tripi_tools_route("qwen35moe", NULL, NULL, false, false, &r) == 0, "qwen35 rc");
+    EXPECT(r.err == 0 && r.shell == TRIPI_TOOL_SHELL_QWEN35 && r.format == TRIPI_TOOL_FMT_XML, "qwen35 xml");
+
+    EXPECT(tripi_tools_route("qwen4exp", NULL, NULL, false, false, &r) == 0, "qwen4 rc");
+    EXPECT(r.err == 0 && r.shell == TRIPI_TOOL_SHELL_QWEN4 && r.format == TRIPI_TOOL_FMT_JSON, "qwen4 defaults to json");
+    EXPECT(strcmp(r.effort, "off") == 0 && r.enable_thinking == false, "default effort off");
+
+    EXPECT(tripi_tools_route("qwen4exp", NULL, NULL, true, true, &r) == 0, "think rc");
+    EXPECT(strcmp(r.effort, "high") == 0 && r.enable_thinking == true, "explicit think is high");
+
+    const char *low = "{\"reasoning_effort\":\"low\"}";
+    TriPiJson *j = tripi_json_parse(low, strlen(low));
+    EXPECT(tripi_tools_route("qwen4exp", NULL, j, false, false, &r) == 0, "low rc");
+    EXPECT(r.err == 0 && strcmp(r.effort, "low") == 0 && r.enable_thinking == true,
+           "effort alone wins over the default false flag");
+    tripi_json_free(j);
+
+    const char *bad = "{\"enable_thinking\":true,\"reasoning_effort\":\"off\"}";
+    j = tripi_json_parse(bad, strlen(bad));
+    EXPECT(tripi_tools_route("qwen4exp", NULL, j, true, true, &r) == 0 && r.err == 1, "conflict");
+    tripi_json_free(j);
+
+    const char *xml = "{\"tool_call_format\":\"xml\"}";
+    j = tripi_json_parse(xml, strlen(xml));
+    EXPECT(tripi_tools_route("qwen4exp", NULL, j, false, false, &r) == 0, "xml rc");
+    EXPECT(r.shell == TRIPI_TOOL_SHELL_QWEN4 && r.format == TRIPI_TOOL_FMT_XML, "qwen4 xml override");
+    tripi_json_free(j);
+
+    const char *js = "{\"tool_call_format\":\"json\"}";
+    j = tripi_json_parse(js, strlen(js));
+    EXPECT(tripi_tools_route("gemma4", NULL, j, false, false, &r) == 0, "gemma json rc");
+    EXPECT(r.shell == TRIPI_TOOL_SHELL_CHATML && r.format == TRIPI_TOOL_FMT_JSON, "opt-in chatml");
+    EXPECT(tripi_tools_route("qwen3", NULL, j, false, false, &r) == 0 && r.err == 2, "qwen35 rejects json format");
+    tripi_json_free(j);
+
+    EXPECT(tripi_tools_route("gemma4", NULL, NULL, false, false, &r) == 0, "gemma rc");
+    EXPECT(r.shell == TRIPI_TOOL_SHELL_LEGACY, "gemma tools are not silently retargeted at qwen35");
+
+    const char *bogus = "{\"tool_call_format\":\"yaml\"}";
+    j = tripi_json_parse(bogus, strlen(bogus));
+    EXPECT(tripi_tools_route("qwen4exp", NULL, j, false, false, &r) == 0 && r.err == 2, "bad format");
+    tripi_json_free(j);
+    return 0;
+}

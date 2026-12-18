@@ -192,6 +192,7 @@ int main(int argc, char **argv) {
         { "qwen_json_tool_stream",        test_qwen_json_tool_stream },
         { "qwen4_tool_render",            test_qwen4_tool_render },
         { "chatml_json_tool_render",      test_chatml_json_tool_render },
+        { "qwen_tool_route",              test_qwen_tool_route },
         { "smol_serve_sched_multiturn",   test_smol_serve_sched_multiturn },
         /* pixelLM-10M core */
         { "pixel_core_unit",              test_pixel_core_unit },
