@@ -1,4 +1,5 @@
-# TriPi
+<p align="center"><img src="docs/assets/tripi-mascot-512.png" alt="TriPi mascot" width="220"></p>
+<h1 align="center">TriPi</h1>
 
 **Heterogeneous LLM inference engine for the Orange Pi 6 Plus (CIX P1 / Sky1).**
 
