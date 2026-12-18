@@ -5219,17 +5219,12 @@ int tripi_engine_generate_embeds_handoff(
             }
             if (spec_prof) p_commit_ms += (now_sec() - t_c0) * 1e3;
             n_pend_aux = a_commit;
-            st.accepted += (a_commit - 1);
-            st.mtp_accepted += (a_commit - 1);
+            record_spec_accept(&st, a_commit - 1, 0, true);
             st.passes++;
 
             double t_e0 = spec_prof ? now_sec() : 0.0;
             int n_before = n_out;
-            bool term = false;
-            for (int j = 1; j < a_commit && n_out < gp.max_new; j++) {
-                out[n_out++] = toks[j];
-                if (emit_token(&ec, eng->tok, toks[j])) { term = true; break; }
-            }
+            bool term = emit_spec_accepted(&ec, eng->tok, toks + 1, a_commit - 1, out, &n_out, gp.max_new);
             if (!term && !hit_stop && n_out < gp.max_new) {
                 int32_t bonus = g_ids[a_commit - 1];
                 out[n_out++] = bonus;
