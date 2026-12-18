@@ -8115,8 +8115,6 @@ static int test_stop_matching_char_2(void) {
     tripi_engine_config_default(&ecfg);
     ecfg.gguf_path       = lfm_path;
     ecfg.tmax            = 512;
-    ecfg.n_threads       = 4;
-    ecfg.kv_type         = 1;
     ecfg.npu_policy      = TRIPI_POLICY_OFF;
     ecfg.gpu_head_policy = TRIPI_POLICY_OFF;
     TriPiEngine *eng = tripi_engine_create(&ecfg);
@@ -8510,6 +8508,244 @@ static int test_stop_matching_char_2(void) {
     return 0;
 }
 
+/* Phase 3.2 speculative emission contract: plain vs spec parity, 1-slot budget,
+ * cancellation at each emitted token, and yield + live-slot resume parity. */
+static int test_spec_emit_contract_3(void) {
+    char root[512], lfm_path[1024];
+    resolve_models_root(root, sizeof(root));
+    snprintf(lfm_path, sizeof(lfm_path), "%s/bench_models/lfm2-8b-a1b/LFM2-8B-A1B-Q4_K_M.gguf", root);
+    if (!path_is_file(lfm_path)) { g_skip++; return 0; }
+
+    TriPiEngineConfig ecfg;
+    tripi_engine_config_default(&ecfg);
+    ecfg.gguf_path       = lfm_path;
+    ecfg.tmax            = 512;
+    ecfg.npu_policy      = TRIPI_POLICY_OFF;
+    ecfg.gpu_head_policy = TRIPI_POLICY_OFF;
+    TriPiEngine *eng = tripi_engine_create(&ecfg);
+    EXPECT(eng != NULL, "spec_emit create LFM2 engine");
+
+    const TriPiTokenizer *tok = tripi_engine_tokenizer(eng);
+    /* Repetitive prompt triggers PLD L1 draft acceptance deterministically */
+    const char *prompt =
+        "Repeat this exact sequence of words: alpha beta gamma delta epsilon zeta. "
+        "Repeat this exact sequence of words: alpha beta gamma delta epsilon zeta. "
+        "Repeat this exact sequence of words: alpha beta";
+    int32_t *pids = NULL;
+    int32_t np = tripi_tok_encode(tok, prompt, strlen(prompt), -1, true, &pids);
+    EXPECT(np > 16 && pids != NULL, "spec_emit encode prompt");
+
+    TriPiGenParams gp_plain;
+    tripi_gen_params_default(&gp_plain);
+    gp_plain.max_new        = 20;
+    gp_plain.temperature    = 0.0f;
+    gp_plain.repeat_penalty = 1.0f;
+    gp_plain.pld_policy     = TRIPI_POLICY_OFF;
+    gp_plain.use_pld        = false;
+
+    int32_t *plain_ids = NULL;
+    int plain_n = 0;
+    TriPiGenStats plain_st;
+    memset(&plain_st, 0, sizeof(plain_st));
+    EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp_plain, NULL, NULL,
+                                     &plain_ids, &plain_n, &plain_st) == 0 && plain_n == 20,
+           "spec_emit plain run (n=%d)", plain_n);
+
+    TriPiGenParams gp_spec = gp_plain;
+    gp_spec.pld_policy = TRIPI_POLICY_ON;
+    gp_spec.use_pld    = true;
+    gp_spec.pld_k      = 6;
+
+    /* 1. Full speculative parity + acceptance counter check */
+    {
+        int32_t *spec_ids = NULL;
+        int spec_n = 0;
+        TriPiGenStats spec_st;
+        memset(&spec_st, 0, sizeof(spec_st));
+        EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp_spec, NULL, NULL,
+                                         &spec_ids, &spec_n, &spec_st) == 0 && spec_n == plain_n,
+               "spec_emit spec run (n=%d)", spec_n);
+        for (int i = 0; i < plain_n; i++) {
+            EXPECT(spec_ids[i] == plain_ids[i],
+                   "spec_emit greedy ID parity at tok %d (spec=%d plain=%d, drafted=%d acc=%d)",
+                   i, spec_ids[i], plain_ids[i], spec_st.drafted, spec_st.accepted);
+        }
+        EXPECT(strcmp(spec_st.finish_reason, plain_st.finish_reason) == 0,
+               "spec_emit finish_reason parity (%s vs %s)", spec_st.finish_reason, plain_st.finish_reason);
+        EXPECT(spec_st.accepted == spec_st.pld_l1_accepted + spec_st.pld_l2_accepted + spec_st.mtp_accepted,
+               "spec_emit acceptance counter sum mismatch");
+        fprintf(stderr, "    [Phase 3.2 spec_emit] plain=%.2f tok/s, pld=%.2f tok/s (drafted=%d acc=%d l1=%d passes=%d)\n",
+                plain_st.decode_tps, spec_st.decode_tps,
+                spec_st.drafted, spec_st.accepted, spec_st.pld_l1_accepted, spec_st.passes);
+        free(spec_ids);
+    }
+
+    /* 2. Small output budgets (max_new = 1, 2, 3) */
+    for (int lim = 1; lim <= 3; lim++) {
+        TriPiGenParams gpl = gp_spec;
+        gpl.max_new = lim;
+        int32_t *ids = NULL;
+        int n = 0;
+        TriPiGenStats st;
+        memset(&st, 0, sizeof(st));
+        EXPECT(tripi_engine_generate_ids(eng, pids, np, &gpl, NULL, NULL, &ids, &n, &st) == 0 && n == lim,
+               "spec_emit max_new=%d (got n=%d)", lim, n);
+        EXPECT(memcmp(ids, plain_ids, (size_t)lim * sizeof(int32_t)) == 0, "spec_emit max_new=%d IDs", lim);
+        free(ids);
+    }
+
+    /* 3. Cancellation after each emitted token (k = 1..5) */
+    for (int k = 1; k <= 5; k++) {
+        StopCharCbAcc ca;
+        memset(&ca, 0, sizeof(ca));
+        ca.cancel_after = k;
+        tripi_jb_init(&ca.jb, 128u);
+        int32_t *ids = NULL;
+        int n = 0;
+        TriPiGenStats st;
+        memset(&st, 0, sizeof(st));
+        EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp_spec, stop_char_cb, &ca, &ids, &n, &st) == 0,
+               "spec_emit cancel_after=%d rc", k);
+        EXPECT(strcmp(st.finish_reason, "cancelled") == 0 && ca.cb_calls == k,
+               "spec_emit cancel_after=%d expected cancelled/calls=%d (got %s/%d)",
+               k, k, st.finish_reason, ca.cb_calls);
+        EXPECT(n <= plain_n && memcmp(ids, plain_ids, (size_t)n * sizeof(int32_t)) == 0,
+               "spec_emit cancel_after=%d prefix IDs", k);
+        free(ids);
+        tripi_jb_free(&ca.jb);
+    }
+
+    /* 4. Yield mid-speculation -> save_live_slot -> resume next token exact parity */
+    {
+        int yrem = 2;
+        uint64_t rng = 42ULL;
+        int32_t *p_ids = NULL;
+        int p_n = 0;
+        TriPiGenStats yst;
+        memset(&yst, 0, sizeof(yst));
+        EXPECT(tripi_engine_generate_embeds_ex(eng, pids, NULL, np, &gp_spec, NULL, NULL,
+                                               stop_char_yield_after_k, &yrem, &rng,
+                                               &p_ids, &p_n, &yst) == 0,
+               "spec_emit yield rc");
+        EXPECT(strcmp(yst.finish_reason, "yield") == 0 && p_n > 0 && p_n < plain_n,
+               "spec_emit yield reason=%s p_n=%d", yst.finish_reason, p_n);
+        EXPECT(memcmp(p_ids, plain_ids, (size_t)p_n * sizeof(int32_t)) == 0, "spec_emit yield prefix");
+        EXPECT(tripi_engine_save_live_slot(eng, 0, np + p_n - 1) == 0, "spec_emit save_live_slot");
+
+        TriPiEngineInfo einfo;
+        tripi_engine_info(eng, &einfo);
+        float *hrow = (float *)malloc((size_t)einfo.H * sizeof(float));
+        float *lbuf = (float *)malloc((size_t)einfo.vocab * sizeof(float));
+        EXPECT(hrow && lbuf, "spec_emit resume bufs");
+        int32_t sid = 0, p0 = np + p_n - 1, ln = 1, cur = p_ids[p_n - 1];
+        EXPECT(tripi_v2_moe_batch_forward(1, &sid, &p0, &ln, &cur, 0, NULL, hrow) == 0, "spec_emit resume step");
+        EXPECT(tripi_engine_logits(eng, hrow, lbuf) == 0, "spec_emit resume logits");
+        int32_t next_tok = tripi_engine_sample(lbuf, einfo.vocab, &gp_plain, &rng, p_ids, p_n);
+        EXPECT(next_tok == plain_ids[p_n], "spec_emit resumed next token=%d expected=%d", next_tok, plain_ids[p_n]);
+        free(hrow); free(lbuf); free(p_ids);
+        tripi_v2_moe_slot_free_all();
+    }
+
+    free(plain_ids);
+    free(pids);
+    tripi_engine_destroy(eng);
+    return 0;
+}
+
+/* Phase 3.3 isolated sampler characterization: fixed seeds, greedy ties, invalid params,
+ * recent-token penalties, vocabulary edges, repeatability, and RNG draw order. */
+static int test_sampler_isolation_3(void) {
+    /* 1. Canonicalization of invalid / boundary parameters */
+    {
+        TriPiGenParams gp;
+        tripi_gen_params_default(&gp);
+        gp.temperature = -1.0f;
+        gp.top_k = -5;
+        gp.top_p = 0.0f;
+        gp.repeat_penalty = 0.5f;
+        TriPiCanonSampler cs;
+        tripi_canonicalize_sampler(&gp, 16, &cs);
+        EXPECT(cs.temperature == 0.0f && cs.top_k == 0 && cs.top_p == 1.0f &&
+               cs.repeat_penalty == 1.0f && cs.greedy && !cs.stoch_verify_supported,
+               "canonicalize invalid params failed");
+
+        gp.temperature = 0.7f;
+        gp.top_k = 32; /* >= vocab=16 -> collapses to 0 */
+        gp.top_p = 1.5f;
+        tripi_canonicalize_sampler(&gp, 16, &cs);
+        EXPECT(cs.top_k == 0 && cs.top_p == 1.0f && !cs.greedy && cs.stoch_verify_supported,
+               "canonicalize vocab-edge params failed");
+    }
+
+    /* 2. Greedy ties (lower token ID wins) and NaN handling */
+    {
+        TriPiGenParams gp;
+        tripi_gen_params_default(&gp);
+        gp.temperature = 0.0f;
+        gp.repeat_penalty = 1.0f;
+        float tie_logits[4] = { 1.0f, 3.5f, 3.5f, 2.0f };
+        EXPECT(tripi_engine_sample(tie_logits, 4, &gp, NULL, NULL, 0) == 1, "greedy tie should pick lower id 1");
+
+        float nan_logits[3] = { NAN, -2.0f, NAN };
+        EXPECT(tripi_engine_sample(nan_logits, 3, &gp, NULL, NULL, 0) == 1, "greedy NaN should pick finite id 1");
+    }
+
+    /* 3. Recent-token repeat penalty on positive and negative logits */
+    {
+        TriPiGenParams gp;
+        tripi_gen_params_default(&gp);
+        gp.temperature = 0.0f;
+        gp.repeat_penalty = 2.0f;
+        float pos_logits[3] = { 3.0f, 2.0f, 1.0f };
+        int32_t rec_pos[2] = { 0, 99 }; /* 99 out of range ignored; 0 becomes 1.5 < 2.0 */
+        EXPECT(tripi_engine_sample(pos_logits, 3, &gp, NULL, rec_pos, 2) == 1, "positive logit repeat penalty");
+
+        float neg_logits[3] = { -1.0f, -1.5f, -3.0f };
+        int32_t rec_neg[1] = { 0 }; /* -1.0 * 2.0 = -2.0 < -1.5 */
+        EXPECT(tripi_engine_sample(neg_logits, 3, &gp, NULL, rec_neg, 1) == 1, "negative logit repeat penalty");
+    }
+
+    /* 4. Vocabulary edges (vocab=1, NULL/0 safety) + exact RNG draw order parity */
+    {
+        EXPECT(tripi_engine_sample(NULL, 0, NULL, NULL, NULL, 0) == 0, "null logits edge");
+        TriPiGenParams gp;
+        tripi_gen_params_default(&gp);
+        gp.temperature = 0.8f;
+        gp.top_k = 1;
+        float one[1] = { 0.5f };
+        uint64_t r1 = 12345ULL, r2 = 12345ULL;
+        int32_t id1 = tripi_engine_sample(one, 1, &gp, &r1, NULL, 0);
+        int32_t tids[1] = { 0 };
+        int32_t id2 = tripi_engine_sample_topk(tids, one, 1, 1, &gp, &r2);
+        EXPECT(id1 == 0 && id2 == 0 && r1 == r2 && r1 != 12345ULL,
+               "vocab=1 RNG draw order parity (r1=%llu r2=%llu)",
+               (unsigned long long)r1, (unsigned long long)r2);
+    }
+
+    /* 5. Fixed-seed repeatability & sample vs sample_topk exact parity */
+    {
+        TriPiGenParams gp;
+        tripi_gen_params_default(&gp);
+        gp.temperature = 0.9f;
+        gp.top_k = 4;
+        gp.top_p = 0.85f;
+        gp.repeat_penalty = 1.0f;
+        float logits[6] = { 0.2f, 2.5f, 1.8f, -0.5f, 2.1f, 0.9f };
+        int32_t top_ids[4]   = { 1, 4, 2, 5 };
+        float   top_vals[4]  = { 2.5f, 2.1f, 1.8f, 0.9f };
+
+        uint64_t ra = 987654321ULL, rb = 987654321ULL, rc = 987654321ULL;
+        for (int step = 0; step < 32; step++) {
+            int32_t a = tripi_engine_sample(logits, 6, &gp, &ra, NULL, 0);
+            int32_t b = tripi_engine_sample(logits, 6, &gp, &rb, NULL, 0);
+            int32_t c = tripi_engine_sample_topk(top_ids, top_vals, 4, 6, &gp, &rc);
+            EXPECT(a == b && a == c && ra == rb && ra == rc,
+                   "step %d sampler parity mismatch (a=%d b=%d c=%d)", step, a, b, c);
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     {
         uint32_t abi_got = 0, abi_exp = 0;
@@ -8567,6 +8803,8 @@ int main(int argc, char **argv) {
         { "bfmmla_4rows_m8_parity",       test_bfmmla_4rows_m8 },
         /* refactor: gen */
         { "stop_matching_char_2",         test_stop_matching_char_2 },
+        { "spec_emit_contract_3",         test_spec_emit_contract_3 },
+        { "sampler_isolation_3",          test_sampler_isolation_3 },
     };
 
     printf("=== TriPi Pure-C Test Suite%s ===\n", g_strict_board ? " (--strict-board)" : "");
