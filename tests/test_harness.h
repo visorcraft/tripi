@@ -65,5 +65,12 @@ int test_dense27b_hetero_3(void);
 int test_gemma4_hetero_4(void);
 int test_npu_packers_2b2(void);
 int test_strict_board_matrix_7(void);
+int test_mm_vision_vpu_5(void);
+int test_recall_mongreldb(void);
+int test_recall_linear_concurrent_f3(void);
+int test_recall_affinity_policy(void);
+int test_scheduler_sse_recall_6(void);
+int test_phase5_serving_sched_b1(void);
+int test_http_sse_server(void);
 
 #endif /* TRIPI_TEST_HARNESS_H */

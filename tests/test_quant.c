@@ -13,7 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "tripi_bfmmla_arm64.h"
+#include "tripi_arm_bfmmla.h"
 #include "tripi_cix.h"
 #include "tripi_engine_c.h"
 #include "tripi_flung.h"
