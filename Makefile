@@ -321,6 +321,7 @@ sanitize: check-version $(SPVS) $(BUILD_SAN)/tripi-test-san $(BUILD_SAN)/tripi-p
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter smol_engine_api_and_kv
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter smol_serve_template_tools
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter smol_serve_tool_parse_stream
+	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter smol_serve_sched_multiturn
 
 # ---- Install / Uninstall ----
 install: check-version $(SPVS) $(LIBS_SO) $(LIBS) $(BINS)

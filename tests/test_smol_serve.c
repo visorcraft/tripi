@@ -10,7 +10,9 @@
 #include <string.h>
 
 #include "test_harness.h"
+#include "tripi_engine_c.h"
 #include "tripi_json.h"
+#include "tripi_scheduler.h"
 #include "tripi_tools.h"
 
 /* ============================================================================
@@ -336,5 +338,142 @@ int test_smol_serve_tool_parse_and_stream(void) {
     }
 
     tripi_json_free(jtools);
+    return 0;
+}
+
+/* ============================================================================
+ * Test 3: 4-agent multi-turn scheduler prefix checkpoint reuse & eviction
+ * ============================================================================ */
+int test_smol_serve_sched_multiturn(void) {
+    char root[512], lfm_path[1024];
+    resolve_models_root(root, sizeof(root));
+    snprintf(lfm_path, sizeof(lfm_path), "%s/bench_models/lfm2-8b-a1b/LFM2-8B-A1B-Q4_K_M.gguf", root);
+    if (!path_is_file(lfm_path)) { g_skip++; return 0; }
+
+    TriPiEngineConfig cfg;
+    tripi_engine_config_default(&cfg);
+    cfg.gguf_path       = lfm_path;
+    cfg.tmax            = 512;
+    cfg.n_threads       = 4;
+    cfg.kv_type         = 1;
+    cfg.npu_policy      = TRIPI_POLICY_OFF;
+    cfg.gpu_head_policy = TRIPI_POLICY_OFF;
+    TriPiEngine *eng = tripi_engine_create(&cfg);
+    EXPECT(eng != NULL, "create LFM2 engine for multi-turn scheduler test");
+
+    const TriPiTokenizer *tok = tripi_engine_tokenizer(eng);
+    TriPiSchedulerConfig scfg;
+    tripi_scheduler_config_default(&scfg);
+    scfg.max_batch        = 4;
+    scfg.max_total_slots  = 12;
+    scfg.max_prefix_slots = 4; /* Exactly 4 slots for 4 concurrent agents -> must not thrash! */
+    scfg.force_batch_path = true;
+
+    TriPiScheduler *sched = tripi_scheduler_create(eng, &scfg);
+    EXPECT(sched != NULL, "create scheduler");
+
+    /* Build 4 distinct agent conversations sharing a system prefix */
+    const char *sys_pfx =
+        "System: You are a coding swarm agent with read, edit, write, and bash tools. "
+        "Keep answers concise and deterministic.\n";
+    int32_t *sys_ids = NULL;
+    int32_t sys_n = tripi_tok_encode(tok, sys_pfx, strlen(sys_pfx), -1, true, &sys_ids);
+    EXPECT(sys_n >= 16, "encode shared system prefix");
+
+    int32_t *t1_ids[4] = {0}, *t2_ids[4] = {0};
+    int32_t  t1_n[4]   = {0},  t2_n[4]   = {0};
+    int32_t *gen1[4]   = {0};
+    int      ngen1[4]  = {0};
+
+    TriPiGenParams gp;
+    tripi_gen_params_default(&gp);
+    gp.max_new     = 6;
+    gp.temperature = 0.0f;
+    gp.mtp_policy  = TRIPI_POLICY_OFF;
+    gp.pld_policy  = TRIPI_POLICY_OFF;
+
+    /* Turn 1: submit all 4 agents concurrently */
+    TriPiSchedReq *reqs1[4] = {0};
+    for (int a = 0; a < 4; a++) {
+        char buf[512];
+        snprintf(buf, sizeof(buf), "%sUser: Agent %d task: inspect module_%d.c and summarize.\nAssistant: ",
+                 sys_pfx, a, a);
+        t1_n[a] = tripi_tok_encode(tok, buf, strlen(buf), -1, true, &t1_ids[a]);
+        EXPECT(t1_n[a] > sys_n + 4, "encode agent turn 1");
+
+        TriPiSchedSubmit sub;
+        memset(&sub, 0, sizeof(sub));
+        sub.prompt_ids = t1_ids[a];
+        sub.n_prompt   = t1_n[a];
+        sub.prefix_len = sys_n;
+        snprintf(sub.prefix_id.template_id, sizeof(sub.prefix_id.template_id), "qwen35");
+        snprintf(sub.prefix_id.tenant_id, sizeof(sub.prefix_id.tenant_id), "default");
+        sub.gp = gp;
+        reqs1[a] = tripi_scheduler_submit(sched, &sub);
+        EXPECT(reqs1[a] != NULL, "submit turn 1 agent %d", a);
+    }
+
+    for (int a = 0; a < 4; a++) {
+        TriPiGenStats st;
+        EXPECT(tripi_sched_req_wait_done(reqs1[a], &gen1[a], &ngen1[a], &st) == 0, "wait turn 1 agent %d", a);
+        EXPECT(ngen1[a] >= 2, "agent %d generated >= 2 tokens", a);
+        tripi_sched_req_release(reqs1[a]);
+    }
+
+    /* Turn 2: each agent extends its own Turn 1 prompt + generated tokens with a new tool response */
+    const char *tool_sfx = "\n<tool_response>\nOK\n</tool_response>\nAssistant: ";
+    int32_t *sfx_ids = NULL;
+    int32_t sfx_n = tripi_tok_encode(tok, tool_sfx, strlen(tool_sfx), 0, true, &sfx_ids);
+    EXPECT(sfx_n >= 4, "encode tool suffix");
+
+    TriPiSchedReq *reqs2[4] = {0};
+    for (int a = 0; a < 4; a++) {
+        int32_t prev_len = t1_n[a] + ngen1[a];
+        t2_n[a] = prev_len + sfx_n;
+        t2_ids[a] = (int32_t *)malloc((size_t)t2_n[a] * sizeof(int32_t));
+        EXPECT(t2_ids[a] != NULL, "alloc turn 2 ids");
+        memcpy(t2_ids[a], t1_ids[a], (size_t)t1_n[a] * sizeof(int32_t));
+        memcpy(t2_ids[a] + t1_n[a], gen1[a], (size_t)ngen1[a] * sizeof(int32_t));
+        memcpy(t2_ids[a] + prev_len, sfx_ids, (size_t)sfx_n * sizeof(int32_t));
+
+        TriPiSchedSubmit sub;
+        memset(&sub, 0, sizeof(sub));
+        sub.prompt_ids = t2_ids[a];
+        sub.n_prompt   = t2_n[a];
+        sub.prefix_len = prev_len;
+        snprintf(sub.prefix_id.template_id, sizeof(sub.prefix_id.template_id), "qwen35");
+        snprintf(sub.prefix_id.tenant_id, sizeof(sub.prefix_id.tenant_id), "default");
+        sub.gp = gp;
+        reqs2[a] = tripi_scheduler_submit(sched, &sub);
+        EXPECT(reqs2[a] != NULL, "submit turn 2 agent %d", a);
+    }
+
+    int t2_hits = 0;
+    for (int a = 0; a < 4; a++) {
+        TriPiGenStats st;
+        int32_t *g2 = NULL;
+        int ng2 = 0;
+        EXPECT(tripi_sched_req_wait_done(reqs2[a], &g2, &ng2, &st) == 0, "wait turn 2 agent %d", a);
+        if (tripi_sched_req_was_prefix_hit(reqs2[a])) t2_hits++;
+        free(g2);
+        tripi_sched_req_release(reqs2[a]);
+    }
+
+    TriPiSchedStats sst;
+    tripi_scheduler_stats(sched, &sst);
+    EXPECT(t2_hits == 4, "all 4 agents must hit Turn 1 checkpoints on Turn 2, got %d/4 (hits=%llu misses=%llu evict=%llu)",
+           t2_hits, (unsigned long long)sst.prefix_hits, (unsigned long long)sst.prefix_misses,
+           (unsigned long long)sst.prefix_evictions);
+    EXPECT(sst.prefix_entries <= 4, "prefix_entries must respect max_prefix_slots=4, got %d", sst.prefix_entries);
+
+    for (int a = 0; a < 4; a++) {
+        free(t1_ids[a]);
+        free(t2_ids[a]);
+        free(gen1[a]);
+    }
+    free(sys_ids);
+    free(sfx_ids);
+    tripi_scheduler_destroy(sched);
+    tripi_engine_destroy(eng);
     return 0;
 }
