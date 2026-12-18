@@ -25,6 +25,8 @@ typedef struct {
 /* Shared Zhouyi V3 OpenCL C source fragments (used by tripi_build_tnpu.c and tripi_g4_kernels.c) */
 void tripi_v3_cl_append_prelude(TriPiV3Sb *sb, bool with_g4_ext);
 void tripi_v3_cl_append_exp2_d4(TriPiV3Sb *sb);
+void tripi_v3_cl_append_rms_a32f_compact_raw_body(TriPiV3Sb *sb, int nsl, int x0,
+                                                  int xs, int o0, int ob, int iqr);
 
 int tripi_g4_attn_cfg(int nh, int nkv, int hd, int m, TriPiG4AttnCfg *out);
 
