@@ -2,16 +2,20 @@
 
 All notable changes to TriPi are documented in this file.
 
-## Unreleased
+## v1.4.0
 
 ### Added
 - **SmolSwarm-9B (`qwen35` 32L GDN 3:1 + Vision) 3-Way NPU+GPU & `B=1..8` Batched Engine (`csrc/tripi_engine_c.h`, `csrc/tripi_engine_c.c`, `csrc/tripi_dense27b.c`, `csrc/tripi_moe_batch.inc`, `tests/test_smol_engine.c`):**
   - Enabled continuous batching (`can_batch=true`) and automatic `Q8_0` KV (`2,176 MiB` at `128K` context across the 8 full-attention layers) for `qwen35` dense hybrid models, plus auto-discovery of `npu-q4t` `TNPU0002` bundles (`ff_npu=5632, attn_npu=4096, wo_npu=1536`).
   - Added additive engine-level batch APIs (`tripi_engine_batch_forward`, `tripi_engine_head_batch_argmax`, `tripi_engine_batch_mtp_draft`) backed by NPU-cooperative `tripi_dense27b_batch_forward` and Mali-G720 GPU head batch argmax (`23.20 agg tok/s` at `B=4` vs `20.08` CPU, with `50.76 MiB` GDN+KV turn-boundary checkpoints and exact rollback).
   - Added 4 `tripi-bench` targets (`smolswarm-9b-{cpu-plain,cpu-spec,accel-plain,accel-spec}`) to `bench/scoreboard.json` (`23` models, `67` targets): `45.97 pp512` (`+44.7%`), `8.97` plain / `9.15*` PLD GeoMean (`+19.3%`, `0` NPU fallbacks), and verified `mmproj-BF16.gguf` vision (`43.14 pp` / `7.96 tg`).
+- **OpenAI Tool Calling, Pi / `pi-swarm` Compatibility & 4-Agent Prefix-Checkpoint Serving (`csrc/tripi_tools.c`, `csrc/tripi_server.c`, `csrc/tripi_scheduler.c`, `csrc/tripi_json.c`, `tests/test_smol_serve.c`):**
+  - Added OpenAI `tools`, `tool_choice`, `parallel_tool_calls`, `role: "tool"`, and structured non-streaming `tool_calls` / SSE `delta.tool_calls` (`finish_reason: "tool_calls"`) support with exact Qwen3.5/SmolSwarm `chat_template.jinja` rendering and schema-aware XML `<tool_call>` parsing.
+  - Added Pi provider flags (`--alias`, `--jinja`, `--ctx-checkpoints`, `-np`, `chat_template_kwargs.enable_thinking`, `stream_options.include_usage`) and longest-prefix GDN+KV turn-boundary checkpoint reuse with lineage-aware eviction (`22.16 agg tok/s` at `B=4` `2.55x`, Turn 2/3 TTFT `30.3 s / 26.7 s -> 3.58 s / 3.47 s`, 4-agent wall time `209.9 s -> 91.4 s` `2.30x`).
 
 ### Changed
 - **Consistent Stop-String Matching Across Execution Modes (`csrc/tripi_stop_match.c`, `csrc/tripi_engine_c.c`, `csrc/tripi_scheduler.c`):** Direct single-stream generation and scheduled batched/migrated generation now share one request-scoped stop-string matcher. Stop strings match on the first complete occurrence anywhere in decoded bytes (including mid-piece and across token boundaries) while retaining at most `max_stop_len - 1` bytes between pieces and skipping allocation/scanning when no stops are active. As before, the matching piece is withheld from streaming token callbacks and SSE chunks, while non-streaming responses decode the recorded token IDs.
+- **Crash-Safe Stream Pack Publication & Codebase Modularization (`csrc/tripi_io.c`, `csrc/tripi_engine_{backend,load}.c`, `csrc/tripi_generate.c`, `csrc/tripi_v2_{pack,attn}.c`, `tests/test_*.c`):** `tripi-pack-stream` now checks payload `fsync`/close and atomically publishes manifests via temp file + rename; shared A520 affinity, monotonic timing, ARM BFMMLA, CIX quant, Vulkan bench setup, and Zhouyi V3 kernel fragments; decomposed `tripi_engine_c.c`, `tripi_v2.c`, and `tripi_test.c` into modular units and `tests/test_*.c` suites (`47/47` `make strict-test` PASS, `28/28` `make sanitize` PASS, `0` ABI regressions, and `0` repeatable benchmark regressions across all `63/63` prior fleet targets).
 
 ---
 

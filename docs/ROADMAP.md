@@ -1,6 +1,6 @@
-# TriPi Release History & Engineering Record (`v1.0.0` - `v1.3.0`)
+# TriPi Release History & Engineering Record (`v1.0.0` - `v1.4.0`)
 
-TriPi `v1.3.0` is the current minor release of the C11 and Vulkan SPIR-V 5-complex LLM inference engine for the Orange Pi 6 Plus (CIX P1 / CD8180 Sky1 SoC), expanding support across 22 models / 63 verified benchmark targets (`bench/scoreboard.json`) with six new model architectures (Matilda Quokka 1 40B, Nanbeige4.3-3B, LFM3-1.7B, NVIDIA Nemotron-3.5-Bolt-E4B-4GB, FLUNG-8B continuous-latent block-diffusion, and ZAYA1.5-8B-Diffusion). All core subsystems, hardware packers, upstream ecosystem integrations (`MongrelDB v0.70.1`, `sky1-zhouyi-v3-driver`), multimodal vision/video pipelines, and out-of-core NVMe MoE streaming are unit-tested and hardware-verified on the board.
+TriPi `v1.4.0` is the current minor release of the C11 and Vulkan SPIR-V 5-complex LLM inference engine for the Orange Pi 6 Plus (CIX P1 / CD8180 Sky1 SoC), covering 23 models / 67 verified benchmark targets (`bench/scoreboard.json`) with full SmolSwarm-9B 3-way NPU+GPU + `B=4` batched serving, OpenAI tool calling (`tools` / streaming `delta.tool_calls`) and Pi/`pi-swarm` drop-in compatibility, multi-turn GDN+KV prefix checkpoints, and a modularized engine, kernel, and test architecture. All core subsystems, hardware packers, upstream ecosystem integrations (`MongrelDB v0.70.1`, `sky1-zhouyi-v3-driver`), multimodal vision/video pipelines, and out-of-core NVMe MoE streaming are unit-tested and hardware-verified on the board.
 
 ---
 
@@ -66,6 +66,14 @@ TriPi `v1.3.0` is the current minor release of the C11 and Vulkan SPIR-V 5-compl
 
 ---
 
-## Future Hardware-Dependent Opportunities (`v1.4+`)
+## Shipped in `v1.4.0` (`BOARD-VERIFIED`)
+
+- **SmolSwarm-9B 3-Way Acceleration & `B=1..8` Batched Engine (`23` Models / `67` Targets):** Enabled continuous batching (`can_batch=true`), automatic `Q8_0` KV (`2,176 MiB` at `128K` context), balanced `TNPU0002` `npu-q4t` auto-discovery (`ff_npu=5632, attn_npu=4096, wo_npu=1536`), Mali-G720 GPU LM head, additive `tripi_engine_batch_forward` / `tripi_engine_head_batch_argmax` / `tripi_engine_batch_mtp_draft` APIs, and `mmproj-BF16.gguf` vision (`45.97 pp512`, `8.97` plain / `9.15*` PLD GeoMean, `23.20 agg tok/s` engine `B=4`).
+- **OpenAI Tool Calling, Pi / `pi-swarm` Compatibility & 4-Agent Prefix-Checkpoint Serving:** Added `csrc/tripi_tools.{h,c}` for exact Qwen3.5/SmolSwarm `chat_template.jinja` rendering and non-streaming + SSE `delta.tool_calls` XML `<tool_call>` parsing, Pi provider flags (`--alias`, `--jinja`, `--ctx-checkpoints`, `-np`, `stream_options.include_usage`), and longest-prefix GDN+KV turn-boundary checkpoint reuse (`22.16 agg tok/s` at `B=4`, `7.7x-8.5x` faster Turn 2/3 TTFT, `2.30x` faster 4-agent wall time).
+- **Codebase Modularization & Reliability Hardening:** Atomic crash-safe `tripi-pack-stream` publication (`csrc/tripi_io.c`), unified request-scoped stop-string matching (`csrc/tripi_stop_match.c`) across direct/scheduled/batched/migrated modes, shared speculative emission and isolated sampler (`csrc/tripi_sampler.c`), decomposed `tripi_engine_{backend,load}.c` / `tripi_generate.c` / `tripi_v2_{pack,attn}.c`, and modular `tests/test_*.c` verification (`47/47` `make strict-test`, `28/28` `make sanitize`, `0` ABI regressions, `0` repeatable regressions across all `63/63` prior fleet targets).
+
+---
+
+## Future Hardware-Dependent Opportunities (`v1.5+`)
 1. **Full Multi-GB DeepSeek/Kimi MLA Checkpoints & Trained EAGLE-3 Drafters:** Kernel and manifest infrastructure is shipped and verified; end-to-end throughput tuning activates as compatible checkpoints are staged on Orange Pi 6 Plus.
 2. **PanVK Driver Evolution:** Re-evaluate Mali-G720 Split-K GPU attention crossover on future Mesa `panvk` releases and larger `M >= 4` batched decode regimes.
