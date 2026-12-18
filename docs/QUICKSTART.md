@@ -360,7 +360,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
       "apiKey": "none",
       "compat": {
         "supportsDeveloperRole": false,
-        "supportsReasoningEffort": false,
+        "supportsReasoningEffort": true,
         "supportsUsageInStreaming": true,
         "maxTokensField": "max_tokens",
         "thinkingFormat": "qwen-chat-template"

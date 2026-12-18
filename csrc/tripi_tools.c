@@ -859,6 +859,7 @@ int tripi_tools_route(
     const TriPiJson *chat_template_kwargs,
     bool request_enable_thinking,
     bool enable_thinking_explicit,
+    const char *reasoning_effort,
     TriPiToolRoute *out
 ) {
     if (!out) return -1;
@@ -884,6 +885,19 @@ int tripi_tools_route(
                 return 0;
             }
         }
+    }
+
+    if (reasoning_effort && reasoning_effort[0]) {
+        if (strcmp(reasoning_effort, "off") != 0 && strcmp(reasoning_effort, "low") != 0 &&
+            strcmp(reasoning_effort, "high") != 0 && strcmp(reasoning_effort, "xhigh") != 0) {
+            out->err = 2;
+            return 0;
+        }
+        if (effort_kw && strcmp(effort_kw, reasoning_effort) != 0) {
+            out->err = 1;
+            return 0;
+        }
+        effort_kw = reasoning_effort;
     }
 
     if (enable_thinking_explicit && effort_kw) {

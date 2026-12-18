@@ -82,6 +82,7 @@ int tripi_tools_route(
     const TriPiJson *chat_template_kwargs,
     bool request_enable_thinking,
     bool enable_thinking_explicit,
+    const char *reasoning_effort,
     TriPiToolRoute *out
 );
 

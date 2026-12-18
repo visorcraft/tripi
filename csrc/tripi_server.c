@@ -1145,7 +1145,8 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
         }
 
         if (!has_media && !use_recall) {
-            if (tripi_tools_route(srv->info.arch, tmpl, jctk, enable_think, enable_think_explicit, &route) != 0 ||
+            const char *top_effort = tripi_json_get_str(j, "reasoning_effort", NULL);
+            if (tripi_tools_route(srv->info.arch, tmpl, jctk, enable_think, enable_think_explicit, top_effort, &route) != 0 ||
                 route.err != 0) {
                 tripi_json_free(j);
                 send_http_error(fd, 400, "Bad Request",
