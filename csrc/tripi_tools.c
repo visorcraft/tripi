@@ -848,6 +848,678 @@ char *tripi_tools_render_json_chatml(
     return jb.buf;
 }
 
+/* ============================================================================
+ * Muse Glimmer 1.5 Chat Template Renderer (ATEM XML)
+ * Matches meta-models/Muse-Glimmer-1.5-30B chat_template.jinja.
+ * ============================================================================ */
+static void glimmer_esc(TriPiJsonBuf *jb, const char *s, size_t len) {
+    if (!s || len == 0) return;
+    size_t i = 0;
+    while (i < len) {
+        if (s[i] == '<') {
+            if (i + 1u < len && s[i + 1u] == '|') {
+                tripi_jb_raw(jb, "< |", 3u);
+                i += 2u;
+                continue;
+            }
+            if (i + 7u <= len && memcmp(s + i, "<image>", 7u) == 0) {
+                tripi_jb_raw(jb, "< image>", 8u);
+                i += 7u;
+                continue;
+            }
+            if (i + 7u <= len && memcmp(s + i, "<video>", 7u) == 0) {
+                tripi_jb_raw(jb, "< video>", 8u);
+                i += 7u;
+                continue;
+            }
+        }
+        tripi_jb_putc(jb, s[i]);
+        i++;
+    }
+}
+
+static void glimmer_esc_header(TriPiJsonBuf *jb, const char *s, size_t len) {
+    if (!s || len == 0) return;
+    TriPiJsonBuf tmp;
+    tripi_jb_init(&tmp, len + 16u);
+    if (!tmp.buf) return;
+    glimmer_esc(&tmp, s, len);
+    for (size_t i = 0; i < tmp.len; i++) {
+        char c = tmp.buf[i];
+        tripi_jb_putc(jb, (c == '\r' || c == '\n') ? ' ' : c);
+    }
+    tripi_jb_free(&tmp);
+}
+
+static void glimmer_esc_attr(TriPiJsonBuf *jb, const char *s, size_t len) {
+    if (!s || len == 0) return;
+    TriPiJsonBuf tmp;
+    tripi_jb_init(&tmp, len + 16u);
+    if (!tmp.buf) return;
+    glimmer_esc_header(&tmp, s, len);
+    for (size_t i = 0; i < tmp.len; i++) {
+        char c = tmp.buf[i];
+        if (c == '&')      tripi_jb_raw(jb, "&amp;", 5u);
+        else if (c == '"') tripi_jb_raw(jb, "&quot;", 6u);
+        else if (c == '\'') tripi_jb_raw(jb, "&#39;", 5u);
+        else if (c == '<') tripi_jb_raw(jb, "&lt;", 4u);
+        else if (c == '>') tripi_jb_raw(jb, "&gt;", 4u);
+        else               tripi_jb_putc(jb, c);
+    }
+    tripi_jb_free(&tmp);
+}
+
+static void glimmer_esc_json_str(TriPiJsonBuf *jb, const char *s, size_t len) {
+    TriPiJsonBuf tmp;
+    tripi_jb_init(&tmp, len + 16u);
+    if (!tmp.buf) return;
+    tripi_jb_str(&tmp, s ? s : "", len);
+    glimmer_esc(jb, tmp.buf, tmp.len);
+    tripi_jb_free(&tmp);
+}
+
+static void glimmer_esc_json_node(TriPiJsonBuf *jb, const TriPiJson *node) {
+    TriPiJsonBuf tmp;
+    tripi_jb_init(&tmp, 128u);
+    if (!tmp.buf) return;
+    tripi_jb_json(&tmp, node);
+    glimmer_esc(jb, tmp.buf, tmp.len);
+    tripi_jb_free(&tmp);
+}
+
+static void glimmer_render_content(const TriPiJson *jc, TriPiJsonBuf *out) {
+    if (!jc || jc->type == TRIPI_JSON_NULL) return;
+    if (jc->type == TRIPI_JSON_STRING) {
+        glimmer_esc(out, jc->v.str.s ? jc->v.str.s : "", jc->v.str.len);
+        return;
+    }
+    if (jc->type == TRIPI_JSON_ARRAY) {
+        for (size_t i = 0; i < jc->v.arr.len; i++) {
+            const TriPiJson *it = jc->v.arr.items[i];
+            if (!it || it->type != TRIPI_JSON_OBJECT) continue;
+            const char *itype = tripi_json_get_str(it, "type", "");
+            if (strcmp(itype, "image") == 0 || strcmp(itype, "input_image") == 0 ||
+                strcmp(itype, "image_url") == 0) {
+                tripi_jb_puts(out, "<|patch|>");
+            } else if (strcmp(itype, "video") == 0 || strcmp(itype, "input_video") == 0 ||
+                       strcmp(itype, "video_url") == 0) {
+                tripi_jb_puts(out, "<|video|>");
+            } else if (strcmp(itype, "text") == 0 || strcmp(itype, "input_text") == 0 ||
+                       strcmp(itype, "output_text") == 0) {
+                const TriPiJson *jt = tripi_json_get(it, "text");
+                if (jt && jt->type == TRIPI_JSON_STRING) {
+                    glimmer_esc(out, jt->v.str.s ? jt->v.str.s : "", jt->v.str.len);
+                }
+            }
+        }
+    }
+}
+
+static void glimmer_rewrite_effort_phrases(const char *s, size_t len, TriPiJsonBuf *out) {
+    static const char *const PATS[4] = {
+        "Reasoning effort", "Reasoning Effort", "reasoning effort", "REASONING EFFORT"
+    };
+    static const char *const REPS[4] = {
+        "Reasoning strength", "Reasoning Strength", "reasoning strength", "REASONING STRENGTH"
+    };
+    size_t i = 0;
+    while (i < len) {
+        bool matched = false;
+        if (i + 16u <= len) {
+            for (int k = 0; k < 4; k++) {
+                if (memcmp(s + i, PATS[k], 16u) == 0) {
+                    tripi_jb_raw(out, REPS[k], 18u);
+                    i += 16u;
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if (!matched) {
+            tripi_jb_putc(out, s[i]);
+            i++;
+        }
+    }
+}
+
+static bool contains_ci(const char *hay, size_t hlen, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0) return true;
+    if (!hay || hlen < nlen) return false;
+    for (size_t i = 0; i + nlen <= hlen; i++) {
+        size_t j = 0;
+        while (j < nlen && tolower((unsigned char)hay[i + j]) == tolower((unsigned char)needle[j])) j++;
+        if (j == nlen) return true;
+    }
+    return false;
+}
+
+static int glimmer_effort_to_strength(const char *effort) {
+    if (!effort || !effort[0] || strcmp(effort, "xhigh") == 0) return 512;
+    if (strcmp(effort, "high") == 0)   return 256;
+    if (strcmp(effort, "medium") == 0) return 32;
+    if (strcmp(effort, "low") == 0)    return 8;
+    return -1;
+}
+
+static void glimmer_fn_line(TriPiJsonBuf *jb, const char *name, const TriPiJson *fn, bool deferred) {
+    const char *desc = (fn && fn->type == TRIPI_JSON_OBJECT) ? tripi_json_get_str(fn, "description", "") : "";
+    const TriPiJson *params = (fn && fn->type == TRIPI_JSON_OBJECT) ? tripi_json_get(fn, "parameters") : NULL;
+    if (deferred) {
+        TriPiJsonBuf dbuf;
+        tripi_jb_init(&dbuf, strlen(desc) + 64u);
+        if (dbuf.buf) {
+            if (desc[0]) { tripi_jb_puts(&dbuf, desc); tripi_jb_putc(&dbuf, ' '); }
+            tripi_jb_puts(&dbuf, "[deferred: use tool_search to load full schema]");
+            tripi_jb_puts(jb, "\n{\"name\": ");
+            glimmer_esc_json_str(jb, name, strlen(name));
+            tripi_jb_puts(jb, ", \"description\": ");
+            glimmer_esc_json_str(jb, dbuf.buf, dbuf.len);
+            tripi_jb_puts(jb, ", \"defer_loading\": true}");
+            tripi_jb_free(&dbuf);
+        }
+        return;
+    }
+
+    TriPiJsonBuf pbuf;
+    tripi_jb_init(&pbuf, 128u);
+    if (!pbuf.buf) return;
+    if (!params || params->type != TRIPI_JSON_OBJECT || params->v.obj.len == 0) {
+        tripi_jb_puts(&pbuf, "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}");
+    } else if (!tripi_json_get(params, "additionalProperties")) {
+        tripi_jb_json(&pbuf, params);
+        if (pbuf.len > 0 && pbuf.buf[pbuf.len - 1u] == '}') {
+            pbuf.len--;
+            pbuf.buf[pbuf.len] = '\0';
+            tripi_jb_puts(&pbuf, ", \"additionalProperties\": false}");
+        }
+    } else {
+        tripi_jb_json(&pbuf, params);
+    }
+
+    tripi_jb_puts(jb, "\n{\"name\": ");
+    glimmer_esc_json_str(jb, name, strlen(name));
+    tripi_jb_puts(jb, ", \"description\": ");
+    glimmer_esc_json_str(jb, desc, strlen(desc));
+    tripi_jb_puts(jb, ", \"parameters\": ");
+    glimmer_esc(jb, pbuf.buf, pbuf.len);
+    tripi_jb_putc(jb, '}');
+    tripi_jb_free(&pbuf);
+}
+
+static void glimmer_render_tool_defs(TriPiJsonBuf *jb, const TriPiJson *jtools,
+                                     const char *forced_name, bool required) {
+    tripi_jb_puts(jb,
+        "In this environment you have access to a set of tools you can use to answer the user's question.\n\n"
+        "You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n"
+        "<atem:function_calls>\n"
+        "<atem:invoke name=\"$FUNCTION_NAME\">\n"
+        "<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n"
+        "...\n"
+        "</atem:invoke>\n"
+        "</atem:function_calls>\n\n"
+        "String and scalar parameters should be specified as is, while lists and objects should use JSON format. "
+        "Note that spaces for string values are not stripped. The output is not expected to be valid XML and is "
+        "parsed with regular expressions.\n"
+        "Here are the functions available in JSONSchema format:\n");
+
+    TriPiJsonBuf meta, fns;
+    tripi_jb_init(&meta, 128u);
+    tripi_jb_init(&fns, 512u);
+    if (!meta.buf || !fns.buf) { tripi_jb_free(&meta); tripi_jb_free(&fns); return; }
+
+    bool loose = false;
+    for (size_t i = 0; i < jtools->v.arr.len; i++) {
+        const TriPiJson *tool = jtools->v.arr.items[i];
+        if (!tool || tool->type != TRIPI_JSON_OBJECT) continue;
+        const char *ttype = tripi_json_get_str(tool, "type", "");
+        if (strcmp(ttype, "namespace") == 0) {
+            const char *ns_name = tripi_json_get_str(tool, "name", "");
+            const char *ns_desc = tripi_json_get_str(tool, "description", "");
+            const TriPiJson *jdef = tripi_json_get(tool, "defer_loading");
+            bool ns_def = (jdef && jdef->type == TRIPI_JSON_BOOL && jdef->v.b);
+            const TriPiJson *members = tripi_json_get(tool, "tools");
+
+            TriPiJsonBuf nd;
+            tripi_jb_init(&nd, strlen(ns_desc) + 64u);
+            if (nd.buf) {
+                if (ns_desc[0]) tripi_jb_puts(&nd, ns_desc);
+                if (ns_def) {
+                    if (ns_desc[0]) tripi_jb_putc(&nd, ' ');
+                    tripi_jb_puts(&nd, "[deferred: use tool_search to discover functions]");
+                }
+                tripi_jb_puts(&meta, "\n{\"name\": ");
+                glimmer_esc_json_str(&meta, ns_name, strlen(ns_name));
+                tripi_jb_puts(&meta, ", \"description\": ");
+                glimmer_esc_json_str(&meta, nd.buf, nd.len);
+                tripi_jb_puts(&meta, ns_def ? ", \"has_deferred_functions\": true}" : "}");
+                tripi_jb_free(&nd);
+            }
+            if (members && members->type == TRIPI_JSON_ARRAY) {
+                bool any_t = false, any_f = false;
+                for (size_t m = 0; m < members->v.arr.len; m++) {
+                    const TriPiJson *mem = members->v.arr.items[m];
+                    if (!mem || mem->type != TRIPI_JSON_OBJECT) continue;
+                    const TriPiJson *mfn = tripi_json_get(mem, "function");
+                    if (!mfn || mfn->type != TRIPI_JSON_OBJECT) mfn = mem;
+                    const TriPiJson *md = tripi_json_get(mfn, "defer_loading");
+                    bool is_false = (md && md->type == TRIPI_JSON_BOOL && !md->v.b);
+                    if (is_false) any_f = true; else any_t = true;
+                }
+                for (size_t m = 0; m < members->v.arr.len; m++) {
+                    const TriPiJson *mem = members->v.arr.items[m];
+                    if (!mem || mem->type != TRIPI_JSON_OBJECT) continue;
+                    const TriPiJson *mfn = tripi_json_get(mem, "function");
+                    if (!mfn || mfn->type != TRIPI_JSON_OBJECT) mfn = mem;
+                    const char *mn = tripi_json_get_str(mfn, "name", "");
+                    const TriPiJson *md = tripi_json_get(mfn, "defer_loading");
+                    bool eager = any_t && any_f && (md && md->type == TRIPI_JSON_BOOL && !md->v.b);
+                    if (!ns_def || eager) {
+                        size_t qcap = strlen(ns_name) + strlen(mn) + 2u;
+                        char *qname = (char *)malloc(qcap);
+                        if (qname) {
+                            snprintf(qname, qcap, "%s.%s", ns_name, mn);
+                            if (!forced_name || strcmp(qname, forced_name) == 0) {
+                                bool mdef = ns_def ? (!eager) : (md && md->type == TRIPI_JSON_BOOL && md->v.b);
+                                glimmer_fn_line(&fns, qname, mfn, mdef);
+                            }
+                            free(qname);
+                        }
+                    }
+                }
+            }
+        } else {
+            if (!tool_matches_filter(tool, forced_name)) continue;
+            const TriPiJson *fn = tripi_json_get(tool, "function");
+            if (!fn || fn->type != TRIPI_JSON_OBJECT) fn = tool;
+            const char *fname = tripi_json_get_str(fn, "name", "");
+            const TriPiJson *fdef = tripi_json_get(fn, "defer_loading");
+            bool is_def = (fdef && fdef->type == TRIPI_JSON_BOOL && fdef->v.b);
+            if (!loose) {
+                tripi_jb_puts(&meta, "\n{\"name\": \"\", \"description\": \"\"}");
+                loose = true;
+            }
+            glimmer_fn_line(&fns, fname, fn, is_def);
+        }
+    }
+
+    tripi_jb_puts(jb, "// Tool metadata");
+    tripi_jb_raw(jb, meta.buf, meta.len);
+    tripi_jb_puts(jb, "\n// Function schemas");
+    tripi_jb_raw(jb, fns.buf, fns.len);
+    tripi_jb_free(&meta);
+    tripi_jb_free(&fns);
+
+    tripi_jb_puts(jb,
+        "\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call "
+        "as its own message (one tool call per message) in consecutive messages, as shown below:\n"
+        "(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather "
+        "than `example_tool_name_1.example_function_name_1`)\n\n"
+        "to=example_tool_name_1.example_function_name_1\n\n"
+        "<atem:function_calls>\n"
+        "<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n"
+        "<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n"
+        "</atem:invoke>\n"
+        "</atem:function_calls>\n\n"
+        "to=example_tool_name_2.example_function_name_2\n\n"
+        "<atem:function_calls>\n"
+        "<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n"
+        "<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\n"
+        "that can span\n"
+        "\"multiple\" lines\n"
+        "</atem:parameter>\n"
+        "<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n"
+        "</atem:invoke>\n"
+        "</atem:function_calls>\n\n"
+        "Tool Use Constraints:\n"
+        "You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them "
+        "across separate messages in the same assistant turn, one per message.");
+    if (required) {
+        tripi_jb_puts(jb, "\nYou MUST invoke a tool to answer the user's request.");
+    }
+}
+
+static int cmp_cstr_ptr(const void *a, const void *b) {
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    return strcmp(sa, sb);
+}
+
+static void glimmer_render_valid_recipients(TriPiJsonBuf *jb, const TriPiJson *jtools,
+                                            const char *forced_name, bool include_tools) {
+    tripi_jb_puts(jb,
+        "Use the appropriate recipient for each message:\n\n"
+        "- \"self\": private reasoning and tool planning.\n"
+        "- \"commentary\": user-visible intermediate updates while the assistant will continue working, "
+        "including messages sent to the user before or between tool calls.\n");
+
+    char **tnames = NULL;
+    size_t n_tnames = 0, cap_tnames = 0;
+
+    if (include_tools && jtools && jtools->type == TRIPI_JSON_ARRAY) {
+        bool have_first = false;
+        for (size_t i = 0; i < jtools->v.arr.len; i++) {
+            const TriPiJson *tool = jtools->v.arr.items[i];
+            if (!tool || tool->type != TRIPI_JSON_OBJECT) continue;
+            const char *ttype = tripi_json_get_str(tool, "type", "");
+            char *entry = NULL;
+            if (strcmp(ttype, "namespace") == 0) {
+                const char *ns = tripi_json_get_str(tool, "name", "");
+                size_t el = strlen(ns) + 3u;
+                entry = (char *)malloc(el);
+                if (entry) snprintf(entry, el, "%s.*", ns);
+            } else if (!have_first && tool_matches_filter(tool, forced_name)) {
+                const TriPiJson *fn = tripi_json_get(tool, "function");
+                if (!fn || fn->type != TRIPI_JSON_OBJECT) fn = tool;
+                const char *fn_name = tripi_json_get_str(fn, "name", "");
+                size_t el = strlen(fn_name) + 24u;
+                entry = (char *)malloc(el);
+                if (entry) snprintf(entry, el, "[func_name] (e.g., %s)", fn_name);
+                have_first = true;
+            }
+            if (entry) {
+                bool dup = false;
+                for (size_t k = 0; k < n_tnames; k++) {
+                    if (strcmp(tnames[k], entry) == 0) { dup = true; break; }
+                }
+                if (dup) {
+                    free(entry);
+                } else {
+                    if (n_tnames >= cap_tnames) {
+                        size_t ncap = cap_tnames ? cap_tnames * 2u : 8u;
+                        char **nt = (char **)realloc(tnames, ncap * sizeof(char *));
+                        if (!nt) { free(entry); break; }
+                        tnames = nt;
+                        cap_tnames = ncap;
+                    }
+                    tnames[n_tnames++] = entry;
+                }
+            }
+        }
+        if (n_tnames > 1u) qsort(tnames, n_tnames, sizeof(char *), cmp_cstr_ptr);
+        tripi_jb_puts(jb, "- \"tool\" or \"[tool name]\": the name of the tool to call.\n");
+    }
+
+    tripi_jb_puts(jb,
+        "- \"user\": messages that end the assistant turn, such as a completed response or clarification "
+        "question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n"
+        "# Valid recipients: \"self\", \"commentary\"");
+    for (size_t i = 0; i < n_tnames; i++) {
+        tripi_jb_puts(jb, ", \"");
+        glimmer_esc_header(jb, tnames[i], strlen(tnames[i]));
+        tripi_jb_putc(jb, '"');
+        free(tnames[i]);
+    }
+    free(tnames);
+    tripi_jb_puts(jb, ", \"user\".");
+}
+
+static void glimmer_render_atem_tc(const TriPiJson *tc, TriPiJsonBuf *jb) {
+    if (!tc || tc->type != TRIPI_JSON_OBJECT) return;
+    const TriPiJson *fn = tripi_json_get(tc, "function");
+    if (!fn || fn->type != TRIPI_JSON_OBJECT) fn = tc;
+    const char *fname = tripi_json_get_str(fn, "name", "");
+    const TriPiJson *jargs = tripi_json_get(fn, "arguments");
+    TriPiJson *parsed_args = NULL;
+    if (jargs && jargs->type == TRIPI_JSON_STRING && jargs->v.str.s) {
+        parsed_args = tripi_json_parse(jargs->v.str.s, jargs->v.str.len);
+        if (parsed_args && parsed_args->type == TRIPI_JSON_OBJECT) jargs = parsed_args;
+    }
+
+    tripi_jb_puts(jb, "<atem:function_calls>\n<atem:invoke name=\"");
+    glimmer_esc_attr(jb, fname, strlen(fname));
+    tripi_jb_puts(jb, "\">\n");
+    if (jargs && jargs->type == TRIPI_JSON_OBJECT) {
+        for (size_t k = 0; k < jargs->v.obj.len; k++) {
+            const char *key = jargs->v.obj.keys[k] ? jargs->v.obj.keys[k] : "";
+            const TriPiJson *val = jargs->v.obj.vals[k];
+            tripi_jb_puts(jb, "<atem:parameter name=\"");
+            glimmer_esc_attr(jb, key, strlen(key));
+            tripi_jb_puts(jb, "\">");
+            if (!val || val->type == TRIPI_JSON_NULL) {
+                tripi_jb_puts(jb, "null");
+            } else if (val->type == TRIPI_JSON_BOOL) {
+                tripi_jb_puts(jb, val->v.b ? "true" : "false");
+            } else if (val->type == TRIPI_JSON_STRING) {
+                glimmer_esc(jb, val->v.str.s ? val->v.str.s : "", val->v.str.len);
+            } else {
+                glimmer_esc_json_node(jb, val);
+            }
+            tripi_jb_puts(jb, "</atem:parameter>\n");
+        }
+    }
+    tripi_jb_puts(jb, "</atem:invoke>\n</atem:function_calls>");
+    tripi_json_free(parsed_args);
+}
+
+static const char *glimmer_resolve_tool_name(const TriPiJson *jmsgs, const TriPiJson *m) {
+    const char *tname = tripi_json_get_str(m, "name", NULL);
+    if (tname && tname[0]) return tname;
+    const char *tcid = tripi_json_get_str(m, "tool_call_id", NULL);
+    if (tcid && tcid[0] && jmsgs && jmsgs->type == TRIPI_JSON_ARRAY) {
+        const char *found = NULL;
+        for (size_t i = 0; i < jmsgs->v.arr.len; i++) {
+            const TriPiJson *am = jmsgs->v.arr.items[i];
+            if (!am || am->type != TRIPI_JSON_OBJECT) continue;
+            const TriPiJson *jtcs = tripi_json_get(am, "tool_calls");
+            if (!jtcs || jtcs->type != TRIPI_JSON_ARRAY) continue;
+            for (size_t k = 0; k < jtcs->v.arr.len; k++) {
+                const TriPiJson *tc = jtcs->v.arr.items[k];
+                if (!tc || tc->type != TRIPI_JSON_OBJECT) continue;
+                const char *id = tripi_json_get_str(tc, "id", NULL);
+                if (id && strcmp(id, tcid) == 0) {
+                    const TriPiJson *fn = tripi_json_get(tc, "function");
+                    if (!fn || fn->type != TRIPI_JSON_OBJECT) fn = tc;
+                    const char *fn_name = tripi_json_get_str(fn, "name", NULL);
+                    if (fn_name && fn_name[0]) found = fn_name;
+                }
+            }
+        }
+        if (found) return found;
+        return tcid;
+    }
+    return "tool";
+}
+
+char *tripi_tools_render_glimmer(
+    const TriPiJson *jmsgs,
+    const TriPiJson *jtools,
+    const TriPiJson *jtool_choice,
+    const TriPiJson *jresponse_format,
+    const char *reasoning_effort,
+    const char *current_date,
+    bool add_generation_prompt,
+    size_t max_msgs,
+    size_t *out_len
+) {
+    if (out_len) *out_len = 0;
+    if (!jmsgs || jmsgs->type != TRIPI_JSON_ARRAY || jmsgs->v.arr.len == 0) return NULL;
+    int strength = glimmer_effort_to_strength(reasoning_effort);
+    if (strength < 0) return NULL;
+
+    size_t total_msgs = jmsgs->v.arr.len;
+    size_t limit = (max_msgs > 0 && max_msgs < total_msgs) ? max_msgs : total_msgs;
+    size_t order_n = 0;
+    size_t *order = tripi_tools_message_order(jmsgs, limit, &order_n);
+    if (!order) return NULL;
+
+    bool include_tools = (jtools && jtools->type == TRIPI_JSON_ARRAY && jtools->v.arr.len > 0 &&
+                          !tool_choice_is_none(jtool_choice));
+    const char *forced_name = include_tools ? tool_choice_forced_name(jtool_choice) : NULL;
+    if (forced_name) {
+        bool any = false;
+        for (size_t i = 0; i < jtools->v.arr.len; i++) {
+            if (tool_matches_filter(jtools->v.arr.items[i], forced_name)) { any = true; break; }
+        }
+        if (!any) forced_name = NULL;
+    }
+
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, 2048u);
+    if (!jb.buf) { free(order); return NULL; }
+
+    /* Extract optional leading system/developer instructions */
+    const TriPiJson *m0 = jmsgs->v.arr.items[order[0]];
+    const char *m0_role = (m0 && m0->type == TRIPI_JSON_OBJECT) ? tripi_json_get_str(m0, "role", "user") : "user";
+    bool has_lead_sys = is_system_role(m0_role);
+    TriPiJsonBuf instr;
+    tripi_jb_init(&instr, 256u);
+    if (has_lead_sys && instr.buf) {
+        TriPiJsonBuf raw_sys;
+        tripi_jb_init(&raw_sys, 256u);
+        if (raw_sys.buf) {
+            glimmer_render_content(tripi_json_get(m0, "content"), &raw_sys);
+            glimmer_rewrite_effort_phrases(raw_sys.buf, raw_sys.len, &instr);
+            tripi_jb_free(&raw_sys);
+        }
+    }
+
+    /* BOS + System block */
+    tripi_jb_puts(&jb,
+        "<|begin_of_text|><|start|>system<|message|>"
+        "You are an open source large language model trained by Meta Superintelligence Labs\n\n"
+        "Knowledge cutoff: 2026-02-28.");
+    if (current_date && current_date[0]) {
+        tripi_jb_puts(&jb, "\n\nCurrent date: ");
+        tripi_jb_puts(&jb, current_date);
+        tripi_jb_putc(&jb, '.');
+    }
+    if (instr.buf && instr.len > 0) {
+        tripi_jb_puts(&jb, "\n\n");
+        tripi_jb_raw(&jb, instr.buf, instr.len);
+    }
+    if (include_tools) {
+        tripi_jb_puts(&jb, "\n\n");
+        glimmer_render_tool_defs(&jb, jtools, forced_name, tool_choice_is_required(jtool_choice));
+    }
+    if (jresponse_format && jresponse_format->type == TRIPI_JSON_OBJECT) {
+        const char *rft = tripi_json_get_str(jresponse_format, "type", "");
+        if (strcmp(rft, "json_schema") == 0) {
+            const TriPiJson *js = tripi_json_get(jresponse_format, "json_schema");
+            const TriPiJson *schema = (js && js->type == TRIPI_JSON_OBJECT) ? tripi_json_get(js, "schema") : NULL;
+            if (schema && schema->type == TRIPI_JSON_OBJECT) {
+                tripi_jb_puts(&jb,
+                    "\n\nIn your final response to the user's latest message the output must adhere to the "
+                    "following json schema: ");
+                glimmer_esc_json_node(&jb, schema);
+            }
+        }
+    }
+    if (!contains_ci(instr.buf ? instr.buf : "", instr.len, "reasoning strength:")) {
+        tripi_jb_printf(&jb, "\n\nReasoning strength: %d.", strength);
+    }
+    tripi_jb_free(&instr);
+    tripi_jb_puts(&jb, "\n\n");
+    glimmer_render_valid_recipients(&jb, jtools, forced_name, include_tools);
+    tripi_jb_puts(&jb, "<|eot|>");
+
+    /* Remaining messages */
+    size_t start_oi = has_lead_sys ? 1u : 0u;
+    for (size_t oi = start_oi; oi < order_n; oi++) {
+        const TriPiJson *m = jmsgs->v.arr.items[order[oi]];
+        if (!m || m->type != TRIPI_JSON_OBJECT) continue;
+        const char *role = tripi_json_get_str(m, "role", "user");
+        const char *next_role = NULL;
+        if (oi + 1u < order_n) {
+            const TriPiJson *nm = jmsgs->v.arr.items[order[oi + 1u]];
+            if (nm && nm->type == TRIPI_JSON_OBJECT) next_role = tripi_json_get_str(nm, "role", "");
+        }
+        const char *end_tok = (next_role && strcmp(next_role, role) == 0) ? "<|eom|>" : "<|eot|>";
+
+        if (is_system_role(role)) {
+            tripi_jb_puts(&jb, "<|start|>");
+            tripi_jb_puts(&jb, role);
+            tripi_jb_puts(&jb, "<|message|>");
+            glimmer_render_content(tripi_json_get(m, "content"), &jb);
+            tripi_jb_puts(&jb, "<|eot|>");
+        } else if (strcmp(role, "user") == 0) {
+            tripi_jb_puts(&jb, "<|start|>user<|message|>");
+            const TriPiJson *jrt = tripi_json_get(m, "render_timestamp");
+            const char *ts = tripi_json_get_str(m, "timestamp", NULL);
+            if (jrt && jrt->type == TRIPI_JSON_BOOL && jrt->v.b && ts && ts[0]) {
+                tripi_jb_putc(&jb, '[');
+                glimmer_esc_header(&jb, ts, strlen(ts));
+                tripi_jb_puts(&jb, "] ");
+            }
+            glimmer_render_content(tripi_json_get(m, "content"), &jb);
+            tripi_jb_puts(&jb, "<|eot|>");
+        } else if (strcmp(role, "tool") == 0) {
+            const char *tname = glimmer_resolve_tool_name(jmsgs, m);
+            tripi_jb_puts(&jb, "<|start|>tool ");
+            glimmer_esc_header(&jb, tname, strlen(tname));
+            tripi_jb_puts(&jb, "<|message|><tool_output name=\"");
+            glimmer_esc_attr(&jb, tname, strlen(tname));
+            tripi_jb_puts(&jb, "\">\n");
+            glimmer_render_content(tripi_json_get(m, "content"), &jb);
+            tripi_jb_puts(&jb, "\n</tool_output><|eot|>");
+        } else if (strcmp(role, "assistant") == 0) {
+            const char *reas = tripi_json_get_str(m, "reasoning_content", NULL);
+            if (!reas || !reas[0]) reas = tripi_json_get_str(m, "reasoning", NULL);
+            if (reas && reas[0]) {
+                tripi_jb_puts(&jb, "<|start|>assistant to=self<|message|>");
+                glimmer_esc(&jb, reas, strlen(reas));
+                tripi_jb_puts(&jb, "<|eom|>");
+            }
+
+            TriPiJsonBuf body;
+            tripi_jb_init(&body, 128u);
+            if (body.buf) glimmer_render_content(tripi_json_get(m, "content"), &body);
+
+            const TriPiJson *jtcs = tripi_json_get(m, "tool_calls");
+            if (jtcs && jtcs->type == TRIPI_JSON_ARRAY && jtcs->v.arr.len > 0) {
+                if (body.buf && body.len > 0) {
+                    tripi_jb_puts(&jb, "<|start|>assistant to=commentary<|message|>");
+                    tripi_jb_raw(&jb, body.buf, body.len);
+                    tripi_jb_puts(&jb, "<|eom|>");
+                }
+                for (size_t ti = 0; ti < jtcs->v.arr.len; ti++) {
+                    const TriPiJson *tc = jtcs->v.arr.items[ti];
+                    if (!tc || tc->type != TRIPI_JSON_OBJECT) continue;
+                    const TriPiJson *fn = tripi_json_get(tc, "function");
+                    if (!fn || fn->type != TRIPI_JSON_OBJECT) fn = tc;
+                    const char *fname = tripi_json_get_str(fn, "name", "");
+                    tripi_jb_puts(&jb, "<|start|>assistant to=");
+                    glimmer_esc_header(&jb, fname, strlen(fname));
+                    tripi_jb_puts(&jb, "<|message|>");
+                    glimmer_render_atem_tc(tc, &jb);
+                    tripi_jb_puts(&jb, (ti + 1u == jtcs->v.arr.len) ? end_tok : "<|eom|>");
+                }
+            } else if ((body.buf && body.len > 0) || !(reas && reas[0])) {
+                const char *recip = tripi_json_get_str(m, "recipient", NULL);
+                if (!recip || !recip[0]) recip = "user";
+                bool end_turn = false;
+                if (strcmp(recip, "user") == 0) {
+                    end_turn = true;
+                } else if (strcmp(recip, "self") == 0 || strcmp(recip, "commentary") == 0) {
+                    end_turn = false;
+                } else {
+                    const TriPiJson *jet = tripi_json_get(m, "end_turn");
+                    if (jet && jet->type == TRIPI_JSON_BOOL) end_turn = jet->v.b;
+                }
+                tripi_jb_puts(&jb, "<|start|>assistant to=");
+                glimmer_esc_header(&jb, recip, strlen(recip));
+                tripi_jb_puts(&jb, "<|message|>");
+                if (body.buf && body.len > 0) tripi_jb_raw(&jb, body.buf, body.len);
+                tripi_jb_puts(&jb, end_turn ? "<|eot|>" : "<|eom|>");
+            }
+            tripi_jb_free(&body);
+        }
+    }
+
+    if (add_generation_prompt) {
+        tripi_jb_puts(&jb, "<|start|>assistant");
+    }
+
+    free(order);
+    if (!jb.buf) return NULL;
+    if (out_len) *out_len = jb.len;
+    return jb.buf;
+}
+
+static bool route_arch_glimmer(const char *a) {
+    return a && (strcmp(a, "muse-glimmer") == 0 || strcmp(a, "muse_glimmer") == 0);
+}
+
 static bool route_arch_qwen35(const char *a) {
     return a && (strcmp(a, "qwen35") == 0 || strcmp(a, "qwen35moe") == 0 ||
                  strcmp(a, "qwen3") == 0 || strcmp(a, "qwen3moe") == 0 ||
@@ -866,6 +1538,56 @@ int tripi_tools_route(
     if (!out) return -1;
     memset(out, 0, sizeof(*out));
     out->format = TRIPI_TOOL_FMT_JSON;
+
+    const char *tid = (template_override && template_override[0]) ? template_override : NULL;
+    bool glimmer = (tid && (strcmp(tid, "muse-glimmer") == 0 || strcmp(tid, "muse_glimmer") == 0 ||
+                            strcmp(tid, "glimmer") == 0)) ||
+                   (!tid && route_arch_glimmer(arch));
+
+    if (glimmer) {
+        const char *fmt = NULL;
+        const char *effort_kw = NULL;
+        if (chat_template_kwargs && chat_template_kwargs->type == TRIPI_JSON_OBJECT) {
+            const TriPiJson *jf = tripi_json_get(chat_template_kwargs, "tool_call_format");
+            if (jf) {
+                if (jf->type != TRIPI_JSON_STRING || !jf->v.str.s) { out->err = 2; return 0; }
+                fmt = jf->v.str.s;
+                if (strcmp(fmt, "atem") != 0 && strcmp(fmt, "xml") != 0) { out->err = 2; return 0; }
+            }
+            const TriPiJson *je = tripi_json_get(chat_template_kwargs, "reasoning_effort");
+            if (je) {
+                if (je->type != TRIPI_JSON_STRING || !je->v.str.s ||
+                    glimmer_effort_to_strength(je->v.str.s) < 0) {
+                    out->err = 2;
+                    return 0;
+                }
+                effort_kw = je->v.str.s;
+            }
+            const TriPiJson *js = tripi_json_get(chat_template_kwargs, "reasoning_strength");
+            if (js) {
+                if (js->type != TRIPI_JSON_STRING || !js->v.str.s ||
+                    glimmer_effort_to_strength(js->v.str.s) < 0) {
+                    out->err = 2;
+                    return 0;
+                }
+                if (effort_kw && strcmp(effort_kw, js->v.str.s) != 0) { out->err = 1; return 0; }
+                effort_kw = js->v.str.s;
+            }
+        }
+        if (reasoning_effort && reasoning_effort[0]) {
+            if (glimmer_effort_to_strength(reasoning_effort) < 0) { out->err = 2; return 0; }
+            if (effort_kw && strcmp(effort_kw, reasoning_effort) != 0) { out->err = 1; return 0; }
+            effort_kw = reasoning_effort;
+        }
+        const char *resolved = effort_kw
+            ? effort_kw
+            : ((enable_thinking_explicit && !request_enable_thinking) ? "low" : "xhigh");
+        out->shell = TRIPI_TOOL_SHELL_GLIMMER;
+        out->format = TRIPI_TOOL_FMT_ATEM;
+        snprintf(out->effort, sizeof(out->effort), "%s", resolved);
+        out->enable_thinking = true;
+        return 0;
+    }
 
     const char *fmt = NULL;
     const char *effort_kw = NULL;
@@ -913,7 +1635,6 @@ int tripi_tools_route(
     snprintf(out->effort, sizeof(out->effort), "%s", resolved_effort);
     out->enable_thinking = strcmp(resolved_effort, "off") != 0;
 
-    const char *tid = (template_override && template_override[0]) ? template_override : NULL;
     bool qwen35 = (tid && strcmp(tid, "qwen35") == 0) || (!tid && route_arch_qwen35(arch));
     bool qwen4  = (tid && strcmp(tid, "qwen4") == 0) || (!tid && arch && strcmp(arch, "qwen4exp") == 0);
 
@@ -1128,7 +1849,6 @@ static int parse_single_tool_call_inner(
     *out_args = jb.buf;
     return 0;
 }
-
 /* ============================================================================
  * Non-Streaming Full Output Parser
  * ============================================================================ */
@@ -1222,6 +1942,269 @@ static int parse_json_tool_call_inner(const char *inner, size_t inner_len,
     return 0;
 }
 
+/* ============================================================================
+ * ATEM XML Tool-Call Parser (<atem:function_calls> / <atem:invoke> / <atem:parameter>)
+ * ============================================================================ */
+static char *xml_unescape_dup(const char *s, size_t len) {
+    char *out = (char *)malloc(len + 1u);
+    if (!out) return NULL;
+    size_t w = 0, i = 0;
+    while (i < len) {
+        if (s[i] == '&') {
+            if (i + 5u <= len && memcmp(s + i, "&amp;", 5u) == 0)       { out[w++] = '&';  i += 5u; continue; }
+            if (i + 6u <= len && memcmp(s + i, "&quot;", 6u) == 0)      { out[w++] = '"';  i += 6u; continue; }
+            if (i + 5u <= len && memcmp(s + i, "&#39;", 5u) == 0)       { out[w++] = '\''; i += 5u; continue; }
+            if (i + 6u <= len && memcmp(s + i, "&apos;", 6u) == 0)      { out[w++] = '\''; i += 6u; continue; }
+            if (i + 4u <= len && memcmp(s + i, "&lt;", 4u) == 0)        { out[w++] = '<';  i += 4u; continue; }
+            if (i + 4u <= len && memcmp(s + i, "&gt;", 4u) == 0)        { out[w++] = '>';  i += 4u; continue; }
+        }
+        out[w++] = s[i++];
+    }
+    out[w] = '\0';
+    return out;
+}
+
+/* Extract name="..." or name='...' attribute from an opening ATEM tag header. */
+static int atem_parse_name_attr(const char *hdr, size_t hdr_len, char **out_name) {
+    *out_name = NULL;
+    const char *cur = hdr;
+    const char *end = hdr + hdr_len;
+    while (cur < end) {
+        const char *np = mem_find(cur, (size_t)(end - cur), "name=", 5u);
+        if (!np) return -1;
+        if (np > hdr && !is_ascii_ws(np[-1])) {
+            cur = np + 5u;
+            continue;
+        }
+        const char *vs = np + 5u;
+        if (vs >= end || (*vs != '"' && *vs != '\'')) {
+            cur = vs;
+            continue;
+        }
+        char q = *vs++;
+        const char *ve = (const char *)memchr(vs, q, (size_t)(end - vs));
+        if (!ve) return -1;
+        if (ve == vs) return -1;
+        *out_name = xml_unescape_dup(vs, (size_t)(ve - vs));
+        return *out_name ? 0 : -1;
+    }
+    return -1;
+}
+
+/* Parse a single <atem:invoke name="...">...</atem:invoke> block. */
+static int parse_single_atem_invoke(
+    const char *inv,
+    size_t inv_len,
+    const TriPiJson *jtools,
+    char **out_name,
+    char **out_args
+) {
+    *out_name = NULL;
+    *out_args = NULL;
+
+    const char *inv_open = mem_find(inv, inv_len, "<atem:invoke", 12u);
+    if (!inv_open) return -1;
+    const char *inv_end = inv + inv_len;
+    const char *hdr_s = inv_open + 12u;
+    const char *hdr_gt = (const char *)memchr(hdr_s, '>', (size_t)(inv_end - hdr_s));
+    if (!hdr_gt) return -1;
+
+    char *fname = NULL;
+    if (atem_parse_name_attr(hdr_s, (size_t)(hdr_gt - hdr_s), &fname) != 0) return -1;
+
+    const char *body_s = hdr_gt + 1u;
+    const char *inv_close = mem_rfind(body_s, (size_t)(inv_end - body_s), "</atem:invoke>", 14u);
+    const char *body_e = inv_close ? inv_close : inv_end;
+
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, 256u);
+    if (!jb.buf) { free(fname); return -1; }
+    tripi_jb_putc(&jb, '{');
+
+    int n_params = 0;
+    const char *cur = body_s;
+    while (cur < body_e) {
+        const char *p_open = mem_find(cur, (size_t)(body_e - cur), "<atem:parameter", 15u);
+        if (!p_open) break;
+        const char *ph_s = p_open + 15u;
+        const char *p_gt = (const char *)memchr(ph_s, '>', (size_t)(body_e - ph_s));
+        if (!p_gt) break;
+
+        char *pkey = NULL;
+        int pk_rc = atem_parse_name_attr(ph_s, (size_t)(p_gt - ph_s), &pkey);
+        const char *val_s = p_gt + 1u;
+        const char *p_close = mem_find(val_s, (size_t)(body_e - val_s), "</atem:parameter>", 17u);
+        if (!p_close) { free(pkey); break; }
+
+        if (pk_rc == 0 && pkey && pkey[0]) {
+            if (n_params > 0) tripi_jb_putc(&jb, ',');
+            tripi_jb_str(&jb, pkey, strlen(pkey));
+            tripi_jb_putc(&jb, ':');
+            const char *stype = lookup_param_schema_type(jtools, fname, pkey);
+            /* ATEM preserves exact whitespace for string values (no newline stripping). */
+            emit_param_json_value(&jb, val_s, (size_t)(p_close - val_s), stype);
+            n_params++;
+        }
+        free(pkey);
+        cur = p_close + 17u;
+    }
+
+    tripi_jb_putc(&jb, '}');
+    if (!jb.buf) { free(fname); return -1; }
+    *out_name = fname;
+    *out_args = jb.buf;
+    return 0;
+}
+
+static int append_parsed_call(
+    TriPiToolParseResult *out,
+    int *cap,
+    uint64_t req_seq,
+    char *fname,
+    char *fargs
+) {
+    if (out->n_calls >= *cap) {
+        int ncap = *cap ? (*cap * 2) : 4;
+        TriPiParsedToolCall *nc = (TriPiParsedToolCall *)realloc(
+            out->calls, (size_t)ncap * sizeof(TriPiParsedToolCall));
+        if (!nc) {
+            free(fname);
+            free(fargs);
+            return -1;
+        }
+        out->calls = nc;
+        *cap = ncap;
+    }
+    char idbuf[64];
+    snprintf(idbuf, sizeof(idbuf), "call_%llu_%d", (unsigned long long)req_seq, out->n_calls);
+    out->calls[out->n_calls].id        = strdup(idbuf);
+    out->calls[out->n_calls].name      = fname;
+    out->calls[out->n_calls].arguments = fargs;
+    out->n_calls++;
+    return 0;
+}
+
+/* Parse all <atem:invoke>...</atem:invoke> blocks inside <atem:function_calls>...</atem:function_calls>.
+ * Returns number of valid invokes seen (>0), 0 if malformed/none, or -1 on OOM.
+ */
+static int parse_atem_block_calls(
+    const char *inner,
+    size_t inner_len,
+    const TriPiJson *jtools,
+    uint64_t req_seq,
+    int max_calls,
+    TriPiToolParseResult *out,
+    int *cap
+) {
+    int found = 0;
+    const char *cur = inner;
+    const char *end = inner + inner_len;
+    while (cur < end) {
+        const char *inv_open = mem_find(cur, (size_t)(end - cur), "<atem:invoke", 12u);
+        if (!inv_open) break;
+        const char *inv_close = mem_find(inv_open + 12u, (size_t)(end - (inv_open + 12u)), "</atem:invoke>", 14u);
+        if (!inv_close) break;
+        const char *inv_end = inv_close + 14u;
+        char *fname = NULL, *fargs = NULL;
+        if (parse_single_atem_invoke(inv_open, (size_t)(inv_end - inv_open), jtools, &fname, &fargs) == 0) {
+            found++;
+            if (max_calls <= 0 || out->n_calls < max_calls) {
+                if (append_parsed_call(out, cap, req_seq, fname, fargs) != 0) return -1;
+            } else {
+                free(fname);
+                free(fargs);
+            }
+        }
+        cur = inv_end;
+    }
+    return found;
+}
+
+static int parse_body_tools_and_text(
+    const char *cur,
+    const char *end,
+    const TriPiJson *jtools,
+    uint64_t req_seq,
+    int max_calls,
+    TriPiToolParseResult *out,
+    int *cap,
+    TriPiJsonBuf *cbuf
+) {
+    while (cur < end) {
+        const char *tc_open   = mem_find(cur, (size_t)(end - cur), "<tool_call>", 11u);
+        const char *atem_open = mem_find(cur, (size_t)(end - cur), "<atem:function_calls>", 21u);
+        if (!tc_open && !atem_open) {
+            tripi_jb_raw(cbuf, cur, (size_t)(end - cur));
+            break;
+        }
+        bool is_atem = (atem_open && (!tc_open || atem_open < tc_open));
+        if (is_atem) {
+            if (atem_open > cur) tripi_jb_raw(cbuf, cur, (size_t)(atem_open - cur));
+            const char *inner_s = atem_open + 21u;
+            const char *atem_close = mem_find(inner_s, (size_t)(end - inner_s), "</atem:function_calls>", 22u);
+            if (!atem_close) {
+                tripi_jb_raw(cbuf, atem_open, (size_t)(end - atem_open));
+                break;
+            }
+            int rc = parse_atem_block_calls(inner_s, (size_t)(atem_close - inner_s),
+                                            jtools, req_seq, max_calls, out, cap);
+            if (rc < 0) return -1;
+            if (rc == 0) {
+                tripi_jb_raw(cbuf, atem_open, (size_t)((atem_close + 22u) - atem_open));
+            }
+            cur = atem_close + 22u;
+        } else {
+            if (tc_open > cur) tripi_jb_raw(cbuf, cur, (size_t)(tc_open - cur));
+            const char *inner_s = tc_open + 11u;
+            const char *tc_close = mem_find(inner_s, (size_t)(end - inner_s), "</tool_call>", 12u);
+            if (!tc_close) {
+                tripi_jb_raw(cbuf, tc_open, (size_t)(end - tc_open));
+                break;
+            }
+            if (max_calls <= 0 || out->n_calls < max_calls) {
+                char *fname = NULL, *fargs = NULL;
+                const char *tscan = NULL;
+                size_t tlen = 0;
+                trim_span(inner_s, (size_t)(tc_close - inner_s), &tscan, &tlen);
+                int parsed = (tlen > 0 && tscan[0] == '{')
+                    ? parse_json_tool_call_inner(inner_s, (size_t)(tc_close - inner_s), &fname, &fargs)
+                    : parse_single_tool_call_inner(inner_s, (size_t)(tc_close - inner_s), jtools, &fname, &fargs);
+                if (parsed == 0) {
+                    if (append_parsed_call(out, cap, req_seq, fname, fargs) != 0) return -1;
+                } else {
+                    tripi_jb_raw(cbuf, tc_open, (size_t)((tc_close + 12u) - tc_open));
+                }
+            }
+            cur = tc_close + 12u;
+        }
+    }
+    return 0;
+}
+
+static bool glimmer_looks_like_envelope(const char *s, size_t len) {
+    size_t i = 0;
+    while (i < len && is_ascii_ws(s[i])) i++;
+    if (i >= len) return false;
+    bool has_hdr = false;
+    if (i + 3u <= len && memcmp(s + i, "to=", 3u) == 0) has_hdr = true;
+    else if (i + 18u <= len && memcmp(s + i, "<|start|>assistant", 18u) == 0) has_hdr = true;
+    if (!has_hdr) return false;
+    return mem_find(s + i, len - i, "<|message|>", 11u) != NULL;
+}
+
+static void glimmer_extract_recipient(const char *hdr, size_t hlen, char *out, size_t cap) {
+    out[0] = '\0';
+    const char *tp = mem_find(hdr, hlen, "to=", 3u);
+    if (!tp) return;
+    const char *rs = tp + 3u;
+    const char *ts = NULL;
+    size_t tl = 0;
+    trim_span(rs, (size_t)((hdr + hlen) - rs), &ts, &tl);
+    if (tl >= cap) tl = cap - 1u;
+    if (tl > 0) memcpy(out, ts, tl);
+    out[tl] = '\0';
+}
+
 int tripi_tools_parse_output(
     const char *text,
     size_t len,
@@ -1233,6 +2216,65 @@ int tripi_tools_parse_output(
     if (!out) return -1;
     memset(out, 0, sizeof(*out));
     if (!text || len == 0) return 0;
+
+    /* 0. Muse Glimmer multi-message envelope: to=self / to=commentary / to=<tool> / to=user */
+    if (glimmer_looks_like_envelope(text, len)) {
+        TriPiJsonBuf rbuf, cbuf;
+        tripi_jb_init(&rbuf, 256u);
+        tripi_jb_init(&cbuf, len + 16u);
+        if (!rbuf.buf || !cbuf.buf) {
+            tripi_jb_free(&rbuf);
+            tripi_jb_free(&cbuf);
+            return -1;
+        }
+        int cap = 0;
+        const char *cur = text;
+        const char *end = text + len;
+        while (cur < end) {
+            const char *msg_tok = mem_find(cur, (size_t)(end - cur), "<|message|>", 11u);
+            if (!msg_tok) break;
+            char recip[128];
+            glimmer_extract_recipient(cur, (size_t)(msg_tok - cur), recip, sizeof(recip));
+            const char *body_s = msg_tok + 11u;
+            const char *eom = mem_find(body_s, (size_t)(end - body_s), "<|eom|>", 7u);
+            const char *nxt = mem_find(body_s, (size_t)(end - body_s), "<|start|>", 9u);
+            const char *body_e = end;
+            size_t skip = 0;
+            if (eom && (!nxt || eom < nxt)) { body_e = eom; skip = 7u; }
+            else if (nxt) { body_e = nxt; skip = 0; }
+
+            if (strcmp(recip, "self") == 0) {
+                const char *ts = NULL;
+                size_t tl = 0;
+                trim_span(body_s, (size_t)(body_e - body_s), &ts, &tl);
+                if (tl > 0) {
+                    if (rbuf.len > 0) tripi_jb_putc(&rbuf, '\n');
+                    tripi_jb_raw(&rbuf, ts, tl);
+                }
+            } else {
+                if (parse_body_tools_and_text(body_s, body_e, jtools, req_seq, max_calls,
+                                              out, &cap, &cbuf) != 0) {
+                    tripi_jb_free(&rbuf);
+                    tripi_jb_free(&cbuf);
+                    tripi_tool_parse_result_free(out);
+                    return -1;
+                }
+            }
+            cur = body_e + skip;
+        }
+        if (rbuf.len > 0) out->reasoning_content = dup_span(rbuf.buf, rbuf.len);
+        if (out->n_calls > 0) {
+            const char *ts = NULL;
+            size_t tl = 0;
+            trim_span(cbuf.buf, cbuf.len, &ts, &tl);
+            if (tl > 0) out->content = dup_span(ts, tl);
+        } else if (cbuf.len > 0) {
+            out->content = dup_span(cbuf.buf, cbuf.len);
+        }
+        tripi_jb_free(&rbuf);
+        tripi_jb_free(&cbuf);
+        return 0;
+    }
 
     /* 1. Extract optional <think>...</think> prefix */
     const char *cur = text;
@@ -1249,64 +2291,16 @@ int tripi_tools_parse_output(
         while (cur < end && (*cur == '\n' || *cur == '\r')) cur++;
     }
 
-    /* 2. Scan for <tool_call>...</tool_call> blocks and collect any surrounding text */
+    /* 2. Scan for <tool_call> and <atem:function_calls> blocks and collect surrounding text */
     TriPiJsonBuf cbuf;
     tripi_jb_init(&cbuf, (size_t)(end - cur) + 16u);
     if (!cbuf.buf) { tripi_tool_parse_result_free(out); return -1; }
 
     int cap = 0;
-    while (cur < end) {
-        const char *tc_open = mem_find(cur, (size_t)(end - cur), "<tool_call>", 11u);
-        if (!tc_open) {
-            tripi_jb_raw(&cbuf, cur, (size_t)(end - cur));
-            break;
-        }
-        if (tc_open > cur) {
-            tripi_jb_raw(&cbuf, cur, (size_t)(tc_open - cur));
-        }
-        const char *inner_s = tc_open + 11u;
-        const char *tc_close = mem_find(inner_s, (size_t)(end - inner_s), "</tool_call>", 12u);
-        if (!tc_close) {
-            /* Unclosed block: preserve as raw text rather than silently dropping */
-            tripi_jb_raw(&cbuf, tc_open, (size_t)(end - tc_open));
-            break;
-        }
-
-        if (max_calls <= 0 || out->n_calls < max_calls) {
-            char *fname = NULL, *fargs = NULL;
-            const char *tscan = NULL;
-            size_t tlen = 0;
-            trim_span(inner_s, (size_t)(tc_close - inner_s), &tscan, &tlen);
-            int parsed = (tlen > 0 && tscan[0] == '{')
-                ? parse_json_tool_call_inner(inner_s, (size_t)(tc_close - inner_s), &fname, &fargs)
-                : parse_single_tool_call_inner(inner_s, (size_t)(tc_close - inner_s), jtools, &fname, &fargs);
-            if (parsed == 0) {
-                if (out->n_calls >= cap) {
-                    int ncap = cap ? cap * 2 : 4;
-                    TriPiParsedToolCall *nc = (TriPiParsedToolCall *)realloc(
-                        out->calls, (size_t)ncap * sizeof(TriPiParsedToolCall));
-                    if (!nc) {
-                        free(fname);
-                        free(fargs);
-                        tripi_jb_free(&cbuf);
-                        tripi_tool_parse_result_free(out);
-                        return -1;
-                    }
-                    out->calls = nc;
-                    cap = ncap;
-                }
-                char idbuf[64];
-                snprintf(idbuf, sizeof(idbuf), "call_%llu_%d", (unsigned long long)req_seq, out->n_calls);
-                out->calls[out->n_calls].id        = strdup(idbuf);
-                out->calls[out->n_calls].name      = fname;
-                out->calls[out->n_calls].arguments = fargs;
-                out->n_calls++;
-            } else {
-                /* Malformed <tool_call> block: preserve as text */
-                tripi_jb_raw(&cbuf, tc_open, (size_t)((tc_close + 12u) - tc_open));
-            }
-        }
-        cur = tc_close + 12u;
+    if (parse_body_tools_and_text(cur, end, jtools, req_seq, max_calls, out, &cap, &cbuf) != 0) {
+        tripi_jb_free(&cbuf);
+        tripi_tool_parse_result_free(out);
+        return -1;
     }
 
     if (out->n_calls > 0) {
@@ -1555,9 +2549,12 @@ void tripi_format_error(TriPiJsonBuf *jb, const char *type, const char *code,
  * Incremental SSE Streaming Tool-Call Parser
  * ============================================================================ */
 enum {
-    TS_STATE_THINK     = 0,
-    TS_STATE_TEXT      = 1,
-    TS_STATE_TOOL_CALL = 2,
+    TS_STATE_THINK         = 0,
+    TS_STATE_TEXT          = 1,
+    TS_STATE_TOOL_CALL     = 2,
+    TS_STATE_ATEM_CALL     = 3,
+    TS_STATE_GLIMMER_HDR   = 4,
+    TS_STATE_GLIMMER_THINK = 5,
 };
 
 static void ts_buf_append(TriPiToolStreamParser *p, const char *s, size_t n) {
@@ -1623,6 +2620,13 @@ void tripi_tool_stream_init(
     p->state       = starts_in_think ? TS_STATE_THINK : TS_STATE_TEXT;
     p->cb          = cb;
     p->cb_user     = cb_user;
+}
+
+void tripi_tool_stream_set_glimmer(TriPiToolStreamParser *p, bool enable) {
+    if (!p) return;
+    p->glimmer_mode = enable;
+    p->glimmer_in_tool = false;
+    if (enable) p->state = TS_STATE_GLIMMER_HDR;
 }
 
 /* Scan one JSON string starting at buf[i] == '"'.
@@ -1704,6 +2708,52 @@ static void ts_pump(TriPiToolStreamParser *p) {
     for (;;) {
         if (p->buf_len == 0) return;
 
+        if (p->state == TS_STATE_GLIMMER_HDR) {
+            const char *msg_tok = mem_find(p->buf, p->buf_len, "<|message|>", 11u);
+            if (msg_tok) {
+                char recip[128];
+                glimmer_extract_recipient(p->buf, (size_t)(msg_tok - p->buf), recip, sizeof(recip));
+                ts_buf_consume(p, (size_t)((msg_tok + 11u) - p->buf));
+                if (strcmp(recip, "self") == 0) {
+                    p->state = TS_STATE_GLIMMER_THINK;
+                    p->glimmer_in_tool = false;
+                } else if (strcmp(recip, "user") == 0 || strcmp(recip, "commentary") == 0 || !recip[0]) {
+                    p->state = TS_STATE_TEXT;
+                    p->glimmer_in_tool = false;
+                } else {
+                    p->state = TS_STATE_TEXT;
+                    p->glimmer_in_tool = true;
+                }
+                continue;
+            }
+            /* Safety fallback if non-envelope text or bare ATEM call arrives */
+            if (mem_find(p->buf, p->buf_len, "<atem:function_calls>", 21u) != NULL ||
+                memchr(p->buf, '\n', p->buf_len) != NULL) {
+                p->state = TS_STATE_TEXT;
+                p->glimmer_in_tool = false;
+                continue;
+            }
+            return;
+        }
+
+        if (p->state == TS_STATE_GLIMMER_THINK) {
+            const char *eom = mem_find(p->buf, p->buf_len, "<|eom|>", 7u);
+            if (eom) {
+                size_t before = (size_t)(eom - p->buf);
+                if (before > 0) ts_emit_text(p, TRIPI_SSE_DELTA_REASONING, p->buf, before);
+                ts_buf_consume(p, before + 7u);
+                p->state = TS_STATE_GLIMMER_HDR;
+                continue;
+            }
+            size_t hold = partial_tag_suffix(p->buf, p->buf_len, "<|eom|>", 7u);
+            size_t emit = p->buf_len - hold;
+            if (emit > 0) {
+                ts_emit_text(p, TRIPI_SSE_DELTA_REASONING, p->buf, emit);
+                ts_buf_consume(p, emit);
+            }
+            return;
+        }
+
         if (p->state == TS_STATE_THINK) {
             const char *close_t = mem_find(p->buf, p->buf_len, "</think>", 8u);
             if (close_t) {
@@ -1732,17 +2782,27 @@ static void ts_pump(TriPiToolStreamParser *p) {
                 p->skip_leading_nl = false;
             }
 
-            if (!p->parse_tools) {
+            if (!p->parse_tools && !p->glimmer_mode) {
                 ts_emit_text(p, TRIPI_SSE_DELTA_CONTENT, p->buf, p->buf_len);
                 ts_buf_consume(p, p->buf_len);
                 return;
             }
 
-            const char *tc_open = mem_find(p->buf, p->buf_len, "<tool_call>", 11u);
-            if (tc_open) {
-                size_t before = (size_t)(tc_open - p->buf);
-                /* Trim pure whitespace between consecutive tool calls */
-                if (p->n_tool_calls > 0) {
+            const char *tc_open   = p->parse_tools ? mem_find(p->buf, p->buf_len, "<tool_call>", 11u) : NULL;
+            const char *atem_open = p->parse_tools ? mem_find(p->buf, p->buf_len, "<atem:function_calls>", 21u) : NULL;
+            const char *eom_tok   = p->glimmer_mode ? mem_find(p->buf, p->buf_len, "<|eom|>", 7u) : NULL;
+            const char *start_tok = p->glimmer_mode ? mem_find(p->buf, p->buf_len, "<|start|>", 9u) : NULL;
+
+            const char *earliest = NULL;
+            int kind = 0; /* 1=tc, 2=atem, 3=eom, 4=start */
+            if (tc_open) { earliest = tc_open; kind = 1; }
+            if (atem_open && (!earliest || atem_open < earliest)) { earliest = atem_open; kind = 2; }
+            if (eom_tok && (!earliest || eom_tok < earliest)) { earliest = eom_tok; kind = 3; }
+            if (start_tok && (!earliest || start_tok < earliest)) { earliest = start_tok; kind = 4; }
+
+            if (earliest) {
+                size_t before = (size_t)(earliest - p->buf);
+                if (p->n_tool_calls > 0 || p->glimmer_in_tool) {
                     const char *ts = NULL;
                     size_t tl = 0;
                     trim_span(p->buf, before, &ts, &tl);
@@ -1750,18 +2810,46 @@ static void ts_pump(TriPiToolStreamParser *p) {
                 } else if (before > 0) {
                     ts_emit_text(p, TRIPI_SSE_DELTA_CONTENT, p->buf, before);
                 }
-                ts_buf_consume(p, before + 11u);
-                p->state = TS_STATE_TOOL_CALL;
-                p->body_kind = 0;
-                p->emitted_head = false;
-                p->cur_id[0] = '\0';
-                p->cur_name[0] = '\0';
+                if (kind == 1) {
+                    ts_buf_consume(p, before + 11u);
+                    p->state = TS_STATE_TOOL_CALL;
+                    p->body_kind = 0;
+                    p->emitted_head = false;
+                    p->cur_id[0] = '\0';
+                    p->cur_name[0] = '\0';
+                } else if (kind == 2) {
+                    ts_buf_consume(p, before + 21u);
+                    p->state = TS_STATE_ATEM_CALL;
+                    p->emitted_head = false;
+                    p->cur_id[0] = '\0';
+                    p->cur_name[0] = '\0';
+                } else if (kind == 3) {
+                    ts_buf_consume(p, before + 7u);
+                    p->state = TS_STATE_GLIMMER_HDR;
+                    p->glimmer_in_tool = false;
+                } else {
+                    ts_buf_consume(p, before);
+                    p->state = TS_STATE_GLIMMER_HDR;
+                    p->glimmer_in_tool = false;
+                }
                 continue;
             }
 
-            size_t hold = partial_tag_suffix(p->buf, p->buf_len, "<tool_call>", 11u);
-            /* If we already emitted a tool call, hold whitespace so inter-call newlines don't leak as content */
-            if (p->n_tool_calls > 0) {
+            size_t hold = 0;
+            if (p->parse_tools) {
+                size_t h1 = partial_tag_suffix(p->buf, p->buf_len, "<tool_call>", 11u);
+                size_t h2 = partial_tag_suffix(p->buf, p->buf_len, "<atem:function_calls>", 21u);
+                if (h1 > hold) hold = h1;
+                if (h2 > hold) hold = h2;
+            }
+            if (p->glimmer_mode) {
+                size_t h3 = partial_tag_suffix(p->buf, p->buf_len, "<|eom|>", 7u);
+                size_t h4 = partial_tag_suffix(p->buf, p->buf_len, "<|start|>", 9u);
+                if (h3 > hold) hold = h3;
+                if (h4 > hold) hold = h4;
+            }
+            /* If we already emitted a tool call or are inside a tool message, hold pure whitespace */
+            if (p->n_tool_calls > 0 || p->glimmer_in_tool) {
                 bool all_ws = true;
                 for (size_t i = 0; i < p->buf_len - hold; i++) {
                     if (!is_ascii_ws(p->buf[i])) { all_ws = false; break; }
@@ -1772,6 +2860,78 @@ static void ts_pump(TriPiToolStreamParser *p) {
             if (emit > 0) {
                 ts_emit_text(p, TRIPI_SSE_DELTA_CONTENT, p->buf, emit);
                 ts_buf_consume(p, emit);
+            }
+            return;
+        }
+
+        if (p->state == TS_STATE_ATEM_CALL) {
+            bool allowed = (p->max_calls <= 0 || p->n_tool_calls < p->max_calls);
+            const char *fc_close = mem_find(p->buf, p->buf_len, "</atem:function_calls>", 22u);
+            size_t scan_lim = fc_close ? (size_t)(fc_close - p->buf) : p->buf_len;
+
+            if (allowed && !p->emitted_head) {
+                const char *inv_open = mem_find(p->buf, scan_lim, "<atem:invoke", 12u);
+                if (inv_open) {
+                    const char *hs = inv_open + 12u;
+                    const char *gt = (const char *)memchr(hs, '>', (size_t)((p->buf + scan_lim) - hs));
+                    if (gt) {
+                        char *fname = NULL;
+                        if (atem_parse_name_attr(hs, (size_t)(gt - hs), &fname) == 0 &&
+                            fname && strlen(fname) < sizeof(p->cur_name)) {
+                            snprintf(p->cur_name, sizeof(p->cur_name), "%s", fname);
+                            snprintf(p->cur_id, sizeof(p->cur_id), "call_%llu_%d",
+                                     (unsigned long long)p->req_seq, p->n_tool_calls);
+                            p->emitted_head = true;
+                            ts_emit_tool_head(p);
+                        }
+                        free(fname);
+                    }
+                }
+            }
+
+            const char *inv_close = mem_find(p->buf, scan_lim, "</atem:invoke>", 14u);
+            if (inv_close) {
+                size_t inv_end_off = (size_t)((inv_close + 14u) - p->buf);
+                if (allowed) {
+                    char *fname = NULL, *fargs = NULL;
+                    if (parse_single_atem_invoke(p->buf, inv_end_off, p->jtools, &fname, &fargs) == 0) {
+                        if (!p->emitted_head) {
+                            snprintf(p->cur_id, sizeof(p->cur_id), "call_%llu_%d",
+                                     (unsigned long long)p->req_seq, p->n_tool_calls);
+                            snprintf(p->cur_name, sizeof(p->cur_name), "%s", fname);
+                            p->emitted_head = true;
+                            ts_emit_tool_head(p);
+                        }
+                        if (p->cb && fargs) {
+                            TriPiSseDelta da;
+                            memset(&da, 0, sizeof(da));
+                            da.kind = TRIPI_SSE_DELTA_TOOL_ARGS;
+                            da.tool_index = p->n_tool_calls;
+                            da.id = p->cur_id;
+                            da.name = p->cur_name;
+                            da.data = fargs;
+                            da.len = strlen(fargs);
+                            p->cb(&da, p->cb_user);
+                        }
+                        p->n_tool_calls++;
+                        free(fname);
+                        free(fargs);
+                    }
+                }
+                ts_buf_consume(p, inv_end_off);
+                p->emitted_head = false;
+                p->cur_id[0] = '\0';
+                p->cur_name[0] = '\0';
+                continue;
+            }
+
+            if (fc_close) {
+                ts_buf_consume(p, scan_lim + 22u);
+                p->state = TS_STATE_TEXT;
+                p->emitted_head = false;
+                p->cur_id[0] = '\0';
+                p->cur_name[0] = '\0';
+                continue;
             }
             return;
         }
@@ -1889,10 +3049,10 @@ void tripi_tool_stream_feed(TriPiToolStreamParser *p, const char *piece, size_t 
 
 void tripi_tool_stream_finish(TriPiToolStreamParser *p) {
     if (!p || p->buf_len == 0) return;
-    if (p->state == TS_STATE_THINK) {
+    if (p->state == TS_STATE_THINK || p->state == TS_STATE_GLIMMER_THINK) {
         ts_emit_text(p, TRIPI_SSE_DELTA_REASONING, p->buf, p->buf_len);
     } else if (p->state == TS_STATE_TEXT) {
-        if (p->n_tool_calls > 0) {
+        if (p->n_tool_calls > 0 || p->glimmer_in_tool) {
             const char *ts = NULL;
             size_t tl = 0;
             trim_span(p->buf, p->buf_len, &ts, &tl);
@@ -1902,6 +3062,9 @@ void tripi_tool_stream_finish(TriPiToolStreamParser *p) {
         }
     } else if (p->state == TS_STATE_TOOL_CALL && !p->emitted_head) {
         ts_emit_text(p, TRIPI_SSE_DELTA_CONTENT, "<tool_call>", 11u);
+        ts_emit_text(p, TRIPI_SSE_DELTA_CONTENT, p->buf, p->buf_len);
+    } else if (p->state == TS_STATE_ATEM_CALL && !p->emitted_head) {
+        ts_emit_text(p, TRIPI_SSE_DELTA_CONTENT, "<atem:function_calls>", 21u);
         ts_emit_text(p, TRIPI_SSE_DELTA_CONTENT, p->buf, p->buf_len);
     }
     ts_buf_consume(p, p->buf_len);

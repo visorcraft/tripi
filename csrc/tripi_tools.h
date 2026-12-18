@@ -38,6 +38,7 @@ char *tripi_tools_render_qwen35(
 typedef enum {
     TRIPI_TOOL_FMT_JSON = 0,
     TRIPI_TOOL_FMT_XML  = 1,
+    TRIPI_TOOL_FMT_ATEM = 2,
 } TriPiToolFormat;
 
 char *tripi_tools_render_qwen4(
@@ -61,11 +62,28 @@ char *tripi_tools_render_json_chatml(
     size_t *out_len
 );
 
+/* Render OpenAI messages + optional tools using the Muse Glimmer 1.5 chat template.
+ * - reasoning_effort: "low" (8), "medium" (32), "high" (256), "xhigh" (512), or NULL/"xhigh" default.
+ * - current_date: optional YYYY-MM-DD string (may be NULL).
+ */
+char *tripi_tools_render_glimmer(
+    const TriPiJson *jmsgs,
+    const TriPiJson *jtools,
+    const TriPiJson *jtool_choice,
+    const TriPiJson *jresponse_format,
+    const char *reasoning_effort,
+    const char *current_date,
+    bool add_generation_prompt,
+    size_t max_msgs,
+    size_t *out_len
+);
+
 typedef enum {
-    TRIPI_TOOL_SHELL_LEGACY = 0, /* tripi_chat_render */
-    TRIPI_TOOL_SHELL_QWEN35 = 1,
-    TRIPI_TOOL_SHELL_QWEN4  = 2,
-    TRIPI_TOOL_SHELL_CHATML = 3, /* tripi_tools_render_json_chatml */
+    TRIPI_TOOL_SHELL_LEGACY  = 0, /* tripi_chat_render */
+    TRIPI_TOOL_SHELL_QWEN35  = 1,
+    TRIPI_TOOL_SHELL_QWEN4   = 2,
+    TRIPI_TOOL_SHELL_CHATML  = 3, /* tripi_tools_render_json_chatml */
+    TRIPI_TOOL_SHELL_GLIMMER = 4, /* tripi_tools_render_glimmer */
 } TriPiToolShell;
 
 typedef struct {
@@ -166,6 +184,8 @@ typedef struct {
     size_t           buf_cap;
     TriPiSseDeltaCb  cb;
     void            *cb_user;
+    bool             glimmer_mode;
+    bool             glimmer_in_tool;
 } TriPiToolStreamParser;
 
 void tripi_tool_stream_init(
@@ -178,6 +198,7 @@ void tripi_tool_stream_init(
     TriPiSseDeltaCb cb,
     void *cb_user
 );
+void tripi_tool_stream_set_glimmer(TriPiToolStreamParser *p, bool enable);
 void tripi_tool_stream_feed(TriPiToolStreamParser *p, const char *piece, size_t len);
 void tripi_tool_stream_finish(TriPiToolStreamParser *p);
 void tripi_tool_stream_free(TriPiToolStreamParser *p);

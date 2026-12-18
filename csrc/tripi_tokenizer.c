@@ -25,12 +25,14 @@ static const char *const KNOWN_SPECIALS[] = {
     "<|vision_start|>", "<|vision_end|>", "<|image_pad|>", "<|video_pad|>",
     "<|image>", "<|image|>", "<image|>", "<|video>", "<video|>",
     "<|start|>", "<|end|>", "<|message|>", "<|channel|>", "<|return|>", "<|call|>",
+    "<|eot|>", "<|eom|>", "<|finetune_right_pad|>", "<|patch|>",
+    "<|image_start|>", "<|image_end|>", "<|vid_start|>", "<|vid_end|>", "<|vid_frame_separator|>",
     "<bos>", "<eos>", "<s>", "</s>",
     NULL
 };
 
 static const char *const KNOWN_EOS_STRS[] = {
-    "<|im_end|>", "<|endoftext|>", "<|end_of_text|>", "<|eot_id|>",
+    "<|im_end|>", "<|endoftext|>", "<|end_of_text|>", "<|eot_id|>", "<|eot|>",
     "<end_of_turn>", "<turn|>", "<|return|>", "</s>", "<eos>",
     NULL
 };
@@ -55,7 +57,9 @@ typedef struct {
 
 struct TriPiTokenizer {
     char          arch[64];
+    char          pre[64];
     TriPiTokMode  mode;
+    bool          use_inkling2_pre;
     int32_t       vocab_size;
 
     /* Owned contiguous token strings (copied from GGUF so tokenizer is independent of GGUF lifetime) */
@@ -263,7 +267,8 @@ static bool str_in_list(const char *s, const char *const *lst) {
 
 static bool arch_default_add_bos(const char *arch, TriPiTokMode mode) {
     if (strcmp(arch, "llama") == 0 || strcmp(arch, "gemma4") == 0 || strcmp(arch, "ernie4_5") == 0 ||
-        strcmp(arch, "nanbeige") == 0 || strcmp(arch, "zaya1") == 0) return true;
+        strcmp(arch, "nanbeige") == 0 || strcmp(arch, "zaya1") == 0 ||
+        strcmp(arch, "muse-glimmer") == 0 || strcmp(arch, "muse_glimmer") == 0) return true;
     if (strcmp(arch, "qwen2") == 0 || strcmp(arch, "qwen3") == 0 || strcmp(arch, "qwen3moe") == 0 ||
         strcmp(arch, "qwen35") == 0 || strcmp(arch, "qwen35moe") == 0 || strcmp(arch, "qwen4exp") == 0 ||
         strcmp(arch, "quokka") == 0 || strcmp(arch, "smallthinker") == 0 || strcmp(arch, "lfm2moe") == 0 ||
@@ -286,6 +291,12 @@ TriPiTokenizer *tripi_tok_from_gguf(const TriPiGguf *g) {
     if (!tok) return NULL;
     snprintf(tok->arch, sizeof(tok->arch), "%s", tripi_gguf_arch(g));
     for (char *p = tok->arch; *p; p++) *p = (char)tolower((unsigned char)*p);
+    snprintf(tok->pre, sizeof(tok->pre), "%s", tripi_gguf_get_str(g, "tokenizer.ggml.pre", ""));
+    for (char *p = tok->pre; *p; p++) *p = (char)tolower((unsigned char)*p);
+    tok->use_inkling2_pre = (strcmp(tok->pre, "inkling2") == 0 ||
+                             strcmp(tok->pre, "llama4") == 0 ||
+                             strcmp(tok->arch, "muse-glimmer") == 0 ||
+                             strcmp(tok->arch, "muse_glimmer") == 0);
 
     int32_t V = (int32_t)kv_tok->v.arr.count;
     tok->vocab_size = V;
@@ -511,6 +522,13 @@ TriPiTokenizer *tripi_tok_from_gguf(const TriPiGguf *g) {
             tok->special_first_byte[(uint8_t)sp[0]] = 1;
             if (str_in_list(sp, PRESERVE_IN_TEXT)) {
                 tok->skip_decode_id[i] = 0;
+            } else if ((strcmp(tok->pre, "inkling2") == 0 ||
+                        strcmp(tok->arch, "muse-glimmer") == 0 ||
+                        strcmp(tok->arch, "muse_glimmer") == 0) &&
+                       (strcmp(sp, "<|start|>") == 0 ||
+                        strcmp(sp, "<|message|>") == 0 ||
+                        strcmp(sp, "<|eom|>") == 0)) {
+                tok->skip_decode_id[i] = 0;
             } else if (str_in_list(sp, KNOWN_SPECIALS)) {
                 tok->skip_decode_id[i] = 1;
             }
@@ -667,6 +685,7 @@ int32_t      tripi_tok_unk_id(const TriPiTokenizer *tok) { return tok ? tok->unk
 int32_t      tripi_tok_mask_id(const TriPiTokenizer *tok) { return tok ? tok->mask_id : -1; }
 bool         tripi_tok_add_bos_default(const TriPiTokenizer *tok) { return tok ? tok->add_bos : false; }
 const char  *tripi_tok_arch(const TriPiTokenizer *tok) { return tok ? tok->arch : ""; }
+const char  *tripi_tok_pre(const TriPiTokenizer *tok)  { return tok ? tok->pre : ""; }
 
 bool tripi_tok_is_eos(const TriPiTokenizer *tok, int32_t id) {
     if (!tok || id < 0 || id >= tok->vocab_size) return false;
@@ -1107,12 +1126,288 @@ static size_t next_bpe_pretoken(const char *s, size_t n) {
     return l0;
 }
 
+/* ============================================================================
+ * inkling2 / llama4 / o200k Pre-Tokenizer:
+ *   [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+ *   | [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+ *   | \p{N}{1,3}
+ *   |  ?[^\s\p{L}\p{N}]+[\r\n/]*
+ *   | \s*[\r\n]+
+ *   | \s+(?!\S)
+ *   | \s+
+ * ============================================================================ */
+static inline bool inkling_is_space(uint32_t cp) {
+    if (cp == ' ' || (cp >= '\t' && cp <= '\r')) return true;
+    if (cp < 0x80) return false;
+    return cp == 0x85 || cp == 0xA0 || cp == 0x1680 ||
+           (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 ||
+           cp == 0x202F || cp == 0x205F || cp == 0x3000;
+}
+
+static inline bool inkling_is_number(uint32_t cp) {
+    if (cp >= '0' && cp <= '9') return true;
+    if (cp < 0x80) return false;
+    if (cp == 0xB2 || cp == 0xB3 || cp == 0xB9 || (cp >= 0xBC && cp <= 0xBE)) return true;
+    if ((cp >= 0x0660 && cp <= 0x0669) || (cp >= 0x06F0 && cp <= 0x06F9)) return true;
+    if ((cp >= 0x0966 && cp <= 0x096F) || (cp >= 0x09E6 && cp <= 0x09EF)) return true;
+    if ((cp >= 0x2070 && cp <= 0x2079) || (cp >= 0x2080 && cp <= 0x2089)) return true;
+    if ((cp >= 0x2150 && cp <= 0x2189) || (cp >= 0x2460 && cp <= 0x249B)) return true;
+    if ((cp >= 0xFF10 && cp <= 0xFF19)) return true;
+    return false;
+}
+
+static inline bool inkling_is_mark(uint32_t cp) {
+    if (cp < 0x300) return false;
+    if (cp <= 0x36F) return true;                          /* Combining Diacritical Marks */
+    if (cp >= 0x0483 && cp <= 0x0489) return true;
+    if (cp >= 0x0591 && cp <= 0x05BD) return true;
+    if (cp >= 0x0610 && cp <= 0x061A) return true;
+    if (cp >= 0x064B && cp <= 0x065F) return true;
+    if (cp == 0x0670) return true;
+    if (cp >= 0x0900 && cp <= 0x0903) return true;
+    if (cp >= 0x093A && cp <= 0x094F) return true;
+    if (cp >= 0x0951 && cp <= 0x0957) return true;
+    if (cp >= 0x0962 && cp <= 0x0963) return true;
+    if (cp >= 0x1AB0 && cp <= 0x1AFF) return true;
+    if (cp >= 0x1DC0 && cp <= 0x1DFF) return true;
+    if (cp >= 0x20D0 && cp <= 0x20FF) return true;
+    if (cp >= 0xFE00 && cp <= 0xFE0F) return true;
+    if (cp >= 0xFE20 && cp <= 0xFE2F) return true;
+    return false;
+}
+
+static inline bool inkling_is_upper_or_title(uint32_t cp) {
+    if (cp >= 'A' && cp <= 'Z') return true;
+    if (cp < 0x80) return false;
+    if ((cp >= 0xC0 && cp <= 0xD6) || (cp >= 0xD8 && cp <= 0xDE)) return true;
+    if (cp >= 0x100 && cp <= 0x17F) {
+        if (cp == 0x138 || cp == 0x149 || cp == 0x17F) return false;
+        if (cp == 0x178) return true;
+        if (cp <= 0x137 || (cp >= 0x14A && cp <= 0x177)) return (cp & 1u) == 0u;
+        return (cp & 1u) == 1u;
+    }
+    if (cp >= 0x0386 && cp <= 0x03AB) {
+        return cp == 0x0386 || (cp >= 0x0388 && cp <= 0x038A) || cp == 0x038C ||
+               cp == 0x038E || cp == 0x038F || (cp >= 0x0391 && cp <= 0x03A1) ||
+               (cp >= 0x03A3 && cp <= 0x03AB);
+    }
+    if (cp >= 0x0400 && cp <= 0x042F) return true;
+    if (cp >= 0x0460 && cp <= 0x0481) return (cp & 1u) == 0u;
+    if (cp >= 0x048A && cp <= 0x04BF) return (cp & 1u) == 0u;
+    if (cp >= 0xFF21 && cp <= 0xFF3A) return true;
+    return false;
+}
+
+static inline bool inkling_is_lower(uint32_t cp) {
+    if (cp >= 'a' && cp <= 'z') return true;
+    if (cp < 0x80) return false;
+    if (cp == 0xB5 || (cp >= 0xDF && cp <= 0xF6) || (cp >= 0xF8 && cp <= 0xFF)) return true;
+    if (cp >= 0x100 && cp <= 0x17F) {
+        if (cp == 0x138 || cp == 0x149 || cp == 0x17F) return true;
+        if (cp == 0x178) return false;
+        if (cp <= 0x137 || (cp >= 0x14A && cp <= 0x177)) return (cp & 1u) == 1u;
+        return (cp & 1u) == 0u;
+    }
+    if (cp >= 0x03AC && cp <= 0x03CE) return true;
+    if (cp >= 0x0430 && cp <= 0x045F) return true;
+    if (cp >= 0x0460 && cp <= 0x0481) return (cp & 1u) == 1u;
+    if (cp >= 0x048A && cp <= 0x04BF) return (cp & 1u) == 1u;
+    if (cp >= 0xFF41 && cp <= 0xFF5A) return true;
+    return false;
+}
+
+static inline bool inkling_is_other_letter(uint32_t cp) {
+    if (cp < 0x80) return false;
+    if (cp == 0xAA || cp == 0xBA) return true;
+    if (inkling_is_space(cp) || inkling_is_number(cp) || inkling_is_mark(cp) ||
+        inkling_is_upper_or_title(cp) || inkling_is_lower(cp)) {
+        return false;
+    }
+    /* Exclude punctuation, symbols, emoji, box drawing, math symbols */
+    if (cp <= 0xBF || cp == 0xD7 || cp == 0xF7) return false;
+    if ((cp >= 0x2000 && cp <= 0x206F) || (cp >= 0x20A0 && cp <= 0x20CF) ||
+        (cp >= 0x2190 && cp <= 0x2BFF) || (cp >= 0x2E00 && cp <= 0x2E7F) ||
+        (cp >= 0x3000 && cp <= 0x303F) || (cp >= 0xFE30 && cp <= 0xFE6F) ||
+        (cp >= 0xFF01 && cp <= 0xFF0F) || (cp >= 0xFF1A && cp <= 0xFF20) ||
+        (cp >= 0xFF3B && cp <= 0xFF40) || (cp >= 0xFF5B && cp <= 0xFF65) ||
+        (cp >= 0xFFE0 && cp <= 0xFFFF) || (cp >= 0x1F000 && cp <= 0x1FFFF)) {
+        return false;
+    }
+    /* Common letter blocks: Latin Ext-B/C, Greek/Cyrillic Ext, Hebrew, Arabic, Devanagari, CJK, Hangul, Kana */
+    if ((cp >= 0x0180 && cp <= 0x02FF) || (cp >= 0x0530 && cp <= 0x058F) ||
+        (cp >= 0x05D0 && cp <= 0x05EA) || (cp >= 0x0620 && cp <= 0x064A) ||
+        (cp >= 0x0671 && cp <= 0x06D5) || (cp >= 0x0904 && cp <= 0x0939) ||
+        (cp >= 0x0958 && cp <= 0x0961) || (cp >= 0x3040 && cp <= 0x30FF) ||
+        (cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0x4E00 && cp <= 0x9FFF) ||
+        (cp >= 0xAC00 && cp <= 0xD7AF) || (cp >= 0xF900 && cp <= 0xFAFF) ||
+        (cp >= 0xFF66 && cp <= 0xFFDC) || (cp >= 0x20000 && cp <= 0x2FA1F)) {
+        return true;
+    }
+    return false;
+}
+
+static inline bool inkling_is_letter(uint32_t cp) {
+    return inkling_is_upper_or_title(cp) || inkling_is_lower(cp) || inkling_is_other_letter(cp);
+}
+
+static inline bool inkling_is_A(uint32_t cp) {
+    return inkling_is_upper_or_title(cp) || inkling_is_other_letter(cp) || inkling_is_mark(cp);
+}
+
+static inline bool inkling_is_B(uint32_t cp) {
+    return inkling_is_lower(cp) || inkling_is_other_letter(cp) || inkling_is_mark(cp);
+}
+
+static size_t inkling_match_contraction(const char *s, size_t n) {
+    if (n >= 2 && s[0] == '\'') {
+        char c1 = (char)tolower((unsigned char)s[1]);
+        if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') return 2;
+        if (n >= 3) {
+            char c2 = (char)tolower((unsigned char)s[2]);
+            if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) return 3;
+        }
+    }
+    return 0;
+}
+
+/* Match A* B+ starting at s[start..n-1]; returns end offset (> start) on match, or 0 on failure. */
+static size_t inkling_match_branch1_body(const char *s, size_t n, size_t start) {
+    size_t pos = start;
+    size_t last_b_end = 0;
+    while (pos < n) {
+        uint32_t cp = 0;
+        size_t cl = utf8_decode_one(s + pos, n - pos, &cp);
+        if (!inkling_is_A(cp)) break;
+        pos += cl;
+        if (inkling_is_B(cp)) last_b_end = pos;
+    }
+    size_t pa = pos;
+    while (pos < n) {
+        uint32_t cp = 0;
+        size_t cl = utf8_decode_one(s + pos, n - pos, &cp);
+        if (!inkling_is_B(cp)) break;
+        pos += cl;
+    }
+    size_t end_pos = (pos > pa) ? pos : last_b_end;
+    if (end_pos == 0) return 0;
+    end_pos += inkling_match_contraction(s + end_pos, n - end_pos);
+    return end_pos;
+}
+
+/* Match A+ B* starting at s[start..n-1]; returns end offset (> start) on match, or 0 on failure. */
+static size_t inkling_match_branch2_body(const char *s, size_t n, size_t start) {
+    size_t pos = start;
+    while (pos < n) {
+        uint32_t cp = 0;
+        size_t cl = utf8_decode_one(s + pos, n - pos, &cp);
+        if (!inkling_is_A(cp)) break;
+        pos += cl;
+    }
+    if (pos == start) return 0;
+    while (pos < n) {
+        uint32_t cp = 0;
+        size_t cl = utf8_decode_one(s + pos, n - pos, &cp);
+        if (!inkling_is_B(cp)) break;
+        pos += cl;
+    }
+    pos += inkling_match_contraction(s + pos, n - pos);
+    return pos;
+}
+
+static size_t next_inkling2_pretoken(const char *s, size_t n) {
+    if (n == 0) return 0;
+
+    uint32_t cp0 = 0;
+    size_t l0 = utf8_decode_one(s, n, &cp0);
+    bool can_opt_prefix = (!cp_is_newline(cp0) && !inkling_is_letter(cp0) && !inkling_is_number(cp0));
+
+    /* Branch 1: [^\r\n\p{L}\p{N}]? A* B+ contraction? */
+    if (can_opt_prefix && l0 < n) {
+        size_t end1 = inkling_match_branch1_body(s, n, l0);
+        if (end1 > 0) return end1;
+    }
+    {
+        size_t end1 = inkling_match_branch1_body(s, n, 0);
+        if (end1 > 0) return end1;
+    }
+
+    /* Branch 2: [^\r\n\p{L}\p{N}]? A+ B* contraction? */
+    if (can_opt_prefix && l0 < n) {
+        size_t end2 = inkling_match_branch2_body(s, n, l0);
+        if (end2 > 0) return end2;
+    }
+    {
+        size_t end2 = inkling_match_branch2_body(s, n, 0);
+        if (end2 > 0) return end2;
+    }
+
+    /* Branch 3: \p{N}{1,3} */
+    if (inkling_is_number(cp0)) {
+        size_t pos = l0;
+        int cnt = 1;
+        while (pos < n && cnt < 3) {
+            uint32_t cp = 0;
+            size_t cl = utf8_decode_one(s + pos, n - pos, &cp);
+            if (!inkling_is_number(cp)) break;
+            pos += cl;
+            cnt++;
+        }
+        return pos;
+    }
+
+    /* Branch 4:  ?[^\s\p{L}\p{N}]+[\r\n/]* */
+    {
+        size_t start = (s[0] == ' ' && n > 1) ? 1u : 0u;
+        uint32_t cp = 0;
+        size_t cl = utf8_decode_one(s + start, n - start, &cp);
+        if (!inkling_is_space(cp) && !inkling_is_letter(cp) && !inkling_is_number(cp)) {
+            size_t pos = start + cl;
+            while (pos < n) {
+                size_t kl = utf8_decode_one(s + pos, n - pos, &cp);
+                if (inkling_is_space(cp) || inkling_is_letter(cp) || inkling_is_number(cp)) break;
+                pos += kl;
+            }
+            while (pos < n && (s[pos] == '\r' || s[pos] == '\n' || s[pos] == '/')) pos++;
+            return pos;
+        }
+    }
+
+    /* Branches 5, 6, 7: \s*[\r\n]+ | \s+(?!\S) | \s+ */
+    if (inkling_is_space(cp0)) {
+        size_t pos = l0;
+        size_t last_nl_end = cp_is_newline(cp0) ? l0 : 0;
+        while (pos < n) {
+            uint32_t cp = 0;
+            size_t cl = utf8_decode_one(s + pos, n - pos, &cp);
+            if (!inkling_is_space(cp)) break;
+            pos += cl;
+            if (cp_is_newline(cp)) last_nl_end = pos;
+        }
+        if (last_nl_end > 0) return last_nl_end;
+        if (pos < n && pos > l0) {
+            size_t prev = 0, cur = 0;
+            while (cur < pos) {
+                uint32_t cp = 0;
+                size_t cl = utf8_decode_one(s + cur, pos - cur, &cp);
+                prev = cur;
+                cur += cl;
+            }
+            if (prev > 0) return prev;
+        }
+        return pos;
+    }
+
+    return l0;
+}
+
 static void encode_bpe_segment(const TriPiTokenizer *tok, const char *text, size_t len, IntVec *out) {
     char stack_mapped[512];
     BpeSym stack_syms[256];
     size_t pos = 0;
     while (pos < len) {
-        size_t step = next_bpe_pretoken(text + pos, len - pos);
+        size_t step = tok->use_inkling2_pre
+            ? next_inkling2_pretoken(text + pos, len - pos)
+            : next_bpe_pretoken(text + pos, len - pos);
         if (step == 0) step = 1;
 
         /* Map raw UTF-8 bytes through GPT-2 bytes_to_unicode */
@@ -1938,6 +2233,7 @@ static const char *resolve_template_id(const char *arch, const char *override) {
     if (strcmp(arch, "llama") == 0) return "llama3";
     if (strcmp(arch, "ernie4_5") == 0) return "ernie4_5";
     if (strcmp(arch, "gpt-oss") == 0) return "harmony";
+    if (strcmp(arch, "muse-glimmer") == 0 || strcmp(arch, "muse_glimmer") == 0) return "muse-glimmer";
     return "chatml";
 }
 
@@ -1949,6 +2245,7 @@ const char *const *tripi_chat_stop_strings(const char *arch, const char *templat
     static const char *const STOP_LLAMA3[]  = { "<|eot_id|>", "<|end_of_text|>", NULL };
     static const char *const STOP_ERNIE[]   = { "</s>", "\nUser:", NULL };
     static const char *const STOP_HARMONY[] = { "<|return|>", "<|endoftext|>", NULL };
+    static const char *const STOP_GLIMMER[] = { "<|eot|>", "<|end_of_text|>", NULL };
     static const char *const STOP_PLAIN[]   = { "\nUser:", "</s>", NULL };
     static const char *const STOP_NONE[]    = { NULL };
 
@@ -1960,6 +2257,7 @@ const char *const *tripi_chat_stop_strings(const char *arch, const char *templat
     if (strcmp(tid, "llama3") == 0)  return STOP_LLAMA3;
     if (strcmp(tid, "ernie4_5") == 0) return STOP_ERNIE;
     if (strcmp(tid, "harmony") == 0) return STOP_HARMONY;
+    if (strcmp(tid, "muse-glimmer") == 0 || strcmp(tid, "glimmer") == 0) return STOP_GLIMMER;
     if (strcmp(tid, "plain") == 0)   return STOP_PLAIN;
     return STOP_CHATML;
 }
@@ -2089,6 +2387,37 @@ char *tripi_chat_render(
             const char *c    = msgs[i].content ? msgs[i].content : "";
             sb_str(&sb, "<|start|>"); sb_str(&sb, role); sb_str(&sb, "<|message|>");
             sb_str(&sb, c); sb_str(&sb, "<|end|>");
+        }
+        sb_str(&sb, "<|start|>assistant");
+    } else if (strcmp(tid, "muse-glimmer") == 0 || strcmp(tid, "glimmer") == 0) {
+        bool has_sys0 = (n_msgs > 0 && msgs[0].role &&
+                         (strcmp(msgs[0].role, "system") == 0 || strcmp(msgs[0].role, "developer") == 0));
+        sb_str(&sb, "<|begin_of_text|><|start|>system<|message|>"
+                    "You are an open source large language model trained by Meta Superintelligence Labs\n\n"
+                    "Knowledge cutoff: 2026-02-28.");
+        if (has_sys0 && msgs[0].content && msgs[0].content[0]) {
+            sb_str(&sb, "\n\n");
+            sb_str(&sb, msgs[0].content);
+        }
+        sb_str(&sb, enable_thinking ? "\n\nReasoning strength: 512." : "\n\nReasoning strength: 8.");
+        sb_str(&sb, "\n\nUse the appropriate recipient for each message:\n\n"
+                    "- \"self\": private reasoning and tool planning.\n"
+                    "- \"commentary\": user-visible intermediate updates while the assistant will continue working, "
+                    "including messages sent to the user before or between tool calls.\n"
+                    "- \"user\": messages that end the assistant turn, such as a completed response or clarification "
+                    "question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n"
+                    "# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|>");
+        for (int i = has_sys0 ? 1 : 0; i < n_msgs; i++) {
+            const char *role = msgs[i].role ? msgs[i].role : "user";
+            const char *c    = msgs[i].content ? msgs[i].content : "";
+            if (strcmp(role, "assistant") == 0) {
+                sb_str(&sb, "<|start|>assistant to=user<|message|>");
+                sb_str(&sb, c);
+                sb_str(&sb, "<|eot|>");
+            } else {
+                sb_str(&sb, "<|start|>"); sb_str(&sb, role); sb_str(&sb, "<|message|>");
+                sb_str(&sb, c); sb_str(&sb, "<|eot|>");
+            }
         }
         sb_str(&sb, "<|start|>assistant");
     } else if (strcmp(tid, "pixellm") == 0 || strcmp(tid, "raw") == 0) {
