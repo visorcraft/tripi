@@ -1,0 +1,195 @@
+/*
+ * tripi_engine_priv.h - Private internal engine definitions shared across
+ *                       tripi_engine_c.c, tripi_engine_backend.c,
+ *                       tripi_engine_load.c, and tripi_generate.c.
+ */
+#ifndef TRIPI_ENGINE_PRIV_H
+#define TRIPI_ENGINE_PRIV_H
+
+#include "tripi_engine_c.h"
+#include "tripi_cix.h"
+#include "tripi_dense27b.h"
+#include "tripi_drafter.h"
+#include "tripi_flung.h"
+#include "tripi_gemma4.h"
+#include "tripi_npu.h"
+#include "tripi_pack_cache.h"
+#include "tripi_v2.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <time.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+static inline double tripi_eng_now_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static inline void *tripi_eng_aligned64_alloc(size_t nbytes) {
+    void *p = NULL;
+    size_t sz = ((nbytes + 63u) / 64u) * 64u;
+    if (sz == 0) sz = 64;
+    if (posix_memalign(&p, 64, sz) != 0) return NULL;
+    return p;
+}
+
+/* Dynamic ownership list for allocated weight/norm/packed buffers */
+typedef struct {
+    void **ptrs;
+    size_t len;
+    size_t cap;
+} KeepList;
+
+/* Optional Mali-G720 GPU LM-Head handle loaded dynamically from libtripi_cix.so */
+typedef int  (*cix_init_pool_fn)(int, const int *);
+typedef void (*cix_shutdown_fn)(void);
+typedef int  (*cix_head_init_fn)(const char *, int, uint32_t, uint32_t,
+                                 const int8_t *, const uint16_t *,
+                                 uint32_t, uint32_t, const int8_t *, const uint16_t *,
+                                 const TriPiHeadSplit[13]);
+typedef int  (*cix_head_init_q4_fn)(const char *, int, uint32_t, uint32_t,
+                                    const uint8_t *, const uint16_t *, const uint16_t *,
+                                    uint32_t, uint32_t, const uint8_t *, const uint16_t *, const uint16_t *,
+                                    const TriPiHeadSplit[13]);
+typedef void (*cix_head_launch_fn)(const float *, const float *, float, int);
+typedef void (*cix_head_wait_fn)(int, float *, int32_t *, float *, int32_t *, double *, double *);
+
+typedef struct {
+    void               *dl;
+    cix_init_pool_fn    init_pool;
+    cix_shutdown_fn     shutdown;
+    cix_head_init_fn    head_init;
+    cix_head_init_q4_fn head_init_q4;
+    cix_head_launch_fn  head_launch;
+    cix_head_wait_fn    head_wait;
+    int32_t             gpu_row_off;
+    int32_t             gpu_N;
+    int32_t             cpu_r0;
+    int32_t             cpu_r1;
+    int32_t             K;
+    int32_t             V;
+    bool                active;
+} GpuHeadState;
+
+struct TriPiEngine {
+    TriPiEngineConfig  cfg;
+    TriPiEngineInfo    info;
+    TriPiGguf         *gguf;
+    TriPiGguf         *eagle3_gguf;
+    TriPiGguf         *mtp_gguf;
+    TriPiTokenizer    *tok;
+    TriPiPld          *pld;
+    TriPiStreamStore  *stream_store;
+    TriPiStreamStore  *ple_store;
+    int               *stream_fds;
+    int                n_stream_fds;
+    KeepList           keep;
+    GpuHeadState       gpu_head;
+    TriPiNpuMoe       *npu_runner; /* Direct-C /dev/aipu Zhouyi V3 NPU runner */
+    bool               npu_owned;
+    TriPiDense27BRunner *dense27b_runner;
+    bool               dense27b_lazy_pending;
+    bool               dense27b_lazy_failed;
+    char               dense27b_dir[1024];
+    TriPiGemma4Runner *gemma4_runner;
+    char               gemma4_dir[1024];
+    bool               gemma4_logits_ready;
+    TriPiFlung        *flung;
+    TriPiZayaHeads    *zaya_heads;
+    char               zaya_heads_path[1024];
+    float             *gpu_head_rot_buf; /* [16 * H] single-application Hadamard GPU head scratch */
+    int32_t           *npu_top_ids;
+    float             *npu_top_wts;
+    int                dma_lat_fd;
+
+    /* Persistent per-family model specs and scratch buffers */
+    TriPiDenseSpec     dense_spec;
+    TriPiMoeSpec       moe_spec;
+    TriPiQ4Spec        q4_spec;
+    TriPiGptOssSpec    go_spec;
+    TriPiEagle3Spec    e3_spec;
+
+    float             *out_norm_ref; /* borrowed from keep */
+    float              eps;
+    int32_t            HC;
+    int32_t            leading_dense;
+    int32_t            model_nl;
+    int32_t            n_expert_layers;
+    int32_t           *layer_to_wbuf; /* [model_nl], -1 for dense layers */
+    int32_t           *wbuf_to_layer; /* [n_expert_layers] */
+    bool               hdmd_output;
+    bool               mtp_has_own_head;
+    int32_t            last_error;
+    bool               owns_family_slot;
+    TriPiModelFamily   owned_family;
+
+    /* Per-request hardware telemetry accumulators */
+    uint64_t           run_npu_fallbacks;
+    uint64_t           run_gpu_head_dispatches;
+    double             run_npu_exposed_wait_s;
+    double             est_active_bytes_per_tok;
+    double             drafter_bytes_per_pass;
+    double             moe_exp_bytes_per_e;
+    double             moe_exp_weights_per_e;
+    uint64_t           gemma4_wbuf_bytes;
+
+    /* Resolved planner state, model fingerprint, persistent pack cache & lazy NPU admission */
+    char               model_fp[65];
+    TriPiPackCache    *cpu_pack_cache;
+    TriPiDrafter      *drafter;
+    TriPiSoloSpecAdapter *solospec;
+    TriPiResolvedPlan  plan;
+    bool               npu_lazy_pending;
+    bool               npu_lazy_failed;
+    uint64_t           npu_needed_wbuf_bytes;
+    uint64_t           npu_needed_dma_bytes;
+
+    /* Reusable warm-path scratch buffers (zero steady-state heap allocations) */
+    float             *h_buf;        /* [H] */
+    float             *x_raw_buf;    /* [H] */
+    float             *h_nextn_buf;  /* [HC * H] */
+    float             *logits_buf;   /* [vocab] */
+    int32_t           *gen_out_buf;
+    int                gen_out_cap;
+    double            *gen_itl_buf;
+    int                gen_itl_cap;
+    double            *gen_pass_ms_buf;
+    double            *gen_pass_toks_buf;
+    int                gen_pass_cap;
+    float             *spec_h0;      /* [HC * H] */
+    float             *spec_h1;      /* [HC * H] */
+    float             *spec_h2;      /* [HC * H] */
+    float             *spec_h3;      /* [H] */
+    float             *spec_hall;    /* [17 * H] */
+};
+
+/* Core helpers (tripi_engine_c.c) */
+void        tripi_eng_keep_add(KeepList *kl, void *p);
+void        tripi_eng_keep_free_all(KeepList *kl);
+const char *tripi_eng_keep_strdup(KeepList *kl, const char *s);
+
+/* Backend policy, cache discovery & lazy initialization (tripi_engine_backend.c) */
+bool tripi_eng_gpu_head_wants_q4(const TriPiGgufTensor *out_t, bool has_q4_fn);
+int  tripi_eng_init_gpu_head(TriPiEngine *eng, const TriPiGgufTensor *out_t, float frac);
+bool tripi_eng_arch_supports_tnpu_moe(const char *arch);
+int  tripi_eng_validate_npu_manifest(const TriPiEngine *eng, const char *npu_dir);
+int  tripi_eng_attach_npu_internal(TriPiEngine *eng, TriPiNpuMoe *npu, bool take_ownership);
+int  tripi_eng_validate_json_fingerprint(const TriPiEngine *eng, const char *npu_dir,
+                                         const char *json_name, bool require_file);
+bool tripi_eng_discover_gemma4_cache(const TriPiEngine *eng, char out_dir[1024]);
+bool tripi_eng_discover_dense27b_cache(const TriPiEngine *eng, char out_dir[1024]);
+bool tripi_eng_try_lazy_dense27b_init(TriPiEngine *eng);
+bool tripi_eng_try_lazy_npu_init(TriPiEngine *eng);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* TRIPI_ENGINE_PRIV_H */
