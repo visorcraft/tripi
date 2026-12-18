@@ -24,12 +24,14 @@ PIC_CFLAGS    := -fPIC -fvisibility=hidden
 RPATH_FLAGS   := -Wl,-rpath,'$$ORIGIN:$$ORIGIN/../lib'
 LDFLAGS       := -lvulkan -ldl -lm -pthread
 
-BUILD     := build
-BUILD_SAN := build-san
-OBJ       := $(BUILD)/obj
-OBJ_PIC   := $(BUILD)/obj_pic
-SAN_OBJ   := $(BUILD_SAN)/obj
-SAN_PIC   := $(BUILD_SAN)/obj_pic
+BUILD        := build
+BUILD_SAN    := build-san
+OBJ          := $(BUILD)/obj
+OBJ_PIC      := $(BUILD)/obj_pic
+TEST_OBJ     := $(BUILD)/obj_tests
+SAN_OBJ      := $(BUILD_SAN)/obj
+SAN_PIC      := $(BUILD_SAN)/obj_pic
+SAN_TEST_OBJ := $(BUILD_SAN)/obj_tests
 
 SHADERS   := $(wildcard shaders/*.comp)
 SPVS      := $(patsubst shaders/%.comp,$(BUILD)/%.spv,$(SHADERS))
@@ -76,6 +78,12 @@ PUREC_SRCS := csrc/tripi_gguf.c csrc/tripi_hash.c csrc/tripi_io.c csrc/tripi_pac
 
 PUREC_OBJS     := $(patsubst csrc/%.c,$(OBJ)/%.o,$(PUREC_SRCS))
 PUREC_SAN_OBJS := $(patsubst csrc/%.c,$(SAN_OBJ)/%.o,$(PUREC_SRCS))
+TEST_SRCS     := tests/test_json.c tests/test_pld_tok.c tests/test_quant.c \
+                 tests/test_stream_io.c tests/test_engine_spec.c tests/test_npu.c \
+                 tests/test_mm_recall.c tests/test_serving.c
+TEST_OBJS     := $(patsubst tests/%.c,$(TEST_OBJ)/%.o,$(TEST_SRCS))
+TEST_SAN_OBJS := $(patsubst tests/%.c,$(SAN_TEST_OBJ)/%.o,$(TEST_SRCS))
+
 V2_PIC_OBJS    := $(patsubst csrc/%.c,$(OBJ_PIC)/%.o,$(V2_SRCS))
 V2_SAN_OBJS    := $(patsubst csrc/%.c,$(SAN_PIC)/%.o,$(V2_SRCS))
 V4_PIC_OBJS    := $(patsubst csrc/%.c,$(OBJ_PIC)/%.o,$(V4_SRCS))
@@ -117,7 +125,7 @@ check-version:
 	  exit 1; \
 	fi
 
-$(BUILD) $(OBJ) $(OBJ_PIC) $(BUILD_SAN) $(SAN_OBJ) $(SAN_PIC):
+$(BUILD) $(OBJ) $(OBJ_PIC) $(TEST_OBJ) $(BUILD_SAN) $(SAN_OBJ) $(SAN_PIC) $(SAN_TEST_OBJ):
 	mkdir -p $@
 
 $(CFLAGS_STAMP): | $(OBJ)
@@ -147,6 +155,9 @@ $(OBJ)/%.o: csrc/%.c $(CFLAGS_STAMP) | $(OBJ)
 
 $(OBJ_PIC)/%.o: csrc/%.c $(PICFLAGS_STAMP) | $(OBJ_PIC)
 	$(CC_CMD) $(CFLAGS) $(PIC_CFLAGS) -MMD -MP -MF $(@:.o=.d) -c $< -o $@
+
+$(TEST_OBJ)/%.o: tests/%.c $(CFLAGS_STAMP) | $(TEST_OBJ)
+	$(CC_CMD) $(CFLAGS) -Icsrc -Itests -MMD -MP -MF $(@:.o=.d) -c $< -o $@
 
 # ---- Shared libraries (explicit .so.$(SOVERSION) real targets + .so symlink rules) ----
 define LINK_SHLIB
@@ -199,8 +210,8 @@ $(BUILD)/tripi-build-tnpu: $(OBJ)/tripi_build_tnpu.o $(OBJ)/tripi_v3_asm.o $(OBJ
 $(BUILD)/tripi-bench: $(OBJ)/tripi_bench.o $(OBJ)/tripi_recall_plan.o $(PUREC_OBJS) $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_npu.so | $(BUILD)
 	$(CC) $(CFLAGS) $(OBJ)/tripi_bench.o $(OBJ)/tripi_recall_plan.o $(PUREC_OBJS) -L$(BUILD) $(RPATH_FLAGS) -ltripi_v2 -ltripi_npu -ldl -lm -pthread -o $@
 
-$(BUILD)/tripi-test: $(OBJ)/tripi_test.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(PUREC_OBJS) $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_v4.so $(BUILD)/libtripi_npu.so $(BUILD)/libtripi_vpu.so | $(BUILD)
-	$(CC) $(CFLAGS) $(OBJ)/tripi_test.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(PUREC_OBJS) -L$(BUILD) $(RPATH_FLAGS) -ltripi_v2 -ltripi_v4 -ltripi_npu -ltripi_vpu -ldl -lm -pthread -o $@
+$(BUILD)/tripi-test: $(OBJ)/tripi_test.o $(TEST_OBJS) $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(PUREC_OBJS) $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_v4.so $(BUILD)/libtripi_npu.so $(BUILD)/libtripi_vpu.so | $(BUILD)
+	$(CC) $(CFLAGS) $(OBJ)/tripi_test.o $(TEST_OBJS) $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(PUREC_OBJS) -L$(BUILD) $(RPATH_FLAGS) -ltripi_v2 -ltripi_v4 -ltripi_npu -ltripi_vpu -ldl -lm -pthread -o $@
 
 # ---- Microbenchmarks ----
 $(BUILD)/arch_bench: $(OBJ)/arch_bench.o $(SPVS) | $(BUILD)
@@ -242,6 +253,9 @@ $(SAN_OBJ)/%.o: csrc/%.c $(SANFLAGS_STAMP) | $(SAN_OBJ)
 $(SAN_PIC)/%.o: csrc/%.c $(SANPIC_STAMP) | $(SAN_PIC)
 	$(CC_CMD) $(SAN_FLAGS) $(PIC_CFLAGS) -MMD -MP -MF $(@:.o=.d) -c $< -o $@
 
+$(SAN_TEST_OBJ)/%.o: tests/%.c $(SANFLAGS_STAMP) | $(SAN_TEST_OBJ)
+	$(CC_CMD) $(SAN_FLAGS) -Icsrc -Itests -MMD -MP -MF $(@:.o=.d) -c $< -o $@
+
 $(BUILD_SAN)/libtripi_%.so: $(BUILD_SAN)/libtripi_%.so.$(SOVERSION)
 	ln -sf $(notdir $<) $@
 
@@ -266,8 +280,8 @@ $(BUILD_SAN)/libtripi_cix.so.$(SOVERSION): $(SAN_PIC)/tripi_cix.o csrc/exports/l
 SAN_LIBS := $(BUILD_SAN)/libtripi_v2.so $(BUILD_SAN)/libtripi_v4.so $(BUILD_SAN)/libtripi_npu.so \
             $(BUILD_SAN)/libtripi_vpu.so $(BUILD_SAN)/libtripi_recall.so $(BUILD_SAN)/libtripi_cix.so
 
-$(BUILD_SAN)/tripi-test-san: $(SAN_OBJ)/tripi_test.o $(SAN_OBJ)/tripi_scheduler.o $(SAN_OBJ)/tripi_recall_plan.o $(PUREC_SAN_OBJS) $(SAN_LIBS) | $(BUILD_SAN)
-	$(CC) $(SAN_FLAGS) $(SAN_OBJ)/tripi_test.o $(SAN_OBJ)/tripi_scheduler.o $(SAN_OBJ)/tripi_recall_plan.o $(PUREC_SAN_OBJS) -L$(BUILD_SAN) $(RPATH_FLAGS) -ltripi_v2 -ltripi_v4 -ltripi_npu -ltripi_vpu -ldl -lm -pthread -o $@
+$(BUILD_SAN)/tripi-test-san: $(SAN_OBJ)/tripi_test.o $(TEST_SAN_OBJS) $(SAN_OBJ)/tripi_scheduler.o $(SAN_OBJ)/tripi_recall_plan.o $(PUREC_SAN_OBJS) $(SAN_LIBS) | $(BUILD_SAN)
+	$(CC) $(SAN_FLAGS) $(SAN_OBJ)/tripi_test.o $(TEST_SAN_OBJS) $(SAN_OBJ)/tripi_scheduler.o $(SAN_OBJ)/tripi_recall_plan.o $(PUREC_SAN_OBJS) -L$(BUILD_SAN) $(RPATH_FLAGS) -ltripi_v2 -ltripi_v4 -ltripi_npu -ltripi_vpu -ldl -lm -pthread -o $@
 
 $(BUILD_SAN)/tripi-pack-stream-san: $(SAN_OBJ)/tripi_pack_stream.o $(SAN_OBJ)/tripi_io.o $(SAN_OBJ)/tripi_gguf.o $(SAN_OBJ)/tripi_hash.o $(SAN_OBJ)/tripi_json.o $(BUILD_SAN)/libtripi_v2.so | $(BUILD_SAN)
 	$(CC) $(SAN_FLAGS) $(SAN_OBJ)/tripi_pack_stream.o $(SAN_OBJ)/tripi_io.o $(SAN_OBJ)/tripi_gguf.o $(SAN_OBJ)/tripi_hash.o $(SAN_OBJ)/tripi_json.o -L$(BUILD_SAN) $(RPATH_FLAGS) -ltripi_v2 -lm -pthread -o $@
@@ -330,4 +344,4 @@ uninstall:
 clean:
 	rm -rf $(BUILD) $(BUILD_SAN)
 
--include $(wildcard $(OBJ)/*.d $(OBJ_PIC)/*.d $(SAN_OBJ)/*.d $(SAN_PIC)/*.d)
+-include $(wildcard $(OBJ)/*.d $(OBJ_PIC)/*.d $(TEST_OBJ)/*.d $(SAN_OBJ)/*.d $(SAN_PIC)/*.d $(SAN_TEST_OBJ)/*.d)

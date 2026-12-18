@@ -1,0 +1,76 @@
+/*
+ * test_harness.h - Private shared harness, fixtures, and case declarations for tripi-test.
+ *
+ * Counters (g_pass, g_fail, g_skip) and g_strict_board live in csrc/tripi_test.c.
+ */
+#ifndef TRIPI_TEST_HARNESS_H
+#define TRIPI_TEST_HARNESS_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdio.h>
+
+extern int  g_skip;
+extern bool g_strict_board;
+
+#define EXPECT(cond, msg, ...) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "  [FAIL] %s:%d: " msg "\n", __FILE__, __LINE__, ##__VA_ARGS__); \
+        return -1; \
+    } \
+} while (0)
+
+/* Shared fixture helpers defined in csrc/tripi_test.c */
+bool        path_is_file(const char *p);
+bool        path_is_dir(const char *p);
+const char *test_resolve_bin(const char *name, char *buf, size_t cap);
+void        resolve_models_root(char *out, size_t cap);
+int         run_argv_wait(const char *const argv[], const char *stderr_path);
+int         run_argv_ok(const char *const argv[], const char *stderr_path);
+bool        file_contains_str(const char *path, const char *needle);
+
+/* Test cases in tests/ */
+int test_json(void);
+int test_pld(void);
+int test_pld_concurrent_snapshots(void);
+int test_gguf_and_tokenizer(void);
+int test_phase7_sha256_hw(void);
+int test_f29_abi_visibility_paths(void);
+int test_v4_runtime(void);
+int test_q3k_fast_slice_alignment(void);
+int test_iq1m_fast_and_q2k_smmla(void);
+int test_f22_gqa_m1_flashdecoding(void);
+int test_w2_fused_topk_parity(void);
+int test_loopres_router_and_state(void);
+int test_six_models_architectures(void);
+int test_bfmmla_4rows_m8(void);
+int test_stream_crc(void);
+int test_stream_f18_priority(void);
+int test_io_atomic_write(void);
+int test_stream_pack_publication(void);
+int test_inference_determinism(void);
+int test_engine_safety_0a(void);
+int test_planner_policy_mem_0c(void);
+int test_silicon_opts_0d(void);
+int test_spec_parity_sampler_1a(void);
+int test_drafter_solospec_1b(void);
+int test_stop_matching_char_2(void);
+int test_spec_emit_contract_3(void);
+int test_sampler_isolation_3(void);
+int test_tnpu0001_validation_0a2(void);
+int test_npu_q4m_packer(void);
+int test_tnpu0002_dense27b_2a(void);
+int test_tnpu0003_gemma4_2a(void);
+int test_dense27b_hetero_3(void);
+int test_gemma4_hetero_4(void);
+int test_npu_packers_2b2(void);
+int test_strict_board_matrix_7(void);
+int test_mm_vision_vpu_5(void);
+int test_recall_mongreldb(void);
+int test_recall_linear_concurrent_f3(void);
+int test_recall_affinity_policy(void);
+int test_scheduler_sse_recall_6(void);
+int test_phase5_serving_sched_b1(void);
+int test_http_sse_server(void);
+
+#endif /* TRIPI_TEST_HARNESS_H */
