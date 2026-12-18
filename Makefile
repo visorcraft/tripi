@@ -71,7 +71,7 @@ PUREC_SRCS := csrc/tripi_gguf.c csrc/tripi_hash.c csrc/tripi_io.c csrc/tripi_pac
               csrc/tripi_tokenizer.c csrc/tripi_stop_match.c csrc/tripi_sampler.c csrc/tripi_pld.c \
               csrc/tripi_json.c csrc/tripi_safetensors.c csrc/tripi_drafter.c csrc/tripi_dense27b.c \
               csrc/tripi_gemma4.c csrc/tripi_flung.c csrc/tripi_mm.c \
-              csrc/tripi_engine_backend.c csrc/tripi_engine_c.c
+              csrc/tripi_engine_backend.c csrc/tripi_engine_load.c csrc/tripi_engine_c.c
 
 PUREC_OBJS     := $(patsubst csrc/%.c,$(OBJ)/%.o,$(PUREC_SRCS))
 PUREC_SAN_OBJS := $(patsubst csrc/%.c,$(SAN_OBJ)/%.o,$(PUREC_SRCS))

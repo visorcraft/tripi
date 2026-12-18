@@ -188,6 +188,13 @@ bool tripi_eng_discover_dense27b_cache(const TriPiEngine *eng, char out_dir[1024
 bool tripi_eng_try_lazy_dense27b_init(TriPiEngine *eng);
 bool tripi_eng_try_lazy_npu_init(TriPiEngine *eng);
 
+/* Model family loaders (tripi_engine_load.c) */
+bool tripi_eng_gguf_has_loopres_tensors(const TriPiGguf *g);
+int  tripi_eng_load_dense_gqa(TriPiEngine *eng);
+int  tripi_eng_load_moe_family(TriPiEngine *eng);
+int  tripi_eng_load_qwen4(TriPiEngine *eng);
+int  tripi_eng_load_gptoss(TriPiEngine *eng);
+
 #ifdef __cplusplus
 }
 #endif
