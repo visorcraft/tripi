@@ -37,6 +37,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "tripi_affinity.h"
 #include "tripi_cpu_topo.h"
 #include "tripi_paths.h"
 #include "tripi_engine_c.h"
@@ -46,6 +47,7 @@
 #include "tripi_drafter.h"
 #include "tripi_gguf.h"
 #include "tripi_hash.h"
+#include "tripi_io.h"
 #include "tripi_json.h"
 #include "tripi_mm.h"
 #include "tripi_npu.h"
@@ -7503,6 +7505,362 @@ static int test_six_models_architectures(void) {
     return 0;
 }
 
+/* ============================================================================
+ * Phase 1.1: Checked file I/O & stream pack publication failure tests
+ * ============================================================================ */
+static void gguf_put_u32(FILE *f, uint32_t v) { fwrite(&v, 4, 1, f); }
+static void gguf_put_u64(FILE *f, uint64_t v) { fwrite(&v, 8, 1, f); }
+static void gguf_put_str(FILE *f, const char *s) {
+    uint64_t n = (uint64_t)strlen(s);
+    gguf_put_u64(f, n);
+    if (n > 0) fwrite(s, 1, (size_t)n, f);
+}
+
+static int write_synth_moe_gguf(const char *path, uint8_t seed_byte) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    fwrite("GGUF", 1, 4, f);
+    gguf_put_u32(f, 3); /* version 3 */
+    gguf_put_u64(f, 3); /* n_tensors */
+    gguf_put_u64(f, 3); /* n_kv */
+
+    /* KV 0: general.architecture = "qwen3moe" */
+    gguf_put_str(f, "general.architecture");
+    gguf_put_u32(f, TRIPI_GGUF_TYPE_STRING);
+    gguf_put_str(f, "qwen3moe");
+    /* KV 1: qwen3moe.block_count = 1 */
+    gguf_put_str(f, "qwen3moe.block_count");
+    gguf_put_u32(f, TRIPI_GGUF_TYPE_UINT32);
+    gguf_put_u32(f, 1);
+    /* KV 2: qwen3moe.expert_count = 2 */
+    gguf_put_str(f, "qwen3moe.expert_count");
+    gguf_put_u32(f, TRIPI_GGUF_TYPE_UINT32);
+    gguf_put_u32(f, 2);
+
+    const char *tnames[3] = {
+        "blk.0.ffn_gate_exps.weight",
+        "blk.0.ffn_up_exps.weight",
+        "blk.0.ffn_down_exps.weight"
+    };
+    const uint64_t dims[3][3] = {
+        { 16, 8, 2 },
+        { 16, 8, 2 },
+        {  8, 16, 2 }
+    };
+    for (int i = 0; i < 3; i++) {
+        gguf_put_str(f, tnames[i]);
+        gguf_put_u32(f, 3); /* n_dims */
+        gguf_put_u64(f, dims[i][0]);
+        gguf_put_u64(f, dims[i][1]);
+        gguf_put_u64(f, dims[i][2]);
+        gguf_put_u32(f, 0); /* F32 */
+        gguf_put_u64(f, (uint64_t)i * 1024u);
+    }
+
+    long pos = ftell(f);
+    if (pos < 0) { fclose(f); return -1; }
+    size_t pad = (32u - ((size_t)pos & 31u)) & 31u;
+    uint8_t zeros[32] = {0};
+    if (pad > 0) fwrite(zeros, 1, pad, f);
+
+    uint8_t payload[3072];
+    for (size_t i = 0; i < sizeof(payload); i++) {
+        payload[i] = (uint8_t)((i * 37u + seed_byte) & 0xFFu);
+    }
+    if (fwrite(payload, 1, sizeof(payload), f) != sizeof(payload)) {
+        fclose(f);
+        return -1;
+    }
+    return fclose(f);
+}
+
+static int test_io_atomic_write(void) {
+    char dir[256];
+    snprintf(dir, sizeof(dir), "/tmp/tripi_io_test_%d", (int)getpid());
+    EXPECT(mkdir(dir, 0755) == 0 || errno == EEXIST, "mkdir io test dir");
+
+    /* 1. Zero-byte write (both NULL and non-NULL buf) */
+    char p_zero[320], p_zero_tmp[328];
+    snprintf(p_zero, sizeof(p_zero), "%s/zero.bin", dir);
+    snprintf(p_zero_tmp, sizeof(p_zero_tmp), "%s.tmp", p_zero);
+    EXPECT(tripi_io_write_file_atomic(p_zero, NULL, 0) == 0, "zero-byte atomic write (NULL)");
+    struct stat st;
+    EXPECT(stat(p_zero, &st) == 0 && st.st_size == 0, "zero-byte file size");
+    EXPECT(!path_is_file(p_zero_tmp), "zero-byte tmp cleaned");
+    const char dummy = 'x';
+    EXPECT(tripi_io_write_file_atomic_ex(p_zero, &dummy, 0, 0644, true) == 0, "zero-byte atomic write (fsync)");
+    EXPECT(stat(p_zero, &st) == 0 && st.st_size == 0, "zero-byte fsync file size");
+
+    /* 2. Ordinary write and byte-exact readback */
+    char p_ord[320];
+    snprintf(p_ord, sizeof(p_ord), "%s/ord.bin", dir);
+    const char sample[] = "tripi-atomic-check!";
+    const size_t sample_len = sizeof(sample) - 1;
+    EXPECT(tripi_io_write_file_atomic_ex(p_ord, sample, sample_len, 0644, true) == 0,
+           "ordinary atomic write");
+    {
+        int fd = open(p_ord, O_RDONLY);
+        EXPECT(fd >= 0, "open ord.bin");
+        uint8_t got[sizeof(sample) - 1] = {0};
+        EXPECT(tripi_io_pread_all_fd(fd, got, sizeof(got), 0) == 0, "pread_all ord.bin");
+        close(fd);
+        EXPECT(memcmp(got, sample, sample_len) == 0, "ord.bin content exact");
+    }
+
+    /* 3. Overlong path rejected with ENAMETOOLONG */
+    char huge[4200];
+    memset(huge, 'a', sizeof(huge) - 1);
+    huge[0] = '/';
+    huge[sizeof(huge) - 1] = '\0';
+    errno = 0;
+    EXPECT(tripi_io_write_file_atomic(huge, sample, sample_len) != 0 && errno == ENAMETOOLONG,
+           "overlong path must fail with ENAMETOOLONG");
+
+    /* 4. Injected write failure (bad fd and unwritable directory) */
+    errno = 0;
+    EXPECT(tripi_io_write_all_fd(-1, sample, sample_len) != 0 && errno == EBADF,
+           "write_all_fd(-1) must fail with EBADF");
+    errno = 0;
+    EXPECT(tripi_io_pwrite_all_fd(-1, sample, sample_len, 0) != 0 && errno == EBADF,
+           "pwrite_all_fd(-1) must fail with EBADF");
+    {
+        char ro_dir[320], ro_file[352], ro_tmp[360];
+        snprintf(ro_dir, sizeof(ro_dir), "%s/missing_sub", dir);
+        snprintf(ro_file, sizeof(ro_file), "%s/out.bin", ro_dir);
+        snprintf(ro_tmp, sizeof(ro_tmp), "%s.tmp", ro_file);
+        errno = 0;
+        EXPECT(tripi_io_write_file_atomic(ro_file, sample, sample_len) != 0 && errno == ENOENT,
+               "write into missing dir must fail with ENOENT");
+        EXPECT(!path_is_file(ro_tmp), "missing-dir tmp does not exist");
+    }
+
+    /* 5. Failed rename (directory at destination) + cleanup + retry after failure */
+    char p_blk[320], p_blk_tmp[328];
+    snprintf(p_blk, sizeof(p_blk), "%s/blocked.bin", dir);
+    snprintf(p_blk_tmp, sizeof(p_blk_tmp), "%s.tmp", p_blk);
+    EXPECT(mkdir(p_blk, 0755) == 0, "mkdir blocking target");
+    errno = 0;
+    EXPECT(tripi_io_write_file_atomic_ex(p_blk, sample, sample_len, 0644, true) != 0,
+           "atomic write over directory must fail");
+    EXPECT(errno == EISDIR || errno == ENOTEMPTY || errno == EEXIST,
+           "rename over dir errno=%d", errno);
+    EXPECT(!path_is_file(p_blk_tmp), "failed rename must clean up .tmp");
+    EXPECT(stat(p_blk, &st) == 0 && S_ISDIR(st.st_mode), "blocking directory preserved");
+
+    /* Retry after removing the blocking directory */
+    EXPECT(rmdir(p_blk) == 0, "rmdir blocking target");
+    EXPECT(tripi_io_write_file_atomic_ex(p_blk, sample, sample_len, 0644, true) == 0,
+           "retry after failure must succeed");
+    EXPECT(stat(p_blk, &st) == 0 && S_ISREG(st.st_mode) && (size_t)st.st_size == sample_len,
+           "retried file exists with exact size");
+
+    /* Cleanup */
+    unlink(p_zero);
+    unlink(p_ord);
+    unlink(p_blk);
+    rmdir(dir);
+    return 0;
+}
+
+static int test_stream_pack_publication(void) {
+    const char *pack_bin = getenv("TRIPI_TEST_PACK_STREAM_BIN");
+    char pack_bin_buf[1280];
+    if (!pack_bin || !pack_bin[0]) {
+        pack_bin = test_resolve_bin("tripi-pack-stream", pack_bin_buf, sizeof(pack_bin_buf));
+    }
+    EXPECT(path_is_file(pack_bin), "tripi-pack-stream binary missing: %s", pack_bin);
+
+    char dir[256];
+    snprintf(dir, sizeof(dir), "/tmp/tripi_stream_pub_%d", (int)getpid());
+    EXPECT(mkdir(dir, 0755) == 0 || errno == EEXIST, "mkdir stream pub dir");
+
+    char gguf[320], out[320], out_tmp[328], idx[328], idx_tmp[336], unrel[320], errlog[320];
+    snprintf(gguf,    sizeof(gguf),    "%s/tiny_moe.gguf", dir);
+    snprintf(out,     sizeof(out),     "%s/pack.tstream", dir);
+    snprintf(out_tmp, sizeof(out_tmp), "%s.tmp", out);
+    snprintf(idx,     sizeof(idx),     "%s.json", out);
+    snprintf(idx_tmp, sizeof(idx_tmp), "%s.tmp", idx);
+    snprintf(unrel,   sizeof(unrel),   "%s/unrelated.txt", dir);
+    snprintf(errlog,  sizeof(errlog),  "%s/stderr.txt", dir);
+
+    EXPECT(write_synth_moe_gguf(gguf, 0x11) == 0, "write synthetic MoE GGUF");
+    const char *sentinel = "keep-me-intact\n";
+    EXPECT(tripi_io_write_file_atomic(unrel, sentinel, strlen(sentinel)) == 0, "write unrelated sentinel");
+
+    /* Case A: Force manifest publication failure by placing a directory at <out>.json */
+    EXPECT(mkdir(idx, 0755) == 0, "mkdir blocking manifest path");
+    const char *argv_a[] = { pack_bin, gguf, "-o", out, "--align", "4096", NULL };
+    int rc = run_argv_wait(argv_a, errlog);
+    EXPECT(rc >= 0 && WIFEXITED(rc) && WEXITSTATUS(rc) != 0,
+           "tripi-pack-stream must exit nonzero when manifest rename fails");
+    EXPECT(!file_contains_str(errlog, "DONE:"),
+           "tripi-pack-stream must not print DONE on manifest failure");
+    EXPECT(!path_is_file(idx_tmp), "temporary manifest .json.tmp must be cleaned up");
+    EXPECT(!path_is_file(out_tmp), "temporary payload .tmp must not remain");
+    EXPECT(file_contains_str(unrel, "keep-me-intact"), "unrelated file must be preserved");
+    struct stat st;
+    EXPECT(stat(idx, &st) == 0 && S_ISDIR(st.st_mode), "blocking manifest dir must be preserved");
+    EXPECT(stat(out, &st) == 0 && S_ISREG(st.st_mode), "published payload must not be deleted by generic cleanup");
+
+    /* Case B: Retry after removing the blocking directory -> must succeed cleanly */
+    EXPECT(rmdir(idx) == 0, "rmdir blocking manifest path");
+    rc = run_argv_wait(argv_a, errlog);
+    EXPECT(rc >= 0 && WIFEXITED(rc) && WEXITSTATUS(rc) == 0,
+           "tripi-pack-stream retry must exit 0");
+    EXPECT(file_contains_str(errlog, "DONE:"), "tripi-pack-stream retry must report DONE");
+    EXPECT(path_is_file(out) && path_is_file(idx), "both payload and manifest must exist");
+    EXPECT(!path_is_file(idx_tmp) && !path_is_file(out_tmp), "no .tmp leftovers after success");
+
+    /* Verify parsed manifest fields and payload CRC32C */
+    TriPiJson *mj = tripi_json_parse_file(idx);
+    EXPECT(mj != NULL, "parse published .tstream.json");
+    EXPECT(strcmp(tripi_json_get_str(mj, "magic", ""), "TSTRM001") == 0, "manifest magic");
+    EXPECT(strcmp(tripi_json_get_str(mj, "arch", ""), "qwen3moe") == 0, "manifest arch");
+    EXPECT(tripi_json_get_i64(mj, "n_layers", 0) == 1 && tripi_json_get_i64(mj, "n_experts", 0) == 2,
+           "manifest layer/expert counts");
+    const TriPiJson *ents = tripi_json_get(mj, "entries");
+    EXPECT(ents && tripi_json_len(ents) == 2, "manifest entry count == 2");
+    {
+        int pfd = open(out, O_RDONLY);
+        EXPECT(pfd >= 0, "open published .tstream");
+        for (size_t i = 0; i < 2; i++) {
+            const TriPiJson *e = tripi_json_at(ents, i);
+            uint64_t off = (uint64_t)tripi_json_get_i64(e, "off", 0);
+            uint32_t useful = (uint32_t)tripi_json_get_i64(e, "useful", 0);
+            uint32_t want_crc = (uint32_t)tripi_json_get_i64(e, "crc32c", 0);
+            EXPECT(off >= 4096 && useful > 0, "entry off/useful");
+            uint8_t *ebuf = (uint8_t *)malloc(useful);
+            EXPECT(ebuf != NULL, "alloc entry check buf");
+            EXPECT(tripi_io_pread_all_fd(pfd, ebuf, useful, off) == 0, "read packed expert");
+            uint32_t got_crc = tripi_crc32c(0, ebuf, useful);
+            free(ebuf);
+            EXPECT(got_crc == want_crc, "expert %zu crc32c mismatch", i);
+        }
+        close(pfd);
+    }
+    tripi_json_free(mj);
+
+    /* Case C: Payload rename failure with an existing valid manifest present */
+    char out2[320], out2_tmp[328], idx2[328];
+    snprintf(out2,     sizeof(out2),     "%s/pack2.tstream", dir);
+    snprintf(out2_tmp, sizeof(out2_tmp), "%s.tmp", out2);
+    snprintf(idx2,     sizeof(idx2),     "%s.json", out2);
+    EXPECT(mkdir(out2, 0755) == 0, "mkdir blocking payload path");
+    const char *prev_man = "{\"magic\":\"PREVIOUS\"}\n";
+    EXPECT(tripi_io_write_file_atomic(idx2, prev_man, strlen(prev_man)) == 0, "write existing manifest");
+    const char *argv_c[] = { pack_bin, gguf, "-o", out2, "--align", "4096", NULL };
+    rc = run_argv_wait(argv_c, errlog);
+    EXPECT(rc >= 0 && WIFEXITED(rc) && WEXITSTATUS(rc) != 0,
+           "payload rename failure must exit nonzero");
+    EXPECT(!file_contains_str(errlog, "DONE:"), "payload rename failure must not print DONE");
+    EXPECT(!path_is_file(out2_tmp), "payload .tmp must be cleaned up on rename failure");
+    EXPECT(file_contains_str(idx2, "PREVIOUS"), "existing manifest must be preserved on payload rename failure");
+
+    /* Cleanup */
+    unlink(idx2);
+    rmdir(out2);
+    unlink(out);
+    unlink(idx);
+    unlink(gguf);
+    unlink(unrel);
+    unlink(errlog);
+    rmdir(dir);
+    return 0;
+}
+
+/* ============================================================================
+ * Phase 1.2: Shared recall/server affinity policy & child-process mask check
+ * ============================================================================ */
+#ifdef __linux__
+static int verify_child_affinity(const char *env_val, int pre_pin_cpu,
+                                 const int *expect_cpus, int n_expect) {
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        if (pre_pin_cpu >= 0) {
+            cpu_set_t pre;
+            CPU_ZERO(&pre);
+            CPU_SET(pre_pin_cpu, &pre);
+            if (pthread_setaffinity_np(pthread_self(), sizeof(pre), &pre) != 0) _exit(10);
+        }
+        if (env_val == NULL) unsetenv("TRIPI_RECALL_CPUS");
+        else setenv("TRIPI_RECALL_CPUS", env_val, 1);
+
+        tripi_pin_recall_a520();
+
+        cpu_set_t got;
+        CPU_ZERO(&got);
+        if (pthread_getaffinity_np(pthread_self(), sizeof(got), &got) != 0) _exit(11);
+        cpu_set_t want;
+        CPU_ZERO(&want);
+        for (int i = 0; i < n_expect; i++) CPU_SET(expect_cpus[i], &want);
+        if (!CPU_EQUAL(&got, &want)) _exit(12);
+        _exit(0);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) return -1;
+    return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
+}
+#endif
+
+static int test_recall_affinity_policy(void) {
+    TriPiAffinityMask m;
+
+    /* 1. Unset -> default {2, 3, 4} */
+    tripi_affinity_parse_recall_cpus(NULL, 64, &m);
+    EXPECT(!m.inherit && m.used_default && m.count == 3, "unset default count");
+    EXPECT(tripi_affinity_mask_has(&m, 2) && tripi_affinity_mask_has(&m, 3) &&
+           tripi_affinity_mask_has(&m, 4) && !tripi_affinity_mask_has(&m, 0),
+           "unset default cpus");
+
+    /* 2. Empty -> default {2, 3, 4} */
+    tripi_affinity_parse_recall_cpus("", 64, &m);
+    EXPECT(!m.inherit && m.used_default && m.count == 3, "empty default count");
+    EXPECT(tripi_affinity_mask_has(&m, 2) && tripi_affinity_mask_has(&m, 3) &&
+           tripi_affinity_mask_has(&m, 4), "empty default cpus");
+
+    /* 3. "none" and "inherit" -> inherit=1 */
+    tripi_affinity_parse_recall_cpus("none", 64, &m);
+    EXPECT(m.inherit == 1 && m.count == 0, "none -> inherit");
+    tripi_affinity_parse_recall_cpus("inherit", 64, &m);
+    EXPECT(m.inherit == 1 && m.count == 0, "inherit -> inherit");
+
+    /* 4. Separators (comma, space, tab) and duplicates, independent of host CPU count */
+    tripi_affinity_parse_recall_cpus(" 0, 1\t5, 1 , 19 ", 64, &m);
+    EXPECT(!m.inherit && !m.used_default && m.count == 4, "sep/dedup count=%d", m.count);
+    EXPECT(tripi_affinity_mask_has(&m, 0) && tripi_affinity_mask_has(&m, 1) &&
+           tripi_affinity_mask_has(&m, 5) && tripi_affinity_mask_has(&m, 19),
+           "sep/dedup cpus");
+
+    /* 5. Invalid / out-of-range -> fallback default {2, 3, 4} */
+    tripi_affinity_parse_recall_cpus("bogus", 64, &m);
+    EXPECT(!m.inherit && m.used_default && m.count == 3, "invalid fallback");
+    tripi_affinity_parse_recall_cpus("-1, 64, 99999", 64, &m);
+    EXPECT(!m.inherit && m.used_default && m.count == 3, "out-of-range fallback");
+
+    /* 6. Partial valid before non-numeric token stops at non-numeric (preserves original loop) */
+    tripi_affinity_parse_recall_cpus("1,foo,4", 64, &m);
+    EXPECT(!m.inherit && !m.used_default && m.count == 1 && tripi_affinity_mask_has(&m, 1),
+           "stop at non-numeric token");
+
+#ifdef __linux__
+    /* 7. Child-process actual CPU mask verification on the board */
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu >= 5) {
+        const int exp_def[3] = { 2, 3, 4 };
+        const int exp_ovr[2] = { 1, 3 };
+        const int exp_c0[1]  = { 0 };
+        const int exp_c1[1]  = { 1 };
+        EXPECT(verify_child_affinity(NULL,      -1, exp_def, 3) == 0, "child unset -> {2,3,4}");
+        EXPECT(verify_child_affinity("",        -1, exp_def, 3) == 0, "child empty -> {2,3,4}");
+        EXPECT(verify_child_affinity("1, 3",    -1, exp_ovr, 2) == 0, "child override -> {1,3}");
+        EXPECT(verify_child_affinity("none",     0, exp_c0,  1) == 0, "child none preserves {0}");
+        EXPECT(verify_child_affinity("inherit",  1, exp_c1,  1) == 0, "child inherit preserves {1}");
+    }
+#endif
+    return 0;
+}
+
 int main(int argc, char **argv) {
     {
         uint32_t abi_got = 0, abi_exp = 0;
@@ -7552,6 +7910,10 @@ int main(int argc, char **argv) {
         { "npu_q4m_packer_byte_exact",    test_npu_q4m_packer },
         { "npu_packers_2b2",              test_npu_packers_2b2 },
         { "strict_board_matrix_7",        test_strict_board_matrix_7 },
+        /* refactor: io */
+        { "io_atomic_write",              test_io_atomic_write },
+        { "stream_pack_publication",      test_stream_pack_publication },
+        { "recall_affinity_policy",       test_recall_affinity_policy },
     };
 
     printf("=== TriPi Pure-C Test Suite%s ===\n", g_strict_board ? " (--strict-board)" : "");

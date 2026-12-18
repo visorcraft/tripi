@@ -35,6 +35,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "tripi_affinity.h"
 #include "tripi_engine_c.h"
 #include "tripi_v2.h"
 #include "tripi_hash.h"
@@ -43,6 +44,7 @@
 #include "tripi_pld.h"
 #include "tripi_recall_plan.h"
 #include "tripi_scheduler.h"
+#include "tripi_time.h"
 #include "tripi_tokenizer.h"
 #include "tripi_version.h"
 
@@ -58,12 +60,6 @@ static void on_signal(int sig) {
         ssize_t r = write(efd, &one, sizeof(one));
         (void)r;
     }
-}
-
-static double mono_sec(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
 static int send_all(int fd, const void *buf, size_t len) {
@@ -580,7 +576,7 @@ static void handle_health(ServerState *srv, int fd) {
         srv->info.can_batch ? "true" : "false",
         sst.effective_batch_cap,
         (double)srv->info.kv_bytes / (1024.0 * 1024.0),
-        rss, mono_sec() - srv->start_time);
+        rss, tripi_mono_sec() - srv->start_time);
     send_http_json(fd, 200, "OK", jb.buf, jb.len);
     tripi_jb_free(&jb);
 }
@@ -634,7 +630,7 @@ static void handle_metrics(ServerState *srv, int fd) {
         ",\"sse_pauses\":%llu,\"sse_cancels\":%llu"
         ",\"recall_chunks\":%llu,\"recall_embed_dim\":%d,\"recall_ingests\":%llu,\"recall_queries\":%llu,\"recall_compresses\":%llu"
         ",\"kv_mib\":%.2f,\"rss_mib\":%.2f,\"hwm_mib\":%.2f}",
-        mono_sec() - srv->start_time, srv->info.load_s * 1e3,
+        tripi_mono_sec() - srv->start_time, srv->info.load_s * 1e3,
         (unsigned long long)rtot, (unsigned long long)rok, (unsigned long long)rerr,
         (unsigned long long)ptot, (unsigned long long)gtot,
         avg_pp, avg_dec,
@@ -679,13 +675,13 @@ static void handle_recall_ingest(ServerState *srv, int fd, const HttpReq *req) {
     int chunk_chars    = (int)tripi_json_get_i64(j, "chunk_chars", 1200);
     int overlap_chars  = (int)tripi_json_get_i64(j, "overlap_chars", 200);
 
-    double t0 = mono_sec();
+    double t0 = tripi_mono_sec();
     int n_chunks = tripi_recall_store_ingest(
         srv->recall, doc_id, jt->v.str.s, jt->v.str.len,
         tripi_engine_tokenizer(srv->eng),
         tripi_engine_pld(srv->eng),
         chunk_chars, overlap_chars);
-    double dt_ms = (mono_sec() - t0) * 1e3;
+    double dt_ms = (tripi_mono_sec() - t0) * 1e3;
     tripi_json_free(j);
 
     if (n_chunks < 0) {
@@ -728,9 +724,9 @@ static void handle_recall_query(ServerState *srv, int fd, const HttpReq *req) {
 
     TriPiRecallHit *hits = NULL;
     int n_hits = 0;
-    double t0 = mono_sec();
+    double t0 = tripi_mono_sec();
     int rc = tripi_recall_store_query(srv->recall, jq->v.str.s, jq->v.str.len, top_k, allow_fm, &hits, &n_hits);
-    double dt_ms = (mono_sec() - t0) * 1e3;
+    double dt_ms = (tripi_mono_sec() - t0) * 1e3;
 
     if (rc != 0) {
         tripi_json_free(j);
@@ -1396,36 +1392,8 @@ typedef struct {
     int          conn_slot;
 } ConnTask;
 
-static void server_pin_a520_worker(void) {
-#ifdef __linux__
-    const char *e = getenv("TRIPI_RECALL_CPUS");
-    if (e && (strcmp(e, "none") == 0 || strcmp(e, "inherit") == 0)) return;
-    cpu_set_t cs;
-    CPU_ZERO(&cs);
-    int nset = 0;
-    if (e && e[0]) {
-        const char *p = e;
-        while (*p) {
-            while (*p == ' ' || *p == ',' || *p == '\t') p++;
-            if (!*p) break;
-            char *endp = NULL;
-            long v = strtol(p, &endp, 10);
-            if (endp == p) break;
-            if (v >= 0 && v < CPU_SETSIZE) { CPU_SET((int)v, &cs); nset++; }
-            p = endp;
-        }
-    }
-    if (nset == 0) {
-        CPU_SET(2, &cs);
-        CPU_SET(3, &cs);
-        CPU_SET(4, &cs);
-    }
-    (void)pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
-#endif
-}
-
 static void *conn_worker(void *arg) {
-    server_pin_a520_worker();
+    tripi_pin_recall_a520();
     ConnTask *ct = (ConnTask *)arg;
     ServerState *srv = ct->srv;
     int fd   = ct->client_fd;
@@ -1695,7 +1663,7 @@ int main(int argc, char **argv) {
     srv.recall_top_k          = recall_k;
     srv.default_include_stats = inc_stats;
     srv.max_body_bytes        = max_body;
-    srv.start_time            = mono_sec();
+    srv.start_time            = tripi_mono_sec();
     pthread_mutex_init(&srv.stat_mu, NULL);
     pthread_mutex_init(&srv.ptok_mu, NULL);
     pthread_mutex_init(&srv.conn_mu, NULL);
@@ -1730,7 +1698,7 @@ int main(int argc, char **argv) {
     if (recall_dir && recall_dir[0]) {
         cpu_set_t saved_mask;
         bool has_saved = (pthread_getaffinity_np(pthread_self(), sizeof(saved_mask), &saved_mask) == 0);
-        server_pin_a520_worker();
+        tripi_pin_recall_a520();
         srv.recall = tripi_recall_store_open_ex(recall_dir, NULL, NULL, recall_ow, recall_edim, recall_egguf);
         if (has_saved) (void)pthread_setaffinity_np(pthread_self(), sizeof(saved_mask), &saved_mask);
         if (!srv.recall) {

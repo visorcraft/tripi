@@ -4,6 +4,8 @@
 #define _GNU_SOURCE
 
 #include "tripi_pack_cache.h"
+#include "tripi_io.h"
+#include "tripi_paths.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -91,13 +93,14 @@ static int resolve_cache_path(const char *model_fp, const char *pack_kind, char 
     char dir[768];
     if (env && env[0]) {
         if (strcmp(env, "0") == 0 || strcmp(env, "off") == 0 || strcmp(env, "none") == 0) return -1;
-        snprintf(dir, sizeof(dir), "%s", env);
+        if (tripi_copy_str(dir, sizeof(dir), env) != 0) return -1;
     } else {
         const char *home = getenv("HOME");
         if (home && home[0]) {
-            snprintf(dir, sizeof(dir), "%s/.cache/tripi/packs", home);
+            int nd = snprintf(dir, sizeof(dir), "%s/.cache/tripi/packs", home);
+            if (nd < 0 || (size_t)nd >= sizeof(dir)) return -1;
         } else {
-            snprintf(dir, sizeof(dir), "/tmp/tripi_packs");
+            if (tripi_copy_str(dir, sizeof(dir), "/tmp/tripi_packs") != 0) return -1;
         }
     }
     if (create_dir && mkdir_p(dir) != 0) return -1;
@@ -206,22 +209,6 @@ void tripi_pack_cache_close(TriPiPackCache *pc) {
     free(pc);
 }
 
-static int write_all_fd(int fd, const void *buf, size_t n) {
-    const uint8_t *p = (const uint8_t *)buf;
-    size_t done = 0;
-    while (done < n) {
-        size_t chunk = (n - done > (64u << 20)) ? (64u << 20) : (n - done);
-        ssize_t w = write(fd, p + done, chunk);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (w == 0) return -1;
-        done += (size_t)w;
-    }
-    return 0;
-}
-
 int tripi_pack_cache_save(
     const char *model_fp,
     const char *pack_kind,
@@ -232,7 +219,8 @@ int tripi_pack_cache_save(
     if (!items || !ptrs || n_items == 0) return -1;
     char path[1024], tmp_path[1100];
     if (resolve_cache_path(model_fp, pack_kind, path, sizeof(path), 1) != 0) return -1;
-    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld", path, (long)getpid());
+    int n_tmp = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld", path, (long)getpid());
+    if (n_tmp < 0 || (size_t)n_tmp >= sizeof(tmp_path)) return -1;
 
     TriPiPackCacheEntry *ents = (TriPiPackCacheEntry *)calloc((size_t)n_items, sizeof(TriPiPackCacheEntry));
     if (!ents) return -1;
@@ -264,23 +252,23 @@ int tripi_pack_cache_save(
     static const uint8_t ZEROS[64] = {0};
     int rc = 0;
     uint64_t written = 0;
-    if (write_all_fd(fd, &hdr, sizeof(hdr)) != 0) rc = -1;
+    if (tripi_io_write_all_fd(fd, &hdr, sizeof(hdr)) != 0) rc = -1;
     written += sizeof(hdr);
-    if (rc == 0 && write_all_fd(fd, ents, (size_t)n_items * sizeof(TriPiPackCacheEntry)) != 0) rc = -1;
+    if (rc == 0 && tripi_io_write_all_fd(fd, ents, (size_t)n_items * sizeof(TriPiPackCacheEntry)) != 0) rc = -1;
     written += (uint64_t)n_items * sizeof(TriPiPackCacheEntry);
 
     for (uint32_t i = 0; rc == 0 && i < n_items; i++) {
         if (ents[i].data_off > written) {
             size_t pad = (size_t)(ents[i].data_off - written);
-            if (write_all_fd(fd, ZEROS, pad) != 0) { rc = -1; break; }
+            if (tripi_io_write_all_fd(fd, ZEROS, pad) != 0) { rc = -1; break; }
             written += pad;
         }
-        if (write_all_fd(fd, ptrs[i], (size_t)ents[i].data_bytes) != 0) { rc = -1; break; }
+        if (tripi_io_write_all_fd(fd, ptrs[i], (size_t)ents[i].data_bytes) != 0) { rc = -1; break; }
         written += ents[i].data_bytes;
     }
     if (rc == 0 && cur_off > written) {
         size_t pad = (size_t)(cur_off - written);
-        if (write_all_fd(fd, ZEROS, pad) != 0) rc = -1;
+        if (tripi_io_write_all_fd(fd, ZEROS, pad) != 0) rc = -1;
     }
     if (close(fd) != 0) rc = -1;
     free(ents);
