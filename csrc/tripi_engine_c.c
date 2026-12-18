@@ -5781,17 +5781,11 @@ int tripi_engine_generate_embeds_handoff(
                 }
             }
 
-            st.accepted += (a_commit - 1);
-            if (pld_src == 1) st.pld_l1_accepted += (a_commit - 1);
-            else if (pld_src == 2) st.pld_l2_accepted += (a_commit - 1);
+            record_spec_accept(&st, a_commit - 1, pld_src, false);
             st.passes++;
 
             int n_before = n_out;
-            bool term = false;
-            for (int j = 1; j < a_commit && n_out < gp.max_new; j++) {
-                out[n_out++] = toks[j];
-                if (emit_token(&ec, eng->tok, toks[j])) { term = true; break; }
-            }
+            bool term = emit_spec_accepted(&ec, eng->tok, toks + 1, a_commit - 1, out, &n_out, gp.max_new);
             if (!term && !hit_stop && n_out < gp.max_new) {
                 int32_t bonus = g_ids[a_commit - 1];
                 out[n_out++] = bonus;
