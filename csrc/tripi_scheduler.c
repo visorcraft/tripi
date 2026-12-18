@@ -20,6 +20,7 @@
 #include <unistd.h>
 
 #include "tripi_pld.h"
+#include "tripi_stop_match.h"
 #include "tripi_tokenizer.h"
 #include "tripi_v2.h"
 
@@ -97,12 +98,10 @@ struct TriPiSchedReq {
     int                pinned_entry_idx; /* >= 0 while holding a checkpoint pin */
     uint64_t           rng_state;
     TriPiStreamDecoder sdec;
+    TriPiStopMatcher   stop_matcher;
     int32_t           *gen_ids;
     int                n_gen;
     int                gen_cap;
-    char              *decoded_tail;     /* rolling tail for stop-string matching */
-    size_t             tail_len;
-    size_t             tail_cap;
     double             t_submit;
     double             t_pf_start;
     double             t_pf_end;
@@ -258,7 +257,7 @@ static void req_destroy(TriPiSchedReq *r) {
     free(r->stop_copies);
     free(r->stop_ptrs);
     free(r->gen_ids);
-    free(r->decoded_tail);
+    tripi_stop_match_free(&r->stop_matcher);
     free(r->itl_ms);
     pthread_cond_destroy(&r->drain_cv);
     pthread_cond_destroy(&r->done_cv);
@@ -829,32 +828,6 @@ static bool req_check_backpressure(TriPiSchedReq *r, bool *out_paused) {
     return true;
 }
 
-static bool req_check_stop_strings(TriPiSchedReq *r, const char *piece, size_t len) {
-    if (r->n_stops <= 0 || len == 0) return false;
-    if (r->tail_len + len + 1u > r->tail_cap) {
-        size_t nc = (r->tail_len + len + 256u) * 2u;
-        char *nb = (char *)realloc(r->decoded_tail, nc);
-        if (!nb) return false;
-        r->decoded_tail = nb;
-        r->tail_cap = nc;
-    }
-    memcpy(r->decoded_tail + r->tail_len, piece, len);
-    r->tail_len += len;
-    r->decoded_tail[r->tail_len] = '\0';
-    for (int i = 0; i < r->n_stops; i++) {
-        if (r->stop_copies[i] && r->stop_copies[i][0] && strstr(r->decoded_tail, r->stop_copies[i])) {
-            return true;
-        }
-    }
-    /* Keep bounded rolling tail (512 bytes) */
-    if (r->tail_len > 1024u) {
-        memmove(r->decoded_tail, r->decoded_tail + (r->tail_len - 512u), 512u);
-        r->tail_len = 512u;
-        r->decoded_tail[r->tail_len] = '\0';
-    }
-    return false;
-}
-
 static int cmp_dbl_asc(const void *a, const void *b) {
     double da = *(const double *)a, db = *(const double *)b;
     return (da < db) ? -1 : ((da > db) ? 1 : 0);
@@ -952,14 +925,21 @@ static bool req_record_token(TriPiScheduler *s, TriPiSchedReq *r, int32_t tok_id
     }
     r->t_last_tok = now;
 
-    char piece[256];
-    size_t plen = tripi_sdec_push(&r->sdec, tok_id, piece, sizeof(piece));
+    char piece[1024];
+    size_t plen = 0;
+    TriPiStopDecStatus ds = tripi_stop_decode_token(&r->sdec, &r->stop_matcher, tok_id,
+                                                    piece, sizeof(piece), &plen);
+    if (ds == TRIPI_STOP_DEC_ERR) {
+        snprintf(r->stats.finish_reason, sizeof(r->stats.finish_reason), "error");
+        *out_stop = true;
+        return false;
+    }
+    if (ds == TRIPI_STOP_DEC_MATCH) {
+        snprintf(r->stats.finish_reason, sizeof(r->stats.finish_reason), "stop");
+        *out_stop = true;
+        return true;
+    }
     if (plen > 0) {
-        if (req_check_stop_strings(r, piece, plen)) {
-            snprintf(r->stats.finish_reason, sizeof(r->stats.finish_reason), "stop");
-            *out_stop = true;
-            return true;
-        }
         if (!req_push_piece(r, tok_id, piece, plen)) {
             *out_stop = true;
             return false;
@@ -980,7 +960,6 @@ typedef struct {
     TriPiScheduler *sched;
     TriPiSchedReq  *req;
     bool            can_migrate;
-    bool            any_emitted;
 } SingleCbCtx;
 
 static inline bool sched_is_stopped(const TriPiScheduler *s) {
@@ -999,7 +978,6 @@ static int single_token_cb(int32_t tok_id, const char *piece, size_t len, void *
     TriPiSchedReq *r = sc->req;
     if (sched_is_stopped(sc->sched)) return 1;
     if (len > 0) {
-        sc->any_emitted = true;
         if (r->stream && !req_push_piece(r, tok_id, piece, len)) return 1;
     }
     /* Wait on drain_cv if paused on high-water backpressure, cancel if stalled past deadline */
@@ -1046,20 +1024,22 @@ static int single_token_cb(int32_t tok_id, const char *piece, size_t len, void *
 static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
     bool can_migrate = (s->info.can_batch && !s->info.has_stream &&
                         s->info.kv_window == 0 && r->prompt_embeds == NULL);
-    SingleCbCtx sc = { s, r, can_migrate, false };
+    SingleCbCtx sc = { s, r, can_migrate };
+    TriPiGenEmitHandoff handoff = { &r->sdec, &r->stop_matcher };
     int32_t *out_ids = NULL;
     int n_out = 0;
     TriPiGenStats st;
     memset(&st, 0, sizeof(st));
     double t_pf0 = sched_mono_sec();
 
-    int rc = tripi_engine_generate_embeds_ex(
+    int rc = tripi_engine_generate_embeds_handoff(
         s->eng, r->prompt_ids, r->prompt_embeds, r->n_prompt, &r->gp,
         r->stream ? single_token_cb : NULL,
         r->stream ? &sc : NULL,
         can_migrate ? single_yield_check : NULL,
         can_migrate ? &sc : NULL,
         &r->rng_state,
+        &handoff,
         &out_ids, &n_out, &st);
 
     /* Seamless single-stream -> continuous-batch live migration on peer arrival */
@@ -1083,7 +1063,6 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
                 r->have_cur_tok   = true;
                 r->checked_prefix = true;
                 r->prefix_saved   = true;
-                r->sdec.first_emitted = sc.any_emitted;
                 r->passes         = st.passes + 1;
                 r->drafted        = st.drafted;
                 r->accepted       = st.accepted;
@@ -1093,23 +1072,6 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
                 r->t_last_tok     = sched_mono_sec();
                 r->stats.prompt_tokens = 0;
                 r->stats.finish_reason[0] = '\0';
-                if (r->n_stops > 0) {
-                    int tail_n = (n_out > 64) ? 64 : n_out;
-                    size_t tlen = 0;
-                    char *td = tripi_tok_decode(tripi_engine_tokenizer(s->eng),
-                                                out_ids + (n_out - tail_n), tail_n, true, &tlen);
-                    if (td && tlen > 0) {
-                        size_t keep = (tlen > 512u) ? 512u : tlen;
-                        r->decoded_tail = (char *)malloc(keep + 1u);
-                        if (r->decoded_tail) {
-                            memcpy(r->decoded_tail, td + (tlen - keep), keep);
-                            r->decoded_tail[keep] = '\0';
-                            r->tail_len = keep;
-                            r->tail_cap = keep + 1u;
-                        }
-                    }
-                    free(td);
-                }
                 pthread_mutex_lock(&s->mu);
                 s->single_active = NULL;
                 s->active[s->n_active++] = r;
@@ -2109,16 +2071,26 @@ TriPiSchedReq *tripi_scheduler_submit(TriPiScheduler *s, const TriPiSchedSubmit 
     if (sub->gp.stop_strings && sub->gp.n_stop_strings > 0) {
         r->stop_copies = (char **)calloc((size_t)sub->gp.n_stop_strings, sizeof(char *));
         r->stop_ptrs   = (const char **)calloc((size_t)sub->gp.n_stop_strings, sizeof(const char *));
-        if (r->stop_copies && r->stop_ptrs) {
-            for (int i = 0; i < sub->gp.n_stop_strings; i++) {
-                if (sub->gp.stop_strings[i]) {
-                    r->stop_copies[r->n_stops] = strdup(sub->gp.stop_strings[i]);
-                    r->stop_ptrs[r->n_stops]   = r->stop_copies[r->n_stops];
-                    r->n_stops++;
+        if (!r->stop_copies || !r->stop_ptrs) {
+            req_destroy(r);
+            return NULL;
+        }
+        for (int i = 0; i < sub->gp.n_stop_strings; i++) {
+            if (sub->gp.stop_strings[i]) {
+                r->stop_copies[r->n_stops] = strdup(sub->gp.stop_strings[i]);
+                if (!r->stop_copies[r->n_stops]) {
+                    req_destroy(r);
+                    return NULL;
                 }
+                r->stop_ptrs[r->n_stops] = r->stop_copies[r->n_stops];
+                r->n_stops++;
             }
-            r->gp.stop_strings   = r->stop_ptrs;
-            r->gp.n_stop_strings = r->n_stops;
+        }
+        r->gp.stop_strings   = r->stop_ptrs;
+        r->gp.n_stop_strings = r->n_stops;
+        if (tripi_stop_match_init(&r->stop_matcher, r->stop_ptrs, r->n_stops) != 0) {
+            req_destroy(r);
+            return NULL;
         }
     }
 
