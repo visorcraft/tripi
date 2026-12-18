@@ -995,3 +995,19 @@ int test_json_schema_subset(void) {
     tripi_json_free(js);
     return 0;
 }
+
+int test_openai_usage_object(void) {
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, 128);
+    tripi_format_usage(&jb, 100, 20, 64);
+    EXPECT(jb.buf && strcmp(jb.buf,
+        "\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"total_tokens\":120,"
+        "\"prompt_tokens_details\":{\"cached_tokens\":64}}") == 0,
+        "usage json: %s", jb.buf ? jb.buf : "(null)");
+    tripi_jb_free(&jb);
+    tripi_jb_init(&jb, 128);
+    tripi_format_usage(&jb, 5, 0, -1);
+    EXPECT(jb.buf && strstr(jb.buf, "\"cached_tokens\":0") != NULL, "negative cache clamps");
+    tripi_jb_free(&jb);
+    return 0;
+}

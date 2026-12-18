@@ -1526,6 +1526,15 @@ char *tripi_tools_apply_response_format(char *prompt, size_t *io_len, const TriP
     return out.buf;
 }
 
+void tripi_format_usage(TriPiJsonBuf *jb, int prompt_tokens, int completion_tokens, int cached_tokens) {
+    if (!jb) return;
+    if (cached_tokens < 0) cached_tokens = 0;
+    tripi_jb_printf(jb,
+        "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,"
+        "\"prompt_tokens_details\":{\"cached_tokens\":%d}}",
+        prompt_tokens, completion_tokens, prompt_tokens + completion_tokens, cached_tokens);
+}
+
 /* ============================================================================
  * Incremental SSE Streaming Tool-Call Parser
  * ============================================================================ */

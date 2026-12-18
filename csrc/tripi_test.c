@@ -196,6 +196,7 @@ int main(int argc, char **argv) {
         { "tool_call_id_order",           test_tool_call_id_order },
         { "tool_choice_required",         test_tool_choice_required },
         { "json_schema_subset",           test_json_schema_subset },
+        { "openai_usage_object",          test_openai_usage_object },
         { "smol_serve_sched_multiturn",   test_smol_serve_sched_multiturn },
         /* pixelLM-10M core */
         { "pixel_core_unit",              test_pixel_core_unit },

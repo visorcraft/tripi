@@ -2464,6 +2464,10 @@ TriPiSchedReq *tripi_scheduler_submit(TriPiScheduler *s, const TriPiSchedSubmit 
 uint64_t tripi_sched_req_gen(const TriPiSchedReq *r) { return r ? r->req_gen : 0; }
 int      tripi_sched_req_wake_fd(const TriPiSchedReq *r) { return r ? r->wake_efd : -1; }
 bool     tripi_sched_req_was_prefix_hit(const TriPiSchedReq *r) { return r ? r->prefix_hit : false; }
+int      tripi_sched_req_cached_tokens(const TriPiSchedReq *r) {
+    if (!r || !r->prefix_hit || r->prefix_len <= 0) return 0;
+    return r->prefix_len;
+}
 const char *tripi_sched_req_prefix_key(const TriPiSchedReq *r) { return r ? r->prefix_key : ""; }
 
 bool tripi_sched_req_is_done(const TriPiSchedReq *r_const) {

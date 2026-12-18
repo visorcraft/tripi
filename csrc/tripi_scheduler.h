@@ -116,6 +116,7 @@ int             tripi_sched_req_wake_fd(const TriPiSchedReq *req);
 bool            tripi_sched_req_is_done(const TriPiSchedReq *req);
 bool            tripi_sched_req_was_cancelled(const TriPiSchedReq *req);
 bool            tripi_sched_req_was_prefix_hit(const TriPiSchedReq *req);
+int             tripi_sched_req_cached_tokens(const TriPiSchedReq *req);
 const char     *tripi_sched_req_prefix_key(const TriPiSchedReq *req);
 
 /* Pop the next complete UTF-8 token fragment from the non-blocking SSE queue.

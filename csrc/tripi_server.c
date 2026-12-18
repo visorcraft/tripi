@@ -594,9 +594,7 @@ static int pump_sse_nonblocking(int fd, TriPiSchedReq *sreq, const char *req_id,
                     tripi_jb_cstr(&tx, fin_reason);
                     tripi_jb_puts(&tx, "}]");
                     if (include_usage) {
-                        tripi_jb_printf(&tx, ",\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}",
-                                        out_stats->prompt_tokens, out_stats->generated_tokens,
-                                        out_stats->prompt_tokens + out_stats->generated_tokens);
+                        tripi_jb_puts(&tx, ",\"usage\":null");
                     }
                     if (include_stats) {
                         tripi_jb_printf(&tx,
@@ -610,7 +608,18 @@ static int pump_sse_nonblocking(int fd, TriPiSchedReq *sreq, const char *req_id,
                         }
                         tripi_jb_putc(&tx, '}');
                     }
-                    tripi_jb_puts(&tx, "}\n\ndata: [DONE]\n\n");
+                    if (include_usage) {
+                        tripi_jb_puts(&tx, "}\n\ndata: {\"id\":");
+                        tripi_jb_cstr(&tx, req_id);
+                        tripi_jb_printf(&tx, ",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":", created);
+                        tripi_jb_cstr(&tx, model_name);
+                        tripi_jb_puts(&tx, ",\"choices\":[],");
+                        tripi_format_usage(&tx, out_stats->prompt_tokens, out_stats->generated_tokens,
+                                           tripi_sched_req_cached_tokens(sreq));
+                        tripi_jb_puts(&tx, "}\n\ndata: [DONE]\n\n");
+                    } else {
+                        tripi_jb_puts(&tx, "}\n\ndata: [DONE]\n\n");
+                    }
                 } else {
                     tripi_jb_raw(&tx, env_hdr.buf, env_hdr.len);
                     tripi_jb_puts(&tx, ",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":");
@@ -1588,6 +1597,7 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
     int n_gen = 0;
     int rc = tripi_sched_req_wait_done(sreq, &gen_ids, &n_gen, &st);
     bool prefix_hit = tripi_sched_req_was_prefix_hit(sreq);
+    int cached = tripi_sched_req_cached_tokens(sreq);
     tripi_sched_req_release(sreq);
 
     if (rc != 0) {
@@ -1695,9 +1705,8 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
         tripi_jb_puts(&jb, "}]");
     }
     tripi_json_free(j);
-    tripi_jb_printf(&jb,
-        ",\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}",
-        st.prompt_tokens, st.generated_tokens, st.prompt_tokens + st.generated_tokens);
+    tripi_jb_putc(&jb, ',');
+    tripi_format_usage(&jb, st.prompt_tokens, st.generated_tokens, cached);
     if (include_stats) {
         tripi_jb_printf(&jb,
             ",\"tripi_stats\":{\"pp_tps\":%.2f,\"decode_tps\":%.2f,\"ttft_ms\":%.2f"

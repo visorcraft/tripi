@@ -127,6 +127,7 @@ void tripi_tools_keep_named_calls(TriPiToolParseResult *res, const char *forced_
 int tripi_tool_close_count(char carry[16], size_t *carry_len, const char *piece, size_t n);
 int tripi_schema_validate(const TriPiJson *value, const TriPiJson *schema, char *err, size_t err_cap);
 char *tripi_tools_apply_response_format(char *prompt, size_t *io_len, const TriPiJson *jrf);
+void tripi_format_usage(TriPiJsonBuf *jb, int prompt_tokens, int completion_tokens, int cached_tokens);
 
 typedef enum {
     TRIPI_SSE_DELTA_CONTENT   = 0,
