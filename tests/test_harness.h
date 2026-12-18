@@ -44,5 +44,26 @@ int test_w2_fused_topk_parity(void);
 int test_loopres_router_and_state(void);
 int test_six_models_architectures(void);
 int test_bfmmla_4rows_m8(void);
+int test_stream_crc(void);
+int test_stream_f18_priority(void);
+int test_io_atomic_write(void);
+int test_stream_pack_publication(void);
+int test_inference_determinism(void);
+int test_engine_safety_0a(void);
+int test_planner_policy_mem_0c(void);
+int test_silicon_opts_0d(void);
+int test_spec_parity_sampler_1a(void);
+int test_drafter_solospec_1b(void);
+int test_stop_matching_char_2(void);
+int test_spec_emit_contract_3(void);
+int test_sampler_isolation_3(void);
+int test_tnpu0001_validation_0a2(void);
+int test_npu_q4m_packer(void);
+int test_tnpu0002_dense27b_2a(void);
+int test_tnpu0003_gemma4_2a(void);
+int test_dense27b_hetero_3(void);
+int test_gemma4_hetero_4(void);
+int test_npu_packers_2b2(void);
+int test_strict_board_matrix_7(void);
 
 #endif /* TRIPI_TEST_HARNESS_H */
