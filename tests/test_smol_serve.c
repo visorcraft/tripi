@@ -11,8 +11,10 @@
 
 #include "test_harness.h"
 #include "tripi_engine_c.h"
+#include "tripi_gguf.h"
 #include "tripi_json.h"
 #include "tripi_scheduler.h"
+#include "tripi_tokenizer.h"
 #include "tripi_tools.h"
 
 /* ============================================================================
@@ -164,6 +166,62 @@ int test_smol_serve_template_and_tools(void) {
         tripi_json_free(jm);
         tripi_json_free(jt);
         tripi_json_free(jf);
+    }
+
+    /* 1d. Token-level validation against SmolSwarm-9B GGUF tokenizer when present on board */
+    {
+        char root[512], smol_path[1024];
+        resolve_models_root(root, sizeof(root));
+        snprintf(smol_path, sizeof(smol_path), "%s/smolswarm-9b/SmolSwarm-9B-Q4_K_M.gguf", root);
+        if (path_is_file(smol_path)) {
+            TriPiGguf *g = tripi_gguf_open(smol_path);
+            EXPECT(g != NULL, "open SmolSwarm-9B GGUF for tokenizer validation");
+            TriPiTokenizer *tok = tripi_tok_from_gguf(g);
+            EXPECT(tok != NULL, "load SmolSwarm-9B tokenizer");
+
+            const char *mjson =
+                "[{\"role\":\"system\",\"content\":\"Be concise.\"},"
+                "{\"role\":\"user\",\"content\":\"Read main.c\"},"
+                "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":["
+                  "{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"main.c\\\"}\"}}"
+                "]},"
+                "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"int main(void){return 0;}\"}]";
+            TriPiJson *jm = tripi_json_parse(mjson, strlen(mjson));
+            TriPiJson *jt = tripi_json_parse(TOOLS_TWO, strlen(TOOLS_TWO));
+            EXPECT(jm && jt, "parse smol tok fixtures");
+
+            size_t flen = 0, plen = 0;
+            char *full = tripi_tools_render_qwen35(jm, jt, NULL, false, true, 0, &flen);
+            size_t pmsgs = tripi_tools_prefix_msg_count(jm);
+            char *pfx  = tripi_tools_render_qwen35(jm, jt, NULL, false, false, pmsgs, &plen);
+            EXPECT(full && pfx && plen < flen, "render smol tok prompt+prefix");
+
+            int32_t *fids = NULL, *pids = NULL;
+            int32_t fn = tripi_tok_encode(tok, full, flen, -1, true, &fids);
+            int32_t pn = tripi_tok_encode(tok, pfx,  plen, -1, true, &pids);
+            EXPECT(fn > 40 && pn > 20 && pn < fn, "encode smol prompt (%d) and prefix (%d)", fn, pn);
+            EXPECT(memcmp(fids, pids, (size_t)pn * sizeof(int32_t)) == 0,
+                   "SmolSwarm-9B token-level prefix must match full prompt without BPE seam breaks");
+
+            /* Verify special tokens <|im_start|> and <|im_end|> encode to single tokens */
+            int32_t *s_ids = NULL, *e_ids = NULL;
+            int32_t sn = tripi_tok_encode(tok, "<|im_start|>", 12, 0, true, &s_ids);
+            int32_t en = tripi_tok_encode(tok, "<|im_end|>", 10, 0, true, &e_ids);
+            EXPECT(sn == 1 && en == 1 && fids[0] == s_ids[0] && pids[pn - 2] == e_ids[0],
+                   "SmolSwarm special tokens: sn=%d en=%d fids[0]=%d im_start=%d",
+                   sn, en, fids[0], sn > 0 ? s_ids[0] : -1);
+
+            free(s_ids);
+            free(e_ids);
+            free(fids);
+            free(pids);
+            free(full);
+            free(pfx);
+            tripi_json_free(jm);
+            tripi_json_free(jt);
+            tripi_tok_free(tok);
+            tripi_gguf_close(g);
+        }
     }
 
     return 0;
