@@ -1278,15 +1278,8 @@ static int batch_forward_dispatch(
     const int32_t *lens, const int32_t *flat_ids, int is_verify,
     int32_t *out_argmax, float *out_h_final
 ) {
-    if (s->info.family == TRIPI_FAMILY_QWEN4) {
-        return tripi_v2_q4_batch_forward(B, sids, pos0s, lens, flat_ids, is_verify,
-                                         out_argmax, out_h_final, NULL);
-    }
-    if (s->info.family == TRIPI_FAMILY_MOE) {
-        return tripi_v2_moe_batch_forward(B, sids, pos0s, lens, flat_ids, is_verify,
-                                          out_argmax, out_h_final);
-    }
-    return -1;
+    return tripi_engine_batch_forward(s->eng, B, sids, pos0s, lens, flat_ids, is_verify,
+                                      out_argmax, out_h_final);
 }
 
 static int batch_snapshot_dispatch(TriPiScheduler *s, int B, const int32_t *sids) {
@@ -1308,15 +1301,7 @@ static bool req_is_batch_eligible(const TriPiScheduler *s, const TriPiSchedReq *
 
 static int batch_head_argmax_dispatch(TriPiScheduler *s, int M_tok, const float *h_rows, int32_t *out_ids) {
     if (M_tok <= 0) return 0;
-    if (s->info.family == TRIPI_FAMILY_QWEN4) {
-        tripi_v2_q4_head_batch_argmax(h_rows, M_tok, out_ids);
-        return 0;
-    }
-    if (s->info.family == TRIPI_FAMILY_MOE) {
-        tripi_v2_moe_head_batch_argmax(h_rows, M_tok, out_ids);
-        return 0;
-    }
-    return -1;
+    return tripi_engine_head_batch_argmax(s->eng, h_rows, M_tok, out_ids);
 }
 
 static int batch_class_idx(int B) {
@@ -1549,9 +1534,11 @@ static void sched_step_active_batch(TriPiScheduler *s) {
     if (n_pf_cands > 0) {
         int n_tot = 0, total_rows = 0;
         bool any_needs_tok = false;
+        int max_flat = (s->info.family == TRIPI_FAMILY_MOE && s->info.NE == 0 && s->info.has_npu)
+                     ? 96 : TRIPI_SCHED_MAX_FLAT_ROWS;
         int pf_budget = (n_dec_cands > 0)
-                      ? min_i(s->mixed_pf_chunk, TRIPI_SCHED_MAX_FLAT_ROWS - n_dec_cands)
-                      : TRIPI_SCHED_MAX_FLAT_ROWS;
+                      ? min_i(s->mixed_pf_chunk, max_flat - n_dec_cands)
+                      : max_flat;
         if (pf_budget < 1) pf_budget = 1;
 
         for (int i = 0; i < s->n_active; i++) {
