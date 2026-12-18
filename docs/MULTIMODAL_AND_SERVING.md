@@ -38,6 +38,20 @@ Supported HTTP endpoints:
 
 Pass `--api-key <secret>` to enforce Bearer token authentication on all non-health routes. Stop the server cleanly with `SIGINT` or `SIGTERM` (`RC=0`, interrupts blocked HTTP reads and slow SSE drains cleanly). See [Quick Start](QUICKSTART.md) for `curl` examples.
 
+### Not served
+
+These OpenAI products are not implemented. `POST` or `GET` returns HTTP 404 with `{"error":{"type":"invalid_request_error","code":"not_found"}}`:
+
+- `/v1/responses`
+- `/v1/embeddings`
+- `/v1/audio`
+- `/v1/images`
+- `/v1/moderations`
+- `/v1/files`
+- `/v1/batches`
+
+Pi and pi-swarm use `/v1/chat/completions` (`api: "openai-completions"`). `logprobs` and token-level grammars are also not served; a request that sets `logprobs` to true receives HTTP 400 `unsupported_parameter`.
+
 ### Continuous batching, Split-Prefix checkpoints, and SSE backpressure
 
 `csrc/tripi_scheduler.{h,c}` runs a single-owner inference loop so no two threads ever race on accelerator handles or KV slots:
