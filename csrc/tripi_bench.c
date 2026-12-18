@@ -511,6 +511,15 @@ static const BenchTarget TARGETS[] = {
       "zaya1.5-8b-npu-q4m", NULL, NULL, 8, 2048, 0, 0.50f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
     { "zaya1.5-8b-accel-sf",          "accel-spec",  "zaya1.5-8b-diffusion/Zaya1.5-8B-Diffusion-Q4_K_M.gguf",
       "zaya1.5-8b-npu-q4m", NULL, NULL, 8, 2048, 0, 0.50f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, "zaya1.5-8b-diffusion/draft-heads.safetensors" },
+    /* 21. SmolSwarm-9B (32L GDN 3:1 + Gated Full-Attn, Q8_0 KV, NPU dense-q4t + Mali-G720 GPU head + PLD) */
+    { "smolswarm-9b-cpu-plain",       "cpu-plain",   "smolswarm-9b/SmolSwarm-9B-Q4_K_M.gguf",
+      NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
+    { "smolswarm-9b-cpu-spec",        "cpu-spec",    "smolswarm-9b/SmolSwarm-9B-Q4_K_M.gguf",
+      NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, true,  false, false, 0.0, 0, 0, 128, 0, 0, NULL },
+    { "smolswarm-9b-accel-plain",     "accel-plain", "smolswarm-9b/SmolSwarm-9B-Q4_K_M.gguf",
+      "smolswarm-9b/npu-q4t", NULL, NULL, 7, 2048, 1, 0.25f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
+    { "smolswarm-9b-accel-spec",      "accel-spec",  "smolswarm-9b/SmolSwarm-9B-Q4_K_M.gguf",
+      "smolswarm-9b/npu-q4t", NULL, NULL, 7, 2048, 1, 0.25f, 0, false, true,  false, false, 0.0, 0, 0, 128, 0, 0, NULL },
 };
 
 static int run_one_target_json(const BenchTarget *bt, const char *root, int runs, int n_prompt,

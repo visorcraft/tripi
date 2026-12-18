@@ -182,6 +182,9 @@ int main(int argc, char **argv) {
         { "stop_matching_char_2",         test_stop_matching_char_2 },
         { "spec_emit_contract_3",         test_spec_emit_contract_3 },
         { "sampler_isolation_3",          test_sampler_isolation_3 },
+        /* refactor: smol-engine */
+        { "smol_engine_api_and_kv",       test_smol_engine_api_and_kv },
+        { "smol_engine_batched_ckpt",     test_smol_engine_batched_ckpt },
     };
 
     printf("=== TriPi Pure-C Test Suite%s ===\n", g_strict_board ? " (--strict-board)" : "");

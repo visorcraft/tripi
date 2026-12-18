@@ -110,6 +110,21 @@ int tripi_dense27b_verify_body(
     float *out_h_all
 );
 
+/* Multi-slot batched forward (B=1..8) using Zhouyi V3 NPU FFN + 7x Cortex-A720 cooperation.
+ * Caller handles head (GPU+CPU or CPU) when out_argmax_opt is NULL. Returns 0 on success. */
+int tripi_dense27b_batch_forward(
+    TriPiDense27BRunner *r,
+    int B,
+    const int32_t *slot_ids,
+    const int32_t *pos0s,
+    const int32_t *lens,
+    const int32_t *flat_ids,
+    int is_verify,
+    int emit_all_h,
+    float *out_h_final_opt,
+    int32_t *out_argmax_opt
+);
+
 #ifdef __cplusplus
 }
 #endif

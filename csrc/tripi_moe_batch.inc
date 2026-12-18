@@ -492,6 +492,325 @@ int tripi_v2_moe_batch_commit(
     return 0;
 }
 
+static void moe_batch_attn_and_ffn_norm(
+    int l, int B, const int32_t *slot_ids, const int32_t *pos0s, const int32_t *lens,
+    const int32_t *offs, int total_n, int is_verify
+) {
+    const TriPiMoeSpec *s = &M.spec;
+    const TriPiMoeLayer *L = &M.layers[l];
+    const int H = s->H, NH = s->NH, NKV = s->NKV, HD = s->HD;
+    const int q_dim = NH * HD, kv_dim = NKV * HD;
+    const uint32_t lmask = v2_hdmd_layer_mask(l);
+
+    if (s->pre_attn_router) {
+        memcpy(M.router_in, M.x_buf, (size_t)total_n * H * sizeof(float));
+    }
+    for (int t = 0; t < total_n; t++) {
+        v2_rmsnorm(M.x_buf + (size_t)t * H, L->attn_norm, H, s->eps, M.h_buf + (size_t)t * H);
+    }
+
+    if (L->is_conv == 1) {
+        const uint8_t *wi = (total_n > 1 && L->wq_pf) ? L->wq_pf : L->wq;
+        const int      ti = (total_n > 1 && L->wq_pf) ? L->tq_pf : L->tq;
+        const uint8_t *wo = (total_n > 1 && L->wo_pf) ? L->wo_pf : L->wo;
+        const int      to = (total_n > 1 && L->wo_pf) ? L->to_pf : L->to;
+        v2_linear_batch(wi, ti, 3 * H, H, total_n, M.h_buf, M.conv_in, 3 * H);
+        const float *w0 = L->conv_w, *w1 = L->conv_w + H, *w2 = L->conv_w + 2 * H;
+        for (int b = 0; b < B; b++) {
+            V2MoeStateSlot *sl = &MOE_SLOTS[slot_ids[b]];
+            const int off = offs[b], nb = lens[b], pos0 = pos0s[b];
+            if (pos0 == 0) memset(sl->conv_state[l], 0, (size_t)2 * H * sizeof(float));
+            if (is_verify && sl->has_spec && sl->spec_conv_in[l]) {
+                memcpy(sl->spec_conv_in[l], M.conv_in + (size_t)off * (3 * H), (size_t)nb * 3 * H * sizeof(float));
+            }
+            float *st0 = sl->conv_state[l], *st1 = sl->conv_state[l] + H;
+            for (int t = 0; t < nb; t++) {
+                const float *bcg = M.conv_in + (size_t)(off + t) * (3 * H);
+                const float *bv = bcg, *cv = bcg + H, *gv = bcg + 2 * H;
+                float *dst = M.conv_mid + (size_t)(off + t) * H;
+                for (int d = 0; d < H; d += 4) {
+                    float32x4_t u2 = vmulq_f32(vld1q_f32(bv + d), vld1q_f32(gv + d));
+                    float32x4_t u0 = vld1q_f32(st0 + d), u1 = vld1q_f32(st1 + d);
+                    float32x4_t v = vfmaq_f32(vfmaq_f32(vmulq_f32(u0, vld1q_f32(w0 + d)), u1, vld1q_f32(w1 + d)), u2, vld1q_f32(w2 + d));
+                    vst1q_f32(dst + d, vmulq_f32(vld1q_f32(cv + d), v));
+                    vst1q_f32(st0 + d, u1);
+                    vst1q_f32(st1 + d, u2);
+                }
+            }
+        }
+        v2_linear_batch(wo, to, H, H, total_n, M.conv_mid, M.o_buf, H);
+    } else if (L->is_conv == 2) {
+        const int NK = s->gdn_nk, NV = s->gdn_nv, DK = s->gdn_dk, DV = s->gdn_dv;
+        const int gdn_c = 2 * NK * DK + NV * DV;
+        const int gdn_z = NV * DV;
+        const uint8_t *wqkv = (total_n > 1 && L->wq_pf) ? L->wq_pf : L->wq;
+        const int      tqkv = (total_n > 1 && L->wq_pf) ? L->tq_pf : L->tq;
+        const uint8_t *wz   = (total_n > 1 && L->wk_pf) ? L->wk_pf : L->wk;
+        const int      tz   = (total_n > 1 && L->wk_pf) ? L->tk_pf : L->tk;
+        const uint8_t *wo   = (total_n > 1 && L->wo_pf) ? L->wo_pf : L->wo;
+        const int      to   = (total_n > 1 && L->wo_pf) ? L->to_pf : L->to;
+        const float *h_rot = M.h_buf;
+        if (lmask & (TRIPI_HDMD_WQ | TRIPI_HDMD_WK)) {
+            v2_hdmd_transform_batch(M.h_buf, M.hdmd_buf, total_n, H, 0, 0, 0);
+            h_rot = M.hdmd_buf;
+        }
+        v2_linear_batch(wqkv, tqkv, gdn_c, H, total_n, (lmask & TRIPI_HDMD_WQ) ? h_rot : M.h_buf, M.gdn_qkv, gdn_c);
+        v2_linear_batch(wz,   tz,   gdn_z, H, total_n, (lmask & TRIPI_HDMD_WK) ? h_rot : M.h_buf, M.gdn_z,   gdn_z);
+        v2_linear_batch(L->ssm_alpha_w, L->t_alpha, NV, H, total_n, M.h_buf, M.gdn_alpha, NV);
+        v2_linear_batch(L->ssm_beta_w,  L->t_beta,  NV, H, total_n, M.h_buf, M.gdn_beta,  NV);
+
+        for (int b = 0; b < B; b++) {
+            V2MoeStateSlot *sl = &MOE_SLOTS[slot_ids[b]];
+            const int off = offs[b], nb = lens[b], pos0 = pos0s[b];
+            if (pos0 == 0) {
+                memset(sl->conv_state[l], 0, (size_t)(s->gdn_dconv - 1) * gdn_c * sizeof(float));
+                memset(sl->gdn_state[l],  0, (size_t)NV * DK * DV * sizeof(float));
+            }
+            float *qkv_b   = M.gdn_qkv   + (size_t)off * gdn_c;
+            float *z_b     = M.gdn_z     + (size_t)off * gdn_z;
+            float *alpha_b = M.gdn_alpha + (size_t)off * NV;
+            float *beta_b  = M.gdn_beta  + (size_t)off * NV;
+            float *out_b   = M.gdn_out   + (size_t)off * gdn_z;
+            if (is_verify && sl->has_spec && sl->spec_conv_in[l]) {
+                memcpy(sl->spec_conv_in[l], qkv_b, (size_t)nb * gdn_c * sizeof(float));
+            }
+            V2GdnConvCtx cc = { L->conv_w, sl->conv_state[l], qkv_b, nb, gdn_c };
+            if (nb >= 4 && P.nt > 1) v2_parallel(v2_gdn_conv_silu_task, &cc);
+            else                     v2_gdn_conv_silu_task(0, 1, &cc);
+
+            for (int t = 0; t < nb; t++) {
+                float *qt = qkv_b + (size_t)t * gdn_c;
+                float *kt = qt + (size_t)NK * DK;
+                for (int hk = 0; hk < NK; hk++) {
+                    float *qh = qt + (size_t)hk * DK;
+                    float *kh = kt + (size_t)hk * DK;
+                    float32x4_t sq = vdupq_n_f32(0.0f), sk = vdupq_n_f32(0.0f);
+                    for (int i = 0; i < DK; i += 4) {
+                        float32x4_t vq = vld1q_f32(qh + i), vk = vld1q_f32(kh + i);
+                        sq = vfmaq_f32(sq, vq, vq); sk = vfmaq_f32(sk, vk, vk);
+                    }
+                    float32x4_t iq = vdupq_n_f32(1.0f / sqrtf(vaddvq_f32(sq) + s->eps));
+                    float32x4_t ik = vdupq_n_f32(1.0f / sqrtf(vaddvq_f32(sk) + s->eps));
+                    for (int i = 0; i < DK; i += 4) {
+                        vst1q_f32(qh + i, vmulq_f32(vld1q_f32(qh + i), iq));
+                        vst1q_f32(kh + i, vmulq_f32(vld1q_f32(kh + i), ik));
+                    }
+                }
+            }
+            if (is_verify && sl->has_spec && sl->spec_gdn_qkv[l]) {
+                memcpy(sl->spec_gdn_qkv[l],   qkv_b,   (size_t)nb * gdn_c * sizeof(float));
+                memcpy(sl->spec_gdn_alpha[l], alpha_b, (size_t)nb * NV    * sizeof(float));
+                memcpy(sl->spec_gdn_beta[l],  beta_b,  (size_t)nb * NV    * sizeof(float));
+            }
+
+            V2GdnRecCtx rc;
+            rc.L = L; rc.layer = l; rc.n = nb; rc.NK = NK; rc.NV = NV; rc.DK = DK; rc.DV = DV; rc.C = gdn_c;
+            rc.eps = s->eps; rc.qkv = qkv_b; rc.z_all = z_b;
+            rc.alpha = alpha_b; rc.beta = beta_b; rc.kq_all = NULL; rc.out_all = out_b;
+            rc.row_tile = v2_gdn_tile_rows();
+            if (is_verify && sl->gdn_spec_active && sl->gdn_snap && sl->gdn_snap[l]) {
+                rc.S_in  = sl->gdn_state[l];
+                rc.S_out = sl->gdn_snap[l];
+                sl->gdn_spec_written = 1;
+            } else {
+                rc.S_in  = sl->gdn_state[l];
+                rc.S_out = sl->gdn_state[l];
+            }
+            atomic_store(&rc.next_hv, 0);
+            v2_parallel(v2_gdn_recurrence_task, &rc);
+        }
+
+        const float *o_in = M.gdn_out;
+        if (lmask & TRIPI_HDMD_WO) {
+            const int rep = (M.hdmd_gdn_v_grouped && NK > 0 && NV > NK) ? (NV / NK) : 1;
+            v2_hdmd_transform_batch(M.gdn_out, M.hdmd_buf, total_n, gdn_z, DV, NK, rep);
+            o_in = M.hdmd_buf;
+        }
+        v2_linear_batch(wo, to, H, gdn_z, total_n, o_in, M.o_buf, H);
+    } else {
+        const uint8_t *wq = (total_n > 1 && L->wq_pf) ? L->wq_pf : L->wq;
+        const int      tq = (total_n > 1 && L->wq_pf) ? L->tq_pf : L->tq;
+        const uint8_t *wk = (total_n > 1 && L->wk_pf) ? L->wk_pf : L->wk;
+        const int      tk = (total_n > 1 && L->wk_pf) ? L->tk_pf : L->tk;
+        const uint8_t *wv = (total_n > 1 && L->wv_pf) ? L->wv_pf : L->wv;
+        const int      tv = (total_n > 1 && L->wv_pf) ? L->tv_pf : L->tv;
+        const uint8_t *wo = (total_n > 1 && L->wo_pf) ? L->wo_pf : L->wo;
+        const int      to = (total_n > 1 && L->wo_pf) ? L->to_pf : L->to;
+        const float *h_rot = M.h_buf;
+        if (lmask & (TRIPI_HDMD_WQ | TRIPI_HDMD_WK | TRIPI_HDMD_WV)) {
+            v2_hdmd_transform_batch(M.h_buf, M.hdmd_buf, total_n, H, 0, 0, 0);
+            h_rot = M.hdmd_buf;
+        }
+        if (s->attn_q_gated == 2 && L->wattn_gate) {
+            const uint8_t *wg_a = (total_n > 1 && L->wattn_gate_pf) ? L->wattn_gate_pf : L->wattn_gate;
+            const int      tg_a = (total_n > 1 && L->wattn_gate_pf) ? L->tattn_gate_pf : L->tattn_gate;
+            v2_linear_batch(wq,   tq,   q_dim, H, total_n, (lmask & TRIPI_HDMD_WQ) ? h_rot : M.h_buf, M.q_buf, q_dim);
+            v2_linear_batch(wg_a, tg_a, q_dim, H, total_n, M.h_buf, M.gdn_z, q_dim);
+        } else if (s->attn_q_gated == 1) {
+            v2_linear_batch(wq, tq, 2 * q_dim, H, total_n, (lmask & TRIPI_HDMD_WQ) ? h_rot : M.h_buf, M.qg_buf, 2 * q_dim);
+            for (int t = 0; t < total_n; t++) {
+                const float *qg = M.qg_buf + (size_t)t * (2 * q_dim);
+                float *qt = M.q_buf + (size_t)t * q_dim;
+                float *gt = M.gdn_z + (size_t)t * q_dim;
+                for (int h = 0; h < NH; h++) {
+                    memcpy(qt + (size_t)h * HD, qg + (size_t)h * (2 * HD),      (size_t)HD * sizeof(float));
+                    memcpy(gt + (size_t)h * HD, qg + (size_t)h * (2 * HD) + HD, (size_t)HD * sizeof(float));
+                }
+            }
+        } else {
+            v2_linear_batch(wq, tq, q_dim, H, total_n, (lmask & TRIPI_HDMD_WQ) ? h_rot : M.h_buf, M.q_buf, q_dim);
+        }
+        v2_linear_batch(wk, tk, kv_dim, H, total_n, (lmask & TRIPI_HDMD_WK) ? h_rot : M.h_buf, M.k_buf, kv_dim);
+        v2_linear_batch(wv, tv, kv_dim, H, total_n, (lmask & TRIPI_HDMD_WV) ? h_rot : M.h_buf, M.v_buf, kv_dim);
+
+        const float *rc = (L->is_swa && M.rope_cos_swa) ? M.rope_cos_swa : M.rope_cos;
+        const float *rs = (L->is_swa && M.rope_sin_swa) ? M.rope_sin_swa : M.rope_sin;
+        const int eff_win   = L->is_swa ? s->swa_window : M.kv_window;
+        const int eff_sinks = L->is_swa ? 0 : M.kv_sinks;
+        const int rcap      = L->is_swa ? 0 : M.kv_ring_cap;
+        const int rsinks    = L->is_swa ? 0 : M.kv_ring_sinks;
+        for (int b = 0; b < B; b++) {
+            V2MoeStateSlot *sl = &MOE_SLOTS[slot_ids[b]];
+            const int off = offs[b], nb = lens[b], pos0 = pos0s[b];
+            for (int t = 0; t < nb; t++) {
+                float *qt = M.q_buf + (size_t)(off + t) * q_dim;
+                float *kt = M.k_buf + (size_t)(off + t) * kv_dim;
+                float *vt = M.v_buf + (size_t)(off + t) * kv_dim;
+                if (L->q_norm) for (int h = 0; h < NH;  h++) v2_rmsnorm(qt + h * HD, L->q_norm, HD, s->eps, qt + h * HD);
+                if (L->k_norm) for (int h = 0; h < NKV; h++) v2_rmsnorm(kt + h * HD, L->k_norm, HD, s->eps, kt + h * HD);
+                if (L->use_rope) {
+                    v2_rope_apply_partial(qt, NH,  HD, s->rope_dim, pos0 + t, s->rope_type, rc, rs);
+                    v2_rope_apply_partial(kt, NKV, HD, s->rope_dim, pos0 + t, s->rope_type, rc, rs);
+                }
+                const int pk = v2_kv_phys_pos(pos0 + t, rcap, rsinks);
+                v2_kv_store_row(sl->k_cache[l], sl->v_cache[l], pk, kt, vt, NKV, HD, M.kv_type);
+            }
+            V2AttnCtx ac = {
+                M.q_buf + (size_t)off * q_dim, sl->k_cache[l], sl->v_cache[l],
+                M.attn_buf + (size_t)off * q_dim,
+                NH, NKV, HD, nb, pos0, eff_win, 1.0f / sqrtf((float)HD), eff_sinks, 0, 0, NULL, 0,
+                M.kv_type, rcap, rsinks
+            };
+            v2_run_attn(&ac);
+        }
+        if (s->attn_q_gated) {
+            const float32x4_t one = vdupq_n_f32(1.0f);
+            const int tot = total_n * q_dim;
+            for (int i = 0; i < tot; i += 4) {
+                float32x4_t g = vld1q_f32(M.gdn_z + i);
+                float32x4_t sig = vdivq_f32(one, vaddq_f32(one, v2_fast_exp_f32x4(vnegq_f32(g))));
+                vst1q_f32(M.attn_buf + i, vmulq_f32(vld1q_f32(M.attn_buf + i), sig));
+            }
+        }
+        const float *o_in = M.attn_buf;
+        if (lmask & TRIPI_HDMD_WO) {
+            v2_hdmd_transform_batch(M.attn_buf, M.hdmd_buf, total_n, q_dim, 0, 0, 0);
+            o_in = M.hdmd_buf;
+        }
+        v2_linear_batch(wo, to, H, q_dim, total_n, o_in, M.o_buf, H);
+    }
+
+    // Residual + Post-attention FFN RMSNorm
+    for (int i = 0; i < total_n * H; i += 4) {
+        vst1q_f32(M.x_buf + i, vaddq_f32(vld1q_f32(M.x_buf + i), vld1q_f32(M.o_buf + i)));
+    }
+    for (int t = 0; t < total_n; t++) {
+        v2_rmsnorm(M.x_buf + (size_t)t * H, L->ffn_norm, H, s->eps, M.h_buf + (size_t)t * H);
+    }
+}
+
+int tripi_v2_moe_batch_begin(
+    int B, const int32_t *slot_ids, const int32_t *pos0s, const int32_t *lens,
+    const int32_t *flat_ids, int is_verify
+) {
+    if (!M.active || moe_validate_batch_slots(B, slot_ids) != 0 || !pos0s || !lens || !flat_ids) return -1;
+    if (M.loopres_active || M_STREAM_STORE != NULL) {
+        M_STREAM_LAST_ERR = -7;
+        return -7;
+    }
+    const TriPiMoeSpec *s = &M.spec;
+    const int H = s->H;
+    const size_t emb_rb = tripi_ggml_row_bytes(s->tok_embd_type, H);
+    int total_n = 0;
+    for (int b = 0; b < B; b++) {
+        if (pos0s[b] < 0 || lens[b] <= 0 || pos0s[b] + lens[b] > s->tmax) return -2;
+        if (is_verify && lens[b] > 16) return -3;
+        int cap_req = pos0s[b] + lens[b] + 16;
+        if (cap_req > s->tmax) cap_req = s->tmax;
+        if (moe_slot_ensure_internal(slot_ids[b], cap_req, is_verify ? 1 : 0) != 0) return -4;
+        total_n += lens[b];
+    }
+    if (total_n <= 0 || total_n > M.max_pf) return -5;
+    const int inv_emb = (M.hdmd_block_size > 0 && (M.hdmd_global_mask & TRIPI_HDMD_EMBD));
+    for (int t = 0; t < total_n; t++) {
+        float *xt = M.x_buf + (size_t)t * H;
+        tripi_dequant_row(s->tok_embd + (size_t)flat_ids[t] * emb_rb, s->tok_embd_type, H, xt);
+        if (inv_emb) v2_hdmd_inverse_row(xt, H);
+    }
+    M.prof.calls++;
+    M.prof.tokens_exec += (uint64_t)total_n;
+    return total_n;
+}
+
+void tripi_v2_moe_batch_attn_prep(
+    int layer, int B, const int32_t *slot_ids, const int32_t *pos0s, const int32_t *lens,
+    int is_verify, float *npu_hin_va
+) {
+    int32_t offs[MOE_MAX_BATCH + 1];
+    offs[0] = 0;
+    for (int b = 0; b < B; b++) offs[b + 1] = offs[b] + lens[b];
+    const int total_n = offs[B];
+    moe_batch_attn_and_ffn_norm(layer, B, slot_ids, pos0s, lens, offs, total_n, is_verify);
+    if (npu_hin_va) {
+        const int H = M.spec.H;
+        const size_t bytes = (size_t)total_n * (size_t)H * sizeof(float);
+        memcpy(npu_hin_va, M.h_buf, bytes);
+        if (v2_npu_nc_maint_enabled()) {
+            uintptr_t a = (uintptr_t)npu_hin_va & ~(uintptr_t)63;
+            uintptr_t end = ((uintptr_t)npu_hin_va + bytes + 63u) & ~(uintptr_t)63;
+            for (uintptr_t p0 = a; p0 < end; p0 += 64u) __asm__ volatile("dc cvac, %0" :: "r"(p0) : "memory");
+            __asm__ volatile("dsb sy" ::: "memory");
+        }
+    }
+}
+
+void tripi_v2_moe_batch_end(
+    int B, const int32_t *slot_ids, const int32_t *pos0s, const int32_t *lens,
+    int is_verify, int emit_all_h, float *out_h_final_opt, int32_t *out_argmax_opt
+) {
+    const TriPiMoeSpec *s = &M.spec;
+    const int H = s->H;
+    int32_t offs[MOE_MAX_BATCH + 1];
+    offs[0] = 0;
+    for (int b = 0; b < B; b++) offs[b + 1] = offs[b] + lens[b];
+    const int total_n = offs[B];
+    if (!is_verify) {
+        for (int b = 0; b < B; b++) {
+            MOE_SLOTS[slot_ids[b]].n_pos = pos0s[b] + lens[b];
+        }
+    }
+    for (int t = 0; t < total_n; t++) {
+        v2_rmsnorm(M.x_buf + (size_t)t * H, s->out_norm, H, s->eps, M.h_buf + (size_t)t * H);
+    }
+    if (out_h_final_opt) {
+        if (!is_verify && !emit_all_h && !out_argmax_opt) {
+            for (int b = 0; b < B; b++) {
+                memcpy(out_h_final_opt + (size_t)b * H, M.h_buf + (size_t)(offs[b + 1] - 1) * H, (size_t)H * sizeof(float));
+            }
+        } else {
+            memcpy(out_h_final_opt, M.h_buf, (size_t)total_n * H * sizeof(float));
+        }
+    }
+    if (out_argmax_opt) {
+        const float *h_in = M.h_buf;
+        if (M.hdmd_block_size > 0 && (M.hdmd_global_mask & TRIPI_HDMD_OUTPUT)) {
+            v2_hdmd_transform_batch(M.h_buf, M.hdmd_buf, total_n, H, 0, 0, 0);
+            h_in = M.hdmd_buf;
+        }
+        v2_run_head_batch_argmax(s->output_w, s->output_type, s->vocab, H, h_in, total_n, out_argmax_opt);
+    }
+}
+
 int tripi_v2_moe_batch_forward(
     int B, const int32_t *slot_ids, const int32_t *pos0s, const int32_t *lens,
     const int32_t *flat_ids, int is_verify,
@@ -514,258 +833,25 @@ int tripi_v2_moe_batch_forward(
             return -7;
         }
     }
-    const int H = s->H, NH = s->NH, NKV = s->NKV, HD = s->HD;
-    const int q_dim = NH * HD, kv_dim = NKV * HD;
+    const int H = s->H;
     const int TOPK = v2_active_topk();
-    const size_t emb_rb = tripi_ggml_row_bytes(s->tok_embd_type, H);
 
     int32_t offs[MOE_MAX_BATCH + 1];
     offs[0] = 0;
-    for (int b = 0; b < B; b++) {
-        if (pos0s[b] < 0 || lens[b] <= 0 || pos0s[b] + lens[b] > s->tmax) return -2;
-        if (is_verify && lens[b] > 16) return -3;
-        int cap_req = pos0s[b] + lens[b] + 16;
-        if (cap_req > s->tmax) cap_req = s->tmax;
-        if (moe_slot_ensure_internal(slot_ids[b], cap_req, is_verify ? 1 : 0) != 0) return -4;
-        offs[b + 1] = offs[b] + lens[b];
-    }
-    const int total_n = offs[B];
-    if (total_n <= 0 || total_n > M.max_pf) return -5;
+    for (int b = 0; b < B; b++) offs[b + 1] = offs[b] + lens[b];
 
-    // 1. Batched embeddings across all total_n tokens
-    const int inv_emb = (M.hdmd_block_size > 0 && (M.hdmd_global_mask & TRIPI_HDMD_EMBD));
-    for (int t = 0; t < total_n; t++) {
-        float *xt = M.x_buf + (size_t)t * H;
-        tripi_dequant_row(s->tok_embd + (size_t)flat_ids[t] * emb_rb, s->tok_embd_type, H, xt);
-        if (inv_emb) v2_hdmd_inverse_row(xt, H);
-    }
+    const int total_n = tripi_v2_moe_batch_begin(B, slot_ids, pos0s, lens, flat_ids, is_verify);
+    if (total_n < 0) return total_n;
 
     int32_t *top_ids = (TOPK > 0) ? M.batch_top_ids : NULL;
     float   *top_wts = (TOPK > 0) ? M.batch_top_wts : NULL;
     if (TOPK > 0 && (!top_ids || !top_wts || total_n * TOPK > M.max_pf * 32)) return -6;
 
-    M.prof.calls++;
-    M.prof.tokens_exec += (uint64_t)total_n;
-
     for (int l = 0; l < s->nl; l++) {
         const TriPiMoeLayer *L = &M.layers[l];
         const uint32_t lmask = v2_hdmd_layer_mask(l);
 
-        if (s->pre_attn_router) {
-            memcpy(M.router_in, M.x_buf, (size_t)total_n * H * sizeof(float));
-        }
-        for (int t = 0; t < total_n; t++) {
-            v2_rmsnorm(M.x_buf + (size_t)t * H, L->attn_norm, H, s->eps, M.h_buf + (size_t)t * H);
-        }
-
-        if (L->is_conv == 1) {
-            const uint8_t *wi = (total_n > 1 && L->wq_pf) ? L->wq_pf : L->wq;
-            const int      ti = (total_n > 1 && L->wq_pf) ? L->tq_pf : L->tq;
-            const uint8_t *wo = (total_n > 1 && L->wo_pf) ? L->wo_pf : L->wo;
-            const int      to = (total_n > 1 && L->wo_pf) ? L->to_pf : L->to;
-            v2_linear_batch(wi, ti, 3 * H, H, total_n, M.h_buf, M.conv_in, 3 * H);
-            const float *w0 = L->conv_w, *w1 = L->conv_w + H, *w2 = L->conv_w + 2 * H;
-            for (int b = 0; b < B; b++) {
-                V2MoeStateSlot *sl = &MOE_SLOTS[slot_ids[b]];
-                const int off = offs[b], nb = lens[b], pos0 = pos0s[b];
-                if (pos0 == 0) memset(sl->conv_state[l], 0, (size_t)2 * H * sizeof(float));
-                if (is_verify && sl->has_spec && sl->spec_conv_in[l]) {
-                    memcpy(sl->spec_conv_in[l], M.conv_in + (size_t)off * (3 * H), (size_t)nb * 3 * H * sizeof(float));
-                }
-                float *st0 = sl->conv_state[l], *st1 = sl->conv_state[l] + H;
-                for (int t = 0; t < nb; t++) {
-                    const float *bcg = M.conv_in + (size_t)(off + t) * (3 * H);
-                    const float *bv = bcg, *cv = bcg + H, *gv = bcg + 2 * H;
-                    float *dst = M.conv_mid + (size_t)(off + t) * H;
-                    for (int d = 0; d < H; d += 4) {
-                        float32x4_t u2 = vmulq_f32(vld1q_f32(bv + d), vld1q_f32(gv + d));
-                        float32x4_t u0 = vld1q_f32(st0 + d), u1 = vld1q_f32(st1 + d);
-                        float32x4_t v = vfmaq_f32(vfmaq_f32(vmulq_f32(u0, vld1q_f32(w0 + d)), u1, vld1q_f32(w1 + d)), u2, vld1q_f32(w2 + d));
-                        vst1q_f32(dst + d, vmulq_f32(vld1q_f32(cv + d), v));
-                        vst1q_f32(st0 + d, u1);
-                        vst1q_f32(st1 + d, u2);
-                    }
-                }
-            }
-            v2_linear_batch(wo, to, H, H, total_n, M.conv_mid, M.o_buf, H);
-        } else if (L->is_conv == 2) {
-            const int NK = s->gdn_nk, NV = s->gdn_nv, DK = s->gdn_dk, DV = s->gdn_dv;
-            const int gdn_c = 2 * NK * DK + NV * DV;
-            const int gdn_z = NV * DV;
-            const uint8_t *wqkv = (total_n > 1 && L->wq_pf) ? L->wq_pf : L->wq;
-            const int      tqkv = (total_n > 1 && L->wq_pf) ? L->tq_pf : L->tq;
-            const uint8_t *wz   = (total_n > 1 && L->wk_pf) ? L->wk_pf : L->wk;
-            const int      tz   = (total_n > 1 && L->wk_pf) ? L->tk_pf : L->tk;
-            const uint8_t *wo   = (total_n > 1 && L->wo_pf) ? L->wo_pf : L->wo;
-            const int      to   = (total_n > 1 && L->wo_pf) ? L->to_pf : L->to;
-            const float *h_rot = M.h_buf;
-            if (lmask & (TRIPI_HDMD_WQ | TRIPI_HDMD_WK)) {
-                v2_hdmd_transform_batch(M.h_buf, M.hdmd_buf, total_n, H, 0, 0, 0);
-                h_rot = M.hdmd_buf;
-            }
-            v2_linear_batch(wqkv, tqkv, gdn_c, H, total_n, (lmask & TRIPI_HDMD_WQ) ? h_rot : M.h_buf, M.gdn_qkv, gdn_c);
-            v2_linear_batch(wz,   tz,   gdn_z, H, total_n, (lmask & TRIPI_HDMD_WK) ? h_rot : M.h_buf, M.gdn_z,   gdn_z);
-            v2_linear_batch(L->ssm_alpha_w, L->t_alpha, NV, H, total_n, M.h_buf, M.gdn_alpha, NV);
-            v2_linear_batch(L->ssm_beta_w,  L->t_beta,  NV, H, total_n, M.h_buf, M.gdn_beta,  NV);
-
-            for (int b = 0; b < B; b++) {
-                V2MoeStateSlot *sl = &MOE_SLOTS[slot_ids[b]];
-                const int off = offs[b], nb = lens[b], pos0 = pos0s[b];
-                if (pos0 == 0) {
-                    memset(sl->conv_state[l], 0, (size_t)(s->gdn_dconv - 1) * gdn_c * sizeof(float));
-                    memset(sl->gdn_state[l],  0, (size_t)NV * DK * DV * sizeof(float));
-                }
-                float *qkv_b   = M.gdn_qkv   + (size_t)off * gdn_c;
-                float *z_b     = M.gdn_z     + (size_t)off * gdn_z;
-                float *alpha_b = M.gdn_alpha + (size_t)off * NV;
-                float *beta_b  = M.gdn_beta  + (size_t)off * NV;
-                float *out_b   = M.gdn_out   + (size_t)off * gdn_z;
-                if (is_verify && sl->has_spec && sl->spec_conv_in[l]) {
-                    memcpy(sl->spec_conv_in[l], qkv_b, (size_t)nb * gdn_c * sizeof(float));
-                }
-                V2GdnConvCtx cc = { L->conv_w, sl->conv_state[l], qkv_b, nb, gdn_c };
-                if (nb >= 4 && P.nt > 1) v2_parallel(v2_gdn_conv_silu_task, &cc);
-                else                     v2_gdn_conv_silu_task(0, 1, &cc);
-
-                for (int t = 0; t < nb; t++) {
-                    float *qt = qkv_b + (size_t)t * gdn_c;
-                    float *kt = qt + (size_t)NK * DK;
-                    for (int hk = 0; hk < NK; hk++) {
-                        float *qh = qt + (size_t)hk * DK;
-                        float *kh = kt + (size_t)hk * DK;
-                        float32x4_t sq = vdupq_n_f32(0.0f), sk = vdupq_n_f32(0.0f);
-                        for (int i = 0; i < DK; i += 4) {
-                            float32x4_t vq = vld1q_f32(qh + i), vk = vld1q_f32(kh + i);
-                            sq = vfmaq_f32(sq, vq, vq); sk = vfmaq_f32(sk, vk, vk);
-                        }
-                        float32x4_t iq = vdupq_n_f32(1.0f / sqrtf(vaddvq_f32(sq) + s->eps));
-                        float32x4_t ik = vdupq_n_f32(1.0f / sqrtf(vaddvq_f32(sk) + s->eps));
-                        for (int i = 0; i < DK; i += 4) {
-                            vst1q_f32(qh + i, vmulq_f32(vld1q_f32(qh + i), iq));
-                            vst1q_f32(kh + i, vmulq_f32(vld1q_f32(kh + i), ik));
-                        }
-                    }
-                }
-                if (is_verify && sl->has_spec && sl->spec_gdn_qkv[l]) {
-                    memcpy(sl->spec_gdn_qkv[l],   qkv_b,   (size_t)nb * gdn_c * sizeof(float));
-                    memcpy(sl->spec_gdn_alpha[l], alpha_b, (size_t)nb * NV    * sizeof(float));
-                    memcpy(sl->spec_gdn_beta[l],  beta_b,  (size_t)nb * NV    * sizeof(float));
-                }
-
-                V2GdnRecCtx rc;
-                rc.L = L; rc.layer = l; rc.n = nb; rc.NK = NK; rc.NV = NV; rc.DK = DK; rc.DV = DV; rc.C = gdn_c;
-                rc.eps = s->eps; rc.qkv = qkv_b; rc.z_all = z_b;
-                rc.alpha = alpha_b; rc.beta = beta_b; rc.kq_all = NULL; rc.out_all = out_b;
-                rc.row_tile = v2_gdn_tile_rows();
-                if (is_verify && sl->gdn_spec_active && sl->gdn_snap && sl->gdn_snap[l]) {
-                    rc.S_in  = sl->gdn_state[l];
-                    rc.S_out = sl->gdn_snap[l];
-                    sl->gdn_spec_written = 1;
-                } else {
-                    rc.S_in  = sl->gdn_state[l];
-                    rc.S_out = sl->gdn_state[l];
-                }
-                atomic_store(&rc.next_hv, 0);
-                v2_parallel(v2_gdn_recurrence_task, &rc);
-            }
-
-            const float *o_in = M.gdn_out;
-            if (lmask & TRIPI_HDMD_WO) {
-                const int rep = (M.hdmd_gdn_v_grouped && NK > 0 && NV > NK) ? (NV / NK) : 1;
-                v2_hdmd_transform_batch(M.gdn_out, M.hdmd_buf, total_n, gdn_z, DV, NK, rep);
-                o_in = M.hdmd_buf;
-            }
-            v2_linear_batch(wo, to, H, gdn_z, total_n, o_in, M.o_buf, H);
-        } else {
-            const uint8_t *wq = (total_n > 1 && L->wq_pf) ? L->wq_pf : L->wq;
-            const int      tq = (total_n > 1 && L->wq_pf) ? L->tq_pf : L->tq;
-            const uint8_t *wk = (total_n > 1 && L->wk_pf) ? L->wk_pf : L->wk;
-            const int      tk = (total_n > 1 && L->wk_pf) ? L->tk_pf : L->tk;
-            const uint8_t *wv = (total_n > 1 && L->wv_pf) ? L->wv_pf : L->wv;
-            const int      tv = (total_n > 1 && L->wv_pf) ? L->tv_pf : L->tv;
-            const uint8_t *wo = (total_n > 1 && L->wo_pf) ? L->wo_pf : L->wo;
-            const int      to = (total_n > 1 && L->wo_pf) ? L->to_pf : L->to;
-            const float *h_rot = M.h_buf;
-            if (lmask & (TRIPI_HDMD_WQ | TRIPI_HDMD_WK | TRIPI_HDMD_WV)) {
-                v2_hdmd_transform_batch(M.h_buf, M.hdmd_buf, total_n, H, 0, 0, 0);
-                h_rot = M.hdmd_buf;
-            }
-            if (s->attn_q_gated == 2 && L->wattn_gate) {
-                const uint8_t *wg_a = (total_n > 1 && L->wattn_gate_pf) ? L->wattn_gate_pf : L->wattn_gate;
-                const int      tg_a = (total_n > 1 && L->wattn_gate_pf) ? L->tattn_gate_pf : L->tattn_gate;
-                v2_linear_batch(wq,   tq,   q_dim, H, total_n, (lmask & TRIPI_HDMD_WQ) ? h_rot : M.h_buf, M.q_buf, q_dim);
-                v2_linear_batch(wg_a, tg_a, q_dim, H, total_n, M.h_buf, M.gdn_z, q_dim);
-            } else if (s->attn_q_gated == 1) {
-                v2_linear_batch(wq, tq, 2 * q_dim, H, total_n, (lmask & TRIPI_HDMD_WQ) ? h_rot : M.h_buf, M.qg_buf, 2 * q_dim);
-                for (int t = 0; t < total_n; t++) {
-                    const float *qg = M.qg_buf + (size_t)t * (2 * q_dim);
-                    float *qt = M.q_buf + (size_t)t * q_dim;
-                    float *gt = M.gdn_z + (size_t)t * q_dim;
-                    for (int h = 0; h < NH; h++) {
-                        memcpy(qt + (size_t)h * HD, qg + (size_t)h * (2 * HD),      (size_t)HD * sizeof(float));
-                        memcpy(gt + (size_t)h * HD, qg + (size_t)h * (2 * HD) + HD, (size_t)HD * sizeof(float));
-                    }
-                }
-            } else {
-                v2_linear_batch(wq, tq, q_dim, H, total_n, (lmask & TRIPI_HDMD_WQ) ? h_rot : M.h_buf, M.q_buf, q_dim);
-            }
-            v2_linear_batch(wk, tk, kv_dim, H, total_n, (lmask & TRIPI_HDMD_WK) ? h_rot : M.h_buf, M.k_buf, kv_dim);
-            v2_linear_batch(wv, tv, kv_dim, H, total_n, (lmask & TRIPI_HDMD_WV) ? h_rot : M.h_buf, M.v_buf, kv_dim);
-
-            const float *rc = (L->is_swa && M.rope_cos_swa) ? M.rope_cos_swa : M.rope_cos;
-            const float *rs = (L->is_swa && M.rope_sin_swa) ? M.rope_sin_swa : M.rope_sin;
-            const int eff_win   = L->is_swa ? s->swa_window : M.kv_window;
-            const int eff_sinks = L->is_swa ? 0 : M.kv_sinks;
-            const int rcap      = L->is_swa ? 0 : M.kv_ring_cap;
-            const int rsinks    = L->is_swa ? 0 : M.kv_ring_sinks;
-            for (int b = 0; b < B; b++) {
-                V2MoeStateSlot *sl = &MOE_SLOTS[slot_ids[b]];
-                const int off = offs[b], nb = lens[b], pos0 = pos0s[b];
-                for (int t = 0; t < nb; t++) {
-                    float *qt = M.q_buf + (size_t)(off + t) * q_dim;
-                    float *kt = M.k_buf + (size_t)(off + t) * kv_dim;
-                    float *vt = M.v_buf + (size_t)(off + t) * kv_dim;
-                    if (L->q_norm) for (int h = 0; h < NH;  h++) v2_rmsnorm(qt + h * HD, L->q_norm, HD, s->eps, qt + h * HD);
-                    if (L->k_norm) for (int h = 0; h < NKV; h++) v2_rmsnorm(kt + h * HD, L->k_norm, HD, s->eps, kt + h * HD);
-                    if (L->use_rope) {
-                        v2_rope_apply_partial(qt, NH,  HD, s->rope_dim, pos0 + t, s->rope_type, rc, rs);
-                        v2_rope_apply_partial(kt, NKV, HD, s->rope_dim, pos0 + t, s->rope_type, rc, rs);
-                    }
-                    const int pk = v2_kv_phys_pos(pos0 + t, rcap, rsinks);
-                    v2_kv_store_row(sl->k_cache[l], sl->v_cache[l], pk, kt, vt, NKV, HD, M.kv_type);
-                }
-                V2AttnCtx ac = {
-                    M.q_buf + (size_t)off * q_dim, sl->k_cache[l], sl->v_cache[l],
-                    M.attn_buf + (size_t)off * q_dim,
-                    NH, NKV, HD, nb, pos0, eff_win, 1.0f / sqrtf((float)HD), eff_sinks, 0, 0, NULL, 0,
-                    M.kv_type, rcap, rsinks
-                };
-                v2_run_attn(&ac);
-            }
-            if (s->attn_q_gated) {
-                const float32x4_t one = vdupq_n_f32(1.0f);
-                const int tot = total_n * q_dim;
-                for (int i = 0; i < tot; i += 4) {
-                    float32x4_t g = vld1q_f32(M.gdn_z + i);
-                    float32x4_t sig = vdivq_f32(one, vaddq_f32(one, v2_fast_exp_f32x4(vnegq_f32(g))));
-                    vst1q_f32(M.attn_buf + i, vmulq_f32(vld1q_f32(M.attn_buf + i), sig));
-                }
-            }
-            const float *o_in = M.attn_buf;
-            if (lmask & TRIPI_HDMD_WO) {
-                v2_hdmd_transform_batch(M.attn_buf, M.hdmd_buf, total_n, q_dim, 0, 0, 0);
-                o_in = M.hdmd_buf;
-            }
-            v2_linear_batch(wo, to, H, q_dim, total_n, o_in, M.o_buf, H);
-        }
-
-        // Residual + Post-attention FFN RMSNorm
-        for (int i = 0; i < total_n * H; i += 4) {
-            vst1q_f32(M.x_buf + i, vaddq_f32(vld1q_f32(M.x_buf + i), vld1q_f32(M.o_buf + i)));
-        }
-        for (int t = 0; t < total_n; t++) {
-            v2_rmsnorm(M.x_buf + (size_t)t * H, L->ffn_norm, H, s->eps, M.h_buf + (size_t)t * H);
-        }
+        moe_batch_attn_and_ffn_norm(l, B, slot_ids, pos0s, lens, offs, total_n, is_verify);
 
         // Batched FFN (Dense or MoE + Shared Expert) across ALL total_n tokens!
         if (L->is_dense_ffn) {
@@ -873,34 +959,7 @@ int tripi_v2_moe_batch_forward(
         }
     }
 
-    if (!is_verify) {
-        for (int b = 0; b < B; b++) {
-            MOE_SLOTS[slot_ids[b]].n_pos = pos0s[b] + lens[b];
-        }
-    }
-
-    // Final output RMSNorm
-    for (int t = 0; t < total_n; t++) {
-        v2_rmsnorm(M.x_buf + (size_t)t * H, s->out_norm, H, s->eps, M.h_buf + (size_t)t * H);
-    }
-    if (out_h_final_opt) {
-        if (!is_verify && !out_argmax_opt) {
-            // Prefill mode with only final hidden states needed: emit 1 final row per slot (B rows)!
-            for (int b = 0; b < B; b++) {
-                memcpy(out_h_final_opt + (size_t)b * H, M.h_buf + (size_t)(offs[b + 1] - 1) * H, (size_t)H * sizeof(float));
-            }
-        } else {
-            memcpy(out_h_final_opt, M.h_buf, (size_t)total_n * H * sizeof(float));
-        }
-    }
-    if (out_argmax_opt) {
-        const float *h_in = M.h_buf;
-        if (M.hdmd_block_size > 0 && (M.hdmd_global_mask & TRIPI_HDMD_OUTPUT)) {
-            v2_hdmd_transform_batch(M.h_buf, M.hdmd_buf, total_n, H, 0, 0, 0);
-            h_in = M.hdmd_buf;
-        }
-        v2_run_head_batch_argmax(s->output_w, s->output_type, s->vocab, H, h_in, total_n, out_argmax_opt);
-    }
+    tripi_v2_moe_batch_end(B, slot_ids, pos0s, lens, is_verify, 0, out_h_final_opt, out_argmax_opt);
     return 0;
 }
 

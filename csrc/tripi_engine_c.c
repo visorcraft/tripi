@@ -357,6 +357,7 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
     if (eng->cfg.kv_type < 0) {
         bool prefer_q8_kv = (strcmp(arch, "qwen4exp") == 0 ||
                              strcmp(arch, "qwen35moe") == 0 ||
+                             strcmp(arch, "qwen35") == 0 ||
                              strcmp(arch, "quokka") == 0 ||
                              strcmp(arch, "flung") == 0 ||
                              (strcmp(arch, "qwen3moe") == 0 && gguf_total_bytes > (10ULL << 30)));
@@ -437,7 +438,9 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
 
     eng->info.can_batch = (!eng->info.has_stream &&
                            !eng->info.has_loopres &&
-                           ((eng->info.family == TRIPI_FAMILY_MOE && eng->info.NE > 0) ||
+                           ((eng->info.family == TRIPI_FAMILY_MOE &&
+                             (eng->info.NE > 0 ||
+                              (strcmp(arch, "qwen35") == 0 && eng->info.num_loops <= 1))) ||
                             eng->info.family == TRIPI_FAMILY_QWEN4));
     eng->info.kv_window = eng->cfg.kv_window;
     eng->info.kv_sinks  = eng->cfg.kv_sinks;
@@ -1409,6 +1412,121 @@ int tripi_engine_save_live_slot(TriPiEngine *eng, int slot_id, int n_pos) {
         return tripi_v2_moe_slot_save(slot_id, n_pos);
     }
     return -1;
+}
+
+int tripi_engine_head_batch_argmax(TriPiEngine *eng, const float *h_rows, int M_tok, int32_t *out_ids) {
+    if (!eng || !h_rows || M_tok <= 0 || !out_ids) return -1;
+    if (eng->info.family == TRIPI_FAMILY_QWEN4) {
+        tripi_v2_q4_head_batch_argmax(h_rows, M_tok, out_ids);
+        return 0;
+    }
+    if (eng->info.family == TRIPI_FAMILY_MOE) {
+        if (eng->gpu_head.active) {
+            const int H = eng->info.H;
+            int done = 0;
+            while (done < M_tok) {
+                int chunk = M_tok - done;
+                if (chunk > 8) chunk = 8;
+                tripi_eng_run_moe_head_batch(eng, h_rows + (size_t)done * (size_t)H, chunk, out_ids + done);
+                done += chunk;
+            }
+            return 0;
+        }
+        tripi_v2_moe_head_batch_argmax(h_rows, M_tok, out_ids);
+        return 0;
+    }
+    return -1;
+}
+
+int tripi_engine_batch_forward(TriPiEngine *eng, int B, const int *slot_ids, const int *pos0s,
+                               const int *lens, const int32_t *flat_ids, int is_verify,
+                               int32_t *out_argmax_opt, float *out_h_final_opt) {
+    if (!eng || !eng->info.can_batch || B <= 0 || !slot_ids || !pos0s || !lens || !flat_ids) return -1;
+    if (eng->info.family == TRIPI_FAMILY_QWEN4) {
+        return tripi_v2_q4_batch_forward(B, slot_ids, pos0s, lens, flat_ids, is_verify,
+                                         out_argmax_opt, out_h_final_opt, NULL);
+    }
+    if (eng->info.family != TRIPI_FAMILY_MOE) return -1;
+
+    int total_n = 0;
+    for (int b = 0; b < B; b++) {
+        if (lens[b] <= 0) return -1;
+        total_n += lens[b];
+    }
+    const bool use_gpu_head = (out_argmax_opt != NULL && eng->gpu_head.active);
+    float *h_tmp = NULL;
+    float *h_dst = out_h_final_opt;
+    if (use_gpu_head && !h_dst) {
+        if (total_n <= 17 && eng->spec_hall) {
+            h_dst = eng->spec_hall;
+        } else {
+            h_tmp = (float *)tripi_eng_aligned64_alloc((size_t)total_n * (size_t)eng->info.H * sizeof(float));
+            if (!h_tmp) return -1;
+            h_dst = h_tmp;
+        }
+    }
+
+    int rc = -1;
+    bool ran_npu = false;
+    if (eng->info.NE == 0 &&
+        (eng->dense27b_runner || (total_n >= 2 && tripi_eng_try_lazy_dense27b_init(eng))) &&
+        !tripi_dense27b_is_quarantined(eng->dense27b_runner) &&
+        !(total_n == 1 && tripi_dense27b_uses_cpu_m1(eng->dense27b_runner)) &&
+        tripi_dense27b_pick_verify_geom(eng->dense27b_runner, total_n) > 0) {
+        rc = tripi_dense27b_batch_forward(
+            eng->dense27b_runner, B, slot_ids, pos0s, lens, flat_ids, is_verify,
+            use_gpu_head ? 1 : 0, h_dst, use_gpu_head ? NULL : out_argmax_opt);
+        if (rc == 0) {
+            ran_npu = true;
+        } else {
+            eng->run_npu_fallbacks++;
+        }
+    }
+    if (!ran_npu) {
+        if (use_gpu_head && !is_verify && total_n > B) {
+            rc = tripi_v2_moe_batch_forward(B, slot_ids, pos0s, lens, flat_ids, is_verify,
+                                            out_argmax_opt, out_h_final_opt);
+            free(h_tmp);
+            return rc;
+        }
+        rc = tripi_v2_moe_batch_forward(
+            B, slot_ids, pos0s, lens, flat_ids, is_verify,
+            use_gpu_head ? NULL : out_argmax_opt, h_dst);
+    }
+    if (rc == 0 && use_gpu_head) {
+        rc = tripi_engine_head_batch_argmax(eng, h_dst, total_n, out_argmax_opt);
+    }
+    free(h_tmp);
+    return rc;
+}
+
+int tripi_engine_batch_mtp_draft(TriPiEngine *eng, int B, const int *slot_ids, const float *last_h,
+                                 const int32_t *last_toks, int k, int32_t *out_drafts, int *out_n_drafts) {
+    if (!eng || B <= 0 || !slot_ids || !last_h || !last_toks || k <= 0 || !out_drafts || !out_n_drafts) return -1;
+    for (int b = 0; b < B; b++) out_n_drafts[b] = 0;
+    if (!eng->info.has_mtp) return 0;
+    if (eng->info.family != TRIPI_FAMILY_MOE) return 0;
+
+    const int H = eng->info.H;
+    float *h_cur = eng->spec_h2;
+    float *h_nxt = eng->spec_h3;
+    if (!h_cur || !h_nxt) return -1;
+
+    for (int b = 0; b < B; b++) {
+        memcpy(h_cur, last_h + (size_t)b * (size_t)H, (size_t)H * sizeof(float));
+        int32_t tok = last_toks[b];
+        int nd = 0;
+        for (int j = 0; j < k; j++) {
+            int32_t d = tripi_v2_moe_mtp_step(&tok, h_cur, 1, j, 1, h_nxt);
+            if (d < 0 || d >= eng->info.vocab) break;
+            out_drafts[(size_t)b * (size_t)k + (size_t)nd] = d;
+            nd++;
+            tok = d;
+            memcpy(h_cur, h_nxt, (size_t)H * sizeof(float));
+        }
+        out_n_drafts[b] = nd;
+    }
+    return 0;
 }
 
 int tripi_engine_logits(TriPiEngine *eng, const float *h, float *out_logits) {

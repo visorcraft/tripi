@@ -243,6 +243,15 @@ int32_t tripi_engine_step(TriPiEngine *eng, int32_t tok, int pos, float *out_h);
 const TriPiResolvedPlan *tripi_engine_plan(const TriPiEngine *eng);
 int     tripi_engine_logits(TriPiEngine *eng, const float *h, float *out_logits);
 int     tripi_engine_save_live_slot(TriPiEngine *eng, int slot_id, int n_pos);
+/* Multi-slot batched forward (uses NPU dense27b + Mali-G720 GPU head when active, else CPU). */
+int     tripi_engine_batch_forward(TriPiEngine *eng, int B, const int *slot_ids, const int *pos0s,
+                                   const int *lens, const int32_t *flat_ids, int is_verify,
+                                   int32_t *out_argmax_opt, float *out_h_final_opt);
+/* Batched LM head argmax (routes to Mali-G720 GPU head when active, else CPU). */
+int     tripi_engine_head_batch_argmax(TriPiEngine *eng, const float *h_rows, int M_tok, int32_t *out_ids);
+/* Batched MTP drafting across B slots (out_drafts stride k; out_n_drafts[b] in 0..k). */
+int     tripi_engine_batch_mtp_draft(TriPiEngine *eng, int B, const int *slot_ids, const float *last_h,
+                                     const int32_t *last_toks, int k, int32_t *out_drafts, int *out_n_drafts);
 void    tripi_canonicalize_sampler(const TriPiGenParams *in, int vocab, TriPiCanonSampler *out);
 int32_t tripi_engine_sample(const float *logits, int vocab, const TriPiGenParams *p, uint64_t *rng_state,
                             const int32_t *recent_ids, int n_recent);

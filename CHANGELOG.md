@@ -4,6 +4,12 @@ All notable changes to TriPi are documented in this file.
 
 ## Unreleased
 
+### Added
+- **SmolSwarm-9B (`qwen35` 32L GDN 3:1 + Vision) 3-Way NPU+GPU & `B=1..8` Batched Engine (`csrc/tripi_engine_c.h`, `csrc/tripi_engine_c.c`, `csrc/tripi_dense27b.c`, `csrc/tripi_moe_batch.inc`, `tests/test_smol_engine.c`):**
+  - Enabled continuous batching (`can_batch=true`) and automatic `Q8_0` KV (`2,176 MiB` at `128K` context across the 8 full-attention layers) for `qwen35` dense hybrid models, plus auto-discovery of `npu-q4t` `TNPU0002` bundles (`ff_npu=5632, attn_npu=4096, wo_npu=1536`).
+  - Added additive engine-level batch APIs (`tripi_engine_batch_forward`, `tripi_engine_head_batch_argmax`, `tripi_engine_batch_mtp_draft`) backed by NPU-cooperative `tripi_dense27b_batch_forward` and Mali-G720 GPU head batch argmax (`23.20 agg tok/s` at `B=4` vs `20.08` CPU, with `50.76 MiB` GDN+KV turn-boundary checkpoints and exact rollback).
+  - Added 4 `tripi-bench` targets (`smolswarm-9b-{cpu-plain,cpu-spec,accel-plain,accel-spec}`) to `bench/scoreboard.json` (`23` models, `67` targets): `45.97 pp512` (`+44.7%`), `8.97` plain / `9.15*` PLD GeoMean (`+19.3%`, `0` NPU fallbacks), and verified `mmproj-BF16.gguf` vision (`43.14 pp` / `7.96 tg`).
+
 ### Changed
 - **Consistent Stop-String Matching Across Execution Modes (`csrc/tripi_stop_match.c`, `csrc/tripi_engine_c.c`, `csrc/tripi_scheduler.c`):** Direct single-stream generation and scheduled batched/migrated generation now share one request-scoped stop-string matcher. Stop strings match on the first complete occurrence anywhere in decoded bytes (including mid-piece and across token boundaries) while retaining at most `max_stop_len - 1` bytes between pieces and skipping allocation/scanning when no stops are active. As before, the matching piece is withheld from streaming token callbacks and SSE chunks, while non-streaming responses decode the recorded token IDs.
 
