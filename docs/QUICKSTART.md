@@ -314,6 +314,69 @@ curl -s http://127.0.0.1:8000/v1/recall/query \
 
 Stop any running server gracefully with **`Ctrl+C`** (`SIGINT`) or `kill -TERM <pid>`, and **never `kill -9`**.
 
+### Using TriPi with pi-swarm
+
+`build/tripi-server` is a drop-in OpenAI-compatible backend for [Pi](https://github.com/earendil-works/pi) and [pi-swarm](https://github.com/huggingface/pi-swarm) running 4-agent SmolSwarm-9B teams with continuous batching, Zhouyi V3 NPU offload, Mali-G720 GPU LM head, Q8_0 KV cache, and multi-turn GDN+KV prefix checkpoints.
+
+1. Start `tripi-server` on the board (with peak clocks enabled via `./scripts/perf_mode.sh on`):
+
+```bash
+./build/tripi-server \
+  -m /path/to/smolswarm-9b/SmolSwarm-9B-Q4_K_M.gguf \
+  --alias qwen3.5-9b --jinja --kv-type q8_0 --tmax 32768 \
+  --gpu-head-frac 0.25 --max-batch 4 --ctx-checkpoints 8 --pld --force-batch \
+  --host 127.0.0.1 --port 8080
+```
+
+2. Verify `/v1/models` and OpenAI tool calling:
+
+```bash
+curl -s http://127.0.0.1:8080/v1/models
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "qwen3.5-9b",
+    "messages": [{"role": "user", "content": "What is the weather in Paris? Use the tool."}],
+    "tools": [{"type": "function", "function": {"name": "get_weather", "description": "Get the weather for a city",
+      "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}],
+    "chat_template_kwargs": {"enable_thinking": false}
+  }'
+```
+
+3. Configure Pi (`~/.pi/agent/models.json`) and allow 4 active swarm turns (`~/.pi/agent/swarm.json`: `{"maxActiveTurns": 4}`):
+
+```json
+{
+  "providers": {
+    "llamacpp": {
+      "baseUrl": "http://127.0.0.1:8080/v1",
+      "api": "openai-completions",
+      "apiKey": "none",
+      "compat": {
+        "supportsDeveloperRole": false,
+        "supportsReasoningEffort": false,
+        "supportsUsageInStreaming": true,
+        "maxTokensField": "max_tokens",
+        "thinkingFormat": "qwen-chat-template"
+      },
+      "models": [
+        { "id": "qwen3.5-9b", "reasoning": true, "contextWindow": 32768, "maxTokens": 4096 }
+      ]
+    }
+  }
+}
+```
+
+4. Launch Pi (forward port `8080` via SSH if running Pi on a separate workstation) with thinking disabled for SmolSwarm-9B:
+
+```bash
+pi --provider llamacpp --model qwen3.5-9b --thinking off
+```
+
+Measured on Orange Pi 6 Plus (`SmolSwarm-9B-Q4_K_M`, Zhouyi V3 NPU + Mali-G720 GPU head + Q8_0 KV, `perf_mode on`):
+- Continuous batching aggregate decode: `8.68 tok/s` (`B=1`), `13.22 tok/s` (`B=2`), `22.16 tok/s` (`B=4`, `2.55x` scaling).
+- 4-agent x 3-turn tool-calling session (`12/12` tool-call turns): Turn 2/3 mean TTFT drops from `30.3 s / 26.7 s` (`--ctx-checkpoints 0`) to `3.58 s / 3.47 s` (`--ctx-checkpoints 8`, `7.7x-8.5x` faster TTFT), cutting end-to-end 4-agent wall time from `209.9 s` to `91.4 s` (`2.30x` faster).
+
 ---
 
 ## 6. Environment Variables
