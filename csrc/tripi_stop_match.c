@@ -7,8 +7,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { TRIPI_STOP_LEGACY_SUFFIX_CAP = 256 };
-
 static bool find_bytes(const char *hay, size_t hlen, const char *needle, size_t nlen) {
     if (nlen == 0) return false;
     if (nlen > hlen) return false;
@@ -43,7 +41,7 @@ static int ensure_cap(TriPiStopMatcher *m, size_t need) {
     return 0;
 }
 
-int tripi_stop_match_init(TriPiStopMatcher *m, const char *const *stops, int n_stops, bool suffix_only) {
+int tripi_stop_match_init(TriPiStopMatcher *m, const char *const *stops, int n_stops) {
     if (!m) return -1;
     memset(m, 0, sizeof(*m));
     if (!stops || n_stops <= 0) return 0;
@@ -67,7 +65,7 @@ int tripi_stop_match_init(TriPiStopMatcher *m, const char *const *stops, int n_s
         lens[i] = (s && s[0]) ? strlen(s) : 0u;
     }
 
-    size_t keep_len = suffix_only ? (size_t)TRIPI_STOP_LEGACY_SUFFIX_CAP : (max_len - 1u);
+    size_t keep_len = max_len - 1u;
     size_t init_cap = keep_len + 1024u;
     if (init_cap < keep_len) {
         free(lens);
@@ -79,16 +77,15 @@ int tripi_stop_match_init(TriPiStopMatcher *m, const char *const *stops, int n_s
         return -1;
     }
 
-    m->stops       = stops;
-    m->stop_lens   = lens;
-    m->n_stops     = n_stops;
-    m->n_active    = n_active;
-    m->max_len     = max_len;
-    m->keep_len    = keep_len;
-    m->buf         = buf;
-    m->len         = 0;
-    m->cap         = init_cap;
-    m->suffix_only = suffix_only;
+    m->stops     = stops;
+    m->stop_lens = lens;
+    m->n_stops   = n_stops;
+    m->n_active  = n_active;
+    m->max_len   = max_len;
+    m->keep_len  = keep_len;
+    m->buf       = buf;
+    m->len       = 0;
+    m->cap       = init_cap;
     return 0;
 }
 
@@ -119,31 +116,6 @@ int tripi_stop_match_seed(TriPiStopMatcher *m, const char *tail, size_t tail_len
 
 int tripi_stop_match_push(TriPiStopMatcher *m, const char *piece, size_t plen) {
     if (!m || m->n_active == 0 || !piece || plen == 0) return 0;
-
-    if (m->suffix_only) {
-        size_t cap = (size_t)TRIPI_STOP_LEGACY_SUFFIX_CAP;
-        if (ensure_cap(m, cap) != 0) return -1;
-        if (plen >= cap) {
-            memcpy(m->buf, piece + (plen - cap), cap);
-            m->len = cap;
-        } else {
-            if (m->len + plen > cap) {
-                size_t drop = m->len + plen - cap;
-                memmove(m->buf, m->buf + drop, m->len - drop);
-                m->len -= drop;
-            }
-            memcpy(m->buf + m->len, piece, plen);
-            m->len += plen;
-        }
-        for (int i = 0; i < m->n_stops; i++) {
-            size_t sl = m->stop_lens[i];
-            if (sl == 0) continue;
-            if (sl <= m->len && memcmp(m->buf + m->len - sl, m->stops[i], sl) == 0) {
-                return 1;
-            }
-        }
-        return 0;
-    }
 
     if (plen > SIZE_MAX - m->len) return -1;
     size_t need = m->len + plen;

@@ -2100,7 +2100,7 @@ TriPiSchedReq *tripi_scheduler_submit(TriPiScheduler *s, const TriPiSchedSubmit 
         }
         r->gp.stop_strings   = r->stop_ptrs;
         r->gp.n_stop_strings = r->n_stops;
-        if (tripi_stop_match_init(&r->stop_matcher, r->stop_ptrs, r->n_stops, false) != 0) {
+        if (tripi_stop_match_init(&r->stop_matcher, r->stop_ptrs, r->n_stops) != 0) {
             req_destroy(r);
             return NULL;
         }

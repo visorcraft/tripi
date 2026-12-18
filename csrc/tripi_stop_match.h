@@ -24,7 +24,6 @@ typedef struct {
     char              *buf;        /* owned rolling window buffer, NULL when n_active == 0 */
     size_t             len;        /* valid bytes currently in buf */
     size_t             cap;        /* allocated capacity of buf */
-    bool               suffix_only;/* legacy direct-mode compatibility flag */
 } TriPiStopMatcher;
 
 typedef enum {
@@ -37,7 +36,7 @@ typedef enum {
  * Skips allocation when there are no non-empty stops.
  * Returns 0 on success, -1 on invalid size arithmetic or allocation failure.
  */
-int  tripi_stop_match_init(TriPiStopMatcher *m, const char *const *stops, int n_stops, bool suffix_only);
+int  tripi_stop_match_init(TriPiStopMatcher *m, const char *const *stops, int n_stops);
 
 /* Free all owned buffers and zero the matcher (idempotent). */
 void tripi_stop_match_free(TriPiStopMatcher *m);

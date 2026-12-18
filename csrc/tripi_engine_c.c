@@ -4572,7 +4572,7 @@ static int generate_flung_request(
     EmitCtx ec;
     memset(&ec, 0, sizeof(ec));
     tripi_sdec_init(&ec.sdec, eng->tok, true);
-    if (tripi_stop_match_init(&ec.stop_matcher, gp->stop_strings, gp->n_stop_strings, true) != 0) {
+    if (tripi_stop_match_init(&ec.stop_matcher, gp->stop_strings, gp->n_stop_strings) != 0) {
         return -1;
     }
     ec.cb      = cb;
@@ -4708,7 +4708,7 @@ int tripi_engine_generate_embeds_ex(
     EmitCtx ec;
     memset(&ec, 0, sizeof(ec));
     tripi_sdec_init(&ec.sdec, eng->tok, true);
-    if (tripi_stop_match_init(&ec.stop_matcher, gp.stop_strings, gp.n_stop_strings, true) != 0) {
+    if (tripi_stop_match_init(&ec.stop_matcher, gp.stop_strings, gp.n_stop_strings) != 0) {
         snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
         if (out_stats) *out_stats = st;
         return -1;

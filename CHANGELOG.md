@@ -2,6 +2,13 @@
 
 All notable changes to TriPi are documented in this file.
 
+## Unreleased
+
+### Changed
+- **Consistent Stop-String Matching Across Execution Modes (`csrc/tripi_stop_match.c`, `csrc/tripi_engine_c.c`, `csrc/tripi_scheduler.c`):** Direct single-stream generation and scheduled batched/migrated generation now share one request-scoped stop-string matcher. Stop strings match on the first complete occurrence anywhere in decoded bytes (including mid-piece and across token boundaries) while retaining at most `max_stop_len - 1` bytes between pieces and skipping allocation/scanning when no stops are active. As before, the matching piece is withheld from streaming token callbacks and SSE chunks, while non-streaming responses decode the recorded token IDs.
+
+---
+
 ## v1.3.0
 
 ### Added
