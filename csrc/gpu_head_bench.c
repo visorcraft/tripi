@@ -9,96 +9,18 @@
 #include <vulkan/vulkan.h>
 #include "tripi_cix.h"
 #include "tripi_paths.h"
+#include "gpu_bench_common.h"
 
-#define VK_CHECK(x) do { VkResult r = (x); if (r) { fprintf(stderr, "VK ERR %d at line %d\n", r, __LINE__); exit(1); } } while(0)
+#define VK_CHECK GPU_BENCH_VK_CHECK
 
-static double now_s(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec + ts.tv_nsec * 1e-9;
+static GpuBenchVk vk;
+
+static GpuBenchBuf mk_vbuf(size_t sz) {
+    return gpu_bench_buf_create(vk.dev, sz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1, 1);
 }
 
-typedef struct { VkBuffer buf; VkDeviceMemory mem; void *map; size_t sz; } VBuf;
-typedef struct { VkShaderModule sm; VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe; VkDescriptorSet ds; } VPipe;
-
-static VkInstance inst; static VkPhysicalDevice phys; static VkDevice dev; static VkQueue q;
-static uint32_t qf; static VkCommandPool pool; static VkDescriptorPool dpool;
-
-static VBuf mk_vbuf(size_t sz) {
-    VBuf b = {0}; b.sz = sz;
-    VkBufferCreateInfo bi = { .sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size=sz, .usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT };
-    VK_CHECK(vkCreateBuffer(dev, &bi, NULL, &b.buf));
-    VkMemoryRequirements req; vkGetBufferMemoryRequirements(dev, b.buf, &req);
-    VkMemoryAllocateInfo ai = { .sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize=req.size, .memoryTypeIndex=1 };
-    VK_CHECK(vkAllocateMemory(dev, &ai, NULL, &b.mem));
-    VK_CHECK(vkBindBufferMemory(dev, b.buf, b.mem, 0));
-    VK_CHECK(vkMapMemory(dev, b.mem, 0, sz, 0, &b.map));
-    return b;
-}
-
-static VPipe mk_vpipe(const char *spv, int nb, VBuf **arr, uint32_t pcb) {
-    VPipe p = {0};
-    VkDescriptorSetLayoutBinding bs[8] = {0};
-    for (int i = 0; i < nb; i++) {
-        bs[i].binding = i; bs[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        bs[i].descriptorCount = 1; bs[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-    }
-    VkDescriptorSetLayoutCreateInfo dci = { .sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount=nb, .pBindings=bs };
-    VK_CHECK(vkCreateDescriptorSetLayout(dev, &dci, NULL, &p.dsl));
-    VkPushConstantRange pcr = { .stageFlags=VK_SHADER_STAGE_COMPUTE_BIT, .offset=0, .size=pcb };
-    VkPipelineLayoutCreateInfo lci = { .sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount=1, .pSetLayouts=&p.dsl, .pushConstantRangeCount=1, .pPushConstantRanges=&pcr };
-    VK_CHECK(vkCreatePipelineLayout(dev, &lci, NULL, &p.pl));
-    FILE *f = fopen(spv, "rb");
-    if (!f) { fprintf(stderr, "cannot open %s\n", spv); exit(1); }
-    fseek(f, 0, SEEK_END); size_t len = (size_t)ftell(f); rewind(f);
-    uint32_t *code = malloc(len);
-    if (fread(code, 1, len, f) != len) exit(1);
-    fclose(f);
-    VkShaderModuleCreateInfo smci = { .sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize=len, .pCode=code };
-    VK_CHECK(vkCreateShaderModule(dev, &smci, NULL, &p.sm));
-    free(code);
-    VkComputePipelineCreateInfo pci = { .sType=VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-        .stage = { .sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage=VK_SHADER_STAGE_COMPUTE_BIT, .module=p.sm, .pName="main" }, .layout=p.pl };
-    VK_CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &pci, NULL, &p.pipe));
-    VkDescriptorSetAllocateInfo dsai = { .sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool=dpool, .descriptorSetCount=1, .pSetLayouts=&p.dsl };
-    VK_CHECK(vkAllocateDescriptorSets(dev, &dsai, &p.ds));
-    VkDescriptorBufferInfo bis[8]; VkWriteDescriptorSet ws[8] = {0};
-    for (int i = 0; i < nb; i++) {
-        bis[i] = (VkDescriptorBufferInfo){ .buffer=arr[i]->buf, .offset=0, .range=arr[i]->sz };
-        ws[i] = (VkWriteDescriptorSet){ .sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet=p.ds, .dstBinding=i, .descriptorCount=1, .descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo=&bis[i] };
-    }
-    vkUpdateDescriptorSets(dev, nb, ws, 0, NULL);
-    return p;
-}
-
-static void init_vk(void) {
-    VkApplicationInfo app = { .sType=VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion=VK_API_VERSION_1_3 };
-    VkInstanceCreateInfo ici = { .sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo=&app };
-    VK_CHECK(vkCreateInstance(&ici, NULL, &inst));
-    uint32_t nd = 0; vkEnumeratePhysicalDevices(inst, &nd, NULL);
-    VkPhysicalDevice devs[8]; vkEnumeratePhysicalDevices(inst, &nd, devs);
-    for (uint32_t i = 0; i < nd; i++) {
-        VkPhysicalDeviceProperties p; vkGetPhysicalDeviceProperties(devs[i], &p);
-        if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) { phys = devs[i]; break; }
-    }
-    uint32_t nq = 0; vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, NULL);
-    VkQueueFamilyProperties qps[8]; vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, qps);
-    for (uint32_t i = 0; i < nq; i++) if (qps[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { qf = i; break; }
-    float prio = 1.0f;
-    VkDeviceQueueCreateInfo qci = { .sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex=qf, .queueCount=1, .pQueuePriorities=&prio };
-    VkPhysicalDeviceVulkan13Features f13 = { .sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .shaderIntegerDotProduct=VK_TRUE };
-    VkPhysicalDeviceVulkan12Features f12 = { .sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext=&f13, .shaderFloat16=VK_TRUE, .shaderInt8=VK_TRUE };
-    VkPhysicalDeviceVulkan11Features f11 = { .sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext=&f12, .storageBuffer16BitAccess=VK_TRUE };
-    VkPhysicalDeviceFeatures2 f2 = { .sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext=&f11 };
-    VkDeviceCreateInfo dci = { .sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext=&f2, .queueCreateInfoCount=1, .pQueueCreateInfos=&qci };
-    VK_CHECK(vkCreateDevice(phys, &dci, NULL, &dev));
-    vkGetDeviceQueue(dev, qf, 0, &q);
-    VkCommandPoolCreateInfo cpci = { .sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex=qf, .flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT };
-    VK_CHECK(vkCreateCommandPool(dev, &cpci, NULL, &pool));
-    VkDescriptorPoolSize dps = { .type=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount=128 };
-    VkDescriptorPoolCreateInfo dpci = { .sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets=32, .poolSizeCount=1, .pPoolSizes=&dps };
-    VK_CHECK(vkCreateDescriptorPool(dev, &dpci, NULL, &dpool));
+static GpuBenchPipe mk_vpipe(const char *spv, int nb, GpuBenchBuf *const *arr, uint32_t pcb) {
+    return gpu_bench_pipe_create(vk.dev, vk.dpool, spv, nb, arr, pcb);
 }
 
 int main(void) {
@@ -106,26 +28,26 @@ int main(void) {
     const uint32_t MAX_GPU_N = 98304;
     const uint32_t MAX_CPU_N = 225280;
 
-    init_vk();
-    VBuf bwq   = mk_vbuf((size_t)MAX_GPU_N * K / 2);
-    VBuf bws   = mk_vbuf((size_t)MAX_GPU_N * ng * 2);
-    VBuf bxq   = mk_vbuf((size_t)12 * K);
-    VBuf bxs   = mk_vbuf((size_t)12 * ng * 8);
+    gpu_bench_vk_init(&vk, 128, 32, 0, 0);
+    GpuBenchBuf bwq   = mk_vbuf((size_t)MAX_GPU_N * K / 2);
+    GpuBenchBuf bws   = mk_vbuf((size_t)MAX_GPU_N * ng * 2);
+    GpuBenchBuf bxq   = mk_vbuf((size_t)12 * K);
+    GpuBenchBuf bxs   = mk_vbuf((size_t)12 * ng * 8);
     uint32_t max_nsg = (MAX_GPU_N + 31) / 32;
-    VBuf bomax = mk_vbuf((size_t)12 * max_nsg * 4);
-    VBuf boid  = mk_vbuf((size_t)12 * max_nsg * 4);
-    VBuf bfmax = mk_vbuf(64);
-    VBuf bfid  = mk_vbuf(64);
-    VBuf bflag = mk_vbuf(64);
+    GpuBenchBuf bomax = mk_vbuf((size_t)12 * max_nsg * 4);
+    GpuBenchBuf boid  = mk_vbuf((size_t)12 * max_nsg * 4);
+    GpuBenchBuf bfmax = mk_vbuf(64);
+    GpuBenchBuf bfid  = mk_vbuf(64);
+    GpuBenchBuf bflag = mk_vbuf(64);
     memset(bwq.map, 0x77, bwq.sz);
     memset(bws.map, 0x2c, bws.sz);
     memset(bxq.map, 3, bxq.sz);
     float *xs = (float *)bxs.map;
     for (size_t i = 0; i < 12 * ng; i++) { xs[i * 2] = 0.01f; xs[i * 2 + 1] = -0.1f; }
 
-    VBuf *hb[6] = { &bwq, &bws, &bxq, &bxs, &bomax, &boid };
-    VBuf *rb[4] = { &bomax, &boid, &bfmax, &bfid };
-    VBuf *fb[1] = { &bflag };
+    GpuBenchBuf *hb[6] = { &bwq, &bws, &bxq, &bxs, &bomax, &boid };
+    GpuBenchBuf *rb[4] = { &bomax, &boid, &bfmax, &bfid };
+    GpuBenchBuf *fb[1] = { &bflag };
     char p_head_path[1280], p_red_path[1280], p_nop_path[1280];
     if (!tripi_resolve_spv_file(NULL, "valhall_head_q4_g128_m8.spv", p_head_path, sizeof(p_head_path)) ||
         !tripi_resolve_spv_file(NULL, "valhall_head_reduce.spv",     p_red_path,  sizeof(p_red_path))  ||
@@ -133,9 +55,9 @@ int main(void) {
         fprintf(stderr, "SPIR-V shader dir not found (set TRIPI_SPV_DIR)\n");
         return 1;
     }
-    VPipe p_head = mk_vpipe(p_head_path, 6, hb, 24);
-    VPipe p_red  = mk_vpipe(p_red_path,  4, rb, 8);
-    VPipe p_nop  = mk_vpipe(p_nop_path,  1, fb, 4);
+    GpuBenchPipe p_head = mk_vpipe(p_head_path, 6, hb, 24);
+    GpuBenchPipe p_red  = mk_vpipe(p_red_path,  4, rb, 8);
+    GpuBenchPipe p_nop  = mk_vpipe(p_nop_path,  1, fb, 4);
 
     // Real Q8 source for tripi_head_init_fmt(..., cpu_fmt=1 -> exact 7x A720 Q4_g128 fused-argmax head!)
     int8_t   *wq_src = aligned_alloc(64, (size_t)MAX_CPU_N * K);
@@ -148,8 +70,8 @@ int main(void) {
     for (int i = 0; i < (int)K; i++) w_out[i] = 1.0f;
 
     VkCommandBuffer cb;
-    VkCommandBufferAllocateInfo ai = { .sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool=pool, .level=VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount=1 };
-    VK_CHECK(vkAllocateCommandBuffers(dev, &ai, &cb));
+    VkCommandBufferAllocateInfo ai = { .sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool=vk.pool, .level=VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount=1 };
+    VK_CHECK(vkAllocateCommandBuffers(vk.dev, &ai, &cb));
     volatile uint32_t *gflag = (volatile uint32_t *)bflag.map;
 
     uint32_t cases[3][2] = { {4, 187264}, {8, 183808}, {12, 225280} };
@@ -201,15 +123,15 @@ int main(void) {
             VkSubmitInfo sbi = { .sType=VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount=1, .pCommandBuffers=&cb };
             double gpu_solo_ms = 0.0;
             if (gN > 0) {
-                for (int w = 0; w < 3; w++) { *gflag = 0; __asm__ volatile("dsb sy":::"memory"); VK_CHECK(vkQueueSubmit(q, 1, &sbi, VK_NULL_HANDLE)); while (__atomic_load_n(gflag, __ATOMIC_ACQUIRE) != 77) {} }
-                double t0 = now_s();
-                for (int r = 0; r < 10; r++) { *gflag = 0; __asm__ volatile("dsb sy":::"memory"); VK_CHECK(vkQueueSubmit(q, 1, &sbi, VK_NULL_HANDLE)); while (__atomic_load_n(gflag, __ATOMIC_ACQUIRE) != 77) {} }
-                gpu_solo_ms = (now_s() - t0) * 1e3 / 10;
+                for (int w = 0; w < 3; w++) { *gflag = 0; __asm__ volatile("dsb sy":::"memory"); VK_CHECK(vkQueueSubmit(vk.q, 1, &sbi, VK_NULL_HANDLE)); while (__atomic_load_n(gflag, __ATOMIC_ACQUIRE) != 77) {} }
+                double t0 = gpu_bench_now_s();
+                for (int r = 0; r < 10; r++) { *gflag = 0; __asm__ volatile("dsb sy":::"memory"); VK_CHECK(vkQueueSubmit(vk.q, 1, &sbi, VK_NULL_HANDLE)); while (__atomic_load_n(gflag, __ATOMIC_ACQUIRE) != 77) {} }
+                gpu_solo_ms = (gpu_bench_now_s() - t0) * 1e3 / 10;
             }
 
             float gmax[12], cmax[12]; int32_t gid[12], cid[12]; double gms, cms;
             for (int w = 0; w < 3; w++) {
-                if (gN > 0) { *gflag = 0; __asm__ volatile("dsb sy":::"memory"); VK_CHECK(vkQueueSubmit(q, 1, &sbi, VK_NULL_HANDLE)); }
+                if (gN > 0) { *gflag = 0; __asm__ volatile("dsb sy":::"memory"); VK_CHECK(vkQueueSubmit(vk.q, 1, &sbi, VK_NULL_HANDLE)); }
                 tripi_head_launch(h_raw, w_out, 1e-6f, (int)M);
                 tripi_head_wait((int)M, gmax, gid, cmax, cid, &gms, &cms);
                 if (gN > 0) while (__atomic_load_n(gflag, __ATOMIC_ACQUIRE) != 77) {}
@@ -218,13 +140,13 @@ int main(void) {
             int reps = 15;
             double cpu_sum = 0.0, wall_sum = 0.0, gwait_sum = 0.0;
             for (int r = 0; r < reps; r++) {
-                double t0 = now_s();
-                if (gN > 0) { *gflag = 0; __asm__ volatile("dsb sy":::"memory"); VK_CHECK(vkQueueSubmit(q, 1, &sbi, VK_NULL_HANDLE)); }
+                double t0 = gpu_bench_now_s();
+                if (gN > 0) { *gflag = 0; __asm__ volatile("dsb sy":::"memory"); VK_CHECK(vkQueueSubmit(vk.q, 1, &sbi, VK_NULL_HANDLE)); }
                 tripi_head_launch(h_raw, w_out, 1e-6f, (int)M);
                 tripi_head_wait((int)M, gmax, gid, cmax, cid, &gms, &cms);
-                double t1 = now_s();
+                double t1 = gpu_bench_now_s();
                 if (gN > 0) while (__atomic_load_n(gflag, __ATOMIC_ACQUIRE) != 77) {}
-                double t2 = now_s();
+                double t2 = gpu_bench_now_s();
                 cpu_sum += (t1 - t0) * 1e3;
                 gwait_sum += (t2 - t1) * 1e3;
                 wall_sum += (t2 - t0) * 1e3;
@@ -236,6 +158,6 @@ int main(void) {
             tripi_shutdown();
         }
     }
-    vkDeviceWaitIdle(dev);
+    vkDeviceWaitIdle(vk.dev);
     return 0;
 }
