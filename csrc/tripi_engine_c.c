@@ -299,7 +299,7 @@ static TriPiEngine *create_pixellm_engine(TriPiEngine *eng, double t0) {
     } else {
         snprintf(st_path, sizeof(st_path), "%s", eng->cfg.gguf_path);
     }
-    if (tripi_sha256_file_hex(st_path, eng->model_fp) == 0) {
+    if (tripi_sha256_file_fast(st_path, eng->model_fp) == 0) {
         snprintf(eng->info.model_fp, sizeof(eng->info.model_fp), "%s", eng->model_fp);
     }
     eng->plan.mem.file_map_bytes = pi.weight_bytes;
@@ -1366,6 +1366,7 @@ int tripi_engine_prefill_embeds_ex(TriPiEngine *eng, const int32_t *ids, const f
             }
             break;
         case TRIPI_FAMILY_FLUNG:
+        case TRIPI_FAMILY_PIXELLM:
             rc = -1;
             break;
     }
@@ -1437,6 +1438,7 @@ int tripi_engine_step_ex(TriPiEngine *eng, int32_t tok, int pos, float *out_h, i
             }
             break;
         case TRIPI_FAMILY_FLUNG:
+        case TRIPI_FAMILY_PIXELLM:
             if (out_tok) *out_tok = -1;
             return -1;
     }
@@ -1481,6 +1483,7 @@ int tripi_engine_body_step_ex(TriPiEngine *eng, int32_t tok, int pos, float *out
             break;
         }
         case TRIPI_FAMILY_FLUNG:
+        case TRIPI_FAMILY_PIXELLM:
             return -1;
     }
     return tripi_eng_check_backend_err(eng);
@@ -1634,6 +1637,7 @@ int tripi_engine_logits(TriPiEngine *eng, const float *h, float *out_logits) {
             }
             return -1;
         case TRIPI_FAMILY_FLUNG:
+        case TRIPI_FAMILY_PIXELLM:
             return -1;
     }
     return -1;

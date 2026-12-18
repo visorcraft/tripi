@@ -82,5 +82,8 @@ int test_smol_serve_sched_multiturn(void);
 /* pixelLM-10M core */
 int test_pixel_core_unit(void);
 int test_pixel_core_board(void);
+/* pixelLM-10M integration */
+int test_pixel_wire_tokenizer_and_utf8(void);
+int test_pixel_wire_engine_and_limits(void);
 
 #endif /* TRIPI_TEST_HARNESS_H */

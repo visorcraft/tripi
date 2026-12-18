@@ -192,6 +192,9 @@ int main(int argc, char **argv) {
         /* pixelLM-10M core */
         { "pixel_core_unit",              test_pixel_core_unit },
         { "pixel_core_board",             test_pixel_core_board },
+        /* pixelLM-10M integration */
+        { "pixel_wire_tokenizer_utf8",    test_pixel_wire_tokenizer_and_utf8 },
+        { "pixel_wire_engine_limits",     test_pixel_wire_engine_and_limits },
     };
 
     printf("=== TriPi Pure-C Test Suite%s ===\n", g_strict_board ? " (--strict-board)" : "");

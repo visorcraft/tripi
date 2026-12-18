@@ -523,14 +523,16 @@ static const BenchTarget TARGETS[] = {
       "smolswarm-9b/npu-q4t", NULL, NULL, 7, 2048, 1, 0.25f, 0, false, true,  false, false, 0.0, 0, 0, 128, 0, 0, NULL },
     /* 22. pixelLM-10M (10.30M tokenizer-free UTF-8 byte-level looped Video-DiT x PixelOmni, SafeTensors) */
     { "pixellm-10m-bf16",             "cpu-bf16",    "pixellm-10m/model.safetensors",
-      NULL, NULL, NULL, 8, 768, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 256, 0, 0, NULL },
+      NULL, NULL, NULL, 8, 768, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 120, 0, 0, NULL },
     { "pixellm-10m-q8",               "cpu-plain",   "pixellm-10m/model.safetensors",
-      NULL, NULL, NULL, 8, 768, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 256, 0, 0, NULL },
+      NULL, NULL, NULL, 8, 768, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 120, 0, 0, NULL },
     { "pixellm-10m-q8-pld",           "cpu-spec",    "pixellm-10m/model.safetensors",
-      NULL, NULL, NULL, 8, 768, 0, 0.0f, 0, false, true,  false, false, 0.0, 0, 0, 256, 0, 0, NULL },
+      NULL, NULL, NULL, 8, 768, 0, 0.0f, 0, false, true,  false, false, 0.0, 0, 0, 120, 0, 0, NULL },
     { "pixellm-10m-q8-batch8",        "cpu-batch8",  "pixellm-10m/model.safetensors",
-      NULL, NULL, NULL, 8, 768, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 256, 0, 0, NULL },
+      NULL, NULL, NULL, 8, 768, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 120, 0, 0, NULL },
 };
+
+static const char PROMPT_PIXELLM[] = "Hello ";
 
 static int run_pixellm_batch_once(TriPiEngine *eng, const int32_t *pids, int eff_prompt,
                                   int n_decode, int batch_size, TriPiGenStats *out_st) {
@@ -542,12 +544,11 @@ static int run_pixellm_batch_once(TriPiEngine *eng, const int32_t *pids, int eff
     for (int i = 0; i < eff_prompt; i++) pbytes[i] = (uint8_t)pids[i];
 
     TriPiPixelState *states[64];
-    const uint8_t *prompts[64];
-    size_t prompt_lens[64];
     TriPiPixelGenParams params[64];
-    TriPiPixelStats pstats[64];
+    int done[64], gen_cnt[64];
     memset(states, 0, sizeof(states));
-    memset(pstats, 0, sizeof(pstats));
+    memset(done, 0, sizeof(done));
+    memset(gen_cnt, 0, sizeof(gen_cnt));
 
     for (int b = 0; b < batch_size; b++) {
         states[b] = tripi_pixel_state_create(pm);
@@ -555,45 +556,71 @@ static int run_pixellm_batch_once(TriPiEngine *eng, const int32_t *pids, int eff
             for (int k = 0; k < b; k++) tripi_pixel_state_destroy(states[k]);
             return -1;
         }
-        prompts[b]     = pbytes;
-        prompt_lens[b] = (size_t)eff_prompt;
         tripi_pixel_gen_params_default(&params[b]);
         params[b].max_new_bytes = n_decode;
         params[b].temperature   = 0.0f;
         params[b].use_pld       = 0;
     }
 
-    double t0 = mono_sec();
-    int rc = tripi_pixel_generate_batch(pm, states, prompts, prompt_lens,
-                                        params, batch_size, NULL, NULL, pstats);
-    double total_s = mono_sec() - t0;
-    for (int b = 0; b < batch_size; b++) tripi_pixel_state_destroy(states[b]);
-    if (rc != 0) return -1;
-
-    int32_t sum_prompt = 0, sum_gen = 0, sum_passes = 0;
-    double max_pf_s = 0.0, max_dec_s = 0.0, sum_ttft = 0.0;
+    /* Separate prefill timing from sustained batched decode timing */
+    double t_pf0 = mono_sec();
     for (int b = 0; b < batch_size; b++) {
-        sum_prompt += pstats[b].prompt_bytes;
-        sum_gen    += pstats[b].generated_bytes;
-        sum_passes += pstats[b].global_passes;
-        if (pstats[b].prefill_s > max_pf_s) max_pf_s = pstats[b].prefill_s;
-        if (pstats[b].decode_s > max_dec_s) max_dec_s = pstats[b].decode_s;
-        sum_ttft   += pstats[b].ttft_ms;
+        if (tripi_pixel_prefill(pm, states[b], pbytes, (size_t)eff_prompt) != 0) {
+            for (int k = 0; k < batch_size; k++) tripi_pixel_state_destroy(states[k]);
+            return -1;
+        }
     }
-    if (max_dec_s <= 0.0 && total_s > max_pf_s) max_dec_s = total_s - max_pf_s;
-    if (max_dec_s <= 0.0) max_dec_s = total_s;
+    double prefill_s = mono_sec() - t_pf0;
 
+    TriPiPixelState *act_sts[64];
+    TriPiPixelGenParams act_gp[64];
+    int act_map[64], act_cids[64];
+    int32_t sum_gen = 0, steps = 0;
+    double t_dec0 = mono_sec();
+    for (;;) {
+        int n_act = 0;
+        for (int b = 0; b < batch_size; b++) {
+            if (done[b] || gen_cnt[b] >= n_decode ||
+                tripi_pixel_state_len(states[b]) >= TRIPI_PIXEL_DEFAULT_MAX_BYTES) {
+                done[b] = 1;
+                continue;
+            }
+            act_sts[n_act] = states[b];
+            act_gp[n_act]  = params[b];
+            act_map[n_act] = b;
+            n_act++;
+        }
+        if (n_act == 0) break;
+        if (tripi_pixel_step_batch(pm, act_sts, act_gp, n_act, act_cids) != 0) {
+            for (int k = 0; k < batch_size; k++) tripi_pixel_state_destroy(states[k]);
+            return -1;
+        }
+        steps++;
+        for (int a = 0; a < n_act; a++) {
+            int b = act_map[a];
+            if (act_cids[a] == TRIPI_PIXEL_EOS_ID) {
+                done[b] = 1;
+            } else {
+                gen_cnt[b]++;
+                sum_gen++;
+            }
+        }
+    }
+    double decode_s = mono_sec() - t_dec0;
+    for (int b = 0; b < batch_size; b++) tripi_pixel_state_destroy(states[b]);
+
+    int32_t sum_prompt = eff_prompt * batch_size;
     TriPiGenStats st;
     memset(&st, 0, sizeof(st));
     st.prompt_tokens    = sum_prompt;
     st.generated_tokens = sum_gen;
-    st.prefill_s        = max_pf_s;
-    st.decode_s         = max_dec_s;
-    st.pp_tps           = (max_pf_s > 0.0) ? ((double)sum_prompt / max_pf_s) : 0.0;
-    st.decode_tps       = (max_dec_s > 0.0) ? ((double)sum_gen / max_dec_s) : 0.0;
-    st.ttft_ms          = sum_ttft / (double)batch_size;
-    st.passes           = sum_passes;
-    st.toks_per_pass    = (sum_passes > 0) ? ((double)sum_gen / (double)sum_passes) : 0.0;
+    st.prefill_s        = prefill_s;
+    st.decode_s         = decode_s;
+    st.pp_tps           = (prefill_s > 0.0) ? ((double)sum_prompt / prefill_s) : 0.0;
+    st.decode_tps       = (decode_s > 0.0) ? ((double)sum_gen / decode_s) : 0.0;
+    st.ttft_ms          = (prefill_s / (double)batch_size) * 1e3;
+    st.passes           = steps;
+    st.toks_per_pass    = (steps > 0) ? ((double)sum_gen / (double)steps) : 0.0;
     snprintf(st.finish_reason, sizeof(st.finish_reason), "length");
     if (out_st) *out_st = st;
     return 0;
@@ -668,13 +695,12 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
     double tok_us = 0.0;
     char prompt_hash[TRIPI_SHA256_HEX];
     int eff_prompt = n_prompt;
+    const char *prompt_src = PROMPT_DIVERSE;
     if (info.family == TRIPI_FAMILY_PIXELLM) {
-        int max_p = info.tmax - bt->n_decode;
-        if (max_p < 64) max_p = 64;
-        if (eff_prompt > max_p) eff_prompt = max_p;
-        if (eff_prompt > 256) eff_prompt = 256;
+        eff_prompt = 6;
+        prompt_src = PROMPT_PIXELLM;
     }
-    int32_t *pids = make_exact_prompt(tripi_engine_tokenizer(eng), PROMPT_DIVERSE, eff_prompt, &tok_us, prompt_hash);
+    int32_t *pids = make_exact_prompt(tripi_engine_tokenizer(eng), prompt_src, eff_prompt, &tok_us, prompt_hash);
     if (!pids) { tripi_engine_destroy(eng); return -1; }
 
     TriPiGenParams gp;

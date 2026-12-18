@@ -235,11 +235,10 @@ typedef struct {
 
 static int pixel_on_byte_bridge(uint8_t byte_val, void *user) {
     PixelEmitBridge *br = (PixelEmitBridge *)user;
-    if (br->n_out >= br->max_out) return 1;
+    if (!br || br->stopped || br->n_out >= br->max_out) return 1;
     int32_t tok_id = (int32_t)byte_val;
     br->out[br->n_out++] = tok_id;
-    int r = emit_token(br->ec, tok_id);
-    if (r != 0) {
+    if (emit_token(br->ec, br->tok, tok_id)) {
         br->stopped = true;
         return 1;
     }
@@ -328,12 +327,6 @@ static int generate_pixellm_request(
     int rc = (gen_n < 0) ? -1 : 0;
     if (ec.stop_err && rc == 0) rc = -1;
 
-    /* Flush stop-matcher tail and stream decoder (drops incomplete trailing UTF-8 bytes) */
-    if (rc == 0 && !ec.cancelled && !ec.stopped_by_str && ec.stop_matcher) {
-        char srem[256];
-        size_t srl = tripi_stop_match_finish(ec.stop_matcher, srem, sizeof(srem));
-        if (srl > 0 && cb) cb(-1, srem, srl, cb_user);
-    }
     if (ec.owns_stop_matcher) tripi_stop_match_free(ec.stop_matcher);
 
     char tail_buf[64];

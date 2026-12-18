@@ -1936,7 +1936,11 @@ static void sched_step_pixellm_batch(TriPiScheduler *s) {
     for (int i = 0; i < s->n_active; i++) {
         TriPiSchedReq *r = s->active[i];
         if (!r) continue;
-        if (req_check_cancelled_or_stalled(s, r)) {
+        pthread_mutex_lock(&r->mu);
+        bool dead = r->client_closed || r->cancelled;
+        bool paused = r->paused;
+        pthread_mutex_unlock(&r->mu);
+        if (dead) {
             s->active[i] = NULL;
             req_finish(s, r, 0, r->stats.finish_reason[0] ? r->stats.finish_reason : "cancelled");
             continue;
@@ -1971,7 +1975,7 @@ static void sched_step_pixellm_batch(TriPiScheduler *s) {
             r->t_pf_end   = sched_mono_sec();
             r->t_last_tok = r->t_pf_end;
         }
-        if (req_is_paused(r)) continue;
+        if (paused) continue;
 
         TriPiPixelGenParams pp;
         tripi_pixel_gen_params_default(&pp);
@@ -2025,14 +2029,15 @@ static void sched_step_pixellm_batch(TriPiScheduler *s) {
             req_finish(s, r, -1, "error");
             continue;
         }
-        int er = req_emit_token(s, r, (int32_t)cid);
+        bool stop = false;
+        bool ok = req_record_token(s, r, (int32_t)cid, &stop);
         r->pos++;
-        if (er != 0 || r->n_gen >= r->gp.max_new || r->pos >= s->info.tmax) {
+        if (!ok || stop) {
             for (int j = 0; j < s->n_active; j++) {
                 if (s->active[j] == r) { s->active[j] = NULL; break; }
             }
-            const char *reason = (er == 2) ? "stop" : (er == 1 ? "cancelled" : "length");
-            req_finish(s, r, 0, reason);
+            req_finish(s, r, ok ? 0 : -1,
+                       r->stats.finish_reason[0] ? r->stats.finish_reason : (ok ? "length" : "error"));
         }
     }
 
