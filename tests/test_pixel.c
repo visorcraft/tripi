@@ -267,9 +267,26 @@ int test_pixel_core_board(void) {
             double got_nll = compute_heldout_nll(m, st, h_raw, h_len);
             EXPECT(fabs(got_nll - ref_nll) < 0.01,
                    "heldout NLL got=%.6f ref=%.6f", got_nll, ref_nll);
-            printf("  [INFO] BF16 strict parity: %d/%d cases exact byte-for-byte, "
+            printf("  [INFO] BF16 strict parity: %d/%d exact cases, "
                    "worst_logit_diff=%.5f, heldout_nll=%.6f (ref=%.6f)\n",
-                   n_cases, n_cases, worst_logit_diff, got_nll, ref_nll);
+                   n_exact_cases, n_cases, worst_logit_diff, got_nll, ref_nll);
+
+            /* Also validate Q8_0 held-out byte loss & logit cosine similarity vs BF16 */
+            TriPiPixelConfig qcfg;
+            tripi_pixel_config_default(&qcfg);
+            qcfg.quant_mode = TRIPI_PIXEL_QUANT_Q8_0;
+            qcfg.strict_parity = 0;
+            TriPiPixelModel *mq = tripi_pixel_open(dir_path, &qcfg, err, sizeof(err));
+            EXPECT(mq != NULL, "tripi_pixel_open(Q8_0) failed: %s", err);
+            TriPiPixelState *stq = tripi_pixel_state_create(mq);
+            EXPECT(stq != NULL, "q8 state_create");
+            double q8_nll = compute_heldout_nll(mq, stq, h_raw, h_len);
+            double nll_delta = fabs(q8_nll - got_nll);
+            printf("  [INFO] Q8_0 quality: heldout_nll=%.6f (BF16=%.6f, delta=%.6f)\n",
+                   q8_nll, got_nll, nll_delta);
+            EXPECT(nll_delta < 0.05, "Q8_0 heldout NLL drift too high: %.6f", nll_delta);
+            tripi_pixel_state_destroy(stq);
+            tripi_pixel_destroy(mq);
         }
         tripi_json_free(j);
     } else {

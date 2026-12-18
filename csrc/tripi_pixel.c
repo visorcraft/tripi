@@ -61,14 +61,6 @@
 #define PX_ATTN_SCALE   0.125f /* 1.0f / sqrtf(64.0f) */
 #define PX_MAX_THREADS  8
 
-/* Optional A/B compile flags for P0-3 benchmarking */
-#ifndef TRIPI_PIXEL_USE_LUTS
-#define TRIPI_PIXEL_USE_LUTS 0
-#endif
-#ifndef TRIPI_PIXEL_USE_CH_FUSION
-#define TRIPI_PIXEL_USE_CH_FUSION 0
-#endif
-
 /* ---- Helpers ---- */
 
 static void px_set_err(char *buf, size_t cap, const char *fmt, ...) {
@@ -132,6 +124,8 @@ static inline uint64_t px_splitmix64(uint64_t *state) {
 static inline float px_rand_f32(uint64_t *state) {
     return (float)((px_splitmix64(state) >> 40) * (1.0 / 16777216.0));
 }
+
+#include "tripi_pixel_q8.inc"
 
 /* ---- Exact 8-state RFC-3629 UTF-8 FSM ---- */
 
@@ -217,6 +211,10 @@ typedef struct PxPool {
     pthread_mutex_t mu;
     pthread_cond_t  cv;
     pthread_mutex_t use_mu;
+#if defined(__linux__)
+    cpu_set_t       saved_lead_set;
+    int             has_saved_lead;
+#endif
 } PxPool;
 
 static void *px_worker_main(void *arg) {
@@ -339,6 +337,18 @@ static void px_pool_destroy(PxPool *p) {
 static void px_pool_enter(PxPool *p) {
     if (!p || p->n_threads <= 1) return;
     pthread_mutex_lock(&p->use_mu);
+#if defined(__linux__)
+    p->has_saved_lead = 0;
+    if (p->workers[0].cpu_id >= 0) {
+        if (pthread_getaffinity_np(pthread_self(), sizeof(p->saved_lead_set), &p->saved_lead_set) == 0) {
+            p->has_saved_lead = 1;
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            CPU_SET(p->workers[0].cpu_id, &set);
+            (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+        }
+    }
+#endif
     pthread_mutex_lock(&p->mu);
     __atomic_store_n(&p->awake, 1, __ATOMIC_RELEASE);
     pthread_cond_broadcast(&p->cv);
@@ -348,6 +358,12 @@ static void px_pool_enter(PxPool *p) {
 static void px_pool_leave(PxPool *p) {
     if (!p || p->n_threads <= 1) return;
     __atomic_store_n(&p->awake, 0, __ATOMIC_RELEASE);
+#if defined(__linux__)
+    if (p->has_saved_lead) {
+        (void)pthread_setaffinity_np(pthread_self(), sizeof(p->saved_lead_set), &p->saved_lead_set);
+        p->has_saved_lead = 0;
+    }
+#endif
     pthread_mutex_unlock(&p->use_mu);
 }
 
@@ -412,6 +428,14 @@ typedef struct {
     float          *k_norm_f32;
     float          *n2_f32;
     float          *adaln_b_f32;
+
+    /* Q8_0 packed weights (when quant_mode == TRIPI_PIXEL_QUANT_Q8_0) */
+    PxQ8Mat         qkv_q8;
+    PxQ8Mat         kv_only_q8; /* view into qkv_q8 rows [H .. 3*H) for pos-0 skip */
+    PxQ8Mat         out_q8;
+    PxQ8Mat         w12_q8;
+    PxQ8Mat         w3_q8;
+    PxQ8Mat         adaln_q8;
 } PxBlock;
 
 struct TriPiPixelModel {
@@ -456,21 +480,9 @@ struct TriPiPixelModel {
     /* Precomputed global AdaLN modulations: [global_loops][global_layers][6 * global_dim] */
     float            *global_mod;
 
-#if TRIPI_PIXEL_USE_LUTS
-    /* Optional precomputed byte LUTs: [6][256][448] and [3][256][256] BF16 */
-    uint16_t         *patch_lut;
-    uint16_t         *pixel_lut;
-#endif
-
-#if TRIPI_PIXEL_USE_CH_FUSION
-    /* Optional algebraic channel-head fusion:
-     * ch_fused_w: [771, 256] BF16 (stacked ch_head_w[0..2])
-     * g_from_r[256][257], b_from_r[256][257], b_from_g[256][257] FP32 */
-    uint16_t         *ch_fused_w;
-    float            *g_from_r;
-    float            *b_from_r;
-    float            *b_from_g;
-#endif
+    /* Q8_0 packed non-block weights */
+    PxQ8Mat           global_to_local_q8;
+    PxQ8Mat           ch_head_q8[3];
 
     /* Precomputed RoPE cos/sin */
     float             g_rope_cos[PX_MAX_PATCHES][PX_HD];
@@ -501,13 +513,6 @@ struct TriPiPixelState {
 
     float    *local_mod;
     float     hp[2][PX_MAX_LD];
-
-#if TRIPI_PIXEL_USE_CH_FUSION
-    /* Cached base logits [3][257] for current pixel when channel fusion is enabled */
-    float     ch_base_logits[3][257];
-    int32_t   ch_base_patch;
-    int32_t   ch_base_lidx;
-#endif
 
     TriPiPixelDebugTrace dbg;
 };
@@ -1151,7 +1156,34 @@ static void px_free_block(PxBlock *blk) {
     free(blk->k_norm_f32);
     free(blk->n2_f32);
     free(blk->adaln_b_f32);
+    px_q8_free(&blk->qkv_q8);
+    memset(&blk->kv_only_q8, 0, sizeof(blk->kv_only_q8));
+    px_q8_free(&blk->out_q8);
+    px_q8_free(&blk->w12_q8);
+    px_q8_free(&blk->w3_q8);
+    px_q8_free(&blk->adaln_q8);
     memset(blk, 0, sizeof(*blk));
+}
+
+static int px_pack_block_q8(PxBlock *blk, int H, int inter, int pack_adaln) {
+    if (px_q8_pack_bf16(blk->qkv_w, 3 * H, H, 4, &blk->qkv_q8) != 0) return -1;
+    /* View into rows [H .. 3*H) of qkv_q8 for pos-0 skip (H is multiple of 4) */
+    blk->kv_only_q8.N     = 2 * H;
+    blk->kv_only_q8.N_pad = 2 * H;
+    blk->kv_only_q8.K     = blk->qkv_q8.K;
+    blk->kv_only_q8.K_pad = blk->qkv_q8.K_pad;
+    blk->kv_only_q8.ng    = blk->qkv_q8.ng;
+    blk->kv_only_q8.wq    = blk->qkv_q8.wq + (size_t)H * (size_t)blk->qkv_q8.K_pad;
+    blk->kv_only_q8.ws    = blk->qkv_q8.ws + (size_t)(H / 4) * (size_t)blk->qkv_q8.ng * 4u;
+
+    if (px_q8_pack_bf16(blk->out_w, H, H, 4, &blk->out_q8) != 0) return -1;
+    if (px_q8_pack_bf16(blk->w12_w, 2 * inter, H, 4, &blk->w12_q8) != 0) return -1;
+    /* Global w3 has K=1232 (divisible by 16, NOT 32): px_q8_pack_bf16 zero-pads K_pad=1248! */
+    if (px_q8_pack_bf16(blk->w3_w, H, inter, 4, &blk->w3_q8) != 0) return -1;
+    if (pack_adaln) {
+        if (px_q8_pack_bf16(blk->adaln_w, 6 * H, H, 4, &blk->adaln_q8) != 0) return -1;
+    }
+    return 0;
 }
 
 TriPiPixelModel *tripi_pixel_open(const char *path, const TriPiPixelConfig *cfg_in,
@@ -1227,7 +1259,11 @@ TriPiPixelModel *tripi_pixel_open(const char *path, const TriPiPixelConfig *cfg_
     m->info.local_layers    = local_layers;
     m->info.local_loops     = local_loops;
     m->info.strict_parity   = cfg.strict_parity ? 1 : 0;
-    m->info.quant_mode      = TRIPI_PIXEL_QUANT_BF16; /* Q8_0 added in P0-4 */
+    if (cfg.strict_parity || cfg.quant_mode == TRIPI_PIXEL_QUANT_BF16) {
+        m->info.quant_mode = TRIPI_PIXEL_QUANT_BF16;
+    } else {
+        m->info.quant_mode = TRIPI_PIXEL_QUANT_Q8_0;
+    }
     m->use_pld_default      = cfg.use_pld ? 1 : 0;
     m->g_inter              = (global_dim * 11) / 4;
     m->l_inter              = (local_dim * 11) / 4;
@@ -1312,20 +1348,36 @@ TriPiPixelModel *tripi_pixel_open(const char *path, const TriPiPixelConfig *cfg_
     px_init_rope(m->l_rope_cos, m->l_rope_sin, patch_pixels);
     px_precompute_global_mod(m);
 
-#if TRIPI_PIXEL_USE_LUTS
-    if (px_precompute_luts(m) != 0) {
-        px_set_err(err_buf, err_cap, "OOM allocating byte LUTs");
-        tripi_pixel_destroy(m);
-        return NULL;
+    if (m->info.quant_mode == TRIPI_PIXEL_QUANT_Q8_0) {
+        for (int i = 0; i < global_layers; i++) {
+            if (px_pack_block_q8(&m->g_blocks[i], global_dim, m->g_inter, 0) != 0) {
+                px_set_err(err_buf, err_cap, "OOM packing global Q8_0 block %d", i);
+                tripi_pixel_destroy(m);
+                return NULL;
+            }
+        }
+        for (int i = 0; i < local_layers; i++) {
+            if (px_pack_block_q8(&m->l_blocks[i], local_dim, m->l_inter, 1) != 0) {
+                px_set_err(err_buf, err_cap, "OOM packing local Q8_0 block %d", i);
+                tripi_pixel_destroy(m);
+                return NULL;
+            }
+        }
+        if (px_q8_pack_bf16(m->global_to_local_w, local_dim, global_dim, 4,
+                            &m->global_to_local_q8) != 0) {
+            px_set_err(err_buf, err_cap, "OOM packing global_to_local Q8_0");
+            tripi_pixel_destroy(m);
+            return NULL;
+        }
+        /* Channel heads: 257 -> N_pad=264 (8-row aligned, padded rows zeroed & excluded from sampling) */
+        for (int c = 0; c < 3; c++) {
+            if (px_q8_pack_bf16(m->ch_head_w[c], 257, local_dim, 8, &m->ch_head_q8[c]) != 0) {
+                px_set_err(err_buf, err_cap, "OOM packing channel_head %d Q8_0", c);
+                tripi_pixel_destroy(m);
+                return NULL;
+            }
+        }
     }
-#endif
-#if TRIPI_PIXEL_USE_CH_FUSION
-    if (px_precompute_ch_fusion(m) != 0) {
-        px_set_err(err_buf, err_cap, "OOM allocating channel fusion tables");
-        tripi_pixel_destroy(m);
-        return NULL;
-    }
-#endif
 
     m->pool = px_pool_create(cfg.n_threads);
     if (!m->pool) {
@@ -1343,7 +1395,11 @@ void tripi_pixel_destroy(TriPiPixelModel *m) {
     px_pool_destroy(m->pool);
     for (int i = 0; i < PX_MAX_GLAYERS; i++) px_free_block(&m->g_blocks[i]);
     for (int i = 0; i < PX_MAX_LLAYERS; i++) px_free_block(&m->l_blocks[i]);
-    for (int c = 0; c < 3; c++) free(m->ch_head_b_f32[c]);
+    px_q8_free(&m->global_to_local_q8);
+    for (int c = 0; c < 3; c++) {
+        free(m->ch_head_b_f32[c]);
+        px_q8_free(&m->ch_head_q8[c]);
+    }
     free(m->bos_patch_f32);
     free(m->global_norm_f32);
     free(m->global_to_local_b_f32);
@@ -1351,16 +1407,6 @@ void tripi_pixel_destroy(TriPiPixelModel *m) {
     free(m->local_loop_cond_f32);
     free(m->local_norm_f32);
     free(m->global_mod);
-#if TRIPI_PIXEL_USE_LUTS
-    free(m->patch_lut);
-    free(m->pixel_lut);
-#endif
-#if TRIPI_PIXEL_USE_CH_FUSION
-    free(m->ch_fused_w);
-    free(m->g_from_r);
-    free(m->b_from_r);
-    free(m->b_from_g);
-#endif
     if (m->st) tripi_st_close(m->st);
     free(m);
 }
@@ -1379,10 +1425,6 @@ TriPiPixelState *tripi_pixel_state_create(const TriPiPixelModel *m) {
     st->model = m;
     st->l_patch = -1;
     st->rng_state = 1973ULL;
-#if TRIPI_PIXEL_USE_CH_FUSION
-    st->ch_base_patch = -1;
-    st->ch_base_lidx = -1;
-#endif
 
     size_t g_kv_elems = (size_t)PX_MAX_GVDEPTH * (size_t)PX_MAX_GNH *
                         (size_t)PX_MAX_PATCHES * (size_t)PX_HD;
@@ -1412,10 +1454,6 @@ void tripi_pixel_state_reset(TriPiPixelState *st) {
     st->l_patch = -1;
     st->l_kv_len = 0;
     st->dbg.valid = 0;
-#if TRIPI_PIXEL_USE_CH_FUSION
-    st->ch_base_patch = -1;
-    st->ch_base_lidx = -1;
-#endif
 }
 
 void tripi_pixel_state_destroy(TriPiPixelState *st) {
@@ -1490,6 +1528,55 @@ static void px_job_bf16_swiglu(int tid, int na, void *arg) {
     int r0, r1;
     px_row_partition(j->pool, tid, na, j->inter, 4, &r0, &r1);
     px_bf16_swiglu_w12_rows(j->w12, j->x_bf, j->swiglu, r0, r1, j->inter, j->K, j->strict);
+}
+
+typedef struct {
+    const PxPool  *pool;
+    const PxQ8Mat *wm;
+    const float   *bias;
+    const int8_t  *xq;
+    const float   *xs;
+    float         *y;
+} PxQ8MatvecJob;
+
+static void px_job_q8_matvec(int tid, int na, void *arg) {
+    PxQ8MatvecJob *j = (PxQ8MatvecJob *)arg;
+    int r0, r1;
+    px_row_partition(j->pool, tid, na, j->wm->N_pad, 4, &r0, &r1);
+    px_q8_matvec_rows(j->wm, j->bias, j->xq, j->xs, j->y, r0, r1);
+}
+
+typedef struct {
+    const PxPool  *pool;
+    const PxQ8Mat *wm;
+    const int8_t  *xq;
+    const float   *xs;
+    float         *swiglu;
+    int            inter;
+} PxQ8SwigluJob;
+
+static void px_job_q8_swiglu(int tid, int na, void *arg) {
+    PxQ8SwigluJob *j = (PxQ8SwigluJob *)arg;
+    int r0, r1;
+    px_row_partition(j->pool, tid, na, j->inter, 4, &r0, &r1);
+    px_q8_swiglu_w12_rows(j->wm, j->xq, j->xs, j->swiglu, r0, r1, j->inter);
+}
+
+typedef struct {
+    const PxPool  *pool;
+    const PxQ8Mat *wm;
+    const float   *bias;
+    const int8_t  *x_pairs;
+    const float   *xs_mat;
+    float         *y_mat;
+    int            M;
+} PxQ8SmmlaJob;
+
+static void px_job_q8_smmla(int tid, int na, void *arg) {
+    PxQ8SmmlaJob *j = (PxQ8SmmlaJob *)arg;
+    int r0, r1;
+    px_row_partition(j->pool, tid, na, j->wm->N_pad, 4, &r0, &r1);
+    px_q8_gemm_smmla_rows(j->wm, j->bias, j->x_pairs, j->xs_mat, j->y_mat, j->M, r0, r1);
 }
 
 typedef struct {
@@ -1667,6 +1754,217 @@ static void px_run_block_step(const TriPiPixelModel *m, const PxBlock *blk, cons
     }
 }
 
+/* Single-step Q8_0 SDOT block execution */
+static void px_run_block_step_q8(const TriPiPixelModel *m, const PxBlock *blk, const float *mod6,
+                                 float *x, int H, int NH, int inter,
+                                 const float *cos_p, const float *sin_p,
+                                 uint16_t *kv_k_base, uint16_t *kv_v_base,
+                                 int vdepth, int pos, int is_local) {
+    const float *s1  = mod6 + 0 * H;
+    const float *sc1 = mod6 + 1 * H;
+    const float *g1  = mod6 + 2 * H;
+    const float *s2  = mod6 + 3 * H;
+    const float *sc2 = mod6 + 4 * H;
+    const float *g2  = mod6 + 5 * H;
+
+    int8_t xq[PX_MAX_GINTER + 32] __attribute__((aligned(64)));
+    float  xs[(PX_MAX_GINTER + 32) / 32] __attribute__((aligned(64)));
+    float  qkv[3 * PX_MAX_GD] __attribute__((aligned(64)));
+    float  attn_out[PX_MAX_GD] __attribute__((aligned(64)));
+    float  proj_out[PX_MAX_GD] __attribute__((aligned(64)));
+    float  swiglu[PX_MAX_GINTER] __attribute__((aligned(64)));
+
+    int n_act = is_local ? (m->pool->n_threads > 4 ? 4 : m->pool->n_threads) : m->pool->n_threads;
+
+    /* 1. Fused RMSNorm + AdaLN + Q8_0 quant */
+    px_rmsnorm_mod_q8_0(x, blk->n1_f32, s1, sc1, H, xq, xs);
+
+    /* 2. QKV projection (skip Q rows at pos == 0!) */
+    if (pos == 0) {
+        PxQ8MatvecJob qkv_j = { m->pool, &blk->kv_only_q8, NULL, xq, xs, qkv + H };
+        px_pool_dispatch(m->pool, px_job_q8_matvec, &qkv_j, n_act);
+    } else {
+        PxQ8MatvecJob qkv_j = { m->pool, &blk->qkv_q8, NULL, xq, xs, qkv };
+        px_pool_dispatch(m->pool, px_job_q8_matvec, &qkv_j, n_act);
+    }
+
+    /* 3. Per-head QK-norm + RoPE + KV write + causal attention */
+    PxAttnHeadsJob ah_j = {
+        blk, qkv, qkv + H, qkv + 2 * H, attn_out,
+        cos_p, sin_p, kv_k_base, kv_v_base,
+        NH, vdepth, pos, 0, is_local
+    };
+    int attn_thr = (pos == 0) ? 1 : (n_act < NH ? n_act : NH);
+    px_pool_dispatch(m->pool, px_job_attn_heads, &ah_j, attn_thr);
+
+    /* 4. Output projection + residual */
+    px_quant_x_q8_0(attn_out, H, blk->out_q8.K_pad, xq, xs);
+    PxQ8MatvecJob out_j = { m->pool, &blk->out_q8, NULL, xq, xs, proj_out };
+    px_pool_dispatch(m->pool, px_job_q8_matvec, &out_j, n_act);
+    for (int i = 0; i < H; i++) x[i] += g1[i] * proj_out[i];
+
+    /* 5. Fused Pre-FFN RMSNorm + AdaLN + Q8_0 quant */
+    px_rmsnorm_mod_q8_0(x, blk->n2_f32, s2, sc2, H, xq, xs);
+
+    /* 6. Fused SwiGLU w12 -> w3 (with K=1232 -> 1248 zero-padding!) + residual */
+    PxQ8SwigluJob sw_j = { m->pool, &blk->w12_q8, xq, xs, swiglu, inter };
+    px_pool_dispatch(m->pool, px_job_q8_swiglu, &sw_j, n_act);
+
+    px_quant_x_q8_0(swiglu, inter, blk->w3_q8.K_pad, xq, xs);
+    PxQ8MatvecJob w3_j = { m->pool, &blk->w3_q8, NULL, xq, xs, proj_out };
+    px_pool_dispatch(m->pool, px_job_q8_matvec, &w3_j, n_act);
+    for (int i = 0; i < H; i++) x[i] += g2[i] * proj_out[i];
+}
+
+/* Batched causal global forward for M patches p_start .. p_start + M - 1 (Q8_0 I8MM SMMLA). */
+static void px_compute_global_patches_q8_batched(const TriPiPixelModel *m, TriPiPixelState *st,
+                                                 int p_start, int M) {
+    int gd = m->info.global_dim;
+    int ld = m->info.local_dim;
+    int NH = m->info.global_heads;
+    int inter = m->g_inter;
+    int n_act = m->pool->n_threads;
+
+    /* Chunk M into tiles of <= 32 patches to bound stack/scratch memory while saturating SMMLA */
+    int done = 0;
+    while (done < M) {
+        int cur_M = M - done;
+        if (cur_M > 32) cur_M = 32;
+        int p0 = p_start + done;
+
+        float gx[32 * PX_MAX_GD] __attribute__((aligned(64)));
+        int8_t xq[32 * (PX_MAX_GINTER + 32)] __attribute__((aligned(64)));
+        float  xs[32 * ((PX_MAX_GINTER + 32) / 32)] __attribute__((aligned(64)));
+        int8_t xp[16 * ((PX_MAX_GINTER + 32) / 32) * 64] __attribute__((aligned(64)));
+        float  qkv[32 * 3 * PX_MAX_GD] __attribute__((aligned(64)));
+        float  attn_out[32 * PX_MAX_GD] __attribute__((aligned(64)));
+        float  proj_out[32 * PX_MAX_GD] __attribute__((aligned(64)));
+        float  w12_out[32 * 2 * PX_MAX_GINTER] __attribute__((aligned(64)));
+
+        /* Build patch inputs for p0 .. p0 + cur_M - 1 */
+        for (int mi = 0; mi < cur_M; mi++) {
+            int p_idx = p0 + mi;
+            float *gxm = gx + (size_t)mi * (size_t)gd;
+            if (p_idx == 0) {
+                memcpy(gxm, m->bos_patch_f32, (size_t)gd * sizeof(float));
+            } else {
+                const uint8_t *prev_bytes = st->raw + (p_idx - 1) * PX_BPP;
+                uint16_t emb_cat[PX_BPP * PX_BYTE_EMB] __attribute__((aligned(64)));
+                for (int b = 0; b < PX_BPP; b++) {
+                    memcpy(emb_cat + b * PX_BYTE_EMB,
+                           m->byte_embed_w + (size_t)prev_bytes[b] * PX_BYTE_EMB,
+                           PX_BYTE_EMB * sizeof(uint16_t));
+                }
+                px_bf16_matvec_rows(m->patch_proj_w, NULL, emb_cat, gxm, 0, gd,
+                                    PX_BPP * PX_BYTE_EMB, 0);
+            }
+        }
+
+        int gl = m->info.global_loops;
+        int gb = m->info.global_layers;
+        for (int loop = 0; loop < gl; loop++) {
+            for (int blk_i = 0; blk_i < gb; blk_i++) {
+                const PxBlock *blk = &m->g_blocks[blk_i];
+                int vdepth = loop * gb + blk_i;
+                const float *mod6 = m->global_mod + (size_t)vdepth * (size_t)(6 * gd);
+                const float *s1 = mod6 + 0 * gd, *sc1 = mod6 + 1 * gd, *g1 = mod6 + 2 * gd;
+                const float *s2 = mod6 + 3 * gd, *sc2 = mod6 + 4 * gd, *g2 = mod6 + 5 * gd;
+
+                /* 1. Norm + AdaLN + Q8 quant for all cur_M rows */
+                int ng_h = blk->qkv_q8.ng;
+                for (int mi = 0; mi < cur_M; mi++) {
+                    px_rmsnorm_mod_q8_0(gx + (size_t)mi * (size_t)gd, blk->n1_f32, s1, sc1, gd,
+                                        xq + (size_t)mi * (size_t)blk->qkv_q8.K_pad,
+                                        xs + (size_t)mi * (size_t)ng_h);
+                }
+                px_q8_pack_x_pairs(xq, cur_M, blk->qkv_q8.K_pad, xp);
+                PxQ8SmmlaJob qkv_j = { m->pool, &blk->qkv_q8, NULL, xp, xs, qkv, cur_M };
+                px_pool_dispatch(m->pool, px_job_q8_smmla, &qkv_j, n_act);
+
+                /* 2. Causal per-patch attention (parallel over NH=7 heads per patch) */
+                for (int mi = 0; mi < cur_M; mi++) {
+                    int pos = p0 + mi;
+                    float *qm = qkv + (size_t)mi * (size_t)(3 * gd);
+                    PxAttnHeadsJob ah_j = {
+                        blk, qm, qm + gd, qm + 2 * gd, attn_out + (size_t)mi * (size_t)gd,
+                        m->g_rope_cos[pos], m->g_rope_sin[pos], st->global_k, st->global_v,
+                        NH, vdepth, pos, 0, 0
+                    };
+                    px_pool_dispatch(m->pool, px_job_attn_heads, &ah_j, n_act < NH ? n_act : NH);
+                }
+
+                /* 3. Out projection + residual */
+                for (int mi = 0; mi < cur_M; mi++) {
+                    px_quant_x_q8_0(attn_out + (size_t)mi * (size_t)gd, gd, blk->out_q8.K_pad,
+                                    xq + (size_t)mi * (size_t)blk->out_q8.K_pad,
+                                    xs + (size_t)mi * (size_t)blk->out_q8.ng);
+                }
+                px_q8_pack_x_pairs(xq, cur_M, blk->out_q8.K_pad, xp);
+                PxQ8SmmlaJob out_j = { m->pool, &blk->out_q8, NULL, xp, xs, proj_out, cur_M };
+                px_pool_dispatch(m->pool, px_job_q8_smmla, &out_j, n_act);
+                for (int mi = 0; mi < cur_M; mi++) {
+                    float *gxm = gx + (size_t)mi * (size_t)gd;
+                    const float *pm = proj_out + (size_t)mi * (size_t)gd;
+                    for (int i = 0; i < gd; i++) gxm[i] += g1[i] * pm[i];
+                }
+
+                /* 4. Pre-FFN norm + AdaLN + Q8 quant + w12 SMMLA */
+                for (int mi = 0; mi < cur_M; mi++) {
+                    px_rmsnorm_mod_q8_0(gx + (size_t)mi * (size_t)gd, blk->n2_f32, s2, sc2, gd,
+                                        xq + (size_t)mi * (size_t)blk->w12_q8.K_pad,
+                                        xs + (size_t)mi * (size_t)blk->w12_q8.ng);
+                }
+                px_q8_pack_x_pairs(xq, cur_M, blk->w12_q8.K_pad, xp);
+                PxQ8SmmlaJob w12_j = { m->pool, &blk->w12_q8, NULL, xp, xs, w12_out, cur_M };
+                px_pool_dispatch(m->pool, px_job_q8_smmla, &w12_j, n_act);
+
+                /* 5. SwiGLU + Q8 quant (padding K=1232 -> 1248) + w3 SMMLA + residual */
+                int ng_w3 = blk->w3_q8.ng;
+                for (int mi = 0; mi < cur_M; mi++) {
+                    float *wm = w12_out + (size_t)mi * (size_t)(2 * inter);
+                    float sw[PX_MAX_GINTER];
+                    for (int i = 0; i < inter; i++) sw[i] = px_silu(wm[i]) * wm[inter + i];
+                    px_quant_x_q8_0(sw, inter, blk->w3_q8.K_pad,
+                                    xq + (size_t)mi * (size_t)blk->w3_q8.K_pad,
+                                    xs + (size_t)mi * (size_t)ng_w3);
+                }
+                px_q8_pack_x_pairs(xq, cur_M, blk->w3_q8.K_pad, xp);
+                PxQ8SmmlaJob w3_j = { m->pool, &blk->w3_q8, NULL, xp, xs, proj_out, cur_M };
+                px_pool_dispatch(m->pool, px_job_q8_smmla, &w3_j, n_act);
+                for (int mi = 0; mi < cur_M; mi++) {
+                    float *gxm = gx + (size_t)mi * (size_t)gd;
+                    const float *pm = proj_out + (size_t)mi * (size_t)gd;
+                    for (int i = 0; i < gd; i++) gxm[i] += g2[i] * pm[i];
+                }
+            }
+        }
+
+        /* Final global_norm + global_to_local for all cur_M patches */
+        float gh_last[PX_MAX_GD];
+        for (int mi = 0; mi < cur_M; mi++) {
+            float gh[PX_MAX_GD];
+            px_rmsnorm(gx + (size_t)mi * (size_t)gd, m->global_norm_f32, gh, gd, 0);
+            px_quant_x_q8_0(gh, gd, m->global_to_local_q8.K_pad,
+                            xq + (size_t)mi * (size_t)m->global_to_local_q8.K_pad,
+                            xs + (size_t)mi * (size_t)m->global_to_local_q8.ng);
+            if (mi == cur_M - 1) memcpy(gh_last, gh, (size_t)gd * sizeof(float));
+        }
+        px_q8_pack_x_pairs(xq, cur_M, m->global_to_local_q8.K_pad, xp);
+        PxQ8SmmlaJob g2l_j = {
+            m->pool, &m->global_to_local_q8, m->global_to_local_b_f32,
+            xp, xs, st->pctx_cache + (size_t)p0 * (size_t)ld, cur_M
+        };
+        px_pool_dispatch(m->pool, px_job_q8_smmla, &g2l_j, n_act < 4 ? n_act : 4);
+
+        memcpy(st->dbg.last_global_h, gh_last, (size_t)gd * sizeof(float));
+        memcpy(st->dbg.last_pctx, st->pctx_cache + (size_t)(p0 + cur_M - 1) * (size_t)ld,
+               (size_t)ld * sizeof(float));
+        st->dbg.valid = 1;
+        st->g_kv_len = p0 + cur_M;
+        done += cur_M;
+    }
+}
+
 static void px_compute_global_patch(const TriPiPixelModel *m, TriPiPixelState *st, int p_idx) {
     int gd = m->info.global_dim;
     int ld = m->info.local_dim;
@@ -1677,43 +1975,46 @@ static void px_compute_global_patch(const TriPiPixelModel *m, TriPiPixelState *s
         memcpy(gx, m->bos_patch_f32, (size_t)gd * sizeof(float));
     } else {
         const uint8_t *prev_bytes = st->raw + (p_idx - 1) * PX_BPP;
-#if TRIPI_PIXEL_USE_LUTS
-        if (!strict) {
-            memset(gx, 0, (size_t)gd * sizeof(float));
-            for (int b = 0; b < PX_BPP; b++) {
-                const uint16_t *row = m->patch_lut + ((size_t)b * 256u + (size_t)prev_bytes[b]) * (size_t)gd;
-                for (int d = 0; d < gd; d++) gx[d] += px_bf16_to_f32(row[d]);
-            }
-        } else
-#endif
-        {
-            uint16_t emb_cat[PX_BPP * PX_BYTE_EMB] __attribute__((aligned(64)));
-            for (int b = 0; b < PX_BPP; b++) {
-                memcpy(emb_cat + b * PX_BYTE_EMB,
-                       m->byte_embed_w + (size_t)prev_bytes[b] * PX_BYTE_EMB,
-                       PX_BYTE_EMB * sizeof(uint16_t));
-            }
-            px_bf16_matvec_rows(m->patch_proj_w, NULL, emb_cat, gx, 0, gd,
-                                PX_BPP * PX_BYTE_EMB, strict);
+        uint16_t emb_cat[PX_BPP * PX_BYTE_EMB] __attribute__((aligned(64)));
+        for (int b = 0; b < PX_BPP; b++) {
+            memcpy(emb_cat + b * PX_BYTE_EMB,
+                   m->byte_embed_w + (size_t)prev_bytes[b] * PX_BYTE_EMB,
+                   PX_BYTE_EMB * sizeof(uint16_t));
         }
+        px_bf16_matvec_rows(m->patch_proj_w, NULL, emb_cat, gx, 0, gd,
+                            PX_BPP * PX_BYTE_EMB, strict);
     }
 
     int gl = m->info.global_loops;
     int gb = m->info.global_layers;
+    int use_q8 = (m->info.quant_mode == TRIPI_PIXEL_QUANT_Q8_0);
     for (int loop = 0; loop < gl; loop++) {
         for (int blk = 0; blk < gb; blk++) {
             int vdepth = loop * gb + blk;
             const float *mod6 = m->global_mod + (size_t)vdepth * (size_t)(6 * gd);
-            px_run_block_step(m, &m->g_blocks[blk], mod6, gx, gd, m->info.global_heads,
-                              m->g_inter, m->g_rope_cos[p_idx], m->g_rope_sin[p_idx],
-                              st->global_k, st->global_v, vdepth, p_idx, strict, 0);
+            if (use_q8) {
+                px_run_block_step_q8(m, &m->g_blocks[blk], mod6, gx, gd, m->info.global_heads,
+                                     m->g_inter, m->g_rope_cos[p_idx], m->g_rope_sin[p_idx],
+                                     st->global_k, st->global_v, vdepth, p_idx, 0);
+            } else {
+                px_run_block_step(m, &m->g_blocks[blk], mod6, gx, gd, m->info.global_heads,
+                                  m->g_inter, m->g_rope_cos[p_idx], m->g_rope_sin[p_idx],
+                                  st->global_k, st->global_v, vdepth, p_idx, strict, 0);
+            }
         }
     }
 
     float gh[PX_MAX_GD] __attribute__((aligned(64)));
     px_rmsnorm(gx, m->global_norm_f32, gh, gd, strict);
     float *pctx = st->pctx_cache + (size_t)p_idx * (size_t)ld;
-    px_bf16_matvec(m->global_to_local_w, m->global_to_local_b_f32, gh, pctx, ld, gd, strict);
+    if (use_q8) {
+        int8_t xq[PX_MAX_GD] __attribute__((aligned(64)));
+        float  xs[PX_MAX_GD / 32] __attribute__((aligned(64)));
+        px_quant_x_q8_0(gh, gd, m->global_to_local_q8.K_pad, xq, xs);
+        px_q8_matvec_rows(&m->global_to_local_q8, m->global_to_local_b_f32, xq, xs, pctx, 0, ld);
+    } else {
+        px_bf16_matvec(m->global_to_local_w, m->global_to_local_b_f32, gh, pctx, ld, gd, strict);
+    }
 
     memcpy(st->dbg.last_global_h, gh, (size_t)gd * sizeof(float));
     memcpy(st->dbg.last_pctx, pctx, (size_t)ld * sizeof(float));
@@ -1740,12 +2041,34 @@ static void px_prepare_local_patch(const TriPiPixelModel *m, TriPiPixelState *st
     }
 
     float tmp_mod[PX_MAX_LLOOPS][6 * PX_MAX_LD] __attribute__((aligned(64)));
-    for (int blk = 0; blk < lb; blk++) {
-        px_bf16_gemm_smallm(m->l_blocks[blk].adaln_w, m->l_blocks[blk].adaln_b_f32,
-                            &lc_silu[0][0], &tmp_mod[0][0], ll, 6 * ld, ld, strict);
+    if (m->info.quant_mode == TRIPI_PIXEL_QUANT_Q8_0) {
+        int8_t xq[PX_MAX_LLOOPS * PX_MAX_LD] __attribute__((aligned(64)));
+        float  xs[PX_MAX_LLOOPS * (PX_MAX_LD / 32)] __attribute__((aligned(64)));
+        int8_t xp[2 * (PX_MAX_LD / 32) * 64] __attribute__((aligned(64)));
+        int ng = PX_MAX_LD / 32;
         for (int loop = 0; loop < ll; loop++) {
-            float *dst = st->local_mod + ((size_t)loop * (size_t)lb + (size_t)blk) * (size_t)(6 * ld);
-            memcpy(dst, tmp_mod[loop], (size_t)(6 * ld) * sizeof(float));
+            px_quant_x_q8_0(lc_silu[loop], ld, ld, xq + (size_t)loop * (size_t)ld,
+                            xs + (size_t)loop * (size_t)ng);
+        }
+        px_q8_pack_x_pairs(xq, ll, ld, xp);
+        int ad_thr = (m->pool->n_threads > 4) ? 4 : m->pool->n_threads;
+        for (int blk = 0; blk < lb; blk++) {
+            PxQ8SmmlaJob j = { m->pool, &m->l_blocks[blk].adaln_q8,
+                               m->l_blocks[blk].adaln_b_f32, xp, xs, &tmp_mod[0][0], ll };
+            px_pool_dispatch(m->pool, px_job_q8_smmla, &j, ad_thr);
+            for (int loop = 0; loop < ll; loop++) {
+                float *dst = st->local_mod + ((size_t)loop * (size_t)lb + (size_t)blk) * (size_t)(6 * ld);
+                memcpy(dst, tmp_mod[loop], (size_t)(6 * ld) * sizeof(float));
+            }
+        }
+    } else {
+        for (int blk = 0; blk < lb; blk++) {
+            px_bf16_gemm_smallm(m->l_blocks[blk].adaln_w, m->l_blocks[blk].adaln_b_f32,
+                                &lc_silu[0][0], &tmp_mod[0][0], ll, 6 * ld, ld, strict);
+            for (int loop = 0; loop < ll; loop++) {
+                float *dst = st->local_mod + ((size_t)loop * (size_t)lb + (size_t)blk) * (size_t)(6 * ld);
+                memcpy(dst, tmp_mod[loop], (size_t)(6 * ld) * sizeof(float));
+            }
         }
     }
     st->l_patch = p_idx;
@@ -1764,24 +2087,13 @@ static void px_compute_local_pixel(const TriPiPixelModel *m, TriPiPixelState *st
     } else {
         const uint8_t *src_pix = (l_idx == 0) ? (st->raw + p_idx * PX_BPP - 3)
                                               : (st->raw + p_idx * PX_BPP);
-#if TRIPI_PIXEL_USE_LUTS
-        if (!strict) {
-            memset(lx, 0, (size_t)ld * sizeof(float));
-            for (int b = 0; b < 3; b++) {
-                const uint16_t *row = m->pixel_lut + ((size_t)b * 256u + (size_t)src_pix[b]) * (size_t)ld;
-                for (int d = 0; d < ld; d++) lx[d] += px_bf16_to_f32(row[d]);
-            }
-        } else
-#endif
-        {
-            uint16_t emb3[3 * PX_BYTE_EMB] __attribute__((aligned(64)));
-            for (int b = 0; b < 3; b++) {
-                memcpy(emb3 + b * PX_BYTE_EMB,
-                       m->byte_embed_w + (size_t)src_pix[b] * PX_BYTE_EMB,
-                       PX_BYTE_EMB * sizeof(uint16_t));
-            }
-            px_bf16_matvec_rows(m->pixel_in_w, NULL, emb3, lx, 0, ld, 3 * PX_BYTE_EMB, strict);
+        uint16_t emb3[3 * PX_BYTE_EMB] __attribute__((aligned(64)));
+        for (int b = 0; b < 3; b++) {
+            memcpy(emb3 + b * PX_BYTE_EMB,
+                   m->byte_embed_w + (size_t)src_pix[b] * PX_BYTE_EMB,
+                   PX_BYTE_EMB * sizeof(uint16_t));
         }
+        px_bf16_matvec_rows(m->pixel_in_w, NULL, emb3, lx, 0, ld, 3 * PX_BYTE_EMB, strict);
     }
 
     if (strict) {
@@ -1792,13 +2104,20 @@ static void px_compute_local_pixel(const TriPiPixelModel *m, TriPiPixelState *st
 
     int ll = m->info.local_loops;
     int lb = m->info.local_layers;
+    int use_q8 = (m->info.quant_mode == TRIPI_PIXEL_QUANT_Q8_0);
     for (int loop = 0; loop < ll; loop++) {
         for (int blk = 0; blk < lb; blk++) {
             int vdepth = loop * lb + blk;
             const float *mod6 = st->local_mod + (size_t)vdepth * (size_t)(6 * ld);
-            px_run_block_step(m, &m->l_blocks[blk], mod6, lx, ld, m->info.local_heads,
-                              m->l_inter, m->l_rope_cos[l_idx], m->l_rope_sin[l_idx],
-                              st->local_k, st->local_v, vdepth, l_idx, strict, 1);
+            if (use_q8) {
+                px_run_block_step_q8(m, &m->l_blocks[blk], mod6, lx, ld, m->info.local_heads,
+                                     m->l_inter, m->l_rope_cos[l_idx], m->l_rope_sin[l_idx],
+                                     st->local_k, st->local_v, vdepth, l_idx, 1);
+            } else {
+                px_run_block_step(m, &m->l_blocks[blk], mod6, lx, ld, m->info.local_heads,
+                                  m->l_inter, m->l_rope_cos[l_idx], m->l_rope_sin[l_idx],
+                                  st->local_k, st->local_v, vdepth, l_idx, strict, 1);
+            }
         }
     }
 
@@ -1815,9 +2134,15 @@ static int px_ensure_ready(TriPiPixelModel *m, TriPiPixelState *st,
     int p_idx = pi / m->info.patch_pixels;
     int l_idx = pi % m->info.patch_pixels;
 
-    while (st->g_kv_len <= p_idx) {
-        px_compute_global_patch(m, st, st->g_kv_len);
-        if (out_g_passes) (*out_g_passes)++;
+    int missing_g = (p_idx + 1) - st->g_kv_len;
+    if (missing_g >= 2 && m->info.quant_mode == TRIPI_PIXEL_QUANT_Q8_0) {
+        px_compute_global_patches_q8_batched(m, st, st->g_kv_len, missing_g);
+        if (out_g_passes) (*out_g_passes) += missing_g;
+    } else {
+        while (st->g_kv_len <= p_idx) {
+            px_compute_global_patch(m, st, st->g_kv_len);
+            if (out_g_passes) (*out_g_passes)++;
+        }
     }
     if (st->l_patch != p_idx) {
         px_prepare_local_patch(m, st, p_idx);
@@ -1835,54 +2160,19 @@ static int px_compute_logits_ready(const TriPiPixelModel *m, TriPiPixelState *st
     int strict = m->info.strict_parity;
     int pi = st->raw_len / 3;
     int ci = st->raw_len % 3;
-    int p_idx = pi / m->info.patch_pixels;
     int l_idx = pi % m->info.patch_pixels;
     const float *hp = st->hp[l_idx];
+    const float *vec = hp;
+    float h_in[PX_MAX_LD] __attribute__((aligned(64)));
 
-#if TRIPI_PIXEL_USE_CH_FUSION
-    if (!strict) {
-        if (st->ch_base_patch != p_idx || st->ch_base_lidx != l_idx) {
-            uint16_t hp_bf[PX_MAX_LD] __attribute__((aligned(64)));
-            px_f32_to_bf16_vec(hp, hp_bf, ld);
-            float base_all[3 * 257];
-            PxMatvecJob ch_j = { m->pool, m->ch_fused_w, NULL, hp_bf, base_all, 3 * 257, ld, 0 };
-            int ch_thr = (m->pool->n_threads >= 2) ? 2 : 1;
-            px_pool_dispatch(m->pool, px_job_bf16_matvec, &ch_j, ch_thr);
-            for (int c = 0; c < 3; c++) {
-                for (int k = 0; k < 257; k++) {
-                    st->ch_base_logits[c][k] = base_all[c * 257 + k] + m->ch_head_b_f32[c][k];
-                }
-            }
-            st->ch_base_patch = p_idx;
-            st->ch_base_lidx = l_idx;
-        }
-        if (ci == 0) {
-            memcpy(out_logits, st->ch_base_logits[0], 257 * sizeof(float));
-        } else if (ci == 1) {
-            const float *gr = m->g_from_r + (size_t)st->raw[st->raw_len - 1] * 257u;
-            for (int k = 0; k < 257; k++) out_logits[k] = st->ch_base_logits[1][k] + gr[k];
-        } else {
-            const float *br = m->b_from_r + (size_t)st->raw[st->raw_len - 2] * 257u;
-            const float *bg = m->b_from_g + (size_t)st->raw[st->raw_len - 1] * 257u;
-            for (int k = 0; k < 257; k++) out_logits[k] = st->ch_base_logits[2][k] + br[k] + bg[k];
-        }
-        memcpy(st->dbg.last_logits, out_logits, 257 * sizeof(float));
-        st->dbg.valid = 1;
-        return 0;
-    }
-#endif
-    (void)p_idx;
-    float h_in[PX_MAX_LD];
-    if (ci == 0) {
-        px_bf16_matvec(m->ch_head_w[0], m->ch_head_b_f32[0], hp, out_logits, 257, ld, strict);
-    } else if (ci == 1) {
+    if (ci == 1) {
         const uint16_t *cr = m->cond_r_w + (size_t)st->raw[st->raw_len - 1] * (size_t)ld;
         for (int i = 0; i < ld; i++) {
             float v = hp[i] + px_bf16_to_f32(cr[i]);
             h_in[i] = strict ? px_bf16_round(v) : v;
         }
-        px_bf16_matvec(m->ch_head_w[1], m->ch_head_b_f32[1], h_in, out_logits, 257, ld, strict);
-    } else {
+        vec = h_in;
+    } else if (ci == 2) {
         const uint16_t *cr = m->cond_r_w + (size_t)st->raw[st->raw_len - 2] * (size_t)ld;
         const uint16_t *cg = m->cond_g_w + (size_t)st->raw[st->raw_len - 1] * (size_t)ld;
         for (int i = 0; i < ld; i++) {
@@ -1891,7 +2181,17 @@ static int px_compute_logits_ready(const TriPiPixelModel *m, TriPiPixelState *st
             v += px_bf16_to_f32(cg[i]);
             h_in[i] = strict ? px_bf16_round(v) : v;
         }
-        px_bf16_matvec(m->ch_head_w[2], m->ch_head_b_f32[2], h_in, out_logits, 257, ld, strict);
+        vec = h_in;
+    }
+
+    if (m->info.quant_mode == TRIPI_PIXEL_QUANT_Q8_0) {
+        int8_t xq[PX_MAX_LD] __attribute__((aligned(64)));
+        float  xs[PX_MAX_LD / 32] __attribute__((aligned(64)));
+        px_quant_x_q8_0(vec, ld, m->ch_head_q8[ci].K_pad, xq, xs);
+        px_q8_matvec_rows(&m->ch_head_q8[ci], m->ch_head_b_f32[ci], xq, xs,
+                          out_logits, 0, m->ch_head_q8[ci].N_pad);
+    } else {
+        px_bf16_matvec(m->ch_head_w[ci], m->ch_head_b_f32[ci], vec, out_logits, 257, ld, strict);
     }
     memcpy(st->dbg.last_logits, out_logits, 257 * sizeof(float));
     st->dbg.valid = 1;
@@ -2055,10 +2355,6 @@ static void px_rollback_state(TriPiPixelState *st, int target_len, int target_ut
     } else if (new_l == 0 && st->l_kv_len > 1) {
         st->l_kv_len = 1;
     }
-#if TRIPI_PIXEL_USE_CH_FUSION
-    st->ch_base_patch = -1;
-    st->ch_base_lidx = -1;
-#endif
 }
 
 int tripi_pixel_verify(TriPiPixelModel *m, TriPiPixelState *st,
