@@ -101,19 +101,6 @@ void tripi_stop_match_reset(TriPiStopMatcher *m) {
     m->len = 0;
 }
 
-int tripi_stop_match_seed(TriPiStopMatcher *m, const char *tail, size_t tail_len) {
-    if (!m || m->n_active == 0 || !tail || tail_len == 0) return 0;
-    size_t keep = (m->keep_len < tail_len) ? m->keep_len : tail_len;
-    if (keep == 0) {
-        m->len = 0;
-        return 0;
-    }
-    if (ensure_cap(m, keep) != 0) return -1;
-    memcpy(m->buf, tail + (tail_len - keep), keep);
-    m->len = keep;
-    return 0;
-}
-
 int tripi_stop_match_push(TriPiStopMatcher *m, const char *piece, size_t plen) {
     if (!m || m->n_active == 0 || !piece || plen == 0) return 0;
 

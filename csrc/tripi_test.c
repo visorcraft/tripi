@@ -7522,6 +7522,12 @@ static int stop_char_cb(int32_t tok_id, const char *piece, size_t len, void *use
     return 0;
 }
 
+static bool stop_char_yield_after_k(void *user) {
+    int *rem = (int *)user;
+    if (*rem > 0) (*rem)--;
+    return (*rem <= 0);
+}
+
 static void stop_char_drain_cb(int32_t tok_id, const char *data, size_t len, void *user) {
     (void)tok_id;
     StopCharCbAcc *a = (StopCharCbAcc *)user;
@@ -7645,32 +7651,19 @@ static int test_stop_matching_char_2(void) {
         EXPECT(s_stop == row->exp_sched_stop,
                "row %s sched stop=%d expected=%d", row->name, s_stop, row->exp_sched_stop);
 
-        /* Migrated mode (direct until migrate_after, then carry matcher suffix to sched) */
+        /* Migrated mode (same TriPiStopMatcher handed off directly across migration boundary) */
         if (row->migrate_after >= 0) {
-            TriPiStopMatcher mdm, msm;
-            EXPECT(tripi_stop_match_init(&mdm, row->stops, row->n_stops) == 0, "row %s mdm init", row->name);
-            EXPECT(tripi_stop_match_init(&msm, row->stops, row->n_stops) == 0, "row %s msm init", row->name);
+            TriPiStopMatcher mm;
+            EXPECT(tripi_stop_match_init(&mm, row->stops, row->n_stops) == 0, "row %s mm init", row->name);
             int m_stop = -1;
-            bool in_sched = false;
             for (int i = 0; i < row->n_pieces; i++) {
                 const char *p = row->pieces[i];
                 size_t pl = strlen(p);
-                if (!in_sched) {
-                    int mr = tripi_stop_match_push(&mdm, p, pl);
-                    EXPECT(mr >= 0, "row %s mdm push", row->name);
-                    if (mr > 0) { m_stop = i; break; }
-                    if (i == row->migrate_after) {
-                        in_sched = true;
-                        EXPECT(tripi_stop_match_seed(&msm, mdm.buf, mdm.len) == 0, "row %s msm seed", row->name);
-                    }
-                } else {
-                    int mr = tripi_stop_match_push(&msm, p, pl);
-                    EXPECT(mr >= 0, "row %s msm push", row->name);
-                    if (mr > 0) { m_stop = i; break; }
-                }
+                int mr = tripi_stop_match_push(&mm, p, pl);
+                EXPECT(mr >= 0, "row %s mm push", row->name);
+                if (mr > 0) { m_stop = i; break; }
             }
-            tripi_stop_match_free(&mdm);
-            tripi_stop_match_free(&msm);
+            tripi_stop_match_free(&mm);
             EXPECT(m_stop == row->exp_migrated_stop,
                    "row %s migrated stop=%d expected=%d", row->name, m_stop, row->exp_migrated_stop);
         }
@@ -7953,9 +7946,101 @@ static int test_stop_matching_char_2(void) {
         EXPECT(memcmp(d_ids, b_ids, (size_t)d_n * sizeof(int32_t)) == 0, "split-piece ID parity");
         EXPECT(da.jb.len == ba.jb.len && memcmp(da.jb.buf, ba.jb.buf, da.jb.len) == 0,
                "split-piece byte parity");
+        tripi_sched_req_release(rq);
+        tripi_scheduler_destroy(sched);
+        sched = NULL;
+
+        /* 2c3. Live migration handoff mid-way through split_stop:
+         * Yield right after target_k - 1 (while first byte of split_stop is in matcher suffix),
+         * save live slot, resume in batch mode using the handed-off sdec + stop_matcher! */
+        {
+            TriPiStreamDecoder h_sdec;
+            tripi_sdec_init(&h_sdec, tok, true);
+            TriPiStopMatcher h_sm;
+            EXPECT(tripi_stop_match_init(&h_sm, stops_sp, 1) == 0, "handoff matcher init");
+            TriPiGenEmitHandoff hoff = { &h_sdec, &h_sm };
+            StopCharCbAcc ha;
+            memset(&ha, 0, sizeof(ha));
+            tripi_jb_init(&ha.jb, 128u);
+
+            int yrem = target_k; /* yield after emitting token index target_k - 1 (n_out == target_k) */
+            uint64_t hrng = 42ULL;
+            int32_t *p_ids = NULL;
+            int p_n = 0;
+            TriPiGenStats yst;
+            memset(&yst, 0, sizeof(yst));
+            EXPECT(tripi_engine_generate_embeds_handoff(eng, pids, NULL, np, &gps,
+                                                        stop_char_cb, &ha,
+                                                        stop_char_yield_after_k, &yrem,
+                                                        &hrng, &hoff, &p_ids, &p_n, &yst) == 0,
+                   "handoff yield run");
+            EXPECT(strcmp(yst.finish_reason, "yield") == 0 && p_n == target_k,
+                   "handoff expected yield at %d (got %s n=%d)", target_k, yst.finish_reason, p_n);
+            EXPECT(h_sdec.pending_len == 0 && h_sm.len > 0 && h_sm.len <= h_sm.keep_len,
+                   "handoff state invariant (pending=%d sm_len=%zu keep=%zu)",
+                   h_sdec.pending_len, h_sm.len, h_sm.keep_len);
+            EXPECT(tripi_engine_save_live_slot(eng, 0, np + p_n - 1) == 0, "handoff save live slot");
+
+            TriPiEngineInfo einfo;
+            tripi_engine_info(eng, &einfo);
+            float *hrow = (float *)malloc((size_t)einfo.H * sizeof(float));
+            float *lbuf = (float *)malloc((size_t)einfo.vocab * sizeof(float));
+            EXPECT(hrow && lbuf, "handoff batch buffers");
+
+            int32_t m_ids[32];
+            memcpy(m_ids, p_ids, (size_t)p_n * sizeof(int32_t));
+            int m_n = p_n;
+            int pos = np + p_n - 1;
+            int32_t cur = p_ids[p_n - 1];
+            bool m_stopped = false;
+            while (m_n < gps.max_new && !m_stopped) {
+                int32_t sid = 0, p0 = pos, ln = 1;
+                EXPECT(tripi_v2_moe_batch_forward(1, &sid, &p0, &ln, &cur, 0, NULL, hrow) == 0, "handoff step");
+                EXPECT(tripi_engine_logits(eng, hrow, lbuf) == 0, "handoff logits");
+                int32_t nt = tripi_engine_sample(lbuf, einfo.vocab, &gps, &hrng, m_ids, m_n);
+                m_ids[m_n++] = nt;
+                char pbuf[1024];
+                size_t pl = 0;
+                TriPiStopDecStatus ds = tripi_stop_decode_token(&h_sdec, &h_sm, nt, pbuf, sizeof(pbuf), &pl);
+                EXPECT(ds != TRIPI_STOP_DEC_ERR, "handoff decode err");
+                if (ds == TRIPI_STOP_DEC_MATCH) {
+                    m_stopped = true;
+                } else if (pl > 0) {
+                    tripi_jb_raw(&ha.jb, pbuf, pl);
+                }
+                cur = nt;
+                pos++;
+            }
+            EXPECT(m_stopped && m_n == d_n && memcmp(m_ids, d_ids, (size_t)d_n * sizeof(int32_t)) == 0,
+                   "handoff migrated stop parity (stopped=%d m_n=%d d_n=%d)", m_stopped, m_n, d_n);
+            EXPECT(ha.jb.len == da.jb.len && memcmp(ha.jb.buf, da.jb.buf, da.jb.len) == 0,
+                   "handoff migrated byte parity");
+            fprintf(stderr, "    [Phase 2.2 handoff] split-stop yielded at %d -> migrated stop at %d (EXACT bytes=%zu)\n",
+                    p_n, m_n, ha.jb.len);
+            free(hrow); free(lbuf); free(p_ids);
+            tripi_jb_free(&ha.jb);
+            tripi_stop_match_free(&h_sm);
+            tripi_v2_moe_slot_free_all();
+        }
         free(d_ids); free(b_ids);
         tripi_jb_free(&da.jb); tripi_jb_free(&ba.jb);
-        tripi_sched_req_release(rq);
+    }
+
+    /* 2d. No-stop fast-path overhead micro-check (zero alloc, zero scan) */
+    {
+        TriPiStopMatcher empty_m;
+        EXPECT(tripi_stop_match_init(&empty_m, NULL, 0) == 0 && empty_m.buf == NULL && empty_m.stop_lens == NULL,
+               "no-stop init must not allocate");
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (int i = 0; i < 100000; i++) {
+            EXPECT(tripi_stop_match_push(&empty_m, "hello world", 11) == 0, "no-stop push");
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double us = ((double)(t1.tv_sec - t0.tv_sec) * 1e6 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-3);
+        fprintf(stderr, "    [Phase 2.2 no-stop] 100k pushes: %.1f us (%.2f ns/push, zero allocs); LFM2 no-stop decode=%.2f tok/s\n",
+                us, us * 1e3 / 100000.0, ref_st.decode_tps);
+        tripi_stop_match_free(&empty_m);
     }
 
     /* 2d. Cancellation & empty stop entry check */
@@ -7984,7 +8069,7 @@ static int test_stop_matching_char_2(void) {
 
     free(ref_ids);
     free(pids);
-    tripi_scheduler_destroy(sched);
+    if (sched) tripi_scheduler_destroy(sched);
     tripi_engine_destroy(eng);
     return 0;
 }

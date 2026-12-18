@@ -4458,8 +4458,11 @@ int32_t tripi_engine_sample(
  * High-Level Generation (Plain, Qwen4 Native MTP / Hybrid PLD+MTP, MoE PLD, Eagle3)
  * ============================================================================ */
 typedef struct {
-    TriPiStreamDecoder  sdec;
-    TriPiStopMatcher    stop_matcher;
+    TriPiStreamDecoder  local_sdec;
+    TriPiStreamDecoder *sdec;
+    TriPiStopMatcher    local_stop_matcher;
+    TriPiStopMatcher   *stop_matcher;
+    bool                owns_stop_matcher;
     TriPiTokenCallback  cb;
     void               *cb_user;
     const TriPiGenParams *params;
@@ -4500,7 +4503,7 @@ static bool emit_token(EmitCtx *ec, const TriPiTokenizer *tok, int32_t tid) {
     if (tripi_tok_is_eos(tok, tid)) return true;
     char piece[1024];
     size_t plen = 0;
-    TriPiStopDecStatus ds = tripi_stop_decode_token(&ec->sdec, &ec->stop_matcher, tid,
+    TriPiStopDecStatus ds = tripi_stop_decode_token(ec->sdec, ec->stop_matcher, tid,
                                                     piece, sizeof(piece), &plen);
     if (ds == TRIPI_STOP_DEC_ERR) {
         ec->stop_err = true;
@@ -4571,10 +4574,13 @@ static int generate_flung_request(
 
     EmitCtx ec;
     memset(&ec, 0, sizeof(ec));
-    tripi_sdec_init(&ec.sdec, eng->tok, true);
-    if (tripi_stop_match_init(&ec.stop_matcher, gp->stop_strings, gp->n_stop_strings) != 0) {
+    tripi_sdec_init(&ec.local_sdec, eng->tok, true);
+    ec.sdec = &ec.local_sdec;
+    if (tripi_stop_match_init(&ec.local_stop_matcher, gp->stop_strings, gp->n_stop_strings) != 0) {
         return -1;
     }
+    ec.stop_matcher = &ec.local_stop_matcher;
+    ec.owns_stop_matcher = true;
     ec.cb      = cb;
     ec.cb_user = cb_user;
     ec.params  = gp;
@@ -4603,10 +4609,10 @@ static int generate_flung_request(
                                   flung_on_token_bridge, NULL, &br,
                                   NULL, 0, NULL, &fst);
     if (ec.stop_err && rc == 0) rc = -1;
-    tripi_stop_match_free(&ec.stop_matcher);
+    if (ec.owns_stop_matcher) tripi_stop_match_free(ec.stop_matcher);
 
     char tail_buf[64];
-    size_t fl = tripi_sdec_finish(&ec.sdec, tail_buf, sizeof(tail_buf));
+    size_t fl = tripi_sdec_finish(ec.sdec, tail_buf, sizeof(tail_buf));
     if (fl > 0 && cb && !ec.cancelled && rc == 0) cb(-1, tail_buf, fl, cb_user);
 
     if (out_ids_opt) {
@@ -4639,7 +4645,7 @@ static int generate_flung_request(
     return rc;
 }
 
-int tripi_engine_generate_embeds_ex(
+int tripi_engine_generate_embeds_handoff(
     TriPiEngine *eng,
     const int32_t *prompt_ids,
     const float *prompt_embeds_opt,
@@ -4650,6 +4656,7 @@ int tripi_engine_generate_embeds_ex(
     TriPiYieldCheck yield_fn,
     void *yield_user,
     uint64_t *io_rng_state,
+    TriPiGenEmitHandoff *handoff_opt,
     int32_t **out_ids_opt,
     int *out_n_ids_opt,
     TriPiGenStats *out_stats
@@ -4707,11 +4714,23 @@ int tripi_engine_generate_embeds_ex(
 
     EmitCtx ec;
     memset(&ec, 0, sizeof(ec));
-    tripi_sdec_init(&ec.sdec, eng->tok, true);
-    if (tripi_stop_match_init(&ec.stop_matcher, gp.stop_strings, gp.n_stop_strings) != 0) {
-        snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
-        if (out_stats) *out_stats = st;
-        return -1;
+    if (handoff_opt && handoff_opt->sdec) {
+        ec.sdec = handoff_opt->sdec;
+    } else {
+        tripi_sdec_init(&ec.local_sdec, eng->tok, true);
+        ec.sdec = &ec.local_sdec;
+    }
+    if (handoff_opt && handoff_opt->stop_matcher) {
+        ec.stop_matcher = handoff_opt->stop_matcher;
+        ec.owns_stop_matcher = false;
+    } else {
+        if (tripi_stop_match_init(&ec.local_stop_matcher, gp.stop_strings, gp.n_stop_strings) != 0) {
+            snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
+            if (out_stats) *out_stats = st;
+            return -1;
+        }
+        ec.stop_matcher = &ec.local_stop_matcher;
+        ec.owns_stop_matcher = true;
     }
     ec.cb      = cb;
     ec.cb_user = cb_user;
@@ -5016,7 +5035,7 @@ int tripi_engine_generate_embeds_ex(
     if (gen_rc != 0) {
         if (pld_pinned) tripi_pld_end_request(eng->pld);
         free(e3_g_last);
-        tripi_stop_match_free(&ec.stop_matcher);
+        if (ec.owns_stop_matcher) tripi_stop_match_free(ec.stop_matcher);
         snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
         if (out_stats) *out_stats = st;
         return gen_rc;
@@ -5028,7 +5047,7 @@ int tripi_engine_generate_embeds_ex(
     bool stopped = emit_token(&ec, eng->tok, cur);
     if (stopped) {
         snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
-    } else if (yield_fn && ec.sdec.pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
+    } else if (yield_fn && ec.sdec->pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
                yield_fn(yield_user)) {
         stopped = true;
         snprintf(st.finish_reason, sizeof(st.finish_reason), "yield");
@@ -5204,7 +5223,7 @@ int tripi_engine_generate_embeds_ex(
                 snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
                 break;
             }
-            if (yield_fn && ec.sdec.pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
+            if (yield_fn && ec.sdec->pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
                 yield_fn(yield_user)) {
                 snprintf(st.finish_reason, sizeof(st.finish_reason), "yield");
                 break;
@@ -5390,7 +5409,7 @@ int tripi_engine_generate_embeds_ex(
                 snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
                 break;
             }
-            if (yield_fn && ec.sdec.pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
+            if (yield_fn && ec.sdec->pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
                 yield_fn(yield_user)) {
                 snprintf(st.finish_reason, sizeof(st.finish_reason), "yield");
                 break;
@@ -5535,7 +5554,7 @@ int tripi_engine_generate_embeds_ex(
                 snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
                 break;
             }
-            if (yield_fn && ec.sdec.pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
+            if (yield_fn && ec.sdec->pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
                 yield_fn(yield_user)) {
                 snprintf(st.finish_reason, sizeof(st.finish_reason), "yield");
                 break;
@@ -5687,7 +5706,7 @@ int tripi_engine_generate_embeds_ex(
                     snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
                     break;
                 }
-                if (yield_fn && ec.sdec.pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
+                if (yield_fn && ec.sdec->pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
                     yield_fn(yield_user)) {
                     snprintf(st.finish_reason, sizeof(st.finish_reason), "yield");
                     break;
@@ -5781,7 +5800,7 @@ int tripi_engine_generate_embeds_ex(
                 snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
                 break;
             }
-            if (yield_fn && ec.sdec.pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
+            if (yield_fn && ec.sdec->pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
                 yield_fn(yield_user)) {
                 snprintf(st.finish_reason, sizeof(st.finish_reason), "yield");
                 break;
@@ -5918,7 +5937,7 @@ int tripi_engine_generate_embeds_ex(
                 snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
                 break;
             }
-            if (yield_fn && ec.sdec.pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
+            if (yield_fn && ec.sdec->pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
                 yield_fn(yield_user)) {
                 snprintf(st.finish_reason, sizeof(st.finish_reason), "yield");
                 break;
@@ -5960,7 +5979,7 @@ int tripi_engine_generate_embeds_ex(
                 snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
                 break;
             }
-            if (yield_fn && ec.sdec.pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
+            if (yield_fn && ec.sdec->pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
                 yield_fn(yield_user)) {
                 snprintf(st.finish_reason, sizeof(st.finish_reason), "yield");
                 break;
@@ -5975,10 +5994,10 @@ int tripi_engine_generate_embeds_ex(
         snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
     }
     if (gen_rc == 0) gen_rc = engine_check_backend_err(eng);
-    tripi_stop_match_free(&ec.stop_matcher);
+    if (ec.owns_stop_matcher) tripi_stop_match_free(ec.stop_matcher);
     /* Flush trailing UTF-8 bytes (skip when yielding mid-stream into batch slot) */
     char tail_buf[64];
-    size_t fl = (strcmp(st.finish_reason, "yield") == 0) ? 0u : tripi_sdec_finish(&ec.sdec, tail_buf, sizeof(tail_buf));
+    size_t fl = (strcmp(st.finish_reason, "yield") == 0) ? 0u : tripi_sdec_finish(ec.sdec, tail_buf, sizeof(tail_buf));
     if (fl > 0 && cb && !ec.cancelled && gen_rc == 0) cb(-1, tail_buf, fl, cb_user);
 
     st.decode_s         = now_sec() - t_dec0;
@@ -6063,6 +6082,26 @@ int tripi_engine_generate_embeds_ex(
         if (out_n_ids_opt) *out_n_ids_opt = n_out;
     }
     return 0;
+}
+
+int tripi_engine_generate_embeds_ex(
+    TriPiEngine *eng,
+    const int32_t *prompt_ids,
+    const float *prompt_embeds_opt,
+    int n_prompt,
+    const TriPiGenParams *params,
+    TriPiTokenCallback cb,
+    void *cb_user,
+    TriPiYieldCheck yield_fn,
+    void *yield_user,
+    uint64_t *io_rng_state,
+    int32_t **out_ids_opt,
+    int *out_n_ids_opt,
+    TriPiGenStats *out_stats
+) {
+    return tripi_engine_generate_embeds_handoff(eng, prompt_ids, prompt_embeds_opt, n_prompt, params,
+                                                cb, cb_user, yield_fn, yield_user, io_rng_state, NULL,
+                                                out_ids_opt, out_n_ids_opt, out_stats);
 }
 
 int tripi_engine_generate_embeds(

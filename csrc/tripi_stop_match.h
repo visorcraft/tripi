@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "tripi_engine_c.h"
 #include "tripi_tokenizer.h"
 
 #ifdef __cplusplus
@@ -44,11 +45,6 @@ void tripi_stop_match_free(TriPiStopMatcher *m);
 /* Clear retained rolling suffix without releasing allocated buffers. */
 void tripi_stop_match_reset(TriPiStopMatcher *m);
 
-/* Seed retained rolling suffix from prior decoded text (used before handoff migration).
- * Returns 0 on success, -1 on allocation or size-overflow error.
- */
-int  tripi_stop_match_seed(TriPiStopMatcher *m, const char *tail, size_t tail_len);
-
 /* Feed decoded bytes into the matcher.
  * Returns 1 if a stop matched, 0 if no stop matched, -1 on allocation/overflow error.
  */
@@ -64,6 +60,30 @@ TriPiStopDecStatus tripi_stop_decode_token(
     char *piece_buf,
     size_t piece_cap,
     size_t *out_plen
+);
+
+/* Private emission state handoff for single-stream -> continuous-batch live migration. */
+typedef struct {
+    TriPiStreamDecoder *sdec;
+    TriPiStopMatcher   *stop_matcher;
+} TriPiGenEmitHandoff;
+
+/* Private generation entry point carrying optional caller-owned decoder/matcher state. */
+int tripi_engine_generate_embeds_handoff(
+    TriPiEngine *eng,
+    const int32_t *prompt_ids,
+    const float *prompt_embeds_opt,
+    int n_prompt,
+    const TriPiGenParams *params,
+    TriPiTokenCallback cb,
+    void *cb_user,
+    TriPiYieldCheck yield_fn,
+    void *yield_user,
+    uint64_t *io_rng_state,
+    TriPiGenEmitHandoff *handoff_opt,
+    int32_t **out_ids_opt,
+    int *out_n_ids_opt,
+    TriPiGenStats *out_stats
 );
 
 #ifdef __cplusplus

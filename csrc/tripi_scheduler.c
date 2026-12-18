@@ -960,7 +960,6 @@ typedef struct {
     TriPiScheduler *sched;
     TriPiSchedReq  *req;
     bool            can_migrate;
-    bool            any_emitted;
 } SingleCbCtx;
 
 static inline bool sched_is_stopped(const TriPiScheduler *s) {
@@ -979,7 +978,6 @@ static int single_token_cb(int32_t tok_id, const char *piece, size_t len, void *
     TriPiSchedReq *r = sc->req;
     if (sched_is_stopped(sc->sched)) return 1;
     if (len > 0) {
-        sc->any_emitted = true;
         if (r->stream && !req_push_piece(r, tok_id, piece, len)) return 1;
     }
     /* Wait on drain_cv if paused on high-water backpressure, cancel if stalled past deadline */
@@ -1026,20 +1024,22 @@ static int single_token_cb(int32_t tok_id, const char *piece, size_t len, void *
 static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
     bool can_migrate = (s->info.can_batch && !s->info.has_stream &&
                         s->info.kv_window == 0 && r->prompt_embeds == NULL);
-    SingleCbCtx sc = { s, r, can_migrate, false };
+    SingleCbCtx sc = { s, r, can_migrate };
+    TriPiGenEmitHandoff handoff = { &r->sdec, &r->stop_matcher };
     int32_t *out_ids = NULL;
     int n_out = 0;
     TriPiGenStats st;
     memset(&st, 0, sizeof(st));
     double t_pf0 = sched_mono_sec();
 
-    int rc = tripi_engine_generate_embeds_ex(
+    int rc = tripi_engine_generate_embeds_handoff(
         s->eng, r->prompt_ids, r->prompt_embeds, r->n_prompt, &r->gp,
         r->stream ? single_token_cb : NULL,
         r->stream ? &sc : NULL,
         can_migrate ? single_yield_check : NULL,
         can_migrate ? &sc : NULL,
         &r->rng_state,
+        &handoff,
         &out_ids, &n_out, &st);
 
     /* Seamless single-stream -> continuous-batch live migration on peer arrival */
@@ -1063,7 +1063,6 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
                 r->have_cur_tok   = true;
                 r->checked_prefix = true;
                 r->prefix_saved   = true;
-                r->sdec.first_emitted = sc.any_emitted;
                 r->passes         = st.passes + 1;
                 r->drafted        = st.drafted;
                 r->accepted       = st.accepted;
@@ -1073,17 +1072,6 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
                 r->t_last_tok     = sched_mono_sec();
                 r->stats.prompt_tokens = 0;
                 r->stats.finish_reason[0] = '\0';
-                if (r->n_stops > 0) {
-                    int tail_n = (n_out > 64) ? 64 : n_out;
-                    size_t tlen = 0;
-                    char *td = tripi_tok_decode(tripi_engine_tokenizer(s->eng),
-                                                out_ids + (n_out - tail_n), tail_n, true, &tlen);
-                    if (td && tlen > 0) {
-                        tripi_stop_match_reset(&r->stop_matcher);
-                        (void)tripi_stop_match_seed(&r->stop_matcher, td, tlen);
-                    }
-                    free(td);
-                }
                 pthread_mutex_lock(&s->mu);
                 s->single_active = NULL;
                 s->active[s->n_active++] = r;
