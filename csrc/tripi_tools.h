@@ -1,0 +1,127 @@
+/*
+ * tripi_tools.h - Qwen3.5 / SmolSwarm-9B chat template rendering and XML tool-call
+ *                 parsing (non-streaming and incremental SSE streaming).
+ */
+#ifndef TRIPI_TOOLS_H
+#define TRIPI_TOOLS_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "tripi_json.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Render OpenAI messages + optional tools using the SmolSwarm-9B / Qwen3.5 chat template.
+ * - jmsgs: JSON array of OpenAI message objects.
+ * - jtools: optional JSON array of OpenAI tool definitions (may be NULL).
+ * - jtool_choice: optional JSON string ("auto"/"none"/"required") or object (may be NULL).
+ * - enable_thinking: true -> "<think>\n", false -> "<think>\n\n</think>\n\n".
+ * - add_generation_prompt: true for full prompt, false for prefix-boundary slices.
+ * - max_msgs: if > 0 and < len(jmsgs), renders only messages[0..max_msgs-1] using the
+ *             full-conversation last_query_index so the result is a byte-exact prefix.
+ * Returns newly allocated NUL-terminated string (caller frees) or NULL on error.
+ */
+char *tripi_tools_render_qwen35(
+    const TriPiJson *jmsgs,
+    const TriPiJson *jtools,
+    const TriPiJson *jtool_choice,
+    bool enable_thinking,
+    bool add_generation_prompt,
+    size_t max_msgs,
+    size_t *out_len
+);
+
+/* Find the largest safe prefix-checkpoint message count (< len(jmsgs)) for multi-turn
+ * conversations (stopping before the final user message or trailing tool-response group).
+ */
+size_t tripi_tools_prefix_msg_count(const TriPiJson *jmsgs);
+
+typedef struct {
+    char *id;        /* e.g. "call_1_0" */
+    char *name;      /* function name */
+    char *arguments; /* valid JSON object string */
+} TriPiParsedToolCall;
+
+typedef struct {
+    char                *reasoning_content; /* optional <think>...</think> text (NULL if empty) */
+    char                *content;           /* non-tool-call text (NULL if empty) */
+    TriPiParsedToolCall *calls;
+    int                  n_calls;
+} TriPiToolParseResult;
+
+void tripi_tool_parse_result_free(TriPiToolParseResult *res);
+
+/* Parse Qwen3.5 model output into optional reasoning_content, content, and OpenAI tool_calls.
+ * - jtools: optional OpenAI tools array used for schema-aware parameter JSON typing.
+ * - req_seq: monotonic request sequence used to build unique call IDs.
+ * - max_calls: 0 = unlimited (parallel_tool_calls=true), >0 = cap (e.g. 1 when false).
+ * Returns 0 on success, -1 on invalid args or OOM.
+ */
+int tripi_tools_parse_output(
+    const char *text,
+    size_t len,
+    const TriPiJson *jtools,
+    uint64_t req_seq,
+    int max_calls,
+    TriPiToolParseResult *out
+);
+
+typedef enum {
+    TRIPI_SSE_DELTA_CONTENT   = 0,
+    TRIPI_SSE_DELTA_REASONING = 1,
+    TRIPI_SSE_DELTA_TOOL_HEAD = 2, /* id, type="function", function.name, arguments="" */
+    TRIPI_SSE_DELTA_TOOL_ARGS = 3, /* function.arguments JSON string */
+} TriPiSseDeltaKind;
+
+typedef struct {
+    TriPiSseDeltaKind kind;
+    int               tool_index;
+    const char       *id;
+    const char       *name;
+    const char       *data;
+    size_t            len;
+} TriPiSseDelta;
+
+typedef void (*TriPiSseDeltaCb)(const TriPiSseDelta *delta, void *user);
+
+typedef struct {
+    const TriPiJson *jtools;
+    uint64_t         req_seq;
+    int              max_calls;
+    bool             parse_tools;
+    int              state; /* 0=THINK, 1=TEXT, 2=TOOL_CALL */
+    int              n_tool_calls;
+    bool             emitted_head;
+    bool             skip_leading_nl;
+    char             cur_id[64];
+    char             cur_name[256];
+    char            *buf;
+    size_t           buf_len;
+    size_t           buf_cap;
+    TriPiSseDeltaCb  cb;
+    void            *cb_user;
+} TriPiToolStreamParser;
+
+void tripi_tool_stream_init(
+    TriPiToolStreamParser *p,
+    const TriPiJson *jtools,
+    uint64_t req_seq,
+    int max_calls,
+    bool parse_tools,
+    bool starts_in_think,
+    TriPiSseDeltaCb cb,
+    void *cb_user
+);
+void tripi_tool_stream_feed(TriPiToolStreamParser *p, const char *piece, size_t len);
+void tripi_tool_stream_finish(TriPiToolStreamParser *p);
+void tripi_tool_stream_free(TriPiToolStreamParser *p);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* TRIPI_TOOLS_H */

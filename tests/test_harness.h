@@ -75,5 +75,9 @@ int test_http_sse_server(void);
 /* refactor: smol-engine */
 int test_smol_engine_api_and_kv(void);
 int test_smol_engine_batched_ckpt(void);
+/* refactor: smol-serve */
+int test_smol_serve_template_and_tools(void);
+int test_smol_serve_tool_parse_and_stream(void);
+int test_smol_serve_sched_multiturn(void);
 
 #endif /* TRIPI_TEST_HARNESS_H */

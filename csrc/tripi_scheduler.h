@@ -50,6 +50,7 @@ typedef struct {
     int32_t              prefix_len;       /* Stable prefix boundary (0 = no checkpoint attempt) */
     TriPiPrefixIdentity  prefix_id;
     bool                 pin_checkpoint;   /* Hold checkpoint pin while active (also testable) */
+    bool                 save_turn_checkpoint; /* Zero-copy save active slot at turn end for multi-turn reuse */
     bool                 stream;
     TriPiGenParams       gp;
     /* Optional custom stop strings copied internally by submit() */

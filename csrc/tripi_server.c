@@ -46,6 +46,7 @@
 #include "tripi_scheduler.h"
 #include "tripi_time.h"
 #include "tripi_tokenizer.h"
+#include "tripi_tools.h"
 #include "tripi_version.h"
 
 static volatile sig_atomic_t g_shutdown = 0;
@@ -332,16 +333,52 @@ static int read_http_request(int fd, size_t max_body, HttpReq *out) {
  * Non-Blocking Backpressured SSE Stream Pump (Prebuilt Envelope + Coalesced Sends)
  * ============================================================================ */
 typedef struct {
-    TriPiJsonBuf *tx;
-    const char   *pfx;
-    size_t        pfx_len;
-    const char   *sfx;
-    size_t        sfx_len;
+    TriPiJsonBuf          *tx;
+    const char            *hdr;
+    size_t                 hdr_len;
+    const char            *pfx;
+    size_t                 pfx_len;
+    const char            *sfx;
+    size_t                 sfx_len;
+    bool                   is_chat;
+    TriPiToolStreamParser *tsparser;
 } SseAppendCtx;
+
+static void sse_emit_delta_cb(const TriPiSseDelta *d, void *user) {
+    SseAppendCtx *c = (SseAppendCtx *)user;
+    if (d->kind == TRIPI_SSE_DELTA_CONTENT) {
+        tripi_jb_raw(c->tx, c->pfx, c->pfx_len);
+        tripi_jb_str(c->tx, d->data, d->len);
+        tripi_jb_raw(c->tx, c->sfx, c->sfx_len);
+    } else if (d->kind == TRIPI_SSE_DELTA_REASONING) {
+        tripi_jb_raw(c->tx, c->hdr, c->hdr_len);
+        tripi_jb_puts(c->tx, ",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":");
+        tripi_jb_str(c->tx, d->data, d->len);
+        tripi_jb_puts(c->tx, "},\"finish_reason\":null}]}\n\n");
+    } else if (d->kind == TRIPI_SSE_DELTA_TOOL_HEAD) {
+        tripi_jb_raw(c->tx, c->hdr, c->hdr_len);
+        tripi_jb_printf(c->tx, ",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":%d,\"id\":",
+                        d->tool_index);
+        tripi_jb_cstr(c->tx, d->id ? d->id : "");
+        tripi_jb_puts(c->tx, ",\"type\":\"function\",\"function\":{\"name\":");
+        tripi_jb_cstr(c->tx, d->name ? d->name : "");
+        tripi_jb_puts(c->tx, ",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n");
+    } else if (d->kind == TRIPI_SSE_DELTA_TOOL_ARGS) {
+        tripi_jb_raw(c->tx, c->hdr, c->hdr_len);
+        tripi_jb_printf(c->tx, ",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":%d,\"function\":{\"arguments\":",
+                        d->tool_index);
+        tripi_jb_str(c->tx, d->data ? d->data : "", d->len);
+        tripi_jb_puts(c->tx, "}}]},\"finish_reason\":null}]}\n\n");
+    }
+}
 
 static void sse_append_chunk_cb(int32_t tok_id, const char *piece, size_t plen, void *user) {
     (void)tok_id;
     SseAppendCtx *c = (SseAppendCtx *)user;
+    if (c->is_chat && c->tsparser) {
+        tripi_tool_stream_feed(c->tsparser, piece, plen);
+        return;
+    }
     tripi_jb_raw(c->tx, c->pfx, c->pfx_len);
     tripi_jb_str(c->tx, piece, plen);
     tripi_jb_raw(c->tx, c->sfx, c->sfx_len);
@@ -349,7 +386,10 @@ static void sse_append_chunk_cb(int32_t tok_id, const char *piece, size_t plen, 
 
 static int pump_sse_nonblocking(int fd, TriPiSchedReq *sreq, const char *req_id,
                                 const char *model_name, long created, bool is_chat,
-                                bool include_stats, const TriPiMmPrepared *mprep,
+                                bool include_stats, bool include_usage,
+                                const TriPiJson *jtools, uint64_t req_seq,
+                                int max_tool_calls, bool parse_tools, bool starts_in_think,
+                                const TriPiMmPrepared *mprep,
                                 TriPiGenStats *out_stats) {
     /* Put client socket in O_NONBLOCK so slow readers never stall shutdown or drop fragments */
     int fl = fcntl(fd, F_GETFL, 0);
@@ -391,7 +431,14 @@ static int pump_sse_nonblocking(int fd, TriPiSchedReq *sreq, const char *req_id,
         tripi_jb_puts(&tx, ",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n");
     }
 
-    SseAppendCtx sctx = { &tx, env_pfx.buf, env_pfx.len, env_sfx, env_sfx_len };
+    TriPiToolStreamParser tsparser;
+    SseAppendCtx sctx = { &tx, env_hdr.buf, env_hdr.len, env_pfx.buf, env_pfx.len,
+                          env_sfx, env_sfx_len, is_chat, NULL };
+    if (is_chat) {
+        tripi_tool_stream_init(&tsparser, jtools, req_seq, max_tool_calls,
+                               parse_tools, starts_in_think, sse_emit_delta_cb, &sctx);
+        sctx.tsparser = &tsparser;
+    }
     int wake_fd = tripi_sched_req_wake_fd(sreq);
     bool stream_done = false;
     bool sent_final  = false;
@@ -431,13 +478,20 @@ static int pump_sse_nonblocking(int fd, TriPiSchedReq *sreq, const char *req_id,
                     sock_err = true;
                     break;
                 }
-                tripi_jb_raw(&tx, env_hdr.buf, env_hdr.len);
                 if (is_chat) {
+                    tripi_tool_stream_finish(&tsparser);
+                    const char *raw_reason = out_stats->finish_reason[0] ? out_stats->finish_reason : "stop";
+                    const char *fin_reason = (tsparser.n_tool_calls > 0 && strcmp(raw_reason, "length") != 0)
+                                           ? "tool_calls" : raw_reason;
+                    tripi_jb_raw(&tx, env_hdr.buf, env_hdr.len);
                     tripi_jb_puts(&tx, ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":");
-                    tripi_jb_cstr(&tx, out_stats->finish_reason[0] ? out_stats->finish_reason : "stop");
-                    tripi_jb_printf(&tx, "}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}",
-                                    out_stats->prompt_tokens, out_stats->generated_tokens,
-                                    out_stats->prompt_tokens + out_stats->generated_tokens);
+                    tripi_jb_cstr(&tx, fin_reason);
+                    tripi_jb_puts(&tx, "}]");
+                    if (include_usage) {
+                        tripi_jb_printf(&tx, ",\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}",
+                                        out_stats->prompt_tokens, out_stats->generated_tokens,
+                                        out_stats->prompt_tokens + out_stats->generated_tokens);
+                    }
                     if (include_stats) {
                         tripi_jb_printf(&tx,
                             ",\"tripi_stats\":{\"pp_tps\":%.2f,\"decode_tps\":%.2f,\"ttft_ms\":%.2f"
@@ -452,6 +506,7 @@ static int pump_sse_nonblocking(int fd, TriPiSchedReq *sreq, const char *req_id,
                     }
                     tripi_jb_puts(&tx, "}\n\ndata: [DONE]\n\n");
                 } else {
+                    tripi_jb_raw(&tx, env_hdr.buf, env_hdr.len);
                     tripi_jb_puts(&tx, ",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":");
                     tripi_jb_cstr(&tx, out_stats->finish_reason[0] ? out_stats->finish_reason : "stop");
                     tripi_jb_puts(&tx, "}]}\n\ndata: [DONE]\n\n");
@@ -507,6 +562,7 @@ static int pump_sse_nonblocking(int fd, TriPiSchedReq *sreq, const char *req_id,
         }
     }
 
+    if (is_chat) tripi_tool_stream_free(&tsparser);
     tripi_jb_free(&tx);
     tripi_jb_free(&env_pfx);
     tripi_jb_free(&env_hdr);
@@ -1008,6 +1064,23 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
     if (tripi_json_get(j, "seed")) gp.seed = (uint64_t)tripi_json_get_i64(j, "seed", (int64_t)gp.seed);
     bool stream        = tripi_json_get_bool(j, "stream", false);
     bool enable_think  = tripi_json_get_bool(j, "enable_thinking", false);
+    const TriPiJson *jctk = tripi_json_get(j, "chat_template_kwargs");
+    if (jctk && jctk->type == TRIPI_JSON_OBJECT && tripi_json_get(jctk, "enable_thinking")) {
+        enable_think = tripi_json_get_bool(jctk, "enable_thinking", enable_think);
+    }
+    bool include_usage = true;
+    const TriPiJson *jso = tripi_json_get(j, "stream_options");
+    if (jso && jso->type == TRIPI_JSON_OBJECT && tripi_json_get(jso, "include_usage")) {
+        include_usage = tripi_json_get_bool(jso, "include_usage", true);
+    }
+    const TriPiJson *jtools       = tripi_json_get(j, "tools");
+    const TriPiJson *jtool_choice = tripi_json_get(j, "tool_choice");
+    bool parallel_tools           = tripi_json_get_bool(j, "parallel_tool_calls", true);
+    int  max_tool_calls           = parallel_tools ? 0 : 1;
+    bool has_tools                = (jtools && jtools->type == TRIPI_JSON_ARRAY && jtools->v.arr.len > 0);
+    bool tool_choice_none         = (jtool_choice && jtool_choice->type == TRIPI_JSON_STRING &&
+                                     jtool_choice->v.str.s && strcmp(jtool_choice->v.str.s, "none") == 0);
+    bool parse_tools              = (is_chat && has_tools && !tool_choice_none);
     bool use_recall    = tripi_json_get_bool(j, "use_recall", false);
     bool include_stats = tripi_json_get_bool(j, "include_tripi_stats", srv->default_include_stats);
     bool pin_ckpt      = tripi_json_get_bool(j, "pin_prefix", false);
@@ -1065,6 +1138,38 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
             }
         }
 
+        bool is_qwen35_tmpl = false;
+        if (tmpl && tmpl[0]) {
+            is_qwen35_tmpl = (strcmp(tmpl, "qwen35") == 0);
+        } else {
+            const char *a = srv->info.arch;
+            is_qwen35_tmpl = (strcmp(a, "qwen35") == 0 || strcmp(a, "qwen35moe") == 0 ||
+                              strcmp(a, "qwen3moe") == 0 || strcmp(a, "qwen3") == 0 ||
+                              strcmp(a, "quokka") == 0 || strcmp(a, "nanbeige") == 0);
+        }
+        bool has_tool_msgs = false;
+        if (!has_media) {
+            for (size_t i = 0; i < jmsgs->v.arr.len; i++) {
+                const TriPiJson *m = jmsgs->v.arr.items[i];
+                if (!m || m->type != TRIPI_JSON_OBJECT) continue;
+                const char *r = tripi_json_get_str(m, "role", "");
+                if (strcmp(r, "tool") == 0 || tripi_json_get(m, "tool_calls") != NULL) {
+                    has_tool_msgs = true;
+                    break;
+                }
+            }
+        }
+        if (is_qwen35_tmpl && !tool_choice_none) parse_tools = (has_tools || has_tool_msgs);
+
+        if (!has_media && !use_recall && (is_qwen35_tmpl || has_tools || has_tool_msgs)) {
+            size_t pmsgs = tripi_tools_prefix_msg_count(jmsgs);
+            if (pmsgs > 0) {
+                prefix_buf = tripi_tools_render_qwen35(jmsgs, jtools, jtool_choice,
+                                                       enable_think, false, pmsgs, &prefix_str_len);
+            }
+            prompt_buf = tripi_tools_render_qwen35(jmsgs, jtools, jtool_choice,
+                                                   enable_think, true, 0, &prompt_len);
+        } else {
         size_t nm = has_media ? (size_t)mprep.n_messages : jmsgs->v.arr.len;
         TriPiChatMessage *msgs = (TriPiChatMessage *)calloc(nm + 2u, sizeof(TriPiChatMessage));
         int out_nm = 0;
@@ -1151,6 +1256,7 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
 
         prompt_buf = tripi_chat_render(srv->info.arch, tmpl, msgs, out_nm, enable_think, &prompt_len);
         free(msgs);
+        }
 
         const char *const *dstops = tripi_chat_stop_strings(srv->info.arch, tmpl);
         if (dstops) {
@@ -1241,9 +1347,10 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
     sub.prompt_ids     = prompt_ids;
     sub.prompt_embeds  = prompt_embeds;
     sub.n_prompt       = n_prompt;
-    sub.prefix_len     = prefix_tok_len;
-    sub.pin_checkpoint = pin_ckpt;
-    sub.stream         = stream;
+    sub.prefix_len           = prefix_tok_len;
+    sub.pin_checkpoint       = pin_ckpt;
+    sub.save_turn_checkpoint = (is_chat && !mprep.has_media && prefix_tok_len >= 16);
+    sub.stream               = stream;
     sub.gp             = gp;
     snprintf(sub.prefix_id.template_id, sizeof(sub.prefix_id.template_id), "%s",
              tmpl ? tmpl : srv->info.arch);
@@ -1268,9 +1375,9 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
     TriPiSchedReq *sreq = tripi_scheduler_submit(srv->sched, &sub);
     free(prompt_ids);
     free(prompt_embeds);
-    tripi_json_free(j);
 
     if (!sreq) {
+        tripi_json_free(j);
         tripi_mm_prepared_free(&mprep);
         pthread_mutex_lock(&srv->stat_mu);
         srv->req_err++;
@@ -1284,10 +1391,13 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
 
     if (stream) {
         int prc = pump_sse_nonblocking(fd, sreq, req_id, srv->model_name, created, is_chat,
-                                       include_stats, &mprep, &st);
+                                       include_stats, include_usage, jtools, seq,
+                                       max_tool_calls, parse_tools, enable_think,
+                                       &mprep, &st);
         bool prefix_hit = tripi_sched_req_was_prefix_hit(sreq);
         (void)prefix_hit;
         tripi_sched_req_release(sreq);
+        tripi_json_free(j);
         tripi_mm_prepared_free(&mprep);
         pthread_mutex_lock(&srv->stat_mu);
         if (prc == 0) {
@@ -1311,6 +1421,7 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
     tripi_sched_req_release(sreq);
 
     if (rc != 0) {
+        tripi_json_free(j);
         tripi_mm_prepared_free(&mprep);
         pthread_mutex_lock(&srv->stat_mu);
         srv->req_err++;
@@ -1341,18 +1452,57 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
                     is_chat ? "chat.completion" : "text_completion", created);
     tripi_jb_cstr(&jb, srv->model_name);
     if (is_chat) {
-        const char *rs = NULL, *as = NULL;
-        size_t rl = 0, al = 0;
-        split_thinking(text, text_len, &rs, &rl, &as, &al);
-        tripi_jb_puts(&jb, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
-        tripi_jb_str(&jb, as ? as : "", al);
-        if (rs && rl > 0) {
-            tripi_jb_puts(&jb, ",\"reasoning_content\":");
-            tripi_jb_str(&jb, rs, rl);
+        const char *raw_reason = st.finish_reason[0] ? st.finish_reason : "stop";
+        if (parse_tools) {
+            TriPiToolParseResult tpres;
+            memset(&tpres, 0, sizeof(tpres));
+            (void)tripi_tools_parse_output(text, text_len, jtools, seq, max_tool_calls, &tpres);
+            tripi_jb_puts(&jb, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
+            if (tpres.content && tpres.content[0]) {
+                tripi_jb_cstr(&jb, tpres.content);
+            } else if (tpres.n_calls > 0) {
+                tripi_jb_puts(&jb, "null");
+            } else {
+                tripi_jb_puts(&jb, "\"\"");
+            }
+            if (tpres.reasoning_content && tpres.reasoning_content[0]) {
+                tripi_jb_puts(&jb, ",\"reasoning_content\":");
+                tripi_jb_cstr(&jb, tpres.reasoning_content);
+            }
+            if (tpres.n_calls > 0) {
+                tripi_jb_puts(&jb, ",\"tool_calls\":[");
+                for (int ti = 0; ti < tpres.n_calls; ti++) {
+                    if (ti > 0) tripi_jb_putc(&jb, ',');
+                    tripi_jb_puts(&jb, "{\"id\":");
+                    tripi_jb_cstr(&jb, tpres.calls[ti].id ? tpres.calls[ti].id : "");
+                    tripi_jb_puts(&jb, ",\"type\":\"function\",\"function\":{\"name\":");
+                    tripi_jb_cstr(&jb, tpres.calls[ti].name ? tpres.calls[ti].name : "");
+                    tripi_jb_puts(&jb, ",\"arguments\":");
+                    tripi_jb_cstr(&jb, tpres.calls[ti].arguments ? tpres.calls[ti].arguments : "{}");
+                    tripi_jb_puts(&jb, "}}");
+                }
+                tripi_jb_putc(&jb, ']');
+            }
+            const char *fin_reason = (tpres.n_calls > 0 && strcmp(raw_reason, "length") != 0)
+                                   ? "tool_calls" : raw_reason;
+            tripi_jb_puts(&jb, "},\"finish_reason\":");
+            tripi_jb_cstr(&jb, fin_reason);
+            tripi_jb_puts(&jb, "}]");
+            tripi_tool_parse_result_free(&tpres);
+        } else {
+            const char *rs = NULL, *as = NULL;
+            size_t rl = 0, al = 0;
+            split_thinking(text, text_len, &rs, &rl, &as, &al);
+            tripi_jb_puts(&jb, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
+            tripi_jb_str(&jb, as ? as : "", al);
+            if (rs && rl > 0) {
+                tripi_jb_puts(&jb, ",\"reasoning_content\":");
+                tripi_jb_str(&jb, rs, rl);
+            }
+            tripi_jb_puts(&jb, "},\"finish_reason\":");
+            tripi_jb_cstr(&jb, raw_reason);
+            tripi_jb_puts(&jb, "}]");
         }
-        tripi_jb_puts(&jb, "},\"finish_reason\":");
-        tripi_jb_cstr(&jb, st.finish_reason[0] ? st.finish_reason : "stop");
-        tripi_jb_puts(&jb, "}]");
     } else {
         tripi_jb_puts(&jb, ",\"choices\":[{\"index\":0,\"text\":");
         tripi_jb_str(&jb, text, text_len);
@@ -1360,6 +1510,7 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
         tripi_jb_cstr(&jb, st.finish_reason[0] ? st.finish_reason : "stop");
         tripi_jb_puts(&jb, "}]");
     }
+    tripi_json_free(j);
     tripi_jb_printf(&jb,
         ",\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}",
         st.prompt_tokens, st.generated_tokens, st.prompt_tokens + st.generated_tokens);
@@ -1476,7 +1627,8 @@ static void print_usage(const char *prog) {
         "  -m, --model <path>         GGUF model path\n"
         "  --host <ip>                Bind address (default: 127.0.0.1)\n"
         "  --port <n>                 TCP port (default: 8000)\n"
-        "  --model-name <alias>       Model ID advertised on /v1/models\n"
+        "  --model-name, --alias <id> Model ID advertised on /v1/models\n"
+        "  --jinja                    Accepted for llama-server drop-in compatibility\n"
         "  --api-key <secret>         Optional Bearer auth secret\n"
         "  --npu-cache <dir>          Optional Zhouyi V3 NPU pack directory\n"
         "  --recall-dir <dir>         Optional Cortex-A520 MongrelDB recall directory\n"
@@ -1563,7 +1715,8 @@ int main(int argc, char **argv) {
         if ((strcmp(a, "-m") == 0 || strcmp(a, "--model") == 0) && i + 1 < argc) cfg.gguf_path = argv[++i];
         else if (strcmp(a, "--host") == 0 && i + 1 < argc) host = argv[++i];
         else if (strcmp(a, "--port") == 0 && i + 1 < argc) port = atoi(argv[++i]);
-        else if (strcmp(a, "--model-name") == 0 && i + 1 < argc) model_name = argv[++i];
+        else if ((strcmp(a, "--model-name") == 0 || strcmp(a, "--alias") == 0) && i + 1 < argc) model_name = argv[++i];
+        else if (strcmp(a, "--jinja") == 0) { /* built-in Qwen3.5 tool template is always active */ }
         else if (strcmp(a, "--api-key") == 0 && i + 1 < argc) api_key = argv[++i];
         else if (strcmp(a, "--template") == 0 && i + 1 < argc) tmpl = argv[++i];
         else if (strcmp(a, "--npu-cache") == 0 && i + 1 < argc) cfg.npu_cache_dir = argv[++i];
@@ -1590,9 +1743,9 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--recall-top-k") == 0 && i + 1 < argc) recall_k = atoi(argv[++i]);
         else if (strcmp(a, "--recall-embed-dim") == 0 && i + 1 < argc) recall_edim = atoi(argv[++i]);
         else if (strcmp(a, "--recall-embed-gguf") == 0 && i + 1 < argc) recall_egguf = argv[++i];
-        else if (strcmp(a, "--max-batch") == 0 && i + 1 < argc) scfg.max_batch = atoi(argv[++i]);
+        else if ((strcmp(a, "--max-batch") == 0 || strcmp(a, "-np") == 0) && i + 1 < argc) scfg.max_batch = atoi(argv[++i]);
         else if (strcmp(a, "--max-slots") == 0 && i + 1 < argc) scfg.max_total_slots = atoi(argv[++i]);
-        else if (strcmp(a, "--max-prefix-slots") == 0 && i + 1 < argc) scfg.max_prefix_slots = atoi(argv[++i]);
+        else if ((strcmp(a, "--max-prefix-slots") == 0 || strcmp(a, "--ctx-checkpoints") == 0) && i + 1 < argc) scfg.max_prefix_slots = atoi(argv[++i]);
         else if (strcmp(a, "--checkpoint-dir") == 0 && i + 1 < argc) scfg.checkpoint_dir = argv[++i];
         else if (strcmp(a, "--sse-high-water") == 0 && i + 1 < argc) scfg.sse_high_water_bytes = (size_t)strtoull(argv[++i], NULL, 10);
         else if (strcmp(a, "--sse-hard-water") == 0 && i + 1 < argc) scfg.sse_hard_water_bytes = (size_t)strtoull(argv[++i], NULL, 10);

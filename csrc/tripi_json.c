@@ -501,3 +501,58 @@ void tripi_jb_str(TriPiJsonBuf *jb, const char *s, size_t n) {
 void tripi_jb_cstr(TriPiJsonBuf *jb, const char *s) {
     tripi_jb_str(jb, s ? s : "", s ? strlen(s) : 0);
 }
+
+static void jb_json_rec(TriPiJsonBuf *jb, const TriPiJson *j, int depth) {
+    if (!jb || !jb->buf) return;
+    if (!j || depth > 128) {
+        tripi_jb_raw(jb, "null", 4);
+        return;
+    }
+    switch (j->type) {
+        case TRIPI_JSON_NULL:
+            tripi_jb_raw(jb, "null", 4);
+            break;
+        case TRIPI_JSON_BOOL:
+            if (j->v.b) tripi_jb_raw(jb, "true", 4);
+            else        tripi_jb_raw(jb, "false", 5);
+            break;
+        case TRIPI_JSON_NUMBER: {
+            double d = j->v.num;
+            if (!isfinite(d)) {
+                tripi_jb_raw(jb, "null", 4);
+            } else if (d == 0.0) {
+                tripi_jb_putc(jb, '0');
+            } else if (trunc(d) == d && fabs(d) < 9007199254740992.0) {
+                tripi_jb_printf(jb, "%lld", (long long)d);
+            } else {
+                tripi_jb_printf(jb, "%.15g", d);
+            }
+            break;
+        }
+        case TRIPI_JSON_STRING:
+            tripi_jb_str(jb, j->v.str.s ? j->v.str.s : "", j->v.str.len);
+            break;
+        case TRIPI_JSON_ARRAY:
+            tripi_jb_putc(jb, '[');
+            for (size_t i = 0; i < j->v.arr.len; i++) {
+                if (i > 0) tripi_jb_putc(jb, ',');
+                jb_json_rec(jb, j->v.arr.items[i], depth + 1);
+            }
+            tripi_jb_putc(jb, ']');
+            break;
+        case TRIPI_JSON_OBJECT:
+            tripi_jb_putc(jb, '{');
+            for (size_t i = 0; i < j->v.obj.len; i++) {
+                if (i > 0) tripi_jb_putc(jb, ',');
+                tripi_jb_cstr(jb, j->v.obj.keys[i] ? j->v.obj.keys[i] : "");
+                tripi_jb_putc(jb, ':');
+                jb_json_rec(jb, j->v.obj.vals[i], depth + 1);
+            }
+            tripi_jb_putc(jb, '}');
+            break;
+    }
+}
+
+void tripi_jb_json(TriPiJsonBuf *jb, const TriPiJson *j) {
+    jb_json_rec(jb, j, 0);
+}

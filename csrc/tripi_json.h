@@ -63,6 +63,7 @@ void tripi_jb_putc(TriPiJsonBuf *jb, char c);
 void tripi_jb_printf(TriPiJsonBuf *jb, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 void tripi_jb_str(TriPiJsonBuf *jb, const char *s, size_t n);
 void tripi_jb_cstr(TriPiJsonBuf *jb, const char *s);
+void tripi_jb_json(TriPiJsonBuf *jb, const TriPiJson *j);
 
 #ifdef __cplusplus
 }
