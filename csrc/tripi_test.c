@@ -8528,9 +8528,9 @@ static int test_spec_emit_contract_3(void) {
     const TriPiTokenizer *tok = tripi_engine_tokenizer(eng);
     /* Repetitive prompt triggers PLD L1 draft acceptance deterministically */
     const char *prompt =
-        "Repeat this exact sequence of words: alpha beta gamma delta epsilon zeta. "
-        "Repeat this exact sequence of words: alpha beta gamma delta epsilon zeta. "
-        "Repeat this exact sequence of words: alpha beta";
+        "Repeat this exact technical summary verbatim:\n"
+        "TriPi executes attention, ShortConv, and routed experts in C11 on ARMv9.2 Cortex-A720.\n"
+        "Repeat: TriPi executes attention, ShortConv, and";
     int32_t *pids = NULL;
     int32_t np = tripi_tok_encode(tok, prompt, strlen(prompt), -1, true, &pids);
     EXPECT(np > 16 && pids != NULL, "spec_emit encode prompt");
