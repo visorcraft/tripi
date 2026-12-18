@@ -2343,25 +2343,37 @@ int tripi_pixel_step(TriPiPixelModel *m, TriPiPixelState *st,
     return 0;
 }
 
-static void px_rollback_state(TriPiPixelState *st, int target_len, int target_utf8_state) {
-    st->raw_len = target_len;
-    st->utf8_state = target_utf8_state;
-    int new_p = target_len / PX_BPP;
-    int new_l = (target_len % PX_BPP) / 3;
-    if (st->g_kv_len > new_p + 1) st->g_kv_len = new_p + 1;
-    if (st->l_patch != new_p) {
+#include "tripi_pixel_batch.inc"
+
+/* Exact KV rollback when speculative verification stops or corrects a byte at changed_pos.
+ * Global KV entry at patch (changed_pos / 6) depends ONLY on patch (changed_pos / 6 - 1),
+ * so global KV entries 0 .. (changed_pos / 6) remain valid while patches > (changed_pos / 6)
+ * are discarded. */
+static void px_rollback_after_mismatch(TriPiPixelState *st, int new_len,
+                                       int new_utf8_state, int changed_pos) {
+    st->raw_len = new_len;
+    st->utf8_state = new_utf8_state;
+    int ch_p = changed_pos / PX_BPP;
+    int ch_l = (changed_pos % PX_BPP) / 3;
+    if (st->g_kv_len > ch_p + 1) st->g_kv_len = ch_p + 1;
+    if (st->l_patch > ch_p) {
         st->l_patch = -1;
         st->l_kv_len = 0;
-    } else if (new_l == 0 && st->l_kv_len > 1) {
+    } else if (st->l_patch == ch_p && ch_l == 0 && st->l_kv_len > 1) {
+        /* Byte changed in pixel 0 of patch ch_p -> pixel 0 KV still valid, pixel 1 invalid */
         st->l_kv_len = 1;
     }
 }
 
-int tripi_pixel_verify(TriPiPixelModel *m, TriPiPixelState *st,
-                       const uint8_t *draft, size_t draft_len,
-                       const TriPiPixelGenParams *params,
-                       uint8_t *out_accepted, size_t *out_n_accepted, int *out_eos) {
-    if (!m || !st || !out_accepted || !out_n_accepted || !out_eos) return -1;
+/* Speculative verification (caller holds px_pool_enter):
+ * 1. Runs all candidate global patches in one causal I8MM SMMLA batch.
+ * 2. Evaluates teacher-forced local pixels + conditional channel logits + UTF-8 FSM.
+ * 3. Rolls back speculative KV suffix on first mismatch, preserving global KV at patch p. */
+static int px_verify_locked(TriPiPixelModel *m, TriPiPixelState *st,
+                            const uint8_t *draft, size_t draft_len,
+                            const TriPiPixelGenParams *params,
+                            uint8_t *out_accepted, size_t *out_n_accepted,
+                            int *out_eos, int *out_g_passes, int *out_l_passes) {
     *out_n_accepted = 0;
     *out_eos = 0;
     if (st->raw_len >= m->info.max_bytes) {
@@ -2369,34 +2381,121 @@ int tripi_pixel_verify(TriPiPixelModel *m, TriPiPixelState *st,
         return 0;
     }
 
-    px_pool_enter(m->pool);
-    size_t n_acc = 0;
-    for (size_t i = 0; i <= draft_len; i++) {
-        if (st->raw_len >= m->info.max_bytes) break;
-        if (px_ensure_ready(m, st, NULL, NULL) != 0) {
-            px_pool_leave(m->pool);
-            return -1;
-        }
-        float logits[257];
-        px_compute_logits_ready(m, st, logits);
-        int cid = px_sample_class(logits, st->utf8_state, params, &st->rng_state);
-        if (cid == TRIPI_PIXEL_EOS_ID) {
-            *out_eos = 1;
-            break;
-        }
-        uint8_t b = (uint8_t)cid;
-        out_accepted[n_acc++] = b;
-        st->raw[st->raw_len++] = b;
-        int nxt = tripi_pixel_utf8_next_state(st->utf8_state, cid);
-        st->utf8_state = (nxt >= 0) ? nxt : 0;
+    int base_len = st->raw_len;
+    int cur_utf8 = st->utf8_state;
+    size_t max_rem = (size_t)(m->info.max_bytes - base_len);
+    if (draft_len > max_rem) draft_len = max_rem;
 
-        if (i < draft_len && b != draft[i]) {
-            px_rollback_state(st, st->raw_len, st->utf8_state);
-            break;
+    /* Tentatively place draft bytes into st->raw for batched causal global verification */
+    if (draft_len > 0 && draft) {
+        memcpy(st->raw + base_len, draft, draft_len);
+        int max_pos = base_len + (int)draft_len;
+        if (max_pos >= m->info.max_bytes) max_pos = m->info.max_bytes - 1;
+        int max_p = max_pos / PX_BPP;
+        if (st->g_kv_len <= max_p) {
+            int missing = (max_p + 1) - st->g_kv_len;
+            if (missing >= 2 && m->info.quant_mode == TRIPI_PIXEL_QUANT_Q8_0) {
+                px_compute_global_patches_q8_batched(m, st, st->g_kv_len, missing);
+                if (out_g_passes) (*out_g_passes) += missing;
+            } else {
+                while (st->g_kv_len <= max_p) {
+                    px_compute_global_patch(m, st, st->g_kv_len);
+                    if (out_g_passes) (*out_g_passes)++;
+                }
+            }
         }
     }
-    px_pool_leave(m->pool);
+
+    size_t n_acc = 0;
+    for (size_t i = 0; i <= draft_len; i++) {
+        int cur_len = base_len + (int)i;
+        if (cur_len >= m->info.max_bytes) break;
+        st->raw_len = cur_len;
+        st->utf8_state = cur_utf8;
+
+        int p_idx = cur_len / PX_BPP;
+        int l_idx = (cur_len % PX_BPP) / 3;
+        if (st->l_patch != p_idx) {
+            px_prepare_local_patch(m, st, p_idx);
+        }
+        while (st->l_kv_len <= l_idx) {
+            px_compute_local_pixel(m, st, p_idx, st->l_kv_len);
+            if (out_l_passes) (*out_l_passes)++;
+        }
+
+        float logits[257];
+        px_compute_logits_ready(m, st, logits);
+        int cid = px_sample_class(logits, cur_utf8, params, &st->rng_state);
+        if (cid == TRIPI_PIXEL_EOS_ID) {
+            *out_eos = 1;
+            px_rollback_after_mismatch(st, cur_len, cur_utf8, cur_len);
+            break;
+        }
+
+        uint8_t b = (uint8_t)cid;
+        out_accepted[n_acc++] = b;
+        int nxt = tripi_pixel_utf8_next_state(cur_utf8, cid);
+        int next_utf8 = (nxt >= 0) ? nxt : 0;
+
+        if (i < draft_len && b != draft[i]) {
+            st->raw[cur_len] = b;
+            px_rollback_after_mismatch(st, cur_len + 1, next_utf8, cur_len);
+            break;
+        }
+        st->raw[cur_len] = b;
+        st->raw_len = cur_len + 1;
+        cur_utf8 = next_utf8;
+        st->utf8_state = cur_utf8;
+    }
+
     *out_n_accepted = n_acc;
+    return 0;
+}
+
+int tripi_pixel_verify(TriPiPixelModel *m, TriPiPixelState *st,
+                       const uint8_t *draft, size_t draft_len,
+                       const TriPiPixelGenParams *params,
+                       uint8_t *out_accepted, size_t *out_n_accepted, int *out_eos) {
+    if (!m || !st || !out_accepted || !out_n_accepted || !out_eos) return -1;
+    px_pool_enter(m->pool);
+    int rc = px_verify_locked(m, st, draft, draft_len, params,
+                              out_accepted, out_n_accepted, out_eos, NULL, NULL);
+    px_pool_leave(m->pool);
+    return rc;
+}
+
+/* Rolling byte n-gram lookup over raw[0..len-1], drafting 12..48 bytes to a patch boundary. */
+static size_t px_pld_draft(const uint8_t *raw, int len, int max_draft,
+                           uint8_t *out_draft, int cap) {
+    if (len < 6 || max_draft < 6 || cap < 6) return 0;
+    if (max_draft > cap) max_draft = cap;
+    if (max_draft > 48) max_draft = 48;
+
+    /* Prefer complete patch boundary target in 12..48 bytes */
+    int target = max_draft;
+    int rem_to_patch = PX_BPP - ((len + target) % PX_BPP);
+    if (rem_to_patch < PX_BPP && target + rem_to_patch <= cap && target + rem_to_patch <= 48) {
+        target += rem_to_patch;
+    }
+
+    int max_n = (len >= 12) ? 8 : 6;
+    for (int n = max_n; n >= 6; n--) {
+        const uint8_t *needle = raw + (len - n);
+        /* Search backwards for most recent exact n-gram match */
+        for (int pos = len - n - 1; pos >= 0; pos--) {
+            if (raw[pos] == needle[0] && memcmp(raw + pos, needle, (size_t)n) == 0) {
+                int src_start = pos + n;
+                int avail = len - src_start;
+                if (avail <= 0) continue;
+                int dlen = target;
+                /* Repeat cyclic match if prompt is periodic, else take available bytes */
+                for (int k = 0; k < dlen; k++) {
+                    out_draft[k] = raw[src_start + (k % avail)];
+                }
+                return (size_t)dlen;
+            }
+        }
+    }
     return 0;
 }
 
@@ -2421,6 +2520,14 @@ int tripi_pixel_generate(TriPiPixelModel *m, TriPiPixelState *st,
     memset(&stats, 0, sizeof(stats));
     stats.prompt_bytes = (int32_t)prompt_len;
 
+    int want_pld = (params.use_pld > 0) || (params.use_pld < 0 && m->use_pld_default);
+    if (params.temperature > 0.0f) want_pld = 0; /* greedy PLD */
+    int pld_draft_sz = (params.pld_draft_bytes > 0) ? params.pld_draft_bytes : 24;
+    if (pld_draft_sz < 12) pld_draft_sz = 12;
+    if (pld_draft_sz > 48) pld_draft_sz = 48;
+    int pld_cooldown = 0;
+    int pld_consec_miss = 0;
+
     px_pool_enter(m->pool);
 
     double t0 = tripi_mono_sec();
@@ -2443,11 +2550,64 @@ int tripi_pixel_generate(TriPiPixelModel *m, TriPiPixelState *st,
     double t_first = 0.0;
     double t_dec0 = t1;
 
-    for (int step = 0; step < params.max_new_bytes; step++) {
+    while (n_gen < params.max_new_bytes) {
         if (st->raw_len >= m->info.max_bytes) {
             stats.hit_context_limit = 1;
             break;
         }
+
+        if (want_pld && pld_cooldown == 0) {
+            int rem_gen = params.max_new_bytes - n_gen;
+            int rem_ctx = m->info.max_bytes - st->raw_len;
+            int lim = (rem_gen < rem_ctx) ? rem_gen : rem_ctx;
+            if (lim >= 12) {
+                int want_d = (pld_draft_sz < lim - 1) ? pld_draft_sz : (lim - 1);
+                uint8_t draft[48];
+                size_t dlen = px_pld_draft(st->raw, st->raw_len, want_d, draft, (int)sizeof(draft));
+                if (dlen >= 6) {
+                    uint8_t acc[52];
+                    size_t n_acc = 0;
+                    int eos = 0;
+                    if (px_verify_locked(m, st, draft, dlen, &params, acc, &n_acc, &eos,
+                                         &stats.global_passes, &stats.local_passes) != 0) {
+                        px_pool_leave(m->pool);
+                        return -1;
+                    }
+                    if (n_gen == 0) t_first = tripi_mono_sec();
+                    stats.pld_steps++;
+                    stats.pld_drafted += (int32_t)dlen;
+                    /* Accepted draft bytes (excluding the 1 correction/bonus byte if mismatch) */
+                    size_t matched = (n_acc > 0) ? (n_acc - 1) : 0;
+                    stats.pld_accepted += (int32_t)matched;
+
+                    int stop_early = 0;
+                    for (size_t k = 0; k < n_acc && n_gen < params.max_new_bytes; k++) {
+                        if (out_bytes && (size_t)n_gen < out_cap) out_bytes[n_gen] = acc[k];
+                        n_gen++;
+                        if (cb && cb(acc[k], cb_user) != 0) { stop_early = 1; break; }
+                    }
+                    if (eos) {
+                        stats.stopped_by_eos = 1;
+                        break;
+                    }
+                    if (stop_early) break;
+
+                    /* Adaptive disable when acceptance fails to cover verification cost */
+                    if (matched < 4) {
+                        pld_consec_miss++;
+                        if (pld_consec_miss >= 2) {
+                            pld_cooldown = 64;
+                            pld_consec_miss = 0;
+                        }
+                    } else {
+                        pld_consec_miss = 0;
+                    }
+                    continue;
+                }
+            }
+        }
+        if (pld_cooldown > 0) pld_cooldown--;
+
         int g_p = 0, l_p = 0;
         if (px_ensure_ready(m, st, &g_p, &l_p) != 0) {
             px_pool_leave(m->pool);
@@ -2491,6 +2651,12 @@ int tripi_pixel_step_batch(TriPiPixelModel *m, TriPiPixelState **states,
                            const TriPiPixelGenParams *params, int n_batch,
                            int *out_class_ids) {
     if (!m || !states || !out_class_ids || n_batch <= 0) return -1;
+    if (n_batch >= 2 && m->info.quant_mode == TRIPI_PIXEL_QUANT_Q8_0) {
+        px_pool_enter(m->pool);
+        int rc = px_step_batch_q8_locked(m, states, params, n_batch, out_class_ids);
+        px_pool_leave(m->pool);
+        return rc;
+    }
     for (int i = 0; i < n_batch; i++) {
         const TriPiPixelGenParams *p = params ? &params[i] : NULL;
         if (tripi_pixel_step(m, states[i], p, &out_class_ids[i]) != 0) return -1;
@@ -2504,15 +2670,109 @@ int tripi_pixel_generate_batch(TriPiPixelModel *m, TriPiPixelState **states,
                                uint8_t **out_bytes, const size_t *out_caps,
                                TriPiPixelStats *out_stats) {
     if (!m || !states || !prompts || !prompt_lens || n_batch <= 0) return -1;
+    if (n_batch == 1 || m->info.quant_mode != TRIPI_PIXEL_QUANT_Q8_0) {
+        for (int i = 0; i < n_batch; i++) {
+            const TriPiPixelGenParams *p = params ? &params[i] : NULL;
+            uint8_t *ob = out_bytes ? out_bytes[i] : NULL;
+            size_t oc = out_caps ? out_caps[i] : 0;
+            TriPiPixelStats *st_out = out_stats ? &out_stats[i] : NULL;
+            if (tripi_pixel_generate(m, states[i], prompts[i], prompt_lens[i],
+                                     p, ob, oc, NULL, NULL, st_out) < 0) {
+                return -1;
+            }
+        }
+        return 0;
+    }
+
+    int *done = (int *)calloc((size_t)n_batch, sizeof(int));
+    int *gen_cnt = (int *)calloc((size_t)n_batch, sizeof(int));
+    int *max_new = (int *)calloc((size_t)n_batch, sizeof(int));
+    TriPiPixelState **act_sts = (TriPiPixelState **)calloc((size_t)n_batch, sizeof(*act_sts));
+    TriPiPixelGenParams *act_gp = (TriPiPixelGenParams *)calloc((size_t)n_batch, sizeof(*act_gp));
+    int *act_map = (int *)calloc((size_t)n_batch, sizeof(int));
+    int *act_cids = (int *)calloc((size_t)n_batch, sizeof(int));
+    if (!done || !gen_cnt || !max_new || !act_sts || !act_gp || !act_map || !act_cids) {
+        free(done); free(gen_cnt); free(max_new); free(act_sts); free(act_gp); free(act_map); free(act_cids);
+        return -1;
+    }
+
+    double t0 = tripi_mono_sec();
+    px_pool_enter(m->pool);
+
+    /* Reset & prefill raw prompt bytes for all streams */
     for (int i = 0; i < n_batch; i++) {
-        const TriPiPixelGenParams *p = params ? &params[i] : NULL;
-        uint8_t *ob = out_bytes ? out_bytes[i] : NULL;
-        size_t oc = out_caps ? out_caps[i] : 0;
-        TriPiPixelStats *st_out = out_stats ? &out_stats[i] : NULL;
-        if (tripi_pixel_generate(m, states[i], prompts[i], prompt_lens[i],
-                                 p, ob, oc, NULL, NULL, st_out) < 0) {
+        if (prompt_lens[i] > (size_t)m->info.max_bytes) {
+            px_pool_leave(m->pool);
+            free(done); free(gen_cnt); free(max_new); free(act_sts); free(act_gp); free(act_map); free(act_cids);
             return -1;
         }
+        tripi_pixel_state_reset(states[i]);
+        if (prompt_lens[i] > 0) {
+            memcpy(states[i]->raw, prompts[i], prompt_lens[i]);
+            states[i]->raw_len = (int32_t)prompt_lens[i];
+            states[i]->utf8_state = tripi_pixel_utf8_state_after_bytes(0, prompts[i], prompt_lens[i]);
+        }
+        TriPiPixelGenParams gp;
+        if (params) gp = params[i];
+        else tripi_pixel_gen_params_default(&gp);
+        if (gp.seed != 0) states[i]->rng_state = gp.seed;
+        max_new[i] = (gp.max_new_bytes > 0) ? gp.max_new_bytes : 0;
+        if (max_new[i] == 0 || states[i]->raw_len >= m->info.max_bytes) done[i] = 1;
+        if (out_stats) {
+            memset(&out_stats[i], 0, sizeof(out_stats[i]));
+            out_stats[i].prompt_bytes = (int32_t)prompt_lens[i];
+        }
     }
+
+    /* Stage-grouped continuous decode loop */
+    for (;;) {
+        int n_act = 0;
+        for (int i = 0; i < n_batch; i++) {
+            if (done[i]) continue;
+            if (gen_cnt[i] >= max_new[i] || states[i]->raw_len >= m->info.max_bytes) {
+                done[i] = 1;
+                if (out_stats && states[i]->raw_len >= m->info.max_bytes) {
+                    out_stats[i].hit_context_limit = 1;
+                }
+                continue;
+            }
+            act_sts[n_act] = states[i];
+            if (params) act_gp[n_act] = params[i];
+            else tripi_pixel_gen_params_default(&act_gp[n_act]);
+            act_map[n_act] = i;
+            n_act++;
+        }
+        if (n_act == 0) break;
+
+        if (px_step_batch_q8_locked(m, act_sts, act_gp, n_act, act_cids) != 0) {
+            px_pool_leave(m->pool);
+            free(done); free(gen_cnt); free(max_new); free(act_sts); free(act_gp); free(act_map); free(act_cids);
+            return -1;
+        }
+        for (int a = 0; a < n_act; a++) {
+            int i = act_map[a];
+            int cid = act_cids[a];
+            if (cid == TRIPI_PIXEL_EOS_ID) {
+                done[i] = 1;
+                if (out_stats) out_stats[i].stopped_by_eos = 1;
+            } else {
+                if (out_bytes && out_bytes[i] && out_caps && (size_t)gen_cnt[i] < out_caps[i]) {
+                    out_bytes[i][gen_cnt[i]] = (uint8_t)cid;
+                }
+                gen_cnt[i]++;
+            }
+        }
+    }
+
+    px_pool_leave(m->pool);
+    double t1 = tripi_mono_sec();
+    if (out_stats) {
+        for (int i = 0; i < n_batch; i++) {
+            out_stats[i].generated_bytes = gen_cnt[i];
+            out_stats[i].decode_s = t1 - t0;
+        }
+    }
+
+    free(done); free(gen_cnt); free(max_new); free(act_sts); free(act_gp); free(act_map); free(act_cids);
     return 0;
 }

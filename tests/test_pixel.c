@@ -285,6 +285,88 @@ int test_pixel_core_board(void) {
             printf("  [INFO] Q8_0 quality: heldout_nll=%.6f (BF16=%.6f, delta=%.6f)\n",
                    q8_nll, got_nll, nll_delta);
             EXPECT(nll_delta < 0.05, "Q8_0 heldout NLL drift too high: %.6f", nll_delta);
+
+            /* Verify lossless PLD + exact KV rollback across all patch alignments */
+            const char *rep =
+                "The quick brown fox jumps over the lazy dog. "
+                "The quick brown fox jumps over the lazy dog. "
+                "The quick brown fox jumps over the lazy dog. ";
+            uint8_t ar_out[64], pld_out[64];
+            TriPiPixelGenParams gp_ar, gp_pld;
+            tripi_pixel_gen_params_default(&gp_ar);
+            gp_ar.max_new_bytes = 48; gp_ar.temperature = 0.0f; gp_ar.use_pld = 0;
+            gp_pld = gp_ar; gp_pld.use_pld = 1;
+            TriPiPixelStats st_ar, st_pld;
+            int n_ar = tripi_pixel_generate(mq, stq, (const uint8_t *)rep, strlen(rep),
+                                            &gp_ar, ar_out, sizeof(ar_out), NULL, NULL, &st_ar);
+            int n_pld = tripi_pixel_generate(mq, stq, (const uint8_t *)rep, strlen(rep),
+                                             &gp_pld, pld_out, sizeof(pld_out), NULL, NULL, &st_pld);
+            EXPECT(n_ar == n_pld && memcmp(ar_out, pld_out, (size_t)n_ar) == 0,
+                   "PLD must be 100%% byte-identical to autoregressive (n_ar=%d n_pld=%d)", n_ar, n_pld);
+
+            /* Explicit verify() mismatch rollback at every byte alignment 0..5 */
+            for (int align = 0; align < 6; align++) {
+                const uint8_t base_p[13] = "Hello world!";
+                size_t bp_len = (size_t)(6 + align);
+                uint8_t ref_b[24], got_b[24];
+                gp_ar.max_new_bytes = 18;
+                int nr = tripi_pixel_generate(mq, stq, base_p, bp_len, &gp_ar, ref_b, sizeof(ref_b), NULL, NULL, NULL);
+                EXPECT(nr >= 12, "verify ref align %d", align);
+                /* Feed a 12-byte draft where byte 2 is intentionally corrupted */
+                uint8_t bad_draft[12];
+                memcpy(bad_draft, ref_b, 12);
+                bad_draft[2] ^= 0x01;
+                EXPECT(tripi_pixel_prefill(mq, stq, base_p, bp_len) == 0, "verify prefill %d", align);
+                size_t n_acc = 0;
+                int eos = 0;
+                EXPECT(tripi_pixel_verify(mq, stq, bad_draft, 12, &gp_ar, got_b, &n_acc, &eos) == 0,
+                       "verify call %d", align);
+                EXPECT(n_acc == 3 && memcmp(got_b, ref_b, 3) == 0,
+                       "verify rollback align %d: n_acc=%zu", align, n_acc);
+                /* Continue autoregressively for remaining bytes and confirm exact match */
+                for (int k = 3; k < nr; k++) {
+                    int cid = -1;
+                    EXPECT(tripi_pixel_step(mq, stq, &gp_ar, &cid) == 0, "post-rollback step");
+                    EXPECT(cid == (int)ref_b[k], "post-rollback mismatch align %d k=%d got=%d ref=%d",
+                           align, k, cid, (int)ref_b[k]);
+                }
+            }
+
+            /* Verify Q8_0 stage-grouped batching matches single-stream across mixed prompt lengths */
+            const uint8_t *bprompts[4] = {
+                (const uint8_t *)"",
+                (const uint8_t *)"The",
+                (const uint8_t *)"Hello",
+                (const uint8_t *)"User: What is the capital of France?\nAssistant: "
+            };
+            size_t bplens[4] = { 0, 3, 5, 48 };
+            TriPiPixelState *bsts[4];
+            uint8_t bout[4][32], bref[4][32];
+            uint8_t *bouts[4] = { bout[0], bout[1], bout[2], bout[3] };
+            size_t bcaps[4] = { 32, 32, 32, 32 };
+            TriPiPixelGenParams bgps[4];
+            TriPiPixelStats bstats_q8[4];
+            int ref_lens[4];
+            for (int bi = 0; bi < 4; bi++) {
+                bsts[bi] = tripi_pixel_state_create(mq);
+                tripi_pixel_gen_params_default(&bgps[bi]);
+                bgps[bi].max_new_bytes = 24;
+                bgps[bi].temperature = 0.0f;
+                bgps[bi].use_pld = 0;
+                ref_lens[bi] = tripi_pixel_generate(mq, stq, bprompts[bi], bplens[bi],
+                                                    &bgps[bi], bref[bi], 32, NULL, NULL, NULL);
+            }
+            EXPECT(tripi_pixel_generate_batch(mq, bsts, bprompts, bplens, bgps, 4,
+                                              bouts, bcaps, bstats_q8) == 0,
+                   "Q8_0 generate_batch");
+            for (int bi = 0; bi < 4; bi++) {
+                EXPECT(bstats_q8[bi].generated_bytes == ref_lens[bi],
+                       "batch stream %d len got=%d ref=%d", bi, bstats_q8[bi].generated_bytes, ref_lens[bi]);
+                EXPECT(memcmp(bout[bi], bref[bi], (size_t)ref_lens[bi]) == 0,
+                       "batch stream %d byte mismatch vs single-stream", bi);
+                tripi_pixel_state_destroy(bsts[bi]);
+            }
+
             tripi_pixel_state_destroy(stq);
             tripi_pixel_destroy(mq);
         }

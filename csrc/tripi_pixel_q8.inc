@@ -334,7 +334,8 @@ static inline void px_q8_pack_x_pairs(const int8_t *xq_mat, int M, int K_pad,
 }
 
 /* Row-sliced Q8_0 I8MM SMMLA GEMM: Y[M, N_log] = X[M, K_pad] @ W[N_pad, K_pad]^T + bias[N_log]
- * Computes rows [r0, r1) (multiples of 4) for up to M <= 8 at a time. */
+ * Computes rows [r0, r1) (multiples of 4) for arbitrary M, keeping each 4-row weight strip
+ * in L1 across all M-tiles (no repeated weight streaming!). */
 static void px_q8_gemm_smmla_rows(const PxQ8Mat * restrict wm, const float * restrict bias,
                                   const int8_t * restrict x_pairs, const float * restrict xs_mat,
                                   float * restrict y_mat, int M, int r0, int r1) {
@@ -344,30 +345,44 @@ static void px_q8_gemm_smmla_rows(const PxQ8Mat * restrict wm, const float * res
     int mpairs = (M + 1) / 2;
 
 #if defined(__ARM_FEATURE_MATMUL_INT8)
-    for (int mp_base = 0; mp_base < mpairs; mp_base += 4) {
-        int cur_mp = mpairs - mp_base;
-        if (cur_mp > 4) cur_mp = 4;
-        int m_base = mp_base * 2;
-        int m_end = m_base + cur_mp * 2;
-        if (m_end > M) m_end = M;
-        int cur_M = m_end - m_base;
+    for (int n = r0; n < r1; n += 4) {
+        const int8_t *w0 = wm->wq + (size_t)(n + 0) * (size_t)K_pad;
+        const int8_t *w1 = wm->wq + (size_t)(n + 1) * (size_t)K_pad;
+        const int8_t *w2 = wm->wq + (size_t)(n + 2) * (size_t)K_pad;
+        const int8_t *w3 = wm->wq + (size_t)(n + 3) * (size_t)K_pad;
+        const float  *ws = wm->ws + (size_t)(n / 4) * (size_t)ng * 4u;
 
-        const int8_t *xp0 = x_pairs + (size_t)(mp_base + 0) * (size_t)ng * 64u;
-        const int8_t *xp1 = (cur_mp >= 2) ? (xp0 + (size_t)ng * 64u) : xp0;
-        const int8_t *xp2 = (cur_mp >= 3) ? (xp1 + (size_t)ng * 64u) : xp0;
-        const int8_t *xp3 = (cur_mp >= 4) ? (xp2 + (size_t)ng * 64u) : xp0;
+        float b0 = (bias && n + 0 < N_log) ? bias[n + 0] : 0.0f;
+        float b1 = (bias && n + 1 < N_log) ? bias[n + 1] : 0.0f;
+        float b2 = (bias && n + 2 < N_log) ? bias[n + 2] : 0.0f;
+        float b3 = (bias && n + 3 < N_log) ? bias[n + 3] : 0.0f;
 
-        for (int n = r0; n < r1; n += 4) {
-            const int8_t *w0 = wm->wq + (size_t)(n + 0) * (size_t)K_pad;
-            const int8_t *w1 = wm->wq + (size_t)(n + 1) * (size_t)K_pad;
-            const int8_t *w2 = wm->wq + (size_t)(n + 2) * (size_t)K_pad;
-            const int8_t *w3 = wm->wq + (size_t)(n + 3) * (size_t)K_pad;
-            const float  *ws = wm->ws + (size_t)(n / 4) * (size_t)ng * 4u;
+        for (int mp_base = 0; mp_base < mpairs; mp_base += 4) {
+            int cur_mp = mpairs - mp_base;
+            if (cur_mp > 4) cur_mp = 4;
+            int m_base = mp_base * 2;
+            int m_end = m_base + cur_mp * 2;
+            if (m_end > M) m_end = M;
+            int cur_M = m_end - m_base;
+
+            const int8_t *xp0 = x_pairs + (size_t)(mp_base + 0) * (size_t)ng * 64u;
+            const int8_t *xp1 = (cur_mp >= 2) ? (xp0 + (size_t)ng * 64u) : xp0;
+            const int8_t *xp2 = (cur_mp >= 3) ? (xp1 + (size_t)ng * 64u) : xp0;
+            const int8_t *xp3 = (cur_mp >= 4) ? (xp2 + (size_t)ng * 64u) : xp0;
 
             float32x4_t f0a = vdupq_n_f32(0.0f), f0b = vdupq_n_f32(0.0f);
             float32x4_t f1a = vdupq_n_f32(0.0f), f1b = vdupq_n_f32(0.0f);
             float32x4_t f2a = vdupq_n_f32(0.0f), f2b = vdupq_n_f32(0.0f);
             float32x4_t f3a = vdupq_n_f32(0.0f), f3b = vdupq_n_f32(0.0f);
+
+            const float *xs00 = xs_mat + (size_t)(m_base + 0) * (size_t)ng;
+            const float *xs01 = (m_base + 1 < M) ? (xs00 + ng) : xs00;
+            const float *xs10 = (cur_mp >= 2) ? (xs_mat + (size_t)(m_base + 2) * (size_t)ng) : xs00;
+            const float *xs11 = (m_base + 3 < M) ? (xs10 + ng) : xs10;
+            const float *xs20 = (cur_mp >= 3) ? (xs_mat + (size_t)(m_base + 4) * (size_t)ng) : xs00;
+            const float *xs21 = (m_base + 5 < M) ? (xs20 + ng) : xs20;
+            const float *xs30 = (cur_mp >= 4) ? (xs_mat + (size_t)(m_base + 6) * (size_t)ng) : xs00;
+            const float *xs31 = (m_base + 7 < M) ? (xs30 + ng) : xs30;
 
             for (int g = 0; g < ng; g++) {
                 int k = g * 32;
@@ -376,73 +391,75 @@ static void px_q8_gemm_smmla_rows(const PxQ8Mat * restrict wm, const float * res
                 int32x4_t c2a = vdupq_n_s32(0), c2b = vdupq_n_s32(0);
                 int32x4_t c3a = vdupq_n_s32(0), c3b = vdupq_n_s32(0);
 
-                for (int c = 0; c < 4; c++) {
-                    int kc = k + c * 8;
-                    int8x16_t a01 = vcombine_s8(vld1_s8(w0 + kc), vld1_s8(w1 + kc));
-                    int8x16_t a23 = vcombine_s8(vld1_s8(w2 + kc), vld1_s8(w3 + kc));
-                    size_t xoff = (size_t)g * 64u + (size_t)c * 16u;
+                /* 2x 16-byte loads per weight row -> 4x 8-byte chunks */
+                int8x16_t r0l = vld1q_s8(w0 + k),      r0h = vld1q_s8(w0 + k + 16);
+                int8x16_t r1l = vld1q_s8(w1 + k),      r1h = vld1q_s8(w1 + k + 16);
+                int8x16_t r2l = vld1q_s8(w2 + k),      r2h = vld1q_s8(w2 + k + 16);
+                int8x16_t r3l = vld1q_s8(w3 + k),      r3h = vld1q_s8(w3 + k + 16);
 
-                    int8x16_t b0 = vld1q_s8(xp0 + xoff);
-                    c0a = vmmlaq_s32(c0a, a01, b0);
-                    c0b = vmmlaq_s32(c0b, a23, b0);
-                    if (cur_mp >= 2) {
-                        int8x16_t b1 = vld1q_s8(xp1 + xoff);
-                        c1a = vmmlaq_s32(c1a, a01, b1);
-                        c1b = vmmlaq_s32(c1b, a23, b1);
-                    }
-                    if (cur_mp >= 3) {
-                        int8x16_t b2 = vld1q_s8(xp2 + xoff);
-                        c2a = vmmlaq_s32(c2a, a01, b2);
-                        c2b = vmmlaq_s32(c2b, a23, b2);
-                    }
-                    if (cur_mp >= 4) {
-                        int8x16_t b3 = vld1q_s8(xp3 + xoff);
-                        c3a = vmmlaq_s32(c3a, a01, b3);
-                        c3b = vmmlaq_s32(c3b, a23, b3);
-                    }
+                int8x16_t a01_0 = vcombine_s8(vget_low_s8(r0l),  vget_low_s8(r1l));
+                int8x16_t a01_1 = vcombine_s8(vget_high_s8(r0l), vget_high_s8(r1l));
+                int8x16_t a01_2 = vcombine_s8(vget_low_s8(r0h),  vget_low_s8(r1h));
+                int8x16_t a01_3 = vcombine_s8(vget_high_s8(r0h), vget_high_s8(r1h));
+
+                int8x16_t a23_0 = vcombine_s8(vget_low_s8(r2l),  vget_low_s8(r3l));
+                int8x16_t a23_1 = vcombine_s8(vget_high_s8(r2l), vget_high_s8(r3l));
+                int8x16_t a23_2 = vcombine_s8(vget_low_s8(r2h),  vget_low_s8(r3h));
+                int8x16_t a23_3 = vcombine_s8(vget_high_s8(r2h), vget_high_s8(r3h));
+
+                size_t xoff = (size_t)g * 64u;
+                int8x16_t b0_0 = vld1q_s8(xp0 + xoff +  0), b0_1 = vld1q_s8(xp0 + xoff + 16);
+                int8x16_t b0_2 = vld1q_s8(xp0 + xoff + 32), b0_3 = vld1q_s8(xp0 + xoff + 48);
+                c0a = vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(c0a, a01_0, b0_0), a01_1, b0_1), a01_2, b0_2), a01_3, b0_3);
+                c0b = vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(c0b, a23_0, b0_0), a23_1, b0_1), a23_2, b0_2), a23_3, b0_3);
+
+                if (cur_mp >= 2) {
+                    int8x16_t b1_0 = vld1q_s8(xp1 + xoff +  0), b1_1 = vld1q_s8(xp1 + xoff + 16);
+                    int8x16_t b1_2 = vld1q_s8(xp1 + xoff + 32), b1_3 = vld1q_s8(xp1 + xoff + 48);
+                    c1a = vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(c1a, a01_0, b1_0), a01_1, b1_1), a01_2, b1_2), a01_3, b1_3);
+                    c1b = vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(c1b, a23_0, b1_0), a23_1, b1_1), a23_2, b1_2), a23_3, b1_3);
+                }
+                if (cur_mp >= 3) {
+                    int8x16_t b2_0 = vld1q_s8(xp2 + xoff +  0), b2_1 = vld1q_s8(xp2 + xoff + 16);
+                    int8x16_t b2_2 = vld1q_s8(xp2 + xoff + 32), b2_3 = vld1q_s8(xp2 + xoff + 48);
+                    c2a = vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(c2a, a01_0, b2_0), a01_1, b2_1), a01_2, b2_2), a01_3, b2_3);
+                    c2b = vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(c2b, a23_0, b2_0), a23_1, b2_1), a23_2, b2_2), a23_3, b2_3);
+                }
+                if (cur_mp >= 4) {
+                    int8x16_t b3_0 = vld1q_s8(xp3 + xoff +  0), b3_1 = vld1q_s8(xp3 + xoff + 16);
+                    int8x16_t b3_2 = vld1q_s8(xp3 + xoff + 32), b3_3 = vld1q_s8(xp3 + xoff + 48);
+                    c3a = vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(c3a, a01_0, b3_0), a01_1, b3_1), a01_2, b3_2), a01_3, b3_3);
+                    c3b = vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(c3b, a23_0, b3_0), a23_1, b3_1), a23_2, b3_2), a23_3, b3_3);
                 }
 
-                /* cXa lanes: [row0*m0, row0*m1, row1*m0, row1*m1] */
-                float ws0 = ws[(size_t)g * 4u + 0u];
-                float ws1 = ws[(size_t)g * 4u + 1u];
-                float ws2 = ws[(size_t)g * 4u + 2u];
-                float ws3 = ws[(size_t)g * 4u + 3u];
-                float32x4_t w01 = { ws0, ws0, ws1, ws1 };
-                float32x4_t w23 = { ws2, ws2, ws3, ws3 };
+                float32x4_t wv = vld1q_f32(ws + (size_t)g * 4u);
+                float32x4_t w01 = vzip1q_f32(wv, wv); /* [ws0, ws0, ws1, ws1] */
+                float32x4_t w23 = vzip2q_f32(wv, wv); /* [ws2, ws2, ws3, ws3] */
 
-                float x00 = xs_mat[(size_t)(m_base + 0) * (size_t)ng + (size_t)g];
-                float x01 = (m_base + 1 < M) ? xs_mat[(size_t)(m_base + 1) * (size_t)ng + (size_t)g] : x00;
-                float32x4_t sx0 = { x00, x01, x00, x01 };
+                float32x2_t p0 = vset_lane_f32(xs01[g], vdup_n_f32(xs00[g]), 1);
+                float32x4_t sx0 = vcombine_f32(p0, p0);
                 f0a = vfmaq_f32(f0a, vcvtq_f32_s32(c0a), vmulq_f32(w01, sx0));
                 f0b = vfmaq_f32(f0b, vcvtq_f32_s32(c0b), vmulq_f32(w23, sx0));
 
                 if (cur_mp >= 2) {
-                    float x10 = xs_mat[(size_t)(m_base + 2) * (size_t)ng + (size_t)g];
-                    float x11 = (m_base + 3 < M) ? xs_mat[(size_t)(m_base + 3) * (size_t)ng + (size_t)g] : x10;
-                    float32x4_t sx1 = { x10, x11, x10, x11 };
+                    float32x2_t p1 = vset_lane_f32(xs11[g], vdup_n_f32(xs10[g]), 1);
+                    float32x4_t sx1 = vcombine_f32(p1, p1);
                     f1a = vfmaq_f32(f1a, vcvtq_f32_s32(c1a), vmulq_f32(w01, sx1));
                     f1b = vfmaq_f32(f1b, vcvtq_f32_s32(c1b), vmulq_f32(w23, sx1));
                 }
                 if (cur_mp >= 3) {
-                    float x20 = xs_mat[(size_t)(m_base + 4) * (size_t)ng + (size_t)g];
-                    float x21 = (m_base + 5 < M) ? xs_mat[(size_t)(m_base + 5) * (size_t)ng + (size_t)g] : x20;
-                    float32x4_t sx2 = { x20, x21, x20, x21 };
+                    float32x2_t p2 = vset_lane_f32(xs21[g], vdup_n_f32(xs20[g]), 1);
+                    float32x4_t sx2 = vcombine_f32(p2, p2);
                     f2a = vfmaq_f32(f2a, vcvtq_f32_s32(c2a), vmulq_f32(w01, sx2));
                     f2b = vfmaq_f32(f2b, vcvtq_f32_s32(c2b), vmulq_f32(w23, sx2));
                 }
                 if (cur_mp >= 4) {
-                    float x30 = xs_mat[(size_t)(m_base + 6) * (size_t)ng + (size_t)g];
-                    float x31 = (m_base + 7 < M) ? xs_mat[(size_t)(m_base + 7) * (size_t)ng + (size_t)g] : x30;
-                    float32x4_t sx3 = { x30, x31, x30, x31 };
+                    float32x2_t p3 = vset_lane_f32(xs31[g], vdup_n_f32(xs30[g]), 1);
+                    float32x4_t sx3 = vcombine_f32(p3, p3);
                     f3a = vfmaq_f32(f3a, vcvtq_f32_s32(c3a), vmulq_f32(w01, sx3));
                     f3b = vfmaq_f32(f3b, vcvtq_f32_s32(c3b), vmulq_f32(w23, sx3));
                 }
             }
-
-            float b0 = (bias && n + 0 < N_log) ? bias[n + 0] : 0.0f;
-            float b1 = (bias && n + 1 < N_log) ? bias[n + 1] : 0.0f;
-            float b2 = (bias && n + 2 < N_log) ? bias[n + 2] : 0.0f;
-            float b3 = (bias && n + 3 < N_log) ? bias[n + 3] : 0.0f;
 
             float ta[4][4], tb[4][4];
             vst1q_f32(ta[0], f0a); vst1q_f32(tb[0], f0b);
