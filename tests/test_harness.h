@@ -79,5 +79,8 @@ int test_smol_engine_batched_ckpt(void);
 int test_smol_serve_template_and_tools(void);
 int test_smol_serve_tool_parse_and_stream(void);
 int test_smol_serve_sched_multiturn(void);
+/* pixelLM-10M core */
+int test_pixel_core_unit(void);
+int test_pixel_core_board(void);
 
 #endif /* TRIPI_TEST_HARNESS_H */
