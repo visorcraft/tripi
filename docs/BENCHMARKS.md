@@ -6,6 +6,24 @@ Compare the [Six-Model Expansion Scoreboard](#six-model-expansion-scoreboard-quo
 
 For models larger than RAM, see [NVMe streaming](NVME_STREAMING.md). For long prompts, see [RULER 128K](LONG_CONTEXT_AND_RECALL.md).
 
+## SmolSwarm-9B (32L GDN 3:1 + Gated Full-Attn + Vision + B=4 Batched)
+
+Measured on the 32 GB Orange Pi 6 Plus (`./scripts/perf_mode.sh on`, `2600 MHz` big cores, `1000 MHz` Mali-G720 GPU, isolated subprocess per target, `4/4` PASS, `0` skipped, `0` failed, `0` NPU fallbacks) via `./build/tripi-bench --runs 1 --geomean --filter smolswarm-9b` in [`bench/scoreboard.json`](../bench/scoreboard.json) (`Q8_0` KV auto-default, `dense-q4t` `TNPU0002` with `ff_npu=5632, attn_npu=4096, wo_npu=1536`, Mali-G720 `gpu_head_frac=0.25`):
+
+| Target | `pp512` (tok/s) | Warm TTFT | `tg128` (`diverse_512`) | `tg128` GeoMean | Prose / Code / Math (`tau_gm`) | NPU Jobs / GPU | RSS + WBUF (MiB) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `smolswarm-9b-cpu-plain` (`Q8_0` KV) | `31.78` | `16.11 s` | `7.66` | `7.67` | `7.69 / 7.69 / 7.61` (`1.00`) | `0 / 0` | `5,185 + 0` |
+| `smolswarm-9b-cpu-spec` (CPU + PLD) | `31.79` | `16.11 s` | `8.12*` | `7.71*` | `7.69 / 7.89 / 7.56` (`1.03`) | `0 / 0` | `5,248 + 0` |
+| `smolswarm-9b-accel-plain` (3-Way NPU+GPU) | **`45.97`** (`+44.7%`) | **`11.14 s`** | `8.89` (`+16.1%`) | `8.97` (`+16.9%`) | `8.98 / 8.97 / 8.96` (`1.00`) | `8,768 / 128` | `3,912 + 1,600` |
+| `smolswarm-9b-accel-spec` (3-Way NPU+GPU+PLD) | **`45.91`** (`+44.5%`) | `11.15 s` | **`9.37*`** (`+22.3%`) | **`9.15*`** (`+19.3%`) | `8.90 / 9.54 / 9.01` (`1.05`) | `8,064 / 117` | `3,984 + 1,600` |
+
+Additional SmolSwarm-9B engine measurements (`SmolSwarm-9B-Q4_K_M.gguf` unless noted):
+- **3-Way NPU + Mali-G720 GPU Head + PLD:** Rebalancing `TNPU0002` to `ff_npu=5632, attn_npu=4096, wo_npu=1536` cuts exposed NPU wait by `~5x` (`2.72 s -> 0.54 s`), lifting `pp512` by `+44.7%` (`31.78 -> 45.97 tok/s`), chat `tg128` GeoMean by `+19.3%` (`7.67 -> 9.15* tok/s`, `10.86* tok/s` on repetitive code-refactoring prompts), and reducing host RSS by `1.27 GiB` (`5,185 -> 3,912 MiB` + `1,600 MiB` WBUF). Published `SmolSwarm-9B-{Q4_K_M,Q8_0}.gguf` files ship 427 tensors (no embedded `blk.32` MTP layer), so `*-spec` uses lossless Two-Level PLD (`--pld`).
+- **Q4_K_M vs Q8_0 (CPU plain, `8x A720`):** `Q4_K_M` runs `7.67 tok/s` in `5,116 MiB` RSS vs `Q8_0` at `4.58 tok/s` in `8,301 MiB` RSS.
+- **Batched `B=4` decode & GDN+KV turn checkpoints (`tripi_engine_batch_forward`):** `20.08 agg tok/s` on CPU (100% bit-exact vs single-stream) and **`23.20 agg tok/s`** on NPU+GPU (`3.03x` single-stream CPU plain), with `50.76 MiB` serialized GDN+KV turn-boundary checkpoints and exact rollback on partial verify.
+- **128K context (`--tmax 131072 --kv-type q8_0`):** Only `8` of `32` layers hold KV, requiring `2,176 MiB` (`2.125 GiB`) KV and `6,064 MiB` total RSS (`0` NPU fallbacks).
+- **Vision (`mmproj-BF16.gguf`):** `43.14 tok/s` prefill (`603` tokens), `7.96 tok/s` decode, `0` NPU fallbacks, exact OCR on `smolswarm-banner.png`.
+
 ## Six-Model Expansion Scoreboard (Quokka 40B, Nanbeige4.3, LFM3, Nemotron Bolt E4B, FLUNG-8B, ZAYA1.5)
 
 Measured on the 32 GB Orange Pi 6 Plus (`./scripts/perf_mode.sh on`, `2600 MHz` big cores, `1000 MHz` Mali-G720 GPU, isolated subprocess per target, `16/16` PASS, `0` skipped, `0` failed, `0` NPU fallbacks) via `./build/tripi-bench --runs 1 --geomean` in [`bench/scoreboard.json`](../bench/scoreboard.json):

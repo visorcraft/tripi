@@ -145,6 +145,18 @@ All GGUF metadata loading, single/multi-shard mmap, BPE/SPM tokenization, chat t
 ./build/tripi-cli -m /path/to/Zaya1.5-8B-Diffusion-Q4_K_M.gguf --chat -p "Hello!" -n 128
 # Optional lossless ZAYA1.5 parallel single_forward mode:
 # ./build/tripi-cli -m /path/to/Zaya1.5-8B-Diffusion-Q4_K_M.gguf --draft-heads /path/to/draft-heads.safetensors --chat -p "Hello!" -n 128
+
+# 11. Run SmolSwarm-9B (32L GDN 3:1 + Vision, auto Q8_0 KV) with 3-Way NPU + Mali-G720 GPU Head + PLD
+./build/tripi-cli \
+  -m /path/to/smolswarm-9b/SmolSwarm-9B-Q4_K_M.gguf \
+  --npu-cache /path/to/smolswarm-9b/npu-q4t \
+  --gpu-head-frac 0.25 --pld --tmax 131072 --chat \
+  -p "Write a C function to reverse a linked list." -n 128
+# Optional vision with mmproj-BF16.gguf:
+./build/tripi-cli \
+  -m /path/to/smolswarm-9b/SmolSwarm-9B-Q4_K_M.gguf \
+  --mmproj /path/to/smolswarm-9b/mmproj-BF16.gguf \
+  --image /path/to/image.png --chat -p "What text is shown in this image?" -n 64
 ```
 
 ---
@@ -171,7 +183,11 @@ Pack GGUF weights for MoE, Dense-27B, or Gemma 4 in Pure C (`build/tripi-pack-np
 ./build/tripi-pack-npu -m /path/to/model.gguf -o /path/to/model-npu --mode moe-q4m --split-e 128 --threads 8
 ./build/tripi-build-tnpu --mode moe --cache /path/to/model-npu
 
-# 2. Dense-27B (Qwen3.8-27B dense-q4t, or Bonsai 2.5 / Loyal 6GB dense-tern) + TNPU0002 graph bundle:
+# 2. Dense-27B / SmolSwarm-9B (Qwen3.8-27B / SmolSwarm-9B dense-q4t, or Bonsai 2.5 / Loyal 6GB dense-tern) + TNPU0002 graph bundle:
+#    SmolSwarm-9B (Q4_K_M, balanced 5632/4096/1536 split for single-stream + B=4 batched decode):
+./build/tripi-pack-npu --mode dense-q4t -m /path/to/smolswarm-9b/SmolSwarm-9B-Q4_K_M.gguf \
+  -o /path/to/smolswarm-9b/npu-q4t --ff-npu 5632 --attn-npu 4096 --wo-npu 1536
+./build/tripi-build-tnpu --mode dense27b --cache /path/to/smolswarm-9b/npu-q4t --geoms 1,2,4,6,8,12,24,48,96
 #    Qwen3.8-27B (Q4_K_M / Q4_K_S / etc.):
 ./build/tripi-pack-npu -m /path/to/Qwen3.8-27B-UD-Q4_K_M.gguf -o /path/to/qwen38-npu \
   --mode dense-q4t --ff-npu 9984 --attn-npu 6144 --threads 8
