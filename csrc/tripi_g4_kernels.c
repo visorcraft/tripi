@@ -10,7 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const char *G4_CL_PRELUDE =
+static const char *V3_CL_PRELUDE_HEAD =
     "typedef float float8 __attribute__((__vector_size__(32)));\n"
     "typedef int int8v __attribute__((__vector_size__(32)));\n"
     "typedef short short16 __attribute__((__vector_size__(32)));\n"
@@ -31,9 +31,13 @@ static const char *G4_CL_PRELUDE =
     "#define VSCAL2(x, n) __builtin_aipu_scal2_tfp32_tfp32_pw((x), (x), (n), ALL)\n"
     "#define BC(v)      ((float8){(v), (v), (v), (v), (v), (v), (v), (v)})\n"
     "#define CVT16(lo, hi) __builtin_aipu_cvtd_tfp16_tfp32_tfp32((lo), (hi))\n"
-    "#define F8(a, b) __builtin_shufflevector((a), (b), 0, 1, 2, 3, 4, 5, 6, 7)\n"
+    "#define F8(a, b) __builtin_shufflevector((a), (b), 0, 1, 2, 3, 4, 5, 6, 7)\n";
+
+static const char *G4_CL_PRELUDE_Z =
     "#define ZL(a, b) __builtin_shufflevector((a), (b), 0, 8, 1, 9, 2, 10, 3, 11)\n"
-    "#define ZH(a, b) __builtin_shufflevector((a), (b), 4, 12, 5, 13, 6, 14, 7, 15)\n"
+    "#define ZH(a, b) __builtin_shufflevector((a), (b), 4, 12, 5, 13, 6, 14, 7, 15)\n";
+
+static const char *V3_CL_PRELUDE_DMA =
     "#define LSRAM_BASE 0xFA000000\n"
     "#define LSF(off) ((__global float*)(LSRAM_BASE + (off)))\n"
     "#define LSH(off) ((__global half*)(LSRAM_BASE + (off)))\n"
@@ -43,7 +47,9 @@ static const char *G4_CL_PRELUDE =
     "#define DMA_WAIT_ALL() __builtin_aipu_wfe_inter(0, 2)\n"
     "#define DESC(d, i) ((int)(d) + 64 * (i))\n"
     "#define ROWS2(a, b) ((float8){(a), (a), (a), (a), (b), (b), (b), (b)})\n"
-    "#define NOUNROLL _Pragma(\"clang loop unroll(disable)\")\n"
+    "#define NOUNROLL _Pragma(\"clang loop unroll(disable)\")\n";
+
+static const char *G4_CL_PRELUDE_REDUCE =
     "static inline __attribute__((always_inline)) float hsum8(float8 v) {\n"
     "  return v[0] + v[1] + v[2] + v[3] + v[4] + v[5] + v[6] + v[7];\n"
     "}\n"
@@ -54,7 +60,7 @@ static const char *G4_CL_PRELUDE =
     "  return m;\n"
     "}\n";
 
-static const char *G4_CL_EXP_GELU =
+static const char *V3_CL_EXP2_D4 =
     "static inline __attribute__((always_inline)) float8 exp2_d4(float8 t) {\n"
     "  t = VMAX(t, BC(-126.0f)); t = VMIN(t, BC(126.0f));\n"
     "  float8 k = VRINT(t); float8 f = t - k;\n"
@@ -62,12 +68,117 @@ static const char *G4_CL_EXP_GELU =
     "  p = p * f + BC(5.550411e-2f); p = p * f + BC(2.402265e-1f);\n"
     "  p = p * f + BC(6.931472e-1f); p = p * f + BC(1.0f);\n"
     "  return VSCAL2(p, VI(k));\n"
-    "}\n"
+    "}\n";
+
+static const char *G4_CL_GELU =
     "static inline __attribute__((always_inline)) float8 gl(float8 u, float8 q) {\n"
     "  float8 z = u + BC(0.044715f) * u * u * u;\n"
     "  float8 e = exp2_d4(BC(-2.302208198546288f) * z);\n"
     "  return u * VRCP(BC(1.0f) + e) * q;\n"
     "}\n";
+
+void tripi_v3_cl_append_prelude(TriPiV3Sb *sb, bool with_g4_ext) {
+    tripi_v3_sb_puts(sb, V3_CL_PRELUDE_HEAD);
+    if (with_g4_ext) tripi_v3_sb_puts(sb, G4_CL_PRELUDE_Z);
+    tripi_v3_sb_puts(sb, V3_CL_PRELUDE_DMA);
+    if (with_g4_ext) tripi_v3_sb_puts(sb, G4_CL_PRELUDE_REDUCE);
+}
+
+void tripi_v3_cl_append_exp2_d4(TriPiV3Sb *sb) {
+    tripi_v3_sb_puts(sb, V3_CL_EXP2_D4);
+}
+
+void tripi_v3_cl_append_rms_a32f_compact_raw_body(TriPiV3Sb *sb, int nsl, int x0,
+                                                  int xs, int o0, int ob, int iqr) {
+    tripi_v3_sb_printf(sb,
+        "  if (core_id < %d) {\n"
+        "    int nk = (%d - core_id + 11) / 12;\n"
+        "    { int s_ = core_id; DMA_FILL(0, DESC(desc, 0), %d, (int)(x + s_ * 128)); }\n"
+        "    NOUNROLL for (int k = 0; k < nk; k++) {\n"
+        "      int p = k & 1;\n"
+        "      if (k + 1 < nk) {\n"
+        "        int s_ = core_id + (k + 1) * 12;\n"
+        "        if (p == 0) DMA_FILL(1, DESC(desc, 0), %d, (int)(x + s_ * 128));\n"
+        "        else        DMA_FILL(0, DESC(desc, 0), %d, (int)(x + s_ * 128));\n"
+        "      }\n"
+        "      if (p == 0) DMA_WAIT(0); else DMA_WAIT(1);\n"
+        "      if (k >= 2) { if (p == 0) DMA_WAIT(2); else DMA_WAIT(3); }\n"
+        "      __global float* X = LSF(%d) + p * %d;\n"
+        "      __global half*  O = LSH(%d) + p * %d;\n"
+        "      NOUNROLL for (int i = 0; i < %d; i++) {\n"
+        "        __global float* x0 = X + (4 * i) * 128;\n"
+        "        NOUNROLL for (int kq = 0; kq < 32; kq++) {\n"
+        "          float8 t01 = F8(*(__global float4*)(x0 + 4 * kq), *(__global float4*)(x0 + 128 + 4 * kq));\n"
+        "          float8 t23 = F8(*(__global float4*)(x0 + 256 + 4 * kq), *(__global float4*)(x0 + 384 + 4 * kq));\n"
+        "          *(__global half16*)(O + (kq * %d + i) * 16) = CVT16(t01, t23);\n"
+        "        }\n"
+        "      }\n"
+        "      int sl = core_id + k * 12;\n"
+        "      if (p == 0) DMA_DRAIN(2, DESC(desc, 2), %d, (int)(out + sl * %d));\n"
+        "      else        DMA_DRAIN(3, DESC(desc, 2), %d, (int)(out + sl * %d));\n"
+        "    }\n"
+        "  }\n"
+        "  DMA_WAIT_ALL();\n",
+        nsl, nsl, x0, x0 + xs, x0, x0, xs / 4, o0, ob / 2, iqr, iqr,
+        o0, 512 * iqr, o0 + ob, 512 * iqr);
+}
+
+void tripi_v3_cl_append_gated_act_a32d_compact_body(TriPiV3Sb *sb, const char *act_fn,
+                                                    int nch, int up_j, int npr, int gb,
+                                                    int out0, int ob, int iqr) {
+    tripi_v3_sb_printf(sb,
+        "  if (core_id < %d) {\n"
+        "    int nk = (%d - core_id + 11) / 12;\n"
+        "    { int j0_ = 4 * core_id, ju_ = j0_ + %d;\n"
+        "      DMA_FILL(0, DESC(desc, 0), 0, (int)(ct + (j0_ / 3) * %d));\n"
+        "      DMA_FILL(2, DESC(desc, 0), %d, (int)(ct + (ju_ / 3) * %d)); }\n"
+        "    for (int k = 0; k < nk; k++) {\n"
+        "      int p = k & 1;\n"
+        "      if (k >= 2) { if (p == 0) DMA_WAIT(3); else DMA_WAIT(2); }\n"
+        "      if (k + 1 < nk) {\n"
+        "        int j0_ = 4 * (core_id + (k + 1) * 12), ju_ = j0_ + %d;\n"
+        "        if (p == 0) { DMA_FILL(1, DESC(desc, 0), %d, (int)(ct + (j0_ / 3) * %d)); DMA_FILL(3, DESC(desc, 0), %d, (int)(ct + (ju_ / 3) * %d)); }\n"
+        "        else        { DMA_FILL(0, DESC(desc, 0), 0, (int)(ct + (j0_ / 3) * %d)); DMA_FILL(2, DESC(desc, 0), %d, (int)(ct + (ju_ / 3) * %d)); }\n"
+        "      }\n"
+        "      if (p == 0) { DMA_WAIT(0); DMA_WAIT(2); } else { DMA_WAIT(1); DMA_WAIT(3); }\n"
+        "      if (k >= 1) {\n"
+        "        if (p == 0) DMA_DRAIN(2, DESC(desc, 1), %d, (int)(out + (core_id + (k - 1) * 12) * %d));\n"
+        "        else        DMA_DRAIN(3, DESC(desc, 1), %d, (int)(out + (core_id + (k - 1) * 12) * %d));\n"
+        "      }\n"
+        "      __global float* G = LSF(p * %d); __global float* U = G + %d; __global half* O = LSH(%d + p * %d);\n"
+        "      int j0 = 4 * (core_id + k * 12), ju0 = j0 + %d;\n"
+        "      for (int jj = 0; jj < 4; jj++) {\n"
+        "        int j = j0 + jj, ju = ju0 + jj;\n"
+        "        __global float* g = G + ((j / 3 - j0 / 3) * %d + j %% 3) * %d;\n"
+        "        __global float* q = U + ((ju / 3 - ju0 / 3) * %d + ju %% 3) * %d;\n"
+        "        for (int i = 0; i < %d; i++) for (int cq = 0; cq < 4; cq++) {\n"
+        "          __global float* gg = g + i * 64 + cq * 16; __global float* qq = q + i * 64 + cq * 16;\n"
+        "          float8 t01 = %s(*(__global float8*)(gg), *(__global float8*)(qq));\n"
+        "          float8 t23 = %s(*(__global float8*)(gg + 8), *(__global float8*)(qq + 8));\n"
+        "          *(__global half16*)(O + ((4 * jj + cq) * %d + i) * 16) = CVT16(t01, t23);\n"
+        "        }\n"
+        "      }\n"
+        "    }\n"
+        "    if ((nk - 1) & 1) DMA_DRAIN(1, DESC(desc, 1), %d, (int)(out + (core_id + (nk - 1) * 12) * %d));\n"
+        "    else              DMA_DRAIN(0, DESC(desc, 1), %d, (int)(out + (core_id + (nk - 1) * 12) * %d));\n"
+        "  }\n"
+        "  DMA_WAIT_ALL();\n",
+        nch, nch, up_j, npr * 192, gb, npr * 192,
+        up_j, 2 * gb, npr * 192, 3 * gb, npr * 192, npr * 192, gb, npr * 192,
+        out0 + ob, 256 * iqr, out0, 256 * iqr,
+        2 * gb, gb / 4, out0, ob, up_j,
+        npr, 64 * iqr, npr, 64 * iqr, iqr, act_fn, act_fn, iqr,
+        out0 + ob, 256 * iqr, out0, 256 * iqr);
+}
+
+static void sb_append_g4_prelude(TriPiV3Sb *sb) {
+    tripi_v3_cl_append_prelude(sb, true);
+}
+
+static void sb_append_g4_exp_gelu(TriPiV3Sb *sb) {
+    tripi_v3_cl_append_exp2_d4(sb);
+    tripi_v3_sb_puts(sb, G4_CL_GELU);
+}
 
 static const char *G4_CL_FMA16 =
     "static inline __attribute__((always_inline)) float8 FMAE(float8 acc, half16 a, half16 b) {\n"
@@ -174,7 +285,7 @@ int tripi_g4_emit_cpu_ack_cl(TriPiV3Image *out_img, uint8_t **out_desc, size_t *
     if (tripi_v3_desc_slots(ds, 1, out_desc, out_desc_len) != 0) return -1;
     TriPiV3Sb sb;
     tripi_v3_sb_init(&sb, 2048);
-    tripi_v3_sb_puts(&sb, G4_CL_PRELUDE);
+    sb_append_g4_prelude(&sb);
     tripi_v3_sb_puts(&sb,
         "__kernel void cpu_ack(__global int* restrict out, __global int* restrict desc, const int core_id) {\n"
         "  if (core_id == 0) {\n"
@@ -201,7 +312,7 @@ int tripi_g4_emit_rms_rec_cl(int c, int real, float eps,
 
     TriPiV3Sb sb;
     tripi_v3_sb_init(&sb, 4096);
-    tripi_v3_sb_puts(&sb, G4_CL_PRELUDE);
+    sb_append_g4_prelude(&sb);
     tripi_v3_sb_printf(&sb,
         "__kernel void rms_rec(__global float* restrict rec, __global float* restrict x, __global int* restrict desc, const int core_id) {\n"
         "  for (int r = core_id; r < %d; r += 12) {\n"
@@ -260,7 +371,7 @@ int tripi_g4_emit_rms_a32f_ex_cl(int c, int real, int nrb, int ks, bool norm, bo
 
         TriPiV3Sb sb;
         tripi_v3_sb_init(&sb, 8192);
-        tripi_v3_sb_puts(&sb, G4_CL_PRELUDE);
+        sb_append_g4_prelude(&sb);
         if (norm) {
             tripi_v3_sb_printf(&sb,
                 "__kernel void rms_a32f_nrb_norm(__global half* restrict out, __global float* restrict x, __global float* restrict w1, __global float* restrict rec, __global int* restrict desc%s, const int core_id) {\n"
@@ -339,7 +450,7 @@ int tripi_g4_emit_rms_a32f_ex_cl(int c, int real, int nrb, int ks, bool norm, bo
 
     TriPiV3Sb sb;
     tripi_v3_sb_init(&sb, 8192);
-    tripi_v3_sb_puts(&sb, G4_CL_PRELUDE);
+    sb_append_g4_prelude(&sb);
     if (norm) {
         tripi_v3_sb_printf(&sb,
             "__kernel void rms_a32f_norm(__global half* restrict out, __global float* restrict x, __global float* restrict w1, __global float* restrict rec, __global int* restrict desc%s, const int core_id) {\n"
@@ -386,39 +497,10 @@ int tripi_g4_emit_rms_a32f_ex_cl(int c, int real, int nrb, int ks, bool norm, bo
             o0, 512 * iqr, o0 + ob, 512 * iqr, req_tail);
     } else {
         tripi_v3_sb_printf(&sb,
-            "__kernel void rms_a32f_raw(__global half* restrict out, __global float* restrict x, __global int* restrict desc%s, const int core_id) {\n"
-            "  if (core_id < %d) {\n"
-            "    int nk = (%d - core_id + 11) / 12;\n"
-            "    { int s_ = core_id; DMA_FILL(0, DESC(desc, 0), %d, (int)(x + s_ * 128)); }\n"
-            "    NOUNROLL for (int k = 0; k < nk; k++) {\n"
-            "      int p = k & 1;\n"
-            "      if (k + 1 < nk) {\n"
-            "        int s_ = core_id + (k + 1) * 12;\n"
-            "        if (p == 0) DMA_FILL(1, DESC(desc, 0), %d, (int)(x + s_ * 128));\n"
-            "        else        DMA_FILL(0, DESC(desc, 0), %d, (int)(x + s_ * 128));\n"
-            "      }\n"
-            "      if (p == 0) DMA_WAIT(0); else DMA_WAIT(1);\n"
-            "      if (k >= 2) { if (p == 0) DMA_WAIT(2); else DMA_WAIT(3); }\n"
-            "      __global float* X = LSF(%d) + p * %d;\n"
-            "      __global half*  O = LSH(%d) + p * %d;\n"
-            "      NOUNROLL for (int i = 0; i < %d; i++) {\n"
-            "        __global float* x0 = X + (4 * i) * 128;\n"
-            "        NOUNROLL for (int kq = 0; kq < 32; kq++) {\n"
-            "          float8 t01 = F8(*(__global float4*)(x0 + 4 * kq), *(__global float4*)(x0 + 128 + 4 * kq));\n"
-            "          float8 t23 = F8(*(__global float4*)(x0 + 256 + 4 * kq), *(__global float4*)(x0 + 384 + 4 * kq));\n"
-            "          *(__global half16*)(O + (kq * %d + i) * 16) = CVT16(t01, t23);\n"
-            "        }\n"
-            "      }\n"
-            "      int sl = core_id + k * 12;\n"
-            "      if (p == 0) DMA_DRAIN(2, DESC(desc, 2), %d, (int)(out + sl * %d));\n"
-            "      else        DMA_DRAIN(3, DESC(desc, 2), %d, (int)(out + sl * %d));\n"
-            "    }\n"
-            "  }\n"
-            "  DMA_WAIT_ALL();\n"
-            "%s"
-            "}\n",
-            req_args, nsl, nsl, x0, x0 + xs, x0, x0, xs / 4, o0, ob / 2, iqr, iqr,
-            o0, 512 * iqr, o0 + ob, 512 * iqr, req_tail);
+            "__kernel void rms_a32f_raw(__global half* restrict out, __global float* restrict x, __global int* restrict desc%s, const int core_id) {\n",
+            req_args);
+        tripi_v3_cl_append_rms_a32f_compact_raw_body(&sb, nsl, x0, xs, o0, ob, iqr);
+        tripi_v3_sb_printf(&sb, "%s}\n", req_tail);
     }
     int rc = tripi_v3_compile_cl(sb.data, out_img, err, err_cap);
     tripi_v3_sb_free(&sb);
@@ -454,7 +536,7 @@ int tripi_g4_emit_pnres_cl(int c, int nrb, int real, float eps,
 
         TriPiV3Sb sb;
         tripi_v3_sb_init(&sb, 6144);
-        tripi_v3_sb_puts(&sb, G4_CL_PRELUDE);
+        sb_append_g4_prelude(&sb);
         tripi_v3_sb_printf(&sb,
             "__kernel void pnss_nrb(__global float* restrict ss, __global float* restrict ct, __global int* restrict desc, const int core_id) {\n"
             "  int g0 = core_id * %d / 12, g1 = (core_id + 1) * %d / 12;\n"
@@ -489,7 +571,7 @@ int tripi_g4_emit_pnres_cl(int c, int nrb, int real, float eps,
         if (rc != 0) return rc;
 
         tripi_v3_sb_init(&sb, 8192);
-        tripi_v3_sb_puts(&sb, G4_CL_PRELUDE);
+        sb_append_g4_prelude(&sb);
         if (tl) {
             tripi_v3_sb_printf(&sb,
                 "__kernel void pnap_nrb(__global float* restrict out, __global float* restrict x, __global float* restrict ct, __global float* restrict wv, __global float* restrict ss, __global int* restrict desc, const int core_id) {\n"
@@ -621,7 +703,7 @@ int tripi_g4_emit_pnres_cl(int c, int nrb, int real, float eps,
     if (tl) snprintf(tail_cond, sizeof(tail_cond), "if ((g0 + gg) * 48 + s * 16 < %d) ", c);
     TriPiV3Sb sb;
     tripi_v3_sb_init(&sb, 6144);
-    tripi_v3_sb_puts(&sb, G4_CL_PRELUDE);
+    sb_append_g4_prelude(&sb);
     tripi_v3_sb_printf(&sb,
         "__kernel void pnss(__global float* restrict ss, __global float* restrict ct, __global int* restrict desc, const int core_id) {\n"
         "  int g0 = core_id * %d / 12, g1 = (core_id + 1) * %d / 12, gn = g1 - g0;\n"
@@ -661,7 +743,7 @@ int tripi_g4_emit_pnres_cl(int c, int nrb, int real, float eps,
         snprintf(wd_expr, sizeof(wd_expr), "%d + gn - 1", w0);
     }
     tripi_v3_sb_init(&sb, 8192);
-    tripi_v3_sb_puts(&sb, G4_CL_PRELUDE);
+    sb_append_g4_prelude(&sb);
     tripi_v3_sb_printf(&sb,
         "__kernel void pnap(__global float* restrict out, __global float* restrict x, __global float* restrict ct, __global float* restrict wv, __global float* restrict ss, __global int* restrict desc, const int core_id) {\n"
         "  float inv[%d]; int have = 0;\n"
@@ -740,8 +822,8 @@ int tripi_g4_emit_geglu_ex_cl(int m_dim, int nrb, int real, int ks, bool fold_re
 
         TriPiV3Sb sb;
         tripi_v3_sb_init(&sb, 6144);
-        tripi_v3_sb_puts(&sb, G4_CL_PRELUDE);
-        tripi_v3_sb_puts(&sb, G4_CL_EXP_GELU);
+        sb_append_g4_prelude(&sb);
+        sb_append_g4_exp_gelu(&sb);
         tripi_v3_sb_printf(&sb,
             "__kernel void geglu_nrb(__global half* restrict out, __global float* restrict ct, __global int* restrict desc%s, const int core_id) {\n"
             "  __global float* G = LSF(0); __global float* U = LSF(%d); __global half* O = LSH(%d);\n"
@@ -792,54 +874,13 @@ int tripi_g4_emit_geglu_ex_cl(int m_dim, int nrb, int real, int ks, bool fold_re
 
     TriPiV3Sb sb;
     tripi_v3_sb_init(&sb, 8192);
-    tripi_v3_sb_puts(&sb, G4_CL_PRELUDE);
-    tripi_v3_sb_puts(&sb, G4_CL_EXP_GELU);
+    sb_append_g4_prelude(&sb);
+    sb_append_g4_exp_gelu(&sb);
     tripi_v3_sb_printf(&sb,
-        "__kernel void geglu_a32d(__global half* restrict out, __global float* restrict ct, __global int* restrict desc%s, const int core_id) {\n"
-        "  if (core_id < %d) {\n"
-        "    int nk = (%d - core_id + 11) / 12;\n"
-        "    { int j0_ = 4 * core_id, ju_ = j0_ + %d;\n"
-        "      DMA_FILL(0, DESC(desc, 0), 0, (int)(ct + (j0_ / 3) * %d));\n"
-        "      DMA_FILL(2, DESC(desc, 0), %d, (int)(ct + (ju_ / 3) * %d)); }\n"
-        "    for (int k = 0; k < nk; k++) {\n"
-        "      int p = k & 1;\n"
-        "      if (k >= 2) { if (p == 0) DMA_WAIT(3); else DMA_WAIT(2); }\n"
-        "      if (k + 1 < nk) {\n"
-        "        int j0_ = 4 * (core_id + (k + 1) * 12), ju_ = j0_ + %d;\n"
-        "        if (p == 0) { DMA_FILL(1, DESC(desc, 0), %d, (int)(ct + (j0_ / 3) * %d)); DMA_FILL(3, DESC(desc, 0), %d, (int)(ct + (ju_ / 3) * %d)); }\n"
-        "        else        { DMA_FILL(0, DESC(desc, 0), 0, (int)(ct + (j0_ / 3) * %d)); DMA_FILL(2, DESC(desc, 0), %d, (int)(ct + (ju_ / 3) * %d)); }\n"
-        "      }\n"
-        "      if (p == 0) { DMA_WAIT(0); DMA_WAIT(2); } else { DMA_WAIT(1); DMA_WAIT(3); }\n"
-        "      if (k >= 1) {\n"
-        "        if (p == 0) DMA_DRAIN(2, DESC(desc, 1), %d, (int)(out + (core_id + (k - 1) * 12) * %d));\n"
-        "        else        DMA_DRAIN(3, DESC(desc, 1), %d, (int)(out + (core_id + (k - 1) * 12) * %d));\n"
-        "      }\n"
-        "      __global float* G = LSF(p * %d); __global float* U = G + %d; __global half* O = LSH(%d + p * %d);\n"
-        "      int j0 = 4 * (core_id + k * 12), ju0 = j0 + %d;\n"
-        "      for (int jj = 0; jj < 4; jj++) {\n"
-        "        int j = j0 + jj, ju = ju0 + jj;\n"
-        "        __global float* g = G + ((j / 3 - j0 / 3) * %d + j %% 3) * %d;\n"
-        "        __global float* q = U + ((ju / 3 - ju0 / 3) * %d + ju %% 3) * %d;\n"
-        "        for (int i = 0; i < %d; i++) for (int cq = 0; cq < 4; cq++) {\n"
-        "          __global float* gg = g + i * 64 + cq * 16; __global float* qq = q + i * 64 + cq * 16;\n"
-        "          float8 t01 = gl(*(__global float8*)(gg), *(__global float8*)(qq));\n"
-        "          float8 t23 = gl(*(__global float8*)(gg + 8), *(__global float8*)(qq + 8));\n"
-        "          *(__global half16*)(O + ((4 * jj + cq) * %d + i) * 16) = CVT16(t01, t23);\n"
-        "        }\n"
-        "      }\n"
-        "    }\n"
-        "    if ((nk - 1) & 1) DMA_DRAIN(1, DESC(desc, 1), %d, (int)(out + (core_id + (nk - 1) * 12) * %d));\n"
-        "    else              DMA_DRAIN(0, DESC(desc, 1), %d, (int)(out + (core_id + (nk - 1) * 12) * %d));\n"
-        "  }\n"
-        "  DMA_WAIT_ALL();\n"
-        "%s"
-        "}\n",
-        req_args, nch, nch, m_dim / 16, npr * 192, gb, npr * 192,
-        m_dim / 16, 2 * gb, npr * 192, 3 * gb, npr * 192, npr * 192, gb, npr * 192,
-        out0 + ob, 256 * iqr, out0, 256 * iqr,
-        2 * gb, gb / 4, out0, ob, m_dim / 16,
-        npr, 64 * iqr, npr, 64 * iqr, iqr, iqr,
-        out0 + ob, 256 * iqr, out0, 256 * iqr, req_tail);
+        "__kernel void geglu_a32d(__global half* restrict out, __global float* restrict ct, __global int* restrict desc%s, const int core_id) {\n",
+        req_args);
+    tripi_v3_cl_append_gated_act_a32d_compact_body(&sb, "gl", nch, m_dim / 16, npr, gb, out0, ob, iqr);
+    tripi_v3_sb_printf(&sb, "%s}\n", req_tail);
     int rc = tripi_v3_compile_cl(sb.data, out_img, err, err_cap);
     tripi_v3_sb_free(&sb);
     return rc;
@@ -877,8 +918,8 @@ int tripi_g4_emit_gmul_ex_cl(int m_dim, int nrb, int real, int ks, bool fold_req
 
         TriPiV3Sb sb;
         tripi_v3_sb_init(&sb, 6144);
-        tripi_v3_sb_puts(&sb, G4_CL_PRELUDE);
-        tripi_v3_sb_puts(&sb, G4_CL_EXP_GELU);
+        sb_append_g4_prelude(&sb);
+        sb_append_g4_exp_gelu(&sb);
         tripi_v3_sb_printf(&sb,
             "__kernel void gmul_nrb(__global half* restrict out, __global float* restrict ct, __global float* restrict pl, __global int* restrict pidx, __global int* restrict desc%s, const int core_id) {\n"
             "  pl += pidx[0];\n"
@@ -933,8 +974,8 @@ int tripi_g4_emit_gmul_ex_cl(int m_dim, int nrb, int real, int ks, bool fold_req
 
     TriPiV3Sb sb;
     tripi_v3_sb_init(&sb, 6144);
-    tripi_v3_sb_puts(&sb, G4_CL_PRELUDE);
-    tripi_v3_sb_puts(&sb, G4_CL_EXP_GELU);
+    sb_append_g4_prelude(&sb);
+    sb_append_g4_exp_gelu(&sb);
     tripi_v3_sb_printf(&sb,
         "__kernel void gmul_a32d(__global half* restrict out, __global float* restrict ct, __global float* restrict pl, __global int* restrict pidx, __global int* restrict desc%s, const int core_id) {\n"
         "  pl += pidx[0];\n"
@@ -993,7 +1034,7 @@ int tripi_g4_emit_ple_mix_cl(int nl, int p_dim, int h_dim, int nrb, float eps, i
 
     TriPiV3Sb sb;
     tripi_v3_sb_init(&sb, 6144);
-    tripi_v3_sb_puts(&sb, G4_CL_PRELUDE);
+    sb_append_g4_prelude(&sb);
     tripi_v3_sb_printf(&sb,
         "__kernel void ple_mix32d(__global float* restrict out, __global float* restrict ct, __global float* restrict tok, __global float* restrict w, __global int* restrict desc, const int core_id) {\n"
         "  DMA_FILL(3, DESC(desc, 7), %d, (int)w); DMA_WAIT(3);\n"
@@ -1059,7 +1100,7 @@ int tripi_g4_emit_rows32d_cl(int c, int nrb, int real, int goff,
 
     TriPiV3Sb sb;
     tripi_v3_sb_init(&sb, 4096);
-    tripi_v3_sb_puts(&sb, G4_CL_PRELUDE);
+    sb_append_g4_prelude(&sb);
     tripi_v3_sb_printf(&sb,
         "__kernel void rows32d_g4(__global float* restrict out, __global float* restrict ct, __global int* restrict desc, const int core_id) {\n"
         "  ct += %d;\n"
@@ -1110,7 +1151,7 @@ int tripi_g4_emit_gattn_kvd_f16_cl(int nkv, int hd, float eps, int m, int kr,
 
     TriPiV3Sb sb;
     tripi_v3_sb_init(&sb, 6144);
-    tripi_v3_sb_puts(&sb, G4_CL_PRELUDE);
+    sb_append_g4_prelude(&sb);
     sb_append_norm_rope(&sb, hd, eps);
     tripi_v3_sb_printf(&sb,
         "__kernel void gattn_kvd_f16(__global half* restrict Kc, __global half* restrict Vc, __global float* restrict kv_rows, __global float* restrict knw, __global float* restrict cs, __global int* restrict idx, __global int* restrict desc, const int core_id) {\n"
@@ -1176,8 +1217,8 @@ int tripi_g4_emit_gattn_part_f16_cl(int nh, int nkv, int hd, float eps, int m, i
 
     TriPiV3Sb sb;
     tripi_v3_sb_init(&sb, 16384);
-    tripi_v3_sb_puts(&sb, G4_CL_PRELUDE);
-    tripi_v3_sb_puts(&sb, G4_CL_EXP_GELU);
+    sb_append_g4_prelude(&sb);
+    sb_append_g4_exp_gelu(&sb);
     tripi_v3_sb_puts(&sb, G4_CL_FMA16);
     sb_append_norm_rope(&sb, hd, eps);
 
@@ -1622,8 +1663,8 @@ int tripi_g4_emit_gattn_comb_f16_cl(int nh, int nkv, int hd, int m,
 
     TriPiV3Sb sb;
     tripi_v3_sb_init(&sb, 4096);
-    tripi_v3_sb_puts(&sb, G4_CL_PRELUDE);
-    tripi_v3_sb_puts(&sb, G4_CL_EXP_GELU);
+    sb_append_g4_prelude(&sb);
+    sb_append_g4_exp_gelu(&sb);
     tripi_v3_sb_printf(&sb,
         "__kernel void gattn_comb_f16(__global float* restrict o_rows, __global float* restrict part, __global int* restrict desc, const int core_id) {\n"
         "  for (int u = core_id; u < %d; u += 12) {\n"
@@ -1663,8 +1704,8 @@ int tripi_g4_emit_head_top_cl(int nc, int nrb, int m,
     int tail = nc % 8;
     TriPiV3Sb sb;
     tripi_v3_sb_init(&sb, 4096);
-    tripi_v3_sb_puts(&sb, G4_CL_PRELUDE);
-    tripi_v3_sb_puts(&sb, G4_CL_EXP_GELU);
+    sb_append_g4_prelude(&sb);
+    sb_append_g4_exp_gelu(&sb);
     tripi_v3_sb_printf(&sb,
         "#define CTA(c) ((((c) / 48) * %d + ((c) %% 48) / 16) * 192 + (((c) %% 16) / 4) * 16)\n"
         "__kernel void head_top(__global float* restrict out, __global float* restrict ct, const int core_id) {\n"
@@ -1697,7 +1738,7 @@ int tripi_g4_emit_copy_f32_cl(int n_floats,
     int n4 = n_floats / 4;
     TriPiV3Sb sb;
     tripi_v3_sb_init(&sb, 2048);
-    tripi_v3_sb_puts(&sb, G4_CL_PRELUDE);
+    sb_append_g4_prelude(&sb);
     tripi_v3_sb_printf(&sb,
         "__kernel void copy_f32(__global float* restrict dst, __global float* restrict src, const int core_id) {\n"
         "  int u0 = core_id * %d / 12, u1 = (core_id + 1) * %d / 12;\n"
