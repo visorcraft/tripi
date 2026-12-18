@@ -875,3 +875,48 @@ int test_qwen_tool_route(void) {
     tripi_json_free(j);
     return 0;
 }
+
+int test_tool_call_id_order(void) {
+    const char *msgs =
+        "[{\"role\":\"user\",\"content\":\"Go\"},"
+        "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":["
+          "{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":{\"path\":\"a.c\"}}},"
+          "{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":{\"path\":\"b.c\"}}}"
+        "]},"
+        "{\"role\":\"tool\",\"tool_call_id\":\"c2\",\"content\":\"bbb\"},"
+        "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"aaa\"}]";
+    TriPiJson *jm = tripi_json_parse(msgs, strlen(msgs));
+    EXPECT(jm != NULL, "parse");
+    size_t n = 0;
+    size_t *order = tripi_tools_message_order(jm, 4, &n);
+    EXPECT(order && n == 4, "order len");
+    EXPECT(order[0] == 0 && order[1] == 1 && order[2] == 3 && order[3] == 2,
+           "swapped tool results follow call id order %zu %zu %zu %zu",
+           order ? order[0] : 9, order ? order[1] : 9, order ? order[2] : 9, order ? order[3] : 9);
+    free(order);
+
+    /* Missing id: keep arrival order. */
+    const char *loose =
+        "[{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":["
+          "{\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":{}}}"
+        "]},"
+        "{\"role\":\"tool\",\"content\":\"x\"}]";
+    TriPiJson *jl = tripi_json_parse(loose, strlen(loose));
+    order = tripi_tools_message_order(jl, 2, &n);
+    EXPECT(order && order[0] == 0 && order[1] == 1, "no ids means arrival order");
+    free(order);
+    tripi_json_free(jl);
+
+    size_t rlen = 0;
+    char *got = tripi_tools_render_qwen35(jm, NULL, NULL, false, true, 0, &rlen);
+    const char *a = strstr(got ? got : "", "<tool_response>\naaa\n</tool_response>");
+    const char *b = strstr(got ? got : "", "<tool_response>\nbbb\n</tool_response>");
+    EXPECT(a && b && a < b, "qwen35 prompt emits c1 before c2");
+    EXPECT(strstr(got ? got : "",
+                  "<|im_start|>user\n<tool_response>\naaa\n</tool_response>\n"
+                  "<tool_response>\nbbb\n</tool_response><|im_end|>\n") != NULL,
+           "reordered tool responses stay grouped in one user turn");
+    free(got);
+    tripi_json_free(jm);
+    return 0;
+}

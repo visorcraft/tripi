@@ -89,6 +89,7 @@ int tripi_tools_route(
  * conversations (stopping before the final user message or trailing tool-response group).
  */
 size_t tripi_tools_prefix_msg_count(const TriPiJson *jmsgs);
+size_t *tripi_tools_message_order(const TriPiJson *jmsgs, size_t limit, size_t *out_n);
 
 typedef struct {
     char *id;        /* e.g. "call_1_0" */

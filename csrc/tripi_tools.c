@@ -154,6 +154,67 @@ size_t tripi_tools_prefix_msg_count(const TriPiJson *jmsgs) {
     return 0;
 }
 
+static const char *msg_role(const TriPiJson *m) {
+    if (!m || m->type != TRIPI_JSON_OBJECT) return "";
+    return tripi_json_get_str(m, "role", "");
+}
+
+size_t *tripi_tools_message_order(const TriPiJson *jmsgs, size_t limit, size_t *out_n) {
+    if (out_n) *out_n = 0;
+    if (!jmsgs || jmsgs->type != TRIPI_JSON_ARRAY || limit == 0) return NULL;
+    if (limit > jmsgs->v.arr.len) limit = jmsgs->v.arr.len;
+    size_t *order = (size_t *)malloc(limit * sizeof(size_t));
+    if (!order) return NULL;
+    for (size_t i = 0; i < limit; i++) order[i] = i;
+
+    size_t i = 0;
+    while (i < limit) {
+        const TriPiJson *m = jmsgs->v.arr.items[order[i]];
+        if (strcmp(msg_role(m), "assistant") != 0) { i++; continue; }
+        const TriPiJson *jtcs = tripi_json_get(m, "tool_calls");
+        size_t start = i + 1u;
+        size_t end = start;
+        while (end < limit && strcmp(msg_role(jmsgs->v.arr.items[order[end]]), "tool") == 0) end++;
+        size_t ntool = end - start;
+        bool reorder = ntool > 1 && jtcs && jtcs->type == TRIPI_JSON_ARRAY && jtcs->v.arr.len == ntool;
+        int *pos = reorder ? (int *)malloc(ntool * sizeof(int)) : NULL;
+        if (reorder && !pos) { free(order); return NULL; }
+        if (reorder) {
+            for (size_t k = 0; k < ntool && reorder; k++) {
+                const char *cid = tripi_json_get_str(jmsgs->v.arr.items[order[start + k]], "tool_call_id", NULL);
+                pos[k] = -1;
+                if (!cid || !cid[0]) { reorder = false; break; }
+                for (size_t c = 0; c < jtcs->v.arr.len; c++) {
+                    const char *id = tripi_json_get_str(jtcs->v.arr.items[c], "id", NULL);
+                    if (id && strcmp(id, cid) == 0) {
+                        if (pos[k] >= 0) { reorder = false; break; }
+                        pos[k] = (int)c;
+                    }
+                }
+                if (pos[k] < 0) reorder = false;
+            }
+            if (reorder) {
+                for (size_t a = 0; a < ntool && reorder; a++) {
+                    for (size_t b = a + 1u; b < ntool; b++) {
+                        if (pos[a] == pos[b]) reorder = false;
+                    }
+                }
+            }
+            if (reorder) {
+                size_t *tmp = (size_t *)malloc(ntool * sizeof(size_t));
+                if (!tmp) { free(pos); free(order); return NULL; }
+                for (size_t k = 0; k < ntool; k++) tmp[pos[k]] = order[start + k];
+                for (size_t k = 0; k < ntool; k++) order[start + k] = tmp[k];
+                free(tmp);
+            }
+        }
+        free(pos);
+        i = (end > i) ? end : (i + 1u);
+    }
+    if (out_n) *out_n = limit;
+    return order;
+}
+
 static void render_tool_call_args_obj(const TriPiJson *jargs, TriPiJsonBuf *jb) {
     if (!jargs || jargs->type != TRIPI_JSON_OBJECT) return;
     for (size_t k = 0; k < jargs->v.obj.len; k++) {
@@ -187,6 +248,9 @@ char *tripi_tools_render_qwen35(
 
     size_t total_msgs = jmsgs->v.arr.len;
     size_t limit = (max_msgs > 0 && max_msgs < total_msgs) ? max_msgs : total_msgs;
+    size_t order_n = 0;
+    size_t *order = tripi_tools_message_order(jmsgs, limit, &order_n);
+    if (!order) return NULL;
 
     /* Compute ns.last_query_index over the full conversation (matches chat_template.jinja) */
     size_t last_query_index = total_msgs - 1u;
@@ -211,7 +275,7 @@ char *tripi_tools_render_qwen35(
 
     TriPiJsonBuf jb;
     tripi_jb_init(&jb, 2048u);
-    if (!jb.buf) return NULL;
+    if (!jb.buf) { free(order); return NULL; }
 
     /* Determine active tools (honoring tool_choice="none" and forced function filter) */
     bool include_tools = (jtools && jtools->type == TRIPI_JSON_ARRAY && jtools->v.arr.len > 0 &&
@@ -283,7 +347,8 @@ char *tripi_tools_render_qwen35(
         free(sc);
     }
 
-    for (size_t i = 0; i < limit; i++) {
+    for (size_t oi = 0; oi < order_n; oi++) {
+        size_t i = order[oi];
         const TriPiJson *m = jmsgs->v.arr.items[i];
         if (!m || m->type != TRIPI_JSON_OBJECT) continue;
         const char *role = tripi_json_get_str(m, "role", "user");
@@ -302,6 +367,7 @@ char *tripi_tools_render_qwen35(
         size_t clen = 0;
         char *content = render_content_trimmed(tripi_json_get(m, "content"), &clen);
         if (!content) {
+            free(order);
             tripi_jb_free(&jb);
             return NULL;
         }
@@ -386,22 +452,22 @@ char *tripi_tools_render_qwen35(
             tripi_jb_puts(&jb, "<|im_end|>\n");
         } else if (strcmp(role, "tool") == 0) {
             const char *prev_role = "";
-            if (i > 0) {
-                const TriPiJson *pm = jmsgs->v.arr.items[i - 1u];
+            if (oi > 0) {
+                const TriPiJson *pm = jmsgs->v.arr.items[order[oi - 1u]];
                 if (pm && pm->type == TRIPI_JSON_OBJECT) prev_role = tripi_json_get_str(pm, "role", "");
             }
             const char *next_role = "";
-            if (i + 1u < limit) {
-                const TriPiJson *nm = jmsgs->v.arr.items[i + 1u];
+            if (oi + 1u < order_n) {
+                const TriPiJson *nm = jmsgs->v.arr.items[order[oi + 1u]];
                 if (nm && nm->type == TRIPI_JSON_OBJECT) next_role = tripi_json_get_str(nm, "role", "");
             }
-            if (i == 0 || strcmp(prev_role, "tool") != 0) {
+            if (oi == 0 || strcmp(prev_role, "tool") != 0) {
                 tripi_jb_puts(&jb, "<|im_start|>user");
             }
             tripi_jb_puts(&jb, "\n<tool_response>\n");
             tripi_jb_raw(&jb, content, clen);
             tripi_jb_puts(&jb, "\n</tool_response>");
-            if (i + 1u == limit || strcmp(next_role, "tool") != 0) {
+            if (oi + 1u == order_n || strcmp(next_role, "tool") != 0) {
                 tripi_jb_puts(&jb, "<|im_end|>\n");
             }
         } else {
@@ -425,6 +491,7 @@ char *tripi_tools_render_qwen35(
         }
     }
 
+    free(order);
     if (!jb.buf) return NULL;
     if (out_len) *out_len = jb.len;
     return jb.buf;
@@ -551,6 +618,9 @@ char *tripi_tools_render_qwen4(
     if (!jmsgs || jmsgs->type != TRIPI_JSON_ARRAY || jmsgs->v.arr.len == 0) return NULL;
     size_t total = jmsgs->v.arr.len;
     size_t limit = (max_msgs > 0 && max_msgs < total) ? max_msgs : total;
+    size_t order_n = 0;
+    size_t *order = tripi_tools_message_order(jmsgs, limit, &order_n);
+    if (!order) return NULL;
     const char *eff = normalize_effort(effort);
 
     bool include_tools = (jtools && jtools->type == TRIPI_JSON_ARRAY && jtools->v.arr.len > 0 &&
@@ -566,7 +636,7 @@ char *tripi_tools_render_qwen4(
 
     TriPiJsonBuf jb;
     tripi_jb_init(&jb, 2048u);
-    if (!jb.buf) return NULL;
+    if (!jb.buf) { free(order); return NULL; }
 
     tripi_jb_puts(&jb, "<|im_start|>system\nReasoning effort is set to ");
     tripi_jb_puts(&jb, eff);
@@ -577,7 +647,8 @@ char *tripi_tools_render_qwen4(
     }
     tripi_jb_puts(&jb, "<|im_end|>\n");
 
-    for (size_t i = 0; i < limit; i++) {
+    for (size_t oi = 0; oi < order_n; oi++) {
+        size_t i = order[oi];
         const TriPiJson *m = jmsgs->v.arr.items[i];
         if (!m || m->type != TRIPI_JSON_OBJECT) continue;
         const char *role = tripi_json_get_str(m, "role", "user");
@@ -585,7 +656,7 @@ char *tripi_tools_render_qwen4(
 
         size_t clen = 0;
         char *content = render_content_raw(tripi_json_get(m, "content"), &clen);
-        if (!content) { tripi_jb_free(&jb); return NULL; }
+        if (!content) { free(order); tripi_jb_free(&jb); return NULL; }
 
         if (strcmp(role, "assistant") == 0) {
             const char *rc = "";
@@ -630,6 +701,7 @@ char *tripi_tools_render_qwen4(
         if (strcmp(eff, "off") == 0) tripi_jb_puts(&jb, "<|im_start|>assistant\n<think></think>");
         else                         tripi_jb_puts(&jb, "<|im_start|>assistant\n<think>");
     }
+    free(order);
     if (!jb.buf) return NULL;
     if (out_len) *out_len = jb.len;
     return jb.buf;
@@ -648,6 +720,9 @@ char *tripi_tools_render_json_chatml(
     if (!jmsgs || jmsgs->type != TRIPI_JSON_ARRAY || jmsgs->v.arr.len == 0) return NULL;
     size_t total = jmsgs->v.arr.len;
     size_t limit = (max_msgs > 0 && max_msgs < total) ? max_msgs : total;
+    size_t order_n = 0;
+    size_t *order = tripi_tools_message_order(jmsgs, limit, &order_n);
+    if (!order) return NULL;
 
     bool include_tools = (jtools && jtools->type == TRIPI_JSON_ARRAY && jtools->v.arr.len > 0 &&
                           !tool_choice_is_none(jtool_choice));
@@ -667,12 +742,12 @@ char *tripi_tools_render_json_chatml(
 
     TriPiJsonBuf jb;
     tripi_jb_init(&jb, 2048u);
-    if (!jb.buf) return NULL;
+    if (!jb.buf) { free(order); return NULL; }
 
     if (include_tools && m0_system) {
         size_t slen = 0;
         char *sc = render_content_raw(tripi_json_get(m0, "content"), &slen);
-        if (!sc) { tripi_jb_free(&jb); return NULL; }
+        if (!sc) { free(order); tripi_jb_free(&jb); return NULL; }
         tripi_jb_puts(&jb, "<|im_start|>system\n");
         tripi_jb_raw(&jb, sc, slen);
         free(sc);
@@ -691,7 +766,8 @@ char *tripi_tools_render_json_chatml(
         tripi_jb_puts(&jb, "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n");
     }
 
-    for (size_t i = 0; i < limit; i++) {
+    for (size_t oi = 0; oi < order_n; oi++) {
+        size_t i = order[oi];
         const TriPiJson *m = jmsgs->v.arr.items[i];
         if (!m || m->type != TRIPI_JSON_OBJECT) continue;
         const char *role = tripi_json_get_str(m, "role", "user");
@@ -700,24 +776,24 @@ char *tripi_tools_render_json_chatml(
 
         size_t clen = 0;
         char *content = render_content_raw(tripi_json_get(m, "content"), &clen);
-        if (!content) { tripi_jb_free(&jb); return NULL; }
+        if (!content) { free(order); tripi_jb_free(&jb); return NULL; }
 
         if (strcmp(role, "tool") == 0) {
             const char *prev = "";
-            if (i > 0) {
-                const TriPiJson *pm = jmsgs->v.arr.items[i - 1u];
+            if (oi > 0) {
+                const TriPiJson *pm = jmsgs->v.arr.items[order[oi - 1u]];
                 if (pm && pm->type == TRIPI_JSON_OBJECT) prev = tripi_json_get_str(pm, "role", "");
             }
             const char *next = "";
-            if (i + 1u < limit) {
-                const TriPiJson *nm = jmsgs->v.arr.items[i + 1u];
+            if (oi + 1u < order_n) {
+                const TriPiJson *nm = jmsgs->v.arr.items[order[oi + 1u]];
                 if (nm && nm->type == TRIPI_JSON_OBJECT) next = tripi_json_get_str(nm, "role", "");
             }
-            if (i == 0 || strcmp(prev, "tool") != 0) tripi_jb_puts(&jb, "<|im_start|>user");
+            if (oi == 0 || strcmp(prev, "tool") != 0) tripi_jb_puts(&jb, "<|im_start|>user");
             tripi_jb_puts(&jb, "\n<tool_response>\n");
             tripi_jb_raw(&jb, content, clen);
             tripi_jb_puts(&jb, "\n</tool_response>");
-            if (i + 1u == limit || strcmp(next, "tool") != 0) tripi_jb_puts(&jb, "<|im_end|>\n");
+            if (oi + 1u == order_n || strcmp(next, "tool") != 0) tripi_jb_puts(&jb, "<|im_end|>\n");
         } else if (strcmp(role, "assistant") == 0) {
             tripi_jb_puts(&jb, "<|im_start|>assistant\n");
             tripi_jb_raw(&jb, content, clen);
@@ -746,6 +822,7 @@ char *tripi_tools_render_json_chatml(
         if (enable_thinking) tripi_jb_puts(&jb, "<|im_start|>assistant\n<think>\n");
         else                 tripi_jb_puts(&jb, "<|im_start|>assistant\n");
     }
+    free(order);
     if (!jb.buf) return NULL;
     if (out_len) *out_len = jb.len;
     return jb.buf;
