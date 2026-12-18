@@ -635,6 +635,122 @@ char *tripi_tools_render_qwen4(
     return jb.buf;
 }
 
+char *tripi_tools_render_json_chatml(
+    const TriPiJson *jmsgs,
+    const TriPiJson *jtools,
+    const TriPiJson *jtool_choice,
+    bool enable_thinking,
+    bool add_generation_prompt,
+    size_t max_msgs,
+    size_t *out_len
+) {
+    if (out_len) *out_len = 0;
+    if (!jmsgs || jmsgs->type != TRIPI_JSON_ARRAY || jmsgs->v.arr.len == 0) return NULL;
+    size_t total = jmsgs->v.arr.len;
+    size_t limit = (max_msgs > 0 && max_msgs < total) ? max_msgs : total;
+
+    bool include_tools = (jtools && jtools->type == TRIPI_JSON_ARRAY && jtools->v.arr.len > 0 &&
+                          !tool_choice_is_none(jtool_choice));
+    const char *forced = include_tools ? tool_choice_forced_name(jtool_choice) : NULL;
+    if (forced) {
+        bool any = false;
+        for (size_t i = 0; i < jtools->v.arr.len; i++) {
+            if (tool_matches_filter(jtools->v.arr.items[i], forced)) { any = true; break; }
+        }
+        if (!any) forced = NULL;
+    }
+
+    const TriPiJson *m0 = jmsgs->v.arr.items[0];
+    const char *m0_role = (m0 && m0->type == TRIPI_JSON_OBJECT)
+                        ? tripi_json_get_str(m0, "role", "user") : "user";
+    bool m0_system = is_system_role(m0_role);
+
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, 2048u);
+    if (!jb.buf) return NULL;
+
+    if (include_tools && m0_system) {
+        size_t slen = 0;
+        char *sc = render_content_raw(tripi_json_get(m0, "content"), &slen);
+        if (!sc) { tripi_jb_free(&jb); return NULL; }
+        tripi_jb_puts(&jb, "<|im_start|>system\n");
+        tripi_jb_raw(&jb, sc, slen);
+        free(sc);
+        append_json_instructions(&jb, jtools, forced);
+        tripi_jb_puts(&jb, "<|im_end|>\n");
+    } else if (include_tools) {
+        tripi_jb_puts(&jb, "<|im_start|>system\n");
+        tripi_jb_puts(&jb, "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+                           "You are provided with function signatures within <tools></tools> XML tags:\n");
+        append_tools_schema_list(&jb, jtools, forced);
+        tripi_jb_puts(&jb,
+            "For each function call, return a json object with function name and arguments within "
+            "<tool_call></tool_call> XML tags:\n<tool_call>\n"
+            "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n");
+    } else if (!m0_system) {
+        tripi_jb_puts(&jb, "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n");
+    }
+
+    for (size_t i = 0; i < limit; i++) {
+        const TriPiJson *m = jmsgs->v.arr.items[i];
+        if (!m || m->type != TRIPI_JSON_OBJECT) continue;
+        const char *role = tripi_json_get_str(m, "role", "user");
+        if (strcmp(role, "developer") == 0) role = "system";
+        if (i == 0 && include_tools && m0_system) continue;
+
+        size_t clen = 0;
+        char *content = render_content_raw(tripi_json_get(m, "content"), &clen);
+        if (!content) { tripi_jb_free(&jb); return NULL; }
+
+        if (strcmp(role, "tool") == 0) {
+            const char *prev = "";
+            if (i > 0) {
+                const TriPiJson *pm = jmsgs->v.arr.items[i - 1u];
+                if (pm && pm->type == TRIPI_JSON_OBJECT) prev = tripi_json_get_str(pm, "role", "");
+            }
+            const char *next = "";
+            if (i + 1u < limit) {
+                const TriPiJson *nm = jmsgs->v.arr.items[i + 1u];
+                if (nm && nm->type == TRIPI_JSON_OBJECT) next = tripi_json_get_str(nm, "role", "");
+            }
+            if (i == 0 || strcmp(prev, "tool") != 0) tripi_jb_puts(&jb, "<|im_start|>user");
+            tripi_jb_puts(&jb, "\n<tool_response>\n");
+            tripi_jb_raw(&jb, content, clen);
+            tripi_jb_puts(&jb, "\n</tool_response>");
+            if (i + 1u == limit || strcmp(next, "tool") != 0) tripi_jb_puts(&jb, "<|im_end|>\n");
+        } else if (strcmp(role, "assistant") == 0) {
+            tripi_jb_puts(&jb, "<|im_start|>assistant\n");
+            tripi_jb_raw(&jb, content, clen);
+            const TriPiJson *jtcs = tripi_json_get(m, "tool_calls");
+            if (jtcs && jtcs->type == TRIPI_JSON_ARRAY && jtcs->v.arr.len > 0) {
+                const char *ts = NULL;
+                size_t tl = 0;
+                trim_span(content, clen, &ts, &tl);
+                for (size_t ti = 0; ti < jtcs->v.arr.len; ti++) {
+                    if (ti == 0 && tl > 0) tripi_jb_putc(&jb, '\n');
+                    append_one_json_call(&jb, jtcs->v.arr.items[ti]);
+                }
+            }
+            tripi_jb_puts(&jb, "<|im_end|>\n");
+        } else {
+            tripi_jb_puts(&jb, "<|im_start|>");
+            tripi_jb_puts(&jb, role);
+            tripi_jb_putc(&jb, '\n');
+            tripi_jb_raw(&jb, content, clen);
+            tripi_jb_puts(&jb, "<|im_end|>\n");
+        }
+        free(content);
+    }
+
+    if (add_generation_prompt) {
+        if (enable_thinking) tripi_jb_puts(&jb, "<|im_start|>assistant\n<think>\n");
+        else                 tripi_jb_puts(&jb, "<|im_start|>assistant\n");
+    }
+    if (!jb.buf) return NULL;
+    if (out_len) *out_len = jb.len;
+    return jb.buf;
+}
+
 /* ============================================================================
  * Schema-Aware Parameter Typing & Single <tool_call> Block Parser
  * ============================================================================ */

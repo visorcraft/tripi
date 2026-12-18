@@ -81,6 +81,7 @@ int test_smol_serve_tool_parse_and_stream(void);
 int test_qwen_json_tool_parse(void);
 int test_qwen_json_tool_stream(void);
 int test_qwen4_tool_render(void);
+int test_chatml_json_tool_render(void);
 int test_smol_serve_sched_multiturn(void);
 /* pixelLM-10M core */
 int test_pixel_core_unit(void);

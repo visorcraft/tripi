@@ -51,6 +51,16 @@ char *tripi_tools_render_qwen4(
     size_t *out_len
 );
 
+char *tripi_tools_render_json_chatml(
+    const TriPiJson *jmsgs,
+    const TriPiJson *jtools,
+    const TriPiJson *jtool_choice,
+    bool enable_thinking,
+    bool add_generation_prompt,
+    size_t max_msgs,
+    size_t *out_len
+);
+
 /* Find the largest safe prefix-checkpoint message count (< len(jmsgs)) for multi-turn
  * conversations (stopping before the final user message or trailing tool-response group).
  */

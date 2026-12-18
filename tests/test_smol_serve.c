@@ -781,3 +781,50 @@ int test_qwen4_tool_render(void) {
     tripi_json_free(jm);
     return 0;
 }
+
+int test_chatml_json_tool_render(void) {
+    const char *hi = "[{\"role\":\"user\",\"content\":\"Hi\"}]";
+    TriPiJson *jm = tripi_json_parse(hi, strlen(hi));
+    TriPiChatMessage msg;
+    msg.role = "user";
+    msg.content = "Hi";
+    size_t llen = 0, rlen = 0;
+    char *legacy = tripi_chat_render("llama", "chatml", &msg, 1, false, &llen);
+    char *got = tripi_tools_render_json_chatml(jm, NULL, NULL, false, true, 0, &rlen);
+    EXPECT(got && legacy && strcmp(got, legacy) == 0, "chatml identity\nGOT:\n%s", got ? got : "(null)");
+    free(got);
+    free(legacy);
+
+    const char *tools =
+        "[{\"type\":\"function\",\"function\":{\"name\":\"read\",\"parameters\":{\"type\":\"object\"}}}]";
+    TriPiJson *jt = tripi_json_parse(tools, strlen(tools));
+    got = tripi_tools_render_json_chatml(jm, jt, NULL, false, true, 0, &rlen);
+    EXPECT(got && strstr(got, "You are a helpful assistant.") == NULL, "tools replace the default persona");
+    EXPECT(strstr(got, "<tools>\n{\"type\":\"function\",\"function\":{\"name\":\"read\",\"parameters\":{\"type\":\"object\"}}}\n</tools>") != NULL,
+           "schema line");
+    EXPECT(strcmp(got + strlen(got) - strlen("<|im_start|>assistant\n"), "<|im_start|>assistant\n") == 0,
+           "generation prompt");
+    free(got);
+
+    const char *loop =
+        "[{\"role\":\"system\",\"content\":\"Be terse.\"},"
+        "{\"role\":\"user\",\"content\":\"Read\"},"
+        "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":["
+          "{\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":{\"path\":\"a.c\"}}}"
+        "]},"
+        "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"int a;\"}]";
+    TriPiJson *jl = tripi_json_parse(loop, strlen(loop));
+    got = tripi_tools_render_json_chatml(jl, jt, NULL, true, true, 0, &rlen);
+    EXPECT(got && strstr(got, "<|im_start|>system\nBe terse.\n\n# Tools\n") == got, "system then tools");
+    EXPECT(strstr(got, "<|im_start|>assistant\n<tool_call>\n{\"name\":\"read\",\"arguments\":{\"path\":\"a.c\"}}\n</tool_call><|im_end|>\n") != NULL,
+           "assistant json call");
+    EXPECT(strstr(got, "<|im_start|>user\n<tool_response>\nint a;\n</tool_response><|im_end|>\n") != NULL,
+           "grouped tool_response");
+    EXPECT(strcmp(got + strlen(got) - strlen("<|im_start|>assistant\n<think>\n"),
+                  "<|im_start|>assistant\n<think>\n") == 0, "thinking generation prompt");
+    free(got);
+    tripi_json_free(jl);
+    tripi_json_free(jt);
+    tripi_json_free(jm);
+    return 0;
+}
