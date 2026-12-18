@@ -508,6 +508,7 @@ static int pump_sse_nonblocking(int fd, TriPiSchedReq *sreq, const char *req_id,
                                 const TriPiJson *jtools, const TriPiJson *jresponse_format,
                                 uint64_t req_seq,
                                 int max_tool_calls, bool parse_tools, bool starts_in_think,
+                                bool glimmer_mode,
                                 const TriPiMmPrepared *mprep,
                                 TriPiGenStats *out_stats) {
     /* Put client socket in O_NONBLOCK so slow readers never stall shutdown or drop fragments */
@@ -562,6 +563,7 @@ static int pump_sse_nonblocking(int fd, TriPiSchedReq *sreq, const char *req_id,
     if (is_chat) {
         tripi_tool_stream_init(&tsparser, jtools, req_seq, max_tool_calls,
                                parse_tools, starts_in_think, sse_emit_delta_cb, &sctx);
+        if (glimmer_mode) tripi_tool_stream_set_glimmer(&tsparser, true);
         sctx.tsparser = &tsparser;
     }
     int wake_fd = tripi_sched_req_wake_fd(sreq);
@@ -1367,13 +1369,25 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
 
         if (!has_media && !use_recall) {
             const char *top_effort = tripi_json_get_str(j, "reasoning_effort", NULL);
+            const TriPiJson *jreas = tripi_json_get(j, "reasoning");
+            if (jreas && jreas->type == TRIPI_JSON_OBJECT) {
+                const char *re_eff = tripi_json_get_str(jreas, "effort", NULL);
+                if (re_eff && re_eff[0]) {
+                    if (top_effort && top_effort[0] && strcmp(top_effort, re_eff) != 0) {
+                        tripi_json_free(j);
+                        send_http_error(fd, 400, "Bad Request", "conflicting reasoning_effort controls");
+                        return;
+                    }
+                    top_effort = re_eff;
+                }
+            }
             if (tripi_tools_route(srv->info.arch, tmpl, jctk, enable_think, enable_think_explicit, top_effort, &route) != 0 ||
                 route.err != 0) {
                 tripi_json_free(j);
                 send_http_error(fd, 400, "Bad Request",
                     route.err == 1
                         ? "enable_thinking conflicts with reasoning_effort"
-                        : "tool_call_format must be json or xml; reasoning_effort must be off, low, high, or xhigh; qwen35 templates accept only xml");
+                        : "invalid tool_call_format or reasoning_effort");
                 return;
             }
             if (route.shell == TRIPI_TOOL_SHELL_QWEN4) enable_think = route.enable_thinking;
@@ -1401,12 +1415,20 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
                                      strcmp(route.effort, "off") != 0 &&
                                      strcmp(route.effort, "high") != 0);
         bool use_tool_prompt = (!has_media && !use_recall && route.shell != TRIPI_TOOL_SHELL_LEGACY &&
-                                (route.shell == TRIPI_TOOL_SHELL_QWEN35 || qwen4_special_effort ||
+                                (route.shell == TRIPI_TOOL_SHELL_QWEN35 ||
+                                 route.shell == TRIPI_TOOL_SHELL_GLIMMER || qwen4_special_effort ||
                                  has_tools || has_tool_msgs ||
                                  (jctk && tripi_json_get(jctk, "tool_call_format") != NULL)));
         if (use_tool_prompt) {
             size_t pmsgs = tripi_tools_prefix_msg_count(jmsgs);
-            if (route.shell == TRIPI_TOOL_SHELL_QWEN4) {
+            if (route.shell == TRIPI_TOOL_SHELL_GLIMMER) {
+                if (pmsgs > 0) {
+                    prefix_buf = tripi_tools_render_glimmer(jmsgs, jtools, jtool_choice, jresponse_format,
+                                                            route.effort, NULL, false, pmsgs, &prefix_str_len);
+                }
+                prompt_buf = tripi_tools_render_glimmer(jmsgs, jtools, jtool_choice, jresponse_format,
+                                                        route.effort, NULL, true, 0, &prompt_len);
+            } else if (route.shell == TRIPI_TOOL_SHELL_QWEN4) {
                 use_qwen4_prompt = true;
                 if (pmsgs > 0) {
                     prefix_buf = tripi_tools_render_qwen4(jmsgs, jtools, jtool_choice, route.format,
@@ -1429,7 +1451,7 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
                 prompt_buf = tripi_tools_render_qwen35(jmsgs, jtools, jtool_choice,
                                                        enable_think, true, 0, &prompt_len);
             }
-            if (jresponse_format) {
+            if (jresponse_format && route.shell != TRIPI_TOOL_SHELL_GLIMMER) {
                 if (prefix_buf) prefix_buf = tripi_tools_apply_response_format(prefix_buf, &prefix_str_len, jresponse_format);
                 if (prompt_buf) prompt_buf = tripi_tools_apply_response_format(prompt_buf, &prompt_len, jresponse_format);
             }
@@ -1673,9 +1695,10 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
     memset(&st, 0, sizeof(st));
 
     if (stream) {
+        bool glimmer_mode = (is_chat && route.shell == TRIPI_TOOL_SHELL_GLIMMER);
         int prc = pump_sse_nonblocking(fd, sreq, req_id, srv->model_name, created, is_chat,
                                        include_stats, include_usage, jtools, jresponse_format, seq,
-                                       max_tool_calls, parse_tools, enable_think,
+                                       max_tool_calls, parse_tools, enable_think, glimmer_mode,
                                        &mprep, &st);
         bool prefix_hit = tripi_sched_req_was_prefix_hit(sreq);
         (void)prefix_hit;
@@ -1739,7 +1762,7 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
         const char *raw_reason = st.finish_reason[0] ? st.finish_reason : "stop";
         int rf_mode = 0;
         const TriPiJson *rf_schema = rf_extract_schema(jresponse_format, &rf_mode);
-        if (parse_tools) {
+        if (parse_tools || route.shell == TRIPI_TOOL_SHELL_GLIMMER) {
             TriPiToolParseResult tpres;
             memset(&tpres, 0, sizeof(tpres));
             (void)tripi_tools_parse_output(text, text_len, jtools, seq, max_tool_calls, &tpres);

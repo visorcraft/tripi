@@ -42,6 +42,7 @@ bool         tripi_tok_add_bos_default(const TriPiTokenizer *tok);
 bool         tripi_tok_is_eos(const TriPiTokenizer *tok, int32_t id);
 const char  *tripi_tok_piece(const TriPiTokenizer *tok, int32_t id, uint32_t *out_len);
 const char  *tripi_tok_arch(const TriPiTokenizer *tok);
+const char  *tripi_tok_pre(const TriPiTokenizer *tok);
 
 /* Encode UTF-8 text into token IDs.
  * add_bos: -1 = model default, 0 = false, 1 = true.

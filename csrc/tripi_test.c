@@ -205,6 +205,10 @@ int main(int argc, char **argv) {
         /* pixelLM-10M integration */
         { "pixel_wire_tokenizer_utf8",    test_pixel_wire_tokenizer_and_utf8 },
         { "pixel_wire_engine_limits",     test_pixel_wire_engine_and_limits },
+        /* muse-glimmer 1.5 serving & tools */
+        { "glimmer_inkling2_tokenizer",   test_glimmer_inkling2_tokenizer },
+        { "glimmer_chat_template",        test_glimmer_chat_template },
+        { "glimmer_atem_parse_stream",    test_glimmer_atem_parse_and_stream },
     };
 
     printf("=== TriPi Pure-C Test Suite%s ===\n", g_strict_board ? " (--strict-board)" : "");
