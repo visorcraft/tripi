@@ -5642,19 +5642,11 @@ int tripi_engine_generate_embeds_handoff(
             memcpy(g_cur, g_ver + (size_t)(a - 1) * (size_t)H, (size_t)H * sizeof(float));
 
             if (use_pld && eng->pld) tripi_pld_commit(eng->pld, toks, a);
-            int acc_now = a - 1;
-            st.accepted += acc_now;
-            if (pld_src == 1)      st.pld_l1_accepted += acc_now;
-            else if (pld_src == 2) st.pld_l2_accepted += acc_now;
-            else                   st.mtp_accepted    += acc_now;
+            record_spec_accept(&st, a - 1, pld_src, true);
             st.passes++;
 
             int n_before = n_out;
-            bool term = false;
-            for (int j = 1; j < a && n_out < gp.max_new; j++) {
-                out[n_out++] = toks[j];
-                if (emit_token(&ec, eng->tok, toks[j])) { term = true; break; }
-            }
+            bool term = emit_spec_accepted(&ec, eng->tok, toks + 1, a - 1, out, &n_out, gp.max_new);
             int32_t bonus = g_ids[a - 1];
             if (!term && n_out < gp.max_new) {
                 out[n_out++] = bonus;
