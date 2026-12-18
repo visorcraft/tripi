@@ -875,7 +875,7 @@ void tripi_engine_reset(TriPiEngine *eng) {
 /* ============================================================================
  * GPU+CPU Split Head Helper & Low-level Prefill / Step / Logits
  * ============================================================================ */
-static int32_t run_q4_head(TriPiEngine *eng, const float *h_final) {
+int32_t tripi_eng_run_q4_head(TriPiEngine *eng, const float *h_final) {
     if (eng->gpu_head.active) {
         GpuHeadState *gh = &eng->gpu_head;
         eng->run_gpu_head_dispatches++;
@@ -897,7 +897,7 @@ static int32_t run_q4_head(TriPiEngine *eng, const float *h_final) {
     return cid;
 }
 
-static int32_t run_moe_head(TriPiEngine *eng, const float *x_raw, const float *h_norm) {
+int32_t tripi_eng_run_moe_head(TriPiEngine *eng, const float *x_raw, const float *h_norm) {
     if (eng->gpu_head.active) {
         GpuHeadState *gh = &eng->gpu_head;
         eng->run_gpu_head_dispatches++;
@@ -927,7 +927,7 @@ static int32_t run_moe_head(TriPiEngine *eng, const float *x_raw, const float *h
     return cid;
 }
 
-static void run_moe_head_batch(TriPiEngine *eng, const float *h_all, int m_ver, int32_t *out_ids) {
+void tripi_eng_run_moe_head_batch(TriPiEngine *eng, const float *h_all, int m_ver, int32_t *out_ids) {
     if (eng->gpu_head.active && m_ver >= 1 && m_ver <= 8) {
         GpuHeadState *gh = &eng->gpu_head;
         eng->run_gpu_head_dispatches++;
@@ -954,9 +954,8 @@ static void run_moe_head_batch(TriPiEngine *eng, const float *h_all, int m_ver, 
     tripi_v2_moe_head_batch_slice(h_all, m_ver, 0, eng->info.vocab, cvals, out_ids);
 }
 
-static int engine_check_backend_err(TriPiEngine *eng);
 
-static int engine_moe_verify_batch(TriPiEngine *eng, const int32_t *toks, int m_ver, int pos,
+int tripi_eng_moe_verify_batch(TriPiEngine *eng, const int32_t *toks, int m_ver, int pos,
                                    int32_t *out_g_ids, float *out_h_all_opt) {
     float *h_dst = out_h_all_opt ? out_h_all_opt : eng->spec_hall;
     const char *cv_env = getenv("TRIPI_D27_CPU_VERIFY_MAX");
@@ -967,24 +966,24 @@ static int engine_moe_verify_batch(TriPiEngine *eng, const int32_t *toks, int m_
         tripi_dense27b_pick_verify_geom(eng->dense27b_runner, m_ver) > 0) {
         int rc = tripi_dense27b_verify_body(eng->dense27b_runner, toks, m_ver, pos, h_dst);
         if (rc != 0) return rc;
-        if (out_g_ids) run_moe_head_batch(eng, h_dst, m_ver, out_g_ids);
-        return engine_check_backend_err(eng);
+        if (out_g_ids) tripi_eng_run_moe_head_batch(eng, h_dst, m_ver, out_g_ids);
+        return tripi_eng_check_backend_err(eng);
     }
     if (eng->dense27b_runner && tripi_dense27b_uses_cpu_m1(eng->dense27b_runner)) {
         (void)tripi_v2_set_active_threads(tripi_v2_get_spawned_threads());
     }
     if (eng->gpu_head.active && out_g_ids && m_ver >= 1 && m_ver <= 8) {
         tripi_v2_moe_verify_batch(toks, m_ver, pos, NULL, h_dst);
-        int rc = engine_check_backend_err(eng);
+        int rc = tripi_eng_check_backend_err(eng);
         if (rc != 0) return rc;
-        run_moe_head_batch(eng, h_dst, m_ver, out_g_ids);
-        return engine_check_backend_err(eng);
+        tripi_eng_run_moe_head_batch(eng, h_dst, m_ver, out_g_ids);
+        return tripi_eng_check_backend_err(eng);
     }
     tripi_v2_moe_verify_batch(toks, m_ver, pos, out_g_ids, out_h_all_opt);
-    return engine_check_backend_err(eng);
+    return tripi_eng_check_backend_err(eng);
 }
 
-static void engine_clear_backend_err(TriPiEngine *eng) {
+void tripi_eng_clear_backend_err(TriPiEngine *eng) {
     if (!eng) return;
     eng->last_error = 0;
     if (eng->info.family == TRIPI_FAMILY_MOE)         tripi_v2_moe_clear_error();
@@ -992,7 +991,7 @@ static void engine_clear_backend_err(TriPiEngine *eng) {
     else if (eng->info.family == TRIPI_FAMILY_GPTOSS) tripi_v2_gptoss_clear_error();
 }
 
-static int engine_check_backend_err(TriPiEngine *eng) {
+int tripi_eng_check_backend_err(TriPiEngine *eng) {
     if (!eng) return -1;
     int err = 0;
     if (eng->info.family == TRIPI_FAMILY_MOE)         err = tripi_v2_moe_get_last_error();
@@ -1002,7 +1001,7 @@ static int engine_check_backend_err(TriPiEngine *eng) {
     return eng->last_error;
 }
 
-static int prefill_moe_hetero(TriPiEngine *eng, const int32_t *ids, const float *embeds_opt,
+int tripi_eng_prefill_moe_hetero(TriPiEngine *eng, const int32_t *ids, const float *embeds_opt,
                               int n, int pos0, bool do_head, float *h, int32_t *out_tok) {
     if (out_tok) *out_tok = -1;
     TriPiNpuMoe *npu = eng->npu_runner;
@@ -1079,7 +1078,7 @@ static int prefill_moe_hetero(TriPiEngine *eng, const int32_t *ids, const float 
             if (!is_dense && !use_npu && eff_split > 0 && s_need != 0) eng->run_npu_fallbacks++;
             int cpu_lo = use_npu ? eff_split : 0;
             tripi_v2_moe_run_cpu_exps_cur(l, cur, eng->npu_top_ids, eng->npu_top_wts, cpu_lo, eng->info.NE);
-            if (engine_check_backend_err(eng) != 0) {
+            if (tripi_eng_check_backend_err(eng) != 0) {
                 if (use_npu) (void)tripi_npu_moe_wait(npu);
                 return eng->last_error;
             }
@@ -1115,11 +1114,11 @@ static int prefill_moe_hetero(TriPiEngine *eng, const int32_t *ids, const float 
     }
 
     tripi_v2_moe_get_last_x(last_cur, eng->x_raw_buf, h);
-    if (do_head && out_tok) *out_tok = run_moe_head(eng, eng->x_raw_buf, h);
-    return engine_check_backend_err(eng);
+    if (do_head && out_tok) *out_tok = tripi_eng_run_moe_head(eng, eng->x_raw_buf, h);
+    return tripi_eng_check_backend_err(eng);
 }
 
-static int prefill_q4_hetero(TriPiEngine *eng, const int32_t *ids, const float *embeds_opt,
+int tripi_eng_prefill_q4_hetero(TriPiEngine *eng, const int32_t *ids, const float *embeds_opt,
                              int n, int pos0, bool do_head, float *h, int32_t *out_tok) {
     if (out_tok) *out_tok = -1;
     TriPiNpuMoe *npu = eng->npu_runner;
@@ -1178,7 +1177,7 @@ static int prefill_q4_hetero(TriPiEngine *eng, const int32_t *ids, const float *
             if (!use_npu && eff_split > 0 && s_need != 0) eng->run_npu_fallbacks++;
             int cpu_lo = use_npu ? eff_split : 0;
             tripi_v2_q4_run_cpu_exps_cur(l, cur, eng->npu_top_ids, eng->npu_top_wts, cpu_lo, eng->info.NE);
-            if (engine_check_backend_err(eng) != 0) {
+            if (tripi_eng_check_backend_err(eng) != 0) {
                 if (use_npu) (void)tripi_npu_moe_wait(npu);
                 return eng->last_error;
             }
@@ -1203,8 +1202,8 @@ static int prefill_q4_hetero(TriPiEngine *eng, const int32_t *ids, const float *
     }
 
     tripi_v2_q4_finish_chunk_head(last_cur, h, NULL);
-    if (do_head && out_tok) *out_tok = run_q4_head(eng, h);
-    return engine_check_backend_err(eng);
+    if (do_head && out_tok) *out_tok = tripi_eng_run_q4_head(eng, h);
+    return tripi_eng_check_backend_err(eng);
 }
 
 const TriPiResolvedPlan *tripi_engine_plan(const TriPiEngine *eng) {
@@ -1215,7 +1214,7 @@ int tripi_engine_prefill_embeds_ex(TriPiEngine *eng, const int32_t *ids, const f
                                    int n, int pos0, bool do_head, float *out_h, int32_t *out_tok) {
     if (out_tok) *out_tok = -1;
     if (!eng || !ids || n <= 0) return -1;
-    engine_clear_backend_err(eng);
+    tripi_eng_clear_backend_err(eng);
     float *h = out_h ? out_h : eng->h_buf;
     int32_t tok = -1;
     int rc = 0;
@@ -1229,17 +1228,17 @@ int tripi_engine_prefill_embeds_ex(TriPiEngine *eng, const int32_t *ids, const f
                 !tripi_dense27b_is_quarantined(eng->dense27b_runner)) {
                 rc = tripi_dense27b_prefill(eng->dense27b_runner, ids, embeds_opt, n, pos0,
                                             eng->x_raw_buf, h, NULL, NULL, 0);
-                if (rc == 0 && do_head) tok = run_moe_head(eng, eng->x_raw_buf, h);
+                if (rc == 0 && do_head) tok = tripi_eng_run_moe_head(eng, eng->x_raw_buf, h);
             } else if (n >= 64 && (eng->npu_runner || tripi_eng_try_lazy_npu_init(eng)) &&
                 !tripi_npu_moe_is_quarantined(eng->npu_runner)) {
-                rc = prefill_moe_hetero(eng, ids, embeds_opt, n, pos0, do_head, h, &tok);
+                rc = tripi_eng_prefill_moe_hetero(eng, ids, embeds_opt, n, pos0, do_head, h, &tok);
             } else if (do_head && eng->gpu_head.active) {
                 (void)tripi_v2_set_active_threads(tripi_v2_get_spawned_threads());
                 if (embeds_opt) tripi_v2_moe_prefill_embeds(ids, embeds_opt, n, pos0, h, 0);
                 else            tripi_v2_moe_prefill(ids, n, pos0, h, 0);
-                if (engine_check_backend_err(eng) == 0) {
+                if (tripi_eng_check_backend_err(eng) == 0) {
                     tripi_v2_moe_get_last_x(0, eng->x_raw_buf, h);
-                    tok = run_moe_head(eng, eng->x_raw_buf, h);
+                    tok = tripi_eng_run_moe_head(eng, eng->x_raw_buf, h);
                 }
             } else {
                 (void)tripi_v2_set_active_threads(tripi_v2_get_spawned_threads());
@@ -1250,11 +1249,11 @@ int tripi_engine_prefill_embeds_ex(TriPiEngine *eng, const int32_t *ids, const f
         case TRIPI_FAMILY_QWEN4:
             if (n >= 256 && (eng->npu_runner || tripi_eng_try_lazy_npu_init(eng)) &&
                 !tripi_npu_moe_is_quarantined(eng->npu_runner)) {
-                rc = prefill_q4_hetero(eng, ids, embeds_opt, n, pos0, do_head, h, &tok);
+                rc = tripi_eng_prefill_q4_hetero(eng, ids, embeds_opt, n, pos0, do_head, h, &tok);
             } else if (do_head && eng->gpu_head.active) {
                 if (embeds_opt) tripi_v2_q4_prefill_embeds(ids, embeds_opt, n, pos0, h, 0);
                 else            tripi_v2_q4_prefill(ids, n, pos0, h, 0);
-                if (engine_check_backend_err(eng) == 0) tok = run_q4_head(eng, h);
+                if (tripi_eng_check_backend_err(eng) == 0) tok = tripi_eng_run_q4_head(eng, h);
             } else {
                 if (embeds_opt) tok = tripi_v2_q4_prefill_embeds(ids, embeds_opt, n, pos0, h, do_head ? 1 : 0);
                 else            tok = tripi_v2_q4_prefill(ids, n, pos0, h, do_head ? 1 : 0);
@@ -1278,7 +1277,7 @@ int tripi_engine_prefill_embeds_ex(TriPiEngine *eng, const int32_t *ids, const f
             rc = -1;
             break;
     }
-    int berr = engine_check_backend_err(eng);
+    int berr = tripi_eng_check_backend_err(eng);
     if (rc == 0 && berr != 0) rc = berr;
     if (rc != 0) {
         if (eng->last_error == 0) eng->last_error = rc;
@@ -1303,7 +1302,7 @@ int32_t tripi_engine_prefill(TriPiEngine *eng, const int32_t *ids, int n, int po
 int tripi_engine_step_ex(TriPiEngine *eng, int32_t tok, int pos, float *out_h, int32_t *out_tok) {
     if (out_tok) *out_tok = -1;
     if (!eng) return -1;
-    engine_clear_backend_err(eng);
+    tripi_eng_clear_backend_err(eng);
     float *h = out_h ? out_h : eng->h_buf;
     int32_t nt = -1;
     switch (eng->info.family) {
@@ -1317,11 +1316,11 @@ int tripi_engine_step_ex(TriPiEngine *eng, int32_t tok, int pos, float *out_h, i
                     if (out_tok) *out_tok = -1;
                     return -13;
                 }
-                if (engine_check_backend_err(eng) == 0) nt = run_moe_head(eng, eng->x_raw_buf, h);
+                if (tripi_eng_check_backend_err(eng) == 0) nt = tripi_eng_run_moe_head(eng, eng->x_raw_buf, h);
             } else if (eng->gpu_head.active) {
                 (void)tripi_v2_set_active_threads(tripi_v2_get_spawned_threads());
                 tripi_v2_moe_body_step(tok, pos, eng->x_raw_buf, h);
-                if (engine_check_backend_err(eng) == 0) nt = run_moe_head(eng, eng->x_raw_buf, h);
+                if (tripi_eng_check_backend_err(eng) == 0) nt = tripi_eng_run_moe_head(eng, eng->x_raw_buf, h);
             } else {
                 (void)tripi_v2_set_active_threads(tripi_v2_get_spawned_threads());
                 nt = tripi_v2_moe_step(tok, pos, h, 0, eng->info.vocab, NULL);
@@ -1330,7 +1329,7 @@ int tripi_engine_step_ex(TriPiEngine *eng, int32_t tok, int pos, float *out_h, i
         case TRIPI_FAMILY_QWEN4:
             if (eng->gpu_head.active) {
                 tripi_v2_q4_body_step(tok, pos, h, NULL);
-                if (engine_check_backend_err(eng) == 0) nt = run_q4_head(eng, h);
+                if (tripi_eng_check_backend_err(eng) == 0) nt = tripi_eng_run_q4_head(eng, h);
             } else {
                 nt = tripi_v2_q4_step(tok, pos, h, 0, eng->info.vocab, NULL);
             }
@@ -1349,7 +1348,7 @@ int tripi_engine_step_ex(TriPiEngine *eng, int32_t tok, int pos, float *out_h, i
             if (out_tok) *out_tok = -1;
             return -1;
     }
-    int berr = engine_check_backend_err(eng);
+    int berr = tripi_eng_check_backend_err(eng);
     if (berr != 0) {
         if (out_tok) *out_tok = -1;
         return berr;
@@ -1360,7 +1359,7 @@ int tripi_engine_step_ex(TriPiEngine *eng, int32_t tok, int pos, float *out_h, i
 
 int tripi_engine_body_step_ex(TriPiEngine *eng, int32_t tok, int pos, float *out_h) {
     if (!eng) return -1;
-    engine_clear_backend_err(eng);
+    tripi_eng_clear_backend_err(eng);
     float *h = out_h ? out_h : eng->h_buf;
     switch (eng->info.family) {
         case TRIPI_FAMILY_DENSE:
@@ -1392,7 +1391,7 @@ int tripi_engine_body_step_ex(TriPiEngine *eng, int32_t tok, int pos, float *out
         case TRIPI_FAMILY_FLUNG:
             return -1;
     }
-    return engine_check_backend_err(eng);
+    return tripi_eng_check_backend_err(eng);
 }
 
 int32_t tripi_engine_step(TriPiEngine *eng, int32_t tok, int pos, float *out_h) {
@@ -1431,1670 +1430,4 @@ int tripi_engine_logits(TriPiEngine *eng, const float *h, float *out_logits) {
             return -1;
     }
     return -1;
-}
-
-/* ============================================================================
- * High-Level Generation (Plain, Qwen4 Native MTP / Hybrid PLD+MTP, MoE PLD, Eagle3)
- * ============================================================================ */
-typedef struct {
-    TriPiStreamDecoder  local_sdec;
-    TriPiStreamDecoder *sdec;
-    TriPiStopMatcher    local_stop_matcher;
-    TriPiStopMatcher   *stop_matcher;
-    bool                owns_stop_matcher;
-    TriPiTokenCallback  cb;
-    void               *cb_user;
-    const TriPiGenParams *params;
-    bool                stopped_by_str;
-    bool                stop_err;
-    bool                cancelled;
-    /* Per-token inter-token latency capture (ms) */
-    double              last_tok_t;
-    double             *itl_ms;
-    int                 itl_cnt;
-    int                 itl_cap;
-    /* Per-decode-pass wall latency (ms) and emitted tokens per pass (I1) */
-    double             *pass_ms;
-    double             *pass_toks;
-    int                 pass_cnt;
-    int                 pass_cap;
-} EmitCtx;
-
-static void record_pass(EmitCtx *ec, double ms, double n_toks) {
-    if (ec && ec->pass_ms && ec->pass_toks && ec->pass_cnt < ec->pass_cap) {
-        ec->pass_ms[ec->pass_cnt]   = ms;
-        ec->pass_toks[ec->pass_cnt] = n_toks;
-        ec->pass_cnt++;
-    }
-}
-
-static int cmp_double_asc(const void *a, const void *b) {
-    double da = *(const double *)a, db = *(const double *)b;
-    return (da < db) ? -1 : ((da > db) ? 1 : 0);
-}
-
-static bool emit_token(EmitCtx *ec, const TriPiTokenizer *tok, int32_t tid) {
-    double now_t = tripi_eng_now_sec();
-    if (ec->last_tok_t > 0.0 && ec->itl_ms && ec->itl_cnt < ec->itl_cap) {
-        ec->itl_ms[ec->itl_cnt++] = (now_t - ec->last_tok_t) * 1e3;
-    }
-    ec->last_tok_t = now_t;
-    if (tripi_tok_is_eos(tok, tid)) return true;
-    char piece[1024];
-    size_t plen = 0;
-    TriPiStopDecStatus ds = tripi_stop_decode_token(ec->sdec, ec->stop_matcher, tid,
-                                                    piece, sizeof(piece), &plen);
-    if (ds == TRIPI_STOP_DEC_ERR) {
-        ec->stop_err = true;
-        return true;
-    }
-    if (ds == TRIPI_STOP_DEC_MATCH) {
-        ec->stopped_by_str = true;
-        return true;
-    }
-    if (plen > 0) {
-        if (ec->cb && ec->cb(tid, piece, plen, ec->cb_user) != 0) {
-            ec->cancelled = true;
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool emit_spec_accepted(
-    EmitCtx *ec,
-    const TriPiTokenizer *tok,
-    const int32_t *tokens,
-    int count,
-    int32_t *out,
-    int *n_out,
-    int max_new
-) {
-    for (int j = 0; j < count && *n_out < max_new; j++) {
-        out[(*n_out)++] = tokens[j];
-        if (emit_token(ec, tok, tokens[j])) return true;
-    }
-    return false;
-}
-
-static void record_spec_accept(TriPiGenStats *st, int acc_now, int pld_src, bool fallback_mtp) {
-    st->accepted += acc_now;
-    if (pld_src == 1)      st->pld_l1_accepted += acc_now;
-    else if (pld_src == 2) st->pld_l2_accepted += acc_now;
-    else if (fallback_mtp) st->mtp_accepted    += acc_now;
-}
-
-static int32_t sample_from_h(TriPiEngine *eng, const float *h, int32_t greedy_tok, const TriPiGenParams *p,
-                             uint64_t *rng, const int32_t *out, int n_out) {
-    if (p->temperature <= 1e-6f && p->repeat_penalty <= 1.0001f && greedy_tok >= 0) {
-        return greedy_tok;
-    }
-    tripi_engine_logits(eng, h, eng->logits_buf);
-    return tripi_engine_sample(eng->logits_buf, eng->info.vocab, p, rng, out, n_out);
-}
-
-typedef struct {
-    EmitCtx              *ec;
-    const TriPiTokenizer *tok;
-    int32_t              *out;
-    int                   n_out;
-    int                   max_out;
-    bool                  stopped;
-} FlungEmitBridge;
-
-static int flung_on_token_bridge(int32_t token_id, int32_t block_idx, void *user) {
-    (void)block_idx;
-    FlungEmitBridge *b = (FlungEmitBridge *)user;
-    if (!b || b->stopped || b->n_out >= b->max_out) return 1;
-    b->out[b->n_out++] = token_id;
-    if (emit_token(b->ec, b->tok, token_id)) {
-        b->stopped = true;
-        return 1;
-    }
-    return 0;
-}
-
-static int generate_flung_request(
-    TriPiEngine *eng,
-    const int32_t *prompt_ids,
-    int n_prompt,
-    const TriPiGenParams *gp,
-    TriPiTokenCallback cb,
-    void *cb_user,
-    int32_t **out_ids_opt,
-    int *out_n_ids_opt,
-    TriPiGenStats *out_stats
-) {
-    if (!eng || !eng->flung) return -1;
-    int need_cap = gp->max_new + 32;
-    if (need_cap > eng->gen_out_cap) {
-        int32_t *nb = (int32_t *)realloc(eng->gen_out_buf, (size_t)need_cap * sizeof(int32_t));
-        if (!nb) return -1;
-        eng->gen_out_buf = nb;
-        eng->gen_out_cap = need_cap;
-    }
-
-    EmitCtx ec;
-    memset(&ec, 0, sizeof(ec));
-    tripi_sdec_init(&ec.local_sdec, eng->tok, true);
-    ec.sdec = &ec.local_sdec;
-    if (tripi_stop_match_init(&ec.local_stop_matcher, gp->stop_strings, gp->n_stop_strings) != 0) {
-        return -1;
-    }
-    ec.stop_matcher = &ec.local_stop_matcher;
-    ec.owns_stop_matcher = true;
-    ec.cb      = cb;
-    ec.cb_user = cb_user;
-    ec.params  = gp;
-
-    FlungEmitBridge br;
-    memset(&br, 0, sizeof(br));
-    br.ec      = &ec;
-    br.tok     = eng->tok;
-    br.out     = eng->gen_out_buf;
-    br.max_out = gp->max_new;
-
-    TriPiFlungGenParams fp;
-    tripi_flung_gen_params_default(&fp);
-    fp.max_new_tokens = gp->max_new;
-    if (gp->flung_steps >= 2)       fp.steps       = gp->flung_steps;
-    if (gp->flung_stable_stop >= 0) fp.stable_stop = gp->flung_stable_stop;
-    if (gp->temperature > 1e-6f)    fp.temperature = gp->temperature;
-    if (gp->top_p > 0.0f && gp->top_p <= 1.0f) fp.top_p = gp->top_p;
-    if (gp->seed != 0 && gp->seed != 42ULL) fp.seed = (int64_t)gp->seed;
-    fp.stop_id = tripi_tok_eot_id(eng->tok);
-    if (fp.stop_id < 0) fp.stop_id = tripi_tok_eos_id(eng->tok);
-
-    TriPiFlungStats fst;
-    memset(&fst, 0, sizeof(fst));
-    int rc = tripi_flung_generate(eng->flung, prompt_ids, n_prompt, &fp,
-                                  flung_on_token_bridge, NULL, &br,
-                                  NULL, 0, NULL, &fst);
-    if (ec.stop_err && rc == 0) rc = -1;
-    if (ec.owns_stop_matcher) tripi_stop_match_free(ec.stop_matcher);
-
-    char tail_buf[64];
-    size_t fl = tripi_sdec_finish(ec.sdec, tail_buf, sizeof(tail_buf));
-    if (fl > 0 && cb && !ec.cancelled && rc == 0) cb(-1, tail_buf, fl, cb_user);
-
-    if (out_ids_opt) {
-        int32_t *copy = (int32_t *)malloc((size_t)(br.n_out > 0 ? br.n_out : 1) * sizeof(int32_t));
-        if (copy && br.n_out > 0) memcpy(copy, br.out, (size_t)br.n_out * sizeof(int32_t));
-        *out_ids_opt = copy;
-    }
-    if (out_n_ids_opt) *out_n_ids_opt = br.n_out;
-    if (out_stats) {
-        TriPiGenStats st;
-        memset(&st, 0, sizeof(st));
-        st.prompt_tokens      = n_prompt;
-        st.generated_tokens   = br.n_out;
-        st.prefill_s          = fst.prefill_s;
-        st.decode_s           = (fst.total_s > fst.prefill_s) ? (fst.total_s - fst.prefill_s) : fst.decode_s;
-        st.pp_tps             = fst.prefill_tps;
-        st.decode_tps         = fst.decode_tps;
-        st.ttft_ms            = fst.ttft_ms;
-        st.passes             = fst.n_forwards;
-        st.toks_per_pass      = (fst.n_forwards > 0) ? ((double)br.n_out / (double)fst.n_forwards) : 0.0;
-        st.npu_jobs_completed = fst.npu_jobs;
-        st.npu_jobs_submitted = fst.npu_jobs;
-        st.npu_exec_s         = fst.npu_exec_s;
-        if (rc != 0) snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
-        else if (ec.cancelled) snprintf(st.finish_reason, sizeof(st.finish_reason), "cancelled");
-        else if (fst.stopped_by_eot || ec.stopped_by_str || br.stopped) snprintf(st.finish_reason, sizeof(st.finish_reason), "stop");
-        else snprintf(st.finish_reason, sizeof(st.finish_reason), "length");
-        *out_stats = st;
-    }
-    return rc;
-}
-
-int tripi_engine_generate_embeds_handoff(
-    TriPiEngine *eng,
-    const int32_t *prompt_ids,
-    const float *prompt_embeds_opt,
-    int n_prompt,
-    const TriPiGenParams *params,
-    TriPiTokenCallback cb,
-    void *cb_user,
-    TriPiYieldCheck yield_fn,
-    void *yield_user,
-    uint64_t *io_rng_state,
-    TriPiGenEmitHandoff *handoff_opt,
-    int32_t **out_ids_opt,
-    int *out_n_ids_opt,
-    TriPiGenStats *out_stats
-) {
-    if (!eng || !prompt_ids || n_prompt <= 0) return -1;
-    TriPiGenParams gp;
-    if (params) gp = *params; else tripi_gen_params_default(&gp);
-    if (!tripi_policy_valid(gp.mtp_policy) ||
-        !tripi_policy_valid(gp.pld_policy) ||
-        !tripi_policy_valid(gp.eagle3_policy) ||
-        !tripi_policy_valid(gp.drafter_policy)) {
-        eng->last_error = -1;
-        return -1;
-    }
-    if (gp.max_new <= 0) gp.max_new = 1;
-    if (n_prompt >= eng->info.tmax) return -2;
-
-    if (eng->info.family == TRIPI_FAMILY_FLUNG) {
-        return generate_flung_request(eng, prompt_ids, n_prompt, &gp, cb, cb_user,
-                                      out_ids_opt, out_n_ids_opt, out_stats);
-    }
-
-    int need_cap = gp.max_new + 32;
-    if (need_cap > eng->gen_out_cap) {
-        int32_t *nb = (int32_t *)realloc(eng->gen_out_buf, (size_t)need_cap * sizeof(int32_t));
-        if (!nb) return -1;
-        eng->gen_out_buf = nb;
-        eng->gen_out_cap = need_cap;
-    }
-    if (need_cap > eng->gen_itl_cap) {
-        double *nb = (double *)realloc(eng->gen_itl_buf, (size_t)need_cap * sizeof(double));
-        if (!nb) return -1;
-        eng->gen_itl_buf = nb;
-        eng->gen_itl_cap = need_cap;
-    }
-    if (need_cap > eng->gen_pass_cap) {
-        double *nm = (double *)realloc(eng->gen_pass_ms_buf, (size_t)need_cap * sizeof(double));
-        double *nt = (double *)realloc(eng->gen_pass_toks_buf, (size_t)need_cap * sizeof(double));
-        if (!nm || !nt) {
-            if (nm) eng->gen_pass_ms_buf = nm;
-            if (nt) eng->gen_pass_toks_buf = nt;
-            return -1;
-        }
-        eng->gen_pass_ms_buf   = nm;
-        eng->gen_pass_toks_buf = nt;
-        eng->gen_pass_cap      = need_cap;
-    }
-    int32_t *out = eng->gen_out_buf;
-    int n_out = 0;
-
-    TriPiGenStats st;
-    memset(&st, 0, sizeof(st));
-    st.prompt_tokens = n_prompt;
-    snprintf(st.finish_reason, sizeof(st.finish_reason), "length");
-
-    EmitCtx ec;
-    memset(&ec, 0, sizeof(ec));
-    if (handoff_opt && handoff_opt->sdec) {
-        ec.sdec = handoff_opt->sdec;
-    } else {
-        tripi_sdec_init(&ec.local_sdec, eng->tok, true);
-        ec.sdec = &ec.local_sdec;
-    }
-    if (handoff_opt && handoff_opt->stop_matcher) {
-        ec.stop_matcher = handoff_opt->stop_matcher;
-        ec.owns_stop_matcher = false;
-    } else {
-        if (tripi_stop_match_init(&ec.local_stop_matcher, gp.stop_strings, gp.n_stop_strings) != 0) {
-            snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
-            if (out_stats) *out_stats = st;
-            return -1;
-        }
-        ec.stop_matcher = &ec.local_stop_matcher;
-        ec.owns_stop_matcher = true;
-    }
-    ec.cb      = cb;
-    ec.cb_user = cb_user;
-    ec.params  = &gp;
-    ec.itl_cap   = need_cap;
-    ec.itl_ms    = eng->gen_itl_buf;
-    ec.pass_cap  = need_cap;
-    ec.pass_ms   = eng->gen_pass_ms_buf;
-    ec.pass_toks = eng->gen_pass_toks_buf;
-
-    eng->run_npu_fallbacks       = 0;
-    eng->run_gpu_head_dispatches = 0;
-    eng->run_npu_exposed_wait_s  = 0.0;
-    TriPiNpuMoeStats npu_st0;
-    memset(&npu_st0, 0, sizeof(npu_st0));
-    if (eng->npu_runner) tripi_npu_moe_stats(eng->npu_runner, &npu_st0);
-    TriPiDense27BStats d27_st0;
-    memset(&d27_st0, 0, sizeof(d27_st0));
-    if (eng->dense27b_runner) tripi_dense27b_stats(eng->dense27b_runner, &d27_st0);
-    TriPiGemma4Stats g4_st0;
-    memset(&g4_st0, 0, sizeof(g4_st0));
-    if (eng->gemma4_runner) tripi_gemma4_stats(eng->gemma4_runner, &g4_st0);
-
-    uint64_t rng = (io_rng_state && *io_rng_state != 0ULL)
-                 ? *io_rng_state
-                 : (gp.seed ? gp.seed : 42ULL);
-    bool greedy = (gp.temperature <= 1e-6f && gp.repeat_penalty <= 1.0001f);
-    /* Re-resolve speculation per request (skip priming when max_new <= 1; AUTO enables native built-in MTP). */
-    bool can_spec = (greedy && gp.max_new > 1);
-    bool want_mtp    = tripi_engine_mtp_enabled(eng, &gp) &&
-                       !(gp.mtp_policy == TRIPI_POLICY_AUTO && prompt_embeds_opt != NULL);
-    bool want_pld    = (gp.pld_policy == TRIPI_POLICY_ON)    || (gp.pld_policy == TRIPI_POLICY_OFF && gp.use_pld);
-    bool want_eagle3 = (gp.eagle3_policy == TRIPI_POLICY_ON) || (gp.eagle3_policy == TRIPI_POLICY_OFF && gp.use_eagle3);
-    bool want_draft  = (gp.drafter_policy == TRIPI_POLICY_ON)|| (gp.drafter_policy == TRIPI_POLICY_OFF && gp.use_drafter);
-    const char *zsf_env = getenv("TRIPI_ZAYA_SF");
-    bool zsf_env_on  = (zsf_env && zsf_env[0] && atoi(zsf_env) > 0);
-    bool zsf_env_off = (zsf_env && zsf_env[0] && atoi(zsf_env) == 0);
-    bool want_zaya_sf = !zsf_env_off &&
-                        (zsf_env_on ||
-                         (gp.zaya_sf_policy == TRIPI_POLICY_ON) ||
-                         (gp.zaya_sf_policy == TRIPI_POLICY_AUTO && eng->cfg.draft_heads_path && eng->cfg.draft_heads_path[0]) ||
-                         (gp.zaya_sf_policy == TRIPI_POLICY_OFF && gp.use_zaya_sf));
-    bool use_drafter = (eng->drafter != NULL && want_draft && can_spec &&
-                        (eng->info.family == TRIPI_FAMILY_MOE || eng->info.family == TRIPI_FAMILY_QWEN4 ||
-                         eng->info.family == TRIPI_FAMILY_GEMMA4));
-    bool use_zaya_sf = (!use_drafter && eng->zaya_heads != NULL &&
-                        strcmp(eng->info.arch, "zaya1") == 0 && want_zaya_sf && can_spec);
-    bool use_q4_mtp  = (!use_drafter && !use_zaya_sf && eng->info.family == TRIPI_FAMILY_QWEN4  && want_mtp);
-    bool use_moe_mtp = (!use_drafter && !use_zaya_sf && eng->info.family == TRIPI_FAMILY_MOE    && want_mtp);
-    bool use_eagle3  = (!use_drafter && !use_zaya_sf && eng->info.family == TRIPI_FAMILY_GPTOSS && eng->info.has_eagle3 && want_eagle3 && can_spec);
-    bool use_pld     = (!use_zaya_sf && want_pld && can_spec &&
-                        (eng->info.family == TRIPI_FAMILY_QWEN4 ||
-                         eng->info.family == TRIPI_FAMILY_MOE ||
-                         eng->info.family == TRIPI_FAMILY_GPTOSS));
-
-    tripi_engine_reset(eng);
-    engine_clear_backend_err(eng);
-    bool pld_pinned = false;
-    if (use_pld && eng->pld) {
-        tripi_pld_begin_request(eng->pld);
-        pld_pinned = true;
-        tripi_pld_prefill(eng->pld, prompt_ids, n_prompt, 0);
-    }
-
-    double t_pf0 = tripi_eng_now_sec();
-    int32_t cur = -1;
-    int pos = n_prompt;
-    int gen_rc = 0;
-    int dr_pos_off = 0;
-    float *e3_g_last = NULL;
-
-    if (use_drafter) {
-        /* Chunked prefill + aux hidden capture priming into Pure-C DSpark / DFlash2 KV cache */
-        TriPiDrafterInfo di;
-        tripi_drafter_info(eng->drafter, &di);
-        tripi_drafter_reset(eng->drafter);
-        if (eng->info.family == TRIPI_FAMILY_GEMMA4) {
-            int dr_tmax = (eng->cfg.tmax > 4096) ? eng->cfg.tmax : 4096;
-            const char *tenv = getenv("TRIPI_G4_TAIL_AUX");
-            int eff_tail = tenv ? atoi(tenv) : 128;
-            if (eff_tail > 0 && n_prompt > eff_tail) {
-                int cap_t = dr_tmax - gp.max_new - 32;
-                if (cap_t < 32) cap_t = 32;
-                if (eff_tail > cap_t) eff_tail = cap_t;
-            } else if (n_prompt + gp.max_new + 32 > dr_tmax) {
-                eff_tail = dr_tmax - gp.max_new - 32;
-                if (eff_tail > 256) eff_tail = 256;
-                if (eff_tail < 32)  eff_tail = 32;
-            } else {
-                eff_tail = 0;
-            }
-            int aux_cap = (eff_tail > 0 && n_prompt > eff_tail) ? eff_tail : n_prompt;
-            size_t aux_stride = (size_t)di.n_aux * (size_t)eng->info.H;
-            float *aux_pf = (float *)tripi_eng_aligned64_alloc((size_t)aux_cap * aux_stride * sizeof(float));
-            int aux_rows = 0;
-            if (!aux_pf) {
-                gen_rc = -1;
-            } else {
-                if (prompt_embeds_opt) {
-                    gen_rc = tripi_gemma4_prefill_embeds(eng->gemma4_runner, prompt_embeds_opt, prompt_ids, n_prompt,
-                                                         true, true, aux_pf, &aux_rows, NULL, &cur);
-                } else {
-                    gen_rc = tripi_gemma4_prefill(eng->gemma4_runner, prompt_ids, n_prompt, true, true,
-                                                  eff_tail, aux_pf, &aux_rows, NULL, &cur);
-                }
-                if (gen_rc == 0 && aux_rows > 0) {
-                    dr_pos_off = n_prompt - aux_rows;
-                    tripi_drafter_step_linear(eng->drafter, aux_pf, aux_rows, 0, 0, aux_rows, 0, 0, NULL);
-                }
-            }
-            free(aux_pf);
-        } else {
-            int eff_chunk = 512;
-            if (eng->info.has_loopres) {
-                TriPiLoopResInfo lri;
-                tripi_v2_moe_get_loopres_info(&lri);
-                if (lri.bank_cap > 0 && lri.bank_cap < eff_chunk) eff_chunk = lri.bank_cap;
-            }
-            if (gp.max_pf_chunk > 0 && gp.max_pf_chunk < eff_chunk) eff_chunk = gp.max_pf_chunk;
-            size_t aux_stride = (size_t)di.n_aux * (size_t)eng->info.H;
-            float *aux_pf = (float *)tripi_eng_aligned64_alloc((size_t)eff_chunk * aux_stride * sizeof(float));
-            if (!aux_pf) gen_rc = -1;
-            int done = 0;
-            while (gen_rc == 0 && done < n_prompt) {
-                int cur_n = (n_prompt - done > eff_chunk) ? eff_chunk : (n_prompt - done);
-                bool is_last = (done + cur_n == n_prompt);
-                const float *ce = prompt_embeds_opt ? (prompt_embeds_opt + (size_t)done * (size_t)eng->info.H) : NULL;
-                int32_t nt = -1;
-                if (eng->info.family == TRIPI_FAMILY_MOE &&
-                    (eng->dense27b_runner || tripi_eng_try_lazy_dense27b_init(eng)) &&
-                    !tripi_dense27b_is_quarantined(eng->dense27b_runner)) {
-                    gen_rc = tripi_dense27b_prefill(eng->dense27b_runner, prompt_ids + done, ce, cur_n, done,
-                                                    eng->x_raw_buf, eng->h_buf, NULL, aux_pf, di.n_aux);
-                    if (gen_rc == 0 && is_last) nt = run_moe_head(eng, eng->x_raw_buf, eng->h_buf);
-                } else {
-                    gen_rc = tripi_engine_prefill_embeds_ex(eng, prompt_ids + done, ce, cur_n, done, is_last, eng->h_buf, &nt);
-                    if (gen_rc == 0) {
-                        if (eng->info.family == TRIPI_FAMILY_MOE) tripi_v2_moe_get_aux(aux_pf, cur_n);
-                        else                                      tripi_v2_q4_get_aux(aux_pf, cur_n);
-                    }
-                }
-                if (gen_rc != 0) break;
-                tripi_drafter_step_linear(eng->drafter, aux_pf, cur_n, done, 0, done + cur_n, 0, 0, NULL);
-                if (is_last) cur = nt;
-                done += cur_n;
-            }
-            free(aux_pf);
-        }
-    } else if (use_q4_mtp) {
-        /* Exact chunked prefill + MTP blk.40 seam feeding (arbitrary prompt length & physical chunk size!) */
-        float *h_prev = eng->spec_h2;
-        int eff_chunk = 512;
-        if (eng->npu_runner) {
-            TriPiNpuMoeInfo ni;
-            tripi_npu_moe_info(eng->npu_runner, &ni);
-            if (ni.chunk_m > 0 && ni.chunk_m < eff_chunk) eff_chunk = ni.chunk_m;
-        }
-        if (gp.max_pf_chunk > 0 && gp.max_pf_chunk < eff_chunk) eff_chunk = gp.max_pf_chunk;
-        int done = 0;
-        while (gen_rc == 0 && done < n_prompt) {
-            int cur_n = (n_prompt - done > eff_chunk) ? eff_chunk : (n_prompt - done);
-            bool is_last = (done + cur_n == n_prompt);
-            const float *ce = prompt_embeds_opt ? (prompt_embeds_opt + (size_t)done * (size_t)eng->info.H) : NULL;
-            if (done > 0) {
-                int32_t seam_t = prompt_ids[done];
-                tripi_v2_q4_mtp_feed_batch(&seam_t, h_prev, 1, done - 1);
-            }
-            int32_t nt = -1;
-            gen_rc = tripi_engine_prefill_embeds_ex(eng, prompt_ids + done, ce, cur_n, done, is_last, eng->h_buf, &nt);
-            if (gen_rc != 0) break;
-            if (cur_n > 1) {
-                tripi_v2_q4_mtp_feed_batch(prompt_ids + done + 1, NULL, cur_n - 1, done);
-            }
-            if (is_last) {
-                tripi_v2_q4_get_h_nextn(cur_n - 1, eng->h_nextn_buf);
-                cur = nt;
-            } else {
-                tripi_v2_q4_get_h_nextn(cur_n - 1, h_prev);
-            }
-            done += cur_n;
-        }
-    } else if (use_moe_mtp) {
-        /* Chunked prefill + exact N-1 shifted-token MoE MTP priming (arbitrary length & chunk size >= 1!) */
-        int H = eng->info.H;
-        int eff_chunk = 512;
-        if (eng->info.has_loopres) {
-            TriPiLoopResInfo lri;
-            tripi_v2_moe_get_loopres_info(&lri);
-            if (lri.bank_cap > 0 && lri.bank_cap < eff_chunk) eff_chunk = lri.bank_cap;
-        }
-        if (eng->npu_runner) {
-            TriPiNpuMoeInfo ni;
-            tripi_npu_moe_info(eng->npu_runner, &ni);
-            int g_fold = (ni.TOPK > 0 && eng->info.TOPK > ni.TOPK && (eng->info.TOPK % ni.TOPK) == 0)
-                       ? (eng->info.TOPK / ni.TOPK) : 1;
-            int mc = ni.chunk_m / g_fold;
-            if (mc > 0 && mc < eff_chunk) eff_chunk = mc;
-        }
-        if (gp.max_pf_chunk > 0 && gp.max_pf_chunk < eff_chunk) eff_chunk = gp.max_pf_chunk;
-        float *h_prev  = eng->spec_h2;
-        float *h_chunk = (float *)tripi_eng_aligned64_alloc((size_t)eff_chunk * (size_t)H * sizeof(float));
-        if (!h_chunk) gen_rc = -1;
-        int done = 0;
-        while (gen_rc == 0 && done < n_prompt) {
-            int cur_n = (n_prompt - done > eff_chunk) ? eff_chunk : (n_prompt - done);
-            bool is_last = (done + cur_n == n_prompt);
-            const float *ce = prompt_embeds_opt ? (prompt_embeds_opt + (size_t)done * (size_t)H) : NULL;
-            if (done > 0) {
-                int32_t seam_t = prompt_ids[done];
-                tripi_v2_moe_mtp_append_kv(&seam_t, h_prev, 1, done - 1);
-            }
-            int32_t nt = -1;
-            if ((eng->dense27b_runner || tripi_eng_try_lazy_dense27b_init(eng)) &&
-                !tripi_dense27b_is_quarantined(eng->dense27b_runner)) {
-                gen_rc = tripi_dense27b_prefill(eng->dense27b_runner, prompt_ids + done, ce, cur_n, done,
-                                                eng->x_raw_buf, eng->h_buf, h_chunk, NULL, 0);
-                if (gen_rc == 0 && is_last) nt = run_moe_head(eng, eng->x_raw_buf, eng->h_buf);
-            } else {
-                gen_rc = tripi_engine_prefill_embeds_ex(eng, prompt_ids + done, ce, cur_n, done, is_last, eng->h_buf, &nt);
-                if (gen_rc == 0) tripi_v2_moe_get_all_h_norm(cur_n, h_chunk);
-            }
-            if (gen_rc != 0) break;
-            if (cur_n > 1) {
-                tripi_v2_moe_mtp_append_kv(prompt_ids + done + 1, h_chunk, cur_n - 1, done);
-            }
-            if (is_last) {
-                memcpy(eng->h_buf, h_chunk + (size_t)(cur_n - 1) * (size_t)H, (size_t)H * sizeof(float));
-                cur = nt;
-            } else {
-                memcpy(h_prev, h_chunk + (size_t)(cur_n - 1) * (size_t)H, (size_t)H * sizeof(float));
-            }
-            done += cur_n;
-        }
-        free(h_chunk);
-    } else if (use_eagle3) {
-        /* Chunked prefill + tapped [24,30,36] feature encoding into Eagle3 KV */
-        int H = eng->info.H;
-        e3_g_last = (float *)tripi_eng_aligned64_alloc((size_t)H * sizeof(float));
-        float *chunk_f = (float *)tripi_eng_aligned64_alloc(256u * 3u * (size_t)H * sizeof(float));
-        float *chunk_g = (float *)tripi_eng_aligned64_alloc(256u * (size_t)H * sizeof(float));
-        if (!e3_g_last || !chunk_f || !chunk_g) gen_rc = -1;
-        int done = 0;
-        while (gen_rc == 0 && done < n_prompt) {
-            int clen = (n_prompt - done > 256) ? 256 : (n_prompt - done);
-            bool is_last = (done + clen == n_prompt);
-            int32_t nt = -1;
-            gen_rc = tripi_engine_prefill_ex(eng, prompt_ids + done, clen, done, is_last, eng->h_buf, &nt);
-            if (gen_rc != 0) break;
-            for (int r = 0; r < clen; r++) {
-                tripi_v2_gptoss_get_eagle3_feats(r, chunk_f + (size_t)r * 3u * (size_t)H);
-            }
-            tripi_v2_eagle3_encode(chunk_f, clen, chunk_g);
-            if (done == 0 && clen > 1) {
-                tripi_v2_eagle3_feed_batch(prompt_ids + 1, chunk_g, clen - 1, 0);
-            } else if (done > 0) {
-                int32_t t_br = prompt_ids[done];
-                tripi_v2_eagle3_feed_batch(&t_br, e3_g_last, 1, done - 1);
-                if (clen > 1) {
-                    tripi_v2_eagle3_feed_batch(prompt_ids + done + 1, chunk_g, clen - 1, done);
-                }
-            }
-            memcpy(e3_g_last, chunk_g + (size_t)(clen - 1) * (size_t)H, (size_t)H * sizeof(float));
-            if (is_last) cur = nt;
-            done += clen;
-        }
-        free(chunk_f);
-        free(chunk_g);
-    } else {
-        int32_t nt = -1;
-        if (eng->info.family == TRIPI_FAMILY_GEMMA4 && !greedy) {
-            TriPiCanonSampler cs_pf;
-            tripi_canonicalize_sampler(&gp, eng->info.vocab, &cs_pf);
-            bool use_fused_tk = (cs_pf.top_k >= 1 && cs_pf.top_k <= 256 &&
-                                 tripi_gemma4_has_fused_topk(eng->gemma4_runner));
-            if (use_fused_tk) {
-                int32_t tk_ids[256];
-                float   tk_vals[256];
-                TriPiG4Topk tk = { cs_pf.top_k, cs_pf.repeat_penalty, out, n_out, tk_ids, tk_vals, 0 };
-                gen_rc = tripi_gemma4_prefill_topk(eng->gemma4_runner, prompt_embeds_opt, prompt_ids, n_prompt, &tk);
-                eng->gemma4_logits_ready = false;
-                if (gen_rc == 0) {
-                    cur = tripi_engine_sample_topk(tk.out_ids, tk.out_vals, tk.n_out, eng->info.vocab, &gp, &rng);
-                }
-            } else {
-                if (prompt_embeds_opt) {
-                    gen_rc = tripi_gemma4_prefill_embeds(eng->gemma4_runner, prompt_embeds_opt, prompt_ids, n_prompt,
-                                                         true, false, NULL, NULL, eng->logits_buf, &nt);
-                } else {
-                    gen_rc = tripi_gemma4_prefill(eng->gemma4_runner, prompt_ids, n_prompt, true, false, 0,
-                                                  NULL, NULL, eng->logits_buf, &nt);
-                }
-                if (gen_rc == 0) {
-                    eng->gemma4_logits_ready = true;
-                    cur = tripi_engine_sample(eng->logits_buf, eng->info.vocab, &gp, &rng, out, n_out);
-                }
-            }
-        } else {
-            gen_rc = tripi_engine_prefill_embeds_ex(eng, prompt_ids, prompt_embeds_opt, n_prompt, 0, greedy, eng->h_buf, &nt);
-            if (gen_rc == 0) cur = sample_from_h(eng, eng->h_buf, nt, &gp, &rng, out, n_out);
-        }
-    }
-    if (gen_rc != 0) {
-        if (pld_pinned) tripi_pld_end_request(eng->pld);
-        free(e3_g_last);
-        if (ec.owns_stop_matcher) tripi_stop_match_free(ec.stop_matcher);
-        snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
-        if (out_stats) *out_stats = st;
-        return gen_rc;
-    }
-    st.prefill_s = tripi_eng_now_sec() - t_pf0;
-    st.ttft_ms   = st.prefill_s * 1e3;
-
-    out[n_out++] = cur;
-    bool stopped = emit_token(&ec, eng->tok, cur);
-    if (stopped) {
-        snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
-    } else if (yield_fn && ec.sdec->pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
-               yield_fn(yield_user)) {
-        stopped = true;
-        snprintf(st.finish_reason, sizeof(st.finish_reason), "yield");
-    }
-
-    double t_dec0 = tripi_eng_now_sec();
-    if (!stopped && use_drafter) {
-        /* Pure-C External DSpark / DFlash2 Linear Speculative Decode (100% Exact Greedy Parity!) */
-        TriPiDrafterInfo di;
-        tripi_drafter_info(eng->drafter, &di);
-        int dr_cap = tripi_drafter_max_draft(eng->drafter);
-        if (dr_cap < 1) dr_cap = 1;
-        int eff_k = (gp.drafter_k > 0 && gp.drafter_k <= 15) ? gp.drafter_k : dr_cap;
-        if (eff_k > dr_cap) eff_k = dr_cap;
-        if (eng->info.family == TRIPI_FAMILY_GEMMA4 && eff_k > 11) eff_k = 11;
-        if (gp.drafter_k <= 0) {
-            /* Phase 3 F8 empirically optimal auto draft widths (V1-V3 board sweeps):
-             * - Gemma-4: k=3 (M=4 fills 100% of M=4 NPU graph; +39-81% over k=11 across all 3 tiers)
-             * - MoE (NE>0): k=2 (M=3 bounds 256-expert union explosion; turns Qwen3.5 GeoMean positive)
-             * - Dense (NE==0): k=3 (M=4 beats k=7 by +15-26% on Qwen3.8-27B, Bonsai-27B, Loyal-6GB) */
-            if (eng->info.family == TRIPI_FAMILY_GEMMA4) {
-                if (eff_k > 3) eff_k = 3;
-            } else if (eng->info.NE > 0) {
-                if (eff_k > 2) eff_k = 2;
-            } else if (strcmp(eng->info.arch, "nanbeige") == 0) {
-                /* Nanbeige4.3-3B (3B dense + 2-loop + DFlash2 selector): full block width k=7 wins */
-            } else {
-                if (eff_k > 3) eff_k = 3;
-            }
-        }
-        size_t aux_stride = (size_t)di.n_aux * (size_t)eng->info.H;
-        float *aux_ver = (float *)tripi_eng_aligned64_alloc(17u * aux_stride * sizeof(float));
-        int n_pend_aux = 0;
-        int ctx_pos0 = n_prompt - dr_pos_off;
-        if (!aux_ver) { gen_rc = -1; }
-
-        const char *sp_env = getenv("TRIPI_SPEC_PROFILE");
-        bool spec_prof = (sp_env && sp_env[0] == '1');
-        double p_draft_ms = 0.0, p_dr_ctx = 0.0, p_dr_body = 0.0, p_dr_head = 0.0, p_dr_sel = 0.0;
-        double p_snap_ms = 0.0, p_ver_ms = 0.0, p_aux_ms = 0.0, p_commit_ms = 0.0, p_emit_ms = 0.0, p_tail_ms = 0.0;
-        double p_full_acc_ver_ms = 0.0, p_part_acc_ver_ms = 0.0;
-        int p_spec_passes = 0, p_full_acc_n = 0, p_part_acc_n = 0;
-        uint64_t p_m_sum = 0;
-        TriPiMoeProf mp0;
-        memset(&mp0, 0, sizeof(mp0));
-        if (spec_prof && eng->info.family == TRIPI_FAMILY_MOE) tripi_v2_moe_get_prof(&mp0);
-
-        while (gen_rc == 0 && n_out < gp.max_new && pos < eng->info.tmax) {
-            double t_pass0 = tripi_eng_now_sec();
-            int rem = gp.max_new - n_out;
-            int max_vd = eng->info.tmax - pos - 1;
-            if (max_vd > eff_k) max_vd = eff_k;
-            if (max_vd > rem - 1) max_vd = rem - 1;
-            if (max_vd <= 0) {
-                int32_t nt = -1;
-                gen_rc = tripi_engine_step_ex(eng, cur, pos, eng->h_buf, &nt);
-                if (gen_rc != 0) { snprintf(st.finish_reason, sizeof(st.finish_reason), "error"); break; }
-                cur = nt;
-                out[n_out++] = cur;
-                pos++;
-                st.passes++;
-                double dt_tail = (tripi_eng_now_sec() - t_pass0) * 1e3;
-                if (spec_prof) p_tail_ms += dt_tail;
-                record_pass(&ec, dt_tail, 1.0);
-                if (emit_token(&ec, eng->tok, cur)) {
-                    snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
-                }
-                break;
-            }
-
-            int32_t d_toks[16];
-            double t_s0 = spec_prof ? tripi_eng_now_sec() : 0.0;
-            double d_ctx = 0.0, d_body = 0.0, d_head = 0.0, d_sel = 0.0;
-            int got_d = tripi_drafter_step_linear_timed(
-                eng->drafter, n_pend_aux > 0 ? aux_ver : NULL, n_pend_aux,
-                ctx_pos0, cur, pos - dr_pos_off, max_vd, 1, d_toks,
-                spec_prof ? &d_ctx : NULL, spec_prof ? &d_body : NULL,
-                spec_prof ? &d_head : NULL, spec_prof ? &d_sel : NULL);
-            if (got_d < 0) { gen_rc = -1; snprintf(st.finish_reason, sizeof(st.finish_reason), "error"); break; }
-            if (got_d < max_vd) max_vd = got_d;
-            if (spec_prof) {
-                p_draft_ms += (tripi_eng_now_sec() - t_s0) * 1e3;
-                p_dr_ctx += d_ctx; p_dr_body += d_body; p_dr_head += d_head; p_dr_sel += d_sel;
-            }
-            ctx_pos0 += n_pend_aux;
-            n_pend_aux = 0;
-
-            int32_t toks[17], g_ids[17];
-            toks[0] = cur;
-            for (int j = 0; j < max_vd; j++) toks[1 + j] = d_toks[j];
-            int m_ver = 1 + max_vd;
-            st.drafted += max_vd;
-            p_m_sum += (uint64_t)m_ver;
-            p_spec_passes++;
-
-            double t_v0 = 0.0;
-            if (eng->info.family == TRIPI_FAMILY_GEMMA4) {
-                if (spec_prof) t_v0 = tripi_eng_now_sec();
-                gen_rc = tripi_gemma4_verify_batch(eng->gemma4_runner, toks, m_ver, g_ids, aux_ver, NULL);
-            } else if (eng->info.family == TRIPI_FAMILY_QWEN4) {
-                double t_sn = spec_prof ? tripi_eng_now_sec() : 0.0;
-                tripi_v2_q4_snapshot_state();
-                if (spec_prof) { t_v0 = tripi_eng_now_sec(); p_snap_ms += (t_v0 - t_sn) * 1e3; }
-                tripi_v2_q4_verify_batch(toks, m_ver, pos, g_ids, NULL);
-                gen_rc = engine_check_backend_err(eng);
-            } else {
-                double t_sn = spec_prof ? tripi_eng_now_sec() : 0.0;
-                tripi_v2_moe_snapshot_state();
-                if (spec_prof) { t_v0 = tripi_eng_now_sec(); p_snap_ms += (t_v0 - t_sn) * 1e3; }
-                gen_rc = engine_moe_verify_batch(eng, toks, m_ver, pos, g_ids, NULL);
-            }
-            double ver_ms_now = spec_prof ? ((tripi_eng_now_sec() - t_v0) * 1e3) : 0.0;
-            if (spec_prof) p_ver_ms += ver_ms_now;
-            if (gen_rc != 0) { snprintf(st.finish_reason, sizeof(st.finish_reason), "error"); break; }
-
-            int a = 1;
-            while (a < m_ver && toks[a] == g_ids[a - 1]) a++;
-
-            int a_commit = a;
-            bool hit_stop = false;
-            for (int j = 1; j < a; j++) {
-                if (n_out + j >= gp.max_new || tripi_tok_is_eos(eng->tok, toks[j])) {
-                    a_commit = j + 1;
-                    hit_stop = true;
-                    break;
-                }
-            }
-            if (spec_prof) {
-                if (a_commit >= m_ver) { p_full_acc_n++; p_full_acc_ver_ms += ver_ms_now; }
-                else                   { p_part_acc_n++; p_part_acc_ver_ms += ver_ms_now; }
-            }
-
-            double t_a0 = spec_prof ? tripi_eng_now_sec() : 0.0;
-            double t_c0 = 0.0;
-            if (eng->info.family == TRIPI_FAMILY_GEMMA4) {
-                if (spec_prof) t_c0 = tripi_eng_now_sec();
-                tripi_gemma4_commit_pos(eng->gemma4_runner, a_commit);
-            } else if (eng->info.family == TRIPI_FAMILY_QWEN4) {
-                tripi_v2_q4_get_aux(aux_ver, a_commit);
-                if (spec_prof) { t_c0 = tripi_eng_now_sec(); p_aux_ms += (t_c0 - t_a0) * 1e3; }
-                tripi_v2_q4_commit_spec_state(toks, pos, a_commit, m_ver);
-            } else {
-                tripi_v2_moe_get_aux(aux_ver, a_commit);
-                if (spec_prof) { t_c0 = tripi_eng_now_sec(); p_aux_ms += (t_c0 - t_a0) * 1e3; }
-                tripi_v2_moe_commit_spec_state(toks, pos, a_commit, m_ver);
-            }
-            if (spec_prof) p_commit_ms += (tripi_eng_now_sec() - t_c0) * 1e3;
-            n_pend_aux = a_commit;
-            record_spec_accept(&st, a_commit - 1, 0, true);
-            st.passes++;
-
-            double t_e0 = spec_prof ? tripi_eng_now_sec() : 0.0;
-            int n_before = n_out;
-            bool term = emit_spec_accepted(&ec, eng->tok, toks + 1, a_commit - 1, out, &n_out, gp.max_new);
-            if (!term && !hit_stop && n_out < gp.max_new) {
-                int32_t bonus = g_ids[a_commit - 1];
-                out[n_out++] = bonus;
-                if (emit_token(&ec, eng->tok, bonus)) term = true;
-                cur = bonus;
-            } else {
-                cur = toks[a_commit - 1];
-                if (hit_stop) term = true;
-            }
-            if (spec_prof) p_emit_ms += (tripi_eng_now_sec() - t_e0) * 1e3;
-            record_pass(&ec, (tripi_eng_now_sec() - t_pass0) * 1e3, (double)(n_out - n_before));
-            pos += a_commit;
-            if (term) {
-                snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
-                break;
-            }
-            if (yield_fn && ec.sdec->pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
-                yield_fn(yield_user)) {
-                snprintf(st.finish_reason, sizeof(st.finish_reason), "yield");
-                break;
-            }
-        }
-        if (spec_prof && p_spec_passes > 0) {
-            double loop_ms = (tripi_eng_now_sec() - t_dec0) * 1e3;
-            double accounted = p_draft_ms + p_snap_ms + p_ver_ms + p_aux_ms + p_commit_ms + p_emit_ms + p_tail_ms;
-            double avg_m = (double)p_m_sum / (double)p_spec_passes;
-            fprintf(stderr,
-                "[spec_prof] B=%d sa=%d cap=%d req_k=%d eff_k=%d spec_passes=%d total_passes=%d avg_M=%.2f "
-                "loop=%.1fms (draft=%.1f [ctx=%.1f body=%.1f head=%.1f sel=%.1f] snap=%.1f verify=%.1f "
-                "aux=%.1f commit=%.1f emit=%.1f tail=%.1f uncov=%.1f) full_acc=%d(ver=%.1fms/p) part_acc=%d(ver=%.1fms/p)\n",
-                di.B, di.sample_from_anchor, dr_cap, gp.drafter_k, eff_k, p_spec_passes, st.passes, avg_m,
-                loop_ms, p_draft_ms, p_dr_ctx, p_dr_body, p_dr_head, p_dr_sel,
-                p_snap_ms, p_ver_ms, p_aux_ms, p_commit_ms, p_emit_ms, p_tail_ms, loop_ms - accounted,
-                p_full_acc_n, p_full_acc_n ? (p_full_acc_ver_ms / p_full_acc_n) : 0.0,
-                p_part_acc_n, p_part_acc_n ? (p_part_acc_ver_ms / p_part_acc_n) : 0.0);
-            if (eng->info.family == TRIPI_FAMILY_MOE) {
-                TriPiMoeProf mp1;
-                tripi_v2_moe_get_prof(&mp1);
-                uint64_t dl = mp1.layers_exec - mp0.layers_exec;
-                uint64_t du = mp1.unique_experts_sum - mp0.unique_experts_sum;
-                uint64_t dt = mp1.tokens_exec - mp0.tokens_exec;
-                uint64_t db = mp1.expert_bytes_sum - mp0.expert_bytes_sum;
-                double avg_u = dl ? ((double)du / (double)dl) : 0.0;
-                double rows_per_e = (du && eng->info.TOPK > 0) ? ((double)dt * (double)eng->info.TOPK * ((double)dl / (double)(mp1.calls - mp0.calls ? mp1.calls - mp0.calls : 1)) / (double)du) : 0.0;
-                (void)rows_per_e;
-                double avg_rpe = (avg_u > 0.0 && eng->info.TOPK > 0) ? (avg_m * (double)eng->info.TOPK / avg_u) : 0.0;
-                fprintf(stderr,
-                    "[spec_prof_moe] calls=%llu layers=%llu avg_distinct_exp/layer=%.2f/%d avg_rows/exp=%.2f "
-                    "exp_mb/pass=%.1f ver_body=%.1fms ver_head=%.1fms commit(full=%llu fast_replay=%llu fallback=%llu)\n",
-                    (unsigned long long)(mp1.calls - mp0.calls),
-                    (unsigned long long)dl, avg_u, eng->info.NE, avg_rpe,
-                    (double)db / (1024.0 * 1024.0 * (double)p_spec_passes),
-                    (mp1.verify_body_s - mp0.verify_body_s) * 1e3,
-                    (mp1.verify_head_s - mp0.verify_head_s) * 1e3,
-                    (unsigned long long)(mp1.commit_full_accept - mp0.commit_full_accept),
-                    (unsigned long long)(mp1.commit_fast_replay - mp0.commit_fast_replay),
-                    (unsigned long long)(mp1.commit_full_fallback - mp0.commit_full_fallback));
-            }
-        }
-        free(aux_ver);
-    } else if (!stopped && use_q4_mtp) {
-        /* Native C Qwen4 Hybrid (L1/L2 PLD -> MTP blk.40) Speculative Decode (zero-alloc scratch) */
-        int D = eng->HC * eng->info.H;
-        float *h_cur  = eng->spec_h0;
-        float *h_next = eng->spec_h1;
-        float *h_in   = eng->spec_h2;
-        float *h_mf   = eng->spec_h3;
-        memcpy(h_cur, eng->h_nextn_buf, (size_t)D * sizeof(float));
-        int eff_k_mtp = (gp.mtp_k > 0 && gp.mtp_k <= 15) ? gp.mtp_k : 3;
-        int eff_k_pld = (gp.pld_k > 0 && gp.pld_k <= 15) ? gp.pld_k : 6;
-        int mtp_r1 = (gp.draft_vocab > 0 && gp.draft_vocab < eng->info.vocab) ? gp.draft_vocab : eng->info.vocab;
-
-        while (n_out < gp.max_new && pos < eng->info.tmax) {
-            double t_pass0 = tripi_eng_now_sec();
-            int rem = gp.max_new - n_out;
-            int max_vd = eng->info.tmax - pos - 1;
-            if (max_vd > 15) max_vd = 15;
-            if (max_vd <= 0) {
-                if (use_pld && eng->pld) tripi_pld_commit(eng->pld, &cur, 1);
-                cur = tripi_engine_step(eng, cur, pos, eng->h_buf);
-                out[n_out++] = cur;
-                pos++;
-                st.passes++;
-                record_pass(&ec, (tripi_eng_now_sec() - t_pass0) * 1e3, 1.0);
-                if (emit_token(&ec, eng->tok, cur)) {
-                    snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
-                }
-                break;
-            }
-
-            int32_t d_toks[16];
-            int kd = 0;
-            int pld_src = 0;
-            if (use_pld && eng->pld) {
-                int p_lim = eff_k_pld;
-                if (rem < p_lim) p_lim = rem;
-                if (max_vd < p_lim) p_lim = max_vd;
-                kd = tripi_pld_propose(eng->pld, cur, p_lim, d_toks, &pld_src);
-                if (kd > 0) {
-                    tripi_v2_q4_mtp_feed_batch(&cur, h_cur, 1, pos - 1);
-                }
-            }
-            if (kd == 0) {
-                kd = eff_k_mtp;
-                if (rem < kd) kd = rem;
-                if (max_vd < kd) kd = max_vd;
-                int32_t dt = cur;
-                memcpy(h_in, h_cur, (size_t)D * sizeof(float));
-                for (int j = 0; j < kd; j++) {
-                    int32_t pred;
-                    if (eng->gpu_head.active && mtp_r1 >= eng->info.vocab) {
-                        tripi_v2_q4_mtp_step(dt, pos - 1 + j, h_in, h_next, h_mf, 0, -1, NULL);
-                        pred = run_q4_head(eng, h_mf);
-                    } else {
-                        pred = tripi_v2_q4_mtp_step(dt, pos - 1 + j, h_in, h_next, NULL, 0, mtp_r1, NULL);
-                    }
-                    d_toks[j] = pred;
-                    dt = pred;
-                    memcpy(h_in, h_next, (size_t)D * sizeof(float));
-                }
-            }
-
-            int32_t toks[17];
-            toks[0] = cur;
-            for (int j = 0; j < kd; j++) toks[1 + j] = d_toks[j];
-            int m_ver = 1 + kd;
-            st.drafted += kd;
-
-            int32_t g_ids[17];
-            tripi_v2_q4_snapshot_state();
-            if (eng->gpu_head.active && m_ver <= 8) {
-                float h_all[8 * 4096];
-                tripi_v2_q4_verify_batch(toks, m_ver, pos, NULL, h_all);
-                eng->gpu_head.head_launch(h_all, NULL, 0.0f, m_ver);
-                float cval[8], gmax[8], cmax[8];
-                int32_t cid[8], gid[8], cidl[8];
-                double gms = 0, cms = 0;
-                for (int i = 0; i < m_ver; i++) { cval[i] = -3.4e38f; cid[i] = -1; }
-                if (eng->gpu_head.cpu_r0 < eng->gpu_head.cpu_r1) {
-                    tripi_v2_q4_head_batch_slice(h_all, m_ver, eng->gpu_head.cpu_r0, eng->gpu_head.cpu_r1, cval, cid);
-                }
-                eng->gpu_head.head_wait(m_ver, gmax, gid, cmax, cidl, &gms, &cms);
-                for (int i = 0; i < m_ver; i++) g_ids[i] = (cid[i] < 0 || gmax[i] > cval[i]) ? gid[i] : cid[i];
-            } else {
-                tripi_v2_q4_verify_batch(toks, m_ver, pos, g_ids, NULL);
-            }
-
-            int a = 1;
-            while (a < m_ver && toks[a] == g_ids[a - 1]) a++;
-
-            /* Check early stop within accepted draft tokens (distinguish EOS from max_new budget!) */
-            int a_commit = a;
-            bool hit_eos = false;
-            bool hit_max = false;
-            for (int j = 1; j < a; j++) {
-                if (tripi_tok_is_eos(eng->tok, toks[j])) {
-                    a_commit = j + 1;
-                    hit_eos = true;
-                    break;
-                }
-                if (n_out + j >= gp.max_new) {
-                    a_commit = j + 1;
-                    hit_max = true;
-                    break;
-                }
-            }
-
-            tripi_v2_q4_get_h_nextn(a_commit - 1, h_cur);
-            if (a_commit > 1) {
-                tripi_v2_q4_mtp_feed_batch(toks + 1, NULL, a_commit - 1, pos);
-            }
-            tripi_v2_q4_commit_spec_state(toks, pos, a_commit, m_ver);
-            if (use_pld && eng->pld) tripi_pld_commit(eng->pld, toks, a_commit);
-
-            record_spec_accept(&st, a_commit - 1, pld_src, true);
-            st.passes++;
-
-            int n_before = n_out;
-            bool term = emit_spec_accepted(&ec, eng->tok, toks + 1, a_commit - 1, out, &n_out, gp.max_new);
-            if (!term && !hit_eos && !hit_max && n_out < gp.max_new) {
-                int32_t bonus = g_ids[a_commit - 1];
-                out[n_out++] = bonus;
-                if (emit_token(&ec, eng->tok, bonus)) term = true;
-                cur = bonus;
-            } else {
-                cur = toks[a_commit - 1];
-                if (hit_eos) term = true;
-            }
-            record_pass(&ec, (tripi_eng_now_sec() - t_pass0) * 1e3, (double)(n_out - n_before));
-            pos += a_commit;
-            if (term) {
-                snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
-                break;
-            }
-            if (yield_fn && ec.sdec->pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
-                yield_fn(yield_user)) {
-                snprintf(st.finish_reason, sizeof(st.finish_reason), "yield");
-                break;
-            }
-        }
-    } else if (!stopped && use_moe_mtp) {
-        /* Native C MoE 1-Layer MTP (Qwen3.5 / Qwen3.8 / Bonsai) + Optional PLD Hybrid (zero-alloc scratch) */
-        int H = eng->info.H;
-        float *h_cur = eng->spec_h0;
-        float *d_h   = eng->spec_h1;
-        float *h_all = eng->spec_hall;
-        memcpy(h_cur, eng->h_buf, (size_t)H * sizeof(float));
-        int eff_k_mtp = (gp.mtp_k > 0 && gp.mtp_k <= 15) ? gp.mtp_k : 2;
-        int eff_k_pld = (gp.pld_k > 0 && gp.pld_k <= 15) ? gp.pld_k : 6;
-        int mtp_pos = pos - 1;
-
-        while (n_out < gp.max_new && pos < eng->info.tmax) {
-            double t_pass0 = tripi_eng_now_sec();
-            int rem = gp.max_new - n_out;
-            int max_vd = eng->info.tmax - pos - 1;
-            if (max_vd > 15) max_vd = 15;
-            if (max_vd <= 0) {
-                if (use_pld && eng->pld) tripi_pld_commit(eng->pld, &cur, 1);
-                int32_t nt = -1;
-                gen_rc = tripi_engine_step_ex(eng, cur, pos, eng->h_buf, &nt);
-                if (gen_rc != 0) { snprintf(st.finish_reason, sizeof(st.finish_reason), "error"); break; }
-                cur = nt;
-                out[n_out++] = cur;
-                pos++;
-                st.passes++;
-                record_pass(&ec, (tripi_eng_now_sec() - t_pass0) * 1e3, 1.0);
-                if (emit_token(&ec, eng->tok, cur)) {
-                    snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
-                }
-                break;
-            }
-
-            int32_t d_toks[16];
-            int kd = 0;
-            int pld_src = 0;
-            if (use_pld && eng->pld) {
-                int p_lim = eff_k_pld;
-                if (rem < p_lim) p_lim = rem;
-                if (max_vd < p_lim) p_lim = max_vd;
-                kd = tripi_pld_propose(eng->pld, cur, p_lim, d_toks, &pld_src);
-                if (kd > 0) {
-                    tripi_v2_moe_mtp_append_kv(&cur, h_cur, 1, mtp_pos);
-                }
-            }
-            if (kd == 0) {
-                kd = eff_k_mtp;
-                if (rem < kd) kd = rem;
-                if (max_vd < kd) kd = max_vd;
-                int32_t dt = cur;
-                memcpy(d_h, h_cur, (size_t)H * sizeof(float));
-                for (int j = 0; j < kd; j++) {
-                    int32_t pred;
-                    if (eng->mtp_has_own_head) {
-                        pred = tripi_v2_moe_mtp_step(&dt, d_h, 1, mtp_pos + j, 1, d_h);
-                    } else {
-                        (void)tripi_v2_moe_mtp_step(&dt, d_h, 1, mtp_pos + j, 0, d_h);
-                        int top_n = (eng->info.vocab > 65536) ? 65536 : eng->info.vocab;
-                        float v0 = -1e30f, v1 = -1e30f;
-                        int32_t i0 = 0, i1 = 0;
-                        tripi_v2_moe_head_slice(d_h, 0, top_n, &v0, &i0);
-                        int tail_r0 = (eng->info.vocab - 512 > top_n) ? (eng->info.vocab - 512) : top_n;
-                        if (tail_r0 < eng->info.vocab) {
-                            tripi_v2_moe_head_slice(d_h, tail_r0, eng->info.vocab, &v1, &i1);
-                            pred = (v0 >= v1) ? i0 : i1;
-                        } else {
-                            pred = i0;
-                        }
-                    }
-                    d_toks[j] = pred;
-                    dt = pred;
-                }
-            }
-
-            int32_t toks[17], g_ids[17];
-            toks[0] = cur;
-            for (int j = 0; j < kd; j++) toks[1 + j] = d_toks[j];
-            int m_ver = 1 + kd;
-            st.drafted += kd;
-
-            tripi_v2_moe_snapshot_state();
-            gen_rc = engine_moe_verify_batch(eng, toks, m_ver, pos, g_ids, h_all);
-            if (gen_rc != 0) { snprintf(st.finish_reason, sizeof(st.finish_reason), "error"); break; }
-
-            int a = 1;
-            while (a < m_ver && toks[a] == g_ids[a - 1]) a++;
-
-            /* Compute exact committed prefix BEFORE mutating KV/GDN/MTP/PLD state (distinguish EOS from max_new!) */
-            int a_commit = a;
-            bool hit_eos = false;
-            bool hit_max = false;
-            for (int j = 1; j < a; j++) {
-                if (tripi_tok_is_eos(eng->tok, toks[j])) {
-                    a_commit = j + 1;
-                    hit_eos = true;
-                    break;
-                }
-                if (n_out + j >= gp.max_new) {
-                    a_commit = j + 1;
-                    hit_max = true;
-                    break;
-                }
-            }
-
-            tripi_v2_moe_commit_spec_state(toks, pos, a_commit, m_ver);
-            if (a_commit > 1) {
-                tripi_v2_moe_mtp_append_kv(toks + 1, h_all, a_commit - 1, mtp_pos + 1);
-            }
-            if (use_pld && eng->pld) tripi_pld_commit(eng->pld, toks, a_commit);
-
-            record_spec_accept(&st, a_commit - 1, pld_src, true);
-            st.passes++;
-
-            int n_before = n_out;
-            bool term = emit_spec_accepted(&ec, eng->tok, toks + 1, a_commit - 1, out, &n_out, gp.max_new);
-            if (!term && !hit_eos && !hit_max && n_out < gp.max_new) {
-                int32_t bonus = g_ids[a_commit - 1];
-                out[n_out++] = bonus;
-                if (emit_token(&ec, eng->tok, bonus)) term = true;
-                cur = bonus;
-            } else {
-                cur = toks[a_commit - 1];
-                if (hit_eos) term = true;
-            }
-            record_pass(&ec, (tripi_eng_now_sec() - t_pass0) * 1e3, (double)(n_out - n_before));
-            memcpy(h_cur, h_all + (size_t)(a_commit - 1) * (size_t)H, (size_t)H * sizeof(float));
-            pos += a_commit;
-            mtp_pos += a_commit;
-            if (term) {
-                snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
-                break;
-            }
-            if (yield_fn && ec.sdec->pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
-                yield_fn(yield_user)) {
-                snprintf(st.finish_reason, sizeof(st.finish_reason), "yield");
-                break;
-            }
-        }
-    } else if (!stopped && use_eagle3 && e3_g_last) {
-        /* Native C gpt-oss Eagle3 (+ optional PLD Hybrid) Speculative Decode */
-        int H = eng->info.H;
-        float *g_cur  = (float *)tripi_eng_aligned64_alloc((size_t)H * sizeof(float));
-        float *g_in   = (float *)tripi_eng_aligned64_alloc((size_t)H * sizeof(float));
-        float *h_next = (float *)tripi_eng_aligned64_alloc((size_t)H * sizeof(float));
-        float *f_ver  = (float *)tripi_eng_aligned64_alloc(17u * 3u * (size_t)H * sizeof(float));
-        float *g_ver  = (float *)tripi_eng_aligned64_alloc(17u * (size_t)H * sizeof(float));
-        float *feed_g = (float *)tripi_eng_aligned64_alloc(17u * (size_t)H * sizeof(float));
-        memcpy(g_cur, e3_g_last, (size_t)H * sizeof(float));
-        int eff_k_e3  = (gp.eagle3_k > 0 && gp.eagle3_k <= 15) ? gp.eagle3_k : 4;
-        int eff_k_pld = (gp.pld_k > 0 && gp.pld_k <= 15) ? gp.pld_k : 6;
-        int e3_r1 = (gp.draft_vocab > 0 && gp.draft_vocab < eng->info.vocab) ? gp.draft_vocab : eng->info.vocab;
-
-        while (n_out < gp.max_new && pos < eng->info.tmax) {
-            double t_pass0 = tripi_eng_now_sec();
-            int rem = gp.max_new - n_out;
-            int max_vd = eng->info.tmax - pos - 1;
-            if (max_vd > 15) max_vd = 15;
-            if (max_vd <= 0) {
-                if (use_pld && eng->pld) tripi_pld_commit(eng->pld, &cur, 1);
-                int32_t nt = -1;
-                gen_rc = tripi_engine_step_ex(eng, cur, pos, eng->h_buf, &nt);
-                if (gen_rc != 0) { snprintf(st.finish_reason, sizeof(st.finish_reason), "error"); break; }
-                cur = nt;
-                out[n_out++] = cur;
-                pos++;
-                st.passes++;
-                record_pass(&ec, (tripi_eng_now_sec() - t_pass0) * 1e3, 1.0);
-                if (emit_token(&ec, eng->tok, cur)) {
-                    snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
-                }
-                break;
-            }
-
-            int32_t d_toks[16];
-            int kd = 0;
-            int pld_src = 0;
-            if (use_pld && eng->pld) {
-                int p_lim = eff_k_pld;
-                if (rem < p_lim) p_lim = rem;
-                if (max_vd < p_lim) p_lim = max_vd;
-                int n_p_got = tripi_pld_propose(eng->pld, cur, p_lim, d_toks, &pld_src);
-                if (n_p_got >= 2) kd = n_p_got;
-                else pld_src = 0;
-            }
-            if (kd == 0) {
-                kd = eff_k_e3;
-                if (rem < kd) kd = rem;
-                if (max_vd < kd) kd = max_vd;
-                int32_t dt = cur;
-                memcpy(g_in, g_cur, (size_t)H * sizeof(float));
-                for (int j = 0; j < kd; j++) {
-                    int32_t pred = tripi_v2_eagle3_step(dt, pos - 1 + j, g_in, h_next, 0, e3_r1, NULL);
-                    d_toks[j] = pred;
-                    dt = pred;
-                    memcpy(g_in, h_next, (size_t)H * sizeof(float));
-                }
-            }
-
-            int32_t toks[17], g_ids[17];
-            toks[0] = cur;
-            for (int j = 0; j < kd; j++) toks[1 + j] = d_toks[j];
-            int m_ver = 1 + kd;
-            st.drafted += kd;
-
-            tripi_v2_gptoss_verify_batch(toks, m_ver, pos, g_ids, NULL);
-            int a = 1;
-            while (a < m_ver && toks[a] == g_ids[a - 1]) a++;
-
-            for (int r = 0; r < a; r++) {
-                tripi_v2_gptoss_get_eagle3_feats(r, f_ver + (size_t)r * 3u * (size_t)H);
-            }
-            tripi_v2_eagle3_encode(f_ver, a, g_ver);
-            memcpy(feed_g, g_cur, (size_t)H * sizeof(float));
-            if (a > 1) memcpy(feed_g + H, g_ver, (size_t)(a - 1) * (size_t)H * sizeof(float));
-            tripi_v2_eagle3_feed_batch(toks, feed_g, a, pos - 1);
-            memcpy(g_cur, g_ver + (size_t)(a - 1) * (size_t)H, (size_t)H * sizeof(float));
-
-            if (use_pld && eng->pld) tripi_pld_commit(eng->pld, toks, a);
-            record_spec_accept(&st, a - 1, pld_src, true);
-            st.passes++;
-
-            int n_before = n_out;
-            bool term = emit_spec_accepted(&ec, eng->tok, toks + 1, a - 1, out, &n_out, gp.max_new);
-            int32_t bonus = g_ids[a - 1];
-            if (!term && n_out < gp.max_new) {
-                out[n_out++] = bonus;
-                if (emit_token(&ec, eng->tok, bonus)) term = true;
-            }
-            record_pass(&ec, (tripi_eng_now_sec() - t_pass0) * 1e3, (double)(n_out - n_before));
-            cur = bonus;
-            pos += a;
-            if (term) {
-                snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
-                break;
-            }
-        }
-        free(g_cur); free(g_in); free(h_next); free(f_ver); free(g_ver); free(feed_g);
-    } else if (!stopped && use_pld && eng->pld) {
-        /* Pure-C Lossless Two-Level PLD with Committed-Token-Economics Adaptive k-Backoff */
-        int base_k = (gp.pld_k > 0 && gp.pld_k <= 15) ? gp.pld_k : 6;
-        int eff_k = base_k;
-        int zero_streak = 0;
-        int backoff_skip = 0;
-        double ema_plain_ms = 0.0;
-        double ema_spec_tok_ms = 0.0;
-        while (n_out < gp.max_new && pos < eng->info.tmax) {
-            double t_pass0 = tripi_eng_now_sec();
-            int rem = gp.max_new - n_out;
-            int max_d = eng->info.tmax - pos - 1;
-            if (max_d > eff_k) max_d = eff_k;
-            if (max_d > rem - 1) max_d = rem - 1;
-            int32_t d_toks[16];
-            int pld_src = 0;
-            int kd = 0;
-            if (backoff_skip > 0) {
-                backoff_skip--;
-            } else if (max_d > 0) {
-                kd = tripi_pld_propose(eng->pld, cur, max_d, d_toks, &pld_src);
-            }
-            if (kd <= 0) {
-                double ts0 = tripi_eng_now_sec();
-                tripi_pld_commit(eng->pld, &cur, 1);
-                int32_t nt = -1;
-                gen_rc = tripi_engine_step_ex(eng, cur, pos, eng->h_buf, &nt);
-                if (gen_rc != 0) { snprintf(st.finish_reason, sizeof(st.finish_reason), "error"); break; }
-                double step_ms = (tripi_eng_now_sec() - ts0) * 1e3;
-                ema_plain_ms = (ema_plain_ms <= 0.0) ? step_ms : (0.8 * ema_plain_ms + 0.2 * step_ms);
-                cur = nt;
-                out[n_out++] = cur;
-                pos++;
-                st.passes++;
-                record_pass(&ec, (tripi_eng_now_sec() - t_pass0) * 1e3, 1.0);
-                if (emit_token(&ec, eng->tok, cur)) {
-                    snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
-                    break;
-                }
-                if (yield_fn && ec.sdec->pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
-                    yield_fn(yield_user)) {
-                    snprintf(st.finish_reason, sizeof(st.finish_reason), "yield");
-                    break;
-                }
-                continue;
-            }
-
-            int32_t toks[17], g_ids[17];
-            toks[0] = cur;
-            for (int j = 0; j < kd; j++) toks[1 + j] = d_toks[j];
-            int m_ver = 1 + kd;
-            st.drafted += kd;
-
-            double tv0 = tripi_eng_now_sec();
-            if (eng->info.family == TRIPI_FAMILY_QWEN4) {
-                tripi_v2_q4_snapshot_state();
-                tripi_v2_q4_verify_batch(toks, m_ver, pos, g_ids, NULL);
-                gen_rc = engine_check_backend_err(eng);
-            } else if (eng->info.family == TRIPI_FAMILY_MOE) {
-                tripi_v2_moe_snapshot_state();
-                gen_rc = engine_moe_verify_batch(eng, toks, m_ver, pos, g_ids, NULL);
-            } else {
-                tripi_v2_gptoss_verify_batch(toks, m_ver, pos, g_ids, NULL);
-                gen_rc = engine_check_backend_err(eng);
-            }
-            if (gen_rc != 0) { snprintf(st.finish_reason, sizeof(st.finish_reason), "error"); break; }
-
-            int a = 1;
-            while (a < m_ver && toks[a] == g_ids[a - 1]) a++;
-
-            /* Compute committed prefix BEFORE mutating recurrent/KV/PLD state (include stopping token j!) */
-            int a_commit = a;
-            bool hit_stop = false;
-            for (int j = 1; j < a; j++) {
-                if (n_out + j >= gp.max_new || tripi_tok_is_eos(eng->tok, toks[j])) {
-                    a_commit = j + 1;
-                    hit_stop = true;
-                    break;
-                }
-            }
-
-            if (eng->info.family == TRIPI_FAMILY_QWEN4) {
-                tripi_v2_q4_commit_spec_state(toks, pos, a_commit, m_ver);
-            } else if (eng->info.family == TRIPI_FAMILY_MOE) {
-                tripi_v2_moe_commit_spec_state(toks, pos, a_commit, m_ver);
-            }
-            tripi_pld_commit(eng->pld, toks, a_commit);
-
-            double pass_ms = (tripi_eng_now_sec() - tv0) * 1e3;
-            double tok_ms  = pass_ms / (double)a_commit;
-            ema_spec_tok_ms = (ema_spec_tok_ms <= 0.0) ? tok_ms : (0.7 * ema_spec_tok_ms + 0.3 * tok_ms);
-
-            /* Committed-token economics controller: back off k immediately if speculative pass loses */
-            if (a_commit == 1) {
-                zero_streak++;
-                if (eff_k > 2) eff_k = (eff_k + 1) / 2;
-                if (zero_streak >= 3 || (ema_plain_ms > 0.0 && ema_spec_tok_ms > 1.08 * ema_plain_ms)) {
-                    backoff_skip = 12; /* Re-probe after 12 plain steps */
-                    zero_streak = 0;
-                }
-            } else {
-                zero_streak = 0;
-                if (eff_k < base_k && (ema_plain_ms <= 0.0 || ema_spec_tok_ms < 0.95 * ema_plain_ms)) {
-                    eff_k++;
-                }
-            }
-
-            record_spec_accept(&st, a_commit - 1, pld_src, false);
-            st.passes++;
-
-            int n_before = n_out;
-            bool term = emit_spec_accepted(&ec, eng->tok, toks + 1, a_commit - 1, out, &n_out, gp.max_new);
-            if (!term && !hit_stop && n_out < gp.max_new) {
-                int32_t bonus = g_ids[a_commit - 1];
-                out[n_out++] = bonus;
-                if (emit_token(&ec, eng->tok, bonus)) term = true;
-                cur = bonus;
-            } else {
-                cur = toks[a_commit - 1];
-                if (hit_stop) term = true;
-            }
-            record_pass(&ec, (tripi_eng_now_sec() - t_pass0) * 1e3, (double)(n_out - n_before));
-            pos += a_commit;
-            if (term) {
-                snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
-                break;
-            }
-            if (yield_fn && ec.sdec->pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
-                yield_fn(yield_user)) {
-                snprintf(st.finish_reason, sizeof(st.finish_reason), "yield");
-                break;
-            }
-        }
-    } else if (!stopped && use_zaya_sf) {
-        /* ZAYA1.5-8B-Diffusion production single_forward (M = verify[1..8] + shared 16-mask canvas = 17..24).
-         * Exact lossless greedy parity with AR; runs on CPU or TNPU0001 NPU when chunk_m >= 24. */
-        enum { ZAYA_CANVAS = 16, ZAYA_MAX_D = 7, ZAYA_MAX_M = 24 };
-        int32_t mask_id = tripi_tok_mask_id(eng->tok);
-        if (mask_id < 0) mask_id = 4;
-        float *h_all = (float *)tripi_eng_aligned64_alloc((size_t)ZAYA_MAX_M * (size_t)eng->info.H * sizeof(float));
-        if (!h_all) {
-            gen_rc = -1;
-            snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
-        }
-        bool npu_sf_ok = false;
-        if (gen_rc == 0 && (eng->npu_runner || tripi_eng_try_lazy_npu_init(eng)) &&
-            eng->npu_runner && !tripi_npu_moe_is_quarantined(eng->npu_runner)) {
-            TriPiNpuMoeInfo ni;
-            tripi_npu_moe_info(eng->npu_runner, &ni);
-            /* For low-expert top-1 MoEs (ZAYA1.5 16E top-1), M<=24 only activates ~12/24 rows on NPU
-             * while streaming all split experts; keep TNPU0001 on pp512 prefill and CPU on M<=24 single_forward. */
-            if (ni.chunk_m >= ZAYA_MAX_M && !(eng->info.NE <= 16 && eng->info.TOPK == 1)) {
-                npu_sf_ok = true;
-            }
-        }
-        int32_t d_toks[ZAYA_MAX_D];
-        int n_have_d = 0;
-
-        while (gen_rc == 0 && n_out < gp.max_new && pos < eng->info.tmax) {
-            double t_pass0 = tripi_eng_now_sec();
-            int rem = gp.max_new - n_out;
-            int room = eng->info.tmax - pos;
-            /* Need room for verify + 16-row canvas inside tmax; fall back to M=1 tail if near tmax or rem <= 1 */
-            if (rem <= 1 || room < ZAYA_MAX_M) {
-                int32_t nt = -1;
-                gen_rc = tripi_engine_step_ex(eng, cur, pos, eng->h_buf, &nt);
-                if (gen_rc != 0) { snprintf(st.finish_reason, sizeof(st.finish_reason), "error"); break; }
-                cur = nt;
-                out[n_out++] = cur;
-                pos++;
-                st.passes++;
-                record_pass(&ec, (tripi_eng_now_sec() - t_pass0) * 1e3, 1.0);
-                if (emit_token(&ec, eng->tok, cur)) {
-                    snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
-                    break;
-                }
-                continue;
-            }
-
-            int use_d = n_have_d;
-            if (use_d > ZAYA_MAX_D) use_d = ZAYA_MAX_D;
-            if (use_d > rem - 1)    use_d = rem - 1;
-            int cs = 1 + use_d;
-            int M  = cs + ZAYA_CANVAS;
-
-            int32_t toks[ZAYA_MAX_M];
-            int32_t pos_arr[ZAYA_MAX_M];
-            uint8_t bm[ZAYA_MAX_M * ZAYA_MAX_M];
-            memset(bm, 0, (size_t)M * (size_t)M);
-
-            toks[0] = cur;
-            pos_arr[0] = 0; /* Relative offsets from pos0 (v2_ss_rope_pos adds pos0) */
-            for (int j = 0; j < use_d; j++) {
-                toks[1 + j]    = d_toks[j];
-                pos_arr[1 + j] = 1 + j;
-            }
-            for (int r = 0; r < ZAYA_CANVAS; r++) {
-                toks[cs + r]    = mask_id;
-                pos_arr[cs + r] = 1 + r;
-            }
-            for (int i = 0; i < cs; i++) {
-                for (int j = 0; j <= i; j++) bm[i * M + j] = 1;
-            }
-            for (int i = cs; i < M; i++) {
-                bm[i * M + 0] = 1; /* Anchor row 0 */
-                for (int j = cs; j < M; j++) bm[i * M + j] = 1; /* Shared bidirectional canvas */
-            }
-
-            tripi_v2_moe_set_solospec_mask(2, M, bm, pos_arr, NULL);
-            tripi_v2_moe_set_zaya_canvas(cs, ZAYA_CANVAS, 0);
-            if (npu_sf_ok && !tripi_npu_moe_is_quarantined(eng->npu_runner)) {
-                gen_rc = prefill_moe_hetero(eng, toks, NULL, M, pos, false, eng->h_buf, NULL);
-            } else {
-                (void)tripi_v2_moe_prefill(toks, M, pos, NULL, 0);
-                gen_rc = engine_check_backend_err(eng);
-            }
-            tripi_v2_moe_set_zaya_canvas(0, 0, 0);
-            tripi_v2_moe_set_solospec_mask(0, 0, NULL, NULL, NULL);
-            if (gen_rc != 0) { snprintf(st.finish_reason, sizeof(st.finish_reason), "error"); break; }
-
-            tripi_v2_moe_get_all_h_norm(M, h_all);
-            int32_t g_ids[ZAYA_MAX_D + 1];
-            run_moe_head_batch(eng, h_all, cs, g_ids);
-
-            int a = 0;
-            while (a < use_d && g_ids[a] == d_toks[a]) a++;
-            int32_t t_new = g_ids[a];
-            int n_commit = a + 1;
-            tripi_v2_moe_zaya_commit_cca(n_commit);
-
-            st.drafted  += use_d;
-            st.accepted += a;
-            st.passes++;
-
-            int n_before = n_out;
-            bool term = emit_spec_accepted(&ec, eng->tok, d_toks, a, out, &n_out, gp.max_new);
-            if (!term && n_out < gp.max_new) {
-                out[n_out++] = t_new;
-                if (emit_token(&ec, eng->tok, t_new)) term = true;
-            }
-            pos += n_commit;
-            cur  = t_new;
-            if (!term && n_out < gp.max_new) {
-                int next_d = ZAYA_MAX_D;
-                int rem_after = gp.max_new - n_out;
-                if (next_d > rem_after - 1) next_d = rem_after - 1;
-                if (next_d > 0) {
-                    const float *h_canv = h_all + (size_t)(cs + a + 1) * (size_t)eng->info.H;
-                    tripi_zaya_heads_draft(eng->zaya_heads, h_canv, next_d, t_new,
-                                           0.0f, 0.6f, &rng, d_toks, NULL, NULL, NULL);
-                    n_have_d = next_d;
-                } else {
-                    n_have_d = 0;
-                }
-            }
-            record_pass(&ec, (tripi_eng_now_sec() - t_pass0) * 1e3, (double)(n_out - n_before));
-            if (term) {
-                snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
-                break;
-            }
-            if (yield_fn && ec.sdec->pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
-                yield_fn(yield_user)) {
-                snprintf(st.finish_reason, sizeof(st.finish_reason), "yield");
-                break;
-            }
-        }
-        free(h_all);
-    } else if (!stopped) {
-        /* Standard M=1 autoregressive loop: skip redundant argmax head when stochastic sampling */
-        TriPiCanonSampler cs_dec;
-        tripi_canonicalize_sampler(&gp, eng->info.vocab, &cs_dec);
-        bool g4_fused_tk = (eng->info.family == TRIPI_FAMILY_GEMMA4 && !greedy &&
-                            cs_dec.top_k >= 1 && cs_dec.top_k <= 256 &&
-                            tripi_gemma4_has_fused_topk(eng->gemma4_runner));
-        while (n_out < gp.max_new && pos < eng->info.tmax) {
-            double t_pass0 = tripi_eng_now_sec();
-            int32_t nt = -1;
-            if (greedy) {
-                gen_rc = tripi_engine_step_ex(eng, cur, pos, eng->h_buf, &nt);
-                if (gen_rc != 0) { snprintf(st.finish_reason, sizeof(st.finish_reason), "error"); break; }
-                cur = sample_from_h(eng, eng->h_buf, nt, &gp, &rng, out, n_out);
-            } else if (g4_fused_tk) {
-                int32_t tk_ids[256];
-                float   tk_vals[256];
-                TriPiG4Topk tk = { cs_dec.top_k, cs_dec.repeat_penalty, out, n_out, tk_ids, tk_vals, 0 };
-                gen_rc = tripi_gemma4_step_topk(eng->gemma4_runner, cur, &tk);
-                eng->gemma4_logits_ready = false;
-                if (gen_rc != 0) { snprintf(st.finish_reason, sizeof(st.finish_reason), "error"); break; }
-                cur = tripi_engine_sample_topk(tk.out_ids, tk.out_vals, tk.n_out, eng->info.vocab, &gp, &rng);
-            } else {
-                gen_rc = tripi_engine_body_step_ex(eng, cur, pos, eng->h_buf);
-                if (gen_rc != 0) { snprintf(st.finish_reason, sizeof(st.finish_reason), "error"); break; }
-                cur = sample_from_h(eng, eng->h_buf, nt, &gp, &rng, out, n_out);
-            }
-            out[n_out++] = cur;
-            pos++;
-            st.passes++;
-            record_pass(&ec, (tripi_eng_now_sec() - t_pass0) * 1e3, 1.0);
-            if (emit_token(&ec, eng->tok, cur)) {
-                snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
-                break;
-            }
-            if (yield_fn && ec.sdec->pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
-                yield_fn(yield_user)) {
-                snprintf(st.finish_reason, sizeof(st.finish_reason), "yield");
-                break;
-            }
-        }
-    }
-
-    if (pld_pinned) tripi_pld_end_request(eng->pld);
-    free(e3_g_last);
-    if (ec.stop_err && gen_rc == 0) {
-        gen_rc = -1;
-        snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
-    }
-    if (gen_rc == 0) gen_rc = engine_check_backend_err(eng);
-    if (ec.owns_stop_matcher) tripi_stop_match_free(ec.stop_matcher);
-    /* Flush trailing UTF-8 bytes (skip when yielding mid-stream into batch slot) */
-    char tail_buf[64];
-    size_t fl = (strcmp(st.finish_reason, "yield") == 0) ? 0u : tripi_sdec_finish(ec.sdec, tail_buf, sizeof(tail_buf));
-    if (fl > 0 && cb && !ec.cancelled && gen_rc == 0) cb(-1, tail_buf, fl, cb_user);
-
-    st.decode_s         = tripi_eng_now_sec() - t_dec0;
-    st.generated_tokens = n_out;
-    int n_dec = (n_out > 1) ? (n_out - 1) : 0;
-    st.pp_tps        = (st.prefill_s > 1e-9) ? ((double)n_prompt / st.prefill_s) : 0.0;
-    st.decode_tps    = (st.decode_s  > 1e-9) ? ((double)n_dec    / st.decode_s)  : 0.0;
-    st.toks_per_pass = (st.passes > 0) ? ((double)n_dec / (double)st.passes) : 0.0;
-
-    st.npu_fallback_layers      = eng->run_npu_fallbacks;
-    st.gpu_head_dispatches      = eng->run_gpu_head_dispatches;
-    st.npu_exposed_wait_s       = eng->run_npu_exposed_wait_s;
-    {
-        double pass_b = eng->est_active_bytes_per_tok;
-        if (use_drafter) pass_b += eng->drafter_bytes_per_pass;
-        st.logical_bytes_per_pass = pass_b;
-        st.logical_bytes_per_tok  = (st.toks_per_pass > 1e-9)
-                                  ? (pass_b / st.toks_per_pass) : pass_b;
-        st.est_active_bytes_per_tok = st.logical_bytes_per_tok;
-    }
-    if (eng->npu_runner) {
-        TriPiNpuMoeStats npu_st1;
-        tripi_npu_moe_stats(eng->npu_runner, &npu_st1);
-        st.npu_jobs_submitted = npu_st1.jobs_submitted - npu_st0.jobs_submitted;
-        st.npu_jobs_completed = npu_st1.jobs_completed - npu_st0.jobs_completed;
-        st.npu_exec_s         = npu_st1.total_exec_s   - npu_st0.total_exec_s;
-        st.npu_map_s          = npu_st1.total_map_s    - npu_st0.total_map_s;
-        st.npu_wbuf_bytes     = npu_st1.wbuf_physical_bytes;
-        st.npu_dma_bytes      = npu_st1.dma_physical_bytes;
-    } else if (eng->dense27b_runner) {
-        TriPiDense27BStats d27_st1;
-        tripi_dense27b_stats(eng->dense27b_runner, &d27_st1);
-        st.npu_jobs_submitted = d27_st1.npu_jobs_submitted - d27_st0.npu_jobs_submitted;
-        st.npu_jobs_completed = d27_st1.npu_jobs_completed - d27_st0.npu_jobs_completed;
-        st.npu_exec_s         = d27_st1.npu_exec_s         - d27_st0.npu_exec_s;
-        st.npu_exposed_wait_s = d27_st1.exposed_npu_wait_s - d27_st0.exposed_npu_wait_s;
-        st.npu_wbuf_bytes     = eng->npu_needed_wbuf_bytes;
-        st.npu_dma_bytes      = eng->npu_needed_dma_bytes;
-    } else if (eng->gemma4_runner) {
-        TriPiGemma4Stats g4_st1;
-        tripi_gemma4_stats(eng->gemma4_runner, &g4_st1);
-        st.npu_jobs_submitted  = g4_st1.npu_jobs_submitted  - g4_st0.npu_jobs_submitted;
-        st.npu_jobs_completed  = g4_st1.npu_jobs_completed  - g4_st0.npu_jobs_completed;
-        st.npu_exec_s          = g4_st1.npu_exec_s          - g4_st0.npu_exec_s;
-        st.gpu_head_dispatches = g4_st1.gpu_head_dispatches - g4_st0.gpu_head_dispatches;
-        st.npu_wbuf_bytes      = eng->gemma4_wbuf_bytes;
-    }
-    if (ec.itl_ms && ec.itl_cnt > 0) {
-        qsort(ec.itl_ms, (size_t)ec.itl_cnt, sizeof(double), cmp_double_asc);
-        int i50 = (int)((ec.itl_cnt - 1) * 0.50);
-        int i95 = (int)((ec.itl_cnt - 1) * 0.95);
-        int i99 = (int)((ec.itl_cnt - 1) * 0.99);
-        st.itl_p50_ms = ec.itl_ms[i50];
-        st.itl_p95_ms = ec.itl_ms[i95];
-        st.itl_p99_ms = ec.itl_ms[i99];
-    }
-    if (ec.pass_ms && ec.pass_cnt > 0) {
-        double psum = 0.0;
-        for (int i = 0; i < ec.pass_cnt; i++) psum += ec.pass_ms[i];
-        st.pass_mean_ms = psum / (double)ec.pass_cnt;
-        qsort(ec.pass_ms, (size_t)ec.pass_cnt, sizeof(double), cmp_double_asc);
-        qsort(ec.pass_toks, (size_t)ec.pass_cnt, sizeof(double), cmp_double_asc);
-        int i50 = (int)((ec.pass_cnt - 1) * 0.50);
-        int i95 = (int)((ec.pass_cnt - 1) * 0.95);
-        int i99 = (int)((ec.pass_cnt - 1) * 0.99);
-        st.pass_p50_ms   = ec.pass_ms[i50];
-        st.pass_p95_ms   = ec.pass_ms[i95];
-        st.pass_p99_ms   = ec.pass_ms[i99];
-        st.pass_toks_p50 = ec.pass_toks[i50];
-    }
-
-    if (io_rng_state) *io_rng_state = rng;
-    if (out_stats) *out_stats = st;
-    if (gen_rc != 0) {
-        return gen_rc;
-    }
-    if (out_ids_opt) {
-        int32_t *copy = (int32_t *)malloc((size_t)(n_out > 0 ? n_out : 1) * sizeof(int32_t));
-        if (!copy) return -1;
-        if (n_out > 0) memcpy(copy, out, (size_t)n_out * sizeof(int32_t));
-        *out_ids_opt = copy;
-        if (out_n_ids_opt) *out_n_ids_opt = n_out;
-    }
-    return 0;
-}
-
-int tripi_engine_generate_embeds_ex(
-    TriPiEngine *eng,
-    const int32_t *prompt_ids,
-    const float *prompt_embeds_opt,
-    int n_prompt,
-    const TriPiGenParams *params,
-    TriPiTokenCallback cb,
-    void *cb_user,
-    TriPiYieldCheck yield_fn,
-    void *yield_user,
-    uint64_t *io_rng_state,
-    int32_t **out_ids_opt,
-    int *out_n_ids_opt,
-    TriPiGenStats *out_stats
-) {
-    return tripi_engine_generate_embeds_handoff(eng, prompt_ids, prompt_embeds_opt, n_prompt, params,
-                                                cb, cb_user, yield_fn, yield_user, io_rng_state, NULL,
-                                                out_ids_opt, out_n_ids_opt, out_stats);
-}
-
-int tripi_engine_generate_embeds(
-    TriPiEngine *eng,
-    const int32_t *prompt_ids,
-    const float *prompt_embeds_opt,
-    int n_prompt,
-    const TriPiGenParams *params,
-    TriPiTokenCallback cb,
-    void *cb_user,
-    int32_t **out_ids_opt,
-    int *out_n_ids_opt,
-    TriPiGenStats *out_stats
-) {
-    return tripi_engine_generate_embeds_ex(eng, prompt_ids, prompt_embeds_opt, n_prompt, params,
-                                           cb, cb_user, NULL, NULL, NULL,
-                                           out_ids_opt, out_n_ids_opt, out_stats);
-}
-
-int tripi_engine_generate_ids(
-    TriPiEngine *eng,
-    const int32_t *prompt_ids,
-    int n_prompt,
-    const TriPiGenParams *params,
-    TriPiTokenCallback cb,
-    void *cb_user,
-    int32_t **out_ids_opt,
-    int *out_n_ids_opt,
-    TriPiGenStats *out_stats
-) {
-    return tripi_engine_generate_embeds(eng, prompt_ids, NULL, n_prompt, params,
-                                        cb, cb_user, out_ids_opt, out_n_ids_opt, out_stats);
 }

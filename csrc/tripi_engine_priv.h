@@ -195,6 +195,19 @@ int  tripi_eng_load_moe_family(TriPiEngine *eng);
 int  tripi_eng_load_qwen4(TriPiEngine *eng);
 int  tripi_eng_load_gptoss(TriPiEngine *eng);
 
+/* Internal head/verify/prefill/error helpers (tripi_engine_c.c -> tripi_generate.c) */
+int32_t tripi_eng_run_q4_head(TriPiEngine *eng, const float *h_final);
+int32_t tripi_eng_run_moe_head(TriPiEngine *eng, const float *x_raw, const float *h_norm);
+void    tripi_eng_run_moe_head_batch(TriPiEngine *eng, const float *h_all, int m_ver, int32_t *out_ids);
+int     tripi_eng_moe_verify_batch(TriPiEngine *eng, const int32_t *toks, int m_ver, int pos,
+                                   int32_t *out_ids, float *out_h_all);
+void    tripi_eng_clear_backend_err(TriPiEngine *eng);
+int     tripi_eng_check_backend_err(TriPiEngine *eng);
+int     tripi_eng_prefill_moe_hetero(TriPiEngine *eng, const int32_t *ids, const float *embeds_opt,
+                                     int n, int pos0, bool do_head, float *out_h, int32_t *out_tok);
+int     tripi_eng_prefill_q4_hetero(TriPiEngine *eng, const int32_t *ids, const float *embeds_opt,
+                                    int n, int pos0, bool do_head, float *out_h, int32_t *out_tok);
+
 #ifdef __cplusplus
 }
 #endif
