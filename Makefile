@@ -66,6 +66,7 @@ $(shell $(call UPDATE_STAMP,$(SANPIC_STAMP),$(CC_CMD) $(SAN_FLAGS) $(PIC_CFLAGS)
 endif
 endif
 
+V2_SRCS    := csrc/tripi_v2.c csrc/tripi_v2_pack.c csrc/tripi_v2_attn.c
 V4_SRCS    := csrc/tripi_runtime.c csrc/tripi_workspace.c csrc/tripi_sequence.c csrc/tripi_v4_model.c
 PUREC_SRCS := csrc/tripi_gguf.c csrc/tripi_hash.c csrc/tripi_io.c csrc/tripi_pack_cache.c csrc/tripi_planner.c \
               csrc/tripi_tokenizer.c csrc/tripi_stop_match.c csrc/tripi_sampler.c csrc/tripi_pld.c \
@@ -74,6 +75,8 @@ PUREC_SRCS := csrc/tripi_gguf.c csrc/tripi_hash.c csrc/tripi_io.c csrc/tripi_pac
 
 PUREC_OBJS     := $(patsubst csrc/%.c,$(OBJ)/%.o,$(PUREC_SRCS))
 PUREC_SAN_OBJS := $(patsubst csrc/%.c,$(SAN_OBJ)/%.o,$(PUREC_SRCS))
+V2_PIC_OBJS    := $(patsubst csrc/%.c,$(OBJ_PIC)/%.o,$(V2_SRCS))
+V2_SAN_OBJS    := $(patsubst csrc/%.c,$(SAN_PIC)/%.o,$(V2_SRCS))
 V4_PIC_OBJS    := $(patsubst csrc/%.c,$(OBJ_PIC)/%.o,$(V4_SRCS))
 V4_SAN_OBJS    := $(patsubst csrc/%.c,$(SAN_PIC)/%.o,$(V4_SRCS))
 
@@ -155,8 +158,8 @@ $(BUILD)/libtripi_%.so: $(BUILD)/libtripi_%.so.$(SOVERSION)
 $(BUILD)/libtripi_cix.so.$(SOVERSION): $(OBJ_PIC)/tripi_cix.o csrc/exports/libtripi_cix.map | $(BUILD)
 	$(call LINK_SHLIB,$(CFLAGS),csrc/exports/libtripi_cix.map,$(OBJ_PIC)/tripi_cix.o,$(LDFLAGS))
 
-$(BUILD)/libtripi_v2.so.$(SOVERSION): $(OBJ_PIC)/tripi_v2.o $(OBJ_PIC)/tripi_stream.o csrc/exports/libtripi_v2.map | $(BUILD)
-	$(call LINK_SHLIB,$(CFLAGS),csrc/exports/libtripi_v2.map,$(OBJ_PIC)/tripi_v2.o $(OBJ_PIC)/tripi_stream.o,-lm -pthread $(URING_LDFLAGS))
+$(BUILD)/libtripi_v2.so.$(SOVERSION): $(V2_PIC_OBJS) $(OBJ_PIC)/tripi_stream.o csrc/exports/libtripi_v2.map | $(BUILD)
+	$(call LINK_SHLIB,$(CFLAGS),csrc/exports/libtripi_v2.map,$(V2_PIC_OBJS) $(OBJ_PIC)/tripi_stream.o,-lm -pthread $(URING_LDFLAGS))
 
 $(BUILD)/libtripi_v4.so.$(SOVERSION): $(V4_PIC_OBJS) csrc/exports/libtripi_v4.map | $(BUILD)
 	$(call LINK_SHLIB,$(CFLAGS),csrc/exports/libtripi_v4.map,$(V4_PIC_OBJS),-lm -pthread)
@@ -241,8 +244,8 @@ $(SAN_PIC)/%.o: csrc/%.c $(SANPIC_STAMP) | $(SAN_PIC)
 $(BUILD_SAN)/libtripi_%.so: $(BUILD_SAN)/libtripi_%.so.$(SOVERSION)
 	ln -sf $(notdir $<) $@
 
-$(BUILD_SAN)/libtripi_v2.so.$(SOVERSION): $(SAN_PIC)/tripi_v2.o $(SAN_PIC)/tripi_stream.o csrc/exports/libtripi_v2.map | $(BUILD_SAN)
-	$(call LINK_SHLIB,$(SAN_FLAGS),csrc/exports/libtripi_v2.map,$(SAN_PIC)/tripi_v2.o $(SAN_PIC)/tripi_stream.o,-lm -pthread $(URING_LDFLAGS))
+$(BUILD_SAN)/libtripi_v2.so.$(SOVERSION): $(V2_SAN_OBJS) $(SAN_PIC)/tripi_stream.o csrc/exports/libtripi_v2.map | $(BUILD_SAN)
+	$(call LINK_SHLIB,$(SAN_FLAGS),csrc/exports/libtripi_v2.map,$(V2_SAN_OBJS) $(SAN_PIC)/tripi_stream.o,-lm -pthread $(URING_LDFLAGS))
 
 $(BUILD_SAN)/libtripi_v4.so.$(SOVERSION): $(V4_SAN_OBJS) csrc/exports/libtripi_v4.map | $(BUILD_SAN)
 	$(call LINK_SHLIB,$(SAN_FLAGS),csrc/exports/libtripi_v4.map,$(V4_SAN_OBJS),-lm -pthread)
