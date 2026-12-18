@@ -188,6 +188,7 @@ int main(int argc, char **argv) {
         /* refactor: smol-serve */
         { "smol_serve_template_tools",    test_smol_serve_template_and_tools },
         { "smol_serve_tool_parse_stream", test_smol_serve_tool_parse_and_stream },
+        { "qwen_json_tool_parse",         test_qwen_json_tool_parse },
         { "smol_serve_sched_multiturn",   test_smol_serve_sched_multiturn },
         /* pixelLM-10M core */
         { "pixel_core_unit",              test_pixel_core_unit },

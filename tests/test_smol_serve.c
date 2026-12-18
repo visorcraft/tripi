@@ -537,3 +537,69 @@ int test_smol_serve_sched_multiturn(void) {
     tripi_engine_destroy(eng);
     return 0;
 }
+
+int test_qwen_json_tool_parse(void) {
+    const char *object_form =
+        "I'll read it.\n"
+        "<tool_call>\n"
+        "{\"name\": \"read\", \"arguments\": {\"path\": \"a.c\", \"limit\": 10}}\n"
+        "</tool_call>\n"
+        "<tool_call>\n"
+        "{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"b.c\\\"}\"}\n"
+        "</tool_call>";
+    TriPiToolParseResult res;
+    memset(&res, 0, sizeof(res));
+    EXPECT(tripi_tools_parse_output(object_form, strlen(object_form), NULL, 4, 0, &res) == 0,
+           "json parse rc");
+    EXPECT(res.content != NULL && strcmp(res.content, "I'll read it.") == 0,
+           "leading content: '%s'", res.content ? res.content : "(null)");
+    EXPECT(res.n_calls == 2, "two json calls, got %d", res.n_calls);
+    EXPECT(strcmp(res.calls[0].id, "call_4_0") == 0, "id 0");
+    EXPECT(strcmp(res.calls[0].name, "read") == 0, "name 0");
+    EXPECT(strcmp(res.calls[0].arguments, "{\"path\":\"a.c\",\"limit\":10}") == 0,
+           "object arguments: '%s'", res.calls[0].arguments ? res.calls[0].arguments : "(null)");
+    EXPECT(strcmp(res.calls[1].id, "call_4_1") == 0, "id 1");
+    EXPECT(strcmp(res.calls[1].arguments, "{\"path\":\"b.c\"}") == 0,
+           "string arguments unwrapped: '%s'", res.calls[1].arguments ? res.calls[1].arguments : "(null)");
+    tripi_tool_parse_result_free(&res);
+
+    const char *nested =
+        "<tool_call>\n"
+        "{\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":{\"path\":\"c.c\"}}}\n"
+        "</tool_call>";
+    EXPECT(tripi_tools_parse_output(nested, strlen(nested), NULL, 5, 0, &res) == 0, "nested rc");
+    EXPECT(res.n_calls == 1 && strcmp(res.calls[0].name, "read") == 0, "nested name");
+    EXPECT(strcmp(res.calls[0].arguments, "{\"path\":\"c.c\"}") == 0, "nested arguments");
+    tripi_tool_parse_result_free(&res);
+
+    const char *empty_args = "<tool_call>\n{\"name\":\"read\"}\n</tool_call>";
+    EXPECT(tripi_tools_parse_output(empty_args, strlen(empty_args), NULL, 6, 0, &res) == 0, "empty rc");
+    EXPECT(res.n_calls == 1 && strcmp(res.calls[0].arguments, "{}") == 0, "missing arguments is {}");
+    tripi_tool_parse_result_free(&res);
+
+    const char *bad = "nope <tool_call>\nnot-json\n</tool_call>";
+    EXPECT(tripi_tools_parse_output(bad, strlen(bad), NULL, 7, 0, &res) == 0, "bad rc");
+    EXPECT(res.n_calls == 0, "malformed json is not a call");
+    EXPECT(res.content != NULL && strstr(res.content, "<tool_call>") != NULL, "malformed block kept as text");
+    tripi_tool_parse_result_free(&res);
+
+    const char *mixed =
+        "<think>\nreason\n</think>\n\n"
+        "<tool_call>\n<function=read>\n<parameter=path>\na.c\n</parameter>\n</function>\n</tool_call>\n"
+        "<tool_call>\n{\"name\":\"read\",\"arguments\":{\"path\":\"b.c\"}}\n</tool_call>";
+    EXPECT(tripi_tools_parse_output(mixed, strlen(mixed), NULL, 8, 0, &res) == 0, "mixed rc");
+    EXPECT(res.reasoning_content != NULL && strcmp(res.reasoning_content, "reason") == 0, "think split");
+    EXPECT(res.n_calls == 2, "xml then json, got %d", res.n_calls);
+    EXPECT(strcmp(res.calls[0].name, "read") == 0 && strcmp(res.calls[0].arguments, "{\"path\":\"a.c\"}") == 0,
+           "xml call still schema-free string");
+    EXPECT(strcmp(res.calls[1].arguments, "{\"path\":\"b.c\"}") == 0, "second call is json");
+    tripi_tool_parse_result_free(&res);
+
+    const char *capped =
+        "<tool_call>\n{\"name\":\"read\",\"arguments\":{}}\n</tool_call>\n"
+        "<tool_call>\n{\"name\":\"bash\",\"arguments\":{}}\n</tool_call>";
+    EXPECT(tripi_tools_parse_output(capped, strlen(capped), NULL, 9, 1, &res) == 0, "cap rc");
+    EXPECT(res.n_calls == 1 && strcmp(res.calls[0].name, "read") == 0, "max_calls=1");
+    tripi_tool_parse_result_free(&res);
+    return 0;
+}

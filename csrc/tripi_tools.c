@@ -624,6 +624,83 @@ void tripi_tool_parse_result_free(TriPiToolParseResult *res) {
     memset(res, 0, sizeof(*res));
 }
 
+/* JSON tool body: {"name":"...","arguments": <object|array|json-string>}.
+ * Also accepts {"function":{"name","arguments"}} when the top-level name is absent.
+ * arguments missing, null, or "" becomes "{}". A string that parses as an object
+ * or array is unwrapped so OpenAI function.arguments is that JSON text, not a
+ * JSON string of JSON. Any other arguments value is re-serialized with tripi_jb_json.
+ */
+static int parse_json_tool_call_inner(const char *inner, size_t inner_len,
+                                      char **out_name, char **out_args) {
+    *out_name = NULL;
+    *out_args = NULL;
+    const char *s = NULL;
+    size_t n = 0;
+    trim_span(inner, inner_len, &s, &n);
+    if (n == 0 || s[0] != '{') return -1;
+
+    TriPiJson *j = tripi_json_parse(s, n);
+    if (!j || j->type != TRIPI_JSON_OBJECT) {
+        tripi_json_free(j);
+        return -1;
+    }
+
+    const char *name = tripi_json_get_str(j, "name", NULL);
+    const TriPiJson *jargs = tripi_json_get(j, "arguments");
+    if (!name || !name[0]) {
+        const TriPiJson *fn = tripi_json_get(j, "function");
+        if (fn && fn->type == TRIPI_JSON_OBJECT) {
+            name = tripi_json_get_str(fn, "name", NULL);
+            jargs = tripi_json_get(fn, "arguments");
+        }
+    }
+    if (!name || !name[0]) {
+        tripi_json_free(j);
+        return -1;
+    }
+
+    char *fname = strdup(name);
+    if (!fname) {
+        tripi_json_free(j);
+        return -1;
+    }
+
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, 64u);
+    if (!jb.buf) {
+        free(fname);
+        tripi_json_free(j);
+        return -1;
+    }
+
+    if (!jargs || jargs->type == TRIPI_JSON_NULL) {
+        tripi_jb_puts(&jb, "{}");
+    } else if (jargs->type == TRIPI_JSON_STRING) {
+        const char *as = NULL;
+        size_t al = 0;
+        trim_span(jargs->v.str.s ? jargs->v.str.s : "", jargs->v.str.len, &as, &al);
+        TriPiJson *innerj = (al > 0) ? tripi_json_parse(as, al) : NULL;
+        if (innerj && (innerj->type == TRIPI_JSON_OBJECT || innerj->type == TRIPI_JSON_ARRAY)) {
+            tripi_jb_json(&jb, innerj);
+        } else if (al == 0) {
+            tripi_jb_puts(&jb, "{}");
+        } else {
+            tripi_jb_raw(&jb, as, al);
+        }
+        tripi_json_free(innerj);
+    } else {
+        tripi_jb_json(&jb, jargs);
+    }
+    tripi_json_free(j);
+    if (!jb.buf) {
+        free(fname);
+        return -1;
+    }
+    *out_name = fname;
+    *out_args = jb.buf;
+    return 0;
+}
+
 int tripi_tools_parse_output(
     const char *text,
     size_t len,
@@ -676,7 +753,13 @@ int tripi_tools_parse_output(
 
         if (max_calls <= 0 || out->n_calls < max_calls) {
             char *fname = NULL, *fargs = NULL;
-            if (parse_single_tool_call_inner(inner_s, (size_t)(tc_close - inner_s), jtools, &fname, &fargs) == 0) {
+            const char *tscan = NULL;
+            size_t tlen = 0;
+            trim_span(inner_s, (size_t)(tc_close - inner_s), &tscan, &tlen);
+            int parsed = (tlen > 0 && tscan[0] == '{')
+                ? parse_json_tool_call_inner(inner_s, (size_t)(tc_close - inner_s), &fname, &fargs)
+                : parse_single_tool_call_inner(inner_s, (size_t)(tc_close - inner_s), jtools, &fname, &fargs);
+            if (parsed == 0) {
                 if (out->n_calls >= cap) {
                     int ncap = cap ? cap * 2 : 4;
                     TriPiParsedToolCall *nc = (TriPiParsedToolCall *)realloc(
