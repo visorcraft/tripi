@@ -239,6 +239,78 @@ static int load_flung(TriPiEngine *eng) {
     return 0;
 }
 
+static TriPiEngine *create_pixellm_engine(TriPiEngine *eng, double t0) {
+    TriPiPixelConfig pcfg;
+    tripi_pixel_config_default(&pcfg);
+    pcfg.n_threads     = eng->cfg.n_threads;
+    pcfg.quant_mode    = eng->cfg.pixel_quant_mode;
+    pcfg.strict_parity = eng->cfg.pixel_strict_parity;
+
+    char err[256] = {0};
+    double t_st0 = tripi_eng_now_sec();
+    eng->pixel_model = tripi_pixel_open(eng->cfg.gguf_path, &pcfg, err, sizeof(err));
+    if (!eng->pixel_model) {
+        fprintf(stderr, "tripi_engine: pixellm load failed: %s\n", err[0] ? err : "unknown error");
+        tripi_engine_destroy(eng);
+        return NULL;
+    }
+    eng->pixel_state = tripi_pixel_state_create(eng->pixel_model);
+    if (!eng->pixel_state) {
+        fprintf(stderr, "tripi_engine: pixellm state alloc failed\n");
+        tripi_engine_destroy(eng);
+        return NULL;
+    }
+    eng->info.load_timers.gguf_open_ms = (tripi_eng_now_sec() - t_st0) * 1e3;
+
+    TriPiPixelInfo pi;
+    tripi_pixel_get_info(eng->pixel_model, &pi);
+
+    double t_tk0 = tripi_eng_now_sec();
+    eng->tok = tripi_tok_create_byte_identity("pixellm", pi.eos_id);
+    if (!eng->tok) {
+        tripi_engine_destroy(eng);
+        return NULL;
+    }
+    eng->info.load_timers.tok_init_ms = (tripi_eng_now_sec() - t_tk0) * 1e3;
+
+    eng->info.family   = TRIPI_FAMILY_PIXELLM;
+    snprintf(eng->info.arch, sizeof(eng->info.arch), "pixellm");
+    eng->info.nl       = pi.global_layers * pi.global_loops;
+    eng->info.H        = pi.global_dim;
+    eng->info.NH       = pi.global_heads;
+    eng->info.NKV      = pi.global_heads;
+    eng->info.HD       = (pi.global_heads > 0) ? (pi.global_dim / pi.global_heads) : 64;
+    eng->info.NE       = 0;
+    eng->info.TOPK     = 0;
+    eng->info.FF       = (pi.global_dim * 11) / 4;
+    eng->info.vocab    = pi.vocab_size;
+    eng->info.tmax     = pi.max_bytes;
+    eng->info.kv_type  = 0;
+    /* 24 virtual global KV layers (7 x 128 x 64 x 2 BF16) + 6 local KV layers (4 x 2 x 64 x 2 BF16) */
+    eng->info.kv_bytes = 5505024ULL + 12288ULL;
+    eng->info.num_loops = pi.global_loops;
+    eng->HC            = 1;
+
+    /* Compute model fingerprint from model.safetensors if accessible */
+    char st_path[1024];
+    struct stat st_sb;
+    if (stat(eng->cfg.gguf_path, &st_sb) == 0 && S_ISDIR(st_sb.st_mode)) {
+        snprintf(st_path, sizeof(st_path), "%s/model.safetensors", eng->cfg.gguf_path);
+    } else {
+        snprintf(st_path, sizeof(st_path), "%s", eng->cfg.gguf_path);
+    }
+    if (tripi_sha256_file_hex(st_path, eng->model_fp) == 0) {
+        snprintf(eng->info.model_fp, sizeof(eng->info.model_fp), "%s", eng->model_fp);
+    }
+    eng->plan.mem.file_map_bytes = pi.weight_bytes;
+    eng->plan.cpu.n_threads = (pi.n_threads > 0) ? pi.n_threads : 8;
+    eng->est_active_bytes_per_tok = (double)pi.weight_bytes;
+    tripi_mem_ledger_refresh(&eng->plan.mem);
+    if (eng->cfg.log_plan) tripi_planner_log_summary(eng->info.arch, &eng->plan);
+    eng->info.load_s = tripi_eng_now_sec() - t0;
+    return eng;
+}
+
 TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
     if (!cfg || !cfg->gguf_path || !cfg->gguf_path[0]) return NULL;
     uint32_t abi_got = 0, abi_exp = 0;
@@ -272,6 +344,11 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
     if (eng->cfg.tmax <= 0) eng->cfg.tmax = 4096;
 
     tripi_mem_ledger_init(&eng->plan.mem);
+
+    /* Detect native pixelLM-10M SafeTensors dir/file BEFORE GGUF open & GGUF tokenizer init */
+    if (tripi_pixel_is_model_path(eng->cfg.gguf_path)) {
+        return create_pixellm_engine(eng, t0);
+    }
 
     double t_gg0 = tripi_eng_now_sec();
     eng->gguf = tripi_gguf_open(eng->cfg.gguf_path);
@@ -770,6 +847,14 @@ void tripi_engine_destroy(TriPiEngine *eng) {
         tripi_flung_destroy(eng->flung);
         eng->flung = NULL;
     }
+    if (eng->pixel_state) {
+        tripi_pixel_state_destroy(eng->pixel_state);
+        eng->pixel_state = NULL;
+    }
+    if (eng->pixel_model) {
+        tripi_pixel_destroy(eng->pixel_model);
+        eng->pixel_model = NULL;
+    }
     if (eng->owns_family_slot) {
         if (eng->owned_family != TRIPI_FAMILY_GEMMA4 && eng->owned_family != TRIPI_FAMILY_FLUNG) {
             tripi_v2_restore_caller_affinity();
@@ -840,6 +925,7 @@ const TriPiTokenizer *tripi_engine_tokenizer(const TriPiEngine *eng) { return en
 const TriPiGguf      *tripi_engine_gguf(const TriPiEngine *eng) { return eng ? eng->gguf : NULL; }
 TriPiPld             *tripi_engine_pld(TriPiEngine *eng) { return eng ? eng->pld : NULL; }
 struct TriPiGemma4Runner *tripi_engine_gemma4_runner(TriPiEngine *eng) { return eng ? eng->gemma4_runner : NULL; }
+struct TriPiPixelModel   *tripi_engine_pixel_model(TriPiEngine *eng) { return eng ? eng->pixel_model : NULL; }
 
 int tripi_engine_attach_npu(TriPiEngine *eng, void *npu_runner) {
     return tripi_eng_attach_npu_internal(eng, (TriPiNpuMoe *)npu_runner, false);
@@ -871,6 +957,9 @@ void tripi_engine_reset(TriPiEngine *eng) {
             break;
         case TRIPI_FAMILY_FLUNG:
             if (eng->flung) tripi_flung_reset_kv(eng->flung);
+            break;
+        case TRIPI_FAMILY_PIXELLM:
+            if (eng->pixel_state) tripi_pixel_state_reset(eng->pixel_state);
             break;
     }
 }

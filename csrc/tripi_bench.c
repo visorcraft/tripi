@@ -26,6 +26,7 @@
 #include <unistd.h>
 
 #include "tripi_engine_c.h"
+#include "tripi_pixel.h"
 #include "tripi_hash.h"
 #include "tripi_json.h"
 #include "tripi_pmu.h"
@@ -520,7 +521,83 @@ static const BenchTarget TARGETS[] = {
       "smolswarm-9b/npu-q4t", NULL, NULL, 7, 2048, 1, 0.25f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
     { "smolswarm-9b-accel-spec",      "accel-spec",  "smolswarm-9b/SmolSwarm-9B-Q4_K_M.gguf",
       "smolswarm-9b/npu-q4t", NULL, NULL, 7, 2048, 1, 0.25f, 0, false, true,  false, false, 0.0, 0, 0, 128, 0, 0, NULL },
+    /* 22. pixelLM-10M (10.30M tokenizer-free UTF-8 byte-level looped Video-DiT x PixelOmni, SafeTensors) */
+    { "pixellm-10m-bf16",             "cpu-bf16",    "pixellm-10m/model.safetensors",
+      NULL, NULL, NULL, 8, 768, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 256, 0, 0, NULL },
+    { "pixellm-10m-q8",               "cpu-plain",   "pixellm-10m/model.safetensors",
+      NULL, NULL, NULL, 8, 768, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 256, 0, 0, NULL },
+    { "pixellm-10m-q8-pld",           "cpu-spec",    "pixellm-10m/model.safetensors",
+      NULL, NULL, NULL, 8, 768, 0, 0.0f, 0, false, true,  false, false, 0.0, 0, 0, 256, 0, 0, NULL },
+    { "pixellm-10m-q8-batch8",        "cpu-batch8",  "pixellm-10m/model.safetensors",
+      NULL, NULL, NULL, 8, 768, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 256, 0, 0, NULL },
 };
+
+static int run_pixellm_batch_once(TriPiEngine *eng, const int32_t *pids, int eff_prompt,
+                                  int n_decode, int batch_size, TriPiGenStats *out_st) {
+    TriPiPixelModel *pm = tripi_engine_pixel_model(eng);
+    if (!pm || batch_size <= 0 || batch_size > 64) return -1;
+
+    uint8_t pbytes[TRIPI_PIXEL_DEFAULT_MAX_BYTES];
+    if (eff_prompt < 0 || eff_prompt > (int)sizeof(pbytes)) return -1;
+    for (int i = 0; i < eff_prompt; i++) pbytes[i] = (uint8_t)pids[i];
+
+    TriPiPixelState *states[64];
+    const uint8_t *prompts[64];
+    size_t prompt_lens[64];
+    TriPiPixelGenParams params[64];
+    TriPiPixelStats pstats[64];
+    memset(states, 0, sizeof(states));
+    memset(pstats, 0, sizeof(pstats));
+
+    for (int b = 0; b < batch_size; b++) {
+        states[b] = tripi_pixel_state_create(pm);
+        if (!states[b]) {
+            for (int k = 0; k < b; k++) tripi_pixel_state_destroy(states[k]);
+            return -1;
+        }
+        prompts[b]     = pbytes;
+        prompt_lens[b] = (size_t)eff_prompt;
+        tripi_pixel_gen_params_default(&params[b]);
+        params[b].max_new_bytes = n_decode;
+        params[b].temperature   = 0.0f;
+        params[b].use_pld       = 0;
+    }
+
+    double t0 = mono_sec();
+    int rc = tripi_pixel_generate_batch(pm, states, prompts, prompt_lens,
+                                        params, batch_size, NULL, NULL, pstats);
+    double total_s = mono_sec() - t0;
+    for (int b = 0; b < batch_size; b++) tripi_pixel_state_destroy(states[b]);
+    if (rc != 0) return -1;
+
+    int32_t sum_prompt = 0, sum_gen = 0, sum_passes = 0;
+    double max_pf_s = 0.0, max_dec_s = 0.0, sum_ttft = 0.0;
+    for (int b = 0; b < batch_size; b++) {
+        sum_prompt += pstats[b].prompt_bytes;
+        sum_gen    += pstats[b].generated_bytes;
+        sum_passes += pstats[b].global_passes;
+        if (pstats[b].prefill_s > max_pf_s) max_pf_s = pstats[b].prefill_s;
+        if (pstats[b].decode_s > max_dec_s) max_dec_s = pstats[b].decode_s;
+        sum_ttft   += pstats[b].ttft_ms;
+    }
+    if (max_dec_s <= 0.0 && total_s > max_pf_s) max_dec_s = total_s - max_pf_s;
+    if (max_dec_s <= 0.0) max_dec_s = total_s;
+
+    TriPiGenStats st;
+    memset(&st, 0, sizeof(st));
+    st.prompt_tokens    = sum_prompt;
+    st.generated_tokens = sum_gen;
+    st.prefill_s        = max_pf_s;
+    st.decode_s         = max_dec_s;
+    st.pp_tps           = (max_pf_s > 0.0) ? ((double)sum_prompt / max_pf_s) : 0.0;
+    st.decode_tps       = (max_dec_s > 0.0) ? ((double)sum_gen / max_dec_s) : 0.0;
+    st.ttft_ms          = sum_ttft / (double)batch_size;
+    st.passes           = sum_passes;
+    st.toks_per_pass    = (sum_passes > 0) ? ((double)sum_gen / (double)sum_passes) : 0.0;
+    snprintf(st.finish_reason, sizeof(st.finish_reason), "length");
+    if (out_st) *out_st = st;
+    return 0;
+}
 
 static int run_one_target_json(const BenchTarget *bt, const char *root, int runs, int n_prompt,
                                bool geomean_suite, TriPiJsonBuf *jb) {
@@ -547,6 +624,14 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
     cfg.ple_cache_mib  = bt->ple_cache_mib;
     cfg.npu_policy     = (bt->rel_npu && bt->rel_npu[0]) ? TRIPI_POLICY_ON : TRIPI_POLICY_OFF;
     cfg.eager_npu      = (bt->rel_npu && bt->rel_npu[0]) ? 1 : 0;
+
+    bool is_pixellm = (strncmp(bt->id, "pixellm-", 8) == 0);
+    int pixel_batch = 1;
+    if (is_pixellm) {
+        cfg.pixel_quant_mode = (strstr(bt->id, "-bf16") != NULL) ? 1 : 2;
+        if (strstr(bt->id, "-batch8") != NULL) pixel_batch = 8;
+        else if (strstr(bt->id, "-batch16") != NULL) pixel_batch = 16;
+    }
 
     if (bt->rel_npu && bt->rel_npu[0]) {
         snprintf(npu_dir, sizeof(npu_dir), "%s/%s", root, bt->rel_npu);
@@ -582,7 +667,14 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
 
     double tok_us = 0.0;
     char prompt_hash[TRIPI_SHA256_HEX];
-    int32_t *pids = make_exact_prompt(tripi_engine_tokenizer(eng), PROMPT_DIVERSE, n_prompt, &tok_us, prompt_hash);
+    int eff_prompt = n_prompt;
+    if (info.family == TRIPI_FAMILY_PIXELLM) {
+        int max_p = info.tmax - bt->n_decode;
+        if (max_p < 64) max_p = 64;
+        if (eff_prompt > max_p) eff_prompt = max_p;
+        if (eff_prompt > 256) eff_prompt = 256;
+    }
+    int32_t *pids = make_exact_prompt(tripi_engine_tokenizer(eng), PROMPT_DIVERSE, eff_prompt, &tok_us, prompt_hash);
     if (!pids) { tripi_engine_destroy(eng); return -1; }
 
     TriPiGenParams gp;
@@ -606,7 +698,9 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
     /* Run 0 measures cold-process first-token latency (load + first prefill) */
     TriPiGenStats cold_st;
     memset(&cold_st, 0, sizeof(cold_st));
-    int rc0 = tripi_engine_generate_ids(eng, pids, n_prompt, &gp, NULL, NULL, NULL, NULL, &cold_st);
+    int rc0 = (info.family == TRIPI_FAMILY_PIXELLM && pixel_batch > 1)
+        ? run_pixellm_batch_once(eng, pids, eff_prompt, bt->n_decode, pixel_batch, &cold_st)
+        : tripi_engine_generate_ids(eng, pids, eff_prompt, &gp, NULL, NULL, NULL, NULL, &cold_st);
     double cold_ttft_ms = (mono_sec() - t_launch - cold_st.decode_s) * 1e3;
     if (rc0 != 0) {
         fprintf(stderr, "[bench] ERR  %-28s cold run failed (rc=%d)\n", bt->id, rc0);
@@ -628,7 +722,10 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
     tripi_pmu_start(&pmu_sess, &pmu_caps);
     for (int r = 0; r < runs && r < 64; r++) {
         TriPiGenStats st;
-        if (tripi_engine_generate_ids(eng, pids, n_prompt, &gp, NULL, NULL, NULL, NULL, &st) != 0) {
+        int rrc = (info.family == TRIPI_FAMILY_PIXELLM && pixel_batch > 1)
+            ? run_pixellm_batch_once(eng, pids, eff_prompt, bt->n_decode, pixel_batch, &st)
+            : tripi_engine_generate_ids(eng, pids, eff_prompt, &gp, NULL, NULL, NULL, NULL, &st);
+        if (rrc != 0) {
             tripi_pmu_stop(&pmu_sess);
             fprintf(stderr, "[bench] ERR  %-28s warm run %d failed\n", bt->id, r);
             free(pids);
@@ -730,17 +827,27 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
     double temp_c = 0.0;
     sample_board_telemetry(&cpu0_mhz, &gpu_mhz, &temp_c);
 
-    fprintf(stderr,
-            "  %-28s [%s] load=%5.2fs cold_ttft=%6.1fms | pp%d med=%6.2f best=%6.2f | "
-            "tg%d med=%6.2f (tau=%.2f pass_p50=%.1fms itl_p50=%.1fms) | npu_jobs=%llu fb=%llu wait=%.1fms | "
-            "rss=%.0f+wbuf=%.0fMiB | %dMHz %.1fC\n",
-            bt->id, bt->config_class, info.load_s, cold_ttft_ms, n_prompt, med_pp, best_pp,
-            bt->n_decode, med_dec, med_tau, med_pp50, med_p50,
-            (unsigned long long)last_st.npu_jobs_completed,
-            (unsigned long long)last_st.npu_fallback_layers,
-            last_st.npu_exposed_wait_s * 1e3,
-            rss_mib, (double)last_st.npu_wbuf_bytes / (1024.0 * 1024.0),
-            cpu0_mhz, temp_c);
+    if (info.family == TRIPI_FAMILY_PIXELLM) {
+        fprintf(stderr,
+                "  %-28s [%s] load=%5.2fs cold_ttft=%6.1fms | pp%d med=%7.1f B/s | "
+                "tg%d B=%d med=%7.1f B/s (%.1f tok-eq/s, best=%.1f B/s) | "
+                "rss=%.0fMiB | %dMHz %.1fC\n",
+                bt->id, bt->config_class, info.load_s, cold_ttft_ms, eff_prompt, med_pp,
+                bt->n_decode, pixel_batch, med_dec, med_dec / 4.0, best_dec,
+                rss_mib, cpu0_mhz, temp_c);
+    } else {
+        fprintf(stderr,
+                "  %-28s [%s] load=%5.2fs cold_ttft=%6.1fms | pp%d med=%6.2f best=%6.2f | "
+                "tg%d med=%6.2f (tau=%.2f pass_p50=%.1fms itl_p50=%.1fms) | npu_jobs=%llu fb=%llu wait=%.1fms | "
+                "rss=%.0f+wbuf=%.0fMiB | %dMHz %.1fC\n",
+                bt->id, bt->config_class, info.load_s, cold_ttft_ms, eff_prompt, med_pp, best_pp,
+                bt->n_decode, med_dec, med_tau, med_pp50, med_p50,
+                (unsigned long long)last_st.npu_jobs_completed,
+                (unsigned long long)last_st.npu_fallback_layers,
+                last_st.npu_exposed_wait_s * 1e3,
+                rss_mib, (double)last_st.npu_wbuf_bytes / (1024.0 * 1024.0),
+                cpu0_mhz, temp_c);
+    }
     if (geomean_suite && geomean_dec > 0.0) {
         fprintf(stderr,
                 "    -> chat tg128 GeoMean=%6.2f (tau_gm=%.2f arith=%.2f) | prose=%5.2f (%.2f) code=%5.2f (%.2f) math=%5.2f (%.2f)\n",
@@ -782,7 +889,7 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
         ",\"pass_p50_ms\":%.2f,\"pass_p95_ms\":%.2f,\"pass_p99_ms\":%.2f,\"pass_mean_ms\":%.2f,\"pass_toks_p50\":%.2f"
         ",\"logical_mb_per_pass\":%.2f,\"logical_mb_per_tok\":%.2f,\"est_mb_per_tok\":%.2f"
         ",\"dram_pmu\":{\"scope\":",
-        n_prompt, n_ok, info.kv_type, bt->n_threads,
+        eff_prompt, n_ok, info.kv_type, bt->n_threads,
         info.load_s * 1e3, cold_ttft_ms, tok_us,
         info.load_timers.gguf_open_ms, info.load_timers.tok_init_ms, info.load_timers.pack_cache_open_ms,
         info.load_timers.weight_pack_ms, info.load_timers.madvise_ms, info.load_timers.npu_validate_ms,
@@ -805,7 +912,7 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
         ",\"gpu_head_dispatches\":%llu"
         ",\"has_npu\":%s,\"has_gpu_head\":%s,\"has_mtp\":%s,\"use_pld\":%s,\"stream\":%s"
         ",\"kv_mib\":%.2f,\"rss_mib\":%.1f,\"hwm_mib\":%.1f,\"npu_wbuf_mib\":%.1f,\"npu_dma_mib\":%.1f"
-        ",\"cpu0_mhz\":%d,\"gpu_mhz\":%d,\"soc_temp_c\":%.1f}",
+        ",\"cpu0_mhz\":%d,\"gpu_mhz\":%d,\"soc_temp_c\":%.1f",
         pmu_sess.cmn_active ? "true" : "false",
         pmu_sess.cmn_counting ? "true" : "false",
         pmu_sess.dsu_active ? "true" : "false",
@@ -825,6 +932,15 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
         (double)last_st.npu_wbuf_bytes / (1024.0 * 1024.0),
         (double)last_st.npu_dma_bytes / (1024.0 * 1024.0),
         cpu0_mhz, gpu_mhz, temp_c);
+    if (info.family == TRIPI_FAMILY_PIXELLM) {
+        tripi_jb_printf(jb,
+            ",\"unit\":\"bytes/s\",\"batch_size\":%d"
+            ",\"pp_med_bps\":%.2f,\"tg_med_bps\":%.2f,\"tg_best_bps\":%.2f"
+            ",\"tg_med_tok_eq_s\":%.2f}",
+            pixel_batch, med_pp, med_dec, best_dec, med_dec / 4.0);
+    } else {
+        tripi_jb_putc(jb, '}');
+    }
 
     free(pids);
     tripi_engine_destroy(eng);

@@ -673,6 +673,55 @@ bool tripi_tok_is_eos(const TriPiTokenizer *tok, int32_t id) {
     return tok->is_eos_id[id] != 0;
 }
 
+TriPiTokenizer *tripi_tok_create_byte_identity(const char *arch, int32_t eos_id) {
+    TriPiTokenizer *tok = (TriPiTokenizer *)calloc(1, sizeof(TriPiTokenizer));
+    if (!tok) return NULL;
+    snprintf(tok->arch, sizeof(tok->arch), "%s", (arch && arch[0]) ? arch : "pixellm");
+    tok->mode = TRIPI_TOK_MODE_BYTES;
+
+    int32_t eff_eos = (eos_id >= 256) ? eos_id : 256;
+    tok->vocab_size = eff_eos + 1;
+    tok->bos_id     = -1;
+    tok->eos_id     = eff_eos;
+    tok->eot_id     = -1;
+    tok->pad_id     = -1;
+    tok->unk_id     = -1;
+    tok->mask_id    = -1;
+    tok->add_bos    = false;
+    tok->add_space_prefix = false;
+
+    tok->str_pool       = (char *)calloc(257u, 1u);
+    tok->tok_off        = (uint32_t *)calloc((size_t)tok->vocab_size, sizeof(uint32_t));
+    tok->tok_len        = (uint32_t *)calloc((size_t)tok->vocab_size, sizeof(uint32_t));
+    tok->byte_id_to_val = (int16_t *)malloc((size_t)tok->vocab_size * sizeof(int16_t));
+    tok->is_special_id  = (uint8_t *)calloc((size_t)tok->vocab_size, 1u);
+    tok->is_eos_id      = (uint8_t *)calloc((size_t)tok->vocab_size, 1u);
+    tok->skip_decode_id = (uint8_t *)calloc((size_t)tok->vocab_size, 1u);
+    if (!tok->str_pool || !tok->tok_off || !tok->tok_len || !tok->byte_id_to_val ||
+        !tok->is_special_id || !tok->is_eos_id || !tok->skip_decode_id) {
+        tripi_tok_free(tok);
+        return NULL;
+    }
+
+    for (int i = 0; i < 256; i++) {
+        tok->str_pool[i]       = (char)(uint8_t)i;
+        tok->tok_off[i]        = (uint32_t)i;
+        tok->tok_len[i]        = 1u;
+        tok->byte_val_to_id[i] = i;
+        tok->byte_id_to_val[i] = (int16_t)i;
+    }
+    tok->str_pool[256] = '\0';
+    for (int32_t i = 256; i < tok->vocab_size; i++) {
+        tok->tok_off[i]        = 256u;
+        tok->tok_len[i]        = 0u;
+        tok->byte_id_to_val[i] = -1;
+        tok->is_special_id[i]  = 1u;
+        tok->skip_decode_id[i] = 1u;
+    }
+    tok->is_eos_id[eff_eos] = 1u;
+    return tok;
+}
+
 const char *tripi_tok_piece(const TriPiTokenizer *tok, int32_t id, uint32_t *out_len) {
     if (!tok || id < 0 || id >= tok->vocab_size) {
         if (out_len) *out_len = 0;
@@ -1506,6 +1555,20 @@ int32_t tripi_tok_encode(
 ) {
     if (!tok || !out_ids) return -1;
     *out_ids = NULL;
+    if (tok->mode == TRIPI_TOK_MODE_BYTES) {
+        size_t alloc_n = (text_len > 0) ? text_len : 1u;
+        int32_t *ids = (int32_t *)malloc(alloc_n * sizeof(int32_t));
+        if (!ids) return -1;
+        if (text && text_len > 0) {
+            for (size_t i = 0; i < text_len; i++) {
+                ids[i] = (int32_t)(uint8_t)text[i];
+            }
+        } else {
+            ids[0] = 0;
+        }
+        *out_ids = ids;
+        return (int32_t)text_len;
+    }
     IntVec v = { NULL, 0, 0 };
     bool use_bos = (add_bos < 0) ? tok->add_bos : (add_bos != 0);
     if (use_bos && tok->bos_id >= 0) iv_push(&v, tok->bos_id);
@@ -1569,6 +1632,59 @@ static size_t append_bytes(char *dst, size_t cap, size_t cur, const void *src, s
     size_t cp = (n < avail) ? n : avail;
     if (cp > 0) memcpy(dst + cur, src, cp);
     return cur + cp;
+}
+
+static bool utf8_rfc3629_cont_valid(uint8_t c0, int pos, uint8_t ck) {
+    if (pos == 1) {
+        if (c0 == 0xE0) return (ck >= 0xA0 && ck <= 0xBF);
+        if (c0 == 0xED) return (ck >= 0x80 && ck <= 0x9F);
+        if (c0 == 0xF0) return (ck >= 0x90 && ck <= 0xBF);
+        if (c0 == 0xF4) return (ck >= 0x80 && ck <= 0x8F);
+    }
+    return (ck & 0xC0) == 0x80;
+}
+
+/* Strict RFC-3629 UTF-8 streaming flush with errors="ignore" semantics
+ * (buffers valid incomplete prefixes, emits complete valid sequences including 0x00,
+ * and drops invalid bytes rather than emitting U+FFFD). */
+static size_t flush_valid_utf8_ignore(uint8_t *pend, int *plen, char *out, size_t cap, size_t cur) {
+    int i = 0;
+    int n = *plen;
+    while (i < n) {
+        uint8_t c0 = pend[i];
+        int need = 0;
+        if (c0 < 0x80) need = 1;
+        else if (c0 >= 0xC2 && c0 <= 0xDF) need = 2;
+        else if (c0 >= 0xE0 && c0 <= 0xEF) need = 3;
+        else if (c0 >= 0xF0 && c0 <= 0xF4) need = 4;
+        else {
+            i++;
+            continue;
+        }
+        if (i + need > n) {
+            bool ok_prefix = true;
+            for (int k = 1; i + k < n; k++) {
+                if (!utf8_rfc3629_cont_valid(c0, k, pend[i + k])) { ok_prefix = false; break; }
+            }
+            if (ok_prefix) break;
+            i++;
+            continue;
+        }
+        bool ok = true;
+        for (int k = 1; k < need; k++) {
+            if (!utf8_rfc3629_cont_valid(c0, k, pend[i + k])) { ok = false; break; }
+        }
+        if (ok) {
+            cur = append_bytes(out, cap, cur, pend + i, (size_t)need);
+            i += need;
+        } else {
+            i++;
+        }
+    }
+    int rem = n - i;
+    if (rem > 0 && i > 0) memmove(pend, pend + i, (size_t)rem);
+    *plen = rem;
+    return cur;
 }
 
 static size_t flush_valid_utf8(uint8_t *pend, int *plen, char *out, size_t cap, size_t cur) {
@@ -1652,7 +1768,11 @@ size_t tripi_sdec_push(TriPiStreamDecoder *dec, int32_t token_id, char *out_buf,
         if (dec->pending_len < (int)sizeof(dec->pending)) {
             dec->pending[dec->pending_len++] = (uint8_t)bv;
         }
-        cur = flush_valid_utf8(dec->pending, &dec->pending_len, out_buf, out_cap, cur);
+        if (tok->mode == TRIPI_TOK_MODE_BYTES) {
+            cur = flush_valid_utf8_ignore(dec->pending, &dec->pending_len, out_buf, out_cap, cur);
+        } else {
+            cur = flush_valid_utf8(dec->pending, &dec->pending_len, out_buf, out_cap, cur);
+        }
         if (cur > 0) dec->first_emitted = true;
         out_buf[cur] = '\0';
         return cur;
@@ -1718,6 +1838,12 @@ size_t tripi_sdec_finish(TriPiStreamDecoder *dec, char *out_buf, size_t out_cap)
     if (!dec || !out_buf || out_cap == 0) return 0;
     out_buf[0] = '\0';
     if (dec->pending_len <= 0) return 0;
+    if (dec->tok && dec->tok->mode == TRIPI_TOK_MODE_BYTES) {
+        size_t cur = flush_valid_utf8_ignore(dec->pending, &dec->pending_len, out_buf, out_cap, 0);
+        dec->pending_len = 0; /* drop incomplete trailing UTF-8 bytes (errors="ignore") */
+        out_buf[cur] = '\0';
+        return cur;
+    }
     size_t cur = flush_valid_utf8(dec->pending, &dec->pending_len, out_buf, out_cap, 0);
     if (dec->pending_len > 0) {
         cur = append_bytes(out_buf, out_cap, cur, "\xEF\xBF\xBD", 3);
@@ -1805,6 +1931,7 @@ static const char *resolve_template_id(const char *arch, const char *override) {
         strcmp(arch, "quokka") == 0 || strcmp(arch, "nanbeige") == 0) return "qwen35";
     if (strcmp(arch, "lfm3") == 0) return "lfm3";
     if (strcmp(arch, "flung") == 0) return "flung";
+    if (strcmp(arch, "pixellm") == 0) return "pixellm";
     if (strcmp(arch, "zaya1") == 0) return "zaya1";
     if (strcmp(arch, "gemma4") == 0 || strcmp(arch, "gemma3n") == 0) return "gemma4";
     if (strcmp(arch, "gemma3") == 0 || strcmp(arch, "gemma2") == 0) return "gemma";
@@ -1823,8 +1950,10 @@ const char *const *tripi_chat_stop_strings(const char *arch, const char *templat
     static const char *const STOP_ERNIE[]   = { "</s>", "\nUser:", NULL };
     static const char *const STOP_HARMONY[] = { "<|return|>", "<|endoftext|>", NULL };
     static const char *const STOP_PLAIN[]   = { "\nUser:", "</s>", NULL };
+    static const char *const STOP_NONE[]    = { NULL };
 
     const char *tid = resolve_template_id(arch, template_override);
+    if (strcmp(tid, "pixellm") == 0 || strcmp(tid, "raw") == 0) return STOP_NONE;
     if (strcmp(tid, "zaya1") == 0)   return STOP_ZAYA1;
     if (strcmp(tid, "gemma4") == 0)  return STOP_GEMMA4;
     if (strcmp(tid, "gemma") == 0)   return STOP_GEMMA;
@@ -1962,6 +2091,15 @@ char *tripi_chat_render(
             sb_str(&sb, c); sb_str(&sb, "<|end|>");
         }
         sb_str(&sb, "<|start|>assistant");
+    } else if (strcmp(tid, "pixellm") == 0 || strcmp(tid, "raw") == 0) {
+        /* Raw UTF-8 pass-through with no invented chat template or special tokens. */
+        for (int i = 0; i < n_msgs; i++) {
+            const char *c = msgs[i].content ? msgs[i].content : "";
+            size_t clen = strlen(c);
+            if (clen == 0) continue;
+            if (sb.len > 0 && sb.buf[sb.len - 1] != '\n') sb_str(&sb, "\n");
+            sb_append(&sb, c, clen);
+        }
     } else if (strcmp(tid, "plain") == 0) {
         for (int i = 0; i < n_msgs; i++) {
             const char *role = msgs[i].role ? msgs[i].role : "user";

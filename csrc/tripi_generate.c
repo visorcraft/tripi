@@ -224,6 +224,152 @@ static int generate_flung_request(
     return rc;
 }
 
+typedef struct {
+    EmitCtx              *ec;
+    const TriPiTokenizer *tok;
+    int32_t              *out;
+    int                   n_out;
+    int                   max_out;
+    bool                  stopped;
+} PixelEmitBridge;
+
+static int pixel_on_byte_bridge(uint8_t byte_val, void *user) {
+    PixelEmitBridge *br = (PixelEmitBridge *)user;
+    if (br->n_out >= br->max_out) return 1;
+    int32_t tok_id = (int32_t)byte_val;
+    br->out[br->n_out++] = tok_id;
+    int r = emit_token(br->ec, tok_id);
+    if (r != 0) {
+        br->stopped = true;
+        return 1;
+    }
+    return 0;
+}
+
+static int generate_pixellm_request(
+    TriPiEngine *eng,
+    const int32_t *prompt_ids,
+    int n_prompt,
+    const TriPiGenParams *gp,
+    TriPiTokenCallback cb,
+    void *cb_user,
+    int32_t **out_ids_opt,
+    int *out_n_ids_opt,
+    TriPiGenStats *out_stats
+) {
+    if (!eng || !eng->pixel_model || !eng->pixel_state) return -1;
+    if (n_prompt < 0 || n_prompt >= eng->info.tmax) return -2;
+
+    int need_cap = gp->max_new + 32;
+    if (need_cap > eng->gen_out_cap) {
+        int32_t *nb = (int32_t *)realloc(eng->gen_out_buf, (size_t)need_cap * sizeof(int32_t));
+        if (!nb) return -1;
+        eng->gen_out_buf = nb;
+        eng->gen_out_cap = need_cap;
+    }
+
+    uint8_t prompt_bytes[TRIPI_PIXEL_DEFAULT_MAX_BYTES];
+    uint8_t *pbuf = prompt_bytes;
+    uint8_t *pheap = NULL;
+    if (n_prompt > (int)sizeof(prompt_bytes)) {
+        pheap = (uint8_t *)malloc((size_t)n_prompt);
+        if (!pheap) return -1;
+        pbuf = pheap;
+    }
+    for (int i = 0; i < n_prompt; i++) {
+        int32_t id = prompt_ids[i];
+        if (id < 0 || id > 255) {
+            free(pheap);
+            return -1;
+        }
+        pbuf[i] = (uint8_t)id;
+    }
+
+    EmitCtx ec;
+    memset(&ec, 0, sizeof(ec));
+    tripi_sdec_init(&ec.local_sdec, eng->tok, true);
+    ec.sdec = &ec.local_sdec;
+    if (tripi_stop_match_init(&ec.local_stop_matcher, gp->stop_strings, gp->n_stop_strings) != 0) {
+        free(pheap);
+        return -1;
+    }
+    ec.stop_matcher = &ec.local_stop_matcher;
+    ec.owns_stop_matcher = true;
+    ec.cb      = cb;
+    ec.cb_user = cb_user;
+    ec.params  = gp;
+
+    PixelEmitBridge br;
+    memset(&br, 0, sizeof(br));
+    br.ec      = &ec;
+    br.tok     = eng->tok;
+    br.out     = eng->gen_out_buf;
+    br.max_out = gp->max_new;
+
+    TriPiPixelGenParams pp;
+    tripi_pixel_gen_params_default(&pp);
+    pp.max_new_bytes = gp->max_new;
+    pp.temperature   = gp->temperature;
+    pp.top_k         = (gp->temperature <= 1e-6f) ? 0 : gp->top_k;
+    if (gp->top_p > 0.0f && gp->top_p <= 1.0f) pp.top_p = gp->top_p;
+    pp.seed          = gp->seed;
+    if (gp->pld_policy == TRIPI_POLICY_ON || (gp->pld_policy == TRIPI_POLICY_OFF && gp->use_pld)) {
+        pp.use_pld = 1;
+    } else if (gp->pld_policy == TRIPI_POLICY_OFF) {
+        pp.use_pld = 0;
+    }
+
+    TriPiPixelStats pst;
+    memset(&pst, 0, sizeof(pst));
+    int gen_n = tripi_pixel_generate(eng->pixel_model, eng->pixel_state,
+                                     pbuf, (size_t)n_prompt, &pp,
+                                     NULL, 0, pixel_on_byte_bridge, &br, &pst);
+    free(pheap);
+    int rc = (gen_n < 0) ? -1 : 0;
+    if (ec.stop_err && rc == 0) rc = -1;
+
+    /* Flush stop-matcher tail and stream decoder (drops incomplete trailing UTF-8 bytes) */
+    if (rc == 0 && !ec.cancelled && !ec.stopped_by_str && ec.stop_matcher) {
+        char srem[256];
+        size_t srl = tripi_stop_match_finish(ec.stop_matcher, srem, sizeof(srem));
+        if (srl > 0 && cb) cb(-1, srem, srl, cb_user);
+    }
+    if (ec.owns_stop_matcher) tripi_stop_match_free(ec.stop_matcher);
+
+    char tail_buf[64];
+    size_t fl = tripi_sdec_finish(ec.sdec, tail_buf, sizeof(tail_buf));
+    if (fl > 0 && cb && !ec.cancelled && rc == 0) cb(-1, tail_buf, fl, cb_user);
+
+    if (out_ids_opt) {
+        int32_t *copy = (int32_t *)malloc((size_t)(br.n_out > 0 ? br.n_out : 1) * sizeof(int32_t));
+        if (copy && br.n_out > 0) memcpy(copy, br.out, (size_t)br.n_out * sizeof(int32_t));
+        *out_ids_opt = copy;
+    }
+    if (out_n_ids_opt) *out_n_ids_opt = br.n_out;
+    if (out_stats) {
+        TriPiGenStats st;
+        memset(&st, 0, sizeof(st));
+        st.prompt_tokens      = pst.prompt_bytes;
+        st.generated_tokens   = br.n_out;
+        st.prefill_s          = pst.prefill_s;
+        st.decode_s           = pst.decode_s;
+        st.pp_tps             = (pst.prefill_s > 0.0) ? ((double)pst.prompt_bytes / pst.prefill_s) : 0.0;
+        st.decode_tps         = (pst.decode_s > 0.0) ? ((double)br.n_out / pst.decode_s) : 0.0;
+        st.ttft_ms            = pst.ttft_ms;
+        st.passes             = pst.global_passes;
+        st.drafted            = pst.pld_drafted;
+        st.accepted           = pst.pld_accepted;
+        st.pld_l1_accepted    = pst.pld_accepted;
+        st.toks_per_pass      = (pst.global_passes > 0) ? ((double)br.n_out / (double)pst.global_passes) : 0.0;
+        if (rc != 0) snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
+        else if (ec.cancelled) snprintf(st.finish_reason, sizeof(st.finish_reason), "cancelled");
+        else if (pst.stopped_by_eos || ec.stopped_by_str || br.stopped) snprintf(st.finish_reason, sizeof(st.finish_reason), "stop");
+        else snprintf(st.finish_reason, sizeof(st.finish_reason), "length");
+        *out_stats = st;
+    }
+    return rc;
+}
+
 int tripi_engine_generate_embeds_handoff(
     TriPiEngine *eng,
     const int32_t *prompt_ids,
@@ -240,7 +386,12 @@ int tripi_engine_generate_embeds_handoff(
     int *out_n_ids_opt,
     TriPiGenStats *out_stats
 ) {
-    if (!eng || !prompt_ids || n_prompt <= 0) return -1;
+    if (!eng) return -1;
+    if (eng->info.family == TRIPI_FAMILY_PIXELLM) {
+        if (n_prompt < 0 || (n_prompt > 0 && !prompt_ids)) return -1;
+    } else {
+        if (!prompt_ids || n_prompt <= 0) return -1;
+    }
     TriPiGenParams gp;
     if (params) gp = *params; else tripi_gen_params_default(&gp);
     if (!tripi_policy_valid(gp.mtp_policy) ||
@@ -256,6 +407,10 @@ int tripi_engine_generate_embeds_handoff(
     if (eng->info.family == TRIPI_FAMILY_FLUNG) {
         return generate_flung_request(eng, prompt_ids, n_prompt, &gp, cb, cb_user,
                                       out_ids_opt, out_n_ids_opt, out_stats);
+    }
+    if (eng->info.family == TRIPI_FAMILY_PIXELLM) {
+        return generate_pixellm_request(eng, prompt_ids, n_prompt, &gp, cb, cb_user,
+                                        out_ids_opt, out_n_ids_opt, out_stats);
     }
 
     int need_cap = gp.max_new + 32;

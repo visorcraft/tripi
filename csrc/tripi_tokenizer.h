@@ -18,12 +18,15 @@ typedef enum {
     TRIPI_TOK_MODE_BPE     = 0,
     TRIPI_TOK_MODE_SPM_BPE = 1,
     TRIPI_TOK_MODE_SPM     = 2,
+    TRIPI_TOK_MODE_BYTES   = 3,
 } TriPiTokMode;
 
 typedef struct TriPiTokenizer TriPiTokenizer;
 
 /* Construct tokenizer directly from an opened TriPiGguf (reads tokenizer.ggml.*). */
 TriPiTokenizer *tripi_tok_from_gguf(const TriPiGguf *g);
+/* Construct identity byte tokenizer (0..255 raw bytes + optional eos_id, e.g. 256). */
+TriPiTokenizer *tripi_tok_create_byte_identity(const char *arch, int32_t eos_id);
 void            tripi_tok_free(TriPiTokenizer *tok);
 
 /* Metadata & IDs */

@@ -24,12 +24,13 @@ extern "C" {
 #endif
 
 typedef enum {
-    TRIPI_FAMILY_DENSE  = 0,
-    TRIPI_FAMILY_MOE    = 1,
-    TRIPI_FAMILY_QWEN4  = 2,
-    TRIPI_FAMILY_GPTOSS = 3,
-    TRIPI_FAMILY_GEMMA4 = 4,
-    TRIPI_FAMILY_FLUNG  = 5,
+    TRIPI_FAMILY_DENSE   = 0,
+    TRIPI_FAMILY_MOE     = 1,
+    TRIPI_FAMILY_QWEN4   = 2,
+    TRIPI_FAMILY_GPTOSS  = 3,
+    TRIPI_FAMILY_GEMMA4  = 4,
+    TRIPI_FAMILY_FLUNG   = 5,
+    TRIPI_FAMILY_PIXELLM = 6,
 } TriPiModelFamily;
 
 typedef struct {
@@ -72,6 +73,10 @@ typedef struct {
     int         prefetch_mode;     /* 0=off, 1=early_router, 2=markov, 4=trans */
     int         quarantine_pct;    /* default 10 */
     int         verify_crc32c;     /* 0 or 1 */
+
+    /* PixelLM-10M (SafeTensors byte-level backend) options */
+    int         pixel_quant_mode;    /* 0 = auto (Q8_0), 1 = BF16, 2 = Q8_0 */
+    int         pixel_strict_parity; /* 0 = fast, 1 = strict PyTorch BF16 parity */
 } TriPiEngineConfig;
 
 typedef struct {
@@ -214,12 +219,14 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg);
 void         tripi_engine_destroy(TriPiEngine *eng);
 
 struct TriPiGemma4Runner;
+struct TriPiPixelModel;
 void                   tripi_engine_info(const TriPiEngine *eng, TriPiEngineInfo *out);
 bool                   tripi_engine_stream_stats(const TriPiEngine *eng, TriPiStreamStats *out);
 const TriPiTokenizer  *tripi_engine_tokenizer(const TriPiEngine *eng);
 const TriPiGguf       *tripi_engine_gguf(const TriPiEngine *eng);
 TriPiPld              *tripi_engine_pld(TriPiEngine *eng);
 struct TriPiGemma4Runner *tripi_engine_gemma4_runner(TriPiEngine *eng);
+struct TriPiPixelModel   *tripi_engine_pixel_model(TriPiEngine *eng);
 
 /* Reset KV / recurrent state for a new sequence. */
 void tripi_engine_reset(TriPiEngine *eng);

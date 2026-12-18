@@ -1266,14 +1266,19 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
         }
     } else {
         const TriPiJson *jp = tripi_json_get(j, "prompt");
-        if (!jp || jp->type != TRIPI_JSON_STRING || jp->v.str.len == 0) {
+        bool allow_empty = (srv->info.family == TRIPI_FAMILY_PIXELLM);
+        if (!jp || jp->type != TRIPI_JSON_STRING || (!allow_empty && jp->v.str.len == 0)) {
             tripi_json_free(j);
-            send_http_error(fd, 400, "Bad Request", "missing non-empty 'prompt' string");
+            send_http_error(fd, 400, "Bad Request",
+                            allow_empty ? "missing 'prompt' string" : "missing non-empty 'prompt' string");
             return;
         }
         prompt_len = jp->v.str.len;
         prompt_buf = (char *)malloc(prompt_len + 1u);
-        if (prompt_buf) { memcpy(prompt_buf, jp->v.str.s, prompt_len); prompt_buf[prompt_len] = '\0'; }
+        if (prompt_buf) {
+            if (prompt_len > 0) memcpy(prompt_buf, jp->v.str.s, prompt_len);
+            prompt_buf[prompt_len] = '\0';
+        }
     }
 
     if (!prompt_buf) {
@@ -1325,7 +1330,17 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
         free(prefix_buf);
         free(recall_block);
         free(merged_user);
-        if (n_prompt <= 0 || n_prompt >= srv->info.tmax) {
+        if (srv->info.family == TRIPI_FAMILY_PIXELLM) {
+            if (n_prompt < 0 || n_prompt >= srv->info.tmax) {
+                free(prompt_ids);
+                tripi_json_free(j);
+                send_http_error(fd, 400, "Bad Request", "prompt exceeds 768-byte context limit");
+                return;
+            }
+            if (n_prompt + gp.max_new > srv->info.tmax) {
+                gp.max_new = srv->info.tmax - n_prompt;
+            }
+        } else if (n_prompt <= 0 || n_prompt >= srv->info.tmax) {
             free(prompt_ids);
             tripi_json_free(j);
             send_http_error(fd, 400, "Bad Request", "prompt empty or exceeds model max context length");
@@ -1647,6 +1662,8 @@ static void print_usage(const char *prog) {
         "  --force-batch              Route batch-capable text requests via continuous batcher\n"
         "  --threads <n>              A720 worker threads (default: 0 = planner auto)\n"
         "  --tmax <n>                 Max context length (default: 4096)\n"
+        "  --pixel-quant <auto|bf16|q8> PixelLM-10M weight mode (default: auto/q8)\n"
+        "  --pixel-strict             PixelLM-10M strict PyTorch BF16 parity mode\n"
         "  --kv-type <f16|q8_0>       KV cache dtype (default: planner auto)\n"
         "  --kv-window <n>            Bounded KV ring window\n"
         "  --kv-sinks <n>             Attention sink tokens\n"
@@ -1754,6 +1771,16 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--force-batch") == 0) scfg.force_batch_path = true;
         else if (strcmp(a, "--threads") == 0 && i + 1 < argc) cfg.n_threads = atoi(argv[++i]);
         else if (strcmp(a, "--tmax") == 0 && i + 1 < argc) cfg.tmax = atoi(argv[++i]);
+        else if (strcmp(a, "--pixel-quant") == 0 && i + 1 < argc) {
+            const char *pq = argv[++i];
+            if (strcmp(pq, "bf16") == 0) cfg.pixel_quant_mode = 1;
+            else if (strcmp(pq, "q8") == 0 || strcmp(pq, "q8_0") == 0) cfg.pixel_quant_mode = 2;
+            else cfg.pixel_quant_mode = 0;
+        }
+        else if (strcmp(a, "--pixel-strict") == 0) {
+            cfg.pixel_strict_parity = 1;
+            cfg.pixel_quant_mode = 1;
+        }
         else if (strcmp(a, "--kv-type") == 0 && i + 1 < argc) {
             const char *kt = argv[++i];
             cfg.kv_type = (strcmp(kt, "q8_0") == 0 || strcmp(kt, "q8") == 0 || strcmp(kt, "1") == 0) ? 1 : 0;

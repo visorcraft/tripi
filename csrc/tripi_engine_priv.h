@@ -14,6 +14,7 @@
 #include "tripi_gemma4.h"
 #include "tripi_npu.h"
 #include "tripi_pack_cache.h"
+#include "tripi_pixel.h"
 #include "tripi_v2.h"
 
 #include <stdbool.h>
@@ -102,6 +103,8 @@ struct TriPiEngine {
     char               gemma4_dir[1024];
     bool               gemma4_logits_ready;
     TriPiFlung        *flung;
+    TriPiPixelModel   *pixel_model;
+    TriPiPixelState   *pixel_state;
     TriPiZayaHeads    *zaya_heads;
     char               zaya_heads_path[1024];
     float             *gpu_head_rot_buf; /* [16 * H] single-application Hadamard GPU head scratch */

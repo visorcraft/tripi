@@ -89,6 +89,8 @@ static void print_usage(const char *prog) {
         "  --draft-heads <path>       Optional ZAYA1.5 draft-heads.safetensors path\n"
         "  --flung-steps <n>          FLUNG-8B denoiser steps (0 = model default 64)\n"
         "  --flung-stable-stop <n>    FLUNG-8B early-stop streak (0 = off, default: 4)\n"
+        "  --pixel-quant <auto|bf16|q8> PixelLM-10M weight mode (default: auto/q8)\n"
+        "  --pixel-strict             PixelLM-10M strict PyTorch BF16 parity mode\n"
         "  --zaya-sf / --no-zaya-sf   Enable/disable ZAYA1.5 single_forward diffusion decode\n"
         "  --mmproj <path>            Optional multimodal mmproj GGUF (vision/video)\n"
         "  --image <path>             Optional still image path (PNG/JPG/BMP/PPM)\n"
@@ -315,6 +317,14 @@ int main(int argc, char **argv) {
             gp.flung_steps = atoi(argv[++i]);
         } else if (strcmp(a, "--flung-stable-stop") == 0 && i + 1 < argc) {
             gp.flung_stable_stop = atoi(argv[++i]);
+        } else if (strcmp(a, "--pixel-quant") == 0 && i + 1 < argc) {
+            const char *pq = argv[++i];
+            if (strcmp(pq, "bf16") == 0) cfg.pixel_quant_mode = 1;
+            else if (strcmp(pq, "q8") == 0 || strcmp(pq, "q8_0") == 0) cfg.pixel_quant_mode = 2;
+            else cfg.pixel_quant_mode = 0;
+        } else if (strcmp(a, "--pixel-strict") == 0) {
+            cfg.pixel_strict_parity = 1;
+            cfg.pixel_quant_mode = 1;
         } else if (strcmp(a, "--zaya-sf") == 0) {
             gp.use_zaya_sf = true;
             gp.zaya_sf_policy = TRIPI_POLICY_ON;
@@ -629,8 +639,10 @@ int main(int argc, char **argv) {
         n_prompt = tripi_tok_encode(tok, final_prompt, final_len, add_bos, true, &prompt_ids);
     }
     double tok_us = (mono_sec() - t_tok0) * 1e6;
-    if (n_prompt <= 0) {
-        fprintf(stderr, "error: prompt tokenization produced %d tokens\n", n_prompt);
+    if ((info.family == TRIPI_FAMILY_PIXELLM) ? (n_prompt < 0 || n_prompt >= info.tmax) : (n_prompt <= 0)) {
+        fprintf(stderr, "error: prompt tokenization produced %d %s (max %d)\n",
+                n_prompt, (info.family == TRIPI_FAMILY_PIXELLM) ? "bytes" : "tokens", info.tmax);
+        free(prompt_ids);
         free(prompt_embeds);
         tripi_mm_prepared_free(&mprep);
         tripi_mm_close(mm);

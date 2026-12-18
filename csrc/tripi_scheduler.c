@@ -19,6 +19,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "tripi_pixel.h"
 #include "tripi_pld.h"
 #include "tripi_stop_match.h"
 #include "tripi_tokenizer.h"
@@ -101,6 +102,7 @@ struct TriPiSchedReq {
     uint64_t           rng_state;
     TriPiStreamDecoder sdec;
     TriPiStopMatcher   stop_matcher;
+    TriPiPixelState   *pixel_state;
     int32_t           *gen_ids;
     int                n_gen;
     int                gen_cap;
@@ -260,6 +262,10 @@ static void req_destroy(TriPiSchedReq *r) {
     free(r->stop_copies);
     free(r->stop_ptrs);
     free(r->gen_ids);
+    if (r->pixel_state) {
+        tripi_pixel_state_destroy(r->pixel_state);
+        r->pixel_state = NULL;
+    }
     tripi_stop_match_free(&r->stop_matcher);
     free(r->itl_ms);
     pthread_cond_destroy(&r->drain_cv);
@@ -1902,6 +1908,141 @@ static void sched_step_active_batch(TriPiScheduler *s) {
     }
 }
 
+static void sched_admit_pixellm_locked(TriPiScheduler *s) {
+    int max_b = min_i(max_i(1, s->cfg.max_batch), TRIPI_SCHED_MAX_BATCH);
+    while (s->n_active < max_b && s->wait_head) {
+        TriPiSchedReq *r = s->wait_head;
+        s->wait_head = r->q_next;
+        if (!s->wait_head) s->wait_tail = NULL;
+        r->q_next = NULL;
+        s->n_waiting--;
+        s->active[s->n_active++] = r;
+    }
+    s->stats.active_requests = s->n_active;
+    s->stats.queued_requests = s->n_waiting;
+    if (s->n_active > s->stats.max_observed_batch) s->stats.max_observed_batch = s->n_active;
+}
+
+static void sched_step_pixellm_batch(TriPiScheduler *s) {
+    TriPiPixelModel *pm = tripi_engine_pixel_model(s->eng);
+    if (!pm) return;
+
+    TriPiSchedReq     *run_reqs[TRIPI_SCHED_MAX_BATCH];
+    TriPiPixelState   *run_states[TRIPI_SCHED_MAX_BATCH];
+    TriPiPixelGenParams run_params[TRIPI_SCHED_MAX_BATCH];
+    int                out_ids[TRIPI_SCHED_MAX_BATCH];
+    int n_run = 0;
+
+    for (int i = 0; i < s->n_active; i++) {
+        TriPiSchedReq *r = s->active[i];
+        if (!r) continue;
+        if (req_check_cancelled_or_stalled(s, r)) {
+            s->active[i] = NULL;
+            req_finish(s, r, 0, r->stats.finish_reason[0] ? r->stats.finish_reason : "cancelled");
+            continue;
+        }
+        if (!r->pixel_state) {
+            r->t_pf_start = sched_mono_sec();
+            r->pixel_state = tripi_pixel_state_create(pm);
+            if (!r->pixel_state) {
+                s->active[i] = NULL;
+                req_finish(s, r, -1, "error");
+                continue;
+            }
+            uint8_t pbytes[TRIPI_PIXEL_DEFAULT_MAX_BYTES];
+            if (r->n_prompt < 0 || r->n_prompt >= s->info.tmax ||
+                r->n_prompt > (int)sizeof(pbytes)) {
+                s->active[i] = NULL;
+                req_finish(s, r, -2, "error");
+                continue;
+            }
+            bool bad_id = false;
+            for (int k = 0; k < r->n_prompt; k++) {
+                if (r->prompt_ids[k] < 0 || r->prompt_ids[k] > 255) { bad_id = true; break; }
+                pbytes[k] = (uint8_t)r->prompt_ids[k];
+            }
+            if (bad_id || tripi_pixel_prefill(pm, r->pixel_state, pbytes, (size_t)r->n_prompt) != 0) {
+                s->active[i] = NULL;
+                req_finish(s, r, -1, "error");
+                continue;
+            }
+            r->pf_done    = r->n_prompt;
+            r->pos        = r->n_prompt;
+            r->t_pf_end   = sched_mono_sec();
+            r->t_last_tok = r->t_pf_end;
+        }
+        if (req_is_paused(r)) continue;
+
+        TriPiPixelGenParams pp;
+        tripi_pixel_gen_params_default(&pp);
+        pp.max_new_bytes = r->gp.max_new;
+        pp.temperature   = r->gp.temperature;
+        pp.top_k         = (r->gp.temperature <= 1e-6f) ? 0 : r->gp.top_k;
+        if (r->gp.top_p > 0.0f && r->gp.top_p <= 1.0f) pp.top_p = r->gp.top_p;
+        pp.seed          = r->rng_state;
+        pp.use_pld       = 0;
+
+        run_reqs[n_run]   = r;
+        run_states[n_run] = r->pixel_state;
+        run_params[n_run] = pp;
+        n_run++;
+    }
+
+    if (n_run == 0) {
+        sched_compact_active(s);
+        usleep(1000);
+        return;
+    }
+
+    int rc = tripi_pixel_step_batch(pm, run_states, run_params, n_run, out_ids);
+    if (rc != 0) {
+        for (int i = 0; i < n_run; i++) {
+            TriPiSchedReq *r = run_reqs[i];
+            for (int j = 0; j < s->n_active; j++) {
+                if (s->active[j] == r) { s->active[j] = NULL; break; }
+            }
+            req_finish(s, r, -1, "error");
+        }
+        sched_compact_active(s);
+        return;
+    }
+
+    for (int i = 0; i < n_run; i++) {
+        TriPiSchedReq *r = run_reqs[i];
+        int cid = out_ids[i];
+        r->passes++;
+        if (cid == TRIPI_PIXEL_EOS_ID) {
+            for (int j = 0; j < s->n_active; j++) {
+                if (s->active[j] == r) { s->active[j] = NULL; break; }
+            }
+            req_finish(s, r, 0, "stop");
+            continue;
+        }
+        if (cid < 0 || cid > 255) {
+            for (int j = 0; j < s->n_active; j++) {
+                if (s->active[j] == r) { s->active[j] = NULL; break; }
+            }
+            req_finish(s, r, -1, "error");
+            continue;
+        }
+        int er = req_emit_token(s, r, (int32_t)cid);
+        r->pos++;
+        if (er != 0 || r->n_gen >= r->gp.max_new || r->pos >= s->info.tmax) {
+            for (int j = 0; j < s->n_active; j++) {
+                if (s->active[j] == r) { s->active[j] = NULL; break; }
+            }
+            const char *reason = (er == 2) ? "stop" : (er == 1 ? "cancelled" : "length");
+            req_finish(s, r, 0, reason);
+        }
+    }
+
+    pthread_mutex_lock(&s->mu);
+    s->stats.batched_steps++;
+    s->stats.batched_tokens += (uint64_t)n_run;
+    pthread_mutex_unlock(&s->mu);
+    sched_compact_active(s);
+}
+
 /* ============================================================================
  * Single-Owner Scheduler Main Loop
  * ============================================================================ */
@@ -1983,6 +2124,30 @@ static void *scheduler_main(void *arg) {
             }
         }
 
+        if (s->info.family == TRIPI_FAMILY_PIXELLM) {
+            if (s->n_active == 0 && s->n_waiting == 1 && !s->cfg.force_batch_path) {
+                single_req   = s->wait_head;
+                s->wait_head = single_req->q_next;
+                if (!s->wait_head) s->wait_tail = NULL;
+                single_req->q_next = NULL;
+                s->n_waiting--;
+                s->single_active = single_req;
+                s->stats.active_requests = 1;
+                s->stats.queued_requests = s->n_waiting;
+                if (1 > s->stats.max_observed_batch) s->stats.max_observed_batch = 1;
+                pthread_mutex_unlock(&s->mu);
+
+                (void)run_single_stream_request(s, single_req);
+                continue;
+            }
+            sched_admit_pixellm_locked(s);
+            pthread_mutex_unlock(&s->mu);
+            if (s->n_active > 0) {
+                sched_step_pixellm_batch(s);
+            }
+            continue;
+        }
+
         if (s->n_active == 0 && s->wait_head && req_wants_single_stream(s, s->wait_head, s->n_waiting - 1)) {
             single_req   = s->wait_head;
             s->wait_head = single_req->q_next;
@@ -2030,9 +2195,12 @@ TriPiScheduler *tripi_scheduler_create(TriPiEngine *eng, const TriPiSchedulerCon
     if (s->cfg.max_total_slots <= 0 || s->cfg.max_total_slots > TRIPI_SCHED_MAX_SLOTS) {
         s->cfg.max_total_slots = s->info.can_batch ? TRIPI_SCHED_MAX_SLOTS : 1;
     }
-    if (!s->info.can_batch) {
+    if (!s->info.can_batch && s->info.family != TRIPI_FAMILY_PIXELLM) {
         s->cfg.max_batch        = 1;
         s->cfg.max_total_slots  = 1;
+        s->cfg.max_prefix_slots = 0;
+    } else if (s->info.family == TRIPI_FAMILY_PIXELLM) {
+        if (s->cfg.max_batch <= 1) s->cfg.max_batch = TRIPI_SCHED_MAX_BATCH;
         s->cfg.max_prefix_slots = 0;
     }
     if (s->cfg.sse_high_water_bytes == 0) s->cfg.sse_high_water_bytes = 64u * 1024u;
@@ -2175,7 +2343,12 @@ int tripi_scheduler_run_exclusive(TriPiScheduler *s, int (*fn)(void *ctx), void 
 }
 
 TriPiSchedReq *tripi_scheduler_submit(TriPiScheduler *s, const TriPiSchedSubmit *sub) {
-    if (!s || !sub || !sub->prompt_ids || sub->n_prompt <= 0) return NULL;
+    if (!s || !sub) return NULL;
+    if (s->info.family == TRIPI_FAMILY_PIXELLM) {
+        if (sub->n_prompt < 0 || (sub->n_prompt > 0 && !sub->prompt_ids)) return NULL;
+    } else {
+        if (!sub->prompt_ids || sub->n_prompt <= 0) return NULL;
+    }
     TriPiSchedReq *r = (TriPiSchedReq *)calloc(1, sizeof(TriPiSchedReq));
     if (!r) return NULL;
 
@@ -2198,9 +2371,14 @@ TriPiSchedReq *tripi_scheduler_submit(TriPiScheduler *s, const TriPiSchedSubmit 
     pthread_cond_init(&r->drain_cv, NULL);
     tripi_sdec_init(&r->sdec, tripi_engine_tokenizer(s->eng), true);
 
-    r->prompt_ids = (int32_t *)malloc((size_t)sub->n_prompt * sizeof(int32_t));
+    size_t palloc = (sub->n_prompt > 0) ? (size_t)sub->n_prompt : 1u;
+    r->prompt_ids = (int32_t *)malloc(palloc * sizeof(int32_t));
     if (!r->prompt_ids) { req_destroy(r); return NULL; }
-    memcpy(r->prompt_ids, sub->prompt_ids, (size_t)sub->n_prompt * sizeof(int32_t));
+    if (sub->n_prompt > 0) {
+        memcpy(r->prompt_ids, sub->prompt_ids, (size_t)sub->n_prompt * sizeof(int32_t));
+    } else {
+        r->prompt_ids[0] = 0;
+    }
     r->n_prompt = sub->n_prompt;
 
     if (sub->prompt_embeds) {
