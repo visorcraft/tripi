@@ -4522,6 +4522,29 @@ static bool emit_token(EmitCtx *ec, const TriPiTokenizer *tok, int32_t tid) {
     return false;
 }
 
+static bool emit_spec_accepted(
+    EmitCtx *ec,
+    const TriPiTokenizer *tok,
+    const int32_t *tokens,
+    int count,
+    int32_t *out,
+    int *n_out,
+    int max_new
+) {
+    for (int j = 0; j < count && *n_out < max_new; j++) {
+        out[(*n_out)++] = tokens[j];
+        if (emit_token(ec, tok, tokens[j])) return true;
+    }
+    return false;
+}
+
+static void record_spec_accept(TriPiGenStats *st, int acc_now, int pld_src, bool fallback_mtp) {
+    st->accepted += acc_now;
+    if (pld_src == 1)      st->pld_l1_accepted += acc_now;
+    else if (pld_src == 2) st->pld_l2_accepted += acc_now;
+    else if (fallback_mtp) st->mtp_accepted    += acc_now;
+}
+
 static int32_t sample_from_h(TriPiEngine *eng, const float *h, int32_t greedy_tok, const TriPiGenParams *p,
                              uint64_t *rng, const int32_t *out, int n_out) {
     if (p->temperature <= 1e-6f && p->repeat_penalty <= 1.0001f && greedy_tok >= 0) {
@@ -5381,19 +5404,11 @@ int tripi_engine_generate_embeds_handoff(
             tripi_v2_q4_commit_spec_state(toks, pos, a_commit, m_ver);
             if (use_pld && eng->pld) tripi_pld_commit(eng->pld, toks, a_commit);
 
-            int acc_now = a_commit - 1;
-            st.accepted += acc_now;
-            if (pld_src == 1)      st.pld_l1_accepted += acc_now;
-            else if (pld_src == 2) st.pld_l2_accepted += acc_now;
-            else                   st.mtp_accepted    += acc_now;
+            record_spec_accept(&st, a_commit - 1, pld_src, true);
             st.passes++;
 
             int n_before = n_out;
-            bool term = false;
-            for (int j = 1; j < a_commit && n_out < gp.max_new; j++) {
-                out[n_out++] = toks[j];
-                if (emit_token(&ec, eng->tok, toks[j])) { term = true; break; }
-            }
+            bool term = emit_spec_accepted(&ec, eng->tok, toks + 1, a_commit - 1, out, &n_out, gp.max_new);
             if (!term && !hit_eos && !hit_max && n_out < gp.max_new) {
                 int32_t bonus = g_ids[a_commit - 1];
                 out[n_out++] = bonus;
@@ -5524,19 +5539,11 @@ int tripi_engine_generate_embeds_handoff(
             }
             if (use_pld && eng->pld) tripi_pld_commit(eng->pld, toks, a_commit);
 
-            int acc_now = a_commit - 1;
-            st.accepted += acc_now;
-            if (pld_src == 1)      st.pld_l1_accepted += acc_now;
-            else if (pld_src == 2) st.pld_l2_accepted += acc_now;
-            else                   st.mtp_accepted    += acc_now;
+            record_spec_accept(&st, a_commit - 1, pld_src, true);
             st.passes++;
 
             int n_before = n_out;
-            bool term = false;
-            for (int j = 1; j < a_commit && n_out < gp.max_new; j++) {
-                out[n_out++] = toks[j];
-                if (emit_token(&ec, eng->tok, toks[j])) { term = true; break; }
-            }
+            bool term = emit_spec_accepted(&ec, eng->tok, toks + 1, a_commit - 1, out, &n_out, gp.max_new);
             if (!term && !hit_eos && !hit_max && n_out < gp.max_new) {
                 int32_t bonus = g_ids[a_commit - 1];
                 out[n_out++] = bonus;
