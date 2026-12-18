@@ -107,6 +107,7 @@ typedef struct {
     int         max_pf_chunk;      /* 0 = backend physical chunk size, >0 = explicit chunk cap (e.g. 1 for seam tests) */
     const char *const *stop_strings;
     int         n_stop_strings;
+    int         stop_after_tool_calls; /* 0 = off; N = stop once N </tool_call> tags have been emitted */
 } TriPiGenParams;
 
 typedef struct {

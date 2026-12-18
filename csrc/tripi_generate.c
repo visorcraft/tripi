@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 #include "tripi_engine_priv.h"
 #include "tripi_stop_match.h"
+#include "tripi_tools.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +26,9 @@ typedef struct {
     bool                stopped_by_str;
     bool                stop_err;
     bool                cancelled;
+    int                 tool_closes;
+    char                tool_carry[16];
+    size_t              tool_carry_len;
     /* Per-token inter-token latency capture (ms) */
     double              last_tok_t;
     double             *itl_ms;
@@ -73,6 +77,12 @@ static bool emit_token(EmitCtx *ec, const TriPiTokenizer *tok, int32_t tid) {
         if (ec->cb && ec->cb(tid, piece, plen, ec->cb_user) != 0) {
             ec->cancelled = true;
             return true;
+        }
+        if (ec->params && ec->params->stop_after_tool_calls > 0) {
+            ec->tool_closes += tripi_tool_close_count(ec->tool_carry, &ec->tool_carry_len, piece, plen);
+            if (ec->tool_closes >= ec->params->stop_after_tool_calls) {
+                return true;
+            }
         }
     }
     return false;

@@ -103,6 +103,11 @@ static bool tool_choice_is_none(const TriPiJson *jtool_choice) {
            jtool_choice->v.str.s && strcmp(jtool_choice->v.str.s, "none") == 0;
 }
 
+static bool tool_choice_is_required(const TriPiJson *jtool_choice) {
+    return jtool_choice && jtool_choice->type == TRIPI_JSON_STRING &&
+           jtool_choice->v.str.s && strcmp(jtool_choice->v.str.s, "required") == 0;
+}
+
 static const char *tool_choice_forced_name(const TriPiJson *jtool_choice) {
     if (!jtool_choice || jtool_choice->type != TRIPI_JSON_OBJECT) return NULL;
     const TriPiJson *jfn = tripi_json_get(jtool_choice, "function");
@@ -112,6 +117,10 @@ static const char *tool_choice_forced_name(const TriPiJson *jtool_choice) {
     }
     const char *name = tripi_json_get_str(jtool_choice, "name", NULL);
     return (name && name[0]) ? name : NULL;
+}
+
+const char *tripi_tool_choice_forced_name(const TriPiJson *jtool_choice) {
+    return tool_choice_forced_name(jtool_choice);
 }
 
 static bool tool_matches_filter(const TriPiJson *tool, const char *forced_name) {
@@ -325,9 +334,14 @@ char *tripi_tools_render_qwen35(
             "Reminder:\n"
             "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
             "- Required parameters MUST be specified\n"
-            "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
-            "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
-            "</IMPORTANT>");
+            "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n");
+        if (tool_choice_is_required(jtool_choice)) {
+            tripi_jb_puts(&jb, "</IMPORTANT>\nYou MUST call a function.\n");
+        } else {
+            tripi_jb_puts(&jb,
+                "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
+                "</IMPORTANT>");
+        }
         if (is_system_role(m0_role)) {
             size_t slen = 0;
             char *sc = render_content_trimmed(tripi_json_get(m0, "content"), &slen);
@@ -530,7 +544,7 @@ static void append_tools_schema_list(TriPiJsonBuf *jb, const TriPiJson *jtools, 
     tripi_jb_puts(jb, "</tools>\n\n");
 }
 
-static void append_json_instructions(TriPiJsonBuf *jb, const TriPiJson *jtools, const char *forced_name) {
+static void append_json_instructions(TriPiJsonBuf *jb, const TriPiJson *jtools, const char *forced_name, bool require_call) {
     tripi_jb_puts(jb,
         "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
         "You are provided with function signatures within <tools></tools> XML tags:\n");
@@ -539,9 +553,10 @@ static void append_json_instructions(TriPiJsonBuf *jb, const TriPiJson *jtools, 
         "For each function call, return a json object with function name and arguments within "
         "<tool_call></tool_call> XML tags:\n<tool_call>\n"
         "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>");
+    if (require_call) tripi_jb_puts(jb, "\nYou MUST call a function.");
 }
 
-static void append_xml_instructions(TriPiJsonBuf *jb, const TriPiJson *jtools, const char *forced_name) {
+static void append_xml_instructions(TriPiJsonBuf *jb, const TriPiJson *jtools, const char *forced_name, bool require_call) {
     tripi_jb_puts(jb,
         "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
         "You are provided with function signatures within <tools></tools> XML tags:\n");
@@ -550,6 +565,7 @@ static void append_xml_instructions(TriPiJsonBuf *jb, const TriPiJson *jtools, c
         "If you choose to call a function, use exactly this format:\n"
         "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
         "{parameter-value}\n</parameter>\n</function>\n</tool_call>");
+    if (require_call) tripi_jb_puts(jb, "\nYou MUST call a function.");
 }
 
 static void append_json_arguments_value(const TriPiJson *jargs, TriPiJsonBuf *jb) {
@@ -642,8 +658,9 @@ char *tripi_tools_render_qwen4(
     tripi_jb_puts(&jb, eff);
     tripi_jb_putc(&jb, '.');
     if (include_tools) {
-        if (format == TRIPI_TOOL_FMT_XML) append_xml_instructions(&jb, jtools, forced);
-        else                               append_json_instructions(&jb, jtools, forced);
+        bool req = tool_choice_is_required(jtool_choice);
+        if (format == TRIPI_TOOL_FMT_XML) append_xml_instructions(&jb, jtools, forced, req);
+        else                               append_json_instructions(&jb, jtools, forced, req);
     }
     tripi_jb_puts(&jb, "<|im_end|>\n");
 
@@ -751,7 +768,7 @@ char *tripi_tools_render_json_chatml(
         tripi_jb_puts(&jb, "<|im_start|>system\n");
         tripi_jb_raw(&jb, sc, slen);
         free(sc);
-        append_json_instructions(&jb, jtools, forced);
+        append_json_instructions(&jb, jtools, forced, tool_choice_is_required(jtool_choice));
         tripi_jb_puts(&jb, "<|im_end|>\n");
     } else if (include_tools) {
         tripi_jb_puts(&jb, "<|im_start|>system\n");
@@ -761,7 +778,9 @@ char *tripi_tools_render_json_chatml(
         tripi_jb_puts(&jb,
             "For each function call, return a json object with function name and arguments within "
             "<tool_call></tool_call> XML tags:\n<tool_call>\n"
-            "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n");
+            "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>");
+        if (tool_choice_is_required(jtool_choice)) tripi_jb_puts(&jb, "\nYou MUST call a function.");
+        tripi_jb_puts(&jb, "<|im_end|>\n");
     } else if (!m0_system) {
         tripi_jb_puts(&jb, "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n");
     }
@@ -1285,6 +1304,56 @@ int tripi_tools_parse_output(
     }
     tripi_jb_free(&cbuf);
     return 0;
+}
+
+void tripi_tools_keep_named_calls(TriPiToolParseResult *res, const char *forced_name) {
+    if (!res || !forced_name || !forced_name[0]) return;
+    int w = 0;
+    for (int i = 0; i < res->n_calls; i++) {
+        if (res->calls[i].name && strcmp(res->calls[i].name, forced_name) == 0) {
+            if (w != i) res->calls[w] = res->calls[i];
+            w++;
+        } else {
+            free(res->calls[i].id);
+            free(res->calls[i].name);
+            free(res->calls[i].arguments);
+        }
+    }
+    res->n_calls = w;
+}
+
+int tripi_tool_close_count(char carry[16], size_t *carry_len, const char *piece, size_t n) {
+    static const char tag[] = "</tool_call>";
+    const size_t tlen = 12;
+    int found = 0;
+    size_t cl = (carry_len && *carry_len < 16u) ? *carry_len : 0;
+    /* Matches that start inside carry and finish in this piece. */
+    if (cl > 0 && piece && n > 0) {
+        char edge[16 + 12];
+        size_t take = n < (tlen - 1u) ? n : (tlen - 1u);
+        memcpy(edge, carry, cl);
+        memcpy(edge + cl, piece, take);
+        size_t elen = cl + take;
+        for (size_t i = 0; i < cl && i + tlen <= elen; i++) {
+            if (memcmp(edge + i, tag, tlen) == 0) found++;
+        }
+    }
+    /* Matches that lie entirely inside piece. */
+    if (piece && n >= tlen) {
+        for (size_t i = 0; i + tlen <= n; i++) {
+            if (memcmp(piece + i, tag, tlen) == 0) found++;
+        }
+    }
+    size_t keep = 0;
+    if (piece && n > 0) {
+        size_t maxk = n < (tlen - 1u) ? n : (tlen - 1u);
+        for (size_t k = maxk; k > 0; k--) {
+            if (memcmp(piece + n - k, tag, k) == 0) { keep = k; break; }
+        }
+    }
+    if (keep > 0 && piece) memcpy(carry, piece + n - keep, keep);
+    if (carry_len) *carry_len = keep;
+    return found;
 }
 
 /* ============================================================================

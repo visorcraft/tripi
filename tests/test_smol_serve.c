@@ -920,3 +920,40 @@ int test_tool_call_id_order(void) {
     tripi_json_free(jm);
     return 0;
 }
+
+int test_tool_choice_required(void) {
+    char carry[16];
+    size_t cl = 0;
+    memset(carry, 0, sizeof(carry));
+    EXPECT(tripi_tool_close_count(carry, &cl, "</tool_ca", 9) == 0, "split open");
+    EXPECT(tripi_tool_close_count(carry, &cl, "ll>NEXT", 7) == 1, "split close counts once");
+    EXPECT(cl == 0, "carry consumed");
+
+    const char *text =
+        "<tool_call>\n<function=read>\n<parameter=path>\na.c\n</parameter>\n</function>\n</tool_call>\n"
+        "<tool_call>\n<function=bash>\n<parameter=cmd>\nls\n</parameter>\n</function>\n</tool_call>";
+    TriPiToolParseResult res;
+    EXPECT(tripi_tools_parse_output(text, strlen(text), NULL, 3, 0, &res) == 0, "parse");
+    EXPECT(res.n_calls == 2, "two calls before filter");
+    tripi_tools_keep_named_calls(&res, "bash");
+    EXPECT(res.n_calls == 1 && strcmp(res.calls[0].name, "bash") == 0, "named choice keeps bash");
+    tripi_tool_parse_result_free(&res);
+
+    const char *hi = "[{\"role\":\"user\",\"content\":\"Hi\"}]";
+    const char *tools =
+        "[{\"type\":\"function\",\"function\":{\"name\":\"read\",\"parameters\":{\"type\":\"object\"}}}]";
+    const char *choice = "\"required\"";
+    TriPiJson *jm = tripi_json_parse(hi, strlen(hi));
+    TriPiJson *jt = tripi_json_parse(tools, strlen(tools));
+    TriPiJson *jc = tripi_json_parse(choice, strlen(choice));
+    size_t rlen = 0;
+    char *got = tripi_tools_render_qwen35(jm, jt, jc, false, true, 0, &rlen);
+    EXPECT(got && strstr(got, "You MUST call a function.") != NULL, "required sentence");
+    EXPECT(strstr(got, "If there is no function call available") == NULL,
+           "required prompt drops the optional-call reminder");
+    free(got);
+    tripi_json_free(jc);
+    tripi_json_free(jt);
+    tripi_json_free(jm);
+    return 0;
+}

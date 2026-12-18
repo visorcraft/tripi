@@ -23,6 +23,7 @@
 #include "tripi_pld.h"
 #include "tripi_stop_match.h"
 #include "tripi_tokenizer.h"
+#include "tripi_tools.h"
 #include "tripi_v2.h"
 
 static double sched_mono_sec(void) {
@@ -102,6 +103,9 @@ struct TriPiSchedReq {
     uint64_t           rng_state;
     TriPiStreamDecoder sdec;
     TriPiStopMatcher   stop_matcher;
+    int                tool_closes;
+    char               tool_carry[16];
+    size_t             tool_carry_len;
     TriPiPixelState   *pixel_state;
     int32_t           *gen_ids;
     int                n_gen;
@@ -1100,6 +1104,14 @@ static bool req_record_token(TriPiScheduler *s, TriPiSchedReq *r, int32_t tok_id
         if (!req_push_piece(r, tok_id, piece, plen)) {
             *out_stop = true;
             return false;
+        }
+        if (r->gp.stop_after_tool_calls > 0) {
+            r->tool_closes += tripi_tool_close_count(r->tool_carry, &r->tool_carry_len, piece, plen);
+            if (r->tool_closes >= r->gp.stop_after_tool_calls) {
+                snprintf(r->stats.finish_reason, sizeof(r->stats.finish_reason), "stop");
+                *out_stop = true;
+                return true;
+            }
         }
     }
     if (r->n_gen >= r->gp.max_new || r->pos + 1 >= s->info.tmax) {

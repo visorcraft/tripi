@@ -121,6 +121,10 @@ int tripi_tools_parse_output(
     TriPiToolParseResult *out
 );
 
+const char *tripi_tool_choice_forced_name(const TriPiJson *jtool_choice);
+void tripi_tools_keep_named_calls(TriPiToolParseResult *res, const char *forced_name);
+int tripi_tool_close_count(char carry[16], size_t *carry_len, const char *piece, size_t n);
+
 typedef enum {
     TRIPI_SSE_DELTA_CONTENT   = 0,
     TRIPI_SSE_DELTA_REASONING = 1,

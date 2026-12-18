@@ -1333,6 +1333,7 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
         gp.stop_strings   = custom_stops;
         gp.n_stop_strings = n_custom_stops;
     }
+    gp.stop_after_tool_calls = (parse_tools && max_tool_calls > 0) ? max_tool_calls : 0;
 
     const TriPiTokenizer *tok = tripi_engine_tokenizer(srv->eng);
     int32_t *prompt_ids = NULL;
@@ -1513,6 +1514,7 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
             TriPiToolParseResult tpres;
             memset(&tpres, 0, sizeof(tpres));
             (void)tripi_tools_parse_output(text, text_len, jtools, seq, max_tool_calls, &tpres);
+            tripi_tools_keep_named_calls(&tpres, tripi_tool_choice_forced_name(jtool_choice));
             tripi_jb_puts(&jb, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
             if (tpres.content && tpres.content[0]) {
                 tripi_jb_cstr(&jb, tpres.content);
