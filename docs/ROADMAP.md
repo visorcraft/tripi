@@ -1,6 +1,6 @@
 # TriPi Release History & Engineering Record (`v1.0.0` - `v1.7.0`)
 
-TriPi `v1.7.0` is the current minor release of the C11 and Vulkan SPIR-V 5-complex inference engine for CIX P1 (CD8180 Sky1) systems, covering 26 models / 78 verified benchmark targets (`bench/scoreboard.json`) with full `zamay/Anima-Gem-2.9B` Text-to-Image generation (40-layer Cosmos DiT + Zhouyi V3 `TNPU0005` + `USMMLA Q4_t` + Mali-G720 GPU Flash-Attention + `BFMMLA` Wan 2.1 VAE + OpenAI `POST /v1/images/generations`), `MongrelDB v0.70.2`, and a 26-model CIX P1 board-agnostic `docs/models/` catalog. All core subsystems, hardware packers, upstream ecosystem integrations (`MongrelDB v0.70.2`, `sky1-zhouyi-v3-driver`), multimodal vision/video pipelines, and out-of-core NVMe MoE streaming are unit-tested and hardware-verified.
+TriPi `v1.7.0` is the current minor release of the C11 and Vulkan SPIR-V 5-complex inference engine for CIX P1 (CD8180 Sky1) systems, covering 26 models / 78 verified benchmark targets (`bench/scoreboard.json`) with full `zamay/Anima-Gem-2.9B` Text-to-Image generation (40-layer Cosmos DiT + Zhouyi V3 `TNPU0005` + `USMMLA Q4_t` + Mali-G720 GPU Flash-Attention + `BFMMLA` Wan 2.1 VAE + OpenAI `POST /v1/images/generations`), `MongrelDB v0.70.3`, and a 26-model CIX P1 board-agnostic `docs/models/` catalog. All core subsystems, hardware packers, upstream ecosystem integrations (`MongrelDB v0.70.3`, `sky1-zhouyi-v3-driver`), multimodal vision/video pipelines, and out-of-core NVMe MoE streaming are unit-tested and hardware-verified.
 
 ---
 
@@ -24,7 +24,7 @@ TriPi `v1.7.0` is the current minor release of the C11 and Vulkan SPIR-V 5-compl
 - **Continuous Batching & OpenAI HTTP/1.1 + SSE Server (`tripi_scheduler.c`, `tripi_server.c`):** Multi-slot `B=1..8` batching with split-prefix caching, SSE backpressure control, Bearer auth, `<think>` splitting, and `/metrics`.
 - **Tiered NVMe MoE Streaming (`build/tripi-pack-stream`, `tripi_stream.c`):** Expert-major `.tstream` packer + `io_uring` `O_DIRECT` A520 prefetch engine running `gpt-oss-120b` (`4.25 tg64`), `Qwen3.8-Flash-Next` (`7.45 tg64`), and `Qwen3-235B-A22B` inside 32 GB RAM.
 
-### 5. Bounded-KV (`19.12 MiB` @ 1M+) & Cortex-A520 `MongrelDB v0.70.2` Recall
+### 5. Bounded-KV (`19.12 MiB` @ 1M+) & Cortex-A520 `MongrelDB v0.70.3` Recall
 - **Zero-SQLite Persistent Recall (`tripi_recall.c`, `tripi_recall_plan.c`, `build/tripi-index`):** Sparse BM25, FM-Index exact substring, and HNSW semantic recall running on idle Cortex-A520 cores (`0.068 ms` FM-Index, `0.111 ms` Sparse BM25, `20/20` exact hits) plus `/v1/recall/{ingest,query,compress,range}` HTTP endpoints and recall-aware split prefix caching (`-39.84%` Turn-2 TTFT).
 - **RULER 128K Verified:** At constant `19.12 MiB` resident FP16 KV on Gemma 4 E2B, lifts 10-task live RULER 128K from `0.0%` KV-only to **`90.0%` strict** retrieval-only (`100.0%` with opt-in stats) and achieves **`84.64%` Track B** (`97.27%` non-aggregation) / **`97.69%` Track C** across `1,300` fresh unseen samples on all 13 official NVIDIA/RULER tasks.
 

@@ -1,5 +1,5 @@
 /*
- * tripi_recall_plan.h - Pure-C Cortex-A520 MongrelDB v0.70.2 Recall, Coordinate Stitcher,
+ * tripi_recall_plan.h - Pure-C Cortex-A520 MongrelDB v0.70.3 Recall, Coordinate Stitcher,
  *                       Corpus-IDF Distillation, ToolOutputArchive & HNSW Embedder.
  */
 #ifndef TRIPI_RECALL_PLAN_H
@@ -59,7 +59,7 @@ size_t tripi_utf8_snap_boundary(const char *s, size_t byte_len, size_t byte_off)
 /* Deterministic 128-dim L2-normalized dense embedding (char-trigram + word-hash, or GGUF embd) */
 void   tripi_recall_embed_hash(const char *text, size_t len, float *out_vec, int dim);
 
-/* Open or create a MongrelDB v0.70.2 recall store at db_dir.
+/* Open or create a MongrelDB v0.70.3 recall store at db_dir.
  * embed_dim: 0 = sparse+FM only, >0 (e.g. 128) = enable HNSW vector column + hybrid RRF.
  */
 TriPiRecallStore *tripi_recall_store_open_ex(

@@ -29,7 +29,7 @@
 #include "test_harness.h"
 
 /* ============================================================================
- * 6. Cortex-A520 MongrelDB v0.70.2 Recall Store Test
+ * 6. Cortex-A520 MongrelDB v0.70.3 Recall Store Test
  * ============================================================================ */
 int test_recall_mongreldb(void) {
     char db_dir[] = "/tmp/tripi_ctest_recall_XXXXXX";

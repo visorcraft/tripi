@@ -1,7 +1,7 @@
 /*
  * tripi_index.c - Pure-C Repository & Document Indexer for Cortex-A520 MongrelDB Recall.
  *
- * Recursively indexes text/code files into a MongrelDB v0.70.2 recall store with
+ * Recursively indexes text/code files into a MongrelDB v0.70.3 recall store with
  * exact [relpath:Lstart-Lend] provenance headers, UTF-8 byte/char/line coordinates,
  * optional tokenizer token_ids (for exact L2 Repo-PLD), and optional HNSW embeddings.
  */
@@ -158,7 +158,7 @@ static void walk_dir(IndexCtx *ctx, const char *root, const char *sub) {
 static void print_usage(const char *prog) {
     fprintf(stderr,
         "Usage: %s --out <db_dir> [options] <path> [<path2> ...]\n"
-        "  --out <db_dir>            Output MongrelDB v0.70.2 recall store directory (required)\n"
+        "  --out <db_dir>            Output MongrelDB v0.70.3 recall store directory (required)\n"
         "  --dir <path>              Directory or file to index (repeatable or positional)\n"
         "  --overwrite               Clear output directory before indexing\n"
         "  --chunk-chars <n>         Chunk size in bytes/chars (default: 1200)\n"

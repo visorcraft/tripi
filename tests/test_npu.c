@@ -1372,11 +1372,11 @@ int test_gemma4_hetero_4(void) {
             free(long_ids);
             tripi_gemma4_set_rebase_limit(g4, 36864);
 
-            /* 5b. 128K MongrelDB v0.70.2 needle rescue paired with Gemma-4 generation */
+            /* 5b. 128K MongrelDB v0.70.3 needle rescue paired with Gemma-4 generation */
             char db_dir[128];
             snprintf(db_dir, sizeof(db_dir), "/tmp/tripi_g4_128k_%d", (int)getpid());
             TriPiRecallStore *rs = tripi_recall_store_open(db_dir, NULL, NULL, true);
-            EXPECT(rs != NULL, "open MongrelDB v0.70.2 recall store for 128K Gemma-4 needle rescue");
+            EXPECT(rs != NULL, "open MongrelDB v0.70.3 recall store for 128K Gemma-4 needle rescue");
             {
                 /* Build ~128K-token (~530 KB) haystack with needle buried at 55% depth */
                 const char *filler = "Operational telemetry log entry confirming nominal LPDDR5 bus latency, "

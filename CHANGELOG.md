@@ -2,6 +2,13 @@
 
 All notable changes to TriPi are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- **MongrelDB `v0.70.3` Upgrade (`csrc/tripi_version.h`, recall sources, tests, docs):** Updated `TRIPI_MONGRELDB_VERSION` and runtime/documentation references from `0.70.2` to official `visorcraft/MongrelDB v0.70.3` (selective filtered ANN exact-scoring and columnar range visibility).
+
+---
+
 ## v1.7.0
 
 ### Added
