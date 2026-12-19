@@ -27,6 +27,7 @@
 #include <unistd.h>
 
 #include "tripi_gguf.h"
+#include "tripi_safetensors.h"
 #include "tripi_cpu_topo.h"
 #include "tripi_hash.h"
 #include "tripi_io.h"
@@ -2201,6 +2202,315 @@ static int run_gemma4(TriPiGguf *g, const char *gguf_path, const char *out_dir,
     return 0;
 }
 
+/* ============================================================================
+ * 5. Modes: anima-q8 & anima-q4t (Anima-Gem-2.9B 40L Cosmos DiT 3-Way N-Split)
+ * ============================================================================ */
+static const TriPiStTensor *anima_st_find_blk(const TriPiSafetensors *st, int l,
+                                              const char *net_suf, const char *diff_suf) {
+    char b1[256], b2[256], b3[256];
+    snprintf(b1, sizeof(b1), "net.blocks.%d.%s", l, net_suf);
+    snprintf(b2, sizeof(b2), "blocks.%d.%s", l, net_suf);
+    snprintf(b3, sizeof(b3), "transformer_blocks.%d.%s", l, diff_suf);
+    const TriPiStTensor *t = tripi_st_find(st, b1);
+    if (!t) t = tripi_st_find(st, b2);
+    if (!t) t = tripi_st_find(st, b3);
+    return t;
+}
+
+static size_t anima_cpu_pack_q8(const float *w, int N, int K, uint8_t *dst) {
+    if (N <= 0) return 0;
+    const int nb32 = K / 32;
+    const size_t q8_row = (size_t)nb32 * 34u;
+    uint8_t *q8_raw = (uint8_t *)malloc((size_t)N * q8_row);
+    if (!q8_raw) return 0;
+    for (int r = 0; r < N; r++) {
+        const float *wr = w + (size_t)r * (size_t)K;
+        uint8_t *dr = q8_raw + (size_t)r * q8_row;
+        for (int b = 0; b < nb32; b++) {
+            const float *src = wr + (size_t)b * 32u;
+            float amax = 0.0f;
+            for (int i = 0; i < 32; i++) { float a = fabsf(src[i]); if (a > amax) amax = a; }
+            uint16_t d16 = f32_to_f16_rne(amax / 127.0f);
+            float d = f16_to_f32_val(d16);
+            float inv_d = (d > 1e-12f) ? (1.0f / d) : 0.0f;
+            uint8_t *blk = dr + (size_t)b * 34u;
+            memcpy(blk, &d16, 2);
+            int8_t *qs = (int8_t *)(blk + 2);
+            for (int i = 0; i < 32; i++) {
+                int q = (int)lrintf(src[i] * inv_d);
+                if (q < -127) q = -127; else if (q > 127) q = 127;
+                qs[i] = (int8_t)q;
+            }
+        }
+    }
+    tripi_v2_pack_q8_0_to_q8i8mm4(q8_raw, N, K, dst);
+    free(q8_raw);
+    return (size_t)(N / 4) * (size_t)(K / 64) * 272u;
+}
+
+static size_t anima_cpu_pack_q4t(const float *w, int N, int K, uint8_t *dst) {
+    if (N <= 0) return 0;
+    static const float ALPHAS[4] = { 1.00f, 0.92f, 0.84f, 0.76f };
+    const int nb_k = K / 128;
+    for (int n0 = 0; n0 < N; n0 += 4) {
+        for (int bk = 0; bk < nb_k; bk++) {
+            uint8_t *blk = dst + ((size_t)(n0 / 4) * (size_t)nb_k + (size_t)bk) * 264u;
+            uint16_t *sc = (uint16_t *)blk;
+            uint8_t  *qs = blk + 8;
+            for (int r = 0; r < 4; r++) {
+                const float *row = w + (size_t)(n0 + r) * (size_t)K + (size_t)bk * 128u;
+                float amax = 0.0f;
+                for (int i = 0; i < 128; i++) { float a = fabsf(row[i]); if (a > amax) amax = a; }
+                float best_s = amax / 7.0f;
+                if (amax > 1e-12f) {
+                    float best_err = 1e30f;
+                    for (int ai = 0; ai < 4; ai++) {
+                        float st = (amax * ALPHAS[ai]) / 7.0f;
+                        float inv = 1.0f / st, err = 0.0f;
+                        for (int i = 0; i < 128; i++) {
+                            int q = (int)lrintf(row[i] * inv);
+                            if (q < -7) q = -7; else if (q > 7) q = 7;
+                            float d = row[i] - (float)q * st;
+                            err += d * d;
+                        }
+                        if (err < best_err) { best_err = err; best_s = st; }
+                    }
+                }
+                uint16_t s16 = f32_to_f16_rne(best_s);
+                sc[r] = s16;
+                float se = f16_to_f32_val(s16);
+                float inv = (se > 1e-12f) ? (1.0f / se) : 0.0f;
+                uint8_t *qrow = qs + (size_t)r * 64u;
+                for (int j = 0; j < 64; j++) {
+                    int q0 = (int)lrintf(row[2 * j] * inv);
+                    int q1 = (int)lrintf(row[2 * j + 1] * inv);
+                    if (q0 < -7) q0 = -7; else if (q0 > 7) q0 = 7;
+                    if (q1 < -7) q1 = -7; else if (q1 > 7) q1 = 7;
+                    qrow[j] = (uint8_t)((q0 + 8) | ((q1 + 8) << 4));
+                }
+            }
+        }
+    }
+    return (size_t)(N / 4) * (size_t)nb_k * 264u;
+}
+
+static size_t anima_npu_mat_bytes(int N_npu, int K, bool is_q4t) {
+    if (N_npu <= 0) return 0;
+    int ng = (N_npu + 47) / 48;
+    if (is_q4t) {
+        /* NS=3, KS=32: 3*32*32 + 3*32 = 3168 bytes/slice, K/128 slices */
+        return (size_t)ng * (size_t)(K / 128) * 3168u;
+    } else {
+        /* NS=3, KS=8: 3*8*64 + 3*32 = 1632 bytes/slice, K/32 slices */
+        return (size_t)ng * (size_t)(K / 32) * 1632u;
+    }
+}
+
+static size_t anima_cpu_mat_bytes(int N_cpu, int K, bool is_q4t) {
+    if (N_cpu <= 0) return 0;
+    return is_q4t ? ((size_t)(N_cpu / 4) * (size_t)(K / 128) * 264u)
+                  : ((size_t)(N_cpu / 4) * (size_t)(K / 64) * 272u);
+}
+
+static int run_anima_pack(const char *st_path, const char *out_dir, bool is_q4t,
+                          double npu_ratio, int l_start, int l_end) {
+    double t0 = tripi_mono_sec();
+    char err[256] = {0};
+    TriPiSafetensors *st = tripi_st_open(st_path, err, sizeof(err));
+    if (!st) {
+        fprintf(stderr, "error: failed to open safetensors '%s': %s\n", st_path, err);
+        return 1;
+    }
+    const int nl = 40;
+    if (l_end < 0 || l_end >= nl) l_end = nl - 1;
+    if (l_start < 0) l_start = 0;
+
+    static const int FULL_N[4] = { 6144, 2048, 8192, 2048 };
+    static const int K_DIM[4]  = { 2048, 2048, 2048, 8192 };
+    static const int MAT_SH[6] = { 0, 1, 1, 1, 2, 3 };
+
+    int n_npu[4], n_cpu[4];
+    for (int s = 0; s < 4; s++) {
+        int want = (int)llround((double)FULL_N[s] * npu_ratio);
+        /* Round down to multiple of 48 so N_cpu is a clean multiple of 4 */
+        want = (want / 48) * 48;
+        if (want > FULL_N[s]) want = (FULL_N[s] / 48) * 48;
+        if (want < 48) want = 48;
+        n_npu[s] = want;
+        n_cpu[s] = FULL_N[s] - want;
+    }
+
+    uint64_t mat_off[6], mat_sz[6], cpu_off[6], cpu_sz[6];
+    uint64_t cur_npu = 0, cur_cpu = 0;
+    for (int m = 0; m < 6; m++) {
+        int s = MAT_SH[m];
+        mat_off[m] = cur_npu;
+        mat_sz[m]  = (uint64_t)anima_npu_mat_bytes(n_npu[s], K_DIM[s], is_q4t);
+        cur_npu = (cur_npu + mat_sz[m] + 4095ULL) & ~4095ULL;
+
+        cpu_off[m] = cur_cpu;
+        cpu_sz[m]  = (uint64_t)anima_cpu_mat_bytes(n_cpu[s], K_DIM[s], is_q4t);
+        cur_cpu = (cur_cpu + cpu_sz[m] + 63ULL) & ~63ULL;
+    }
+    uint64_t pack_bytes = cur_npu;
+    uint64_t cpu_bytes  = cur_cpu;
+
+    fprintf(stderr, "[tripi-pack-npu:%s] Packing Anima-Gem-2.9B %dL (L%d..L%d, ratio=%.2f): "
+                    "N_npu=[%d,%d,%d,%d] N_cpu=[%d,%d,%d,%d] | NPU=%.2f MB/L CPU=%.2f MB/L\n",
+            is_q4t ? "anima-q4t" : "anima-q8", nl, l_start, l_end, npu_ratio,
+            n_npu[0], n_npu[1], n_npu[2], n_npu[3],
+            n_cpu[0], n_cpu[1], n_cpu[2], n_cpu[3],
+            (double)pack_bytes / (1024.0 * 1024.0), (double)cpu_bytes / (1024.0 * 1024.0));
+
+    uint8_t *npu_buf = (uint8_t *)calloc(1, (size_t)pack_bytes);
+    uint8_t *cpu_buf = cpu_bytes ? (uint8_t *)calloc(1, (size_t)cpu_bytes) : NULL;
+    if (!npu_buf || (cpu_bytes && !cpu_buf)) {
+        fprintf(stderr, "error: OOM allocating pack buffers\n");
+        free(npu_buf); free(cpu_buf); tripi_st_close(st);
+        return 1;
+    }
+
+    TriPiSha256 psha;
+    tripi_sha256_init(&psha);
+    char path[1024];
+
+    for (int l = l_start; l <= l_end; l++) {
+        double tl0 = tripi_mono_sec();
+        memset(npu_buf, 0, (size_t)pack_bytes);
+        if (cpu_buf) memset(cpu_buf, 0, (size_t)cpu_bytes);
+
+        const TriPiStTensor *tsq  = anima_st_find_blk(st, l, "self_attn.q_proj.weight",      "attn1.to_q.weight");
+        const TriPiStTensor *tsk  = anima_st_find_blk(st, l, "self_attn.k_proj.weight",      "attn1.to_k.weight");
+        const TriPiStTensor *tsv  = anima_st_find_blk(st, l, "self_attn.v_proj.weight",      "attn1.to_v.weight");
+        const TriPiStTensor *tso  = anima_st_find_blk(st, l, "self_attn.output_proj.weight", "attn1.to_out.0.weight");
+        const TriPiStTensor *tcq  = anima_st_find_blk(st, l, "cross_attn.q_proj.weight",     "attn2.to_q.weight");
+        const TriPiStTensor *tco  = anima_st_find_blk(st, l, "cross_attn.output_proj.weight","attn2.to_out.0.weight");
+        const TriPiStTensor *tm1  = anima_st_find_blk(st, l, "mlp.layer1.weight",            "ff.net.0.proj.weight");
+        const TriPiStTensor *tm2  = anima_st_find_blk(st, l, "mlp.layer2.weight",            "ff.net.2.weight");
+        if (!tsq || !tsk || !tsv || !tso || !tcq || !tco || !tm1 || !tm2) {
+            fprintf(stderr, "error: missing tensors in block %d\n", l);
+            free(npu_buf); free(cpu_buf); tripi_st_close(st);
+            return 1;
+        }
+
+        const TriPiStTensor *single_t[6] = { NULL, tso, tcq, tco, tm1, tm2 };
+        for (int m = 0; m < 6; m++) {
+            int s = MAT_SH[m];
+            int N = FULL_N[s], K = K_DIM[s];
+            float *wf = NULL;
+            if (m == 0) {
+                float *wq = tripi_st_alloc_f32(tsq);
+                float *wk = tripi_st_alloc_f32(tsk);
+                float *wv = tripi_st_alloc_f32(tsv);
+                wf = (float *)malloc((size_t)N * (size_t)K * sizeof(float));
+                if (!wq || !wk || !wv || !wf) {
+                    free(wq); free(wk); free(wv); free(wf);
+                    free(npu_buf); free(cpu_buf); tripi_st_close(st);
+                    return 1;
+                }
+                size_t blk_e = (size_t)2048 * 2048;
+                memcpy(wf,               wq, blk_e * sizeof(float));
+                memcpy(wf + blk_e,       wk, blk_e * sizeof(float));
+                memcpy(wf + 2u * blk_e,  wv, blk_e * sizeof(float));
+                free(wq); free(wk); free(wv);
+            } else {
+                wf = tripi_st_alloc_f32(single_t[m]);
+                if (!wf) { free(npu_buf); free(cpu_buf); tripi_st_close(st); return 1; }
+            }
+
+            /* Pack NPU rows [0 .. n_npu[s]) */
+            if (is_q4t) {
+                uint8_t  *u  = (uint8_t *)malloc((size_t)n_npu[s] * (size_t)K);
+                uint16_t *sc = (uint16_t *)malloc((size_t)n_npu[s] * (size_t)(K / 128) * sizeof(uint16_t));
+                float max_sc = 0.0f;
+                quant_f32_to_q4t(wf, n_npu[s], K, true, 0.495f, u, sc, &max_sc);
+                pack_q4t_from_arrays(u, sc, n_npu[s], K, true, npu_buf + mat_off[m]);
+                free(u); free(sc);
+            } else {
+                int8_t *qi = (int8_t *)malloc((size_t)n_npu[s] * (size_t)K);
+                float  *df = (float *)malloc((size_t)n_npu[s] * (size_t)(K / 32) * sizeof(float));
+                quant_f32_to_q8_0(wf, n_npu[s], K, qi, df);
+                pack_q8_from_arrays(qi, df, n_npu[s], K, npu_buf + mat_off[m]);
+                free(qi); free(df);
+            }
+
+            /* Pack CPU rows [n_npu[s] .. N) (zero weight duplication!) */
+            if (n_cpu[s] > 0) {
+                const float *wcpu = wf + (size_t)n_npu[s] * (size_t)K;
+                if (is_q4t) anima_cpu_pack_q4t(wcpu, n_cpu[s], K, cpu_buf + cpu_off[m]);
+                else        anima_cpu_pack_q8 (wcpu, n_cpu[s], K, cpu_buf + cpu_off[m]);
+            }
+            free(wf);
+        }
+
+        snprintf(path, sizeof(path), "%s/L%d_npu.bin", out_dir, l);
+        if (tripi_io_write_file_atomic(path, npu_buf, (size_t)pack_bytes) != 0) {
+            fprintf(stderr, "error: failed writing %s\n", path);
+            free(npu_buf); free(cpu_buf); tripi_st_close(st);
+            return 1;
+        }
+        if (cpu_bytes > 0) {
+            snprintf(path, sizeof(path), "%s/L%d_cpu.bin", out_dir, l);
+            if (tripi_io_write_file_atomic(path, cpu_buf, (size_t)cpu_bytes) != 0) {
+                fprintf(stderr, "error: failed writing %s\n", path);
+                free(npu_buf); free(cpu_buf); tripi_st_close(st);
+                return 1;
+            }
+        }
+        tripi_sha256_update(&psha, npu_buf, (size_t)pack_bytes);
+        if ((l % 10) == 0 || l == l_end) {
+            fprintf(stderr, "  [L%02d/%02d] packed in %.2fs\n", l, l_end, tripi_mono_sec() - tl0);
+        }
+    }
+
+    uint8_t digest[32];
+    char hex[65];
+    tripi_sha256_final(&psha, digest);
+    tripi_sha256_hex(digest, hex);
+
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, 1024);
+    tripi_jb_printf(&jb,
+        "{\n"
+        "  \"mode\": \"%s\",\n"
+        "  \"nl\": %d,\n"
+        "  \"fmt\": \"%s\",\n"
+        "  \"n_npu\": [%d,%d,%d,%d],\n"
+        "  \"n_cpu\": [%d,%d,%d,%d],\n"
+        "  \"k_dim\": [%d,%d,%d,%d],\n"
+        "  \"pack_bytes\": %llu,\n"
+        "  \"cpu_bytes\": %llu,\n"
+        "  \"mat_off\": [%llu,%llu,%llu,%llu,%llu,%llu],\n"
+        "  \"mat_sz\": [%llu,%llu,%llu,%llu,%llu,%llu],\n"
+        "  \"cpu_off\": [%llu,%llu,%llu,%llu,%llu,%llu],\n"
+        "  \"cpu_sz\": [%llu,%llu,%llu,%llu,%llu,%llu],\n"
+        "  \"pack_sha256\": \"%s\"\n"
+        "}\n",
+        is_q4t ? "anima-q4t" : "anima-q8", nl, is_q4t ? "q4t" : "q8",
+        n_npu[0], n_npu[1], n_npu[2], n_npu[3],
+        n_cpu[0], n_cpu[1], n_cpu[2], n_cpu[3],
+        K_DIM[0], K_DIM[1], K_DIM[2], K_DIM[3],
+        (unsigned long long)pack_bytes, (unsigned long long)cpu_bytes,
+        (unsigned long long)mat_off[0], (unsigned long long)mat_off[1], (unsigned long long)mat_off[2],
+        (unsigned long long)mat_off[3], (unsigned long long)mat_off[4], (unsigned long long)mat_off[5],
+        (unsigned long long)mat_sz[0],  (unsigned long long)mat_sz[1],  (unsigned long long)mat_sz[2],
+        (unsigned long long)mat_sz[3],  (unsigned long long)mat_sz[4],  (unsigned long long)mat_sz[5],
+        (unsigned long long)cpu_off[0], (unsigned long long)cpu_off[1], (unsigned long long)cpu_off[2],
+        (unsigned long long)cpu_off[3], (unsigned long long)cpu_off[4], (unsigned long long)cpu_off[5],
+        (unsigned long long)cpu_sz[0],  (unsigned long long)cpu_sz[1],  (unsigned long long)cpu_sz[2],
+        (unsigned long long)cpu_sz[3],  (unsigned long long)cpu_sz[4],  (unsigned long long)cpu_sz[5],
+        hex);
+    snprintf(path, sizeof(path), "%s/meta.json", out_dir);
+    int wrc = tripi_io_write_file_atomic(path, jb.buf, jb.len);
+    tripi_jb_free(&jb);
+    free(npu_buf);
+    free(cpu_buf);
+    tripi_st_close(st);
+    fprintf(stderr, "[tripi-pack-npu:%s] DONE in %.2fs (sha256=%.16s...)\n",
+            is_q4t ? "anima-q4t" : "anima-q8", tripi_mono_sec() - t0, hex);
+    return wrc == 0 ? 0 : 1;
+}
+
 static void print_usage(const char *prog) {
     fprintf(stderr,
         "Usage: %s -m <model.gguf> -o <npu_out_dir> [options]\n"
@@ -2241,11 +2551,13 @@ int main(int argc, char **argv) {
     int max_layers          = 0;
     int l_start = 0, l_end  = -1;
     int n_threads           = 8;
+    double npu_ratio        = 0.75;
 
     for (int i = 1; i < argc; i++) {
-        if ((strcmp(argv[i], "-m") == 0 || strcmp(argv[i], "--model") == 0) && i + 1 < argc) gguf_path = argv[++i];
+        if ((strcmp(argv[i], "-m") == 0 || strcmp(argv[i], "--model") == 0 || strcmp(argv[i], "--safetensors") == 0) && i + 1 < argc) gguf_path = argv[++i];
         else if ((strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--out") == 0) && i + 1 < argc) out_dir = argv[++i];
         else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) mode = argv[++i];
+        else if (strcmp(argv[i], "--npu-ratio") == 0 && i + 1 < argc) npu_ratio = atof(argv[++i]);
         else if (strcmp(argv[i], "--split-e") == 0 && i + 1 < argc) split_e = atoi(argv[++i]);
         else if (strcmp(argv[i], "--ff-npu") == 0 && i + 1 < argc) ff_npu = atoi(argv[++i]);
         else if (strcmp(argv[i], "--attn-npu") == 0 && i + 1 < argc) attn_npu = atoi(argv[++i]);
@@ -2287,6 +2599,11 @@ int main(int argc, char **argv) {
         CIX_CPUS[7] = tripi_cpu_topo()->host;
     }
     tripi_v2_init_pool(n_threads > 8 ? 8 : n_threads, CIX_CPUS);
+
+    if (strcmp(mode, "anima-q8") == 0 || strcmp(mode, "anima-q4t") == 0) {
+        return run_anima_pack(gguf_path, out_dir, strcmp(mode, "anima-q4t") == 0,
+                              npu_ratio, l_start, l_end);
+    }
 
     TriPiGguf *g = tripi_gguf_open(gguf_path);
     if (!g) { fprintf(stderr, "error: failed to open %s\n", gguf_path); return 1; }

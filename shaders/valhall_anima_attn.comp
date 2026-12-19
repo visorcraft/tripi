@@ -1,0 +1,59 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// TriPi v1.7: Mali-G720 (Valhall) Bidirectional FP16 Flash-Attention for Anima DiT.
+// NH=16, HD=128, zero O(M^2) buffer, zero shared-memory / barrier stalls:
+// 16-lane subgroup per (query, head), 100% coalesced 128B/subgroup f16vec4 L2 loads.
+layout(local_size_x = 16) in;
+
+layout(std430, binding = 0) readonly  buffer QBuf { f16vec4 q_v4[]; };
+layout(std430, binding = 1) readonly  buffer KBuf { f16vec4 k_v4[]; };
+layout(std430, binding = 2) readonly  buffer VBuf { f16vec4 v_v4[]; };
+layout(std430, binding = 3) writeonly buffer OBuf { vec4    o_v4[]; };
+
+layout(push_constant) uniform PC {
+    uint  NH;
+    uint  HD;
+    uint  M;
+    float scale;
+    uint  q_off;
+};
+
+void main() {
+    uint lane  = gl_LocalInvocationID.x; // 0..15 (8 dims/lane for HD=128)
+    uint q_idx = q_off + gl_WorkGroupID.x;
+    uint h     = gl_WorkGroupID.y;
+    if (q_idx >= M) return;
+
+    uint stride = NH * 32u; // HD=128 -> 32 f16vec4s
+    uint h_off  = h * 32u;
+    uint q_base = q_idx * stride + h_off;
+
+    vec4 q0 = vec4(q_v4[q_base + lane]);
+    vec4 q1 = vec4(q_v4[q_base + 16u + lane]);
+    vec4 a0 = vec4(0.0);
+    vec4 a1 = vec4(0.0);
+    float m_run = -1e30;
+    float l_run = 0.0;
+
+    for (uint pos = 0u; pos < M; pos++) {
+        uint kv_base = pos * stride + h_off;
+        vec4 k0 = vec4(k_v4[kv_base + lane]);
+        vec4 k1 = vec4(k_v4[kv_base + 16u + lane]);
+        float dot_part = dot(q0, k0) + dot(q1, k1);
+        float score = subgroupAdd(dot_part) * scale;
+        float new_m = max(m_run, score);
+        float alpha = (l_run > 0.0) ? exp(m_run - new_m) : 0.0;
+        float e     = exp(score - new_m);
+        a0 = a0 * alpha + e * vec4(v_v4[kv_base + lane]);
+        a1 = a1 * alpha + e * vec4(v_v4[kv_base + 16u + lane]);
+        m_run = new_m;
+        l_run = l_run * alpha + e;
+    }
+
+    float inv_l = (l_run > 0.0) ? (1.0 / l_run) : 0.0;
+    o_v4[q_base + lane]       = a0 * inv_l;
+    o_v4[q_base + 16u + lane] = a1 * inv_l;
+}

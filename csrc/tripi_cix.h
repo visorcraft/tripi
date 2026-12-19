@@ -349,6 +349,14 @@ int  tripi_q8_0_fp32_topk(const uint8_t *emb_q8_0, const float *hn, int V, int H
                           int top_k, float repeat_penalty, const int32_t *recent_ids, int n_recent,
                           int32_t *out_ids, float *out_vals);
 
+// Mali-G720 Bidirectional FP16 Flash-Attention for Anima DiT (NH=16, HD=128, zero O(M^2) buffer)
+int  tripi_gpu_anima_attn_init(const char *spv_dir, uint32_t NH, uint32_t HD, uint32_t max_M);
+int  tripi_gpu_anima_attn_run(
+    const float *q_f32, const float *k_f32, const float *v_f32,
+    uint32_t M, float scale, float *out_f32, double *out_ms
+);
+void tripi_gpu_anima_attn_free(void);
+
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC visibility pop
 #endif

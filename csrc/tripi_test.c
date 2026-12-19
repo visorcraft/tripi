@@ -214,6 +214,8 @@ int main(int argc, char **argv) {
         /* Anima-Gem-2.9B pipeline */
         { "anima_png_and_base64",         test_anima_png_and_base64 },
         { "anima_text_and_vae_board",     test_anima_text_and_vae_board },
+        /* Anima-Gem-2.9B DiT core */
+        { "anima_dit_unit",               test_anima_dit_unit },
     };
 
     printf("=== TriPi Pure-C Test Suite%s ===\n", g_strict_board ? " (--strict-board)" : "");

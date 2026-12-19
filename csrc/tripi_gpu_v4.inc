@@ -904,4 +904,133 @@ int tripi_gpu_shared_bank_wait_add(int M_in, float *out_accum) {
     return 0;
 }
 
+// =========================================================================
+// Anima DiT Bidirectional FP16 Flash-Attention (Mali-G720, NH=16, HD=128)
+// =========================================================================
+static struct {
+    int      ready;
+    uint32_t NH, HD, max_M;
+    VBuf     b_q, b_k, b_v, b_out;
+    VPipe    p_attn;
+    VkCommandBuffer cb;
+    VkFence  fence;
+} G_ANIMA_ATTN;
+
+typedef struct {
+    uint32_t NH, HD, M;
+    float    scale;
+    uint32_t q_off;
+} GAnimaAttnPC;
+
+void tripi_gpu_anima_attn_free(void) {
+    if (!G_ANIMA_ATTN.ready) return;
+    if (S.vk_ready) {
+        vkDeviceWaitIdle(S.dev);
+        if (G_ANIMA_ATTN.fence) vkDestroyFence(S.dev, G_ANIMA_ATTN.fence, NULL);
+        v4_free_vpipe(&G_ANIMA_ATTN.p_attn);
+        v4_free_vbuf(&G_ANIMA_ATTN.b_q);
+        v4_free_vbuf(&G_ANIMA_ATTN.b_k);
+        v4_free_vbuf(&G_ANIMA_ATTN.b_v);
+        v4_free_vbuf(&G_ANIMA_ATTN.b_out);
+    }
+    memset(&G_ANIMA_ATTN, 0, sizeof(G_ANIMA_ATTN));
+}
+
+int tripi_gpu_anima_attn_init(const char *spv_dir, uint32_t NH, uint32_t HD, uint32_t max_M) {
+    if (!spv_dir || NH == 0 || HD != 128u || max_M == 0) return -1;
+    if (ensure_vk_init() != 0) return -2;
+
+    TriPiGpuCaps caps;
+    if (tripi_gpu_query_caps(&caps) != 0 || caps.subgroup_size != 16u || !caps.has_storage_16bit) return -3;
+
+    char spv_path[512];
+    snprintf(spv_path, sizeof(spv_path), "%s/valhall_anima_attn.spv", spv_dir);
+    FILE *fp = fopen(spv_path, "rb");
+    if (!fp) return -4;
+    fclose(fp);
+
+    if (G_ANIMA_ATTN.ready) tripi_gpu_anima_attn_free();
+    G_ANIMA_ATTN.NH = NH;
+    G_ANIMA_ATTN.HD = HD;
+    G_ANIMA_ATTN.max_M = max_M;
+
+    const size_t f16_bytes = (size_t)max_M * NH * HD * 2u;
+    const size_t f32_bytes = (size_t)max_M * NH * HD * 4u;
+    G_ANIMA_ATTN.b_q   = v4_mk_vbuf(f16_bytes);
+    G_ANIMA_ATTN.b_k   = v4_mk_vbuf(f16_bytes);
+    G_ANIMA_ATTN.b_v   = v4_mk_vbuf(f16_bytes);
+    G_ANIMA_ATTN.b_out = v4_mk_vbuf(f32_bytes);
+
+    VBuf *bs[4] = { &G_ANIMA_ATTN.b_q, &G_ANIMA_ATTN.b_k, &G_ANIMA_ATTN.b_v, &G_ANIMA_ATTN.b_out };
+    G_ANIMA_ATTN.p_attn = mk_vpipe(spv_path, 4, bs, sizeof(GAnimaAttnPC));
+
+    VkCommandBufferAllocateInfo cbai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = S.pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1,
+    };
+    VK_CHECK_RET(vkAllocateCommandBuffers(S.dev, &cbai, &G_ANIMA_ATTN.cb));
+    VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    VK_CHECK_RET(vkCreateFence(S.dev, &fci, NULL, &G_ANIMA_ATTN.fence));
+    G_ANIMA_ATTN.ready = 1;
+    return 0;
+}
+
+int tripi_gpu_anima_attn_run(
+    const float *q_f32, const float *k_f32, const float *v_f32,
+    uint32_t M, float scale, float *out_f32, double *out_ms
+) {
+    if (!G_ANIMA_ATTN.ready || !q_f32 || !k_f32 || !v_f32 || !out_f32 ||
+        M == 0 || M > G_ANIMA_ATTN.max_M) return -1;
+
+    double t0 = now_s() * 1e3;
+    const size_t elems = (size_t)M * G_ANIMA_ATTN.NH * G_ANIMA_ATTN.HD;
+    __fp16 *qd = (__fp16 *)G_ANIMA_ATTN.b_q.map;
+    __fp16 *kd = (__fp16 *)G_ANIMA_ATTN.b_k.map;
+    __fp16 *vd = (__fp16 *)G_ANIMA_ATTN.b_v.map;
+
+    size_t i = 0;
+    for (; i + 8u <= elems; i += 8u) {
+        vst1q_f16(qd + i, vcombine_f16(vcvt_f16_f32(vld1q_f32(q_f32 + i)), vcvt_f16_f32(vld1q_f32(q_f32 + i + 4u))));
+        vst1q_f16(kd + i, vcombine_f16(vcvt_f16_f32(vld1q_f32(k_f32 + i)), vcvt_f16_f32(vld1q_f32(k_f32 + i + 4u))));
+        vst1q_f16(vd + i, vcombine_f16(vcvt_f16_f32(vld1q_f32(v_f32 + i)), vcvt_f16_f32(vld1q_f32(v_f32 + i + 4u))));
+    }
+    for (; i < elems; i++) {
+        qd[i] = (__fp16)q_f32[i];
+        kd[i] = (__fp16)k_f32[i];
+        vd[i] = (__fp16)v_f32[i];
+    }
+
+    /* Submit in query chunks of <= 512 so every dispatch stays well under PanVK TDR timeout */
+    const uint32_t q_chunk = 512u;
+    for (uint32_t q0 = 0; q0 < M; q0 += q_chunk) {
+        uint32_t qc = (M - q0 < q_chunk) ? (M - q0) : q_chunk;
+        VkCommandBufferBeginInfo bi = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+        };
+        VK_CHECK_RET(vkBeginCommandBuffer(G_ANIMA_ATTN.cb, &bi));
+        GAnimaAttnPC pc = { G_ANIMA_ATTN.NH, G_ANIMA_ATTN.HD, M, scale, q0 };
+        vkCmdBindPipeline(G_ANIMA_ATTN.cb, VK_PIPELINE_BIND_POINT_COMPUTE, G_ANIMA_ATTN.p_attn.pipe);
+        vkCmdBindDescriptorSets(G_ANIMA_ATTN.cb, VK_PIPELINE_BIND_POINT_COMPUTE, G_ANIMA_ATTN.p_attn.pl,
+                                0, 1, &G_ANIMA_ATTN.p_attn.ds, 0, NULL);
+        vkCmdPushConstants(G_ANIMA_ATTN.cb, G_ANIMA_ATTN.p_attn.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdDispatch(G_ANIMA_ATTN.cb, qc, G_ANIMA_ATTN.NH, 1);
+        VK_CHECK_RET(vkEndCommandBuffer(G_ANIMA_ATTN.cb));
+
+        vkResetFences(S.dev, 1, &G_ANIMA_ATTN.fence);
+        VkSubmitInfo si = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1,
+            .pCommandBuffers = &G_ANIMA_ATTN.cb,
+        };
+        VK_CHECK_RET(vkQueueSubmit(S.q, 1, &si, G_ANIMA_ATTN.fence));
+        VkResult wr = vkWaitForFences(S.dev, 1, &G_ANIMA_ATTN.fence, VK_TRUE, 10000000000ULL);
+        if (wr != VK_SUCCESS) return -2;
+    }
+
+    memcpy(out_f32, G_ANIMA_ATTN.b_out.map, elems * sizeof(float));
+    if (out_ms) *out_ms = now_s() * 1e3 - t0;
+    return 0;
+}
+
 #endif // TRIPI_GPU_V4_INC

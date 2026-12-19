@@ -3083,3 +3083,5 @@ int tripi_npu_g4_run_graph(TriPiNpuGemma4 *npu, int kind, int real_m,
     if (out_exec_s) *out_exec_s = dt;
     return 0;
 }
+
+#include "tripi_anima_npu.c"

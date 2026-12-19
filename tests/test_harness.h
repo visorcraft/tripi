@@ -104,5 +104,7 @@ int test_glimmer_math_parity(void);
 /* Anima-Gem-2.9B pipeline (PNG, text encoder, Wan VAE) */
 int test_anima_png_and_base64(void);
 int test_anima_text_and_vae_board(void);
+/* Anima-Gem-2.9B DiT core */
+int test_anima_dit_unit(void);
 
 #endif /* TRIPI_TEST_HARNESS_H */
