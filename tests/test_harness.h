@@ -101,5 +101,8 @@ int test_glimmer_chat_template(void);
 int test_glimmer_atem_parse_and_stream(void);
 /* Muse-Glimmer-1.5 core */
 int test_glimmer_math_parity(void);
+/* Anima-Gem-2.9B pipeline (PNG, text encoder, Wan VAE) */
+int test_anima_png_and_base64(void);
+int test_anima_text_and_vae_board(void);
 
 #endif /* TRIPI_TEST_HARNESS_H */
