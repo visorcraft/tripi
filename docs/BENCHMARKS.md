@@ -6,6 +6,17 @@ Compare the [Six-Model Expansion Scoreboard](#six-model-expansion-scoreboard-quo
 
 All measurements below were collected on a 32 GB CIX P1 (Sky1 / CD8180) system (Orange Pi 6 Plus reference board) with `./scripts/perf_mode.sh on`. For models larger than RAM, see [NVMe streaming](NVME_STREAMING.md). For long prompts, see [RULER 128K](LONG_CONTEXT_AND_RECALL.md).
 
+## Muse Glimmer 1.5 30B (52L 3:1 SWA+RoPE / Full+NoPE + 3-Way NPU + DFlash-2)
+
+Measured on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `2600 MHz` big cores, `1000 MHz` Mali-G720 GPU, isolated subprocess per target, `runs=3`, `4/4` PASS, `0` skipped, `0` failed, `0` NPU fallbacks) via `./build/tripi-bench --runs 3 --geomean --filter muse-glimmer-1.5` in [`bench/scoreboard.json`](../bench/scoreboard.json) (`25` models / `75` targets total; `Q8_0` KV `55.25 MiB` @ `tmax=2048`, `dense-q4t` `TNPU0002` with `ff_npu=11264, attn_npu=4096, wo_npu=3328`, Mali-G720 `gpu_head_frac=0.12`, official `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` with 100% lossless greedy parity):
+
+| Target | `pp512` (tok/s) | Warm TTFT | `tg128` (`diverse_512`) | `tg128` GeoMean | Prose / Code / Math (`tau_gm`) | NPU Jobs / GPU | RSS + WBUF (MiB) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `muse-glimmer-1.5-cpu-plain` (`8x A720`) | `8.54` | `59.97 s` | `2.62` | `2.64` | `2.64 / 2.64 / 2.64` (`1.00`) | `0 / 0` | `14,432.4 + 0` |
+| `muse-glimmer-1.5-cpu-spec` (CPU + DFlash-2) | `8.45` | `60.58 s` | `3.76*` | `4.34*` | `3.51 / 4.31 / 5.39` (`2.84`) | `0 / 0` | `20,070.0 + 0` |
+| `muse-glimmer-1.5-accel-plain` (3-Way NPU+GPU) | **`13.27`** (`+55.4%`) | **`38.57 s`** | `2.42` | `2.53` | `2.43 / 2.58 / 2.58` (`1.00`) | `15,028 / 128` | `9,402.0 + 6,968.0` |
+| `muse-glimmer-1.5-accel-spec` (NPU+GPU+DFlash-2) | **`13.23`** (`+54.9%`) | `38.70 s` | **`4.67*`** | **`5.61*`** (`+112.5%`) | **`4.92 / 5.46 / 6.57`** (`2.95`) | `7,020 / 51` | `15,089.9 + 6,968.0` |
+
 ## pixelLM-10M (10.30M Tokenizer-Free Byte-Level Looped Video-DiT x PixelOmni, SafeTensors)
 
 Measured on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `2600 MHz` big cores, isolated subprocess per target, `runs=3`, `4/4` PASS, `0` skipped, `0` failed) via `./build/tripi-bench --runs 3 --filter pixellm-10m` in [`bench/scoreboard.json`](../bench/scoreboard.json) (direct `model.safetensors` + `config.json` loading with no GGUF conversion, `768`-byte max context, `5.26 MiB` KV per stream, primary metric **generated `bytes/s`**, secondary metric token-equivalent/s at `~4 B/tok`):

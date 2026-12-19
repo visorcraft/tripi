@@ -2,7 +2,7 @@
 
 [TriPi Documentation](../../README.md) | [Quick Start](../QUICKSTART.md) | [Benchmarks](../BENCHMARKS.md)
 
-Per-model setup, NPU/NVMe preparation, verified 32 GB CIX P1 (`Sky1 / CD8180`, LPDDR5, `./scripts/perf_mode.sh on`) speed trade-offs from [`bench/scoreboard.json`](../../bench/scoreboard.json), and model-specific gotchas for all 24 supported models.
+Per-model setup, NPU/NVMe preparation, verified 32 GB CIX P1 (`Sky1 / CD8180`, LPDDR5, `./scripts/perf_mode.sh on`) speed trade-offs from [`bench/scoreboard.json`](../../bench/scoreboard.json), and model-specific gotchas for all 25 supported models.
 
 Rates are in tokens per second (`*` = lossless speculative verification, `GeoMean` = 3-prompt chat `tg128` across prose, code, and math; `pixelLM-10M` reports generated UTF-8 bytes per second).
 
@@ -28,6 +28,7 @@ Rates are in tokens per second (`*` = lossless speculative verification, `GeoMea
 | [PrismML Bonsai 2.5 27B](bonsai-2.5-27b.md) | GGUF `PQ2_0-mtp` (Ternary) | **`25.58`** (`25.73` peak) | `20.01 s` | **`8.55*`** GeoMean (`9.37*` math) | `7.36 + 3.13 GiB` | 3-Way `TNPU0002` (`dense-tern`) + Built-in Auto-MTP |
 | [Loyal AI Loyal 6GB](loyal-6gb.md) | GGUF `TQ1_0` (Ternary) | **`25.81`** | `19.84 s` | **`8.47*`** GM (**`10.23*`** math) | `9.45 + 3.13 GiB` | 3-Way `TNPU0002` (`dense-tern`) + `Qwen3.8-27B` DFlash2 |
 | [Qwen3.8-27B](qwen3.8-27b.md) | GGUF `UD-Q4_K_M` | **`17.14`** | `29.87 s` | **`5.42*`** GeoMean (`5.97*` math) | `11.78 + 5.88 GiB` | 3-Way `TNPU0002` + GPU Head (`0.25`) + DFlash2 |
+| [Muse Glimmer 1.5 30B](muse-glimmer-1.5-30b.md) | GGUF `INT4-Q4_K` (`52L` 3:1 SWA/NoPE) | **`13.27`** (`13.23` spec) | `38.57 s` | **`5.61*`** GeoMean (**`6.57*`** math) | `14.74 + 6.80 GiB` | 3-Way `TNPU0002` + GPU Head (`0.12`) + DFlash-2 |
 | [Sabi-Noema-1.5](sabi-noema-1.5.md) | GGUF `Q4_K_M` (LoopRes `96L`) | **`10.12`** | `50.57 s` | **`3.91*`** GeoMean (`5.05*` math) | `12.53 + 5.88 GiB` | 3-Way `TNPU0002` + GPU Head (`0.25`) + `Qwen3.8-27B` DFlash2 |
 | [Matilda Quokka 1](matilda-quokka-1.md) | GGUF `40B Q4_K_M` (`96L` + Relay) | **`6.79`** | `75.44 s` | **`1.82`** GeoMean | `19.41 + 3.94 GiB` | 3-Way `TNPU0002` FFN + GPU Head (`0.35`) + `Q8_0` KV |
 | [Qwen3.8-Flash-Next](qwen3.8-flash-next.md) | 2-shard GGUF `GSQ-RCO-Q2_0` + `.tstream` | **`15.02`** (`16.65` best) | `34.51 s` | **`7.33`** (`tg64`) | `5.53 GiB` (`14 GiB` cache) | A520 NVMe `io_uring` (`--prefetch-mode 4`) + `Q8_0` KV |

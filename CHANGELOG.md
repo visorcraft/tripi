@@ -2,6 +2,21 @@
 
 All notable changes to TriPi are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Muse Glimmer 1.5 30B (`muse-glimmer`) Engine, 3-Way Zhouyi V3 NPU, Mali-G720 GPU Head & DFlash-2 (`csrc/tripi_v2.{h,c}`, `csrc/tripi_dense27b.c`, `csrc/tripi_pack_npu.c`, `csrc/tripi_dflash2.inc`, `csrc/tripi_bench.c`, `tests/test_glimmer.c`):**
+  - Added full 52-layer `muse-glimmer` text inference (`H=6656`, `FF=19968`, `NH=32`, `NKV=2`, `HD=128`, `V=202048` untied, unit-weight token embedding RMSNorm, 3:1 sliding-window `W=2048` RoPE `theta=500000` + full-attention NoPE, separate gated attention, sandwich post-norms with `1e-8` eps, `logit_scale=1/sqrt(26)`, and `final_logit_softcapping=20.0`).
+  - Added 3-Way Zhouyi V3 NPU (`TNPU0002` `dense-q4t`, `ff_npu=11264, attn_npu=4096, wo_npu=3328`, `0` NPU fallbacks), Mali-G720 GPU LM Head (`gpu_head_frac=0.12`), and official DFlash-2 speculative decoding (`DF_MAX_H=8192`, 100% lossless greedy parity).
+  - Appended 4 `muse-glimmer-1.5-*` targets to `bench/scoreboard.json` (`25` models / `75` targets): `13.27 pp512` (`+55.4%` vs CPU), `5.61* tok/s` chat `tg128` GeoMean (`6.57*` math, `5.46*` code, `4.92*` prose, `tau_gm=2.95`) on 3-Way NPU+GPU+DFlash-2.
+- **`inkling2` Pre-Tokenizer, Muse Glimmer Chat Template & ATEM XML Tool Calling (`csrc/tripi_tokenizer.{h,c}`, `csrc/tripi_tools.{h,c}`, `csrc/tripi_server.c`, `tests/test_glimmer_tools.c`):**
+  - Added `inkling2` / `llama4` (`o200k`-style) BPE pre-tokenizer (`11/11` exact HF token-ID parity), byte-exact Muse Glimmer `chat_template.jinja` rendering (`reasoning_effort` `low`/`medium`/`high`/`xhigh`, control-sequence escaping, `tool_choice`, `response_format`), and non-streaming + incremental SSE ATEM XML (`<atem:function_calls>`) tool-call and envelope (`to=self`/`to=commentary`/`to=<tool>`/`to=user`) parsing.
+- **25-Model Catalog (`docs/models/`) & CIX P1 Board-Agnostic Documentation:**
+  - Added `docs/models/README.md` and 25 uniform 4-section per-model guides covering all `75/75` scoreboard targets, linked from `README.md`, `docs/QUICKSTART.md`, and enforced via a new model checklist in `CONTRIBUTING.md`.
+  - Updated top-level and model documentation to frame TriPi cleanly for CIX P1 (Sky1 / CD8180) systems generally.
+
+---
+
 ## v1.5.0
 
 ### Added

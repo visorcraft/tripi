@@ -79,7 +79,7 @@ Restore power-saving defaults when finished:
 
 ## 3. Running Models with `build/tripi-cli`
 
-For model-specific optimal setup, NPU/NVMe prep, verified speed trade-offs, and gotchas across all 24 supported models, see the [Model guides](models/README.md).
+For model-specific optimal setup, NPU/NVMe prep, verified speed trade-offs, and gotchas across all 25 supported models, see the [Model guides](models/README.md).
 
 All GGUF metadata loading, single/multi-shard mmap, BPE/SPM tokenization, chat templating, inference, speculative decoding, and Direct-C `/dev/aipu` NPU replay run inside standalone zero-Python binaries:
 
