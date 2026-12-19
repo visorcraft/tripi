@@ -33,12 +33,12 @@ gunzip -c tripi_dense27b_tern_ff8192_attn8064_wo2304_hdmd1024.tnpu.gz \
 # Recommended: 3-Way NPU + Built-in Auto-MTP (25.58 pp512, 8.55* GeoMean, 9.37* math)
 ./build/tripi-cli -m /path/to/Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf \
   --npu-cache /path/to/bonsai25-27b-npu-tern \
-  --mtp -t 7 --tmax 4096 --chat \
+  --mtp --threads 7 --tmax 4096 --chat \
   -p "Prove that sqrt(2) is irrational." -n 128
 
 # Low-RAM CPU-only + Built-in Auto-MTP (0 MiB WBUF, 0.14 s load, 8.27* GeoMean)
 ./build/tripi-cli -m /path/to/Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf \
-  --mtp -t 8 --tmax 4096 --chat \
+  --mtp --threads 8 --tmax 4096 --chat \
   -p "Prove that sqrt(2) is irrational." -n 128
 ```
 
@@ -47,7 +47,7 @@ gunzip -c tripi_dense27b_tern_ff8192_attn8064_wo2304_hdmd1024.tnpu.gz \
 ```bash
 ./build/tripi-server -m /path/to/Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf \
   --npu-cache /path/to/bonsai25-27b-npu-tern \
-  --mtp -t 7 --tmax 8192 --host 127.0.0.1 --port 8000
+  --mtp --threads 7 --tmax 8192 --host 127.0.0.1 --port 8000
 ```
 
 ## Mode & Speed Trade-Offs

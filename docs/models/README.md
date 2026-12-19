@@ -9,7 +9,7 @@ Rates are in tokens per second (`*` = lossless speculative verification, `GeoMea
 | Model | Quant / Format | Best `pp512` | Warm TTFT | Best `tg` | RAM (`RSS` + `WBUF`) | Recommended Mode |
 | :--- | :--- | ---: | ---: | ---: | :--- | :--- |
 | [pixelLM-10M](pixellm-10m.md) | SafeTensors `Q8_0` / `BF16` | `4,725.6 B/s` (`pp6`) | `1.27 ms` | **`7,407.6 B/s`** (`17,883.9 B=8`) | `38.2 MiB` | `8x A720` `Q8_0` SDOT (`--pixel-quant q8`) |
-| [ERNIE-4.5-0.3B-PT](ernie-4.5-0.3b.md) | GGUF `Q8_0` | **`921.88`** | `0.56 s` | **`90.63`** (`tg128`) | `0.84 GiB` | `6x A720` CPU plain (`-t 6`) |
+| [ERNIE-4.5-0.3B-PT](ernie-4.5-0.3b.md) | GGUF `Q8_0` | **`921.88`** | `0.56 s` | **`90.63`** (`tg128`) | `0.84 GiB` | `6x A720` CPU plain (`--threads 6`) |
 | [Gemma 4 E2B-it](gemma-4-e2b.md) | GGUF `Q8_0` -> `TNPU0003` (`fast`/`bal`/`loss`) | **`656.45`** | `0.78 s` | **`42.47*`** (`tg128`) | `1.01 + 1.23 GiB` | 4-Complex `TNPU0003` `fast` + DSpark (`k=3`) |
 | [NVIDIA Nemotron-3.5-Bolt-E4B-4GB](nemotron-3.5-bolt-e4b.md) | GGUF `Q4_K_M` -> `TNPU0004` | **`243.24`** | `2.10 s` | **`20.77*`** GeoMean | `3.84 + 2.38 GiB` | 4-Complex `TNPU0004` + GPU Head + DFlash (`k=3`) |
 | [LFM3-1.7B](lfm3-1.7b.md) | GGUF `QAD-Q4_0` (`Q4_K_M`) | **`239.15`** | `2.14 s` | **`36.39`** GeoMean | `1.13 GiB` | `8x A720` CPU plain (`QAD-Q4_0`) |

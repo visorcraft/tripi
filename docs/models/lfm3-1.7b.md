@@ -23,7 +23,7 @@ Download `LFM3-1.7B-QAD-Q4_0.gguf` (preferred over `Q4_K_M` for higher speed and
 
 ```bash
 ./build/tripi-cli -m /path/to/LFM3-1.7B-QAD-Q4_0.gguf \
-  -t 8 --tmax 2048 --chat \
+  --threads 8 --tmax 2048 --chat \
   -p "Explain ShortConv layers in hybrid language models." -n 128
 ```
 
@@ -31,7 +31,7 @@ Download `LFM3-1.7B-QAD-Q4_0.gguf` (preferred over `Q4_K_M` for higher speed and
 
 ```bash
 ./build/tripi-server -m /path/to/LFM3-1.7B-QAD-Q4_0.gguf \
-  -t 8 --tmax 8192 --host 127.0.0.1 --port 8000
+  --threads 8 --tmax 8192 --host 127.0.0.1 --port 8000
 ```
 
 ## Mode & Speed Trade-Offs

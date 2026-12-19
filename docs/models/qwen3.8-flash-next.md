@@ -32,7 +32,7 @@ Keep both GGUF shards in the same directory and pack routed experts once into a 
   -m /path/to/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf \
   --stream --tstream /path/to/qwen38-flash-next_4k.tstream \
   --cache-gib 14 --io-backend 0 --prefetch-mode 4 \
-  --kv-type q8_0 -t 8 --tmax 4096 --chat \
+  --kv-type q8_0 --threads 8 --tmax 4096 --chat \
   -p "Explain memory ordering in ARMv9." -n 128
 ```
 
@@ -43,7 +43,7 @@ Keep both GGUF shards in the same directory and pack routed experts once into a 
   -m /path/to/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf \
   --stream --tstream /path/to/qwen38-flash-next_4k.tstream \
   --cache-gib 14 --io-backend 0 --prefetch-mode 4 \
-  --kv-type q8_0 -t 8 --tmax 8192 --host 127.0.0.1 --port 8000
+  --kv-type q8_0 --threads 8 --tmax 8192 --host 127.0.0.1 --port 8000
 ```
 
 ## Mode & Speed Trade-Offs

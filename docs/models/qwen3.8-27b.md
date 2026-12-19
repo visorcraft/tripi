@@ -33,13 +33,13 @@ gunzip -c tripi_dense27b_q4t_ff9984_attn6144_wo0_hdmd0.tnpu.gz \
 ./build/tripi-cli -m /path/to/Qwen3.8-27B-UD-Q4_K_M.gguf \
   --npu-cache /path/to/qwen3.8-27b-npu-q4t \
   --drafter /path/to/Qwen3.8-27B-DFlash2-Q4_K_M.gguf \
-  --gpu-head-frac 0.25 -t 7 --tmax 4096 --chat \
+  --gpu-head-frac 0.25 --threads 7 --tmax 4096 --chat \
   -p "Implement a lock-free SPSC ring buffer in C11." -n 128
 
 # CPU-only + DFlash2 alternative (no NPU pack, 4.54* GeoMean)
 ./build/tripi-cli -m /path/to/Qwen3.8-27B-UD-Q4_K_M.gguf \
   --drafter /path/to/Qwen3.8-27B-DFlash2-Q4_K_M.gguf \
-  -t 8 --tmax 4096 --chat -p "Implement a lock-free SPSC ring buffer in C11." -n 128
+  --threads 8 --tmax 4096 --chat -p "Implement a lock-free SPSC ring buffer in C11." -n 128
 ```
 
 ### Recommended `tripi-server`
@@ -48,7 +48,7 @@ gunzip -c tripi_dense27b_q4t_ff9984_attn6144_wo0_hdmd0.tnpu.gz \
 ./build/tripi-server -m /path/to/Qwen3.8-27B-UD-Q4_K_M.gguf \
   --npu-cache /path/to/qwen3.8-27b-npu-q4t \
   --drafter /path/to/Qwen3.8-27B-DFlash2-Q4_K_M.gguf \
-  --gpu-head-frac 0.25 -t 7 --tmax 8192 --host 127.0.0.1 --port 8000
+  --gpu-head-frac 0.25 --threads 7 --tmax 8192 --host 127.0.0.1 --port 8000
 ```
 
 ## Mode & Speed Trade-Offs

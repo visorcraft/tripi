@@ -33,12 +33,12 @@ gunzip -c tripi_moe_qwen3-30b_nl48_H2048_FF768_NE128_K8_split64.tnpu.gz \
 ```bash
 # Recommended: 8x A720 CPU + Q8_0 KV (17.45 tg128, 14.50 GiB RSS, 0.23 s load)
 ./build/tripi-cli -m /path/to/Qwen3-30B-A3B-Q4_K_M.gguf \
-  --kv-type q8_0 -t 8 --tmax 8192 --chat \
+  --kv-type q8_0 --threads 8 --tmax 8192 --chat \
   -p "Explain GQA memory bandwidth savings on ARMv9." -n 128
 
 # Optional adaptive PLD for code-editing / structured prompts
 ./build/tripi-cli -m /path/to/Qwen3-30B-A3B-Q4_K_M.gguf \
-  --kv-type q8_0 --pld -t 8 --tmax 8192 --chat \
+  --kv-type q8_0 --pld --threads 8 --tmax 8192 --chat \
   -p "Refactor this C function." -n 128
 ```
 

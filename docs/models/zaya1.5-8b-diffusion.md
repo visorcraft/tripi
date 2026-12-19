@@ -33,20 +33,20 @@ gunzip -c tripi_moe_zaya15-8b_nl40_H2048_FF2048_NE16_K1_split8.tnpu.gz \
 ```bash
 # Recommended: pure 8x A720 AR (169.70 pp512, 29.38 tok/s GeoMean, 0.37 s load)
 ./build/tripi-cli -m /path/to/Zaya1.5-8B-Diffusion-Q4_K_M.gguf \
-  -t 8 --tmax 2048 --chat \
+  --threads 8 --tmax 2048 --chat \
   -p "Write a concise explanation of MoE routing." -n 128
 
 # Optional lossless parallel single_forward diffusion mode
 ./build/tripi-cli -m /path/to/Zaya1.5-8B-Diffusion-Q4_K_M.gguf \
   --draft-heads /path/to/draft-heads.safetensors \
-  -t 8 --tmax 2048 --chat -p "Hello!" -n 128
+  --threads 8 --tmax 2048 --chat -p "Hello!" -n 128
 ```
 
 ### Recommended `tripi-server`
 
 ```bash
 ./build/tripi-server -m /path/to/Zaya1.5-8B-Diffusion-Q4_K_M.gguf \
-  -t 8 --tmax 8192 --host 127.0.0.1 --port 8000
+  --threads 8 --tmax 8192 --host 127.0.0.1 --port 8000
 ```
 
 ## Mode & Speed Trade-Offs

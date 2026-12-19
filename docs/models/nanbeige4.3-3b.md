@@ -33,13 +33,13 @@ gunzip -c tripi_dense27b_nanbeige43-3b_q4t_ff6144_attn0_wo0_hdmd0.tnpu.gz \
 ./build/tripi-cli -m /path/to/Nanbeige4.3-3B-Q4_K_M.gguf \
   --npu-cache /path/to/nanbeige4.3-3b-npu-ffn \
   --drafter /path/to/Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf \
-  --gpu-head-frac 0.40 -t 7 --tmax 4096 --chat \
+  --gpu-head-frac 0.40 --threads 7 --tmax 4096 --chat \
   -p "Write a C11 binary heap." -n 128
 
 # CPU-only + DFlash2 alternative (no NPU pack required, 12.31* GeoMean)
 ./build/tripi-cli -m /path/to/Nanbeige4.3-3B-Q4_K_M.gguf \
   --drafter /path/to/Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf \
-  -t 8 --tmax 4096 --chat -p "Write a C11 binary heap." -n 128
+  --threads 8 --tmax 4096 --chat -p "Write a C11 binary heap." -n 128
 ```
 
 ### Recommended `tripi-server`
@@ -48,7 +48,7 @@ gunzip -c tripi_dense27b_nanbeige43-3b_q4t_ff6144_attn0_wo0_hdmd0.tnpu.gz \
 ./build/tripi-server -m /path/to/Nanbeige4.3-3B-Q4_K_M.gguf \
   --npu-cache /path/to/nanbeige4.3-3b-npu-ffn \
   --drafter /path/to/Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf \
-  --gpu-head-frac 0.40 -t 7 --tmax 4096 --host 127.0.0.1 --port 8000
+  --gpu-head-frac 0.40 --threads 7 --tmax 4096 --host 127.0.0.1 --port 8000
 ```
 
 ## Mode & Speed Trade-Offs
@@ -66,4 +66,4 @@ Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `tmax=2048`, `f16` KV `35
 
 - **FFN-only NPU split (`660 MiB` WBUF):** Packing only FFN (`--ff-npu 6144 --attn-npu 0 --wo-npu 0`) reuses the same 22 physical layer buffers across both recurrent loops with zero extra WBUF, boosting `pp512` by `+33.9%` (`41.88 -> 56.07 tok/s`) and cutting host RSS by `1.9 GiB` (`4,948 -> 3,023 MiB`).
 - **Pair NPU+GPU with DFlash2:** Without DFlash2, NPU+GPU plain decode (`8.30 tok/s`) trails CPU plain (`8.85 tok/s`); adding `Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf` turns NPU+GPU into the clear winner at **`13.77* tok/s`** GeoMean (`+55.6%` over CPU plain, **`14.62*`** on math).
-- **Use `--gpu-head-frac 0.40` and `-t 7`:** Leaves one Cortex-A720 core free for async NPU/GPU submission while offloading 40% of the vocabulary projection to Mali-G720.
+- **Use `--gpu-head-frac 0.40` and `--threads 7`:** Leaves one Cortex-A720 core free for async NPU/GPU submission while offloading 40% of the vocabulary projection to Mali-G720.

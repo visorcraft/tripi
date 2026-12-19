@@ -32,12 +32,12 @@ gunzip -c tripi_dense27b_quokka-40b_q4t_ff5376_attn0_wo0_hdmd0.tnpu.gz \
 # Recommended: 3-Way NPU FFN + Mali-G720 GPU Head + Q8_0 KV (6.79 pp512, 1.82 GeoMean, -3.1 GiB RSS)
 ./build/tripi-cli -m /path/to/Matilda-Quokka-1-40B-Q4_K_M.gguf \
   --npu-cache /path/to/matilda-quokka-1-npu-q4t \
-  --kv-type q8_0 --gpu-head-frac 0.35 -t 7 --tmax 4096 --chat \
+  --kv-type q8_0 --gpu-head-frac 0.35 --threads 7 --tmax 4096 --chat \
   -p "Summarize ARMv9 memory ordering." -n 128
 
 # CPU-only alternative (22.5 GiB RSS, 0.28 s load)
 ./build/tripi-cli -m /path/to/Matilda-Quokka-1-40B-Q4_K_M.gguf \
-  --kv-type q8_0 -t 8 --tmax 4096 --chat \
+  --kv-type q8_0 --threads 8 --tmax 4096 --chat \
   -p "Summarize ARMv9 memory ordering." -n 128
 ```
 
@@ -46,7 +46,7 @@ gunzip -c tripi_dense27b_quokka-40b_q4t_ff5376_attn0_wo0_hdmd0.tnpu.gz \
 ```bash
 ./build/tripi-server -m /path/to/Matilda-Quokka-1-40B-Q4_K_M.gguf \
   --npu-cache /path/to/matilda-quokka-1-npu-q4t \
-  --kv-type q8_0 --gpu-head-frac 0.35 -t 7 --tmax 4096 \
+  --kv-type q8_0 --gpu-head-frac 0.35 --threads 7 --tmax 4096 \
   --host 127.0.0.1 --port 8000
 ```
 
@@ -63,5 +63,5 @@ Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `tmax=2048`, `Q8_0` KV `1
 
 - **32 GB RAM budgeting:** At `24.33 GB` on disk, keeping `--ff-npu 5376 --attn-npu 0 --wo-npu 0` drops host RSS by `3.1 GiB` (`23,028 -> 19,871 MiB` + `4,032 MiB` WBUF = `23.3 GiB` total), leaving ~7 GiB headroom for OS, KV, and buffers.
 - **Always use `--kv-type q8_0`:** Keeps 96-layer KV compact (`102.0 MiB` at `tmax=2048`).
-- **Both prefill and decode improve on NPU+GPU:** Unlike smaller models where NPU only helps prefill, Quokka's 96 layers benefit on both `pp512` (`+10.8%`) and `tg128` GeoMean (`+9.0%`) with `--gpu-head-frac 0.35` and `-t 7`.
+- **Both prefill and decode improve on NPU+GPU:** Unlike smaller models where NPU only helps prefill, Quokka's 96 layers benefit on both `pp512` (`+10.8%`) and `tg128` GeoMean (`+9.0%`) with `--gpu-head-frac 0.35` and `--threads 7`.
 - **Single-stream serving:** Runs serialized at `B=1` in `tripi-server`.

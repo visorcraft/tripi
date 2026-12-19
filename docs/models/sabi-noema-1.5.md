@@ -33,14 +33,14 @@ gunzip -c tripi_dense27b_q4t_ff9984_attn6144_wo0_hdmd0.tnpu.gz \
 ./build/tripi-cli -m /path/to/sabi-noema-1.5-Q4_K_M.gguf \
   --npu-cache /path/to/sabi-noema-1.5-npu-q4t \
   --drafter /path/to/Qwen3.8-27B-DFlash2-Q4_K_M.gguf \
-  --gpu-head-frac 0.25 -t 7 --tmax 4096 --chat \
+  --gpu-head-frac 0.25 --threads 7 --tmax 4096 --chat \
   -p "Write a C11 LRU cache." -n 128
 
 # Math-heavy workload override (--drafter-k 7 reaches 5.57* tok/s on math)
 ./build/tripi-cli -m /path/to/sabi-noema-1.5-Q4_K_M.gguf \
   --npu-cache /path/to/sabi-noema-1.5-npu-q4t \
   --drafter /path/to/Qwen3.8-27B-DFlash2-Q4_K_M.gguf \
-  --drafter-k 7 --gpu-head-frac 0.25 -t 7 --tmax 4096 --chat \
+  --drafter-k 7 --gpu-head-frac 0.25 --threads 7 --tmax 4096 --chat \
   -p "Derive the closed form for the sum of squares." -n 128
 ```
 
@@ -50,7 +50,7 @@ gunzip -c tripi_dense27b_q4t_ff9984_attn6144_wo0_hdmd0.tnpu.gz \
 ./build/tripi-server -m /path/to/sabi-noema-1.5-Q4_K_M.gguf \
   --npu-cache /path/to/sabi-noema-1.5-npu-q4t \
   --drafter /path/to/Qwen3.8-27B-DFlash2-Q4_K_M.gguf \
-  --gpu-head-frac 0.25 -t 7 --tmax 8192 --host 127.0.0.1 --port 8000
+  --gpu-head-frac 0.25 --threads 7 --tmax 8192 --host 127.0.0.1 --port 8000
 ```
 
 ## Mode & Speed Trade-Offs

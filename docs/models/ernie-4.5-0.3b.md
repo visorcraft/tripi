@@ -23,7 +23,7 @@ Download `ERNIE-4.5-0.3B-PT-Q8_0.gguf` (no NPU pack or `.tstream` file required)
 
 ```bash
 ./build/tripi-cli -m /path/to/ERNIE-4.5-0.3B-PT-Q8_0.gguf \
-  -t 6 --tmax 2048 --chat \
+  --threads 6 --tmax 2048 --chat \
   -p "Explain cache locality on ARMv9 CPUs." -n 128
 ```
 
@@ -31,7 +31,7 @@ Download `ERNIE-4.5-0.3B-PT-Q8_0.gguf` (no NPU pack or `.tstream` file required)
 
 ```bash
 ./build/tripi-server -m /path/to/ERNIE-4.5-0.3B-PT-Q8_0.gguf \
-  -t 6 --tmax 4096 --host 127.0.0.1 --port 8000
+  --threads 6 --tmax 4096 --host 127.0.0.1 --port 8000
 ```
 
 ## Mode & Speed Trade-Offs
@@ -44,7 +44,7 @@ Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `tmax=2048`, `f16` KV, `t
 
 ## Model-Specific Notes & Gotchas
 
-- **Use 6 threads (`-t 6`), not 8:** At 0.3B parameters, each layer matvec is small enough that 8-thread barrier overhead slows decode down; 6 Cortex-A720 threads is the measured sweet spot (`921.88 pp512`, `90.63 tg128`).
+- **Use 6 threads (`--threads 6`), not 8:** At 0.3B parameters, each layer matvec is small enough that 8-thread barrier overhead slows decode down; 6 Cortex-A720 threads is the measured sweet spot (`921.88 pp512`, `90.63 tg128`).
 - **KV cache type:** Keep default `f16` KV (`36.0 MiB` at `tmax=2048`); KV bandwidth is negligible at this size.
 - **Fast cold start:** Loads from mmap GGUF in `256 ms` with `488.8 us` tokenization for 512 tokens, making it ideal as a lightweight local utility model or external drafter test target.
 - **CPU-only by design:** No NPU bundle is needed because the full 0.3B model runs well above `90 tok/s` on Cortex-A720 NEON alone.

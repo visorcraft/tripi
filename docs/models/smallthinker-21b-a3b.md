@@ -23,7 +23,7 @@ Download `SmallThinker-21B-A3B-Instruct.Q3_K_S.gguf`. On first run, TriPi builds
 
 ```bash
 ./build/tripi-cli -m /path/to/SmallThinker-21B-A3B-Instruct.Q3_K_S.gguf \
-  -t 8 --tmax 4096 --chat \
+  --threads 8 --tmax 4096 --chat \
   -p "Explain how early pre-attention routing hides MoE latency." -n 128
 ```
 
@@ -31,7 +31,7 @@ Download `SmallThinker-21B-A3B-Instruct.Q3_K_S.gguf`. On first run, TriPi builds
 
 ```bash
 ./build/tripi-server -m /path/to/SmallThinker-21B-A3B-Instruct.Q3_K_S.gguf \
-  -t 8 --tmax 8192 --kv-type q8_0 --max-batch 4 \
+  --threads 8 --tmax 8192 --kv-type q8_0 --max-batch 4 \
   --host 127.0.0.1 --port 8000
 ```
 

@@ -32,12 +32,12 @@ gunzip -c tripi_dense27b_flung-8b_q4t_ff1536_attn1536_wo0_hdmd0.tnpu.gz \
 # Balanced TNPU0002 offload (16% NPU / 84% CPU, 32-step block diffusion)
 ./build/tripi-cli -m /path/to/FLUNG-8B-5.6G-Q5_K_M.gguf \
   --npu-cache /path/to/flung-8b-npu-q4t --kv-type q8_0 \
-  --flung-steps 32 -t 8 --tmax 2048 --chat \
+  --flung-steps 32 --threads 8 --tmax 2048 --chat \
   -p "Write a Python Fibonacci function." -n 128
 
 # CPU-only alternative (2.43 tok/s chat GeoMean, no NPU pack needed)
 ./build/tripi-cli -m /path/to/FLUNG-8B-5.6G-Q5_K_M.gguf \
-  --kv-type q8_0 --flung-steps 32 -t 8 --tmax 2048 --chat \
+  --kv-type q8_0 --flung-steps 32 --threads 8 --tmax 2048 --chat \
   -p "Write a Python Fibonacci function." -n 128
 ```
 
@@ -46,7 +46,7 @@ gunzip -c tripi_dense27b_flung-8b_q4t_ff1536_attn1536_wo0_hdmd0.tnpu.gz \
 ```bash
 ./build/tripi-server -m /path/to/FLUNG-8B-5.6G-Q5_K_M.gguf \
   --npu-cache /path/to/flung-8b-npu-q4t --kv-type q8_0 \
-  --flung-steps 32 -t 8 --tmax 2048 --host 127.0.0.1 --port 8000
+  --flung-steps 32 --threads 8 --tmax 2048 --host 127.0.0.1 --port 8000
 ```
 
 ## Mode & Speed Trade-Offs

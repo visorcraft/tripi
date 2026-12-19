@@ -32,12 +32,12 @@ gunzip -c tripi_moe_minicpm5-15b_nl27_H2048_FF512_NE160_K8_split112.tnpu.gz \
 # Recommended: Direct-C Zhouyi V3 NPU prefill (+21.4% pp512) + 8x A720 decode
 ./build/tripi-cli -m /path/to/MiniCPM5-15B-A2.5B-Q4_K_M.gguf \
   --npu-cache /path/to/minicpm5-15b-npu112 --split-e 64 \
-  -t 8 --tmax 4096 --chat \
+  --threads 8 --tmax 4096 --chat \
   -p "Explain how folded TOPK=16 MoE routing works." -n 128
 
 # Low-RAM CPU-only alternative (zero NPU WBUF, 0.15 s load)
 ./build/tripi-cli -m /path/to/MiniCPM5-15B-A2.5B-Q4_K_M.gguf \
-  -t 8 --tmax 4096 --chat -p "Hello!" -n 128
+  --threads 8 --tmax 4096 --chat -p "Hello!" -n 128
 ```
 
 ### Recommended `tripi-server`
@@ -45,7 +45,7 @@ gunzip -c tripi_moe_minicpm5-15b_nl27_H2048_FF512_NE160_K8_split112.tnpu.gz \
 ```bash
 ./build/tripi-server -m /path/to/MiniCPM5-15B-A2.5B-Q4_K_M.gguf \
   --npu-cache /path/to/minicpm5-15b-npu112 --split-e 64 \
-  -t 8 --tmax 8192 --max-batch 4 \
+  --threads 8 --tmax 8192 --max-batch 4 \
   --host 127.0.0.1 --port 8000
 ```
 

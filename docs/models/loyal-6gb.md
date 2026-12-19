@@ -33,13 +33,13 @@ gunzip -c tripi_dense27b_tern_ff8192_attn8064_wo2304_hdmd1024.tnpu.gz \
 ./build/tripi-cli -m /path/to/loyal-6gb.gguf \
   --npu-cache /path/to/loyal-6gb-npu-tern \
   --drafter /path/to/Qwen3.8-27B-DFlash2-Q4_K_M.gguf \
-  -t 7 --tmax 4096 --chat \
+  --threads 7 --tmax 4096 --chat \
   -p "Solve x^2 - 5x + 6 = 0 and verify both roots." -n 128
 
 # Low-RAM CPU-only + DFlash2 (0 MiB WBUF, 0.99 s load, 8.42* GeoMean)
 ./build/tripi-cli -m /path/to/loyal-6gb.gguf \
   --drafter /path/to/Qwen3.8-27B-DFlash2-Q4_K_M.gguf \
-  -t 8 --tmax 4096 --chat \
+  --threads 8 --tmax 4096 --chat \
   -p "Solve x^2 - 5x + 6 = 0 and verify both roots." -n 128
 ```
 
@@ -49,7 +49,7 @@ gunzip -c tripi_dense27b_tern_ff8192_attn8064_wo2304_hdmd1024.tnpu.gz \
 ./build/tripi-server -m /path/to/loyal-6gb.gguf \
   --npu-cache /path/to/loyal-6gb-npu-tern \
   --drafter /path/to/Qwen3.8-27B-DFlash2-Q4_K_M.gguf \
-  -t 7 --tmax 8192 --host 127.0.0.1 --port 8000
+  --threads 7 --tmax 8192 --host 127.0.0.1 --port 8000
 ```
 
 ## Mode & Speed Trade-Offs

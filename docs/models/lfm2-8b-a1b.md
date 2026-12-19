@@ -23,7 +23,7 @@ Download `LFM2-8B-A1B-Q4_K_M.gguf`. On first run, TriPi writes a persistent `.tp
 
 ```bash
 ./build/tripi-cli -m /path/to/LFM2-8B-A1B-Q4_K_M.gguf \
-  -t 8 --tmax 4096 --pld --chat \
+  --threads 8 --tmax 4096 --pld --chat \
   -p "Write a C11 ring buffer with power-of-two capacity." -n 128
 ```
 
@@ -31,7 +31,7 @@ Download `LFM2-8B-A1B-Q4_K_M.gguf`. On first run, TriPi writes a persistent `.tp
 
 ```bash
 ./build/tripi-server -m /path/to/LFM2-8B-A1B-Q4_K_M.gguf \
-  -t 8 --tmax 8192 --max-batch 4 --pld \
+  --threads 8 --tmax 8192 --max-batch 4 --pld \
   --host 127.0.0.1 --port 8000
 ```
 

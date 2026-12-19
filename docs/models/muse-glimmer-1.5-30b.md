@@ -37,14 +37,14 @@ Download `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` and `dflash-Muse-Glimmer-1.5-30B-
   -m /path/to/muse-glimmer-1.5/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
   --npu-cache /path/to/muse-glimmer-1.5-npu-q4t \
   --drafter /path/to/muse-glimmer-1.5/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
-  --kv-type q8_0 --gpu-head-frac 0.12 -t 7 --tmax 4096 --chat \
+  --kv-type q8_0 --gpu-head-frac 0.12 --threads 7 --tmax 4096 --chat \
   -p "Implement a C11 ring buffer with power-of-two capacity." -n 128
 
 # Low-RAM CPU-only + DFlash-2 (0 MiB WBUF, 4.34* GeoMean, 5.39* math)
 ./build/tripi-cli \
   -m /path/to/muse-glimmer-1.5/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
   --drafter /path/to/muse-glimmer-1.5/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
-  --kv-type q8_0 -t 8 --tmax 4096 --chat \
+  --kv-type q8_0 --threads 8 --tmax 4096 --chat \
   -p "Implement a C11 ring buffer with power-of-two capacity." -n 128
 ```
 
@@ -55,7 +55,7 @@ Download `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` and `dflash-Muse-Glimmer-1.5-30B-
   -m /path/to/muse-glimmer-1.5/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
   --npu-cache /path/to/muse-glimmer-1.5-npu-q4t \
   --drafter /path/to/muse-glimmer-1.5/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
-  --kv-type q8_0 --gpu-head-frac 0.12 -t 7 --tmax 8192 \
+  --kv-type q8_0 --gpu-head-frac 0.12 --threads 7 --tmax 8192 \
   --host 127.0.0.1 --port 8000
 ```
 

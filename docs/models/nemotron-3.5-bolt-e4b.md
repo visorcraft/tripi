@@ -31,13 +31,13 @@
 ./build/tripi-cli -m /path/to/Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf \
   --npu-cache /path/to/nemotron-3.5-bolt-e4b-npu-q4t \
   --drafter /path/to/Nemotron-3.5-Bolt-E4B-DFlash-BF16.gguf \
-  --drafter-k 3 -t 7 --tmax 4096 --chat \
+  --drafter-k 3 --threads 7 --tmax 4096 --chat \
   -p "Explain speculative decoding." -n 128
 
 # Peak prefill without drafter (243.24 tok/s pp512, 2.10 s TTFT)
 ./build/tripi-cli -m /path/to/Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf \
   --npu-cache /path/to/nemotron-3.5-bolt-e4b-npu-q4t \
-  -t 7 --tmax 4096 --chat \
+  --threads 7 --tmax 4096 --chat \
   -p "Explain speculative decoding." -n 128
 ```
 
@@ -47,7 +47,7 @@
 ./build/tripi-server -m /path/to/Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf \
   --npu-cache /path/to/nemotron-3.5-bolt-e4b-npu-q4t \
   --drafter /path/to/Nemotron-3.5-Bolt-E4B-DFlash-BF16.gguf \
-  --drafter-k 3 -t 7 --tmax 4096 --host 127.0.0.1 --port 8000
+  --drafter-k 3 --threads 7 --tmax 4096 --host 127.0.0.1 --port 8000
 ```
 
 ## Mode & Speed Trade-Offs

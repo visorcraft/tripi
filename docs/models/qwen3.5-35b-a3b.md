@@ -33,7 +33,7 @@ gunzip -c tripi_moe_qwen35-qwen4-35b_nl40_H2048_FF512_NE256_K8_split128.tnpu.gz 
 ```bash
 # Recommended: 8x A720 CPU + Q8_0 KV + PLD (104-108 pp512, 17.34+ tg128, 9.5 GiB RSS)
 ./build/tripi-cli -m /path/to/Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf \
-  --kv-type q8_0 --pld -t 8 --tmax 8192 --chat \
+  --kv-type q8_0 --pld --threads 8 --tmax 8192 --chat \
   -p "Explain cache locality on ARMv9 CPUs." -n 128
 
 # Optional bounded Q8_0 KV ring + Direct-C NPU

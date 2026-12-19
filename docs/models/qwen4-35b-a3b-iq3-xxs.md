@@ -36,14 +36,14 @@ gunzip -c tripi_moe_qwen35-qwen4-35b_nl40_H2048_FF512_NE256_K8_split176.tnpu.gz 
 # Recommended: 8x A720 CPU + Q8_0 KV + Hybrid PLD+MTP (17.17* tok/s, 11.3 GiB RSS, 0.18 s load)
 ./build/tripi-cli \
   -m /path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
-  --kv-type q8_0 --mtp --pld -t 8 --tmax 8192 --chat \
+  --kv-type q8_0 --mtp --pld --threads 8 --tmax 8192 --chat \
   -p "Write a concise C binary search function." -n 128
 
 # Optional Direct-C NPU + Q8_0 KV + Hybrid PLD+MTP
 ./build/tripi-cli \
   -m /path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
   --npu-cache /path/to/qwen4-gsq-rco-npu \
-  --kv-type q8_0 --mtp --pld -t 8 --tmax 8192 --chat \
+  --kv-type q8_0 --mtp --pld --threads 8 --tmax 8192 --chat \
   -p "Write a concise C binary search function." -n 128
 ```
 

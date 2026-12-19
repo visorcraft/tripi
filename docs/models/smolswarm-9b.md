@@ -33,7 +33,7 @@ gunzip -c tripi_dense27b_smolswarm-9b_q4t_ff5632_attn4096_wo1536_hdmd0.tnpu.gz \
 # Recommended: 3-Way NPU + Mali-G720 GPU Head + Q8_0 KV + PLD (45.91 pp512, 9.15* GeoMean)
 ./build/tripi-cli -m /path/to/smolswarm-9b/SmolSwarm-9B-Q4_K_M.gguf \
   --npu-cache /path/to/smolswarm-9b/npu-q4t \
-  --gpu-head-frac 0.25 --kv-type q8_0 --pld -t 7 --tmax 32768 --chat \
+  --gpu-head-frac 0.25 --kv-type q8_0 --pld --threads 7 --tmax 32768 --chat \
   -p "Write a C function to reverse a linked list." -n 128
 
 # Multimodal OCR / VQA with mmproj-BF16.gguf
@@ -49,7 +49,7 @@ gunzip -c tripi_dense27b_smolswarm-9b_q4t_ff5632_attn4096_wo1536_hdmd0.tnpu.gz \
   --npu-cache /path/to/smolswarm-9b/npu-q4t \
   --alias qwen3.5-9b --jinja --kv-type q8_0 --tmax 32768 \
   --gpu-head-frac 0.25 --max-batch 4 --ctx-checkpoints 8 --pld --force-batch \
-  -t 7 --host 127.0.0.1 --port 8080
+  --threads 7 --host 127.0.0.1 --port 8080
 ```
 
 ## Mode & Speed Trade-Offs

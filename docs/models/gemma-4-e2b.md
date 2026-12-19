@@ -43,7 +43,7 @@ Gemma 4 E2B embeds its small 1D norm/scale vectors inside `tripi_gemma4_split.tn
 ./build/tripi-cli -m /path/to/gemma-4-E2B-it-Q8_0.gguf \
   --npu-cache /path/to/gemma4-e2b-npu-q4t \
   --drafter /path/to/gemma-4-E2B-it-dspark-Q8_0.gguf \
-  -t 7 --tmax 4096 --chat \
+  --threads 7 --tmax 4096 --chat \
   -p "Explain bounded KV caches in 3 bullet points." -n 128
 
 # Multimodal still-image or Linlon VPU hardware video VQA
@@ -59,7 +59,7 @@ Gemma 4 E2B embeds its small 1D norm/scale vectors inside `tripi_gemma4_split.tn
   --npu-cache /path/to/gemma4-e2b-npu-q4t \
   --drafter /path/to/gemma-4-E2B-it-dspark-Q8_0.gguf \
   --recall-dir ~/.cache/tripi/recall_db \
-  -t 7 --tmax 4096 --host 127.0.0.1 --port 8000
+  --threads 7 --tmax 4096 --host 127.0.0.1 --port 8000
 ```
 
 ## Mode & Speed Trade-Offs

@@ -35,13 +35,13 @@ gunzip -c tripi_moe_qwen35-qwen4-35b_nl40_H2048_FF512_NE256_K8_split112.tnpu.gz 
 ./build/tripi-cli \
   -m /path/to/Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf \
   --npu-cache /path/to/qwen4-35b-a3b-iq4nl-npu112 \
-  --kv-type q8_0 --mtp --pld -t 8 --tmax 8192 --chat \
+  --kv-type q8_0 --mtp --pld --threads 8 --tmax 8192 --chat \
   -p "Write a C11 ring buffer." -n 128
 
 # Low-RAM CPU-only + Hybrid MTP+PLD (0 MiB WBUF, 0.25 s load)
 ./build/tripi-cli \
   -m /path/to/Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf \
-  --kv-type q8_0 --mtp --pld -t 8 --tmax 8192 --chat \
+  --kv-type q8_0 --mtp --pld --threads 8 --tmax 8192 --chat \
   -p "Write a C11 ring buffer." -n 128
 ```
 

@@ -29,7 +29,7 @@
 ./build/tripi-cli -m /path/to/gpt-oss-120b-MXFP4.gguf \
   --stream --tstream /path/to/gpt-oss-120b_4k.tstream \
   --cache-gib 14 --io-backend 0 --prefetch-mode 2 \
-  -t 8 --tmax 4096 --chat \
+  --threads 8 --tmax 4096 --chat \
   -p "Explain how io_uring reduces syscall overhead for NVMe streaming." -n 128
 ```
 
@@ -39,7 +39,7 @@
 ./build/tripi-server -m /path/to/gpt-oss-120b-MXFP4.gguf \
   --stream --tstream /path/to/gpt-oss-120b_4k.tstream \
   --cache-gib 14 --io-backend 0 --prefetch-mode 2 \
-  -t 8 --tmax 4096 --host 127.0.0.1 --port 8000
+  --threads 8 --tmax 4096 --host 127.0.0.1 --port 8000
 ```
 
 ## Mode & Speed Trade-Offs
