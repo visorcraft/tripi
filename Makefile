@@ -289,8 +289,8 @@ $(BUILD_SAN)/tripi-test-san: $(SAN_OBJ)/tripi_test.o $(TEST_SAN_OBJS) $(SAN_OBJ)
 $(BUILD_SAN)/tripi-pack-stream-san: $(SAN_OBJ)/tripi_pack_stream.o $(SAN_OBJ)/tripi_io.o $(SAN_OBJ)/tripi_gguf.o $(SAN_OBJ)/tripi_hash.o $(SAN_OBJ)/tripi_json.o $(BUILD_SAN)/libtripi_v2.so | $(BUILD_SAN)
 	$(CC) $(SAN_FLAGS) $(SAN_OBJ)/tripi_pack_stream.o $(SAN_OBJ)/tripi_io.o $(SAN_OBJ)/tripi_gguf.o $(SAN_OBJ)/tripi_hash.o $(SAN_OBJ)/tripi_json.o -L$(BUILD_SAN) $(RPATH_FLAGS) -ltripi_v2 -lm -pthread -o $@
 
-$(BUILD_SAN)/tripi-pack-npu-san: $(SAN_OBJ)/tripi_pack_npu.o $(SAN_OBJ)/tripi_io.o $(SAN_OBJ)/tripi_gguf.o $(SAN_OBJ)/tripi_hash.o $(SAN_OBJ)/tripi_json.o $(BUILD_SAN)/libtripi_v2.so | $(BUILD_SAN)
-	$(CC) $(SAN_FLAGS) $(SAN_OBJ)/tripi_pack_npu.o $(SAN_OBJ)/tripi_io.o $(SAN_OBJ)/tripi_gguf.o $(SAN_OBJ)/tripi_hash.o $(SAN_OBJ)/tripi_json.o -L$(BUILD_SAN) $(RPATH_FLAGS) -ltripi_v2 -lm -pthread -o $@
+$(BUILD_SAN)/tripi-pack-npu-san: $(SAN_OBJ)/tripi_pack_npu.o $(SAN_OBJ)/tripi_io.o $(SAN_OBJ)/tripi_gguf.o $(SAN_OBJ)/tripi_safetensors.o $(SAN_OBJ)/tripi_hash.o $(SAN_OBJ)/tripi_json.o $(BUILD_SAN)/libtripi_v2.so | $(BUILD_SAN)
+	$(CC) $(SAN_FLAGS) $(SAN_OBJ)/tripi_pack_npu.o $(SAN_OBJ)/tripi_io.o $(SAN_OBJ)/tripi_gguf.o $(SAN_OBJ)/tripi_safetensors.o $(SAN_OBJ)/tripi_hash.o $(SAN_OBJ)/tripi_json.o -L$(BUILD_SAN) $(RPATH_FLAGS) -ltripi_v2 -lm -pthread -o $@
 
 $(BUILD_SAN)/tripi-build-tnpu-san: $(SAN_OBJ)/tripi_build_tnpu.o $(SAN_OBJ)/tripi_v3_asm.o $(SAN_OBJ)/tripi_g4_kernels.o $(SAN_OBJ)/tripi_gguf.o $(SAN_OBJ)/tripi_hash.o $(SAN_OBJ)/tripi_json.o $(BUILD_SAN)/libtripi_npu.so | $(BUILD_SAN)
 	$(CC) $(SAN_FLAGS) $(SAN_OBJ)/tripi_build_tnpu.o $(SAN_OBJ)/tripi_v3_asm.o $(SAN_OBJ)/tripi_g4_kernels.o $(SAN_OBJ)/tripi_gguf.o $(SAN_OBJ)/tripi_hash.o $(SAN_OBJ)/tripi_json.o -L$(BUILD_SAN) $(RPATH_FLAGS) -ltripi_npu -ldl -lm -pthread -o $@
@@ -341,6 +341,7 @@ sanitize: check-version $(SPVS) $(BUILD_SAN)/tripi-test-san $(BUILD_SAN)/tripi-p
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter glimmer_chat_template
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter glimmer_atem_parse_stream
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter anima_png_and_base64
+	$(SAN_ENV) TRIPI_MODELS_DIR=/nonexistent ./$(BUILD_SAN)/tripi-test-san --filter anima_dit_unit
 
 # ---- Install / Uninstall ----
 install: check-version $(SPVS) $(LIBS_SO) $(LIBS) $(BINS)

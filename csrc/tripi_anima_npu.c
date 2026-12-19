@@ -199,23 +199,18 @@ static int anima_run_graph(TriPiNpuAnima *npu, int layer, int mat_idx, int tile_
         }
     }
     if (!gd) return -2;
-    static const int MAT_SH[6] = { 0, 1, 1, 1, 2, 3 };
-    int s = MAT_SH[mat_idx];
-    size_t x_bytes = (size_t)tile_m * (size_t)npu->hdr.k_dim[s] * sizeof(float);
-    size_t y_bytes = (size_t)tile_m * (size_t)npu->hdr.n_npu[s] * sizeof(float);
-    anima_dc_clean(npu->info.va_x_in, x_bytes);
     for (uint32_t j = 0; j < gd->n_jobs; j++) {
         const TriPiNpuJobDesc *jb = &npu->jobs[gd->job_first + j];
         int rc = dev_submit_and_wait(&npu->dev, jb->tcb_bid, jb->tcb_off, jb->ntasks);
         if (rc != 0) return rc;
     }
-    anima_dc_inval(npu->info.va_y_out, y_bytes);
     return 0;
 }
 
 static void *anima_worker_loop(void *arg) {
     TriPiNpuAnima *npu = (TriPiNpuAnima *)arg;
-    int pin_cpu = npu_parse_pin_cpu(tripi_cpu_topo()->valid ? tripi_cpu_topo()->host : 0);
+    /* Pin async NPU ioctl/cache worker to an A520 efficiency core so all 8 A720 big cores stay 100% active */
+    int pin_cpu = npu_parse_pin_cpu(tripi_cpu_topo()->valid ? tripi_cpu_topo()->npu_helper : 1);
     if (pin_cpu >= 0) {
         cpu_set_t cs;
         CPU_ZERO(&cs);
@@ -474,6 +469,11 @@ int tripi_npu_anima_submit_async(TriPiNpuAnima *npu, int layer, int mat_idx, int
         mat_idx < 0 || mat_idx >= TRIPI_ANIMA_MAT_COUNT || tile_m <= 0) return -1;
     if (npu->dev.quarantined) return -2;
     if (anima_join(npu, NULL) != 0) return -2;
+    /* Clean x_in on the calling A720 core (where memcpy just populated L1/L2) before waking A520 ioctl thread */
+    static const int MAT_SH[6] = { 0, 1, 1, 1, 2, 3 };
+    int s = MAT_SH[mat_idx];
+    size_t x_bytes = (size_t)tile_m * (size_t)npu->hdr.k_dim[s] * sizeof(float);
+    anima_dc_clean(npu->info.va_x_in, x_bytes);
     pthread_mutex_lock(&npu->mu);
     npu->task_kind = 2;
     npu->task_layer = layer;
@@ -489,5 +489,11 @@ double tripi_npu_anima_wait(TriPiNpuAnima *npu) {
     if (!npu) return -1.0;
     double dt = 0.0;
     int err = anima_join(npu, &dt);
+    if (err == 0 && npu->task_mat >= 0 && npu->task_mat < TRIPI_ANIMA_MAT_COUNT && npu->task_tile > 0) {
+        static const int MAT_SH[6] = { 0, 1, 1, 1, 2, 3 };
+        int s = MAT_SH[npu->task_mat];
+        size_t y_bytes = (size_t)npu->task_tile * (size_t)npu->hdr.n_npu[s] * sizeof(float);
+        anima_dc_inval(npu->info.va_y_out, y_bytes);
+    }
     return (err == 0) ? dt : -1.0;
 }

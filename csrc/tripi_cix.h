@@ -355,6 +355,13 @@ int  tripi_gpu_anima_attn_run(
     const float *q_f32, const float *k_f32, const float *v_f32,
     uint32_t M, float scale, float *out_f32, double *out_ms
 );
+int  tripi_gpu_anima_attn_submit(
+    const float *q_f32, const float *k_f32, const float *v_f32,
+    uint32_t M, uint32_t first_head, uint32_t head_count, float scale
+);
+int  tripi_gpu_anima_attn_wait(
+    float *out_f32, uint32_t M, uint32_t first_head, uint32_t head_count
+);
 void tripi_gpu_anima_attn_free(void);
 
 #if defined(__GNUC__) || defined(__clang__)

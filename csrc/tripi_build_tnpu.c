@@ -3852,7 +3852,7 @@ int main(int argc, char **argv) {
 
     if (strcmp(mode, "anima") == 0) {
         int tl[TRIPI_NPU_ANIMA_MAX_TILES];
-        int nt = parse_int_csv(geoms_str ? geoms_str : "48,96,192", tl, TRIPI_NPU_ANIMA_MAX_TILES);
+        int nt = parse_int_csv(geoms_str ? geoms_str : "48,240,504", tl, TRIPI_NPU_ANIMA_MAX_TILES);
         if (nt <= 0) { fprintf(stderr, "invalid --geoms for anima\n"); return 1; }
         return build_anima_tnpu(cache_dir, tl, nt, use_gm) == 0 ? 0 : 1;
     }

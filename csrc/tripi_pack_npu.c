@@ -2551,7 +2551,7 @@ int main(int argc, char **argv) {
     int max_layers          = 0;
     int l_start = 0, l_end  = -1;
     int n_threads           = 8;
-    double npu_ratio        = 0.75;
+    double npu_ratio        = -1.0;
 
     for (int i = 1; i < argc; i++) {
         if ((strcmp(argv[i], "-m") == 0 || strcmp(argv[i], "--model") == 0 || strcmp(argv[i], "--safetensors") == 0) && i + 1 < argc) gguf_path = argv[++i];
@@ -2601,8 +2601,9 @@ int main(int argc, char **argv) {
     tripi_v2_init_pool(n_threads > 8 ? 8 : n_threads, CIX_CPUS);
 
     if (strcmp(mode, "anima-q8") == 0 || strcmp(mode, "anima-q4t") == 0) {
-        return run_anima_pack(gguf_path, out_dir, strcmp(mode, "anima-q4t") == 0,
-                              npu_ratio, l_start, l_end);
+        bool is_q4t = (strcmp(mode, "anima-q4t") == 0);
+        double eff_ratio = (npu_ratio >= 0.0) ? npu_ratio : (is_q4t ? 0.20 : 0.15);
+        return run_anima_pack(gguf_path, out_dir, is_q4t, eff_ratio, l_start, l_end);
     }
 
     TriPiGguf *g = tripi_gguf_open(gguf_path);

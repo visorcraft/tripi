@@ -3,9 +3,10 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
-// TriPi v1.7: Mali-G720 (Valhall) Bidirectional FP16 Flash-Attention for Anima DiT.
-// NH=16, HD=128, zero O(M^2) buffer, zero shared-memory / barrier stalls:
-// 16-lane subgroup per (query, head), 100% coalesced 128B/subgroup f16vec4 L2 loads.
+// TriPi v1.7: Mali-G720 (Valhall) Zero-Spill Head-Major FP16 Flash-Attention.
+// Layout: Q, K, V are head-major [head_count, M, HD] as f16vec4 (contiguous 256B/token).
+// 16-lane subgroup per (query, head): only 4 vec4 regs -> ZERO TLS register spill on PanVK,
+// native Valhall exp2(), supports cooperative GPU+CPU head-split via first_head/head_count.
 layout(local_size_x = 16) in;
 
 layout(std430, binding = 0) readonly  buffer QBuf { f16vec4 q_v4[]; };
@@ -17,19 +18,19 @@ layout(push_constant) uniform PC {
     uint  NH;
     uint  HD;
     uint  M;
-    float scale;
+    float scale_log2e;
     uint  q_off;
+    uint  first_head;
 };
 
 void main() {
-    uint lane  = gl_LocalInvocationID.x; // 0..15 (8 dims/lane for HD=128)
+    uint lane  = gl_LocalInvocationID.x;
     uint q_idx = q_off + gl_WorkGroupID.x;
-    uint h     = gl_WorkGroupID.y;
+    uint h_loc = gl_WorkGroupID.y;
     if (q_idx >= M) return;
 
-    uint stride = NH * 32u; // HD=128 -> 32 f16vec4s
-    uint h_off  = h * 32u;
-    uint q_base = q_idx * stride + h_off;
+    uint h_base = h_loc * M * 32u;
+    uint q_base = h_base + q_idx * 32u;
 
     vec4 q0 = vec4(q_v4[q_base + lane]);
     vec4 q1 = vec4(q_v4[q_base + 16u + lane]);
@@ -39,21 +40,21 @@ void main() {
     float l_run = 0.0;
 
     for (uint pos = 0u; pos < M; pos++) {
-        uint kv_base = pos * stride + h_off;
-        vec4 k0 = vec4(k_v4[kv_base + lane]);
-        vec4 k1 = vec4(k_v4[kv_base + 16u + lane]);
-        float dot_part = dot(q0, k0) + dot(q1, k1);
-        float score = subgroupAdd(dot_part) * scale;
+        uint kb = h_base + pos * 32u;
+        vec4 k0 = vec4(k_v4[kb + lane]);
+        vec4 k1 = vec4(k_v4[kb + 16u + lane]);
+        float score = subgroupAdd(dot(q0, k0) + dot(q1, k1)) * scale_log2e;
         float new_m = max(m_run, score);
-        float alpha = (l_run > 0.0) ? exp(m_run - new_m) : 0.0;
-        float e     = exp(score - new_m);
-        a0 = a0 * alpha + e * vec4(v_v4[kv_base + lane]);
-        a1 = a1 * alpha + e * vec4(v_v4[kv_base + 16u + lane]);
+        float alpha = (l_run > 0.0) ? exp2(m_run - new_m) : 0.0;
+        float e     = exp2(score - new_m);
+        a0 = a0 * alpha + e * vec4(v_v4[kb + lane]);
+        a1 = a1 * alpha + e * vec4(v_v4[kb + 16u + lane]);
         m_run = new_m;
         l_run = l_run * alpha + e;
     }
 
     float inv_l = (l_run > 0.0) ? (1.0 / l_run) : 0.0;
-    o_v4[q_base + lane]       = a0 * inv_l;
-    o_v4[q_base + 16u + lane] = a1 * inv_l;
+    uint o_base = h_base + q_idx * 32u;
+    o_v4[o_base + lane]       = a0 * inv_l;
+    o_v4[o_base + 16u + lane] = a1 * inv_l;
 }

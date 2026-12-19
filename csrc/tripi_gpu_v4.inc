@@ -920,6 +920,7 @@ typedef struct {
     uint32_t NH, HD, M;
     float    scale;
     uint32_t q_off;
+    uint32_t first_head;
 } GAnimaAttnPC;
 
 void tripi_gpu_anima_attn_free(void) {
@@ -975,60 +976,92 @@ int tripi_gpu_anima_attn_init(const char *spv_dir, uint32_t NH, uint32_t HD, uin
     return 0;
 }
 
+int tripi_gpu_anima_attn_submit(
+    const float *q_f32, const float *k_f32, const float *v_f32,
+    uint32_t M, uint32_t first_head, uint32_t head_count, float scale
+) {
+    if (!G_ANIMA_ATTN.ready || !q_f32 || !k_f32 || !v_f32 ||
+        M == 0 || M > G_ANIMA_ATTN.max_M || head_count == 0 ||
+        first_head + head_count > G_ANIMA_ATTN.NH) return -1;
+
+    const uint32_t NH = G_ANIMA_ATTN.NH;
+    const uint32_t HD = G_ANIMA_ATTN.HD;
+    __fp16 *qd = (__fp16 *)G_ANIMA_ATTN.b_q.map;
+    __fp16 *kd = (__fp16 *)G_ANIMA_ATTN.b_k.map;
+    __fp16 *vd = (__fp16 *)G_ANIMA_ATTN.b_v.map;
+
+    /* Transpose only [first_head .. first_head+head_count) -> contiguous head-major FP16 */
+    for (uint32_t m = 0; m < M; m++) {
+        for (uint32_t hl = 0; hl < head_count; hl++) {
+            uint32_t h = first_head + hl;
+            const float *qs = q_f32 + ((size_t)m * NH + h) * HD;
+            const float *ks = k_f32 + ((size_t)m * NH + h) * HD;
+            const float *vs = v_f32 + ((size_t)m * NH + h) * HD;
+            __fp16 *qt = qd + ((size_t)hl * M + m) * HD;
+            __fp16 *kt = kd + ((size_t)hl * M + m) * HD;
+            __fp16 *vt = vd + ((size_t)hl * M + m) * HD;
+            for (uint32_t d = 0; d < HD; d += 8u) {
+                vst1q_f16(qt + d, vcombine_f16(vcvt_f16_f32(vld1q_f32(qs + d)), vcvt_f16_f32(vld1q_f32(qs + d + 4u))));
+                vst1q_f16(kt + d, vcombine_f16(vcvt_f16_f32(vld1q_f32(ks + d)), vcvt_f16_f32(vld1q_f32(ks + d + 4u))));
+                vst1q_f16(vt + d, vcombine_f16(vcvt_f16_f32(vld1q_f32(vs + d)), vcvt_f16_f32(vld1q_f32(vs + d + 4u))));
+            }
+        }
+    }
+
+    const float scale_log2e = scale * 1.4426950408889634f;
+    VkCommandBufferBeginInfo bi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    VK_CHECK_RET(vkBeginCommandBuffer(G_ANIMA_ATTN.cb, &bi));
+    GAnimaAttnPC pc = { NH, HD, M, scale_log2e, 0u, first_head };
+    vkCmdBindPipeline(G_ANIMA_ATTN.cb, VK_PIPELINE_BIND_POINT_COMPUTE, G_ANIMA_ATTN.p_attn.pipe);
+    vkCmdBindDescriptorSets(G_ANIMA_ATTN.cb, VK_PIPELINE_BIND_POINT_COMPUTE, G_ANIMA_ATTN.p_attn.pl,
+                            0, 1, &G_ANIMA_ATTN.p_attn.ds, 0, NULL);
+    vkCmdPushConstants(G_ANIMA_ATTN.cb, G_ANIMA_ATTN.p_attn.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(G_ANIMA_ATTN.cb, M, head_count, 1);
+    VK_CHECK_RET(vkEndCommandBuffer(G_ANIMA_ATTN.cb));
+
+    vkResetFences(S.dev, 1, &G_ANIMA_ATTN.fence);
+    VkSubmitInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &G_ANIMA_ATTN.cb,
+    };
+    VK_CHECK_RET(vkQueueSubmit(S.q, 1, &si, G_ANIMA_ATTN.fence));
+    return 0;
+}
+
+int tripi_gpu_anima_attn_wait(
+    float *out_f32, uint32_t M, uint32_t first_head, uint32_t head_count
+) {
+    if (!G_ANIMA_ATTN.ready || !out_f32) return -1;
+    VkResult wr = vkWaitForFences(S.dev, 1, &G_ANIMA_ATTN.fence, VK_TRUE, 10000000000ULL);
+    if (wr != VK_SUCCESS) return -2;
+
+    const uint32_t NH = G_ANIMA_ATTN.NH;
+    const uint32_t HD = G_ANIMA_ATTN.HD;
+    const float *src = (const float *)G_ANIMA_ATTN.b_out.map;
+    for (uint32_t m = 0; m < M; m++) {
+        for (uint32_t hl = 0; hl < head_count; hl++) {
+            uint32_t h = first_head + hl;
+            memcpy(out_f32 + ((size_t)m * NH + h) * HD,
+                   src + ((size_t)hl * M + m) * HD,
+                   HD * sizeof(float));
+        }
+    }
+    return 0;
+}
+
 int tripi_gpu_anima_attn_run(
     const float *q_f32, const float *k_f32, const float *v_f32,
     uint32_t M, float scale, float *out_f32, double *out_ms
 ) {
     if (!G_ANIMA_ATTN.ready || !q_f32 || !k_f32 || !v_f32 || !out_f32 ||
         M == 0 || M > G_ANIMA_ATTN.max_M) return -1;
-
     double t0 = now_s() * 1e3;
-    const size_t elems = (size_t)M * G_ANIMA_ATTN.NH * G_ANIMA_ATTN.HD;
-    __fp16 *qd = (__fp16 *)G_ANIMA_ATTN.b_q.map;
-    __fp16 *kd = (__fp16 *)G_ANIMA_ATTN.b_k.map;
-    __fp16 *vd = (__fp16 *)G_ANIMA_ATTN.b_v.map;
-
-    size_t i = 0;
-    for (; i + 8u <= elems; i += 8u) {
-        vst1q_f16(qd + i, vcombine_f16(vcvt_f16_f32(vld1q_f32(q_f32 + i)), vcvt_f16_f32(vld1q_f32(q_f32 + i + 4u))));
-        vst1q_f16(kd + i, vcombine_f16(vcvt_f16_f32(vld1q_f32(k_f32 + i)), vcvt_f16_f32(vld1q_f32(k_f32 + i + 4u))));
-        vst1q_f16(vd + i, vcombine_f16(vcvt_f16_f32(vld1q_f32(v_f32 + i)), vcvt_f16_f32(vld1q_f32(v_f32 + i + 4u))));
-    }
-    for (; i < elems; i++) {
-        qd[i] = (__fp16)q_f32[i];
-        kd[i] = (__fp16)k_f32[i];
-        vd[i] = (__fp16)v_f32[i];
-    }
-
-    /* Submit in query chunks of <= 512 so every dispatch stays well under PanVK TDR timeout */
-    const uint32_t q_chunk = 512u;
-    for (uint32_t q0 = 0; q0 < M; q0 += q_chunk) {
-        uint32_t qc = (M - q0 < q_chunk) ? (M - q0) : q_chunk;
-        VkCommandBufferBeginInfo bi = {
-            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-        };
-        VK_CHECK_RET(vkBeginCommandBuffer(G_ANIMA_ATTN.cb, &bi));
-        GAnimaAttnPC pc = { G_ANIMA_ATTN.NH, G_ANIMA_ATTN.HD, M, scale, q0 };
-        vkCmdBindPipeline(G_ANIMA_ATTN.cb, VK_PIPELINE_BIND_POINT_COMPUTE, G_ANIMA_ATTN.p_attn.pipe);
-        vkCmdBindDescriptorSets(G_ANIMA_ATTN.cb, VK_PIPELINE_BIND_POINT_COMPUTE, G_ANIMA_ATTN.p_attn.pl,
-                                0, 1, &G_ANIMA_ATTN.p_attn.ds, 0, NULL);
-        vkCmdPushConstants(G_ANIMA_ATTN.cb, G_ANIMA_ATTN.p_attn.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-        vkCmdDispatch(G_ANIMA_ATTN.cb, qc, G_ANIMA_ATTN.NH, 1);
-        VK_CHECK_RET(vkEndCommandBuffer(G_ANIMA_ATTN.cb));
-
-        vkResetFences(S.dev, 1, &G_ANIMA_ATTN.fence);
-        VkSubmitInfo si = {
-            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-            .commandBufferCount = 1,
-            .pCommandBuffers = &G_ANIMA_ATTN.cb,
-        };
-        VK_CHECK_RET(vkQueueSubmit(S.q, 1, &si, G_ANIMA_ATTN.fence));
-        VkResult wr = vkWaitForFences(S.dev, 1, &G_ANIMA_ATTN.fence, VK_TRUE, 10000000000ULL);
-        if (wr != VK_SUCCESS) return -2;
-    }
-
-    memcpy(out_f32, G_ANIMA_ATTN.b_out.map, elems * sizeof(float));
+    if (tripi_gpu_anima_attn_submit(q_f32, k_f32, v_f32, M, 0u, G_ANIMA_ATTN.NH, scale) != 0) return -2;
+    if (tripi_gpu_anima_attn_wait(out_f32, M, 0u, G_ANIMA_ATTN.NH) != 0) return -3;
     if (out_ms) *out_ms = now_s() * 1e3 - t0;
     return 0;
 }

@@ -16,6 +16,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "tripi_anima.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -25,25 +27,11 @@ extern "C" {
 #define TRIPI_ANIMA_FF_SIZE        8192
 #define TRIPI_ANIMA_NUM_HEADS      16
 #define TRIPI_ANIMA_HEAD_DIM       128
-#define TRIPI_ANIMA_TEXT_DIM       1024
 #define TRIPI_ANIMA_ADALN_DIM      256
 #define TRIPI_ANIMA_IN_CHANNELS    16
 #define TRIPI_ANIMA_OUT_CHANNELS   16
 #define TRIPI_ANIMA_PATCH_H        2
 #define TRIPI_ANIMA_PATCH_W        2
-
-enum {
-    TRIPI_ANIMA_QUANT_Q8   = 0,
-    TRIPI_ANIMA_QUANT_Q4   = 1,
-    TRIPI_ANIMA_QUANT_BF16 = 2,
-};
-
-enum {
-    TRIPI_ANIMA_SAMPLER_EULER   = 0,
-    TRIPI_ANIMA_SAMPLER_DPMPP2M = 1,
-};
-
-typedef struct TriPiAnimaDit TriPiAnimaDit;
 
 typedef struct {
     int   width;            /* Output image width (divisible by 16, e.g. 512 or 896) */
@@ -113,7 +101,7 @@ int  tripi_anima_dit_forward(
  * precomputed cross-attention K/V cache, FlowMatch Euler or DPM++ 2M, and opt-in TeaCache.
  * latents_io: [16, height/8, width/8] FP32 buffer (initialized from seed if params->init_noise != 0).
  * cond_embeds: [ctx_len, 1024] FP32; uncond_embeds: [ctx_len, 1024] FP32 (or NULL -> all zeros). */
-int  tripi_anima_dit_denoise(
+int  tripi_anima_dit_denoise_ex(
     TriPiAnimaDit             *dit,
     const TriPiAnimaDitParams *params,
     const float               *cond_embeds,

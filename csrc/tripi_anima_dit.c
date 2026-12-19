@@ -14,6 +14,7 @@
 #define _GNU_SOURCE
 #include "tripi_anima_dit.h"
 #include "tripi_anima_npu.h"
+#include "tripi_png.h"
 #include "tripi_safetensors.h"
 #include "tripi_v2.h"
 #include "tripi_cpu_topo.h"
@@ -29,6 +30,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
 
@@ -275,9 +277,9 @@ static void quant_pack_q4t_f32(const float *w_f32, int N, int K, uint8_t *dst) {
 
 typedef struct {
     const uint8_t *w;
-    const int8_t  *xq;    /* [M, K] quantized int8 */
-    const float   *xs;    /* [M, K/128] float scales */
-    const int32_t *xsum;  /* [M, K/128] sum of xq in each 128-group (for -8 offset) */
+    const int8_t  *xq;    /* Packed USMMLA pairs: [n_pairs, nb_k, 4, 64] bytes */
+    const float   *xs;    /* [M_even, K/128] float scales */
+    const int32_t *xsum;  /* [M_even, K/128] sum of xq in each 128-group (for -8 offset) */
     float         *y;     /* [M, y_stride] */
     int            N, K, M, y_stride;
 } Q4tGemmCtx;
@@ -286,61 +288,131 @@ static void q4t_gemm_task(int tid, int nt, void *arg) {
     const Q4tGemmCtx *c = (const Q4tGemmCtx *)arg;
     const int N4 = c->N / 4;
     const int nb_k = c->K / 128;
+    const int n_pairs = (c->M + 1) / 2;
     const int g0 = (tid * N4) / nt;
     const int g1 = ((tid + 1) * N4) / nt;
     const uint8x16_t mask_lo = vdupq_n_u8(0x0Fu);
-    const int8x16_t  bias8   = vdupq_n_s8(8);
 
-    /* Process 4 rows simultaneously per weight block load (4x weight reuse!) */
+    /* Process 4 token-pairs (8 tokens) x 4 output rows in NEON registers (zero spills, vectorized dequant) */
     for (int g = g0; g < g1; g++) {
         const uint8_t *w_g = c->w + (size_t)g * (size_t)nb_k * Q4T_BLK_BYTES;
         int n_base = g * 4;
-        for (int m0 = 0; m0 < c->M; m0 += 4) {
-            int mc = (c->M - m0 < 4) ? (c->M - m0) : 4;
-            float acc[4][4];
-            memset(acc, 0, sizeof(acc));
+        for (int p0 = 0; p0 < n_pairs; p0 += 4) {
+            int pc = (n_pairs - p0 < 4) ? (n_pairs - p0) : 4;
+            float32x4_t f01_0 = vdupq_n_f32(0.0f), f23_0 = vdupq_n_f32(0.0f);
+            float32x4_t f01_1 = vdupq_n_f32(0.0f), f23_1 = vdupq_n_f32(0.0f);
+            float32x4_t f01_2 = vdupq_n_f32(0.0f), f23_2 = vdupq_n_f32(0.0f);
+            float32x4_t f01_3 = vdupq_n_f32(0.0f), f23_3 = vdupq_n_f32(0.0f);
 
             for (int bk = 0; bk < nb_k; bk++) {
                 const uint8_t  *blk = w_g + (size_t)bk * Q4T_BLK_BYTES;
+                if (bk + 1 < nb_k) __builtin_prefetch(blk + Q4T_BLK_BYTES, 0, 0);
                 const uint16_t *sc  = (const uint16_t *)blk;
                 const uint8_t  *qs  = blk + 8;
                 float ws0 = f16_bits_to_f32(sc[0]);
                 float ws1 = f16_bits_to_f32(sc[1]);
                 float ws2 = f16_bits_to_f32(sc[2]);
                 float ws3 = f16_bits_to_f32(sc[3]);
+                float32x4_t vws01 = { ws0, ws0, ws1, ws1 };
+                float32x4_t vws23 = { ws2, ws2, ws3, ws3 };
 
-                /* Unpack 4 weight rows x 128 int8 ONCE and reuse across all mc rows */
-                int8x16_t wl[4][4], wh[4][4];
-                for (int r = 0; r < 4; r++) {
-                    const uint8_t *qr = qs + (size_t)r * 64u;
-                    for (int ji = 0; ji < 4; ji++) {
-                        uint8x16_t b = vld1q_u8(qr + ji * 16);
-                        wl[r][ji] = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(b, mask_lo)), bias8);
-                        wh[r][ji] = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(b, 4)), bias8);
+                int32x4_t a01_0 = vdupq_n_s32(0), a23_0 = vdupq_n_s32(0);
+                int32x4_t a01_1 = vdupq_n_s32(0), a23_1 = vdupq_n_s32(0);
+                int32x4_t a01_2 = vdupq_n_s32(0), a23_2 = vdupq_n_s32(0);
+                int32x4_t a01_3 = vdupq_n_s32(0), a23_3 = vdupq_n_s32(0);
+
+                const int8_t *xp0 = c->xq + ((size_t)(p0 + 0) * (size_t)nb_k + (size_t)bk) * 256u;
+                const int8_t *xp1 = (pc > 1) ? c->xq + ((size_t)(p0 + 1) * (size_t)nb_k + (size_t)bk) * 256u : xp0;
+                const int8_t *xp2 = (pc > 2) ? c->xq + ((size_t)(p0 + 2) * (size_t)nb_k + (size_t)bk) * 256u : xp0;
+                const int8_t *xp3 = (pc > 3) ? c->xq + ((size_t)(p0 + 3) * (size_t)nb_k + (size_t)bk) * 256u : xp0;
+
+                for (int ji = 0; ji < 4; ji++) {
+                    uint8x16_t b0 = vld1q_u8(qs + 0 * 64 + ji * 16);
+                    uint8x16_t b1 = vld1q_u8(qs + 1 * 64 + ji * 16);
+                    uint8x16_t b2 = vld1q_u8(qs + 2 * 64 + ji * 16);
+                    uint8x16_t b3 = vld1q_u8(qs + 3 * 64 + ji * 16);
+
+                    uint8x16_t l0 = vandq_u8(b0, mask_lo), h0 = vshrq_n_u8(b0, 4);
+                    uint8x16_t l1 = vandq_u8(b1, mask_lo), h1 = vshrq_n_u8(b1, 4);
+                    uint8x16_t l2 = vandq_u8(b2, mask_lo), h2 = vshrq_n_u8(b2, 4);
+                    uint8x16_t l3 = vandq_u8(b3, mask_lo), h3 = vshrq_n_u8(b3, 4);
+
+                    uint8x16_t w01_0 = vcombine_u8(vget_low_u8(l0),  vget_low_u8(l1));
+                    uint8x16_t w01_1 = vcombine_u8(vget_high_u8(l0), vget_high_u8(l1));
+                    uint8x16_t w01_2 = vcombine_u8(vget_low_u8(h0),  vget_low_u8(h1));
+                    uint8x16_t w01_3 = vcombine_u8(vget_high_u8(h0), vget_high_u8(h1));
+
+                    uint8x16_t w23_0 = vcombine_u8(vget_low_u8(l2),  vget_low_u8(l3));
+                    uint8x16_t w23_1 = vcombine_u8(vget_high_u8(l2), vget_high_u8(l3));
+                    uint8x16_t w23_2 = vcombine_u8(vget_low_u8(h2),  vget_low_u8(h3));
+                    uint8x16_t w23_3 = vcombine_u8(vget_high_u8(h2), vget_high_u8(h3));
+
+                    size_t off = (size_t)ji * 64u;
+                    int8x16_t x0 = vld1q_s8(xp0 + off + 0),  x1 = vld1q_s8(xp0 + off + 16);
+                    int8x16_t x2 = vld1q_s8(xp0 + off + 32), x3 = vld1q_s8(xp0 + off + 48);
+                    a01_0 = vusmmlaq_s32(a01_0, w01_0, x0); a23_0 = vusmmlaq_s32(a23_0, w23_0, x0);
+                    a01_0 = vusmmlaq_s32(a01_0, w01_1, x1); a23_0 = vusmmlaq_s32(a23_0, w23_1, x1);
+                    a01_0 = vusmmlaq_s32(a01_0, w01_2, x2); a23_0 = vusmmlaq_s32(a23_0, w23_2, x2);
+                    a01_0 = vusmmlaq_s32(a01_0, w01_3, x3); a23_0 = vusmmlaq_s32(a23_0, w23_3, x3);
+
+                    if (pc > 1) {
+                        x0 = vld1q_s8(xp1 + off + 0);  x1 = vld1q_s8(xp1 + off + 16);
+                        x2 = vld1q_s8(xp1 + off + 32); x3 = vld1q_s8(xp1 + off + 48);
+                        a01_1 = vusmmlaq_s32(a01_1, w01_0, x0); a23_1 = vusmmlaq_s32(a23_1, w23_0, x0);
+                        a01_1 = vusmmlaq_s32(a01_1, w01_1, x1); a23_1 = vusmmlaq_s32(a23_1, w23_1, x1);
+                        a01_1 = vusmmlaq_s32(a01_1, w01_2, x2); a23_1 = vusmmlaq_s32(a23_1, w23_2, x2);
+                        a01_1 = vusmmlaq_s32(a01_1, w01_3, x3); a23_1 = vusmmlaq_s32(a23_1, w23_3, x3);
+                    }
+                    if (pc > 2) {
+                        x0 = vld1q_s8(xp2 + off + 0);  x1 = vld1q_s8(xp2 + off + 16);
+                        x2 = vld1q_s8(xp2 + off + 32); x3 = vld1q_s8(xp2 + off + 48);
+                        a01_2 = vusmmlaq_s32(a01_2, w01_0, x0); a23_2 = vusmmlaq_s32(a23_2, w23_0, x0);
+                        a01_2 = vusmmlaq_s32(a01_2, w01_1, x1); a23_2 = vusmmlaq_s32(a23_2, w23_1, x1);
+                        a01_2 = vusmmlaq_s32(a01_2, w01_2, x2); a23_2 = vusmmlaq_s32(a23_2, w23_2, x2);
+                        a01_2 = vusmmlaq_s32(a01_2, w01_3, x3); a23_2 = vusmmlaq_s32(a23_2, w23_3, x3);
+                    }
+                    if (pc > 3) {
+                        x0 = vld1q_s8(xp3 + off + 0);  x1 = vld1q_s8(xp3 + off + 16);
+                        x2 = vld1q_s8(xp3 + off + 32); x3 = vld1q_s8(xp3 + off + 48);
+                        a01_3 = vusmmlaq_s32(a01_3, w01_0, x0); a23_3 = vusmmlaq_s32(a23_3, w23_0, x0);
+                        a01_3 = vusmmlaq_s32(a01_3, w01_1, x1); a23_3 = vusmmlaq_s32(a23_3, w23_1, x1);
+                        a01_3 = vusmmlaq_s32(a01_3, w01_2, x2); a23_3 = vusmmlaq_s32(a23_3, w23_2, x2);
+                        a01_3 = vusmmlaq_s32(a01_3, w01_3, x3); a23_3 = vusmmlaq_s32(a23_3, w23_3, x3);
                     }
                 }
 
-                for (int mi = 0; mi < mc; mi++) {
-                    const int8_t *x0 = c->xq + (size_t)(m0 + mi) * (size_t)c->K + (size_t)bk * 128u;
-                    float xscale = c->xs[(size_t)(m0 + mi) * (size_t)nb_k + (size_t)bk];
-                    int32x4_t d0 = vdupq_n_s32(0), d1 = vdupq_n_s32(0);
-                    int32x4_t d2 = vdupq_n_s32(0), d3 = vdupq_n_s32(0);
-                    for (int ji = 0; ji < 4; ji++) {
-                        int8x16x2_t xv = vld2q_s8(x0 + ji * 32);
-                        d0 = vdotq_s32(d0, wl[0][ji], xv.val[0]); d0 = vdotq_s32(d0, wh[0][ji], xv.val[1]);
-                        d1 = vdotq_s32(d1, wl[1][ji], xv.val[0]); d1 = vdotq_s32(d1, wh[1][ji], xv.val[1]);
-                        d2 = vdotq_s32(d2, wl[2][ji], xv.val[0]); d2 = vdotq_s32(d2, wh[2][ji], xv.val[1]);
-                        d3 = vdotq_s32(d3, wl[3][ji], xv.val[0]); d3 = vdotq_s32(d3, wh[3][ji], xv.val[1]);
-                    }
-                    acc[mi][0] += (float)vaddvq_s32(d0) * (ws0 * xscale);
-                    acc[mi][1] += (float)vaddvq_s32(d1) * (ws1 * xscale);
-                    acc[mi][2] += (float)vaddvq_s32(d2) * (ws2 * xscale);
-                    acc[mi][3] += (float)vaddvq_s32(d3) * (ws3 * xscale);
-                }
+                #define Q4T_ACC_PAIR(PI, A01, A23, F01, F23) do { \
+                    int _m0 = (p0 + (PI)) * 2; \
+                    float _s0 = c->xs[(size_t)_m0 * (size_t)nb_k + (size_t)bk]; \
+                    float _s1 = c->xs[(size_t)(_m0 + 1) * (size_t)nb_k + (size_t)bk]; \
+                    int32_t _b0 = 8 * c->xsum[(size_t)_m0 * (size_t)nb_k + (size_t)bk]; \
+                    int32_t _b1 = 8 * c->xsum[(size_t)(_m0 + 1) * (size_t)nb_k + (size_t)bk]; \
+                    int32x4_t _vb = { _b0, _b1, _b0, _b1 }; \
+                    float32x4_t _vs = { _s0, _s1, _s0, _s1 }; \
+                    F01 = vfmaq_f32(F01, vcvtq_f32_s32(vsubq_s32(A01, _vb)), vmulq_f32(vws01, _vs)); \
+                    F23 = vfmaq_f32(F23, vcvtq_f32_s32(vsubq_s32(A23, _vb)), vmulq_f32(vws23, _vs)); \
+                } while (0)
+
+                Q4T_ACC_PAIR(0, a01_0, a23_0, f01_0, f23_0);
+                if (pc > 1) Q4T_ACC_PAIR(1, a01_1, a23_1, f01_1, f23_1);
+                if (pc > 2) Q4T_ACC_PAIR(2, a01_2, a23_2, f01_2, f23_2);
+                if (pc > 3) Q4T_ACC_PAIR(3, a01_3, a23_3, f01_3, f23_3);
+                #undef Q4T_ACC_PAIR
             }
-            for (int mi = 0; mi < mc; mi++) {
-                float *ym = c->y + (size_t)(m0 + mi) * (size_t)c->y_stride + n_base;
-                ym[0] = acc[mi][0]; ym[1] = acc[mi][1]; ym[2] = acc[mi][2]; ym[3] = acc[mi][3];
+
+            float32x4_t f01s[4] = { f01_0, f01_1, f01_2, f01_3 };
+            float32x4_t f23s[4] = { f23_0, f23_1, f23_2, f23_3 };
+            for (int pi = 0; pi < pc; pi++) {
+                float u01[4], u23[4];
+                vst1q_f32(u01, f01s[pi]);
+                vst1q_f32(u23, f23s[pi]);
+                int m0 = (p0 + pi) * 2;
+                float *y0 = c->y + (size_t)m0 * (size_t)c->y_stride + n_base;
+                y0[0] = u01[0]; y0[1] = u01[2]; y0[2] = u23[0]; y0[3] = u23[2];
+                if (m0 + 1 < c->M) {
+                    float *y1 = c->y + (size_t)(m0 + 1) * (size_t)c->y_stride + n_base;
+                    y1[0] = u01[1]; y1[1] = u01[3]; y1[2] = u23[1]; y1[3] = u23[3];
+                }
             }
         }
     }
@@ -350,38 +422,71 @@ typedef struct {
     const float *x;
     int8_t      *xq;
     float       *xs;
+    int32_t     *xsum;
     int          M, K;
 } Q4tQuantActCtx;
+
+static inline void q4t_quant_one_group(const float *src, int8_t dst[128],
+                                       float *out_s, int32_t *out_sum) {
+    float32x4_t vmax = vdupq_n_f32(0.0f);
+    for (int i = 0; i < 128; i += 4) {
+        vmax = vmaxq_f32(vmax, vabsq_f32(vld1q_f32(src + i)));
+    }
+    float amax = vmaxvq_f32(vmax);
+    float s = (amax > 1e-12f) ? (amax / 127.0f) : 0.0f;
+    float inv_s = (s > 1e-12f) ? (1.0f / s) : 0.0f;
+    *out_s = s;
+    float32x4_t vinv = vdupq_n_f32(inv_s);
+    int32_t sum = 0;
+    for (int i = 0; i < 128; i += 16) {
+        int32x4_t q0 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(src + i +  0), vinv));
+        int32x4_t q1 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(src + i +  4), vinv));
+        int32x4_t q2 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(src + i +  8), vinv));
+        int32x4_t q3 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(src + i + 12), vinv));
+        int16x8_t p0 = vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1));
+        int16x8_t p1 = vcombine_s16(vqmovn_s32(q2), vqmovn_s32(q3));
+        int8x16_t qb = vcombine_s8(vqmovn_s16(p0), vqmovn_s16(p1));
+        vst1q_s8(dst + i, qb);
+        sum += (int32_t)vaddlvq_s8(qb);
+    }
+    *out_sum = sum;
+}
 
 static void q4t_quant_act_task(int tid, int nt, void *arg) {
     const Q4tQuantActCtx *c = (const Q4tQuantActCtx *)arg;
     const int nb_k = c->K / 128;
-    const int m0 = (tid * c->M) / nt;
-    const int m1 = ((tid + 1) * c->M) / nt;
-    for (int m = m0; m < m1; m++) {
-        const float *xm = c->x + (size_t)m * (size_t)c->K;
-        int8_t *xqm = c->xq + (size_t)m * (size_t)c->K;
-        float  *xsm = c->xs + (size_t)m * (size_t)nb_k;
+    const int n_pairs = (c->M + 1) / 2;
+    const int p0 = (tid * n_pairs) / nt;
+    const int p1 = ((tid + 1) * n_pairs) / nt;
+    int8_t q0[128], q1[128];
+    for (int p = p0; p < p1; p++) {
+        int m0 = 2 * p;
+        int m1 = (m0 + 1 < c->M) ? (m0 + 1) : m0;
+        const float *xm0 = c->x + (size_t)m0 * (size_t)c->K;
+        const float *xm1 = c->x + (size_t)m1 * (size_t)c->K;
         for (int bk = 0; bk < nb_k; bk++) {
-            const float *src = xm + (size_t)bk * 128;
-            float32x4_t vmax = vdupq_n_f32(0.0f);
-            for (int i = 0; i < 128; i += 4) {
-                vmax = vmaxq_f32(vmax, vabsq_f32(vld1q_f32(src + i)));
+            float s0 = 0.0f, s1 = 0.0f;
+            int32_t sum0 = 0, sum1 = 0;
+            q4t_quant_one_group(xm0 + (size_t)bk * 128, q0, &s0, &sum0);
+            if (m0 + 1 < c->M) {
+                q4t_quant_one_group(xm1 + (size_t)bk * 128, q1, &s1, &sum1);
+            } else {
+                memset(q1, 0, sizeof(q1));
             }
-            float amax = vmaxvq_f32(vmax);
-            float s = (amax > 1e-12f) ? (amax / 127.0f) : 0.0f;
-            float inv_s = (s > 1e-12f) ? (1.0f / s) : 0.0f;
-            xsm[bk] = s;
-            float32x4_t vinv = vdupq_n_f32(inv_s);
-            int8_t *dst = xqm + (size_t)bk * 128;
-            for (int i = 0; i < 128; i += 16) {
-                int32x4_t q0 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(src + i +  0), vinv));
-                int32x4_t q1 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(src + i +  4), vinv));
-                int32x4_t q2 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(src + i +  8), vinv));
-                int32x4_t q3 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(src + i + 12), vinv));
-                int16x8_t p0 = vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1));
-                int16x8_t p1 = vcombine_s16(vqmovn_s32(q2), vqmovn_s32(q3));
-                vst1q_s8(dst + i, vcombine_s8(vqmovn_s16(p0), vqmovn_s16(p1)));
+            c->xs[(size_t)(2 * p + 0) * (size_t)nb_k + (size_t)bk] = s0;
+            c->xs[(size_t)(2 * p + 1) * (size_t)nb_k + (size_t)bk] = s1;
+            c->xsum[(size_t)(2 * p + 0) * (size_t)nb_k + (size_t)bk] = sum0;
+            c->xsum[(size_t)(2 * p + 1) * (size_t)nb_k + (size_t)bk] = sum1;
+
+            int8_t *dst_blk = c->xq + ((size_t)p * (size_t)nb_k + (size_t)bk) * 256u;
+            for (int ji = 0; ji < 4; ji++) {
+                int8x16x2_t e0 = vld2q_s8(q0 + ji * 32);
+                int8x16x2_t e1 = vld2q_s8(q1 + ji * 32);
+                int8_t *dp = dst_blk + (size_t)ji * 64u;
+                vst1q_s8(dp +  0, vcombine_s8(vget_low_s8(e0.val[0]),  vget_low_s8(e1.val[0])));
+                vst1q_s8(dp + 16, vcombine_s8(vget_high_s8(e0.val[0]), vget_high_s8(e1.val[0])));
+                vst1q_s8(dp + 32, vcombine_s8(vget_low_s8(e0.val[1]),  vget_low_s8(e1.val[1])));
+                vst1q_s8(dp + 48, vcombine_s8(vget_high_s8(e0.val[1]), vget_high_s8(e1.val[1])));
             }
         }
     }
@@ -389,10 +494,10 @@ static void q4t_quant_act_task(int tid, int nt, void *arg) {
 
 static void anima_q4t_gemm(AnimaPool *pool, const uint8_t *w, int N, int K, int M,
                            const float *x, float *y, int y_stride,
-                           int8_t *xq_scratch, float *xs_scratch) {
-    Q4tQuantActCtx qc = { x, xq_scratch, xs_scratch, M, K };
+                           int8_t *xq_scratch, float *xs_scratch, int32_t *xsum_scratch) {
+    Q4tQuantActCtx qc = { x, xq_scratch, xs_scratch, xsum_scratch, M, K };
     anima_pool_run(pool, q4t_quant_act_task, &qc);
-    Q4tGemmCtx gc = { w, xq_scratch, xs_scratch, NULL, y, N, K, M, y_stride };
+    Q4tGemmCtx gc = { w, xq_scratch, xs_scratch, xsum_scratch, y, N, K, M, y_stride };
     anima_pool_run(pool, q4t_gemm_task, &gc);
 }
 
@@ -535,15 +640,20 @@ static int anima_linear_fuse3_from_st(const TriPiStTensor *tq, const TriPiStTens
 typedef int  (*FnGpuAnimaAttnInit)(const char *spv_dir, uint32_t NH, uint32_t HD, uint32_t max_M);
 typedef int  (*FnGpuAnimaAttnRun)(const float *q_f32, const float *k_f32, const float *v_f32,
                                   uint32_t M, float scale, float *out_f32, double *out_ms);
+typedef int  (*FnGpuAnimaAttnSubmit)(const float *q_f32, const float *k_f32, const float *v_f32,
+                                     uint32_t M, uint32_t first_head, uint32_t head_count, float scale);
+typedef int  (*FnGpuAnimaAttnWait)(float *out_f32, uint32_t M, uint32_t first_head, uint32_t head_count);
 typedef void (*FnGpuAnimaAttnFree)(void);
 
 typedef struct {
-    void               *dl;
-    FnGpuAnimaAttnInit  init;
-    FnGpuAnimaAttnRun   run;
-    FnGpuAnimaAttnFree  free_fn;
-    int                 ready;
-    int                 enabled;
+    void                 *dl;
+    FnGpuAnimaAttnInit    init;
+    FnGpuAnimaAttnRun     run;
+    FnGpuAnimaAttnSubmit  submit;
+    FnGpuAnimaAttnWait    wait;
+    FnGpuAnimaAttnFree    free_fn;
+    int                   ready;
+    int                   enabled;
 } AnimaGpuAttn;
 
 /* ============================================================================
@@ -599,9 +709,12 @@ struct TriPiAnimaDit {
     float     *buf_v;       /* [cap_tokens, 2048] */
     float     *buf_attn;    /* [cap_tokens, 2048] */
     float     *buf_ff;      /* [cap_tokens, 8192] */
-    int8_t    *buf_xq;      /* [cap_tokens, 8192] for Q4_t */
-    float     *buf_xs;      /* [cap_tokens, 64]   for Q4_t */
-    float     *buf_cpu_tmp; /* [max_tile, 8192]   for NPU+CPU N-split */
+    int8_t    *buf_xq;      /* [cap_even, 8192] for Q4_t USMMLA */
+    float     *buf_xs;      /* [cap_even, 64]   for Q4_t USMMLA */
+    int32_t   *buf_xsum;    /* [cap_even, 64]   for Q4_t USMMLA */
+    float     *buf_cpu_tmp; /* [max_tile, 8192] for NPU+CPU N-split */
+    __fp16    *buf_k_hm;    /* [cap_tokens, 2048] head-major FP16 K */
+    __fp16    *buf_v_hm;    /* [cap_tokens, 2048] head-major FP16 V */
 };
 
 static int anima_ensure_scratch(TriPiAnimaDit *dit, int n_tokens) {
@@ -609,9 +722,11 @@ static int anima_ensure_scratch(TriPiAnimaDit *dit, int n_tokens) {
     free(dit->buf_x);    free(dit->buf_norm); free(dit->buf_qkv);
     free(dit->buf_q);    free(dit->buf_k);    free(dit->buf_v);
     free(dit->buf_attn); free(dit->buf_ff);
-    free(dit->buf_xq);   free(dit->buf_xs);
+    free(dit->buf_xq);   free(dit->buf_xs); free(dit->buf_xsum);
+    free(dit->buf_k_hm); free(dit->buf_v_hm);
 
     size_t nt = (size_t)n_tokens;
+    size_t nt_even = (nt + 1u) & ~1u;
     dit->buf_x    = (float *)anima_alloc64(nt * ANIMA_H * sizeof(float));
     dit->buf_norm = (float *)anima_alloc64(nt * ANIMA_H * sizeof(float));
     dit->buf_qkv  = (float *)anima_alloc64(nt * 3u * ANIMA_H * sizeof(float));
@@ -620,14 +735,19 @@ static int anima_ensure_scratch(TriPiAnimaDit *dit, int n_tokens) {
     dit->buf_v    = (float *)anima_alloc64(nt * ANIMA_H * sizeof(float));
     dit->buf_attn = (float *)anima_alloc64(nt * ANIMA_H * sizeof(float));
     dit->buf_ff   = (float *)anima_alloc64(nt * ANIMA_FF * sizeof(float));
-    dit->buf_xq   = (int8_t *)anima_alloc64(nt * ANIMA_FF);
-    dit->buf_xs   = (float *)anima_alloc64(nt * (ANIMA_FF / 128) * sizeof(float));
+    dit->buf_xq   = (int8_t *)anima_alloc64(nt_even * ANIMA_FF);
+    dit->buf_xs   = (float *)anima_alloc64(nt_even * (ANIMA_FF / 128) * sizeof(float));
+    dit->buf_xsum = (int32_t *)anima_alloc64(nt_even * (ANIMA_FF / 128) * sizeof(int32_t));
+    dit->buf_k_hm = (__fp16 *)anima_alloc64(nt * ANIMA_H * sizeof(__fp16));
+    dit->buf_v_hm = (__fp16 *)anima_alloc64(nt * ANIMA_H * sizeof(__fp16));
     if (!dit->buf_cpu_tmp) {
-        dit->buf_cpu_tmp = (float *)anima_alloc64(256u * ANIMA_FF * sizeof(float));
+        size_t mt = (dit->npu && dit->npu_info.max_tile > 256) ? (size_t)dit->npu_info.max_tile : 256u;
+        dit->buf_cpu_tmp = (float *)anima_alloc64(mt * ANIMA_FF * sizeof(float));
     }
     if (!dit->buf_x || !dit->buf_norm || !dit->buf_qkv || !dit->buf_q ||
         !dit->buf_k || !dit->buf_v || !dit->buf_attn || !dit->buf_ff ||
-        !dit->buf_xq || !dit->buf_xs || !dit->buf_cpu_tmp) {
+        !dit->buf_xq || !dit->buf_xs || !dit->buf_xsum || !dit->buf_cpu_tmp ||
+        !dit->buf_k_hm || !dit->buf_v_hm) {
         dit->cap_tokens = 0;
         return -1;
     }
@@ -647,7 +767,7 @@ static void anima_run_linear(TriPiAnimaDit *dit, const AnimaLinear *lin, int M,
         tripi_v2_test_matmul(lin->data, TRIPI_FMT_Q8_I8MM4, lin->N, lin->K, M, x, y, 1);
     } else {
         anima_q4t_gemm(dit->pool, lin->data, lin->N, lin->K, M, x, y, lin->N,
-                       dit->buf_xq, dit->buf_xs);
+                       dit->buf_xq, dit->buf_xs, dit->buf_xsum);
     }
 }
 
@@ -979,110 +1099,173 @@ static void qkv_prep_task(int tid, int nt, void *arg) {
 
 /* ============================================================================
  * Bidirectional Tiled Flash-Attention (Zero O(M^2) Buffer, ARM64 NEON)
- * Supports FP32 K/V (self-attention) and FP16 K/V (cached cross-attention).
+ * Head-major FP16 K/V + 4-query tiled online softmax for both self & cross attn.
  * ============================================================================ */
-typedef struct {
-    const float  *q;      /* [M_q, NH*HD] */
-    const float  *k_f32;  /* [M_k, NH*HD] (if !kv_is_f16) */
-    const float  *v_f32;
-    const __fp16 *k_f16;  /* [M_k, NH*HD] (if kv_is_f16) */
-    const __fp16 *v_f16;
-    float        *out;    /* [M_q, NH*HD] */
-    int           M_q, M_k;
-    float         scale;
-    int           kv_is_f16;
-} FlashAttnCtx;
 
-static void flash_attn_task(int tid, int nt, void *arg) {
-    const FlashAttnCtx *c = (const FlashAttnCtx *)arg;
-    const int total_units = ANIMA_NH * c->M_q;
+/* Fast vectorized NEON expf (~2e-7 rel error, 10x faster than scalar libm expf) */
+static inline float32x4_t anima_vexpq_f32(float32x4_t x) {
+    x = vmaxq_f32(vminq_f32(x, vdupq_n_f32(88.3762626647949f)), vdupq_n_f32(-87.3365447504f));
+    float32x4_t fx = vrndaq_f32(vmulq_f32(x, vdupq_n_f32(1.44269504088896341f)));
+    float32x4_t r  = vfmsq_f32(vfmsq_f32(x, fx, vdupq_n_f32(0.693359375f)), fx, vdupq_n_f32(-2.12194440e-4f));
+    float32x4_t y  = vdupq_n_f32(1.9875691500e-4f);
+    y = vfmaq_f32(vdupq_n_f32(1.3981999507e-3f), y, r);
+    y = vfmaq_f32(vdupq_n_f32(8.3334519073e-3f), y, r);
+    y = vfmaq_f32(vdupq_n_f32(4.1665795894e-2f), y, r);
+    y = vfmaq_f32(vdupq_n_f32(1.6666665459e-1f), y, r);
+    y = vfmaq_f32(vdupq_n_f32(5.0000001201e-1f), y, r);
+    y = vfmaq_f32(r, y, vmulq_f32(r, r));
+    y = vaddq_f32(y, vdupq_n_f32(1.0f));
+    int32x4_t emm = vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(fx), vdupq_n_s32(127)), 23);
+    return vmulq_f32(y, vreinterpretq_f32_s32(emm));
+}
+
+/* Transpose [M, NH, HD] FP32 -> head-major [NH, M, HD] FP16 for L2-resident 4-query Flash-Attn */
+typedef struct {
+    const float *k_src;
+    const float *v_src;
+    __fp16      *k_hm;
+    __fp16      *v_hm;
+    int          M;
+} KvTransposeCtx;
+
+static void kv_transpose_hm_task(int tid, int nt, void *arg) {
+    const KvTransposeCtx *c = (const KvTransposeCtx *)arg;
+    const int M = c->M;
+    for (int h = tid; h < ANIMA_NH; h += nt) {
+        __fp16 *kh_base = c->k_hm + (size_t)h * (size_t)M * ANIMA_HD;
+        __fp16 *vh_base = c->v_hm + (size_t)h * (size_t)M * ANIMA_HD;
+        for (int m = 0; m < M; m++) {
+            const float *ks = c->k_src + (size_t)m * ANIMA_H + (size_t)h * ANIMA_HD;
+            const float *vs = c->v_src + (size_t)m * ANIMA_H + (size_t)h * ANIMA_HD;
+            __fp16 *kd = kh_base + (size_t)m * ANIMA_HD;
+            __fp16 *vd = vh_base + (size_t)m * ANIMA_HD;
+            for (int d = 0; d < ANIMA_HD; d += 8) {
+                vst1q_f16(kd + d, vcombine_f16(vcvt_f16_f32(vld1q_f32(ks + d)), vcvt_f16_f32(vld1q_f32(ks + d + 4))));
+                vst1q_f16(vd + d, vcombine_f16(vcvt_f16_f32(vld1q_f32(vs + d)), vcvt_f16_f32(vld1q_f32(vs + d + 4))));
+            }
+        }
+    }
+}
+
+/* Head-Major 4-Query Tiled FP16-KV NEON Flash-Attention (zero O(M^2) buffer, 4x K/V reuse!) */
+typedef struct {
+    const float  *q;      /* [M_q, NH*HD] FP32 */
+    const __fp16 *k_hm;   /* [NH, M_k, HD] FP16 head-major */
+    const __fp16 *v_hm;   /* [NH, M_k, HD] FP16 head-major */
+    float        *out;    /* [M_q, NH*HD] FP32 */
+    int           M_q, M_k;
+    int           first_head;
+    int           head_count;
+    float         scale;
+} FlashAttnHmCtx;
+
+static void flash_attn_hm4_task(int tid, int nt, void *arg) {
+    const FlashAttnHmCtx *c = (const FlashAttnHmCtx *)arg;
+    const int nq4 = (c->M_q + 3) / 4;
+    const int total_units = c->head_count * nq4;
     const int u0 = (tid * total_units) / nt;
     const int u1 = ((tid + 1) * total_units) / nt;
     const float scale = c->scale;
     const int M_k = c->M_k;
-    const int kv_f16 = c->kv_is_f16;
 
     for (int u = u0; u < u1; u++) {
-        int h = u / c->M_q;
-        int m = u % c->M_q;
-        const float *qh = c->q + (size_t)m * ANIMA_H + (size_t)h * ANIMA_HD;
-        float acc[ANIMA_HD];
-        memset(acc, 0, sizeof(acc));
-        float m_run = -1e30f;
-        float l_run = 0.0f;
+        int h = c->first_head + (u / nq4);
+        int m0 = (u % nq4) * 4;
+        int mc = (c->M_q - m0 < 4) ? (c->M_q - m0) : 4;
 
-        /* Tile over K/V in blocks of 64 for online softmax (zero O(M^2) buffer) */
+        const float *qh[4];
+        for (int i = 0; i < mc; i++) qh[i] = c->q + (size_t)(m0 + i) * ANIMA_H + (size_t)h * ANIMA_HD;
+        for (int i = mc; i < 4; i++) qh[i] = qh[mc - 1];
+
+        const __fp16 *kh_base = c->k_hm + (size_t)h * (size_t)M_k * ANIMA_HD;
+        const __fp16 *vh_base = c->v_hm + (size_t)h * (size_t)M_k * ANIMA_HD;
+
+        float acc[4][ANIMA_HD];
+        memset(acc, 0, sizeof(acc));
+        float m_run[4] = { -1e30f, -1e30f, -1e30f, -1e30f };
+        float l_run[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
         for (int kb = 0; kb < M_k; kb += 64) {
             int ke = (kb + 64 < M_k) ? (kb + 64) : M_k;
             int cnt = ke - kb;
-            float scores[64];
-            float tile_max = -1e30f;
+            float scores[4][64];
+            float tmax[4] = { -1e30f, -1e30f, -1e30f, -1e30f };
 
+            /* 4-query dot product sharing each L1/L2-resident FP16 K vector! */
             for (int j = 0; j < cnt; j++) {
-                int kp = kb + j;
-                float32x4_t s0 = vdupq_n_f32(0.0f);
-                float32x4_t s1 = vdupq_n_f32(0.0f);
-                float32x4_t s2 = vdupq_n_f32(0.0f);
-                float32x4_t s3 = vdupq_n_f32(0.0f);
-                if (!kv_f16) {
-                    const float *kh = c->k_f32 + (size_t)kp * ANIMA_H + (size_t)h * ANIMA_HD;
-                    for (int d = 0; d < ANIMA_HD; d += 16) {
-                        s0 = vfmaq_f32(s0, vld1q_f32(qh + d +  0), vld1q_f32(kh + d +  0));
-                        s1 = vfmaq_f32(s1, vld1q_f32(qh + d +  4), vld1q_f32(kh + d +  4));
-                        s2 = vfmaq_f32(s2, vld1q_f32(qh + d +  8), vld1q_f32(kh + d +  8));
-                        s3 = vfmaq_f32(s3, vld1q_f32(qh + d + 12), vld1q_f32(kh + d + 12));
-                    }
-                } else {
-                    const __fp16 *kh = c->k_f16 + (size_t)kp * ANIMA_H + (size_t)h * ANIMA_HD;
-                    for (int d = 0; d < ANIMA_HD; d += 16) {
-                        float16x8_t k01 = vld1q_f16(kh + d);
-                        float16x8_t k23 = vld1q_f16(kh + d + 8);
-                        s0 = vfmaq_f32(s0, vld1q_f32(qh + d +  0), vcvt_f32_f16(vget_low_f16(k01)));
-                        s1 = vfmaq_f32(s1, vld1q_f32(qh + d +  4), vcvt_high_f32_f16(k01));
-                        s2 = vfmaq_f32(s2, vld1q_f32(qh + d +  8), vcvt_f32_f16(vget_low_f16(k23)));
-                        s3 = vfmaq_f32(s3, vld1q_f32(qh + d + 12), vcvt_high_f32_f16(k23));
-                    }
+                const __fp16 *kh = kh_base + (size_t)(kb + j) * ANIMA_HD;
+                float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+                float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
+                for (int d = 0; d < ANIMA_HD; d += 8) {
+                    float16x8_t k8 = vld1q_f16(kh + d);
+                    float32x4_t kl = vcvt_f32_f16(vget_low_f16(k8));
+                    float32x4_t kh4 = vcvt_high_f32_f16(k8);
+                    a0 = vfmaq_f32(vfmaq_f32(a0, vld1q_f32(qh[0] + d), kl), vld1q_f32(qh[0] + d + 4), kh4);
+                    a1 = vfmaq_f32(vfmaq_f32(a1, vld1q_f32(qh[1] + d), kl), vld1q_f32(qh[1] + d + 4), kh4);
+                    a2 = vfmaq_f32(vfmaq_f32(a2, vld1q_f32(qh[2] + d), kl), vld1q_f32(qh[2] + d + 4), kh4);
+                    a3 = vfmaq_f32(vfmaq_f32(a3, vld1q_f32(qh[3] + d), kl), vld1q_f32(qh[3] + d + 4), kh4);
                 }
-                float sc = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3))) * scale;
-                scores[j] = sc;
-                if (sc > tile_max) tile_max = sc;
+                float s0 = vaddvq_f32(a0) * scale; scores[0][j] = s0; if (s0 > tmax[0]) tmax[0] = s0;
+                float s1 = vaddvq_f32(a1) * scale; scores[1][j] = s1; if (s1 > tmax[1]) tmax[1] = s1;
+                float s2 = vaddvq_f32(a2) * scale; scores[2][j] = s2; if (s2 > tmax[2]) tmax[2] = s2;
+                float s3 = vaddvq_f32(a3) * scale; scores[3][j] = s3; if (s3 > tmax[3]) tmax[3] = s3;
             }
 
-            float new_m = (tile_max > m_run) ? tile_max : m_run;
-            float alpha = (l_run > 0.0f) ? expf(m_run - new_m) : 0.0f;
-            float32x4_t va = vdupq_n_f32(alpha);
-            for (int d = 0; d < ANIMA_HD; d += 4) {
-                vst1q_f32(acc + d, vmulq_f32(vld1q_f32(acc + d), va));
-            }
-            l_run *= alpha;
-            m_run = new_m;
+            /* Online softmax rescale + vectorized 4-wide NEON expf */
+            for (int qi = 0; qi < mc; qi++) {
+                float nm = (tmax[qi] > m_run[qi]) ? tmax[qi] : m_run[qi];
+                float alpha = (l_run[qi] > 0.0f) ? expf(m_run[qi] - nm) : 0.0f;
+                float32x4_t va = vdupq_n_f32(alpha);
+                for (int d = 0; d < ANIMA_HD; d += 4) {
+                    vst1q_f32(acc[qi] + d, vmulq_f32(vld1q_f32(acc[qi] + d), va));
+                }
+                l_run[qi] *= alpha;
+                m_run[qi] = nm;
 
+                float32x4_t vnm = vdupq_n_f32(nm);
+                int j = 0;
+                for (; j + 4 <= cnt; j += 4) {
+                    float32x4_t w4 = anima_vexpq_f32(vsubq_f32(vld1q_f32(scores[qi] + j), vnm));
+                    vst1q_f32(scores[qi] + j, w4);
+                    l_run[qi] += vaddvq_f32(w4);
+                }
+                for (; j < cnt; j++) {
+                    float w = expf(scores[qi][j] - nm);
+                    scores[qi][j] = w;
+                    l_run[qi] += w;
+                }
+            }
+
+            /* 4-query V accumulation sharing each FP16 V vector! */
             for (int j = 0; j < cnt; j++) {
-                float w = expf(scores[j] - new_m);
-                l_run += w;
-                float32x4_t vw = vdupq_n_f32(w);
-                int kp = kb + j;
-                if (!kv_f16) {
-                    const float *vh = c->v_f32 + (size_t)kp * ANIMA_H + (size_t)h * ANIMA_HD;
-                    for (int d = 0; d < ANIMA_HD; d += 4) {
-                        vst1q_f32(acc + d, vfmaq_f32(vld1q_f32(acc + d), vw, vld1q_f32(vh + d)));
-                    }
-                } else {
-                    const __fp16 *vh = c->v_f16 + (size_t)kp * ANIMA_H + (size_t)h * ANIMA_HD;
-                    for (int d = 0; d < ANIMA_HD; d += 8) {
-                        float16x8_t v8 = vld1q_f16(vh + d);
-                        vst1q_f32(acc + d,     vfmaq_f32(vld1q_f32(acc + d),     vw, vcvt_f32_f16(vget_low_f16(v8))));
-                        vst1q_f32(acc + d + 4, vfmaq_f32(vld1q_f32(acc + d + 4), vw, vcvt_high_f32_f16(v8)));
-                    }
+                const __fp16 *vh = vh_base + (size_t)(kb + j) * ANIMA_HD;
+                float32x4_t w0 = vdupq_n_f32(scores[0][j]);
+                float32x4_t w1 = vdupq_n_f32(scores[1][j]);
+                float32x4_t w2 = vdupq_n_f32(scores[2][j]);
+                float32x4_t w3 = vdupq_n_f32(scores[3][j]);
+                for (int d = 0; d < ANIMA_HD; d += 8) {
+                    float16x8_t v8 = vld1q_f16(vh + d);
+                    float32x4_t vl = vcvt_f32_f16(vget_low_f16(v8));
+                    float32x4_t vh4 = vcvt_high_f32_f16(v8);
+                    vst1q_f32(acc[0] + d,     vfmaq_f32(vld1q_f32(acc[0] + d),     w0, vl));
+                    vst1q_f32(acc[0] + d + 4, vfmaq_f32(vld1q_f32(acc[0] + d + 4), w0, vh4));
+                    vst1q_f32(acc[1] + d,     vfmaq_f32(vld1q_f32(acc[1] + d),     w1, vl));
+                    vst1q_f32(acc[1] + d + 4, vfmaq_f32(vld1q_f32(acc[1] + d + 4), w1, vh4));
+                    vst1q_f32(acc[2] + d,     vfmaq_f32(vld1q_f32(acc[2] + d),     w2, vl));
+                    vst1q_f32(acc[2] + d + 4, vfmaq_f32(vld1q_f32(acc[2] + d + 4), w2, vh4));
+                    vst1q_f32(acc[3] + d,     vfmaq_f32(vld1q_f32(acc[3] + d),     w3, vl));
+                    vst1q_f32(acc[3] + d + 4, vfmaq_f32(vld1q_f32(acc[3] + d + 4), w3, vh4));
                 }
             }
         }
 
-        float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
-        float32x4_t vil = vdupq_n_f32(inv_l);
-        float *oh = c->out + (size_t)m * ANIMA_H + (size_t)h * ANIMA_HD;
-        for (int d = 0; d < ANIMA_HD; d += 4) {
-            vst1q_f32(oh + d, vmulq_f32(vld1q_f32(acc + d), vil));
+        for (int qi = 0; qi < mc; qi++) {
+            float inv_l = (l_run[qi] > 0.0f) ? (1.0f / l_run[qi]) : 0.0f;
+            float32x4_t vil = vdupq_n_f32(inv_l);
+            float *oh = c->out + (size_t)(m0 + qi) * ANIMA_H + (size_t)h * ANIMA_HD;
+            for (int d = 0; d < ANIMA_HD; d += 4) {
+                vst1q_f32(oh + d, vmulq_f32(vld1q_f32(acc[qi] + d), vil));
+            }
         }
     }
 }
@@ -1144,18 +1327,18 @@ static int anima_cross_kv_build(TriPiAnimaDit *dit, const float *ctx_b0, const f
             }
             anima_run_linear(dit, &blk->ca_k, ctx_len, ctxs[b], tmp_k);
             anima_run_linear(dit, &blk->ca_v, ctx_len, ctxs[b], tmp_v);
-            /* Apply per-head RMSNorm to K and convert K, V to FP16 */
+            /* Apply per-head RMSNorm to K and store K, V in head-major [NH, ctx_len, HD] FP16 */
             for (int s = 0; s < ctx_len; s++) {
                 const float *ks = tmp_k + (size_t)s * ANIMA_H;
                 const float *vs = tmp_v + (size_t)s * ANIMA_H;
-                __fp16 *kd = kv->k_cache[l][b] + (size_t)s * ANIMA_H;
-                __fp16 *vd = kv->v_cache[l][b] + (size_t)s * ANIMA_H;
                 for (int h = 0; h < ANIMA_NH; h++) {
                     float kn[ANIMA_HD];
                     anima_rmsnorm_vec(ks + h * ANIMA_HD, blk->ca_k_norm, ANIMA_HD, 1e-6f, kn);
+                    __fp16 *kd = kv->k_cache[l][b] + ((size_t)h * (size_t)ctx_len + (size_t)s) * ANIMA_HD;
+                    __fp16 *vd = kv->v_cache[l][b] + ((size_t)h * (size_t)ctx_len + (size_t)s) * ANIMA_HD;
                     for (int d = 0; d < ANIMA_HD; d++) {
-                        kd[h * ANIMA_HD + d] = (__fp16)kn[d];
-                        vd[h * ANIMA_HD + d] = (__fp16)vs[h * ANIMA_HD + d];
+                        kd[d] = (__fp16)kn[d];
+                        vd[d] = (__fp16)vs[h * ANIMA_HD + d];
                     }
                 }
             }
@@ -1384,11 +1567,9 @@ TriPiAnimaDit *tripi_anima_dit_open(
                 }
                 cur = (cur + cpu_sz[m] + 63ULL) & ~63ULL;
             }
-            /* Use 7 Cortex-A720 worker threads (leaving cpu0 free for NPU host thread) */
-            if (tripi_v2_get_spawned_threads() <= 0) tripi_v2_init_pool(7, big_cpus);
-            else tripi_v2_set_active_threads(7);
-            anima_pool_destroy(dit->pool);
-            dit->pool = anima_pool_create(7, big_cpus);
+            /* Keep all 8 Cortex-A720 big cores active (async NPU worker runs on an A520 efficiency core) */
+            if (tripi_v2_get_spawned_threads() <= 0) tripi_v2_init_pool(8, big_cpus);
+            else tripi_v2_set_active_threads(8);
         }
     }
 
@@ -1470,11 +1651,17 @@ TriPiAnimaDit *tripi_anima_dit_open(
             dit->gpu_attn.dl      = dl;
             dit->gpu_attn.init    = (FnGpuAnimaAttnInit)dlsym(dl, "tripi_gpu_anima_attn_init");
             dit->gpu_attn.run     = (FnGpuAnimaAttnRun)dlsym(dl, "tripi_gpu_anima_attn_run");
+            dit->gpu_attn.submit  = (FnGpuAnimaAttnSubmit)dlsym(dl, "tripi_gpu_anima_attn_submit");
+            dit->gpu_attn.wait    = (FnGpuAnimaAttnWait)dlsym(dl, "tripi_gpu_anima_attn_wait");
             dit->gpu_attn.free_fn = (FnGpuAnimaAttnFree)dlsym(dl, "tripi_gpu_anima_attn_free");
-            if (dit->gpu_attn.init && dit->gpu_attn.run && dit->gpu_attn.free_fn) {
+            if (dit->gpu_attn.init && dit->gpu_attn.run && dit->gpu_attn.submit &&
+                dit->gpu_attn.wait && dit->gpu_attn.free_fn) {
                 if (dit->gpu_attn.init(spv_dir, ANIMA_NH, ANIMA_HD, 4096) == 0) {
                     dit->gpu_attn.ready = 1;
-                    dit->gpu_attn.enabled = 1;
+                    /* 8x Cortex-A720 head-major FP16-KV Flash-Attention beats PanVK Mali-G720 at 512x512
+                     * (5.73s vs 7.79s); keep GPU self-attention opt-in via TRIPI_ANIMA_GPU_ATTN=1 or API. */
+                    const char *ga = getenv("TRIPI_ANIMA_GPU_ATTN");
+                    dit->gpu_attn.enabled = (ga && atoi(ga) > 0) ? 1 : 0;
                 }
             }
         }
@@ -1514,7 +1701,8 @@ void tripi_anima_dit_close(TriPiAnimaDit *dit) {
     free(dit->buf_x);    free(dit->buf_norm); free(dit->buf_qkv);
     free(dit->buf_q);    free(dit->buf_k);    free(dit->buf_v);
     free(dit->buf_attn); free(dit->buf_ff);
-    free(dit->buf_xq);   free(dit->buf_xs); free(dit->buf_cpu_tmp);
+    free(dit->buf_xq);   free(dit->buf_xs); free(dit->buf_xsum); free(dit->buf_cpu_tmp);
+    free(dit->buf_k_hm); free(dit->buf_v_hm);
     free(dit);
 }
 
@@ -1656,19 +1844,28 @@ static int anima_dit_step_internal(
                 const float *kb = dit->buf_k + (size_t)b * (size_t)M * ANIMA_H;
                 const float *vb = dit->buf_v + (size_t)b * (size_t)M * ANIMA_H;
                 float       *ob = dit->buf_attn + (size_t)b * (size_t)M * ANIMA_H;
-                int gpu_ok = 0;
-                if (dit->gpu_attn.ready && dit->gpu_attn.enabled && M >= 256) {
-                    double gms = 0.0;
-                    if (dit->gpu_attn.run(qb, kb, vb, (uint32_t)M, attn_scale, ob, &gms) == 0) {
-                        gpu_ok = 1;
-                        if (stats) stats->gpu_attn_dispatches++;
+                /* Cooperative Mali-G720 GPU + Cortex-A720 CPU head-split:
+                 * GPU runs 2 heads asynchronously while 7x A720 runs 14 heads in parallel! */
+                int gpu_heads = 0;
+                if (dit->gpu_attn.ready && dit->gpu_attn.enabled && M >= 256 && M <= 2048) {
+                    if (dit->gpu_attn.submit(qb, kb, vb, (uint32_t)M, 14u, 2u, attn_scale) == 0) {
+                        gpu_heads = 2;
                     } else {
                         dit->gpu_attn.enabled = 0;
                     }
                 }
-                if (!gpu_ok) {
-                    FlashAttnCtx fa = { qb, kb, vb, NULL, NULL, ob, M, M, attn_scale, 0 };
-                    anima_pool_run(dit->pool, flash_attn_task, &fa);
+                KvTransposeCtx tc = { kb, vb, dit->buf_k_hm, dit->buf_v_hm, M };
+                anima_pool_run(dit->pool, kv_transpose_hm_task, &tc);
+                FlashAttnHmCtx fa = { qb, dit->buf_k_hm, dit->buf_v_hm, ob, M, M, 0, ANIMA_NH - gpu_heads, attn_scale };
+                anima_pool_run(dit->pool, flash_attn_hm4_task, &fa);
+                if (gpu_heads > 0) {
+                    if (dit->gpu_attn.wait(ob, (uint32_t)M, 14u, (uint32_t)gpu_heads) == 0) {
+                        if (stats) stats->gpu_attn_dispatches++;
+                    } else {
+                        dit->gpu_attn.enabled = 0;
+                        FlashAttnHmCtx fa_fb = { qb, dit->buf_k_hm, dit->buf_v_hm, ob, M, M, 14, gpu_heads, attn_scale };
+                        anima_pool_run(dit->pool, flash_attn_hm4_task, &fa_fb);
+                    }
                 }
             }
             if (stats) stats->self_attn_ms += anima_now_ms() - ta0;
@@ -1704,11 +1901,11 @@ static int anima_dit_step_internal(
                     memset(ob, 0, (size_t)M * ANIMA_H * sizeof(float));
                 } else {
                     const float *qb = dit->buf_q + (size_t)b * (size_t)M * ANIMA_H;
-                    FlashAttnCtx fa = {
-                        qb, NULL, NULL, kv_cache->k_cache[l][b], kv_cache->v_cache[l][b],
-                        ob, M, kv_cache->ctx_len, attn_scale, 1
+                    FlashAttnHmCtx fa = {
+                        qb, kv_cache->k_cache[l][b], kv_cache->v_cache[l][b],
+                        ob, M, kv_cache->ctx_len, 0, ANIMA_NH, attn_scale
                     };
-                    anima_pool_run(dit->pool, flash_attn_task, &fa);
+                    anima_pool_run(dit->pool, flash_attn_hm4_task, &fa);
                 }
             }
             if (stats) stats->cross_attn_ms += anima_now_ms() - tc0;
@@ -1854,7 +2051,7 @@ void tripi_anima_randn(uint64_t seed, float *out, size_t n) {
     }
 }
 
-int tripi_anima_dit_denoise(
+int tripi_anima_dit_denoise_ex(
     TriPiAnimaDit             *dit,
     const TriPiAnimaDitParams *params,
     const float               *cond_embeds,
@@ -1993,5 +2190,252 @@ int tripi_anima_dit_denoise(
     anima_cross_kv_free(&kv);
     free(sigmas); free(rc); free(rs); free(lat_batched); free(vel_batched);
     free(x0_prev); free(tc_prev_mod); free(tc_prev_res);
+    return 0;
+}
+
+/* ============================================================================
+ * High-Level Pipeline Contract (csrc/tripi_anima.h)
+ * ============================================================================ */
+static size_t anima_peak_rss_bytes(void) {
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) == 0 && ru.ru_maxrss > 0) {
+        return (size_t)ru.ru_maxrss * 1024u;
+    }
+    return 0;
+}
+
+static int anima_find_spv_dir(char *out, size_t cap) {
+    struct stat sb;
+    char cand[1152];
+    char exe[1024];
+    if (tripi_exe_dir(exe, sizeof(exe)) == 0) {
+        snprintf(cand, sizeof(cand), "%.960s/valhall_anima_attn.spv", exe);
+        if (stat(cand, &sb) == 0) { snprintf(out, cap, "%.960s", exe); return 0; }
+        snprintf(cand, sizeof(cand), "%.960s/../share/tripi/valhall_anima_attn.spv", exe);
+        if (stat(cand, &sb) == 0) { snprintf(out, cap, "%.960s/../share/tripi", exe); return 0; }
+    }
+    if (stat("build/valhall_anima_attn.spv", &sb) == 0) {
+        snprintf(out, cap, "build");
+        return 0;
+    }
+    return -1;
+}
+
+TriPiAnimaDit *tripi_anima_dit_load(
+    const char *model_dir,
+    const TriPiAnimaGenConfig *cfg,
+    char *err,
+    size_t err_cap
+) {
+    TriPiAnimaGenConfig def;
+    if (!cfg) { tripi_anima_config_default(&def); cfg = &def; }
+    const char *dit_path = (cfg->dit_path && cfg->dit_path[0]) ? cfg->dit_path : model_dir;
+
+    char npu_dir_buf[1024] = {0};
+    const char *npu_dir = NULL;
+    if (cfg->use_npu && cfg->quant != TRIPI_ANIMA_QUANT_BF16) {
+        if (cfg->npu_pack_dir && cfg->npu_pack_dir[0]) {
+            npu_dir = cfg->npu_pack_dir;
+        } else if (model_dir && model_dir[0]) {
+            struct stat sb;
+            snprintf(npu_dir_buf, sizeof(npu_dir_buf), "%s/%s",
+                     model_dir, (cfg->quant == TRIPI_ANIMA_QUANT_Q4) ? "npu_q4t" : "npu_q8");
+            char tnpu[1100];
+            snprintf(tnpu, sizeof(tnpu), "%s/tripi_anima.tnpu", npu_dir_buf);
+            if (stat(tnpu, &sb) == 0 && S_ISREG(sb.st_mode)) npu_dir = npu_dir_buf;
+        }
+    }
+
+    char spv_dir_buf[1024] = {0};
+    const char *spv_dir = NULL;
+    if (cfg->use_gpu && anima_find_spv_dir(spv_dir_buf, sizeof(spv_dir_buf)) == 0) {
+        spv_dir = spv_dir_buf;
+    }
+
+    return tripi_anima_dit_open(dit_path, (int)cfg->quant, npu_dir, spv_dir, err, err_cap);
+}
+
+void tripi_anima_dit_free(TriPiAnimaDit *dit) {
+    tripi_anima_dit_close(dit);
+}
+
+int tripi_anima_dit_denoise(
+    TriPiAnimaDit *dit,
+    const float *cond_512x1024,
+    const float *uncond_512x1024,
+    const TriPiAnimaGenConfig *cfg,
+    float *out_latents_16xHxW,
+    TriPiAnimaStats *stats,
+    char *err,
+    size_t err_cap
+) {
+    if (!dit || !cond_512x1024 || !out_latents_16xHxW) {
+        anima_set_err(err, err_cap, "invalid arguments to tripi_anima_dit_denoise");
+        return -1;
+    }
+    TriPiAnimaGenConfig def;
+    if (!cfg) { tripi_anima_config_default(&def); cfg = &def; }
+
+    TriPiAnimaDitParams p;
+    memset(&p, 0, sizeof(p));
+    p.width           = cfg->width > 0 ? cfg->width : 512;
+    p.height          = cfg->height > 0 ? cfg->height : 512;
+    p.steps           = cfg->steps > 0 ? cfg->steps : 28;
+    p.cfg_scale       = cfg->cfg_scale;
+    p.shift           = cfg->shift > 0.0f ? cfg->shift : 3.0f;
+    p.sampler         = (int)cfg->sampler;
+    p.teacache_thresh = cfg->teacache_thresh;
+    p.seed            = cfg->seed;
+    p.init_noise      = 1;
+
+    TriPiAnimaDitStats dst;
+    memset(&dst, 0, sizeof(dst));
+    int rc = tripi_anima_dit_denoise_ex(dit, &p, cond_512x1024, uncond_512x1024,
+                                        TRIPI_ANIMA_TEXT_SEQ_LEN, out_latents_16xHxW, &dst);
+    if (rc != 0) {
+        anima_set_err(err, err_cap, "Anima DiT denoising failed");
+        return -1;
+    }
+    if (stats) {
+        stats->dit_total_ms           = dst.denoise_total_ms;
+        stats->dit_step_avg_ms        = dst.step_avg_ms;
+        stats->steps_executed         = dst.steps_run;
+        stats->teacache_skipped_steps = dst.teacache_skips;
+        stats->npu_jobs               = dst.npu_jobs;
+        stats->npu_fallbacks          = dst.npu_fallbacks;
+        stats->gpu_dispatches         = dst.gpu_attn_dispatches;
+        stats->peak_rss_bytes         = anima_peak_rss_bytes();
+    }
+    return 0;
+}
+
+int tripi_anima_generate(
+    const char *model_dir,
+    const TriPiAnimaGenConfig *cfg,
+    uint8_t **out_rgb_u8,
+    int *out_w,
+    int *out_h,
+    TriPiAnimaStats *stats,
+    char *err,
+    size_t err_cap
+) {
+    if (!model_dir || !out_rgb_u8) {
+        anima_set_err(err, err_cap, "invalid arguments to tripi_anima_generate");
+        return -1;
+    }
+    double t_all0 = anima_now_ms();
+    TriPiAnimaGenConfig def;
+    if (!cfg) { tripi_anima_config_default(&def); cfg = &def; }
+    int W = cfg->width > 0 ? cfg->width : 512;
+    int H = cfg->height > 0 ? cfg->height : 512;
+    if ((W % 16) != 0 || (H % 16) != 0) {
+        anima_set_err(err, err_cap, "width (%d) and height (%d) must be divisible by 16", W, H);
+        return -1;
+    }
+
+    TriPiAnimaStats st;
+    memset(&st, 0, sizeof(st));
+
+    /* Stage 1: Text Encoding (Qwen3-0.6B + 6L AnimaLLMAdapter) -> freed immediately after! */
+    float *cond_emb = (float *)anima_alloc64((size_t)TRIPI_ANIMA_TEXT_SEQ_LEN * ANIMA_TX * sizeof(float));
+    float *uncond_emb = (float *)anima_alloc64((size_t)TRIPI_ANIMA_TEXT_SEQ_LEN * ANIMA_TX * sizeof(float));
+    if (!cond_emb || !uncond_emb) {
+        free(cond_emb); free(uncond_emb);
+        anima_set_err(err, err_cap, "OOM allocating text embeddings");
+        return -1;
+    }
+    {
+        double t0 = anima_now_ms();
+        TriPiAnimaTextEncoder *enc = tripi_anima_text_load(model_dir, cfg->dit_path, cfg->n_threads, err, err_cap);
+        if (!enc) { free(cond_emb); free(uncond_emb); return -1; }
+        const char *prompt = cfg->prompt ? cfg->prompt : "";
+        const char *neg    = cfg->negative_prompt ? cfg->negative_prompt : "";
+        if (tripi_anima_text_encode(enc, prompt, cond_emb, NULL, err, err_cap) != 0) {
+            tripi_anima_text_free(enc); free(cond_emb); free(uncond_emb); return -1;
+        }
+        if (cfg->cfg_scale > 1.0f && neg[0] != '\0') {
+            if (tripi_anima_text_encode(enc, neg, uncond_emb, NULL, err, err_cap) != 0) {
+                tripi_anima_text_free(enc); free(cond_emb); free(uncond_emb); return -1;
+            }
+        }
+        tripi_anima_text_free(enc);
+        st.text_encode_ms = anima_now_ms() - t0;
+    }
+
+    /* Stage 2: 40-Layer Cosmos DiT Denoising -> freed immediately after! */
+    int lat_h = H / TRIPI_ANIMA_VAE_SCALE;
+    int lat_w = W / TRIPI_ANIMA_VAE_SCALE;
+    float *latents = (float *)anima_alloc64((size_t)TRIPI_ANIMA_LATENT_CHANNELS * (size_t)lat_h * (size_t)lat_w * sizeof(float));
+    if (!latents) {
+        free(cond_emb); free(uncond_emb);
+        anima_set_err(err, err_cap, "OOM allocating latents");
+        return -1;
+    }
+    {
+        TriPiAnimaDit *dit = tripi_anima_dit_load(model_dir, cfg, err, err_cap);
+        if (!dit) { free(cond_emb); free(uncond_emb); free(latents); return -1; }
+        int rc = tripi_anima_dit_denoise(dit, cond_emb, uncond_emb, cfg, latents, &st, err, err_cap);
+        tripi_anima_dit_free(dit);
+        free(cond_emb); free(uncond_emb);
+        if (rc != 0) { free(latents); return -1; }
+    }
+
+    /* Stage 3: Wan 2.1 T=1 VAE Decode -> RGB u8 */
+    uint8_t *rgb = (uint8_t *)malloc((size_t)W * (size_t)H * 3u);
+    if (!rgb) {
+        free(latents);
+        anima_set_err(err, err_cap, "OOM allocating RGB image buffer");
+        return -1;
+    }
+    {
+        double t0 = anima_now_ms();
+        TriPiAnimaVae *vae = tripi_anima_vae_load(model_dir, cfg->n_threads, err, err_cap);
+        if (!vae) { free(latents); free(rgb); return -1; }
+        int rc = tripi_anima_vae_decode(vae, latents, lat_h, lat_w, true, cfg->vae_tiling, NULL, rgb, err, err_cap);
+        tripi_anima_vae_free(vae);
+        free(latents);
+        if (rc != 0) { free(rgb); return -1; }
+        st.vae_decode_ms = anima_now_ms() - t0;
+    }
+
+    st.total_ms = anima_now_ms() - t_all0;
+    st.peak_rss_bytes = anima_peak_rss_bytes();
+    *out_rgb_u8 = rgb;
+    if (out_w) *out_w = W;
+    if (out_h) *out_h = H;
+    if (stats) *stats = st;
+    return 0;
+}
+
+int tripi_anima_generate_png(
+    const char *model_dir,
+    const TriPiAnimaGenConfig *cfg,
+    uint8_t **out_png,
+    size_t *out_png_len,
+    TriPiAnimaStats *stats,
+    char *err,
+    size_t err_cap
+) {
+    if (!out_png || !out_png_len) {
+        anima_set_err(err, err_cap, "invalid arguments to tripi_anima_generate_png");
+        return -1;
+    }
+    uint8_t *rgb = NULL;
+    int W = 0, H = 0;
+    TriPiAnimaStats st;
+    memset(&st, 0, sizeof(st));
+    if (tripi_anima_generate(model_dir, cfg, &rgb, &W, &H, &st, err, err_cap) != 0) return -1;
+
+    double t0 = anima_now_ms();
+    int rc = tripi_png_encode_mem(rgb, W, H, 3, out_png, out_png_len);
+    free(rgb);
+    if (rc != 0) {
+        anima_set_err(err, err_cap, "PNG encoding failed");
+        return -1;
+    }
+    st.png_encode_ms = anima_now_ms() - t0;
+    st.total_ms += st.png_encode_ms;
+    st.peak_rss_bytes = anima_peak_rss_bytes();
+    if (stats) *stats = st;
     return 0;
 }
