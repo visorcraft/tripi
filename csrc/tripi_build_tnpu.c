@@ -3519,8 +3519,8 @@ static int build_anima_tnpu(const char *cache_dir, const int *tile_list, int n_t
     if (n_tiles <= 0 || n_tiles > TRIPI_NPU_ANIMA_MAX_TILES) return -1;
     int max_tile = 0;
     for (int i = 0; i < n_tiles; i++) {
-        if (tile_list[i] <= 0 || (tile_list[i] % 24) != 0) {
-            fprintf(stderr, "tripi-build-tnpu: anima tile_m=%d must be a positive multiple of 24 (even nrb)\n", tile_list[i]);
+        if (tile_list[i] <= 0 || (tile_list[i] % 24) != 0 || tile_list[i] > 288) {
+            fprintf(stderr, "tripi-build-tnpu: anima tile_m=%d must be a positive multiple of 24 and <= 288 (cs_bytes < 64 KiB)\n", tile_list[i]);
             return -1;
         }
         if (tile_list[i] > max_tile) max_tile = tile_list[i];
@@ -3852,7 +3852,7 @@ int main(int argc, char **argv) {
 
     if (strcmp(mode, "anima") == 0) {
         int tl[TRIPI_NPU_ANIMA_MAX_TILES];
-        int nt = parse_int_csv(geoms_str ? geoms_str : "48,240,504", tl, TRIPI_NPU_ANIMA_MAX_TILES);
+        int nt = parse_int_csv(geoms_str ? geoms_str : "48,144,288", tl, TRIPI_NPU_ANIMA_MAX_TILES);
         if (nt <= 0) { fprintf(stderr, "invalid --geoms for anima\n"); return 1; }
         return build_anima_tnpu(cache_dir, tl, nt, use_gm) == 0 ? 0 : 1;
     }

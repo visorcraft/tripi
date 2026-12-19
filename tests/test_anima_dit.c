@@ -203,6 +203,47 @@ int test_anima_dit_unit(void) {
             EXPECT(cos_npu_q4 > 0.96, "NPU Q4_t DiT parity too low: cos=%.6f", cos_npu_q4);
         }
 
+        /* 6. Large-tile CFG B=2 (256x256, M=512) NPU vs CPU parity guard */
+        if (path_is_dir(npu_q8_dir) || path_is_dir(npu_q4_dir)) {
+            const int b2 = 2, lh2 = 32, lw2 = 32, cl2 = 64;
+            const size_t ln2 = (size_t)b2 * 16u * (size_t)lh2 * (size_t)lw2;
+            float *li2 = (float *)malloc(ln2 * sizeof(float));
+            float *ci2 = (float *)malloc((size_t)b2 * (size_t)cl2 * 1024u * sizeof(float));
+            float *oc2 = (float *)malloc(ln2 * sizeof(float));
+            float *on2 = (float *)malloc(ln2 * sizeof(float));
+            EXPECT(li2 && ci2 && oc2 && on2, "OOM in M=512 NPU parity test");
+            tripi_anima_randn(101, li2, ln2);
+            tripi_anima_randn(102, ci2, (size_t)b2 * (size_t)cl2 * 1024u);
+
+            if (path_is_dir(npu_q8_dir)) {
+                dit = tripi_anima_dit_open(ckpt, TRIPI_ANIMA_QUANT_Q8, NULL, NULL, err, sizeof(err));
+                EXPECT(dit != NULL && tripi_anima_dit_forward(dit, li2, b2, lh2, lw2, 0.75f, ci2, cl2, oc2) == 0,
+                       "CPU Q8 M=512 forward failed");
+                tripi_anima_dit_close(dit);
+                dit = tripi_anima_dit_open(ckpt, TRIPI_ANIMA_QUANT_Q8, npu_q8_dir, NULL, err, sizeof(err));
+                EXPECT(dit != NULL && tripi_anima_dit_forward(dit, li2, b2, lh2, lw2, 0.75f, ci2, cl2, on2) == 0,
+                       "NPU Q8 M=512 forward failed");
+                tripi_anima_dit_close(dit);
+                double c8 = cosine_sim(oc2, on2, ln2);
+                printf("    [anima-dit] NPU Q8 vs CPU Q8 (256x256 B=2 M=512, 40L): cos=%.6f\n", c8);
+                EXPECT(c8 > 0.995, "NPU Q8 M=512 parity too low: cos=%.6f", c8);
+            }
+            if (path_is_dir(npu_q4_dir)) {
+                dit = tripi_anima_dit_open(ckpt, TRIPI_ANIMA_QUANT_Q4, NULL, NULL, err, sizeof(err));
+                EXPECT(dit != NULL && tripi_anima_dit_forward(dit, li2, b2, lh2, lw2, 0.75f, ci2, cl2, oc2) == 0,
+                       "CPU Q4 M=512 forward failed");
+                tripi_anima_dit_close(dit);
+                dit = tripi_anima_dit_open(ckpt, TRIPI_ANIMA_QUANT_Q4, npu_q4_dir, NULL, err, sizeof(err));
+                EXPECT(dit != NULL && tripi_anima_dit_forward(dit, li2, b2, lh2, lw2, 0.75f, ci2, cl2, on2) == 0,
+                       "NPU Q4 M=512 forward failed");
+                tripi_anima_dit_close(dit);
+                double c4 = cosine_sim(oc2, on2, ln2);
+                printf("    [anima-dit] NPU Q4_t vs CPU Q4_t (256x256 B=2 M=512, 40L): cos=%.6f\n", c4);
+                EXPECT(c4 > 0.995, "NPU Q4_t M=512 parity too low: cos=%.6f", c4);
+            }
+            free(li2); free(ci2); free(oc2); free(on2);
+        }
+
         free(lat_in); free(ctx_in); free(ref_out); free(got_out);
     }
 
