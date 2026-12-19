@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "tripi_lora_types.h"
 #include "tripi_stream.h"
 
 #ifdef __cplusplus
@@ -121,6 +122,7 @@ typedef struct {
 } TriPiDenseSpec;
 
 int     tripi_v2_dense_init(const TriPiDenseSpec *spec);
+int     tripi_v2_dense_set_lora(const TriPiLoraSpec *spec);
 void    tripi_v2_dense_free(void);
 void    tripi_v2_dense_reset_kv(void);
 // Full prefill of n tokens at pos0 -> returns argmax token id (or writes normed last hidden to out_h if non-NULL)
@@ -256,9 +258,11 @@ typedef struct {
 int     tripi_v2_moe_init(const TriPiMoeSpec *spec);
 void    tripi_v2_moe_free(void);
 void    tripi_v2_moe_reset_kv(void);
+int     tripi_v2_moe_set_lora(const TriPiLoraSpec *spec);
 // Full token-grouped prefill of n tokens at pos0
 int32_t tripi_v2_moe_prefill(const int32_t *ids, int n, int pos0, float *out_h_opt, int do_head);
 int32_t tripi_v2_moe_prefill_embeds(const int32_t *ids, const float *embeds, int n, int pos0, float *out_h_opt, int do_head);
+int     tripi_v2_moe_prefill_all_h(const int32_t *ids, int n, int pos0, float *out_all_h);
 // Single-token lock-free M=1 decode at pos (with optional head slice [head_r0, head_r1))
 int32_t tripi_v2_moe_step(int32_t tok, int pos, float *out_h_opt, int head_r0, int head_r1, float *out_best_val);
 // Body-only M=1 step returning BOTH raw x_last (for Mali-G720 GPU head) AND normed h_last (for CPU head)
@@ -664,6 +668,7 @@ typedef struct {
 } TriPiQ4Spec;
 
 int     tripi_v2_q4_init(const TriPiQ4Spec *spec);
+int     tripi_v2_q4_set_lora(const TriPiLoraSpec *spec);
 void    tripi_v2_q4_free(void);
 void    tripi_v2_q4_reset_kv(void);
 int32_t tripi_v2_q4_prefill(const int32_t *ids, int n, int pos0, float *out_h_final_opt, int do_head);
@@ -869,6 +874,7 @@ typedef struct {
 } TriPiGptOssSpec;
 
 int     tripi_v2_gptoss_init(const TriPiGptOssSpec *spec);
+int     tripi_v2_gptoss_set_lora(const TriPiLoraSpec *spec);
 void    tripi_v2_gptoss_free(void);
 void    tripi_v2_gptoss_reset_kv(void);
 void    tripi_v2_gptoss_set_stream_store(TriPiStreamStore *store, int prefetch_mode, int prefill_bypass);

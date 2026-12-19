@@ -16,6 +16,7 @@
 #endif
 
 #include "tripi_flung.h"
+#include "tripi_lora.h"
 #include "tripi_cpu_topo.h"
 
 #include <errno.h>
@@ -2111,6 +2112,13 @@ struct TriPiFlung {
     int                    has_gpu_head;
     double                 gpu_head_s_acc;
 
+    /* Optional runtime LoRA adapter (borrowed a/b ptrs; must outlive tripi_flung_destroy) */
+    int             lora_active;
+    int             lora_nl;
+    int             lora_max_rank;
+    TriPiLoraLayer *lora_layers;
+    float          *lora_mid;
+
     /* Telemetry */
     uint64_t       prepack_bytes;
     double         load_s;
@@ -3268,6 +3276,8 @@ void tripi_flung_destroy(TriPiFlung *f) {
     free(f->u_buf);
     free(f->qkv_buf);
     free(f->q_head);
+    free(f->lora_layers);
+    free(f->lora_mid);
     free(f->k_head);
     free(f->v_head);
     free(f->attn_out);
@@ -3286,6 +3296,57 @@ void tripi_flung_destroy(TriPiFlung *f) {
     flung_owned_free(&f->owned_f32);
     free(f->owned_layer_specs);
     free(f);
+}
+
+int tripi_flung_set_lora(TriPiFlung *f, const TriPiLoraSpec *spec) {
+    if (!f) return -1;
+    free(f->lora_layers); f->lora_layers = NULL;
+    free(f->lora_mid);    f->lora_mid    = NULL;
+    f->lora_active   = 0;
+    f->lora_nl       = 0;
+    f->lora_max_rank = 0;
+    if (!spec || spec->nl <= 0 || !spec->layers) return 0;
+    if (spec->nl > f->spec.nl) return -1;
+
+    const int H = f->spec.H, FF = f->spec.FF;
+    int max_r = 0, active_cnt = 0;
+    for (int l = 0; l < spec->nl; l++) {
+        for (int s = 0; s < TRIPI_LORA_SLOT_COUNT; s++) {
+            const TriPiLoraMatrix *lm = &spec->layers[l].slot[s];
+            if (lm->rank <= 0) continue;
+            if (!lm->a || !lm->b || lm->fmt != 0) return -1;
+            int exp_in = 0, exp_out = 0;
+            switch (s) {
+                case TRIPI_LORA_Q:           exp_in = H;  exp_out = H;      break;
+                case TRIPI_LORA_K:           exp_in = H;  exp_out = H;      break;
+                case TRIPI_LORA_V:           exp_in = H;  exp_out = H;      break;
+                case TRIPI_LORA_QKV:         exp_in = H;  exp_out = 3 * H;  break;
+                case TRIPI_LORA_O:           exp_in = H;  exp_out = H;      break;
+                case TRIPI_LORA_FFN_GATE:    exp_in = H;  exp_out = FF;     break;
+                case TRIPI_LORA_FFN_UP:      exp_in = H;  exp_out = FF;     break;
+                case TRIPI_LORA_FFN_GATE_UP: exp_in = H;  exp_out = 2 * FF; break;
+                case TRIPI_LORA_FFN_DOWN:    exp_in = FF; exp_out = H;      break;
+                default: return -1;
+            }
+            if (lm->in_dim != exp_in || lm->out_dim != exp_out) return -1;
+            if (lm->rank > max_r) max_r = lm->rank;
+            active_cnt++;
+        }
+    }
+    if (active_cnt == 0) return 0;
+
+    f->lora_layers = (TriPiLoraLayer *)calloc((size_t)spec->nl, sizeof(TriPiLoraLayer));
+    f->lora_mid    = (float *)flung_aligned_alloc((size_t)max_r * sizeof(float));
+    if (!f->lora_layers || !f->lora_mid) {
+        free(f->lora_layers); f->lora_layers = NULL;
+        free(f->lora_mid);    f->lora_mid    = NULL;
+        return -1;
+    }
+    memcpy(f->lora_layers, spec->layers, (size_t)spec->nl * sizeof(TriPiLoraLayer));
+    f->lora_nl       = spec->nl;
+    f->lora_max_rank = max_r;
+    f->lora_active   = 1;
+    return 0;
 }
 
 TriPiFlung *tripi_flung_create(const TriPiFlungSpec *spec, char *err_buf, size_t err_cap) {
@@ -4030,7 +4091,7 @@ int tripi_flung_forward_block(
         }
     }
 
-    const int use_npu = (f->npu != NULL && !tripi_npu_dense_is_quarantined(f->npu));
+    const int use_npu = (!f->lora_active && f->npu != NULL && !tripi_npu_dense_is_quarantined(f->npu));
     if (use_npu) (void)tripi_npu_dense_prefetch_async(f->npu, 0);
 
     const float attn_scale = 1.0f / sqrtf((float)HD);
@@ -4074,6 +4135,13 @@ int tripi_flung_forward_block(
         if (!npu_qkv_done) {
             flung_gemm_slice(&f->pool, &f->act_q, &lr->attn_qkv, f->u_buf, H, n,
                              0, 3 * H, 0, H, NULL, f->qkv_buf, 3 * H, 0, 0);
+            if (f->lora_active && l < f->lora_nl) {
+                const TriPiLoraLayer *ll = &f->lora_layers[l];
+                tripi_lora_apply_f32(&ll->slot[TRIPI_LORA_QKV], f->u_buf, n, f->qkv_buf, 3 * H, 0,     f->lora_mid);
+                tripi_lora_apply_f32(&ll->slot[TRIPI_LORA_Q],   f->u_buf, n, f->qkv_buf, 3 * H, 0,     f->lora_mid);
+                tripi_lora_apply_f32(&ll->slot[TRIPI_LORA_K],   f->u_buf, n, f->qkv_buf, 3 * H, H,     f->lora_mid);
+                tripi_lora_apply_f32(&ll->slot[TRIPI_LORA_V],   f->u_buf, n, f->qkv_buf, 3 * H, 2 * H, f->lora_mid);
+            }
         }
 
         /* 3c. Split Q/K/V, per-head QK-RMSNorm, exact NORM RoPE */
@@ -4103,6 +4171,10 @@ int tripi_flung_forward_block(
         if (!npu_wo_done) {
             flung_gemm_slice(&f->pool, &f->act_q, &lr->attn_output, f->attn_out, H, n,
                              0, H, 0, H, NULL, f->o_buf, H, 0, 0);
+            if (f->lora_active && l < f->lora_nl) {
+                tripi_lora_apply_f32(&f->lora_layers[l].slot[TRIPI_LORA_O],
+                                     f->attn_out, n, f->o_buf, H, 0, f->lora_mid);
+            }
         }
 
         /* 3f. Post-attention gate1 + optional Heretic post-gate edit + residual */
@@ -4132,10 +4204,20 @@ int tripi_flung_forward_block(
         if (!npu_ffn_done) {
             flung_gemm_slice(&f->pool, &f->act_q, &lr->ffn_up, f->u_buf, H, n,
                              0, 2 * FF, 0, H, NULL, f->gu_buf, 2 * FF, 0, 0);
+            if (f->lora_active && l < f->lora_nl) {
+                const TriPiLoraLayer *ll = &f->lora_layers[l];
+                tripi_lora_apply_f32(&ll->slot[TRIPI_LORA_FFN_GATE_UP], f->u_buf, n, f->gu_buf, 2 * FF, 0,  f->lora_mid);
+                tripi_lora_apply_f32(&ll->slot[TRIPI_LORA_FFN_GATE],    f->u_buf, n, f->gu_buf, 2 * FF, 0,  f->lora_mid);
+                tripi_lora_apply_f32(&ll->slot[TRIPI_LORA_FFN_UP],      f->u_buf, n, f->gu_buf, 2 * FF, FF, f->lora_mid);
+            }
             FlungSwiGluCtx sc = { f->gu_buf, f->act_buf, n, FF, 2 * FF, FF, FF };
             flung_parallel(&f->pool, flung_swiglu_task, &sc);
             flung_gemm_slice(&f->pool, &f->act_q, &lr->ffn_down, f->act_buf, FF, n,
                              0, H, 0, FF, NULL, f->o_buf, H, 0, 0);
+            if (f->lora_active && l < f->lora_nl) {
+                tripi_lora_apply_f32(&f->lora_layers[l].slot[TRIPI_LORA_FFN_DOWN],
+                                     f->act_buf, n, f->o_buf, H, 0, f->lora_mid);
+            }
         }
 
         /* 3i. Post-FFN gate2 + optional Heretic post-gate edit + residual */

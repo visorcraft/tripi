@@ -29,6 +29,7 @@
 #include "tripi_anima.h"
 #include "tripi_anima_dit.h"
 #include "tripi_anima_npu.h"
+#include "tripi_detect.h"
 #include "tripi_pixel.h"
 #include "tripi_hash.h"
 #include "tripi_json.h"
@@ -309,6 +310,8 @@ typedef struct {
     int         drafter_k;
     int         flung_steps;
     const char *rel_draft_heads;
+    const char *rel_lora;
+    const char *rel_detect_heads;
 } BenchTarget;
 
 /* Build an exact n_target-token prompt without underflow; measure real tokenization latency on exact text */
@@ -366,6 +369,8 @@ static int32_t *make_exact_prompt(const TriPiTokenizer *tok, const char *base_te
     return exact;
 }
 
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
 static const BenchTarget TARGETS[] = {
     /* 1. ERNIE-4.5-0.3B (tiny dense: 6T optimal) */
     { "ernie-4.5-0.3b-cpu-plain",     "cpu-plain",   "bench_models/ernie-4.5-0.3b/ERNIE-4.5-0.3B-PT-Q8_0.gguf",
@@ -558,7 +563,24 @@ static const BenchTarget TARGETS[] = {
       "anima-gem-2.9b/npu_q8", NULL, NULL, 8, 512, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 28, 0, 0, NULL },
     { "anima-gem-2.9b-accel-q4",      "accel-q4",    "anima-gem-2.9b",
       "anima-gem-2.9b/npu_q4t", NULL, NULL, 8, 512, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 28, 0, 0, NULL },
+    /* 28. EcoSlop-9B (ecogpt/dualdet-v3-9b: Qwen3.5-9B + MultiScalePool + 3 MLP heads) */
+    { "ecoslop-9b-cpu-q8",            "cpu-q8",      "ecoslop-9b/EcoSlop-9B-Q8_0.gguf",
+      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 0, 0, 0, NULL,
+      NULL, "ecoslop-9b/dualdet_v3.safetensors" },
+    { "ecoslop-9b-cpu-q4",            "cpu-q4",      "ecoslop-9b/EcoSlop-9B-Q4_K_M.gguf",
+      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 0, 0, 0, NULL,
+      NULL, "ecoslop-9b/dualdet_v3.safetensors" },
+    { "ecoslop-9b-accel-q4",          "accel-q4",    "ecoslop-9b/EcoSlop-9B-Q4_K_M.gguf",
+      "ecoslop-9b/npu-q4t", NULL, NULL, 7, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 0, 0, 0, NULL,
+      NULL, "ecoslop-9b/dualdet_v3.safetensors" },
+    { "ecoslop-9b-lora-q8",           "lora-q8",     "ecoslop-9b/Qwen3.5-9B-Base-Q8_0.gguf",
+      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 0, 0, 0, NULL,
+      "ecoslop-9b/dualdet_v3.safetensors", "ecoslop-9b/dualdet_v3.safetensors" },
+    { "ecoslop-9b-lora-q4",           "lora-q4",     "ecoslop-9b/Qwen3.5-9B-Base-Q4_K_M.gguf",
+      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 0, 0, 0, NULL,
+      "ecoslop-9b/dualdet_v3.safetensors", "ecoslop-9b/dualdet_v3.safetensors" },
 };
+#pragma GCC diagnostic pop
 
 static const char PROMPT_PIXELLM[] = "Hello ";
 
@@ -814,10 +836,174 @@ static int run_anima_target_json(const BenchTarget *bt, const char *root, int ru
     return 0;
 }
 
+static int run_detect_target_json(const BenchTarget *bt, const char *root, int runs, TriPiJsonBuf *jb) {
+    char gguf_path[1024], heads_path[1024], lora_path[1024], npu_dir[1024], npu_d27[1060];
+    snprintf(gguf_path, sizeof(gguf_path), "%s/%s", root, bt->rel_gguf);
+    snprintf(heads_path, sizeof(heads_path), "%s/%s", root, bt->rel_detect_heads);
+    if (!file_exists(gguf_path) || !path_exists(heads_path)) {
+        fprintf(stderr, "[bench] SKIP %-28s (model or detect heads not found)\n", bt->id);
+        return 2;
+    }
+    if (bt->rel_lora && bt->rel_lora[0]) {
+        snprintf(lora_path, sizeof(lora_path), "%s/%s", root, bt->rel_lora);
+        if (!path_exists(lora_path)) {
+            fprintf(stderr, "[bench] SKIP %-28s (lora adapter not found)\n", bt->id);
+            return 2;
+        }
+    }
+
+    TriPiEngineConfig cfg;
+    tripi_engine_config_default(&cfg);
+    cfg.gguf_path       = gguf_path;
+    cfg.n_threads       = bt->n_threads;
+    cfg.tmax            = bt->tmax;
+    cfg.kv_type         = bt->kv_type;
+    cfg.gpu_head_policy = TRIPI_POLICY_OFF;
+    cfg.npu_policy      = (bt->rel_npu && bt->rel_npu[0]) ? TRIPI_POLICY_ON : TRIPI_POLICY_OFF;
+    cfg.eager_npu       = (bt->rel_npu && bt->rel_npu[0]) ? 1 : 0;
+    if (bt->rel_lora && bt->rel_lora[0]) {
+        cfg.lora_path  = lora_path;
+        cfg.lora_scale = 1.0f;
+    }
+    if (bt->rel_npu && bt->rel_npu[0]) {
+        snprintf(npu_dir, sizeof(npu_dir), "%s/%s", root, bt->rel_npu);
+        snprintf(npu_d27, sizeof(npu_d27), "%s/tripi_dense27b.tnpu", npu_dir);
+        if (file_exists(npu_d27)) cfg.npu_cache_dir = npu_dir;
+    }
+
+    double t_load0 = mono_sec();
+    TriPiEngine *eng = tripi_engine_create(&cfg);
+    if (!eng) {
+        fprintf(stderr, "[bench] ERR  %-28s failed to load engine\n", bt->id);
+        return -1;
+    }
+    TriPiEngineInfo info;
+    tripi_engine_info(eng, &info);
+
+    char derr[256] = {0};
+    TriPiDetector *det = tripi_detect_open(heads_path, NULL, info.H, derr, sizeof(derr));
+    double load_ms = (mono_sec() - t_load0) * 1e3;
+    if (!det) {
+        fprintf(stderr, "[bench] ERR  %-28s detect_open failed: %s\n", bt->id, derr);
+        tripi_engine_destroy(eng);
+        return -1;
+    }
+
+    const TriPiTokenizer *tok = tripi_engine_tokenizer(eng);
+    int32_t *ids511  = make_exact_prompt(tok, PROMPT_DIVERSE, 511, NULL, NULL);
+    int32_t *ids1535 = make_exact_prompt(tok, PROMPT_DIVERSE, 1535, NULL, NULL);
+    if (!ids511 || !ids1535) {
+        free(ids511); free(ids1535);
+        tripi_detect_close(det);
+        tripi_engine_destroy(eng);
+        return -1;
+    }
+    size_t len511 = 0, len1535 = 0;
+    char *txt511  = tripi_tok_decode(tok, ids511,  511,  true, &len511);
+    char *txt1535 = tripi_tok_decode(tok, ids1535, 1535, true, &len1535);
+    free(ids511);
+    free(ids1535);
+    if (!txt511 || !txt1535 || len511 == 0 || len1535 == 0) {
+        free(txt511); free(txt1535);
+        tripi_detect_close(det);
+        tripi_engine_destroy(eng);
+        return -1;
+    }
+
+    /* Warmup */
+    TriPiDetectResult res512, res1536;
+    memset(&res512, 0, sizeof(res512));
+    memset(&res1536, 0, sizeof(res1536));
+    if (tripi_detect_score_text(eng, det, txt511, len511, bt->config_class, &res512, derr, sizeof(derr)) != 0) {
+        fprintf(stderr, "[bench] ERR  %-28s warmup failed: %s\n", bt->id, derr);
+        free(txt511); free(txt1535);
+        tripi_detect_close(det);
+        tripi_engine_destroy(eng);
+        return -1;
+    }
+
+    int n_runs = (runs < 1) ? 1 : ((runs > 64) ? 64 : runs);
+    double pp512_arr[64], pp1536_arr[64], h512_arr[64], h1536_arr[64], tot512_arr[64], tot1536_arr[64];
+    for (int r = 0; r < n_runs; r++) {
+        if (tripi_detect_score_text(eng, det, txt511, len511, bt->config_class, &res512, derr, sizeof(derr)) != 0 ||
+            tripi_detect_score_text(eng, det, txt1535, len1535, bt->config_class, &res1536, derr, sizeof(derr)) != 0) {
+            fprintf(stderr, "[bench] ERR  %-28s run %d failed: %s\n", bt->id, r, derr);
+            free(txt511); free(txt1535);
+            tripi_detect_close(det);
+            tripi_engine_destroy(eng);
+            return -1;
+        }
+        pp512_arr[r]   = (res512.prefill_ms  > 0.0) ? ((double)res512.n_tokens  / (res512.prefill_ms  * 1e-3)) : 0.0;
+        pp1536_arr[r]  = (res1536.prefill_ms > 0.0) ? ((double)res1536.n_tokens / (res1536.prefill_ms * 1e-3)) : 0.0;
+        h512_arr[r]    = res512.head_ms;
+        h1536_arr[r]   = res1536.head_ms;
+        tot512_arr[r]  = res512.prefill_ms  + res512.head_ms;
+        tot1536_arr[r] = res1536.prefill_ms + res1536.head_ms;
+    }
+
+    double pp512_med   = median_dbl(pp512_arr,   n_runs);
+    double pp1536_med  = median_dbl(pp1536_arr,  n_runs);
+    double h512_med    = median_dbl(h512_arr,    n_runs);
+    double h1536_med   = median_dbl(h1536_arr,   n_runs);
+    double tot512_med  = median_dbl(tot512_arr,  n_runs);
+    double tot1536_med = median_dbl(tot1536_arr, n_runs);
+    double dpm512      = (tot512_med  > 0.0) ? (60000.0 / tot512_med)  : 0.0;
+    double dpm1536     = (tot1536_med > 0.0) ? (60000.0 / tot1536_med) : 0.0;
+
+    double rss_mib = 0.0, hwm_mib = 0.0, temp_c = 0.0;
+    int cpu0_mhz = 0, gpu_mhz = 0;
+    tripi_proc_mem_mib(&rss_mib, &hwm_mib);
+    sample_board_telemetry(&cpu0_mhz, &gpu_mhz, &temp_c);
+
+    uint64_t model_bytes = 0;
+    char model_hash[TRIPI_SHA256_HEX];
+    hash_path_and_size(gguf_path, &model_bytes, model_hash);
+
+    fprintf(stderr,
+            "[bench] OK   %-28s pp512=%6.2f pp1536=%6.2f tok/s  head=%.1fms  docs/min@512=%.1f  "
+            "label=%s (p_human=%.4f)  rss=%.0fMiB\n",
+            bt->id, pp512_med, pp1536_med, h512_med, dpm512, res512.label, res512.p_human, rss_mib);
+
+    tripi_jb_printf(jb,
+        "{\"id\":\"%s\",\"config_class\":\"%s\",\"arch\":\"%s\","
+        "\"model_rel_path\":\"%s\",\"model_size_bytes\":%llu,"
+        "\"runs\":%d,\"threads\":%d,\"load_ms\":%.2f,"
+        "\"pp512_tps\":%.2f,\"pp1536_tps\":%.2f,"
+        "\"head_512_ms\":%.2f,\"head_1536_ms\":%.2f,"
+        "\"doc_512_ms\":%.2f,\"doc_1536_ms\":%.2f,"
+        "\"docs_per_min_512\":%.2f,\"docs_per_min_1536\":%.2f,"
+        "\"n_tokens_512\":%d,\"n_tokens_1536\":%d,"
+        "\"label\":\"%s\",\"p_human\":%.4f,"
+        "\"has_npu\":%s,\"has_lora\":%s,"
+        "\"rss_mib\":%.1f,\"hwm_mib\":%.1f,"
+        "\"cpu0_mhz\":%d,\"gpu_mhz\":%d,\"soc_temp_c\":%.1f}",
+        bt->id, bt->config_class, info.arch,
+        bt->rel_gguf, (unsigned long long)model_bytes,
+        n_runs, bt->n_threads, load_ms,
+        pp512_med, pp1536_med,
+        h512_med, h1536_med,
+        tot512_med, tot1536_med,
+        dpm512, dpm1536,
+        res512.n_tokens, res1536.n_tokens,
+        res512.label, res512.p_human,
+        info.has_npu ? "true" : "false", info.has_lora ? "true" : "false",
+        rss_mib, hwm_mib,
+        cpu0_mhz, gpu_mhz, temp_c);
+
+    free(txt511);
+    free(txt1535);
+    tripi_detect_close(det);
+    tripi_engine_destroy(eng);
+    return 0;
+}
+
 static int run_one_target_json(const BenchTarget *bt, const char *root, int runs, int n_prompt,
                                bool geomean_suite, TriPiJsonBuf *jb) {
     if (strncmp(bt->id, "anima-gem-2.9b-", 15) == 0) {
         return run_anima_target_json(bt, root, runs, jb);
+    }
+    if (bt->rel_detect_heads && bt->rel_detect_heads[0]) {
+        return run_detect_target_json(bt, root, runs, jb);
     }
     char gguf_path[1024], npu_dir[1024], npu_bundle[1060], npu_d27[1060], npu_g4[1060], npu_g4s[1060], e3_path[1024], dr_path[1024], dh_path[1024];
     snprintf(gguf_path, sizeof(gguf_path), "%s/%s", root, bt->rel_gguf);

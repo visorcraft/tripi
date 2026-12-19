@@ -12,6 +12,7 @@
 #include "tripi_drafter.h"
 #include "tripi_flung.h"
 #include "tripi_gemma4.h"
+#include "tripi_lora.h"
 #include "tripi_npu.h"
 #include "tripi_pack_cache.h"
 #include "tripi_pixel.h"
@@ -171,6 +172,7 @@ struct TriPiEngine {
     float             *spec_h2;      /* [HC * H] */
     float             *spec_h3;      /* [H] */
     float             *spec_hall;    /* [17 * H] */
+    TriPiLoraAdapter  *lora;         /* optional runtime PEFT LoRA adapter (must outlive tripi_v2_moe_free) */
 };
 
 /* Core helpers (tripi_engine_c.c) */

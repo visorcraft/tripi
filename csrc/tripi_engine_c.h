@@ -14,6 +14,7 @@
 #include <stdint.h>
 
 #include "tripi_gguf.h"
+#include "tripi_lora_types.h"
 #include "tripi_planner.h"
 #include "tripi_stream.h"
 #include "tripi_tokenizer.h"
@@ -73,6 +74,13 @@ typedef struct {
     int         prefetch_mode;     /* 0=off, 1=early_router, 2=markov, 4=trans */
     int         quarantine_pct;    /* default 10 */
     int         verify_crc32c;     /* 0 or 1 */
+
+    /* Universal runtime LoRA adapters (PEFT SafeTensors or GGUF, stackable up to TRIPI_MAX_LORAS) */
+    const char *lora_path;                  /* legacy single-adapter path (used if n_loras == 0) */
+    float       lora_scale;                 /* multiplier on (lora_alpha / denom), default 1.0 */
+    const char *lora_paths[TRIPI_MAX_LORAS];
+    float       lora_scales[TRIPI_MAX_LORAS];
+    int         n_loras;
 
     /* PixelLM-10M (SafeTensors byte-level backend) options */
     int         pixel_quant_mode;    /* 0 = auto (Q8_0), 1 = BF16, 2 = Q8_0 */
@@ -190,6 +198,8 @@ typedef struct {
     bool             has_gpu_head;
     bool             has_stream;
     bool             has_npu;
+    bool             has_lora;
+    int              n_loras;
     bool             can_batch;
     bool             has_recurrent;
     bool             has_loopres;
@@ -245,6 +255,8 @@ int     tripi_engine_prefill_embeds_ex(TriPiEngine *eng, const int32_t *ids, con
                                        int n, int pos0, bool do_head, float *out_h, int32_t *out_tok);
 int     tripi_engine_prefill_ex(TriPiEngine *eng, const int32_t *ids, int n, int pos0, bool do_head,
                                 float *out_h, int32_t *out_tok);
+int     tripi_engine_prefill_all_h_ex(TriPiEngine *eng, const int32_t *ids, int n, int pos0,
+                                      float *out_all_h);
 int     tripi_engine_step_ex(TriPiEngine *eng, int32_t tok, int pos, float *out_h, int32_t *out_tok);
 int     tripi_engine_body_step_ex(TriPiEngine *eng, int32_t tok, int pos, float *out_h);
 int32_t tripi_engine_prefill(TriPiEngine *eng, const int32_t *ids, int n, int pos0, bool do_head, float *out_h);
