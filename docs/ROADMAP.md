@@ -1,6 +1,6 @@
-# TriPi Release History & Engineering Record (`v1.0.0` - `v1.6.0`)
+# TriPi Release History & Engineering Record (`v1.0.0` - `v1.7.0`)
 
-TriPi `v1.6.0` is the current minor release of the C11 and Vulkan SPIR-V 5-complex LLM inference engine for CIX P1 (CD8180 Sky1) systems, covering 25 models / 75 verified benchmark targets (`bench/scoreboard.json`) with full `meta-models/Muse-Glimmer-1.5-30B` acceleration (3-Way Zhouyi V3 NPU + Mali-G720 GPU Head + official DFlash-2 lossless speculation + `inkling2` tokenizer + ATEM XML tool calling) and a uniform 25-model `docs/models/` catalog. All core subsystems, hardware packers, upstream ecosystem integrations (`MongrelDB v0.70.2`, `sky1-zhouyi-v3-driver`), multimodal vision/video pipelines, and out-of-core NVMe MoE streaming are unit-tested and hardware-verified.
+TriPi `v1.7.0` is the current minor release of the C11 and Vulkan SPIR-V 5-complex inference engine for CIX P1 (CD8180 Sky1) systems, covering 26 models / 78 verified benchmark targets (`bench/scoreboard.json`) with full `zamay/Anima-Gem-2.9B` Text-to-Image generation (40-layer Cosmos DiT + Zhouyi V3 `TNPU0005` + `USMMLA Q4_t` + Mali-G720 GPU Flash-Attention + `BFMMLA` Wan 2.1 VAE + OpenAI `POST /v1/images/generations`), `MongrelDB v0.70.2`, and a 26-model CIX P1 board-agnostic `docs/models/` catalog. All core subsystems, hardware packers, upstream ecosystem integrations (`MongrelDB v0.70.2`, `sky1-zhouyi-v3-driver`), multimodal vision/video pipelines, and out-of-core NVMe MoE streaming are unit-tested and hardware-verified.
 
 ---
 
@@ -88,6 +88,13 @@ TriPi `v1.6.0` is the current minor release of the C11 and Vulkan SPIR-V 5-compl
 
 ---
 
-## Future Hardware-Dependent Opportunities (`v1.7+`)
+## Shipped in `v1.7.0` (`BOARD-VERIFIED`)
+
+- **`zamay/Anima-Gem-2.9B` Text-to-Image Engine, Zhouyi V3 `TNPU0005` & `BFMMLA` Wan 2.1 VAE (`26` Models / `78` Targets):** Added TriPi's first full text-to-image pipeline: direct C11 HF `tokenizer.json` loaders (Qwen2/3 BPE + T5 Unigram), `Qwen3-0.6B` (`cos=1.0000000`) + 6-layer `AnimaLLMAdapter` (`cos=1.0000000`), 40-layer `CosmosTransformer3DModel` DiT (`Q8_0`, `USMMLA Q4_t`, `BF16`, batched CFG, cached cross-attn K/V, FlowMatch Euler + 16-step DPM++ 2M + opt-in `--teacache`), Zhouyi V3 `TNPU0005` (`geoms=48,144,288`, `tile_m <= 288`, A520 ioctl pin + 8x A720, `0` fallbacks; `19.96 s/step` `512x512`, `3.54 GiB` HWM), opt-in Mali-G720 GPU FP16 Flash-Attention (`cos=1.000000`), exact `T=1` 2D-collapsed `BFMMLA` Wan 2.1 VAE (`113.6 s -> 7.51 s`, `15.1x` speedup, `cos=0.9999979`), zero-dep C11 PNG/Base64 encoder, `tripi-cli --image-out`, OpenAI `POST /v1/images/generations` (`b64_json`), and `docs/models/anima-gem-2.9b.md`.
+- **MongrelDB `v0.70.2` Upgrade & Verification Gate:** Upgraded Cortex-A520 persistent recall to `MongrelDB v0.70.2` (`TRIPI_MONGRELDB_VERSION="0.70.2"`), verified `69/69` `make strict-test` PASS, `make sanitize` 100% PASS, `0` warnings, `0` ABI removals, and `0` regressions.
+
+---
+
+## Future Hardware-Dependent Opportunities (`v1.8+`)
 1. **Full Multi-GB DeepSeek/Kimi MLA Checkpoints & Trained EAGLE-3 Drafters:** Kernel and manifest infrastructure is shipped and verified; end-to-end throughput tuning activates as compatible checkpoints are staged on CIX P1 hardware.
 2. **PanVK Driver Evolution:** Re-evaluate Mali-G720 Split-K GPU attention crossover on future Mesa `panvk` releases and larger `M >= 4` batched decode regimes.

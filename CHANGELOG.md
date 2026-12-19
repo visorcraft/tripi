@@ -2,7 +2,7 @@
 
 All notable changes to TriPi are documented in this file.
 
-## [Unreleased]
+## v1.7.0
 
 ### Added
 - **Anima-Gem-2.9B Text-to-Image Engine, Zhouyi V3 `TNPU0005` NPU & Wan 2.1 `BFMMLA` VAE (`csrc/tripi_png.{h,c}`, `csrc/tripi_anima.h`, `csrc/tripi_anima_text.c`, `csrc/tripi_anima_vae.c`, `csrc/tripi_anima_dit.{h,c}`, `csrc/tripi_anima_npu.{h,c}`, `shaders/valhall_anima_attn.comp`, `tests/test_anima_{pipe,dit,serve}.c`):**

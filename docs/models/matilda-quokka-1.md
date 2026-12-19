@@ -9,7 +9,7 @@
 | **Quant / Format** | GGUF `Q4_K_M` (`24.33 GB` on disk) |
 | **Architecture / Params** | `quokka` (40B dense hybrid: 96 layers = GDN + Gated Full-Attn + FP32 Affine Relay, `H=5120`, `FF=17408`) |
 | **RAM + NPU WBUF Footprint** | NPU+GPU (recommended): `19,871.3 MiB` (`19.41 GiB`) RSS + `4,032.0 MiB` (`3.94 GiB`) WBUF (`102.0 MiB` `Q8_0` KV); CPU plain: `23,027.6 MiB` (`22.49 GiB`) RSS |
-| **NPU / Stream Prep** | Prebuilt weight-free `tripi_dense27b_quokka-40b_q4t_ff5376_attn0_wo0_hdmd0.tnpu.gz` from [`v1.6.0` release](https://github.com/visorcraft/tripi/releases/tag/v1.6.0) + `tripi-pack-npu --mode dense-q4t --ff-npu 5376 --attn-npu 0 --wo-npu 0` |
+| **NPU / Stream Prep** | Prebuilt weight-free `tripi_dense27b_quokka-40b_q4t_ff5376_attn0_wo0_hdmd0.tnpu.gz` from [`v1.7.0` release](https://github.com/visorcraft/tripi/releases/tag/v1.7.0) + `tripi-pack-npu --mode dense-q4t --ff-npu 5376 --attn-npu 0 --wo-npu 0` |
 | **Drafter / Vision / Tools / Streaming** | Mali-G720 GPU Head (`--gpu-head-frac 0.35`, or `0.25`), optional `--pld`, no vision/NVMe streaming |
 | **Best Verified `pp512` / Warm TTFT / `tg`** | `6.13` CPU -> **`6.79 tok/s`** NPU+GPU (`+10.8%`) / **`75.44 s`** (`75,436.77 ms`) / `1.67` CPU -> **`1.82 tok/s`** GeoMean (`+9.0%`) |
 
