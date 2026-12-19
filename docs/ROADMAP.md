@@ -1,6 +1,6 @@
-# TriPi Release History & Engineering Record (`v1.0.0` - `v1.7.2`)
+# TriPi Release History & Engineering Record (`v1.0.0` - `v1.7.3`)
 
-TriPi `v1.7.2` is the current release of the C11 and Vulkan SPIR-V 5-complex inference engine for CIX P1 (CD8180 Sky1) systems, covering 27 models / 82 verified benchmark targets (`bench/scoreboard.json`) with full `Jiunsong/SuperMuse-Glimmer-1.5` text + 50-layer ViT vision support, `zamay/Anima-Gem-2.9B` Text-to-Image generation (40-layer Cosmos DiT + Zhouyi V3 `TNPU0005` + `USMMLA Q4_t` + Mali-G720 GPU Flash-Attention + `BFMMLA` Wan 2.1 VAE + OpenAI `POST /v1/images/generations`), `MongrelDB v0.70.3`, and a 27-model CIX P1 board-agnostic `docs/models/` catalog. All core subsystems, hardware packers, upstream ecosystem integrations (`MongrelDB v0.70.3`, `sky1-zhouyi-v3-driver`), multimodal vision/video pipelines, and out-of-core NVMe MoE streaming are unit-tested and hardware-verified.
+TriPi `v1.7.3` is the current release of the C11 and Vulkan SPIR-V 5-complex inference engine for CIX P1 (CD8180 Sky1) systems, covering 27 models / 82 verified benchmark targets (`bench/scoreboard.json`) with full `Jiunsong/SuperMuse-Glimmer-1.5` text + 50-layer ViT vision support, `zamay/Anima-Gem-2.9B` Text-to-Image generation (40-layer Cosmos DiT + Zhouyi V3 `TNPU0005` + `USMMLA Q4_t` + Mali-G720 GPU Flash-Attention + `BFMMLA` Wan 2.1 VAE + OpenAI `POST /v1/images/generations`), `MongrelDB v0.70.3`, and a 27-model CIX P1 board-agnostic `docs/models/` catalog. All core subsystems, hardware packers, upstream ecosystem integrations (`MongrelDB v0.70.3`, `sky1-zhouyi-v3-driver`), multimodal vision/video pipelines, and out-of-core NVMe MoE streaming are unit-tested and hardware-verified.
 
 ---
 
@@ -104,6 +104,12 @@ TriPi `v1.7.2` is the current release of the C11 and Vulkan SPIR-V 5-complex inf
 ## Shipped in `v1.7.2` (`BOARD-VERIFIED`)
 
 - **SuperMuse Glimmer 1.5 & Full Muse Glimmer Vision Encoder (`27` Models / `82` Targets):** Added `TRIPI_VIS_ARCH_MUSE_GLIMMER` (50L ViT, dual temporal patch conv, half-pixel bilinear pos-embd, sparse `32x32` window attention, 1-indexed NORM 2D RoPE, NEON `GELU_ERF`, `K > 8192` `BFMMLA` fix for `FF=8960`, chunked Mali-G720 GPU co-execution, channel-outer pixel-shuffle, 3-layer `BF16` projector, aspect-preserving `muse_glimmer_grid_size()`, `<|image_start|>`/`<|image|>`/`<|image_end|>` splicing), fused multi-output attention linear batch (`v2_linear_multi_batch`), multi-cache `muse-glimmer` NPU auto-discovery, `gguf_is_2d()` trailing-unit-dim packer support, and `docs/models/supermuse-glimmer-1.5.md`. Board-verified on 32 GB CIX P1 (`70/70` `make strict-test`, `47/47` `make sanitize`, `0` compiler warnings, `0` NPU fallbacks): **`14.20 tok/s pp512`** (`+56.9%` vs CPU `9.05`), **`5.42* tok/s` chat `tg128` GeoMean** (`+159.3%` vs CPU `2.09`, **`6.71*`** math, `tau_gm=2.86`), live 50L ViT vision (`14.64 s` end-to-end on `512x512` PNG -> `532x532` `361` visual tokens), and `+1.6%` faster base `muse-glimmer-1.5-accel-spec` (`5.70*` GeoMean).
+
+---
+
+## Shipped in `v1.7.3` (`BOARD-VERIFIED`)
+
+- **`qwen4exp` Chat Template Metadata Auto-Detection & `--template` Help (`#3`):** Added `tripi_chat_detect_template()` and `tripi_tok_default_template()` to inspect GGUF `tokenizer.chat_template` metadata for `arch=qwen4exp`, automatically routing `Qwen3.8-Flash-Next` to `qwen35` (preventing unclosed reasoning monologues from Qwen4's `Reasoning effort is set to off.` / `<think></think>` format) while keeping `Qwen4-35B-A3B` on `qwen4` unchanged. Propagated `default_template` through `TriPiEngineInfo`, `tripi-cli` (including `--inspect`), `tripi-server` (startup banner + routing), and `tripi-bench`, documented `--template` and `qwen35` in `tripi-server --help`, `tripi-cli --help`, and `csrc/tripi_tokenizer.h`, and added `qwen4exp_chat_template_detect` (`71/71` `make strict-test`, `48/48` `make sanitize`).
 
 ---
 

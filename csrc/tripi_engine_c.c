@@ -275,6 +275,8 @@ static TriPiEngine *create_pixellm_engine(TriPiEngine *eng, double t0) {
 
     eng->info.family   = TRIPI_FAMILY_PIXELLM;
     snprintf(eng->info.arch, sizeof(eng->info.arch), "pixellm");
+    snprintf(eng->info.default_template, sizeof(eng->info.default_template), "%s",
+             tripi_tok_default_template(eng->tok));
     eng->info.nl       = pi.global_layers * pi.global_loops;
     eng->info.H        = pi.global_dim;
     eng->info.NH       = pi.global_heads;
@@ -364,6 +366,8 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
 
     const char *arch = tripi_gguf_arch(eng->gguf);
     snprintf(eng->info.arch, sizeof(eng->info.arch), "%s", arch);
+    snprintf(eng->info.default_template, sizeof(eng->info.default_template), "%s",
+             tripi_tok_default_template(eng->tok));
 
     uint64_t gguf_total_bytes = 0;
     for (int s = 0; s < tripi_gguf_num_shards(eng->gguf); s++) {

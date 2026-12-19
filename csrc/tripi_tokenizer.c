@@ -58,6 +58,7 @@ typedef struct {
 struct TriPiTokenizer {
     char          arch[64];
     char          pre[64];
+    char          default_template[32];
     TriPiTokMode  mode;
     bool          use_inkling2_pre;
     int32_t       vocab_size;
@@ -293,6 +294,9 @@ TriPiTokenizer *tripi_tok_from_gguf(const TriPiGguf *g) {
     for (char *p = tok->arch; *p; p++) *p = (char)tolower((unsigned char)*p);
     snprintf(tok->pre, sizeof(tok->pre), "%s", tripi_gguf_get_str(g, "tokenizer.ggml.pre", ""));
     for (char *p = tok->pre; *p; p++) *p = (char)tolower((unsigned char)*p);
+    const char *gguf_ct = tripi_gguf_get_str(g, "tokenizer.chat_template", NULL);
+    snprintf(tok->default_template, sizeof(tok->default_template), "%s",
+             tripi_chat_detect_template(tok->arch, gguf_ct, NULL));
     tok->use_inkling2_pre = (strcmp(tok->pre, "inkling2") == 0 ||
                              strcmp(tok->pre, "llama4") == 0 ||
                              strcmp(tok->arch, "muse-glimmer") == 0 ||
@@ -686,6 +690,9 @@ int32_t      tripi_tok_mask_id(const TriPiTokenizer *tok) { return tok ? tok->ma
 bool         tripi_tok_add_bos_default(const TriPiTokenizer *tok) { return tok ? tok->add_bos : false; }
 const char  *tripi_tok_arch(const TriPiTokenizer *tok) { return tok ? tok->arch : ""; }
 const char  *tripi_tok_pre(const TriPiTokenizer *tok)  { return tok ? tok->pre : ""; }
+const char  *tripi_tok_default_template(const TriPiTokenizer *tok) {
+    return (tok && tok->default_template[0]) ? tok->default_template : "chatml";
+}
 
 bool tripi_tok_is_eos(const TriPiTokenizer *tok, int32_t id) {
     if (!tok || id < 0 || id >= tok->vocab_size) return false;
@@ -696,6 +703,8 @@ TriPiTokenizer *tripi_tok_create_byte_identity(const char *arch, int32_t eos_id)
     TriPiTokenizer *tok = (TriPiTokenizer *)calloc(1, sizeof(TriPiTokenizer));
     if (!tok) return NULL;
     snprintf(tok->arch, sizeof(tok->arch), "%s", (arch && arch[0]) ? arch : "pixellm");
+    snprintf(tok->default_template, sizeof(tok->default_template), "%s",
+             tripi_chat_detect_template(tok->arch, NULL, NULL));
     tok->mode = TRIPI_TOK_MODE_BYTES;
 
     int32_t eff_eos = (eos_id >= 256) ? eos_id : 256;
@@ -2217,10 +2226,34 @@ static void sb_str(StrBuf *sb, const char *s) {
     if (s) sb_append(sb, s, strlen(s));
 }
 
-static const char *resolve_template_id(const char *arch, const char *override) {
-    if (override && override[0]) return override;
+static bool qwen4exp_template_is_qwen35(const char *tmpl) {
+    if (!tmpl || !tmpl[0]) return false;
+    if (strstr(tmpl, "<think>\\n\\n</think>\\n\\n") != NULL ||
+        strstr(tmpl, "<think>\n\n</think>\n\n") != NULL) {
+        return true;
+    }
+    bool has_q4_off = (strstr(tmpl, "effort == 'off'") != NULL ||
+                       strstr(tmpl, "effort == \"off\"") != NULL ||
+                       strstr(tmpl, "'off')") != NULL ||
+                       strstr(tmpl, "\"off\")") != NULL);
+    if (!has_q4_off &&
+        (strstr(tmpl, "<tool_response>") != NULL ||
+         strstr(tmpl, "enable_thinking is defined and enable_thinking is false") != NULL)) {
+        return true;
+    }
+    return false;
+}
+
+const char *tripi_chat_detect_template(
+    const char *arch,
+    const char *gguf_chat_template,
+    const char *template_override
+) {
+    if (template_override && template_override[0]) return template_override;
     if (!arch) return "chatml";
-    if (strcmp(arch, "qwen4exp") == 0) return "qwen4";
+    if (strcmp(arch, "qwen4exp") == 0) {
+        return qwen4exp_template_is_qwen35(gguf_chat_template) ? "qwen35" : "qwen4";
+    }
     if (strcmp(arch, "qwen35") == 0 || strcmp(arch, "qwen35moe") == 0 ||
         strcmp(arch, "qwen3moe") == 0 || strcmp(arch, "qwen3") == 0 ||
         strcmp(arch, "quokka") == 0 || strcmp(arch, "nanbeige") == 0) return "qwen35";
@@ -2235,6 +2268,10 @@ static const char *resolve_template_id(const char *arch, const char *override) {
     if (strcmp(arch, "gpt-oss") == 0) return "harmony";
     if (strcmp(arch, "muse-glimmer") == 0 || strcmp(arch, "muse_glimmer") == 0) return "muse-glimmer";
     return "chatml";
+}
+
+static const char *resolve_template_id(const char *arch, const char *override) {
+    return tripi_chat_detect_template(arch, NULL, override);
 }
 
 const char *const *tripi_chat_stop_strings(const char *arch, const char *template_override) {

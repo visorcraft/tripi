@@ -43,6 +43,7 @@ bool         tripi_tok_is_eos(const TriPiTokenizer *tok, int32_t id);
 const char  *tripi_tok_piece(const TriPiTokenizer *tok, int32_t id, uint32_t *out_len);
 const char  *tripi_tok_arch(const TriPiTokenizer *tok);
 const char  *tripi_tok_pre(const TriPiTokenizer *tok);
+const char  *tripi_tok_default_template(const TriPiTokenizer *tok);
 
 /* Encode UTF-8 text into token IDs.
  * add_bos: -1 = model default, 0 = false, 1 = true.
@@ -88,8 +89,19 @@ typedef struct {
     const char *content;
 } TriPiChatMessage;
 
+/* Resolve effective chat template ID from arch, optional GGUF tokenizer.chat_template,
+ * and optional explicit override (template_override always wins).
+ */
+const char *tripi_chat_detect_template(
+    const char *arch,
+    const char *gguf_chat_template,
+    const char *template_override
+);
+
 /* Render chat messages into a newly allocated prompt string (caller frees).
- * template_override: NULL or "" to auto-select from tok->arch ("chatml", "qwen4", "gemma", "llama3", "ernie4_5", "plain").
+ * template_override: NULL or "" to auto-select from arch ("chatml", "qwen35", "qwen4",
+ * "gemma4", "gemma", "llama3", "ernie4_5", "lfm3", "flung", "zaya1", "harmony",
+ * "muse-glimmer", "pixellm", "plain").
  */
 char *tripi_chat_render(
     const char *arch,

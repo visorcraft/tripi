@@ -193,6 +193,7 @@ int main(int argc, char **argv) {
         { "qwen4_tool_render",            test_qwen4_tool_render },
         { "chatml_json_tool_render",      test_chatml_json_tool_render },
         { "qwen_tool_route",              test_qwen_tool_route },
+        { "qwen4exp_chat_template_detect", test_qwen4exp_chat_template_detect },
         { "tool_call_id_order",           test_tool_call_id_order },
         { "tool_choice_required",         test_tool_choice_required },
         { "json_schema_subset",           test_json_schema_subset },

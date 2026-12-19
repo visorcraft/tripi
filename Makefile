@@ -336,6 +336,7 @@ sanitize: check-version $(SPVS) $(BUILD_SAN)/tripi-test-san $(BUILD_SAN)/tripi-p
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter qwen4_tool_render
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter chatml_json_tool_render
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter qwen_tool_route
+	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter qwen4exp_chat_template_detect
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter tool_call_id_order
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter tool_choice_required
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter json_schema_subset

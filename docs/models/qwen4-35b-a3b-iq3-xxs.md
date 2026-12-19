@@ -9,7 +9,7 @@
 | **Quant / Format** | 2-shard GGUF `GSQ-RCO-IQ3_XXS` (`15.54 GB` primary shard) |
 | **Architecture / Params** | `qwen4exp` (35B total / 3B active hybrid GDN + Full-Attn MoE + streaming PLE + built-in `blk.40` MTP head: 40 layers, `H=2048`, `FF=512`, `NE=256`, `TOPK=8`) |
 | **RAM + NPU WBUF Footprint** | CPU+Spec (recommended): `11,540.6 MiB` (`11.27 GiB`) RSS + `0 MiB` WBUF; NPU plain: `9,377.8 MiB` (`-1.6 GiB` RSS vs CPU) + `13,600.0 MiB` WBUF (`24.07-26.47 MiB` `Q8_0` KV) |
-| **NPU / Stream Prep** | Optional prebuilt `tripi_moe_qwen35-qwen4-35b_nl40_H2048_FF512_NE256_K8_split176.tnpu.gz` (or `split128`) from [`v1.7.2` release](https://github.com/visorcraft/tripi/releases/tag/v1.7.2) + `tripi-pack-npu --mode moe-q4m --split-e 176` |
+| **NPU / Stream Prep** | Optional prebuilt `tripi_moe_qwen35-qwen4-35b_nl40_H2048_FF512_NE256_K8_split176.tnpu.gz` (or `split128`) from [`v1.7.3` release](https://github.com/visorcraft/tripi/releases/tag/v1.7.3) + `tripi-pack-npu --mode moe-q4m --split-e 176` |
 | **Drafter / Vision / Tools / Streaming** | Built-in `blk.40` Auto-MTP + `--pld` (Hybrid PLD+MTP), Qwen4 JSON/XML tool calling, vision (`--mmproj`, `420.2 ms` ViT), continuous batching (`B=4` reaches `28.52 agg tok/s`), Cortex-A520 MongrelDB recall + L2 Repo-PLD |
 | **Best Verified `pp512` / Warm TTFT / `tg`** | **`81.25 tok/s`** (CPU plain, `77.19` NPU) / **`6.30 s`** (`6,301.18 ms`) / `12.25` plain, **`17.17* tok/s`** (`tg128`, CPU + Hybrid PLD+MTP, `tau=2.95`) |
 

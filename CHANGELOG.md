@@ -2,6 +2,17 @@
 
 All notable changes to TriPi are documented in this file.
 
+## v1.7.3
+
+### Fixed
+- **`qwen4exp` Chat Template Auto-Detection for `Qwen3.8-Flash-Next` & `--template` CLI/Server Documentation (`#3`, `csrc/tripi_tokenizer.{h,c}`, `csrc/tripi_engine_c.{h,c}`, `csrc/tripi_{cli,server,bench}.c`, `tests/test_smol_serve.c`):**
+  - Added `tripi_chat_detect_template()` and `tripi_tok_default_template()` to inspect GGUF `tokenizer.chat_template` metadata when `general.architecture == "qwen4exp"`, automatically selecting `qwen35` for `Qwen3.8-Flash-Next` (`<think>\n\n</think>\n\n`, no `Reasoning effort is set to off.` injection, Qwen3.5 XML tool format) while preserving `qwen4` for `Qwen4-35B-A3B` and explicit `--template` overrides.
+  - Propagated `default_template` through `TriPiEngineInfo` into `tripi-cli` (`--chat`, multimodal prompts, and `--inspect` JSON `"chat_template"`), `tripi-server` (tool routing, chat rendering, prefix checkpoint identity, and startup banner `template=...`), and `tripi-bench` (`--geomean`).
+  - Documented `--template <name>` in `tripi-server --help` and added `qwen35` (plus all supported template names) to `tripi-cli --help` and `csrc/tripi_tokenizer.h`.
+  - Added `qwen4exp_chat_template_detect` unit + real-GGUF regression tests in `tests/test_smol_serve.c` (registered in `tripi-test` and `make sanitize`) and updated `docs/models/qwen3.8-flash-next.md`.
+
+---
+
 ## v1.7.2
 
 ### Added

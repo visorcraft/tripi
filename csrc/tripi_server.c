@@ -1487,7 +1487,9 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
     size_t prefix_str_len = 0;
     char *recall_block = NULL;
     char *merged_user  = NULL;
-    const char *tmpl = srv->tmpl_override[0] ? srv->tmpl_override : NULL;
+    const char *tmpl = srv->tmpl_override[0]
+                     ? srv->tmpl_override
+                     : (srv->info.default_template[0] ? srv->info.default_template : NULL);
     TriPiMmPrepared mprep;
     memset(&mprep, 0, sizeof(mprep));
     char mm_err[256];
@@ -2114,6 +2116,7 @@ static void print_usage(const char *prog) {
         "  --model-name, --alias <id> Model ID advertised on /v1/models\n"
         "  --jinja                    Accepted for llama-server drop-in compatibility\n"
         "  --api-key <secret>         Optional Bearer auth secret\n"
+        "  --template <name>          Override chat template (chatml, qwen35, qwen4, gemma4, gemma, llama3, ernie4_5, lfm3, flung, zaya1, harmony, muse-glimmer, pixellm, plain)\n"
         "  --npu-cache <dir>          Optional Zhouyi V3 NPU pack directory\n"
         "  --recall-dir <dir>         Optional Cortex-A520 MongrelDB recall directory\n"
         "  --recall-overwrite         Clear recall directory on startup\n"
@@ -2453,10 +2456,13 @@ int main(int argc, char **argv) {
     const char *mtp_pol_s = (gp.mtp_policy == TRIPI_POLICY_ON) ? "on"
                           : ((gp.mtp_policy == TRIPI_POLICY_AUTO) ? "auto"
                              : (gp.use_mtp ? "on" : "off"));
+    const char *active_tmpl = srv.tmpl_override[0]
+                            ? srv.tmpl_override
+                            : (srv.info.default_template[0] ? srv.info.default_template : srv.info.arch);
     fprintf(stderr,
-            "[tripi-server] Pure-C server listening on http://%s:%d (model=%s arch=%s "
+            "[tripi-server] Pure-C server listening on http://%s:%d (model=%s arch=%s template=%s "
             "load=%.1fms eff_B=%d npu=%d gpu_head=%d mtp_policy=%s has_mtp=%d pld=%d recall=%d",
-            host, port, srv.model_name, srv.info.arch, srv.info.load_s * 1e3,
+            host, port, srv.model_name, srv.info.arch, active_tmpl, srv.info.load_s * 1e3,
             sst.effective_batch_cap,
             srv.info.has_npu ? 1 : 0, srv.info.has_gpu_head ? 1 : 0,
             mtp_pol_s, srv.info.has_mtp ? 1 : 0, gp.use_pld ? 1 : 0,

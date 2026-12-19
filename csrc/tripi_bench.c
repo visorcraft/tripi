@@ -983,7 +983,8 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
         for (int s = 0; s < 3; s++) {
             TriPiChatMessage msg = { "user", suite_p[s] };
             size_t rlen = 0;
-            char *rend = tripi_chat_render(info.arch, NULL, &msg, 1, false, &rlen);
+            const char *eff_tmpl = info.default_template[0] ? info.default_template : NULL;
+            char *rend = tripi_chat_render(info.arch, eff_tmpl, &msg, 1, false, &rlen);
             const char *txt = (rend && rlen > 0) ? rend : suite_p[s];
             size_t tlen = (rend && rlen > 0) ? rlen : strlen(suite_p[s]);
             int32_t *sp = NULL;

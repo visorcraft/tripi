@@ -129,7 +129,7 @@ static void print_usage(const char *prog) {
         "  --prompt-file <path>       Read prompt text from file\n"
         "  --chat                     Wrap prompt using model chat template\n"
         "  --system <text>            Optional system message (with --chat)\n"
-        "  --template <name>          Override chat template (chatml, qwen4, gemma, llama3, ernie4_5, plain)\n"
+        "  --template <name>          Override chat template (chatml, qwen35, qwen4, gemma4, gemma, llama3, ernie4_5, lfm3, flung, zaya1, harmony, muse-glimmer, pixellm, plain)\n"
         "  --thinking                 Enable thinking mode in chat template\n"
         "  --add-bos <auto|0|1>       BOS insertion override (default: auto)\n"
         "  -n, --n-new <n>            Max tokens to generate (default: 128)\n"
@@ -207,6 +207,8 @@ static int run_inspect(const char *model_path) {
                         tripi_tok_bos_id(tok),
                         tripi_tok_eos_id(tok),
                         tripi_tok_add_bos_default(tok) ? "true" : "false");
+        tripi_jb_puts(&jb, ",\"chat_template\":");
+        tripi_jb_cstr(&jb, tripi_tok_default_template(tok));
     }
     int64_t lr_r = tripi_gguf_arch_i64(g, "loopres.num_loops", 0);
     if (lr_r >= 2) {
@@ -721,10 +723,13 @@ int main(int argc, char **argv) {
             tripi_engine_destroy(eng);
             return 1;
         }
-        rendered = tripi_chat_render(info.arch, tmpl_override, mprep.text_msgs, mprep.n_messages,
+        const char *eff_tmpl = (tmpl_override && tmpl_override[0])
+                             ? tmpl_override
+                             : (info.default_template[0] ? info.default_template : NULL);
+        rendered = tripi_chat_render(info.arch, eff_tmpl, mprep.text_msgs, mprep.n_messages,
                                      enable_think, &final_len);
         if (rendered) final_prompt = rendered;
-        const char *const *stops = tripi_chat_stop_strings(info.arch, tmpl_override);
+        const char *const *stops = tripi_chat_stop_strings(info.arch, eff_tmpl);
         if (stops) {
             int ns = 0;
             while (stops[ns]) ns++;
@@ -754,9 +759,12 @@ int main(int argc, char **argv) {
             msgs[n_msgs].role    = "user";
             msgs[n_msgs].content = prompt;
             n_msgs++;
-            rendered = tripi_chat_render(info.arch, tmpl_override, msgs, n_msgs, enable_think, &final_len);
+            const char *eff_tmpl = (tmpl_override && tmpl_override[0])
+                                 ? tmpl_override
+                                 : (info.default_template[0] ? info.default_template : NULL);
+            rendered = tripi_chat_render(info.arch, eff_tmpl, msgs, n_msgs, enable_think, &final_len);
             if (rendered) final_prompt = rendered;
-            const char *const *stops = tripi_chat_stop_strings(info.arch, tmpl_override);
+            const char *const *stops = tripi_chat_stop_strings(info.arch, eff_tmpl);
             if (stops) {
                 int ns = 0;
                 while (stops[ns]) ns++;

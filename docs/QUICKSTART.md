@@ -256,7 +256,7 @@ Pack GGUF or SafeTensors weights for MoE, Dense, Gemma 4, FLUNG, or Anima (`buil
 - MoE, Dense, and Anima fall back to CPU with a clear `stderr` warning and hint if `--npu-cache` is missing its `.tnpu` bundle or fails validation. Gemma 4 E2B / Nemotron-3.5-Bolt-E4B require a compatible `TNPU0003`/`TNPU0004` bundle and fail to load without one.
 
 #### Supported NPU Models, Recommended Pack Flags & Prebuilt Weight-Free `.tnpu` Assets
-Prebuilt, weight-free `TNPU0001` (MoE), `TNPU0002` (Dense-27B / Muse Glimmer 1.5 / SmolSwarm-9B / Quokka / Nanbeige / FLUNG), and `TNPU0005` (Anima-Gem-2.9B) bundles are attached to the [`v1.7.2` GitHub release](https://github.com/visorcraft/tripi/releases/tag/v1.7.2) (verified against `SHA256SUMS_tnpu.txt`). Match the exact `--split-e` (for MoE), `--ff-npu / --attn-npu / --wo-npu` (for Dense/FLUNG), or `--npu-ratio` (for Anima) you passed to `tripi-pack-npu`, decompress into your NPU cache directory, and run:
+Prebuilt, weight-free `TNPU0001` (MoE), `TNPU0002` (Dense-27B / Muse Glimmer 1.5 / SmolSwarm-9B / Quokka / Nanbeige / FLUNG), and `TNPU0005` (Anima-Gem-2.9B) bundles are attached to the [`v1.7.3` GitHub release](https://github.com/visorcraft/tripi/releases/tag/v1.7.3) (verified against `SHA256SUMS_tnpu.txt`). Match the exact `--split-e` (for MoE), `--ff-npu / --attn-npu / --wo-npu` (for Dense/FLUNG), or `--npu-ratio` (for Anima) you passed to `tripi-pack-npu`, decompress into your NPU cache directory, and run:
 
 ```bash
 # Example (MoE):

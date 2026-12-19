@@ -1029,3 +1029,102 @@ int test_openai_error_object(void) {
     tripi_jb_free(&jb);
     return 0;
 }
+
+int test_qwen4exp_chat_template_detect(void) {
+    /* 1. Pure unit checks on tripi_chat_detect_template() */
+    const char *qwen4_jinja =
+        "{%- if reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}{%- endif -%}"
+        "{{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.' -}}"
+        "{%- if effort == 'off' -%}{{- '</think>' -}}{%- endif -%}";
+    const char *qwen38_jinja_escaped =
+        "{%- if enable_thinking is defined and enable_thinking is false %}"
+        "{{- '<think>\\n\\n</think>\\n\\n' }}{%- else %}{{- '<think>\\n' }}{%- endif %}"
+        "{{- '\\n<tool_response>\\n' }}";
+    const char *qwen38_jinja_newline =
+        "{%- if enable_thinking is defined and enable_thinking is false %}"
+        "{{- '<think>\n\n</think>\n\n' }}{%- else %}{{- '<think>\n' }}{%- endif %}";
+
+    EXPECT(strcmp(tripi_chat_detect_template("qwen4exp", NULL, NULL), "qwen4") == 0,
+           "qwen4exp NULL metadata falls back to qwen4");
+    EXPECT(strcmp(tripi_chat_detect_template("qwen4exp", "", NULL), "qwen4") == 0,
+           "qwen4exp empty metadata falls back to qwen4");
+    EXPECT(strcmp(tripi_chat_detect_template("qwen4exp", qwen4_jinja, NULL), "qwen4") == 0,
+           "Qwen4-35B-A3B template stays qwen4");
+    EXPECT(strcmp(tripi_chat_detect_template("qwen4exp", qwen38_jinja_escaped, NULL), "qwen35") == 0,
+           "Qwen3.8-Flash-Next escaped-newline template resolves to qwen35");
+    EXPECT(strcmp(tripi_chat_detect_template("qwen4exp", qwen38_jinja_newline, NULL), "qwen35") == 0,
+           "Qwen3.8-Flash-Next literal-newline template resolves to qwen35");
+
+    /* Explicit overrides always win */
+    EXPECT(strcmp(tripi_chat_detect_template("qwen4exp", qwen38_jinja_escaped, "qwen4"), "qwen4") == 0,
+           "explicit qwen4 override wins");
+    EXPECT(strcmp(tripi_chat_detect_template("qwen4exp", qwen4_jinja, "qwen35"), "qwen35") == 0,
+           "explicit qwen35 override wins");
+    EXPECT(strcmp(tripi_chat_detect_template("qwen4exp", qwen38_jinja_escaped, "chatml"), "chatml") == 0,
+           "explicit chatml override wins");
+
+    /* 2. Render & tool routing checks for both variants */
+    TriPiChatMessage msg = { "user", "Explain memory ordering in ARMv9." };
+    size_t rlen = 0;
+    char *q35_off = tripi_chat_render("qwen4exp", "qwen35", &msg, 1, false, &rlen);
+    EXPECT(q35_off != NULL && strstr(q35_off, "Reasoning effort is set to off.") == NULL,
+           "qwen35 render omits Qwen4 off system line");
+    EXPECT(q35_off && rlen >= strlen("<|im_start|>assistant\n<think>\n\n</think>\n\n") &&
+           strcmp(q35_off + rlen - strlen("<|im_start|>assistant\n<think>\n\n</think>\n\n"),
+                  "<|im_start|>assistant\n<think>\n\n</think>\n\n") == 0,
+           "qwen35 non-thinking prefill has newlines");
+    free(q35_off);
+
+    char *q35_on = tripi_chat_render("qwen4exp", "qwen35", &msg, 1, true, &rlen);
+    EXPECT(q35_on && rlen >= strlen("<|im_start|>assistant\n<think>\n") &&
+           strcmp(q35_on + rlen - strlen("<|im_start|>assistant\n<think>\n"),
+                  "<|im_start|>assistant\n<think>\n") == 0,
+           "qwen35 thinking prefill ends with <think>\\n");
+    free(q35_on);
+
+    char *q4_off = tripi_chat_render("qwen4exp", "qwen4", &msg, 1, false, &rlen);
+    EXPECT(q4_off != NULL &&
+           strncmp(q4_off, "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n",
+                   strlen("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n")) == 0,
+           "qwen4 render keeps Reasoning effort is set to off.");
+    EXPECT(q4_off && rlen >= strlen("<|im_start|>assistant\n<think></think>") &&
+           strcmp(q4_off + rlen - strlen("<|im_start|>assistant\n<think></think>"),
+                  "<|im_start|>assistant\n<think></think>") == 0,
+           "qwen4 non-thinking prefill keeps tight <think></think>");
+    free(q4_off);
+
+    TriPiToolRoute r;
+    EXPECT(tripi_tools_route("qwen4exp", "qwen35", NULL, false, false, NULL, &r) == 0 &&
+           r.err == 0 && r.shell == TRIPI_TOOL_SHELL_QWEN35 && r.format == TRIPI_TOOL_FMT_XML,
+           "qwen4exp with qwen35 template routes to Qwen3.5 XML shell");
+    EXPECT(tripi_tools_route("qwen4exp", "qwen4", NULL, false, false, NULL, &r) == 0 &&
+           r.err == 0 && r.shell == TRIPI_TOOL_SHELL_QWEN4 && r.format == TRIPI_TOOL_FMT_JSON,
+           "qwen4exp with qwen4 template routes to Qwen4 JSON shell");
+
+    /* 3. Optional real-GGUF metadata checks on board (do not skip if absent) */
+    char root[512], path[1024];
+    resolve_models_root(root, sizeof(root));
+    const struct {
+        const char *rel;
+        const char *expected_tmpl;
+    } real_cases[] = {
+        { "streaming_models/qwen38-flash-next/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf", "qwen35" },
+        { "bench_models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",           "qwen4"  },
+        { "bench_models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf",                 "qwen4"  },
+    };
+    for (size_t i = 0; i < sizeof(real_cases) / sizeof(real_cases[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", root, real_cases[i].rel);
+        if (!path_is_file(path)) continue;
+        TriPiGguf *g = tripi_gguf_open(path);
+        EXPECT(g != NULL, "open %s", path);
+        TriPiTokenizer *tok = tripi_tok_from_gguf(g);
+        EXPECT(tok != NULL, "tok %s", path);
+        EXPECT(strcmp(tripi_tok_arch(tok), "qwen4exp") == 0, "arch qwen4exp on %s", real_cases[i].rel);
+        EXPECT(strcmp(tripi_tok_default_template(tok), real_cases[i].expected_tmpl) == 0,
+               "expected default_template=%s on %s, got %s",
+               real_cases[i].expected_tmpl, real_cases[i].rel, tripi_tok_default_template(tok));
+        tripi_tok_free(tok);
+        tripi_gguf_close(g);
+    }
+    return 0;
+}

@@ -202,6 +202,7 @@ typedef struct {
     char             tok_fp[65];
     double           load_s;
     TriPiLoadTimers  load_timers;
+    char             default_template[32];
 } TriPiEngineInfo;
 
 typedef struct TriPiEngine TriPiEngine;

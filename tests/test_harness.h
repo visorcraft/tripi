@@ -83,6 +83,7 @@ int test_qwen_json_tool_stream(void);
 int test_qwen4_tool_render(void);
 int test_chatml_json_tool_render(void);
 int test_qwen_tool_route(void);
+int test_qwen4exp_chat_template_detect(void);
 int test_tool_call_id_order(void);
 int test_tool_choice_required(void);
 int test_json_schema_subset(void);
