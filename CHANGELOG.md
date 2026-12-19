@@ -2,6 +2,19 @@
 
 All notable changes to TriPi are documented in this file.
 
+## v1.7.2
+
+### Added
+- **SuperMuse Glimmer 1.5 & Full Muse Glimmer Vision Encoder (`csrc/tripi_vision.{h,c}`, `csrc/tripi_mm.c`, `csrc/tripi_v2.c`, `csrc/tripi_engine_backend.c`, `csrc/tripi_bench.c`, `tests/test_glimmer.c`, `docs/models/supermuse-glimmer-1.5.md`):**
+  - Added full `TRIPI_VIS_ARCH_MUSE_GLIMMER` (`4`) vision encoder in `libtripi_vision.so` for `mmproj-SuperMuse-Glimmer-1.5-BF16.gguf` (and base `Muse-Glimmer-1.5-30B` vision projectors): dual temporal patch conv (`patch_w0 + patch_w1`), half-pixel (`align_corners=false`) bilinear position embedding resize, sparse `32x32` window permutation with block-diagonal attention on 37/50 layers (global every 4th + last layer), 1-indexed NORM 2D RoPE (`theta=10000`), vectorized NEON `GELU_ERF` (`vis_gelu_erf_f32x4`), channel-outer `2x2` pixel-shuffle (`c * 4 + s`), and 3-layer `BF16` projector (`mm.0 -> mm.1 -> mm.2`) with Mali-G720 GPU offload.
+  - Removed the `K <= 8192` `BFMMLA` cap in `vis_gemm_task()` so `FF=8960` `ff_down` runs on the ARMv9.2 `BFMMLA` 4-row x 16-token fast kernel, and added chunked Mali-G720 GPU co-execution in `vis_linear_ex()` (plus shared Q/K/V chunking in `tripi_vision_encode()`) for images exceeding `gpu->max_tokens` (`1024`).
+  - Wired `csrc/tripi_mm.c` for `muse-glimmer*` `projector_type`, 3-layer `mm.0/mm.1/mm.2` loading, aspect-ratio-preserving `muse_glimmer_grid_size()`, and `<|image_start|>` (`200080`) / `<|image|>` (`200090`) / `<|image_end|>` (`200081`) vision token splicing.
+  - Added `v2_linear_multi_batch()` in `csrc/tripi_v2.c` to fuse shared activation quant+pack and thread barriers across `(attn_gate, attn_k, attn_v)` (NPU path) and `(attn_q, attn_gate, attn_k, attn_v)` (CPU path) when formats match, accelerating `SuperMuse-Glimmer-1.5-Q4_K_M` `Q8_0` attention projections with 100% bit-exact parity.
+  - Extended `tripi_eng_discover_dense27b_cache()` in `csrc/tripi_engine_backend.c` to check `npu-q4t`, `supermuse-glimmer-1.5-npu-q4t`, and `muse-glimmer-1.5-npu-q4t` gated by exact `meta.json` `model_fingerprint`, and added `gguf_is_2d()` in `csrc/tripi_pack_npu.c` so `llama-gguf-split` 4D trailing-unit-dimension tensors `(K, N, 1, 1)` pack cleanly.
+  - Appended 4 verified `supermuse-glimmer-1.5-*` targets to `bench/scoreboard.json` (`27` models / `82` targets, `78/78` prior preserved verbatim): `14.20 tok/s pp512` (`+56.9%` vs CPU `9.05`), `5.42* tok/s` chat `tg128` GeoMean (`+159.3%` vs CPU `2.09`, peaking at `6.71* tok/s` math, `tau_gm=2.86`, `0` NPU fallbacks), live 50L ViT vision verified end-to-end (`14.64 s` on `512x512` PNG -> `532x532` `361` visual tokens), `70/70` `make strict-test` PASS, `47/47` `make sanitize` PASS, and added `docs/models/supermuse-glimmer-1.5.md`.
+
+---
+
 ## v1.7.1
 
 ### Changed

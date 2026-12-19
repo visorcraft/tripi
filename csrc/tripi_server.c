@@ -2145,7 +2145,7 @@ static void print_usage(const char *prog) {
         "  --eagle3 <path>            Optional Eagle3 GGUF (for gpt-oss)\n"
         "  --drafter <path>           Optional DSpark/DFlash/DFlash2 drafter dir or GGUF\n"
         "  --solospec <dir>           Optional SoloSpec LoRA adapter directory\n"
-        "  --mmproj <path>            Optional multimodal mmproj GGUF (Gemma4/Qwen3VL/SigLIP)\n"
+        "  --mmproj <path>            Optional multimodal mmproj GGUF (Gemma4/Qwen3VL/SigLIP/MuseGlimmer)\n"
         "  --vpu / --no-vpu           Enable/disable Linlon VPU hardware video decoder\n"
         "  --vpu-dev <path>           Linlon VPU device path (default: /dev/video0)\n"
         "  --vision-size <n>          Default aligned vision resolution (default: projector native)\n"

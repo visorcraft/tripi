@@ -9,7 +9,11 @@
 
 #include "test_harness.h"
 #include "../csrc/tripi_v2.h"
+#include "../csrc/tripi_vision.h"
+#include "../csrc/tripi_mm.h"
+#include "../csrc/tripi_paths.h"
 
+#include <dlfcn.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -360,5 +364,343 @@ int test_glimmer_math_parity(void) {
         free(wg_q[l]); free(wg_f[l]); free(wfg_q[l]); free(wfg_f[l]);
         free(wfu_q[l]); free(wfu_f[l]); free(wfd_q[l]); free(wfd_f[l]);
     }
+    return 0;
+}
+
+static uint16_t *gl_make_bf16(uint32_t *st, int N, int K, float scale, float **out_f32) {
+    size_t tot = (size_t)N * (size_t)K;
+    uint16_t *b = (uint16_t *)malloc(tot * sizeof(uint16_t));
+    float    *f = (float    *)malloc(tot * sizeof(float));
+    if (!b || !f) { free(b); free(f); return NULL; }
+    for (size_t i = 0; i < tot; i++) {
+        float v = gl_rng_f32(st, scale);
+        uint32_t u;
+        memcpy(&u, &v, 4);
+        u += 0x7FFFu + ((u >> 16) & 1u);
+        uint16_t bf = (uint16_t)(u >> 16);
+        b[i] = bf;
+        uint32_t uf = (uint32_t)bf << 16;
+        memcpy(&f[i], &uf, 4);
+    }
+    *out_f32 = f;
+    return b;
+}
+
+static float *gl_make_f32(uint32_t *st, size_t n, float scale) {
+    float *p = (float *)malloc(n * sizeof(float));
+    if (!p) return NULL;
+    for (size_t i = 0; i < n; i++) p[i] = gl_rng_f32(st, scale);
+    return p;
+}
+
+static void ref_layernorm(const double *x, const float *w, const float *b, int D, double eps, double *out) {
+    double mean = 0.0;
+    for (int i = 0; i < D; i++) mean += x[i];
+    mean /= (double)D;
+    double var = 0.0;
+    for (int i = 0; i < D; i++) {
+        double d = x[i] - mean;
+        var += d * d;
+    }
+    double inv = 1.0 / sqrt(var / (double)D + eps);
+    for (int i = 0; i < D; i++) {
+        double v = (x[i] - mean) * inv;
+        if (w) v *= (double)w[i];
+        if (b) v += (double)b[i];
+        out[i] = v;
+    }
+}
+
+static double ref_gelu_erf(double x) {
+    return 0.5 * x * (1.0 + erf(x * 0.7071067811865475244));
+}
+
+int test_glimmer_vision_parity(void) {
+    /* 1. Verify Muse Glimmer special vision token resolution */
+    int32_t boi = -1, img_t = -1, eoi = -1;
+    tripi_mm_resolve_vision_tokens("muse-glimmer", NULL, &boi, &img_t, &eoi);
+    EXPECT(boi == 200080 && img_t == 200090 && eoi == 200081,
+           "muse-glimmer vision tokens mismatch: boi=%d img=%d eoi=%d", boi, img_t, eoi);
+
+    /* 2. Load libtripi_vision.so */
+    const char *env_lib = getenv("TRIPI_TEST_VISION_LIB");
+    void *dl = (env_lib && env_lib[0])
+        ? dlopen(env_lib, RTLD_LAZY | RTLD_LOCAL)
+        : tripi_dlopen_lib(NULL, "libtripi_vision.so", RTLD_LAZY | RTLD_LOCAL);
+    EXPECT(dl != NULL, "dlopen libtripi_vision.so failed (%s)", dlerror());
+
+    typedef int (*fn_vis_encode_t)(const TriPiVisSpec *, const float *, int, int, float *, int);
+    fn_vis_encode_t fn_enc = (fn_vis_encode_t)dlsym(dl, "tripi_vision_encode");
+    EXPECT(fn_enc != NULL, "dlsym tripi_vision_encode failed");
+
+    /* 3. Synthetic 5-layer non-square Muse-Glimmer ViT (nx=8, ny=6, pos_grid=4 -> 4 sparse windows of 16,16,8,8) */
+    const int nl = 5, H = 64, FF = 128, nh = 4, dh = 16;
+    const int ps = 4, nm = 2, pos_grid = 4, sf = 4;
+    const int img_w = 32, img_h = 24;
+    const int nx = img_w / ps, ny = img_h / ps, n_pos = nx * ny;
+    const int out_x = nx / nm, out_y = ny / nm, n_out = out_x * out_y;
+    const int patch_dim = 3 * ps * ps;
+    const int merged_dim = nm * nm * H;
+    const int mid0 = 80, mid1 = 80, proj_dim = 96;
+    const float eps = 1e-5f, theta = 10000.0f;
+
+    uint32_t rng = 0x172A1B3Cu;
+    float *img_chw  = gl_make_f32(&rng, (size_t)3 * img_w * img_h, 1.0f);
+    float *patch_w0 = gl_make_f32(&rng, (size_t)H * patch_dim, 0.25f);
+    float *patch_w1 = gl_make_f32(&rng, (size_t)H * patch_dim, 0.25f);
+    float *pos_embd = gl_make_f32(&rng, (size_t)pos_grid * pos_grid * H, 0.20f);
+    float *pre_ln_w = gl_make_norm(&rng, H), *pre_ln_b = gl_make_f32(&rng, (size_t)H, 0.05f);
+    float *post_ln_w = gl_make_norm(&rng, H), *post_ln_b = gl_make_f32(&rng, (size_t)H, 0.05f);
+
+    float *mm0_f = NULL, *mm1_f = NULL, *mm2_f = NULL;
+    uint16_t *mm0_b = gl_make_bf16(&rng, mid0,     merged_dim, 0.15f, &mm0_f);
+    uint16_t *mm1_b = gl_make_bf16(&rng, mid1,     mid0,       0.15f, &mm1_f);
+    uint16_t *mm2_b = gl_make_bf16(&rng, proj_dim, mid1,       0.15f, &mm2_f);
+    float *mm0_bias = gl_make_f32(&rng, (size_t)mid0,     0.05f);
+    float *mm1_bias = gl_make_f32(&rng, (size_t)mid1,     0.05f);
+    float *mm2_bias = gl_make_f32(&rng, (size_t)proj_dim, 0.05f);
+
+    TriPiVisLayer layers[5];
+    memset(layers, 0, sizeof(layers));
+    float    *ln1_w[5], *ln1_b[5], *ln2_w[5], *ln2_b[5];
+    float    *qb[5], *kb[5], *vb[5], *ob[5], *fub[5], *fdb[5];
+    float    *qf[5], *kf[5], *vf[5], *of[5], *fuf[5], *fdf[5];
+    uint16_t *qw[5], *kw[5], *vw[5], *ow[5], *fuw[5], *fdw[5];
+
+    for (int l = 0; l < nl; l++) {
+        ln1_w[l] = gl_make_norm(&rng, H); ln1_b[l] = gl_make_f32(&rng, (size_t)H, 0.05f);
+        ln2_w[l] = gl_make_norm(&rng, H); ln2_b[l] = gl_make_f32(&rng, (size_t)H, 0.05f);
+        qw[l]  = gl_make_bf16(&rng, H,  H,  0.20f, &qf[l]);  qb[l]  = gl_make_f32(&rng, (size_t)H,  0.05f);
+        kw[l]  = gl_make_bf16(&rng, H,  H,  0.20f, &kf[l]);  kb[l]  = gl_make_f32(&rng, (size_t)H,  0.05f);
+        vw[l]  = gl_make_bf16(&rng, H,  H,  0.20f, &vf[l]);  vb[l]  = gl_make_f32(&rng, (size_t)H,  0.05f);
+        ow[l]  = gl_make_bf16(&rng, H,  H,  0.20f, &of[l]);  ob[l]  = gl_make_f32(&rng, (size_t)H,  0.05f);
+        fuw[l] = gl_make_bf16(&rng, FF, H,  0.18f, &fuf[l]); fub[l] = gl_make_f32(&rng, (size_t)FF, 0.05f);
+        fdw[l] = gl_make_bf16(&rng, H,  FF, 0.18f, &fdf[l]); fdb[l] = gl_make_f32(&rng, (size_t)H,  0.05f);
+
+        layers[l].ln1_w = ln1_w[l]; layers[l].ln1_b = ln1_b[l];
+        layers[l].ln2_w = ln2_w[l]; layers[l].ln2_b = ln2_b[l];
+        layers[l].q.w = qw[l];   layers[l].q.b = qb[l];   layers[l].q.fmt = 30;
+        layers[l].k.w = kw[l];   layers[l].k.b = kb[l];   layers[l].k.fmt = 30;
+        layers[l].v.w = vw[l];   layers[l].v.b = vb[l];   layers[l].v.fmt = 30;
+        layers[l].o.w = ow[l];   layers[l].o.b = ob[l];   layers[l].o.fmt = 30;
+        layers[l].ff_up.w   = fuw[l]; layers[l].ff_up.b   = fub[l]; layers[l].ff_up.fmt   = 30;
+        layers[l].ff_down.w = fdw[l]; layers[l].ff_down.b = fdb[l]; layers[l].ff_down.fmt = 30;
+    }
+
+    TriPiVisSpec sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.arch          = TRIPI_VIS_ARCH_MUSE_GLIMMER;
+    sp.n_layers      = nl;
+    sp.H             = H;
+    sp.FF            = FF;
+    sp.n_heads       = nh;
+    sp.patch_size    = ps;
+    sp.n_merge       = nm;
+    sp.proj_dim      = proj_dim;
+    sp.pos_grid_size = pos_grid;
+    sp.ffn_act       = 1;
+    sp.norm_type     = 0;
+    sp.eps           = eps;
+    sp.rope_theta    = theta;
+    sp.kq_scale      = 1.0f / sqrtf((float)dh);
+    sp.n_threads     = 4;
+    sp.patch_w0      = patch_w0; sp.patch_w0_fmt = 0;
+    sp.patch_w1      = patch_w1; sp.patch_w1_fmt = 0;
+    sp.pos_embd      = pos_embd;
+    sp.pre_ln_w      = pre_ln_w;  sp.pre_ln_b  = pre_ln_b;
+    sp.post_ln_w     = post_ln_w; sp.post_ln_b = post_ln_b;
+    sp.mm0.w         = mm0_b; sp.mm0.b = mm0_bias; sp.mm0.fmt = 30; sp.mm0_out_dim = mid0;
+    sp.mm1.w         = mm1_b; sp.mm1.b = mm1_bias; sp.mm1.fmt = 30; sp.mm1_out_dim = mid1;
+    sp.mm2.w         = mm2_b; sp.mm2.b = mm2_bias; sp.mm2.fmt = 30;
+    sp.sparse_factor = sf;
+    sp.layers        = layers;
+
+    float *got = (float *)calloc((size_t)n_out * proj_dim, sizeof(float));
+    EXPECT(got != NULL, "alloc got embeds");
+    int n_got = fn_enc(&sp, img_chw, img_w, img_h, got, n_out);
+    EXPECT(n_got == n_out, "tripi_vision_encode returned %d != %d", n_got, n_out);
+
+    /* 4. Independent FP64 Reference */
+    int sp_perm[48], inv_perm[48], win_id[48], px_arr[48], py_arr[48];
+    int ptr = 0, wid = 0;
+    for (int wy = 0; wy < (ny + pos_grid - 1) / pos_grid; wy++) {
+        int y0 = wy * pos_grid, y1 = (y0 + pos_grid < ny) ? (y0 + pos_grid) : ny;
+        for (int wx = 0; wx < (nx + pos_grid - 1) / pos_grid; wx++) {
+            int x0 = wx * pos_grid, x1 = (x0 + pos_grid < nx) ? (x0 + pos_grid) : nx;
+            for (int py = y0; py < y1; py++) {
+                for (int px = x0; px < x1; px++) {
+                    int orig = py * nx + px;
+                    sp_perm[ptr]   = orig;
+                    inv_perm[orig] = ptr;
+                    win_id[ptr]    = wid;
+                    px_arr[ptr]    = px;
+                    py_arr[ptr]    = py;
+                    ptr++;
+                }
+            }
+            wid++;
+        }
+    }
+
+    /* Half-pixel bilinear pos_embd [pos_grid, pos_grid, H] -> [ny, nx, H] */
+    double pos_res[48][64];
+    for (int y = 0; y < ny; y++) {
+        double fy = ((double)y + 0.5) * ((double)pos_grid / (double)ny) - 0.5;
+        if (fy < 0.0) fy = 0.0;
+        if (fy > (double)(pos_grid - 1)) fy = (double)(pos_grid - 1);
+        int y0 = (int)floor(fy), y1 = (y0 + 1 < pos_grid) ? (y0 + 1) : y0;
+        double wy = fy - (double)y0;
+        for (int x = 0; x < nx; x++) {
+            double fx = ((double)x + 0.5) * ((double)pos_grid / (double)nx) - 0.5;
+            if (fx < 0.0) fx = 0.0;
+            if (fx > (double)(pos_grid - 1)) fx = (double)(pos_grid - 1);
+            int x0 = (int)floor(fx), x1 = (x0 + 1 < pos_grid) ? (x0 + 1) : x0;
+            double wx = fx - (double)x0;
+            double w00 = (1.0 - wx) * (1.0 - wy), w01 = wx * (1.0 - wy);
+            double w10 = (1.0 - wx) * wy,         w11 = wx * wy;
+            const float *p00 = pos_embd + ((size_t)y0 * pos_grid + x0) * H;
+            const float *p01 = pos_embd + ((size_t)y0 * pos_grid + x1) * H;
+            const float *p10 = pos_embd + ((size_t)y1 * pos_grid + x0) * H;
+            const float *p11 = pos_embd + ((size_t)y1 * pos_grid + x1) * H;
+            for (int c = 0; c < H; c++) {
+                pos_res[y * nx + x][c] = w00 * p00[c] + w01 * p01[c] + w10 * p10[c] + w11 * p11[c];
+            }
+        }
+    }
+
+    double hid[48][64];
+    for (int p = 0; p < n_pos; p++) {
+        double patch[48];
+        int idx = 0;
+        for (int c = 0; c < 3; c++) {
+            for (int ky = 0; ky < ps; ky++) {
+                for (int kx = 0; kx < ps; kx++) {
+                    patch[idx++] = (double)img_chw[((size_t)c * img_h + (py_arr[p] * ps + ky)) * img_w + (px_arr[p] * ps + kx)];
+                }
+            }
+        }
+        double h0[64], h1[64];
+        ref_matvec(patch_w0, H, patch_dim, patch, h0);
+        ref_matvec(patch_w1, H, patch_dim, patch, h1);
+        for (int c = 0; c < H; c++) hid[p][c] = h0[c] + h1[c] + pos_res[sp_perm[p]][c];
+        ref_layernorm(hid[p], pre_ln_w, pre_ln_b, H, eps, hid[p]);
+    }
+
+    const int half = dh / 2, qtr = dh / 4;
+    double inv_freq[4];
+    for (int i = 0; i < qtr; i++) inv_freq[i] = 1.0 / pow((double)theta, (2.0 * (double)i) / (double)half);
+
+    for (int l = 0; l < nl; l++) {
+        double nrm[48][64], Q[48][64], K[48][64], V[48][64], O[48][64];
+        for (int p = 0; p < n_pos; p++) {
+            ref_layernorm(hid[p], ln1_w[l], ln1_b[l], H, eps, nrm[p]);
+            ref_matvec(qf[l], H, H, nrm[p], Q[p]);
+            ref_matvec(kf[l], H, H, nrm[p], K[p]);
+            ref_matvec(vf[l], H, H, nrm[p], V[p]);
+            for (int c = 0; c < H; c++) { Q[p][c] += qb[l][c]; K[p][c] += kb[l][c]; V[p][c] += vb[l][c]; }
+            /* 1-indexed NORM 2D RoPE */
+            double pa = (double)(px_arr[p] + 1), pb = (double)(py_arr[p] + 1);
+            for (int h = 0; h < nh; h++) {
+                double *qh = Q[p] + h * dh, *kh = K[p] + h * dh;
+                for (int i = 0; i < qtr; i++) {
+                    double ca = cos(pa * inv_freq[i]), sa = sin(pa * inv_freq[i]);
+                    double cb = cos(pb * inv_freq[i]), sb = sin(pb * inv_freq[i]);
+                    double qx0 = qh[2 * i], qx1 = qh[2 * i + 1];
+                    qh[2 * i] = qx0 * ca - qx1 * sa; qh[2 * i + 1] = qx0 * sa + qx1 * ca;
+                    double qy0 = qh[half + 2 * i], qy1 = qh[half + 2 * i + 1];
+                    qh[half + 2 * i] = qy0 * cb - qy1 * sb; qh[half + 2 * i + 1] = qy0 * sb + qy1 * cb;
+                    double kx0 = kh[2 * i], kx1 = kh[2 * i + 1];
+                    kh[2 * i] = kx0 * ca - kx1 * sa; kh[2 * i + 1] = kx0 * sa + kx1 * ca;
+                    double ky0 = kh[half + 2 * i], ky1 = kh[half + 2 * i + 1];
+                    kh[half + 2 * i] = ky0 * cb - ky1 * sb; kh[half + 2 * i + 1] = ky0 * sb + ky1 * cb;
+                }
+            }
+        }
+        int use_sparse = (l != nl - 1) && (((l + 1) % sf) != 0);
+        double scale = 1.0 / sqrt((double)dh);
+        for (int p = 0; p < n_pos; p++) {
+            for (int h = 0; h < nh; h++) {
+                double sc[48], mx = -1e30;
+                for (int j = 0; j < n_pos; j++) {
+                    if (use_sparse && win_id[j] != win_id[p]) { sc[j] = -1e30; continue; }
+                    double dot = 0.0;
+                    for (int d = 0; d < dh; d++) dot += Q[p][h * dh + d] * K[j][h * dh + d];
+                    sc[j] = dot * scale;
+                    if (sc[j] > mx) mx = sc[j];
+                }
+                double sum = 0.0;
+                for (int j = 0; j < n_pos; j++) {
+                    sc[j] = (use_sparse && win_id[j] != win_id[p]) ? 0.0 : exp(sc[j] - mx);
+                    sum += sc[j];
+                }
+                for (int d = 0; d < dh; d++) {
+                    double acc = 0.0;
+                    for (int j = 0; j < n_pos; j++) acc += (sc[j] / sum) * V[j][h * dh + d];
+                    O[p][h * dh + d] = acc;
+                }
+            }
+            double ao[64], ln2[64], fu[128], fd[64];
+            ref_matvec(of[l], H, H, O[p], ao);
+            for (int c = 0; c < H; c++) hid[p][c] += ao[c] + ob[l][c];
+            ref_layernorm(hid[p], ln2_w[l], ln2_b[l], H, eps, ln2);
+            ref_matvec(fuf[l], FF, H, ln2, fu);
+            for (int c = 0; c < FF; c++) fu[c] = ref_gelu_erf(fu[c] + fub[l][c]);
+            ref_matvec(fdf[l], H, FF, fu, fd);
+            for (int c = 0; c < H; c++) hid[p][c] += fd[c] + fdb[l][c];
+        }
+    }
+
+    for (int p = 0; p < n_pos; p++) ref_layernorm(hid[p], post_ln_w, post_ln_b, H, eps, hid[p]);
+
+    double ref_out[12 * 96];
+    for (int oy = 0; oy < out_y; oy++) {
+        for (int ox = 0; ox < out_x; ox++) {
+            double merged[256], m0[80], m1[80], m2[96];
+            for (int c = 0; c < H; c++) {
+                for (int dy = 0; dy < nm; dy++) {
+                    for (int dx = 0; dx < nm; dx++) {
+                        int orig = (oy * nm + dy) * nx + (ox * nm + dx);
+                        merged[c * (nm * nm) + dy * nm + dx] = hid[inv_perm[orig]][c];
+                    }
+                }
+            }
+            ref_matvec(mm0_f, mid0, merged_dim, merged, m0);
+            for (int c = 0; c < mid0; c++) m0[c] = ref_gelu_erf(m0[c] + mm0_bias[c]);
+            ref_matvec(mm1_f, mid1, mid0, m0, m1);
+            for (int c = 0; c < mid1; c++) m1[c] = ref_gelu_erf(m1[c] + mm1_bias[c]);
+            ref_matvec(mm2_f, proj_dim, mid1, m1, m2);
+            int o = oy * out_x + ox;
+            for (int c = 0; c < proj_dim; c++) ref_out[o * proj_dim + c] = m2[c] + mm2_bias[c];
+        }
+    }
+
+    double max_err = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
+    for (int i = 0; i < n_out * proj_dim; i++) {
+        double a = (double)got[i], b = ref_out[i];
+        double e = fabs(a - b);
+        if (e > max_err) max_err = e;
+        dot += a * b; na += a * a; nb += b * b;
+    }
+    double cos_sim = dot / (sqrt(na) * sqrt(nb) + 1e-18);
+
+    free(got);
+    free(img_chw); free(patch_w0); free(patch_w1); free(pos_embd);
+    free(pre_ln_w); free(pre_ln_b); free(post_ln_w); free(post_ln_b);
+    free(mm0_b); free(mm0_f); free(mm0_bias);
+    free(mm1_b); free(mm1_f); free(mm1_bias);
+    free(mm2_b); free(mm2_f); free(mm2_bias);
+    for (int l = 0; l < nl; l++) {
+        free(ln1_w[l]); free(ln1_b[l]); free(ln2_w[l]); free(ln2_b[l]);
+        free(qw[l]);  free(qf[l]);  free(qb[l]);
+        free(kw[l]);  free(kf[l]);  free(kb[l]);
+        free(vw[l]);  free(vf[l]);  free(vb[l]);
+        free(ow[l]);  free(of[l]);  free(ob[l]);
+        free(fuw[l]); free(fuf[l]); free(fub[l]);
+        free(fdw[l]); free(fdf[l]); free(fdb[l]);
+    }
+    dlclose(dl);
+
+    EXPECT(max_err < 1.5e-2, "glimmer vision max_err=%.6f >= 1.5e-2 (cos=%.6f)", max_err, cos_sim);
+    EXPECT(cos_sim > 0.99995, "glimmer vision cos=%.6f <= 0.99995 (max_err=%.6f)", cos_sim, max_err);
     return 0;
 }

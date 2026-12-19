@@ -211,6 +211,7 @@ int main(int argc, char **argv) {
         { "glimmer_atem_parse_stream",    test_glimmer_atem_parse_and_stream },
         /* Muse-Glimmer-1.5 core */
         { "glimmer_math_parity",          test_glimmer_math_parity },
+        { "glimmer_vision_parity",        test_glimmer_vision_parity },
         /* Anima-Gem-2.9B pipeline */
         { "anima_png_and_base64",         test_anima_png_and_base64 },
         { "anima_text_and_vae_board",     test_anima_text_and_vae_board },

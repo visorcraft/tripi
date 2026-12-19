@@ -1,6 +1,6 @@
-# TriPi Release History & Engineering Record (`v1.0.0` - `v1.7.1`)
+# TriPi Release History & Engineering Record (`v1.0.0` - `v1.7.2`)
 
-TriPi `v1.7.1` is the current release of the C11 and Vulkan SPIR-V 5-complex inference engine for CIX P1 (CD8180 Sky1) systems, covering 26 models / 78 verified benchmark targets (`bench/scoreboard.json`) with full `zamay/Anima-Gem-2.9B` Text-to-Image generation (40-layer Cosmos DiT + Zhouyi V3 `TNPU0005` + `USMMLA Q4_t` + Mali-G720 GPU Flash-Attention + `BFMMLA` Wan 2.1 VAE + OpenAI `POST /v1/images/generations`), `MongrelDB v0.70.3`, and a 26-model CIX P1 board-agnostic `docs/models/` catalog. All core subsystems, hardware packers, upstream ecosystem integrations (`MongrelDB v0.70.3`, `sky1-zhouyi-v3-driver`), multimodal vision/video pipelines, and out-of-core NVMe MoE streaming are unit-tested and hardware-verified.
+TriPi `v1.7.2` is the current release of the C11 and Vulkan SPIR-V 5-complex inference engine for CIX P1 (CD8180 Sky1) systems, covering 27 models / 82 verified benchmark targets (`bench/scoreboard.json`) with full `Jiunsong/SuperMuse-Glimmer-1.5` text + 50-layer ViT vision support, `zamay/Anima-Gem-2.9B` Text-to-Image generation (40-layer Cosmos DiT + Zhouyi V3 `TNPU0005` + `USMMLA Q4_t` + Mali-G720 GPU Flash-Attention + `BFMMLA` Wan 2.1 VAE + OpenAI `POST /v1/images/generations`), `MongrelDB v0.70.3`, and a 27-model CIX P1 board-agnostic `docs/models/` catalog. All core subsystems, hardware packers, upstream ecosystem integrations (`MongrelDB v0.70.3`, `sky1-zhouyi-v3-driver`), multimodal vision/video pipelines, and out-of-core NVMe MoE streaming are unit-tested and hardware-verified.
 
 ---
 
@@ -98,6 +98,12 @@ TriPi `v1.7.1` is the current release of the C11 and Vulkan SPIR-V 5-complex inf
 ## Shipped in `v1.7.1` (`BOARD-VERIFIED`)
 
 - **MongrelDB `v0.70.3` Upgrade:** Updated `TRIPI_MONGRELDB_VERSION` (`"0.70.3"`) and runtime/test/doc references to official `visorcraft/MongrelDB v0.70.3` (selective filtered ANN exact-scoring and columnar range visibility), verified on board with `recall_mongreldb_a520`, 128K needle rescue, and zero-regression benchmark checks.
+
+---
+
+## Shipped in `v1.7.2` (`BOARD-VERIFIED`)
+
+- **SuperMuse Glimmer 1.5 & Full Muse Glimmer Vision Encoder (`27` Models / `82` Targets):** Added `TRIPI_VIS_ARCH_MUSE_GLIMMER` (50L ViT, dual temporal patch conv, half-pixel bilinear pos-embd, sparse `32x32` window attention, 1-indexed NORM 2D RoPE, NEON `GELU_ERF`, `K > 8192` `BFMMLA` fix for `FF=8960`, chunked Mali-G720 GPU co-execution, channel-outer pixel-shuffle, 3-layer `BF16` projector, aspect-preserving `muse_glimmer_grid_size()`, `<|image_start|>`/`<|image|>`/`<|image_end|>` splicing), fused multi-output attention linear batch (`v2_linear_multi_batch`), multi-cache `muse-glimmer` NPU auto-discovery, `gguf_is_2d()` trailing-unit-dim packer support, and `docs/models/supermuse-glimmer-1.5.md`. Board-verified on 32 GB CIX P1 (`70/70` `make strict-test`, `47/47` `make sanitize`, `0` compiler warnings, `0` NPU fallbacks): **`14.20 tok/s pp512`** (`+56.9%` vs CPU `9.05`), **`5.42* tok/s` chat `tg128` GeoMean** (`+159.3%` vs CPU `2.09`, **`6.71*`** math, `tau_gm=2.86`), live 50L ViT vision (`14.64 s` end-to-end on `512x512` PNG -> `532x532` `361` visual tokens), and `+1.6%` faster base `muse-glimmer-1.5-accel-spec` (`5.70*` GeoMean).
 
 ---
 

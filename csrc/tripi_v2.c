@@ -1876,6 +1876,25 @@ static void v2_lin_dual_task(int tid, int nt, void *p) {
     if (r0 < r1) v2_matmul_rows_s(c->w2, c->fmt, c->N2, c->K, c->M, c->y2, c->ys2, r0, r1, 0);
 }
 
+typedef struct {
+    const uint8_t *w[4];
+    float         *y[4];
+    int            N[4];
+    int            ys[4];
+    size_t         rs[4];
+    int            n_mat, fmt, K, M;
+} V2LinMultiCtx;
+
+static void v2_lin_multi_task(int tid, int nt, void *p) {
+    V2LinMultiCtx *c = (V2LinMultiCtx *)p;
+    (void)nt;
+    for (int i = 0; i < c->n_mat; i++) {
+        int r0, r1;
+        v2_split_range(tid, c->N[i], 4, &r0, &r1);
+        if (r0 < r1) v2_matmul_rows_s(c->w[i], c->fmt, c->N[i], c->K, c->M, c->y[i], c->ys[i], r0, r1, c->rs[i]);
+    }
+}
+
 static void v2_lin_task(int tid, int nt, void *p) {
     V2LinCtx *c = (V2LinCtx *)p;
     int r0, r1;
@@ -1992,6 +2011,39 @@ static void v2_linear_batch_s(const uint8_t *w, int fmt, int N, int K, int M, co
 
 static inline void v2_linear_batch(const uint8_t *w, int fmt, int N, int K, int M, const float *x, float *y, int y_stride) {
     v2_linear_batch_s(w, fmt, N, K, M, x, y, y_stride, 0);
+}
+
+static void v2_linear_multi_batch(
+    int n_mat, const uint8_t *const *w, float *const *y, const int *N, const int *ys,
+    int fmt, int K, int M, const float *x
+) {
+    if (n_mat <= 0) return;
+    if (n_mat == 1 || (v2_pq48_block_rows() > 0 && M == 48 && fmt == TRIPI_GGML_PQ2_0)) {
+        for (int i = 0; i < n_mat; i++) {
+            v2_linear_batch(w[i], fmt, N[i], K, M, x, y[i], ys[i]);
+        }
+        return;
+    }
+    const int use_m16 = (fmt == TRIPI_GGML_Q4_K || fmt == TRIPI_GGML_Q5_K || fmt == TRIPI_GGML_IQ4_NL ||
+                         v2_fmt_uses_m16_q8k_smmla(fmt, K));
+    const int tile = (fmt == TRIPI_FMT_Q4_G32) ? 4 : (use_m16 ? 16 : V2_MAX_M_TILE);
+    for (int m0 = 0; m0 < M; m0 += tile) {
+        int mc = (M - m0 < tile) ? (M - m0) : tile;
+        v2_quant_act_for_fmt(x + (size_t)m0 * K, mc, K, fmt);
+        V2LinMultiCtx c;
+        c.n_mat = n_mat;
+        c.fmt   = fmt;
+        c.K     = K;
+        c.M     = mc;
+        for (int i = 0; i < n_mat; i++) {
+            c.w[i]  = w[i];
+            c.y[i]  = y[i] + (size_t)m0 * ys[i];
+            c.N[i]  = N[i];
+            c.ys[i] = ys[i];
+            c.rs[i] = 0;
+        }
+        v2_parallel(v2_lin_multi_task, &c);
+    }
 }
 
 // Fast vectorized NEON expf approximation (~2e-7 rel err, 10x faster than scalar libm expf!)
@@ -7623,6 +7675,7 @@ static void v2_moe_run_layer_attn_ex(int l, int n, int pos0, const int32_t *earl
             v2_hdmd_transform_batch(M.h_buf, M.hdmd_buf, n, H, 0, 0, 0);
             h_rot = M.hdmd_buf;
         }
+        int kv_done = 0;
         if (s->attn_q_gated == 3 && L->wattn_gate) {
             const uint8_t *wg_a = (n > 1 && L->wattn_gate_pf) ? L->wattn_gate_pf : L->wattn_gate;
             const int      tg_a = (n > 1 && L->wattn_gate_pf) ? L->tattn_gate_pf : L->tattn_gate;
@@ -7631,8 +7684,18 @@ static void v2_moe_run_layer_attn_ex(int l, int n, int pos0, const int32_t *earl
         } else if (s->attn_q_gated == 2 && L->wattn_gate) {
             const uint8_t *wg_a = (n > 1 && L->wattn_gate_pf) ? L->wattn_gate_pf : L->wattn_gate;
             const int      tg_a = (n > 1 && L->wattn_gate_pf) ? L->tattn_gate_pf : L->tattn_gate;
-            v2_linear_batch(wq,   tq,   q_dim, H, n, (lmask & TRIPI_HDMD_WQ) ? h_rot : M.h_buf, M.q_buf, q_dim);
-            v2_linear_batch(wg_a, tg_a, q_dim, H, n, M.h_buf, M.gdn_z, q_dim);
+            if (tq == tg_a && tg_a == tk && tk == tv &&
+                !(lmask & (TRIPI_HDMD_WQ | TRIPI_HDMD_WK | TRIPI_HDMD_WV))) {
+                const uint8_t *ws[4] = { wq, wg_a, wk, wv };
+                float         *ys[4] = { M.q_buf, M.gdn_z, M.k_buf, M.v_buf };
+                const int      ns[4] = { q_dim, q_dim, kv_dim, kv_dim };
+                const int      ss[4] = { q_dim, q_dim, kv_dim, kv_dim };
+                v2_linear_multi_batch(4, ws, ys, ns, ss, tq, H, n, M.h_buf);
+                kv_done = 1;
+            } else {
+                v2_linear_batch(wq,   tq,   q_dim, H, n, (lmask & TRIPI_HDMD_WQ) ? h_rot : M.h_buf, M.q_buf, q_dim);
+                v2_linear_batch(wg_a, tg_a, q_dim, H, n, M.h_buf, M.gdn_z, q_dim);
+            }
         } else if (s->attn_q_gated == 1) {
             v2_linear_batch(wq, tq, 2 * q_dim, H, n, (lmask & TRIPI_HDMD_WQ) ? h_rot : M.h_buf, M.qg_buf, 2 * q_dim);
             for (int t = 0; t < n; t++) {
@@ -7647,8 +7710,20 @@ static void v2_moe_run_layer_attn_ex(int l, int n, int pos0, const int32_t *earl
         } else {
             v2_linear_batch(wq, tq, q_dim, H, n, (lmask & TRIPI_HDMD_WQ) ? h_rot : M.h_buf, M.q_buf, q_dim);
         }
-        v2_linear_batch(wk, tk, kv_dim, H, n, (lmask & TRIPI_HDMD_WK) ? h_rot : M.h_buf, M.k_buf, kv_dim);
-        v2_linear_batch(wv, tv, kv_dim, H, n, (lmask & TRIPI_HDMD_WV) ? h_rot : M.h_buf, M.v_buf, kv_dim);
+        if (!kv_done) {
+            const int hk = (lmask & TRIPI_HDMD_WK) != 0;
+            const int hv = (lmask & TRIPI_HDMD_WV) != 0;
+            if (tk == tv && hk == hv) {
+                const uint8_t *ws[2] = { wk, wv };
+                float         *ys[2] = { M.k_buf, M.v_buf };
+                const int      ns[2] = { kv_dim, kv_dim };
+                const int      ss[2] = { kv_dim, kv_dim };
+                v2_linear_multi_batch(2, ws, ys, ns, ss, tk, H, n, hk ? h_rot : M.h_buf);
+            } else {
+                v2_linear_batch(wk, tk, kv_dim, H, n, hk ? h_rot : M.h_buf, M.k_buf, kv_dim);
+                v2_linear_batch(wv, tv, kv_dim, H, n, hv ? h_rot : M.h_buf, M.v_buf, kv_dim);
+            }
+        }
 
         const float *rc = (L->is_swa && M.rope_cos_swa) ? M.rope_cos_swa : M.rope_cos;
         const float *rs = (L->is_swa && M.rope_sin_swa) ? M.rope_sin_swa : M.rope_sin;
@@ -9334,21 +9409,58 @@ void tripi_v2_moe_dense_attn_cpu(int layer, int n, int pos0, int attn_npu) {
         const int      tk = (n > 1 && L->wk_pf) ? L->tk_pf : L->tk;
         const uint8_t *wv = (n > 1 && L->wv_pf) ? L->wv_pf : L->wv;
         const int      tv = (n > 1 && L->wv_pf) ? L->tv_pf : L->tv;
-        if (rem_q > 0) {
-            float *dst_q = (s->attn_q_gated == 1) ? (M.qg_buf + attn_npu) : (M.q_buf + attn_npu);
-            const size_t q_off_b = v2_fmt_is_packed4(tq)
-                ? ((size_t)(attn_npu / 4) * v2_packed4_quad_bytes(tq, H))
-                : ((size_t)attn_npu * tripi_ggml_row_bytes(tq, H));
-            v2_linear_batch(wq + q_off_b, tq, rem_q, H, n,
-                            (lmask & TRIPI_HDMD_WQ) ? M.hdmd_buf : M.h_buf, dst_q, tot_q);
-        }
+        int attn_fused_done = 0;
         if (s->attn_q_gated == 2 && L->wattn_gate) {
             const uint8_t *wg_a = (n > 1 && L->wattn_gate_pf) ? L->wattn_gate_pf : L->wattn_gate;
             const int      tg_a = (n > 1 && L->wattn_gate_pf) ? L->tattn_gate_pf : L->tattn_gate;
-            v2_linear_batch(wg_a, tg_a, q_dim, H, n, M.h_buf, M.gdn_z, q_dim);
+            if (rem_q == 0 && tg_a == tk && tk == tv && !(lmask & (TRIPI_HDMD_WK | TRIPI_HDMD_WV))) {
+                const uint8_t *ws[3] = { wg_a, wk, wv };
+                float         *ys[3] = { M.gdn_z, M.k_buf, M.v_buf };
+                const int      ns[3] = { q_dim, kv_dim, kv_dim };
+                const int      ss[3] = { q_dim, kv_dim, kv_dim };
+                v2_linear_multi_batch(3, ws, ys, ns, ss, tg_a, H, n, M.h_buf);
+                attn_fused_done = 1;
+            } else if (rem_q > 0 && tq == tg_a && tg_a == tk && tk == tv &&
+                       !(lmask & (TRIPI_HDMD_WQ | TRIPI_HDMD_WK | TRIPI_HDMD_WV))) {
+                float *dst_q = M.q_buf + attn_npu;
+                const size_t q_off_b = v2_fmt_is_packed4(tq)
+                    ? ((size_t)(attn_npu / 4) * v2_packed4_quad_bytes(tq, H))
+                    : ((size_t)attn_npu * tripi_ggml_row_bytes(tq, H));
+                const uint8_t *ws[4] = { wq + q_off_b, wg_a, wk, wv };
+                float         *ys[4] = { dst_q, M.gdn_z, M.k_buf, M.v_buf };
+                const int      ns[4] = { rem_q, q_dim, kv_dim, kv_dim };
+                const int      ss[4] = { tot_q, q_dim, kv_dim, kv_dim };
+                v2_linear_multi_batch(4, ws, ys, ns, ss, tg_a, H, n, M.h_buf);
+                attn_fused_done = 1;
+            }
         }
-        v2_linear_batch(wk, tk, kv_dim, H, n, (lmask & TRIPI_HDMD_WK) ? M.hdmd_buf : M.h_buf, M.k_buf, kv_dim);
-        v2_linear_batch(wv, tv, kv_dim, H, n, (lmask & TRIPI_HDMD_WV) ? M.hdmd_buf : M.h_buf, M.v_buf, kv_dim);
+        if (!attn_fused_done) {
+            if (rem_q > 0) {
+                float *dst_q = (s->attn_q_gated == 1) ? (M.qg_buf + attn_npu) : (M.q_buf + attn_npu);
+                const size_t q_off_b = v2_fmt_is_packed4(tq)
+                    ? ((size_t)(attn_npu / 4) * v2_packed4_quad_bytes(tq, H))
+                    : ((size_t)attn_npu * tripi_ggml_row_bytes(tq, H));
+                v2_linear_batch(wq + q_off_b, tq, rem_q, H, n,
+                                (lmask & TRIPI_HDMD_WQ) ? M.hdmd_buf : M.h_buf, dst_q, tot_q);
+            }
+            if (s->attn_q_gated == 2 && L->wattn_gate) {
+                const uint8_t *wg_a = (n > 1 && L->wattn_gate_pf) ? L->wattn_gate_pf : L->wattn_gate;
+                const int      tg_a = (n > 1 && L->wattn_gate_pf) ? L->tattn_gate_pf : L->tattn_gate;
+                v2_linear_batch(wg_a, tg_a, q_dim, H, n, M.h_buf, M.gdn_z, q_dim);
+            }
+            const int hk = (lmask & TRIPI_HDMD_WK) != 0;
+            const int hv = (lmask & TRIPI_HDMD_WV) != 0;
+            if (tk == tv && hk == hv) {
+                const uint8_t *ws[2] = { wk, wv };
+                float         *ys[2] = { M.k_buf, M.v_buf };
+                const int      ns[2] = { kv_dim, kv_dim };
+                const int      ss[2] = { kv_dim, kv_dim };
+                v2_linear_multi_batch(2, ws, ys, ns, ss, tk, H, n, hk ? M.hdmd_buf : M.h_buf);
+            } else {
+                v2_linear_batch(wk, tk, kv_dim, H, n, hk ? M.hdmd_buf : M.h_buf, M.k_buf, kv_dim);
+                v2_linear_batch(wv, tv, kv_dim, H, n, hv ? M.hdmd_buf : M.h_buf, M.v_buf, kv_dim);
+            }
+        }
         const float *rc = (L->is_swa && M.rope_cos_swa) ? M.rope_cos_swa : M.rope_cos;
         const float *rs = (L->is_swa && M.rope_sin_swa) ? M.rope_sin_swa : M.rope_sin;
         const int rcap = L->is_swa ? 0 : M.kv_ring_cap;

@@ -702,9 +702,13 @@ static int check_existing_cache_provenance(const char *out_dir, const char *json
     return 0;
 }
 
+static inline bool gguf_is_2d(const TriPiGgufTensor *t) {
+    return t && t->ndims >= 2 && (t->ndims < 3 || t->dims[2] == 1) && (t->ndims < 4 || t->dims[3] == 1);
+}
+
 static bool check_tensor_2d_supported(const TriPiGgufTensor *t, const char *label,
                                       int want_K, int min_N) {
-    if (!t || !t->ptr || t->ndims != 2) {
+    if (!t || !t->ptr || !gguf_is_2d(t)) {
         fprintf(stderr, "error: missing or non-2D tensor %s\n", label);
         return false;
     }
@@ -1035,7 +1039,7 @@ static int run_dense_27b(TriPiGguf *g, const char *gguf_path, const char *out_di
     if (wo_npu > 0) {
         const TriPiGgufTensor *wt0 = tripi_gguf_find_tensor(g, "blk.0.ssm_out.weight");
         if (!wt0) wt0 = tripi_gguf_find_tensor(g, "blk.0.attn_output.weight");
-        if (!wt0 || wt0->ndims != 2) {
+        if (!wt0 || !gguf_is_2d(wt0)) {
             fprintf(stderr, "error: missing or non-2D blk.0 ssm_out/attn_output for wo_npu\n");
             free(signs_ff); free(post_signs_h); free(post_signs_ff);
             return 1;
@@ -1112,7 +1116,7 @@ static int run_dense_27b(TriPiGguf *g, const char *gguf_path, const char *out_di
             if (ki < 2) {
                 const TriPiGgufTensor *t_up = tripi_gguf_find_tensor_fmt(g, "blk.%d.ffn_up.weight", l);
                 if (!tripi_gguf_find_tensor_fmt(g, "blk.%d.ffn_gate.weight", l) &&
-                    t_up && t_up->ndims == 2 && (int)t_up->dims[0] == H && (int)t_up->dims[1] == 2 * FF) {
+                    gguf_is_2d(t_up) && (int)t_up->dims[0] == H && (int)t_up->dims[1] == 2 * FF) {
                     t = t_up;
                     fused_ffn_up = true;
                     t_src_ptr = t_up->ptr + ((ki == 0) ? 0u : ((size_t)FF * (size_t)t_up->row_bytes));
@@ -1643,7 +1647,7 @@ static uint8_t *pack_gemma4_subpart(const TriPiGguf *g, const char *const *names
     int req_k_align = (strcmp(fmt, "q8") == 0) ? 32 : 128;
     for (int i = 0; i < n_names; i++) {
         const TriPiGgufTensor *t = tripi_gguf_find_tensor(g, names[i]);
-        if (!t || !t->ptr || t->ndims != 2 || t->dims[0] == 0 || t->dims[1] == 0) {
+        if (!t || !t->ptr || !gguf_is_2d(t) || t->dims[0] == 0 || t->dims[1] == 0) {
             fprintf(stderr, "error: missing or non-2D Gemma-4 tensor '%s'\n", names[i]);
             return NULL;
         }
@@ -1838,9 +1842,9 @@ static int run_gemma4(TriPiGguf *g, const char *gguf_path, const char *out_dir,
         int first_glob = -1;
         for (int l = 0; l < nl; l++) {
             const TriPiGgufTensor *tq = tripi_gguf_find_tensor_fmt(g, "blk.%d.attn_q.weight", l);
-            if (tq && tq->ndims == 2 && hd_swa != hd_glo && (int)tq->dims[1] == NH * hd_glo) {
+            if (gguf_is_2d(tq) && hd_swa != hd_glo && (int)tq->dims[1] == NH * hd_glo) {
                 is_swa_arr[l] = false;
-            } else if (tq && tq->ndims == 2 && hd_swa != hd_glo && (int)tq->dims[1] == NH * hd_swa) {
+            } else if (gguf_is_2d(tq) && hd_swa != hd_glo && (int)tq->dims[1] == NH * hd_swa) {
                 is_swa_arr[l] = true;
             } else {
                 is_swa_arr[l] = ((l % 5) != 4);
@@ -1864,7 +1868,7 @@ static int run_gemma4(TriPiGguf *g, const char *gguf_path, const char *out_dir,
     const TriPiGgufKv *kv_ff = tripi_gguf_arch_kv(g, "feed_forward_length");
     int ff_scalar = (int)g4_arch_i64_or_arr0(g, "feed_forward_length", 0);
     const TriPiGgufTensor *tg0 = tripi_gguf_find_tensor(g, "blk.0.ffn_gate.weight");
-    if (!tg0 || tg0->ndims != 2 || tg0->dims[1] == 0) {
+    if (!gguf_is_2d(tg0) || tg0->dims[1] == 0) {
         fprintf(stderr, "error: missing or non-2D blk.0.ffn_gate.weight\n");
         return 1;
     }
@@ -1872,7 +1876,7 @@ static int run_gemma4(TriPiGguf *g, const char *gguf_path, const char *out_dir,
     int ff_double_wide = 0;
     if (own_lim < nl) {
         const TriPiGgufTensor *tgs = tripi_gguf_find_tensor_fmt(g, "blk.%d.ffn_gate.weight", own_lim);
-        if (tgs && tgs->ndims == 2 && (int)tgs->dims[1] == 2 * FF_base) {
+        if (gguf_is_2d(tgs) && (int)tgs->dims[1] == 2 * FF_base) {
             ff_double_wide = 1;
         }
     }
@@ -1882,7 +1886,7 @@ static int run_gemma4(TriPiGguf *g, const char *gguf_path, const char *out_dir,
     int vocab = (int)temb->dims[1];
     if (PLE > 0) {
         const TriPiGgufTensor *tple_tok = tripi_gguf_find_tensor(g, "per_layer_token_embd.weight");
-        if (!tple_tok || !tple_tok->ptr || tple_tok->ndims != 2 ||
+        if (!tple_tok || !tple_tok->ptr || !gguf_is_2d(tple_tok) ||
             (int)tple_tok->dims[0] < nl * PLE || (int)tple_tok->dims[1] != vocab ||
             !tripi_v2_row_type_supported(tple_tok->ggml_type, (int)tple_tok->dims[0])) {
             fprintf(stderr, "error: missing or unsupported per_layer_token_embd.weight\n");
@@ -1991,7 +1995,7 @@ static int run_gemma4(TriPiGguf *g, const char *gguf_path, const char *out_dir,
 
         /* Determine & verify exact per-layer FFN width (gate == up == down.K) */
         const TriPiGgufTensor *tg_ff = tripi_gguf_find_tensor_fmt(g, "blk.%d.ffn_gate.weight", l);
-        if (!tg_ff || tg_ff->ndims != 2 || tg_ff->dims[1] == 0) {
+        if (!gguf_is_2d(tg_ff) || tg_ff->dims[1] == 0) {
             fprintf(stderr, "error: missing or non-2D blk.%d.ffn_gate.weight\n", l);
             tripi_json_free(recipe);
             return 1;

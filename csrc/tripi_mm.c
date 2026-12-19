@@ -1297,7 +1297,7 @@ TriPiMmContext *tripi_mm_open(
     snprintf(mm->info.proj_type, sizeof(mm->info.proj_type), "%s", proj_s ? proj_s : "siglip");
 
     int arch = TRIPI_VIS_ARCH_SIGLIP;
-    int norm_type = 0, default_merge = 2;
+    int norm_type = 0, default_merge = 2, ffn_act = 0;
     float default_theta = 10000.0f;
     if (proj_s && strcasestr(proj_s, "gemma4")) {
         arch = TRIPI_VIS_ARCH_GEMMA4V;
@@ -1309,6 +1309,12 @@ TriPiMmContext *tripi_mm_open(
         norm_type = 0;
         default_merge = 2;
         default_theta = 10000.0f;
+    } else if (proj_s && strcasestr(proj_s, "muse-glimmer")) {
+        arch = TRIPI_VIS_ARCH_MUSE_GLIMMER;
+        norm_type = 0;
+        default_merge = 2;
+        default_theta = 10000.0f;
+        ffn_act = 1; /* GELU_ERF */
     }
 
     mm->mean[0] = mm->mean[1] = mm->mean[2] = 0.5f;
@@ -1390,13 +1396,15 @@ TriPiMmContext *tripi_mm_open(
     sp->n_heads    = nh;
     sp->patch_size = ps;
     sp->n_merge    = nmerge;
-    sp->proj_dim   = pdim;
-    sp->ffn_act    = 0; /* GELU tanh */
-    sp->norm_type  = norm_type;
-    sp->eps        = eps;
-    sp->rope_theta = theta;
-    sp->kq_scale   = (arch == TRIPI_VIS_ARCH_GEMMA4V) ? 1.0f : (1.0f / sqrtf((float)(H / nh)));
-    sp->n_threads  = (n_threads > 0) ? n_threads : 8;
+    sp->proj_dim      = pdim;
+    sp->ffn_act       = ffn_act;
+    sp->norm_type     = norm_type;
+    sp->eps           = eps;
+    sp->rope_theta    = theta;
+    sp->kq_scale      = (arch == TRIPI_VIS_ARCH_GEMMA4V) ? 1.0f : (1.0f / sqrtf((float)(H / nh)));
+    sp->n_threads     = (n_threads > 0) ? n_threads : 8;
+    sp->sparse_factor = (arch == TRIPI_VIS_ARCH_MUSE_GLIMMER)
+                      ? (int)tripi_gguf_get_i64(g, "clip.vision.sparse_factor", 4) : 0;
 
     const TriPiGgufTensor *pw0 = tripi_gguf_find_tensor(g, "v.patch_embd.weight");
     if (!pw0 || !pw0->ptr) {
@@ -1433,6 +1441,11 @@ TriPiMmContext *tripi_mm_open(
         const TriPiGgufTensor *m0 = tripi_gguf_find_tensor(g, "mm.0.weight");
         sp->mm0         = mm_make_linear(mm, "mm.0.weight", "mm.0.bias");
         sp->mm0_out_dim = (int)m0->dims[1];
+        const TriPiGgufTensor *m1 = tripi_gguf_find_tensor(g, "mm.1.weight");
+        if (m1) {
+            sp->mm1         = mm_make_linear(mm, "mm.1.weight", "mm.1.bias");
+            sp->mm1_out_dim = (int)m1->dims[1];
+        }
         if (tripi_gguf_find_tensor(g, "mm.2.weight")) sp->mm2 = mm_make_linear(mm, "mm.2.weight", "mm.2.bias");
     } else if (tripi_gguf_find_tensor(g, "mm.1.weight")) {
         const TriPiGgufTensor *m1 = tripi_gguf_find_tensor(g, "mm.1.weight");
@@ -1519,6 +1532,29 @@ void tripi_mm_align_resolution(const TriPiMmContext *mm, int req_w, int req_h, i
     if (out_h) *out_h = h;
 }
 
+static void muse_glimmer_grid_size(int src_w, int src_h, int step, int max_tokens, int *out_w, int *out_h) {
+    if (step <= 0) step = 28;
+    if (max_tokens < 1) max_tokens = 1024;
+    int gx = (src_w + step - 1) / step;
+    int gy = (src_h + step - 1) / step;
+    if (gx < 1) gx = 1;
+    if (gy < 1) gy = 1;
+    if (gx * gy > max_tokens) {
+        double scale = sqrt((double)max_tokens / (double)(gx * gy));
+        gx = (int)floor((double)gx * scale);
+        gy = (int)floor((double)gy * scale);
+        if (gx < 1) gx = 1;
+        if (gy < 1) gy = 1;
+        while (gx * gy > max_tokens) {
+            if (gx >= gy && gx > 1) gx--;
+            else if (gy > 1) gy--;
+            else break;
+        }
+    }
+    if (out_w) *out_w = gx * step;
+    if (out_h) *out_h = gy * step;
+}
+
 int tripi_mm_encode_rgb8(TriPiMmContext *mm, const uint8_t *rgb, int src_w, int src_h, int src_stride,
                          int target_w, int target_h, TriPiMmEncodeResult *out,
                          char *err_buf, size_t err_cap) {
@@ -1529,8 +1565,15 @@ int tripi_mm_encode_rgb8(TriPiMmContext *mm, const uint8_t *rgb, int src_w, int 
     }
     memset(out, 0, sizeof(*out));
     int tw = 0, th = 0;
-    tripi_mm_align_resolution(mm, target_w, target_h, &tw, &th);
     int step = mm->info.patch_size * mm->info.n_merge;
+    if (mm->info.arch == TRIPI_VIS_ARCH_MUSE_GLIMMER && target_w <= 0 && target_h <= 0) {
+        int def = (mm->default_vision_size > 0) ? mm->default_vision_size : 896;
+        int side = (step > 0) ? (def / step) : 32;
+        int max_t = (side > 0) ? (side * side) : 1024;
+        muse_glimmer_grid_size(src_w, src_h, step, max_t, &tw, &th);
+    } else {
+        tripi_mm_align_resolution(mm, target_w, target_h, &tw, &th);
+    }
     int max_tok = (tw / step) * (th / step);
     if (max_tok <= 0) { set_err(err_buf, err_cap, "aligned grid has 0 visual tokens"); return -EINVAL; }
 
@@ -1578,16 +1621,26 @@ int tripi_mm_encode_image_bytes(TriPiMmContext *mm, const uint8_t *raw, size_t r
         return -EMSGSIZE;
     }
 
+    const bool auto_glimmer = (mm->info.arch == TRIPI_VIS_ARCH_MUSE_GLIMMER && target_w <= 0 && target_h <= 0);
     int tw = 0, th = 0;
-    tripi_mm_align_resolution(mm, target_w, target_h, &tw, &th);
+    if (!auto_glimmer) {
+        tripi_mm_align_resolution(mm, target_w, target_h, &tw, &th);
+    }
 
-    /* Cache key: mmproj_fp + raw_sha256 + aligned dims + preprocessing mean/std */
+    /* Cache key: mmproj_fp + raw_sha256 + target/aligned dims + preprocessing mean/std */
     TriPiSha256 sh;
     tripi_sha256_init(&sh);
     tripi_sha256_update(&sh, "IMG|", 4);
     tripi_sha256_update(&sh, mm->info.mmproj_fp, strlen(mm->info.mmproj_fp));
-    tripi_sha256_update(&sh, &tw, sizeof(tw));
-    tripi_sha256_update(&sh, &th, sizeof(th));
+    if (auto_glimmer) {
+        int def = mm->default_vision_size;
+        tripi_sha256_update(&sh, &target_w, sizeof(target_w));
+        tripi_sha256_update(&sh, &target_h, sizeof(target_h));
+        tripi_sha256_update(&sh, &def, sizeof(def));
+    } else {
+        tripi_sha256_update(&sh, &tw, sizeof(tw));
+        tripi_sha256_update(&sh, &th, sizeof(th));
+    }
     tripi_sha256_update(&sh, mm->mean, sizeof(mm->mean));
     tripi_sha256_update(&sh, mm->std, sizeof(mm->std));
     tripi_sha256_update(&sh, raw, raw_len);
@@ -1606,7 +1659,8 @@ int tripi_mm_encode_image_bytes(TriPiMmContext *mm, const uint8_t *raw, size_t r
         return -EINVAL;
     }
 
-    int rc = tripi_mm_encode_rgb8(mm, rgb, iw, ih, iw * 3, tw, th, out, err_buf, err_cap);
+    int rc = tripi_mm_encode_rgb8(mm, rgb, iw, ih, iw * 3, auto_glimmer ? 0 : tw, auto_glimmer ? 0 : th,
+                                  out, err_buf, err_cap);
     stbi_image_free(rgb);
     if (rc == 0) mm_cache_store(mm, key_hex, out);
     return rc;
@@ -1812,7 +1866,15 @@ int tripi_mm_encode_video_bytes(TriPiMmContext *mm, const uint8_t *raw, size_t r
     if (drc != 0) return drc;
 
     int tw = 0, th = 0;
-    tripi_mm_align_resolution(mm, target_w, target_h, &tw, &th);
+    if (mm->info.arch == TRIPI_VIS_ARCH_MUSE_GLIMMER && target_w <= 0 && target_h <= 0) {
+        int step = mm->info.patch_size * mm->info.n_merge;
+        int def  = (mm->default_vision_size > 0) ? mm->default_vision_size : 896;
+        int side = (step > 0) ? (def / step) : 32;
+        int max_t = (side > 0) ? (side * side) : 1024;
+        muse_glimmer_grid_size((int)vs.width, (int)vs.height, step, max_t, &tw, &th);
+    } else {
+        tripi_mm_align_resolution(mm, target_w, target_h, &tw, &th);
+    }
 
     /* Select up to max_frames uniformly by sorted presentation timestamp (PTS) */
     uint64_t *sorted_pts = (uint64_t *)malloc((size_t)vs.n_aus * sizeof(uint64_t));
@@ -2016,6 +2078,10 @@ void tripi_mm_resolve_vision_tokens(const char *arch, const TriPiTokenizer *tok,
         boi = find_tok_id(tok, "<|image>",  255999);
         img = find_tok_id(tok, "<|image|>", 258880);
         eoi = find_tok_id(tok, "<image|>",  258882);
+    } else if (arch && strcasestr(arch, "muse-glimmer")) {
+        boi = find_tok_id(tok, "<|image_start|>", 200080);
+        img = find_tok_id(tok, "<|image|>",       200090);
+        eoi = find_tok_id(tok, "<|image_end|>",   200081);
     } else {
         boi = find_tok_id(tok, "<|vision_start|>", 248053);
         img = find_tok_id(tok, "<|image_pad|>",    248056);
@@ -2037,6 +2103,11 @@ static bool ext_is_video(const char *ext, const char *mime) {
 
 static int detail_target_size(const TriPiMmContext *mm, const char *detail, int req_sz) {
     if (req_sz > 0) return req_sz;
+    if (mm->info.arch == TRIPI_VIS_ARCH_MUSE_GLIMMER) {
+        if (detail && strcasecmp(detail, "low") == 0)  return 448;
+        if (detail && strcasecmp(detail, "high") == 0) return 896;
+        return 0; /* Preserve aspect ratio up to default_vision_size via muse_glimmer_grid_size */
+    }
     if (detail && strcasecmp(detail, "low") == 0)  return 192;
     if (detail && strcasecmp(detail, "high") == 0) return 384;
     return mm->default_vision_size;

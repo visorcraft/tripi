@@ -9,7 +9,7 @@
 | **Quant / Format** | GGUF `UD-IQ2_XXS` (`10.66 GB` on disk; other `qwen35moe` quants such as `Q4_K_M` also supported) |
 | **Architecture / Params** | `qwen35moe` (35B total / 3B active hybrid GDN + Full-Attn MoE: 40 layers, `H=2048`, `FF=512`, `NE=256`, `TOPK=8`) |
 | **RAM + NPU WBUF Footprint** | CPU plain: `9,749.0 MiB` (`9.52 GiB`) RSS; NPU plain: `9,432.8 MiB` (`9.21 GiB`) RSS + `11,200.0 MiB` (`10.94 GiB`) WBUF (`21.25 MiB` `Q8_0` KV) |
-| **NPU / Stream Prep** | Optional prebuilt `tripi_moe_qwen35-qwen4-35b_nl40_H2048_FF512_NE256_K8_split128.tnpu.gz` (or `split112`/`144`/`160`) from [`v1.7.1` release](https://github.com/visorcraft/tripi/releases/tag/v1.7.1) + `tripi-pack-npu --mode moe-q4m --split-e 128` |
+| **NPU / Stream Prep** | Optional prebuilt `tripi_moe_qwen35-qwen4-35b_nl40_H2048_FF512_NE256_K8_split128.tnpu.gz` (or `split112`/`144`/`160`) from [`v1.7.2` release](https://github.com/visorcraft/tripi/releases/tag/v1.7.2) + `tripi-pack-npu --mode moe-q4m --split-e 128` |
 | **Drafter / Vision / Tools / Streaming** | Optional `--pld` or DSpark (`jinzex/DSpark`), Qwen3.5 XML tool calling, vision (`--mmproj`, `420.7 ms` ViT @ `256x256`), continuous batching (`B=4` reaches `31.16 agg tok/s`) |
 | **Best Verified `pp512` / Warm TTFT / `tg`** | **`107.71 tok/s`** (CPU+DSpark, `107.17` NPU) / **`4.75 s`** (`4,753.74 ms`) / **`17.34 tok/s`** (CPU plain, `17.05` NPU, `Q8_0` KV) |
 

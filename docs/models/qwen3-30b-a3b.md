@@ -9,7 +9,7 @@
 | **Quant / Format** | GGUF `Q4_K_M` (`18.56 GB` on disk; prepacked `.tpack` cache for `233 ms` warm loads) |
 | **Architecture / Params** | `qwen3moe` (30B total / 3B active MoE: 48 layers, `H=2048`, `FF=768`, `NE=128`, `TOPK=8`) |
 | **RAM + NPU WBUF Footprint** | CPU plain: `14,848.6 MiB` (`14.50 GiB`) RSS (`102.0 MiB` `Q8_0` KV @ `tmax=2048`); CPU+DSpark: `15,421.8 MiB` RSS; `0 MiB` NPU WBUF |
-| **NPU / Stream Prep** | Optional prebuilt `tripi_moe_qwen3-30b_nl48_H2048_FF768_NE128_K8_split64.tnpu.gz` (or `split80.tnpu.gz`) from [`v1.7.1` release](https://github.com/visorcraft/tripi/releases/tag/v1.7.1) + `tripi-pack-npu --mode moe-q4m --split-e 64` |
+| **NPU / Stream Prep** | Optional prebuilt `tripi_moe_qwen3-30b_nl48_H2048_FF768_NE128_K8_split64.tnpu.gz` (or `split80.tnpu.gz`) from [`v1.7.2` release](https://github.com/visorcraft/tripi/releases/tag/v1.7.2) + `tripi-pack-npu --mode moe-q4m --split-e 64` |
 | **Drafter / Vision / Tools / Streaming** | Optional `--pld` (adaptive WYN/PLD) or DSpark (`drafters/qwen3-30b-dspark`), continuous batching (`--max-batch 4`), no vision/NVMe streaming |
 | **Best Verified `pp512` / Warm TTFT / `tg`** | **`73.86 tok/s`** (CPU+DSpark, `71.78` CPU plain) / **`6.93 s`** (`6,931.90 ms`) / **`17.45 tok/s`** (`tg128`, CPU plain `Q8_0` KV) |
 

@@ -542,6 +542,15 @@ static const BenchTarget TARGETS[] = {
       "muse-glimmer-1.5-npu-q4t", NULL, NULL, 7, 2048, 1, 0.12f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
     { "muse-glimmer-1.5-accel-spec",  "accel-spec",  "muse-glimmer-1.5/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
       "muse-glimmer-1.5-npu-q4t", NULL, "muse-glimmer-1.5/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", 7, 2048, 1, 0.12f, 0, false, false, false, false, 0.0, 0, 0, 128, 3, 0, NULL },
+    /* 27. SuperMuse-Glimmer-1.5 (52L Q4_K_M 2-shard, Q8_0 attn/head, 3-Way NPU dense-q4t + GPU head 0.25 + DFlash2) */
+    { "supermuse-glimmer-1.5-cpu-plain",   "cpu-plain",   "supermuse-glimmer-1.5/SuperMuse-Glimmer-1.5-Q4_K_M-00001-of-00002.gguf",
+      NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
+    { "supermuse-glimmer-1.5-cpu-spec",    "cpu-spec",    "supermuse-glimmer-1.5/SuperMuse-Glimmer-1.5-Q4_K_M-00001-of-00002.gguf",
+      NULL, NULL, "muse-glimmer-1.5/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 3, 0, NULL },
+    { "supermuse-glimmer-1.5-accel-plain", "accel-plain", "supermuse-glimmer-1.5/SuperMuse-Glimmer-1.5-Q4_K_M-00001-of-00002.gguf",
+      "supermuse-glimmer-1.5-npu-q4t", NULL, NULL, 7, 2048, 1, 0.25f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
+    { "supermuse-glimmer-1.5-accel-spec",  "accel-spec",  "supermuse-glimmer-1.5/SuperMuse-Glimmer-1.5-Q4_K_M-00001-of-00002.gguf",
+      "supermuse-glimmer-1.5-npu-q4t", NULL, "muse-glimmer-1.5/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", 7, 2048, 1, 0.25f, 0, false, false, false, false, 0.0, 0, 0, 128, 3, 0, NULL },
     /* 26. Anima-Gem-2.9B (40L CosmosTransformer3DModel DiT + Qwen3-0.6B + 6L Adapter + Wan 2.1 T=1 VAE) */
     { "anima-gem-2.9b-cpu-q8",        "cpu-q8",      "anima-gem-2.9b",
       NULL, NULL, NULL, 8, 512, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 28, 0, 0, NULL },

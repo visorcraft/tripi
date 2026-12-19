@@ -6,8 +6,8 @@
 
 #define TRIPI_VERSION_MAJOR 1
 #define TRIPI_VERSION_MINOR 7
-#define TRIPI_VERSION_PATCH 1
-#define TRIPI_VERSION       "1.7.1"
+#define TRIPI_VERSION_PATCH 2
+#define TRIPI_VERSION       "1.7.2"
 
 #define TRIPI_MONGRELDB_VERSION "0.70.3"
 

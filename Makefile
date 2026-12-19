@@ -280,8 +280,12 @@ $(BUILD_SAN)/libtripi_recall.so.$(SOVERSION): $(SAN_PIC)/tripi_recall.o csrc/exp
 $(BUILD_SAN)/libtripi_cix.so.$(SOVERSION): $(SAN_PIC)/tripi_cix.o csrc/exports/libtripi_cix.map | $(BUILD_SAN)
 	$(call LINK_SHLIB,$(SAN_FLAGS),csrc/exports/libtripi_cix.map,$(SAN_PIC)/tripi_cix.o,-lvulkan -ldl -lm -pthread)
 
+$(BUILD_SAN)/libtripi_vision.so.$(SOVERSION): $(SAN_PIC)/tripi_vision.o csrc/exports/libtripi_vision.map $(BUILD)/valhall_vis_bf16.spv $(BUILD)/valhall_vis_i8.spv | $(BUILD_SAN)
+	$(call LINK_SHLIB,$(SAN_FLAGS),csrc/exports/libtripi_vision.map,$(SAN_PIC)/tripi_vision.o,-lvulkan -ldl -lm -pthread)
+
 SAN_LIBS := $(BUILD_SAN)/libtripi_v2.so $(BUILD_SAN)/libtripi_v4.so $(BUILD_SAN)/libtripi_npu.so \
-            $(BUILD_SAN)/libtripi_vpu.so $(BUILD_SAN)/libtripi_recall.so $(BUILD_SAN)/libtripi_cix.so
+            $(BUILD_SAN)/libtripi_vpu.so $(BUILD_SAN)/libtripi_recall.so $(BUILD_SAN)/libtripi_cix.so \
+            $(BUILD_SAN)/libtripi_vision.so
 
 $(BUILD_SAN)/tripi-test-san: $(SAN_OBJ)/tripi_test.o $(TEST_SAN_OBJS) $(SAN_OBJ)/tripi_scheduler.o $(SAN_OBJ)/tripi_recall_plan.o $(PUREC_SAN_OBJS) $(SAN_LIBS) | $(BUILD_SAN)
 	$(CC) $(SAN_FLAGS) $(SAN_OBJ)/tripi_test.o $(TEST_SAN_OBJS) $(SAN_OBJ)/tripi_scheduler.o $(SAN_OBJ)/tripi_recall_plan.o $(PUREC_SAN_OBJS) -L$(BUILD_SAN) $(RPATH_FLAGS) -ltripi_v2 -ltripi_v4 -ltripi_npu -ltripi_vpu -ldl -lm -pthread -o $@
@@ -340,6 +344,8 @@ sanitize: check-version $(SPVS) $(BUILD_SAN)/tripi-test-san $(BUILD_SAN)/tripi-p
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter glimmer_inkling2_tokenizer
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter glimmer_chat_template
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter glimmer_atem_parse_stream
+	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter glimmer_math_parity
+	$(SAN_ENV) TRIPI_TEST_VISION_LIB=./$(BUILD_SAN)/libtripi_vision.so ./$(BUILD_SAN)/tripi-test-san --filter glimmer_vision_parity
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter anima_png_and_base64
 	$(SAN_ENV) TRIPI_MODELS_DIR=/nonexistent ./$(BUILD_SAN)/tripi-test-san --filter anima_dit_unit
 

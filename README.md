@@ -52,6 +52,7 @@ Measured on a 32 GB CIX P1 (Sky1 / CD8180; Orange Pi 6 Plus reference board, `./
 | [**Loyal AI Loyal 6GB**](docs/models/loyal-6gb.md) (`TQ1_0`, 27B) | `17.70` -> **`25.81`** (`25.51` spec, `9.09x` `llama.cpp`) | `19.84 s` | `5.18` / **`8.47*`** GeoMean (**`10.23*`** math, NPU+DF2) | 3-Way NPU (`2,240` jobs) + `7x/8x A720` (`9.66 + 3.13 GiB`) |
 | [Qwen3.8-27B](docs/models/qwen3.8-27b.md) `UD-Q4_K_M` (27B) | `11.76` -> **`17.14`** (`+45.7%`, `4.10x` `llama.cpp`) | `29.87 s` | `2.59` / **`5.42*`** GeoMean (`5.97*` math, NPU+GPU+DF2) | 3-Way NPU + Mali-G720 GPU Head (`12.42 + 5.88 GiB`) |
 | [**Muse Glimmer 1.5 30B**](docs/models/muse-glimmer-1.5-30b.md) `INT4-Q4_K` (`52L` 3:1 SWA/NoPE) | `8.54` -> **`13.27`** (`+55.4%`, `13.23` spec) | `38.57 s` | `2.64` / **`5.61*`** GeoMean (**`6.57*`** math, NPU+GPU+DF2) | 3-Way NPU (`7,020` jobs) + Mali GPU Head + `Q8_0` KV (`14.74 + 6.80 GiB`) |
+| [**SuperMuse Glimmer 1.5**](docs/models/supermuse-glimmer-1.5.md) `Q4_K_M` (`52L` + 50L ViT) | `9.05` -> **`14.20`** (`+56.9%`, `14.15` spec) | `36.06 s` | `2.41` / **`5.42*`** GeoMean (**`6.71*`** math, NPU+GPU+DF2) | 3-Way NPU (`7,228` jobs) + Mali Q8 GPU Head + `Q8_0` KV (`17.34 + 6.80 GiB`) |
 | [**Sabi-Noema-1.5**](docs/models/sabi-noema-1.5.md) `Q4_K_M` (27B LoopRes `96L`) | `6.15` -> **`10.12`** (`10.00` spec, `+64.6%` vs CPU) | `50.57 s` | `1.79` / **`3.91*`** GeoMean (`5.05*` math, NPU+GPU+DF2) | 3-Way NPU (`9,408` jobs) + Mali GPU Head (`12.53 + 5.88 GiB`) |
 | [**Matilda Quokka 1**](docs/models/matilda-quokka-1.md) `40B Q4_K_M` (`96L` + Relay) | `6.13` -> **`6.79`** (`+10.8%`) | `75.44 s` | `1.67` -> **`1.82`** GeoMean (`+9.0%`) | 3-Way NPU (`7,296` jobs) + Mali GPU Head (`19.41 + 3.94 GiB`) |
 | [Qwen3.8-Flash-Next](docs/models/qwen3.8-flash-next.md) `GSQ-RCO-Q2_0` (NVMe) | `15.02` (`16.65` best) | `34.51 s` | `7.33` (`tg64`, `io_uring`, `-15.6%` p99) | `8x A720` + A520 NVMe Stream (`5.53 GiB`) |
@@ -79,7 +80,7 @@ At 128K context (`131,072` tokens, `19.12 MiB` resident FP16 KV), Cortex-A520 `M
 | Repack an MoE GGUF into `.tstream` for NVMe streaming | `./build/tripi-pack-stream /path/to/model.gguf -o /path/to/model_4k.tstream` |
 | Pack MoE, Dense, FLUNG, Gemma 4, or Anima weights for Zhouyi V3 NPU | `./build/tripi-pack-npu --mode dense-tern -m /path/to/model.gguf -o /path/to/npu_dir` |
 | Compile a `.tnpu` binary replay graph (`TNPU0001/2/3/4/5`) | `./build/tripi-build-tnpu --mode dense27b --cache /path/to/npu_dir` |
-| Run the automated verification suite (`69/69` strict board) | `make strict-test` |
+| Run the automated verification suite (`70/70` strict board) | `make strict-test` |
 | Run the ARM64 fleet benchmark suite | `make bench` |
 
 ## Quick start
@@ -133,7 +134,7 @@ For [out-of-core MoE models](docs/NVME_STREAMING.md) larger than RAM, pack exper
 ## Repository layout
 
 - [csrc/](csrc/) contains the C11 inference engine, GGUF and SafeTensors loaders (`pixelLM-10M`, `Anima-Gem-2.9B` text-to-image + Wan 2.1 VAE + PNG), BPE/SentencePiece tokenizer, Direct-C `/dev/aipu` NPU runtime, Vulkan Mali-G720 GPU runtime, `io_uring` NVMe streamer, MongrelDB recall engine, HTTP/1.1 + SSE server, offline packers, and benchmark suite (`tripi-bench`).
-- [tests/](tests/) contains the modular verification suite linked into `tripi-test` (`69/69` strict-board cases, `45/45` ASan+UBSan filters).
+- [tests/](tests/) contains the modular verification suite linked into `tripi-test` (`70/70` strict-board cases, `47/47` ASan+UBSan filters).
 - [shaders/](shaders/) contains Valhall Mali-G720 GLSL compute shaders compiled to SPIR-V (`glslc`).
 - [scripts/](scripts/) and [driver/](driver/) contain bash setup utilities, clock/governor scripts (`perf_mode.sh`), and `aipu.ko` driver patches.
 - [bench/](bench/) stores verified ARM64 JSON benchmark scoreboards and telemetry.
