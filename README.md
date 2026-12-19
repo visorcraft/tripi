@@ -80,7 +80,7 @@ At 128K context (`131,072` tokens, `19.12 MiB` resident FP16 KV), Cortex-A520 `M
 | Repack an MoE GGUF into `.tstream` for NVMe streaming | `./build/tripi-pack-stream /path/to/model.gguf -o /path/to/model_4k.tstream` |
 | Pack MoE, Dense, FLUNG, Gemma 4, or Anima weights for Zhouyi V3 NPU | `./build/tripi-pack-npu --mode dense-tern -m /path/to/model.gguf -o /path/to/npu_dir` |
 | Compile a `.tnpu` binary replay graph (`TNPU0001/2/3/4/5`) | `./build/tripi-build-tnpu --mode dense27b --cache /path/to/npu_dir` |
-| Run the automated verification suite (`70/70` strict board) | `make strict-test` |
+| Run the automated verification suite (`71/71` strict board) | `make strict-test` |
 | Run the ARM64 fleet benchmark suite | `make bench` |
 
 ## Quick start
@@ -134,7 +134,7 @@ For [out-of-core MoE models](docs/NVME_STREAMING.md) larger than RAM, pack exper
 ## Repository layout
 
 - [csrc/](csrc/) contains the C11 inference engine, GGUF and SafeTensors loaders (`pixelLM-10M`, `Anima-Gem-2.9B` text-to-image + Wan 2.1 VAE + PNG), BPE/SentencePiece tokenizer, Direct-C `/dev/aipu` NPU runtime, Vulkan Mali-G720 GPU runtime, `io_uring` NVMe streamer, MongrelDB recall engine, HTTP/1.1 + SSE server, offline packers, and benchmark suite (`tripi-bench`).
-- [tests/](tests/) contains the modular verification suite linked into `tripi-test` (`70/70` strict-board cases, `47/47` ASan+UBSan filters).
+- [tests/](tests/) contains the modular verification suite linked into `tripi-test` (`71/71` strict-board cases, `48/48` ASan+UBSan filters).
 - [shaders/](shaders/) contains Valhall Mali-G720 GLSL compute shaders compiled to SPIR-V (`glslc`).
 - [scripts/](scripts/) and [driver/](driver/) contain bash setup utilities, clock/governor scripts (`perf_mode.sh`), and `aipu.ko` driver patches.
 - [bench/](bench/) stores verified ARM64 JSON benchmark scoreboards and telemetry.

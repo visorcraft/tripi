@@ -49,8 +49,8 @@ Or drive `make` directly:
 ```bash
 make clean && make -j8     # Compile all libraries, SPIR-V shaders, and native binaries (0 warnings)
 make test                  # Run the full test suite (build/tripi-test)
-make strict-test           # Run all 69 board-verified tests with zero skips allowed
-make sanitize              # Build and run all 45 ASan + UBSan checks
+make strict-test           # Run all 71 board-verified tests with zero skips allowed
+make sanitize              # Build and run all 48 ASan + UBSan checks
 make bench                 # Run the 27-model (82-target) ARM64 benchmark suite (build/tripi-bench)
 ```
 
