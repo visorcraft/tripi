@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# TriPi CIX P1 Pure-C Engine - Idempotent Native Build & Hardware Preflight Script
+# TriPi CIX P1 Engine - Idempotent Native Build & Hardware Preflight Script
 #
-# Builds all native C shared libraries, SPIR-V compute shaders, and Pure-C binaries:
+# Builds all native C shared libraries, SPIR-V compute shaders, and binaries:
 #   - build/libtripi_v2.so     (ARMv9.2 Dense/MoE/ShortConv/GDN/Qwen4/gpt-oss CPU runtime)
 #   - build/libtripi_v4.so     (ARMv9.2 v4 universal engine runtime + quantized KV + MLA)
 #   - build/libtripi_npu.so    (Direct-C /dev/aipu Zhouyi V3 NPU .tnpu replay runtime)
@@ -9,12 +9,14 @@
 #   - build/libtripi_recall.so (Cortex-A520 MongrelDB v0.70.3 C ABI recall fast path)
 #   - build/libtripi_vision.so (ARMv9.2 + Mali-G720 GPU multi-arch ViT encoder)
 #   - build/libtripi_vpu.so    (Linlon VPU /dev/video0 amvx V4L2 M2M DMA-BUF decoder)
-#   - build/tripi-cli          (Standalone Pure-C inference & inspection CLI)
-#   - build/tripi-server       (Standalone Pure-C OpenAI HTTP/1.1 + SSE + Recall server)
-#   - build/tripi-pack-stream  (Pure-C offline GGUF -> .tstream NVMe expert repacker)
-#   - build/tripi-pack-npu     (Pure-C offline GGUF -> Zhouyi V3 q4m NPU weight packer)
-#   - build/tripi-bench        (Pure-C fleet benchmark runner)
-#   - build/tripi-test         (Pure-C end-to-end test suite)
+#   - build/tripi-cli          (Standalone inference & inspection CLI)
+#   - build/tripi-server       (Standalone OpenAI HTTP/1.1 + SSE + Image + Recall server)
+#   - build/tripi-index        (Offline Cortex-A520 MongrelDB repository indexer)
+#   - build/tripi-pack-stream  (Offline GGUF -> .tstream NVMe expert repacker)
+#   - build/tripi-pack-npu     (Offline MoE / Dense / Gemma 4 / FLUNG / Anima NPU weight packer)
+#   - build/tripi-build-tnpu   (Offline Zhouyi V3 .tnpu binary replay graph compiler)
+#   - build/tripi-bench        (Fleet benchmark runner)
+#   - build/tripi-test         (End-to-end test suite)
 #
 # Usage:
 #   ./scripts/install.sh                # Build all native libraries, shaders & binaries + run make test
@@ -113,17 +115,17 @@ if [[ "$CLEAN_BUILD" -eq 1 ]]; then
     make clean
 fi
 
-log_info "Building TriPi Pure-C engine with make -j${JOBS} CC=${CC} GLSLC=${GLSLC} ..."
+log_info "Building TriPi engine with make -j${JOBS} CC=${CC} GLSLC=${GLSLC} ..."
 make -j"${JOBS}" CC="$CC" GLSLC="$GLSLC" all
 log_ok "Build complete:"
 ls -lh build/tripi-* build/libtripi_*.so
 
 if [[ "$SKIP_TEST" -eq 0 ]]; then
     if [[ "$STRICT_TEST" -eq 1 ]]; then
-        log_info "Running strict Pure-C board test suite (make strict-test) ..."
+        log_info "Running strict board test suite (make strict-test) ..."
         make CC="$CC" GLSLC="$GLSLC" strict-test
     else
-        log_info "Running Pure-C test suite (make test; use --strict-test on a provisioned board to fail on skips) ..."
+        log_info "Running test suite (make test; use --strict-test on a provisioned board to fail on skips) ..."
         make CC="$CC" GLSLC="$GLSLC" test
     fi
 fi

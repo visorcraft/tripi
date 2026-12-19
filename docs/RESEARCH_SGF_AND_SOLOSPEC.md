@@ -2,6 +2,8 @@
 
 Technical architecture audits comparing the full papers (`arXiv:2612.17084` and `NVlabs/SoloSpec`) directly against the TriPi CIX P1 Engine codebase.
 
+*Note: This is an archived pre-`v1.0.0` research audit referencing legacy prototype file paths (such as `tripi/engine.py` and `tripi/dflash2.py`); the shipped implementations live in [`csrc/`](../csrc/).*
+
 ---
 
 ## Part 1: Semantic Gravity Fields (`arXiv:2612.17084`, `@swarogan`)
@@ -1880,7 +1882,7 @@ The 12% carry improvement shown in Figure 11a is a particular Qwen coding servin
 
 TriPi already carries verifier-derived auxiliary hidden states into DSpark.
 
-In [tripi/engine.py](../tripi/engine.py#L2425), the accepted tree path is selected and its hidden states appended through:
+In `tripi/engine.py:2425`, the accepted tree path is selected and its hidden states appended through:
 
 ```python
 pending_aux_list.append(self.aux_hidden_rows(m_ver, path))
@@ -2056,7 +2058,7 @@ The rejected-tail result is especially instructive. The suffix is useful as **in
 
 ## 3.3 TriPi has independently implemented the inference equivalent
 
-Look at [tripi/engine.py](../tripi/engine.py#L2396):
+Look at `tripi/engine.py:2396`:
 
 ```python
 cum = 1.0
@@ -2205,7 +2207,7 @@ For TriPi's current greedy path, this hedge offers no direct benefit.
 
 **TriPi already has a close architectural relative of LiteTree.**
 
-In [tripi/dflash2.py](../tripi/dflash2.py#L375), DSpark loads:
+In `tripi/dflash2.py:375`, DSpark loads:
 
 ```text
 markov_w1.weight
@@ -2233,7 +2235,7 @@ It then applies a calibrated logistic model using features including:
 
 You also already have an offline calibration harness:
 
-[bench/dspark_tree_cal.py](../bench/dspark_tree_cal.py)
+`bench/dspark_tree_cal.py`
 
 | Capability | TriPi DSpark | SoloSpec LiteTree |
 |---|---|---|
@@ -2822,7 +2824,7 @@ For E2B, one-pass avoids a separate full-weight traversal if the kernels success
 
 But increased row width has a real cost.
 
-TriPi's [geometry timing priors](../tripi/engine.py#L2267) include approximately:
+TriPi's geometry timing priors (`tripi/engine.py:2267`) include approximately:
 
 | Geometry | Short-context prior |
 |---:|---:|
@@ -2875,7 +2877,7 @@ A reasonable engineering objective is a further **3–10% improvement** on the e
 
 # 8. Large MoEs: where SoloSpec becomes strategically important
 
-The four model names were missing from your message. I identified them using [tripi/models/moe.py](../tripi/models/moe.py) and [bench/tripi_v2_results.json](../bench/tripi_v2_results.json).
+The four model names were missing from your message. I identified them using `tripi/models/moe.py` and [bench/tripi_v2_results.json](../bench/tripi_v2_results.json).
 
 ## 8.1 Actual baseline and target throughput
 
@@ -3229,7 +3231,7 @@ At [csrc/tripi_v2.c](../csrc/tripi_v2.c#L2727):
 - M=1 uses specialized work-stealing expert kernels.
 - M>1 uses grouped batched kernels.
 
-[tripi/models/moe.py](../tripi/models/moe.py#L140) also permits different packed representations for batched attention and expert execution.
+`tripi/models/moe.py:140` also permits different packed representations for batched attention and expert execution.
 
 These paths can produce slightly different numerical results due to representation conversion, quantization and reduction ordering.
 
@@ -3276,7 +3278,7 @@ I would measure both the unique union and effective weight reads.
 
 ## Phase 3: Add zero-training PLD to v2
 
-TriPi already has a production-quality 3-gram lookup mechanism in [tripi/engine.py](../tripi/engine.py#L2286).
+TriPi already has a production-quality 3-gram lookup mechanism in `tripi/engine.py:2286`.
 
 Use it for:
 
@@ -3376,7 +3378,7 @@ Candidate uses include:
 - Repeated fused gate/up/down operations.
 - Larger common FFN work across verification and draft rows.
 
-The current Qwen3 heterogeneous path in [tripi/models/qwen3_moe_hetero.py](../tripi/models/qwen3_moe_hetero.py) already partitions experts between CPU and NPU during prefill.
+The current Qwen3 heterogeneous path in `tripi/models/qwen3_moe_hetero.py` already partitions experts between CPU and NPU during prefill.
 
 Its `step()` delegates to the CPU model, so the existing heterogeneous prefill speed should not be interpreted as proof that small speculative blocks will efficiently use the NPU.
 
@@ -3510,7 +3512,7 @@ TriPi already has most of the infrastructure:
 
 The next improvement is a better scoring function.
 
-I would start by augmenting [bench/dspark_tree_cal.py](../bench/dspark_tree_cal.py) and the corresponding C scorer with richer parent-conditioned features.
+I would start by augmenting `bench/dspark_tree_cal.py` and the corresponding C scorer with richer parent-conditioned features.
 
 No target LoRA is required.
 
@@ -3613,4 +3615,4 @@ The decisive experiment is measuring how cheaply TriPi can verify four to eight 
 
 ---
 
-*Sources reviewed: SoloSpec §§2–8 and Appendices A–E, including Tables 1–14, both supplied SoloSpec JSON configurations, [ARCHITECTURE.md](ARCHITECTURE.md), [engine.py](../tripi/engine.py), [dflash2.py](../tripi/dflash2.py), [tripi_dflash2.inc](../csrc/tripi_dflash2.inc), [tripi_v2.c](../csrc/tripi_v2.c), the v2 model registry and implementations, and both benchmark snapshots. All proposed P1 SoloSpec performance figures are analytical estimates or engineering targets. No new hardware benchmarks were run and no repository files were modified.*
+*Sources reviewed: SoloSpec §§2–8 and Appendices A–E, including Tables 1–14, both supplied SoloSpec JSON configurations, [ARCHITECTURE.md](ARCHITECTURE.md), `tripi/engine.py`, `tripi/dflash2.py`, [tripi_dflash2.inc](../csrc/tripi_dflash2.inc), [tripi_v2.c](../csrc/tripi_v2.c), the v2 model registry and implementations, and both benchmark snapshots. All proposed P1 SoloSpec performance figures are analytical estimates or engineering targets. No new hardware benchmarks were run and no repository files were modified.*

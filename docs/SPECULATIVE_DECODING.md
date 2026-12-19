@@ -8,10 +8,10 @@ A drafter proposes tokens. The target checks them in a batch and commits the acc
 
 | Method | How it proposes tokens |
 | :--- | :--- |
-| Prompt lookup decoding (PLD) | Pure-C Two-Level hash-indexed drafter (`csrc/tripi_pld.c`) reusing continuations from local prompt/output history (L1) and optional A520-indexed repo spans (L2). |
+| Prompt lookup decoding (PLD) | Two-Level hash-indexed drafter (`csrc/tripi_pld.c`) reusing continuations from local prompt/output history (L1) and optional A520-indexed repo spans (L2). |
 | Native multi-token prediction (MTP) | Uses a built-in GGUF prediction head (e.g., Bonsai 2.5 `blk.64`, Qwen4 `blk.40`). Auto-enabled by default on greedy `tripi-cli` / `tripi-server` runs (`--no-spec` disables, `--mtp` forces ON, `--mtp --pld` combines with PLD). |
-| Eagle3 | Pure-C Eagle3 speculative verification path (`--eagle3-spec` in `csrc/tripi_engine_c.c` + `csrc/tripi_gptoss.inc`). |
-| DFlash2 | A separate lightweight drafter (`csrc/tripi_dflash2.inc`), including `z-lab/Qwen3.8-27B-DFlash2` for 27B models. |
+| Eagle3 | Eagle3 speculative verification path (`--eagle3-spec` in `csrc/tripi_engine_c.c` + `csrc/tripi_gptoss.inc`). |
+| DFlash / DFlash2 | Separate lightweight drafters (`csrc/tripi_dflash2.inc`), including `z-lab/Qwen3.8-27B-DFlash2` for 27B models, plus official drafters for Muse Glimmer 1.5 30B, Nanbeige4.3-3B, and NVIDIA Nemotron-3.5-Bolt-E4B. |
 | DSpark | Gemma uses tree proposals with prompt lookup (`csrc/tripi_dflash2.inc`). Qwen3.5 uses `jinzex/DSpark`. |
 | Watch-Your-Norms (WYN) | Self-speculation skips selected layers for the draft. |
 | External GGUF | A second model shares the `libtripi_v4.so` runtime after tokenizer and memory checks. |
@@ -21,15 +21,15 @@ A drafter proposes tokens. The target checks them in a batch and commits the acc
 
 Tree Verify (`TriPiVerifyTree` in [`csrc/tripi_spec.inc`](../csrc/tripi_spec.inc)) checks branching proposals and compacts the accepted KV path in `O(1)` for `f16`, `q8_0` and `q4_0`. The adaptive controller can skip drafting before paying its cost. See [batched stochastic verification](BENCHMARKS.md#neon-stochastic-verification) for sampling results.
 
-### Pure-C Two-Level PLD and Hybrid PLD+MTP
+### Two-Level PLD and Hybrid PLD+MTP
 
 [`csrc/tripi_pld.c`](../csrc/tripi_pld.c) and [`csrc/tripi_engine_c.c`](../csrc/tripi_engine_c.c) implement a zero-allocation Two-Level Prompt Lookup Drafter (L1 local context + L2 A520 corpus blocks separated by `-1` sentinels) and Hybrid PLD+MTP drafting:
 
 ```bash
-# Pure-C PLD on Qwen3.5-35B-A3B
+# PLD on Qwen3.5-35B-A3B
 ./build/tripi-cli -m /path/to/Qwen3.5-35B-A3B.gguf --kv-type q8_0 --pld --prompt "..." -n 128
 
-# Pure-C Hybrid PLD + Native MTP on Qwen4-35B-A3B
+# Hybrid PLD + Native MTP on Qwen4-35B-A3B
 ./build/tripi-cli -m /path/to/Qwen4-35B-A3B-00001-of-00002.gguf --kv-type q8_0 --mtp --pld --prompt "..." -n 128
 ```
 

@@ -115,7 +115,7 @@ paste <(cat /sys/class/thermal/thermal_zone*/type) <(cat /sys/class/thermal/ther
 - `cpu0` (`2.6 GHz` A720): Host orchestrator + `/dev/aipu` IRQ/submit thread.
 - `cpu9,10,11,5,6,7,8` (`7×` A720): Clock-weighted ARMv9.2 `USMMLA` worker pool (`TRIPI_CPUS=9,10,11,5,6,7,8`) with lock-free atomic work-stealing on activation prep (`TRIPI_A520_PREP=1`, default).
 - `cpu1` (`1.8 GHz` A520): Dedicated futex-sleeping Vulkan submit + coherent flag-poll helper (`TRIPI_A520_VULKAN=1`, default). Frees fastest A720 Worker 0 (`cpu9`) from 70× PanVK driver submits (`-4.68 ms` on `M=48`, `0.00%` idle CPU).
-- `cpu2..4` (`3× 1.8 GHz` A520): Dedicated persistent long-context recall workers (`csrc/tripi_recall.c`, `csrc/tripi_recall_plan.c`) running native **MongrelDB `v0.70.3` C ABI** (`libmongreldb.so` + `libtripi_recall.so`, zero SQLite) with Global Index v8 lazy `SparseIndex`/`FmIndex`, size-tiered wide append-only checkpoints, LZ4 `.sr` checkpoints, and `history_retention_epochs=0` WAL pruning (`_wal/` = `62 B`, zero contention against NPU/GPU/A720 inference). Place `libmongreldb.so` under `vendor/mongreldb/mongreldb-native/lib/` or point `TRIPI_MONGRELDB_LIB` to it.
+- `cpu2..4` (`3× 1.8 GHz` A520): Dedicated persistent long-context recall workers (`csrc/tripi_recall.c`, `csrc/tripi_recall_plan.c`) running native **MongrelDB `v0.70.3` C ABI** (`libmongreldb.so` + `libtripi_recall.so`, zero SQLite) with Global Index v8 lazy `SparseIndex`/`FmIndex`, size-tiered wide append-only checkpoints, LZ4 `.sr` checkpoints, and `history_retention_epochs=0` WAL pruning (`_wal/` = `62 B`, zero contention against NPU/GPU/A720 inference). Place `libmongreldb.so` at `vendor/mongreldb/libmongreldb.so` or point `TRIPI_MONGRELDB_LIB` to it.
 - **Do NOT add `cpu0` or `cpu1..4` to the symmetric `TRIPI_CPUS` GEMM worker pool**: A520 SIMD pipelines stall the barrier on every GEMM step.
 
 ---
@@ -129,12 +129,11 @@ paste <(cat /sys/class/thermal/thermal_zone*/type) <(cat /sys/class/thermal/ther
 
 ---
 
-### Fix F: 32K–1M+ Long-Context Bounded-KV (`19.12 MiB` Default), ASID_0 IOVA Fit & `TinyJit` 2× Warmup
+### Fix F: 32K–1M+ Long-Context Bounded-KV (`19.12 MiB` Default) & ASID_0 IOVA Fit
 
 1. **Bounded-KV Default (`19.12 MiB` = `W_global=2048, S=64`):** For long-context sessions (`>4K` up to `1,048,576+` tokens) on Gemma 4 E2B, set `TRIPI_GLOBAL_KV_WINDOW=2048` and `TRIPI_GLOBAL_KV_SINKS=64` (caps resident FP16 KV to `6.75 MiB` local SWA + `12.38 MiB` global ring = **`19.12 MiB`** vs `204.75 MiB` @ 32K / `6.15 GiB` @ 1M). Our 11-point isolated gamut sweep ([`bench/bounded_kv_gamut_results.json`](../bench/bounded_kv_gamut_results.json), detailed in [`ARCHITECTURE.md`](ARCHITECTURE.md#47-bounded-kv-design--why-1912-mib-w_global2048-s64-is-the-exact-default)) proved `19.12 MiB` is the exact Pareto knee: dropping below `2048` spikes `ΔPPL` by `13.6×` (`+13.4% → +182.4%`), while going above `2048` rapidly slows NPU verify (`452 → 246 tok/s` PF, `45.8 → 30.1 tok/s` spec at `55.12 MiB` / `W=8192`). Use `TRIPI_GLOBAL_KV_WINDOW=8192` (`55.12 MiB`) only if you specifically want `KL < 0.30` without retrieval.
 2. **Unbounded 32K ASID_0 IOVA Budget:** The `armchina` SMMUv3 ASID_0 window is finite. Warming `[1, 4, 8, 12, 48]` (omitting redundant `M=24`) and warming only `M=48` for KV-only graphs frees **`>160 MB` of ASID_0 IOVA** AND cuts server startup by **`-8.2 s`** (`52.8 → 44.6 s`) while letting `q4t-hgsq0` (`1.18 GB`) + full `32,768t` unbounded lossless **FP16 KV** (`204.75 MiB`) fit cleanly.
 3. **Optional `--kv-int8` (`TRIPI_KV_INT8=1`):** Cuts unbounded `32K` KV cache from `204.75 MiB` (FP16) / `417 MiB` (FP32) down to **`111 MB`** (`3.76×` compression, `4/4` exact `tok0` parity up to `32,768t`), useful when running larger caches (`RCO-v5`/`Q8_0`) unbounded at very long context. Default lossless FP16 KV stays `12–24%` faster on speed.
-4. **`TinyJit` 2× Warmup:** `TinyJit` captures a graph on its **2nd** invocation. `tripi.cli` and `tripi.server` automatically warm KV-only graphs **twice** (`warmup_kv_only_graphs`) so the very first user request has **zero** mid-turn capture spike (`0.350 s` 1st vs `0.346 s` steady).
 
 ---
 
@@ -166,7 +165,7 @@ cd /path/to/tripi
 make clean && make -j8
 ```
 
-TriPi is built in C11 + Vulkan SPIR-V with **zero Python runtime or build dependencies**. All inference (`build/tripi-cli`), OpenAI HTTP/1.1 + SSE serving (`build/tripi-server`), Direct-C `/dev/aipu` Zhouyi V3 NPU replay (`build/libtripi_npu.so`), NVMe `.tstream` repacking (`build/tripi-pack-stream`), Zhouyi V3 `q4m` weight packing (`build/tripi-pack-npu`), testing (`build/tripi-test`), and benchmarking (`build/tripi-bench`) compile natively with `gcc` and `glslc`.
+TriPi is built in C11 and Vulkan SPIR-V. All inference (`build/tripi-cli`), OpenAI HTTP/1.1 + SSE serving (`build/tripi-server`), Direct-C `/dev/aipu` Zhouyi V3 NPU replay (`build/libtripi_npu.so`), NVMe `.tstream` repacking (`build/tripi-pack-stream`), Zhouyi V3 NPU weight packing (`build/tripi-pack-npu`), `.tnpu` graph compilation (`build/tripi-build-tnpu`), repository indexing (`build/tripi-index`), testing (`build/tripi-test`), and benchmarking (`build/tripi-bench`) compile natively with `gcc` and `glslc`.
 
 ### Reproducing Exact Milestone Numbers
 
@@ -176,7 +175,7 @@ TriPi is built in C11 + Vulkan SPIR-V with **zero Python runtime or build depend
 # 1. Verify zero-copy /dev/aipu <-> PanVK dma-buf interop (expect mismatches_raw=0 & rc=0):
 ./build/dmabuf_ct_probe
 
-# 2. Run the full native test suite (JSON, PLD, v4, CRC32C, tokenizer, MongrelDB recall, determinism, HTTP/SSE server, NPU packer):
+# 2. Run the full 69-case native test suite (use `make strict-test` on a provisioned board):
 make test
 
 # 3. Run the native fleet benchmark suite across all models & accelerators:

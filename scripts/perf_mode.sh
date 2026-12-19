@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Toggle Orange Pi 6 Plus (CIX P1 / Sky1) peak inference performance mode safely.
+# Toggle CIX P1 (Sky1 / CD8180) peak inference performance mode safely.
 # Usage:
 #   ./scripts/perf_mode.sh on      # Enable CPU boost (2.2-2.6 GHz), performance gov, Mali-G720 1 GHz lock
 #   ./scripts/perf_mode.sh off     # Restore default power-saving schedutil + 72 MHz GPU min_freq

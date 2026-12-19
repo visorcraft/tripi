@@ -7,7 +7,7 @@ TriPi `v1.7.1` is the current release of the C11 and Vulkan SPIR-V 5-complex inf
 ## Shipped in `v1.0.0` (`BOARD-VERIFIED`)
 
 ### 1. Native C11 5-Complex Runtime
-- **Zero Python Anywhere in Repository (`0` `.py` files):** All runtime orchestration, GGUF parsing, tokenization, offline packers, continuous batching, OpenAI HTTP/SSE serving, verification tests, and benchmarks are written in native C11 (`csrc/`) + Vulkan GLSL SPIR-V (`shaders/`) + POSIX Bash (`scripts/`).
+- **Native C11, GLSL SPIR-V & POSIX Shell Stack:** All runtime orchestration, GGUF parsing, tokenization, offline packers, continuous batching, OpenAI HTTP/SSE serving, verification tests, and benchmarks are written in native C11 (`csrc/`) + Vulkan GLSL SPIR-V (`shaders/`) + POSIX Bash (`scripts/`).
 - **Zero-Copy GGUF Reader, Tokenizer & Persistent Pack Cache (`tripi_gguf.c`, `tripi_tokenizer.c`, `tripi_pack_cache.c`, `tripi_planner.c`):** Single and split-shard GGUF v2/v3 mmap reader (`10x-19.6x` faster open), native BPE / SPM-BPE / SentencePiece Viterbi tokenizer (`66-200 us` per 512 tokens, 100% token-ID parity), architecture-aware chat templates (`qwen35`, `qwen4`, `gemma4`, `llama3`, `ernie4_5`, `harmony`, ChatML), content-hashed `~/.cache/tripi/packs/*.tpack` cache (`0.05-0.30 s` warm loads), and CIX P1 core-topology + CMA/RAM planner.
 
 ### 2. Direct-C `/dev/aipu` Zhouyi V3 NPU & Offline Compilers
@@ -24,7 +24,7 @@ TriPi `v1.7.1` is the current release of the C11 and Vulkan SPIR-V 5-complex inf
 - **Continuous Batching & OpenAI HTTP/1.1 + SSE Server (`tripi_scheduler.c`, `tripi_server.c`):** Multi-slot `B=1..8` batching with split-prefix caching, SSE backpressure control, Bearer auth, `<think>` splitting, and `/metrics`.
 - **Tiered NVMe MoE Streaming (`build/tripi-pack-stream`, `tripi_stream.c`):** Expert-major `.tstream` packer + `io_uring` `O_DIRECT` A520 prefetch engine running `gpt-oss-120b` (`4.25 tg64`), `Qwen3.8-Flash-Next` (`7.45 tg64`), and `Qwen3-235B-A22B` inside 32 GB RAM.
 
-### 5. Bounded-KV (`19.12 MiB` @ 1M+) & Cortex-A520 `MongrelDB v0.70.3` Recall
+### 5. Bounded-KV (`19.12 MiB` @ 1M+) & Cortex-A520 `MongrelDB v0.70.0` Recall
 - **Zero-SQLite Persistent Recall (`tripi_recall.c`, `tripi_recall_plan.c`, `build/tripi-index`):** Sparse BM25, FM-Index exact substring, and HNSW semantic recall running on idle Cortex-A520 cores (`0.068 ms` FM-Index, `0.111 ms` Sparse BM25, `20/20` exact hits) plus `/v1/recall/{ingest,query,compress,range}` HTTP endpoints and recall-aware split prefix caching (`-39.84%` Turn-2 TTFT).
 - **RULER 128K Verified:** At constant `19.12 MiB` resident FP16 KV on Gemma 4 E2B, lifts 10-task live RULER 128K from `0.0%` KV-only to **`90.0%` strict** retrieval-only (`100.0%` with opt-in stats) and achieves **`84.64%` Track B** (`97.27%` non-aggregation) / **`97.69%` Track C** across `1,300` fresh unseen samples on all 13 official NVIDIA/RULER tasks.
 
@@ -92,6 +92,12 @@ TriPi `v1.7.1` is the current release of the C11 and Vulkan SPIR-V 5-complex inf
 
 - **`zamay/Anima-Gem-2.9B` Text-to-Image Engine, Zhouyi V3 `TNPU0005` & `BFMMLA` Wan 2.1 VAE (`26` Models / `78` Targets):** Added TriPi's first full text-to-image pipeline: direct C11 HF `tokenizer.json` loaders (Qwen2/3 BPE + T5 Unigram), `Qwen3-0.6B` (`cos=1.0000000`) + 6-layer `AnimaLLMAdapter` (`cos=1.0000000`), 40-layer `CosmosTransformer3DModel` DiT (`Q8_0`, `USMMLA Q4_t`, `BF16`, batched CFG, cached cross-attn K/V, FlowMatch Euler + 16-step DPM++ 2M + opt-in `--teacache`), Zhouyi V3 `TNPU0005` (`geoms=48,144,288`, `tile_m <= 288`, A520 ioctl pin + 8x A720, `0` fallbacks; `19.96 s/step` `512x512`, `3.54 GiB` HWM), opt-in Mali-G720 GPU FP16 Flash-Attention (`cos=1.000000`), exact `T=1` 2D-collapsed `BFMMLA` Wan 2.1 VAE (`113.6 s -> 7.51 s`, `15.1x` speedup, `cos=0.9999979`), zero-dep C11 PNG/Base64 encoder, `tripi-cli --image-out`, OpenAI `POST /v1/images/generations` (`b64_json`), and `docs/models/anima-gem-2.9b.md`.
 - **MongrelDB `v0.70.2` Upgrade & Verification Gate:** Upgraded Cortex-A520 persistent recall to `MongrelDB v0.70.2` (`TRIPI_MONGRELDB_VERSION="0.70.2"`), verified `69/69` `make strict-test` PASS, `make sanitize` 100% PASS, `0` warnings, `0` ABI removals, and `0` regressions.
+
+---
+
+## Shipped in `v1.7.1` (`BOARD-VERIFIED`)
+
+- **MongrelDB `v0.70.3` Upgrade:** Updated `TRIPI_MONGRELDB_VERSION` (`"0.70.3"`) and runtime/test/doc references to official `visorcraft/MongrelDB v0.70.3` (selective filtered ANN exact-scoring and columnar range visibility), verified on board with `recall_mongreldb_a520`, 128K needle rescue, and zero-regression benchmark checks.
 
 ---
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Maintainer utility: incremental rsync + remote build on an Orange Pi 6 Plus board.
+# Maintainer utility: incremental rsync + remote build on a CIX P1 (Sky1) board.
 # Usage:
 #   TRIPI_REMOTE_HOST=my-op6p ./scripts/sync_build.sh [--no-build]
 #   TRIPI_REMOTE_HOST=user@192.168.1.50 TRIPI_REMOTE_DIR=~/projects/tripi ./scripts/sync_build.sh
@@ -15,8 +15,7 @@ fi
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 rsync -az --delete \
-  --exclude '.git' --exclude 'build' --exclude 'vendor' \
-  --exclude '__pycache__' --exclude '*.pyc' \
+  --exclude '.git' --exclude 'build' --exclude 'build-san' --exclude 'vendor' \
   "$REPO/" "${REMOTE_HOST}:${REMOTE_DIR}/"
 
 if [[ "${1:-}" != "--no-build" ]]; then

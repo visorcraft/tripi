@@ -10,7 +10,7 @@ Step-by-step guide to build, verify, and run **TriPi** (C11 + Vulkan SPIR-V) on 
 
 ## 1. Prerequisites
 
-TriPi has **zero Python runtime or build dependencies**. Plain CPU execution on the 8x Armv9.2 Cortex-A720 cores runs any supported GGUF model out of the box with only `gcc` and `make`. Adding the optional Zhouyi V3 NPU driver, Mali-G720 PanVK Vulkan stack, Linlon VPU, `liburing`, and MongrelDB `v0.70.3` unlocks full 5-complex heterogeneous acceleration.
+Plain CPU execution on the 8x Armv9.2 Cortex-A720 cores runs any supported GGUF or SafeTensors model out of the box with only `gcc` and `make`. Adding the optional Zhouyi V3 NPU driver, Mali-G720 PanVK Vulkan stack, Linlon VPU, `liburing`, and MongrelDB `v0.70.3` unlocks full 5-complex heterogeneous acceleration.
 
 | Component | Required? | Reference Configuration |
 | :--- | :--- | :--- |
@@ -19,7 +19,7 @@ TriPi has **zero Python runtime or build dependencies**. Plain CPU execution on 
 | **GPU / Vulkan** | Recommended | Mainline `panthor` + Mesa `26.2.7+` `panvk` (`/dev/dri/renderD128`), `libvulkan-dev`, `glslc` |
 | **NVMe io_uring** | Recommended | `liburing-dev` (enables `io_uring + O_DIRECT` out-of-core MoE streaming) |
 | **Zhouyi V3 NPU Driver** | Optional (NPU offload) | [`visorcraft/sky1-zhouyi-v3-driver`](https://github.com/visorcraft/sky1-zhouyi-v3-driver) zero-copy `aipu.ko` (`/dev/aipu`) on Linux `6.19+` DT (`acpi=off`). Runtime inference only needs `aipu.ko` + a `.tnpu` bundle. |
-| **Zhouyi V3 Toolchain (`libaiputoolchain.so`)** | Optional (building `.tnpu` bundles only) | Shipped at `/usr/share/cix/lib/onnxruntime/` by the aarch64 CIX vendor package `cix-npu-onnxruntime` (preinstalled in the official CIX Debian/Ubuntu image; requires sibling `libaipu_buildingtool.so` and `libaiputoolchain_core.so`, and does **not** link or require `libAIPUOGB.so.1`). Override with `ZHOUYI_TOOLCHAIN_DIR`. **Not required** for `tripi-cli`, `tripi-server`, `tripi-pack-npu`, or when using prebuilt weight-free MoE/Dense-27B `.tnpu` release assets. Building Gemma 4 E2B `TNPU0003` bundles locally does require `libaiputoolchain.so`. |
+| **Zhouyi V3 Toolchain (`libaiputoolchain.so`)** | Optional (building `.tnpu` bundles only) | Shipped at `/usr/share/cix/lib/onnxruntime/` by the aarch64 CIX vendor package `cix-npu-onnxruntime` (preinstalled in the official CIX Debian/Ubuntu image; requires sibling `libaipu_buildingtool.so` and `libaiputoolchain_core.so`, and does **not** link or require `libAIPUOGB.so.1`). Override with `ZHOUYI_TOOLCHAIN_DIR`. **Not required** for `tripi-cli`, `tripi-server`, `tripi-pack-npu`, or when using prebuilt weight-free MoE (`TNPU0001`), Dense/FLUNG (`TNPU0002`), and Anima-Gem-2.9B (`TNPU0005`) `.tnpu` release assets. Building Gemma 4 E2B (`TNPU0003`) and Nemotron-3.5-Bolt-E4B (`TNPU0004`) bundles locally does require `libaiputoolchain.so`. |
 | **Linlon VPU** | Optional (hardware video) | `/dev/video0` (`amvx` V4L2 M2M) for zero-copy H.264/HEVC to `RGBM` DMA-BUF decode |
 | **MongrelDB `v0.70.3`** | Optional (1M+ recall) | `libmongreldb.so` placed under `vendor/mongreldb/` or set via `TRIPI_MONGRELDB_LIB` |
 
@@ -49,9 +49,9 @@ Or drive `make` directly:
 ```bash
 make clean && make -j8     # Compile all libraries, SPIR-V shaders, and native binaries (0 warnings)
 make test                  # Run the full test suite (build/tripi-test)
-make strict-test           # Run all 51 board-verified tests with zero skips allowed
-make sanitize              # Build and run all 30 ASan + UBSan checks
-make bench                 # Run the 24-model ARM64 benchmark suite (build/tripi-bench)
+make strict-test           # Run all 69 board-verified tests with zero skips allowed
+make sanitize              # Build and run all 45 ASan + UBSan checks
+make bench                 # Run the 26-model (78-target) ARM64 benchmark suite (build/tripi-bench)
 ```
 
 Useful installer flags:
@@ -79,9 +79,9 @@ Restore power-saving defaults when finished:
 
 ## 3. Running Models with `build/tripi-cli`
 
-For model-specific optimal setup, NPU/NVMe prep, verified speed trade-offs, and gotchas across all 25 supported models, see the [Model guides](models/README.md).
+For model-specific optimal setup, NPU/NVMe prep, verified speed trade-offs, and gotchas across all 26 supported models, see the [Model guides](models/README.md).
 
-All GGUF metadata loading, single/multi-shard mmap, BPE/SPM tokenization, chat templating, inference, speculative decoding, and Direct-C `/dev/aipu` NPU replay run inside standalone zero-Python binaries:
+All GGUF and SafeTensors loading, single/multi-shard mmap, BPE/SPM tokenization, chat templating, inference, speculative decoding, and Direct-C `/dev/aipu` NPU replay run inside native binaries in `build/`:
 
 ```bash
 # 1. Inspect GGUF architecture, shards, tensors, and tokenizer (~10-65 ms)
@@ -176,7 +176,7 @@ All GGUF metadata loading, single/multi-shard mmap, BPE/SPM tokenization, chat t
 
 ---
 
-## 4. Packing Weights in Pure C
+## 4. Packing Weights & NPU Bundles
 
 ### NVMe Streaming Expert Pack (`.tstream`)
 Repack routed MoE experts into 4 KiB (or 2 MiB) aligned contiguous extents with CRC32C checksums using `<256 MiB` RAM:
@@ -188,9 +188,9 @@ Repack routed MoE experts into 4 KiB (or 2 MiB) aligned contiguous extents with 
 ```
 
 ### Zhouyi V3 NPU Weight Packs & `.tnpu` Bundles
-Pack GGUF weights for MoE, Dense-27B, or Gemma 4 in Pure C (`build/tripi-pack-npu`), and synthesize `TNPU0001` (MoE), `TNPU0002` (Dense-27B), or `TNPU0003` (Gemma 4) replay bundles in Pure C (`build/tripi-build-tnpu`):
+Pack GGUF or SafeTensors weights for MoE, Dense, Gemma 4, FLUNG, or Anima (`build/tripi-pack-npu`), and synthesize `TNPU0001` (MoE), `TNPU0002` (Dense/FLUNG), `TNPU0003` (Gemma 4 E2B), `TNPU0004` (Nemotron-3.5-Bolt-E4B), or `TNPU0005` (Anima-Gem-2.9B) replay bundles (`build/tripi-build-tnpu`):
 
-> **About `tripi-build-tnpu` and `libaiputoolchain.so`:** `tripi-build-tnpu` generates Zhouyi V3 OpenCL C kernels, VLIW GEMM assembly, ELF32 relocations, and fused TCB chains in C, and calls `btaipucc` / `btaipuas` inside the vendor aarch64 `libaiputoolchain.so` (shipped in `cix-npu-onnxruntime` at `/usr/share/cix/lib/onnxruntime/` on the CIX vendor Debian/Ubuntu image; `libAIPUOGB.so.1` is **not** required on aarch64; override directory via `ZHOUYI_TOOLCHAIN_DIR`). If you are on a mainline image without `cix-npu-onnxruntime`, you do **not** need `libaiputoolchain.so` for MoE (`TNPU0001`) or Dense-27B (`TNPU0002`): download a matching weight-free `.tnpu.gz` from the GitHub release below. Gemma 4 E2B (`TNPU0003`) embeds its small 1D norm vectors inside the bundle, so build it locally with `libaiputoolchain.so` (or copy the generated bundle from a compatible CIX build environment); split Gemma 4 execution also requires `build/libtripi_cix.so`.
+> **About `tripi-build-tnpu` and `libaiputoolchain.so`:** `tripi-build-tnpu` generates Zhouyi V3 OpenCL C kernels, VLIW GEMM assembly, ELF32 relocations, and fused TCB chains in C, and calls `btaipucc` / `btaipuas` inside the vendor aarch64 `libaiputoolchain.so` (shipped in `cix-npu-onnxruntime` at `/usr/share/cix/lib/onnxruntime/` on the CIX vendor Debian/Ubuntu image; `libAIPUOGB.so.1` is **not** required on aarch64; override directory via `ZHOUYI_TOOLCHAIN_DIR`). If you are on a mainline image without `cix-npu-onnxruntime`, you do **not** need `libaiputoolchain.so` for MoE (`TNPU0001`), Dense/FLUNG (`TNPU0002`), or Anima-Gem-2.9B (`TNPU0005`): download a matching weight-free `.tnpu.gz` from the GitHub release below. Gemma 4 E2B (`TNPU0003`) and Nemotron-3.5-Bolt-E4B (`TNPU0004`) embed their small 1D norm vectors inside the bundle, so build them locally with `libaiputoolchain.so` (or copy the generated bundle from a compatible CIX build environment); split Gemma 4 execution also requires `build/libtripi_cix.so`.
 
 ```bash
 # 1. MoE q4m expert pack + TNPU0001 graph bundle (default --split-e is 128 for Qwen3.5/Qwen4/MiniCPM5;
@@ -235,15 +235,25 @@ Pack GGUF weights for MoE, Dense-27B, or Gemma 4 in Pure C (`build/tripi-pack-np
 ./build/tripi-pack-npu -m /path/to/Zaya1.5-8B-Diffusion-Q4_K_M.gguf -o /path/to/zaya-npu \
   --mode moe-q4m --split-e 8 --threads 8
 ./build/tripi-build-tnpu --mode moe --cache /path/to/zaya-npu
+
+# 5. Muse Glimmer 1.5 30B (TNPU0002) and Anima-Gem-2.9B (TNPU0005):
+./build/tripi-pack-npu -m /path/to/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf -o /path/to/muse-glimmer-npu \
+  --mode dense-q4t --ff-npu 11264 --attn-npu 4096 --wo-npu 3328 --threads 8
+./build/tripi-build-tnpu --mode dense27b --cache /path/to/muse-glimmer-npu
+
+./build/tripi-pack-npu --mode anima-q4t --npu-ratio 0.15 \
+  -m /path/to/anima-gem-2.9b/Anima-Gem-2.9B-v2.safetensors -o /path/to/anima-gem-2.9b/npu_q4t
+./build/tripi-build-tnpu --mode anima --cache /path/to/anima-gem-2.9b/npu_q4t --geoms 48,144,288
 ```
 
 **Quantization independence & NPU packing notes:**
-- **MoE (`--mode moe-q4m` / `TNPU0001`):** `tripi-pack-npu --mode moe-q4m` dequantizes any supported GGUF quantization (`IQ2_XXS`, `IQ3_XXS`, `Q4_K_S`, `Q4_K_M`, `IQ4_NL`, etc.) into the NPU's `q4m` weight format. The `tripi_moe.tnpu` graph contains **zero model weights** and works with any GGUF quant as long as the model geometry (`nl`, `H`, `FF`, `NE`, `TOPK`) and `--split-e` match. Supported TNPU0001 architectures: `qwen3moe`, `qwen35moe`, `qwen4exp`, `minicpm5_moe` (LFM2, SmallThinker, and gpt-oss run CPU / NVMe streaming).
-- **Dense-27B (`--mode dense-q4t` / `--mode dense-tern` / `TNPU0002`):** Works on any supported quant of Qwen3.5/Qwen3.8 27B (`nl=64, H=5120, FF=17408`), including LoopRes variants such as `sabicap/sabi-noema-1.5` (which runs 96 effective layers across the same 64 physical layer buffers with zero extra WBUF RAM). Always keep the default `--tscale f16` (the Zhouyi V3 VLIW GEMM kernels require `f16` scale tables). The `tripi_dense27b.tnpu` graph also contains **zero model weights** and depends only on the packing geometry (`fmt`, `ff_npu`, `attn_npu`, `wo_npu`, `down_hadamard`).
-- **Gemma 4 E2B (`--mode gemma4-{q4t,rco,q8}` / `TNPU0003`):** Works on any supported Gemma 4 E2B GGUF (`Q8_0`, `Q4_K_M`, `Q4_K_S`, etc.). `tripi-build-tnpu --mode gemma4` reads the small 1D norm/scale vectors directly from the source GGUF (no `.npz` files required). Because `tripi_gemma4_split.tnpu` embeds those model norm vectors, build it against your local GGUF (or transfer it from a compatible CIX build host); split mode also requires `build/libtripi_cix.so`.
+- **MoE (`--mode moe-q4m` / `TNPU0001`):** `tripi-pack-npu --mode moe-q4m` dequantizes any supported GGUF quantization (`IQ2_XXS`, `IQ3_XXS`, `Q4_K_S`, `Q4_K_M`, `IQ4_NL`, etc.) into the NPU's `q4m` weight format. The `tripi_moe.tnpu` graph contains **zero model weights** and works with any GGUF quant as long as the model geometry (`nl`, `H`, `FF`, `NE`, `TOPK`) and `--split-e` match. Supported TNPU0001 architectures: `qwen3moe`, `qwen35moe`, `qwen4exp`, `minicpm5_moe`, `zaya` (LFM2, SmallThinker, and gpt-oss run CPU / NVMe streaming).
+- **Dense & FLUNG (`--mode dense-q4t` / `--mode dense-tern` / `--mode flung-q4t` / `TNPU0002`):** Covers Qwen3.5/Qwen3.8 27B (`nl=64, H=5120, FF=17408`), LoopRes variants such as `sabicap/sabi-noema-1.5` (96 effective layers across the same 64 physical layer buffers with zero extra WBUF RAM), Muse Glimmer 1.5 30B, SmolSwarm-9B, Matilda Quokka 1, Nanbeige4.3-3B, and FLUNG-8B. Always keep the default `--tscale f16` (the Zhouyi V3 VLIW GEMM kernels require `f16` scale tables). The `tripi_dense27b.tnpu` graph contains **zero model weights** and depends only on the packing geometry (`fmt`, `ff_npu`, `attn_npu`, `wo_npu`, `down_hadamard`).
+- **Gemma 4 E2B (`TNPU0003`) & Nemotron-3.5-Bolt-E4B (`TNPU0004`):** Works on any supported Gemma 4 E2B or Nemotron-3.5-Bolt-E4B GGUF (`Q8_0`, `Q4_K_M`, `Q4_K_S`, etc.). `tripi-build-tnpu --mode gemma4` reads the small 1D norm/scale vectors directly from the source GGUF (no `.npz` files required). Because `tripi_gemma4_split.tnpu` embeds those model norm vectors, build it against your local GGUF (or transfer it from a compatible CIX build host); split mode also requires `build/libtripi_cix.so`.
+- **Anima-Gem-2.9B (`--mode anima-q4t` / `--mode anima-q8` / `TNPU0005`):** Weight-free prebuilt release bundles (`geoms=48,144,288`) accelerate the 40-layer Cosmos DiT cooperatively with `8x Cortex-A720` (`0` fallbacks, `-62%` peak RAM in `Q4_t`). Anima also runs out of the box on CPU without NPU packing.
 - **MiniCPM5-15B-A2.5B runtime split cap:** MiniCPM5 packs `112` or `128` experts into its NPU cache (`--split-e 112` or `128`), while its folded `TOPK=16 -> 8` runtime defaults to an effective NPU offload cap of `64` experts unless explicitly overridden with `--split-e <N>` on `tripi-cli` / `tripi-server`.
-- On MoE models, the NPU accelerates prefill only (M=1 decode runs on the 8x A720 cores directly from the GGUF, so larger quants read more bytes per token and leave less RAM headroom for pinned NPU weight buffers). For Qwen3.5-35B-A3B specifically, pure 8-core CPU slightly edges out NPU+CPU (`~114 tok/s` pp512 CPU vs `~105 tok/s` NPU+CPU); the largest NPU gains are on Gemma 4 E2B, Dense-27B (Qwen3.8-27B, Bonsai 2.5, Loyal 6GB), and MiniCPM5-15B-A2.5B.
-- MoE and Dense-27B fall back to CPU with a clear `stderr` warning and hint if `--npu-cache` is missing its `.tnpu` bundle or fails validation. Gemma 4 E2B requires a compatible `TNPU0003` bundle and fails to load without one.
+- On MoE models, the NPU accelerates prefill only (M=1 decode runs on the 8x A720 cores directly from the GGUF, so larger quants read more bytes per token and leave less RAM headroom for pinned NPU weight buffers). For Qwen3.5-35B-A3B specifically, pure 8-core CPU slightly edges out NPU+CPU (`107.71 tok/s` pp512 CPU vs `107.17 tok/s` NPU+CPU); the largest NPU gains are on Gemma 4 E2B, Nemotron-3.5-Bolt-E4B, Dense-27B/30B (Qwen3.8-27B, Muse Glimmer 1.5, Bonsai 2.5, Loyal 6GB), SmolSwarm-9B, and MiniCPM5-15B-A2.5B.
+- MoE, Dense, and Anima fall back to CPU with a clear `stderr` warning and hint if `--npu-cache` is missing its `.tnpu` bundle or fails validation. Gemma 4 E2B / Nemotron-3.5-Bolt-E4B require a compatible `TNPU0003`/`TNPU0004` bundle and fail to load without one.
 
 #### Supported NPU Models, Recommended Pack Flags & Prebuilt Weight-Free `.tnpu` Assets
 Prebuilt, weight-free `TNPU0001` (MoE), `TNPU0002` (Dense-27B / Muse Glimmer 1.5 / SmolSwarm-9B / Quokka / Nanbeige / FLUNG), and `TNPU0005` (Anima-Gem-2.9B) bundles are attached to the [`v1.7.1` GitHub release](https://github.com/visorcraft/tripi/releases/tag/v1.7.1) (verified against `SHA256SUMS_tnpu.txt`). Match the exact `--split-e` (for MoE), `--ff-npu / --attn-npu / --wo-npu` (for Dense/FLUNG), or `--npu-ratio` (for Anima) you passed to `tripi-pack-npu`, decompress into your NPU cache directory, and run:
@@ -405,3 +415,4 @@ Measured on 32 GB CIX P1 (`SmolSwarm-9B-Q4_K_M`, Zhouyi V3 NPU + Mali-G720 GPU h
 | `TRIPI_MODELS_DIR` | `~/ai_models` | Root directory for GGUFs and NPU caches (used by `tripi-test` and `tripi-bench`) |
 | `TRIPI_MONGRELDB_LIB` | `vendor/mongreldb/libmongreldb.so` | Path to `libmongreldb.so` (`MongrelDB v0.70.3`) for Cortex-A520 recall |
 | `ZHOUYI_TOOLCHAIN_DIR` | `/usr/share/cix/lib/onnxruntime` | Directory containing `libaiputoolchain.so` (and sibling `libaipu_buildingtool.so`, `libaiputoolchain_core.so`) for offline `tripi-build-tnpu` synthesis only |
+| `TRIPI_ANIMA_GPU_ATTN` | `0` | Set to `1` to enable opt-in Mali-G720 FP16 Flash-Attention for Anima-Gem-2.9B (defaults off; `8x A720` NEON Flash-Attention is faster) |

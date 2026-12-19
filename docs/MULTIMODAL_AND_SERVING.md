@@ -2,19 +2,19 @@
 
 [TriPi documentation](../README.md)
 
-TriPi ships a standalone Pure-C11 OpenAI-compatible HTTP/1.1 + SSE server (`build/tripi-server`) with zero Python dependencies. It coordinates all five CIX P1 hardware complexes: Direct-C `/dev/aipu` Zhouyi V3 NPU offload, Mali-G720 GPU LM heads and ViT vision projections, Linlon VPU hardware video decoding, 8x Cortex-A720 continuous batching (`B=1..8`) with lossless speculation, and Cortex-A520 `MongrelDB v0.70.3` long-context recall.
+TriPi ships a standalone OpenAI-compatible HTTP/1.1 + SSE server (`build/tripi-server`). It coordinates all five CIX P1 hardware complexes: Direct-C `/dev/aipu` Zhouyi V3 NPU offload, Mali-G720 GPU LM heads and ViT vision projections, Linlon VPU hardware video decoding, 8x Cortex-A720 continuous batching (`B=1..8`, or `B=1..64` for `pixelLM-10M`) with lossless speculation, and Cortex-A520 `MongrelDB v0.70.3` long-context recall.
 
-## Pure-C OpenAI Server (`build/tripi-server`)
+## OpenAI Server (`build/tripi-server`)
 
 | Binary / Flag | Best For | Requirements |
 | :--- | :--- | :--- |
-| **`./build/tripi-server -m <model.gguf>`** | Serving any supported GGUF (Dense GQA, MoE, ShortConv, GDN, Qwen4, Gemma 4, gpt-oss) over `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`, `/metrics` | Just a GGUF file (NPU/GPU/VPU/MongrelDB optional) |
-| **`--npu-cache <dir>`** | Heterogeneous Zhouyi V3 NPU + Cortex-A720 execution via `libtripi_npu.so` (`tripi_moe.tnpu`, `tripi_dense27b.tnpu`, `tripi_gemma4_split.tnpu`) | Pre-packed NPU weight dir + `.tnpu` bundle |
-| **`--max-batch <1..8>`** | Continuous batching (`TriPiScheduler` in `csrc/tripi_scheduler.c`) with immutable Split-Prefix checkpoints and non-blocking backpressured SSE queues | Supported on MoE/ShortConv/GDN and Qwen4 models (`B=1..8`, up to 16 slots) |
+| **`./build/tripi-server -m <model>`** | Serving any supported GGUF or SafeTensors model (Dense GQA, MoE, ShortConv, GDN, Qwen4, Gemma 4, Muse Glimmer 1.5, SmolSwarm-9B, FLUNG-8B, ZAYA1.5, `pixelLM-10M`, `Anima-Gem-2.9B`, gpt-oss) over `/v1/chat/completions`, `/v1/completions`, `/v1/images/generations`, `/v1/models`, `/health`, `/metrics` | Model checkpoint (NPU/GPU/VPU/MongrelDB optional) |
+| **`--npu-cache <dir>`** | Heterogeneous Zhouyi V3 NPU + Cortex-A720 execution via `libtripi_npu.so` (`tripi_moe.tnpu`, `tripi_dense27b.tnpu`, `tripi_gemma4_split.tnpu`, `tripi_anima.tnpu`) | Pre-packed NPU weight dir + `.tnpu` bundle |
+| **`--max-batch <1..8>`** | Continuous batching (`TriPiScheduler` in `csrc/tripi_scheduler.c`) with immutable Split-Prefix checkpoints and non-blocking backpressured SSE queues | Supported on MoE/ShortConv/GDN (including SmolSwarm-9B), Qwen4 (`B=1..8`, up to 16 slots), and `pixelLM-10M` (`B=1..64`) |
 | **`--mmproj <path> [--vpu]`** | Still-image (`image_url`) and hardware Linlon VPU video (`video_url`) multimodal VQA via `csrc/tripi_mm.c`, `libtripi_vision.so`, and `libtripi_vpu.so` | Model-matching `mmproj` GGUF (+ `/dev/video0` for `--vpu`) |
 | **`--recall-dir <dir>`** | Persistent Cortex-A520 `MongrelDB v0.70.3` recall (`/v1/recall/{ingest,query,compress,range}`, `"use_recall": true`, optional HNSW via `--recall-embed-dim` / `--recall-embed-gguf`, and L2 Repo-PLD) | `libmongreldb.so` (`v0.70.3`) |
 
-### Launching the Pure-C server
+### Launching the server
 
 ```bash
 ./build/tripi-server \
@@ -29,12 +29,12 @@ Supported HTTP endpoints:
 - `GET /health` (liveness, version, active accelerators, KV & RSS telemetry)
 - `GET /v1/models` (OpenAI model metadata; `GET /v1/models/{id}` returns the served model, and chat requests reject `n` other than 1, `logprobs`, non-empty `logit_bias`, non-zero penalties, and the audio/modalities fields)
 - `GET /metrics` (throughput, request/token totals, scheduler batch & prefix-cache hit/miss/eviction counters, SSE backpressure pauses/cancels, recall chunk count, RSS/HWM)
-- `POST /v1/chat/completions` (streaming SSE + non-streaming, chat templates, OpenAI `tools` / `tool_choice` / `parallel_tool_calls` / `role:"tool"` / `tool_calls`, with Qwen3.5 XML for the Qwen3.5 family, Qwen4 JSON or XML for `qwen4exp`, and ATEM XML `<atem:function_calls>` + Glimmer envelope routing `to=self`/`to=commentary`/`to=<tool>`/`to=user` with `reasoning_effort` for `muse-glimmer`, parsed for both non-streaming and SSE `delta.tool_calls`, `chat_template_kwargs.enable_thinking`, `stream_options.include_usage`, `<think>` reasoning split, multimodal `image_url`/`video_url`, optional `"use_recall": true`, optional `"include_tripi_stats": true` or `--include-tripi-stats`)
+- `POST /v1/chat/completions` (streaming SSE + non-streaming, chat templates, OpenAI `tools` / `tool_choice` / `parallel_tool_calls` / `role:"tool"` / `tool_calls`, with Qwen3.5 XML for the Qwen3.5 family, Qwen4 JSON or XML for `qwen4exp`, ChatML JSON, and ATEM XML `<atem:function_calls>` + Glimmer envelope routing `to=self`/`to=commentary`/`to=<tool>`/`to=user` with `reasoning_effort` for `muse-glimmer`, parsed for both non-streaming and SSE `delta.tool_calls`, `chat_template_kwargs.enable_thinking`, `stream_options.include_usage`, `<think>` reasoning split, multimodal `image_url`/`video_url`, optional `"use_recall": true`, optional `"include_tripi_stats": true` or `--include-tripi-stats`)
 - `POST /v1/completions` (raw text completions, SSE + non-streaming)
 - `POST /v1/images/generations` (OpenAI text-to-image generation for Anima-Gem-2.9B; returns `{"created":...,"data":[{"b64_json":"..."}]}` with base64-encoded PNG, supporting `prompt`, `negative_prompt`, `size`, `width`, `height`, `steps`, `cfg_scale`, `seed`, `sampler`, `teacache`, and `vae_tiling`)
 - `POST /v1/recall/ingest` (chunks UTF-8 text on Cortex-A520 cores with exact source byte/line coordinates into MongrelDB `v0.70.3` FM-index + Sparse BM25 + optional HNSW, and feeds L2 Repo-PLD)
 - `POST /v1/recall/query` (microsecond-level FM-index exact substring + Sparse BM25 + Corpus-IDF distillation + optional HNSW hybrid RRF retrieval)
-- `POST /v1/recall/compress` (archives oversized tool outputs in Pure-C `ToolOutputArchive` and returns a compact preview + handle)
+- `POST /v1/recall/compress` (archives oversized tool outputs in `ToolOutputArchive` and returns a compact preview + handle)
 - `POST /v1/recall/range` (fetches an exact byte/line range from an archived tool output handle)
 
 Pass `--api-key <secret>` to enforce Bearer token authentication on all non-health routes. Stop the server cleanly with `SIGINT` or `SIGTERM` (`RC=0`, interrupts blocked HTTP reads and slow SSE drains cleanly). See [Quick Start](QUICKSTART.md) for `curl` examples.
@@ -62,7 +62,7 @@ Pi and pi-swarm use `/v1/chat/completions` (`api: "openai-completions"`). `logpr
 - **Consistent stop-string matching:** Direct generation, single-stream scheduled requests, continuous-batch requests, and requests migrated mid-stream share one request-scoped matcher (`csrc/tripi_stop_match.c`). A request stops on the first complete occurrence of any configured stop string anywhere in decoded UTF-8 bytes, including mid-piece and across token boundaries, retaining at most `max_stop_len - 1` bytes between pieces (with zero allocation or scanning when no stop strings are active). The matching piece is withheld from streaming callbacks and SSE chunks; non-streaming JSON completions decode the recorded generated token IDs.
 - **Exclusive Mali-G720 vision barrier:** Multimodal requests wait for the scheduler to drain before running ViT projections on Mali-G720, preventing concurrent Vulkan contention with GPU LM heads.
 
-### Offline Pure-C repository indexer (`build/tripi-index`)
+### Offline repository indexer (`build/tripi-index`)
 
 Index an entire repository or document tree directly into a Cortex-A520 `MongrelDB v0.70.3` store (with optional HNSW embeddings and Repo-PLD tokenization) before starting `build/tripi-server`:
 
@@ -72,9 +72,9 @@ Index an entire repository or document tree directly into a Cortex-A520 `Mongrel
   /path/to/repo
 ```
 
-## Four-accelerator Pure-C vision pipeline
+## Four-accelerator vision pipeline
 
-With `--mmproj` and `--vpu` (supported in both `build/tripi-cli` and `build/tripi-server` via [`csrc/tripi_mm.c`](../csrc/tripi_mm.c), [`csrc/tripi_vision.c`](../csrc/tripi_vision.c), and [`csrc/tripi_vpu.c`](../csrc/tripi_vpu.c)), the Linlon VPU decodes H.264/HEVC/IVF/MP4 frames into zero-copy `RGBM` DMA-BUF buffers, while still images (PNG/JPEG/BMP/PPM) decode natively in Pure C via embedded `stb_image.h`. The Mali-G720 GPU and Cortex-A720 cores run the vision transformer (ViT) with GPU projections, ARMv9.2 `BFMMLA`, and two-query NEON attention, feeding vision embeddings directly into `tripi_engine_prefill_embeds_ex()` across Gemma 4, Qwen4, Qwen3.5, Qwen3.8-27B, and Ternary-Bonsai-2.5-27B.
+With `--mmproj` and `--vpu` (supported in both `build/tripi-cli` and `build/tripi-server` via [`csrc/tripi_mm.c`](../csrc/tripi_mm.c), [`csrc/tripi_vision.c`](../csrc/tripi_vision.c), and [`csrc/tripi_vpu.c`](../csrc/tripi_vpu.c)), the Linlon VPU decodes H.264/HEVC/IVF/MP4 frames into zero-copy `RGBM` DMA-BUF buffers, while still images (PNG/JPEG/BMP/PPM) decode natively via embedded `stb_image.h`. The Mali-G720 GPU and Cortex-A720 cores run the vision transformer (ViT) with GPU projections, ARMv9.2 `BFMMLA`, and two-query NEON attention, feeding vision embeddings directly into `tripi_engine_prefill_embeds_ex()` across Gemma 4 E2B, NVIDIA Nemotron-3.5-Bolt-E4B, Qwen4, Qwen3.5, SmolSwarm-9B, Qwen3.8-27B, and Ternary-Bonsai-2.5-27B.
 
 Full historical vision results live in [`bench/vision_vpu_results.json`](../bench/vision_vpu_results.json), [`bench/vqa_qwen4_server.json`](../bench/vqa_qwen4_server.json), and [`bench/vqa_gemma4_server.json`](../bench/vqa_gemma4_server.json).
 
@@ -87,7 +87,7 @@ Full historical vision results live in [`bench/vision_vpu_results.json`](../benc
   - Ternary-Bonsai-2.5-27B (`F16` mmproj, `49` vis toks): **`547.1 ms`** (`2.48x` faster than CPU)
 
 ```bash
-# Pure-C still-image or hardware Linlon VPU video VQA via tripi-cli:
+# Still-image or hardware Linlon VPU video VQA via tripi-cli:
 ./build/tripi-cli -m /path/to/gemma-4-E2B-it-Q8_0.gguf \
   --mmproj /path/to/mmproj-gemma-4-E2B-it-BF16.gguf \
   --image /path/to/frame.png --chat -p "Describe this image." -n 64
@@ -124,14 +124,14 @@ Runtime Vulkan 1.4 capability discovery (`Mali-G720 MC10`, `panvk`, `subgroup_si
 | :--- | :--- |
 | Arm China Zhouyi V3 | 30 TOPS, 3 cores x 4 TECs via Direct-C `/dev/aipu` (`libtripi_npu.so`, `tripi-build-tnpu`, `tripi-pack-npu`). |
 | Arm Mali-G720 Immortalis MC10 | Mainline Panthor and Mesa `panvk` Vulkan 1.4 (`libtripi_cix.so`, `libtripi_vision.so`) for LM heads and ViT vision. |
-| 7 to 8 Armv9.2 Cortex-A720 cores | Pure-C NEON kernels (`libtripi_v2.so`, `libtripi_v4.so`) using `SMMLA`, `USMMLA`, `BFMMLA`, `USDOT`, and `SDOT`. |
+| 7 to 8 Armv9.2 Cortex-A720 cores | C11 NEON kernels (`libtripi_v2.so`, `libtripi_v4.so`) using `SMMLA`, `USMMLA`, `BFMMLA`, `USDOT`, and `SDOT`. |
 | 4 Cortex-A520 cores | `cpu1` handles Vulkan submission and coherent flag polling; `cpu2` handles async NPU submission; `cpu2..4` handle `MongrelDB v0.70.3` recall (`libtripi_recall.so`) and `io_uring` NVMe streaming (`csrc/tripi_stream.c`). |
 | Linlon VPU | The `amvx` V4L2 M2M driver exposes `/dev/video0` (`libtripi_vpu.so`) for zero-copy `RGBM` DMA-BUF video decode. |
 
 ## Runtime and build components
 
-- [`csrc/`](../csrc/): Complete Pure-C11 stack: shared libraries (`libtripi_v2.so`, `libtripi_v4.so`, `libtripi_npu.so`, `libtripi_cix.so`, `libtripi_vision.so`, `libtripi_vpu.so`, `libtripi_recall.so`) and standalone binaries (`tripi-cli`, `tripi-server`, `tripi-index`, `tripi-pack-stream`, `tripi-pack-npu`, `tripi-build-tnpu`, `tripi-test`, `tripi-bench`).
+- [`csrc/`](../csrc/): C11 stack: shared libraries (`libtripi_v2.so`, `libtripi_v4.so`, `libtripi_npu.so`, `libtripi_cix.so`, `libtripi_vision.so`, `libtripi_vpu.so`, `libtripi_recall.so`) and standalone binaries (`tripi-cli`, `tripi-server`, `tripi-index`, `tripi-pack-stream`, `tripi-pack-npu`, `tripi-build-tnpu`, `tripi-test`, `tripi-bench`).
 - [`shaders/`](../shaders/): GLSL compute shaders compiled by `Makefile` (`glslc` -> Vulkan 1.3 SPIR-V) for Mali-G720 Valhall LM heads, Split-K FP16/Q8_0 attention, shared-expert SwiGLU FFN, cooperative GEMMs, and BF16/INT8 vision projections.
-- [`scripts/`](../scripts/): Pure-Bash installer ([`install.sh`](../scripts/install.sh)) and peak clock manager ([`perf_mode.sh`](../scripts/perf_mode.sh)).
+- [`scripts/`](../scripts/): Bash installer ([`install.sh`](../scripts/install.sh)), peak clock manager ([`perf_mode.sh`](../scripts/perf_mode.sh)), and remote sync helper ([`sync_build.sh`](../scripts/sync_build.sh)).
 - [`driver/`](../driver/): Mainline Linux 6.19 Zhouyi V3 DT patch ([`sky1-zhouyi-6.19-dt.patch`](../driver/sky1-zhouyi-6.19-dt.patch)) and reload helper ([`reload_npu_driver.sh`](../driver/reload_npu_driver.sh)).
 - [`bench/`](../bench/): Reproducible ARM64 JSON scoreboards and subsystem telemetry.

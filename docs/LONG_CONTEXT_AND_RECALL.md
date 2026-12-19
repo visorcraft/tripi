@@ -135,16 +135,16 @@ On live 32K Gemma 4 E2B Layer-34 (`--debias-pcs 4`) zero-keyword-overlap paraphr
 
 ## Fleet-wide repository indexing and HTTP recall (`tripi-server`)
 
-Pure-C Cortex-A520 recall (`csrc/tripi_recall_plan.c` + `libtripi_recall.so` + `libmongreldb.so`) is built directly into `./build/tripi-server`:
+Cortex-A520 recall (`csrc/tripi_recall_plan.c` + `libtripi_recall.so` + `libmongreldb.so`) is built directly into `./build/tripi-server`:
 
 ```bash
-# Start the Pure-C server with persistent MongrelDB v0.70.3 recall on Cortex-A520
+# Start the server with persistent MongrelDB v0.70.3 recall on Cortex-A520
 ./build/tripi-server -m /path/to/model.gguf --recall-dir ~/.cache/tripi/recall_db --host 127.0.0.1 --port 8000
 
 # Ingest documents and query via HTTP
 curl -s http://127.0.0.1:8000/v1/recall/ingest \
   -H "Content-Type: application/json" \
-  -d '{"doc_id":"architecture","text":"TriPi runs Pure C11 with Direct-C NPU replay."}'
+  -d '{"doc_id":"architecture","text":"TriPi runs C11 with Direct-C NPU replay."}'
 
 curl -s http://127.0.0.1:8000/v1/recall/query \
   -H "Content-Type: application/json" \

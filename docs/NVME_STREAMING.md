@@ -6,7 +6,7 @@ On a 32 GB CIX P1 system, TriPi ran models roughly 2x to 3x larger than memory b
 
 ## Pack and run
 
-The Pure-C [repacker](../csrc/tripi_pack_stream.c) (`build/tripi-pack-stream`) leaves the GGUF intact. Allow disk space for a separate `.tstream` file. Keep both files available at runtime.
+The [repacker](../csrc/tripi_pack_stream.c) (`build/tripi-pack-stream`) leaves the GGUF intact. Allow disk space for a separate `.tstream` file. Keep both files available at runtime.
 
 ```bash
 ./build/tripi-pack-stream /path/to/model.gguf -o /path/to/model_4k.tstream --align 4096

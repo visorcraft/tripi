@@ -34,7 +34,7 @@ For full OS setup (udev rules, `aipu.ko`, peak clocks, and troubleshooting), see
 
 ## Engineering Standards for Pull Requests
 
-- **Zero Python runtime or tooling dependencies:** All inference, serving, packing, testing, and benchmarking code lives in C11 (`csrc/` and `tests/`), GLSL compute shaders (`shaders/`), and POSIX shell utilities (`scripts/`).
+- **Native C11 / GLSL / POSIX shell codebase:** All inference, serving, packing, testing, and benchmarking code lives in C11 (`csrc/` and `tests/`), GLSL compute shaders (`shaders/`), and POSIX shell utilities (`scripts/`).
 - **Zero compiler warnings:** `make clean && make -j8` on CIX P1 (`aarch64` ARMv9.2) must compile with zero warnings under `-Wall -Wextra -Wno-unused-parameter`.
 - **Full test parity:** All unit, tokenizer, v4 runtime, CRC32C/streaming, MongrelDB recall, inference determinism, and HTTP/SSE server tests in `csrc/tripi_test.c` (runner/registry) and `tests/*.c` (modular test suites) must pass (`make test`, `make strict-test` on a provisioned board, and `make sanitize`).
 - **Honest hardware measurement:** Performance optimizations must be backed by real isolated hardware measurements on CIX P1 hardware (`./scripts/perf_mode.sh on`) with verified bit-exact greedy parity. Reject and keep disabled by default any kernel or offload path that regresses end-to-end throughput.

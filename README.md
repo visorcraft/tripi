@@ -132,12 +132,12 @@ For [out-of-core MoE models](docs/NVME_STREAMING.md) larger than RAM, pack exper
 
 ## Repository layout
 
-- [csrc/](csrc/) contains the C11 inference engine, GGUF reader, BPE/SentencePiece tokenizer, Direct-C `/dev/aipu` NPU runtime, Vulkan Mali-G720 GPU runtime, `io_uring` NVMe streamer, MongrelDB recall engine, HTTP/1.1 + SSE server, offline packers, and benchmark suite (`tripi-bench`).
-- [tests/](tests/) contains the modular verification suite linked into `tripi-test` (`61/61` strict-board cases, `40/40` ASan+UBSan filters).
+- [csrc/](csrc/) contains the C11 inference engine, GGUF and SafeTensors loaders (`pixelLM-10M`, `Anima-Gem-2.9B` text-to-image + Wan 2.1 VAE + PNG), BPE/SentencePiece tokenizer, Direct-C `/dev/aipu` NPU runtime, Vulkan Mali-G720 GPU runtime, `io_uring` NVMe streamer, MongrelDB recall engine, HTTP/1.1 + SSE server, offline packers, and benchmark suite (`tripi-bench`).
+- [tests/](tests/) contains the modular verification suite linked into `tripi-test` (`69/69` strict-board cases, `45/45` ASan+UBSan filters).
 - [shaders/](shaders/) contains Valhall Mali-G720 GLSL compute shaders compiled to SPIR-V (`glslc`).
 - [scripts/](scripts/) and [driver/](driver/) contain bash setup utilities, clock/governor scripts (`perf_mode.sh`), and `aipu.ko` driver patches.
 - [bench/](bench/) stores verified ARM64 JSON benchmark scoreboards and telemetry.
-- [docs/](docs/) contains architecture, setup, benchmark, long-context recall, speculative decoding, and NVMe streaming documentation.
+- [docs/](docs/) contains architecture, setup, benchmark, per-model guides ([docs/models/](docs/models/)), long-context recall, speculative decoding, and NVMe streaming documentation.
 - [recipes/](recipes/) holds Gemma-4 mixed-precision JSON quantization recipes (`recipes/rco_v*.json`) for `tripi-pack-npu --mode gemma4-rco --recipe <file>`.
 
 ## Key environment variables
@@ -146,7 +146,7 @@ For [out-of-core MoE models](docs/NVME_STREAMING.md) larger than RAM, pack exper
 | :--- | :--- | :--- |
 | `TRIPI_SPV_DIR` / `TRIPI_LIB_DIR` | auto (`$ORIGIN`) | Override SPIR-V shader or shared-library lookup directory |
 | `TRIPI_MODELS_DIR` | `~/ai_models` | Root directory for GGUF checkpoints and optional NPU `.tnpu` packs |
-| `TRIPI_MONGRELDB_LIB` | `vendor/mongreldb/...` | Path to optional `libmongreldb.so` (`MongrelDB v0.70.3`) for Cortex-A520 recall |
+| `TRIPI_MONGRELDB_LIB` | `vendor/mongreldb/libmongreldb.so` | Path to optional `libmongreldb.so` (`MongrelDB v0.70.3`) for Cortex-A520 recall |
 | `TRIPI_GLOBAL_KV_WINDOW` / `TRIPI_GLOBAL_KV_SINKS` | `2048` / `64` | Bounded-KV window and sink count (`19.12 MiB` @ 1M+ on Gemma 4 E2B) |
 | `TRIPI_NPU_WAIT_STATUS` / `TRIPI_NPU_BUSY_POLL` | `1` / `1` | Enables single-ioctl completion wait on custom `aipu.ko` |
 
