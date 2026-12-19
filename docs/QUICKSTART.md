@@ -238,7 +238,7 @@ Pack GGUF weights for MoE, Dense-27B, or Gemma 4 in Pure C (`build/tripi-pack-np
 - MoE and Dense-27B fall back to CPU with a clear `stderr` warning and hint if `--npu-cache` is missing its `.tnpu` bundle or fails validation. Gemma 4 E2B requires a compatible `TNPU0003` bundle and fails to load without one.
 
 #### Supported NPU Models, Recommended Pack Flags & Prebuilt Weight-Free `.tnpu` Assets
-Prebuilt, weight-free `TNPU0001` (MoE) and `TNPU0002` (Dense-27B / SmolSwarm-9B / Quokka / Nanbeige / FLUNG) bundles are attached to the [`v1.5.0` GitHub release](https://github.com/visorcraft/tripi/releases/tag/v1.5.0) (verified against `SHA256SUMS_tnpu.txt`). Match the exact `--split-e` (for MoE) or `--ff-npu / --attn-npu / --wo-npu` (for Dense/FLUNG) you passed to `tripi-pack-npu`, decompress into your NPU cache directory, and run:
+Prebuilt, weight-free `TNPU0001` (MoE) and `TNPU0002` (Dense-27B / Muse Glimmer 1.5 / SmolSwarm-9B / Quokka / Nanbeige / FLUNG) bundles are attached to the [`v1.6.0` GitHub release](https://github.com/visorcraft/tripi/releases/tag/v1.6.0) (verified against `SHA256SUMS_tnpu.txt`). Match the exact `--split-e` (for MoE) or `--ff-npu / --attn-npu / --wo-npu` (for Dense/FLUNG) you passed to `tripi-pack-npu`, decompress into your NPU cache directory, and run:
 
 ```bash
 # Example (MoE):
@@ -271,6 +271,7 @@ gunzip -c tripi_dense27b_q4t_ff9984_attn6144_wo0_hdmd0.tnpu.gz \
 | **FLUNG-8B** (`34L` TextDiT, `Q5_K_M` / `IQ4_XS`) | `flung-q4t --ff-npu 1536 --attn-npu 1536 --wo-npu 0` | `34 / 3584 / 9600` (`geoms=12,24,48,144`) | `tripi_dense27b_flung-8b_q4t_ff1536_attn1536_wo0_hdmd0.tnpu.gz` |
 | **ZAYA1.5-8B-Diffusion** (`40L` MoE, `Q4_K_M`) | `moe-q4m --split-e 8` | `40 / 2048 / 2048 / 16 / 1` (`2.64 GiB` WBUF) | `tripi_moe_zaya15-8b_nl40_H2048_FF2048_NE16_K1_split8.tnpu.gz` |
 | **SmolSwarm-9B** (`32L` GDN 3:1, `Q4_K_M`) | `dense-q4t --ff-npu 5632 --attn-npu 4096 --wo-npu 1536` | `32 / 4096 / 12288` (`1.60 GiB` WBUF) | `tripi_dense27b_smolswarm-9b_q4t_ff5632_attn4096_wo1536_hdmd0.tnpu.gz` |
+| **Muse Glimmer 1.5 30B** (`52L` hybrid 3:1 SWA/NoPE, `INT4-Q4_K`) | `dense-q4t --ff-npu 11264 --attn-npu 4096 --wo-npu 3328` | `52 / 6656 / 19968` (`6.80 GiB` WBUF) | `tripi_dense27b_muse-glimmer-1.5_q4t_ff11264_attn4096_wo3328_hdmd0.tnpu.gz` |
 
 ### Offline Cortex-A520 Repository Indexing (`build/tripi-index`)
 Pre-index a code repository or document tree into a `MongrelDB v0.70.1` store (with optional HNSW embeddings and Repo-PLD tokenization):

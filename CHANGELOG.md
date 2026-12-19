@@ -2,7 +2,7 @@
 
 All notable changes to TriPi are documented in this file.
 
-## [Unreleased]
+## v1.6.0
 
 ### Added
 - **Muse Glimmer 1.5 30B (`muse-glimmer`) Engine, 3-Way Zhouyi V3 NPU, Mali-G720 GPU Head & DFlash-2 (`csrc/tripi_v2.{h,c}`, `csrc/tripi_dense27b.c`, `csrc/tripi_pack_npu.c`, `csrc/tripi_dflash2.inc`, `csrc/tripi_bench.c`, `tests/test_glimmer.c`):**

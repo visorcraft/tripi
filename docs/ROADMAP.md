@@ -1,6 +1,6 @@
-# TriPi Release History & Engineering Record (`v1.0.0` - `v1.5.0`)
+# TriPi Release History & Engineering Record (`v1.0.0` - `v1.6.0`)
 
-TriPi `v1.5.0` is the current minor release of the C11 and Vulkan SPIR-V 5-complex LLM inference engine for CIX P1 (CD8180 Sky1) systems, covering 24 models / 71 verified benchmark targets (`bench/scoreboard.json`) with the tokenizer-free `summerAIO/pixelLM-10M` byte-level backend (`7.4 KB/s` single-stream `Q8_0` SDOT / `18.1 KB/s` `B=8` `I8MM` in `38 MiB` RSS) and full Qwen JSON tool calls + OpenAI chat-completions compatibility (`Qwen4` / `ChatML` renderers, `tool_choice`, `reasoning_effort`, `response_format` / `function.strict`, `cached_tokens`, and OpenAI error codes). All core subsystems, hardware packers, upstream ecosystem integrations (`MongrelDB v0.70.1`, `sky1-zhouyi-v3-driver`), multimodal vision/video pipelines, and out-of-core NVMe MoE streaming are unit-tested and hardware-verified on the board.
+TriPi `v1.6.0` is the current minor release of the C11 and Vulkan SPIR-V 5-complex LLM inference engine for CIX P1 (CD8180 Sky1) systems, covering 25 models / 75 verified benchmark targets (`bench/scoreboard.json`) with full `meta-models/Muse-Glimmer-1.5-30B` acceleration (3-Way Zhouyi V3 NPU + Mali-G720 GPU Head + official DFlash-2 lossless speculation + `inkling2` tokenizer + ATEM XML tool calling) and a uniform 25-model `docs/models/` catalog. All core subsystems, hardware packers, upstream ecosystem integrations (`MongrelDB v0.70.1`, `sky1-zhouyi-v3-driver`), multimodal vision/video pipelines, and out-of-core NVMe MoE streaming are unit-tested and hardware-verified.
 
 ---
 
@@ -81,6 +81,13 @@ TriPi `v1.5.0` is the current minor release of the C11 and Vulkan SPIR-V 5-compl
 
 ---
 
-## Future Hardware-Dependent Opportunities (`v1.6+`)
+## Shipped in `v1.6.0` (`BOARD-VERIFIED`)
+
+- **Muse Glimmer 1.5 30B Full 3-Way Acceleration & Serving (`25` Models / `75` Targets):** Added 52-layer `muse-glimmer` hybrid 3:1 SWA/NoPE gated-attention text engine with unit-weight embedding RMSNorm, sandwich post-norms (`1e-8`), `logit_scale=1/sqrt(26)`, `final_logit_softcapping=20.0`, 3-Way Zhouyi V3 NPU (`TNPU0002` `dense-q4t`, `0` fallbacks), Mali-G720 GPU LM Head, official DFlash-2 lossless speculation (`13.27 pp512`, `5.61* tok/s` GeoMean, `6.57*` math, `tau_gm=2.95`), `inkling2`/`llama4` BPE pre-tokenizer, byte-exact `chat_template.jinja` rendering (`reasoning_effort`, `esc()` neutralization), and non-streaming + SSE streaming ATEM XML tool calling (`65/65` `make strict-test`, `make sanitize` 100% PASS, `0` ABI/perf regressions).
+- **25-Model Documentation Catalog (`docs/models/`) & CIX P1 Board-Agnostic Framing:** Shipped `docs/models/README.md` + 25 uniform 4-section per-model guides linked from `README.md`, `docs/QUICKSTART.md`, and enforced in `CONTRIBUTING.md`, with CIX P1 (Sky1) board-agnostic framing across user-facing docs.
+
+---
+
+## Future Hardware-Dependent Opportunities (`v1.7+`)
 1. **Full Multi-GB DeepSeek/Kimi MLA Checkpoints & Trained EAGLE-3 Drafters:** Kernel and manifest infrastructure is shipped and verified; end-to-end throughput tuning activates as compatible checkpoints are staged on CIX P1 hardware.
 2. **PanVK Driver Evolution:** Re-evaluate Mali-G720 Split-K GPU attention crossover on future Mesa `panvk` releases and larger `M >= 4` batched decode regimes.
