@@ -83,7 +83,7 @@ TEST_SRCS     := tests/test_json.c tests/test_pld_tok.c tests/test_quant.c \
                  tests/test_stream_io.c tests/test_engine_spec.c tests/test_npu.c \
                  tests/test_mm_recall.c tests/test_serving.c tests/test_smol_engine.c tests/test_smol_serve.c \
                  tests/test_pixel.c tests/test_pixel_wire.c tests/test_glimmer_tools.c tests/test_glimmer.c \
-                 tests/test_anima_pipe.c tests/test_anima_dit.c
+                 tests/test_anima_pipe.c tests/test_anima_dit.c tests/test_anima_serve.c
 TEST_OBJS     := $(patsubst tests/%.c,$(TEST_OBJ)/%.o,$(TEST_SRCS))
 TEST_SAN_OBJS := $(patsubst tests/%.c,$(SAN_TEST_OBJ)/%.o,$(TEST_SRCS))
 
@@ -237,7 +237,7 @@ $(BUILD)/dmabuf_ct_probe: $(OBJ)/dmabuf_ct_probe.o $(SPVS) | $(BUILD)
 
 # ---- Test & Benchmark Targets ----
 TEST_ARGS := $(if $(FILTER),--filter $(FILTER),)
-TEST_DEPS := $(BUILD)/tripi-test $(BUILD)/tripi-server $(BUILD)/tripi-index \
+TEST_DEPS := $(BUILD)/tripi-test $(BUILD)/tripi-cli $(BUILD)/tripi-server $(BUILD)/tripi-index \
              $(BUILD)/tripi-pack-stream $(BUILD)/tripi-pack-npu $(BUILD)/tripi-build-tnpu $(LIBS) $(SPVS)
 
 test: check-version $(TEST_DEPS)

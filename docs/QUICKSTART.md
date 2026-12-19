@@ -10,7 +10,7 @@ Step-by-step guide to build, verify, and run **TriPi** (C11 + Vulkan SPIR-V) on 
 
 ## 1. Prerequisites
 
-TriPi has **zero Python runtime or build dependencies**. Plain CPU execution on the 8x Armv9.2 Cortex-A720 cores runs any supported GGUF model out of the box with only `gcc` and `make`. Adding the optional Zhouyi V3 NPU driver, Mali-G720 PanVK Vulkan stack, Linlon VPU, `liburing`, and MongrelDB `v0.70.1` unlocks full 5-complex heterogeneous acceleration.
+TriPi has **zero Python runtime or build dependencies**. Plain CPU execution on the 8x Armv9.2 Cortex-A720 cores runs any supported GGUF model out of the box with only `gcc` and `make`. Adding the optional Zhouyi V3 NPU driver, Mali-G720 PanVK Vulkan stack, Linlon VPU, `liburing`, and MongrelDB `v0.70.2` unlocks full 5-complex heterogeneous acceleration.
 
 | Component | Required? | Reference Configuration |
 | :--- | :--- | :--- |
@@ -21,7 +21,7 @@ TriPi has **zero Python runtime or build dependencies**. Plain CPU execution on 
 | **Zhouyi V3 NPU Driver** | Optional (NPU offload) | [`visorcraft/sky1-zhouyi-v3-driver`](https://github.com/visorcraft/sky1-zhouyi-v3-driver) zero-copy `aipu.ko` (`/dev/aipu`) on Linux `6.19+` DT (`acpi=off`). Runtime inference only needs `aipu.ko` + a `.tnpu` bundle. |
 | **Zhouyi V3 Toolchain (`libaiputoolchain.so`)** | Optional (building `.tnpu` bundles only) | Shipped at `/usr/share/cix/lib/onnxruntime/` by the aarch64 CIX vendor package `cix-npu-onnxruntime` (preinstalled in the official CIX Debian/Ubuntu image; requires sibling `libaipu_buildingtool.so` and `libaiputoolchain_core.so`, and does **not** link or require `libAIPUOGB.so.1`). Override with `ZHOUYI_TOOLCHAIN_DIR`. **Not required** for `tripi-cli`, `tripi-server`, `tripi-pack-npu`, or when using prebuilt weight-free MoE/Dense-27B `.tnpu` release assets. Building Gemma 4 E2B `TNPU0003` bundles locally does require `libaiputoolchain.so`. |
 | **Linlon VPU** | Optional (hardware video) | `/dev/video0` (`amvx` V4L2 M2M) for zero-copy H.264/HEVC to `RGBM` DMA-BUF decode |
-| **MongrelDB `v0.70.1`** | Optional (1M+ recall) | `libmongreldb.so` placed under `vendor/mongreldb/` or set via `TRIPI_MONGRELDB_LIB` |
+| **MongrelDB `v0.70.2`** | Optional (1M+ recall) | `libmongreldb.so` placed under `vendor/mongreldb/` or set via `TRIPI_MONGRELDB_LIB` |
 
 Install OS build dependencies on CIX P1 Linux:
 
@@ -164,6 +164,14 @@ All GGUF metadata loading, single/multi-shard mmap, BPE/SPM tokenization, chat t
   -m /path/to/smolswarm-9b/SmolSwarm-9B-Q4_K_M.gguf \
   --mmproj /path/to/smolswarm-9b/mmproj-BF16.gguf \
   --image /path/to/image.png --chat -p "What text is shown in this image?" -n 64
+
+# 12. Generate a 512x512 PNG with Anima-Gem-2.9B (40L Cosmos DiT + Wan 2.1 BFMMLA VAE)
+./build/tripi-cli \
+  -m /path/to/anima-gem-2.9b \
+  --npu-cache /path/to/anima-gem-2.9b/npu_q4t --anima-quant q4 \
+  --sampler dpmpp2m --steps 16 --cfg 4.5 --width 512 --height 512 --seed 42 \
+  -p "masterpiece, best quality, a serene mountain lake at sunset" \
+  --image-out output.png
 ```
 
 ---
@@ -274,7 +282,7 @@ gunzip -c tripi_dense27b_q4t_ff9984_attn6144_wo0_hdmd0.tnpu.gz \
 | **Muse Glimmer 1.5 30B** (`52L` hybrid 3:1 SWA/NoPE, `INT4-Q4_K`) | `dense-q4t --ff-npu 11264 --attn-npu 4096 --wo-npu 3328` | `52 / 6656 / 19968` (`6.80 GiB` WBUF) | `tripi_dense27b_muse-glimmer-1.5_q4t_ff11264_attn4096_wo3328_hdmd0.tnpu.gz` |
 
 ### Offline Cortex-A520 Repository Indexing (`build/tripi-index`)
-Pre-index a code repository or document tree into a `MongrelDB v0.70.1` store (with optional HNSW embeddings and Repo-PLD tokenization):
+Pre-index a code repository or document tree into a `MongrelDB v0.70.2` store (with optional HNSW embeddings and Repo-PLD tokenization):
 
 ```bash
 ./build/tripi-index --out ~/.cache/tripi/recall_db --overwrite --embed-dim 128 \
@@ -285,7 +293,7 @@ Pre-index a code repository or document tree into a `MongrelDB v0.70.1` store (w
 
 ## 5. Serving Over HTTP/1.1 + SSE with `build/tripi-server`
 
-Start the standalone OpenAI-compatible HTTP/1.1 + SSE server with optional Bearer auth, Direct-C NPU offload, Hybrid PLD+MTP speculation, and Cortex-A520 `MongrelDB v0.70.1` recall:
+Start the standalone OpenAI-compatible HTTP/1.1 + SSE server with optional Bearer auth, Direct-C NPU offload, Hybrid PLD+MTP speculation, and Cortex-A520 `MongrelDB v0.70.2` recall:
 
 ```bash
 ./build/tripi-server \
@@ -393,5 +401,5 @@ Measured on 32 GB CIX P1 (`SmolSwarm-9B-Q4_K_M`, Zhouyi V3 NPU + Mali-G720 GPU h
 | Environment Variable | Default | Description |
 | :--- | :--- | :--- |
 | `TRIPI_MODELS_DIR` | `~/ai_models` | Root directory for GGUFs and NPU caches (used by `tripi-test` and `tripi-bench`) |
-| `TRIPI_MONGRELDB_LIB` | `vendor/mongreldb/libmongreldb.so` | Path to `libmongreldb.so` (`MongrelDB v0.70.1`) for Cortex-A520 recall |
+| `TRIPI_MONGRELDB_LIB` | `vendor/mongreldb/libmongreldb.so` | Path to `libmongreldb.so` (`MongrelDB v0.70.2`) for Cortex-A520 recall |
 | `ZHOUYI_TOOLCHAIN_DIR` | `/usr/share/cix/lib/onnxruntime` | Directory containing `libaiputoolchain.so` (and sibling `libaipu_buildingtool.so`, `libaiputoolchain_core.so`) for offline `tripi-build-tnpu` synthesis only |

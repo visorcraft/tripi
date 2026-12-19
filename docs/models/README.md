@@ -2,9 +2,9 @@
 
 [TriPi Documentation](../../README.md) | [Quick Start](../QUICKSTART.md) | [Benchmarks](../BENCHMARKS.md)
 
-Per-model setup, NPU/NVMe preparation, verified 32 GB CIX P1 (`Sky1 / CD8180`, LPDDR5, `./scripts/perf_mode.sh on`) speed trade-offs from [`bench/scoreboard.json`](../../bench/scoreboard.json), and model-specific gotchas for all 25 supported models.
+Per-model setup, NPU/NVMe preparation, verified 32 GB CIX P1 (`Sky1 / CD8180`, LPDDR5, `./scripts/perf_mode.sh on`) speed trade-offs from [`bench/scoreboard.json`](../../bench/scoreboard.json), and model-specific gotchas for all 26 supported models.
 
-Rates are in tokens per second (`*` = lossless speculative verification, `GeoMean` = 3-prompt chat `tg128` across prose, code, and math; `pixelLM-10M` reports generated UTF-8 bytes per second).
+Rates are in tokens per second (`*` = lossless speculative verification, `GeoMean` = 3-prompt chat `tg128` across prose, code, and math; `pixelLM-10M` reports generated UTF-8 bytes per second; `Anima-Gem-2.9B` reports diffusion step and 28-step image latency).
 
 | Model | Quant / Format | Best `pp512` | Warm TTFT | Best `tg` | RAM (`RSS` + `WBUF`) | Recommended Mode |
 | :--- | :--- | ---: | ---: | ---: | :--- | :--- |
@@ -33,3 +33,4 @@ Rates are in tokens per second (`*` = lossless speculative verification, `GeoMea
 | [Matilda Quokka 1](matilda-quokka-1.md) | GGUF `40B Q4_K_M` (`96L` + Relay) | **`6.79`** | `75.44 s` | **`1.82`** GeoMean | `19.41 + 3.94 GiB` | 3-Way `TNPU0002` FFN + GPU Head (`0.35`) + `Q8_0` KV |
 | [Qwen3.8-Flash-Next](qwen3.8-flash-next.md) | 2-shard GGUF `GSQ-RCO-Q2_0` + `.tstream` | **`15.02`** (`16.65` best) | `34.51 s` | **`7.33`** (`tg64`) | `5.53 GiB` (`14 GiB` cache) | A520 NVMe `io_uring` (`--prefetch-mode 4`) + `Q8_0` KV |
 | [gpt-oss-120b](gpt-oss-120b.md) | GGUF `MXFP4` + `.tstream` | **`12.58`** (`13.01` best) | `40.73 s` | **`4.67`** (`tg64`) | `15.19 GiB` (`14 GiB` cache) | A520 NVMe `io_uring` (`--prefetch-mode 2`) plain |
+| [Anima-Gem-2.9B](anima-gem-2.9b.md) | SafeTensors `Q4_t` / `Q8_0` -> `TNPU0005` | `1.39 s` text | `19.96 s/step` (`512x512`) | **`580.5 s`** 28-step (`7.51 s` VAE) | `1.13 + 0.16 GiB` (`3.46 GiB` HWM) | `TNPU0005` + `8x A720` `Q4_t` (`--sampler dpmpp2m`) |

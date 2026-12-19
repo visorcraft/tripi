@@ -106,5 +106,6 @@ int test_anima_png_and_base64(void);
 int test_anima_text_and_vae_board(void);
 /* Anima-Gem-2.9B DiT core */
 int test_anima_dit_unit(void);
+int test_anima_cli_and_server_board(void);
 
 #endif /* TRIPI_TEST_HARNESS_H */

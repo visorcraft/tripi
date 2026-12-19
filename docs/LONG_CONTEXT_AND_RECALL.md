@@ -2,7 +2,7 @@
 
 [TriPi documentation](../README.md)
 
-TriPi keeps attention memory fixed as the session grows. The default `W_global=2048, S=64` reserves 64 positions for the start of the prompt and keeps recent tokens in the remaining slots. Cortex-A520 cores retrieve older passages with MongrelDB v0.70.1 using native C corpus-IDF weighting, canonical coordinate span stitching, salient sentence distillation, and budgeted multi-hop planning. For global word-frequency and occurrence-count questions that sparse top-k retrieval alone cannot solve, TriPi also provides an explicit opt-in single-pass A520 lexical statistics engine (`enable_corpus_stats=True`, off by default).
+TriPi keeps attention memory fixed as the session grows. The default `W_global=2048, S=64` reserves 64 positions for the start of the prompt and keeps recent tokens in the remaining slots. Cortex-A520 cores retrieve older passages with MongrelDB v0.70.2 using native C corpus-IDF weighting, canonical coordinate span stitching, salient sentence distillation, and budgeted multi-hop planning. For global word-frequency and occurrence-count questions that sparse top-k retrieval alone cannot solve, TriPi also provides an explicit opt-in single-pass A520 lexical statistics engine (`enable_corpus_stats=True`, off by default).
 
 ## Where the 19.12 MiB goes
 
@@ -66,7 +66,7 @@ Keep the default for general sessions. Set `TRIPI_GLOBAL_KV_WINDOW=8192` for the
 The [3-track evaluation](../bench/ruler_128k_results_v2.json) (and [historical v1 baseline](../bench/ruler_128k_results.json)) covers ten tasks across four NVIDIA RULER categories. Each test prefills 131,072 tokens once on `Gemma 4 E2B (fast)` with `thinking=False` and automatic RoPE rebasing (`3` rebases in `0.38-0.58 s`, ~`0.16%` overhead), then snapshots the exact `19.12 MiB` FP16 KV state (~12 ms) so all three tracks run from bit-identical 128K KV state:
 
 1. **Track A (Bounded-KV Only, `19.12 MiB`):** No recall. Tests what survives inside the 2,048-token global window plus 64 sinks.
-2. **Track B (Retrieval-Only A520):** `MongrelDB v0.70.1` with native C BM25 corpus-IDF weighting, domain-separated hyphenated compound/UUID hashing, canonical `uint32` coordinate stitching (`neighbor_tokens=48`), corpus-IDF salient sentence distillation, and budgeted multi-hop bridge planning (`enable_corpus_stats=False`).
+2. **Track B (Retrieval-Only A520):** `MongrelDB v0.70.2` with native C BM25 corpus-IDF weighting, domain-separated hyphenated compound/UUID hashing, canonical `uint32` coordinate stitching (`neighbor_tokens=48`), corpus-IDF salient sentence distillation, and budgeted multi-hop bridge planning (`enable_corpus_stats=False`).
 3. **Track C (Retrieval + Opt-In A520 Corpus Stats):** Track B plus the explicit single-pass A520 lexical counter (`enable_corpus_stats=True`), which activates only on explicit global frequency or count queries (`stats=False` on the other 9 tasks).
 
 **Sustained 128K Systems Performance:** **`453.8-456.8 tok/s`** prefill (`455.6 tok/s` mean, `286.9-288.8 s`), constant **`19.12 MiB`** resident FP16 KV (`+0.50 MiB` canonical `uint32` token store and ~2-3 MiB A520 DF/frequency tables at 128K), **`4.49 GiB`** peak RSS/HWM (unchanged from v1), **`158-267 ms`** exposed A520 flush after async overlap during prefill, **`8.2-29.6 ms`** A520 query latency, and **`39-59 tok/s`** DSpark decode on multi-token answers. Both substring and strict whole-token scoring agree identically across every task.
@@ -121,7 +121,7 @@ After auditing the initial blind baseline ([`bench/ruler_13task_128k_v440_blind.
 
 ## Persistent recall on three Cortex-A520 cores
 
-The [lexical benchmark](../bench/mongrel_v069_a520_results.json), [semantic benchmark](../bench/semantic_hnsw_gemma4_results.json), [SQuAD Hybrid HNSW A/B](../bench/squad_hybrid_hnsw_ab_results.json), and [fleet recall benchmark](../bench/phase2_3_fleet_recall_results.json) use MongrelDB v0.70.1 without SQLite.
+The [lexical benchmark](../bench/mongrel_v069_a520_results.json), [semantic benchmark](../bench/semantic_hnsw_gemma4_results.json), [SQuAD Hybrid HNSW A/B](../bench/squad_hybrid_hnsw_ab_results.json), and [fleet recall benchmark](../bench/phase2_3_fleet_recall_results.json) use MongrelDB v0.70.2 without SQLite.
 
 ### Lexical Sparse/FM-Index
 
@@ -138,7 +138,7 @@ On live 32K Gemma 4 E2B Layer-34 (`--debias-pcs 4`) zero-keyword-overlap paraphr
 Pure-C Cortex-A520 recall (`csrc/tripi_recall_plan.c` + `libtripi_recall.so` + `libmongreldb.so`) is built directly into `./build/tripi-server`:
 
 ```bash
-# Start the Pure-C server with persistent MongrelDB v0.70.1 recall on Cortex-A520
+# Start the Pure-C server with persistent MongrelDB v0.70.2 recall on Cortex-A520
 ./build/tripi-server -m /path/to/model.gguf --recall-dir ~/.cache/tripi/recall_db --host 127.0.0.1 --port 8000
 
 # Ingest documents and query via HTTP
@@ -153,7 +153,7 @@ curl -s http://127.0.0.1:8000/v1/recall/query \
 
 Measured on 32 GB CIX P1 ([`bench/scoreboard.json`](../bench/scoreboard.json), [`bench/phase2_3_fleet_recall_results.json`](../bench/phase2_3_fleet_recall_results.json), [`bench/semantic_recall_results.json`](../bench/semantic_recall_results.json)):
 - **Pure-C `v1.0.0` A520 recall microbench (`tripi-bench`):** `80` chunks (`79.8 KB`) ingested in **`20.44 ms`**, FM-Index query **`0.068 ms`** (`20/20`), Sparse BM25 query **`0.111 ms`** (`20/20`).
-- **Codebase indexing (`MongrelDB v0.70.1`):** `123` files (`2,242` chunks, `4.3 MB`) indexed in **`1.679 s`** (`4.4x` faster than pre-compaction baseline), **`4.703 MB`** on disk (`-59.7%`), cold reopen + first query **`227.25 ms`** (`9.0x` faster), read-only close **`3.03 ms`**, and **`8/8`** exact symbol accuracy.
+- **Codebase indexing (`MongrelDB v0.70.2`):** `123` files (`2,242` chunks, `4.3 MB`) indexed in **`1.679 s`** (`4.4x` faster than pre-compaction baseline), **`4.703 MB`** on disk (`-59.7%`), cold reopen + first query **`227.25 ms`** (`9.0x` faster), read-only close **`3.03 ms`**, and **`8/8`** exact symbol accuracy.
 - **Local GGUF semantic hybrid recall:** Embedding chunks and queries locally with `ERNIE-4.5-0.3B-PT-Q8_0.gguf` (`0.328 s` load, `256`-dim) lifted paraphrase + exact-symbol recall from `3/4` sparse-only to **`4/4` hybrid** while keeping exact symbol queries protected (`2/2` top-1).
 - **A520 tool-output compression:** **`94.63%`** character reduction (`49,810 -> 2,675 chars`) in **`14.16 ms`** average archive + ingest, keeping `3/3` failure/traceback lines and `3/3` exact line-range recoveries.
-- **Recall-aware split prefix caching:** On live `ERNIE-4.5-0.3B-PT-Q8_0` (`--kv-type q8_0` + `MongrelDB v0.70.1`), attaching recalled passages to the latest user turn and checkpointing pre-recall boundaries under `recall_digest=""` preserved **`80` cached system-prefix tokens** across completely different recall contexts, cutting Turn-2 TTFT by **`39.84%`** (`1,432.8 -> 862.0 ms`).
+- **Recall-aware split prefix caching:** On live `ERNIE-4.5-0.3B-PT-Q8_0` (`--kv-type q8_0` + `MongrelDB v0.70.2`), attaching recalled passages to the latest user turn and checkpointing pre-recall boundaries under `recall_digest=""` preserved **`80` cached system-prefix tokens** across completely different recall contexts, cutting Turn-2 TTFT by **`39.84%`** (`1,432.8 -> 862.0 ms`).

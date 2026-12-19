@@ -6,6 +6,16 @@ Compare the [Six-Model Expansion Scoreboard](#six-model-expansion-scoreboard-quo
 
 All measurements below were collected on a 32 GB CIX P1 (Sky1 / CD8180) system (Orange Pi 6 Plus reference board) with `./scripts/perf_mode.sh on`. For models larger than RAM, see [NVMe streaming](NVME_STREAMING.md). For long prompts, see [RULER 128K](LONG_CONTEXT_AND_RECALL.md).
 
+## Anima-Gem-2.9B (40L Cosmos DiT Text-to-Image + Zhouyi V3 `TNPU0005` + Wan 2.1 `BFMMLA` VAE)
+
+Measured on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `2600 MHz` big cores, isolated subprocess per target, `runs=3`, `3/3` PASS, `0` skipped, `0` failed, `0` NPU fallbacks) via `./build/tripi-bench --runs 3 --filter anima-gem-2.9b` in [`bench/scoreboard.json`](../bench/scoreboard.json) (`26` models / `78` targets total; `TNPU0005` `geoms=48,144,288` + `8x Cortex-A720` + A520 async NPU submitter; untiled `512x512` `BFMMLA` VAE runs in `7.51 s`):
+
+| Target | Mode | Load (ms) | Text (ms) | `512x512` Step | `512x512` 28-Step | `512x512` VAE (tiled) | `896x1152` Step | `896x1152` 28-Step | NPU Jobs / Fallbacks | Weights + WBUF (MiB) | Peak HWM (MiB) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `anima-gem-2.9b-cpu-q8` | `8x A720` CPU `Q8_0` | `1,978.2` | `1,963.9` | `26.05 s` | `752.7 s` | `21.40 s` | `152.85 s` | `4,365.9 s` | `0 / 0` | `2,550.0 + 0` | `9,370.4` |
+| `anima-gem-2.9b-accel-q8` | NPU+CPU `Q8_0` | `917.3` | `1,422.5` | `22.41 s` | `648.6 s` | `19.86 s` | `152.35 s` | `4,345.6 s` | `53,760 / 0` | `2,207.3 + 342.8` | `4,565.1` |
+| `anima-gem-2.9b-accel-q4` | NPU+CPU `Q4_t` | **`468.9`** | **`1,386.7`** | **`19.96 s`** | **`580.5 s`** | **`20.13 s`** | **`144.11 s`** | **`4,115.8 s`** | **`53,760 / 0`** | **`1,158.7 + 166.9`** | **`3,543.9`** |
+
 ## Muse Glimmer 1.5 30B (52L 3:1 SWA+RoPE / Full+NoPE + 3-Way NPU + DFlash-2)
 
 Measured on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `2600 MHz` big cores, `1000 MHz` Mali-G720 GPU, isolated subprocess per target, `runs=3`, `4/4` PASS, `0` skipped, `0` failed, `0` NPU fallbacks) via `./build/tripi-bench --runs 3 --geomean --filter muse-glimmer-1.5` in [`bench/scoreboard.json`](../bench/scoreboard.json) (`25` models / `75` targets total; `Q8_0` KV `55.25 MiB` @ `tmax=2048`, `dense-q4t` `TNPU0002` with `ff_npu=11264, attn_npu=4096, wo_npu=3328`, Mali-G720 `gpu_head_frac=0.12`, official `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` with 100% lossless greedy parity):

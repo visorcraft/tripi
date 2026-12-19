@@ -21,11 +21,13 @@
 #include <string.h>
 #include <time.h>
 
+#include "tripi_anima.h"
 #include "tripi_engine_c.h"
 #include "tripi_v2.h"
 #include "tripi_gguf.h"
 #include "tripi_json.h"
 #include "tripi_mm.h"
+#include "tripi_png.h"
 #include "tripi_tokenizer.h"
 #include "tripi_version.h"
 
@@ -150,11 +152,35 @@ static void print_usage(const char *prog) {
         "  --tokenize-file <path>     Encode file contents, print JSON ids/timing, and exit\n"
         "  --bench                    Emit JSON benchmark telemetry to stdout\n"
         "  --ids-json                 Include prompt_ids and token_ids in --bench JSON\n"
-        "  --quiet                    Suppress streaming token output\n",
+        "  --quiet                    Suppress streaming token output\n"
+        "\n"
+        "Text-to-Image Options (Anima-Gem-2.9B, auto-detected via -m <dir|.safetensors>):\n"
+        "  --image-out <path>         Output PNG path (default: anima_out.png)\n"
+        "  --negative <text>          Negative prompt for classifier-free guidance\n"
+        "  --width <n>                Output image width, divisible by 16 (default: 512)\n"
+        "  --height <n>               Output image height, divisible by 16 (default: 512)\n"
+        "  --steps <n>                Denoising steps (default: 28)\n"
+        "  --cfg <f>                  Classifier-free guidance scale (default: 4.5)\n"
+        "  --shift <f>                FlowMatch timestep shift (default: 3.0)\n"
+        "  --sampler <euler|dpmpp2m>  Diffusion sampler (default: euler)\n"
+        "  --anima-quant <q8|q4|bf16> DiT weight quantization (default: q8)\n"
+        "  --teacache <f>             Opt-in TeaCache threshold (0.0 = off)\n"
+        "  --dit <path>               Optional DiT .safetensors override\n"
+        "  --vae-tiling               Enable overlapping spatial VAE tiling\n",
         prog);
 }
 
 static int run_inspect(const char *model_path) {
+    if (tripi_anima_is_model_dir(model_path)) {
+        TriPiJsonBuf jb;
+        tripi_jb_init(&jb, 512);
+        tripi_jb_puts(&jb, "{\"arch\":\"anima-cosmos-2.9b\",\"family\":\"anima\",\"type\":\"text-to-image\",\"path\":");
+        tripi_jb_cstr(&jb, model_path);
+        tripi_jb_puts(&jb, ",\"dit_layers\":40,\"dit_dim\":2048,\"text_encoder\":\"qwen3-0.6b+anima-llm-adapter\",\"vae\":\"wan2.1-16ch-t1\"}\n");
+        fwrite(jb.buf, 1, jb.len, stdout);
+        tripi_jb_free(&jb);
+        return 0;
+    }
     double t0 = mono_sec();
     TriPiGguf *g = tripi_gguf_open(model_path);
     if (!g) {
@@ -280,6 +306,10 @@ int main(int argc, char **argv) {
     const char *mmproj_path   = NULL;
     const char *image_path    = NULL;
     const char *video_path    = NULL;
+    const char *image_out     = NULL;
+    TriPiAnimaGenConfig acfg;
+    tripi_anima_config_default(&acfg);
+    bool anima_seed_set       = false;
     int  max_frames     = 4;
     int  use_vpu        = -1;
     int  vis_size       = 0;
@@ -435,6 +465,45 @@ int main(int argc, char **argv) {
             gp.repeat_penalty = strtof(argv[++i], NULL);
         } else if (strcmp(a, "--seed") == 0 && i + 1 < argc) {
             gp.seed = strtoull(argv[++i], NULL, 10);
+            acfg.seed = gp.seed;
+            anima_seed_set = true;
+        } else if (strcmp(a, "--image-out") == 0 && i + 1 < argc) {
+            image_out = argv[++i];
+        } else if (strcmp(a, "--negative") == 0 && i + 1 < argc) {
+            acfg.negative_prompt = argv[++i];
+        } else if (strcmp(a, "--width") == 0 && i + 1 < argc) {
+            acfg.width = atoi(argv[++i]);
+        } else if (strcmp(a, "--height") == 0 && i + 1 < argc) {
+            acfg.height = atoi(argv[++i]);
+        } else if (strcmp(a, "--steps") == 0 && i + 1 < argc) {
+            acfg.steps = atoi(argv[++i]);
+        } else if (strcmp(a, "--cfg") == 0 && i + 1 < argc) {
+            acfg.cfg_scale = strtof(argv[++i], NULL);
+        } else if (strcmp(a, "--shift") == 0 && i + 1 < argc) {
+            acfg.shift = strtof(argv[++i], NULL);
+        } else if (strcmp(a, "--sampler") == 0 && i + 1 < argc) {
+            const char *sm = argv[++i];
+            if (strcmp(sm, "dpmpp2m") == 0 || strcmp(sm, "dpmpp_2m") == 0) acfg.sampler = TRIPI_ANIMA_SAMPLER_DPMPP2M;
+            else if (strcmp(sm, "euler") == 0) acfg.sampler = TRIPI_ANIMA_SAMPLER_EULER;
+            else {
+                fprintf(stderr, "error: invalid --sampler '%s' (expected euler or dpmpp2m)\n", sm);
+                return 2;
+            }
+        } else if (strcmp(a, "--anima-quant") == 0 && i + 1 < argc) {
+            const char *aq = argv[++i];
+            if (strcmp(aq, "q4") == 0 || strcmp(aq, "q4_t") == 0 || strcmp(aq, "q4t") == 0) acfg.quant = TRIPI_ANIMA_QUANT_Q4;
+            else if (strcmp(aq, "bf16") == 0) acfg.quant = TRIPI_ANIMA_QUANT_BF16;
+            else if (strcmp(aq, "q8") == 0 || strcmp(aq, "q8_0") == 0) acfg.quant = TRIPI_ANIMA_QUANT_Q8;
+            else {
+                fprintf(stderr, "error: invalid --anima-quant '%s' (expected q8, q4, or bf16)\n", aq);
+                return 2;
+            }
+        } else if (strcmp(a, "--teacache") == 0 && i + 1 < argc) {
+            acfg.teacache_thresh = strtof(argv[++i], NULL);
+        } else if (strcmp(a, "--dit") == 0 && i + 1 < argc) {
+            acfg.dit_path = argv[++i];
+        } else if (strcmp(a, "--vae-tiling") == 0) {
+            acfg.vae_tiling = true;
         } else if (strcmp(a, "--mtp") == 0) {
             gp.use_mtp = true;
             gp.mtp_policy = TRIPI_POLICY_ON;
@@ -517,6 +586,65 @@ int main(int argc, char **argv) {
         prompt_len = strlen(prompt);
     } else {
         prompt_len = strlen(prompt);
+    }
+
+    if (image_out != NULL || tripi_anima_is_model_dir(cfg.gguf_path)) {
+        (void)anima_seed_set;
+        acfg.prompt       = prompt;
+        acfg.n_threads    = cfg.n_threads;
+        acfg.npu_pack_dir = cfg.npu_cache_dir;
+        if (cfg.npu_policy == TRIPI_POLICY_OFF) acfg.use_npu = false;
+        if (cfg.gpu_head_policy == TRIPI_POLICY_OFF) acfg.use_gpu = false;
+        const char *out_path = (image_out && image_out[0]) ? image_out : "anima_out.png";
+
+        uint8_t *png_buf = NULL;
+        size_t png_len = 0;
+        TriPiAnimaStats ast;
+        memset(&ast, 0, sizeof(ast));
+        char aerr[256] = {0};
+
+        if (tripi_anima_generate_png(cfg.gguf_path, &acfg, &png_buf, &png_len, &ast, aerr, sizeof(aerr)) != 0) {
+            fprintf(stderr, "error: Anima image generation failed: %s\n", aerr[0] ? aerr : "unknown error");
+            free(prompt_owned);
+            return 1;
+        }
+        FILE *fp = fopen(out_path, "wb");
+        if (!fp || fwrite(png_buf, 1, png_len, fp) != png_len || fclose(fp) != 0) {
+            if (fp) fclose(fp);
+            fprintf(stderr, "error: failed to write PNG to %s: %s\n", out_path, strerror(errno));
+            free(png_buf);
+            free(prompt_owned);
+            return 1;
+        }
+        free(png_buf);
+        free(prompt_owned);
+
+        if (do_bench) {
+            TriPiJsonBuf jb;
+            tripi_jb_init(&jb, 512);
+            tripi_jb_puts(&jb, "{\"arch\":\"anima-cosmos-2.9b\",\"image_out\":");
+            tripi_jb_cstr(&jb, out_path);
+            tripi_jb_printf(&jb,
+                ",\"width\":%d,\"height\":%d,\"steps\":%d,\"steps_executed\":%d,\"teacache_skipped\":%d"
+                ",\"png_bytes\":%zu,\"text_encode_ms\":%.2f,\"dit_total_ms\":%.2f,\"dit_step_avg_ms\":%.2f"
+                ",\"vae_decode_ms\":%.2f,\"png_encode_ms\":%.2f,\"total_ms\":%.2f"
+                ",\"npu_jobs\":%llu,\"npu_fallbacks\":%llu,\"gpu_dispatches\":%llu}\n",
+                acfg.width, acfg.height, acfg.steps, ast.steps_executed, ast.teacache_skipped_steps,
+                png_len, ast.text_encode_ms, ast.dit_total_ms, ast.dit_step_avg_ms,
+                ast.vae_decode_ms, ast.png_encode_ms, ast.total_ms,
+                (unsigned long long)ast.npu_jobs, (unsigned long long)ast.npu_fallbacks,
+                (unsigned long long)ast.gpu_dispatches);
+            fwrite(jb.buf, 1, jb.len, stdout);
+            tripi_jb_free(&jb);
+        } else if (!quiet) {
+            fprintf(stderr,
+                "tripi-cli: wrote %s (%dx%d, %zu bytes) in %.2fs "
+                "(text=%.0fms, dit=%.2fs [%d steps, %.2fs/step], vae=%.2fs, npu_jobs=%llu, fb=%llu)\n",
+                out_path, acfg.width, acfg.height, png_len, ast.total_ms * 1e-3,
+                ast.text_encode_ms, ast.dit_total_ms * 1e-3, ast.steps_executed, ast.dit_step_avg_ms * 1e-3,
+                ast.vae_decode_ms * 1e-3, (unsigned long long)ast.npu_jobs, (unsigned long long)ast.npu_fallbacks);
+        }
+        return 0;
     }
 
     double t_total0 = mono_sec();

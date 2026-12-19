@@ -7,7 +7,8 @@
  *   GET  /metrics              - Runtime latency, throughput, scheduler, prefix cache & recall metrics
  *   POST /v1/chat/completions  - OpenAI chat completions (SSE streaming + non-streaming, split-prefix)
  *   POST /v1/completions       - OpenAI text completions (SSE streaming + non-streaming)
- *   POST /v1/recall/ingest     - Ingest document into Cortex-A520 MongrelDB v0.70.1 + L2 Repo-PLD
+ *   POST /v1/images/generations - OpenAI text-to-image generation (Anima-Gem-2.9B, b64_json PNG)
+ *   POST /v1/recall/ingest     - Ingest document into Cortex-A520 MongrelDB v0.70.2 + L2 Repo-PLD
  *   POST /v1/recall/query      - Query Cortex-A520 MongrelDB recall store (coords + optional IDF distill)
  *   POST /v1/recall/compress   - Compress verbose tool output into Pure-C ToolOutputArchive + recall
  *   POST /v1/recall/range      - Recover exact 1-based line range & UTF-8 coordinates from archive_id
@@ -36,12 +37,14 @@
 #include <unistd.h>
 
 #include "tripi_affinity.h"
+#include "tripi_anima.h"
 #include "tripi_engine_c.h"
 #include "tripi_v2.h"
 #include "tripi_hash.h"
 #include "tripi_json.h"
 #include "tripi_mm.h"
 #include "tripi_pld.h"
+#include "tripi_png.h"
 #include "tripi_recall_plan.h"
 #include "tripi_scheduler.h"
 #include "tripi_time.h"
@@ -160,6 +163,10 @@ typedef struct {
     TriPiToolArchive  *archive;
     TriPiMmContext    *mm;
     TriPiMmInfo        mm_info;
+    bool               is_anima;
+    char               anima_dir[1024];
+    TriPiAnimaGenConfig anima_default_cfg;
+    pthread_mutex_t    anima_mu;
     char               model_name[128];
     char               tmpl_override[64];
     char               api_key[256];
@@ -748,7 +755,8 @@ static void handle_health(ServerState *srv, int fd) {
     double rss = 0, hwm = 0;
     tripi_proc_mem_mib(&rss, &hwm);
     TriPiSchedStats sst;
-    tripi_scheduler_stats(srv->sched, &sst);
+    memset(&sst, 0, sizeof(sst));
+    if (srv->sched) tripi_scheduler_stats(srv->sched, &sst);
 
     TriPiJsonBuf jb;
     tripi_jb_init(&jb, 768);
@@ -759,7 +767,7 @@ static void handle_health(ServerState *srv, int fd) {
     tripi_jb_printf(&jb,
         ",\"tmax\":%d,\"vocab\":%d,\"has_npu\":%s,\"has_gpu_head\":%s"
         ",\"has_mtp\":%s,\"has_loopres\":%s,\"effective_nl\":%d,\"has_recall\":%s,\"multimodal_ready\":%s,\"vision_gpu_active\":%s"
-        ",\"vpu_enabled\":%s,\"can_batch\":%s,\"effective_batch_cap\":%d"
+        ",\"vpu_enabled\":%s,\"image_gen_ready\":%s,\"can_batch\":%s,\"effective_batch_cap\":%d"
         ",\"kv_mib\":%.2f,\"rss_mib\":%.2f,\"uptime_s\":%.1f}",
         srv->info.tmax, srv->info.vocab,
         srv->info.has_npu ? "true" : "false",
@@ -771,6 +779,7 @@ static void handle_health(ServerState *srv, int fd) {
         srv->mm ? "true" : "false",
         (srv->mm && srv->mm_info.gpu_active) ? "true" : "false",
         (srv->mm && srv->mm_info.vpu_enabled) ? "true" : "false",
+        srv->is_anima ? "true" : "false",
         srv->info.can_batch ? "true" : "false",
         sst.effective_batch_cap,
         (double)srv->info.kv_bytes / (1024.0 * 1024.0),
@@ -809,7 +818,8 @@ static void handle_metrics(ServerState *srv, int fd) {
     pthread_mutex_unlock(&srv->stat_mu);
 
     TriPiSchedStats sst;
-    tripi_scheduler_stats(srv->sched, &sst);
+    memset(&sst, 0, sizeof(sst));
+    if (srv->sched) tripi_scheduler_stats(srv->sched, &sst);
     pthread_mutex_lock(&srv->ptok_mu);
     uint64_t ptok_hits = srv->ptok_hits, ptok_misses = srv->ptok_misses;
     pthread_mutex_unlock(&srv->ptok_mu);
@@ -1193,7 +1203,148 @@ static int32_t server_prefix_common_len_cached(
     return match;
 }
 
+static void handle_images_generations(ServerState *srv, int fd, const HttpReq *req) {
+    if (!srv->is_anima) {
+        send_http_error(fd, 400, "Bad Request", "loaded model does not support /v1/images/generations");
+        return;
+    }
+    TriPiJson *body = tripi_json_parse(req->body, req->body_len);
+    if (!body || body->type != TRIPI_JSON_OBJECT) {
+        tripi_json_free(body);
+        send_http_error(fd, 400, "Bad Request", "invalid JSON request body");
+        return;
+    }
+
+    const char *prompt = tripi_json_get_str(body, "prompt", NULL);
+    if (!prompt || !prompt[0]) {
+        tripi_json_free(body);
+        send_http_error_param(fd, 400, "Bad Request", "prompt", "missing or empty 'prompt' string");
+        return;
+    }
+
+    const char *resp_fmt = tripi_json_get_str(body, "response_format", "b64_json");
+    if (resp_fmt && strcmp(resp_fmt, "b64_json") != 0) {
+        tripi_json_free(body);
+        send_http_error_param(fd, 400, "Bad Request", "response_format", "only response_format='b64_json' is supported");
+        return;
+    }
+
+    TriPiAnimaGenConfig gcfg = srv->anima_default_cfg;
+    gcfg.prompt = prompt;
+    const char *neg = tripi_json_get_str(body, "negative_prompt", NULL);
+    if (neg) gcfg.negative_prompt = neg;
+
+    const char *size_s = tripi_json_get_str(body, "size", NULL);
+    if (size_s && size_s[0]) {
+        int sw = 0, sh = 0;
+        if (sscanf(size_s, "%dx%d", &sw, &sh) == 2) {
+            gcfg.width = sw;
+            gcfg.height = sh;
+        } else {
+            tripi_json_free(body);
+            send_http_error_param(fd, 400, "Bad Request", "size", "invalid 'size' format (expected WxH)");
+            return;
+        }
+    }
+    int64_t jw = tripi_json_get_i64(body, "width", 0);
+    int64_t jh = tripi_json_get_i64(body, "height", 0);
+    if (jw > 0) gcfg.width = (int)jw;
+    if (jh > 0) gcfg.height = (int)jh;
+
+    if (gcfg.width < 64 || gcfg.height < 64 || gcfg.width > 2048 || gcfg.height > 2048 ||
+        (gcfg.width % 16) != 0 || (gcfg.height % 16) != 0) {
+        tripi_json_free(body);
+        send_http_error_param(fd, 400, "Bad Request", "size", "width and height must be in [64, 2048] and divisible by 16");
+        return;
+    }
+
+    int64_t jsteps = tripi_json_get_i64(body, "steps", 0);
+    if (jsteps <= 0) jsteps = tripi_json_get_i64(body, "num_inference_steps", 0);
+    if (jsteps > 0) gcfg.steps = (int)jsteps;
+    if (gcfg.steps < 1 || gcfg.steps > 100) {
+        tripi_json_free(body);
+        send_http_error_param(fd, 400, "Bad Request", "steps", "steps must be in [1, 100]");
+        return;
+    }
+
+    if (tripi_json_get(body, "cfg_scale")) gcfg.cfg_scale = (float)tripi_json_get_num(body, "cfg_scale", gcfg.cfg_scale);
+    else if (tripi_json_get(body, "cfg")) gcfg.cfg_scale = (float)tripi_json_get_num(body, "cfg", gcfg.cfg_scale);
+    else if (tripi_json_get(body, "guidance_scale")) gcfg.cfg_scale = (float)tripi_json_get_num(body, "guidance_scale", gcfg.cfg_scale);
+
+    if (tripi_json_get(body, "shift")) gcfg.shift = (float)tripi_json_get_num(body, "shift", gcfg.shift);
+    if (tripi_json_get(body, "seed")) gcfg.seed = (uint64_t)tripi_json_get_i64(body, "seed", (int64_t)gcfg.seed);
+    if (tripi_json_get(body, "teacache")) gcfg.teacache_thresh = (float)tripi_json_get_num(body, "teacache", gcfg.teacache_thresh);
+    if (tripi_json_get(body, "vae_tiling")) gcfg.vae_tiling = tripi_json_get_bool(body, "vae_tiling", gcfg.vae_tiling);
+
+    const char *sm = tripi_json_get_str(body, "sampler", NULL);
+    if (sm) {
+        if (strcmp(sm, "dpmpp2m") == 0 || strcmp(sm, "dpmpp_2m") == 0) gcfg.sampler = TRIPI_ANIMA_SAMPLER_DPMPP2M;
+        else if (strcmp(sm, "euler") == 0) gcfg.sampler = TRIPI_ANIMA_SAMPLER_EULER;
+    }
+    bool inc_stats = tripi_json_get_bool(body, "include_tripi_stats", srv->default_include_stats);
+
+    uint8_t *png_buf = NULL;
+    size_t png_len = 0;
+    TriPiAnimaStats ast;
+    memset(&ast, 0, sizeof(ast));
+    char err[256] = {0};
+
+    pthread_mutex_lock(&srv->anima_mu);
+    int rc = tripi_anima_generate_png(srv->anima_dir, &gcfg, &png_buf, &png_len, &ast, err, sizeof(err));
+    pthread_mutex_unlock(&srv->anima_mu);
+
+    tripi_json_free(body);
+
+    if (rc != 0 || !png_buf || png_len == 0) {
+        free(png_buf);
+        pthread_mutex_lock(&srv->stat_mu);
+        srv->req_err++;
+        pthread_mutex_unlock(&srv->stat_mu);
+        send_http_error(fd, 500, "Internal Server Error", err[0] ? err : "image generation failed");
+        return;
+    }
+
+    size_t b64_len = 0;
+    char *b64 = tripi_base64_encode(png_buf, png_len, &b64_len);
+    free(png_buf);
+    if (!b64) {
+        send_http_error(fd, 500, "Internal Server Error", "OOM encoding base64 PNG");
+        return;
+    }
+
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, b64_len + 512u);
+    tripi_jb_printf(&jb, "{\"created\":%ld,\"data\":[{\"b64_json\":\"", (long)time(NULL));
+    tripi_jb_raw(&jb, b64, b64_len);
+    tripi_jb_puts(&jb, "\"}]");
+    if (inc_stats) {
+        tripi_jb_printf(&jb,
+            ",\"tripi_stats\":{\"width\":%d,\"height\":%d,\"steps_executed\":%d"
+            ",\"teacache_skipped\":%d,\"text_encode_ms\":%.2f,\"dit_total_ms\":%.2f"
+            ",\"dit_step_avg_ms\":%.2f,\"vae_decode_ms\":%.2f,\"total_ms\":%.2f"
+            ",\"npu_jobs\":%llu,\"npu_fallbacks\":%llu,\"gpu_dispatches\":%llu}",
+            gcfg.width, gcfg.height, ast.steps_executed, ast.teacache_skipped_steps,
+            ast.text_encode_ms, ast.dit_total_ms, ast.dit_step_avg_ms,
+            ast.vae_decode_ms, ast.total_ms,
+            (unsigned long long)ast.npu_jobs, (unsigned long long)ast.npu_fallbacks,
+            (unsigned long long)ast.gpu_dispatches);
+    }
+    tripi_jb_puts(&jb, "}");
+    free(b64);
+
+    pthread_mutex_lock(&srv->stat_mu);
+    srv->req_ok++;
+    pthread_mutex_unlock(&srv->stat_mu);
+
+    send_http_json(fd, 200, "OK", jb.buf, jb.len);
+    tripi_jb_free(&jb);
+}
+
 static void handle_completions(ServerState *srv, int fd, const HttpReq *req, bool is_chat) {
+    if (srv->is_anima) {
+        send_http_error(fd, 400, "Bad Request", "loaded model is text-to-image; use POST /v1/images/generations");
+        return;
+    }
     TriPiJson *j = tripi_json_parse(req->body, req->body_len);
     if (!j || j->type != TRIPI_JSON_OBJECT) {
         tripi_json_free(j);
@@ -1922,6 +2073,8 @@ static void *conn_worker(void *arg) {
         handle_completions(srv, fd, &req, true);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/v1/completions") == 0) {
         handle_completions(srv, fd, &req, false);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/v1/images/generations") == 0) {
+        handle_images_generations(srv, fd, &req);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/v1/recall/ingest") == 0) {
         handle_recall_ingest(srv, fd, &req);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/v1/recall/query") == 0) {
@@ -1998,6 +2151,13 @@ static void print_usage(const char *prog) {
         "  --vision-size <n>          Default aligned vision resolution (default: projector native)\n"
         "  --vision-gpu-frac <f>      Mali-G720 GPU vision fraction (default: 0.24, 0=CPU)\n"
         "  --vision-gpu-mode <bf16|i8> Mali-G720 vision shader mode (default: bf16)\n"
+        "  --anima-quant <q8|q4|bf16> Anima DiT weight quantization (default: q8)\n"
+        "  --dit <path>               Optional Anima DiT .safetensors override\n"
+        "  --sampler <euler|dpmpp2m>  Default Anima sampler (default: euler)\n"
+        "  --steps <n>                Default Anima denoising steps (default: 28)\n"
+        "  --cfg <f>                  Default Anima CFG scale (default: 4.5)\n"
+        "  --teacache <f>             Default Anima TeaCache threshold (default: 0.0)\n"
+        "  --vae-tiling               Enable Anima spatial VAE tiling by default\n"
         "  --stream --cache-gib <f>   Enable Tiered NVMe expert streaming\n",
         prog);
 }
@@ -2017,10 +2177,12 @@ int main(int argc, char **argv) {
     TriPiEngineConfig cfg;
     TriPiGenParams gp;
     TriPiSchedulerConfig scfg;
+    TriPiAnimaGenConfig acfg;
     tripi_engine_config_default(&cfg);
     tripi_gen_params_default(&gp);
     gp.mtp_policy = TRIPI_POLICY_AUTO;
     tripi_scheduler_config_default(&scfg);
+    tripi_anima_config_default(&acfg);
     cfg.eager_npu = 1;
     gp.max_new = 512;
 
@@ -2139,6 +2301,22 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--pld-k") == 0 && i + 1 < argc) gp.pld_k = atoi(argv[++i]);
         else if (strcmp(a, "--draft-vocab") == 0 && i + 1 < argc) gp.draft_vocab = atoi(argv[++i]);
         else if (strcmp(a, "--max-body-mb") == 0 && i + 1 < argc) max_body = (size_t)atoi(argv[++i]) * 1024u * 1024u;
+        else if (strcmp(a, "--anima-quant") == 0 && i + 1 < argc) {
+            const char *aq = argv[++i];
+            if (strcmp(aq, "q4") == 0 || strcmp(aq, "q4_t") == 0 || strcmp(aq, "q4t") == 0) acfg.quant = TRIPI_ANIMA_QUANT_Q4;
+            else if (strcmp(aq, "bf16") == 0) acfg.quant = TRIPI_ANIMA_QUANT_BF16;
+            else acfg.quant = TRIPI_ANIMA_QUANT_Q8;
+        }
+        else if (strcmp(a, "--dit") == 0 && i + 1 < argc) acfg.dit_path = argv[++i];
+        else if (strcmp(a, "--sampler") == 0 && i + 1 < argc) {
+            const char *sm = argv[++i];
+            if (strcmp(sm, "dpmpp2m") == 0 || strcmp(sm, "dpmpp_2m") == 0) acfg.sampler = TRIPI_ANIMA_SAMPLER_DPMPP2M;
+            else acfg.sampler = TRIPI_ANIMA_SAMPLER_EULER;
+        }
+        else if (strcmp(a, "--steps") == 0 && i + 1 < argc) acfg.steps = atoi(argv[++i]);
+        else if (strcmp(a, "--cfg") == 0 && i + 1 < argc) acfg.cfg_scale = strtof(argv[++i], NULL);
+        else if (strcmp(a, "--teacache") == 0 && i + 1 < argc) acfg.teacache_thresh = strtof(argv[++i], NULL);
+        else if (strcmp(a, "--vae-tiling") == 0) acfg.vae_tiling = true;
         else if (strcmp(a, "-V") == 0 || strcmp(a, "--version") == 0) {
             printf("tripi-server %s (Pure-C11, MongrelDB %s ABI)\n", TRIPI_VERSION, TRIPI_MONGRELDB_VERSION);
             return 0;
@@ -2163,6 +2341,7 @@ int main(int argc, char **argv) {
     pthread_mutex_init(&srv.stat_mu, NULL);
     pthread_mutex_init(&srv.ptok_mu, NULL);
     pthread_mutex_init(&srv.conn_mu, NULL);
+    pthread_mutex_init(&srv.anima_mu, NULL);
     pthread_cond_init(&srv.conn_cv, NULL);
     srv.accepting = true;
     for (int i = 0; i < 256; i++) srv.conn_fds[i] = -1;
@@ -2170,24 +2349,42 @@ int main(int argc, char **argv) {
     if (api_key) snprintf(srv.api_key, sizeof(srv.api_key), "%s", api_key);
     if (tmpl)    snprintf(srv.tmpl_override, sizeof(srv.tmpl_override), "%s", tmpl);
 
-    srv.eng = tripi_engine_create(&cfg);
-    if (!srv.eng) {
-        fprintf(stderr, "[tripi-server] failed to initialize model %s\n", cfg.gguf_path);
-        return 1;
-    }
-    tripi_engine_info(srv.eng, &srv.info);
-    if (model_name && model_name[0]) {
-        snprintf(srv.model_name, sizeof(srv.model_name), "%s", model_name);
+    if (tripi_anima_is_model_dir(cfg.gguf_path)) {
+        srv.is_anima = true;
+        snprintf(srv.anima_dir, sizeof(srv.anima_dir), "%s", cfg.gguf_path);
+        acfg.n_threads    = cfg.n_threads;
+        acfg.npu_pack_dir = cfg.npu_cache_dir;
+        if (cfg.npu_policy == TRIPI_POLICY_OFF) acfg.use_npu = false;
+        if (cfg.gpu_head_policy == TRIPI_POLICY_OFF) acfg.use_gpu = false;
+        srv.anima_default_cfg = acfg;
+        snprintf(srv.info.arch, sizeof(srv.info.arch), "anima-cosmos-2.9b");
+        srv.info.tmax    = TRIPI_ANIMA_TEXT_SEQ_LEN;
+        srv.info.has_npu = acfg.use_npu;
+        if (model_name && model_name[0]) {
+            snprintf(srv.model_name, sizeof(srv.model_name), "%s", model_name);
+        } else {
+            snprintf(srv.model_name, sizeof(srv.model_name), "anima-gem-2.9b");
+        }
     } else {
-        const char *slash = strrchr(cfg.gguf_path, '/');
-        snprintf(srv.model_name, sizeof(srv.model_name), "%s", slash ? slash + 1 : cfg.gguf_path);
-    }
+        srv.eng = tripi_engine_create(&cfg);
+        if (!srv.eng) {
+            fprintf(stderr, "[tripi-server] failed to initialize model %s\n", cfg.gguf_path);
+            return 1;
+        }
+        tripi_engine_info(srv.eng, &srv.info);
+        if (model_name && model_name[0]) {
+            snprintf(srv.model_name, sizeof(srv.model_name), "%s", model_name);
+        } else {
+            const char *slash = strrchr(cfg.gguf_path, '/');
+            snprintf(srv.model_name, sizeof(srv.model_name), "%s", slash ? slash + 1 : cfg.gguf_path);
+        }
 
-    srv.sched = tripi_scheduler_create(srv.eng, &scfg);
-    if (!srv.sched) {
-        fprintf(stderr, "[tripi-server] failed to start scheduler\n");
-        tripi_engine_destroy(srv.eng);
-        return 1;
+        srv.sched = tripi_scheduler_create(srv.eng, &scfg);
+        if (!srv.sched) {
+            fprintf(stderr, "[tripi-server] failed to start scheduler\n");
+            tripi_engine_destroy(srv.eng);
+            return 1;
+        }
     }
     srv.archive = tripi_tool_archive_create(256u, 32u * 1024u * 1024u, 2400u, 1200u);
 
@@ -2249,7 +2446,8 @@ int main(int argc, char **argv) {
     }
 
     TriPiSchedStats sst;
-    tripi_scheduler_stats(srv.sched, &sst);
+    memset(&sst, 0, sizeof(sst));
+    if (srv.sched) tripi_scheduler_stats(srv.sched, &sst);
     double rss = 0, hwm = 0;
     tripi_proc_mem_mib(&rss, &hwm);
     const char *mtp_pol_s = (gp.mtp_policy == TRIPI_POLICY_ON) ? "on"
@@ -2309,7 +2507,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "[tripi-server] shutting down cleanly...\n");
     close(lfd);
     /* Stop scheduler first so any active inference or waiting SSE worker unblocks immediately */
-    tripi_scheduler_stop(srv.sched);
+    if (srv.sched) tripi_scheduler_stop(srv.sched);
 
     pthread_mutex_lock(&srv.conn_mu);
     srv.accepting = false;
@@ -2325,13 +2523,14 @@ int main(int argc, char **argv) {
     tripi_mm_close(srv.mm);
     tripi_recall_store_close(srv.recall);
     tripi_tool_archive_destroy(srv.archive);
-    tripi_scheduler_destroy(srv.sched);
-    tripi_engine_destroy(srv.eng);
+    if (srv.sched) tripi_scheduler_destroy(srv.sched);
+    if (srv.eng) tripi_engine_destroy(srv.eng);
     for (int i = 0; i < TRIPI_PTOK_CACHE_SLOTS; i++) {
         free(srv.ptok_cache[i].ids);
         srv.ptok_cache[i].ids = NULL;
     }
     pthread_cond_destroy(&srv.conn_cv);
+    pthread_mutex_destroy(&srv.anima_mu);
     pthread_mutex_destroy(&srv.conn_mu);
     pthread_mutex_destroy(&srv.ptok_mu);
     pthread_mutex_destroy(&srv.stat_mu);

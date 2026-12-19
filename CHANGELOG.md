@@ -2,6 +2,22 @@
 
 All notable changes to TriPi are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Anima-Gem-2.9B Text-to-Image Engine, Zhouyi V3 `TNPU0005` NPU & Wan 2.1 `BFMMLA` VAE (`csrc/tripi_png.{h,c}`, `csrc/tripi_anima.h`, `csrc/tripi_anima_text.c`, `csrc/tripi_anima_vae.c`, `csrc/tripi_anima_dit.{h,c}`, `csrc/tripi_anima_npu.{h,c}`, `shaders/valhall_anima_attn.comp`, `tests/test_anima_{pipe,dit,serve}.c`):**
+  - Added zero-dependency C11 PNG encoder (1ch/3ch/4ch, RFC 1950/1951 zlib + IEEE CRC32 + Adler32) and RFC 4648 Base64 encoder/decoder.
+  - Added direct C11 HuggingFace `tokenizer.json` loaders for Qwen2/3 byte-level BPE and T5 Unigram SentencePiece (`100%` exact token-ID parity), `Qwen3-0.6B` SafeTensors text encoder (`cos=1.0000000`), and 6-layer `AnimaLLMAdapter` (`cos=1.0000000`).
+  - Added Wan 2.1 `AutoencoderKLWan` `T=1` 2D-collapsed decoder (`k_t=2` exact temporal slice collapse, `cos=0.999998` vs PyTorch 3D reference) accelerated with ARMv9.2 `BFMMLA` (`512x512` untiled `7.51 s`, `20.13 s` tiled).
+  - Added 40-layer `CosmosTransformer3DModel` DiT with `Q8_0` (`cos=0.999811`), `Q4_t` ARMv9.2 `USMMLA` (`cos=0.981762`), and `BF16` paths, batched CFG (`B=2`), `FlowMatchEulerDiscreteScheduler` (`shift=3.0`), `--sampler dpmpp2m`, opt-in `--teacache`, Zhouyi V3 `TNPU0005` (`--mode anima-q8` / `anima-q4t`, `--geoms 48,144,288`, `0` fallbacks, `NPU Q8 cos=0.999922`, `NPU Q4_t cos=0.985971` at `M=512`), and opt-in Mali-G720 GPU FP16 Flash-Attention (`TRIPI_ANIMA_GPU_ATTN=1`, `cos=1.000000`).
+  - Wired `tripi-cli` (`--image-out`, `--negative`, `--width`, `--height`, `--steps`, `--cfg`, `--shift`, `--seed`, `--sampler`, `--anima-quant`, `--teacache`, `--dit`, `--vae-tiling`, `--inspect`) and `tripi-server` (`POST /v1/images/generations` returning `b64_json` PNG, `GET /v1/models`, `GET /health`).
+  - Appended 3 `anima-gem-2.9b-*` targets to `bench/scoreboard.json` (`26` models / `78` targets, `75/75` prior preserved verbatim; `anima-gem-2.9b-accel-q4`: `19.96 s/step`, `580.5 s` 28-step at `512x512`, `3.54 GiB` HWM, `53,760` NPU jobs, `0` fallbacks) and added `docs/models/anima-gem-2.9b.md`.
+
+### Changed
+- **MongrelDB `v0.70.2` Upgrade (`csrc/tripi_version.h`, `csrc/tripi_{index,recall,recall_plan,server,test}.{c,h}`, `scripts/install.sh`, `tests/test_{mm_recall,npu}.c`, docs):** Updated `TRIPI_MONGRELDB_VERSION` and runtime/documentation references from `0.70.1` to official `visorcraft/MongrelDB v0.70.2`.
+
+---
+
 ## v1.6.0
 
 ### Added
