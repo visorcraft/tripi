@@ -9,7 +9,7 @@
 | **Quant / Format** | GGUF `INT4-Q4_K` (`15.69 GB` / `14.61 GiB` on disk) + optional `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (`1.88 GB` / `1.75 GiB`) |
 | **Architecture / Params** | `muse-glimmer` (30B dense hybrid: 52 layers, repeating 3:1 sliding-window `W=2048` RoPE `theta=500000` + full-attention NoPE, separate gated attention, sandwich post-norms, `H=6656`, `FF=19968`, `NH=32`, `NKV=2`, `HD=128`, `V=202048` untied, `inkling2` BPE) |
 | **RAM + NPU WBUF Footprint** | NPU+GPU+DFlash2 (recommended): `15,089.9 MiB` (`14.74 GiB`) RSS + `6,968.0 MiB` (`6.80 GiB`) WBUF (`55.25 MiB` `Q8_0` KV @ `tmax=2048`); CPU plain: `14,432.4 MiB` RSS; NPU plain: `9,402.0 + 6,968.0 MiB` |
-| **NPU / Stream Prep** | Prebuilt weight-free `tripi_dense27b_muse-glimmer-1.5_q4t_ff11264_attn4096_wo3328_hdmd0.tnpu.gz` from [`v1.7.0` release](https://github.com/visorcraft/tripi/releases/tag/v1.7.0) + `tripi-pack-npu --mode dense-q4t --ff-npu 11264 --attn-npu 4096 --wo-npu 3328` (or build locally with `tripi-build-tnpu --mode dense27b`, auto-discovered as `muse-glimmer-1.5-npu-q4t`) |
+| **NPU / Stream Prep** | Prebuilt weight-free `tripi_dense27b_muse-glimmer-1.5_q4t_ff11264_attn4096_wo3328_hdmd0.tnpu.gz` from [`v1.7.1` release](https://github.com/visorcraft/tripi/releases/tag/v1.7.1) + `tripi-pack-npu --mode dense-q4t --ff-npu 11264 --attn-npu 4096 --wo-npu 3328` (or build locally with `tripi-build-tnpu --mode dense27b`, auto-discovered as `muse-glimmer-1.5-npu-q4t`) |
 | **Drafter / Vision / Tools / Streaming** | Official DFlash-2 (`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, 100% lossless greedy parity), Mali-G720 GPU Head (`--gpu-head-frac 0.12`), ATEM XML tool calling (`<atem:function_calls>`) + `reasoning_effort` (`low`/`medium`/`high`/`xhigh`), text-only (vision out of scope), no NVMe streaming |
 | **Best Verified `pp512` / Warm TTFT / `tg`** | `8.54` CPU -> **`13.27 tok/s`** NPU+GPU (`+55.4%`, `13.23` spec) / **`38.57 s`** (`38.70 s` spec) / `2.64` plain, **`5.61* tok/s`** GeoMean (**`6.57*`** math, `5.46*` code, `4.92*` prose, `tau_gm=2.95`) |
 
@@ -17,7 +17,7 @@
 
 ### Preparation (Pack + Build `TNPU0002`)
 
-Download `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` and `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` from `meta-models/Muse-Glimmer-1.5-30B-GGUF`, pack the NPU weights, and either decompress the prebuilt weight-free `TNPU0002` bundle from the [`v1.7.0` release](https://github.com/visorcraft/tripi/releases/tag/v1.7.0) or compile it locally:
+Download `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` and `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` from `meta-models/Muse-Glimmer-1.5-30B-GGUF`, pack the NPU weights, and either decompress the prebuilt weight-free `TNPU0002` bundle from the [`v1.7.1` release](https://github.com/visorcraft/tripi/releases/tag/v1.7.1) or compile it locally:
 
 ```bash
 ./build/tripi-pack-npu --mode dense-q4t \

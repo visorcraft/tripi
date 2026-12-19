@@ -9,7 +9,7 @@
 | **Quant / Format** | GGUF `UD-Q4_K_M` (`16.56 GB` on disk; `Q4_K_S` and other Qwen3.8-27B quants also supported) |
 | **Architecture / Params** | `qwen35` (27B dense hybrid: 64 layers = 48 GDN + 16 Gated Full-Attn, `H=5120`, `FF=17408`) |
 | **RAM + NPU WBUF Footprint** | NPU+GPU+DFlash2 (recommended): `12,062.0 MiB` (`11.78 GiB`) RSS + `6,016.0 MiB` (`5.88 GiB`) WBUF (`128.0 MiB` FP16 KV); CPU plain: `15,319.6 MiB` RSS |
-| **NPU / Stream Prep** | Prebuilt weight-free `tripi_dense27b_q4t_ff9984_attn6144_wo0_hdmd0.tnpu.gz` from [`v1.7.0` release](https://github.com/visorcraft/tripi/releases/tag/v1.7.0) + `tripi-pack-npu --mode dense-q4t --ff-npu 9984 --attn-npu 6144` |
+| **NPU / Stream Prep** | Prebuilt weight-free `tripi_dense27b_q4t_ff9984_attn6144_wo0_hdmd0.tnpu.gz` from [`v1.7.1` release](https://github.com/visorcraft/tripi/releases/tag/v1.7.1) + `tripi-pack-npu --mode dense-q4t --ff-npu 9984 --attn-npu 6144` |
 | **Drafter / Vision / Tools / Streaming** | `Qwen3.8-27B-DFlash2-Q4_K_M.gguf` (recommended, auto `k=3`), Mali-G720 GPU Head (`--gpu-head-frac 0.25`), vision (`--mmproj`, `347.9 ms` ViT), Qwen3.5 XML tool calling, opt-in `--solospec` |
 | **Best Verified `pp512` / Warm TTFT / `tg`** | `11.76` CPU -> **`17.14 tok/s`** NPU+GPU (`+45.7%`, `4.10x` `llama.cpp`) / **`29.87 s`** (`29,867.87 ms`) / `2.59` plain, **`5.42* tok/s`** GeoMean (**`5.97*`** math, NPU+GPU+DF2) |
 

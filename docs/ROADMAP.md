@@ -1,6 +1,6 @@
-# TriPi Release History & Engineering Record (`v1.0.0` - `v1.7.0`)
+# TriPi Release History & Engineering Record (`v1.0.0` - `v1.7.1`)
 
-TriPi `v1.7.0` is the current minor release of the C11 and Vulkan SPIR-V 5-complex inference engine for CIX P1 (CD8180 Sky1) systems, covering 26 models / 78 verified benchmark targets (`bench/scoreboard.json`) with full `zamay/Anima-Gem-2.9B` Text-to-Image generation (40-layer Cosmos DiT + Zhouyi V3 `TNPU0005` + `USMMLA Q4_t` + Mali-G720 GPU Flash-Attention + `BFMMLA` Wan 2.1 VAE + OpenAI `POST /v1/images/generations`), `MongrelDB v0.70.3`, and a 26-model CIX P1 board-agnostic `docs/models/` catalog. All core subsystems, hardware packers, upstream ecosystem integrations (`MongrelDB v0.70.3`, `sky1-zhouyi-v3-driver`), multimodal vision/video pipelines, and out-of-core NVMe MoE streaming are unit-tested and hardware-verified.
+TriPi `v1.7.1` is the current release of the C11 and Vulkan SPIR-V 5-complex inference engine for CIX P1 (CD8180 Sky1) systems, covering 26 models / 78 verified benchmark targets (`bench/scoreboard.json`) with full `zamay/Anima-Gem-2.9B` Text-to-Image generation (40-layer Cosmos DiT + Zhouyi V3 `TNPU0005` + `USMMLA Q4_t` + Mali-G720 GPU Flash-Attention + `BFMMLA` Wan 2.1 VAE + OpenAI `POST /v1/images/generations`), `MongrelDB v0.70.3`, and a 26-model CIX P1 board-agnostic `docs/models/` catalog. All core subsystems, hardware packers, upstream ecosystem integrations (`MongrelDB v0.70.3`, `sky1-zhouyi-v3-driver`), multimodal vision/video pipelines, and out-of-core NVMe MoE streaming are unit-tested and hardware-verified.
 
 ---
 

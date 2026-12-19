@@ -9,7 +9,7 @@
 | **Quant / Format** | GGUF `Q4_K_M` (`5.68 GB` on disk; `Q8_0` also supported at `4.58 tok/s` CPU plain) |
 | **Architecture / Params** | `qwen35` (9B hybrid: 32 layers = 24 GDN + 8 Gated Full-Attn 3:1, `H=4096`, `FF=12288`) |
 | **RAM + NPU WBUF Footprint** | NPU+GPU+PLD (recommended): `3,984.2 MiB` (`3.89 GiB`) RSS + `1,600.0 MiB` (`1.56 GiB`) WBUF (`34.0 MiB` `Q8_0` KV @ `tmax=2048`, `2.125 GiB` @ 128K); CPU plain: `5,185.5 MiB` RSS |
-| **NPU / Stream Prep** | Prebuilt weight-free `tripi_dense27b_smolswarm-9b_q4t_ff5632_attn4096_wo1536_hdmd0.tnpu.gz` from [`v1.7.0` release](https://github.com/visorcraft/tripi/releases/tag/v1.7.0) + `tripi-pack-npu --mode dense-q4t --ff-npu 5632 --attn-npu 4096 --wo-npu 1536` |
+| **NPU / Stream Prep** | Prebuilt weight-free `tripi_dense27b_smolswarm-9b_q4t_ff5632_attn4096_wo1536_hdmd0.tnpu.gz` from [`v1.7.1` release](https://github.com/visorcraft/tripi/releases/tag/v1.7.1) + `tripi-pack-npu --mode dense-q4t --ff-npu 5632 --attn-npu 4096 --wo-npu 1536` |
 | **Drafter / Vision / Tools / Streaming** | Two-Level `--pld`, Mali-G720 GPU Head (`--gpu-head-frac 0.25`), vision (`--mmproj mmproj-BF16.gguf`), Qwen3.5 XML tool calling, continuous batching (`--max-batch 4 --ctx-checkpoints 8` for `pi-swarm` -> `23.20 agg tok/s`) |
 | **Best Verified `pp512` / Warm TTFT / `tg`** | `31.78` CPU -> **`45.97 tok/s`** NPU+GPU (`+44.7%`) / **`11.14 s`** (`11,138.78 ms`) / `8.97` plain, **`9.15* tok/s`** GeoMean (`9.54*` code, **`23.20`** `B=4` agg) |
 
