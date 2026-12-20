@@ -5,7 +5,65 @@
  * and writes validated TNPU0001 (MoE), TNPU0002 (Dense-27B), and TNPU0003 (Gemma-4)
  * binary graph bundles ready for zero-warmup Direct-C /dev/aipu replay.
  */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
+
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ============================================================================
+ * W3c Opt-in Small-M (M=1..4) NPU GEMM Geometry Planner
+ *
+ * Default (TRIPI_NPU_SMALL_M unset/0): bit-exact legacy layout (nrb=2, phys_m=24,
+ * cs_bytes=4608 for all compact M=1..12 including M=5..8).
+ * Opt-in (TRIPI_NPU_SMALL_M=1 or --small-m): tight single-row-block layout
+ * (nrb=1, phys_m=12, iqr=1, rows_g=m, cs_bytes=2304) exclusively for M=1..4,
+ * halving intermediate C-tile & output scratch buffers while keeping M=5..12
+ * and M>=24 100% identical to default.
+ * ============================================================================ */
+typedef struct {
+    bool     compact;
+    bool     small_m_active;
+    int      nrb;
+    int      phys_m;
+    int      iqr;
+    int      rows_g;
+    uint64_t cs_bytes;
+} TriPiTnpuGeomPlan;
+
+static bool tripi_tnpu_small_m_enabled(void) {
+    const char *v = getenv("TRIPI_NPU_SMALL_M");
+    if (!v || !v[0]) return false;
+    return (strcmp(v, "1") == 0 || strcasecmp(v, "true") == 0 || strcasecmp(v, "on") == 0);
+}
+
+static int tripi_tnpu_select_geom_plan(int m, bool small_m_opt, TriPiTnpuGeomPlan *out) {
+    if (!out || m <= 0 || (m > 12 && (m % 24) != 0)) return -EINVAL;
+    memset(out, 0, sizeof(*out));
+    out->compact = (m <= 12);
+    if (out->compact) {
+        out->small_m_active = (small_m_opt && m <= 4);
+        out->nrb    = out->small_m_active ? 1 : 2;
+        out->phys_m = out->small_m_active ? 12 : 24;
+        out->iqr    = (m + 3) / 4;
+        out->rows_g = m;
+    } else {
+        out->small_m_active = false;
+        out->nrb    = m / 12;
+        out->phys_m = m;
+        out->iqr    = 3;
+        out->rows_g = 0;
+    }
+    out->cs_bytes = (uint64_t)out->nrb * 576ULL * 4ULL;
+    return 0;
+}
+
+#ifndef TRIPI_BUILD_TNPU_TEST_ONLY
 
 #include "tripi_g4_kernels.h"
 #include "tripi_gguf.h"
@@ -16,13 +74,7 @@
 #include "tripi_v3_asm.h"
 #include "tripi_version.h"
 
-#include <errno.h>
 #include <fcntl.h>
-#include <stdbool.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -616,21 +668,24 @@ static int build_dense27b_tnpu(const char *cache_dir, const int *geom_list, int 
     uint32_t n_graphs = 0;
     memset(gdescs, 0, sizeof(gdescs));
 
-    fprintf(stderr, "[tripi-build-tnpu] Building TNPU0002 (%s, fmt=%s, %dL, H=%d, ff_npu=%d, attn_npu=%d, wo_npu=%d, %d geoms)...\n",
-            cache_dir, fstr, nl, H, ff_npu, attn_npu, wo_npu, n_geoms);
+    const bool small_m_opt = tripi_tnpu_small_m_enabled();
+    fprintf(stderr, "[tripi-build-tnpu] Building TNPU0002 (%s, fmt=%s, %dL, H=%d, ff_npu=%d, attn_npu=%d, wo_npu=%d, %d geoms%s)...\n",
+            cache_dir, fstr, nl, H, ff_npu, attn_npu, wo_npu, n_geoms,
+            small_m_opt ? ", small_m=1" : "");
 
     for (int gi = 0; gi < n_geoms; gi++) {
         int m = geom_list[gi];
-        if (m <= 0 || (m > 12 && (m % 24) != 0)) {
+        TriPiTnpuGeomPlan gp;
+        if (tripi_tnpu_select_geom_plan(m, small_m_opt, &gp) != 0) {
             fprintf(stderr, "tripi-build-tnpu: invalid Dense-27B geom M=%d (must be 1..12 or a positive multiple of 24)\n", m);
             tripi_v3_bundle_destroy(b);
             return -1;
         }
-        bool compact = (m <= 12);
-        int nrb    = compact ? 2 : (m / 12);
-        int phys_m = compact ? 24 : m;
-        int iqr    = compact ? ((m + 3) / 4) : 3;
-        int rows_g = compact ? m : 0;
+        bool compact = gp.compact;
+        int nrb      = gp.nrb;
+        int phys_m   = gp.phys_m;
+        int iqr      = gp.iqr;
+        int rows_g   = gp.rows_g;
 
         int an_m = 0, ng_ap_m = 0;
         if (attn_npu > 0 && ng_ap > 0) {
@@ -642,7 +697,7 @@ static int build_dense27b_tnpu(const char *cache_dir, const int *geom_list, int 
         }
         bool has_wo = (wo_npu > 0 && ng_wo > 0 && m >= wo_min_m);
 
-        uint64_t cs_bytes = (uint64_t)nrb * 576ULL * 4ULL;
+        uint64_t cs_bytes = gp.cs_bytes;
         uint64_t a_h_bytes  = (uint64_t)(H / 128)      * (compact ? (uint64_t)(1024 * iqr) : (uint64_t)(nrb * 3072));
         uint64_t a_ff_bytes = (uint64_t)(ff_npu / 128) * (compact ? (uint64_t)(1024 * iqr) : (uint64_t)(nrb * 3072));
 
@@ -2273,16 +2328,19 @@ static int build_gemma4_tnpu(const char *cache_dir, const char *gguf_override,
     int kr_swa = (layers[first_swa_own].vsame  ? 1 : 2) * NKV * HD_SWA;
     int kr_glo = (layers[first_glob_own].vsame ? 1 : 2) * NKV * HD_GLOB;
 
+    const bool g4_small_m_opt = tripi_tnpu_small_m_enabled();
     for (int gi = 0; gi < n_geoms; gi++) {
         int m = geom_list[gi];
-        if (!((m >= 1 && m <= 12) || m == 24 || m == 48)) {
+        TriPiTnpuGeomPlan gp;
+        if (!((m >= 1 && m <= 12) || m == 24 || m == 48) ||
+            tripi_tnpu_select_geom_plan(m, g4_small_m_opt, &gp) != 0) {
             fprintf(stderr, "tripi-build-tnpu: unsupported Gemma-4 geom M=%d\n", m);
             goto fail_g4;
         }
-        int nrb    = (m <= 12) ? 2 : (m / 12);
-        int phys_m = (m <= 12) ? 24 : m;
-        int rows_arg = (m <= 12) ? m : 0;
-        uint64_t cs_bytes = (uint64_t)nrb * 576ULL * 4ULL;
+        int nrb      = gp.nrb;
+        int phys_m   = gp.phys_m;
+        int rows_arg = gp.rows_g;
+        uint64_t cs_bytes = gp.cs_bytes;
 
         G4GeomKernels gk;
         memset(&gk, 0xFF, sizeof(gk));
@@ -3800,6 +3858,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--chunk-m") == 0 && i + 1 < argc) moe_cfg.chunk_m = atoi(argv[++i]);
         else if (strcmp(argv[i], "--no-gm") == 0) use_gm = false;
         else if (strcmp(argv[i], "--split") == 0) split_mode = true;
+        else if (strcmp(argv[i], "--small-m") == 0) setenv("TRIPI_NPU_SMALL_M", "1", 1);
     }
 
     if (self_test) {
@@ -3860,3 +3919,4 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Unknown --mode %s\n", mode);
     return 1;
 }
+#endif /* TRIPI_BUILD_TNPU_TEST_ONLY */

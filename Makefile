@@ -18,11 +18,22 @@ HAS_URING     := $(shell test -f /usr/include/liburing.h && echo 1 || echo 0)
 URING_CFLAGS  := $(if $(filter 1,$(HAS_URING)),-DTRIPI_HAS_LIBURING,)
 URING_LDFLAGS := $(if $(filter 1,$(HAS_URING)),-luring,)
 PATH_DEFS     := -DTRIPI_INSTALL_LIBDIR='"$(LIBDIR)"' -DTRIPI_INSTALL_DATADIR='"$(DATADIR)"'
-BASE_CFLAGS   := -std=gnu11 -O3 -mcpu=cortex-a720+fp16+bf16+i8mm+dotprod -fno-math-errno -pthread -Wall -Wextra -Wno-unused-parameter $(URING_CFLAGS)
+
+# R3 opt-in LTO / PGO build knobs (default OFF; non-LTO/non-PGO build path stays unchanged)
+LTO           ?= 0
+PGO           ?=
+PGO_DIR       ?= $(abspath $(BUILD)/pgo-data)
+LTO_FLAGS     := $(if $(filter 1,$(LTO)),-flto=auto,)
+PGO_CFLAGS    := $(if $(filter gen,$(PGO)),-fprofile-generate=$(PGO_DIR),$(if $(filter use,$(PGO)),-fprofile-use=$(PGO_DIR) -fprofile-correction,))
+PGO_LDFLAGS   := $(if $(filter gen,$(PGO)),-fprofile-generate=$(PGO_DIR),$(if $(filter use,$(PGO)),-fprofile-use=$(PGO_DIR),))
+OPT_IPO_FLAGS := $(LTO_FLAGS) $(PGO_CFLAGS)
+OPT_IPO_LD    := $(LTO_FLAGS) $(PGO_LDFLAGS)
+
+BASE_CFLAGS   := -std=gnu11 -O3 -mcpu=cortex-a720+fp16+bf16+i8mm+dotprod -fno-math-errno -pthread -Wall -Wextra -Wno-unused-parameter $(URING_CFLAGS) $(OPT_IPO_FLAGS)
 CFLAGS        := $(BASE_CFLAGS) $(PATH_DEFS)
 PIC_CFLAGS    := -fPIC -fvisibility=hidden
 RPATH_FLAGS   := -Wl,-rpath,'$$ORIGIN:$$ORIGIN/../lib'
-LDFLAGS       := -lvulkan -ldl -lm -pthread
+LDFLAGS       := $(OPT_IPO_LD) -lvulkan -ldl -lm -pthread
 
 BUILD        := build
 BUILD_SAN    := build-san
@@ -118,7 +129,7 @@ PUB_HDRS := csrc/tripi_version.h csrc/tripi_engine_abi.h csrc/tripi_v2.h csrc/tr
             csrc/tripi_kv.h csrc/tripi_npu.h csrc/tripi_cix.h csrc/tripi_vision.h \
             csrc/tripi_vpu.h
 
-.PHONY: all clean check-version test strict-test bench sanitize install uninstall test-sched-unit test-registry-unit test-abi-smoke test-multi-instance test-npu-core-unit test-r8-unit
+.PHONY: all clean check-version test strict-test bench sanitize install uninstall test-sched-unit test-registry-unit test-abi-smoke test-multi-instance test-npu-core-unit test-r8-unit test-tnpu-small-m
 
 all: check-version $(SPVS) $(LIBS) $(BINS) $(BENCHES)
 
@@ -287,6 +298,14 @@ test-npu-core-unit:
 
 test-r8-unit:
 	bash tests/host/run_r8_unit.sh
+
+# ---- Host-native W3c small-M NPU geometry builder unit test (opt-in) ----
+test-tnpu-small-m:
+	mkdir -p $(BUILD)
+	$(CC) -std=gnu11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -Icsrc \
+	  tests/host/test_tnpu_small_m.c -lm -o $(BUILD)/test_tnpu_small_m
+	./$(BUILD)/test_tnpu_small_m
+	rm -f $(BUILD)/test_tnpu_small_m
 
 # ---- Sanitizer-instrumented build graph (ASan + UBSan) ----
 $(SAN_OBJ)/%.o: csrc/%.c $(SANFLAGS_STAMP) | $(SAN_OBJ)
