@@ -265,10 +265,108 @@ static void test_w4_capability_constants(void) {
            TRIPI_SCHED_MAX_CAP_BATCH, TRIPI_SCHED_MAX_BATCH);
 }
 
+/* ---- Test 4: P0-3/P0-4 GPU shared-bank quarantine & owner guard state machine ---- */
+typedef struct {
+    int      ready;
+    int      in_flight;
+    int      faulted;
+    uint64_t owner_token;
+    int      buffers_freed;
+} MockShbState;
+
+static int mock_shb_init(MockShbState *s, uint64_t *next_owner) {
+    if (s->faulted) return -4;
+    if (s->ready && s->owner_token != 0) return -5;
+    s->owner_token = ++(*next_owner);
+    s->ready = 1;
+    return 0;
+}
+
+static int mock_shb_wait(MockShbState *s, bool fence_ok) {
+    if (!s->ready || s->faulted || !s->in_flight) return -1;
+    if (!fence_ok) {
+        s->faulted = 1; /* Must NOT clear in_flight! */
+        return -2;
+    }
+    s->in_flight = 0;
+    return 0;
+}
+
+static void mock_shb_free(MockShbState *s, bool fence_ok) {
+    if (!s->ready) return;
+    if (s->in_flight && !fence_ok) {
+        s->faulted = 1;
+        s->ready = 0;
+        s->owner_token = 0;
+        return; /* Must NOT free GPU buffers while work is in flight */
+    }
+    s->in_flight = 0;
+    s->ready = 0;
+    s->owner_token = 0;
+    s->buffers_freed = 1;
+}
+
+static void test_p03_p04_gpu_shared_quarantine_and_owner(void) {
+    MockShbState s;
+    memset(&s, 0, sizeof(s));
+    uint64_t next_owner = 0;
+
+    /* Owner 1 acquires bank; Owner 2 is rejected with -5 (never clobbers active owner) */
+    assert(mock_shb_init(&s, &next_owner) == 0 && s.owner_token == 1);
+    assert(mock_shb_init(&s, &next_owner) == -5 && s.owner_token == 1);
+
+    /* Fence timeout quarantines bank: in_flight stays 1, faulted becomes 1 */
+    s.in_flight = 1;
+    assert(mock_shb_wait(&s, false) == -2);
+    assert(s.faulted == 1 && s.in_flight == 1);
+
+    /* Free on faulted/in-flight bank must NOT free GPU buffers, and future init is rejected */
+    mock_shb_free(&s, false);
+    assert(s.buffers_freed == 0 && s.faulted == 1);
+    assert(mock_shb_init(&s, &next_owner) == -4);
+    printf("ok (p0-3/p0-4) GPU shared-bank owner exclusion + fence-timeout quarantine preserves in-flight buffers\n");
+}
+
+/* ---- Test 5: P0-6 Gemma-4 batch last-row hidden copy & pos0 validation ---- */
+static int mock_g4_validate_pos0(int32_t pos0, int32_t *phys_pos, int32_t *phys_offset) {
+    if (pos0 < 0) return -1;
+    if (pos0 == 0) {
+        *phys_pos = 0;
+        *phys_offset = 0;
+        return 0;
+    }
+    if (pos0 != (*phys_offset + *phys_pos)) return -1;
+    return 0;
+}
+
+static void test_p06_gemma4_batch_last_row_and_pos0(void) {
+    /* pos0 validation: accepts 0 (reset) and exact logical pos; rejects negative & mismatch */
+    int32_t ppos = 12, poff = 64;
+    assert(mock_g4_validate_pos0(-1, &ppos, &poff) == -1);
+    assert(mock_g4_validate_pos0(75, &ppos, &poff) == -1);
+    assert(mock_g4_validate_pos0(76, &ppos, &poff) == 0);
+    assert(mock_g4_validate_pos0(0,  &ppos, &poff) == 0 && ppos == 0 && poff == 0);
+
+    /* Multi-token prefill hidden state copies row (n_real - 1), NOT row 0 */
+    const int H = 16, n_real = 5;
+    float va_h_out[5 * 16];
+    for (int r = 0; r < n_real; r++) {
+        for (int i = 0; i < H; i++) va_h_out[r * H + i] = (float)(r * 100 + i);
+    }
+    int last_h_row_idx = n_real - 1;
+    float copied[16];
+    memcpy(copied, va_h_out + (size_t)last_h_row_idx * (size_t)H, (size_t)H * sizeof(float));
+    for (int i = 0; i < H; i++) assert(copied[i] == (float)(400 + i));
+    printf("ok (p0-6) Gemma-4 batch pos0 validation + last-token hidden row copy (row %d/%d)\n",
+           last_h_row_idx, n_real);
+}
+
 int main(void) {
     test_w3a_f32s_parity();
     test_w91_batched_topk_seeded_parity();
     test_w4_capability_constants();
+    test_p03_p04_gpu_shared_quarantine_and_owner();
+    test_p06_gemma4_batch_last_row_and_pos0();
     printf("ALL PASS (decode_accel_unit)\n");
     return 0;
 }

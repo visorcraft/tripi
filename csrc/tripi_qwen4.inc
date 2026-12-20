@@ -3395,8 +3395,16 @@ static void q4_forward_chunk_ex(const int32_t *ids, const float *embeds_opt, int
             q4_run_moe_experts_ex(L, Q4.h_buf, n, top_ids, top_wts, 0, s->NE, Q4.moe_out, 1);
         } else {
             q4_run_moe_experts_ex(L, Q4.h_buf, n, top_ids, top_wts, 0, s->NE, Q4.moe_out, 0);
-            if (gpu_sh) Q4.gpu_sh_wait_add(n, Q4.moe_out);
-            else        q4_add_shared_expert(L, Q4.h_buf, n, Q4.moe_out);
+            if (gpu_sh) {
+                if (Q4.gpu_sh_wait_add(n, Q4.moe_out) != 0) {
+                    fprintf(stderr, "tripi_qwen4: GPU shared-expert wait failed; disabling GPU shared-expert and falling back to CPU\n");
+                    Q4.gpu_sh_submit   = NULL;
+                    Q4.gpu_sh_wait_add = NULL;
+                    q4_add_shared_expert(L, Q4.h_buf, n, Q4.moe_out);
+                }
+            } else {
+                q4_add_shared_expert(L, Q4.h_buf, n, Q4.moe_out);
+            }
         }
 
         // Post-FFN HC combine
@@ -4475,8 +4483,16 @@ void tripi_v2_q4_run_cpu_exps_cur(int layer, int n, const int32_t *top_ids, cons
     if (exp_lo < exp_hi) {
         q4_run_moe_experts(L, Q4.h_buf, n, top_ids, top_wts, exp_lo, exp_hi, Q4.moe_out);
     }
-    if (gpu_sh) Q4.gpu_sh_wait_add(n, Q4.moe_out);
-    else        q4_add_shared_expert(L, Q4.h_buf, n, Q4.moe_out);
+    if (gpu_sh) {
+        if (Q4.gpu_sh_wait_add(n, Q4.moe_out) != 0) {
+            fprintf(stderr, "tripi_qwen4: GPU shared-expert wait failed; disabling GPU shared-expert and falling back to CPU\n");
+            Q4.gpu_sh_submit   = NULL;
+            Q4.gpu_sh_wait_add = NULL;
+            q4_add_shared_expert(L, Q4.h_buf, n, Q4.moe_out);
+        }
+    } else {
+        q4_add_shared_expert(L, Q4.h_buf, n, Q4.moe_out);
+    }
 }
 
 typedef struct {
@@ -5747,8 +5763,16 @@ int tripi_v2_q4_batch_forward(
                       Q4.gpu_sh_submit(l, Q4.h_buf, total_n) == 0);
         memset(Q4.moe_out, 0, (size_t)total_n * H * sizeof(float));
         q4_run_moe_experts(L, Q4.h_buf, total_n, top_ids, top_wts, 0, s->NE, Q4.moe_out);
-        if (gpu_sh) Q4.gpu_sh_wait_add(total_n, Q4.moe_out);
-        else        q4_add_shared_expert(L, Q4.h_buf, total_n, Q4.moe_out);
+        if (gpu_sh) {
+            if (Q4.gpu_sh_wait_add(total_n, Q4.moe_out) != 0) {
+                fprintf(stderr, "tripi_qwen4: GPU shared-expert wait failed; disabling GPU shared-expert and falling back to CPU\n");
+                Q4.gpu_sh_submit   = NULL;
+                Q4.gpu_sh_wait_add = NULL;
+                q4_add_shared_expert(L, Q4.h_buf, total_n, Q4.moe_out);
+            }
+        } else {
+            q4_add_shared_expert(L, Q4.h_buf, total_n, Q4.moe_out);
+        }
         q4_hc_combine(Q4.X_buf, Q4.moe_out, Q4.hc_inj, total_n);
     }
 

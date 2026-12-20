@@ -56,6 +56,7 @@ struct TriPiStreamPolicy {
 
     uint64_t demand_bytes_observed;
     uint64_t admitted_prefetch_bytes;
+    uint64_t pending_unacked_bytes; /* admitted since last sync_stats; reconciled against actual store I/O */
 
     // Per-distance EWMA precision
     double   ewma_prec[TRIPI_STREAM_POLICY_MAX_LOOKAHEAD];
@@ -308,10 +309,20 @@ static double current_demand_bytes(const TriPiStreamPolicy *pol) {
     return (double)(dem + pol->cfg.bootstrap_demand_bytes);
 }
 
+static uint64_t current_issued_prefetch_bytes(const TriPiStreamPolicy *pol) {
+    if (pol->has_store_stats) {
+        uint64_t issued = (pol->store_pf_req_bytes > 0)
+            ? pol->store_pf_req_bytes
+            : (pol->store_pf_issued * (uint64_t)pol->cfg.expert_bytes);
+        return issued + pol->pending_unacked_bytes;
+    }
+    return pol->admitted_prefetch_bytes;
+}
+
 static double current_read_amp_ratio(const TriPiStreamPolicy *pol, uint64_t extra_bytes) {
     double dem = current_demand_bytes(pol);
     if (dem <= 0.0) return 0.0;
-    return (double)(pol->admitted_prefetch_bytes + extra_bytes) / dem;
+    return (double)(current_issued_prefetch_bytes(pol) + extra_bytes) / dem;
 }
 
 static int fg_wait_over_budget(const TriPiStreamPolicy *pol) {
@@ -345,6 +356,7 @@ void tripi_stream_policy_sync_stats(
 ) {
     if (!pol || !st) return;
     pol->has_store_stats        = 1;
+    pol->pending_unacked_bytes  = 0; /* reconciled against actual store issued/completed I/O bytes */
     pol->store_cache_hits       = st->cache_hits;
     pol->store_cache_misses     = st->cache_misses;
     pol->store_io_stall_ns      = st->io_stall_ns;
@@ -546,6 +558,7 @@ int tripi_stream_policy_admit(
             out_admitted[admitted++] = *c;
             pol->admit_accepted++;
             pol->admitted_prefetch_bytes += exp_b;
+            pol->pending_unacked_bytes   += exp_b;
         }
         return admitted;
     }
@@ -659,6 +672,7 @@ int tripi_stream_policy_admit(
         out_admitted[admitted++] = *c;
         pol->admit_accepted++;
         pol->admitted_prefetch_bytes += exp_b;
+        pol->pending_unacked_bytes   += exp_b;
     }
 
     return admitted;
@@ -848,10 +862,16 @@ void tripi_stream_policy_get_stats(const TriPiStreamPolicy *pol, TriPiStreamPoli
     out->reject_qd_cap           = pol->reject_qd_cap;
     out->reprobes_issued         = pol->reprobes_issued;
 
-    out->demand_bytes_observed   = pol->demand_bytes_observed;
-    out->admitted_prefetch_bytes = pol->admitted_prefetch_bytes;
-    out->read_amp_ratio          = (pol->demand_bytes_observed > 0)
-        ? ((double)pol->admitted_prefetch_bytes / (double)pol->demand_bytes_observed) : 0.0;
+    uint64_t eff_pf_bytes = current_issued_prefetch_bytes(pol);
+    uint64_t eff_dem_bytes = pol->demand_bytes_observed;
+    if (pol->has_store_stats && pol->store_cache_misses > 0) {
+        uint64_t miss_b = pol->store_cache_misses * (uint64_t)pol->cfg.expert_bytes;
+        if (miss_b > eff_dem_bytes) eff_dem_bytes = miss_b;
+    }
+    out->demand_bytes_observed   = eff_dem_bytes;
+    out->admitted_prefetch_bytes = eff_pf_bytes;
+    out->read_amp_ratio          = (eff_dem_bytes > 0)
+        ? ((double)eff_pf_bytes / (double)eff_dem_bytes) : 0.0;
 
     out->late_bytes              = pol->store_late_bytes;
     out->wasted_bytes            = pol->store_wasted_bytes;
