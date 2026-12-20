@@ -689,35 +689,20 @@ static VPipe v4_mk_vpipe_only(const char *spv_path, int n_bind, uint32_t pc_byte
     return p;
 }
 
-void tripi_gpu_shared_bank_free(void) {
-    pthread_mutex_lock(&g_shb_mu);
-    if (!G_SHB.ready) {
-        pthread_mutex_unlock(&g_shb_mu);
-        return;
-    }
+static void v4_gpu_shared_bank_destroy_locked(void) {
     if (S.vk_ready) {
-        if (G_SHB.in_flight && G_SHB.fence) {
-            VkResult wr = vkWaitForFences(S.dev, 1, &G_SHB.fence, VK_TRUE, 5000000000ULL);
-            if (wr != VK_SUCCESS) {
-                /* Fence timed out or failed: GPU work may still reference buffers.
-                 * Quarantine permanently instead of freeing in-flight GPU memory! */
-                G_SHB.faulted = 1;
-                G_SHB.ready = 0;
-                G_SHB.owner_token = 0;
-                pthread_mutex_unlock(&g_shb_mu);
-                return;
-            }
-            G_SHB.in_flight = 0;
+        if (G_SHB.cb && S.pool) {
+            vkFreeCommandBuffers(S.dev, S.pool, 1, &G_SHB.cb);
+            G_SHB.cb = VK_NULL_HANDLE;
         }
-        if (G_SHB.faulted) {
-            G_SHB.ready = 0;
-            G_SHB.owner_token = 0;
-            pthread_mutex_unlock(&g_shb_mu);
-            return;
+        if (G_SHB.fence) {
+            vkDestroyFence(S.dev, G_SHB.fence, NULL);
+            G_SHB.fence = VK_NULL_HANDLE;
         }
-        vkDeviceWaitIdle(S.dev);
-        if (G_SHB.fence) vkDestroyFence(S.dev, G_SHB.fence, NULL);
-        if (G_SHB.dpool) vkDestroyDescriptorPool(S.dev, G_SHB.dpool, NULL);
+        if (G_SHB.dpool) {
+            vkDestroyDescriptorPool(S.dev, G_SHB.dpool, NULL);
+            G_SHB.dpool = VK_NULL_HANDLE;
+        }
         v4_free_vpipe(&G_SHB.p_gu);
         v4_free_vpipe(&G_SHB.p_sw);
         v4_free_vpipe(&G_SHB.p_dn);
@@ -733,6 +718,58 @@ void tripi_gpu_shared_bank_free(void) {
         free(G_SHB.gate_inp[l]);
     }
     memset(&G_SHB, 0, sizeof(G_SHB));
+}
+
+static void v4_gpu_shared_bank_free_locked(void) {
+    if (!G_SHB.ready) return;
+    if (S.vk_ready) {
+        if (G_SHB.in_flight && G_SHB.fence) {
+            VkResult wr = vkWaitForFences(S.dev, 1, &G_SHB.fence, VK_TRUE, 5000000000ULL);
+            if (wr != VK_SUCCESS) {
+                /* Fence timed out or failed: GPU work may still reference buffers.
+                 * Quarantine permanently instead of freeing in-flight GPU memory! */
+                G_SHB.faulted = 1;
+                G_SHB.ready = 0;
+                G_SHB.owner_token = 0;
+                return;
+            }
+            G_SHB.in_flight = 0;
+        }
+        if (G_SHB.faulted) {
+            G_SHB.ready = 0;
+            G_SHB.owner_token = 0;
+            return;
+        }
+        vkDeviceWaitIdle(S.dev);
+    }
+    v4_gpu_shared_bank_destroy_locked();
+}
+
+uint64_t tripi_gpu_shared_bank_owner(void) {
+    pthread_mutex_lock(&g_shb_mu);
+    uint64_t tok = G_SHB.owner_token;
+    pthread_mutex_unlock(&g_shb_mu);
+    return tok;
+}
+
+void tripi_gpu_shared_bank_free_owned(uint64_t owner_token) {
+    pthread_mutex_lock(&g_shb_mu);
+    if (owner_token == 0 || !G_SHB.ready || owner_token != G_SHB.owner_token) {
+        pthread_mutex_unlock(&g_shb_mu);
+        return;
+    }
+    v4_gpu_shared_bank_free_locked();
+    pthread_mutex_unlock(&g_shb_mu);
+}
+
+void tripi_gpu_shared_bank_free(void) {
+    pthread_mutex_lock(&g_shb_mu);
+    /* Refuse to tear down an active engine's shared-expert bank from global CIX shutdown! */
+    if (!G_SHB.ready || G_SHB.owner_token != 0) {
+        pthread_mutex_unlock(&g_shb_mu);
+        return;
+    }
+    v4_gpu_shared_bank_free_locked();
     pthread_mutex_unlock(&g_shb_mu);
 }
 
@@ -802,8 +839,7 @@ int tripi_gpu_shared_bank_init(
         .poolSizeCount = 1, .pPoolSizes = &ps,
     };
     if (vkCreateDescriptorPool(S.dev, &dpci, NULL, &G_SHB.dpool) != VK_SUCCESS) {
-        pthread_mutex_unlock(&g_shb_mu);
-        return -1;
+        goto init_fail;
     }
 
     for (uint32_t l = 0; l < n_layers; l++) {
@@ -812,8 +848,7 @@ int tripi_gpu_shared_bank_init(
             .descriptorPool = G_SHB.dpool, .descriptorSetCount = 1, .pSetLayouts = &G_SHB.p_gu.dsl,
         };
         if (vkAllocateDescriptorSets(S.dev, &ai_gu, &G_SHB.ds_gu[l]) != VK_SUCCESS) {
-            pthread_mutex_unlock(&g_shb_mu);
-            return -1;
+            goto init_fail;
         }
         VkDescriptorBufferInfo bi_gu[8] = {
             { G_SHB.b_wgq.buf, l * G_SHB.str_wq_gu, sz_wq_gu },
@@ -840,8 +875,7 @@ int tripi_gpu_shared_bank_init(
             .descriptorPool = G_SHB.dpool, .descriptorSetCount = 1, .pSetLayouts = &G_SHB.p_dn.dsl,
         };
         if (vkAllocateDescriptorSets(S.dev, &ai_dn, &G_SHB.ds_dn[l]) != VK_SUCCESS) {
-            pthread_mutex_unlock(&g_shb_mu);
-            return -1;
+            goto init_fail;
         }
         VkDescriptorBufferInfo bi_dn[6] = {
             { G_SHB.b_wdq.buf, l * G_SHB.str_wq_dn, sz_wq_dn },
@@ -867,19 +901,24 @@ int tripi_gpu_shared_bank_init(
         .commandPool = S.pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1,
     };
     if (vkAllocateCommandBuffers(S.dev, &cbai, &G_SHB.cb) != VK_SUCCESS) {
-        pthread_mutex_unlock(&g_shb_mu);
-        return -1;
+        goto init_fail;
     }
     VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     if (vkCreateFence(S.dev, &fci, NULL, &G_SHB.fence) != VK_SUCCESS) {
-        pthread_mutex_unlock(&g_shb_mu);
-        return -1;
+        goto init_fail;
     }
     G_SHB.owner_token = ++g_shb_next_owner;
+    if (G_SHB.owner_token == 0) G_SHB.owner_token = ++g_shb_next_owner;
     G_SHB.faulted = 0;
     G_SHB.ready = 1;
     pthread_mutex_unlock(&g_shb_mu);
     return 0;
+
+init_fail:
+    /* Cleanly destroy all partially allocated Vulkan resources on error exit (zero leaks) */
+    v4_gpu_shared_bank_destroy_locked();
+    pthread_mutex_unlock(&g_shb_mu);
+    return -1;
 }
 
 static int v4_gpu_shared_bank_set_layer_impl(
