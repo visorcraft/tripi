@@ -379,7 +379,7 @@ void tripi_stream_policy_sync_stats(
     if (observed_io_stall_frac >= 0.0) {
         pol->io_stall_frac = clamp_d(observed_io_stall_frac, 0.0, 1.0);
     } else if (tot_acc >= 32) {
-        // Infer stall regime conservatively from miss rate when wall-time stall isn't supplied
+        // Fallback proxy only when caller has not supplied a measured exposed stall fraction
         double miss_rate = 1.0 - pol->cache_hit_rate;
         pol->io_stall_frac = clamp_d(miss_rate * 2.5, 0.0, 1.0);
     }
@@ -565,7 +565,6 @@ int tripi_stream_policy_admit(
 
     const int high_hit = is_high_hit_regime(pol);
     const int fg_over  = fg_wait_over_budget(pol);
-    const double miss_prob = clamp_d(1.0 - pol->cache_hit_rate, 0.0, 1.0);
     const double bw_read_ns = ((double)exp_b / (pol->cfg.nvme_bw_gbps * 1e9)) * 1e9;
     const double read_ns = (pol->avg_read_ns > 0.0) ? pol->avg_read_ns : bw_read_ns;
     const double res_wait_ns = clamp_d(pol->avg_residual_wait_ns, 0.0, read_ns);
@@ -652,8 +651,9 @@ int tripi_stream_policy_admit(
             p_eff = 0.5 * p_cand + 0.5 * pol->ewma_prec[di];
         }
 
-        double stall_saved_ns = p_eff * miss_prob * (read_ns - res_wait_ns);
-        if (stall_saved_ns < 0.0) stall_saved_ns = 0.0;
+        /* Conditional on non-residency (resident experts incur zero I/O in tripi_stream_prefetch):
+         * expected exposed stall saved vs wasted bandwidth + cache eviction cost. */
+        double stall_saved_ns = p_eff * fmax(0.0, read_ns - res_wait_ns);
         double wasted_bw_ns = (1.0 - p_eff) * bw_read_ns;
         double eviction_cost_ns = pol->cfg.eviction_cost_weight * (1.0 - p_eff) * cache_pressure * read_ns;
         double net_benefit_ns = stall_saved_ns - wasted_bw_ns - eviction_cost_ns;
@@ -753,7 +753,7 @@ static int predict_step_transitions(
     return np;
 }
 
-int tripi_stream_policy_plan_lookahead(
+int tripi_stream_policy_plan_lookahead_filtered(
     TriPiStreamPolicy *pol,
     int32_t cur_layer,
     const int32_t *cur_ids,
@@ -761,6 +761,8 @@ int tripi_stream_policy_plan_lookahead(
     const int32_t *early_l1_ids,
     const float *early_l1_probs,
     int32_t n_early_l1,
+    TriPiStreamResidentFn is_resident_fn,
+    const void *res_ctx,
     TriPiPrefetchCandidate *out_admitted,
     int max_out
 ) {
@@ -834,7 +836,33 @@ int tripi_stream_policy_plan_lookahead(
     }
 
     if (n_prop == 0) return 0;
+    if (is_resident_fn) {
+        int nf = 0;
+        for (int i = 0; i < n_prop; i++) {
+            if (is_resident_fn(res_ctx, proposed[i].target_layer, proposed[i].expert_id)) continue;
+            proposed[nf++] = proposed[i];
+        }
+        n_prop = nf;
+        if (n_prop == 0) return 0;
+    }
     return tripi_stream_policy_admit(pol, proposed, n_prop, out_admitted, max_out);
+}
+
+int tripi_stream_policy_plan_lookahead(
+    TriPiStreamPolicy *pol,
+    int32_t cur_layer,
+    const int32_t *cur_ids,
+    int32_t cur_k,
+    const int32_t *early_l1_ids,
+    const float *early_l1_probs,
+    int32_t n_early_l1,
+    TriPiPrefetchCandidate *out_admitted,
+    int max_out
+) {
+    return tripi_stream_policy_plan_lookahead_filtered(
+        pol, cur_layer, cur_ids, cur_k, early_l1_ids, early_l1_probs, n_early_l1,
+        NULL, NULL, out_admitted, max_out
+    );
 }
 
 void tripi_stream_policy_get_stats(const TriPiStreamPolicy *pol, TriPiStreamPolicyStats *out) {
@@ -925,6 +953,23 @@ void tripi_stream_policy_recommend_ple(
     out->expected_gain_frac = expected_gain;
     out->estimated_rss_gib  = est_rss_gib;
 
+    /* Minimum-row safety floor on effective power-of-2 bucket capacity (accounting for
+     * PleCacheEntry metadata = 8B/row and pow2 rounding in tripi_stream_ple_init), even if forced. */
+    uint64_t entry_sz = (uint64_t)in->ple_row_bytes + 8ULL;
+    uint64_t eff_buckets = 0;
+    if (capped_bytes >= entry_sz && entry_sz > 0) {
+        uint64_t raw_nb = capped_bytes / entry_sz;
+        uint64_t p2 = 1;
+        while ((p2 << 1) <= raw_nb && p2 < (1ULL << 24)) p2 <<= 1;
+        eff_buckets = p2;
+    }
+    if (eff_buckets < 64ULL) {
+        out->admit_cache = 0;
+        out->recommended_cache_bytes = 0;
+        out->reason = "ram_constrained";
+        return;
+    }
+
     if (in->force_enable) {
         out->admit_cache = 1;
         out->recommended_cache_bytes = capped_bytes;
@@ -938,12 +983,6 @@ void tripi_stream_policy_recommend_ple(
 
     // Resident mode with negligible PLE I/O (e.g. Qwen4-35B-RCO: +0.52 GiB RSS for 0.3% gain)
     double gain_per_gib = expected_gain / est_rss_gib;
-    if (capped_bytes < (uint64_t)in->ple_row_bytes * 64ULL) {
-        out->admit_cache = 0;
-        out->recommended_cache_bytes = 0;
-        out->reason = "ram_constrained";
-        return;
-    }
     if (gain_per_gib < min_gain_per_gib) {
         out->admit_cache = 0;
         out->recommended_cache_bytes = 0;

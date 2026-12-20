@@ -56,6 +56,31 @@
 #ifndef TRIPI_SPEC_ECON_PROBE_PASSES
 #define TRIPI_SPEC_ECON_PROBE_PASSES 2   /* speculative passes pooled into one sample by a re-probe */
 #endif
+#ifndef TRIPI_SPEC_ECON_MAX_CANDS
+#define TRIPI_SPEC_ECON_MAX_CANDS 6      /* max candidate draft widths including k=0 (plain) */
+#endif
+#ifndef TRIPI_SPEC_ECON_ADAPT_HYST_MARGIN
+#define TRIPI_SPEC_ECON_ADAPT_HYST_MARGIN 0.05 /* 5% committed-tok/ms gain required to switch width */
+#endif
+#ifndef TRIPI_SPEC_ECON_ADAPT_MIN_HOLD
+#define TRIPI_SPEC_ECON_ADAPT_MIN_HOLD 6u /* minimum passes on current width before switching */
+#endif
+#ifndef TRIPI_SPEC_ECON_ADAPT_CALIB_PASSES
+#define TRIPI_SPEC_ECON_ADAPT_CALIB_PASSES 2 /* passes per non-zero candidate during calibration/re-probe */
+#endif
+#ifndef TRIPI_SPEC_ECON_ADAPT_REPROBE_MIN
+#define TRIPI_SPEC_ECON_ADAPT_REPROBE_MIN 32u
+#endif
+#ifndef TRIPI_SPEC_ECON_ADAPT_REPROBE_MAX
+#define TRIPI_SPEC_ECON_ADAPT_REPROBE_MAX 256u
+#endif
+
+typedef struct {
+    int      k;           /* draft width: 0 = plain M=1 step, 1..15 = draft k tokens */
+    double   ema_ms;      /* token-weighted EWMA of pass wall ms */
+    double   ema_tok;     /* token-weighted EWMA of committed tokens per pass */
+    uint32_t samples;     /* measured passes recorded at this width */
+} TriPiSpecWidthArm;
 
 typedef enum {
     TRIPI_SPEC_ECON_NEUTRAL = 0,
@@ -86,11 +111,257 @@ typedef struct {
     uint64_t reprobes;                /* re-probes started: first speculative pass after each backoff window */
     uint64_t off_events;              /* times the strategy was turned off (on -> off transitions) */
     double   last_ratio_x1000;        /* 1000 x spec ms/token / plain ms at the last verdict (0 if no reference) */
+    /* Multi-width adaptive draft-width state (k = 0..4, maximizing committed tokens / ms) */
+    bool              adaptive_k;
+    int               n_cands;
+    int               active_idx;
+    int               probe_idx;      /* >= 0 while probing another width, -1 otherwise */
+    int               probe_rem;      /* passes remaining in current probe */
+    int               probe_rr;       /* round-robin cursor for periodic re-probes */
+    int               calib_idx;      /* initial calibration sweep index (0..n_cands) */
+    int               calib_rem;      /* passes remaining for calib_idx */
+    uint32_t          steps_since_switch;
+    uint32_t          steps_since_reprobe;
+    uint32_t          reprobe_interval;
+    uint64_t          width_switches;
+    TriPiSpecWidthArm cands[TRIPI_SPEC_ECON_MAX_CANDS];
 } TriPiSpecEcon;
 
 /* Clear all state (on, no window, spacing = GAP_MIN, warm-up + calibration pending). */
 static inline void tripi_spec_econ_reset(TriPiSpecEcon *e) {
-    *e = (TriPiSpecEcon){ .gap = TRIPI_SPEC_ECON_GAP_MIN, .warmup = TRIPI_SPEC_ECON_WARMUP_PASSES };
+    *e = (TriPiSpecEcon){
+        .gap = TRIPI_SPEC_ECON_GAP_MIN,
+        .warmup = TRIPI_SPEC_ECON_WARMUP_PASSES,
+        .probe_idx = -1,
+        .reprobe_interval = TRIPI_SPEC_ECON_ADAPT_REPROBE_MIN,
+    };
+}
+
+/* Initialize multi-width adaptive draft-width selection over a bounded candidate set (always includes k=0).
+ * Candidates are deduplicated and sorted ascending; initial_k selects the starting width for warmup. */
+static inline void tripi_spec_econ_init_widths(TriPiSpecEcon *e, const int *cands, int n_cands, int initial_k) {
+    tripi_spec_econ_reset(e);
+    int tmp[TRIPI_SPEC_ECON_MAX_CANDS];
+    int cnt = 0;
+    tmp[cnt++] = 0; /* always include plain decode k=0 */
+    if (cands && n_cands > 0) {
+        for (int i = 0; i < n_cands && cnt < TRIPI_SPEC_ECON_MAX_CANDS; i++) {
+            int k = cands[i];
+            if (k <= 0 || k > 15) continue;
+            bool dup = false;
+            for (int j = 0; j < cnt; j++) {
+                if (tmp[j] == k) { dup = true; break; }
+            }
+            if (!dup) tmp[cnt++] = k;
+        }
+    }
+    /* Insertion sort ascending */
+    for (int i = 1; i < cnt; i++) {
+        int v = tmp[i], j = i - 1;
+        while (j >= 0 && tmp[j] > v) { tmp[j + 1] = tmp[j]; j--; }
+        tmp[j + 1] = v;
+    }
+    e->adaptive_k = (cnt >= 2);
+    e->n_cands = cnt;
+    e->active_idx = (cnt > 1) ? (cnt - 1) : 0;
+    for (int i = 0; i < cnt; i++) {
+        e->cands[i].k = tmp[i];
+        e->cands[i].ema_ms = 0.0;
+        e->cands[i].ema_tok = 0.0;
+        e->cands[i].samples = 0;
+        if (tmp[i] == initial_k) e->active_idx = i;
+    }
+    e->calib_idx = 0;
+    e->calib_rem = 1; /* 1 pass for k=0 plain calibration */
+    e->probe_idx = -1;
+    e->probe_rem = 0;
+    e->probe_rr = 0;
+    e->steps_since_switch = 0;
+    e->steps_since_reprobe = 0;
+    e->reprobe_interval = TRIPI_SPEC_ECON_ADAPT_REPROBE_MIN;
+    e->width_switches = 0;
+}
+
+static inline double tripi_spec_econ_arm_tps(const TriPiSpecWidthArm *arm) {
+    if (!arm || arm->samples == 0 || arm->ema_ms <= 0.0 || arm->ema_tok <= 0.0) return 0.0;
+    return arm->ema_tok / arm->ema_ms; /* committed tokens per ms */
+}
+
+static inline int tripi_spec_econ_find_width(const TriPiSpecEcon *e, int k) {
+    for (int i = 0; i < e->n_cands; i++) {
+        if (e->cands[i].k == k) return i;
+    }
+    return -1;
+}
+
+/* Select the draft width k (0 = plain M=1 step, >0 = draft k tokens) for the next decode iteration.
+ * Only used when e->adaptive_k is true. */
+static inline int tripi_spec_econ_select_k(TriPiSpecEcon *e) {
+    if (!e->adaptive_k || e->n_cands <= 0) return 0;
+    if (e->warmup > 0) {
+        e->warmup--;
+        return e->cands[e->active_idx].k;
+    }
+    if (e->calib_idx < e->n_cands) {
+        int k = e->cands[e->calib_idx].k;
+        if (k == 0) e->skipped_steps++;
+        return k;
+    }
+    if (e->probe_idx >= 0 && e->probe_rem > 0) {
+        int k = e->cands[e->probe_idx].k;
+        if (k == 0) e->skipped_steps++;
+        return k;
+    }
+    if (e->steps_since_reprobe >= e->reprobe_interval &&
+        e->steps_since_switch >= TRIPI_SPEC_ECON_ADAPT_MIN_HOLD &&
+        e->n_cands > 1) {
+        /* Pick next non-active candidate round-robin */
+        int cand = e->probe_rr % e->n_cands;
+        if (cand == e->active_idx) cand = (cand + 1) % e->n_cands;
+        e->probe_rr = (cand + 1) % e->n_cands;
+        e->probe_idx = cand;
+        e->probe_rem = (e->cands[cand].k == 0) ? 1 : TRIPI_SPEC_ECON_ADAPT_CALIB_PASSES;
+        e->steps_since_reprobe = 0;
+        /* Reset probed arm's EWMA lightly? Keep fresh sample weight via probe accumulator */
+        e->cands[cand].ema_ms = 0.0;
+        e->cands[cand].ema_tok = 0.0;
+        e->cands[cand].samples = 0;
+        e->reprobes++;
+        int k = e->cands[cand].k;
+        if (k == 0) e->skipped_steps++;
+        return k;
+    }
+    int k = e->cands[e->active_idx].k;
+    if (k == 0) e->skipped_steps++;
+    return k;
+}
+
+static inline int tripi_spec_econ_active_k(const TriPiSpecEcon *e) {
+    if (!e->adaptive_k || e->n_cands <= 0) return 0;
+    return e->cands[e->active_idx].k;
+}
+
+/* Record the wall time (ms) and committed tokens for a pass executed at draft width k (0 = plain).
+ * Updates per-width committed-token/ms EWMAs, advances calibration/re-probes, and applies hysteresis. */
+static inline void tripi_spec_econ_note_width_pass(TriPiSpecEcon *e, int k, double pass_ms, int n_committed) {
+    if (!e->adaptive_k || e->n_cands <= 0) return;
+    if (n_committed < 1) n_committed = 1;
+    if (pass_ms < 1e-6) pass_ms = 1e-6;
+    if (k == 0) {
+        e->ema_plain_ms = (e->ema_plain_ms <= 0.0) ? pass_ms : (0.8 * e->ema_plain_ms + 0.2 * pass_ms);
+        e->plain_steps_since_probe++;
+    } else {
+        e->passes++;
+        e->committed += (uint64_t)n_committed;
+        e->plain_steps_since_probe = 0;
+    }
+    /* Ignore cold warmup pass before calibration begins */
+    if (e->calib_idx == 0 && e->calib_rem == 1 && e->cands[0].samples == 0 && k != 0) {
+        return;
+    }
+    int idx = tripi_spec_econ_find_width(e, k);
+    if (idx < 0) return;
+    TriPiSpecWidthArm *arm = &e->cands[idx];
+    const double alpha = (k == 0) ? 0.20 : 0.25;
+    arm->ema_ms  = (arm->samples == 0) ? pass_ms             : ((1.0 - alpha) * arm->ema_ms  + alpha * pass_ms);
+    arm->ema_tok = (arm->samples == 0) ? (double)n_committed : ((1.0 - alpha) * arm->ema_tok + alpha * (double)n_committed);
+    arm->samples++;
+
+    if (e->ema_plain_ms > 0.0 && k > 0) {
+        double tok_ms = arm->ema_ms / arm->ema_tok;
+        e->last_ratio_x1000 = 1000.0 * tok_ms / e->ema_plain_ms;
+    }
+
+    /* 1. Initial calibration sweep across all candidates */
+    if (e->calib_idx < e->n_cands && idx == e->calib_idx) {
+        if (e->calib_rem > 0) e->calib_rem--;
+        if (e->calib_rem <= 0) {
+            e->calib_idx++;
+            if (e->calib_idx < e->n_cands) {
+                e->calib_rem = (e->cands[e->calib_idx].k == 0) ? 1 : TRIPI_SPEC_ECON_ADAPT_CALIB_PASSES;
+            } else {
+                /* Sweep complete: pick argmax committed tokens / ms */
+                int best = 0;
+                double best_tps = tripi_spec_econ_arm_tps(&e->cands[0]);
+                for (int i = 1; i < e->n_cands; i++) {
+                    double tps = tripi_spec_econ_arm_tps(&e->cands[i]);
+                    if (tps > best_tps) { best_tps = tps; best = i; }
+                }
+                if (best != e->active_idx) {
+                    if (e->cands[best].k == 0 && e->cands[e->active_idx].k > 0) {
+                        e->off = 1;
+                        e->off_events++;
+                    } else if (e->cands[best].k > 0) {
+                        e->off = 0;
+                    }
+                    e->active_idx = best;
+                    e->width_switches++;
+                } else {
+                    e->off = (e->cands[best].k == 0) ? 1 : 0;
+                }
+                e->steps_since_switch = 0;
+                e->steps_since_reprobe = 0;
+            }
+        }
+        return;
+    }
+
+    /* 2. Periodic re-probe completion */
+    if (e->probe_idx >= 0 && idx == e->probe_idx) {
+        if (e->probe_rem > 0) e->probe_rem--;
+        if (e->probe_rem <= 0) {
+            int p_idx = e->probe_idx;
+            e->probe_idx = -1;
+            double cur_tps  = tripi_spec_econ_arm_tps(&e->cands[e->active_idx]);
+            double cand_tps = tripi_spec_econ_arm_tps(&e->cands[p_idx]);
+            if (cand_tps > cur_tps * (1.0 + TRIPI_SPEC_ECON_ADAPT_HYST_MARGIN)) {
+                bool was_plain = (e->cands[e->active_idx].k == 0);
+                bool now_plain = (e->cands[p_idx].k == 0);
+                if (!was_plain && now_plain) { e->off = 1; e->off_events++; }
+                else if (was_plain && !now_plain) { e->off = 0; }
+                e->active_idx = p_idx;
+                e->width_switches++;
+                e->steps_since_switch = 0;
+                e->reprobe_interval = TRIPI_SPEC_ECON_ADAPT_REPROBE_MIN;
+            } else {
+                if (e->reprobe_interval < TRIPI_SPEC_ECON_ADAPT_REPROBE_MAX) {
+                    e->reprobe_interval *= 2u;
+                    if (e->reprobe_interval > TRIPI_SPEC_ECON_ADAPT_REPROBE_MAX) {
+                        e->reprobe_interval = TRIPI_SPEC_ECON_ADAPT_REPROBE_MAX;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    /* 3. Steady-state update on active width: if active width degrades below another known arm by > margin */
+    e->steps_since_switch++;
+    e->steps_since_reprobe++;
+    if (e->steps_since_switch >= TRIPI_SPEC_ECON_ADAPT_MIN_HOLD) {
+        double cur_tps = tripi_spec_econ_arm_tps(&e->cands[e->active_idx]);
+        int best = e->active_idx;
+        double best_tps = cur_tps;
+        for (int i = 0; i < e->n_cands; i++) {
+            if (i == e->active_idx || e->cands[i].samples == 0) continue;
+            double tps = tripi_spec_econ_arm_tps(&e->cands[i]);
+            if (tps > best_tps * (1.0 + TRIPI_SPEC_ECON_ADAPT_HYST_MARGIN)) {
+                best_tps = tps;
+                best = i;
+            }
+        }
+        if (best != e->active_idx) {
+            bool was_plain = (e->cands[e->active_idx].k == 0);
+            bool now_plain = (e->cands[best].k == 0);
+            if (!was_plain && now_plain) { e->off = 1; e->off_events++; }
+            else if (was_plain && !now_plain) { e->off = 0; }
+            e->active_idx = best;
+            e->width_switches++;
+            e->steps_since_switch = 0;
+            e->steps_since_reprobe = 0;
+            e->reprobe_interval = TRIPI_SPEC_ECON_ADAPT_REPROBE_MIN;
+        }
+    }
 }
 
 /* Feed the wall time (ms) of one plain single-token step into the plain EWMA. */

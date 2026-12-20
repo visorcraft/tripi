@@ -436,16 +436,311 @@ static void test_vk_common_error_propagation(void) {
     tripi_vk_ctx_destroy(ctx);
     assert(ms.live_pipes == 0 && ms.live_bufs == 0 && ledger.vk_device_bytes == 0u);
 
+    /* 5. Empty SPIR-V file and NULL-arg error propagation (zero abort) */
+    char empty_spv_path[128];
+    snprintf(empty_spv_path, sizeof(empty_spv_path), "/tmp/tripi_r8_empty_%d.spv", (int)getpid());
+    write_temp_file(empty_spv_path, "", 0);
+    uint32_t *words = NULL;
+    size_t nbytes = 0;
+    assert(tripi_vk_load_spv_file(empty_spv_path, &words, &nbytes, &err) == TRIPI_VK_ERR_SPV_INVALID);
+    assert(words == NULL && nbytes == 0 && err.code == TRIPI_VK_ERR_SPV_INVALID && err.msg[0] != '\0');
+    assert(tripi_vk_load_spv_file(NULL, &words, &nbytes, &err) == TRIPI_VK_ERR_INVALID_ARG);
+    assert(err.code == TRIPI_VK_ERR_INVALID_ARG);
+    unlink(empty_spv_path);
+
     unlink(bad_magic_path);
     unlink(unaligned_path);
     unlink(good_spv_path);
     printf("ok (3) shared Vulkan layer: zero-abort error propagation (NO_VULKAN, NO_DEVICE, OOM, SPV_IO/INVALID, PIPELINE) + ledger\n");
 }
 
+/* ============================================================================
+ * 4. Zero Extra Threads, Exact Reduction Order & Affinity Restoration Tests
+ * ============================================================================ */
+
+static int read_proc_thread_count(void) {
+    FILE *f = fopen("/proc/self/status", "r");
+    if (!f) return -1;
+    char line[256];
+    int threads = -1;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "Threads:", 8) == 0) {
+            threads = atoi(line + 8);
+            break;
+        }
+    }
+    fclose(f);
+    return threads;
+}
+
+typedef struct {
+    TriPiExecutor *ex;
+    const float   *vals;
+    int            n;
+    double         partials[TRIPI_EXEC_MAX_THREADS];
+} ReduceOrderCtx;
+
+static void reduce_order_fn(int tid, int nt, void *p) {
+    ReduceOrderCtx *c = (ReduceOrderCtx *)p;
+    int lo = 0, hi = 0;
+    tripi_executor_split_range(c->ex, tid, nt, c->n, 1, &lo, &hi);
+    double acc = 0.0;
+    for (int i = lo; i < hi; i++) acc += (double)c->vals[i];
+    c->partials[tid] = acc;
+}
+
+static void test_zero_extra_threads_and_reduction_order(void) {
+    /* 1-thread executor spawns 0 worker threads */
+    int t0 = read_proc_thread_count();
+    TriPiExecutorConfig cfg1;
+    tripi_executor_config_default(&cfg1);
+    cfg1.n_threads = 1;
+    TriPiExecutor *ex1 = tripi_executor_create(&cfg1);
+    assert(ex1 != NULL);
+    if (t0 > 0) assert(read_proc_thread_count() == t0);
+    tripi_executor_destroy(ex1);
+
+    /* 4-thread executor spawns exactly 3 worker threads; scaling active threads spawns 0 extra */
+    int t_before = read_proc_thread_count();
+    TriPiExecutorConfig cfg;
+    tripi_executor_config_default(&cfg);
+    cfg.n_threads  = 4;
+    cfg.spin_limit = 100;
+    TriPiExecutor *ex = tripi_executor_create(&cfg);
+    assert(ex != NULL);
+    if (t_before > 0) {
+        assert(read_proc_thread_count() == t_before + 3);
+    }
+
+    /* Deterministic reduction order across phase thread scaling (4 -> 2 -> 1 -> 4) */
+    const int N = 1024;
+    float vals[1024];
+    double ref_sum = 0.0;
+    for (int i = 0; i < N; i++) {
+        vals[i] = (float)(i + 1) * 0.25f;
+        ref_sum += (double)vals[i];
+    }
+
+    const int phases[4] = { 4, 2, 1, 4 };
+    for (int p = 0; p < 4; p++) {
+        int want = phases[p];
+        assert(tripi_executor_set_active_threads(ex, want) == want);
+        if (t_before > 0) {
+            assert(read_proc_thread_count() == t_before + 3);
+        }
+        ReduceOrderCtx rc;
+        memset(&rc, 0, sizeof(rc));
+        rc.ex   = ex;
+        rc.vals = vals;
+        rc.n    = N;
+        tripi_executor_dispatch(ex, reduce_order_fn, &rc);
+        double got = 0.0;
+        for (int tid = 0; tid < want; tid++) got += rc.partials[tid];
+        assert(fabs(got - ref_sum) < 1e-6);
+    }
+
+    tripi_executor_destroy(ex);
+    if (t_before > 0) {
+        assert(read_proc_thread_count() == t_before);
+    }
+    printf("ok (4) zero extra threads across active-phase scaling + exact reduction order\n");
+}
+
+static void *non_owner_restore_fn(void *arg) {
+    TriPiExecutor *ex = (TriPiExecutor *)arg;
+    assert(tripi_executor_restore_caller_affinity(ex) == 0);
+    return NULL;
+}
+
+static void noop_task_fn(int tid, int nt, void *p) {
+    (void)tid; (void)nt; (void)p;
+}
+
+typedef struct {
+    TriPiExecutor *ex;
+    int            cpu_count;
+} NonOwnerPinArg;
+
+static void *non_owner_pin_restore_fn(void *arg) {
+    NonOwnerPinArg *a = (NonOwnerPinArg *)arg;
+    cpu_set_t my_orig;
+    CPU_ZERO(&my_orig);
+    assert(pthread_getaffinity_np(pthread_self(), sizeof(my_orig), &my_orig) == 0);
+    /* Dispatch on a pin_caller=true executor pins this non-owner thread and saves its TLS mask */
+    tripi_executor_dispatch(a->ex, noop_task_fn, NULL);
+    /* Restore must bring back this thread's own original affinity mask (P1-5) */
+    assert(tripi_executor_restore_caller_affinity(a->ex) == 0);
+    cpu_set_t my_after;
+    CPU_ZERO(&my_after);
+    assert(pthread_getaffinity_np(pthread_self(), sizeof(my_after), &my_after) == 0);
+    assert(CPU_EQUAL(&my_orig, &my_after));
+    return NULL;
+}
+
+static void test_caller_affinity_restoration(void) {
+    cpu_set_t orig_set;
+    CPU_ZERO(&orig_set);
+    if (pthread_getaffinity_np(pthread_self(), sizeof(orig_set), &orig_set) != 0) {
+        printf("ok (5) caller affinity restoration (skipped: getaffinity unavailable)\n");
+        return;
+    }
+
+    int first_cpu = -1;
+    int cpu_count = 0;
+    for (int c = 0; c < CPU_SETSIZE; c++) {
+        if (CPU_ISSET(c, &orig_set)) {
+            if (first_cpu < 0) first_cpu = c;
+            cpu_count++;
+        }
+    }
+    assert(first_cpu >= 0);
+
+    TriPiExecutorConfig cfg;
+    tripi_executor_config_default(&cfg);
+    cfg.n_threads  = 2;
+    cfg.pin_caller = false;
+    TriPiExecutor *ex = tripi_executor_create(&cfg);
+    assert(ex != NULL);
+
+    /* Pin caller to first_cpu explicitly (simulating V2Pool / VPOOL caller pinning) */
+    cpu_set_t pinned;
+    CPU_ZERO(&pinned);
+    CPU_SET(first_cpu, &pinned);
+    assert(pthread_setaffinity_np(pthread_self(), sizeof(pinned), &pinned) == 0);
+
+    /* Calling restore from a non-owner thread must be a safe no-op */
+    pthread_t other;
+    assert(pthread_create(&other, NULL, non_owner_restore_fn, ex) == 0);
+    pthread_join(other, NULL);
+
+    if (cpu_count > 1) {
+        cpu_set_t still_pinned;
+        CPU_ZERO(&still_pinned);
+        assert(pthread_getaffinity_np(pthread_self(), sizeof(still_pinned), &still_pinned) == 0);
+        assert(CPU_EQUAL(&pinned, &still_pinned));
+    }
+
+    /* Owner thread explicit restore brings back orig_set */
+    assert(tripi_executor_restore_caller_affinity(ex) == 0);
+    cpu_set_t after_restore;
+    CPU_ZERO(&after_restore);
+    assert(pthread_getaffinity_np(pthread_self(), sizeof(after_restore), &after_restore) == 0);
+    assert(CPU_EQUAL(&orig_set, &after_restore));
+
+    /* Pin again and verify tripi_executor_destroy also restores orig_set */
+    assert(pthread_setaffinity_np(pthread_self(), sizeof(pinned), &pinned) == 0);
+    tripi_executor_destroy(ex);
+    cpu_set_t after_destroy;
+    CPU_ZERO(&after_destroy);
+    assert(pthread_getaffinity_np(pthread_self(), sizeof(after_destroy), &after_destroy) == 0);
+    assert(CPU_EQUAL(&orig_set, &after_destroy));
+
+    /* P1-5: Non-owner thread pinned by pin_caller=true restores its own TLS mask */
+    int pin_cpus[2] = { first_cpu, first_cpu };
+    tripi_executor_config_default(&cfg);
+    cfg.n_threads  = 2;
+    cfg.cpu_ids    = pin_cpus;
+    cfg.pin_caller = true;
+    TriPiExecutor *ex_pin = tripi_executor_create(&cfg);
+    assert(ex_pin != NULL);
+    NonOwnerPinArg npa = { ex_pin, cpu_count };
+    pthread_t other2;
+    assert(pthread_create(&other2, NULL, non_owner_pin_restore_fn, &npa) == 0);
+    pthread_join(other2, NULL);
+    tripi_executor_destroy(ex_pin);
+
+    printf("ok (5) caller affinity restoration: owner-checked + per-thread TLS pin/restore + destroy\n");
+}
+
+/* ============================================================================
+ * 5. Concurrent Multi-Caller Arena + WorkerScratch TSan Stress Test
+ * ============================================================================ */
+
+typedef struct {
+    TriPiExecutor      *ex;
+    TriPiWorkerScratch *ws;
+    size_t              bytes_per_worker;
+    int                 iters;
+    _Atomic uint64_t   *checksum;
+} MultiCallerArenaArg;
+
+typedef struct {
+    TriPiWorkerScratch *ws;
+    size_t              bytes_per_worker;
+    uint8_t             tag;
+    _Atomic uint64_t   *checksum;
+} ArenaRoundCtx;
+
+static void arena_round_fn(int tid, int nt, void *p) {
+    (void)nt;
+    ArenaRoundCtx *c = (ArenaRoundCtx *)p;
+    uint8_t *slice = (uint8_t *)tripi_worker_scratch_ptr(c->ws, tid);
+    assert(slice != NULL);
+    uint8_t v = (uint8_t)(c->tag + tid);
+    memset(slice, v, c->bytes_per_worker);
+    uint64_t acc = 0;
+    for (size_t i = 0; i < c->bytes_per_worker; i++) acc += slice[i];
+    atomic_fetch_add_explicit(c->checksum, acc, memory_order_relaxed);
+}
+
+static void *multi_caller_arena_main(void *arg) {
+    MultiCallerArenaArg *a = (MultiCallerArenaArg *)arg;
+    for (int i = 0; i < a->iters; i++) {
+        ArenaRoundCtx rc = { a->ws, a->bytes_per_worker, (uint8_t)(i + 1), a->checksum };
+        tripi_executor_dispatch(a->ex, arena_round_fn, &rc);
+    }
+    return NULL;
+}
+
+static void test_concurrent_arena_and_executor_tsan(void) {
+    TriPiMemLedger ledger;
+    memset(&ledger, 0, sizeof(ledger));
+
+    TriPiArenaConfig acfg;
+    memset(&acfg, 0, sizeof(acfg));
+    acfg.capacity_bytes = 8192u;
+    acfg.budget_bytes   = 8192u;
+    acfg.category       = TRIPI_ARENA_CAT_ANON_SCRATCH;
+    acfg.ledger         = &ledger;
+
+    TriPiArena *arena = tripi_arena_create(&acfg);
+    assert(arena != NULL);
+    assert(ledger.host_anon_bytes == 8192u);
+
+    TriPiWorkerScratch ws;
+    assert(tripi_arena_alloc_worker_scratch(arena, 4, 256u, true, &ws) == 0);
+
+    TriPiExecutorConfig ecfg;
+    tripi_executor_config_default(&ecfg);
+    ecfg.n_threads  = 4;
+    ecfg.spin_limit = 64;
+    TriPiExecutor *ex = tripi_executor_create(&ecfg);
+    assert(ex != NULL);
+
+    _Atomic uint64_t checksum;
+    atomic_init(&checksum, 0u);
+    MultiCallerArenaArg a1 = { ex, &ws, 256u, 30, &checksum };
+    MultiCallerArenaArg a2 = { ex, &ws, 256u, 30, &checksum };
+    pthread_t t1, t2;
+    assert(pthread_create(&t1, NULL, multi_caller_arena_main, &a1) == 0);
+    assert(pthread_create(&t2, NULL, multi_caller_arena_main, &a2) == 0);
+    pthread_join(t1, NULL);
+    pthread_join(t2, NULL);
+    assert(atomic_load(&checksum) > 0u);
+
+    tripi_executor_destroy(ex);
+    tripi_arena_destroy(arena);
+    assert(ledger.host_anon_bytes == 0u);
+    printf("ok (6) concurrent multi-caller executor + disjoint worker scratch arena (TSan clean)\n");
+}
+
 int main(void) {
     test_executor_core_and_telemetry();
     test_arena_aliasing_budget_and_worker_slices();
     test_vk_common_error_propagation();
-    printf("ALL PASS (r8_runtime_unit: 3/3 groups)\n");
+    test_zero_extra_threads_and_reduction_order();
+    test_caller_affinity_restoration();
+    test_concurrent_arena_and_executor_tsan();
+    printf("ALL PASS (r8_runtime_unit: 6/6 groups)\n");
     return 0;
 }

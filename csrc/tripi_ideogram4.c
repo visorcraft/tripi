@@ -15,6 +15,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "tripi_ideogram4.h"
+#include "tripi_json.h"
 #include "tripi_png.h"
 
 #include <ctype.h>
@@ -982,6 +983,12 @@ static void *i4_linear_worker(void *arg) {
     return NULL;
 }
 
+static inline bool i4_mul_sz(size_t a, size_t b, size_t *out) {
+    if (a != 0u && b > SIZE_MAX / a) return false;
+    *out = a * b;
+    return true;
+}
+
 static void i4_linear_forward(
     const I4Linear *lin,
     const float *x,
@@ -1000,9 +1007,11 @@ static void i4_linear_forward(
     }
     pthread_t *threads = (pthread_t *)malloc((size_t)nt * sizeof(pthread_t));
     I4LinearJob *jobs  = (I4LinearJob *)malloc((size_t)nt * sizeof(I4LinearJob));
-    if (!threads || !jobs) {
+    bool *spawned      = (bool *)calloc((size_t)nt, sizeof(bool));
+    if (!threads || !jobs || !spawned) {
         free(threads);
         free(jobs);
+        free(spawned);
         I4LinearJob job = { lin, x, y, M, 0, N };
         i4_linear_worker(&job);
         return;
@@ -1019,12 +1028,22 @@ static void i4_linear_forward(
         jobs[t].r_start = cur;
         jobs[t].r_end   = cur + cnt;
         cur += cnt;
-        if (t > 0) pthread_create(&threads[t], NULL, i4_linear_worker, &jobs[t]);
+        if (t > 0) {
+            if (pthread_create(&threads[t], NULL, i4_linear_worker, &jobs[t]) == 0) {
+                spawned[t] = true;
+            } else {
+                /* Run synchronously on caller if thread creation fails */
+                i4_linear_worker(&jobs[t]);
+            }
+        }
     }
     i4_linear_worker(&jobs[0]);
-    for (int t = 1; t < nt; t++) pthread_join(threads[t], NULL);
+    for (int t = 1; t < nt; t++) {
+        if (spawned[t]) pthread_join(threads[t], NULL);
+    }
     free(threads);
     free(jobs);
+    free(spawned);
 }
 
 /* =========================================================================
@@ -1680,10 +1699,32 @@ static int i4_load_linear_from_archive(
         }
         size_t n_blocks = 1;
         for (int i = 0; i < tam->ndims; i++) {
-            if (tam->dims[i] <= 0) { i4_set_err(err, err_cap, "invalid NF4 absmax dims for %s", k_w); return -1; }
-            n_blocks *= (size_t)tam->dims[i];
+            if (tam->dims[i] <= 0 || !i4_mul_sz(n_blocks, (size_t)tam->dims[i], &n_blocks)) {
+                i4_set_err(err, err_cap, "invalid NF4 absmax dims for %s", k_w);
+                return -1;
+            }
         }
-        if (n_blocks == 0) { i4_set_err(err, err_cap, "empty NF4 absmax for %s", k_w); return -1; }
+        if (n_blocks == 0 || n_blocks > total_elems) {
+            i4_set_err(err, err_cap, "invalid NF4 absmax block count for %s", k_w);
+            return -1;
+        }
+        char k_qmap[256];
+        snprintf(k_qmap, sizeof(k_qmap), "%s.weight.quant_map", prefix);
+        const I4RawTensor *tqmap = i4_archive_find(ar, k_qmap);
+        if (tqmap) {
+            float *qm = i4_raw_to_f32(tqmap, 16u);
+            if (!qm) {
+                i4_set_err(err, err_cap, "invalid NF4 quant_map for %s (expected 16 entries)", k_w);
+                return -1;
+            }
+            free(qm);
+        }
+        size_t bs_sz = (total_elems + n_blocks - 1u) / n_blocks;
+        size_t covered = 0;
+        if (bs_sz == 0 || bs_sz > (size_t)INT32_MAX || !i4_mul_sz(bs_sz, n_blocks, &covered) || covered < total_elems) {
+            i4_set_err(err, err_cap, "invalid NF4 block geometry for %s", k_w);
+            return -1;
+        }
         lin->dtype = TRIPI_I4_DTYPE_NF4;
         lin->weight = i4_alloc64(need_nf4);
         if (!lin->weight) return -1;
@@ -1691,12 +1732,7 @@ static int i4_load_linear_from_archive(
         lin->nbytes = need_nf4;
         lin->absmax = i4_raw_to_f32(tam, n_blocks);
         if (!lin->absmax) { i4_linear_free(lin); return -1; }
-        lin->blocksize = (int)((total_elems + n_blocks - 1u) / n_blocks);
-        if (lin->blocksize <= 0 || (size_t)lin->blocksize * n_blocks < total_elems) {
-            i4_linear_free(lin);
-            i4_set_err(err, err_cap, "invalid NF4 block geometry for %s", k_w);
-            return -1;
-        }
+        lin->blocksize = (int)bs_sz;
         lin->nbytes += n_blocks * sizeof(float);
     } else if (tw->dtype == I4_RAW_BF16 || tw->dtype == I4_RAW_F16 ||
                tw->dtype == I4_RAW_F32  || tw->dtype == I4_RAW_Q8_0 ||
@@ -1777,10 +1813,14 @@ static int i4_init_synthetic_linear(
  * ========================================================================= */
 
 typedef struct {
-    I4Linear qkv;              /* [3*emb_dim, emb_dim], no bias */
+    bool     split_qkv;        /* true when diffusers to_q/to_k/to_v are loaded instead of fused qkv */
+    I4Linear qkv;              /* [3*emb_dim, emb_dim], no bias (native fused layout) */
+    I4Linear to_q;             /* [emb_dim, emb_dim], no bias (diffusers split layout) */
+    I4Linear to_k;             /* [emb_dim, emb_dim], no bias (diffusers split layout) */
+    I4Linear to_v;             /* [emb_dim, emb_dim], no bias (diffusers split layout) */
     float   *norm_q;           /* [head_dim] */
     float   *norm_k;           /* [head_dim] */
-    I4Linear o;                /* [emb_dim, emb_dim], no bias */
+    I4Linear o;                /* [emb_dim, emb_dim], no bias (o or to_out.0) */
 
     I4Linear w1;               /* [intermediate, emb_dim], no bias */
     I4Linear w2;               /* [emb_dim, intermediate], no bias */
@@ -1826,6 +1866,9 @@ void tripi_i4_dit_free(TriPiIdeogram4Dit *dit) {
         for (int i = 0; i < dit->cfg.num_layers; i++) {
             I4TransformerBlock *b = &dit->layers[i];
             i4_linear_free(&b->qkv);
+            i4_linear_free(&b->to_q);
+            i4_linear_free(&b->to_k);
+            i4_linear_free(&b->to_v);
             free(b->norm_q);
             free(b->norm_k);
             i4_linear_free(&b->o);
@@ -1987,16 +2030,33 @@ TriPiIdeogram4Dit *tripi_i4_dit_load(
     dit->layers = (I4TransformerBlock *)calloc((size_t)cfg->num_layers, sizeof(I4TransformerBlock));
     if (!dit->layers) { i4_archive_close(ar); tripi_i4_dit_free(dit); return NULL; }
 
-    char k[256];
+    char k[256], k_check[256];
     for (int i = 0; i < cfg->num_layers; i++) {
         I4TransformerBlock *b = &dit->layers[i];
-        snprintf(k, sizeof(k), "layers.%d.attention.qkv", i);
-        if (i4_load_linear_from_archive(ar, k, H, 3 * H, false, &b->qkv, &dit->weight_bytes, err, err_cap) != 0) goto fail;
+        snprintf(k_check, sizeof(k_check), "layers.%d.attention.qkv.weight", i);
+        if (i4_archive_find(ar, k_check)) {
+            b->split_qkv = false;
+            snprintf(k, sizeof(k), "layers.%d.attention.qkv", i);
+            if (i4_load_linear_from_archive(ar, k, H, 3 * H, false, &b->qkv, &dit->weight_bytes, err, err_cap) != 0) goto fail;
+        } else {
+            b->split_qkv = true;
+            snprintf(k, sizeof(k), "layers.%d.attention.to_q", i);
+            if (i4_load_linear_from_archive(ar, k, H, H, false, &b->to_q, &dit->weight_bytes, err, err_cap) != 0) goto fail;
+            snprintf(k, sizeof(k), "layers.%d.attention.to_k", i);
+            if (i4_load_linear_from_archive(ar, k, H, H, false, &b->to_k, &dit->weight_bytes, err, err_cap) != 0) goto fail;
+            snprintf(k, sizeof(k), "layers.%d.attention.to_v", i);
+            if (i4_load_linear_from_archive(ar, k, H, H, false, &b->to_v, &dit->weight_bytes, err, err_cap) != 0) goto fail;
+        }
         snprintf(k, sizeof(k), "layers.%d.attention.norm_q.weight", i);
         if (!(b->norm_q = i4_load_vec_f32(ar, k, (size_t)HD, &dit->weight_bytes, err, err_cap))) goto fail;
         snprintf(k, sizeof(k), "layers.%d.attention.norm_k.weight", i);
         if (!(b->norm_k = i4_load_vec_f32(ar, k, (size_t)HD, &dit->weight_bytes, err, err_cap))) goto fail;
-        snprintf(k, sizeof(k), "layers.%d.attention.o", i);
+        snprintf(k_check, sizeof(k_check), "layers.%d.attention.o.weight", i);
+        if (i4_archive_find(ar, k_check)) {
+            snprintf(k, sizeof(k), "layers.%d.attention.o", i);
+        } else {
+            snprintf(k, sizeof(k), "layers.%d.attention.to_out.0", i);
+        }
         if (i4_load_linear_from_archive(ar, k, H, H, false, &b->o, &dit->weight_bytes, err, err_cap) != 0) goto fail;
         snprintf(k, sizeof(k), "layers.%d.feed_forward.w1", i);
         if (i4_load_linear_from_archive(ar, k, H, FF, false, &b->w1, &dit->weight_bytes, err, err_cap) != 0) goto fail;
@@ -2152,16 +2212,38 @@ int tripi_i4_dit_block_forward(
     }
 
     /* 3. QKV projection + split + QK-RMSNorm (eps=1e-5) + 3D MRoPE */
-    i4_linear_forward(&blk->qkv, buf_h, L, qkv, nt);
-    for (int l = 0; l < L; l++) {
-        const float *src = qkv + (size_t)l * (size_t)(3 * H);
-        for (int h = 0; h < NH; h++) {
-            float *qd = q_hm + ((size_t)h * (size_t)L + (size_t)l) * (size_t)HD;
-            float *kd = k_hm + ((size_t)h * (size_t)L + (size_t)l) * (size_t)HD;
-            float *vd = v_hm + ((size_t)h * (size_t)L + (size_t)l) * (size_t)HD;
-            memcpy(qd, src + (size_t)h * (size_t)HD, (size_t)HD * sizeof(float));
-            memcpy(kd, src + (size_t)H + (size_t)h * (size_t)HD, (size_t)HD * sizeof(float));
-            memcpy(vd, src + (size_t)(2 * H) + (size_t)h * (size_t)HD, (size_t)HD * sizeof(float));
+    if (blk->split_qkv) {
+        float *q_buf = qkv;
+        float *k_buf = qkv + (size_t)L * (size_t)H;
+        float *v_buf = qkv + (size_t)2 * (size_t)L * (size_t)H;
+        i4_linear_forward(&blk->to_q, buf_h, L, q_buf, nt);
+        i4_linear_forward(&blk->to_k, buf_h, L, k_buf, nt);
+        i4_linear_forward(&blk->to_v, buf_h, L, v_buf, nt);
+        for (int l = 0; l < L; l++) {
+            const float *qs = q_buf + (size_t)l * (size_t)H;
+            const float *ks = k_buf + (size_t)l * (size_t)H;
+            const float *vs = v_buf + (size_t)l * (size_t)H;
+            for (int h = 0; h < NH; h++) {
+                float *qd = q_hm + ((size_t)h * (size_t)L + (size_t)l) * (size_t)HD;
+                float *kd = k_hm + ((size_t)h * (size_t)L + (size_t)l) * (size_t)HD;
+                float *vd = v_hm + ((size_t)h * (size_t)L + (size_t)l) * (size_t)HD;
+                memcpy(qd, qs + (size_t)h * (size_t)HD, (size_t)HD * sizeof(float));
+                memcpy(kd, ks + (size_t)h * (size_t)HD, (size_t)HD * sizeof(float));
+                memcpy(vd, vs + (size_t)h * (size_t)HD, (size_t)HD * sizeof(float));
+            }
+        }
+    } else {
+        i4_linear_forward(&blk->qkv, buf_h, L, qkv, nt);
+        for (int l = 0; l < L; l++) {
+            const float *src = qkv + (size_t)l * (size_t)(3 * H);
+            for (int h = 0; h < NH; h++) {
+                float *qd = q_hm + ((size_t)h * (size_t)L + (size_t)l) * (size_t)HD;
+                float *kd = k_hm + ((size_t)h * (size_t)L + (size_t)l) * (size_t)HD;
+                float *vd = v_hm + ((size_t)h * (size_t)L + (size_t)l) * (size_t)HD;
+                memcpy(qd, src + (size_t)h * (size_t)HD, (size_t)HD * sizeof(float));
+                memcpy(kd, src + (size_t)H + (size_t)h * (size_t)HD, (size_t)HD * sizeof(float));
+                memcpy(vd, src + (size_t)(2 * H) + (size_t)h * (size_t)HD, (size_t)HD * sizeof(float));
+            }
         }
     }
     i4_rms_norm(q_hm, blk->norm_q, NH * L, HD, 1e-5f, q_hm);
@@ -2421,6 +2503,9 @@ struct TriPiIdeogram4Vae {
     I4VaeUpLevel   up[4];
     I4GroupNorm    norm_out;
     I4Conv2d       conv_out;        /* [3, ch, 3, 3] */
+    float         *bn_mean;         /* optional AutoencoderKLFlux2 bn.running_mean [IC] */
+    float         *bn_std;          /* optional sqrt(bn.running_var + 1e-4) [IC] */
+    int            bn_channels;
 };
 
 static void i4_conv2d_free(I4Conv2d *c) {
@@ -2461,6 +2546,8 @@ void tripi_i4_vae_free(TriPiIdeogram4Vae *vae) {
     }
     i4_gn_free(&vae->norm_out);
     i4_conv2d_free(&vae->conv_out);
+    free(vae->bn_mean);
+    free(vae->bn_std);
     free(vae);
 }
 
@@ -2699,6 +2786,10 @@ TriPiIdeogram4Vae *tripi_i4_vae_create_synthetic(
         i4_set_err(err, err_cap, "invalid VAE config");
         return NULL;
     }
+    if (cfg->ae_scale_factor != TRIPI_I4_DEFAULT_AE_SCALE) {
+        i4_set_err(err, err_cap, "unsupported ae_scale_factor=%d (FLUX.2 KL VAE requires 8)", cfg->ae_scale_factor);
+        return NULL;
+    }
     TriPiIdeogram4Vae *vae = (TriPiIdeogram4Vae *)calloc(1, sizeof(*vae));
     if (!vae) return NULL;
     vae->cfg = *cfg;
@@ -2783,10 +2874,18 @@ static int i4_load_vae_conv2d(
     size_t nw = (size_t)out_ch * (size_t)in_ch * (size_t)k * (size_t)k;
     c->in_ch = in_ch; c->out_ch = out_ch; c->k = k;
     c->weight = i4_raw_to_f32(tw, nw);
-    if (!c->weight) return -1;
+    if (!c->weight) {
+        i4_set_err(err, err_cap, "failed converting VAE conv weight %s / %s (expected %zu elems, out=%d in=%d k=%d)",
+                   nkw, dkw, nw, out_ch, in_ch, k);
+        return -1;
+    }
     if (tbi) {
         c->bias = i4_raw_to_f32(tbi, (size_t)out_ch);
-        if (!c->bias) return -1;
+        if (!c->bias) {
+            i4_set_err(err, err_cap, "failed converting VAE conv bias %s / %s (expected %d elems)",
+                       nkb, dkb, out_ch);
+            return -1;
+        }
     }
     if (tb) *tb += (nw + (tbi ? (size_t)out_ch : 0u)) * sizeof(float);
     return 0;
@@ -2816,7 +2915,10 @@ static int i4_load_vae_gn(
     g->num_groups = i4_effective_groups(ch, groups);
     g->weight = i4_raw_to_f32(tw, (size_t)ch);
     g->bias   = i4_raw_to_f32(tbi, (size_t)ch);
-    if (!g->weight || !g->bias) return -1;
+    if (!g->weight || !g->bias) {
+        i4_set_err(err, err_cap, "failed converting VAE group norm %s / %s (expected %d elems)", nkw, dkw, ch);
+        return -1;
+    }
     if (tb) *tb += (size_t)(2 * ch) * sizeof(float);
     return 0;
 }
@@ -2859,6 +2961,10 @@ TriPiIdeogram4Vae *tripi_i4_vae_load(
 ) {
     TriPiIdeogram4Config local_cfg;
     if (!cfg) { tripi_i4_config_default(&local_cfg); cfg = &local_cfg; }
+    if (cfg->ae_scale_factor != TRIPI_I4_DEFAULT_AE_SCALE) {
+        i4_set_err(err, err_cap, "unsupported ae_scale_factor=%d (FLUX.2 KL VAE requires 8)", cfg->ae_scale_factor);
+        return NULL;
+    }
     I4WeightArchive *ar = i4_archive_open(path, err, err_cap);
     if (!ar) return NULL;
 
@@ -2871,8 +2977,12 @@ TriPiIdeogram4Vae *tripi_i4_vae_load(
     int ng = cfg->vae_num_groups;
     int block_in = ch * cfg->vae_ch_mult[3];
 
-    if (i4_load_vae_conv2d(ar, "decoder.post_quant_conv", "post_quant_conv", cfg->ae_channels, cfg->ae_channels, 1, &vae->post_quant_conv, &vae->weight_bytes, err, err_cap) != 0 ||
-        i4_load_vae_conv2d(ar, "decoder.conv_in", "decoder.conv_in", cfg->ae_channels, block_in, 3, &vae->conv_in, &vae->weight_bytes, err, err_cap) != 0 ||
+    if (i4_find_vae_tensor(ar, "decoder.post_quant_conv.weight", "post_quant_conv.weight")) {
+        if (i4_load_vae_conv2d(ar, "decoder.post_quant_conv", "post_quant_conv", cfg->ae_channels, cfg->ae_channels, 1, &vae->post_quant_conv, &vae->weight_bytes, err, err_cap) != 0) {
+            goto fail;
+        }
+    }
+    if (i4_load_vae_conv2d(ar, "decoder.conv_in", "decoder.conv_in", cfg->ae_channels, block_in, 3, &vae->conv_in, &vae->weight_bytes, err, err_cap) != 0 ||
         i4_load_vae_resblock(ar, "decoder.mid.block_1", "decoder.mid_block.resnets.0", block_in, block_in, ng, &vae->mid_block_1, &vae->weight_bytes, err, err_cap) != 0) {
         goto fail;
     }
@@ -2914,6 +3024,37 @@ TriPiIdeogram4Vae *tripi_i4_vae_load(
         goto fail;
     }
 
+    /* Optional AutoencoderKLFlux2 batch-norm latent denormalization stats (bn.running_mean / bn.running_var) */
+    {
+        const I4RawTensor *t_bm = i4_archive_find(ar, "bn.running_mean");
+        const I4RawTensor *t_bv = i4_archive_find(ar, "bn.running_var");
+        if ((t_bm != NULL) != (t_bv != NULL)) {
+            i4_set_err(err, err_cap, "incomplete VAE batch-norm pair (bn.running_mean / bn.running_var)");
+            goto fail;
+        }
+        if (t_bm && t_bv) {
+            if (cfg->in_channels <= 0) {
+                i4_set_err(err, err_cap, "invalid in_channels=%d for VAE batch-norm", cfg->in_channels);
+                goto fail;
+            }
+            float *bm = i4_raw_to_f32(t_bm, (size_t)cfg->in_channels);
+            float *bv = i4_raw_to_f32(t_bv, (size_t)cfg->in_channels);
+            if (!bm || !bv) {
+                free(bm);
+                free(bv);
+                i4_set_err(err, err_cap, "failed to load VAE bn.running_mean / bn.running_var");
+                goto fail;
+            }
+            for (int c = 0; c < cfg->in_channels; c++) {
+                bv[c] = sqrtf(bv[c] > 0.0f ? (bv[c] + 1e-4f) : 1e-4f);
+            }
+            vae->bn_mean = bm;
+            vae->bn_std  = bv;
+            vae->bn_channels = cfg->in_channels;
+            vae->weight_bytes += 2u * (size_t)cfg->in_channels * sizeof(float);
+        }
+    }
+
     i4_archive_close(ar);
     return vae;
 
@@ -2941,13 +3082,19 @@ int tripi_i4_vae_decode(
     int z_ch = vae->cfg.ae_channels;
     int cur_ch = vae->cfg.vae_ch * vae->cfg.vae_ch_mult[3];
 
-    float *z_pq = (float *)i4_alloc64((size_t)z_ch * (size_t)H * (size_t)W * sizeof(float));
+    const float *conv_in_src = latents_chw;
+    float *z_pq = NULL;
+    if (vae->post_quant_conv.weight) {
+        z_pq = (float *)i4_alloc64((size_t)z_ch * (size_t)H * (size_t)W * sizeof(float));
+        if (!z_pq) return -1;
+        i4_conv2d_chw(&vae->post_quant_conv, latents_chw, H, W, z_pq);
+        conv_in_src = z_pq;
+    }
     float *h    = (float *)i4_alloc64((size_t)cur_ch * (size_t)H * (size_t)W * sizeof(float));
     float *tmp  = (float *)i4_alloc64((size_t)cur_ch * (size_t)H * (size_t)W * sizeof(float));
-    if (!z_pq || !h || !tmp) { free(z_pq); free(h); free(tmp); return -1; }
+    if (!h || !tmp) { free(z_pq); free(h); free(tmp); return -1; }
 
-    i4_conv2d_chw(&vae->post_quant_conv, latents_chw, H, W, z_pq);
-    i4_conv2d_chw(&vae->conv_in, z_pq, H, W, h);
+    i4_conv2d_chw(&vae->conv_in, conv_in_src, H, W, h);
     free(z_pq);
 
     if (i4_resblock_forward(&vae->mid_block_1, h, H, W, tmp) != 0 ||
@@ -3044,6 +3191,220 @@ TriPiIdeogram4 *tripi_i4_pipeline_create(
     return pipe;
 }
 
+static bool i4_path_is_dir(const char *p) {
+    struct stat st;
+    return (p && p[0] && stat(p, &st) == 0 && S_ISDIR(st.st_mode));
+}
+
+static bool i4_path_is_file(const char *p) {
+    struct stat st;
+    return (p && p[0] && stat(p, &st) == 0 && S_ISREG(st.st_mode));
+}
+
+static char *i4_read_file_text(const char *path, size_t *out_len) {
+    if (out_len) *out_len = 0;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return NULL;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return NULL; }
+    long sz = ftell(fp);
+    if (sz < 0 || sz > 16L * 1024L * 1024L) { fclose(fp); return NULL; }
+    if (fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return NULL; }
+    char *buf = (char *)malloc((size_t)sz + 1u);
+    if (!buf) { fclose(fp); return NULL; }
+    size_t nr = (sz > 0) ? fread(buf, 1, (size_t)sz, fp) : 0u;
+    fclose(fp);
+    buf[nr] = '\0';
+    if (out_len) *out_len = nr;
+    return buf;
+}
+
+bool tripi_i4_is_model_dir(const char *path) {
+    if (!i4_path_is_dir(path)) return false;
+    char buf[1024];
+
+    /* Check model_index.json FIRST so real ideogram-4-nf4 (which contains Ideogram4Pipeline
+     * AND text_encoder/model.safetensors) is recognized while Anima/Cosmos dirs are excluded. */
+    snprintf(buf, sizeof(buf), "%s/model_index.json", path);
+    if (i4_path_is_file(buf)) {
+        size_t len = 0;
+        char *txt = i4_read_file_text(buf, &len);
+        if (txt) {
+            bool is_anima = (strstr(txt, "Anima") != NULL || strstr(txt, "anima") != NULL ||
+                             strstr(txt, "Cosmos") != NULL);
+            bool is_i4    = (!is_anima && (strstr(txt, "Ideogram4") != NULL || strstr(txt, "ideogram4") != NULL));
+            free(txt);
+            if (is_anima) return false;
+            if (is_i4) return true;
+        }
+    }
+
+    snprintf(buf, sizeof(buf), "%s/ideogram4_config.json", path);
+    if (i4_path_is_file(buf)) return true;
+
+    /* Explicitly exclude Anima model directories without Ideogram4Pipeline metadata. */
+    snprintf(buf, sizeof(buf), "%s/Anima-Gem-2.9B-v2.safetensors", path);
+    if (i4_path_is_file(buf)) return false;
+    snprintf(buf, sizeof(buf), "%s/diffusers_merged/text_encoder/model.safetensors", path);
+    if (i4_path_is_file(buf)) return false;
+    snprintf(buf, sizeof(buf), "%s/text_encoder/model.safetensors", path);
+    if (i4_path_is_file(buf)) return false;
+    snprintf(buf, sizeof(buf), "%s/llm_adapter", path);
+    if (i4_path_is_dir(buf) || i4_path_is_file(buf)) return false;
+
+    snprintf(buf, sizeof(buf), "%s/transformer/config.json", path);
+    if (i4_path_is_file(buf)) {
+        size_t len = 0;
+        char *txt = i4_read_file_text(buf, &len);
+        if (txt) {
+            bool is_i4 = (strstr(txt, "Ideogram4") != NULL || strstr(txt, "ideogram4") != NULL ||
+                          strstr(txt, "\"adaln_dim\"") != NULL);
+            free(txt);
+            if (is_i4) return true;
+        }
+    }
+
+    /* Require Ideogram 4-specific unconditional_transformer/ alongside transformer/ + vae/. */
+    char p_tr[1024], p_uncond[1024], p_vae[1024];
+    snprintf(p_tr, sizeof(p_tr), "%s/transformer", path);
+    snprintf(p_uncond, sizeof(p_uncond), "%s/unconditional_transformer", path);
+    snprintf(p_vae, sizeof(p_vae), "%s/vae/diffusion_pytorch_model.safetensors", path);
+    if ((i4_path_is_dir(p_tr) || i4_path_is_file(p_tr)) &&
+        (i4_path_is_dir(p_uncond) || i4_path_is_file(p_uncond)) &&
+        i4_path_is_file(p_vae)) {
+        return true;
+    }
+    return false;
+}
+
+static void i4_apply_json_cfg(const TriPiJson *j, TriPiIdeogram4Config *cfg) {
+    if (!j || j->type != TRIPI_JSON_OBJECT || !cfg) return;
+    int64_t v;
+    if ((v = tripi_json_get_i64(j, "emb_dim", 0)) > 0)               cfg->emb_dim = (int)v;
+    if ((v = tripi_json_get_i64(j, "num_layers", 0)) > 0)            cfg->num_layers = (int)v;
+    if ((v = tripi_json_get_i64(j, "num_heads", 0)) > 0)             cfg->num_heads = (int)v;
+    if ((v = tripi_json_get_i64(j, "intermediate_size", 0)) > 0)     cfg->intermediate_size = (int)v;
+    if ((v = tripi_json_get_i64(j, "adaln_dim", 0)) > 0)             cfg->adaln_dim = (int)v;
+    if ((v = tripi_json_get_i64(j, "ae_channels", 0)) > 0)           cfg->ae_channels = (int)v;
+    if ((v = tripi_json_get_i64(j, "patch_size", 0)) > 0)            cfg->patch_size = (int)v;
+    if ((v = tripi_json_get_i64(j, "ae_scale_factor", 0)) > 0)       cfg->ae_scale_factor = (int)v;
+    if ((v = tripi_json_get_i64(j, "qwen_hidden_size", 0)) > 0)      cfg->qwen_hidden_size = (int)v;
+    if ((v = tripi_json_get_i64(j, "num_activation_layers", 0)) > 0) cfg->num_activation_layers = (int)v;
+    if ((v = tripi_json_get_i64(j, "max_text_tokens", 0)) > 0)       cfg->max_text_tokens = (int)v;
+    if ((v = tripi_json_get_i64(j, "vae_ch", 0)) > 0)                cfg->vae_ch = (int)v;
+    if ((v = tripi_json_get_i64(j, "vae_num_res_blocks", 0)) > 0)    cfg->vae_num_res_blocks = (int)v;
+    if ((v = tripi_json_get_i64(j, "vae_num_groups", 0)) > 0)        cfg->vae_num_groups = (int)v;
+    if (tripi_json_get(j, "rope_theta")) {
+        cfg->rope_theta = tripi_json_get_num(j, "rope_theta", cfg->rope_theta);
+    }
+    if (tripi_json_get(j, "norm_eps")) {
+        cfg->norm_eps = (float)tripi_json_get_num(j, "norm_eps", cfg->norm_eps);
+    }
+    const TriPiJson *jm = tripi_json_get(j, "mrope_section");
+    if (jm && jm->type == TRIPI_JSON_ARRAY && tripi_json_len(jm) == 3) {
+        for (int k = 0; k < 3; k++) {
+            const TriPiJson *el = tripi_json_at(jm, (size_t)k);
+            if (el && el->type == TRIPI_JSON_NUMBER) cfg->mrope_section[k] = (int)el->v.num;
+        }
+    }
+    const TriPiJson *jc = tripi_json_get(j, "vae_ch_mult");
+    if (jc && jc->type == TRIPI_JSON_ARRAY && tripi_json_len(jc) == 4) {
+        for (int k = 0; k < 4; k++) {
+            const TriPiJson *el = tripi_json_at(jc, (size_t)k);
+            if (el && el->type == TRIPI_JSON_NUMBER) cfg->vae_ch_mult[k] = (int)el->v.num;
+        }
+    }
+    cfg->in_channels = cfg->ae_channels * cfg->patch_size * cfg->patch_size;
+    if ((v = tripi_json_get_i64(j, "in_channels", 0)) > 0) cfg->in_channels = (int)v;
+    cfg->llm_features_dim = cfg->qwen_hidden_size * cfg->num_activation_layers;
+    if ((v = tripi_json_get_i64(j, "llm_features_dim", 0)) > 0) cfg->llm_features_dim = (int)v;
+}
+
+static void i4_apply_vae_json_cfg(const TriPiJson *j, TriPiIdeogram4Config *cfg) {
+    if (!j || j->type != TRIPI_JSON_OBJECT || !cfg) return;
+    int64_t v;
+    /* NOTE: Never read "in_channels" from vae/config.json — in diffusers AutoencoderKLFlux2,
+     * vae/config.json has "in_channels": 3 (RGB pixels), which must NOT overwrite DiT cfg->in_channels (128). */
+    if ((v = tripi_json_get_i64(j, "ae_channels", 0)) > 0)        cfg->ae_channels = (int)v;
+    else if ((v = tripi_json_get_i64(j, "latent_channels", 0)) > 0) cfg->ae_channels = (int)v;
+    if ((v = tripi_json_get_i64(j, "ae_scale_factor", 0)) > 0)    cfg->ae_scale_factor = (int)v;
+    if ((v = tripi_json_get_i64(j, "vae_ch", 0)) > 0)             cfg->vae_ch = (int)v;
+    if ((v = tripi_json_get_i64(j, "vae_num_res_blocks", 0)) > 0) cfg->vae_num_res_blocks = (int)v;
+    else if ((v = tripi_json_get_i64(j, "layers_per_block", 0)) > 0) cfg->vae_num_res_blocks = (int)v;
+    if ((v = tripi_json_get_i64(j, "vae_num_groups", 0)) > 0)     cfg->vae_num_groups = (int)v;
+    else if ((v = tripi_json_get_i64(j, "norm_num_groups", 0)) > 0) cfg->vae_num_groups = (int)v;
+    const TriPiJson *jc = tripi_json_get(j, "vae_ch_mult");
+    if (jc && jc->type == TRIPI_JSON_ARRAY && tripi_json_len(jc) == 4) {
+        for (int k = 0; k < 4; k++) {
+            const TriPiJson *el = tripi_json_at(jc, (size_t)k);
+            if (el && el->type == TRIPI_JSON_NUMBER) cfg->vae_ch_mult[k] = (int)el->v.num;
+        }
+    } else {
+        const TriPiJson *jb = tripi_json_get(j, "block_out_channels");
+        if (jb && jb->type == TRIPI_JSON_ARRAY && tripi_json_len(jb) == 4) {
+            const TriPiJson *e0 = tripi_json_at(jb, 0);
+            if (e0 && e0->type == TRIPI_JSON_NUMBER && (int)e0->v.num > 0) {
+                int base_ch = (int)e0->v.num;
+                bool ok = true;
+                int mults[4] = {1, 1, 1, 1};
+                for (int k = 0; k < 4; k++) {
+                    const TriPiJson *el = tripi_json_at(jb, (size_t)k);
+                    if (!el || el->type != TRIPI_JSON_NUMBER || (int)el->v.num <= 0 || ((int)el->v.num % base_ch) != 0) {
+                        ok = false;
+                        break;
+                    }
+                    mults[k] = (int)el->v.num / base_ch;
+                }
+                if (ok) {
+                    cfg->vae_ch = base_ch;
+                    for (int k = 0; k < 4; k++) cfg->vae_ch_mult[k] = mults[k];
+                }
+            }
+        }
+    }
+}
+
+int tripi_i4_config_from_dir(const char *model_dir, TriPiIdeogram4Config *cfg) {
+    if (!cfg) return -1;
+    tripi_i4_config_default(cfg);
+    if (!model_dir || !model_dir[0]) return 0;
+
+    const char *dit_rel_paths[2] = {
+        "ideogram4_config.json",
+        "transformer/config.json",
+    };
+    for (int i = 0; i < 2; i++) {
+        char p[1024];
+        snprintf(p, sizeof(p), "%s/%s", model_dir, dit_rel_paths[i]);
+        if (!i4_path_is_file(p)) continue;
+        size_t len = 0;
+        char *txt = i4_read_file_text(p, &len);
+        if (!txt) continue;
+        TriPiJson *j = tripi_json_parse(txt, len);
+        free(txt);
+        if (j) {
+            i4_apply_json_cfg(j, cfg);
+            tripi_json_free(j);
+        }
+    }
+    {
+        char p[1024];
+        snprintf(p, sizeof(p), "%s/vae/config.json", model_dir);
+        if (i4_path_is_file(p)) {
+            size_t len = 0;
+            char *txt = i4_read_file_text(p, &len);
+            if (txt) {
+                TriPiJson *j = tripi_json_parse(txt, len);
+                free(txt);
+                if (j) {
+                    i4_apply_vae_json_cfg(j, cfg);
+                    tripi_json_free(j);
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 TriPiIdeogram4 *tripi_i4_pipeline_load(
     const char *model_dir,
     const TriPiIdeogram4Config *cfg,
@@ -3051,14 +3412,31 @@ TriPiIdeogram4 *tripi_i4_pipeline_load(
     char *err,
     size_t err_cap
 ) {
-    if (!model_dir) { i4_set_err(err, err_cap, "NULL model_dir"); return NULL; }
+    if (!model_dir || !model_dir[0]) { i4_set_err(err, err_cap, "NULL or empty model_dir"); return NULL; }
+    if (!i4_path_is_dir(model_dir)) {
+        i4_set_err(err, err_cap, "Ideogram 4 model directory not found: %s", model_dir);
+        return NULL;
+    }
     TriPiIdeogram4Config local_cfg;
-    if (!cfg) { tripi_i4_config_default(&local_cfg); cfg = &local_cfg; }
+    if (!cfg) {
+        (void)tripi_i4_config_from_dir(model_dir, &local_cfg);
+        cfg = &local_cfg;
+    }
 
     char p_cond[1024], p_uncond[1024], p_vae[1024];
     snprintf(p_cond, sizeof(p_cond), "%s/transformer", model_dir);
     snprintf(p_uncond, sizeof(p_uncond), "%s/unconditional_transformer", model_dir);
     snprintf(p_vae, sizeof(p_vae), "%s/vae/diffusion_pytorch_model.safetensors", model_dir);
+
+    struct stat st_chk;
+    if (stat(p_cond, &st_chk) != 0) {
+        i4_set_err(err, err_cap, "Ideogram 4 transformer weights missing at %s", p_cond);
+        return NULL;
+    }
+    if (stat(p_vae, &st_chk) != 0) {
+        i4_set_err(err, err_cap, "Ideogram 4 FLUX.2 VAE weights missing at %s", p_vae);
+        return NULL;
+    }
 
     TriPiIdeogram4Dit *cond = tripi_i4_dit_load(p_cond, cfg, n_threads, err, err_cap);
     if (!cond) return NULL;
@@ -3246,8 +3624,22 @@ int tripi_i4_generate_from_features(
     free(adaln_sig); free(comb_v);
 
     /* Unpatchify (applying 128-ch latent norm when IC==128) + FLUX.2 VAE decode */
+    if (pipe->cfg.ae_scale_factor != TRIPI_I4_DEFAULT_AE_SCALE || pipe->cfg.patch_size <= 0) {
+        free(z);
+        i4_set_err(err, err_cap, "unsupported ae_scale_factor=%d (FLUX.2 KL VAE requires 8)",
+                   pipe->cfg.ae_scale_factor);
+        return -1;
+    }
     int lat_h = grid_h * pipe->cfg.patch_size;
     int lat_w = grid_w * pipe->cfg.patch_size;
+    if (lat_h * TRIPI_I4_DEFAULT_AE_SCALE != gcfg->height ||
+        lat_w * TRIPI_I4_DEFAULT_AE_SCALE != gcfg->width) {
+        free(z);
+        i4_set_err(err, err_cap, "VAE decoded dimensions (%dx%d) do not match requested (%dx%d)",
+                   lat_w * TRIPI_I4_DEFAULT_AE_SCALE, lat_h * TRIPI_I4_DEFAULT_AE_SCALE,
+                   gcfg->width, gcfg->height);
+        return -1;
+    }
     float *lat_chw = (float *)i4_alloc64((size_t)pipe->cfg.ae_channels * (size_t)lat_h * (size_t)lat_w * sizeof(float));
     uint8_t *rgb   = (uint8_t *)malloc((size_t)gcfg->height * (size_t)gcfg->width * 3u);
     if (!lat_chw || !rgb) {
@@ -3256,7 +3648,30 @@ int tripi_i4_generate_from_features(
         return -1;
     }
 
-    tripi_i4_latent_unpatchify(z, pipe->cfg.ae_channels, grid_h, grid_w, pipe->cfg.patch_size, true, lat_chw);
+    if (pipe->vae && pipe->vae->bn_mean && pipe->vae->bn_std && pipe->vae->bn_channels == IC) {
+        /* AutoencoderKLFlux2 BN channel order is c * (ps*ps) + ph * ps + pw,
+         * while token layout in z is (ph * ps + pw) * ae_ch + c. */
+        int ps = pipe->cfg.patch_size;
+        int ae_ch = pipe->cfg.ae_channels;
+        for (int gh = 0; gh < grid_h; gh++) {
+            for (int gw = 0; gw < grid_w; gw++) {
+                float *row = z + (size_t)(gh * grid_w + gw) * (size_t)IC;
+                for (int ph = 0; ph < ps; ph++) {
+                    for (int pw = 0; pw < ps; pw++) {
+                        int tok_base = (ph * ps + pw) * ae_ch;
+                        for (int c = 0; c < ae_ch; c++) {
+                            int bn_idx = c * (ps * ps) + ph * ps + pw;
+                            row[tok_base + c] = row[tok_base + c] * pipe->vae->bn_std[bn_idx]
+                                              + pipe->vae->bn_mean[bn_idx];
+                        }
+                    }
+                }
+            }
+        }
+        tripi_i4_latent_unpatchify(z, pipe->cfg.ae_channels, grid_h, grid_w, pipe->cfg.patch_size, false, lat_chw);
+    } else {
+        tripi_i4_latent_unpatchify(z, pipe->cfg.ae_channels, grid_h, grid_w, pipe->cfg.patch_size, true, lat_chw);
+    }
     free(z);
 
     double t_vae0 = i4_now_ms();
@@ -3318,4 +3733,847 @@ int tripi_i4_generate_png_from_features(
         stats->total_ms     += stats->png_encode_ms;
     }
     return 0;
+}
+
+/* =========================================================================
+ * 9. Native C11 Qwen3-VL-8B NF4 13-Layer Text Encoder & HF tokenizer.json BPE
+ * ========================================================================= */
+
+typedef struct {
+    int    num_layers;
+    int    hidden_size;
+    int    intermediate_size;
+    int    num_heads;
+    int    num_kv_heads;
+    int    head_dim;
+    int    vocab_size;
+    float  rms_norm_eps;
+    double rope_theta;
+} I4Qwen3VlCfg;
+
+static void i4_qwen3vl_cfg_default(I4Qwen3VlCfg *qc) {
+    memset(qc, 0, sizeof(*qc));
+    qc->num_layers        = 36;
+    qc->hidden_size       = 4096;
+    qc->intermediate_size = 12288;
+    qc->num_heads         = 32;
+    qc->num_kv_heads      = 8;
+    qc->head_dim          = 128;
+    qc->vocab_size        = 151936;
+    qc->rms_norm_eps      = 1e-6f;
+    qc->rope_theta        = 5000000.0;
+}
+
+static void i4_qwen3vl_cfg_from_json(const char *path, I4Qwen3VlCfg *qc) {
+    size_t len = 0;
+    char *txt = i4_read_file_text(path, &len);
+    if (!txt) return;
+    TriPiJson *root = tripi_json_parse(txt, len);
+    free(txt);
+    if (!root || root->type != TRIPI_JSON_OBJECT) { tripi_json_free(root); return; }
+    const TriPiJson *tc = tripi_json_get(root, "text_config");
+    const TriPiJson *j  = (tc && tc->type == TRIPI_JSON_OBJECT) ? tc : root;
+
+    int64_t v;
+    if ((v = tripi_json_get_i64(j, "num_hidden_layers", 0)) > 0)    qc->num_layers = (int)v;
+    if ((v = tripi_json_get_i64(j, "hidden_size", 0)) > 0)          qc->hidden_size = (int)v;
+    if ((v = tripi_json_get_i64(j, "intermediate_size", 0)) > 0)    qc->intermediate_size = (int)v;
+    if ((v = tripi_json_get_i64(j, "num_attention_heads", 0)) > 0)  qc->num_heads = (int)v;
+    if ((v = tripi_json_get_i64(j, "num_key_value_heads", 0)) > 0)  qc->num_kv_heads = (int)v;
+    if ((v = tripi_json_get_i64(j, "head_dim", 0)) > 0)             qc->head_dim = (int)v;
+    else if (qc->num_heads > 0)                                     qc->head_dim = qc->hidden_size / qc->num_heads;
+    if ((v = tripi_json_get_i64(j, "vocab_size", 0)) > 0)           qc->vocab_size = (int)v;
+    if (tripi_json_get(j, "rms_norm_eps")) {
+        qc->rms_norm_eps = (float)tripi_json_get_num(j, "rms_norm_eps", qc->rms_norm_eps);
+    }
+    if (tripi_json_get(j, "rope_theta")) {
+        qc->rope_theta = tripi_json_get_num(j, "rope_theta", qc->rope_theta);
+    } else {
+        const TriPiJson *rp = tripi_json_get(j, "rope_parameters");
+        if (rp && rp->type == TRIPI_JSON_OBJECT && tripi_json_get(rp, "rope_theta")) {
+            qc->rope_theta = tripi_json_get_num(rp, "rope_theta", qc->rope_theta);
+        }
+    }
+    tripi_json_free(root);
+}
+
+/* Compact open-addressed string -> int32 hash table for HF tokenizer.json vocab/merges. */
+typedef struct {
+    char   **keys;
+    int32_t *vals;
+    size_t   cap;
+} I4StrMap;
+
+static uint64_t i4_fnv1a_bytes(const char *s, size_t n) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint64_t)(unsigned char)s[i];
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+static int i4_strmap_init(I4StrMap *m, size_t min_cap) {
+    size_t cap = 64;
+    while (cap < min_cap * 2u) cap <<= 1u;
+    m->keys = (char **)calloc(cap, sizeof(char *));
+    m->vals = (int32_t *)malloc(cap * sizeof(int32_t));
+    if (!m->keys || !m->vals) { free(m->keys); free(m->vals); m->keys = NULL; m->vals = NULL; m->cap = 0; return -1; }
+    m->cap = cap;
+    return 0;
+}
+
+static void i4_strmap_free(I4StrMap *m) {
+    if (!m) return;
+    if (m->keys) {
+        for (size_t i = 0; i < m->cap; i++) free(m->keys[i]);
+        free(m->keys);
+    }
+    free(m->vals);
+    m->keys = NULL; m->vals = NULL; m->cap = 0;
+}
+
+static void i4_strmap_put(I4StrMap *m, const char *k, size_t klen, int32_t v) {
+    if (!m || !m->keys || m->cap == 0) return;
+    size_t mask = m->cap - 1u;
+    size_t idx = (size_t)i4_fnv1a_bytes(k, klen) & mask;
+    while (m->keys[idx]) {
+        if (strlen(m->keys[idx]) == klen && memcmp(m->keys[idx], k, klen) == 0) {
+            m->vals[idx] = v;
+            return;
+        }
+        idx = (idx + 1u) & mask;
+    }
+    char *cp = (char *)malloc(klen + 1u);
+    if (!cp) return;
+    memcpy(cp, k, klen);
+    cp[klen] = '\0';
+    m->keys[idx] = cp;
+    m->vals[idx] = v;
+}
+
+static bool i4_strmap_get(const I4StrMap *m, const char *k, size_t klen, int32_t *out) {
+    if (!m || !m->keys || m->cap == 0) return false;
+    size_t mask = m->cap - 1u;
+    size_t idx = (size_t)i4_fnv1a_bytes(k, klen) & mask;
+    while (m->keys[idx]) {
+        if (strlen(m->keys[idx]) == klen && memcmp(m->keys[idx], k, klen) == 0) {
+            if (out) *out = m->vals[idx];
+            return true;
+        }
+        idx = (idx + 1u) & mask;
+    }
+    return false;
+}
+
+/* Standard GPT-2 / Qwen2 byte-to-UTF8 unicode encoding table. */
+static void i4_byte_to_gpt2_utf8(uint8_t b, char out[4], size_t *out_len) {
+    uint32_t cp;
+    if ((b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174)) {
+        cp = (uint32_t)b;
+    } else {
+        uint32_t n = 0;
+        for (uint32_t i = 0; i < (uint32_t)b; i++) {
+            if (!((i >= 33 && i <= 126) || (i >= 161 && i <= 172) || (i >= 174 && i <= 255))) n++;
+        }
+        cp = 256u + n;
+    }
+    if (cp < 0x80u) {
+        out[0] = (char)cp; *out_len = 1u;
+    } else {
+        out[0] = (char)(0xC0u | (cp >> 6));
+        out[1] = (char)(0x80u | (cp & 0x3Fu));
+        *out_len = 2u;
+    }
+}
+
+static bool i4_dir_has_safetensors(const char *dir_path) {
+    if (!i4_path_is_dir(dir_path)) return false;
+    DIR *d = opendir(dir_path);
+    if (!d) return false;
+    bool found = false;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        size_t n = strlen(ent->d_name);
+        if (n > 12u && strcmp(ent->d_name + n - 12u, ".safetensors") == 0) {
+            found = true;
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+/* Encode a UTF-8 prompt using HF tokenizer.json (Qwen2Tokenizer BPE).
+ * Byte-ID fallback is strictly gated behind TRIPI_I4_SYNTHETIC_COND=1. */
+static int i4_tokenize_prompt(
+    const char *model_dir,
+    const char *prompt,
+    int vocab_size,
+    int max_tokens,
+    int32_t **out_ids,
+    int *out_len,
+    char *err,
+    size_t err_cap
+) {
+    if (!prompt) prompt = "";
+    if (vocab_size <= 0 || max_tokens <= 0) {
+        i4_set_err(err, err_cap, "invalid tokenizer bounds (vocab=%d, max_tokens=%d)", vocab_size, max_tokens);
+        return -1;
+    }
+    char tok_path[1024];
+    snprintf(tok_path, sizeof(tok_path), "%s/tokenizer/tokenizer.json", model_dir);
+    if (!i4_path_is_file(tok_path)) {
+        const char *synth_env = getenv("TRIPI_I4_SYNTHETIC_COND");
+        if (synth_env && strcmp(synth_env, "1") == 0 && vocab_size <= 256) {
+            size_t plen = strlen(prompt);
+            int n = (int)(plen > 0 ? plen : 1u);
+            if (n > max_tokens) n = max_tokens;
+            int32_t *ids = (int32_t *)malloc((size_t)n * sizeof(int32_t));
+            if (!ids) { i4_set_err(err, err_cap, "OOM allocating token ids"); return -1; }
+            for (int i = 0; i < n; i++) {
+                ids[i] = plen > 0 ? ((int32_t)(unsigned char)prompt[i] % vocab_size) : 0;
+            }
+            *out_ids = ids;
+            *out_len = n;
+            return 0;
+        }
+        i4_set_err(err, err_cap, "Ideogram 4 requires Qwen3-VL tokenizer at %s", tok_path);
+        return -1;
+    }
+
+    size_t tlen = 0;
+    char *txt = i4_read_file_text(tok_path, &tlen);
+    if (!txt) { i4_set_err(err, err_cap, "failed to read %s", tok_path); return -1; }
+    TriPiJson *root = tripi_json_parse(txt, tlen);
+    free(txt);
+    if (!root || root->type != TRIPI_JSON_OBJECT) {
+        tripi_json_free(root);
+        i4_set_err(err, err_cap, "invalid tokenizer.json at %s", tok_path);
+        return -1;
+    }
+    const TriPiJson *jmodel = tripi_json_get(root, "model");
+    const TriPiJson *jvocab = jmodel ? tripi_json_get(jmodel, "vocab") : NULL;
+    const TriPiJson *jmerges = jmodel ? tripi_json_get(jmodel, "merges") : NULL;
+    const TriPiJson *jadded = tripi_json_get(root, "added_tokens");
+    if (!jvocab || jvocab->type != TRIPI_JSON_OBJECT || jvocab->v.obj.len == 0) {
+        tripi_json_free(root);
+        i4_set_err(err, err_cap, "tokenizer.json missing or empty model.vocab");
+        return -1;
+    }
+
+    I4StrMap vmap = {0}, mmap_t = {0};
+    size_t n_vocab = jvocab->v.obj.len;
+    size_t n_added = (jadded && jadded->type == TRIPI_JSON_ARRAY) ? jadded->v.arr.len : 0u;
+    size_t n_merges = (jmerges && jmerges->type == TRIPI_JSON_ARRAY) ? jmerges->v.arr.len : 0u;
+    if (i4_strmap_init(&vmap, n_vocab + n_added + 64u) != 0 ||
+        i4_strmap_init(&mmap_t, n_merges + 64u) != 0) {
+        i4_strmap_free(&vmap); i4_strmap_free(&mmap_t); tripi_json_free(root);
+        i4_set_err(err, err_cap, "OOM initializing tokenizer maps");
+        return -1;
+    }
+    for (size_t i = 0; i < n_vocab; i++) {
+        const char *k = jvocab->v.obj.keys[i];
+        const TriPiJson *val = jvocab->v.obj.vals[i];
+        if (k && val && val->type == TRIPI_JSON_NUMBER) {
+            i4_strmap_put(&vmap, k, strlen(k), (int32_t)val->v.num);
+        }
+    }
+    for (size_t i = 0; i < n_added; i++) {
+        const TriPiJson *at = jadded->v.arr.items[i];
+        if (at && at->type == TRIPI_JSON_OBJECT) {
+            const char *c = tripi_json_get_str(at, "content", NULL);
+            int64_t id = tripi_json_get_i64(at, "id", -1);
+            if (c && c[0] && id >= 0 && id < vocab_size) {
+                i4_strmap_put(&vmap, c, strlen(c), (int32_t)id);
+            }
+        }
+    }
+    for (size_t i = 0; i < n_merges; i++) {
+        const TriPiJson *m = jmerges->v.arr.items[i];
+        char pair_buf[512];
+        if (m && m->type == TRIPI_JSON_STRING && m->v.str.s) {
+            const char *sp = strchr(m->v.str.s, ' ');
+            if (sp) {
+                size_t l1 = (size_t)(sp - m->v.str.s);
+                size_t l2 = strlen(sp + 1);
+                if (l1 + l2 + 2u < sizeof(pair_buf)) {
+                    memcpy(pair_buf, m->v.str.s, l1);
+                    pair_buf[l1] = '\x01';
+                    memcpy(pair_buf + l1 + 1u, sp + 1, l2);
+                    i4_strmap_put(&mmap_t, pair_buf, l1 + l2 + 1u, (int32_t)i);
+                }
+            }
+        } else if (m && m->type == TRIPI_JSON_ARRAY && m->v.arr.len == 2 &&
+                   m->v.arr.items[0]->type == TRIPI_JSON_STRING &&
+                   m->v.arr.items[1]->type == TRIPI_JSON_STRING) {
+            const char *a = m->v.arr.items[0]->v.str.s;
+            const char *b = m->v.arr.items[1]->v.str.s;
+            size_t l1 = strlen(a), l2 = strlen(b);
+            if (l1 + l2 + 2u < sizeof(pair_buf)) {
+                memcpy(pair_buf, a, l1);
+                pair_buf[l1] = '\x01';
+                memcpy(pair_buf + l1 + 1u, b, l2);
+                i4_strmap_put(&mmap_t, pair_buf, l1 + l2 + 1u, (int32_t)i);
+            }
+        }
+    }
+    tripi_json_free(root);
+
+    int32_t *ids = (int32_t *)malloc((size_t)max_tokens * sizeof(int32_t));
+    if (!ids) {
+        i4_strmap_free(&vmap); i4_strmap_free(&mmap_t);
+        i4_set_err(err, err_cap, "OOM allocating token id buffer");
+        return -1;
+    }
+    int n_out = 0;
+    bool tok_oom = false;
+
+    const char *p = prompt;
+    while (*p && n_out < max_tokens && !tok_oom) {
+        const char *cs = p;
+        if (*p == ' ') p++;
+        while (*p && *p != ' ') p++;
+        size_t clen = (size_t)(p - cs);
+        if (clen == 0) break;
+
+        char **syms = (char **)calloc(clen, sizeof(char *));
+        size_t *slens = (size_t *)calloc(clen, sizeof(size_t));
+        size_t n_syms = 0;
+        if (!syms || !slens) {
+            free(syms); free(slens);
+            tok_oom = true;
+            break;
+        }
+        for (size_t i = 0; i < clen; i++) {
+            char u[4]; size_t ul = 0;
+            i4_byte_to_gpt2_utf8((uint8_t)cs[i], u, &ul);
+            syms[i] = (char *)malloc(ul + 1u);
+            if (!syms[i]) { tok_oom = true; break; }
+            memcpy(syms[i], u, ul);
+            syms[i][ul] = '\0';
+            slens[i] = ul;
+            n_syms++;
+        }
+
+        while (!tok_oom && n_syms > 1u) {
+            int32_t best_rank = INT32_MAX;
+            size_t best_idx = (size_t)-1;
+            for (size_t i = 0; i + 1u < n_syms; i++) {
+                size_t pl = slens[i] + slens[i + 1u] + 1u;
+                char stack_buf[512];
+                char *pb = (pl < sizeof(stack_buf)) ? stack_buf : (char *)malloc(pl + 1u);
+                if (!pb) { tok_oom = true; break; }
+                memcpy(pb, syms[i], slens[i]);
+                pb[slens[i]] = '\x01';
+                memcpy(pb + slens[i] + 1u, syms[i + 1u], slens[i + 1u]);
+                int32_t rank = 0;
+                if (i4_strmap_get(&mmap_t, pb, pl, &rank) && rank < best_rank) {
+                    best_rank = rank;
+                    best_idx = i;
+                }
+                if (pb != stack_buf) free(pb);
+            }
+            if (tok_oom || best_idx == (size_t)-1) break;
+            size_t nl = slens[best_idx] + slens[best_idx + 1u];
+            char *merged = (char *)malloc(nl + 1u);
+            if (!merged) { tok_oom = true; break; }
+            memcpy(merged, syms[best_idx], slens[best_idx]);
+            memcpy(merged + slens[best_idx], syms[best_idx + 1u], slens[best_idx + 1u]);
+            merged[nl] = '\0';
+            free(syms[best_idx]);
+            free(syms[best_idx + 1u]);
+            syms[best_idx] = merged;
+            slens[best_idx] = nl;
+            for (size_t j = best_idx + 1u; j + 1u < n_syms; j++) {
+                syms[j] = syms[j + 1u];
+                slens[j] = slens[j + 1u];
+            }
+            n_syms--;
+        }
+
+        /* Always free ALL syms even when n_out hits max_tokens (prevents truncation leak). */
+        for (size_t i = 0; i < n_syms; i++) {
+            if (!tok_oom && n_out < max_tokens) {
+                int32_t tid = 0;
+                if (i4_strmap_get(&vmap, syms[i], slens[i], &tid) && tid >= 0 && tid < vocab_size) {
+                    ids[n_out++] = tid;
+                }
+            }
+            free(syms[i]);
+        }
+        free(syms);
+        free(slens);
+    }
+
+    i4_strmap_free(&vmap);
+    i4_strmap_free(&mmap_t);
+    if (tok_oom) {
+        free(ids);
+        i4_set_err(err, err_cap, "OOM during BPE tokenization");
+        return -1;
+    }
+    if (n_out == 0) {
+        ids[n_out++] = 0;
+    }
+    *out_ids = ids;
+    *out_len = n_out;
+    return 0;
+}
+
+/* Apply 1D NeoX split-half RoPE to [n_heads, seq_len, head_dim]. */
+static void i4_qwen_apply_rope_1d(float *x, int n_heads, int seq_len, int head_dim, double rope_theta) {
+    int half = head_dim / 2;
+    for (int t = 0; t < seq_len; t++) {
+        for (int i = 0; i < half; i++) {
+            double inv_freq = 1.0 / pow(rope_theta, (double)(2 * i) / (double)head_dim);
+            double ang = (double)t * inv_freq;
+            float c = (float)cos(ang);
+            float s = (float)sin(ang);
+            for (int h = 0; h < n_heads; h++) {
+                float *v = x + ((size_t)h * (size_t)seq_len + (size_t)t) * (size_t)head_dim;
+                float x0 = v[i];
+                float x1 = v[i + half];
+                v[i]        = x0 * c - x1 * s;
+                v[i + half] = x1 * c + x0 * s;
+            }
+        }
+    }
+}
+
+/* Streaming layer-by-layer Qwen3-VL-8B NF4 13-layer hidden-state feature extractor.
+ * Writes tapped layers directly into the final interleaved [L, H, num_taps] output buffer
+ * (halving peak tap RAM vs intermediate per-layer copies), frees each layer immediately,
+ * and unmaps text_encoder/model.safetensors before returning so it never coexists with DiT! */
+static int i4_qwen3vl_encode_prompt(
+    const char *model_dir,
+    const char *prompt,
+    const TriPiIdeogram4Config *dit_cfg,
+    int n_threads,
+    float **out_features,
+    int *out_num_tokens,
+    char *err,
+    size_t err_cap
+) {
+    char te_dir[1024], te_cfg_path[1024];
+    snprintf(te_dir, sizeof(te_dir), "%s/text_encoder", model_dir);
+    snprintf(te_cfg_path, sizeof(te_cfg_path), "%s/text_encoder/config.json", model_dir);
+
+    I4Qwen3VlCfg qc;
+    i4_qwen3vl_cfg_default(&qc);
+    if (i4_path_is_file(te_cfg_path)) {
+        i4_qwen3vl_cfg_from_json(te_cfg_path, &qc);
+    }
+
+    /* NEW-P0-2: Validate Qwen3-VL geometry before any allocation or indexing */
+    int H   = qc.hidden_size;
+    int FF  = qc.intermediate_size;
+    int NH  = qc.num_heads;
+    int NKV = qc.num_kv_heads;
+    int HD  = qc.head_dim;
+    int num_taps = dit_cfg->num_activation_layers > 0 ? dit_cfg->num_activation_layers : TRIPI_I4_NUM_ACTIVATION_LAYERS;
+    if (qc.num_layers <= 0 || H <= 0 || FF <= 0 || NH <= 0 || NKV <= 0 || HD <= 0 ||
+        qc.vocab_size <= 0 || (HD % 2) != 0 || NH < NKV || (NH % NKV) != 0) {
+        i4_set_err(err, err_cap,
+                   "invalid Qwen3-VL config (nl=%d H=%d FF=%d NH=%d NKV=%d HD=%d V=%d)",
+                   qc.num_layers, H, FF, NH, NKV, HD, qc.vocab_size);
+        return -1;
+    }
+
+    /* NEW-P0-1: Validate H * num_taps == dit_cfg->llm_features_dim with overflow-checked math */
+    size_t feat_dim = 0;
+    if (!i4_mul_sz((size_t)H, (size_t)num_taps, &feat_dim) ||
+        dit_cfg->llm_features_dim <= 0 || feat_dim != (size_t)dit_cfg->llm_features_dim) {
+        i4_set_err(err, err_cap,
+                   "Qwen3-VL feature dim mismatch (%d * %d != dit llm_features_dim %d)",
+                   H, num_taps, dit_cfg->llm_features_dim);
+        return -1;
+    }
+
+    int max_tok = dit_cfg->max_text_tokens > 0 ? dit_cfg->max_text_tokens : TRIPI_I4_DEFAULT_MAX_TEXT_TOKENS;
+    int32_t *tok_ids = NULL;
+    int L = 0;
+    if (i4_tokenize_prompt(model_dir, prompt, qc.vocab_size, max_tok, &tok_ids, &L, err, err_cap) != 0) {
+        return -1;
+    }
+    if (L <= 0) {
+        free(tok_ids);
+        i4_set_err(err, err_cap, "empty token sequence");
+        return -1;
+    }
+
+    /* Overflow-checked buffer byte sizes */
+    size_t q_dim_sz = 0, kv_dim_sz = 0, lh_sz = 0, lq_sz = 0, lkv_sz = 0, lff_sz = 0, feat_total = 0;
+    size_t lh_b = 0, lq_b = 0, lkv_b = 0, lff_b = 0, feat_b = 0;
+    if (!i4_mul_sz((size_t)NH, (size_t)HD, &q_dim_sz) ||
+        !i4_mul_sz((size_t)NKV, (size_t)HD, &kv_dim_sz) ||
+        q_dim_sz > (size_t)INT32_MAX || kv_dim_sz > (size_t)INT32_MAX ||
+        !i4_mul_sz((size_t)L, (size_t)H, &lh_sz) ||
+        !i4_mul_sz((size_t)L, q_dim_sz, &lq_sz) ||
+        !i4_mul_sz((size_t)L, kv_dim_sz, &lkv_sz) ||
+        !i4_mul_sz((size_t)L, (size_t)FF, &lff_sz) ||
+        !i4_mul_sz((size_t)L, feat_dim, &feat_total) ||
+        !i4_mul_sz(lh_sz, sizeof(float), &lh_b) ||
+        !i4_mul_sz(lq_sz, sizeof(float), &lq_b) ||
+        !i4_mul_sz(lkv_sz, sizeof(float), &lkv_b) ||
+        !i4_mul_sz(lff_sz, sizeof(float), &lff_b) ||
+        !i4_mul_sz(feat_total, sizeof(float), &feat_b)) {
+        free(tok_ids);
+        i4_set_err(err, err_cap, "Qwen3-VL buffer size overflow");
+        return -1;
+    }
+
+    I4WeightArchive *ar = i4_archive_open(te_dir, err, err_cap);
+    if (!ar) { free(tok_ids); return -1; }
+
+    /* NEW-P0-3: Validate embedding tensor dtype (F32/F16/BF16 only), rank, dims, and byte extent */
+    const I4RawTensor *t_emb = i4_archive_find(ar, "language_model.embed_tokens.weight");
+    if (!t_emb) t_emb = i4_archive_find(ar, "model.embed_tokens.weight");
+    if (!t_emb || !t_emb->ptr) {
+        free(tok_ids); i4_archive_close(ar);
+        i4_set_err(err, err_cap, "Qwen3-VL missing language_model.embed_tokens.weight");
+        return -1;
+    }
+    size_t elem_sz = 0;
+    if (t_emb->dtype == I4_RAW_F32)       elem_sz = 4u;
+    else if (t_emb->dtype == I4_RAW_BF16) elem_sz = 2u;
+    else if (t_emb->dtype == I4_RAW_F16)  elem_sz = 2u;
+    else {
+        free(tok_ids); i4_archive_close(ar);
+        i4_set_err(err, err_cap, "Qwen3-VL embed_tokens.weight has unsupported dtype (expected F32/BF16/F16)");
+        return -1;
+    }
+    if (t_emb->ndims != 2 || t_emb->dims[0] == 0 || t_emb->dims[1] != (uint64_t)H) {
+        free(tok_ids); i4_archive_close(ar);
+        i4_set_err(err, err_cap, "Qwen3-VL embed_tokens.weight shape mismatch (expected [V, %d])", H);
+        return -1;
+    }
+    size_t row_bytes = 0;
+    if (!i4_mul_sz((size_t)H, elem_sz, &row_bytes)) {
+        free(tok_ids); i4_archive_close(ar);
+        i4_set_err(err, err_cap, "Qwen3-VL embed_tokens row size overflow");
+        return -1;
+    }
+
+    int nt = i4_auto_threads(n_threads);
+    int *tap_layers = (int *)calloc((size_t)num_taps, sizeof(int));
+    float *feats    = (float *)i4_alloc64(feat_b);
+    float *h        = (float *)i4_alloc64(lh_b);
+    float *h_norm   = (float *)i4_alloc64(lh_b);
+    float *q_buf    = (float *)i4_alloc64(lq_b);
+    float *k_buf    = (float *)i4_alloc64(lkv_b);
+    float *v_buf    = (float *)i4_alloc64(lkv_b);
+    float *qt       = (float *)i4_alloc64(lq_b);
+    float *kt       = (float *)i4_alloc64(lkv_b);
+    float *vt       = (float *)i4_alloc64(lkv_b);
+    float *a_out    = (float *)i4_alloc64(lq_b);
+    float *o_out    = (float *)i4_alloc64(lh_b);
+    float *g_buf    = (float *)i4_alloc64(lff_b);
+    float *u_buf    = (float *)i4_alloc64(lff_b);
+    float *scores   = (float *)i4_alloc64((size_t)L * sizeof(float));
+
+    if (!tap_layers || !feats || !h || !h_norm || !q_buf || !k_buf || !v_buf ||
+        !qt || !kt || !vt || !a_out || !o_out || !g_buf || !u_buf || !scores) {
+        free(tap_layers); free(feats);
+        free(h); free(h_norm); free(q_buf); free(k_buf); free(v_buf);
+        free(qt); free(kt); free(vt); free(a_out); free(o_out);
+        free(g_buf); free(u_buf); free(scores);
+        free(tok_ids); i4_archive_close(ar);
+        i4_set_err(err, err_cap, "OOM allocating Qwen3-VL scratch buffers");
+        return -1;
+    }
+
+    for (int k = 0; k < num_taps; k++) {
+        if (qc.num_layers == 36 && num_taps == TRIPI_I4_NUM_ACTIVATION_LAYERS) {
+            tap_layers[k] = TRIPI_I4_QWEN3_VL_LAYERS[k];
+        } else {
+            tap_layers[k] = (num_taps > 1) ? (k * (qc.num_layers - 1)) / (num_taps - 1) : (qc.num_layers - 1);
+        }
+    }
+
+    /* Zero-copy embedding lookup with strict bounds checking (rejects truncated rows) */
+    for (int t = 0; t < L; t++) {
+        int32_t tid = tok_ids[t];
+        size_t off_b = 0;
+        if (tid < 0 || (uint64_t)tid >= t_emb->dims[0] ||
+            !i4_mul_sz((size_t)tid, row_bytes, &off_b) ||
+            off_b > t_emb->nbytes || row_bytes > t_emb->nbytes - off_b) {
+            free(tap_layers); free(feats);
+            free(h); free(h_norm); free(q_buf); free(k_buf); free(v_buf);
+            free(qt); free(kt); free(vt); free(a_out); free(o_out);
+            free(g_buf); free(u_buf); free(scores);
+            free(tok_ids); i4_archive_close(ar);
+            i4_set_err(err, err_cap, "Qwen3-VL embed_tokens.weight truncated or token id %d out of range", tid);
+            return -1;
+        }
+        const uint8_t *src = t_emb->ptr + off_b;
+        float *dst = h + (size_t)t * (size_t)H;
+        if (t_emb->dtype == I4_RAW_BF16) {
+            const uint16_t *s16 = (const uint16_t *)src;
+            for (int d = 0; d < H; d++) dst[d] = tripi_i4_bf16_to_f32(s16[d]);
+        } else if (t_emb->dtype == I4_RAW_F16) {
+            const uint16_t *s16 = (const uint16_t *)src;
+            for (int d = 0; d < H; d++) dst[d] = tripi_i4_f16_to_f32(s16[d]);
+        } else {
+            memcpy(dst, src, row_bytes);
+        }
+    }
+    free(tok_ids);
+
+    const char *pfx = i4_archive_find(ar, "language_model.layers.0.input_layernorm.weight")
+                    ? "language_model.layers" : "model.layers";
+    int rc = 0;
+    float attn_scale = 1.0f / sqrtf((float)HD);
+    int gqa_rep = NH / NKV;
+
+    for (int l = 0; l < qc.num_layers; l++) {
+        char k[256];
+        size_t wb = 0;
+        float *in_ln = NULL, *post_ln = NULL, *q_norm = NULL, *k_norm = NULL;
+        I4Linear wq = {0}, wk = {0}, wv = {0}, wo = {0}, wg = {0}, wu = {0}, wd = {0};
+
+        snprintf(k, sizeof(k), "%s.%d.input_layernorm.weight", pfx, l);
+        in_ln = i4_load_vec_f32(ar, k, (size_t)H, &wb, err, err_cap);
+        snprintf(k, sizeof(k), "%s.%d.post_attention_layernorm.weight", pfx, l);
+        post_ln = i4_load_vec_f32(ar, k, (size_t)H, &wb, err, err_cap);
+
+        bool norm_ok = (in_ln != NULL && post_ln != NULL);
+        snprintf(k, sizeof(k), "%s.%d.self_attn.q_norm.weight", pfx, l);
+        if (norm_ok && i4_archive_find(ar, k)) {
+            q_norm = i4_load_vec_f32(ar, k, (size_t)HD, &wb, err, err_cap);
+            if (!q_norm) norm_ok = false;
+        }
+        snprintf(k, sizeof(k), "%s.%d.self_attn.k_norm.weight", pfx, l);
+        if (norm_ok && i4_archive_find(ar, k)) {
+            k_norm = i4_load_vec_f32(ar, k, (size_t)HD, &wb, err, err_cap);
+            if (!k_norm) norm_ok = false;
+        }
+
+        snprintf(k, sizeof(k), "%s.%d.self_attn.q_proj", pfx, l);
+        int ok = (norm_ok &&
+                  i4_load_linear_from_archive(ar, k, H, (int)q_dim_sz, false, &wq, &wb, err, err_cap) == 0);
+        if (ok) {
+            snprintf(k, sizeof(k), "%s.%d.self_attn.k_proj", pfx, l);
+            ok = (i4_load_linear_from_archive(ar, k, H, (int)kv_dim_sz, false, &wk, &wb, err, err_cap) == 0);
+        }
+        if (ok) {
+            snprintf(k, sizeof(k), "%s.%d.self_attn.v_proj", pfx, l);
+            ok = (i4_load_linear_from_archive(ar, k, H, (int)kv_dim_sz, false, &wv, &wb, err, err_cap) == 0);
+        }
+        if (ok) {
+            snprintf(k, sizeof(k), "%s.%d.self_attn.o_proj", pfx, l);
+            ok = (i4_load_linear_from_archive(ar, k, (int)q_dim_sz, H, false, &wo, &wb, err, err_cap) == 0);
+        }
+        if (ok) {
+            snprintf(k, sizeof(k), "%s.%d.mlp.gate_proj", pfx, l);
+            ok = (i4_load_linear_from_archive(ar, k, H, FF, false, &wg, &wb, err, err_cap) == 0);
+        }
+        if (ok) {
+            snprintf(k, sizeof(k), "%s.%d.mlp.up_proj", pfx, l);
+            ok = (i4_load_linear_from_archive(ar, k, H, FF, false, &wu, &wb, err, err_cap) == 0);
+        }
+        if (ok) {
+            snprintf(k, sizeof(k), "%s.%d.mlp.down_proj", pfx, l);
+            ok = (i4_load_linear_from_archive(ar, k, FF, H, false, &wd, &wb, err, err_cap) == 0);
+        }
+        if (!ok) {
+            free(in_ln); free(post_ln); free(q_norm); free(k_norm);
+            i4_linear_free(&wq); i4_linear_free(&wk); i4_linear_free(&wv); i4_linear_free(&wo);
+            i4_linear_free(&wg); i4_linear_free(&wu); i4_linear_free(&wd);
+            rc = -1;
+            break;
+        }
+
+        /* 1. Self-Attention with QK-RMSNorm + 1D RoPE + Causal GQA */
+        i4_rms_norm(h, in_ln, L, H, qc.rms_norm_eps, h_norm);
+        i4_linear_forward(&wq, h_norm, L, q_buf, nt);
+        i4_linear_forward(&wk, h_norm, L, k_buf, nt);
+        i4_linear_forward(&wv, h_norm, L, v_buf, nt);
+
+        for (int t = 0; t < L; t++) {
+            for (int hh = 0; hh < NH; hh++) {
+                float *dst = qt + ((size_t)hh * (size_t)L + (size_t)t) * (size_t)HD;
+                const float *src = q_buf + ((size_t)t * (size_t)NH + (size_t)hh) * (size_t)HD;
+                if (q_norm) i4_rms_norm(src, q_norm, 1, HD, qc.rms_norm_eps, dst);
+                else        memcpy(dst, src, (size_t)HD * sizeof(float));
+            }
+            for (int kh = 0; kh < NKV; kh++) {
+                float *dk = kt + ((size_t)kh * (size_t)L + (size_t)t) * (size_t)HD;
+                float *dv = vt + ((size_t)kh * (size_t)L + (size_t)t) * (size_t)HD;
+                const float *sk = k_buf + ((size_t)t * (size_t)NKV + (size_t)kh) * (size_t)HD;
+                const float *sv = v_buf + ((size_t)t * (size_t)NKV + (size_t)kh) * (size_t)HD;
+                if (k_norm) i4_rms_norm(sk, k_norm, 1, HD, qc.rms_norm_eps, dk);
+                else        memcpy(dk, sk, (size_t)HD * sizeof(float));
+                memcpy(dv, sv, (size_t)HD * sizeof(float));
+            }
+        }
+        i4_qwen_apply_rope_1d(qt, NH, L, HD, qc.rope_theta);
+        i4_qwen_apply_rope_1d(kt, NKV, L, HD, qc.rope_theta);
+
+        for (int hh = 0; hh < NH; hh++) {
+            int kh = hh / gqa_rep;
+            const float *qh = qt + (size_t)hh * (size_t)L * (size_t)HD;
+            const float *khp = kt + (size_t)kh * (size_t)L * (size_t)HD;
+            const float *vhp = vt + (size_t)kh * (size_t)L * (size_t)HD;
+            for (int i = 0; i < L; i++) {
+                const float *qi = qh + (size_t)i * (size_t)HD;
+                float max_s = -INFINITY;
+                for (int t = 0; t <= i; t++) {
+                    float s = i4_dot_f32(qi, khp + (size_t)t * (size_t)HD, HD) * attn_scale;
+                    scores[t] = s;
+                    if (s > max_s) max_s = s;
+                }
+                float sum_e = 0.0f;
+                for (int t = 0; t <= i; t++) {
+                    scores[t] = expf(scores[t] - max_s);
+                    sum_e += scores[t];
+                }
+                float inv_s = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
+                float *oi = a_out + ((size_t)i * (size_t)NH + (size_t)hh) * (size_t)HD;
+                memset(oi, 0, (size_t)HD * sizeof(float));
+                for (int t = 0; t <= i; t++) {
+                    float w = scores[t] * inv_s;
+                    const float *vt_row = vhp + (size_t)t * (size_t)HD;
+                    for (int d = 0; d < HD; d++) oi[d] += w * vt_row[d];
+                }
+            }
+        }
+        i4_linear_forward(&wo, a_out, L, o_out, nt);
+        for (size_t i = 0; i < lh_sz; i++) h[i] += o_out[i];
+
+        /* 2. SwiGLU MLP */
+        i4_rms_norm(h, post_ln, L, H, qc.rms_norm_eps, h_norm);
+        i4_linear_forward(&wg, h_norm, L, g_buf, nt);
+        i4_linear_forward(&wu, h_norm, L, u_buf, nt);
+        for (size_t i = 0; i < lff_sz; i++) {
+            float gv = g_buf[i];
+            g_buf[i] = (gv / (1.0f + expf(-gv))) * u_buf[i];
+        }
+        i4_linear_forward(&wd, g_buf, L, o_out, nt);
+        for (size_t i = 0; i < lh_sz; i++) h[i] += o_out[i];
+
+        /* Free layer weights immediately */
+        free(in_ln); free(post_ln); free(q_norm); free(k_norm);
+        i4_linear_free(&wq); i4_linear_free(&wk); i4_linear_free(&wv); i4_linear_free(&wo);
+        i4_linear_free(&wg); i4_linear_free(&wu); i4_linear_free(&wd);
+
+        /* NEW-P1-6: Write directly into final interleaved [L, H, num_taps] output buffer */
+        for (int k_tap = 0; k_tap < num_taps; k_tap++) {
+            if (tap_layers[k_tap] == l) {
+                for (int t = 0; t < L; t++) {
+                    const float *hr = h + (size_t)t * (size_t)H;
+                    float *fr = feats + (size_t)t * feat_dim;
+                    for (int d = 0; d < H; d++) {
+                        fr[(size_t)d * (size_t)num_taps + (size_t)k_tap] = hr[d];
+                    }
+                }
+            }
+        }
+    }
+
+    i4_archive_close(ar);
+    free(tap_layers);
+    free(h); free(h_norm); free(q_buf); free(k_buf); free(v_buf);
+    free(qt); free(kt); free(vt); free(a_out); free(o_out);
+    free(g_buf); free(u_buf); free(scores);
+
+    if (rc == 0) {
+        *out_features = feats;
+        *out_num_tokens = L;
+    } else {
+        free(feats);
+    }
+    return rc;
+}
+
+int tripi_i4_generate_png(
+    const char *model_dir,
+    const char *prompt,
+    const TriPiIdeogram4GenConfig *gcfg,
+    uint8_t **out_png,
+    size_t *out_png_len,
+    TriPiIdeogram4Stats *stats,
+    char *err,
+    size_t err_cap
+) {
+    if (!model_dir || !gcfg || !out_png || !out_png_len) {
+        i4_set_err(err, err_cap, "invalid arguments to tripi_i4_generate_png");
+        return -1;
+    }
+
+    TriPiIdeogram4Config dir_cfg;
+    (void)tripi_i4_config_from_dir(model_dir, &dir_cfg);
+
+    char te_dir[1024], te_st[1024], tok_file[1024];
+    snprintf(te_dir, sizeof(te_dir), "%s/text_encoder", model_dir);
+    snprintf(te_st, sizeof(te_st), "%s/text_encoder/model.safetensors", model_dir);
+    snprintf(tok_file, sizeof(tok_file), "%s/tokenizer/tokenizer.json", model_dir);
+    bool has_text_encoder = (i4_path_is_file(te_st) || i4_dir_has_safetensors(te_dir)) &&
+                            i4_path_is_file(tok_file);
+
+    const char *synth_env = getenv("TRIPI_I4_SYNTHETIC_COND");
+    bool allow_synth = (synth_env && strcmp(synth_env, "1") == 0);
+
+    int num_text_tokens = 0;
+    float *text_features = NULL;
+
+    if (prompt && prompt[0]) {
+        if (has_text_encoder) {
+            /* Phase 1: Run Qwen3-VL-8B NF4 13-layer encoder & free it BEFORE loading DiT+VAE */
+            if (i4_qwen3vl_encode_prompt(model_dir, prompt, &dir_cfg, gcfg->n_threads,
+                                         &text_features, &num_text_tokens, err, err_cap) != 0) {
+                return -1;
+            }
+        } else if (allow_synth) {
+            int LD = dir_cfg.llm_features_dim;
+            int max_tok = dir_cfg.max_text_tokens > 0 ? dir_cfg.max_text_tokens : 64;
+            if (max_tok > 64) max_tok = 64;
+            uint64_t tok_hashes[64];
+            const char *p = prompt;
+            while (*p && num_text_tokens < max_tok) {
+                while (*p && isspace((unsigned char)*p)) p++;
+                if (!*p) break;
+                uint64_t h = 0xcbf29ce484222325ULL;
+                while (*p && !isspace((unsigned char)*p)) {
+                    h ^= (uint64_t)(unsigned char)(*p++);
+                    h *= 0x100000001b3ULL;
+                }
+                tok_hashes[num_text_tokens++] = h;
+            }
+            if (num_text_tokens > 0 && LD > 0) {
+                text_features = (float *)i4_alloc64((size_t)num_text_tokens * (size_t)LD * sizeof(float));
+                if (!text_features) {
+                    i4_set_err(err, err_cap, "OOM allocating prompt features");
+                    return -1;
+                }
+                for (int t = 0; t < num_text_tokens; t++) {
+                    I4Rng prng;
+                    i4_rng_seed(&prng, tok_hashes[t] ^ ((uint64_t)t * 0x9e3779b97f4a7c15ULL));
+                    float *row = text_features + (size_t)t * (size_t)LD;
+                    for (int d = 0; d < LD; d++) {
+                        row[d] = i4_rng_normal(&prng) * 0.1f;
+                    }
+                }
+            }
+        } else {
+            i4_set_err(err, err_cap,
+                       "Ideogram 4 requires Qwen3-VL text encoder conditioning "
+                       "(text_encoder/model.safetensors not found; pass features via "
+                       "tripi_i4_generate_png_from_features() or set TRIPI_I4_SYNTHETIC_COND=1 for synthetic testing)");
+            return -1;
+        }
+    }
+
+    /* Phase 2: Load DiT + FLUX.2 VAE now that text encoder is completely freed */
+    TriPiIdeogram4 *pipe = tripi_i4_pipeline_load(model_dir, &dir_cfg, gcfg->n_threads, err, err_cap);
+    if (!pipe) {
+        free(text_features);
+        return -1;
+    }
+
+    int rc = tripi_i4_generate_png_from_features(pipe, text_features, num_text_tokens,
+                                                 gcfg, out_png, out_png_len, stats, err, err_cap);
+    free(text_features);
+    tripi_i4_pipeline_free(pipe);
+    return rc;
 }

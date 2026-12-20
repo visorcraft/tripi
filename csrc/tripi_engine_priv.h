@@ -7,12 +7,14 @@
 #define TRIPI_ENGINE_PRIV_H
 
 #include "tripi_engine_c.h"
+#include "tripi_phase_stats.h"
 #include "tripi_cix.h"
 #include "tripi_dense27b.h"
 #include "tripi_drafter.h"
 #include "tripi_flung.h"
 #include "tripi_gemma4.h"
 #include "tripi_lora.h"
+#include "tripi_nemotron_h.h"
 #include "tripi_npu.h"
 #include "tripi_pack_cache.h"
 #include "tripi_pixel.h"
@@ -133,6 +135,9 @@ struct TriPiEngine {
     TriPiFlung        *flung;
     TriPiPixelModel   *pixel_model;
     TriPiPixelState   *pixel_state;
+    TriPiNemotronH    *nh_model;
+    bool               nh_logits_ready;
+    bool               is_synthetic;
     TriPiZayaHeads    *zaya_heads;
     char               zaya_heads_path[1024];
     float             *gpu_head_rot_buf; /* [16 * H] single-application Hadamard GPU head scratch */
@@ -201,6 +206,7 @@ struct TriPiEngine {
     float             *spec_hall;    /* [17 * H] */
     TriPiLoraAdapter  *lora;         /* optional runtime PEFT LoRA adapter (must outlive tripi_v2_moe_free) */
     TriPiSpecGateStats spec_gate;    /* speculation auto-gate aggregate (W1); never reset per request */
+    TriPiGenPhaseStats last_phase_stats; /* per-phase ms/committed-tok telemetry from last generate */
 
     /* R7: model registry descriptor, coarse backend ops facade, and typed resolved config */
     const TriPiArchDescriptor *arch_desc;
@@ -258,6 +264,17 @@ int  tripi_eng_load_dense_gqa(TriPiEngine *eng);
 int  tripi_eng_load_moe_family(TriPiEngine *eng);
 int  tripi_eng_load_qwen4(TriPiEngine *eng);
 int  tripi_eng_load_gptoss(TriPiEngine *eng);
+int  tripi_eng_load_nemotron_h(TriPiEngine *eng);
+int  tripi_eng_load_ideogram4_diag(TriPiEngine *eng);
+
+/* Nemotron-H MoE coarse backend ops (tripi_engine_c.c -> tripi_registry.c) */
+void tripi_eng_nh_ops_destroy(void *ctx);
+void tripi_eng_nh_ops_reset(void *ctx);
+int  tripi_eng_nh_ops_prefill(void *ctx, const int32_t *ids, const float *embeds_opt,
+                              int n, int pos0, bool do_head, float *out_h, int32_t *out_tok);
+int  tripi_eng_nh_ops_step(void *ctx, int32_t tok, int pos, float *out_h, int32_t *out_tok);
+int  tripi_eng_nh_ops_body_step(void *ctx, int32_t tok, int pos, float *out_h);
+int  tripi_eng_nh_ops_logits(void *ctx, const float *h, float *out_logits);
 
 /* Internal head/verify/prefill/error helpers (tripi_engine_c.c -> tripi_generate.c) */
 int32_t tripi_eng_run_q4_head(TriPiEngine *eng, const float *h_final);

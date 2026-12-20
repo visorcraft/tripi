@@ -50,6 +50,7 @@
 
 #include "tripi_affinity.h"
 #include "tripi_anima.h"
+#include "tripi_ideogram4.h"
 #include "tripi_detect.h"
 #include "tripi_engine_c.h"
 #include "tripi_lora.h"
@@ -131,10 +132,12 @@ typedef struct {
     TriPiMmContext    *mm;
     TriPiMmInfo        mm_info;
     TriPiDetector     *det;
-    bool               is_anima;
-    char               anima_dir[1024];
-    TriPiAnimaGenConfig anima_default_cfg;
-    pthread_mutex_t    anima_mu;
+    bool                    is_anima;
+    bool                    is_ideogram4;
+    char                    anima_dir[1024];
+    TriPiAnimaGenConfig     anima_default_cfg;
+    TriPiIdeogram4GenConfig i4_default_cfg;
+    pthread_mutex_t         anima_mu;
     char               model_name[128];
     uint64_t           model_file_bytes;
     char               tmpl_override[64];
@@ -627,7 +630,7 @@ static void handle_health(ServerState *srv, int fd) {
         srv->mm ? "true" : "false",
         (srv->mm && srv->mm_info.gpu_active) ? "true" : "false",
         (srv->mm && srv->mm_info.vpu_enabled) ? "true" : "false",
-        srv->is_anima ? "true" : "false",
+        (srv->is_anima || srv->is_ideogram4) ? "true" : "false",
         srv->info.can_batch ? "true" : "false",
         sst.effective_batch_cap,
         (double)srv->info.kv_bytes / (1024.0 * 1024.0),
@@ -1070,7 +1073,7 @@ static int32_t server_prefix_common_len_cached(
 }
 
 static void handle_images_generations(ServerState *srv, int fd, const HttpReq *req) {
-    if (!srv->is_anima) {
+    if (!srv->is_anima && !srv->is_ideogram4) {
         send_http_error(fd, 400, "Bad Request", "loaded model does not support /v1/images/generations");
         return;
     }
@@ -1117,10 +1120,10 @@ static void handle_images_generations(ServerState *srv, int fd, const HttpReq *r
     if (jw > 0) gcfg.width = (int)jw;
     if (jh > 0) gcfg.height = (int)jh;
 
-    if (gcfg.width < 64 || gcfg.height < 64 || gcfg.width > 2048 || gcfg.height > 2048 ||
+    if (gcfg.width < 16 || gcfg.height < 16 || gcfg.width > 2048 || gcfg.height > 2048 ||
         (gcfg.width % 16) != 0 || (gcfg.height % 16) != 0) {
         tripi_json_free(body);
-        send_http_error_param(fd, 400, "Bad Request", "size", "width and height must be in [64, 2048] and divisible by 16");
+        send_http_error_param(fd, 400, "Bad Request", "size", "width and height must be in [16, 2048] and divisible by 16");
         return;
     }
 
@@ -1152,12 +1155,32 @@ static void handle_images_generations(ServerState *srv, int fd, const HttpReq *r
     uint8_t *png_buf = NULL;
     size_t png_len = 0;
     TriPiAnimaStats ast;
+    TriPiIdeogram4Stats i4st;
     memset(&ast, 0, sizeof(ast));
+    memset(&i4st, 0, sizeof(i4st));
     char err[256] = {0};
+    int rc = -1;
 
-    pthread_mutex_lock(&srv->anima_mu);
-    int rc = tripi_anima_generate_png(srv->anima_dir, &gcfg, &png_buf, &png_len, &ast, err, sizeof(err));
-    pthread_mutex_unlock(&srv->anima_mu);
+    if (srv->is_ideogram4) {
+        TriPiIdeogram4GenConfig i4g = srv->i4_default_cfg;
+        i4g.width  = gcfg.width;
+        i4g.height = gcfg.height;
+        if (jsteps > 0) i4g.num_steps = (int)jsteps;
+        if (tripi_json_get(body, "cfg_scale") || tripi_json_get(body, "cfg") ||
+            tripi_json_get(body, "guidance_scale")) {
+            i4g.guidance_scale = gcfg.cfg_scale;
+        }
+        if (tripi_json_get(body, "seed")) i4g.seed = gcfg.seed;
+        if (tripi_json_get(body, "teacache")) i4g.teacache_thresh = gcfg.teacache_thresh;
+
+        pthread_mutex_lock(&srv->anima_mu);
+        rc = tripi_i4_generate_png(srv->anima_dir, prompt, &i4g, &png_buf, &png_len, &i4st, err, sizeof(err));
+        pthread_mutex_unlock(&srv->anima_mu);
+    } else {
+        pthread_mutex_lock(&srv->anima_mu);
+        rc = tripi_anima_generate_png(srv->anima_dir, &gcfg, &png_buf, &png_len, &ast, err, sizeof(err));
+        pthread_mutex_unlock(&srv->anima_mu);
+    }
 
     tripi_json_free(body);
 
@@ -1166,7 +1189,11 @@ static void handle_images_generations(ServerState *srv, int fd, const HttpReq *r
         pthread_mutex_lock(&srv->stat_mu);
         srv->req_err++;
         pthread_mutex_unlock(&srv->stat_mu);
-        send_http_error(fd, 500, "Internal Server Error", err[0] ? err : "image generation failed");
+        if (strstr(err, "requires Qwen3-VL") != NULL || strstr(err, "tokenizer") != NULL) {
+            send_http_error(fd, 501, "Not Implemented", err);
+        } else {
+            send_http_error(fd, 500, "Internal Server Error", err[0] ? err : "image generation failed");
+        }
         return;
     }
 
@@ -1184,16 +1211,26 @@ static void handle_images_generations(ServerState *srv, int fd, const HttpReq *r
     tripi_jb_raw(&jb, b64, b64_len);
     tripi_jb_puts(&jb, "\"}]");
     if (inc_stats) {
-        tripi_jb_printf(&jb,
-            ",\"tripi_stats\":{\"width\":%d,\"height\":%d,\"steps_executed\":%d"
-            ",\"teacache_skipped\":%d,\"text_encode_ms\":%.2f,\"dit_total_ms\":%.2f"
-            ",\"dit_step_avg_ms\":%.2f,\"vae_decode_ms\":%.2f,\"total_ms\":%.2f"
-            ",\"npu_jobs\":%llu,\"npu_fallbacks\":%llu,\"gpu_dispatches\":%llu}",
-            gcfg.width, gcfg.height, ast.steps_executed, ast.teacache_skipped_steps,
-            ast.text_encode_ms, ast.dit_total_ms, ast.dit_step_avg_ms,
-            ast.vae_decode_ms, ast.total_ms,
-            (unsigned long long)ast.npu_jobs, (unsigned long long)ast.npu_fallbacks,
-            (unsigned long long)ast.gpu_dispatches);
+        if (srv->is_ideogram4) {
+            tripi_jb_printf(&jb,
+                ",\"tripi_stats\":{\"backend\":\"ideogram4\",\"width\":%d,\"height\":%d,\"steps_executed\":%d"
+                ",\"teacache_skipped\":%d,\"dit_total_ms\":%.2f,\"dit_step_avg_ms\":%.2f"
+                ",\"vae_decode_ms\":%.2f,\"png_encode_ms\":%.2f,\"total_ms\":%.2f}",
+                gcfg.width, gcfg.height, i4st.steps_executed, i4st.teacache_skipped_steps,
+                i4st.dit_total_ms, i4st.dit_step_avg_ms, i4st.vae_decode_ms,
+                i4st.png_encode_ms, i4st.total_ms);
+        } else {
+            tripi_jb_printf(&jb,
+                ",\"tripi_stats\":{\"backend\":\"anima\",\"width\":%d,\"height\":%d,\"steps_executed\":%d"
+                ",\"teacache_skipped\":%d,\"text_encode_ms\":%.2f,\"dit_total_ms\":%.2f"
+                ",\"dit_step_avg_ms\":%.2f,\"vae_decode_ms\":%.2f,\"total_ms\":%.2f"
+                ",\"npu_jobs\":%llu,\"npu_fallbacks\":%llu,\"gpu_dispatches\":%llu}",
+                gcfg.width, gcfg.height, ast.steps_executed, ast.teacache_skipped_steps,
+                ast.text_encode_ms, ast.dit_total_ms, ast.dit_step_avg_ms,
+                ast.vae_decode_ms, ast.total_ms,
+                (unsigned long long)ast.npu_jobs, (unsigned long long)ast.npu_fallbacks,
+                (unsigned long long)ast.gpu_dispatches);
+        }
     }
     tripi_jb_puts(&jb, "}");
     free(b64);
@@ -1207,7 +1244,7 @@ static void handle_images_generations(ServerState *srv, int fd, const HttpReq *r
 }
 
 static void handle_completions(ServerState *srv, int fd, const HttpReq *req, bool is_chat) {
-    if (srv->is_anima) {
+    if (srv->is_anima || srv->is_ideogram4) {
         send_http_error(fd, 400, "Bad Request", "loaded model is text-to-image; use POST /v1/images/generations");
         return;
     }
@@ -2060,8 +2097,8 @@ static void ollama_be_get_model_info(void *user, TriPiOllamaModelInfo *out) {
     out->vocab               = srv->info.vocab;
     out->load_duration_ns    = (int64_t)(srv->info.load_s * 1e9);
     out->has_vision          = (srv->mm != NULL);
-    out->has_tools           = (!srv->is_anima && srv->info.family != TRIPI_FAMILY_PIXELLM);
-    out->is_image_gen        = srv->is_anima;
+    out->has_tools           = (!srv->is_anima && !srv->is_ideogram4 && srv->info.family != TRIPI_FAMILY_PIXELLM);
+    out->is_image_gen        = (srv->is_anima || srv->is_ideogram4);
     out->supports_embeddings = false;
     out->default_gp          = srv->default_gp;
 }
@@ -2636,11 +2673,14 @@ int main(int argc, char **argv) {
     TriPiGenParams gp;
     TriPiSchedulerConfig scfg;
     TriPiAnimaGenConfig acfg;
+    TriPiIdeogram4GenConfig i4cfg;
     tripi_engine_config_default(&cfg);
     tripi_gen_params_default(&gp);
     gp.mtp_policy = TRIPI_POLICY_AUTO;
     tripi_scheduler_config_default(&scfg);
     tripi_anima_config_default(&acfg);
+    tripi_i4_gen_config_preset(&i4cfg, TRIPI_I4_PRESET_DEFAULT_20);
+    const char *image_backend = "auto";
     cfg.eager_npu = 1;
     gp.max_new = 512;
 
@@ -2785,6 +2825,16 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--pld-k") == 0 && i + 1 < argc) gp.pld_k = atoi(argv[++i]);
         else if (strcmp(a, "--draft-vocab") == 0 && i + 1 < argc) gp.draft_vocab = atoi(argv[++i]);
         else if (strcmp(a, "--max-body-mb") == 0 && i + 1 < argc) max_body = (size_t)atoi(argv[++i]) * 1024u * 1024u;
+        else if (strcmp(a, "--image-backend") == 0 && i + 1 < argc) {
+            image_backend = argv[++i];
+            if (strcmp(image_backend, "auto") != 0 &&
+                strcmp(image_backend, "anima") != 0 &&
+                strcmp(image_backend, "ideogram4") != 0) {
+                fprintf(stderr, "error: invalid --image-backend '%s' (expected auto, anima, or ideogram4)\n",
+                        image_backend);
+                return 2;
+            }
+        }
         else if (strcmp(a, "--anima-quant") == 0 && i + 1 < argc) {
             const char *aq = argv[++i];
             if (strcmp(aq, "q4") == 0 || strcmp(aq, "q4_t") == 0 || strcmp(aq, "q4t") == 0) acfg.quant = TRIPI_ANIMA_QUANT_Q4;
@@ -2834,7 +2884,31 @@ int main(int argc, char **argv) {
     if (api_key) snprintf(srv.api_key, sizeof(srv.api_key), "%s", api_key);
     if (tmpl)    snprintf(srv.tmpl_override, sizeof(srv.tmpl_override), "%s", tmpl);
 
-    if (tripi_anima_is_model_dir(cfg.gguf_path)) {
+    bool is_i4_dir = tripi_i4_is_model_dir(cfg.gguf_path);
+    bool use_i4    = (strcmp(image_backend, "ideogram4") == 0) ||
+                     (strcmp(image_backend, "auto") == 0 && is_i4_dir);
+    bool use_anima = (strcmp(image_backend, "anima") == 0) ||
+                     (strcmp(image_backend, "auto") == 0 && !is_i4_dir && tripi_anima_is_model_dir(cfg.gguf_path));
+
+    if (use_i4) {
+        srv.is_ideogram4 = true;
+        snprintf(srv.anima_dir, sizeof(srv.anima_dir), "%s", cfg.gguf_path);
+        i4cfg.n_threads = cfg.n_threads;
+        srv.i4_default_cfg = i4cfg;
+        srv.anima_default_cfg = acfg;
+        srv.anima_default_cfg.width  = i4cfg.width;
+        srv.anima_default_cfg.height = i4cfg.height;
+        srv.anima_default_cfg.steps  = i4cfg.num_steps;
+        srv.anima_default_cfg.cfg_scale = i4cfg.guidance_scale;
+        snprintf(srv.info.arch, sizeof(srv.info.arch), "ideogram4");
+        srv.info.tmax    = TRIPI_I4_DEFAULT_MAX_TEXT_TOKENS;
+        srv.info.has_npu = false;
+        if (model_name && model_name[0]) {
+            snprintf(srv.model_name, sizeof(srv.model_name), "%s", model_name);
+        } else {
+            snprintf(srv.model_name, sizeof(srv.model_name), "ideogram-4");
+        }
+    } else if (use_anima) {
         srv.is_anima = true;
         snprintf(srv.anima_dir, sizeof(srv.anima_dir), "%s", cfg.gguf_path);
         acfg.n_threads    = cfg.n_threads;

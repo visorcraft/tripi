@@ -1316,6 +1316,8 @@ struct TriPiNemotronH {
 
     /* Scratch buffers (reused across calls, zero malloc in hot loop) */
     float *scratch_h;       /* [chunk_size * H] */
+    float *last_hidden;     /* [H] final pre-norm hidden state from last prefill/decode */
+    bool   last_hidden_valid;
     float *scratch_norm;    /* [H] */
     float *scratch_zxbcdt;  /* [ssm_in_dim] */
     float *scratch_xbc;     /* [conv_dim] */
@@ -1478,6 +1480,7 @@ static int nh_alloc_runtime(TriPiNemotronH *m, char *err_buf, size_t err_cap) {
     int32_t kv_dim = c->n_kv_heads * c->head_dim;
 
     m->scratch_h       = (float *)calloc((size_t)m->opts.chunk_size * (size_t)c->hidden_size, sizeof(float));
+    m->last_hidden     = (float *)calloc((size_t)c->hidden_size, sizeof(float));
     m->scratch_norm    = (float *)calloc((size_t)c->hidden_size, sizeof(float));
     m->scratch_zxbcdt  = (float *)calloc((size_t)(m->ssm_in_dim > 0 ? m->ssm_in_dim : 1), sizeof(float));
     m->scratch_xbc     = (float *)calloc((size_t)(m->conv_dim > 0 ? m->conv_dim : 1), sizeof(float));
@@ -1493,7 +1496,7 @@ static int nh_alloc_runtime(TriPiNemotronH *m, char *err_buf, size_t err_cap) {
     m->scratch_moe_acc = (float *)calloc((size_t)c->hidden_size, sizeof(float));
     m->scratch_scores  = (float *)calloc((size_t)nt * (size_t)m->opts.max_seq_len, sizeof(float));
 
-    if (!m->scratch_h || !m->scratch_norm || !m->scratch_zxbcdt || !m->scratch_xbc ||
+    if (!m->scratch_h || !m->last_hidden || !m->scratch_norm || !m->scratch_zxbcdt || !m->scratch_xbc ||
         !m->scratch_ssm_y || !m->scratch_ssm_yn || !m->scratch_q || !m->scratch_k ||
         !m->scratch_v || !m->scratch_attn_o || !m->scratch_proj_o || !m->scratch_router ||
         !m->scratch_moe_h || !m->scratch_moe_acc || !m->scratch_scores) {
@@ -1885,6 +1888,7 @@ void tripi_nh_close(TriPiNemotronH *m) {
     free(m->owned_ptrs);
 
     free(m->scratch_h);
+    free(m->last_hidden);
     free(m->scratch_norm);
     free(m->scratch_zxbcdt);
     free(m->scratch_xbc);
@@ -1919,6 +1923,7 @@ void tripi_nh_reset(TriPiNemotronH *m) {
     if (!m) return;
     const TriPiNemotronHConfig *c = &m->cfg;
     m->pos = 0;
+    m->last_hidden_valid = false;
     if (m->mamba_states) {
         size_t conv_b = (size_t)(c->ssm_conv_kernel - 1) * (size_t)m->conv_dim * sizeof(float);
         size_t ssm_b  = (size_t)c->ssm_n_heads * (size_t)c->ssm_head_dim * (size_t)c->ssm_state_size * sizeof(float);
@@ -2237,7 +2242,12 @@ int tripi_nh_prefill(
         offset += cur;
 
         if (offset == n_tokens) {
-            nh_compute_logits(m, m->scratch_h + (size_t)(cur - 1) * (size_t)H, out_logits_opt, out_argmax_opt);
+            const float *last_h = m->scratch_h + (size_t)(cur - 1) * (size_t)H;
+            if (m->last_hidden) {
+                memcpy(m->last_hidden, last_h, (size_t)H * sizeof(float));
+                m->last_hidden_valid = true;
+            }
+            nh_compute_logits(m, last_h, out_logits_opt, out_argmax_opt);
         }
     }
 
@@ -2275,10 +2285,29 @@ int tripi_nh_decode_step(
     }
 
     m->pos++;
+    if (m->last_hidden) {
+        memcpy(m->last_hidden, h, (size_t)c->hidden_size * sizeof(float));
+        m->last_hidden_valid = true;
+    }
     nh_compute_logits(m, h, out_logits_opt, out_argmax_opt);
 
     m->stats.tokens_decoded++;
     m->stats.decode_s += nh_now_s() - t0;
+    return 0;
+}
+
+const float *tripi_nh_last_hidden(const TriPiNemotronH *m) {
+    if (!m || !m->last_hidden || !m->last_hidden_valid) return NULL;
+    return m->last_hidden;
+}
+
+int tripi_nh_logits_from_hidden(
+    TriPiNemotronH *m,
+    const float *h,
+    float *out_logits
+) {
+    if (!m || !h || !out_logits) return -1;
+    nh_compute_logits(m, h, out_logits, NULL);
     return 0;
 }
 

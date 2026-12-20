@@ -2,6 +2,7 @@
 #define TRIPI_V4_INTERNAL_H
 
 #include "tripi_v4.h"
+#include "tripi_arena.h"
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -84,8 +85,12 @@ struct TriPiWorkspace {
     float          *gdn_out;
     void           *q8k_buf;      // [max_tokens, max_k/256] TriPiQ8KBlock
     void           *q80_buf;      // [max_tokens, max_k/32]  TriPiQ80Block
-    uint32_t        max_k;
-    uint64_t        allocated_bytes;
+    uint32_t           max_k;
+    uint64_t           allocated_bytes;
+    TriPiArena        *batch_arena;
+    TriPiWorkerScratch worker_scratch;
+    TriPiMemLedger     mem_ledger;
+    int                accounted;
 };
 
 struct TriPiSequence {

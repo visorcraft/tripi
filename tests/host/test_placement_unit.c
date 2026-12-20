@@ -71,6 +71,30 @@ static void test_static_policy_table(void) {
     CHECK(hit && c.use_npu && fabsf(c.gpu_head_frac - 0.35f) < 0.01f && c.n_threads == 7,
           "quokka nl>=80 stays on NPU+GPU at M=1");
 
+    /* Finding #1b: Gemma-4 E2B (35L) and Nemotron-3.5-Bolt-E4B (42L) keep NPU enabled under AUTO */
+    hit = tripi_placement_static_lookup("gemma4", TRIPI_WFMT_Q4, 35, true, true, TRIPI_PHASE_PREFILL, &c);
+    CHECK(hit && c.use_npu, "gemma4 E2B (35L) prefill must keep NPU ON");
+    hit = tripi_placement_static_lookup("gemma4", TRIPI_WFMT_Q4, 35, true, true, TRIPI_PHASE_DECODE, &c);
+    CHECK(hit && c.use_npu, "gemma4 E2B (35L) decode must keep NPU ON");
+    hit = tripi_placement_static_lookup("gemma4", TRIPI_WFMT_Q8, 42, true, true, TRIPI_PHASE_DECODE, &c);
+    CHECK(hit && c.use_npu, "gemma4 Bolt-E4B (42L) decode must keep NPU ON");
+    hit = tripi_placement_static_lookup("gemma3n", TRIPI_WFMT_Q4, 35, true, true, TRIPI_PHASE_PREFILL, &c);
+    CHECK(hit && c.use_npu, "gemma3n (35L) prefill must keep NPU ON");
+
+    /* Finding #3: qwen35 Q8_0 (36L) keeps NPU ON for prefill, CPU for <80L decode, NPU for >=80L decode */
+    hit = tripi_placement_static_lookup("qwen35", TRIPI_WFMT_Q8, 36, true, true, TRIPI_PHASE_PREFILL, &c);
+    CHECK(hit && c.use_npu, "qwen35 Q8_0 (36L) prefill must keep NPU ON");
+    hit = tripi_placement_static_lookup("qwen35", TRIPI_WFMT_Q8, 36, true, true, TRIPI_PHASE_DECODE, &c);
+    CHECK(hit && !c.use_npu && c.n_threads == 8, "qwen35 Q8_0 (36L) decode uses CPU 8t");
+    hit = tripi_placement_static_lookup("qwen35", TRIPI_WFMT_Q8, 80, true, true, TRIPI_PHASE_DECODE, &c);
+    CHECK(hit && c.use_npu, "qwen35 Q8_0 (80L) decode uses NPU");
+
+    /* Explicit qwen3moe CPU+GPU and quokka <80L NPU prefill */
+    hit = tripi_placement_static_lookup("qwen3moe", TRIPI_WFMT_Q4, 48, true, true, TRIPI_PHASE_PREFILL, &c);
+    CHECK(hit && !c.use_npu && fabsf(c.gpu_head_frac - 0.25f) < 0.01f, "qwen3moe prefill is CPU+GPU");
+    hit = tripi_placement_static_lookup("quokka", TRIPI_WFMT_Q4, 48, true, true, TRIPI_PHASE_PREFILL, &c);
+    CHECK(hit && c.use_npu, "quokka <80L prefill keeps NPU ON");
+
     hit = tripi_placement_static_lookup("unknown_arch_xyz", TRIPI_WFMT_Q4, 32, true, true, TRIPI_PHASE_DECODE, &c);
     CHECK(!hit && !c.use_npu && c.n_threads == 8, "unknown arch defaults conservatively to CPU 8t");
 }

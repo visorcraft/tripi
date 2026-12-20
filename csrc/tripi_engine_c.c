@@ -84,14 +84,16 @@ const char *tripi_eng_keep_strdup(KeepList *kl, const char *s) {
 static pthread_mutex_t g_v2_pool_ref_mu = PTHREAD_MUTEX_INITIALIZER;
 static int             g_v2_pool_refs   = 0;
 
-static void v2_pool_ref_acquire(int n_threads, const int *cpu_ids, int active_override) {
+static int v2_pool_ref_acquire(int n_threads, const int *cpu_ids, int active_override) {
+    int rc = 0;
     pthread_mutex_lock(&g_v2_pool_ref_mu);
     if (g_v2_pool_refs == 0) {
-        tripi_v2_init_pool(n_threads, cpu_ids);
-        if (active_override > 0) tripi_v2_set_active_threads(active_override);
+        rc = tripi_v2_init_pool(n_threads, cpu_ids);
+        if (rc == 0 && active_override > 0) tripi_v2_set_active_threads(active_override);
     }
-    g_v2_pool_refs++;
+    if (rc == 0) g_v2_pool_refs++;
     pthread_mutex_unlock(&g_v2_pool_ref_mu);
+    return rc;
 }
 
 static void v2_pool_ref_release(void) {
@@ -250,6 +252,157 @@ static int load_flung(TriPiEngine *eng) {
     eng->info.has_npu  = (fi.has_npu != 0);
     eng->HC            = 1;
     return 0;
+}
+
+int tripi_eng_load_nemotron_h(TriPiEngine *eng) {
+    if (!eng || !eng->gguf) return -1;
+    TriPiNemotronHOpts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.max_seq_len = (eng->cfg.tmax > 0) ? eng->cfg.tmax : 8192;
+    opts.n_threads   = eng->cfg.n_threads;
+    opts.kv_type     = (eng->cfg.kv_type == 0) ? TRIPI_NH_KV_F16 : TRIPI_NH_KV_Q8_0;
+    opts.chunk_size  = 128;
+
+    char err[256] = {0};
+    eng->nh_model = tripi_nh_open_gguf(eng->gguf, &opts, err, sizeof(err));
+    if (!eng->nh_model) {
+        fprintf(stderr, "tripi_engine: nemotron_h load failed: %s\n", err[0] ? err : "unknown error");
+        return -1;
+    }
+
+    const TriPiNemotronHConfig *nc = tripi_nh_config(eng->nh_model);
+    TriPiNemotronHStats ns;
+    tripi_nh_stats(eng->nh_model, &ns);
+
+    eng->info.family        = TRIPI_FAMILY_NEMOTRON_H;
+    eng->info.nl            = nc->n_layers;
+    eng->info.H             = nc->hidden_size;
+    eng->info.NH            = nc->n_heads;
+    eng->info.NKV           = nc->n_kv_heads;
+    eng->info.HD            = nc->head_dim;
+    eng->info.NE            = nc->n_experts;
+    eng->info.TOPK          = nc->n_experts_used;
+    eng->info.FF            = nc->moe_ff_size;
+    eng->info.vocab         = nc->vocab_size;
+    eng->info.tmax          = opts.max_seq_len;
+    eng->info.kv_type       = (opts.kv_type == TRIPI_NH_KV_Q8_0) ? 1 : 0;
+    eng->info.kv_bytes      = (uint64_t)(ns.kv_cache_bytes + ns.ssm_state_bytes);
+    eng->info.has_recurrent = true;
+    eng->HC                 = 1;
+    eng->nh_logits_ready    = false;
+    if (eng->arch_desc) {
+        eng->ops     = &eng->arch_desc->ops;
+        eng->ops_ctx = eng;
+    }
+    return 0;
+}
+
+int tripi_eng_load_ideogram4_diag(TriPiEngine *eng) {
+    const char *p = (eng && eng->cfg.gguf_path) ? eng->cfg.gguf_path : "(null)";
+    struct stat st;
+    bool exists = (p && p[0] && stat(p, &st) == 0);
+    if (!exists) {
+        fprintf(stderr,
+                "tripi_engine: error: Ideogram 4 weights not found at '%s'. "
+                "Provide a diffusers directory containing transformer/ and vae/diffusion_pytorch_model.safetensors "
+                "via 'tripi-cli --image-backend ideogram4 --image-out out.png -m <dir> -p <prompt>' "
+                "or 'tripi-server -m <dir>' (POST /v1/images/generations)\n",
+                p);
+    } else {
+        fprintf(stderr,
+                "tripi_engine: error: Ideogram 4 ('%s') is a text-to-image diffusion model, not an autoregressive LLM; "
+                "use 'tripi-cli --image-backend ideogram4 --image-out out.png -m <dir> -p <prompt>' "
+                "or 'tripi-server -m <dir>' (POST /v1/images/generations)\n",
+                p);
+    }
+    return -1;
+}
+
+void tripi_eng_nh_ops_destroy(void *ctx) {
+    TriPiEngine *eng = (TriPiEngine *)ctx;
+    if (!eng) return;
+    if (eng->nh_model) {
+        tripi_nh_close(eng->nh_model);
+        eng->nh_model = NULL;
+    }
+    eng->nh_logits_ready = false;
+}
+
+void tripi_eng_nh_ops_reset(void *ctx) {
+    TriPiEngine *eng = (TriPiEngine *)ctx;
+    if (!eng) return;
+    if (eng->nh_model) tripi_nh_reset(eng->nh_model);
+    eng->nh_logits_ready = false;
+}
+
+int tripi_eng_nh_ops_prefill(void *ctx, const int32_t *ids, const float *embeds_opt,
+                             int n, int pos0, bool do_head, float *out_h, int32_t *out_tok) {
+    TriPiEngine *eng = (TriPiEngine *)ctx;
+    if (!eng || !eng->nh_model || !ids || n <= 0 || pos0 < 0) return TRIPI_OPS_ERR_INVAL;
+    if (embeds_opt != NULL) return TRIPI_OPS_ERR_UNSUPPORTED;
+    int32_t cur_pos = tripi_nh_pos(eng->nh_model);
+    if (pos0 == 0) {
+        if (cur_pos != 0) tripi_nh_reset(eng->nh_model);
+    } else if (pos0 != cur_pos) {
+        return TRIPI_OPS_ERR_INVAL;
+    }
+    eng->nh_logits_ready = false;
+    int32_t tok = -1;
+    int rc = tripi_nh_prefill(eng->nh_model, ids, n, eng->logits_buf, &tok);
+    if (rc != 0) return TRIPI_OPS_ERR_BACKEND;
+    eng->nh_logits_ready = (eng->logits_buf != NULL);
+    if (out_h && eng->info.H > 0) {
+        const float *lh = tripi_nh_last_hidden(eng->nh_model);
+        if (lh) memcpy(out_h, lh, (size_t)eng->info.H * sizeof(float));
+        else    memset(out_h, 0, (size_t)eng->info.H * sizeof(float));
+    }
+    if (out_tok) *out_tok = do_head ? tok : -1;
+    return TRIPI_OPS_OK;
+}
+
+int tripi_eng_nh_ops_step(void *ctx, int32_t tok, int pos, float *out_h, int32_t *out_tok) {
+    TriPiEngine *eng = (TriPiEngine *)ctx;
+    if (!eng || !eng->nh_model || pos < 0 || pos != tripi_nh_pos(eng->nh_model)) {
+        return TRIPI_OPS_ERR_INVAL;
+    }
+    eng->nh_logits_ready = false;
+    int32_t nt = -1;
+    int rc = tripi_nh_decode_step(eng->nh_model, tok, eng->logits_buf, &nt);
+    if (rc != 0) return TRIPI_OPS_ERR_BACKEND;
+    eng->nh_logits_ready = (eng->logits_buf != NULL);
+    if (out_h && eng->info.H > 0) {
+        const float *lh = tripi_nh_last_hidden(eng->nh_model);
+        if (lh) memcpy(out_h, lh, (size_t)eng->info.H * sizeof(float));
+        else    memset(out_h, 0, (size_t)eng->info.H * sizeof(float));
+    }
+    if (out_tok) *out_tok = nt;
+    return TRIPI_OPS_OK;
+}
+
+int tripi_eng_nh_ops_body_step(void *ctx, int32_t tok, int pos, float *out_h) {
+    TriPiEngine *eng = (TriPiEngine *)ctx;
+    if (!eng || !eng->nh_model || pos < 0 || pos != tripi_nh_pos(eng->nh_model)) {
+        return TRIPI_OPS_ERR_INVAL;
+    }
+    eng->nh_logits_ready = false;
+    int rc = tripi_nh_decode_step(eng->nh_model, tok, eng->logits_buf, NULL);
+    if (rc != 0) return TRIPI_OPS_ERR_BACKEND;
+    eng->nh_logits_ready = (eng->logits_buf != NULL);
+    if (out_h && eng->info.H > 0) {
+        const float *lh = tripi_nh_last_hidden(eng->nh_model);
+        if (lh) memcpy(out_h, lh, (size_t)eng->info.H * sizeof(float));
+        else    memset(out_h, 0, (size_t)eng->info.H * sizeof(float));
+    }
+    return TRIPI_OPS_OK;
+}
+
+int tripi_eng_nh_ops_logits(void *ctx, const float *h, float *out_logits) {
+    TriPiEngine *eng = (TriPiEngine *)ctx;
+    if (!eng || !eng->nh_model || !h || !out_logits) return TRIPI_OPS_ERR_INVAL;
+    if (tripi_nh_logits_from_hidden(eng->nh_model, h, out_logits) != 0) {
+        return TRIPI_OPS_ERR_BACKEND;
+    }
+    return TRIPI_OPS_OK;
 }
 
 static TriPiEngine *create_pixellm_engine(TriPiEngine *eng, double t0) {
@@ -450,7 +603,7 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
 
         TriPiPlacementFingerprint w2_fp;
         tripi_placement_build_fingerprint(
-            eng->info.model_fp[0] ? eng->info.model_fp : eng->cfg.gguf_path,
+            eng->model_fp[0] ? eng->model_fp : eng->cfg.gguf_path,
             (eng->cfg.npu_cache_dir && eng->cfg.npu_cache_dir[0]) ? eng->cfg.npu_cache_dir : "none",
             TRIPI_VERSION, "aipu-panvk", &w2_fp);
 
@@ -459,20 +612,24 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
                           tripi_placement_cache_load(NULL, &w2_fp, &w2_dec) == 0);
 
         TriPiPlacementCandidate pf_c, dec_c;
+        bool pf_known = false, dec_known = false;
         if (w2_cached) {
-            pf_c  = w2_dec.prefill;
-            dec_c = w2_dec.decode_m1;
+            pf_c      = w2_dec.prefill;
+            dec_c     = w2_dec.decode_m1;
+            pf_known  = true;
+            dec_known = true;
         } else {
             bool has_npu_hint = (eng->cfg.npu_policy != TRIPI_POLICY_OFF);
             bool has_gpu_hint = (eng->cfg.gpu_head_policy != TRIPI_POLICY_OFF);
-            tripi_placement_static_lookup(arch, w2_fmt, model_nl_est, has_npu_hint, has_gpu_hint, TRIPI_PHASE_PREFILL, &pf_c);
-            tripi_placement_static_lookup(arch, w2_fmt, model_nl_est, has_npu_hint, has_gpu_hint, TRIPI_PHASE_DECODE,  &dec_c);
+            pf_known  = tripi_placement_static_lookup(arch, w2_fmt, model_nl_est, has_npu_hint, has_gpu_hint, TRIPI_PHASE_PREFILL, &pf_c);
+            dec_known = tripi_placement_static_lookup(arch, w2_fmt, model_nl_est, has_npu_hint, has_gpu_hint, TRIPI_PHASE_DECODE,  &dec_c);
             /* Note: only persist placement cache entries when real non-NULL hardware probe
              * callbacks are executed; static lookup stays read-only so unmeasured entries
              * are never written to ~/.cache/tripi/placement/. */
         }
 
-        if (eng->cfg.npu_policy == TRIPI_POLICY_AUTO && !pf_c.use_npu && !dec_c.use_npu) {
+        if (eng->cfg.npu_policy == TRIPI_POLICY_AUTO &&
+            pf_known && dec_known && !pf_c.use_npu && !dec_c.use_npu) {
             eng->cfg.npu_policy = TRIPI_POLICY_OFF;
         }
         if (eng->cfg.gpu_head_policy == TRIPI_POLICY_AUTO && eng->cfg.gpu_head_frac <= 0.0f) {
@@ -571,8 +728,10 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
         if (write(lfd, &zero, sizeof(zero)) == (ssize_t)sizeof(zero)) eng->dma_lat_fd = lfd;
         else close(lfd);
     }
-    if (target_fam != TRIPI_FAMILY_GEMMA4 && target_fam != TRIPI_FAMILY_FLUNG) {
+    if (target_fam != TRIPI_FAMILY_GEMMA4 && target_fam != TRIPI_FAMILY_FLUNG &&
+        target_fam != TRIPI_FAMILY_NEMOTRON_H) {
         bool allow_phase_thr = eng->resolved_cfg.runtime.f9_phase_threads;
+        int pool_rc = 0;
         if (allow_phase_thr && is_dense27b_npu_cand && eng->plan.cpu.is_cix_p1 &&
             eng->plan.cpu.n_threads == 7 && eng->plan.cpu.npu_host_cpu == 0) {
             /* Phase 8 F9: spawn 8 A720 workers with cpu0 as parked tid=7.
@@ -581,9 +740,14 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
             int coop8[8];
             for (int i = 0; i < 7; i++) coop8[i] = eng->plan.cpu.cpu_ids[i];
             coop8[7] = eng->plan.cpu.npu_host_cpu;
-            v2_pool_ref_acquire(8, coop8, 7);
+            pool_rc = v2_pool_ref_acquire(8, coop8, 7);
         } else {
-            v2_pool_ref_acquire(eng->plan.cpu.n_threads, eng->plan.cpu.cpu_ids, 0);
+            pool_rc = v2_pool_ref_acquire(eng->plan.cpu.n_threads, eng->plan.cpu.cpu_ids, 0);
+        }
+        if (pool_rc != 0) {
+            fprintf(stderr, "tripi_engine: failed to initialize CPU worker pool (rc=%d)\n", pool_rc);
+            tripi_engine_destroy(eng);
+            return NULL;
         }
         eng->owns_v2_pool_ref = true;
     }
@@ -598,8 +762,10 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
     }
 
     int rc = -1;
-    if (target_fam == TRIPI_FAMILY_GEMMA4)      rc = load_gemma4(eng);
+    if (eng->arch_desc && eng->arch_desc->load) rc = eng->arch_desc->load(eng);
+    else if (target_fam == TRIPI_FAMILY_GEMMA4) rc = load_gemma4(eng);
     else if (target_fam == TRIPI_FAMILY_FLUNG)  rc = load_flung(eng);
+    else if (target_fam == TRIPI_FAMILY_NEMOTRON_H) rc = tripi_eng_load_nemotron_h(eng);
     else if (target_fam == TRIPI_FAMILY_QWEN4)  rc = tripi_eng_load_qwen4(eng);
     else if (target_fam == TRIPI_FAMILY_GPTOSS) rc = tripi_eng_load_gptoss(eng);
     else if (target_fam == TRIPI_FAMILY_MOE)    rc = tripi_eng_load_moe_family(eng);
@@ -636,7 +802,7 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
                 tripi_engine_destroy(eng);
                 return NULL;
             }
-            if (eng->info.family == TRIPI_FAMILY_PIXELLM) {
+            if (eng->info.family == TRIPI_FAMILY_PIXELLM || eng->info.family == TRIPI_FAMILY_NEMOTRON_H) {
                 fprintf(stderr, "tripi_engine: error: runtime --lora is not supported for arch=%s\n", arch);
                 tripi_engine_destroy(eng);
                 return NULL;
@@ -869,6 +1035,7 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
                eng->cfg.npu_policy != TRIPI_POLICY_OFF &&
                eng->info.family != TRIPI_FAMILY_GEMMA4 &&
                eng->info.family != TRIPI_FAMILY_FLUNG &&
+               eng->info.family != TRIPI_FAMILY_NEMOTRON_H &&
                !(eng->info.family == TRIPI_FAMILY_MOE && eng->info.NE == 0 && is_dense27b_arch)) {
         fprintf(stderr,
                 "tripi_engine: warning: --npu-cache '%s' ignored for arch='%s' (stream=%d); falling back to CPU\n",
@@ -1087,9 +1254,10 @@ TriPiEngine *tripi_engine_create_synthetic(const TriPiArchDescriptor *desc,
     eng->plan.resolved_kv_type = eng->cfg.kv_type;
     eng->info.can_batch        = tripi_registry_can_batch(desc, &probe);
 
-    eng->arch_desc = desc;
-    eng->ops       = &desc->ops;
-    eng->ops_ctx   = backend_ctx;
+    eng->arch_desc    = desc;
+    eng->ops          = &desc->ops;
+    eng->ops_ctx      = backend_ctx;
+    eng->is_synthetic = true;
 
     if (eng->info.H > 0) {
         eng->h_buf = (float *)calloc((size_t)eng->info.H, sizeof(float));
@@ -1111,7 +1279,7 @@ TriPiEngine *tripi_engine_create_synthetic(const TriPiArchDescriptor *desc,
 
 void tripi_engine_destroy(TriPiEngine *eng) {
     if (!eng) return;
-    bool was_synthetic = (eng->ops != NULL);
+    bool was_synthetic = eng->is_synthetic;
     if (eng->ops) {
         tripi_ops_destroy(eng->ops, eng->ops_ctx);
         eng->ops = NULL;
@@ -1190,6 +1358,10 @@ void tripi_engine_destroy(TriPiEngine *eng) {
     if (eng->pixel_model) {
         tripi_pixel_destroy(eng->pixel_model);
         eng->pixel_model = NULL;
+    }
+    if (eng->nh_model) {
+        tripi_nh_close(eng->nh_model);
+        eng->nh_model = NULL;
     }
     if (eng->owns_v2_pool_ref) {
         v2_pool_ref_release();
@@ -1324,6 +1496,10 @@ void tripi_engine_reset(TriPiEngine *eng) {
         case TRIPI_FAMILY_PIXELLM:
             if (eng->pixel_state) tripi_pixel_state_reset(eng->pixel_state);
             break;
+        case TRIPI_FAMILY_NEMOTRON_H:
+            if (eng->nh_model) tripi_nh_reset(eng->nh_model);
+            eng->nh_logits_ready = false;
+            break;
     }
 }
 
@@ -1344,7 +1520,9 @@ int32_t tripi_eng_run_q4_head(TriPiEngine *eng, const float *h_final) {
         int32_t gid[8], cidl[8];
         double gms = 0, cms = 0;
         gh->head_wait(1, gmax, gid, cmax, cidl, &gms, &cms);
-        return (cid < 0 || gmax[0] > cval) ? gid[0] : cid;
+        if (gid[0] >= 0) {
+            return (cid < 0 || gmax[0] > cval) ? gid[0] : cid;
+        }
     }
     float cval = 0.0f;
     int32_t cid = 0;
@@ -1374,7 +1552,9 @@ int32_t tripi_eng_run_moe_head(TriPiEngine *eng, const float *x_raw, const float
         int32_t gid[8], cidl[8];
         double gms = 0, cms = 0;
         gh->head_wait(1, gmax, gid, cmax, cidl, &gms, &cms);
-        return (cid < 0 || gmax[0] > cval) ? gid[0] : cid;
+        if (gid[0] >= 0) {
+            return (cid < 0 || gmax[0] > cval) ? gid[0] : cid;
+        }
     }
     float cval = 0.0f;
     int32_t cid = 0;
@@ -1400,10 +1580,16 @@ void tripi_eng_run_moe_head_batch(TriPiEngine *eng, const float *h_all, int m_ve
         }
         double gms = 0, cms = 0;
         gh->head_wait(m_ver, gmax, gid, cmax, cidl, &gms, &cms);
+        bool gpu_ok = true;
         for (int i = 0; i < m_ver; i++) {
-            out_ids[i] = (cids[i] < 0 || gmax[i] > cvals[i]) ? gid[i] : cids[i];
+            if (gid[i] < 0) { gpu_ok = false; break; }
         }
-        return;
+        if (gpu_ok) {
+            for (int i = 0; i < m_ver; i++) {
+                out_ids[i] = (cids[i] < 0 || gmax[i] > cvals[i]) ? gid[i] : cids[i];
+            }
+            return;
+        }
     }
     float cvals[17];
     tripi_v2_moe_head_batch_slice(h_all, m_ver, 0, eng->info.vocab, cvals, out_ids);
@@ -1742,6 +1928,9 @@ int tripi_engine_prefill_embeds_ex(TriPiEngine *eng, const int32_t *ids, const f
         case TRIPI_FAMILY_PIXELLM:
             rc = -1;
             break;
+        case TRIPI_FAMILY_NEMOTRON_H:
+            rc = tripi_eng_nh_ops_prefill(eng, ids, embeds_opt, n, pos0, do_head, h, &tok);
+            break;
     }
     int berr = tripi_eng_check_backend_err(eng);
     if (rc == 0 && berr != 0) rc = berr;
@@ -1853,6 +2042,14 @@ int tripi_engine_step_ex(TriPiEngine *eng, int32_t tok, int pos, float *out_h, i
         case TRIPI_FAMILY_PIXELLM:
             if (out_tok) *out_tok = -1;
             return -1;
+        case TRIPI_FAMILY_NEMOTRON_H: {
+            int nrc = tripi_eng_nh_ops_step(eng, tok, pos, h, &nt);
+            if (nrc != 0) {
+                if (out_tok) *out_tok = -1;
+                return nrc;
+            }
+            break;
+        }
     }
     int berr = tripi_eng_check_backend_err(eng);
     if (berr != 0) {
@@ -1908,6 +2105,8 @@ int tripi_engine_body_step_ex(TriPiEngine *eng, int32_t tok, int pos, float *out
         case TRIPI_FAMILY_FLUNG:
         case TRIPI_FAMILY_PIXELLM:
             return -1;
+        case TRIPI_FAMILY_NEMOTRON_H:
+            return tripi_eng_nh_ops_body_step(eng, tok, pos, h);
     }
     return tripi_eng_check_backend_err(eng);
 }
@@ -2205,6 +2404,8 @@ int tripi_engine_logits(TriPiEngine *eng, const float *h, float *out_logits) {
         case TRIPI_FAMILY_FLUNG:
         case TRIPI_FAMILY_PIXELLM:
             return -1;
+        case TRIPI_FAMILY_NEMOTRON_H:
+            return tripi_eng_nh_ops_logits(eng, h, out_logits);
     }
     return -1;
 }

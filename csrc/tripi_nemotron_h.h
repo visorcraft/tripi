@@ -173,6 +173,18 @@ int tripi_nh_decode_step(
     int32_t *out_argmax_opt
 );
 
+/* Return pointer to [hidden_size] final pre-norm hidden state from the most recent
+ * prefill/decode_step, or NULL if no forward pass has run since open/reset. */
+const float *tripi_nh_last_hidden(const TriPiNemotronH *m);
+
+/* Project a caller-supplied pre-norm hidden state h [hidden_size] through
+ * output_norm + output.weight into out_logits [vocab_size]. Returns 0 on success. */
+int tripi_nh_logits_from_hidden(
+    TriPiNemotronH *m,
+    const float *h,
+    float *out_logits
+);
+
 /* ============================================================================
  * Exported low-level math kernels (also directly unit-tested)
  * ============================================================================ */

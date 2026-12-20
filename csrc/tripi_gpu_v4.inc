@@ -14,7 +14,12 @@ static uint32_t v4_gpu_find_mem_type(VkPhysicalDevice phys, uint32_t type_bits, 
     return 0;
 }
 
-static VBuf v4_mk_vbuf(size_t sz) {
+static TriPiVkStatus v4_mk_vbuf(size_t sz, VBuf *out, TriPiVkError *err) {
+    tripi_vk_err_clear(err);
+    if (!out || !S.dev) {
+        if (err) { err->code = TRIPI_VK_ERR_INVALID_ARG; snprintf(err->msg, sizeof(err->msg), "v4_mk_vbuf: invalid args"); }
+        return TRIPI_VK_ERR_INVALID_ARG;
+    }
     VBuf b = {0};
     if (sz == 0) sz = 64;
     b.sz = sz;
@@ -23,7 +28,12 @@ static VBuf v4_mk_vbuf(size_t sz) {
         .size  = sz,
         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
     };
-    VK_CHECK_ABT(vkCreateBuffer(S.dev, &bi, NULL, &b.buf));
+    VkResult vr = vkCreateBuffer(S.dev, &bi, NULL, &b.buf);
+    if (vr != VK_SUCCESS) {
+        cix_vk_log(TRIPI_VK_ERR_VK_CALL, vr, "v4_mk_vbuf:vkCreateBuffer", __LINE__);
+        if (err) { err->code = TRIPI_VK_ERR_VK_CALL; err->vk_result = (int32_t)vr; snprintf(err->msg, sizeof(err->msg), "vkCreateBuffer(%zu) failed (%d)", sz, (int)vr); }
+        return TRIPI_VK_ERR_VK_CALL;
+    }
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(S.dev, b.buf, &req);
     uint32_t mt = v4_gpu_find_mem_type(
@@ -35,10 +45,29 @@ static VBuf v4_mk_vbuf(size_t sz) {
         .allocationSize = req.size,
         .memoryTypeIndex = mt,
     };
-    VK_CHECK_ABT(vkAllocateMemory(S.dev, &ai, NULL, &b.mem));
-    VK_CHECK_ABT(vkBindBufferMemory(S.dev, b.buf, b.mem, 0));
-    VK_CHECK_ABT(vkMapMemory(S.dev, b.mem, 0, sz, 0, &b.map));
-    return b;
+    vr = vkAllocateMemory(S.dev, &ai, NULL, &b.mem);
+    if (vr != VK_SUCCESS) {
+        cix_vk_log(TRIPI_VK_ERR_OOM, vr, "v4_mk_vbuf:vkAllocateMemory", __LINE__);
+        free_vbuf(&b);
+        if (err) { err->code = TRIPI_VK_ERR_OOM; err->vk_result = (int32_t)vr; snprintf(err->msg, sizeof(err->msg), "vkAllocateMemory(%zu) failed (%d)", (size_t)req.size, (int)vr); }
+        return TRIPI_VK_ERR_OOM;
+    }
+    vr = vkBindBufferMemory(S.dev, b.buf, b.mem, 0);
+    if (vr != VK_SUCCESS) {
+        cix_vk_log(TRIPI_VK_ERR_VK_CALL, vr, "v4_mk_vbuf:vkBindBufferMemory", __LINE__);
+        free_vbuf(&b);
+        if (err) { err->code = TRIPI_VK_ERR_VK_CALL; err->vk_result = (int32_t)vr; snprintf(err->msg, sizeof(err->msg), "vkBindBufferMemory failed (%d)", (int)vr); }
+        return TRIPI_VK_ERR_VK_CALL;
+    }
+    vr = vkMapMemory(S.dev, b.mem, 0, sz, 0, &b.map);
+    if (vr != VK_SUCCESS) {
+        cix_vk_log(TRIPI_VK_ERR_MAP_FAILED, vr, "v4_mk_vbuf:vkMapMemory", __LINE__);
+        free_vbuf(&b);
+        if (err) { err->code = TRIPI_VK_ERR_MAP_FAILED; err->vk_result = (int32_t)vr; snprintf(err->msg, sizeof(err->msg), "vkMapMemory(%zu) failed (%d)", sz, (int)vr); }
+        return TRIPI_VK_ERR_MAP_FAILED;
+    }
+    *out = b;
+    return TRIPI_VK_OK;
 }
 
 static void v4_free_vbuf(VBuf *b) {
@@ -50,11 +79,14 @@ static void v4_free_vbuf(VBuf *b) {
 }
 
 static void v4_free_vpipe(VPipe *p) {
-    if (!p || !p->pipe) return;
-    vkDestroyPipeline(S.dev, p->pipe, NULL);
-    vkDestroyPipelineLayout(S.dev, p->pl, NULL);
-    vkDestroyDescriptorSetLayout(S.dev, p->dsl, NULL);
-    vkDestroyShaderModule(S.dev, p->sm, NULL);
+    if (!p) return;
+    if (S.dev) {
+        if (p->ds && S.dpool) vkFreeDescriptorSets(S.dev, S.dpool, 1, &p->ds);
+        if (p->pipe) vkDestroyPipeline(S.dev, p->pipe, NULL);
+        if (p->sm)   vkDestroyShaderModule(S.dev, p->sm, NULL);
+        if (p->pl)   vkDestroyPipelineLayout(S.dev, p->pl, NULL);
+        if (p->dsl)  vkDestroyDescriptorSetLayout(S.dev, p->dsl, NULL);
+    }
     memset(p, 0, sizeof(*p));
 }
 
@@ -181,9 +213,9 @@ typedef struct {
 } GAttnMergePC;
 
 void tripi_gpu_attn_free(void) {
-    if (!G_ATTN.ready) return;
-    if (S.vk_ready) {
-        vkDeviceWaitIdle(S.dev);
+    if (S.vk_ready && S.dev) {
+        if (G_ATTN.ready) vkDeviceWaitIdle(S.dev);
+        if (G_ATTN.cb && S.pool) vkFreeCommandBuffers(S.dev, S.pool, 1, &G_ATTN.cb);
         if (G_ATTN.fence) vkDestroyFence(S.dev, G_ATTN.fence, NULL);
         v4_free_vpipe(&G_ATTN.p_part);
         v4_free_vpipe(&G_ATTN.p_merge);
@@ -219,48 +251,83 @@ int tripi_gpu_attn_init(
     G_ATTN.kv_fmt = kv_fmt; G_ATTN.tile_len = tile_len;
     G_ATTN.max_tiles = (max_ctx + tile_len - 1u) / tile_len;
 
+    TriPiVkError vk_err;
     const size_t q_bytes = (size_t)max_M * NH * HD * sizeof(float);
     const size_t part_slots = (size_t)max_M * NH * G_ATTN.max_tiles;
-    G_ATTN.b_q   = v4_mk_vbuf(q_bytes);
-    G_ATTN.b_out = v4_mk_vbuf(q_bytes);
-    G_ATTN.b_pm  = v4_mk_vbuf(part_slots * sizeof(float));
-    G_ATTN.b_pl  = v4_mk_vbuf(part_slots * sizeof(float));
-    G_ATTN.b_po  = v4_mk_vbuf(part_slots * HD * sizeof(float));
+    if (v4_mk_vbuf(q_bytes,                      &G_ATTN.b_q,   &vk_err) != TRIPI_VK_OK ||
+        v4_mk_vbuf(q_bytes,                      &G_ATTN.b_out, &vk_err) != TRIPI_VK_OK ||
+        v4_mk_vbuf(part_slots * sizeof(float),   &G_ATTN.b_pm,  &vk_err) != TRIPI_VK_OK ||
+        v4_mk_vbuf(part_slots * sizeof(float),   &G_ATTN.b_pl,  &vk_err) != TRIPI_VK_OK ||
+        v4_mk_vbuf(part_slots * HD * sizeof(float), &G_ATTN.b_po, &vk_err) != TRIPI_VK_OK) {
+        fprintf(stderr, "[tripi_gpu_v4] attn buffer init failed: %s\n", vk_err.msg);
+        tripi_gpu_attn_free();
+        return -1;
+    }
 
     char spv_part[512], spv_merge[512];
     snprintf(spv_merge, sizeof(spv_merge), "%s/valhall_attn_merge.spv", spv_dir);
 
     if (kv_fmt == 0u) {
         size_t kv_bytes = (size_t)max_ctx * NKV * HD * 2u;
-        G_ATTN.b_k = v4_mk_vbuf(kv_bytes);
-        G_ATTN.b_v = v4_mk_vbuf(kv_bytes);
+        if (v4_mk_vbuf(kv_bytes, &G_ATTN.b_k, &vk_err) != TRIPI_VK_OK ||
+            v4_mk_vbuf(kv_bytes, &G_ATTN.b_v, &vk_err) != TRIPI_VK_OK) {
+            fprintf(stderr, "[tripi_gpu_v4] attn f16 kv buffer init failed: %s\n", vk_err.msg);
+            tripi_gpu_attn_free();
+            return -1;
+        }
         snprintf(spv_part, sizeof(spv_part), "%s/valhall_attn_partial_f16.spv", spv_dir);
         VBuf *pb[6] = { &G_ATTN.b_q, &G_ATTN.b_k, &G_ATTN.b_v, &G_ATTN.b_pm, &G_ATTN.b_pl, &G_ATTN.b_po };
-        G_ATTN.p_part = mk_vpipe(spv_part, 6, pb, sizeof(GAttnPartPC));
+        if (mk_vpipe(spv_part, 6, pb, sizeof(GAttnPartPC), &G_ATTN.p_part, &vk_err) != TRIPI_VK_OK) {
+            fprintf(stderr, "[tripi_gpu_v4] attn f16 pipeline init failed: %s\n", vk_err.msg);
+            tripi_gpu_attn_free();
+            return -1;
+        }
     } else {
         size_t q_sz = (size_t)max_ctx * NKV * HD;
         size_t s_sz = (size_t)max_ctx * NKV * (HD / 32u) * 2u;
-        G_ATTN.b_k  = v4_mk_vbuf(q_sz);
-        G_ATTN.b_ks = v4_mk_vbuf(s_sz);
-        G_ATTN.b_v  = v4_mk_vbuf(q_sz);
-        G_ATTN.b_vs = v4_mk_vbuf(s_sz);
+        if (v4_mk_vbuf(q_sz, &G_ATTN.b_k,  &vk_err) != TRIPI_VK_OK ||
+            v4_mk_vbuf(s_sz, &G_ATTN.b_ks, &vk_err) != TRIPI_VK_OK ||
+            v4_mk_vbuf(q_sz, &G_ATTN.b_v,  &vk_err) != TRIPI_VK_OK ||
+            v4_mk_vbuf(s_sz, &G_ATTN.b_vs, &vk_err) != TRIPI_VK_OK) {
+            fprintf(stderr, "[tripi_gpu_v4] attn q8 kv buffer init failed: %s\n", vk_err.msg);
+            tripi_gpu_attn_free();
+            return -1;
+        }
         snprintf(spv_part, sizeof(spv_part), "%s/valhall_attn_partial_q8.spv", spv_dir);
         VBuf *pb[8] = {
             &G_ATTN.b_q, &G_ATTN.b_k, &G_ATTN.b_ks, &G_ATTN.b_v, &G_ATTN.b_vs,
             &G_ATTN.b_pm, &G_ATTN.b_pl, &G_ATTN.b_po
         };
-        G_ATTN.p_part = mk_vpipe(spv_part, 8, pb, sizeof(GAttnPartPC));
+        if (mk_vpipe(spv_part, 8, pb, sizeof(GAttnPartPC), &G_ATTN.p_part, &vk_err) != TRIPI_VK_OK) {
+            fprintf(stderr, "[tripi_gpu_v4] attn q8 pipeline init failed: %s\n", vk_err.msg);
+            tripi_gpu_attn_free();
+            return -1;
+        }
     }
     VBuf *mb[4] = { &G_ATTN.b_pm, &G_ATTN.b_pl, &G_ATTN.b_po, &G_ATTN.b_out };
-    G_ATTN.p_merge = mk_vpipe(spv_merge, 4, mb, sizeof(GAttnMergePC));
+    if (mk_vpipe(spv_merge, 4, mb, sizeof(GAttnMergePC), &G_ATTN.p_merge, &vk_err) != TRIPI_VK_OK) {
+        fprintf(stderr, "[tripi_gpu_v4] attn merge pipeline init failed: %s\n", vk_err.msg);
+        tripi_gpu_attn_free();
+        return -1;
+    }
 
     VkCommandBufferAllocateInfo cbai = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = S.pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1,
     };
-    VK_CHECK_RET(vkAllocateCommandBuffers(S.dev, &cbai, &G_ATTN.cb));
+    VkResult vr = vkAllocateCommandBuffers(S.dev, &cbai, &G_ATTN.cb);
+    if (vr != VK_SUCCESS) {
+        cix_vk_log(TRIPI_VK_ERR_VK_CALL, vr, "vkAllocateCommandBuffers(attn)", __LINE__);
+        tripi_gpu_attn_free();
+        return -1;
+    }
     VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-    VK_CHECK_RET(vkCreateFence(S.dev, &fci, NULL, &G_ATTN.fence));
+    vr = vkCreateFence(S.dev, &fci, NULL, &G_ATTN.fence);
+    if (vr != VK_SUCCESS) {
+        cix_vk_log(TRIPI_VK_ERR_VK_CALL, vr, "vkCreateFence(attn)", __LINE__);
+        tripi_gpu_attn_free();
+        return -1;
+    }
     G_ATTN.ready = 1;
     return 0;
 }
@@ -442,9 +509,9 @@ static void v4_repack_q8_coalesced_f16_to_f32s(
 }
 
 void tripi_gpu_shared_free(void) {
-    if (!G_SH.ready) return;
-    if (S.vk_ready) {
-        vkDeviceWaitIdle(S.dev);
+    if (S.vk_ready && S.dev) {
+        if (G_SH.ready) vkDeviceWaitIdle(S.dev);
+        if (G_SH.cb && S.pool) vkFreeCommandBuffers(S.dev, S.pool, 1, &G_SH.cb);
         if (G_SH.fence) vkDestroyFence(S.dev, G_SH.fence, NULL);
         v4_free_vpipe(&G_SH.p_gu);
         v4_free_vpipe(&G_SH.p_sw);
@@ -477,12 +544,17 @@ static int v4_gpu_shared_init_impl(
     if (G_SH.ready) tripi_gpu_shared_free();
     G_SH.H = H; G_SH.FF = FF; G_SH.max_M = max_M;
 
-    G_SH.b_wgq = v4_mk_vbuf((size_t)FF * H);
-    G_SH.b_wgs = v4_mk_vbuf((size_t)FF * (H / 32u) * sizeof(float));
-    G_SH.b_wuq = v4_mk_vbuf((size_t)FF * H);
-    G_SH.b_wus = v4_mk_vbuf((size_t)FF * (H / 32u) * sizeof(float));
-    G_SH.b_wdq = v4_mk_vbuf((size_t)H * FF);
-    G_SH.b_wds = v4_mk_vbuf((size_t)H * (FF / 32u) * sizeof(float));
+    TriPiVkError vk_err;
+    if (v4_mk_vbuf((size_t)FF * H,                      &G_SH.b_wgq, &vk_err) != TRIPI_VK_OK ||
+        v4_mk_vbuf((size_t)FF * (H / 32u) * sizeof(float), &G_SH.b_wgs, &vk_err) != TRIPI_VK_OK ||
+        v4_mk_vbuf((size_t)FF * H,                      &G_SH.b_wuq, &vk_err) != TRIPI_VK_OK ||
+        v4_mk_vbuf((size_t)FF * (H / 32u) * sizeof(float), &G_SH.b_wus, &vk_err) != TRIPI_VK_OK ||
+        v4_mk_vbuf((size_t)H * FF,                      &G_SH.b_wdq, &vk_err) != TRIPI_VK_OK ||
+        v4_mk_vbuf((size_t)H * (FF / 32u) * sizeof(float), &G_SH.b_wds, &vk_err) != TRIPI_VK_OK) {
+        fprintf(stderr, "[tripi_gpu_v4] shared weight buffer init failed: %s\n", vk_err.msg);
+        tripi_gpu_shared_free();
+        return -1;
+    }
 
     if (scales_are_f32) {
         v4_repack_q8_coalesced_f32s(wg_q, (const float *)wg_s, FF, H,  (int8_t *)G_SH.b_wgq.map, (float *)G_SH.b_wgs.map);
@@ -494,14 +566,18 @@ static int v4_gpu_shared_init_impl(
         v4_repack_q8_coalesced_f16_to_f32s(wd_q, (const uint16_t *)wd_s, H,  FF, (int8_t *)G_SH.b_wdq.map, (float *)G_SH.b_wds.map);
     }
 
-    G_SH.b_xq = v4_mk_vbuf((size_t)max_M * H);
-    G_SH.b_xs = v4_mk_vbuf((size_t)max_M * (H / 32u) * sizeof(float));
-    G_SH.b_og = v4_mk_vbuf((size_t)max_M * FF * sizeof(float));
-    G_SH.b_ou = v4_mk_vbuf((size_t)max_M * FF * sizeof(float));
-    G_SH.b_mq = v4_mk_vbuf((size_t)max_M * FF);
-    G_SH.b_ms = v4_mk_vbuf((size_t)max_M * (FF / 32u) * sizeof(float));
-    G_SH.b_rscale = v4_mk_vbuf((size_t)max_M * sizeof(float));
-    G_SH.b_out    = v4_mk_vbuf((size_t)max_M * H * sizeof(float));
+    if (v4_mk_vbuf((size_t)max_M * H,                         &G_SH.b_xq,     &vk_err) != TRIPI_VK_OK ||
+        v4_mk_vbuf((size_t)max_M * (H / 32u) * sizeof(float), &G_SH.b_xs,     &vk_err) != TRIPI_VK_OK ||
+        v4_mk_vbuf((size_t)max_M * FF * sizeof(float),        &G_SH.b_og,     &vk_err) != TRIPI_VK_OK ||
+        v4_mk_vbuf((size_t)max_M * FF * sizeof(float),        &G_SH.b_ou,     &vk_err) != TRIPI_VK_OK ||
+        v4_mk_vbuf((size_t)max_M * FF,                        &G_SH.b_mq,     &vk_err) != TRIPI_VK_OK ||
+        v4_mk_vbuf((size_t)max_M * (FF / 32u) * sizeof(float),&G_SH.b_ms,     &vk_err) != TRIPI_VK_OK ||
+        v4_mk_vbuf((size_t)max_M * sizeof(float),             &G_SH.b_rscale, &vk_err) != TRIPI_VK_OK ||
+        v4_mk_vbuf((size_t)max_M * H * sizeof(float),         &G_SH.b_out,    &vk_err) != TRIPI_VK_OK) {
+        fprintf(stderr, "[tripi_gpu_v4] shared act buffer init failed: %s\n", vk_err.msg);
+        tripi_gpu_shared_free();
+        return -1;
+    }
 
     char s_gu[512], s_sw[512], s_dn[512];
     snprintf(s_gu, sizeof(s_gu), "%s/valhall_shared_gu.spv", spv_dir);
@@ -511,17 +587,31 @@ static int v4_gpu_shared_init_impl(
     VBuf *bgu[8] = { &G_SH.b_wgq, &G_SH.b_wgs, &G_SH.b_wuq, &G_SH.b_wus, &G_SH.b_xq, &G_SH.b_xs, &G_SH.b_og, &G_SH.b_ou };
     VBuf *bsw[4] = { &G_SH.b_og, &G_SH.b_ou, &G_SH.b_mq, &G_SH.b_ms };
     VBuf *bdn[6] = { &G_SH.b_wdq, &G_SH.b_wds, &G_SH.b_mq, &G_SH.b_ms, &G_SH.b_rscale, &G_SH.b_out };
-    G_SH.p_gu = mk_vpipe(s_gu, 8, bgu, sizeof(GShGuPC));
-    G_SH.p_sw = mk_vpipe(s_sw, 4, bsw, sizeof(GShSwPC));
-    G_SH.p_dn = mk_vpipe(s_dn, 6, bdn, sizeof(GShDnPC));
+    if (mk_vpipe(s_gu, 8, bgu, sizeof(GShGuPC), &G_SH.p_gu, &vk_err) != TRIPI_VK_OK ||
+        mk_vpipe(s_sw, 4, bsw, sizeof(GShSwPC), &G_SH.p_sw, &vk_err) != TRIPI_VK_OK ||
+        mk_vpipe(s_dn, 6, bdn, sizeof(GShDnPC), &G_SH.p_dn, &vk_err) != TRIPI_VK_OK) {
+        fprintf(stderr, "[tripi_gpu_v4] shared pipeline init failed: %s\n", vk_err.msg);
+        tripi_gpu_shared_free();
+        return -1;
+    }
 
     VkCommandBufferAllocateInfo cbai = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = S.pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1,
     };
-    VK_CHECK_RET(vkAllocateCommandBuffers(S.dev, &cbai, &G_SH.cb));
+    VkResult vr = vkAllocateCommandBuffers(S.dev, &cbai, &G_SH.cb);
+    if (vr != VK_SUCCESS) {
+        cix_vk_log(TRIPI_VK_ERR_VK_CALL, vr, "vkAllocateCommandBuffers(shared)", __LINE__);
+        tripi_gpu_shared_free();
+        return -1;
+    }
     VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-    VK_CHECK_RET(vkCreateFence(S.dev, &fci, NULL, &G_SH.fence));
+    vr = vkCreateFence(S.dev, &fci, NULL, &G_SH.fence);
+    if (vr != VK_SUCCESS) {
+        cix_vk_log(TRIPI_VK_ERR_VK_CALL, vr, "vkCreateFence(shared)", __LINE__);
+        tripi_gpu_shared_free();
+        return -1;
+    }
     G_SH.ready = 1;
     return 0;
 }
@@ -647,7 +737,21 @@ static uint64_t        g_shb_next_owner = 0;
 
 static inline size_t v4_align256(size_t n) { return (n + 255u) & ~(size_t)255u; }
 
-static VPipe v4_mk_vpipe_only(const char *spv_path, int n_bind, uint32_t pc_bytes) {
+static TriPiVkStatus v4_mk_vpipe_only(const char *spv_path, int n_bind, uint32_t pc_bytes,
+                                      VPipe *out, TriPiVkError *err) {
+    tripi_vk_err_clear(err);
+    if (!out || !spv_path || n_bind < 0 || n_bind > 8 || !S.dev) {
+        if (err) { err->code = TRIPI_VK_ERR_INVALID_ARG; snprintf(err->msg, sizeof(err->msg), "v4_mk_vpipe_only: invalid args"); }
+        return TRIPI_VK_ERR_INVALID_ARG;
+    }
+    uint32_t *code = NULL;
+    size_t len = 0;
+    TriPiVkStatus st = tripi_vk_load_spv_file(spv_path, &code, &len, err);
+    if (st != TRIPI_VK_OK) {
+        fprintf(stderr, "[tripi_gpu_v4] SPIR-V load failed (%s): %s\n",
+                tripi_vk_status_str(st), err ? err->msg : spv_path);
+        return st;
+    }
     VPipe p = {0};
     VkDescriptorSetLayoutBinding bs[8] = {0};
     for (int i = 0; i < n_bind; i++) {
@@ -660,24 +764,37 @@ static VPipe v4_mk_vpipe_only(const char *spv_path, int n_bind, uint32_t pc_byte
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
         .bindingCount = (uint32_t)n_bind, .pBindings = bs,
     };
-    VK_CHECK_ABT(vkCreateDescriptorSetLayout(S.dev, &dci, NULL, &p.dsl));
+    VkResult vr = vkCreateDescriptorSetLayout(S.dev, &dci, NULL, &p.dsl);
+    if (vr != VK_SUCCESS) {
+        free(code);
+        cix_vk_log(TRIPI_VK_ERR_PIPELINE, vr, "v4_mk_vpipe_only:vkCreateDescriptorSetLayout", __LINE__);
+        if (err) { err->code = TRIPI_VK_ERR_PIPELINE; err->vk_result = (int32_t)vr; snprintf(err->msg, sizeof(err->msg), "vkCreateDescriptorSetLayout failed (%d)", (int)vr); }
+        return TRIPI_VK_ERR_PIPELINE;
+    }
     VkPushConstantRange pcr = { .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .offset = 0, .size = pc_bytes };
     VkPipelineLayoutCreateInfo lci = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .setLayoutCount = 1, .pSetLayouts = &p.dsl,
         .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr,
     };
-    VK_CHECK_ABT(vkCreatePipelineLayout(S.dev, &lci, NULL, &p.pl));
+    vr = vkCreatePipelineLayout(S.dev, &lci, NULL, &p.pl);
+    if (vr != VK_SUCCESS) {
+        free(code);
+        free_vpipe(&p);
+        cix_vk_log(TRIPI_VK_ERR_PIPELINE, vr, "v4_mk_vpipe_only:vkCreatePipelineLayout", __LINE__);
+        if (err) { err->code = TRIPI_VK_ERR_PIPELINE; err->vk_result = (int32_t)vr; snprintf(err->msg, sizeof(err->msg), "vkCreatePipelineLayout failed (%d)", (int)vr); }
+        return TRIPI_VK_ERR_PIPELINE;
+    }
 
-    FILE *f = fopen(spv_path, "rb");
-    if (!f) { fprintf(stderr, "[tripi_gpu_v4] cannot open %s\n", spv_path); abort(); }
-    fseek(f, 0, SEEK_END); size_t len = (size_t)ftell(f); rewind(f);
-    uint32_t *code = (uint32_t *)malloc(len);
-    if (!code || fread(code, 1, len, f) != len) { fprintf(stderr, "[tripi_gpu_v4] short read %s\n", spv_path); abort(); }
-    fclose(f);
     VkShaderModuleCreateInfo smci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = len, .pCode = code };
-    VK_CHECK_ABT(vkCreateShaderModule(S.dev, &smci, NULL, &p.sm));
+    vr = vkCreateShaderModule(S.dev, &smci, NULL, &p.sm);
     free(code);
+    if (vr != VK_SUCCESS) {
+        free_vpipe(&p);
+        cix_vk_log(TRIPI_VK_ERR_PIPELINE, vr, "v4_mk_vpipe_only:vkCreateShaderModule", __LINE__);
+        if (err) { err->code = TRIPI_VK_ERR_PIPELINE; err->vk_result = (int32_t)vr; snprintf(err->msg, sizeof(err->msg), "vkCreateShaderModule(%s) failed (%d)", spv_path, (int)vr); }
+        return TRIPI_VK_ERR_PIPELINE;
+    }
 
     VkComputePipelineCreateInfo pci = {
         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
@@ -685,8 +802,15 @@ static VPipe v4_mk_vpipe_only(const char *spv_path, int n_bind, uint32_t pc_byte
                    .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = p.sm, .pName = "main" },
         .layout = p.pl,
     };
-    VK_CHECK_ABT(vkCreateComputePipelines(S.dev, VK_NULL_HANDLE, 1, &pci, NULL, &p.pipe));
-    return p;
+    vr = vkCreateComputePipelines(S.dev, VK_NULL_HANDLE, 1, &pci, NULL, &p.pipe);
+    if (vr != VK_SUCCESS) {
+        free_vpipe(&p);
+        cix_vk_log(TRIPI_VK_ERR_PIPELINE, vr, "v4_mk_vpipe_only:vkCreateComputePipelines", __LINE__);
+        if (err) { err->code = TRIPI_VK_ERR_PIPELINE; err->vk_result = (int32_t)vr; snprintf(err->msg, sizeof(err->msg), "vkCreateComputePipelines(%s) failed (%d)", spv_path, (int)vr); }
+        return TRIPI_VK_ERR_PIPELINE;
+    }
+    *out = p;
+    return TRIPI_VK_OK;
 }
 
 static void v4_gpu_shared_bank_destroy_locked(void) {
@@ -703,6 +827,9 @@ static void v4_gpu_shared_bank_destroy_locked(void) {
             vkDestroyDescriptorPool(S.dev, G_SHB.dpool, NULL);
             G_SHB.dpool = VK_NULL_HANDLE;
         }
+        G_SHB.p_gu.ds = VK_NULL_HANDLE;
+        G_SHB.p_sw.ds = VK_NULL_HANDLE;
+        G_SHB.p_dn.ds = VK_NULL_HANDLE;
         v4_free_vpipe(&G_SHB.p_gu);
         v4_free_vpipe(&G_SHB.p_sw);
         v4_free_vpipe(&G_SHB.p_dn);
@@ -862,31 +989,37 @@ static int v4_gpu_shared_bank_init_impl(
     G_SHB.str_wq_dn = v4_align256(sz_wq_dn);
     G_SHB.str_ws_dn = v4_align256(sz_ws_dn);
 
-    G_SHB.b_wgq = v4_mk_vbuf(G_SHB.str_wq_gu * n_layers);
-    G_SHB.b_wgs = v4_mk_vbuf(G_SHB.str_ws_gu * n_layers);
-    G_SHB.b_wuq = v4_mk_vbuf(G_SHB.str_wq_gu * n_layers);
-    G_SHB.b_wus = v4_mk_vbuf(G_SHB.str_ws_gu * n_layers);
-    G_SHB.b_wdq = v4_mk_vbuf(G_SHB.str_wq_dn * n_layers);
-    G_SHB.b_wds = v4_mk_vbuf(G_SHB.str_ws_dn * n_layers);
-
-    G_SHB.b_xq     = v4_mk_vbuf((size_t)max_M * H);
-    G_SHB.b_xs     = v4_mk_vbuf((size_t)max_M * (H / 32u) * sizeof(float));
-    G_SHB.b_og     = v4_mk_vbuf((size_t)max_M * FF * sizeof(float));
-    G_SHB.b_ou     = v4_mk_vbuf((size_t)max_M * FF * sizeof(float));
-    G_SHB.b_mq     = v4_mk_vbuf((size_t)max_M * FF);
-    G_SHB.b_ms     = v4_mk_vbuf((size_t)max_M * (FF / 32u) * sizeof(float));
-    G_SHB.b_rscale = v4_mk_vbuf((size_t)max_M * sizeof(float));
-    G_SHB.b_out    = v4_mk_vbuf((size_t)max_M * H * sizeof(float));
+    TriPiVkError vk_err;
+    if (v4_mk_vbuf(G_SHB.str_wq_gu * n_layers,               &G_SHB.b_wgq,    &vk_err) != TRIPI_VK_OK ||
+        v4_mk_vbuf(G_SHB.str_ws_gu * n_layers,               &G_SHB.b_wgs,    &vk_err) != TRIPI_VK_OK ||
+        v4_mk_vbuf(G_SHB.str_wq_gu * n_layers,               &G_SHB.b_wuq,    &vk_err) != TRIPI_VK_OK ||
+        v4_mk_vbuf(G_SHB.str_ws_gu * n_layers,               &G_SHB.b_wus,    &vk_err) != TRIPI_VK_OK ||
+        v4_mk_vbuf(G_SHB.str_wq_dn * n_layers,               &G_SHB.b_wdq,    &vk_err) != TRIPI_VK_OK ||
+        v4_mk_vbuf(G_SHB.str_ws_dn * n_layers,               &G_SHB.b_wds,    &vk_err) != TRIPI_VK_OK ||
+        v4_mk_vbuf((size_t)max_M * H,                        &G_SHB.b_xq,     &vk_err) != TRIPI_VK_OK ||
+        v4_mk_vbuf((size_t)max_M * (H / 32u) * sizeof(float),&G_SHB.b_xs,     &vk_err) != TRIPI_VK_OK ||
+        v4_mk_vbuf((size_t)max_M * FF * sizeof(float),       &G_SHB.b_og,     &vk_err) != TRIPI_VK_OK ||
+        v4_mk_vbuf((size_t)max_M * FF * sizeof(float),       &G_SHB.b_ou,     &vk_err) != TRIPI_VK_OK ||
+        v4_mk_vbuf((size_t)max_M * FF,                       &G_SHB.b_mq,     &vk_err) != TRIPI_VK_OK ||
+        v4_mk_vbuf((size_t)max_M * (FF / 32u) * sizeof(float),&G_SHB.b_ms,    &vk_err) != TRIPI_VK_OK ||
+        v4_mk_vbuf((size_t)max_M * sizeof(float),            &G_SHB.b_rscale, &vk_err) != TRIPI_VK_OK ||
+        v4_mk_vbuf((size_t)max_M * H * sizeof(float),        &G_SHB.b_out,    &vk_err) != TRIPI_VK_OK) {
+        fprintf(stderr, "[tripi_gpu_v4] shared bank buffer init failed: %s\n", vk_err.msg);
+        goto init_fail;
+    }
 
     char s_gu[512], s_sw[512], s_dn[512];
     snprintf(s_gu, sizeof(s_gu), "%s/valhall_shared_gu.spv", spv_dir);
     snprintf(s_sw, sizeof(s_sw), "%s/valhall_shared_swiglu.spv", spv_dir);
     snprintf(s_dn, sizeof(s_dn), "%s/valhall_shared_dn.spv", spv_dir);
 
-    G_SHB.p_gu = v4_mk_vpipe_only(s_gu, 8, sizeof(GShGuPC));
-    G_SHB.p_dn = v4_mk_vpipe_only(s_dn, 6, sizeof(GShDnPC));
     /* P1-1: Allocate p_sw descriptor set from G_SHB.dpool (never global S.dpool) so destroy frees it cleanly. */
-    G_SHB.p_sw = v4_mk_vpipe_only(s_sw, 4, sizeof(GShSwPC));
+    if (v4_mk_vpipe_only(s_gu, 8, sizeof(GShGuPC), &G_SHB.p_gu, &vk_err) != TRIPI_VK_OK ||
+        v4_mk_vpipe_only(s_dn, 6, sizeof(GShDnPC), &G_SHB.p_dn, &vk_err) != TRIPI_VK_OK ||
+        v4_mk_vpipe_only(s_sw, 4, sizeof(GShSwPC), &G_SHB.p_sw, &vk_err) != TRIPI_VK_OK) {
+        fprintf(stderr, "[tripi_gpu_v4] shared bank pipeline init failed: %s\n", vk_err.msg);
+        goto init_fail;
+    }
 
     VkDescriptorPoolSize ps = {
         .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -1226,9 +1359,9 @@ typedef struct {
 } GAnimaAttnPC;
 
 void tripi_gpu_anima_attn_free(void) {
-    if (!G_ANIMA_ATTN.ready) return;
-    if (S.vk_ready) {
-        vkDeviceWaitIdle(S.dev);
+    if (S.vk_ready && S.dev) {
+        if (G_ANIMA_ATTN.ready) vkDeviceWaitIdle(S.dev);
+        if (G_ANIMA_ATTN.cb && S.pool) vkFreeCommandBuffers(S.dev, S.pool, 1, &G_ANIMA_ATTN.cb);
         if (G_ANIMA_ATTN.fence) vkDestroyFence(S.dev, G_ANIMA_ATTN.fence, NULL);
         v4_free_vpipe(&G_ANIMA_ATTN.p_attn);
         v4_free_vbuf(&G_ANIMA_ATTN.b_q);
@@ -1257,23 +1390,42 @@ int tripi_gpu_anima_attn_init(const char *spv_dir, uint32_t NH, uint32_t HD, uin
     G_ANIMA_ATTN.HD = HD;
     G_ANIMA_ATTN.max_M = max_M;
 
+    TriPiVkError vk_err;
     const size_t f16_bytes = (size_t)max_M * NH * HD * 2u;
     const size_t f32_bytes = (size_t)max_M * NH * HD * 4u;
-    G_ANIMA_ATTN.b_q   = v4_mk_vbuf(f16_bytes);
-    G_ANIMA_ATTN.b_k   = v4_mk_vbuf(f16_bytes);
-    G_ANIMA_ATTN.b_v   = v4_mk_vbuf(f16_bytes);
-    G_ANIMA_ATTN.b_out = v4_mk_vbuf(f32_bytes);
+    if (v4_mk_vbuf(f16_bytes, &G_ANIMA_ATTN.b_q,   &vk_err) != TRIPI_VK_OK ||
+        v4_mk_vbuf(f16_bytes, &G_ANIMA_ATTN.b_k,   &vk_err) != TRIPI_VK_OK ||
+        v4_mk_vbuf(f16_bytes, &G_ANIMA_ATTN.b_v,   &vk_err) != TRIPI_VK_OK ||
+        v4_mk_vbuf(f32_bytes, &G_ANIMA_ATTN.b_out, &vk_err) != TRIPI_VK_OK) {
+        fprintf(stderr, "[tripi_gpu_v4] anima attn buffer init failed: %s\n", vk_err.msg);
+        tripi_gpu_anima_attn_free();
+        return -1;
+    }
 
     VBuf *bs[4] = { &G_ANIMA_ATTN.b_q, &G_ANIMA_ATTN.b_k, &G_ANIMA_ATTN.b_v, &G_ANIMA_ATTN.b_out };
-    G_ANIMA_ATTN.p_attn = mk_vpipe(spv_path, 4, bs, sizeof(GAnimaAttnPC));
+    if (mk_vpipe(spv_path, 4, bs, sizeof(GAnimaAttnPC), &G_ANIMA_ATTN.p_attn, &vk_err) != TRIPI_VK_OK) {
+        fprintf(stderr, "[tripi_gpu_v4] anima attn pipeline init failed: %s\n", vk_err.msg);
+        tripi_gpu_anima_attn_free();
+        return -1;
+    }
 
     VkCommandBufferAllocateInfo cbai = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = S.pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1,
     };
-    VK_CHECK_RET(vkAllocateCommandBuffers(S.dev, &cbai, &G_ANIMA_ATTN.cb));
+    VkResult vr = vkAllocateCommandBuffers(S.dev, &cbai, &G_ANIMA_ATTN.cb);
+    if (vr != VK_SUCCESS) {
+        cix_vk_log(TRIPI_VK_ERR_VK_CALL, vr, "vkAllocateCommandBuffers(anima_attn)", __LINE__);
+        tripi_gpu_anima_attn_free();
+        return -1;
+    }
     VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-    VK_CHECK_RET(vkCreateFence(S.dev, &fci, NULL, &G_ANIMA_ATTN.fence));
+    vr = vkCreateFence(S.dev, &fci, NULL, &G_ANIMA_ATTN.fence);
+    if (vr != VK_SUCCESS) {
+        cix_vk_log(TRIPI_VK_ERR_VK_CALL, vr, "vkCreateFence(anima_attn)", __LINE__);
+        tripi_gpu_anima_attn_free();
+        return -1;
+    }
     G_ANIMA_ATTN.ready = 1;
     return 0;
 }

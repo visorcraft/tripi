@@ -6,6 +6,8 @@
 #include "tripi_vision.h"
 #include "tripi_arm_bfmmla.h"
 #include "tripi_cpu_topo.h"
+#include "tripi_executor.h"
+#include "tripi_vk_common.h"
 #include "tripi_quant.inc"
 
 #include <errno.h>
@@ -51,6 +53,33 @@ typedef struct {
     int                   max_N_gpu;
 } VisGpuCtx;
 
+static int vis_vk_status_to_errno(TriPiVkStatus st) {
+    switch (st) {
+        case TRIPI_VK_OK:              return 0;
+        case TRIPI_VK_ERR_INVALID_ARG: return -EINVAL;
+        case TRIPI_VK_ERR_NO_VULKAN:
+        case TRIPI_VK_ERR_NO_DEVICE:
+        case TRIPI_VK_ERR_NO_QUEUE:
+        case TRIPI_VK_ERR_NO_MEM_TYPE: return -ENODEV;
+        case TRIPI_VK_ERR_OOM:
+        case TRIPI_VK_ERR_MAP_FAILED:  return -ENOMEM;
+        case TRIPI_VK_ERR_SPV_IO:      return -ENOENT;
+        case TRIPI_VK_ERR_SPV_INVALID: return -EINVAL;
+        case TRIPI_VK_ERR_PIPELINE:
+        case TRIPI_VK_ERR_VK_CALL:     return -EIO;
+    }
+    return -EIO;
+}
+
+static void vis_gpu_destroy(VisGpuCtx *g);
+
+static int vis_vk_fail(VisGpuCtx *g, TriPiVkStatus st, VkResult vr, const char *op) {
+    fprintf(stderr, "[tripi_vision] Vulkan %s failed (%s, VkResult=%d)\n",
+            op, tripi_vk_status_str(st), (int)vr);
+    vis_gpu_destroy(g);
+    return vis_vk_status_to_errno(st);
+}
+
 static int vis_vk_mk_buf(VisGpuCtx *g, size_t sz, VisVkBuf *out) {
     memset(out, 0, sizeof(*out));
     if (sz < 256) sz = 256;
@@ -60,7 +89,12 @@ static int vis_vk_mk_buf(VisGpuCtx *g, size_t sz, VisVkBuf *out) {
         .size  = sz,
         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
     };
-    if (vkCreateBuffer(g->dev, &bi, NULL, &out->buf) != VK_SUCCESS) return -ENOMEM;
+    VkResult vr = vkCreateBuffer(g->dev, &bi, NULL, &out->buf);
+    if (vr != VK_SUCCESS) {
+        fprintf(stderr, "[tripi_vision] vkCreateBuffer(%zu) failed (%s, VkResult=%d)\n",
+                sz, tripi_vk_status_str(TRIPI_VK_ERR_VK_CALL), (int)vr);
+        return -ENOMEM;
+    }
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(g->dev, out->buf, &req);
     VkMemoryAllocateInfo ai = {
@@ -68,13 +102,27 @@ static int vis_vk_mk_buf(VisGpuCtx *g, size_t sz, VisVkBuf *out) {
         .allocationSize  = req.size,
         .memoryTypeIndex = g->mem_type,
     };
-    if (vkAllocateMemory(g->dev, &ai, NULL, &out->mem) != VK_SUCCESS) {
+    vr = vkAllocateMemory(g->dev, &ai, NULL, &out->mem);
+    if (vr != VK_SUCCESS) {
+        fprintf(stderr, "[tripi_vision] vkAllocateMemory(%zu) failed (%s, VkResult=%d)\n",
+                (size_t)req.size, tripi_vk_status_str(TRIPI_VK_ERR_OOM), (int)vr);
         vkDestroyBuffer(g->dev, out->buf, NULL);
         memset(out, 0, sizeof(*out));
         return -ENOMEM;
     }
-    if (vkBindBufferMemory(g->dev, out->buf, out->mem, 0) != VK_SUCCESS ||
-        vkMapMemory(g->dev, out->mem, 0, sz, 0, &out->map) != VK_SUCCESS) {
+    vr = vkBindBufferMemory(g->dev, out->buf, out->mem, 0);
+    if (vr != VK_SUCCESS) {
+        fprintf(stderr, "[tripi_vision] vkBindBufferMemory failed (%s, VkResult=%d)\n",
+                tripi_vk_status_str(TRIPI_VK_ERR_VK_CALL), (int)vr);
+        vkFreeMemory(g->dev, out->mem, NULL);
+        vkDestroyBuffer(g->dev, out->buf, NULL);
+        memset(out, 0, sizeof(*out));
+        return -ENOMEM;
+    }
+    vr = vkMapMemory(g->dev, out->mem, 0, sz, 0, &out->map);
+    if (vr != VK_SUCCESS) {
+        fprintf(stderr, "[tripi_vision] vkMapMemory(%zu) failed (%s, VkResult=%d)\n",
+                sz, tripi_vk_status_str(TRIPI_VK_ERR_MAP_FAILED), (int)vr);
         vkFreeMemory(g->dev, out->mem, NULL);
         vkDestroyBuffer(g->dev, out->buf, NULL);
         memset(out, 0, sizeof(*out));
@@ -308,14 +356,16 @@ int tripi_vision_gpu_attach_ex(TriPiVisSpec *spec, const char *spv_path, float g
 
     VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3 };
     VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
-    if (vkCreateInstance(&ici, NULL, &g->inst) != VK_SUCCESS) { vis_gpu_destroy(g); return -ENODEV; }
+    VkResult vr = vkCreateInstance(&ici, NULL, &g->inst);
+    if (vr != VK_SUCCESS) return vis_vk_fail(g, TRIPI_VK_ERR_NO_VULKAN, vr, "vkCreateInstance");
 
     uint32_t nd = 0;
-    vkEnumeratePhysicalDevices(g->inst, &nd, NULL);
-    if (nd == 0) { vis_gpu_destroy(g); return -ENODEV; }
+    vr = vkEnumeratePhysicalDevices(g->inst, &nd, NULL);
+    if (vr != VK_SUCCESS || nd == 0) return vis_vk_fail(g, TRIPI_VK_ERR_NO_DEVICE, vr, "vkEnumeratePhysicalDevices");
     VkPhysicalDevice devs[8];
     if (nd > 8) nd = 8;
-    vkEnumeratePhysicalDevices(g->inst, &nd, devs);
+    vr = vkEnumeratePhysicalDevices(g->inst, &nd, devs);
+    if (vr != VK_SUCCESS || nd == 0) return vis_vk_fail(g, TRIPI_VK_ERR_NO_DEVICE, vr, "vkEnumeratePhysicalDevices");
     for (uint32_t i = 0; i < nd; i++) {
         VkPhysicalDeviceProperties p;
         vkGetPhysicalDeviceProperties(devs[i], &p);
@@ -332,7 +382,7 @@ int tripi_vision_gpu_attach_ex(TriPiVisSpec *spec, const char *spv_path, float g
     for (uint32_t i = 0; i < nq; i++) {
         if (qps[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { g->qf = i; found_q = 1; break; }
     }
-    if (!found_q) { vis_gpu_destroy(g); return -ENODEV; }
+    if (!found_q) return vis_vk_fail(g, TRIPI_VK_ERR_NO_QUEUE, VK_SUCCESS, "compute queue lookup");
 
     VkPhysicalDeviceMemoryProperties mp;
     vkGetPhysicalDeviceMemoryProperties(g->phys, &mp);
@@ -346,7 +396,7 @@ int tripi_vision_gpu_attach_ex(TriPiVisSpec *spec, const char *spv_path, float g
             if (fl & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) break;
         }
     }
-    if (!found_mt) { vis_gpu_destroy(g); return -ENODEV; }
+    if (!found_mt) return vis_vk_fail(g, TRIPI_VK_ERR_NO_MEM_TYPE, VK_SUCCESS, "host-coherent memory type lookup");
 
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = {
@@ -366,7 +416,8 @@ int tripi_vision_gpu_attach_ex(TriPiVisSpec *spec, const char *spv_path, float g
         .pNext = (gpu_mode == 2) ? &f2 : NULL,
         .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
     };
-    if (vkCreateDevice(g->phys, &dci, NULL, &g->dev) != VK_SUCCESS) { vis_gpu_destroy(g); return -ENODEV; }
+    vr = vkCreateDevice(g->phys, &dci, NULL, &g->dev);
+    if (vr != VK_SUCCESS) return vis_vk_fail(g, TRIPI_VK_ERR_NO_DEVICE, vr, "vkCreateDevice");
     vkGetDeviceQueue(g->dev, g->qf, 0, &g->q);
 
     VkCommandPoolCreateInfo cpci = {
@@ -374,15 +425,18 @@ int tripi_vision_gpu_attach_ex(TriPiVisSpec *spec, const char *spv_path, float g
         .queueFamilyIndex = g->qf,
         .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
     };
-    if (vkCreateCommandPool(g->dev, &cpci, NULL, &g->cpool) != VK_SUCCESS) { vis_gpu_destroy(g); return -ENOMEM; }
+    vr = vkCreateCommandPool(g->dev, &cpci, NULL, &g->cpool);
+    if (vr != VK_SUCCESS) return vis_vk_fail(g, TRIPI_VK_ERR_OOM, vr, "vkCreateCommandPool");
     VkCommandBufferAllocateInfo cai = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = g->cpool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1,
     };
-    if (vkAllocateCommandBuffers(g->dev, &cai, &g->cb) != VK_SUCCESS) { vis_gpu_destroy(g); return -ENOMEM; }
+    vr = vkAllocateCommandBuffers(g->dev, &cai, &g->cb);
+    if (vr != VK_SUCCESS) return vis_vk_fail(g, TRIPI_VK_ERR_OOM, vr, "vkAllocateCommandBuffers");
 
     VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-    if (vkCreateFence(g->dev, &fci, NULL, &g->fence) != VK_SUCCESS) { vis_gpu_destroy(g); return -ENOMEM; }
+    vr = vkCreateFence(g->dev, &fci, NULL, &g->fence);
+    if (vr != VK_SUCCESS) return vis_vk_fail(g, TRIPI_VK_ERR_OOM, vr, "vkCreateFence");
 
     // 3. Allocate zero-copy Vulkan storage buffers (4 for BF16: W,X,B,Y; 5 for I8: W,X,WB,SX,Y)
     size_t x_bytes = (size_t)g->max_tokens * (size_t)g->max_K * (gpu_mode == 2 ? 1u : 2u);
@@ -396,25 +450,24 @@ int tripi_vision_gpu_attach_ex(TriPiVisSpec *spec, const char *spv_path, float g
         return -ENOMEM;
     }
 
-    // 4. Load SPIR-V compute shader + bind fixed descriptor set
-    FILE *f = fopen(spv_path, "rb");
-    if (!f) { vis_gpu_destroy(g); return -ENOENT; }
-    fseek(f, 0, SEEK_END);
-    long fsz = ftell(f);
-    rewind(f);
-    if (fsz <= 0) { fclose(f); vis_gpu_destroy(g); return -EINVAL; }
-    uint32_t *code = (uint32_t *)malloc((size_t)fsz);
-    if (!code || fread(code, 1, (size_t)fsz, f) != (size_t)fsz) {
-        free(code); fclose(f); vis_gpu_destroy(g); return -EIO;
+    // 4. Load & validate SPIR-V compute shader via R8 TriPiVkCommon + bind fixed descriptor set
+    uint32_t *code = NULL;
+    size_t code_bytes = 0;
+    TriPiVkError vk_err;
+    TriPiVkStatus spv_st = tripi_vk_load_spv_file(spv_path, &code, &code_bytes, &vk_err);
+    if (spv_st != TRIPI_VK_OK) {
+        fprintf(stderr, "[tripi_vision] SPIR-V load failed (%s): %s\n",
+                tripi_vk_status_str(spv_st), vk_err.msg);
+        vis_gpu_destroy(g);
+        return vis_vk_status_to_errno(spv_st);
     }
-    fclose(f);
     VkShaderModuleCreateInfo smci = {
         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-        .codeSize = (size_t)fsz, .pCode = code,
+        .codeSize = code_bytes, .pCode = code,
     };
     VkResult sr = vkCreateShaderModule(g->dev, &smci, NULL, &g->sm);
     free(code);
-    if (sr != VK_SUCCESS) { vis_gpu_destroy(g); return -EINVAL; }
+    if (sr != VK_SUCCESS) return vis_vk_fail(g, TRIPI_VK_ERR_SPV_INVALID, sr, "vkCreateShaderModule");
 
     const uint32_t nb = (gpu_mode == 2) ? 5u : 4u;
     const uint32_t pc_sz = (gpu_mode == 2) ? 32u : 40u;
@@ -429,14 +482,16 @@ int tripi_vision_gpu_attach_ex(TriPiVisSpec *spec, const char *spv_path, float g
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
         .bindingCount = nb, .pBindings = bs,
     };
-    if (vkCreateDescriptorSetLayout(g->dev, &dlci, NULL, &g->dsl) != VK_SUCCESS) { vis_gpu_destroy(g); return -ENOMEM; }
+    vr = vkCreateDescriptorSetLayout(g->dev, &dlci, NULL, &g->dsl);
+    if (vr != VK_SUCCESS) return vis_vk_fail(g, TRIPI_VK_ERR_PIPELINE, vr, "vkCreateDescriptorSetLayout");
     VkPushConstantRange pcr = { .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .offset = 0, .size = pc_sz };
     VkPipelineLayoutCreateInfo plci = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .setLayoutCount = 1, .pSetLayouts = &g->dsl,
         .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr,
     };
-    if (vkCreatePipelineLayout(g->dev, &plci, NULL, &g->pl) != VK_SUCCESS) { vis_gpu_destroy(g); return -ENOMEM; }
+    vr = vkCreatePipelineLayout(g->dev, &plci, NULL, &g->pl);
+    if (vr != VK_SUCCESS) return vis_vk_fail(g, TRIPI_VK_ERR_PIPELINE, vr, "vkCreatePipelineLayout");
     VkComputePipelineCreateInfo pci = {
         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
         .stage = {
@@ -445,20 +500,21 @@ int tripi_vision_gpu_attach_ex(TriPiVisSpec *spec, const char *spv_path, float g
         },
         .layout = g->pl,
     };
-    if (vkCreateComputePipelines(g->dev, VK_NULL_HANDLE, 1, &pci, NULL, &g->pipe) != VK_SUCCESS) {
-        vis_gpu_destroy(g); return -ENOMEM;
-    }
+    vr = vkCreateComputePipelines(g->dev, VK_NULL_HANDLE, 1, &pci, NULL, &g->pipe);
+    if (vr != VK_SUCCESS) return vis_vk_fail(g, TRIPI_VK_ERR_PIPELINE, vr, "vkCreateComputePipelines");
     VkDescriptorPoolSize dps = { .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = nb };
     VkDescriptorPoolCreateInfo dpci = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &dps,
     };
-    if (vkCreateDescriptorPool(g->dev, &dpci, NULL, &g->dpool) != VK_SUCCESS) { vis_gpu_destroy(g); return -ENOMEM; }
+    vr = vkCreateDescriptorPool(g->dev, &dpci, NULL, &g->dpool);
+    if (vr != VK_SUCCESS) return vis_vk_fail(g, TRIPI_VK_ERR_PIPELINE, vr, "vkCreateDescriptorPool");
     VkDescriptorSetAllocateInfo dsai = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .descriptorPool = g->dpool, .descriptorSetCount = 1, .pSetLayouts = &g->dsl,
     };
-    if (vkAllocateDescriptorSets(g->dev, &dsai, &g->ds) != VK_SUCCESS) { vis_gpu_destroy(g); return -ENOMEM; }
+    vr = vkAllocateDescriptorSets(g->dev, &dsai, &g->ds);
+    if (vr != VK_SUCCESS) return vis_vk_fail(g, TRIPI_VK_ERR_PIPELINE, vr, "vkAllocateDescriptorSets");
     VisVkBuf *bufs_bf[4] = { &g->bw, &g->bx, &g->bb, &g->by };
     VisVkBuf *bufs_i8[5] = { &g->bw, &g->bx, &g->bb, &g->bsx, &g->by };
     VisVkBuf **bufs = (gpu_mode == 2) ? bufs_i8 : bufs_bf;
@@ -543,84 +599,31 @@ void tripi_vision_gpu_detach(TriPiVisSpec *spec) {
 typedef void (*VisTaskFn)(int tid, int nt, void *ctx);
 
 typedef struct {
-    pthread_t       thr[VIS_MAX_THREADS];
-    int             nt;
-    int             inited;
-    int             cpu_ids[VIS_MAX_THREADS];
-    double          w_pref[VIS_MAX_THREADS + 1];
-    VisTaskFn       fn;
-    void           *ctx;
-    _Atomic int     gen;
-    _Atomic int     done_cnt;
-    _Atomic int     stop;
-    _Atomic int     sleeping;
-    pthread_mutex_t mu;
-    pthread_cond_t  cv;
+    TriPiExecutor       *ex;
+    TriPiExecutorAdapter adapter;
+    int                  nt;
+    int                  inited;
+    int                  cpu_ids[VIS_MAX_THREADS];
 } VisPool;
 
 static VisPool VPOOL;
-static pthread_mutex_t g_vpool_init_mu     = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t g_vpool_dispatch_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_vpool_init_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static void vis_pin_cpu(int cpu) {
+    if (cpu < 0) return;
     cpu_set_t cs;
     CPU_ZERO(&cs);
     CPU_SET(cpu, &cs);
     pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
 }
 
-static double vis_cpu_weight(int cpu) {
-    char path[128];
-    snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", cpu);
-    FILE *f = fopen(path, "r");
-    double mhz = 2300.0;
-    if (f) {
-        long khz = 0;
-        if (fscanf(f, "%ld", &khz) == 1 && khz > 0) mhz = (double)khz / 1000.0;
-        fclose(f);
-    }
-    if (mhz >= 2450.0) mhz *= 1.025;
-    return mhz;
-}
-
 static inline void vis_split_range(int tid, int nt, int total, int align, int *lo, int *hi) {
-    int units = total / align;
-    int u0 = (int)(units * VPOOL.w_pref[tid] + 0.5);
-    int u1 = (int)(units * VPOOL.w_pref[tid + 1] + 0.5);
-    if (tid == 0) u0 = 0;
-    if (tid == nt - 1) u1 = units;
-    *lo = u0 * align;
-    *hi = (tid == nt - 1) ? total : (u1 * align);
-}
-
-static void *vis_worker_main(void *arg) {
-    int tid = (int)(intptr_t)arg;
-    vis_pin_cpu(VPOOL.cpu_ids[tid]);
-    int my_gen = 0;
-    while (!atomic_load_explicit(&VPOOL.stop, memory_order_acquire)) {
-        int spins = 0;
-        while (atomic_load_explicit(&VPOOL.gen, memory_order_acquire) == my_gen) {
-            if (atomic_load_explicit(&VPOOL.stop, memory_order_acquire)) return NULL;
-            if (++spins < 400000) {
-                __asm__ volatile("yield" ::: "memory");
-            } else {
-                pthread_mutex_lock(&VPOOL.mu);
-                atomic_fetch_add_explicit(&VPOOL.sleeping, 1, memory_order_seq_cst);
-                while (atomic_load_explicit(&VPOOL.gen, memory_order_seq_cst) == my_gen &&
-                       !atomic_load_explicit(&VPOOL.stop, memory_order_acquire)) {
-                    pthread_cond_wait(&VPOOL.cv, &VPOOL.mu);
-                }
-                atomic_fetch_sub_explicit(&VPOOL.sleeping, 1, memory_order_seq_cst);
-                pthread_mutex_unlock(&VPOOL.mu);
-                spins = 0;
-            }
-        }
-        my_gen = atomic_load_explicit(&VPOOL.gen, memory_order_acquire);
-        if (atomic_load_explicit(&VPOOL.stop, memory_order_acquire)) return NULL;
-        VPOOL.fn(tid, VPOOL.nt, VPOOL.ctx);
-        atomic_fetch_add_explicit(&VPOOL.done_cnt, 1, memory_order_release);
+    if (!VPOOL.ex || nt <= 1) {
+        *lo = 0;
+        *hi = total;
+        return;
     }
-    return NULL;
+    VPOOL.adapter.split_fn(VPOOL.adapter.ex, tid, nt, total, align, lo, hi);
 }
 
 static void vis_pool_ensure(int nt) {
@@ -638,65 +641,34 @@ static void vis_pool_ensure(int nt) {
         a720_cpus[0] = tripi_cpu_topo()->host;
         for (int i = 0; i < 7; i++) a720_cpus[i + 1] = tripi_cpu_topo()->workers[i];
     }
-    double wsum = 0.0, ws[VIS_MAX_THREADS];
     for (int i = 0; i < nt; i++) {
         VPOOL.cpu_ids[i] = a720_cpus[i];
-        ws[i] = vis_cpu_weight(a720_cpus[i]);
-        wsum += ws[i];
     }
-    VPOOL.w_pref[0] = 0.0;
-    double acc = 0.0;
-    for (int i = 0; i < nt; i++) {
-        acc += ws[i];
-        VPOOL.w_pref[i + 1] = acc / wsum;
-    }
-    VPOOL.w_pref[nt] = 1.0;
 
-    pthread_mutex_init(&VPOOL.mu, NULL);
-    pthread_cond_init(&VPOOL.cv, NULL);
-    atomic_store(&VPOOL.gen, 0);
-    atomic_store(&VPOOL.done_cnt, 0);
-    atomic_store(&VPOOL.stop, 0);
-    atomic_store(&VPOOL.sleeping, 0);
+    TriPiExecutorConfig cfg;
+    tripi_executor_config_default(&cfg);
+    cfg.n_threads  = nt;
+    cfg.cpu_ids    = VPOOL.cpu_ids;
+    cfg.spin_limit = 400000;
+    cfg.pin_caller = false;
 
-    vis_pin_cpu(VPOOL.cpu_ids[0]);
-    for (int t = 1; t < nt; t++) {
-        pthread_create(&VPOOL.thr[t], NULL, vis_worker_main, (void *)(intptr_t)t);
+    VPOOL.ex = tripi_executor_create(&cfg);
+    if (VPOOL.ex) {
+        tripi_executor_make_adapter(VPOOL.ex, &VPOOL.adapter);
+        vis_pin_cpu(VPOOL.cpu_ids[0]);
+        VPOOL.inited = 1;
+    } else {
+        VPOOL.nt = 1;
     }
-    VPOOL.inited = 1;
     pthread_mutex_unlock(&g_vpool_init_mu);
 }
 
 static void vis_parallel(VisTaskFn fn, void *ctx) {
-    if (!VPOOL.inited || VPOOL.nt <= 1) {
+    if (!VPOOL.inited || VPOOL.nt <= 1 || !VPOOL.ex) {
         fn(0, 1, ctx);
         return;
     }
-    pthread_mutex_lock(&g_vpool_dispatch_mu);
-    VPOOL.fn = fn;
-    VPOOL.ctx = ctx;
-    atomic_store_explicit(&VPOOL.done_cnt, 0, memory_order_relaxed);
-    atomic_fetch_add_explicit(&VPOOL.gen, 1, memory_order_seq_cst);
-    if (atomic_load_explicit(&VPOOL.sleeping, memory_order_seq_cst) > 0) {
-        pthread_mutex_lock(&VPOOL.mu);
-        pthread_cond_broadcast(&VPOOL.cv);
-        pthread_mutex_unlock(&VPOOL.mu);
-    }
-    fn(0, VPOOL.nt, ctx);
-    const int need = VPOOL.nt - 1;
-    int wspins = 0;
-    while (atomic_load_explicit(&VPOOL.done_cnt, memory_order_acquire) < need) {
-        if (++wspins >= 40000) {
-            if (atomic_load_explicit(&VPOOL.sleeping, memory_order_seq_cst) > 0) {
-                pthread_mutex_lock(&VPOOL.mu);
-                pthread_cond_broadcast(&VPOOL.cv);
-                pthread_mutex_unlock(&VPOOL.mu);
-            }
-            wspins = 0;
-        }
-        __asm__ volatile("yield" ::: "memory");
-    }
-    pthread_mutex_unlock(&g_vpool_dispatch_mu);
+    VPOOL.adapter.parallel_fn(VPOOL.adapter.ex, fn, ctx);
 }
 
 // ============================================================================

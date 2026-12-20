@@ -400,6 +400,10 @@ static void go_run_expert_batch(
     if (bd) go_add_bias_rows(GO.exp_down, bd, cnt, H);
 }
 
+static int go_stream_is_resident_cb(const void *ctx, int layer, int expert) {
+    return tripi_stream_is_resident((const TriPiStreamStore *)ctx, layer, expert);
+}
+
 static void go_issue_next_layer_prefetch(int l, const float *ffn_inp, const int32_t *cur_eids, int cur_k) {
     if (!GO.stream_store || GO.prefetch_mode == 0 || l + 1 >= GO.spec.nl) return;
     const TriPiGptOssSpec *s = &GO.spec;
@@ -408,7 +412,7 @@ static void go_issue_next_layer_prefetch(int l, const float *ffn_inp, const int3
     if (GO.stream_policy) {
         TriPiStreamStats ss;
         tripi_stream_get_stats(GO.stream_store, &ss);
-        tripi_stream_policy_sync_stats(GO.stream_policy, &ss, -1.0);
+        tripi_stream_policy_sync_stats(GO.stream_policy, &ss, tripi_stream_recent_io_stall_frac(GO.stream_store));
 
         int32_t early_ids[GO_MAX_TOPK];
         float   early_probs[GO_MAX_TOPK];
@@ -423,13 +427,15 @@ static void go_issue_next_layer_prefetch(int l, const float *ffn_inp, const int3
             for (int k = 0; k < n_early; k++) early_probs[k] = 0.78f;
         }
 
-        // Budgeted multi-layer speculative prefetch (l+1 .. l+D) gated by cost-aware policy
+        // Budgeted multi-layer speculative prefetch (l+1 .. l+D) gated by cost-aware policy;
+        // residency-filter BOTH early-router and transition lookahead candidates before admission.
         TriPiPrefetchCandidate adm[TRIPI_STREAM_POLICY_MAX_LOOKAHEAD * GO_MAX_TOPK];
-        int n_adm = tripi_stream_policy_plan_lookahead(
+        int n_adm = tripi_stream_policy_plan_lookahead_filtered(
             GO.stream_policy, l, cur_eids, cur_k,
             n_early > 0 ? early_ids : NULL,
             n_early > 0 ? early_probs : NULL,
             n_early,
+            go_stream_is_resident_cb, GO.stream_store,
             adm, (int)(sizeof(adm) / sizeof(adm[0]))
         );
 

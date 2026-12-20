@@ -27,13 +27,14 @@ extern "C" {
 #endif
 
 typedef enum {
-    TRIPI_FAMILY_DENSE   = 0,
-    TRIPI_FAMILY_MOE     = 1,
-    TRIPI_FAMILY_QWEN4   = 2,
-    TRIPI_FAMILY_GPTOSS  = 3,
-    TRIPI_FAMILY_GEMMA4  = 4,
-    TRIPI_FAMILY_FLUNG   = 5,
-    TRIPI_FAMILY_PIXELLM = 6,
+    TRIPI_FAMILY_DENSE      = 0,
+    TRIPI_FAMILY_MOE        = 1,
+    TRIPI_FAMILY_QWEN4      = 2,
+    TRIPI_FAMILY_GPTOSS     = 3,
+    TRIPI_FAMILY_GEMMA4     = 4,
+    TRIPI_FAMILY_FLUNG      = 5,
+    TRIPI_FAMILY_PIXELLM    = 6,
+    TRIPI_FAMILY_NEMOTRON_H = 7,
 } TriPiModelFamily;
 
 typedef struct {

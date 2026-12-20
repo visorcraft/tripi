@@ -154,7 +154,7 @@ void tripi_head_wait(int M, float *gpu_max, int32_t *gpu_id, float *cpu_max, int
 int  tripi_gpu_chain_init(const char *spv_dir, size_t total_wq_bytes, size_t total_ws_bytes,
                          int max_M, int max_out_floats);
 int  tripi_gpu_chain_add_slot(const uint8_t *w_packed_q4_g128, int w_packed_col_off, int N_slot, int K);
-void tripi_chain_arm(const TriPiChainStep *steps, int n_steps,
+int tripi_chain_arm(const TriPiChainStep *steps, int n_steps,
                     volatile int32_t *req_lines, volatile int32_t *ack_word, int n_req_lines);
 void tripi_chain_cancel(void);
 int  tripi_chain_wait(TriPiChainStats *out_stats);
