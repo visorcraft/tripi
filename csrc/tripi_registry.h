@@ -64,6 +64,7 @@ enum {
     TRIPI_CAP_GPU_HEAD          = (1ULL << 14),
     TRIPI_CAP_STREAMING         = (1ULL << 15),
     TRIPI_CAP_SYNTHETIC         = (1ULL << 16),
+    TRIPI_CAP_STANDALONE        = (1ULL << 17), /* dedicated standalone API, not wired into generic GGUF engine */
 };
 
 /* Metadata probe used for registry matching and W6a KV default resolution. */

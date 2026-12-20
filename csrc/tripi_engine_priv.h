@@ -201,11 +201,17 @@ struct TriPiEngine {
     void                      *ops_ctx;
     TriPiResolvedConfig        resolved_cfg;
 
-    /* R1: per-instance v2 backend contexts */
+    /* R1: per-instance v2 & CIX drafter backend contexts */
     TriPiV2DenseCtx           *v2_dense_ctx;
     TriPiV2MoeCtx             *v2_moe_ctx;
     TriPiV2Q4Ctx              *v2_q4_ctx;
     TriPiV2GptOssCtx          *v2_gptoss_ctx;
+    void                      *cix_dflash2_ctx;
+    void                     *(*cix_df_bind)(void *);
+    void                      (*cix_df_destroy)(void *);
+    void                      *cix_zaya_ctx;
+    void                     *(*cix_zd_bind)(void *);
+    void                      (*cix_zd_destroy)(void *);
     bool                       owns_v2_pool_ref;
 };
 
@@ -215,6 +221,8 @@ static inline void tripi_eng_bind_ctx(const TriPiEngine *eng) {
     if (eng->v2_moe_ctx)    (void)tripi_v2_moe_ctx_bind(eng->v2_moe_ctx);
     if (eng->v2_q4_ctx)     (void)tripi_v2_q4_ctx_bind(eng->v2_q4_ctx);
     if (eng->v2_gptoss_ctx) (void)tripi_v2_gptoss_ctx_bind(eng->v2_gptoss_ctx);
+    if (eng->cix_dflash2_ctx && eng->cix_df_bind) (void)eng->cix_df_bind(eng->cix_dflash2_ctx);
+    if (eng->cix_zaya_ctx && eng->cix_zd_bind)    (void)eng->cix_zd_bind(eng->cix_zaya_ctx);
 }
 
 /* Core helpers (tripi_engine_c.c) */

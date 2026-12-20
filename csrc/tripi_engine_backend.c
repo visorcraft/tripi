@@ -234,10 +234,16 @@ void tripi_eng_free_gpu_shared(TriPiEngine *eng) {
     if (!eng) return;
     GpuSharedState *gs = &eng->gpu_shared;
     if (gs->active) {
+        /* P0-4: Bind this engine's own v2 context before clearing its GPU callbacks
+         * so we never wipe another live engine's callbacks or touch stale TLS. */
         if (eng->info.family == TRIPI_FAMILY_MOE) {
+            TriPiV2MoeCtx *prev = eng->v2_moe_ctx ? tripi_v2_moe_ctx_bind(eng->v2_moe_ctx) : NULL;
             tripi_v2_moe_set_gpu_shexp(NULL, NULL, 0, 0);
+            if (eng->v2_moe_ctx) (void)tripi_v2_moe_ctx_bind(prev);
         } else if (eng->info.family == TRIPI_FAMILY_QWEN4) {
+            TriPiV2Q4Ctx *prev = eng->v2_q4_ctx ? tripi_v2_q4_ctx_bind(eng->v2_q4_ctx) : NULL;
             tripi_v2_q4_set_gpu_shexp(NULL, NULL, 0, 0);
+            if (eng->v2_q4_ctx) (void)tripi_v2_q4_ctx_bind(prev);
         }
         if (gs->bank_free) gs->bank_free();
     }
