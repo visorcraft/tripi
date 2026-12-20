@@ -1813,10 +1813,14 @@ static int i4_init_synthetic_linear(
  * ========================================================================= */
 
 typedef struct {
-    I4Linear qkv;              /* [3*emb_dim, emb_dim], no bias */
+    bool     split_qkv;        /* true when diffusers to_q/to_k/to_v are loaded instead of fused qkv */
+    I4Linear qkv;              /* [3*emb_dim, emb_dim], no bias (native fused layout) */
+    I4Linear to_q;             /* [emb_dim, emb_dim], no bias (diffusers split layout) */
+    I4Linear to_k;             /* [emb_dim, emb_dim], no bias (diffusers split layout) */
+    I4Linear to_v;             /* [emb_dim, emb_dim], no bias (diffusers split layout) */
     float   *norm_q;           /* [head_dim] */
     float   *norm_k;           /* [head_dim] */
-    I4Linear o;                /* [emb_dim, emb_dim], no bias */
+    I4Linear o;                /* [emb_dim, emb_dim], no bias (o or to_out.0) */
 
     I4Linear w1;               /* [intermediate, emb_dim], no bias */
     I4Linear w2;               /* [emb_dim, intermediate], no bias */
@@ -1862,6 +1866,9 @@ void tripi_i4_dit_free(TriPiIdeogram4Dit *dit) {
         for (int i = 0; i < dit->cfg.num_layers; i++) {
             I4TransformerBlock *b = &dit->layers[i];
             i4_linear_free(&b->qkv);
+            i4_linear_free(&b->to_q);
+            i4_linear_free(&b->to_k);
+            i4_linear_free(&b->to_v);
             free(b->norm_q);
             free(b->norm_k);
             i4_linear_free(&b->o);
@@ -2023,16 +2030,33 @@ TriPiIdeogram4Dit *tripi_i4_dit_load(
     dit->layers = (I4TransformerBlock *)calloc((size_t)cfg->num_layers, sizeof(I4TransformerBlock));
     if (!dit->layers) { i4_archive_close(ar); tripi_i4_dit_free(dit); return NULL; }
 
-    char k[256];
+    char k[256], k_check[256];
     for (int i = 0; i < cfg->num_layers; i++) {
         I4TransformerBlock *b = &dit->layers[i];
-        snprintf(k, sizeof(k), "layers.%d.attention.qkv", i);
-        if (i4_load_linear_from_archive(ar, k, H, 3 * H, false, &b->qkv, &dit->weight_bytes, err, err_cap) != 0) goto fail;
+        snprintf(k_check, sizeof(k_check), "layers.%d.attention.qkv.weight", i);
+        if (i4_archive_find(ar, k_check)) {
+            b->split_qkv = false;
+            snprintf(k, sizeof(k), "layers.%d.attention.qkv", i);
+            if (i4_load_linear_from_archive(ar, k, H, 3 * H, false, &b->qkv, &dit->weight_bytes, err, err_cap) != 0) goto fail;
+        } else {
+            b->split_qkv = true;
+            snprintf(k, sizeof(k), "layers.%d.attention.to_q", i);
+            if (i4_load_linear_from_archive(ar, k, H, H, false, &b->to_q, &dit->weight_bytes, err, err_cap) != 0) goto fail;
+            snprintf(k, sizeof(k), "layers.%d.attention.to_k", i);
+            if (i4_load_linear_from_archive(ar, k, H, H, false, &b->to_k, &dit->weight_bytes, err, err_cap) != 0) goto fail;
+            snprintf(k, sizeof(k), "layers.%d.attention.to_v", i);
+            if (i4_load_linear_from_archive(ar, k, H, H, false, &b->to_v, &dit->weight_bytes, err, err_cap) != 0) goto fail;
+        }
         snprintf(k, sizeof(k), "layers.%d.attention.norm_q.weight", i);
         if (!(b->norm_q = i4_load_vec_f32(ar, k, (size_t)HD, &dit->weight_bytes, err, err_cap))) goto fail;
         snprintf(k, sizeof(k), "layers.%d.attention.norm_k.weight", i);
         if (!(b->norm_k = i4_load_vec_f32(ar, k, (size_t)HD, &dit->weight_bytes, err, err_cap))) goto fail;
-        snprintf(k, sizeof(k), "layers.%d.attention.o", i);
+        snprintf(k_check, sizeof(k_check), "layers.%d.attention.o.weight", i);
+        if (i4_archive_find(ar, k_check)) {
+            snprintf(k, sizeof(k), "layers.%d.attention.o", i);
+        } else {
+            snprintf(k, sizeof(k), "layers.%d.attention.to_out.0", i);
+        }
         if (i4_load_linear_from_archive(ar, k, H, H, false, &b->o, &dit->weight_bytes, err, err_cap) != 0) goto fail;
         snprintf(k, sizeof(k), "layers.%d.feed_forward.w1", i);
         if (i4_load_linear_from_archive(ar, k, H, FF, false, &b->w1, &dit->weight_bytes, err, err_cap) != 0) goto fail;
@@ -2188,16 +2212,38 @@ int tripi_i4_dit_block_forward(
     }
 
     /* 3. QKV projection + split + QK-RMSNorm (eps=1e-5) + 3D MRoPE */
-    i4_linear_forward(&blk->qkv, buf_h, L, qkv, nt);
-    for (int l = 0; l < L; l++) {
-        const float *src = qkv + (size_t)l * (size_t)(3 * H);
-        for (int h = 0; h < NH; h++) {
-            float *qd = q_hm + ((size_t)h * (size_t)L + (size_t)l) * (size_t)HD;
-            float *kd = k_hm + ((size_t)h * (size_t)L + (size_t)l) * (size_t)HD;
-            float *vd = v_hm + ((size_t)h * (size_t)L + (size_t)l) * (size_t)HD;
-            memcpy(qd, src + (size_t)h * (size_t)HD, (size_t)HD * sizeof(float));
-            memcpy(kd, src + (size_t)H + (size_t)h * (size_t)HD, (size_t)HD * sizeof(float));
-            memcpy(vd, src + (size_t)(2 * H) + (size_t)h * (size_t)HD, (size_t)HD * sizeof(float));
+    if (blk->split_qkv) {
+        float *q_buf = qkv;
+        float *k_buf = qkv + (size_t)L * (size_t)H;
+        float *v_buf = qkv + (size_t)2 * (size_t)L * (size_t)H;
+        i4_linear_forward(&blk->to_q, buf_h, L, q_buf, nt);
+        i4_linear_forward(&blk->to_k, buf_h, L, k_buf, nt);
+        i4_linear_forward(&blk->to_v, buf_h, L, v_buf, nt);
+        for (int l = 0; l < L; l++) {
+            const float *qs = q_buf + (size_t)l * (size_t)H;
+            const float *ks = k_buf + (size_t)l * (size_t)H;
+            const float *vs = v_buf + (size_t)l * (size_t)H;
+            for (int h = 0; h < NH; h++) {
+                float *qd = q_hm + ((size_t)h * (size_t)L + (size_t)l) * (size_t)HD;
+                float *kd = k_hm + ((size_t)h * (size_t)L + (size_t)l) * (size_t)HD;
+                float *vd = v_hm + ((size_t)h * (size_t)L + (size_t)l) * (size_t)HD;
+                memcpy(qd, qs + (size_t)h * (size_t)HD, (size_t)HD * sizeof(float));
+                memcpy(kd, ks + (size_t)h * (size_t)HD, (size_t)HD * sizeof(float));
+                memcpy(vd, vs + (size_t)h * (size_t)HD, (size_t)HD * sizeof(float));
+            }
+        }
+    } else {
+        i4_linear_forward(&blk->qkv, buf_h, L, qkv, nt);
+        for (int l = 0; l < L; l++) {
+            const float *src = qkv + (size_t)l * (size_t)(3 * H);
+            for (int h = 0; h < NH; h++) {
+                float *qd = q_hm + ((size_t)h * (size_t)L + (size_t)l) * (size_t)HD;
+                float *kd = k_hm + ((size_t)h * (size_t)L + (size_t)l) * (size_t)HD;
+                float *vd = v_hm + ((size_t)h * (size_t)L + (size_t)l) * (size_t)HD;
+                memcpy(qd, src + (size_t)h * (size_t)HD, (size_t)HD * sizeof(float));
+                memcpy(kd, src + (size_t)H + (size_t)h * (size_t)HD, (size_t)HD * sizeof(float));
+                memcpy(vd, src + (size_t)(2 * H) + (size_t)h * (size_t)HD, (size_t)HD * sizeof(float));
+            }
         }
     }
     i4_rms_norm(q_hm, blk->norm_q, NH * L, HD, 1e-5f, q_hm);
@@ -2920,8 +2966,12 @@ TriPiIdeogram4Vae *tripi_i4_vae_load(
     int ng = cfg->vae_num_groups;
     int block_in = ch * cfg->vae_ch_mult[3];
 
-    if (i4_load_vae_conv2d(ar, "decoder.post_quant_conv", "post_quant_conv", cfg->ae_channels, cfg->ae_channels, 1, &vae->post_quant_conv, &vae->weight_bytes, err, err_cap) != 0 ||
-        i4_load_vae_conv2d(ar, "decoder.conv_in", "decoder.conv_in", cfg->ae_channels, block_in, 3, &vae->conv_in, &vae->weight_bytes, err, err_cap) != 0 ||
+    if (i4_find_vae_tensor(ar, "decoder.post_quant_conv.weight", "post_quant_conv.weight")) {
+        if (i4_load_vae_conv2d(ar, "decoder.post_quant_conv", "post_quant_conv", cfg->ae_channels, cfg->ae_channels, 1, &vae->post_quant_conv, &vae->weight_bytes, err, err_cap) != 0) {
+            goto fail;
+        }
+    }
+    if (i4_load_vae_conv2d(ar, "decoder.conv_in", "decoder.conv_in", cfg->ae_channels, block_in, 3, &vae->conv_in, &vae->weight_bytes, err, err_cap) != 0 ||
         i4_load_vae_resblock(ar, "decoder.mid.block_1", "decoder.mid_block.resnets.0", block_in, block_in, ng, &vae->mid_block_1, &vae->weight_bytes, err, err_cap) != 0) {
         goto fail;
     }
@@ -3021,13 +3071,19 @@ int tripi_i4_vae_decode(
     int z_ch = vae->cfg.ae_channels;
     int cur_ch = vae->cfg.vae_ch * vae->cfg.vae_ch_mult[3];
 
-    float *z_pq = (float *)i4_alloc64((size_t)z_ch * (size_t)H * (size_t)W * sizeof(float));
+    const float *conv_in_src = latents_chw;
+    float *z_pq = NULL;
+    if (vae->post_quant_conv.weight) {
+        z_pq = (float *)i4_alloc64((size_t)z_ch * (size_t)H * (size_t)W * sizeof(float));
+        if (!z_pq) return -1;
+        i4_conv2d_chw(&vae->post_quant_conv, latents_chw, H, W, z_pq);
+        conv_in_src = z_pq;
+    }
     float *h    = (float *)i4_alloc64((size_t)cur_ch * (size_t)H * (size_t)W * sizeof(float));
     float *tmp  = (float *)i4_alloc64((size_t)cur_ch * (size_t)H * (size_t)W * sizeof(float));
-    if (!z_pq || !h || !tmp) { free(z_pq); free(h); free(tmp); return -1; }
+    if (!h || !tmp) { free(z_pq); free(h); free(tmp); return -1; }
 
-    i4_conv2d_chw(&vae->post_quant_conv, latents_chw, H, W, z_pq);
-    i4_conv2d_chw(&vae->conv_in, z_pq, H, W, h);
+    i4_conv2d_chw(&vae->conv_in, conv_in_src, H, W, h);
     free(z_pq);
 
     if (i4_resblock_forward(&vae->mid_block_1, h, H, W, tmp) != 0 ||

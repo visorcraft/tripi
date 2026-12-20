@@ -1111,6 +1111,94 @@ static void test_ideogram4_e2e(const char *tmp_dir) {
               "real NF4 Qwen3-VL E2E produced valid PNG");
         free(png2);
 
+        /* Diffusers layout test: split NF4 to_q/to_k/to_v + to_out.0 in DiT,
+         * and diffusers AutoencoderKLFlux2 VAE WITHOUT post_quant_conv (with bn.running_mean/var). */
+        {
+            StSpec dit_d[96];
+            int ndd = 0;
+            add_st_f32(dit_d, &ndd, "input_proj.weight", 2, 16, 16, 0, 0, 0.05f, 0.0f);
+            add_st_f32(dit_d, &ndd, "input_proj.bias", 1, 16, 0, 0, 0, 0.01f, 0.0f);
+            add_st_f32(dit_d, &ndd, "llm_cond_norm.weight", 1, 16, 0, 0, 0, 0.01f, 1.0f);
+            add_st_f32(dit_d, &ndd, "llm_cond_proj.weight", 2, 16, 16, 0, 0, 0.05f, 0.0f);
+            add_st_f32(dit_d, &ndd, "llm_cond_proj.bias", 1, 16, 0, 0, 0, 0.01f, 0.0f);
+            add_st_f32(dit_d, &ndd, "t_embedding.mlp_in.weight", 2, 16, 16, 0, 0, 0.05f, 0.0f);
+            add_st_f32(dit_d, &ndd, "t_embedding.mlp_in.bias", 1, 16, 0, 0, 0, 0.01f, 0.0f);
+            add_st_f32(dit_d, &ndd, "t_embedding.mlp_out.weight", 2, 16, 16, 0, 0, 0.05f, 0.0f);
+            add_st_f32(dit_d, &ndd, "t_embedding.mlp_out.bias", 1, 16, 0, 0, 0, 0.01f, 0.0f);
+            add_st_f32(dit_d, &ndd, "adaln_proj.weight", 2, 8, 16, 0, 0, 0.05f, 0.0f);
+            add_st_f32(dit_d, &ndd, "adaln_proj.bias", 1, 8, 0, 0, 0, 0.01f, 0.0f);
+            add_st_f32(dit_d, &ndd, "embed_image_indicator.weight", 2, 2, 16, 0, 0, 0.02f, 0.0f);
+
+            add_st_nf4(dit_d, &ndd, "layers.0.attention.to_q", 16, 16);
+            add_st_nf4(dit_d, &ndd, "layers.0.attention.to_k", 16, 16);
+            add_st_nf4(dit_d, &ndd, "layers.0.attention.to_v", 16, 16);
+            add_st_f32(dit_d, &ndd, "layers.0.attention.norm_q.weight", 1, 8, 0, 0, 0, 0.01f, 1.0f);
+            add_st_f32(dit_d, &ndd, "layers.0.attention.norm_k.weight", 1, 8, 0, 0, 0, 0.01f, 1.0f);
+            add_st_nf4(dit_d, &ndd, "layers.0.attention.to_out.0", 16, 16);
+            add_st_nf4(dit_d, &ndd, "layers.0.feed_forward.w1", 32, 16);
+            add_st_nf4(dit_d, &ndd, "layers.0.feed_forward.w2", 16, 32);
+            add_st_nf4(dit_d, &ndd, "layers.0.feed_forward.w3", 32, 16);
+            add_st_f32(dit_d, &ndd, "layers.0.attention_norm1.weight", 1, 16, 0, 0, 0, 0.01f, 1.0f);
+            add_st_f32(dit_d, &ndd, "layers.0.attention_norm2.weight", 1, 16, 0, 0, 0, 0.01f, 1.0f);
+            add_st_f32(dit_d, &ndd, "layers.0.ffn_norm1.weight", 1, 16, 0, 0, 0, 0.01f, 1.0f);
+            add_st_f32(dit_d, &ndd, "layers.0.ffn_norm2.weight", 1, 16, 0, 0, 0, 0.01f, 1.0f);
+            add_st_f32(dit_d, &ndd, "layers.0.adaln_modulation.weight", 2, 64, 8, 0, 0, 0.02f, 0.0f);
+            add_st_f32(dit_d, &ndd, "layers.0.adaln_modulation.bias", 1, 64, 0, 0, 0, 0.01f, 0.0f);
+
+            add_st_f32(dit_d, &ndd, "final_layer.adaln_modulation.weight", 2, 16, 8, 0, 0, 0.02f, 0.0f);
+            add_st_f32(dit_d, &ndd, "final_layer.adaln_modulation.bias", 1, 16, 0, 0, 0, 0.01f, 0.0f);
+            add_st_f32(dit_d, &ndd, "final_layer.linear.weight", 2, 16, 16, 0, 0, 0.05f, 0.0f);
+            add_st_f32(dit_d, &ndd, "final_layer.linear.bias", 1, 16, 0, 0, 0, 0.01f, 0.0f);
+
+            snprintf(p3, sizeof(p3), "%s/transformer/model.safetensors", i4_dir);
+            write_st_file(p3, dit_d, ndd);
+
+            StSpec vae_d[256];
+            int nvd = 0;
+            /* Intentionally omit post_quant_conv to match AutoencoderKLFlux2 diffusers layout */
+            add_vae_conv(vae_d, &nvd, "decoder.conv_in", 4, 4, 3);
+            add_vae_resblock(vae_d, &nvd, "decoder.mid_block.resnets.0", 4, 4);
+            add_vae_gn(vae_d, &nvd, "decoder.mid_block.attentions.0.group_norm", 4);
+            add_st_f32(vae_d, &nvd, "decoder.mid_block.attentions.0.to_q.weight", 2, 4, 4, 0, 0, 0.05f, 0.0f);
+            add_st_f32(vae_d, &nvd, "decoder.mid_block.attentions.0.to_q.bias", 1, 4, 0, 0, 0, 0.01f, 0.0f);
+            add_st_f32(vae_d, &nvd, "decoder.mid_block.attentions.0.to_k.weight", 2, 4, 4, 0, 0, 0.05f, 0.0f);
+            add_st_f32(vae_d, &nvd, "decoder.mid_block.attentions.0.to_k.bias", 1, 4, 0, 0, 0, 0.01f, 0.0f);
+            add_st_f32(vae_d, &nvd, "decoder.mid_block.attentions.0.to_v.weight", 2, 4, 4, 0, 0, 0.05f, 0.0f);
+            add_st_f32(vae_d, &nvd, "decoder.mid_block.attentions.0.to_v.bias", 1, 4, 0, 0, 0, 0.01f, 0.0f);
+            add_st_f32(vae_d, &nvd, "decoder.mid_block.attentions.0.to_out.0.weight", 2, 4, 4, 0, 0, 0.05f, 0.0f);
+            add_st_f32(vae_d, &nvd, "decoder.mid_block.attentions.0.to_out.0.bias", 1, 4, 0, 0, 0, 0.01f, 0.0f);
+            add_vae_resblock(vae_d, &nvd, "decoder.mid_block.resnets.1", 4, 4);
+            for (int lv = 3; lv >= 0; lv--) {
+                int diff_idx = 3 - lv;
+                for (int b = 0; b < 2; b++) {
+                    char bp[128];
+                    snprintf(bp, sizeof(bp), "decoder.up_blocks.%d.resnets.%d", diff_idx, b);
+                    add_vae_resblock(vae_d, &nvd, bp, 4, 4);
+                }
+                if (lv != 0) {
+                    char up[128];
+                    snprintf(up, sizeof(up), "decoder.up_blocks.%d.upsamplers.0.conv", diff_idx);
+                    add_vae_conv(vae_d, &nvd, up, 4, 4, 3);
+                }
+            }
+            add_vae_gn(vae_d, &nvd, "decoder.conv_norm_out", 4);
+            add_vae_conv(vae_d, &nvd, "decoder.conv_out", 3, 4, 3);
+            add_st_f32(vae_d, &nvd, "bn.running_mean", 1, 16, 0, 0, 0, 0.01f, 0.0f);
+            add_st_f32(vae_d, &nvd, "bn.running_var", 1, 16, 0, 0, 0, 0.01f, 1.0f);
+            snprintf(p3, sizeof(p3), "%s/vae/diffusion_pytorch_model.safetensors", i4_dir);
+            write_st_file(p3, vae_d, nvd);
+
+            uint8_t *png3 = NULL;
+            size_t png3_len = 0;
+            TriPiIdeogram4Stats st3;
+            err[0] = '\0';
+            CHECK(tripi_i4_generate_png(i4_dir, "neon orange", &gcfg, &png3, &png3_len, &st3, err, sizeof(err)) == 0,
+                  "diffusers split-QKV + no-post_quant_conv E2E failed: %s", err);
+            CHECK(png3 != NULL && png3_len > 32 && memcmp(png3, "\x89PNG\r\n\x1a\n", 8) == 0,
+                  "diffusers split-QKV E2E produced valid PNG");
+            free(png3);
+        }
+
         /* Negative tests for NEW-P0-1 (feature dim mismatch), NEW-P0-2 (bad GQA),
          * NEW-P0-3 (U8 embedding dtype), and NEW-P1-5 (incomplete VAE BN pair). */
         snprintf(p3, sizeof(p3), "%s/text_encoder/config.json", i4_dir);
