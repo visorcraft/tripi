@@ -1079,7 +1079,15 @@ int test_dense27b_hetero_3(void) {
         gp.mtp_k          = 2;
         gp.drafter_policy = TRIPI_POLICY_ON;
         gp.drafter_k      = 7;
-        EXPECT(tripi_engine_generate_ids(eng, pids, np, &gp, NULL, NULL, &out_df2, &n_df2, &st_d) == 0,
+        /* Precedence is a property of the drafter, not of the W1 speculation gate: run this call with the
+         * gate off so gate-forced plain steps (which also count in st.passes) cannot skew the ratio. */
+        const char *sg_prev = getenv("TRIPI_SPEC_GATE");
+        char sg_prev_v[8] = {0};
+        if (sg_prev) snprintf(sg_prev_v, sizeof(sg_prev_v), "%s", sg_prev);
+        setenv("TRIPI_SPEC_GATE", "0", 1);
+        int rc_df2 = tripi_engine_generate_ids(eng, pids, np, &gp, NULL, NULL, &out_df2, &n_df2, &st_d);
+        if (sg_prev) setenv("TRIPI_SPEC_GATE", sg_prev_v, 1); else unsetenv("TRIPI_SPEC_GATE");
+        EXPECT(rc_df2 == 0,
                "Qwen3.8-27B DFlash2 3-way generate");
         EXPECT(st_d.passes > 0 && st_d.drafted > st_d.passes * 3,
                "external drafter (k=7) must retain precedence over MTP (k=2): drafted=%d passes=%d",

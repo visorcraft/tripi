@@ -2,7 +2,7 @@
   "engine": "tripi",
   "board": "Orange Pi 6 Plus (CIX P1 / CD8180 Sky1, 32 GB LPDDR5)",
   "total_models": 27,
-  "total_targets": 82,
+  "total_targets": 87,
   "skipped_targets": 0,
   "failed_targets": 0,
   "models": [

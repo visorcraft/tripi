@@ -4,6 +4,7 @@
  */
 #define _GNU_SOURCE
 #include "tripi_engine_priv.h"
+#include "tripi_spec_econ.h"
 #include "tripi_stop_match.h"
 #include "tripi_tools.h"
 
@@ -109,6 +110,42 @@ static void record_spec_accept(TriPiGenStats *st, int acc_now, int pld_src, bool
     if (pld_src == 1)      st->pld_l1_accepted += acc_now;
     else if (pld_src == 2) st->pld_l2_accepted += acc_now;
     else if (fallback_mtp) st->mtp_accepted    += acc_now;
+}
+
+/* Speculation auto-gate: bookkeeping shared by the gate's plain steps (calibration + backoff windows).
+ * Commits the token the step produced, feeds the plain EWMA, then runs the same emit / yield checks a
+ * speculative pass runs. Returns true when generation must stop (stop string, EOS, cancel or yield). */
+static bool spec_gate_plain_tail(
+    EmitCtx *ec,
+    TriPiEngine *eng,
+    TriPiGenStats *st,
+    const TriPiGenParams *gp,
+    TriPiYieldCheck yield_fn,
+    void *yield_user,
+    int32_t *out,
+    int *n_out,
+    int32_t *cur,
+    int *pos,
+    int32_t nt,
+    double dt_ms,
+    TriPiSpecEcon *econ
+) {
+    *cur = nt;
+    out[(*n_out)++] = *cur;
+    (*pos)++;
+    st->passes++;
+    record_pass(ec, dt_ms, 1.0);
+    tripi_spec_econ_note_plain(econ, dt_ms);
+    if (emit_token(ec, eng->tok, *cur)) {
+        snprintf(st->finish_reason, sizeof(st->finish_reason), ec->cancelled ? "cancelled" : "stop");
+        return true;
+    }
+    if (yield_fn && ec->sdec->pending_len == 0 && *n_out < gp->max_new && *pos < eng->info.tmax &&
+        yield_fn(yield_user)) {
+        snprintf(st->finish_reason, sizeof(st->finish_reason), "yield");
+        return true;
+    }
+    return false;
 }
 
 static int32_t sample_from_h(TriPiEngine *eng, const float *h, int32_t greedy_tok, const TriPiGenParams *p,
@@ -791,6 +828,15 @@ int tripi_engine_generate_embeds_handoff(
     }
 
     double t_dec0 = tripi_eng_now_sec();
+    /* Speculation auto-gate: TRIPI_SPEC_GATE is read once per call ("0" = always-on for the five non-PLD
+     * strategies); short generations keep the always-on behaviour as well. The controller lives on the stack
+     * for this call and its counters are folded into eng->spec_gate after the decode loop. */
+    const char *sg_env = getenv("TRIPI_SPEC_GATE");
+    bool spec_gate = !(sg_env && sg_env[0] && atoi(sg_env) == 0) &&
+                     gp.max_new >= TRIPI_SPEC_ECON_MIN_NEW;
+    TriPiSpecEcon spec_econ;
+    tripi_spec_econ_reset(&spec_econ);
+
     if (!stopped && use_drafter) {
         /* Pure-C External DSpark / DFlash2 Linear Speculative Decode (100% Exact Greedy Parity!) */
         TriPiDrafterInfo di;
@@ -853,6 +899,36 @@ int tripi_engine_generate_embeds_handoff(
                     snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
                 }
                 break;
+            }
+
+            /* W1 auto-gate: one timed calibration step, then plain steps while a backoff window is open. */
+            if (spec_gate && tripi_spec_econ_gate_plain(&spec_econ)) {
+                float *aux_new = aux_ver + (size_t)n_pend_aux * aux_stride;
+                int32_t nt = -1;
+                if (eng->info.family == TRIPI_FAMILY_GEMMA4) {
+                    eng->gemma4_logits_ready = false;
+                    gen_rc = tripi_gemma4_step(eng->gemma4_runner, cur, true, aux_new, NULL, &nt);
+                } else {
+                    gen_rc = tripi_engine_step_ex(eng, cur, pos, eng->h_buf, &nt);
+                    if (gen_rc == 0) {
+                        if (eng->info.family == TRIPI_FAMILY_QWEN4) tripi_v2_q4_get_aux(aux_new, 1);
+                        else                                      tripi_v2_moe_get_aux(aux_new, 1);
+                    }
+                }
+                /* Drafter catch-up: ingest the pending verify rows plus this step's aux row without drafting,
+                 * i.e. exactly the context the next speculative pass would ingest at its start. */
+                if (gen_rc == 0) {
+                    gen_rc = tripi_drafter_step_linear(eng->drafter, aux_ver, n_pend_aux + 1, ctx_pos0,
+                                                       cur, pos - dr_pos_off, 0, 0, NULL);
+                    ctx_pos0 += n_pend_aux + 1;
+                    n_pend_aux = 0;
+                }
+                if (gen_rc != 0) { snprintf(st.finish_reason, sizeof(st.finish_reason), "error"); break; }
+                if (spec_gate_plain_tail(&ec, eng, &st, &gp, yield_fn, yield_user, out, &n_out, &cur, &pos, nt,
+                                         (tripi_eng_now_sec() - t_pass0) * 1e3, &spec_econ)) {
+                    break;
+                }
+                continue;
             }
 
             int32_t d_toks[16];
@@ -935,6 +1011,11 @@ int tripi_engine_generate_embeds_handoff(
             n_pend_aux = a_commit;
             record_spec_accept(&st, a_commit - 1, 0, true);
             st.passes++;
+            if (spec_gate) {
+                double pass_ms = (tripi_eng_now_sec() - t_pass0) * 1e3;
+                tripi_spec_econ_note_pass(&spec_econ, pass_ms, a_commit);
+                tripi_spec_econ_judge(&spec_econ);
+            }
 
             double t_e0 = spec_prof ? tripi_eng_now_sec() : 0.0;
             int n_before = n_out;
@@ -1029,6 +1110,23 @@ int tripi_engine_generate_embeds_handoff(
                 break;
             }
 
+            /* W1 auto-gate: one timed calibration step, then plain steps while a backoff window is open. */
+            if (spec_gate && tripi_spec_econ_gate_plain(&spec_econ)) {
+                if (use_pld && eng->pld) tripi_pld_commit(eng->pld, &cur, 1);
+                /* MTP catch-up: commit (cur, h_cur) into the MTP KV at pos-1 (what a PLD-drafted pass does
+                 * here and what the first MTP draft step would have written), then advance h_cur. */
+                tripi_v2_q4_mtp_feed_batch(&cur, h_cur, 1, pos - 1);
+                int32_t nt = -1;
+                gen_rc = tripi_engine_step_ex(eng, cur, pos, eng->h_buf, &nt);
+                if (gen_rc != 0) { snprintf(st.finish_reason, sizeof(st.finish_reason), "error"); break; }
+                tripi_v2_q4_get_h_nextn(0, h_cur);
+                if (spec_gate_plain_tail(&ec, eng, &st, &gp, yield_fn, yield_user, out, &n_out, &cur, &pos, nt,
+                                         (tripi_eng_now_sec() - t_pass0) * 1e3, &spec_econ)) {
+                    break;
+                }
+                continue;
+            }
+
             int32_t d_toks[16];
             int kd = 0;
             int pld_src = 0;
@@ -1115,6 +1213,11 @@ int tripi_engine_generate_embeds_handoff(
 
             record_spec_accept(&st, a_commit - 1, pld_src, true);
             st.passes++;
+            if (spec_gate) {
+                double pass_ms = (tripi_eng_now_sec() - t_pass0) * 1e3;
+                tripi_spec_econ_note_pass(&spec_econ, pass_ms, a_commit);
+                tripi_spec_econ_judge(&spec_econ);
+            }
 
             int n_before = n_out;
             bool term = emit_spec_accepted(&ec, eng->tok, toks + 1, a_commit - 1, out, &n_out, gp.max_new);
@@ -1169,6 +1272,24 @@ int tripi_engine_generate_embeds_handoff(
                     snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
                 }
                 break;
+            }
+
+            /* W1 auto-gate: one timed calibration step, then plain steps while a backoff window is open. */
+            if (spec_gate && tripi_spec_econ_gate_plain(&spec_econ)) {
+                if (use_pld && eng->pld) tripi_pld_commit(eng->pld, &cur, 1);
+                /* MTP catch-up: append (cur, h_cur) at mtp_pos (what the pass start does when PLD drafts and
+                 * what the first MTP draft step writes), then advance h_cur / mtp_pos with this step. */
+                tripi_v2_moe_mtp_append_kv(&cur, h_cur, 1, mtp_pos);
+                int32_t nt = -1;
+                gen_rc = tripi_engine_step_ex(eng, cur, pos, eng->h_buf, &nt);
+                if (gen_rc != 0) { snprintf(st.finish_reason, sizeof(st.finish_reason), "error"); break; }
+                memcpy(h_cur, eng->h_buf, (size_t)H * sizeof(float));
+                mtp_pos++;
+                if (spec_gate_plain_tail(&ec, eng, &st, &gp, yield_fn, yield_user, out, &n_out, &cur, &pos, nt,
+                                         (tripi_eng_now_sec() - t_pass0) * 1e3, &spec_econ)) {
+                    break;
+                }
+                continue;
             }
 
             int32_t d_toks[16];
@@ -1250,6 +1371,11 @@ int tripi_engine_generate_embeds_handoff(
 
             record_spec_accept(&st, a_commit - 1, pld_src, true);
             st.passes++;
+            if (spec_gate) {
+                double pass_ms = (tripi_eng_now_sec() - t_pass0) * 1e3;
+                tripi_spec_econ_note_pass(&spec_econ, pass_ms, a_commit);
+                tripi_spec_econ_judge(&spec_econ);
+            }
 
             int n_before = n_out;
             bool term = emit_spec_accepted(&ec, eng->tok, toks + 1, a_commit - 1, out, &n_out, gp.max_new);
@@ -1289,6 +1415,15 @@ int tripi_engine_generate_embeds_handoff(
         int eff_k_e3  = (gp.eagle3_k > 0 && gp.eagle3_k <= 15) ? gp.eagle3_k : 4;
         int eff_k_pld = (gp.pld_k > 0 && gp.pld_k <= 15) ? gp.pld_k : 6;
         int e3_r1 = (gp.draft_vocab > 0 && gp.draft_vocab < eng->info.vocab) ? gp.draft_vocab : eng->info.vocab;
+        /* Streaming (NVMe out-of-core) targets: cap Eagle3 k at 1 unless TRIPI_EAGLE3_STREAM_K > 0.
+         * bench/gpt_oss_120b_streaming_results.json (geomean tps vs plain_pf0): eagle3_k1 -5.7%, k2 -22%,
+         * k4 -42%: verify reads the union of experts for k+1 positions, so width costs far more than it accepts. */
+        if (eng->info.has_stream) {
+            const char *esk = getenv("TRIPI_EAGLE3_STREAM_K");
+            int k_stream = (esk && esk[0]) ? atoi(esk) : 1;
+            if (k_stream <= 0) k_stream = 1;
+            if (eff_k_e3 > k_stream) eff_k_e3 = k_stream;
+        }
 
         while (n_out < gp.max_new && pos < eng->info.tmax) {
             double t_pass0 = tripi_eng_now_sec();
@@ -1309,6 +1444,25 @@ int tripi_engine_generate_embeds_handoff(
                     snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
                 }
                 break;
+            }
+
+            /* W1 auto-gate: one timed calibration step, then plain steps while a backoff window is open. */
+            if (spec_gate && tripi_spec_econ_gate_plain(&spec_econ)) {
+                if (use_pld && eng->pld) tripi_pld_commit(eng->pld, &cur, 1);
+                int32_t nt = -1;
+                gen_rc = tripi_engine_step_ex(eng, cur, pos, eng->h_buf, &nt);
+                if (gen_rc != 0) { snprintf(st.finish_reason, sizeof(st.finish_reason), "error"); break; }
+                /* Eagle3 catch-up: the a == 1 case of the pass below (feed (cur, g_cur) at pos-1, roll g_cur). */
+                tripi_v2_gptoss_get_eagle3_feats(0, f_ver);
+                tripi_v2_eagle3_encode(f_ver, 1, g_ver);
+                memcpy(feed_g, g_cur, (size_t)H * sizeof(float));
+                tripi_v2_eagle3_feed_batch(&cur, feed_g, 1, pos - 1);
+                memcpy(g_cur, g_ver, (size_t)H * sizeof(float));
+                if (spec_gate_plain_tail(&ec, eng, &st, &gp, yield_fn, yield_user, out, &n_out, &cur, &pos, nt,
+                                         (tripi_eng_now_sec() - t_pass0) * 1e3, &spec_econ)) {
+                    break;
+                }
+                continue;
             }
 
             int32_t d_toks[16];
@@ -1358,6 +1512,11 @@ int tripi_engine_generate_embeds_handoff(
             if (use_pld && eng->pld) tripi_pld_commit(eng->pld, toks, a);
             record_spec_accept(&st, a - 1, pld_src, true);
             st.passes++;
+            if (spec_gate) {
+                double pass_ms = (tripi_eng_now_sec() - t_pass0) * 1e3;
+                tripi_spec_econ_note_pass(&spec_econ, pass_ms, a);
+                tripi_spec_econ_judge(&spec_econ);
+            }
 
             int n_before = n_out;
             bool term = emit_spec_accepted(&ec, eng->tok, toks + 1, a - 1, out, &n_out, gp.max_new);
@@ -1380,9 +1539,8 @@ int tripi_engine_generate_embeds_handoff(
         int base_k = (gp.pld_k > 0 && gp.pld_k <= 15) ? gp.pld_k : 6;
         int eff_k = base_k;
         int zero_streak = 0;
-        int backoff_skip = 0;
-        double ema_plain_ms = 0.0;
-        double ema_spec_tok_ms = 0.0;
+        /* k-halving stays local; the plain/spec EWMA and the 12-step backoff window live in the shared controller. */
+        TriPiSpecEcon *econ = &spec_econ;
         while (n_out < gp.max_new && pos < eng->info.tmax) {
             double t_pass0 = tripi_eng_now_sec();
             int rem = gp.max_new - n_out;
@@ -1392,8 +1550,8 @@ int tripi_engine_generate_embeds_handoff(
             int32_t d_toks[16];
             int pld_src = 0;
             int kd = 0;
-            if (backoff_skip > 0) {
-                backoff_skip--;
+            if (tripi_spec_econ_should_skip(econ)) {
+                /* backoff window open: fall through to the plain step below */
             } else if (max_d > 0) {
                 kd = tripi_pld_propose(eng->pld, cur, max_d, d_toks, &pld_src);
             }
@@ -1404,7 +1562,7 @@ int tripi_engine_generate_embeds_handoff(
                 gen_rc = tripi_engine_step_ex(eng, cur, pos, eng->h_buf, &nt);
                 if (gen_rc != 0) { snprintf(st.finish_reason, sizeof(st.finish_reason), "error"); break; }
                 double step_ms = (tripi_eng_now_sec() - ts0) * 1e3;
-                ema_plain_ms = (ema_plain_ms <= 0.0) ? step_ms : (0.8 * ema_plain_ms + 0.2 * step_ms);
+                tripi_spec_econ_note_plain(econ, step_ms);
                 cur = nt;
                 out[n_out++] = cur;
                 pos++;
@@ -1464,20 +1622,19 @@ int tripi_engine_generate_embeds_handoff(
             tripi_pld_commit(eng->pld, toks, a_commit);
 
             double pass_ms = (tripi_eng_now_sec() - tv0) * 1e3;
-            double tok_ms  = pass_ms / (double)a_commit;
-            ema_spec_tok_ms = (ema_spec_tok_ms <= 0.0) ? tok_ms : (0.7 * ema_spec_tok_ms + 0.3 * tok_ms);
+            TriPiSpecEconVerdict verdict = tripi_spec_econ_note_pass(econ, pass_ms, a_commit);
 
             /* Committed-token economics controller: back off k immediately if speculative pass loses */
             if (a_commit == 1) {
                 zero_streak++;
                 if (eff_k > 2) eff_k = (eff_k + 1) / 2;
-                if (zero_streak >= 3 || (ema_plain_ms > 0.0 && ema_spec_tok_ms > 1.08 * ema_plain_ms)) {
-                    backoff_skip = 12; /* Re-probe after 12 plain steps */
+                if (zero_streak >= 3 || verdict == TRIPI_SPEC_ECON_LOSS) {
+                    tripi_spec_econ_open_window(econ, 12); /* Re-probe after 12 plain steps */
                     zero_streak = 0;
                 }
             } else {
                 zero_streak = 0;
-                if (eff_k < base_k && (ema_plain_ms <= 0.0 || ema_spec_tok_ms < 0.95 * ema_plain_ms)) {
+                if (eff_k < base_k && verdict == TRIPI_SPEC_ECON_WIN) {
                     eff_k++;
                 }
             }
@@ -1532,6 +1689,8 @@ int tripi_engine_generate_embeds_handoff(
         }
         int32_t d_toks[ZAYA_MAX_D];
         int n_have_d = 0;
+        double probe_extra_ms = 0.0; /* W1: unjudged priming pass (no drafts yet), folded into the next drafted pass */
+        int probe_extra_tok = 0;
 
         while (gen_rc == 0 && n_out < gp.max_new && pos < eng->info.tmax) {
             double t_pass0 = tripi_eng_now_sec();
@@ -1549,6 +1708,21 @@ int tripi_engine_generate_embeds_handoff(
                 record_pass(&ec, (tripi_eng_now_sec() - t_pass0) * 1e3, 1.0);
                 if (emit_token(&ec, eng->tok, cur)) {
                     snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
+                    break;
+                }
+                continue;
+            }
+
+            /* W1 auto-gate: one timed calibration step, then plain steps while a backoff window is open. */
+            if (spec_gate && tripi_spec_econ_gate_plain(&spec_econ)) {
+                int32_t nt = -1;
+                gen_rc = tripi_engine_step_ex(eng, cur, pos, eng->h_buf, &nt);
+                if (gen_rc != 0) { snprintf(st.finish_reason, sizeof(st.finish_reason), "error"); break; }
+                n_have_d = 0; /* pending drafts no longer continue from this position: next pass re-primes */
+                probe_extra_ms = 0.0; /* the cold warm-up priming pass must not weigh on the first judged pass */
+                probe_extra_tok = 0;
+                if (spec_gate_plain_tail(&ec, eng, &st, &gp, yield_fn, yield_user, out, &n_out, &cur, &pos, nt,
+                                         (tripi_eng_now_sec() - t_pass0) * 1e3, &spec_econ)) {
                     break;
                 }
                 continue;
@@ -1630,6 +1804,19 @@ int tripi_engine_generate_embeds_handoff(
                     n_have_d = 0;
                 }
             }
+            if (spec_gate) {
+                /* A pass without drafts only primes the canvas: fold its cost into the next drafted pass. */
+                double pass_ms = (tripi_eng_now_sec() - t_pass0) * 1e3;
+                if (use_d > 0) {
+                    tripi_spec_econ_note_pass(&spec_econ, probe_extra_ms + pass_ms, probe_extra_tok + n_commit);
+                    tripi_spec_econ_judge(&spec_econ);
+                    probe_extra_ms = 0.0;
+                    probe_extra_tok = 0;
+                } else {
+                    probe_extra_ms += pass_ms;
+                    probe_extra_tok += n_commit;
+                }
+            }
             record_pass(&ec, (tripi_eng_now_sec() - t_pass0) * 1e3, (double)(n_out - n_before));
             if (term) {
                 snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
@@ -1687,6 +1874,15 @@ int tripi_engine_generate_embeds_handoff(
 
     if (pld_pinned) tripi_pld_end_request(eng->pld);
     free(e3_g_last);
+    /* Speculation auto-gate: fold this call's controller counters into the per-engine aggregate. */
+    eng->spec_gate.passes        += spec_econ.passes;
+    eng->spec_gate.committed     += spec_econ.committed;
+    eng->spec_gate.skipped_steps += spec_econ.skipped_steps;
+    eng->spec_gate.reprobes      += spec_econ.reprobes;
+    eng->spec_gate.off_events    += spec_econ.off_events;
+    if (spec_econ.last_ratio_x1000 > 0.0) {
+        eng->spec_gate.last_ratio_x1000 = spec_econ.last_ratio_x1000;
+    }
     if (ec.stop_err && gen_rc == 0) {
         gen_rc = -1;
         snprintf(st.finish_reason, sizeof(st.finish_reason), "error");

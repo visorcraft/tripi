@@ -828,6 +828,9 @@ static void handle_metrics(ServerState *srv, int fd) {
     pthread_mutex_unlock(&srv->ptok_mu);
     uint64_t rchunks = srv->recall ? tripi_recall_store_chunk_count(srv->recall) : 0;
     int      edim    = srv->recall ? tripi_recall_store_embed_dim(srv->recall) : 0;
+    TriPiSpecGateStats sg;
+    tripi_engine_spec_gate_stats(srv->eng, &sg);
+    double spec_tau = sg.passes ? (double)sg.committed / (double)sg.passes : 0.0;
 
     TriPiJsonBuf jb;
     tripi_jb_init(&jb, 1792);
@@ -846,7 +849,11 @@ static void handle_metrics(ServerState *srv, int fd) {
         ",\"prefix_entries\":%d,\"prefix_pinned\":%d,\"prefix_evictions\":%llu,\"prefix_evict_blocked\":%llu"
         ",\"sse_pauses\":%llu,\"sse_cancels\":%llu"
         ",\"recall_chunks\":%llu,\"recall_embed_dim\":%d,\"recall_ingests\":%llu,\"recall_queries\":%llu,\"recall_compresses\":%llu"
-        ",\"kv_mib\":%.2f,\"rss_mib\":%.2f,\"hwm_mib\":%.2f}",
+        ",\"kv_mib\":%.2f,\"rss_mib\":%.2f,\"hwm_mib\":%.2f"
+        ",\"adaptive_b_enabled\":%d,\"adaptive_b_class\":%d,\"adaptive_b_switches\":%llu"
+        ",\"adaptive_b_mean_b\":[%.2f,%.2f,%.2f,%.2f],\"adaptive_b_samples\":[%u,%u,%u,%u]"
+        ",\"spec_passes\":%llu,\"spec_committed\":%llu,\"spec_tau\":%.3f"
+        ",\"spec_skipped_steps\":%llu,\"spec_reprobes\":%llu,\"spec_off_events\":%llu,\"spec_gate_ratio_x1000\":%.1f}",
         tripi_mono_sec() - srv->start_time, srv->info.load_s * 1e3,
         (unsigned long long)rtot, (unsigned long long)rok, (unsigned long long)rerr,
         (unsigned long long)ptot, (unsigned long long)gtot,
@@ -866,7 +873,14 @@ static void handle_metrics(ServerState *srv, int fd) {
         (unsigned long long)sst.sse_pauses, (unsigned long long)sst.sse_cancels,
         (unsigned long long)rchunks, edim,
         (unsigned long long)ring, (unsigned long long)rqry, (unsigned long long)rcmp,
-        (double)srv->info.kv_bytes / (1024.0 * 1024.0), rss, hwm);
+        (double)srv->info.kv_bytes / (1024.0 * 1024.0), rss, hwm,
+        sst.adaptive_b_enabled, sst.adaptive_b_class, (unsigned long long)sst.adaptive_b_switches,
+        sst.mean_b_class[0], sst.mean_b_class[1], sst.mean_b_class[2], sst.mean_b_class[3],
+        (unsigned)sst.samples_class[0], (unsigned)sst.samples_class[1],
+        (unsigned)sst.samples_class[2], (unsigned)sst.samples_class[3],
+        (unsigned long long)sg.passes, (unsigned long long)sg.committed, spec_tau,
+        (unsigned long long)sg.skipped_steps, (unsigned long long)sg.reprobes,
+        (unsigned long long)sg.off_events, sg.last_ratio_x1000);
     send_http_json(fd, 200, "OK", jb.buf, jb.len);
     tripi_jb_free(&jb);
 }

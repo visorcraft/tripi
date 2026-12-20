@@ -333,6 +333,7 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
     TriPiEngine *eng = (TriPiEngine *)calloc(1, sizeof(TriPiEngine));
     if (!eng) return NULL;
     eng->dma_lat_fd = -1;
+    memset(&eng->spec_gate, 0, sizeof(eng->spec_gate)); /* speculation auto-gate aggregate starts at zero */
     eng->cfg = *cfg;
     eng->cfg.gguf_path     = tripi_eng_keep_strdup(&eng->keep, cfg->gguf_path);
     eng->cfg.eagle3_path   = tripi_eng_keep_strdup(&eng->keep, cfg->eagle3_path);
@@ -1754,4 +1755,16 @@ int tripi_engine_logits(TriPiEngine *eng, const float *h, float *out_logits) {
             return -1;
     }
     return -1;
+}
+
+void tripi_engine_spec_gate_stats(const TriPiEngine *eng, TriPiSpecGateStats *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!eng) return;
+    out->passes           = eng->spec_gate.passes;
+    out->committed        = eng->spec_gate.committed;
+    out->skipped_steps    = eng->spec_gate.skipped_steps;
+    out->reprobes         = eng->spec_gate.reprobes;
+    out->off_events       = eng->spec_gate.off_events;
+    out->last_ratio_x1000 = eng->spec_gate.last_ratio_x1000;
 }

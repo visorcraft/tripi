@@ -1,0 +1,474 @@
+/*
+ * test_spec_econ.c - Speculative-decoding committed-token economics controller (tripi_spec_econ.h).
+ *
+ * The controller is header-only and dependency-free, so every case below is pure arithmetic on a
+ * TriPiSpecEcon struct driven exactly the way the decode loops drive it:
+ *   - PLD path: note_plain / note_pass / should_skip / open_window (fixed 12-step backoff window)
+ *   - always-on strategies: gate_plain + judge (geometric policy: LOSS -> window -> off, doubling)
+ *
+ * The controller is host-independent: this file can also be linked with a main() that simply returns
+ * test_spec_econ() to run the same checks off the board.
+ */
+#include <stdint.h>
+#include <stdio.h>
+
+#include "tripi_spec_econ.h"
+#include "test_harness.h"
+
+#define PROBE_PASSES ((int)TRIPI_SPEC_ECON_PROBE_PASSES)
+#define MIN_SAMPLES  ((int)TRIPI_SPEC_ECON_MIN_SAMPLES)
+
+/* Deterministic LCG so the PLD-equivalence sweep is reproducible. */
+static uint32_t g_seed = 0x12345678u;
+static uint32_t rnd_u32(void) {
+    g_seed = g_seed * 1664525u + 1013904223u;
+    return g_seed ^ (g_seed >> 16);
+}
+static double rnd_unit(void) { return (double)(rnd_u32() & 0xFFFFFFu) / (double)0x1000000u; }
+
+/* Drain an open window with plain steps (through the loop-facing gate). Stores the window length. */
+static int drain_window(TriPiSpecEcon *e, double plain_ms, int *out_w) {
+    int w = 0;
+    while (e->backoff_skip > 0) {
+        EXPECT(tripi_spec_econ_reprobe_due(e) == false, "window still open: no probe may run yet (step %d)", w);
+        EXPECT(tripi_spec_econ_gate_plain(e) == true, "open window must take a plain step (step %d)", w);
+        tripi_spec_econ_note_plain(e, plain_ms);
+        w++;
+        EXPECT(w < 100000, "backoff window does not terminate (%d plain steps)", w);
+    }
+    EXPECT(tripi_spec_econ_reprobe_due(e) == true, "window drained: the next passes are the re-probe");
+    *out_w = w;
+    return 0;
+}
+
+/* Feed one speculative pass the way a gated loop does (note_pass, then judge). Sets *v when a verdict
+ * was issued on this pass; returns 0 while too few samples exist or a pooled re-probe (which is
+ * PROBE_PASSES passes) is still incomplete. */
+static int feed_pass(TriPiSpecEcon *e, double pass_ms, int ntok, TriPiSpecEconVerdict *v) {
+    tripi_spec_econ_note_pass(e, pass_ms, ntok);
+    int issued = (e->probe_left == 0 && e->judged >= TRIPI_SPEC_ECON_MIN_SAMPLES);
+    if (issued) *v = tripi_spec_econ_verdict(e);
+    tripi_spec_econ_judge(e);
+    return issued;
+}
+
+/* One re-probe after a drained window: PROBE_PASSES passes, only the last of which is judged. Stores
+ * its verdict in *out_v and the window it opens in *out_window. */
+static int reprobe(TriPiSpecEcon *e, double plain_ms, double pass_ms, int ntok,
+                   int *out_window, TriPiSpecEconVerdict *out_v) {
+    TriPiSpecEconVerdict v = TRIPI_SPEC_ECON_NEUTRAL;
+    int issued = 0;
+    for (int i = 0; i < PROBE_PASSES; i++) {
+        EXPECT(tripi_spec_econ_gate_plain(e) == false, "re-probe: a speculative pass must be admitted (pass %d)", i);
+        int now = feed_pass(e, pass_ms, ntok, &v);
+        EXPECT(now == (i == PROBE_PASSES - 1), "pooled re-probe: only the last pass is judged (pass %d)", i);
+        issued += now;
+    }
+    EXPECT(issued == 1, "pooled re-probe issues exactly one verdict (got %d)", issued);
+    *out_v = v;
+    return drain_window(e, plain_ms, out_window);
+}
+
+/* Seed the controller the way a gated loop does: warm-up pass, calibration step. */
+static int seed_calibrated(TriPiSpecEcon *e, double plain_ms) {
+    tripi_spec_econ_reset(e);
+    EXPECT(tripi_spec_econ_gate_plain(e) == false, "warm-up pass runs speculative");       /* warm-up pass */
+    tripi_spec_econ_note_pass(e, 1000.0, 1);                       /* cold and slow */
+    tripi_spec_econ_judge(e);
+    EXPECT(tripi_spec_econ_gate_plain(e) == true, "calibration step runs plain");          /* calibration step */
+    tripi_spec_econ_note_plain(e, plain_ms);
+    EXPECT(tripi_spec_econ_gate_plain(e) == false, "after the calibration step: speculative again");
+    return 0;
+}
+
+/* Bootstrap: MIN_SAMPLES single passes; only the last one can be judged. Stores its verdict in *out_v. */
+static int bootstrap(TriPiSpecEcon *e, double pass_ms, int ntok, TriPiSpecEconVerdict *out_v) {
+    TriPiSpecEconVerdict v = TRIPI_SPEC_ECON_NEUTRAL;
+    for (int i = 0; i < MIN_SAMPLES; i++) {
+        int issued = feed_pass(e, pass_ms, ntok, &v);
+        EXPECT(issued == (i == MIN_SAMPLES - 1), "never judged before MIN_SAMPLES (pass %d issued %d)", i, issued);
+    }
+    *out_v = v;
+    return 0;
+}
+
+/* (i) spec 20% slower: LOSS, a window opens, repeated losses -> off with spacing 12, 24, 48, ... capped.
+ * Every re-probe is PROBE_PASSES pooled passes judged on their own. */
+static int spec_econ_loss(void) {
+    TriPiSpecEcon e;
+    const double plain = 10.0;
+    int w = -1;
+    TriPiSpecEconVerdict v = TRIPI_SPEC_ECON_NEUTRAL;
+    EXPECT(seed_calibrated(&e, plain) == 0, "seed_calibrated");
+    EXPECT(bootstrap(&e, 24.0, 2, &v) == 0, "bootstrap");           /* 12 ms/token = 1.2x plain */
+    EXPECT(v == TRIPI_SPEC_ECON_LOSS, "(i) a 20%% slower strategy is judged LOSS");
+    EXPECT(drain_window(&e, plain, &w) == 0, "drain the first window");
+    EXPECT(w == 12, "(i) the first LOSS opens a 12-step window (got %d)", w);
+    EXPECT(e.off == 0, "(i) the first LOSS does not switch the strategy off");
+    EXPECT(e.off_events == 0, "(i) off_events stays 0 after the first LOSS");
+    EXPECT(e.reprobes == 0, "(i) no re-probe taken yet");
+    EXPECT(reprobe(&e, plain, 24.0, 2, &w, &v) == 0, "re-probe 1");  /* pooled re-probe: 1.2x again */
+    EXPECT(v == TRIPI_SPEC_ECON_LOSS, "(i) a losing re-probe is LOSS");
+    EXPECT(w == 24, "(i) spacing doubles to 24 (got %d)", w);
+    EXPECT(e.off == 1, "(i) LOSS on the re-probe switches the strategy off");
+    EXPECT(e.off_events == 1, "(i) one on -> off transition");
+    EXPECT(e.reprobes == 1, "(i) one re-probe counted");
+    static const int expect_gap[] = { 48, 96, 192, 256, 256, 256 };
+    for (size_t i = 0; i < sizeof(expect_gap) / sizeof(expect_gap[0]); i++) {
+        EXPECT(reprobe(&e, plain, 24.0, 2, &w, &v) == 0, "re-probe %zu", i + 2);
+        EXPECT(v == TRIPI_SPEC_ECON_LOSS, "(i) re-probe %zu is LOSS", i + 2);
+        EXPECT(w == expect_gap[i], "(i) re-probe spacing #%zu: got %d, want %d", i + 2, w, expect_gap[i]);
+        EXPECT(e.off == 1, "(i) the strategy stays off");
+        EXPECT(e.off_events == 1, "(i) no re-count while already off");     /* no re-count while already off */
+    }
+    EXPECT(e.reprobes == 7, "(i) one re-probe per window (got %llu)", (unsigned long long)e.reprobes);
+    EXPECT(e.skipped_steps == 12 + 24 + 48 + 96 + 192 + 256 + 256 + 256,
+           "(i) skipped_steps %llu", (unsigned long long)e.skipped_steps);
+    EXPECT(e.gap == TRIPI_SPEC_ECON_GAP_MAX, "(i) spacing capped at GAP_MAX (got %u)", e.gap);
+    EXPECT(e.passes == (uint64_t)(1 + MIN_SAMPLES + 7 * PROBE_PASSES),
+           "(i) passes %llu (warm-up + bootstrap + re-probes)", (unsigned long long)e.passes);
+    EXPECT(e.last_ratio_x1000 > 1199.0 && e.last_ratio_x1000 < 1201.0,
+           "(i) last ratio %.3f (12 ms/token vs 10 ms plain)", e.last_ratio_x1000);
+    printf("    [spec-econ] loss: spacing 12,24,48,96,192,256(cap); off_events=%llu skipped=%llu\n",
+           (unsigned long long)e.off_events, (unsigned long long)e.skipped_steps);
+    return 0;
+}
+
+/* (ii) spec 20% faster: never skips, never off. */
+static int spec_econ_win(void) {
+    TriPiSpecEcon e;
+    tripi_spec_econ_reset(&e);
+    const double plain = 10.0;
+    tripi_spec_econ_note_plain(&e, plain);
+    for (int i = 0; i < 2000; i++) {
+        EXPECT(tripi_spec_econ_should_skip(&e) == false, "(ii) a winner is never asked to skip (pass %d)", i);
+        tripi_spec_econ_note_pass(&e, 16.0, 2);                   /* 8 ms/token = 0.8x plain */
+        tripi_spec_econ_judge(&e);
+        if (i + 1 >= MIN_SAMPLES) {
+            EXPECT(tripi_spec_econ_verdict(&e) == TRIPI_SPEC_ECON_WIN, "(ii) verdict must be WIN (pass %d)", i);
+        }
+    }
+    EXPECT(e.off == 0, "(ii) a winner is never off");
+    EXPECT(e.off_events == 0, "(ii) a winner has no on -> off transition");
+    EXPECT(e.skipped_steps == 0, "(ii) a winner skips no step");
+    EXPECT(e.reprobes == 0, "(ii) a winner is never re-probed");
+    EXPECT(e.backoff_skip == 0, "(ii) no backoff window");
+    EXPECT(e.passes == 2000, "(ii) passes %llu", (unsigned long long)e.passes);
+    EXPECT(e.committed == 4000, "(ii) committed %llu", (unsigned long long)e.committed);
+    printf("    [spec-econ] win: 2000 passes (0.8x), no skip, no off\n");
+    return 0;
+}
+
+/* (ii-b) A healthy winner with frequent zero-accept passes (full pass cost for a single token) must not
+ * be pushed into backoff windows: with a plain step of 10 ms a pass costs ~24-26 ms regardless of how many
+ * drafts are accepted; 3 of 4 passes commit 4 tokens (0.6x per token), every 4th pass commits 1. */
+static int spec_econ_win_zero_accept(void) {
+    TriPiSpecEcon e;
+    const double plain = 10.0;
+    EXPECT(seed_calibrated(&e, plain) == 0, "seed_calibrated");
+    for (int i = 0; i < 4000; i++) {
+        EXPECT(tripi_spec_econ_gate_plain(&e) == false, "(ii-b) no plain step for a winner with zero-accept passes (pass %d)", i);
+        int ntok = ((i % 4) == 3) ? 1 : 4;                        /* 25% zero-accept passes */
+        tripi_spec_econ_note_pass(&e, 24.0 + 0.5 * (double)ntok, ntok);   /* cost depends on draft width, not acceptance */
+        tripi_spec_econ_judge(&e);
+    }
+    EXPECT(e.off == 0, "(ii-b) zero-accept passes must not switch a winner off");
+    EXPECT(e.off_events == 0, "(ii-b) zero-accept passes cause no on -> off transition");
+    EXPECT(e.skipped_steps == 0, "(ii-b) zero-accept passes open no window");
+    EXPECT(e.passes == 4001, "(ii-b) passes %llu", (unsigned long long)e.passes);
+    printf("    [spec-econ] win with 25%% zero-accept passes: %llu passes, no window, no off\n",
+           (unsigned long long)e.passes);
+    return 0;
+}
+
+/* (iii) after losses then wins, recovers to always-on within 3 consecutive WIN passes. */
+static int spec_econ_recover(void) {
+    TriPiSpecEcon e;
+    const double plain = 10.0;
+    int w = -1;
+    TriPiSpecEconVerdict v = TRIPI_SPEC_ECON_NEUTRAL;
+    EXPECT(seed_calibrated(&e, plain) == 0, "seed_calibrated");
+    EXPECT(bootstrap(&e, 24.0, 2, &v) == 0, "bootstrap");
+    EXPECT(v == TRIPI_SPEC_ECON_LOSS, "(iii) the losing start is LOSS");
+    EXPECT(drain_window(&e, plain, &w) == 0, "drain the first window");
+    for (int i = 0; i < 4; i++) {                                 /* off at 24, then 48, 96, 192 */
+        EXPECT(reprobe(&e, plain, 24.0, 2, &w, &v) == 0, "losing re-probe %d", i);
+    }
+    EXPECT(v == TRIPI_SPEC_ECON_LOSS && w == 192, "(iii) still losing at spacing 192 (verdict %d, window %d)", v, w);
+    EXPECT(e.off == 1, "(iii) off after the losing re-probes");
+    EXPECT(e.gap == 192, "(iii) spacing 192 (got %u)", e.gap);
+    int wins = 0;
+    while (e.off || wins == 0) {
+        if (tripi_spec_econ_should_skip(&e)) {
+            tripi_spec_econ_note_plain(&e, plain);
+            continue;
+        }
+        EXPECT(tripi_spec_econ_gate_plain(&e) == false, "(iii) the re-probe pass must be admitted");
+        (void)feed_pass(&e, 16.0, 2, &v);                         /* 0.8x plain */
+        wins++;
+        EXPECT(wins < 100, "(iii) no recovery within 100 WIN passes");
+    }
+    EXPECT(wins <= 3, "(iii) back to always-on within 3 WIN passes (took %d)", wins);
+    EXPECT(v == TRIPI_SPEC_ECON_WIN, "(iii) the recovering verdict is WIN");
+    EXPECT(e.off == 0, "(iii) on again");
+    EXPECT(e.gap == TRIPI_SPEC_ECON_GAP_MIN, "(iii) spacing reset to GAP_MIN (got %u)", e.gap);
+    for (int i = 0; i < 500; i++) {
+        EXPECT(tripi_spec_econ_should_skip(&e) == false, "(iii) always-on after recovery (pass %d)", i);
+        tripi_spec_econ_note_pass(&e, 16.0, 2);
+        tripi_spec_econ_judge(&e);
+    }
+    EXPECT(e.off == 0, "(iii) stays on");
+    EXPECT(e.off_events == 1, "(iii) exactly one on -> off transition");
+    printf("    [spec-econ] recover: back to always-on after %d WIN pass(es)\n", wins);
+    return 0;
+}
+
+/* (iv) 10,000 plain steps with a permanently losing strategy: probe overhead <= 1.5% of steps. */
+static int spec_econ_overhead(void) {
+    TriPiSpecEcon e;
+    const double plain = 10.0;
+    EXPECT(seed_calibrated(&e, plain) == 0, "seed_calibrated");
+    long plain_steps = 1, probes = 0;
+    double t = plain;
+    while (plain_steps < 10000) {
+        EXPECT(plain_steps + probes < 200000, "(iv) 10,000 plain steps not reached (%ld + %ld loop iterations)",
+               plain_steps, probes);
+        if (tripi_spec_econ_gate_plain(&e)) {
+            tripi_spec_econ_note_plain(&e, plain);
+            plain_steps++;
+            t += plain;
+        } else {
+            /* losing probe: 1 committed token costing 1.2x a plain step */
+            tripi_spec_econ_note_pass(&e, 12.0, 1);
+            tripi_spec_econ_judge(&e);
+            probes++;
+            t += 12.0;
+        }
+    }
+    /* Equal-token comparison: the gated run produced (plain_steps + probes) tokens in t; the ungated
+     * losing strategy would have needed (plain_steps + probes) * (1.2 x plain) for the same tokens. */
+    long toks = plain_steps + probes;
+    double pass_frac = (double)probes / (double)toks;
+    double time_overhead = (t - (double)toks * plain) / ((double)toks * plain);
+    EXPECT(pass_frac <= 0.015, "(iv) probe passes are %.3f%% of the steps (> 1.5%%)", 100.0 * pass_frac);
+    EXPECT(time_overhead <= 0.015, "(iv) time overhead is %.3f%% (> 1.5%%)", 100.0 * time_overhead);
+    EXPECT(e.off == 1, "(iv) a permanent loser ends up off");
+    printf("    [spec-econ] overhead: %ld probes / %ld steps = %.3f%% passes, %.3f%% time (ungated loss would be 20%%)\n",
+           probes, toks, 100.0 * pass_frac, 100.0 * time_overhead);
+    return 0;
+}
+
+/* (v) break-even speculation (ratio 1.0) is NEUTRAL and never gated. */
+static int spec_econ_neutral(void) {
+    TriPiSpecEcon e;
+    tripi_spec_econ_reset(&e);
+    tripi_spec_econ_note_plain(&e, 10.0);
+    for (int i = 0; i < 1000; i++) {
+        EXPECT(tripi_spec_econ_should_skip(&e) == false, "(v) break-even speculation is never skipped (pass %d)", i);
+        tripi_spec_econ_note_pass(&e, 20.0, 2);
+        tripi_spec_econ_judge(&e);
+        if (i + 1 >= MIN_SAMPLES) {
+            EXPECT(tripi_spec_econ_verdict(&e) == TRIPI_SPEC_ECON_NEUTRAL, "(v) verdict must be NEUTRAL (pass %d)", i);
+        }
+    }
+    EXPECT(e.off == 0, "(v) break-even speculation is never off");
+    EXPECT(e.skipped_steps == 0, "(v) break-even speculation skips no step");
+    printf("    [spec-econ] neutral: never gated\n");
+    return 0;
+}
+
+/* (vi) PLD verdict (note_pass): no plain reference -> WIN (k-recovery semantics); WIN/NEUTRAL/LOSS on
+ * each side of the 0.95x / 1.08x thresholds. */
+static int spec_econ_thresholds(void) {
+    TriPiSpecEcon e;
+    tripi_spec_econ_reset(&e);
+    EXPECT(tripi_spec_econ_note_pass(&e, 100.0, 1) == TRIPI_SPEC_ECON_WIN,
+           "(vi) no plain reference yet -> WIN");                 /* cold and slow: no reference yet */
+    tripi_spec_econ_reset(&e);
+    tripi_spec_econ_note_plain(&e, 10.0);
+    EXPECT(tripi_spec_econ_note_pass(&e, 18.9, 2) == TRIPI_SPEC_ECON_WIN,
+           "(vi) 9.45 ms/tok < 0.95x -> WIN");                    /* 9.45 ms/tok  < 0.95x */
+    tripi_spec_econ_reset(&e);
+    tripi_spec_econ_note_plain(&e, 10.0);
+    EXPECT(tripi_spec_econ_note_pass(&e, 19.1, 2) == TRIPI_SPEC_ECON_NEUTRAL,
+           "(vi) 9.55 ms/tok -> NEUTRAL");                        /* 9.55 ms/tok */
+    tripi_spec_econ_reset(&e);
+    tripi_spec_econ_note_plain(&e, 10.0);
+    EXPECT(tripi_spec_econ_note_pass(&e, 21.5, 2) == TRIPI_SPEC_ECON_NEUTRAL,
+           "(vi) 10.75 ms/tok -> NEUTRAL");                       /* 10.75 ms/tok */
+    tripi_spec_econ_reset(&e);
+    tripi_spec_econ_note_plain(&e, 10.0);
+    EXPECT(tripi_spec_econ_note_pass(&e, 21.7, 2) == TRIPI_SPEC_ECON_LOSS,
+           "(vi) 10.85 ms/tok > 1.08x -> LOSS");                  /* 10.85 ms/tok > 1.08x */
+    EXPECT(e.last_ratio_x1000 > 1084.0 && e.last_ratio_x1000 < 1086.0,
+           "(vi) last ratio %.3f (want 1085)", e.last_ratio_x1000);
+    printf("    [spec-econ] thresholds: WIN/NEUTRAL/LOSS on each side of 0.95x / 1.08x\n");
+    return 0;
+}
+
+/* (vii) PLD refactor equivalence: the legacy loop-local controller (transcribed from the pre-W1 PLD loop)
+ * and the shared struct, fed the same random stream of PLD proposals / acceptance / timings, must take
+ * identical decisions (skip, eff_k, backoff window, EMAs) at every iteration. */
+static int spec_econ_pld_equivalence(void) {
+    const int base_k = 6;
+    /* legacy locals */
+    int l_eff_k = base_k, l_zero_streak = 0, l_backoff_skip = 0;
+    double l_ema_plain = 0.0, l_ema_spec = 0.0;
+    /* refactored loop: k-halving stays local, EWMA + window live in the shared struct */
+    int n_eff_k = base_k, n_zero_streak = 0;
+    TriPiSpecEcon e;
+    tripi_spec_econ_reset(&e);
+    long iters = 0, spec_iters = 0, plain_iters = 0, window_opens = 0;
+    uint64_t skipped_expected = 0;
+
+    for (int i = 0; i < 300000; i++) {
+        EXPECT(l_eff_k == n_eff_k, "(vii) eff_k iter %d", i);
+        EXPECT(l_backoff_skip == e.backoff_skip, "(vii) backoff window iter %d", i);
+        int rem = 1 + (int)(rnd_u32() % 200);
+        int max_d = 1 + (int)(rnd_u32() % 16);
+        int md_l = (max_d > l_eff_k) ? l_eff_k : max_d;
+        int md_n = (max_d > n_eff_k) ? n_eff_k : max_d;
+        if (md_l > rem - 1) md_l = rem - 1;
+        if (md_n > rem - 1) md_n = rem - 1;
+        int kd_prop = (md_l > 0 && rnd_unit() < 0.7) ? (1 + (int)(rnd_u32() % (uint32_t)md_l)) : 0;
+        int kd_l = 0, kd_n = 0;
+        int l_prev_skip = l_backoff_skip;
+        /* legacy: if (backoff_skip > 0) backoff_skip--; else if (max_d > 0) kd = propose(...) */
+        if (l_backoff_skip > 0) l_backoff_skip--;
+        else if (md_l > 0) kd_l = kd_prop;
+        /* new: if (should_skip()) {} else if (max_d > 0) kd = propose(...) */
+        if (tripi_spec_econ_should_skip(&e)) {
+            /* plain step follows */
+        } else if (md_n > 0) {
+            kd_n = kd_prop;
+        }
+        EXPECT(l_backoff_skip == e.backoff_skip, "(vii) backoff window after should_skip, iter %d", i);
+        EXPECT(kd_l == kd_n, "(vii) proposal decision iter %d", i);
+        iters++;
+        if (kd_l <= 0) {
+            double ms = 5.0 + 10.0 * rnd_unit();
+            l_ema_plain = (l_ema_plain <= 0.0) ? ms : (0.8 * l_ema_plain + 0.2 * ms);
+            tripi_spec_econ_note_plain(&e, ms);
+            EXPECT(l_ema_plain == e.ema_plain_ms, "(vii) plain EWMA iter %d", i);
+            plain_iters++;
+            if (l_prev_skip > 0) skipped_expected++;
+            EXPECT(e.skipped_steps == skipped_expected, "(vii) skipped_steps iter %d", i);
+            continue;
+        }
+        spec_iters++;
+        int m_ver = 1 + kd_l;
+        int a = 1 + (int)(rnd_u32() % (uint32_t)m_ver);
+        double pass_ms = (double)(4 + rnd_u32() % 40);
+        /* legacy controller (verbatim arithmetic from the old loop) */
+        double tok_ms = pass_ms / (double)a;
+        l_ema_spec = (l_ema_spec <= 0.0) ? tok_ms : (0.7 * l_ema_spec + 0.3 * tok_ms);
+        if (a == 1) {
+            l_zero_streak++;
+            if (l_eff_k > 2) l_eff_k = (l_eff_k + 1) / 2;
+            if (l_zero_streak >= 3 || (l_ema_plain > 0.0 && l_ema_spec > 1.08 * l_ema_plain)) {
+                l_backoff_skip = 12;
+                l_zero_streak = 0;
+                window_opens++;
+            }
+        } else {
+            l_zero_streak = 0;
+            if (l_eff_k < base_k && (l_ema_plain <= 0.0 || l_ema_spec < 0.95 * l_ema_plain)) l_eff_k++;
+        }
+        /* refactored controller */
+        TriPiSpecEconVerdict v = tripi_spec_econ_note_pass(&e, pass_ms, a);
+        if (a == 1) {
+            n_zero_streak++;
+            if (n_eff_k > 2) n_eff_k = (n_eff_k + 1) / 2;
+            if (n_zero_streak >= 3 || v == TRIPI_SPEC_ECON_LOSS) {
+                tripi_spec_econ_open_window(&e, 12);
+                n_zero_streak = 0;
+            }
+        } else {
+            n_zero_streak = 0;
+            if (n_eff_k < base_k && v == TRIPI_SPEC_ECON_WIN) n_eff_k++;
+        }
+        EXPECT(l_ema_spec == e.ema_spec_tok_ms, "(vii) spec EWMA iter %d", i);
+        EXPECT(l_backoff_skip == e.backoff_skip, "(vii) backoff window after note_pass, iter %d", i);
+        EXPECT(l_zero_streak == n_zero_streak, "(vii) zero streak iter %d", i);
+        EXPECT(l_eff_k == n_eff_k, "(vii) eff_k after note_pass, iter %d", i);
+        /* A window opening is a re-probe on the next speculative pass; PLD never pools passes. */
+        if (l_backoff_skip > 0) {
+            EXPECT(e.reprobe_pending == 1, "(vii) re-probe pending after a window, iter %d", i);
+            EXPECT(e.probe_left == 0, "(vii) PLD never pools passes, iter %d", i);
+        }
+    }
+    EXPECT(window_opens > 100, "(vii) the sweep opened %ld backoff windows", window_opens);
+    EXPECT(spec_iters > 1000 && plain_iters > 1000, "(vii) %ld spec / %ld plain iterations", spec_iters, plain_iters);
+    EXPECT(e.off == 0 && e.off_events == 0,
+           "(vii) the PLD path never uses the geometric policy (off=%d off_events=%llu)", e.off,
+           (unsigned long long)e.off_events);
+    printf("    [spec-econ] PLD equivalence: %ld iters (%ld spec, %ld plain, %ld windows) identical decisions\n",
+           iters, spec_iters, plain_iters, window_opens);
+    return 0;
+}
+
+/* (viii) Loop-facing sequencing: unjudged warm-up pass, then one timed calibration step (which drops the
+ * warm-up sample), then MIN_SAMPLES passes before the first verdict; after a LOSS the window and the
+ * pooled re-probe are served through the same calls. */
+static int spec_econ_gate_plain_sequence(void) {
+    TriPiSpecEcon e;
+    int w = -1;
+    tripi_spec_econ_reset(&e);
+    EXPECT(tripi_spec_econ_gate_plain(&e) == false, "(viii) warm-up pass runs speculative");      /* warm-up pass */
+    EXPECT(e.warmup == 0, "(viii) warm-up consumed");
+    EXPECT(tripi_spec_econ_note_pass(&e, 1000.0, 1) == TRIPI_SPEC_ECON_WIN,
+           "(viii) cold and slow: no reference yet -> WIN");       /* cold and slow: no reference yet */
+    tripi_spec_econ_judge(&e);
+    EXPECT(e.off == 0 && e.backoff_skip == 0, "(viii) the unjudged warm-up sample opens no window");
+    EXPECT(tripi_spec_econ_gate_plain(&e) == true, "(viii) calibration step runs plain");         /* calibration step */
+    EXPECT(e.ema_spec_ms == 0.0 && e.ema_spec_tok == 0.0 && e.judged == 0,
+           "(viii) warm-up sample dropped");                      /* warm-up sample dropped */
+    tripi_spec_econ_note_plain(&e, 10.0);
+    for (int i = 0; i < MIN_SAMPLES - 1; i++) {
+        EXPECT(tripi_spec_econ_gate_plain(&e) == false, "(viii) on, not judged yet (pass %d)", i);  /* on, not judged yet */
+        tripi_spec_econ_note_pass(&e, 24.0, 2);                     /* 1.2x plain */
+        tripi_spec_econ_judge(&e);
+        EXPECT(e.backoff_skip == 0, "(viii) no window before MIN_SAMPLES (pass %d)", i);
+    }
+    EXPECT(tripi_spec_econ_gate_plain(&e) == false, "(viii) the pass carrying the first verdict is admitted");
+    tripi_spec_econ_note_pass(&e, 24.0, 2);                         /* first verdict */
+    EXPECT(tripi_spec_econ_verdict(&e) == TRIPI_SPEC_ECON_LOSS, "(viii) first verdict is LOSS");
+    tripi_spec_econ_judge(&e);
+    EXPECT(e.backoff_skip == 12, "(viii) 12-step window (got %d)", e.backoff_skip);
+    EXPECT(e.probe_left == PROBE_PASSES && e.reprobe_pending == 1, "(viii) pooled re-probe armed");
+    EXPECT(drain_window(&e, 10.0, &w) == 0, "drain the window");
+    EXPECT(w == 12, "(viii) the window is 12 plain steps (got %d)", w);
+    EXPECT(e.skipped_steps == 12, "(viii) skipped_steps %llu", (unsigned long long)e.skipped_steps);
+    EXPECT(tripi_spec_econ_gate_plain(&e) == false, "(viii) re-probe may run");  /* re-probe may run */
+    tripi_spec_econ_note_pass(&e, 16.0, 4);                         /* probe pass 1: pooled, unjudged */
+    tripi_spec_econ_judge(&e);
+    EXPECT(e.off == 0 && e.backoff_skip == 0 && e.reprobes == 1,
+           "(viii) pooled probe pass 1 is not judged");
+    tripi_spec_econ_note_pass(&e, 16.0, 4);                         /* probe pass 2: pooled sample = 0.4x */
+    tripi_spec_econ_judge(&e);
+    EXPECT(e.off == 0 && e.backoff_skip == 0, "(viii) the winning pooled re-probe reopens nothing");
+    EXPECT(e.last_ratio_x1000 > 399.0 && e.last_ratio_x1000 < 401.0,
+           "(viii) pooled ratio %.3f (want 0.4x)", e.last_ratio_x1000);
+    for (int i = 0; i < 200; i++) {
+        EXPECT(tripi_spec_econ_gate_plain(&e) == false, "(viii) always-on after the re-probe (pass %d)", i);
+        tripi_spec_econ_note_pass(&e, 16.0, 4);
+        tripi_spec_econ_judge(&e);
+    }
+    EXPECT(e.off == 0 && e.skipped_steps == 12, "(viii) no further skipped steps");
+    printf("    [spec-econ] gate_plain: warm-up, calibration, %d samples, 12-step window, pooled re-probe\n",
+           MIN_SAMPLES);
+    return 0;
+}
+
+int test_spec_econ(void) {
+    EXPECT(spec_econ_loss() == 0, "(i) losing strategy (20%% slower): LOSS -> window -> off with growing spacing");
+    EXPECT(spec_econ_win() == 0, "(ii) winning strategy (20%% faster): never skips, never off");
+    EXPECT(spec_econ_win_zero_accept() == 0, "(ii-b) winner with zero-accept passes: never gated");
+    EXPECT(spec_econ_recover() == 0, "(iii) recovery to always-on within 3 WIN passes");
+    EXPECT(spec_econ_overhead() == 0, "(iv) permanently losing strategy costs <= 1.5%% of steps");
+    EXPECT(spec_econ_neutral() == 0, "(v) break-even speculation is never gated");
+    EXPECT(spec_econ_thresholds() == 0, "(vi) WIN/NEUTRAL/LOSS thresholds");
+    EXPECT(spec_econ_pld_equivalence() == 0, "(vii) bit-exact PLD equivalence over 300k iterations");
+    EXPECT(spec_econ_gate_plain_sequence() == 0, "(viii) gate_plain sequencing");
+    return 0;
+}

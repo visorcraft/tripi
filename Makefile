@@ -80,7 +80,7 @@ PUREC_SRCS := csrc/tripi_gguf.c csrc/tripi_hash.c csrc/tripi_io.c csrc/tripi_pac
 
 PUREC_OBJS     := $(patsubst csrc/%.c,$(OBJ)/%.o,$(PUREC_SRCS))
 PUREC_SAN_OBJS := $(patsubst csrc/%.c,$(SAN_OBJ)/%.o,$(PUREC_SRCS))
-TEST_SRCS     := tests/test_json.c tests/test_pld_tok.c tests/test_quant.c \
+TEST_SRCS     := tests/test_json.c tests/test_pld_tok.c tests/test_spec_econ.c tests/test_quant.c \
                  tests/test_stream_io.c tests/test_engine_spec.c tests/test_npu.c \
                  tests/test_mm_recall.c tests/test_serving.c tests/test_smol_engine.c tests/test_smol_serve.c \
                  tests/test_pixel.c tests/test_pixel_wire.c tests/test_glimmer_tools.c tests/test_glimmer.c \
@@ -113,7 +113,7 @@ PUB_HDRS := csrc/tripi_version.h csrc/tripi_v2.h csrc/tripi_lora_types.h csrc/tr
             csrc/tripi_kv.h csrc/tripi_npu.h csrc/tripi_cix.h csrc/tripi_vision.h \
             csrc/tripi_vpu.h
 
-.PHONY: all clean check-version test strict-test bench sanitize install uninstall
+.PHONY: all clean check-version test strict-test bench sanitize install uninstall test-sched-unit
 
 all: check-version $(SPVS) $(LIBS) $(BINS) $(BENCHES)
 
@@ -211,8 +211,8 @@ $(BUILD)/tripi-pack-npu: $(OBJ)/tripi_pack_npu.o $(OBJ)/tripi_io.o $(OBJ)/tripi_
 $(BUILD)/tripi-build-tnpu: $(OBJ)/tripi_build_tnpu.o $(OBJ)/tripi_v3_asm.o $(OBJ)/tripi_g4_kernels.o $(OBJ)/tripi_gguf.o $(OBJ)/tripi_hash.o $(OBJ)/tripi_json.o $(BUILD)/libtripi_npu.so | $(BUILD)
 	$(CC) $(CFLAGS) $(OBJ)/tripi_build_tnpu.o $(OBJ)/tripi_v3_asm.o $(OBJ)/tripi_g4_kernels.o $(OBJ)/tripi_gguf.o $(OBJ)/tripi_hash.o $(OBJ)/tripi_json.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_npu -ldl -lm -pthread -o $@
 
-$(BUILD)/tripi-bench: $(OBJ)/tripi_bench.o $(OBJ)/tripi_recall_plan.o $(PUREC_OBJS) $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_npu.so | $(BUILD)
-	$(CC) $(CFLAGS) $(OBJ)/tripi_bench.o $(OBJ)/tripi_recall_plan.o $(PUREC_OBJS) -L$(BUILD) $(RPATH_FLAGS) -ltripi_v2 -ltripi_npu -ldl -lm -pthread -o $@
+$(BUILD)/tripi-bench: $(OBJ)/tripi_bench.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(PUREC_OBJS) $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_npu.so | $(BUILD)
+	$(CC) $(CFLAGS) $(OBJ)/tripi_bench.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(PUREC_OBJS) -L$(BUILD) $(RPATH_FLAGS) -ltripi_v2 -ltripi_npu -ldl -lm -pthread -o $@
 
 $(BUILD)/tripi-test: $(OBJ)/tripi_test.o $(TEST_OBJS) $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(PUREC_OBJS) $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_v4.so $(BUILD)/libtripi_npu.so $(BUILD)/libtripi_vpu.so | $(BUILD)
 	$(CC) $(CFLAGS) $(OBJ)/tripi_test.o $(TEST_OBJS) $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(PUREC_OBJS) -L$(BUILD) $(RPATH_FLAGS) -ltripi_v2 -ltripi_v4 -ltripi_npu -ltripi_vpu -ldl -lm -pthread -o $@
@@ -249,6 +249,18 @@ strict-test: check-version $(TEST_DEPS)
 
 bench: check-version $(BUILD)/tripi-bench $(LIBS) $(SPVS)
 	./$(BUILD)/tripi-bench
+
+# ---- Host-native scheduler unit test (opt-in) ----
+# test-sched-unit is HOST-NATIVE (x86 or any other Linux host) and NOT part of `all`, `test`,
+# `strict-test`, `sanitize` or `bench`: it compiles csrc/tripi_scheduler.c for the build machine and
+# tests/host/test_sched_unit.c #includes that translation unit for white-box access to its statics
+# (duplicate symbols, so it cannot join tripi-test).  It runs ASan+UBSan(+LSan), a 40-seed sweep of
+# the randomized differential test and a ThreadSanitizer pass:
+#     make test-sched-unit
+# tests/host/mutate.sh (manual, not a make target) additionally checks that the suite fails on 12
+# seeded scheduler defects.
+test-sched-unit:
+	bash tests/host/run_sched_unit.sh
 
 # ---- Sanitizer-instrumented build graph (ASan + UBSan) ----
 $(SAN_OBJ)/%.o: csrc/%.c $(SANFLAGS_STAMP) | $(SAN_OBJ)
@@ -305,6 +317,7 @@ sanitize: check-version $(SPVS) $(BUILD_SAN)/tripi-test-san $(BUILD_SAN)/tripi-p
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter json_parser_writer_fuzz
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter pld_l1_l2_sentinels
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter pld_concurrent_snapshots
+	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter spec_gate_econ_controller
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter v4_runtime_quant_tree
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter stream_crc32c_bounded
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter stream_f18_priority

@@ -182,6 +182,15 @@ typedef struct {
     bool     pack_cache_hit;
 } TriPiLoadTimers;
 
+/* Speculation auto-gate (csrc/tripi_spec_econ.h): per-engine aggregate over all generation calls.
+ * passes/committed count measured speculative passes; skipped_steps are the plain steps a backoff
+ * window forced; reprobes are the passes taken right after a window; off_events counts on->off
+ * transitions; last_ratio_x1000 is 1000 x (spec ms per committed token) / (plain step ms). */
+typedef struct {
+    uint64_t passes, committed, skipped_steps, reprobes, off_events;
+    double   last_ratio_x1000;
+} TriPiSpecGateStats;
+
 typedef struct {
     TriPiModelFamily family;
     char             arch[64];
@@ -224,6 +233,10 @@ typedef int (*TriPiTokenCallback)(int32_t token_id, const char *utf8_piece, size
 typedef bool (*TriPiYieldCheck)(void *user);
 
 void         tripi_engine_config_default(TriPiEngineConfig *cfg);
+
+/* Snapshot of the per-engine speculation auto-gate counters (see TriPiSpecGateStats). Values are
+ * updated by the inference thread without a lock, so reads are racy-but-monotonic; meant for /metrics. */
+void         tripi_engine_spec_gate_stats(const TriPiEngine *eng, TriPiSpecGateStats *out);
 void         tripi_gen_params_default(TriPiGenParams *p);
 bool         tripi_engine_mtp_enabled(const TriPiEngine *eng, const TriPiGenParams *gp);
 

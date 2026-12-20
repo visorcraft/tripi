@@ -61,13 +61,23 @@ static size_t read_mem_available_bytes(void) {
 
 /* ============================================================================
  * Per-Request Non-Blocking Backpressured SSE Queue + Dual Refcounting
+ *
+ * W9.3: the queue is a byte ring plus a fragment-index ring owned by the request and allocated
+ * once at request start. A pushed fragment is never malloc'd individually; both rings only grow
+ * geometrically (and never shrink) if the sizing heuristic is exceeded.
  * ============================================================================ */
-typedef struct SseNode {
-    struct SseNode *next;
-    int32_t         tok_id;
-    size_t          len;
-    char            data[];
-} SseNode;
+typedef struct {
+    size_t   off;      /* start offset of the fragment in sse_buf */
+    uint32_t len;
+    int32_t  tok_id;
+} SseFrag;
+
+#define SSE_RING_MIN_BYTES   (64u << 10)  /* smallest byte ring */
+#define SSE_RING_MAX_BYTES   (4u << 20)   /* largest byte ring allocated up front */
+#define SSE_RING_SLACK_BYTES 4096u        /* > largest token piece (1024), so the hard-water cancel fires first */
+#define SSE_FRAG_INIT_CAP    4096u        /* initial fragment-index entries (power of two) */
+#define SSE_DRAIN_SLICE_FRAGS 256u        /* fragments detached per lock acquisition by drain_chunks */
+#define SSE_DRAIN_SLICE_BYTES 8192u       /* byte budget of the drain scratch (incl. NUL per fragment) */
 
 struct TriPiSchedReq {
     atomic_int         refcount;
@@ -127,9 +137,16 @@ struct TriPiSchedReq {
     pthread_cond_t     done_cv;
     pthread_cond_t     drain_cv;
     int                wake_efd;
-    SseNode           *q_head;
-    SseNode           *q_tail;
-    size_t             queued_bytes;
+    /* W9.3 ring storage (protected by mu). sse_buf[0..sse_cap) holds fragment bytes; sse_frag is a
+     * power-of-two index ring addressed by (sse_fhead + i) & (sse_fcap - 1). */
+    uint8_t           *sse_buf;
+    size_t             sse_cap;        /* 0 until allocated */
+    size_t             sse_wpos;       /* write cursor: offset of the next free byte */
+    SseFrag           *sse_frag;
+    uint32_t            sse_fcap;      /* 0 until allocated; power of two */
+    uint32_t            sse_fhead;     /* free-running index of the oldest queued fragment */
+    uint32_t            sse_fcount;    /* queued fragments */
+    size_t             queued_bytes;   /* bytes currently stored in sse_buf */
     size_t             high_water_bytes;
     size_t             hard_water_bytes;
     int                stall_deadline_ms;
@@ -220,6 +237,19 @@ struct TriPiScheduler {
     int                   spec_k_class[4];
     uint64_t              spec_steps_class[4];
 
+    /* W9.2 adaptive batch size: marginal-throughput controller. Inference-thread exclusive except
+     * the three fields marked (mu), which are read under sched->mu by sched_compute_effective_B_locked. */
+    bool                  adaptive_b_enabled;   /* immutable after create; default OFF (opt-in) */
+    double                mean_b_class[4];      /* EWMA of the observed decode batch size per class */
+    uint32_t              samples_class[4];     /* plain decode steps observed per class */
+    int                   adaptive_class;       /* chosen cap class; -1 = no evidence yet (never lowers B) */
+    int                   adaptive_cand;        /* hysteresis: pending new winner */
+    int                   adaptive_streak;      /* hysteresis: consecutive evaluations won by adaptive_cand */
+    uint64_t              adaptive_switches;    /* hysteresis-confirmed class changes */
+    int                   adaptive_cap_B;       /* (mu) per-step admission cap on top of eff_B; 0 = none */
+    uint64_t              adaptive_steps;      /* (mu) admission steps counted while enabled */
+    uint64_t              adaptive_last_explore;/* (mu) adaptive_steps value of the last exploration step */
+
     /* Telemetry (protected by mu) */
     TriPiSchedStats       stats;
 };
@@ -251,14 +281,142 @@ void tripi_scheduler_config_default(TriPiSchedulerConfig *cfg) {
     cfg->force_batch_path      = false;
 }
 
+/* ---- W9.3 SSE ring storage ---- */
+
+static void sse_ring_free(TriPiSchedReq *r) {
+    free(r->sse_buf);
+    free(r->sse_frag);
+    r->sse_buf      = NULL;
+    r->sse_cap      = 0;
+    r->sse_wpos     = 0;
+    r->sse_frag     = NULL;
+    r->sse_fcap     = 0;
+    r->sse_fhead    = 0;
+    r->sse_fcount   = 0;
+    r->queued_bytes = 0;
+}
+
+/* Allocate the per-request queue once (submit path). Sized from the hard-water mark so that the
+ * hard-water cancel always fires before the byte ring can fill; returns 0 or -1 on OOM. */
+static int sse_ring_init(TriPiSchedReq *r, size_t hard_water_bytes) {
+    size_t cap = hard_water_bytes + SSE_RING_SLACK_BYTES;
+    if (cap < hard_water_bytes) cap = SSE_RING_MAX_BYTES; /* size_t overflow: start at the cap, grow on demand */
+    if (cap < SSE_RING_MIN_BYTES) cap = SSE_RING_MIN_BYTES;
+    if (cap > SSE_RING_MAX_BYTES) cap = SSE_RING_MAX_BYTES;
+    r->sse_buf  = (uint8_t *)malloc(cap);
+    r->sse_frag = (SseFrag *)malloc((size_t)SSE_FRAG_INIT_CAP * sizeof(SseFrag));
+    if (!r->sse_buf || !r->sse_frag) {
+        sse_ring_free(r);
+        return -1;
+    }
+    r->sse_cap   = cap;
+    r->sse_fcap  = SSE_FRAG_INIT_CAP;
+    r->sse_wpos  = 0;
+    r->sse_fhead = 0;
+    r->sse_fcount = 0;
+    r->queued_bytes = 0;
+    return 0;
+}
+
+/* Copy a fragment out of the byte ring, joining a wrapped fragment. dst must hold f->len bytes. */
+static void sse_read_frag(const TriPiSchedReq *r, const SseFrag *f, char *dst) {
+    size_t end = f->off + (size_t)f->len;
+    if (end <= r->sse_cap) {
+        memcpy(dst, r->sse_buf + f->off, f->len);
+    } else {
+        size_t n1 = r->sse_cap - f->off;
+        memcpy(dst, r->sse_buf + f->off, n1);
+        memcpy(dst + n1, r->sse_buf, (size_t)f->len - n1);
+    }
+}
+
+/* Grow the byte ring to hold `need` bytes: the live region is unwrapped into the new buffer and the
+ * fragment offsets are rebased. Under r->mu. Unreachable under the default sizing (see sse_ring_init). */
+static int sse_ring_grow_bytes_locked(TriPiSchedReq *r, size_t need) {
+    size_t ocap = r->sse_cap;
+    size_t used = r->queued_bytes;
+    size_t ncap = (ocap > 0) ? ocap : SSE_RING_MIN_BYTES;
+    while (ncap < need) {
+        if (ncap > (SIZE_MAX >> 1)) { ncap = need; break; }
+        ncap <<= 1;
+    }
+    uint8_t *nb = (uint8_t *)malloc(ncap);
+    if (!nb) return -1;
+    size_t start = (ocap > 0) ? ((r->sse_wpos + ocap - used) % ocap) : 0;
+    if (used > 0) {
+        if (start + used <= ocap) {
+            memcpy(nb, r->sse_buf + start, used);
+        } else {
+            size_t n1 = ocap - start;
+            memcpy(nb, r->sse_buf + start, n1);
+            memcpy(nb + n1, r->sse_buf, used - n1);
+        }
+    }
+    uint32_t mask = r->sse_fcap ? (r->sse_fcap - 1u) : 0u;
+    for (uint32_t i = 0; i < r->sse_fcount; i++) {
+        SseFrag *f = &r->sse_frag[(r->sse_fhead + i) & mask];
+        f->off = (f->off + ocap - start) % ocap;
+    }
+    free(r->sse_buf);
+    r->sse_buf  = nb;
+    r->sse_cap  = ncap;
+    r->sse_wpos = used;
+    return 0;
+}
+
+/* Make room for one more fragment of `len` bytes. Under r->mu. No-op (zero allocations) whenever the
+ * rings are already sized; otherwise grows geometrically. Returns 0 or -1 on OOM. */
+static int sse_ring_reserve_locked(TriPiSchedReq *r, size_t len) {
+    if (len > 0xFFFFFFFFu) return -1;
+    if (r->sse_fcount == r->sse_fcap) {
+        if (r->sse_fcap > (UINT32_MAX >> 1)) return -1;
+        uint32_t ocap = r->sse_fcap;
+        uint32_t ncap = ocap ? (ocap << 1) : SSE_FRAG_INIT_CAP;
+        SseFrag *nf = (SseFrag *)realloc(r->sse_frag, (size_t)ncap * sizeof(SseFrag));
+        if (!nf) return -1;
+        r->sse_frag = nf;
+        r->sse_fcap = ncap;
+        if (ocap > 0) {
+            /* sse_fhead is free-running, so where (head + i) lands in the DOUBLED array would depend on
+             * its high bits. Re-layout the entries contiguously at (masked head) + i and drop those bits so
+             * head is a plain array index again. Only entries wrapped past the old end move (k of them,
+             * k == masked head < ocap): source and destination never overlap. */
+            uint32_t h = r->sse_fhead & (ocap - 1u);
+            if (h + r->sse_fcount > ocap) {
+                uint32_t k = h + r->sse_fcount - ocap;
+                memcpy(nf + ocap, nf, (size_t)k * sizeof(SseFrag));
+            }
+            r->sse_fhead = h;
+        }
+    }
+    if (r->queued_bytes + len > r->sse_cap) return sse_ring_grow_bytes_locked(r, r->queued_bytes + len);
+    return 0;
+}
+
+/* Detach the oldest `n` fragments (`bytes` payload bytes in total) and apply the resume rule.
+ * Under r->mu. Returns true when the scheduler owner must be woken (do that outside r->mu). */
+static bool sse_ring_pop_locked(TriPiSchedReq *r, uint32_t n, size_t bytes) {
+    r->sse_fhead  += n;
+    r->sse_fcount -= n;
+    if (r->queued_bytes >= bytes) r->queued_bytes -= bytes;
+    else r->queued_bytes = 0;
+    if (r->paused && r->queued_bytes <= (r->high_water_bytes / 2u)) {
+        r->paused = false;
+        pthread_cond_broadcast(&r->drain_cv);
+        return true;
+    }
+    return false;
+}
+
+static void sched_wake_owner(TriPiScheduler *owner) {
+    pthread_mutex_lock(&owner->mu);
+    pthread_cond_broadcast(&owner->wake_cv);
+    pthread_mutex_unlock(&owner->mu);
+}
+
 static void req_destroy(TriPiSchedReq *r) {
     if (!r) return;
-    SseNode *n = r->q_head;
-    while (n) {
-        SseNode *nx = n->next;
-        free(n);
-        n = nx;
-    }
+    sse_ring_free(r);
     if (r->wake_efd >= 0) close(r->wake_efd);
     free(r->prompt_ids);
     free(r->prompt_embeds);
@@ -349,6 +507,8 @@ static int sched_compute_effective_B_locked(TriPiScheduler *s) {
 
     int eff = min_i(min_i(req_B, avail_slots), min_i(mem_cap, compat));
     if (eff < 1) eff = 1;
+    /* W9.2: the adaptive controller's per-step cap may only LOWER the cap above; it is 0 unless enabled */
+    if (s->adaptive_cap_B > 0 && s->adaptive_cap_B < eff) eff = s->adaptive_cap_B;
 
     s->stats.compat_batch_cap    = compat;
     s->stats.mem_batch_cap       = mem_cap;
@@ -887,25 +1047,33 @@ static bool sched_transfer_active_to_prefix_locked(TriPiScheduler *s, int active
  * ============================================================================ */
 static bool req_push_piece(TriPiSchedReq *r, int32_t tok_id, const char *piece, size_t len) {
     if (!r->stream || len == 0) return true;
-    SseNode *node = (SseNode *)malloc(sizeof(SseNode) + len + 1u);
-    if (!node) return false;
-    node->next   = NULL;
-    node->tok_id = tok_id;
-    node->len    = len;
-    memcpy(node->data, piece, len);
-    node->data[len] = '\0';
 
     bool was_empty = false, hit_pause = false, hit_hard = false;
     pthread_mutex_lock(&r->mu);
     if (r->client_closed || r->cancelled) {
         pthread_mutex_unlock(&r->mu);
-        free(node);
         return false;
     }
-    was_empty = (r->q_head == NULL);
-    if (r->q_tail) r->q_tail->next = node;
-    else           r->q_head = node;
-    r->q_tail = node;
+    if (sse_ring_reserve_locked(r, len) != 0) {
+        pthread_mutex_unlock(&r->mu);
+        return false;
+    }
+    /* Append into the per-request ring (W9.3): no per-fragment allocation, a wrapping piece is split. */
+    was_empty = (r->sse_fcount == 0u);
+    size_t pos = r->sse_wpos;
+    if (pos + len <= r->sse_cap) {
+        memcpy(r->sse_buf + pos, piece, len);
+    } else {
+        size_t n1 = r->sse_cap - pos;
+        memcpy(r->sse_buf + pos, piece, n1);
+        memcpy(r->sse_buf, piece + n1, len - n1);
+    }
+    r->sse_wpos = (pos + len >= r->sse_cap) ? (pos + len - r->sse_cap) : (pos + len);
+    SseFrag *f = &r->sse_frag[(r->sse_fhead + r->sse_fcount) & (r->sse_fcap - 1u)];
+    f->off    = pos;
+    f->len    = (uint32_t)len;
+    f->tok_id = tok_id;
+    r->sse_fcount++;
     r->queued_bytes += len;
 
     if (r->queued_bytes >= r->high_water_bytes && !r->paused) {
@@ -1330,8 +1498,136 @@ static int batch_class_idx(int B) {
     return 3;
 }
 
+/* ============================================================================
+ * W9.2: Adaptive Batch Size - marginal-throughput controller (default OFF, opt-in)
+ *
+ * The controller can only LOWER the batch that compatibility / slots / memory admit today.
+ * Per class c it keeps the plain-decode EWMA of ms per committed token per request and the EWMA of
+ * the observed batch size; mean_b / ewma_ms estimates the aggregate tokens/ms of that class.
+ * ============================================================================ */
+#define SCHED_ADAPTIVE_TRUSTED_MIN    8
+#define SCHED_ADAPTIVE_MARGIN         0.05
+#define SCHED_ADAPTIVE_EXPLORE_EVERY  16
+
+static const int sched_class_min_b[4] = { 1, 2, 3, 5 };
+static const int sched_class_max_b[4] = { 1, 2, 4, 8 };
+
+/* Pure decision (no scheduler state): returns the cap class after hysteresis, or -1 when there is
+ * no trusted evidence beyond B=1 (the caller then leaves B exactly as today).
+ *
+ *  - a class is trusted once samples[c] >= trusted_min and its estimate is a positive finite number;
+ *  - the winner is the HIGHEST trusted class whose estimate is within `margin` of the best trusted
+ *    estimate (the best class itself always qualifies, so an untrusted class is never chosen);
+ *  - hysteresis: cur_class only changes once the same new winner has led 2 consecutive evaluations
+ *    (*cand_io / *streak_io carry that state across calls). */
+static int sched_adaptive_pick_class(const double *ewma_ms, const double *mean_b, const uint32_t *samples,
+                                     int trusted_min, double margin, int cur_class,
+                                     int *cand_io, int *streak_io) {
+    double est[4];
+    bool   trusted[4] = { false, false, false, false };
+    int    best = -1;
+    bool   trusted_above0 = false;
+    for (int c = 0; c < 4; c++) {
+        est[c] = (ewma_ms[c] > 0.0 && mean_b[c] > 0.0) ? (mean_b[c] / ewma_ms[c]) : 0.0;
+        trusted[c] = (samples[c] >= (uint32_t)trusted_min) && isfinite(est[c]) && est[c] > 0.0;
+        if (!trusted[c]) continue;
+        if (c > 0) trusted_above0 = true;
+        if (best < 0 || est[c] > est[best]) best = c;
+    }
+
+    int raw;
+    if (!trusted_above0 || best < 0) {
+        raw = -1; /* nothing beyond B=1 is trusted: no evidence against today's behaviour */
+    } else {
+        double floor_est = (1.0 - margin) * est[best];
+        raw = best;
+        for (int c = best + 1; c < 4; c++) {
+            if (trusted[c] && est[c] >= floor_est) raw = c;
+        }
+    }
+
+    if (raw < 0 || raw == cur_class) {
+        *cand_io   = -1;
+        *streak_io = 0;
+        return raw;
+    }
+    if (raw == *cand_io && *streak_io > 0) *streak_io += 1;
+    else { *cand_io = raw; *streak_io = 1; }
+    if (*streak_io >= 2) {
+        *cand_io   = -1;
+        *streak_io = 0;
+        return raw;
+    }
+    return cur_class;
+}
+
+/* Fold one plain decode observation (inference thread) and re-evaluate the cap class. */
+static void sched_adaptive_observe(TriPiScheduler *s, int bc, int n_dec) {
+    if (bc < 0 || bc > 3) return;
+    double b = (double)n_dec;
+    s->mean_b_class[bc] = (s->mean_b_class[bc] > 0.0)
+                        ? (0.8 * s->mean_b_class[bc] + 0.2 * b) : b;
+    if (s->samples_class[bc] < UINT32_MAX) s->samples_class[bc]++;
+    if (!s->adaptive_b_enabled) return;
+    int cls = sched_adaptive_pick_class(s->ewma_plain_ms, s->mean_b_class, s->samples_class,
+                                        SCHED_ADAPTIVE_TRUSTED_MIN, SCHED_ADAPTIVE_MARGIN,
+                                        s->adaptive_class, &s->adaptive_cand, &s->adaptive_streak);
+    if (cls != s->adaptive_class) {
+        s->adaptive_class = cls;
+        s->adaptive_switches++;
+    }
+}
+
+/* Publish controller telemetry. Under s->mu, inference thread (the source fields are its own). */
+static void sched_adaptive_publish_locked(TriPiScheduler *s) {
+    for (int c = 0; c < 4; c++) {
+        s->stats.ewma_plain_ms_class[c] = s->ewma_plain_ms[c];
+        s->stats.mean_b_class[c]        = s->mean_b_class[c];
+        s->stats.samples_class[c]       = s->samples_class[c];
+    }
+    s->stats.adaptive_b_class    = s->adaptive_b_enabled ? s->adaptive_class : -1;
+    s->stats.adaptive_b_switches = s->adaptive_switches;
+}
+
+/* W9.2 per-step admission cap. Under s->mu. Decides this step's cap from today's (unclamped) cap
+ * `base_eff` and returns the batch to admit, which is never above base_eff. Identity when disabled. */
+static int sched_adaptive_admission_cap_locked(TriPiScheduler *s, int base_eff) {
+    if (!s->adaptive_b_enabled) return base_eff;
+    s->adaptive_steps++;
+    int cap = (s->adaptive_class >= 0 && s->adaptive_class < 4) ? sched_class_max_b[s->adaptive_class] : 0;
+    if (cap <= 0 || cap >= base_eff) {
+        s->adaptive_cap_B = 0;
+        return base_eff;
+    }
+    /* Bounded exploration: with waiting demand and an untrusted class above the cap (but reachable
+     * under today's cap), let the existing cap through for ONE step at most every 16 steps. */
+    bool untrusted_above = false;
+    for (int c = s->adaptive_class + 1; c < 4; c++) {
+        if (sched_class_min_b[c] <= base_eff && s->samples_class[c] < SCHED_ADAPTIVE_TRUSTED_MIN) {
+            untrusted_above = true;
+        }
+    }
+    bool explore = untrusted_above && s->n_waiting > 0 &&
+                   (s->adaptive_steps - s->adaptive_last_explore) >= SCHED_ADAPTIVE_EXPLORE_EVERY;
+    if (explore) {
+        s->adaptive_last_explore = s->adaptive_steps;
+        s->adaptive_cap_B = 0;
+        return base_eff;
+    }
+    s->adaptive_cap_B = cap;
+    return cap;
+}
+
 static void sched_admit_batch_locked(TriPiScheduler *s) {
-    int eff_B = sched_compute_effective_B_locked(s);
+    /* W9.2: measure today's cap with no adaptive limit in force (the step cap is re-decided below,
+     * still under s->mu), then apply this step's cap, which is never above it. */
+    s->adaptive_cap_B = 0;
+    int base_B = sched_compute_effective_B_locked(s);
+    int eff_B = sched_adaptive_admission_cap_locked(s, base_B);
+    if (eff_B != base_B) {
+        s->stats.effective_batch_cap = eff_B;
+        atomic_store_explicit(&s->eff_batch_atomic, eff_B, memory_order_release);
+    }
     while (s->n_active < eff_B && s->wait_head) {
         TriPiSchedReq *r = s->wait_head;
         /* Don't mix B=1 single-stream-only requests into an active batch */
@@ -1911,10 +2207,12 @@ static void sched_step_active_batch(TriPiScheduler *s) {
         s->ewma_plain_ms[bc] = (s->ewma_plain_ms[bc] > 0.0)
                              ? (0.8 * s->ewma_plain_ms[bc] + 0.2 * ms_per_tok) : ms_per_tok;
         s->spec_steps_class[bc]++;
+        sched_adaptive_observe(s, bc, n_dec); /* W9.2: mean-B EWMA + sample count + cap re-evaluation */
         pthread_mutex_lock(&s->mu);
         s->stats.spec_k_current  = s->spec_k_class[bc];
         s->stats.batched_steps++;
         s->stats.batched_tokens += (uint64_t)n_dec;
+        sched_adaptive_publish_locked(s);
         pthread_mutex_unlock(&s->mu);
         sched_compact_active(s);
     }
@@ -2252,6 +2550,17 @@ TriPiScheduler *tripi_scheduler_create(TriPiEngine *eng, const TriPiSchedulerCon
         if (v >= 16 && v < TRIPI_SCHED_MAX_FLAT_ROWS) s->mixed_pf_chunk = v;
     }
 
+    /* W9.2: adaptive batch size is opt-in (TRIPI_SCHED_ADAPTIVE_B=1) and off by default: it has not
+     * been measured on hardware yet. Read once; without batching there is nothing to adapt. */
+    s->adaptive_class = -1;
+    s->adaptive_cand  = -1;
+    s->stats.adaptive_b_class = -1;
+    if (s->info.can_batch) {
+        const char *ab_env = getenv("TRIPI_SCHED_ADAPTIVE_B");
+        s->adaptive_b_enabled = (ab_env != NULL && strcmp(ab_env, "1") == 0);
+    }
+    s->stats.adaptive_b_enabled = s->adaptive_b_enabled ? 1 : 0;
+
     s->flat_ids     = (int32_t *)malloc(TRIPI_SCHED_MAX_FLAT_ROWS * sizeof(int32_t));
     s->argmax_buf   = (int32_t *)malloc(TRIPI_SCHED_MAX_FLAT_ROWS * sizeof(int32_t));
     s->h_batch_buf  = (float   *)malloc((size_t)TRIPI_SCHED_MAX_BATCH * (size_t)s->info.H * sizeof(float));
@@ -2388,6 +2697,12 @@ TriPiSchedReq *tripi_scheduler_submit(TriPiScheduler *s, const TriPiSchedSubmit 
     pthread_cond_init(&r->drain_cv, NULL);
     tripi_sdec_init(&r->sdec, tripi_engine_tokenizer(s->eng), true);
 
+    /* W9.3: streaming requests get their queue storage once, up front; non-streaming ones never use it */
+    if (r->stream && sse_ring_init(r, r->hard_water_bytes) != 0) {
+        req_destroy(r);
+        return NULL;
+    }
+
     size_t palloc = (sub->n_prompt > 0) ? (size_t)sub->n_prompt : 1u;
     r->prompt_ids = (int32_t *)malloc(palloc * sizeof(int32_t));
     if (!r->prompt_ids) { req_destroy(r); return NULL; }
@@ -2496,33 +2811,23 @@ int tripi_sched_req_pop_chunk(TriPiSchedReq *r, int32_t *out_tok, char **out_dat
 
     bool wake_sched = false;
     pthread_mutex_lock(&r->mu);
-    SseNode *n = r->q_head;
-    if (n) {
-        r->q_head = n->next;
-        if (!r->q_head) r->q_tail = NULL;
-        if (r->queued_bytes >= n->len) r->queued_bytes -= n->len;
-        else r->queued_bytes = 0;
-        if (r->paused && r->queued_bytes <= (r->high_water_bytes / 2u)) {
-            r->paused = false;
-            wake_sched = true;
-            pthread_cond_broadcast(&r->drain_cv);
-        }
-        pthread_mutex_unlock(&r->mu);
-        if (wake_sched) {
-            pthread_mutex_lock(&r->owner->mu);
-            pthread_cond_broadcast(&r->owner->wake_cv);
-            pthread_mutex_unlock(&r->owner->mu);
-        }
-        char *cp = (char *)malloc(n->len + 1u);
+    if (r->sse_fcount > 0u) {
+        /* Copy the entry by value: once sse_fhead advances, a concurrent push may reuse the slot */
+        SseFrag n = r->sse_frag[r->sse_fhead & (r->sse_fcap - 1u)];
+        /* Public contract: the caller owns a NUL-terminated copy that outlives the queue storage */
+        char *cp = (char *)malloc((size_t)n.len + 1u);
         if (!cp) {
-            free(n);
+            pthread_mutex_unlock(&r->mu);
             return -1;
         }
-        memcpy(cp, n->data, n->len + 1u);
-        if (out_tok) *out_tok = n->tok_id;
+        sse_read_frag(r, &n, cp);
+        cp[n.len] = '\0';
+        wake_sched = sse_ring_pop_locked(r, 1u, (size_t)n.len);
+        pthread_mutex_unlock(&r->mu);
+        if (wake_sched) sched_wake_owner(r->owner);
+        if (out_tok) *out_tok = n.tok_id;
         *out_data = cp;
-        *out_len  = n->len;
-        free(n);
+        *out_len  = n.len;
         return 1;
     }
     bool done = r->done;
@@ -2533,38 +2838,75 @@ int tripi_sched_req_pop_chunk(TriPiSchedReq *r, int32_t *out_tok, char **out_dat
 
 int tripi_sched_req_drain_chunks(TriPiSchedReq *r, TriPiSseChunkCb cb, void *user) {
     if (!r) return -1;
-    bool wake_sched = false;
-    pthread_mutex_lock(&r->mu);
-    SseNode *list = r->q_head;
-    if (list) {
-        r->q_head = NULL;
-        r->q_tail = NULL;
-        r->queued_bytes = 0;
-        if (r->paused) {
-            r->paused = false;
-            wake_sched = true;
-            pthread_cond_broadcast(&r->drain_cv);
+    /* Snapshot semantics: exactly the fragments queued at call time, in order, each exactly once.
+     * They are detached in slices into stack scratch so the callbacks never run under r->mu and the
+     * inference thread keeps pushing meanwhile (later arrivals stay queued). Each delivered `data` is
+     * NUL-terminated as before. No heap allocation for token-sized fragments. */
+    SseFrag  fr[SSE_DRAIN_SLICE_FRAGS];
+    char     bytes[SSE_DRAIN_SLICE_BYTES];
+    uint32_t remaining = 0;        /* snapshot: fragment count at call time */
+    uint32_t delivered = 0;
+    bool     snap_taken = false;
+    bool     done = false;
+
+    for (;;) {
+        pthread_mutex_lock(&r->mu);
+        if (!snap_taken) {
+            remaining  = r->sse_fcount;
+            snap_taken = true;
         }
+        if (delivered >= remaining || r->sse_fcount == 0u) {
+            if (delivered == 0u) {
+                done = r->done;
+                efd_drain(r->wake_efd);
+            }
+            pthread_mutex_unlock(&r->mu);
+            break;
+        }
+        /* Detach one slice. Bounded by the LIVE count, not only by the snapshot: a rival consumer
+         * (pop_chunk / another drain) may have taken fragments while our callbacks ran unlocked. */
+        uint32_t n = 0;
+        size_t   boff = 0, slice_bytes = 0;
+        while (n < SSE_DRAIN_SLICE_FRAGS && delivered + n < remaining && n < r->sse_fcount) {
+            SseFrag f = r->sse_frag[(r->sse_fhead + n) & (r->sse_fcap - 1u)];
+            if (boff + (size_t)f.len + 1u > sizeof(bytes)) break;
+            sse_read_frag(r, &f, bytes + boff);
+            bytes[boff + f.len] = '\0';
+            fr[n].off    = boff;
+            fr[n].len    = f.len;
+            fr[n].tok_id = f.tok_id;
+            boff       += (size_t)f.len + 1u;
+            slice_bytes += (size_t)f.len;
+            n++;
+        }
+        bool wake_sched = false;
+        if (n == 0u) {
+            /* Fragment larger than the scratch (no token piece is): deliver through a temporary copy */
+            SseFrag f = r->sse_frag[r->sse_fhead & (r->sse_fcap - 1u)];
+            char *tmp = (char *)malloc((size_t)f.len + 1u);
+            if (!tmp) {
+                pthread_mutex_unlock(&r->mu);
+                break;
+            }
+            sse_read_frag(r, &f, tmp);
+            tmp[f.len] = '\0';
+            wake_sched = sse_ring_pop_locked(r, 1u, (size_t)f.len);
+            pthread_mutex_unlock(&r->mu);
+            if (wake_sched) sched_wake_owner(r->owner);
+            if (cb) cb(f.tok_id, tmp, f.len, user);
+            free(tmp);
+            delivered++;
+            continue;
+        }
+        wake_sched = sse_ring_pop_locked(r, n, slice_bytes);
         pthread_mutex_unlock(&r->mu);
-        if (wake_sched) {
-            pthread_mutex_lock(&r->owner->mu);
-            pthread_cond_broadcast(&r->owner->wake_cv);
-            pthread_mutex_unlock(&r->owner->mu);
+        if (wake_sched) sched_wake_owner(r->owner);
+        for (uint32_t i = 0; i < n; i++) {
+            if (cb) cb(fr[i].tok_id, bytes + fr[i].off, fr[i].len, user);
         }
-        int count = 0;
-        SseNode *cur = list;
-        while (cur) {
-            SseNode *nx = cur->next;
-            if (cb) cb(cur->tok_id, cur->data, cur->len, user);
-            free(cur);
-            count++;
-            cur = nx;
-        }
-        return count;
+        delivered += n;
     }
-    bool done = r->done;
-    efd_drain(r->wake_efd);
-    pthread_mutex_unlock(&r->mu);
+    if (delivered > 0u) return (int)delivered;
     return done ? -1 : 0;
 }
 

@@ -33,6 +33,7 @@ bool        file_contains_str(const char *path, const char *needle);
 int test_json(void);
 int test_pld(void);
 int test_pld_concurrent_snapshots(void);
+int test_spec_econ(void);
 int test_gguf_and_tokenizer(void);
 int test_phase7_sha256_hw(void);
 int test_f29_abi_visibility_paths(void);

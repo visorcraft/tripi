@@ -14,6 +14,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -35,6 +36,7 @@
 #include "tripi_json.h"
 #include "tripi_pmu.h"
 #include "tripi_recall_plan.h"
+#include "tripi_scheduler.h"
 #include "tripi_tokenizer.h"
 #include "tripi_v2.h"
 #include "tripi_version.h"
@@ -312,6 +314,9 @@ typedef struct {
     const char *rel_draft_heads;
     const char *rel_lora;
     const char *rel_detect_heads;
+    int         batch;          /* 0/1 = single request; >1 = B concurrent requests through the
+                                 * multi-request batch path (pixellm: run_pixellm_batch_once,
+                                 * everything else: TriPiScheduler generic batch path) */
 } BenchTarget;
 
 /* Build an exact n_target-token prompt without underflow; measure real tokenization latency on exact text */
@@ -430,6 +435,16 @@ static const BenchTarget TARGETS[] = {
       "qwen3.8-27b-npu-q4t", NULL, NULL, 7, 2048, 0, 0.25f, 0, false, false, false, false, 0.0, 0, 0, 64, 0, 0, NULL },
     { "qwen3.8-27b-accel-spec",       "accel-spec",  "qwen3.8-27b/Qwen3.8-27B-UD-Q4_K_M.gguf",
       "qwen3.8-27b-npu-q4t", NULL, "qwen3.8-27b/Qwen3.8-27B-DFlash2-Q4_K_M.gguf", 7, 2048, 0, 0.25f, 0, false, false, false, false, 0.0, 0, 0, 64, 0, 0, NULL },
+    /* 10a. Qwen3.8-27B Dense multi-request batch B=4/8 (TriPiScheduler generic batch path, CPU fallback) */
+    { "qwen3.8-27b-cpu-batch4",       "cpu-batch4",  "qwen3.8-27b/Qwen3.8-27B-UD-Q4_K_M.gguf",
+      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64, 0, 0, NULL, NULL, NULL, 4 },
+    { "qwen3.8-27b-cpu-batch8",       "cpu-batch8",  "qwen3.8-27b/Qwen3.8-27B-UD-Q4_K_M.gguf",
+      NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64, 0, 0, NULL, NULL, NULL, 8 },
+    /* 10a. Qwen3.8-27B Dense multi-request batch B=4/8 (TriPiScheduler generic batch path, 3-way NPU q4t dense-27B batch forward + GPU head) */
+    { "qwen3.8-27b-accel-batch4",     "accel-batch4", "qwen3.8-27b/Qwen3.8-27B-UD-Q4_K_M.gguf",
+      "qwen3.8-27b-npu-q4t", NULL, NULL, 7, 2048, 0, 0.25f, 0, false, false, false, false, 0.0, 0, 0, 64, 0, 0, NULL, NULL, NULL, 4 },
+    { "qwen3.8-27b-accel-batch8",     "accel-batch8", "qwen3.8-27b/Qwen3.8-27B-UD-Q4_K_M.gguf",
+      "qwen3.8-27b-npu-q4t", NULL, NULL, 7, 2048, 0, 0.25f, 0, false, false, false, false, 0.0, 0, 0, 64, 0, 0, NULL, NULL, NULL, 8 },
     /* 10b. Sabi-Noema-1.5 27B LoopRes R=2 (96 effective layers, Qwen3.8-27B + DFlash2) */
     { "sabi-noema-1.5-cpu-plain",     "cpu-plain",   "sabi-noema-1.5/sabi-noema-1.5-Q4_K_M.gguf",
       NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 64, 0, 0, NULL },
@@ -676,6 +691,215 @@ static int run_pixellm_batch_once(TriPiEngine *eng, const int32_t *pids, int eff
     return 0;
 }
 
+/* ---------------------------------------------------------------------------------------------
+ * Generic multi-request batch path (W4): non-pixellm targets with bt->batch > 1 run through the
+ * same single-owner TriPiScheduler the server uses, so the scoreboard exercises the engine's
+ * multi-slot batch branch (tripi_engine_batch_forward) instead of the single-stream path.
+ *
+ * Lifecycle: one scheduler per target, created before the cold run and destroyed after the warm
+ * runs. It is deliberately NOT created/destroyed per run: tripi_scheduler_destroy() frees every
+ * v2 slot (tripi_v2_moe_slot_free_all), so a per-run lifecycle would re-allocate and zero B KV
+ * caches inside each "warm" prefill window, a cost the single-request path never pays because its
+ * slot memory persists across runs.
+ *
+ * Admission barrier: the scheduler thread is parked inside a tripi_scheduler_run_exclusive()
+ * callback (same pattern as test_sched_gate_* in tests/test_serving.c) while all B requests are
+ * submitted, so the whole batch is admitted by one sched_admit_batch_locked() call. Without the
+ * barrier the scheduler starts the first request immediately (coalesce_us = 0) and the rest join
+ * mid-prefill, which measures a staggered batch rather than a B-wide one.
+ */
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    bool            entered;
+    bool            release;
+    bool            failed;
+    TriPiScheduler *sched;
+} BenchSchedGate;
+
+/* Runs on the scheduler's inference thread; blocks until bench_sched_gate_release(). */
+static int bench_sched_gate_excl(void *ctx) {
+    BenchSchedGate *g = (BenchSchedGate *)ctx;
+    pthread_mutex_lock(&g->mu);
+    g->entered = true;
+    pthread_cond_broadcast(&g->cv);
+    while (!g->release) pthread_cond_wait(&g->cv, &g->mu);
+    pthread_mutex_unlock(&g->mu);
+    return 0;
+}
+
+static void *bench_sched_gate_thread(void *ctx) {
+    BenchSchedGate *g = (BenchSchedGate *)ctx;
+    if (tripi_scheduler_run_exclusive(g->sched, bench_sched_gate_excl, g) != 0) {
+        /* Callback never ran (scheduler stopped): unblock bench_sched_gate_hold(). */
+        pthread_mutex_lock(&g->mu);
+        g->failed = true;
+        g->entered = true;
+        pthread_cond_broadcast(&g->cv);
+        pthread_mutex_unlock(&g->mu);
+    }
+    return NULL;
+}
+
+/* Parks the scheduler thread in the gate. Returns 0 (caller MUST then call
+ * bench_sched_gate_release() with the same gate and thread handle), or -1 if the gate could not
+ * be entered (nothing is parked in that case). */
+static int bench_sched_gate_hold(BenchSchedGate *g, TriPiScheduler *sched, pthread_t *th) {
+    memset(g, 0, sizeof(*g));
+    g->sched = sched;
+    pthread_mutex_init(&g->mu, NULL);
+    pthread_cond_init(&g->cv, NULL);
+    if (pthread_create(th, NULL, bench_sched_gate_thread, g) != 0) {
+        pthread_cond_destroy(&g->cv);
+        pthread_mutex_destroy(&g->mu);
+        return -1;
+    }
+    pthread_mutex_lock(&g->mu);
+    while (!g->entered) pthread_cond_wait(&g->cv, &g->mu);
+    const bool failed = g->failed;
+    pthread_mutex_unlock(&g->mu);
+    if (failed) {
+        pthread_join(*th, NULL);
+        pthread_cond_destroy(&g->cv);
+        pthread_mutex_destroy(&g->mu);
+        return -1;
+    }
+    return 0;
+}
+
+static void bench_sched_gate_release(BenchSchedGate *g, pthread_t th) {
+    pthread_mutex_lock(&g->mu);
+    g->release = true;
+    pthread_cond_broadcast(&g->cv);
+    pthread_mutex_unlock(&g->mu);
+    pthread_join(th, NULL);
+    pthread_cond_destroy(&g->cv);
+    pthread_mutex_destroy(&g->mu);
+}
+
+/* Scheduler for a batch target: server defaults + the requested B, always on the multi-slot
+ * batcher (force_batch_path) so no request is ever routed down the single-stream path. */
+static TriPiScheduler *bench_sched_create(TriPiEngine *eng, int batch) {
+    TriPiSchedulerConfig scfg;
+    tripi_scheduler_config_default(&scfg);
+    scfg.max_batch        = batch;
+    scfg.force_batch_path = true;
+    return tripi_scheduler_create(eng, &scfg);
+}
+
+/* One B-wide batch run: B requests sharing the prompt ids and TriPiGenParams of the single-request
+ * path (greedy, non-streaming, same n_decode). The scheduler reports one TriPiGenStats per request;
+ * they are folded into the same shape the single-request path fills:
+ *   decode_tps    = sum(generated_tokens) / max_i(decode_s)    aggregate decode tok/s
+ *   pp_tps        = sum(prompt_tokens) / max_i(prefill_s)      aggregate prefill tok/s
+ *   ttft_ms       = max_i(ttft_ms)                             every request has its first token
+ *   toks_per_pass = sum(generated_tokens) / max_i(passes)      aggregate tokens per decode pass
+ * itl_p50/p95/p99 are cross-request means of the per-request percentiles. The scheduler records no
+ * per-pass or NPU/GPU/logical-bytes telemetry for batch-path requests; on this greedy,
+ * non-speculative path every decode pass commits exactly one token per active request, so the
+ * per-request ITL series IS the per-pass wall-time series: pass_p50/p95/p99 mirror itl_* and
+ * pass_mean_ms = mean_i(decode_s / decode passes). npu_*, gpu_head_dispatches, npu_*_bytes and
+ * logical_bytes_* stay 0 (not measured on this path).
+ * req_tps (optional, [batch]) receives the per-request decode tok/s of this run.
+ * Returns -1 (with a [bench] ERR line on stderr) if the batch did not run B-wide. */
+static int run_sched_batch_once(const char *id, TriPiScheduler *sched, const int32_t *pids, int n_prompt,
+                                const TriPiGenParams *gp, int batch, TriPiGenStats *out_st,
+                                double *req_tps) {
+    TriPiSchedReq *reqs[TRIPI_SCHED_MAX_BATCH];
+    TriPiGenStats  rst[TRIPI_SCHED_MAX_BATCH];
+    if (!id || !sched || !pids || !gp || !out_st || batch <= 1 || batch > TRIPI_SCHED_MAX_BATCH) return -1;
+    memset(reqs, 0, sizeof(reqs));
+
+    BenchSchedGate gate;
+    pthread_t gth;
+    if (bench_sched_gate_hold(&gate, sched, &gth) != 0) {
+        fprintf(stderr, "[bench] ERR  %-28s sched batch: could not park the scheduler thread (admission barrier)\n", id);
+        return -1;
+    }
+    int n_sub = 0;
+    while (n_sub < batch) {
+        TriPiSchedSubmit sub;
+        memset(&sub, 0, sizeof(sub));
+        sub.prompt_ids = pids;
+        sub.n_prompt   = n_prompt;
+        sub.stream     = false;
+        sub.gp         = *gp;
+        TriPiSchedReq *rq = tripi_scheduler_submit(sched, &sub);
+        if (!rq) break;
+        reqs[n_sub++] = rq;
+    }
+    bench_sched_gate_release(&gate, gth); /* lets the scheduler admit the whole batch in one wave */
+
+    for (int i = 0; i < batch; i++) memset(&rst[i], 0, sizeof(rst[i]));
+    int rc = 0;
+    for (int i = 0; i < n_sub; i++) {
+        int wrc = tripi_sched_req_wait_done(reqs[i], NULL, NULL, &rst[i]);
+        int cancelled = tripi_sched_req_was_cancelled(reqs[i]) ? 1 : 0;
+        if (wrc != 0 || cancelled || rst[i].generated_tokens <= 0) {
+            fprintf(stderr, "[bench] ERR  %-28s sched batch: request %d/%d failed (wait_rc=%d cancelled=%d generated=%d finish=%s)\n",
+                    id, i, batch, wrc, cancelled, rst[i].generated_tokens, rst[i].finish_reason);
+            rc = -1;
+        }
+    }
+    for (int i = 0; i < n_sub; i++) tripi_sched_req_release(reqs[i]);
+    if (n_sub != batch) {
+        fprintf(stderr, "[bench] ERR  %-28s sched batch: scheduler accepted only %d of %d requests\n", id, n_sub, batch);
+        return -1;
+    }
+    if (rc != 0) return -1;
+
+    TriPiGenStats st;
+    memset(&st, 0, sizeof(st));
+    int32_t sum_prompt = 0, sum_gen = 0, max_passes = 0;
+    double   max_pf_s = 0.0, max_dec_s = 0.0, max_ttft_ms = 0.0, sum_pass_mean_ms = 0.0;
+    double   sum_itl_p50 = 0.0, sum_itl_p95 = 0.0, sum_itl_p99 = 0.0;
+    for (int i = 0; i < batch; i++) {
+        const TriPiGenStats *rs = &rst[i];
+        /* Every request was queued before the barrier opened, so each must have been admitted with
+         * the first wave: queue time (submit -> admission) = ttft - prefill. A late admission means
+         * the scheduler capped effective_B below the requested batch (e.g. its kv memory budget). */
+        double queue_ms     = rs->ttft_ms - rs->prefill_s * 1e3;
+        double queue_tol_ms = 250.0 + 0.05 * rs->prefill_s * 1e3;
+        if (!(queue_ms <= queue_tol_ms)) {
+            fprintf(stderr, "[bench] ERR  %-28s sched batch: request %d/%d admitted late (queue=%.0f ms > %.0f ms) -> effective B below %d\n",
+                    id, i, batch, queue_ms, queue_tol_ms, batch);
+            return -1;
+        }
+        sum_prompt += rs->prompt_tokens;
+        sum_gen    += rs->generated_tokens;
+        if (rs->prefill_s > max_pf_s)   max_pf_s   = rs->prefill_s;
+        if (rs->decode_s  > max_dec_s)  max_dec_s  = rs->decode_s;
+        if (rs->ttft_ms  > max_ttft_ms) max_ttft_ms = rs->ttft_ms;
+        if (rs->passes   > max_passes)  max_passes  = rs->passes;
+        sum_itl_p50 += rs->itl_p50_ms;
+        sum_itl_p95 += rs->itl_p95_ms;
+        sum_itl_p99 += rs->itl_p99_ms;
+        /* The pass that finishes prefill emits the first token, so decode passes = passes - 1. */
+        sum_pass_mean_ms += (rs->passes > 1) ? (rs->decode_s * 1e3 / (double)(rs->passes - 1)) : 0.0;
+        if (req_tps) req_tps[i] = rs->decode_tps;
+    }
+    st.prompt_tokens    = sum_prompt;
+    st.generated_tokens = sum_gen;
+    st.prefill_s        = max_pf_s;
+    st.decode_s         = max_dec_s;
+    st.pp_tps           = (max_pf_s  > 1e-6) ? ((double)sum_prompt / max_pf_s)  : 0.0;
+    st.decode_tps       = (max_dec_s > 1e-6) ? ((double)sum_gen    / max_dec_s) : 0.0;
+    st.ttft_ms          = max_ttft_ms;
+    st.passes           = max_passes;
+    st.toks_per_pass    = (max_passes > 0) ? ((double)sum_gen / (double)max_passes) : 0.0;
+    st.itl_p50_ms       = sum_itl_p50 / (double)batch;
+    st.itl_p95_ms       = sum_itl_p95 / (double)batch;
+    st.itl_p99_ms       = sum_itl_p99 / (double)batch;
+    st.pass_p50_ms      = st.itl_p50_ms;
+    st.pass_p95_ms      = st.itl_p95_ms;
+    st.pass_p99_ms      = st.itl_p99_ms;
+    st.pass_mean_ms     = sum_pass_mean_ms / (double)batch;
+    st.pass_toks_p50    = st.toks_per_pass;
+    snprintf(st.finish_reason, sizeof(st.finish_reason), "length");
+    *out_st = st;
+    return 0;
+}
+
 static int run_anima_target_json(const BenchTarget *bt, const char *root, int runs, TriPiJsonBuf *jb) {
     char model_dir[1024], ckpt_path[1100], npu_dir[1024] = {0};
     snprintf(model_dir, sizeof(model_dir), "%s/%s", root, bt->rel_gguf);
@@ -811,7 +1035,7 @@ static int run_anima_target_json(const BenchTarget *bt, const char *root, int ru
     tripi_jb_printf(jb,
         "{\"id\":\"%s\",\"config_class\":\"%s\",\"arch\":\"cosmos-dit\","
         "\"model_rel_path\":\"%s\",\"model_size_bytes\":%llu,"
-        "\"npu_rel_path\":%s%s%s,\"runs\":%d,\"threads\":%d,"
+        "\"npu_rel_path\":%s%s%s,\"runs\":%d,\"batch\":1,\"threads\":%d,"
         "\"load_ms\":%.2f,\"text_encode_ms\":%.2f,"
         "\"step_512_med_ms\":%.2f,\"img_512_28step_s\":%.2f,\"vae_512_ms\":%.2f,"
         "\"step_896x1152_med_ms\":%.2f,\"img_896x1152_28step_s\":%.2f,\"vae_896x1152_ms\":%.2f,"
@@ -967,7 +1191,7 @@ static int run_detect_target_json(const BenchTarget *bt, const char *root, int r
     tripi_jb_printf(jb,
         "{\"id\":\"%s\",\"config_class\":\"%s\",\"arch\":\"%s\","
         "\"model_rel_path\":\"%s\",\"model_size_bytes\":%llu,"
-        "\"runs\":%d,\"threads\":%d,\"load_ms\":%.2f,"
+        "\"runs\":%d,\"batch\":1,\"threads\":%d,\"load_ms\":%.2f,"
         "\"pp512_tps\":%.2f,\"pp1536_tps\":%.2f,"
         "\"head_512_ms\":%.2f,\"head_1536_ms\":%.2f,"
         "\"doc_512_ms\":%.2f,\"doc_1536_ms\":%.2f,"
@@ -999,6 +1223,12 @@ static int run_detect_target_json(const BenchTarget *bt, const char *root, int r
 
 static int run_one_target_json(const BenchTarget *bt, const char *root, int runs, int n_prompt,
                                bool geomean_suite, TriPiJsonBuf *jb) {
+    if (bt->batch > 1 &&
+        (strncmp(bt->id, "anima-gem-2.9b-", 15) == 0 || (bt->rel_detect_heads && bt->rel_detect_heads[0]))) {
+        fprintf(stderr, "[bench] ERR  %-28s batch=%d is not supported for anima/detect targets -- refusing to run silently at B=1\n",
+                bt->id, bt->batch);
+        return -1;
+    }
     if (strncmp(bt->id, "anima-gem-2.9b-", 15) == 0) {
         return run_anima_target_json(bt, root, runs, jb);
     }
@@ -1035,6 +1265,7 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
         cfg.pixel_quant_mode = (strstr(bt->id, "-bf16") != NULL) ? 1 : 2;
         if (strstr(bt->id, "-batch8") != NULL) pixel_batch = 8;
         else if (strstr(bt->id, "-batch16") != NULL) pixel_batch = 16;
+        if (bt->batch > pixel_batch) pixel_batch = bt->batch; /* explicit field wins over the id suffix */
     }
 
     if (bt->rel_npu && bt->rel_npu[0]) {
@@ -1069,6 +1300,33 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
     TriPiEngineInfo info;
     tripi_engine_info(eng, &info);
 
+    /* Non-pixellm targets with bt->batch > 1 take the generic TriPiScheduler batch path. The
+     * scheduler silently clamps such a model to B=1 (tripi_scheduler_create), so refuse it here. */
+    TriPiScheduler *sched = NULL;
+    const bool use_sched_batch = (bt->batch > 1 && info.family != TRIPI_FAMILY_PIXELLM);
+    if (use_sched_batch && !info.can_batch) {
+        fprintf(stderr, "[bench] ERR  %-28s batch=%d requested but the engine reports can_batch=false "
+                        "(family=%d arch=%s has_stream=%d has_loopres=%d num_loops=%d) -- refusing to run silently at B=1\n",
+                bt->id, bt->batch, (int)info.family, info.arch,
+                info.has_stream ? 1 : 0, info.has_loopres ? 1 : 0, info.num_loops);
+        tripi_engine_destroy(eng);
+        return -1;
+    }
+    if (use_sched_batch && bt->batch > TRIPI_SCHED_MAX_BATCH) {
+        fprintf(stderr, "[bench] ERR  %-28s batch=%d exceeds TRIPI_SCHED_MAX_BATCH=%d -- refusing to run at a lower B\n",
+                bt->id, bt->batch, TRIPI_SCHED_MAX_BATCH);
+        tripi_engine_destroy(eng);
+        return -1;
+    }
+    if (use_sched_batch) {
+        sched = bench_sched_create(eng, bt->batch);
+        if (!sched) {
+            fprintf(stderr, "[bench] ERR  %-28s batch=%d tripi_scheduler_create failed\n", bt->id, bt->batch);
+            tripi_engine_destroy(eng);
+            return -1;
+        }
+    }
+
     double tok_us = 0.0;
     char prompt_hash[TRIPI_SHA256_HEX];
     int eff_prompt = n_prompt;
@@ -1101,19 +1359,48 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
     /* Run 0 measures cold-process first-token latency (load + first prefill) */
     TriPiGenStats cold_st;
     memset(&cold_st, 0, sizeof(cold_st));
-    int rc0 = (info.family == TRIPI_FAMILY_PIXELLM && pixel_batch > 1)
-        ? run_pixellm_batch_once(eng, pids, eff_prompt, bt->n_decode, pixel_batch, &cold_st)
-        : tripi_engine_generate_ids(eng, pids, eff_prompt, &gp, NULL, NULL, NULL, NULL, &cold_st);
+    int rc0;
+    if (info.family == TRIPI_FAMILY_PIXELLM && pixel_batch > 1) {
+        rc0 = run_pixellm_batch_once(eng, pids, eff_prompt, bt->n_decode, pixel_batch, &cold_st);
+    } else if (use_sched_batch) {
+        rc0 = run_sched_batch_once(bt->id, sched, pids, eff_prompt, &gp, bt->batch, &cold_st, NULL);
+    } else {
+        rc0 = tripi_engine_generate_ids(eng, pids, eff_prompt, &gp, NULL, NULL, NULL, NULL, &cold_st);
+    }
     double cold_ttft_ms = (mono_sec() - t_launch - cold_st.decode_s) * 1e3;
     if (rc0 != 0) {
         fprintf(stderr, "[bench] ERR  %-28s cold run failed (rc=%d)\n", bt->id, rc0);
         free(pids);
+        if (sched) tripi_scheduler_destroy(sched);
         tripi_engine_destroy(eng);
         return -1;
+    }
+    int sched_obs_batch = 0, sched_eff_cap = 0;
+    unsigned long long sched_steps = 0;
+    if (sched) {
+        /* The barrier guarantees all B were queued together; if the scheduler still never held B
+         * requests at once it capped effective_B (kv memory budget, slot pool, compat) below the
+         * requested batch, and the target must not be reported as B-wide. */
+        TriPiSchedStats sst;
+        tripi_scheduler_stats(sched, &sst);
+        if (sst.max_observed_batch < bt->batch) {
+            fprintf(stderr, "[bench] ERR  %-28s batch=%d requested but the scheduler held at most %d requests at once "
+                            "(effective_batch_cap=%d mem_batch_cap=%d compat_batch_cap=%d slot_pool_cap=%d) -- refusing to report a lower B\n",
+                    bt->id, bt->batch, sst.max_observed_batch, sst.effective_batch_cap,
+                    sst.mem_batch_cap, sst.compat_batch_cap, sst.slot_pool_cap);
+            free(pids);
+            tripi_scheduler_destroy(sched);
+            tripi_engine_destroy(eng);
+            return -1;
+        }
+        sched_obs_batch = sst.max_observed_batch;
+        sched_eff_cap   = sst.effective_batch_cap;
+        sched_steps     = sst.batched_steps;
     }
 
     double pp_arr[64], dec_arr[64], ttft_arr[64], tau_arr[64], p50_arr[64], p95_arr[64], p99_arr[64];
     double pp50_arr[64], pp95_arr[64], pp99_arr[64], ppmean_arr[64], ptok50_arr[64];
+    double last_req_tps[TRIPI_SCHED_MAX_BATCH] = { 0.0 }; /* per-request tg tok/s of the last batch run */
     int n_ok = 0;
     TriPiGenStats last_st = cold_st;
 
@@ -1125,13 +1412,19 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
     tripi_pmu_start(&pmu_sess, &pmu_caps);
     for (int r = 0; r < runs && r < 64; r++) {
         TriPiGenStats st;
-        int rrc = (info.family == TRIPI_FAMILY_PIXELLM && pixel_batch > 1)
-            ? run_pixellm_batch_once(eng, pids, eff_prompt, bt->n_decode, pixel_batch, &st)
-            : tripi_engine_generate_ids(eng, pids, eff_prompt, &gp, NULL, NULL, NULL, NULL, &st);
+        int rrc;
+        if (info.family == TRIPI_FAMILY_PIXELLM && pixel_batch > 1) {
+            rrc = run_pixellm_batch_once(eng, pids, eff_prompt, bt->n_decode, pixel_batch, &st);
+        } else if (use_sched_batch) {
+            rrc = run_sched_batch_once(bt->id, sched, pids, eff_prompt, &gp, bt->batch, &st, last_req_tps);
+        } else {
+            rrc = tripi_engine_generate_ids(eng, pids, eff_prompt, &gp, NULL, NULL, NULL, NULL, &st);
+        }
         if (rrc != 0) {
             tripi_pmu_stop(&pmu_sess);
             fprintf(stderr, "[bench] ERR  %-28s warm run %d failed\n", bt->id, r);
             free(pids);
+            if (sched) tripi_scheduler_destroy(sched);
             tripi_engine_destroy(eng);
             return -1;
         }
@@ -1154,6 +1447,16 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
     }
     tripi_pmu_stop(&pmu_sess);
     double pmu_elapsed_s = mono_sec() - pmu_t0;
+    if (sched) {
+        TriPiSchedStats sst;
+        tripi_scheduler_stats(sched, &sst);
+        sched_obs_batch = sst.max_observed_batch;
+        sched_eff_cap   = sst.effective_batch_cap;
+        sched_steps     = sst.batched_steps;
+        /* Release the scheduler before the direct single-request engine calls below (chat GeoMean). */
+        tripi_scheduler_destroy(sched);
+        sched = NULL;
+    }
 
     /* Optional 3-prompt chat GeoMean (prose, code, math, 128 tokens each, reasoning off) */
     double geomean_dec = 0.0, geomean_tau = 0.0, arith_tau = 0.0;
@@ -1257,6 +1560,14 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
                 "    -> chat tg128 GeoMean=%6.2f (tau_gm=%.2f arith=%.2f) | prose=%5.2f (%.2f) code=%5.2f (%.2f) math=%5.2f (%.2f)\n",
                 geomean_dec, geomean_tau, arith_tau, gm_tps[0], gm_tau[0], gm_tps[1], gm_tau[1], gm_tps[2], gm_tau[2]);
     }
+    /* Concurrent requests the timed runs actually used: pixellm id suffix, bt->batch, else 1 */
+    const int eff_batch = (info.family == TRIPI_FAMILY_PIXELLM) ? pixel_batch : (bt->batch > 1 ? bt->batch : 1);
+    if (use_sched_batch) {
+        fprintf(stderr, "    -> sched batch B=%d max_observed=%d eff_cap=%d batched_steps=%llu | per-request tg tok/s:",
+                bt->batch, sched_obs_batch, sched_eff_cap, sched_steps);
+        for (int i = 0; i < bt->batch; i++) fprintf(stderr, " %.2f", last_req_tps[i]);
+        fputc('\n', stderr);
+    }
 
     double cmn_mc_est_mb = pmu_sess.cmn_counting ? ((double)pmu_sess.cmn_hnf_mc_reqs * 64.0 / (1024.0 * 1024.0)) : 0.0;
     double dsu_bus_est_mb = pmu_sess.dsu_active ? ((double)pmu_sess.dsu_bus_access * 32.0 / (1024.0 * 1024.0)) : 0.0;
@@ -1280,7 +1591,7 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
     tripi_jb_puts(jb, ",\"prompt_hash\":");
     tripi_jb_cstr(jb, prompt_hash);
     tripi_jb_printf(jb,
-        ",\"prompt_tokens\":%d,\"runs\":%d,\"kv_type\":%d,\"threads\":%d"
+        ",\"prompt_tokens\":%d,\"runs\":%d,\"batch\":%d,\"kv_type\":%d,\"threads\":%d"
         ",\"load_ms\":%.2f,\"cold_ttft_ms\":%.2f,\"tok_us\":%.1f"
         ",\"load_stages\":{\"gguf_open_ms\":%.2f,\"tok_init_ms\":%.2f,\"pack_cache_open_ms\":%.2f"
         ",\"weight_pack_ms\":%.2f,\"madvise_ms\":%.2f,\"npu_validate_ms\":%.2f,\"npu_open_ms\":%.2f"
@@ -1293,7 +1604,7 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
         ",\"pass_p50_ms\":%.2f,\"pass_p95_ms\":%.2f,\"pass_p99_ms\":%.2f,\"pass_mean_ms\":%.2f,\"pass_toks_p50\":%.2f"
         ",\"logical_mb_per_pass\":%.2f,\"logical_mb_per_tok\":%.2f,\"est_mb_per_tok\":%.2f"
         ",\"dram_pmu\":{\"scope\":",
-        eff_prompt, n_ok, info.kv_type, bt->n_threads,
+        eff_prompt, n_ok, eff_batch, info.kv_type, bt->n_threads,
         info.load_s * 1e3, cold_ttft_ms, tok_us,
         info.load_timers.gguf_open_ms, info.load_timers.tok_init_ms, info.load_timers.pack_cache_open_ms,
         info.load_timers.weight_pack_ms, info.load_timers.madvise_ms, info.load_timers.npu_validate_ms,
@@ -1342,6 +1653,13 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
             ",\"pp_med_bps\":%.2f,\"tg_med_bps\":%.2f,\"tg_best_bps\":%.2f"
             ",\"tg_med_tok_eq_s\":%.2f}",
             pixel_batch, med_pp, med_dec, best_dec, med_dec / 4.0);
+    } else if (use_sched_batch) {
+        /* TriPiScheduler batch targets: what the scheduler actually ran, plus per-request tg tok/s
+         * of the last warm run (tg_med_tps above is the aggregate over the batch). */
+        tripi_jb_printf(jb, ",\"batch_observed\":%d,\"batch_eff_cap\":%d,\"batched_steps\":%llu,\"tg_req_tps\":[",
+                        sched_obs_batch, sched_eff_cap, sched_steps);
+        for (int i = 0; i < bt->batch; i++) tripi_jb_printf(jb, "%s%.2f", i ? "," : "", last_req_tps[i]);
+        tripi_jb_puts(jb, "]}");
     } else {
         tripi_jb_putc(jb, '}');
     }

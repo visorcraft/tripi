@@ -1,0 +1,1000 @@
+/*
+ * test_sched_unit.c - host-native white-box unit test for csrc/tripi_scheduler.c
+ *   W9.2 adaptive batch size  -> sched_adaptive_pick_class / sched_adaptive_admission_cap_locked
+ *   W9.3 allocation-free SSE queue -> req_push_piece / tripi_sched_req_pop_chunk / drain_chunks
+ *
+ * The scheduler translation unit is #included so its static code can be driven without an engine.
+ * Every unresolved project symbol is satisfied by generated stubs (tests/host/sched_gen_stubs.sh,
+ * from `nm -u`). malloc/calloc/realloc/free and pthread_cond_broadcast are linker-wrapped and
+ * counted per thread.
+ *
+ * Not part of tripi-test (duplicate symbols) and never built for the board: run it with
+ *   make test-sched-unit                       (ASan+UBSan+LSan, 40-seed sweep, TSan)
+ *   tests/host/run_sched_unit.sh [seed] [group] (one differential seed / one group from k_groups)
+ *   tests/host/mutate.sh                       (the suite must fail on 12 seeded scheduler defects)
+ */
+#define _GNU_SOURCE
+#include "tripi_scheduler.c"
+
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+/* ---------------------------------------------------------------- wrappers */
+static __thread unsigned long t_allocs;
+static __thread int           t_allocs_until_fail = -1; /* >= 0: let this many succeed, then fail exactly ONE */
+static __thread int           t_in_wrap;
+
+void *__real_malloc(size_t);
+void *__real_calloc(size_t, size_t);
+void *__real_realloc(void *, size_t);
+void  __real_free(void *);
+
+static int alloc_fail(void) { /* counts one allocation; returns 1 if it is the one that must fail */
+    if (t_in_wrap) return 0;
+    t_in_wrap = 1;
+    t_allocs++;
+    t_in_wrap = 0;
+    if (t_allocs_until_fail == 0) { t_allocs_until_fail = -1; return 1; }
+    if (t_allocs_until_fail > 0) t_allocs_until_fail--;
+    return 0;
+}
+void *__wrap_malloc(size_t n)              { return alloc_fail() ? NULL : __real_malloc(n); }
+void *__wrap_calloc(size_t a, size_t b)    { return alloc_fail() ? NULL : __real_calloc(a, b); }
+void *__wrap_realloc(void *p, size_t n)    { return alloc_fail() ? NULL : __real_realloc(p, n); }
+void  __wrap_free(void *p)                 { __real_free(p); }
+
+int __real_pthread_cond_broadcast(pthread_cond_t *);
+static pthread_cond_t      *g_watch_cond;        /* owner wake_cv under observation */
+static _Atomic unsigned long g_owner_wakes;
+int __wrap_pthread_cond_broadcast(pthread_cond_t *c) {
+    if (g_watch_cond && c == g_watch_cond) atomic_fetch_add(&g_owner_wakes, 1UL);
+    return __real_pthread_cond_broadcast(c);
+}
+
+/* ---------------------------------------------------------------- harness */
+#define CHECK(cond, ...) do { if (!(cond)) { \
+    fprintf(stderr, "FAIL %s:%d: %s -- ", __FILE__, __LINE__, #cond); \
+    fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); exit(1); } } while (0)
+
+static TriPiScheduler g_owner;
+
+static void owner_init(TriPiScheduler *s) {
+    memset(s, 0, sizeof(*s));
+    pthread_mutex_init(&s->mu, NULL);
+    pthread_cond_init(&s->wake_cv, NULL);
+    pthread_cond_init(&s->excl_cv, NULL);
+    atomic_init(&s->stop, false);
+    atomic_init(&s->waiting_batch_atomic, 0);
+    atomic_init(&s->eff_batch_atomic, 1);
+    s->adaptive_class = -1;
+    s->adaptive_cand  = -1;
+}
+
+static void owner_destroy(TriPiScheduler *s) {
+    pthread_cond_destroy(&s->excl_cv);
+    pthread_cond_destroy(&s->wake_cv);
+    pthread_mutex_destroy(&s->mu);
+}
+
+/* Hand-built request: same fields submit() sets, same storage init (sse_ring_init), freed by the
+ * scheduler's own req_destroy(). */
+static TriPiSchedReq *mk_req(size_t high, size_t hard, int stall_ms) {
+    TriPiSchedReq *r = (TriPiSchedReq *)calloc(1, sizeof(TriPiSchedReq));
+    CHECK(r != NULL, "calloc request");
+    r->owner             = &g_owner;
+    r->stream            = true;
+    r->slot_id           = -1;
+    r->pinned_entry_idx  = -1;
+    r->high_water_bytes  = high;
+    r->hard_water_bytes  = hard;
+    r->stall_deadline_ms = stall_ms;
+    r->wake_efd          = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    CHECK(r->wake_efd >= 0, "eventfd");
+    pthread_mutex_init(&r->mu, NULL);
+    pthread_cond_init(&r->done_cv, NULL);
+    pthread_cond_init(&r->drain_cv, NULL);
+    CHECK(sse_ring_init(r, hard) == 0, "sse_ring_init");
+    return r;
+}
+
+static bool req_is_paused(TriPiSchedReq *r) {
+    pthread_mutex_lock(&r->mu);
+    bool p = r->paused;
+    pthread_mutex_unlock(&r->mu);
+    return p;
+}
+
+/* Drain sink: per-byte expected streams (a multi-byte fragment stamps its tok id on every byte). */
+#define OUT_MAX (1u << 20)
+static unsigned char g_out[OUT_MAX];
+static int32_t       g_otok[OUT_MAX];
+static size_t        g_on;
+
+static void drain_cb(int32_t tok_id, const char *data, size_t len, void *user) {
+    int *calls = (int *)user;
+    (*calls)++;
+    CHECK(g_on + len <= OUT_MAX, "sink overflow");
+    CHECK(len == 0 || data[len] == '\0', "drain data must stay NUL-terminated");
+    memcpy(g_out + g_on, data, len);
+    for (size_t i = 0; i < len; i++) g_otok[g_on + i] = tok_id;
+    g_on += len;
+}
+
+static uint32_t g_rng = 12345u;
+static uint32_t rnd(void) {
+    g_rng = g_rng * 1664525u + 1013904223u;
+    return g_rng >> 8;
+}
+
+/* ================================================================= (1) push/drain */
+/* 100,000 one-byte fragments; queue kept shallow by interleaved drains. After warm-up every push
+ * and every drain must perform ZERO heap allocations, and the byte + tok streams must be identical. */
+static void test_push_drain_zero_alloc(void) {
+    enum { N = 100000, WARM = 1000, DRAIN_EVERY = 4000 };
+    TriPiSchedReq *r = mk_req(1u << 20, 1u << 20, 5000);
+    int calls = 0;
+    g_on = 0;
+    CHECK(tripi_sched_req_drain_chunks(r, drain_cb, &calls) == 0 && calls == 0, "empty+running -> 0");
+
+    unsigned long push_allocs = 0, drain_allocs = 0;
+    size_t pending = 0;
+    for (int i = 0; i < N; i++) {
+        if (pending == DRAIN_EVERY) {
+            unsigned long a0 = t_allocs;
+            calls = 0;
+            int drc = tripi_sched_req_drain_chunks(r, drain_cb, &calls);
+            drain_allocs += t_allocs - a0;
+            CHECK(drc == DRAIN_EVERY && calls == DRAIN_EVERY, "drain delivered %d/%d", drc, calls);
+            pending = 0;
+        }
+        char c = (char)('a' + (i % 26));
+        unsigned long a0 = t_allocs;
+        CHECK(req_push_piece(r, (int32_t)(i % 1000003), &c, 1), "push %d", i);
+        if (i >= WARM) push_allocs += t_allocs - a0;
+        pending++;
+    }
+    /* N is a multiple of DRAIN_EVERY: the last interval is still queued and needs one more drain */
+    calls = 0;
+    unsigned long a1 = t_allocs;
+    int drc = tripi_sched_req_drain_chunks(r, drain_cb, &calls);
+    drain_allocs += t_allocs - a1;
+    CHECK(drc == DRAIN_EVERY && calls == DRAIN_EVERY, "tail drain delivered %d/%d", drc, calls);
+    CHECK(tripi_sched_req_drain_chunks(r, drain_cb, &calls) == 0, "tail empty");
+
+    CHECK(g_on == N, "delivered %zu of %d", g_on, N);
+    for (int i = 0; i < N; i++) {
+        CHECK(g_out[i] == (unsigned char)('a' + (i % 26)), "byte %d", i);
+        CHECK(g_otok[i] == (int32_t)(i % 1000003), "tok %d", i);
+    }
+    CHECK(push_allocs == 0, "%lu allocations during %d pushes after warm-up", push_allocs, N - WARM);
+    CHECK(drain_allocs == 0, "%lu allocations during drains", drain_allocs);
+    CHECK(r->sse_fcount == 0 && r->queued_bytes == 0, "queue empty after full drain");
+    req_destroy(r);
+    printf("ok (1a) 100,000 one-byte fragments: identical bytes+tok_ids, 0 allocations/push after warm-up, 0/drain\n");
+}
+
+/* Deep queue: 100,000 fragments (1..17 bytes) with NO drain, then one drain. The index ring must
+ * grow geometrically only (a handful of reallocs, never one per fragment) and nothing may be lost. */
+static void test_deep_queue_geometric(void) {
+    enum { N = 100000, MARK = 70000 };
+    TriPiSchedReq *r = mk_req(1u << 20, 1u << 20, 5000);
+    static unsigned char expb[OUT_MAX];
+    static int32_t       expt[OUT_MAX];
+    size_t en = 0;
+    unsigned long a0 = t_allocs, am = 0;
+    for (int i = 0; i < N; i++) {
+        char buf[17];
+        size_t len = 1u + (size_t)(i % 17);
+        int32_t tok = (int32_t)(i % 4096);
+        for (size_t k = 0; k < len; k++) buf[k] = (char)((unsigned char)(i * 7 + (int)k) ^ 0x5Au);
+        if (i == MARK) am = t_allocs;
+        CHECK(req_push_piece(r, tok, buf, len), "push %d", i);
+        memcpy(expb + en, buf, len);
+        for (size_t k = 0; k < len; k++) expt[en + k] = tok;
+        en += len;
+    }
+    unsigned long total = t_allocs - a0, tail = t_allocs - am;
+    CHECK(total <= 6, "deep push made %lu allocations (expected geometric growth only)", total);
+    CHECK(tail == 0, "%lu allocations in the last %d pushes (rings already sized)", tail, N - MARK);
+    CHECK(r->sse_fcount == N && r->queued_bytes == en, "queued %u frags / %zu bytes", r->sse_fcount, r->queued_bytes);
+    CHECK(!req_is_paused(r), "below high water");
+
+    g_on = 0;
+    int calls = 0;
+    for (;;) {
+        int drc = tripi_sched_req_drain_chunks(r, drain_cb, &calls);
+        if (drc <= 0) { CHECK(drc == 0, "still running -> 0, got %d", drc); break; }
+    }
+    CHECK(calls == N && g_on == en, "delivered %d frags / %zu bytes of %d / %zu", calls, g_on, N, en);
+    CHECK(memcmp(g_out, expb, en) == 0, "byte stream mismatch");
+    CHECK(memcmp(g_otok, expt, en * sizeof(int32_t)) == 0, "tok stream mismatch");
+    CHECK(r->sse_fcount == 0 && r->queued_bytes == 0, "queue empty after full drain");
+    req_destroy(r);
+    printf("ok (1b) deep queue 100,000 frags / %zu bytes: %lu geometric growths, 0 allocs in last %d pushes, stream identical\n",
+           en, total, N - MARK);
+}
+
+/* Differential test against a simple model on deliberately tiny rings, forcing byte wrap-around,
+ * index wrap-around and BOTH growth paths (incl. offset rebasing). */
+static void test_tiny_ring_differential(void) {
+    enum { OPS = 300000, MCAP = 4000, MLEN = 40 };
+    TriPiSchedReq *r = mk_req(1u << 30, 1u << 30, 5000);
+    free(r->sse_buf);
+    r->sse_buf  = (uint8_t *)malloc(64);
+    r->sse_cap  = 64;
+    r->sse_wpos = 0;
+    free(r->sse_frag);
+    r->sse_frag = (SseFrag *)malloc(4 * sizeof(SseFrag));
+    r->sse_fcap = 4;
+    CHECK(r->sse_buf && r->sse_frag, "tiny rings");
+
+    static unsigned char mdata[MCAP][MLEN];
+    static uint8_t       mlen[MCAP];
+    static int32_t       mtok[MCAP];
+    int mhead = 0, mcount = 0;
+    size_t mbytes = 0;
+    /* pop_chunk mallocs its caller-owned copy by contract: count only push/drain allocations */
+    unsigned long push_allocs = 0, drain_allocs = 0;
+
+    for (int op = 0; op < OPS; op++) {
+        uint32_t x = rnd() % 100;
+        if (mcount >= MCAP - MLEN) x = 90; /* keep the model bounded: force a consumer op */
+        if (x < 55) {
+            size_t len = 1u + (size_t)(rnd() % MLEN);
+            char buf[MLEN];
+            for (size_t k = 0; k < len; k++) buf[k] = (char)(rnd() & 0xFFu);
+            int32_t tok = (int32_t)(rnd() % 1000);
+            unsigned long a0 = t_allocs;
+            CHECK(req_push_piece(r, tok, buf, len), "push op %d", op);
+            push_allocs += t_allocs - a0;
+            int slot = (mhead + mcount) % MCAP;
+            memcpy(mdata[slot], buf, len);
+            mlen[slot] = (uint8_t)len;
+            mtok[slot] = tok;
+            mcount++;
+            mbytes   += len;
+        } else if (x < 80) {
+            int32_t tok = -5;
+            char *cp = NULL;
+            size_t len = 999;
+            int rc = tripi_sched_req_pop_chunk(r, &tok, &cp, &len);
+            if (mcount == 0) {
+                CHECK(rc == 0 && cp == NULL && len == 0 && tok == -1, "pop on empty running -> 0");
+                continue;
+            }
+            CHECK(rc == 1 && len == mlen[mhead] && tok == mtok[mhead], "pop header op %d", op);
+            CHECK(memcmp(cp, mdata[mhead], len) == 0 && cp[len] == '\0', "pop payload op %d", op);
+            free(cp);
+            mbytes -= mlen[mhead];
+            mhead = (mhead + 1) % MCAP;
+            mcount--;
+        } else {
+            int calls = 0;
+            g_on = 0;
+            unsigned long a0 = t_allocs;
+            int drc = tripi_sched_req_drain_chunks(r, drain_cb, &calls);
+            drain_allocs += t_allocs - a0;
+            CHECK(drc == mcount && calls == mcount, "drain %d vs model %d (op %d)", drc, mcount, op);
+            CHECK(g_on == mbytes, "drained %zu bytes vs model %zu (op %d)", g_on, mbytes, op);
+            size_t o = 0;
+            for (int i = 0; i < mcount; i++) {
+                int slot = (mhead + i) % MCAP;
+                CHECK(memcmp(g_out + o, mdata[slot], mlen[slot]) == 0, "drain bytes op %d frag %d", op, i);
+                for (size_t k = 0; k < mlen[slot]; k++) CHECK(g_otok[o + k] == mtok[slot], "drain tok op %d", op);
+                o += mlen[slot];
+            }
+            mhead = 0; mcount = 0; mbytes = 0;
+        }
+        CHECK(r->queued_bytes == mbytes && r->sse_fcount == (uint32_t)mcount, "invariant op %d", op);
+        CHECK(r->sse_wpos < r->sse_cap && r->queued_bytes <= r->sse_cap, "ring bounds op %d", op);
+    }
+    unsigned long allocs = push_allocs + drain_allocs;
+    CHECK(drain_allocs == 0, "%lu allocations inside drain_chunks", drain_allocs);
+    CHECK(allocs < 1000, "%lu push/drain allocations over %d ops (growth only)", allocs, OPS);
+    g_on = 0;
+    int calls = 0;
+    CHECK(tripi_sched_req_drain_chunks(r, drain_cb, &calls) == mcount && calls == mcount, "final drain");
+    CHECK(r->sse_fcount == 0, "empty at end");
+    req_destroy(r);
+    printf("ok (1c) %d randomized push/pop/drain ops on tiny rings (wraps + both growth paths): matches model, %lu growth allocations, 0/drain\n",
+           OPS, allocs);
+}
+
+/* Max-size pieces (1024 B, the engine's largest) driven right up to the hard-water cancel: a push is
+ * only accepted while below hard_water, and the ring is pre-sized to hard_water + 4096 slack, so the
+ * cancel must fire before the byte ring can fill and the WHOLE run performs zero allocations. */
+static void test_hard_water_never_overflows_presized_ring(void) {
+    enum { H = 70000 }; /* H + slack is above the 64 KiB floor, so the ring is sized from H exactly */
+    TriPiSchedReq *r = mk_req(H, H, 5000);
+    char big[1024];
+    memset(big, 'Q', sizeof(big));
+    CHECK(r->sse_cap == (size_t)H + SSE_RING_SLACK_BYTES, "ring sized from hard_water + slack (%zu)", r->sse_cap);
+    unsigned long a0 = t_allocs;
+    int pushed = 0;
+    while (req_push_piece(r, pushed, big, sizeof(big))) pushed++;
+    unsigned long allocs = t_allocs - a0;
+    int expect_pushed = (int)(((size_t)H - 1u) / sizeof(big)); /* k pieces accepted while k*1024 < H */
+    CHECK(pushed == expect_pushed, "%d pieces of 1024 accepted below %d (the next one cancels); got %d",
+          expect_pushed, H, pushed);
+    CHECK(allocs == 0, "%lu allocations while filling to the hard-water mark", allocs);
+    CHECK(r->cancelled && strcmp(r->stats.finish_reason, "backpressure") == 0, "cancelled at hard water");
+    /* as in the original queue, the push that crosses the mark has already appended its fragment */
+    size_t queued_frags = (size_t)pushed + 1u;
+    CHECK(r->queued_bytes == queued_frags * sizeof(big) && r->queued_bytes <= r->sse_cap, "queued %zu <= cap %zu",
+          r->queued_bytes, r->sse_cap);
+    int calls = 0;
+    g_on = 0;
+    CHECK(tripi_sched_req_drain_chunks(r, drain_cb, &calls) == (int)queued_frags && g_on == queued_frags * sizeof(big),
+          "drain all");
+    for (size_t i = 0; i < g_on; i++) {
+        CHECK(g_out[i] == 'Q' && g_otok[i] == (int32_t)(i / 1024u), "byte %zu", i);
+    }
+    req_destroy(r);
+    printf("ok (1d) 1024-byte pieces filled to the hard-water cancel: ring never grew, 0 allocations\n");
+}
+
+/* ================================================================= (2) pop_chunk copy */
+static void test_pop_chunk_copy(void) {
+    TriPiSchedReq *r = mk_req(1u << 20, 1u << 20, 5000);
+    int32_t tok = 0;
+    char *cp = (char *)0x1;
+    size_t len = 9;
+    CHECK(tripi_sched_req_pop_chunk(r, &tok, &cp, &len) == 0 && cp == NULL && len == 0 && tok == -1, "empty+running");
+    CHECK(req_push_piece(r, 7, "hello", 5), "push");
+    CHECK(tripi_sched_req_pop_chunk(r, &tok, &cp, &len) == 1 && tok == 7 && len == 5, "pop header");
+    CHECK(cp && strcmp(cp, "hello") == 0, "pop payload NUL-terminated");
+
+    /* Churn the ring and then scribble over its whole storage: the caller-owned copy must not care. */
+    char big[64];
+    memset(big, 'Z', sizeof(big));
+    for (int i = 0; i < 5000; i++) CHECK(req_push_piece(r, i, big, sizeof(big)), "churn %d", i);
+    int calls = 0;
+    g_on = 0;
+    CHECK(tripi_sched_req_drain_chunks(r, drain_cb, &calls) == 5000, "drain churn");
+    memset(r->sse_buf, 0xFF, r->sse_cap);
+    CHECK(len == 5 && strcmp(cp, "hello") == 0, "popped copy must be independent of queue storage");
+    free(cp);
+
+    CHECK(tripi_sched_req_pop_chunk(r, &tok, &cp, &len) == 0, "empty+running after drain");
+    pthread_mutex_lock(&r->mu);
+    r->done = true;
+    pthread_mutex_unlock(&r->mu);
+    CHECK(tripi_sched_req_pop_chunk(r, &tok, &cp, &len) == -1 && cp == NULL, "empty+finished -> -1");
+    req_destroy(r);
+    printf("ok (2) pop_chunk: exact NUL-terminated copy, independent of queue storage, rc 0/1/-1 contract\n");
+}
+
+/* ================================================================= (3) pause / resume */
+static void test_pause_resume(void) {
+    TriPiSchedReq *r = mk_req(100, 1u << 20, 5000);
+    g_watch_cond = &g_owner.wake_cv;
+    g_owner_wakes = 0;
+    uint64_t p0 = g_owner.stats.sse_pauses; /* owner stats are shared across groups: compare relatively */
+    char c = 'p';
+    for (int i = 0; i < 99; i++) CHECK(req_push_piece(r, i, &c, 1), "push %d", i);
+    CHECK(!req_is_paused(r), "below high water");
+    CHECK(req_push_piece(r, 99, &c, 1), "push reaches high water");
+    CHECK(req_is_paused(r) && g_owner.stats.sse_pauses == p0 + 1, "paused at high_water_bytes=%zu", r->queued_bytes);
+    for (int i = 0; i < 20; i++) CHECK(req_push_piece(r, 100 + i, &c, 1), "push while paused %d", i);
+    CHECK(r->queued_bytes == 120 && req_is_paused(r), "pushes still accepted while paused");
+
+    /* pop: resume exactly when the level drops to <= high_water/2, waking the owner once */
+    unsigned long w0 = atomic_load(&g_owner_wakes);
+    int32_t tok;
+    char *cp;
+    size_t len;
+    for (int i = 0; i < 69; i++) {
+        CHECK(tripi_sched_req_pop_chunk(r, &tok, &cp, &len) == 1 && len == 1, "pop %d", i);
+        free(cp);
+    }
+    CHECK(r->queued_bytes == 51 && req_is_paused(r) && atomic_load(&g_owner_wakes) == w0, "still paused above half");
+    CHECK(tripi_sched_req_pop_chunk(r, &tok, &cp, &len) == 1, "pop to half");
+    free(cp);
+    CHECK(r->queued_bytes == 50 && !req_is_paused(r), "unpaused at <= high_water/2");
+    CHECK(atomic_load(&g_owner_wakes) == w0 + 1, "owner wake_cv broadcast exactly once on resume");
+    for (int i = 0; i < 50; i++) {
+        CHECK(tripi_sched_req_pop_chunk(r, &tok, &cp, &len) == 1, "pop %d", i);
+        free(cp);
+    }
+    CHECK(r->queued_bytes == 0 && atomic_load(&g_owner_wakes) == w0 + 1, "no further wakes once resumed");
+
+    /* drain: refill to pause, then a single drain resumes and wakes once more */
+    for (int i = 0; i < 100; i++) CHECK(req_push_piece(r, 200 + i, &c, 1), "refill %d", i);
+    CHECK(req_is_paused(r) && g_owner.stats.sse_pauses == p0 + 2, "paused again");
+    int calls = 0;
+    g_on = 0;
+    CHECK(tripi_sched_req_drain_chunks(r, drain_cb, &calls) == 100 && calls == 100, "drain all");
+    CHECK(!req_is_paused(r) && r->queued_bytes == 0, "unpaused by drain");
+    CHECK(atomic_load(&g_owner_wakes) == w0 + 2, "owner wake_cv broadcast on drain resume");
+    g_watch_cond = NULL;
+    req_destroy(r);
+    printf("ok (3) high_water pause, resume at <= half via pop and via drain, one owner wake each\n");
+}
+
+/* A producer thread running the real single-stream callback blocks on drain_cv while paused and
+ * must resume when the consumer drains. */
+typedef struct {
+    SingleCbCtx   sc;
+    TriPiSchedReq *r;
+    int            n;
+    atomic_int     done;
+} ProdCtx;
+
+static void *producer(void *arg) {
+    ProdCtx *p = (ProdCtx *)arg;
+    for (int i = 0; i < p->n; i++) {
+        char c = (char)('A' + (i % 26));
+        if (single_token_cb(i, &c, 1, &p->sc) != 0) break;
+    }
+    atomic_store(&p->done, 1);
+    return NULL;
+}
+
+static void test_producer_blocks_and_resumes(void) {
+    enum { N = 5000 };
+    TriPiSchedReq *r = mk_req(1000, 1u << 20, 5000);
+    ProdCtx p;
+    memset(&p, 0, sizeof(p));
+    atomic_init(&p.done, 0);
+    p.sc.sched = &g_owner;
+    p.sc.req   = r;
+    p.r        = r;
+    p.n        = N;
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, producer, &p) == 0, "pthread_create");
+    usleep(100 * 1000);
+    CHECK(req_is_paused(r), "producer must be paused at high water");
+    pthread_mutex_lock(&r->mu);
+    size_t q = r->queued_bytes;
+    pthread_mutex_unlock(&r->mu);
+    CHECK(q == 1000, "queued %zu while paused", q);
+
+    int calls = 0;
+    uint64_t c0 = g_owner.stats.sse_cancels;
+    g_on = 0;
+    while (!atomic_load(&p.done)) {
+        int drc = tripi_sched_req_drain_chunks(r, drain_cb, &calls);
+        CHECK(drc >= 0, "request must not be cancelled (drc %d)", drc);
+        if (drc == 0) usleep(1000);
+    }
+    CHECK(pthread_join(th, NULL) == 0, "join");
+    for (;;) {
+        int drc = tripi_sched_req_drain_chunks(r, drain_cb, &calls);
+        CHECK(drc >= 0, "request must not be cancelled (drc %d)", drc);
+        if (drc == 0) break;
+    }
+    CHECK(g_on == N && calls == N, "delivered %zu bytes / %d frags of %d", g_on, calls, N);
+    for (int i = 0; i < N; i++) {
+        CHECK(g_out[i] == (unsigned char)('A' + (i % 26)) && g_otok[i] == i, "stream %d", i);
+    }
+    CHECK(g_owner.stats.sse_cancels == c0 && !r->cancelled, "no cancel");
+    req_destroy(r);
+    printf("ok (3b) live producer blocked on drain_cv at high water and resumed by drains: %d bytes in order\n", N);
+}
+
+/* ================================================================= (3c) concurrent consumers */
+/* One producer pushes N fragments (content derived from the token id) while TWO consumers race:
+ * one drains, one pops. Every fragment must be delivered exactly once, intact, regardless of which
+ * consumer got it. Exercises pop_chunk against a live producer and the drain snapshot against a rival. */
+#define CC_N 20000
+#define CC_MAXLEN 8
+static void cc_fill(int32_t tok, char *buf, size_t *len) {
+    *len = 1u + (size_t)((uint32_t)tok % CC_MAXLEN);
+    for (size_t k = 0; k < *len; k++) buf[k] = (char)('0' + ((uint32_t)tok * 31u + (uint32_t)k) % 80u);
+}
+
+static TriPiSchedReq *g_cc_req;
+static atomic_int    g_cc_produced;
+static int           g_cc_seen[CC_N];
+static pthread_mutex_t g_cc_mu;
+
+static void cc_record(int32_t tok, const char *data, size_t len) {
+    char exp[CC_MAXLEN];
+    size_t elen = 0;
+    CHECK(tok >= 0 && tok < CC_N, "tok %d out of range", tok);
+    cc_fill(tok, exp, &elen);
+    CHECK(len == elen && memcmp(data, exp, len) == 0, "fragment %d corrupted", tok);
+    pthread_mutex_lock(&g_cc_mu);
+    g_cc_seen[tok]++; /* exactly-once is verified after the run */
+    pthread_mutex_unlock(&g_cc_mu);
+}
+
+static void cc_drain_cb(int32_t tok_id, const char *data, size_t len, void *user) {
+    (void)user;
+    cc_record(tok_id, data, len);
+}
+
+static void *cc_producer(void *arg) {
+    (void)arg;
+    char buf[CC_MAXLEN];
+    size_t len = 0;
+    for (int i = 0; i < CC_N; i++) {
+        cc_fill(i, buf, &len);
+        CHECK(req_push_piece(g_cc_req, i, buf, len), "cc push %d", i);
+        atomic_store(&g_cc_produced, i + 1);
+    }
+    return NULL;
+}
+
+static void *cc_popper(void *arg) {
+    (void)arg;
+    for (;;) {
+        int32_t tok = -1;
+        char *cp = NULL;
+        size_t len = 0;
+        int rc = tripi_sched_req_pop_chunk(g_cc_req, &tok, &cp, &len);
+        CHECK(rc >= 0, "cc pop rc %d", rc);
+        if (rc == 1) {
+            CHECK(cp[len] == '\0', "popped copy NUL-terminated");
+            cc_record(tok, cp, len);
+            free(cp);
+            continue;
+        }
+        if (atomic_load(&g_cc_produced) >= CC_N) {
+            /* producer finished: a snapshot of the count guards against a drain in flight */
+            pthread_mutex_lock(&g_cc_req->mu);
+            uint32_t left = g_cc_req->sse_fcount;
+            pthread_mutex_unlock(&g_cc_req->mu);
+            if (left == 0) break;
+        }
+        usleep(50);
+    }
+    return NULL;
+}
+
+static void test_concurrent_consumers(void) {
+    TriPiSchedReq *r = mk_req(1u << 30, 1u << 30, 5000); /* never pauses: pure concurrency stress */
+    g_cc_req = r;
+    atomic_init(&g_cc_produced, 0);
+    memset(g_cc_seen, 0, sizeof(g_cc_seen));
+    pthread_t prod, popper;
+    CHECK(pthread_create(&prod, NULL, cc_producer, NULL) == 0, "create producer");
+    CHECK(pthread_create(&popper, NULL, cc_popper, NULL) == 0, "create popper");
+    int calls = 0, drained = 0;
+    for (;;) {
+        int drc = tripi_sched_req_drain_chunks(r, cc_drain_cb, &calls);
+        CHECK(drc >= 0, "cc drain rc %d", drc);
+        drained += (drc > 0) ? drc : 0;
+        if (drc == 0 && atomic_load(&g_cc_produced) >= CC_N) {
+            pthread_mutex_lock(&r->mu);
+            uint32_t left = r->sse_fcount;
+            pthread_mutex_unlock(&r->mu);
+            if (left == 0) break;
+        }
+        if (drc == 0) usleep(50);
+    }
+    CHECK(pthread_join(prod, NULL) == 0 && pthread_join(popper, NULL) == 0, "join");
+    int total = 0, missing = 0, dup = 0;
+    for (int i = 0; i < CC_N; i++) {
+        total += g_cc_seen[i];
+        if (g_cc_seen[i] == 0) missing++;
+        if (g_cc_seen[i] > 1) dup++;
+    }
+    CHECK(total == CC_N && missing == 0 && dup == 0, "delivered %d of %d (missing %d, duplicated %d)",
+          total, CC_N, missing, dup);
+    CHECK(r->sse_fcount == 0 && r->queued_bytes == 0, "queue empty");
+    printf("ok (3c) %d fragments across producer + drain + pop rivals: each delivered exactly once, intact (drained %d)\n",
+           CC_N, drained);
+    req_destroy(r);
+}
+
+/* ================================================================= (3d) deterministic rival-consumer regression */
+/* A drain callback that pops from the SAME queue is legal (the old list-based queue allowed it) and
+ * forces exactly the interleaving that bit the slice loop: fragments vanish between two slices.
+ * The rival keeps a few fragments live, so the next slice must be bounded by the LIVE count. Before
+ * that bound existed the slice over-detached, sse_fcount underflowed to ~2^32 and the drain never
+ * terminated (observed as a negative return value or a hang). */
+static TriPiSchedReq *g_rival_req;
+static int            g_rival_popped;
+
+static void rival_drain_cb(int32_t tok_id, const char *data, size_t len, void *user) {
+    cc_record(tok_id, data, len);
+    (void)user;
+    for (int k = 0; k < 4; k++) { /* consume while more than RIVAL_KEEP remain */
+        pthread_mutex_lock(&g_rival_req->mu);
+        uint32_t live = g_rival_req->sse_fcount;
+        pthread_mutex_unlock(&g_rival_req->mu);
+        if (live <= 8u) break;
+        int32_t t = -1;
+        char *cp = NULL;
+        size_t l = 0;
+        if (tripi_sched_req_pop_chunk(g_rival_req, &t, &cp, &l) != 1) break;
+        cc_record(t, cp, l);
+        free(cp);
+        g_rival_popped++;
+    }
+}
+
+static void test_rival_consumer_between_slices(void) {
+    TriPiSchedReq *r = mk_req(1u << 30, 1u << 30, 5000);
+    g_rival_req = r;
+    g_rival_popped = 0;
+    atomic_store(&g_cc_produced, 0);
+    memset(g_cc_seen, 0, sizeof(g_cc_seen));
+    char buf[CC_MAXLEN];
+    size_t len = 0;
+    for (int i = 0; i < CC_N; i++) {
+        cc_fill(i, buf, &len);
+        CHECK(req_push_piece(r, i, buf, len), "rival push %d", i);
+    }
+    int drc = tripi_sched_req_drain_chunks(r, rival_drain_cb, NULL);
+    CHECK(drc > 0 && drc <= CC_N, "drain must terminate with a sane count, got %d", drc);
+    CHECK(r->sse_fcount <= 8u && r->queued_bytes <= 8u * CC_MAXLEN,
+          "queue left with %u frags / %zu bytes (underflowed count would be huge)", r->sse_fcount, r->queued_bytes);
+    CHECK(drc + g_rival_popped + (int)r->sse_fcount == CC_N, "drained %d + popped %d + left %u != %d",
+          drc, g_rival_popped, r->sse_fcount, CC_N);
+    CHECK(g_rival_popped > 0, "the rival never consumed anything: the interleaving was not exercised");
+    int total = 0, dup = 0;
+    for (int i = 0; i < CC_N; i++) {
+        total += g_cc_seen[i];
+        if (g_cc_seen[i] > 1) dup++;
+    }
+    CHECK(total + (int)r->sse_fcount == CC_N && dup == 0, "delivered %d (+%u left) of %d, duplicated %d",
+          total, r->sse_fcount, CC_N, dup);
+    /* the leftovers are still intact and drainable exactly once */
+    int calls = 0;
+    CHECK(tripi_sched_req_drain_chunks(r, cc_drain_cb, &calls) == (int)r->sse_fcount, "drain leftovers");
+    total = 0;
+    for (int i = 0; i < CC_N; i++) total += g_cc_seen[i];
+    CHECK(total == CC_N, "after leftovers: delivered %d of %d", total, CC_N);
+    printf("ok (3d) re-entrant rival consumer between drain slices: drained %d + popped %d, each exactly once\n",
+           drc, g_rival_popped);
+    req_destroy(r);
+}
+
+/* ================================================================= (4) hard water cancel */
+static void test_hard_water_cancel(void) {
+    TriPiSchedReq *r = mk_req(16, 48, 5000); /* same marks as tests/test_serving.c backpressure case */
+    uint64_t c0 = g_owner.stats.sse_cancels;
+    char c = 'x';
+    for (int i = 1; i <= 16; i++) CHECK(req_push_piece(r, i, &c, 1), "push %d", i);
+    CHECK(req_is_paused(r), "paused at 16");
+    for (int i = 17; i < 48; i++) CHECK(req_push_piece(r, i, &c, 1), "push %d", i);
+    CHECK(!req_push_piece(r, 48, &c, 1), "push reaching hard water must fail");
+    CHECK(r->cancelled && strcmp(r->stats.finish_reason, "backpressure") == 0, "finish_reason");
+    CHECK(g_owner.stats.sse_cancels == c0 + 1, "sse_cancels");
+    CHECK(r->queued_bytes == 48 && r->sse_fcount == 48, "the cancelling fragment itself is queued");
+    CHECK(!req_push_piece(r, 49, &c, 1) && r->queued_bytes == 48, "later pushes rejected without queueing");
+    CHECK(tripi_sched_req_was_cancelled(r), "public cancelled flag");
+
+    /* efd rule: signalled on empty->non-empty (first push) and again on hard water -> counter 2 */
+    uint64_t v = 0;
+    CHECK(read(r->wake_efd, &v, sizeof(v)) == (ssize_t)sizeof(v) && v == 2, "eventfd counter %" PRIu64, v);
+
+    /* the queued prefix is still drainable, exactly once */
+    int calls = 0;
+    g_on = 0;
+    CHECK(tripi_sched_req_drain_chunks(r, drain_cb, &calls) == 48 && calls == 48, "drain after cancel");
+    for (int i = 0; i < 48; i++) CHECK(g_otok[i] == i + 1 && g_out[i] == 'x', "prefix %d", i);
+    req_destroy(r);
+    printf("ok (4) hard_water cancel: finish_reason=backpressure, sse_cancels=1, eventfd signalled twice, storage freed\n");
+}
+
+/* Stall deadline: paused with nobody draining, the real single-stream callback must cancel. */
+static void test_stall_deadline_cancel(void) {
+    TriPiSchedReq *r = mk_req(16, 1u << 20, 80);
+    ProdCtx p;
+    memset(&p, 0, sizeof(p));
+    p.sc.sched = &g_owner;
+    p.sc.req   = r;
+    p.r        = r;
+    p.n        = 100000;
+    pthread_t th;
+    uint64_t c0 = g_owner.stats.sse_cancels;
+    CHECK(pthread_create(&th, NULL, producer, &p) == 0, "pthread_create");
+    CHECK(pthread_join(th, NULL) == 0, "join");
+    CHECK(r->cancelled && strcmp(r->stats.finish_reason, "backpressure") == 0, "stall cancel reason");
+    CHECK(g_owner.stats.sse_cancels == c0 + 1 && r->queued_bytes == 16, "cancels +%llu queued=%zu",
+          (unsigned long long)(g_owner.stats.sse_cancels - c0), r->queued_bytes);
+    CHECK(!req_push_piece(r, 999, "z", 1), "no push after stall cancel");
+    req_destroy(r);
+    printf("ok (4b) stall deadline while paused: cancelled with finish_reason=backpressure, storage freed\n");
+}
+
+/* ================================================================= (5) sched_adaptive_pick_class */
+static int pick(int cur, int *cand, int *streak, const double *ms, const double *mb, const uint32_t *s) {
+    return sched_adaptive_pick_class(ms, mb, s, 8, 0.05, cur, cand, streak);
+}
+
+static void test_adaptive_pick_class(void) {
+    /* (5a) only class 0 trusted: no evidence beyond B=1 -> -1 (caller keeps B exactly as today) */
+    {
+        double ms[4] = { 0.5, 0.9, 1.2, 3.0 }, mb[4] = { 1.0, 2.0, 3.5, 5.0 };
+        uint32_t s[4] = { 8, 0, 0, 0 };
+        int cand = -1, streak = 0;
+        for (int i = 0; i < 10; i++) CHECK(pick(-1, &cand, &streak, ms, mb, s) == -1, "eval %d", i);
+        CHECK(cand == -1 && streak == 0, "no pending candidate");
+    }
+    /* nothing trusted at all (incl. NaN / zero estimates) -> -1 */
+    {
+        double ms[4] = { 0.0, NAN, 1.0, 1.0 }, mb[4] = { 1.0, 2.0, 0.0, 4.0 };
+        uint32_t s[4] = { 8, 8, 8, 8 };
+        int cand = -1, streak = 0;
+        CHECK(pick(-1, &cand, &streak, ms, mb, s) == -1, "invalid estimates are never trusted");
+    }
+
+    /* (5b) Spec numbers: class 1 = 2.0 / 0.9 ms (2.22 tok/ms), class 2 = 3.5 / 1.2 ms (2.92 tok/ms),
+     * all trusted. NOTE: under the rule as specified ("estimate >= (1-0.05) x best") class 2 IS the
+     * best estimate, so it is the class that gets picked - it is not "not within 5%". The assertion
+     * below states what the specified rule yields for these numbers. */
+    {
+        double ms[4] = { 0.5, 0.9, 1.2, 3.0 }, mb[4] = { 1.0, 2.0, 3.5, 5.0 }; /* est 2.00 2.22 2.92 1.67 */
+        uint32_t s[4] = { 8, 8, 8, 8 };
+        int cand = -1, streak = 0;
+        CHECK(pick(-1, &cand, &streak, ms, mb, s) == -1 && streak == 1, "eval 1 keeps today's behaviour");
+        CHECK(pick(-1, &cand, &streak, ms, mb, s) == 2, "eval 2 adopts class 2 (best estimate 2.92 tok/ms)");
+    }
+    /* (5b') The intent of the spec case: a higher-B class that is NOT within 5% of the best estimate
+     * is never chosen. Same numbers but class 2 genuinely slower (2.0 / 1.2 ms = 1.67 tok/ms). */
+    {
+        double ms[4] = { 0.5, 0.9, 1.2, 3.0 }, mb[4] = { 1.0, 2.0, 2.0, 5.0 }; /* est 2.00 2.22 1.67 1.67 */
+        uint32_t s[4] = { 8, 8, 8, 8 };
+        int cand = -1, streak = 0;
+        CHECK(pick(-1, &cand, &streak, ms, mb, s) == -1, "eval 1");
+        CHECK(pick(-1, &cand, &streak, ms, mb, s) == 1, "class 1 has the best estimate; class 2 is 25%% below it");
+        cand = -1; streak = 0;
+        CHECK(pick(1, &cand, &streak, ms, mb, s) == 1, "incumbent class 1 holds");
+    }
+    /* a higher-B class within 5% of the best IS preferred (more concurrency at the same throughput) */
+    {
+        double ms[4] = { 0.5, 0.9, 0.9, 3.0 }, mb[4] = { 1.0, 2.0, 2.1, 5.0 }; /* est 2.00 2.22 2.33 1.67 */
+        uint32_t s[4] = { 8, 8, 8, 8 };
+        int cand = -1, streak = 0;
+        CHECK(pick(-1, &cand, &streak, ms, mb, s) == -1, "eval 1");
+        CHECK(pick(-1, &cand, &streak, ms, mb, s) == 2, "best is class 2");
+        cand = -1; streak = 0;
+        CHECK(pick(2, &cand, &streak, ms, mb, s) == 2, "class 3 at 1.67 is not within 5%% -> stays at 2");
+    }
+
+    /* (5c) class 2 at 3.8 / 1.0 ms (3.8 tok/ms): adopted after it leads 2 consecutive evaluations */
+    {
+        double ms[4] = { 0.5, 0.9, 1.0, 3.0 }, mb[4] = { 1.0, 2.0, 3.8, 5.0 }; /* est 2.00 2.22 3.80 1.67 */
+        uint32_t s[4] = { 8, 8, 8, 8 };
+        int cand = -1, streak = 0;
+        CHECK(pick(1, &cand, &streak, ms, mb, s) == 1 && streak == 1 && cand == 2, "eval 1: leads once, hold");
+        CHECK(pick(1, &cand, &streak, ms, mb, s) == 2 && streak == 0 && cand == -1, "eval 2: switch to class 2");
+        CHECK(pick(2, &cand, &streak, ms, mb, s) == 2, "stable afterwards");
+    }
+    /* hysteresis: an interrupted or alternating lead never reaches a streak of 2 */
+    {
+        double ms[4] = { 0.5, 0.9, 1.0, 0.2 }, mb[4] = { 1.0, 2.0, 3.8, 2.0 }; /* est 2.00 2.22 3.80 10.0 */
+        uint32_t s[4] = { 8, 8, 8, 8 };
+        int cand = -1, streak = 0;
+        CHECK(pick(1, &cand, &streak, ms, mb, s) == 1 && cand == 3, "class 3 leads once");
+        ms[3] = 5.0; /* est 0.4: class 2 now the winner */
+        CHECK(pick(1, &cand, &streak, ms, mb, s) == 1 && cand == 2 && streak == 1, "different winner restarts streak");
+        CHECK(pick(1, &cand, &streak, ms, mb, s) == 2, "second consecutive lead switches");
+        cand = -1; streak = 0;
+        CHECK(pick(2, &cand, &streak, ms, mb, s) == 2, "winner == incumbent: no change");
+    }
+
+    /* (5d) an untrusted higher-B class is never chosen, however good its estimate looks */
+    {
+        double ms[4] = { 0.5, 0.9, 0.1, 0.05 }, mb[4] = { 1.0, 2.0, 4.0, 8.0 }; /* est 2.00 2.22 40 160 */
+        uint32_t s[4] = { 8, 8, 7, 0 };
+        int cand = -1, streak = 0;
+        int cur = -1;
+        for (int i = 0; i < 20; i++) {
+            cur = pick(cur, &cand, &streak, ms, mb, s);
+            CHECK(cur <= 1, "untrusted class chosen (eval %d -> %d)", i, cur);
+        }
+        CHECK(cur == 1, "caps at the highest trusted class");
+        s[2] = 8; /* class 2 becomes trusted: now it may win (after 2 evaluations) */
+        CHECK(pick(1, &cand, &streak, ms, mb, s) == 1 && pick(1, &cand, &streak, ms, mb, s) == 2, "trusted then adopted");
+    }
+    /* exactly at the trust threshold (>= 8 samples) */
+    {
+        double ms[4] = { 0.5, 0.9, 1.0, 3.0 }, mb[4] = { 1.0, 2.0, 3.8, 5.0 };
+        uint32_t s[4] = { 0, 0, 8, 0 };
+        int cand = -1, streak = 0;
+        CHECK(pick(-1, &cand, &streak, ms, mb, s) == -1 && pick(-1, &cand, &streak, ms, mb, s) == 2, "8 samples is trusted");
+    }
+    /* the margin itself: best = class 1 at 2.22 tok/ms, floor = 0.95 x 2.22 = 2.111.
+     * A higher-B class 2.15 (inside the band) is preferred; 2.11 (below the floor) is not. */
+    {
+        double ms[4] = { 0.5, 0.9, 1.0, 1.0 }, mb[4] = { 1.0, 2.0, 2.15, 1.0 };
+        uint32_t s[4] = { 8, 8, 8, 8 };
+        int cand = -1, streak = 0;
+        CHECK(pick(-1, &cand, &streak, ms, mb, s) == -1 && pick(-1, &cand, &streak, ms, mb, s) == 2, "2.15 >= floor -> class 2");
+        mb[2] = 2.11; /* 2.11 < 2.111... */
+        cand = -1; streak = 0;
+        CHECK(pick(-1, &cand, &streak, ms, mb, s) == -1 && pick(-1, &cand, &streak, ms, mb, s) == 1, "2.11 < floor -> class 1");
+    }
+    printf("ok (5) sched_adaptive_pick_class: trust, margin, hysteresis, untrusted-never-chosen\n");
+}
+
+/* ================================================================= (6) scheduler-level cap + exploration */
+static void sched_fake(TriPiScheduler *s, int max_batch) {
+    owner_init(s);
+    s->info.can_batch = true;
+    s->info.H         = 4;
+    s->info.vocab     = 8;
+    s->cfg.max_batch  = max_batch;
+    s->cfg.max_total_slots = TRIPI_SCHED_MAX_SLOTS;
+    s->cfg.kv_mem_budget_bytes = 256u << 20; /* explicit: no /proc/meminfo dependency */
+    s->cfg.sse_stall_deadline_ms = 5000;
+    /* the water marks tripi_scheduler_create() normalises to */
+    s->cfg.sse_high_water_bytes = 64u * 1024u;
+    s->cfg.sse_hard_water_bytes = 256u * 1024u;
+}
+
+static void test_adaptive_cap_and_exploration(void) {
+    TriPiScheduler s;
+    sched_fake(&s, 8);
+    int cap[64];
+    int n = 0;
+
+    /* disabled: exactly today's cap, whatever the controller state says */
+    s.adaptive_class = 1;
+    s.n_waiting = 1;
+    for (int i = 0; i < 20; i++) { sched_admit_batch_locked(&s); cap[n++] = s.stats.effective_batch_cap; }
+    for (int i = 0; i < n; i++) CHECK(cap[i] == 8, "disabled must not change B (step %d -> %d)", i, cap[i]);
+    CHECK(s.stats.adaptive_b_enabled == 0 && s.adaptive_cap_B == 0, "disabled: no cap recorded");
+
+    /* enabled, class 1 chosen (B<=2), classes 2 and 3 untrusted, waiting demand:
+     * cap every step except ONE exploration step, at most every 16 steps. */
+    s.adaptive_b_enabled = true;
+    s.samples_class[0] = 8; s.samples_class[1] = 8; s.samples_class[2] = 0; s.samples_class[3] = 0;
+    n = 0;
+    for (int i = 0; i < 20; i++) { sched_admit_batch_locked(&s); cap[n++] = s.stats.effective_batch_cap; }
+    for (int i = 0; i < 20; i++) {
+        int want = (i == 15) ? 8 : 2; /* step 16 (0-based 15) lets the existing cap through */
+        CHECK(cap[i] == want, "step %d: cap %d, want %d", i + 1, cap[i], want);
+    }
+    CHECK(atomic_load(&s.eff_batch_atomic) == 2, "eff_batch_atomic follows the cap");
+
+    /* no waiting demand -> never explores */
+    s.n_waiting = 0;
+    for (int i = 0; i < 20; i++) { sched_admit_batch_locked(&s); CHECK(s.stats.effective_batch_cap == 2, "no demand: step %d", i); }
+    /* every class reachable under today's cap is trusted -> nothing left to explore */
+    s.n_waiting = 1;
+    s.samples_class[2] = 8;
+    s.samples_class[3] = 8;
+    for (int i = 0; i < 20; i++) { sched_admit_batch_locked(&s); CHECK(s.stats.effective_batch_cap == 2, "all trusted: step %d", i); }
+
+    /* never exceed today's compat/slot/memory cap */
+    s.cfg.max_batch = 1;
+    for (int i = 0; i < 3; i++) { sched_admit_batch_locked(&s); CHECK(s.stats.effective_batch_cap == 1, "never above base"); }
+    s.cfg.max_batch = 8;
+    s.adaptive_class = 0; /* B <= 1 */
+    for (int i = 0; i < 3; i++) { sched_admit_batch_locked(&s); CHECK(s.stats.effective_batch_cap == 1, "class 0 caps at B=1"); }
+    s.adaptive_class = -1;
+    sched_admit_batch_locked(&s);
+    CHECK(s.stats.effective_batch_cap == 8, "no evidence -> today's cap");
+
+    /* observe -> pick -> publish pipeline with hysteresis on the scheduler itself */
+    s.adaptive_class = -1; s.adaptive_cand = -1; s.adaptive_streak = 0; s.adaptive_switches = 0;
+    s.ewma_plain_ms[0] = 0.5; s.ewma_plain_ms[1] = 0.9; s.ewma_plain_ms[2] = 1.0; s.ewma_plain_ms[3] = 3.0;
+    s.mean_b_class[0] = 1.0; s.mean_b_class[1] = 2.0; s.mean_b_class[2] = 3.0; s.mean_b_class[3] = 5.0;
+    s.samples_class[0] = 8; s.samples_class[1] = 8; s.samples_class[2] = 7; s.samples_class[3] = 8;
+    sched_adaptive_observe(&s, 2, 4); /* class 2 becomes trusted with meanB 3.8 (EWMA) */
+    CHECK(s.samples_class[2] == 8 && s.adaptive_class == -1, "leads once: hold");
+    sched_adaptive_observe(&s, 2, 4);
+    CHECK(s.adaptive_class == 2 && s.adaptive_switches == 1, "second evaluation switches");
+    pthread_mutex_lock(&s.mu);
+    sched_adaptive_publish_locked(&s);
+    pthread_mutex_unlock(&s.mu);
+    CHECK(s.stats.adaptive_b_class == 2 && s.stats.adaptive_b_switches == 1, "stats class/switches");
+    CHECK(s.stats.samples_class[2] == 9 && s.stats.ewma_plain_ms_class[2] == 1.0, "stats samples (7+2) / ewma");
+    CHECK(s.stats.mean_b_class[2] > 3.0 && s.stats.mean_b_class[2] < 4.0, "stats meanB EWMA %f", s.stats.mean_b_class[2]);
+    owner_destroy(&s);
+    printf("ok (6) admission cap only lowers B; one exploration step per 16 steps with demand; telemetry published\n");
+}
+
+/* ================================================================= (7) request start / cancel / error paths */
+/* The inference thread unlinks a request from the wait queue before req_finish() drops its ref; a
+ * request is never queued while both refs are released. The fake scheduler has no thread, so the
+ * test performs that unlink itself (single-element queue). */
+static void fake_dequeue(TriPiScheduler *s, TriPiSchedReq *r) {
+    CHECK(s->wait_head == r && r->q_next == NULL, "r must be the only queued request");
+    s->wait_head = r->q_next;
+    s->wait_tail = NULL;
+    s->n_waiting--;
+    r->q_next = NULL;
+}
+
+static void test_submit_lifecycle(void) {
+    TriPiScheduler s;
+    sched_fake(&s, 4);
+    TriPiSchedSubmit sub;
+    int32_t ids[3] = { 1, 2, 3 };
+    memset(&sub, 0, sizeof(sub));
+    sub.prompt_ids = ids;
+    sub.n_prompt   = 3;
+    sub.stream     = true;
+
+    /* streaming: storage allocated once at request start, sized from the hard-water mark */
+    unsigned long a0 = t_allocs;
+    TriPiSchedReq *r = tripi_scheduler_submit(&s, &sub);
+    unsigned long start_allocs = t_allocs - a0;
+    CHECK(r != NULL, "submit stream");
+    CHECK(start_allocs >= 3 && start_allocs <= 8, "request start made %lu allocations", start_allocs);
+    size_t want = s.cfg.sse_hard_water_bytes + SSE_RING_SLACK_BYTES;
+    if (want < SSE_RING_MIN_BYTES) want = SSE_RING_MIN_BYTES;
+    if (want > SSE_RING_MAX_BYTES) want = SSE_RING_MAX_BYTES;
+    CHECK(r->sse_buf && r->sse_frag && r->sse_cap == want && r->sse_fcap == SSE_FRAG_INIT_CAP, "ring sizing");
+    CHECK(req_push_piece(r, 1, "abc", 3) && r->sse_fcount == 1, "first push");
+    tripi_sched_req_cancel(r, "client closed");
+    CHECK(!req_push_piece(r, 2, "d", 1) && r->sse_fcount == 1, "no push after cancel");
+    fake_dequeue(&s, r);
+    tripi_sched_req_release(r);
+    tripi_sched_req_release(r); /* both refs released -> req_destroy() frees the ring storage */
+
+    /* non-streaming: never allocates queue storage and never queues */
+    sub.stream = false;
+    a0 = t_allocs;
+    TriPiSchedReq *ns = tripi_scheduler_submit(&s, &sub);
+    CHECK(ns != NULL && t_allocs - a0 < start_allocs, "non-stream allocates less than stream");
+    CHECK(ns->sse_buf == NULL && ns->sse_cap == 0 && ns->sse_frag == NULL, "no storage for non-stream");
+    CHECK(req_push_piece(ns, 1, "abc", 3) && ns->sse_fcount == 0, "non-stream push is a no-op");
+    fake_dequeue(&s, ns);
+    tripi_sched_req_release(ns);
+    tripi_sched_req_release(ns);
+
+    /* every allocation on the request-start path may fail: submit returns NULL and leaks nothing.
+     * Injection lets fail_at-1 allocations succeed and then fails exactly the fail_at-th one. */
+    sub.stream = true;
+    for (int fail_at = 1; fail_at <= (int)start_allocs; fail_at++) {
+        t_allocs_until_fail = fail_at - 1;
+        CHECK(tripi_scheduler_submit(&s, &sub) == NULL, "OOM at allocation %d must fail submit", fail_at);
+        CHECK(t_allocs_until_fail == -1, "request start: the %d-th allocation was never reached (start uses %lu)",
+              fail_at, start_allocs);
+    }
+    CHECK(s.stats.total_submitted == 2, "only the successful submits are counted");
+    owner_destroy(&s);
+    printf("ok (7) submit allocates queue storage once (stream only: %lu allocs), cancel + %lu OOM paths free it\n",
+           start_allocs, start_allocs);
+}
+
+typedef struct {
+    const char *name;
+    void      (*fn)(void);
+} TestGroup;
+
+static const TestGroup k_groups[] = {
+    { "1a", test_push_drain_zero_alloc },
+    { "1b", test_deep_queue_geometric },
+    { "1c", test_tiny_ring_differential },
+    { "1d", test_hard_water_never_overflows_presized_ring },
+    { "2",  test_pop_chunk_copy },
+    { "3",  test_pause_resume },
+    { "3b", test_producer_blocks_and_resumes },
+    { "3c", test_concurrent_consumers },
+    { "3d", test_rival_consumer_between_slices },
+    { "4",  test_hard_water_cancel },
+    { "4b", test_stall_deadline_cancel },
+    { "5",  test_adaptive_pick_class },
+    { "6",  test_adaptive_cap_and_exploration },
+    { "7",  test_submit_lifecycle },
+};
+
+int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IOLBF, 0); /* allocate stdio buffers before any measured window */
+    if (argc > 1) g_rng = (uint32_t)strtoul(argv[1], NULL, 0) | 1u; /* optional seed for the differential test */
+    const char *only = (argc > 2) ? argv[2] : NULL;                /* optional: run one group by name */
+    printf("seed=%u sizeof(SseFrag)=%zu drain scratch=%zu bytes\n", g_rng, sizeof(SseFrag),
+           sizeof(SseFrag) * SSE_DRAIN_SLICE_FRAGS + SSE_DRAIN_SLICE_BYTES);
+    owner_init(&g_owner);
+    pthread_mutex_init(&g_cc_mu, NULL);
+
+    int ran = 0;
+    for (size_t i = 0; i < sizeof(k_groups) / sizeof(k_groups[0]); i++) {
+        if (only && strcmp(only, k_groups[i].name) != 0) continue;
+        ran++;
+        k_groups[i].fn();
+    }
+    if (ran == 0) { /* a group was selected by name but none matched: never report a vacuous pass */
+        fprintf(stderr, "FAIL no test group named \"%s\" (groups:", only ? only : "");
+        for (size_t i = 0; i < sizeof(k_groups) / sizeof(k_groups[0]); i++) fprintf(stderr, " %s", k_groups[i].name);
+        fprintf(stderr, ")\n");
+        return 1;
+    }
+
+    pthread_mutex_destroy(&g_cc_mu);
+    owner_destroy(&g_owner);
+    printf("ALL PASS (%d groups)\n", ran);
+    return 0;
+}

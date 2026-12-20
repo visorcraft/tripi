@@ -88,6 +88,14 @@ typedef struct {
     uint64_t disk_ckpt_saves;
     uint64_t disk_ckpt_rejects;
     uint64_t disk_ckpt_last_bytes;
+    /* W9.2 adaptive batch size. Append-only tail: never reorder or rename earlier fields
+     * (the /metrics schema is positional-stable and prints these separately). */
+    int      adaptive_b_enabled;         /* 1 when TRIPI_SCHED_ADAPTIVE_B=1 and the backend can batch (default 0) */
+    int      adaptive_b_class;           /* Admission cap class (0:B=1, 1:B=2, 2:B=3..4, 3:B=5..8); -1 = no cap yet */
+    uint64_t adaptive_b_switches;        /* Hysteresis-confirmed changes of adaptive_b_class */
+    double   ewma_plain_ms_class[4];     /* EWMA ms per committed token per request, per class (plain decode steps) */
+    double   mean_b_class[4];            /* EWMA of the observed decode batch size, per class */
+    uint32_t samples_class[4];           /* Plain decode steps observed per class (class is trusted at >= 8) */
 } TriPiSchedStats;
 
 typedef struct TriPiScheduler TriPiScheduler;
@@ -128,10 +136,14 @@ const char     *tripi_sched_req_prefix_key(const TriPiSchedReq *req);
 int             tripi_sched_req_pop_chunk(TriPiSchedReq *req, int32_t *out_tok,
                                           char **out_data, size_t *out_len);
 
-/* Callback for zero-copy coalesced drain of queued SSE fragments. */
+/* Callback for allocation-free coalesced drain of queued SSE fragments. `data` is NUL-terminated
+ * and valid only for the duration of the call. */
 typedef void (*TriPiSseChunkCb)(int32_t tok_id, const char *data, size_t len, void *user);
 
-/* Drain all currently queued complete UTF-8 fragments in one lock acquisition.
+/* Drain every complete UTF-8 fragment queued at call time, exactly once each and in order
+ * (fragments queued later stay queued). Deep queues are detached in slices so the callbacks
+ * never run under the request lock. Token-sized fragments are delivered without any heap
+ * allocation.
  * Returns:
  *   >0 : number of fragments delivered to cb,
  *    0 : queue was empty and request is still running,

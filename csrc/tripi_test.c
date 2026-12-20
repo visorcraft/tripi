@@ -140,6 +140,7 @@ int main(int argc, char **argv) {
         { "json_parser_writer_fuzz",      test_json },
         { "pld_l1_l2_sentinels",          test_pld },
         { "pld_concurrent_snapshots",     test_pld_concurrent_snapshots },
+        { "spec_gate_econ_controller",     test_spec_econ },
         { "v4_runtime_quant_tree",        test_v4_runtime },
         { "stream_crc32c_bounded",        test_stream_crc },
         { "stream_f18_priority",          test_stream_f18_priority },
