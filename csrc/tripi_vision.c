@@ -2333,9 +2333,12 @@ void tripi_vis_ctx_destroy(void *ctx) {
     if (!ctx) return;
     VisScratch *s = (VisScratch *)ctx;
     if (g_cur_vscratch == s) g_cur_vscratch = &g_default_vscratch;
-    free(s->patches); free(s->pos_x); free(s->pos_y); free(s->h); free(s->norm);
-    free(s->qkv); free(s->q); free(s->k); free(s->v); free(s->attn_out);
-    free(s->mlp_a); free(s->mlp_b); free(s->bf16_s); free(s->q80_s); free(s->q8k_s);
+    free(s->patches); free(s->pos_x); free(s->pos_y);
+    free(s->sp_perm); free(s->inv_perm); free(s->win_lo); free(s->win_hi);
+    free(s->hid); free(s->norm); free(s->q_buf); free(s->k_buf); free(s->v_buf);
+    free(s->o_buf); free(s->kh_all); free(s->vh_all); free(s->pos_res);
+    free(s->buf_a); free(s->buf_b); free(s->clamp_s);
+    free(s->bf_s); free(s->q80_s); free(s->q8k_s);
     free(s->rope_ca); free(s->rope_sa); free(s->rope_cb); free(s->rope_sb);
     free(s->scores_all);
     free(s);

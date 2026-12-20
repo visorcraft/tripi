@@ -181,6 +181,8 @@ static DFlash2State g_default_DF;
 static _Thread_local DFlash2State *g_cur_DF = &g_default_DF;
 #define DF (*g_cur_DF)
 
+static void tripi_dflash2_free(void);
+
 void *tripi_cix_dflash2_ctx_create(void) {
     return calloc(1, sizeof(DFlash2State));
 }
@@ -192,7 +194,7 @@ void *tripi_cix_dflash2_ctx_bind(void *ctx) {
 void tripi_cix_dflash2_ctx_destroy(void *ctx) {
     if (!ctx) return;
     void *prev = tripi_cix_dflash2_ctx_bind(ctx);
-    tripi_cix_dflash2_free();
+    tripi_dflash2_free();
     tripi_cix_dflash2_ctx_bind(prev == ctx ? NULL : prev);
     free(ctx);
 }
@@ -2925,7 +2927,7 @@ void *tripi_cix_zaya_ctx_bind(void *ctx) {
 void tripi_cix_zaya_ctx_destroy(void *ctx) {
     if (!ctx) return;
     void *prev = tripi_cix_zaya_ctx_bind(ctx);
-    tripi_cix_zaya_free();
+    tripi_zaya_draft_free();
     tripi_cix_zaya_ctx_bind(prev == ctx ? NULL : prev);
     free(ctx);
 }

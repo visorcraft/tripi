@@ -46,7 +46,7 @@ typedef struct {
     TriPiCfgSource src_lib_dir;
     TriPiCfgSource src_f9_phase_threads;
     TriPiCfgSource src_npu_cpu;
-} TriPiRuntimeConfig;
+} TriPiResolvedRuntimeConfig;
 
 typedef struct {
     int            n_threads;          /* 0 = planner auto, >0 = explicit */
@@ -98,7 +98,7 @@ typedef struct {
 } TriPiRequestConfig;
 
 typedef struct {
-    TriPiRuntimeConfig runtime;
+    TriPiResolvedRuntimeConfig runtime;
     TriPiModelConfig   model;
     TriPiRequestConfig request;
     bool               initialized;
@@ -126,8 +126,8 @@ typedef struct {
 } TriPiConfigRequestInput;
 
 /* Runtime config defaults and env resolution (explicit_opt fields beat env). */
-void tripi_config_runtime_default(TriPiRuntimeConfig *out);
-void tripi_config_runtime_resolve(const TriPiRuntimeConfig *explicit_opt, TriPiRuntimeConfig *out);
+void tripi_config_runtime_default(TriPiResolvedRuntimeConfig *out);
+void tripi_config_runtime_resolve(const TriPiResolvedRuntimeConfig *explicit_opt, TriPiResolvedRuntimeConfig *out);
 
 /* Model config defaults and env resolution (explicit_opt > env > arch_default_kv_type). */
 void tripi_config_model_default(TriPiModelConfig *out);
@@ -141,7 +141,7 @@ void tripi_config_request_resolve(const TriPiConfigRequestInput *explicit_opt,
                                   TriPiRequestConfig *out);
 
 /* Resolve all three layers into a single TriPiResolvedConfig snapshot. */
-void tripi_config_resolve_all(const TriPiRuntimeConfig *rt_explicit_opt,
+void tripi_config_resolve_all(const TriPiResolvedRuntimeConfig *rt_explicit_opt,
                               const TriPiConfigModelInput *model_explicit_opt,
                               int arch_default_kv_type,
                               const TriPiConfigRequestInput *req_explicit_opt,

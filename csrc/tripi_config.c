@@ -64,7 +64,7 @@ static void copy_str(char *dst, size_t cap, const char *src) {
     snprintf(dst, cap, "%s", src);
 }
 
-void tripi_config_runtime_default(TriPiRuntimeConfig *out) {
+void tripi_config_runtime_default(TriPiResolvedRuntimeConfig *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
     out->npu_cpu          = -1;
@@ -74,7 +74,7 @@ void tripi_config_runtime_default(TriPiRuntimeConfig *out) {
     out->sha256_scalar    = false;
 }
 
-void tripi_config_runtime_resolve(const TriPiRuntimeConfig *explicit_opt, TriPiRuntimeConfig *out) {
+void tripi_config_runtime_resolve(const TriPiResolvedRuntimeConfig *explicit_opt, TriPiResolvedRuntimeConfig *out) {
     if (!out) return;
     tripi_config_runtime_default(out);
 
@@ -322,15 +322,15 @@ void tripi_config_request_resolve(const TriPiConfigRequestInput *explicit_opt,
     }
 }
 
-void tripi_config_resolve_all(const TriPiRuntimeConfig *rt_explicit_opt,
+void tripi_config_resolve_all(const TriPiResolvedRuntimeConfig *rt_explicit_opt,
                               const TriPiConfigModelInput *model_explicit_opt,
                               int arch_default_kv_type,
                               const TriPiConfigRequestInput *req_explicit_opt,
                               TriPiResolvedConfig *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
-    TriPiRuntimeConfig rt_exp;
-    const TriPiRuntimeConfig *rt_ptr = rt_explicit_opt;
+    TriPiResolvedRuntimeConfig rt_exp;
+    const TriPiResolvedRuntimeConfig *rt_ptr = rt_explicit_opt;
     if (model_explicit_opt && model_explicit_opt->spv_dir && model_explicit_opt->spv_dir[0]) {
         if (rt_explicit_opt) rt_exp = *rt_explicit_opt;
         else tripi_config_runtime_default(&rt_exp);
