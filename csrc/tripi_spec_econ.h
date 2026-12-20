@@ -10,6 +10,9 @@
  *     WIN      spec ms/token <  0.95 x plain ms/token (or no plain reference yet)
  *     NEUTRAL  anything in between
  *
+ * Adaptive draft width (k = 0..4) is opt-in via TRIPI_SPEC_ADAPTIVE_K=1. The decode
+ * loops leave e->adaptive_k false unless that env is set, even when the spec gate is on.
+ *
  * Two policies are built on the same plain-step reference:
  *   - PLD keeps its own k-halving logic and only routes the plain EWMA, its per-pass-ratio EWMA and its
  *     fixed 12-step backoff window through this struct (note_plain / note_pass / should_skip /
@@ -126,6 +129,19 @@ typedef struct {
     uint64_t          width_switches;
     TriPiSpecWidthArm cands[TRIPI_SPEC_ECON_MAX_CANDS];
 } TriPiSpecEcon;
+
+/* Streamed Eagle3 width cap. k=2 loses ~22% vs plain on NVMe targets, so default
+ * and adaptive streamed Eagle3 stay at k=1. Explicit stream_k_override values
+ * other than 2 are honored; override==2 is remapped to 1. Non-streamed k is unchanged. */
+static inline int tripi_spec_eagle3_stream_cap_k(int k, int has_stream, int stream_k_override) {
+    if (!has_stream) return k;
+    int cap = 1;
+    if (stream_k_override > 0 && stream_k_override != 2) cap = stream_k_override;
+    if (k > cap) k = cap;
+    if (k == 2) k = 1;
+    if (k < 1) k = 1;
+    return k;
+}
 
 /* Clear all state (on, no window, spacing = GAP_MIN, warm-up + calibration pending). */
 static inline void tripi_spec_econ_reset(TriPiSpecEcon *e) {

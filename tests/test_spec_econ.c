@@ -612,6 +612,12 @@ int test_spec_econ(void) {
     EXPECT(spec_econ_adaptive_convergence() == 0, "(ix) adaptive multi-width convergence");
     EXPECT(spec_econ_adaptive_hysteresis() == 0, "(x) adaptive width hysteresis");
     EXPECT(spec_econ_adaptive_regime_shift() == 0, "(xi) adaptive periodic re-probe regime shift");
+    EXPECT(tripi_spec_eagle3_stream_cap_k(4, 0, 1) == 4, "(xii) non-streamed Eagle3 k stays unchanged");
+    EXPECT(tripi_spec_eagle3_stream_cap_k(4, 1, 0) == 1, "(xii) streamed Eagle3 default cap is k=1");
+    EXPECT(tripi_spec_eagle3_stream_cap_k(2, 1, 0) == 1, "(xii) streamed Eagle3 must not use k=2");
+    EXPECT(tripi_spec_eagle3_stream_cap_k(2, 1, 2) == 1, "(xii) streamed Eagle3 remaps explicit k=2 to k=1");
+    EXPECT(tripi_spec_eagle3_stream_cap_k(4, 1, 3) == 3, "(xii) streamed Eagle3 honors explicit k=3 override");
+    printf("    [spec-econ] streamed Eagle3 cap: k=2 remapped to k=1, non-streamed unchanged\n");
     return 0;
 }
 

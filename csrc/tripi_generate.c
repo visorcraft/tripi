@@ -150,9 +150,10 @@ static bool spec_gate_plain_tail(
 }
 
 static bool spec_adaptive_k_env_enabled(void) {
+    /* Opt-in: iter 210 measured +0.67% over 4 pairs, below the 1.5% noise floor. */
     const char *v = getenv("TRIPI_SPEC_ADAPTIVE_K");
-    if (!v || !v[0]) return true;
-    return !(strcmp(v, "0") == 0 || strcmp(v, "false") == 0 || strcmp(v, "off") == 0);
+    if (!v || !v[0]) return false;
+    return (strcmp(v, "1") == 0 || strcmp(v, "true") == 0 || strcmp(v, "on") == 0);
 }
 
 static void spec_init_adaptive_widths(TriPiSpecEcon *econ, const TriPiEngine *eng,
@@ -1595,14 +1596,13 @@ int tripi_engine_generate_embeds_handoff(
         int e3_r1 = (gp.draft_vocab > 0 && gp.draft_vocab < eng->info.vocab) ? gp.draft_vocab : eng->info.vocab;
         /* Streaming (NVMe out-of-core) targets: cap Eagle3 k at 1 unless TRIPI_EAGLE3_STREAM_K > 0.
          * bench/gpt_oss_120b_streaming_results.json (geomean tps vs plain_pf0): eagle3_k1 -5.7%, k2 -22%,
-         * k4 -42%: verify reads the union of experts for k+1 positions, so width costs far more than it accepts. */
+         * k4 -42%: verify reads the union of experts for k+1 positions, so width costs far more than it accepts.
+         * Adaptive widths must not reintroduce k=2 on streamed targets. */
         if (eng->info.has_stream) {
-            int k_stream = req_cfg.eagle3_stream_k;
-            if (k_stream <= 0) k_stream = 1;
-            if (eff_k_e3 > k_stream) eff_k_e3 = k_stream;
+            eff_k_e3 = tripi_spec_eagle3_stream_cap_k(eff_k_e3, 1, req_cfg.eagle3_stream_k);
         }
         if (gp.eagle3_k <= 0 && spec_adaptive_k) {
-            int e3_cap = eng->info.has_stream ? 2 : 4;
+            int e3_cap = eng->info.has_stream ? 1 : 4;
             spec_init_adaptive_widths(&spec_econ, eng, e3_cap, eff_k_e3, true);
         }
 
