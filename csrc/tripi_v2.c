@@ -4460,6 +4460,7 @@ void tripi_v2_moe_free(void) {
     v2_lora_rt_free(&M.lora);
     free(M.layers);
     (void)tripi_v2_moe_set_transition_table(NULL, 0, 0, 0, 0);
+    tripi_v2_moe_set_stream_store(NULL, 0, 1);
     memset(&M, 0, sizeof(M));
 }
 
@@ -8338,6 +8339,7 @@ static inline void v2_moe_run_layer_attn(int l, int n, int pos0) {
 }
 
 static TriPiStreamStore *M_STREAM_STORE = NULL;
+static TriPiStreamPolicy *M_STREAM_POLICY = NULL;
 static int M_STREAM_PREFETCH_MODE = 0;
 static int M_STREAM_PREFILL_BYPASS = 1;
 static int M_STREAM_LAST_ERR = 0;
@@ -8354,6 +8356,30 @@ void tripi_v2_moe_set_stream_store(TriPiStreamStore *store, int prefetch_mode, i
     M_STREAM_PREFETCH_MODE = prefetch_mode;
     M_STREAM_PREFILL_BYPASS = prefill_bypass;
     memset(M_PF_PRED_CNT, 0, sizeof(M_PF_PRED_CNT));
+    if (M_STREAM_POLICY) {
+        tripi_stream_policy_destroy(M_STREAM_POLICY);
+        M_STREAM_POLICY = NULL;
+    }
+    if (store && M.active && M.spec.nl > 0 && M.spec.NE > 0) {
+        TriPiStreamStats st;
+        tripi_stream_get_stats(store, &st);
+        uint32_t exp_b = (st.arena_slots > 0 && st.arena_bytes > 0)
+            ? (uint32_t)(st.arena_bytes / (uint64_t)st.arena_slots)
+            : (2u * 1024u * 1024u);
+        TriPiStreamPolicyConfig pcfg;
+        tripi_stream_policy_config_default(
+            &pcfg, TRIPI_STREAM_MODEL_MOE, M.spec.nl, M.spec.NE, v2_active_topk(), exp_b
+        );
+        tripi_stream_policy_apply_env(&pcfg);
+        M_STREAM_POLICY = tripi_stream_policy_create(&pcfg);
+        if (M_STREAM_POLICY && M_TRANS_TABLE && M_TRANS_NL > 1) {
+            tripi_stream_policy_set_transition_table(
+                M_STREAM_POLICY,
+                (const TriPiStreamTransitionEntry *)M_TRANS_TABLE,
+                M_TRANS_NL, M_TRANS_NE, M_TRANS_K, M_TRANS_MIN_PROB_Q15
+            );
+        }
+    }
 }
 
 int tripi_v2_moe_set_transition_table(
@@ -8363,6 +8389,9 @@ int tripi_v2_moe_set_transition_table(
     M_TRANS_TABLE = NULL;
     M_TRANS_NL = M_TRANS_NE = M_TRANS_K = 0;
     M_TRANS_MIN_PROB_Q15 = 0;
+    if (M_STREAM_POLICY) {
+        tripi_stream_policy_set_transition_table(M_STREAM_POLICY, NULL, 0, 0, 0, 0);
+    }
     if (!entries || n_layers <= 1 || n_experts <= 0 || top_k <= 0) return 0;
     size_t count = (size_t)(n_layers - 1) * (size_t)n_experts * (size_t)top_k;
     M_TRANS_TABLE = (TriPiTransitionEntry *)malloc(count * sizeof(TriPiTransitionEntry));
@@ -8372,6 +8401,13 @@ int tripi_v2_moe_set_transition_table(
     M_TRANS_NE = n_experts;
     M_TRANS_K = top_k;
     M_TRANS_MIN_PROB_Q15 = min_prob_q15;
+    if (M_STREAM_POLICY) {
+        tripi_stream_policy_set_transition_table(
+            M_STREAM_POLICY,
+            (const TriPiStreamTransitionEntry *)M_TRANS_TABLE,
+            n_layers, n_experts, top_k, min_prob_q15
+        );
+    }
     return 0;
 }
 
@@ -8386,14 +8422,37 @@ int tripi_v2_moe_set_trace(const char *path) {
 }
 
 void tripi_v2_moe_get_prefetch_stats(uint64_t *pred_total, uint64_t *pred_hits, uint64_t *actual_total) {
+    if (M_STREAM_POLICY) {
+        TriPiStreamPolicyStats ps;
+        tripi_stream_policy_get_stats(M_STREAM_POLICY, &ps);
+        if (pred_total)   *pred_total   = ps.pred_total;
+        if (pred_hits)    *pred_hits    = ps.pred_hits;
+        if (actual_total) *actual_total = ps.actual_total;
+        return;
+    }
     if (pred_total)   *pred_total   = M_PF_PRED_TOTAL;
     if (pred_hits)    *pred_hits    = M_PF_PRED_HITS;
     if (actual_total) *actual_total = M_PF_ACTUAL_TOTAL;
 }
 
+void tripi_v2_moe_get_policy_stats(TriPiStreamPolicyStats *out) {
+    if (!out) return;
+    if (M_STREAM_POLICY) {
+        if (M_STREAM_STORE) {
+            TriPiStreamStats ss;
+            tripi_stream_get_stats(M_STREAM_STORE, &ss);
+            tripi_stream_policy_sync_stats(M_STREAM_POLICY, &ss, -1.0);
+        }
+        tripi_stream_policy_get_stats(M_STREAM_POLICY, out);
+    } else {
+        memset(out, 0, sizeof(*out));
+    }
+}
+
 void tripi_v2_moe_reset_prefetch_stats(void) {
     M_PF_PRED_TOTAL = M_PF_PRED_HITS = M_PF_ACTUAL_TOTAL = 0;
     memset(M_PF_PRED_CNT, 0, sizeof(M_PF_PRED_CNT));
+    if (M_STREAM_POLICY) tripi_stream_policy_reset_stats(M_STREAM_POLICY);
 }
 
 static void v2_moe_stream_prefetch_next(int l, const float *x_res, const int32_t *cur_ids, int TOPK) {
@@ -8401,6 +8460,7 @@ static void v2_moe_stream_prefetch_next(int l, const float *x_res, const int32_t
     const TriPiMoeLayer *Ln = &M.layers[l + 1];
     if (Ln->is_dense_ffn || !Ln->router_w) return;
     int32_t pids[32];
+    float   pprobs[32];
     int np = 0;
     const int k_cap = (TOPK > 32) ? 32 : TOPK;
     if (M_STREAM_PREFETCH_MODE == 4 && M_TRANS_TABLE && l < M_TRANS_NL - 1 && cur_ids && M.spec.NE <= 512) {
@@ -8429,7 +8489,10 @@ static void v2_moe_stream_prefetch_next(int l, const float *x_res, const int32_t
                 }
             }
             if (best_e < 0) break;
-            pids[np++] = best_e;
+            pids[np] = best_e;
+            float pr = (float)best_sc / 32768.0f;
+            pprobs[np] = (pr > 0.95f) ? 0.95f : pr;
+            np++;
             score[best_e] = 0;
         }
     } else {
@@ -8438,8 +8501,30 @@ static void v2_moe_stream_prefetch_next(int l, const float *x_res, const int32_t
         v2_rmsnorm(x_res, Ln->ffn_norm, M.spec.H, M.spec.eps, tmp_n);
         v2_moe_route_tokens(Ln, tmp_n, 1, pids, pwts);
         np = k_cap;
+        for (int i = 0; i < np; i++) pprobs[i] = 0.78f;
     }
-    if (np > 0) {
+    if (np > 0 && M_STREAM_POLICY) {
+        TriPiStreamStats ss;
+        tripi_stream_get_stats(M_STREAM_STORE, &ss);
+        tripi_stream_policy_sync_stats(M_STREAM_POLICY, &ss, -1.0);
+        TriPiPrefetchCandidate cands[32], adm[32];
+        for (int i = 0; i < np; i++) {
+            cands[i].target_layer   = l + 1;
+            cands[i].expert_id      = pids[i];
+            cands[i].lookahead_dist = 1;
+            cands[i].est_prob       = pprobs[i];
+        }
+        int na = tripi_stream_policy_admit(M_STREAM_POLICY, cands, np, adm, 32);
+        if (na > 0) {
+            int32_t adm_ids[32];
+            for (int i = 0; i < na; i++) adm_ids[i] = adm[i].expert_id;
+            M_PF_PRED_CNT[l + 1] = na;
+            memcpy(M_PF_PRED_IDS[l + 1], adm_ids, (size_t)na * sizeof(int32_t));
+            tripi_stream_prefetch(M_STREAM_STORE, l + 1, adm_ids, na, 1);
+        } else {
+            M_PF_PRED_CNT[l + 1] = 0;
+        }
+    } else if (np > 0) {
         M_PF_PRED_CNT[l + 1] = np;
         memcpy(M_PF_PRED_IDS[l + 1], pids, (size_t)np * sizeof(int32_t));
         tripi_stream_prefetch(M_STREAM_STORE, l + 1, pids, np, 1);
@@ -8454,6 +8539,10 @@ static void v2_moe_run_stream_layer(int l, int n, int pos0, const int32_t *top_i
     const int H = s->H, NE = s->NE, FF = L->ff_exp, TOPK = v2_active_topk();
 
     if (n == 1) {
+        if (M_STREAM_POLICY) {
+            TriPiRouteEvent rev = { l, pos0, TOPK, 1, top_ids, top_wts, 0 };
+            tripi_stream_policy_observe_route(M_STREAM_POLICY, &rev);
+        }
         if (M_STREAM_PREFETCH_MODE > 0 && l > 0 && l < 128) {
             int np = M_PF_PRED_CNT[l];
             M_PF_ACTUAL_TOTAL += (uint64_t)TOPK;

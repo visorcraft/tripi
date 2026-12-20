@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include "tripi_lora_types.h"
 #include "tripi_stream.h"
+#include "tripi_stream_policy.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -809,6 +810,7 @@ void    tripi_v2_q4_clear_error(void);
 int     tripi_v2_q4_set_trace(const char *path);
 void    tripi_v2_q4_get_prefetch_stats(uint64_t *pred_total, uint64_t *pred_hits, uint64_t *actual_total);
 void    tripi_v2_q4_reset_prefetch_stats(void);
+void    tripi_v2_q4_get_policy_stats(TriPiStreamPolicyStats *out);
 
 typedef struct {
     uint16_t expert_id;
@@ -823,6 +825,7 @@ void    tripi_v2_moe_clear_error(void);
 int     tripi_v2_moe_set_trace(const char *path);
 void    tripi_v2_moe_get_prefetch_stats(uint64_t *pred_total, uint64_t *pred_hits, uint64_t *actual_total);
 void    tripi_v2_moe_reset_prefetch_stats(void);
+void    tripi_v2_moe_get_policy_stats(TriPiStreamPolicyStats *out);
 
 // ============================================================================
 // Native gpt-oss (OpenAI MoE: MXFP4 + SWA/Full + Attn Sinks + YaRN + Biases)
@@ -886,6 +889,8 @@ void    tripi_v2_gptoss_clear_error(void);
 int     tripi_v2_gptoss_set_trace(const char *path);
 void    tripi_v2_gptoss_get_prefetch_stats(uint64_t *pred_total, uint64_t *pred_hits, uint64_t *actual_total);
 void    tripi_v2_gptoss_reset_prefetch_stats(void);
+void    tripi_v2_gptoss_get_policy_stats(TriPiStreamPolicyStats *out);
+void    tripi_v2_gptoss_set_prefetch_lookahead(int max_lookahead);
 int32_t tripi_v2_gptoss_prefill(const int32_t *ids, int n, int pos0, float *out_h_opt, int do_head);
 int32_t tripi_v2_gptoss_step(int32_t tok, int pos, float *out_h_opt, int head_r0, int head_r1, float *out_best_val);
 void    tripi_v2_gptoss_logits(const float *h_final, float *out_logits);

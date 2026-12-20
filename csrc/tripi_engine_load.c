@@ -1766,16 +1766,34 @@ int tripi_eng_load_qwen4(TriPiEngine *eng) {
         tripi_stream_ple_init(eng->stream_store, ple_t->fd, ple_t->file_off, (uint32_t)ple_t->row_bytes, ple_t->dims[1], 0);
         tripi_v2_q4_set_stream_store(eng->stream_store, eng->cfg.prefetch_mode, 1);
     } else if (eng->cfg.ple_cache_mib > 0) {
-        TriPiStreamConfig pcfg;
-        memset(&pcfg, 0, sizeof(pcfg));
-        pcfg.ple_cache_bytes = (uint64_t)eng->cfg.ple_cache_mib * 1024ULL * 1024ULL;
-        pcfg.io_backend = TRIPI_STREAM_IO_PREAD_BUFFERED;
-        pcfg.io_queue_depth = 32;
-        pcfg.io_cpu_mask = 0x1C;
-        eng->ple_store = tripi_stream_create(&pcfg);
-        if (eng->ple_store) {
-            tripi_stream_ple_init(eng->ple_store, ple_t->fd, ple_t->file_off, (uint32_t)ple_t->row_bytes, ple_t->dims[1], 0);
-            tripi_v2_q4_set_ple_store(eng->ple_store);
+        TriPiPlePolicyInput pin;
+        TriPiPlePolicyDecision pdec;
+        memset(&pin, 0, sizeof(pin));
+        pin.model_kind = TRIPI_STREAM_MODEL_QWEN4;
+        pin.is_resident_mode = 1;
+        pin.ple_table_bytes = ple_t->nbytes;
+        pin.ple_row_bytes = (uint32_t)ple_t->row_bytes;
+        pin.requested_cache_bytes = (uint64_t)eng->cfg.ple_cache_mib * 1024ULL * 1024ULL;
+        pin.available_ram_bytes = read_mem_available_bytes();
+        // Resident Qwen4 PLE decode I/O is ~0.09 ms (~0.3% warm prefill, -0.02% decode)
+        pin.expected_ple_io_stall_frac = 0.003;
+        pin.rss_overhead_factor = 2.0;
+        pin.min_speedup_per_gib = 0.02;
+        const char *env_force = getenv("TRIPI_PLE_CACHE_FORCE");
+        pin.force_enable = (env_force && atoi(env_force) != 0) ? 1 : 0;
+        tripi_stream_policy_recommend_ple(&pin, &pdec);
+        if (pdec.admit_cache && pdec.recommended_cache_bytes > 0) {
+            TriPiStreamConfig pcfg;
+            memset(&pcfg, 0, sizeof(pcfg));
+            pcfg.ple_cache_bytes = pdec.recommended_cache_bytes;
+            pcfg.io_backend = TRIPI_STREAM_IO_PREAD_BUFFERED;
+            pcfg.io_queue_depth = 32;
+            pcfg.io_cpu_mask = 0x1C;
+            eng->ple_store = tripi_stream_create(&pcfg);
+            if (eng->ple_store) {
+                tripi_stream_ple_init(eng->ple_store, ple_t->fd, ple_t->file_off, (uint32_t)ple_t->row_bytes, ple_t->dims[1], 0);
+                tripi_v2_q4_set_ple_store(eng->ple_store);
+            }
         }
     }
 

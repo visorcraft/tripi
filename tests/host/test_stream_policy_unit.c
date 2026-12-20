@@ -1,0 +1,514 @@
+#define _GNU_SOURCE
+#include "tripi_stream.h"
+#include "tripi_stream_policy.h"
+
+#include <assert.h>
+#include <fcntl.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static int g_tests_run = 0;
+static int g_tests_failed = 0;
+
+#define CHECK(cond, fmt, ...) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL [%s:%d]: " fmt "\n", __func__, __LINE__, ##__VA_ARGS__); \
+        g_tests_failed++; \
+        return; \
+    } \
+} while (0)
+
+#define RUN_TEST(fn) do { \
+    int before = g_tests_failed; \
+    g_tests_run++; \
+    fn(); \
+    if (g_tests_failed == before) { \
+        printf("  PASS %s\n", #fn); \
+    } \
+} while (0)
+
+/* ----------------------------------------------------------------------------
+ * 1. Observer / predictor transition tracking & exact precision/recall
+ * ---------------------------------------------------------------------------- */
+static void test_observer_transition_and_precision_recall(void) {
+    TriPiStreamPolicyConfig cfg;
+    tripi_stream_policy_config_default(&cfg, TRIPI_STREAM_MODEL_MOE, 8, 32, 4, 2u * 1024u * 1024u);
+    cfg.enable_cost_gate = 0; // pure observer/predictor test
+    cfg.max_lookahead_layers = 1;
+
+    TriPiStreamPolicy *pol = tripi_stream_policy_create(&cfg);
+    CHECK(pol != NULL, "policy create failed");
+
+    // Train a deterministic chain: layer l uses experts {l*2, l*2+1, l*2+2, l*2+3}
+    for (int step = 0; step < 10; step++) {
+        for (int l = 0; l < 8; l++) {
+            int32_t ids[4] = { l * 2, l * 2 + 1, l * 2 + 2, l * 2 + 3 };
+            TriPiRouteEvent ev = { l, step, 4, 1, ids, NULL, 0 };
+            tripi_stream_policy_observe_route(pol, &ev);
+        }
+    }
+
+    tripi_stream_policy_reset_stats(pol);
+
+    // Now run 4 decode tokens using online transition planner
+    for (int step = 0; step < 4; step++) {
+        for (int l = 0; l < 8; l++) {
+            int32_t ids[4] = { l * 2, l * 2 + 1, l * 2 + 2, l * 2 + 3 };
+            TriPiRouteEvent ev = { l, 10 + step, 4, 1, ids, NULL, 0 };
+            tripi_stream_policy_observe_route(pol, &ev);
+
+            if (l + 1 < 8) {
+                TriPiPrefetchCandidate adm[16];
+                int na = tripi_stream_policy_plan_lookahead(
+                    pol, l, ids, 4, NULL, NULL, 0, adm, 16
+                );
+                CHECK(na == 4, "expected 4 predicted experts at layer %d, got %d", l + 1, na);
+            }
+        }
+    }
+
+    TriPiStreamPolicyStats st;
+    tripi_stream_policy_get_stats(pol, &st);
+    CHECK(st.route_events_observed == 32, "expected 32 route events, got %llu",
+          (unsigned long long)st.route_events_observed);
+    CHECK(st.pred_total == 4ULL * 7ULL * 4ULL, "expected 112 preds, got %llu",
+          (unsigned long long)st.pred_total);
+    CHECK(st.pred_hits == st.pred_total, "expected 100%% hits on deterministic chain, got %llu/%llu",
+          (unsigned long long)st.pred_hits, (unsigned long long)st.pred_total);
+    CHECK(st.actual_total == 4ULL * 7ULL * 4ULL, "expected 112 actuals, got %llu",
+          (unsigned long long)st.actual_total);
+    CHECK(fabs(st.prefetch_precision - 1.0) < 1e-6, "precision=%.4f", st.prefetch_precision);
+    CHECK(fabs(st.prefetch_recall - 1.0) < 1e-6, "recall=%.4f", st.prefetch_recall);
+
+    tripi_stream_policy_destroy(pol);
+}
+
+/* ----------------------------------------------------------------------------
+ * 2. Read-amplification budget enforcement (prevents Qwen3.5 2.4x blowup)
+ * ---------------------------------------------------------------------------- */
+static void test_read_amp_budget_gating(void) {
+    TriPiStreamPolicyConfig cfg;
+    tripi_stream_policy_config_default(&cfg, TRIPI_STREAM_MODEL_MOE, 16, 64, 4, 1024u * 1024u);
+    cfg.max_read_amp_ratio = 0.25;
+    cfg.bootstrap_demand_bytes = 0; // strict from step 1
+    cfg.target_qd = 16;
+
+    TriPiStreamPolicy *pol = tripi_stream_policy_create(&cfg);
+    CHECK(pol != NULL, "policy create failed");
+
+    // Simulate I/O-stall regime (70% hit rate, 55% I/O stall)
+    TriPiStreamStats ss;
+    memset(&ss, 0, sizeof(ss));
+    ss.cache_hits = 700;
+    ss.cache_misses = 300;
+    ss.io_stall_ns = 300ULL * 300000ULL; // 300 us/miss
+    ss.qd_sum = 600;
+    ss.qd_samples = 300;
+    tripi_stream_policy_sync_stats(pol, &ss, 0.55);
+
+    // 300 misses * 1 MiB = 300 MiB demand -> 25% read-amp budget = 75 MiB = 75 experts max
+    int total_admitted = 0;
+    for (int iter = 0; iter < 40; iter++) {
+        int32_t l = iter % 15;
+        TriPiPrefetchCandidate cands[4];
+        for (int k = 0; k < 4; k++) {
+            cands[k].target_layer = l + 1;
+            cands[k].expert_id = (iter * 4 + k) % 64;
+            cands[k].lookahead_dist = 1;
+            cands[k].est_prob = 0.90f;
+        }
+        TriPiPrefetchCandidate adm[4];
+        total_admitted += tripi_stream_policy_admit(pol, cands, 4, adm, 4);
+        // Clear pending at l+1 so deduplication doesn't mask budget enforcement
+        int32_t dummy[4] = { 0, 1, 2, 3 };
+        TriPiRouteEvent ev = { l + 1, iter, 4, 0, dummy, NULL, 0 };
+        tripi_stream_policy_observe_route(pol, &ev);
+    }
+
+    TriPiStreamPolicyStats st;
+    tripi_stream_policy_get_stats(pol, &st);
+    CHECK(total_admitted == 75, "expected exact budget cap of 75 admitted experts, got %d", total_admitted);
+    CHECK(st.reject_read_amp_budget > 0, "expected read_amp_budget rejections > 0");
+    CHECK(st.admitted_prefetch_bytes <= 75ULL * 1024ULL * 1024ULL,
+          "admitted bytes %llu exceeded 75 MiB budget", (unsigned long long)st.admitted_prefetch_bytes);
+
+    tripi_stream_policy_destroy(pol);
+}
+
+/* ----------------------------------------------------------------------------
+ * 3. Foreground-wait budget & eviction cost gating
+ * ---------------------------------------------------------------------------- */
+static void test_fg_wait_and_eviction_cost_gating(void) {
+    TriPiStreamPolicyConfig cfg;
+    tripi_stream_policy_config_default(&cfg, TRIPI_STREAM_MODEL_GPTOSS, 16, 64, 4, 13u * 1024u * 1024u);
+    cfg.max_fg_wait_frac = 0.35;
+    cfg.max_lookahead_layers = 4;
+
+    TriPiStreamPolicy *pol = tripi_stream_policy_create(&cfg);
+    CHECK(pol != NULL, "policy create failed");
+
+    // (a) Residual wait is 50% of io_stall (> 35% budget) -> must reject and throttle lookahead
+    TriPiStreamStats ss;
+    memset(&ss, 0, sizeof(ss));
+    ss.cache_hits = 730;
+    ss.cache_misses = 270;
+    ss.io_stall_ns = 1000000000ULL;
+    ss.prefetch_residual_wait_ns = 500000000ULL; // 50% > 35%
+    ss.prefetch_issued = 200;
+    ss.prefetch_ready_hits = 50;
+    ss.prefetch_inflight_hits = 100;
+    tripi_stream_policy_sync_stats(pol, &ss, 0.70);
+
+    TriPiPrefetchCandidate cand = { 1, 5, 1, 0.90f };
+    TriPiPrefetchCandidate adm[1];
+    int na = tripi_stream_policy_admit(pol, &cand, 1, adm, 1);
+    CHECK(na == 0, "expected rejection when residual wait exceeds fg_wait budget");
+
+    TriPiStreamPolicyStats st;
+    tripi_stream_policy_get_stats(pol, &st);
+    CHECK(st.reject_fg_wait_budget == 1, "expected reject_fg_wait_budget == 1, got %llu",
+          (unsigned long long)st.reject_fg_wait_budget);
+    CHECK(st.active_lookahead_depth < cfg.max_lookahead_layers,
+          "expected lookahead depth to throttle from %d, got %d",
+          cfg.max_lookahead_layers, st.active_lookahead_depth);
+
+    // (b) Healthy residual wait, but high eviction pressure + low candidate prob -> cost-benefit reject
+    ss.prefetch_residual_wait_ns = 50000000ULL; // 5% (within budget)
+    ss.prefetch_wasted = 150;
+    ss.quarantine_drops = 50;
+    tripi_stream_policy_sync_stats(pol, &ss, 0.65);
+
+    TriPiPrefetchCandidate low_c = { 2, 7, 1, 0.25f };
+    na = tripi_stream_policy_admit(pol, &low_c, 1, adm, 1);
+    CHECK(na == 0, "expected cost-benefit rejection for low-prob candidate under eviction pressure");
+    tripi_stream_policy_get_stats(pol, &st);
+    CHECK(st.reject_cost_benefit == 1, "expected reject_cost_benefit == 1, got %llu",
+          (unsigned long long)st.reject_cost_benefit);
+
+    tripi_stream_policy_destroy(pol);
+}
+
+/* ----------------------------------------------------------------------------
+ * 4. High-hit regime (Qwen3.8 Flash: 96.9% hit rate, 5.26% I/O stall)
+ *    Must NOT over-prefetch or regress.
+ * ---------------------------------------------------------------------------- */
+static void test_high_hit_regime_qwen38_flash(void) {
+    TriPiStreamPolicyConfig cfg;
+    tripi_stream_policy_config_default(&cfg, TRIPI_STREAM_MODEL_MOE, 40, 128, 8, 2u * 1024u * 1024u);
+    cfg.reprobe_interval = 64;
+
+    TriPiStreamPolicy *pol = tripi_stream_policy_create(&cfg);
+    CHECK(pol != NULL, "policy create failed");
+
+    // Exact Qwen3.8 Flash numbers from bench/qwen38_flash_next_streaming_results.json
+    TriPiStreamStats ss;
+    memset(&ss, 0, sizeof(ss));
+    ss.cache_hits = 9690;
+    ss.cache_misses = 310;
+    ss.io_stall_ns = 310ULL * 400000ULL;
+    ss.qd_sum = 400;
+    ss.qd_samples = 310;
+    tripi_stream_policy_sync_stats(pol, &ss, 0.0526);
+
+    int admitted_total = 0;
+    for (int step = 0; step < 32; step++) {
+        for (int l = 0; l < 39; l++) {
+            TriPiPrefetchCandidate cands[4];
+            for (int k = 0; k < 4; k++) {
+                cands[k].target_layer = l + 1;
+                cands[k].expert_id = (step + k) % 128;
+                cands[k].lookahead_dist = 1;
+                cands[k].est_prob = 0.85f;
+            }
+            TriPiPrefetchCandidate adm[4];
+            admitted_total += tripi_stream_policy_admit(pol, cands, 4, adm, 4);
+        }
+    }
+
+    TriPiStreamPolicyStats st;
+    tripi_stream_policy_get_stats(pol, &st);
+    CHECK(st.active_lookahead_depth == 0, "expected lookahead depth 0 in high-hit regime, got %d",
+          st.active_lookahead_depth);
+    CHECK(st.reject_high_hit > 4000, "expected >4000 high-hit rejections, got %llu",
+          (unsigned long long)st.reject_high_hit);
+    // Only occasional periodic re-probes (or 0 if net benefit <= 0 at 3.1% miss rate)
+    CHECK(admitted_total <= 100, "high-hit regime over-prefetched: %d", admitted_total);
+    CHECK(st.reprobes_issued <= 100, "too many reprobes: %llu", (unsigned long long)st.reprobes_issued);
+
+    tripi_stream_policy_destroy(pol);
+}
+
+/* ----------------------------------------------------------------------------
+ * 5. I/O-stall regime (GPT-OSS: 73.3% hit rate, 72.8% I/O stall, QD ~1.95)
+ *    Admits multi-layer speculative prefetches (l+1, l+2, l+3) within budget.
+ * ---------------------------------------------------------------------------- */
+static void test_io_stall_regime_gptoss_multilayer(void) {
+    const int NL = 36, NE = 128, TOPK = 4;
+    const uint32_t EXP_B = 13u * 1024u * 1024u; // ~13 MiB MXFP4 expert
+
+    TriPiStreamPolicyConfig cfg;
+    tripi_stream_policy_config_default(&cfg, TRIPI_STREAM_MODEL_GPTOSS, NL, NE, TOPK, EXP_B);
+    cfg.max_lookahead_layers = 3;
+    cfg.max_read_amp_ratio = 0.35;
+    cfg.target_qd = 8;
+
+    TriPiStreamPolicy *pol = tripi_stream_policy_create(&cfg);
+    CHECK(pol != NULL, "policy create failed");
+
+    // Build a high-confidence offline transition table: expert e at layer l -> {e, e+1} at layer l+1
+    TriPiStreamTransitionEntry *tt = (TriPiStreamTransitionEntry *)calloc(
+        (size_t)(NL - 1) * (size_t)NE * 2u, sizeof(TriPiStreamTransitionEntry)
+    );
+    CHECK(tt != NULL, "alloc tt failed");
+    for (int l = 0; l < NL - 1; l++) {
+        for (int e = 0; e < NE; e++) {
+            size_t idx = ((size_t)l * (size_t)NE + (size_t)e) * 2u;
+            tt[idx + 0].expert_id = (uint16_t)((e + 1) % NE);
+            tt[idx + 0].prob_q15  = (uint16_t)(0.92 * 32768.0);
+            tt[idx + 1].expert_id = (uint16_t)((e + 2) % NE);
+            tt[idx + 1].prob_q15  = (uint16_t)(0.88 * 32768.0);
+        }
+    }
+    CHECK(tripi_stream_policy_set_transition_table(pol, tt, NL, NE, 2, 8192) == 0, "set_tt failed");
+    free(tt);
+
+    // Sync exact GPT-OSS plain_pf0 regime stats
+    TriPiStreamStats ss;
+    memset(&ss, 0, sizeof(ss));
+    ss.cache_hits = 7334;
+    ss.cache_misses = 2666;
+    ss.io_stall_ns = 2666ULL * 3000000ULL; // ~3 ms/miss
+    ss.qd_sum = 1950;
+    ss.qd_samples = 1000;
+    tripi_stream_policy_sync_stats(pol, &ss, 0.7277);
+
+    int dist_counts[TRIPI_STREAM_POLICY_MAX_LOOKAHEAD + 1] = {0};
+    for (int tok = 0; tok < 4; tok++) {
+        for (int l = 0; l < NL; l++) {
+            int base = (tok * 7 + l) % NE;
+            int32_t ids[4] = { base, (base + 1) % NE, (base + 2) % NE, (base + 3) % NE };
+            TriPiRouteEvent ev = { l, tok, 4, 1, ids, NULL, 0 };
+            tripi_stream_policy_observe_route(pol, &ev);
+
+            if (l + 1 < NL) {
+                int32_t early_ids[4] = { (base + 1) % NE, (base + 2) % NE, (base + 3) % NE, (base + 4) % NE };
+                float early_p[4] = { 0.90f, 0.88f, 0.85f, 0.82f };
+                TriPiPrefetchCandidate adm[24];
+                int na = tripi_stream_policy_plan_lookahead(
+                    pol, l, ids, 4, early_ids, early_p, 4, adm, 24
+                );
+                for (int i = 0; i < na; i++) {
+                    if (adm[i].lookahead_dist >= 1 && adm[i].lookahead_dist <= TRIPI_STREAM_POLICY_MAX_LOOKAHEAD) {
+                        dist_counts[adm[i].lookahead_dist]++;
+                    }
+                }
+            }
+        }
+    }
+
+    TriPiStreamPolicyStats st;
+    tripi_stream_policy_get_stats(pol, &st);
+    CHECK(st.active_lookahead_depth == 3, "expected lookahead depth 3 in GPT-OSS regime, got %d",
+          st.active_lookahead_depth);
+    CHECK(dist_counts[1] > 0, "expected d=1 prefetches admitted");
+    CHECK(dist_counts[2] > 0, "expected d=2 multi-layer prefetches admitted, got %d", dist_counts[2]);
+    CHECK(dist_counts[3] > 0, "expected d=3 multi-layer prefetches admitted, got %d", dist_counts[3]);
+    CHECK(st.prefetch_precision > 0.70, "expected high precision >0.70, got %.3f", st.prefetch_precision);
+    CHECK(fabs(st.achieved_qd - 1.95) < 1e-6, "expected synced achieved_qd 1.95, got %.3f", st.achieved_qd);
+
+    // Total admitted bytes must stay strictly within read-amp budget of demand
+    double max_allowed_b = (double)(2666ULL * EXP_B + cfg.bootstrap_demand_bytes) * cfg.max_read_amp_ratio;
+    CHECK((double)st.admitted_prefetch_bytes <= max_allowed_b + (double)EXP_B,
+          "admitted bytes %llu exceeded budget %.0f",
+          (unsigned long long)st.admitted_prefetch_bytes, max_allowed_b);
+
+    tripi_stream_policy_destroy(pol);
+}
+
+/* ----------------------------------------------------------------------------
+ * 6. Model-specific PLE cache sizing & prewarming admission
+ * ---------------------------------------------------------------------------- */
+static void test_ple_cache_admission(void) {
+    // (a) Qwen4 resident mode: 256 MiB cache -> +0.52 GiB RSS for 0.3% warm prefill gain -> REJECT
+    TriPiPlePolicyInput pin;
+    TriPiPlePolicyDecision dec;
+    memset(&pin, 0, sizeof(pin));
+    pin.model_kind = TRIPI_STREAM_MODEL_QWEN4;
+    pin.is_resident_mode = 1;
+    pin.ple_table_bytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+    pin.ple_row_bytes = 2048;
+    pin.requested_cache_bytes = 256ULL * 1024ULL * 1024ULL;
+    pin.available_ram_bytes = 18ULL * 1024ULL * 1024ULL * 1024ULL;
+    pin.expected_ple_io_stall_frac = 0.003;
+    pin.rss_overhead_factor = 2.0;
+    pin.min_speedup_per_gib = 0.02;
+    pin.force_enable = 0;
+
+    tripi_stream_policy_recommend_ple(&pin, &dec);
+    CHECK(dec.admit_cache == 0, "resident Qwen4 256 MiB PLE cache should be rejected");
+    CHECK(dec.recommended_cache_bytes == 0, "expected 0 recommended bytes");
+    CHECK(dec.admit_prewarm == 0, "expected no prewarm");
+    CHECK(strcmp(dec.reason, "resident_low_roi") == 0, "unexpected reason: %s", dec.reason);
+
+    // (b) Explicit force_enable overrides rejection
+    pin.force_enable = 1;
+    tripi_stream_policy_recommend_ple(&pin, &dec);
+    CHECK(dec.admit_cache == 1, "force_enable should admit cache");
+    CHECK(dec.recommended_cache_bytes == 256ULL * 1024ULL * 1024ULL, "expected 256 MiB");
+    CHECK(strcmp(dec.reason, "forced") == 0, "unexpected reason: %s", dec.reason);
+
+    // (c) Streaming mode with 15% PLE I/O stall -> ADMIT + PREWARM
+    pin.force_enable = 0;
+    pin.is_resident_mode = 0;
+    pin.expected_ple_io_stall_frac = 0.15;
+    tripi_stream_policy_recommend_ple(&pin, &dec);
+    CHECK(dec.admit_cache == 1, "streaming high-PLE-stall should admit cache");
+    CHECK(dec.recommended_cache_bytes == 256ULL * 1024ULL * 1024ULL, "expected 256 MiB");
+    CHECK(dec.admit_prewarm == 1 && dec.prewarm_rows > 0, "expected prewarm enabled");
+    CHECK(strcmp(dec.reason, "admitted") == 0, "unexpected reason: %s", dec.reason);
+}
+
+/* ----------------------------------------------------------------------------
+ * 7. End-to-end integration with real TriPiStreamStore (CRC32C + multi-layer)
+ * ---------------------------------------------------------------------------- */
+static void test_end_to_end_with_stream_store(void) {
+    const int NL = 8, NE = 16, TOPK = 2;
+    const uint32_t EXP_B = 4096u;
+    const int total_exps = NL * NE;
+
+    char tmpl[] = "/tmp/tripi_w10_store_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0, "mkstemp failed");
+    unlink(tmpl);
+
+    // Write deterministic expert payloads with valid CRC32C
+    uint8_t *buf = (uint8_t *)malloc(EXP_B);
+    TriPiExpertDesc *descs = (TriPiExpertDesc *)calloc((size_t)total_exps, sizeof(TriPiExpertDesc));
+    CHECK(buf != NULL && descs != NULL, "alloc failed");
+
+    for (int l = 0; l < NL; l++) {
+        for (int e = 0; e < NE; e++) {
+            int idx = l * NE + e;
+            memset(buf, (uint8_t)((l * 17 + e * 31) & 0xFF), EXP_B);
+            ssize_t wr = pwrite(fd, buf, EXP_B, (off_t)idx * (off_t)EXP_B);
+            CHECK(wr == (ssize_t)EXP_B, "pwrite failed");
+
+            descs[idx].fd_gate = fd;
+            descs[idx].fd_up = -1;
+            descs[idx].fd_down = -1;
+            descs[idx].off_bundle = (uint64_t)idx * EXP_B;
+            descs[idx].aligned_bytes = EXP_B;
+            descs[idx].total_bytes = EXP_B;
+            descs[idx].off_gate = 0;
+            descs[idx].gate_bytes = EXP_B;
+            descs[idx].crc32c = tripi_crc32c(0, buf, EXP_B);
+            descs[idx].flags = TRIPI_EXP_FLAG_CONTIGUOUS;
+        }
+    }
+    free(buf);
+
+    TriPiStreamConfig scfg;
+    memset(&scfg, 0, sizeof(scfg));
+    scfg.n_layers = NL;
+    scfg.n_experts = NE;
+    scfg.max_expert_bytes = EXP_B;
+    scfg.cache_budget_bytes = (uint64_t)(total_exps / 2) * EXP_B; // 50% cache -> forces misses
+    scfg.staging_bytes = 16ULL * EXP_B;
+    scfg.io_backend = TRIPI_STREAM_IO_PREAD_BUFFERED;
+    scfg.io_queue_depth = 16;
+    scfg.verify_crc32c = 1;
+    scfg.quarantine_pct = 25;
+
+    TriPiStreamStore *store = tripi_stream_create(&scfg);
+    CHECK(store != NULL, "tripi_stream_create failed");
+    CHECK(tripi_stream_set_descs(store, descs, total_exps) == 0, "set_descs failed");
+    free(descs);
+
+    TriPiStreamPolicyConfig pcfg;
+    tripi_stream_policy_config_default(&pcfg, TRIPI_STREAM_MODEL_GPTOSS, NL, NE, TOPK, EXP_B);
+    pcfg.max_lookahead_layers = 3;
+    pcfg.max_read_amp_ratio = 0.50;
+    pcfg.bootstrap_demand_bytes = 32ULL * EXP_B;
+    TriPiStreamPolicy *pol = tripi_stream_policy_create(&pcfg);
+    CHECK(pol != NULL, "policy create failed");
+
+    // Run 6 decode tokens across 8 layers with predictable chain e -> (e+1)%NE
+    for (int tok = 0; tok < 6; tok++) {
+        for (int l = 0; l < NL; l++) {
+            int32_t eids[2] = { (tok * 3 + l) % NE, (tok * 3 + l + 1) % NE };
+            TriPiRouteEvent ev = { l, tok, 2, 1, eids, NULL, 0 };
+            tripi_stream_policy_observe_route(pol, &ev);
+
+            TriPiExpertView views[2];
+            int n_hits = 0;
+            CHECK(tripi_stream_begin_batch(store, l, eids, 2, 0, views, &n_hits) == 0,
+                  "begin_batch failed");
+
+            if (l + 1 < NL) {
+                TriPiStreamStats ss;
+                tripi_stream_get_stats(store, &ss);
+                tripi_stream_policy_sync_stats(pol, &ss, 0.65);
+
+                int32_t early[2] = { (tok * 3 + l + 1) % NE, (tok * 3 + l + 2) % NE };
+                float ep[2] = { 0.90f, 0.90f };
+                TriPiPrefetchCandidate adm[16];
+                int na = tripi_stream_policy_plan_lookahead(pol, l, eids, 2, early, ep, 2, adm, 16);
+                for (int d = 1; d <= 3 && l + d < NL; d++) {
+                    int32_t lid[8];
+                    int nl_c = 0;
+                    for (int i = 0; i < na && nl_c < 8; i++) {
+                        if (adm[i].target_layer == l + d) lid[nl_c++] = adm[i].expert_id;
+                    }
+                    if (nl_c > 0) tripi_stream_prefetch(store, l + d, lid, nl_c, 1);
+                }
+            }
+
+            if (n_hits < 2) {
+                CHECK(tripi_stream_wait_batch(store, views, 2) == 0, "wait_batch failed");
+            }
+            for (int j = 0; j < 2; j++) {
+                uint8_t expect = (uint8_t)((l * 17 + eids[j] * 31) & 0xFF);
+                CHECK(views[j].gate != NULL && views[j].gate[0] == expect,
+                      "payload mismatch at l=%d e=%d", l, eids[j]);
+            }
+            tripi_stream_release_batch(store, views, 2);
+        }
+    }
+
+    TriPiStreamStats ss;
+    tripi_stream_get_stats(store, &ss);
+    tripi_stream_policy_sync_stats(pol, &ss, 0.65);
+    TriPiStreamPolicyStats ps;
+    tripi_stream_policy_get_stats(pol, &ps);
+
+    CHECK(ss.checksum_errors == 0 && ss.io_errors == 0, "store errors: crc=%llu io=%llu",
+          (unsigned long long)ss.checksum_errors, (unsigned long long)ss.io_errors);
+    CHECK(ps.admit_accepted > 0, "expected admitted prefetches in e2e store test");
+    CHECK(ps.prefetch_precision > 0.70, "expected high precision in e2e store test, got %.3f",
+          ps.prefetch_precision);
+
+    tripi_stream_policy_destroy(pol);
+    tripi_stream_destroy(store);
+    close(fd);
+}
+
+int main(void) {
+    printf("Running W10 stream policy unit tests...\n");
+    RUN_TEST(test_observer_transition_and_precision_recall);
+    RUN_TEST(test_read_amp_budget_gating);
+    RUN_TEST(test_fg_wait_and_eviction_cost_gating);
+    RUN_TEST(test_high_hit_regime_qwen38_flash);
+    RUN_TEST(test_io_stall_regime_gptoss_multilayer);
+    RUN_TEST(test_ple_cache_admission);
+    RUN_TEST(test_end_to_end_with_stream_store);
+
+    if (g_tests_failed == 0) {
+        printf("ALL PASS (%d/%d tests)\n", g_tests_run, g_tests_run);
+        return 0;
+    }
+    fprintf(stderr, "FAILED (%d failures across %d tests)\n", g_tests_failed, g_tests_run);
+    return 1;
+}
