@@ -61,6 +61,19 @@ void tripi_anima_config_default(TriPiAnimaGenConfig *cfg) {
     cfg->sampler         = TRIPI_ANIMA_SAMPLER_EULER;
     cfg->quant           = TRIPI_ANIMA_QUANT_Q8;
     cfg->teacache_thresh = 0.0f;
+    /* W8: Opt-in quality-guarded TeaCache threshold (default 0.0 = off).
+     * TRIPI_ANIMA_TEACACHE=auto selects conservative 0.10; explicit floats clamp to [0.0, 0.35]. */
+    const char *tc_env = getenv("TRIPI_ANIMA_TEACACHE");
+    if (tc_env && tc_env[0]) {
+        if (strcmp(tc_env, "auto") == 0 || strcmp(tc_env, "AUTO") == 0) {
+            cfg->teacache_thresh = 0.10f;
+        } else {
+            float v = strtof(tc_env, NULL);
+            if (v < 0.0f) v = 0.0f;
+            if (v > 0.35f) v = 0.35f;
+            cfg->teacache_thresh = v;
+        }
+    }
     cfg->use_npu         = true;
     cfg->use_gpu         = true;
     cfg->vae_tiling      = false;
