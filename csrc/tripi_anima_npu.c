@@ -170,21 +170,29 @@ static void *anima_wbuf_loader(void *arg) {
 }
 
 static void anima_dc_clean(const void *ptr, size_t nbytes) {
+#if defined(__aarch64__)
     uintptr_t p = (uintptr_t)ptr & ~(uintptr_t)63u;
     uintptr_t end = (uintptr_t)ptr + nbytes;
     for (; p < end; p += 64u) {
         __asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
     }
     __asm__ volatile("dsb sy" ::: "memory");
+#else
+    (void)ptr; (void)nbytes;
+#endif
 }
 
 static void anima_dc_inval(void *ptr, size_t nbytes) {
+#if defined(__aarch64__)
     uintptr_t p = (uintptr_t)ptr & ~(uintptr_t)63u;
     uintptr_t end = (uintptr_t)ptr + nbytes;
     for (; p < end; p += 64u) {
         __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
     }
     __asm__ volatile("dsb sy" ::: "memory");
+#else
+    (void)ptr; (void)nbytes;
+#endif
 }
 
 static int anima_run_graph(TriPiNpuAnima *npu, int layer, int mat_idx, int tile_m) {
@@ -199,12 +207,7 @@ static int anima_run_graph(TriPiNpuAnima *npu, int layer, int mat_idx, int tile_
         }
     }
     if (!gd) return -2;
-    for (uint32_t j = 0; j < gd->n_jobs; j++) {
-        const TriPiNpuJobDesc *jb = &npu->jobs[gd->job_first + j];
-        int rc = dev_submit_and_wait(&npu->dev, jb->tcb_bid, jb->tcb_off, jb->ntasks);
-        if (rc != 0) return rc;
-    }
-    return 0;
+    return tripi_npu_dev_run_jobs_dag(&npu->dev, &npu->jobs[gd->job_first], gd->n_jobs, NULL);
 }
 
 static void *anima_worker_loop(void *arg) {
@@ -279,53 +282,14 @@ TriPiNpuAnima *tripi_npu_anima_open(const char *npu_cache_dir, char *err_buf, si
 
     TriPiNpuAnima *npu = (TriPiNpuAnima *)calloc(1, sizeof(TriPiNpuAnima));
     if (!npu) { munmap(mm, (size_t)st.st_size); return NULL; }
+    tripi_npu_dev_init(&npu->dev, NULL);
     npu->hdr = h;
-    npu->dev.fd = -1;
-    npu->dev.dma_lat_fd = -1;
-    npu->dev.slot_bytes = h.pack_bytes;
     pthread_mutex_init(&npu->mu, NULL);
     pthread_cond_init(&npu->cv_go, NULL);
     pthread_cond_init(&npu->cv_done, NULL);
 
     if (dev_open_aipu(&npu->dev, err_buf, err_cap) != 0) goto fail;
-
-    for (int s = 0; s < TRIPI_NPU_MAX_SLOTS; s++) {
-        struct aipu_slot_req sr;
-        memset(&sr, 0, sizeof(sr));
-        sr.bytes = h.pack_bytes;
-        if (xioctl(npu->dev.fd, AIPU_IOCTL_SLOT_ALLOC, &sr) < 0 || !dev_pa_in_asid0(&npu->dev, sr.pa, h.pack_bytes)) {
-            if (sr.id) { __u64 sid = sr.id; xioctl(npu->dev.fd, AIPU_IOCTL_SLOT_FREE, &sid); }
-            set_err(err_buf, err_cap, "SLOT_ALLOC(%llu) failed", (unsigned long long)h.pack_bytes);
-            goto fail;
-        }
-        npu->dev.slots[s].id = sr.id;
-        npu->dev.slots[s].pa = sr.pa;
-        npu->dev.slots[s].dev_addr = (uint32_t)(sr.pa - npu->dev.asid0);
-    }
-
-    npu->dev.wbufs = (NpuWbuf *)calloc((size_t)h.nl, sizeof(NpuWbuf));
-    npu->dev.n_wbufs = h.nl;
-    if (!npu->dev.wbufs) goto fail;
-    for (int l = 0; l < h.nl; l++) {
-        struct aipu_wbuf_req wr;
-        memset(&wr, 0, sizeof(wr));
-        wr.bytes = h.pack_bytes;
-        if (xioctl(npu->dev.fd, AIPU_IOCTL_WBUF_ALLOC, &wr) < 0) {
-            set_err(err_buf, err_cap, "WBUF_ALLOC(L%d) failed", l);
-            goto fail;
-        }
-        void *va = mmap(NULL, (size_t)h.pack_bytes, PROT_READ | PROT_WRITE, MAP_SHARED,
-                        npu->dev.fd, (off_t)(wr.mmap_offset | AIPU_WBUF_MMAP_CACHED));
-        if (va == MAP_FAILED) {
-            va = mmap(NULL, (size_t)h.pack_bytes, PROT_READ | PROT_WRITE, MAP_SHARED,
-                      npu->dev.fd, (off_t)wr.mmap_offset);
-        }
-        if (va == MAP_FAILED) { __u64 wid = wr.id; xioctl(npu->dev.fd, AIPU_IOCTL_WBUF_FREE, &wid); goto fail; }
-        npu->dev.wbufs[l].id = wr.id;
-        npu->dev.wbufs[l].va = va;
-        npu->dev.wbufs[l].bytes = h.pack_bytes;
-        npu->dev.stats.wbuf_physical_bytes += h.pack_bytes;
-    }
+    if (tripi_npu_dev_alloc_slots_and_wbufs(&npu->dev, h.nl, h.pack_bytes, err_buf, err_cap) != 0) goto fail;
 
     {
         AnimaLoadCtx lctx = { npu, npu_cache_dir, 0, PTHREAD_MUTEX_INITIALIZER, 0 };
@@ -334,10 +298,7 @@ TriPiNpuAnima *tripi_npu_anima_open(const char *npu_cache_dir, char *err_buf, si
         for (int t = 0; t < 4; t++) pthread_join(th[t], NULL);
         pthread_mutex_destroy(&lctx.mu);
         if (lctx.err != 0) { set_err(err_buf, err_cap, "Anima NPU weight load failed"); goto fail; }
-        for (int l = 0; l < h.nl; l++) {
-            munmap(npu->dev.wbufs[l].va, (size_t)npu->dev.wbufs[l].bytes);
-            npu->dev.wbufs[l].va = NULL;
-        }
+        tripi_npu_dev_unmap_wbuf_vas(&npu->dev);
     }
 
     npu->n_graphs = h.n_graphs;
