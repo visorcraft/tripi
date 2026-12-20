@@ -3209,6 +3209,7 @@ void tripi_zaya_draft_step(
     ZD.bar_sense        = 0;
     ZD.t_head_ms = ZD.t_mk_ms = 0.0;
 
+    pthread_mutex_lock(&g_cix_pool_mu);
     int8_t *sv_xq  = DF.xq_i8mm;
     float  *sv_xv  = DF.xs_vec;
     float  *sv_xu  = DF.xs_us;
@@ -3218,15 +3219,14 @@ void tripi_zaya_draft_step(
     DF.xs_us   = ZD.xs_us;
     DF.xsum_us = ZD.xsum_us;
 
-    pthread_mutex_lock(&g_cix_pool_mu);
     dispatch_pool(JOB_ZAYA_DRAFT);
     wait_pool();
-    pthread_mutex_unlock(&g_cix_pool_mu);
 
     DF.xq_i8mm = sv_xq;
     DF.xs_vec  = sv_xv;
     DF.xs_us   = sv_xu;
     DF.xsum_us = sv_xsm;
+    pthread_mutex_unlock(&g_cix_pool_mu);
 
     if (out_head_ms) *out_head_ms = ZD.t_head_ms;
     if (out_mk_ms)   *out_mk_ms   = ZD.t_mk_ms;

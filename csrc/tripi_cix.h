@@ -343,6 +343,11 @@ void tripi_gpu_shared_free(void);
 int  tripi_gpu_shared_bank_init(
     const char *spv_dir, uint32_t n_layers, uint32_t H, uint32_t FF, uint32_t max_M
 );
+/* P0-3: Atomic init + monotonic non-zero owner assignment under a single lock. */
+int  tripi_gpu_shared_bank_init_owned(
+    const char *spv_dir, uint32_t n_layers, uint32_t H, uint32_t FF, uint32_t max_M,
+    uint64_t *out_token
+);
 int  tripi_gpu_shared_bank_set_layer(
     uint32_t layer,
     const int8_t *wg_q, const uint16_t *wg_s,

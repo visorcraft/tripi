@@ -274,20 +274,36 @@ typedef struct {
     int      buffers_freed;
     int      vk_ready;
     int      vk_shutdown_deferred;
+    int      vk_shutting_down;
     int      vk_destroyed;
 } MockShbState;
 
-static int mock_shb_init(MockShbState *s) {
+static int mock_shb_init_impl(MockShbState *s, int claim_owner, uint64_t *next_owner, uint64_t *out_token) {
+    if (out_token) *out_token = 0;
     if (s->faulted) return -4;
-    if (s->ready && s->owner_token != 0) return -5;
-    s->owner_token = 0; /* P1-2: legacy unowned mode until claim_owner() */
+    if (s->ready || s->owner_token != 0 || s->vk_shutting_down) return -5;
+    uint64_t tok = 0;
+    if (claim_owner) {
+        tok = ++(*next_owner);
+        if (tok == 0) tok = ++(*next_owner);
+    }
+    s->owner_token = tok;
     s->ready = 1;
     s->vk_ready = 1;
+    if (out_token) *out_token = tok;
     return 0;
 }
 
+static int mock_shb_init(MockShbState *s) {
+    return mock_shb_init_impl(s, 0, NULL, NULL);
+}
+
+static int mock_shb_init_owned(MockShbState *s, uint64_t *next_owner, uint64_t *out_token) {
+    return mock_shb_init_impl(s, 1, next_owner, out_token);
+}
+
 static uint64_t mock_shb_claim_owner(MockShbState *s, uint64_t *next_owner) {
-    if (!s->ready || s->owner_token != 0) return 0;
+    if (!s->ready || s->owner_token != 0 || s->vk_shutting_down) return 0;
     s->owner_token = ++(*next_owner);
     return s->owner_token;
 }
@@ -302,19 +318,31 @@ static int mock_shb_wait(MockShbState *s, bool fence_ok) {
     return 0;
 }
 
-static void mock_cix_shutdown(MockShbState *s) {
+static int mock_shb_begin_shutdown(MockShbState *s) {
     if (s->owner_token != 0) {
         s->vk_shutdown_deferred = 1;
-        return;
+        return 1;
     }
+    if (s->vk_shutting_down) return 1;
+    s->vk_shutting_down = 1;
     if (s->ready) {
         s->ready = 0;
         s->buffers_freed++;
     }
+    return 0;
+}
+
+static void mock_shb_end_shutdown(MockShbState *s) {
+    s->vk_shutting_down = 0;
+}
+
+static void mock_cix_shutdown(MockShbState *s) {
+    if (mock_shb_begin_shutdown(s) != 0) return;
     if (s->vk_ready) {
         s->vk_ready = 0;
         s->vk_destroyed++;
     }
+    mock_shb_end_shutdown(s);
 }
 
 static void mock_shb_free_owned(MockShbState *s, uint64_t owner_token, bool fence_ok) {
@@ -329,8 +357,12 @@ static void mock_shb_free_owned(MockShbState *s, uint64_t owner_token, bool fenc
     s->ready = 0;
     s->owner_token = 0;
     s->buffers_freed++;
+    int run_deferred = 0;
     if (s->vk_shutdown_deferred) {
         s->vk_shutdown_deferred = 0;
+        run_deferred = 1;
+    }
+    if (run_deferred) {
         mock_cix_shutdown(s);
     }
 }
@@ -353,17 +385,21 @@ static void test_p03_p04_gpu_shared_quarantine_and_owner(void) {
     memset(&s, 0, sizeof(s));
     uint64_t next_owner = 0;
 
-    /* P1-2: Legacy init() + free() (owner_token == 0) remains 100% compatible */
+    /* P1-2 + v4 P0-3: Legacy init() stays unowned, rejects double-init (-5) without clobbering */
     assert(mock_shb_init(&s) == 0 && s.owner_token == 0);
+    assert(mock_shb_init(&s) == -5 && s.ready == 1 && s.owner_token == 0);
+    uint64_t tok_dup = 99;
+    assert(mock_shb_init_owned(&s, &next_owner, &tok_dup) == -5 && tok_dup == 0);
     mock_shb_free_global(&s, true);
     assert(s.ready == 0 && s.buffers_freed == 1);
 
-    /* Owner 1 acquires bank via init() + claim_owner(); second claim & init rejected */
-    assert(mock_shb_init(&s) == 0);
-    uint64_t tok1 = mock_shb_claim_owner(&s, &next_owner);
+    /* v4 P0-3: Atomic init_owned() assigns monotonic token under single lock; second claim/init rejected */
+    uint64_t tok1 = 0;
+    assert(mock_shb_init_owned(&s, &next_owner, &tok1) == 0);
     assert(tok1 == 1 && s.owner_token == 1);
     assert(mock_shb_claim_owner(&s, &next_owner) == 0);
     assert(mock_shb_init(&s) == -5 && s.owner_token == 1);
+    assert(mock_shb_init_owned(&s, &next_owner, &tok_dup) == -5 && tok_dup == 0 && s.owner_token == 1);
 
     /* Wrong-owner free_owned and zero-token free_owned are strict no-ops */
     mock_shb_free_owned(&s, 0, true);
@@ -377,11 +413,18 @@ static void test_p03_p04_gpu_shared_quarantine_and_owner(void) {
     /* Valid-owner free_owned releases bank cleanly AND triggers deferred Vulkan shutdown */
     mock_shb_free_owned(&s, tok1, true);
     assert(s.ready == 0 && s.owner_token == 0 && s.buffers_freed == 2);
-    assert(s.vk_ready == 0 && s.vk_destroyed == 1 && s.vk_shutdown_deferred == 0);
+    assert(s.vk_ready == 0 && s.vk_destroyed == 1 && s.vk_shutdown_deferred == 0 && s.vk_shutting_down == 0);
 
-    /* Owner 2 acquires and hits fence timeout quarantine */
-    assert(mock_shb_init(&s) == 0);
-    uint64_t tok2 = mock_shb_claim_owner(&s, &next_owner);
+    /* v4 P0-2: Mid-shutdown state blocks concurrent init_owned() (-5) and second begin_shutdown() (1) */
+    assert(mock_shb_begin_shutdown(&s) == 0 && s.vk_shutting_down == 1);
+    assert(mock_shb_begin_shutdown(&s) == 1);
+    assert(mock_shb_init_owned(&s, &next_owner, &tok_dup) == -5 && tok_dup == 0);
+    mock_shb_end_shutdown(&s);
+    assert(s.vk_shutting_down == 0);
+
+    /* Owner 2 acquires atomically and hits fence timeout quarantine */
+    uint64_t tok2 = 0;
+    assert(mock_shb_init_owned(&s, &next_owner, &tok2) == 0);
     assert(tok2 == 2 && s.owner_token == 2);
     s.in_flight = 1;
     assert(mock_shb_wait(&s, false) == -2);
@@ -391,7 +434,8 @@ static void test_p03_p04_gpu_shared_quarantine_and_owner(void) {
     mock_shb_free_owned(&s, tok2, false);
     assert(s.buffers_freed == 2 && s.faulted == 1);
     assert(mock_shb_init(&s) == -4);
-    printf("ok (p0-3/p0-4) GPU shared-bank legacy free, claim_owner, deferred shutdown, and quarantine\n");
+    assert(mock_shb_init_owned(&s, &next_owner, &tok_dup) == -4 && tok_dup == 0);
+    printf("ok (p0-2/p0-3/p0-4) GPU shared-bank atomic init_owned, begin/end_shutdown, deferred teardown, and quarantine\n");
 }
 
 /* ---- Test 5: P0-6 Gemma-4 batch last-row hidden copy & pos0 validation ---- */

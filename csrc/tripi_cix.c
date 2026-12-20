@@ -4064,10 +4064,12 @@ static void pack_q4_g128_from_q8_impl(const int8_t *wq_src, const uint16_t *ws_s
                                       const float *s_col, const float *h_diag,
                                       int N, int K, uint8_t *dst, int use_gsq) {
     if (S.pool_ready && N >= 256) {
+        pthread_mutex_lock(&g_cix_pool_mu);
         S.pk_wq = wq_src; S.pk_ws = ws_src; S.pk_scol = s_col; S.pk_hdiag = h_diag;
         S.pk_dst = dst; S.pk_N = N; S.pk_K = K; S.pk_use_gsq = use_gsq;
         dispatch_pool(JOB_PACK_Q4);
         wait_pool();
+        pthread_mutex_unlock(&g_cix_pool_mu);
         return;
     }
     pack_q4_g128_from_q8_range(wq_src, ws_src, s_col, h_diag, 0, N / 4, K, dst, use_gsq);
@@ -4076,6 +4078,7 @@ static void pack_q4_g128_from_q8_impl(const int8_t *wq_src, const uint16_t *ws_s
 void tripi_q8_0_fp32_logits(const uint8_t *emb_q8_0, const float *hn, int V, int H, float *out_logits) {
     if (!emb_q8_0 || !hn || !out_logits || V <= 0 || H <= 0 || (H & 31) != 0) return;
     if (S.pool_ready && V >= 256) {
+        pthread_mutex_lock(&g_cix_pool_mu);
         S.lq8_emb = emb_q8_0;
         S.lq8_hn  = hn;
         S.lq8_out = out_logits;
@@ -4083,6 +4086,7 @@ void tripi_q8_0_fp32_logits(const uint8_t *emb_q8_0, const float *hn, int V, int
         S.lq8_H   = H;
         dispatch_pool(JOB_LOGITS_Q8_FP32);
         wait_pool();
+        pthread_mutex_unlock(&g_cix_pool_mu);
         return;
     }
     q8_0_fp32_logits_range(emb_q8_0, hn, 0, V, H, out_logits);
@@ -4117,6 +4121,7 @@ int tripi_q8_0_fp32_topk(const uint8_t *emb_q8_0, const float *hn, int V, int H,
     }
 
     if (S.pool_ready && V >= 256) {
+        pthread_mutex_lock(&g_cix_pool_mu);
         S.lq8_emb  = emb_q8_0;
         S.lq8_hn   = hn;
         S.lq8_out  = NULL;
@@ -4138,6 +4143,7 @@ int tripi_q8_0_fp32_topk(const uint8_t *emb_q8_0, const float *hn, int V, int H,
                 n_merged += wn;
             }
         }
+        pthread_mutex_unlock(&g_cix_pool_mu);
         qsort(merged, (size_t)n_merged, sizeof(CixTopkCand), cix_cand_cmp_desc);
         int n_ret = (k < n_merged) ? k : n_merged;
         for (int i = 0; i < n_ret; i++) {
@@ -4986,6 +4992,7 @@ void tripi_head_launch(const float *h_raw, const float *w_out, float eps, int M)
         }
     }
     if (run_cpu) {
+        pthread_mutex_lock(&g_cix_pool_mu);
         S.cpu_head_t0 = now_s();
         S.head_cur_M = M;
         if (S.a520_head_mode != 0) {
@@ -5038,6 +5045,7 @@ void tripi_head_wait(int M, float *gpu_max, int32_t *gpu_id, float *cpu_max, int
                 }
             }
         }
+        pthread_mutex_unlock(&g_cix_pool_mu);
     } else {
         S.cpu_head_last_ms = 0.0;
     }
@@ -5331,6 +5339,7 @@ static VkCommandBuffer *gc_get_or_record_cbs(const TriPiChainStep *steps, int n_
 
 void tripi_chain_arm(const TriPiChainStep *steps, int n_steps,
                     volatile int32_t *req_lines, volatile int32_t *ack_word, int n_req_lines) {
+    pthread_mutex_lock(&g_cix_pool_mu);
     S.chain_steps    = steps;
     S.chain_nsteps   = n_steps;
     S.chain_req      = req_lines;
@@ -5371,12 +5380,15 @@ void tripi_chain_cancel(void) {
     __atomic_store_n(&S.chain_cancel, 1, __ATOMIC_RELEASE);
     wait_pool();
     __atomic_store_n(&S.chain_cancel, 0, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_cix_pool_mu);
 }
 
 int tripi_chain_wait(TriPiChainStats *out_stats) {
     wait_pool();
-    if (out_stats) *out_stats = S.chain_stats;
-    return S.chain_stats.err;
+    TriPiChainStats st_copy = S.chain_stats;
+    pthread_mutex_unlock(&g_cix_pool_mu);
+    if (out_stats) *out_stats = st_copy;
+    return st_copy.err;
 }
 
 int tripi_mtp_head_init(int vocab, int K, const int8_t *wq_src, const uint16_t *ws_src) {
@@ -5488,6 +5500,7 @@ void tripi_mtp_head_run(const float *x_raw, const float *w_out, float eps,
     if (S.mtp_q4) mf_quant_q8_g64(hn, K, S.mtp_xq4, S.mtp_xs4, S.mtp_xoff4);
     else          mf_quant_q8(hn, K, S.mtp_xq, S.mtp_xs);
 
+    pthread_mutex_lock(&g_cix_pool_mu);
     int hot_n = (S.mtp_hot_N > 0 && S.mtp_hot_N < S.mtp_vocab) ? S.mtp_hot_N : S.mtp_vocab;
     S.mtp_run_base = 0;
     S.mtp_run_n = hot_n;
@@ -5528,6 +5541,7 @@ void tripi_mtp_head_run(const float *x_raw, const float *w_out, float eps,
         }
         prob = (gsum > 0.0) ? (float)(1.0 / gsum) : 1.0f;
     }
+    pthread_mutex_unlock(&g_cix_pool_mu);
     *out_id   = S.mtp_vocab_ids ? S.mtp_vocab_ids[gid] : gid;
     *out_prob = prob;
     if (out_ms) *out_ms = (now_s() - S.mtp_t0) * 1e3;
@@ -5607,6 +5621,7 @@ int tripi_mtp_full_chain(int32_t start_tok, const float *h_init, int pos_P, int 
     S.mf_kv_is_f16 = kv_is_f16;
     S.mf_out_toks  = out_toks;
     S.mf_out_probs = out_probs;
+    pthread_mutex_lock(&g_cix_pool_mu);
     S.mf_n_out     = 0;
     S.mf_stop      = 0;
     int lo_loc     = pos_P - (S.mf_W_swa - 1);
@@ -5620,10 +5635,12 @@ int tripi_mtp_full_chain(int32_t start_tok, const float *h_init, int pos_P, int 
     dispatch_pool(JOB_MTP_CHAIN);
     wait_pool();
 
+    int n_out_copy = S.mf_n_out;
     if (out_kv_ms)   *out_kv_ms   = S.mf_kv_ms;
     if (out_body_ms) *out_body_ms = S.mf_body_ms;
     if (out_head_ms) *out_head_ms = S.mf_head_ms;
-    return S.mf_n_out;
+    pthread_mutex_unlock(&g_cix_pool_mu);
+    return n_out_copy;
 }
 
 double tripi_bench_gemm(const uint8_t *w_packed, int fmt, int N, int K, int M,
@@ -5707,6 +5724,7 @@ double tripi_bench_gemm(const uint8_t *w_packed, int fmt, int N, int K, int M,
         }
     }
 
+    pthread_mutex_lock(&g_cix_pool_mu);
     TriPiChainStep st = { (const int8_t *)w_packed, NULL, NULL, ct, K, 0, N, gstride, M, rt, 2, fmt, -1, 0, 0, 0, 1 };
     S.chain_steps = &st;
     // Warmup
@@ -5714,6 +5732,7 @@ double tripi_bench_gemm(const uint8_t *w_packed, int fmt, int N, int K, int M,
     double t0 = now_s();
     for (int i = 0; i < reps; i++) { dispatch_pool(JOB_BENCH_STEP); wait_pool(); }
     double dt_ms = (now_s() - t0) * 1e3 / (double)reps;
+    pthread_mutex_unlock(&g_cix_pool_mu);
 
     // Unpack ct -> out_f32 [M, N]
     for (int col = 0; col < N; col++) {
@@ -5730,11 +5749,13 @@ double tripi_bench_gemm(const uint8_t *w_packed, int fmt, int N, int K, int M,
 
 #include "tripi_dflash2.inc"
 
+static int  tripi_gpu_shared_bank_begin_shutdown(void);
+static void tripi_gpu_shared_bank_end_shutdown(void);
+
 void tripi_shutdown(void) {
-    /* P0-2: Never destroy Vulkan device/pools/state while an engine actively owns G_SHB;
-     * defer shutdown until tripi_gpu_shared_bank_free_owned() releases the active owner. */
-    if (tripi_gpu_shared_bank_owner() != 0ULL) {
-        __atomic_store_n(&g_vk_shutdown_deferred, 1, __ATOMIC_RELEASE);
+    /* P0-2: Atomically check-and-defer under g_shb_mu so no TOCTOU race can lose
+     * a deferred shutdown or allow a new bank claim mid-teardown. */
+    if (tripi_gpu_shared_bank_begin_shutdown() != 0) {
         return;
     }
     pthread_mutex_lock(&g_cix_pool_mu);
@@ -5844,6 +5865,7 @@ void tripi_shutdown(void) {
     }
     memset(&S, 0, sizeof(S));
     pthread_mutex_unlock(&g_cix_pool_mu);
+    tripi_gpu_shared_bank_end_shutdown();
 }
 
 #include "tripi_gpu_v4.inc"

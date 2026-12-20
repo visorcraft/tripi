@@ -745,6 +745,33 @@ static void v4_gpu_shared_bank_free_locked(void) {
     v4_gpu_shared_bank_destroy_locked();
 }
 
+static int g_vk_shutting_down = 0;
+
+static int tripi_gpu_shared_bank_begin_shutdown(void) {
+    pthread_mutex_lock(&g_shb_mu);
+    if (G_SHB.owner_token != 0ULL) {
+        g_vk_shutdown_deferred = 1;
+        pthread_mutex_unlock(&g_shb_mu);
+        return 1; /* Defer teardown until active owner releases G_SHB */
+    }
+    if (g_vk_shutting_down) {
+        pthread_mutex_unlock(&g_shb_mu);
+        return 1; /* Teardown already in progress on another thread */
+    }
+    g_vk_shutting_down = 1;
+    if (G_SHB.ready) {
+        v4_gpu_shared_bank_free_locked();
+    }
+    pthread_mutex_unlock(&g_shb_mu);
+    return 0;
+}
+
+static void tripi_gpu_shared_bank_end_shutdown(void) {
+    pthread_mutex_lock(&g_shb_mu);
+    g_vk_shutting_down = 0;
+    pthread_mutex_unlock(&g_shb_mu);
+}
+
 uint64_t tripi_gpu_shared_bank_owner(void) {
     pthread_mutex_lock(&g_shb_mu);
     uint64_t tok = G_SHB.owner_token;
@@ -754,7 +781,7 @@ uint64_t tripi_gpu_shared_bank_owner(void) {
 
 uint64_t tripi_gpu_shared_bank_claim_owner(void) {
     pthread_mutex_lock(&g_shb_mu);
-    if (!G_SHB.ready || G_SHB.owner_token != 0ULL) {
+    if (!G_SHB.ready || G_SHB.owner_token != 0ULL || g_vk_shutting_down) {
         pthread_mutex_unlock(&g_shb_mu);
         return 0ULL;
     }
@@ -766,15 +793,20 @@ uint64_t tripi_gpu_shared_bank_claim_owner(void) {
 }
 
 void tripi_gpu_shared_bank_free_owned(uint64_t owner_token) {
+    int run_deferred = 0;
     pthread_mutex_lock(&g_shb_mu);
     if (owner_token == 0 || !G_SHB.ready || owner_token != G_SHB.owner_token) {
         pthread_mutex_unlock(&g_shb_mu);
         return;
     }
     v4_gpu_shared_bank_free_locked();
+    if (g_vk_shutdown_deferred) {
+        g_vk_shutdown_deferred = 0;
+        run_deferred = 1;
+    }
     pthread_mutex_unlock(&g_shb_mu);
-    /* P0-2: Run deferred global CIX/Vulkan shutdown once the last active owner releases G_SHB. */
-    if (__atomic_exchange_n(&g_vk_shutdown_deferred, 0, __ATOMIC_ACQ_REL) != 0) {
+    /* P0-2: Run deferred global CIX/Vulkan shutdown once the active owner releases G_SHB. */
+    if (run_deferred) {
         tripi_shutdown();
     }
 }
@@ -790,11 +822,14 @@ void tripi_gpu_shared_bank_free(void) {
     pthread_mutex_unlock(&g_shb_mu);
 }
 
-int tripi_gpu_shared_bank_init(
-    const char *spv_dir, uint32_t n_layers, uint32_t H, uint32_t FF, uint32_t max_M
+static int v4_gpu_shared_bank_init_impl(
+    const char *spv_dir, uint32_t n_layers, uint32_t H, uint32_t FF, uint32_t max_M,
+    int claim_owner, uint64_t *out_token
 ) {
+    if (out_token) *out_token = 0ULL;
     if (!spv_dir || n_layers == 0 || n_layers > G_SHB_MAX_LAYERS) return -1;
     if (H == 0 || FF == 0 || (H % 32u) != 0 || (FF % 32u) != 0 || max_M == 0) return -1;
+    if (claim_owner && !out_token) return -1;
     if (ensure_vk_init() != 0) return -2;
 
     TriPiGpuCaps caps;
@@ -805,9 +840,10 @@ int tripi_gpu_shared_bank_init(
         pthread_mutex_unlock(&g_shb_mu);
         return -4; /* Quarantined after prior GPU timeout/fault */
     }
-    if (G_SHB.ready && G_SHB.owner_token != 0) {
+    /* P0-3: Reject if already ready (owned or unowned) or shutting down; never overwrite live Vulkan handles. */
+    if (G_SHB.ready || G_SHB.owner_token != 0ULL || g_vk_shutting_down) {
         pthread_mutex_unlock(&g_shb_mu);
-        return -5; /* Already owned by another active engine; refuse to clobber */
+        return -5;
     }
     G_SHB.n_layers = n_layers; G_SHB.H = H; G_SHB.FF = FF; G_SHB.max_M = max_M;
 
@@ -949,11 +985,16 @@ int tripi_gpu_shared_bank_init(
     if (vkCreateFence(S.dev, &fci, NULL, &G_SHB.fence) != VK_SUCCESS) {
         goto init_fail;
     }
-    /* P1-2: Start unowned (owner_token = 0) so legacy init()+free() callers stay 100% compatible;
-     * multi-engine callers invoke tripi_gpu_shared_bank_claim_owner() after init(). */
-    G_SHB.owner_token = 0;
+    /* P0-3 / P1-2: Legacy init() stays unowned (owner_token=0); init_owned() atomically assigns a non-zero token. */
+    uint64_t tok = 0ULL;
+    if (claim_owner) {
+        tok = ++g_shb_next_owner;
+        if (tok == 0ULL) tok = ++g_shb_next_owner;
+    }
+    G_SHB.owner_token = tok;
     G_SHB.faulted = 0;
     G_SHB.ready = 1;
+    if (out_token) *out_token = tok;
     pthread_mutex_unlock(&g_shb_mu);
     return 0;
 
@@ -962,6 +1003,19 @@ init_fail:
     v4_gpu_shared_bank_destroy_locked();
     pthread_mutex_unlock(&g_shb_mu);
     return -1;
+}
+
+int tripi_gpu_shared_bank_init(
+    const char *spv_dir, uint32_t n_layers, uint32_t H, uint32_t FF, uint32_t max_M
+) {
+    return v4_gpu_shared_bank_init_impl(spv_dir, n_layers, H, FF, max_M, 0, NULL);
+}
+
+int tripi_gpu_shared_bank_init_owned(
+    const char *spv_dir, uint32_t n_layers, uint32_t H, uint32_t FF, uint32_t max_M,
+    uint64_t *out_token
+) {
+    return v4_gpu_shared_bank_init_impl(spv_dir, n_layers, H, FF, max_M, 1, out_token);
 }
 
 static int v4_gpu_shared_bank_set_layer_impl(

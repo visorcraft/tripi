@@ -81,10 +81,11 @@ typedef struct {
 } GpuHeadState;
 
 /* Optional Mali-G720 GPU M=1 Shared-Expert Bank loaded dynamically from libtripi_cix.so (W3a/W5b) */
-typedef int  (*cix_shared_bank_init_fn)(const char *, uint32_t, uint32_t, uint32_t, uint32_t);
-typedef int  (*cix_shared_bank_set_f32s_fn)(uint32_t, const int8_t *, const float *,
-                                            const int8_t *, const float *,
-                                            const int8_t *, const float *, const float *);
+typedef int      (*cix_shared_bank_init_fn)(const char *, uint32_t, uint32_t, uint32_t, uint32_t);
+typedef int      (*cix_shared_bank_init_owned_fn)(const char *, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t *);
+typedef int      (*cix_shared_bank_set_f32s_fn)(uint32_t, const int8_t *, const float *,
+                                                const int8_t *, const float *,
+                                                const int8_t *, const float *, const float *);
 typedef int      (*cix_shared_bank_submit_fn)(int, const float *, int);
 typedef int      (*cix_shared_bank_wait_add_fn)(int, float *);
 typedef void     (*cix_shared_bank_free_fn)(void);
@@ -94,6 +95,7 @@ typedef void     (*cix_shared_bank_free_owned_fn)(uint64_t);
 typedef struct {
     void                         *dl;
     cix_shared_bank_init_fn       bank_init;
+    cix_shared_bank_init_owned_fn bank_init_owned;
     cix_shared_bank_set_f32s_fn   bank_set_layer_f32s;
     cix_shared_bank_submit_fn     bank_submit;
     cix_shared_bank_wait_add_fn   bank_wait_add;

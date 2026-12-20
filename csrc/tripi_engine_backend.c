@@ -312,6 +312,7 @@ int tripi_eng_init_gpu_shared(TriPiEngine *eng) {
     memset(gs, 0, sizeof(*gs));
     gs->dl                  = dl;
     gs->bank_init           = (cix_shared_bank_init_fn)dlsym(dl, "tripi_gpu_shared_bank_init");
+    gs->bank_init_owned     = (cix_shared_bank_init_owned_fn)dlsym(dl, "tripi_gpu_shared_bank_init_owned");
     gs->bank_set_layer_f32s = (cix_shared_bank_set_f32s_fn)dlsym(dl, "tripi_gpu_shared_bank_set_layer_f32s");
     gs->bank_submit         = (cix_shared_bank_submit_fn)dlsym(dl, "tripi_gpu_shared_bank_submit");
     gs->bank_wait_add       = (cix_shared_bank_wait_add_fn)dlsym(dl, "tripi_gpu_shared_bank_wait_add");
@@ -319,19 +320,36 @@ int tripi_eng_init_gpu_shared(TriPiEngine *eng) {
     gs->bank_owner          = (cix_shared_bank_owner_fn)dlsym(dl, "tripi_gpu_shared_bank_claim_owner");
     if (!gs->bank_owner) gs->bank_owner = (cix_shared_bank_owner_fn)dlsym(dl, "tripi_gpu_shared_bank_owner");
     gs->bank_free_owned     = (cix_shared_bank_free_owned_fn)dlsym(dl, "tripi_gpu_shared_bank_free_owned");
-    if (!gs->bank_init || !gs->bank_set_layer_f32s || !gs->bank_submit || !gs->bank_wait_add || !gs->bank_free) {
+    if ((!gs->bank_init_owned && !gs->bank_init) || !gs->bank_set_layer_f32s ||
+        !gs->bank_submit || !gs->bank_wait_add || !gs->bank_free) {
         dlclose(dl);
         memset(gs, 0, sizeof(*gs));
         return -1;
     }
 
-    /* M=1 ONLY: allocate activation scratch for max_M = 1 so prefill/verify never touch GPU shared bank */
-    if (gs->bank_init(sdir, (uint32_t)nl, (uint32_t)H, (uint32_t)sff, 1u) != 0) {
-        dlclose(dl);
-        memset(gs, 0, sizeof(*gs));
-        return -1;
+    /* M=1 ONLY: allocate activation scratch for max_M = 1 so prefill/verify never touch GPU shared bank.
+     * P0-3: Prefer atomic init_owned() so init + owner assignment execute under one lock. */
+    if (gs->bank_init_owned) {
+        if (gs->bank_init_owned(sdir, (uint32_t)nl, (uint32_t)H, (uint32_t)sff, 1u, &gs->owner_token) != 0 ||
+            gs->owner_token == 0ULL) {
+            dlclose(dl);
+            memset(gs, 0, sizeof(*gs));
+            return -1;
+        }
+    } else {
+        if (gs->bank_init(sdir, (uint32_t)nl, (uint32_t)H, (uint32_t)sff, 1u) != 0) {
+            dlclose(dl);
+            memset(gs, 0, sizeof(*gs));
+            return -1;
+        }
+        gs->owner_token = gs->bank_owner ? gs->bank_owner() : 0ULL;
+        if (gs->bank_owner && gs->owner_token == 0ULL) {
+            gs->bank_free();
+            dlclose(dl);
+            memset(gs, 0, sizeof(*gs));
+            return -1;
+        }
     }
-    gs->owner_token = gs->bank_owner ? gs->bank_owner() : 0ULL;
 
     int8_t *wg_q = (int8_t *)tripi_eng_aligned64_alloc((size_t)sff * (size_t)H);
     float  *wg_s = (float  *)tripi_eng_aligned64_alloc((size_t)sff * (size_t)(H / 32) * sizeof(float));
