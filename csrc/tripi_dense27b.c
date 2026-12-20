@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 
 #include "tripi_dense27b.h"
+#include "tripi_placement.h"
 #include "tripi_v2.h"
 
 #include <stdarg.h>
@@ -123,7 +124,20 @@ TriPiDense27BRunner *tripi_dense27b_open(
             }
             /* Very deep models (>=80 layers, e.g. Quokka-40B) must stay on NPU at M=1 to avoid faulting
              * NPU-owned GGUF weight pages into RAM on 32 GB boards. */
-            r->m1_use_cpu = (model_nl < 80) && ((r->info.fmt == TRIPI_NPU_DENSE_FMT_TERN) || sub4_ffn);
+            bool legacy_m1_cpu = (model_nl < 80) && ((r->info.fmt == TRIPI_NPU_DENSE_FMT_TERN) || sub4_ffn);
+            if (tripi_placement_resolve_mode() != TRIPI_PLACE_MODE_OFF) {
+                const char *arch = tripi_gguf_get_str(gguf, "general.architecture", NULL);
+                TriPiWeightFmt wfmt = tripi_placement_classify_ggml_type(
+                    g0 ? g0->ggml_type : 0, r->info.fmt == TRIPI_NPU_DENSE_FMT_TERN);
+                TriPiPlacementCandidate dec_c;
+                if (arch && tripi_placement_static_lookup(arch, wfmt, model_nl, true, false, TRIPI_PHASE_DECODE, &dec_c)) {
+                    r->m1_use_cpu = (model_nl < 80) && !dec_c.use_npu;
+                } else {
+                    r->m1_use_cpu = legacy_m1_cpu;
+                }
+            } else {
+                r->m1_use_cpu = legacy_m1_cpu;
+            }
         }
     }
     int cur_nt = tripi_v2_get_active_threads();

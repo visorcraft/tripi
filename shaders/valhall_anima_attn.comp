@@ -3,11 +3,11 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
-// TriPi v1.7: Mali-G720 (Valhall) Zero-Spill Head-Major FP16 Flash-Attention.
-// Layout: Q, K, V are head-major [head_count, M, HD] as f16vec4 (contiguous 256B/token).
-// 16-lane subgroup per (query, head): only 4 vec4 regs -> ZERO TLS register spill on PanVK,
-// native Valhall exp2(), supports cooperative GPU+CPU head-split via first_head/head_count.
-layout(local_size_x = 16) in;
+// TriPi W8: Mali-G720 (Valhall) 4-Warp Shared-KV Tiled FP16 Flash-Attention.
+// Layout: Q, K, V are head-major [head_count, M, HD=128] as f16vec4 (contiguous 256B/token).
+// 4 warps (64 threads) per workgroup share a TILE_KV=4 K/V tile in workgroup shared memory
+// (2 KiB total -> max occupancy, zero TLS register spill, 4x DRAM K/V bandwidth reduction).
+layout(local_size_x = 16, local_size_y = 4) in;
 
 layout(std430, binding = 0) readonly  buffer QBuf { f16vec4 q_v4[]; };
 layout(std430, binding = 1) readonly  buffer KBuf { f16vec4 k_v4[]; };
@@ -23,38 +23,60 @@ layout(push_constant) uniform PC {
     uint  first_head;
 };
 
+shared f16vec4 s_k[4][32];
+shared f16vec4 s_v[4][32];
+
 void main() {
-    uint lane  = gl_LocalInvocationID.x;
-    uint q_idx = q_off + gl_WorkGroupID.x;
+    uint lane  = gl_LocalInvocationID.x; // 0..15
+    uint warp  = gl_LocalInvocationID.y; // 0..3
+    uint q_idx = q_off + gl_WorkGroupID.x * 4u + warp;
     uint h_loc = gl_WorkGroupID.y;
-    if (q_idx >= M) return;
+    bool q_valid = (q_idx < M);
 
     uint h_base = h_loc * M * 32u;
-    uint q_base = h_base + q_idx * 32u;
+    uint q_base = h_base + min(q_idx, M - 1u) * 32u;
 
-    vec4 q0 = vec4(q_v4[q_base + lane]);
-    vec4 q1 = vec4(q_v4[q_base + 16u + lane]);
+    vec4 q0 = q_valid ? vec4(q_v4[q_base + lane])       : vec4(0.0);
+    vec4 q1 = q_valid ? vec4(q_v4[q_base + 16u + lane]) : vec4(0.0);
     vec4 a0 = vec4(0.0);
     vec4 a1 = vec4(0.0);
     float m_run = -1e30;
     float l_run = 0.0;
 
-    for (uint pos = 0u; pos < M; pos++) {
-        uint kb = h_base + pos * 32u;
-        vec4 k0 = vec4(k_v4[kb + lane]);
-        vec4 k1 = vec4(k_v4[kb + 16u + lane]);
-        float score = subgroupAdd(dot(q0, k0) + dot(q1, k1)) * scale_log2e;
-        float new_m = max(m_run, score);
-        float alpha = (l_run > 0.0) ? exp2(m_run - new_m) : 0.0;
-        float e     = exp2(score - new_m);
-        a0 = a0 * alpha + e * vec4(v_v4[kb + lane]);
-        a1 = a1 * alpha + e * vec4(v_v4[kb + 16u + lane]);
-        m_run = new_m;
-        l_run = l_run * alpha + e;
+    for (uint tile = 0u; tile < M; tile += 4u) {
+        // Each warp loads 1 KV token (32 f16vec4 = 16 lanes * 2 vec4) into shared memory
+        uint kv_pos = tile + warp;
+        if (kv_pos < M) {
+            uint kb = h_base + kv_pos * 32u;
+            s_k[warp][lane]       = k_v4[kb + lane];
+            s_k[warp][16u + lane] = k_v4[kb + 16u + lane];
+            s_v[warp][lane]       = v_v4[kb + lane];
+            s_v[warp][16u + lane] = v_v4[kb + 16u + lane];
+        }
+        barrier();
+
+        uint tile_n = min(4u, M - tile);
+        if (q_valid) {
+            for (uint t = 0u; t < tile_n; t++) {
+                vec4 k0 = vec4(s_k[t][lane]);
+                vec4 k1 = vec4(s_k[t][16u + lane]);
+                float score = subgroupAdd(dot(q0, k0) + dot(q1, k1)) * scale_log2e;
+                float new_m = max(m_run, score);
+                float alpha = (l_run > 0.0) ? exp2(m_run - new_m) : 0.0;
+                float e     = exp2(score - new_m);
+                a0 = a0 * alpha + e * vec4(s_v[t][lane]);
+                a1 = a1 * alpha + e * vec4(s_v[t][16u + lane]);
+                m_run = new_m;
+                l_run = l_run * alpha + e;
+            }
+        }
+        barrier();
     }
 
-    float inv_l = (l_run > 0.0) ? (1.0 / l_run) : 0.0;
-    uint o_base = h_base + q_idx * 32u;
-    o_v4[o_base + lane]       = a0 * inv_l;
-    o_v4[o_base + 16u + lane] = a1 * inv_l;
+    if (q_valid) {
+        float inv_l = (l_run > 0.0) ? (1.0 / l_run) : 0.0;
+        uint o_base = h_base + q_idx * 32u;
+        o_v4[o_base + lane]       = a0 * inv_l;
+        o_v4[o_base + 16u + lane] = a1 * inv_l;
+    }
 }

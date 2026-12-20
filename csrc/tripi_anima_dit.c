@@ -1845,25 +1845,36 @@ static int anima_dit_step_internal(
                 const float *vb = dit->buf_v + (size_t)b * (size_t)M * ANIMA_H;
                 float       *ob = dit->buf_attn + (size_t)b * (size_t)M * ANIMA_H;
                 /* Cooperative Mali-G720 GPU + Cortex-A720 CPU head-split:
-                 * GPU runs 2 heads asynchronously while 7x A720 runs 14 heads in parallel! */
+                 * GPU runs gpu_heads asynchronously (default 4, override TRIPI_ANIMA_GPU_HEADS)
+                 * while A720 runs the remaining heads in parallel. */
                 int gpu_heads = 0;
+                int req_gh = 4;
+                const char *gh_env = getenv("TRIPI_ANIMA_GPU_HEADS");
+                if (gh_env && gh_env[0]) {
+                    req_gh = atoi(gh_env);
+                    if (req_gh < 1) req_gh = 1;
+                    if (req_gh > ANIMA_NH) req_gh = ANIMA_NH;
+                }
+                uint32_t gpu_first_head = (uint32_t)(ANIMA_NH - req_gh);
                 if (dit->gpu_attn.ready && dit->gpu_attn.enabled && M >= 256 && M <= 2048) {
-                    if (dit->gpu_attn.submit(qb, kb, vb, (uint32_t)M, 14u, 2u, attn_scale) == 0) {
-                        gpu_heads = 2;
+                    if (dit->gpu_attn.submit(qb, kb, vb, (uint32_t)M, gpu_first_head, (uint32_t)req_gh, attn_scale) == 0) {
+                        gpu_heads = req_gh;
                     } else {
                         dit->gpu_attn.enabled = 0;
                     }
                 }
                 KvTransposeCtx tc = { kb, vb, dit->buf_k_hm, dit->buf_v_hm, M };
                 anima_pool_run(dit->pool, kv_transpose_hm_task, &tc);
-                FlashAttnHmCtx fa = { qb, dit->buf_k_hm, dit->buf_v_hm, ob, M, M, 0, ANIMA_NH - gpu_heads, attn_scale };
-                anima_pool_run(dit->pool, flash_attn_hm4_task, &fa);
+                if (ANIMA_NH - gpu_heads > 0) {
+                    FlashAttnHmCtx fa = { qb, dit->buf_k_hm, dit->buf_v_hm, ob, M, M, 0, ANIMA_NH - gpu_heads, attn_scale };
+                    anima_pool_run(dit->pool, flash_attn_hm4_task, &fa);
+                }
                 if (gpu_heads > 0) {
-                    if (dit->gpu_attn.wait(ob, (uint32_t)M, 14u, (uint32_t)gpu_heads) == 0) {
+                    if (dit->gpu_attn.wait(ob, (uint32_t)M, gpu_first_head, (uint32_t)gpu_heads) == 0) {
                         if (stats) stats->gpu_attn_dispatches++;
                     } else {
                         dit->gpu_attn.enabled = 0;
-                        FlashAttnHmCtx fa_fb = { qb, dit->buf_k_hm, dit->buf_v_hm, ob, M, M, 14, gpu_heads, attn_scale };
+                        FlashAttnHmCtx fa_fb = { qb, dit->buf_k_hm, dit->buf_v_hm, ob, M, M, (int)gpu_first_head, gpu_heads, attn_scale };
                         anima_pool_run(dit->pool, flash_attn_hm4_task, &fa_fb);
                     }
                 }
