@@ -1309,6 +1309,13 @@ TriPiMmContext *tripi_mm_open(
         norm_type = 0;
         default_merge = 2;
         default_theta = 10000.0f;
+        if (tripi_gguf_get_bool(g, "clip.use_silu", false)) {
+            ffn_act = 2; /* SiLU */
+        } else if (tripi_gguf_get_bool(g, "clip.use_gelu_erf", false)) {
+            ffn_act = 1; /* GELU_ERF */
+        } else {
+            ffn_act = 0; /* GELU_TANH (Bonsai-2 2B/4B/9B & Qwen3.5-VL clip.use_gelu=true) */
+        }
     } else if (proj_s && strcasestr(proj_s, "muse-glimmer")) {
         arch = TRIPI_VIS_ARCH_MUSE_GLIMMER;
         norm_type = 0;
@@ -1555,6 +1562,31 @@ static void muse_glimmer_grid_size(int src_w, int src_h, int step, int max_token
     if (out_h) *out_h = gy * step;
 }
 
+void tripi_mm_qwen3vl_grid_size(int src_w, int src_h, int step, int max_tokens, int *out_w, int *out_h) {
+    if (step <= 0) step = 32;
+    if (max_tokens < 1) max_tokens = 576;
+    if (src_w <= 0) src_w = step;
+    if (src_h <= 0) src_h = step;
+    int gx = (src_w + step / 2) / step;
+    int gy = (src_h + step / 2) / step;
+    if (gx < 1) gx = 1;
+    if (gy < 1) gy = 1;
+    if (gx * gy > max_tokens) {
+        double scale = sqrt((double)max_tokens / (double)(gx * gy));
+        gx = (int)floor((double)gx * scale);
+        gy = (int)floor((double)gy * scale);
+        if (gx < 1) gx = 1;
+        if (gy < 1) gy = 1;
+        while (gx * gy > max_tokens) {
+            if (gx >= gy && gx > 1) gx--;
+            else if (gy > 1) gy--;
+            else break;
+        }
+    }
+    if (out_w) *out_w = gx * step;
+    if (out_h) *out_h = gy * step;
+}
+
 int tripi_mm_encode_rgb8(TriPiMmContext *mm, const uint8_t *rgb, int src_w, int src_h, int src_stride,
                          int target_w, int target_h, TriPiMmEncodeResult *out,
                          char *err_buf, size_t err_cap) {
@@ -1571,6 +1603,11 @@ int tripi_mm_encode_rgb8(TriPiMmContext *mm, const uint8_t *rgb, int src_w, int 
         int side = (step > 0) ? (def / step) : 32;
         int max_t = (side > 0) ? (side * side) : 1024;
         muse_glimmer_grid_size(src_w, src_h, step, max_t, &tw, &th);
+    } else if (mm->info.arch == TRIPI_VIS_ARCH_QWEN3VL && target_w <= 0 && target_h <= 0) {
+        int def = (mm->default_vision_size > 0) ? mm->default_vision_size : 768;
+        int side = (step > 0) ? (def / step) : 24;
+        int max_t = (side > 0) ? (side * side) : 576;
+        tripi_mm_qwen3vl_grid_size(src_w, src_h, step, max_t, &tw, &th);
     } else {
         tripi_mm_align_resolution(mm, target_w, target_h, &tw, &th);
     }
@@ -2108,6 +2145,13 @@ static int detail_target_size(const TriPiMmContext *mm, const char *detail, int 
         if (detail && strcasecmp(detail, "high") == 0) return 896;
         return 0; /* Preserve aspect ratio up to default_vision_size via muse_glimmer_grid_size */
     }
+    if (mm->info.arch == TRIPI_VIS_ARCH_QWEN3VL) {
+        if (detail && strcasecmp(detail, "low") == 0)  return 384;
+        if (detail && strcasecmp(detail, "high") == 0) {
+            return (mm->default_vision_size >= 768) ? mm->default_vision_size : 768;
+        }
+        return 0; /* Preserve aspect ratio up to default_vision_size via tripi_mm_qwen3vl_grid_size */
+    }
     if (detail && strcasecmp(detail, "low") == 0)  return 192;
     if (detail && strcasecmp(detail, "high") == 0) return 384;
     return mm->default_vision_size;
@@ -2332,6 +2376,55 @@ static int ids_append(int32_t **arr, int32_t *len, int32_t *cap, const int32_t *
     return 0;
 }
 
+int tripi_mm_apply_prism_inverse_hadamard(const TriPiGguf *gguf, float *embs, int n_rows, int H) {
+    if (!gguf || !embs || n_rows <= 0 || H <= 0) return 0;
+    int had_bs = (int)tripi_gguf_get_i64(gguf, "prism.hadamard.block_size", 0);
+    if (had_bs <= 1) return 0;
+    if ((had_bs & (had_bs - 1)) != 0 || (H % had_bs) != 0) return -EINVAL;
+
+    const TriPiGgufKv *inv_kv = tripi_gguf_find_kv(gguf, "prism.hadamard.inverse_weight_names");
+    bool has_emb = false;
+    if (inv_kv && inv_kv->vtype == TRIPI_GGUF_TYPE_ARRAY && inv_kv->v.arr.elem_type == TRIPI_GGUF_TYPE_STRING) {
+        for (uint64_t j = 0; j < inv_kv->v.arr.count; j++) {
+            TriPiGgufStr s = inv_kv->v.arr.data.strs[j];
+            if (s.data && s.len == 17u && memcmp(s.data, "token_embd.weight", 17u) == 0) {
+                has_emb = true;
+                break;
+            }
+        }
+    }
+    if (!has_emb) return 0;
+
+    tripi_v2_fwht_rows_f32(embs, n_rows, H, had_bs, 0);
+
+    const char *sm = tripi_gguf_get_str(gguf, "prism.hadamard.sign_mode", "");
+    if (sm && strcmp(sm, "explicit") == 0) {
+        const TriPiGgufKv *kw = tripi_gguf_find_kv(gguf, "prism.hadamard.sign_widths");
+        const TriPiGgufKv *kv = tripi_gguf_find_kv(gguf, "prism.hadamard.sign_values");
+        if (kw && kv && kw->vtype == TRIPI_GGUF_TYPE_ARRAY && kv->vtype == TRIPI_GGUF_TYPE_ARRAY) {
+            uint64_t off = 0;
+            for (uint64_t j = 0; j < kw->v.arr.count; j++) {
+                uint64_t w = (uint64_t)tripi_gguf_arr_i64(&kw->v.arr, j);
+                if (w == (uint64_t)H && off + (uint64_t)H <= kv->v.arr.count) {
+                    float *signs = (float *)malloc((size_t)H * sizeof(float));
+                    if (!signs) return -ENOMEM;
+                    for (int c = 0; c < H; c++) {
+                        signs[c] = (tripi_gguf_arr_f64(&kv->v.arr, off + (uint64_t)c) < 0.0) ? -1.0f : 1.0f;
+                    }
+                    for (int r = 0; r < n_rows; r++) {
+                        float *row = embs + (size_t)r * (size_t)H;
+                        for (int c = 0; c < H; c++) row[c] *= signs[c];
+                    }
+                    free(signs);
+                    break;
+                }
+                off += w;
+            }
+        }
+    }
+    return 1;
+}
+
 int tripi_mm_splice_prompt(
     const char *arch,
     const TriPiGguf *gguf,
@@ -2433,45 +2526,13 @@ int tripi_mm_splice_prompt(
         for (size_t i = 0; i < tot; i++) embs[i] *= sc;
     }
 
-    /* PrismML inverse Hadamard (e.g. Ternary-Bonsai-2.5-27B) on token_embd before splicing primal vision embeds */
-    int had_bs = (int)tripi_gguf_get_i64(gguf, "prism.hadamard.block_size", 0);
-    if (had_bs > 1) {
-        const TriPiGgufKv *inv_kv = tripi_gguf_find_kv(gguf, "prism.hadamard.inverse_weight_names");
-        bool has_emb = false;
-        if (inv_kv && inv_kv->vtype == TRIPI_GGUF_TYPE_ARRAY && inv_kv->v.arr.elem_type == TRIPI_GGUF_TYPE_STRING) {
-            for (uint64_t j = 0; j < inv_kv->v.arr.count; j++) {
-                TriPiGgufStr s = inv_kv->v.arr.data.strs[j];
-                if (s.data && s.len == 17u && memcmp(s.data, "token_embd.weight", 17u) == 0) {
-                    has_emb = true;
-                    break;
-                }
-            }
-        }
-        if (has_emb) {
-            tripi_v2_fwht_rows_f32(embs, n_ids, H, had_bs, 0);
-            const char *sm = tripi_gguf_get_str(gguf, "prism.hadamard.sign_mode", "");
-            if (sm && strcmp(sm, "explicit") == 0) {
-                const TriPiGgufKv *kw = tripi_gguf_find_kv(gguf, "prism.hadamard.sign_widths");
-                const TriPiGgufKv *kv = tripi_gguf_find_kv(gguf, "prism.hadamard.sign_values");
-                if (kw && kv && kw->vtype == TRIPI_GGUF_TYPE_ARRAY && kv->vtype == TRIPI_GGUF_TYPE_ARRAY) {
-                    uint64_t off = 0;
-                    for (uint64_t j = 0; j < kw->v.arr.count; j++) {
-                        uint64_t w = (uint64_t)tripi_gguf_arr_i64(&kw->v.arr, j);
-                        if (w == (uint64_t)H && off + (uint64_t)H <= kv->v.arr.count) {
-                            for (int r = 0; r < n_ids; r++) {
-                                float *row = embs + (size_t)r * (size_t)H;
-                                for (int c = 0; c < H; c++) {
-                                    float sgn = (tripi_gguf_arr_i64(&kv->v.arr, off + (uint64_t)c) < 0) ? -1.0f : 1.0f;
-                                    row[c] *= sgn;
-                                }
-                            }
-                            break;
-                        }
-                        off += w;
-                    }
-                }
-            }
-        }
+    /* PrismML inverse Hadamard (Bonsai-2 2B/4B bs=512, 9B bs=4096, 27B bs=1024) before splicing primal vision embeds */
+    int hrc = tripi_mm_apply_prism_inverse_hadamard(gguf, embs, n_ids, H);
+    if (hrc < 0) {
+        free(embs);
+        free(ids);
+        set_err(err_buf, err_cap, "PrismML inverse Hadamard failed (%d)", hrc);
+        return hrc;
     }
 
     /* Splice soft visual embeddings at exact img_id slots while keeping ids[i] = img_id intact for PLE! */
