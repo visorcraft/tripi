@@ -126,6 +126,8 @@ TRIPI_ENGINE_1.0 {
         tripi_detect_validate_text;
         tripi_format_error;
         tripi_format_usage;
+        tripi_gemma4_slot_copy;
+        tripi_gemma4_slot_reset;
         tripi_gguf_arch;
         tripi_gguf_arch_i64;
         tripi_gguf_base_block_count;
@@ -137,6 +139,7 @@ TRIPI_ENGINE_1.0 {
         tripi_jb_cstr;
         tripi_jb_free;
         tripi_jb_init;
+        tripi_jb_json;
         tripi_jb_printf;
         tripi_jb_putc;
         tripi_jb_puts;

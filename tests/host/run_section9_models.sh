@@ -12,6 +12,7 @@ echo "== [1/3] Bonsai 2 (2B/4B/9B) Vision =="
 $CC $CFLAGS \
     "${ROOT}/tests/host/test_bonsai2_vision.c" \
     "${ROOT}/csrc/tripi_mm.c" \
+    "${ROOT}/csrc/tripi_backend_bind.c" \
     "${ROOT}/csrc/tripi_gguf.c" \
     "${ROOT}/csrc/tripi_json.c" \
     "${ROOT}/csrc/tripi_tokenizer.c" \

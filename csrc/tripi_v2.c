@@ -6077,12 +6077,12 @@ static inline void v2_usmmla_2rows_dispatch_m16(
 
 // Thread-local 0-spill Q4_g32 USMMLA (M<=4, 621 GOPS) & Q8_i8mm4 SMMLA (M<=8, 610 GOPS) for MoE prefill!
 static __attribute__((noinline)) void v2_gemm_q4g32_local_m4(
-    const uint8_t * restrict w_base, int N, int K, int M,
+    const uint8_t * restrict w_base, int N, int K, int m_rows,
     const int8_t * restrict xq, const float * restrict xs_us, const float * restrict xsum_us,
     float * restrict y, int y_stride
 ) {
     const int nb = K / 32, n_b2 = nb / 2, nq = N / 4;
-    const int has_p1 = (M > 2);
+    const int has_p1 = (m_rows > 2);
     const uint8x16_t vmask = vdupq_n_u8(0x0F);
     for (int q = 0; q < nq; q++) {
         const int r = q * 4;
@@ -6135,20 +6135,20 @@ static __attribute__((noinline)) void v2_gemm_q4g32_local_m4(
             }
         }
         vst1q_f32(y + (size_t)0 * y_stride + r, vuzp1q_f32(vf0_0, vf1_0));
-        if (M > 1) vst1q_f32(y + (size_t)1 * y_stride + r, vuzp2q_f32(vf0_0, vf1_0));
-        if (M > 2) vst1q_f32(y + (size_t)2 * y_stride + r, vuzp1q_f32(vf0_1, vf1_1));
-        if (M > 3) vst1q_f32(y + (size_t)3 * y_stride + r, vuzp2q_f32(vf0_1, vf1_1));
+        if (m_rows > 1) vst1q_f32(y + (size_t)1 * y_stride + r, vuzp2q_f32(vf0_0, vf1_0));
+        if (m_rows > 2) vst1q_f32(y + (size_t)2 * y_stride + r, vuzp1q_f32(vf0_1, vf1_1));
+        if (m_rows > 3) vst1q_f32(y + (size_t)3 * y_stride + r, vuzp2q_f32(vf0_1, vf1_1));
     }
 }
 
 static __attribute__((noinline)) void v2_gemm_q8i8mm4_local_m8(
-    const uint8_t * restrict w_base, int N, int K, int M,
+    const uint8_t * restrict w_base, int N, int K, int m_rows,
     const int8_t * restrict xq, const float * restrict xs_us,
     float * restrict y, int y_stride
 ) {
     // Note: xs_us has lane order {s0, s1, s0, s1}; SMMLA needs {s0, s0, s1, s1} = vtrn1q_f32(xs_us, xs_us)!!
     const int nb = K / 32, n_b2 = nb / 2, nq = N / 4;
-    const int mpairs = (M + 1) / 2;
+    const int mpairs = (m_rows + 1) / 2;
     for (int q = 0; q < nq; q++) {
         const int r = q * 4;
         const uint8_t *wp = w_base + (size_t)q * n_b2 * 272;
@@ -6185,13 +6185,13 @@ static __attribute__((noinline)) void v2_gemm_q8i8mm4_local_m8(
             }
         }
         vst1q_f32(y + (size_t)0 * y_stride + r, vcombine_f32(vget_low_f32(vf0_0),  vget_low_f32(vf1_0)));
-        if (M > 1) vst1q_f32(y + (size_t)1 * y_stride + r, vcombine_f32(vget_high_f32(vf0_0), vget_high_f32(vf1_0)));
-        if (M > 2) vst1q_f32(y + (size_t)2 * y_stride + r, vcombine_f32(vget_low_f32(vf0_1),  vget_low_f32(vf1_1)));
-        if (M > 3) vst1q_f32(y + (size_t)3 * y_stride + r, vcombine_f32(vget_high_f32(vf0_1), vget_high_f32(vf1_1)));
-        if (M > 4) vst1q_f32(y + (size_t)4 * y_stride + r, vcombine_f32(vget_low_f32(vf0_2),  vget_low_f32(vf1_2)));
-        if (M > 5) vst1q_f32(y + (size_t)5 * y_stride + r, vcombine_f32(vget_high_f32(vf0_2), vget_high_f32(vf1_2)));
-        if (M > 6) vst1q_f32(y + (size_t)6 * y_stride + r, vcombine_f32(vget_low_f32(vf0_3),  vget_low_f32(vf1_3)));
-        if (M > 7) vst1q_f32(y + (size_t)7 * y_stride + r, vcombine_f32(vget_high_f32(vf0_3), vget_high_f32(vf1_3)));
+        if (m_rows > 1) vst1q_f32(y + (size_t)1 * y_stride + r, vcombine_f32(vget_high_f32(vf0_0), vget_high_f32(vf1_0)));
+        if (m_rows > 2) vst1q_f32(y + (size_t)2 * y_stride + r, vcombine_f32(vget_low_f32(vf0_1),  vget_low_f32(vf1_1)));
+        if (m_rows > 3) vst1q_f32(y + (size_t)3 * y_stride + r, vcombine_f32(vget_high_f32(vf0_1), vget_high_f32(vf1_1)));
+        if (m_rows > 4) vst1q_f32(y + (size_t)4 * y_stride + r, vcombine_f32(vget_low_f32(vf0_2),  vget_low_f32(vf1_2)));
+        if (m_rows > 5) vst1q_f32(y + (size_t)5 * y_stride + r, vcombine_f32(vget_high_f32(vf0_2), vget_high_f32(vf1_2)));
+        if (m_rows > 6) vst1q_f32(y + (size_t)6 * y_stride + r, vcombine_f32(vget_low_f32(vf0_3),  vget_low_f32(vf1_3)));
+        if (m_rows > 7) vst1q_f32(y + (size_t)7 * y_stride + r, vcombine_f32(vget_high_f32(vf0_3), vget_high_f32(vf1_3)));
     }
 }
 
@@ -10407,7 +10407,7 @@ void tripi_v2_moe_dense_attn_wo_merge_prep(int layer, int n, int wo_npu, const f
 typedef struct {
     const uint8_t *wg, *wu;
     float         *yg, *yu;
-    int            fmt, N, K, M, y_stride;
+    int            fmt, N, K, m_rows, y_stride;
 } V2LinPairCtx;
 
 static void v2_lin_pair_task(int tid, int nt, void *p) {
@@ -10415,8 +10415,8 @@ static void v2_lin_pair_task(int tid, int nt, void *p) {
     int r0, r1;
     v2_split_range(tid, c->N, 4, &r0, &r1);
     (void)nt;
-    v2_matmul_rows_s(c->wg, c->fmt, c->N, c->K, c->M, c->yg, c->y_stride, r0, r1, 0);
-    v2_matmul_rows_s(c->wu, c->fmt, c->N, c->K, c->M, c->yu, c->y_stride, r0, r1, 0);
+    v2_matmul_rows_s(c->wg, c->fmt, c->N, c->K, c->m_rows, c->yg, c->y_stride, r0, r1, 0);
+    v2_matmul_rows_s(c->wu, c->fmt, c->N, c->K, c->m_rows, c->yu, c->y_stride, r0, r1, 0);
 }
 
 void tripi_v2_moe_dense_ffn_slice(int layer, int n, int ff_lo, int ff_hi) {
@@ -12008,8 +12008,11 @@ void tripi_v2_moe_mtp_append_kv(const int32_t *toks, const float *h_in, int n, i
     }
 }
 
+#undef D
 #include "tripi_qwen4.inc"
+#undef M
 #include "tripi_gptoss.inc"
+#define M (g_cur_moe_ctx->moe)
 #include "tripi_moe_batch.inc"
 
 static void v2_tls_capture_to_pool(void) {
