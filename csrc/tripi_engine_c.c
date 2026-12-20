@@ -10,6 +10,7 @@
 #include "tripi_gemma4.h"
 #include "tripi_hash.h"
 #include "tripi_pack_cache.h"
+#include "tripi_placement.h"
 #include "tripi_npu.h"
 #include "tripi_v2.h"
 #include "tripi_cix.h"
@@ -413,6 +414,52 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
     }
     eng->owns_family_slot = true;
     eng->owned_family     = target_fam;
+
+    /* W2: Placement autotune policy (cache -> static A/B-derived table) for AUTO policies.
+     * Explicit user-forced placement (TRIPI_POLICY_ON / TRIPI_POLICY_OFF / explicit gpu_head_frac) is preserved. */
+    TriPiPlacementMode w2_mode = tripi_placement_resolve_mode();
+    if (w2_mode != TRIPI_PLACE_MODE_OFF) {
+        int model_nl_est = (int)tripi_gguf_arch_i64(eng->gguf, "block_count", 0);
+        const TriPiGgufTensor *g0_w2 = tripi_gguf_find_tensor(eng->gguf, "blk.0.ffn_gate.weight");
+        TriPiWeightFmt w2_fmt = tripi_placement_classify_ggml_type(g0_w2 ? g0_w2->ggml_type : 0, false);
+
+        TriPiPlacementFingerprint w2_fp;
+        tripi_placement_build_fingerprint(
+            eng->info.model_fp[0] ? eng->info.model_fp : eng->cfg.gguf_path,
+            (eng->cfg.npu_cache_dir && eng->cfg.npu_cache_dir[0]) ? eng->cfg.npu_cache_dir : "none",
+            TRIPI_VERSION, "aipu-panvk", &w2_fp);
+
+        TriPiPlacementDecision w2_dec;
+        bool w2_cached = (w2_mode == TRIPI_PLACE_MODE_AUTO &&
+                          tripi_placement_cache_load(NULL, &w2_fp, &w2_dec) == 0);
+
+        TriPiPlacementCandidate pf_c, dec_c;
+        if (w2_cached) {
+            pf_c  = w2_dec.prefill;
+            dec_c = w2_dec.decode_m1;
+        } else {
+            bool has_npu_hint = (eng->cfg.npu_policy != TRIPI_POLICY_OFF);
+            bool has_gpu_hint = (eng->cfg.gpu_head_policy != TRIPI_POLICY_OFF);
+            tripi_placement_static_lookup(arch, w2_fmt, model_nl_est, has_npu_hint, has_gpu_hint, TRIPI_PHASE_PREFILL, &pf_c);
+            tripi_placement_static_lookup(arch, w2_fmt, model_nl_est, has_npu_hint, has_gpu_hint, TRIPI_PHASE_DECODE,  &dec_c);
+        }
+
+        if (eng->cfg.npu_policy == TRIPI_POLICY_AUTO && !pf_c.use_npu && !dec_c.use_npu) {
+            eng->cfg.npu_policy = TRIPI_POLICY_OFF;
+        }
+        if (eng->cfg.gpu_head_policy == TRIPI_POLICY_AUTO && eng->cfg.gpu_head_frac <= 0.0f) {
+            eng->cfg.gpu_head_frac = dec_c.gpu_head_frac;
+            if (eng->cfg.gpu_head_frac <= 0.0f) {
+                eng->cfg.gpu_head_policy = TRIPI_POLICY_OFF;
+            }
+        }
+        if (eng->cfg.log_plan) {
+            fprintf(stderr, "[tripi_w2] arch=%s wfmt=%d nl=%d src=%s pf(npu=%d,gpu=%.2f,t=%d) dec(npu=%d,gpu=%.2f,t=%d)\n",
+                    arch, (int)w2_fmt, model_nl_est, w2_cached ? "cache" : "static",
+                    pf_c.use_npu ? 1 : 0, pf_c.gpu_head_frac, pf_c.n_threads,
+                    dec_c.use_npu ? 1 : 0, dec_c.gpu_head_frac, dec_c.n_threads);
+        }
+    }
 
     /* Resolve evidence-driven defaults: CPU phase, KV dtype, Bounded-KV policy, GPU head */
     bool is_tiny_dense = (target_fam == TRIPI_FAMILY_DENSE && gguf_total_bytes < (1536ULL << 20));

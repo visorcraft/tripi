@@ -1019,7 +1019,7 @@ int tripi_gpu_anima_attn_submit(
     vkCmdBindDescriptorSets(G_ANIMA_ATTN.cb, VK_PIPELINE_BIND_POINT_COMPUTE, G_ANIMA_ATTN.p_attn.pl,
                             0, 1, &G_ANIMA_ATTN.p_attn.ds, 0, NULL);
     vkCmdPushConstants(G_ANIMA_ATTN.cb, G_ANIMA_ATTN.p_attn.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-    vkCmdDispatch(G_ANIMA_ATTN.cb, M, head_count, 1);
+    vkCmdDispatch(G_ANIMA_ATTN.cb, (M + 3u) / 4u, head_count, 1);
     VK_CHECK_RET(vkEndCommandBuffer(G_ANIMA_ATTN.cb));
 
     vkResetFences(S.dev, 1, &G_ANIMA_ATTN.fence);

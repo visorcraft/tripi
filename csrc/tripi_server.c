@@ -179,6 +179,7 @@ typedef struct {
     double             start_time;
 
     pthread_mutex_t    stat_mu;
+    pthread_mutex_t    mm_mu;
     uint64_t           req_total;
     uint64_t           req_ok;
     uint64_t           req_err;
@@ -1528,7 +1529,19 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
                 return;
             }
             MmPrepExclCtx mctx = { srv->mm, jmsgs, srv->info.H, &mprep, mm_err, sizeof(mm_err) };
-            int mrc = tripi_scheduler_run_exclusive(srv->sched, mm_prepare_excl_fn, &mctx);
+            /* W8: Run vision preprocessing concurrently with ongoing LLM decode when the
+             * GPU LM head is idle (libtripi_vision has its own Vulkan device + VPOOL). */
+            const char *mm_conc_env = getenv("TRIPI_MM_CONCURRENT");
+            bool allow_mm_conc = (!srv->info.has_gpu_head) &&
+                                 (!mm_conc_env || !mm_conc_env[0] || atoi(mm_conc_env) != 0);
+            int mrc;
+            if (allow_mm_conc) {
+                pthread_mutex_lock(&srv->mm_mu);
+                mrc = mm_prepare_excl_fn(&mctx);
+                pthread_mutex_unlock(&srv->mm_mu);
+            } else {
+                mrc = tripi_scheduler_run_exclusive(srv->sched, mm_prepare_excl_fn, &mctx);
+            }
             if (mrc != 0) {
                 tripi_mm_prepared_free(&mprep);
                 tripi_json_free(j);
@@ -2528,6 +2541,7 @@ int main(int argc, char **argv) {
     srv.max_body_bytes        = max_body;
     srv.start_time            = tripi_mono_sec();
     pthread_mutex_init(&srv.stat_mu, NULL);
+    pthread_mutex_init(&srv.mm_mu, NULL);
     pthread_mutex_init(&srv.ptok_mu, NULL);
     pthread_mutex_init(&srv.conn_mu, NULL);
     pthread_mutex_init(&srv.anima_mu, NULL);
@@ -2742,6 +2756,7 @@ int main(int argc, char **argv) {
     pthread_mutex_destroy(&srv.anima_mu);
     pthread_mutex_destroy(&srv.conn_mu);
     pthread_mutex_destroy(&srv.ptok_mu);
+    pthread_mutex_destroy(&srv.mm_mu);
     pthread_mutex_destroy(&srv.stat_mu);
     return 0;
 }
