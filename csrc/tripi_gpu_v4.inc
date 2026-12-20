@@ -830,20 +830,26 @@ static int v4_gpu_shared_bank_init_impl(
     if (!spv_dir || n_layers == 0 || n_layers > G_SHB_MAX_LAYERS) return -1;
     if (H == 0 || FF == 0 || (H % 32u) != 0 || (FF % 32u) != 0 || max_M == 0) return -1;
     if (claim_owner && !out_token) return -1;
-    if (ensure_vk_init() != 0) return -2;
-
-    TriPiGpuCaps caps;
-    if (tripi_gpu_query_caps(&caps) != 0 || caps.subgroup_size != 16u || !caps.has_dot_product) return -3;
 
     pthread_mutex_lock(&g_shb_mu);
     if (G_SHB.faulted) {
         pthread_mutex_unlock(&g_shb_mu);
         return -4; /* Quarantined after prior GPU timeout/fault */
     }
-    /* P0-3: Reject if already ready (owned or unowned) or shutting down; never overwrite live Vulkan handles. */
+    /* P0-2 / P0-3: Check shutting-down and live-bank state under g_shb_mu BEFORE ensure_vk_init(). */
     if (G_SHB.ready || G_SHB.owner_token != 0ULL || g_vk_shutting_down) {
         pthread_mutex_unlock(&g_shb_mu);
         return -5;
+    }
+    if (ensure_vk_init() != 0) {
+        pthread_mutex_unlock(&g_shb_mu);
+        return -2;
+    }
+
+    TriPiGpuCaps caps;
+    if (tripi_gpu_query_caps(&caps) != 0 || caps.subgroup_size != 16u || !caps.has_dot_product) {
+        pthread_mutex_unlock(&g_shb_mu);
+        return -3;
     }
     G_SHB.n_layers = n_layers; G_SHB.H = H; G_SHB.FF = FF; G_SHB.max_M = max_M;
 

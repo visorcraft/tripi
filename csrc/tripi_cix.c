@@ -718,6 +718,7 @@ static struct {
     float   *cpu_head_xs_us;
     float   *cpu_head_xsum_us;
     int      head_cur_M;
+    int      head_pool_locked;
     double   cpu_head_t0, cpu_head_last_ms;
 
     // In-chain FFN co-execution state
@@ -4063,31 +4064,37 @@ static void wait_pool(void) {
 static void pack_q4_g128_from_q8_impl(const int8_t *wq_src, const uint16_t *ws_src,
                                       const float *s_col, const float *h_diag,
                                       int N, int K, uint8_t *dst, int use_gsq) {
-    if (S.pool_ready && N >= 256) {
+    if (N >= 256) {
         pthread_mutex_lock(&g_cix_pool_mu);
-        S.pk_wq = wq_src; S.pk_ws = ws_src; S.pk_scol = s_col; S.pk_hdiag = h_diag;
-        S.pk_dst = dst; S.pk_N = N; S.pk_K = K; S.pk_use_gsq = use_gsq;
-        dispatch_pool(JOB_PACK_Q4);
-        wait_pool();
+        if (S.pool_ready) {
+            S.pk_wq = wq_src; S.pk_ws = ws_src; S.pk_scol = s_col; S.pk_hdiag = h_diag;
+            S.pk_dst = dst; S.pk_N = N; S.pk_K = K; S.pk_use_gsq = use_gsq;
+            dispatch_pool(JOB_PACK_Q4);
+            wait_pool();
+            pthread_mutex_unlock(&g_cix_pool_mu);
+            return;
+        }
         pthread_mutex_unlock(&g_cix_pool_mu);
-        return;
     }
     pack_q4_g128_from_q8_range(wq_src, ws_src, s_col, h_diag, 0, N / 4, K, dst, use_gsq);
 }
 
 void tripi_q8_0_fp32_logits(const uint8_t *emb_q8_0, const float *hn, int V, int H, float *out_logits) {
     if (!emb_q8_0 || !hn || !out_logits || V <= 0 || H <= 0 || (H & 31) != 0) return;
-    if (S.pool_ready && V >= 256) {
+    if (V >= 256) {
         pthread_mutex_lock(&g_cix_pool_mu);
-        S.lq8_emb = emb_q8_0;
-        S.lq8_hn  = hn;
-        S.lq8_out = out_logits;
-        S.lq8_V   = V;
-        S.lq8_H   = H;
-        dispatch_pool(JOB_LOGITS_Q8_FP32);
-        wait_pool();
+        if (S.pool_ready) {
+            S.lq8_emb = emb_q8_0;
+            S.lq8_hn  = hn;
+            S.lq8_out = out_logits;
+            S.lq8_V   = V;
+            S.lq8_H   = H;
+            dispatch_pool(JOB_LOGITS_Q8_FP32);
+            wait_pool();
+            pthread_mutex_unlock(&g_cix_pool_mu);
+            return;
+        }
         pthread_mutex_unlock(&g_cix_pool_mu);
-        return;
     }
     q8_0_fp32_logits_range(emb_q8_0, hn, 0, V, H, out_logits);
 }
@@ -4120,37 +4127,40 @@ int tripi_q8_0_fp32_topk(const uint8_t *emb_q8_0, const float *hn, int V, int H,
         }
     }
 
-    if (S.pool_ready && V >= 256) {
+    if (V >= 256) {
         pthread_mutex_lock(&g_cix_pool_mu);
-        S.lq8_emb  = emb_q8_0;
-        S.lq8_hn   = hn;
-        S.lq8_out  = NULL;
-        S.lq8_V    = V;
-        S.lq8_H    = H;
-        S.tk_k     = k;
-        S.tk_rp    = rp;
-        S.tk_n_rec = n_rec;
-        if (n_rec > 0) memcpy(S.tk_rec, rec_sorted, (size_t)n_rec * sizeof(int32_t));
-        dispatch_pool(JOB_TOPK_Q8_FP32);
-        wait_pool();
+        if (S.pool_ready) {
+            S.lq8_emb  = emb_q8_0;
+            S.lq8_hn   = hn;
+            S.lq8_out  = NULL;
+            S.lq8_V    = V;
+            S.lq8_H    = H;
+            S.tk_k     = k;
+            S.tk_rp    = rp;
+            S.tk_n_rec = n_rec;
+            if (n_rec > 0) memcpy(S.tk_rec, rec_sorted, (size_t)n_rec * sizeof(int32_t));
+            dispatch_pool(JOB_TOPK_Q8_FP32);
+            wait_pool();
 
-        CixTopkCand merged[MAX_THREADS * 256];
-        int n_merged = 0;
-        for (int t = 0; t < S.nt; t++) {
-            int wn = S.ws[t].tk_n;
-            if (wn > 0) {
-                memcpy(merged + n_merged, S.ws[t].tk_heap, (size_t)wn * sizeof(CixTopkCand));
-                n_merged += wn;
+            CixTopkCand merged[MAX_THREADS * 256];
+            int n_merged = 0;
+            for (int t = 0; t < S.nt; t++) {
+                int wn = S.ws[t].tk_n;
+                if (wn > 0) {
+                    memcpy(merged + n_merged, S.ws[t].tk_heap, (size_t)wn * sizeof(CixTopkCand));
+                    n_merged += wn;
+                }
             }
+            pthread_mutex_unlock(&g_cix_pool_mu);
+            qsort(merged, (size_t)n_merged, sizeof(CixTopkCand), cix_cand_cmp_desc);
+            int n_ret = (k < n_merged) ? k : n_merged;
+            for (int i = 0; i < n_ret; i++) {
+                out_ids[i]  = merged[i].id;
+                out_vals[i] = merged[i].val;
+            }
+            return n_ret;
         }
         pthread_mutex_unlock(&g_cix_pool_mu);
-        qsort(merged, (size_t)n_merged, sizeof(CixTopkCand), cix_cand_cmp_desc);
-        int n_ret = (k < n_merged) ? k : n_merged;
-        for (int i = 0; i < n_ret; i++) {
-            out_ids[i]  = merged[i].id;
-            out_vals[i] = merged[i].val;
-        }
-        return n_ret;
     }
 
     CixTopkCand heap[256];
@@ -4845,15 +4855,20 @@ int tripi_head_init_prepacked(const char *spv_dir, int K, int cpu_fmt, int gpu_f
 }
 
 void tripi_head_launch(const float *h_raw, const float *w_out, float eps, int M) {
+    pthread_mutex_lock(&g_cix_pool_mu);
     int K = S.head_K, nb = S.head_nb;
     if (M < 1 || M > 12 || K <= 0 || K > 8192 || (K & 31) != 0 || nb <= 0 || nb > 256 || !h_raw) {
         fprintf(stderr, "[tripi_cix] tripi_head_launch rejected invalid M=%d K=%d nb=%d\n", M, K, nb);
+        pthread_mutex_unlock(&g_cix_pool_mu);
         return;
     }
     const TriPiHeadSplit *sp = &S.splits[M];
     int run_gpu = S.use_gpu && sp->gpu_N > 0 && S.cbs[M] != VK_NULL_HANDLE;
     int run_cpu = S.use_cpu_head && sp->cpu_N > 0;
-    if (!run_gpu && !run_cpu) return;
+    if (!run_gpu && !run_cpu) {
+        pthread_mutex_unlock(&g_cix_pool_mu);
+        return;
+    }
 
     float h_norm[12 * 8192] __attribute__((aligned(64)));
     int8_t *gxq = run_gpu ? (int8_t *)S.b_xq.map : NULL;
@@ -4992,7 +5007,7 @@ void tripi_head_launch(const float *h_raw, const float *w_out, float eps, int M)
         }
     }
     if (run_cpu) {
-        pthread_mutex_lock(&g_cix_pool_mu);
+        S.head_pool_locked = 1;
         S.cpu_head_t0 = now_s();
         S.head_cur_M = M;
         if (S.a520_head_mode != 0) {
@@ -5002,6 +5017,8 @@ void tripi_head_launch(const float *h_raw, const float *w_out, float eps, int M)
         }
         if (S.a520_head_mode == 1 && S.nt_a520 > 0) dispatch_a520(JOB_HEAD);
         dispatch_pool(JOB_HEAD);
+    } else {
+        pthread_mutex_unlock(&g_cix_pool_mu);
     }
 }
 
@@ -5020,7 +5037,7 @@ void tripi_head_wait(int M, float *gpu_max, int32_t *gpu_id, float *cpu_max, int
         cpu_max[m] = -3.4e38f; cpu_id[m] = -1;
     }
     S.gpu_last_ms = 0.0;
-    if (run_cpu) {
+    if (run_cpu && S.head_pool_locked) {
         wait_pool();
         if (S.a520_head_mode == 1 && S.nt_a520 > 0) {
             wait_a520();
@@ -5045,6 +5062,7 @@ void tripi_head_wait(int M, float *gpu_max, int32_t *gpu_id, float *cpu_max, int
                 }
             }
         }
+        S.head_pool_locked = 0;
         pthread_mutex_unlock(&g_cix_pool_mu);
     } else {
         S.cpu_head_last_ms = 0.0;
@@ -5493,6 +5511,7 @@ int tripi_mtp_head_set_tier2(int hot_N, const int32_t *perm_ids, float prob_thre
 
 void tripi_mtp_head_run(const float *x_raw, const float *w_out, float eps,
                        int32_t *out_id, float *out_prob, double *out_ms) {
+    pthread_mutex_lock(&g_cix_pool_mu);
     S.mtp_t0 = now_s();
     int K = S.mtp_K;
     float hn[1024];
@@ -5500,7 +5519,6 @@ void tripi_mtp_head_run(const float *x_raw, const float *w_out, float eps,
     if (S.mtp_q4) mf_quant_q8_g64(hn, K, S.mtp_xq4, S.mtp_xs4, S.mtp_xoff4);
     else          mf_quant_q8(hn, K, S.mtp_xq, S.mtp_xs);
 
-    pthread_mutex_lock(&g_cix_pool_mu);
     int hot_n = (S.mtp_hot_N > 0 && S.mtp_hot_N < S.mtp_vocab) ? S.mtp_hot_N : S.mtp_vocab;
     S.mtp_run_base = 0;
     S.mtp_run_n = hot_n;
@@ -5541,10 +5559,10 @@ void tripi_mtp_head_run(const float *x_raw, const float *w_out, float eps,
         }
         prob = (gsum > 0.0) ? (float)(1.0 / gsum) : 1.0f;
     }
-    pthread_mutex_unlock(&g_cix_pool_mu);
     *out_id   = S.mtp_vocab_ids ? S.mtp_vocab_ids[gid] : gid;
     *out_prob = prob;
     if (out_ms) *out_ms = (now_s() - S.mtp_t0) * 1e3;
+    pthread_mutex_unlock(&g_cix_pool_mu);
 }
 
 static void *alloc_copy64(const void *src, size_t nbytes) {
@@ -5608,6 +5626,7 @@ int tripi_mtp_full_chain(int32_t start_tok, const float *h_init, int pos_P, int 
                         const void *kc_glo_va, const void *vc_glo_va, int kv_is_f16,
                         int32_t *out_toks, float *out_probs,
                         double *out_kv_ms, double *out_body_ms, double *out_head_ms) {
+    pthread_mutex_lock(&g_cix_pool_mu);
     S.mf_cur_tok   = start_tok;
     memcpy(S.mf_h_cur, h_init, (size_t)S.mf_H_out * 4);
     S.mf_pos_P     = pos_P;
@@ -5621,7 +5640,6 @@ int tripi_mtp_full_chain(int32_t start_tok, const float *h_init, int pos_P, int 
     S.mf_kv_is_f16 = kv_is_f16;
     S.mf_out_toks  = out_toks;
     S.mf_out_probs = out_probs;
-    pthread_mutex_lock(&g_cix_pool_mu);
     S.mf_n_out     = 0;
     S.mf_stop      = 0;
     int lo_loc     = pos_P - (S.mf_W_swa - 1);
@@ -5645,12 +5663,13 @@ int tripi_mtp_full_chain(int32_t start_tok, const float *h_init, int pos_P, int 
 
 double tripi_bench_gemm(const uint8_t *w_packed, int fmt, int N, int K, int M,
                        const float *x_f32, float *out_f32, int reps) {
-    if (!S.pool_ready) tripi_init_pool(7, NULL);
     int nb = K / 32, mpairs = (M + 1) / 2, rt = (M <= 4) ? 1 : 2;
     int ng = (N + 47) / 48, gstride = 1152;
     float *ct = aligned_alloc(64, (size_t)ng * gstride * 4);
     memset(ct, 0, (size_t)ng * gstride * 4);
 
+    pthread_mutex_lock(&g_cix_pool_mu);
+    if (!S.pool_ready) tripi_init_pool(7, NULL);
     // Quantize x_f32 [M, K] into S.chain_xq_i8mm + S.chain_xs_vec / S.chain_xs_us
     int8_t xq[8][MAX_K_CHAIN];
     memset(xq, 0, sizeof(xq));
@@ -5724,7 +5743,6 @@ double tripi_bench_gemm(const uint8_t *w_packed, int fmt, int N, int K, int M,
         }
     }
 
-    pthread_mutex_lock(&g_cix_pool_mu);
     TriPiChainStep st = { (const int8_t *)w_packed, NULL, NULL, ct, K, 0, N, gstride, M, rt, 2, fmt, -1, 0, 0, 0, 1 };
     S.chain_steps = &st;
     // Warmup

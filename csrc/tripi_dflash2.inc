@@ -2744,6 +2744,7 @@ void tripi_dflash2_step(
     int32_t *out_toks, int32_t *out_unary, float *out_probs,
     double *out_ctx_ms, double *out_body_ms, double *out_head_ms, double *out_sel_ms
 ) {
+    pthread_mutex_lock(&g_cix_pool_mu);
     DF.in_aux          = aux_new;
     DF.in_n_aux        = n_new_aux;
     DF.in_ctx_pos0     = ctx_pos0;
@@ -2759,15 +2760,14 @@ void tripi_dflash2_step(
     DF.bar_sense       = 0;
     DF.t_ctx_ms = DF.t_body_ms = DF.t_head_ms = DF.t_sel_ms = 0.0;
 
-    pthread_mutex_lock(&g_cix_pool_mu);
     dispatch_pool(JOB_DFLASH2);
     wait_pool();
-    pthread_mutex_unlock(&g_cix_pool_mu);
 
     if (out_ctx_ms)  *out_ctx_ms  = DF.t_ctx_ms;
     if (out_body_ms) *out_body_ms = DF.t_body_ms;
     if (out_head_ms) *out_head_ms = DF.t_head_ms;
     if (out_sel_ms)  *out_sel_ms  = DF.t_sel_ms;
+    pthread_mutex_unlock(&g_cix_pool_mu);
 }
 
 void tripi_dspark_step_tree(
@@ -2778,6 +2778,7 @@ void tripi_dspark_step_tree(
     float *out_cum_prob, uint32_t *out_masks,
     double *out_ctx_ms, double *out_body_ms, double *out_head_ms, double *out_sel_ms
 ) {
+    pthread_mutex_lock(&g_cix_pool_mu);
     DF.in_aux          = aux_new;
     DF.in_n_aux        = n_new_aux;
     DF.in_ctx_pos0     = ctx_pos0;
@@ -2799,15 +2800,14 @@ void tripi_dspark_step_tree(
     DF.bar_sense       = 0;
     DF.t_ctx_ms = DF.t_body_ms = DF.t_head_ms = DF.t_sel_ms = 0.0;
 
-    pthread_mutex_lock(&g_cix_pool_mu);
     dispatch_pool(JOB_DFLASH2);
     wait_pool();
-    pthread_mutex_unlock(&g_cix_pool_mu);
 
     if (out_ctx_ms)  *out_ctx_ms  = DF.t_ctx_ms;
     if (out_body_ms) *out_body_ms = DF.t_body_ms;
     if (out_head_ms) *out_head_ms = DF.t_head_ms;
     if (out_sel_ms)  *out_sel_ms  = DF.t_sel_ms;
+    pthread_mutex_unlock(&g_cix_pool_mu);
 }
 
 void tripi_dspark_last_tree_feats(float *cf, float *m01, float *gap, int32_t *rank, int32_t *side) {
@@ -3194,9 +3194,14 @@ void tripi_zaya_draft_step(
     int32_t *out_toks, float *out_q_probs,
     double *out_head_ms, double *out_mk_ms
 ) {
-    if (!ZD.active || !h_canvas || !out_toks || n_draft <= 0) return;
+    if (!h_canvas || !out_toks || n_draft <= 0) return;
     if (n_draft > 8) n_draft = 8;
     uint64_t local_rng = 0x123456789abcdef0ULL;
+    pthread_mutex_lock(&g_cix_pool_mu);
+    if (!ZD.active) {
+        pthread_mutex_unlock(&g_cix_pool_mu);
+        return;
+    }
     ZD.in_h             = h_canvas;
     ZD.in_n_draft       = n_draft;
     ZD.prev_tok         = prev_tok;
@@ -3209,7 +3214,6 @@ void tripi_zaya_draft_step(
     ZD.bar_sense        = 0;
     ZD.t_head_ms = ZD.t_mk_ms = 0.0;
 
-    pthread_mutex_lock(&g_cix_pool_mu);
     int8_t *sv_xq  = DF.xq_i8mm;
     float  *sv_xv  = DF.xs_vec;
     float  *sv_xu  = DF.xs_us;
@@ -3226,10 +3230,10 @@ void tripi_zaya_draft_step(
     DF.xs_vec  = sv_xv;
     DF.xs_us   = sv_xu;
     DF.xsum_us = sv_xsm;
-    pthread_mutex_unlock(&g_cix_pool_mu);
 
     if (out_head_ms) *out_head_ms = ZD.t_head_ms;
     if (out_mk_ms)   *out_mk_ms   = ZD.t_mk_ms;
+    pthread_mutex_unlock(&g_cix_pool_mu);
 }
 
 void tripi_zaya_draft_free(void) {
