@@ -10,14 +10,27 @@
 /* Family constants mirror TriPiModelFamily in tripi_engine_c.h without creating
  * a circular header dependency so tripi_registry.c can also be linked standalone. */
 enum {
-    REG_FAM_DENSE   = 0,
-    REG_FAM_MOE     = 1,
-    REG_FAM_QWEN4   = 2,
-    REG_FAM_GPTOSS  = 3,
-    REG_FAM_GEMMA4  = 4,
-    REG_FAM_FLUNG   = 5,
-    REG_FAM_PIXELLM = 6,
+    REG_FAM_DENSE      = 0,
+    REG_FAM_MOE        = 1,
+    REG_FAM_QWEN4      = 2,
+    REG_FAM_GPTOSS     = 3,
+    REG_FAM_GEMMA4     = 4,
+    REG_FAM_FLUNG      = 5,
+    REG_FAM_PIXELLM    = 6,
+    REG_FAM_NEMOTRON_H = 7,
 };
+
+/* Forward declarations for first-class Nemotron-H loader/ops and Ideogram 4 diagnostic loader
+ * implemented in tripi_engine_c.c (automatically stubbed in standalone registry unit tests). */
+extern int  tripi_eng_load_nemotron_h(struct TriPiEngine *eng);
+extern int  tripi_eng_load_ideogram4_diag(struct TriPiEngine *eng);
+extern void tripi_eng_nh_ops_destroy(void *ctx);
+extern void tripi_eng_nh_ops_reset(void *ctx);
+extern int  tripi_eng_nh_ops_prefill(void *ctx, const int32_t *ids, const float *embeds_opt,
+                                     int n, int pos0, bool do_head, float *out_h, int32_t *out_tok);
+extern int  tripi_eng_nh_ops_step(void *ctx, int32_t tok, int pos, float *out_h, int32_t *out_tok);
+extern int  tripi_eng_nh_ops_body_step(void *ctx, int32_t tok, int pos, float *out_h);
+extern int  tripi_eng_nh_ops_logits(void *ctx, const float *h, float *out_logits);
 
 static bool arch_eq(const TriPiArchProbe *p, const char *s) {
     return (p && p->arch && strcmp(p->arch, s) == 0);
@@ -186,9 +199,9 @@ static const TriPiArchDescriptor g_builtin_descs[] = {
     },
     {
         .name              = "nemotron_h_moe",
-        .family            = REG_FAM_MOE,
-        .caps              = TRIPI_CAP_PREFILL | TRIPI_CAP_STEP | TRIPI_CAP_LOGITS |
-                             TRIPI_CAP_RECURRENT | TRIPI_CAP_STANDALONE,
+        .family            = REG_FAM_NEMOTRON_H,
+        .caps              = TRIPI_CAP_PREFILL | TRIPI_CAP_STEP | TRIPI_CAP_BODY_STEP |
+                             TRIPI_CAP_LOGITS | TRIPI_CAP_RECURRENT,
         .supported_kv_mask = TRIPI_KV_FMT_F16 | TRIPI_KV_FMT_Q8_0,
         .default_kv_type   = 1,
         .drafter_caps      = TRIPI_DRAFT_CAP_NONE,
@@ -197,8 +210,15 @@ static const TriPiArchDescriptor g_builtin_descs[] = {
         .match             = match_nemotron_h,
         .resolve_kv_type   = NULL,
         .can_batch_probe   = NULL,
-        .load              = NULL,
-        .ops               = {0},
+        .load              = tripi_eng_load_nemotron_h,
+        .ops               = {
+            .destroy   = tripi_eng_nh_ops_destroy,
+            .reset     = tripi_eng_nh_ops_reset,
+            .prefill   = tripi_eng_nh_ops_prefill,
+            .step      = tripi_eng_nh_ops_step,
+            .body_step = tripi_eng_nh_ops_body_step,
+            .logits    = tripi_eng_nh_ops_logits,
+        },
     },
     {
         .name              = "ideogram4",
@@ -212,7 +232,7 @@ static const TriPiArchDescriptor g_builtin_descs[] = {
         .match             = match_ideogram4,
         .resolve_kv_type   = NULL,
         .can_batch_probe   = NULL,
-        .load              = NULL,
+        .load              = tripi_eng_load_ideogram4_diag,
         .ops               = {0},
     },
     {

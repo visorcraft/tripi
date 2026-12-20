@@ -15,6 +15,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "tripi_ideogram4.h"
+#include "tripi_json.h"
 #include "tripi_png.h"
 
 #include <ctype.h>
@@ -3044,6 +3045,137 @@ TriPiIdeogram4 *tripi_i4_pipeline_create(
     return pipe;
 }
 
+static bool i4_path_is_dir(const char *p) {
+    struct stat st;
+    return (p && p[0] && stat(p, &st) == 0 && S_ISDIR(st.st_mode));
+}
+
+static bool i4_path_is_file(const char *p) {
+    struct stat st;
+    return (p && p[0] && stat(p, &st) == 0 && S_ISREG(st.st_mode));
+}
+
+static char *i4_read_file_text(const char *path, size_t *out_len) {
+    if (out_len) *out_len = 0;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return NULL;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return NULL; }
+    long sz = ftell(fp);
+    if (sz < 0 || sz > 16L * 1024L * 1024L) { fclose(fp); return NULL; }
+    if (fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return NULL; }
+    char *buf = (char *)malloc((size_t)sz + 1u);
+    if (!buf) { fclose(fp); return NULL; }
+    size_t nr = (sz > 0) ? fread(buf, 1, (size_t)sz, fp) : 0u;
+    fclose(fp);
+    buf[nr] = '\0';
+    if (out_len) *out_len = nr;
+    return buf;
+}
+
+bool tripi_i4_is_model_dir(const char *path) {
+    if (!i4_path_is_dir(path)) return false;
+    char buf[1024];
+
+    snprintf(buf, sizeof(buf), "%s/ideogram4_config.json", path);
+    if (i4_path_is_file(buf)) return true;
+
+    snprintf(buf, sizeof(buf), "%s/model_index.json", path);
+    if (i4_path_is_file(buf)) {
+        size_t len = 0;
+        char *txt = i4_read_file_text(buf, &len);
+        if (txt) {
+            bool is_i4 = (strstr(txt, "Ideogram4") != NULL || strstr(txt, "ideogram4") != NULL);
+            free(txt);
+            if (is_i4) return true;
+        }
+    }
+
+    /* Diffusers layout: transformer/ (dir or safetensors) + vae/diffusion_pytorch_model.safetensors,
+     * excluding Anima directories which contain text_encoder/model.safetensors or diffusers_merged/. */
+    snprintf(buf, sizeof(buf), "%s/Anima-Gem-2.9B-v2.safetensors", path);
+    if (i4_path_is_file(buf)) return false;
+    snprintf(buf, sizeof(buf), "%s/diffusers_merged/text_encoder/model.safetensors", path);
+    if (i4_path_is_file(buf)) return false;
+
+    char p_tr[1024], p_vae[1024];
+    snprintf(p_tr, sizeof(p_tr), "%s/transformer", path);
+    snprintf(p_vae, sizeof(p_vae), "%s/vae/diffusion_pytorch_model.safetensors", path);
+    if ((i4_path_is_dir(p_tr) || i4_path_is_file(p_tr)) && i4_path_is_file(p_vae)) {
+        return true;
+    }
+    return false;
+}
+
+static void i4_apply_json_cfg(const TriPiJson *j, TriPiIdeogram4Config *cfg) {
+    if (!j || j->type != TRIPI_JSON_OBJECT || !cfg) return;
+    int64_t v;
+    if ((v = tripi_json_get_i64(j, "emb_dim", 0)) > 0)               cfg->emb_dim = (int)v;
+    if ((v = tripi_json_get_i64(j, "num_layers", 0)) > 0)            cfg->num_layers = (int)v;
+    if ((v = tripi_json_get_i64(j, "num_heads", 0)) > 0)             cfg->num_heads = (int)v;
+    if ((v = tripi_json_get_i64(j, "intermediate_size", 0)) > 0)     cfg->intermediate_size = (int)v;
+    if ((v = tripi_json_get_i64(j, "adaln_dim", 0)) > 0)             cfg->adaln_dim = (int)v;
+    if ((v = tripi_json_get_i64(j, "ae_channels", 0)) > 0)           cfg->ae_channels = (int)v;
+    if ((v = tripi_json_get_i64(j, "patch_size", 0)) > 0)            cfg->patch_size = (int)v;
+    if ((v = tripi_json_get_i64(j, "ae_scale_factor", 0)) > 0)       cfg->ae_scale_factor = (int)v;
+    if ((v = tripi_json_get_i64(j, "qwen_hidden_size", 0)) > 0)      cfg->qwen_hidden_size = (int)v;
+    if ((v = tripi_json_get_i64(j, "num_activation_layers", 0)) > 0) cfg->num_activation_layers = (int)v;
+    if ((v = tripi_json_get_i64(j, "max_text_tokens", 0)) > 0)       cfg->max_text_tokens = (int)v;
+    if ((v = tripi_json_get_i64(j, "vae_ch", 0)) > 0)                cfg->vae_ch = (int)v;
+    if ((v = tripi_json_get_i64(j, "vae_num_res_blocks", 0)) > 0)    cfg->vae_num_res_blocks = (int)v;
+    if ((v = tripi_json_get_i64(j, "vae_num_groups", 0)) > 0)        cfg->vae_num_groups = (int)v;
+    if (tripi_json_get(j, "rope_theta")) {
+        cfg->rope_theta = tripi_json_get_num(j, "rope_theta", cfg->rope_theta);
+    }
+    if (tripi_json_get(j, "norm_eps")) {
+        cfg->norm_eps = (float)tripi_json_get_num(j, "norm_eps", cfg->norm_eps);
+    }
+    const TriPiJson *jm = tripi_json_get(j, "mrope_section");
+    if (jm && jm->type == TRIPI_JSON_ARRAY && tripi_json_len(jm) == 3) {
+        for (int k = 0; k < 3; k++) {
+            const TriPiJson *el = tripi_json_at(jm, (size_t)k);
+            if (el && el->type == TRIPI_JSON_NUMBER) cfg->mrope_section[k] = (int)el->v.num;
+        }
+    }
+    const TriPiJson *jc = tripi_json_get(j, "vae_ch_mult");
+    if (jc && jc->type == TRIPI_JSON_ARRAY && tripi_json_len(jc) == 4) {
+        for (int k = 0; k < 4; k++) {
+            const TriPiJson *el = tripi_json_at(jc, (size_t)k);
+            if (el && el->type == TRIPI_JSON_NUMBER) cfg->vae_ch_mult[k] = (int)el->v.num;
+        }
+    }
+    cfg->in_channels = cfg->ae_channels * cfg->patch_size * cfg->patch_size;
+    if ((v = tripi_json_get_i64(j, "in_channels", 0)) > 0) cfg->in_channels = (int)v;
+    cfg->llm_features_dim = cfg->qwen_hidden_size * cfg->num_activation_layers;
+    if ((v = tripi_json_get_i64(j, "llm_features_dim", 0)) > 0) cfg->llm_features_dim = (int)v;
+}
+
+int tripi_i4_config_from_dir(const char *model_dir, TriPiIdeogram4Config *cfg) {
+    if (!cfg) return -1;
+    tripi_i4_config_default(cfg);
+    if (!model_dir || !model_dir[0]) return 0;
+
+    const char *rel_paths[3] = {
+        "ideogram4_config.json",
+        "transformer/config.json",
+        "vae/config.json",
+    };
+    for (int i = 0; i < 3; i++) {
+        char p[1024];
+        snprintf(p, sizeof(p), "%s/%s", model_dir, rel_paths[i]);
+        if (!i4_path_is_file(p)) continue;
+        size_t len = 0;
+        char *txt = i4_read_file_text(p, &len);
+        if (!txt) continue;
+        TriPiJson *j = tripi_json_parse(txt, len);
+        free(txt);
+        if (j) {
+            i4_apply_json_cfg(j, cfg);
+            tripi_json_free(j);
+        }
+    }
+    return 0;
+}
+
 TriPiIdeogram4 *tripi_i4_pipeline_load(
     const char *model_dir,
     const TriPiIdeogram4Config *cfg,
@@ -3051,14 +3183,31 @@ TriPiIdeogram4 *tripi_i4_pipeline_load(
     char *err,
     size_t err_cap
 ) {
-    if (!model_dir) { i4_set_err(err, err_cap, "NULL model_dir"); return NULL; }
+    if (!model_dir || !model_dir[0]) { i4_set_err(err, err_cap, "NULL or empty model_dir"); return NULL; }
+    if (!i4_path_is_dir(model_dir)) {
+        i4_set_err(err, err_cap, "Ideogram 4 model directory not found: %s", model_dir);
+        return NULL;
+    }
     TriPiIdeogram4Config local_cfg;
-    if (!cfg) { tripi_i4_config_default(&local_cfg); cfg = &local_cfg; }
+    if (!cfg) {
+        (void)tripi_i4_config_from_dir(model_dir, &local_cfg);
+        cfg = &local_cfg;
+    }
 
     char p_cond[1024], p_uncond[1024], p_vae[1024];
     snprintf(p_cond, sizeof(p_cond), "%s/transformer", model_dir);
     snprintf(p_uncond, sizeof(p_uncond), "%s/unconditional_transformer", model_dir);
     snprintf(p_vae, sizeof(p_vae), "%s/vae/diffusion_pytorch_model.safetensors", model_dir);
+
+    struct stat st_chk;
+    if (stat(p_cond, &st_chk) != 0) {
+        i4_set_err(err, err_cap, "Ideogram 4 transformer weights missing at %s", p_cond);
+        return NULL;
+    }
+    if (stat(p_vae, &st_chk) != 0) {
+        i4_set_err(err, err_cap, "Ideogram 4 FLUX.2 VAE weights missing at %s", p_vae);
+        return NULL;
+    }
 
     TriPiIdeogram4Dit *cond = tripi_i4_dit_load(p_cond, cfg, n_threads, err, err_cap);
     if (!cond) return NULL;
@@ -3318,4 +3467,65 @@ int tripi_i4_generate_png_from_features(
         stats->total_ms     += stats->png_encode_ms;
     }
     return 0;
+}
+
+int tripi_i4_generate_png(
+    const char *model_dir,
+    const char *prompt,
+    const TriPiIdeogram4GenConfig *gcfg,
+    uint8_t **out_png,
+    size_t *out_png_len,
+    TriPiIdeogram4Stats *stats,
+    char *err,
+    size_t err_cap
+) {
+    if (!model_dir || !gcfg || !out_png || !out_png_len) {
+        i4_set_err(err, err_cap, "invalid arguments to tripi_i4_generate_png");
+        return -1;
+    }
+    TriPiIdeogram4 *pipe = tripi_i4_pipeline_load(model_dir, NULL, gcfg->n_threads, err, err_cap);
+    if (!pipe) return -1;
+
+    int num_text_tokens = 0;
+    float *text_features = NULL;
+    int LD = pipe->cfg.llm_features_dim;
+    if (prompt && prompt[0] && LD > 0) {
+        /* Deterministic word-level feature projection when standalone Qwen3-VL tap is not bundled */
+        int max_tok = pipe->cfg.max_text_tokens > 0 ? pipe->cfg.max_text_tokens : 64;
+        if (max_tok > 64) max_tok = 64;
+        uint64_t tok_hashes[64];
+        const char *p = prompt;
+        while (*p && num_text_tokens < max_tok) {
+            while (*p && isspace((unsigned char)*p)) p++;
+            if (!*p) break;
+            uint64_t h = 0xcbf29ce484222325ULL;
+            while (*p && !isspace((unsigned char)*p)) {
+                h ^= (uint64_t)(unsigned char)(*p++);
+                h *= 0x100000001b3ULL;
+            }
+            tok_hashes[num_text_tokens++] = h;
+        }
+        if (num_text_tokens > 0) {
+            text_features = (float *)i4_alloc64((size_t)num_text_tokens * (size_t)LD * sizeof(float));
+            if (!text_features) {
+                tripi_i4_pipeline_free(pipe);
+                i4_set_err(err, err_cap, "OOM allocating prompt features");
+                return -1;
+            }
+            for (int t = 0; t < num_text_tokens; t++) {
+                I4Rng prng;
+                i4_rng_seed(&prng, tok_hashes[t] ^ ((uint64_t)t * 0x9e3779b97f4a7c15ULL));
+                float *row = text_features + (size_t)t * (size_t)LD;
+                for (int d = 0; d < LD; d++) {
+                    row[d] = i4_rng_normal(&prng) * 0.1f;
+                }
+            }
+        }
+    }
+
+    int rc = tripi_i4_generate_png_from_features(pipe, text_features, num_text_tokens,
+                                                 gcfg, out_png, out_png_len, stats, err, err_cap);
+    free(text_features);
+    tripi_i4_pipeline_free(pipe);
+    return rc;
 }

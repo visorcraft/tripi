@@ -1523,7 +1523,8 @@ static bool route_arch_glimmer(const char *a) {
 static bool route_arch_qwen35(const char *a) {
     return a && (strcmp(a, "qwen35") == 0 || strcmp(a, "qwen35moe") == 0 ||
                  strcmp(a, "qwen3") == 0 || strcmp(a, "qwen3moe") == 0 ||
-                 strcmp(a, "quokka") == 0 || strcmp(a, "nanbeige") == 0);
+                 strcmp(a, "quokka") == 0 || strcmp(a, "nanbeige") == 0 ||
+                 strcmp(a, "nemotron_h_moe") == 0 || strcmp(a, "nemotron_h") == 0);
 }
 
 int tripi_tools_route(
@@ -2782,23 +2783,19 @@ static void ts_pump(TriPiToolStreamParser *p) {
                 p->skip_leading_nl = false;
             }
 
-            if (!p->parse_tools && !p->glimmer_mode) {
-                ts_emit_text(p, TRIPI_SSE_DELTA_CONTENT, p->buf, p->buf_len);
-                ts_buf_consume(p, p->buf_len);
-                return;
-            }
-
-            const char *tc_open   = p->parse_tools ? mem_find(p->buf, p->buf_len, "<tool_call>", 11u) : NULL;
-            const char *atem_open = p->parse_tools ? mem_find(p->buf, p->buf_len, "<atem:function_calls>", 21u) : NULL;
-            const char *eom_tok   = p->glimmer_mode ? mem_find(p->buf, p->buf_len, "<|eom|>", 7u) : NULL;
-            const char *start_tok = p->glimmer_mode ? mem_find(p->buf, p->buf_len, "<|start|>", 9u) : NULL;
+            const char *think_open = (!p->glimmer_mode) ? mem_find(p->buf, p->buf_len, "<think>", 7u) : NULL;
+            const char *tc_open    = p->parse_tools ? mem_find(p->buf, p->buf_len, "<tool_call>", 11u) : NULL;
+            const char *atem_open  = p->parse_tools ? mem_find(p->buf, p->buf_len, "<atem:function_calls>", 21u) : NULL;
+            const char *eom_tok    = p->glimmer_mode ? mem_find(p->buf, p->buf_len, "<|eom|>", 7u) : NULL;
+            const char *start_tok  = p->glimmer_mode ? mem_find(p->buf, p->buf_len, "<|start|>", 9u) : NULL;
 
             const char *earliest = NULL;
-            int kind = 0; /* 1=tc, 2=atem, 3=eom, 4=start */
+            int kind = 0; /* 1=tc, 2=atem, 3=eom, 4=start, 5=think */
             if (tc_open) { earliest = tc_open; kind = 1; }
             if (atem_open && (!earliest || atem_open < earliest)) { earliest = atem_open; kind = 2; }
             if (eom_tok && (!earliest || eom_tok < earliest)) { earliest = eom_tok; kind = 3; }
             if (start_tok && (!earliest || start_tok < earliest)) { earliest = start_tok; kind = 4; }
+            if (think_open && (!earliest || think_open < earliest)) { earliest = think_open; kind = 5; }
 
             if (earliest) {
                 size_t before = (size_t)(earliest - p->buf);
@@ -2827,15 +2824,22 @@ static void ts_pump(TriPiToolStreamParser *p) {
                     ts_buf_consume(p, before + 7u);
                     p->state = TS_STATE_GLIMMER_HDR;
                     p->glimmer_in_tool = false;
-                } else {
+                } else if (kind == 4) {
                     ts_buf_consume(p, before);
                     p->state = TS_STATE_GLIMMER_HDR;
                     p->glimmer_in_tool = false;
+                } else {
+                    ts_buf_consume(p, before + 7u);
+                    p->state = TS_STATE_THINK;
                 }
                 continue;
             }
 
             size_t hold = 0;
+            if (!p->glimmer_mode) {
+                size_t ht = partial_tag_suffix(p->buf, p->buf_len, "<think>", 7u);
+                if (ht > hold) hold = ht;
+            }
             if (p->parse_tools) {
                 size_t h1 = partial_tag_suffix(p->buf, p->buf_len, "<tool_call>", 11u);
                 size_t h2 = partial_tag_suffix(p->buf, p->buf_len, "<atem:function_calls>", 21u);
