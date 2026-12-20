@@ -767,11 +767,14 @@ static void handle_health(ServerState *srv, int fd) {
     tripi_jb_cstr(&jb, srv->model_name);
     tripi_jb_puts(&jb, ",\"arch\":");
     tripi_jb_cstr(&jb, srv->info.arch);
+    char cfg_json[1024];
+    tripi_config_format_json(srv->eng ? tripi_engine_resolved_config(srv->eng) : NULL,
+                             cfg_json, sizeof(cfg_json));
     tripi_jb_printf(&jb,
         ",\"tmax\":%d,\"vocab\":%d,\"has_npu\":%s,\"has_gpu_head\":%s"
         ",\"has_mtp\":%s,\"has_loopres\":%s,\"effective_nl\":%d,\"has_recall\":%s,\"multimodal_ready\":%s,\"vision_gpu_active\":%s"
         ",\"vpu_enabled\":%s,\"image_gen_ready\":%s,\"can_batch\":%s,\"effective_batch_cap\":%d"
-        ",\"kv_mib\":%.2f,\"rss_mib\":%.2f,\"uptime_s\":%.1f}",
+        ",\"kv_mib\":%.2f,\"rss_mib\":%.2f,\"uptime_s\":%.1f,\"resolved_config\":%s}",
         srv->info.tmax, srv->info.vocab,
         srv->info.has_npu ? "true" : "false",
         srv->info.has_gpu_head ? "true" : "false",
@@ -786,7 +789,7 @@ static void handle_health(ServerState *srv, int fd) {
         srv->info.can_batch ? "true" : "false",
         sst.effective_batch_cap,
         (double)srv->info.kv_bytes / (1024.0 * 1024.0),
-        rss, tripi_mono_sec() - srv->start_time);
+        rss, tripi_mono_sec() - srv->start_time, cfg_json);
     send_http_json(fd, 200, "OK", jb.buf, jb.len);
     tripi_jb_free(&jb);
 }
@@ -832,8 +835,11 @@ static void handle_metrics(ServerState *srv, int fd) {
     tripi_engine_spec_gate_stats(srv->eng, &sg);
     double spec_tau = sg.passes ? (double)sg.committed / (double)sg.passes : 0.0;
 
+    char cfg_json[1024];
+    tripi_config_format_json(srv->eng ? tripi_engine_resolved_config(srv->eng) : NULL,
+                             cfg_json, sizeof(cfg_json));
     TriPiJsonBuf jb;
-    tripi_jb_init(&jb, 1792);
+    tripi_jb_init(&jb, 2304);
     tripi_jb_printf(&jb,
         "{\"engine\":\"tripi-pure-c\",\"uptime_s\":%.2f,\"load_ms\":%.2f"
         ",\"requests_total\":%llu,\"requests_ok\":%llu,\"requests_err\":%llu"
@@ -853,7 +859,8 @@ static void handle_metrics(ServerState *srv, int fd) {
         ",\"adaptive_b_enabled\":%d,\"adaptive_b_class\":%d,\"adaptive_b_switches\":%llu"
         ",\"adaptive_b_mean_b\":[%.2f,%.2f,%.2f,%.2f],\"adaptive_b_samples\":[%u,%u,%u,%u]"
         ",\"spec_passes\":%llu,\"spec_committed\":%llu,\"spec_tau\":%.3f"
-        ",\"spec_skipped_steps\":%llu,\"spec_reprobes\":%llu,\"spec_off_events\":%llu,\"spec_gate_ratio_x1000\":%.1f}",
+        ",\"spec_skipped_steps\":%llu,\"spec_reprobes\":%llu,\"spec_off_events\":%llu,\"spec_gate_ratio_x1000\":%.1f"
+        ",\"resolved_config\":%s}",
         tripi_mono_sec() - srv->start_time, srv->info.load_s * 1e3,
         (unsigned long long)rtot, (unsigned long long)rok, (unsigned long long)rerr,
         (unsigned long long)ptot, (unsigned long long)gtot,
@@ -880,7 +887,7 @@ static void handle_metrics(ServerState *srv, int fd) {
         (unsigned)sst.samples_class[2], (unsigned)sst.samples_class[3],
         (unsigned long long)sg.passes, (unsigned long long)sg.committed, spec_tau,
         (unsigned long long)sg.skipped_steps, (unsigned long long)sg.reprobes,
-        (unsigned long long)sg.off_events, sg.last_ratio_x1000);
+        (unsigned long long)sg.off_events, sg.last_ratio_x1000, cfg_json);
     send_http_json(fd, 200, "OK", jb.buf, jb.len);
     tripi_jb_free(&jb);
 }

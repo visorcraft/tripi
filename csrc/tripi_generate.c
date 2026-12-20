@@ -539,9 +539,21 @@ int tripi_engine_generate_embeds_handoff(
     bool want_pld    = (gp.pld_policy == TRIPI_POLICY_ON)    || (gp.pld_policy == TRIPI_POLICY_OFF && gp.use_pld);
     bool want_eagle3 = (gp.eagle3_policy == TRIPI_POLICY_ON) || (gp.eagle3_policy == TRIPI_POLICY_OFF && gp.use_eagle3);
     bool want_draft  = (gp.drafter_policy == TRIPI_POLICY_ON)|| (gp.drafter_policy == TRIPI_POLICY_OFF && gp.use_drafter);
-    const char *zsf_env = getenv("TRIPI_ZAYA_SF");
-    bool zsf_env_on  = (zsf_env && zsf_env[0] && atoi(zsf_env) > 0);
-    bool zsf_env_off = (zsf_env && zsf_env[0] && atoi(zsf_env) == 0);
+    TriPiRequestConfig req_cfg;
+    {
+        TriPiConfigRequestInput req_in = {
+            .spec_gate       = -1,
+            .spec_profile    = -1,
+            .zaya_sf         = (gp.zaya_sf_policy == TRIPI_POLICY_ON) ? 1
+                             : ((gp.zaya_sf_policy == TRIPI_POLICY_OFF && gp.use_zaya_sf) ? 1 : -1),
+            .g4_tail_aux     = -1,
+            .eagle3_stream_k = -1,
+            .has_stream      = eng->info.has_stream,
+        };
+        tripi_config_request_resolve(&req_in, &req_cfg);
+    }
+    bool zsf_env_on  = (req_cfg.src_zaya_sf == TRIPI_CFG_SRC_ENV && req_cfg.zaya_sf_override > 0);
+    bool zsf_env_off = (req_cfg.src_zaya_sf == TRIPI_CFG_SRC_ENV && req_cfg.zaya_sf_override == 0);
     bool want_zaya_sf = !zsf_env_off &&
                         (zsf_env_on ||
                          (gp.zaya_sf_policy == TRIPI_POLICY_ON) ||
@@ -583,8 +595,7 @@ int tripi_engine_generate_embeds_handoff(
         tripi_drafter_reset(eng->drafter);
         if (eng->info.family == TRIPI_FAMILY_GEMMA4) {
             int dr_tmax = (eng->cfg.tmax > 4096) ? eng->cfg.tmax : 4096;
-            const char *tenv = getenv("TRIPI_G4_TAIL_AUX");
-            int eff_tail = tenv ? atoi(tenv) : 128;
+            int eff_tail = req_cfg.g4_tail_aux;
             if (eff_tail > 0 && n_prompt > eff_tail) {
                 int cap_t = dr_tmax - gp.max_new - 32;
                 if (cap_t < 32) cap_t = 32;
@@ -831,8 +842,7 @@ int tripi_engine_generate_embeds_handoff(
     /* Speculation auto-gate: TRIPI_SPEC_GATE is read once per call ("0" = always-on for the five non-PLD
      * strategies); short generations keep the always-on behaviour as well. The controller lives on the stack
      * for this call and its counters are folded into eng->spec_gate after the decode loop. */
-    const char *sg_env = getenv("TRIPI_SPEC_GATE");
-    bool spec_gate = !(sg_env && sg_env[0] && atoi(sg_env) == 0) &&
+    bool spec_gate = req_cfg.spec_gate &&
                      gp.max_new >= TRIPI_SPEC_ECON_MIN_NEW;
     TriPiSpecEcon spec_econ;
     tripi_spec_econ_reset(&spec_econ);
@@ -867,8 +877,7 @@ int tripi_engine_generate_embeds_handoff(
         int ctx_pos0 = n_prompt - dr_pos_off;
         if (!aux_ver) { gen_rc = -1; }
 
-        const char *sp_env = getenv("TRIPI_SPEC_PROFILE");
-        bool spec_prof = (sp_env && sp_env[0] == '1');
+        bool spec_prof = req_cfg.spec_profile;
         double p_draft_ms = 0.0, p_dr_ctx = 0.0, p_dr_body = 0.0, p_dr_head = 0.0, p_dr_sel = 0.0;
         double p_snap_ms = 0.0, p_ver_ms = 0.0, p_aux_ms = 0.0, p_commit_ms = 0.0, p_emit_ms = 0.0, p_tail_ms = 0.0;
         double p_full_acc_ver_ms = 0.0, p_part_acc_ver_ms = 0.0;
@@ -1419,8 +1428,7 @@ int tripi_engine_generate_embeds_handoff(
          * bench/gpt_oss_120b_streaming_results.json (geomean tps vs plain_pf0): eagle3_k1 -5.7%, k2 -22%,
          * k4 -42%: verify reads the union of experts for k+1 positions, so width costs far more than it accepts. */
         if (eng->info.has_stream) {
-            const char *esk = getenv("TRIPI_EAGLE3_STREAM_K");
-            int k_stream = (esk && esk[0]) ? atoi(esk) : 1;
+            int k_stream = req_cfg.eagle3_stream_k;
             if (k_stream <= 0) k_stream = 1;
             if (eff_k_e3 > k_stream) eff_k_e3 = k_stream;
         }

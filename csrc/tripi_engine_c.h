@@ -13,9 +13,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "tripi_config.h"
 #include "tripi_gguf.h"
 #include "tripi_lora_types.h"
 #include "tripi_planner.h"
+#include "tripi_registry.h"
 #include "tripi_stream.h"
 #include "tripi_tokenizer.h"
 #include "tripi_pld.h"
@@ -241,7 +243,15 @@ void         tripi_gen_params_default(TriPiGenParams *p);
 bool         tripi_engine_mtp_enabled(const TriPiEngine *eng, const TriPiGenParams *gp);
 
 TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg);
+/* Create an engine backed by a registered/synthetic TriPiArchDescriptor + ops vtable (R7). */
+TriPiEngine *tripi_engine_create_synthetic(const TriPiArchDescriptor *desc,
+                                           void *backend_ctx,
+                                           const TriPiEngineInfo *info,
+                                           const TriPiEngineConfig *cfg);
 void         tripi_engine_destroy(TriPiEngine *eng);
+
+const TriPiResolvedConfig  *tripi_engine_resolved_config(const TriPiEngine *eng);
+const TriPiArchDescriptor  *tripi_engine_descriptor(const TriPiEngine *eng);
 
 struct TriPiGemma4Runner;
 struct TriPiPixelModel;
@@ -286,6 +296,9 @@ int     tripi_engine_head_batch_argmax(TriPiEngine *eng, const float *h_rows, in
 /* Batched MTP drafting across B slots (out_drafts stride k; out_n_drafts[b] in 0..k). */
 int     tripi_engine_batch_mtp_draft(TriPiEngine *eng, int B, const int *slot_ids, const float *last_h,
                                      const int32_t *last_toks, int k, int32_t *out_drafts, int *out_n_drafts);
+/* Optional sequence checkpoint serialization via backend coarse ops facade (R7). */
+int     tripi_engine_checkpoint_save(TriPiEngine *eng, int slot_id, void *buf, size_t cap, size_t *out_len);
+int     tripi_engine_checkpoint_load(TriPiEngine *eng, int slot_id, const void *buf, size_t len);
 void    tripi_canonicalize_sampler(const TriPiGenParams *in, int vocab, TriPiCanonSampler *out);
 int32_t tripi_engine_sample(const float *logits, int vocab, const TriPiGenParams *p, uint64_t *rng_state,
                             const int32_t *recent_ids, int n_recent);

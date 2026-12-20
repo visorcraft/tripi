@@ -174,6 +174,12 @@ struct TriPiEngine {
     float             *spec_hall;    /* [17 * H] */
     TriPiLoraAdapter  *lora;         /* optional runtime PEFT LoRA adapter (must outlive tripi_v2_moe_free) */
     TriPiSpecGateStats spec_gate;    /* speculation auto-gate aggregate (W1); never reset per request */
+
+    /* R7: model registry descriptor, coarse backend ops facade, and typed resolved config */
+    const TriPiArchDescriptor *arch_desc;
+    const TriPiBackendOps     *ops;
+    void                      *ops_ctx;
+    TriPiResolvedConfig        resolved_cfg;
 };
 
 /* Core helpers (tripi_engine_c.c) */
