@@ -23,6 +23,7 @@
 #include "tripi_gemma4.h"
 #include "tripi_gguf.h"
 #include "tripi_hash.h"
+#include "tripi_v2_test_hooks.h"
 #include "tripi_json.h"
 #include "tripi_npu.h"
 #include "tripi_paths.h"

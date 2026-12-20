@@ -5,6 +5,7 @@
 //   - Standard MoE Transformers (Qwen3-30B-A3B Q4_K_M, SmallThinker-21B-A3B Q3_K_S)
 #define _GNU_SOURCE
 #include "tripi_v2.h"
+#include "tripi_v2_test_hooks.h"
 #include "tripi_v2_internal.h"
 #include "tripi_v2_attn.h"
 #include "tripi_arm_bfmmla.h"

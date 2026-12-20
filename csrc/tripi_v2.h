@@ -426,7 +426,6 @@ void    tripi_v2_fwht_rows_f32(float *x, int n_rows, int K, int block_size, cons
 
 // 3-Way Cooperative Dense FFN Hooks (Qwen3.8-27B & Ternary-Bonsai-2.5-27B: NPU + Mali-G720 GPU + 7x A720!)
 int     tripi_v2_moe_set_spec_capture(int enable, int M_tok);
-void    tripi_v2_moe_set_spec_alloc_fail_for_test(int fail_after);
 void    tripi_v2_moe_dense_attn_prep(int layer, int n, int pos0, float *npu_hin_va, float *gpu_hin_opt);
 void    tripi_v2_moe_dense_attn_start(int layer, int n, int pos0, float *npu_hin_va);
 void    tripi_v2_moe_dense_attn_cpu(int layer, int n, int pos0, int attn_npu);
