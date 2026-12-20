@@ -45,6 +45,14 @@ static bool match_pixellm(const TriPiArchProbe *p) {
     return arch_eq(p, "pixellm");
 }
 
+static bool match_nemotron_h(const TriPiArchProbe *p) {
+    return arch_eq(p, "nemotron_h_moe") || arch_eq(p, "nemotron_h");
+}
+
+static bool match_ideogram4(const TriPiArchProbe *p) {
+    return arch_eq(p, "ideogram4") || arch_eq(p, "ideogram4-dit");
+}
+
 static bool match_moe_family(const TriPiArchProbe *p) {
     if (!p || !p->arch) return false;
     if (p->expert_count > 0) return true;
@@ -102,8 +110,8 @@ static const TriPiArchDescriptor g_builtin_descs[] = {
         .supported_kv_mask = TRIPI_KV_FMT_F16,
         .default_kv_type   = 0,
         .drafter_caps      = TRIPI_DRAFT_CAP_DRAFTER,
-        .max_batch         = 1,
-        .max_slots         = 1,
+        .max_batch         = 8,
+        .max_slots         = 8,
         .match             = match_gemma4,
         .resolve_kv_type   = NULL,
         .can_batch_probe   = NULL,
@@ -173,6 +181,37 @@ static const TriPiArchDescriptor g_builtin_descs[] = {
         .match             = match_pixellm,
         .resolve_kv_type   = NULL,
         .can_batch_probe   = can_batch_pixellm,
+        .load              = NULL,
+        .ops               = {0},
+    },
+    {
+        .name              = "nemotron_h_moe",
+        .family            = REG_FAM_MOE,
+        .caps              = TRIPI_CAP_PREFILL | TRIPI_CAP_STEP | TRIPI_CAP_LOGITS |
+                             TRIPI_CAP_RECURRENT | TRIPI_CAP_GPU_HEAD,
+        .supported_kv_mask = TRIPI_KV_FMT_F16 | TRIPI_KV_FMT_Q8_0,
+        .default_kv_type   = 1,
+        .drafter_caps      = TRIPI_DRAFT_CAP_PLD,
+        .max_batch         = 1,
+        .max_slots         = 1,
+        .match             = match_nemotron_h,
+        .resolve_kv_type   = NULL,
+        .can_batch_probe   = NULL,
+        .load              = NULL,
+        .ops               = {0},
+    },
+    {
+        .name              = "ideogram4",
+        .family            = REG_FAM_DENSE,
+        .caps              = TRIPI_CAP_NPU | TRIPI_CAP_GPU_HEAD,
+        .supported_kv_mask = TRIPI_KV_FMT_NONE,
+        .default_kv_type   = 0,
+        .drafter_caps      = TRIPI_DRAFT_CAP_NONE,
+        .max_batch         = 1,
+        .max_slots         = 1,
+        .match             = match_ideogram4,
+        .resolve_kv_type   = NULL,
+        .can_batch_probe   = NULL,
         .load              = NULL,
         .ops               = {0},
     },

@@ -81,12 +81,13 @@ $(shell $(call UPDATE_STAMP,$(SANPIC_STAMP),$(CC_CMD) $(SAN_FLAGS) $(PIC_CFLAGS)
 endif
 endif
 
-V2_SRCS    := csrc/tripi_v2.c csrc/tripi_v2_pack.c csrc/tripi_v2_attn.c
-V4_SRCS    := csrc/tripi_runtime.c csrc/tripi_workspace.c csrc/tripi_sequence.c csrc/tripi_v4_model.c
+V2_SRCS    := csrc/tripi_v2.c csrc/tripi_v2_pack.c csrc/tripi_v2_attn.c csrc/tripi_quant_common.c
+V4_SRCS    := csrc/tripi_runtime.c csrc/tripi_workspace.c csrc/tripi_sequence.c csrc/tripi_v4_model.c csrc/tripi_quant_common.c
 PUREC_SRCS := csrc/tripi_config.c csrc/tripi_registry.c csrc/tripi_backend_bind.c csrc/tripi_gguf.c csrc/tripi_hash.c csrc/tripi_io.c csrc/tripi_pack_cache.c csrc/tripi_planner.c \
               csrc/tripi_tokenizer.c csrc/tripi_stop_match.c csrc/tripi_sampler.c csrc/tripi_pld.c \
               csrc/tripi_json.c csrc/tripi_tools.c csrc/tripi_safetensors.c csrc/tripi_drafter.c csrc/tripi_dense27b.c \
               csrc/tripi_gemma4.c csrc/tripi_flung.c csrc/tripi_pixel.c csrc/tripi_mm.c \
+              csrc/tripi_nemotron_h.c csrc/tripi_ideogram4.c \
               csrc/tripi_png.c csrc/tripi_anima_text.c csrc/tripi_anima_vae.c csrc/tripi_anima_dit.c \
               csrc/tripi_lora.c csrc/tripi_detect.c \
               csrc/tripi_engine_backend.c csrc/tripi_engine_load.c csrc/tripi_generate.c csrc/tripi_engine_c.c \
@@ -174,7 +175,7 @@ $(OBJ)/%.o: csrc/%.c $(CFLAGS_STAMP) | $(OBJ)
 	$(CC_CMD) $(CFLAGS) -MMD -MP -MF $(@:.o=.d) -c $< -o $@
 
 $(OBJ_PIC)/%.o: csrc/%.c $(PICFLAGS_STAMP) | $(OBJ_PIC)
-	$(CC_CMD) $(CFLAGS) $(PIC_CFLAGS) -MMD -MP -MF $(@:.o=.d) -c $< -o $@
+	$(CC_CMD) $(CFLAGS) $(PIC_CFLAGS) -DTRIPI_QUANT_USE_COMMON -MMD -MP -MF $(@:.o=.d) -c $< -o $@
 
 $(OBJ_ENG)/%.o: csrc/%.c $(CFLAGS_STAMP) | $(OBJ_ENG)
 	$(CC_CMD) $(CFLAGS) -fPIC -MMD -MP -MF $(@:.o=.d) -c $< -o $@
@@ -205,8 +206,8 @@ $(BUILD)/libtripi_recall.so.$(SOVERSION): $(OBJ_PIC)/tripi_recall.o csrc/exports
 $(BUILD)/libtripi_vpu.so.$(SOVERSION): $(OBJ_PIC)/tripi_vpu.o csrc/exports/libtripi_vpu.map | $(BUILD)
 	$(call LINK_SHLIB,$(CFLAGS),csrc/exports/libtripi_vpu.map,$(OBJ_PIC)/tripi_vpu.o,-lm)
 
-$(BUILD)/libtripi_vision.so.$(SOVERSION): $(OBJ_PIC)/tripi_vision.o csrc/exports/libtripi_vision.map $(BUILD)/valhall_vis_bf16.spv $(BUILD)/valhall_vis_i8.spv | $(BUILD)
-	$(call LINK_SHLIB,$(CFLAGS),csrc/exports/libtripi_vision.map,$(OBJ_PIC)/tripi_vision.o,$(LDFLAGS))
+$(BUILD)/libtripi_vision.so.$(SOVERSION): $(OBJ_PIC)/tripi_vision.o $(OBJ_PIC)/tripi_quant_common.o csrc/exports/libtripi_vision.map $(BUILD)/valhall_vis_bf16.spv $(BUILD)/valhall_vis_i8.spv | $(BUILD)
+	$(call LINK_SHLIB,$(CFLAGS),csrc/exports/libtripi_vision.map,$(OBJ_PIC)/tripi_vision.o $(OBJ_PIC)/tripi_quant_common.o,$(LDFLAGS))
 
 $(BUILD)/libtripi_npu.so.$(SOVERSION): $(OBJ_PIC)/tripi_npu.o $(OBJ_PIC)/tripi_npu_core.o $(OBJ_PIC)/tripi_hash.o csrc/exports/libtripi_npu.map | $(BUILD)
 	$(call LINK_SHLIB,$(CFLAGS),csrc/exports/libtripi_npu.map,$(OBJ_PIC)/tripi_npu.o $(OBJ_PIC)/tripi_npu_core.o $(OBJ_PIC)/tripi_hash.o,-lm -pthread)

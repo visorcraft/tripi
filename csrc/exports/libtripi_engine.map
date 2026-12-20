@@ -86,6 +86,7 @@ TRIPI_ENGINE_1.0 {
         tripi_engine_save_live_slot;
         tripi_engine_batch_forward;
         tripi_engine_head_batch_argmax;
+        tripi_engine_head_batch_topk;
         tripi_engine_batch_mtp_draft;
         tripi_engine_checkpoint_save;
         tripi_engine_checkpoint_load;

@@ -1,4 +1,7 @@
-static const uint64_t tripi_iq2xxs_grid[256] = {
+#ifndef TRIPI_QTAB_LINK
+#define TRIPI_QTAB_LINK static
+#endif
+TRIPI_QTAB_LINK const uint64_t tripi_iq2xxs_grid[256] = {
 0x0808080808080808, 0x080808080808082b, 0x0808080808081919, 0x0808080808082b08,
     0x0808080808082b2b, 0x0808080808190819, 0x0808080808191908, 0x08080808082b0808,
     0x08080808082b082b, 0x08080808082b2b08, 0x08080808082b2b2b, 0x0808080819080819,
@@ -65,7 +68,7 @@ static const uint64_t tripi_iq2xxs_grid[256] = {
     0x2b2b082b08080808, 0x2b2b190808192b08, 0x2b2b2b0819190808, 0x2b2b2b1908081908,
 };
 
-static const uint64_t tripi_iq2s_grid[1024] = {
+TRIPI_QTAB_LINK const uint64_t tripi_iq2s_grid[1024] = {
 0x0808080808080808, 0x080808080808082b, 0x0808080808081919, 0x0808080808082b08,
     0x0808080808082b2b, 0x0808080808190819, 0x0808080808191908, 0x080808080819192b,
     0x0808080808192b19, 0x08080808082b0808, 0x08080808082b082b, 0x08080808082b1919,
@@ -325,7 +328,7 @@ static const uint64_t tripi_iq2s_grid[1024] = {
 };
 
 
-static const int8_t tripi_iq2_even_signs[1024] __attribute__((aligned(16))) = {
+TRIPI_QTAB_LINK const int8_t tripi_iq2_even_signs[1024] __attribute__((aligned(16))) = {
      1,  1,  1,  1,  1,  1,  1,  1, -1,  1,  1,  1,  1,  1,  1, -1,  1, -1,  1,  1,  1,  1,  1, -1, -1, -1,  1,  1,  1,  1,  1,  1,
      1,  1, -1,  1,  1,  1,  1, -1, -1,  1, -1,  1,  1,  1,  1,  1,  1, -1, -1,  1,  1,  1,  1,  1, -1, -1, -1,  1,  1,  1,  1, -1,
      1,  1,  1, -1,  1,  1,  1, -1, -1,  1,  1, -1,  1,  1,  1,  1,  1, -1,  1, -1,  1,  1,  1,  1, -1, -1,  1, -1,  1,  1,  1, -1,
@@ -360,7 +363,7 @@ static const int8_t tripi_iq2_even_signs[1024] __attribute__((aligned(16))) = {
      1,  1, -1, -1, -1, -1, -1, -1, -1,  1, -1, -1, -1, -1, -1,  1,  1, -1, -1, -1, -1, -1, -1,  1, -1, -1, -1, -1, -1, -1, -1, -1,
 };
 
-static const uint32_t tripi_iq3xxs_grid[256] __attribute__((aligned(16))) = {
+TRIPI_QTAB_LINK const uint32_t tripi_iq3xxs_grid[256] __attribute__((aligned(16))) = {
     0x04040404, 0x04040414, 0x04040424, 0x04040c0c, 0x04040c1c, 0x04040c3e, 0x04041404, 0x04041414,
     0x04041c0c, 0x04042414, 0x04043e1c, 0x04043e2c, 0x040c040c, 0x040c041c, 0x040c0c04, 0x040c0c14,
     0x040c140c, 0x040c142c, 0x040c1c04, 0x040c1c14, 0x040c240c, 0x040c2c24, 0x040c3e04, 0x04140404,
@@ -395,7 +398,7 @@ static const uint32_t tripi_iq3xxs_grid[256] __attribute__((aligned(16))) = {
     0x3e1c1c1c, 0x3e1c3404, 0x3e24140c, 0x3e24240c, 0x3e2c0404, 0x3e2c0414, 0x3e2c1424, 0x3e341c04,
 };
 
-static const uint32_t tripi_iq3s_grid[512] __attribute__((aligned(16))) = {
+TRIPI_QTAB_LINK const uint32_t tripi_iq3s_grid[512] __attribute__((aligned(16))) = {
     0x01010101, 0x01010103, 0x01010105, 0x0101010b, 0x0101010f, 0x01010301, 0x01010303, 0x01010305,
     0x01010309, 0x0101030d, 0x01010501, 0x01010503, 0x0101050b, 0x01010707, 0x01010901, 0x01010905,
     0x0101090b, 0x0101090f, 0x01010b03, 0x01010b07, 0x01010d01, 0x01010d05, 0x01010f03, 0x01010f09,
@@ -463,7 +466,7 @@ static const uint32_t tripi_iq3s_grid[512] __attribute__((aligned(16))) = {
 };
 
 
-static const uint64_t tripi_iq2xs_grid[512] __attribute__((aligned(16))) = {
+TRIPI_QTAB_LINK const uint64_t tripi_iq2xs_grid[512] __attribute__((aligned(16))) = {
     0x0808080808080808ULL, 0x080808080808082bULL, 0x0808080808081919ULL, 0x0808080808082b08ULL,
     0x0808080808082b2bULL, 0x0808080808190819ULL, 0x0808080808191908ULL, 0x080808080819192bULL,
     0x0808080808192b19ULL, 0x08080808082b0808ULL, 0x08080808082b082bULL, 0x08080808082b1919ULL,
@@ -594,7 +597,7 @@ static const uint64_t tripi_iq2xs_grid[512] __attribute__((aligned(16))) = {
     0x2b2b2b2b082b2b08ULL, 0x2b2b2b2b082b2b2bULL, 0x2b2b2b2b2b190819ULL, 0x2b2b2b2b2b2b2b2bULL,
 };
 
-static const uint64_t tripi_iq1s_grid[2048] __attribute__((aligned(16))) = {
+TRIPI_QTAB_LINK const uint64_t tripi_iq1s_grid[2048] __attribute__((aligned(16))) = {
     0xffffffffffffffffULL, 0xffffffffffffff01ULL, 0xffffffffffff0000ULL, 0xffffffffffff01ffULL,
     0xffffffffffff0101ULL, 0xffffffffff00ff00ULL, 0xffffffffff000000ULL, 0xffffffffff01ffffULL,
     0xffffffffff01ff01ULL, 0xffffffffff0101ffULL, 0xffffffffff010101ULL, 0xffffffff00ff0000ULL,
