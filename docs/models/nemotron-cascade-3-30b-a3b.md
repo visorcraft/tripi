@@ -55,14 +55,13 @@ Cascade-3-30B-A3B is uniquely well-suited to 32 GB CIX P1 (8× Cortex-A720 + 4×
    - **Attention KV Cache (Tiny — only 6 layers, 2 KV heads):**
      - `FP16` KV: `6.0 KiB/tok` (`48 MiB` @ 8K, `192 MiB` @ 32K, `768 MiB` @ 128K).
      - `Q8_0` KV (`TRIPI_NH_KV_Q8_0`): `3.19 KiB/tok` (`25.5 MiB` @ 8K, `102 MiB` @ 32K, `408 MiB` @ 128K).
-2. **CPU (8× Cortex-A720 ARMv8/NEON) — Primary Decode & Hybrid Engine:**
-   - Native implementation in [`csrc/tripi_nemotron_h.c`](../../csrc/tripi_nemotron_h.c) uses a persistent pthread pool + NEON kernels:
+2. **CPU (8× Cortex-A720 ARMv9.2 SDOT + NEON) — Primary Decode & Hybrid Engine:**
+   - Native implementation in [`csrc/tripi_nemotron_h.c`](../../csrc/tripi_nemotron_h.c) and [`csrc/tripi_nh_quant.inc`](../../csrc/tripi_nh_quant.inc) uses a persistent pthread pool + ARMv9.2 `SDOT` 4-row quantized-activation kernels (`Q4_K`, `Q5_K`, `Q6_K`, `Q5_0`, `Q4_0`, `Q8_0`; default ON on ARMv9.2, set `TRIPI_NH_QUANT_ACT=0` for strict FP32 reference activations):
      - **Mamba-2 selective scan:** Contiguous `[n_heads, head_dim, state_size=128]` layout keeps each head's `32 KiB` state L1-resident; fused NEON FMA updates `S = dA * S + (dt * x) * B` and accumulates `y = S · C` in a single pass across `64` heads in parallel.
-     - **Sparse MoE (`top-6` of `128`, non-gated `ReLU²`):** Only `2` projections per expert (`up` + `down`, no `gate` tensor) cuts per-expert FLOPs and memory bandwidth by `33%` vs SwiGLU MoEs. Layer-major chunked prefill (`chunk_size=128`) keeps active expert weights warm in L2/L3 cache while maintaining exact `M=1` decode parity.
+     - **Sparse MoE (`top-6` of `128`, non-gated `ReLU²`):** Only `2` projections per expert (`up` + `down`, no `gate` tensor) cuts per-expert FLOPs and memory bandwidth by `33%` vs SwiGLU MoEs. Dedicated MoE activation scratch (`scratch_q8k_moe`/`scratch_q80_moe`) quantizes `scratch_norm` once per token and reuses it across the router, all 6 routed `up` projections, and the shared expert `up` projection.
      - **Partial-RoPE GQA:** Only `84/128` dims rotated; `Q8_0` KV cache halves KV bandwidth at long context.
-3. **Mali-G720 GPU & Zhouyi V3 NPU Offload Path:**
-   - **GPU LM Head:** `output.weight` is `[2688, 131072]` (`~372 MiB` at `Q8_0`), making it the largest single matvec on M=1 decode — ideal for Mali-G720 Vulkan offload.
-   - **Prefill Dense Projections:** During long prompt prefill (`chunk_size=128`), the dense `ssm_in` (`[2688, 10304]`), `ssm_out` (`[4096, 2688]`), and shared expert (`[2688, 3712]`) GEMMs are compute-bound and map cleanly to NPU/GPU while Mamba-2 sequential scan and sparse routed experts run on A720 NEON.
+3. **Mali-G720 GPU LM Head Offload:**
+   - `output.weight` is `[2688, 131072]` (`~372 MiB` at `Q8_0`), making it the largest single matvec on `M=1` decode. Body/head separation (`tripi_nh_normalize_output` + `tripi_nh_head_slice`) eliminates redundant full-vocab logits on prefill/body steps and enables Mali-G720 Vulkan LM head offload via `--gpu-head-frac 0.25` (with automatic full-vocabulary CPU fallback on GPU error/timeout).
 
 ## Native C API & Usage
 
@@ -114,10 +113,14 @@ Use `tripi_nh_format_chat()` to format prompts (with `enable_thinking=true/false
 
 ## Verified CIX P1 Board Measurements (`Q4_K_M`, 22.83 GiB)
 
-Verified end-to-end on a 32 GB CIX P1 (`Sky1`, `8x Cortex-A720`, `32 GB LPDDR5`) against `Cha0tikdxv/Nemotron-Labs-Cascade-3-30B-A3B-Q4_K_M-GGUF` (`24,515,137,440 B`, SHA-256 `b19cc414...`):
+Verified end-to-end on a 32 GB CIX P1 (`Sky1`, `8x Cortex-A720`, `32 GB LPDDR5`, `./scripts/perf_mode.sh on`) against `Cha0tikdxv/Nemotron-Labs-Cascade-3-30B-A3B-Q4_K_M-GGUF` (`24,515,137,440 B`, SHA-256 `b19cc414...`):
 
-- **`tripi-bench --filter nemotron-cascade-3-30b-a3b-cpu-plain --prompt-tokens 64`:** `load=106.2 ms`, **`pp64=2.44 tok/s`**, **`tg128=2.31 tok/s`** (`itl_p50=418.81 ms`, `p99=545.28 ms`), `kv=73.12 MiB`, `rss=18,283 MiB` (`17.85 GiB`), `41.0°C`.
-- **`tripi-cli --chat` & `tripi-server` (`/v1/chat/completions`):** Coherent multi-sentence generation (`arch=nemotron_h_moe`, `effective_nl=52`) with `<think>` reasoning cleanly parsed into `reasoning_content`.
+- **`tripi-bench --filter nemotron-cascade-3-30b-a3b-cpu-plain` (`v1.10.0`, `8x A720` ARMv9.2 SDOT):** **`pp512 = 11.77 tok/s`** (**`4.82x`** vs `v1.9.0` scalar `2.44`), **`tg128 = 10.20 tok/s`** (**`4.42x`** vs `v1.9.0` scalar `2.31`), `pass_p50 = 96.91 ms`, `kv = 73.12 MiB`, `rss = 22,410 MiB` (`21.9 GiB`).
+- **3-way paired 32-token CLI comparison (same binary & prompt):**
+  - Strict FP32 activation reference (`TRIPI_NH_QUANT_ACT=0 --gpu-head-frac 0.0`): `2.19 tok/s`
+  - Default SDOT CPU (`gpu_head_policy=OFF`, zero extra flags): **`6.92 tok/s`** (**`3.16x`** vs FP32 ref; agrees on first `17/32` tokens within expected Q8_K/Q8_0 activation quantization tolerance)
+  - SDOT + Mali-G720 GPU LM head (`--gpu-head-frac 0.25`): **`8.88 tok/s`** (**`4.05x`** vs FP32 ref, `+28.3%` vs SDOT CPU, **`32/32` bit-exact identical output** vs SDOT CPU; GPU-failure fallback verified `32/32` bit-exact with `gpu_head_dispatches=0`)
+- **`tripi-cli --chat` & `tripi-server` (`/v1/chat/completions`, `/api/chat`):** Coherent multi-sentence generation (`arch=nemotron_h_moe`, `effective_nl=52`) with `<think>` reasoning cleanly parsed into `reasoning_content` and XML `<tool_call>` support.
 
 ## Verification (Host Unit Tests)
 

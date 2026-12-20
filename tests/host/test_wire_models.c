@@ -17,6 +17,7 @@
 
 #include "tripi_config.h"
 #include "tripi_engine_c.h"
+#include "tripi_engine_priv.h"
 #include "tripi_gguf.h"
 #include "tripi_ideogram4.h"
 #include "tripi_json.h"
@@ -724,6 +725,22 @@ static void test_registry_and_routing(void) {
     g_pass++;
 }
 
+static void mock_gpu_head_launch_fail(const float *x, const float *norm_w, float eps, int m) {
+    (void)x; (void)norm_w; (void)eps; (void)m;
+}
+
+static void mock_gpu_head_wait_fail(int m, float *gmax, int32_t *gid, float *cmax, int32_t *cid,
+                                    double *gms, double *cms) {
+    for (int i = 0; i < m; i++) {
+        if (gmax) gmax[i] = -3.4e38f;
+        if (gid)  gid[i]  = -1; /* Simulate Vulkan GPU fault/timeout */
+        if (cmax) cmax[i] = -3.4e38f;
+        if (cid)  cid[i]  = -1;
+    }
+    if (gms) *gms = 0.0;
+    if (cms) *cms = 0.0;
+}
+
 static void test_cascade3_engine_e2e(const char *tmp_dir) {
     char gguf_path[1024];
     snprintf(gguf_path, sizeof(gguf_path), "%s/cascade3_mini.gguf", tmp_dir);
@@ -792,6 +809,28 @@ static void test_cascade3_engine_e2e(const char *tmp_dir) {
     CHECK(tripi_engine_prefill_ex(eng, prompt, 4, 0, true, h_buf, &t0_r) == 0, "replay prefill");
     CHECK(tripi_engine_step_ex(eng, t0_r, 4, h_buf, &t1_r) == 0, "replay step");
     CHECK(t0_r == t0 && t1_r == t1, "reset deterministic replay parity");
+
+    /* Injected GPU head failure (gid[0] = -1) with tiny partial CPU slice [0, 1):
+     * must recover via full [0, vocab) CPU scan and NOT increment run_gpu_head_dispatches. */
+    tripi_engine_reset(eng);
+    eng->run_gpu_head_dispatches = 0;
+    eng->gpu_head.active = true;
+    eng->gpu_head.cpu_r0 = 0;
+    eng->gpu_head.cpu_r1 = 1;
+    eng->gpu_head.head_launch = mock_gpu_head_launch_fail;
+    eng->gpu_head.head_wait   = mock_gpu_head_wait_fail;
+    int32_t t0_fb = -1, t1_fb = -1;
+    CHECK(tripi_engine_prefill_ex(eng, prompt, 4, 0, true, h_buf, &t0_fb) == 0, "gpu-fail fallback prefill");
+    CHECK(tripi_engine_step_ex(eng, t0_fb, 4, h_buf, &t1_fb) == 0, "gpu-fail fallback step");
+    CHECK(t0_fb == t0 && t1_fb == t1,
+          "GPU failure must recover exact full-vocab CPU tokens (got %d/%d vs %d/%d)",
+          t0_fb, t1_fb, t0, t1);
+    CHECK(eng->run_gpu_head_dispatches == 0,
+          "failed GPU head dispatches must not increment run_gpu_head_dispatches (got %llu)",
+          (unsigned long long)eng->run_gpu_head_dispatches);
+    eng->gpu_head.active = false;
+    eng->gpu_head.head_launch = NULL;
+    eng->gpu_head.head_wait   = NULL;
 
     /* High-level tripi_engine_generate_ids (greedy + stochastic) */
     TriPiGenParams gp;

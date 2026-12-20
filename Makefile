@@ -19,8 +19,11 @@ URING_CFLAGS  := $(if $(filter 1,$(HAS_URING)),-DTRIPI_HAS_LIBURING,)
 URING_LDFLAGS := $(if $(filter 1,$(HAS_URING)),-luring,)
 PATH_DEFS     := -DTRIPI_INSTALL_LIBDIR='"$(LIBDIR)"' -DTRIPI_INSTALL_DATADIR='"$(DATADIR)"'
 
-# R3 opt-in LTO / PGO build knobs (default OFF; non-LTO/non-PGO build path stays unchanged)
-LTO           ?= 0
+# R3 LTO / PGO build knobs. Release builds default LTO on (iter 207: +7.0% prefill / +0.8%
+# decode for LTO=1 alone, +26.8% prefill / +5.9% decode / -49.4% .text with LTO=1 PGO=use
+# on Qwen3.5-35B-A3B; iter 213: neutral on Qwen3-30B-A3B). Use LTO=0 for fast dev builds.
+# Host sanitizer targets compile with SAN_FLAGS and never inherit LTO/PGO.
+LTO           ?= 1
 PGO           ?=
 PGO_DIR       ?= $(abspath $(BUILD)/pgo-data)
 HOST_ARCH     := $(shell uname -m 2>/dev/null || echo aarch64)
@@ -133,7 +136,7 @@ PUB_HDRS := csrc/tripi_version.h csrc/tripi_engine_abi.h csrc/tripi_v2.h csrc/tr
             csrc/tripi_kv.h csrc/tripi_npu.h csrc/tripi_cix.h csrc/tripi_vision.h \
             csrc/tripi_vpu.h
 
-.PHONY: all clean check-version test strict-test bench sanitize install uninstall test-sched-unit test-registry-unit test-abi-smoke test-multi-instance test-npu-core-unit test-r8-unit test-tnpu-small-m test-ollama-unit test-stream-policy-unit test-spec-econ-unit test-placement-unit test-wire-models
+.PHONY: all clean check-version test strict-test bench sanitize install uninstall test-sched-unit test-registry-unit test-abi-smoke test-multi-instance test-npu-core-unit test-r8-unit test-tnpu-small-m test-ollama-unit test-stream-policy-unit test-spec-econ-unit test-placement-unit test-wire-models test-spec-moe-mask-unit
 
 all: check-version $(SPVS) $(LIBS) $(BINS) $(BENCHES)
 
@@ -327,6 +330,11 @@ test-placement-unit:
 	cc -std=gnu11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -Icsrc \
 	   tests/host/test_placement_unit.c csrc/tripi_placement.c csrc/tripi_planner.c -lm \
 	   -o /tmp/tripi_test_placement_unit && /tmp/tripi_test_placement_unit && rm -f /tmp/tripi_test_placement_unit
+
+test-spec-moe-mask-unit:
+	cc -std=gnu11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -Icsrc \
+	   tests/host/test_spec_moe_mask_unit.c -lm -o /tmp/tripi_test_spec_moe_mask_unit && \
+	   /tmp/tripi_test_spec_moe_mask_unit && rm -f /tmp/tripi_test_spec_moe_mask_unit
 
 # ---- Sanitizer-instrumented build graph (ASan + UBSan) ----
 $(SAN_OBJ)/%.o: csrc/%.c $(SANFLAGS_STAMP) | $(SAN_OBJ)

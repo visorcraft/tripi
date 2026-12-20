@@ -42,6 +42,8 @@ typedef struct {
     int            gdn_spec_active;
     int            gdn_spec_written;
     int            in_verify;
+    int            next_verify_keep_rows;
+    int            spec_keep_rows;
 
     // Persistent Layer-1 PLE dilated conv state ([9, HC * H]) + token history ([tmax])
     float         *ple_conv_state; // [9, 8192]
@@ -319,6 +321,7 @@ void tripi_v2_q4_reset_prefetch_stats(void) {
     if (Q4.last_pred_cnt && Q4.spec.nl > 0) memset(Q4.last_pred_cnt, 0, (size_t)Q4.spec.nl * sizeof(int32_t));
     if (Q4.prev_top_valid && Q4.spec.nl > 0) memset(Q4.prev_top_valid, 0, (size_t)Q4.spec.nl * sizeof(int32_t));
     if (Q4.stream_policy) tripi_stream_policy_reset_stats(Q4.stream_policy);
+    if (Q4.stream_store)  tripi_stream_reset_stall_window(Q4.stream_store);
 }
 
 static inline int q4_active_topk(void) {
@@ -848,6 +851,7 @@ static void q4_ple_apply(const TriPiQ4Layer *L, float *X, int n, int pos0) {
             if (rows != rows_stack) free(rows);
             return;
         }
+        (void)tripi_stream_ple_prefetch_chunk(pstore, rows, total_rows);
         int frc = tripi_stream_ple_fetch_raw(pstore, rows, total_rows, raw_all);
         if (frc == 0) {
             Q4PleDeqCtx dc = { raw_all, Q4.ple_emb, total_rows, s->ple_head_dim, s->ple_type, rb, s->ple_scale };
@@ -3388,6 +3392,10 @@ static void q4_forward_chunk_ex(const int32_t *ids, const float *embeds_opt, int
             }
         }
 
+        if (Q4.in_verify && Q4.spec_keep_rows >= 2 && Q4.spec_keep_rows < n) {
+            (void)tripi_spec_moe_skip_tail_strided(n, TOPK, TOPK, Q4.spec_keep_rows, top_ids, top_wts);
+        }
+
         int q4_sh_lora = (v2_lora_rt_has(&Q4.lora, l, TRIPI_LORA_SHEXP_GATE) ||
                           v2_lora_rt_has(&Q4.lora, l, TRIPI_LORA_SHEXP_UP) ||
                           v2_lora_rt_has(&Q4.lora, l, TRIPI_LORA_SHEXP_DOWN));
@@ -4017,10 +4025,18 @@ int tripi_v2_q4_get_aux(float *out_aux, int n_rows) {
     return n_rows;
 }
 
+void tripi_v2_q4_set_next_verify_keep_rows(int keep_rows) {
+    if (!Q4.active) return;
+    Q4.next_verify_keep_rows = (keep_rows >= 2) ? keep_rows : 0;
+}
+
 void tripi_v2_q4_verify_batch(const int32_t *ids, int M_tok, int pos0, int32_t *out_argmax, float *out_h_final_opt) {
     const TriPiQ4Spec *s = &Q4.spec;
+    int req_keep = Q4.next_verify_keep_rows;
+    Q4.next_verify_keep_rows = 0;
     if (!Q4.active || M_tok <= 0 || M_tok > 16 || pos0 < 0 || pos0 + M_tok > s->tmax) {
         Q4.last_io_error = -2;
+        Q4.spec_keep_rows = 0;
         if (out_argmax && M_tok > 0) {
             for (int i = 0; i < M_tok; i++) out_argmax[i] = -1;
         }
@@ -4029,10 +4045,25 @@ void tripi_v2_q4_verify_batch(const int32_t *ids, int M_tok, int pos0, int32_t *
     Q4.last_io_error = 0;
     Q4.spec_capture = 1;
     Q4.in_verify = 1;
+    Q4.spec_keep_rows = (req_keep >= 2 && req_keep < M_tok) ? req_keep : 0;
     q4_forward_chunk(ids, M_tok, pos0);
+    Q4.spec_keep_rows = 0;
     Q4.in_verify = 0;
     Q4.spec_capture = 0;
+    if (Q4.last_io_error != 0) {
+        if (out_argmax) {
+            for (int i = 0; i < M_tok; i++) out_argmax[i] = -1;
+        }
+        return;
+    }
     float *h_all = (float *)v2_aligned_alloc((size_t)M_tok * s->H * sizeof(float));
+    if (!h_all) {
+        Q4.last_io_error = -12;
+        if (out_argmax) {
+            for (int i = 0; i < M_tok; i++) out_argmax[i] = -1;
+        }
+        return;
+    }
     q4_collapse_head_rows(Q4.X_buf, M_tok, h_all);
     if (out_h_final_opt) memcpy(out_h_final_opt, h_all, (size_t)M_tok * s->H * sizeof(float));
     if (out_argmax) {

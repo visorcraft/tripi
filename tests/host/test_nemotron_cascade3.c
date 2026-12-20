@@ -582,6 +582,162 @@ static void test_truncated_tensor_rejection(void) {
     remove(trunc_path);
 }
 
+static void test_kquant_matvec_parity(void) {
+    printf("[8] Testing Cascade-3 K-quant SIMD/scalar row-dot parity...\n");
+    const int32_t n = 512;
+    uint8_t q4[2 * 144];
+    uint8_t q5[2 * 176];
+    uint8_t q6[2 * 210];
+    float x[512];
+    uint32_t rng = 0xC0FFEEu;
+    for (int i = 0; i < n; i++) {
+        rng = rng * 1664525u + 1013904223u;
+        x[i] = ((int)(rng >> 8) % 2001 - 1000) / 250.0f;
+    }
+    for (size_t i = 0; i < sizeof(q4); i++) {
+        rng = rng * 1664525u + 1013904223u;
+        q4[i] = (uint8_t)(rng >> 24);
+    }
+    for (size_t i = 0; i < sizeof(q5); i++) {
+        rng = rng * 1664525u + 1013904223u;
+        q5[i] = (uint8_t)(rng >> 24);
+    }
+    for (size_t i = 0; i < sizeof(q6); i++) {
+        rng = rng * 1664525u + 1013904223u;
+        q6[i] = (uint8_t)(rng >> 24);
+    }
+    /* Keep fp16 scales finite and modest so the dots stay well-conditioned. */
+    q4[0] = 0x00; q4[1] = 0x3C; q4[2] = 0x00; q4[3] = 0x38;
+    q4[144] = 0x00; q4[145] = 0x3C; q4[146] = 0x00; q4[147] = 0x38;
+    q5[0] = 0x00; q5[1] = 0x3C; q5[2] = 0x00; q5[3] = 0x38;
+    q5[176] = 0x00; q5[177] = 0x3C; q5[178] = 0x00; q5[179] = 0x38;
+    q6[208] = 0x00; q6[209] = 0x3C;
+    q6[210 + 208] = 0x00; q6[210 + 209] = 0x3C;
+
+    float y4 = tripi_nh_dot_kquant_row(q4, 12, x, n);
+    float s4 = tripi_nh_dot_kquant_row_scalar(q4, 12, x, n);
+    float y5 = tripi_nh_dot_kquant_row(q5, 13, x, n);
+    float s5 = tripi_nh_dot_kquant_row_scalar(q5, 13, x, n);
+    float y6 = tripi_nh_dot_kquant_row(q6, 14, x, n);
+    float s6 = tripi_nh_dot_kquant_row_scalar(q6, 14, x, n);
+    CHECK_NEAR(y4, s4, 1e-3 * (1.0 + fabs(s4)), "Q4_K SIMD/scalar parity");
+    CHECK_NEAR(y5, s5, 1e-3 * (1.0 + fabs(s5)), "Q5_K SIMD/scalar parity");
+    CHECK_NEAR(y6, s6, 1e-3 * (1.0 + fabs(s6)), "Q6_K SIMD/scalar parity");
+
+    /* Quantized-activation (Q8_K / Q8_0) exact scalar-vs-SDOT parity + 4-row parity */
+    float q4_qa = tripi_nh_dot_quant_act_row(q4, 12, x, n);
+    float q4_qr = tripi_nh_dot_quant_act_row_scalar(q4, 12, x, n);
+    float q5_qa = tripi_nh_dot_quant_act_row(q5, 13, x, n);
+    float q5_qr = tripi_nh_dot_quant_act_row_scalar(q5, 13, x, n);
+    float q6_qa = tripi_nh_dot_quant_act_row(q6, 14, x, n);
+    float q6_qr = tripi_nh_dot_quant_act_row_scalar(q6, 14, x, n);
+    CHECK_NEAR(q4_qa, q4_qr, 1e-3 * (1.0 + fabs(q4_qr)), "Q4_K quant-act 1-row tolerance agreement");
+    CHECK_NEAR(q5_qa, q5_qr, 1e-3 * (1.0 + fabs(q5_qr)), "Q5_K quant-act 1-row tolerance agreement");
+    CHECK_NEAR(q6_qa, q6_qr, 1e-3 * (1.0 + fabs(q6_qr)), "Q6_K quant-act 1-row tolerance agreement");
+
+    /* Direct 4-row quantized-activation tests for Q4_K, Q5_K, Q6_K */
+    uint8_t q4_4[4 * 2 * 144];
+    uint8_t q5_4[4 * 2 * 176];
+    uint8_t q6_4[4 * 2 * 210];
+    for (size_t i = 0; i < sizeof(q4_4); i++) { rng = rng * 1664525u + 1013904223u; q4_4[i] = (uint8_t)(rng >> 24); }
+    for (size_t i = 0; i < sizeof(q5_4); i++) { rng = rng * 1664525u + 1013904223u; q5_4[i] = (uint8_t)(rng >> 24); }
+    for (size_t i = 0; i < sizeof(q6_4); i++) { rng = rng * 1664525u + 1013904223u; q6_4[i] = (uint8_t)(rng >> 24); }
+    for (int r = 0; r < 4; r++) {
+        for (int b = 0; b < 2; b++) {
+            q4_4[(r * 2 + b) * 144 + 0] = 0x00; q4_4[(r * 2 + b) * 144 + 1] = 0x3C;
+            q4_4[(r * 2 + b) * 144 + 2] = 0x00; q4_4[(r * 2 + b) * 144 + 3] = 0x38;
+            q5_4[(r * 2 + b) * 176 + 0] = 0x00; q5_4[(r * 2 + b) * 176 + 1] = 0x3C;
+            q5_4[(r * 2 + b) * 176 + 2] = 0x00; q5_4[(r * 2 + b) * 176 + 3] = 0x38;
+            q6_4[(r * 2 + b) * 210 + 208] = 0x00; q6_4[(r * 2 + b) * 210 + 209] = 0x3C;
+        }
+    }
+    float out4k[4], out5k[4], out6k[4];
+    tripi_nh_dot_quant_act_4rows(q4_4, 2u * 144u, 12, x, n, out4k);
+    tripi_nh_dot_quant_act_4rows(q5_4, 2u * 176u, 13, x, n, out5k);
+    tripi_nh_dot_quant_act_4rows(q6_4, 2u * 210u, 14, x, n, out6k);
+    for (int r = 0; r < 4; r++) {
+        float r4k = tripi_nh_dot_quant_act_row_scalar(q4_4 + (size_t)r * 2u * 144u, 12, x, n);
+        float r5k = tripi_nh_dot_quant_act_row_scalar(q5_4 + (size_t)r * 2u * 176u, 13, x, n);
+        float r6k = tripi_nh_dot_quant_act_row_scalar(q6_4 + (size_t)r * 2u * 210u, 14, x, n);
+        CHECK_NEAR(out4k[r], r4k, 1e-3 * (1.0 + fabs(r4k)), "Q4_K quant-act 4-row tolerance agreement");
+        CHECK_NEAR(out5k[r], r5k, 1e-3 * (1.0 + fabs(r5k)), "Q5_K quant-act 4-row tolerance agreement");
+        CHECK_NEAR(out6k[r], r6k, 1e-3 * (1.0 + fabs(r6k)), "Q6_K quant-act 4-row tolerance agreement");
+    }
+
+    /* Q5_0, Q4_0, Q8_0 quantized-activation 1-row & 4-row tests (including zero activation) */
+    uint8_t q50[4 * 16 * 22];
+    uint8_t q40[4 * 16 * 18];
+    uint8_t q80[4 * 16 * 34];
+    for (size_t i = 0; i < sizeof(q50); i++) { rng = rng * 1664525u + 1013904223u; q50[i] = (uint8_t)(rng >> 24); }
+    for (size_t i = 0; i < sizeof(q40); i++) { rng = rng * 1664525u + 1013904223u; q40[i] = (uint8_t)(rng >> 24); }
+    for (size_t i = 0; i < sizeof(q80); i++) { rng = rng * 1664525u + 1013904223u; q80[i] = (uint8_t)(rng >> 24); }
+    for (int r = 0; r < 4; r++) {
+        for (int b = 0; b < 16; b++) {
+            q50[(r * 16 + b) * 22 + 0] = 0x00; q50[(r * 16 + b) * 22 + 1] = 0x3C;
+            q40[(r * 16 + b) * 18 + 0] = 0x00; q40[(r * 16 + b) * 18 + 1] = 0x3C;
+            q80[(r * 16 + b) * 34 + 0] = 0x00; q80[(r * 16 + b) * 34 + 1] = 0x3C;
+        }
+    }
+    float out50[4], out40[4], out80[4];
+    tripi_nh_dot_quant_act_4rows(q50, 16u * 22u, 6, x, n, out50);
+    tripi_nh_dot_quant_act_4rows(q40, 16u * 18u, 2, x, n, out40);
+    tripi_nh_dot_quant_act_4rows(q80, 16u * 34u, 8, x, n, out80);
+    for (int r = 0; r < 4; r++) {
+        float r50 = tripi_nh_dot_quant_act_row_scalar(q50 + (size_t)r * 16u * 22u, 6, x, n);
+        float r40 = tripi_nh_dot_quant_act_row_scalar(q40 + (size_t)r * 16u * 18u, 2, x, n);
+        float r80 = tripi_nh_dot_quant_act_row_scalar(q80 + (size_t)r * 16u * 34u, 8, x, n);
+        CHECK_NEAR(out50[r], r50, 1e-3 * (1.0 + fabs(r50)), "Q5_0 quant-act 4-row parity");
+        CHECK_NEAR(out40[r], r40, 1e-3 * (1.0 + fabs(r40)), "Q4_0 quant-act 4-row parity");
+        CHECK_NEAR(out80[r], r80, 1e-3 * (1.0 + fabs(r80)), "Q8_0 quant-act 4-row parity");
+    }
+
+    float zvec[512];
+    memset(zvec, 0, sizeof(zvec));
+    CHECK_NEAR(tripi_nh_dot_quant_act_row(q4, 12, zvec, n), 0.0f, 1e-6, "Q4_K zero activation");
+    CHECK_NEAR(tripi_nh_dot_quant_act_row(q50, 6, zvec, n), 0.0f, 1e-6, "Q5_0 zero activation");
+
+    /* Verify tripi_nh_normalize_output + tripi_nh_head_slice matches full logits argmax */
+    TriPiNemotronHConfig scfg;
+    memset(&scfg, 0, sizeof(scfg));
+    scfg.n_layers = 3;
+    scfg.hidden_size = 64;
+    scfg.vocab_size = 137; /* non-multiple-of-4 vocab to test tail rows */
+    scfg.max_context = 64;
+    scfg.rms_norm_eps = 1e-5f;
+    scfg.n_heads = 4; scfg.n_kv_heads = 2; scfg.head_dim = 16; scfg.rope_dim = 8; scfg.rope_theta = 10000.0f;
+    scfg.ssm_conv_kernel = 4; scfg.ssm_state_size = 8; scfg.ssm_n_groups = 2;
+    scfg.ssm_inner_size = 64; scfg.ssm_n_heads = 4; scfg.ssm_head_dim = 16;
+    scfg.n_experts = 4; scfg.n_experts_used = 2; scfg.moe_ff_size = 32;
+    scfg.shared_ff_size = 32; scfg.n_shared_experts = 1; scfg.norm_topk_prob = true; scfg.routed_scaling_factor = 1.0f;
+    scfg.layer_types[0] = TRIPI_NH_LAYER_MAMBA2;
+    scfg.layer_types[1] = TRIPI_NH_LAYER_MOE;
+    scfg.layer_types[2] = TRIPI_NH_LAYER_ATTN;
+    scfg.n_mamba_layers = 1; scfg.n_moe_layers = 1; scfg.n_attn_layers = 1;
+    TriPiNemotronHOpts sopts = { .max_seq_len = 64, .n_threads = 2, .kv_type = TRIPI_NH_KV_F32, .chunk_size = 16 };
+    char serr[128] = {0};
+    TriPiNemotronH *sm = tripi_nh_create_synthetic(&scfg, &sopts, 0x1234ULL, serr, sizeof(serr));
+    CHECK(sm != NULL, "synthetic model for head_slice test");
+    if (sm) {
+        int32_t tok_full = -1;
+        float logits[137], hnorm[64];
+        CHECK(tripi_nh_decode_step(sm, 5, logits, &tok_full) == 0, "decode_step full logits");
+        const float *lh = tripi_nh_last_hidden(sm);
+        CHECK(lh != NULL && tripi_nh_normalize_output(sm, lh, hnorm) == 0, "normalize_output");
+        float bv = 0.0f;
+        int32_t bi = -1;
+        CHECK(tripi_nh_head_slice(sm, hnorm, 0, scfg.vocab_size, &bv, &bi) == 0, "head_slice full vocab");
+        CHECK(bi == tok_full, "head_slice argmax matches full logits argmax");
+        /* Split-slice boundary merge: [0, 35) + [35, 137) must match full [0, 137) exactly */
+        float bv0 = -3.4e38f, bv1 = -3.4e38f;
+        int32_t bi0 = -1, bi1 = -1;
+        CHECK(tripi_nh_head_slice(sm, hnorm, 0, 35, &bv0, &bi0) == 0, "head_slice lower split");
+        CHECK(tripi_nh_head_slice(sm, hnorm, 35, scfg.vocab_size, &bv1, &bi1) == 0, "head_slice upper split");
+        int32_t merged_id = (bv0 > bv1 || (bv0 == bv1 && bi0 < bi1)) ? bi0 : bi1;
+        CHECK(merged_id == tok_full, "split head_slice merge matches full vocab argmax");
+        tripi_nh_close(sm);
+    }
+}
+
 int main(void) {
     printf("=== TriPi Nemotron-Labs-Cascade-3-30B-A3B Unit Tests ===\n");
     test_layer_pattern_detection();
@@ -591,6 +747,7 @@ int main(void) {
     test_synthetic_end_to_end();
     test_chat_and_tool_parser();
     test_truncated_tensor_rejection();
+    test_kquant_matvec_parity();
 
     printf("\nResult: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

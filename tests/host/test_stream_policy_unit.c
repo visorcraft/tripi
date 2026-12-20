@@ -10,6 +10,8 @@
 #include <string.h>
 #include <stdbool.h>
 #include <unistd.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 
 static int g_tests_run = 0;
 static int g_tests_failed = 0;
@@ -374,6 +376,63 @@ static void test_ple_cache_admission(void) {
 }
 
 /* ----------------------------------------------------------------------------
+ * 6b. Admitted PLE prewarm + per-chunk dedup/prefetch stays byte-identical
+ * ---------------------------------------------------------------------------- */
+static void test_ple_prewarm_and_chunk_prefetch(void) {
+    const uint32_t row_bytes = 64;
+    const uint64_t n_rows = 32;
+    char tmpl[] = "/tmp/tripi_ple_prewarm_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0, "mkstemp failed");
+    uint8_t *table = (uint8_t *)malloc((size_t)n_rows * row_bytes);
+    CHECK(table != NULL, "table alloc failed");
+    for (uint64_t r = 0; r < n_rows; r++) {
+        memset(table + r * row_bytes, (int)(r + 3), row_bytes);
+    }
+    CHECK(pwrite(fd, table, (size_t)n_rows * row_bytes, 0) == (ssize_t)(n_rows * row_bytes), "pwrite failed");
+    void *map = mmap(NULL, (size_t)n_rows * row_bytes, PROT_READ, MAP_SHARED, fd, 0);
+    CHECK(map != MAP_FAILED, "mmap failed");
+
+    TriPiStreamConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.ple_cache_bytes = 16u * (row_bytes + 8u);
+    cfg.io_backend = TRIPI_STREAM_IO_PREAD_BUFFERED;
+    TriPiStreamStore *st = tripi_stream_create(&cfg);
+    CHECK(st != NULL, "ple-only store create failed");
+    CHECK(tripi_stream_ple_init(st, fd, 0, row_bytes, n_rows, 0) == 0, "ple init failed");
+    CHECK(tripi_stream_ple_bind_mmap(st, map, 0) != 0, "bind mmap with non-null ptr and zero len must fail");
+    CHECK(tripi_stream_ple_bind_mmap(st, (const uint8_t *)map + 17, n_rows * row_bytes - 17) == 0,
+          "unaligned bind mmap must succeed cleanly");
+    CHECK(tripi_stream_ple_apply_prewarm(st, 1, 8) == 0, "prewarm start on unaligned mmap failed");
+    CHECK(tripi_stream_ple_bind_mmap(st, map, n_rows * row_bytes) == 0,
+          "rebind mmap while prewarm running must stop/join safely");
+    for (int iter = 0; iter < 4; iter++) {
+        CHECK(tripi_stream_ple_apply_prewarm(st, 1, 16) == 0, "repeated prewarm start failed");
+        CHECK(tripi_stream_ple_apply_prewarm(st, 0, 0) == 0, "repeated prewarm disable failed");
+    }
+    CHECK(tripi_stream_ple_apply_prewarm(st, 1, 8) == 0, "final prewarm start failed");
+
+    uint32_t chunk[8] = { 3, 3, 7, 1, 7, 9, 1, 3 };
+    CHECK(tripi_stream_ple_prefetch_chunk(st, chunk, 8) == 0, "chunk prefetch failed");
+
+    uint8_t got[8 * 64];
+    uint8_t ref[8 * 64];
+    CHECK(tripi_stream_ple_fetch_raw(st, chunk, 8, got) == 0, "fetch after prewarm failed");
+    for (int i = 0; i < 8; i++) {
+        memcpy(ref + i * row_bytes, table + (size_t)chunk[i] * row_bytes, row_bytes);
+    }
+    CHECK(memcmp(got, ref, sizeof(got)) == 0, "prewarm/prefetch must preserve byte-identical PLE rows");
+
+    CHECK(sizeof(TriPiStreamStats) == 312u, "TriPiStreamStats ABI must stay 312 bytes");
+
+    tripi_stream_destroy(st);
+    munmap(map, (size_t)n_rows * row_bytes);
+    close(fd);
+    unlink(tmpl);
+    free(table);
+}
+
+/* ----------------------------------------------------------------------------
  * 7. End-to-end integration with real TriPiStreamStore (CRC32C + multi-layer)
  * ---------------------------------------------------------------------------- */
 static void test_end_to_end_with_stream_store(void) {
@@ -653,6 +712,20 @@ static void test_measured_recent_io_stall_and_prefill_bypass(void) {
           "policy must adopt measured stall_frac (got %.4f vs %.4f)",
           ps.io_stall_frac, stall_frac);
 
+    /* Stats-read path used to pass -1.0, which overwrote the measured stall
+     * fraction with the miss-rate fallback. A subsequent unknown observation
+     * must leave the measured value intact. */
+    tripi_stream_policy_sync_stats(pol, &ss, -1.0);
+    tripi_stream_policy_get_stats(pol, &ps);
+    CHECK(fabs(ps.io_stall_frac - stall_frac) < 1e-6,
+          "stats read with unknown stall must not clobber measured stall_frac (got %.4f vs %.4f)",
+          ps.io_stall_frac, stall_frac);
+    tripi_stream_policy_sync_stats(pol, &ss, tripi_stream_recent_io_stall_frac(store));
+    tripi_stream_policy_get_stats(pol, &ps);
+    CHECK(fabs(ps.io_stall_frac - stall_frac) < 1e-6,
+          "stats read with recent stall must keep measured stall_frac (got %.4f vs %.4f)",
+          ps.io_stall_frac, stall_frac);
+
     /* P1-11: even with force_enable=1, 64-row minimum safety floor must reject tiny RAM-capped cache */
     TriPiPlePolicyInput pin;
     TriPiPlePolicyDecision pdec;
@@ -880,6 +953,52 @@ static void test_finding5_qwen4_mode4_storage_vs_high_hit(void) {
     tripi_stream_policy_destroy(pol);
 }
 
+/* ----------------------------------------------------------------------------
+ * 12. Idempotent sync_stats: repeated stats queries with unchanged store counters
+ *     must NOT zero pending_unacked_bytes or inflate subsequent admission budget.
+ * ---------------------------------------------------------------------------- */
+static void test_sync_stats_idempotent_pending_bytes(void) {
+    const uint32_t EXP_B = 1024u * 1024u;
+    TriPiStreamPolicyConfig cfg;
+    tripi_stream_policy_config_default(&cfg, TRIPI_STREAM_MODEL_QWEN4, 40, 256, 8, EXP_B);
+    cfg.bootstrap_demand_bytes = 0;
+    cfg.max_read_amp_ratio = 0.25; /* 4 MiB demand -> budget = 1 MiB (1 expert) */
+    TriPiStreamPolicy *pol = tripi_stream_policy_create(&cfg);
+    CHECK(pol != NULL, "policy create failed");
+
+    TriPiStreamStats st;
+    memset(&st, 0, sizeof(st));
+    st.cache_hits = 4;
+    st.cache_misses = 4;
+    st.io_stall_ns = 4ULL * 300000ULL;
+    st.nvme_bytes_read = 4ULL * EXP_B;
+    tripi_stream_policy_sync_stats(pol, &st, 0.50);
+
+    TriPiPrefetchCandidate c1 = { .target_layer = 1, .expert_id = 1, .lookahead_dist = 1, .est_prob = 0.90f };
+    TriPiPrefetchCandidate c2 = { .target_layer = 1, .expert_id = 2, .lookahead_dist = 1, .est_prob = 0.90f };
+    TriPiPrefetchCandidate out[4];
+    int got1 = tripi_stream_policy_admit(pol, &c1, 1, out, 4);
+    CHECK(got1 == 1, "first expert within 1 MiB budget must be admitted");
+
+    /* Repeated read-only sync with unchanged store bytes must NOT reset pending_unacked_bytes
+     * and must preserve the previously measured io_stall_frac (0.50). */
+    tripi_stream_policy_sync_stats(pol, &st, -1.0);
+    tripi_stream_policy_sync_stats(pol, &st, -1.0);
+
+    TriPiStreamPolicyStats ps_ro;
+    tripi_stream_policy_get_stats(pol, &ps_ro);
+    CHECK(fabs(ps_ro.io_stall_frac - 0.50) < 1e-6,
+          "read-only sync must preserve measured io_stall_frac=0.50 (got %.4f)", ps_ro.io_stall_frac);
+    CHECK(ps_ro.admitted_prefetch_bytes == EXP_B,
+          "read-only sync must preserve pending_unacked_bytes=%u (got %llu)",
+          EXP_B, (unsigned long long)ps_ro.admitted_prefetch_bytes);
+
+    int got2 = tripi_stream_policy_admit(pol, &c2, 1, out, 4);
+    CHECK(got2 == 0, "idempotent sync_stats must not allow exceeding 1 MiB read-amp budget (got %d)", got2);
+
+    tripi_stream_policy_destroy(pol);
+}
+
 int main(void) {
     printf("Running W10 stream policy unit tests...\n");
     RUN_TEST(test_observer_transition_and_precision_recall);
@@ -888,11 +1007,13 @@ int main(void) {
     RUN_TEST(test_high_hit_regime_qwen38_flash);
     RUN_TEST(test_io_stall_regime_gptoss_multilayer);
     RUN_TEST(test_ple_cache_admission);
+    RUN_TEST(test_ple_prewarm_and_chunk_prefetch);
     RUN_TEST(test_end_to_end_with_stream_store);
     RUN_TEST(test_post_io_actual_byte_accounting);
     RUN_TEST(test_measured_recent_io_stall_and_prefill_bypass);
     RUN_TEST(test_pitfall3_route_invariance_under_prefetch_and_pressure);
     RUN_TEST(test_finding5_qwen4_mode4_storage_vs_high_hit);
+    RUN_TEST(test_sync_stats_idempotent_pending_bytes);
 
     if (g_tests_failed == 0) {
         printf("ALL PASS (%d/%d tests)\n", g_tests_run, g_tests_run);

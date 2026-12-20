@@ -1342,6 +1342,10 @@ int tripi_drafter_step_linear(
     return (rc < 0) ? -1 : 0;
 }
 
+const float *tripi_drafter_last_probs(const TriPiDrafter *dr) {
+    return dr ? dr->out_probs : NULL;
+}
+
 /* ============================================================================
  * Pure-C SoloSpec LoRA Adapter (BF16 + Exact HF-to-GGUF GDN V-Head Permutation)
  * ============================================================================ */

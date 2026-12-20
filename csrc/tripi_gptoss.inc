@@ -50,6 +50,8 @@ typedef struct {
     int                prefetch_mode;   // 0=off, 1=early-router, 2=markov, 3=combined
     int                prefill_bypass;  // 1=bypass Tier B during M>32 prefill
     int               last_err;
+    int               in_verify;
+    int               spec_keep_rows;   // 0 = disabled (GPT-OSS lacks non-KV snapshot/restore)
     FILE             *trace_fp;
 
     // Online Markov transition table [nl-1][NE] -> last top-0 -> next top-4
@@ -743,6 +745,12 @@ static void go_forward_chunk(const int32_t *ids, int M, int pos0) {
 
             for (int t = 0; t < M; t++) {
                 go_route_one(GO.xn_buf + (size_t)t * H, L->router_w, L->router_b, H, NE, TOPK, tok_eids[t], tok_ewts[t]);
+            }
+            if (GO.in_verify && GO.spec_keep_rows >= 2 && GO.spec_keep_rows < M) {
+                (void)tripi_spec_moe_mask_tail_strided(M, TOPK, GO_MAX_TOPK, GO.spec_keep_rows,
+                                                       &tok_eids[0][0], &tok_ewts[0][0]);
+            }
+            for (int t = 0; t < M; t++) {
                 for (int k = 0; k < TOPK; k++) exp_cnt[tok_eids[t][k]]++;
                 if (GO.trace_fp) go_trace_record(l, pos0 + t, tok_eids[t], tok_ewts[t], TOPK, GO.x_buf + (size_t)t * H, 0);
             }
@@ -1195,6 +1203,7 @@ void tripi_v2_gptoss_get_policy_stats(TriPiStreamPolicyStats *out) {
 void tripi_v2_gptoss_reset_prefetch_stats(void) {
     GO.pf_pred_total = GO.pf_pred_hits = GO.pf_actual_total = 0;
     if (GO.stream_policy) tripi_stream_policy_reset_stats(GO.stream_policy);
+    if (GO.stream_store)  tripi_stream_reset_stall_window(GO.stream_store);
 }
 
 int32_t tripi_v2_gptoss_prefill(const int32_t *ids, int n, int pos0, float *out_h_opt, int do_head) {
@@ -1248,22 +1257,30 @@ void tripi_v2_gptoss_verify_batch(const int32_t *ids, int M_tok, int pos0, int32
         }
         return;
     }
+    GO.in_verify = 1;
+    GO.spec_keep_rows = 0; /* GPT-OSS masking remains disabled until full non-KV snapshot/restore exists */
     go_forward_chunk(ids, M_tok, pos0);
+    GO.in_verify = 0;
+    GO.spec_keep_rows = 0;
     if (GO.last_err != 0) {
-        for (int i = 0; i < M_tok; i++) out_argmax[i] = -1;
+        if (out_argmax) {
+            for (int i = 0; i < M_tok; i++) out_argmax[i] = -1;
+        }
         return;
     }
     for (int t = 0; t < M_tok; t++) {
         v2_rmsnorm(GO.x_buf + (size_t)t * s->H, s->output_norm, s->H, s->eps, GO.xn_buf + (size_t)t * s->H);
     }
     if (out_h_opt) memcpy(out_h_opt, GO.xn_buf, (size_t)M_tok * s->H * sizeof(float));
-    // Note: v2_run_head_batch_argmax handles up to M_tok <= 16 per chunk
-    int done = 0;
-    while (done < M_tok) {
-        int cur = (M_tok - done > 16) ? 16 : (M_tok - done);
-        v2_run_head_batch_argmax(s->output_w, s->output_type, s->vocab, s->H,
-                                 GO.xn_buf + (size_t)done * s->H, cur, out_argmax + done);
-        done += cur;
+    if (out_argmax) {
+        // Note: v2_run_head_batch_argmax handles up to M_tok <= 16 per chunk
+        int done = 0;
+        while (done < M_tok) {
+            int cur = (M_tok - done > 16) ? 16 : (M_tok - done);
+            v2_run_head_batch_argmax(s->output_w, s->output_type, s->vocab, s->H,
+                                     GO.xn_buf + (size_t)done * s->H, cur, out_argmax + done);
+            done += cur;
+        }
     }
 }
 

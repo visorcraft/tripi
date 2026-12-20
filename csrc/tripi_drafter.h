@@ -96,6 +96,9 @@ int tripi_drafter_step_linear_timed(
 );
 
 int tripi_drafter_max_draft(const TriPiDrafter *dr);
+/* Return pointer to normalized draft probabilities [0..max_draft-1] from the most recent
+ * tripi_drafter_step_linear*() call, or NULL if unavailable. */
+const float *tripi_drafter_last_probs(const TriPiDrafter *dr);
 
 /* ============================================================================
  * Pure-C SoloSpec LoRA Adapter (adapter_config.json + adapter_model.safetensors)

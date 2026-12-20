@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #define TPLC_MAGIC "TPLC0001"
@@ -39,8 +40,22 @@ typedef struct {
     double                  verify_win_ms;
     uint8_t                 fell_back_prefill;
     uint8_t                 fell_back_decode;
-    uint8_t                 pad[6];
+    uint8_t                 pad[2];
+    uint32_t                probed_phase_mask;
 } TplcPayload;
+
+static double tplc_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec * 1e-6;
+}
+
+static bool cand_valid(const TriPiPlacementCandidate *c) {
+    if (!c) return false;
+    if (c->n_threads < 1 || c->n_threads > 64) return false;
+    if (!isfinite(c->gpu_head_frac) || c->gpu_head_frac < 0.0f || c->gpu_head_frac > 0.50f) return false;
+    return true;
+}
 
 _Static_assert(sizeof(TplcHeader) == 32, "TplcHeader size mismatch");
 
@@ -85,6 +100,12 @@ TriPiPlacementMode tripi_placement_resolve_mode(void) {
         return TRIPI_PLACE_MODE_STATIC;
     }
     return TRIPI_PLACE_MODE_AUTO;
+}
+
+bool tripi_placement_autotune_requested(void) {
+    const char *env = getenv("TRIPI_PLACEMENT_AUTOTUNE");
+    if (!env || !env[0]) return false;
+    return (strcmp(env, "1") == 0 || strcmp(env, "true") == 0 || strcmp(env, "on") == 0);
 }
 
 TriPiWeightFmt tripi_placement_classify_ggml_type(int ggml_type, bool is_npu_tern) {
@@ -214,6 +235,11 @@ static const StaticPolicyRow kStaticPolicyTable[] = {
     { "qwen3moe",     TRIPI_WFMT_ANY,  0,  TRIPI_PHASE_DECODE,  false, 0.25f, 8 },
     { "qwen3moe",     TRIPI_WFMT_ANY,  0,  TRIPI_PHASE_VERIFY,  false, 0.25f, 8 },
 
+    /* Nemotron-H MoE (Cascade-3-30B-A3B): SDOT CPU + Mali-G720 0.25 GPU head (+52% decode, bit-exact vs SDOT CPU) */
+    { "nemotron_h_moe", TRIPI_WFMT_ANY, 0, TRIPI_PHASE_PREFILL, false, 0.25f, 8 },
+    { "nemotron_h_moe", TRIPI_WFMT_ANY, 0, TRIPI_PHASE_DECODE,  false, 0.25f, 8 },
+    { "nemotron_h_moe", TRIPI_WFMT_ANY, 0, TRIPI_PHASE_VERIFY,  false, 0.25f, 8 },
+
     /* Qwen3.5 / Dense-27B ternary & sub-4-bit (Bonsai, Loyal): NPU prefill +44%, M=1 CPU 8t */
     { "qwen35",       TRIPI_WFMT_SUB4, 0,  TRIPI_PHASE_PREFILL, true,  0.00f, 7 },
     { "qwen35",       TRIPI_WFMT_SUB4, 0,  TRIPI_PHASE_DECODE,  false, 0.00f, 8 },
@@ -323,15 +349,21 @@ int tripi_placement_build_candidates(
         push_unique_cand(out_cands, &n, max_cands, stat_c);
     }
 
+    /* Plain-CPU 7-thread alternative so CPU threading is genuinely compared */
+    TriPiPlacementCandidate cpu_7 = { false, 0.0f, 7 };
+    push_unique_cand(out_cands, &n, max_cands, cpu_7);
+
     float gfrac = (rec_gpu_head_frac > 0.01f && rec_gpu_head_frac <= 0.50f) ? rec_gpu_head_frac : 0.25f;
 
     /* 3-way attribution candidate decomposition:
-     * (1) GPU-head-only (CPU + Mali head, 8 threads)
-     * (2) NPU-only (7 threads or 8 threads)
+     * (1) GPU-head-only (CPU + Mali head, 8 and 7 threads)
+     * (2) NPU-only (7 threads)
      * (3) Both (NPU + GPU head, 7 threads) */
     if (has_gpu_head) {
-        TriPiPlacementCandidate gpu_only = { false, gfrac, 8 };
-        push_unique_cand(out_cands, &n, max_cands, gpu_only);
+        TriPiPlacementCandidate gpu_only8 = { false, gfrac, 8 };
+        push_unique_cand(out_cands, &n, max_cands, gpu_only8);
+        TriPiPlacementCandidate gpu_only7 = { false, gfrac, 7 };
+        push_unique_cand(out_cands, &n, max_cands, gpu_only7);
     }
     if (has_npu_pack) {
         bool prior_npu = true;
@@ -376,32 +408,40 @@ int tripi_placement_probe_phase(
     if (budget_ms <= 0.0) budget_ms = 2500.0;
     if (min_gain_pct < 0.0) min_gain_pct = 2.0;
 
+    /* Never read uninitialized *out_winner; callers preserve their own prior on out_probed == false. */
+    TriPiPlacementCandidate prior = (n_cands > 1) ? cands[1] : cands[0];
+
     /* Skip device probe if no callback, only 1 candidate, or estimated cost exceeds budget */
     if (!probe_fn || n_cands == 1 || (est_step_ms > 0.0 && est_step_ms * 2.0 > budget_ms)) {
-        *out_winner = (n_cands > 1) ? cands[1] : cands[0];
+        *out_winner = prior;
         return 0;
     }
 
+    double t_start = tplc_now_ms();
     double cpu_ms = 0.0;
-    if (probe_fn(phase, &cands[0], &cpu_ms, ctx) != 0 || cpu_ms <= 0.0) {
-        /* Baseline probe failed: return static prior safely */
-        *out_winner = (n_cands > 1) ? cands[1] : cands[0];
-        return -1;
+    int base_rc = probe_fn(phase, &cands[0], &cpu_ms, ctx);
+    if (base_rc != TRIPI_PROBE_OK || !isfinite(cpu_ms) || cpu_ms <= 0.0) {
+        /* Baseline probe unsupported or failed: preserve prior safely */
+        *out_winner = prior;
+        return (base_rc == TRIPI_PROBE_SKIP) ? 0 : -1;
     }
 
     double spent_ms = cpu_ms;
     int best_idx = 0;
     double best_ms = cpu_ms;
-    bool probed_any_accel = false;
+    bool probed_any_alt = false;
 
     for (int i = 1; i < n_cands; i++) {
-        if (spent_ms + (est_step_ms > 0.0 ? est_step_ms : cpu_ms) > budget_ms) {
+        double wall_elapsed = tplc_now_ms() - t_start;
+        double used_ms = (wall_elapsed > spent_ms) ? wall_elapsed : spent_ms;
+        if (used_ms + (est_step_ms > 0.0 ? est_step_ms : cpu_ms) > budget_ms) {
             break; /* respect strict time budget */
         }
         double ms = 0.0;
-        if (probe_fn(phase, &cands[i], &ms, ctx) == 0 && ms > 0.0) {
+        int rc = probe_fn(phase, &cands[i], &ms, ctx);
+        if (rc == TRIPI_PROBE_OK && isfinite(ms) && ms > 0.0) {
             spent_ms += ms;
-            probed_any_accel = true;
+            probed_any_alt = true;
             if (ms < best_ms) {
                 best_ms = ms;
                 best_idx = i;
@@ -409,14 +449,24 @@ int tripi_placement_probe_phase(
         }
     }
 
-    /* Require accelerated candidate to beat plain-CPU beyond noise band (min_gain_pct) */
+    /* A baseline-only measurement is NOT a valid comparison: do not claim probed! */
+    if (!probed_any_alt) {
+        *out_winner = prior;
+        if (out_cpu_ms)    *out_cpu_ms = cpu_ms;
+        if (out_win_ms)    *out_win_ms = 0.0;
+        if (out_probed)    *out_probed = false;
+        if (out_fell_back) *out_fell_back = false;
+        return 0;
+    }
+
+    /* Require alternative candidate to beat plain-CPU beyond noise band (min_gain_pct) */
     double gain_pct = (cpu_ms > 0.0) ? ((cpu_ms - best_ms) / cpu_ms) * 100.0 : 0.0;
     bool fell_back = false;
     if (best_idx > 0 && gain_pct <= min_gain_pct) {
         best_idx  = 0;
         best_ms   = cpu_ms;
         fell_back = true;
-    } else if (best_idx == 0 && probed_any_accel) {
+    } else if (best_idx == 0) {
         fell_back = true;
     }
 
@@ -501,6 +551,12 @@ int tripi_placement_cache_load(
     if (hdr.payload_bytes != (uint32_t)sizeof(pay)) return -1;
     if (hdr.fp_hash != tripi_placement_fingerprint_hash(fp)) return -1;
     if (hdr.crc32 != tplc_crc32(&pay, sizeof(pay))) return -1;
+    const uint32_t all_phase_mask =
+        TRIPI_PLACE_PHASE_PREFILL_BIT | TRIPI_PLACE_PHASE_DECODE_BIT | TRIPI_PLACE_PHASE_VERIFY_BIT;
+    if (pay.probed_phase_mask == 0 || (pay.probed_phase_mask & ~all_phase_mask) != 0) return -1;
+    if ((pay.probed_phase_mask & TRIPI_PLACE_PHASE_PREFILL_BIT) && !cand_valid(&pay.prefill)) return -1;
+    if ((pay.probed_phase_mask & TRIPI_PLACE_PHASE_DECODE_BIT)  && !cand_valid(&pay.decode_m1)) return -1;
+    if ((pay.probed_phase_mask & TRIPI_PLACE_PHASE_VERIFY_BIT)  && !cand_valid(&pay.verify)) return -1;
 
     memset(out, 0, sizeof(*out));
     out->prefill                  = pay.prefill;
@@ -514,6 +570,9 @@ int tripi_placement_cache_load(
     out->verify_win_ms            = pay.verify_win_ms;
     out->fell_back_to_cpu_prefill = (pay.fell_back_prefill != 0);
     out->fell_back_to_cpu_decode  = (pay.fell_back_decode != 0);
+    out->probed_phase_mask        = pay.probed_phase_mask;
+    out->prefill_probed           = (pay.probed_phase_mask & TRIPI_PLACE_PHASE_PREFILL_BIT) != 0;
+    out->decode_probed            = (pay.probed_phase_mask & TRIPI_PLACE_PHASE_DECODE_BIT) != 0;
     out->from_cache               = true;
     out->probed                   = false;
     copy_str_trunc(out->source, sizeof(out->source), "cache");
@@ -544,6 +603,18 @@ int tripi_placement_cache_save(
     pay.verify_win_ms     = dec->verify_win_ms;
     pay.fell_back_prefill = dec->fell_back_to_cpu_prefill ? 1 : 0;
     pay.fell_back_decode  = dec->fell_back_to_cpu_decode ? 1 : 0;
+    const uint32_t all_phase_mask =
+        TRIPI_PLACE_PHASE_PREFILL_BIT | TRIPI_PLACE_PHASE_DECODE_BIT | TRIPI_PLACE_PHASE_VERIFY_BIT;
+    uint32_t pmask = dec->probed_phase_mask & all_phase_mask;
+    if (pmask == 0) {
+        if (dec->prefill_probed) pmask |= TRIPI_PLACE_PHASE_PREFILL_BIT;
+        if (dec->decode_probed)  pmask |= TRIPI_PLACE_PHASE_DECODE_BIT;
+        if (pmask == 0 && dec->probed) {
+            pmask = TRIPI_PLACE_PHASE_PREFILL_BIT | TRIPI_PLACE_PHASE_DECODE_BIT;
+        }
+    }
+    if (pmask == 0 || (pmask & ~all_phase_mask) != 0) return -1;
+    pay.probed_phase_mask = pmask;
 
     TplcHeader hdr;
     memset(&hdr, 0, sizeof(hdr));
@@ -567,6 +638,160 @@ int tripi_placement_cache_save(
     if (rename(tmp_path, path) != 0) {
         unlink(tmp_path);
         return -1;
+    }
+    return 0;
+}
+
+static void placement_fill_static(
+    const char *arch,
+    TriPiWeightFmt wfmt,
+    int nl,
+    bool has_npu_pack,
+    bool has_gpu_head,
+    TriPiPlacementDecision *out
+) {
+    memset(out, 0, sizeof(*out));
+    out->prefill_static_known = tripi_placement_static_lookup(
+        arch, wfmt, nl, has_npu_pack, has_gpu_head, TRIPI_PHASE_PREFILL, &out->prefill);
+    out->decode_static_known = tripi_placement_static_lookup(
+        arch, wfmt, nl, has_npu_pack, has_gpu_head, TRIPI_PHASE_DECODE, &out->decode_m1);
+    out->verify_static_known = tripi_placement_static_lookup(
+        arch, wfmt, nl, has_npu_pack, has_gpu_head, TRIPI_PHASE_VERIFY, &out->verify);
+    out->from_cache = false;
+    out->probed = false;
+    copy_str_trunc(out->source, sizeof(out->source), "static");
+}
+
+int tripi_placement_select(
+    const char *arch,
+    TriPiWeightFmt wfmt,
+    int nl,
+    bool has_npu_pack,
+    bool has_gpu_head,
+    const TriPiBwProfile *bw_prof,
+    double cpu_ffn_bytes,
+    double npu_ffn_bytes,
+    double bundle_npu_frac,
+    float rec_gpu_head_frac,
+    const TriPiPlacementFingerprint *fp,
+    const char *cache_dir,
+    int autotune,
+    double est_step_ms,
+    double budget_ms,
+    TriPiPlacementProbeFn probe_fn,
+    void *probe_ctx,
+    TriPiPlacementDecision *out
+) {
+    if (!out) return -1;
+    bool have_cache = false;
+    if (fp && tripi_placement_cache_load(cache_dir, fp, out) == 0) {
+        bool cap_ok = true;
+        if ((out->probed_phase_mask & TRIPI_PLACE_PHASE_PREFILL_BIT) &&
+            ((out->prefill.use_npu && !has_npu_pack) ||
+             (out->prefill.gpu_head_frac > 0.01f && !has_gpu_head))) {
+            cap_ok = false;
+        }
+        if ((out->probed_phase_mask & TRIPI_PLACE_PHASE_DECODE_BIT) &&
+            ((out->decode_m1.use_npu && !has_npu_pack) ||
+             (out->decode_m1.gpu_head_frac > 0.01f && !has_gpu_head))) {
+            cap_ok = false;
+        }
+        if ((out->probed_phase_mask & TRIPI_PLACE_PHASE_VERIFY_BIT) &&
+            ((out->verify.use_npu && !has_npu_pack) ||
+             (out->verify.gpu_head_frac > 0.01f && !has_gpu_head))) {
+            cap_ok = false;
+        }
+        if (cap_ok) {
+            /* Fill any unprobed phase from static lookup so verify/missing phases stay valid. */
+            if (!(out->probed_phase_mask & TRIPI_PLACE_PHASE_PREFILL_BIT)) {
+                out->prefill_static_known = tripi_placement_static_lookup(
+                    arch, wfmt, nl, has_npu_pack, has_gpu_head, TRIPI_PHASE_PREFILL, &out->prefill);
+            }
+            if (!(out->probed_phase_mask & TRIPI_PLACE_PHASE_DECODE_BIT)) {
+                out->decode_static_known = tripi_placement_static_lookup(
+                    arch, wfmt, nl, has_npu_pack, has_gpu_head, TRIPI_PHASE_DECODE, &out->decode_m1);
+            }
+            if (!(out->probed_phase_mask & TRIPI_PLACE_PHASE_VERIFY_BIT)) {
+                out->verify_static_known = tripi_placement_static_lookup(
+                    arch, wfmt, nl, has_npu_pack, has_gpu_head, TRIPI_PHASE_VERIFY, &out->verify);
+            }
+            const uint32_t both_mask = TRIPI_PLACE_PHASE_PREFILL_BIT | TRIPI_PLACE_PHASE_DECODE_BIT;
+            if (!autotune || !probe_fn || (out->probed_phase_mask & both_mask) == both_mask) {
+                return 0;
+            }
+            have_cache = true;
+        }
+    }
+    if (!have_cache) {
+        placement_fill_static(arch, wfmt, nl, has_npu_pack, has_gpu_head, out);
+    }
+    if (!autotune || !probe_fn) return 0;
+
+    bool need_pf  = !have_cache || !(out->probed_phase_mask & TRIPI_PLACE_PHASE_PREFILL_BIT);
+    bool need_dec = !have_cache || !(out->probed_phase_mask & TRIPI_PLACE_PHASE_DECODE_BIT);
+
+    TriPiPlacementCandidate pf_cands[TRIPI_PLACEMENT_MAX_CANDS];
+    TriPiPlacementCandidate dec_cands[TRIPI_PLACEMENT_MAX_CANDS];
+    int n_pf = need_pf ? tripi_placement_build_candidates(
+        arch, wfmt, nl, has_npu_pack, has_gpu_head, bw_prof,
+        cpu_ffn_bytes, npu_ffn_bytes, bundle_npu_frac, rec_gpu_head_frac,
+        TRIPI_PHASE_PREFILL, pf_cands, TRIPI_PLACEMENT_MAX_CANDS) : 0;
+    int n_dec = need_dec ? tripi_placement_build_candidates(
+        arch, wfmt, nl, has_npu_pack, has_gpu_head, bw_prof,
+        cpu_ffn_bytes, npu_ffn_bytes, bundle_npu_frac, rec_gpu_head_frac,
+        TRIPI_PHASE_DECODE, dec_cands, TRIPI_PLACEMENT_MAX_CANDS) : 0;
+    if (n_pf <= 0 && n_dec <= 0) return 0;
+
+    double total_budget = (budget_ms > 0.0) ? budget_ms : 2500.0;
+    double t_all0 = tplc_now_ms();
+
+    bool probed_pf = false, probed_dec = false;
+    bool fell_pf = false, fell_dec = false;
+    TriPiPlacementCandidate pf_win = out->prefill;
+    TriPiPlacementCandidate dec_win = out->decode_m1;
+    double pf_cpu = 0.0, pf_win_ms = 0.0, dec_cpu = 0.0, dec_win_ms = 0.0;
+    if (n_pf > 0) {
+        (void)tripi_placement_probe_phase(
+            TRIPI_PHASE_PREFILL, pf_cands, n_pf, est_step_ms, total_budget, 2.0,
+            probe_fn, probe_ctx, &pf_win, &pf_cpu, &pf_win_ms, &probed_pf, &fell_pf);
+    }
+    double rem_budget = total_budget - (tplc_now_ms() - t_all0);
+    if (n_dec > 0 && rem_budget > 1.0) {
+        (void)tripi_placement_probe_phase(
+            TRIPI_PHASE_DECODE, dec_cands, n_dec, est_step_ms, rem_budget, 2.0,
+            probe_fn, probe_ctx, &dec_win, &dec_cpu, &dec_win_ms, &probed_dec, &fell_dec);
+    }
+
+    uint32_t pmask = have_cache ? out->probed_phase_mask : 0u;
+    if (probed_pf) {
+        out->prefill = pf_win;
+        out->prefill_cpu_ms = pf_cpu;
+        out->prefill_win_ms = pf_win_ms;
+        out->fell_back_to_cpu_prefill = fell_pf;
+        out->prefill_probed = true;
+        pmask |= TRIPI_PLACE_PHASE_PREFILL_BIT;
+    }
+    if (probed_dec) {
+        out->decode_m1 = dec_win;
+        out->decode_cpu_ms = dec_cpu;
+        out->decode_win_ms = dec_win_ms;
+        out->fell_back_to_cpu_decode = fell_dec;
+        out->decode_probed = true;
+        pmask |= TRIPI_PLACE_PHASE_DECODE_BIT;
+    }
+    /* Never overwrite out->verify with out->decode_m1; preserve its independent static lookup. */
+    out->probed_phase_mask = pmask;
+    if (probed_pf || probed_dec) {
+        out->from_cache = false;
+        out->probed = true;
+        copy_str_trunc(out->source, sizeof(out->source), "probe");
+        if (fp) {
+            (void)tripi_placement_cache_save(cache_dir, fp, out);
+        }
+    } else if (!have_cache) {
+        out->from_cache = false;
+        out->probed = false;
+        copy_str_trunc(out->source, sizeof(out->source), "static");
     }
     return 0;
 }

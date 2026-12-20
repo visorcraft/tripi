@@ -2,6 +2,34 @@
 
 All notable changes to TriPi are documented in this file.
 
+## v1.10.0
+
+### Added
+- **Cascade-3 ARMv9.2 SDOT 4-Row Vectorization & Optional Mali-G720 GPU LM Head (`csrc/tripi_nh_quant.inc`, `csrc/tripi_nemotron_h.{h,c}`, `csrc/tripi_engine_c.c`, `csrc/tripi_placement.c`):**
+  - Added strict-C11 quantized-activation 1-row and 4-row ARMv9.2 `SDOT` kernels (`Q4_K`, `Q5_K`, `Q6_K`, `Q5_0`, `Q4_0`, `Q8_0`) with portable scalar references, dedicated MoE activation scratch (`scratch_q8k_moe`/`scratch_q80_moe`) for true once-per-token reuse across router + all routed experts + shared expert, body/head separation (`tripi_nh_normalize_output`, `tripi_nh_head_slice`, `tripi_nh_output_tensor_name`) eliminating redundant full-vocab logits on prefill/body steps, and Mali-G720 GPU LM head offload (`--gpu-head-frac 0.25`) with full-vocabulary CPU fallback.
+  - Verified on 32 GB CIX P1 (`Q4_K_M`, `22.83 GiB`): `tripi-bench nemotron-cascade-3-30b-a3b-cpu-plain` jumps from `2.44 -> 11.77 tok/s` (`4.82x`) on `pp512` and `2.31 -> 10.20 tok/s` (`4.42x`) on `tg128` (`pass_p50 = 96.91 ms`, `73.12 MiB` KV). On 3-way paired 32-token CLI runs: FP32 reference (`TRIPI_NH_QUANT_ACT=0 --gpu-head-frac 0.0`) `2.19 tok/s` -> SDOT CPU default `6.92 tok/s` (`3.16x`, agrees on first `17/32` tokens within expected Q8_K/Q8_0 activation quantization tolerance) -> SDOT + Mali-G720 GPU head (`--gpu-head-frac 0.25`) `8.88 tok/s` (`4.05x` vs FP32, `+28.3%` vs SDOT CPU, `32/32` bit-exact vs SDOT CPU). Set `TRIPI_NH_QUANT_ACT=0` for strict FP32 reference activations.
+- **W2 Real Runtime Phase Placement Probing & v2 Cache (`csrc/tripi_placement.{h,c}`, `csrc/tripi_engine_c.c`):**
+  - Implemented real phase-aware median-of-3 prefill/decode runtime probing (`--placement-autotune` / `TRIPI_PLACEMENT_AUTOTUNE=1`) with positive NPU `jobs_completed` and strict `4/4` GPU decode completion proofs, `g_v2_pool_ref_mu` shared-executor probe isolation, `TRIPI_PLACEMENT_CACHE_VERSION = 2` with `probed_phase_mask` + live capability validation + partial-cache completion, explicit NPU/GPU policy preservation, `nemotron_h_moe` static policy rows, and consistent `eng_phase_threads()` application across `DENSE`, `MOE`, `QWEN4`, `GPTOSS`, and both heterogeneous prefill paths.
+- **Experimental Opt-In Tail-Skipping Speculative MoE Mask (`csrc/tripi_spec_moe_mask.h`, `csrc/tripi_v2.c`, `csrc/tripi_qwen4.inc`, `csrc/tripi_generate.c`, `tests/host/test_spec_moe_mask_unit.c`):**
+  - Added `TRIPI_SPEC_MOE_MASK` (default OFF `0`; `=1` streaming MoE, `=force` resident benchmarking, `TRIPI_SPEC_MOE_MASK_THRESH` default `0.10`) using running-product draft survival probabilities to skip low-confidence tail MoE rows (`-1` / `0.0f`) with caller-owned unmasked replay above the authoritative LM head. Verified `48/48` bit-exact on `Qwen3.5-35B-A3B` (`UD-IQ2_XXS` + DSpark) under both `thresh=0.10` and aggressive `thresh=0.95`.
+- **W10 Background PLE Page-Cache Prewarm & Advisory Chunk Prefetch (`csrc/tripi_stream.{h,c}`, `csrc/tripi_engine_load.c`):**
+  - Wired `admit_prewarm` / `prewarm_rows` to a bounded background prewarm worker with `_Atomic int prewarm_stop` cancellation, page-aligned `madvise()`, `O(n log n)` deduplicated advisory chunk prefetch (capped at 256 rows and skipped under `O_DIRECT`), and `io_mu` serialization around direct-I/O bounce buffers.
+
+### Changed
+- **Release Build Defaults to `LTO ?= 1` (`Makefile`):** Standard CIX P1 release builds now default to link-time optimization (`LTO=1`, `0` compiler warnings; iter 207: `+7.0%` prefill / `+0.8%` decode on `Qwen3.5-35B-A3B` for `LTO=1` alone and `+26.8%` prefill / `+5.9%` decode / `-49.4%` `.text` with `LTO=1 PGO=use`; iter 213: neutral `73.98 / 17.55` vs `74.20 / 17.53` on `Qwen3-30B-A3B`). Pass `LTO=0` for fast development rebuilds.
+- **Additive `libtripi_v2.so.1` ABI Surface:** Exposed `tripi_v2_{moe,q4}_set_next_verify_keep_rows`, `tripi_stream_ple_set_mmap`, `tripi_stream_ple_apply_prewarm`, `tripi_stream_ple_prefetch_chunk`, and `tripi_stream_reset_stall_window` on `libtripi_v2.so.1` while keeping `csrc/exports/libtripi_engine.map` unchanged (`make test-abi-smoke` clean, `312`-byte `TriPiStreamStats` preserved).
+- **`--paired-ab` Default Calibration:** Tightened `--aa-blocks` default to `3` in `tripi-bench` for calibrated noise floors.
+
+### Fixed
+- **Peer-Review Correctness & Concurrency Hardening (Multi-Pass Codex Review):**
+  - Fixed GPT-OSS physical routing stride (`GO_MAX_TOPK = 16`, with GPT-OSS masking kept disabled pending non-KV snapshot support), removed hidden CPU-head replay inside `verify_batch` so replay decisions use the authoritative head, added full `spec_gids_valid()` `[0, vocab)` output checks across all verify paths, added OOM guard in `tripi_v2_q4_verify_batch`, and made `v2_sm_det_reduce_enabled()` atomic (`_Atomic int`).
+  - Eliminated uninitialized `out_winner` read in `tripi_placement_probe_phase()`, fixed `STATIC` mode / unknown-architecture `AUTO` regressions, moved `run_gpu_head_dispatches++` after successful GPU `head_wait`, and zero-initialized `TriPiPixelInfo`/`TriPiFlungInfo`/`TriPiDrafterInfo` for zero-warning `LTO=1` builds.
+  - Fixed read-only stream telemetry getters (`tripi_v2_{moe,q4,gptoss}_get_stream_policy_stats`) to pass sentinel `-1.0` so stats queries never clear `pending_unacked_bytes` or clobber measured `io_stall_frac`, and reset the rolling stall window on all 3 backend `reset_prefetch_stats` paths.
+  - Fixed Eagle3 early-termination accounting so accepted draft tokens vs bonus emission are resolved before Eagle3/PLD/economics commit, preserved actual executed `ph_eff_k` across adaptive-width updates, isolated PLD widths from adaptive-`k` attribution, and capped streamed Eagle3 automatic width at `k <= 1`.
+  - Expanded host sanitizer coverage to **16 suites** (`test_placement_unit` 62/62, `test_stream_policy_unit` 13/13 ASan+TSan, `test_nemotron_cascade3` 158/158, `test_spec_moe_mask_unit` 29/29, `test_wire_models` including injected `gid[0]=-1` GPU failure full-vocab CPU recovery) alongside `77/77` `make strict-test` and `100%` `make sanitize` on CIX P1.
+
+---
+
 ## v1.9.0
 
 ### Added

@@ -5,9 +5,11 @@
 #define _GNU_SOURCE
 #include "tripi_engine_priv.h"
 #include "tripi_spec_econ.h"
+#include "tripi_spec_moe_mask.h"
 #include "tripi_stop_match.h"
 #include "tripi_tools.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -149,10 +151,21 @@ static bool spec_gate_plain_tail(
     return false;
 }
 
+static inline bool spec_gids_valid(const int32_t *g_ids, int n, int vocab) {
+    if (!g_ids || n <= 0) return false;
+    for (int i = 0; i < n; i++) {
+        if (g_ids[i] < 0 || (vocab > 0 && g_ids[i] >= vocab)) return false;
+    }
+    return true;
+}
+
 static bool spec_adaptive_k_env_enabled(void) {
+    /* Opt-in: iter 210 measured +0.67% over 4 pairs, below the 1.5% noise floor. */
     const char *v = getenv("TRIPI_SPEC_ADAPTIVE_K");
-    if (!v || !v[0]) return true;
-    return !(strcmp(v, "0") == 0 || strcmp(v, "false") == 0 || strcmp(v, "off") == 0);
+    if (!v || !v[0]) return false;
+    if (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y') return true;
+    if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'n' || v[1] == 'N') && v[2] == '\0') return true;
+    return false;
 }
 
 static void spec_init_adaptive_widths(TriPiSpecEcon *econ, const TriPiEngine *eng,
@@ -627,7 +640,7 @@ int tripi_engine_generate_embeds_handoff(
 
     if (use_drafter) {
         /* Chunked prefill + aux hidden capture priming into Pure-C DSpark / DFlash2 KV cache */
-        TriPiDrafterInfo di;
+        TriPiDrafterInfo di = {0};
         tripi_drafter_info(eng->drafter, &di);
         tripi_drafter_reset(eng->drafter);
         if (eng->info.family == TRIPI_FAMILY_GEMMA4) {
@@ -899,7 +912,7 @@ int tripi_engine_generate_embeds_handoff(
 
     if (!stopped && use_drafter) {
         /* Pure-C External DSpark / DFlash2 Linear Speculative Decode (100% Exact Greedy Parity!) */
-        TriPiDrafterInfo di;
+        TriPiDrafterInfo di = {0};
         tripi_drafter_info(eng->drafter, &di);
         int dr_cap = tripi_drafter_max_draft(eng->drafter);
         if (dr_cap < 1) dr_cap = 1;
@@ -936,6 +949,11 @@ int tripi_engine_generate_embeds_handoff(
         double p_full_acc_ver_ms = 0.0, p_part_acc_ver_ms = 0.0;
         int p_spec_passes = 0, p_full_acc_n = 0, p_part_acc_n = 0;
         uint64_t p_m_sum = 0;
+        const bool mask_opt_in = tripi_spec_moe_mask_enabled() != 0;
+        const bool mask_force  = tripi_spec_moe_mask_forced() != 0;
+        const float mask_log_thresh = tripi_spec_moe_mask_log_threshold();
+        int mask_attempts = 0, mask_replays = 0;
+        bool mask_disabled = false;
         TriPiMoeProf mp0;
         memset(&mp0, 0, sizeof(mp0));
         if (spec_prof && eng->info.family == TRIPI_FAMILY_MOE) tripi_v2_moe_get_prof(&mp0);
@@ -1017,7 +1035,7 @@ int tripi_engine_generate_embeds_handoff(
             {
                 double dt_dr = (tripi_eng_now_sec() - t_s0) * 1e3;
                 ph_draft_ms += dt_dr;
-                ph_eff_k = eff_k;
+                ph_eff_k = max_vd;
                 if (spec_prof) {
                     p_draft_ms += dt_dr;
                     p_dr_ctx += d_ctx; p_dr_body += d_body; p_dr_head += d_head; p_dr_sel += d_sel;
@@ -1034,6 +1052,33 @@ int tripi_engine_generate_embeds_handoff(
             p_m_sum += (uint64_t)m_ver;
             p_spec_passes++;
 
+            /* Rec #5: confidence-gated lossless MoE routing mask (opt-in, caller-owned replay above authoritative head) */
+            int keep_rows = m_ver;
+            bool use_mask = false;
+            if (mask_opt_in && !mask_disabled &&
+                (eng->info.has_stream || mask_force) &&
+                m_ver >= 3 && max_vd >= 2 &&
+                (eng->info.family == TRIPI_FAMILY_QWEN4 || eng->info.family == TRIPI_FAMILY_MOE)) {
+                const float *dprobs = tripi_drafter_last_probs(eng->drafter);
+                if (dprobs) {
+                    float draft_logp[16];
+                    bool probs_ok = true;
+                    for (int j = 0; j < max_vd; j++) {
+                        float pj = dprobs[j];
+                        if (!isfinite(pj) || pj <= 0.0f || pj > 1.0f) { probs_ok = false; break; }
+                        draft_logp[j] = logf(pj);
+                    }
+                    if (probs_ok) {
+                        keep_rows = tripi_spec_moe_choose_keep_rows(draft_logp, max_vd, mask_log_thresh);
+                        if (keep_rows >= 2 && keep_rows < m_ver) {
+                            use_mask = true;
+                            mask_attempts++;
+                        }
+                    }
+                }
+            }
+
+            bool mask_replayed = false;
             double t_v0 = 0.0;
             if (eng->info.family == TRIPI_FAMILY_GEMMA4) {
                 t_v0 = tripi_eng_now_sec();
@@ -1047,8 +1092,19 @@ int tripi_engine_generate_embeds_handoff(
                     ph_rollback_ms += dt_sn;
                     if (spec_prof) p_snap_ms += dt_sn;
                 }
+                tripi_v2_q4_set_next_verify_keep_rows(use_mask ? keep_rows : 0);
                 tripi_v2_q4_verify_batch(toks, m_ver, pos, g_ids, NULL);
                 gen_rc = tripi_eng_check_backend_err(eng);
+                if (gen_rc == 0 && use_mask &&
+                    spec_gids_valid(g_ids, keep_rows, eng->info.vocab) &&
+                    tripi_spec_moe_prefix_survived(toks, g_ids, m_ver, keep_rows)) {
+                    mask_replays++;
+                    mask_replayed = true;
+                    tripi_v2_q4_restore_state();
+                    tripi_v2_q4_set_next_verify_keep_rows(0);
+                    tripi_v2_q4_verify_batch(toks, m_ver, pos, g_ids, NULL);
+                    gen_rc = tripi_eng_check_backend_err(eng);
+                }
             } else {
                 double t_sn = tripi_eng_now_sec();
                 tripi_v2_moe_snapshot_state();
@@ -1058,12 +1114,30 @@ int tripi_engine_generate_embeds_handoff(
                     ph_rollback_ms += dt_sn;
                     if (spec_prof) p_snap_ms += dt_sn;
                 }
+                tripi_v2_moe_set_next_verify_keep_rows(use_mask ? keep_rows : 0);
                 gen_rc = tripi_eng_moe_verify_batch(eng, toks, m_ver, pos, g_ids, NULL);
+                if (gen_rc == 0 && use_mask &&
+                    spec_gids_valid(g_ids, keep_rows, eng->info.vocab) &&
+                    tripi_spec_moe_prefix_survived(toks, g_ids, m_ver, keep_rows)) {
+                    mask_replays++;
+                    mask_replayed = true;
+                    tripi_v2_moe_restore_state();
+                    tripi_v2_moe_set_next_verify_keep_rows(0);
+                    gen_rc = tripi_eng_moe_verify_batch(eng, toks, m_ver, pos, g_ids, NULL);
+                }
+            }
+            if (use_mask && mask_attempts >= 4 && mask_replays * 2 > mask_attempts) {
+                mask_disabled = true;
             }
             double ver_ms_now = (tripi_eng_now_sec() - t_v0) * 1e3;
             ph_verify_ms += ver_ms_now;
             if (spec_prof) p_ver_ms += ver_ms_now;
-            if (gen_rc != 0) { snprintf(st.finish_reason, sizeof(st.finish_reason), "error"); break; }
+            int n_gids_check = (use_mask && !mask_replayed) ? keep_rows : m_ver;
+            if (gen_rc != 0 || !spec_gids_valid(g_ids, n_gids_check, eng->info.vocab)) {
+                if (gen_rc == 0) gen_rc = -1;
+                snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
+                break;
+            }
 
             int a = 1;
             while (a < m_ver && toks[a] == g_ids[a - 1]) a++;
@@ -1112,7 +1186,7 @@ int tripi_engine_generate_embeds_handoff(
                     if (max_vd == step_k) {
                         tripi_spec_econ_note_width_pass(&spec_econ, step_k, pass_ms, a_commit);
                     }
-                    ph_eff_k = tripi_spec_econ_active_k(&spec_econ);
+                    ph_eff_k = max_vd;
                 } else {
                     tripi_spec_econ_note_pass(&spec_econ, pass_ms, a_commit);
                     tripi_spec_econ_judge(&spec_econ);
@@ -1277,7 +1351,7 @@ int tripi_engine_generate_embeds_handoff(
                 }
             }
             ph_draft_ms += (tripi_eng_now_sec() - t_dr0) * 1e3;
-            ph_eff_k = eff_k_mtp;
+            ph_eff_k = kd;
 
             int32_t toks[17];
             toks[0] = cur;
@@ -1290,9 +1364,16 @@ int tripi_engine_generate_embeds_handoff(
             tripi_v2_q4_snapshot_state();
             double t_vr0 = tripi_eng_now_sec();
             ph_rollback_ms += (t_vr0 - t_sn0) * 1e3;
-            if (eng->gpu_head.active && m_ver <= 8) {
+            tripi_v2_q4_set_next_verify_keep_rows(0);
+            if (eng->gpu_head.active && eng->w2_dec_allow_gpu != 0 && m_ver <= 8) {
                 float h_all[8 * 4096];
                 tripi_v2_q4_verify_batch(toks, m_ver, pos, NULL, h_all);
+                gen_rc = tripi_eng_check_backend_err(eng);
+                if (gen_rc != 0) {
+                    ph_verify_ms += (tripi_eng_now_sec() - t_vr0) * 1e3;
+                    snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
+                    break;
+                }
                 eng->gpu_head.head_launch(h_all, NULL, 0.0f, m_ver);
                 float cval[8], gmax[8], cmax[8];
                 int32_t cid[8], gid[8], cidl[8];
@@ -1319,8 +1400,14 @@ int tripi_engine_generate_embeds_handoff(
                 }
             } else {
                 tripi_v2_q4_verify_batch(toks, m_ver, pos, g_ids, NULL);
+                gen_rc = tripi_eng_check_backend_err(eng);
             }
             ph_verify_ms += (tripi_eng_now_sec() - t_vr0) * 1e3;
+            if (gen_rc != 0 || !spec_gids_valid(g_ids, m_ver, eng->info.vocab)) {
+                if (gen_rc == 0) gen_rc = -1;
+                snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
+                break;
+            }
 
             int a = 1;
             while (a < m_ver && toks[a] == g_ids[a - 1]) a++;
@@ -1359,7 +1446,7 @@ int tripi_engine_generate_embeds_handoff(
                     if (pld_src == 0 && kd == step_k) {
                         tripi_spec_econ_note_width_pass(&spec_econ, step_k, pass_ms, a_commit);
                     }
-                    ph_eff_k = tripi_spec_econ_active_k(&spec_econ);
+                    ph_eff_k = kd;
                 } else {
                     tripi_spec_econ_note_pass(&spec_econ, pass_ms, a_commit);
                     tripi_spec_econ_judge(&spec_econ);
@@ -1496,7 +1583,7 @@ int tripi_engine_generate_embeds_handoff(
                 }
             }
             ph_draft_ms += (tripi_eng_now_sec() - t_dr0) * 1e3;
-            ph_eff_k = eff_k_mtp;
+            ph_eff_k = kd;
 
             int32_t toks[17], g_ids[17];
             toks[0] = cur;
@@ -1508,9 +1595,14 @@ int tripi_engine_generate_embeds_handoff(
             tripi_v2_moe_snapshot_state();
             double t_vr0 = tripi_eng_now_sec();
             ph_rollback_ms += (t_vr0 - t_sn0) * 1e3;
+            tripi_v2_moe_set_next_verify_keep_rows(0);
             gen_rc = tripi_eng_moe_verify_batch(eng, toks, m_ver, pos, g_ids, h_all);
             ph_verify_ms += (tripi_eng_now_sec() - t_vr0) * 1e3;
-            if (gen_rc != 0) { snprintf(st.finish_reason, sizeof(st.finish_reason), "error"); break; }
+            if (gen_rc != 0 || !spec_gids_valid(g_ids, m_ver, eng->info.vocab)) {
+                if (gen_rc == 0) gen_rc = -1;
+                snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
+                break;
+            }
 
             int a = 1;
             while (a < m_ver && toks[a] == g_ids[a - 1]) a++;
@@ -1548,7 +1640,7 @@ int tripi_engine_generate_embeds_handoff(
                     if (pld_src == 0 && kd == step_k) {
                         tripi_spec_econ_note_width_pass(&spec_econ, step_k, pass_ms, a_commit);
                     }
-                    ph_eff_k = tripi_spec_econ_active_k(&spec_econ);
+                    ph_eff_k = kd;
                 } else {
                     tripi_spec_econ_note_pass(&spec_econ, pass_ms, a_commit);
                     tripi_spec_econ_judge(&spec_econ);
@@ -1595,14 +1687,13 @@ int tripi_engine_generate_embeds_handoff(
         int e3_r1 = (gp.draft_vocab > 0 && gp.draft_vocab < eng->info.vocab) ? gp.draft_vocab : eng->info.vocab;
         /* Streaming (NVMe out-of-core) targets: cap Eagle3 k at 1 unless TRIPI_EAGLE3_STREAM_K > 0.
          * bench/gpt_oss_120b_streaming_results.json (geomean tps vs plain_pf0): eagle3_k1 -5.7%, k2 -22%,
-         * k4 -42%: verify reads the union of experts for k+1 positions, so width costs far more than it accepts. */
+         * k4 -42%: verify reads the union of experts for k+1 positions, so width costs far more than it accepts.
+         * Adaptive widths must not reintroduce k=2 on streamed targets. */
         if (eng->info.has_stream) {
-            int k_stream = req_cfg.eagle3_stream_k;
-            if (k_stream <= 0) k_stream = 1;
-            if (eff_k_e3 > k_stream) eff_k_e3 = k_stream;
+            eff_k_e3 = tripi_spec_eagle3_stream_cap_k(eff_k_e3, 1, req_cfg.eagle3_stream_k);
         }
         if (gp.eagle3_k <= 0 && spec_adaptive_k) {
-            int e3_cap = eng->info.has_stream ? 2 : 4;
+            int e3_cap = eng->info.has_stream ? 1 : 4;
             spec_init_adaptive_widths(&spec_econ, eng, e3_cap, eff_k_e3, true);
         }
 
@@ -1684,7 +1775,7 @@ int tripi_engine_generate_embeds_handoff(
                 }
             }
             ph_draft_ms += (tripi_eng_now_sec() - t_dr0) * 1e3;
-            ph_eff_k = eff_k_e3;
+            ph_eff_k = kd;
 
             int32_t toks[17], g_ids[17];
             toks[0] = cur;
@@ -1694,47 +1785,82 @@ int tripi_engine_generate_embeds_handoff(
 
             double t_vr0 = tripi_eng_now_sec();
             tripi_v2_gptoss_verify_batch(toks, m_ver, pos, g_ids, NULL);
+            gen_rc = tripi_eng_check_backend_err(eng);
             ph_verify_ms += (tripi_eng_now_sec() - t_vr0) * 1e3;
+            if (gen_rc != 0 || !spec_gids_valid(g_ids, m_ver, eng->info.vocab)) {
+                if (gen_rc == 0) gen_rc = -1;
+                snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
+                break;
+            }
             int a = 1;
             while (a < m_ver && toks[a] == g_ids[a - 1]) a++;
 
+            /* Compute exact committed prefix BEFORE advancing Eagle3/PLD/economics (distinguish EOS from max_new) */
+            int a_commit = a;
+            bool hit_eos = false;
+            bool hit_max = false;
+            for (int j = 1; j < a; j++) {
+                if (tripi_tok_is_eos(eng->tok, toks[j])) {
+                    a_commit = j + 1;
+                    hit_eos = true;
+                    break;
+                }
+                if (n_out + j >= gp.max_new) {
+                    a_commit = j + 1;
+                    hit_max = true;
+                    break;
+                }
+            }
+
+            /* Emit accepted drafts and optional bonus BEFORE committing Eagle3/PLD/economics
+             * so early stop-string/cancel termination never overcommits state or undercounts acceptance. */
+            int n_before = n_out;
+            bool term = emit_spec_accepted(&ec, eng->tok, toks + 1, a_commit - 1, out, &n_out, gp.max_new);
+            int n_acc_emitted = n_out - n_before;
+            int n_bonus = 0;
+            if (!term && !hit_eos && !hit_max && n_out < gp.max_new) {
+                int32_t bonus = g_ids[a_commit - 1];
+                out[n_out++] = bonus;
+                n_bonus = 1;
+                if (emit_token(&ec, eng->tok, bonus)) term = true;
+                cur = bonus;
+            } else {
+                cur = (n_acc_emitted > 0) ? toks[n_acc_emitted] : toks[0];
+                if (hit_eos) term = true;
+            }
+            int a_actual = n_acc_emitted + n_bonus;
+            int a_state  = (a_actual > 0) ? a_actual : 1;
+            if (a_state > a_commit) a_state = a_commit;
+
             double t_cm0 = tripi_eng_now_sec();
-            for (int r = 0; r < a; r++) {
+            for (int r = 0; r < a_state; r++) {
                 tripi_v2_gptoss_get_eagle3_feats(r, f_ver + (size_t)r * 3u * (size_t)H);
             }
-            tripi_v2_eagle3_encode(f_ver, a, g_ver);
+            tripi_v2_eagle3_encode(f_ver, a_state, g_ver);
             memcpy(feed_g, g_cur, (size_t)H * sizeof(float));
-            if (a > 1) memcpy(feed_g + H, g_ver, (size_t)(a - 1) * (size_t)H * sizeof(float));
-            tripi_v2_eagle3_feed_batch(toks, feed_g, a, pos - 1);
-            memcpy(g_cur, g_ver + (size_t)(a - 1) * (size_t)H, (size_t)H * sizeof(float));
+            if (a_state > 1) memcpy(feed_g + H, g_ver, (size_t)(a_state - 1) * (size_t)H * sizeof(float));
+            tripi_v2_eagle3_feed_batch(toks, feed_g, a_state, pos - 1);
+            memcpy(g_cur, g_ver + (size_t)(a_state - 1) * (size_t)H, (size_t)H * sizeof(float));
 
-            if (use_pld && eng->pld) tripi_pld_commit(eng->pld, toks, a);
+            if (use_pld && eng->pld) tripi_pld_commit(eng->pld, toks, a_state);
             ph_rollback_ms += (tripi_eng_now_sec() - t_cm0) * 1e3;
-            record_spec_accept(&st, a - 1, pld_src, true);
+
+            record_spec_accept(&st, n_acc_emitted, pld_src, true);
             st.passes++;
             if (spec_gate) {
                 double pass_ms = (tripi_eng_now_sec() - t_pass0) * 1e3;
                 if (spec_econ.adaptive_k) {
                     if (pld_src == 0 && kd == step_k) {
-                        tripi_spec_econ_note_width_pass(&spec_econ, step_k, pass_ms, a);
+                        tripi_spec_econ_note_width_pass(&spec_econ, step_k, pass_ms, a_state);
                     }
-                    ph_eff_k = tripi_spec_econ_active_k(&spec_econ);
+                    ph_eff_k = kd;
                 } else {
-                    tripi_spec_econ_note_pass(&spec_econ, pass_ms, a);
+                    tripi_spec_econ_note_pass(&spec_econ, pass_ms, a_state);
                     tripi_spec_econ_judge(&spec_econ);
                 }
             }
-
-            int n_before = n_out;
-            bool term = emit_spec_accepted(&ec, eng->tok, toks + 1, a - 1, out, &n_out, gp.max_new);
-            int32_t bonus = g_ids[a - 1];
-            if (!term && n_out < gp.max_new) {
-                out[n_out++] = bonus;
-                if (emit_token(&ec, eng->tok, bonus)) term = true;
-            }
-            record_pass(&ec, (tripi_eng_now_sec() - t_pass0) * 1e3, (double)(n_out - n_before));
-            cur = bonus;
-            pos += a;
+            record_pass(&ec, (tripi_eng_now_sec() - t_pass0) * 1e3, (double)a_actual);
+            pos += a_actual;
             if (term) {
                 snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
                 break;
@@ -1803,19 +1929,25 @@ int tripi_engine_generate_embeds_handoff(
                 tripi_v2_q4_snapshot_state();
                 t_vr0 = tripi_eng_now_sec();
                 ph_rollback_ms += (t_vr0 - tv0) * 1e3;
+                tripi_v2_q4_set_next_verify_keep_rows(0);
                 tripi_v2_q4_verify_batch(toks, m_ver, pos, g_ids, NULL);
                 gen_rc = tripi_eng_check_backend_err(eng);
             } else if (eng->info.family == TRIPI_FAMILY_MOE) {
                 tripi_v2_moe_snapshot_state();
                 t_vr0 = tripi_eng_now_sec();
                 ph_rollback_ms += (t_vr0 - tv0) * 1e3;
+                tripi_v2_moe_set_next_verify_keep_rows(0);
                 gen_rc = tripi_eng_moe_verify_batch(eng, toks, m_ver, pos, g_ids, NULL);
             } else {
                 tripi_v2_gptoss_verify_batch(toks, m_ver, pos, g_ids, NULL);
                 gen_rc = tripi_eng_check_backend_err(eng);
             }
             ph_verify_ms += (tripi_eng_now_sec() - t_vr0) * 1e3;
-            if (gen_rc != 0) { snprintf(st.finish_reason, sizeof(st.finish_reason), "error"); break; }
+            if (gen_rc != 0 || !spec_gids_valid(g_ids, m_ver, eng->info.vocab)) {
+                if (gen_rc == 0) gen_rc = -1;
+                snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
+                break;
+            }
 
             int a = 1;
             while (a < m_ver && toks[a] == g_ids[a - 1]) a++;

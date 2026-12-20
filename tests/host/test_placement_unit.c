@@ -160,6 +160,12 @@ static void test_versioned_placement_cache(void) {
     saved.decode_cpu_ms  = 40.0;
     saved.decode_win_ms  = 40.0;
     saved.fell_back_to_cpu_decode = true;
+    CHECK(tripi_placement_cache_save(dir, &fp1, &saved) != 0,
+          "unprobed decision (probed_phase_mask=0) must be refused by cache save");
+    saved.probed = true;
+    saved.prefill_probed = true;
+    saved.decode_probed = true;
+    saved.probed_phase_mask = TRIPI_PLACE_PHASE_PREFILL_BIT | TRIPI_PLACE_PHASE_DECODE_BIT;
 
     CHECK(tripi_placement_cache_save(dir, &fp1, &saved) == 0, "cache save must succeed");
 
@@ -191,10 +197,203 @@ static void test_versioned_placement_cache(void) {
     rmdir(dir);
 }
 
+static void test_runtime_select_autotune(void) {
+    char dir[256];
+    snprintf(dir, sizeof(dir), "/tmp/tripi_test_place_auto_%d", (int)getpid());
+    setenv("TRIPI_PLACEMENT_CACHE_DIR", dir, 1);
+    unsetenv("TRIPI_PLACEMENT_AUTOTUNE");
+    CHECK(!tripi_placement_autotune_requested(), "autotune defaults off");
+    setenv("TRIPI_PLACEMENT_AUTOTUNE", "1", 1);
+    CHECK(tripi_placement_autotune_requested(), "TRIPI_PLACEMENT_AUTOTUNE=1 must enable autotune");
+    setenv("TRIPI_PLACEMENT_AUTOTUNE", "0", 1);
+    CHECK(!tripi_placement_autotune_requested(), "TRIPI_PLACEMENT_AUTOTUNE=0 must disable autotune");
+
+    TriPiPlacementFingerprint fp;
+    tripi_placement_build_fingerprint("model_sha256_auto", "pack_sha256_auto", "1.9.0-w2", "aipu-panvk", &fp);
+
+    TriPiBwProfile bw;
+    memset(&bw, 0, sizeof(bw));
+    TriPiPlacementDecision dec;
+    int rc = tripi_placement_select(
+        "qwen35", TRIPI_WFMT_Q4, 64, true, true, &bw,
+        15e9, 15e9, 0.45, 0.25f, &fp, dir, 0, 100.0, 2500.0, NULL, NULL, &dec);
+    CHECK(rc == 0 && !dec.probed && strcmp(dec.source, "static") == 0,
+          "select without autotune must stay on static lookup (src=%s)", dec.source);
+
+    MockProbeCtx m = { .cpu_ms = 100.0, .gpu_only_ms = 92.0, .npu_only_ms = 90.0, .both_ms = 80.0, .calls = 0 };
+    rc = tripi_placement_select(
+        "qwen35", TRIPI_WFMT_Q4, 64, true, true, &bw,
+        15e9, 15e9, 0.45, 0.25f, &fp, dir, 1, 100.0, 2500.0, mock_probe_fn, &m, &dec);
+    CHECK(rc == 0 && dec.probed && strcmp(dec.source, "probe") == 0,
+          "autotune select must record source=probe (src=%s probed=%d)", dec.source, dec.probed);
+    CHECK(m.calls > 0, "runtime probe callback must run");
+
+    TriPiPlacementDecision cached;
+    CHECK(tripi_placement_cache_load(dir, &fp, &cached) == 0, "autotune winner must be saved to cache");
+    CHECK(cached.from_cache && strcmp(cached.source, "cache") == 0,
+          "warm reload must distinguish cache from probe/static");
+
+    rc = tripi_placement_select(
+        "qwen35", TRIPI_WFMT_Q4, 64, true, true, &bw,
+        15e9, 15e9, 0.45, 0.25f, &fp, dir, 1, 100.0, 2500.0, mock_probe_fn, &m, &dec);
+    CHECK(rc == 0 && dec.from_cache && strcmp(dec.source, "cache") == 0,
+          "second select must hit cache and skip a new probe");
+
+    char fpath[512];
+    snprintf(fpath, sizeof(fpath), "%s/v%u_%016llx.tplace",
+             dir, TRIPI_PLACEMENT_CACHE_VERSION, (unsigned long long)tripi_placement_fingerprint_hash(&fp));
+    unlink(fpath);
+    rmdir(dir);
+    unsetenv("TRIPI_PLACEMENT_CACHE_DIR");
+    unsetenv("TRIPI_PLACEMENT_AUTOTUNE");
+}
+
+static int skip_all_alts_probe_fn(
+    TriPiExecPhase phase,
+    const TriPiPlacementCandidate *cand,
+    double *out_ms,
+    void *ctx
+) {
+    (void)phase;
+    (void)ctx;
+    if (!cand->use_npu && cand->gpu_head_frac < 0.01f && cand->n_threads == 8) {
+        *out_ms = 50.0;
+        return TRIPI_PROBE_OK;
+    }
+    return TRIPI_PROBE_SKIP;
+}
+
+static int decode_only_probe_fn(
+    TriPiExecPhase phase,
+    const TriPiPlacementCandidate *cand,
+    double *out_ms,
+    void *ctx
+) {
+    (void)ctx;
+    if (phase == TRIPI_PHASE_PREFILL) return TRIPI_PROBE_SKIP;
+    if (!cand->use_npu && cand->gpu_head_frac < 0.01f && cand->n_threads == 8) {
+        *out_ms = 50.0;
+        return TRIPI_PROBE_OK;
+    }
+    if (!cand->use_npu && cand->gpu_head_frac < 0.01f && cand->n_threads == 7) {
+        *out_ms = 40.0;
+        return TRIPI_PROBE_OK;
+    }
+    return TRIPI_PROBE_SKIP;
+}
+
+static void test_w2_mode_and_edge_semantics(void) {
+    char dir[256];
+    snprintf(dir, sizeof(dir), "/tmp/tripi_test_place_edge_%d", (int)getpid());
+
+    TriPiPlacementFingerprint fp;
+    tripi_placement_build_fingerprint("model_edge", "pack_edge", "1.9.0-v2", "aipu-panvk", &fp);
+    TriPiBwProfile bw;
+    memset(&bw, 0, sizeof(bw));
+
+    /* 1. Unknown arch preserves *_static_known == false */
+    TriPiPlacementDecision dec;
+    CHECK(tripi_placement_select("unlisted_arch_xyz", TRIPI_WFMT_Q4, 32, true, true, &bw,
+                                 0.0, 0.0, 0.0, 0.25f, NULL, dir, 0, 0.0, 2500.0, NULL, NULL, &dec) == 0,
+          "unknown arch static select succeeds");
+    CHECK(!dec.prefill_static_known && !dec.decode_static_known,
+          "unknown arch must report static_known=false so AUTO stays open");
+
+    /* 2. Verify phase stays distinct from decode for qwen35moe */
+    CHECK(tripi_placement_select("qwen35moe", TRIPI_WFMT_Q4, 40, true, true, &bw,
+                                 0.0, 0.0, 0.0, 0.25f, NULL, dir, 0, 0.0, 2500.0, NULL, NULL, &dec) == 0,
+          "qwen35moe static select succeeds");
+    CHECK(dec.prefill.use_npu && dec.verify.use_npu && !dec.decode_m1.use_npu,
+          "qwen35moe verify must preserve NPU while decode_m1 uses CPU");
+
+    /* 2b. Nemotron-H MoE static policy selects CPU + 0.25 GPU head */
+    CHECK(tripi_placement_select("nemotron_h_moe", TRIPI_WFMT_Q4, 52, false, true, &bw,
+                                 0.0, 0.0, 0.0, 0.25f, NULL, dir, 0, 0.0, 2500.0, NULL, NULL, &dec) == 0,
+          "nemotron_h_moe static select succeeds");
+    CHECK(dec.decode_static_known && !dec.decode_m1.use_npu && fabsf(dec.decode_m1.gpu_head_frac - 0.25f) < 0.01f,
+          "nemotron_h_moe must select Mali 0.25 GPU head on AUTO");
+
+    /* 3. Baseline succeeds while all alternatives skip -> NOT probed, NOT persisted */
+    CHECK(tripi_placement_select("qwen35", TRIPI_WFMT_Q4, 64, true, true, &bw,
+                                 15e9, 15e9, 0.45, 0.25f, &fp, dir, 1, 50.0, 2500.0,
+                                 skip_all_alts_probe_fn, NULL, &dec) == 0,
+          "all-alts-skipped select succeeds");
+    CHECK(!dec.probed && strcmp(dec.source, "static") == 0,
+          "baseline-only run must not claim probed (src=%s probed=%d)", dec.source, dec.probed);
+    TriPiPlacementDecision loaded;
+    CHECK(tripi_placement_cache_load(dir, &fp, &loaded) != 0,
+          "baseline-only run must not persist a cache entry");
+
+    /* 4. Partial 1-phase probe (decode only) persists mask and fills unprobed phases statically on reload */
+    CHECK(tripi_placement_select("qwen35moe", TRIPI_WFMT_Q4, 40, true, true, &bw,
+                                 15e9, 15e9, 0.45, 0.25f, &fp, dir, 1, 50.0, 2500.0,
+                                 decode_only_probe_fn, NULL, &dec) == 0,
+          "decode-only partial probe succeeds");
+    CHECK(dec.probed && !dec.prefill_probed && dec.decode_probed && dec.decode_m1.n_threads == 7,
+          "decode-only partial probe must select 7t for decode without claiming prefill probed");
+    CHECK(dec.verify.use_npu, "partial decode probe must not clobber verify phase");
+
+    /* STATIC mode (fp == NULL) must ignore the existing cache */
+    TriPiPlacementDecision stat_dec;
+    CHECK(tripi_placement_select("qwen35moe", TRIPI_WFMT_Q4, 40, true, true, &bw,
+                                 15e9, 15e9, 0.45, 0.25f, NULL, dir, 0, 0.0, 2500.0,
+                                 NULL, NULL, &stat_dec) == 0,
+          "STATIC select with fp=NULL succeeds");
+    CHECK(!stat_dec.from_cache && strcmp(stat_dec.source, "static") == 0,
+          "STATIC mode must ignore cache");
+
+    /* AUTO reload hits cache and keeps verify distinct */
+    TriPiPlacementDecision auto_dec;
+    CHECK(tripi_placement_select("qwen35moe", TRIPI_WFMT_Q4, 40, true, true, &bw,
+                                 15e9, 15e9, 0.45, 0.25f, &fp, dir, 0, 0.0, 2500.0,
+                                 NULL, NULL, &auto_dec) == 0,
+          "AUTO reload from partial cache succeeds");
+    CHECK(auto_dec.from_cache && auto_dec.decode_m1.n_threads == 7 && auto_dec.verify.use_npu,
+          "AUTO reload must restore probed decode winner and static verify phase");
+
+    /* 5. Partial cache hit (decode only) + autotune=1 must probe missing prefill phase and merge mask */
+    MockProbeCtx mctx = { .cpu_ms = 100.0, .gpu_only_ms = 80.0, .npu_only_ms = 60.0, .both_ms = 55.0, .calls = 0 };
+    TriPiPlacementDecision merge_dec;
+    CHECK(tripi_placement_select("qwen35moe", TRIPI_WFMT_Q4, 40, true, true, &bw,
+                                 15e9, 15e9, 0.45, 0.25f, &fp, dir, 1, 50.0, 2500.0,
+                                 mock_probe_fn, &mctx, &merge_dec) == 0,
+          "partial cache + autotune=1 succeeds");
+    CHECK(merge_dec.probed && merge_dec.prefill_probed &&
+          (merge_dec.probed_phase_mask & TRIPI_PLACE_PHASE_PREFILL_BIT) != 0 &&
+          (merge_dec.probed_phase_mask & TRIPI_PLACE_PHASE_DECODE_BIT) != 0,
+          "partial cache + autotune=1 must probe missing prefill phase and preserve decode bit");
+
+    /* 6. Capability validation: cached NPU winner must be ignored when has_npu_pack=false */
+    TriPiPlacementDecision cap_dec;
+    CHECK(tripi_placement_select("qwen35moe", TRIPI_WFMT_Q4, 40, false, false, &bw,
+                                 15e9, 15e9, 0.45, 0.0f, &fp, dir, 0, 0.0, 2500.0,
+                                 NULL, NULL, &cap_dec) == 0,
+          "capability-mismatch select succeeds");
+    CHECK(!cap_dec.prefill.use_npu && cap_dec.prefill.gpu_head_frac == 0.0f,
+          "cached NPU/GPU winner must not be applied when hardware capability is absent");
+
+    /* 7. Reject unknown phase-mask bits in cache_save/cache_load */
+    TriPiPlacementDecision bad_dec = merge_dec;
+    bad_dec.probed_phase_mask = 0x80u;
+    bad_dec.probed = false;
+    bad_dec.prefill_probed = false;
+    bad_dec.decode_probed = false;
+    CHECK(tripi_placement_cache_save(dir, &fp, &bad_dec) != 0,
+          "cache_save must reject unknown-only phase mask bits");
+
+    char fpath[512];
+    snprintf(fpath, sizeof(fpath), "%s/v%u_%016llx.tplace",
+             dir, TRIPI_PLACEMENT_CACHE_VERSION, (unsigned long long)tripi_placement_fingerprint_hash(&fp));
+    unlink(fpath);
+    rmdir(dir);
+}
+
 int main(void) {
     test_static_policy_table();
     test_candidates_and_bounded_probe();
     test_versioned_placement_cache();
+    test_runtime_select_autotune();
+    test_w2_mode_and_edge_semantics();
     printf("test_placement_unit: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

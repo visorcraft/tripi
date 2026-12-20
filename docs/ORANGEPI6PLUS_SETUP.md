@@ -1,6 +1,6 @@
 # CIX P1 (Sky1) OS, Driver & Hardware Setup Guide
 
-This guide documents **every OS, kernel, driver, permission, governor, IOVA, and safety fix** discovered while building `TriPi` (`v1.7.1`) on CIX P1 (CD8180 Sky1) Linux hardware. Following these steps ensures your board reproduces our exact **`811.4 tok/s` (`256t`) / `743.4 tok/s` (`pp512`) Gemma 4 E2B prefill**, **`79-100 tok/s` speculative decode**, **`19.12 MiB` Bounded-KV `32K->1M+` (`452 tok/s` PF / `45.8 tok/s` spec)**, **`28.52 tok/s` continuous-batched Qwen4-35B-A3B (`47.49 s` Weschera two-agent)**, **`Q8_0` 48-layer KV cache (`-46.9%` RAM, `1.30x-1.62x` faster)**, and **27B Dense Three-Phase Hetero + LoopRes 96L + 4-Accel VPU/GPU Vision** safely and reliably.
+This guide documents **every OS, kernel, driver, permission, governor, IOVA, and safety fix** discovered while building `TriPi` (`v1.10.0`) on CIX P1 (CD8180 Sky1) Linux hardware. Following these steps ensures your board reproduces our exact **`811.4 tok/s` (`256t`) / `743.4 tok/s` (`pp512`) Gemma 4 E2B prefill**, **`79-100 tok/s` speculative decode**, **`19.12 MiB` Bounded-KV `32K->1M+` (`452 tok/s` PF / `45.8 tok/s` spec)**, **`28.52 tok/s` continuous-batched Qwen4-35B-A3B (`47.49 s` Weschera two-agent)**, **`Q8_0` 48-layer KV cache (`-46.9%` RAM, `1.30x-1.62x` faster)**, and **27B Dense Three-Phase Hetero + LoopRes 96L + 4-Accel VPU/GPU Vision** safely and reliably.
 
 ---
 

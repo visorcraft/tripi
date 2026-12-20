@@ -48,6 +48,16 @@
 
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
+#elif defined(__SSE2__)
+#include <immintrin.h>
+#endif
+#if !defined(__ARM_NEON) && !defined(__SSE2__)
+/* Portable scalar fallback when neither NEON nor SSE2 is available. */
+#endif
+#if defined(__ARM_NEON) || defined(__SSE2__)
+#define NH_KQUANT_SIMD 1
+#else
+#define NH_KQUANT_SIMD 0
 #endif
 
 /* ============================================================================
@@ -88,6 +98,11 @@ static inline float nh_softplus(float x) {
 
 /* IEEE 754 binary16 <-> float32 conversions */
 static inline float nh_fp16_to_f32(uint16_t h) {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+    float16_t hf;
+    memcpy(&hf, &h, sizeof(hf));
+    return (float)hf;
+#else
     uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16;
     uint32_t exp  = (h >> 10) & 0x1Fu;
     uint32_t mant = h & 0x03FFu;
@@ -112,6 +127,7 @@ static inline float nh_fp16_to_f32(uint16_t h) {
     float f;
     memcpy(&f, &bits, sizeof(f));
     return f;
+#endif
 }
 
 static inline uint16_t nh_f32_to_fp16(float f) {
@@ -425,8 +441,9 @@ static inline void nh_get_scale_min_k4(int j, const uint8_t *q, uint8_t *d, uint
     }
 }
 
-/* GGML Q4_K: 256 elems / 144 bytes */
-static float nh_dot_q4_k_row(const uint8_t *row, const float *x, int32_t n) {
+#include "tripi_nh_quant.inc"
+
+static float nh_dot_q4_k_row_scalar(const uint8_t *row, const float *x, int32_t n) {
     const int32_t nb = n / 256;
     float sum = 0.0f;
     for (int32_t b = 0; b < nb; b++) {
@@ -461,8 +478,89 @@ static float nh_dot_q4_k_row(const uint8_t *row, const float *x, int32_t n) {
     return sum;
 }
 
-/* GGML Q5_K: 256 elems / 176 bytes */
-static float nh_dot_q5_k_row(const uint8_t *row, const float *x, int32_t n) {
+/* GGML Q4_K: 256 elems / 144 bytes. SIMD path keeps the scalar f32 math. */
+static float nh_dot_q4_k_row(const uint8_t *row, const float *x, int32_t n) {
+#if !NH_KQUANT_SIMD
+    return nh_dot_q4_k_row_scalar(row, x, n);
+#else
+    const int32_t nb = n / 256;
+    float sum = 0.0f;
+    for (int32_t b = 0; b < nb; b++) {
+        const uint8_t *blk = row + (size_t)b * 144;
+        const float d    = nh_fp16_to_f32(nh_rd_u16(blk));
+        const float dmin = nh_fp16_to_f32(nh_rd_u16(blk + 2));
+        const uint8_t *scales = blk + 4;
+        const uint8_t *qs = blk + 16;
+        const float *xb = x + b * 256;
+        int is = 0;
+        for (int j = 0; j < 256; j += 64) {
+            uint8_t sc0, m0, sc1, m1;
+            nh_get_scale_min_k4(is + 0, scales, &sc0, &m0);
+            nh_get_scale_min_k4(is + 1, scales, &sc1, &m1);
+            const float d1 = d * (float)sc0, min1 = dmin * (float)m0;
+            const float d2 = d * (float)sc1, min2 = dmin * (float)m1;
+            float s1 = 0.0f, x1 = 0.0f, s2 = 0.0f, x2 = 0.0f;
+#if defined(__ARM_NEON)
+            float32x4_t vs1 = vdupq_n_f32(0.0f), vx1 = vdupq_n_f32(0.0f);
+            float32x4_t vs2 = vdupq_n_f32(0.0f), vx2 = vdupq_n_f32(0.0f);
+            for (int l = 0; l < 32; l += 8) {
+                uint8x8_t q8 = vld1_u8(qs + l);
+                uint16x8_t qlo = vmovl_u8(vand_u8(q8, vdup_n_u8(0x0F)));
+                uint16x8_t qhi = vmovl_u8(vshr_n_u8(q8, 4));
+                float32x4_t q0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(qlo)));
+                float32x4_t q1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(qlo)));
+                float32x4_t q2 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(qhi)));
+                float32x4_t q3 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(qhi)));
+                float32x4_t x0 = vld1q_f32(xb + j + l);
+                float32x4_t x1v = vld1q_f32(xb + j + l + 4);
+                float32x4_t x2v = vld1q_f32(xb + j + 32 + l);
+                float32x4_t x3 = vld1q_f32(xb + j + 32 + l + 4);
+                vs1 = vfmaq_f32(vs1, q0, x0);
+                vs1 = vfmaq_f32(vs1, q1, x1v);
+                vx1 = vaddq_f32(vx1, vaddq_f32(x0, x1v));
+                vs2 = vfmaq_f32(vs2, q2, x2v);
+                vs2 = vfmaq_f32(vs2, q3, x3);
+                vx2 = vaddq_f32(vx2, vaddq_f32(x2v, x3));
+            }
+            s1 = vaddvq_f32(vs1); x1 = vaddvq_f32(vx1);
+            s2 = vaddvq_f32(vs2); x2 = vaddvq_f32(vx2);
+#else
+            __m128 vs1 = _mm_setzero_ps(), vx1 = _mm_setzero_ps();
+            __m128 vs2 = _mm_setzero_ps(), vx2 = _mm_setzero_ps();
+            for (int l = 0; l < 32; l += 4) {
+                float q0[4] = {
+                    (float)(qs[l] & 0x0F), (float)(qs[l + 1] & 0x0F),
+                    (float)(qs[l + 2] & 0x0F), (float)(qs[l + 3] & 0x0F)
+                };
+                float q1[4] = {
+                    (float)(qs[l] >> 4), (float)(qs[l + 1] >> 4),
+                    (float)(qs[l + 2] >> 4), (float)(qs[l + 3] >> 4)
+                };
+                __m128 x0 = _mm_loadu_ps(xb + j + l);
+                __m128 x1v = _mm_loadu_ps(xb + j + 32 + l);
+                vs1 = _mm_add_ps(vs1, _mm_mul_ps(_mm_loadu_ps(q0), x0));
+                vx1 = _mm_add_ps(vx1, x0);
+                vs2 = _mm_add_ps(vs2, _mm_mul_ps(_mm_loadu_ps(q1), x1v));
+                vx2 = _mm_add_ps(vx2, x1v);
+            }
+            float t1[4], t2[4], t3[4], t4[4];
+            _mm_storeu_ps(t1, vs1); _mm_storeu_ps(t2, vx1);
+            _mm_storeu_ps(t3, vs2); _mm_storeu_ps(t4, vx2);
+            s1 = t1[0] + t1[1] + t1[2] + t1[3];
+            x1 = t2[0] + t2[1] + t2[2] + t2[3];
+            s2 = t3[0] + t3[1] + t3[2] + t3[3];
+            x2 = t4[0] + t4[1] + t4[2] + t4[3];
+#endif
+            sum += d1 * s1 - min1 * x1 + d2 * s2 - min2 * x2;
+            qs += 32;
+            is += 2;
+        }
+    }
+    return sum;
+#endif
+}
+
+static float nh_dot_q5_k_row_scalar(const uint8_t *row, const float *x, int32_t n) {
     const int32_t nb = n / 256;
     float sum = 0.0f;
     for (int32_t b = 0; b < nb; b++) {
@@ -503,8 +601,85 @@ static float nh_dot_q5_k_row(const uint8_t *row, const float *x, int32_t n) {
     return sum;
 }
 
-/* GGML Q6_K: 256 elems / 210 bytes */
-static float nh_dot_q6_k_row(const uint8_t *row, const float *x, int32_t n) {
+static inline float nh_dot32_f32(const float *q, const float *x, float *xsum) {
+    float s = 0.0f, xs = 0.0f;
+    int l = 0;
+#if defined(__ARM_NEON)
+    float32x4_t vs = vdupq_n_f32(0.0f), vx = vdupq_n_f32(0.0f);
+    for (; l < 32; l += 4) {
+        float32x4_t vq = vld1q_f32(q + l);
+        float32x4_t xx = vld1q_f32(x + l);
+        vs = vfmaq_f32(vs, vq, xx);
+        vx = vaddq_f32(vx, xx);
+    }
+    s = vaddvq_f32(vs);
+    xs = vaddvq_f32(vx);
+#elif defined(__SSE2__)
+    __m128 vs = _mm_setzero_ps(), vx = _mm_setzero_ps();
+    for (; l < 32; l += 4) {
+        __m128 vq = _mm_loadu_ps(q + l);
+        __m128 xx = _mm_loadu_ps(x + l);
+        vs = _mm_add_ps(vs, _mm_mul_ps(vq, xx));
+        vx = _mm_add_ps(vx, xx);
+    }
+    float ts[4], tx[4];
+    _mm_storeu_ps(ts, vs);
+    _mm_storeu_ps(tx, vx);
+    s = ts[0] + ts[1] + ts[2] + ts[3];
+    xs = tx[0] + tx[1] + tx[2] + tx[3];
+#else
+    for (; l < 32; l++) {
+        s += q[l] * x[l];
+        xs += x[l];
+    }
+#endif
+    if (xsum) *xsum = xs;
+    return s;
+}
+
+/* GGML Q5_K: 256 elems / 176 bytes */
+static float nh_dot_q5_k_row(const uint8_t *row, const float *x, int32_t n) {
+#if !NH_KQUANT_SIMD
+    return nh_dot_q5_k_row_scalar(row, x, n);
+#else
+    const int32_t nb = n / 256;
+    float sum = 0.0f;
+    for (int32_t b = 0; b < nb; b++) {
+        const uint8_t *blk = row + (size_t)b * 176;
+        const float d    = nh_fp16_to_f32(nh_rd_u16(blk));
+        const float dmin = nh_fp16_to_f32(nh_rd_u16(blk + 2));
+        const uint8_t *scales = blk + 4;
+        const uint8_t *qh = blk + 16;
+        const uint8_t *qs = blk + 48;
+        const float *xb = x + b * 256;
+        int is = 0;
+        uint8_t u1 = 1, u2 = 2;
+        for (int j = 0; j < 256; j += 64) {
+            uint8_t sc0, m0, sc1, m1;
+            nh_get_scale_min_k4(is + 0, scales, &sc0, &m0);
+            nh_get_scale_min_k4(is + 1, scales, &sc1, &m1);
+            const float d1 = d * (float)sc0, min1 = dmin * (float)m0;
+            const float d2 = d * (float)sc1, min2 = dmin * (float)m1;
+            float q0[32], q1[32];
+            for (int l = 0; l < 32; l++) {
+                q0[l] = (float)((int)(qs[l] & 0x0Fu) + ((qh[l] & u1) ? 16 : 0));
+                q1[l] = (float)((int)(qs[l] >> 4)    + ((qh[l] & u2) ? 16 : 0));
+            }
+            float x1 = 0.0f, x2 = 0.0f;
+            float s1 = nh_dot32_f32(q0, xb + j, &x1);
+            float s2 = nh_dot32_f32(q1, xb + j + 32, &x2);
+            sum += d1 * s1 - min1 * x1 + d2 * s2 - min2 * x2;
+            qs += 32;
+            is += 2;
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+    return sum;
+#endif
+}
+
+static float nh_dot_q6_k_row_scalar(const uint8_t *row, const float *x, int32_t n) {
     const int32_t nb = n / 256;
     float sum = 0.0f;
     for (int32_t b = 0; b < nb; b++) {
@@ -535,6 +710,150 @@ static float nh_dot_q6_k_row(const uint8_t *row, const float *x, int32_t n) {
         sum += d * bsum;
     }
     return sum;
+}
+
+/* GGML Q6_K: 256 elems / 210 bytes */
+static float nh_dot_q6_k_row(const uint8_t *row, const float *x, int32_t n) {
+#if !NH_KQUANT_SIMD
+    return nh_dot_q6_k_row_scalar(row, x, n);
+#else
+    const int32_t nb = n / 256;
+    float sum = 0.0f;
+    for (int32_t b = 0; b < nb; b++) {
+        const uint8_t *blk = row + (size_t)b * 210;
+        const uint8_t *ql = blk;
+        const uint8_t *qh = blk + 128;
+        const int8_t  *sc = (const int8_t *)(blk + 192);
+        const float d = nh_fp16_to_f32(nh_rd_u16(blk + 208));
+        const float *xb = x + b * 256;
+        float bsum = 0.0f;
+        for (int n128 = 0; n128 < 256; n128 += 128) {
+            float q1[32], q2[32], q3[32], q4[32];
+            for (int l = 0; l < 32; l++) {
+                int is = l / 16;
+                q1[l] = (float)(sc[is + 0] * ((int8_t)((ql[l +  0] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32));
+                q2[l] = (float)(sc[is + 2] * ((int8_t)((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32));
+                q3[l] = (float)(sc[is + 4] * ((int8_t)((ql[l +  0] >>  4) | (((qh[l] >> 4) & 3) << 4)) - 32));
+                q4[l] = (float)(sc[is + 6] * ((int8_t)((ql[l + 32] >>  4) | (((qh[l] >> 6) & 3) << 4)) - 32));
+            }
+            bsum += nh_dot32_f32(q1, xb + n128 +  0, NULL);
+            bsum += nh_dot32_f32(q2, xb + n128 + 32, NULL);
+            bsum += nh_dot32_f32(q3, xb + n128 + 64, NULL);
+            bsum += nh_dot32_f32(q4, xb + n128 + 96, NULL);
+            ql += 64;
+            qh += 32;
+            sc += 8;
+        }
+        sum += d * bsum;
+    }
+    return sum;
+#endif
+}
+
+float tripi_nh_dot_kquant_row(const uint8_t *row, int32_t ggml_type, const float *x, int32_t n) {
+    if (ggml_type == 12) return nh_dot_q4_k_row(row, x, n);
+    if (ggml_type == 13) return nh_dot_q5_k_row(row, x, n);
+    if (ggml_type == 14) return nh_dot_q6_k_row(row, x, n);
+    return 0.0f;
+}
+
+float tripi_nh_dot_kquant_row_scalar(const uint8_t *row, int32_t ggml_type, const float *x, int32_t n) {
+    if (ggml_type == 12) return nh_dot_q4_k_row_scalar(row, x, n);
+    if (ggml_type == 13) return nh_dot_q5_k_row_scalar(row, x, n);
+    if (ggml_type == 14) return nh_dot_q6_k_row_scalar(row, x, n);
+    return 0.0f;
+}
+
+static bool nh_type_uses_q8k(int32_t gt, int32_t cols) {
+    return (gt == 12 || gt == 13 || gt == 14) && (cols > 0) && ((cols % 256) == 0);
+}
+
+static bool nh_type_uses_q80(int32_t gt, int32_t cols) {
+    return (gt == 2 || gt == 6 || gt == 8) && (cols > 0) && ((cols % 32) == 0);
+}
+
+float tripi_nh_dot_quant_act_row(const uint8_t *row, int32_t ggml_type, const float *x, int32_t n) {
+    if (nh_type_uses_q8k(ggml_type, n)) {
+        int32_t nb = n / 256;
+        NhQ8KBlock *q = (NhQ8KBlock *)calloc((size_t)nb, sizeof(NhQ8KBlock));
+        if (!q) return 0.0f;
+        nh_quant_row_q8_k(x, n, q);
+        float r = 0.0f;
+        if (ggml_type == 12)      r = nh_dot_q4k_q8k_1row(row, q, nb);
+        else if (ggml_type == 13) r = nh_dot_q5k_q8k_1row(row, q, nb);
+        else if (ggml_type == 14) r = nh_dot_q6k_q8k_1row(row, q, nb);
+        free(q);
+        return r;
+    }
+    if (nh_type_uses_q80(ggml_type, n)) {
+        int32_t nb = n / 32;
+        NhQ80Block *q = (NhQ80Block *)calloc((size_t)nb, sizeof(NhQ80Block));
+        if (!q) return 0.0f;
+        nh_quant_row_q8_0(x, n, q);
+        float r = 0.0f;
+        if (ggml_type == 2)      r = nh_dot_q4_0_q80_1row(row, q, nb);
+        else if (ggml_type == 6) r = nh_dot_q5_0_q80_1row(row, q, nb);
+        else if (ggml_type == 8) r = nh_dot_q8_0_q80_1row(row, q, nb);
+        free(q);
+        return r;
+    }
+    return 0.0f;
+}
+
+float tripi_nh_dot_quant_act_row_scalar(const uint8_t *row, int32_t ggml_type, const float *x, int32_t n) {
+    if (nh_type_uses_q8k(ggml_type, n)) {
+        int32_t nb = n / 256;
+        NhQ8KBlock *q = (NhQ8KBlock *)calloc((size_t)nb, sizeof(NhQ8KBlock));
+        if (!q) return 0.0f;
+        nh_quant_row_q8_k_scalar(x, n, q);
+        float r = 0.0f;
+        if (ggml_type == 12)      r = nh_dot_q4k_q8k_scalar(row, q, nb);
+        else if (ggml_type == 13) r = nh_dot_q5k_q8k_scalar(row, q, nb);
+        else if (ggml_type == 14) r = nh_dot_q6k_q8k_scalar(row, q, nb);
+        free(q);
+        return r;
+    }
+    if (nh_type_uses_q80(ggml_type, n)) {
+        int32_t nb = n / 32;
+        NhQ80Block *q = (NhQ80Block *)calloc((size_t)nb, sizeof(NhQ80Block));
+        if (!q) return 0.0f;
+        nh_quant_row_q8_0_scalar(x, n, q);
+        float r = 0.0f;
+        if (ggml_type == 2)      r = nh_dot_q4_0_q80_scalar(row, q, nb);
+        else if (ggml_type == 6) r = nh_dot_q5_0_q80_scalar(row, q, nb);
+        else if (ggml_type == 8) r = nh_dot_q8_0_q80_scalar(row, q, nb);
+        free(q);
+        return r;
+    }
+    return 0.0f;
+}
+
+void tripi_nh_dot_quant_act_4rows(const uint8_t *rows_base, size_t row_bytes, int32_t ggml_type,
+                                  const float *x, int32_t n, float out4[4]) {
+    out4[0] = out4[1] = out4[2] = out4[3] = 0.0f;
+    const uint8_t *w0 = rows_base;
+    const uint8_t *w1 = rows_base + row_bytes;
+    const uint8_t *w2 = rows_base + 2u * row_bytes;
+    const uint8_t *w3 = rows_base + 3u * row_bytes;
+    if (nh_type_uses_q8k(ggml_type, n)) {
+        int32_t nb = n / 256;
+        NhQ8KBlock *q = (NhQ8KBlock *)calloc((size_t)nb, sizeof(NhQ8KBlock));
+        if (!q) return;
+        nh_quant_row_q8_k(x, n, q);
+        if (ggml_type == 12)      nh_dot_q4k_q8k_4rows(w0, w1, w2, w3, q, nb, out4);
+        else if (ggml_type == 13) nh_dot_q5k_q8k_4rows(w0, w1, w2, w3, q, nb, out4);
+        else if (ggml_type == 14) nh_dot_q6k_q8k_4rows(w0, w1, w2, w3, q, nb, out4);
+        free(q);
+    } else if (nh_type_uses_q80(ggml_type, n)) {
+        int32_t nb = n / 32;
+        NhQ80Block *q = (NhQ80Block *)calloc((size_t)nb, sizeof(NhQ80Block));
+        if (!q) return;
+        nh_quant_row_q8_0(x, n, q);
+        if (ggml_type == 2)      nh_dot_q4_0_q80_4rows(w0, w1, w2, w3, q, nb, out4);
+        else if (ggml_type == 6) nh_dot_q5_0_q80_4rows(w0, w1, w2, w3, q, nb, out4);
+        else if (ggml_type == 8) nh_dot_q8_0_q80_4rows(w0, w1, w2, w3, q, nb, out4);
+        free(q);
+    }
 }
 
 static float nh_dot_row(const uint8_t *row, int32_t ggml_type, const float *x, int32_t n) {
@@ -702,9 +1021,18 @@ typedef struct {
 } TriPiNhWeight;
 
 typedef struct {
+    const float      *x;
+    const NhQ8KBlock *q8k;
+    const NhQ80Block *q80;
+    int32_t           cols;
+    bool              has_q8k;
+    bool              has_q80;
+} NhActivation;
+
+typedef struct {
     const TriPiNhWeight *w;
     const uint8_t       *base;
-    const float         *x;
+    const NhActivation  *act;
     float               *y;
 } TriPiNhMatvecJob;
 
@@ -715,25 +1043,72 @@ static void nh_matvec_worker(void *raw, int32_t start, int32_t end, int32_t tid)
     const size_t rb = j->w->row_bytes;
     const int32_t gt = j->w->ggml_type;
     const int32_t cols = j->w->cols;
-    for (int32_t r = start; r < end; r++) {
-        j->y[r] = nh_dot_row(base + (size_t)r * rb, gt, j->x, cols);
+    const NhActivation *act = j->act;
+    int32_t r = start;
+
+    if (act->has_q8k && nh_type_uses_q8k(gt, cols)) {
+        const int32_t nb = cols / 256;
+        for (; r + 4 <= end; r += 4) {
+            const uint8_t *w0 = base + (size_t)r * rb;
+            float out4[4];
+            if (gt == 12)      nh_dot_q4k_q8k_4rows(w0, w0 + rb, w0 + 2u * rb, w0 + 3u * rb, act->q8k, nb, out4);
+            else if (gt == 13) nh_dot_q5k_q8k_4rows(w0, w0 + rb, w0 + 2u * rb, w0 + 3u * rb, act->q8k, nb, out4);
+            else               nh_dot_q6k_q8k_4rows(w0, w0 + rb, w0 + 2u * rb, w0 + 3u * rb, act->q8k, nb, out4);
+            j->y[r + 0] = out4[0];
+            j->y[r + 1] = out4[1];
+            j->y[r + 2] = out4[2];
+            j->y[r + 3] = out4[3];
+        }
+        for (; r < end; r++) {
+            const uint8_t *wr = base + (size_t)r * rb;
+            if (gt == 12)      j->y[r] = nh_dot_q4k_q8k_1row(wr, act->q8k, nb);
+            else if (gt == 13) j->y[r] = nh_dot_q5k_q8k_1row(wr, act->q8k, nb);
+            else               j->y[r] = nh_dot_q6k_q8k_1row(wr, act->q8k, nb);
+        }
+        return;
+    }
+
+    if (act->has_q80 && nh_type_uses_q80(gt, cols)) {
+        const int32_t nb = cols / 32;
+        for (; r + 4 <= end; r += 4) {
+            const uint8_t *w0 = base + (size_t)r * rb;
+            float out4[4];
+            if (gt == 2)      nh_dot_q4_0_q80_4rows(w0, w0 + rb, w0 + 2u * rb, w0 + 3u * rb, act->q80, nb, out4);
+            else if (gt == 6) nh_dot_q5_0_q80_4rows(w0, w0 + rb, w0 + 2u * rb, w0 + 3u * rb, act->q80, nb, out4);
+            else              nh_dot_q8_0_q80_4rows(w0, w0 + rb, w0 + 2u * rb, w0 + 3u * rb, act->q80, nb, out4);
+            j->y[r + 0] = out4[0];
+            j->y[r + 1] = out4[1];
+            j->y[r + 2] = out4[2];
+            j->y[r + 3] = out4[3];
+        }
+        for (; r < end; r++) {
+            const uint8_t *wr = base + (size_t)r * rb;
+            if (gt == 2)      j->y[r] = nh_dot_q4_0_q80_1row(wr, act->q80, nb);
+            else if (gt == 6) j->y[r] = nh_dot_q5_0_q80_1row(wr, act->q80, nb);
+            else              j->y[r] = nh_dot_q8_0_q80_1row(wr, act->q80, nb);
+        }
+        return;
+    }
+
+    for (; r < end; r++) {
+        j->y[r] = nh_dot_row(base + (size_t)r * rb, gt, act->x, cols);
     }
 }
 
-static void nh_matvec(TriPiNhPool *pool, float *y, const TriPiNhWeight *w, const float *x) {
-    TriPiNhMatvecJob job = { w, w->data, x, y };
+static void nh_matvec_act(TriPiNhPool *pool, float *y, const TriPiNhWeight *w, const NhActivation *act) {
+    TriPiNhMatvecJob job = { w, w->data, act, y };
     nh_pool_run(pool, nh_matvec_worker, &job, w->rows);
 }
 
-static void nh_matvec_expert(
+static void nh_matvec_expert_act(
     TriPiNhPool *pool,
     float *y,
     const TriPiNhWeight *w,
     int32_t expert_idx,
-    const float *x
+    const NhActivation *act
 ) {
     const uint8_t *ebase = w->data + (size_t)expert_idx * w->expert_stride;
-    TriPiNhMatvecJob job = { w, ebase, x, y };
+    TriPiNhMatvecJob job = { w, ebase, act, y };
     nh_pool_run(pool, nh_matvec_worker, &job, w->rows);
 }
 
@@ -1304,6 +1679,8 @@ struct TriPiNemotronH {
     TriPiNhWeight token_embd;
     float        *output_norm;
     TriPiNhWeight output_w;
+    bool          output_tied;
+    bool          use_quant_act;
 
     TriPiNhLayer      *layers;
     TriPiNhMambaState *mamba_states; /* [n_mamba_layers] */
@@ -1332,6 +1709,11 @@ struct TriPiNemotronH {
     float *scratch_moe_h;   /* [max(moe_ff, shared_ff)] */
     float *scratch_moe_acc; /* [H] */
     float *scratch_scores;  /* [n_threads * max_seq_len] */
+    NhQ8KBlock *scratch_q8k;
+    NhQ80Block *scratch_q80;
+    NhQ8KBlock *scratch_q8k_moe;
+    NhQ80Block *scratch_q80_moe;
+    int32_t     max_q_cols;
 };
 
 struct TriPiNemotronHState {
@@ -1496,10 +1878,36 @@ static int nh_alloc_runtime(TriPiNemotronH *m, char *err_buf, size_t err_cap) {
     m->scratch_moe_acc = (float *)calloc((size_t)c->hidden_size, sizeof(float));
     m->scratch_scores  = (float *)calloc((size_t)nt * (size_t)m->opts.max_seq_len, sizeof(float));
 
+    int32_t max_cols = c->hidden_size;
+    if (c->ssm_inner_size > max_cols) max_cols = c->ssm_inner_size;
+    if (q_dim > max_cols) max_cols = q_dim;
+    if (max_ff > max_cols) max_cols = max_ff;
+    if (max_cols < 256) max_cols = 256;
+    m->max_q_cols = max_cols;
+    size_t n_q8k = (size_t)((max_cols + 255) / 256);
+    size_t n_q80 = (size_t)((max_cols + 31) / 32);
+    m->scratch_q8k = (NhQ8KBlock *)calloc(n_q8k, sizeof(NhQ8KBlock));
+    m->scratch_q80 = (NhQ80Block *)calloc(n_q80, sizeof(NhQ80Block));
+    m->scratch_q8k_moe = (NhQ8KBlock *)calloc(n_q8k, sizeof(NhQ8KBlock));
+    m->scratch_q80_moe = (NhQ80Block *)calloc(n_q80, sizeof(NhQ80Block));
+
+    /* Quantized-activation SDOT path: default ON on ARMv9.2 dotprod (3.14x-3.49x speedup on
+     * Cascade-3-30B-A3B); set TRIPI_NH_QUANT_ACT=0/off/false for strict FP32 reference mode.
+     * On non-SDOT hosts, defaults OFF unless explicitly enabled via TRIPI_NH_QUANT_ACT=1. */
+    const char *qa_env = getenv("TRIPI_NH_QUANT_ACT");
+    if (qa_env && qa_env[0]) {
+        m->use_quant_act = !(qa_env[0] == '0' || qa_env[0] == 'f' || qa_env[0] == 'F' ||
+                             qa_env[0] == 'n' || qa_env[0] == 'N' ||
+                             ((qa_env[0] == 'o' || qa_env[0] == 'O') && (qa_env[1] == 'f' || qa_env[1] == 'F')));
+    } else {
+        m->use_quant_act = (NH_HAS_SDOT != 0);
+    }
+
     if (!m->scratch_h || !m->last_hidden || !m->scratch_norm || !m->scratch_zxbcdt || !m->scratch_xbc ||
         !m->scratch_ssm_y || !m->scratch_ssm_yn || !m->scratch_q || !m->scratch_k ||
         !m->scratch_v || !m->scratch_attn_o || !m->scratch_proj_o || !m->scratch_router ||
-        !m->scratch_moe_h || !m->scratch_moe_acc || !m->scratch_scores) {
+        !m->scratch_moe_h || !m->scratch_moe_acc || !m->scratch_scores ||
+        !m->scratch_q8k || !m->scratch_q80 || !m->scratch_q8k_moe || !m->scratch_q80_moe) {
         nh_set_err(err_buf, err_cap, "OOM allocating scratch buffers");
         return -1;
     }
@@ -1652,8 +2060,10 @@ TriPiNemotronH *tripi_nh_open_gguf(
             tripi_nh_close(m);
             return NULL;
         }
+        m->output_tied = false;
     } else {
         m->output_w = m->token_embd; /* tied embeddings fallback */
+        m->output_tied = true;
     }
 
     m->layers = (TriPiNhLayer *)calloc((size_t)c->n_layers, sizeof(TriPiNhLayer));
@@ -1903,6 +2313,10 @@ void tripi_nh_close(TriPiNemotronH *m) {
     free(m->scratch_moe_h);
     free(m->scratch_moe_acc);
     free(m->scratch_scores);
+    free(m->scratch_q8k);
+    free(m->scratch_q80);
+    free(m->scratch_q8k_moe);
+    free(m->scratch_q80_moe);
     free(m);
 }
 
@@ -2005,12 +2419,61 @@ void tripi_nh_state_free(TriPiNemotronHState *st) {
  * Forward Pass Layers (Mamba-2, Sparse MoE, Partial-RoPE GQA)
  * ============================================================================ */
 
+static void nh_prepare_act(
+    TriPiNemotronH *m,
+    const float *x,
+    int32_t cols,
+    bool need_q8k,
+    bool need_q80,
+    NhActivation *out
+) {
+    out->x = x;
+    out->q8k = m->scratch_q8k;
+    out->q80 = m->scratch_q80;
+    out->cols = cols;
+    out->has_q8k = false;
+    out->has_q80 = false;
+    if (!m->use_quant_act || cols <= 0 || cols > m->max_q_cols) return;
+    if (need_q8k && (cols % 256) == 0 && m->scratch_q8k) {
+        nh_quant_row_q8_k(x, cols, m->scratch_q8k);
+        out->has_q8k = true;
+    }
+    if (need_q80 && (cols % 32) == 0 && m->scratch_q80) {
+        nh_quant_row_q8_0(x, cols, m->scratch_q80);
+        out->has_q80 = true;
+    }
+}
+
+static void nh_matvec(TriPiNemotronH *m, float *y, const TriPiNhWeight *w, const float *x) {
+    NhActivation act;
+    nh_prepare_act(m, x, w->cols,
+                   nh_type_uses_q8k(w->ggml_type, w->cols),
+                   nh_type_uses_q80(w->ggml_type, w->cols),
+                   &act);
+    nh_matvec_act(m->pool, y, w, &act);
+}
+
+static void nh_matvec_expert(
+    TriPiNemotronH *m,
+    float *y,
+    const TriPiNhWeight *w,
+    int32_t expert_idx,
+    const float *x
+) {
+    NhActivation act;
+    nh_prepare_act(m, x, w->cols,
+                   nh_type_uses_q8k(w->ggml_type, w->cols),
+                   nh_type_uses_q80(w->ggml_type, w->cols),
+                   &act);
+    nh_matvec_expert_act(m->pool, y, w, expert_idx, &act);
+}
+
 static void nh_forward_mamba2_token(TriPiNemotronH *m, const TriPiNhLayer *L, float *h) {
     const TriPiNemotronHConfig *c = &m->cfg;
     TriPiNhMambaState *st = &m->mamba_states[L->state_idx];
 
     tripi_nh_rms_norm(m->scratch_norm, h, L->attn_norm, c->hidden_size, c->rms_norm_eps);
-    nh_matvec(m->pool, m->scratch_zxbcdt, &L->ssm_in, m->scratch_norm);
+    nh_matvec(m, m->scratch_zxbcdt, &L->ssm_in, m->scratch_norm);
 
     const float *z      = m->scratch_zxbcdt;
     const float *xbc_in = m->scratch_zxbcdt + c->ssm_inner_size;
@@ -2038,7 +2501,7 @@ static void nh_forward_mamba2_token(TriPiNemotronH *m, const TriPiNhLayer *L, fl
         c->ssm_inner_size, c->ssm_n_groups, c->rms_norm_eps
     );
 
-    nh_matvec(m->pool, m->scratch_proj_o, &L->ssm_out, m->scratch_ssm_yn);
+    nh_matvec(m, m->scratch_proj_o, &L->ssm_out, m->scratch_ssm_yn);
     for (int32_t i = 0; i < c->hidden_size; i++) h[i] += m->scratch_proj_o[i];
 }
 
@@ -2046,8 +2509,34 @@ static void nh_forward_moe_token(TriPiNemotronH *m, const TriPiNhLayer *L, float
     const TriPiNemotronHConfig *c = &m->cfg;
     tripi_nh_rms_norm(m->scratch_norm, h, L->attn_norm, c->hidden_size, c->rms_norm_eps);
 
+    /* Prepare normalized input activation ONCE into dedicated MoE scratch and reuse across
+     * router + all K routed up-projections + shared expert up-projection (down-projs use scratch_q8k/q80). */
+    bool need_q8k = nh_type_uses_q8k(L->ffn_gate_inp.ggml_type, c->hidden_size) ||
+                    nh_type_uses_q8k(L->ffn_up_exps.ggml_type, c->hidden_size) ||
+                    (L->ffn_up_shexp.data && nh_type_uses_q8k(L->ffn_up_shexp.ggml_type, c->hidden_size));
+    bool need_q80 = nh_type_uses_q80(L->ffn_gate_inp.ggml_type, c->hidden_size) ||
+                    nh_type_uses_q80(L->ffn_up_exps.ggml_type, c->hidden_size) ||
+                    (L->ffn_up_shexp.data && nh_type_uses_q80(L->ffn_up_shexp.ggml_type, c->hidden_size));
+    NhActivation norm_act;
+    norm_act.x = m->scratch_norm;
+    norm_act.q8k = m->scratch_q8k_moe;
+    norm_act.q80 = m->scratch_q80_moe;
+    norm_act.cols = c->hidden_size;
+    norm_act.has_q8k = false;
+    norm_act.has_q80 = false;
+    if (m->use_quant_act && c->hidden_size > 0 && c->hidden_size <= m->max_q_cols) {
+        if (need_q8k && (c->hidden_size % 256) == 0 && m->scratch_q8k_moe) {
+            nh_quant_row_q8_k(m->scratch_norm, c->hidden_size, m->scratch_q8k_moe);
+            norm_act.has_q8k = true;
+        }
+        if (need_q80 && (c->hidden_size % 32) == 0 && m->scratch_q80_moe) {
+            nh_quant_row_q8_0(m->scratch_norm, c->hidden_size, m->scratch_q80_moe);
+            norm_act.has_q80 = true;
+        }
+    }
+
     /* Router logits -> sigmoid + e_score_correction_bias top-k */
-    nh_matvec(m->pool, m->scratch_router, &L->ffn_gate_inp, m->scratch_norm);
+    nh_matvec_act(m->pool, m->scratch_router, &L->ffn_gate_inp, &norm_act);
 
     int32_t top_idx[32];
     float   top_w[32];
@@ -2064,19 +2553,19 @@ static void nh_forward_moe_token(TriPiNemotronH *m, const TriPiNhLayer *L, float
     for (int32_t k = 0; k < K; k++) {
         int32_t e = top_idx[k];
         float wk  = top_w[k];
-        nh_matvec_expert(m->pool, m->scratch_moe_h, &L->ffn_up_exps, e, m->scratch_norm);
+        nh_matvec_expert_act(m->pool, m->scratch_moe_h, &L->ffn_up_exps, e, &norm_act);
         tripi_nh_relu2_inplace(m->scratch_moe_h, c->moe_ff_size);
-        nh_matvec_expert(m->pool, m->scratch_proj_o, &L->ffn_down_exps, e, m->scratch_moe_h);
+        nh_matvec_expert(m, m->scratch_proj_o, &L->ffn_down_exps, e, m->scratch_moe_h);
         for (int32_t i = 0; i < c->hidden_size; i++) {
             m->scratch_moe_acc[i] += wk * m->scratch_proj_o[i];
         }
     }
 
-    /* Shared expert: non-gated ReLU2 MLP */
+    /* Shared expert: non-gated ReLU2 MLP (reuses norm_act directly!) */
     if (c->n_shared_experts > 0 && c->shared_ff_size > 0 && L->ffn_up_shexp.data) {
-        nh_matvec(m->pool, m->scratch_moe_h, &L->ffn_up_shexp, m->scratch_norm);
+        nh_matvec_act(m->pool, m->scratch_moe_h, &L->ffn_up_shexp, &norm_act);
         tripi_nh_relu2_inplace(m->scratch_moe_h, c->shared_ff_size);
-        nh_matvec(m->pool, m->scratch_proj_o, &L->ffn_down_shexp, m->scratch_moe_h);
+        nh_matvec(m, m->scratch_proj_o, &L->ffn_down_shexp, m->scratch_moe_h);
         for (int32_t i = 0; i < c->hidden_size; i++) {
             m->scratch_moe_acc[i] += m->scratch_proj_o[i];
         }
@@ -2136,9 +2625,19 @@ static void nh_forward_attn_token(TriPiNemotronH *m, const TriPiNhLayer *L, floa
 
     tripi_nh_rms_norm(m->scratch_norm, h, L->attn_norm, c->hidden_size, c->rms_norm_eps);
 
-    nh_matvec(m->pool, m->scratch_q, &L->attn_q, m->scratch_norm);
-    nh_matvec(m->pool, m->scratch_k, &L->attn_k, m->scratch_norm);
-    nh_matvec(m->pool, m->scratch_v, &L->attn_v, m->scratch_norm);
+    /* Prepare normalized attention input ONCE and reuse across Q, K, V projections! */
+    bool need_q8k = nh_type_uses_q8k(L->attn_q.ggml_type, c->hidden_size) ||
+                    nh_type_uses_q8k(L->attn_k.ggml_type, c->hidden_size) ||
+                    nh_type_uses_q8k(L->attn_v.ggml_type, c->hidden_size);
+    bool need_q80 = nh_type_uses_q80(L->attn_q.ggml_type, c->hidden_size) ||
+                    nh_type_uses_q80(L->attn_k.ggml_type, c->hidden_size) ||
+                    nh_type_uses_q80(L->attn_v.ggml_type, c->hidden_size);
+    NhActivation qkv_act;
+    nh_prepare_act(m, m->scratch_norm, c->hidden_size, need_q8k, need_q80, &qkv_act);
+
+    nh_matvec_act(m->pool, m->scratch_q, &L->attn_q, &qkv_act);
+    nh_matvec_act(m->pool, m->scratch_k, &L->attn_k, &qkv_act);
+    nh_matvec_act(m->pool, m->scratch_v, &L->attn_v, &qkv_act);
 
     /* Partial NeoX RoPE (rope_dim = 84 out of head_dim = 128) */
     tripi_nh_apply_partial_rope(m->scratch_q, c->n_heads,    c->head_dim, c->rope_dim, pos, c->rope_theta);
@@ -2154,8 +2653,132 @@ static void nh_forward_attn_token(TriPiNemotronH *m, const TriPiNhLayer *L, floa
     TriPiNhAttnJob ajob = { m, kv, pos + 1 };
     nh_pool_run(m->pool, nh_attn_heads_worker, &ajob, c->n_heads);
 
-    nh_matvec(m->pool, m->scratch_proj_o, &L->attn_output, m->scratch_attn_o);
+    nh_matvec(m, m->scratch_proj_o, &L->attn_output, m->scratch_attn_o);
     for (int32_t i = 0; i < c->hidden_size; i++) h[i] += m->scratch_proj_o[i];
+}
+
+typedef struct {
+    const TriPiNhWeight *w;
+    const NhActivation  *act;
+    int32_t              r0;
+    float                best_v[64];
+    int32_t              best_i[64];
+} TriPiNhHeadSliceJob;
+
+static void nh_head_slice_worker(void *raw, int32_t start, int32_t end, int32_t tid) {
+    TriPiNhHeadSliceJob *j = (TriPiNhHeadSliceJob *)raw;
+    const uint8_t *base = j->w->data;
+    const size_t rb = j->w->row_bytes;
+    const int32_t gt = j->w->ggml_type;
+    const int32_t cols = j->w->cols;
+    const NhActivation *act = j->act;
+    const int32_t r0 = j->r0;
+
+    float bv = -FLT_MAX;
+    int32_t bi = -1;
+    int32_t r = start;
+
+    if (act->has_q8k && nh_type_uses_q8k(gt, cols)) {
+        const int32_t nb = cols / 256;
+        for (; r + 4 <= end; r += 4) {
+            const uint8_t *w0 = base + (size_t)(r0 + r) * rb;
+            float out4[4];
+            if (gt == 12)      nh_dot_q4k_q8k_4rows(w0, w0 + rb, w0 + 2u * rb, w0 + 3u * rb, act->q8k, nb, out4);
+            else if (gt == 13) nh_dot_q5k_q8k_4rows(w0, w0 + rb, w0 + 2u * rb, w0 + 3u * rb, act->q8k, nb, out4);
+            else               nh_dot_q6k_q8k_4rows(w0, w0 + rb, w0 + 2u * rb, w0 + 3u * rb, act->q8k, nb, out4);
+            for (int k = 0; k < 4; k++) {
+                int32_t gid = r0 + r + k;
+                if (bi < 0 || out4[k] > bv || (out4[k] == bv && gid < bi)) { bv = out4[k]; bi = gid; }
+            }
+        }
+        for (; r < end; r++) {
+            const uint8_t *wr = base + (size_t)(r0 + r) * rb;
+            float v = (gt == 12) ? nh_dot_q4k_q8k_1row(wr, act->q8k, nb)
+                    : ((gt == 13) ? nh_dot_q5k_q8k_1row(wr, act->q8k, nb)
+                                  : nh_dot_q6k_q8k_1row(wr, act->q8k, nb));
+            int32_t gid = r0 + r;
+            if (bi < 0 || v > bv || (v == bv && gid < bi)) { bv = v; bi = gid; }
+        }
+    } else if (act->has_q80 && nh_type_uses_q80(gt, cols)) {
+        const int32_t nb = cols / 32;
+        for (; r + 4 <= end; r += 4) {
+            const uint8_t *w0 = base + (size_t)(r0 + r) * rb;
+            float out4[4];
+            if (gt == 2)      nh_dot_q4_0_q80_4rows(w0, w0 + rb, w0 + 2u * rb, w0 + 3u * rb, act->q80, nb, out4);
+            else if (gt == 6) nh_dot_q5_0_q80_4rows(w0, w0 + rb, w0 + 2u * rb, w0 + 3u * rb, act->q80, nb, out4);
+            else              nh_dot_q8_0_q80_4rows(w0, w0 + rb, w0 + 2u * rb, w0 + 3u * rb, act->q80, nb, out4);
+            for (int k = 0; k < 4; k++) {
+                int32_t gid = r0 + r + k;
+                if (bi < 0 || out4[k] > bv || (out4[k] == bv && gid < bi)) { bv = out4[k]; bi = gid; }
+            }
+        }
+        for (; r < end; r++) {
+            const uint8_t *wr = base + (size_t)(r0 + r) * rb;
+            float v = (gt == 2) ? nh_dot_q4_0_q80_1row(wr, act->q80, nb)
+                    : ((gt == 6) ? nh_dot_q5_0_q80_1row(wr, act->q80, nb)
+                                 : nh_dot_q8_0_q80_1row(wr, act->q80, nb));
+            int32_t gid = r0 + r;
+            if (bi < 0 || v > bv || (v == bv && gid < bi)) { bv = v; bi = gid; }
+        }
+    } else {
+        for (; r < end; r++) {
+            float v = nh_dot_row(base + (size_t)(r0 + r) * rb, gt, act->x, cols);
+            int32_t gid = r0 + r;
+            if (bi < 0 || v > bv || (v == bv && gid < bi)) { bv = v; bi = gid; }
+        }
+    }
+    j->best_v[tid] = bv;
+    j->best_i[tid] = bi;
+}
+
+const char *tripi_nh_output_tensor_name(const TriPiNemotronH *m) {
+    if (!m) return "output.weight";
+    return m->output_tied ? "token_embd.weight" : "output.weight";
+}
+
+int tripi_nh_normalize_output(const TriPiNemotronH *m, const float *h, float *out_norm) {
+    if (!m || !h || !out_norm) return -1;
+    tripi_nh_rms_norm(out_norm, h, m->output_norm, m->cfg.hidden_size, m->cfg.rms_norm_eps);
+    return 0;
+}
+
+int tripi_nh_head_slice(
+    TriPiNemotronH *m,
+    const float *h_norm,
+    int32_t r0,
+    int32_t r1,
+    float *out_best_val,
+    int32_t *out_best_id
+) {
+    if (!m || !h_norm || r0 < 0 || r1 <= r0 || r1 > m->cfg.vocab_size) return -1;
+    NhActivation act;
+    nh_prepare_act(m, h_norm, m->output_w.cols,
+                   nh_type_uses_q8k(m->output_w.ggml_type, m->output_w.cols),
+                   nh_type_uses_q80(m->output_w.ggml_type, m->output_w.cols),
+                   &act);
+    TriPiNhHeadSliceJob job;
+    job.w   = &m->output_w;
+    job.act = &act;
+    job.r0  = r0;
+    int32_t nt = m->pool ? m->pool->n_threads : 1;
+    if (nt > 64) nt = 64;
+    for (int32_t t = 0; t < nt; t++) {
+        job.best_v[t] = -FLT_MAX;
+        job.best_i[t] = -1;
+    }
+    nh_pool_run(m->pool, nh_head_slice_worker, &job, r1 - r0);
+    float bv = -FLT_MAX;
+    int32_t bi = -1;
+    for (int32_t t = 0; t < nt; t++) {
+        if (job.best_i[t] < 0) continue;
+        if (bi < 0 || job.best_v[t] > bv || (job.best_v[t] == bv && job.best_i[t] < bi)) {
+            bv = job.best_v[t];
+            bi = job.best_i[t];
+        }
+    }
+    if (out_best_val) *out_best_val = bv;
+    if (out_best_id)  *out_best_id  = bi;
+    return (bi >= 0) ? 0 : -1;
 }
 
 static void nh_compute_logits(
@@ -2168,28 +2791,25 @@ static void nh_compute_logits(
     const TriPiNemotronHConfig *c = &m->cfg;
     tripi_nh_rms_norm(m->scratch_norm, last_h, m->output_norm, c->hidden_size, c->rms_norm_eps);
 
-    float *logits = out_logits_opt;
-    bool tmp_alloc = false;
-    if (!logits) {
-        logits = (float *)malloc((size_t)c->vocab_size * sizeof(float));
-        if (!logits) return;
-        tmp_alloc = true;
+    if (!out_logits_opt) {
+        /* Zero-allocation parallel argmax slice */
+        (void)tripi_nh_head_slice(m, m->scratch_norm, 0, c->vocab_size, NULL, out_argmax_opt);
+        return;
     }
 
-    nh_matvec(m->pool, logits, &m->output_w, m->scratch_norm);
+    nh_matvec(m, out_logits_opt, &m->output_w, m->scratch_norm);
 
     if (out_argmax_opt) {
         int32_t best = 0;
-        float best_v = logits[0];
+        float best_v = out_logits_opt[0];
         for (int32_t v = 1; v < c->vocab_size; v++) {
-            if (logits[v] > best_v) {
-                best_v = logits[v];
+            if (out_logits_opt[v] > best_v) {
+                best_v = out_logits_opt[v];
                 best = v;
             }
         }
         *out_argmax_opt = best;
     }
-    if (tmp_alloc) free(logits);
 }
 
 int tripi_nh_prefill(

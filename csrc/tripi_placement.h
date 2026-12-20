@@ -17,8 +17,20 @@
 extern "C" {
 #endif
 
-#define TRIPI_PLACEMENT_CACHE_VERSION 1u
+#define TRIPI_PLACEMENT_CACHE_VERSION 2u
 #define TRIPI_PLACEMENT_MAX_CANDS     8
+
+/* Explicit probe callback outcomes */
+enum {
+    TRIPI_PROBE_OK   =  0, /* valid measurement written to *out_ms */
+    TRIPI_PROBE_SKIP =  1, /* candidate unsupported at runtime; skip cleanly */
+    TRIPI_PROBE_ERR  = -1, /* runtime/backend failure during probe */
+};
+
+/* Per-phase validity bits persisted in v2 placement cache */
+#define TRIPI_PLACE_PHASE_PREFILL_BIT (1u << 0)
+#define TRIPI_PLACE_PHASE_DECODE_BIT  (1u << 1)
+#define TRIPI_PLACE_PHASE_VERIFY_BIT  (1u << 2)
 
 typedef enum {
     TRIPI_PLACE_MODE_OFF    = 0, /* legacy static heuristics only */
@@ -59,6 +71,12 @@ typedef struct {
     double                  verify_win_ms;
     bool                    from_cache;
     bool                    probed;
+    bool                    prefill_static_known;
+    bool                    decode_static_known;
+    bool                    verify_static_known;
+    bool                    prefill_probed;
+    bool                    decode_probed;
+    uint32_t                probed_phase_mask;
     bool                    fell_back_to_cpu_prefill;
     bool                    fell_back_to_cpu_decode;
     char                    source[32]; /* "static", "probe", "cache", "fallback-cpu", "forced" */
@@ -76,6 +94,9 @@ typedef int (*TriPiPlacementProbeFn)(
 
 /* Parse TRIPI_PLACEMENT_POLICY env ("auto" | "static" | "off"). Default: AUTO. */
 TriPiPlacementMode tripi_placement_resolve_mode(void);
+
+/* True when TRIPI_PLACEMENT_AUTOTUNE is 1/true/on. Runtime probe is opt-in. */
+bool tripi_placement_autotune_requested(void);
 
 /* Map GGUF tensor ggml_type to coarse TriPiWeightFmt. */
 TriPiWeightFmt tripi_placement_classify_ggml_type(int ggml_type, bool is_npu_tern);
@@ -159,6 +180,31 @@ int tripi_placement_cache_save(
     const char *cache_dir,
     const TriPiPlacementFingerprint *fp,
     const TriPiPlacementDecision *dec
+);
+
+/* Resolve a placement decision: cache, optional runtime probe, then static table.
+ * probe_fn may be NULL. When autotune is requested and the cache misses, a non-NULL
+ * probe_fn runs bounded probes and the winner is saved. source is "cache", "probe",
+ * "static", or "fallback-cpu". Returns 0 on success. */
+int tripi_placement_select(
+    const char *arch,
+    TriPiWeightFmt wfmt,
+    int nl,
+    bool has_npu_pack,
+    bool has_gpu_head,
+    const TriPiBwProfile *bw_prof,
+    double cpu_ffn_bytes,
+    double npu_ffn_bytes,
+    double bundle_npu_frac,
+    float rec_gpu_head_frac,
+    const TriPiPlacementFingerprint *fp,
+    const char *cache_dir,
+    int autotune,
+    double est_step_ms,
+    double budget_ms,
+    TriPiPlacementProbeFn probe_fn,
+    void *probe_ctx,
+    TriPiPlacementDecision *out
 );
 
 #ifdef __cplusplus

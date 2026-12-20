@@ -12,6 +12,7 @@
 #include "tripi_cpu_topo.h"
 #include "tripi_executor.h"
 #include "tripi_quant.inc"
+#include "tripi_spec_moe_mask.h"
 
 #include <pthread.h>
 #include <sched.h>
@@ -3860,6 +3861,8 @@ typedef struct {
     int             gdn_spec_active;      // 1 when gdn_state is immutable committed & verify writes gdn_snap
     int             gdn_spec_written;     // 1 once verify wrote speculative state into gdn_snap
     int             in_verify;            // 1 while inside verify_batch (CPU or hetero)
+    int             next_verify_keep_rows;// caller-requested keep_rows for next verify_batch (0 = full)
+    int             spec_keep_rows;       // active keep_rows inside verify_batch (0 = full)
     int             spec_capture;         // 1 during verify_batch (M<=spec_cap) to record recurrent inputs
     int             spec_cap;             // allocated rows in spec_conv_in / spec_gdn_* (16, 32, or 64)
     float         **spec_conv_in;         // [nl][spec_cap * (gdn_c or 3*H)]
@@ -6444,12 +6447,14 @@ static void v2_moe_batch_task(int tid, int nt, void *p) {
 }
 
 static inline int v2_sm_det_reduce_enabled(void) {
-    static int cached = -1;
-    if (cached < 0) {
+    static _Atomic int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
         const char *e = getenv("TRIPI_SM_DET_REDUCE");
-        cached = (!e || e[0] != '0') ? 1 : 0;
+        v = (!e || e[0] != '0') ? 1 : 0;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
     }
-    return cached;
+    return v;
 }
 
 static inline int v2_early_route_pf_enabled(void) {
@@ -8437,6 +8442,7 @@ void tripi_v2_moe_reset_prefetch_stats(void) {
     M_PF_PRED_TOTAL = M_PF_PRED_HITS = M_PF_ACTUAL_TOTAL = 0;
     memset(M_PF_PRED_CNT, 0, sizeof(M_PF_PRED_CNT));
     if (M_STREAM_POLICY) tripi_stream_policy_reset_stats(M_STREAM_POLICY);
+    if (M_STREAM_STORE)  tripi_stream_reset_stall_window(M_STREAM_STORE);
 }
 
 static void v2_moe_stream_prefetch_next(int l, const float *x_res, const int32_t *cur_ids, int TOPK) {
@@ -8592,7 +8598,10 @@ static void v2_moe_run_stream_layer(int l, int n, int pos0, const int32_t *top_i
     // M >= 2: Expert-major grouped execution (Verify M=2..32 | Wave-Streaming Prefill M>32)
     int32_t counts[512] = {0}, exp_off[513], cur[512], act_exps[512];
     int n_active = 0;
-    for (int i = 0; i < n * TOPK; i++) counts[top_ids[i]]++;
+    for (int i = 0; i < n * TOPK; i++) {
+        int e = top_ids[i];
+        if (e >= 0 && e < NE) counts[e]++;
+    }
     exp_off[0] = 0;
     for (int e = 0; e < NE; e++) {
         if (counts[e] > 0) act_exps[n_active++] = e;
@@ -8615,6 +8624,7 @@ static void v2_moe_run_stream_layer(int l, int n, int pos0, const int32_t *top_i
     for (int t = 0; t < n; t++) {
         for (int k = 0; k < TOPK; k++) {
             int e = top_ids[t * TOPK + k];
+            if (e < 0 || e >= NE) continue;
             int p = cur[e]++;
             exp_tok[p]  = t;
             exp_rank[p] = k;
@@ -8703,7 +8713,9 @@ static void v2_moe_run_stream_layer(int l, int n, int pos0, const int32_t *top_i
                 goto cleanup;
             }
             if (!is_prefill && base + cw >= n_active) {
-                v2_moe_stream_prefetch_next(l, M.x_buf + (size_t)(n - 1) * H, top_ids + (size_t)(n - 1) * TOPK, TOPK);
+                const int pf_row = (M.in_verify && M.spec_keep_rows >= 2 && M.spec_keep_rows < n)
+                                 ? (M.spec_keep_rows - 1) : (n - 1);
+                v2_moe_stream_prefetch_next(l, M.x_buf + (size_t)pf_row * H, top_ids + (size_t)pf_row * TOPK, TOPK);
             }
             for (int pass = 0; pass < 2; pass++) {
                 if (pass == 1 && n_hits < cw) {
@@ -8752,6 +8764,8 @@ static void v2_moe_run_stream_layer(int l, int n, int pos0, const int32_t *top_i
             for (int i = 0; i < H; i += 4) {
                 float32x4_t acc = vld1q_f32(xt + i);
                 for (int k = 0; k < TOPK; k++) {
+                    const int e = top_ids[t * TOPK + k];
+                    if (e < 0 || e >= NE) continue;
                     const float *rk = rank_out + ((size_t)t * TOPK + k) * H;
                     acc = vfmaq_f32(acc, vdupq_n_f32(top_wts[t * TOPK + k]), vld1q_f32(rk + i));
                 }
@@ -8850,6 +8864,9 @@ static void v2_moe_run_single_layer(
     }
     if (!early_route) {
         v2_moe_route_tokens(L, s->pre_attn_router ? M.router_in : M.h_buf, n, top_ids, top_wts);
+    }
+    if (M.in_verify && M.spec_keep_rows >= 2 && M.spec_keep_rows < n) {
+        (void)tripi_spec_moe_skip_tail_strided(n, TOPK, TOPK, M.spec_keep_rows, top_ids, top_wts);
     }
     {
         uint64_t seen[8] = {0};
@@ -11366,24 +11383,42 @@ static void v2_gdn_state_replay_task(int tid, int nt, void *p) {
     }
 }
 
+void tripi_v2_moe_set_next_verify_keep_rows(int keep_rows) {
+    if (!M.active) return;
+    M.next_verify_keep_rows = (keep_rows >= 2) ? keep_rows : 0;
+}
+
 void tripi_v2_moe_verify_batch(const int32_t *ids, int M_tok, int pos0,
                                int32_t *out_argmax, float *out_h_norm_opt) {
     const TriPiMoeSpec *s = &M.spec;
-    if (M_tok <= 0) return;
+    int req_keep = M.next_verify_keep_rows;
+    M.next_verify_keep_rows = 0;
+    if (M_tok <= 0) {
+        M.spec_keep_rows = 0;
+        return;
+    }
     if (M_tok > M.max_pf) M_tok = M.max_pf;
     int sc_rc = v2_ensure_spec_capture(M_tok);
     if (sc_rc < 0) {
         M_STREAM_LAST_ERR = -12;
+        M.spec_keep_rows = 0;
         return;
     }
     M.spec_capture = (sc_rc > 0) ? 1 : 0;
     M.in_verify = 1;
+    M.spec_keep_rows = (req_keep >= 2 && req_keep < M_tok) ? req_keep : 0;
     double t_vb0 = v2_now_ms();
     v2_moe_forward_chunk(ids, M_tok, pos0);
     M.prof.verify_body_s += (v2_now_ms() - t_vb0) * 1e-3;
+    M.spec_keep_rows = 0;
     M.in_verify = 0;
     M.spec_capture = 0;
-    if (M_STREAM_LAST_ERR != 0) return;
+    if (M_STREAM_LAST_ERR != 0) {
+        if (out_argmax) {
+            for (int i = 0; i < M_tok; i++) out_argmax[i] = -1;
+        }
+        return;
+    }
     // Capture post-last-layer aux if requested (l == nl_mem; LoopRes already captured inside v2_moe_forward_chunk)
     if (!M.loopres_active && M.n_aux > 0 && M.aux_buf) {
         const int nl_end = v2_moe_nl_mem();

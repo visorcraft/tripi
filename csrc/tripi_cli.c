@@ -125,6 +125,7 @@ static void print_usage(const char *prog) {
         "  --npu-force                Force NPU policy ON\n"
         "  --eager-npu                Initialize NPU eagerly at startup (default: lazy)\n"
         "  --log-plan                 Print resolved planner summary to stderr\n"
+        "  --placement-autotune       Run W2 runtime placement probe and save the cache\n"
         "  --stream                   Enable Tiered NVMe expert streaming\n"
         "  --cache-gib <f>            NVMe Tier-B cache budget in GiB (default: 16.0)\n"
         "  --io-backend <0..3>        0=io_uring_direct, 1=pread_direct, 2=pread_buf, 3=mmap\n"
@@ -479,6 +480,8 @@ int main(int argc, char **argv) {
             else cfg.bounded_kv_policy = TRIPI_POLICY_OFF;
         } else if (strcmp(a, "--log-plan") == 0) {
             cfg.log_plan = 1;
+        } else if (strcmp(a, "--placement-autotune") == 0) {
+            setenv("TRIPI_PLACEMENT_AUTOTUNE", "1", 1);
         } else if (strcmp(a, "--stream") == 0) {
             cfg.stream_experts = 1;
         } else if (strcmp(a, "--cache-gib") == 0 && i + 1 < argc) {
