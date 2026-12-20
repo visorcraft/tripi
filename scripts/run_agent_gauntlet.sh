@@ -108,7 +108,7 @@ TASKS = [
         ],
         "expected_tool": "read_file",
         "expected_arg_keys": ["path"],
-        "expected_substr": "tripi_spec_econ.h",
+        "expected_arg_exact": {"path": "csrc/tripi_spec_econ.h"},
     },
     {
         "id": "tool_multistep_edit_after_read",
@@ -135,7 +135,8 @@ TASKS = [
         ],
         "expected_tool": "edit_file",
         "expected_arg_keys": ["path", "target", "replacement"],
-        "expected_substr": "i < n",
+        "expected_arg_exact": {"path": "foo.c"},
+        "expected_arg_contains": {"target": "i <= n", "replacement": "i < n"},
     },
     {
         "id": "code_c_median_exact",
@@ -207,37 +208,38 @@ def call_cli(messages):
 
 
 def validate_c_clamp(code_text):
+    """Static syntax + structural check only (NEVER executes untrusted model-generated binaries)."""
     import re
     import shutil
     import tempfile
 
     cleaned = re.sub(r"^```[a-zA-Z0-9_]*\s*|\s*```$", "", code_text.strip(), flags=re.MULTILINE)
-    if "clamp_i32" not in cleaned or "{" not in cleaned or "return" not in cleaned:
-        return False, "missing C function definition for clamp_i32"
+    sig_re = re.compile(
+        r"\bint\s+clamp_i32\s*\(\s*int\s+\w+\s*,\s*int\s+\w+\s*,\s*int\s+\w+\s*\)\s*\{",
+        flags=re.DOTALL,
+    )
+    if not sig_re.search(cleaned) or "return" not in cleaned:
+        return False, "missing C function definition for int clamp_i32(int, int, int)"
+    if not (re.search(r"[<>]=?", cleaned) and "lo" in cleaned and "hi" in cleaned):
+        return False, "clamp_i32 body missing lo/hi bounds comparison"
     cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
     if not cc:
-        return True, ""
-    harness = (
+        return False, "missing required C compiler (cc/gcc/clang) for static syntax verification"
+    # Compile-only syntax + typecheck (zero execution of untrusted model output)
+    check_tu = (
         cleaned
-        + "\n#include <stdio.h>\n"
-        + "int main(void) {\n"
-        + "  if (clamp_i32(-5, 0, 10) != 0) return 1;\n"
-        + "  if (clamp_i32(15, 0, 10) != 10) return 2;\n"
-        + "  if (clamp_i32(7, 0, 10) != 7) return 3;\n"
-        + "  return 0;\n"
-        + "}\n"
+        + "\nstatic int _gauntlet_sig_check(void) { return clamp_i32(0, -1, 1); }\n"
     )
     with tempfile.TemporaryDirectory(prefix="tripi-gauntlet-") as td:
         src = os.path.join(td, "clamp.c")
-        exe = os.path.join(td, "clamp")
         with open(src, "w", encoding="utf-8") as f:
-            f.write(harness)
-        cproc = subprocess.run([cc, "-std=c11", "-O1", src, "-o", exe], capture_output=True, text=True, timeout=30)
+            f.write(check_tu)
+        cproc = subprocess.run(
+            [cc, "-std=c11", "-fsyntax-only", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", src],
+            capture_output=True, text=True, timeout=30,
+        )
         if cproc.returncode != 0:
-            return False, f"C compile failed: {cproc.stderr.strip()[:160]}"
-        rproc = subprocess.run([exe], capture_output=True, text=True, timeout=10)
-        if rproc.returncode != 0:
-            return False, f"C test failed (rc={rproc.returncode})"
+            return False, f"C static check failed: {cproc.stderr.strip()[:160]}"
     return True, ""
 
 
@@ -285,10 +287,23 @@ for task in TASKS:
                     reason = f"tool mismatch: got {name!r}, expected {task['expected_tool']!r}"
                 elif not all(k in args for k in task["expected_arg_keys"]):
                     reason = f"missing required arg keys in {args!r}"
-                elif task["expected_substr"] not in json.dumps(args):
-                    reason = f"expected substring {task['expected_substr']!r} not in {args!r}"
                 else:
-                    ok = True
+                    bad = None
+                    for ek, ev in (task.get("expected_arg_exact") or {}).items():
+                        got_v = args.get(ek)
+                        if not isinstance(got_v, str) or got_v.strip() != ev:
+                            bad = f"arg {ek!r} mismatch: got {got_v!r}, expected {ev!r}"
+                            break
+                    if not bad:
+                        for ck, cv in (task.get("expected_arg_contains") or {}).items():
+                            got_v = args.get(ck)
+                            if not isinstance(got_v, str) or cv not in got_v:
+                                bad = f"arg {ck!r} missing {cv!r}: got {got_v!r}"
+                                break
+                    if bad:
+                        reason = bad
+                    else:
+                        ok = True
         else:
             content = msg.get("content") or ""
             ok, reason = validate_c_clamp(content)
