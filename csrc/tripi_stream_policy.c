@@ -378,8 +378,10 @@ void tripi_stream_policy_sync_stats(
     }
     if (observed_io_stall_frac >= 0.0) {
         pol->io_stall_frac = clamp_d(observed_io_stall_frac, 0.0, 1.0);
+    } else if (st->recent_io_stall_frac >= 0.0) {
+        pol->io_stall_frac = clamp_d(st->recent_io_stall_frac, 0.0, 1.0);
     } else if (tot_acc >= 32) {
-        // Infer stall regime conservatively from miss rate when wall-time stall isn't supplied
+        // Fallback proxy only before enough recent decode-window samples exist
         double miss_rate = 1.0 - pol->cache_hit_rate;
         pol->io_stall_frac = clamp_d(miss_rate * 2.5, 0.0, 1.0);
     }

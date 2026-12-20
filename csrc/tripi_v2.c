@@ -8598,7 +8598,7 @@ static void v2_moe_stream_prefetch_next(int l, const float *x_res, const int32_t
     if (np > 0 && M_STREAM_POLICY) {
         TriPiStreamStats ss;
         tripi_stream_get_stats(M_STREAM_STORE, &ss);
-        tripi_stream_policy_sync_stats(M_STREAM_POLICY, &ss, -1.0);
+        tripi_stream_policy_sync_stats(M_STREAM_POLICY, &ss, tripi_stream_recent_io_stall_frac(M_STREAM_STORE));
         TriPiPrefetchCandidate cands[32], adm[32];
         for (int i = 0; i < np; i++) {
             cands[i].target_layer   = l + 1;

@@ -121,6 +121,8 @@ typedef struct {
     uint64_t demand_prioritized;
     uint64_t prefetch_promoted;
     int32_t  uring_active;
+    /* Recent-window measured exposed I/O stall fraction in [0, 1], or -1.0 if < 4 samples */
+    double   recent_io_stall_frac;
 } TriPiStreamStats;
 
 typedef struct {
@@ -195,6 +197,8 @@ void tripi_stream_release_batch(TriPiStreamStore *st, const TriPiExpertView *vie
 // Reset / read telemetry
 void tripi_stream_reset_stats(TriPiStreamStore *st);
 void tripi_stream_get_stats(const TriPiStreamStore *st, TriPiStreamStats *out);
+/* Recent-window measured exposed I/O stall fraction in [0, 1], or -1.0 if insufficient samples. */
+double tripi_stream_recent_io_stall_frac(const TriPiStreamStore *st);
 
 // ============================================================================
 // Phase 3: Exact N-Gram PLE Async Storage & Bounded Raw-Row Cache

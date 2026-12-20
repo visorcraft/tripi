@@ -408,7 +408,7 @@ static void go_issue_next_layer_prefetch(int l, const float *ffn_inp, const int3
     if (GO.stream_policy) {
         TriPiStreamStats ss;
         tripi_stream_get_stats(GO.stream_store, &ss);
-        tripi_stream_policy_sync_stats(GO.stream_policy, &ss, -1.0);
+        tripi_stream_policy_sync_stats(GO.stream_policy, &ss, tripi_stream_recent_io_stall_frac(GO.stream_store));
 
         int32_t early_ids[GO_MAX_TOPK];
         float   early_probs[GO_MAX_TOPK];
