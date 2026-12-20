@@ -136,6 +136,13 @@ TRIPI_ENGINE_1.0 {
         tripi_gguf_num_shards;
         tripi_gguf_num_tensors;
         tripi_gguf_open;
+        tripi_i4_config_default;
+        tripi_i4_config_from_dir;
+        tripi_i4_gen_config_preset;
+        tripi_i4_generate_png;
+        tripi_i4_is_model_dir;
+        tripi_i4_pipeline_free;
+        tripi_i4_pipeline_load;
         tripi_jb_cstr;
         tripi_jb_free;
         tripi_jb_init;
@@ -162,6 +169,9 @@ TRIPI_ENGINE_1.0 {
         tripi_mm_prepared_free;
         tripi_mm_prepare_messages;
         tripi_mm_splice_prompt;
+        tripi_nh_format_chat;
+        tripi_nh_parse_response;
+        tripi_nh_parsed_response_free;
         tripi_pixel_gen_params_default;
         tripi_pixel_prefill;
         tripi_pixel_state_create;

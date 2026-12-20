@@ -133,7 +133,7 @@ PUB_HDRS := csrc/tripi_version.h csrc/tripi_engine_abi.h csrc/tripi_v2.h csrc/tr
             csrc/tripi_kv.h csrc/tripi_npu.h csrc/tripi_cix.h csrc/tripi_vision.h \
             csrc/tripi_vpu.h
 
-.PHONY: all clean check-version test strict-test bench sanitize install uninstall test-sched-unit test-registry-unit test-abi-smoke test-multi-instance test-npu-core-unit test-r8-unit test-tnpu-small-m test-ollama-unit test-stream-policy-unit test-placement-unit
+.PHONY: all clean check-version test strict-test bench sanitize install uninstall test-sched-unit test-registry-unit test-abi-smoke test-multi-instance test-npu-core-unit test-r8-unit test-tnpu-small-m test-ollama-unit test-stream-policy-unit test-placement-unit test-wire-models
 
 all: check-version $(SPVS) $(LIBS) $(BINS) $(BENCHES)
 
@@ -313,6 +313,9 @@ test-tnpu-small-m:
 
 test-ollama-unit:
 	bash tests/host/run_ollama_unit.sh
+
+test-wire-models:
+	bash tests/host/run_wire_models.sh
 
 test-stream-policy-unit:
 	bash tests/host/run_stream_policy_unit.sh

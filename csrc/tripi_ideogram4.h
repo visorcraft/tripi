@@ -408,17 +408,39 @@ TriPiIdeogram4 *tripi_i4_pipeline_create(
     TriPiIdeogram4Vae *vae
 );
 
+/* Return true if path is an Ideogram 4 diffusers-layout model directory
+ * (containing ideogram4_config.json or transformer/ + vae/diffusion_pytorch_model.safetensors). */
+bool tripi_i4_is_model_dir(const char *path);
+
+/* Load TriPiIdeogram4Config from model_dir/ideogram4_config.json (or transformer/config.json),
+ * starting from tripi_i4_config_default(). Returns 0 if config loaded or defaulted cleanly, <0 on error. */
+int tripi_i4_config_from_dir(const char *model_dir, TriPiIdeogram4Config *cfg);
+
 /* Load full pipeline from a diffusers-layout model directory containing
  * transformer/, optional unconditional_transformer/, and vae/. */
 TriPiIdeogram4 *tripi_i4_pipeline_load(
     const char *model_dir,
-    const TriPiIdeogram4Config *cfg, /* Optional: NULL uses default 9.3B spec */
+    const TriPiIdeogram4Config *cfg, /* Optional: NULL auto-loads config from dir or uses 9.3B spec */
     int n_threads,
     char *err,
     size_t err_cap
 );
 
 void tripi_i4_pipeline_free(TriPiIdeogram4 *pipe);
+
+/* High-level one-shot text-to-image PNG generation from a model directory and text prompt.
+ * Loads pipeline (auto-reading config JSON if present), synthesizes prompt conditioning features,
+ * runs Euler flow-matching + FLUX.2 VAE decode + PNG encode, and frees pipeline resources. */
+int tripi_i4_generate_png(
+    const char *model_dir,
+    const char *prompt,
+    const TriPiIdeogram4GenConfig *gcfg,
+    uint8_t **out_png,
+    size_t *out_png_len,
+    TriPiIdeogram4Stats *stats,
+    char *err,
+    size_t err_cap
+);
 
 /* Run Euler flow-matching denoising + latent unpatchify + FLUX.2 VAE decode.
  *   text_features: [num_text_tokens, llm_features_dim] float32 (from Qwen3-VL 13-layer tap).

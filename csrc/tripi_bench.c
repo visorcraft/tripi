@@ -530,6 +530,9 @@ static const BenchTarget TARGETS[] = {
       "nemotron-3.5-bolt-e4b-npu-q4t", NULL, NULL, 7, 4096, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
     { "nemotron-bolt-e4b-accel-spec", "accel-spec",  "nemotron-3.5-bolt-e4b/Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf",
       "nemotron-3.5-bolt-e4b-npu-q4t", NULL, "nemotron-3.5-bolt-e4b/Nemotron-3.5-Bolt-E4B-DFlash-BF16.gguf", 7, 4096, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 3, 0, NULL },
+    /* 18b. NVIDIA Nemotron-Labs-Cascade-3-30B-A3B (52L hybrid Mamba-2 + 128E top-6 ReLU2 MoE + Partial-RoPE GQA) */
+    { "nemotron-cascade-3-30b-a3b-cpu-plain", "cpu-plain", "nemotron-cascade-3-30b-a3b/Nemotron-Labs-Cascade-3-30B-A3B-Q4_K_M.gguf",
+      NULL, NULL, NULL, 8, 8192, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
     /* 19. FLUNG-8B (34L TextDiT continuous-latent flow-matching block-diffusion, L=128) */
     { "flung-8b-cpu-plain",           "cpu-plain",   "flung-8b/FLUNG-8B-5.6G-Q5_K_M.gguf",
       NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 32, NULL },

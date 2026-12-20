@@ -797,10 +797,15 @@ static void ndjson_append_chunk_cb(int32_t tok_id, const char *piece, size_t ple
                                      piece, plen, NULL, 0);
 }
 
+static bool ollama_arch_is_nemotron_h(const char *arch) {
+    return arch && (strcmp(arch, "nemotron_h_moe") == 0 || strcmp(arch, "nemotron_h") == 0);
+}
+
 static int pump_ndjson_nonblocking(TriPiOllamaContext *ctx, int fd, void *handle,
                                    const char *model_name, bool is_chat,
                                    const TriPiJson *jtools, uint64_t req_seq,
                                    bool parse_tools, bool starts_in_think, bool glimmer_mode,
+                                   bool force_xml_parse,
                                    double t0_sec, int64_t load_ns,
                                    TriPiGenStats *out_stats) {
     int fl = fcntl(fd, F_GETFL, 0);
@@ -818,7 +823,9 @@ static int pump_ndjson_nonblocking(TriPiOllamaContext *ctx, int fd, void *handle
         "Connection: close\r\n\r\n");
 
     TriPiToolStreamParser tsparser;
-    bool use_tsparser = (is_chat && (parse_tools || starts_in_think || glimmer_mode));
+    bool eff_parse_tools = is_chat && (parse_tools || force_xml_parse);
+    bool use_tsparser = (is_chat && (eff_parse_tools || starts_in_think || glimmer_mode)) ||
+                        (!is_chat && (starts_in_think || force_xml_parse));
     NdjsonAppendCtx nctx;
     memset(&nctx, 0, sizeof(nctx));
     nctx.tx = &tx;
@@ -828,7 +835,7 @@ static int pump_ndjson_nonblocking(TriPiOllamaContext *ctx, int fd, void *handle
 
     if (use_tsparser) {
         tripi_tool_stream_init(&tsparser, jtools, req_seq, 0,
-                               parse_tools, starts_in_think, ndjson_emit_delta_cb, &nctx);
+                               eff_parse_tools, starts_in_think, ndjson_emit_delta_cb, &nctx);
         if (glimmer_mode) tripi_tool_stream_set_glimmer(&tsparser, true);
         nctx.tsparser = &tsparser;
     }
@@ -970,17 +977,23 @@ static int pump_ndjson_nonblocking(TriPiOllamaContext *ctx, int fd, void *handle
 }
 
 /* Split optional <think>...</think> block for non-streaming Ollama responses */
-static void ollama_split_thinking(const char *text, size_t len,
+static void ollama_split_thinking(const char *text, size_t len, bool starts_in_think,
                                   const char **out_think, size_t *out_tlen,
                                   const char **out_ans, size_t *out_alen) {
     *out_think = NULL; *out_tlen = 0;
     *out_ans = text; *out_alen = len;
-    if (!text || len < 15u) return;
+    if (!text || len < 8u) return;
     const char *t0 = strstr(text, "<think>");
-    if (!t0) return;
-    const char *t1 = strstr(t0 + 7, "</think>");
+    const char *rs = NULL;
+    const char *t1 = NULL;
+    if (t0) {
+        rs = t0 + 7;
+        t1 = strstr(rs, "</think>");
+    } else if (starts_in_think) {
+        rs = text;
+        t1 = strstr(text, "</think>");
+    }
     if (!t1) return;
-    const char *rs = t0 + 7;
     while (rs < t1 && (*rs == '\n' || *rs == '\r')) rs++;
     const char *re = t1;
     while (re > rs && (re[-1] == '\n' || re[-1] == '\r')) re--;
@@ -1174,11 +1187,13 @@ static void handle_ollama_infer(int fd, const TriPiHttpReq *req, TriPiOllamaCont
 
     TriPiGenStats st;
     memset(&st, 0, sizeof(st));
+    bool is_nh = ollama_arch_is_nemotron_h(mi.arch);
 
     if (oreq.stream) {
         int prc = pump_ndjson_nonblocking(ctx, fd, sout.handle, resp_model, is_chat,
                                           oreq.jtools, sout.req_seq,
                                           sout.parse_tools, sout.starts_in_think, sout.glimmer_mode,
+                                          is_nh,
                                           t0, mi.load_duration_ns, &st);
         if (ctx->backend.release) ctx->backend.release(ctx->backend_user, sout.handle);
         if (ctx->backend.record_result) ctx->backend.record_result(ctx->backend_user, prc == 0, &st);
@@ -1219,7 +1234,7 @@ static void handle_ollama_infer(int fd, const TriPiHttpReq *req, TriPiOllamaCont
     TriPiJsonBuf jb;
     tripi_jb_init(&jb, text_len + 512u);
 
-    if (is_chat && (sout.parse_tools || sout.glimmer_mode)) {
+    if (is_chat && (sout.parse_tools || sout.glimmer_mode || is_nh)) {
         TriPiToolParseResult tpres;
         memset(&tpres, 0, sizeof(tpres));
         (void)tripi_tools_parse_output(text, text_len, oreq.jtools, sout.req_seq, 0, &tpres);
@@ -1236,7 +1251,7 @@ static void handle_ollama_infer(int fd, const TriPiHttpReq *req, TriPiOllamaCont
     } else {
         const char *think_s = NULL, *ans_s = NULL;
         size_t think_len = 0, ans_len = 0;
-        ollama_split_thinking(text, text_len, &think_s, &think_len, &ans_s, &ans_len);
+        ollama_split_thinking(text, text_len, sout.starts_in_think, &think_s, &think_len, &ans_s, &ans_len);
         tripi_ollama_format_done_object(&jb, is_chat, false, resp_model, ts,
                                         ans_s ? ans_s : "", ans_len,
                                         think_s, think_len,

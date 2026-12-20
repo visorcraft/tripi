@@ -1,0 +1,982 @@
+/*
+ * test_wire_models.c - Host-native end-to-end integration tests under ASan+UBSan+LSan for:
+ *   1. Nemotron-Labs-Cascade-3-30B-A3B (nemotron_h_moe):
+ *      - Registry descriptor & ops vtable contract (no TRIPI_CAP_STANDALONE)
+ *      - Full tripi_engine_create() -> prefill -> decode -> logits -> reset -> generate_ids
+ *        on a real synthetic 3-layer (M, E, *) GGUF v3 fixture with embedded tokenizer
+ *      - <think> & <tool_call> XML parsing via tripi_nh_parse_response, tripi_tools_parse_output,
+ *        and Ollama /api/chat & /api/generate (non-streaming + streaming NDJSON over socketpair)
+ *   2. Ideogram 4 (TriPiIdeogram4):
+ *      - Registry descriptor & absent-weights diagnostic error
+ *      - Auto-detection (tripi_i4_is_model_dir vs tripi_anima_is_model_dir)
+ *      - Full end-to-end safetensors load -> Euler flow-matching -> FLUX.2 VAE decode -> PNG
+ *        on a real synthetic safetensors diffusers fixture
+ *      - HTTP POST /v1/images/generations dispatch over socketpair returning base64 PNG JSON
+ */
+#define _GNU_SOURCE
+
+#include "tripi_config.h"
+#include "tripi_engine_c.h"
+#include "tripi_gguf.h"
+#include "tripi_ideogram4.h"
+#include "tripi_json.h"
+#include "tripi_nemotron_h.h"
+#include "tripi_ollama.h"
+#include "tripi_png.h"
+#include "tripi_registry.h"
+#include "tripi_server_http.h"
+#include "tripi_tokenizer.h"
+#include "tripi_tools.h"
+
+#include <errno.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static int g_pass = 0;
+
+#define CHECK(cond, msg, ...) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "  [FAIL] %s:%d: " msg "\n", __FILE__, __LINE__, ##__VA_ARGS__); \
+        exit(1); \
+    } \
+} while (0)
+
+/* ============================================================================
+ * 1. Synthetic 3-layer (M, E, *) nemotron_h_moe GGUF v3 Writer
+ * ============================================================================ */
+
+static void w_u32(FILE *f, uint32_t v) { fwrite(&v, 4, 1, f); }
+static void w_i32(FILE *f, int32_t v)  { fwrite(&v, 4, 1, f); }
+static void w_f32(FILE *f, float v)    { fwrite(&v, 4, 1, f); }
+static void w_u64(FILE *f, uint64_t v) { fwrite(&v, 8, 1, f); }
+static void w_str(FILE *f, const char *s) {
+    uint64_t l = (uint64_t)strlen(s);
+    w_u64(f, l);
+    if (l > 0) fwrite(s, 1, (size_t)l, f);
+}
+
+static void w_kv_str(FILE *f, const char *k, const char *v) {
+    w_str(f, k); w_u32(f, TRIPI_GGUF_TYPE_STRING); w_str(f, v);
+}
+static void w_kv_u32(FILE *f, const char *k, uint32_t v) {
+    w_str(f, k); w_u32(f, TRIPI_GGUF_TYPE_UINT32); w_u32(f, v);
+}
+static void w_kv_f32(FILE *f, const char *k, float v) {
+    w_str(f, k); w_u32(f, TRIPI_GGUF_TYPE_FLOAT32); w_f32(f, v);
+}
+static void w_kv_u32_arr(FILE *f, const char *k, const uint32_t *vals, uint64_t n) {
+    w_str(f, k); w_u32(f, TRIPI_GGUF_TYPE_ARRAY); w_u32(f, TRIPI_GGUF_TYPE_UINT32); w_u64(f, n);
+    for (uint64_t i = 0; i < n; i++) w_u32(f, vals[i]);
+}
+static void w_kv_i32_arr(FILE *f, const char *k, const int32_t *vals, uint64_t n) {
+    w_str(f, k); w_u32(f, TRIPI_GGUF_TYPE_ARRAY); w_u32(f, TRIPI_GGUF_TYPE_INT32); w_u64(f, n);
+    for (uint64_t i = 0; i < n; i++) w_i32(f, vals[i]);
+}
+static void w_kv_f32_arr(FILE *f, const char *k, const float *vals, uint64_t n) {
+    w_str(f, k); w_u32(f, TRIPI_GGUF_TYPE_ARRAY); w_u32(f, TRIPI_GGUF_TYPE_FLOAT32); w_u64(f, n);
+    for (uint64_t i = 0; i < n; i++) w_f32(f, vals[i]);
+}
+static void w_kv_str_arr(FILE *f, const char *k, const char *const *vals, uint64_t n) {
+    w_str(f, k); w_u32(f, TRIPI_GGUF_TYPE_ARRAY); w_u32(f, TRIPI_GGUF_TYPE_STRING); w_u64(f, n);
+    for (uint64_t i = 0; i < n; i++) w_str(f, vals[i]);
+}
+
+typedef struct {
+    char     name[128];
+    uint32_t ndims;
+    uint64_t dims[4];
+    float   *data;
+    size_t   n_elems;
+    uint64_t offset;
+} GgufTensorSpec;
+
+static uint64_t g_rng = 0x123456789abcdef0ULL;
+static float next_f32(float scale, float bias) {
+    g_rng += 0x9e3779b97f4a7c15ULL;
+    uint64_t z = g_rng;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    z = z ^ (z >> 31);
+    float u = (float)((double)(z >> 11) * (1.0 / 9007199254740992.0)) * 2.0f - 1.0f;
+    return bias + u * scale;
+}
+
+static void add_gguf_tensor(GgufTensorSpec *arr, int *n, const char *name,
+                            uint32_t ndims, uint64_t d0, uint64_t d1, uint64_t d2,
+                            float scale, float bias) {
+    GgufTensorSpec *t = &arr[(*n)++];
+    memset(t, 0, sizeof(*t));
+    snprintf(t->name, sizeof(t->name), "%s", name);
+    t->ndims = ndims;
+    t->dims[0] = d0;
+    t->dims[1] = d1;
+    t->dims[2] = d2;
+    size_t ne = (size_t)d0;
+    if (ndims >= 2) ne *= (size_t)d1;
+    if (ndims >= 3) ne *= (size_t)d2;
+    t->n_elems = ne;
+    t->data = (float *)malloc(ne * sizeof(float));
+    CHECK(t->data != NULL, "OOM synth gguf tensor %s", name);
+    for (size_t i = 0; i < ne; i++) t->data[i] = next_f32(scale, bias);
+}
+
+static void write_synthetic_cascade3_gguf(const char *path) {
+    const uint32_t H = 16, V = 32, NL = 3;
+    const uint32_t NH = 2, NKV = 1, HD = 8, ROPE_DIM = 4;
+    const uint32_t SSM_INNER = 16, SSM_NH = 2, SSM_STATE = 4, SSM_CONV = 4, SSM_GRP = 1;
+    const uint32_t NE = 4, TOPK = 2, MOE_FF = 16, SH_FF = 16;
+    const uint32_t CONV_DIM = SSM_INNER + 2 * SSM_GRP * SSM_STATE; /* 16 + 8 = 24 */
+    const uint32_t SSM_IN_DIM = SSM_INNER + CONV_DIM + SSM_NH;     /* 16 + 24 + 2 = 42 */
+
+    static const char *const VOCAB[32] = {
+        "<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>",
+        "</think>", "<tool_call>", "</tool_call>", "hello",
+        " world", "!", " the", " cat", " sat", " on", " mat", ".",
+        "A", "B", "C", "D", "E", "F", "G", "H",
+        "0", "1", "2", "3", "4", "5", "\n", " "
+    };
+    float tok_scores[32];
+    int32_t tok_types[32];
+    for (int i = 0; i < 32; i++) {
+        tok_scores[i] = -(float)i;
+        tok_types[i] = (i < 7) ? 3 : 1; /* control tokens for 0..6 */
+    }
+
+    GgufTensorSpec ts[64];
+    int nt = 0;
+    add_gguf_tensor(ts, &nt, "token_embd.weight", 2, H, V, 0, 0.1f, 0.0f);
+    add_gguf_tensor(ts, &nt, "output_norm.weight", 1, H, 0, 0, 0.02f, 1.0f);
+    add_gguf_tensor(ts, &nt, "output.weight", 2, H, V, 0, 0.1f, 0.0f);
+
+    /* Layer 0: Mamba-2 ('M') */
+    add_gguf_tensor(ts, &nt, "blk.0.attn_norm.weight", 1, H, 0, 0, 0.02f, 1.0f);
+    add_gguf_tensor(ts, &nt, "blk.0.ssm_in.weight", 2, H, SSM_IN_DIM, 0, 0.08f, 0.0f);
+    add_gguf_tensor(ts, &nt, "blk.0.ssm_out.weight", 2, SSM_INNER, H, 0, 0.08f, 0.0f);
+    add_gguf_tensor(ts, &nt, "blk.0.ssm_conv1d.weight", 2, SSM_CONV, CONV_DIM, 0, 0.08f, 0.0f);
+    add_gguf_tensor(ts, &nt, "blk.0.ssm_conv1d.bias", 1, CONV_DIM, 0, 0, 0.01f, 0.0f);
+    add_gguf_tensor(ts, &nt, "blk.0.ssm_dt.bias", 1, SSM_NH, 0, 0, 0.05f, 0.1f);
+    add_gguf_tensor(ts, &nt, "blk.0.ssm_a", 1, SSM_NH, 0, 0, 0.05f, -0.5f);
+    add_gguf_tensor(ts, &nt, "blk.0.ssm_d", 1, SSM_NH, 0, 0, 0.02f, 1.0f);
+    add_gguf_tensor(ts, &nt, "blk.0.ssm_norm.weight", 1, SSM_INNER, 0, 0, 0.02f, 1.0f);
+
+    /* Layer 1: Sparse ReLU2 MoE ('E') */
+    add_gguf_tensor(ts, &nt, "blk.1.attn_norm.weight", 1, H, 0, 0, 0.02f, 1.0f);
+    add_gguf_tensor(ts, &nt, "blk.1.ffn_gate_inp.weight", 2, H, NE, 0, 0.1f, 0.0f);
+    add_gguf_tensor(ts, &nt, "blk.1.exp_probs_b.bias", 1, NE, 0, 0, 0.02f, 0.0f);
+    add_gguf_tensor(ts, &nt, "blk.1.ffn_up_exps.weight", 3, H, MOE_FF, NE, 0.08f, 0.0f);
+    add_gguf_tensor(ts, &nt, "blk.1.ffn_down_exps.weight", 3, MOE_FF, H, NE, 0.08f, 0.0f);
+    add_gguf_tensor(ts, &nt, "blk.1.ffn_up_shexp.weight", 2, H, SH_FF, 0, 0.08f, 0.0f);
+    add_gguf_tensor(ts, &nt, "blk.1.ffn_down_shexp.weight", 2, SH_FF, H, 0, 0.08f, 0.0f);
+
+    /* Layer 2: Partial-RoPE GQA Attention ('*') */
+    add_gguf_tensor(ts, &nt, "blk.2.attn_norm.weight", 1, H, 0, 0, 0.02f, 1.0f);
+    add_gguf_tensor(ts, &nt, "blk.2.attn_q.weight", 2, H, NH * HD, 0, 0.08f, 0.0f);
+    add_gguf_tensor(ts, &nt, "blk.2.attn_k.weight", 2, H, NKV * HD, 0, 0.08f, 0.0f);
+    add_gguf_tensor(ts, &nt, "blk.2.attn_v.weight", 2, H, NKV * HD, 0, 0.08f, 0.0f);
+    add_gguf_tensor(ts, &nt, "blk.2.attn_output.weight", 2, NH * HD, H, 0, 0.08f, 0.0f);
+
+    uint64_t off = 0;
+    for (int i = 0; i < nt; i++) {
+        ts[i].offset = off;
+        uint64_t nb = (uint64_t)ts[i].n_elems * 4u;
+        off += (nb + 31u) & ~31ULL;
+    }
+
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL, "fopen %s", path);
+    fwrite("GGUF", 1, 4, f);
+    w_u32(f, 3);
+    w_u64(f, (uint64_t)nt);
+    w_u64(f, 27); /* KV count */
+
+    const uint32_t kv_heads[3] = { 0, 0, NKV };
+    const uint32_t ff_lens[3]  = { 0, MOE_FF, 0 };
+
+    w_kv_str(f, "general.architecture", "nemotron_h_moe");
+    w_kv_u32(f, "nemotron_h_moe.block_count", NL);
+    w_kv_u32(f, "nemotron_h_moe.embedding_length", H);
+    w_kv_u32(f, "nemotron_h_moe.vocab_size", V);
+    w_kv_u32(f, "nemotron_h_moe.context_length", 256);
+    w_kv_f32(f, "nemotron_h_moe.attention.layer_norm_rms_epsilon", 1e-5f);
+    w_kv_u32(f, "nemotron_h_moe.attention.head_count", NH);
+    w_kv_u32_arr(f, "nemotron_h_moe.attention.head_count_kv", kv_heads, 3);
+    w_kv_u32(f, "nemotron_h_moe.attention.key_length", HD);
+    w_kv_u32(f, "nemotron_h_moe.rope.dimension_count", ROPE_DIM);
+    w_kv_f32(f, "nemotron_h_moe.rope.freq_base", 10000.0f);
+    w_kv_u32(f, "nemotron_h_moe.ssm.conv_kernel", SSM_CONV);
+    w_kv_u32(f, "nemotron_h_moe.ssm.state_size", SSM_STATE);
+    w_kv_u32(f, "nemotron_h_moe.ssm.group_count", SSM_GRP);
+    w_kv_u32(f, "nemotron_h_moe.ssm.inner_size", SSM_INNER);
+    w_kv_u32(f, "nemotron_h_moe.ssm.time_step_rank", SSM_NH);
+    w_kv_u32(f, "nemotron_h_moe.expert_count", NE);
+    w_kv_u32(f, "nemotron_h_moe.expert_used_count", TOPK);
+    w_kv_u32_arr(f, "nemotron_h_moe.feed_forward_length", ff_lens, 3);
+    w_kv_u32(f, "nemotron_h_moe.expert_feed_forward_length", MOE_FF);
+    w_kv_u32(f, "nemotron_h_moe.expert_shared_feed_forward_length", SH_FF);
+    w_kv_str(f, "tokenizer.ggml.model", "gpt2");
+    w_kv_str_arr(f, "tokenizer.ggml.tokens", VOCAB, 32);
+    w_kv_f32_arr(f, "tokenizer.ggml.scores", tok_scores, 32);
+    w_kv_i32_arr(f, "tokenizer.ggml.token_type", tok_types, 32);
+    w_kv_u32(f, "tokenizer.ggml.bos_token_id", 1);
+    w_kv_u32(f, "tokenizer.ggml.eos_token_id", 2);
+
+    for (int i = 0; i < nt; i++) {
+        w_str(f, ts[i].name);
+        w_u32(f, ts[i].ndims);
+        for (uint32_t d = 0; d < ts[i].ndims; d++) w_u64(f, ts[i].dims[d]);
+        w_u32(f, 0); /* GGML_TYPE_F32 */
+        w_u64(f, ts[i].offset);
+    }
+
+    long pos = ftell(f);
+    long pad = (32 - (pos % 32)) % 32;
+    for (long p = 0; p < pad; p++) fputc(0, f);
+
+    uint8_t zpad[32] = {0};
+    for (int i = 0; i < nt; i++) {
+        fwrite(ts[i].data, sizeof(float), ts[i].n_elems, f);
+        size_t nb = ts[i].n_elems * 4u;
+        size_t rem = (32u - (nb % 32u)) % 32u;
+        if (rem) fwrite(zpad, 1, rem, f);
+        free(ts[i].data);
+    }
+    fclose(f);
+}
+
+/* ============================================================================
+ * 2. Synthetic Ideogram 4 Safetensors Fixture Writer (DiT + FLUX.2 KL VAE)
+ * ============================================================================ */
+
+typedef struct {
+    char     name[128];
+    int      ndims;
+    uint64_t dims[4];
+    float   *data;
+    size_t   nbytes;
+} StSpec;
+
+static void add_st_f32(StSpec *arr, int *n, const char *name,
+                       int ndims, uint64_t d0, uint64_t d1, uint64_t d2, uint64_t d3,
+                       float scale, float bias) {
+    StSpec *e = &arr[(*n)++];
+    memset(e, 0, sizeof(*e));
+    snprintf(e->name, sizeof(e->name), "%s", name);
+    e->ndims = ndims;
+    e->dims[0] = d0; e->dims[1] = d1; e->dims[2] = d2; e->dims[3] = d3;
+    size_t ne = (size_t)d0;
+    if (ndims >= 2) ne *= (size_t)d1;
+    if (ndims >= 3) ne *= (size_t)d2;
+    if (ndims >= 4) ne *= (size_t)d3;
+    e->nbytes = ne * sizeof(float);
+    e->data = (float *)malloc(e->nbytes);
+    CHECK(e->data != NULL, "OOM st tensor %s", name);
+    for (size_t i = 0; i < ne; i++) e->data[i] = next_f32(scale, bias);
+}
+
+static void write_st_file(const char *path, StSpec *entries, int n) {
+    char *hdr = (char *)malloc(65536u);
+    CHECK(hdr != NULL, "OOM hdr");
+    size_t hp = 0;
+    hp += (size_t)snprintf(hdr + hp, 65536u - hp, "{");
+    size_t data_off = 0;
+    for (int i = 0; i < n; i++) {
+        StSpec *e = &entries[i];
+        hp += (size_t)snprintf(hdr + hp, 65536u - hp, "%s\"%s\":{\"dtype\":\"F32\",\"shape\":[",
+                               i ? "," : "", e->name);
+        for (int d = 0; d < e->ndims; d++) {
+            hp += (size_t)snprintf(hdr + hp, 65536u - hp, "%s%llu",
+                                   d ? "," : "", (unsigned long long)e->dims[d]);
+        }
+        hp += (size_t)snprintf(hdr + hp, 65536u - hp, "],\"data_offsets\":[%zu,%zu]}",
+                               data_off, data_off + e->nbytes);
+        data_off += e->nbytes;
+    }
+    hp += (size_t)snprintf(hdr + hp, 65536u - hp, "}");
+
+    FILE *fp = fopen(path, "wb");
+    CHECK(fp != NULL, "fopen %s", path);
+    uint64_t hdr_len = (uint64_t)hp;
+    CHECK(fwrite(&hdr_len, 8, 1, fp) == 1, "write hdr len");
+    CHECK(fwrite(hdr, 1, hp, fp) == hp, "write hdr");
+    for (int i = 0; i < n; i++) {
+        CHECK(fwrite(entries[i].data, 1, entries[i].nbytes, fp) == entries[i].nbytes, "write tensor");
+        free(entries[i].data);
+    }
+    fclose(fp);
+    free(hdr);
+}
+
+static void add_vae_gn(StSpec *arr, int *n, const char *pfx, int ch) {
+    char k[128];
+    snprintf(k, sizeof(k), "%s.weight", pfx); add_st_f32(arr, n, k, 1, (uint64_t)ch, 0, 0, 0, 0.01f, 1.0f);
+    snprintf(k, sizeof(k), "%s.bias",   pfx); add_st_f32(arr, n, k, 1, (uint64_t)ch, 0, 0, 0, 0.01f, 0.0f);
+}
+
+static void add_vae_conv(StSpec *arr, int *n, const char *pfx, int cout, int cin, int ks) {
+    char k[128];
+    snprintf(k, sizeof(k), "%s.weight", pfx);
+    add_st_f32(arr, n, k, 4, (uint64_t)cout, (uint64_t)cin, (uint64_t)ks, (uint64_t)ks, 0.05f, 0.0f);
+    snprintf(k, sizeof(k), "%s.bias", pfx);
+    add_st_f32(arr, n, k, 1, (uint64_t)cout, 0, 0, 0, 0.01f, 0.0f);
+}
+
+static void add_vae_resblock(StSpec *arr, int *n, const char *pfx, int cin, int cout) {
+    char k[128];
+    snprintf(k, sizeof(k), "%s.norm1", pfx); add_vae_gn(arr, n, k, cin);
+    snprintf(k, sizeof(k), "%s.conv1", pfx); add_vae_conv(arr, n, k, cout, cin, 3);
+    snprintf(k, sizeof(k), "%s.norm2", pfx); add_vae_gn(arr, n, k, cout);
+    snprintf(k, sizeof(k), "%s.conv2", pfx); add_vae_conv(arr, n, k, cout, cout, 3);
+    if (cin != cout) {
+        snprintf(k, sizeof(k), "%s.nin_shortcut", pfx);
+        add_vae_conv(arr, n, k, cout, cin, 1);
+    }
+}
+
+static void write_synthetic_ideogram4_dir(const char *dir) {
+    char p[2048];
+    CHECK(mkdir(dir, 0755) == 0 || errno == EEXIST, "mkdir %s", dir);
+    snprintf(p, sizeof(p), "%s/transformer", dir);
+    CHECK(mkdir(p, 0755) == 0 || errno == EEXIST, "mkdir transformer");
+    snprintf(p, sizeof(p), "%s/vae", dir);
+    CHECK(mkdir(p, 0755) == 0 || errno == EEXIST, "mkdir vae");
+
+    /* Write ideogram4_config.json */
+    snprintf(p, sizeof(p), "%s/ideogram4_config.json", dir);
+    FILE *cf = fopen(p, "wb");
+    CHECK(cf != NULL, "fopen ideogram4_config.json");
+    fprintf(cf,
+        "{\n"
+        "  \"emb_dim\": 16,\n"
+        "  \"num_layers\": 1,\n"
+        "  \"num_heads\": 2,\n"
+        "  \"intermediate_size\": 32,\n"
+        "  \"adaln_dim\": 8,\n"
+        "  \"ae_channels\": 4,\n"
+        "  \"patch_size\": 2,\n"
+        "  \"in_channels\": 16,\n"
+        "  \"ae_scale_factor\": 8,\n"
+        "  \"qwen_hidden_size\": 8,\n"
+        "  \"num_activation_layers\": 2,\n"
+        "  \"llm_features_dim\": 16,\n"
+        "  \"mrope_section\": [2, 1, 1],\n"
+        "  \"vae_ch\": 4,\n"
+        "  \"vae_ch_mult\": [1, 1, 1, 1],\n"
+        "  \"vae_num_res_blocks\": 1,\n"
+        "  \"vae_num_groups\": 2\n"
+        "}\n");
+    fclose(cf);
+
+    /* Write transformer/model.safetensors */
+    StSpec dit_e[64];
+    int nd = 0;
+    add_st_f32(dit_e, &nd, "input_proj.weight", 2, 16, 16, 0, 0, 0.05f, 0.0f);
+    add_st_f32(dit_e, &nd, "input_proj.bias", 1, 16, 0, 0, 0, 0.01f, 0.0f);
+    add_st_f32(dit_e, &nd, "llm_cond_norm.weight", 1, 16, 0, 0, 0, 0.01f, 1.0f);
+    add_st_f32(dit_e, &nd, "llm_cond_proj.weight", 2, 16, 16, 0, 0, 0.05f, 0.0f);
+    add_st_f32(dit_e, &nd, "llm_cond_proj.bias", 1, 16, 0, 0, 0, 0.01f, 0.0f);
+    add_st_f32(dit_e, &nd, "t_embedding.mlp_in.weight", 2, 16, 16, 0, 0, 0.05f, 0.0f);
+    add_st_f32(dit_e, &nd, "t_embedding.mlp_in.bias", 1, 16, 0, 0, 0, 0.01f, 0.0f);
+    add_st_f32(dit_e, &nd, "t_embedding.mlp_out.weight", 2, 16, 16, 0, 0, 0.05f, 0.0f);
+    add_st_f32(dit_e, &nd, "t_embedding.mlp_out.bias", 1, 16, 0, 0, 0, 0.01f, 0.0f);
+    add_st_f32(dit_e, &nd, "adaln_proj.weight", 2, 8, 16, 0, 0, 0.05f, 0.0f);
+    add_st_f32(dit_e, &nd, "adaln_proj.bias", 1, 8, 0, 0, 0, 0.01f, 0.0f);
+    add_st_f32(dit_e, &nd, "embed_image_indicator.weight", 2, 2, 16, 0, 0, 0.02f, 0.0f);
+
+    add_st_f32(dit_e, &nd, "layers.0.attention.qkv.weight", 2, 48, 16, 0, 0, 0.05f, 0.0f);
+    add_st_f32(dit_e, &nd, "layers.0.attention.norm_q.weight", 1, 8, 0, 0, 0, 0.01f, 1.0f);
+    add_st_f32(dit_e, &nd, "layers.0.attention.norm_k.weight", 1, 8, 0, 0, 0, 0.01f, 1.0f);
+    add_st_f32(dit_e, &nd, "layers.0.attention.o.weight", 2, 16, 16, 0, 0, 0.05f, 0.0f);
+    add_st_f32(dit_e, &nd, "layers.0.feed_forward.w1.weight", 2, 32, 16, 0, 0, 0.05f, 0.0f);
+    add_st_f32(dit_e, &nd, "layers.0.feed_forward.w2.weight", 2, 16, 32, 0, 0, 0.05f, 0.0f);
+    add_st_f32(dit_e, &nd, "layers.0.feed_forward.w3.weight", 2, 32, 16, 0, 0, 0.05f, 0.0f);
+    add_st_f32(dit_e, &nd, "layers.0.attention_norm1.weight", 1, 16, 0, 0, 0, 0.01f, 1.0f);
+    add_st_f32(dit_e, &nd, "layers.0.attention_norm2.weight", 1, 16, 0, 0, 0, 0.01f, 1.0f);
+    add_st_f32(dit_e, &nd, "layers.0.ffn_norm1.weight", 1, 16, 0, 0, 0, 0.01f, 1.0f);
+    add_st_f32(dit_e, &nd, "layers.0.ffn_norm2.weight", 1, 16, 0, 0, 0, 0.01f, 1.0f);
+    add_st_f32(dit_e, &nd, "layers.0.adaln_modulation.weight", 2, 64, 8, 0, 0, 0.02f, 0.0f);
+    add_st_f32(dit_e, &nd, "layers.0.adaln_modulation.bias", 1, 64, 0, 0, 0, 0.01f, 0.0f);
+
+    add_st_f32(dit_e, &nd, "final_layer.adaln_modulation.weight", 2, 16, 8, 0, 0, 0.02f, 0.0f);
+    add_st_f32(dit_e, &nd, "final_layer.adaln_modulation.bias", 1, 16, 0, 0, 0, 0.01f, 0.0f);
+    add_st_f32(dit_e, &nd, "final_layer.linear.weight", 2, 16, 16, 0, 0, 0.05f, 0.0f);
+    add_st_f32(dit_e, &nd, "final_layer.linear.bias", 1, 16, 0, 0, 0, 0.01f, 0.0f);
+
+    snprintf(p, sizeof(p), "%s/transformer/model.safetensors", dir);
+    write_st_file(p, dit_e, nd);
+
+    /* Write vae/diffusion_pytorch_model.safetensors (ae_channels=4, vae_ch=4, ch_mult=[1,1,1,1], res=1) */
+    StSpec vae_e[256];
+    int nv = 0;
+    add_vae_conv(vae_e, &nv, "decoder.post_quant_conv", 4, 4, 1);
+    add_vae_conv(vae_e, &nv, "decoder.conv_in", 4, 4, 3);
+    add_vae_resblock(vae_e, &nv, "decoder.mid.block_1", 4, 4);
+    add_vae_gn(vae_e, &nv, "decoder.mid.attn_1.norm", 4);
+    add_vae_conv(vae_e, &nv, "decoder.mid.attn_1.q", 4, 4, 1);
+    add_vae_conv(vae_e, &nv, "decoder.mid.attn_1.k", 4, 4, 1);
+    add_vae_conv(vae_e, &nv, "decoder.mid.attn_1.v", 4, 4, 1);
+    add_vae_conv(vae_e, &nv, "decoder.mid.attn_1.proj_out", 4, 4, 1);
+    add_vae_resblock(vae_e, &nv, "decoder.mid.block_2", 4, 4);
+
+    for (int lv = 3; lv >= 0; lv--) {
+        for (int b = 0; b < 2; b++) {
+            char bp[128];
+            snprintf(bp, sizeof(bp), "decoder.up.%d.block.%d", lv, b);
+            add_vae_resblock(vae_e, &nv, bp, 4, 4);
+        }
+        if (lv != 0) {
+            char up[128];
+            snprintf(up, sizeof(up), "decoder.up.%d.upsample.conv", lv);
+            add_vae_conv(vae_e, &nv, up, 4, 4, 3);
+        }
+    }
+    add_vae_gn(vae_e, &nv, "decoder.norm_out", 4);
+    add_vae_conv(vae_e, &nv, "decoder.conv_out", 3, 4, 3);
+
+    snprintf(p, sizeof(p), "%s/vae/diffusion_pytorch_model.safetensors", dir);
+    write_st_file(p, vae_e, nv);
+}
+
+/* ============================================================================
+ * 3. Socketpair HTTP Helper for Ollama & /v1/images/generations E2E
+ * ============================================================================ */
+
+typedef struct {
+    TriPiHttpRouter *router;
+    int              fd;
+} HttpDispatchArg;
+
+static void *http_dispatch_thread(void *arg) {
+    HttpDispatchArg *a = (HttpDispatchArg *)arg;
+    (void)tripi_http_dispatch_fd(a->router, a->fd);
+    shutdown(a->fd, SHUT_WR);
+    close(a->fd);
+    return NULL;
+}
+
+static char *send_http_req(TriPiHttpRouter *router, const char *raw_req, size_t *out_len) {
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair");
+    HttpDispatchArg arg = { router, sv[1] };
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, http_dispatch_thread, &arg) == 0, "pthread_create");
+
+    size_t rlen = strlen(raw_req);
+    size_t sent = 0;
+    while (sent < rlen) {
+        ssize_t n = send(sv[0], raw_req + sent, rlen - sent, 0);
+        CHECK(n > 0, "send");
+        sent += (size_t)n;
+    }
+
+    size_t cap = 8192, len = 0;
+    char *buf = (char *)malloc(cap);
+    CHECK(buf != NULL, "OOM resp");
+    for (;;) {
+        if (len + 4096 >= cap) {
+            cap *= 2;
+            buf = (char *)realloc(buf, cap);
+            CHECK(buf != NULL, "OOM realloc");
+        }
+        ssize_t n = recv(sv[0], buf + len, cap - len - 1, 0);
+        if (n <= 0) break;
+        len += (size_t)n;
+    }
+    buf[len] = '\0';
+    close(sv[0]);
+    pthread_join(th, NULL);
+    if (out_len) *out_len = len;
+    return buf;
+}
+
+/* ============================================================================
+ * 4. Mock Ollama Backend for nemotron_h_moe <think>/<tool_call> E2E
+ * ============================================================================ */
+
+typedef struct {
+    const char *reply_text;
+    bool        emitted;
+    int         pipe_fds[2];
+} MockNhHandle;
+
+typedef struct {
+    const char *reply_text;
+} MockNhBackend;
+
+static void mock_nh_get_info(void *user, TriPiOllamaModelInfo *out) {
+    (void)user;
+    memset(out, 0, sizeof(*out));
+    snprintf(out->model_name, sizeof(out->model_name), "nemotron-cascade-3-30b-a3b");
+    snprintf(out->arch, sizeof(out->arch), "nemotron_h_moe");
+    snprintf(out->active_template, sizeof(out->active_template), "qwen35");
+    out->tmax = 8192;
+    out->has_tools = true;
+}
+
+static int mock_nh_submit(void *user, const TriPiOllamaGenReq *req,
+                          TriPiOllamaSubmitOut *out, int *err_status,
+                          char *err_msg, size_t err_cap) {
+    (void)err_status; (void)err_msg; (void)err_cap;
+    MockNhBackend *b = (MockNhBackend *)user;
+    MockNhHandle *h = (MockNhHandle *)calloc(1, sizeof(*h));
+    CHECK(h != NULL, "OOM MockNhHandle");
+    h->reply_text = b->reply_text;
+    h->pipe_fds[0] = -1;
+    h->pipe_fds[1] = -1;
+    if (req->stream) {
+        CHECK(pipe(h->pipe_fds) == 0, "pipe");
+        char one = 1;
+        CHECK(write(h->pipe_fds[1], &one, 1) == 1, "wake write");
+    }
+    out->handle          = h;
+    out->req_seq         = 1;
+    out->parse_tools     = (req->jtools != NULL);
+    out->starts_in_think = req->enable_thinking;
+    out->glimmer_mode    = false;
+    return 0;
+}
+
+static int mock_nh_wake_fd(void *user, void *handle) {
+    (void)user;
+    MockNhHandle *h = (MockNhHandle *)handle;
+    return h->pipe_fds[0];
+}
+
+static int mock_nh_drain_chunks(void *user, void *handle, TriPiSseChunkCb on_chunk, void *cb_user) {
+    (void)user;
+    MockNhHandle *h = (MockNhHandle *)handle;
+    if (!h->emitted && h->reply_text) {
+        size_t len = strlen(h->reply_text);
+        int count = 0;
+        for (size_t i = 0; i < len; i += 5) {
+            size_t chunk = (len - i > 5) ? 5 : (len - i);
+            on_chunk((int32_t)i, h->reply_text + i, chunk, cb_user);
+            count++;
+        }
+        h->emitted = true;
+        return count;
+    }
+    return -1;
+}
+
+static bool mock_nh_is_done(void *user, void *handle) {
+    (void)user;
+    MockNhHandle *h = (MockNhHandle *)handle;
+    return h->emitted;
+}
+
+static bool mock_nh_was_cancelled(void *user, void *handle) {
+    (void)user; (void)handle;
+    return false;
+}
+
+static void mock_nh_cancel(void *user, void *handle, const char *reason) {
+    (void)user; (void)handle; (void)reason;
+}
+
+static int mock_nh_wait_done(void *user, void *handle, char **out_text,
+                             size_t *out_len, TriPiGenStats *out_st) {
+    (void)user;
+    MockNhHandle *h = (MockNhHandle *)handle;
+    if (out_text) *out_text = strdup(h->reply_text ? h->reply_text : "");
+    if (out_len)  *out_len  = h->reply_text ? strlen(h->reply_text) : 0u;
+    if (out_st) {
+        memset(out_st, 0, sizeof(*out_st));
+        out_st->prompt_tokens = 8;
+        out_st->generated_tokens = 12;
+        snprintf(out_st->finish_reason, sizeof(out_st->finish_reason), "stop");
+    }
+    return 0;
+}
+
+static void mock_nh_release(void *user, void *handle) {
+    (void)user;
+    MockNhHandle *h = (MockNhHandle *)handle;
+    if (!h) return;
+    if (h->pipe_fds[0] >= 0) close(h->pipe_fds[0]);
+    if (h->pipe_fds[1] >= 0) close(h->pipe_fds[1]);
+    free(h);
+}
+
+/* ============================================================================
+ * 5. Mock /v1/images/generations Route Handler (exact tripi_server.c Ideogram 4 path)
+ * ============================================================================ */
+
+typedef struct {
+    TriPiHttpTransport *tp;
+    const char         *model_dir;
+} I4RouteCtx;
+
+static void route_i4_images(int fd, const TriPiHttpReq *req, void *user) {
+    I4RouteCtx *rc = (I4RouteCtx *)user;
+    TriPiJson *body = tripi_json_parse(req->body, req->body_len);
+    CHECK(body != NULL && body->type == TRIPI_JSON_OBJECT, "parse images JSON");
+    const char *prompt = tripi_json_get_str(body, "prompt", "");
+    int w = (int)tripi_json_get_i64(body, "width", 16);
+    int h = (int)tripi_json_get_i64(body, "height", 16);
+    int steps = (int)tripi_json_get_i64(body, "steps", 2);
+
+    TriPiIdeogram4GenConfig gcfg;
+    tripi_i4_gen_config_preset(&gcfg, TRIPI_I4_PRESET_DEFAULT_20);
+    gcfg.width = w;
+    gcfg.height = h;
+    gcfg.num_steps = steps;
+    gcfg.seed = 42;
+    gcfg.n_threads = 1;
+
+    uint8_t *png = NULL;
+    size_t png_len = 0;
+    TriPiIdeogram4Stats st;
+    char err[256] = {0};
+    int grc = tripi_i4_generate_png(rc->model_dir, prompt, &gcfg, &png, &png_len, &st, err, sizeof(err));
+    tripi_json_free(body);
+    CHECK(grc == 0 && png != NULL && png_len > 8, "tripi_i4_generate_png failed: %s", err);
+    CHECK(memcmp(png, "\x89PNG\r\n\x1a\n", 8) == 0, "valid PNG signature");
+
+    size_t b64_len = 0;
+    char *b64 = tripi_base64_encode(png, png_len, &b64_len);
+    free(png);
+    CHECK(b64 != NULL && b64_len > 16, "base64 encode");
+
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, b64_len + 256u);
+    tripi_jb_puts(&jb, "{\"created\":1,\"data\":[{\"b64_json\":\"");
+    tripi_jb_raw(&jb, b64, b64_len);
+    tripi_jb_printf(&jb, "\"}],\"tripi_stats\":{\"backend\":\"ideogram4\",\"steps_executed\":%d}}",
+                    st.steps_executed);
+    free(b64);
+
+    tripi_http_send_json(rc->tp, fd, 200, "OK", jb.buf, jb.len);
+    tripi_jb_free(&jb);
+}
+
+/* ============================================================================
+ * 6. Test Suites
+ * ============================================================================ */
+
+static void test_registry_and_routing(void) {
+    TriPiArchProbe p;
+    memset(&p, 0, sizeof(p));
+    p.arch = "nemotron_h_moe";
+    const TriPiArchDescriptor *d = tripi_registry_find(&p);
+    CHECK(d != NULL && strcmp(d->name, "nemotron_h_moe") == 0, "nemotron_h_moe registry lookup");
+    CHECK(d->family == TRIPI_FAMILY_NEMOTRON_H, "nemotron_h_moe family == TRIPI_FAMILY_NEMOTRON_H");
+    CHECK((d->caps & TRIPI_CAP_STANDALONE) == 0, "nemotron_h_moe must NOT have TRIPI_CAP_STANDALONE");
+    CHECK((d->caps & TRIPI_CAP_PREFILL) != 0 && (d->caps & TRIPI_CAP_STEP) != 0 &&
+          (d->caps & TRIPI_CAP_BODY_STEP) != 0 && (d->caps & TRIPI_CAP_LOGITS) != 0 &&
+          (d->caps & TRIPI_CAP_RECURRENT) != 0, "nemotron_h_moe caps");
+    CHECK(d->load != NULL, "nemotron_h_moe real loader hook");
+    CHECK(d->ops.destroy && d->ops.reset && d->ops.prefill && d->ops.step &&
+          d->ops.body_step && d->ops.logits, "nemotron_h_moe real ops vtable");
+
+    memset(&p, 0, sizeof(p));
+    p.arch = "ideogram4";
+    const TriPiArchDescriptor *di = tripi_registry_find(&p);
+    CHECK(di != NULL && strcmp(di->name, "ideogram4") == 0, "ideogram4 registry lookup");
+    CHECK((di->caps & TRIPI_CAP_STANDALONE) != 0 && di->load != NULL, "ideogram4 diagnostic loader");
+
+    CHECK(strcmp(tripi_chat_detect_template("nemotron_h_moe", NULL, NULL), "qwen35") == 0,
+          "nemotron_h_moe default template is qwen35");
+
+    TriPiToolRoute tr;
+    CHECK(tripi_tools_route("nemotron_h_moe", NULL, NULL, true, true, NULL, &tr) == 0, "tools route");
+    CHECK(tr.shell == TRIPI_TOOL_SHELL_QWEN35 && tr.format == TRIPI_TOOL_FMT_XML,
+          "nemotron_h_moe routes to XML tool calling");
+
+    printf("[PASS] test_registry_and_routing\n");
+    g_pass++;
+}
+
+static void test_cascade3_engine_e2e(const char *tmp_dir) {
+    char gguf_path[1024];
+    snprintf(gguf_path, sizeof(gguf_path), "%s/cascade3_mini.gguf", tmp_dir);
+    write_synthetic_cascade3_gguf(gguf_path);
+
+    TriPiEngineConfig cfg;
+    tripi_engine_config_default(&cfg);
+    cfg.gguf_path = gguf_path;
+    cfg.n_threads = 2;
+    cfg.tmax      = 64;
+    cfg.kv_type   = 1; /* Q8_0 */
+
+    TriPiEngine *eng = tripi_engine_create(&cfg);
+    CHECK(eng != NULL, "tripi_engine_create failed on synthetic nemotron_h_moe GGUF");
+
+    TriPiEngineInfo info;
+    tripi_engine_info(eng, &info);
+    CHECK(info.family == TRIPI_FAMILY_NEMOTRON_H, "info.family == TRIPI_FAMILY_NEMOTRON_H");
+    CHECK(strcmp(info.arch, "nemotron_h_moe") == 0, "info.arch");
+    CHECK(info.nl == 3 && info.H == 16 && info.vocab == 32, "info dims");
+    CHECK(info.has_recurrent, "info.has_recurrent");
+    CHECK(strcmp(info.default_template, "qwen35") == 0, "info.default_template");
+
+    /* Low-level prefill -> decode -> logits parity */
+    const int32_t prompt[4] = { 1, 7, 8, 9 };
+    float h_buf[16];
+    int32_t t0 = -1, t1 = -1;
+    CHECK(tripi_engine_prefill_ex(eng, prompt, 4, 0, true, h_buf, &t0) == 0, "prefill_ex");
+    CHECK(t0 >= 0 && t0 < 32, "prefill argmax in vocab");
+
+    float logits[32];
+    CHECK(tripi_engine_logits(eng, h_buf, logits) == 0, "logits after prefill");
+    int32_t best = 0;
+    for (int i = 0; i < 32; i++) {
+        CHECK(isfinite(logits[i]), "prefill logit finite");
+        if (logits[i] > logits[best]) best = i;
+    }
+    CHECK(best == t0, "prefill logits argmax matches prefill_ex");
+
+    CHECK(tripi_engine_step_ex(eng, t0, 4, h_buf, &t1) == 0, "step_ex");
+    CHECK(t1 >= 0 && t1 < 32, "step argmax in vocab");
+    CHECK(tripi_engine_logits(eng, h_buf, logits) == 0, "logits after step");
+    best = 0;
+    for (int i = 0; i < 32; i++) {
+        CHECK(isfinite(logits[i]), "step logit finite");
+        if (logits[i] > logits[best]) best = i;
+    }
+    CHECK(best == t1, "step logits argmax matches step_ex");
+
+    /* Reset & deterministic replay */
+    tripi_engine_reset(eng);
+    int32_t t0_r = -1, t1_r = -1;
+    CHECK(tripi_engine_prefill_ex(eng, prompt, 4, 0, true, h_buf, &t0_r) == 0, "replay prefill");
+    CHECK(tripi_engine_step_ex(eng, t0_r, 4, h_buf, &t1_r) == 0, "replay step");
+    CHECK(t0_r == t0 && t1_r == t1, "reset deterministic replay parity");
+
+    /* High-level tripi_engine_generate_ids (greedy + stochastic) */
+    TriPiGenParams gp;
+    tripi_gen_params_default(&gp);
+    gp.max_new = 6;
+    gp.temperature = 0.0f;
+    int32_t *out_ids = NULL;
+    int out_n = 0;
+    TriPiGenStats st;
+    CHECK(tripi_engine_generate_ids(eng, prompt, 4, &gp, NULL, NULL, &out_ids, &out_n, &st) == 0,
+          "generate_ids greedy");
+    CHECK(out_n >= 1 && out_n <= 6 && out_ids[0] == t0, "greedy gen first token matches prefill");
+    free(out_ids);
+
+    gp.temperature = 0.8f;
+    gp.top_k = 8;
+    gp.seed = 12345;
+    out_ids = NULL;
+    out_n = 0;
+    CHECK(tripi_engine_generate_ids(eng, prompt, 4, &gp, NULL, NULL, &out_ids, &out_n, &st) == 0,
+          "generate_ids stochastic");
+    CHECK(out_n >= 1 && out_n <= 6, "stochastic gen produced tokens");
+    free(out_ids);
+
+    tripi_engine_destroy(eng);
+    printf("[PASS] test_cascade3_engine_e2e\n");
+    g_pass++;
+}
+
+static void test_cascade3_ollama_xml_e2e(void) {
+    const char *payload =
+        "<think>\nLet me check Zurich weather.\n</think>\n"
+        "<tool_call>\n"
+        "<function=get_weather>\n"
+        "<parameter=city>\nZurich\n</parameter>\n"
+        "</function>\n"
+        "</tool_call>";
+
+    /* Direct tripi_nh_parse_response parity */
+    TriPiNhParsedResponse pr;
+    CHECK(tripi_nh_parse_response(payload, &pr) == 0, "tripi_nh_parse_response");
+    CHECK(pr.thinking && strstr(pr.thinking, "Zurich weather") != NULL, "nh thinking parsed");
+    CHECK(pr.n_tool_calls == 1 && strcmp(pr.tool_calls[0].function_name, "get_weather") == 0,
+          "nh tool_call parsed");
+    CHECK(pr.tool_calls[0].n_params == 1 &&
+          strcmp(pr.tool_calls[0].params[0].name, "city") == 0 &&
+          strcmp(pr.tool_calls[0].params[0].value, "Zurich") == 0, "nh tool param parsed");
+    tripi_nh_parsed_response_free(&pr);
+
+    /* Ollama /api/chat (non-streaming + streaming) and /api/generate (non-streaming + streaming) */
+    TriPiHttpTransport tp = { .shutdown_flag = NULL, .stop_efd = -1, .max_body_bytes = 1024u * 1024u, .api_key = NULL };
+    TriPiHttpRouter router;
+    tripi_http_router_init(&router, &tp);
+
+    MockNhBackend mb = { .reply_text = payload };
+    TriPiOllamaBackend ob;
+    memset(&ob, 0, sizeof(ob));
+    ob.get_model_info = mock_nh_get_info;
+    ob.submit         = mock_nh_submit;
+    ob.wake_fd        = mock_nh_wake_fd;
+    ob.drain_chunks   = mock_nh_drain_chunks;
+    ob.is_done        = mock_nh_is_done;
+    ob.was_cancelled  = mock_nh_was_cancelled;
+    ob.cancel         = mock_nh_cancel;
+    ob.wait_done      = mock_nh_wait_done;
+    ob.release        = mock_nh_release;
+
+    TriPiOllamaContext octx;
+    tripi_ollama_ctx_init(&octx, &tp, &ob, &mb);
+    tripi_ollama_register_routes(&router, &octx);
+
+    /* 1. POST /api/chat stream=false */
+    {
+        const char *body =
+            "{\"model\":\"nemotron-cascade-3-30b-a3b\",\"stream\":false,"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"Weather in Zurich?\"}]}";
+        char req[1024];
+        snprintf(req, sizeof(req),
+                 "POST /api/chat HTTP/1.1\r\nHost: localhost\r\nContent-Length: %zu\r\n\r\n%s",
+                 strlen(body), body);
+        size_t rlen = 0;
+        char *resp = send_http_req(&router, req, &rlen);
+        CHECK(strstr(resp, "200 OK") != NULL, "/api/chat non-stream 200");
+        CHECK(strstr(resp, "\"thinking\":\"Let me check Zurich weather.\"") != NULL,
+              "/api/chat non-stream thinking");
+        CHECK(strstr(resp, "\"get_weather\"") != NULL && strstr(resp, "\"Zurich\"") != NULL,
+              "/api/chat non-stream XML tool_call");
+        free(resp);
+    }
+
+    /* 2. POST /api/chat stream=true */
+    {
+        const char *body =
+            "{\"model\":\"nemotron-cascade-3-30b-a3b\",\"stream\":true,"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"Weather in Zurich?\"}]}";
+        char req[1024];
+        snprintf(req, sizeof(req),
+                 "POST /api/chat HTTP/1.1\r\nHost: localhost\r\nContent-Length: %zu\r\n\r\n%s",
+                 strlen(body), body);
+        size_t rlen = 0;
+        char *resp = send_http_req(&router, req, &rlen);
+        CHECK(strstr(resp, "application/x-ndjson") != NULL, "/api/chat stream ndjson");
+        CHECK(strstr(resp, "\"thinking\":") != NULL, "/api/chat stream thinking");
+        CHECK(strstr(resp, "\"get_weather\"") != NULL && strstr(resp, "\"Zurich\"") != NULL,
+              "/api/chat stream XML tool_call");
+        free(resp);
+    }
+
+    /* 3. POST /api/generate stream=false & stream=true */
+    mb.reply_text = "<think>\nReasoning step.\n</think>\nFinal answer 42.";
+    {
+        const char *body =
+            "{\"model\":\"nemotron-cascade-3-30b-a3b\",\"stream\":false,\"think\":true,\"prompt\":\"Hi\"}";
+        char req[1024];
+        snprintf(req, sizeof(req),
+                 "POST /api/generate HTTP/1.1\r\nHost: localhost\r\nContent-Length: %zu\r\n\r\n%s",
+                 strlen(body), body);
+        size_t rlen = 0;
+        char *resp = send_http_req(&router, req, &rlen);
+        CHECK(strstr(resp, "\"thinking\":\"Reasoning step.\"") != NULL, "/api/generate non-stream thinking");
+        CHECK(strstr(resp, "\"response\":\"Final answer 42.\"") != NULL, "/api/generate non-stream response");
+        free(resp);
+    }
+    {
+        const char *body =
+            "{\"model\":\"nemotron-cascade-3-30b-a3b\",\"stream\":true,\"think\":true,\"prompt\":\"Hi\"}";
+        char req[1024];
+        snprintf(req, sizeof(req),
+                 "POST /api/generate HTTP/1.1\r\nHost: localhost\r\nContent-Length: %zu\r\n\r\n%s",
+                 strlen(body), body);
+        size_t rlen = 0;
+        char *resp = send_http_req(&router, req, &rlen);
+        CHECK(strstr(resp, "\"thinking\":") != NULL && strstr(resp, "\"response\":") != NULL,
+              "/api/generate stream thinking + response");
+        free(resp);
+    }
+
+    tripi_ollama_ctx_destroy(&octx);
+    printf("[PASS] test_cascade3_ollama_xml_e2e\n");
+    g_pass++;
+}
+
+static void test_ideogram4_e2e(const char *tmp_dir) {
+    char i4_dir[1024], empty_dir[1024];
+    snprintf(i4_dir, sizeof(i4_dir), "%s/ideogram4_synth", tmp_dir);
+    snprintf(empty_dir, sizeof(empty_dir), "%s/ideogram4_empty", tmp_dir);
+    write_synthetic_ideogram4_dir(i4_dir);
+    CHECK(mkdir(empty_dir, 0755) == 0 || errno == EEXIST, "mkdir empty_dir");
+
+    /* Auto-detection (including negative check on Anima-shaped dir) */
+    char anima_dir[1024], anima_marker[2048];
+    snprintf(anima_dir, sizeof(anima_dir), "%s/anima_fake", tmp_dir);
+    CHECK(mkdir(anima_dir, 0755) == 0 || errno == EEXIST, "mkdir anima_dir");
+    snprintf(anima_marker, sizeof(anima_marker), "%s/Anima-Gem-2.9B-v2.safetensors", anima_dir);
+    FILE *af = fopen(anima_marker, "wb");
+    CHECK(af != NULL, "touch anima marker");
+    fclose(af);
+    CHECK(tripi_i4_is_model_dir(i4_dir), "tripi_i4_is_model_dir true on fixture");
+    CHECK(!tripi_i4_is_model_dir(anima_dir), "tripi_i4_is_model_dir false on Anima dir");
+    CHECK(!tripi_i4_is_model_dir(empty_dir), "tripi_i4_is_model_dir false on empty dir");
+
+    /* Clean diagnostic errors when weights are absent */
+    char err[256] = {0};
+    CHECK(tripi_i4_pipeline_load("/nonexistent/tripi_i4_missing", NULL, 1, err, sizeof(err)) == NULL,
+          "absent dir must fail cleanly");
+    CHECK(strstr(err, "not found") != NULL, "absent dir diagnostic message: %s", err);
+
+    err[0] = '\0';
+    CHECK(tripi_i4_pipeline_load(empty_dir, NULL, 1, err, sizeof(err)) == NULL,
+          "empty dir missing weights must fail cleanly");
+    CHECK(strstr(err, "missing") != NULL, "missing weights diagnostic message: %s", err);
+
+    /* Direct tripi_i4_generate_png E2E */
+    TriPiIdeogram4GenConfig gcfg;
+    tripi_i4_gen_config_preset(&gcfg, TRIPI_I4_PRESET_DEFAULT_20);
+    gcfg.width = 16;
+    gcfg.height = 16;
+    gcfg.num_steps = 2;
+    gcfg.seed = 7;
+    gcfg.n_threads = 1;
+    uint8_t *png = NULL;
+    size_t png_len = 0;
+    TriPiIdeogram4Stats st;
+    err[0] = '\0';
+    CHECK(tripi_i4_generate_png(i4_dir, "neon cyberpunk orange", &gcfg, &png, &png_len, &st, err, sizeof(err)) == 0,
+          "tripi_i4_generate_png: %s", err);
+    CHECK(png != NULL && png_len > 32 && memcmp(png, "\x89PNG\r\n\x1a\n", 8) == 0, "valid PNG output");
+    CHECK(st.steps_executed == 2, "steps_executed == 2");
+    free(png);
+
+    /* HTTP POST /v1/images/generations dispatch over socketpair */
+    TriPiHttpTransport tp = { .shutdown_flag = NULL, .stop_efd = -1, .max_body_bytes = 1024u * 1024u, .api_key = NULL };
+    TriPiHttpRouter router;
+    tripi_http_router_init(&router, &tp);
+    I4RouteCtx rc = { .tp = &tp, .model_dir = i4_dir };
+    tripi_http_router_add(&router, "POST", "/v1/images/generations", false, route_i4_images, &rc);
+
+    const char *body = "{\"prompt\":\"a bright orange\",\"width\":16,\"height\":16,\"steps\":2}";
+    char req[1024];
+    snprintf(req, sizeof(req),
+             "POST /v1/images/generations HTTP/1.1\r\nHost: localhost\r\nContent-Length: %zu\r\n\r\n%s",
+             strlen(body), body);
+    size_t rlen = 0;
+    char *resp = send_http_req(&router, req, &rlen);
+    CHECK(strstr(resp, "200 OK") != NULL, "/v1/images/generations 200 OK");
+    CHECK(strstr(resp, "\"b64_json\":\"iVBORw0KGgo") != NULL, "/v1/images/generations base64 PNG header");
+    CHECK(strstr(resp, "\"backend\":\"ideogram4\"") != NULL, "/v1/images/generations ideogram4 stats");
+    free(resp);
+
+    printf("[PASS] test_ideogram4_e2e\n");
+    g_pass++;
+}
+
+int main(void) {
+    char tmp_tmpl[] = "/tmp/tripi_wire_models_XXXXXX";
+    char *tmp_dir = mkdtemp(tmp_tmpl);
+    CHECK(tmp_dir != NULL, "mkdtemp");
+
+    test_registry_and_routing();
+    test_cascade3_engine_e2e(tmp_dir);
+    test_cascade3_ollama_xml_e2e();
+    test_ideogram4_e2e(tmp_dir);
+
+    /* Cleanup temp files */
+    char cmd[1280];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", tmp_dir);
+    (void)system(cmd);
+
+    printf("test_wire_models: ALL %d SUITES PASSED\n", g_pass);
+    return 0;
+}

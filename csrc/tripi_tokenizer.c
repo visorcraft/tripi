@@ -2256,7 +2256,8 @@ const char *tripi_chat_detect_template(
     }
     if (strcmp(arch, "qwen35") == 0 || strcmp(arch, "qwen35moe") == 0 ||
         strcmp(arch, "qwen3moe") == 0 || strcmp(arch, "qwen3") == 0 ||
-        strcmp(arch, "quokka") == 0 || strcmp(arch, "nanbeige") == 0) return "qwen35";
+        strcmp(arch, "quokka") == 0 || strcmp(arch, "nanbeige") == 0 ||
+        strcmp(arch, "nemotron_h_moe") == 0 || strcmp(arch, "nemotron_h") == 0) return "qwen35";
     if (strcmp(arch, "lfm3") == 0) return "lfm3";
     if (strcmp(arch, "flung") == 0) return "flung";
     if (strcmp(arch, "pixellm") == 0) return "pixellm";

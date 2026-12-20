@@ -22,6 +22,7 @@
 #include <time.h>
 
 #include "tripi_anima.h"
+#include "tripi_ideogram4.h"
 #include "tripi_detect.h"
 #include "tripi_engine_c.h"
 #include "tripi_lora.h"
@@ -160,8 +161,9 @@ static void print_usage(const char *prog) {
         "  --ids-json                 Include prompt_ids and token_ids in --bench JSON\n"
         "  --quiet                    Suppress streaming token output\n"
         "\n"
-        "Text-to-Image Options (Anima-Gem-2.9B, auto-detected via -m <dir|.safetensors>):\n"
-        "  --image-out <path>         Output PNG path (default: anima_out.png)\n"
+        "Text-to-Image Options (Anima-Gem-2.9B & Ideogram 4, auto-detected via -m <dir|.safetensors>):\n"
+        "  --image-backend <auto|anima|ideogram4> Select image generation backend (default: auto)\n"
+        "  --image-out <path>         Output PNG path (default: anima_out.png / ideogram4_out.png)\n"
         "  --negative <text>          Negative prompt for classifier-free guidance\n"
         "  --width <n>                Output image width, divisible by 16 (default: 512)\n"
         "  --height <n>               Output image height, divisible by 16 (default: 512)\n"
@@ -177,6 +179,20 @@ static void print_usage(const char *prog) {
 }
 
 static int run_inspect(const char *model_path) {
+    if (tripi_i4_is_model_dir(model_path)) {
+        TriPiIdeogram4Config i4c;
+        (void)tripi_i4_config_from_dir(model_path, &i4c);
+        TriPiJsonBuf jb;
+        tripi_jb_init(&jb, 512);
+        tripi_jb_puts(&jb, "{\"arch\":\"ideogram4\",\"family\":\"ideogram4\",\"type\":\"text-to-image\",\"path\":");
+        tripi_jb_cstr(&jb, model_path);
+        tripi_jb_printf(&jb,
+            ",\"dit_layers\":%d,\"dit_dim\":%d,\"num_heads\":%d,\"vae\":\"flux2-%dch-kl\"}\n",
+            i4c.num_layers, i4c.emb_dim, i4c.num_heads, i4c.ae_channels);
+        fwrite(jb.buf, 1, jb.len, stdout);
+        tripi_jb_free(&jb);
+        return 0;
+    }
     if (tripi_anima_is_model_dir(model_path)) {
         TriPiJsonBuf jb;
         tripi_jb_init(&jb, 512);
@@ -315,11 +331,14 @@ int main(int argc, char **argv) {
     const char *image_path    = NULL;
     const char *video_path    = NULL;
     const char *image_out     = NULL;
+    const char *image_backend = "auto";
     const char *detect_heads  = NULL;
     const char *detect_meta   = NULL;
     char        lora_path_bufs[TRIPI_MAX_LORAS][1024];
     TriPiAnimaGenConfig acfg;
     tripi_anima_config_default(&acfg);
+    TriPiIdeogram4GenConfig i4cfg;
+    tripi_i4_gen_config_preset(&i4cfg, TRIPI_I4_PRESET_DEFAULT_20);
     bool anima_seed_set       = false;
     int  max_frames     = 4;
     int  use_vpu        = -1;
@@ -500,19 +519,33 @@ int main(int argc, char **argv) {
         } else if (strcmp(a, "--seed") == 0 && i + 1 < argc) {
             gp.seed = strtoull(argv[++i], NULL, 10);
             acfg.seed = gp.seed;
+            i4cfg.seed = gp.seed;
             anima_seed_set = true;
+        } else if (strcmp(a, "--image-backend") == 0 && i + 1 < argc) {
+            image_backend = argv[++i];
+            if (strcmp(image_backend, "auto") != 0 &&
+                strcmp(image_backend, "anima") != 0 &&
+                strcmp(image_backend, "ideogram4") != 0) {
+                fprintf(stderr, "error: invalid --image-backend '%s' (expected auto, anima, or ideogram4)\n",
+                        image_backend);
+                return 2;
+            }
         } else if (strcmp(a, "--image-out") == 0 && i + 1 < argc) {
             image_out = argv[++i];
         } else if (strcmp(a, "--negative") == 0 && i + 1 < argc) {
             acfg.negative_prompt = argv[++i];
         } else if (strcmp(a, "--width") == 0 && i + 1 < argc) {
             acfg.width = atoi(argv[++i]);
+            i4cfg.width = acfg.width;
         } else if (strcmp(a, "--height") == 0 && i + 1 < argc) {
             acfg.height = atoi(argv[++i]);
+            i4cfg.height = acfg.height;
         } else if (strcmp(a, "--steps") == 0 && i + 1 < argc) {
             acfg.steps = atoi(argv[++i]);
+            i4cfg.num_steps = acfg.steps;
         } else if (strcmp(a, "--cfg") == 0 && i + 1 < argc) {
             acfg.cfg_scale = strtof(argv[++i], NULL);
+            i4cfg.guidance_scale = acfg.cfg_scale;
         } else if (strcmp(a, "--shift") == 0 && i + 1 < argc) {
             acfg.shift = strtof(argv[++i], NULL);
         } else if (strcmp(a, "--sampler") == 0 && i + 1 < argc) {
@@ -534,6 +567,7 @@ int main(int argc, char **argv) {
             }
         } else if (strcmp(a, "--teacache") == 0 && i + 1 < argc) {
             acfg.teacache_thresh = strtof(argv[++i], NULL);
+            i4cfg.teacache_thresh = acfg.teacache_thresh;
         } else if (strcmp(a, "--dit") == 0 && i + 1 < argc) {
             acfg.dit_path = argv[++i];
         } else if (strcmp(a, "--vae-tiling") == 0) {
@@ -622,7 +656,65 @@ int main(int argc, char **argv) {
         prompt_len = strlen(prompt);
     }
 
-    if (image_out != NULL || tripi_anima_is_model_dir(cfg.gguf_path)) {
+    bool is_i4_dir    = tripi_i4_is_model_dir(cfg.gguf_path);
+    bool is_anima_dir = !is_i4_dir && tripi_anima_is_model_dir(cfg.gguf_path);
+    bool use_ideogram4 = (strcmp(image_backend, "ideogram4") == 0) ||
+                         (strcmp(image_backend, "auto") == 0 && is_i4_dir);
+    bool use_anima     = (strcmp(image_backend, "anima") == 0) ||
+                         (strcmp(image_backend, "auto") == 0 && (is_anima_dir || (!is_i4_dir && image_out != NULL)));
+
+    if (use_ideogram4) {
+        i4cfg.n_threads = cfg.n_threads;
+        const char *out_path = (image_out && image_out[0]) ? image_out : "ideogram4_out.png";
+
+        uint8_t *png_buf = NULL;
+        size_t png_len = 0;
+        TriPiIdeogram4Stats i4st;
+        memset(&i4st, 0, sizeof(i4st));
+        char i4err[256] = {0};
+
+        if (tripi_i4_generate_png(cfg.gguf_path, prompt, &i4cfg, &png_buf, &png_len, &i4st, i4err, sizeof(i4err)) != 0) {
+            fprintf(stderr, "error: Ideogram 4 image generation failed: %s\n", i4err[0] ? i4err : "unknown error");
+            free(prompt_owned);
+            return 1;
+        }
+        FILE *fp = fopen(out_path, "wb");
+        if (!fp || fwrite(png_buf, 1, png_len, fp) != png_len || fclose(fp) != 0) {
+            if (fp) fclose(fp);
+            fprintf(stderr, "error: failed to write PNG to %s: %s\n", out_path, strerror(errno));
+            free(png_buf);
+            free(prompt_owned);
+            return 1;
+        }
+        free(png_buf);
+        free(prompt_owned);
+
+        if (do_bench) {
+            TriPiJsonBuf jb;
+            tripi_jb_init(&jb, 512);
+            tripi_jb_puts(&jb, "{\"arch\":\"ideogram4\",\"image_out\":");
+            tripi_jb_cstr(&jb, out_path);
+            tripi_jb_printf(&jb,
+                ",\"width\":%d,\"height\":%d,\"steps\":%d,\"steps_executed\":%d,\"teacache_skipped\":%d"
+                ",\"png_bytes\":%zu,\"dit_total_ms\":%.2f,\"dit_step_avg_ms\":%.2f"
+                ",\"vae_decode_ms\":%.2f,\"png_encode_ms\":%.2f,\"total_ms\":%.2f}\n",
+                i4cfg.width, i4cfg.height, i4cfg.num_steps, i4st.steps_executed, i4st.teacache_skipped_steps,
+                png_len, i4st.dit_total_ms, i4st.dit_step_avg_ms,
+                i4st.vae_decode_ms, i4st.png_encode_ms, i4st.total_ms);
+            fwrite(jb.buf, 1, jb.len, stdout);
+            tripi_jb_free(&jb);
+        } else if (!quiet) {
+            fprintf(stderr,
+                "tripi-cli: wrote %s (%dx%d, %zu bytes) in %.2fs "
+                "(ideogram4: dit=%.2fs [%d steps, %.2fs/step], vae=%.2fs)\n",
+                out_path, i4cfg.width, i4cfg.height, png_len, i4st.total_ms * 1e-3,
+                i4st.dit_total_ms * 1e-3, i4st.steps_executed, i4st.dit_step_avg_ms * 1e-3,
+                i4st.vae_decode_ms * 1e-3);
+        }
+        return 0;
+    }
+
+    if (use_anima) {
         (void)anima_seed_set;
         acfg.prompt       = prompt;
         acfg.n_threads    = cfg.n_threads;
