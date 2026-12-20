@@ -225,6 +225,47 @@ static void test_bonsai2_hadamard_and_splice(int H, int block_size, const char *
     printf("  [PASS] test_bonsai2_hadamard_and_splice (%s: H=%d, bs=%d, max_err=%.2e)\n",
            label, H, block_size, max_text_err);
 
+    /* Verify invalid explicit sign metadata fails BEFORE mutating embs! */
+    {
+        const char *bad_path = "/tmp/test_bonsai2_bad_signs.gguf";
+        FILE *bf = fopen(bad_path, "wb");
+        assert(bf != NULL);
+        fwrite("GGUF", 1, 4, bf);
+        write_u32(bf, 3);
+        write_u64(bf, 0);
+        write_u64(bf, 3); /* missing sign_widths / sign_values! */
+        write_str(bf, "prism.hadamard.block_size");
+        write_u32(bf, TRIPI_GGUF_TYPE_UINT32);
+        write_u32(bf, (uint32_t)block_size);
+        write_str(bf, "prism.hadamard.inverse_weight_names");
+        write_u32(bf, TRIPI_GGUF_TYPE_ARRAY);
+        write_u32(bf, TRIPI_GGUF_TYPE_STRING);
+        write_u64(bf, 1);
+        write_str(bf, "token_embd.weight");
+        write_str(bf, "prism.hadamard.sign_mode");
+        write_u32(bf, TRIPI_GGUF_TYPE_STRING);
+        write_str(bf, "explicit");
+        long bpos = ftell(bf);
+        while (bpos % 32 != 0) { fputc(0, bf); bpos++; }
+        fclose(bf);
+
+        float *probe_in  = (float *)malloc((size_t)H * sizeof(float));
+        float *probe_ref = (float *)malloc((size_t)H * sizeof(float));
+        assert(probe_in && probe_ref);
+        memcpy(probe_in,  primal_text, (size_t)H * sizeof(float));
+        memcpy(probe_ref, primal_text, (size_t)H * sizeof(float));
+
+        TriPiGguf *bg = tripi_gguf_open(bad_path);
+        assert(bg != NULL);
+        int brc = tripi_mm_apply_prism_inverse_hadamard(bg, probe_in, 1, H);
+        assert(brc == -EINVAL);
+        assert(memcmp(probe_in, probe_ref, (size_t)H * sizeof(float)) == 0);
+        tripi_gguf_close(bg);
+        unlink(bad_path);
+        free(probe_in);
+        free(probe_ref);
+    }
+
     free(signs_i32);
     free(signs_f32);
     free(primal_text);

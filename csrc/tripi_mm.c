@@ -2397,32 +2397,44 @@ int tripi_mm_apply_prism_inverse_hadamard(const TriPiGguf *gguf, float *embs, in
     }
     if (!has_emb) return 0;
 
-    tripi_v2_fwht_rows_f32(embs, n_rows, H, had_bs, 0);
-
+    /* Validate & extract explicit sign vector BEFORE mutating embs with FWHT */
+    float *signs = NULL;
     const char *sm = tripi_gguf_get_str(gguf, "prism.hadamard.sign_mode", "");
     if (sm && strcmp(sm, "explicit") == 0) {
         const TriPiGgufKv *kw = tripi_gguf_find_kv(gguf, "prism.hadamard.sign_widths");
         const TriPiGgufKv *kv = tripi_gguf_find_kv(gguf, "prism.hadamard.sign_values");
-        if (kw && kv && kw->vtype == TRIPI_GGUF_TYPE_ARRAY && kv->vtype == TRIPI_GGUF_TYPE_ARRAY) {
-            uint64_t off = 0;
-            for (uint64_t j = 0; j < kw->v.arr.count; j++) {
-                uint64_t w = (uint64_t)tripi_gguf_arr_i64(&kw->v.arr, j);
-                if (w == (uint64_t)H && off + (uint64_t)H <= kv->v.arr.count) {
-                    float *signs = (float *)malloc((size_t)H * sizeof(float));
-                    if (!signs) return -ENOMEM;
-                    for (int c = 0; c < H; c++) {
-                        signs[c] = (tripi_gguf_arr_f64(&kv->v.arr, off + (uint64_t)c) < 0.0) ? -1.0f : 1.0f;
-                    }
-                    for (int r = 0; r < n_rows; r++) {
-                        float *row = embs + (size_t)r * (size_t)H;
-                        for (int c = 0; c < H; c++) row[c] *= signs[c];
-                    }
-                    free(signs);
-                    break;
-                }
-                off += w;
-            }
+        if (!kw || !kv || kw->vtype != TRIPI_GGUF_TYPE_ARRAY || kv->vtype != TRIPI_GGUF_TYPE_ARRAY) {
+            return -EINVAL;
         }
+        uint64_t off = 0;
+        bool found = false;
+        for (uint64_t j = 0; j < kw->v.arr.count; j++) {
+            int64_t wi = tripi_gguf_arr_i64(&kw->v.arr, j);
+            if (wi <= 0) return -EINVAL;
+            uint64_t w = (uint64_t)wi;
+            if (off + w > kv->v.arr.count) return -EINVAL;
+            if (w == (uint64_t)H) {
+                signs = (float *)malloc((size_t)H * sizeof(float));
+                if (!signs) return -ENOMEM;
+                for (int c = 0; c < H; c++) {
+                    signs[c] = (tripi_gguf_arr_f64(&kv->v.arr, off + (uint64_t)c) < 0.0) ? -1.0f : 1.0f;
+                }
+                found = true;
+                break;
+            }
+            off += w;
+        }
+        if (!found) return -EINVAL;
+    }
+
+    tripi_v2_fwht_rows_f32(embs, n_rows, H, had_bs, 0);
+
+    if (signs) {
+        for (int r = 0; r < n_rows; r++) {
+            float *row = embs + (size_t)r * (size_t)H;
+            for (int c = 0; c < H; c++) row[c] *= signs[c];
+        }
+        free(signs);
     }
     return 1;
 }

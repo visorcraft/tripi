@@ -573,6 +573,41 @@ static void test_safetensors_fp8_nf4_loader(void) {
     g_pass++;
 }
 
+static void test_undersized_tensor_rejection(void) {
+    TriPiIdeogram4Config cfg;
+    tripi_i4_config_default(&cfg);
+    cfg.emb_dim = 16;
+    cfg.num_layers = 1;
+    cfg.num_heads = 2;
+    cfg.intermediate_size = 32;
+    cfg.adaln_dim = 8;
+    cfg.in_channels = 8;
+    cfg.llm_features_dim = 16;
+    cfg.mrope_section[0] = 2;
+    cfg.mrope_section[1] = 1;
+    cfg.mrope_section[2] = 1;
+
+    /* Create a safetensors file whose input_proj.weight is undersized (only 4 bytes vs 16*8=128 bytes FP8) */
+    const char *hdr = "{\"input_proj.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[2,2],\"data_offsets\":[0,4]}}";
+    const char *path = "/tmp/test_ideogram4_undersized.safetensors";
+    FILE *fp = fopen(path, "wb");
+    CHECK(fp != NULL, "open temp undersized safetensors");
+    uint64_t hdr_len = (uint64_t)strlen(hdr);
+    uint8_t tiny[4] = {0, 0, 0, 0};
+    CHECK(fwrite(&hdr_len, 8, 1, fp) == 1, "write hdr len");
+    CHECK(fwrite(hdr, 1, (size_t)hdr_len, fp) == (size_t)hdr_len, "write hdr");
+    CHECK(fwrite(tiny, 1, sizeof(tiny), fp) == sizeof(tiny), "write tiny payload");
+    fclose(fp);
+
+    char err[256] = {0};
+    TriPiIdeogram4Dit *dit = tripi_i4_dit_load(path, &cfg, 1, err, sizeof(err));
+    remove(path);
+    CHECK(dit == NULL, "undersized FP8 tensor rejected cleanly");
+    CHECK(strstr(err, "truncated") != NULL, "error message reports truncated tensor");
+    printf("[PASS] test_undersized_tensor_rejection\n");
+    g_pass++;
+}
+
 int main(void) {
     test_fp8_and_nf4_dequant();
     test_qwen3_13layer_concat();
@@ -582,6 +617,7 @@ int main(void) {
     test_scheduler_cfg_and_teacache();
     test_end_to_end_mini_pipeline_and_png();
     test_safetensors_fp8_nf4_loader();
+    test_undersized_tensor_rejection();
     printf("\nAll %d Ideogram 4 unit tests PASSED.\n", g_pass);
     return 0;
 }

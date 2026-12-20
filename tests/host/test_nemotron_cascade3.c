@@ -512,6 +512,54 @@ static void test_chat_and_tool_parser(void) {
     tripi_nh_parsed_response_free(&parsed);
 }
 
+static void write_u32_le(FILE *f, uint32_t v) { fwrite(&v, 4, 1, f); }
+static void write_u64_le(FILE *f, uint64_t v) { fwrite(&v, 8, 1, f); }
+static void write_str_gguf(FILE *f, const char *s) {
+    uint64_t l = (uint64_t)strlen(s);
+    write_u64_le(f, l);
+    fwrite(s, 1, (size_t)l, f);
+}
+
+static void test_truncated_tensor_rejection(void) {
+    printf("[7] Testing undersized/truncated GGUF tensor rejection...\n");
+    const char *path = "/tmp/test_nh_undersized.gguf";
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL, "create temp undersized GGUF");
+    fwrite("GGUF", 1, 4, f);
+    write_u32_le(f, 3);
+    write_u64_le(f, 2); /* token_embd.weight + undersized output_norm.weight */
+    write_u64_le(f, 7); /* KV entries */
+
+    write_str_gguf(f, "general.architecture"); write_u32_le(f, TRIPI_GGUF_TYPE_STRING); write_str_gguf(f, "nemotron_h_moe");
+    write_str_gguf(f, "nemotron_h_moe.block_count"); write_u32_le(f, TRIPI_GGUF_TYPE_UINT32); write_u32_le(f, 1);
+    write_str_gguf(f, "nemotron_h_moe.embedding_length"); write_u32_le(f, TRIPI_GGUF_TYPE_UINT32); write_u32_le(f, 16);
+    write_str_gguf(f, "nemotron_h_moe.vocab_size"); write_u32_le(f, TRIPI_GGUF_TYPE_UINT32); write_u32_le(f, 8);
+    write_str_gguf(f, "nemotron_h_moe.attention.head_count"); write_u32_le(f, TRIPI_GGUF_TYPE_UINT32); write_u32_le(f, 2);
+    write_str_gguf(f, "nemotron_h_moe.attention.head_count_kv"); write_u32_le(f, TRIPI_GGUF_TYPE_ARRAY); write_u32_le(f, TRIPI_GGUF_TYPE_UINT32); write_u64_le(f, 1); write_u32_le(f, 1);
+    write_str_gguf(f, "nemotron_h_moe.attention.key_length"); write_u32_le(f, TRIPI_GGUF_TYPE_UINT32); write_u32_le(f, 8);
+
+    /* Tensor 0: token_embd.weight [16, 8] F32 = 512 bytes */
+    write_str_gguf(f, "token_embd.weight"); write_u32_le(f, 2); write_u64_le(f, 16); write_u64_le(f, 8); write_u32_le(f, 0); write_u64_le(f, 0);
+    /* Tensor 1: output_norm.weight [4] F32 (UNDERSIZED: expected 16!) */
+    write_str_gguf(f, "output_norm.weight"); write_u32_le(f, 1); write_u64_le(f, 4); write_u32_le(f, 0); write_u64_le(f, 512);
+
+    long pos = ftell(f);
+    while (pos % 32 != 0) { fputc(0, f); pos++; }
+    uint8_t zeros[512 + 32];
+    memset(zeros, 0, sizeof(zeros));
+    fwrite(zeros, 1, sizeof(zeros), f);
+    fclose(f);
+
+    TriPiGguf *g = tripi_gguf_open(path);
+    CHECK(g != NULL, "open undersized GGUF");
+    char err[256] = {0};
+    TriPiNemotronH *m = tripi_nh_open_gguf(g, NULL, err, sizeof(err));
+    CHECK(m == NULL, "undersized output_norm.weight rejected cleanly");
+    CHECK(strstr(err, "element count") != NULL, "error reports element count mismatch");
+    tripi_gguf_close(g);
+    remove(path);
+}
+
 int main(void) {
     printf("=== TriPi Nemotron-Labs-Cascade-3-30B-A3B Unit Tests ===\n");
     test_layer_pattern_detection();
@@ -520,6 +568,7 @@ int main(void) {
     test_partial_rope_gqa();
     test_synthetic_end_to_end();
     test_chat_and_tool_parser();
+    test_truncated_tensor_rejection();
 
     printf("\nResult: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -1577,10 +1577,23 @@ static I4WeightArchive *i4_archive_open(const char *path, char *err, size_t err_
 }
 
 static float *i4_raw_to_f32(const I4RawTensor *t, size_t expected_elems) {
-    if (!t) return NULL;
+    if (!t || !t->ptr) return NULL;
     size_t ne = 1;
-    for (int i = 0; i < t->ndims; i++) ne *= (size_t)t->dims[i];
+    for (int i = 0; i < t->ndims; i++) {
+        if (t->dims[i] <= 0) return NULL;
+        if (ne > SIZE_MAX / (size_t)t->dims[i]) return NULL;
+        ne *= (size_t)t->dims[i];
+    }
     if (expected_elems > 0 && ne != expected_elems) return NULL;
+    size_t elem_b = 0;
+    switch (t->dtype) {
+        case I4_RAW_F32:     elem_b = 4; break;
+        case I4_RAW_BF16:
+        case I4_RAW_F16:     elem_b = 2; break;
+        case I4_RAW_F8_E4M3: elem_b = 1; break;
+        default: return NULL;
+    }
+    if (ne > SIZE_MAX / elem_b || (uint64_t)t->nbytes < (uint64_t)(ne * elem_b)) return NULL;
     float *out = (float *)i4_alloc64(ne * sizeof(float));
     if (!out) return NULL;
     switch (t->dtype) {
@@ -1636,45 +1649,84 @@ static int i4_load_linear_from_archive(
     const I4RawTensor *ts  = i4_archive_find(ar, k_scale);
     const I4RawTensor *tam = i4_archive_find(ar, k_absmax);
 
+    if (in_f <= 0 || out_f <= 0 || !tw->ptr) {
+        i4_set_err(err, err_cap, "invalid linear geometry for %s (%dx%d)", k_w, in_f, out_f);
+        return -1;
+    }
+    const size_t total_elems = (size_t)in_f * (size_t)out_f;
+
     if (tw->dtype == I4_RAW_F8_E4M3) {
+        if ((uint64_t)tw->nbytes < (uint64_t)total_elems) {
+            i4_set_err(err, err_cap, "truncated FP8 tensor %s (%llu < %zu bytes)",
+                       k_w, (unsigned long long)tw->nbytes, total_elems);
+            return -1;
+        }
         lin->dtype = TRIPI_I4_DTYPE_FP8_E4M3;
-        lin->weight = i4_alloc64((size_t)tw->nbytes);
+        lin->weight = i4_alloc64(total_elems);
         if (!lin->weight) return -1;
-        memcpy(lin->weight, tw->ptr, (size_t)tw->nbytes);
-        lin->nbytes = (size_t)tw->nbytes;
+        memcpy(lin->weight, tw->ptr, total_elems);
+        lin->nbytes = total_elems;
         if (ts) {
             lin->row_scale = i4_raw_to_f32(ts, (size_t)out_f);
             if (!lin->row_scale) { i4_linear_free(lin); return -1; }
             lin->nbytes += (size_t)out_f * sizeof(float);
         }
     } else if (tw->dtype == I4_RAW_U8 && tam) {
-        lin->dtype = TRIPI_I4_DTYPE_NF4;
-        lin->weight = i4_alloc64((size_t)tw->nbytes);
-        if (!lin->weight) return -1;
-        memcpy(lin->weight, tw->ptr, (size_t)tw->nbytes);
-        lin->nbytes = (size_t)tw->nbytes;
+        size_t need_nf4 = (total_elems + 1u) / 2u;
+        if ((uint64_t)tw->nbytes < (uint64_t)need_nf4) {
+            i4_set_err(err, err_cap, "truncated NF4 tensor %s (%llu < %zu bytes)",
+                       k_w, (unsigned long long)tw->nbytes, need_nf4);
+            return -1;
+        }
         size_t n_blocks = 1;
-        for (int i = 0; i < tam->ndims; i++) n_blocks *= (size_t)tam->dims[i];
+        for (int i = 0; i < tam->ndims; i++) {
+            if (tam->dims[i] <= 0) { i4_set_err(err, err_cap, "invalid NF4 absmax dims for %s", k_w); return -1; }
+            n_blocks *= (size_t)tam->dims[i];
+        }
+        if (n_blocks == 0) { i4_set_err(err, err_cap, "empty NF4 absmax for %s", k_w); return -1; }
+        lin->dtype = TRIPI_I4_DTYPE_NF4;
+        lin->weight = i4_alloc64(need_nf4);
+        if (!lin->weight) return -1;
+        memcpy(lin->weight, tw->ptr, need_nf4);
+        lin->nbytes = need_nf4;
         lin->absmax = i4_raw_to_f32(tam, n_blocks);
         if (!lin->absmax) { i4_linear_free(lin); return -1; }
-        size_t total_elems = (size_t)in_f * (size_t)out_f;
-        lin->blocksize = (n_blocks > 0) ? (int)((total_elems + n_blocks - 1) / n_blocks) : 64;
+        lin->blocksize = (int)((total_elems + n_blocks - 1u) / n_blocks);
+        if (lin->blocksize <= 0 || (size_t)lin->blocksize * n_blocks < total_elems) {
+            i4_linear_free(lin);
+            i4_set_err(err, err_cap, "invalid NF4 block geometry for %s", k_w);
+            return -1;
+        }
         lin->nbytes += n_blocks * sizeof(float);
     } else if (tw->dtype == I4_RAW_BF16 || tw->dtype == I4_RAW_F16 ||
                tw->dtype == I4_RAW_F32  || tw->dtype == I4_RAW_Q8_0 ||
                tw->dtype == I4_RAW_Q4_0) {
+        size_t need_bytes = 0;
         switch (tw->dtype) {
-            case I4_RAW_F32:  lin->dtype = TRIPI_I4_DTYPE_F32;  break;
-            case I4_RAW_F16:  lin->dtype = TRIPI_I4_DTYPE_F16;  break;
-            case I4_RAW_BF16: lin->dtype = TRIPI_I4_DTYPE_BF16; break;
-            case I4_RAW_Q8_0: lin->dtype = TRIPI_I4_DTYPE_Q8_0; break;
-            case I4_RAW_Q4_0: lin->dtype = TRIPI_I4_DTYPE_Q4_0; break;
+            case I4_RAW_F32:  lin->dtype = TRIPI_I4_DTYPE_F32;  need_bytes = total_elems * 4u; break;
+            case I4_RAW_F16:  lin->dtype = TRIPI_I4_DTYPE_F16;  need_bytes = total_elems * 2u; break;
+            case I4_RAW_BF16: lin->dtype = TRIPI_I4_DTYPE_BF16; need_bytes = total_elems * 2u; break;
+            case I4_RAW_Q8_0:
+                if ((in_f % 32) != 0) { i4_set_err(err, err_cap, "Q8_0 in_f=%d not divisible by 32 (%s)", in_f, k_w); return -1; }
+                lin->dtype = TRIPI_I4_DTYPE_Q8_0;
+                need_bytes = (size_t)out_f * (size_t)(in_f / 32) * 34u;
+                break;
+            case I4_RAW_Q4_0:
+                if ((in_f % 32) != 0) { i4_set_err(err, err_cap, "Q4_0 in_f=%d not divisible by 32 (%s)", in_f, k_w); return -1; }
+                lin->dtype = TRIPI_I4_DTYPE_Q4_0;
+                need_bytes = (size_t)out_f * (size_t)(in_f / 32) * 18u;
+                break;
             default: break;
         }
-        lin->weight = i4_alloc64((size_t)tw->nbytes);
+        if ((uint64_t)tw->nbytes < (uint64_t)need_bytes) {
+            i4_set_err(err, err_cap, "truncated weight tensor %s (%llu < %zu bytes)",
+                       k_w, (unsigned long long)tw->nbytes, need_bytes);
+            return -1;
+        }
+        lin->weight = i4_alloc64(need_bytes);
         if (!lin->weight) return -1;
-        memcpy(lin->weight, tw->ptr, (size_t)tw->nbytes);
-        lin->nbytes = (size_t)tw->nbytes;
+        memcpy(lin->weight, tw->ptr, need_bytes);
+        lin->nbytes = need_bytes;
     } else {
         i4_set_err(err, err_cap, "unsupported dtype for %s", k_w);
         return -1;
