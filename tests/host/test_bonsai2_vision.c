@@ -19,7 +19,8 @@
 #include "tripi_gguf.h"
 #include "tripi_mm.h"
 
-/* Portable scalar FWHT matching tripi_v2.c::tripi_v2_fwht_rows_f32() */
+/* Exact scalar equivalent of tripi_quant.inc::tripi_fwht_f32_inplace() +
+ * tripi_v2.c::tripi_v2_fwht_rows_f32() (radix-4 stages 1-2 + radix-2 stages h=4..bs/2). */
 void tripi_v2_fwht_rows_f32(float *x, int n_rows, int K, int block_size, const float *signs_opt) {
     assert(block_size > 1 && (block_size & (block_size - 1)) == 0);
     assert((K % block_size) == 0);
@@ -31,7 +32,13 @@ void tripi_v2_fwht_rows_f32(float *x, int n_rows, int K, int block_size, const f
         }
         for (int base = 0; base < K; base += block_size) {
             float *xb = row + base;
-            for (int h = 1; h < block_size; h <<= 1) {
+            for (int i = 0; i < block_size; i += 4) {
+                float a = xb[i + 0], b = xb[i + 1], c = xb[i + 2], d = xb[i + 3];
+                float t0 = a + b, t1 = a - b, t2 = c + d, t3 = c - d;
+                xb[i + 0] = t0 + t2; xb[i + 1] = t1 + t3;
+                xb[i + 2] = t0 - t2; xb[i + 3] = t1 - t3;
+            }
+            for (int h = 4; h < block_size; h <<= 1) {
                 int step = h << 1;
                 for (int i = 0; i < block_size; i += step) {
                     for (int j = 0; j < h; j++) {
