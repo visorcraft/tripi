@@ -79,11 +79,13 @@ static void v4_free_vbuf(VBuf *b) {
 }
 
 static void v4_free_vpipe(VPipe *p) {
-    if (!p || !p->pipe) return;
-    vkDestroyPipeline(S.dev, p->pipe, NULL);
-    vkDestroyPipelineLayout(S.dev, p->pl, NULL);
-    vkDestroyDescriptorSetLayout(S.dev, p->dsl, NULL);
-    vkDestroyShaderModule(S.dev, p->sm, NULL);
+    if (!p) return;
+    if (S.dev) {
+        if (p->pipe) vkDestroyPipeline(S.dev, p->pipe, NULL);
+        if (p->sm)   vkDestroyShaderModule(S.dev, p->sm, NULL);
+        if (p->pl)   vkDestroyPipelineLayout(S.dev, p->pl, NULL);
+        if (p->dsl)  vkDestroyDescriptorSetLayout(S.dev, p->dsl, NULL);
+    }
     memset(p, 0, sizeof(*p));
 }
 
@@ -210,9 +212,9 @@ typedef struct {
 } GAttnMergePC;
 
 void tripi_gpu_attn_free(void) {
-    if (!G_ATTN.ready) return;
-    if (S.vk_ready) {
-        vkDeviceWaitIdle(S.dev);
+    if (S.vk_ready && S.dev) {
+        if (G_ATTN.ready) vkDeviceWaitIdle(S.dev);
+        if (G_ATTN.cb && S.pool) vkFreeCommandBuffers(S.dev, S.pool, 1, &G_ATTN.cb);
         if (G_ATTN.fence) vkDestroyFence(S.dev, G_ATTN.fence, NULL);
         v4_free_vpipe(&G_ATTN.p_part);
         v4_free_vpipe(&G_ATTN.p_merge);
@@ -312,9 +314,19 @@ int tripi_gpu_attn_init(
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = S.pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1,
     };
-    VK_CHECK_RET(vkAllocateCommandBuffers(S.dev, &cbai, &G_ATTN.cb));
+    VkResult vr = vkAllocateCommandBuffers(S.dev, &cbai, &G_ATTN.cb);
+    if (vr != VK_SUCCESS) {
+        cix_vk_log(TRIPI_VK_ERR_VK_CALL, vr, "vkAllocateCommandBuffers(attn)", __LINE__);
+        tripi_gpu_attn_free();
+        return -1;
+    }
     VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-    VK_CHECK_RET(vkCreateFence(S.dev, &fci, NULL, &G_ATTN.fence));
+    vr = vkCreateFence(S.dev, &fci, NULL, &G_ATTN.fence);
+    if (vr != VK_SUCCESS) {
+        cix_vk_log(TRIPI_VK_ERR_VK_CALL, vr, "vkCreateFence(attn)", __LINE__);
+        tripi_gpu_attn_free();
+        return -1;
+    }
     G_ATTN.ready = 1;
     return 0;
 }
@@ -496,9 +508,9 @@ static void v4_repack_q8_coalesced_f16_to_f32s(
 }
 
 void tripi_gpu_shared_free(void) {
-    if (!G_SH.ready) return;
-    if (S.vk_ready) {
-        vkDeviceWaitIdle(S.dev);
+    if (S.vk_ready && S.dev) {
+        if (G_SH.ready) vkDeviceWaitIdle(S.dev);
+        if (G_SH.cb && S.pool) vkFreeCommandBuffers(S.dev, S.pool, 1, &G_SH.cb);
         if (G_SH.fence) vkDestroyFence(S.dev, G_SH.fence, NULL);
         v4_free_vpipe(&G_SH.p_gu);
         v4_free_vpipe(&G_SH.p_sw);
@@ -586,9 +598,19 @@ static int v4_gpu_shared_init_impl(
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = S.pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1,
     };
-    VK_CHECK_RET(vkAllocateCommandBuffers(S.dev, &cbai, &G_SH.cb));
+    VkResult vr = vkAllocateCommandBuffers(S.dev, &cbai, &G_SH.cb);
+    if (vr != VK_SUCCESS) {
+        cix_vk_log(TRIPI_VK_ERR_VK_CALL, vr, "vkAllocateCommandBuffers(shared)", __LINE__);
+        tripi_gpu_shared_free();
+        return -1;
+    }
     VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-    VK_CHECK_RET(vkCreateFence(S.dev, &fci, NULL, &G_SH.fence));
+    vr = vkCreateFence(S.dev, &fci, NULL, &G_SH.fence);
+    if (vr != VK_SUCCESS) {
+        cix_vk_log(TRIPI_VK_ERR_VK_CALL, vr, "vkCreateFence(shared)", __LINE__);
+        tripi_gpu_shared_free();
+        return -1;
+    }
     G_SH.ready = 1;
     return 0;
 }
@@ -1333,9 +1355,9 @@ typedef struct {
 } GAnimaAttnPC;
 
 void tripi_gpu_anima_attn_free(void) {
-    if (!G_ANIMA_ATTN.ready) return;
-    if (S.vk_ready) {
-        vkDeviceWaitIdle(S.dev);
+    if (S.vk_ready && S.dev) {
+        if (G_ANIMA_ATTN.ready) vkDeviceWaitIdle(S.dev);
+        if (G_ANIMA_ATTN.cb && S.pool) vkFreeCommandBuffers(S.dev, S.pool, 1, &G_ANIMA_ATTN.cb);
         if (G_ANIMA_ATTN.fence) vkDestroyFence(S.dev, G_ANIMA_ATTN.fence, NULL);
         v4_free_vpipe(&G_ANIMA_ATTN.p_attn);
         v4_free_vbuf(&G_ANIMA_ATTN.b_q);
@@ -1387,9 +1409,19 @@ int tripi_gpu_anima_attn_init(const char *spv_dir, uint32_t NH, uint32_t HD, uin
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = S.pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1,
     };
-    VK_CHECK_RET(vkAllocateCommandBuffers(S.dev, &cbai, &G_ANIMA_ATTN.cb));
+    VkResult vr = vkAllocateCommandBuffers(S.dev, &cbai, &G_ANIMA_ATTN.cb);
+    if (vr != VK_SUCCESS) {
+        cix_vk_log(TRIPI_VK_ERR_VK_CALL, vr, "vkAllocateCommandBuffers(anima_attn)", __LINE__);
+        tripi_gpu_anima_attn_free();
+        return -1;
+    }
     VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-    VK_CHECK_RET(vkCreateFence(S.dev, &fci, NULL, &G_ANIMA_ATTN.fence));
+    vr = vkCreateFence(S.dev, &fci, NULL, &G_ANIMA_ATTN.fence);
+    if (vr != VK_SUCCESS) {
+        cix_vk_log(TRIPI_VK_ERR_VK_CALL, vr, "vkCreateFence(anima_attn)", __LINE__);
+        tripi_gpu_anima_attn_free();
+        return -1;
+    }
     G_ANIMA_ATTN.ready = 1;
     return 0;
 }

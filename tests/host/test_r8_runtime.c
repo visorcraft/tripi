@@ -552,6 +552,31 @@ static void *non_owner_restore_fn(void *arg) {
     return NULL;
 }
 
+static void noop_task_fn(int tid, int nt, void *p) {
+    (void)tid; (void)nt; (void)p;
+}
+
+typedef struct {
+    TriPiExecutor *ex;
+    int            cpu_count;
+} NonOwnerPinArg;
+
+static void *non_owner_pin_restore_fn(void *arg) {
+    NonOwnerPinArg *a = (NonOwnerPinArg *)arg;
+    cpu_set_t my_orig;
+    CPU_ZERO(&my_orig);
+    assert(pthread_getaffinity_np(pthread_self(), sizeof(my_orig), &my_orig) == 0);
+    /* Dispatch on a pin_caller=true executor pins this non-owner thread and saves its TLS mask */
+    tripi_executor_dispatch(a->ex, noop_task_fn, NULL);
+    /* Restore must bring back this thread's own original affinity mask (P1-5) */
+    assert(tripi_executor_restore_caller_affinity(a->ex) == 0);
+    cpu_set_t my_after;
+    CPU_ZERO(&my_after);
+    assert(pthread_getaffinity_np(pthread_self(), sizeof(my_after), &my_after) == 0);
+    assert(CPU_EQUAL(&my_orig, &my_after));
+    return NULL;
+}
+
 static void test_caller_affinity_restoration(void) {
     cpu_set_t orig_set;
     CPU_ZERO(&orig_set);
@@ -610,7 +635,21 @@ static void test_caller_affinity_restoration(void) {
     assert(pthread_getaffinity_np(pthread_self(), sizeof(after_destroy), &after_destroy) == 0);
     assert(CPU_EQUAL(&orig_set, &after_destroy));
 
-    printf("ok (5) caller affinity restoration: owner-checked across threads + restored on destroy\n");
+    /* P1-5: Non-owner thread pinned by pin_caller=true restores its own TLS mask */
+    int pin_cpus[2] = { first_cpu, first_cpu };
+    tripi_executor_config_default(&cfg);
+    cfg.n_threads  = 2;
+    cfg.cpu_ids    = pin_cpus;
+    cfg.pin_caller = true;
+    TriPiExecutor *ex_pin = tripi_executor_create(&cfg);
+    assert(ex_pin != NULL);
+    NonOwnerPinArg npa = { ex_pin, cpu_count };
+    pthread_t other2;
+    assert(pthread_create(&other2, NULL, non_owner_pin_restore_fn, &npa) == 0);
+    pthread_join(other2, NULL);
+    tripi_executor_destroy(ex_pin);
+
+    printf("ok (5) caller affinity restoration: owner-checked + per-thread TLS pin/restore + destroy\n");
 }
 
 /* ============================================================================

@@ -35,6 +35,20 @@ static void exec_pin_cpu(int cpu) {
     (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
 }
 
+/* Per-thread saved affinity so non-owner callers pinned by pin_caller can restore cleanly. */
+static _Thread_local bool      g_exec_tls_has_aff = false;
+static _Thread_local cpu_set_t g_exec_tls_orig_aff;
+
+static void exec_save_tls_affinity_once(void) {
+    if (g_exec_tls_has_aff) return;
+    cpu_set_t cur;
+    CPU_ZERO(&cur);
+    if (pthread_getaffinity_np(pthread_self(), sizeof(cur), &cur) == 0) {
+        g_exec_tls_orig_aff = cur;
+        g_exec_tls_has_aff  = true;
+    }
+}
+
 static double exec_sysfs_cpu_weight(int cpu) {
     if (cpu < 0) return 1.0;
     char path[128];
@@ -328,6 +342,7 @@ static void exec_dispatch_impl(TriPiExecutor *ex, TriPiExecTaskFn fn, void *ctx,
     const uint64_t t_start = exec_now_ns();
 
     if (ex->pin_caller && ex->cpu_ids[0] >= 0) {
+        exec_save_tls_affinity_once();
         exec_pin_cpu(ex->cpu_ids[0]);
     }
 
@@ -426,6 +441,11 @@ void tripi_executor_dispatch_coarse(TriPiExecutor *ex, const TriPiExecTaskItem *
 }
 
 int tripi_executor_restore_caller_affinity(const TriPiExecutor *ex) {
+    if (g_exec_tls_has_aff) {
+        cpu_set_t tls_set = g_exec_tls_orig_aff;
+        g_exec_tls_has_aff = false;
+        return pthread_setaffinity_np(pthread_self(), sizeof(tls_set), &tls_set) == 0 ? 0 : -1;
+    }
     if (!ex) return 0;
     TriPiExecutor *m = (TriPiExecutor *)ex;
     cpu_set_t set;
