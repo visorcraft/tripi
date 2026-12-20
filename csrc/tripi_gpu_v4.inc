@@ -626,6 +626,8 @@ int tripi_gpu_shared_run(
 static struct {
     int             ready;
     int             in_flight;
+    int             faulted;        /* 1 = quarantined after fence timeout/error; never reuse/free in-flight buffers */
+    uint64_t        owner_token;    /* non-zero while actively owned by an engine */
     uint32_t        n_layers, H, FF, max_M;
     size_t          str_wq_gu, str_ws_gu, str_wq_dn, str_ws_dn;
     VBuf            b_wgq, b_wgs, b_wuq, b_wus, b_wdq, b_wds;
@@ -639,6 +641,9 @@ static struct {
     VkCommandBuffer cb;
     VkFence         fence;
 } G_SHB;
+
+static pthread_mutex_t g_shb_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t        g_shb_next_owner = 0;
 
 static inline size_t v4_align256(size_t n) { return (n + 255u) & ~(size_t)255u; }
 
@@ -685,11 +690,30 @@ static VPipe v4_mk_vpipe_only(const char *spv_path, int n_bind, uint32_t pc_byte
 }
 
 void tripi_gpu_shared_bank_free(void) {
-    if (!G_SHB.ready) return;
+    pthread_mutex_lock(&g_shb_mu);
+    if (!G_SHB.ready) {
+        pthread_mutex_unlock(&g_shb_mu);
+        return;
+    }
     if (S.vk_ready) {
         if (G_SHB.in_flight && G_SHB.fence) {
-            vkWaitForFences(S.dev, 1, &G_SHB.fence, VK_TRUE, 5000000000ULL);
+            VkResult wr = vkWaitForFences(S.dev, 1, &G_SHB.fence, VK_TRUE, 5000000000ULL);
+            if (wr != VK_SUCCESS) {
+                /* Fence timed out or failed: GPU work may still reference buffers.
+                 * Quarantine permanently instead of freeing in-flight GPU memory! */
+                G_SHB.faulted = 1;
+                G_SHB.ready = 0;
+                G_SHB.owner_token = 0;
+                pthread_mutex_unlock(&g_shb_mu);
+                return;
+            }
             G_SHB.in_flight = 0;
+        }
+        if (G_SHB.faulted) {
+            G_SHB.ready = 0;
+            G_SHB.owner_token = 0;
+            pthread_mutex_unlock(&g_shb_mu);
+            return;
         }
         vkDeviceWaitIdle(S.dev);
         if (G_SHB.fence) vkDestroyFence(S.dev, G_SHB.fence, NULL);
@@ -709,6 +733,7 @@ void tripi_gpu_shared_bank_free(void) {
         free(G_SHB.gate_inp[l]);
     }
     memset(&G_SHB, 0, sizeof(G_SHB));
+    pthread_mutex_unlock(&g_shb_mu);
 }
 
 int tripi_gpu_shared_bank_init(
@@ -721,7 +746,15 @@ int tripi_gpu_shared_bank_init(
     TriPiGpuCaps caps;
     if (tripi_gpu_query_caps(&caps) != 0 || caps.subgroup_size != 16u || !caps.has_dot_product) return -3;
 
-    if (G_SHB.ready) tripi_gpu_shared_bank_free();
+    pthread_mutex_lock(&g_shb_mu);
+    if (G_SHB.faulted) {
+        pthread_mutex_unlock(&g_shb_mu);
+        return -4; /* Quarantined after prior GPU timeout/fault */
+    }
+    if (G_SHB.ready && G_SHB.owner_token != 0) {
+        pthread_mutex_unlock(&g_shb_mu);
+        return -5; /* Already owned by another active engine; refuse to clobber */
+    }
     G_SHB.n_layers = n_layers; G_SHB.H = H; G_SHB.FF = FF; G_SHB.max_M = max_M;
 
     const size_t sz_wq_gu = (size_t)FF * H;
@@ -768,14 +801,20 @@ int tripi_gpu_shared_bank_init(
         .maxSets = n_layers * 2u,
         .poolSizeCount = 1, .pPoolSizes = &ps,
     };
-    VK_CHECK_RET(vkCreateDescriptorPool(S.dev, &dpci, NULL, &G_SHB.dpool));
+    if (vkCreateDescriptorPool(S.dev, &dpci, NULL, &G_SHB.dpool) != VK_SUCCESS) {
+        pthread_mutex_unlock(&g_shb_mu);
+        return -1;
+    }
 
     for (uint32_t l = 0; l < n_layers; l++) {
         VkDescriptorSetAllocateInfo ai_gu = {
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
             .descriptorPool = G_SHB.dpool, .descriptorSetCount = 1, .pSetLayouts = &G_SHB.p_gu.dsl,
         };
-        VK_CHECK_RET(vkAllocateDescriptorSets(S.dev, &ai_gu, &G_SHB.ds_gu[l]));
+        if (vkAllocateDescriptorSets(S.dev, &ai_gu, &G_SHB.ds_gu[l]) != VK_SUCCESS) {
+            pthread_mutex_unlock(&g_shb_mu);
+            return -1;
+        }
         VkDescriptorBufferInfo bi_gu[8] = {
             { G_SHB.b_wgq.buf, l * G_SHB.str_wq_gu, sz_wq_gu },
             { G_SHB.b_wgs.buf, l * G_SHB.str_ws_gu, sz_ws_gu },
@@ -800,7 +839,10 @@ int tripi_gpu_shared_bank_init(
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
             .descriptorPool = G_SHB.dpool, .descriptorSetCount = 1, .pSetLayouts = &G_SHB.p_dn.dsl,
         };
-        VK_CHECK_RET(vkAllocateDescriptorSets(S.dev, &ai_dn, &G_SHB.ds_dn[l]));
+        if (vkAllocateDescriptorSets(S.dev, &ai_dn, &G_SHB.ds_dn[l]) != VK_SUCCESS) {
+            pthread_mutex_unlock(&g_shb_mu);
+            return -1;
+        }
         VkDescriptorBufferInfo bi_dn[6] = {
             { G_SHB.b_wdq.buf, l * G_SHB.str_wq_dn, sz_wq_dn },
             { G_SHB.b_wds.buf, l * G_SHB.str_ws_dn, sz_ws_dn },
@@ -824,10 +866,19 @@ int tripi_gpu_shared_bank_init(
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = S.pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1,
     };
-    VK_CHECK_RET(vkAllocateCommandBuffers(S.dev, &cbai, &G_SHB.cb));
+    if (vkAllocateCommandBuffers(S.dev, &cbai, &G_SHB.cb) != VK_SUCCESS) {
+        pthread_mutex_unlock(&g_shb_mu);
+        return -1;
+    }
     VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-    VK_CHECK_RET(vkCreateFence(S.dev, &fci, NULL, &G_SHB.fence));
+    if (vkCreateFence(S.dev, &fci, NULL, &G_SHB.fence) != VK_SUCCESS) {
+        pthread_mutex_unlock(&g_shb_mu);
+        return -1;
+    }
+    G_SHB.owner_token = ++g_shb_next_owner;
+    G_SHB.faulted = 0;
     G_SHB.ready = 1;
+    pthread_mutex_unlock(&g_shb_mu);
     return 0;
 }
 
@@ -889,7 +940,7 @@ int tripi_gpu_shared_bank_set_layer_f32s(
 }
 
 int tripi_gpu_shared_bank_submit(int layer, const float *h_in, int M_in) {
-    if (!G_SHB.ready || G_SHB.in_flight || !h_in || layer < 0 || (uint32_t)layer >= G_SHB.n_layers) return -1;
+    if (!G_SHB.ready || G_SHB.faulted || G_SHB.in_flight || !h_in || layer < 0 || (uint32_t)layer >= G_SHB.n_layers) return -1;
     if (!G_SHB.layer_set[layer] || M_in <= 0 || (uint32_t)M_in > G_SHB.max_M) return -1;
 
     const uint32_t M = (uint32_t)M_in, H = G_SHB.H, FF = G_SHB.FF, nb_H = H / 32u;
@@ -970,6 +1021,20 @@ int tripi_gpu_shared_bank_submit(int layer, const float *h_in, int M_in) {
     vkCmdPushConstants(G_SHB.cb, G_SHB.p_dn.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dpc), &dpc);
     vkCmdDispatch(G_SHB.cb, (H + 15u) / 16u, (M + 7u) / 8u, 1);
 
+    /* Explicit compute-to-host memory barrier for b_out visibility before CPU readback */
+    VkBufferMemoryBarrier bmb_host = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .buffer = G_SHB.b_out.buf,
+        .offset = 0,
+        .size   = (VkDeviceSize)((size_t)M * H * sizeof(float)),
+    };
+    vkCmdPipelineBarrier(G_SHB.cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                         0, 0, NULL, 1, &bmb_host, 0, NULL);
+
     vkEndCommandBuffer(G_SHB.cb);
     vkResetFences(S.dev, 1, &G_SHB.fence);
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &G_SHB.cb };
@@ -979,10 +1044,14 @@ int tripi_gpu_shared_bank_submit(int layer, const float *h_in, int M_in) {
 }
 
 int tripi_gpu_shared_bank_wait_add(int M_in, float *out_accum) {
-    if (!G_SHB.ready || !G_SHB.in_flight || !out_accum || M_in <= 0 || (uint32_t)M_in > G_SHB.max_M) return -1;
+    if (!G_SHB.ready || G_SHB.faulted || !G_SHB.in_flight || !out_accum || M_in <= 0 || (uint32_t)M_in > G_SHB.max_M) return -1;
     VkResult wr = vkWaitForFences(S.dev, 1, &G_SHB.fence, VK_TRUE, 5000000000ULL);
+    if (wr != VK_SUCCESS) {
+        /* Do NOT clear in_flight on fence error/timeout; quarantine so buffers are never reused/freed */
+        G_SHB.faulted = 1;
+        return -2;
+    }
     G_SHB.in_flight = 0;
-    if (wr != VK_SUCCESS) return -2;
 
     const size_t total = (size_t)M_in * G_SHB.H;
     const float *src = (const float *)G_SHB.b_out.map;

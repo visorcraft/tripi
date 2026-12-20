@@ -145,6 +145,7 @@ static void test_fg_wait_and_eviction_cost_gating(void) {
     TriPiStreamPolicyConfig cfg;
     tripi_stream_policy_config_default(&cfg, TRIPI_STREAM_MODEL_GPTOSS, 16, 64, 4, 13u * 1024u * 1024u);
     cfg.max_fg_wait_frac = 0.35;
+    cfg.max_read_amp_ratio = 1.0; /* isolate fg_wait and eviction cost-benefit from read-amp cap */
     cfg.max_lookahead_layers = 4;
 
     TriPiStreamPolicy *pol = tripi_stream_policy_create(&cfg);
@@ -495,6 +496,61 @@ static void test_end_to_end_with_stream_store(void) {
     close(fd);
 }
 
+/* ----------------------------------------------------------------------------
+ * 8. Post-I/O actual issued byte accounting reconciles cached no-op prefetches
+ * ---------------------------------------------------------------------------- */
+static void test_post_io_actual_byte_accounting(void) {
+    const uint32_t EXP_B = 1024u * 1024u;
+    TriPiStreamPolicyConfig cfg;
+    tripi_stream_policy_config_default(&cfg, TRIPI_STREAM_MODEL_GPTOSS, 8, 16, 2, EXP_B);
+    cfg.max_read_amp_ratio = 0.25;
+    cfg.bootstrap_demand_bytes = 0;
+
+    TriPiStreamPolicy *pol = tripi_stream_policy_create(&cfg);
+    CHECK(pol != NULL, "policy create failed");
+
+    /* Seed 10 misses (10 MiB demand) -> 0.25 read-amp budget allows 2.5 MiB = 2 experts */
+    TriPiStreamStats st;
+    memset(&st, 0, sizeof(st));
+    st.cache_hits = 10;
+    st.cache_misses = 10;
+    st.io_stall_ns = 10000000ULL;
+    st.prefetch_issued = 0;
+    st.prefetch_requested_bytes = 0;
+    tripi_stream_policy_sync_stats(pol, &st, 0.50);
+
+    TriPiPrefetchCandidate cands[2] = {
+        { .target_layer = 2, .expert_id = 1, .lookahead_dist = 1, .est_prob = 0.95f },
+        { .target_layer = 2, .expert_id = 2, .lookahead_dist = 1, .est_prob = 0.95f },
+    };
+    TriPiPrefetchCandidate out[2];
+    int got = tripi_stream_policy_admit(pol, cands, 2, out, 2);
+    CHECK(got == 2, "expected 2 admitted candidates, got %d", got);
+
+    /* Before sync_stats, pending unacked bytes reflect the 2 MiB admitted */
+    TriPiStreamPolicyStats ps;
+    tripi_stream_policy_get_stats(pol, &ps);
+    CHECK(ps.admitted_prefetch_bytes == 2ULL * EXP_B,
+          "expected 2 MiB pending unacked, got %llu", (unsigned long long)ps.admitted_prefetch_bytes);
+
+    /* Now sync store stats showing only 1 MiB was actually issued (the other expert was cached) */
+    st.prefetch_issued = 1;
+    st.prefetch_requested_bytes = 1ULL * EXP_B;
+    tripi_stream_policy_sync_stats(pol, &st, 0.50);
+    tripi_stream_policy_get_stats(pol, &ps);
+    CHECK(ps.admitted_prefetch_bytes == 1ULL * EXP_B,
+          "expected post-I/O reconciled 1 MiB, got %llu", (unsigned long long)ps.admitted_prefetch_bytes);
+    CHECK(fabs(ps.read_amp_ratio - 0.10) < 1e-6,
+          "expected post-I/O read_amp_ratio=0.10, got %.4f", ps.read_amp_ratio);
+
+    /* Because 1.5 MiB budget remains after reconciliation, 1 more candidate is admitted */
+    TriPiPrefetchCandidate c3 = { .target_layer = 3, .expert_id = 4, .lookahead_dist = 1, .est_prob = 0.95f };
+    got = tripi_stream_policy_admit(pol, &c3, 1, out, 1);
+    CHECK(got == 1, "expected 1 more candidate admitted after post-I/O reconciliation, got %d", got);
+
+    tripi_stream_policy_destroy(pol);
+}
+
 int main(void) {
     printf("Running W10 stream policy unit tests...\n");
     RUN_TEST(test_observer_transition_and_precision_recall);
@@ -504,6 +560,7 @@ int main(void) {
     RUN_TEST(test_io_stall_regime_gptoss_multilayer);
     RUN_TEST(test_ple_cache_admission);
     RUN_TEST(test_end_to_end_with_stream_store);
+    RUN_TEST(test_post_io_actual_byte_accounting);
 
     if (g_tests_failed == 0) {
         printf("ALL PASS (%d/%d tests)\n", g_tests_run, g_tests_run);

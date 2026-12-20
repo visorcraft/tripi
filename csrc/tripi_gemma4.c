@@ -181,7 +181,8 @@ struct TriPiGemma4Runner {
 
     /* W4: Multi-slot KV pool (lazy per-slot allocation, zero extra RAM at B=1) */
     G4SlotState      slots[TRIPI_G4_MAX_SLOTS];
-    int32_t          active_slot;   /* currently loaded slot in NPU DDR, or -1 */
+    int32_t          active_slot;    /* currently loaded slot in NPU DDR, or -1 */
+    int32_t          last_h_row_idx; /* row index in va_h_out holding the most recent token's hidden state */
 };
 
 static double mono_sec(void) {
@@ -1572,7 +1573,10 @@ static int g4_run_chunk(TriPiGemma4Runner *r, const int32_t *ids, const float *e
     if (rc != 0) return rc;
 
     if (kv_only) r->stats.kv_only_chunks++;
-    else         r->stats.full_chunks++;
+    else {
+        r->stats.full_chunks++;
+        r->last_h_row_idx = (n_real > 0) ? (n_real - 1) : 0;
+    }
 
     if (!kv_only && capture_aux && out_aux) {
         g4_gather_aux_rows(r, n_real, out_aux);
@@ -1963,6 +1967,7 @@ static int g4_prefill_impl(TriPiGemma4Runner *r, const int32_t *ids, const float
 
             rc = g4_exec_graph(r, TRIPI_G4_GRAPH_CONT_L14_34, 1, (uint32_t)(r->phys_pos - 1), NULL);
             if (rc != 0) return rc;
+            r->last_h_row_idx = 0;
             r->stats.l14_continuations++;
             if (do_head) {
                 if (topk_opt) {
@@ -2338,12 +2343,18 @@ int tripi_gemma4_batch_forward(
     for (int b = 0; b < B; b++) {
         int sid = slot_ids[b];
         int n   = lens[b];
-        if (sid < 0 || sid >= TRIPI_G4_MAX_SLOTS || n <= 0) return -1;
+        if (sid < 0 || sid >= TRIPI_G4_MAX_SLOTS || n <= 0 || pos0s[b] < 0) return -1;
         if (tripi_gemma4_slot_load_live(r, sid) != 0) return -1;
-        if (pos0s[b] == 0 && r->phys_pos != 0) {
-            r->phys_pos    = 0;
-            r->phys_offset = 0;
-            r->n_rebases   = 0;
+        if (pos0s[b] == 0) {
+            if (r->phys_pos != 0 || r->phys_offset != 0) {
+                r->phys_pos    = 0;
+                r->phys_offset = 0;
+                r->n_rebases   = 0;
+            }
+        } else {
+            /* Explicitly validate caller pos0 against slot's logical KV position */
+            int32_t slot_logical_pos = r->phys_offset + r->phys_pos;
+            if (pos0s[b] != slot_logical_pos) return -1;
         }
 
         int rc = 0;
@@ -2376,9 +2387,12 @@ int tripi_gemma4_batch_forward(
             if (rc == 0) {
                 if (out_argmax_opt) out_argmax_opt[b] = nt;
                 if (out_h_final_opt) {
+                    int32_t last_row = (r->last_h_row_idx >= 0) ? r->last_h_row_idx : 0;
                     const float *va_h = (const float *)r->npu_info.va_h_out;
-                    if (r->fn_inval) r->fn_inval((void *)va_h, (size_t)H * sizeof(float));
-                    memcpy(out_h_final_opt + (size_t)b * (size_t)H, va_h, (size_t)H * sizeof(float));
+                    if (r->fn_inval) r->fn_inval((void *)va_h, (size_t)(last_row + 1) * (size_t)H * sizeof(float));
+                    memcpy(out_h_final_opt + (size_t)b * (size_t)H,
+                           va_h + (size_t)last_row * (size_t)H,
+                           (size_t)H * sizeof(float));
                 }
             }
         }
