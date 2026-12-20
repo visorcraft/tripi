@@ -718,7 +718,6 @@ static struct {
     float   *cpu_head_xs_us;
     float   *cpu_head_xsum_us;
     int      head_cur_M;
-    int      head_pool_locked;
     double   cpu_head_t0, cpu_head_last_ms;
 
     // In-chain FFN co-execution state
@@ -4854,11 +4853,14 @@ int tripi_head_init_prepacked(const char *spv_dir, int K, int cpu_fmt, int gpu_f
     return 0;
 }
 
+static __thread int g_tls_head_locked = 0;
+
 void tripi_head_launch(const float *h_raw, const float *w_out, float eps, int M) {
     pthread_mutex_lock(&g_cix_pool_mu);
     int K = S.head_K, nb = S.head_nb;
     if (M < 1 || M > 12 || K <= 0 || K > 8192 || (K & 31) != 0 || nb <= 0 || nb > 256 || !h_raw) {
         fprintf(stderr, "[tripi_cix] tripi_head_launch rejected invalid M=%d K=%d nb=%d\n", M, K, nb);
+        g_tls_head_locked = 0;
         pthread_mutex_unlock(&g_cix_pool_mu);
         return;
     }
@@ -4866,6 +4868,7 @@ void tripi_head_launch(const float *h_raw, const float *w_out, float eps, int M)
     int run_gpu = S.use_gpu && sp->gpu_N > 0 && S.cbs[M] != VK_NULL_HANDLE;
     int run_cpu = S.use_cpu_head && sp->cpu_N > 0;
     if (!run_gpu && !run_cpu) {
+        g_tls_head_locked = 0;
         pthread_mutex_unlock(&g_cix_pool_mu);
         return;
     }
@@ -5007,7 +5010,6 @@ void tripi_head_launch(const float *h_raw, const float *w_out, float eps, int M)
         }
     }
     if (run_cpu) {
-        S.head_pool_locked = 1;
         S.cpu_head_t0 = now_s();
         S.head_cur_M = M;
         if (S.a520_head_mode != 0) {
@@ -5017,16 +5019,29 @@ void tripi_head_launch(const float *h_raw, const float *w_out, float eps, int M)
         }
         if (S.a520_head_mode == 1 && S.nt_a520 > 0) dispatch_a520(JOB_HEAD);
         dispatch_pool(JOB_HEAD);
-    } else {
-        pthread_mutex_unlock(&g_cix_pool_mu);
     }
+    /* Keep g_cix_pool_mu held across CPU, GPU-only, and hybrid launches until tripi_head_wait(). */
+    g_tls_head_locked = 1;
 }
 
 void tripi_head_wait(int M, float *gpu_max, int32_t *gpu_id, float *cpu_max, int32_t *cpu_id,
                     double *out_gpu_ms, double *out_cpu_ms) {
+    if (!g_tls_head_locked) {
+        if (M >= 1 && M <= 12) {
+            for (int m = 0; m < M; m++) {
+                gpu_max[m] = -3.4e38f; gpu_id[m] = -1;
+                cpu_max[m] = -3.4e38f; cpu_id[m] = -1;
+            }
+        }
+        if (out_gpu_ms) *out_gpu_ms = 0.0;
+        if (out_cpu_ms) *out_cpu_ms = 0.0;
+        return;
+    }
     if (M < 1 || M > 12) {
         if (out_gpu_ms) *out_gpu_ms = 0.0;
         if (out_cpu_ms) *out_cpu_ms = 0.0;
+        g_tls_head_locked = 0;
+        pthread_mutex_unlock(&g_cix_pool_mu);
         return;
     }
     const TriPiHeadSplit *sp = &S.splits[M];
@@ -5037,7 +5052,7 @@ void tripi_head_wait(int M, float *gpu_max, int32_t *gpu_id, float *cpu_max, int
         cpu_max[m] = -3.4e38f; cpu_id[m] = -1;
     }
     S.gpu_last_ms = 0.0;
-    if (run_cpu && S.head_pool_locked) {
+    if (run_cpu) {
         wait_pool();
         if (S.a520_head_mode == 1 && S.nt_a520 > 0) {
             wait_a520();
@@ -5062,8 +5077,6 @@ void tripi_head_wait(int M, float *gpu_max, int32_t *gpu_id, float *cpu_max, int
                 }
             }
         }
-        S.head_pool_locked = 0;
-        pthread_mutex_unlock(&g_cix_pool_mu);
     } else {
         S.cpu_head_last_ms = 0.0;
     }
@@ -5082,6 +5095,8 @@ void tripi_head_wait(int M, float *gpu_max, int32_t *gpu_id, float *cpu_max, int
     }
     if (out_gpu_ms) *out_gpu_ms = S.gpu_last_ms;
     if (out_cpu_ms) *out_cpu_ms = S.cpu_head_last_ms;
+    g_tls_head_locked = 0;
+    pthread_mutex_unlock(&g_cix_pool_mu);
 }
 
 static void *vk_a520_worker_fn(void *arg) {
