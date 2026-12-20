@@ -81,6 +81,7 @@ static void v4_free_vbuf(VBuf *b) {
 static void v4_free_vpipe(VPipe *p) {
     if (!p) return;
     if (S.dev) {
+        if (p->ds && S.dpool) vkFreeDescriptorSets(S.dev, S.dpool, 1, &p->ds);
         if (p->pipe) vkDestroyPipeline(S.dev, p->pipe, NULL);
         if (p->sm)   vkDestroyShaderModule(S.dev, p->sm, NULL);
         if (p->pl)   vkDestroyPipelineLayout(S.dev, p->pl, NULL);
@@ -826,6 +827,9 @@ static void v4_gpu_shared_bank_destroy_locked(void) {
             vkDestroyDescriptorPool(S.dev, G_SHB.dpool, NULL);
             G_SHB.dpool = VK_NULL_HANDLE;
         }
+        G_SHB.p_gu.ds = VK_NULL_HANDLE;
+        G_SHB.p_sw.ds = VK_NULL_HANDLE;
+        G_SHB.p_dn.ds = VK_NULL_HANDLE;
         v4_free_vpipe(&G_SHB.p_gu);
         v4_free_vpipe(&G_SHB.p_sw);
         v4_free_vpipe(&G_SHB.p_dn);

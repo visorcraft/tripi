@@ -38,7 +38,7 @@ typedef void (*g4_cache_fn)(void *, size_t);
 typedef void (*g4_stage_q8_fn)(float *, const uint8_t *, const int32_t *, int, int, int, float);
 typedef void (*g4_gather_aux_fn)(float *, const uintptr_t *, int, int, const int32_t *, int);
 typedef void (*g4_rebase_f16_fn)(uintptr_t, uintptr_t, int, int, int, int, int, int, const float *, const float *);
-typedef void (*g4_chain_arm_fn)(const TriPiChainStep *, int, volatile int32_t *, volatile int32_t *, int);
+typedef int  (*g4_chain_arm_fn)(const TriPiChainStep *, int, volatile int32_t *, volatile int32_t *, int);
 typedef void (*g4_chain_cancel_fn)(void);
 typedef int  (*g4_chain_wait_fn)(TriPiChainStats *);
 typedef int  (*g4_gpu_chain_init_fn)(const char *, size_t, size_t, int, int);
@@ -946,7 +946,12 @@ static int g4_exec_graph(TriPiGemma4Runner *r, int kind, int real_m, uint32_t po
             r->fn_clean((void *)req, 12u * 64u);
             r->fn_clean((void *)ack, 64u);
         }
-        r->fn_chain_arm(cc->steps, cc->n_steps, req, ack, 12);
+        int arm_rc = r->fn_chain_arm(cc->steps, cc->n_steps, req, ack, 12);
+        if (arm_rc != 0) {
+            r->quarantined = true;
+            r->last_error  = arm_rc;
+            return arm_rc;
+        }
     }
 
     double exec_s = 0.0;
@@ -1307,6 +1312,24 @@ static int g4_run_head(TriPiGemma4Runner *r, int m_geom, int n_real,
             if (v > best_v || (v == best_v && raw > best_raw)) {
                 best_v = v; best_raw = raw; best_id = (int32_t)p[1];
             }
+        }
+        if (use_cix && r->head_splits[m_geom].gpu_N > 0 && gpu_id[m] < 0) {
+            /* P0-3: GPU head failed; fall back to full-vocab CPU scan instead of partial slice. */
+            float *full_lg = (float *)malloc((size_t)r->info.vocab * sizeof(float));
+            if (!full_lg) return -1;
+            int frc = g4_compute_full_logits_row(r, va_h + (size_t)m * (size_t)H, full_lg);
+            if (frc != 0) {
+                free(full_lg);
+                return frc;
+            }
+            int32_t fb_id = 0;
+            float fb_v = full_lg[0];
+            for (int v = 1; v < r->info.vocab; v++) {
+                if (full_lg[v] > fb_v) { fb_v = full_lg[v]; fb_id = v; }
+            }
+            free(full_lg);
+            if (out_ids) out_ids[m] = fb_id;
+            continue;
         }
         if (use_cix) {
             if (gpu_id[m] >= 0) {

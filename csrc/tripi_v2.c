@@ -108,7 +108,7 @@ static void v2_exec_trampoline(int tid, int nt, void *arg) {
     v2_in_parallel = 0;
 }
 
-static uint64_t g_v2_par_calls = 0;
+static _Atomic uint64_t g_v2_par_calls = 0;
 
 static inline int v2_par_stats_enabled(void) {
     static int cached = -1;
@@ -139,7 +139,7 @@ static int v2_parallel_nt(V2TaskFn fn, void *ctx) {
         fn(0, 1, ctx);
         return 1;
     }
-    g_v2_par_calls++;
+    atomic_fetch_add_explicit(&g_v2_par_calls, 1u, memory_order_relaxed);
     v2_tls_capture_to_pool();
     V2ExecTrampolineCtx tctx = { fn, ctx };
     P.exec_adapter.parallel_fn(P.exec_adapter.ex, v2_exec_trampoline, &tctx);
@@ -189,10 +189,18 @@ int tripi_v2_init_pool(int n_threads, const int *cpu_ids) {
     }
 
     pthread_mutex_lock(&g_v2_dispatch_mu);
-    memset(&P, 0, sizeof(P));
-    for (int i = 0; i < n_threads; i++) P.cpu_ids[i] = local_cpus[i];
+    for (int i = 0; i < V2_MAX_THREADS; i++) P.cpu_ids[i] = (i < n_threads) ? local_cpus[i] : 0;
     P.ex = ex;
     tripi_executor_make_adapter(P.ex, &P.exec_adapter);
+    P.active_abuf      = NULL;
+    P.active_dense     = NULL;
+    P.active_moe       = NULL;
+    P.active_moe_slots = NULL;
+    P.active_moe_mtp   = NULL;
+    P.active_q4        = NULL;
+    P.active_q4_slots  = NULL;
+    P.active_go        = NULL;
+    P.active_e3        = NULL;
     atomic_store_explicit(&P.nt, n_threads, memory_order_release);
     atomic_store_explicit(&P.n_spawned, n_threads, memory_order_release);
     atomic_store_explicit(&P.initialized, 1, memory_order_release);
@@ -238,6 +246,7 @@ void tripi_v2_restore_caller_affinity(void) {
         cpu_set_t set = g_v2_tls_orig_cpus;
         g_v2_tls_has_orig_cpus = 0;
         (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+        return;
     }
     pthread_mutex_lock(&g_v2_dispatch_mu);
     if (P.ex) {
