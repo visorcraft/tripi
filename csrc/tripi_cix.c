@@ -861,6 +861,7 @@ static void free_vbuf(VBuf *b) {
 static void free_vpipe(VPipe *p) {
     if (!p) return;
     if (S.dev) {
+        if (p->ds && S.dpool) vkFreeDescriptorSets(S.dev, S.dpool, 1, &p->ds);
         if (p->pipe) vkDestroyPipeline(S.dev, p->pipe, NULL);
         if (p->sm)   vkDestroyShaderModule(S.dev, p->sm, NULL);
         if (p->pl)   vkDestroyPipelineLayout(S.dev, p->pl, NULL);
@@ -1077,7 +1078,7 @@ static int ensure_vk_init(void) {
         return -1;
     }
     VkDescriptorPoolSize dps = { .type=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount=256 };
-    VkDescriptorPoolCreateInfo dpci = { .sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets=64, .poolSizeCount=1, .pPoolSizes=&dps };
+    VkDescriptorPoolCreateInfo dpci = { .sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .flags=VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT, .maxSets=64, .poolSizeCount=1, .pPoolSizes=&dps };
     vr = vkCreateDescriptorPool(S.dev, &dpci, NULL, &S.dpool);
     if (vr != VK_SUCCESS) {
         cix_vk_log(TRIPI_VK_ERR_VK_CALL, vr, "vkCreateDescriptorPool", __LINE__);
@@ -3247,7 +3248,6 @@ static void worker_run_chain(WorkerState *w) {
                         __atomic_store_n(&S.chain_gpu_err, 1, __ATOMIC_RELEASE);
                         __atomic_store_n(&S.chain_cancel, 1, __ATOMIC_RELEASE);
                         S.chain_stats.err = -(s + 1);
-                        use_gc = 0;
                         __atomic_store_n(&S.chain_gpu_ready, 1, __ATOMIC_RELEASE);
                     }
                     t_sub0 = now_s();
@@ -3266,11 +3266,20 @@ static void worker_run_chain(WorkerState *w) {
                 double tgw0 = t_cpu_end;
                 if (S.use_a520_vk && S.vk_thr_ready) {
                     while (__atomic_load_n(&S.chain_gpu_ready, __ATOMIC_ACQUIRE) == 0) {}
-                } else {
+                } else if (!__atomic_load_n(&S.chain_gpu_err, __ATOMIC_ACQUIRE)) {
                     if (S.gc_use_fence) {
-                        while (vkGetFenceStatus(S.dev, S.gc_fence) == VK_NOT_READY) {}
-                        VkResult rvr = vkResetFences(S.dev, 1, &S.gc_fence);
-                        if (rvr != VK_SUCCESS) cix_vk_log(TRIPI_VK_ERR_VK_CALL, rvr, "vkResetFences(chain)", __LINE__);
+                        VkResult fvr;
+                        while ((fvr = vkGetFenceStatus(S.dev, S.gc_fence)) == VK_NOT_READY) {}
+                        if (fvr != VK_SUCCESS) {
+                            cix_vk_log(TRIPI_VK_ERR_VK_CALL, fvr, "vkGetFenceStatus(chain)", __LINE__);
+                            __atomic_store_n(&S.chain_gpu_err, 1, __ATOMIC_RELEASE);
+                        } else {
+                            VkResult rvr = vkResetFences(S.dev, 1, &S.gc_fence);
+                            if (rvr != VK_SUCCESS) {
+                                cix_vk_log(TRIPI_VK_ERR_VK_CALL, rvr, "vkResetFences(chain)", __LINE__);
+                                __atomic_store_n(&S.chain_gpu_err, 1, __ATOMIC_RELEASE);
+                            }
+                        }
                     } else {
                         volatile uint32_t *gflag = (volatile uint32_t *)S.gc_flag.map;
                         uint32_t want = (uint32_t)(s + 1);
@@ -3343,7 +3352,9 @@ static void worker_run_chain(WorkerState *w) {
             __atomic_fetch_add(&S.chain_comp_done, 1, __ATOMIC_RELEASE);
             if (use_gc) {
                 while (__atomic_load_n(&S.chain_gpu_ready, __ATOMIC_ACQUIRE) == 0) {}
-                chain_gpu_scatter_ct(st, tid, nt);
+                if (!__atomic_load_n(&S.chain_gpu_err, __ATOMIC_ACQUIRE)) {
+                    chain_gpu_scatter_ct(st, tid, nt);
+                }
                 __atomic_fetch_add(&S.chain_scat_done, 1, __ATOMIC_RELEASE);
             }
         }
@@ -5305,6 +5316,7 @@ void tripi_head_wait(int M, float *gpu_max, int32_t *gpu_id, float *cpu_max, int
             VkResult rvr = vkResetFences(S.dev, 1, &S.fence);
             if (rvr != VK_SUCCESS) {
                 cix_vk_log(TRIPI_VK_ERR_VK_CALL, rvr, "vkResetFences(head)", __LINE__);
+                gpu_wait_err = 1;
             }
         }
         S.gpu_last_ms = (now_s() - S.gpu_t0) * 1e3;
@@ -5358,9 +5370,18 @@ static void *vk_a520_worker_fn(void *arg) {
                 cix_vk_log(TRIPI_VK_ERR_VK_CALL, svr, "vkQueueSubmit(a520)", __LINE__);
                 __atomic_store_n(&S.chain_gpu_err, 1, __ATOMIC_RELEASE);
             } else if (S.gc_use_fence) {
-                while (vkGetFenceStatus(S.dev, S.gc_fence) == VK_NOT_READY) {}
-                VkResult rvr = vkResetFences(S.dev, 1, &S.gc_fence);
-                if (rvr != VK_SUCCESS) cix_vk_log(TRIPI_VK_ERR_VK_CALL, rvr, "vkResetFences(a520)", __LINE__);
+                VkResult fvr;
+                while ((fvr = vkGetFenceStatus(S.dev, S.gc_fence)) == VK_NOT_READY) {}
+                if (fvr != VK_SUCCESS) {
+                    cix_vk_log(TRIPI_VK_ERR_VK_CALL, fvr, "vkGetFenceStatus(a520)", __LINE__);
+                    __atomic_store_n(&S.chain_gpu_err, 1, __ATOMIC_RELEASE);
+                } else {
+                    VkResult rvr = vkResetFences(S.dev, 1, &S.gc_fence);
+                    if (rvr != VK_SUCCESS) {
+                        cix_vk_log(TRIPI_VK_ERR_VK_CALL, rvr, "vkResetFences(a520)", __LINE__);
+                        __atomic_store_n(&S.chain_gpu_err, 1, __ATOMIC_RELEASE);
+                    }
+                }
             } else {
                 uint32_t want = (uint32_t)(s + 1);
                 while (__atomic_load_n(gflag, __ATOMIC_ACQUIRE) != want) {}
@@ -5546,6 +5567,7 @@ static VkCommandBuffer *gc_get_or_record_cbs(const TriPiChainStep *steps, int n_
     if (S.gc_cb_ncache >= 32) return NULL;
 
     VkCommandBuffer *cbs = calloc((size_t)n_steps, sizeof(VkCommandBuffer));
+    if (!cbs) return NULL;
     for (int s = 0; s < n_steps; s++) {
         const TriPiChainStep *st = &steps[s];
         if (st->gpu_N <= 0 || st->gpu_slot < 0) continue;
@@ -5633,7 +5655,7 @@ static VkCommandBuffer *gc_get_or_record_cbs(const TriPiChainStep *steps, int n_
     return cbs;
 }
 
-void tripi_chain_arm(const TriPiChainStep *steps, int n_steps,
+int tripi_chain_arm(const TriPiChainStep *steps, int n_steps,
                     volatile int32_t *req_lines, volatile int32_t *ack_word, int n_req_lines) {
     pthread_mutex_lock(&g_cix_pool_mu);
     S.chain_steps    = steps;
@@ -5654,8 +5676,8 @@ void tripi_chain_arm(const TriPiChainStep *steps, int n_steps,
         fprintf(stderr, "[tripi_hetero] chain rejected: mandatory GPU command buffer recording failed\n");
         S.chain_stats = (TriPiChainStats){0};
         S.chain_stats.err = -1;
-        S.chain_aborted = 1;
-        return;
+        pthread_mutex_unlock(&g_cix_pool_mu);
+        return -1;
     }
     S.prep_a520_in_chain = 0;
     if (S.a520_prep_mode == 2 && S.prep_a520_ready && n_steps > 0 && S.fast_prep &&
@@ -5683,6 +5705,7 @@ void tripi_chain_arm(const TriPiChainStep *steps, int n_steps,
     }
     __atomic_store_n(&S.chain_step_gen, 0, __ATOMIC_RELEASE);
     dispatch_pool(JOB_CHAIN_FFN);
+    return 0;
 }
 
 void tripi_chain_cancel(void) {
