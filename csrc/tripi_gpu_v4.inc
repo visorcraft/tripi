@@ -385,11 +385,34 @@ typedef struct { uint32_t N, K, M; } GShGuPC;
 typedef struct { uint32_t FF, M; } GShSwPC;
 typedef struct { uint32_t H, FF, M, use_scale; } GShDnPC;
 
-static void v4_repack_q8_coalesced(
-    const int8_t *wq_in, const uint16_t *ws_in, uint32_t N, uint32_t K,
-    int8_t *wq_out, uint16_t *ws_out
+static inline float v4_f16_to_f32_exact(uint16_t h) {
+    uint32_t sign = (uint32_t)(h >> 15) << 31;
+    uint32_t exp  = (uint32_t)((h >> 10) & 0x1Fu);
+    uint32_t mant = (uint32_t)(h & 0x3FFu);
+    uint32_t bits;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            bits = sign;
+        } else {
+            /* Subnormal FP16 -> exact normal FP32 (never flushed to zero) */
+            float f = ldexpf((float)mant, -24);
+            return sign ? -f : f;
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out;
+    memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+static void v4_repack_q8_coalesced_f32s(
+    const int8_t *wq_in, const float *ws_in, uint32_t N, uint32_t K,
+    int8_t *wq_out, float *ws_out
 ) {
-    // Repack row-major [N, K] -> coalesced [K/16, N, 16] and [K/32, N] matching valhall_head_m1!
+    // Repack row-major [N, K] -> coalesced [K/16, N, 16] and [K/32, N] FP32 scales.
     const uint32_t n_v4 = K / 16u;
     const uint32_t n_blk = K / 32u;
     for (uint32_t r = 0; r < N; r++) {
@@ -398,6 +421,22 @@ static void v4_repack_q8_coalesced(
         }
         for (uint32_t b = 0; b < n_blk; b++) {
             ws_out[(size_t)b * N + r] = ws_in[(size_t)r * n_blk + b];
+        }
+    }
+}
+
+static void v4_repack_q8_coalesced_f16_to_f32s(
+    const int8_t *wq_in, const uint16_t *ws_in, uint32_t N, uint32_t K,
+    int8_t *wq_out, float *ws_out
+) {
+    const uint32_t n_v4 = K / 16u;
+    const uint32_t n_blk = K / 32u;
+    for (uint32_t r = 0; r < N; r++) {
+        for (uint32_t vi = 0; vi < n_v4; vi++) {
+            memcpy(wq_out + ((size_t)vi * N + r) * 16u, wq_in + (size_t)r * K + (size_t)vi * 16u, 16u);
+        }
+        for (uint32_t b = 0; b < n_blk; b++) {
+            ws_out[(size_t)b * N + r] = v4_f16_to_f32_exact(ws_in[(size_t)r * n_blk + b]);
         }
     }
 }
@@ -421,11 +460,12 @@ void tripi_gpu_shared_free(void) {
     memset(&G_SH, 0, sizeof(G_SH));
 }
 
-int tripi_gpu_shared_init(
+static int v4_gpu_shared_init_impl(
     const char *spv_dir, uint32_t H, uint32_t FF, uint32_t max_M,
-    const int8_t *wg_q, const uint16_t *wg_s,
-    const int8_t *wu_q, const uint16_t *wu_s,
-    const int8_t *wd_q, const uint16_t *wd_s
+    const int8_t *wg_q, const void *wg_s,
+    const int8_t *wu_q, const void *wu_s,
+    const int8_t *wd_q, const void *wd_s,
+    int scales_are_f32
 ) {
     if (!spv_dir || H == 0 || FF == 0 || (H % 32u) != 0 || (FF % 32u) != 0 || max_M == 0) return -1;
     if (!wg_q || !wg_s || !wu_q || !wu_s || !wd_q || !wd_s) return -1;
@@ -438,15 +478,21 @@ int tripi_gpu_shared_init(
     G_SH.H = H; G_SH.FF = FF; G_SH.max_M = max_M;
 
     G_SH.b_wgq = v4_mk_vbuf((size_t)FF * H);
-    G_SH.b_wgs = v4_mk_vbuf((size_t)FF * (H / 32u) * 2u);
+    G_SH.b_wgs = v4_mk_vbuf((size_t)FF * (H / 32u) * sizeof(float));
     G_SH.b_wuq = v4_mk_vbuf((size_t)FF * H);
-    G_SH.b_wus = v4_mk_vbuf((size_t)FF * (H / 32u) * 2u);
+    G_SH.b_wus = v4_mk_vbuf((size_t)FF * (H / 32u) * sizeof(float));
     G_SH.b_wdq = v4_mk_vbuf((size_t)H * FF);
-    G_SH.b_wds = v4_mk_vbuf((size_t)H * (FF / 32u) * 2u);
+    G_SH.b_wds = v4_mk_vbuf((size_t)H * (FF / 32u) * sizeof(float));
 
-    v4_repack_q8_coalesced(wg_q, wg_s, FF, H,  (int8_t *)G_SH.b_wgq.map, (uint16_t *)G_SH.b_wgs.map);
-    v4_repack_q8_coalesced(wu_q, wu_s, FF, H,  (int8_t *)G_SH.b_wuq.map, (uint16_t *)G_SH.b_wus.map);
-    v4_repack_q8_coalesced(wd_q, wd_s, H,  FF, (int8_t *)G_SH.b_wdq.map, (uint16_t *)G_SH.b_wds.map);
+    if (scales_are_f32) {
+        v4_repack_q8_coalesced_f32s(wg_q, (const float *)wg_s, FF, H,  (int8_t *)G_SH.b_wgq.map, (float *)G_SH.b_wgs.map);
+        v4_repack_q8_coalesced_f32s(wu_q, (const float *)wu_s, FF, H,  (int8_t *)G_SH.b_wuq.map, (float *)G_SH.b_wus.map);
+        v4_repack_q8_coalesced_f32s(wd_q, (const float *)wd_s, H,  FF, (int8_t *)G_SH.b_wdq.map, (float *)G_SH.b_wds.map);
+    } else {
+        v4_repack_q8_coalesced_f16_to_f32s(wg_q, (const uint16_t *)wg_s, FF, H,  (int8_t *)G_SH.b_wgq.map, (float *)G_SH.b_wgs.map);
+        v4_repack_q8_coalesced_f16_to_f32s(wu_q, (const uint16_t *)wu_s, FF, H,  (int8_t *)G_SH.b_wuq.map, (float *)G_SH.b_wus.map);
+        v4_repack_q8_coalesced_f16_to_f32s(wd_q, (const uint16_t *)wd_s, H,  FF, (int8_t *)G_SH.b_wdq.map, (float *)G_SH.b_wds.map);
+    }
 
     G_SH.b_xq = v4_mk_vbuf((size_t)max_M * H);
     G_SH.b_xs = v4_mk_vbuf((size_t)max_M * (H / 32u) * sizeof(float));
@@ -480,6 +526,24 @@ int tripi_gpu_shared_init(
     return 0;
 }
 
+int tripi_gpu_shared_init(
+    const char *spv_dir, uint32_t H, uint32_t FF, uint32_t max_M,
+    const int8_t *wg_q, const uint16_t *wg_s,
+    const int8_t *wu_q, const uint16_t *wu_s,
+    const int8_t *wd_q, const uint16_t *wd_s
+) {
+    return v4_gpu_shared_init_impl(spv_dir, H, FF, max_M, wg_q, wg_s, wu_q, wu_s, wd_q, wd_s, 0);
+}
+
+int tripi_gpu_shared_init_f32s(
+    const char *spv_dir, uint32_t H, uint32_t FF, uint32_t max_M,
+    const int8_t *wg_q, const float *wg_s,
+    const int8_t *wu_q, const float *wu_s,
+    const int8_t *wd_q, const float *wd_s
+) {
+    return v4_gpu_shared_init_impl(spv_dir, H, FF, max_M, wg_q, wg_s, wu_q, wu_s, wd_q, wd_s, 1);
+}
+
 int tripi_gpu_shared_run(
     const float *x_in, const float *row_scale_opt, uint32_t M,
     float *out_y, double *out_ms
@@ -497,7 +561,7 @@ int tripi_gpu_shared_run(
             float amax = 0.0f;
             for (int i = 0; i < 32; i++) { float ax = fabsf(xb[i]); if (ax > amax) amax = ax; }
             float d = amax / 127.0f;
-            float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+            float id = (d > 1e-30f) ? (1.0f / d) : 0.0f;
             xs[(size_t)m * nb_H + b] = d;
             int8_t *dq = xq + (size_t)m * H + (size_t)b * 32u;
             for (int i = 0; i < 32; i++) {
@@ -661,9 +725,9 @@ int tripi_gpu_shared_bank_init(
     G_SHB.n_layers = n_layers; G_SHB.H = H; G_SHB.FF = FF; G_SHB.max_M = max_M;
 
     const size_t sz_wq_gu = (size_t)FF * H;
-    const size_t sz_ws_gu = (size_t)FF * (H / 32u) * 2u;
+    const size_t sz_ws_gu = (size_t)FF * (H / 32u) * sizeof(float);
     const size_t sz_wq_dn = (size_t)H * FF;
-    const size_t sz_ws_dn = (size_t)H * (FF / 32u) * 2u;
+    const size_t sz_ws_dn = (size_t)H * (FF / 32u) * sizeof(float);
     G_SHB.str_wq_gu = v4_align256(sz_wq_gu);
     G_SHB.str_ws_gu = v4_align256(sz_ws_gu);
     G_SHB.str_wq_dn = v4_align256(sz_wq_dn);
@@ -767,25 +831,32 @@ int tripi_gpu_shared_bank_init(
     return 0;
 }
 
-int tripi_gpu_shared_bank_set_layer(
+static int v4_gpu_shared_bank_set_layer_impl(
     uint32_t layer,
-    const int8_t *wg_q, const uint16_t *wg_s,
-    const int8_t *wu_q, const uint16_t *wu_s,
-    const int8_t *wd_q, const uint16_t *wd_s,
-    const float *gate_inp_opt
+    const int8_t *wg_q, const void *wg_s,
+    const int8_t *wu_q, const void *wu_s,
+    const int8_t *wd_q, const void *wd_s,
+    const float *gate_inp_opt,
+    int scales_are_f32
 ) {
     if (!G_SHB.ready || layer >= G_SHB.n_layers) return -1;
     if (!wg_q || !wg_s || !wu_q || !wu_s || !wd_q || !wd_s) return -1;
     const uint32_t H = G_SHB.H, FF = G_SHB.FF;
-    v4_repack_q8_coalesced(wg_q, wg_s, FF, H,
-        (int8_t *)((uint8_t *)G_SHB.b_wgq.map + layer * G_SHB.str_wq_gu),
-        (uint16_t *)((uint8_t *)G_SHB.b_wgs.map + layer * G_SHB.str_ws_gu));
-    v4_repack_q8_coalesced(wu_q, wu_s, FF, H,
-        (int8_t *)((uint8_t *)G_SHB.b_wuq.map + layer * G_SHB.str_wq_gu),
-        (uint16_t *)((uint8_t *)G_SHB.b_wus.map + layer * G_SHB.str_ws_gu));
-    v4_repack_q8_coalesced(wd_q, wd_s, H, FF,
-        (int8_t *)((uint8_t *)G_SHB.b_wdq.map + layer * G_SHB.str_wq_dn),
-        (uint16_t *)((uint8_t *)G_SHB.b_wds.map + layer * G_SHB.str_ws_dn));
+    int8_t *dgq = (int8_t *)((uint8_t *)G_SHB.b_wgq.map + layer * G_SHB.str_wq_gu);
+    float  *dgs = (float  *)((uint8_t *)G_SHB.b_wgs.map + layer * G_SHB.str_ws_gu);
+    int8_t *duq = (int8_t *)((uint8_t *)G_SHB.b_wuq.map + layer * G_SHB.str_wq_gu);
+    float  *dus = (float  *)((uint8_t *)G_SHB.b_wus.map + layer * G_SHB.str_ws_gu);
+    int8_t *ddq = (int8_t *)((uint8_t *)G_SHB.b_wdq.map + layer * G_SHB.str_wq_dn);
+    float  *dds = (float  *)((uint8_t *)G_SHB.b_wds.map + layer * G_SHB.str_ws_dn);
+    if (scales_are_f32) {
+        v4_repack_q8_coalesced_f32s(wg_q, (const float *)wg_s, FF, H,  dgq, dgs);
+        v4_repack_q8_coalesced_f32s(wu_q, (const float *)wu_s, FF, H,  duq, dus);
+        v4_repack_q8_coalesced_f32s(wd_q, (const float *)wd_s, H,  FF, ddq, dds);
+    } else {
+        v4_repack_q8_coalesced_f16_to_f32s(wg_q, (const uint16_t *)wg_s, FF, H,  dgq, dgs);
+        v4_repack_q8_coalesced_f16_to_f32s(wu_q, (const uint16_t *)wu_s, FF, H,  duq, dus);
+        v4_repack_q8_coalesced_f16_to_f32s(wd_q, (const uint16_t *)wd_s, H,  FF, ddq, dds);
+    }
     free(G_SHB.gate_inp[layer]);
     G_SHB.gate_inp[layer] = NULL;
     if (gate_inp_opt) {
@@ -795,6 +866,26 @@ int tripi_gpu_shared_bank_set_layer(
     }
     G_SHB.layer_set[layer] = 1;
     return 0;
+}
+
+int tripi_gpu_shared_bank_set_layer(
+    uint32_t layer,
+    const int8_t *wg_q, const uint16_t *wg_s,
+    const int8_t *wu_q, const uint16_t *wu_s,
+    const int8_t *wd_q, const uint16_t *wd_s,
+    const float *gate_inp_opt
+) {
+    return v4_gpu_shared_bank_set_layer_impl(layer, wg_q, wg_s, wu_q, wu_s, wd_q, wd_s, gate_inp_opt, 0);
+}
+
+int tripi_gpu_shared_bank_set_layer_f32s(
+    uint32_t layer,
+    const int8_t *wg_q, const float *wg_s,
+    const int8_t *wu_q, const float *wu_s,
+    const int8_t *wd_q, const float *wd_s,
+    const float *gate_inp_opt
+) {
+    return v4_gpu_shared_bank_set_layer_impl(layer, wg_q, wg_s, wu_q, wu_s, wd_q, wd_s, gate_inp_opt, 1);
 }
 
 int tripi_gpu_shared_bank_submit(int layer, const float *h_in, int M_in) {
@@ -832,7 +923,7 @@ int tripi_gpu_shared_bank_submit(int layer, const float *h_in, int M_in) {
             );
             float amax = vmaxvq_f32(mx);
             float d = amax / 127.0f;
-            float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+            float id = (d > 1e-30f) ? (1.0f / d) : 0.0f;
             ds_row[b] = d;
             float32x4_t vid = vdupq_n_f32(id);
             int8_t *dq = dq_row + (size_t)b * 32u;
@@ -888,7 +979,7 @@ int tripi_gpu_shared_bank_submit(int layer, const float *h_in, int M_in) {
 }
 
 int tripi_gpu_shared_bank_wait_add(int M_in, float *out_accum) {
-    if (!G_SHB.ready || !G_SHB.in_flight || !out_accum || M_in <= 0) return -1;
+    if (!G_SHB.ready || !G_SHB.in_flight || !out_accum || M_in <= 0 || (uint32_t)M_in > G_SHB.max_M) return -1;
     VkResult wr = vkWaitForFences(S.dev, 1, &G_SHB.fence, VK_TRUE, 5000000000ULL);
     G_SHB.in_flight = 0;
     if (wr != VK_SUCCESS) return -2;

@@ -19,6 +19,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "tripi_gemma4.h"
 #include "tripi_pixel.h"
 #include "tripi_pld.h"
 #include "tripi_stop_match.h"
@@ -220,8 +221,8 @@ struct TriPiScheduler {
     uint64_t              slot_gen[TRIPI_SCHED_MAX_SLOTS];
     PrefixEntry           prefixes[TRIPI_SCHED_MAX_SLOTS];
 
-    /* Active batch (inference thread exclusive) */
-    TriPiSchedReq        *active[TRIPI_SCHED_MAX_BATCH];
+    /* Active batch (inference thread exclusive; sized to max backend capability e.g. PixelLM B=64) */
+    TriPiSchedReq        *active[TRIPI_SCHED_MAX_CAP_BATCH];
     int                   n_active;
 
     /* Preallocated inference scratch (inference thread exclusive) */
@@ -229,6 +230,7 @@ struct TriPiScheduler {
     int32_t              *argmax_buf;
     float                *h_batch_buf;
     float                *h_greedy_buf;
+    float                *h_sampled_buf;
     float                *logits_buf;
 
     /* Rolling committed-token economics per batch class (0:B=1, 1:B=2, 2:B=3..4, 3:B=5..8) */
@@ -449,8 +451,21 @@ static size_t sched_estimate_slot_bytes(const TriPiScheduler *s) {
     return b;
 }
 
+static int sched_backend_max_batch(const TriPiEngineInfo *info) {
+    if (!info) return 1;
+    if (info->max_batch_cap > 0) {
+        return min_i(info->max_batch_cap, TRIPI_SCHED_MAX_CAP_BATCH);
+    }
+    if (info->family == TRIPI_FAMILY_PIXELLM) return TRIPI_SCHED_MAX_CAP_BATCH;
+    if (info->can_batch && !info->has_stream) return TRIPI_SCHED_MAX_BATCH;
+    return 1;
+}
+
 static int sched_compute_effective_B_locked(TriPiScheduler *s) {
-    int compat = (s->info.can_batch && !s->info.has_stream) ? TRIPI_SCHED_MAX_BATCH : 1;
+    int cap_b  = sched_backend_max_batch(&s->info);
+    int compat = (s->info.family == TRIPI_FAMILY_PIXELLM)
+               ? cap_b
+               : ((s->info.can_batch && !s->info.has_stream) ? min_i(cap_b, TRIPI_SCHED_MAX_BATCH) : 1);
     int slot_pool = s->info.can_batch ? min_i(s->cfg.max_total_slots, TRIPI_SCHED_MAX_SLOTS) : 1;
     if (slot_pool < 1) slot_pool = 1;
 
@@ -463,7 +478,7 @@ static int sched_compute_effective_B_locked(TriPiScheduler *s) {
         }
     }
 
-    int req_B = max_i(1, min_i(s->cfg.max_batch, TRIPI_SCHED_MAX_BATCH));
+    int req_B = max_i(1, min_i(s->cfg.max_batch, compat));
     size_t per_slot = sched_estimate_slot_bytes(s);
     size_t budget = s->cfg.kv_mem_budget_bytes;
     int mem_cap = 1;
@@ -576,12 +591,20 @@ static void compute_prefix_key(const TriPiEngineInfo *info, const TriPiPrefixIde
 static int backend_slot_reset(TriPiScheduler *s, int slot_id) {
     if (s->info.family == TRIPI_FAMILY_QWEN4) return tripi_v2_q4_slot_reset(slot_id);
     if (s->info.family == TRIPI_FAMILY_MOE)   return tripi_v2_moe_slot_reset(slot_id);
+    if (s->info.family == TRIPI_FAMILY_GEMMA4) {
+        TriPiGemma4Runner *g4 = tripi_engine_gemma4_runner(s->eng);
+        return g4 ? tripi_gemma4_slot_reset(g4, slot_id) : -1;
+    }
     return -1;
 }
 
 static int backend_slot_copy(TriPiScheduler *s, int dst_slot, int src_slot) {
     if (s->info.family == TRIPI_FAMILY_QWEN4) return tripi_v2_q4_slot_copy(dst_slot, src_slot);
     if (s->info.family == TRIPI_FAMILY_MOE)   return tripi_v2_moe_slot_copy(dst_slot, src_slot);
+    if (s->info.family == TRIPI_FAMILY_GEMMA4) {
+        TriPiGemma4Runner *g4 = tripi_engine_gemma4_runner(s->eng);
+        return g4 ? tripi_gemma4_slot_copy(g4, dst_slot, src_slot) : -1;
+    }
     return -1;
 }
 
@@ -1488,7 +1511,14 @@ static bool req_is_batch_eligible(const TriPiScheduler *s, const TriPiSchedReq *
 
 static int batch_head_argmax_dispatch(TriPiScheduler *s, int M_tok, const float *h_rows, int32_t *out_ids) {
     if (M_tok <= 0) return 0;
-    return tripi_engine_head_batch_argmax(s->eng, h_rows, M_tok, out_ids);
+    double th0 = sched_mono_sec();
+    int rc = tripi_engine_head_batch_argmax(s->eng, h_rows, M_tok, out_ids);
+    double head_ms = (sched_mono_sec() - th0) * 1e3;
+    pthread_mutex_lock(&s->mu);
+    s->stats.batch_head_ms += head_ms;
+    s->stats.batch_head_calls++;
+    pthread_mutex_unlock(&s->mu);
+    return rc;
 }
 
 static int batch_class_idx(int B) {
@@ -1776,8 +1806,87 @@ static void sched_compact_active(TriPiScheduler *s) {
 }
 
 static int32_t sample_row_from_h(TriPiScheduler *s, TriPiSchedReq *r, const float *h_row) {
+    double th0 = sched_mono_sec();
     if (tripi_engine_logits(s->eng, h_row, s->logits_buf) != 0) return -1;
-    return tripi_engine_sample(s->logits_buf, s->info.vocab, &r->gp, &r->rng_state, r->gen_ids, r->n_gen);
+    double head_ms = (sched_mono_sec() - th0) * 1e3;
+    double ts0 = sched_mono_sec();
+    int32_t tok = tripi_engine_sample(s->logits_buf, s->info.vocab, &r->gp, &r->rng_state, r->gen_ids, r->n_gen);
+    double samp_ms = (sched_mono_sec() - ts0) * 1e3;
+    pthread_mutex_lock(&s->mu);
+    s->stats.batch_head_ms += head_ms;
+    s->stats.batch_head_calls++;
+    s->stats.batch_sampler_ms += samp_ms;
+    s->stats.batch_sampler_calls++;
+    pthread_mutex_unlock(&s->mu);
+    return tok;
+}
+
+/* W9.1: Batched sampled LM-head top-k handoff + per-request seeded sampling with separate
+ * head/sampler timing attribution. Falls back to exact full-vocab logits when top_k is outside
+ * 1..256 so seeded parity vs B=1 is 100% preserved for every sampler configuration. */
+static void sched_sample_batch_from_h(
+    TriPiScheduler *s,
+    int n_rows,
+    TriPiSchedReq **reqs,
+    const float *h_rows,
+    int32_t *out_toks
+) {
+    if (n_rows <= 0) return;
+    int32_t top_ids[TRIPI_SCHED_MAX_BATCH][256];
+    float   top_vals[TRIPI_SCHED_MAX_BATCH][256];
+    TriPiHeadTopkReq tk_reqs[TRIPI_SCHED_MAX_BATCH];
+    int     tk_map[TRIPI_SCHED_MAX_BATCH];
+    int     n_tk = 0;
+
+    for (int i = 0; i < n_rows; i++) {
+        out_toks[i] = -1;
+        TriPiCanonSampler cs;
+        tripi_canonicalize_sampler(&reqs[i]->gp, s->info.vocab, &cs);
+        if (cs.top_k >= 1 && cs.top_k <= 256) {
+            memcpy(s->h_sampled_buf + (size_t)n_tk * (size_t)s->info.H,
+                   h_rows + (size_t)i * (size_t)s->info.H,
+                   (size_t)s->info.H * sizeof(float));
+            tk_reqs[n_tk].top_k          = cs.top_k;
+            tk_reqs[n_tk].repeat_penalty = cs.repeat_penalty;
+            tk_reqs[n_tk].recent_ids     = reqs[i]->gen_ids;
+            tk_reqs[n_tk].n_recent       = reqs[i]->n_gen;
+            tk_reqs[n_tk].out_ids        = top_ids[n_tk];
+            tk_reqs[n_tk].out_vals       = top_vals[n_tk];
+            tk_reqs[n_tk].n_out          = 0;
+            tk_map[n_tk]                 = i;
+            n_tk++;
+        }
+    }
+
+    if (n_tk > 0) {
+        double th0 = sched_mono_sec();
+        int hrc = tripi_engine_head_batch_topk(s->eng, s->h_sampled_buf, n_tk, tk_reqs);
+        double head_ms = (sched_mono_sec() - th0) * 1e3;
+        double ts0 = sched_mono_sec();
+        if (hrc == 0) {
+            for (int k = 0; k < n_tk; k++) {
+                if (tk_reqs[k].n_out > 0) {
+                    int idx = tk_map[k];
+                    out_toks[idx] = tripi_engine_sample_topk(
+                        tk_reqs[k].out_ids, tk_reqs[k].out_vals, tk_reqs[k].n_out,
+                        s->info.vocab, &reqs[idx]->gp, &reqs[idx]->rng_state);
+                }
+            }
+        }
+        double samp_ms = (sched_mono_sec() - ts0) * 1e3;
+        pthread_mutex_lock(&s->mu);
+        s->stats.batch_head_ms += head_ms;
+        s->stats.batch_head_calls++;
+        s->stats.batch_sampler_ms += samp_ms;
+        s->stats.batch_sampler_calls++;
+        pthread_mutex_unlock(&s->mu);
+    }
+
+    for (int i = 0; i < n_rows; i++) {
+        if (out_toks[i] < 0) {
+            out_toks[i] = sample_row_from_h(s, reqs[i], h_rows + (size_t)i * (size_t)s->info.H);
+        }
+    }
 }
 
 static int batch_pld_propose_l1(const TriPiSchedReq *r, int kmax, int32_t *out_draft) {
@@ -1919,22 +2028,48 @@ static void sched_step_active_batch(TriPiScheduler *s) {
                 return;
             }
 
-            /* Batched greedy LM-head argmax ONLY for slots that need a greedy token this step */
+            /* Batched greedy argmax AND batched sampled top-k/logits ONLY for slots needing a token */
             int     greedy_pos[TRIPI_SCHED_MAX_BATCH];
             int32_t greedy_ids[TRIPI_SCHED_MAX_BATCH];
             int     n_greedy = 0;
+            int     samp_pos[TRIPI_SCHED_MAX_BATCH];
+            int32_t samp_ids[TRIPI_SCHED_MAX_BATCH];
+            TriPiSchedReq *samp_reqs[TRIPI_SCHED_MAX_BATCH];
+            int     n_samp = 0;
             if (any_needs_tok) {
                 for (int b = 0; b < n_tot; b++) {
                     greedy_pos[b] = -1;
+                    samp_pos[b]   = -1;
                     if (needs_tok[b] && !is_sampled[b]) {
                         memcpy(s->h_greedy_buf + (size_t)n_greedy * (size_t)s->info.H,
                                s->h_batch_buf  + (size_t)b        * (size_t)s->info.H,
                                (size_t)s->info.H * sizeof(float));
                         greedy_pos[b] = n_greedy++;
+                    } else if (needs_tok[b] && is_sampled[b]) {
+                        samp_reqs[n_samp] = s->active[idx_map[b]];
+                        samp_pos[b]       = n_samp++;
                     }
                 }
                 if (n_greedy > 0) {
                     (void)batch_head_argmax_dispatch(s, n_greedy, s->h_greedy_buf, greedy_ids);
+                }
+                if (n_samp > 0) {
+                    float *h_s_in = (float *)malloc((size_t)n_samp * (size_t)s->info.H * sizeof(float));
+                    if (h_s_in) {
+                        int si = 0;
+                        for (int b = 0; b < n_tot; b++) {
+                            if (samp_pos[b] >= 0) {
+                                memcpy(h_s_in + (size_t)si * (size_t)s->info.H,
+                                       s->h_batch_buf + (size_t)b * (size_t)s->info.H,
+                                       (size_t)s->info.H * sizeof(float));
+                                si++;
+                            }
+                        }
+                        sched_sample_batch_from_h(s, n_samp, samp_reqs, h_s_in, samp_ids);
+                        free(h_s_in);
+                    } else {
+                        for (int k = 0; k < n_samp; k++) samp_ids[k] = -1;
+                    }
                 }
             }
 
@@ -1987,7 +2122,9 @@ static void sched_step_active_batch(TriPiScheduler *s) {
                         r->passes++;
                         int32_t tok0 = (greedy_pos[b] >= 0)
                                      ? greedy_ids[greedy_pos[b]]
-                                     : sample_row_from_h(s, r, s->h_batch_buf + (size_t)b * (size_t)s->info.H);
+                                     : ((samp_pos[b] >= 0 && samp_ids[samp_pos[b]] >= 0)
+                                        ? samp_ids[samp_pos[b]]
+                                        : sample_row_from_h(s, r, s->h_batch_buf + (size_t)b * (size_t)s->info.H));
                         bool stop = false;
                         if (tok0 < 0 || !req_record_token(s, r, tok0, &stop) || stop) {
                             sched_finish_active_slot(s, idx_map[b], (tok0 < 0) ? -1 : 0, "stop");
@@ -2002,7 +2139,9 @@ static void sched_step_active_batch(TriPiScheduler *s) {
                     r->passes++;
                     int32_t next_tok = (greedy_pos[b] >= 0)
                                      ? greedy_ids[greedy_pos[b]]
-                                     : sample_row_from_h(s, r, s->h_batch_buf + (size_t)b * (size_t)s->info.H);
+                                     : ((samp_pos[b] >= 0 && samp_ids[samp_pos[b]] >= 0)
+                                        ? samp_ids[samp_pos[b]]
+                                        : sample_row_from_h(s, r, s->h_batch_buf + (size_t)b * (size_t)s->info.H));
                     bool stop = false;
                     if (next_tok < 0 || !req_record_token(s, r, next_tok, &stop) || stop) {
                         sched_finish_active_slot(s, idx_map[b], (next_tok < 0) ? -1 : 0, "stop");
@@ -2188,13 +2327,17 @@ static void sched_step_active_batch(TriPiScheduler *s) {
             sched_compact_active(s);
             return;
         }
+        int32_t dec_samp_ids[TRIPI_SCHED_MAX_BATCH];
+        if (dec_sampled) {
+            TriPiSchedReq *dec_reqs[TRIPI_SCHED_MAX_BATCH];
+            for (int b = 0; b < n_dec; b++) dec_reqs[b] = s->active[idx_map[b]];
+            sched_sample_batch_from_h(s, n_dec, dec_reqs, s->h_batch_buf, dec_samp_ids);
+        }
         for (int b = 0; b < n_dec; b++) {
             TriPiSchedReq *r = s->active[idx_map[b]];
             r->pos++;
             r->passes++;
-            int32_t next_tok = dec_sampled
-                             ? sample_row_from_h(s, r, s->h_batch_buf + (size_t)b * (size_t)s->info.H)
-                             : s->argmax_buf[b];
+            int32_t next_tok = dec_sampled ? dec_samp_ids[b] : s->argmax_buf[b];
             bool stop = false;
             if (next_tok < 0 || !req_record_token(s, r, next_tok, &stop) || stop) {
                 sched_finish_active_slot(s, idx_map[b], (next_tok < 0) ? -1 : 0, "stop");
@@ -2219,7 +2362,8 @@ static void sched_step_active_batch(TriPiScheduler *s) {
 }
 
 static void sched_admit_pixellm_locked(TriPiScheduler *s) {
-    int max_b = min_i(max_i(1, s->cfg.max_batch), TRIPI_SCHED_MAX_BATCH);
+    int cap_b = sched_backend_max_batch(&s->info);
+    int max_b = min_i(max_i(1, s->cfg.max_batch), cap_b);
     while (s->n_active < max_b && s->wait_head) {
         TriPiSchedReq *r = s->wait_head;
         s->wait_head = r->q_next;
@@ -2237,10 +2381,10 @@ static void sched_step_pixellm_batch(TriPiScheduler *s) {
     TriPiPixelModel *pm = tripi_engine_pixel_model(s->eng);
     if (!pm) return;
 
-    TriPiSchedReq     *run_reqs[TRIPI_SCHED_MAX_BATCH];
-    TriPiPixelState   *run_states[TRIPI_SCHED_MAX_BATCH];
-    TriPiPixelGenParams run_params[TRIPI_SCHED_MAX_BATCH];
-    int                out_ids[TRIPI_SCHED_MAX_BATCH];
+    TriPiSchedReq      *run_reqs[TRIPI_SCHED_MAX_CAP_BATCH];
+    TriPiPixelState    *run_states[TRIPI_SCHED_MAX_CAP_BATCH];
+    TriPiPixelGenParams run_params[TRIPI_SCHED_MAX_CAP_BATCH];
+    int                 out_ids[TRIPI_SCHED_MAX_CAP_BATCH];
     int n_run = 0;
 
     for (int i = 0; i < s->n_active; i++) {
@@ -2397,7 +2541,7 @@ static void *scheduler_main(void *arg) {
                 s->excl_job       = NULL;
                 pthread_cond_broadcast(&s->excl_cv);
             }
-            TriPiSchedReq *to_cancel[TRIPI_SCHED_MAX_BATCH];
+            TriPiSchedReq *to_cancel[TRIPI_SCHED_MAX_CAP_BATCH];
             int n_cancel = 0;
             for (int i = 0; i < s->n_active; i++) {
                 if (s->active[i]) {
@@ -2505,8 +2649,9 @@ TriPiScheduler *tripi_scheduler_create(TriPiEngine *eng, const TriPiSchedulerCon
     if (cfg_opt) s->cfg = *cfg_opt;
     else         tripi_scheduler_config_default(&s->cfg);
 
-    if (s->cfg.max_batch <= 0) s->cfg.max_batch = s->info.can_batch ? 4 : 1;
-    if (s->cfg.max_batch > TRIPI_SCHED_MAX_BATCH) s->cfg.max_batch = TRIPI_SCHED_MAX_BATCH;
+    int cap_b = sched_backend_max_batch(&s->info);
+    if (s->cfg.max_batch <= 0) s->cfg.max_batch = s->info.can_batch ? 4 : (s->info.family == TRIPI_FAMILY_PIXELLM ? cap_b : 1);
+    if (s->cfg.max_batch > cap_b) s->cfg.max_batch = cap_b;
     if (s->cfg.max_total_slots <= 0 || s->cfg.max_total_slots > TRIPI_SCHED_MAX_SLOTS) {
         s->cfg.max_total_slots = s->info.can_batch ? TRIPI_SCHED_MAX_SLOTS : 1;
     }
@@ -2515,7 +2660,7 @@ TriPiScheduler *tripi_scheduler_create(TriPiEngine *eng, const TriPiSchedulerCon
         s->cfg.max_total_slots  = 1;
         s->cfg.max_prefix_slots = 0;
     } else if (s->info.family == TRIPI_FAMILY_PIXELLM) {
-        if (s->cfg.max_batch <= 1) s->cfg.max_batch = TRIPI_SCHED_MAX_BATCH;
+        if (s->cfg.max_batch <= 1) s->cfg.max_batch = cap_b;
         s->cfg.max_prefix_slots = 0;
     }
     if (s->cfg.sse_high_water_bytes == 0) s->cfg.sse_high_water_bytes = 64u * 1024u;
@@ -2561,13 +2706,14 @@ TriPiScheduler *tripi_scheduler_create(TriPiEngine *eng, const TriPiSchedulerCon
     }
     s->stats.adaptive_b_enabled = s->adaptive_b_enabled ? 1 : 0;
 
-    s->flat_ids     = (int32_t *)malloc(TRIPI_SCHED_MAX_FLAT_ROWS * sizeof(int32_t));
-    s->argmax_buf   = (int32_t *)malloc(TRIPI_SCHED_MAX_FLAT_ROWS * sizeof(int32_t));
-    s->h_batch_buf  = (float   *)malloc((size_t)TRIPI_SCHED_MAX_BATCH * (size_t)s->info.H * sizeof(float));
-    s->h_greedy_buf = (float   *)malloc((size_t)TRIPI_SCHED_MAX_BATCH * (size_t)s->info.H * sizeof(float));
-    s->logits_buf   = (float   *)malloc((size_t)s->info.vocab * sizeof(float));
-    if (!s->flat_ids || !s->argmax_buf || !s->h_batch_buf || !s->h_greedy_buf || !s->logits_buf) {
-        free(s->flat_ids); free(s->argmax_buf); free(s->h_batch_buf); free(s->h_greedy_buf); free(s->logits_buf);
+    s->flat_ids      = (int32_t *)malloc(TRIPI_SCHED_MAX_FLAT_ROWS * sizeof(int32_t));
+    s->argmax_buf    = (int32_t *)malloc(TRIPI_SCHED_MAX_FLAT_ROWS * sizeof(int32_t));
+    s->h_batch_buf   = (float   *)malloc((size_t)TRIPI_SCHED_MAX_BATCH * (size_t)s->info.H * sizeof(float));
+    s->h_greedy_buf  = (float   *)malloc((size_t)TRIPI_SCHED_MAX_BATCH * (size_t)s->info.H * sizeof(float));
+    s->h_sampled_buf = (float   *)malloc((size_t)TRIPI_SCHED_MAX_BATCH * (size_t)s->info.H * sizeof(float));
+    s->logits_buf    = (float   *)malloc((size_t)s->info.vocab * sizeof(float));
+    if (!s->flat_ids || !s->argmax_buf || !s->h_batch_buf || !s->h_greedy_buf || !s->h_sampled_buf || !s->logits_buf) {
+        free(s->flat_ids); free(s->argmax_buf); free(s->h_batch_buf); free(s->h_greedy_buf); free(s->h_sampled_buf); free(s->logits_buf);
         free(s);
         return NULL;
     }
@@ -2584,7 +2730,7 @@ TriPiScheduler *tripi_scheduler_create(TriPiEngine *eng, const TriPiSchedulerCon
         pthread_cond_destroy(&s->excl_cv);
         pthread_cond_destroy(&s->wake_cv);
         pthread_mutex_destroy(&s->mu);
-        free(s->flat_ids); free(s->argmax_buf); free(s->h_batch_buf); free(s->h_greedy_buf); free(s->logits_buf);
+        free(s->flat_ids); free(s->argmax_buf); free(s->h_batch_buf); free(s->h_greedy_buf); free(s->h_sampled_buf); free(s->logits_buf);
         free(s);
         return NULL;
     }
@@ -2640,6 +2786,7 @@ void tripi_scheduler_destroy(TriPiScheduler *s) {
     free(s->argmax_buf);
     free(s->h_batch_buf);
     free(s->h_greedy_buf);
+    free(s->h_sampled_buf);
     free(s->logits_buf);
     free(s);
 }

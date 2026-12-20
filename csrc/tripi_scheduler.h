@@ -17,6 +17,7 @@ extern "C" {
 #endif
 
 #define TRIPI_SCHED_MAX_BATCH      8
+#define TRIPI_SCHED_MAX_CAP_BATCH  64   /* Max backend capability batch (e.g. PixelLM B=64) */
 #define TRIPI_SCHED_MAX_SLOTS      16
 #define TRIPI_SCHED_MAX_FLAT_ROWS  512
 #define TRIPI_SCHED_MAX_VERIFY_ROW 16   /* draft_k + 1 <= 16 */
@@ -96,6 +97,11 @@ typedef struct {
     double   ewma_plain_ms_class[4];     /* EWMA ms per committed token per request, per class (plain decode steps) */
     double   mean_b_class[4];            /* EWMA of the observed decode batch size, per class */
     uint32_t samples_class[4];           /* Plain decode steps observed per class (class is trusted at >= 8) */
+    /* W9.1 separate batched LM-head and sampler timings (append-only tail). */
+    double   batch_head_ms;              /* Cumulative batched LM-head time (ms) */
+    double   batch_sampler_ms;           /* Cumulative batched sampler time (ms) */
+    uint64_t batch_head_calls;           /* Number of batched LM-head calls */
+    uint64_t batch_sampler_calls;        /* Number of batched sampler calls */
 } TriPiSchedStats;
 
 typedef struct TriPiScheduler TriPiScheduler;

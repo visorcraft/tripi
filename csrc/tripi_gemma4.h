@@ -203,6 +203,28 @@ int  tripi_gemma4_step_topk(
 int tripi_gemma4_is_quarantined(const TriPiGemma4Runner *r);
 int tripi_gemma4_last_error(const TriPiGemma4Runner *r);
 
+/* W4/W9.1: Multi-slot KV state management and batched head/forward (exact per-slot parity vs B=1) */
+#define TRIPI_G4_MAX_SLOTS 16
+int tripi_gemma4_slot_reset(TriPiGemma4Runner *r, int slot_id);
+int tripi_gemma4_slot_free(TriPiGemma4Runner *r, int slot_id);
+int tripi_gemma4_slot_copy(TriPiGemma4Runner *r, int dst_slot, int src_slot);
+int tripi_gemma4_slot_save_live(TriPiGemma4Runner *r, int slot_id);
+int tripi_gemma4_slot_load_live(TriPiGemma4Runner *r, int slot_id);
+int tripi_gemma4_batch_forward(
+    TriPiGemma4Runner *r,
+    int B,
+    const int *slot_ids,
+    const int *pos0s,
+    const int *lens,
+    const int32_t *flat_ids,
+    int is_verify,
+    int32_t *out_argmax_opt,
+    float *out_h_final_opt
+);
+int tripi_gemma4_logits_row(TriPiGemma4Runner *r, const float *h_raw, float *out_logits);
+int tripi_gemma4_head_batch_argmax(TriPiGemma4Runner *r, const float *h_rows, int M_tok, int32_t *out_ids);
+int tripi_gemma4_head_batch_topk(TriPiGemma4Runner *r, const float *h_rows, int M_tok, TriPiG4Topk *reqs);
+
 #ifdef __cplusplus
 }
 #endif

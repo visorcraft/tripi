@@ -45,9 +45,10 @@ typedef struct {
     int               last_n;
 
     // Tiered NVMe stream store + early-router prefetch + Phase 0 tracer
-    TriPiStreamStore *stream_store;
-    int               prefetch_mode;   // 0=off, 1=early-router, 2=markov, 3=combined
-    int               prefill_bypass;  // 1=bypass Tier B during M>32 prefill
+    TriPiStreamStore  *stream_store;
+    TriPiStreamPolicy *stream_policy;
+    int                prefetch_mode;   // 0=off, 1=early-router, 2=markov, 3=combined
+    int                prefill_bypass;  // 1=bypass Tier B during M>32 prefill
     int               last_err;
     FILE             *trace_fp;
 
@@ -403,6 +404,56 @@ static void go_issue_next_layer_prefetch(int l, const float *ffn_inp, const int3
     if (!GO.stream_store || GO.prefetch_mode == 0 || l + 1 >= GO.spec.nl) return;
     const TriPiGptOssSpec *s = &GO.spec;
     const int nl_next = l + 1;
+
+    if (GO.stream_policy) {
+        TriPiStreamStats ss;
+        tripi_stream_get_stats(GO.stream_store, &ss);
+        tripi_stream_policy_sync_stats(GO.stream_policy, &ss, -1.0);
+
+        int32_t early_ids[GO_MAX_TOPK];
+        float   early_probs[GO_MAX_TOPK];
+        int     n_early = 0;
+        if ((GO.prefetch_mode == 1 || GO.prefetch_mode == 3) && ffn_inp) {
+            float tmp_n[4096];
+            float wts[GO_MAX_TOPK];
+            const TriPiGptOssLayer *Ln = &GO.layers[nl_next];
+            v2_rmsnorm(ffn_inp, Ln->post_attn_norm, s->H, s->eps, tmp_n);
+            go_route_one(tmp_n, Ln->router_w, Ln->router_b, s->H, s->NE, s->TOPK, early_ids, wts);
+            n_early = s->TOPK;
+            for (int k = 0; k < n_early; k++) early_probs[k] = 0.78f;
+        }
+
+        // Budgeted multi-layer speculative prefetch (l+1 .. l+D) gated by cost-aware policy
+        TriPiPrefetchCandidate adm[TRIPI_STREAM_POLICY_MAX_LOOKAHEAD * GO_MAX_TOPK];
+        int n_adm = tripi_stream_policy_plan_lookahead(
+            GO.stream_policy, l, cur_eids, cur_k,
+            n_early > 0 ? early_ids : NULL,
+            n_early > 0 ? early_probs : NULL,
+            n_early,
+            adm, (int)(sizeof(adm) / sizeof(adm[0]))
+        );
+
+        GO.pred_cnt[nl_next] = 0;
+        if (n_adm > 0) {
+            for (int d = 1; d <= TRIPI_STREAM_POLICY_MAX_LOOKAHEAD && l + d < s->nl; d++) {
+                int32_t tl = l + d;
+                int32_t layer_ids[GO_MAX_TOPK * 2];
+                int n_l = 0;
+                for (int i = 0; i < n_adm && n_l < GO_MAX_TOPK * 2; i++) {
+                    if (adm[i].target_layer == tl) layer_ids[n_l++] = adm[i].expert_id;
+                }
+                if (n_l > 0) {
+                    if (d == 1) {
+                        GO.pred_cnt[nl_next] = n_l;
+                        memcpy(GO.pred_eids[nl_next], layer_ids, (size_t)n_l * sizeof(int32_t));
+                    }
+                    tripi_stream_prefetch(GO.stream_store, tl, layer_ids, n_l, 1);
+                }
+            }
+        }
+        return;
+    }
+
     int32_t preds[GO_MAX_TOPK * 2];
     int np = 0;
     const int32_t cur_top0 = (cur_eids && cur_k > 0) ? cur_eids[0] : -1;
@@ -590,6 +641,12 @@ static void go_forward_chunk(const int32_t *ids, int M, int pos0) {
             int32_t eids[GO_MAX_TOPK];
             float   ewts[GO_MAX_TOPK];
             go_route_one(GO.xn_buf, L->router_w, L->router_b, H, NE, TOPK, eids, ewts);
+
+            // Publish routing event to shared observer/predictor (W10)
+            if (GO.stream_policy) {
+                TriPiRouteEvent rev = { l, pos0, TOPK, 1, eids, ewts, 0 };
+                tripi_stream_policy_observe_route(GO.stream_policy, &rev);
+            }
 
             // Update online Markov transition + prefetch stats + trace
             if (l > 0 && prev_top0 >= 0 && prev_top0 < GO_MAX_NE) {
@@ -975,6 +1032,7 @@ int tripi_v2_gptoss_init(const TriPiGptOssSpec *spec) {
 
 void tripi_v2_gptoss_free(void) {
     if (!GO.active) return;
+    if (GO.stream_policy) { tripi_stream_policy_destroy(GO.stream_policy); GO.stream_policy = NULL; }
     if (GO.trace_fp) { fclose(GO.trace_fp); GO.trace_fp = NULL; }
     free(GO.layers);
     free(GO.rope_cos); free(GO.rope_sin);
@@ -1020,6 +1078,7 @@ void tripi_v2_gptoss_reset_kv(void) {
     if (!GO.active) return;
     memset(GO.markov_valid, 0, sizeof(GO.markov_valid));
     memset(GO.pred_cnt, 0, sizeof(GO.pred_cnt));
+    if (GO.stream_policy) tripi_stream_policy_reset(GO.stream_policy);
     GO.last_err = 0;
     GO.last_n = 0;
 }
@@ -1028,6 +1087,36 @@ void tripi_v2_gptoss_set_stream_store(TriPiStreamStore *store, int prefetch_mode
     GO.stream_store = store;
     GO.prefetch_mode = prefetch_mode;
     GO.prefill_bypass = prefill_bypass;
+    if (GO.stream_policy) {
+        tripi_stream_policy_destroy(GO.stream_policy);
+        GO.stream_policy = NULL;
+    }
+    if (store && GO.active && GO.spec.nl > 0 && GO.spec.NE > 0) {
+        TriPiStreamStats st;
+        tripi_stream_get_stats(store, &st);
+        uint32_t exp_b = (st.arena_slots > 0 && st.arena_bytes > 0)
+            ? (uint32_t)(st.arena_bytes / (uint64_t)st.arena_slots)
+            : (13u * 1024u * 1024u);
+        TriPiStreamPolicyConfig pcfg;
+        tripi_stream_policy_config_default(
+            &pcfg, TRIPI_STREAM_MODEL_GPTOSS, GO.spec.nl, GO.spec.NE, GO.spec.TOPK, exp_b
+        );
+        tripi_stream_policy_apply_env(&pcfg);
+        GO.stream_policy = tripi_stream_policy_create(&pcfg);
+        if (GO.stream_policy && GO.trans_table && GO.trans_nl > 1) {
+            tripi_stream_policy_set_transition_table(
+                GO.stream_policy,
+                (const TriPiStreamTransitionEntry *)GO.trans_table,
+                GO.trans_nl, GO.trans_ne, GO.trans_k, GO.trans_min_prob_q15
+            );
+        }
+    }
+}
+
+void tripi_v2_gptoss_set_prefetch_lookahead(int max_lookahead) {
+    if (GO.stream_policy) {
+        tripi_stream_policy_set_max_lookahead(GO.stream_policy, max_lookahead);
+    }
 }
 
 int tripi_v2_gptoss_set_transition_table(
@@ -1037,6 +1126,9 @@ int tripi_v2_gptoss_set_transition_table(
     GO.trans_table = NULL;
     GO.trans_nl = GO.trans_ne = GO.trans_k = 0;
     GO.trans_min_prob_q15 = 0;
+    if (GO.stream_policy) {
+        tripi_stream_policy_set_transition_table(GO.stream_policy, NULL, 0, 0, 0, 0);
+    }
     if (!entries || n_layers <= 1 || n_experts <= 0 || top_k <= 0) return 0;
     size_t count = (size_t)(n_layers - 1) * (size_t)n_experts * (size_t)top_k;
     GO.trans_table = (TriPiTransitionEntry *)malloc(count * sizeof(TriPiTransitionEntry));
@@ -1046,6 +1138,13 @@ int tripi_v2_gptoss_set_transition_table(
     GO.trans_ne = n_experts;
     GO.trans_k = top_k;
     GO.trans_min_prob_q15 = min_prob_q15;
+    if (GO.stream_policy) {
+        tripi_stream_policy_set_transition_table(
+            GO.stream_policy,
+            (const TriPiStreamTransitionEntry *)GO.trans_table,
+            n_layers, n_experts, top_k, min_prob_q15
+        );
+    }
     return 0;
 }
 
@@ -1060,13 +1159,36 @@ int tripi_v2_gptoss_set_trace(const char *path) {
 }
 
 void tripi_v2_gptoss_get_prefetch_stats(uint64_t *pred_total, uint64_t *pred_hits, uint64_t *actual_total) {
+    if (GO.stream_policy) {
+        TriPiStreamPolicyStats ps;
+        tripi_stream_policy_get_stats(GO.stream_policy, &ps);
+        if (pred_total)   *pred_total   = ps.pred_total;
+        if (pred_hits)    *pred_hits    = ps.pred_hits;
+        if (actual_total) *actual_total = ps.actual_total;
+        return;
+    }
     if (pred_total)   *pred_total   = GO.pf_pred_total;
     if (pred_hits)    *pred_hits    = GO.pf_pred_hits;
     if (actual_total) *actual_total = GO.pf_actual_total;
 }
 
+void tripi_v2_gptoss_get_policy_stats(TriPiStreamPolicyStats *out) {
+    if (!out) return;
+    if (GO.stream_policy) {
+        if (GO.stream_store) {
+            TriPiStreamStats ss;
+            tripi_stream_get_stats(GO.stream_store, &ss);
+            tripi_stream_policy_sync_stats(GO.stream_policy, &ss, -1.0);
+        }
+        tripi_stream_policy_get_stats(GO.stream_policy, out);
+    } else {
+        memset(out, 0, sizeof(*out));
+    }
+}
+
 void tripi_v2_gptoss_reset_prefetch_stats(void) {
     GO.pf_pred_total = GO.pf_pred_hits = GO.pf_actual_total = 0;
+    if (GO.stream_policy) tripi_stream_policy_reset_stats(GO.stream_policy);
 }
 
 int32_t tripi_v2_gptoss_prefill(const int32_t *ids, int n, int pos0, float *out_h_opt, int do_head) {

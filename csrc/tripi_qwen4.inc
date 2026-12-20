@@ -133,8 +133,9 @@ typedef struct {
     int            gpu_sh_max_m;
 
     // Tiered NVMe Weight Store, fail-closed error state, & Phase 0/2 routing trace/prefetch
-    TriPiStreamStore *stream_store;
-    TriPiStreamStore *ple_store;          // Optional dedicated PLE-only cache store (resident mode!)
+    TriPiStreamStore  *stream_store;
+    TriPiStreamPolicy *stream_policy;
+    TriPiStreamStore  *ple_store;          // Optional dedicated PLE-only cache store (resident mode!)
     int            stream_prefetch_mode;  // 0=off, 1=early_router, 2=stat_markov_ple, 3=both
     int            stream_prefill_bypass; // 1=stream prefill through staging ring
     int            last_io_error;
@@ -194,6 +195,23 @@ void tripi_v2_q4_set_stream_store(TriPiStreamStore *store, int prefetch_mode, in
     Q4.stream_store = store;
     Q4.stream_prefetch_mode = prefetch_mode;
     Q4.stream_prefill_bypass = prefill_bypass;
+    if (Q4.stream_policy) {
+        tripi_stream_policy_destroy(Q4.stream_policy);
+        Q4.stream_policy = NULL;
+    }
+    if (store && Q4.active && Q4.spec.nl > 0 && Q4.spec.NE > 0) {
+        TriPiStreamStats st;
+        tripi_stream_get_stats(store, &st);
+        uint32_t exp_b = (st.arena_slots > 0 && st.arena_bytes > 0)
+            ? (uint32_t)(st.arena_bytes / (uint64_t)st.arena_slots)
+            : (2u * 1024u * 1024u);
+        TriPiStreamPolicyConfig pcfg;
+        tripi_stream_policy_config_default(
+            &pcfg, TRIPI_STREAM_MODEL_QWEN4, Q4.spec.nl, Q4.spec.NE, Q4.spec.TOPK, exp_b
+        );
+        tripi_stream_policy_apply_env(&pcfg);
+        Q4.stream_policy = tripi_stream_policy_create(&pcfg);
+    }
     if (Q4.active && Q4.spec.nl > 0 && prefetch_mode >= 2 && !Q4.ple_route_ids) {
         size_t nl = (size_t)Q4.spec.nl;
         Q4.ple_route_ids = (int32_t *)calloc(nl * 4096u * 16u, sizeof(int32_t));
@@ -267,9 +285,31 @@ int tripi_v2_q4_set_trace(const char *path) {
 }
 
 void tripi_v2_q4_get_prefetch_stats(uint64_t *pred_total, uint64_t *pred_hits, uint64_t *actual_total) {
+    if (Q4.stream_policy) {
+        TriPiStreamPolicyStats ps;
+        tripi_stream_policy_get_stats(Q4.stream_policy, &ps);
+        if (pred_total) *pred_total = ps.pred_total;
+        if (pred_hits) *pred_hits = ps.pred_hits;
+        if (actual_total) *actual_total = ps.actual_total;
+        return;
+    }
     if (pred_total) *pred_total = Q4.pf_pred_total;
     if (pred_hits) *pred_hits = Q4.pf_pred_hits;
     if (actual_total) *actual_total = Q4.pf_actual_total;
+}
+
+void tripi_v2_q4_get_policy_stats(TriPiStreamPolicyStats *out) {
+    if (!out) return;
+    if (Q4.stream_policy) {
+        if (Q4.stream_store) {
+            TriPiStreamStats ss;
+            tripi_stream_get_stats(Q4.stream_store, &ss);
+            tripi_stream_policy_sync_stats(Q4.stream_policy, &ss, -1.0);
+        }
+        tripi_stream_policy_get_stats(Q4.stream_policy, out);
+    } else {
+        memset(out, 0, sizeof(*out));
+    }
 }
 
 void tripi_v2_q4_reset_prefetch_stats(void) {
@@ -278,6 +318,7 @@ void tripi_v2_q4_reset_prefetch_stats(void) {
     Q4.pf_actual_total = 0;
     if (Q4.last_pred_cnt && Q4.spec.nl > 0) memset(Q4.last_pred_cnt, 0, (size_t)Q4.spec.nl * sizeof(int32_t));
     if (Q4.prev_top_valid && Q4.spec.nl > 0) memset(Q4.prev_top_valid, 0, (size_t)Q4.spec.nl * sizeof(int32_t));
+    if (Q4.stream_policy) tripi_stream_policy_reset_stats(Q4.stream_policy);
 }
 
 static inline int q4_active_topk(void) {
@@ -3267,6 +3308,12 @@ static void q4_forward_chunk_ex(const int32_t *ids, const float *embeds_opt, int
         // 256E/512E MoE + Gated Shared Expert (optional async Mali-G720 GPU or NVMe-miss overlap!)
         q4_route_tokens(L, Q4.h_buf, n, top_ids, top_wts);
 
+        // Publish routing event to shared observer/predictor (W10)
+        if (Q4.stream_policy && n == 1) {
+            TriPiRouteEvent rev = { l, pos0, TOPK, 1, top_ids, top_wts, Q4.cur_ple_h3 };
+            tripi_stream_policy_observe_route(Q4.stream_policy, &rev);
+        }
+
         // Score any prefetch predictions issued for layer l (decode / small-M)
         if (Q4.stream_store && Q4.stream_prefetch_mode > 0 && n == 1 && Q4.last_pred_cnt) {
             int pc = Q4.last_pred_cnt[l];
@@ -3404,7 +3451,32 @@ static void q4_forward_chunk_ex(const int32_t *ids, const float *embeds_opt, int
                     }
                 }
             }
-            if (n_pred > 0) {
+            if (n_pred > 0 && Q4.stream_policy) {
+                TriPiStreamStats ss;
+                tripi_stream_get_stats(Q4.stream_store, &ss);
+                tripi_stream_policy_sync_stats(Q4.stream_policy, &ss, -1.0);
+                TriPiPrefetchCandidate cands[32], adm[32];
+                float base_p = (Q4.stream_prefetch_mode == 1) ? 0.78f
+                             : (Q4.stream_prefetch_mode == 4 ? 0.55f : 0.62f);
+                for (int pi = 0; pi < n_pred; pi++) {
+                    cands[pi].target_layer   = l + 1;
+                    cands[pi].expert_id      = pred[pi];
+                    cands[pi].lookahead_dist = 1;
+                    cands[pi].est_prob       = base_p;
+                }
+                int na = tripi_stream_policy_admit(Q4.stream_policy, cands, n_pred, adm, 32);
+                if (na > 0) {
+                    int32_t adm_ids[32];
+                    for (int pi = 0; pi < na; pi++) adm_ids[pi] = adm[pi].expert_id;
+                    if (Q4.last_pred_ids) {
+                        memcpy(Q4.last_pred_ids + (size_t)(l + 1) * 32, adm_ids, (size_t)na * sizeof(int32_t));
+                        Q4.last_pred_cnt[l + 1] = na;
+                    }
+                    tripi_stream_prefetch(Q4.stream_store, l + 1, adm_ids, na, 1);
+                } else if (Q4.last_pred_cnt) {
+                    Q4.last_pred_cnt[l + 1] = 0;
+                }
+            } else if (n_pred > 0) {
                 if (Q4.last_pred_ids) {
                     memcpy(Q4.last_pred_ids + (size_t)(l + 1) * 32, pred, (size_t)n_pred * sizeof(int32_t));
                     Q4.last_pred_cnt[l + 1] = n_pred;
@@ -3715,6 +3787,7 @@ void tripi_v2_q4_free(void) {
     free(Q4.npu_etok); free(Q4.npu_ek); free(Q4.npu_ewt); free(Q4.trans_top);
     free(Q4.qsa_sel_cells); free(Q4.qsa_sel_cnt); free(Q4.qsa_scores);
     free(Q4.qsa_h_vals); free(Q4.qsa_h_ids);
+    if (Q4.stream_policy) { tripi_stream_policy_destroy(Q4.stream_policy); Q4.stream_policy = NULL; }
     if (Q4.trace_fp) fclose(Q4.trace_fp);
     v2_lora_rt_free(&Q4.lora);
     free(Q4.aux_buf); free(Q4.layers);

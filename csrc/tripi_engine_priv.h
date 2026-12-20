@@ -80,6 +80,25 @@ typedef struct {
     bool                active;
 } GpuHeadState;
 
+/* Optional Mali-G720 GPU M=1 Shared-Expert Bank loaded dynamically from libtripi_cix.so (W3a/W5b) */
+typedef int  (*cix_shared_bank_init_fn)(const char *, uint32_t, uint32_t, uint32_t, uint32_t);
+typedef int  (*cix_shared_bank_set_f32s_fn)(uint32_t, const int8_t *, const float *,
+                                            const int8_t *, const float *,
+                                            const int8_t *, const float *, const float *);
+typedef int  (*cix_shared_bank_submit_fn)(int, const float *, int);
+typedef int  (*cix_shared_bank_wait_add_fn)(int, float *);
+typedef void (*cix_shared_bank_free_fn)(void);
+
+typedef struct {
+    void                       *dl;
+    cix_shared_bank_init_fn     bank_init;
+    cix_shared_bank_set_f32s_fn bank_set_layer_f32s;
+    cix_shared_bank_submit_fn   bank_submit;
+    cix_shared_bank_wait_add_fn bank_wait_add;
+    cix_shared_bank_free_fn     bank_free;
+    bool                        active;
+} GpuSharedState;
+
 struct TriPiEngine {
     TriPiEngineConfig  cfg;
     TriPiEngineInfo    info;
@@ -94,6 +113,7 @@ struct TriPiEngine {
     int                n_stream_fds;
     KeepList           keep;
     GpuHeadState       gpu_head;
+    GpuSharedState     gpu_shared;
     TriPiNpuMoe       *npu_runner; /* Direct-C /dev/aipu Zhouyi V3 NPU runner */
     bool               npu_owned;
     TriPiDense27BRunner *dense27b_runner;
@@ -205,6 +225,8 @@ const char *tripi_eng_keep_strdup(KeepList *kl, const char *s);
 /* Backend policy, cache discovery & lazy initialization (tripi_engine_backend.c) */
 bool tripi_eng_gpu_head_wants_q4(const TriPiGgufTensor *out_t, bool has_q4_fn);
 int  tripi_eng_init_gpu_head(TriPiEngine *eng, const TriPiGgufTensor *out_t, float frac);
+int  tripi_eng_init_gpu_shared(TriPiEngine *eng);
+void tripi_eng_free_gpu_shared(TriPiEngine *eng);
 bool tripi_eng_arch_supports_tnpu_moe(const char *arch);
 int  tripi_eng_validate_npu_manifest(const TriPiEngine *eng, const char *npu_dir);
 int  tripi_eng_attach_npu_internal(TriPiEngine *eng, TriPiNpuMoe *npu, bool take_ownership);
