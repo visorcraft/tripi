@@ -378,10 +378,8 @@ void tripi_stream_policy_sync_stats(
     }
     if (observed_io_stall_frac >= 0.0) {
         pol->io_stall_frac = clamp_d(observed_io_stall_frac, 0.0, 1.0);
-    } else if (st->recent_io_stall_frac >= 0.0) {
-        pol->io_stall_frac = clamp_d(st->recent_io_stall_frac, 0.0, 1.0);
     } else if (tot_acc >= 32) {
-        // Fallback proxy only before enough recent decode-window samples exist
+        // Fallback proxy only when caller has not supplied a measured exposed stall fraction
         double miss_rate = 1.0 - pol->cache_hit_rate;
         pol->io_stall_frac = clamp_d(miss_rate * 2.5, 0.0, 1.0);
     }
@@ -755,7 +753,7 @@ static int predict_step_transitions(
     return np;
 }
 
-int tripi_stream_policy_plan_lookahead(
+int tripi_stream_policy_plan_lookahead_filtered(
     TriPiStreamPolicy *pol,
     int32_t cur_layer,
     const int32_t *cur_ids,
@@ -763,6 +761,8 @@ int tripi_stream_policy_plan_lookahead(
     const int32_t *early_l1_ids,
     const float *early_l1_probs,
     int32_t n_early_l1,
+    TriPiStreamResidentFn is_resident_fn,
+    const void *res_ctx,
     TriPiPrefetchCandidate *out_admitted,
     int max_out
 ) {
@@ -836,7 +836,33 @@ int tripi_stream_policy_plan_lookahead(
     }
 
     if (n_prop == 0) return 0;
+    if (is_resident_fn) {
+        int nf = 0;
+        for (int i = 0; i < n_prop; i++) {
+            if (is_resident_fn(res_ctx, proposed[i].target_layer, proposed[i].expert_id)) continue;
+            proposed[nf++] = proposed[i];
+        }
+        n_prop = nf;
+        if (n_prop == 0) return 0;
+    }
     return tripi_stream_policy_admit(pol, proposed, n_prop, out_admitted, max_out);
+}
+
+int tripi_stream_policy_plan_lookahead(
+    TriPiStreamPolicy *pol,
+    int32_t cur_layer,
+    const int32_t *cur_ids,
+    int32_t cur_k,
+    const int32_t *early_l1_ids,
+    const float *early_l1_probs,
+    int32_t n_early_l1,
+    TriPiPrefetchCandidate *out_admitted,
+    int max_out
+) {
+    return tripi_stream_policy_plan_lookahead_filtered(
+        pol, cur_layer, cur_ids, cur_k, early_l1_ids, early_l1_probs, n_early_l1,
+        NULL, NULL, out_admitted, max_out
+    );
 }
 
 void tripi_stream_policy_get_stats(const TriPiStreamPolicy *pol, TriPiStreamPolicyStats *out) {
@@ -927,6 +953,14 @@ void tripi_stream_policy_recommend_ple(
     out->expected_gain_frac = expected_gain;
     out->estimated_rss_gib  = est_rss_gib;
 
+    /* Minimum-row safety floor applies even when force_enable=1 (RAM/table cap could shrink below 64 rows). */
+    if (capped_bytes < (uint64_t)in->ple_row_bytes * 64ULL) {
+        out->admit_cache = 0;
+        out->recommended_cache_bytes = 0;
+        out->reason = "ram_constrained";
+        return;
+    }
+
     if (in->force_enable) {
         out->admit_cache = 1;
         out->recommended_cache_bytes = capped_bytes;
@@ -940,12 +974,6 @@ void tripi_stream_policy_recommend_ple(
 
     // Resident mode with negligible PLE I/O (e.g. Qwen4-35B-RCO: +0.52 GiB RSS for 0.3% gain)
     double gain_per_gib = expected_gain / est_rss_gib;
-    if (capped_bytes < (uint64_t)in->ple_row_bytes * 64ULL) {
-        out->admit_cache = 0;
-        out->recommended_cache_bytes = 0;
-        out->reason = "ram_constrained";
-        return;
-    }
     if (gain_per_gib < min_gain_per_gib) {
         out->admit_cache = 0;
         out->recommended_cache_bytes = 0;

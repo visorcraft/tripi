@@ -636,22 +636,38 @@ static void test_measured_recent_io_stall_and_prefill_bypass(void) {
     CHECK(stall_frac >= 0.0 && stall_frac <= 1.0,
           "expected measured recent_io_stall_frac in [0,1], got %.4f", stall_frac);
 
-    /* Verify policy syncs directly from TriPiStreamStats.recent_io_stall_frac even when -1.0 is passed */
+    /* Verify policy syncs directly from tripi_stream_recent_io_stall_frac(store) & TriPiStreamStats ABI */
+    CHECK(sizeof(TriPiStreamStats) == 312u,
+          "TriPiStreamStats ABI size must remain 312 bytes (got %zu)", sizeof(TriPiStreamStats));
     TriPiStreamStats ss;
     tripi_stream_get_stats(store, &ss);
-    CHECK(ss.recent_io_stall_frac >= 0.0 && ss.recent_io_stall_frac <= 1.0,
-          "expected ss.recent_io_stall_frac in [0,1], got %.4f", ss.recent_io_stall_frac);
 
     TriPiStreamPolicyConfig pcfg;
     tripi_stream_policy_config_default(&pcfg, TRIPI_STREAM_MODEL_QWEN4, NL, NE, 4, EXP_B);
     TriPiStreamPolicy *pol = tripi_stream_policy_create(&pcfg);
     CHECK(pol != NULL, "policy create failed");
-    tripi_stream_policy_sync_stats(pol, &ss, -1.0);
+    tripi_stream_policy_sync_stats(pol, &ss, stall_frac);
     TriPiStreamPolicyStats ps;
     tripi_stream_policy_get_stats(pol, &ps);
-    CHECK(fabs(ps.io_stall_frac - ss.recent_io_stall_frac) < 1e-6,
-          "policy must adopt ss.recent_io_stall_frac (got %.4f vs %.4f)",
-          ps.io_stall_frac, ss.recent_io_stall_frac);
+    CHECK(fabs(ps.io_stall_frac - stall_frac) < 1e-6,
+          "policy must adopt measured stall_frac (got %.4f vs %.4f)",
+          ps.io_stall_frac, stall_frac);
+
+    /* P1-11: even with force_enable=1, 64-row minimum safety floor must reject tiny RAM-capped cache */
+    TriPiPlePolicyInput pin;
+    TriPiPlePolicyDecision pdec;
+    memset(&pin, 0, sizeof(pin));
+    pin.model_kind = TRIPI_STREAM_MODEL_QWEN4;
+    pin.is_resident_mode = 1;
+    pin.ple_table_bytes = 64ULL * 1024ULL * 1024ULL;
+    pin.ple_row_bytes = 4096u;
+    pin.requested_cache_bytes = 64ULL * 1024ULL * 1024ULL;
+    pin.available_ram_bytes = 1024ULL * 1024ULL; /* 5% cap = 52 KB < 64 * 4096 (256 KB) */
+    pin.force_enable = 1;
+    tripi_stream_policy_recommend_ple(&pin, &pdec);
+    CHECK(pdec.admit_cache == 0 && strcmp(pdec.reason, "ram_constrained") == 0,
+          "forced PLE must still enforce 64-row minimum safety floor (admit=%d reason=%s)",
+          pdec.admit_cache, pdec.reason);
 
     tripi_stream_policy_destroy(pol);
     tripi_stream_destroy(store);
@@ -836,7 +852,6 @@ static void test_finding5_qwen4_mode4_storage_vs_high_hit(void) {
     st.cache_hits = 700;
     st.cache_misses = 300;
     st.io_stall_ns = 300ULL * 250000ULL; /* ~0.25ms per miss */
-    st.recent_io_stall_frac = 0.45;
     tripi_stream_policy_sync_stats(pol, &st, 0.45);
 
     TriPiPrefetchCandidate c_m4 = {
@@ -849,7 +864,6 @@ static void test_finding5_qwen4_mode4_storage_vs_high_hit(void) {
     /* Switch to Qwen3.8 Flash high-hit / low-stall regime (96.9% hit, 5.26% stall): must suppress */
     st.cache_hits = 9690;
     st.cache_misses = 310;
-    st.recent_io_stall_frac = 0.0526;
     tripi_stream_policy_sync_stats(pol, &st, 0.0526);
 
     int admitted_high_hit = 0;

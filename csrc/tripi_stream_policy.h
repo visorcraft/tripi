@@ -217,6 +217,24 @@ int tripi_stream_policy_plan_lookahead(
     int max_out
 );
 
+typedef int (*TriPiStreamResidentFn)(const void *ctx, int layer, int expert);
+
+// Same as tripi_stream_policy_plan_lookahead(), but filters out candidates for which
+// is_resident_fn(res_ctx, target_layer, expert_id) != 0 BEFORE the admission cost gate.
+int tripi_stream_policy_plan_lookahead_filtered(
+    TriPiStreamPolicy *pol,
+    int32_t cur_layer,
+    const int32_t *cur_ids,
+    int32_t cur_k,
+    const int32_t *early_l1_ids,
+    const float *early_l1_probs,
+    int32_t n_early_l1,
+    TriPiStreamResidentFn is_resident_fn,
+    const void *res_ctx,
+    TriPiPrefetchCandidate *out_admitted,
+    int max_out
+);
+
 // Read unified telemetry snapshot
 void tripi_stream_policy_get_stats(const TriPiStreamPolicy *pol, TriPiStreamPolicyStats *out);
 

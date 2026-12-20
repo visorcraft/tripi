@@ -121,8 +121,6 @@ typedef struct {
     uint64_t demand_prioritized;
     uint64_t prefetch_promoted;
     int32_t  uring_active;
-    /* Recent-window measured exposed I/O stall fraction in [0, 1], or -1.0 if < 4 samples */
-    double   recent_io_stall_frac;
 } TriPiStreamStats;
 
 typedef struct {

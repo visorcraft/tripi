@@ -3056,9 +3056,9 @@ static void q4_run_moe_experts_ex(
         int bypass = (n >= 16) ? Q4.stream_prefill_bypass : 0;
         int cap = bypass ? st_info.staging_slots : st_info.arena_slots;
         int wave_w = (cap >= 4) ? (cap / 2) : 1;
+        if (st_info.active_backend == TRIPI_STREAM_IO_MMAP_MADVISE) wave_w = n_act;
         if (wave_w > 32) wave_w = 32;
         if (wave_w < 1) wave_w = 1;
-        if (st_info.active_backend == TRIPI_STREAM_IO_MMAP_MADVISE) wave_w = n_act;
 
         TriPiExpertView wviews[2][32];
         TriPiExpertView views_by_e[512];

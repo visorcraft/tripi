@@ -400,6 +400,10 @@ static void go_run_expert_batch(
     if (bd) go_add_bias_rows(GO.exp_down, bd, cnt, H);
 }
 
+static int go_stream_is_resident_cb(const void *ctx, int layer, int expert) {
+    return tripi_stream_is_resident((const TriPiStreamStore *)ctx, layer, expert);
+}
+
 static void go_issue_next_layer_prefetch(int l, const float *ffn_inp, const int32_t *cur_eids, int cur_k) {
     if (!GO.stream_store || GO.prefetch_mode == 0 || l + 1 >= GO.spec.nl) return;
     const TriPiGptOssSpec *s = &GO.spec;
@@ -419,23 +423,19 @@ static void go_issue_next_layer_prefetch(int l, const float *ffn_inp, const int3
             const TriPiGptOssLayer *Ln = &GO.layers[nl_next];
             v2_rmsnorm(ffn_inp, Ln->post_attn_norm, s->H, s->eps, tmp_n);
             go_route_one(tmp_n, Ln->router_w, Ln->router_b, s->H, s->NE, s->TOPK, early_ids, wts);
-            int nr = 0;
-            for (int k = 0; k < s->TOPK; k++) {
-                if (tripi_stream_is_resident(GO.stream_store, nl_next, early_ids[k])) continue;
-                early_ids[nr]   = early_ids[k];
-                early_probs[nr] = 0.78f;
-                nr++;
-            }
-            n_early = nr;
+            n_early = s->TOPK;
+            for (int k = 0; k < n_early; k++) early_probs[k] = 0.78f;
         }
 
-        // Budgeted multi-layer speculative prefetch (l+1 .. l+D) gated by cost-aware policy
+        // Budgeted multi-layer speculative prefetch (l+1 .. l+D) gated by cost-aware policy;
+        // residency-filter BOTH early-router and transition lookahead candidates before admission.
         TriPiPrefetchCandidate adm[TRIPI_STREAM_POLICY_MAX_LOOKAHEAD * GO_MAX_TOPK];
-        int n_adm = tripi_stream_policy_plan_lookahead(
+        int n_adm = tripi_stream_policy_plan_lookahead_filtered(
             GO.stream_policy, l, cur_eids, cur_k,
             n_early > 0 ? early_ids : NULL,
             n_early > 0 ? early_probs : NULL,
             n_early,
+            go_stream_is_resident_cb, GO.stream_store,
             adm, (int)(sizeof(adm) / sizeof(adm[0]))
         );
 
