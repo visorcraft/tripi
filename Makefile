@@ -113,7 +113,7 @@ PUB_HDRS := csrc/tripi_version.h csrc/tripi_v2.h csrc/tripi_lora_types.h csrc/tr
             csrc/tripi_kv.h csrc/tripi_npu.h csrc/tripi_cix.h csrc/tripi_vision.h \
             csrc/tripi_vpu.h
 
-.PHONY: all clean check-version test strict-test bench sanitize install uninstall test-sched-unit
+.PHONY: all clean check-version test strict-test bench sanitize install uninstall test-sched-unit test-r8-unit
 
 all: check-version $(SPVS) $(LIBS) $(BINS) $(BENCHES)
 
@@ -261,6 +261,9 @@ bench: check-version $(BUILD)/tripi-bench $(LIBS) $(SPVS)
 # seeded scheduler defects.
 test-sched-unit:
 	bash tests/host/run_sched_unit.sh
+
+test-r8-unit:
+	bash tests/host/run_r8_unit.sh
 
 # ---- Sanitizer-instrumented build graph (ASan + UBSan) ----
 $(SAN_OBJ)/%.o: csrc/%.c $(SANFLAGS_STAMP) | $(SAN_OBJ)
