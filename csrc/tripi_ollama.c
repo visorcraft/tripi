@@ -836,6 +836,7 @@ static int pump_ndjson_nonblocking(TriPiOllamaContext *ctx, int fd, void *handle
     int wake_fd = ctx->backend.wake_fd ? ctx->backend.wake_fd(ctx->backend_user, handle) : -1;
     int stop_efd = ctx->tp ? ctx->tp->stop_efd : -1;
     bool stream_done = false;
+    bool stream_err  = false;
     bool sent_final  = false;
     bool sock_err    = false;
 
@@ -868,12 +869,19 @@ static int pump_ndjson_nonblocking(TriPiOllamaContext *ctx, int fd, void *handle
                 continue;
             } else if (n_drained < 0) {
                 stream_done = true;
+                int wrc = 0;
                 if (ctx->backend.wait_done) {
-                    (void)ctx->backend.wait_done(ctx->backend_user, handle, NULL, NULL, out_stats);
+                    wrc = ctx->backend.wait_done(ctx->backend_user, handle, NULL, NULL, out_stats);
                 }
                 if (ctx->backend.was_cancelled && ctx->backend.was_cancelled(ctx->backend_user, handle)) {
                     sock_err = true;
                     break;
+                }
+                if (wrc != 0) {
+                    tripi_jb_puts(&tx, "{\"error\":\"inference generation failed\"}\n");
+                    stream_err = true;
+                    sent_final = true;
+                    continue;
                 }
                 if (use_tsparser) {
                     tripi_tool_stream_finish(&tsparser);
@@ -958,7 +966,7 @@ static int pump_ndjson_nonblocking(TriPiOllamaContext *ctx, int fd, void *handle
         }
         return -1;
     }
-    return 0;
+    return stream_err ? -1 : 0;
 }
 
 /* Split optional <think>...</think> block for non-streaming Ollama responses */

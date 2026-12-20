@@ -466,7 +466,9 @@ static int sched_compute_effective_B_locked(TriPiScheduler *s) {
     int compat = (s->info.family == TRIPI_FAMILY_PIXELLM)
                ? cap_b
                : ((s->info.can_batch && !s->info.has_stream) ? min_i(cap_b, TRIPI_SCHED_MAX_BATCH) : 1);
-    int slot_pool = s->info.can_batch ? min_i(s->cfg.max_total_slots, TRIPI_SCHED_MAX_SLOTS) : 1;
+    int slot_pool = (s->info.family == TRIPI_FAMILY_PIXELLM)
+                  ? cap_b
+                  : (s->info.can_batch ? min_i(s->cfg.max_total_slots, TRIPI_SCHED_MAX_SLOTS) : 1);
     if (slot_pool < 1) slot_pool = 1;
 
     int pinned = 0;
@@ -2030,10 +2032,10 @@ static void sched_step_active_batch(TriPiScheduler *s) {
 
             /* Batched greedy argmax AND batched sampled top-k/logits ONLY for slots needing a token */
             int     greedy_pos[TRIPI_SCHED_MAX_BATCH];
-            int32_t greedy_ids[TRIPI_SCHED_MAX_BATCH];
+            int32_t greedy_ids[TRIPI_SCHED_MAX_BATCH] = {0};
             int     n_greedy = 0;
             int     samp_pos[TRIPI_SCHED_MAX_BATCH];
-            int32_t samp_ids[TRIPI_SCHED_MAX_BATCH];
+            int32_t samp_ids[TRIPI_SCHED_MAX_BATCH] = {0};
             TriPiSchedReq *samp_reqs[TRIPI_SCHED_MAX_BATCH];
             int     n_samp = 0;
             if (any_needs_tok) {
@@ -2051,25 +2053,29 @@ static void sched_step_active_batch(TriPiScheduler *s) {
                     }
                 }
                 if (n_greedy > 0) {
-                    (void)batch_head_argmax_dispatch(s, n_greedy, s->h_greedy_buf, greedy_ids);
+                    int hrc = batch_head_argmax_dispatch(s, n_greedy, s->h_greedy_buf, greedy_ids);
+                    if (hrc != 0) {
+                        for (int b = 0; b < n_tot; b++) {
+                            sched_finish_active_slot(s, idx_map[b], hrc, "error");
+                        }
+                        sched_compact_active(s);
+                        return;
+                    }
                 }
                 if (n_samp > 0) {
-                    float *h_s_in = (float *)malloc((size_t)n_samp * (size_t)s->info.H * sizeof(float));
-                    if (h_s_in) {
-                        int si = 0;
-                        for (int b = 0; b < n_tot; b++) {
-                            if (samp_pos[b] >= 0) {
-                                memcpy(h_s_in + (size_t)si * (size_t)s->info.H,
-                                       s->h_batch_buf + (size_t)b * (size_t)s->info.H,
-                                       (size_t)s->info.H * sizeof(float));
-                                si++;
-                            }
+                    /* Reuse pre-allocated s->h_greedy_buf (no longer needed after argmax) to avoid
+                     * per-step hot-path malloc; disjoint from s->h_sampled_buf used inside sched_sample_batch_from_h. */
+                    float *h_s_in = s->h_greedy_buf;
+                    int si = 0;
+                    for (int b = 0; b < n_tot; b++) {
+                        if (samp_pos[b] >= 0) {
+                            memcpy(h_s_in + (size_t)si * (size_t)s->info.H,
+                                   s->h_batch_buf + (size_t)b * (size_t)s->info.H,
+                                   (size_t)s->info.H * sizeof(float));
+                            si++;
                         }
-                        sched_sample_batch_from_h(s, n_samp, samp_reqs, h_s_in, samp_ids);
-                        free(h_s_in);
-                    } else {
-                        for (int k = 0; k < n_samp; k++) samp_ids[k] = -1;
                     }
+                    sched_sample_batch_from_h(s, n_samp, samp_reqs, h_s_in, samp_ids);
                 }
             }
 

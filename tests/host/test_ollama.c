@@ -41,6 +41,7 @@ typedef struct {
     int         cursor;
     bool        done;
     bool        cancelled;
+    bool        fail_wait;
     char       *full_text;
     TriPiGenStats stats;
 } MockStream;
@@ -52,6 +53,7 @@ typedef struct {
     const char          *next_full_text;
     bool                 next_parse_tools;
     bool                 next_starts_in_think;
+    bool                 next_fail_wait;
     /* Captured from last submit for assertions */
     bool                 last_is_chat;
     bool                 last_raw;
@@ -86,6 +88,7 @@ static int mock_submit(void *user, const TriPiOllamaGenReq *req, TriPiOllamaSubm
     ms->n_pieces = mb->n_next_pieces;
     for (int i = 0; i < ms->n_pieces; i++) ms->pieces[i] = mb->next_pieces[i];
     ms->full_text = strdup(mb->next_full_text ? mb->next_full_text : "");
+    ms->fail_wait = mb->next_fail_wait;
     ms->stats.prompt_tokens    = 17;
     ms->stats.generated_tokens = 9;
     ms->stats.prefill_s        = 0.012;
@@ -141,6 +144,7 @@ static int mock_wait_done(void *user, void *handle, char **out_text, size_t *out
     (void)user;
     MockStream *ms = (MockStream *)handle;
     if (out_stats) *out_stats = ms->stats;
+    if (ms->fail_wait) return -1;
     if (out_text) {
         *out_text = strdup(ms->full_text ? ms->full_text : "");
         if (out_text_len) *out_text_len = strlen(*out_text);
@@ -743,8 +747,30 @@ static void test_generate_and_chat_endpoints(void) {
     tripi_json_free(j);
     http_resp_free(&resp);
 
+    /* 6. /api/generate streaming NDJSON scheduler failure -> emits {"error":"..."} instead of done:true */
+    mb.next_parse_tools     = false;
+    mb.next_starts_in_think = false;
+    mb.next_pieces[0]       = "partial";
+    mb.n_next_pieces        = 1;
+    mb.next_fail_wait       = true;
+    do_http(&router, "POST", "/api/generate", NULL,
+            "{\"model\":\"qwen3.5-35b\",\"prompt\":\"trigger error\"}", &resp);
+    CHECK(resp.status == 200 && strstr(resp.headers, "application/x-ndjson") != NULL, "NDJSON headers sent");
+    bool saw_err_frame = false, saw_bad_done = false;
+    saveptr = NULL;
+    for (char *ln = strtok_r(resp.body, "\n", &saveptr); ln; ln = strtok_r(NULL, "\n", &saveptr)) {
+        TriPiJson *cj = tripi_json_parse(ln, strlen(ln));
+        CHECK(cj != NULL, "valid NDJSON line on error");
+        if (tripi_json_get_str(cj, "error", NULL)) saw_err_frame = true;
+        if (tripi_json_get_bool(cj, "done", false)) saw_bad_done = true;
+        tripi_json_free(cj);
+    }
+    CHECK(saw_err_frame && !saw_bad_done, "scheduler error emits Ollama error NDJSON frame, not done:true");
+    mb.next_fail_wait = false;
+    http_resp_free(&resp);
+
     tripi_ollama_ctx_destroy(&octx);
-    printf("ok (4) /api/generate & /api/chat (NDJSON streaming, non-streaming, tools, vision, keep_alive)\n");
+    printf("ok (4) /api/generate & /api/chat (NDJSON streaming, non-streaming, tools, vision, keep_alive, error frame)\n");
 }
 
 static void test_embed_endpoints(void) {

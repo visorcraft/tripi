@@ -747,7 +747,8 @@ int tripi_npu_dev_wait_any(NpuDev *d, uint64_t *inflight_ids, uint32_t *io_n_inf
             } else {
                 d->telemetry.exposed_wait_s += (tripi_npu_dev_mono_sec(d) - t_wait0);
                 fprintf(stderr, "[tripi_npu] WAIT_STATUS failed: %s\n", strerror(errno));
-                d->quarantined = true;
+                d->dma_uncertain = true;
+                d->quarantined   = true;
                 if (d->sticky_err == 0) d->sticky_err = -1;
                 return -1;
             }
@@ -765,7 +766,8 @@ int tripi_npu_dev_wait_any(NpuDev *d, uint64_t *inflight_ids, uint32_t *io_n_inf
             if (dev_ioctl(d, AIPU_IOCTL_QUERY_STATUS, &q) < 0) {
                 d->telemetry.exposed_wait_s += (tripi_npu_dev_mono_sec(d) - t_wait0);
                 fprintf(stderr, "[tripi_npu] QUERY_STATUS failed: %s\n", strerror(errno));
-                d->quarantined = true;
+                d->dma_uncertain = true;
+                d->quarantined   = true;
                 if (d->sticky_err == 0) d->sticky_err = -1;
                 return -1;
             }
@@ -779,7 +781,8 @@ int tripi_npu_dev_wait_any(NpuDev *d, uint64_t *inflight_ids, uint32_t *io_n_inf
                 d->telemetry.exposed_wait_s += (tripi_npu_dev_mono_sec(d) - t_wait0);
                 fprintf(stderr, "[tripi_npu] job 0x%llx EXCEPTION state=%u\n",
                         (unsigned long long)st[k].job_id, st[k].state);
-                d->quarantined = true;
+                d->dma_uncertain = true;
+                d->quarantined   = true;
                 if (d->sticky_err == 0) d->sticky_err = -1;
                 return -1;
             }
