@@ -11,6 +11,7 @@
 #include "tripi_hash.h"
 #include "tripi_pack_cache.h"
 #include "tripi_placement.h"
+#include "tripi_version.h"
 #include "tripi_npu.h"
 #include "tripi_v2.h"
 #include "tripi_cix.h"
