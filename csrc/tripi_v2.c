@@ -43,9 +43,9 @@ static inline void *v2_aligned_alloc(size_t nbytes) {
 // Caller thread (tid=0, cpu0 @ 2.6 GHz) participates directly alongside 7 workers!
 // ============================================================================
 typedef struct {
-    int                  initialized;
-    int                  nt;                // currently active threads (1..n_spawned)
-    int                  n_spawned;         // total threads created (1..V2_MAX_THREADS)
+    _Atomic int          initialized;
+    _Atomic int          nt;                // currently active threads (1..n_spawned)
+    _Atomic int          n_spawned;         // total threads created (1..V2_MAX_THREADS)
     int                  cpu_ids[V2_MAX_THREADS];
     TriPiExecutor       *ex;
     TriPiExecutorAdapter exec_adapter;
@@ -69,12 +69,28 @@ static pthread_mutex_t g_v2_dispatch_mu = PTHREAD_MUTEX_INITIALIZER;
 static void v2_tls_capture_to_pool(void);
 static void v2_tls_restore_from_pool(void);
 
+static _Thread_local int       g_v2_tls_has_orig_cpus = 0;
+static _Thread_local cpu_set_t g_v2_tls_orig_cpus;
+
 static void v2_pin_cpu(int cpu) {
     if (cpu < 0) return;
     cpu_set_t set;
     CPU_ZERO(&set);
     CPU_SET(cpu, &set);
     pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+}
+
+static void v2_pin_caller_save(int cpu) {
+    if (cpu < 0) return;
+    if (!g_v2_tls_has_orig_cpus) {
+        cpu_set_t cur;
+        CPU_ZERO(&cur);
+        if (pthread_getaffinity_np(pthread_self(), sizeof(cur), &cur) == 0) {
+            g_v2_tls_orig_cpus = cur;
+            g_v2_tls_has_orig_cpus = 1;
+        }
+    }
+    v2_pin_cpu(cpu);
 }
 
 static _Thread_local int v2_in_parallel = 0;
@@ -104,99 +120,125 @@ static inline int v2_par_stats_enabled(void) {
 }
 
 int v2_pool_active_nt(void) {
-    return (P.initialized && P.nt > 1) ? P.nt : 1;
+    int inited = atomic_load_explicit(&P.initialized, memory_order_acquire);
+    int nt     = atomic_load_explicit(&P.nt, memory_order_acquire);
+    return (inited && nt > 1) ? nt : 1;
 }
 
-void v2_parallel(V2TaskFn fn, void *ctx) {
-    if (!P.initialized || P.nt <= 1 || v2_in_parallel || !P.ex) {
+/* Dispatch fn across the active pool and return the exact thread width nt used. */
+static int v2_parallel_nt(V2TaskFn fn, void *ctx) {
+    if (v2_in_parallel) {
         fn(0, 1, ctx);
-        return;
+        return 1;
     }
     pthread_mutex_lock(&g_v2_dispatch_mu);
-    if (!P.initialized || P.nt <= 1 || !P.ex) {
+    int inited = atomic_load_explicit(&P.initialized, memory_order_acquire);
+    int nt     = atomic_load_explicit(&P.nt, memory_order_acquire);
+    if (!inited || nt <= 1 || !P.ex) {
         pthread_mutex_unlock(&g_v2_dispatch_mu);
         fn(0, 1, ctx);
-        return;
+        return 1;
     }
     g_v2_par_calls++;
     v2_tls_capture_to_pool();
     V2ExecTrampolineCtx tctx = { fn, ctx };
     P.exec_adapter.parallel_fn(P.exec_adapter.ex, v2_exec_trampoline, &tctx);
     pthread_mutex_unlock(&g_v2_dispatch_mu);
+    return nt;
+}
+
+void v2_parallel(V2TaskFn fn, void *ctx) {
+    (void)v2_parallel_nt(fn, ctx);
 }
 
 static inline void v2_split_range(int tid, int total, int align, int *lo, int *hi) {
-    if (!P.ex || P.nt <= 1) {
+    int nt = atomic_load_explicit(&P.nt, memory_order_acquire);
+    if (!P.ex || nt <= 1) {
         *lo = 0;
         *hi = total;
         return;
     }
-    P.exec_adapter.split_fn(P.exec_adapter.ex, tid, P.nt, total, align, lo, hi);
+    P.exec_adapter.split_fn(P.exec_adapter.ex, tid, nt, total, align, lo, hi);
 }
 
 int tripi_v2_init_pool(int n_threads, const int *cpu_ids) {
-    if (P.initialized) tripi_v2_shutdown();
+    if (atomic_load_explicit(&P.initialized, memory_order_acquire)) tripi_v2_shutdown();
     if (n_threads < 1) n_threads = 1;
     if (n_threads > V2_MAX_THREADS) n_threads = V2_MAX_THREADS;
-    memset(&P, 0, sizeof(P));
-    P.nt = n_threads;
-    P.n_spawned = n_threads;
+
+    int local_cpus[V2_MAX_THREADS];
     int default_cpus[8] = {0, 9, 10, 11, 5, 6, 7, 8};
     if (tripi_cpu_topo()->valid) {
         default_cpus[0] = tripi_cpu_topo()->host;
         for (int i = 0; i < 7; i++) default_cpus[i + 1] = tripi_cpu_topo()->workers[i];
     }
     for (int i = 0; i < n_threads; i++) {
-        P.cpu_ids[i] = cpu_ids ? cpu_ids[i] : default_cpus[i];
+        local_cpus[i] = cpu_ids ? cpu_ids[i] : default_cpus[i];
     }
 
     TriPiExecutorConfig cfg;
     tripi_executor_config_default(&cfg);
     cfg.n_threads  = n_threads;
-    cfg.cpu_ids    = P.cpu_ids;
+    cfg.cpu_ids    = local_cpus;
     cfg.spin_limit = 600000;
     cfg.pin_caller = false;
 
-    P.ex = tripi_executor_create(&cfg);
-    if (!P.ex) {
-        memset(&P, 0, sizeof(P));
+    TriPiExecutor *ex = tripi_executor_create(&cfg);
+    if (!ex) {
         return -1;
     }
+
+    pthread_mutex_lock(&g_v2_dispatch_mu);
+    memset(&P, 0, sizeof(P));
+    for (int i = 0; i < n_threads; i++) P.cpu_ids[i] = local_cpus[i];
+    P.ex = ex;
     tripi_executor_make_adapter(P.ex, &P.exec_adapter);
-    v2_pin_cpu(P.cpu_ids[0]);
-    P.initialized = 1;
+    atomic_store_explicit(&P.nt, n_threads, memory_order_release);
+    atomic_store_explicit(&P.n_spawned, n_threads, memory_order_release);
+    atomic_store_explicit(&P.initialized, 1, memory_order_release);
+    pthread_mutex_unlock(&g_v2_dispatch_mu);
+
+    v2_pin_caller_save(local_cpus[0]);
     return 0;
 }
 
 int tripi_v2_set_active_threads(int n_active) {
-    if (!P.initialized || !P.ex) return -1;
-    if (v2_in_parallel) return P.nt;
+    if (v2_in_parallel) return atomic_load_explicit(&P.nt, memory_order_acquire);
     pthread_mutex_lock(&g_v2_dispatch_mu);
-    if (!P.initialized || !P.ex) {
+    if (!atomic_load_explicit(&P.initialized, memory_order_acquire) || !P.ex) {
         pthread_mutex_unlock(&g_v2_dispatch_mu);
         return -1;
     }
     int act = tripi_executor_set_active_threads(P.ex, n_active);
-    if (act > 0) P.nt = act;
-    int ret = P.nt;
+    if (act > 0) atomic_store_explicit(&P.nt, act, memory_order_release);
+    int ret = atomic_load_explicit(&P.nt, memory_order_acquire);
     pthread_mutex_unlock(&g_v2_dispatch_mu);
     return ret;
 }
 
 int tripi_v2_get_active_threads(void) {
-    return P.initialized ? P.nt : 0;
+    return atomic_load_explicit(&P.initialized, memory_order_acquire)
+         ? atomic_load_explicit(&P.nt, memory_order_acquire) : 0;
 }
 
 int tripi_v2_get_spawned_threads(void) {
-    return P.initialized ? P.n_spawned : 0;
+    return atomic_load_explicit(&P.initialized, memory_order_acquire)
+         ? atomic_load_explicit(&P.n_spawned, memory_order_acquire) : 0;
 }
 
 void tripi_v2_pin_caller(void) {
-    if (!P.initialized) return;
-    v2_pin_cpu(P.cpu_ids[0]);
+    pthread_mutex_lock(&g_v2_dispatch_mu);
+    int cpu = atomic_load_explicit(&P.initialized, memory_order_acquire) ? P.cpu_ids[0] : -1;
+    pthread_mutex_unlock(&g_v2_dispatch_mu);
+    if (cpu >= 0) v2_pin_caller_save(cpu);
 }
 
 void tripi_v2_restore_caller_affinity(void) {
+    if (g_v2_tls_has_orig_cpus) {
+        cpu_set_t set = g_v2_tls_orig_cpus;
+        g_v2_tls_has_orig_cpus = 0;
+        (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+    }
     pthread_mutex_lock(&g_v2_dispatch_mu);
     if (P.ex) {
         (void)tripi_executor_restore_caller_affinity(P.ex);
@@ -205,17 +247,25 @@ void tripi_v2_restore_caller_affinity(void) {
 }
 
 void tripi_v2_shutdown(void) {
-    if (!P.initialized) return;
     pthread_mutex_lock(&g_v2_dispatch_mu);
+    if (!atomic_load_explicit(&P.initialized, memory_order_acquire)) {
+        pthread_mutex_unlock(&g_v2_dispatch_mu);
+        return;
+    }
     TriPiExecutor *ex = P.ex;
     P.ex = NULL;
-    P.initialized = 0;
-    P.nt = 0;
-    P.n_spawned = 0;
+    atomic_store_explicit(&P.initialized, 0, memory_order_release);
+    atomic_store_explicit(&P.nt, 0, memory_order_release);
+    atomic_store_explicit(&P.n_spawned, 0, memory_order_release);
     memset(&P.exec_adapter, 0, sizeof(P.exec_adapter));
     pthread_mutex_unlock(&g_v2_dispatch_mu);
     if (ex) {
         tripi_executor_destroy(ex);
+    }
+    if (g_v2_tls_has_orig_cpus) {
+        cpu_set_t set = g_v2_tls_orig_cpus;
+        g_v2_tls_has_orig_cpus = 0;
+        (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
     }
 }
 
@@ -2488,10 +2538,10 @@ static int32_t v2_run_head_slice_ex(const uint8_t *w, int fmt, int vocab, int K,
     v2_quant_act_for_fmt(h_normed, 1, K, fmt);
     V2HeadCtx c;
     c.w = w; c.fmt = fmt; c.N = vocab; c.K = K; c.r0 = r0; c.r1 = r1; c.logits_opt = out_logits_opt;
-    v2_parallel(v2_head_argmax_task, &c);
+    const int n_thr = v2_parallel_nt(v2_head_argmax_task, &c);
     float bv = -1e30f, bv2 = -1e30f;
     int32_t bi = r0;
-    for (int t = 0; t < P.nt; t++) {
+    for (int t = 0; t < n_thr; t++) {
         float v1 = c.best_v[t], v2 = c.best_v2[t];
         if (v1 > bv) {
             bv2 = (bv > v2) ? bv : v2;
@@ -2588,11 +2638,11 @@ static void v2_run_head_batch_argmax_slice(const uint8_t *w, int fmt, int vocab,
             v2_quant_act_for_fmt(h_all + (size_t)done * K, mc, K, fmt);
             V2HeadBatchCtx c;
             c.w = w; c.fmt = fmt; c.vocab = vocab; c.r_start = r0; c.r_count = r1 - r0; c.K = K; c.M_tok = mc;
-            v2_parallel(v2_head_batch_argmax_task, &c);
+            const int n_thr = v2_parallel_nt(v2_head_batch_argmax_task, &c);
             for (int m = 0; m < mc; m++) {
                 float bv = -1e30f;
                 int32_t bi = r0;
-                for (int t = 0; t < P.nt; t++) {
+                for (int t = 0; t < n_thr; t++) {
                     if (c.best_v[t][m] > bv) { bv = c.best_v[t][m]; bi = c.best_i[t][m]; }
                 }
                 if (out_vals) out_vals[done + m] = bv;
@@ -2775,9 +2825,7 @@ static void v2_run_head_batch_topk(
         v2_quant_act_for_fmt(h_all + (size_t)done * K, mc, K, fmt);
         V2HeadBatchTopkCtx c;
         c.w = w; c.fmt = fmt; c.vocab = vocab; c.K = K; c.M_tok = mc; c.topk = topk; c.mask_id = mask_id;
-        if (P.initialized && P.nt > 1) v2_parallel(v2_head_batch_topk_task, &c);
-        else v2_head_batch_topk_task(0, 1, &c);
-        const int n_thr = (P.initialized && P.nt > 1) ? P.nt : 1;
+        const int n_thr = v2_parallel_nt(v2_head_batch_topk_task, &c);
         for (int m = 0; m < mc; m++) {
             double gmax = -1e30;
             for (int t = 0; t < n_thr; t++) {
@@ -6824,12 +6872,13 @@ static void v2_moe_reduce_task(int tid, int nt, void *p) {
     }
 }
 
-static inline void v2_moe_reduce_thr_out(const float *thr_out, float *out_accum, int n_elems) {
+static inline void v2_moe_reduce_thr_out(const float *thr_out, float *out_accum, int n_elems, int n_thr) {
+    if (n_thr < 1) n_thr = 1;
     if (n_elems >= 8192 && P.nt > 1) {
-        V2MoeReduceCtx rc = { thr_out, out_accum, n_elems, P.nt };
+        V2MoeReduceCtx rc = { thr_out, out_accum, n_elems, n_thr };
         v2_parallel(v2_moe_reduce_task, &rc);
     } else {
-        for (int tid = 0; tid < P.nt; tid++) {
+        for (int tid = 0; tid < n_thr; tid++) {
             const float *src = thr_out + (size_t)tid * n_elems;
             for (int i = 0; i < n_elems; i += 4) {
                 vst1q_f32(out_accum + i, vaddq_f32(vld1q_f32(out_accum + i), vld1q_f32(src + i)));
@@ -6892,7 +6941,7 @@ void tripi_v2_moe_run_experts_batch(
         }
     }
 
-    float *thr_out = (M.moe_thr_out && n_tok <= M.max_pf) ? M.moe_thr_out : (float *)v2_aligned_alloc((size_t)P.nt * n_tok * H * sizeof(float));
+    float *thr_out = (M.moe_thr_out && n_tok <= M.max_pf) ? M.moe_thr_out : (float *)v2_aligned_alloc((size_t)V2_MAX_THREADS * n_tok * H * sizeof(float));
 
     // Fine-grained Small-M (2..8) MoE path (now supports packed LFM2 experts + fused L1 singletons!)
     const int sm_pk_mode = v2_sm_packed_mode(); // 1=packed in sm_task when available, 0=raw in sm_task, -1=legacy bypass
@@ -6983,13 +7032,13 @@ void tripi_v2_moe_run_experts_batch(
                 v2_parallel(v2_moe_sm_task, &sc);
             }
             sc.phase = 2; atomic_store(&sc.next_job, 0);
-            v2_parallel(v2_moe_sm_task, &sc);
+            const int sm_nt = v2_parallel_nt(v2_moe_sm_task, &sc);
             if (use_det) {
                 V2MoeSlotReduceCtx rc = { M.sm_slot_out, rank_to_slot, out_accum, n_tok, H, TOPK };
                 if (n_tok * H >= 2048 && P.nt > 1) v2_parallel(v2_moe_slot_reduce_task, &rc);
                 else v2_moe_slot_reduce_task(0, 1, &rc);
             } else {
-                v2_moe_reduce_thr_out(thr_out, out_accum, n_tok * H);
+                v2_moe_reduce_thr_out(thr_out, out_accum, n_tok * H, sm_nt);
             }
             if (thr_out != M.moe_thr_out) free(thr_out);
             if (exp_tok != M.moe_exp_tok) free(exp_tok);
@@ -7035,10 +7084,10 @@ void tripi_v2_moe_run_experts_batch(
     bc.out_accum = out_accum; bc.m_in_f32 = m_in; bc.thr_out = thr_out;
     bc.det_static = v2_sm_det_reduce_enabled();
     atomic_store(&bc.next_e, 0);
-    v2_parallel(v2_moe_batch_task, &bc);
+    const int batch_nt = v2_parallel_nt(v2_moe_batch_task, &bc);
 
     // Parallel worker-output reduction preserving exact worker-ID accumulation order!
-    v2_moe_reduce_thr_out(thr_out, out_accum, n_tok * H);
+    v2_moe_reduce_thr_out(thr_out, out_accum, n_tok * H, batch_nt);
     if (thr_out != M.moe_thr_out) free(thr_out);
     if (exp_tok != M.moe_exp_tok) free(exp_tok);
     if (exp_wt  != M.moe_exp_wt)  free(exp_wt);

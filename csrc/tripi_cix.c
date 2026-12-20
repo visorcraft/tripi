@@ -733,6 +733,8 @@ static struct {
     volatile int         chain_step_idx;
     volatile int         chain_step_gen;
     volatile int         chain_cancel;
+    volatile int         chain_gpu_err;
+    int                  chain_aborted;
     volatile int         chain_copy_done;
     volatile int         chain_comp_done;
     int8_t              *chain_xq_i8mm; // [4 mpairs, MAX_K/32, 4, 16]
@@ -3242,6 +3244,9 @@ static void worker_run_chain(WorkerState *w) {
                     VkResult svr = vkQueueSubmit(S.q, 1, &sbi, S.gc_use_fence ? S.gc_fence : VK_NULL_HANDLE);
                     if (svr != VK_SUCCESS) {
                         cix_vk_log(TRIPI_VK_ERR_VK_CALL, svr, "vkQueueSubmit(chain)", __LINE__);
+                        __atomic_store_n(&S.chain_gpu_err, 1, __ATOMIC_RELEASE);
+                        __atomic_store_n(&S.chain_cancel, 1, __ATOMIC_RELEASE);
+                        S.chain_stats.err = -(s + 1);
                         use_gc = 0;
                         __atomic_store_n(&S.chain_gpu_ready, 1, __ATOMIC_RELEASE);
                     }
@@ -3277,7 +3282,12 @@ static void worker_run_chain(WorkerState *w) {
                 S.chain_stats.gpu_wait_ms += (tgw1 - tgw0) * 1e3;
                 S.chain_stats.gpu_steps += 1;
 
-                chain_gpu_scatter_ct(st, 0, nt);
+                if (__atomic_load_n(&S.chain_gpu_err, __ATOMIC_ACQUIRE)) {
+                    S.chain_stats.err = -(s + 1);
+                    __atomic_store_n(&S.chain_cancel, 1, __ATOMIC_RELEASE);
+                } else {
+                    chain_gpu_scatter_ct(st, 0, nt);
+                }
                 __atomic_fetch_add(&S.chain_scat_done, 1, __ATOMIC_RELEASE);
                 while (__atomic_load_n(&S.chain_scat_done, __ATOMIC_ACQUIRE) < nt) {}
                 while (__atomic_load_n(&S.chain_comp_done, __ATOMIC_ACQUIRE) < nt) {}
@@ -5039,13 +5049,14 @@ static __thread int g_tls_head_locked = 0;
 static __thread int g_tls_head_M = 0;
 static __thread int g_tls_head_run_cpu = 0;
 static __thread int g_tls_head_run_gpu = 0;
+static __thread int g_tls_head_gpu_err = 0;
 
 void tripi_head_launch(const float *h_raw, const float *w_out, float eps, int M) {
     pthread_mutex_lock(&g_cix_pool_mu);
     int K = S.head_K, nb = S.head_nb;
     if (M < 1 || M > 12 || K <= 0 || K > 8192 || (K & 31) != 0 || nb <= 0 || nb > 256 || !h_raw) {
         fprintf(stderr, "[tripi_cix] tripi_head_launch rejected invalid M=%d K=%d nb=%d\n", M, K, nb);
-        g_tls_head_locked = g_tls_head_M = g_tls_head_run_cpu = g_tls_head_run_gpu = 0;
+        g_tls_head_locked = g_tls_head_M = g_tls_head_run_cpu = g_tls_head_run_gpu = g_tls_head_gpu_err = 0;
         pthread_mutex_unlock(&g_cix_pool_mu);
         return;
     }
@@ -5053,7 +5064,7 @@ void tripi_head_launch(const float *h_raw, const float *w_out, float eps, int M)
     int run_gpu = S.use_gpu && sp->gpu_N > 0 && S.cbs[M] != VK_NULL_HANDLE;
     int run_cpu = S.use_cpu_head && sp->cpu_N > 0;
     if (!run_gpu && !run_cpu) {
-        g_tls_head_locked = g_tls_head_M = g_tls_head_run_cpu = g_tls_head_run_gpu = 0;
+        g_tls_head_locked = g_tls_head_M = g_tls_head_run_cpu = g_tls_head_run_gpu = g_tls_head_gpu_err = 0;
         pthread_mutex_unlock(&g_cix_pool_mu);
         return;
     }
@@ -5183,6 +5194,7 @@ void tripi_head_launch(const float *h_raw, const float *w_out, float eps, int M)
         }
     }
 
+    int gpu_submit_err = 0;
     if (run_gpu) {
         S.gpu_t0 = now_s();
         VkSubmitInfo si = { .sType=VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount=1, .pCommandBuffers=&S.cbs[M] };
@@ -5193,12 +5205,16 @@ void tripi_head_launch(const float *h_raw, const float *w_out, float eps, int M)
             if (svr != VK_SUCCESS) {
                 cix_vk_log(TRIPI_VK_ERR_VK_CALL, svr, "vkQueueSubmit(head_q4)", __LINE__);
                 run_gpu = 0;
+                run_cpu = 0;
+                gpu_submit_err = 1;
             }
         } else {
             VkResult svr = vkQueueSubmit(S.q, 1, &si, S.fence);
             if (svr != VK_SUCCESS) {
                 cix_vk_log(TRIPI_VK_ERR_VK_CALL, svr, "vkQueueSubmit(head)", __LINE__);
                 run_gpu = 0;
+                run_cpu = 0;
+                gpu_submit_err = 1;
             }
         }
     }
@@ -5218,6 +5234,7 @@ void tripi_head_launch(const float *h_raw, const float *w_out, float eps, int M)
     g_tls_head_M       = M;
     g_tls_head_run_cpu = run_cpu;
     g_tls_head_run_gpu = run_gpu;
+    g_tls_head_gpu_err = gpu_submit_err;
 }
 
 void tripi_head_wait(int M, float *gpu_max, int32_t *gpu_id, float *cpu_max, int32_t *cpu_id,
@@ -5274,26 +5291,39 @@ void tripi_head_wait(int M, float *gpu_max, int32_t *gpu_id, float *cpu_max, int
     } else {
         S.cpu_head_last_ms = 0.0;
     }
+    int gpu_wait_err = g_tls_head_gpu_err;
     if (run_gpu) {
         if (S.gpu_head_q4 == 2) {
             volatile uint32_t *gflag = (volatile uint32_t *)S.b_hflag.map;
             while (__atomic_load_n(gflag, __ATOMIC_ACQUIRE) != 77u) {}
         } else {
             VkResult wvr = vkWaitForFences(S.dev, 1, &S.fence, VK_TRUE, UINT64_MAX);
-            if (wvr != VK_SUCCESS) cix_vk_log(TRIPI_VK_ERR_VK_CALL, wvr, "vkWaitForFences(head)", __LINE__);
+            if (wvr != VK_SUCCESS) {
+                cix_vk_log(TRIPI_VK_ERR_VK_CALL, wvr, "vkWaitForFences(head)", __LINE__);
+                gpu_wait_err = 1;
+            }
             VkResult rvr = vkResetFences(S.dev, 1, &S.fence);
-            if (rvr != VK_SUCCESS) cix_vk_log(TRIPI_VK_ERR_VK_CALL, rvr, "vkResetFences(head)", __LINE__);
+            if (rvr != VK_SUCCESS) {
+                cix_vk_log(TRIPI_VK_ERR_VK_CALL, rvr, "vkResetFences(head)", __LINE__);
+            }
         }
         S.gpu_last_ms = (now_s() - S.gpu_t0) * 1e3;
-        if (write_out) {
+        if (write_out && !gpu_wait_err) {
             const float *fv = (const float *)S.b_fmax.map;
             const uint32_t *fi = (const uint32_t *)S.b_fid.map;
             for (int m = 0; m < M; m++) { gpu_max[m] = fv[m]; gpu_id[m] = (int32_t)fi[m]; }
         }
     }
+    if (gpu_wait_err && write_out) {
+        /* Never publish partial CPU-slice or stale GPU results when GPU head failed. */
+        for (int m = 0; m < M; m++) {
+            gpu_max[m] = -3.4e38f; gpu_id[m] = -1;
+            cpu_max[m] = -3.4e38f; cpu_id[m] = -1;
+        }
+    }
     if (out_gpu_ms) *out_gpu_ms = S.gpu_last_ms;
     if (out_cpu_ms) *out_cpu_ms = S.cpu_head_last_ms;
-    g_tls_head_locked = g_tls_head_M = g_tls_head_run_cpu = g_tls_head_run_gpu = 0;
+    g_tls_head_locked = g_tls_head_M = g_tls_head_run_cpu = g_tls_head_run_gpu = g_tls_head_gpu_err = 0;
     pthread_mutex_unlock(&g_cix_pool_mu);
 }
 
@@ -5326,6 +5356,7 @@ static void *vk_a520_worker_fn(void *arg) {
             S.vk_sub_ms_acc += (now_s() - ts0) * 1e3;
             if (svr != VK_SUCCESS) {
                 cix_vk_log(TRIPI_VK_ERR_VK_CALL, svr, "vkQueueSubmit(a520)", __LINE__);
+                __atomic_store_n(&S.chain_gpu_err, 1, __ATOMIC_RELEASE);
             } else if (S.gc_use_fence) {
                 while (vkGetFenceStatus(S.dev, S.gc_fence) == VK_NOT_READY) {}
                 VkResult rvr = vkResetFences(S.dev, 1, &S.gc_fence);
@@ -5612,7 +5643,20 @@ void tripi_chain_arm(const TriPiChainStep *steps, int n_steps,
     S.chain_nreq     = n_req_lines;
     S.chain_step_idx = -1;
     __atomic_store_n(&S.chain_cancel, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&S.chain_gpu_err, 0, __ATOMIC_RELEASE);
+    S.chain_aborted  = 0;
+    int need_gpu = 0;
+    for (int i = 0; i < n_steps; i++) {
+        if (steps[i].gpu_N > 0 && steps[i].gpu_slot >= 0) { need_gpu = 1; break; }
+    }
     S.gc_cur_cbs     = S.use_gpu_chain ? gc_get_or_record_cbs(steps, n_steps) : NULL;
+    if (need_gpu && S.gc_cur_cbs == NULL) {
+        fprintf(stderr, "[tripi_hetero] chain rejected: mandatory GPU command buffer recording failed\n");
+        S.chain_stats = (TriPiChainStats){0};
+        S.chain_stats.err = -1;
+        S.chain_aborted = 1;
+        return;
+    }
     S.prep_a520_in_chain = 0;
     if (S.a520_prep_mode == 2 && S.prep_a520_ready && n_steps > 0 && S.fast_prep &&
         steps[0].M >= 24 && (steps[0].M % 12) == 0 && (steps[0].fmt == 1 || steps[0].fmt == 3)) {
@@ -5642,6 +5686,11 @@ void tripi_chain_arm(const TriPiChainStep *steps, int n_steps,
 }
 
 void tripi_chain_cancel(void) {
+    if (S.chain_aborted) {
+        S.chain_aborted = 0;
+        pthread_mutex_unlock(&g_cix_pool_mu);
+        return;
+    }
     __atomic_store_n(&S.chain_cancel, 1, __ATOMIC_RELEASE);
     wait_pool();
     __atomic_store_n(&S.chain_cancel, 0, __ATOMIC_RELEASE);
@@ -5649,6 +5698,13 @@ void tripi_chain_cancel(void) {
 }
 
 int tripi_chain_wait(TriPiChainStats *out_stats) {
+    if (S.chain_aborted) {
+        TriPiChainStats st_copy = S.chain_stats;
+        S.chain_aborted = 0;
+        pthread_mutex_unlock(&g_cix_pool_mu);
+        if (out_stats) *out_stats = st_copy;
+        return st_copy.err;
+    }
     wait_pool();
     TriPiChainStats st_copy = S.chain_stats;
     pthread_mutex_unlock(&g_cix_pool_mu);
