@@ -30,7 +30,46 @@ typedef struct {
     float    **spec_gdn_beta;  // [nl][16 * NV]
 } V2MoeStateSlot;
 
-static V2MoeStateSlot MOE_SLOTS[MOE_MAX_SLOTS];
+static V2MoeStateSlot g_default_moe_slots[MOE_MAX_SLOTS];
+static _Thread_local V2MoeStateSlot *g_cur_moe_slots = g_default_moe_slots;
+#define MOE_SLOTS (g_cur_moe_slots)
+
+TriPiV2MoeCtx *tripi_v2_moe_ctx_create(void) {
+    TriPiV2MoeCtx *ctx = (TriPiV2MoeCtx *)calloc(1, sizeof(TriPiV2MoeCtx));
+    if (!ctx) return NULL;
+    ctx->stream_prefill_bypass = 1;
+    ctx->slots_buf = calloc(MOE_MAX_SLOTS, sizeof(V2MoeStateSlot));
+    ctx->mtp_buf   = calloc(1, sizeof(V2MoeMtp));
+    if (!ctx->slots_buf || !ctx->mtp_buf) {
+        free(ctx->slots_buf);
+        free(ctx->mtp_buf);
+        free(ctx);
+        return NULL;
+    }
+    return ctx;
+}
+
+TriPiV2MoeCtx *tripi_v2_moe_ctx_bind(TriPiV2MoeCtx *ctx) {
+    TriPiV2MoeCtx *prev = (g_cur_moe_ctx == &g_default_moe_ctx) ? NULL : g_cur_moe_ctx;
+    g_cur_moe_ctx   = ctx ? ctx : &g_default_moe_ctx;
+    g_cur_ABUF      = &g_cur_moe_ctx->act_buf;
+    g_cur_moe_slots = (ctx && ctx->slots_buf) ? (V2MoeStateSlot *)ctx->slots_buf : g_default_moe_slots;
+    g_cur_moe_mtp   = (ctx && ctx->mtp_buf)   ? (V2MoeMtp *)ctx->mtp_buf         : &g_default_moe_mtp;
+    return prev;
+}
+
+void tripi_v2_moe_ctx_destroy(TriPiV2MoeCtx *ctx) {
+    if (!ctx) return;
+    TriPiV2MoeCtx *prev = tripi_v2_moe_ctx_bind(ctx);
+    tripi_v2_moe_mtp_free();
+    tripi_v2_moe_free();
+    free(ctx->trans_table);
+    ctx->trans_table = NULL;
+    tripi_v2_moe_ctx_bind(prev == ctx ? NULL : prev);
+    free(ctx->slots_buf);
+    free(ctx->mtp_buf);
+    free(ctx);
+}
 
 static void moe_slot_free_one(V2MoeStateSlot *sl, int nl) {
     if (!sl->allocated) return;

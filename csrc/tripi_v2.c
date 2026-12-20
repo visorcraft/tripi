@@ -63,7 +63,10 @@ typedef struct {
     void       *active_abuf;
     void       *active_dense;
     void       *active_moe;
+    void       *active_moe_slots;
+    void       *active_moe_mtp;
     void       *active_q4;
+    void       *active_q4_slots;
     void       *active_go;
 
     // Sleep fallback when idle > 15 ms so idle CPU is 0%
@@ -3583,15 +3586,7 @@ void tripi_v2_dense_ctx_destroy(TriPiV2DenseCtx *ctx) {
     free(ctx);
 }
 
-static void v2_tls_capture_to_pool(void) {
-    P.active_abuf  = g_cur_ABUF;
-    P.active_dense = g_cur_dense_ctx;
-}
-
-static void v2_tls_restore_from_pool(void) {
-    if (P.active_abuf)  g_cur_ABUF      = (V2ActBuf *)P.active_abuf;
-    if (P.active_dense) g_cur_dense_ctx = (struct TriPiV2DenseCtx *)P.active_dense;
-}
+/* v2_tls_capture_to_pool / v2_tls_restore_from_pool defined at bottom of tripi_v2.c */
 
 int tripi_v2_dense_init(const TriPiDenseSpec *spec) {
     if (!spec || !spec->layers) return -1;
@@ -4061,10 +4056,54 @@ typedef struct {
 #define V2_LOOPRES_MAX_BANK  256
 #define V2_LOOPRES_DEF_CAP   64
 
-static V2Moe M;
-static int V2_MOE_NEXT_KV_TYPE  = 0;
-static int V2_MOE_NEXT_KV_WIN   = 0;
-static int V2_MOE_NEXT_KV_SINKS = 0;
+struct TriPiV2MoeCtx {
+    V2Moe                 moe;
+    V2ActBuf              act_buf;
+    int                   next_kv_type;
+    int                   next_kv_win;
+    int                   next_kv_sinks;
+    TriPiStreamStore     *stream_store;
+    int                   stream_prefetch_mode;
+    int                   stream_prefill_bypass;
+    int                   stream_last_err;
+    FILE                 *trace_fp;
+    int32_t               pf_pred_ids[128][32];
+    int32_t               pf_pred_cnt[128];
+    uint64_t              pf_pred_total;
+    uint64_t              pf_pred_hits;
+    uint64_t              pf_actual_total;
+    TriPiTransitionEntry *trans_table;
+    int                   trans_nl;
+    int                   trans_ne;
+    int                   trans_k;
+    uint16_t              trans_min_prob_q15;
+    void                 *slots_buf; /* V2MoeStateSlot[MOE_MAX_SLOTS] */
+    void                 *mtp_buf;   /* V2MoeMtp */
+};
+
+static struct TriPiV2MoeCtx g_default_moe_ctx = { .stream_prefill_bypass = 1 };
+static _Thread_local struct TriPiV2MoeCtx *g_cur_moe_ctx = &g_default_moe_ctx;
+
+#define M                     (g_cur_moe_ctx->moe)
+#define V2_MOE_NEXT_KV_TYPE   (g_cur_moe_ctx->next_kv_type)
+#define V2_MOE_NEXT_KV_WIN    (g_cur_moe_ctx->next_kv_win)
+#define V2_MOE_NEXT_KV_SINKS  (g_cur_moe_ctx->next_kv_sinks)
+#define M_STREAM_STORE        (g_cur_moe_ctx->stream_store)
+#define M_STREAM_PREFETCH_MODE  (g_cur_moe_ctx->stream_prefetch_mode)
+#define M_STREAM_PREFILL_BYPASS (g_cur_moe_ctx->stream_prefill_bypass)
+#define M_STREAM_LAST_ERR     (g_cur_moe_ctx->stream_last_err)
+#define M_TRACE_FP            (g_cur_moe_ctx->trace_fp)
+#define M_PF_PRED_IDS         (g_cur_moe_ctx->pf_pred_ids)
+#define M_PF_PRED_CNT         (g_cur_moe_ctx->pf_pred_cnt)
+#define M_PF_PRED_TOTAL       (g_cur_moe_ctx->pf_pred_total)
+#define M_PF_PRED_HITS        (g_cur_moe_ctx->pf_pred_hits)
+#define M_PF_ACTUAL_TOTAL     (g_cur_moe_ctx->pf_actual_total)
+#define M_TRANS_TABLE         (g_cur_moe_ctx->trans_table)
+#define M_TRANS_NL            (g_cur_moe_ctx->trans_nl)
+#define M_TRANS_NE            (g_cur_moe_ctx->trans_ne)
+#define M_TRANS_K             (g_cur_moe_ctx->trans_k)
+#define M_TRANS_MIN_PROB_Q15  (g_cur_moe_ctx->trans_min_prob_q15)
+
 void tripi_v2_moe_slot_free_all(void);
 
 static inline int v2_moe_nl_mem(void) {
@@ -8392,17 +8431,7 @@ static inline void v2_moe_run_layer_attn(int l, int n, int pos0) {
     v2_moe_run_layer_attn_ex(l, n, pos0, NULL);
 }
 
-static TriPiStreamStore *M_STREAM_STORE = NULL;
-static int M_STREAM_PREFETCH_MODE = 0;
-static int M_STREAM_PREFILL_BYPASS = 1;
-static int M_STREAM_LAST_ERR = 0;
-static FILE *M_TRACE_FP = NULL;
-static int32_t M_PF_PRED_IDS[128][32];
-static int32_t M_PF_PRED_CNT[128];
-static uint64_t M_PF_PRED_TOTAL = 0, M_PF_PRED_HITS = 0, M_PF_ACTUAL_TOTAL = 0;
-static TriPiTransitionEntry *M_TRANS_TABLE = NULL;
-static int M_TRANS_NL = 0, M_TRANS_NE = 0, M_TRANS_K = 0;
-static uint16_t M_TRANS_MIN_PROB_Q15 = 0;
+/* Streaming, trace & prefetch state moved into TriPiV2MoeCtx (R1). */
 
 void tripi_v2_moe_set_stream_store(TriPiStreamStore *store, int prefetch_mode, int prefill_bypass) {
     M_STREAM_STORE = store;
@@ -11674,7 +11703,9 @@ typedef struct {
     float          *x;       // [max_pf, H]
 } V2MoeMtp;
 
-static V2MoeMtp MTP;
+static V2MoeMtp g_default_moe_mtp;
+static _Thread_local V2MoeMtp *g_cur_moe_mtp = &g_default_moe_mtp;
+#define MTP (*g_cur_moe_mtp)
 
 void tripi_v2_moe_mtp_free(void) {
     if (!MTP.active) return;
@@ -11855,3 +11886,23 @@ void tripi_v2_moe_mtp_append_kv(const int32_t *toks, const float *h_in, int n, i
 #include "tripi_qwen4.inc"
 #include "tripi_gptoss.inc"
 #include "tripi_moe_batch.inc"
+
+static void v2_tls_capture_to_pool(void) {
+    P.active_abuf      = g_cur_ABUF;
+    P.active_dense     = g_cur_dense_ctx;
+    P.active_moe       = g_cur_moe_ctx;
+    P.active_moe_slots = g_cur_moe_slots;
+    P.active_moe_mtp   = g_cur_moe_mtp;
+    P.active_q4        = g_cur_q4_ctx;
+    P.active_q4_slots  = g_cur_q4_slots;
+}
+
+static void v2_tls_restore_from_pool(void) {
+    if (P.active_abuf)      g_cur_ABUF      = (V2ActBuf *)P.active_abuf;
+    if (P.active_dense)     g_cur_dense_ctx = (struct TriPiV2DenseCtx *)P.active_dense;
+    if (P.active_moe)       g_cur_moe_ctx   = (struct TriPiV2MoeCtx *)P.active_moe;
+    if (P.active_moe_slots) g_cur_moe_slots = (V2MoeStateSlot *)P.active_moe_slots;
+    if (P.active_moe_mtp)   g_cur_moe_mtp   = (V2MoeMtp *)P.active_moe_mtp;
+    if (P.active_q4)        g_cur_q4_ctx    = (struct TriPiV2Q4Ctx *)P.active_q4;
+    if (P.active_q4_slots)  g_cur_q4_slots  = (Q4StateSlot *)P.active_q4_slots;
+}

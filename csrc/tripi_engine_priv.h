@@ -183,7 +183,16 @@ struct TriPiEngine {
 
     /* R1: per-instance v2 backend contexts */
     TriPiV2DenseCtx           *v2_dense_ctx;
+    TriPiV2MoeCtx             *v2_moe_ctx;
+    TriPiV2Q4Ctx              *v2_q4_ctx;
 };
+
+static inline void tripi_eng_bind_ctx(const TriPiEngine *eng) {
+    if (!eng) return;
+    if (eng->v2_dense_ctx) (void)tripi_v2_dense_ctx_bind(eng->v2_dense_ctx);
+    if (eng->v2_moe_ctx)   (void)tripi_v2_moe_ctx_bind(eng->v2_moe_ctx);
+    if (eng->v2_q4_ctx)    (void)tripi_v2_q4_ctx_bind(eng->v2_q4_ctx);
+}
 
 /* Core helpers (tripi_engine_c.c) */
 void        tripi_eng_keep_add(KeepList *kl, void *p);

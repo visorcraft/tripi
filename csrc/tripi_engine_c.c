@@ -1045,9 +1045,17 @@ void tripi_engine_destroy(TriPiEngine *eng) {
         eng->v2_dense_ctx = NULL;
     } else if (eng->info.family == TRIPI_FAMILY_DENSE && eng->dense_spec.nl > 0) {
         tripi_v2_dense_free();
+    }
+    if (eng->v2_moe_ctx) {
+        tripi_v2_moe_ctx_destroy(eng->v2_moe_ctx);
+        eng->v2_moe_ctx = NULL;
     } else if (eng->info.family == TRIPI_FAMILY_MOE && eng->moe_spec.nl > 0) {
         if (eng->info.has_mtp) tripi_v2_moe_mtp_free();
         tripi_v2_moe_free();
+    }
+    if (eng->v2_q4_ctx) {
+        tripi_v2_q4_ctx_destroy(eng->v2_q4_ctx);
+        eng->v2_q4_ctx = NULL;
     } else if (eng->info.family == TRIPI_FAMILY_QWEN4 && eng->q4_spec.nl > 0) {
         tripi_v2_q4_free();
     } else if (eng->info.family == TRIPI_FAMILY_GPTOSS && eng->go_spec.nl > 0) {
@@ -1160,6 +1168,7 @@ void tripi_engine_reset(TriPiEngine *eng) {
         tripi_ops_reset(eng->ops, eng->ops_ctx);
         return;
     }
+    tripi_eng_bind_ctx(eng);
     switch (eng->info.family) {
         case TRIPI_FAMILY_DENSE: {
             TriPiV2DenseCtx *prev_d = tripi_v2_dense_ctx_bind(eng->v2_dense_ctx);
@@ -1540,6 +1549,7 @@ int tripi_engine_prefill_embeds_ex(TriPiEngine *eng, const int32_t *ids, const f
         if (orc != 0) eng->last_error = orc;
         return orc;
     }
+    tripi_eng_bind_ctx(eng);
     tripi_eng_clear_backend_err(eng);
     float *h = out_h ? out_h : eng->h_buf;
     int32_t tok = -1;
@@ -1666,6 +1676,7 @@ int tripi_engine_step_ex(TriPiEngine *eng, int32_t tok, int pos, float *out_h, i
         if (orc != 0) eng->last_error = orc;
         return orc;
     }
+    tripi_eng_bind_ctx(eng);
     tripi_eng_clear_backend_err(eng);
     float *h = out_h ? out_h : eng->h_buf;
     int32_t nt = -1;
@@ -1734,6 +1745,7 @@ int tripi_engine_body_step_ex(TriPiEngine *eng, int32_t tok, int pos, float *out
         if (orc != 0) eng->last_error = orc;
         return orc;
     }
+    tripi_eng_bind_ctx(eng);
     tripi_eng_clear_backend_err(eng);
     float *h = out_h ? out_h : eng->h_buf;
     switch (eng->info.family) {
@@ -1784,6 +1796,7 @@ int tripi_engine_save_live_slot(TriPiEngine *eng, int slot_id, int n_pos) {
     if (eng->ops) {
         return tripi_ops_save_live_slot(eng->ops, eng->ops_ctx, slot_id, n_pos);
     }
+    tripi_eng_bind_ctx(eng);
     if (eng->info.family == TRIPI_FAMILY_QWEN4) {
         return tripi_v2_q4_slot_save(slot_id, n_pos, eng->h_nextn_buf);
     }
@@ -1798,6 +1811,7 @@ int tripi_engine_head_batch_argmax(TriPiEngine *eng, const float *h_rows, int M_
     if (eng->ops) {
         return tripi_ops_head_batch_argmax(eng->ops, eng->ops_ctx, h_rows, M_tok, out_ids);
     }
+    tripi_eng_bind_ctx(eng);
     if (eng->info.family == TRIPI_FAMILY_QWEN4) {
         tripi_v2_q4_head_batch_argmax(h_rows, M_tok, out_ids);
         return 0;
@@ -1828,6 +1842,7 @@ int tripi_engine_batch_forward(TriPiEngine *eng, int B, const int *slot_ids, con
         return tripi_ops_batch_forward(eng->ops, eng->ops_ctx, B, slot_ids, pos0s, lens,
                                        flat_ids, is_verify, out_argmax_opt, out_h_final_opt);
     }
+    tripi_eng_bind_ctx(eng);
     if (eng->info.family == TRIPI_FAMILY_QWEN4) {
         return tripi_v2_q4_batch_forward(B, slot_ids, pos0s, lens, flat_ids, is_verify,
                                          out_argmax_opt, out_h_final_opt, NULL);
@@ -1894,6 +1909,7 @@ int tripi_engine_batch_mtp_draft(TriPiEngine *eng, int B, const int *slot_ids, c
         return tripi_ops_batch_mtp_draft(eng->ops, eng->ops_ctx, B, slot_ids, last_h,
                                          last_toks, k, out_drafts, out_n_drafts);
     }
+    tripi_eng_bind_ctx(eng);
     if (!eng->info.has_mtp) return 0;
     if (eng->info.family != TRIPI_FAMILY_MOE) return 0;
 
@@ -1924,6 +1940,7 @@ int tripi_engine_logits(TriPiEngine *eng, const float *h, float *out_logits) {
     if (eng->ops) {
         return tripi_ops_logits(eng->ops, eng->ops_ctx, h, out_logits);
     }
+    tripi_eng_bind_ctx(eng);
     switch (eng->info.family) {
         case TRIPI_FAMILY_DENSE: {
             TriPiV2DenseCtx *prev_d = tripi_v2_dense_ctx_bind(eng->v2_dense_ctx);

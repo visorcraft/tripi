@@ -171,7 +171,17 @@ typedef struct {
     int            qsa_scores_cap;
 } TriPiQ4State;
 
-static TriPiQ4State Q4;
+struct TriPiV2Q4Ctx {
+    TriPiQ4State q4;
+    V2ActBuf     act_buf;
+    int          next_kv_type;
+    void        *slots_buf; /* Q4StateSlot[Q4_MAX_SLOTS] */
+};
+
+static struct TriPiV2Q4Ctx g_default_q4_ctx;
+static _Thread_local struct TriPiV2Q4Ctx *g_cur_q4_ctx = &g_default_q4_ctx;
+#define Q4 (g_cur_q4_ctx->q4)
+#define V2_Q4_NEXT_KV_TYPE (g_cur_q4_ctx->next_kv_type)
 
 void tripi_v2_q4_set_gpu_shexp(TriPiGpuShexpSubmitFn submit_fn, TriPiGpuShexpWaitAddFn wait_add_fn, int min_m, int max_m) {
     Q4.gpu_sh_submit = submit_fn;
@@ -3416,7 +3426,7 @@ static inline void q4_collapse_head_rows(const float *X_rows, int n, float *out_
 // ----------------------------------------------------------------------------
 // Public Qwen4 Lifecycle & Inference APIs
 // ----------------------------------------------------------------------------
-static int V2_Q4_NEXT_KV_TYPE = 0;
+/* V2_Q4_NEXT_KV_TYPE moved into TriPiV2Q4Ctx (R1). */
 void tripi_v2_q4_slot_free_all(void);
 
 void tripi_v2_q4_set_next_kv_config(int kv_type) {
@@ -4498,7 +4508,37 @@ typedef struct {
     float    *spec_h_nextn;
 } Q4StateSlot;
 
-static Q4StateSlot Q4_SLOTS[Q4_MAX_SLOTS];
+static Q4StateSlot g_default_q4_slots[Q4_MAX_SLOTS];
+static _Thread_local Q4StateSlot *g_cur_q4_slots = g_default_q4_slots;
+#define Q4_SLOTS (g_cur_q4_slots)
+
+TriPiV2Q4Ctx *tripi_v2_q4_ctx_create(void) {
+    TriPiV2Q4Ctx *ctx = (TriPiV2Q4Ctx *)calloc(1, sizeof(TriPiV2Q4Ctx));
+    if (!ctx) return NULL;
+    ctx->slots_buf = calloc(Q4_MAX_SLOTS, sizeof(Q4StateSlot));
+    if (!ctx->slots_buf) {
+        free(ctx);
+        return NULL;
+    }
+    return ctx;
+}
+
+TriPiV2Q4Ctx *tripi_v2_q4_ctx_bind(TriPiV2Q4Ctx *ctx) {
+    TriPiV2Q4Ctx *prev = (g_cur_q4_ctx == &g_default_q4_ctx) ? NULL : g_cur_q4_ctx;
+    g_cur_q4_ctx   = ctx ? ctx : &g_default_q4_ctx;
+    g_cur_ABUF     = &g_cur_q4_ctx->act_buf;
+    g_cur_q4_slots = (ctx && ctx->slots_buf) ? (Q4StateSlot *)ctx->slots_buf : g_default_q4_slots;
+    return prev;
+}
+
+void tripi_v2_q4_ctx_destroy(TriPiV2Q4Ctx *ctx) {
+    if (!ctx) return;
+    TriPiV2Q4Ctx *prev = tripi_v2_q4_ctx_bind(ctx);
+    tripi_v2_q4_free();
+    tripi_v2_q4_ctx_bind(prev == ctx ? NULL : prev);
+    free(ctx->slots_buf);
+    free(ctx);
+}
 
 static void q4_slot_free_one(Q4StateSlot *sl) {
     if (!sl->valid && !sl->k_cache) return;

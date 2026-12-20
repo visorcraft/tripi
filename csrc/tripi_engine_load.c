@@ -1436,6 +1436,11 @@ int tripi_eng_load_moe_family(TriPiEngine *eng) {
     }
     sp->layers = layers;
 
+    if (!eng->v2_moe_ctx) {
+        eng->v2_moe_ctx = tripi_v2_moe_ctx_create();
+        if (!eng->v2_moe_ctx) return -1;
+    }
+    (void)tripi_v2_moe_ctx_bind(eng->v2_moe_ctx);
     tripi_v2_moe_set_next_kv_config(eng->cfg.kv_type, eng->cfg.kv_window, eng->cfg.kv_sinks);
     if (tripi_v2_moe_init(sp) != 0) return -1;
     eng->info.family = TRIPI_FAMILY_MOE;
@@ -1765,6 +1770,11 @@ int tripi_eng_load_qwen4(TriPiEngine *eng) {
     }
     sp->layers = layers;
 
+    if (!eng->v2_q4_ctx) {
+        eng->v2_q4_ctx = tripi_v2_q4_ctx_create();
+        if (!eng->v2_q4_ctx) return -1;
+    }
+    (void)tripi_v2_q4_ctx_bind(eng->v2_q4_ctx);
     tripi_v2_q4_set_next_kv_config(eng->cfg.kv_type);
     if (tripi_v2_q4_init(sp) != 0) return -1;
 

@@ -126,6 +126,16 @@ TriPiV2DenseCtx *tripi_v2_dense_ctx_create(void);
 void             tripi_v2_dense_ctx_destroy(TriPiV2DenseCtx *ctx);
 TriPiV2DenseCtx *tripi_v2_dense_ctx_bind(TriPiV2DenseCtx *ctx);
 
+typedef struct TriPiV2MoeCtx TriPiV2MoeCtx;
+TriPiV2MoeCtx *tripi_v2_moe_ctx_create(void);
+void           tripi_v2_moe_ctx_destroy(TriPiV2MoeCtx *ctx);
+TriPiV2MoeCtx *tripi_v2_moe_ctx_bind(TriPiV2MoeCtx *ctx);
+
+typedef struct TriPiV2Q4Ctx TriPiV2Q4Ctx;
+TriPiV2Q4Ctx *tripi_v2_q4_ctx_create(void);
+void          tripi_v2_q4_ctx_destroy(TriPiV2Q4Ctx *ctx);
+TriPiV2Q4Ctx *tripi_v2_q4_ctx_bind(TriPiV2Q4Ctx *ctx);
+
 int     tripi_v2_dense_init(const TriPiDenseSpec *spec);
 int     tripi_v2_dense_set_lora(const TriPiLoraSpec *spec);
 void    tripi_v2_dense_free(void);
