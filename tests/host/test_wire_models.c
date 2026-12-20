@@ -1188,6 +1188,18 @@ static void test_ideogram4_e2e(const char *tmp_dir) {
             snprintf(p3, sizeof(p3), "%s/vae/diffusion_pytorch_model.safetensors", i4_dir);
             write_st_file(p3, vae_d, nvd);
 
+            /* Diffusers AutoencoderKLFlux2 vae/config.json has "in_channels": 3 (RGB pixels);
+             * verify tripi_i4_config_from_dir() does NOT clobber DiT cfg.in_channels (16)! */
+            snprintf(p3, sizeof(p3), "%s/vae/config.json", i4_dir);
+            FILE *vf = fopen(p3, "wb"); CHECK(vf != NULL, "fopen vae/config.json");
+            fprintf(vf, "{\"in_channels\":3,\"out_channels\":3,\"latent_channels\":4,"
+                        "\"block_out_channels\":[4,4,4,4],\"layers_per_block\":1,\"norm_num_groups\":4}\n");
+            fclose(vf);
+            TriPiIdeogram4Config dcfg;
+            CHECK(tripi_i4_config_from_dir(i4_dir, &dcfg) == 0, "tripi_i4_config_from_dir with vae/config.json");
+            CHECK(dcfg.in_channels == 16, "vae/config.json in_channels=3 must NOT overwrite DiT in_channels=16 (got %d)", dcfg.in_channels);
+            CHECK(dcfg.ae_channels == 4 && dcfg.vae_ch == 4 && dcfg.vae_num_res_blocks == 1, "vae/config.json fields applied");
+
             uint8_t *png3 = NULL;
             size_t png3_len = 0;
             TriPiIdeogram4Stats st3;

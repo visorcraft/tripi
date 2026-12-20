@@ -2874,10 +2874,18 @@ static int i4_load_vae_conv2d(
     size_t nw = (size_t)out_ch * (size_t)in_ch * (size_t)k * (size_t)k;
     c->in_ch = in_ch; c->out_ch = out_ch; c->k = k;
     c->weight = i4_raw_to_f32(tw, nw);
-    if (!c->weight) return -1;
+    if (!c->weight) {
+        i4_set_err(err, err_cap, "failed converting VAE conv weight %s / %s (expected %zu elems, out=%d in=%d k=%d)",
+                   nkw, dkw, nw, out_ch, in_ch, k);
+        return -1;
+    }
     if (tbi) {
         c->bias = i4_raw_to_f32(tbi, (size_t)out_ch);
-        if (!c->bias) return -1;
+        if (!c->bias) {
+            i4_set_err(err, err_cap, "failed converting VAE conv bias %s / %s (expected %d elems)",
+                       nkb, dkb, out_ch);
+            return -1;
+        }
     }
     if (tb) *tb += (nw + (tbi ? (size_t)out_ch : 0u)) * sizeof(float);
     return 0;
@@ -2907,7 +2915,10 @@ static int i4_load_vae_gn(
     g->num_groups = i4_effective_groups(ch, groups);
     g->weight = i4_raw_to_f32(tw, (size_t)ch);
     g->bias   = i4_raw_to_f32(tbi, (size_t)ch);
-    if (!g->weight || !g->bias) return -1;
+    if (!g->weight || !g->bias) {
+        i4_set_err(err, err_cap, "failed converting VAE group norm %s / %s (expected %d elems)", nkw, dkw, ch);
+        return -1;
+    }
     if (tb) *tb += (size_t)(2 * ch) * sizeof(float);
     return 0;
 }
@@ -3308,19 +3319,62 @@ static void i4_apply_json_cfg(const TriPiJson *j, TriPiIdeogram4Config *cfg) {
     if ((v = tripi_json_get_i64(j, "llm_features_dim", 0)) > 0) cfg->llm_features_dim = (int)v;
 }
 
+static void i4_apply_vae_json_cfg(const TriPiJson *j, TriPiIdeogram4Config *cfg) {
+    if (!j || j->type != TRIPI_JSON_OBJECT || !cfg) return;
+    int64_t v;
+    /* NOTE: Never read "in_channels" from vae/config.json — in diffusers AutoencoderKLFlux2,
+     * vae/config.json has "in_channels": 3 (RGB pixels), which must NOT overwrite DiT cfg->in_channels (128). */
+    if ((v = tripi_json_get_i64(j, "ae_channels", 0)) > 0)        cfg->ae_channels = (int)v;
+    else if ((v = tripi_json_get_i64(j, "latent_channels", 0)) > 0) cfg->ae_channels = (int)v;
+    if ((v = tripi_json_get_i64(j, "ae_scale_factor", 0)) > 0)    cfg->ae_scale_factor = (int)v;
+    if ((v = tripi_json_get_i64(j, "vae_ch", 0)) > 0)             cfg->vae_ch = (int)v;
+    if ((v = tripi_json_get_i64(j, "vae_num_res_blocks", 0)) > 0) cfg->vae_num_res_blocks = (int)v;
+    else if ((v = tripi_json_get_i64(j, "layers_per_block", 0)) > 0) cfg->vae_num_res_blocks = (int)v;
+    if ((v = tripi_json_get_i64(j, "vae_num_groups", 0)) > 0)     cfg->vae_num_groups = (int)v;
+    else if ((v = tripi_json_get_i64(j, "norm_num_groups", 0)) > 0) cfg->vae_num_groups = (int)v;
+    const TriPiJson *jc = tripi_json_get(j, "vae_ch_mult");
+    if (jc && jc->type == TRIPI_JSON_ARRAY && tripi_json_len(jc) == 4) {
+        for (int k = 0; k < 4; k++) {
+            const TriPiJson *el = tripi_json_at(jc, (size_t)k);
+            if (el && el->type == TRIPI_JSON_NUMBER) cfg->vae_ch_mult[k] = (int)el->v.num;
+        }
+    } else {
+        const TriPiJson *jb = tripi_json_get(j, "block_out_channels");
+        if (jb && jb->type == TRIPI_JSON_ARRAY && tripi_json_len(jb) == 4) {
+            const TriPiJson *e0 = tripi_json_at(jb, 0);
+            if (e0 && e0->type == TRIPI_JSON_NUMBER && (int)e0->v.num > 0) {
+                int base_ch = (int)e0->v.num;
+                bool ok = true;
+                int mults[4] = {1, 1, 1, 1};
+                for (int k = 0; k < 4; k++) {
+                    const TriPiJson *el = tripi_json_at(jb, (size_t)k);
+                    if (!el || el->type != TRIPI_JSON_NUMBER || (int)el->v.num <= 0 || ((int)el->v.num % base_ch) != 0) {
+                        ok = false;
+                        break;
+                    }
+                    mults[k] = (int)el->v.num / base_ch;
+                }
+                if (ok) {
+                    cfg->vae_ch = base_ch;
+                    for (int k = 0; k < 4; k++) cfg->vae_ch_mult[k] = mults[k];
+                }
+            }
+        }
+    }
+}
+
 int tripi_i4_config_from_dir(const char *model_dir, TriPiIdeogram4Config *cfg) {
     if (!cfg) return -1;
     tripi_i4_config_default(cfg);
     if (!model_dir || !model_dir[0]) return 0;
 
-    const char *rel_paths[3] = {
+    const char *dit_rel_paths[2] = {
         "ideogram4_config.json",
         "transformer/config.json",
-        "vae/config.json",
     };
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 2; i++) {
         char p[1024];
-        snprintf(p, sizeof(p), "%s/%s", model_dir, rel_paths[i]);
+        snprintf(p, sizeof(p), "%s/%s", model_dir, dit_rel_paths[i]);
         if (!i4_path_is_file(p)) continue;
         size_t len = 0;
         char *txt = i4_read_file_text(p, &len);
@@ -3330,6 +3384,22 @@ int tripi_i4_config_from_dir(const char *model_dir, TriPiIdeogram4Config *cfg) {
         if (j) {
             i4_apply_json_cfg(j, cfg);
             tripi_json_free(j);
+        }
+    }
+    {
+        char p[1024];
+        snprintf(p, sizeof(p), "%s/vae/config.json", model_dir);
+        if (i4_path_is_file(p)) {
+            size_t len = 0;
+            char *txt = i4_read_file_text(p, &len);
+            if (txt) {
+                TriPiJson *j = tripi_json_parse(txt, len);
+                free(txt);
+                if (j) {
+                    i4_apply_vae_json_cfg(j, cfg);
+                    tripi_json_free(j);
+                }
+            }
         }
     }
     return 0;
