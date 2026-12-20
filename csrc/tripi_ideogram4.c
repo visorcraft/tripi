@@ -2700,6 +2700,10 @@ TriPiIdeogram4Vae *tripi_i4_vae_create_synthetic(
         i4_set_err(err, err_cap, "invalid VAE config");
         return NULL;
     }
+    if (cfg->ae_scale_factor != TRIPI_I4_DEFAULT_AE_SCALE) {
+        i4_set_err(err, err_cap, "unsupported ae_scale_factor=%d (FLUX.2 KL VAE requires 8)", cfg->ae_scale_factor);
+        return NULL;
+    }
     TriPiIdeogram4Vae *vae = (TriPiIdeogram4Vae *)calloc(1, sizeof(*vae));
     if (!vae) return NULL;
     vae->cfg = *cfg;
@@ -2860,6 +2864,10 @@ TriPiIdeogram4Vae *tripi_i4_vae_load(
 ) {
     TriPiIdeogram4Config local_cfg;
     if (!cfg) { tripi_i4_config_default(&local_cfg); cfg = &local_cfg; }
+    if (cfg->ae_scale_factor != TRIPI_I4_DEFAULT_AE_SCALE) {
+        i4_set_err(err, err_cap, "unsupported ae_scale_factor=%d (FLUX.2 KL VAE requires 8)", cfg->ae_scale_factor);
+        return NULL;
+    }
     I4WeightArchive *ar = i4_archive_open(path, err, err_cap);
     if (!ar) return NULL;
 
@@ -3076,31 +3084,53 @@ bool tripi_i4_is_model_dir(const char *path) {
     if (!i4_path_is_dir(path)) return false;
     char buf[1024];
 
-    snprintf(buf, sizeof(buf), "%s/ideogram4_config.json", path);
-    if (i4_path_is_file(buf)) return true;
+    /* Explicitly exclude Anima model directories first so --image-backend auto never hijacks Anima. */
+    snprintf(buf, sizeof(buf), "%s/Anima-Gem-2.9B-v2.safetensors", path);
+    if (i4_path_is_file(buf)) return false;
+    snprintf(buf, sizeof(buf), "%s/diffusers_merged/text_encoder/model.safetensors", path);
+    if (i4_path_is_file(buf)) return false;
+    snprintf(buf, sizeof(buf), "%s/text_encoder/model.safetensors", path);
+    if (i4_path_is_file(buf)) return false;
+    snprintf(buf, sizeof(buf), "%s/llm_adapter", path);
+    if (i4_path_is_dir(buf) || i4_path_is_file(buf)) return false;
 
     snprintf(buf, sizeof(buf), "%s/model_index.json", path);
     if (i4_path_is_file(buf)) {
         size_t len = 0;
         char *txt = i4_read_file_text(buf, &len);
         if (txt) {
-            bool is_i4 = (strstr(txt, "Ideogram4") != NULL || strstr(txt, "ideogram4") != NULL);
+            bool is_anima = (strstr(txt, "Anima") != NULL || strstr(txt, "anima") != NULL ||
+                             strstr(txt, "Cosmos") != NULL);
+            bool is_i4    = (!is_anima && (strstr(txt, "Ideogram4") != NULL || strstr(txt, "ideogram4") != NULL));
+            free(txt);
+            if (is_anima) return false;
+            if (is_i4) return true;
+        }
+    }
+
+    snprintf(buf, sizeof(buf), "%s/ideogram4_config.json", path);
+    if (i4_path_is_file(buf)) return true;
+
+    snprintf(buf, sizeof(buf), "%s/transformer/config.json", path);
+    if (i4_path_is_file(buf)) {
+        size_t len = 0;
+        char *txt = i4_read_file_text(buf, &len);
+        if (txt) {
+            bool is_i4 = (strstr(txt, "Ideogram4") != NULL || strstr(txt, "ideogram4") != NULL ||
+                          strstr(txt, "\"adaln_dim\"") != NULL);
             free(txt);
             if (is_i4) return true;
         }
     }
 
-    /* Diffusers layout: transformer/ (dir or safetensors) + vae/diffusion_pytorch_model.safetensors,
-     * excluding Anima directories which contain text_encoder/model.safetensors or diffusers_merged/. */
-    snprintf(buf, sizeof(buf), "%s/Anima-Gem-2.9B-v2.safetensors", path);
-    if (i4_path_is_file(buf)) return false;
-    snprintf(buf, sizeof(buf), "%s/diffusers_merged/text_encoder/model.safetensors", path);
-    if (i4_path_is_file(buf)) return false;
-
-    char p_tr[1024], p_vae[1024];
+    /* Require Ideogram 4-specific unconditional_transformer/ alongside transformer/ + vae/. */
+    char p_tr[1024], p_uncond[1024], p_vae[1024];
     snprintf(p_tr, sizeof(p_tr), "%s/transformer", path);
+    snprintf(p_uncond, sizeof(p_uncond), "%s/unconditional_transformer", path);
     snprintf(p_vae, sizeof(p_vae), "%s/vae/diffusion_pytorch_model.safetensors", path);
-    if ((i4_path_is_dir(p_tr) || i4_path_is_file(p_tr)) && i4_path_is_file(p_vae)) {
+    if ((i4_path_is_dir(p_tr) || i4_path_is_file(p_tr)) &&
+        (i4_path_is_dir(p_uncond) || i4_path_is_file(p_uncond)) &&
+        i4_path_is_file(p_vae)) {
         return true;
     }
     return false;
@@ -3395,8 +3425,22 @@ int tripi_i4_generate_from_features(
     free(adaln_sig); free(comb_v);
 
     /* Unpatchify (applying 128-ch latent norm when IC==128) + FLUX.2 VAE decode */
+    if (pipe->cfg.ae_scale_factor != TRIPI_I4_DEFAULT_AE_SCALE || pipe->cfg.patch_size <= 0) {
+        free(z);
+        i4_set_err(err, err_cap, "unsupported ae_scale_factor=%d (FLUX.2 KL VAE requires 8)",
+                   pipe->cfg.ae_scale_factor);
+        return -1;
+    }
     int lat_h = grid_h * pipe->cfg.patch_size;
     int lat_w = grid_w * pipe->cfg.patch_size;
+    if (lat_h * TRIPI_I4_DEFAULT_AE_SCALE != gcfg->height ||
+        lat_w * TRIPI_I4_DEFAULT_AE_SCALE != gcfg->width) {
+        free(z);
+        i4_set_err(err, err_cap, "VAE decoded dimensions (%dx%d) do not match requested (%dx%d)",
+                   lat_w * TRIPI_I4_DEFAULT_AE_SCALE, lat_h * TRIPI_I4_DEFAULT_AE_SCALE,
+                   gcfg->width, gcfg->height);
+        return -1;
+    }
     float *lat_chw = (float *)i4_alloc64((size_t)pipe->cfg.ae_channels * (size_t)lat_h * (size_t)lat_w * sizeof(float));
     uint8_t *rgb   = (uint8_t *)malloc((size_t)gcfg->height * (size_t)gcfg->width * 3u);
     if (!lat_chw || !rgb) {
@@ -3481,6 +3525,15 @@ int tripi_i4_generate_png(
 ) {
     if (!model_dir || !gcfg || !out_png || !out_png_len) {
         i4_set_err(err, err_cap, "invalid arguments to tripi_i4_generate_png");
+        return -1;
+    }
+    const char *synth_env = getenv("TRIPI_I4_SYNTHETIC_COND");
+    bool allow_synth = (synth_env && strcmp(synth_env, "1") == 0);
+    if (prompt && prompt[0] && !allow_synth) {
+        i4_set_err(err, err_cap,
+                   "Ideogram 4 requires Qwen3-VL text encoder conditioning "
+                   "(use tripi_i4_generate_png_from_features() with 13-layer Qwen3-VL hidden states, "
+                   "or set TRIPI_I4_SYNTHETIC_COND=1 for synthetic testing)");
         return -1;
     }
     TriPiIdeogram4 *pipe = tripi_i4_pipeline_load(model_dir, NULL, gcfg->n_threads, err, err_cap);

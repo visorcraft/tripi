@@ -717,14 +717,19 @@ static void test_cascade3_engine_e2e(const char *tmp_dir) {
     CHECK(info.has_recurrent, "info.has_recurrent");
     CHECK(strcmp(info.default_template, "qwen35") == 0, "info.default_template");
 
-    /* Low-level prefill -> decode -> logits parity */
+    /* Low-level prefill -> decode -> logits parity + P1-6 real out_h, custom h logits, pos validation */
     const int32_t prompt[4] = { 1, 7, 8, 9 };
     float h_buf[16];
+    memset(h_buf, 0, sizeof(h_buf));
     int32_t t0 = -1, t1 = -1;
+    CHECK(tripi_engine_prefill_ex(eng, prompt, 4, -1, true, h_buf, &t0) != 0, "negative pos0 rejected");
     CHECK(tripi_engine_prefill_ex(eng, prompt, 4, 0, true, h_buf, &t0) == 0, "prefill_ex");
     CHECK(t0 >= 0 && t0 < 32, "prefill argmax in vocab");
+    float h_norm = 0.0f;
+    for (int i = 0; i < 16; i++) h_norm += fabsf(h_buf[i]);
+    CHECK(h_norm > 1e-6f, "P1-6: prefill out_h must be non-zero real hidden state");
 
-    float logits[32];
+    float logits[32], logits_custom[32], custom_h[16];
     CHECK(tripi_engine_logits(eng, h_buf, logits) == 0, "logits after prefill");
     int32_t best = 0;
     for (int i = 0; i < 32; i++) {
@@ -733,6 +738,14 @@ static void test_cascade3_engine_e2e(const char *tmp_dir) {
     }
     CHECK(best == t0, "prefill logits argmax matches prefill_ex");
 
+    for (int i = 0; i < 16; i++) custom_h[i] = -h_buf[i] + 0.5f * (float)(i & 1 ? 1 : -1);
+    CHECK(tripi_engine_logits(eng, custom_h, logits_custom) == 0, "P1-6: logits from custom h");
+    float ldiff = 0.0f;
+    for (int i = 0; i < 32; i++) ldiff += fabsf(logits[i] - logits_custom[i]);
+    CHECK(ldiff > 1e-4f, "P1-6: tripi_engine_logits must project from caller-supplied h");
+
+    CHECK(tripi_engine_step_ex(eng, t0, -1, h_buf, &t1) != 0, "P1-6: negative step pos rejected");
+    CHECK(tripi_engine_step_ex(eng, t0, 99, h_buf, &t1) != 0, "P1-6: desynced step pos rejected");
     CHECK(tripi_engine_step_ex(eng, t0, 4, h_buf, &t1) == 0, "step_ex");
     CHECK(t1 >= 0 && t1 < 32, "step argmax in vocab");
     CHECK(tripi_engine_logits(eng, h_buf, logits) == 0, "logits after step");
@@ -898,7 +911,7 @@ static void test_ideogram4_e2e(const char *tmp_dir) {
     write_synthetic_ideogram4_dir(i4_dir);
     CHECK(mkdir(empty_dir, 0755) == 0 || errno == EEXIST, "mkdir empty_dir");
 
-    /* Auto-detection (including negative check on Anima-shaped dir) */
+    /* P1-8: Auto-detection must exclude ALL Anima dir layouts (text_encoder/model.safetensors, model_index.json) */
     char anima_dir[1024], anima_marker[2048];
     snprintf(anima_dir, sizeof(anima_dir), "%s/anima_fake", tmp_dir);
     CHECK(mkdir(anima_dir, 0755) == 0 || errno == EEXIST, "mkdir anima_dir");
@@ -907,8 +920,37 @@ static void test_ideogram4_e2e(const char *tmp_dir) {
     CHECK(af != NULL, "touch anima marker");
     fclose(af);
     CHECK(tripi_i4_is_model_dir(i4_dir), "tripi_i4_is_model_dir true on fixture");
-    CHECK(!tripi_i4_is_model_dir(anima_dir), "tripi_i4_is_model_dir false on Anima dir");
+    CHECK(!tripi_i4_is_model_dir(anima_dir), "tripi_i4_is_model_dir false on Anima single-file dir");
     CHECK(!tripi_i4_is_model_dir(empty_dir), "tripi_i4_is_model_dir false on empty dir");
+
+    /* Anima diffusers dir with text_encoder/model.safetensors + transformer/ + vae/ must NOT match Ideogram 4 */
+    char anima_diff[1024], p2[2048];
+    snprintf(anima_diff, sizeof(anima_diff), "%s/anima_diffusers", tmp_dir);
+    CHECK(mkdir(anima_diff, 0755) == 0 || errno == EEXIST, "mkdir anima_diff");
+    snprintf(p2, sizeof(p2), "%s/text_encoder", anima_diff);
+    CHECK(mkdir(p2, 0755) == 0 || errno == EEXIST, "mkdir te");
+    snprintf(p2, sizeof(p2), "%s/text_encoder/model.safetensors", anima_diff);
+    af = fopen(p2, "wb"); CHECK(af != NULL, "touch te"); fclose(af);
+    snprintf(p2, sizeof(p2), "%s/transformer", anima_diff);
+    CHECK(mkdir(p2, 0755) == 0 || errno == EEXIST, "mkdir tr");
+    snprintf(p2, sizeof(p2), "%s/vae", anima_diff);
+    CHECK(mkdir(p2, 0755) == 0 || errno == EEXIST, "mkdir vae");
+    snprintf(p2, sizeof(p2), "%s/vae/diffusion_pytorch_model.safetensors", anima_diff);
+    af = fopen(p2, "wb"); CHECK(af != NULL, "touch vae"); fclose(af);
+    CHECK(!tripi_i4_is_model_dir(anima_diff), "P1-8: Anima diffusers dir must NOT match tripi_i4_is_model_dir");
+
+    /* P0-5: Reject ae_scale_factor != 8 cleanly (no 4x VAE heap overflow) */
+    {
+        TriPiIdeogram4Config bad_cfg;
+        tripi_i4_config_default(&bad_cfg);
+        bad_cfg.vae_ch = 4;
+        bad_cfg.ae_channels = 4;
+        bad_cfg.ae_scale_factor = 4;
+        char berr[256] = {0};
+        CHECK(tripi_i4_vae_create_synthetic(&bad_cfg, 1, 1, berr, sizeof(berr)) == NULL,
+              "P0-5: ae_scale_factor=4 must be rejected");
+        CHECK(strstr(berr, "ae_scale_factor") != NULL, "P0-5 error msg: %s", berr);
+    }
 
     /* Clean diagnostic errors when weights are absent */
     char err[256] = {0};
@@ -921,7 +963,8 @@ static void test_ideogram4_e2e(const char *tmp_dir) {
           "empty dir missing weights must fail cleanly");
     CHECK(strstr(err, "missing") != NULL, "missing weights diagnostic message: %s", err);
 
-    /* Direct tripi_i4_generate_png E2E */
+    /* P1-7: Without TRIPI_I4_SYNTHETIC_COND=1, text prompt must return clean diagnostic error */
+    unsetenv("TRIPI_I4_SYNTHETIC_COND");
     TriPiIdeogram4GenConfig gcfg;
     tripi_i4_gen_config_preset(&gcfg, TRIPI_I4_PRESET_DEFAULT_20);
     gcfg.width = 16;
@@ -933,8 +976,15 @@ static void test_ideogram4_e2e(const char *tmp_dir) {
     size_t png_len = 0;
     TriPiIdeogram4Stats st;
     err[0] = '\0';
+    CHECK(tripi_i4_generate_png(i4_dir, "neon cyberpunk orange", &gcfg, &png, &png_len, &st, err, sizeof(err)) != 0,
+          "P1-7: production tripi_i4_generate_png must reject hashed prompt without Qwen3-VL encoder");
+    CHECK(strstr(err, "requires Qwen3-VL") != NULL, "P1-7 diagnostic message: %s", err);
+
+    /* With explicit opt-in TRIPI_I4_SYNTHETIC_COND=1, synthetic E2E PNG & HTTP dispatch succeed */
+    setenv("TRIPI_I4_SYNTHETIC_COND", "1", 1);
+    err[0] = '\0';
     CHECK(tripi_i4_generate_png(i4_dir, "neon cyberpunk orange", &gcfg, &png, &png_len, &st, err, sizeof(err)) == 0,
-          "tripi_i4_generate_png: %s", err);
+          "tripi_i4_generate_png (synthetic opt-in): %s", err);
     CHECK(png != NULL && png_len > 32 && memcmp(png, "\x89PNG\r\n\x1a\n", 8) == 0, "valid PNG output");
     CHECK(st.steps_executed == 2, "steps_executed == 2");
     free(png);
@@ -957,6 +1007,7 @@ static void test_ideogram4_e2e(const char *tmp_dir) {
     CHECK(strstr(resp, "\"b64_json\":\"iVBORw0KGgo") != NULL, "/v1/images/generations base64 PNG header");
     CHECK(strstr(resp, "\"backend\":\"ideogram4\"") != NULL, "/v1/images/generations ideogram4 stats");
     free(resp);
+    unsetenv("TRIPI_I4_SYNTHETIC_COND");
 
     printf("[PASS] test_ideogram4_e2e\n");
     g_pass++;
