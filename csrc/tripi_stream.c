@@ -1703,6 +1703,15 @@ double tripi_stream_recent_io_stall_frac(const TriPiStreamStore *st) {
     return f;
 }
 
+int tripi_stream_is_resident(const TriPiStreamStore *st, int layer, int expert) {
+    if (!st || layer < 0 || layer >= st->n_layers || expert < 0 || expert >= st->n_experts) return 0;
+    if (st->cfg.io_backend == TRIPI_STREAM_IO_MMAP_MADVISE && st->mmap_base) return 0;
+    pthread_mutex_lock((pthread_mutex_t *)&st->mu);
+    int res = (st->exp_to_slot[(size_t)layer * (size_t)st->n_experts + (size_t)expert] >= 0) ? 1 : 0;
+    pthread_mutex_unlock((pthread_mutex_t *)&st->mu);
+    return res;
+}
+
 // ----------------------------------------------------------------------------
 // Phase 3: Exact N-Gram PLE Storage + Bounded Exact Raw-Row Cache
 // ----------------------------------------------------------------------------

@@ -8600,13 +8600,16 @@ static void v2_moe_stream_prefetch_next(int l, const float *x_res, const int32_t
         tripi_stream_get_stats(M_STREAM_STORE, &ss);
         tripi_stream_policy_sync_stats(M_STREAM_POLICY, &ss, tripi_stream_recent_io_stall_frac(M_STREAM_STORE));
         TriPiPrefetchCandidate cands[32], adm[32];
+        int nc = 0;
         for (int i = 0; i < np; i++) {
-            cands[i].target_layer   = l + 1;
-            cands[i].expert_id      = pids[i];
-            cands[i].lookahead_dist = 1;
-            cands[i].est_prob       = pprobs[i];
+            if (tripi_stream_is_resident(M_STREAM_STORE, l + 1, pids[i])) continue;
+            cands[nc].target_layer   = l + 1;
+            cands[nc].expert_id      = pids[i];
+            cands[nc].lookahead_dist = 1;
+            cands[nc].est_prob       = pprobs[i];
+            nc++;
         }
-        int na = tripi_stream_policy_admit(M_STREAM_POLICY, cands, np, adm, 32);
+        int na = (nc > 0) ? tripi_stream_policy_admit(M_STREAM_POLICY, cands, nc, adm, 32) : 0;
         if (na > 0) {
             int32_t adm_ids[32];
             for (int i = 0; i < na; i++) adm_ids[i] = adm[i].expert_id;

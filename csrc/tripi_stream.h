@@ -199,6 +199,8 @@ void tripi_stream_reset_stats(TriPiStreamStore *st);
 void tripi_stream_get_stats(const TriPiStreamStore *st, TriPiStreamStats *out);
 /* Recent-window measured exposed I/O stall fraction in [0, 1], or -1.0 if insufficient samples. */
 double tripi_stream_recent_io_stall_frac(const TriPiStreamStore *st);
+/* Non-zero if (layer, expert) is already resident or loading in the decode arena. */
+int tripi_stream_is_resident(const TriPiStreamStore *st, int layer, int expert);
 
 // ============================================================================
 // Phase 3: Exact N-Gram PLE Async Storage & Bounded Raw-Row Cache

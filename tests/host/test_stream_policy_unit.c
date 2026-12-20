@@ -818,6 +818,54 @@ static void test_pitfall3_route_invariance_under_prefetch_and_pressure(void) {
     close(fd);
 }
 
+/* ----------------------------------------------------------------------------
+ * 11. Finding #5: Unbiased conditional stall-saved admission admits Qwen4 mode 4
+ *     (p=0.55) when storage-bound while still suppressing high-hit (96.9%) regime.
+ * ---------------------------------------------------------------------------- */
+static void test_finding5_qwen4_mode4_storage_vs_high_hit(void) {
+    const uint32_t EXP_B = 1024u * 1024u;
+    TriPiStreamPolicyConfig cfg;
+    tripi_stream_policy_config_default(&cfg, TRIPI_STREAM_MODEL_QWEN4, 40, 256, 8, EXP_B);
+    cfg.bootstrap_demand_bytes = 64ULL * EXP_B;
+    TriPiStreamPolicy *pol = tripi_stream_policy_create(&cfg);
+    CHECK(pol != NULL, "policy create failed");
+
+    /* Storage-bound regime: 70% cache hit rate (30% miss), 45% exposed I/O stall */
+    TriPiStreamStats st;
+    memset(&st, 0, sizeof(st));
+    st.cache_hits = 700;
+    st.cache_misses = 300;
+    st.io_stall_ns = 300ULL * 250000ULL; /* ~0.25ms per miss */
+    st.recent_io_stall_frac = 0.45;
+    tripi_stream_policy_sync_stats(pol, &st, 0.45);
+
+    TriPiPrefetchCandidate c_m4 = {
+        .target_layer = 5, .expert_id = 17, .lookahead_dist = 1, .est_prob = 0.55f
+    };
+    TriPiPrefetchCandidate out[4];
+    int got = tripi_stream_policy_admit(pol, &c_m4, 1, out, 4);
+    CHECK(got == 1, "Qwen4 mode 4 (p=0.55) must be admitted in storage-bound regime (got %d)", got);
+
+    /* Switch to Qwen3.8 Flash high-hit / low-stall regime (96.9% hit, 5.26% stall): must suppress */
+    st.cache_hits = 9690;
+    st.cache_misses = 310;
+    st.recent_io_stall_frac = 0.0526;
+    tripi_stream_policy_sync_stats(pol, &st, 0.0526);
+
+    int admitted_high_hit = 0;
+    for (int i = 0; i < 60; i++) {
+        TriPiPrefetchCandidate c = {
+            .target_layer = 6, .expert_id = i, .lookahead_dist = 1, .est_prob = 0.55f
+        };
+        admitted_high_hit += tripi_stream_policy_admit(pol, &c, 1, out, 4);
+    }
+    CHECK(admitted_high_hit <= 1,
+          "high-hit regime (96.9%% hit / 5.26%% stall) must suppress Qwen4 mode 4 (admitted=%d/60)",
+          admitted_high_hit);
+
+    tripi_stream_policy_destroy(pol);
+}
+
 int main(void) {
     printf("Running W10 stream policy unit tests...\n");
     RUN_TEST(test_observer_transition_and_precision_recall);
@@ -830,6 +878,7 @@ int main(void) {
     RUN_TEST(test_post_io_actual_byte_accounting);
     RUN_TEST(test_measured_recent_io_stall_and_prefill_bypass);
     RUN_TEST(test_pitfall3_route_invariance_under_prefetch_and_pressure);
+    RUN_TEST(test_finding5_qwen4_mode4_storage_vs_high_hit);
 
     if (g_tests_failed == 0) {
         printf("ALL PASS (%d/%d tests)\n", g_tests_run, g_tests_run);

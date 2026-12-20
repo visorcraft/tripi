@@ -419,8 +419,14 @@ static void go_issue_next_layer_prefetch(int l, const float *ffn_inp, const int3
             const TriPiGptOssLayer *Ln = &GO.layers[nl_next];
             v2_rmsnorm(ffn_inp, Ln->post_attn_norm, s->H, s->eps, tmp_n);
             go_route_one(tmp_n, Ln->router_w, Ln->router_b, s->H, s->NE, s->TOPK, early_ids, wts);
-            n_early = s->TOPK;
-            for (int k = 0; k < n_early; k++) early_probs[k] = 0.78f;
+            int nr = 0;
+            for (int k = 0; k < s->TOPK; k++) {
+                if (tripi_stream_is_resident(GO.stream_store, nl_next, early_ids[k])) continue;
+                early_ids[nr]   = early_ids[k];
+                early_probs[nr] = 0.78f;
+                nr++;
+            }
+            n_early = nr;
         }
 
         // Budgeted multi-layer speculative prefetch (l+1 .. l+D) gated by cost-aware policy

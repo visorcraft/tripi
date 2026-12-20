@@ -192,10 +192,27 @@ static const StaticPolicyRow kStaticPolicyTable[] = {
     { "muse-glimmer", TRIPI_WFMT_ANY,  0,  TRIPI_PHASE_DECODE,  false, 0.00f, 8 },
     { "muse-glimmer", TRIPI_WFMT_ANY,  0,  TRIPI_PHASE_VERIFY,  true,  0.25f, 7 },
 
+    /* Gemma-4 / Gemma-3n (E2B 35L, Nemotron-3.5-Bolt-E4B 42L, etc.): NPU prefill + decode + verify ON */
+    { "gemma4",       TRIPI_WFMT_ANY,  0,  TRIPI_PHASE_PREFILL, true,  0.25f, 7 },
+    { "gemma4",       TRIPI_WFMT_ANY,  0,  TRIPI_PHASE_DECODE,  true,  0.25f, 7 },
+    { "gemma4",       TRIPI_WFMT_ANY,  0,  TRIPI_PHASE_VERIFY,  true,  0.25f, 7 },
+    { "gemma3n",      TRIPI_WFMT_ANY,  0,  TRIPI_PHASE_PREFILL, true,  0.25f, 7 },
+    { "gemma3n",      TRIPI_WFMT_ANY,  0,  TRIPI_PHASE_DECODE,  true,  0.25f, 7 },
+    { "gemma3n",      TRIPI_WFMT_ANY,  0,  TRIPI_PHASE_VERIFY,  true,  0.25f, 7 },
+
     /* Quokka-40B (nl >= 80): must stay NPU at M=1 to avoid faulting GGUF pages on 32 GB boards (+8.4% decode) */
     { "quokka",       TRIPI_WFMT_ANY, 80,  TRIPI_PHASE_PREFILL, true,  0.35f, 7 },
     { "quokka",       TRIPI_WFMT_ANY, 80,  TRIPI_PHASE_DECODE,  true,  0.35f, 7 },
     { "quokka",       TRIPI_WFMT_ANY, 80,  TRIPI_PHASE_VERIFY,  true,  0.35f, 7 },
+    /* Quokka (<80L): NPU prefill + verify ON, decode CPU 8t */
+    { "quokka",       TRIPI_WFMT_ANY,  0,  TRIPI_PHASE_PREFILL, true,  0.25f, 7 },
+    { "quokka",       TRIPI_WFMT_ANY,  0,  TRIPI_PHASE_DECODE,  false, 0.00f, 8 },
+    { "quokka",       TRIPI_WFMT_ANY,  0,  TRIPI_PHASE_VERIFY,  true,  0.25f, 7 },
+
+    /* Qwen3-MoE (e.g. 30B-A3B 48L): explicit CPU+GPU preference per docs/BENCHMARKS.md:470 */
+    { "qwen3moe",     TRIPI_WFMT_ANY,  0,  TRIPI_PHASE_PREFILL, false, 0.25f, 8 },
+    { "qwen3moe",     TRIPI_WFMT_ANY,  0,  TRIPI_PHASE_DECODE,  false, 0.25f, 8 },
+    { "qwen3moe",     TRIPI_WFMT_ANY,  0,  TRIPI_PHASE_VERIFY,  false, 0.25f, 8 },
 
     /* Qwen3.5 / Dense-27B ternary & sub-4-bit (Bonsai, Loyal): NPU prefill +44%, M=1 CPU 8t */
     { "qwen35",       TRIPI_WFMT_SUB4, 0,  TRIPI_PHASE_PREFILL, true,  0.00f, 7 },
@@ -209,6 +226,14 @@ static const StaticPolicyRow kStaticPolicyTable[] = {
     { "qwen35",       TRIPI_WFMT_Q4,   0,  TRIPI_PHASE_PREFILL, true,  0.25f, 7 },
     { "qwen35",       TRIPI_WFMT_Q4,   0,  TRIPI_PHASE_DECODE,  true,  0.25f, 7 },
     { "qwen35",       TRIPI_WFMT_Q4,   0,  TRIPI_PHASE_VERIFY,  true,  0.25f, 7 },
+
+    /* Qwen3.5 Q8_0 (Finding #3): NPU prefill + verify ON; decode NPU for >=80L, CPU 8t for <80L */
+    { "qwen35",       TRIPI_WFMT_Q8,  80,  TRIPI_PHASE_PREFILL, true,  0.25f, 7 },
+    { "qwen35",       TRIPI_WFMT_Q8,  80,  TRIPI_PHASE_DECODE,  true,  0.25f, 7 },
+    { "qwen35",       TRIPI_WFMT_Q8,  80,  TRIPI_PHASE_VERIFY,  true,  0.25f, 7 },
+    { "qwen35",       TRIPI_WFMT_Q8,   0,  TRIPI_PHASE_PREFILL, true,  0.25f, 7 },
+    { "qwen35",       TRIPI_WFMT_Q8,   0,  TRIPI_PHASE_DECODE,  false, 0.00f, 8 },
+    { "qwen35",       TRIPI_WFMT_Q8,   0,  TRIPI_PHASE_VERIFY,  true,  0.25f, 7 },
 
     /* FLUNG-8B: NPU prefill +3.7%, decode +3.8% */
     { "flung",        TRIPI_WFMT_ANY,  0,  TRIPI_PHASE_PREFILL, true,  0.00f, 8 },

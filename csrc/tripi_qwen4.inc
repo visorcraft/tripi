@@ -3472,13 +3472,16 @@ static void q4_forward_chunk_ex(const int32_t *ids, const float *embeds_opt, int
                 TriPiPrefetchCandidate cands[32], adm[32];
                 float base_p = (Q4.stream_prefetch_mode == 1) ? 0.78f
                              : (Q4.stream_prefetch_mode == 4 ? 0.55f : 0.62f);
+                int nc = 0;
                 for (int pi = 0; pi < n_pred; pi++) {
-                    cands[pi].target_layer   = l + 1;
-                    cands[pi].expert_id      = pred[pi];
-                    cands[pi].lookahead_dist = 1;
-                    cands[pi].est_prob       = base_p;
+                    if (tripi_stream_is_resident(Q4.stream_store, l + 1, pred[pi])) continue;
+                    cands[nc].target_layer   = l + 1;
+                    cands[nc].expert_id      = pred[pi];
+                    cands[nc].lookahead_dist = 1;
+                    cands[nc].est_prob       = base_p;
+                    nc++;
                 }
-                int na = tripi_stream_policy_admit(Q4.stream_policy, cands, n_pred, adm, 32);
+                int na = (nc > 0) ? tripi_stream_policy_admit(Q4.stream_policy, cands, nc, adm, 32) : 0;
                 if (na > 0) {
                     int32_t adm_ids[32];
                     for (int pi = 0; pi < na; pi++) adm_ids[pi] = adm[pi].expert_id;
