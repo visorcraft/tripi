@@ -13,6 +13,7 @@
  */
 #define _GNU_SOURCE
 #include "tripi_anima_dit.h"
+#include "tripi_backend_bind.h"
 #include "tripi_anima_npu.h"
 #include "tripi_png.h"
 #include "tripi_safetensors.h"
@@ -1646,23 +1647,22 @@ TriPiAnimaDit *tripi_anima_dit_open(
 
     /* Optionally initialize Mali-G720 GPU Vulkan FP16 Flash-Attention */
     if (spv_dir && spv_dir[0]) {
-        void *dl = tripi_dlopen_lib(NULL, "libtripi_cix.so", RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
-        if (dl) {
-            dit->gpu_attn.dl      = dl;
-            dit->gpu_attn.init    = (FnGpuAnimaAttnInit)dlsym(dl, "tripi_gpu_anima_attn_init");
-            dit->gpu_attn.run     = (FnGpuAnimaAttnRun)dlsym(dl, "tripi_gpu_anima_attn_run");
-            dit->gpu_attn.submit  = (FnGpuAnimaAttnSubmit)dlsym(dl, "tripi_gpu_anima_attn_submit");
-            dit->gpu_attn.wait    = (FnGpuAnimaAttnWait)dlsym(dl, "tripi_gpu_anima_attn_wait");
-            dit->gpu_attn.free_fn = (FnGpuAnimaAttnFree)dlsym(dl, "tripi_gpu_anima_attn_free");
-            if (dit->gpu_attn.init && dit->gpu_attn.run && dit->gpu_attn.submit &&
-                dit->gpu_attn.wait && dit->gpu_attn.free_fn) {
-                if (dit->gpu_attn.init(spv_dir, ANIMA_NH, ANIMA_HD, 4096) == 0) {
-                    dit->gpu_attn.ready = 1;
-                    /* 8x Cortex-A720 head-major FP16-KV Flash-Attention beats PanVK Mali-G720 at 512x512
-                     * (5.73s vs 7.79s); keep GPU self-attention opt-in via TRIPI_ANIMA_GPU_ATTN=1 or API. */
-                    const char *ga = getenv("TRIPI_ANIMA_GPU_ATTN");
-                    dit->gpu_attn.enabled = (ga && atoi(ga) > 0) ? 1 : 0;
-                }
+        TriPiCixOps cix;
+        if (tripi_bind_cix_ops(NULL, &cix, NULL, 0) == 0 &&
+            cix.gpu_anima_attn_init && cix.gpu_anima_attn_run &&
+            cix.gpu_anima_attn_submit && cix.gpu_anima_attn_wait && cix.gpu_anima_attn_free) {
+            dit->gpu_attn.dl      = cix.dl;
+            dit->gpu_attn.init    = cix.gpu_anima_attn_init;
+            dit->gpu_attn.run     = cix.gpu_anima_attn_run;
+            dit->gpu_attn.submit  = cix.gpu_anima_attn_submit;
+            dit->gpu_attn.wait    = cix.gpu_anima_attn_wait;
+            dit->gpu_attn.free_fn = cix.gpu_anima_attn_free;
+            if (dit->gpu_attn.init(spv_dir, ANIMA_NH, ANIMA_HD, 4096) == 0) {
+                dit->gpu_attn.ready = 1;
+                /* 8x Cortex-A720 head-major FP16-KV Flash-Attention beats PanVK Mali-G720 at 512x512
+                 * (5.73s vs 7.79s); keep GPU self-attention opt-in via TRIPI_ANIMA_GPU_ATTN=1 or API. */
+                const char *ga = getenv("TRIPI_ANIMA_GPU_ATTN");
+                dit->gpu_attn.enabled = (ga && atoi(ga) > 0) ? 1 : 0;
             }
         }
     }

@@ -4,6 +4,7 @@
  */
 #define _GNU_SOURCE
 
+#include "tripi_backend_bind.h"
 #include "tripi_mm.h"
 #include "tripi_paths.h"
 
@@ -1183,9 +1184,6 @@ static void mm_cache_store(TriPiMmContext *mm, const char key_hex[TRIPI_SHA256_H
 /* ============================================================================
  * 4. TriPiMmContext Lifecycle & Still Image Encoding
  * ============================================================================ */
-static void *open_shared_lib(const char *lib_dir, const char *soname) {
-    return tripi_dlopen_lib(lib_dir, soname, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
-}
 
 static const float *mm_f32_tensor(TriPiMmContext *mm, const char *name) {
     const TriPiGgufTensor *t = tripi_gguf_find_tensor(mm->gguf, name);
@@ -1268,24 +1266,28 @@ TriPiMmContext *tripi_mm_open(
     pthread_mutex_init(&mm->cache_mu, NULL);
     mm->gguf = g;
 
-    /* Load libtripi_vision.so + libtripi_vpu.so */
-    mm->dl_vis = open_shared_lib(lib_dir, "libtripi_vision.so");
-    mm->dl_vpu = open_shared_lib(lib_dir, "libtripi_vpu.so");
-    if (!mm->dl_vis || !mm->dl_vpu) {
-        set_err(err_buf, err_cap, "failed to load libtripi_vision.so / libtripi_vpu.so (%s)", dlerror());
+    /* Load libtripi_vision.so + libtripi_vpu.so via centralized typed binding (R4b) */
+    TriPiVisionOps vops;
+    TriPiVpuOps    puops;
+    char berr[256] = {0};
+    if (tripi_bind_vision_ops(lib_dir, &vops, berr, sizeof(berr)) != 0 ||
+        tripi_bind_vpu_ops(lib_dir, &puops, berr, sizeof(berr)) != 0) {
+        set_err(err_buf, err_cap, "%s", berr[0] ? berr : "failed to load libtripi_vision.so / libtripi_vpu.so");
         tripi_mm_close(mm);
         return NULL;
     }
-    mm->fn_vis_encode        = (fn_vis_encode_t)dlsym(mm->dl_vis, "tripi_vision_encode");
-    mm->fn_vis_gpu_attach_ex = (fn_vis_gpu_attach_ex_t)dlsym(mm->dl_vis, "tripi_vision_gpu_attach_ex");
-    mm->fn_vis_gpu_detach    = (fn_vis_gpu_detach_t)dlsym(mm->dl_vis, "tripi_vision_gpu_detach");
-    mm->fn_vpu_open          = (fn_vpu_open_t)dlsym(mm->dl_vpu, "tripi_vpu_open");
-    mm->fn_vpu_close         = (fn_vpu_close_t)dlsym(mm->dl_vpu, "tripi_vpu_close");
-    mm->fn_vpu_decode_ex     = (fn_vpu_decode_ex_t)dlsym(mm->dl_vpu, "tripi_vpu_decode_ex");
-    mm->fn_vpu_acquire       = (fn_vpu_acquire_t)dlsym(mm->dl_vpu, "tripi_vpu_acquire_frame");
-    mm->fn_vpu_release_gen   = (fn_vpu_release_gen_t)dlsym(mm->dl_vpu, "tripi_vpu_release_frame_gen");
-    mm->fn_vpu_frame_to_chw  = (fn_vpu_frame_to_chw_t)dlsym(mm->dl_vpu, "tripi_vpu_frame_to_chw_f32");
-    mm->fn_vpu_rgb8_to_chw   = (fn_vpu_rgb8_to_chw_t)dlsym(mm->dl_vpu, "tripi_rgb8_to_chw_f32");
+    mm->dl_vis               = vops.dl;
+    mm->dl_vpu               = puops.dl;
+    mm->fn_vis_encode        = vops.encode;
+    mm->fn_vis_gpu_attach_ex = vops.gpu_attach_ex;
+    mm->fn_vis_gpu_detach    = vops.gpu_detach;
+    mm->fn_vpu_open          = puops.open;
+    mm->fn_vpu_close         = puops.close;
+    mm->fn_vpu_decode_ex     = puops.decode_ex;
+    mm->fn_vpu_acquire       = puops.acquire_frame;
+    mm->fn_vpu_release_gen   = puops.release_frame_gen;
+    mm->fn_vpu_frame_to_chw  = puops.frame_to_chw_f32;
+    mm->fn_vpu_rgb8_to_chw   = puops.rgb8_to_chw_f32;
     if (!mm->fn_vis_encode || !mm->fn_vpu_rgb8_to_chw) {
         set_err(err_buf, err_cap, "missing required symbols in libtripi_vision.so / libtripi_vpu.so");
         tripi_mm_close(mm);

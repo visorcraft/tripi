@@ -4,6 +4,7 @@
  */
 #define _GNU_SOURCE
 
+#include "tripi_backend_bind.h"
 #include "tripi_gemma4.h"
 #include "tripi_cix.h"
 #include "tripi_json.h"
@@ -505,33 +506,30 @@ static int cold_pack_chain_slot(TriPiGemma4Runner *r, const TriPiGguf *gguf, int
 
 static int g4_load_cix_symbols(TriPiGemma4Runner *r, const char *spv_dir, char *err, size_t err_cap) {
     (void)spv_dir;
-    void *dl = tripi_dlopen_lib(NULL, "libtripi_cix.so", RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
-    if (!dl) {
-        set_err(err, err_cap, "libtripi_cix.so unavailable (%s)", dlerror());
-        return -1;
-    }
-    r->cix_dl             = dl;
-    r->fn_init_pool       = (g4_init_pool_fn)dlsym(dl, "tripi_init_pool");
-    r->fn_shutdown        = (g4_shutdown_fn)dlsym(dl, "tripi_shutdown");
-    r->fn_clean           = (g4_cache_fn)dlsym(dl, "tripi_clean");
-    r->fn_inval           = (g4_cache_fn)dlsym(dl, "tripi_inval");
-    r->fn_stage_q8        = (g4_stage_q8_fn)dlsym(dl, "tripi_stage_q8_rows");
-    r->fn_gather_aux      = (g4_gather_aux_fn)dlsym(dl, "tripi_gather_aux_f32");
-    r->fn_rebase_f16      = (g4_rebase_f16_fn)dlsym(dl, "tripi_kv_rebase_rope_f16");
-    r->fn_chain_arm       = (g4_chain_arm_fn)dlsym(dl, "tripi_chain_arm");
-    r->fn_chain_cancel    = (g4_chain_cancel_fn)dlsym(dl, "tripi_chain_cancel");
-    r->fn_chain_wait      = (g4_chain_wait_fn)dlsym(dl, "tripi_chain_wait");
-    r->fn_gpu_chain_init  = (g4_gpu_chain_init_fn)dlsym(dl, "tripi_gpu_chain_init");
-    r->fn_gpu_chain_add   = (g4_gpu_chain_add_fn)dlsym(dl, "tripi_gpu_chain_add_slot");
-    r->fn_head_init_pre   = (g4_head_init_pre_fn)dlsym(dl, "tripi_head_init_prepacked");
-    r->fn_head_init_fmt   = (g4_head_init_fmt_fn)dlsym(dl, "tripi_head_init_fmt");
-    r->fn_head_init_q4_3way = (g4_head_init_q4_3way_fn)dlsym(dl, "tripi_head_init_q4_g128_3way");
-    r->fn_head_launch     = (g4_head_launch_fn)dlsym(dl, "tripi_head_launch");
-    r->fn_head_wait       = (g4_head_wait_fn)dlsym(dl, "tripi_head_wait");
-    r->fn_pack_i8mm4      = (g4_pack_q8_fn)dlsym(dl, "tripi_pack_i8mm4");
-    r->fn_pack_q4_g128_gsq= (g4_pack_q8_fn)dlsym(dl, "tripi_pack_q4_g128_gsq_from_q8");
-    r->fn_q8_0_fp32_logits= (g4_q8_fp32_logits_fn)dlsym(dl, "tripi_q8_0_fp32_logits");
-    r->fn_q8_0_fp32_topk  = (g4_q8_fp32_topk_fn)dlsym(dl, "tripi_q8_0_fp32_topk");
+    TriPiCixOps cix;
+    if (tripi_bind_cix_ops(NULL, &cix, err, err_cap) != 0) return -1;
+    r->cix_dl               = cix.dl;
+    r->fn_init_pool         = cix.init_pool;
+    r->fn_shutdown          = cix.shutdown;
+    r->fn_clean             = cix.clean;
+    r->fn_inval             = cix.inval;
+    r->fn_stage_q8          = cix.stage_q8_rows;
+    r->fn_gather_aux        = cix.gather_aux_f32;
+    r->fn_rebase_f16        = cix.kv_rebase_rope_f16;
+    r->fn_chain_arm         = cix.chain_arm;
+    r->fn_chain_cancel      = cix.chain_cancel;
+    r->fn_chain_wait        = cix.chain_wait;
+    r->fn_gpu_chain_init    = cix.gpu_chain_init;
+    r->fn_gpu_chain_add     = cix.gpu_chain_add_slot;
+    r->fn_head_init_pre     = cix.head_init_prepacked;
+    r->fn_head_init_fmt     = cix.head_init_fmt;
+    r->fn_head_init_q4_3way = cix.head_init_q4_g128_3way;
+    r->fn_head_launch       = cix.head_launch;
+    r->fn_head_wait         = cix.head_wait;
+    r->fn_pack_i8mm4        = cix.pack_i8mm4;
+    r->fn_pack_q4_g128_gsq  = cix.pack_q4_g128_gsq_from_q8;
+    r->fn_q8_0_fp32_logits  = cix.q8_0_fp32_logits;
+    r->fn_q8_0_fp32_topk    = cix.q8_0_fp32_topk;
     if (!r->fn_init_pool || !r->fn_chain_arm || !r->fn_chain_wait || !r->fn_chain_cancel ||
         !r->fn_head_launch || !r->fn_head_wait || !r->fn_rebase_f16) {
         set_err(err, err_cap, "libtripi_cix.so missing required Gemma-4 symbols");

@@ -3,6 +3,7 @@
  */
 #define _GNU_SOURCE
 
+#include "tripi_backend_bind.h"
 #include "tripi_drafter.h"
 #include "tripi_cix.h"
 #include "tripi_cpu_topo.h"
@@ -163,23 +164,19 @@ struct TriPiDrafter {
 
 static int dr_bind_cix(TriPiDrafter *dr, const char *spv_dir, char *err, size_t err_cap) {
     (void)spv_dir;
-    /* libtripi_cix.so owns process-lifetime worker threads; keep it resident via RTLD_NODELETE. */
-    void *dl = tripi_dlopen_lib(NULL, "libtripi_cix.so", RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
-    if (!dl) {
-        dr_set_err(err, err_cap, "failed to load libtripi_cix.so: %s", dlerror());
-        return -1;
-    }
-    dr->cix_dl          = dl;
-    dr->init_pool       = (fn_cix_init_pool)dlsym(dl, "tripi_init_pool");
-    dr->pack_i8mm4      = (fn_cix_pack_i8mm4)dlsym(dl, "tripi_pack_i8mm4");
-    dr->pack_q4_gsq     = (fn_cix_pack_q4_g128_gsq)dlsym(dl, "tripi_pack_q4_g128_gsq_from_q8");
-    dr->dflash2_init_ex = (fn_cix_dflash2_init_ex)dlsym(dl, "tripi_dflash2_init_ex");
-    dr->dspark_init     = (fn_cix_dspark_init)dlsym(dl, "tripi_dspark_init");
-    dr->df_reset        = (fn_cix_df_void)dlsym(dl, "tripi_dflash2_reset");
-    dr->df_set_ctx      = (fn_cix_df_set_int)dlsym(dl, "tripi_dflash2_set_ctx_len");
-    dr->df_get_ctx      = (fn_cix_df_get_int)dlsym(dl, "tripi_dflash2_get_ctx_len");
-    dr->df_set_tier2    = (fn_cix_df_set_tier2)dlsym(dl, "tripi_dflash2_set_tier2");
-    dr->df_step         = (fn_cix_df_step)dlsym(dl, "tripi_dflash2_step");
+    TriPiCixOps cix;
+    if (tripi_bind_cix_ops(NULL, &cix, err, err_cap) != 0) return -1;
+    dr->cix_dl          = cix.dl;
+    dr->init_pool       = cix.init_pool;
+    dr->pack_i8mm4      = cix.pack_i8mm4;
+    dr->pack_q4_gsq     = cix.pack_q4_g128_gsq_from_q8;
+    dr->dflash2_init_ex = cix.dflash2_init_ex;
+    dr->dspark_init     = cix.dspark_init;
+    dr->df_reset        = cix.dflash2_reset;
+    dr->df_set_ctx      = cix.dflash2_set_ctx_len;
+    dr->df_get_ctx      = cix.dflash2_get_ctx_len;
+    dr->df_set_tier2    = cix.dflash2_set_tier2;
+    dr->df_step         = cix.dflash2_step;
     if (!dr->init_pool || !dr->pack_i8mm4 || !dr->pack_q4_gsq ||
         !dr->dflash2_init_ex || !dr->dspark_init || !dr->df_step) {
         dr_set_err(err, err_cap, "libtripi_cix.so missing required DSpark/DFlash2 symbols");
@@ -1682,19 +1679,18 @@ TriPiZayaHeads *tripi_zaya_heads_open(
     TriPiZayaHeads *zh = (TriPiZayaHeads *)calloc(1, sizeof(TriPiZayaHeads));
     if (!zh) return NULL;
 
-    void *dl = tripi_dlopen_lib(NULL, "libtripi_cix.so", RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
-    if (!dl) {
-        dr_set_err(err_buf, err_cap, "failed to load libtripi_cix.so: %s", dlerror());
+    TriPiCixOps cix;
+    if (tripi_bind_cix_ops(NULL, &cix, err_buf, err_cap) != 0) {
         free(zh);
         return NULL;
     }
-    zh->cix_dl      = dl;
-    zh->init_pool   = (fn_cix_init_pool)dlsym(dl, "tripi_init_pool");
-    zh->pack_i8mm4  = (fn_cix_pack_i8mm4)dlsym(dl, "tripi_pack_i8mm4");
-    zh->pack_q4_gsq = (fn_cix_pack_q4_g128_gsq)dlsym(dl, "tripi_pack_q4_g128_gsq_from_q8");
-    zh->zaya_init   = (fn_cix_zaya_init)dlsym(dl, "tripi_zaya_draft_init");
-    zh->zaya_step   = (fn_cix_zaya_step)dlsym(dl, "tripi_zaya_draft_step");
-    zh->zaya_free   = (fn_cix_zaya_free)dlsym(dl, "tripi_zaya_draft_free");
+    zh->cix_dl      = cix.dl;
+    zh->init_pool   = cix.init_pool;
+    zh->pack_i8mm4  = cix.pack_i8mm4;
+    zh->pack_q4_gsq = cix.pack_q4_g128_gsq_from_q8;
+    zh->zaya_init   = cix.zaya_draft_init;
+    zh->zaya_step   = cix.zaya_draft_step;
+    zh->zaya_free   = cix.zaya_draft_free;
     if (!zh->init_pool || !zh->pack_i8mm4 || !zh->pack_q4_gsq || !zh->zaya_init || !zh->zaya_step) {
         dr_set_err(err_buf, err_cap, "libtripi_cix.so missing tripi_zaya_draft_* symbols");
         tripi_zaya_heads_close(zh);

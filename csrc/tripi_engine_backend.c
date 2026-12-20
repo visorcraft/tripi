@@ -3,6 +3,7 @@
  *                          NPU attachment/lazy init, and GPU LM head setup.
  */
 #define _GNU_SOURCE
+#include "tripi_backend_bind.h"
 #include "tripi_engine_priv.h"
 #include "tripi_hash.h"
 #include "tripi_paths.h"
@@ -48,26 +49,24 @@ int tripi_eng_init_gpu_head(TriPiEngine *eng, const TriPiGgufTensor *out_t, floa
         fprintf(stderr, "tripi_engine: warning: SPIR-V shader dir unavailable, staying on CPU head\n");
         return -1;
     }
-    /* libtripi_cix.so owns process-lifetime worker threads; keep it resident via RTLD_NODELETE. */
-    void *dl = tripi_dlopen_lib(NULL, "libtripi_cix.so", RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
-    if (!dl) {
-        fprintf(stderr, "tripi_engine: warning: libtripi_cix.so unavailable (%s), staying on CPU head\n", dlerror());
+    TriPiCixOps cix;
+    char bind_err[256] = {0};
+    if (tripi_bind_cix_ops(NULL, &cix, bind_err, sizeof(bind_err)) != 0 ||
+        !cix.head_init || !cix.head_launch || !cix.head_wait) {
+        fprintf(stderr, "tripi_engine: warning: %s, staying on CPU head\n",
+                bind_err[0] ? bind_err : "libtripi_cix.so unavailable");
         return -1;
     }
 
+    void *dl = cix.dl;
     GpuHeadState *gh = &eng->gpu_head;
     gh->dl           = dl;
-    gh->init_pool    = (cix_init_pool_fn)dlsym(dl, "tripi_init_pool");
-    gh->shutdown     = (cix_shutdown_fn)dlsym(dl, "tripi_shutdown");
-    gh->head_init    = (cix_head_init_fn)dlsym(dl, "tripi_head_init");
-    gh->head_init_q4 = (cix_head_init_q4_fn)dlsym(dl, "tripi_head_init_q4_g32");
-    gh->head_launch  = (cix_head_launch_fn)dlsym(dl, "tripi_head_launch");
-    gh->head_wait    = (cix_head_wait_fn)dlsym(dl, "tripi_head_wait");
-    if (!gh->init_pool || !gh->head_init || !gh->head_launch || !gh->head_wait) {
-        dlclose(dl);
-        memset(gh, 0, sizeof(*gh));
-        return -1;
-    }
+    gh->init_pool    = cix.init_pool;
+    gh->shutdown     = cix.shutdown;
+    gh->head_init    = cix.head_init;
+    gh->head_init_q4 = cix.head_init_q4_g32;
+    gh->head_launch  = cix.head_launch;
+    gh->head_wait    = cix.head_wait;
 
     /* Choose Q4_g32 tail-vocab GPU head ([V - gpu_N .. V)) for sub-6-bit heads (Q5_K/Q4_K/Q3_K/Q2_K/IQ*)
      * so GPU uses 5.0 bpw (instead of 8.5 bpw Q8) while CPU preserves exact native precision on [0..V-gpu_N). */

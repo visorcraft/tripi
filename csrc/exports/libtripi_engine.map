@@ -112,6 +112,10 @@ TRIPI_ENGINE_1.0 {
         tripi_anima_vae_free;
         tripi_anima_vae_load;
         tripi_base64_encode;
+        tripi_bind_cix_ops;
+        tripi_bind_vision_ops;
+        tripi_bind_vpu_ops;
+        tripi_bind_recall_ops;
         tripi_chat_render;
         tripi_chat_stop_strings;
         tripi_detect_close;
