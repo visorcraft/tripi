@@ -1722,38 +1722,56 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
     return 0;
 }
 
-static void apply_env_spec(const char *env_spec) {
-    if (!env_spec || !env_spec[0]) return;
+static bool validate_env_spec(const char *env_spec) {
+    if (!env_spec || !env_spec[0]) return true;
     const char *p = env_spec;
     while (*p) {
         const char *comma = strchr(p, ',');
         size_t len = comma ? (size_t)(comma - p) : strlen(p);
-        if (len > 0 && len < 256) {
-            char kv[256];
-            memcpy(kv, p, len);
-            kv[len] = '\0';
-            char *eq = strchr(kv, '=');
-            if (eq && eq > kv) {
-                *eq = '\0';
-                setenv(kv, eq + 1, 1);
-            }
-        }
+        if (len == 0 || len >= 256) return false;
+        const char *eq = (const char *)memchr(p, '=', len);
+        if (!eq || eq == p) return false;
         if (!comma) break;
         p = comma + 1;
     }
+    return true;
+}
+
+static bool apply_env_spec(const char *env_spec) {
+    if (!env_spec || !env_spec[0]) return true;
+    const char *p = env_spec;
+    while (*p) {
+        const char *comma = strchr(p, ',');
+        size_t len = comma ? (size_t)(comma - p) : strlen(p);
+        if (len == 0 || len >= 256) return false;
+        char kv[256];
+        memcpy(kv, p, len);
+        kv[len] = '\0';
+        char *eq = strchr(kv, '=');
+        if (!eq || eq == kv) return false;
+        *eq = '\0';
+        if (setenv(kv, eq + 1, 1) != 0) return false;
+        if (!comma) break;
+        p = comma + 1;
+    }
+    return true;
 }
 
 static int run_child_isolated_env(const char *self_exe, const char *target_id, int runs,
                                   int n_prompt, bool geomean, const char *env_spec, char **out_json) {
+    if (!validate_env_spec(env_spec)) {
+        fprintf(stderr, "[bench] invalid env spec: '%s'\n", env_spec ? env_spec : "");
+        return -1;
+    }
     int pfd[2];
     if (pipe(pfd) != 0) return -1;
     pid_t pid = fork();
     if (pid < 0) { close(pfd[0]); close(pfd[1]); return -1; }
     if (pid == 0) {
         close(pfd[0]);
-        dup2(pfd[1], STDOUT_FILENO);
+        if (dup2(pfd[1], STDOUT_FILENO) < 0) _exit(126);
         close(pfd[1]);
-        apply_env_spec(env_spec);
+        if (!apply_env_spec(env_spec)) _exit(126);
         char rbuf[32], pbuf[32];
         snprintf(rbuf, sizeof(rbuf), "%d", runs);
         snprintf(pbuf, sizeof(pbuf), "%d", n_prompt);
@@ -1774,24 +1792,39 @@ static int run_child_isolated_env(const char *self_exe, const char *target_id, i
     close(pfd[1]);
     size_t cap = 4096, len = 0;
     char *buf = (char *)malloc(cap);
+    if (!buf) {
+        close(pfd[0]);
+        int st_ign = 0;
+        while (waitpid(pid, &st_ign, 0) < 0 && errno == EINTR) {}
+        return -1;
+    }
+    bool read_err = false;
     for (;;) {
         if (len + 1024 >= cap) {
             cap *= 2;
             char *nb = (char *)realloc(buf, cap);
-            if (!nb) { free(buf); close(pfd[0]); waitpid(pid, NULL, 0); return -1; }
+            if (!nb) {
+                free(buf);
+                close(pfd[0]);
+                int st_ign = 0;
+                while (waitpid(pid, &st_ign, 0) < 0 && errno == EINTR) {}
+                return -1;
+            }
             buf = nb;
         }
         ssize_t got = read(pfd[0], buf + len, cap - len - 1);
         if (got < 0 && errno == EINTR) continue;
-        if (got <= 0) break;
+        if (got < 0) { read_err = true; break; }
+        if (got == 0) break;
         len += (size_t)got;
     }
     close(pfd[0]);
     buf[len] = '\0';
 
     int status = 0;
-    waitpid(pid, &status, 0);
-    if (!WIFEXITED(status)) {
+    pid_t wr;
+    do { wr = waitpid(pid, &status, 0); } while (wr < 0 && errno == EINTR);
+    if (wr < 0 || read_err || !WIFEXITED(status)) {
         free(buf);
         return -1;
     }
@@ -2022,16 +2055,22 @@ static int run_paired_ab(const char *self_exe, const char *paired_arg, const cha
     for (int i = 0; i < n_ab; i++) tripi_jb_printf(&jb, "%s%.3f", i ? "," : "", ab_diffs[i]);
     tripi_jb_puts(&jb, "]}\n");
 
+    bool write_ok = true;
     if (out_path && out_path[0]) {
         FILE *f = fopen(out_path, "wb");
-        if (f) {
-            fwrite(jb.buf, 1, jb.len, f);
-            fclose(f);
+        if (!f) {
+            fprintf(stderr, "[paired-ab] ERR failed to open report '%s': %s\n", out_path, strerror(errno));
+            write_ok = false;
+        } else {
+            if (fwrite(jb.buf, 1, jb.len, f) != jb.len || fclose(f) != 0) {
+                fprintf(stderr, "[paired-ab] ERR failed writing report '%s'\n", out_path);
+                write_ok = false;
+            }
         }
     }
-    fwrite(jb.buf, 1, jb.len, stdout);
+    if (fwrite(jb.buf, 1, jb.len, stdout) != jb.len) write_ok = false;
     tripi_jb_free(&jb);
-    return prompt_hash_match ? 0 : 1;
+    return (prompt_hash_match && write_ok) ? 0 : 1;
 }
 
 static void bench_recall(TriPiJsonBuf *jb) {

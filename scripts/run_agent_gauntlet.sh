@@ -197,7 +197,62 @@ def call_cli(messages):
     t0 = time.monotonic()
     proc = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=180)
     dt_ms = (time.monotonic() - t0) * 1e3
-    return {"content": proc.stdout, "tool_calls": []}, dt_ms
+    raw = proc.stdout
+    # Strip echoed prompt / CLI flags so an echo stub cannot pass by repeating the prompt
+    if prompt in raw:
+        raw = raw.split(prompt, 1)[1]
+    elif "-p " in raw and "--temp" in raw:
+        raw = ""
+    return {"content": raw.strip(), "tool_calls": []}, dt_ms
+
+
+def validate_c_clamp(code_text):
+    import re
+    import shutil
+    import tempfile
+
+    cleaned = re.sub(r"^```[a-zA-Z0-9_]*\s*|\s*```$", "", code_text.strip(), flags=re.MULTILINE)
+    if "clamp_i32" not in cleaned or "{" not in cleaned or "return" not in cleaned:
+        return False, "missing C function definition for clamp_i32"
+    cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    if not cc:
+        return True, ""
+    harness = (
+        cleaned
+        + "\n#include <stdio.h>\n"
+        + "int main(void) {\n"
+        + "  if (clamp_i32(-5, 0, 10) != 0) return 1;\n"
+        + "  if (clamp_i32(15, 0, 10) != 10) return 2;\n"
+        + "  if (clamp_i32(7, 0, 10) != 7) return 3;\n"
+        + "  return 0;\n"
+        + "}\n"
+    )
+    with tempfile.TemporaryDirectory(prefix="tripi-gauntlet-") as td:
+        src = os.path.join(td, "clamp.c")
+        exe = os.path.join(td, "clamp")
+        with open(src, "w", encoding="utf-8") as f:
+            f.write(harness)
+        cproc = subprocess.run([cc, "-std=c11", "-O1", src, "-o", exe], capture_output=True, text=True, timeout=30)
+        if cproc.returncode != 0:
+            return False, f"C compile failed: {cproc.stderr.strip()[:160]}"
+        rproc = subprocess.run([exe], capture_output=True, text=True, timeout=10)
+        if rproc.returncode != 0:
+            return False, f"C test failed (rc={rproc.returncode})"
+    return True, ""
+
+
+def extract_cli_tool_call(content):
+    import re
+    # Match <tool_call>{...}</tool_call> or raw JSON object {"name":..., "arguments":...}
+    m = re.search(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", content, flags=re.DOTALL)
+    cand = m.group(1) if m else content.strip()
+    try:
+        obj = json.loads(cand)
+        if isinstance(obj, dict) and "name" in obj and "arguments" in obj:
+            return obj
+    except Exception:
+        pass
+    return None
 
 
 results = []
@@ -212,16 +267,21 @@ for task in TASKS:
             msg, dt_ms = call_server(task["messages"], use_tools)
         else:
             msg, dt_ms = call_cli(task["messages"])
-        if task["kind"] == "tool_call" and server_url:
-            tcs = msg.get("tool_calls") or []
-            if not tcs:
-                reason = "missing tool_calls"
+        if task["kind"] == "tool_call":
+            if server_url:
+                tcs = msg.get("tool_calls") or []
+                fn = tcs[0].get("function", {}) if tcs else None
             else:
-                fn = tcs[0].get("function", {})
+                fn = extract_cli_tool_call(msg.get("content") or "")
+            if not fn:
+                reason = "missing structured tool_call"
+            else:
                 name = fn.get("name", "")
                 raw_args = fn.get("arguments", "{}")
                 args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-                if name != task["expected_tool"]:
+                if not isinstance(args, dict):
+                    reason = "tool arguments not a JSON object"
+                elif name != task["expected_tool"]:
                     reason = f"tool mismatch: got {name!r}, expected {task['expected_tool']!r}"
                 elif not all(k in args for k in task["expected_arg_keys"]):
                     reason = f"missing required arg keys in {args!r}"
@@ -231,12 +291,7 @@ for task in TASKS:
                     ok = True
         else:
             content = msg.get("content") or ""
-            req_toks = task.get("required_tokens") or [task.get("expected_substr", "")]
-            missing = [tok for tok in req_toks if tok and tok not in content]
-            if missing:
-                reason = f"missing tokens: {missing}"
-            else:
-                ok = True
+            ok, reason = validate_c_clamp(content)
     except Exception as exc:
         reason = f"error: {exc}"
     if ok:

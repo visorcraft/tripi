@@ -1679,14 +1679,6 @@ void tripi_stream_get_stats(const TriPiStreamStore *st, TriPiStreamStats *out) {
     out->demand_prioritized            = st->demand_prioritized;
     out->prefetch_promoted             = st->prefetch_promoted;
     out->uring_active                  = st->uring_active;
-    if (st->win_count >= 4u && st->win_wall_sum_ns > 0) {
-        double f = (double)st->win_stall_sum_ns / (double)st->win_wall_sum_ns;
-        if (f < 0.0) f = 0.0;
-        if (f > 1.0) f = 1.0;
-        out->recent_io_stall_frac = f;
-    } else {
-        out->recent_io_stall_frac = -1.0;
-    }
     pthread_mutex_unlock((pthread_mutex_t *)&st->mu);
 }
 
