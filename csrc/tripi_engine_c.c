@@ -84,14 +84,16 @@ const char *tripi_eng_keep_strdup(KeepList *kl, const char *s) {
 static pthread_mutex_t g_v2_pool_ref_mu = PTHREAD_MUTEX_INITIALIZER;
 static int             g_v2_pool_refs   = 0;
 
-static void v2_pool_ref_acquire(int n_threads, const int *cpu_ids, int active_override) {
+static int v2_pool_ref_acquire(int n_threads, const int *cpu_ids, int active_override) {
+    int rc = 0;
     pthread_mutex_lock(&g_v2_pool_ref_mu);
     if (g_v2_pool_refs == 0) {
-        tripi_v2_init_pool(n_threads, cpu_ids);
-        if (active_override > 0) tripi_v2_set_active_threads(active_override);
+        rc = tripi_v2_init_pool(n_threads, cpu_ids);
+        if (rc == 0 && active_override > 0) tripi_v2_set_active_threads(active_override);
     }
-    g_v2_pool_refs++;
+    if (rc == 0) g_v2_pool_refs++;
     pthread_mutex_unlock(&g_v2_pool_ref_mu);
+    return rc;
 }
 
 static void v2_pool_ref_release(void) {
@@ -336,54 +338,69 @@ void tripi_eng_nh_ops_reset(void *ctx) {
 int tripi_eng_nh_ops_prefill(void *ctx, const int32_t *ids, const float *embeds_opt,
                              int n, int pos0, bool do_head, float *out_h, int32_t *out_tok) {
     TriPiEngine *eng = (TriPiEngine *)ctx;
-    if (!eng || !eng->nh_model || !ids || n <= 0) return TRIPI_OPS_ERR_INVAL;
+    if (!eng || !eng->nh_model || !ids || n <= 0 || pos0 < 0) return TRIPI_OPS_ERR_INVAL;
     if (embeds_opt != NULL) return TRIPI_OPS_ERR_UNSUPPORTED;
-    if (pos0 == 0 && tripi_nh_pos(eng->nh_model) != 0) {
-        tripi_nh_reset(eng->nh_model);
+    int32_t cur_pos = tripi_nh_pos(eng->nh_model);
+    if (pos0 == 0) {
+        if (cur_pos != 0) tripi_nh_reset(eng->nh_model);
+    } else if (pos0 != cur_pos) {
+        return TRIPI_OPS_ERR_INVAL;
     }
     eng->nh_logits_ready = false;
     int32_t tok = -1;
     int rc = tripi_nh_prefill(eng->nh_model, ids, n, eng->logits_buf, &tok);
     if (rc != 0) return TRIPI_OPS_ERR_BACKEND;
     eng->nh_logits_ready = (eng->logits_buf != NULL);
-    if (out_h && eng->info.H > 0) memset(out_h, 0, (size_t)eng->info.H * sizeof(float));
+    if (out_h && eng->info.H > 0) {
+        const float *lh = tripi_nh_last_hidden(eng->nh_model);
+        if (lh) memcpy(out_h, lh, (size_t)eng->info.H * sizeof(float));
+        else    memset(out_h, 0, (size_t)eng->info.H * sizeof(float));
+    }
     if (out_tok) *out_tok = do_head ? tok : -1;
     return TRIPI_OPS_OK;
 }
 
 int tripi_eng_nh_ops_step(void *ctx, int32_t tok, int pos, float *out_h, int32_t *out_tok) {
-    (void)pos;
     TriPiEngine *eng = (TriPiEngine *)ctx;
-    if (!eng || !eng->nh_model) return TRIPI_OPS_ERR_INVAL;
+    if (!eng || !eng->nh_model || pos < 0 || pos != tripi_nh_pos(eng->nh_model)) {
+        return TRIPI_OPS_ERR_INVAL;
+    }
     eng->nh_logits_ready = false;
     int32_t nt = -1;
     int rc = tripi_nh_decode_step(eng->nh_model, tok, eng->logits_buf, &nt);
     if (rc != 0) return TRIPI_OPS_ERR_BACKEND;
     eng->nh_logits_ready = (eng->logits_buf != NULL);
-    if (out_h && eng->info.H > 0) memset(out_h, 0, (size_t)eng->info.H * sizeof(float));
+    if (out_h && eng->info.H > 0) {
+        const float *lh = tripi_nh_last_hidden(eng->nh_model);
+        if (lh) memcpy(out_h, lh, (size_t)eng->info.H * sizeof(float));
+        else    memset(out_h, 0, (size_t)eng->info.H * sizeof(float));
+    }
     if (out_tok) *out_tok = nt;
     return TRIPI_OPS_OK;
 }
 
 int tripi_eng_nh_ops_body_step(void *ctx, int32_t tok, int pos, float *out_h) {
-    (void)pos;
     TriPiEngine *eng = (TriPiEngine *)ctx;
-    if (!eng || !eng->nh_model) return TRIPI_OPS_ERR_INVAL;
+    if (!eng || !eng->nh_model || pos < 0 || pos != tripi_nh_pos(eng->nh_model)) {
+        return TRIPI_OPS_ERR_INVAL;
+    }
     eng->nh_logits_ready = false;
     int rc = tripi_nh_decode_step(eng->nh_model, tok, eng->logits_buf, NULL);
     if (rc != 0) return TRIPI_OPS_ERR_BACKEND;
     eng->nh_logits_ready = (eng->logits_buf != NULL);
-    if (out_h && eng->info.H > 0) memset(out_h, 0, (size_t)eng->info.H * sizeof(float));
+    if (out_h && eng->info.H > 0) {
+        const float *lh = tripi_nh_last_hidden(eng->nh_model);
+        if (lh) memcpy(out_h, lh, (size_t)eng->info.H * sizeof(float));
+        else    memset(out_h, 0, (size_t)eng->info.H * sizeof(float));
+    }
     return TRIPI_OPS_OK;
 }
 
 int tripi_eng_nh_ops_logits(void *ctx, const float *h, float *out_logits) {
-    (void)h;
     TriPiEngine *eng = (TriPiEngine *)ctx;
-    if (!eng || !eng->nh_model || !out_logits) return TRIPI_OPS_ERR_INVAL;
-    if (!eng->nh_logits_ready || !eng->logits_buf) return TRIPI_OPS_ERR_BACKEND;
-    if (out_logits != eng->logits_buf) {
-        memcpy(out_logits, eng->logits_buf, (size_t)eng->info.vocab * sizeof(float));
+    if (!eng || !eng->nh_model || !h || !out_logits) return TRIPI_OPS_ERR_INVAL;
+    if (tripi_nh_logits_from_hidden(eng->nh_model, h, out_logits) != 0) {
+        return TRIPI_OPS_ERR_BACKEND;
     }
     return TRIPI_OPS_OK;
 }
@@ -714,6 +731,7 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
     if (target_fam != TRIPI_FAMILY_GEMMA4 && target_fam != TRIPI_FAMILY_FLUNG &&
         target_fam != TRIPI_FAMILY_NEMOTRON_H) {
         bool allow_phase_thr = eng->resolved_cfg.runtime.f9_phase_threads;
+        int pool_rc = 0;
         if (allow_phase_thr && is_dense27b_npu_cand && eng->plan.cpu.is_cix_p1 &&
             eng->plan.cpu.n_threads == 7 && eng->plan.cpu.npu_host_cpu == 0) {
             /* Phase 8 F9: spawn 8 A720 workers with cpu0 as parked tid=7.
@@ -722,9 +740,14 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
             int coop8[8];
             for (int i = 0; i < 7; i++) coop8[i] = eng->plan.cpu.cpu_ids[i];
             coop8[7] = eng->plan.cpu.npu_host_cpu;
-            v2_pool_ref_acquire(8, coop8, 7);
+            pool_rc = v2_pool_ref_acquire(8, coop8, 7);
         } else {
-            v2_pool_ref_acquire(eng->plan.cpu.n_threads, eng->plan.cpu.cpu_ids, 0);
+            pool_rc = v2_pool_ref_acquire(eng->plan.cpu.n_threads, eng->plan.cpu.cpu_ids, 0);
+        }
+        if (pool_rc != 0) {
+            fprintf(stderr, "tripi_engine: failed to initialize CPU worker pool (rc=%d)\n", pool_rc);
+            tripi_engine_destroy(eng);
+            return NULL;
         }
         eng->owns_v2_pool_ref = true;
     }

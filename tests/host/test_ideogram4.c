@@ -604,6 +604,17 @@ static void test_undersized_tensor_rejection(void) {
     remove(path);
     CHECK(dit == NULL, "undersized FP8 tensor rejected cleanly");
     CHECK(strstr(err, "truncated") != NULL, "error message reports truncated tensor");
+
+    /* P0-5: Reject ae_scale_factor != 8 in VAE creation */
+    TriPiIdeogram4Config bad_scale = cfg;
+    bad_scale.vae_ch = 4;
+    bad_scale.ae_channels = 4;
+    bad_scale.ae_scale_factor = 4;
+    err[0] = '\0';
+    CHECK(tripi_i4_vae_create_synthetic(&bad_scale, 1, 1, err, sizeof(err)) == NULL,
+          "ae_scale_factor != 8 rejected cleanly");
+    CHECK(strstr(err, "ae_scale_factor") != NULL, "error message reports ae_scale_factor");
+
     printf("[PASS] test_undersized_tensor_rejection\n");
     g_pass++;
 }

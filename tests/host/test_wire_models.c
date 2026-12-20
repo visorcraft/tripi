@@ -257,9 +257,10 @@ static void write_synthetic_cascade3_gguf(const char *path) {
 
 typedef struct {
     char     name[128];
+    char     dtype[8];
     int      ndims;
     uint64_t dims[4];
-    float   *data;
+    void    *data;
     size_t   nbytes;
 } StSpec;
 
@@ -269,6 +270,7 @@ static void add_st_f32(StSpec *arr, int *n, const char *name,
     StSpec *e = &arr[(*n)++];
     memset(e, 0, sizeof(*e));
     snprintf(e->name, sizeof(e->name), "%s", name);
+    snprintf(e->dtype, sizeof(e->dtype), "F32");
     e->ndims = ndims;
     e->dims[0] = d0; e->dims[1] = d1; e->dims[2] = d2; e->dims[3] = d3;
     size_t ne = (size_t)d0;
@@ -276,9 +278,37 @@ static void add_st_f32(StSpec *arr, int *n, const char *name,
     if (ndims >= 3) ne *= (size_t)d2;
     if (ndims >= 4) ne *= (size_t)d3;
     e->nbytes = ne * sizeof(float);
-    e->data = (float *)malloc(e->nbytes);
-    CHECK(e->data != NULL, "OOM st tensor %s", name);
-    for (size_t i = 0; i < ne; i++) e->data[i] = next_f32(scale, bias);
+    float *buf = (float *)malloc(e->nbytes);
+    CHECK(buf != NULL, "OOM st tensor %s", name);
+    for (size_t i = 0; i < ne; i++) buf[i] = next_f32(scale, bias);
+    e->data = buf;
+}
+
+static void add_st_nf4(StSpec *arr, int *n, const char *prefix, int out_f, int in_f) {
+    size_t ne = (size_t)out_f * (size_t)in_f;
+    size_t nb = (ne + 1u) / 2u;
+    size_t n_blocks = (ne + 63u) / 64u;
+    StSpec *ew = &arr[(*n)++];
+    memset(ew, 0, sizeof(*ew));
+    snprintf(ew->name, sizeof(ew->name), "%s.weight", prefix);
+    snprintf(ew->dtype, sizeof(ew->dtype), "U8");
+    ew->ndims = 2; ew->dims[0] = (uint64_t)nb; ew->dims[1] = 1;
+    ew->nbytes = nb;
+    uint8_t *wbuf = (uint8_t *)malloc(nb);
+    CHECK(wbuf != NULL, "OOM nf4 weight");
+    for (size_t i = 0; i < nb; i++) wbuf[i] = (uint8_t)(((i * 3u + 5u) & 0x0Fu) << 4 | ((i * 7u + 1u) & 0x0Fu));
+    ew->data = wbuf;
+
+    StSpec *ea = &arr[(*n)++];
+    memset(ea, 0, sizeof(*ea));
+    snprintf(ea->name, sizeof(ea->name), "%s.weight.absmax", prefix);
+    snprintf(ea->dtype, sizeof(ea->dtype), "F32");
+    ea->ndims = 1; ea->dims[0] = (uint64_t)n_blocks;
+    ea->nbytes = n_blocks * sizeof(float);
+    float *abuf = (float *)malloc(ea->nbytes);
+    CHECK(abuf != NULL, "OOM nf4 absmax");
+    for (size_t i = 0; i < n_blocks; i++) abuf[i] = 0.05f;
+    ea->data = abuf;
 }
 
 static void write_st_file(const char *path, StSpec *entries, int n) {
@@ -289,8 +319,8 @@ static void write_st_file(const char *path, StSpec *entries, int n) {
     size_t data_off = 0;
     for (int i = 0; i < n; i++) {
         StSpec *e = &entries[i];
-        hp += (size_t)snprintf(hdr + hp, 65536u - hp, "%s\"%s\":{\"dtype\":\"F32\",\"shape\":[",
-                               i ? "," : "", e->name);
+        hp += (size_t)snprintf(hdr + hp, 65536u - hp, "%s\"%s\":{\"dtype\":\"%s\",\"shape\":[",
+                               i ? "," : "", e->name, e->dtype);
         for (int d = 0; d < e->ndims; d++) {
             hp += (size_t)snprintf(hdr + hp, 65536u - hp, "%s%llu",
                                    d ? "," : "", (unsigned long long)e->dims[d]);
@@ -717,14 +747,19 @@ static void test_cascade3_engine_e2e(const char *tmp_dir) {
     CHECK(info.has_recurrent, "info.has_recurrent");
     CHECK(strcmp(info.default_template, "qwen35") == 0, "info.default_template");
 
-    /* Low-level prefill -> decode -> logits parity */
+    /* Low-level prefill -> decode -> logits parity + P1-6 real out_h, custom h logits, pos validation */
     const int32_t prompt[4] = { 1, 7, 8, 9 };
     float h_buf[16];
+    memset(h_buf, 0, sizeof(h_buf));
     int32_t t0 = -1, t1 = -1;
+    CHECK(tripi_engine_prefill_ex(eng, prompt, 4, -1, true, h_buf, &t0) != 0, "negative pos0 rejected");
     CHECK(tripi_engine_prefill_ex(eng, prompt, 4, 0, true, h_buf, &t0) == 0, "prefill_ex");
     CHECK(t0 >= 0 && t0 < 32, "prefill argmax in vocab");
+    float h_norm = 0.0f;
+    for (int i = 0; i < 16; i++) h_norm += fabsf(h_buf[i]);
+    CHECK(h_norm > 1e-6f, "P1-6: prefill out_h must be non-zero real hidden state");
 
-    float logits[32];
+    float logits[32], logits_custom[32], custom_h[16];
     CHECK(tripi_engine_logits(eng, h_buf, logits) == 0, "logits after prefill");
     int32_t best = 0;
     for (int i = 0; i < 32; i++) {
@@ -733,6 +768,14 @@ static void test_cascade3_engine_e2e(const char *tmp_dir) {
     }
     CHECK(best == t0, "prefill logits argmax matches prefill_ex");
 
+    for (int i = 0; i < 16; i++) custom_h[i] = -h_buf[i] + 0.5f * (float)(i & 1 ? 1 : -1);
+    CHECK(tripi_engine_logits(eng, custom_h, logits_custom) == 0, "P1-6: logits from custom h");
+    float ldiff = 0.0f;
+    for (int i = 0; i < 32; i++) ldiff += fabsf(logits[i] - logits_custom[i]);
+    CHECK(ldiff > 1e-4f, "P1-6: tripi_engine_logits must project from caller-supplied h");
+
+    CHECK(tripi_engine_step_ex(eng, t0, -1, h_buf, &t1) != 0, "P1-6: negative step pos rejected");
+    CHECK(tripi_engine_step_ex(eng, t0, 99, h_buf, &t1) != 0, "P1-6: desynced step pos rejected");
     CHECK(tripi_engine_step_ex(eng, t0, 4, h_buf, &t1) == 0, "step_ex");
     CHECK(t1 >= 0 && t1 < 32, "step argmax in vocab");
     CHECK(tripi_engine_logits(eng, h_buf, logits) == 0, "logits after step");
@@ -898,7 +941,7 @@ static void test_ideogram4_e2e(const char *tmp_dir) {
     write_synthetic_ideogram4_dir(i4_dir);
     CHECK(mkdir(empty_dir, 0755) == 0 || errno == EEXIST, "mkdir empty_dir");
 
-    /* Auto-detection (including negative check on Anima-shaped dir) */
+    /* P1-8: Auto-detection must exclude ALL Anima dir layouts (text_encoder/model.safetensors, model_index.json) */
     char anima_dir[1024], anima_marker[2048];
     snprintf(anima_dir, sizeof(anima_dir), "%s/anima_fake", tmp_dir);
     CHECK(mkdir(anima_dir, 0755) == 0 || errno == EEXIST, "mkdir anima_dir");
@@ -907,8 +950,37 @@ static void test_ideogram4_e2e(const char *tmp_dir) {
     CHECK(af != NULL, "touch anima marker");
     fclose(af);
     CHECK(tripi_i4_is_model_dir(i4_dir), "tripi_i4_is_model_dir true on fixture");
-    CHECK(!tripi_i4_is_model_dir(anima_dir), "tripi_i4_is_model_dir false on Anima dir");
+    CHECK(!tripi_i4_is_model_dir(anima_dir), "tripi_i4_is_model_dir false on Anima single-file dir");
     CHECK(!tripi_i4_is_model_dir(empty_dir), "tripi_i4_is_model_dir false on empty dir");
+
+    /* Anima diffusers dir with text_encoder/model.safetensors + transformer/ + vae/ must NOT match Ideogram 4 */
+    char anima_diff[1024], p2[2048];
+    snprintf(anima_diff, sizeof(anima_diff), "%s/anima_diffusers", tmp_dir);
+    CHECK(mkdir(anima_diff, 0755) == 0 || errno == EEXIST, "mkdir anima_diff");
+    snprintf(p2, sizeof(p2), "%s/text_encoder", anima_diff);
+    CHECK(mkdir(p2, 0755) == 0 || errno == EEXIST, "mkdir te");
+    snprintf(p2, sizeof(p2), "%s/text_encoder/model.safetensors", anima_diff);
+    af = fopen(p2, "wb"); CHECK(af != NULL, "touch te"); fclose(af);
+    snprintf(p2, sizeof(p2), "%s/transformer", anima_diff);
+    CHECK(mkdir(p2, 0755) == 0 || errno == EEXIST, "mkdir tr");
+    snprintf(p2, sizeof(p2), "%s/vae", anima_diff);
+    CHECK(mkdir(p2, 0755) == 0 || errno == EEXIST, "mkdir vae");
+    snprintf(p2, sizeof(p2), "%s/vae/diffusion_pytorch_model.safetensors", anima_diff);
+    af = fopen(p2, "wb"); CHECK(af != NULL, "touch vae"); fclose(af);
+    CHECK(!tripi_i4_is_model_dir(anima_diff), "P1-8: Anima diffusers dir must NOT match tripi_i4_is_model_dir");
+
+    /* P0-5: Reject ae_scale_factor != 8 cleanly (no 4x VAE heap overflow) */
+    {
+        TriPiIdeogram4Config bad_cfg;
+        tripi_i4_config_default(&bad_cfg);
+        bad_cfg.vae_ch = 4;
+        bad_cfg.ae_channels = 4;
+        bad_cfg.ae_scale_factor = 4;
+        char berr[256] = {0};
+        CHECK(tripi_i4_vae_create_synthetic(&bad_cfg, 1, 1, berr, sizeof(berr)) == NULL,
+              "P0-5: ae_scale_factor=4 must be rejected");
+        CHECK(strstr(berr, "ae_scale_factor") != NULL, "P0-5 error msg: %s", berr);
+    }
 
     /* Clean diagnostic errors when weights are absent */
     char err[256] = {0};
@@ -921,7 +993,8 @@ static void test_ideogram4_e2e(const char *tmp_dir) {
           "empty dir missing weights must fail cleanly");
     CHECK(strstr(err, "missing") != NULL, "missing weights diagnostic message: %s", err);
 
-    /* Direct tripi_i4_generate_png E2E */
+    /* P1-7: Without TRIPI_I4_SYNTHETIC_COND=1, text prompt must return clean diagnostic error */
+    unsetenv("TRIPI_I4_SYNTHETIC_COND");
     TriPiIdeogram4GenConfig gcfg;
     tripi_i4_gen_config_preset(&gcfg, TRIPI_I4_PRESET_DEFAULT_20);
     gcfg.width = 16;
@@ -933,8 +1006,15 @@ static void test_ideogram4_e2e(const char *tmp_dir) {
     size_t png_len = 0;
     TriPiIdeogram4Stats st;
     err[0] = '\0';
+    CHECK(tripi_i4_generate_png(i4_dir, "neon cyberpunk orange", &gcfg, &png, &png_len, &st, err, sizeof(err)) != 0,
+          "P1-7: production tripi_i4_generate_png must reject hashed prompt without Qwen3-VL encoder");
+    CHECK(strstr(err, "requires Qwen3-VL") != NULL, "P1-7 diagnostic message: %s", err);
+
+    /* With explicit opt-in TRIPI_I4_SYNTHETIC_COND=1, synthetic E2E PNG & HTTP dispatch succeed */
+    setenv("TRIPI_I4_SYNTHETIC_COND", "1", 1);
+    err[0] = '\0';
     CHECK(tripi_i4_generate_png(i4_dir, "neon cyberpunk orange", &gcfg, &png, &png_len, &st, err, sizeof(err)) == 0,
-          "tripi_i4_generate_png: %s", err);
+          "tripi_i4_generate_png (synthetic opt-in): %s", err);
     CHECK(png != NULL && png_len > 32 && memcmp(png, "\x89PNG\r\n\x1a\n", 8) == 0, "valid PNG output");
     CHECK(st.steps_executed == 2, "steps_executed == 2");
     free(png);
@@ -957,6 +1037,80 @@ static void test_ideogram4_e2e(const char *tmp_dir) {
     CHECK(strstr(resp, "\"b64_json\":\"iVBORw0KGgo") != NULL, "/v1/images/generations base64 PNG header");
     CHECK(strstr(resp, "\"backend\":\"ideogram4\"") != NULL, "/v1/images/generations ideogram4 stats");
     free(resp);
+    unsetenv("TRIPI_I4_SYNTHETIC_COND");
+
+    /* Real Qwen3-VL NF4 2-layer text encoder + tokenizer.json + model_index.json (Ideogram4Pipeline)
+     * running WITHOUT TRIPI_I4_SYNTHETIC_COND=1! */
+    {
+        char p3[2048];
+        snprintf(p3, sizeof(p3), "%s/model_index.json", i4_dir);
+        FILE *mf = fopen(p3, "wb"); CHECK(mf != NULL, "fopen model_index.json");
+        fprintf(mf, "{\"_class_name\":\"Ideogram4Pipeline\",\"text_encoder\":[\"transformers\",\"Qwen3VLModel\"]}\n");
+        fclose(mf);
+
+        snprintf(p3, sizeof(p3), "%s/text_encoder", i4_dir);
+        CHECK(mkdir(p3, 0755) == 0 || errno == EEXIST, "mkdir text_encoder");
+        snprintf(p3, sizeof(p3), "%s/tokenizer", i4_dir);
+        CHECK(mkdir(p3, 0755) == 0 || errno == EEXIST, "mkdir tokenizer");
+
+        snprintf(p3, sizeof(p3), "%s/text_encoder/config.json", i4_dir);
+        FILE *tf = fopen(p3, "wb"); CHECK(tf != NULL, "fopen te config.json");
+        fprintf(tf,
+            "{\"text_config\":{\"num_hidden_layers\":2,\"hidden_size\":8,\"intermediate_size\":16,"
+            "\"num_attention_heads\":2,\"num_key_value_heads\":1,\"head_dim\":4,"
+            "\"vocab_size\":64,\"rms_norm_eps\":1e-6,\"rope_theta\":5000000.0}}\n");
+        fclose(tf);
+
+        snprintf(p3, sizeof(p3), "%s/tokenizer/tokenizer.json", i4_dir);
+        FILE *kf = fopen(p3, "wb"); CHECK(kf != NULL, "fopen tokenizer.json");
+        fprintf(kf, "{\"model\":{\"vocab\":{\"a\":1,\"b\":2,\"c\":3,\"n\":4,\"e\":5,\"o\":6,\"r\":7,\"g\":8,"
+                    "\"\\u0120\":9,\"ne\":10,\"on\":11,\"neon\":12},\"merges\":[\"n e\",\"o n\",\"ne on\"]}}\n");
+        fclose(kf);
+
+        StSpec te_e[64];
+        int nte = 0;
+        add_st_f32(te_e, &nte, "language_model.embed_tokens.weight", 2, 64, 8, 0, 0, 0.1f, 0.0f);
+        for (int l = 0; l < 2; l++) {
+            char kn[128];
+            snprintf(kn, sizeof(kn), "language_model.layers.%d.input_layernorm.weight", l);
+            add_st_f32(te_e, &nte, kn, 1, 8, 0, 0, 0, 0.01f, 1.0f);
+            snprintf(kn, sizeof(kn), "language_model.layers.%d.post_attention_layernorm.weight", l);
+            add_st_f32(te_e, &nte, kn, 1, 8, 0, 0, 0, 0.01f, 1.0f);
+            snprintf(kn, sizeof(kn), "language_model.layers.%d.self_attn.q_norm.weight", l);
+            add_st_f32(te_e, &nte, kn, 1, 4, 0, 0, 0, 0.01f, 1.0f);
+            snprintf(kn, sizeof(kn), "language_model.layers.%d.self_attn.k_norm.weight", l);
+            add_st_f32(te_e, &nte, kn, 1, 4, 0, 0, 0, 0.01f, 1.0f);
+            snprintf(kn, sizeof(kn), "language_model.layers.%d.self_attn.q_proj", l);
+            add_st_nf4(te_e, &nte, kn, 8, 8);
+            snprintf(kn, sizeof(kn), "language_model.layers.%d.self_attn.k_proj", l);
+            add_st_nf4(te_e, &nte, kn, 4, 8);
+            snprintf(kn, sizeof(kn), "language_model.layers.%d.self_attn.v_proj", l);
+            add_st_nf4(te_e, &nte, kn, 4, 8);
+            snprintf(kn, sizeof(kn), "language_model.layers.%d.self_attn.o_proj", l);
+            add_st_nf4(te_e, &nte, kn, 8, 8);
+            snprintf(kn, sizeof(kn), "language_model.layers.%d.mlp.gate_proj", l);
+            add_st_nf4(te_e, &nte, kn, 16, 8);
+            snprintf(kn, sizeof(kn), "language_model.layers.%d.mlp.up_proj", l);
+            add_st_nf4(te_e, &nte, kn, 16, 8);
+            snprintf(kn, sizeof(kn), "language_model.layers.%d.mlp.down_proj", l);
+            add_st_nf4(te_e, &nte, kn, 8, 16);
+        }
+        snprintf(p3, sizeof(p3), "%s/text_encoder/model.safetensors", i4_dir);
+        write_st_file(p3, te_e, nte);
+
+        /* Must STILL detect as Ideogram 4 even with text_encoder/model.safetensors present */
+        CHECK(tripi_i4_is_model_dir(i4_dir), "Ideogram4Pipeline with text_encoder must match tripi_i4_is_model_dir");
+
+        uint8_t *png2 = NULL;
+        size_t png2_len = 0;
+        TriPiIdeogram4Stats st2;
+        err[0] = '\0';
+        CHECK(tripi_i4_generate_png(i4_dir, "neon orange", &gcfg, &png2, &png2_len, &st2, err, sizeof(err)) == 0,
+              "real NF4 Qwen3-VL text encoder E2E failed: %s", err);
+        CHECK(png2 != NULL && png2_len > 32 && memcmp(png2, "\x89PNG\r\n\x1a\n", 8) == 0,
+              "real NF4 Qwen3-VL E2E produced valid PNG");
+        free(png2);
+    }
 
     printf("[PASS] test_ideogram4_e2e\n");
     g_pass++;
