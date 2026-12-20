@@ -1520,7 +1520,9 @@ int32_t tripi_eng_run_q4_head(TriPiEngine *eng, const float *h_final) {
         int32_t gid[8], cidl[8];
         double gms = 0, cms = 0;
         gh->head_wait(1, gmax, gid, cmax, cidl, &gms, &cms);
-        return (cid < 0 || gmax[0] > cval) ? gid[0] : cid;
+        if (gid[0] >= 0) {
+            return (cid < 0 || gmax[0] > cval) ? gid[0] : cid;
+        }
     }
     float cval = 0.0f;
     int32_t cid = 0;
@@ -1550,7 +1552,9 @@ int32_t tripi_eng_run_moe_head(TriPiEngine *eng, const float *x_raw, const float
         int32_t gid[8], cidl[8];
         double gms = 0, cms = 0;
         gh->head_wait(1, gmax, gid, cmax, cidl, &gms, &cms);
-        return (cid < 0 || gmax[0] > cval) ? gid[0] : cid;
+        if (gid[0] >= 0) {
+            return (cid < 0 || gmax[0] > cval) ? gid[0] : cid;
+        }
     }
     float cval = 0.0f;
     int32_t cid = 0;
@@ -1576,10 +1580,16 @@ void tripi_eng_run_moe_head_batch(TriPiEngine *eng, const float *h_all, int m_ve
         }
         double gms = 0, cms = 0;
         gh->head_wait(m_ver, gmax, gid, cmax, cidl, &gms, &cms);
+        bool gpu_ok = true;
         for (int i = 0; i < m_ver; i++) {
-            out_ids[i] = (cids[i] < 0 || gmax[i] > cvals[i]) ? gid[i] : cids[i];
+            if (gid[i] < 0) { gpu_ok = false; break; }
         }
-        return;
+        if (gpu_ok) {
+            for (int i = 0; i < m_ver; i++) {
+                out_ids[i] = (cids[i] < 0 || gmax[i] > cvals[i]) ? gid[i] : cids[i];
+            }
+            return;
+        }
     }
     float cvals[17];
     tripi_v2_moe_head_batch_slice(h_all, m_ver, 0, eng->info.vocab, cvals, out_ids);
