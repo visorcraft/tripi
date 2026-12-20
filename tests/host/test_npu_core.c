@@ -511,7 +511,12 @@ static void test_w3b_dag_pipelining(void) {
         };
         CHECK(tripi_npu_dev_run_jobs_dag(&d, jobs, 4, NULL) == 0, "legacy serial DAG ok");
         CHECK(m.max_q_seen == 1 && d.telemetry.max_inflight_observed == 1 && d.telemetry.pipelined_waves == 0,
-              "legacy flags==0 runs strictly serially");
+              "legacy flags==0 with dep_masks==NULL runs strictly serially");
+        CHECK(m.submit_order[0] == d.bufs[0].pa + 0 &&
+              m.submit_order[1] == d.bufs[0].pa + 1024 &&
+              m.submit_order[2] == d.bufs[0].pa + 2048 &&
+              m.submit_order[3] == d.bufs[0].pa + 3072,
+              "legacy flags==0 preserves exact sequential submission order");
         CHECK(d.telemetry.jobs_submitted == 4 && d.telemetry.jobs_completed == 4, "4/4 completed");
         tripi_npu_dev_close(&d);
         mock_aipu_cleanup_leaks(&m);
