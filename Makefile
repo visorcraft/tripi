@@ -84,8 +84,8 @@ $(shell $(call UPDATE_STAMP,$(SANPIC_STAMP),$(CC_CMD) $(SAN_FLAGS) $(PIC_CFLAGS)
 endif
 endif
 
-V2_SRCS    := csrc/tripi_v2.c csrc/tripi_v2_pack.c csrc/tripi_v2_attn.c csrc/tripi_quant_common.c
-V4_SRCS    := csrc/tripi_runtime.c csrc/tripi_workspace.c csrc/tripi_sequence.c csrc/tripi_v4_model.c csrc/tripi_quant_common.c
+V2_SRCS    := csrc/tripi_v2.c csrc/tripi_v2_pack.c csrc/tripi_v2_attn.c csrc/tripi_quant_common.c csrc/tripi_executor.c
+V4_SRCS    := csrc/tripi_runtime.c csrc/tripi_workspace.c csrc/tripi_sequence.c csrc/tripi_v4_model.c csrc/tripi_quant_common.c csrc/tripi_arena.c
 PUREC_SRCS := csrc/tripi_config.c csrc/tripi_registry.c csrc/tripi_backend_bind.c csrc/tripi_gguf.c csrc/tripi_hash.c csrc/tripi_io.c csrc/tripi_pack_cache.c csrc/tripi_planner.c csrc/tripi_placement.c \
               csrc/tripi_tokenizer.c csrc/tripi_stop_match.c csrc/tripi_sampler.c csrc/tripi_pld.c \
               csrc/tripi_json.c csrc/tripi_tools.c csrc/tripi_safetensors.c csrc/tripi_drafter.c csrc/tripi_dense27b.c \
@@ -194,8 +194,8 @@ endef
 $(BUILD)/libtripi_%.so: $(BUILD)/libtripi_%.so.$(SOVERSION)
 	ln -sf $(notdir $<) $@
 
-$(BUILD)/libtripi_cix.so.$(SOVERSION): $(OBJ_PIC)/tripi_cix.o csrc/exports/libtripi_cix.map | $(BUILD)
-	$(call LINK_SHLIB,$(CFLAGS),csrc/exports/libtripi_cix.map,$(OBJ_PIC)/tripi_cix.o,$(LDFLAGS))
+$(BUILD)/libtripi_cix.so.$(SOVERSION): $(OBJ_PIC)/tripi_cix.o $(OBJ_PIC)/tripi_vk_common.o csrc/exports/libtripi_cix.map | $(BUILD)
+	$(call LINK_SHLIB,$(CFLAGS),csrc/exports/libtripi_cix.map,$(OBJ_PIC)/tripi_cix.o $(OBJ_PIC)/tripi_vk_common.o,$(LDFLAGS))
 
 $(BUILD)/libtripi_v2.so.$(SOVERSION): $(V2_PIC_OBJS) $(OBJ_PIC)/tripi_stream.o $(OBJ_PIC)/tripi_stream_policy.o csrc/exports/libtripi_v2.map | $(BUILD)
 	$(call LINK_SHLIB,$(CFLAGS),csrc/exports/libtripi_v2.map,$(V2_PIC_OBJS) $(OBJ_PIC)/tripi_stream.o $(OBJ_PIC)/tripi_stream_policy.o,-lm -pthread $(URING_LDFLAGS))
@@ -209,8 +209,8 @@ $(BUILD)/libtripi_recall.so.$(SOVERSION): $(OBJ_PIC)/tripi_recall.o csrc/exports
 $(BUILD)/libtripi_vpu.so.$(SOVERSION): $(OBJ_PIC)/tripi_vpu.o csrc/exports/libtripi_vpu.map | $(BUILD)
 	$(call LINK_SHLIB,$(CFLAGS),csrc/exports/libtripi_vpu.map,$(OBJ_PIC)/tripi_vpu.o,-lm)
 
-$(BUILD)/libtripi_vision.so.$(SOVERSION): $(OBJ_PIC)/tripi_vision.o $(OBJ_PIC)/tripi_quant_common.o csrc/exports/libtripi_vision.map $(BUILD)/valhall_vis_bf16.spv $(BUILD)/valhall_vis_i8.spv | $(BUILD)
-	$(call LINK_SHLIB,$(CFLAGS),csrc/exports/libtripi_vision.map,$(OBJ_PIC)/tripi_vision.o $(OBJ_PIC)/tripi_quant_common.o,$(LDFLAGS))
+$(BUILD)/libtripi_vision.so.$(SOVERSION): $(OBJ_PIC)/tripi_vision.o $(OBJ_PIC)/tripi_quant_common.o $(OBJ_PIC)/tripi_executor.o $(OBJ_PIC)/tripi_vk_common.o csrc/exports/libtripi_vision.map $(BUILD)/valhall_vis_bf16.spv $(BUILD)/valhall_vis_i8.spv | $(BUILD)
+	$(call LINK_SHLIB,$(CFLAGS),csrc/exports/libtripi_vision.map,$(OBJ_PIC)/tripi_vision.o $(OBJ_PIC)/tripi_quant_common.o $(OBJ_PIC)/tripi_executor.o $(OBJ_PIC)/tripi_vk_common.o,$(LDFLAGS))
 
 $(BUILD)/libtripi_npu.so.$(SOVERSION): $(OBJ_PIC)/tripi_npu.o $(OBJ_PIC)/tripi_npu_core.o $(OBJ_PIC)/tripi_hash.o csrc/exports/libtripi_npu.map | $(BUILD)
 	$(call LINK_SHLIB,$(CFLAGS),csrc/exports/libtripi_npu.map,$(OBJ_PIC)/tripi_npu.o $(OBJ_PIC)/tripi_npu_core.o $(OBJ_PIC)/tripi_hash.o,-lm -pthread)
@@ -356,11 +356,11 @@ $(BUILD_SAN)/libtripi_vpu.so.$(SOVERSION): $(SAN_PIC)/tripi_vpu.o csrc/exports/l
 $(BUILD_SAN)/libtripi_recall.so.$(SOVERSION): $(SAN_PIC)/tripi_recall.o csrc/exports/libtripi_recall.map | $(BUILD_SAN)
 	$(call LINK_SHLIB,$(SAN_FLAGS),csrc/exports/libtripi_recall.map,$(SAN_PIC)/tripi_recall.o,-ldl -lm -pthread)
 
-$(BUILD_SAN)/libtripi_cix.so.$(SOVERSION): $(SAN_PIC)/tripi_cix.o csrc/exports/libtripi_cix.map | $(BUILD_SAN)
-	$(call LINK_SHLIB,$(SAN_FLAGS),csrc/exports/libtripi_cix.map,$(SAN_PIC)/tripi_cix.o,-lvulkan -ldl -lm -pthread)
+$(BUILD_SAN)/libtripi_cix.so.$(SOVERSION): $(SAN_PIC)/tripi_cix.o $(SAN_PIC)/tripi_vk_common.o csrc/exports/libtripi_cix.map | $(BUILD_SAN)
+	$(call LINK_SHLIB,$(SAN_FLAGS),csrc/exports/libtripi_cix.map,$(SAN_PIC)/tripi_cix.o $(SAN_PIC)/tripi_vk_common.o,-lvulkan -ldl -lm -pthread)
 
-$(BUILD_SAN)/libtripi_vision.so.$(SOVERSION): $(SAN_PIC)/tripi_vision.o csrc/exports/libtripi_vision.map $(BUILD)/valhall_vis_bf16.spv $(BUILD)/valhall_vis_i8.spv | $(BUILD_SAN)
-	$(call LINK_SHLIB,$(SAN_FLAGS),csrc/exports/libtripi_vision.map,$(SAN_PIC)/tripi_vision.o,-lvulkan -ldl -lm -pthread)
+$(BUILD_SAN)/libtripi_vision.so.$(SOVERSION): $(SAN_PIC)/tripi_vision.o $(SAN_PIC)/tripi_executor.o $(SAN_PIC)/tripi_vk_common.o csrc/exports/libtripi_vision.map $(BUILD)/valhall_vis_bf16.spv $(BUILD)/valhall_vis_i8.spv | $(BUILD_SAN)
+	$(call LINK_SHLIB,$(SAN_FLAGS),csrc/exports/libtripi_vision.map,$(SAN_PIC)/tripi_vision.o $(SAN_PIC)/tripi_executor.o $(SAN_PIC)/tripi_vk_common.o,-lvulkan -ldl -lm -pthread)
 
 $(BUILD_SAN)/libtripi_engine.so.$(SOVERSION): $(ENGINE_SAN_OBJS) csrc/exports/libtripi_engine.map $(BUILD_SAN)/libtripi_v2.so $(BUILD_SAN)/libtripi_npu.so | $(BUILD_SAN)
 	$(call LINK_SHLIB,$(SAN_FLAGS),csrc/exports/libtripi_engine.map,$(ENGINE_SAN_OBJS),-L$(BUILD_SAN) $(RPATH_FLAGS) -ltripi_v2 -ltripi_npu -ldl -lm -pthread)

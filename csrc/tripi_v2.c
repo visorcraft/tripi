@@ -10,6 +10,7 @@
 #include "tripi_v2_attn.h"
 #include "tripi_arm_bfmmla.h"
 #include "tripi_cpu_topo.h"
+#include "tripi_executor.h"
 #include "tripi_quant.inc"
 
 #include <pthread.h>
@@ -38,43 +39,27 @@ static inline void *v2_aligned_alloc(size_t nbytes) {
 }
 
 // ============================================================================
-// Persistent 8-Thread Spin-Barrier Pool (pinned to all 8 Cortex-A720 big cores)
+// Persistent 8-Thread Spin-Barrier Pool backed by R8 Shared CPU Executor
 // Caller thread (tid=0, cpu0 @ 2.6 GHz) participates directly alongside 7 workers!
 // ============================================================================
 typedef struct {
-    int initialized;
-    int nt;                             // currently active threads (1..n_spawned)
-    int n_spawned;                      // total threads created (1..V2_MAX_THREADS)
-    int cpu_ids[V2_MAX_THREADS];
-    double cpu_ws[V2_MAX_THREADS];      // cached per-core clock weights
-    double w_pref[V2_MAX_THREADS + 1];  // clock-weighted prefix fractions [0..1]
-    pthread_t threads[V2_MAX_THREADS];
-
-    _Atomic int gen;
-    _Atomic int done_cnt;
-    _Atomic int stop;
-    _Atomic int active_nt;
-    _Atomic int resume_gen;
-    int         worker_parked[V2_MAX_THREADS];
-    V2TaskFn    fn;
-    void       *ctx;
+    int                  initialized;
+    int                  nt;                // currently active threads (1..n_spawned)
+    int                  n_spawned;         // total threads created (1..V2_MAX_THREADS)
+    int                  cpu_ids[V2_MAX_THREADS];
+    TriPiExecutor       *ex;
+    TriPiExecutorAdapter exec_adapter;
 
     /* R1: active per-instance backend context pointers propagated to workers */
-    void       *active_abuf;
-    void       *active_dense;
-    void       *active_moe;
-    void       *active_moe_slots;
-    void       *active_moe_mtp;
-    void       *active_q4;
-    void       *active_q4_slots;
-    void       *active_go;
-    void       *active_e3;
-
-    // Sleep fallback when idle > 15 ms so idle CPU is 0%
-    pthread_mutex_t mu;
-    pthread_cond_t  cv;
-    pthread_cond_t  cv_state;
-    _Atomic int     sleeping;
+    void                *active_abuf;
+    void                *active_dense;
+    void                *active_moe;
+    void                *active_moe_slots;
+    void                *active_moe_mtp;
+    void                *active_q4;
+    void                *active_q4_slots;
+    void                *active_go;
+    void                *active_e3;
 } V2Pool;
 
 static V2Pool P;
@@ -84,12 +69,6 @@ static pthread_mutex_t g_v2_dispatch_mu = PTHREAD_MUTEX_INITIALIZER;
 static void v2_tls_capture_to_pool(void);
 static void v2_tls_restore_from_pool(void);
 
-// Saved caller affinity before pinning worker 0 (mutex-guarded & owner-checked across threads/shutdown)
-static pthread_mutex_t g_v2_aff_mu = PTHREAD_MUTEX_INITIALIZER;
-static cpu_set_t       g_v2_orig_cpus;
-static pthread_t       g_v2_orig_owner;
-static int             g_v2_has_orig_cpus = 0;
-
 static void v2_pin_cpu(int cpu) {
     if (cpu < 0) return;
     cpu_set_t set;
@@ -98,94 +77,19 @@ static void v2_pin_cpu(int cpu) {
     pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
 }
 
-static double v2_cpu_weight(int cpu) {
-    char path[128];
-    snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", cpu);
-    FILE *f = fopen(path, "r");
-    double mhz = 2300.0;
-    if (f) {
-        long khz = 0;
-        if (fscanf(f, "%ld", &khz) == 1 && khz > 0) mhz = (double)khz / 1000.0;
-        fclose(f);
-    }
-    // Slight cluster efficiency bonus for 2.5-2.6 GHz big cluster (cpu0,9,10,11)
-    if (mhz >= 2450.0) mhz *= 1.025;
-    return mhz;
-}
-
 static _Thread_local int v2_in_parallel = 0;
 
-static void v2_recompute_w_pref(int n_active) {
-    double wsum = 0.0;
-    for (int i = 0; i < n_active; i++) wsum += P.cpu_ws[i];
-    if (wsum <= 0.0) wsum = 1.0;
-    P.w_pref[0] = 0.0;
-    double acc = 0.0;
-    for (int i = 0; i < n_active; i++) {
-        acc += P.cpu_ws[i];
-        P.w_pref[i + 1] = acc / wsum;
-    }
-    P.w_pref[n_active] = 1.0;
-}
+typedef struct {
+    V2TaskFn fn;
+    void    *ctx;
+} V2ExecTrampolineCtx;
 
-static void *v2_worker_main(void *arg) {
-    int tid = (int)(intptr_t)arg;
-    v2_pin_cpu(P.cpu_ids[tid]);
-    int my_gen = 0;
-    while (!atomic_load_explicit(&P.stop, memory_order_acquire)) {
-        if (tid >= atomic_load_explicit(&P.active_nt, memory_order_acquire)) {
-            pthread_mutex_lock(&P.mu);
-            P.worker_parked[tid] = 1;
-            pthread_cond_broadcast(&P.cv_state);
-            while (tid >= atomic_load_explicit(&P.active_nt, memory_order_acquire) &&
-                   !atomic_load_explicit(&P.stop, memory_order_acquire)) {
-                pthread_cond_wait(&P.cv, &P.mu);
-            }
-            if (atomic_load_explicit(&P.stop, memory_order_acquire)) {
-                P.worker_parked[tid] = 0;
-                pthread_cond_broadcast(&P.cv_state);
-                pthread_mutex_unlock(&P.mu);
-                return NULL;
-            }
-            my_gen = atomic_load_explicit(&P.resume_gen, memory_order_acquire);
-            P.worker_parked[tid] = 0;
-            pthread_cond_broadcast(&P.cv_state);
-            pthread_mutex_unlock(&P.mu);
-            continue;
-        }
-        int spins = 0;
-        int parked_req = 0;
-        while (atomic_load_explicit(&P.gen, memory_order_acquire) == my_gen) {
-            if (atomic_load_explicit(&P.stop, memory_order_acquire)) return NULL;
-            if (tid >= atomic_load_explicit(&P.active_nt, memory_order_acquire)) {
-                parked_req = 1;
-                break;
-            }
-            if (++spins < 600000) {
-                __asm__ volatile("yield" ::: "memory");
-            } else {
-                pthread_mutex_lock(&P.mu);
-                atomic_fetch_add_explicit(&P.sleeping, 1, memory_order_seq_cst);
-                while (atomic_load_explicit(&P.gen, memory_order_seq_cst) == my_gen &&
-                       !atomic_load_explicit(&P.stop, memory_order_acquire) &&
-                       tid < atomic_load_explicit(&P.active_nt, memory_order_acquire)) {
-                    pthread_cond_wait(&P.cv, &P.mu);
-                }
-                atomic_fetch_sub_explicit(&P.sleeping, 1, memory_order_seq_cst);
-                pthread_mutex_unlock(&P.mu);
-                spins = 0;
-            }
-        }
-        if (parked_req) continue;
-        my_gen = atomic_load_explicit(&P.gen, memory_order_acquire);
-        if (atomic_load_explicit(&P.stop, memory_order_acquire)) return NULL;
-        v2_in_parallel = 1;
-        v2_tls_restore_from_pool();
-        P.fn(tid, P.nt, P.ctx);
-        v2_in_parallel = 0;
-        atomic_fetch_add_explicit(&P.done_cnt, 1, memory_order_release);
-    }
-    return NULL;
+static void v2_exec_trampoline(int tid, int nt, void *arg) {
+    V2ExecTrampolineCtx *tc = (V2ExecTrampolineCtx *)arg;
+    v2_in_parallel = 1;
+    if (tid > 0) v2_tls_restore_from_pool();
+    tc->fn(tid, nt, tc->ctx);
+    v2_in_parallel = 0;
 }
 
 static uint64_t g_v2_par_calls = 0;
@@ -204,50 +108,30 @@ int v2_pool_active_nt(void) {
 }
 
 void v2_parallel(V2TaskFn fn, void *ctx) {
-    if (P.nt <= 1 || v2_in_parallel) {
+    if (!P.initialized || P.nt <= 1 || v2_in_parallel || !P.ex) {
         fn(0, 1, ctx);
         return;
     }
     pthread_mutex_lock(&g_v2_dispatch_mu);
+    if (!P.initialized || P.nt <= 1 || !P.ex) {
+        pthread_mutex_unlock(&g_v2_dispatch_mu);
+        fn(0, 1, ctx);
+        return;
+    }
     g_v2_par_calls++;
     v2_tls_capture_to_pool();
-    P.fn = fn;
-    P.ctx = ctx;
-    atomic_store_explicit(&P.done_cnt, 0, memory_order_relaxed);
-    atomic_fetch_add_explicit(&P.gen, 1, memory_order_seq_cst);
-    if (atomic_load_explicit(&P.sleeping, memory_order_seq_cst) > 0) {
-        pthread_mutex_lock(&P.mu);
-        pthread_cond_broadcast(&P.cv);
-        pthread_mutex_unlock(&P.mu);
-    }
-    // Caller executes tid=0 immediately!
-    v2_in_parallel = 1;
-    fn(0, P.nt, ctx);
-    v2_in_parallel = 0;
-    const int need = P.nt - 1;
-    int wspins = 0;
-    while (atomic_load_explicit(&P.done_cnt, memory_order_acquire) < need) {
-        if (++wspins >= 40000) {
-            if (atomic_load_explicit(&P.sleeping, memory_order_seq_cst) > 0) {
-                pthread_mutex_lock(&P.mu);
-                pthread_cond_broadcast(&P.cv);
-                pthread_mutex_unlock(&P.mu);
-            }
-            wspins = 0;
-        }
-        __asm__ volatile("yield" ::: "memory");
-    }
+    V2ExecTrampolineCtx tctx = { fn, ctx };
+    P.exec_adapter.parallel_fn(P.exec_adapter.ex, v2_exec_trampoline, &tctx);
     pthread_mutex_unlock(&g_v2_dispatch_mu);
 }
 
 static inline void v2_split_range(int tid, int total, int align, int *lo, int *hi) {
-    int units = total / align;
-    int u0 = (int)(units * P.w_pref[tid] + 0.5);
-    int u1 = (int)(units * P.w_pref[tid + 1] + 0.5);
-    if (tid == 0) u0 = 0;
-    if (tid == P.nt - 1) u1 = units;
-    *lo = u0 * align;
-    *hi = (tid == P.nt - 1) ? total : (u1 * align);
+    if (!P.ex || P.nt <= 1) {
+        *lo = 0;
+        *hi = total;
+        return;
+    }
+    P.exec_adapter.split_fn(P.exec_adapter.ex, tid, P.nt, total, align, lo, hi);
 }
 
 int tripi_v2_init_pool(int n_threads, const int *cpu_ids) {
@@ -264,79 +148,39 @@ int tripi_v2_init_pool(int n_threads, const int *cpu_ids) {
     }
     for (int i = 0; i < n_threads; i++) {
         P.cpu_ids[i] = cpu_ids ? cpu_ids[i] : default_cpus[i];
-        P.cpu_ws[i] = v2_cpu_weight(P.cpu_ids[i]);
-    }
-    v2_recompute_w_pref(n_threads);
-
-    pthread_mutex_init(&P.mu, NULL);
-    pthread_cond_init(&P.cv, NULL);
-    pthread_cond_init(&P.cv_state, NULL);
-    atomic_store(&P.gen, 0);
-    atomic_store(&P.done_cnt, 0);
-    atomic_store(&P.stop, 0);
-    atomic_store(&P.active_nt, n_threads);
-    atomic_store(&P.resume_gen, 0);
-    atomic_store(&P.sleeping, 0);
-
-    cpu_set_t saved_cpus;
-    CPU_ZERO(&saved_cpus);
-    if (pthread_getaffinity_np(pthread_self(), sizeof(saved_cpus), &saved_cpus) == 0) {
-        pthread_mutex_lock(&g_v2_aff_mu);
-        g_v2_orig_cpus = saved_cpus;
-        g_v2_orig_owner = pthread_self();
-        g_v2_has_orig_cpus = 1;
-        pthread_mutex_unlock(&g_v2_aff_mu);
     }
 
+    TriPiExecutorConfig cfg;
+    tripi_executor_config_default(&cfg);
+    cfg.n_threads  = n_threads;
+    cfg.cpu_ids    = P.cpu_ids;
+    cfg.spin_limit = 600000;
+    cfg.pin_caller = false;
+
+    P.ex = tripi_executor_create(&cfg);
+    if (!P.ex) {
+        memset(&P, 0, sizeof(P));
+        return -1;
+    }
+    tripi_executor_make_adapter(P.ex, &P.exec_adapter);
     v2_pin_cpu(P.cpu_ids[0]);
-    for (int i = 1; i < n_threads; i++) {
-        if (pthread_create(&P.threads[i], NULL, v2_worker_main, (void *)(intptr_t)i) != 0) {
-            return -1;
-        }
-    }
     P.initialized = 1;
     return 0;
 }
 
 int tripi_v2_set_active_threads(int n_active) {
-    if (!P.initialized) return -1;
+    if (!P.initialized || !P.ex) return -1;
     if (v2_in_parallel) return P.nt;
-    if (n_active < 1) n_active = 1;
-    if (n_active > P.n_spawned) n_active = P.n_spawned;
-    if (n_active == P.nt) return P.nt;
-
-    pthread_mutex_lock(&P.mu);
-    int old_nt = P.nt;
-    v2_recompute_w_pref(n_active);
-    if (n_active > old_nt) {
-        atomic_store_explicit(&P.resume_gen,
-                              atomic_load_explicit(&P.gen, memory_order_seq_cst),
-                              memory_order_release);
+    pthread_mutex_lock(&g_v2_dispatch_mu);
+    if (!P.initialized || !P.ex) {
+        pthread_mutex_unlock(&g_v2_dispatch_mu);
+        return -1;
     }
-    P.nt = n_active;
-    atomic_store_explicit(&P.active_nt, n_active, memory_order_seq_cst);
-    pthread_cond_broadcast(&P.cv);
-    if (n_active < old_nt) {
-        for (;;) {
-            int all_parked = 1;
-            for (int i = n_active; i < old_nt; i++) {
-                if (!P.worker_parked[i]) { all_parked = 0; break; }
-            }
-            if (all_parked) break;
-            pthread_cond_wait(&P.cv_state, &P.mu);
-        }
-    } else {
-        for (;;) {
-            int all_awake = 1;
-            for (int i = old_nt; i < n_active; i++) {
-                if (P.worker_parked[i]) { all_awake = 0; break; }
-            }
-            if (all_awake) break;
-            pthread_cond_wait(&P.cv_state, &P.mu);
-        }
-    }
-    pthread_mutex_unlock(&P.mu);
-    return P.nt;
+    int act = tripi_executor_set_active_threads(P.ex, n_active);
+    if (act > 0) P.nt = act;
+    int ret = P.nt;
+    pthread_mutex_unlock(&g_v2_dispatch_mu);
+    return ret;
 }
 
 int tripi_v2_get_active_threads(void) {
@@ -353,37 +197,26 @@ void tripi_v2_pin_caller(void) {
 }
 
 void tripi_v2_restore_caller_affinity(void) {
-    cpu_set_t restore_set;
-    int do_restore = 0;
-    pthread_mutex_lock(&g_v2_aff_mu);
-    if (g_v2_has_orig_cpus && pthread_equal(pthread_self(), g_v2_orig_owner)) {
-        restore_set = g_v2_orig_cpus;
-        g_v2_has_orig_cpus = 0;
-        do_restore = 1;
+    pthread_mutex_lock(&g_v2_dispatch_mu);
+    if (P.ex) {
+        (void)tripi_executor_restore_caller_affinity(P.ex);
     }
-    pthread_mutex_unlock(&g_v2_aff_mu);
-    if (do_restore) {
-        pthread_setaffinity_np(pthread_self(), sizeof(restore_set), &restore_set);
-    }
+    pthread_mutex_unlock(&g_v2_dispatch_mu);
 }
 
 void tripi_v2_shutdown(void) {
     if (!P.initialized) return;
-    pthread_mutex_lock(&P.mu);
-    atomic_store_explicit(&P.stop, 1, memory_order_release);
-    pthread_cond_broadcast(&P.cv);
-    pthread_mutex_unlock(&P.mu);
-    for (int i = 1; i < P.n_spawned; i++) {
-        pthread_join(P.threads[i], NULL);
-    }
-    pthread_cond_destroy(&P.cv_state);
-    pthread_cond_destroy(&P.cv);
-    pthread_mutex_destroy(&P.mu);
+    pthread_mutex_lock(&g_v2_dispatch_mu);
+    TriPiExecutor *ex = P.ex;
+    P.ex = NULL;
     P.initialized = 0;
-    tripi_v2_restore_caller_affinity();
-    pthread_mutex_lock(&g_v2_aff_mu);
-    g_v2_has_orig_cpus = 0;
-    pthread_mutex_unlock(&g_v2_aff_mu);
+    P.nt = 0;
+    P.n_spawned = 0;
+    memset(&P.exec_adapter, 0, sizeof(P.exec_adapter));
+    pthread_mutex_unlock(&g_v2_dispatch_mu);
+    if (ex) {
+        tripi_executor_destroy(ex);
+    }
 }
 
 // ============================================================================
