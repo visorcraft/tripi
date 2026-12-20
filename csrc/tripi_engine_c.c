@@ -586,7 +586,7 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
 
         TriPiPlacementFingerprint w2_fp;
         tripi_placement_build_fingerprint(
-            eng->info.model_fp[0] ? eng->info.model_fp : eng->cfg.gguf_path,
+            eng->model_fp[0] ? eng->model_fp : eng->cfg.gguf_path,
             (eng->cfg.npu_cache_dir && eng->cfg.npu_cache_dir[0]) ? eng->cfg.npu_cache_dir : "none",
             TRIPI_VERSION, "aipu-panvk", &w2_fp);
 
@@ -595,20 +595,24 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
                           tripi_placement_cache_load(NULL, &w2_fp, &w2_dec) == 0);
 
         TriPiPlacementCandidate pf_c, dec_c;
+        bool pf_known = false, dec_known = false;
         if (w2_cached) {
-            pf_c  = w2_dec.prefill;
-            dec_c = w2_dec.decode_m1;
+            pf_c      = w2_dec.prefill;
+            dec_c     = w2_dec.decode_m1;
+            pf_known  = true;
+            dec_known = true;
         } else {
             bool has_npu_hint = (eng->cfg.npu_policy != TRIPI_POLICY_OFF);
             bool has_gpu_hint = (eng->cfg.gpu_head_policy != TRIPI_POLICY_OFF);
-            tripi_placement_static_lookup(arch, w2_fmt, model_nl_est, has_npu_hint, has_gpu_hint, TRIPI_PHASE_PREFILL, &pf_c);
-            tripi_placement_static_lookup(arch, w2_fmt, model_nl_est, has_npu_hint, has_gpu_hint, TRIPI_PHASE_DECODE,  &dec_c);
+            pf_known  = tripi_placement_static_lookup(arch, w2_fmt, model_nl_est, has_npu_hint, has_gpu_hint, TRIPI_PHASE_PREFILL, &pf_c);
+            dec_known = tripi_placement_static_lookup(arch, w2_fmt, model_nl_est, has_npu_hint, has_gpu_hint, TRIPI_PHASE_DECODE,  &dec_c);
             /* Note: only persist placement cache entries when real non-NULL hardware probe
              * callbacks are executed; static lookup stays read-only so unmeasured entries
              * are never written to ~/.cache/tripi/placement/. */
         }
 
-        if (eng->cfg.npu_policy == TRIPI_POLICY_AUTO && !pf_c.use_npu && !dec_c.use_npu) {
+        if (eng->cfg.npu_policy == TRIPI_POLICY_AUTO &&
+            pf_known && dec_known && !pf_c.use_npu && !dec_c.use_npu) {
             eng->cfg.npu_policy = TRIPI_POLICY_OFF;
         }
         if (eng->cfg.gpu_head_policy == TRIPI_POLICY_AUTO && eng->cfg.gpu_head_frac <= 0.0f) {
