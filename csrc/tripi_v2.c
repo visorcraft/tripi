@@ -11527,15 +11527,37 @@ static inline void v2_f32_row_to_q8_0(const float *x, int K, int8_t *q_out, uint
     }
 }
 
+static inline void v2_f32_row_to_q8_0_f32s(const float *x, int K, int8_t *q_out, float *d_out) {
+    const int nb = K / 32;
+    for (int b = 0; b < nb; b++) {
+        const float *xb = x + (size_t)b * 32;
+        float32x4_t vm = vdupq_n_f32(0.0f);
+        for (int i = 0; i < 32; i += 4) {
+            vm = vmaxq_f32(vm, vabsq_f32(vld1q_f32(xb + i)));
+        }
+        float amax = vmaxvq_f32(vm);
+        float df = amax / 127.0f;
+        float inv = (df > 1e-30f) ? (1.0f / df) : 0.0f;
+        d_out[b] = df;
+        int8_t *qb = q_out + (size_t)b * 32;
+        for (int i = 0; i < 32; i++) {
+            int v = (int)lrintf(xb[i] * inv);
+            if (v > 127) v = 127; else if (v < -127) v = -127;
+            qb[i] = (int8_t)v;
+        }
+    }
+}
+
 typedef struct {
     const uint8_t  *src;
     const uint16_t *bf16_src;
     const int32_t  *row_ids;
-    int             type, n_rows, K, mode; // 0=f32, 1=ggml->q8, 2=bf16->q8
+    int             type, n_rows, K, mode; // 0=f32, 1=ggml->q8(f16s), 2=bf16->q8(f16s), 3=ggml->q8(f32s)
     size_t          rb;
     float          *out_f32;
     int8_t         *out_q;
     uint16_t       *out_d;
+    float          *out_d_f32;
     _Atomic int     err;
 } V2RowConvCtx;
 
@@ -11567,6 +11589,9 @@ static void v2_row_conv_task(int tid, int nt, void *p) {
         } else if (c->mode == 1) {
             tripi_dequant_row(c->src + (size_t)sr * c->rb, c->type, K, tmp);
             v2_f32_row_to_q8_0(tmp, K, c->out_q + (size_t)i * K, c->out_d + (size_t)i * nb);
+        } else if (c->mode == 3) {
+            tripi_dequant_row(c->src + (size_t)sr * c->rb, c->type, K, tmp);
+            v2_f32_row_to_q8_0_f32s(tmp, K, c->out_q + (size_t)i * K, c->out_d_f32 + (size_t)i * nb);
         } else {
             const uint16_t *bs = c->bf16_src + (size_t)sr * K;
             for (int j = 0; j < K; j++) {
@@ -11584,7 +11609,7 @@ int tripi_v2_row_type_supported(int ggml_type, int K) {
 }
 
 void tripi_v2_dequant_rows_f32(const uint8_t *src, int type, const int32_t *row_ids, int n_rows, int K, float *out_f32) {
-    V2RowConvCtx c = { src, NULL, row_ids, type, n_rows, K, 0, tripi_ggml_row_bytes(type, K), out_f32, NULL, NULL, 0 };
+    V2RowConvCtx c = { src, NULL, row_ids, type, n_rows, K, 0, tripi_ggml_row_bytes(type, K), out_f32, NULL, NULL, NULL, 0 };
     if (n_rows >= 32 && P.nt > 1) v2_parallel(v2_row_conv_task, &c);
     else v2_row_conv_task(0, 1, &c);
 }
@@ -11592,7 +11617,16 @@ void tripi_v2_dequant_rows_f32(const uint8_t *src, int type, const int32_t *row_
 int tripi_v2_dequant_rows_to_q8(const uint8_t *src, int type, const int32_t *row_ids, int n_rows, int K, int8_t *out_q, uint16_t *out_d) {
     if (!src || !out_q || !out_d || n_rows <= 0 || K <= 0 || (K % 32) != 0 ||
         !tripi_ggml_row_type_supported(type, K)) return -1;
-    V2RowConvCtx c = { src, NULL, row_ids, type, n_rows, K, 1, tripi_ggml_row_bytes(type, K), NULL, out_q, out_d, 0 };
+    V2RowConvCtx c = { src, NULL, row_ids, type, n_rows, K, 1, tripi_ggml_row_bytes(type, K), NULL, out_q, out_d, NULL, 0 };
+    if (n_rows >= 32 && P.nt > 1) v2_parallel(v2_row_conv_task, &c);
+    else v2_row_conv_task(0, 1, &c);
+    return atomic_load(&c.err);
+}
+
+int tripi_v2_dequant_rows_to_q8_f32s(const uint8_t *src, int type, const int32_t *row_ids, int n_rows, int K, int8_t *out_q, float *out_d) {
+    if (!src || !out_q || !out_d || n_rows <= 0 || K <= 0 || (K % 32) != 0 ||
+        !tripi_ggml_row_type_supported(type, K)) return -1;
+    V2RowConvCtx c = { src, NULL, row_ids, type, n_rows, K, 3, tripi_ggml_row_bytes(type, K), NULL, out_q, NULL, out_d, 0 };
     if (n_rows >= 32 && P.nt > 1) v2_parallel(v2_row_conv_task, &c);
     else v2_row_conv_task(0, 1, &c);
     return atomic_load(&c.err);
@@ -11600,7 +11634,7 @@ int tripi_v2_dequant_rows_to_q8(const uint8_t *src, int type, const int32_t *row
 
 int tripi_v2_bf16_to_q8(const uint16_t *src, const int32_t *row_ids, int n_rows, int K, int8_t *out_q, uint16_t *out_d) {
     if (!src || !out_q || !out_d || n_rows <= 0 || K <= 0 || (K % 32) != 0) return -1;
-    V2RowConvCtx c = { NULL, src, row_ids, 0, n_rows, K, 2, 0, NULL, out_q, out_d, 0 };
+    V2RowConvCtx c = { NULL, src, row_ids, 0, n_rows, K, 2, 0, NULL, out_q, out_d, NULL, 0 };
     if (n_rows >= 32 && P.nt > 1) v2_parallel(v2_row_conv_task, &c);
     else v2_row_conv_task(0, 1, &c);
     return atomic_load(&c.err);

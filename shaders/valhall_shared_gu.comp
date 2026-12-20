@@ -1,16 +1,15 @@
 #version 460
-#extension GL_EXT_shader_16bit_storage : require
-#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_integer_dot_product : require
 
 // TriPi v4.3: Valhall Register-Tiled (M_TILE=8) Shared-Expert Gate + Up Q8_0 Projection.
 // Reuses every coalesced ivec4 weight load across 8 tokens (8x less LPDDR5 weight traffic at M>=8).
+// Uses FP32 block scales to avoid Mali FP16 subnormal flush-to-zero and scale truncation.
 layout(local_size_x = 16) in;
 
 layout(std430, binding = 0) readonly  buffer WgQBuf { ivec4     wg_q[]; };
-layout(std430, binding = 1) readonly  buffer WgSBuf { float16_t wg_s[]; };
+layout(std430, binding = 1) readonly  buffer WgSBuf { float     wg_s[]; };
 layout(std430, binding = 2) readonly  buffer WuQBuf { ivec4     wu_q[]; };
-layout(std430, binding = 3) readonly  buffer WuSBuf { float16_t wu_s[]; };
+layout(std430, binding = 3) readonly  buffer WuSBuf { float     wu_s[]; };
 layout(std430, binding = 4) readonly  buffer XQBuf  { ivec4     x_q[]; };
 layout(std430, binding = 5) readonly  buffer XSBuf  { float     x_s[]; };
 layout(std430, binding = 6) writeonly buffer OutGBuf { float    out_g[]; };

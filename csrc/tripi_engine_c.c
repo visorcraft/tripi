@@ -108,6 +108,7 @@ void tripi_engine_config_default(TriPiEngineConfig *cfg) {
     cfg->quarantine_pct    = 10;
     cfg->npu_policy        = TRIPI_POLICY_AUTO;
     cfg->gpu_head_policy   = TRIPI_POLICY_OFF;
+    cfg->gpu_shared_policy = TRIPI_POLICY_OFF;
     cfg->bounded_kv_policy = TRIPI_POLICY_OFF;
     cfg->eager_npu         = 0;
     cfg->lora_scale        = 1.0f;
@@ -324,6 +325,7 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
     }
     if (!tripi_policy_valid(cfg->npu_policy) ||
         !tripi_policy_valid(cfg->gpu_head_policy) ||
+        !tripi_policy_valid(cfg->gpu_shared_policy) ||
         !tripi_policy_valid(cfg->bounded_kv_policy)) {
         fprintf(stderr, "tripi_engine: invalid TriPiPolicy value (must be -1, 0, or 1)\n");
         return NULL;
@@ -859,6 +861,23 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
         }
     }
 
+    /* W3a/W5b: optional Mali-G720 M=1-only shared-expert offload for MoE & Qwen4.
+     * Activated by explicit gpu_shared_policy == ON, or env TRIPI_GPU_SHARED=1 when policy != OFF
+     * (or explicit TRIPI_GPU_SHARED=1 override when default OFF). */
+    if (!eng->info.has_lora &&
+        (eng->info.family == TRIPI_FAMILY_MOE || eng->info.family == TRIPI_FAMILY_QWEN4)) {
+        const char *gsh_env = getenv("TRIPI_GPU_SHARED");
+        bool want_gsh = (eng->cfg.gpu_shared_policy == TRIPI_POLICY_ON);
+        if (gsh_env && gsh_env[0]) {
+            int ev = atoi(gsh_env);
+            if (ev > 0) want_gsh = true;
+            else if (ev == 0 && eng->cfg.gpu_shared_policy != TRIPI_POLICY_ON) want_gsh = false;
+        }
+        if (want_gsh) {
+            (void)tripi_eng_init_gpu_shared(eng);
+        }
+    }
+
     /* Reflect actual GPU head init result in resolved plan (for non-Gemma families) */
     if (eng->info.family != TRIPI_FAMILY_GEMMA4) {
         eng->plan.gpu_head_enabled = eng->gpu_head.active;
@@ -977,6 +996,7 @@ void tripi_engine_destroy(TriPiEngine *eng) {
         eng->gemma4_runner = NULL;
     }
 
+    tripi_eng_free_gpu_shared(eng);
     if (eng->gpu_head.active) {
         if (eng->gpu_head.shutdown) eng->gpu_head.shutdown();
         if (eng->gpu_head.dl) dlclose(eng->gpu_head.dl);

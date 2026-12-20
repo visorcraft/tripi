@@ -319,6 +319,12 @@ int  tripi_gpu_shared_init(
     const int8_t *wu_q, const uint16_t *wu_s,
     const int8_t *wd_q, const uint16_t *wd_s
 );
+int  tripi_gpu_shared_init_f32s(
+    const char *spv_dir, uint32_t H, uint32_t FF, uint32_t max_M,
+    const int8_t *wg_q, const float *wg_s,
+    const int8_t *wu_q, const float *wu_s,
+    const int8_t *wd_q, const float *wd_s
+);
 int  tripi_gpu_shared_run(
     const float *x_in, const float *row_scale_opt, uint32_t M,
     float *out_y, double *out_ms
@@ -334,6 +340,13 @@ int  tripi_gpu_shared_bank_set_layer(
     const int8_t *wg_q, const uint16_t *wg_s,
     const int8_t *wu_q, const uint16_t *wu_s,
     const int8_t *wd_q, const uint16_t *wd_s,
+    const float *gate_inp_opt
+);
+int  tripi_gpu_shared_bank_set_layer_f32s(
+    uint32_t layer,
+    const int8_t *wg_q, const float *wg_s,
+    const int8_t *wu_q, const float *wu_s,
+    const int8_t *wd_q, const float *wd_s,
     const float *gate_inp_opt
 );
 int  tripi_gpu_shared_bank_submit(int layer, const float *h_in, int M);

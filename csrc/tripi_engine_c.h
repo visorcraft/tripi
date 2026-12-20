@@ -60,6 +60,7 @@ typedef struct {
     /* Signed TriPiPolicy controls (0 = OFF for zero-init safety, -1 = AUTO, 1 = ON) */
     TriPiPolicy npu_policy;
     TriPiPolicy gpu_head_policy;
+    TriPiPolicy gpu_shared_policy; /* Mali-G720 M=1-only shared-expert offload (W3a/W5b) */
     TriPiPolicy bounded_kv_policy;
     int         eager_npu;         /* 0 = lazy init on eligible prefill, 1 = eager at create */
     int         log_plan;          /* 1 = log resolved planner summary at startup */
@@ -205,6 +206,7 @@ typedef struct {
     bool             has_solospec;
     bool             has_zaya_heads;
     bool             has_gpu_head;
+    bool             has_gpu_shared;
     bool             has_stream;
     bool             has_npu;
     bool             has_lora;

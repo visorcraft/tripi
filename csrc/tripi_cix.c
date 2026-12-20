@@ -5774,6 +5774,7 @@ void tripi_shutdown(void) {
         tripi_gpu_attn_free();
         tripi_gpu_anima_attn_free();
         tripi_gpu_shared_free();
+        tripi_gpu_shared_bank_free();
         vkDeviceWaitIdle(S.dev);
         if (S.use_gpu) {
             vkDestroyFence(S.dev, S.fence, NULL);

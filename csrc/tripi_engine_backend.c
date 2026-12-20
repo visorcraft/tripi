@@ -231,6 +231,154 @@ int tripi_eng_init_gpu_head(TriPiEngine *eng, const TriPiGgufTensor *out_t, floa
     return 0;
 }
 
+void tripi_eng_free_gpu_shared(TriPiEngine *eng) {
+    if (!eng) return;
+    GpuSharedState *gs = &eng->gpu_shared;
+    if (gs->active) {
+        if (eng->info.family == TRIPI_FAMILY_MOE) {
+            tripi_v2_moe_set_gpu_shexp(NULL, NULL, 0, 0);
+        } else if (eng->info.family == TRIPI_FAMILY_QWEN4) {
+            tripi_v2_q4_set_gpu_shexp(NULL, NULL, 0, 0);
+        }
+        if (gs->bank_free) gs->bank_free();
+    }
+    if (gs->dl) dlclose(gs->dl);
+    memset(gs, 0, sizeof(*gs));
+    eng->info.has_gpu_shared = false;
+}
+
+/* W3a / W5b: Mali-G720 M=1-only shared-expert offload (MoE and Qwen4).
+ * Uses FP32 block scales (tripi_v2_dequant_rows_to_q8_f32s + tripi_gpu_shared_bank_set_layer_f32s)
+ * to avoid FP16 subnormal flush-to-zero and 10-bit scale truncation (fixes Qwen4 4/48 parity).
+ * Strictly sets min_m = 1, max_m = 1 so prefill (M > 1) and verify stay on CPU/NPU. */
+int tripi_eng_init_gpu_shared(TriPiEngine *eng) {
+    if (!eng) return -1;
+    if (eng->info.family != TRIPI_FAMILY_MOE && eng->info.family != TRIPI_FAMILY_QWEN4) return 0;
+
+    int nl = 0, H = 0, sff = 0;
+    if (eng->info.family == TRIPI_FAMILY_MOE) {
+        nl = eng->moe_spec.nl;
+        H  = eng->moe_spec.H;
+        if (nl <= 0 || nl > 96 || !eng->moe_spec.layers) return 0;
+        sff = eng->moe_spec.layers[0].shexp_ff;
+        if (sff <= 0) return 0;
+        for (int l = 0; l < nl; l++) {
+            const TriPiMoeLayer *L = &eng->moe_spec.layers[l];
+            if (L->shexp_ff != sff || !L->wshexp_gate || !L->wshexp_up || !L->wshexp_down) return 0;
+            if (!tripi_v2_row_type_supported(L->tshexp_gate, H) ||
+                !tripi_v2_row_type_supported(L->tshexp_up, H) ||
+                !tripi_v2_row_type_supported(L->tshexp_down, sff)) return 0;
+        }
+    } else {
+        nl = eng->q4_spec.nl;
+        H  = eng->q4_spec.H;
+        if (nl <= 0 || nl > 96 || !eng->q4_spec.layers) return 0;
+        sff = eng->q4_spec.layers[0].shexp_ff;
+        if (sff <= 0) return 0;
+        for (int l = 0; l < nl; l++) {
+            const TriPiQ4Layer *L = &eng->q4_spec.layers[l];
+            if (L->shexp_ff != sff || !L->wshexp_gate || !L->wshexp_up || !L->wshexp_down) return 0;
+            if (!tripi_v2_row_type_supported(L->tshexp_gate, H) ||
+                !tripi_v2_row_type_supported(L->tshexp_up, H) ||
+                !tripi_v2_row_type_supported(L->tshexp_down, sff)) return 0;
+        }
+    }
+    if ((H % 32) != 0 || (sff % 32) != 0) return 0;
+
+    char sdir_buf[1024];
+    const char *sdir = tripi_resolve_spv_dir(eng->cfg.spv_dir, sdir_buf, sizeof(sdir_buf));
+    if (!sdir) {
+        fprintf(stderr, "tripi_engine: warning: SPIR-V shader dir unavailable, staying on CPU shared-expert\n");
+        return -1;
+    }
+
+    void *dl = tripi_dlopen_lib(NULL, "libtripi_cix.so", RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
+    if (!dl) {
+        fprintf(stderr, "tripi_engine: warning: libtripi_cix.so unavailable (%s), staying on CPU shared-expert\n", dlerror());
+        return -1;
+    }
+
+    GpuSharedState *gs = &eng->gpu_shared;
+    memset(gs, 0, sizeof(*gs));
+    gs->dl                  = dl;
+    gs->bank_init           = (cix_shared_bank_init_fn)dlsym(dl, "tripi_gpu_shared_bank_init");
+    gs->bank_set_layer_f32s = (cix_shared_bank_set_f32s_fn)dlsym(dl, "tripi_gpu_shared_bank_set_layer_f32s");
+    gs->bank_submit         = (cix_shared_bank_submit_fn)dlsym(dl, "tripi_gpu_shared_bank_submit");
+    gs->bank_wait_add       = (cix_shared_bank_wait_add_fn)dlsym(dl, "tripi_gpu_shared_bank_wait_add");
+    gs->bank_free           = (cix_shared_bank_free_fn)dlsym(dl, "tripi_gpu_shared_bank_free");
+    if (!gs->bank_init || !gs->bank_set_layer_f32s || !gs->bank_submit || !gs->bank_wait_add || !gs->bank_free) {
+        dlclose(dl);
+        memset(gs, 0, sizeof(*gs));
+        return -1;
+    }
+
+    /* M=1 ONLY: allocate activation scratch for max_M = 1 so prefill/verify never touch GPU shared bank */
+    if (gs->bank_init(sdir, (uint32_t)nl, (uint32_t)H, (uint32_t)sff, 1u) != 0) {
+        dlclose(dl);
+        memset(gs, 0, sizeof(*gs));
+        return -1;
+    }
+
+    int8_t *wg_q = (int8_t *)tripi_eng_aligned64_alloc((size_t)sff * (size_t)H);
+    float  *wg_s = (float  *)tripi_eng_aligned64_alloc((size_t)sff * (size_t)(H / 32) * sizeof(float));
+    int8_t *wu_q = (int8_t *)tripi_eng_aligned64_alloc((size_t)sff * (size_t)H);
+    float  *wu_s = (float  *)tripi_eng_aligned64_alloc((size_t)sff * (size_t)(H / 32) * sizeof(float));
+    int8_t *wd_q = (int8_t *)tripi_eng_aligned64_alloc((size_t)H * (size_t)sff);
+    float  *wd_s = (float  *)tripi_eng_aligned64_alloc((size_t)H * (size_t)(sff / 32) * sizeof(float));
+    if (!wg_q || !wg_s || !wu_q || !wu_s || !wd_q || !wd_s) {
+        free(wg_q); free(wg_s); free(wu_q); free(wu_s); free(wd_q); free(wd_s);
+        gs->bank_free();
+        dlclose(dl);
+        memset(gs, 0, sizeof(*gs));
+        return -1;
+    }
+
+    int rc = 0;
+    for (int l = 0; l < nl; l++) {
+        const uint8_t *sg_p, *su_p, *sd_p;
+        int sg_t, su_t, sd_t;
+        const float *ginp;
+        if (eng->info.family == TRIPI_FAMILY_MOE) {
+            const TriPiMoeLayer *L = &eng->moe_spec.layers[l];
+            sg_p = L->wshexp_gate; sg_t = L->tshexp_gate;
+            su_p = L->wshexp_up;   su_t = L->tshexp_up;
+            sd_p = L->wshexp_down; sd_t = L->tshexp_down;
+            ginp = L->shexp_gate_inp;
+        } else {
+            const TriPiQ4Layer *L = &eng->q4_spec.layers[l];
+            sg_p = L->wshexp_gate; sg_t = L->tshexp_gate;
+            su_p = L->wshexp_up;   su_t = L->tshexp_up;
+            sd_p = L->wshexp_down; sd_t = L->tshexp_down;
+            ginp = L->shexp_gate_inp;
+        }
+        if (tripi_v2_dequant_rows_to_q8_f32s(sg_p, sg_t, NULL, sff, H,   wg_q, wg_s) != 0 ||
+            tripi_v2_dequant_rows_to_q8_f32s(su_p, su_t, NULL, sff, H,   wu_q, wu_s) != 0 ||
+            tripi_v2_dequant_rows_to_q8_f32s(sd_p, sd_t, NULL, H,   sff, wd_q, wd_s) != 0 ||
+            gs->bank_set_layer_f32s((uint32_t)l, wg_q, wg_s, wu_q, wu_s, wd_q, wd_s, ginp) != 0) {
+            rc = -1;
+            break;
+        }
+    }
+    free(wg_q); free(wg_s); free(wu_q); free(wu_s); free(wd_q); free(wd_s);
+
+    if (rc != 0) {
+        gs->bank_free();
+        dlclose(dl);
+        memset(gs, 0, sizeof(*gs));
+        return -1;
+    }
+
+    /* Wire strictly for M=1 decode (min_m=1, max_m=1); prefill & verify remain on CPU/NPU. */
+    if (eng->info.family == TRIPI_FAMILY_MOE) {
+        tripi_v2_moe_set_gpu_shexp(gs->bank_submit, gs->bank_wait_add, 1, 1);
+    } else {
+        tripi_v2_q4_set_gpu_shexp(gs->bank_submit, gs->bank_wait_add, 1, 1);
+    }
+    gs->active = true;
+    eng->info.has_gpu_shared = true;
+    return 0;
+}
+
 bool tripi_eng_arch_supports_tnpu_moe(const char *arch) {
     if (!arch) return false;
     return (strcmp(arch, "qwen3moe") == 0 ||
