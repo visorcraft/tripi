@@ -1208,6 +1208,7 @@ void tripi_engine_destroy(TriPiEngine *eng) {
 
 void tripi_engine_info(const TriPiEngine *eng, TriPiEngineInfo *out) {
     if (!eng || !out) return;
+    tripi_eng_bind_ctx(eng);
     *out = eng->info;
 }
 bool tripi_engine_stream_stats(const TriPiEngine *eng, TriPiStreamStats *out) {

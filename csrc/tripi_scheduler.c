@@ -2507,6 +2507,12 @@ static void sched_step_pixellm_batch(TriPiScheduler *s) {
  * ============================================================================ */
 static void *scheduler_main(void *arg) {
     TriPiScheduler *s = (TriPiScheduler *)arg;
+    /* Bind engine's R1 thread-local backend contexts on the scheduler worker thread
+     * before any direct backend_slot_* / disk checkpoint calls. */
+    if (s->eng) {
+        TriPiEngineInfo w_info;
+        tripi_engine_info(s->eng, &w_info);
+    }
     /* Scheduler thread executes tid=0 of the A720 v2 pool; pin it directly to P.cpu_ids[0]. */
     tripi_v2_pin_caller();
     for (;;) {
