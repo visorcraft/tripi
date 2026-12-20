@@ -2,6 +2,7 @@
 #include "tripi_cix.h"
 #include "tripi_cpu_topo.h"
 #include "tripi_paths.h"
+#include "tripi_vk_common.h"
 
 #include <arm_neon.h>
 #include <limits.h>
@@ -18,8 +19,11 @@
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 
-#define VK_CHECK_RET(x) do { VkResult _r = (x); if (_r) { fprintf(stderr, "[tripi_hetero] VK ERR %d at line %d\n", _r, __LINE__); return -1; } } while (0)
-#define VK_CHECK_ABT(x) do { VkResult _r = (x); if (_r) { fprintf(stderr, "[tripi_hetero] VK ERR %d at line %d\n", _r, __LINE__); abort(); } } while (0)
+static void cix_vk_log(TriPiVkStatus st, VkResult vr, const char *op, int line) {
+    fprintf(stderr, "[tripi_hetero] VK ERR %s (VkResult=%d) in %s at line %d\n",
+            tripi_vk_status_str(st), (int)vr, op, line);
+}
+#define VK_CHECK_RET(x) do { VkResult _r = (x); if (_r != VK_SUCCESS) { cix_vk_log(TRIPI_VK_ERR_VK_CALL, _r, #x, __LINE__); return -1; } } while (0)
 
 static inline double now_s(void) {
     struct timespec ts;
@@ -838,59 +842,160 @@ static struct {
 } S;
 
 // =========================================================================
-// Vulkan helpers
+// Vulkan helpers (R8 TriPiVkCommon error propagation, zero library abort())
 // =========================================================================
-static VBuf mk_vbuf(size_t sz) {
-    VBuf b = {0}; b.sz = sz;
-    VkBufferCreateInfo bi = { .sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size=sz, .usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT };
-    VK_CHECK_ABT(vkCreateBuffer(S.dev, &bi, NULL, &b.buf));
-    VkMemoryRequirements req; vkGetBufferMemoryRequirements(S.dev, b.buf, &req);
-    VkMemoryAllocateInfo ai = { .sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize=req.size, .memoryTypeIndex=1 };
-    VK_CHECK_ABT(vkAllocateMemory(S.dev, &ai, NULL, &b.mem));
-    VK_CHECK_ABT(vkBindBufferMemory(S.dev, b.buf, b.mem, 0));
-    VK_CHECK_ABT(vkMapMemory(S.dev, b.mem, 0, sz, 0, &b.map));
-    return b;
+static void free_vbuf(VBuf *b) {
+    if (!b) return;
+    if (S.dev) {
+        if (b->mem) {
+            if (b->map) vkUnmapMemory(S.dev, b->mem);
+            vkFreeMemory(S.dev, b->mem, NULL);
+        }
+        if (b->buf) vkDestroyBuffer(S.dev, b->buf, NULL);
+    }
+    memset(b, 0, sizeof(*b));
 }
 
-static VPipe mk_vpipe(const char *spv_path, int n_bind, VBuf **arr, uint32_t pc_bytes) {
+static void free_vpipe(VPipe *p) {
+    if (!p) return;
+    if (S.dev) {
+        if (p->pipe) vkDestroyPipeline(S.dev, p->pipe, NULL);
+        if (p->sm)   vkDestroyShaderModule(S.dev, p->sm, NULL);
+        if (p->pl)   vkDestroyPipelineLayout(S.dev, p->pl, NULL);
+        if (p->dsl)  vkDestroyDescriptorSetLayout(S.dev, p->dsl, NULL);
+    }
+    memset(p, 0, sizeof(*p));
+}
+
+static TriPiVkStatus mk_vbuf(size_t sz, VBuf *out, TriPiVkError *err) {
+    tripi_vk_err_clear(err);
+    if (!out || sz == 0 || !S.dev) {
+        if (err) {
+            err->code = TRIPI_VK_ERR_INVALID_ARG;
+            snprintf(err->msg, sizeof(err->msg), "mk_vbuf: invalid args (sz=%zu)", sz);
+        }
+        return TRIPI_VK_ERR_INVALID_ARG;
+    }
+    VBuf b = {0};
+    b.sz = sz;
+    VkBufferCreateInfo bi = { .sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size=sz, .usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT };
+    VkResult vr = vkCreateBuffer(S.dev, &bi, NULL, &b.buf);
+    if (vr != VK_SUCCESS) {
+        cix_vk_log(TRIPI_VK_ERR_VK_CALL, vr, "vkCreateBuffer", __LINE__);
+        if (err) { err->code = TRIPI_VK_ERR_VK_CALL; err->vk_result = (int32_t)vr; snprintf(err->msg, sizeof(err->msg), "vkCreateBuffer(%zu) failed (%d)", sz, (int)vr); }
+        return TRIPI_VK_ERR_VK_CALL;
+    }
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(S.dev, b.buf, &req);
+    VkMemoryAllocateInfo ai = { .sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize=req.size, .memoryTypeIndex=1 };
+    vr = vkAllocateMemory(S.dev, &ai, NULL, &b.mem);
+    if (vr != VK_SUCCESS) {
+        cix_vk_log(TRIPI_VK_ERR_OOM, vr, "vkAllocateMemory", __LINE__);
+        free_vbuf(&b);
+        if (err) { err->code = TRIPI_VK_ERR_OOM; err->vk_result = (int32_t)vr; snprintf(err->msg, sizeof(err->msg), "vkAllocateMemory(%zu) failed (%d)", (size_t)req.size, (int)vr); }
+        return TRIPI_VK_ERR_OOM;
+    }
+    vr = vkBindBufferMemory(S.dev, b.buf, b.mem, 0);
+    if (vr != VK_SUCCESS) {
+        cix_vk_log(TRIPI_VK_ERR_VK_CALL, vr, "vkBindBufferMemory", __LINE__);
+        free_vbuf(&b);
+        if (err) { err->code = TRIPI_VK_ERR_VK_CALL; err->vk_result = (int32_t)vr; snprintf(err->msg, sizeof(err->msg), "vkBindBufferMemory failed (%d)", (int)vr); }
+        return TRIPI_VK_ERR_VK_CALL;
+    }
+    vr = vkMapMemory(S.dev, b.mem, 0, sz, 0, &b.map);
+    if (vr != VK_SUCCESS) {
+        cix_vk_log(TRIPI_VK_ERR_MAP_FAILED, vr, "vkMapMemory", __LINE__);
+        free_vbuf(&b);
+        if (err) { err->code = TRIPI_VK_ERR_MAP_FAILED; err->vk_result = (int32_t)vr; snprintf(err->msg, sizeof(err->msg), "vkMapMemory(%zu) failed (%d)", sz, (int)vr); }
+        return TRIPI_VK_ERR_MAP_FAILED;
+    }
+    *out = b;
+    return TRIPI_VK_OK;
+}
+
+static TriPiVkStatus mk_vpipe(const char *spv_path, int n_bind, VBuf **arr, uint32_t pc_bytes,
+                              VPipe *out, TriPiVkError *err) {
+    tripi_vk_err_clear(err);
+    if (!out || !spv_path || n_bind < 0 || n_bind > 8 || !S.dev) {
+        if (err) {
+            err->code = TRIPI_VK_ERR_INVALID_ARG;
+            snprintf(err->msg, sizeof(err->msg), "mk_vpipe: invalid args");
+        }
+        return TRIPI_VK_ERR_INVALID_ARG;
+    }
+    uint32_t *code = NULL;
+    size_t len = 0;
+    TriPiVkStatus st = tripi_vk_load_spv_file(spv_path, &code, &len, err);
+    if (st != TRIPI_VK_OK) {
+        fprintf(stderr, "[tripi_hetero] SPIR-V load failed (%s): %s\n",
+                tripi_vk_status_str(st), err ? err->msg : spv_path);
+        return st;
+    }
+
     VPipe p = {0};
     VkDescriptorSetLayoutBinding bs[8] = {0};
     for (int i = 0; i < n_bind; i++) {
-        bs[i].binding = i; bs[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        bs[i].binding = (uint32_t)i; bs[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         bs[i].descriptorCount = 1; bs[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     }
-    VkDescriptorSetLayoutCreateInfo dci = { .sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount=n_bind, .pBindings=bs };
-    VK_CHECK_ABT(vkCreateDescriptorSetLayout(S.dev, &dci, NULL, &p.dsl));
+    VkDescriptorSetLayoutCreateInfo dci = { .sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount=(uint32_t)n_bind, .pBindings=bs };
+    VkResult vr = vkCreateDescriptorSetLayout(S.dev, &dci, NULL, &p.dsl);
+    if (vr != VK_SUCCESS) {
+        free(code);
+        cix_vk_log(TRIPI_VK_ERR_PIPELINE, vr, "vkCreateDescriptorSetLayout", __LINE__);
+        if (err) { err->code = TRIPI_VK_ERR_PIPELINE; err->vk_result = (int32_t)vr; snprintf(err->msg, sizeof(err->msg), "vkCreateDescriptorSetLayout failed (%d)", (int)vr); }
+        return TRIPI_VK_ERR_PIPELINE;
+    }
     VkPushConstantRange pcr = { .stageFlags=VK_SHADER_STAGE_COMPUTE_BIT, .offset=0, .size=pc_bytes };
     VkPipelineLayoutCreateInfo lci = { .sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount=1, .pSetLayouts=&p.dsl, .pushConstantRangeCount=1, .pPushConstantRanges=&pcr };
-    VK_CHECK_ABT(vkCreatePipelineLayout(S.dev, &lci, NULL, &p.pl));
+    vr = vkCreatePipelineLayout(S.dev, &lci, NULL, &p.pl);
+    if (vr != VK_SUCCESS) {
+        free(code);
+        free_vpipe(&p);
+        cix_vk_log(TRIPI_VK_ERR_PIPELINE, vr, "vkCreatePipelineLayout", __LINE__);
+        if (err) { err->code = TRIPI_VK_ERR_PIPELINE; err->vk_result = (int32_t)vr; snprintf(err->msg, sizeof(err->msg), "vkCreatePipelineLayout failed (%d)", (int)vr); }
+        return TRIPI_VK_ERR_PIPELINE;
+    }
 
-    FILE *f = fopen(spv_path, "rb");
-    if (!f) { fprintf(stderr, "[tripi_hetero] cannot open %s\n", spv_path); abort(); }
-    fseek(f, 0, SEEK_END); size_t len = ftell(f); rewind(f);
-    uint32_t *code = malloc(len);
-    if (fread(code, 1, len, f) != len) { fprintf(stderr, "[tripi_hetero] short read %s\n", spv_path); abort(); }
-    fclose(f);
     VkShaderModuleCreateInfo smci = { .sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize=len, .pCode=code };
-    VK_CHECK_ABT(vkCreateShaderModule(S.dev, &smci, NULL, &p.sm));
+    vr = vkCreateShaderModule(S.dev, &smci, NULL, &p.sm);
     free(code);
+    if (vr != VK_SUCCESS) {
+        free_vpipe(&p);
+        cix_vk_log(TRIPI_VK_ERR_PIPELINE, vr, "vkCreateShaderModule", __LINE__);
+        if (err) { err->code = TRIPI_VK_ERR_PIPELINE; err->vk_result = (int32_t)vr; snprintf(err->msg, sizeof(err->msg), "vkCreateShaderModule(%s) failed (%d)", spv_path, (int)vr); }
+        return TRIPI_VK_ERR_PIPELINE;
+    }
 
     VkComputePipelineCreateInfo pci = { .sType=VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
         .stage = { .sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage=VK_SHADER_STAGE_COMPUTE_BIT, .module=p.sm, .pName="main" },
         .layout = p.pl };
-    VK_CHECK_ABT(vkCreateComputePipelines(S.dev, VK_NULL_HANDLE, 1, &pci, NULL, &p.pipe));
+    vr = vkCreateComputePipelines(S.dev, VK_NULL_HANDLE, 1, &pci, NULL, &p.pipe);
+    if (vr != VK_SUCCESS) {
+        free_vpipe(&p);
+        cix_vk_log(TRIPI_VK_ERR_PIPELINE, vr, "vkCreateComputePipelines", __LINE__);
+        if (err) { err->code = TRIPI_VK_ERR_PIPELINE; err->vk_result = (int32_t)vr; snprintf(err->msg, sizeof(err->msg), "vkCreateComputePipelines(%s) failed (%d)", spv_path, (int)vr); }
+        return TRIPI_VK_ERR_PIPELINE;
+    }
 
     VkDescriptorSetAllocateInfo dsai = { .sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool=S.dpool, .descriptorSetCount=1, .pSetLayouts=&p.dsl };
-    VK_CHECK_ABT(vkAllocateDescriptorSets(S.dev, &dsai, &p.ds));
+    vr = vkAllocateDescriptorSets(S.dev, &dsai, &p.ds);
+    if (vr != VK_SUCCESS) {
+        free_vpipe(&p);
+        cix_vk_log(TRIPI_VK_ERR_PIPELINE, vr, "vkAllocateDescriptorSets", __LINE__);
+        if (err) { err->code = TRIPI_VK_ERR_PIPELINE; err->vk_result = (int32_t)vr; snprintf(err->msg, sizeof(err->msg), "vkAllocateDescriptorSets failed (%d)", (int)vr); }
+        return TRIPI_VK_ERR_PIPELINE;
+    }
 
     VkDescriptorBufferInfo bis[8]; VkWriteDescriptorSet ws[8] = {0};
     for (int i = 0; i < n_bind; i++) {
         bis[i] = (VkDescriptorBufferInfo){ .buffer=arr[i]->buf, .offset=0, .range=arr[i]->sz };
         ws[i] = (VkWriteDescriptorSet){ .sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet=p.ds, .dstBinding=i, .descriptorCount=1, .descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo=&bis[i] };
+            .dstSet=p.ds, .dstBinding=(uint32_t)i, .descriptorCount=1, .descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo=&bis[i] };
     }
-    vkUpdateDescriptorSets(S.dev, n_bind, ws, 0, NULL);
-    return p;
+    vkUpdateDescriptorSets(S.dev, (uint32_t)n_bind, ws, 0, NULL);
+    *out = p;
+    return TRIPI_VK_OK;
 }
 
 static int ensure_vk_init(void) {
@@ -898,16 +1003,46 @@ static int ensure_vk_init(void) {
     VkApplicationInfo app = { .sType=VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion=VK_API_VERSION_1_3 };
     VkInstanceCreateInfo ici = { .sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo=&app };
     VK_CHECK_RET(vkCreateInstance(&ici, NULL, &S.inst));
-    uint32_t nd = 0; vkEnumeratePhysicalDevices(S.inst, &nd, NULL);
-    VkPhysicalDevice devs[8]; vkEnumeratePhysicalDevices(S.inst, &nd, devs);
+    uint32_t nd = 0;
+    VkResult vr = vkEnumeratePhysicalDevices(S.inst, &nd, NULL);
+    if (vr != VK_SUCCESS || nd == 0) {
+        cix_vk_log(TRIPI_VK_ERR_NO_DEVICE, vr, "vkEnumeratePhysicalDevices", __LINE__);
+        vkDestroyInstance(S.inst, NULL);
+        S.inst = VK_NULL_HANDLE;
+        return -2;
+    }
+    if (nd > 8) nd = 8;
+    VkPhysicalDevice devs[8];
+    vr = vkEnumeratePhysicalDevices(S.inst, &nd, devs);
+    if (vr != VK_SUCCESS || nd == 0) {
+        cix_vk_log(TRIPI_VK_ERR_NO_DEVICE, vr, "vkEnumeratePhysicalDevices", __LINE__);
+        vkDestroyInstance(S.inst, NULL);
+        S.inst = VK_NULL_HANDLE;
+        return -2;
+    }
+    S.phys = VK_NULL_HANDLE;
     for (uint32_t i = 0; i < nd; i++) {
         VkPhysicalDeviceProperties p; vkGetPhysicalDeviceProperties(devs[i], &p);
         if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) { S.phys = devs[i]; break; }
     }
-    if (!S.phys) return -2;
+    if (!S.phys) {
+        cix_vk_log(TRIPI_VK_ERR_NO_DEVICE, VK_SUCCESS, "integrated GPU lookup", __LINE__);
+        vkDestroyInstance(S.inst, NULL);
+        S.inst = VK_NULL_HANDLE;
+        return -2;
+    }
     uint32_t nq = 0; vkGetPhysicalDeviceQueueFamilyProperties(S.phys, &nq, NULL);
+    if (nq > 8) nq = 8;
     VkQueueFamilyProperties qps[8]; vkGetPhysicalDeviceQueueFamilyProperties(S.phys, &nq, qps);
-    for (uint32_t i = 0; i < nq; i++) if (qps[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { S.qf = i; break; }
+    int found_q = 0;
+    for (uint32_t i = 0; i < nq; i++) if (qps[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { S.qf = i; found_q = 1; break; }
+    if (!found_q) {
+        cix_vk_log(TRIPI_VK_ERR_NO_QUEUE, VK_SUCCESS, "compute queue lookup", __LINE__);
+        vkDestroyInstance(S.inst, NULL);
+        S.inst = VK_NULL_HANDLE;
+        S.phys = VK_NULL_HANDLE;
+        return -2;
+    }
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = { .sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex=S.qf, .queueCount=1, .pQueuePriorities=&prio };
     VkPhysicalDeviceVulkan13Features qf13 = { .sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
@@ -921,13 +1056,35 @@ static int ensure_vk_init(void) {
     VkPhysicalDeviceVulkan11Features f11 = { .sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext=&f12, .storageBuffer16BitAccess=qf11.storageBuffer16BitAccess };
     VkPhysicalDeviceFeatures2 f2 = { .sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext=&f11 };
     VkDeviceCreateInfo dci = { .sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext=&f2, .queueCreateInfoCount=1, .pQueueCreateInfos=&qci };
-    VK_CHECK_RET(vkCreateDevice(S.phys, &dci, NULL, &S.dev));
+    vr = vkCreateDevice(S.phys, &dci, NULL, &S.dev);
+    if (vr != VK_SUCCESS) {
+        cix_vk_log(TRIPI_VK_ERR_VK_CALL, vr, "vkCreateDevice", __LINE__);
+        vkDestroyInstance(S.inst, NULL);
+        S.inst = VK_NULL_HANDLE;
+        S.phys = VK_NULL_HANDLE;
+        return -1;
+    }
     vkGetDeviceQueue(S.dev, S.qf, 0, &S.q);
     VkCommandPoolCreateInfo cpci = { .sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex=S.qf, .flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT };
-    VK_CHECK_RET(vkCreateCommandPool(S.dev, &cpci, NULL, &S.pool));
+    vr = vkCreateCommandPool(S.dev, &cpci, NULL, &S.pool);
+    if (vr != VK_SUCCESS) {
+        cix_vk_log(TRIPI_VK_ERR_VK_CALL, vr, "vkCreateCommandPool", __LINE__);
+        vkDestroyDevice(S.dev, NULL);
+        vkDestroyInstance(S.inst, NULL);
+        S.dev = VK_NULL_HANDLE; S.inst = VK_NULL_HANDLE; S.phys = VK_NULL_HANDLE;
+        return -1;
+    }
     VkDescriptorPoolSize dps = { .type=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount=256 };
     VkDescriptorPoolCreateInfo dpci = { .sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets=64, .poolSizeCount=1, .pPoolSizes=&dps };
-    VK_CHECK_RET(vkCreateDescriptorPool(S.dev, &dpci, NULL, &S.dpool));
+    vr = vkCreateDescriptorPool(S.dev, &dpci, NULL, &S.dpool);
+    if (vr != VK_SUCCESS) {
+        cix_vk_log(TRIPI_VK_ERR_VK_CALL, vr, "vkCreateDescriptorPool", __LINE__);
+        vkDestroyCommandPool(S.dev, S.pool, NULL);
+        vkDestroyDevice(S.dev, NULL);
+        vkDestroyInstance(S.inst, NULL);
+        S.pool = VK_NULL_HANDLE; S.dev = VK_NULL_HANDLE; S.inst = VK_NULL_HANDLE; S.phys = VK_NULL_HANDLE;
+        return -1;
+    }
     S.vk_ready = 1;
     return 0;
 }
@@ -3082,7 +3239,12 @@ static void worker_run_chain(WorkerState *w) {
                     *gflag = 0;
                     dsb_sy();
                     VkSubmitInfo sbi = { .sType=VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount=1, .pCommandBuffers=&S.gc_cur_cbs[s] };
-                    VK_CHECK_ABT(vkQueueSubmit(S.q, 1, &sbi, S.gc_use_fence ? S.gc_fence : VK_NULL_HANDLE));
+                    VkResult svr = vkQueueSubmit(S.q, 1, &sbi, S.gc_use_fence ? S.gc_fence : VK_NULL_HANDLE);
+                    if (svr != VK_SUCCESS) {
+                        cix_vk_log(TRIPI_VK_ERR_VK_CALL, svr, "vkQueueSubmit(chain)", __LINE__);
+                        use_gc = 0;
+                        __atomic_store_n(&S.chain_gpu_ready, 1, __ATOMIC_RELEASE);
+                    }
                     t_sub0 = now_s();
                     S.chain_stats.gpu_submit_ms += (t_sub0 - tc0) * 1e3;
                 }
@@ -3102,7 +3264,8 @@ static void worker_run_chain(WorkerState *w) {
                 } else {
                     if (S.gc_use_fence) {
                         while (vkGetFenceStatus(S.dev, S.gc_fence) == VK_NOT_READY) {}
-                        VK_CHECK_ABT(vkResetFences(S.dev, 1, &S.gc_fence));
+                        VkResult rvr = vkResetFences(S.dev, 1, &S.gc_fence);
+                        if (rvr != VK_SUCCESS) cix_vk_log(TRIPI_VK_ERR_VK_CALL, rvr, "vkResetFences(chain)", __LINE__);
                     } else {
                         volatile uint32_t *gflag = (volatile uint32_t *)S.gc_flag.map;
                         uint32_t want = (uint32_t)(s + 1);
@@ -4388,19 +4551,23 @@ static int init_gpu_head(const char *spv_dir, int K,
     int rc = ensure_vk_init();
     if (rc != 0) return rc;
 
+    TriPiVkError vk_err;
     if (is_q4 == 2) {
         // Valhall subgroupBroadcast Q4_g128 LM Head + coherent flag spin (M=1..12!)
         int n_g128 = K / 128, n_g256 = K / 256;
         uint32_t n_quad = (gpu_buf_N + 3) & ~3u;
-        S.b_wq    = mk_vbuf((size_t)n_quad * (K / 2));
-        S.b_ws    = mk_vbuf((size_t)n_quad * n_g128 * 2);
-        S.b_xq    = mk_vbuf((size_t)12 * K);
-        S.b_xs    = mk_vbuf((size_t)12 * n_g128 * 8);
-        S.b_omax  = mk_vbuf((size_t)12 * S.gpu_max_nsg * 4);
-        S.b_oid   = mk_vbuf((size_t)12 * S.gpu_max_nsg * 4);
-        S.b_fmax  = mk_vbuf(64);
-        S.b_fid   = mk_vbuf(64);
-        S.b_hflag = mk_vbuf(64);
+        if (mk_vbuf((size_t)n_quad * (K / 2),       &S.b_wq,    &vk_err) != TRIPI_VK_OK ||
+            mk_vbuf((size_t)n_quad * n_g128 * 2,    &S.b_ws,    &vk_err) != TRIPI_VK_OK ||
+            mk_vbuf((size_t)12 * K,                 &S.b_xq,    &vk_err) != TRIPI_VK_OK ||
+            mk_vbuf((size_t)12 * n_g128 * 8,        &S.b_xs,    &vk_err) != TRIPI_VK_OK ||
+            mk_vbuf((size_t)12 * S.gpu_max_nsg * 4, &S.b_omax,  &vk_err) != TRIPI_VK_OK ||
+            mk_vbuf((size_t)12 * S.gpu_max_nsg * 4, &S.b_oid,   &vk_err) != TRIPI_VK_OK ||
+            mk_vbuf(64,                             &S.b_fmax,  &vk_err) != TRIPI_VK_OK ||
+            mk_vbuf(64,                             &S.b_fid,   &vk_err) != TRIPI_VK_OK ||
+            mk_vbuf(64,                             &S.b_hflag, &vk_err) != TRIPI_VK_OK) {
+            fprintf(stderr, "[tripi_hetero] head Q4_g128 buffer alloc failed: %s\n", vk_err.msg);
+            return -1;
+        }
         *(uint32_t *)S.b_hflag.map = 0;
 
         // Unpack exact CPU-packed Q4_g128 (w0 = [n_quad/4, K/256, 528B]) -> coalesced Valhall layout!
@@ -4459,9 +4626,12 @@ static int init_gpu_head(const char *spv_dir, int K,
         VBuf *gb[6] = { &S.b_wq, &S.b_ws, &S.b_xq, &S.b_xs, &S.b_omax, &S.b_oid };
         VBuf *rb[4] = { &S.b_omax, &S.b_oid, &S.b_fmax, &S.b_fid };
         VBuf *nb_a[1] = { &S.b_hflag };
-        S.pipe_m8   = mk_vpipe(p8, 6, gb, 24);
-        S.pipe_red  = mk_vpipe(pr, 4, rb, 8);
-        S.pipe_hnop = mk_vpipe(pn, 1, nb_a, 4);
+        if (mk_vpipe(p8, 6, gb,   24, &S.pipe_m8,   &vk_err) != TRIPI_VK_OK ||
+            mk_vpipe(pr, 4, rb,    8, &S.pipe_red,  &vk_err) != TRIPI_VK_OK ||
+            mk_vpipe(pn, 1, nb_a,  4, &S.pipe_hnop, &vk_err) != TRIPI_VK_OK) {
+            fprintf(stderr, "[tripi_hetero] head Q4_g128 pipeline init failed: %s\n", vk_err.msg);
+            return -1;
+        }
 
         VkFenceCreateInfo fci = { .sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
         VK_CHECK_RET(vkCreateFence(S.dev, &fci, NULL, &S.fence));
@@ -4518,10 +4688,13 @@ static int init_gpu_head(const char *spv_dir, int K,
     }
 
     if (is_q4) {
-        S.b_wq = mk_vbuf((size_t)gpu_buf_N * (K / 2));
-        S.b_ws = mk_vbuf((size_t)gpu_buf_N * S.head_nb * 4);
-        S.b_xq = mk_vbuf((size_t)8 * K);
-        S.b_xs = mk_vbuf((size_t)8 * S.head_nb * 8); // vec2(xm, xsum)
+        if (mk_vbuf((size_t)gpu_buf_N * (K / 2),       &S.b_wq, &vk_err) != TRIPI_VK_OK ||
+            mk_vbuf((size_t)gpu_buf_N * S.head_nb * 4, &S.b_ws, &vk_err) != TRIPI_VK_OK ||
+            mk_vbuf((size_t)8 * K,                     &S.b_xq, &vk_err) != TRIPI_VK_OK ||
+            mk_vbuf((size_t)8 * S.head_nb * 8,         &S.b_xs, &vk_err) != TRIPI_VK_OK) {
+            fprintf(stderr, "[tripi_hetero] head Q4 buffer alloc failed: %s\n", vk_err.msg);
+            return -1;
+        }
         uint8_t *dwq = (uint8_t *)S.b_wq.map;
         uint16_t *dws = (uint16_t *)S.b_ws.map;
         const uint8_t *su = (const uint8_t *)w0;
@@ -4539,10 +4712,13 @@ static int init_gpu_head(const char *spv_dir, int K,
             }
         }
     } else {
-        S.b_wq = mk_vbuf((size_t)gpu_buf_N * K);
-        S.b_ws = mk_vbuf((size_t)gpu_buf_N * S.head_nb * 2);
-        S.b_xq = mk_vbuf((size_t)8 * K);
-        S.b_xs = mk_vbuf((size_t)8 * S.head_nb * 4);
+        if (mk_vbuf((size_t)gpu_buf_N * K,             &S.b_wq, &vk_err) != TRIPI_VK_OK ||
+            mk_vbuf((size_t)gpu_buf_N * S.head_nb * 2, &S.b_ws, &vk_err) != TRIPI_VK_OK ||
+            mk_vbuf((size_t)8 * K,                     &S.b_xq, &vk_err) != TRIPI_VK_OK ||
+            mk_vbuf((size_t)8 * S.head_nb * 4,         &S.b_xs, &vk_err) != TRIPI_VK_OK) {
+            fprintf(stderr, "[tripi_hetero] head Q8 buffer alloc failed: %s\n", vk_err.msg);
+            return -1;
+        }
         int8_t *dwq = (int8_t *)S.b_wq.map;
         uint16_t *dws = (uint16_t *)S.b_ws.map;
         const int8_t *gpu_wq_src = (const int8_t *)w0;
@@ -4564,10 +4740,13 @@ static int init_gpu_head(const char *spv_dir, int K,
             }
         }
     }
-    S.b_omax = mk_vbuf((size_t)8 * S.gpu_max_nsg * 4);
-    S.b_oid  = mk_vbuf((size_t)8 * S.gpu_max_nsg * 4);
-    S.b_fmax = mk_vbuf(64);
-    S.b_fid  = mk_vbuf(64);
+    if (mk_vbuf((size_t)8 * S.gpu_max_nsg * 4, &S.b_omax, &vk_err) != TRIPI_VK_OK ||
+        mk_vbuf((size_t)8 * S.gpu_max_nsg * 4, &S.b_oid,  &vk_err) != TRIPI_VK_OK ||
+        mk_vbuf(64,                            &S.b_fmax, &vk_err) != TRIPI_VK_OK ||
+        mk_vbuf(64,                            &S.b_fid,  &vk_err) != TRIPI_VK_OK) {
+        fprintf(stderr, "[tripi_hetero] head output buffer alloc failed: %s\n", vk_err.msg);
+        return -1;
+    }
 
     char p1[1280], p4[1280], p8[1280], pr[1280];
     const char *pfx = is_q4 ? "valhall_head_q4" : "valhall_head";
@@ -4577,10 +4756,13 @@ static int init_gpu_head(const char *spv_dir, int K,
     snprintf(pr, sizeof(pr), "%s/valhall_head_reduce.spv", spv_dir);
     VBuf *gb[6] = { &S.b_wq, &S.b_ws, &S.b_xq, &S.b_xs, &S.b_omax, &S.b_oid };
     VBuf *rb[4] = { &S.b_omax, &S.b_oid, &S.b_fmax, &S.b_fid };
-    S.pipe_m1  = mk_vpipe(p1, 6, gb, 24);
-    S.pipe_m4  = mk_vpipe(p4, 6, gb, 24);
-    S.pipe_m8  = mk_vpipe(p8, 6, gb, 24);
-    S.pipe_red = mk_vpipe(pr, 4, rb, 8);
+    if (mk_vpipe(p1, 6, gb, 24, &S.pipe_m1,  &vk_err) != TRIPI_VK_OK ||
+        mk_vpipe(p4, 6, gb, 24, &S.pipe_m4,  &vk_err) != TRIPI_VK_OK ||
+        mk_vpipe(p8, 6, gb, 24, &S.pipe_m8,  &vk_err) != TRIPI_VK_OK ||
+        mk_vpipe(pr, 4, rb,  8, &S.pipe_red, &vk_err) != TRIPI_VK_OK) {
+        fprintf(stderr, "[tripi_hetero] head pipeline init failed: %s\n", vk_err.msg);
+        return -1;
+    }
 
     VkFenceCreateInfo fci = { .sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     VK_CHECK_RET(vkCreateFence(S.dev, &fci, NULL, &S.fence));
@@ -5007,9 +5189,17 @@ void tripi_head_launch(const float *h_raw, const float *w_out, float eps, int M)
         if (S.gpu_head_q4 == 2) {
             *(volatile uint32_t *)S.b_hflag.map = 0;
             dsb_sy();
-            VK_CHECK_ABT(vkQueueSubmit(S.q, 1, &si, VK_NULL_HANDLE));
+            VkResult svr = vkQueueSubmit(S.q, 1, &si, VK_NULL_HANDLE);
+            if (svr != VK_SUCCESS) {
+                cix_vk_log(TRIPI_VK_ERR_VK_CALL, svr, "vkQueueSubmit(head_q4)", __LINE__);
+                run_gpu = 0;
+            }
         } else {
-            VK_CHECK_ABT(vkQueueSubmit(S.q, 1, &si, S.fence));
+            VkResult svr = vkQueueSubmit(S.q, 1, &si, S.fence);
+            if (svr != VK_SUCCESS) {
+                cix_vk_log(TRIPI_VK_ERR_VK_CALL, svr, "vkQueueSubmit(head)", __LINE__);
+                run_gpu = 0;
+            }
         }
     }
     if (run_cpu) {
@@ -5089,8 +5279,10 @@ void tripi_head_wait(int M, float *gpu_max, int32_t *gpu_id, float *cpu_max, int
             volatile uint32_t *gflag = (volatile uint32_t *)S.b_hflag.map;
             while (__atomic_load_n(gflag, __ATOMIC_ACQUIRE) != 77u) {}
         } else {
-            VK_CHECK_ABT(vkWaitForFences(S.dev, 1, &S.fence, VK_TRUE, UINT64_MAX));
-            VK_CHECK_ABT(vkResetFences(S.dev, 1, &S.fence));
+            VkResult wvr = vkWaitForFences(S.dev, 1, &S.fence, VK_TRUE, UINT64_MAX);
+            if (wvr != VK_SUCCESS) cix_vk_log(TRIPI_VK_ERR_VK_CALL, wvr, "vkWaitForFences(head)", __LINE__);
+            VkResult rvr = vkResetFences(S.dev, 1, &S.fence);
+            if (rvr != VK_SUCCESS) cix_vk_log(TRIPI_VK_ERR_VK_CALL, rvr, "vkResetFences(head)", __LINE__);
         }
         S.gpu_last_ms = (now_s() - S.gpu_t0) * 1e3;
         if (write_out) {
@@ -5130,11 +5322,14 @@ static void *vk_a520_worker_fn(void *arg) {
             *gflag = 0;
             dsb_sy();
             VkSubmitInfo sbi = { .sType=VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount=1, .pCommandBuffers=&S.gc_cur_cbs[s] };
-            VK_CHECK_ABT(vkQueueSubmit(S.q, 1, &sbi, S.gc_use_fence ? S.gc_fence : VK_NULL_HANDLE));
+            VkResult svr = vkQueueSubmit(S.q, 1, &sbi, S.gc_use_fence ? S.gc_fence : VK_NULL_HANDLE);
             S.vk_sub_ms_acc += (now_s() - ts0) * 1e3;
-            if (S.gc_use_fence) {
+            if (svr != VK_SUCCESS) {
+                cix_vk_log(TRIPI_VK_ERR_VK_CALL, svr, "vkQueueSubmit(a520)", __LINE__);
+            } else if (S.gc_use_fence) {
                 while (vkGetFenceStatus(S.dev, S.gc_fence) == VK_NOT_READY) {}
-                VK_CHECK_ABT(vkResetFences(S.dev, 1, &S.gc_fence));
+                VkResult rvr = vkResetFences(S.dev, 1, &S.gc_fence);
+                if (rvr != VK_SUCCESS) cix_vk_log(TRIPI_VK_ERR_VK_CALL, rvr, "vkResetFences(a520)", __LINE__);
             } else {
                 uint32_t want = (uint32_t)(s + 1);
                 while (__atomic_load_n(gflag, __ATOMIC_ACQUIRE) != want) {}
@@ -5159,13 +5354,17 @@ int tripi_gpu_chain_init(const char *spv_dir, size_t total_wq_bytes, size_t tota
     const char *wsenv = getenv("TRIPI_GPU_WS48");
     S.gc_use_ws48 = (wsenv && atoi(wsenv) != 0) ? 1 : 0;
 
-    S.gc_wq   = mk_vbuf(total_wq_bytes);
-    S.gc_ws   = mk_vbuf(total_ws_bytes);
-    S.gc_xq   = mk_vbuf((size_t)max_M * 12288);
-    S.gc_xs   = mk_vbuf((size_t)max_M * 96 * 8);
-    S.gc_part = mk_vbuf((size_t)8 * (size_t)max_M * 768 * 4);
-    S.gc_out  = mk_vbuf((size_t)max_out_floats * 4);
-    S.gc_flag = mk_vbuf(64);
+    TriPiVkError vk_err;
+    if (mk_vbuf(total_wq_bytes,                     &S.gc_wq,   &vk_err) != TRIPI_VK_OK ||
+        mk_vbuf(total_ws_bytes,                     &S.gc_ws,   &vk_err) != TRIPI_VK_OK ||
+        mk_vbuf((size_t)max_M * 12288,              &S.gc_xq,   &vk_err) != TRIPI_VK_OK ||
+        mk_vbuf((size_t)max_M * 96 * 8,             &S.gc_xs,   &vk_err) != TRIPI_VK_OK ||
+        mk_vbuf((size_t)8 * (size_t)max_M * 768 * 4,&S.gc_part, &vk_err) != TRIPI_VK_OK ||
+        mk_vbuf((size_t)max_out_floats * 4,         &S.gc_out,  &vk_err) != TRIPI_VK_OK ||
+        mk_vbuf(64,                                 &S.gc_flag, &vk_err) != TRIPI_VK_OK) {
+        fprintf(stderr, "[tripi_hetero] gpu chain buffer alloc failed: %s\n", vk_err.msg);
+        return -1;
+    }
     *(uint32_t *)S.gc_flag.map = 0;
 
     char p_gu[1280], p_dn[1280], p_guw[1280], p_dnw[1280], p_red[1280], p_nop[1280];
@@ -5179,17 +5378,26 @@ int tripi_gpu_chain_init(const char *spv_dir, size_t total_wq_bytes, size_t tota
     VBuf *arr_dn[5]  = { &S.gc_wq, &S.gc_ws, &S.gc_xq, &S.gc_xs, &S.gc_part };
     VBuf *arr_red[2] = { &S.gc_part, &S.gc_out };
     VBuf *arr_n[1]   = { &S.gc_flag };
-    S.gc_pipe_gu      = mk_vpipe(p_gu,  5, arr_gu,  32);
-    S.gc_pipe_dn      = mk_vpipe(p_dn,  5, arr_dn,  32);
+    if (mk_vpipe(p_gu, 5, arr_gu, 32, &S.gc_pipe_gu, &vk_err) != TRIPI_VK_OK ||
+        mk_vpipe(p_dn, 5, arr_dn, 32, &S.gc_pipe_dn, &vk_err) != TRIPI_VK_OK) {
+        fprintf(stderr, "[tripi_hetero] gpu chain pipeline init failed: %s\n", vk_err.msg);
+        return -1;
+    }
     if (S.gc_use_ws48) {
-        S.gc_pipe_gu_ws48 = mk_vpipe(p_guw, 5, arr_gu,  32);
-        S.gc_pipe_dn_ws48 = mk_vpipe(p_dnw, 5, arr_dn,  32);
+        if (mk_vpipe(p_guw, 5, arr_gu, 32, &S.gc_pipe_gu_ws48, &vk_err) != TRIPI_VK_OK ||
+            mk_vpipe(p_dnw, 5, arr_dn, 32, &S.gc_pipe_dn_ws48, &vk_err) != TRIPI_VK_OK) {
+            fprintf(stderr, "[tripi_hetero] gpu chain ws48 pipeline init failed: %s\n", vk_err.msg);
+            return -1;
+        }
     } else {
         memset(&S.gc_pipe_gu_ws48, 0, sizeof(S.gc_pipe_gu_ws48));
         memset(&S.gc_pipe_dn_ws48, 0, sizeof(S.gc_pipe_dn_ws48));
     }
-    S.gc_pipe_skred   = mk_vpipe(p_red, 2, arr_red, 16);
-    S.gc_pipe_nop     = mk_vpipe(p_nop, 1, arr_n,   4);
+    if (mk_vpipe(p_red, 2, arr_red, 16, &S.gc_pipe_skred, &vk_err) != TRIPI_VK_OK ||
+        mk_vpipe(p_nop, 1, arr_n,    4, &S.gc_pipe_nop,   &vk_err) != TRIPI_VK_OK) {
+        fprintf(stderr, "[tripi_hetero] gpu chain aux pipeline init failed: %s\n", vk_err.msg);
+        return -1;
+    }
 
     VkFenceCreateInfo fci = { .sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     VK_CHECK_RET(vkCreateFence(S.dev, &fci, NULL, &S.gc_fence));
@@ -5322,9 +5530,21 @@ static VkCommandBuffer *gc_get_or_record_cbs(const TriPiChainStep *steps, int n_
 
         VkCommandBufferAllocateInfo ai = { .sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
             .commandPool=S.pool, .level=VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount=1 };
-        VK_CHECK_ABT(vkAllocateCommandBuffers(S.dev, &ai, &cbs[s]));
+        VkResult cbvr = vkAllocateCommandBuffers(S.dev, &ai, &cbs[s]);
+        if (cbvr != VK_SUCCESS) {
+            cix_vk_log(TRIPI_VK_ERR_VK_CALL, cbvr, "vkAllocateCommandBuffers(chain)", __LINE__);
+            for (int k = 0; k < s; k++) if (cbs[k]) vkFreeCommandBuffers(S.dev, S.pool, 1, &cbs[k]);
+            free(cbs);
+            return NULL;
+        }
         VkCommandBufferBeginInfo bi = { .sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-        VK_CHECK_ABT(vkBeginCommandBuffer(cbs[s], &bi));
+        cbvr = vkBeginCommandBuffer(cbs[s], &bi);
+        if (cbvr != VK_SUCCESS) {
+            cix_vk_log(TRIPI_VK_ERR_VK_CALL, cbvr, "vkBeginCommandBuffer(chain)", __LINE__);
+            for (int k = 0; k <= s; k++) if (cbs[k]) vkFreeCommandBuffers(S.dev, S.pool, 1, &cbs[k]);
+            free(cbs);
+            return NULL;
+        }
 
         vkCmdBindPipeline(cbs[s], VK_PIPELINE_BIND_POINT_COMPUTE, vp->pipe);
         vkCmdBindDescriptorSets(cbs[s], VK_PIPELINE_BIND_POINT_COMPUTE, vp->pl, 0, 1, &vp->ds, 0, NULL);
@@ -5367,7 +5587,13 @@ static VkCommandBuffer *gc_get_or_record_cbs(const TriPiChainStep *steps, int n_
             vkCmdPipelineBarrier(cbs[s], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb2, 0, NULL, 0, NULL);
         }
-        VK_CHECK_ABT(vkEndCommandBuffer(cbs[s]));
+        cbvr = vkEndCommandBuffer(cbs[s]);
+        if (cbvr != VK_SUCCESS) {
+            cix_vk_log(TRIPI_VK_ERR_VK_CALL, cbvr, "vkEndCommandBuffer(chain)", __LINE__);
+            for (int k = 0; k <= s; k++) if (cbs[k]) vkFreeCommandBuffers(S.dev, S.pool, 1, &cbs[k]);
+            free(cbs);
+            return NULL;
+        }
     }
     int idx = S.gc_cb_ncache++;
     S.gc_cb_cache[idx].sig     = sig;

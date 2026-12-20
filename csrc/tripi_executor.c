@@ -59,8 +59,10 @@ struct TriPiExecutor {
     double           weights[TRIPI_EXEC_MAX_THREADS];
     double           w_pref[TRIPI_EXEC_MAX_THREADS + 1];
 
+    pthread_mutex_t  aff_mu;
     bool             has_saved_affinity;
     cpu_set_t        saved_caller_affinity;
+    pthread_t        saved_caller_owner;
 
     pthread_t        threads[TRIPI_EXEC_MAX_THREADS];
     int              n_worker_threads;
@@ -199,9 +201,11 @@ TriPiExecutor *tripi_executor_create(const TriPiExecutorConfig *cfg) {
     ex->spin_limit = (lc.spin_limit > 0) ? lc.spin_limit : 400000;
     ex->pin_caller = lc.pin_caller;
 
+    pthread_mutex_init(&ex->aff_mu, NULL);
     CPU_ZERO(&ex->saved_caller_affinity);
     if (pthread_getaffinity_np(pthread_self(), sizeof(ex->saved_caller_affinity),
                                &ex->saved_caller_affinity) == 0) {
+        ex->saved_caller_owner = pthread_self();
         ex->has_saved_affinity = true;
     }
 
@@ -254,6 +258,7 @@ void tripi_executor_destroy(TriPiExecutor *ex) {
         pthread_join(ex->threads[t], NULL);
     }
     (void)tripi_executor_restore_caller_affinity(ex);
+    pthread_mutex_destroy(&ex->aff_mu);
     pthread_cond_destroy(&ex->sleep_cv);
     pthread_mutex_destroy(&ex->sleep_mu);
     pthread_mutex_destroy(&ex->dispatch_mu);
@@ -421,9 +426,18 @@ void tripi_executor_dispatch_coarse(TriPiExecutor *ex, const TriPiExecTaskItem *
 }
 
 int tripi_executor_restore_caller_affinity(const TriPiExecutor *ex) {
-    if (!ex || !ex->has_saved_affinity) return 0;
-    return pthread_setaffinity_np(pthread_self(), sizeof(ex->saved_caller_affinity),
-                                  &ex->saved_caller_affinity) == 0 ? 0 : -1;
+    if (!ex) return 0;
+    TriPiExecutor *m = (TriPiExecutor *)ex;
+    cpu_set_t set;
+    bool do_restore = false;
+    pthread_mutex_lock(&m->aff_mu);
+    if (m->has_saved_affinity && pthread_equal(pthread_self(), m->saved_caller_owner)) {
+        set = m->saved_caller_affinity;
+        do_restore = true;
+    }
+    pthread_mutex_unlock(&m->aff_mu);
+    if (!do_restore) return 0;
+    return pthread_setaffinity_np(pthread_self(), sizeof(set), &set) == 0 ? 0 : -1;
 }
 
 void tripi_executor_get_stats(const TriPiExecutor *ex, TriPiExecutorStats *out) {
