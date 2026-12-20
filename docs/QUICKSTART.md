@@ -172,6 +172,17 @@ All GGUF and SafeTensors loading, single/multi-shard mmap, BPE/SPM tokenization,
   --sampler dpmpp2m --steps 16 --cfg 4.5 --width 512 --height 512 --seed 42 \
   -p "masterpiece, best quality, a serene mountain lake at sunset" \
   --image-out output.png
+
+# 13. Run EcoSlop-9B AI-text detection (merged NPU or zero-merge runtime LoRA) or universal --lora
+./build/tripi-cli -m /path/to/ecoslop-9b/EcoSlop-9B-Q4_K_M.gguf \
+  --detect-heads /path/to/ecoslop-9b/dualdet_v3.safetensors \
+  --threads 7 -p "Document text to classify..."
+
+# Zero-merge runtime LoRA (supports PEFT SafeTensors & GGUF LoRA, repeatable --lora <path[:scale]>):
+./build/tripi-cli -m /path/to/ecoslop-9b/Qwen3.5-9B-Base-Q8_0.gguf \
+  --lora /path/to/ecoslop-9b/dualdet_v3.safetensors \
+  --detect-heads /path/to/ecoslop-9b/dualdet_v3.safetensors \
+  --threads 8 -p "Document text to classify..."
 ```
 
 ---
@@ -256,7 +267,7 @@ Pack GGUF or SafeTensors weights for MoE, Dense, Gemma 4, FLUNG, or Anima (`buil
 - MoE, Dense, and Anima fall back to CPU with a clear `stderr` warning and hint if `--npu-cache` is missing its `.tnpu` bundle or fails validation. Gemma 4 E2B / Nemotron-3.5-Bolt-E4B require a compatible `TNPU0003`/`TNPU0004` bundle and fail to load without one.
 
 #### Supported NPU Models, Recommended Pack Flags & Prebuilt Weight-Free `.tnpu` Assets
-Prebuilt, weight-free `TNPU0001` (MoE), `TNPU0002` (Dense-27B / Muse Glimmer 1.5 / SmolSwarm-9B / Quokka / Nanbeige / FLUNG), and `TNPU0005` (Anima-Gem-2.9B) bundles are attached to the [`v1.7.3` GitHub release](https://github.com/visorcraft/tripi/releases/tag/v1.7.3) (verified against `SHA256SUMS_tnpu.txt`). Match the exact `--split-e` (for MoE), `--ff-npu / --attn-npu / --wo-npu` (for Dense/FLUNG), or `--npu-ratio` (for Anima) you passed to `tripi-pack-npu`, decompress into your NPU cache directory, and run:
+Prebuilt, weight-free `TNPU0001` (MoE), `TNPU0002` (Dense-27B / Muse Glimmer 1.5 / SmolSwarm-9B / EcoSlop-9B / Quokka / Nanbeige / FLUNG), and `TNPU0005` (Anima-Gem-2.9B) bundles are attached to the [`v1.8.0` GitHub release](https://github.com/visorcraft/tripi/releases/tag/v1.8.0) (verified against `SHA256SUMS_tnpu.txt`). Match the exact `--split-e` (for MoE), `--ff-npu / --attn-npu / --wo-npu` (for Dense/FLUNG), or `--npu-ratio` (for Anima) you passed to `tripi-pack-npu`, decompress into your NPU cache directory, and run:
 
 ```bash
 # Example (MoE):
@@ -288,7 +299,7 @@ gunzip -c tripi_dense27b_q4t_ff9984_attn6144_wo0_hdmd0.tnpu.gz \
 | **Nanbeige4.3-3B** (`22L` x2 Loop, `Q4_K_M`) | `dense-q4t --ff-npu 6144 --attn-npu 0 --wo-npu 0` | `22 / 3072 / 10752` (`660 MiB` WBUF) | `tripi_dense27b_nanbeige43-3b_q4t_ff6144_attn0_wo0_hdmd0.tnpu.gz` |
 | **FLUNG-8B** (`34L` TextDiT, `Q5_K_M` / `IQ4_XS`) | `flung-q4t --ff-npu 1536 --attn-npu 1536 --wo-npu 0` | `34 / 3584 / 9600` (`geoms=12,24,48,144`) | `tripi_dense27b_flung-8b_q4t_ff1536_attn1536_wo0_hdmd0.tnpu.gz` |
 | **ZAYA1.5-8B-Diffusion** (`40L` MoE, `Q4_K_M`) | `moe-q4m --split-e 8` | `40 / 2048 / 2048 / 16 / 1` (`2.64 GiB` WBUF) | `tripi_moe_zaya15-8b_nl40_H2048_FF2048_NE16_K1_split8.tnpu.gz` |
-| **SmolSwarm-9B** (`32L` GDN 3:1, `Q4_K_M`) | `dense-q4t --ff-npu 5632 --attn-npu 4096 --wo-npu 1536` | `32 / 4096 / 12288` (`1.60 GiB` WBUF) | `tripi_dense27b_smolswarm-9b_q4t_ff5632_attn4096_wo1536_hdmd0.tnpu.gz` |
+| **SmolSwarm-9B / EcoSlop-9B** (`32L` GDN 3:1, `Q4_K_M`) | `dense-q4t --ff-npu 5632 --attn-npu 4096 --wo-npu 1536` | `32 / 4096 / 12288` (`1.60 GiB` WBUF) | `tripi_dense27b_smolswarm-9b_q4t_ff5632_attn4096_wo1536_hdmd0.tnpu.gz` |
 | **Muse Glimmer 1.5 30B / SuperMuse Glimmer 1.5** (`52L` hybrid 3:1 SWA/NoPE, `INT4-Q4_K` / `Q4_K_M`) | `dense-q4t --ff-npu 11264 --attn-npu 4096 --wo-npu 3328` | `52 / 6656 / 19968` (`6.80 GiB` WBUF) | `tripi_dense27b_muse-glimmer-1.5_q4t_ff11264_attn4096_wo3328_hdmd0.tnpu.gz` |
 | **Anima-Gem-2.9B** (`40L` Cosmos DiT, `Q4_t` NPU+CPU) | `anima-q4t --npu-ratio 0.15` | `40 / 2048 / 8192` (`geoms=48,144,288`, `166.9 MiB` WBUF) | `tripi_anima_q4t_nl40_H2048_FF8192_r15_g48_144_288.tnpu.gz` |
 | **Anima-Gem-2.9B** (`40L` Cosmos DiT, `Q8_0` NPU+CPU) | `anima-q8 --npu-ratio 0.15` | `40 / 2048 / 8192` (`geoms=48,144,288`, `342.8 MiB` WBUF) | `tripi_anima_q8_nl40_H2048_FF8192_r15_g48_144_288.tnpu.gz` |
@@ -416,3 +427,4 @@ Measured on 32 GB CIX P1 (`SmolSwarm-9B-Q4_K_M`, Zhouyi V3 NPU + Mali-G720 GPU h
 | `TRIPI_MONGRELDB_LIB` | `vendor/mongreldb/libmongreldb.so` | Path to `libmongreldb.so` (`MongrelDB v0.70.3`) for Cortex-A520 recall |
 | `ZHOUYI_TOOLCHAIN_DIR` | `/usr/share/cix/lib/onnxruntime` | Directory containing `libaiputoolchain.so` (and sibling `libaipu_buildingtool.so`, `libaiputoolchain_core.so`) for offline `tripi-build-tnpu` synthesis only |
 | `TRIPI_ANIMA_GPU_ATTN` | `0` | Set to `1` to enable opt-in Mali-G720 FP16 Flash-Attention for Anima-Gem-2.9B (defaults off; `8x A720` NEON Flash-Attention is faster) |
+| `TRIPI_LORA_F32` | unset | Set to `1` to keep runtime LoRA matrices in `FP32` instead of the default ARMv9.2 `BF16` `BFMMLA` fast path |

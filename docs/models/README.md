@@ -2,9 +2,9 @@
 
 [TriPi Documentation](../../README.md) | [Quick Start](../QUICKSTART.md) | [Benchmarks](../BENCHMARKS.md)
 
-Per-model setup, NPU/NVMe preparation, verified 32 GB CIX P1 (`Sky1 / CD8180`, LPDDR5, `./scripts/perf_mode.sh on`) speed trade-offs from [`bench/scoreboard.json`](../../bench/scoreboard.json), and model-specific gotchas for all 27 supported models.
+Per-model setup, NPU/NVMe preparation, verified 32 GB CIX P1 (`Sky1 / CD8180`, LPDDR5, `./scripts/perf_mode.sh on`) speed trade-offs from [`bench/scoreboard.json`](../../bench/scoreboard.json), and model-specific gotchas for all 28 supported models.
 
-Rates are in tokens per second (`*` = lossless speculative verification, `GeoMean` = 3-prompt chat `tg128` across prose, code, and math; `pixelLM-10M` reports generated UTF-8 bytes per second; `Anima-Gem-2.9B` reports diffusion step and 28-step image latency).
+Rates are in tokens per second (`*` = lossless speculative verification, `GeoMean` = 3-prompt chat `tg128` across prose, code, and math; `pixelLM-10M` reports generated UTF-8 bytes per second; `Anima-Gem-2.9B` reports diffusion step and 28-step image latency; `EcoSlop-9B` reports classification prefill and docs/min throughput).
 
 | Model | Quant / Format | Best `pp512` | Warm TTFT | Best `tg` | RAM (`RSS` + `WBUF`) | Recommended Mode |
 | :--- | :--- | ---: | ---: | ---: | :--- | :--- |
@@ -25,6 +25,7 @@ Rates are in tokens per second (`*` = lossless speculative verification, `GeoMea
 | [Qwen3-30B-A3B](qwen3-30b-a3b.md) | GGUF `Q4_K_M` | **`73.86`** | `6.93 s` | **`17.45`** (`tg128`) | `14.50 GiB` | `8x A720` CPU + `Q8_0` KV (+ `--pld`) |
 | [Nanbeige4.3-3B](nanbeige4.3-3b.md) | GGUF `Q4_K_M` (`22L` x2 Loop) | **`56.07`** | `9.13 s` | **`13.77*`** GeoMean | `5.38 + 0.64 GiB` | 3-Way `TNPU0002` FFN + GPU Head (`0.40`) + DFlash2 |
 | [SmolSwarm-9B](smolswarm-9b.md) | GGUF `Q4_K_M` (`32L` GDN 3:1 + Vision) | **`45.97`** | `11.14 s` | **`9.15*`** GM (`23.20` `B=4`) | `3.89 + 1.56 GiB` | 3-Way `TNPU0002` + GPU Head (`0.25`) + `Q8_0` KV + PLD |
+| [EcoSlop-9B](ecoslop-9b.md) ([EcoGPT](https://ecogpt.com)) | GGUF `Q4_K_M` / `Q8_0` or Base + `--lora` | **`47.23`** (`46.05` `pp1536`) | `10.99 s/doc` | **`5.46 docs/min`** (`41.41` LoRA `Q8_0`) | `3.40 + 1.56 GiB` (`7.43` `Q8_0`) | `TNPU0002` `accel-q4` or `Q8_0` / BF16 `--lora` + `POST /v1/detect` |
 | [PrismML Bonsai 2.5 27B](bonsai-2.5-27b.md) | GGUF `PQ2_0-mtp` (Ternary) | **`25.58`** (`25.73` peak) | `20.01 s` | **`8.55*`** GeoMean (`9.37*` math) | `7.36 + 3.13 GiB` | 3-Way `TNPU0002` (`dense-tern`) + Built-in Auto-MTP |
 | [Loyal AI Loyal 6GB](loyal-6gb.md) | GGUF `TQ1_0` (Ternary) | **`25.81`** | `19.84 s` | **`8.47*`** GM (**`10.23*`** math) | `9.45 + 3.13 GiB` | 3-Way `TNPU0002` (`dense-tern`) + `Qwen3.8-27B` DFlash2 |
 | [Qwen3.8-27B](qwen3.8-27b.md) | GGUF `UD-Q4_K_M` | **`17.14`** | `29.87 s` | **`5.42*`** GeoMean (`5.97*` math) | `11.78 + 5.88 GiB` | 3-Way `TNPU0002` + GPU Head (`0.25`) + DFlash2 |

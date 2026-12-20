@@ -22,7 +22,9 @@
 #include <time.h>
 
 #include "tripi_anima.h"
+#include "tripi_detect.h"
 #include "tripi_engine_c.h"
+#include "tripi_lora.h"
 #include "tripi_v2.h"
 #include "tripi_gguf.h"
 #include "tripi_json.h"
@@ -88,6 +90,10 @@ static void print_usage(const char *prog) {
         "  --drafter-k <n>            External drafter block draft length (0 = auto)\n"
         "  --drafter-vocab <n>        External drafter hot vocab size (0 = auto)\n"
         "  --solospec <dir>           Optional SoloSpec LoRA adapter directory\n"
+        "  --lora <path[:scale]>      Optional runtime LoRA (.safetensors, .gguf, or dir; repeatable)\n"
+        "  --lora-scale <f>           Scale multiplier for previous (or default) --lora (default: 1.0)\n"
+        "  --detect-heads <path|dir>  EcoSlop-9B detector heads (.safetensors or dir; enables detection mode)\n"
+        "  --detect-meta <path>       Optional EcoSlop-9B meta.json calibration override\n"
         "  --draft-heads <path>       Optional ZAYA1.5 draft-heads.safetensors path\n"
         "  --flung-steps <n>          FLUNG-8B denoiser steps (0 = model default 64)\n"
         "  --flung-stable-stop <n>    FLUNG-8B early-stop streak (0 = off, default: 4)\n"
@@ -309,6 +315,9 @@ int main(int argc, char **argv) {
     const char *image_path    = NULL;
     const char *video_path    = NULL;
     const char *image_out     = NULL;
+    const char *detect_heads  = NULL;
+    const char *detect_meta   = NULL;
+    char        lora_path_bufs[TRIPI_MAX_LORAS][1024];
     TriPiAnimaGenConfig acfg;
     tripi_anima_config_default(&acfg);
     bool anima_seed_set       = false;
@@ -341,6 +350,29 @@ int main(int argc, char **argv) {
             cfg.drafter_head_vocab = atoi(argv[++i]);
         } else if (strcmp(a, "--solospec") == 0 && i + 1 < argc) {
             cfg.solospec_dir = argv[++i];
+        } else if (strcmp(a, "--lora") == 0 && i + 1 < argc) {
+            if (cfg.n_loras >= TRIPI_MAX_LORAS) {
+                fprintf(stderr, "error: at most %d --lora adapters may be stacked\n", TRIPI_MAX_LORAS);
+                return 2;
+            }
+            float lsc = cfg.lora_scale;
+            bool has_sc = false;
+            if (tripi_lora_parse_cli_arg(argv[++i], lora_path_bufs[cfg.n_loras],
+                                         sizeof(lora_path_bufs[0]), &lsc, &has_sc) != 0) {
+                fprintf(stderr, "error: invalid --lora argument\n");
+                return 2;
+            }
+            cfg.lora_paths[cfg.n_loras]  = lora_path_bufs[cfg.n_loras];
+            cfg.lora_scales[cfg.n_loras] = has_sc ? lsc : cfg.lora_scale;
+            cfg.n_loras++;
+        } else if (strcmp(a, "--lora-scale") == 0 && i + 1 < argc) {
+            float sc = strtof(argv[++i], NULL);
+            if (cfg.n_loras > 0) cfg.lora_scales[cfg.n_loras - 1] = sc;
+            else cfg.lora_scale = sc;
+        } else if (strcmp(a, "--detect-heads") == 0 && i + 1 < argc) {
+            detect_heads = argv[++i];
+        } else if (strcmp(a, "--detect-meta") == 0 && i + 1 < argc) {
+            detect_meta = argv[++i];
         } else if (strcmp(a, "--draft-heads") == 0 && i + 1 < argc) {
             cfg.draft_heads_path = argv[++i];
             gp.use_zaya_sf = true;
@@ -659,6 +691,44 @@ int main(int argc, char **argv) {
 
     TriPiEngineInfo info;
     tripi_engine_info(eng, &info);
+
+    if (detect_heads && detect_heads[0]) {
+        char derr[256] = {0};
+        TriPiDetector *det = tripi_detect_open(detect_heads, detect_meta, info.H, derr, sizeof(derr));
+        if (!det) {
+            fprintf(stderr, "error: tripi_detect_open failed: %s\n", derr[0] ? derr : "unknown error");
+            free(prompt_owned);
+            tripi_engine_destroy(eng);
+            return 1;
+        }
+        const char *prec_tag = info.has_npu ? "npu-q4t"
+                             : (info.has_lora ? "lora-cpu" : "cpu");
+        TriPiDetectResult dres;
+        if (tripi_detect_score_text(eng, det, prompt, prompt_len, prec_tag, &dres, derr, sizeof(derr)) != 0) {
+            fprintf(stderr, "error: detection failed: %s\n", derr[0] ? derr : "unknown error");
+            tripi_detect_close(det);
+            free(prompt_owned);
+            tripi_engine_destroy(eng);
+            return 1;
+        }
+        TriPiJsonBuf jb;
+        tripi_jb_init(&jb, 512);
+        tripi_detect_format_json(&jb, &dres, true);
+        tripi_jb_putc(&jb, '\n');
+        fwrite(jb.buf, 1, jb.len, stdout);
+        tripi_jb_free(&jb);
+        if (!quiet) {
+            double pp_tps = (dres.prefill_ms > 0.0) ? ((double)dres.n_tokens / (dres.prefill_ms * 1e-3)) : 0.0;
+            fprintf(stderr,
+                    "tripi-cli: detect label=%s p_human=%.4f tokens=%d prefill=%.1fms (%.1f tok/s) head=%.1fms\n",
+                    dres.label, dres.p_human, dres.n_tokens, dres.prefill_ms, pp_tps, dres.head_ms);
+        }
+        tripi_detect_close(det);
+        free(prompt_owned);
+        tripi_engine_destroy(eng);
+        return 0;
+    }
+
     const TriPiTokenizer *tok = tripi_engine_tokenizer(eng);
 
     char *rendered = NULL;

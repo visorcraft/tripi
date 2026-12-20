@@ -19,6 +19,7 @@
 #include <stdint.h>
 
 #include "tripi_gguf.h"
+#include "tripi_lora_types.h"
 #include "tripi_npu.h"
 
 #ifdef __cplusplus
@@ -293,6 +294,8 @@ int tripi_flung_forward_block(
     float         *out_flow_opt,
     float         *out_logits_opt
 );
+
+int tripi_flung_set_lora(TriPiFlung *f, const TriPiLoraSpec *spec);
 
 /* Full semi-AR block-diffusion generation from rendered prompt token IDs.
  * Resets KV cache, prefills prompt in 128-aligned chunks with pad = (-prompt_len) % block_size,

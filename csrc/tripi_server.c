@@ -38,7 +38,9 @@
 
 #include "tripi_affinity.h"
 #include "tripi_anima.h"
+#include "tripi_detect.h"
 #include "tripi_engine_c.h"
+#include "tripi_lora.h"
 #include "tripi_v2.h"
 #include "tripi_hash.h"
 #include "tripi_json.h"
@@ -163,6 +165,7 @@ typedef struct {
     TriPiToolArchive  *archive;
     TriPiMmContext    *mm;
     TriPiMmInfo        mm_info;
+    TriPiDetector     *det;
     bool               is_anima;
     char               anima_dir[1024];
     TriPiAnimaGenConfig anima_default_cfg;
@@ -2016,6 +2019,143 @@ typedef struct {
     int          conn_slot;
 } ConnTask;
 
+typedef struct {
+    ServerState        *srv;
+    const char        **texts;
+    size_t             *lens;
+    int                 n_texts;
+    TriPiDetectResult  *results;
+    char                err[256];
+} DetectExclCtx;
+
+static int detect_exclusive_cb(void *ctx) {
+    DetectExclCtx *d = (DetectExclCtx *)ctx;
+    const char *prec_tag = d->srv->info.has_npu ? "npu-q4t"
+                         : (d->srv->info.has_lora ? "lora-cpu" : "cpu");
+    for (int i = 0; i < d->n_texts; i++) {
+        if (tripi_detect_score_text(d->srv->eng, d->srv->det,
+                                    d->texts[i], d->lens[i],
+                                    prec_tag, &d->results[i],
+                                    d->err, sizeof(d->err)) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static void handle_detect(ServerState *srv, int fd, const HttpReq *req) {
+    if (!srv->det || !srv->sched) {
+        send_http_error(fd, 503, "Service Unavailable",
+                        "detector heads not loaded; start tripi-server with --detect-heads <path>");
+        return;
+    }
+    if (req->body_len == 0 || !req->body) {
+        send_http_error(fd, 400, "Bad Request", "empty request body");
+        return;
+    }
+    if (req->body_len > 160000u) {
+        send_http_error(fd, 413, "Payload Too Large", "request body exceeds 160000 bytes");
+        return;
+    }
+
+    TriPiJson *j = tripi_json_parse(req->body, req->body_len);
+    if (!j || j->type != TRIPI_JSON_OBJECT) {
+        tripi_json_free(j);
+        send_http_error(fd, 400, "Bad Request", "invalid JSON object");
+        return;
+    }
+
+    const TriPiJson *jtext  = tripi_json_get(j, "text");
+    const TriPiJson *jtexts = tripi_json_get(j, "texts");
+    bool is_batch = false;
+    int n_texts = 0;
+    const char *texts[16];
+    size_t lens[16];
+
+    if (jtexts) {
+        if (jtexts->type != TRIPI_JSON_ARRAY) {
+            tripi_json_free(j);
+            send_http_error(fd, 400, "Bad Request", "'texts' must be an array of strings");
+            return;
+        }
+        size_t alen = tripi_json_len(jtexts);
+        if (alen == 0 || alen > 16) {
+            tripi_json_free(j);
+            send_http_error(fd, 400, "Bad Request", "'texts' must contain 1..16 items");
+            return;
+        }
+        is_batch = true;
+        n_texts = (int)alen;
+        for (int i = 0; i < n_texts; i++) {
+            const TriPiJson *it = tripi_json_at(jtexts, (size_t)i);
+            if (!it || it->type != TRIPI_JSON_STRING) {
+                tripi_json_free(j);
+                send_http_error(fd, 400, "Bad Request", "all items in 'texts' must be strings");
+                return;
+            }
+            texts[i] = it->v.str.s;
+            lens[i]  = it->v.str.len;
+        }
+    } else if (jtext && jtext->type == TRIPI_JSON_STRING) {
+        n_texts = 1;
+        texts[0] = jtext->v.str.s;
+        lens[0]  = jtext->v.str.len;
+    } else {
+        tripi_json_free(j);
+        send_http_error(fd, 400, "Bad Request", "request must provide 'text' or 'texts'");
+        return;
+    }
+
+    char verr[256] = {0};
+    for (int i = 0; i < n_texts; i++) {
+        if (tripi_detect_validate_text(texts[i], lens[i], verr, sizeof(verr)) != 0) {
+            tripi_json_free(j);
+            send_http_error(fd, 400, "Bad Request", verr[0] ? verr : "invalid input text");
+            return;
+        }
+    }
+
+    TriPiDetectResult results[16];
+    memset(results, 0, sizeof(results));
+    DetectExclCtx dctx;
+    memset(&dctx, 0, sizeof(dctx));
+    dctx.srv     = srv;
+    dctx.texts   = texts;
+    dctx.lens    = lens;
+    dctx.n_texts = n_texts;
+    dctx.results = results;
+
+    int rc = tripi_scheduler_run_exclusive(srv->sched, detect_exclusive_cb, &dctx);
+    tripi_json_free(j);
+    if (rc != 0) {
+        pthread_mutex_lock(&srv->stat_mu);
+        srv->req_err++;
+        pthread_mutex_unlock(&srv->stat_mu);
+        send_http_error(fd, 500, "Internal Server Error",
+                        dctx.err[0] ? dctx.err : "detection inference failed");
+        return;
+    }
+
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, (size_t)n_texts * 512u);
+    if (is_batch) {
+        tripi_jb_puts(&jb, "{\"results\":[");
+        for (int i = 0; i < n_texts; i++) {
+            if (i > 0) tripi_jb_putc(&jb, ',');
+            tripi_detect_format_json(&jb, &results[i], srv->default_include_stats);
+        }
+        tripi_jb_puts(&jb, "]}");
+    } else {
+        tripi_detect_format_json(&jb, &results[0], srv->default_include_stats);
+    }
+    send_http_json(fd, 200, "OK", jb.buf, jb.len);
+    tripi_jb_free(&jb);
+
+    pthread_mutex_lock(&srv->stat_mu);
+    srv->req_ok++;
+    pthread_mutex_unlock(&srv->stat_mu);
+}
+
 static void *conn_worker(void *arg) {
     tripi_pin_recall_a520();
     ConnTask *ct = (ConnTask *)arg;
@@ -2077,6 +2217,8 @@ static void *conn_worker(void *arg) {
         handle_completions(srv, fd, &req, false);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/v1/images/generations") == 0) {
         handle_images_generations(srv, fd, &req);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/v1/detect") == 0) {
+        handle_detect(srv, fd, &req);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/v1/recall/ingest") == 0) {
         handle_recall_ingest(srv, fd, &req);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/v1/recall/query") == 0) {
@@ -2117,6 +2259,10 @@ static void print_usage(const char *prog) {
         "  --jinja                    Accepted for llama-server drop-in compatibility\n"
         "  --api-key <secret>         Optional Bearer auth secret\n"
         "  --template <name>          Override chat template (chatml, qwen35, qwen4, gemma4, gemma, llama3, ernie4_5, lfm3, flung, zaya1, harmony, muse-glimmer, pixellm, plain)\n"
+        "  --lora <path[:scale]>      Optional runtime LoRA (.safetensors, .gguf, or dir; repeatable)\n"
+        "  --lora-scale <f>           Scale multiplier for previous (or default) --lora (default: 1.0)\n"
+        "  --detect-heads <path|dir>  EcoSlop-9B detector heads (enables POST /v1/detect)\n"
+        "  --detect-meta <path>       Optional EcoSlop-9B meta.json calibration override\n"
         "  --npu-cache <dir>          Optional Zhouyi V3 NPU pack directory\n"
         "  --recall-dir <dir>         Optional Cortex-A520 MongrelDB recall directory\n"
         "  --recall-overwrite         Clear recall directory on startup\n"
@@ -2201,6 +2347,9 @@ int main(int argc, char **argv) {
     const char *recall_egguf = NULL;
     bool        inc_stats  = false;
     const char *mmproj_path = NULL;
+    const char *detect_heads = NULL;
+    const char *detect_meta  = NULL;
+    char        lora_path_bufs[TRIPI_MAX_LORAS][1024];
     int         use_vpu    = -1;
     const char *vpu_dev    = "/dev/video0";
     int         vis_size   = 0;
@@ -2225,6 +2374,29 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--drafter-k") == 0 && i + 1 < argc) gp.drafter_k = atoi(argv[++i]);
         else if (strcmp(a, "--drafter-vocab") == 0 && i + 1 < argc) cfg.drafter_head_vocab = atoi(argv[++i]);
         else if (strcmp(a, "--solospec") == 0 && i + 1 < argc) cfg.solospec_dir = argv[++i];
+        else if (strcmp(a, "--lora") == 0 && i + 1 < argc) {
+            if (cfg.n_loras >= TRIPI_MAX_LORAS) {
+                fprintf(stderr, "[tripi-server] at most %d --lora adapters may be stacked\n", TRIPI_MAX_LORAS);
+                return 2;
+            }
+            float lsc = cfg.lora_scale;
+            bool has_sc = false;
+            if (tripi_lora_parse_cli_arg(argv[++i], lora_path_bufs[cfg.n_loras],
+                                         sizeof(lora_path_bufs[0]), &lsc, &has_sc) != 0) {
+                fprintf(stderr, "[tripi-server] invalid --lora argument\n");
+                return 2;
+            }
+            cfg.lora_paths[cfg.n_loras]  = lora_path_bufs[cfg.n_loras];
+            cfg.lora_scales[cfg.n_loras] = has_sc ? lsc : cfg.lora_scale;
+            cfg.n_loras++;
+        }
+        else if (strcmp(a, "--lora-scale") == 0 && i + 1 < argc) {
+            float sc = strtof(argv[++i], NULL);
+            if (cfg.n_loras > 0) cfg.lora_scales[cfg.n_loras - 1] = sc;
+            else cfg.lora_scale = sc;
+        }
+        else if (strcmp(a, "--detect-heads") == 0 && i + 1 < argc) detect_heads = argv[++i];
+        else if (strcmp(a, "--detect-meta") == 0 && i + 1 < argc) detect_meta = argv[++i];
         else if (strcmp(a, "--mmproj") == 0 && i + 1 < argc) mmproj_path = argv[++i];
         else if (strcmp(a, "--vpu") == 0) use_vpu = 1;
         else if (strcmp(a, "--no-vpu") == 0) use_vpu = 0;
@@ -2416,10 +2588,25 @@ int main(int argc, char **argv) {
         }
         tripi_mm_info(srv.mm, &srv.mm_info);
     }
+    if (detect_heads && detect_heads[0]) {
+        char derr[256] = {0};
+        srv.det = tripi_detect_open(detect_heads, detect_meta, srv.info.H, derr, sizeof(derr));
+        if (!srv.det) {
+            fprintf(stderr, "[tripi-server] failed to load --detect-heads %s: %s\n",
+                    detect_heads, derr[0] ? derr : "unknown error");
+            tripi_mm_close(srv.mm);
+            tripi_recall_store_close(srv.recall);
+            tripi_tool_archive_destroy(srv.archive);
+            tripi_scheduler_destroy(srv.sched);
+            tripi_engine_destroy(srv.eng);
+            return 1;
+        }
+    }
 
     int lfd = socket(AF_INET, SOCK_STREAM, 0);
     if (lfd < 0) {
         fprintf(stderr, "[tripi-server] socket() failed: %s\n", strerror(errno));
+        tripi_detect_close(srv.det);
         tripi_mm_close(srv.mm);
         tripi_recall_store_close(srv.recall);
         tripi_tool_archive_destroy(srv.archive);
@@ -2440,6 +2627,7 @@ int main(int argc, char **argv) {
     if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(lfd, 64) != 0) {
         fprintf(stderr, "[tripi-server] bind/listen on %s:%d failed: %s\n", host, port, strerror(errno));
         close(lfd);
+        tripi_detect_close(srv.det);
         tripi_mm_close(srv.mm);
         tripi_recall_store_close(srv.recall);
         tripi_tool_archive_destroy(srv.archive);
@@ -2526,6 +2714,7 @@ int main(int argc, char **argv) {
     pthread_mutex_unlock(&srv.conn_mu);
 
     if (g_stop_efd >= 0) { close(g_stop_efd); g_stop_efd = -1; }
+    tripi_detect_close(srv.det);
     tripi_mm_close(srv.mm);
     tripi_recall_store_close(srv.recall);
     tripi_tool_archive_destroy(srv.archive);

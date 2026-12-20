@@ -219,6 +219,11 @@ int main(int argc, char **argv) {
         /* Anima-Gem-2.9B DiT core */
         { "anima_dit_unit",               test_anima_dit_unit },
         { "anima_cli_and_server_board",   test_anima_cli_and_server_board },
+        /* EcoSlop-9B detection + runtime PEFT LoRA */
+        { "detect_pool_heads_unit",       test_detect_pool_heads_unit },
+        { "lora_qwen35_runtime_parity",   test_lora_qwen35_runtime_parity },
+        { "lora_universal_modular",       test_lora_universal_modular },
+        { "detect_ecoslop_9b_board",      test_detect_ecoslop_9b_board },
     };
 
     printf("=== TriPi Pure-C Test Suite%s ===\n", g_strict_board ? " (--strict-board)" : "");

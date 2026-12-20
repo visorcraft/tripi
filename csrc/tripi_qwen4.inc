@@ -103,6 +103,7 @@ typedef struct {
     // MoE + Shared Expert scratch
     float         *sh_gate;        // [max_pf, FF]
     float         *sh_up;          // [max_pf, FF]
+    V2LoraRuntime  lora;
     float         *thr_acc;        // [V2_MAX_THREADS, H]
     float         *mtp_X;          // [max_pf, HC * H] (independent MTP residual buffer)
     float         *mtp_eh_in;      // [max_pf * HC, 2 * H]
@@ -1139,6 +1140,11 @@ static void q4_run_gdn_layer(int l, const TriPiQ4Layer *L, const float *h_in, in
         v2_linear_batch(L->wbeta,  L->t_beta,  NV, H, n, h_in, Q4.gdn_beta,  NV);
         v2_linear_batch(L->walpha, L->t_alpha, NV, H, n, h_in, Q4.gdn_alpha, NV);
     }
+    v2_lora_rt_apply(&Q4.lora, l, TRIPI_LORA_Q,         h_in, H, n, Q4.gdn_qkv,   gdn_c);
+    v2_lora_rt_apply(&Q4.lora, l, TRIPI_LORA_K,         h_in, H, n, Q4.gdn_z,     gdn_z);
+    v2_lora_rt_apply(&Q4.lora, l, TRIPI_LORA_ATTN_GATE, h_in, H, n, Q4.gdn_z,     gdn_z);
+    v2_lora_rt_apply(&Q4.lora, l, TRIPI_LORA_ALPHA,     h_in, H, n, Q4.gdn_alpha, NV);
+    v2_lora_rt_apply(&Q4.lora, l, TRIPI_LORA_BETA,      h_in, H, n, Q4.gdn_beta,  NV);
 
     if (Q4.spec_capture && n <= 16 && Q4.spec_conv_in && Q4.spec_conv_in[l]) {
         memcpy(Q4.spec_conv_in[l], Q4.gdn_qkv, (size_t)n * gdn_c * sizeof(float));
@@ -1183,6 +1189,7 @@ static void q4_run_gdn_layer(int l, const TriPiQ4Layer *L, const float *h_in, in
     const uint8_t *wo = use_pf_o ? L->ssm_out_pf : L->ssm_out;
     const int      to = use_pf_o ? L->t_ssm_out_pf : L->t_ssm_out;
     v2_linear_batch(wo, to, H, gdn_z, n, Q4.gdn_out, out_y, H);
+    v2_lora_rt_apply(&Q4.lora, l, TRIPI_LORA_O, Q4.gdn_out, gdn_z, n, out_y, H);
 }
 
 // ----------------------------------------------------------------------------
@@ -1826,6 +1833,9 @@ static void q4_run_qsa_layer(int l, const TriPiQ4Layer *L, const float *h_in, in
     v2_linear_batch(wq, tq, 2 * q_dim, H, n, h_in, Q4.qg_buf, 2 * q_dim);
     v2_linear_batch(wk, tk, kv_dim,    H, n, h_in, Q4.k_buf,  kv_dim);
     v2_linear_batch(wv, tv, kv_dim,    H, n, h_in, Q4.v_buf,  kv_dim);
+    v2_lora_rt_apply(&Q4.lora, l, TRIPI_LORA_Q, h_in, H, n, Q4.qg_buf, 2 * q_dim);
+    v2_lora_rt_apply(&Q4.lora, l, TRIPI_LORA_K, h_in, H, n, Q4.k_buf,  kv_dim);
+    v2_lora_rt_apply(&Q4.lora, l, TRIPI_LORA_V, h_in, H, n, Q4.v_buf,  kv_dim);
 
     {
         Q4QsaPrepCtx pc = { L, l, n, pos0, NH, NKV, HD, s->rope_dim, s->eps };
@@ -1867,6 +1877,7 @@ static void q4_run_qsa_layer(int l, const TriPiQ4Layer *L, const float *h_in, in
         else q4_qsa_outgate_task(0, 1, &ogc);
     }
     v2_linear_batch(wo, to, H, q_dim, n, Q4.attn_buf, out_y, H);
+    v2_lora_rt_apply(&Q4.lora, l, TRIPI_LORA_O, Q4.attn_buf, q_dim, n, out_y, H);
 }
 
 // ----------------------------------------------------------------------------
@@ -3139,12 +3150,20 @@ static void q4_compute_shared_expert(const TriPiQ4Layer *L, const float *h_in, i
     const int      tu = q4_use_pf(n, L->wshexp_up_pf,   L->tshexp_up_pf)   ? L->tshexp_up_pf   : L->tshexp_up;
     const uint8_t *wd = q4_use_pf(n, L->wshexp_down_pf, L->tshexp_down_pf) ? L->wshexp_down_pf : L->wshexp_down;
     const int      td = q4_use_pf(n, L->wshexp_down_pf, L->tshexp_down_pf) ? L->tshexp_down_pf : L->tshexp_down;
+    const int l_idx = (Q4.layers && L >= Q4.layers) ? (int)(L - Q4.layers) : -1;
     v2_linear_batch(wg, tg, sff, H,   n, h_in,       Q4.sh_gate, sff);
     v2_linear_batch(wu, tu, sff, H,   n, h_in,       Q4.sh_up,   sff);
+    if (l_idx >= 0 && l_idx < Q4.spec.nl) {
+        v2_lora_rt_apply(&Q4.lora, l_idx, TRIPI_LORA_SHEXP_GATE, h_in, H, n, Q4.sh_gate, sff);
+        v2_lora_rt_apply(&Q4.lora, l_idx, TRIPI_LORA_SHEXP_UP,   h_in, H, n, Q4.sh_up,   sff);
+    }
     V2SwiGluCtx sc = { NULL, Q4.sh_gate, Q4.sh_up, Q4.sh_gate, n, sff, 0 };
     if (n == 1) v2_swiglu_task(0, 1, &sc);
     else        v2_parallel(v2_swiglu_task, &sc);
     v2_linear_batch(wd, td, H,   sff, n, Q4.sh_gate, Q4.o_buf,   H);
+    if (l_idx >= 0 && l_idx < Q4.spec.nl) {
+        v2_lora_rt_apply(&Q4.lora, l_idx, TRIPI_LORA_SHEXP_DOWN, Q4.sh_gate, sff, n, Q4.o_buf, H);
+    }
 }
 
 static void q4_accum_shared_expert(const TriPiQ4Layer *L, const float *h_in, int n, float *out_accum) {
@@ -3307,7 +3326,10 @@ static void q4_forward_chunk_ex(const int32_t *ids, const float *embeds_opt, int
             }
         }
 
-        int gpu_sh = (Q4.gpu_sh_submit && Q4.gpu_sh_wait_add && L->shexp_ff > 0 &&
+        int q4_sh_lora = (v2_lora_rt_has(&Q4.lora, l, TRIPI_LORA_SHEXP_GATE) ||
+                          v2_lora_rt_has(&Q4.lora, l, TRIPI_LORA_SHEXP_UP) ||
+                          v2_lora_rt_has(&Q4.lora, l, TRIPI_LORA_SHEXP_DOWN));
+        int gpu_sh = (Q4.gpu_sh_submit && Q4.gpu_sh_wait_add && L->shexp_ff > 0 && !q4_sh_lora &&
                       n >= Q4.gpu_sh_min_m && n <= Q4.gpu_sh_max_m &&
                       Q4.gpu_sh_submit(l, Q4.h_buf, n) == 0);
         memset(Q4.moe_out, 0, (size_t)n * H * sizeof(float));
@@ -3684,8 +3706,74 @@ void tripi_v2_q4_free(void) {
     free(Q4.qsa_sel_cells); free(Q4.qsa_sel_cnt); free(Q4.qsa_scores);
     free(Q4.qsa_h_vals); free(Q4.qsa_h_ids);
     if (Q4.trace_fp) fclose(Q4.trace_fp);
+    v2_lora_rt_free(&Q4.lora);
     free(Q4.aux_buf); free(Q4.layers);
     memset(&Q4, 0, sizeof(Q4));
+}
+
+int tripi_v2_q4_set_lora(const TriPiLoraSpec *spec) {
+    if (!Q4.active) return -1;
+    if (!spec || spec->nl <= 0 || !spec->layers) { v2_lora_rt_free(&Q4.lora); return 0; }
+    if (spec->nl > Q4.spec.nl) return -1;
+    const TriPiQ4Spec *qs = &Q4.spec;
+    const int q_dim  = qs->NH * qs->HD, kv_dim = qs->NKV * qs->HD;
+    const int gdn_c  = 2 * qs->gdn_nk * qs->gdn_dk + qs->gdn_nv * qs->gdn_dv;
+    const int gdn_z  = qs->gdn_nv * qs->gdn_dv;
+    for (int l = 0; l < spec->nl; l++) {
+        const TriPiQ4Layer *ql = &Q4.layers[l];
+        for (int s = 0; s < TRIPI_LORA_SLOT_COUNT; s++) {
+            const TriPiLoraMatrix *lm = &spec->layers[l].slot[s];
+            if (lm->rank <= 0) continue;
+            int exp_in = 0, exp_out = 0;
+            switch (s) {
+                case TRIPI_LORA_Q:
+                    exp_in  = qs->H;
+                    exp_out = ql->is_recr ? gdn_c : (2 * q_dim);
+                    break;
+                case TRIPI_LORA_K:
+                    exp_in  = qs->H;
+                    exp_out = ql->is_recr ? gdn_z : kv_dim;
+                    break;
+                case TRIPI_LORA_ATTN_GATE:
+                    if (!ql->is_recr) return -1;
+                    exp_in  = qs->H;
+                    exp_out = gdn_z;
+                    break;
+                case TRIPI_LORA_V:
+                    if (ql->is_recr) return -1;
+                    exp_in  = qs->H;
+                    exp_out = kv_dim;
+                    break;
+                case TRIPI_LORA_O:
+                    exp_in  = ql->is_recr ? gdn_z : q_dim;
+                    exp_out = qs->H;
+                    break;
+                case TRIPI_LORA_ALPHA:
+                case TRIPI_LORA_BETA:
+                    if (!ql->is_recr) return -1;
+                    exp_in  = qs->H;
+                    exp_out = qs->gdn_nv;
+                    break;
+                case TRIPI_LORA_SHEXP_GATE:
+                case TRIPI_LORA_SHEXP_UP:
+                    if (ql->shexp_ff <= 0) return -1;
+                    exp_in  = qs->H;
+                    exp_out = ql->shexp_ff;
+                    break;
+                case TRIPI_LORA_SHEXP_DOWN:
+                    if (ql->shexp_ff <= 0) return -1;
+                    exp_in  = ql->shexp_ff;
+                    exp_out = qs->H;
+                    break;
+                default:
+                    return -1;
+            }
+            if (exp_in <= 0 || exp_out <= 0 || lm->in_dim != exp_in || lm->out_dim != exp_out) {
+                return -1;
+            }
+        }
+    }
+    return v2_lora_rt_init(&Q4.lora, spec, Q4.spec.nl);
 }
 
 void tripi_v2_q4_reset_kv(void) {
@@ -5040,6 +5128,11 @@ static void q4_run_gdn_layer_multi(
         v2_linear_batch(L->wbeta,  L->t_beta,  NV, H, total_n, h_in, Q4.gdn_beta,  NV);
         v2_linear_batch(L->walpha, L->t_alpha, NV, H, total_n, h_in, Q4.gdn_alpha, NV);
     }
+    v2_lora_rt_apply(&Q4.lora, l, TRIPI_LORA_Q,         h_in, H, total_n, Q4.gdn_qkv,   gdn_c);
+    v2_lora_rt_apply(&Q4.lora, l, TRIPI_LORA_K,         h_in, H, total_n, Q4.gdn_z,     gdn_z);
+    v2_lora_rt_apply(&Q4.lora, l, TRIPI_LORA_ATTN_GATE, h_in, H, total_n, Q4.gdn_z,     gdn_z);
+    v2_lora_rt_apply(&Q4.lora, l, TRIPI_LORA_ALPHA,     h_in, H, total_n, Q4.gdn_alpha, NV);
+    v2_lora_rt_apply(&Q4.lora, l, TRIPI_LORA_BETA,      h_in, H, total_n, Q4.gdn_beta,  NV);
 
     // 2. Per-slot Conv1D + SiLU
     for (int b = 0; b < B; b++) {
@@ -5098,6 +5191,7 @@ static void q4_run_gdn_layer_multi(
     const uint8_t *wo = use_pf_o ? L->ssm_out_pf : L->ssm_out;
     const int      to = use_pf_o ? L->t_ssm_out_pf : L->t_ssm_out;
     v2_linear_batch(wo, to, H, gdn_z, total_n, Q4.gdn_out, out_y, H);
+    v2_lora_rt_apply(&Q4.lora, l, TRIPI_LORA_O, Q4.gdn_out, gdn_z, total_n, out_y, H);
 }
 
 static void q4_run_qsa_kv_only_multi(
@@ -5214,6 +5308,9 @@ static void q4_run_qsa_layer_multi(
     v2_linear_batch(wq, tq, 2 * q_dim, H, total_n, h_in, Q4.qg_buf, 2 * q_dim);
     v2_linear_batch(wk, tk, kv_dim,    H, total_n, h_in, Q4.k_buf,  kv_dim);
     v2_linear_batch(wv, tv, kv_dim,    H, total_n, h_in, Q4.v_buf,  kv_dim);
+    v2_lora_rt_apply(&Q4.lora, l, TRIPI_LORA_Q, h_in, H, total_n, Q4.qg_buf, 2 * q_dim);
+    v2_lora_rt_apply(&Q4.lora, l, TRIPI_LORA_K, h_in, H, total_n, Q4.k_buf,  kv_dim);
+    v2_lora_rt_apply(&Q4.lora, l, TRIPI_LORA_V, h_in, H, total_n, Q4.v_buf,  kv_dim);
 
     for (int b = 0; b < B; b++) {
         Q4StateSlot *sl = &Q4_SLOTS[sids[b]];
@@ -5276,6 +5373,7 @@ static void q4_run_qsa_layer_multi(
         else q4_qsa_outgate_task(0, 1, &ogc);
     }
     v2_linear_batch(wo, to, H, q_dim, total_n, Q4.attn_buf, out_y, H);
+    v2_lora_rt_apply(&Q4.lora, l, TRIPI_LORA_O, Q4.attn_buf, q_dim, total_n, out_y, H);
 }
 
 int tripi_v2_q4_batch_snapshot(int B, const int32_t *slot_ids) {

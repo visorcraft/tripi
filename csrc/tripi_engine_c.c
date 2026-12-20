@@ -110,6 +110,7 @@ void tripi_engine_config_default(TriPiEngineConfig *cfg) {
     cfg->gpu_head_policy   = TRIPI_POLICY_OFF;
     cfg->bounded_kv_policy = TRIPI_POLICY_OFF;
     cfg->eager_npu         = 0;
+    cfg->lora_scale        = 1.0f;
 }
 
 void tripi_gen_params_default(TriPiGenParams *p) {
@@ -342,6 +343,14 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
     eng->cfg.tstream_path     = tripi_eng_keep_strdup(&eng->keep, cfg->tstream_path);
     eng->cfg.npu_cache_dir = tripi_eng_keep_strdup(&eng->keep, cfg->npu_cache_dir);
     eng->cfg.spv_dir       = tripi_eng_keep_strdup(&eng->keep, cfg->spv_dir);
+    eng->cfg.lora_path     = tripi_eng_keep_strdup(&eng->keep, cfg->lora_path);
+    if (eng->cfg.lora_scale == 0.0f) eng->cfg.lora_scale = 1.0f;
+    if (eng->cfg.n_loras < 0) eng->cfg.n_loras = 0;
+    if (eng->cfg.n_loras > TRIPI_MAX_LORAS) eng->cfg.n_loras = TRIPI_MAX_LORAS;
+    for (int li = 0; li < eng->cfg.n_loras; li++) {
+        eng->cfg.lora_paths[li] = tripi_eng_keep_strdup(&eng->keep, cfg->lora_paths[li]);
+        if (eng->cfg.lora_scales[li] == 0.0f) eng->cfg.lora_scales[li] = eng->cfg.lora_scale;
+    }
     if (!eng->cfg.gguf_path) { tripi_engine_destroy(eng); return NULL; }
     if (eng->cfg.tmax <= 0) eng->cfg.tmax = 4096;
 
@@ -520,6 +529,80 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
     }
     eng->plan.mem.host_anon_bytes += eng->info.kv_bytes;
 
+    {
+        TriPiLoraLoadItem litems[TRIPI_MAX_LORAS];
+        int n_litems = 0;
+        if (eng->cfg.n_loras > 0) {
+            for (int li = 0; li < eng->cfg.n_loras && n_litems < TRIPI_MAX_LORAS; li++) {
+                if (eng->cfg.lora_paths[li] && eng->cfg.lora_paths[li][0]) {
+                    litems[n_litems].path_or_dir = eng->cfg.lora_paths[li];
+                    litems[n_litems].scale       = eng->cfg.lora_scales[li];
+                    n_litems++;
+                }
+            }
+        } else if (eng->cfg.lora_path && eng->cfg.lora_path[0]) {
+            litems[0].path_or_dir = eng->cfg.lora_path;
+            litems[0].scale       = eng->cfg.lora_scale;
+            n_litems = 1;
+        }
+        if (n_litems > 0) {
+            if (eng->info.family == TRIPI_FAMILY_GEMMA4) {
+                fprintf(stderr,
+                        "tripi_engine: error: runtime --lora requires CPU projection execution; "
+                        "arch=%s runs fused TNPU0003/TNPU0004 binary graphs (use an offline-merged GGUF)\n",
+                        arch);
+                tripi_engine_destroy(eng);
+                return NULL;
+            }
+            if (eng->info.family == TRIPI_FAMILY_PIXELLM) {
+                fprintf(stderr, "tripi_engine: error: runtime --lora is not supported for arch=%s\n", arch);
+                tripi_engine_destroy(eng);
+                return NULL;
+            }
+            char lerr[256] = {0};
+            eng->lora = tripi_lora_open_stack(litems, n_litems,
+                                              eng->info.nl, eng->info.H, eng->info.FF,
+                                              lerr, sizeof(lerr));
+            if (!eng->lora) {
+                fprintf(stderr, "tripi_engine: error: failed to load --lora (%d adapter%s): %s\n",
+                        n_litems, n_litems == 1 ? "" : "s", lerr[0] ? lerr : "unknown error");
+                tripi_engine_destroy(eng);
+                return NULL;
+            }
+            const TriPiLoraSpec *lspec = tripi_lora_spec(eng->lora);
+            int attach_rc = -1;
+            switch (eng->info.family) {
+                case TRIPI_FAMILY_DENSE:  attach_rc = tripi_v2_dense_set_lora(lspec); break;
+                case TRIPI_FAMILY_MOE:    attach_rc = tripi_v2_moe_set_lora(lspec); break;
+                case TRIPI_FAMILY_QWEN4:  attach_rc = tripi_v2_q4_set_lora(lspec); break;
+                case TRIPI_FAMILY_GPTOSS: attach_rc = tripi_v2_gptoss_set_lora(lspec); break;
+                case TRIPI_FAMILY_FLUNG:  attach_rc = tripi_flung_set_lora(eng->flung, lspec); break;
+                default: attach_rc = -1; break;
+            }
+            if (attach_rc != 0) {
+                fprintf(stderr,
+                        "tripi_engine: error: failed to attach --lora to arch=%s "
+                        "(check layer count, projection shapes, or unsupported slot for this architecture)\n",
+                        arch);
+                tripi_engine_destroy(eng);
+                return NULL;
+            }
+            eng->info.has_lora = true;
+            eng->info.n_loras  = n_litems;
+            if (is_dense27b_npu_cand && eng->dense27b_dir[0]) {
+                fprintf(stderr,
+                        "tripi_engine: runtime LoRA active (%d adapter%s, %d pairs); running CPU path "
+                        "(use offline-merged GGUF for NPU)\n",
+                        n_litems, n_litems == 1 ? "" : "s", tripi_lora_num_pairs(eng->lora));
+            }
+            is_dense27b_npu_cand = false;
+            eng->dense27b_dir[0] = '\0';
+            if (eng->info.family != TRIPI_FAMILY_FLUNG) {
+                (void)tripi_v2_set_active_threads(tripi_v2_get_spawned_threads());
+            }
+        }
+    }
+
     eng->info.can_batch = (!eng->info.has_stream &&
                            !eng->info.has_loopres &&
                            ((eng->info.family == TRIPI_FAMILY_MOE &&
@@ -653,7 +736,7 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
 
     bool want_npu = (eng->cfg.npu_cache_dir && eng->cfg.npu_cache_dir[0] &&
                      eng->cfg.npu_policy != TRIPI_POLICY_OFF &&
-                     !eng->info.has_stream && !eng->info.has_loopres &&
+                     !eng->info.has_stream && !eng->info.has_loopres && !eng->info.has_lora &&
                      tripi_eng_arch_supports_tnpu_moe(eng->info.arch) &&
                      (eng->info.family == TRIPI_FAMILY_QWEN4 || eng->info.family == TRIPI_FAMILY_MOE));
     if (want_npu) {
@@ -881,9 +964,11 @@ void tripi_engine_destroy(TriPiEngine *eng) {
     tripi_solospec_close(eng->solospec);
     tripi_drafter_close(eng->drafter);
     tripi_zaya_heads_close(eng->zaya_heads);
+    tripi_lora_close(eng->lora);
     eng->drafter = NULL;
     eng->solospec = NULL;
     eng->zaya_heads = NULL;
+    eng->lora = NULL;
 
     /* Close Gemma-4 runner AFTER drafter because tripi_gemma4_close shuts down libtripi_cix */
     if (eng->gemma4_runner) {
@@ -1391,6 +1476,27 @@ int tripi_engine_prefill_embeds_ex(TriPiEngine *eng, const int32_t *ids, const f
 int tripi_engine_prefill_ex(TriPiEngine *eng, const int32_t *ids, int n, int pos0, bool do_head,
                             float *out_h, int32_t *out_tok) {
     return tripi_engine_prefill_embeds_ex(eng, ids, NULL, n, pos0, do_head, out_h, out_tok);
+}
+
+int tripi_engine_prefill_all_h_ex(TriPiEngine *eng, const int32_t *ids, int n, int pos0,
+                                  float *out_all_h) {
+    if (!eng || !ids || n <= 0 || !out_all_h) return -1;
+    tripi_eng_clear_backend_err(eng);
+    int rc = -1;
+    if (eng->info.family == TRIPI_FAMILY_MOE) {
+        if ((eng->dense27b_runner || tripi_eng_try_lazy_dense27b_init(eng)) &&
+            !tripi_dense27b_is_quarantined(eng->dense27b_runner)) {
+            rc = tripi_dense27b_prefill(eng->dense27b_runner, ids, NULL, n, pos0,
+                                        NULL, NULL, out_all_h, NULL, 0);
+        } else {
+            (void)tripi_v2_set_active_threads(tripi_v2_get_spawned_threads());
+            rc = tripi_v2_moe_prefill_all_h(ids, n, pos0, out_all_h);
+        }
+    }
+    int berr = tripi_eng_check_backend_err(eng);
+    if (rc == 0 && berr != 0) rc = berr;
+    if (rc != 0 && eng->last_error == 0) eng->last_error = rc;
+    return rc;
 }
 
 int32_t tripi_engine_prefill(TriPiEngine *eng, const int32_t *ids, int n, int pos0, bool do_head, float *out_h) {

@@ -65,6 +65,7 @@ typedef struct {
     int               trans_ne;
     int               trans_k;
     uint16_t          trans_min_prob_q15;
+    V2LoraRuntime     lora;
 } TriPiGptOssState;
 
 static TriPiGptOssState GO;
@@ -531,6 +532,11 @@ static void go_forward_chunk(const int32_t *ids, int M, int pos0) {
         v2_linear_batch(L->wq, L->tq, q_dim,  H, M, GO.xn_buf, GO.q_buf, q_dim);
         v2_linear_batch(L->wk, L->tk, kv_dim, H, M, GO.xn_buf, GO.k_buf, kv_dim);
         v2_linear_batch(L->wv, L->tv, kv_dim, H, M, GO.xn_buf, GO.v_buf, kv_dim);
+        v2_lora_rt_apply(&GO.lora, l, TRIPI_LORA_Q, GO.xn_buf, H, M, GO.q_buf, q_dim);
+        v2_lora_rt_apply(&GO.lora, l, TRIPI_LORA_K, GO.xn_buf, H, M, GO.k_buf, kv_dim);
+        v2_lora_rt_apply(&GO.lora, l, TRIPI_LORA_V, GO.xn_buf, H, M, GO.v_buf, kv_dim);
+        v2_lora_rt_apply_split3(&GO.lora, l, TRIPI_LORA_QKV, GO.xn_buf, H, M,
+                                GO.q_buf, q_dim, q_dim, GO.k_buf, kv_dim, kv_dim, GO.v_buf, kv_dim, kv_dim);
         go_add_bias_rows(GO.q_buf, L->bq, M, q_dim);
         go_add_bias_rows(GO.k_buf, L->bk, M, kv_dim);
         go_add_bias_rows(GO.v_buf, L->bv, M, kv_dim);
@@ -556,6 +562,7 @@ static void go_forward_chunk(const int32_t *ids, int M, int pos0) {
 
         // 5. Output projection + bias + residual -> ffn_inp (stored in x_buf)
         v2_linear_batch(L->wo, L->to, H, q_dim, M, GO.attn_buf, GO.o_buf, H);
+        v2_lora_rt_apply(&GO.lora, l, TRIPI_LORA_O, GO.attn_buf, q_dim, M, GO.o_buf, H);
         go_add_bias_rows(GO.o_buf, L->bo, M, H);
         for (int t = 0; t < M; t++) {
             float *xt = GO.x_buf + (size_t)t * H;
@@ -972,7 +979,33 @@ void tripi_v2_gptoss_free(void) {
     free(GO.scores_buf);
     free(GO.tap_buf);
     free(GO.trans_table);
+    v2_lora_rt_free(&GO.lora);
     memset(&GO, 0, sizeof(GO));
+}
+
+int tripi_v2_gptoss_set_lora(const TriPiLoraSpec *spec) {
+    if (!GO.active) return -1;
+    if (!spec || spec->nl <= 0 || !spec->layers) { v2_lora_rt_free(&GO.lora); return 0; }
+    if (spec->nl > GO.spec.nl) return -1;
+    const TriPiGptOssSpec *gs = &GO.spec;
+    const int q_dim = GO.q_dim, kv_dim = GO.kv_dim, qkv_dim = q_dim + 2 * kv_dim;
+    for (int l = 0; l < spec->nl; l++) {
+        for (int s = 0; s < TRIPI_LORA_SLOT_COUNT; s++) {
+            const TriPiLoraMatrix *lm = &spec->layers[l].slot[s];
+            if (lm->rank <= 0) continue;
+            int exp_in = 0, exp_out = 0;
+            switch (s) {
+                case TRIPI_LORA_Q:   exp_in = gs->H; exp_out = q_dim;   break;
+                case TRIPI_LORA_K:   exp_in = gs->H; exp_out = kv_dim;  break;
+                case TRIPI_LORA_V:   exp_in = gs->H; exp_out = kv_dim;  break;
+                case TRIPI_LORA_QKV: exp_in = gs->H; exp_out = qkv_dim; break;
+                case TRIPI_LORA_O:   exp_in = q_dim; exp_out = gs->H;   break;
+                default: return -1;
+            }
+            if (lm->in_dim != exp_in || lm->out_dim != exp_out) return -1;
+        }
+    }
+    return v2_lora_rt_init(&GO.lora, spec, GO.spec.nl);
 }
 
 void tripi_v2_gptoss_reset_kv(void) {

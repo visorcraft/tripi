@@ -109,5 +109,10 @@ int test_anima_text_and_vae_board(void);
 /* Anima-Gem-2.9B DiT core */
 int test_anima_dit_unit(void);
 int test_anima_cli_and_server_board(void);
+/* EcoSlop-9B detection + runtime PEFT LoRA */
+int test_detect_pool_heads_unit(void);
+int test_lora_qwen35_runtime_parity(void);
+int test_lora_universal_modular(void);
+int test_detect_ecoslop_9b_board(void);
 
 #endif /* TRIPI_TEST_HARNESS_H */
