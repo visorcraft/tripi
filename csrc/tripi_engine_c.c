@@ -589,7 +589,12 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
             const TriPiLoraSpec *lspec = tripi_lora_spec(eng->lora);
             int attach_rc = -1;
             switch (eng->info.family) {
-                case TRIPI_FAMILY_DENSE:  attach_rc = tripi_v2_dense_set_lora(lspec); break;
+                case TRIPI_FAMILY_DENSE: {
+                    TriPiV2DenseCtx *prev_d = tripi_v2_dense_ctx_bind(eng->v2_dense_ctx);
+                    attach_rc = tripi_v2_dense_set_lora(lspec);
+                    tripi_v2_dense_ctx_bind(prev_d);
+                    break;
+                }
                 case TRIPI_FAMILY_MOE:    attach_rc = tripi_v2_moe_set_lora(lspec); break;
                 case TRIPI_FAMILY_QWEN4:  attach_rc = tripi_v2_q4_set_lora(lspec); break;
                 case TRIPI_FAMILY_GPTOSS: attach_rc = tripi_v2_gptoss_set_lora(lspec); break;
@@ -1035,7 +1040,10 @@ void tripi_engine_destroy(TriPiEngine *eng) {
     if (eng->dma_lat_fd >= 0) { close(eng->dma_lat_fd); eng->dma_lat_fd = -1; }
     free(eng->npu_top_ids);
     free(eng->npu_top_wts);
-    if (eng->info.family == TRIPI_FAMILY_DENSE && eng->dense_spec.nl > 0) {
+    if (eng->v2_dense_ctx) {
+        tripi_v2_dense_ctx_destroy(eng->v2_dense_ctx);
+        eng->v2_dense_ctx = NULL;
+    } else if (eng->info.family == TRIPI_FAMILY_DENSE && eng->dense_spec.nl > 0) {
         tripi_v2_dense_free();
     } else if (eng->info.family == TRIPI_FAMILY_MOE && eng->moe_spec.nl > 0) {
         if (eng->info.has_mtp) tripi_v2_moe_mtp_free();
@@ -1153,7 +1161,12 @@ void tripi_engine_reset(TriPiEngine *eng) {
         return;
     }
     switch (eng->info.family) {
-        case TRIPI_FAMILY_DENSE:  tripi_v2_dense_reset_kv(); break;
+        case TRIPI_FAMILY_DENSE: {
+            TriPiV2DenseCtx *prev_d = tripi_v2_dense_ctx_bind(eng->v2_dense_ctx);
+            tripi_v2_dense_reset_kv();
+            tripi_v2_dense_ctx_bind(prev_d);
+            break;
+        }
         case TRIPI_FAMILY_MOE:
             tripi_v2_moe_reset_kv();
             if (eng->info.has_mtp) tripi_v2_moe_mtp_reset_kv();
@@ -1532,10 +1545,13 @@ int tripi_engine_prefill_embeds_ex(TriPiEngine *eng, const int32_t *ids, const f
     int32_t tok = -1;
     int rc = 0;
     switch (eng->info.family) {
-        case TRIPI_FAMILY_DENSE:
+        case TRIPI_FAMILY_DENSE: {
+            TriPiV2DenseCtx *prev_d = tripi_v2_dense_ctx_bind(eng->v2_dense_ctx);
             if (embeds_opt) tok = tripi_v2_dense_prefill_embeds(ids, embeds_opt, n, pos0, h, do_head ? 1 : 0);
             else            tok = tripi_v2_dense_prefill(ids, n, pos0, h, do_head ? 1 : 0);
+            tripi_v2_dense_ctx_bind(prev_d);
             break;
+        }
         case TRIPI_FAMILY_MOE:
             if ((eng->dense27b_runner || tripi_eng_try_lazy_dense27b_init(eng)) &&
                 !tripi_dense27b_is_quarantined(eng->dense27b_runner)) {
@@ -1654,9 +1670,12 @@ int tripi_engine_step_ex(TriPiEngine *eng, int32_t tok, int pos, float *out_h, i
     float *h = out_h ? out_h : eng->h_buf;
     int32_t nt = -1;
     switch (eng->info.family) {
-        case TRIPI_FAMILY_DENSE:
+        case TRIPI_FAMILY_DENSE: {
+            TriPiV2DenseCtx *prev_d = tripi_v2_dense_ctx_bind(eng->v2_dense_ctx);
             nt = tripi_v2_dense_step(tok, pos, h, 0, eng->info.vocab, NULL);
+            tripi_v2_dense_ctx_bind(prev_d);
             break;
+        }
         case TRIPI_FAMILY_MOE:
             if ((eng->dense27b_runner || tripi_eng_try_lazy_dense27b_init(eng)) &&
                 !tripi_dense27b_is_quarantined(eng->dense27b_runner)) {
@@ -1718,9 +1737,12 @@ int tripi_engine_body_step_ex(TriPiEngine *eng, int32_t tok, int pos, float *out
     tripi_eng_clear_backend_err(eng);
     float *h = out_h ? out_h : eng->h_buf;
     switch (eng->info.family) {
-        case TRIPI_FAMILY_DENSE:
+        case TRIPI_FAMILY_DENSE: {
+            TriPiV2DenseCtx *prev_d = tripi_v2_dense_ctx_bind(eng->v2_dense_ctx);
             (void)tripi_v2_dense_step(tok, pos, h, 0, 0, NULL);
+            tripi_v2_dense_ctx_bind(prev_d);
             break;
+        }
         case TRIPI_FAMILY_MOE:
             if ((eng->dense27b_runner || tripi_eng_try_lazy_dense27b_init(eng)) &&
                 !tripi_dense27b_is_quarantined(eng->dense27b_runner)) {
@@ -1903,7 +1925,12 @@ int tripi_engine_logits(TriPiEngine *eng, const float *h, float *out_logits) {
         return tripi_ops_logits(eng->ops, eng->ops_ctx, h, out_logits);
     }
     switch (eng->info.family) {
-        case TRIPI_FAMILY_DENSE:  tripi_v2_dense_logits(h, out_logits);  return 0;
+        case TRIPI_FAMILY_DENSE: {
+            TriPiV2DenseCtx *prev_d = tripi_v2_dense_ctx_bind(eng->v2_dense_ctx);
+            tripi_v2_dense_logits(h, out_logits);
+            tripi_v2_dense_ctx_bind(prev_d);
+            return 0;
+        }
         case TRIPI_FAMILY_MOE:    tripi_v2_moe_logits(h, out_logits);    return 0;
         case TRIPI_FAMILY_QWEN4:  tripi_v2_q4_logits(h, out_logits);     return 0;
         case TRIPI_FAMILY_GPTOSS: tripi_v2_gptoss_logits(h, out_logits); return 0;

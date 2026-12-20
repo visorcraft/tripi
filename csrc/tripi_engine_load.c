@@ -582,7 +582,14 @@ int tripi_eng_load_dense_gqa(TriPiEngine *eng) {
     sp->output_w = out->ptr; sp->output_type = out->ggml_type;
     sp->layers = layers;
 
-    if (tripi_v2_dense_init(sp) != 0) return -1;
+    if (!eng->v2_dense_ctx) {
+        eng->v2_dense_ctx = tripi_v2_dense_ctx_create();
+        if (!eng->v2_dense_ctx) return -1;
+    }
+    TriPiV2DenseCtx *prev_d = tripi_v2_dense_ctx_bind(eng->v2_dense_ctx);
+    int drc = tripi_v2_dense_init(sp);
+    tripi_v2_dense_ctx_bind(prev_d);
+    if (drc != 0) return -1;
     eng->out_norm_ref = onorm;
     eng->eps = eps;
     eng->HC = 1;

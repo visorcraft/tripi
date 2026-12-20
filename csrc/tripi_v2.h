@@ -121,6 +121,11 @@ typedef struct {
     const TriPiDenseLayer *layers;
 } TriPiDenseSpec;
 
+typedef struct TriPiV2DenseCtx TriPiV2DenseCtx;
+TriPiV2DenseCtx *tripi_v2_dense_ctx_create(void);
+void             tripi_v2_dense_ctx_destroy(TriPiV2DenseCtx *ctx);
+TriPiV2DenseCtx *tripi_v2_dense_ctx_bind(TriPiV2DenseCtx *ctx);
+
 int     tripi_v2_dense_init(const TriPiDenseSpec *spec);
 int     tripi_v2_dense_set_lora(const TriPiLoraSpec *spec);
 void    tripi_v2_dense_free(void);

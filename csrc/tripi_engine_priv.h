@@ -180,6 +180,9 @@ struct TriPiEngine {
     const TriPiBackendOps     *ops;
     void                      *ops_ctx;
     TriPiResolvedConfig        resolved_cfg;
+
+    /* R1: per-instance v2 backend contexts */
+    TriPiV2DenseCtx           *v2_dense_ctx;
 };
 
 /* Core helpers (tripi_engine_c.c) */

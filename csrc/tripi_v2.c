@@ -59,6 +59,13 @@ typedef struct {
     V2TaskFn    fn;
     void       *ctx;
 
+    /* R1: active per-instance backend context pointers propagated to workers */
+    void       *active_abuf;
+    void       *active_dense;
+    void       *active_moe;
+    void       *active_q4;
+    void       *active_go;
+
     // Sleep fallback when idle > 15 ms so idle CPU is 0%
     pthread_mutex_t mu;
     pthread_cond_t  cv;
@@ -67,6 +74,11 @@ typedef struct {
 } V2Pool;
 
 static V2Pool P;
+static pthread_mutex_t g_v2_dispatch_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* R1: Forward declarations for per-instance context propagation into worker threads */
+static void v2_tls_capture_to_pool(void);
+static void v2_tls_restore_from_pool(void);
 
 // Saved caller affinity before pinning worker 0 (mutex-guarded & owner-checked across threads/shutdown)
 static pthread_mutex_t g_v2_aff_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -164,6 +176,7 @@ static void *v2_worker_main(void *arg) {
         my_gen = atomic_load_explicit(&P.gen, memory_order_acquire);
         if (atomic_load_explicit(&P.stop, memory_order_acquire)) return NULL;
         v2_in_parallel = 1;
+        v2_tls_restore_from_pool();
         P.fn(tid, P.nt, P.ctx);
         v2_in_parallel = 0;
         atomic_fetch_add_explicit(&P.done_cnt, 1, memory_order_release);
@@ -191,7 +204,9 @@ void v2_parallel(V2TaskFn fn, void *ctx) {
         fn(0, 1, ctx);
         return;
     }
+    pthread_mutex_lock(&g_v2_dispatch_mu);
     g_v2_par_calls++;
+    v2_tls_capture_to_pool();
     P.fn = fn;
     P.ctx = ctx;
     atomic_store_explicit(&P.done_cnt, 0, memory_order_relaxed);
@@ -218,6 +233,7 @@ void v2_parallel(V2TaskFn fn, void *ctx) {
         }
         __asm__ volatile("yield" ::: "memory");
     }
+    pthread_mutex_unlock(&g_v2_dispatch_mu);
 }
 
 static inline void v2_split_range(int tid, int total, int align, int *lo, int *hi) {
@@ -384,7 +400,9 @@ typedef struct {
     const float  *x_f32;
 } V2ActBuf;
 
-static V2ActBuf A_BUF;
+static V2ActBuf g_default_ABUF;
+static _Thread_local V2ActBuf *g_cur_ABUF = &g_default_ABUF;
+#define A_BUF (*g_cur_ABUF)
 
 static inline int v2_fmt_uses_iq_smmla(int fmt, int K) {
     return tripi_fmt_has_iq_smmla(fmt) && ((K & 255) == 0);
@@ -3537,7 +3555,43 @@ typedef struct {
     V2LoraRuntime   lora;
 } V2Dense;
 
-static V2Dense D;
+struct TriPiV2DenseCtx {
+    V2Dense  dense;
+    V2ActBuf act_buf;
+};
+
+static struct TriPiV2DenseCtx g_default_dense_ctx;
+static _Thread_local struct TriPiV2DenseCtx *g_cur_dense_ctx = &g_default_dense_ctx;
+#define D (g_cur_dense_ctx->dense)
+
+TriPiV2DenseCtx *tripi_v2_dense_ctx_create(void) {
+    return (TriPiV2DenseCtx *)calloc(1, sizeof(TriPiV2DenseCtx));
+}
+
+TriPiV2DenseCtx *tripi_v2_dense_ctx_bind(TriPiV2DenseCtx *ctx) {
+    TriPiV2DenseCtx *prev = (g_cur_dense_ctx == &g_default_dense_ctx) ? NULL : g_cur_dense_ctx;
+    g_cur_dense_ctx = ctx ? ctx : &g_default_dense_ctx;
+    g_cur_ABUF      = &g_cur_dense_ctx->act_buf;
+    return prev;
+}
+
+void tripi_v2_dense_ctx_destroy(TriPiV2DenseCtx *ctx) {
+    if (!ctx) return;
+    TriPiV2DenseCtx *prev = tripi_v2_dense_ctx_bind(ctx);
+    tripi_v2_dense_free();
+    tripi_v2_dense_ctx_bind(prev == ctx ? NULL : prev);
+    free(ctx);
+}
+
+static void v2_tls_capture_to_pool(void) {
+    P.active_abuf  = g_cur_ABUF;
+    P.active_dense = g_cur_dense_ctx;
+}
+
+static void v2_tls_restore_from_pool(void) {
+    if (P.active_abuf)  g_cur_ABUF      = (V2ActBuf *)P.active_abuf;
+    if (P.active_dense) g_cur_dense_ctx = (struct TriPiV2DenseCtx *)P.active_dense;
+}
 
 int tripi_v2_dense_init(const TriPiDenseSpec *spec) {
     if (!spec || !spec->layers) return -1;
