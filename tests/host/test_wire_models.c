@@ -1110,6 +1110,81 @@ static void test_ideogram4_e2e(const char *tmp_dir) {
         CHECK(png2 != NULL && png2_len > 32 && memcmp(png2, "\x89PNG\r\n\x1a\n", 8) == 0,
               "real NF4 Qwen3-VL E2E produced valid PNG");
         free(png2);
+
+        /* Negative tests for NEW-P0-1 (feature dim mismatch), NEW-P0-2 (bad GQA),
+         * NEW-P0-3 (U8 embedding dtype), and NEW-P1-5 (incomplete VAE BN pair). */
+        snprintf(p3, sizeof(p3), "%s/text_encoder/config.json", i4_dir);
+        tf = fopen(p3, "wb"); CHECK(tf != NULL, "rewrite bad gqa cfg");
+        fprintf(tf, "{\"text_config\":{\"num_hidden_layers\":2,\"hidden_size\":8,\"intermediate_size\":16,"
+                    "\"num_attention_heads\":3,\"num_key_value_heads\":2,\"head_dim\":4,\"vocab_size\":64}}\n");
+        fclose(tf);
+        err[0] = '\0';
+        CHECK(tripi_i4_generate_png(i4_dir, "neon", &gcfg, &png2, &png2_len, &st2, err, sizeof(err)) != 0,
+              "NEW-P0-2: non-divisible NH/NKV must be rejected");
+        CHECK(strstr(err, "invalid Qwen3-VL config") != NULL, "NEW-P0-2 msg: %s", err);
+
+        tf = fopen(p3, "wb"); CHECK(tf != NULL, "rewrite dim mismatch cfg");
+        fprintf(tf, "{\"text_config\":{\"num_hidden_layers\":2,\"hidden_size\":16,\"intermediate_size\":16,"
+                    "\"num_attention_heads\":2,\"num_key_value_heads\":1,\"head_dim\":8,\"vocab_size\":64}}\n");
+        fclose(tf);
+        err[0] = '\0';
+        CHECK(tripi_i4_generate_png(i4_dir, "neon", &gcfg, &png2, &png2_len, &st2, err, sizeof(err)) != 0,
+              "NEW-P0-1: H * num_taps != llm_features_dim must be rejected");
+        CHECK(strstr(err, "feature dim mismatch") != NULL, "NEW-P0-1 msg: %s", err);
+
+        /* Restore valid config, write U8 embed_tokens.weight -> NEW-P0-3 reject */
+        tf = fopen(p3, "wb"); CHECK(tf != NULL, "restore valid cfg");
+        fprintf(tf, "{\"text_config\":{\"num_hidden_layers\":2,\"hidden_size\":8,\"intermediate_size\":16,"
+                    "\"num_attention_heads\":2,\"num_key_value_heads\":1,\"head_dim\":4,\"vocab_size\":64}}\n");
+        fclose(tf);
+        StSpec bad_emb[1];
+        memset(bad_emb, 0, sizeof(bad_emb));
+        snprintf(bad_emb[0].name, sizeof(bad_emb[0].name), "language_model.embed_tokens.weight");
+        snprintf(bad_emb[0].dtype, sizeof(bad_emb[0].dtype), "U8");
+        bad_emb[0].ndims = 2; bad_emb[0].dims[0] = 64; bad_emb[0].dims[1] = 8;
+        bad_emb[0].nbytes = 512;
+        bad_emb[0].data = calloc(1, 512);
+        snprintf(p3, sizeof(p3), "%s/text_encoder/model.safetensors", i4_dir);
+        write_st_file(p3, bad_emb, 1);
+        err[0] = '\0';
+        CHECK(tripi_i4_generate_png(i4_dir, "neon", &gcfg, &png2, &png2_len, &st2, err, sizeof(err)) != 0,
+              "NEW-P0-3: U8 embed_tokens must be rejected");
+        CHECK(strstr(err, "unsupported dtype") != NULL, "NEW-P0-3 msg: %s", err);
+
+        /* NEW-P1-5: Incomplete VAE BN pair (bn.running_mean without bn.running_var) rejected */
+        char bad_vae_path[2048];
+        snprintf(bad_vae_path, sizeof(bad_vae_path), "%s/bad_bn_vae.safetensors", tmp_dir);
+        StSpec bad_vae[256];
+        int nbv = 0;
+        add_vae_conv(bad_vae, &nbv, "decoder.post_quant_conv", 4, 4, 1);
+        add_vae_conv(bad_vae, &nbv, "decoder.conv_in", 4, 4, 3);
+        add_vae_resblock(bad_vae, &nbv, "decoder.mid.block_1", 4, 4);
+        add_vae_gn(bad_vae, &nbv, "decoder.mid.attn_1.norm", 4);
+        add_vae_conv(bad_vae, &nbv, "decoder.mid.attn_1.q", 4, 4, 1);
+        add_vae_conv(bad_vae, &nbv, "decoder.mid.attn_1.k", 4, 4, 1);
+        add_vae_conv(bad_vae, &nbv, "decoder.mid.attn_1.v", 4, 4, 1);
+        add_vae_conv(bad_vae, &nbv, "decoder.mid.attn_1.proj_out", 4, 4, 1);
+        add_vae_resblock(bad_vae, &nbv, "decoder.mid.block_2", 4, 4);
+        for (int lv = 3; lv >= 0; lv--) {
+            for (int b = 0; b < 2; b++) {
+                char bp[128]; snprintf(bp, sizeof(bp), "decoder.up.%d.block.%d", lv, b);
+                add_vae_resblock(bad_vae, &nbv, bp, 4, 4);
+            }
+            if (lv != 0) {
+                char up[128]; snprintf(up, sizeof(up), "decoder.up.%d.upsample.conv", lv);
+                add_vae_conv(bad_vae, &nbv, up, 4, 4, 3);
+            }
+        }
+        add_vae_gn(bad_vae, &nbv, "decoder.norm_out", 4);
+        add_vae_conv(bad_vae, &nbv, "decoder.conv_out", 3, 4, 3);
+        add_st_f32(bad_vae, &nbv, "bn.running_mean", 1, 16, 0, 0, 0, 0.01f, 0.0f);
+        write_st_file(bad_vae_path, bad_vae, nbv);
+        TriPiIdeogram4Config vcfg;
+        (void)tripi_i4_config_from_dir(i4_dir, &vcfg);
+        err[0] = '\0';
+        CHECK(tripi_i4_vae_load(bad_vae_path, &vcfg, 1, err, sizeof(err)) == NULL,
+              "NEW-P1-5: incomplete BN pair must be rejected");
+        CHECK(strstr(err, "incomplete VAE batch-norm") != NULL, "NEW-P1-5 msg: %s", err);
     }
 
     printf("[PASS] test_ideogram4_e2e\n");
