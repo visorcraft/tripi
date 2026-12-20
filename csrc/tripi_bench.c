@@ -494,6 +494,10 @@ static const BenchTarget TARGETS[] = {
       "gemma4-e2b-npu", NULL, NULL, 7, 4096, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
     { "gemma4-lossless-accel-spec",   "accel-spec",  "gemma-4/gemma-4-E2B-it-Q8_0.gguf",
       "gemma4-e2b-npu", NULL, "gemma-4/gemma-4-E2B-it-dspark-Q8_0.gguf", 7, 4096, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
+    { "gemma4-fast-accel-batch4",     "accel-batch4", "gemma-4/gemma-4-E2B-it-Q8_0.gguf",
+      "gemma4-e2b-npu-q4t-hgsq0", NULL, NULL, 7, 4096, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL, NULL, NULL, 4, false },
+    { "gemma4-balanced-accel-batch4", "accel-batch4", "gemma-4/gemma-4-E2B-it-Q8_0.gguf",
+      "gemma4-e2b-npu-rco-v5", NULL, NULL, 7, 4096, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL, NULL, NULL, 4, false },
     /* 13. gpt-oss-120b MXFP4 (Tiered NVMe Streaming + Eagle3) */
     { "gpt-oss-120b-stream-plain",    "cpu-plain",   "streaming_models/gpt-oss-120b/gpt-oss-120b-MXFP4.gguf",
       NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, true,  14.0, 2, 0, 64, 0, 0, NULL },

@@ -212,6 +212,7 @@ typedef struct {
     bool             has_lora;
     int              n_loras;
     bool             can_batch;
+    int32_t          max_batch_cap; /* Backend max batch B (e.g. 64 for PixelLM, 8 for MoE/Qwen4/Dense-27B/Gemma-4, 1 otherwise) */
     bool             has_recurrent;
     bool             has_loopres;
     int32_t          num_loops;
@@ -285,6 +286,20 @@ int     tripi_engine_batch_forward(TriPiEngine *eng, int B, const int *slot_ids,
                                    int32_t *out_argmax_opt, float *out_h_final_opt);
 /* Batched LM head argmax (routes to Mali-G720 GPU head when active, else CPU). */
 int     tripi_engine_head_batch_argmax(TriPiEngine *eng, const float *h_rows, int M_tok, int32_t *out_ids);
+
+/* W9.1: Generic batched LM-head top-k handoff (template: Gemma-4 fused top-k + tripi_engine_sample_topk). */
+typedef struct {
+    int32_t        top_k;          /* 1..256; <=0 or >256 signals full-vocab fallback */
+    float          repeat_penalty; /* <= 1.0001f means none */
+    const int32_t *recent_ids;
+    int            n_recent;
+    int32_t       *out_ids;        /* caller buffer [top_k], sorted desc by (val, -id) */
+    float         *out_vals;       /* caller buffer [top_k], sorted desc by (val, -id) */
+    int32_t        n_out;          /* output count written (0 if unsupported/fallback) */
+} TriPiHeadTopkReq;
+
+int     tripi_engine_head_batch_topk(TriPiEngine *eng, const float *h_rows, int M_tok,
+                                     TriPiHeadTopkReq *reqs);
 /* Batched MTP drafting across B slots (out_drafts stride k; out_n_drafts[b] in 0..k). */
 int     tripi_engine_batch_mtp_draft(TriPiEngine *eng, int B, const int *slot_ids, const float *last_h,
                                      const int32_t *last_toks, int k, int32_t *out_drafts, int *out_n_drafts);

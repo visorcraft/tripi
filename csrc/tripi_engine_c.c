@@ -288,8 +288,9 @@ static TriPiEngine *create_pixellm_engine(TriPiEngine *eng, double t0) {
     eng->info.TOPK     = 0;
     eng->info.FF       = (pi.global_dim * 11) / 4;
     eng->info.vocab    = pi.vocab_size;
-    eng->info.tmax     = pi.max_bytes;
-    eng->info.kv_type  = 0;
+    eng->info.tmax          = pi.max_bytes;
+    eng->info.kv_type       = 0;
+    eng->info.max_batch_cap = 64; /* PixelLM stage-grouped continuous batching supports B=1..64 */
     /* 24 virtual global KV layers (7 x 128 x 64 x 2 BF16) + 6 local KV layers (4 x 2 x 64 x 2 BF16) */
     eng->info.kv_bytes = 5505024ULL + 12288ULL;
     eng->info.num_loops = pi.global_loops;
@@ -611,7 +612,9 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
                            ((eng->info.family == TRIPI_FAMILY_MOE &&
                              (eng->info.NE > 0 ||
                               (strcmp(arch, "qwen35") == 0 && eng->info.num_loops <= 1))) ||
-                            eng->info.family == TRIPI_FAMILY_QWEN4));
+                            eng->info.family == TRIPI_FAMILY_QWEN4 ||
+                            (eng->info.family == TRIPI_FAMILY_GEMMA4 && eng->gemma4_runner != NULL)));
+    eng->info.max_batch_cap = eng->info.can_batch ? 8 : 1;
     eng->info.kv_window = eng->cfg.kv_window;
     eng->info.kv_sinks  = eng->cfg.kv_sinks;
     snprintf(eng->info.model_fp, sizeof(eng->info.model_fp), "%s", eng->model_fp);
@@ -1637,6 +1640,9 @@ int tripi_engine_save_live_slot(TriPiEngine *eng, int slot_id, int n_pos) {
     if (eng->info.family == TRIPI_FAMILY_MOE) {
         return tripi_v2_moe_slot_save(slot_id, n_pos);
     }
+    if (eng->info.family == TRIPI_FAMILY_GEMMA4 && eng->gemma4_runner) {
+        return tripi_gemma4_slot_save_live(eng->gemma4_runner, slot_id);
+    }
     return -1;
 }
 
@@ -1645,6 +1651,9 @@ int tripi_engine_head_batch_argmax(TriPiEngine *eng, const float *h_rows, int M_
     if (eng->info.family == TRIPI_FAMILY_QWEN4) {
         tripi_v2_q4_head_batch_argmax(h_rows, M_tok, out_ids);
         return 0;
+    }
+    if (eng->info.family == TRIPI_FAMILY_GEMMA4 && eng->gemma4_runner) {
+        return tripi_gemma4_head_batch_argmax(eng->gemma4_runner, h_rows, M_tok, out_ids);
     }
     if (eng->info.family == TRIPI_FAMILY_MOE) {
         if (eng->gpu_head.active) {
@@ -1664,6 +1673,100 @@ int tripi_engine_head_batch_argmax(TriPiEngine *eng, const float *h_rows, int M_
     return -1;
 }
 
+static void eng_topk_sort_desc(int32_t *ids, float *vals, int n) {
+    for (int i = 1; i < n; i++) {
+        int32_t id = ids[i];
+        float   v  = vals[i];
+        int j = i - 1;
+        while (j >= 0 && (vals[j] < v || (vals[j] == v && ids[j] > id))) {
+            vals[j + 1] = vals[j];
+            ids[j + 1]  = ids[j];
+            j--;
+        }
+        vals[j + 1] = v;
+        ids[j + 1]  = id;
+    }
+}
+
+/* Extract exact top-k (sorted desc by (val, -id)) from a full FP32 logits row after applying
+ * repeat_penalty on up to 64 unique recent_ids, matching tripi_engine_sample() bit-for-bit. */
+static void eng_extract_topk_from_logits(float *logits, int V, TriPiHeadTopkReq *req) {
+    if (req->repeat_penalty > 1.0001f && req->recent_ids && req->n_recent > 0) {
+        int start = (req->n_recent > 64) ? (req->n_recent - 64) : 0;
+        int32_t seen[64];
+        int n_seen = 0;
+        for (int i = start; i < req->n_recent; i++) {
+            int32_t tid = req->recent_ids[i];
+            if (tid < 0 || tid >= V) continue;
+            bool dup = false;
+            for (int j = 0; j < n_seen; j++) { if (seen[j] == tid) { dup = true; break; } }
+            if (dup) continue;
+            seen[n_seen++] = tid;
+            logits[tid] = (logits[tid] > 0.0f) ? (logits[tid] / req->repeat_penalty)
+                                               : (logits[tid] * req->repeat_penalty);
+        }
+    }
+    int k_want = (req->top_k < V) ? req->top_k : V;
+    int n_out = 0;
+    for (int v = 0; v < V; v++) {
+        float val = logits[v];
+        if (n_out < k_want) {
+            req->out_ids[n_out]  = v;
+            req->out_vals[n_out] = val;
+            n_out++;
+            if (n_out == k_want) eng_topk_sort_desc(req->out_ids, req->out_vals, n_out);
+        } else if (val > req->out_vals[k_want - 1] ||
+                   (val == req->out_vals[k_want - 1] && v < req->out_ids[k_want - 1])) {
+            int j = k_want - 1;
+            while (j > 0 && (req->out_vals[j - 1] < val ||
+                             (req->out_vals[j - 1] == val && req->out_ids[j - 1] > v))) {
+                req->out_vals[j] = req->out_vals[j - 1];
+                req->out_ids[j]  = req->out_ids[j - 1];
+                j--;
+            }
+            req->out_vals[j] = val;
+            req->out_ids[j]  = v;
+        }
+    }
+    if (n_out < k_want) eng_topk_sort_desc(req->out_ids, req->out_vals, n_out);
+    req->n_out = n_out;
+}
+
+int tripi_engine_head_batch_topk(TriPiEngine *eng, const float *h_rows, int M_tok,
+                                 TriPiHeadTopkReq *reqs) {
+    if (!eng || !h_rows || M_tok <= 0 || !reqs) return -1;
+
+    if (eng->info.family == TRIPI_FAMILY_GEMMA4 && eng->gemma4_runner) {
+        TriPiG4Topk *g4_reqs = (TriPiG4Topk *)calloc((size_t)M_tok, sizeof(TriPiG4Topk));
+        if (!g4_reqs) return -1;
+        for (int m = 0; m < M_tok; m++) {
+            g4_reqs[m].top_k          = reqs[m].top_k;
+            g4_reqs[m].repeat_penalty = reqs[m].repeat_penalty;
+            g4_reqs[m].recent_ids     = reqs[m].recent_ids;
+            g4_reqs[m].n_recent       = reqs[m].n_recent;
+            g4_reqs[m].out_ids        = reqs[m].out_ids;
+            g4_reqs[m].out_vals       = reqs[m].out_vals;
+            g4_reqs[m].n_out          = 0;
+        }
+        int rc = tripi_gemma4_head_batch_topk(eng->gemma4_runner, h_rows, M_tok, g4_reqs);
+        for (int m = 0; m < M_tok; m++) reqs[m].n_out = g4_reqs[m].n_out;
+        free(g4_reqs);
+        return rc;
+    }
+
+    const int H = eng->info.H;
+    const int V = eng->info.vocab;
+    if (V <= 0 || !eng->logits_buf) return -1;
+    for (int m = 0; m < M_tok; m++) {
+        TriPiHeadTopkReq *req = &reqs[m];
+        req->n_out = 0;
+        if (!req->out_ids || !req->out_vals || req->top_k < 1 || req->top_k > 256) continue;
+        if (tripi_engine_logits(eng, h_rows + (size_t)m * (size_t)H, eng->logits_buf) != 0) return -1;
+        eng_extract_topk_from_logits(eng->logits_buf, V, req);
+    }
+    return 0;
+}
+
 int tripi_engine_batch_forward(TriPiEngine *eng, int B, const int *slot_ids, const int *pos0s,
                                const int *lens, const int32_t *flat_ids, int is_verify,
                                int32_t *out_argmax_opt, float *out_h_final_opt) {
@@ -1671,6 +1774,10 @@ int tripi_engine_batch_forward(TriPiEngine *eng, int B, const int *slot_ids, con
     if (eng->info.family == TRIPI_FAMILY_QWEN4) {
         return tripi_v2_q4_batch_forward(B, slot_ids, pos0s, lens, flat_ids, is_verify,
                                          out_argmax_opt, out_h_final_opt, NULL);
+    }
+    if (eng->info.family == TRIPI_FAMILY_GEMMA4 && eng->gemma4_runner) {
+        return tripi_gemma4_batch_forward(eng->gemma4_runner, B, slot_ids, pos0s, lens, flat_ids,
+                                          is_verify, out_argmax_opt, out_h_final_opt);
     }
     if (eng->info.family != TRIPI_FAMILY_MOE) return -1;
 
@@ -1768,6 +1875,9 @@ int tripi_engine_logits(TriPiEngine *eng, const float *h, float *out_logits) {
                     memcpy(out_logits, eng->logits_buf, (size_t)eng->info.vocab * sizeof(float));
                 }
                 return 0;
+            }
+            if (eng->gemma4_runner) {
+                return tripi_gemma4_logits_row(eng->gemma4_runner, h, out_logits);
             }
             return -1;
         case TRIPI_FAMILY_FLUNG:

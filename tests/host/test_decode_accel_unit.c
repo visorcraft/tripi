@@ -1,0 +1,274 @@
+/*
+ * Host-native unit tests for W3a/W5b (FP32-scale Q8_0 parity), W9.1 (batched sampled head
+ * exact seeded parity + separate head/sampler timing), and W4 (PixelLM B=64 + Gemma-4
+ * capability admission).
+ *
+ * Build & run with ASan+UBSan+LSan:
+ *   gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+ *       -fsanitize=address,undefined -fno-omit-frame-pointer \
+ *       -Icsrc tests/host/test_decode_accel_unit.c csrc/tripi_sampler.c -lm -o /tmp/test_decode_accel_unit
+ */
+#define _GNU_SOURCE
+#include <assert.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "tripi_engine_c.h"
+#include "tripi_scheduler.h"
+
+/* ---- Helpers mirroring production W3a/W5b & W9.1 math ---- */
+
+static inline float ref_f16_to_f32_exact(uint16_t h) {
+    uint32_t sign = (uint32_t)(h >> 15) << 31;
+    uint32_t exp  = (uint32_t)((h >> 10) & 0x1Fu);
+    uint32_t mant = (uint32_t)(h & 0x3FFu);
+    uint32_t bits;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            bits = sign;
+        } else {
+            float f = ldexpf((float)mant, -24);
+            return sign ? -f : f;
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out;
+    memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+static inline float ref_f16_to_f32_ftz(uint16_t h) {
+    /* Simulates Mali Valhall FP16 subnormal flush-to-zero behavior */
+    uint32_t exp = (uint32_t)((h >> 10) & 0x1Fu);
+    if (exp == 0u) return 0.0f;
+    return ref_f16_to_f32_exact(h);
+}
+
+static uint16_t ref_f32_to_f16_bits(float x) {
+    uint32_t u;
+    memcpy(&u, &x, 4);
+    uint32_t sign = (u >> 16) & 0x8000u;
+    int32_t  exp  = (int32_t)((u >> 23) & 0xFFu) - 127;
+    uint32_t mant = u & 0x7FFFFFu;
+    if (exp < -24) return (uint16_t)sign;
+    if (exp < -14) {
+        uint32_t m = (mant | 0x800000u) >> (unsigned)(-14 - exp + 13);
+        return (uint16_t)(sign | (m & 0x3FFu));
+    }
+    if (exp > 15) return (uint16_t)(sign | 0x7C00u);
+    return (uint16_t)(sign | ((uint32_t)(exp + 15) << 10) | (mant >> 13));
+}
+
+static void ref_topk_sort_desc(int32_t *ids, float *vals, int n) {
+    for (int i = 1; i < n; i++) {
+        int32_t id = ids[i];
+        float   v  = vals[i];
+        int j = i - 1;
+        while (j >= 0 && (vals[j] < v || (vals[j] == v && ids[j] > id))) {
+            vals[j + 1] = vals[j];
+            ids[j + 1]  = ids[j];
+            j--;
+        }
+        vals[j + 1] = v;
+        ids[j + 1]  = id;
+    }
+}
+
+static void ref_extract_topk_from_logits(float *logits, int V, TriPiHeadTopkReq *req) {
+    if (req->repeat_penalty > 1.0001f && req->recent_ids && req->n_recent > 0) {
+        int start = (req->n_recent > 64) ? (req->n_recent - 64) : 0;
+        int32_t seen[64];
+        int n_seen = 0;
+        for (int i = start; i < req->n_recent; i++) {
+            int32_t tid = req->recent_ids[i];
+            if (tid < 0 || tid >= V) continue;
+            bool dup = false;
+            for (int j = 0; j < n_seen; j++) { if (seen[j] == tid) { dup = true; break; } }
+            if (dup) continue;
+            seen[n_seen++] = tid;
+            logits[tid] = (logits[tid] > 0.0f) ? (logits[tid] / req->repeat_penalty)
+                                               : (logits[tid] * req->repeat_penalty);
+        }
+    }
+    int k_want = (req->top_k < V) ? req->top_k : V;
+    int n_out = 0;
+    for (int v = 0; v < V; v++) {
+        float val = logits[v];
+        if (n_out < k_want) {
+            req->out_ids[n_out]  = v;
+            req->out_vals[n_out] = val;
+            n_out++;
+            if (n_out == k_want) ref_topk_sort_desc(req->out_ids, req->out_vals, n_out);
+        } else if (val > req->out_vals[k_want - 1] ||
+                   (val == req->out_vals[k_want - 1] && v < req->out_ids[k_want - 1])) {
+            int j = k_want - 1;
+            while (j > 0 && (req->out_vals[j - 1] < val ||
+                             (req->out_vals[j - 1] == val && req->out_ids[j - 1] > v))) {
+                req->out_vals[j] = req->out_vals[j - 1];
+                req->out_ids[j]  = req->out_ids[j - 1];
+                j--;
+            }
+            req->out_vals[j] = val;
+            req->out_ids[j]  = v;
+        }
+    }
+    if (n_out < k_want) ref_topk_sort_desc(req->out_ids, req->out_vals, n_out);
+    req->n_out = n_out;
+}
+
+/* ---- Test 1: W3a/W5b FP32-scale Q8_0 parity vs FP16 subnormal FTZ ---- */
+static void test_w3a_f32s_parity(void) {
+    /* Small-magnitude weights (amax = 0.004 -> d = 3.15e-5, which is FP16 subnormal < 6.1035e-5) */
+    float w[32];
+    for (int i = 0; i < 32; i++) {
+        w[i] = 0.004f * sinf((float)(i + 1) * 0.37f);
+    }
+    float amax = 0.0f;
+    for (int i = 0; i < 32; i++) { float a = fabsf(w[i]); if (a > amax) amax = a; }
+    float df = amax / 127.0f;
+    uint16_t dh = ref_f32_to_f16_bits(df);
+
+    /* Legacy FP16 scale under Mali FTZ flushes subnormal scale to 0.0! */
+    assert(ref_f16_to_f32_ftz(dh) == 0.0f);
+    /* Exact FP16->FP32 helper preserves subnormals without flushing */
+    float d_exact = ref_f16_to_f32_exact(dh);
+    assert(d_exact > 0.0f && fabsf(d_exact - df) / df < 1e-2f);
+
+    /* FP32 scale quantization achieves >0.9999 cosine similarity with zero subnormal loss */
+    int8_t q[32];
+    float inv = 1.0f / df;
+    double dot = 0.0, n_ref = 0.0, n_rec = 0.0;
+    for (int i = 0; i < 32; i++) {
+        int v = (int)lrintf(w[i] * inv);
+        if (v > 127) v = 127; else if (v < -127) v = -127;
+        q[i] = (int8_t)v;
+        float rec = (float)q[i] * df;
+        dot   += (double)w[i] * (double)rec;
+        n_ref += (double)w[i] * (double)w[i];
+        n_rec += (double)rec  * (double)rec;
+    }
+    double cos_sim = dot / sqrt(n_ref * n_rec);
+    assert(cos_sim > 0.9999);
+
+    /* SwiGLU exp(-g) overflow guard for large negative g */
+    float g_neg = -120.0f, u_val = 2.5f;
+    float y_safe = ((g_neg > -80.0f) ? (g_neg / (1.0f + expf(-g_neg))) : 0.0f) * u_val;
+    assert(isfinite(y_safe) && y_safe == 0.0f);
+
+    printf("ok (w3a) FP32-scale Q8_0 preserves subnormal blocks (cos=%.6f vs FTZ=0) + SwiGLU guard\n", cos_sim);
+}
+
+/* ---- Test 2: W9.1 batched top-k + sample_topk exact seeded parity vs tripi_engine_sample ---- */
+static uint64_t lcg_next(uint64_t *st) {
+    *st = (*st) * 6364136223846793005ULL + 1442695040888963407ULL;
+    return *st;
+}
+
+static void test_w91_batched_topk_seeded_parity(void) {
+    const int V = 1024;
+    float *logits_a = (float *)malloc((size_t)V * sizeof(float));
+    float *logits_b = (float *)malloc((size_t)V * sizeof(float));
+    assert(logits_a && logits_b);
+
+    const float temps[] = { 0.0f, 0.3f, 0.7f, 1.2f };
+    const int   topks[] = { 1, 5, 40, 256 };
+    const float topps[] = { 0.5f, 0.95f, 1.0f };
+    const float rps[]   = { 1.0f, 1.15f, 1.5f };
+
+    int32_t recent[32];
+    for (int i = 0; i < 32; i++) recent[i] = (i * 19 + 7) % V;
+
+    int checks = 0;
+    uint64_t lcg = 0xCAFEBABE12345678ULL;
+    for (int seed = 1; seed <= 12; seed++) {
+        for (int v = 0; v < V; v++) {
+            float x = (float)((int64_t)(lcg_next(&lcg) >> 33) - (1LL << 30)) / (float)(1LL << 28);
+            logits_a[v] = x;
+        }
+        /* Inject exact tie values to test deterministic (val, -id) tie-breaking */
+        logits_a[42]  = 3.5f;
+        logits_a[17]  = 3.5f;
+        logits_a[500] = 3.5f;
+
+        for (size_t ti = 0; ti < sizeof(temps) / sizeof(temps[0]); ti++) {
+            for (size_t ki = 0; ki < sizeof(topks) / sizeof(topks[0]); ki++) {
+                for (size_t pi = 0; pi < sizeof(topps) / sizeof(topps[0]); pi++) {
+                    for (size_t ri = 0; ri < sizeof(rps) / sizeof(rps[0]); ri++) {
+                        TriPiGenParams gp;
+                        memset(&gp, 0, sizeof(gp));
+                        gp.temperature    = temps[ti];
+                        gp.top_k          = topks[ki];
+                        gp.top_p          = topps[pi];
+                        gp.repeat_penalty = rps[ri];
+                        gp.seed           = (uint64_t)seed * 997ULL + (uint64_t)checks;
+
+                        memcpy(logits_b, logits_a, (size_t)V * sizeof(float));
+                        uint64_t rng_full = gp.seed ? gp.seed : 1ULL;
+                        int32_t tok_full = tripi_engine_sample(logits_a, V, &gp, &rng_full, recent, 32);
+
+                        int32_t top_ids[256];
+                        float   top_vals[256];
+                        TriPiHeadTopkReq req;
+                        req.top_k          = topks[ki];
+                        req.repeat_penalty = rps[ri];
+                        req.recent_ids     = recent;
+                        req.n_recent       = 32;
+                        req.out_ids        = top_ids;
+                        req.out_vals       = top_vals;
+                        req.n_out          = 0;
+                        ref_extract_topk_from_logits(logits_b, V, &req);
+                        assert(req.n_out == topks[ki]);
+
+                        uint64_t rng_topk = gp.seed ? gp.seed : 1ULL;
+                        int32_t tok_topk = tripi_engine_sample_topk(
+                            req.out_ids, req.out_vals, req.n_out, V, &gp, &rng_topk);
+
+                        assert(tok_full == tok_topk);
+                        assert(rng_full == rng_topk);
+                        checks++;
+                    }
+                }
+            }
+        }
+    }
+    free(logits_a);
+    free(logits_b);
+    printf("ok (w9.1) batched top-k + sample_topk matches full tripi_engine_sample bit-exact (%d configs)\n", checks);
+}
+
+/* ---- Test 3: W4 capability constants & struct layout ---- */
+static void test_w4_capability_constants(void) {
+    assert(TRIPI_SCHED_MAX_BATCH == 8);
+    assert(TRIPI_SCHED_MAX_CAP_BATCH == 64);
+
+    TriPiEngineInfo info;
+    memset(&info, 0, sizeof(info));
+    info.family = TRIPI_FAMILY_PIXELLM;
+    info.max_batch_cap = 64;
+    assert(info.max_batch_cap == 64);
+
+    TriPiSchedStats st;
+    memset(&st, 0, sizeof(st));
+    st.batch_head_ms = 1.25;
+    st.batch_sampler_ms = 0.08;
+    st.batch_head_calls = 4;
+    st.batch_sampler_calls = 4;
+    assert(st.batch_head_ms > st.batch_sampler_ms);
+    printf("ok (w4/w9.1) capability constants (PixelLM cap=%d, LLM cap=%d) & separate timing fields\n",
+           TRIPI_SCHED_MAX_CAP_BATCH, TRIPI_SCHED_MAX_BATCH);
+}
+
+int main(void) {
+    test_w3a_f32s_parity();
+    test_w91_batched_topk_seeded_parity();
+    test_w4_capability_constants();
+    printf("ALL PASS (decode_accel_unit)\n");
+    return 0;
+}

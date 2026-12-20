@@ -949,6 +949,64 @@ static void test_submit_lifecycle(void) {
            start_allocs, start_allocs);
 }
 
+/* ================================================================= (8) W4 backend capability caps (PixelLM B=64, Gemma-4 B=8) */
+static void test_capability_caps_and_pixellm_b64(void) {
+    TriPiEngineInfo info;
+    memset(&info, 0, sizeof(info));
+    info.family = TRIPI_FAMILY_PIXELLM;
+    info.max_batch_cap = 64;
+    CHECK(sched_backend_max_batch(&info) == 64, "PixelLM capability cap must be 64");
+
+    memset(&info, 0, sizeof(info));
+    info.family = TRIPI_FAMILY_GEMMA4;
+    info.can_batch = true;
+    info.max_batch_cap = 8;
+    CHECK(sched_backend_max_batch(&info) == 8, "Gemma-4 capability cap must be 8");
+
+    memset(&info, 0, sizeof(info));
+    info.family = TRIPI_FAMILY_DENSE;
+    info.can_batch = false;
+    CHECK(sched_backend_max_batch(&info) == 1, "Non-batchable cap must be 1");
+
+    /* Verify sched_admit_pixellm_locked admits all 64 queued PixelLM requests without clamping to 8 */
+    TriPiScheduler s;
+    sched_fake(&s, 64);
+    s.info.family = TRIPI_FAMILY_PIXELLM;
+    s.info.can_batch = false;
+    s.info.max_batch_cap = 64;
+    s.cfg.max_batch = 64;
+
+    int eff = sched_compute_effective_B_locked(&s);
+    CHECK(s.stats.compat_batch_cap == 64, "PixelLM compat_batch_cap=%d want 64", s.stats.compat_batch_cap);
+    (void)eff;
+
+    TriPiSchedReq *reqs[64];
+    int32_t ids[2] = { 10, 20 };
+    TriPiSchedSubmit sub;
+    memset(&sub, 0, sizeof(sub));
+    sub.prompt_ids = ids;
+    sub.n_prompt   = 2;
+    sub.stream     = false;
+    for (int i = 0; i < 64; i++) {
+        reqs[i] = tripi_scheduler_submit(&s, &sub);
+        CHECK(reqs[i] != NULL, "submit PixelLM req %d", i);
+    }
+    CHECK(s.n_waiting == 64, "64 queued before admission");
+    sched_admit_pixellm_locked(&s);
+    CHECK(s.n_active == 64 && s.n_waiting == 0, "admitted %d active, %d waiting (want 64/0)",
+          s.n_active, s.n_waiting);
+    CHECK(s.stats.max_observed_batch == 64, "max_observed_batch=%d want 64", s.stats.max_observed_batch);
+
+    for (int i = 0; i < 64; i++) {
+        s.active[i] = NULL;
+        tripi_sched_req_release(reqs[i]);
+        tripi_sched_req_release(reqs[i]);
+    }
+    s.n_active = 0;
+    owner_destroy(&s);
+    printf("ok (8) W4 backend capability caps: PixelLM B=64 admitted, Gemma-4 B=8, non-batch B=1\n");
+}
+
 typedef struct {
     const char *name;
     void      (*fn)(void);
@@ -969,6 +1027,7 @@ static const TestGroup k_groups[] = {
     { "5",  test_adaptive_pick_class },
     { "6",  test_adaptive_cap_and_exploration },
     { "7",  test_submit_lifecycle },
+    { "8",  test_capability_caps_and_pixellm_b64 },
 };
 
 int main(int argc, char **argv) {
