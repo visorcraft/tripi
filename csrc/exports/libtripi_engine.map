@@ -58,6 +58,7 @@ TRIPI_ENGINE_1.0 {
         tripi_engine_config_default;
         tripi_gen_params_default;
         tripi_engine_spec_gate_stats;
+        tripi_engine_last_phase_stats;
         tripi_engine_mtp_enabled;
         tripi_engine_create;
         tripi_engine_create_synthetic;

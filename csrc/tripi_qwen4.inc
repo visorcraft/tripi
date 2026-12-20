@@ -2931,16 +2931,22 @@ static void q4_run_moe_experts_ex(
             }
             TriPiStreamStats st_info;
             int can_sm_stream = !use_stream;
+            int sm_bypass = 0;
             if (use_stream) {
                 tripi_stream_get_stats(Q4.stream_store, &st_info);
-                can_sm_stream = (st_info.active_backend == TRIPI_STREAM_IO_MMAP_MADVISE || n_act <= st_info.arena_slots - 4);
+                /* Match general Qwen4 streaming path: wide prefill batches (n >= 16) must bypass
+                 * the decode arena into the staging ring when stream_prefill_bypass is enabled. */
+                sm_bypass = (n >= 16) ? Q4.stream_prefill_bypass : 0;
+                int sm_cap = sm_bypass ? st_info.staging_slots : st_info.arena_slots;
+                can_sm_stream = (st_info.active_backend == TRIPI_STREAM_IO_MMAP_MADVISE ||
+                                 (sm_cap > 4 && n_act <= sm_cap - 4));
             }
             if (can_sm_stream && n_act > 0 && mp_sum <= Q4_SM_MAX_PAIRS && max_mc <= sm_mc_cap) {
                 TriPiExpertView sm_views[512];
                 TriPiExpertView views_by_e[512];
                 int shexp_computed = 0;
                 if (use_stream) {
-                    int brc = tripi_stream_begin_batch(Q4.stream_store, li, act_e, n_act, 0, sm_views, NULL);
+                    int brc = tripi_stream_begin_batch(Q4.stream_store, li, act_e, n_act, sm_bypass, sm_views, NULL);
                     if (brc != 0) { Q4.last_io_error = brc; return; }
                     if (overlap_shexp) {
                         q4_compute_shared_expert(L, h_in, n);
@@ -3462,17 +3468,20 @@ static void q4_forward_chunk_ex(const int32_t *ids, const float *embeds_opt, int
             if (n_pred > 0 && Q4.stream_policy) {
                 TriPiStreamStats ss;
                 tripi_stream_get_stats(Q4.stream_store, &ss);
-                tripi_stream_policy_sync_stats(Q4.stream_policy, &ss, -1.0);
+                tripi_stream_policy_sync_stats(Q4.stream_policy, &ss, tripi_stream_recent_io_stall_frac(Q4.stream_store));
                 TriPiPrefetchCandidate cands[32], adm[32];
                 float base_p = (Q4.stream_prefetch_mode == 1) ? 0.78f
                              : (Q4.stream_prefetch_mode == 4 ? 0.55f : 0.62f);
+                int nc = 0;
                 for (int pi = 0; pi < n_pred; pi++) {
-                    cands[pi].target_layer   = l + 1;
-                    cands[pi].expert_id      = pred[pi];
-                    cands[pi].lookahead_dist = 1;
-                    cands[pi].est_prob       = base_p;
+                    if (tripi_stream_is_resident(Q4.stream_store, l + 1, pred[pi])) continue;
+                    cands[nc].target_layer   = l + 1;
+                    cands[nc].expert_id      = pred[pi];
+                    cands[nc].lookahead_dist = 1;
+                    cands[nc].est_prob       = base_p;
+                    nc++;
                 }
-                int na = tripi_stream_policy_admit(Q4.stream_policy, cands, n_pred, adm, 32);
+                int na = (nc > 0) ? tripi_stream_policy_admit(Q4.stream_policy, cands, nc, adm, 32) : 0;
                 if (na > 0) {
                     int32_t adm_ids[32];
                     for (int pi = 0; pi < na; pi++) adm_ids[pi] = adm[pi].expert_id;

@@ -378,8 +378,10 @@ void tripi_stream_policy_sync_stats(
     }
     if (observed_io_stall_frac >= 0.0) {
         pol->io_stall_frac = clamp_d(observed_io_stall_frac, 0.0, 1.0);
+    } else if (st->recent_io_stall_frac >= 0.0) {
+        pol->io_stall_frac = clamp_d(st->recent_io_stall_frac, 0.0, 1.0);
     } else if (tot_acc >= 32) {
-        // Infer stall regime conservatively from miss rate when wall-time stall isn't supplied
+        // Fallback proxy only before enough recent decode-window samples exist
         double miss_rate = 1.0 - pol->cache_hit_rate;
         pol->io_stall_frac = clamp_d(miss_rate * 2.5, 0.0, 1.0);
     }
@@ -565,7 +567,6 @@ int tripi_stream_policy_admit(
 
     const int high_hit = is_high_hit_regime(pol);
     const int fg_over  = fg_wait_over_budget(pol);
-    const double miss_prob = clamp_d(1.0 - pol->cache_hit_rate, 0.0, 1.0);
     const double bw_read_ns = ((double)exp_b / (pol->cfg.nvme_bw_gbps * 1e9)) * 1e9;
     const double read_ns = (pol->avg_read_ns > 0.0) ? pol->avg_read_ns : bw_read_ns;
     const double res_wait_ns = clamp_d(pol->avg_residual_wait_ns, 0.0, read_ns);
@@ -652,8 +653,9 @@ int tripi_stream_policy_admit(
             p_eff = 0.5 * p_cand + 0.5 * pol->ewma_prec[di];
         }
 
-        double stall_saved_ns = p_eff * miss_prob * (read_ns - res_wait_ns);
-        if (stall_saved_ns < 0.0) stall_saved_ns = 0.0;
+        /* Conditional on non-residency (resident experts incur zero I/O in tripi_stream_prefetch):
+         * expected exposed stall saved vs wasted bandwidth + cache eviction cost. */
+        double stall_saved_ns = p_eff * fmax(0.0, read_ns - res_wait_ns);
         double wasted_bw_ns = (1.0 - p_eff) * bw_read_ns;
         double eviction_cost_ns = pol->cfg.eviction_cost_weight * (1.0 - p_eff) * cache_pressure * read_ns;
         double net_benefit_ns = stall_saved_ns - wasted_bw_ns - eviction_cost_ns;

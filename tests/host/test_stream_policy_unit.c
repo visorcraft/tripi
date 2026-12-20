@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdbool.h>
 #include <unistd.h>
 
 static int g_tests_run = 0;
@@ -551,6 +552,320 @@ static void test_post_io_actual_byte_accounting(void) {
     tripi_stream_policy_destroy(pol);
 }
 
+/* ----------------------------------------------------------------------------
+ * 9. Measured recent-window exposed I/O stall fraction + prefill bypass arena protection
+ * ---------------------------------------------------------------------------- */
+static void test_measured_recent_io_stall_and_prefill_bypass(void) {
+    const int NL = 4, NE = 16;
+    const uint32_t EXP_B = 4096u;
+    const int total_exps = NL * NE;
+
+    char tmpl[] = "/tmp/tripi_w10_stall_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0, "mkstemp failed");
+    unlink(tmpl);
+
+    uint8_t *buf = (uint8_t *)malloc(EXP_B);
+    TriPiExpertDesc *descs = (TriPiExpertDesc *)calloc((size_t)total_exps, sizeof(TriPiExpertDesc));
+    CHECK(buf != NULL && descs != NULL, "alloc failed");
+    for (int l = 0; l < NL; l++) {
+        for (int e = 0; e < NE; e++) {
+            int idx = l * NE + e;
+            memset(buf, (uint8_t)((l * 23 + e * 7) & 0xFF), EXP_B);
+            CHECK(pwrite(fd, buf, EXP_B, (off_t)idx * (off_t)EXP_B) == (ssize_t)EXP_B, "pwrite failed");
+            descs[idx].fd_gate = fd;
+            descs[idx].fd_up = -1;
+            descs[idx].fd_down = -1;
+            descs[idx].off_bundle = (uint64_t)idx * EXP_B;
+            descs[idx].aligned_bytes = EXP_B;
+            descs[idx].total_bytes = EXP_B;
+            descs[idx].off_gate = 0;
+            descs[idx].gate_bytes = EXP_B;
+            descs[idx].crc32c = tripi_crc32c(0, buf, EXP_B);
+            descs[idx].flags = TRIPI_EXP_FLAG_CONTIGUOUS;
+        }
+    }
+    free(buf);
+
+    TriPiStreamConfig scfg;
+    memset(&scfg, 0, sizeof(scfg));
+    scfg.n_layers = NL;
+    scfg.n_experts = NE;
+    scfg.max_expert_bytes = EXP_B;
+    scfg.cache_budget_bytes = 8ULL * EXP_B;  /* small 8-slot decode arena */
+    scfg.staging_bytes = 16ULL * EXP_B;      /* 16-slot prefill bypass staging ring */
+    scfg.io_backend = TRIPI_STREAM_IO_PREAD_BUFFERED;
+    scfg.io_queue_depth = 8;
+    scfg.verify_crc32c = 1;
+    scfg.quarantine_pct = 25;
+
+    TriPiStreamStore *store = tripi_stream_create(&scfg);
+    CHECK(store != NULL, "tripi_stream_create failed");
+    CHECK(tripi_stream_set_descs(store, descs, total_exps) == 0, "set_descs failed");
+    free(descs);
+
+    /* Initially < 4 wait_batch samples -> recent_io_stall_frac must be -1.0 */
+    CHECK(tripi_stream_recent_io_stall_frac(store) < 0.0,
+          "expected < 0.0 before 4 wait_batch samples");
+
+    /* Warm a 4-expert decode hot set into the arena */
+    const int32_t hot[4] = { 0, 1, 2, 3 };
+    TriPiExpertView views[8];
+    CHECK(tripi_stream_acquire_batch(store, 0, hot, 4, 0, views) == 0, "warm hot set failed");
+    tripi_stream_release_batch(store, views, 4);
+
+    /* Wide prefill batch (12 cold experts) with bypass_cache = 1 must NOT evict the hot set! */
+    const int32_t prefill_e[12] = { 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+    for (int off = 0; off < 12; off += 6) {
+        CHECK(tripi_stream_acquire_batch(store, 0, prefill_e + off, 6, 1, views) == 0, "bypass batch failed");
+        for (int j = 0; j < 6; j++) {
+            CHECK(views[j].is_staging == 1, "expected staging slot for bypass_cache=1");
+        }
+        tripi_stream_release_batch(store, views, 6);
+    }
+
+    /* Re-acquire hot set: all 4 experts must still be cache hits! */
+    int n_hits = 0;
+    CHECK(tripi_stream_begin_batch(store, 0, hot, 4, 0, views, &n_hits) == 0, "hot re-check failed");
+    CHECK(tripi_stream_wait_batch(store, views, 4) == 0, "wait_batch failed");
+    tripi_stream_release_batch(store, views, 4);
+    CHECK(n_hits == 4, "prefill bypass must preserve all 4 hot decode experts (got %d/4 hits)", n_hits);
+
+    /* After >= 4 wait_batch calls, recent_io_stall_frac must be measured in [0.0, 1.0] */
+    double stall_frac = tripi_stream_recent_io_stall_frac(store);
+    CHECK(stall_frac >= 0.0 && stall_frac <= 1.0,
+          "expected measured recent_io_stall_frac in [0,1], got %.4f", stall_frac);
+
+    /* Verify policy syncs directly from TriPiStreamStats.recent_io_stall_frac even when -1.0 is passed */
+    TriPiStreamStats ss;
+    tripi_stream_get_stats(store, &ss);
+    CHECK(ss.recent_io_stall_frac >= 0.0 && ss.recent_io_stall_frac <= 1.0,
+          "expected ss.recent_io_stall_frac in [0,1], got %.4f", ss.recent_io_stall_frac);
+
+    TriPiStreamPolicyConfig pcfg;
+    tripi_stream_policy_config_default(&pcfg, TRIPI_STREAM_MODEL_QWEN4, NL, NE, 4, EXP_B);
+    TriPiStreamPolicy *pol = tripi_stream_policy_create(&pcfg);
+    CHECK(pol != NULL, "policy create failed");
+    tripi_stream_policy_sync_stats(pol, &ss, -1.0);
+    TriPiStreamPolicyStats ps;
+    tripi_stream_policy_get_stats(pol, &ps);
+    CHECK(fabs(ps.io_stall_frac - ss.recent_io_stall_frac) < 1e-6,
+          "policy must adopt ss.recent_io_stall_frac (got %.4f vs %.4f)",
+          ps.io_stall_frac, ss.recent_io_stall_frac);
+
+    tripi_stream_policy_destroy(pol);
+    tripi_stream_destroy(store);
+    close(fd);
+}
+
+/* ----------------------------------------------------------------------------
+ * 10. Pitfall #3 regression: target route IDs, weights, expert outputs & tokens
+ *     must be bit-exact invariant across prefetch OFF, prefetch ON, and cache pressure.
+ * ---------------------------------------------------------------------------- */
+typedef struct {
+    int32_t route_ids[4][12][2];
+    float   route_wts[4][12][2];
+    int32_t tokens[12];
+} RouteRunTrace;
+
+static void run_deterministic_moe_trace(int fd, const TriPiExpertDesc *descs, int nl, int ne,
+                                        uint32_t exp_b, uint64_t cache_bytes, bool enable_pf,
+                                        RouteRunTrace *out) {
+    TriPiStreamConfig scfg;
+    memset(&scfg, 0, sizeof(scfg));
+    scfg.n_layers = nl;
+    scfg.n_experts = ne;
+    scfg.max_expert_bytes = exp_b;
+    scfg.cache_budget_bytes = cache_bytes;
+    scfg.staging_bytes = 8ULL * exp_b;
+    scfg.io_backend = TRIPI_STREAM_IO_PREAD_BUFFERED;
+    scfg.io_queue_depth = 8;
+    scfg.verify_crc32c = 1;
+    scfg.quarantine_pct = 25;
+
+    TriPiStreamStore *store = tripi_stream_create(&scfg);
+    CHECK(store != NULL, "trace store create failed");
+    CHECK(tripi_stream_set_descs(store, descs, nl * ne) == 0, "trace set_descs failed");
+
+    TriPiStreamPolicy *pol = NULL;
+    if (enable_pf) {
+        TriPiStreamPolicyConfig pcfg;
+        tripi_stream_policy_config_default(&pcfg, TRIPI_STREAM_MODEL_GPTOSS, nl, ne, 2, exp_b);
+        pcfg.max_read_amp_ratio = 0.50;
+        pcfg.bootstrap_demand_bytes = 32ULL * exp_b;
+        pol = tripi_stream_policy_create(&pcfg);
+        CHECK(pol != NULL, "trace policy create failed");
+    }
+
+    float state = 1.25f;
+    for (int t = 0; t < 12; t++) {
+        for (int l = 0; l < nl; l++) {
+            /* Deterministic target router: computes top-2 IDs and softmax weights purely from (state, l) */
+            float best0 = -1e30f, best1 = -1e30f;
+            int32_t id0 = 0, id1 = 1;
+            for (int e = 0; e < ne; e++) {
+                float logit = sinf(state * (float)(e + 1) + (float)(l * 3 + 1));
+                if (logit > best0) {
+                    best1 = best0; id1 = id0;
+                    best0 = logit; id0 = e;
+                } else if (logit > best1) {
+                    best1 = logit; id1 = e;
+                }
+            }
+            float m = best0;
+            float w0 = expf(best0 - m), w1 = expf(best1 - m);
+            float inv = 1.0f / (w0 + w1);
+            w0 *= inv; w1 *= inv;
+            int32_t eids[2] = { id0, id1 };
+            float   ewts[2] = { w0, w1 };
+
+            out->route_ids[l][t][0] = id0;
+            out->route_ids[l][t][1] = id1;
+            out->route_wts[l][t][0] = w0;
+            out->route_wts[l][t][1] = w1;
+
+            if (pol) {
+                TriPiRouteEvent ev = { l, t, 2, 1, eids, ewts, 0 };
+                tripi_stream_policy_observe_route(pol, &ev);
+            }
+
+            TriPiExpertView views[2];
+            int n_hits = 0;
+            CHECK(tripi_stream_begin_batch(store, l, eids, 2, 0, views, &n_hits) == 0, "begin_batch");
+            if (pol && l + 1 < nl) {
+                TriPiStreamStats ss;
+                tripi_stream_get_stats(store, &ss);
+                tripi_stream_policy_sync_stats(pol, &ss, tripi_stream_recent_io_stall_frac(store));
+                TriPiPrefetchCandidate adm[8];
+                int na = tripi_stream_policy_plan_lookahead(pol, l, eids, 2, NULL, NULL, 0, adm, 8);
+                for (int i = 0; i < na; i++) {
+                    if (adm[i].target_layer == l + 1) {
+                        tripi_stream_prefetch(store, l + 1, &adm[i].expert_id, 1, 1);
+                    }
+                }
+            }
+            CHECK(tripi_stream_wait_batch(store, views, 2) == 0, "wait_batch");
+            float acc = 0.0f;
+            for (int j = 0; j < 2; j++) {
+                CHECK(views[j].gate != NULL, "null expert gate view");
+                acc += ewts[j] * ((float)views[j].gate[0] / 255.0f);
+            }
+            tripi_stream_release_batch(store, views, 2);
+            state = state * 0.75f + acc * 0.5f + 0.1f * (float)(l + 1);
+        }
+        out->tokens[t] = (int32_t)(fabsf(state) * 1000.0f) % 32000;
+    }
+
+    if (pol) tripi_stream_policy_destroy(pol);
+    tripi_stream_destroy(store);
+    (void)fd;
+}
+
+static void test_pitfall3_route_invariance_under_prefetch_and_pressure(void) {
+    const int NL = 4, NE = 12;
+    const uint32_t EXP_B = 4096u;
+    const int total_exps = NL * NE;
+
+    char tmpl[] = "/tmp/tripi_p3_inv_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0, "mkstemp failed");
+    unlink(tmpl);
+
+    uint8_t *buf = (uint8_t *)malloc(EXP_B);
+    TriPiExpertDesc *descs = (TriPiExpertDesc *)calloc((size_t)total_exps, sizeof(TriPiExpertDesc));
+    CHECK(buf != NULL && descs != NULL, "alloc failed");
+    for (int l = 0; l < NL; l++) {
+        for (int e = 0; e < NE; e++) {
+            int idx = l * NE + e;
+            memset(buf, (uint8_t)((l * 37 + e * 13 + 5) & 0xFF), EXP_B);
+            CHECK(pwrite(fd, buf, EXP_B, (off_t)idx * (off_t)EXP_B) == (ssize_t)EXP_B, "pwrite failed");
+            descs[idx].fd_gate = fd;
+            descs[idx].fd_up = -1;
+            descs[idx].fd_down = -1;
+            descs[idx].off_bundle = (uint64_t)idx * EXP_B;
+            descs[idx].aligned_bytes = EXP_B;
+            descs[idx].total_bytes = EXP_B;
+            descs[idx].off_gate = 0;
+            descs[idx].gate_bytes = EXP_B;
+            descs[idx].crc32c = tripi_crc32c(0, buf, EXP_B);
+            descs[idx].flags = TRIPI_EXP_FLAG_CONTIGUOUS;
+        }
+    }
+    free(buf);
+
+    RouteRunTrace t_off, t_on, t_press;
+    run_deterministic_moe_trace(fd, descs, NL, NE, EXP_B, 32ULL * EXP_B, false, &t_off);
+    run_deterministic_moe_trace(fd, descs, NL, NE, EXP_B, 32ULL * EXP_B, true,  &t_on);
+    run_deterministic_moe_trace(fd, descs, NL, NE, EXP_B,  6ULL * EXP_B, true,  &t_press);
+
+    for (int t = 0; t < 12; t++) {
+        CHECK(t_off.tokens[t] == t_on.tokens[t] && t_off.tokens[t] == t_press.tokens[t],
+              "token mismatch at step %d: off=%d on=%d press=%d",
+              t, t_off.tokens[t], t_on.tokens[t], t_press.tokens[t]);
+        for (int l = 0; l < NL; l++) {
+            for (int k = 0; k < 2; k++) {
+                CHECK(t_off.route_ids[l][t][k] == t_on.route_ids[l][t][k] &&
+                      t_off.route_ids[l][t][k] == t_press.route_ids[l][t][k],
+                      "route ID mismatch at l=%d t=%d k=%d", l, t, k);
+                CHECK(t_off.route_wts[l][t][k] == t_on.route_wts[l][t][k] &&
+                      t_off.route_wts[l][t][k] == t_press.route_wts[l][t][k],
+                      "route weight mismatch at l=%d t=%d k=%d", l, t, k);
+            }
+        }
+    }
+
+    free(descs);
+    close(fd);
+}
+
+/* ----------------------------------------------------------------------------
+ * 11. Finding #5: Unbiased conditional stall-saved admission admits Qwen4 mode 4
+ *     (p=0.55) when storage-bound while still suppressing high-hit (96.9%) regime.
+ * ---------------------------------------------------------------------------- */
+static void test_finding5_qwen4_mode4_storage_vs_high_hit(void) {
+    const uint32_t EXP_B = 1024u * 1024u;
+    TriPiStreamPolicyConfig cfg;
+    tripi_stream_policy_config_default(&cfg, TRIPI_STREAM_MODEL_QWEN4, 40, 256, 8, EXP_B);
+    cfg.bootstrap_demand_bytes = 64ULL * EXP_B;
+    TriPiStreamPolicy *pol = tripi_stream_policy_create(&cfg);
+    CHECK(pol != NULL, "policy create failed");
+
+    /* Storage-bound regime: 70% cache hit rate (30% miss), 45% exposed I/O stall */
+    TriPiStreamStats st;
+    memset(&st, 0, sizeof(st));
+    st.cache_hits = 700;
+    st.cache_misses = 300;
+    st.io_stall_ns = 300ULL * 250000ULL; /* ~0.25ms per miss */
+    st.recent_io_stall_frac = 0.45;
+    tripi_stream_policy_sync_stats(pol, &st, 0.45);
+
+    TriPiPrefetchCandidate c_m4 = {
+        .target_layer = 5, .expert_id = 17, .lookahead_dist = 1, .est_prob = 0.55f
+    };
+    TriPiPrefetchCandidate out[4];
+    int got = tripi_stream_policy_admit(pol, &c_m4, 1, out, 4);
+    CHECK(got == 1, "Qwen4 mode 4 (p=0.55) must be admitted in storage-bound regime (got %d)", got);
+
+    /* Switch to Qwen3.8 Flash high-hit / low-stall regime (96.9% hit, 5.26% stall): must suppress */
+    st.cache_hits = 9690;
+    st.cache_misses = 310;
+    st.recent_io_stall_frac = 0.0526;
+    tripi_stream_policy_sync_stats(pol, &st, 0.0526);
+
+    int admitted_high_hit = 0;
+    for (int i = 0; i < 60; i++) {
+        TriPiPrefetchCandidate c = {
+            .target_layer = 6, .expert_id = i, .lookahead_dist = 1, .est_prob = 0.55f
+        };
+        admitted_high_hit += tripi_stream_policy_admit(pol, &c, 1, out, 4);
+    }
+    CHECK(admitted_high_hit <= 1,
+          "high-hit regime (96.9%% hit / 5.26%% stall) must suppress Qwen4 mode 4 (admitted=%d/60)",
+          admitted_high_hit);
+
+    tripi_stream_policy_destroy(pol);
+}
+
 int main(void) {
     printf("Running W10 stream policy unit tests...\n");
     RUN_TEST(test_observer_transition_and_precision_recall);
@@ -561,6 +876,9 @@ int main(void) {
     RUN_TEST(test_ple_cache_admission);
     RUN_TEST(test_end_to_end_with_stream_store);
     RUN_TEST(test_post_io_actual_byte_accounting);
+    RUN_TEST(test_measured_recent_io_stall_and_prefill_bypass);
+    RUN_TEST(test_pitfall3_route_invariance_under_prefetch_and_pressure);
+    RUN_TEST(test_finding5_qwen4_mode4_storage_vs_high_hit);
 
     if (g_tests_failed == 0) {
         printf("ALL PASS (%d/%d tests)\n", g_tests_run, g_tests_run);

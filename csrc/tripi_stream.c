@@ -318,6 +318,15 @@ struct TriPiStreamStore {
     uint64_t          checksum_errors;
     uint64_t          io_errors;
 
+    // Recent-window exposed I/O stall tracker (last 64 wait_batch completions)
+    uint64_t          win_wall_ns[64];
+    uint64_t          win_stall_ns[64];
+    uint64_t          win_wall_sum_ns;
+    uint64_t          win_stall_sum_ns;
+    uint64_t          win_last_wait_ns;
+    uint32_t          win_head;
+    uint32_t          win_count;
+
     // Phase 3: Exact N-gram PLE store
     PleStore          ple;
 };
@@ -1540,7 +1549,31 @@ int tripi_stream_wait_batch(TriPiStreamStore *st, TriPiExpertView *views, int n_
             err = sl->io_status;
         }
     }
-    if (any_wait) st->io_stall_ns += (stream_now_ns() - t0);
+    uint64_t t_end = stream_now_ns();
+    uint64_t stall_dt = any_wait ? (t_end - t0) : 0;
+    if (any_wait) st->io_stall_ns += stall_dt;
+    {
+        /* Update 64-sample recent-window exposed I/O stall fraction */
+        uint64_t wall_dt = (st->win_last_wait_ns > 0 && t_end > st->win_last_wait_ns)
+            ? (t_end - st->win_last_wait_ns)
+            : (t_end - t0);
+        if (wall_dt > 500000000ULL) wall_dt = (t_end - t0); /* ignore >500ms inter-request idle gap */
+        if (wall_dt < stall_dt) wall_dt = stall_dt;
+        if (wall_dt == 0) wall_dt = 1;
+        uint32_t slot = st->win_head & 63u;
+        if (st->win_count == 64u) {
+            st->win_wall_sum_ns  -= st->win_wall_ns[slot];
+            st->win_stall_sum_ns -= st->win_stall_ns[slot];
+        } else {
+            st->win_count++;
+        }
+        st->win_wall_ns[slot]  = wall_dt;
+        st->win_stall_ns[slot] = stall_dt;
+        st->win_wall_sum_ns   += wall_dt;
+        st->win_stall_sum_ns  += stall_dt;
+        st->win_head           = (st->win_head + 1u) & 63u;
+        st->win_last_wait_ns   = t_end;
+    }
     pthread_mutex_unlock(&st->mu);
     return err;
 }
@@ -1591,6 +1624,10 @@ void tripi_stream_reset_stats(TriPiStreamStore *st) {
     st->io_stall_ns = st->io_submit_ns = 0;
     st->qd_sum = st->qd_samples = 0;
     st->checksum_errors = st->io_errors = 0;
+    memset(st->win_wall_ns, 0, sizeof(st->win_wall_ns));
+    memset(st->win_stall_ns, 0, sizeof(st->win_stall_ns));
+    st->win_wall_sum_ns = st->win_stall_sum_ns = st->win_last_wait_ns = 0;
+    st->win_head = st->win_count = 0;
     pthread_mutex_unlock(&st->mu);
     atomic_store(&st->ple.hits, 0);
     atomic_store(&st->ple.misses, 0);
@@ -1642,7 +1679,37 @@ void tripi_stream_get_stats(const TriPiStreamStore *st, TriPiStreamStats *out) {
     out->demand_prioritized            = st->demand_prioritized;
     out->prefetch_promoted             = st->prefetch_promoted;
     out->uring_active                  = st->uring_active;
+    if (st->win_count >= 4u && st->win_wall_sum_ns > 0) {
+        double f = (double)st->win_stall_sum_ns / (double)st->win_wall_sum_ns;
+        if (f < 0.0) f = 0.0;
+        if (f > 1.0) f = 1.0;
+        out->recent_io_stall_frac = f;
+    } else {
+        out->recent_io_stall_frac = -1.0;
+    }
     pthread_mutex_unlock((pthread_mutex_t *)&st->mu);
+}
+
+double tripi_stream_recent_io_stall_frac(const TriPiStreamStore *st) {
+    if (!st) return -1.0;
+    pthread_mutex_lock((pthread_mutex_t *)&st->mu);
+    double f = -1.0;
+    if (st->win_count >= 4u && st->win_wall_sum_ns > 0) {
+        f = (double)st->win_stall_sum_ns / (double)st->win_wall_sum_ns;
+        if (f < 0.0) f = 0.0;
+        if (f > 1.0) f = 1.0;
+    }
+    pthread_mutex_unlock((pthread_mutex_t *)&st->mu);
+    return f;
+}
+
+int tripi_stream_is_resident(const TriPiStreamStore *st, int layer, int expert) {
+    if (!st || layer < 0 || layer >= st->n_layers || expert < 0 || expert >= st->n_experts) return 0;
+    if (st->cfg.io_backend == TRIPI_STREAM_IO_MMAP_MADVISE && st->mmap_base) return 0;
+    pthread_mutex_lock((pthread_mutex_t *)&st->mu);
+    int res = (st->exp_to_slot[(size_t)layer * (size_t)st->n_experts + (size_t)expert] >= 0) ? 1 : 0;
+    pthread_mutex_unlock((pthread_mutex_t *)&st->mu);
+    return res;
 }
 
 // ----------------------------------------------------------------------------

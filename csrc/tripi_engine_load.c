@@ -1796,8 +1796,10 @@ int tripi_eng_load_qwen4(TriPiEngine *eng) {
         pin.expected_ple_io_stall_frac = 0.003;
         pin.rss_overhead_factor = 2.0;
         pin.min_speedup_per_gib = 0.02;
+        /* Explicit user/bench --ple-cache-mb > 0 takes precedence over auto cost-gate rejection,
+         * while retaining RAM, table-size, and minimum-row safety ceilings inside recommend_ple. */
         const char *env_force = getenv("TRIPI_PLE_CACHE_FORCE");
-        pin.force_enable = (env_force && atoi(env_force) != 0) ? 1 : 0;
+        pin.force_enable = (env_force && atoi(env_force) == 0) ? 0 : 1;
         tripi_stream_policy_recommend_ple(&pin, &pdec);
         if (pdec.admit_cache && pdec.recommended_cache_bytes > 0) {
             TriPiStreamConfig pcfg;
@@ -1810,7 +1812,19 @@ int tripi_eng_load_qwen4(TriPiEngine *eng) {
             if (eng->ple_store) {
                 tripi_stream_ple_init(eng->ple_store, ple_t->fd, ple_t->file_off, (uint32_t)ple_t->row_bytes, ple_t->dims[1], 0);
                 tripi_v2_q4_set_ple_store(eng->ple_store);
+                fprintf(stderr, "[tripi] PLE cache allocated: %.1f MiB (requested %d MiB, reason=%s)\n",
+                        (double)pdec.recommended_cache_bytes / (1024.0 * 1024.0),
+                        eng->cfg.ple_cache_mib,
+                        pdec.reason[0] ? pdec.reason : "admitted");
+            } else {
+                fprintf(stderr, "[tripi] PLE cache allocation failed for %.1f MiB (requested %d MiB)\n",
+                        (double)pdec.recommended_cache_bytes / (1024.0 * 1024.0),
+                        eng->cfg.ple_cache_mib);
             }
+        } else {
+            fprintf(stderr, "[tripi] PLE cache skipped (requested %d MiB, reason=%s)\n",
+                    eng->cfg.ple_cache_mib,
+                    pdec.reason[0] ? pdec.reason : "rejected");
         }
     }
 
