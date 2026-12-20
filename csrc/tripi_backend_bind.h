@@ -42,9 +42,12 @@ typedef struct {
     int32_t  status;
 } TriPiRecallRawResult;
 
+#define TRIPI_BACKEND_BIND_ABI_VERSION 0x00010000u
+
 /* Typed ops table for optional libtripi_cix.so (compile-time checked against tripi_cix.h) */
 typedef struct {
-    void *dl;
+    void     *dl;
+    uint32_t  abi_version;
     __typeof__(tripi_init_pool)                 *init_pool;
     __typeof__(tripi_shutdown)                  *shutdown;
     __typeof__(tripi_clean)                     *clean;
@@ -76,6 +79,12 @@ typedef struct {
     __typeof__(tripi_zaya_draft_init)           *zaya_draft_init;
     __typeof__(tripi_zaya_draft_step)           *zaya_draft_step;
     __typeof__(tripi_zaya_draft_free)           *zaya_draft_free;
+    __typeof__(tripi_cix_dflash2_ctx_create)    *dflash2_ctx_create;
+    __typeof__(tripi_cix_dflash2_ctx_bind)      *dflash2_ctx_bind;
+    __typeof__(tripi_cix_dflash2_ctx_destroy)   *dflash2_ctx_destroy;
+    __typeof__(tripi_cix_zaya_ctx_create)       *zaya_ctx_create;
+    __typeof__(tripi_cix_zaya_ctx_bind)         *zaya_ctx_bind;
+    __typeof__(tripi_cix_zaya_ctx_destroy)      *zaya_ctx_destroy;
     __typeof__(tripi_q8_0_fp32_logits)          *q8_0_fp32_logits;
     __typeof__(tripi_q8_0_fp32_topk)            *q8_0_fp32_topk;
     __typeof__(tripi_gpu_anima_attn_init)       *gpu_anima_attn_init;
@@ -87,7 +96,8 @@ typedef struct {
 
 /* Typed ops table for optional libtripi_vision.so (compile-time checked against tripi_vision.h) */
 typedef struct {
-    void *dl;
+    void     *dl;
+    uint32_t  abi_version;
     __typeof__(tripi_vision_encode)        *encode;
     __typeof__(tripi_vision_gpu_attach_ex) *gpu_attach_ex;
     __typeof__(tripi_vision_gpu_detach)    *gpu_detach;
@@ -95,7 +105,8 @@ typedef struct {
 
 /* Typed ops table for optional libtripi_vpu.so (compile-time checked against tripi_vpu.h) */
 typedef struct {
-    void *dl;
+    void     *dl;
+    uint32_t  abi_version;
     __typeof__(tripi_vpu_open)              *open;
     __typeof__(tripi_vpu_close)             *close;
     __typeof__(tripi_vpu_decode_ex)         *decode_ex;
@@ -107,7 +118,8 @@ typedef struct {
 
 /* Typed ops table for optional libtripi_recall.so */
 typedef struct {
-    void *dl;
+    void     *dl;
+    uint32_t  abi_version;
     void    *(*init)(const char *mongrel_lib_path);
     void     (*free_idx)(void *ctx);
     int32_t  (*bulk_load_flat)(
@@ -124,7 +136,8 @@ typedef struct {
     void     (*result_free)(void *res);
 } TriPiRecallOps;
 
-/* Centralized bind helpers (return 0 on success, <0 if DSO absent or required symbols missing). */
+/* Centralized bind helpers (return 0 on success, <0 if DSO absent, ABI mismatch, or required symbols missing). */
+uint32_t tripi_backend_bind_abi_version(void);
 int tripi_bind_cix_ops(const char *lib_dir_opt, TriPiCixOps *out, char *err, size_t err_cap);
 int tripi_bind_vision_ops(const char *lib_dir_opt, TriPiVisionOps *out, char *err, size_t err_cap);
 int tripi_bind_vpu_ops(const char *lib_dir_opt, TriPiVpuOps *out, char *err, size_t err_cap);

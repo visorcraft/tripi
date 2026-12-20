@@ -188,10 +188,10 @@ static const TriPiArchDescriptor g_builtin_descs[] = {
         .name              = "nemotron_h_moe",
         .family            = REG_FAM_MOE,
         .caps              = TRIPI_CAP_PREFILL | TRIPI_CAP_STEP | TRIPI_CAP_LOGITS |
-                             TRIPI_CAP_RECURRENT | TRIPI_CAP_GPU_HEAD,
+                             TRIPI_CAP_RECURRENT | TRIPI_CAP_STANDALONE,
         .supported_kv_mask = TRIPI_KV_FMT_F16 | TRIPI_KV_FMT_Q8_0,
         .default_kv_type   = 1,
-        .drafter_caps      = TRIPI_DRAFT_CAP_PLD,
+        .drafter_caps      = TRIPI_DRAFT_CAP_NONE,
         .max_batch         = 1,
         .max_slots         = 1,
         .match             = match_nemotron_h,
@@ -203,7 +203,7 @@ static const TriPiArchDescriptor g_builtin_descs[] = {
     {
         .name              = "ideogram4",
         .family            = REG_FAM_DENSE,
-        .caps              = TRIPI_CAP_NPU | TRIPI_CAP_GPU_HEAD,
+        .caps              = TRIPI_CAP_STANDALONE,
         .supported_kv_mask = TRIPI_KV_FMT_NONE,
         .default_kv_type   = 0,
         .drafter_caps      = TRIPI_DRAFT_CAP_NONE,

@@ -14,6 +14,34 @@ static void bind_set_err(char *err, size_t cap, const char *msg) {
     if (err && cap > 0) snprintf(err, cap, "%s", msg ? msg : "unknown error");
 }
 
+uint32_t tripi_backend_bind_abi_version(void) {
+    return TRIPI_BACKEND_BIND_ABI_VERSION;
+}
+
+/* Optional runtime ABI version handshake: if the DSO exports <abi_sym>,
+ * require major version match with TRIPI_BACKEND_BIND_ABI_VERSION. */
+static int bind_check_dso_abi(void *dl, const char *dso_name, const char *abi_sym,
+                              uint32_t *out_ver, char *err, size_t err_cap) {
+    typedef uint32_t (*fn_abi_ver_t)(void);
+    fn_abi_ver_t fn = NULL;
+    void *raw = dlsym(dl, abi_sym);
+    memcpy(&fn, &raw, sizeof(fn));
+    if (!fn) {
+        if (out_ver) *out_ver = TRIPI_BACKEND_BIND_ABI_VERSION;
+        return 0;
+    }
+    uint32_t got = fn();
+    if (out_ver) *out_ver = got;
+    if ((got >> 16) != (TRIPI_BACKEND_BIND_ABI_VERSION >> 16)) {
+        if (err && err_cap > 0) {
+            snprintf(err, err_cap, "%s ABI mismatch (got=0x%08x expected=0x%08x)",
+                     dso_name, got, TRIPI_BACKEND_BIND_ABI_VERSION);
+        }
+        return -1;
+    }
+    return 0;
+}
+
 /* Compile-time signature check: verifies (dst) has the exact type of &(sym)
  * declared in the public header, then resolves #sym via dlsym. */
 #define TRIPI_BIND_SYM(dst, handle, sym) do { \
@@ -38,6 +66,11 @@ int tripi_bind_cix_ops(const char *lib_dir_opt, TriPiCixOps *out, char *err, siz
         return -1;
     }
     out->dl = dl;
+    if (bind_check_dso_abi(dl, "libtripi_cix.so", "tripi_cix_abi_version",
+                           &out->abi_version, err, err_cap) != 0) {
+        memset(out, 0, sizeof(*out));
+        return -1;
+    }
     TRIPI_BIND_SYM(out->init_pool,               dl, tripi_init_pool);
     TRIPI_BIND_SYM(out->shutdown,                dl, tripi_shutdown);
     TRIPI_BIND_SYM(out->clean,                   dl, tripi_clean);
@@ -69,6 +102,12 @@ int tripi_bind_cix_ops(const char *lib_dir_opt, TriPiCixOps *out, char *err, siz
     TRIPI_BIND_SYM(out->zaya_draft_init,         dl, tripi_zaya_draft_init);
     TRIPI_BIND_SYM(out->zaya_draft_step,         dl, tripi_zaya_draft_step);
     TRIPI_BIND_SYM(out->zaya_draft_free,         dl, tripi_zaya_draft_free);
+    TRIPI_BIND_SYM(out->dflash2_ctx_create,      dl, tripi_cix_dflash2_ctx_create);
+    TRIPI_BIND_SYM(out->dflash2_ctx_bind,        dl, tripi_cix_dflash2_ctx_bind);
+    TRIPI_BIND_SYM(out->dflash2_ctx_destroy,     dl, tripi_cix_dflash2_ctx_destroy);
+    TRIPI_BIND_SYM(out->zaya_ctx_create,         dl, tripi_cix_zaya_ctx_create);
+    TRIPI_BIND_SYM(out->zaya_ctx_bind,           dl, tripi_cix_zaya_ctx_bind);
+    TRIPI_BIND_SYM(out->zaya_ctx_destroy,        dl, tripi_cix_zaya_ctx_destroy);
     TRIPI_BIND_SYM(out->q8_0_fp32_logits,        dl, tripi_q8_0_fp32_logits);
     TRIPI_BIND_SYM(out->q8_0_fp32_topk,          dl, tripi_q8_0_fp32_topk);
     TRIPI_BIND_SYM(out->gpu_anima_attn_init,     dl, tripi_gpu_anima_attn_init);
@@ -96,6 +135,11 @@ int tripi_bind_vision_ops(const char *lib_dir_opt, TriPiVisionOps *out, char *er
         return -1;
     }
     out->dl = dl;
+    if (bind_check_dso_abi(dl, "libtripi_vision.so", "tripi_vision_abi_version",
+                           &out->abi_version, err, err_cap) != 0) {
+        memset(out, 0, sizeof(*out));
+        return -1;
+    }
     TRIPI_BIND_SYM(out->encode,        dl, tripi_vision_encode);
     TRIPI_BIND_SYM(out->gpu_attach_ex, dl, tripi_vision_gpu_attach_ex);
     TRIPI_BIND_SYM(out->gpu_detach,    dl, tripi_vision_gpu_detach);
@@ -118,6 +162,11 @@ int tripi_bind_vpu_ops(const char *lib_dir_opt, TriPiVpuOps *out, char *err, siz
         return -1;
     }
     out->dl = dl;
+    if (bind_check_dso_abi(dl, "libtripi_vpu.so", "tripi_vpu_abi_version",
+                           &out->abi_version, err, err_cap) != 0) {
+        memset(out, 0, sizeof(*out));
+        return -1;
+    }
     TRIPI_BIND_SYM(out->open,              dl, tripi_vpu_open);
     TRIPI_BIND_SYM(out->close,             dl, tripi_vpu_close);
     TRIPI_BIND_SYM(out->decode_ex,         dl, tripi_vpu_decode_ex);
@@ -144,6 +193,11 @@ int tripi_bind_recall_ops(const char *lib_dir_opt, TriPiRecallOps *out, char *er
         return -1;
     }
     out->dl = dl;
+    if (bind_check_dso_abi(dl, "libtripi_recall.so", "tripi_recall_abi_version",
+                           &out->abi_version, err, err_cap) != 0) {
+        memset(out, 0, sizeof(*out));
+        return -1;
+    }
     TRIPI_BIND_RAW(out->init,           dl, "tripi_recall_init");
     TRIPI_BIND_RAW(out->free_idx,       dl, "tripi_recall_free");
     TRIPI_BIND_RAW(out->bulk_load_flat, dl, "tripi_recall_bulk_load_flat");

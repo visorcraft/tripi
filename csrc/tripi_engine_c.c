@@ -2,6 +2,7 @@
  * tripi_engine_c.c - Unified Pure-C Inference Engine for TriPi (Zero Python!).
  */
 #define _GNU_SOURCE
+#include "tripi_backend_bind.h"
 #include "tripi_engine_priv.h"
 #include "tripi_paths.h"
 #include "tripi_dense27b.h"
@@ -425,6 +426,15 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
     probe.expert_count     = ne;
     probe.gguf_total_bytes = gguf_total_bytes;
     eng->arch_desc = tripi_registry_find(&probe);
+    if (eng->arch_desc && (eng->arch_desc->caps & TRIPI_CAP_STANDALONE) != 0 &&
+        eng->arch_desc->load == NULL) {
+        fprintf(stderr,
+                "tripi_engine: error: arch=%s ('%s') uses a standalone backend API "
+                "(TriPiNemotronH / TriPiIdeogram4) and is not yet wired into tripi_engine_create()\n",
+                arch, eng->arch_desc->name ? eng->arch_desc->name : arch);
+        tripi_engine_destroy(eng);
+        return NULL;
+    }
     TriPiModelFamily target_fam = eng->arch_desc
         ? (TriPiModelFamily)eng->arch_desc->family
         : TRIPI_FAMILY_DENSE;
@@ -457,6 +467,39 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
             bool has_gpu_hint = (eng->cfg.gpu_head_policy != TRIPI_POLICY_OFF);
             tripi_placement_static_lookup(arch, w2_fmt, model_nl_est, has_npu_hint, has_gpu_hint, TRIPI_PHASE_PREFILL, &pf_c);
             tripi_placement_static_lookup(arch, w2_fmt, model_nl_est, has_npu_hint, has_gpu_hint, TRIPI_PHASE_DECODE,  &dec_c);
+            const char *probe_env = getenv("TRIPI_PLACEMENT_PROBE");
+            if (probe_env && probe_env[0] && atoi(probe_env) != 0) {
+                TriPiPlacementCandidate cands[8];
+                double pf_cpu_ms = 0.0, pf_win_ms = 0.0, dec_cpu_ms = 0.0, dec_win_ms = 0.0;
+                bool pf_probed = false, pf_fb = false, dec_probed = false, dec_fb = false;
+                int nc_pf = tripi_placement_build_candidates(arch, w2_fmt, model_nl_est, has_npu_hint, has_gpu_hint,
+                                                             NULL, 0.0, 0.0, 0.0, 0.0f, TRIPI_PHASE_PREFILL, cands, 8);
+                if (nc_pf > 0) {
+                    (void)tripi_placement_probe_phase(TRIPI_PHASE_PREFILL, cands, nc_pf,
+                                                      10.0, 500.0, 2.0, NULL, NULL,
+                                                      &pf_c, &pf_cpu_ms, &pf_win_ms, &pf_probed, &pf_fb);
+                }
+                int nc_dec = tripi_placement_build_candidates(arch, w2_fmt, model_nl_est, has_npu_hint, has_gpu_hint,
+                                                              NULL, 0.0, 0.0, 0.0, 0.0f, TRIPI_PHASE_DECODE, cands, 8);
+                if (nc_dec > 0) {
+                    (void)tripi_placement_probe_phase(TRIPI_PHASE_DECODE, cands, nc_dec,
+                                                      10.0, 500.0, 2.0, NULL, NULL,
+                                                      &dec_c, &dec_cpu_ms, &dec_win_ms, &dec_probed, &dec_fb);
+                }
+                memset(&w2_dec, 0, sizeof(w2_dec));
+                w2_dec.prefill                  = pf_c;
+                w2_dec.decode_m1                = dec_c;
+                w2_dec.verify                   = pf_c;
+                w2_dec.prefill_cpu_ms           = pf_cpu_ms;
+                w2_dec.prefill_win_ms           = pf_win_ms;
+                w2_dec.decode_cpu_ms            = dec_cpu_ms;
+                w2_dec.decode_win_ms            = dec_win_ms;
+                w2_dec.probed                   = (pf_probed || dec_probed);
+                w2_dec.fell_back_to_cpu_prefill = pf_fb;
+                w2_dec.fell_back_to_cpu_decode  = dec_fb;
+                snprintf(w2_dec.source, sizeof(w2_dec.source), "%s", w2_dec.probed ? "probe" : "static");
+                (void)tripi_placement_cache_save(NULL, &w2_fp, &w2_dec);
+            }
         }
 
         if (eng->cfg.npu_policy == TRIPI_POLICY_AUTO && !pf_c.use_npu && !dec_c.use_npu) {
@@ -870,6 +913,18 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
                     ? ((eng->cfg.tmax > 4096) ? eng->cfg.tmax : 4096)
                     : eng->cfg.tmax;
         double t_dr0 = tripi_eng_now_sec();
+        {
+            TriPiCixOps cix;
+            if (tripi_bind_cix_ops(NULL, &cix, NULL, 0) == 0 &&
+                cix.dflash2_ctx_create && cix.dflash2_ctx_bind && cix.dflash2_ctx_destroy) {
+                eng->cix_dflash2_ctx = cix.dflash2_ctx_create();
+                if (eng->cix_dflash2_ctx) {
+                    eng->cix_df_bind    = cix.dflash2_ctx_bind;
+                    eng->cix_df_destroy = cix.dflash2_ctx_destroy;
+                    (void)eng->cix_df_bind(eng->cix_dflash2_ctx);
+                }
+            }
+        }
         eng->drafter = tripi_drafter_open(eng->cfg.drafter_path, eng->gguf, eng->tok,
                                           eng->cfg.spv_dir, dr_tmax, 1, 1,
                                           eng->cfg.drafter_head_vocab, derr, sizeof(derr));
@@ -923,6 +978,18 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
         if (zsf_want && dhp && dhp[0]) {
             char zerr[256] = {0};
             double t_zh0 = tripi_eng_now_sec();
+            {
+                TriPiCixOps cix;
+                if (tripi_bind_cix_ops(NULL, &cix, NULL, 0) == 0 &&
+                    cix.zaya_ctx_create && cix.zaya_ctx_bind && cix.zaya_ctx_destroy) {
+                    eng->cix_zaya_ctx = cix.zaya_ctx_create();
+                    if (eng->cix_zaya_ctx) {
+                        eng->cix_zd_bind    = cix.zaya_ctx_bind;
+                        eng->cix_zd_destroy = cix.zaya_ctx_destroy;
+                        (void)eng->cix_zd_bind(eng->cix_zaya_ctx);
+                    }
+                }
+            }
             eng->zaya_heads = tripi_zaya_heads_open(dhp, eng->tok, eng->info.vocab, eng->info.H,
                                                     1 /* Q4_g128 */, eng->cfg.drafter_head_vocab,
                                                     zerr, sizeof(zerr));
@@ -937,16 +1004,15 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
     }
 
     /* W3a/W5b: optional Mali-G720 M=1-only shared-expert offload for MoE & Qwen4.
-     * Activated by explicit gpu_shared_policy == ON, or env TRIPI_GPU_SHARED=1 when policy != OFF
-     * (or explicit TRIPI_GPU_SHARED=1 override when default OFF). */
+     * Precedence: explicit API TRIPI_POLICY_ON > env TRIPI_GPU_SHARED > default OFF.
+     * (Note: zero-initialized gpu_shared_policy == TRIPI_POLICY_OFF allows TRIPI_GPU_SHARED=1
+     *  for A/B testing; explicit TRIPI_POLICY_ON always overrides TRIPI_GPU_SHARED=0.) */
     if (!eng->info.has_lora &&
         (eng->info.family == TRIPI_FAMILY_MOE || eng->info.family == TRIPI_FAMILY_QWEN4)) {
         const char *gsh_env = getenv("TRIPI_GPU_SHARED");
         bool want_gsh = (eng->cfg.gpu_shared_policy == TRIPI_POLICY_ON);
-        if (gsh_env && gsh_env[0]) {
-            int ev = atoi(gsh_env);
-            if (ev > 0) want_gsh = true;
-            else if (ev == 0 && eng->cfg.gpu_shared_policy != TRIPI_POLICY_ON) want_gsh = false;
+        if (!want_gsh && gsh_env && gsh_env[0]) {
+            want_gsh = (atoi(gsh_env) > 0);
         }
         if (want_gsh) {
             (void)tripi_eng_init_gpu_shared(eng);
@@ -1112,6 +1178,12 @@ void tripi_engine_destroy(TriPiEngine *eng) {
     if (eng->dma_lat_fd >= 0) { close(eng->dma_lat_fd); eng->dma_lat_fd = -1; }
     free(eng->npu_top_ids);
     free(eng->npu_top_wts);
+
+    /* P0-4: Tear down GPU shared-expert while eng's own v2 context is still bound and alive,
+     * BEFORE destroying v2_moe_ctx / v2_q4_ctx (prevents wiping another engine's callbacks). */
+    tripi_eng_bind_ctx(eng);
+    tripi_eng_free_gpu_shared(eng);
+
     if (eng->v2_dense_ctx) {
         tripi_v2_dense_ctx_destroy(eng->v2_dense_ctx);
         eng->v2_dense_ctx = NULL;
@@ -1163,8 +1235,18 @@ void tripi_engine_destroy(TriPiEngine *eng) {
 
     tripi_solospec_detach();
     tripi_solospec_close(eng->solospec);
+    if (eng->cix_dflash2_ctx && eng->cix_df_bind) (void)eng->cix_df_bind(eng->cix_dflash2_ctx);
     tripi_drafter_close(eng->drafter);
+    if (eng->cix_dflash2_ctx && eng->cix_df_destroy) {
+        eng->cix_df_destroy(eng->cix_dflash2_ctx);
+        eng->cix_dflash2_ctx = NULL;
+    }
+    if (eng->cix_zaya_ctx && eng->cix_zd_bind) (void)eng->cix_zd_bind(eng->cix_zaya_ctx);
     tripi_zaya_heads_close(eng->zaya_heads);
+    if (eng->cix_zaya_ctx && eng->cix_zd_destroy) {
+        eng->cix_zd_destroy(eng->cix_zaya_ctx);
+        eng->cix_zaya_ctx = NULL;
+    }
     tripi_lora_close(eng->lora);
     eng->drafter = NULL;
     eng->solospec = NULL;
@@ -1177,7 +1259,6 @@ void tripi_engine_destroy(TriPiEngine *eng) {
         eng->gemma4_runner = NULL;
     }
 
-    tripi_eng_free_gpu_shared(eng);
     if (eng->gpu_head.active) {
         if (eng->gpu_head.shutdown) eng->gpu_head.shutdown();
         if (eng->gpu_head.dl) dlclose(eng->gpu_head.dl);
@@ -1717,6 +1798,7 @@ int tripi_engine_prefill_all_h_ex(TriPiEngine *eng, const int32_t *ids, int n, i
         if (orc != 0) eng->last_error = orc;
         return orc;
     }
+    tripi_eng_bind_ctx(eng);
     tripi_eng_clear_backend_err(eng);
     int rc = -1;
     if (eng->info.family == TRIPI_FAMILY_MOE) {
@@ -1977,10 +2059,19 @@ static void eng_extract_topk_from_logits(float *logits, int V, TriPiHeadTopkReq 
 int tripi_engine_head_batch_topk(TriPiEngine *eng, const float *h_rows, int M_tok,
                                  TriPiHeadTopkReq *reqs) {
     if (!eng || !h_rows || M_tok <= 0 || !reqs) return -1;
+    tripi_eng_bind_ctx(eng);
 
     if (eng->info.family == TRIPI_FAMILY_GEMMA4 && eng->gemma4_runner) {
-        TriPiG4Topk *g4_reqs = (TriPiG4Topk *)calloc((size_t)M_tok, sizeof(TriPiG4Topk));
-        if (!g4_reqs) return -1;
+        TriPiG4Topk g4_stack[64];
+        TriPiG4Topk *g4_heap = NULL;
+        TriPiG4Topk *g4_reqs = g4_stack;
+        if (M_tok > 64) {
+            g4_heap = (TriPiG4Topk *)calloc((size_t)M_tok, sizeof(TriPiG4Topk));
+            if (!g4_heap) return -1;
+            g4_reqs = g4_heap;
+        } else {
+            memset(g4_stack, 0, (size_t)M_tok * sizeof(TriPiG4Topk));
+        }
         for (int m = 0; m < M_tok; m++) {
             g4_reqs[m].top_k          = reqs[m].top_k;
             g4_reqs[m].repeat_penalty = reqs[m].repeat_penalty;
@@ -1992,7 +2083,7 @@ int tripi_engine_head_batch_topk(TriPiEngine *eng, const float *h_rows, int M_to
         }
         int rc = tripi_gemma4_head_batch_topk(eng->gemma4_runner, h_rows, M_tok, g4_reqs);
         for (int m = 0; m < M_tok; m++) reqs[m].n_out = g4_reqs[m].n_out;
-        free(g4_reqs);
+        free(g4_heap);
         return rc;
     }
 

@@ -278,6 +278,14 @@ void tripi_zaya_draft_step(
 );
 void tripi_zaya_draft_free(void);
 
+/* R1: per-instance DFlash2 / ZAYA drafter context management (NULL = legacy default) */
+void *tripi_cix_dflash2_ctx_create(void);
+void *tripi_cix_dflash2_ctx_bind(void *ctx);
+void  tripi_cix_dflash2_ctx_destroy(void *ctx);
+void *tripi_cix_zaya_ctx_create(void);
+void *tripi_cix_zaya_ctx_bind(void *ctx);
+void  tripi_cix_zaya_ctx_destroy(void *ctx);
+
 // Phase 9: Mali-G720 Runtime Capability Discovery + Cooperative Attention & Shared-Expert Offload
 typedef struct {
     char     device_name[128];

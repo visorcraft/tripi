@@ -4081,6 +4081,9 @@ struct TriPiV2MoeCtx {
     uint16_t              trans_min_prob_q15;
     void                 *slots_buf; /* V2MoeStateSlot[MOE_MAX_SLOTS] */
     void                 *mtp_buf;   /* V2MoeMtp */
+    float                *mid_f32_buf;  /* [32 * 4096] per-instance M=1 MoE scratch (P0-1) */
+    TriPiQ8KBlock        *mid_q8k_buf;  /* [32 * 16] */
+    TriPiQ80Block        *mid_q80_buf;  /* [32 * 128] */
 };
 
 static struct TriPiV2MoeCtx g_default_moe_ctx = { .stream_prefill_bypass = 1 };
@@ -4558,6 +4561,9 @@ void tripi_v2_moe_free(void) {
     free(M.layers);
     (void)tripi_v2_moe_set_transition_table(NULL, 0, 0, 0, 0);
     tripi_v2_moe_set_stream_store(NULL, 0, 1);
+    free(g_cur_moe_ctx->mid_f32_buf); g_cur_moe_ctx->mid_f32_buf = NULL;
+    free(g_cur_moe_ctx->mid_q8k_buf); g_cur_moe_ctx->mid_q8k_buf = NULL;
+    free(g_cur_moe_ctx->mid_q80_buf); g_cur_moe_ctx->mid_q80_buf = NULL;
     memset(&M, 0, sizeof(M));
 }
 
@@ -8981,9 +8987,22 @@ static void v2_moe_run_single_layer(
         if (L->tgate != TRIPI_GGML_IQ4_NL || L->tup != TRIPI_GGML_IQ4_NL) {
             tripi_quant_row_q8_k(M.h_buf, H, A_BUF.q8k);
         }
-        static float mid_f32_buf[32 * 4096] __attribute__((aligned(64)));
-        static TriPiQ8KBlock mid_q8k_buf[32 * 16];
-        static TriPiQ80Block mid_q80_buf[32 * 128];
+        if (!g_cur_moe_ctx->mid_f32_buf) {
+            g_cur_moe_ctx->mid_f32_buf = (float *)v2_aligned_alloc(32u * 4096u * sizeof(float));
+        }
+        if (!g_cur_moe_ctx->mid_q8k_buf) {
+            g_cur_moe_ctx->mid_q8k_buf = (TriPiQ8KBlock *)v2_aligned_alloc(32u * 16u * sizeof(TriPiQ8KBlock));
+        }
+        if (!g_cur_moe_ctx->mid_q80_buf) {
+            g_cur_moe_ctx->mid_q80_buf = (TriPiQ80Block *)v2_aligned_alloc(32u * 128u * sizeof(TriPiQ80Block));
+        }
+        float *mid_f32_buf = g_cur_moe_ctx->mid_f32_buf;
+        TriPiQ8KBlock *mid_q8k_buf = g_cur_moe_ctx->mid_q8k_buf;
+        TriPiQ80Block *mid_q80_buf = g_cur_moe_ctx->mid_q80_buf;
+        if (!mid_f32_buf || !mid_q8k_buf || !mid_q80_buf) {
+            M_STREAM_LAST_ERR = -1;
+            return;
+        }
         V2MoeM1Ctx mc;
         mc.L = L; mc.top_ids = top_ids; mc.top_wts = top_wts; mc.n_exp = TOPK;
         mc.mid_f32 = mid_f32_buf; mc.mid_q8k = mid_q8k_buf; mc.mid_q80 = mid_q80_buf;
@@ -9041,9 +9060,21 @@ static void v2_moe_run_single_layer(
             }
         }
     }
+    int gpu_sh_ok = 0;
     if (gpu_sh) {
-        M.gpu_sh_wait_add(n, M.x_buf);
-    } else if (L->shexp_ff > 0) {
+        if (M.gpu_sh_wait_add(n, M.x_buf) == 0) {
+            gpu_sh_ok = 1;
+        } else {
+            fprintf(stderr,
+                    "tripi_v2: GPU shared-expert wait failed on layer %d; disabling GPU shared-expert and falling back to CPU\n",
+                    l_w);
+            M.gpu_sh_submit = NULL;
+            M.gpu_sh_wait_add = NULL;
+            M.gpu_sh_min_m = 0;
+            M.gpu_sh_max_m = 0;
+        }
+    }
+    if (!gpu_sh_ok && L->shexp_ff > 0) {
         const int sff = L->shexp_ff;
         const uint8_t *wg = (n > 1 && L->wshexp_gate_pf) ? L->wshexp_gate_pf : L->wshexp_gate;
         const int      tg = (n > 1 && L->wshexp_gate_pf) ? L->tshexp_gate_pf : L->tshexp_gate;
