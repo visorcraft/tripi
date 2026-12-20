@@ -953,8 +953,17 @@ void tripi_stream_policy_recommend_ple(
     out->expected_gain_frac = expected_gain;
     out->estimated_rss_gib  = est_rss_gib;
 
-    /* Minimum-row safety floor applies even when force_enable=1 (RAM/table cap could shrink below 64 rows). */
-    if (capped_bytes < (uint64_t)in->ple_row_bytes * 64ULL) {
+    /* Minimum-row safety floor on effective power-of-2 bucket capacity (accounting for
+     * PleCacheEntry metadata = 8B/row and pow2 rounding in tripi_stream_ple_init), even if forced. */
+    uint64_t entry_sz = (uint64_t)in->ple_row_bytes + 8ULL;
+    uint64_t eff_buckets = 0;
+    if (capped_bytes >= entry_sz && entry_sz > 0) {
+        uint64_t raw_nb = capped_bytes / entry_sz;
+        uint64_t p2 = 1;
+        while ((p2 << 1) <= raw_nb && p2 < (1ULL << 24)) p2 <<= 1;
+        eff_buckets = p2;
+    }
+    if (eff_buckets < 64ULL) {
         out->admit_cache = 0;
         out->recommended_cache_bytes = 0;
         out->reason = "ram_constrained";

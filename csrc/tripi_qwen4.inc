@@ -3021,14 +3021,14 @@ static void q4_run_moe_experts_ex(
                     v2_parallel(q4_moe_sm_task, &sc);
                 }
                 sc.phase = 2; atomic_store(&sc.next_job, 0);
-                v2_parallel(q4_moe_sm_task, &sc);
+                int nt_sm = v2_parallel_nt(q4_moe_sm_task, &sc);
                 if (use_stream) tripi_stream_release_batch(Q4.stream_store, sm_views, n_act);
                 if (use_det) {
                     V2MoeSlotReduceCtx rc = { Q4.thr_acc, rank_to_slot, out_accum, n, H, TOPK };
-                    if (n * H >= 2048 && P.nt > 1) v2_parallel(v2_moe_slot_reduce_task, &rc);
+                    if (n * H >= 2048 && nt_sm > 1) v2_parallel(v2_moe_slot_reduce_task, &rc);
                     else v2_moe_slot_reduce_task(0, 1, &rc);
                 } else {
-                    for (int tid = 0; tid < P.nt; tid++) {
+                    for (int tid = 0; tid < nt_sm; tid++) {
                         const float *src = thr_out + (size_t)tid * n * H;
                         for (int i = 0; i < n * H; i += 4) vst1q_f32(out_accum + i, vaddq_f32(vld1q_f32(out_accum + i), vld1q_f32(src + i)));
                     }
@@ -3100,14 +3100,14 @@ static void q4_run_moe_experts_ex(
             bc.slot_out = batch_det ? Q4.thr_acc : NULL;
             bc.det_static = (!batch_det && v2_sm_det_reduce_enabled()) ? 1 : 0;
             atomic_store(&bc.next_e, 0);
-            v2_parallel(q4_moe_batch_task, &bc);
+            int nt_wave = v2_parallel_nt(q4_moe_batch_task, &bc);
 
             if (!batch_det) {
-                if (n >= 16 && P.nt > 1) {
-                    Q4MoeReduceCtx rdc = { thr_out, out_accum, n * H, P.nt };
+                if (n >= 16 && nt_wave > 1) {
+                    Q4MoeReduceCtx rdc = { thr_out, out_accum, n * H, nt_wave };
                     v2_parallel(q4_moe_reduce_task, &rdc);
                 } else {
-                    for (int tid = 0; tid < P.nt; tid++) {
+                    for (int tid = 0; tid < nt_wave; tid++) {
                         const float *src = thr_out + (size_t)tid * n * H;
                         for (int i = 0; i < n * H; i += 4) vst1q_f32(out_accum + i, vaddq_f32(vld1q_f32(out_accum + i), vld1q_f32(src + i)));
                     }
@@ -3145,17 +3145,17 @@ static void q4_run_moe_experts_ex(
     bc.slot_out = batch_det ? Q4.thr_acc : NULL;
     bc.det_static = (!batch_det && v2_sm_det_reduce_enabled()) ? 1 : 0;
     atomic_store(&bc.next_e, 0);
-    v2_parallel(q4_moe_batch_task, &bc);
+    int nt_batch = v2_parallel_nt(q4_moe_batch_task, &bc);
 
     if (batch_det) {
         V2MoeSlotReduceCtx rc = { Q4.thr_acc, rank_to_slot, out_accum, n, H, TOPK };
-        if (n * H >= 2048 && P.nt > 1) v2_parallel(v2_moe_slot_reduce_task, &rc);
+        if (n * H >= 2048 && nt_batch > 1) v2_parallel(v2_moe_slot_reduce_task, &rc);
         else v2_moe_slot_reduce_task(0, 1, &rc);
-    } else if (n >= 16 && P.nt > 1) {
-        Q4MoeReduceCtx rdc = { thr_out, out_accum, n * H, P.nt };
+    } else if (n >= 16 && nt_batch > 1) {
+        Q4MoeReduceCtx rdc = { thr_out, out_accum, n * H, nt_batch };
         v2_parallel(q4_moe_reduce_task, &rdc);
     } else {
-        for (int tid = 0; tid < P.nt; tid++) {
+        for (int tid = 0; tid < nt_batch; tid++) {
             const float *src = thr_out + (size_t)tid * n * H;
             for (int i = 0; i < n * H; i += 4) vst1q_f32(out_accum + i, vaddq_f32(vld1q_f32(out_accum + i), vld1q_f32(src + i)));
         }

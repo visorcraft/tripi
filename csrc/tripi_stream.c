@@ -1762,6 +1762,8 @@ int tripi_stream_ple_init(
             free(ps->raw_pool); ps->raw_pool = NULL;
             ps->n_buckets = 0;
             ps->cap_mask = 0;
+            pthread_mutex_unlock(&ps->mu);
+            return -ENOMEM;
         }
     }
     ps->bounce_cap = 256 * 4096; // 1 MiB aligned bounce pool for batched PLE reads

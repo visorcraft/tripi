@@ -1724,6 +1724,8 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
 
 static bool validate_env_spec(const char *env_spec) {
     if (!env_spec || !env_spec[0]) return true;
+    size_t total = strlen(env_spec);
+    if (env_spec[total - 1] == ',') return false; /* reject trailing comma */
     const char *p = env_spec;
     while (*p) {
         const char *comma = strchr(p, ',');
@@ -1905,6 +1907,10 @@ static int run_paired_ab(const char *self_exe, const char *paired_arg, const cha
     if (ab_blocks > 16) ab_blocks = 16;
     if (aa_blocks < 0) aa_blocks = 0;
     if (aa_blocks > 16) aa_blocks = 16;
+    if (!validate_env_spec(env_a) || !validate_env_spec(env_b)) {
+        fprintf(stderr, "[paired-ab] ERR invalid --env-a or --env-b specification\n");
+        return 1;
+    }
 
     /* 1. A/A noise calibration on target_a (each block = 2 fresh-process A runs -> 1 A/A pair) */
     double aa_diffs[32];
@@ -2062,13 +2068,15 @@ static int run_paired_ab(const char *self_exe, const char *paired_arg, const cha
             fprintf(stderr, "[paired-ab] ERR failed to open report '%s': %s\n", out_path, strerror(errno));
             write_ok = false;
         } else {
-            if (fwrite(jb.buf, 1, jb.len, f) != jb.len || fclose(f) != 0) {
+            size_t nw = fwrite(jb.buf, 1, jb.len, f);
+            int fc = fclose(f);
+            if (nw != jb.len || fc != 0) {
                 fprintf(stderr, "[paired-ab] ERR failed writing report '%s'\n", out_path);
                 write_ok = false;
             }
         }
     }
-    if (fwrite(jb.buf, 1, jb.len, stdout) != jb.len) write_ok = false;
+    if (fwrite(jb.buf, 1, jb.len, stdout) != jb.len || fflush(stdout) != 0) write_ok = false;
     tripi_jb_free(&jb);
     return (prompt_hash_match && write_ok) ? 0 : 1;
 }
