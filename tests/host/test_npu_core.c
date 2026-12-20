@@ -77,6 +77,8 @@ typedef struct {
 
     /* Fault injection knobs */
     bool      force_wait_enotty;
+    bool      force_wait_eio;
+    bool      force_query_eio;
     bool      force_timeout;
     bool      force_exception;
     bool      complete_reverse_order; /* complete newest inflight job first */
@@ -265,6 +267,10 @@ static int mock_ioctl(int fd, unsigned long req, void *arg, void *ctx) {
             errno = ENOTTY;
             return -1;
         }
+        if (m->force_wait_eio) {
+            errno = EIO;
+            return -1;
+        }
         if (m->force_timeout) {
             errno = ETIMEDOUT;
             return -1;
@@ -276,6 +282,10 @@ static int mock_ioctl(int fd, unsigned long req, void *arg, void *ctx) {
     }
     if (req == AIPU_IOCTL_QUERY_STATUS) {
         m->n_query_status_calls++;
+        if (m->force_query_eio) {
+            errno = EIO;
+            return -1;
+        }
         struct aipu_job_status_query *q = (struct aipu_job_status_query *)arg;
         q->poll_cnt = mock_drain_completions(m, q->status, q->max_cnt);
         return 0;
@@ -416,7 +426,7 @@ static void test_wait_fallback_timeout_and_quarantine(void) {
         mock_aipu_cleanup_leaks(&m);
     }
 
-    /* 3. Exception state -> returns -1 and quarantines */
+    /* 3. Exception state -> returns -1, quarantines, and marks dma_uncertain */
     {
         MockAipu m;
         mock_aipu_init(&m);
@@ -429,12 +439,55 @@ static void test_wait_fallback_timeout_and_quarantine(void) {
         CHECK(tripi_npu_dev_alloc_and_reloc_dir(&d, &bd, 1, NULL, 0, NULL, NULL) == 0, "buf ok");
 
         int rc = tripi_npu_dev_submit_and_wait(&d, 0, 0, 1);
-        CHECK(rc == -1 && d.quarantined && d.sticky_err == -1, "exception quarantines runner");
+        CHECK(rc == -1 && d.quarantined && d.dma_uncertain && d.sticky_err == -1,
+              "exception quarantines runner with dma_uncertain");
         tripi_npu_dev_close(&d);
+        CHECK(m.n_free_bufs == 0, "exception close skips FREE_BUF ioctl");
         mock_aipu_cleanup_leaks(&m);
     }
 
-    printf("ok (2) WAIT_STATUS ENOTTY fallback, timeout quarantine + dma_uncertain safety, exception handling\n");
+    /* 4. Fatal WAIT_STATUS EIO -> quarantines + dma_uncertain + skips FREE_BUF */
+    {
+        MockAipu m;
+        mock_aipu_init(&m);
+        m.force_wait_eio = true;
+        TriPiNpuIoOps ops = make_mock_ops(&m);
+        NpuDev d;
+        tripi_npu_dev_init(&d, &ops);
+        CHECK(tripi_npu_dev_open(&d, NULL, 0) == 0, "open ok");
+        TriPiNpuBufDesc bd = { 4096, 0, 0, 0, 0 };
+        CHECK(tripi_npu_dev_alloc_and_reloc_dir(&d, &bd, 1, NULL, 0, NULL, NULL) == 0, "buf ok");
+
+        int rc = tripi_npu_dev_submit_and_wait(&d, 0, 0, 1);
+        CHECK(rc == -1 && d.quarantined && d.dma_uncertain && d.sticky_err == -1,
+              "fatal WAIT_STATUS error sets dma_uncertain");
+        tripi_npu_dev_close(&d);
+        CHECK(m.n_free_bufs == 0, "WAIT_STATUS error close skips FREE_BUF ioctl");
+        mock_aipu_cleanup_leaks(&m);
+    }
+
+    /* 5. Fatal QUERY_STATUS EIO -> quarantines + dma_uncertain + skips FREE_BUF */
+    {
+        MockAipu m;
+        mock_aipu_init(&m);
+        m.force_wait_enotty = true;
+        m.force_query_eio   = true;
+        TriPiNpuIoOps ops = make_mock_ops(&m);
+        NpuDev d;
+        tripi_npu_dev_init(&d, &ops);
+        CHECK(tripi_npu_dev_open(&d, NULL, 0) == 0, "open ok");
+        TriPiNpuBufDesc bd = { 4096, 0, 0, 0, 0 };
+        CHECK(tripi_npu_dev_alloc_and_reloc_dir(&d, &bd, 1, NULL, 0, NULL, NULL) == 0, "buf ok");
+
+        int rc = tripi_npu_dev_submit_and_wait(&d, 0, 0, 1);
+        CHECK(rc == -1 && d.quarantined && d.dma_uncertain && d.sticky_err == -1,
+              "fatal QUERY_STATUS error sets dma_uncertain");
+        tripi_npu_dev_close(&d);
+        CHECK(m.n_free_bufs == 0, "QUERY_STATUS error close skips FREE_BUF ioctl");
+        mock_aipu_cleanup_leaks(&m);
+    }
+
+    printf("ok (2) WAIT_STATUS ENOTTY fallback, timeout/WAIT_STATUS/QUERY_STATUS/exception dma_uncertain safety\n");
 }
 
 static void test_w3b_dag_pipelining(void) {

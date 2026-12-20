@@ -94,6 +94,10 @@ static int npu_run_graph(TriPiNpuMoe *npu, int layer, int s_bucket) {
         fprintf(stderr, "[tripi_npu] missing graph for par=%d s_bucket=%d\n", par, s_bucket);
         return -1;
     }
+    /* W3b dependency contract: dep_masks_opt=NULL enforces strict serial execution for
+     * legacy jobs (flags==0, e.g. dependent gate/up -> SwiGLU -> down) while allowing
+     * concurrent pipelining for any bundle-annotated TRIPI_NPU_JOB_FLAG_INDEPENDENT /
+     * TRIPI_NPU_JOB_DEP_MASK jobs. */
     return tripi_npu_dev_run_jobs_dag(&npu->dev, &npu->jobs[gd->job_first], gd->n_jobs, NULL);
 }
 
@@ -1093,6 +1097,8 @@ static int dense_run_graph(TriPiNpuDense27B *npu, int phase, int layer, int real
         }
     }
     if (!gd) return -1;
+    /* W3b dependency contract: Dense-27B phases have sequential inter-job data dependencies
+     * unless the bundle explicitly sets TRIPI_NPU_JOB_FLAG_INDEPENDENT / DEP_MASK in flags. */
     int rc = tripi_npu_dev_run_jobs_dag(&npu->dev, &npu->jobs[gd->job_first], gd->n_jobs, NULL);
     if (rc != 0) return rc;
     int gi = tripi_npu_dense_geom_index(npu, real_m);
@@ -1902,7 +1908,25 @@ int tripi_npu_g4_run_graph(TriPiNpuGemma4 *npu, int kind, int real_m,
 
     double t0 = mono_sec();
     {
-        int rc = tripi_npu_dev_run_jobs_dag(&npu->dev, &npu->jobs[gd->job_first], gd->n_jobs, NULL);
+        /* W3b dependency contract:
+         * - Sequential layer graphs (FULL_35L, KV_ONLY_15L, CONT_L14_34, PLE*) have true
+         *   inter-layer data dependencies -> pass NULL (serial unless bundle-annotated).
+         * - TRIPI_G4_GRAPH_HEAD computes disjoint output vocab slices from the same final
+         *   hidden state -> jobs are genuinely independent when flags==0, so pass zero dep
+         *   masks to allow concurrent submission under TRIPI_NPU_PIPELINE=1. */
+        const uint64_t *dep_masks = NULL;
+        uint64_t head_zero_deps[64];
+        if (kind == TRIPI_G4_GRAPH_HEAD && gd->n_jobs > 1u && gd->n_jobs <= 64u) {
+            bool any_explicit = false;
+            for (uint32_t j = 0; j < gd->n_jobs; j++) {
+                if (npu->jobs[gd->job_first + j].flags != 0) { any_explicit = true; break; }
+            }
+            if (!any_explicit) {
+                memset(head_zero_deps, 0, sizeof(head_zero_deps));
+                dep_masks = head_zero_deps;
+            }
+        }
+        int rc = tripi_npu_dev_run_jobs_dag(&npu->dev, &npu->jobs[gd->job_first], gd->n_jobs, dep_masks);
         if (rc != 0) {
             npu->dev.quarantined = true;
             if (!npu->dev.sticky_err) npu->dev.sticky_err = rc;
