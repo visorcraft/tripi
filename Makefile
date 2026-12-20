@@ -118,7 +118,7 @@ PUB_HDRS := csrc/tripi_version.h csrc/tripi_engine_abi.h csrc/tripi_v2.h csrc/tr
             csrc/tripi_kv.h csrc/tripi_npu.h csrc/tripi_cix.h csrc/tripi_vision.h \
             csrc/tripi_vpu.h
 
-.PHONY: all clean check-version test strict-test bench sanitize install uninstall test-sched-unit test-registry-unit test-abi-smoke test-multi-instance test-npu-core-unit
+.PHONY: all clean check-version test strict-test bench sanitize install uninstall test-sched-unit test-registry-unit test-abi-smoke test-multi-instance test-npu-core-unit test-r8-unit
 
 all: check-version $(SPVS) $(LIBS) $(BINS) $(BENCHES)
 
@@ -284,6 +284,9 @@ test-multi-instance:
 
 test-npu-core-unit:
 	bash tests/host/run_npu_core_unit.sh
+
+test-r8-unit:
+	bash tests/host/run_r8_unit.sh
 
 # ---- Sanitizer-instrumented build graph (ASan + UBSan) ----
 $(SAN_OBJ)/%.o: csrc/%.c $(SANFLAGS_STAMP) | $(SAN_OBJ)
