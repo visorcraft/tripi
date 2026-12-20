@@ -1,0 +1,3321 @@
+/*
+ * tripi_ideogram4.c - Native C11 Inference Engine for Ideogram 4 (9.3B Single-Stream DiT).
+ *
+ * Implements the exact Apache 2.0 inference math from github.com/ideogram-oss/ideogram4:
+ *   - modeling_ideogram4.py : Ideogram4Transformer, Ideogram4TransformerBlock,
+ *                             Ideogram4Attention (QK-RMSNorm, 3D MRoPE, segment mask),
+ *                             Ideogram4MLP (SwiGLU), Ideogram4EmbedScalar, Ideogram4FinalLayer
+ *   - scheduler.py          : LogitNormalSchedule (Acklam ndtri), resolution-aware mean shift,
+ *                             Euler flow-matching, asymmetric CFG, TeaCache step skipping
+ *   - latent_norm.py        : Exact 128-channel LATENT_SHIFT / LATENT_SCALE
+ *   - autoencoder.py        : FLUX.2 32-channel KL VAE Decoder + diffusers key mapper
+ *   - quantized_loading.py  : FP8 E4M3FN (per-row float32 scale) & bitsandbytes NF4 loaders
+ *   - GGUF v2/v3 & zero-copy Safetensors (single/sharded) weight loading
+ */
+#define _POSIX_C_SOURCE 200809L
+
+#include "tripi_ideogram4.h"
+#include "tripi_png.h"
+
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#define TRIPI_I4_HAS_NEON 1
+#else
+#define TRIPI_I4_HAS_NEON 0
+#endif
+
+/* =========================================================================
+ * 1. Verified Upstream Constants
+ * ========================================================================= */
+
+const int TRIPI_I4_QWEN3_VL_LAYERS[TRIPI_I4_NUM_ACTIVATION_LAYERS] = {
+    0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 35
+};
+
+/* Exact 16-entry bitsandbytes NormalFloat4 (NF4) codebook. */
+const float TRIPI_I4_NF4_LUT[16] = {
+    -1.0000000000000000f,
+    -0.6961928009986877f,
+    -0.5250730514526367f,
+    -0.39491748809814453f,
+    -0.28444138169288635f,
+    -0.18477343022823334f,
+    -0.09105003625154495f,
+     0.0000000000000000f,
+     0.07958029955625534f,
+     0.16093020141124725f,
+     0.24611230194568634f,
+     0.33791524171829224f,
+     0.44070982933044434f,
+     0.5626170039176941f,
+     0.7229568362236023f,
+     1.0000000000000000f
+};
+
+/* Exact 128-channel LATENT_SHIFT from ideogram4/latent_norm.py. */
+const float TRIPI_I4_LATENT_SHIFT[128] = {
+     0.01984364f,  0.10149707f,  0.29689495f,  0.27188619f,
+    -0.21445648f, -0.15979549f,  0.05021099f, -0.15083604f,
+    -0.15360136f, -0.20131799f,  0.01922352f,  0.06226260f,
+     0.10140969f, -0.06739428f,  0.37582610f, -0.23371200f,
+     0.35164491f, -0.02590912f, -0.02719350f, -0.10833897f,
+    -0.14768480f, -0.01130957f, -0.22983720f,  0.23526423f,
+    -0.10893522f,  0.11957631f,  0.04047799f,  0.31345890f,
+    -0.17225064f, -0.18646109f, -0.34691978f, -0.03571246f,
+     0.02583857f,  0.10190072f,  0.28402294f,  0.26952152f,
+    -0.21634675f, -0.17938656f,  0.04358909f, -0.15007621f,
+    -0.15485020f, -0.18971131f,  0.02710861f,  0.05609494f,
+     0.10697846f, -0.06854968f,  0.38167698f, -0.24269937f,
+     0.35705471f, -0.03063305f, -0.02946109f, -0.11244286f,
+    -0.14336038f, -0.01362137f, -0.21863696f,  0.23228983f,
+    -0.11739769f,  0.11693044f,  0.02563311f,  0.31356594f,
+    -0.17420591f, -0.19006285f, -0.34905377f, -0.04025005f,
+     0.01924137f,  0.07652984f,  0.29956080f,  0.26280570f,
+    -0.22011674f, -0.12715361f,  0.04879879f, -0.14075719f,
+    -0.15935895f, -0.21235840f,  0.01974813f,  0.05523547f,
+     0.10011992f, -0.06428964f,  0.37781868f, -0.21491644f,
+     0.34254215f, -0.03153528f, -0.03100820f, -0.10761415f,
+    -0.14730405f, -0.02475182f, -0.22855880f,  0.25150810f,
+    -0.10445128f,  0.12446000f,  0.07062869f,  0.30880162f,
+    -0.18016875f, -0.18869164f, -0.34533499f, -0.01291770f,
+     0.02578168f,  0.07993659f,  0.28642181f,  0.26038408f,
+    -0.22459419f, -0.14820155f,  0.04059549f, -0.14043529f,
+    -0.16111187f, -0.20203050f,  0.02602069f,  0.04852717f,
+     0.10432153f, -0.06309942f,  0.38402443f, -0.22397003f,
+     0.34814481f, -0.03774432f, -0.03381438f, -0.11245691f,
+    -0.14128767f, -0.02853208f, -0.21752016f,  0.24872463f,
+    -0.11399775f,  0.12226870f,  0.05620835f,  0.30917800f,
+    -0.18065738f, -0.19401479f, -0.34495114f, -0.01760592f
+};
+
+/* Exact 128-channel LATENT_SCALE from ideogram4/latent_norm.py. */
+const float TRIPI_I4_LATENT_SCALE[128] = {
+    1.63933691f, 1.70204478f, 1.73642566f, 1.90004803f,
+    1.66753160f, 1.69059584f, 1.56853198f, 1.62314944f,
+    1.89106626f, 1.58086668f, 1.60822129f, 1.60962993f,
+    1.63322129f, 1.56074359f, 1.73419528f, 1.79192650f,
+    1.64040632f, 1.66802808f, 1.60390303f, 1.75480492f,
+    1.63187587f, 1.64334594f, 1.61722884f, 1.60146046f,
+    1.63459219f, 1.55291476f, 1.68771497f, 1.68415657f,
+    1.78966054f, 1.66631641f, 1.65626686f, 1.65976433f,
+    1.63487607f, 1.69513249f, 1.72933756f, 1.91310663f,
+    1.67035057f, 1.72286863f, 1.56719251f, 1.61934825f,
+    1.88628859f, 1.56911539f, 1.59455129f, 1.60829869f,
+    1.62470611f, 1.56052853f, 1.73677003f, 1.77563606f,
+    1.63732541f, 1.66370527f, 1.59508952f, 1.75153949f,
+    1.63029275f, 1.64517667f, 1.61659342f, 1.59722044f,
+    1.64103121f, 1.54085310f, 1.68610394f, 1.67772755f,
+    1.78998563f, 1.66621713f, 1.65458955f, 1.66041308f,
+    1.64710857f, 1.68163503f, 1.74000294f, 1.92784786f,
+    1.67411194f, 1.67395548f, 1.57406532f, 1.62199356f,
+    1.87618195f, 1.55843750f, 1.57438785f, 1.61711053f,
+    1.63094305f, 1.55644029f, 1.73124302f, 1.80666627f,
+    1.64636210f, 1.65932006f, 1.60816188f, 1.75682671f,
+    1.64695873f, 1.63121722f, 1.61380832f, 1.60478651f,
+    1.63396035f, 1.53505068f, 1.65534289f, 1.67132281f,
+    1.80317197f, 1.67673140f, 1.65700938f, 1.68426259f,
+    1.65339716f, 1.67540638f, 1.73298504f, 1.94067348f,
+    1.67893609f, 1.70635117f, 1.57309060f, 1.61928553f,
+    1.87148809f, 1.56244866f, 1.56697152f, 1.61584394f,
+    1.62759496f, 1.55480378f, 1.73484107f, 1.79055143f,
+    1.64688773f, 1.66121492f, 1.60135887f, 1.75254572f,
+    1.64798332f, 1.62989921f, 1.61381592f, 1.60792883f,
+    1.63939668f, 1.53075757f, 1.65371318f, 1.66801185f,
+    1.80029087f, 1.67591476f, 1.65655173f, 1.68533454f
+};
+
+/* =========================================================================
+ * 2. Helpers: Timing, Errors, Aligned Allocation, PRNG
+ * ========================================================================= */
+
+static double i4_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec * 1e-6;
+}
+
+static void i4_set_err(char *buf, size_t cap, const char *fmt, ...) {
+    if (!buf || cap == 0) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, cap, fmt, ap);
+    va_end(ap);
+}
+
+static void *i4_alloc64(size_t nbytes) {
+    if (nbytes == 0) nbytes = 64;
+    size_t sz = (nbytes + 63u) & ~(size_t)63u;
+    void *p = NULL;
+    if (posix_memalign(&p, 64, sz) != 0) return NULL;
+    memset(p, 0, sz);
+    return p;
+}
+
+static int i4_auto_threads(int req) {
+    if (req > 0) return req;
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n < 1) n = 1;
+    if (n > 8) n = 8;
+    return (int)n;
+}
+
+/* SplitMix64 + Box-Muller deterministic Gaussian PRNG. */
+typedef struct {
+    uint64_t state;
+    bool     has_spare;
+    double   spare;
+} I4Rng;
+
+static void i4_rng_seed(I4Rng *rng, uint64_t seed) {
+    rng->state = seed ? seed : 0x9E3779B97F4A7C15ULL;
+    rng->has_spare = false;
+    rng->spare = 0.0;
+}
+
+static uint64_t i4_rng_u64(I4Rng *rng) {
+    uint64_t z = (rng->state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+static double i4_rng_uniform(I4Rng *rng) {
+    return ((double)(i4_rng_u64(rng) >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+}
+
+static float i4_rng_normal(I4Rng *rng) {
+    if (rng->has_spare) {
+        rng->has_spare = false;
+        return (float)rng->spare;
+    }
+    double u1 = i4_rng_uniform(rng);
+    double u2 = i4_rng_uniform(rng);
+    if (u1 < 1e-15) u1 = 1e-15;
+    double r = sqrt(-2.0 * log(u1));
+    double theta = 6.28318530717958647692 * u2;
+    rng->spare = r * sin(theta);
+    rng->has_spare = true;
+    return (float)(r * cos(theta));
+}
+
+/* =========================================================================
+ * 3. Config Defaults
+ * ========================================================================= */
+
+void tripi_i4_config_default(TriPiIdeogram4Config *cfg) {
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->emb_dim               = TRIPI_I4_DEFAULT_EMB_DIM;
+    cfg->num_layers            = TRIPI_I4_DEFAULT_NUM_LAYERS;
+    cfg->num_heads             = TRIPI_I4_DEFAULT_NUM_HEADS;
+    cfg->intermediate_size     = TRIPI_I4_DEFAULT_INTERMEDIATE;
+    cfg->adaln_dim             = TRIPI_I4_DEFAULT_ADALN_DIM;
+    cfg->ae_channels           = TRIPI_I4_DEFAULT_AE_CHANNELS;
+    cfg->patch_size            = TRIPI_I4_DEFAULT_PATCH_SIZE;
+    cfg->in_channels           = TRIPI_I4_DEFAULT_IN_CHANNELS;
+    cfg->ae_scale_factor       = TRIPI_I4_DEFAULT_AE_SCALE;
+    cfg->qwen_hidden_size      = TRIPI_I4_DEFAULT_QWEN_DIM;
+    cfg->num_activation_layers = TRIPI_I4_NUM_ACTIVATION_LAYERS;
+    cfg->llm_features_dim      = TRIPI_I4_DEFAULT_LLM_DIM;
+    cfg->rope_theta            = TRIPI_I4_DEFAULT_ROPE_THETA;
+    cfg->mrope_section[0]      = 24;
+    cfg->mrope_section[1]      = 20;
+    cfg->mrope_section[2]      = 20;
+    cfg->norm_eps              = 1e-5f;
+    cfg->max_text_tokens       = TRIPI_I4_DEFAULT_MAX_TEXT_TOKENS;
+    cfg->vae_ch                = 128;
+    cfg->vae_ch_mult[0]        = 1;
+    cfg->vae_ch_mult[1]        = 2;
+    cfg->vae_ch_mult[2]        = 4;
+    cfg->vae_ch_mult[3]        = 4;
+    cfg->vae_num_res_blocks    = 2;
+    cfg->vae_num_groups        = 32;
+}
+
+static const float PRESET_GW_DEFAULT_20[20] = {
+    3.0f, 3.0f,
+    7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f,
+    7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f
+};
+static const float PRESET_GW_QUALITY_48[48] = {
+    3.0f, 3.0f, 3.0f,
+    7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f,
+    7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f,
+    7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f,
+    7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f,
+    7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f
+};
+static const float PRESET_GW_TURBO_12[12] = {
+    3.0f,
+    7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f
+};
+
+void tripi_i4_gen_config_preset(TriPiIdeogram4GenConfig *gcfg, TriPiI4Preset preset) {
+    if (!gcfg) return;
+    memset(gcfg, 0, sizeof(*gcfg));
+    gcfg->width           = 1024;
+    gcfg->height          = 1024;
+    gcfg->guidance_scale  = 7.0f;
+    gcfg->logsnr_min      = -15.0;
+    gcfg->logsnr_max      = 18.0;
+    gcfg->seed            = 42;
+    gcfg->teacache_thresh = 0.0f;
+    gcfg->n_threads       = 0;
+
+    switch (preset) {
+        case TRIPI_I4_PRESET_QUALITY_48:
+            gcfg->num_steps         = 48;
+            gcfg->guidance_schedule = PRESET_GW_QUALITY_48;
+            gcfg->mu                = 0.0;
+            gcfg->std               = 1.5;
+            break;
+        case TRIPI_I4_PRESET_TURBO_12:
+            gcfg->num_steps         = 12;
+            gcfg->guidance_schedule = PRESET_GW_TURBO_12;
+            gcfg->mu                = 0.5;
+            gcfg->std               = 1.75;
+            break;
+        case TRIPI_I4_PRESET_DEFAULT_20:
+        default:
+            gcfg->num_steps         = 20;
+            gcfg->guidance_schedule = PRESET_GW_DEFAULT_20;
+            gcfg->mu                = 0.0;
+            gcfg->std               = 1.75;
+            break;
+    }
+}
+
+/* =========================================================================
+ * 4. Scalar & Vector Dequantization (FP8 E4M3FN, NF4, BF16, F16)
+ * ========================================================================= */
+
+static float g_fp8_e4m3fn_lut[256];
+static pthread_once_t g_fp8_lut_once = PTHREAD_ONCE_INIT;
+
+static void i4_init_fp8_lut(void) {
+    for (int i = 0; i < 256; i++) {
+        uint8_t b = (uint8_t)i;
+        int sign = (b >> 7) & 1;
+        int exp  = (b >> 3) & 0xF;
+        int mant = b & 0x7;
+        float val;
+        if (exp == 15 && mant == 7) {
+            val = NAN;
+        } else if (exp == 0) {
+            val = ldexpf((float)mant, -9); /* 2^-6 * (mant / 8) */
+        } else {
+            val = ldexpf(1.0f + (float)mant * 0.125f, exp - 7);
+        }
+        g_fp8_e4m3fn_lut[i] = sign ? -val : val;
+    }
+}
+
+float tripi_i4_fp8_e4m3fn_to_f32(uint8_t bits) {
+    pthread_once(&g_fp8_lut_once, i4_init_fp8_lut);
+    return g_fp8_e4m3fn_lut[bits];
+}
+
+uint8_t tripi_i4_f32_to_fp8_e4m3fn(float x) {
+    if (isnan(x)) return 0x7Fu;
+    uint8_t sign = (x < 0.0f || signbit(x)) ? 0x80u : 0x00u;
+    float ax = fabsf(x);
+    if (ax >= 448.0f) return (uint8_t)(sign | 0x7Eu);
+    if (ax == 0.0f) return sign;
+
+    pthread_once(&g_fp8_lut_once, i4_init_fp8_lut);
+    /* Exact nearest-even lookup over the 127 non-negative finite E4M3FN values. */
+    uint8_t best = 0;
+    float best_err = ax;
+    for (int i = 1; i < 127; i++) {
+        float v = g_fp8_e4m3fn_lut[i];
+        float err = fabsf(ax - v);
+        if (err < best_err || (err == best_err && (i & 1) == 0)) {
+            best_err = err;
+            best = (uint8_t)i;
+        }
+    }
+    return (uint8_t)(sign | best);
+}
+
+void tripi_i4_dequant_fp8_e4m3fn(
+    const uint8_t *src,
+    const float *row_scales,
+    int rows,
+    int cols,
+    float *dst
+) {
+    pthread_once(&g_fp8_lut_once, i4_init_fp8_lut);
+    for (int r = 0; r < rows; r++) {
+        float s = row_scales ? row_scales[r] : 1.0f;
+        const uint8_t *sr = src + (size_t)r * (size_t)cols;
+        float *dr = dst + (size_t)r * (size_t)cols;
+        for (int c = 0; c < cols; c++) {
+            dr[c] = g_fp8_e4m3fn_lut[sr[c]] * s;
+        }
+    }
+}
+
+void tripi_i4_dequant_nf4(
+    const uint8_t *packed,
+    const float *absmax,
+    int n_elems,
+    int blocksize,
+    float *dst
+) {
+    if (blocksize <= 0) blocksize = 64;
+    int n_bytes = (n_elems + 1) / 2;
+    for (int bi = 0; bi < n_bytes; bi++) {
+        uint8_t byte = packed[bi];
+        int i0 = bi * 2;
+        int i1 = i0 + 1;
+        /* bitsandbytes packs high nibble = even index, low nibble = odd index. */
+        uint8_t q0 = (byte >> 4) & 0x0Fu;
+        uint8_t q1 = byte & 0x0Fu;
+        float s0 = absmax ? absmax[i0 / blocksize] : 1.0f;
+        dst[i0] = TRIPI_I4_NF4_LUT[q0] * s0;
+        if (i1 < n_elems) {
+            float s1 = absmax ? absmax[i1 / blocksize] : 1.0f;
+            dst[i1] = TRIPI_I4_NF4_LUT[q1] * s1;
+        }
+    }
+}
+
+float tripi_i4_bf16_to_f32(uint16_t bits) {
+    uint32_t u = (uint32_t)bits << 16;
+    float f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+uint16_t tripi_i4_f32_to_bf16(float x) {
+    uint32_t u;
+    memcpy(&u, &x, sizeof(u));
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t)((u >> 16) | 0x0040u);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+
+float tripi_i4_f16_to_f32(uint16_t bits) {
+    uint32_t sign = (uint32_t)(bits & 0x8000u) << 16;
+    uint32_t exp  = (bits >> 10) & 0x1Fu;
+    uint32_t mant = bits & 0x03FFu;
+    uint32_t out;
+    if (exp == 0) {
+        if (mant == 0) {
+            out = sign;
+        } else {
+            /* Subnormal F16 -> normal F32 */
+            exp = 1;
+            while ((mant & 0x0400u) == 0) {
+                mant <<= 1;
+                exp--;
+            }
+            mant &= 0x03FFu;
+            out = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+        }
+    } else if (exp == 31u) {
+        out = sign | 0x7F800000u | (mant << 13);
+    } else {
+        out = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+    }
+    float f;
+    memcpy(&f, &out, sizeof(f));
+    return f;
+}
+
+uint16_t tripi_i4_f32_to_f16(float x) {
+    uint32_t u;
+    memcpy(&u, &x, sizeof(u));
+    uint16_t sign = (uint16_t)((u >> 16) & 0x8000u);
+    uint32_t exp  = (u >> 23) & 0xFFu;
+    uint32_t mant = u & 0x7FFFFFu;
+    if (exp == 255u) {
+        if (mant != 0) return (uint16_t)(sign | 0x7E00u);
+        return (uint16_t)(sign | 0x7C00u);
+    }
+    int new_exp = (int)exp - 127 + 15;
+    if (new_exp >= 31) return (uint16_t)(sign | 0x7C00u);
+    if (new_exp <= 0) {
+        if (new_exp < -10) return sign;
+        mant |= 0x800000u;
+        int shift = 14 - new_exp;
+        uint32_t half_bit = 1u << (shift - 1);
+        uint32_t rounded = (mant + half_bit + ((mant >> shift) & 1u)) >> shift;
+        return (uint16_t)(sign | (uint16_t)rounded);
+    }
+    uint32_t rounded = mant + 0x1000u + ((mant >> 13) & 1u);
+    if (rounded & 0x800000u) {
+        rounded = 0;
+        new_exp++;
+        if (new_exp >= 31) return (uint16_t)(sign | 0x7C00u);
+    }
+    return (uint16_t)(sign | ((uint16_t)new_exp << 10) | (uint16_t)(rounded >> 13));
+}
+
+/* =========================================================================
+ * 5. Text Conditioning, 3D MRoPE, Patchify/Unpatchify, Scheduler, TeaCache
+ * ========================================================================= */
+
+void tripi_i4_concat_qwen3_layers(
+    const float *const *layer_states,
+    int num_layers,
+    int seq_len,
+    int qwen_hidden,
+    const int32_t *indicator,
+    float *out_features
+) {
+    /* Matches pipeline_ideogram4.py:
+     *   stacked = torch.stack(selected, dim=0)     # (K, B, L, H)
+     *   stacked = torch.permute(stacked, (1,2,3,0))# (B, L, H, K)
+     *   stacked = stacked.reshape(B, L, H * K) */
+    int out_dim = qwen_hidden * num_layers;
+    for (int l = 0; l < seq_len; l++) {
+        float *dst = out_features + (size_t)l * (size_t)out_dim;
+        if (indicator && indicator[l] != TRIPI_I4_INDICATOR_LLM) {
+            memset(dst, 0, (size_t)out_dim * sizeof(float));
+            continue;
+        }
+        for (int h = 0; h < qwen_hidden; h++) {
+            float *dh = dst + (size_t)h * (size_t)num_layers;
+            for (int k = 0; k < num_layers; k++) {
+                dh[k] = layer_states[k][(size_t)l * (size_t)qwen_hidden + (size_t)h];
+            }
+        }
+    }
+}
+
+void tripi_i4_mrope_compute(
+    const int32_t *position_ids,
+    int seq_len,
+    int head_dim,
+    double rope_theta,
+    const int mrope_section[3],
+    float *out_cos,
+    float *out_sin
+) {
+    int half = head_dim / 2;
+    double *inv_freq = (double *)malloc((size_t)half * sizeof(double));
+    if (!inv_freq) return;
+    for (int i = 0; i < half; i++) {
+        inv_freq[i] = 1.0 / pow(rope_theta, (2.0 * (double)i) / (double)head_dim);
+    }
+
+    int len_h = mrope_section[1] * 3;
+    int len_w = mrope_section[2] * 3;
+    if (len_h > half) len_h = half;
+    if (len_w > half) len_w = half;
+
+    for (int l = 0; l < seq_len; l++) {
+        double pt = (double)position_ids[l * 3 + 0];
+        double ph = (double)position_ids[l * 3 + 1];
+        double pw = (double)position_ids[l * 3 + 2];
+        float *c_row = out_cos + (size_t)l * (size_t)head_dim;
+        float *s_row = out_sin + (size_t)l * (size_t)head_dim;
+
+        for (int i = 0; i < half; i++) {
+            double p = pt;
+            if ((i % 3) == 1 && i < len_h) {
+                p = ph;
+            } else if ((i % 3) == 2 && i < len_w) {
+                p = pw;
+            }
+            double angle = p * inv_freq[i];
+            float cv = (float)cos(angle);
+            float sv = (float)sin(angle);
+            c_row[i]        = cv;
+            c_row[i + half] = cv;
+            s_row[i]        = sv;
+            s_row[i + half] = sv;
+        }
+    }
+    free(inv_freq);
+}
+
+void tripi_i4_apply_rope_inplace(
+    float *qk,
+    int num_heads,
+    int seq_len,
+    int head_dim,
+    const float *cos_tbl,
+    const float *sin_tbl
+) {
+    int half = head_dim / 2;
+    for (int h = 0; h < num_heads; h++) {
+        for (int l = 0; l < seq_len; l++) {
+            float *v = qk + ((size_t)h * (size_t)seq_len + (size_t)l) * (size_t)head_dim;
+            const float *c = cos_tbl + (size_t)l * (size_t)head_dim;
+            const float *s = sin_tbl + (size_t)l * (size_t)head_dim;
+            for (int i = 0; i < half; i++) {
+                float x1 = v[i];
+                float x2 = v[i + half];
+                float ci = c[i];
+                float si = s[i];
+                v[i]        = x1 * ci - x2 * si;
+                v[i + half] = x2 * ci + x1 * si;
+            }
+        }
+    }
+}
+
+void tripi_i4_build_sequence_meta(
+    int num_text_tokens,
+    int grid_h,
+    int grid_w,
+    int32_t *out_position_ids,
+    int32_t *out_segment_ids,
+    int32_t *out_indicator
+) {
+    for (int i = 0; i < num_text_tokens; i++) {
+        out_position_ids[i * 3 + 0] = i;
+        out_position_ids[i * 3 + 1] = i;
+        out_position_ids[i * 3 + 2] = i;
+        out_segment_ids[i]          = 1;
+        out_indicator[i]            = TRIPI_I4_INDICATOR_LLM;
+    }
+    int idx = num_text_tokens;
+    for (int r = 0; r < grid_h; r++) {
+        for (int c = 0; c < grid_w; c++) {
+            out_position_ids[idx * 3 + 0] = TRIPI_I4_IMAGE_POSITION_OFFSET;
+            out_position_ids[idx * 3 + 1] = r + TRIPI_I4_IMAGE_POSITION_OFFSET;
+            out_position_ids[idx * 3 + 2] = c + TRIPI_I4_IMAGE_POSITION_OFFSET;
+            out_segment_ids[idx]          = 1;
+            out_indicator[idx]            = TRIPI_I4_INDICATOR_IMAGE;
+            idx++;
+        }
+    }
+}
+
+void tripi_i4_latent_patchify(
+    const float *latent_chw,
+    int ae_ch,
+    int grid_h,
+    int grid_w,
+    int patch_size,
+    float *out_tokens
+) {
+    int lat_h = grid_h * patch_size;
+    int lat_w = grid_w * patch_size;
+    int tok_dim = ae_ch * patch_size * patch_size;
+    for (int gh = 0; gh < grid_h; gh++) {
+        for (int gw = 0; gw < grid_w; gw++) {
+            float *tok = out_tokens + (size_t)(gh * grid_w + gw) * (size_t)tok_dim;
+            for (int ph = 0; ph < patch_size; ph++) {
+                for (int pw = 0; pw < patch_size; pw++) {
+                    int y = gh * patch_size + ph;
+                    int x = gw * patch_size + pw;
+                    float *dst = tok + (size_t)(ph * patch_size + pw) * (size_t)ae_ch;
+                    for (int c = 0; c < ae_ch; c++) {
+                        dst[c] = latent_chw[((size_t)c * (size_t)lat_h + (size_t)y) * (size_t)lat_w + (size_t)x];
+                    }
+                }
+            }
+        }
+    }
+}
+
+void tripi_i4_latent_unpatchify(
+    const float *tokens,
+    int ae_ch,
+    int grid_h,
+    int grid_w,
+    int patch_size,
+    bool apply_latent_norm,
+    float *out_latent_chw
+) {
+    int lat_h = grid_h * patch_size;
+    int lat_w = grid_w * patch_size;
+    int tok_dim = ae_ch * patch_size * patch_size;
+    bool use_norm = apply_latent_norm && (tok_dim == 128);
+    for (int gh = 0; gh < grid_h; gh++) {
+        for (int gw = 0; gw < grid_w; gw++) {
+            const float *tok = tokens + (size_t)(gh * grid_w + gw) * (size_t)tok_dim;
+            for (int ph = 0; ph < patch_size; ph++) {
+                for (int pw = 0; pw < patch_size; pw++) {
+                    int y = gh * patch_size + ph;
+                    int x = gw * patch_size + pw;
+                    int base = (ph * patch_size + pw) * ae_ch;
+                    for (int c = 0; c < ae_ch; c++) {
+                        float v = tok[base + c];
+                        if (use_norm) {
+                            v = v * TRIPI_I4_LATENT_SCALE[base + c] + TRIPI_I4_LATENT_SHIFT[base + c];
+                        }
+                        out_latent_chw[((size_t)c * (size_t)lat_h + (size_t)y) * (size_t)lat_w + (size_t)x] = v;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* Acklam's rational approximation to the inverse normal CDF (ndtri), |err| < 1.15e-9. */
+static double i4_ndtri(double p) {
+    static const double a[6] = {
+        -3.969683028665376e+01,  2.209460984245205e+02,
+        -2.759285104469687e+02,  1.383577518672690e+02,
+        -3.066479806614716e+01,  2.506628277459239e+00
+    };
+    static const double b[5] = {
+        -5.447609879822406e+01,  1.615858368580409e+02,
+        -1.556989798598866e+02,  6.680131188771972e+01,
+        -1.328068155288572e+01
+    };
+    static const double c[6] = {
+        -7.784894002430293e-03, -3.223964580411365e-01,
+        -2.400758277161838e+00, -2.549732539343734e+00,
+         4.374664141464968e+00,  2.938163982698783e+00
+    };
+    static const double d[4] = {
+         7.784695709041462e-03,  3.224671290700398e-01,
+         2.445134137142996e+00,  3.754408661907416e+00
+    };
+    const double p_low  = 0.02425;
+    const double p_high = 1.0 - p_low;
+
+    if (p <= 0.0) return -INFINITY;
+    if (p >= 1.0) return  INFINITY;
+
+    if (p < p_low) {
+        double q = sqrt(-2.0 * log(p));
+        return (((((c[0]*q + c[1])*q + c[2])*q + c[3])*q + c[4])*q + c[5]) /
+               ((((d[0]*q + d[1])*q + d[2])*q + d[3])*q + 1.0);
+    }
+    if (p <= p_high) {
+        double q = p - 0.5;
+        double r = q * q;
+        return (((((a[0]*r + a[1])*r + a[2])*r + a[3])*r + a[4])*r + a[5]) * q /
+               (((((b[0]*r + b[1])*r + b[2])*r + b[3])*r + b[4])*r + 1.0);
+    }
+    double q = sqrt(-2.0 * log(1.0 - p));
+    return -(((((c[0]*q + c[1])*q + c[2])*q + c[3])*q + c[4])*q + c[5]) /
+            ((((d[0]*q + d[1])*q + d[2])*q + d[3])*q + 1.0);
+}
+
+TriPiI4Schedule tripi_i4_schedule_for_resolution(
+    int height,
+    int width,
+    double known_mean,
+    double std,
+    double logsnr_min,
+    double logsnr_max
+) {
+    TriPiI4Schedule s;
+    double num_pixels = (double)height * (double)width;
+    double known_pixels = 512.0 * 512.0;
+    s.mean       = known_mean + 0.5 * log(num_pixels / known_pixels);
+    s.std        = std;
+    s.logsnr_min = logsnr_min;
+    s.logsnr_max = logsnr_max;
+    return s;
+}
+
+float tripi_i4_schedule_eval(const TriPiI4Schedule *sched, double u) {
+    double t_min = 1.0 / (1.0 + exp(0.5 * sched->logsnr_max));
+    double t_max = 1.0 / (1.0 + exp(0.5 * sched->logsnr_min));
+    if (u <= 0.0) return (float)t_max;
+    if (u >= 1.0) return (float)t_min;
+    double z = i4_ndtri(u);
+    double y = sched->mean + sched->std * z;
+    /* 1 - sigmoid(y) = sigmoid(-y) = 1 / (1 + exp(y)) */
+    double t_val;
+    if (y >= 0.0) {
+        double ey = exp(-y);
+        t_val = ey / (1.0 + ey);
+    } else {
+        double ey = exp(y);
+        t_val = 1.0 / (1.0 + ey);
+    }
+    if (t_val < t_min) t_val = t_min;
+    if (t_val > t_max) t_val = t_max;
+    return (float)t_val;
+}
+
+void tripi_i4_euler_cfg_step(
+    float *z,
+    const float *pos_v,
+    const float *neg_v,
+    int n_elems,
+    float guidance_scale,
+    float t_val,
+    float s_val
+) {
+    float delta = s_val - t_val;
+    float w_pos = guidance_scale;
+    float w_neg = 1.0f - guidance_scale;
+    for (int i = 0; i < n_elems; i++) {
+        float v = w_pos * pos_v[i] + w_neg * neg_v[i];
+        z[i] += v * delta;
+    }
+}
+
+int tripi_i4_teacache_init(TriPiI4TeaCache *tc, float threshold, int sig_dim, int v_elems) {
+    memset(tc, 0, sizeof(*tc));
+    tc->threshold = threshold;
+    tc->dim = sig_dim;
+    tc->cached_v_elems = v_elems;
+    if (threshold > 0.0f && sig_dim > 0 && v_elems > 0) {
+        tc->prev_sig = (float *)i4_alloc64((size_t)sig_dim * sizeof(float));
+        tc->cached_v = (float *)i4_alloc64((size_t)v_elems * sizeof(float));
+        if (!tc->prev_sig || !tc->cached_v) {
+            tripi_i4_teacache_free(tc);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+void tripi_i4_teacache_free(TriPiI4TeaCache *tc) {
+    if (!tc) return;
+    free(tc->prev_sig);
+    free(tc->cached_v);
+    memset(tc, 0, sizeof(*tc));
+}
+
+void tripi_i4_teacache_reset(TriPiI4TeaCache *tc) {
+    if (!tc) return;
+    tc->accum_rel_l1 = 0.0f;
+    tc->has_prev = false;
+}
+
+bool tripi_i4_teacache_should_skip(
+    TriPiI4TeaCache *tc,
+    const float *cur_sig,
+    int step_idx,
+    int num_steps
+) {
+    if (!tc || tc->threshold <= 0.0f || !tc->prev_sig || !tc->cached_v) return false;
+    /* Always execute first (num_steps - 1) and last (0) denoising steps. */
+    if (!tc->has_prev || step_idx == num_steps - 1 || step_idx == 0) {
+        return false;
+    }
+    double diff_l1 = 0.0;
+    double prev_l1 = 0.0;
+    for (int i = 0; i < tc->dim; i++) {
+        diff_l1 += fabs((double)cur_sig[i] - (double)tc->prev_sig[i]);
+        prev_l1 += fabs((double)tc->prev_sig[i]);
+    }
+    float rel_l1 = (float)(diff_l1 / (prev_l1 + 1e-8));
+    tc->accum_rel_l1 += rel_l1;
+    if (tc->accum_rel_l1 < tc->threshold) {
+        return true;
+    }
+    return false;
+}
+
+void tripi_i4_teacache_update(TriPiI4TeaCache *tc, const float *cur_sig, const float *v) {
+    if (!tc || tc->threshold <= 0.0f || !tc->prev_sig || !tc->cached_v) return;
+    memcpy(tc->prev_sig, cur_sig, (size_t)tc->dim * sizeof(float));
+    memcpy(tc->cached_v, v, (size_t)tc->cached_v_elems * sizeof(float));
+    tc->accum_rel_l1 = 0.0f;
+    tc->has_prev = true;
+}
+
+/* =========================================================================
+ * 6. Linear Layer Storage & Threaded CPU / NEON GEMM
+ * ========================================================================= */
+
+typedef struct {
+    int                in_features;
+    int                out_features;
+    TriPiI4WeightDtype dtype;
+    void              *weight;     /* Owned buffer in native dtype */
+    float             *row_scale;  /* FP8 per-row float32 scale [out_features] */
+    float             *absmax;     /* NF4 blockwise absmax */
+    int                blocksize;  /* NF4 blocksize (default 64) */
+    float             *bias;       /* Optional [out_features] */
+    size_t             nbytes;     /* Memory footprint */
+} I4Linear;
+
+static void i4_linear_free(I4Linear *lin) {
+    if (!lin) return;
+    free(lin->weight);
+    free(lin->row_scale);
+    free(lin->absmax);
+    free(lin->bias);
+    memset(lin, 0, sizeof(*lin));
+}
+
+static inline float i4_dot_f32(const float *a, const float *b, int k) {
+#if TRIPI_I4_HAS_NEON
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    int i = 0;
+    for (; i + 8 <= k; i += 8) {
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + i),     vld1q_f32(b + i));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(a + i + 4), vld1q_f32(b + i + 4));
+    }
+    float sum = vaddvq_f32(vaddq_f32(acc0, acc1));
+    for (; i < k; i++) sum += a[i] * b[i];
+    return sum;
+#else
+    float sum = 0.0f;
+    for (int i = 0; i < k; i++) sum += a[i] * b[i];
+    return sum;
+#endif
+}
+
+static void i4_linear_dequant_row(const I4Linear *lin, int r, float *row_buf) {
+    int K = lin->in_features;
+    size_t row_off = (size_t)r * (size_t)K;
+    switch (lin->dtype) {
+        case TRIPI_I4_DTYPE_F32:
+            memcpy(row_buf, (const float *)lin->weight + row_off, (size_t)K * sizeof(float));
+            break;
+        case TRIPI_I4_DTYPE_BF16: {
+            const uint16_t *w = (const uint16_t *)lin->weight + row_off;
+            for (int c = 0; c < K; c++) row_buf[c] = tripi_i4_bf16_to_f32(w[c]);
+            break;
+        }
+        case TRIPI_I4_DTYPE_F16: {
+            const uint16_t *w = (const uint16_t *)lin->weight + row_off;
+            for (int c = 0; c < K; c++) row_buf[c] = tripi_i4_f16_to_f32(w[c]);
+            break;
+        }
+        case TRIPI_I4_DTYPE_FP8_E4M3: {
+            pthread_once(&g_fp8_lut_once, i4_init_fp8_lut);
+            const uint8_t *w = (const uint8_t *)lin->weight + row_off;
+            float s = lin->row_scale ? lin->row_scale[r] : 1.0f;
+            for (int c = 0; c < K; c++) row_buf[c] = g_fp8_e4m3fn_lut[w[c]] * s;
+            break;
+        }
+        case TRIPI_I4_DTYPE_NF4: {
+            const uint8_t *packed = (const uint8_t *)lin->weight;
+            int bs = lin->blocksize > 0 ? lin->blocksize : 64;
+            for (int c = 0; c < K; c++) {
+                size_t idx = row_off + (size_t)c;
+                uint8_t byte = packed[idx >> 1];
+                uint8_t q = (idx & 1u) ? (byte & 0x0Fu) : ((byte >> 4) & 0x0Fu);
+                float s = lin->absmax ? lin->absmax[idx / (size_t)bs] : 1.0f;
+                row_buf[c] = TRIPI_I4_NF4_LUT[q] * s;
+            }
+            break;
+        }
+        case TRIPI_I4_DTYPE_Q8_0: {
+            /* GGUF Q8_0: 32 elements per block = 2-byte fp16 scale + 32 int8 */
+            const uint8_t *base = (const uint8_t *)lin->weight;
+            size_t blocks_per_row = ((size_t)K + 31u) / 32u;
+            const uint8_t *rb = base + (size_t)r * blocks_per_row * 34u;
+            for (size_t b = 0; b < blocks_per_row; b++) {
+                uint16_t d_bits;
+                memcpy(&d_bits, rb + b * 34u, 2);
+                float d = tripi_i4_f16_to_f32(d_bits);
+                const int8_t *qs = (const int8_t *)(rb + b * 34u + 2u);
+                int base_c = (int)(b * 32u);
+                int lim = base_c + 32 <= K ? 32 : (K - base_c);
+                for (int j = 0; j < lim; j++) row_buf[base_c + j] = (float)qs[j] * d;
+            }
+            break;
+        }
+        case TRIPI_I4_DTYPE_Q4_0: {
+            /* GGUF Q4_0: 32 elements per block = 2-byte fp16 scale + 16 packed bytes */
+            const uint8_t *base = (const uint8_t *)lin->weight;
+            size_t blocks_per_row = ((size_t)K + 31u) / 32u;
+            const uint8_t *rb = base + (size_t)r * blocks_per_row * 18u;
+            for (size_t b = 0; b < blocks_per_row; b++) {
+                uint16_t d_bits;
+                memcpy(&d_bits, rb + b * 18u, 2);
+                float d = tripi_i4_f16_to_f32(d_bits);
+                const uint8_t *qs = rb + b * 18u + 2u;
+                int base_c = (int)(b * 32u);
+                for (int j = 0; j < 16; j++) {
+                    int lo = (int)(qs[j] & 0x0Fu) - 8;
+                    int hi = (int)((qs[j] >> 4) & 0x0Fu) - 8;
+                    if (base_c + j < K)      row_buf[base_c + j]      = (float)lo * d;
+                    if (base_c + j + 16 < K) row_buf[base_c + j + 16] = (float)hi * d;
+                }
+            }
+            break;
+        }
+    }
+}
+
+typedef struct {
+    const I4Linear *lin;
+    const float    *x;
+    float          *y;
+    int             M;
+    int             r_start;
+    int             r_end;
+} I4LinearJob;
+
+static void *i4_linear_worker(void *arg) {
+    I4LinearJob *job = (I4LinearJob *)arg;
+    const I4Linear *lin = job->lin;
+    int K = lin->in_features;
+    int N = lin->out_features;
+    int M = job->M;
+    float *row_buf = NULL;
+    if (lin->dtype != TRIPI_I4_DTYPE_F32) {
+        row_buf = (float *)i4_alloc64((size_t)K * sizeof(float));
+        if (!row_buf) return NULL;
+    }
+    for (int r = job->r_start; r < job->r_end; r++) {
+        const float *wrow;
+        if (lin->dtype == TRIPI_I4_DTYPE_F32) {
+            wrow = (const float *)lin->weight + (size_t)r * (size_t)K;
+        } else {
+            i4_linear_dequant_row(lin, r, row_buf);
+            wrow = row_buf;
+        }
+        float b = lin->bias ? lin->bias[r] : 0.0f;
+        for (int m = 0; m < M; m++) {
+            const float *xm = job->x + (size_t)m * (size_t)K;
+            job->y[(size_t)m * (size_t)N + (size_t)r] = i4_dot_f32(xm, wrow, K) + b;
+        }
+    }
+    free(row_buf);
+    return NULL;
+}
+
+static void i4_linear_forward(
+    const I4Linear *lin,
+    const float *x,
+    int M,
+    float *y,
+    int n_threads
+) {
+    int N = lin->out_features;
+    int nt = n_threads > 1 ? n_threads : 1;
+    if (nt > N) nt = N;
+    /* Avoid pthread overhead for tiny layers */
+    if (nt <= 1 || (size_t)M * (size_t)N * (size_t)lin->in_features < 131072u) {
+        I4LinearJob job = { lin, x, y, M, 0, N };
+        i4_linear_worker(&job);
+        return;
+    }
+    pthread_t *threads = (pthread_t *)malloc((size_t)nt * sizeof(pthread_t));
+    I4LinearJob *jobs  = (I4LinearJob *)malloc((size_t)nt * sizeof(I4LinearJob));
+    if (!threads || !jobs) {
+        free(threads);
+        free(jobs);
+        I4LinearJob job = { lin, x, y, M, 0, N };
+        i4_linear_worker(&job);
+        return;
+    }
+    int base = N / nt;
+    int rem  = N % nt;
+    int cur  = 0;
+    for (int t = 0; t < nt; t++) {
+        int cnt = base + (t < rem ? 1 : 0);
+        jobs[t].lin     = lin;
+        jobs[t].x       = x;
+        jobs[t].y       = y;
+        jobs[t].M       = M;
+        jobs[t].r_start = cur;
+        jobs[t].r_end   = cur + cnt;
+        cur += cnt;
+        if (t > 0) pthread_create(&threads[t], NULL, i4_linear_worker, &jobs[t]);
+    }
+    i4_linear_worker(&jobs[0]);
+    for (int t = 1; t < nt; t++) pthread_join(threads[t], NULL);
+    free(threads);
+    free(jobs);
+}
+
+/* =========================================================================
+ * 7. Core Math Ops: RMSNorm, LayerNorm, SiLU, Sinusoidal Embedding
+ * ========================================================================= */
+
+static void i4_rms_norm(
+    const float *x,
+    const float *weight,
+    int rows,
+    int dim,
+    float eps,
+    float *out
+) {
+    for (int r = 0; r < rows; r++) {
+        const float *xr = x + (size_t)r * (size_t)dim;
+        float *yr = out + (size_t)r * (size_t)dim;
+        double ss = 0.0;
+        for (int i = 0; i < dim; i++) ss += (double)xr[i] * (double)xr[i];
+        float inv = 1.0f / sqrtf((float)(ss / (double)dim) + eps);
+        if (weight) {
+            for (int i = 0; i < dim; i++) yr[i] = xr[i] * inv * weight[i];
+        } else {
+            for (int i = 0; i < dim; i++) yr[i] = xr[i] * inv;
+        }
+    }
+}
+
+static void i4_layer_norm_no_affine(
+    const float *x,
+    int rows,
+    int dim,
+    float eps,
+    float *out
+) {
+    for (int r = 0; r < rows; r++) {
+        const float *xr = x + (size_t)r * (size_t)dim;
+        float *yr = out + (size_t)r * (size_t)dim;
+        double mean = 0.0;
+        for (int i = 0; i < dim; i++) mean += (double)xr[i];
+        mean /= (double)dim;
+        double var = 0.0;
+        for (int i = 0; i < dim; i++) {
+            double d = (double)xr[i] - mean;
+            var += d * d;
+        }
+        float inv = 1.0f / sqrtf((float)(var / (double)dim) + eps);
+        float mf = (float)mean;
+        for (int i = 0; i < dim; i++) yr[i] = (xr[i] - mf) * inv;
+    }
+}
+
+static inline float i4_silu(float x) {
+    return x / (1.0f + expf(-x));
+}
+
+static void i4_sinusoidal_embedding(float t_scalar, int dim, float scale, float *out) {
+    int half = dim / 2;
+    double freq_step = (half > 1) ? (log((double)scale) / (double)(half - 1)) : 0.0;
+    for (int i = 0; i < half; i++) {
+        double freq = exp(-(double)i * freq_step);
+        double arg  = (double)t_scalar * freq;
+        out[i]        = (float)sin(arg);
+        out[i + half] = (float)cos(arg);
+    }
+    if (dim & 1) out[dim - 1] = 0.0f;
+}
+
+/* =========================================================================
+ * 8. Self-Contained Safetensors (with F8_E4M3 / NF4) & GGUF v2/v3 Reader
+ * ========================================================================= */
+
+typedef enum {
+    I4_RAW_UNKNOWN = 0,
+    I4_RAW_F32,
+    I4_RAW_F16,
+    I4_RAW_BF16,
+    I4_RAW_F8_E4M3,
+    I4_RAW_U8,
+    I4_RAW_I8,
+    I4_RAW_I32,
+    I4_RAW_I64,
+    I4_RAW_BOOL,
+    I4_RAW_Q8_0,
+    I4_RAW_Q4_0,
+} I4RawDtype;
+
+typedef struct {
+    char          *name;
+    I4RawDtype     dtype;
+    int            ndims;
+    uint64_t       dims[8];
+    uint64_t       nbytes;
+    const uint8_t *ptr;
+} I4RawTensor;
+
+typedef struct {
+    uint8_t *base;
+    size_t   size;
+    bool     is_mmap;
+} I4Shard;
+
+typedef struct {
+    I4Shard     *shards;
+    int          n_shards;
+    I4RawTensor *tensors;
+    size_t       n_tensors;
+    size_t       cap_tensors;
+} I4WeightArchive;
+
+static void i4_archive_close(I4WeightArchive *ar) {
+    if (!ar) return;
+    for (size_t i = 0; i < ar->n_tensors; i++) free(ar->tensors[i].name);
+    free(ar->tensors);
+    for (int i = 0; i < ar->n_shards; i++) {
+        if (ar->shards[i].is_mmap) {
+            munmap(ar->shards[i].base, ar->shards[i].size);
+        } else {
+            free(ar->shards[i].base);
+        }
+    }
+    free(ar->shards);
+    free(ar);
+}
+
+static int i4_archive_add_tensor(I4WeightArchive *ar, const I4RawTensor *t) {
+    if (ar->n_tensors == ar->cap_tensors) {
+        size_t ncap = ar->cap_tensors ? ar->cap_tensors * 2u : 128u;
+        I4RawTensor *nt = (I4RawTensor *)realloc(ar->tensors, ncap * sizeof(I4RawTensor));
+        if (!nt) return -1;
+        ar->tensors = nt;
+        ar->cap_tensors = ncap;
+    }
+    ar->tensors[ar->n_tensors++] = *t;
+    return 0;
+}
+
+static const I4RawTensor *i4_archive_find(const I4WeightArchive *ar, const char *name) {
+    for (size_t i = 0; i < ar->n_tensors; i++) {
+        if (strcmp(ar->tensors[i].name, name) == 0) return &ar->tensors[i];
+    }
+    return NULL;
+}
+
+static I4RawDtype i4_parse_st_dtype(const char *s, size_t len) {
+    if (len == 3 && memcmp(s, "F32", 3) == 0) return I4_RAW_F32;
+    if (len == 3 && memcmp(s, "F16", 3) == 0) return I4_RAW_F16;
+    if (len == 4 && memcmp(s, "BF16", 4) == 0) return I4_RAW_BF16;
+    if (len == 7 && memcmp(s, "F8_E4M3", 7) == 0) return I4_RAW_F8_E4M3;
+    if (len == 2 && memcmp(s, "U8", 2) == 0) return I4_RAW_U8;
+    if (len == 2 && memcmp(s, "I8", 2) == 0) return I4_RAW_I8;
+    if (len == 3 && memcmp(s, "I32", 3) == 0) return I4_RAW_I32;
+    if (len == 3 && memcmp(s, "I64", 3) == 0) return I4_RAW_I64;
+    if (len == 4 && memcmp(s, "BOOL", 4) == 0) return I4_RAW_BOOL;
+    return I4_RAW_UNKNOWN;
+}
+
+static void i4_json_skip_ws(const char *s, size_t len, size_t *pos) {
+    while (*pos < len && (s[*pos] == ' ' || s[*pos] == '\t' || s[*pos] == '\n' || s[*pos] == '\r')) {
+        (*pos)++;
+    }
+}
+
+static int i4_json_parse_str(const char *s, size_t len, size_t *pos, const char **out_ptr, size_t *out_len) {
+    i4_json_skip_ws(s, len, pos);
+    if (*pos >= len || s[*pos] != '"') return -1;
+    (*pos)++;
+    size_t start = *pos;
+    while (*pos < len && s[*pos] != '"') {
+        if (s[*pos] == '\\' && *pos + 1 < len) *pos += 2;
+        else (*pos)++;
+    }
+    if (*pos >= len) return -1;
+    *out_ptr = s + start;
+    *out_len = *pos - start;
+    (*pos)++;
+    return 0;
+}
+
+static int i4_json_parse_u64(const char *s, size_t len, size_t *pos, uint64_t *out) {
+    i4_json_skip_ws(s, len, pos);
+    if (*pos >= len || !isdigit((unsigned char)s[*pos])) return -1;
+    uint64_t v = 0;
+    while (*pos < len && isdigit((unsigned char)s[*pos])) {
+        uint64_t d = (uint64_t)(s[*pos] - '0');
+        if (v > (UINT64_MAX - d) / 10ULL) return -1;
+        v = v * 10ULL + d;
+        (*pos)++;
+    }
+    *out = v;
+    return 0;
+}
+
+static int i4_json_skip_val(const char *s, size_t len, size_t *pos) {
+    i4_json_skip_ws(s, len, pos);
+    if (*pos >= len) return -1;
+    char c = s[*pos];
+    if (c == '"') {
+        const char *p; size_t l;
+        return i4_json_parse_str(s, len, pos, &p, &l);
+    }
+    if (c == '{' || c == '[') {
+        char close_c = (c == '{') ? '}' : ']';
+        (*pos)++;
+        int depth = 1;
+        while (*pos < len && depth > 0) {
+            if (s[*pos] == '"') {
+                const char *p; size_t l;
+                if (i4_json_parse_str(s, len, pos, &p, &l) != 0) return -1;
+                continue;
+            }
+            if (s[*pos] == c) depth++;
+            else if (s[*pos] == close_c) depth--;
+            (*pos)++;
+        }
+        return depth == 0 ? 0 : -1;
+    }
+    while (*pos < len && s[*pos] != ',' && s[*pos] != '}' && s[*pos] != ']' &&
+           !isspace((unsigned char)s[*pos])) {
+        (*pos)++;
+    }
+    return 0;
+}
+
+static int i4_parse_safetensors_shard(
+    I4WeightArchive *ar,
+    const uint8_t *base,
+    size_t size,
+    char *err,
+    size_t err_cap
+) {
+    if (size < 8) {
+        i4_set_err(err, err_cap, "safetensors file too small");
+        return -1;
+    }
+    uint64_t hdr_len = 0;
+    memcpy(&hdr_len, base, 8);
+    if (hdr_len > 64ULL * 1024ULL * 1024ULL || 8ULL + hdr_len > (uint64_t)size) {
+        i4_set_err(err, err_cap, "invalid safetensors header length");
+        return -1;
+    }
+    const char *hdr = (const char *)(base + 8);
+    size_t pos = 0;
+    size_t hlen = (size_t)hdr_len;
+    const uint8_t *data_base = base + 8 + hlen;
+    size_t data_size = size - 8 - hlen;
+
+    i4_json_skip_ws(hdr, hlen, &pos);
+    if (pos >= hlen || hdr[pos] != '{') {
+        i4_set_err(err, err_cap, "safetensors header missing '{'");
+        return -1;
+    }
+    pos++;
+    while (pos < hlen) {
+        i4_json_skip_ws(hdr, hlen, &pos);
+        if (pos < hlen && hdr[pos] == '}') break;
+        const char *key_p; size_t key_l;
+        if (i4_json_parse_str(hdr, hlen, &pos, &key_p, &key_l) != 0) return -1;
+        i4_json_skip_ws(hdr, hlen, &pos);
+        if (pos >= hlen || hdr[pos] != ':') return -1;
+        pos++;
+        if (key_l == 12 && memcmp(key_p, "__metadata__", 12) == 0) {
+            if (i4_json_skip_val(hdr, hlen, &pos) != 0) return -1;
+        } else {
+            i4_json_skip_ws(hdr, hlen, &pos);
+            if (pos >= hlen || hdr[pos] != '{') return -1;
+            pos++;
+            I4RawTensor t;
+            memset(&t, 0, sizeof(t));
+            uint64_t off0 = 0, off1 = 0;
+            bool has_off = false;
+            while (pos < hlen) {
+                i4_json_skip_ws(hdr, hlen, &pos);
+                if (pos < hlen && hdr[pos] == '}') { pos++; break; }
+                const char *fk; size_t fkl;
+                if (i4_json_parse_str(hdr, hlen, &pos, &fk, &fkl) != 0) return -1;
+                i4_json_skip_ws(hdr, hlen, &pos);
+                if (pos >= hlen || hdr[pos] != ':') return -1;
+                pos++;
+                if (fkl == 5 && memcmp(fk, "dtype", 5) == 0) {
+                    const char *dv; size_t dvl;
+                    if (i4_json_parse_str(hdr, hlen, &pos, &dv, &dvl) != 0) return -1;
+                    t.dtype = i4_parse_st_dtype(dv, dvl);
+                } else if (fkl == 5 && memcmp(fk, "shape", 5) == 0) {
+                    i4_json_skip_ws(hdr, hlen, &pos);
+                    if (pos >= hlen || hdr[pos] != '[') return -1;
+                    pos++;
+                    while (pos < hlen) {
+                        i4_json_skip_ws(hdr, hlen, &pos);
+                        if (pos < hlen && hdr[pos] == ']') { pos++; break; }
+                        uint64_t dim = 0;
+                        if (i4_json_parse_u64(hdr, hlen, &pos, &dim) != 0) return -1;
+                        if (t.ndims < 8) t.dims[t.ndims++] = dim;
+                        i4_json_skip_ws(hdr, hlen, &pos);
+                        if (pos < hlen && hdr[pos] == ',') pos++;
+                    }
+                } else if (fkl == 12 && memcmp(fk, "data_offsets", 12) == 0) {
+                    i4_json_skip_ws(hdr, hlen, &pos);
+                    if (pos >= hlen || hdr[pos] != '[') return -1;
+                    pos++;
+                    if (i4_json_parse_u64(hdr, hlen, &pos, &off0) != 0) return -1;
+                    i4_json_skip_ws(hdr, hlen, &pos);
+                    if (pos < hlen && hdr[pos] == ',') pos++;
+                    if (i4_json_parse_u64(hdr, hlen, &pos, &off1) != 0) return -1;
+                    i4_json_skip_ws(hdr, hlen, &pos);
+                    if (pos >= hlen || hdr[pos] != ']') return -1;
+                    pos++;
+                    has_off = true;
+                } else {
+                    if (i4_json_skip_val(hdr, hlen, &pos) != 0) return -1;
+                }
+                i4_json_skip_ws(hdr, hlen, &pos);
+                if (pos < hlen && hdr[pos] == ',') pos++;
+            }
+            if (!has_off || off1 < off0 || off1 > (uint64_t)data_size) {
+                i4_set_err(err, err_cap, "safetensors tensor offset out of bounds");
+                return -1;
+            }
+            t.name = (char *)malloc(key_l + 1);
+            if (!t.name) return -1;
+            memcpy(t.name, key_p, key_l);
+            t.name[key_l] = '\0';
+            t.nbytes = off1 - off0;
+            t.ptr = data_base + off0;
+            if (i4_archive_add_tensor(ar, &t) != 0) {
+                free(t.name);
+                return -1;
+            }
+        }
+        i4_json_skip_ws(hdr, hlen, &pos);
+        if (pos < hlen && hdr[pos] == ',') pos++;
+    }
+    return 0;
+}
+
+/* Minimal GGUF v2/v3 parser (supports F32, F16, BF16, Q8_0, Q4_0). */
+static int i4_gguf_read(const uint8_t *base, size_t size, size_t *off, void *dst, size_t n) {
+    if (*off + n > size) return -1;
+    memcpy(dst, base + *off, n);
+    *off += n;
+    return 0;
+}
+
+static int i4_gguf_skip_val(const uint8_t *base, size_t size, size_t *off, uint32_t vtype) {
+    switch (vtype) {
+        case 0: case 1: case 7: *off += 1; return *off <= size ? 0 : -1;
+        case 2: case 3:         *off += 2; return *off <= size ? 0 : -1;
+        case 4: case 5: case 6: *off += 4; return *off <= size ? 0 : -1;
+        case 10: case 11: case 12: *off += 8; return *off <= size ? 0 : -1;
+        case 8: {
+            uint64_t slen = 0;
+            if (i4_gguf_read(base, size, off, &slen, 8) != 0) return -1;
+            if (*off + slen > size) return -1;
+            *off += (size_t)slen;
+            return 0;
+        }
+        case 9: {
+            uint32_t etype = 0;
+            uint64_t count = 0;
+            if (i4_gguf_read(base, size, off, &etype, 4) != 0) return -1;
+            if (i4_gguf_read(base, size, off, &count, 8) != 0) return -1;
+            for (uint64_t i = 0; i < count; i++) {
+                if (i4_gguf_skip_val(base, size, off, etype) != 0) return -1;
+            }
+            return 0;
+        }
+        default: return -1;
+    }
+}
+
+static int i4_parse_gguf_shard(
+    I4WeightArchive *ar,
+    const uint8_t *base,
+    size_t size,
+    char *err,
+    size_t err_cap
+) {
+    size_t off = 0;
+    uint32_t magic = 0, version = 0;
+    uint64_t n_tensors = 0, n_kv = 0;
+    if (i4_gguf_read(base, size, &off, &magic, 4) != 0 || magic != 0x46554747u) {
+        i4_set_err(err, err_cap, "invalid GGUF magic");
+        return -1;
+    }
+    if (i4_gguf_read(base, size, &off, &version, 4) != 0 || (version != 2 && version != 3)) {
+        i4_set_err(err, err_cap, "unsupported GGUF version %u", version);
+        return -1;
+    }
+    if (i4_gguf_read(base, size, &off, &n_tensors, 8) != 0 ||
+        i4_gguf_read(base, size, &off, &n_kv, 8) != 0) {
+        return -1;
+    }
+    for (uint64_t i = 0; i < n_kv; i++) {
+        uint64_t klen = 0;
+        if (i4_gguf_read(base, size, &off, &klen, 8) != 0 || off + klen > size) return -1;
+        off += (size_t)klen;
+        uint32_t vtype = 0;
+        if (i4_gguf_read(base, size, &off, &vtype, 4) != 0) return -1;
+        if (i4_gguf_skip_val(base, size, &off, vtype) != 0) return -1;
+    }
+    size_t start_idx = ar->n_tensors;
+    uint64_t *rel_offs = (uint64_t *)malloc((size_t)(n_tensors ? n_tensors : 1) * sizeof(uint64_t));
+    if (!rel_offs) return -1;
+
+    for (uint64_t i = 0; i < n_tensors; i++) {
+        uint64_t nlen = 0;
+        if (i4_gguf_read(base, size, &off, &nlen, 8) != 0 || off + nlen > size) {
+            free(rel_offs); return -1;
+        }
+        I4RawTensor t;
+        memset(&t, 0, sizeof(t));
+        t.name = (char *)malloc((size_t)nlen + 1);
+        if (!t.name) { free(rel_offs); return -1; }
+        memcpy(t.name, base + off, (size_t)nlen);
+        t.name[nlen] = '\0';
+        off += (size_t)nlen;
+
+        uint32_t nd = 0, ggml_type = 0;
+        if (i4_gguf_read(base, size, &off, &nd, 4) != 0 || nd > 8) {
+            free(t.name); free(rel_offs); return -1;
+        }
+        t.ndims = (int)nd;
+        uint64_t nelems = 1;
+        for (uint32_t d = 0; d < nd; d++) {
+            uint64_t dv = 0;
+            if (i4_gguf_read(base, size, &off, &dv, 8) != 0) {
+                free(t.name); free(rel_offs); return -1;
+            }
+            /* GGUF stores dims reversed (innermost first); store row-major order. */
+            t.dims[nd - 1 - d] = dv;
+            nelems *= dv;
+        }
+        if (i4_gguf_read(base, size, &off, &ggml_type, 4) != 0 ||
+            i4_gguf_read(base, size, &off, &rel_offs[i], 8) != 0) {
+            free(t.name); free(rel_offs); return -1;
+        }
+        switch (ggml_type) {
+            case 0:  t.dtype = I4_RAW_F32;  t.nbytes = nelems * 4ULL; break;
+            case 1:  t.dtype = I4_RAW_F16;  t.nbytes = nelems * 2ULL; break;
+            case 2:  t.dtype = I4_RAW_Q4_0; t.nbytes = ((nelems + 31ULL) / 32ULL) * 18ULL; break;
+            case 8:  t.dtype = I4_RAW_Q8_0; t.nbytes = ((nelems + 31ULL) / 32ULL) * 34ULL; break;
+            case 30: t.dtype = I4_RAW_BF16; t.nbytes = nelems * 2ULL; break;
+            default: t.dtype = I4_RAW_UNKNOWN; t.nbytes = 0; break;
+        }
+        if (i4_archive_add_tensor(ar, &t) != 0) {
+            free(t.name); free(rel_offs); return -1;
+        }
+    }
+    /* Align tensor data section to 32 bytes (default GGUF alignment). */
+    size_t data_off = (off + 31u) & ~(size_t)31u;
+    for (uint64_t i = 0; i < n_tensors; i++) {
+        I4RawTensor *t = &ar->tensors[start_idx + (size_t)i];
+        if (data_off + rel_offs[i] + t->nbytes > size) {
+            free(rel_offs);
+            i4_set_err(err, err_cap, "GGUF tensor %s out of bounds", t->name);
+            return -1;
+        }
+        t->ptr = base + data_off + rel_offs[i];
+    }
+    free(rel_offs);
+    return 0;
+}
+
+static int i4_archive_add_file(I4WeightArchive *ar, const char *path, char *err, size_t err_cap) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        i4_set_err(err, err_cap, "cannot open %s: %s", path, strerror(errno));
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+        close(fd);
+        i4_set_err(err, err_cap, "cannot stat %s", path);
+        return -1;
+    }
+    size_t fsz = (size_t)st.st_size;
+    void *mapped = mmap(NULL, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (mapped == MAP_FAILED) {
+        i4_set_err(err, err_cap, "mmap failed for %s", path);
+        return -1;
+    }
+    I4Shard *ns = (I4Shard *)realloc(ar->shards, (size_t)(ar->n_shards + 1) * sizeof(I4Shard));
+    if (!ns) {
+        munmap(mapped, fsz);
+        return -1;
+    }
+    ar->shards = ns;
+    ar->shards[ar->n_shards].base    = (uint8_t *)mapped;
+    ar->shards[ar->n_shards].size    = fsz;
+    ar->shards[ar->n_shards].is_mmap = true;
+    ar->n_shards++;
+
+    if (fsz >= 4 && memcmp(mapped, "GGUF", 4) == 0) {
+        return i4_parse_gguf_shard(ar, (const uint8_t *)mapped, fsz, err, err_cap);
+    }
+    return i4_parse_safetensors_shard(ar, (const uint8_t *)mapped, fsz, err, err_cap);
+}
+
+static I4WeightArchive *i4_archive_open(const char *path, char *err, size_t err_cap) {
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        i4_set_err(err, err_cap, "path not found: %s", path);
+        return NULL;
+    }
+    I4WeightArchive *ar = (I4WeightArchive *)calloc(1, sizeof(*ar));
+    if (!ar) return NULL;
+
+    if (S_ISREG(st.st_mode)) {
+        if (i4_archive_add_file(ar, path, err, err_cap) != 0) {
+            i4_archive_close(ar);
+            return NULL;
+        }
+        return ar;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        DIR *dir = opendir(path);
+        if (!dir) {
+            i4_set_err(err, err_cap, "cannot open directory %s", path);
+            i4_archive_close(ar);
+            return NULL;
+        }
+        int loaded = 0;
+        struct dirent *ent;
+        while ((ent = readdir(dir)) != NULL) {
+            size_t nlen = strlen(ent->d_name);
+            bool is_st   = (nlen > 12 && strcmp(ent->d_name + nlen - 12, ".safetensors") == 0);
+            bool is_gguf = (nlen > 5  && strcmp(ent->d_name + nlen - 5, ".gguf") == 0);
+            if (!is_st && !is_gguf) continue;
+            char full[1024];
+            snprintf(full, sizeof(full), "%s/%s", path, ent->d_name);
+            if (i4_archive_add_file(ar, full, err, err_cap) != 0) {
+                closedir(dir);
+                i4_archive_close(ar);
+                return NULL;
+            }
+            loaded++;
+        }
+        closedir(dir);
+        if (loaded == 0) {
+            i4_set_err(err, err_cap, "no .safetensors or .gguf files found in %s", path);
+            i4_archive_close(ar);
+            return NULL;
+        }
+        return ar;
+    }
+    i4_set_err(err, err_cap, "unsupported path type: %s", path);
+    i4_archive_close(ar);
+    return NULL;
+}
+
+static float *i4_raw_to_f32(const I4RawTensor *t, size_t expected_elems) {
+    if (!t || !t->ptr) return NULL;
+    size_t ne = 1;
+    for (int i = 0; i < t->ndims; i++) {
+        if (t->dims[i] <= 0) return NULL;
+        if (ne > SIZE_MAX / (size_t)t->dims[i]) return NULL;
+        ne *= (size_t)t->dims[i];
+    }
+    if (expected_elems > 0 && ne != expected_elems) return NULL;
+    size_t elem_b = 0;
+    switch (t->dtype) {
+        case I4_RAW_F32:     elem_b = 4; break;
+        case I4_RAW_BF16:
+        case I4_RAW_F16:     elem_b = 2; break;
+        case I4_RAW_F8_E4M3: elem_b = 1; break;
+        default: return NULL;
+    }
+    if (ne > SIZE_MAX / elem_b || (uint64_t)t->nbytes < (uint64_t)(ne * elem_b)) return NULL;
+    float *out = (float *)i4_alloc64(ne * sizeof(float));
+    if (!out) return NULL;
+    switch (t->dtype) {
+        case I4_RAW_F32:
+            memcpy(out, t->ptr, ne * sizeof(float));
+            break;
+        case I4_RAW_BF16: {
+            const uint16_t *p = (const uint16_t *)t->ptr;
+            for (size_t i = 0; i < ne; i++) out[i] = tripi_i4_bf16_to_f32(p[i]);
+            break;
+        }
+        case I4_RAW_F16: {
+            const uint16_t *p = (const uint16_t *)t->ptr;
+            for (size_t i = 0; i < ne; i++) out[i] = tripi_i4_f16_to_f32(p[i]);
+            break;
+        }
+        case I4_RAW_F8_E4M3:
+            tripi_i4_dequant_fp8_e4m3fn(t->ptr, NULL, 1, (int)ne, out);
+            break;
+        default:
+            free(out);
+            return NULL;
+    }
+    return out;
+}
+
+static int i4_load_linear_from_archive(
+    const I4WeightArchive *ar,
+    const char *prefix,
+    int in_f,
+    int out_f,
+    bool has_bias,
+    I4Linear *lin,
+    size_t *total_bytes,
+    char *err,
+    size_t err_cap
+) {
+    char k_w[256], k_b[256], k_scale[256], k_absmax[256];
+    snprintf(k_w, sizeof(k_w), "%s.weight", prefix);
+    snprintf(k_b, sizeof(k_b), "%s.bias", prefix);
+    snprintf(k_scale, sizeof(k_scale), "%s.weight_scale", prefix);
+    snprintf(k_absmax, sizeof(k_absmax), "%s.weight.absmax", prefix);
+
+    const I4RawTensor *tw = i4_archive_find(ar, k_w);
+    if (!tw) {
+        i4_set_err(err, err_cap, "missing weight tensor: %s", k_w);
+        return -1;
+    }
+    memset(lin, 0, sizeof(*lin));
+    lin->in_features  = in_f;
+    lin->out_features = out_f;
+
+    const I4RawTensor *ts  = i4_archive_find(ar, k_scale);
+    const I4RawTensor *tam = i4_archive_find(ar, k_absmax);
+
+    if (in_f <= 0 || out_f <= 0 || !tw->ptr) {
+        i4_set_err(err, err_cap, "invalid linear geometry for %s (%dx%d)", k_w, in_f, out_f);
+        return -1;
+    }
+    const size_t total_elems = (size_t)in_f * (size_t)out_f;
+
+    if (tw->dtype == I4_RAW_F8_E4M3) {
+        if ((uint64_t)tw->nbytes < (uint64_t)total_elems) {
+            i4_set_err(err, err_cap, "truncated FP8 tensor %s (%llu < %zu bytes)",
+                       k_w, (unsigned long long)tw->nbytes, total_elems);
+            return -1;
+        }
+        lin->dtype = TRIPI_I4_DTYPE_FP8_E4M3;
+        lin->weight = i4_alloc64(total_elems);
+        if (!lin->weight) return -1;
+        memcpy(lin->weight, tw->ptr, total_elems);
+        lin->nbytes = total_elems;
+        if (ts) {
+            lin->row_scale = i4_raw_to_f32(ts, (size_t)out_f);
+            if (!lin->row_scale) { i4_linear_free(lin); return -1; }
+            lin->nbytes += (size_t)out_f * sizeof(float);
+        }
+    } else if (tw->dtype == I4_RAW_U8 && tam) {
+        size_t need_nf4 = (total_elems + 1u) / 2u;
+        if ((uint64_t)tw->nbytes < (uint64_t)need_nf4) {
+            i4_set_err(err, err_cap, "truncated NF4 tensor %s (%llu < %zu bytes)",
+                       k_w, (unsigned long long)tw->nbytes, need_nf4);
+            return -1;
+        }
+        size_t n_blocks = 1;
+        for (int i = 0; i < tam->ndims; i++) {
+            if (tam->dims[i] <= 0) { i4_set_err(err, err_cap, "invalid NF4 absmax dims for %s", k_w); return -1; }
+            n_blocks *= (size_t)tam->dims[i];
+        }
+        if (n_blocks == 0) { i4_set_err(err, err_cap, "empty NF4 absmax for %s", k_w); return -1; }
+        lin->dtype = TRIPI_I4_DTYPE_NF4;
+        lin->weight = i4_alloc64(need_nf4);
+        if (!lin->weight) return -1;
+        memcpy(lin->weight, tw->ptr, need_nf4);
+        lin->nbytes = need_nf4;
+        lin->absmax = i4_raw_to_f32(tam, n_blocks);
+        if (!lin->absmax) { i4_linear_free(lin); return -1; }
+        lin->blocksize = (int)((total_elems + n_blocks - 1u) / n_blocks);
+        if (lin->blocksize <= 0 || (size_t)lin->blocksize * n_blocks < total_elems) {
+            i4_linear_free(lin);
+            i4_set_err(err, err_cap, "invalid NF4 block geometry for %s", k_w);
+            return -1;
+        }
+        lin->nbytes += n_blocks * sizeof(float);
+    } else if (tw->dtype == I4_RAW_BF16 || tw->dtype == I4_RAW_F16 ||
+               tw->dtype == I4_RAW_F32  || tw->dtype == I4_RAW_Q8_0 ||
+               tw->dtype == I4_RAW_Q4_0) {
+        size_t need_bytes = 0;
+        switch (tw->dtype) {
+            case I4_RAW_F32:  lin->dtype = TRIPI_I4_DTYPE_F32;  need_bytes = total_elems * 4u; break;
+            case I4_RAW_F16:  lin->dtype = TRIPI_I4_DTYPE_F16;  need_bytes = total_elems * 2u; break;
+            case I4_RAW_BF16: lin->dtype = TRIPI_I4_DTYPE_BF16; need_bytes = total_elems * 2u; break;
+            case I4_RAW_Q8_0:
+                if ((in_f % 32) != 0) { i4_set_err(err, err_cap, "Q8_0 in_f=%d not divisible by 32 (%s)", in_f, k_w); return -1; }
+                lin->dtype = TRIPI_I4_DTYPE_Q8_0;
+                need_bytes = (size_t)out_f * (size_t)(in_f / 32) * 34u;
+                break;
+            case I4_RAW_Q4_0:
+                if ((in_f % 32) != 0) { i4_set_err(err, err_cap, "Q4_0 in_f=%d not divisible by 32 (%s)", in_f, k_w); return -1; }
+                lin->dtype = TRIPI_I4_DTYPE_Q4_0;
+                need_bytes = (size_t)out_f * (size_t)(in_f / 32) * 18u;
+                break;
+            default: break;
+        }
+        if ((uint64_t)tw->nbytes < (uint64_t)need_bytes) {
+            i4_set_err(err, err_cap, "truncated weight tensor %s (%llu < %zu bytes)",
+                       k_w, (unsigned long long)tw->nbytes, need_bytes);
+            return -1;
+        }
+        lin->weight = i4_alloc64(need_bytes);
+        if (!lin->weight) return -1;
+        memcpy(lin->weight, tw->ptr, need_bytes);
+        lin->nbytes = need_bytes;
+    } else {
+        i4_set_err(err, err_cap, "unsupported dtype for %s", k_w);
+        return -1;
+    }
+
+    if (has_bias) {
+        const I4RawTensor *tb = i4_archive_find(ar, k_b);
+        if (tb) {
+            lin->bias = i4_raw_to_f32(tb, (size_t)out_f);
+            if (!lin->bias) { i4_linear_free(lin); return -1; }
+            lin->nbytes += (size_t)out_f * sizeof(float);
+        }
+    }
+    if (total_bytes) *total_bytes += lin->nbytes;
+    return 0;
+}
+
+static int i4_init_synthetic_linear(
+    I4Linear *lin,
+    int in_f,
+    int out_f,
+    bool has_bias,
+    float scale,
+    I4Rng *rng,
+    size_t *total_bytes
+) {
+    memset(lin, 0, sizeof(*lin));
+    lin->in_features  = in_f;
+    lin->out_features = out_f;
+    lin->dtype        = TRIPI_I4_DTYPE_F32;
+    size_t n = (size_t)in_f * (size_t)out_f;
+    float *w = (float *)i4_alloc64(n * sizeof(float));
+    if (!w) return -1;
+    for (size_t i = 0; i < n; i++) w[i] = i4_rng_normal(rng) * scale;
+    lin->weight = w;
+    lin->nbytes = n * sizeof(float);
+    if (has_bias) {
+        lin->bias = (float *)i4_alloc64((size_t)out_f * sizeof(float));
+        if (!lin->bias) { i4_linear_free(lin); return -1; }
+        lin->nbytes += (size_t)out_f * sizeof(float);
+    }
+    if (total_bytes) *total_bytes += lin->nbytes;
+    return 0;
+}
+
+/* =========================================================================
+ * 9. Ideogram4Transformer (Single-Stream DiT)
+ * ========================================================================= */
+
+typedef struct {
+    I4Linear qkv;              /* [3*emb_dim, emb_dim], no bias */
+    float   *norm_q;           /* [head_dim] */
+    float   *norm_k;           /* [head_dim] */
+    I4Linear o;                /* [emb_dim, emb_dim], no bias */
+
+    I4Linear w1;               /* [intermediate, emb_dim], no bias */
+    I4Linear w2;               /* [emb_dim, intermediate], no bias */
+    I4Linear w3;               /* [intermediate, emb_dim], no bias */
+
+    float   *attention_norm1;  /* [emb_dim] */
+    float   *attention_norm2;  /* [emb_dim] */
+    float   *ffn_norm1;        /* [emb_dim] */
+    float   *ffn_norm2;        /* [emb_dim] */
+
+    I4Linear adaln_modulation; /* [4*emb_dim, adaln_dim], bias */
+} I4TransformerBlock;
+
+struct TriPiIdeogram4Dit {
+    TriPiIdeogram4Config cfg;
+    int                  n_threads;
+    size_t               weight_bytes;
+
+    I4Linear             input_proj;            /* [emb_dim, in_channels], bias */
+    float               *llm_cond_norm;         /* [llm_features_dim] */
+    I4Linear             llm_cond_proj;         /* [emb_dim, llm_features_dim], bias */
+    I4Linear             t_mlp_in;              /* [emb_dim, emb_dim], bias */
+    I4Linear             t_mlp_out;             /* [emb_dim, emb_dim], bias */
+    I4Linear             adaln_proj;            /* [adaln_dim, emb_dim], bias */
+    float               *embed_image_indicator; /* [2, emb_dim] */
+
+    I4TransformerBlock  *layers;
+
+    I4Linear             final_adaln;           /* [emb_dim, adaln_dim], bias */
+    I4Linear             final_linear;          /* [in_channels, emb_dim], bias */
+};
+
+void tripi_i4_dit_free(TriPiIdeogram4Dit *dit) {
+    if (!dit) return;
+    i4_linear_free(&dit->input_proj);
+    free(dit->llm_cond_norm);
+    i4_linear_free(&dit->llm_cond_proj);
+    i4_linear_free(&dit->t_mlp_in);
+    i4_linear_free(&dit->t_mlp_out);
+    i4_linear_free(&dit->adaln_proj);
+    free(dit->embed_image_indicator);
+    if (dit->layers) {
+        for (int i = 0; i < dit->cfg.num_layers; i++) {
+            I4TransformerBlock *b = &dit->layers[i];
+            i4_linear_free(&b->qkv);
+            free(b->norm_q);
+            free(b->norm_k);
+            i4_linear_free(&b->o);
+            i4_linear_free(&b->w1);
+            i4_linear_free(&b->w2);
+            i4_linear_free(&b->w3);
+            free(b->attention_norm1);
+            free(b->attention_norm2);
+            free(b->ffn_norm1);
+            free(b->ffn_norm2);
+            i4_linear_free(&b->adaln_modulation);
+        }
+        free(dit->layers);
+    }
+    i4_linear_free(&dit->final_adaln);
+    i4_linear_free(&dit->final_linear);
+    free(dit);
+}
+
+static float *i4_alloc_ones(int n, size_t *total_bytes) {
+    float *p = (float *)i4_alloc64((size_t)n * sizeof(float));
+    if (!p) return NULL;
+    for (int i = 0; i < n; i++) p[i] = 1.0f;
+    if (total_bytes) *total_bytes += (size_t)n * sizeof(float);
+    return p;
+}
+
+TriPiIdeogram4Dit *tripi_i4_dit_create_synthetic(
+    const TriPiIdeogram4Config *cfg,
+    uint64_t seed,
+    int n_threads,
+    char *err,
+    size_t err_cap
+) {
+    if (!cfg || cfg->emb_dim <= 0 || cfg->num_heads <= 0 ||
+        (cfg->emb_dim % cfg->num_heads) != 0 || cfg->num_layers <= 0) {
+        i4_set_err(err, err_cap, "invalid Ideogram4Config");
+        return NULL;
+    }
+    TriPiIdeogram4Dit *dit = (TriPiIdeogram4Dit *)calloc(1, sizeof(*dit));
+    if (!dit) return NULL;
+    dit->cfg = *cfg;
+    dit->n_threads = i4_auto_threads(n_threads);
+
+    I4Rng rng;
+    i4_rng_seed(&rng, seed);
+
+    int H = cfg->emb_dim;
+    int FF = cfg->intermediate_size;
+    int HD = H / cfg->num_heads;
+    int AD = cfg->adaln_dim;
+    float s_h  = 1.0f / sqrtf((float)H);
+    float s_in = 1.0f / sqrtf((float)cfg->in_channels);
+    float s_lm = 1.0f / sqrtf((float)(cfg->llm_features_dim > 0 ? cfg->llm_features_dim : 1));
+    float s_ad = 1.0f / sqrtf((float)AD);
+    float s_ff = 1.0f / sqrtf((float)FF);
+
+    if (i4_init_synthetic_linear(&dit->input_proj, cfg->in_channels, H, true, s_in * 0.5f, &rng, &dit->weight_bytes) != 0 ||
+        !(dit->llm_cond_norm = i4_alloc_ones(cfg->llm_features_dim, &dit->weight_bytes)) ||
+        i4_init_synthetic_linear(&dit->llm_cond_proj, cfg->llm_features_dim, H, true, s_lm * 0.5f, &rng, &dit->weight_bytes) != 0 ||
+        i4_init_synthetic_linear(&dit->t_mlp_in, H, H, true, s_h * 0.5f, &rng, &dit->weight_bytes) != 0 ||
+        i4_init_synthetic_linear(&dit->t_mlp_out, H, H, true, s_h * 0.5f, &rng, &dit->weight_bytes) != 0 ||
+        i4_init_synthetic_linear(&dit->adaln_proj, H, AD, true, s_h * 0.5f, &rng, &dit->weight_bytes) != 0 ||
+        !(dit->embed_image_indicator = (float *)i4_alloc64((size_t)(2 * H) * sizeof(float)))) {
+        tripi_i4_dit_free(dit);
+        return NULL;
+    }
+    for (int i = 0; i < 2 * H; i++) dit->embed_image_indicator[i] = i4_rng_normal(&rng) * 0.02f;
+    dit->weight_bytes += (size_t)(2 * H) * sizeof(float);
+
+    dit->layers = (I4TransformerBlock *)calloc((size_t)cfg->num_layers, sizeof(I4TransformerBlock));
+    if (!dit->layers) { tripi_i4_dit_free(dit); return NULL; }
+
+    for (int i = 0; i < cfg->num_layers; i++) {
+        I4TransformerBlock *b = &dit->layers[i];
+        if (i4_init_synthetic_linear(&b->qkv, H, 3 * H, false, s_h * 0.5f, &rng, &dit->weight_bytes) != 0 ||
+            !(b->norm_q = i4_alloc_ones(HD, &dit->weight_bytes)) ||
+            !(b->norm_k = i4_alloc_ones(HD, &dit->weight_bytes)) ||
+            i4_init_synthetic_linear(&b->o, H, H, false, s_h * 0.5f, &rng, &dit->weight_bytes) != 0 ||
+            i4_init_synthetic_linear(&b->w1, H, FF, false, s_h * 0.5f, &rng, &dit->weight_bytes) != 0 ||
+            i4_init_synthetic_linear(&b->w2, FF, H, false, s_ff * 0.5f, &rng, &dit->weight_bytes) != 0 ||
+            i4_init_synthetic_linear(&b->w3, H, FF, false, s_h * 0.5f, &rng, &dit->weight_bytes) != 0 ||
+            !(b->attention_norm1 = i4_alloc_ones(H, &dit->weight_bytes)) ||
+            !(b->attention_norm2 = i4_alloc_ones(H, &dit->weight_bytes)) ||
+            !(b->ffn_norm1 = i4_alloc_ones(H, &dit->weight_bytes)) ||
+            !(b->ffn_norm2 = i4_alloc_ones(H, &dit->weight_bytes)) ||
+            i4_init_synthetic_linear(&b->adaln_modulation, AD, 4 * H, true, s_ad * 0.1f, &rng, &dit->weight_bytes) != 0) {
+            tripi_i4_dit_free(dit);
+            return NULL;
+        }
+    }
+    if (i4_init_synthetic_linear(&dit->final_adaln, AD, H, true, s_ad * 0.1f, &rng, &dit->weight_bytes) != 0 ||
+        i4_init_synthetic_linear(&dit->final_linear, H, cfg->in_channels, true, s_h * 0.25f, &rng, &dit->weight_bytes) != 0) {
+        tripi_i4_dit_free(dit);
+        return NULL;
+    }
+    return dit;
+}
+
+static float *i4_load_vec_f32(
+    const I4WeightArchive *ar,
+    const char *name,
+    size_t expected,
+    size_t *total_bytes,
+    char *err,
+    size_t err_cap
+) {
+    const I4RawTensor *t = i4_archive_find(ar, name);
+    if (!t) {
+        i4_set_err(err, err_cap, "missing tensor: %s", name);
+        return NULL;
+    }
+    float *v = i4_raw_to_f32(t, expected);
+    if (!v) {
+        i4_set_err(err, err_cap, "failed converting tensor %s", name);
+        return NULL;
+    }
+    if (total_bytes) *total_bytes += expected * sizeof(float);
+    return v;
+}
+
+TriPiIdeogram4Dit *tripi_i4_dit_load(
+    const char *path,
+    const TriPiIdeogram4Config *cfg,
+    int n_threads,
+    char *err,
+    size_t err_cap
+) {
+    TriPiIdeogram4Config local_cfg;
+    if (!cfg) {
+        tripi_i4_config_default(&local_cfg);
+        cfg = &local_cfg;
+    }
+    I4WeightArchive *ar = i4_archive_open(path, err, err_cap);
+    if (!ar) return NULL;
+
+    TriPiIdeogram4Dit *dit = (TriPiIdeogram4Dit *)calloc(1, sizeof(*dit));
+    if (!dit) { i4_archive_close(ar); return NULL; }
+    dit->cfg = *cfg;
+    dit->n_threads = i4_auto_threads(n_threads);
+
+    int H  = cfg->emb_dim;
+    int FF = cfg->intermediate_size;
+    int HD = H / cfg->num_heads;
+    int AD = cfg->adaln_dim;
+
+    if (i4_load_linear_from_archive(ar, "input_proj", cfg->in_channels, H, true, &dit->input_proj, &dit->weight_bytes, err, err_cap) != 0 ||
+        !(dit->llm_cond_norm = i4_load_vec_f32(ar, "llm_cond_norm.weight", (size_t)cfg->llm_features_dim, &dit->weight_bytes, err, err_cap)) ||
+        i4_load_linear_from_archive(ar, "llm_cond_proj", cfg->llm_features_dim, H, true, &dit->llm_cond_proj, &dit->weight_bytes, err, err_cap) != 0 ||
+        i4_load_linear_from_archive(ar, "t_embedding.mlp_in", H, H, true, &dit->t_mlp_in, &dit->weight_bytes, err, err_cap) != 0 ||
+        i4_load_linear_from_archive(ar, "t_embedding.mlp_out", H, H, true, &dit->t_mlp_out, &dit->weight_bytes, err, err_cap) != 0 ||
+        i4_load_linear_from_archive(ar, "adaln_proj", H, AD, true, &dit->adaln_proj, &dit->weight_bytes, err, err_cap) != 0 ||
+        !(dit->embed_image_indicator = i4_load_vec_f32(ar, "embed_image_indicator.weight", (size_t)(2 * H), &dit->weight_bytes, err, err_cap))) {
+        i4_archive_close(ar);
+        tripi_i4_dit_free(dit);
+        return NULL;
+    }
+
+    dit->layers = (I4TransformerBlock *)calloc((size_t)cfg->num_layers, sizeof(I4TransformerBlock));
+    if (!dit->layers) { i4_archive_close(ar); tripi_i4_dit_free(dit); return NULL; }
+
+    char k[256];
+    for (int i = 0; i < cfg->num_layers; i++) {
+        I4TransformerBlock *b = &dit->layers[i];
+        snprintf(k, sizeof(k), "layers.%d.attention.qkv", i);
+        if (i4_load_linear_from_archive(ar, k, H, 3 * H, false, &b->qkv, &dit->weight_bytes, err, err_cap) != 0) goto fail;
+        snprintf(k, sizeof(k), "layers.%d.attention.norm_q.weight", i);
+        if (!(b->norm_q = i4_load_vec_f32(ar, k, (size_t)HD, &dit->weight_bytes, err, err_cap))) goto fail;
+        snprintf(k, sizeof(k), "layers.%d.attention.norm_k.weight", i);
+        if (!(b->norm_k = i4_load_vec_f32(ar, k, (size_t)HD, &dit->weight_bytes, err, err_cap))) goto fail;
+        snprintf(k, sizeof(k), "layers.%d.attention.o", i);
+        if (i4_load_linear_from_archive(ar, k, H, H, false, &b->o, &dit->weight_bytes, err, err_cap) != 0) goto fail;
+        snprintf(k, sizeof(k), "layers.%d.feed_forward.w1", i);
+        if (i4_load_linear_from_archive(ar, k, H, FF, false, &b->w1, &dit->weight_bytes, err, err_cap) != 0) goto fail;
+        snprintf(k, sizeof(k), "layers.%d.feed_forward.w2", i);
+        if (i4_load_linear_from_archive(ar, k, FF, H, false, &b->w2, &dit->weight_bytes, err, err_cap) != 0) goto fail;
+        snprintf(k, sizeof(k), "layers.%d.feed_forward.w3", i);
+        if (i4_load_linear_from_archive(ar, k, H, FF, false, &b->w3, &dit->weight_bytes, err, err_cap) != 0) goto fail;
+        snprintf(k, sizeof(k), "layers.%d.attention_norm1.weight", i);
+        if (!(b->attention_norm1 = i4_load_vec_f32(ar, k, (size_t)H, &dit->weight_bytes, err, err_cap))) goto fail;
+        snprintf(k, sizeof(k), "layers.%d.attention_norm2.weight", i);
+        if (!(b->attention_norm2 = i4_load_vec_f32(ar, k, (size_t)H, &dit->weight_bytes, err, err_cap))) goto fail;
+        snprintf(k, sizeof(k), "layers.%d.ffn_norm1.weight", i);
+        if (!(b->ffn_norm1 = i4_load_vec_f32(ar, k, (size_t)H, &dit->weight_bytes, err, err_cap))) goto fail;
+        snprintf(k, sizeof(k), "layers.%d.ffn_norm2.weight", i);
+        if (!(b->ffn_norm2 = i4_load_vec_f32(ar, k, (size_t)H, &dit->weight_bytes, err, err_cap))) goto fail;
+        snprintf(k, sizeof(k), "layers.%d.adaln_modulation", i);
+        if (i4_load_linear_from_archive(ar, k, AD, 4 * H, true, &b->adaln_modulation, &dit->weight_bytes, err, err_cap) != 0) goto fail;
+    }
+
+    if (i4_load_linear_from_archive(ar, "final_layer.adaln_modulation", AD, H, true, &dit->final_adaln, &dit->weight_bytes, err, err_cap) != 0 ||
+        i4_load_linear_from_archive(ar, "final_layer.linear", H, cfg->in_channels, true, &dit->final_linear, &dit->weight_bytes, err, err_cap) != 0) {
+        goto fail;
+    }
+
+    i4_archive_close(ar);
+    return dit;
+
+fail:
+    i4_archive_close(ar);
+    tripi_i4_dit_free(dit);
+    return NULL;
+}
+
+/* Head-parallel SDPA with block-diagonal segment_ids mask. */
+typedef struct {
+    const float   *q;
+    const float   *k;
+    const float   *v;
+    float         *out; /* [seq_len, num_heads * head_dim] */
+    const int32_t *segment_ids;
+    int            num_heads;
+    int            seq_len;
+    int            head_dim;
+    int            h_start;
+    int            h_end;
+} I4AttnJob;
+
+static void *i4_attn_worker(void *arg) {
+    I4AttnJob *j = (I4AttnJob *)arg;
+    int L  = j->seq_len;
+    int HD = j->head_dim;
+    int H  = j->num_heads * HD;
+    float scale = 1.0f / sqrtf((float)HD);
+    float *scores = (float *)i4_alloc64((size_t)L * sizeof(float));
+    if (!scores) return NULL;
+
+    for (int h = j->h_start; h < j->h_end; h++) {
+        const float *qh = j->q + (size_t)h * (size_t)L * (size_t)HD;
+        const float *kh = j->k + (size_t)h * (size_t)L * (size_t)HD;
+        const float *vh = j->v + (size_t)h * (size_t)L * (size_t)HD;
+
+        for (int i = 0; i < L; i++) {
+            const float *qi = qh + (size_t)i * (size_t)HD;
+            int32_t seg_i = j->segment_ids ? j->segment_ids[i] : 1;
+            float max_s = -INFINITY;
+            for (int t = 0; t < L; t++) {
+                if (j->segment_ids && j->segment_ids[t] != seg_i) {
+                    scores[t] = -INFINITY;
+                    continue;
+                }
+                float s = i4_dot_f32(qi, kh + (size_t)t * (size_t)HD, HD) * scale;
+                scores[t] = s;
+                if (s > max_s) max_s = s;
+            }
+            float sum_exp = 0.0f;
+            for (int t = 0; t < L; t++) {
+                if (scores[t] == -INFINITY) {
+                    scores[t] = 0.0f;
+                } else {
+                    float e = expf(scores[t] - max_s);
+                    scores[t] = e;
+                    sum_exp += e;
+                }
+            }
+            float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+            float *oi = j->out + (size_t)i * (size_t)H + (size_t)h * (size_t)HD;
+            memset(oi, 0, (size_t)HD * sizeof(float));
+            for (int t = 0; t < L; t++) {
+                float w = scores[t] * inv_sum;
+                if (w == 0.0f) continue;
+                const float *vt = vh + (size_t)t * (size_t)HD;
+                for (int d = 0; d < HD; d++) oi[d] += w * vt[d];
+            }
+        }
+    }
+    free(scores);
+    return NULL;
+}
+
+int tripi_i4_dit_block_forward(
+    const TriPiIdeogram4Dit *dit,
+    int layer_idx,
+    const float *x,
+    int seq_len,
+    const int32_t *segment_ids,
+    const float *cos_tbl,
+    const float *sin_tbl,
+    const float *adaln_input,
+    float *out_x
+) {
+    if (!dit || layer_idx < 0 || layer_idx >= dit->cfg.num_layers || seq_len <= 0) return -1;
+    const I4TransformerBlock *blk = &dit->layers[layer_idx];
+    int H  = dit->cfg.emb_dim;
+    int NH = dit->cfg.num_heads;
+    int HD = H / NH;
+    int FF = dit->cfg.intermediate_size;
+    int L  = seq_len;
+    int nt = dit->n_threads;
+
+    float *mod      = (float *)i4_alloc64((size_t)(4 * H) * sizeof(float));
+    float *buf_h    = (float *)i4_alloc64((size_t)L * (size_t)H * sizeof(float));
+    float *buf_h2   = (float *)i4_alloc64((size_t)L * (size_t)H * sizeof(float));
+    float *qkv      = (float *)i4_alloc64((size_t)L * (size_t)(3 * H) * sizeof(float));
+    float *q_hm     = (float *)i4_alloc64((size_t)NH * (size_t)L * (size_t)HD * sizeof(float));
+    float *k_hm     = (float *)i4_alloc64((size_t)NH * (size_t)L * (size_t)HD * sizeof(float));
+    float *v_hm     = (float *)i4_alloc64((size_t)NH * (size_t)L * (size_t)HD * sizeof(float));
+    float *mlp_g    = (float *)i4_alloc64((size_t)L * (size_t)FF * sizeof(float));
+    float *mlp_u    = (float *)i4_alloc64((size_t)L * (size_t)FF * sizeof(float));
+    if (!mod || !buf_h || !buf_h2 || !qkv || !q_hm || !k_hm || !v_hm || !mlp_g || !mlp_u) {
+        free(mod); free(buf_h); free(buf_h2); free(qkv);
+        free(q_hm); free(k_hm); free(v_hm); free(mlp_g); free(mlp_u);
+        return -1;
+    }
+
+    /* 1. AdaLN modulation: [scale_msa, gate_msa, scale_mlp, gate_mlp] */
+    i4_linear_forward(&blk->adaln_modulation, adaln_input, 1, mod, 1);
+    float *scale_msa = mod;
+    float *gate_msa  = mod + H;
+    float *scale_mlp = mod + 2 * H;
+    float *gate_mlp  = mod + 3 * H;
+    for (int i = 0; i < H; i++) {
+        scale_msa[i] = 1.0f + scale_msa[i];
+        gate_msa[i]  = tanhf(gate_msa[i]);
+        scale_mlp[i] = 1.0f + scale_mlp[i];
+        gate_mlp[i]  = tanhf(gate_mlp[i]);
+    }
+
+    /* 2. Attention pre-norm + scale_msa */
+    i4_rms_norm(x, blk->attention_norm1, L, H, dit->cfg.norm_eps, buf_h);
+    for (int l = 0; l < L; l++) {
+        float *row = buf_h + (size_t)l * (size_t)H;
+        for (int i = 0; i < H; i++) row[i] *= scale_msa[i];
+    }
+
+    /* 3. QKV projection + split + QK-RMSNorm (eps=1e-5) + 3D MRoPE */
+    i4_linear_forward(&blk->qkv, buf_h, L, qkv, nt);
+    for (int l = 0; l < L; l++) {
+        const float *src = qkv + (size_t)l * (size_t)(3 * H);
+        for (int h = 0; h < NH; h++) {
+            float *qd = q_hm + ((size_t)h * (size_t)L + (size_t)l) * (size_t)HD;
+            float *kd = k_hm + ((size_t)h * (size_t)L + (size_t)l) * (size_t)HD;
+            float *vd = v_hm + ((size_t)h * (size_t)L + (size_t)l) * (size_t)HD;
+            memcpy(qd, src + (size_t)h * (size_t)HD, (size_t)HD * sizeof(float));
+            memcpy(kd, src + (size_t)H + (size_t)h * (size_t)HD, (size_t)HD * sizeof(float));
+            memcpy(vd, src + (size_t)(2 * H) + (size_t)h * (size_t)HD, (size_t)HD * sizeof(float));
+        }
+    }
+    i4_rms_norm(q_hm, blk->norm_q, NH * L, HD, 1e-5f, q_hm);
+    i4_rms_norm(k_hm, blk->norm_k, NH * L, HD, 1e-5f, k_hm);
+    tripi_i4_apply_rope_inplace(q_hm, NH, L, HD, cos_tbl, sin_tbl);
+    tripi_i4_apply_rope_inplace(k_hm, NH, L, HD, cos_tbl, sin_tbl);
+
+    /* 4. Multi-head SDPA (threaded over heads) */
+    int ant = nt > NH ? NH : nt;
+    if (ant <= 1 || L * NH < 64) {
+        I4AttnJob aj = { q_hm, k_hm, v_hm, buf_h, segment_ids, NH, L, HD, 0, NH };
+        i4_attn_worker(&aj);
+    } else {
+        pthread_t *ath = (pthread_t *)malloc((size_t)ant * sizeof(pthread_t));
+        I4AttnJob *ajs = (I4AttnJob *)malloc((size_t)ant * sizeof(I4AttnJob));
+        if (ath && ajs) {
+            int base = NH / ant, rem = NH % ant, cur = 0;
+            for (int t = 0; t < ant; t++) {
+                int cnt = base + (t < rem ? 1 : 0);
+                ajs[t] = (I4AttnJob){ q_hm, k_hm, v_hm, buf_h, segment_ids, NH, L, HD, cur, cur + cnt };
+                cur += cnt;
+                if (t > 0) pthread_create(&ath[t], NULL, i4_attn_worker, &ajs[t]);
+            }
+            i4_attn_worker(&ajs[0]);
+            for (int t = 1; t < ant; t++) pthread_join(ath[t], NULL);
+        } else {
+            I4AttnJob aj = { q_hm, k_hm, v_hm, buf_h, segment_ids, NH, L, HD, 0, NH };
+            i4_attn_worker(&aj);
+        }
+        free(ath);
+        free(ajs);
+    }
+
+    /* 5. Output projection + attention_norm2 + gated residual */
+    i4_linear_forward(&blk->o, buf_h, L, buf_h2, nt);
+    i4_rms_norm(buf_h2, blk->attention_norm2, L, H, dit->cfg.norm_eps, buf_h2);
+    for (int l = 0; l < L; l++) {
+        const float *xr = x + (size_t)l * (size_t)H;
+        const float *ar = buf_h2 + (size_t)l * (size_t)H;
+        float *orow = out_x + (size_t)l * (size_t)H;
+        for (int i = 0; i < H; i++) orow[i] = xr[i] + gate_msa[i] * ar[i];
+    }
+
+    /* 6. FFN: ffn_norm1 * scale_mlp -> SwiGLU w2(silu(w1(x)) * w3(x)) -> ffn_norm2 -> gated residual */
+    i4_rms_norm(out_x, blk->ffn_norm1, L, H, dit->cfg.norm_eps, buf_h);
+    for (int l = 0; l < L; l++) {
+        float *row = buf_h + (size_t)l * (size_t)H;
+        for (int i = 0; i < H; i++) row[i] *= scale_mlp[i];
+    }
+    i4_linear_forward(&blk->w1, buf_h, L, mlp_g, nt);
+    i4_linear_forward(&blk->w3, buf_h, L, mlp_u, nt);
+    size_t n_ff = (size_t)L * (size_t)FF;
+    for (size_t i = 0; i < n_ff; i++) mlp_g[i] = i4_silu(mlp_g[i]) * mlp_u[i];
+    i4_linear_forward(&blk->w2, mlp_g, L, buf_h2, nt);
+    i4_rms_norm(buf_h2, blk->ffn_norm2, L, H, dit->cfg.norm_eps, buf_h2);
+    for (int l = 0; l < L; l++) {
+        float *orow = out_x + (size_t)l * (size_t)H;
+        const float *fr = buf_h2 + (size_t)l * (size_t)H;
+        for (int i = 0; i < H; i++) orow[i] += gate_mlp[i] * fr[i];
+    }
+
+    free(mod); free(buf_h); free(buf_h2); free(qkv);
+    free(q_hm); free(k_hm); free(v_hm); free(mlp_g); free(mlp_u);
+    return 0;
+}
+
+static void i4_compute_adaln_input(
+    const TriPiIdeogram4Dit *dit,
+    float t_scalar,
+    float *out_adaln
+) {
+    int H  = dit->cfg.emb_dim;
+    int AD = dit->cfg.adaln_dim;
+    float *emb = (float *)i4_alloc64((size_t)H * sizeof(float));
+    float *h1  = (float *)i4_alloc64((size_t)H * sizeof(float));
+    float *h2  = (float *)i4_alloc64((size_t)H * sizeof(float));
+    if (!emb || !h1 || !h2) {
+        free(emb); free(h1); free(h2);
+        return;
+    }
+    /* Ideogram4EmbedScalar(input_range=(0.0, 1.0)): scaled = 1e4 * t */
+    i4_sinusoidal_embedding(1e4f * t_scalar, H, 1e4f, emb);
+    i4_linear_forward(&dit->t_mlp_in, emb, 1, h1, dit->n_threads);
+    for (int i = 0; i < H; i++) h1[i] = i4_silu(h1[i]);
+    i4_linear_forward(&dit->t_mlp_out, h1, 1, h2, dit->n_threads);
+    i4_linear_forward(&dit->adaln_proj, h2, 1, out_adaln, 1);
+    for (int i = 0; i < AD; i++) out_adaln[i] = i4_silu(out_adaln[i]);
+    free(emb); free(h1); free(h2);
+}
+
+int tripi_i4_dit_forward(
+    const TriPiIdeogram4Dit *dit,
+    const float *llm_features,
+    const float *x,
+    int seq_len,
+    float t_scalar,
+    const int32_t *position_ids,
+    const int32_t *segment_ids,
+    const int32_t *indicator,
+    float *out_velocity
+) {
+    if (!dit || !x || !position_ids || !indicator || !out_velocity || seq_len <= 0) return -1;
+    int H  = dit->cfg.emb_dim;
+    int HD = H / dit->cfg.num_heads;
+    int AD = dit->cfg.adaln_dim;
+    int IC = dit->cfg.in_channels;
+    int LD = dit->cfg.llm_features_dim;
+    int L  = seq_len;
+
+    float *adaln   = (float *)i4_alloc64((size_t)AD * sizeof(float));
+    float *h       = (float *)i4_alloc64((size_t)L * (size_t)H * sizeof(float));
+    float *h_next  = (float *)i4_alloc64((size_t)L * (size_t)H * sizeof(float));
+    float *x_mask  = (float *)i4_alloc64((size_t)L * (size_t)IC * sizeof(float));
+    float *cos_tbl = (float *)i4_alloc64((size_t)L * (size_t)HD * sizeof(float));
+    float *sin_tbl = (float *)i4_alloc64((size_t)L * (size_t)HD * sizeof(float));
+    if (!adaln || !h || !h_next || !x_mask || !cos_tbl || !sin_tbl) {
+        free(adaln); free(h); free(h_next); free(x_mask); free(cos_tbl); free(sin_tbl);
+        return -1;
+    }
+
+    /* 1. Timestep embedding -> adaln_input */
+    i4_compute_adaln_input(dit, t_scalar, adaln);
+
+    /* 2. Image token projection (masked to OUTPUT_IMAGE_INDICATOR) */
+    for (int l = 0; l < L; l++) {
+        if (indicator[l] == TRIPI_I4_INDICATOR_IMAGE) {
+            memcpy(x_mask + (size_t)l * (size_t)IC, x + (size_t)l * (size_t)IC, (size_t)IC * sizeof(float));
+        }
+    }
+    i4_linear_forward(&dit->input_proj, x_mask, L, h, dit->n_threads);
+    for (int l = 0; l < L; l++) {
+        if (indicator[l] != TRIPI_I4_INDICATOR_IMAGE) {
+            memset(h + (size_t)l * (size_t)H, 0, (size_t)H * sizeof(float));
+        }
+    }
+
+    /* 3. LLM conditioning projection (masked to LLM_TOKEN_INDICATOR) */
+    if (llm_features && LD > 0) {
+        float *llm_normed = (float *)i4_alloc64((size_t)LD * sizeof(float));
+        float *llm_proj   = (float *)i4_alloc64((size_t)H * sizeof(float));
+        if (!llm_normed || !llm_proj) {
+            free(llm_normed); free(llm_proj);
+            free(adaln); free(h); free(h_next); free(x_mask); free(cos_tbl); free(sin_tbl);
+            return -1;
+        }
+        for (int l = 0; l < L; l++) {
+            if (indicator[l] != TRIPI_I4_INDICATOR_LLM) continue;
+            i4_rms_norm(llm_features + (size_t)l * (size_t)LD, dit->llm_cond_norm, 1, LD, 1e-6f, llm_normed);
+            i4_linear_forward(&dit->llm_cond_proj, llm_normed, 1, llm_proj, dit->n_threads);
+            float *hl = h + (size_t)l * (size_t)H;
+            for (int i = 0; i < H; i++) hl[i] += llm_proj[i];
+        }
+        free(llm_normed);
+        free(llm_proj);
+    }
+
+    /* 4. Add embed_image_indicator[(indicator == OUTPUT_IMAGE_INDICATOR)] */
+    for (int l = 0; l < L; l++) {
+        int idx = (indicator[l] == TRIPI_I4_INDICATOR_IMAGE) ? 1 : 0;
+        const float *emb = dit->embed_image_indicator + (size_t)idx * (size_t)H;
+        float *hl = h + (size_t)l * (size_t)H;
+        for (int i = 0; i < H; i++) hl[i] += emb[i];
+    }
+
+    /* 5. 3D MRoPE tables */
+    tripi_i4_mrope_compute(position_ids, L, HD, dit->cfg.rope_theta, dit->cfg.mrope_section, cos_tbl, sin_tbl);
+
+    /* 6. Transformer blocks */
+    for (int i = 0; i < dit->cfg.num_layers; i++) {
+        if (tripi_i4_dit_block_forward(dit, i, h, L, segment_ids, cos_tbl, sin_tbl, adaln, h_next) != 0) {
+            free(adaln); free(h); free(h_next); free(x_mask); free(cos_tbl); free(sin_tbl);
+            return -1;
+        }
+        float *tmp = h; h = h_next; h_next = tmp;
+    }
+
+    /* 7. Ideogram4FinalLayer: norm_final(h) * (1 + adaln_modulation(silu(adaln))) -> linear */
+    float *c_silu = (float *)i4_alloc64((size_t)AD * sizeof(float));
+    float *fscale = (float *)i4_alloc64((size_t)H * sizeof(float));
+    if (!c_silu || !fscale) {
+        free(c_silu); free(fscale);
+        free(adaln); free(h); free(h_next); free(x_mask); free(cos_tbl); free(sin_tbl);
+        return -1;
+    }
+    for (int i = 0; i < AD; i++) c_silu[i] = i4_silu(adaln[i]);
+    i4_linear_forward(&dit->final_adaln, c_silu, 1, fscale, 1);
+    for (int i = 0; i < H; i++) fscale[i] = 1.0f + fscale[i];
+
+    i4_layer_norm_no_affine(h, L, H, 1e-6f, h_next);
+    for (int l = 0; l < L; l++) {
+        float *row = h_next + (size_t)l * (size_t)H;
+        for (int i = 0; i < H; i++) row[i] *= fscale[i];
+    }
+    i4_linear_forward(&dit->final_linear, h_next, L, out_velocity, dit->n_threads);
+
+    free(c_silu); free(fscale);
+    free(adaln); free(h); free(h_next); free(x_mask); free(cos_tbl); free(sin_tbl);
+    return 0;
+}
+
+/* =========================================================================
+ * 10. FLUX.2 32-Channel KL VAE Decoder (ideogram4/autoencoder.py)
+ * ========================================================================= */
+
+typedef struct {
+    int    in_ch;
+    int    out_ch;
+    int    k;      /* 1 or 3 */
+    float *weight; /* [out_ch, in_ch, k, k] */
+    float *bias;   /* [out_ch] */
+} I4Conv2d;
+
+typedef struct {
+    int    num_ch;
+    int    num_groups;
+    float *weight;
+    float *bias;
+} I4GroupNorm;
+
+typedef struct {
+    int         in_ch;
+    int         out_ch;
+    I4GroupNorm norm1;
+    I4Conv2d    conv1;
+    I4GroupNorm norm2;
+    I4Conv2d    conv2;
+    bool        has_shortcut;
+    I4Conv2d    shortcut;
+} I4ResnetBlock;
+
+typedef struct {
+    int         ch;
+    I4GroupNorm norm;
+    I4Conv2d    q;
+    I4Conv2d    k;
+    I4Conv2d    v;
+    I4Conv2d    proj_out;
+} I4VaeAttnBlock;
+
+typedef struct {
+    I4ResnetBlock *blocks; /* num_res_blocks + 1 */
+    int            n_blocks;
+    bool           has_upsample;
+    I4Conv2d       upsample_conv;
+} I4VaeUpLevel;
+
+struct TriPiIdeogram4Vae {
+    TriPiIdeogram4Config cfg;
+    int                  n_threads;
+    size_t               weight_bytes;
+
+    I4Conv2d       post_quant_conv; /* [z_ch, z_ch, 1, 1] */
+    I4Conv2d       conv_in;         /* [block_in, z_ch, 3, 3] */
+    I4ResnetBlock  mid_block_1;
+    I4VaeAttnBlock mid_attn_1;
+    I4ResnetBlock  mid_block_2;
+    I4VaeUpLevel   up[4];
+    I4GroupNorm    norm_out;
+    I4Conv2d       conv_out;        /* [3, ch, 3, 3] */
+};
+
+static void i4_conv2d_free(I4Conv2d *c) {
+    free(c->weight);
+    free(c->bias);
+    memset(c, 0, sizeof(*c));
+}
+
+static void i4_gn_free(I4GroupNorm *g) {
+    free(g->weight);
+    free(g->bias);
+    memset(g, 0, sizeof(*g));
+}
+
+static void i4_res_free(I4ResnetBlock *r) {
+    i4_gn_free(&r->norm1);
+    i4_conv2d_free(&r->conv1);
+    i4_gn_free(&r->norm2);
+    i4_conv2d_free(&r->conv2);
+    if (r->has_shortcut) i4_conv2d_free(&r->shortcut);
+}
+
+void tripi_i4_vae_free(TriPiIdeogram4Vae *vae) {
+    if (!vae) return;
+    i4_conv2d_free(&vae->post_quant_conv);
+    i4_conv2d_free(&vae->conv_in);
+    i4_res_free(&vae->mid_block_1);
+    i4_gn_free(&vae->mid_attn_1.norm);
+    i4_conv2d_free(&vae->mid_attn_1.q);
+    i4_conv2d_free(&vae->mid_attn_1.k);
+    i4_conv2d_free(&vae->mid_attn_1.v);
+    i4_conv2d_free(&vae->mid_attn_1.proj_out);
+    i4_res_free(&vae->mid_block_2);
+    for (int lv = 0; lv < 4; lv++) {
+        for (int b = 0; b < vae->up[lv].n_blocks; b++) i4_res_free(&vae->up[lv].blocks[b]);
+        free(vae->up[lv].blocks);
+        if (vae->up[lv].has_upsample) i4_conv2d_free(&vae->up[lv].upsample_conv);
+    }
+    i4_gn_free(&vae->norm_out);
+    i4_conv2d_free(&vae->conv_out);
+    free(vae);
+}
+
+static int i4_effective_groups(int num_ch, int req_groups) {
+    int g = req_groups > 0 ? req_groups : 32;
+    if (g > num_ch) g = num_ch;
+    while (g > 1 && (num_ch % g) != 0) g--;
+    return g;
+}
+
+static void i4_group_norm_chw(const I4GroupNorm *gn, const float *x, int H, int W, float *y) {
+    int C  = gn->num_ch;
+    int G  = i4_effective_groups(C, gn->num_groups);
+    int CG = C / G;
+    int HW = H * W;
+    int gs = CG * HW;
+
+    for (int g = 0; g < G; g++) {
+        int c0 = g * CG;
+        double mean = 0.0;
+        for (int c = 0; c < CG; c++) {
+            const float *xc = x + (size_t)(c0 + c) * (size_t)HW;
+            for (int i = 0; i < HW; i++) mean += (double)xc[i];
+        }
+        mean /= (double)gs;
+        double var = 0.0;
+        for (int c = 0; c < CG; c++) {
+            const float *xc = x + (size_t)(c0 + c) * (size_t)HW;
+            for (int i = 0; i < HW; i++) {
+                double d = (double)xc[i] - mean;
+                var += d * d;
+            }
+        }
+        float inv = 1.0f / sqrtf((float)(var / (double)gs) + 1e-6f);
+        float mf  = (float)mean;
+        for (int c = 0; c < CG; c++) {
+            int ch = c0 + c;
+            float w = gn->weight ? gn->weight[ch] : 1.0f;
+            float b = gn->bias ? gn->bias[ch] : 0.0f;
+            const float *xc = x + (size_t)ch * (size_t)HW;
+            float *yc = y + (size_t)ch * (size_t)HW;
+            for (int i = 0; i < HW; i++) yc[i] = (xc[i] - mf) * inv * w + b;
+        }
+    }
+}
+
+static void i4_conv2d_chw(const I4Conv2d *conv, const float *x, int H, int W, float *y) {
+    int IC = conv->in_ch;
+    int OC = conv->out_ch;
+    int K  = conv->k;
+    int HW = H * W;
+    int pad = K / 2;
+
+    if (K == 1) {
+        for (int oc = 0; oc < OC; oc++) {
+            float b = conv->bias ? conv->bias[oc] : 0.0f;
+            float *yo = y + (size_t)oc * (size_t)HW;
+            for (int i = 0; i < HW; i++) yo[i] = b;
+            const float *wo = conv->weight + (size_t)oc * (size_t)IC;
+            for (int ic = 0; ic < IC; ic++) {
+                float w = wo[ic];
+                const float *xi = x + (size_t)ic * (size_t)HW;
+                for (int i = 0; i < HW; i++) yo[i] += w * xi[i];
+            }
+        }
+        return;
+    }
+
+    for (int oc = 0; oc < OC; oc++) {
+        float b = conv->bias ? conv->bias[oc] : 0.0f;
+        float *yo = y + (size_t)oc * (size_t)HW;
+        for (int i = 0; i < HW; i++) yo[i] = b;
+        for (int ic = 0; ic < IC; ic++) {
+            const float *w = conv->weight + ((size_t)oc * (size_t)IC + (size_t)ic) * 9u;
+            const float *xi = x + (size_t)ic * (size_t)HW;
+            for (int ky = 0; ky < 3; ky++) {
+                int dy = ky - pad;
+                for (int kx = 0; kx < 3; kx++) {
+                    int dx = kx - pad;
+                    float wv = w[ky * 3 + kx];
+                    int y0 = dy < 0 ? -dy : 0;
+                    int y1 = dy > 0 ? H - dy : H;
+                    int x0 = dx < 0 ? -dx : 0;
+                    int x1 = dx > 0 ? W - dx : W;
+                    for (int iy = y0; iy < y1; iy++) {
+                        float *yr = yo + (size_t)iy * (size_t)W;
+                        const float *xr = xi + (size_t)(iy + dy) * (size_t)W + dx;
+                        for (int ix = x0; ix < x1; ix++) yr[ix] += wv * xr[ix];
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void i4_upsample_2x_nearest(const float *x, int C, int H, int W, float *y) {
+    int H2 = H * 2, W2 = W * 2;
+    for (int c = 0; c < C; c++) {
+        const float *xc = x + (size_t)c * (size_t)H * (size_t)W;
+        float *yc = y + (size_t)c * (size_t)H2 * (size_t)W2;
+        for (int iy = 0; iy < H; iy++) {
+            const float *xr = xc + (size_t)iy * (size_t)W;
+            float *yr0 = yc + (size_t)(iy * 2) * (size_t)W2;
+            float *yr1 = yc + (size_t)(iy * 2 + 1) * (size_t)W2;
+            for (int ix = 0; ix < W; ix++) {
+                float v = xr[ix];
+                yr0[ix * 2] = v; yr0[ix * 2 + 1] = v;
+                yr1[ix * 2] = v; yr1[ix * 2 + 1] = v;
+            }
+        }
+    }
+}
+
+static int i4_resblock_forward(const I4ResnetBlock *rb, const float *x, int H, int W, float *out) {
+    size_t in_n  = (size_t)rb->in_ch  * (size_t)H * (size_t)W;
+    size_t out_n = (size_t)rb->out_ch * (size_t)H * (size_t)W;
+    float *h1 = (float *)i4_alloc64(in_n * sizeof(float));
+    float *h2 = (float *)i4_alloc64(out_n * sizeof(float));
+    float *h3 = (float *)i4_alloc64(out_n * sizeof(float));
+    if (!h1 || !h2 || !h3) { free(h1); free(h2); free(h3); return -1; }
+
+    i4_group_norm_chw(&rb->norm1, x, H, W, h1);
+    for (size_t i = 0; i < in_n; i++) h1[i] = i4_silu(h1[i]);
+    i4_conv2d_chw(&rb->conv1, h1, H, W, h2);
+
+    i4_group_norm_chw(&rb->norm2, h2, H, W, h3);
+    for (size_t i = 0; i < out_n; i++) h3[i] = i4_silu(h3[i]);
+    i4_conv2d_chw(&rb->conv2, h3, H, W, h2);
+
+    if (rb->has_shortcut) {
+        i4_conv2d_chw(&rb->shortcut, x, H, W, out);
+        for (size_t i = 0; i < out_n; i++) out[i] += h2[i];
+    } else {
+        for (size_t i = 0; i < out_n; i++) out[i] = x[i] + h2[i];
+    }
+    free(h1); free(h2); free(h3);
+    return 0;
+}
+
+static int i4_vae_attn_forward(const I4VaeAttnBlock *ab, const float *x, int H, int W, float *out) {
+    int C  = ab->ch;
+    int HW = H * W;
+    size_t N = (size_t)C * (size_t)HW;
+    float *hn = (float *)i4_alloc64(N * sizeof(float));
+    float *q  = (float *)i4_alloc64(N * sizeof(float));
+    float *k  = (float *)i4_alloc64(N * sizeof(float));
+    float *v  = (float *)i4_alloc64(N * sizeof(float));
+    float *ao = (float *)i4_alloc64(N * sizeof(float));
+    float *sc = (float *)i4_alloc64((size_t)HW * sizeof(float));
+    if (!hn || !q || !k || !v || !ao || !sc) {
+        free(hn); free(q); free(k); free(v); free(ao); free(sc);
+        return -1;
+    }
+
+    i4_group_norm_chw(&ab->norm, x, H, W, hn);
+    i4_conv2d_chw(&ab->q, hn, H, W, q);
+    i4_conv2d_chw(&ab->k, hn, H, W, k);
+    i4_conv2d_chw(&ab->v, hn, H, W, v);
+
+    /* Single-head attention over spatial tokens (HW, C) */
+    float scale = 1.0f / sqrtf((float)C);
+    for (int i = 0; i < HW; i++) {
+        float max_s = -INFINITY;
+        for (int j = 0; j < HW; j++) {
+            float dot = 0.0f;
+            for (int c = 0; c < C; c++) {
+                dot += q[(size_t)c * (size_t)HW + (size_t)i] * k[(size_t)c * (size_t)HW + (size_t)j];
+            }
+            dot *= scale;
+            sc[j] = dot;
+            if (dot > max_s) max_s = dot;
+        }
+        float sum_e = 0.0f;
+        for (int j = 0; j < HW; j++) { sc[j] = expf(sc[j] - max_s); sum_e += sc[j]; }
+        float inv = 1.0f / (sum_e + 1e-12f);
+        for (int c = 0; c < C; c++) {
+            float acc = 0.0f;
+            const float *vc = v + (size_t)c * (size_t)HW;
+            for (int j = 0; j < HW; j++) acc += (sc[j] * inv) * vc[j];
+            ao[(size_t)c * (size_t)HW + (size_t)i] = acc;
+        }
+    }
+    i4_conv2d_chw(&ab->proj_out, ao, H, W, hn);
+    for (size_t i = 0; i < N; i++) out[i] = x[i] + hn[i];
+
+    free(hn); free(q); free(k); free(v); free(ao); free(sc);
+    return 0;
+}
+
+static int i4_synth_conv2d(I4Conv2d *c, int in_ch, int out_ch, int k, I4Rng *rng, size_t *tb) {
+    c->in_ch  = in_ch;
+    c->out_ch = out_ch;
+    c->k      = k;
+    size_t nw = (size_t)out_ch * (size_t)in_ch * (size_t)k * (size_t)k;
+    c->weight = (float *)i4_alloc64(nw * sizeof(float));
+    c->bias   = (float *)i4_alloc64((size_t)out_ch * sizeof(float));
+    if (!c->weight || !c->bias) return -1;
+    float s = 0.5f / sqrtf((float)(in_ch * k * k));
+    for (size_t i = 0; i < nw; i++) c->weight[i] = i4_rng_normal(rng) * s;
+    if (tb) *tb += (nw + (size_t)out_ch) * sizeof(float);
+    return 0;
+}
+
+static int i4_synth_gn(I4GroupNorm *g, int ch, int groups, size_t *tb) {
+    g->num_ch     = ch;
+    g->num_groups = i4_effective_groups(ch, groups);
+    g->weight     = i4_alloc_ones(ch, tb);
+    g->bias       = (float *)i4_alloc64((size_t)ch * sizeof(float));
+    if (!g->weight || !g->bias) return -1;
+    if (tb) *tb += (size_t)ch * sizeof(float);
+    return 0;
+}
+
+static int i4_synth_resblock(I4ResnetBlock *rb, int in_ch, int out_ch, int groups, I4Rng *rng, size_t *tb) {
+    rb->in_ch  = in_ch;
+    rb->out_ch = out_ch;
+    rb->has_shortcut = (in_ch != out_ch);
+    if (i4_synth_gn(&rb->norm1, in_ch, groups, tb) != 0 ||
+        i4_synth_conv2d(&rb->conv1, in_ch, out_ch, 3, rng, tb) != 0 ||
+        i4_synth_gn(&rb->norm2, out_ch, groups, tb) != 0 ||
+        i4_synth_conv2d(&rb->conv2, out_ch, out_ch, 3, rng, tb) != 0) return -1;
+    if (rb->has_shortcut) {
+        if (i4_synth_conv2d(&rb->shortcut, in_ch, out_ch, 1, rng, tb) != 0) return -1;
+    }
+    return 0;
+}
+
+TriPiIdeogram4Vae *tripi_i4_vae_create_synthetic(
+    const TriPiIdeogram4Config *cfg,
+    uint64_t seed,
+    int n_threads,
+    char *err,
+    size_t err_cap
+) {
+    if (!cfg || cfg->vae_ch <= 0 || cfg->ae_channels <= 0) {
+        i4_set_err(err, err_cap, "invalid VAE config");
+        return NULL;
+    }
+    TriPiIdeogram4Vae *vae = (TriPiIdeogram4Vae *)calloc(1, sizeof(*vae));
+    if (!vae) return NULL;
+    vae->cfg = *cfg;
+    vae->n_threads = i4_auto_threads(n_threads);
+
+    I4Rng rng;
+    i4_rng_seed(&rng, seed ^ 0x56414534ULL);
+
+    int ch = cfg->vae_ch;
+    int ng = cfg->vae_num_groups;
+    int block_in = ch * cfg->vae_ch_mult[3];
+
+    if (i4_synth_conv2d(&vae->post_quant_conv, cfg->ae_channels, cfg->ae_channels, 1, &rng, &vae->weight_bytes) != 0 ||
+        i4_synth_conv2d(&vae->conv_in, cfg->ae_channels, block_in, 3, &rng, &vae->weight_bytes) != 0 ||
+        i4_synth_resblock(&vae->mid_block_1, block_in, block_in, ng, &rng, &vae->weight_bytes) != 0) {
+        tripi_i4_vae_free(vae); return NULL;
+    }
+    vae->mid_attn_1.ch = block_in;
+    if (i4_synth_gn(&vae->mid_attn_1.norm, block_in, ng, &vae->weight_bytes) != 0 ||
+        i4_synth_conv2d(&vae->mid_attn_1.q, block_in, block_in, 1, &rng, &vae->weight_bytes) != 0 ||
+        i4_synth_conv2d(&vae->mid_attn_1.k, block_in, block_in, 1, &rng, &vae->weight_bytes) != 0 ||
+        i4_synth_conv2d(&vae->mid_attn_1.v, block_in, block_in, 1, &rng, &vae->weight_bytes) != 0 ||
+        i4_synth_conv2d(&vae->mid_attn_1.proj_out, block_in, block_in, 1, &rng, &vae->weight_bytes) != 0 ||
+        i4_synth_resblock(&vae->mid_block_2, block_in, block_in, ng, &rng, &vae->weight_bytes) != 0) {
+        tripi_i4_vae_free(vae); return NULL;
+    }
+
+    for (int lv = 3; lv >= 0; lv--) {
+        int block_out = ch * cfg->vae_ch_mult[lv];
+        int nb = cfg->vae_num_res_blocks + 1;
+        vae->up[lv].n_blocks = nb;
+        vae->up[lv].blocks = (I4ResnetBlock *)calloc((size_t)nb, sizeof(I4ResnetBlock));
+        if (!vae->up[lv].blocks) { tripi_i4_vae_free(vae); return NULL; }
+        for (int b = 0; b < nb; b++) {
+            if (i4_synth_resblock(&vae->up[lv].blocks[b], block_in, block_out, ng, &rng, &vae->weight_bytes) != 0) {
+                tripi_i4_vae_free(vae); return NULL;
+            }
+            block_in = block_out;
+        }
+        if (lv != 0) {
+            vae->up[lv].has_upsample = true;
+            if (i4_synth_conv2d(&vae->up[lv].upsample_conv, block_in, block_in, 3, &rng, &vae->weight_bytes) != 0) {
+                tripi_i4_vae_free(vae); return NULL;
+            }
+        }
+    }
+
+    if (i4_synth_gn(&vae->norm_out, block_in, ng, &vae->weight_bytes) != 0 ||
+        i4_synth_conv2d(&vae->conv_out, block_in, 3, 3, &rng, &vae->weight_bytes) != 0) {
+        tripi_i4_vae_free(vae); return NULL;
+    }
+    return vae;
+}
+
+static const I4RawTensor *i4_find_vae_tensor(const I4WeightArchive *ar, const char *native_k, const char *diff_k) {
+    const I4RawTensor *t = i4_archive_find(ar, native_k);
+    if (!t && diff_k) t = i4_archive_find(ar, diff_k);
+    return t;
+}
+
+static int i4_load_vae_conv2d(
+    const I4WeightArchive *ar,
+    const char *nk,
+    const char *dk,
+    int in_ch,
+    int out_ch,
+    int k,
+    I4Conv2d *c,
+    size_t *tb,
+    char *err,
+    size_t err_cap
+) {
+    char nkw[256], nkb[256], dkw[256], dkb[256];
+    snprintf(nkw, sizeof(nkw), "%s.weight", nk);
+    snprintf(nkb, sizeof(nkb), "%s.bias", nk);
+    snprintf(dkw, sizeof(dkw), "%s.weight", dk ? dk : nk);
+    snprintf(dkb, sizeof(dkb), "%s.bias", dk ? dk : nk);
+
+    const I4RawTensor *tw = i4_find_vae_tensor(ar, nkw, dkw);
+    const I4RawTensor *tbi = i4_find_vae_tensor(ar, nkb, dkb);
+    if (!tw) { i4_set_err(err, err_cap, "missing VAE conv weight: %s / %s", nkw, dkw); return -1; }
+    size_t nw = (size_t)out_ch * (size_t)in_ch * (size_t)k * (size_t)k;
+    c->in_ch = in_ch; c->out_ch = out_ch; c->k = k;
+    c->weight = i4_raw_to_f32(tw, nw);
+    if (!c->weight) return -1;
+    if (tbi) {
+        c->bias = i4_raw_to_f32(tbi, (size_t)out_ch);
+        if (!c->bias) return -1;
+    }
+    if (tb) *tb += (nw + (tbi ? (size_t)out_ch : 0u)) * sizeof(float);
+    return 0;
+}
+
+static int i4_load_vae_gn(
+    const I4WeightArchive *ar,
+    const char *nk,
+    const char *dk,
+    int ch,
+    int groups,
+    I4GroupNorm *g,
+    size_t *tb,
+    char *err,
+    size_t err_cap
+) {
+    char nkw[256], nkb[256], dkw[256], dkb[256];
+    snprintf(nkw, sizeof(nkw), "%s.weight", nk);
+    snprintf(nkb, sizeof(nkb), "%s.bias", nk);
+    snprintf(dkw, sizeof(dkw), "%s.weight", dk ? dk : nk);
+    snprintf(dkb, sizeof(dkb), "%s.bias", dk ? dk : nk);
+
+    const I4RawTensor *tw = i4_find_vae_tensor(ar, nkw, dkw);
+    const I4RawTensor *tbi = i4_find_vae_tensor(ar, nkb, dkb);
+    if (!tw || !tbi) { i4_set_err(err, err_cap, "missing VAE group norm: %s / %s", nkw, dkw); return -1; }
+    g->num_ch = ch;
+    g->num_groups = i4_effective_groups(ch, groups);
+    g->weight = i4_raw_to_f32(tw, (size_t)ch);
+    g->bias   = i4_raw_to_f32(tbi, (size_t)ch);
+    if (!g->weight || !g->bias) return -1;
+    if (tb) *tb += (size_t)(2 * ch) * sizeof(float);
+    return 0;
+}
+
+static int i4_load_vae_resblock(
+    const I4WeightArchive *ar,
+    const char *np,
+    const char *dp,
+    int in_ch,
+    int out_ch,
+    int groups,
+    I4ResnetBlock *rb,
+    size_t *tb,
+    char *err,
+    size_t err_cap
+) {
+    char n[256], d[256];
+    rb->in_ch = in_ch; rb->out_ch = out_ch; rb->has_shortcut = (in_ch != out_ch);
+    snprintf(n, sizeof(n), "%s.norm1", np); snprintf(d, sizeof(d), "%s.norm1", dp);
+    if (i4_load_vae_gn(ar, n, d, in_ch, groups, &rb->norm1, tb, err, err_cap) != 0) return -1;
+    snprintf(n, sizeof(n), "%s.conv1", np); snprintf(d, sizeof(d), "%s.conv1", dp);
+    if (i4_load_vae_conv2d(ar, n, d, in_ch, out_ch, 3, &rb->conv1, tb, err, err_cap) != 0) return -1;
+    snprintf(n, sizeof(n), "%s.norm2", np); snprintf(d, sizeof(d), "%s.norm2", dp);
+    if (i4_load_vae_gn(ar, n, d, out_ch, groups, &rb->norm2, tb, err, err_cap) != 0) return -1;
+    snprintf(n, sizeof(n), "%s.conv2", np); snprintf(d, sizeof(d), "%s.conv2", dp);
+    if (i4_load_vae_conv2d(ar, n, d, out_ch, out_ch, 3, &rb->conv2, tb, err, err_cap) != 0) return -1;
+    if (rb->has_shortcut) {
+        snprintf(n, sizeof(n), "%s.nin_shortcut", np); snprintf(d, sizeof(d), "%s.conv_shortcut", dp);
+        if (i4_load_vae_conv2d(ar, n, d, in_ch, out_ch, 1, &rb->shortcut, tb, err, err_cap) != 0) return -1;
+    }
+    return 0;
+}
+
+TriPiIdeogram4Vae *tripi_i4_vae_load(
+    const char *path,
+    const TriPiIdeogram4Config *cfg,
+    int n_threads,
+    char *err,
+    size_t err_cap
+) {
+    TriPiIdeogram4Config local_cfg;
+    if (!cfg) { tripi_i4_config_default(&local_cfg); cfg = &local_cfg; }
+    I4WeightArchive *ar = i4_archive_open(path, err, err_cap);
+    if (!ar) return NULL;
+
+    TriPiIdeogram4Vae *vae = (TriPiIdeogram4Vae *)calloc(1, sizeof(*vae));
+    if (!vae) { i4_archive_close(ar); return NULL; }
+    vae->cfg = *cfg;
+    vae->n_threads = i4_auto_threads(n_threads);
+
+    int ch = cfg->vae_ch;
+    int ng = cfg->vae_num_groups;
+    int block_in = ch * cfg->vae_ch_mult[3];
+
+    if (i4_load_vae_conv2d(ar, "decoder.post_quant_conv", "post_quant_conv", cfg->ae_channels, cfg->ae_channels, 1, &vae->post_quant_conv, &vae->weight_bytes, err, err_cap) != 0 ||
+        i4_load_vae_conv2d(ar, "decoder.conv_in", "decoder.conv_in", cfg->ae_channels, block_in, 3, &vae->conv_in, &vae->weight_bytes, err, err_cap) != 0 ||
+        i4_load_vae_resblock(ar, "decoder.mid.block_1", "decoder.mid_block.resnets.0", block_in, block_in, ng, &vae->mid_block_1, &vae->weight_bytes, err, err_cap) != 0) {
+        goto fail;
+    }
+    vae->mid_attn_1.ch = block_in;
+    if (i4_load_vae_gn(ar, "decoder.mid.attn_1.norm", "decoder.mid_block.attentions.0.group_norm", block_in, ng, &vae->mid_attn_1.norm, &vae->weight_bytes, err, err_cap) != 0 ||
+        i4_load_vae_conv2d(ar, "decoder.mid.attn_1.q", "decoder.mid_block.attentions.0.to_q", block_in, block_in, 1, &vae->mid_attn_1.q, &vae->weight_bytes, err, err_cap) != 0 ||
+        i4_load_vae_conv2d(ar, "decoder.mid.attn_1.k", "decoder.mid_block.attentions.0.to_k", block_in, block_in, 1, &vae->mid_attn_1.k, &vae->weight_bytes, err, err_cap) != 0 ||
+        i4_load_vae_conv2d(ar, "decoder.mid.attn_1.v", "decoder.mid_block.attentions.0.to_v", block_in, block_in, 1, &vae->mid_attn_1.v, &vae->weight_bytes, err, err_cap) != 0 ||
+        i4_load_vae_conv2d(ar, "decoder.mid.attn_1.proj_out", "decoder.mid_block.attentions.0.to_out.0", block_in, block_in, 1, &vae->mid_attn_1.proj_out, &vae->weight_bytes, err, err_cap) != 0 ||
+        i4_load_vae_resblock(ar, "decoder.mid.block_2", "decoder.mid_block.resnets.1", block_in, block_in, ng, &vae->mid_block_2, &vae->weight_bytes, err, err_cap) != 0) {
+        goto fail;
+    }
+
+    for (int lv = 3; lv >= 0; lv--) {
+        int diff_idx = 3 - lv;
+        int block_out = ch * cfg->vae_ch_mult[lv];
+        int nb = cfg->vae_num_res_blocks + 1;
+        vae->up[lv].n_blocks = nb;
+        vae->up[lv].blocks = (I4ResnetBlock *)calloc((size_t)nb, sizeof(I4ResnetBlock));
+        if (!vae->up[lv].blocks) goto fail;
+        for (int b = 0; b < nb; b++) {
+            char np[128], dp[128];
+            snprintf(np, sizeof(np), "decoder.up.%d.block.%d", lv, b);
+            snprintf(dp, sizeof(dp), "decoder.up_blocks.%d.resnets.%d", diff_idx, b);
+            if (i4_load_vae_resblock(ar, np, dp, block_in, block_out, ng, &vae->up[lv].blocks[b], &vae->weight_bytes, err, err_cap) != 0) goto fail;
+            block_in = block_out;
+        }
+        if (lv != 0) {
+            char np[128], dp[128];
+            snprintf(np, sizeof(np), "decoder.up.%d.upsample.conv", lv);
+            snprintf(dp, sizeof(dp), "decoder.up_blocks.%d.upsamplers.0.conv", diff_idx);
+            vae->up[lv].has_upsample = true;
+            if (i4_load_vae_conv2d(ar, np, dp, block_in, block_in, 3, &vae->up[lv].upsample_conv, &vae->weight_bytes, err, err_cap) != 0) goto fail;
+        }
+    }
+
+    if (i4_load_vae_gn(ar, "decoder.norm_out", "decoder.conv_norm_out", block_in, ng, &vae->norm_out, &vae->weight_bytes, err, err_cap) != 0 ||
+        i4_load_vae_conv2d(ar, "decoder.conv_out", "decoder.conv_out", block_in, 3, 3, &vae->conv_out, &vae->weight_bytes, err, err_cap) != 0) {
+        goto fail;
+    }
+
+    i4_archive_close(ar);
+    return vae;
+
+fail:
+    i4_archive_close(ar);
+    tripi_i4_vae_free(vae);
+    return NULL;
+}
+
+int tripi_i4_vae_decode(
+    const TriPiIdeogram4Vae *vae,
+    const float *latents_chw,
+    int lat_h,
+    int lat_w,
+    float *out_rgb_f32,
+    uint8_t *out_rgb_u8,
+    char *err,
+    size_t err_cap
+) {
+    if (!vae || !latents_chw || lat_h <= 0 || lat_w <= 0) {
+        i4_set_err(err, err_cap, "invalid vae_decode arguments");
+        return -1;
+    }
+    int H = lat_h, W = lat_w;
+    int z_ch = vae->cfg.ae_channels;
+    int cur_ch = vae->cfg.vae_ch * vae->cfg.vae_ch_mult[3];
+
+    float *z_pq = (float *)i4_alloc64((size_t)z_ch * (size_t)H * (size_t)W * sizeof(float));
+    float *h    = (float *)i4_alloc64((size_t)cur_ch * (size_t)H * (size_t)W * sizeof(float));
+    float *tmp  = (float *)i4_alloc64((size_t)cur_ch * (size_t)H * (size_t)W * sizeof(float));
+    if (!z_pq || !h || !tmp) { free(z_pq); free(h); free(tmp); return -1; }
+
+    i4_conv2d_chw(&vae->post_quant_conv, latents_chw, H, W, z_pq);
+    i4_conv2d_chw(&vae->conv_in, z_pq, H, W, h);
+    free(z_pq);
+
+    if (i4_resblock_forward(&vae->mid_block_1, h, H, W, tmp) != 0 ||
+        i4_vae_attn_forward(&vae->mid_attn_1, tmp, H, W, h) != 0 ||
+        i4_resblock_forward(&vae->mid_block_2, h, H, W, tmp) != 0) {
+        free(h); free(tmp); return -1;
+    }
+    free(h);
+    h = tmp;
+
+    for (int lv = 3; lv >= 0; lv--) {
+        for (int b = 0; b < vae->up[lv].n_blocks; b++) {
+            const I4ResnetBlock *rb = &vae->up[lv].blocks[b];
+            float *nxt = (float *)i4_alloc64((size_t)rb->out_ch * (size_t)H * (size_t)W * sizeof(float));
+            if (!nxt || i4_resblock_forward(rb, h, H, W, nxt) != 0) {
+                free(nxt); free(h); return -1;
+            }
+            free(h);
+            h = nxt;
+            cur_ch = rb->out_ch;
+        }
+        if (vae->up[lv].has_upsample) {
+            int H2 = H * 2, W2 = W * 2;
+            float *up_nn   = (float *)i4_alloc64((size_t)cur_ch * (size_t)H2 * (size_t)W2 * sizeof(float));
+            float *up_conv = (float *)i4_alloc64((size_t)cur_ch * (size_t)H2 * (size_t)W2 * sizeof(float));
+            if (!up_nn || !up_conv) { free(up_nn); free(up_conv); free(h); return -1; }
+            i4_upsample_2x_nearest(h, cur_ch, H, W, up_nn);
+            free(h);
+            i4_conv2d_chw(&vae->up[lv].upsample_conv, up_nn, H2, W2, up_conv);
+            free(up_nn);
+            h = up_conv;
+            H = H2; W = W2;
+        }
+    }
+
+    size_t fn = (size_t)cur_ch * (size_t)H * (size_t)W;
+    float *h_norm = (float *)i4_alloc64(fn * sizeof(float));
+    float *rgb    = (float *)i4_alloc64((size_t)3 * (size_t)H * (size_t)W * sizeof(float));
+    if (!h_norm || !rgb) { free(h_norm); free(rgb); free(h); return -1; }
+
+    i4_group_norm_chw(&vae->norm_out, h, H, W, h_norm);
+    free(h);
+    for (size_t i = 0; i < fn; i++) h_norm[i] = i4_silu(h_norm[i]);
+    i4_conv2d_chw(&vae->conv_out, h_norm, H, W, rgb);
+    free(h_norm);
+
+    size_t hw = (size_t)H * (size_t)W;
+    for (size_t i = 0; i < 3 * hw; i++) {
+        float v = rgb[i];
+        if (v < -1.0f) v = -1.0f;
+        if (v >  1.0f) v =  1.0f;
+        rgb[i] = v;
+    }
+    if (out_rgb_f32) memcpy(out_rgb_f32, rgb, 3 * hw * sizeof(float));
+    if (out_rgb_u8) {
+        for (size_t p = 0; p < hw; p++) {
+            for (int c = 0; c < 3; c++) {
+                float v = (rgb[(size_t)c * hw + p] + 1.0f) * 127.5f;
+                int iv = (int)lroundf(v);
+                if (iv < 0) iv = 0;
+                if (iv > 255) iv = 255;
+                out_rgb_u8[p * 3 + (size_t)c] = (uint8_t)iv;
+            }
+        }
+    }
+    free(rgb);
+    return 0;
+}
+
+/* =========================================================================
+ * 11. End-to-End Ideogram 4 Pipeline (Denoise + VAE Decode + PNG)
+ * ========================================================================= */
+
+struct TriPiIdeogram4 {
+    TriPiIdeogram4Config cfg;
+    TriPiIdeogram4Dit   *cond_dit;
+    TriPiIdeogram4Dit   *uncond_dit;
+    TriPiIdeogram4Vae   *vae;
+};
+
+TriPiIdeogram4 *tripi_i4_pipeline_create(
+    const TriPiIdeogram4Config *cfg,
+    TriPiIdeogram4Dit *cond_dit,
+    TriPiIdeogram4Dit *uncond_dit,
+    TriPiIdeogram4Vae *vae
+) {
+    if (!cfg || !cond_dit || !vae) return NULL;
+    TriPiIdeogram4 *pipe = (TriPiIdeogram4 *)calloc(1, sizeof(*pipe));
+    if (!pipe) return NULL;
+    pipe->cfg        = *cfg;
+    pipe->cond_dit   = cond_dit;
+    pipe->uncond_dit = uncond_dit;
+    pipe->vae        = vae;
+    return pipe;
+}
+
+TriPiIdeogram4 *tripi_i4_pipeline_load(
+    const char *model_dir,
+    const TriPiIdeogram4Config *cfg,
+    int n_threads,
+    char *err,
+    size_t err_cap
+) {
+    if (!model_dir) { i4_set_err(err, err_cap, "NULL model_dir"); return NULL; }
+    TriPiIdeogram4Config local_cfg;
+    if (!cfg) { tripi_i4_config_default(&local_cfg); cfg = &local_cfg; }
+
+    char p_cond[1024], p_uncond[1024], p_vae[1024];
+    snprintf(p_cond, sizeof(p_cond), "%s/transformer", model_dir);
+    snprintf(p_uncond, sizeof(p_uncond), "%s/unconditional_transformer", model_dir);
+    snprintf(p_vae, sizeof(p_vae), "%s/vae/diffusion_pytorch_model.safetensors", model_dir);
+
+    TriPiIdeogram4Dit *cond = tripi_i4_dit_load(p_cond, cfg, n_threads, err, err_cap);
+    if (!cond) return NULL;
+
+    TriPiIdeogram4Dit *uncond = NULL;
+    struct stat st;
+    if (stat(p_uncond, &st) == 0) {
+        uncond = tripi_i4_dit_load(p_uncond, cfg, n_threads, err, err_cap);
+        if (!uncond) { tripi_i4_dit_free(cond); return NULL; }
+    }
+
+    TriPiIdeogram4Vae *vae = tripi_i4_vae_load(p_vae, cfg, n_threads, err, err_cap);
+    if (!vae) {
+        tripi_i4_dit_free(cond);
+        tripi_i4_dit_free(uncond);
+        return NULL;
+    }
+
+    TriPiIdeogram4 *pipe = tripi_i4_pipeline_create(cfg, cond, uncond, vae);
+    if (!pipe) {
+        tripi_i4_dit_free(cond);
+        tripi_i4_dit_free(uncond);
+        tripi_i4_vae_free(vae);
+    }
+    return pipe;
+}
+
+void tripi_i4_pipeline_free(TriPiIdeogram4 *pipe) {
+    if (!pipe) return;
+    tripi_i4_dit_free(pipe->cond_dit);
+    tripi_i4_dit_free(pipe->uncond_dit);
+    tripi_i4_vae_free(pipe->vae);
+    free(pipe);
+}
+
+int tripi_i4_generate_from_features(
+    const TriPiIdeogram4 *pipe,
+    const float *text_features,
+    int num_text_tokens,
+    const TriPiIdeogram4GenConfig *gcfg,
+    uint8_t **out_rgb_u8,
+    int *out_w,
+    int *out_h,
+    TriPiIdeogram4Stats *stats,
+    char *err,
+    size_t err_cap
+) {
+    if (!pipe || !gcfg || !out_rgb_u8) {
+        i4_set_err(err, err_cap, "invalid arguments to tripi_i4_generate_from_features");
+        return -1;
+    }
+    int stride = pipe->cfg.patch_size * pipe->cfg.ae_scale_factor;
+    if (gcfg->width <= 0 || gcfg->height <= 0 ||
+        (gcfg->width % stride) != 0 || (gcfg->height % stride) != 0) {
+        i4_set_err(err, err_cap, "width/height must be divisible by %d", stride);
+        return -1;
+    }
+    if (gcfg->num_steps <= 0) {
+        i4_set_err(err, err_cap, "num_steps must be > 0");
+        return -1;
+    }
+
+    double t_start = i4_now_ms();
+    if (stats) memset(stats, 0, sizeof(*stats));
+
+    int grid_h = gcfg->height / stride;
+    int grid_w = gcfg->width  / stride;
+    int num_img = grid_h * grid_w;
+    int total_seq = num_text_tokens + num_img;
+    int IC = pipe->cfg.in_channels;
+    int LD = pipe->cfg.llm_features_dim;
+    int AD = pipe->cfg.adaln_dim;
+
+    int32_t *pos_ids = (int32_t *)i4_alloc64((size_t)total_seq * 3u * sizeof(int32_t));
+    int32_t *seg_ids = (int32_t *)i4_alloc64((size_t)total_seq * sizeof(int32_t));
+    int32_t *indic   = (int32_t *)i4_alloc64((size_t)total_seq * sizeof(int32_t));
+    float   *z       = (float *)i4_alloc64((size_t)num_img * (size_t)IC * sizeof(float));
+    float   *pos_x   = (float *)i4_alloc64((size_t)total_seq * (size_t)IC * sizeof(float));
+    float   *pos_out = (float *)i4_alloc64((size_t)total_seq * (size_t)IC * sizeof(float));
+    float   *neg_v   = (float *)i4_alloc64((size_t)num_img * (size_t)IC * sizeof(float));
+    float   *full_llm = NULL;
+    if (num_text_tokens > 0 && text_features && LD > 0) {
+        full_llm = (float *)i4_alloc64((size_t)total_seq * (size_t)LD * sizeof(float));
+    }
+    float *adaln_sig = (float *)i4_alloc64((size_t)AD * sizeof(float));
+    float *comb_v    = (float *)i4_alloc64((size_t)num_img * (size_t)IC * sizeof(float));
+
+    if (!pos_ids || !seg_ids || !indic || !z || !pos_x || !pos_out || !neg_v || !adaln_sig || !comb_v ||
+        (num_text_tokens > 0 && text_features && LD > 0 && !full_llm)) {
+        free(pos_ids); free(seg_ids); free(indic); free(z);
+        free(pos_x); free(pos_out); free(neg_v); free(full_llm);
+        free(adaln_sig); free(comb_v);
+        i4_set_err(err, err_cap, "OOM allocating generation buffers");
+        return -1;
+    }
+
+    tripi_i4_build_sequence_meta(num_text_tokens, grid_h, grid_w, pos_ids, seg_ids, indic);
+    if (full_llm) {
+        memcpy(full_llm, text_features, (size_t)num_text_tokens * (size_t)LD * sizeof(float));
+    }
+
+    /* Seeded initial Gaussian latent noise z ~ N(0, I). */
+    I4Rng rng;
+    i4_rng_seed(&rng, gcfg->seed);
+    int n_lat_elems = num_img * IC;
+    for (int i = 0; i < n_lat_elems; i++) z[i] = i4_rng_normal(&rng);
+
+    TriPiI4Schedule sched = tripi_i4_schedule_for_resolution(
+        gcfg->height, gcfg->width, gcfg->mu, gcfg->std, gcfg->logsnr_min, gcfg->logsnr_max
+    );
+
+    TriPiI4TeaCache tc;
+    if (tripi_i4_teacache_init(&tc, gcfg->teacache_thresh, AD, n_lat_elems) != 0) {
+        free(pos_ids); free(seg_ids); free(indic); free(z);
+        free(pos_x); free(pos_out); free(neg_v); free(full_llm);
+        free(adaln_sig); free(comb_v);
+        return -1;
+    }
+
+    const TriPiIdeogram4Dit *uncond_dit = pipe->uncond_dit ? pipe->uncond_dit : pipe->cond_dit;
+    int steps_exec = 0, steps_skip = 0;
+    double t_dit0 = i4_now_ms();
+
+    for (int i = gcfg->num_steps - 1; i >= 0; i--) {
+        double u_t = (double)(i + 1) / (double)gcfg->num_steps;
+        double u_s = (double)i       / (double)gcfg->num_steps;
+        float t_val = tripi_i4_schedule_eval(&sched, u_t);
+        float s_val = tripi_i4_schedule_eval(&sched, u_s);
+        float gw_i  = gcfg->guidance_schedule ? gcfg->guidance_schedule[i] : gcfg->guidance_scale;
+
+        if (gcfg->teacache_thresh > 0.0f) {
+            i4_compute_adaln_input(pipe->cond_dit, t_val, adaln_sig);
+            if (tripi_i4_teacache_should_skip(&tc, adaln_sig, i, gcfg->num_steps)) {
+                float delta = s_val - t_val;
+                for (int k = 0; k < n_lat_elems; k++) z[k] += tc.cached_v[k] * delta;
+                steps_skip++;
+                continue;
+            }
+        }
+
+        /* Conditional branch: [text_z_padding (zeros), z] */
+        memset(pos_x, 0, (size_t)num_text_tokens * (size_t)IC * sizeof(float));
+        memcpy(pos_x + (size_t)num_text_tokens * (size_t)IC, z, (size_t)n_lat_elems * sizeof(float));
+        if (tripi_i4_dit_forward(
+                pipe->cond_dit, full_llm, pos_x, total_seq, t_val,
+                pos_ids, seg_ids, indic, pos_out) != 0) {
+            tripi_i4_teacache_free(&tc);
+            free(pos_ids); free(seg_ids); free(indic); free(z);
+            free(pos_x); free(pos_out); free(neg_v); free(full_llm);
+            free(adaln_sig); free(comb_v);
+            i4_set_err(err, err_cap, "conditional DiT forward failed");
+            return -1;
+        }
+        const float *pos_v = pos_out + (size_t)num_text_tokens * (size_t)IC;
+
+        /* Unconditional branch (asymmetric CFG): image tokens only, no text tokens */
+        if (tripi_i4_dit_forward(
+                uncond_dit, NULL, z, num_img, t_val,
+                pos_ids + (size_t)num_text_tokens * 3u,
+                seg_ids + num_text_tokens,
+                indic + num_text_tokens,
+                neg_v) != 0) {
+            tripi_i4_teacache_free(&tc);
+            free(pos_ids); free(seg_ids); free(indic); free(z);
+            free(pos_x); free(pos_out); free(neg_v); free(full_llm);
+            free(adaln_sig); free(comb_v);
+            i4_set_err(err, err_cap, "unconditional DiT forward failed");
+            return -1;
+        }
+
+        float w_pos = gw_i;
+        float w_neg = 1.0f - gw_i;
+        for (int k = 0; k < n_lat_elems; k++) comb_v[k] = w_pos * pos_v[k] + w_neg * neg_v[k];
+        if (gcfg->teacache_thresh > 0.0f) {
+            tripi_i4_teacache_update(&tc, adaln_sig, comb_v);
+        }
+        tripi_i4_euler_cfg_step(z, pos_v, neg_v, n_lat_elems, gw_i, t_val, s_val);
+        steps_exec++;
+    }
+    double t_dit1 = i4_now_ms();
+
+    tripi_i4_teacache_free(&tc);
+    free(pos_ids); free(seg_ids); free(indic);
+    free(pos_x); free(pos_out); free(neg_v); free(full_llm);
+    free(adaln_sig); free(comb_v);
+
+    /* Unpatchify (applying 128-ch latent norm when IC==128) + FLUX.2 VAE decode */
+    int lat_h = grid_h * pipe->cfg.patch_size;
+    int lat_w = grid_w * pipe->cfg.patch_size;
+    float *lat_chw = (float *)i4_alloc64((size_t)pipe->cfg.ae_channels * (size_t)lat_h * (size_t)lat_w * sizeof(float));
+    uint8_t *rgb   = (uint8_t *)malloc((size_t)gcfg->height * (size_t)gcfg->width * 3u);
+    if (!lat_chw || !rgb) {
+        free(z); free(lat_chw); free(rgb);
+        i4_set_err(err, err_cap, "OOM allocating VAE decode buffers");
+        return -1;
+    }
+
+    tripi_i4_latent_unpatchify(z, pipe->cfg.ae_channels, grid_h, grid_w, pipe->cfg.patch_size, true, lat_chw);
+    free(z);
+
+    double t_vae0 = i4_now_ms();
+    int vrc = tripi_i4_vae_decode(pipe->vae, lat_chw, lat_h, lat_w, NULL, rgb, err, err_cap);
+    double t_vae1 = i4_now_ms();
+    free(lat_chw);
+    if (vrc != 0) {
+        free(rgb);
+        return -1;
+    }
+
+    *out_rgb_u8 = rgb;
+    if (out_w) *out_w = gcfg->width;
+    if (out_h) *out_h = gcfg->height;
+    if (stats) {
+        stats->dit_total_ms           = t_dit1 - t_dit0;
+        stats->dit_step_avg_ms        = steps_exec > 0 ? (stats->dit_total_ms / (double)steps_exec) : 0.0;
+        stats->vae_decode_ms          = t_vae1 - t_vae0;
+        stats->total_ms               = t_vae1 - t_start;
+        stats->steps_executed         = steps_exec;
+        stats->teacache_skipped_steps = steps_skip;
+        stats->weight_bytes           = pipe->cond_dit->weight_bytes +
+                                        (pipe->uncond_dit ? pipe->uncond_dit->weight_bytes : 0u) +
+                                        pipe->vae->weight_bytes;
+    }
+    return 0;
+}
+
+int tripi_i4_generate_png_from_features(
+    const TriPiIdeogram4 *pipe,
+    const float *text_features,
+    int num_text_tokens,
+    const TriPiIdeogram4GenConfig *gcfg,
+    uint8_t **out_png,
+    size_t *out_png_len,
+    TriPiIdeogram4Stats *stats,
+    char *err,
+    size_t err_cap
+) {
+    if (!out_png || !out_png_len) {
+        i4_set_err(err, err_cap, "NULL out_png or out_png_len");
+        return -1;
+    }
+    uint8_t *rgb = NULL;
+    int w = 0, h = 0;
+    if (tripi_i4_generate_from_features(pipe, text_features, num_text_tokens, gcfg, &rgb, &w, &h, stats, err, err_cap) != 0) {
+        return -1;
+    }
+    double t_png0 = i4_now_ms();
+    int prc = tripi_png_encode_mem(rgb, w, h, 3, out_png, out_png_len);
+    double t_png1 = i4_now_ms();
+    free(rgb);
+    if (prc != 0) {
+        i4_set_err(err, err_cap, "PNG encoding failed");
+        return -1;
+    }
+    if (stats) {
+        stats->png_encode_ms = t_png1 - t_png0;
+        stats->total_ms     += stats->png_encode_ms;
+    }
+    return 0;
+}

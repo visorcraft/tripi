@@ -180,6 +180,18 @@ typedef struct {
     uint64_t gm_window_bytes;
 } TriPiNpuMoeStats;
 
+/* W3b extended telemetry (separate exposed wait, map time, jobs, cold-to-ready, pipelining) */
+typedef struct {
+    double   exposed_wait_s;
+    double   map_time_s;
+    double   cold_to_ready_s;
+    uint64_t jobs_submitted;
+    uint64_t jobs_completed;
+    uint64_t pipelined_waves;
+    uint32_t max_inflight_observed;
+    bool     pipeline_enabled;
+} TriPiNpuTelemetry;
+
 /* Preflight container validators (zero /dev/aipu access, safe on malformed/untrusted buffers) */
 int  tripi_npu_validate_buffer(const uint8_t *data, size_t file_size,
                                TriPiNpuBundleHeader *out_hdr, char *err_buf, size_t err_cap);
@@ -194,6 +206,7 @@ void         tripi_npu_moe_close(TriPiNpuMoe *npu);
 
 void tripi_npu_moe_info(const TriPiNpuMoe *npu, TriPiNpuMoeInfo *out);
 void tripi_npu_moe_stats(const TriPiNpuMoe *npu, TriPiNpuMoeStats *out);
+void tripi_npu_moe_telemetry(const TriPiNpuMoe *npu, TriPiNpuTelemetry *out);
 void tripi_npu_moe_reset_stats(TriPiNpuMoe *npu);
 int  tripi_npu_moe_pick_bucket(const TriPiNpuMoe *npu, int s_need);
 int  tripi_npu_moe_is_quarantined(const TriPiNpuMoe *npu);
@@ -325,6 +338,7 @@ TriPiNpuDense27B *tripi_npu_dense_open(const char *npu_cache_dir, char *err_buf,
 void              tripi_npu_dense_close(TriPiNpuDense27B *npu);
 void              tripi_npu_dense_info(const TriPiNpuDense27B *npu, TriPiNpuDenseInfo *out);
 void              tripi_npu_dense_stats(const TriPiNpuDense27B *npu, TriPiNpuMoeStats *out);
+void              tripi_npu_dense_telemetry(const TriPiNpuDense27B *npu, TriPiNpuTelemetry *out);
 void              tripi_npu_dense_reset_stats(TriPiNpuDense27B *npu);
 int               tripi_npu_dense_geom_index(const TriPiNpuDense27B *npu, int real_m);
 int               tripi_npu_dense_is_quarantined(const TriPiNpuDense27B *npu);
@@ -600,6 +614,7 @@ TriPiNpuGemma4 *tripi_npu_g4_open(const char *npu_cache_dir, char *err_buf, size
 void            tripi_npu_g4_close(TriPiNpuGemma4 *npu);
 void            tripi_npu_g4_info(const TriPiNpuGemma4 *npu, TriPiNpuG4Info *out);
 void            tripi_npu_g4_stats(const TriPiNpuGemma4 *npu, TriPiNpuMoeStats *out);
+void            tripi_npu_g4_telemetry(const TriPiNpuGemma4 *npu, TriPiNpuTelemetry *out);
 void            tripi_npu_g4_reset_stats(TriPiNpuGemma4 *npu);
 int             tripi_npu_g4_has_graph(const TriPiNpuGemma4 *npu, int kind, int real_m);
 int             tripi_npu_g4_get_chain_steps(const TriPiNpuGemma4 *npu, int kind, int real_m,

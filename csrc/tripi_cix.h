@@ -278,6 +278,14 @@ void tripi_zaya_draft_step(
 );
 void tripi_zaya_draft_free(void);
 
+/* R1: per-instance DFlash2 / ZAYA drafter context management (NULL = legacy default) */
+void *tripi_cix_dflash2_ctx_create(void);
+void *tripi_cix_dflash2_ctx_bind(void *ctx);
+void  tripi_cix_dflash2_ctx_destroy(void *ctx);
+void *tripi_cix_zaya_ctx_create(void);
+void *tripi_cix_zaya_ctx_bind(void *ctx);
+void  tripi_cix_zaya_ctx_destroy(void *ctx);
+
 // Phase 9: Mali-G720 Runtime Capability Discovery + Cooperative Attention & Shared-Expert Offload
 typedef struct {
     char     device_name[128];
@@ -319,6 +327,12 @@ int  tripi_gpu_shared_init(
     const int8_t *wu_q, const uint16_t *wu_s,
     const int8_t *wd_q, const uint16_t *wd_s
 );
+int  tripi_gpu_shared_init_f32s(
+    const char *spv_dir, uint32_t H, uint32_t FF, uint32_t max_M,
+    const int8_t *wg_q, const float *wg_s,
+    const int8_t *wu_q, const float *wu_s,
+    const int8_t *wd_q, const float *wd_s
+);
 int  tripi_gpu_shared_run(
     const float *x_in, const float *row_scale_opt, uint32_t M,
     float *out_y, double *out_ms
@@ -329,6 +343,11 @@ void tripi_gpu_shared_free(void);
 int  tripi_gpu_shared_bank_init(
     const char *spv_dir, uint32_t n_layers, uint32_t H, uint32_t FF, uint32_t max_M
 );
+/* P0-3: Atomic init + monotonic non-zero owner assignment under a single lock. */
+int  tripi_gpu_shared_bank_init_owned(
+    const char *spv_dir, uint32_t n_layers, uint32_t H, uint32_t FF, uint32_t max_M,
+    uint64_t *out_token
+);
 int  tripi_gpu_shared_bank_set_layer(
     uint32_t layer,
     const int8_t *wg_q, const uint16_t *wg_s,
@@ -336,8 +355,18 @@ int  tripi_gpu_shared_bank_set_layer(
     const int8_t *wd_q, const uint16_t *wd_s,
     const float *gate_inp_opt
 );
+int  tripi_gpu_shared_bank_set_layer_f32s(
+    uint32_t layer,
+    const int8_t *wg_q, const float *wg_s,
+    const int8_t *wu_q, const float *wu_s,
+    const int8_t *wd_q, const float *wd_s,
+    const float *gate_inp_opt
+);
 int  tripi_gpu_shared_bank_submit(int layer, const float *h_in, int M);
 int  tripi_gpu_shared_bank_wait_add(int M, float *out_accum);
+uint64_t tripi_gpu_shared_bank_owner(void);
+uint64_t tripi_gpu_shared_bank_claim_owner(void);
+void tripi_gpu_shared_bank_free_owned(uint64_t owner_token);
 void tripi_gpu_shared_bank_free(void);
 
 // Parallel 7x A720 NEON FP32-activation Q8_0 full-vocab logits (F1: exact FP32 activation math).

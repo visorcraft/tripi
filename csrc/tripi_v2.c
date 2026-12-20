@@ -5,6 +5,7 @@
 //   - Standard MoE Transformers (Qwen3-30B-A3B Q4_K_M, SmallThinker-21B-A3B Q3_K_S)
 #define _GNU_SOURCE
 #include "tripi_v2.h"
+#include "tripi_v2_test_hooks.h"
 #include "tripi_v2_internal.h"
 #include "tripi_v2_attn.h"
 #include "tripi_arm_bfmmla.h"
@@ -58,6 +59,17 @@ typedef struct {
     V2TaskFn    fn;
     void       *ctx;
 
+    /* R1: active per-instance backend context pointers propagated to workers */
+    void       *active_abuf;
+    void       *active_dense;
+    void       *active_moe;
+    void       *active_moe_slots;
+    void       *active_moe_mtp;
+    void       *active_q4;
+    void       *active_q4_slots;
+    void       *active_go;
+    void       *active_e3;
+
     // Sleep fallback when idle > 15 ms so idle CPU is 0%
     pthread_mutex_t mu;
     pthread_cond_t  cv;
@@ -66,6 +78,11 @@ typedef struct {
 } V2Pool;
 
 static V2Pool P;
+static pthread_mutex_t g_v2_dispatch_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* R1: Forward declarations for per-instance context propagation into worker threads */
+static void v2_tls_capture_to_pool(void);
+static void v2_tls_restore_from_pool(void);
 
 // Saved caller affinity before pinning worker 0 (mutex-guarded & owner-checked across threads/shutdown)
 static pthread_mutex_t g_v2_aff_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -163,6 +180,7 @@ static void *v2_worker_main(void *arg) {
         my_gen = atomic_load_explicit(&P.gen, memory_order_acquire);
         if (atomic_load_explicit(&P.stop, memory_order_acquire)) return NULL;
         v2_in_parallel = 1;
+        v2_tls_restore_from_pool();
         P.fn(tid, P.nt, P.ctx);
         v2_in_parallel = 0;
         atomic_fetch_add_explicit(&P.done_cnt, 1, memory_order_release);
@@ -190,7 +208,9 @@ void v2_parallel(V2TaskFn fn, void *ctx) {
         fn(0, 1, ctx);
         return;
     }
+    pthread_mutex_lock(&g_v2_dispatch_mu);
     g_v2_par_calls++;
+    v2_tls_capture_to_pool();
     P.fn = fn;
     P.ctx = ctx;
     atomic_store_explicit(&P.done_cnt, 0, memory_order_relaxed);
@@ -217,6 +237,7 @@ void v2_parallel(V2TaskFn fn, void *ctx) {
         }
         __asm__ volatile("yield" ::: "memory");
     }
+    pthread_mutex_unlock(&g_v2_dispatch_mu);
 }
 
 static inline void v2_split_range(int tid, int total, int align, int *lo, int *hi) {
@@ -383,7 +404,9 @@ typedef struct {
     const float  *x_f32;
 } V2ActBuf;
 
-static V2ActBuf A_BUF;
+static V2ActBuf g_default_ABUF;
+static _Thread_local V2ActBuf *g_cur_ABUF = &g_default_ABUF;
+#define A_BUF (*g_cur_ABUF)
 
 static inline int v2_fmt_uses_iq_smmla(int fmt, int K) {
     return tripi_fmt_has_iq_smmla(fmt) && ((K & 255) == 0);
@@ -3536,7 +3559,35 @@ typedef struct {
     V2LoraRuntime   lora;
 } V2Dense;
 
-static V2Dense D;
+struct TriPiV2DenseCtx {
+    V2Dense  dense;
+    V2ActBuf act_buf;
+};
+
+static struct TriPiV2DenseCtx g_default_dense_ctx;
+static _Thread_local struct TriPiV2DenseCtx *g_cur_dense_ctx = &g_default_dense_ctx;
+#define D (g_cur_dense_ctx->dense)
+
+TriPiV2DenseCtx *tripi_v2_dense_ctx_create(void) {
+    return (TriPiV2DenseCtx *)calloc(1, sizeof(TriPiV2DenseCtx));
+}
+
+TriPiV2DenseCtx *tripi_v2_dense_ctx_bind(TriPiV2DenseCtx *ctx) {
+    TriPiV2DenseCtx *prev = (g_cur_dense_ctx == &g_default_dense_ctx) ? NULL : g_cur_dense_ctx;
+    g_cur_dense_ctx = ctx ? ctx : &g_default_dense_ctx;
+    g_cur_ABUF      = &g_cur_dense_ctx->act_buf;
+    return prev;
+}
+
+void tripi_v2_dense_ctx_destroy(TriPiV2DenseCtx *ctx) {
+    if (!ctx) return;
+    TriPiV2DenseCtx *prev = tripi_v2_dense_ctx_bind(ctx);
+    tripi_v2_dense_free();
+    tripi_v2_dense_ctx_bind(prev == ctx ? NULL : prev);
+    free(ctx);
+}
+
+/* v2_tls_capture_to_pool / v2_tls_restore_from_pool defined at bottom of tripi_v2.c */
 
 int tripi_v2_dense_init(const TriPiDenseSpec *spec) {
     if (!spec || !spec->layers) return -1;
@@ -4006,10 +4057,59 @@ typedef struct {
 #define V2_LOOPRES_MAX_BANK  256
 #define V2_LOOPRES_DEF_CAP   64
 
-static V2Moe M;
-static int V2_MOE_NEXT_KV_TYPE  = 0;
-static int V2_MOE_NEXT_KV_WIN   = 0;
-static int V2_MOE_NEXT_KV_SINKS = 0;
+struct TriPiV2MoeCtx {
+    V2Moe                 moe;
+    V2ActBuf              act_buf;
+    int                   next_kv_type;
+    int                   next_kv_win;
+    int                   next_kv_sinks;
+    TriPiStreamStore     *stream_store;
+    TriPiStreamPolicy    *stream_policy;
+    int                   stream_prefetch_mode;
+    int                   stream_prefill_bypass;
+    int                   stream_last_err;
+    FILE                 *trace_fp;
+    int32_t               pf_pred_ids[128][32];
+    int32_t               pf_pred_cnt[128];
+    uint64_t              pf_pred_total;
+    uint64_t              pf_pred_hits;
+    uint64_t              pf_actual_total;
+    TriPiTransitionEntry *trans_table;
+    int                   trans_nl;
+    int                   trans_ne;
+    int                   trans_k;
+    uint16_t              trans_min_prob_q15;
+    void                 *slots_buf; /* V2MoeStateSlot[MOE_MAX_SLOTS] */
+    void                 *mtp_buf;   /* V2MoeMtp */
+    float                *mid_f32_buf;  /* [32 * 4096] per-instance M=1 MoE scratch (P0-1) */
+    TriPiQ8KBlock        *mid_q8k_buf;  /* [32 * 16] */
+    TriPiQ80Block        *mid_q80_buf;  /* [32 * 128] */
+};
+
+static struct TriPiV2MoeCtx g_default_moe_ctx = { .stream_prefill_bypass = 1 };
+static _Thread_local struct TriPiV2MoeCtx *g_cur_moe_ctx = &g_default_moe_ctx;
+
+#define M                     (g_cur_moe_ctx->moe)
+#define V2_MOE_NEXT_KV_TYPE   (g_cur_moe_ctx->next_kv_type)
+#define V2_MOE_NEXT_KV_WIN    (g_cur_moe_ctx->next_kv_win)
+#define V2_MOE_NEXT_KV_SINKS  (g_cur_moe_ctx->next_kv_sinks)
+#define M_STREAM_STORE        (g_cur_moe_ctx->stream_store)
+#define M_STREAM_POLICY       (g_cur_moe_ctx->stream_policy)
+#define M_STREAM_PREFETCH_MODE  (g_cur_moe_ctx->stream_prefetch_mode)
+#define M_STREAM_PREFILL_BYPASS (g_cur_moe_ctx->stream_prefill_bypass)
+#define M_STREAM_LAST_ERR     (g_cur_moe_ctx->stream_last_err)
+#define M_TRACE_FP            (g_cur_moe_ctx->trace_fp)
+#define M_PF_PRED_IDS         (g_cur_moe_ctx->pf_pred_ids)
+#define M_PF_PRED_CNT         (g_cur_moe_ctx->pf_pred_cnt)
+#define M_PF_PRED_TOTAL       (g_cur_moe_ctx->pf_pred_total)
+#define M_PF_PRED_HITS        (g_cur_moe_ctx->pf_pred_hits)
+#define M_PF_ACTUAL_TOTAL     (g_cur_moe_ctx->pf_actual_total)
+#define M_TRANS_TABLE         (g_cur_moe_ctx->trans_table)
+#define M_TRANS_NL            (g_cur_moe_ctx->trans_nl)
+#define M_TRANS_NE            (g_cur_moe_ctx->trans_ne)
+#define M_TRANS_K             (g_cur_moe_ctx->trans_k)
+#define M_TRANS_MIN_PROB_Q15  (g_cur_moe_ctx->trans_min_prob_q15)
+
 void tripi_v2_moe_slot_free_all(void);
 
 static inline int v2_moe_nl_mem(void) {
@@ -4460,6 +4560,10 @@ void tripi_v2_moe_free(void) {
     v2_lora_rt_free(&M.lora);
     free(M.layers);
     (void)tripi_v2_moe_set_transition_table(NULL, 0, 0, 0, 0);
+    tripi_v2_moe_set_stream_store(NULL, 0, 1);
+    free(g_cur_moe_ctx->mid_f32_buf); g_cur_moe_ctx->mid_f32_buf = NULL;
+    free(g_cur_moe_ctx->mid_q8k_buf); g_cur_moe_ctx->mid_q8k_buf = NULL;
+    free(g_cur_moe_ctx->mid_q80_buf); g_cur_moe_ctx->mid_q80_buf = NULL;
     memset(&M, 0, sizeof(M));
 }
 
@@ -5979,12 +6083,12 @@ static inline void v2_usmmla_2rows_dispatch_m16(
 
 // Thread-local 0-spill Q4_g32 USMMLA (M<=4, 621 GOPS) & Q8_i8mm4 SMMLA (M<=8, 610 GOPS) for MoE prefill!
 static __attribute__((noinline)) void v2_gemm_q4g32_local_m4(
-    const uint8_t * restrict w_base, int N, int K, int M,
+    const uint8_t * restrict w_base, int N, int K, int m_rows,
     const int8_t * restrict xq, const float * restrict xs_us, const float * restrict xsum_us,
     float * restrict y, int y_stride
 ) {
     const int nb = K / 32, n_b2 = nb / 2, nq = N / 4;
-    const int has_p1 = (M > 2);
+    const int has_p1 = (m_rows > 2);
     const uint8x16_t vmask = vdupq_n_u8(0x0F);
     for (int q = 0; q < nq; q++) {
         const int r = q * 4;
@@ -6037,20 +6141,20 @@ static __attribute__((noinline)) void v2_gemm_q4g32_local_m4(
             }
         }
         vst1q_f32(y + (size_t)0 * y_stride + r, vuzp1q_f32(vf0_0, vf1_0));
-        if (M > 1) vst1q_f32(y + (size_t)1 * y_stride + r, vuzp2q_f32(vf0_0, vf1_0));
-        if (M > 2) vst1q_f32(y + (size_t)2 * y_stride + r, vuzp1q_f32(vf0_1, vf1_1));
-        if (M > 3) vst1q_f32(y + (size_t)3 * y_stride + r, vuzp2q_f32(vf0_1, vf1_1));
+        if (m_rows > 1) vst1q_f32(y + (size_t)1 * y_stride + r, vuzp2q_f32(vf0_0, vf1_0));
+        if (m_rows > 2) vst1q_f32(y + (size_t)2 * y_stride + r, vuzp1q_f32(vf0_1, vf1_1));
+        if (m_rows > 3) vst1q_f32(y + (size_t)3 * y_stride + r, vuzp2q_f32(vf0_1, vf1_1));
     }
 }
 
 static __attribute__((noinline)) void v2_gemm_q8i8mm4_local_m8(
-    const uint8_t * restrict w_base, int N, int K, int M,
+    const uint8_t * restrict w_base, int N, int K, int m_rows,
     const int8_t * restrict xq, const float * restrict xs_us,
     float * restrict y, int y_stride
 ) {
     // Note: xs_us has lane order {s0, s1, s0, s1}; SMMLA needs {s0, s0, s1, s1} = vtrn1q_f32(xs_us, xs_us)!!
     const int nb = K / 32, n_b2 = nb / 2, nq = N / 4;
-    const int mpairs = (M + 1) / 2;
+    const int mpairs = (m_rows + 1) / 2;
     for (int q = 0; q < nq; q++) {
         const int r = q * 4;
         const uint8_t *wp = w_base + (size_t)q * n_b2 * 272;
@@ -6087,13 +6191,13 @@ static __attribute__((noinline)) void v2_gemm_q8i8mm4_local_m8(
             }
         }
         vst1q_f32(y + (size_t)0 * y_stride + r, vcombine_f32(vget_low_f32(vf0_0),  vget_low_f32(vf1_0)));
-        if (M > 1) vst1q_f32(y + (size_t)1 * y_stride + r, vcombine_f32(vget_high_f32(vf0_0), vget_high_f32(vf1_0)));
-        if (M > 2) vst1q_f32(y + (size_t)2 * y_stride + r, vcombine_f32(vget_low_f32(vf0_1),  vget_low_f32(vf1_1)));
-        if (M > 3) vst1q_f32(y + (size_t)3 * y_stride + r, vcombine_f32(vget_high_f32(vf0_1), vget_high_f32(vf1_1)));
-        if (M > 4) vst1q_f32(y + (size_t)4 * y_stride + r, vcombine_f32(vget_low_f32(vf0_2),  vget_low_f32(vf1_2)));
-        if (M > 5) vst1q_f32(y + (size_t)5 * y_stride + r, vcombine_f32(vget_high_f32(vf0_2), vget_high_f32(vf1_2)));
-        if (M > 6) vst1q_f32(y + (size_t)6 * y_stride + r, vcombine_f32(vget_low_f32(vf0_3),  vget_low_f32(vf1_3)));
-        if (M > 7) vst1q_f32(y + (size_t)7 * y_stride + r, vcombine_f32(vget_high_f32(vf0_3), vget_high_f32(vf1_3)));
+        if (m_rows > 1) vst1q_f32(y + (size_t)1 * y_stride + r, vcombine_f32(vget_high_f32(vf0_0), vget_high_f32(vf1_0)));
+        if (m_rows > 2) vst1q_f32(y + (size_t)2 * y_stride + r, vcombine_f32(vget_low_f32(vf0_1),  vget_low_f32(vf1_1)));
+        if (m_rows > 3) vst1q_f32(y + (size_t)3 * y_stride + r, vcombine_f32(vget_high_f32(vf0_1), vget_high_f32(vf1_1)));
+        if (m_rows > 4) vst1q_f32(y + (size_t)4 * y_stride + r, vcombine_f32(vget_low_f32(vf0_2),  vget_low_f32(vf1_2)));
+        if (m_rows > 5) vst1q_f32(y + (size_t)5 * y_stride + r, vcombine_f32(vget_high_f32(vf0_2), vget_high_f32(vf1_2)));
+        if (m_rows > 6) vst1q_f32(y + (size_t)6 * y_stride + r, vcombine_f32(vget_low_f32(vf0_3),  vget_low_f32(vf1_3)));
+        if (m_rows > 7) vst1q_f32(y + (size_t)7 * y_stride + r, vcombine_f32(vget_high_f32(vf0_3), vget_high_f32(vf1_3)));
     }
 }
 
@@ -8337,23 +8441,37 @@ static inline void v2_moe_run_layer_attn(int l, int n, int pos0) {
     v2_moe_run_layer_attn_ex(l, n, pos0, NULL);
 }
 
-static TriPiStreamStore *M_STREAM_STORE = NULL;
-static int M_STREAM_PREFETCH_MODE = 0;
-static int M_STREAM_PREFILL_BYPASS = 1;
-static int M_STREAM_LAST_ERR = 0;
-static FILE *M_TRACE_FP = NULL;
-static int32_t M_PF_PRED_IDS[128][32];
-static int32_t M_PF_PRED_CNT[128];
-static uint64_t M_PF_PRED_TOTAL = 0, M_PF_PRED_HITS = 0, M_PF_ACTUAL_TOTAL = 0;
-static TriPiTransitionEntry *M_TRANS_TABLE = NULL;
-static int M_TRANS_NL = 0, M_TRANS_NE = 0, M_TRANS_K = 0;
-static uint16_t M_TRANS_MIN_PROB_Q15 = 0;
+/* Streaming, policy, trace & prefetch state moved into TriPiV2MoeCtx (R1 + W10). */
 
 void tripi_v2_moe_set_stream_store(TriPiStreamStore *store, int prefetch_mode, int prefill_bypass) {
     M_STREAM_STORE = store;
     M_STREAM_PREFETCH_MODE = prefetch_mode;
     M_STREAM_PREFILL_BYPASS = prefill_bypass;
     memset(M_PF_PRED_CNT, 0, sizeof(M_PF_PRED_CNT));
+    if (M_STREAM_POLICY) {
+        tripi_stream_policy_destroy(M_STREAM_POLICY);
+        M_STREAM_POLICY = NULL;
+    }
+    if (store && M.active && M.spec.nl > 0 && M.spec.NE > 0) {
+        TriPiStreamStats st;
+        tripi_stream_get_stats(store, &st);
+        uint32_t exp_b = (st.arena_slots > 0 && st.arena_bytes > 0)
+            ? (uint32_t)(st.arena_bytes / (uint64_t)st.arena_slots)
+            : (2u * 1024u * 1024u);
+        TriPiStreamPolicyConfig pcfg;
+        tripi_stream_policy_config_default(
+            &pcfg, TRIPI_STREAM_MODEL_MOE, M.spec.nl, M.spec.NE, v2_active_topk(), exp_b
+        );
+        tripi_stream_policy_apply_env(&pcfg);
+        M_STREAM_POLICY = tripi_stream_policy_create(&pcfg);
+        if (M_STREAM_POLICY && M_TRANS_TABLE && M_TRANS_NL > 1) {
+            tripi_stream_policy_set_transition_table(
+                M_STREAM_POLICY,
+                (const TriPiStreamTransitionEntry *)M_TRANS_TABLE,
+                M_TRANS_NL, M_TRANS_NE, M_TRANS_K, M_TRANS_MIN_PROB_Q15
+            );
+        }
+    }
 }
 
 int tripi_v2_moe_set_transition_table(
@@ -8363,6 +8481,9 @@ int tripi_v2_moe_set_transition_table(
     M_TRANS_TABLE = NULL;
     M_TRANS_NL = M_TRANS_NE = M_TRANS_K = 0;
     M_TRANS_MIN_PROB_Q15 = 0;
+    if (M_STREAM_POLICY) {
+        tripi_stream_policy_set_transition_table(M_STREAM_POLICY, NULL, 0, 0, 0, 0);
+    }
     if (!entries || n_layers <= 1 || n_experts <= 0 || top_k <= 0) return 0;
     size_t count = (size_t)(n_layers - 1) * (size_t)n_experts * (size_t)top_k;
     M_TRANS_TABLE = (TriPiTransitionEntry *)malloc(count * sizeof(TriPiTransitionEntry));
@@ -8372,6 +8493,13 @@ int tripi_v2_moe_set_transition_table(
     M_TRANS_NE = n_experts;
     M_TRANS_K = top_k;
     M_TRANS_MIN_PROB_Q15 = min_prob_q15;
+    if (M_STREAM_POLICY) {
+        tripi_stream_policy_set_transition_table(
+            M_STREAM_POLICY,
+            (const TriPiStreamTransitionEntry *)M_TRANS_TABLE,
+            n_layers, n_experts, top_k, min_prob_q15
+        );
+    }
     return 0;
 }
 
@@ -8386,14 +8514,37 @@ int tripi_v2_moe_set_trace(const char *path) {
 }
 
 void tripi_v2_moe_get_prefetch_stats(uint64_t *pred_total, uint64_t *pred_hits, uint64_t *actual_total) {
+    if (M_STREAM_POLICY) {
+        TriPiStreamPolicyStats ps;
+        tripi_stream_policy_get_stats(M_STREAM_POLICY, &ps);
+        if (pred_total)   *pred_total   = ps.pred_total;
+        if (pred_hits)    *pred_hits    = ps.pred_hits;
+        if (actual_total) *actual_total = ps.actual_total;
+        return;
+    }
     if (pred_total)   *pred_total   = M_PF_PRED_TOTAL;
     if (pred_hits)    *pred_hits    = M_PF_PRED_HITS;
     if (actual_total) *actual_total = M_PF_ACTUAL_TOTAL;
 }
 
+void tripi_v2_moe_get_policy_stats(TriPiStreamPolicyStats *out) {
+    if (!out) return;
+    if (M_STREAM_POLICY) {
+        if (M_STREAM_STORE) {
+            TriPiStreamStats ss;
+            tripi_stream_get_stats(M_STREAM_STORE, &ss);
+            tripi_stream_policy_sync_stats(M_STREAM_POLICY, &ss, -1.0);
+        }
+        tripi_stream_policy_get_stats(M_STREAM_POLICY, out);
+    } else {
+        memset(out, 0, sizeof(*out));
+    }
+}
+
 void tripi_v2_moe_reset_prefetch_stats(void) {
     M_PF_PRED_TOTAL = M_PF_PRED_HITS = M_PF_ACTUAL_TOTAL = 0;
     memset(M_PF_PRED_CNT, 0, sizeof(M_PF_PRED_CNT));
+    if (M_STREAM_POLICY) tripi_stream_policy_reset_stats(M_STREAM_POLICY);
 }
 
 static void v2_moe_stream_prefetch_next(int l, const float *x_res, const int32_t *cur_ids, int TOPK) {
@@ -8401,6 +8552,7 @@ static void v2_moe_stream_prefetch_next(int l, const float *x_res, const int32_t
     const TriPiMoeLayer *Ln = &M.layers[l + 1];
     if (Ln->is_dense_ffn || !Ln->router_w) return;
     int32_t pids[32];
+    float   pprobs[32];
     int np = 0;
     const int k_cap = (TOPK > 32) ? 32 : TOPK;
     if (M_STREAM_PREFETCH_MODE == 4 && M_TRANS_TABLE && l < M_TRANS_NL - 1 && cur_ids && M.spec.NE <= 512) {
@@ -8429,7 +8581,10 @@ static void v2_moe_stream_prefetch_next(int l, const float *x_res, const int32_t
                 }
             }
             if (best_e < 0) break;
-            pids[np++] = best_e;
+            pids[np] = best_e;
+            float pr = (float)best_sc / 32768.0f;
+            pprobs[np] = (pr > 0.95f) ? 0.95f : pr;
+            np++;
             score[best_e] = 0;
         }
     } else {
@@ -8438,8 +8593,30 @@ static void v2_moe_stream_prefetch_next(int l, const float *x_res, const int32_t
         v2_rmsnorm(x_res, Ln->ffn_norm, M.spec.H, M.spec.eps, tmp_n);
         v2_moe_route_tokens(Ln, tmp_n, 1, pids, pwts);
         np = k_cap;
+        for (int i = 0; i < np; i++) pprobs[i] = 0.78f;
     }
-    if (np > 0) {
+    if (np > 0 && M_STREAM_POLICY) {
+        TriPiStreamStats ss;
+        tripi_stream_get_stats(M_STREAM_STORE, &ss);
+        tripi_stream_policy_sync_stats(M_STREAM_POLICY, &ss, -1.0);
+        TriPiPrefetchCandidate cands[32], adm[32];
+        for (int i = 0; i < np; i++) {
+            cands[i].target_layer   = l + 1;
+            cands[i].expert_id      = pids[i];
+            cands[i].lookahead_dist = 1;
+            cands[i].est_prob       = pprobs[i];
+        }
+        int na = tripi_stream_policy_admit(M_STREAM_POLICY, cands, np, adm, 32);
+        if (na > 0) {
+            int32_t adm_ids[32];
+            for (int i = 0; i < na; i++) adm_ids[i] = adm[i].expert_id;
+            M_PF_PRED_CNT[l + 1] = na;
+            memcpy(M_PF_PRED_IDS[l + 1], adm_ids, (size_t)na * sizeof(int32_t));
+            tripi_stream_prefetch(M_STREAM_STORE, l + 1, adm_ids, na, 1);
+        } else {
+            M_PF_PRED_CNT[l + 1] = 0;
+        }
+    } else if (np > 0) {
         M_PF_PRED_CNT[l + 1] = np;
         memcpy(M_PF_PRED_IDS[l + 1], pids, (size_t)np * sizeof(int32_t));
         tripi_stream_prefetch(M_STREAM_STORE, l + 1, pids, np, 1);
@@ -8454,6 +8631,10 @@ static void v2_moe_run_stream_layer(int l, int n, int pos0, const int32_t *top_i
     const int H = s->H, NE = s->NE, FF = L->ff_exp, TOPK = v2_active_topk();
 
     if (n == 1) {
+        if (M_STREAM_POLICY) {
+            TriPiRouteEvent rev = { l, pos0, TOPK, 1, top_ids, top_wts, 0 };
+            tripi_stream_policy_observe_route(M_STREAM_POLICY, &rev);
+        }
         if (M_STREAM_PREFETCH_MODE > 0 && l > 0 && l < 128) {
             int np = M_PF_PRED_CNT[l];
             M_PF_ACTUAL_TOTAL += (uint64_t)TOPK;
@@ -8806,9 +8987,22 @@ static void v2_moe_run_single_layer(
         if (L->tgate != TRIPI_GGML_IQ4_NL || L->tup != TRIPI_GGML_IQ4_NL) {
             tripi_quant_row_q8_k(M.h_buf, H, A_BUF.q8k);
         }
-        static float mid_f32_buf[32 * 4096] __attribute__((aligned(64)));
-        static TriPiQ8KBlock mid_q8k_buf[32 * 16];
-        static TriPiQ80Block mid_q80_buf[32 * 128];
+        if (!g_cur_moe_ctx->mid_f32_buf) {
+            g_cur_moe_ctx->mid_f32_buf = (float *)v2_aligned_alloc(32u * 4096u * sizeof(float));
+        }
+        if (!g_cur_moe_ctx->mid_q8k_buf) {
+            g_cur_moe_ctx->mid_q8k_buf = (TriPiQ8KBlock *)v2_aligned_alloc(32u * 16u * sizeof(TriPiQ8KBlock));
+        }
+        if (!g_cur_moe_ctx->mid_q80_buf) {
+            g_cur_moe_ctx->mid_q80_buf = (TriPiQ80Block *)v2_aligned_alloc(32u * 128u * sizeof(TriPiQ80Block));
+        }
+        float *mid_f32_buf = g_cur_moe_ctx->mid_f32_buf;
+        TriPiQ8KBlock *mid_q8k_buf = g_cur_moe_ctx->mid_q8k_buf;
+        TriPiQ80Block *mid_q80_buf = g_cur_moe_ctx->mid_q80_buf;
+        if (!mid_f32_buf || !mid_q8k_buf || !mid_q80_buf) {
+            M_STREAM_LAST_ERR = -1;
+            return;
+        }
         V2MoeM1Ctx mc;
         mc.L = L; mc.top_ids = top_ids; mc.top_wts = top_wts; mc.n_exp = TOPK;
         mc.mid_f32 = mid_f32_buf; mc.mid_q8k = mid_q8k_buf; mc.mid_q80 = mid_q80_buf;
@@ -8866,9 +9060,21 @@ static void v2_moe_run_single_layer(
             }
         }
     }
+    int gpu_sh_ok = 0;
     if (gpu_sh) {
-        M.gpu_sh_wait_add(n, M.x_buf);
-    } else if (L->shexp_ff > 0) {
+        if (M.gpu_sh_wait_add(n, M.x_buf) == 0) {
+            gpu_sh_ok = 1;
+        } else {
+            fprintf(stderr,
+                    "tripi_v2: GPU shared-expert wait failed on layer %d; disabling GPU shared-expert and falling back to CPU\n",
+                    l_w);
+            M.gpu_sh_submit = NULL;
+            M.gpu_sh_wait_add = NULL;
+            M.gpu_sh_min_m = 0;
+            M.gpu_sh_max_m = 0;
+        }
+    }
+    if (!gpu_sh_ok && L->shexp_ff > 0) {
         const int sff = L->shexp_ff;
         const uint8_t *wg = (n > 1 && L->wshexp_gate_pf) ? L->wshexp_gate_pf : L->wshexp_gate;
         const int      tg = (n > 1 && L->wshexp_gate_pf) ? L->tshexp_gate_pf : L->tshexp_gate;
@@ -10232,7 +10438,7 @@ void tripi_v2_moe_dense_attn_wo_merge_prep(int layer, int n, int wo_npu, const f
 typedef struct {
     const uint8_t *wg, *wu;
     float         *yg, *yu;
-    int            fmt, N, K, M, y_stride;
+    int            fmt, N, K, m_rows, y_stride;
 } V2LinPairCtx;
 
 static void v2_lin_pair_task(int tid, int nt, void *p) {
@@ -10240,8 +10446,8 @@ static void v2_lin_pair_task(int tid, int nt, void *p) {
     int r0, r1;
     v2_split_range(tid, c->N, 4, &r0, &r1);
     (void)nt;
-    v2_matmul_rows_s(c->wg, c->fmt, c->N, c->K, c->M, c->yg, c->y_stride, r0, r1, 0);
-    v2_matmul_rows_s(c->wu, c->fmt, c->N, c->K, c->M, c->yu, c->y_stride, r0, r1, 0);
+    v2_matmul_rows_s(c->wg, c->fmt, c->N, c->K, c->m_rows, c->yg, c->y_stride, r0, r1, 0);
+    v2_matmul_rows_s(c->wu, c->fmt, c->N, c->K, c->m_rows, c->yu, c->y_stride, r0, r1, 0);
 }
 
 void tripi_v2_moe_dense_ffn_slice(int layer, int n, int ff_lo, int ff_hi) {
@@ -10908,9 +11114,21 @@ void tripi_v2_moe_run_cpu_exps_cur(int layer, int n, const int32_t *top_ids, con
     if (exp_lo < exp_hi) {
         tripi_v2_moe_run_experts_batch(layer, M.h_buf, n, top_ids, top_wts, exp_lo, exp_hi, M.moe_out);
     }
+    int gpu_sh_ok = 0;
     if (gpu_sh) {
-        M.gpu_sh_wait_add(n, M.moe_out);
-    } else if (L->shexp_ff > 0) {
+        if (M.gpu_sh_wait_add(n, M.moe_out) == 0) {
+            gpu_sh_ok = 1;
+        } else {
+            fprintf(stderr,
+                    "tripi_v2: GPU shared-expert wait failed on hybrid layer %d; disabling GPU shared-expert and falling back to CPU\n",
+                    layer);
+            M.gpu_sh_submit = NULL;
+            M.gpu_sh_wait_add = NULL;
+            M.gpu_sh_min_m = 0;
+            M.gpu_sh_max_m = 0;
+        }
+    }
+    if (!gpu_sh_ok && L->shexp_ff > 0) {
         const int sff = L->shexp_ff;
         const uint8_t *wg = (n > 1 && L->wshexp_gate_pf) ? L->wshexp_gate_pf : L->wshexp_gate;
         const int      tg = (n > 1 && L->wshexp_gate_pf) ? L->tshexp_gate_pf : L->tshexp_gate;
@@ -11527,15 +11745,37 @@ static inline void v2_f32_row_to_q8_0(const float *x, int K, int8_t *q_out, uint
     }
 }
 
+static inline void v2_f32_row_to_q8_0_f32s(const float *x, int K, int8_t *q_out, float *d_out) {
+    const int nb = K / 32;
+    for (int b = 0; b < nb; b++) {
+        const float *xb = x + (size_t)b * 32;
+        float32x4_t vm = vdupq_n_f32(0.0f);
+        for (int i = 0; i < 32; i += 4) {
+            vm = vmaxq_f32(vm, vabsq_f32(vld1q_f32(xb + i)));
+        }
+        float amax = vmaxvq_f32(vm);
+        float df = amax / 127.0f;
+        float inv = (df > 1e-30f) ? (1.0f / df) : 0.0f;
+        d_out[b] = df;
+        int8_t *qb = q_out + (size_t)b * 32;
+        for (int i = 0; i < 32; i++) {
+            int v = (int)lrintf(xb[i] * inv);
+            if (v > 127) v = 127; else if (v < -127) v = -127;
+            qb[i] = (int8_t)v;
+        }
+    }
+}
+
 typedef struct {
     const uint8_t  *src;
     const uint16_t *bf16_src;
     const int32_t  *row_ids;
-    int             type, n_rows, K, mode; // 0=f32, 1=ggml->q8, 2=bf16->q8
+    int             type, n_rows, K, mode; // 0=f32, 1=ggml->q8(f16s), 2=bf16->q8(f16s), 3=ggml->q8(f32s)
     size_t          rb;
     float          *out_f32;
     int8_t         *out_q;
     uint16_t       *out_d;
+    float          *out_d_f32;
     _Atomic int     err;
 } V2RowConvCtx;
 
@@ -11567,6 +11807,9 @@ static void v2_row_conv_task(int tid, int nt, void *p) {
         } else if (c->mode == 1) {
             tripi_dequant_row(c->src + (size_t)sr * c->rb, c->type, K, tmp);
             v2_f32_row_to_q8_0(tmp, K, c->out_q + (size_t)i * K, c->out_d + (size_t)i * nb);
+        } else if (c->mode == 3) {
+            tripi_dequant_row(c->src + (size_t)sr * c->rb, c->type, K, tmp);
+            v2_f32_row_to_q8_0_f32s(tmp, K, c->out_q + (size_t)i * K, c->out_d_f32 + (size_t)i * nb);
         } else {
             const uint16_t *bs = c->bf16_src + (size_t)sr * K;
             for (int j = 0; j < K; j++) {
@@ -11584,7 +11827,7 @@ int tripi_v2_row_type_supported(int ggml_type, int K) {
 }
 
 void tripi_v2_dequant_rows_f32(const uint8_t *src, int type, const int32_t *row_ids, int n_rows, int K, float *out_f32) {
-    V2RowConvCtx c = { src, NULL, row_ids, type, n_rows, K, 0, tripi_ggml_row_bytes(type, K), out_f32, NULL, NULL, 0 };
+    V2RowConvCtx c = { src, NULL, row_ids, type, n_rows, K, 0, tripi_ggml_row_bytes(type, K), out_f32, NULL, NULL, NULL, 0 };
     if (n_rows >= 32 && P.nt > 1) v2_parallel(v2_row_conv_task, &c);
     else v2_row_conv_task(0, 1, &c);
 }
@@ -11592,7 +11835,16 @@ void tripi_v2_dequant_rows_f32(const uint8_t *src, int type, const int32_t *row_
 int tripi_v2_dequant_rows_to_q8(const uint8_t *src, int type, const int32_t *row_ids, int n_rows, int K, int8_t *out_q, uint16_t *out_d) {
     if (!src || !out_q || !out_d || n_rows <= 0 || K <= 0 || (K % 32) != 0 ||
         !tripi_ggml_row_type_supported(type, K)) return -1;
-    V2RowConvCtx c = { src, NULL, row_ids, type, n_rows, K, 1, tripi_ggml_row_bytes(type, K), NULL, out_q, out_d, 0 };
+    V2RowConvCtx c = { src, NULL, row_ids, type, n_rows, K, 1, tripi_ggml_row_bytes(type, K), NULL, out_q, out_d, NULL, 0 };
+    if (n_rows >= 32 && P.nt > 1) v2_parallel(v2_row_conv_task, &c);
+    else v2_row_conv_task(0, 1, &c);
+    return atomic_load(&c.err);
+}
+
+int tripi_v2_dequant_rows_to_q8_f32s(const uint8_t *src, int type, const int32_t *row_ids, int n_rows, int K, int8_t *out_q, float *out_d) {
+    if (!src || !out_q || !out_d || n_rows <= 0 || K <= 0 || (K % 32) != 0 ||
+        !tripi_ggml_row_type_supported(type, K)) return -1;
+    V2RowConvCtx c = { src, NULL, row_ids, type, n_rows, K, 3, tripi_ggml_row_bytes(type, K), NULL, out_q, NULL, out_d, 0 };
     if (n_rows >= 32 && P.nt > 1) v2_parallel(v2_row_conv_task, &c);
     else v2_row_conv_task(0, 1, &c);
     return atomic_load(&c.err);
@@ -11600,7 +11852,7 @@ int tripi_v2_dequant_rows_to_q8(const uint8_t *src, int type, const int32_t *row
 
 int tripi_v2_bf16_to_q8(const uint16_t *src, const int32_t *row_ids, int n_rows, int K, int8_t *out_q, uint16_t *out_d) {
     if (!src || !out_q || !out_d || n_rows <= 0 || K <= 0 || (K % 32) != 0) return -1;
-    V2RowConvCtx c = { NULL, src, row_ids, 0, n_rows, K, 2, 0, NULL, out_q, out_d, 0 };
+    V2RowConvCtx c = { NULL, src, row_ids, 0, n_rows, K, 2, 0, NULL, out_q, out_d, NULL, 0 };
     if (n_rows >= 32 && P.nt > 1) v2_parallel(v2_row_conv_task, &c);
     else v2_row_conv_task(0, 1, &c);
     return atomic_load(&c.err);
@@ -11619,7 +11871,9 @@ typedef struct {
     float          *x;       // [max_pf, H]
 } V2MoeMtp;
 
-static V2MoeMtp MTP;
+static V2MoeMtp g_default_moe_mtp;
+static _Thread_local V2MoeMtp *g_cur_moe_mtp = &g_default_moe_mtp;
+#define MTP (*g_cur_moe_mtp)
 
 void tripi_v2_moe_mtp_free(void) {
     if (!MTP.active) return;
@@ -11797,6 +12051,33 @@ void tripi_v2_moe_mtp_append_kv(const int32_t *toks, const float *h_in, int n, i
     }
 }
 
+#undef D
 #include "tripi_qwen4.inc"
+#undef M
 #include "tripi_gptoss.inc"
+#define M (g_cur_moe_ctx->moe)
 #include "tripi_moe_batch.inc"
+
+static void v2_tls_capture_to_pool(void) {
+    P.active_abuf      = g_cur_ABUF;
+    P.active_dense     = g_cur_dense_ctx;
+    P.active_moe       = g_cur_moe_ctx;
+    P.active_moe_slots = g_cur_moe_slots;
+    P.active_moe_mtp   = g_cur_moe_mtp;
+    P.active_q4        = g_cur_q4_ctx;
+    P.active_q4_slots  = g_cur_q4_slots;
+    P.active_go        = g_cur_go_ctx;
+    P.active_e3        = g_cur_e3_state;
+}
+
+static void v2_tls_restore_from_pool(void) {
+    if (P.active_abuf)      g_cur_ABUF      = (V2ActBuf *)P.active_abuf;
+    if (P.active_dense)     g_cur_dense_ctx = (struct TriPiV2DenseCtx *)P.active_dense;
+    if (P.active_moe)       g_cur_moe_ctx   = (struct TriPiV2MoeCtx *)P.active_moe;
+    if (P.active_moe_slots) g_cur_moe_slots = (V2MoeStateSlot *)P.active_moe_slots;
+    if (P.active_moe_mtp)   g_cur_moe_mtp   = (V2MoeMtp *)P.active_moe_mtp;
+    if (P.active_q4)        g_cur_q4_ctx    = (struct TriPiV2Q4Ctx *)P.active_q4;
+    if (P.active_q4_slots)  g_cur_q4_slots  = (Q4StateSlot *)P.active_q4_slots;
+    if (P.active_go)        g_cur_go_ctx    = (struct TriPiV2GptOssCtx *)P.active_go;
+    if (P.active_e3)        g_cur_e3_state  = (TriPiEagle3State *)P.active_e3;
+}

@@ -13,6 +13,7 @@
  */
 #define _GNU_SOURCE
 #include "tripi_anima_dit.h"
+#include "tripi_backend_bind.h"
 #include "tripi_anima_npu.h"
 #include "tripi_png.h"
 #include "tripi_safetensors.h"
@@ -1646,23 +1647,22 @@ TriPiAnimaDit *tripi_anima_dit_open(
 
     /* Optionally initialize Mali-G720 GPU Vulkan FP16 Flash-Attention */
     if (spv_dir && spv_dir[0]) {
-        void *dl = tripi_dlopen_lib(NULL, "libtripi_cix.so", RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
-        if (dl) {
-            dit->gpu_attn.dl      = dl;
-            dit->gpu_attn.init    = (FnGpuAnimaAttnInit)dlsym(dl, "tripi_gpu_anima_attn_init");
-            dit->gpu_attn.run     = (FnGpuAnimaAttnRun)dlsym(dl, "tripi_gpu_anima_attn_run");
-            dit->gpu_attn.submit  = (FnGpuAnimaAttnSubmit)dlsym(dl, "tripi_gpu_anima_attn_submit");
-            dit->gpu_attn.wait    = (FnGpuAnimaAttnWait)dlsym(dl, "tripi_gpu_anima_attn_wait");
-            dit->gpu_attn.free_fn = (FnGpuAnimaAttnFree)dlsym(dl, "tripi_gpu_anima_attn_free");
-            if (dit->gpu_attn.init && dit->gpu_attn.run && dit->gpu_attn.submit &&
-                dit->gpu_attn.wait && dit->gpu_attn.free_fn) {
-                if (dit->gpu_attn.init(spv_dir, ANIMA_NH, ANIMA_HD, 4096) == 0) {
-                    dit->gpu_attn.ready = 1;
-                    /* 8x Cortex-A720 head-major FP16-KV Flash-Attention beats PanVK Mali-G720 at 512x512
-                     * (5.73s vs 7.79s); keep GPU self-attention opt-in via TRIPI_ANIMA_GPU_ATTN=1 or API. */
-                    const char *ga = getenv("TRIPI_ANIMA_GPU_ATTN");
-                    dit->gpu_attn.enabled = (ga && atoi(ga) > 0) ? 1 : 0;
-                }
+        TriPiCixOps cix;
+        if (tripi_bind_cix_ops(NULL, &cix, NULL, 0) == 0 &&
+            cix.gpu_anima_attn_init && cix.gpu_anima_attn_run &&
+            cix.gpu_anima_attn_submit && cix.gpu_anima_attn_wait && cix.gpu_anima_attn_free) {
+            dit->gpu_attn.dl      = cix.dl;
+            dit->gpu_attn.init    = cix.gpu_anima_attn_init;
+            dit->gpu_attn.run     = cix.gpu_anima_attn_run;
+            dit->gpu_attn.submit  = cix.gpu_anima_attn_submit;
+            dit->gpu_attn.wait    = cix.gpu_anima_attn_wait;
+            dit->gpu_attn.free_fn = cix.gpu_anima_attn_free;
+            if (dit->gpu_attn.init(spv_dir, ANIMA_NH, ANIMA_HD, 4096) == 0) {
+                dit->gpu_attn.ready = 1;
+                /* 8x Cortex-A720 head-major FP16-KV Flash-Attention beats PanVK Mali-G720 at 512x512
+                 * (5.73s vs 7.79s); keep GPU self-attention opt-in via TRIPI_ANIMA_GPU_ATTN=1 or API. */
+                const char *ga = getenv("TRIPI_ANIMA_GPU_ATTN");
+                dit->gpu_attn.enabled = (ga && atoi(ga) > 0) ? 1 : 0;
             }
         }
     }
@@ -1845,25 +1845,36 @@ static int anima_dit_step_internal(
                 const float *vb = dit->buf_v + (size_t)b * (size_t)M * ANIMA_H;
                 float       *ob = dit->buf_attn + (size_t)b * (size_t)M * ANIMA_H;
                 /* Cooperative Mali-G720 GPU + Cortex-A720 CPU head-split:
-                 * GPU runs 2 heads asynchronously while 7x A720 runs 14 heads in parallel! */
+                 * GPU runs gpu_heads asynchronously (default 4, override TRIPI_ANIMA_GPU_HEADS)
+                 * while A720 runs the remaining heads in parallel. */
                 int gpu_heads = 0;
+                int req_gh = 4;
+                const char *gh_env = getenv("TRIPI_ANIMA_GPU_HEADS");
+                if (gh_env && gh_env[0]) {
+                    req_gh = atoi(gh_env);
+                    if (req_gh < 1) req_gh = 1;
+                    if (req_gh > ANIMA_NH) req_gh = ANIMA_NH;
+                }
+                uint32_t gpu_first_head = (uint32_t)(ANIMA_NH - req_gh);
                 if (dit->gpu_attn.ready && dit->gpu_attn.enabled && M >= 256 && M <= 2048) {
-                    if (dit->gpu_attn.submit(qb, kb, vb, (uint32_t)M, 14u, 2u, attn_scale) == 0) {
-                        gpu_heads = 2;
+                    if (dit->gpu_attn.submit(qb, kb, vb, (uint32_t)M, gpu_first_head, (uint32_t)req_gh, attn_scale) == 0) {
+                        gpu_heads = req_gh;
                     } else {
                         dit->gpu_attn.enabled = 0;
                     }
                 }
                 KvTransposeCtx tc = { kb, vb, dit->buf_k_hm, dit->buf_v_hm, M };
                 anima_pool_run(dit->pool, kv_transpose_hm_task, &tc);
-                FlashAttnHmCtx fa = { qb, dit->buf_k_hm, dit->buf_v_hm, ob, M, M, 0, ANIMA_NH - gpu_heads, attn_scale };
-                anima_pool_run(dit->pool, flash_attn_hm4_task, &fa);
+                if (ANIMA_NH - gpu_heads > 0) {
+                    FlashAttnHmCtx fa = { qb, dit->buf_k_hm, dit->buf_v_hm, ob, M, M, 0, ANIMA_NH - gpu_heads, attn_scale };
+                    anima_pool_run(dit->pool, flash_attn_hm4_task, &fa);
+                }
                 if (gpu_heads > 0) {
-                    if (dit->gpu_attn.wait(ob, (uint32_t)M, 14u, (uint32_t)gpu_heads) == 0) {
+                    if (dit->gpu_attn.wait(ob, (uint32_t)M, gpu_first_head, (uint32_t)gpu_heads) == 0) {
                         if (stats) stats->gpu_attn_dispatches++;
                     } else {
                         dit->gpu_attn.enabled = 0;
-                        FlashAttnHmCtx fa_fb = { qb, dit->buf_k_hm, dit->buf_v_hm, ob, M, M, 14, gpu_heads, attn_scale };
+                        FlashAttnHmCtx fa_fb = { qb, dit->buf_k_hm, dit->buf_v_hm, ob, M, M, (int)gpu_first_head, gpu_heads, attn_scale };
                         anima_pool_run(dit->pool, flash_attn_hm4_task, &fa_fb);
                     }
                 }

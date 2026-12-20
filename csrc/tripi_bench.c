@@ -317,6 +317,7 @@ typedef struct {
     int         batch;          /* 0/1 = single request; >1 = B concurrent requests through the
                                  * multi-request batch path (pixellm: run_pixellm_batch_once,
                                  * everything else: TriPiScheduler generic batch path) */
+    bool        gpu_shared;     /* W3a/W5b: enable Mali-G720 M=1-only shared-expert offload */
 } BenchTarget;
 
 /* Build an exact n_target-token prompt without underflow; measure real tokenization latency on exact text */
@@ -407,6 +408,8 @@ static const BenchTarget TARGETS[] = {
       "qwen35-35b-a3b-npu", NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
     { "qwen3.5-35b-a3b-accel-spec",   "accel-spec",  "bench_models/qwen3.5-35b-a3b/Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf",
       "qwen35-35b-a3b-npu", NULL, "drafters/qwen35-35b-dspark", 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
+    { "qwen3.5-35b-a3b-gpu-shared-m1", "accel-plain", "bench_models/qwen3.5-35b-a3b/Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf",
+      NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL, NULL, NULL, 0, true },
     /* 7. Qwen4-35B-A3B GSQ-RCO-IQ3_XXS (with 64 MiB resident PLE cache + MTP + NPU) */
     { "qwen4-35b-rco-cpu-plain",      "cpu-plain",   "bench_models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
       NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 64, 128, 0, 0, NULL },
@@ -416,6 +419,8 @@ static const BenchTarget TARGETS[] = {
       "qwen4-gsq-rco-npu", NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 64, 128, 0, 0, NULL },
     { "qwen4-35b-rco-accel-spec",     "accel-spec",  "bench_models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
       "qwen4-gsq-rco-npu", NULL, NULL, 8, 2048, 1, 0.0f, 0, true,  true,  false, false, 0.0, 0, 64, 128, 0, 0, NULL },
+    { "qwen4-35b-rco-gpu-shared-m1",  "accel-plain", "bench_models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+      NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 64, 128, 0, 0, NULL, NULL, NULL, 0, true },
     /* 8. Qwen4-35B-A3B UD-IQ2_S */
     { "qwen4-35b-iq2s-cpu-plain",     "cpu-plain",   "bench_models/qwen4-35b-a3b-iq2s/Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf",
       NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 64, 128, 0, 0, NULL },
@@ -489,6 +494,10 @@ static const BenchTarget TARGETS[] = {
       "gemma4-e2b-npu", NULL, NULL, 7, 4096, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
     { "gemma4-lossless-accel-spec",   "accel-spec",  "gemma-4/gemma-4-E2B-it-Q8_0.gguf",
       "gemma4-e2b-npu", NULL, "gemma-4/gemma-4-E2B-it-dspark-Q8_0.gguf", 7, 4096, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
+    { "gemma4-fast-accel-batch4",     "accel-batch4", "gemma-4/gemma-4-E2B-it-Q8_0.gguf",
+      "gemma4-e2b-npu-q4t-hgsq0", NULL, NULL, 7, 4096, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL, NULL, NULL, 4, false },
+    { "gemma4-balanced-accel-batch4", "accel-batch4", "gemma-4/gemma-4-E2B-it-Q8_0.gguf",
+      "gemma4-e2b-npu-rco-v5", NULL, NULL, 7, 4096, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL, NULL, NULL, 4, false },
     /* 13. gpt-oss-120b MXFP4 (Tiered NVMe Streaming + Eagle3) */
     { "gpt-oss-120b-stream-plain",    "cpu-plain",   "streaming_models/gpt-oss-120b/gpt-oss-120b-MXFP4.gguf",
       NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, true,  14.0, 2, 0, 64, 0, 0, NULL },
@@ -1248,8 +1257,9 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
     cfg.n_threads      = bt->n_threads;
     cfg.tmax           = bt->tmax;
     cfg.kv_type        = bt->kv_type;
-    cfg.gpu_head_frac  = bt->gpu_head_frac;
-    cfg.gpu_head_policy = (bt->gpu_head_frac > 0.0f) ? TRIPI_POLICY_ON : TRIPI_POLICY_OFF;
+    cfg.gpu_head_frac     = bt->gpu_head_frac;
+    cfg.gpu_head_policy   = (bt->gpu_head_frac > 0.0f) ? TRIPI_POLICY_ON : TRIPI_POLICY_OFF;
+    cfg.gpu_shared_policy = bt->gpu_shared ? TRIPI_POLICY_ON : TRIPI_POLICY_OFF;
     cfg.split_e        = bt->split_e;
     cfg.load_mtp       = bt->use_mtp ? 1 : 0;
     cfg.stream_experts = bt->stream_mode ? 1 : 0;

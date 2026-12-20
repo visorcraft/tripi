@@ -5,6 +5,7 @@
  */
 #define _GNU_SOURCE
 
+#include "tripi_backend_bind.h"
 #include "tripi_recall_plan.h"
 #include "tripi_paths.h"
 
@@ -453,11 +454,16 @@ TriPiRecallStore *tripi_recall_store_open_ex(
     rs->embed_dim = (embed_dim > 0) ? embed_dim : 0;
     rs->df_tab    = (DfSlot *)calloc(DF_BUCKETS, sizeof(DfSlot));
 
+    /* Optional external libmongreldb.so remains dynamically loaded; in-tree
+     * libtripi_recall.so uses centralized typed binding (R4b). */
     rs->dl_mdb = dlopen(eff_mdb_path, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
-    rs->dl_tr  = tripi_dlopen_lib(lib_dir, "libtripi_recall.so", RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
-    if (!rs->dl_mdb || !rs->dl_tr || !rs->df_tab) {
-        fprintf(stderr, "[tripi_recall_plan] dlopen failed (%s): %s\n",
-                eff_mdb_path, dlerror());
+    TriPiRecallOps rops;
+    char rerr[256] = {0};
+    int rbind_rc = tripi_bind_recall_ops(lib_dir, &rops, rerr, sizeof(rerr));
+    rs->dl_tr = rops.dl;
+    if (!rs->dl_mdb || rbind_rc != 0 || !rs->df_tab) {
+        fprintf(stderr, "[tripi_recall_plan] load failed (%s): %s\n",
+                eff_mdb_path, rbind_rc != 0 ? rerr : dlerror());
         tripi_recall_store_close(rs);
         return NULL;
     }
@@ -481,11 +487,11 @@ TriPiRecallStore *tripi_recall_store_open_ex(
     rs->mdb_build_info  = (fn_mdb_build_info_t)dlsym(rs->dl_mdb, "mongreldb_build_info");
     rs->mdb_free_string = (fn_mdb_free_string_t)dlsym(rs->dl_mdb, "mongreldb_free_string");
 
-    fn_tr_init_t tr_init = (fn_tr_init_t)dlsym(rs->dl_tr, "tripi_recall_init");
-    rs->tr_free          = (fn_tr_free_t)dlsym(rs->dl_tr, "tripi_recall_free");
-    rs->tr_bulk_load     = (fn_tr_bulk_load_t)dlsym(rs->dl_tr, "tripi_recall_bulk_load_flat");
-    rs->tr_query_ex      = (fn_tr_query_ex_t)dlsym(rs->dl_tr, "tripi_recall_query_flat_ex");
-    rs->tr_res_free      = (fn_tr_res_free_t)dlsym(rs->dl_tr, "tripi_recall_result_free");
+    fn_tr_init_t tr_init = rops.init;
+    rs->tr_free          = rops.free_idx;
+    rs->tr_bulk_load     = rops.bulk_load_flat;
+    rs->tr_query_ex      = (fn_tr_query_ex_t)(void *)rops.query_flat_ex;
+    rs->tr_res_free      = (fn_tr_res_free_t)(void *)rops.result_free;
 
     if (!mdb_create || !mdb_open || !rs->mdb_db_close || !rs->mdb_db_free || !mdb_s_begin || !mdb_s_add_col ||
         !mdb_s_add_idx || !mdb_s_build || !mdb_sb_free || !mdb_create_table || !mdb_db_table ||

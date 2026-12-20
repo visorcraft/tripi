@@ -177,7 +177,30 @@ typedef struct {
     double       t_ctx_ms, t_body_ms, t_head_ms, t_sel_ms;
 } DFlash2State;
 
-static DFlash2State DF;
+static DFlash2State g_default_DF;
+static _Thread_local DFlash2State *g_cur_DF = &g_default_DF;
+#define DF (*g_cur_DF)
+
+static void tripi_dflash2_free(void);
+
+static void *tripi_cix_dflash2_ctx_current(void) {
+    return (g_cur_DF == &g_default_DF) ? NULL : (void *)g_cur_DF;
+}
+void *tripi_cix_dflash2_ctx_create(void) {
+    return calloc(1, sizeof(DFlash2State));
+}
+void *tripi_cix_dflash2_ctx_bind(void *ctx) {
+    void *prev = (g_cur_DF == &g_default_DF) ? NULL : (void *)g_cur_DF;
+    g_cur_DF = ctx ? (DFlash2State *)ctx : &g_default_DF;
+    return prev;
+}
+void tripi_cix_dflash2_ctx_destroy(void *ctx) {
+    if (!ctx) return;
+    void *prev = tripi_cix_dflash2_ctx_bind(ctx);
+    tripi_dflash2_free();
+    tripi_cix_dflash2_ctx_bind(prev == ctx ? NULL : prev);
+    free(ctx);
+}
 
 static inline void df_barrier(int *local_sense) {
     *local_sense ^= 1;
@@ -2721,6 +2744,7 @@ void tripi_dflash2_step(
     int32_t *out_toks, int32_t *out_unary, float *out_probs,
     double *out_ctx_ms, double *out_body_ms, double *out_head_ms, double *out_sel_ms
 ) {
+    pthread_mutex_lock(&g_cix_pool_mu);
     DF.in_aux          = aux_new;
     DF.in_n_aux        = n_new_aux;
     DF.in_ctx_pos0     = ctx_pos0;
@@ -2743,6 +2767,7 @@ void tripi_dflash2_step(
     if (out_body_ms) *out_body_ms = DF.t_body_ms;
     if (out_head_ms) *out_head_ms = DF.t_head_ms;
     if (out_sel_ms)  *out_sel_ms  = DF.t_sel_ms;
+    pthread_mutex_unlock(&g_cix_pool_mu);
 }
 
 void tripi_dspark_step_tree(
@@ -2753,6 +2778,7 @@ void tripi_dspark_step_tree(
     float *out_cum_prob, uint32_t *out_masks,
     double *out_ctx_ms, double *out_body_ms, double *out_head_ms, double *out_sel_ms
 ) {
+    pthread_mutex_lock(&g_cix_pool_mu);
     DF.in_aux          = aux_new;
     DF.in_n_aux        = n_new_aux;
     DF.in_ctx_pos0     = ctx_pos0;
@@ -2781,6 +2807,7 @@ void tripi_dspark_step_tree(
     if (out_body_ms) *out_body_ms = DF.t_body_ms;
     if (out_head_ms) *out_head_ms = DF.t_head_ms;
     if (out_sel_ms)  *out_sel_ms  = DF.t_sel_ms;
+    pthread_mutex_unlock(&g_cix_pool_mu);
 }
 
 void tripi_dspark_last_tree_feats(float *cf, float *m01, float *gap, int32_t *rank, int32_t *side) {
@@ -2892,7 +2919,28 @@ typedef struct {
     float          g_max;
 } ZayaDraftState;
 
-static ZayaDraftState ZD;
+static ZayaDraftState g_default_ZD;
+static _Thread_local ZayaDraftState *g_cur_ZD = &g_default_ZD;
+#define ZD (*g_cur_ZD)
+
+static void *tripi_cix_zaya_ctx_current(void) {
+    return (g_cur_ZD == &g_default_ZD) ? NULL : (void *)g_cur_ZD;
+}
+void *tripi_cix_zaya_ctx_create(void) {
+    return calloc(1, sizeof(ZayaDraftState));
+}
+void *tripi_cix_zaya_ctx_bind(void *ctx) {
+    void *prev = (g_cur_ZD == &g_default_ZD) ? NULL : (void *)g_cur_ZD;
+    g_cur_ZD = ctx ? (ZayaDraftState *)ctx : &g_default_ZD;
+    return prev;
+}
+void tripi_cix_zaya_ctx_destroy(void *ctx) {
+    if (!ctx) return;
+    void *prev = tripi_cix_zaya_ctx_bind(ctx);
+    tripi_zaya_draft_free();
+    tripi_cix_zaya_ctx_bind(prev == ctx ? NULL : prev);
+    free(ctx);
+}
 
 static inline void zd_barrier(int *local_sense) {
     *local_sense ^= 1;
@@ -3146,9 +3194,14 @@ void tripi_zaya_draft_step(
     int32_t *out_toks, float *out_q_probs,
     double *out_head_ms, double *out_mk_ms
 ) {
-    if (!ZD.active || !h_canvas || !out_toks || n_draft <= 0) return;
+    if (!h_canvas || !out_toks || n_draft <= 0) return;
     if (n_draft > 8) n_draft = 8;
     uint64_t local_rng = 0x123456789abcdef0ULL;
+    pthread_mutex_lock(&g_cix_pool_mu);
+    if (!ZD.active) {
+        pthread_mutex_unlock(&g_cix_pool_mu);
+        return;
+    }
     ZD.in_h             = h_canvas;
     ZD.in_n_draft       = n_draft;
     ZD.prev_tok         = prev_tok;
@@ -3180,6 +3233,7 @@ void tripi_zaya_draft_step(
 
     if (out_head_ms) *out_head_ms = ZD.t_head_ms;
     if (out_mk_ms)   *out_mk_ms   = ZD.t_mk_ms;
+    pthread_mutex_unlock(&g_cix_pool_mu);
 }
 
 void tripi_zaya_draft_free(void) {

@@ -582,7 +582,14 @@ int tripi_eng_load_dense_gqa(TriPiEngine *eng) {
     sp->output_w = out->ptr; sp->output_type = out->ggml_type;
     sp->layers = layers;
 
-    if (tripi_v2_dense_init(sp) != 0) return -1;
+    if (!eng->v2_dense_ctx) {
+        eng->v2_dense_ctx = tripi_v2_dense_ctx_create();
+        if (!eng->v2_dense_ctx) return -1;
+    }
+    TriPiV2DenseCtx *prev_d = tripi_v2_dense_ctx_bind(eng->v2_dense_ctx);
+    int drc = tripi_v2_dense_init(sp);
+    tripi_v2_dense_ctx_bind(prev_d);
+    if (drc != 0) return -1;
     eng->out_norm_ref = onorm;
     eng->eps = eps;
     eng->HC = 1;
@@ -1429,6 +1436,11 @@ int tripi_eng_load_moe_family(TriPiEngine *eng) {
     }
     sp->layers = layers;
 
+    if (!eng->v2_moe_ctx) {
+        eng->v2_moe_ctx = tripi_v2_moe_ctx_create();
+        if (!eng->v2_moe_ctx) return -1;
+    }
+    (void)tripi_v2_moe_ctx_bind(eng->v2_moe_ctx);
     tripi_v2_moe_set_next_kv_config(eng->cfg.kv_type, eng->cfg.kv_window, eng->cfg.kv_sinks);
     if (tripi_v2_moe_init(sp) != 0) return -1;
     eng->info.family = TRIPI_FAMILY_MOE;
@@ -1758,6 +1770,11 @@ int tripi_eng_load_qwen4(TriPiEngine *eng) {
     }
     sp->layers = layers;
 
+    if (!eng->v2_q4_ctx) {
+        eng->v2_q4_ctx = tripi_v2_q4_ctx_create();
+        if (!eng->v2_q4_ctx) return -1;
+    }
+    (void)tripi_v2_q4_ctx_bind(eng->v2_q4_ctx);
     tripi_v2_q4_set_next_kv_config(eng->cfg.kv_type);
     if (tripi_v2_q4_init(sp) != 0) return -1;
 
@@ -1766,16 +1783,34 @@ int tripi_eng_load_qwen4(TriPiEngine *eng) {
         tripi_stream_ple_init(eng->stream_store, ple_t->fd, ple_t->file_off, (uint32_t)ple_t->row_bytes, ple_t->dims[1], 0);
         tripi_v2_q4_set_stream_store(eng->stream_store, eng->cfg.prefetch_mode, 1);
     } else if (eng->cfg.ple_cache_mib > 0) {
-        TriPiStreamConfig pcfg;
-        memset(&pcfg, 0, sizeof(pcfg));
-        pcfg.ple_cache_bytes = (uint64_t)eng->cfg.ple_cache_mib * 1024ULL * 1024ULL;
-        pcfg.io_backend = TRIPI_STREAM_IO_PREAD_BUFFERED;
-        pcfg.io_queue_depth = 32;
-        pcfg.io_cpu_mask = 0x1C;
-        eng->ple_store = tripi_stream_create(&pcfg);
-        if (eng->ple_store) {
-            tripi_stream_ple_init(eng->ple_store, ple_t->fd, ple_t->file_off, (uint32_t)ple_t->row_bytes, ple_t->dims[1], 0);
-            tripi_v2_q4_set_ple_store(eng->ple_store);
+        TriPiPlePolicyInput pin;
+        TriPiPlePolicyDecision pdec;
+        memset(&pin, 0, sizeof(pin));
+        pin.model_kind = TRIPI_STREAM_MODEL_QWEN4;
+        pin.is_resident_mode = 1;
+        pin.ple_table_bytes = ple_t->nbytes;
+        pin.ple_row_bytes = (uint32_t)ple_t->row_bytes;
+        pin.requested_cache_bytes = (uint64_t)eng->cfg.ple_cache_mib * 1024ULL * 1024ULL;
+        pin.available_ram_bytes = read_mem_available_bytes();
+        // Resident Qwen4 PLE decode I/O is ~0.09 ms (~0.3% warm prefill, -0.02% decode)
+        pin.expected_ple_io_stall_frac = 0.003;
+        pin.rss_overhead_factor = 2.0;
+        pin.min_speedup_per_gib = 0.02;
+        const char *env_force = getenv("TRIPI_PLE_CACHE_FORCE");
+        pin.force_enable = (env_force && atoi(env_force) != 0) ? 1 : 0;
+        tripi_stream_policy_recommend_ple(&pin, &pdec);
+        if (pdec.admit_cache && pdec.recommended_cache_bytes > 0) {
+            TriPiStreamConfig pcfg;
+            memset(&pcfg, 0, sizeof(pcfg));
+            pcfg.ple_cache_bytes = pdec.recommended_cache_bytes;
+            pcfg.io_backend = TRIPI_STREAM_IO_PREAD_BUFFERED;
+            pcfg.io_queue_depth = 32;
+            pcfg.io_cpu_mask = 0x1C;
+            eng->ple_store = tripi_stream_create(&pcfg);
+            if (eng->ple_store) {
+                tripi_stream_ple_init(eng->ple_store, ple_t->fd, ple_t->file_off, (uint32_t)ple_t->row_bytes, ple_t->dims[1], 0);
+                tripi_v2_q4_set_ple_store(eng->ple_store);
+            }
         }
     }
 
@@ -1906,6 +1941,11 @@ int tripi_eng_load_gptoss(TriPiEngine *eng) {
     for (int i = 0; i < 3; i++) sp->tap_layers[i] = tap_layers[i];
     sp->layers = layers;
 
+    if (!eng->v2_gptoss_ctx) {
+        eng->v2_gptoss_ctx = tripi_v2_gptoss_ctx_create();
+        if (!eng->v2_gptoss_ctx) return -1;
+    }
+    (void)tripi_v2_gptoss_ctx_bind(eng->v2_gptoss_ctx);
     if (tripi_v2_gptoss_init(sp) != 0) return -1;
 
     /* Load optional native Eagle3 drafter */

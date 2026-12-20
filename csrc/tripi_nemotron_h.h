@@ -1,0 +1,329 @@
+/*
+ * tripi_nemotron_h.h - Native C11 support for NVIDIA Nemotron-H MoE
+ * (nvidia/Nemotron-Labs-Cascade-3-30B-A3B, general.architecture = nemotron_h_moe).
+ *
+ * Hybrid 52-layer architecture:
+ *   - 23 Mamba-2 SSM layers ('M'): causal conv1d + selective scan + grouped gated RMSNorm
+ *   - 23 Sparse MoE layers  ('E'): 128 routed experts (top-6, ReLU2, sigmoid + e_score_correction_bias)
+ *                                  + 1 shared expert (ReLU2, non-gated)
+ *   -  6 GQA Attention layers ('*'): 32 Q heads, 2 KV heads, head_dim=128, partial RoPE (rope_dim=84)
+ *
+ * Verified against Cha0tikdxv/Nemotron-Labs-Cascade-3-30B-A3B-Q4_K_M-GGUF tensor layout.
+ */
+#ifndef TRIPI_NEMOTRON_H_H
+#define TRIPI_NEMOTRON_H_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "tripi_gguf.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define TRIPI_NH_MAX_LAYERS 128
+#define TRIPI_NH_MAX_TOOL_PARAMS 16
+#define TRIPI_NH_MAX_TOOL_CALLS  8
+
+/* Hybrid layer types in nemotron_h_moe */
+typedef enum {
+    TRIPI_NH_LAYER_MAMBA2 = 0, /* 'M' - Mamba-2 SSM block */
+    TRIPI_NH_LAYER_MOE    = 1, /* 'E' - Sparse ReLU2 MoE + shared expert block */
+    TRIPI_NH_LAYER_ATTN   = 2, /* '*' - Partial-RoPE GQA attention block (no FFN) */
+} TriPiNemotronHLayerType;
+
+/* KV cache storage precision for the Attention ('*') layers */
+typedef enum {
+    TRIPI_NH_KV_F16  = 0, /* IEEE 754 binary16 (default) */
+    TRIPI_NH_KV_Q8_0 = 1, /* Symmetric block-32 Q8_0 quantization */
+    TRIPI_NH_KV_F32  = 2, /* Full FP32 (reference / highest precision) */
+} TriPiNemotronHKvType;
+
+typedef struct {
+    int32_t n_layers;
+    int32_t hidden_size;
+    int32_t vocab_size;
+    int32_t max_context;
+    float   rms_norm_eps;
+
+    /* GQA Attention parameters ('*' layers) */
+    int32_t n_heads;
+    int32_t n_kv_heads;
+    int32_t head_dim;
+    int32_t rope_dim;
+    float   rope_theta;
+
+    /* Mamba-2 SSM parameters ('M' layers) */
+    int32_t ssm_conv_kernel;
+    int32_t ssm_state_size;
+    int32_t ssm_n_groups;
+    int32_t ssm_inner_size;
+    int32_t ssm_n_heads;      /* nemotron_h_moe.ssm.time_step_rank */
+    int32_t ssm_head_dim;     /* ssm_inner_size / ssm_n_heads */
+    float   ssm_dt_min;       /* <= 0 disables lower clamp beyond softplus */
+    float   ssm_dt_max;       /* <= 0 disables upper clamp */
+
+    /* Sparse MoE parameters ('E' layers) */
+    int32_t n_experts;
+    int32_t n_experts_used;
+    int32_t moe_ff_size;
+    int32_t shared_ff_size;
+    int32_t n_shared_experts;
+    bool    norm_topk_prob;
+    float   routed_scaling_factor;
+
+    /* Per-layer hybrid pattern */
+    TriPiNemotronHLayerType layer_types[TRIPI_NH_MAX_LAYERS];
+    int32_t n_mamba_layers;
+    int32_t n_moe_layers;
+    int32_t n_attn_layers;
+} TriPiNemotronHConfig;
+
+typedef struct {
+    int32_t              max_seq_len; /* 0 -> default 8192 */
+    int32_t              n_threads;   /* <= 1 -> single-threaded */
+    TriPiNemotronHKvType kv_type;     /* default TRIPI_NH_KV_F16 */
+    int32_t              chunk_size;  /* prefill chunk size; 0 -> default 128 */
+} TriPiNemotronHOpts;
+
+typedef struct {
+    uint64_t tokens_prefilled;
+    uint64_t tokens_decoded;
+    double   prefill_s;
+    double   decode_s;
+    size_t   ssm_state_bytes;
+    size_t   kv_cache_bytes;
+} TriPiNemotronHStats;
+
+typedef struct TriPiNemotronH      TriPiNemotronH;
+typedef struct TriPiNemotronHState TriPiNemotronHState;
+
+/* Populate default config for nvidia/Nemotron-Labs-Cascade-3-30B-A3B. */
+void tripi_nh_config_cascade3_default(TriPiNemotronHConfig *cfg);
+
+/* Auto-detect per-layer types ('M', 'E', '*') from GGUF arrays and/or hybrid_override_pattern.
+ * Priority: pattern_opt (if non-NULL and length == n_layers), else kv_heads[i] > 0 -> '*',
+ * ff_lens[i] > 0 -> 'E', otherwise -> 'M'. Returns 0 on success, <0 on invalid input. */
+int tripi_nh_detect_layer_types(
+    const int32_t *ff_lens,
+    const int32_t *kv_heads,
+    int32_t n_layers,
+    const char *pattern_opt,
+    TriPiNemotronHLayerType *out_types
+);
+
+/* Extract TriPiNemotronHConfig from an open GGUF file (architecture == "nemotron_h_moe"). */
+int tripi_nh_config_from_gguf(
+    const TriPiGguf *g,
+    TriPiNemotronHConfig *cfg,
+    char *err_buf,
+    size_t err_cap
+);
+
+/* Open a GGUF-backed Nemotron-H MoE model for native CPU inference. */
+TriPiNemotronH *tripi_nh_open_gguf(
+    const TriPiGguf *g,
+    const TriPiNemotronHOpts *opts,
+    char *err_buf,
+    size_t err_cap
+);
+
+/* Create a self-contained synthetic FP32 Nemotron-H MoE model with deterministic
+ * seeded weights (for unit tests and prefill/decode parity verification). */
+TriPiNemotronH *tripi_nh_create_synthetic(
+    const TriPiNemotronHConfig *cfg,
+    const TriPiNemotronHOpts *opts,
+    uint64_t seed,
+    char *err_buf,
+    size_t err_cap
+);
+
+void tripi_nh_close(TriPiNemotronH *m);
+
+const TriPiNemotronHConfig *tripi_nh_config(const TriPiNemotronH *m);
+void    tripi_nh_stats(const TriPiNemotronH *m, TriPiNemotronHStats *out);
+int32_t tripi_nh_pos(const TriPiNemotronH *m);
+
+/* Reset all Mamba-2 conv/SSM states and Attention KV caches to position 0. */
+void tripi_nh_reset(TriPiNemotronH *m);
+
+/* Save / restore full recurrent + KV cache state (checkpointing). */
+TriPiNemotronHState *tripi_nh_state_save(const TriPiNemotronH *m);
+int  tripi_nh_state_restore(TriPiNemotronH *m, const TriPiNemotronHState *st);
+void tripi_nh_state_free(TriPiNemotronHState *st);
+
+/* Prefill n_tokens starting from current position.
+ * If out_logits_opt != NULL, writes [vocab_size] FP32 logits for the last token.
+ * If out_argmax_opt != NULL, writes the argmax token ID for the last token. */
+int tripi_nh_prefill(
+    TriPiNemotronH *m,
+    const int32_t *tokens,
+    int32_t n_tokens,
+    float *out_logits_opt,
+    int32_t *out_argmax_opt
+);
+
+/* Single-token M=1 decode step. */
+int tripi_nh_decode_step(
+    TriPiNemotronH *m,
+    int32_t token,
+    float *out_logits_opt,
+    int32_t *out_argmax_opt
+);
+
+/* ============================================================================
+ * Exported low-level math kernels (also directly unit-tested)
+ * ============================================================================ */
+
+void tripi_nh_rms_norm(
+    float *out,
+    const float *x,
+    const float *w,
+    int32_t n,
+    float eps
+);
+
+/* Grouped gated RMSNorm (MambaRMSNormGated with norm_before_gate = false):
+ *   g_i = y_i * silu(z_i), then per-group RMSNorm over (inner_size / n_groups) * w_i. */
+void tripi_nh_gated_rms_norm_grouped(
+    float *out,
+    const float *y,
+    const float *z,
+    const float *w,
+    int32_t inner_size,
+    int32_t n_groups,
+    float eps
+);
+
+/* Causal 1D depthwise conv step + SiLU activation.
+ * conv_state layout: [(d_conv - 1), conv_dim] (oldest row first, updated in place).
+ * conv_w layout:     [conv_dim, d_conv] (GGUF blk.l.ssm_conv1d.weight [ne0=d_conv, ne1=conv_dim]).
+ * conv_b layout:     [conv_dim] (may be NULL). */
+void tripi_nh_mamba2_conv1d_step(
+    float *xbc_out,
+    float *conv_state,
+    const float *xbc_in,
+    const float *conv_w,
+    const float *conv_b,
+    int32_t conv_dim,
+    int32_t d_conv
+);
+
+/* Mamba-2 selective scan single-step recurrence across all heads.
+ * ssm_state layout: [n_heads, head_dim, state_size] (updated in place).
+ * ssm_a layout:     [n_heads] (stored as negative A = -exp(A_log), per llama.cpp GGUF).
+ * ssm_d layout:     [n_heads] (skip connection D).
+ * dt_bias layout:   [n_heads] (may be NULL). */
+void tripi_nh_mamba2_ssm_step(
+    float *y_out,
+    float *ssm_state,
+    const float *x,
+    const float *B,
+    const float *C,
+    const float *dt_raw,
+    const float *dt_bias,
+    const float *ssm_a,
+    const float *ssm_d,
+    int32_t n_heads,
+    int32_t head_dim,
+    int32_t state_size,
+    int32_t n_groups,
+    float dt_min,
+    float dt_max
+);
+
+/* Sigmoid MoE router with e_score_correction_bias, top-k selection, optional
+ * norm_topk_prob (w /= sum(w) + 1e-20), and routed_scaling_factor. */
+void tripi_nh_moe_route_sigmoid(
+    const float *logits,
+    const float *e_score_bias,
+    int32_t n_experts,
+    int32_t top_k,
+    bool norm_topk_prob,
+    float scaling_factor,
+    int32_t *out_indices,
+    float *out_weights
+);
+
+/* Squared ReLU in-place: x[i] = max(0, x[i])^2 */
+void tripi_nh_relu2_inplace(float *x, int32_t n);
+
+/* Partial NeoX (split-half) RoPE applied to first rope_dim of each head;
+ * dimensions [rope_dim .. head_dim) remain untouched. */
+void tripi_nh_apply_partial_rope(
+    float *vec,
+    int32_t n_heads,
+    int32_t head_dim,
+    int32_t rope_dim,
+    int32_t pos,
+    float rope_theta
+);
+
+/* Reference FP32 GQA attention step for a single query position over [0 .. seq_len-1].
+ * q: [n_heads, head_dim], k_cache/v_cache: [seq_len, n_kv_heads, head_dim], out: [n_heads, head_dim]. */
+void tripi_nh_gqa_attn_step(
+    float *out,
+    const float *q,
+    const float *k_cache,
+    const float *v_cache,
+    int32_t seq_len,
+    int32_t n_heads,
+    int32_t n_kv_heads,
+    int32_t head_dim
+);
+
+/* ============================================================================
+ * Cascade-3 Chat Template, <think>, and <tool_call> XML Parser Helpers
+ * ============================================================================ */
+
+typedef struct {
+    const char *role;    /* "system", "user", "assistant", "tool" */
+    const char *content;
+} TriPiNhChatMsg;
+
+typedef struct {
+    char name[128];
+    char value[1024];
+} TriPiNhToolParam;
+
+typedef struct {
+    char             function_name[128];
+    TriPiNhToolParam params[TRIPI_NH_MAX_TOOL_PARAMS];
+    int32_t          n_params;
+} TriPiNhToolCall;
+
+typedef struct {
+    char           *thinking;
+    size_t          thinking_len;
+    char           *content;
+    size_t          content_len;
+    TriPiNhToolCall tool_calls[TRIPI_NH_MAX_TOOL_CALLS];
+    int32_t         n_tool_calls;
+    bool            has_unclosed_think;
+    bool            has_unclosed_tool_call;
+} TriPiNhParsedResponse;
+
+/* Format Cascade-3 chat prompt using <|im_start|>/<|im_end|> markers.
+ * Returns number of bytes written (excluding NUL), or <0 if buffer too small / error. */
+int tripi_nh_format_chat(
+    const TriPiNhChatMsg *msgs,
+    int32_t n_msgs,
+    const char *tools_xml_opt,
+    bool enable_thinking,
+    bool add_generation_prompt,
+    char *out_buf,
+    size_t out_cap
+);
+
+/* Parse assistant output containing optional <think>...</think> and
+ * <tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>\n</function>\n</tool_call> blocks. */
+int  tripi_nh_parse_response(const char *text, TriPiNhParsedResponse *out);
+void tripi_nh_parsed_response_free(TriPiNhParsedResponse *out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* TRIPI_NEMOTRON_H_H */

@@ -7,7 +7,16 @@
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
+#if defined(TRIPI_QUANT_USE_COMMON) && !defined(TRIPI_QUANT_COMMON_IMPL)
+#include "tripi_quant_common.h"
+#else
+#if defined(TRIPI_QUANT_COMMON_IMPL)
+#define TRIPI_QTAB_LINK
+#else
+#define TRIPI_QTAB_LINK static
+#endif
 #include "tripi_iq2_tables.inc"
+#endif
 
 #define TRIPI_GGML_F32     0
 #define TRIPI_GGML_F16     1
@@ -586,7 +595,7 @@ static inline float tripi_dot_q3k_q8k_1row(const uint8_t * restrict w, const Tri
             for (int j = 0; j < 4; j++) {
                 const uint8x16_t vm = vdupq_n_u8(mbit);
                 for (int half = 0; half < 2; half++) {
-                    uint8x16_t qv = vandq_u8(vshrq_n_u8(vld1q_u8(qsn + half * 16), shift), m2);
+                    uint8x16_t qv = vandq_u8(vshlq_u8(vld1q_u8(qsn + half * 16), vdupq_n_s8((int8_t)(-shift))), m2);
                     uint8x16_t hv = vtstq_u8(vld1q_u8(hm + half * 16), vm);
                     int8x16_t sub4 = vreinterpretq_s8_u8(vbicq_u8(vreinterpretq_u8_s8(v4), hv));
                     int8x16_t wv = vsubq_s8(vreinterpretq_s8_u8(qv), sub4);
@@ -846,7 +855,7 @@ static inline void tripi_gemm_q3k_m8(
             for (int j = 0; j < 4; j++) {
                 const uint8x16_t vm = vdupq_n_u8(mbit);
                 for (int half = 0; half < 2; half++) {
-                    uint8x16_t qv = vandq_u8(vshrq_n_u8(vld1q_u8(qsn + half * 16), shift), m2);
+                    uint8x16_t qv = vandq_u8(vshlq_u8(vld1q_u8(qsn + half * 16), vdupq_n_s8((int8_t)(-shift))), m2);
                     uint8x16_t hv = vtstq_u8(vld1q_u8(hm + half * 16), vm);
                     int8x16_t wv = vsubq_s8(vreinterpretq_s8_u8(qv), vreinterpretq_s8_u8(vbicq_u8(vreinterpretq_u8_s8(v4), hv)));
                     const int32_t sc = (int32_t)(scales[is++] - 32);
@@ -969,7 +978,12 @@ static inline void tripi_gemm_q6k_m8(
 // ============================================================================
 // Exact single-row dequantization (for embedding table lookup)
 // ============================================================================
+#if !defined(TRIPI_QUANT_USE_COMMON) || defined(TRIPI_QUANT_COMMON_IMPL)
+#if defined(TRIPI_QUANT_COMMON_IMPL)
+void tripi_dequant_row(const uint8_t * restrict w_row, int ggml_type, int K, float * restrict out) {
+#else
 static inline void tripi_dequant_row(const uint8_t * restrict w_row, int ggml_type, int K, float * restrict out) {
+#endif
     if (ggml_type == TRIPI_GGML_F32) {
         memcpy(out, w_row, (size_t)K * sizeof(float));
         return;
@@ -1415,6 +1429,7 @@ static inline void tripi_dequant_row(const uint8_t * restrict w_row, int ggml_ty
         return;
     }
 }
+#endif /* !TRIPI_QUANT_USE_COMMON || TRIPI_QUANT_COMMON_IMPL */
 
 #ifndef TRIPI_FMT_Q3K_FAST
 #define TRIPI_FMT_Q3K_FAST 104
@@ -1457,7 +1472,12 @@ static inline int tripi_ggml_row_type_supported(int ggml_type, int K) {
     return (K % be) == 0 ? 1 : 0;
 }
 
+#if !defined(TRIPI_QUANT_USE_COMMON) || defined(TRIPI_QUANT_COMMON_IMPL)
+#if defined(TRIPI_QUANT_COMMON_IMPL)
+size_t tripi_ggml_row_bytes(int ggml_type, int K) {
+#else
 static inline size_t tripi_ggml_row_bytes(int ggml_type, int K) {
+#endif
     switch (ggml_type) {
         case TRIPI_GGML_F32:     return (size_t)K * 4;
         case TRIPI_GGML_F16:     return (size_t)K * 2;
@@ -1489,6 +1509,7 @@ static inline size_t tripi_ggml_row_bytes(int ggml_type, int K) {
         default: return 0;
     }
 }
+#endif /* !TRIPI_QUANT_USE_COMMON || TRIPI_QUANT_COMMON_IMPL */
 
 // ============================================================================
 // Q5_K (176 B / 256 weights): 1-row, 4-row, and M=8 batched SDOT (Qwen3.5!)
@@ -2238,8 +2259,14 @@ static inline void tripi_gemm_iq2xs_m8(
 // ============================================================================
 // IQ1_M (56 B / 256 weights) & lossless IQ1M_FAST (304 B / 4x256 = 2.375 bpw)
 // ============================================================================
+#if !defined(TRIPI_QUANT_USE_COMMON) || defined(TRIPI_QUANT_COMMON_IMPL)
+#if defined(TRIPI_QUANT_COMMON_IMPL)
+uint64_t tripi_iq1m_grid_w[4096] __attribute__((aligned(64)));
+int32_t  tripi_iq1m_sc2_lut[64][2] __attribute__((aligned(64)));
+#else
 static uint64_t tripi_iq1m_grid_w[4096] __attribute__((aligned(64)));
 static int32_t  tripi_iq1m_sc2_lut[64][2] __attribute__((aligned(64)));
+#endif
 
 static __attribute__((constructor)) void tripi_iq1m_init_tables(void) {
     for (int i = 0; i < 2048; i++) {
@@ -2261,6 +2288,7 @@ static __attribute__((constructor)) void tripi_iq1m_init_tables(void) {
         tripi_iq1m_sc2_lut[i][1] = 1 + 2 * ((i >> 3) & 7);
     }
 }
+#endif /* !TRIPI_QUANT_USE_COMMON || TRIPI_QUANT_COMMON_IMPL */
 
 static inline void tripi_iq1m_unpack64(
     const uint8_t * restrict qs, const uint8_t * restrict qh, uint16_t sc_word,

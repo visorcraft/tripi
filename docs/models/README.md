@@ -36,3 +36,11 @@ Rates are in tokens per second (`*` = lossless speculative verification, `GeoMea
 | [Qwen3.8-Flash-Next](qwen3.8-flash-next.md) | 2-shard GGUF `GSQ-RCO-Q2_0` + `.tstream` | **`15.02`** (`16.65` best) | `34.51 s` | **`7.33`** (`tg64`) | `5.53 GiB` (`14 GiB` cache) | A520 NVMe `io_uring` (`--prefetch-mode 4`) + `Q8_0` KV |
 | [gpt-oss-120b](gpt-oss-120b.md) | GGUF `MXFP4` + `.tstream` | **`12.58`** (`13.01` best) | `40.73 s` | **`4.67`** (`tg64`) | `15.19 GiB` (`14 GiB` cache) | A520 NVMe `io_uring` (`--prefetch-mode 2`) plain |
 | [Anima-Gem-2.9B](anima-gem-2.9b.md) | SafeTensors `Q4_t` / `Q8_0` -> `TNPU0005` | `1.39 s` text | `19.96 s/step` (`512x512`) | **`580.5 s`** 28-step (`7.51 s` VAE) | `1.13 + 0.16 GiB` (`3.46 GiB` HWM) | `TNPU0005` + `8x A720` `Q4_t` (`--sampler dpmpp2m`) |
+
+## Newly Added Open-Weight Model Guides (Pending CIX P1 Board Scoreboard Run)
+
+| Model | Architecture / Format | License | Guide |
+| :--- | :--- | :--- | :--- |
+| **PrismML Bonsai 2 (2B / 4B / 9B) Vision** | `qwen35` + `qwen3vl_merger` (`mmproj-Q8_0` / `BF16`, Hadamard `bs=512`/`4096`) | Apache 2.0 | [bonsai-2-vision.md](bonsai-2-vision.md) |
+| **NVIDIA Nemotron-Labs-Cascade-3-30B-A3B** | `nemotron_h_moe` (52L: 23 Mamba-2 + 23 ReLU² MoE `128x6` + 6 GQA Attn) | OpenMDW 1.1 | [nemotron-cascade-3-30b-a3b.md](nemotron-cascade-3-30b-a3b.md) |
+| **Ideogram 4 (9.3B Single-Stream DiT)** | 34L Single-Stream DiT + 13L Qwen3-VL-8B + FLUX.2 32-ch VAE (FP8 / NF4 / GGUF) | Ideogram Non-Commercial (weights, gated HF) / Apache 2.0 (code) | [ideogram-4.md](ideogram-4.md) |

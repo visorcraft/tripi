@@ -80,6 +80,32 @@ typedef struct {
     bool                active;
 } GpuHeadState;
 
+/* Optional Mali-G720 GPU M=1 Shared-Expert Bank loaded dynamically from libtripi_cix.so (W3a/W5b) */
+typedef int      (*cix_shared_bank_init_fn)(const char *, uint32_t, uint32_t, uint32_t, uint32_t);
+typedef int      (*cix_shared_bank_init_owned_fn)(const char *, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t *);
+typedef int      (*cix_shared_bank_set_f32s_fn)(uint32_t, const int8_t *, const float *,
+                                                const int8_t *, const float *,
+                                                const int8_t *, const float *, const float *);
+typedef int      (*cix_shared_bank_submit_fn)(int, const float *, int);
+typedef int      (*cix_shared_bank_wait_add_fn)(int, float *);
+typedef void     (*cix_shared_bank_free_fn)(void);
+typedef uint64_t (*cix_shared_bank_owner_fn)(void);
+typedef void     (*cix_shared_bank_free_owned_fn)(uint64_t);
+
+typedef struct {
+    void                         *dl;
+    cix_shared_bank_init_fn       bank_init;
+    cix_shared_bank_init_owned_fn bank_init_owned;
+    cix_shared_bank_set_f32s_fn   bank_set_layer_f32s;
+    cix_shared_bank_submit_fn     bank_submit;
+    cix_shared_bank_wait_add_fn   bank_wait_add;
+    cix_shared_bank_free_fn       bank_free;
+    cix_shared_bank_owner_fn      bank_owner;
+    cix_shared_bank_free_owned_fn bank_free_owned;
+    uint64_t                      owner_token;
+    bool                          active;
+} GpuSharedState;
+
 struct TriPiEngine {
     TriPiEngineConfig  cfg;
     TriPiEngineInfo    info;
@@ -94,6 +120,7 @@ struct TriPiEngine {
     int                n_stream_fds;
     KeepList           keep;
     GpuHeadState       gpu_head;
+    GpuSharedState     gpu_shared;
     TriPiNpuMoe       *npu_runner; /* Direct-C /dev/aipu Zhouyi V3 NPU runner */
     bool               npu_owned;
     TriPiDense27BRunner *dense27b_runner;
@@ -174,7 +201,36 @@ struct TriPiEngine {
     float             *spec_hall;    /* [17 * H] */
     TriPiLoraAdapter  *lora;         /* optional runtime PEFT LoRA adapter (must outlive tripi_v2_moe_free) */
     TriPiSpecGateStats spec_gate;    /* speculation auto-gate aggregate (W1); never reset per request */
+
+    /* R7: model registry descriptor, coarse backend ops facade, and typed resolved config */
+    const TriPiArchDescriptor *arch_desc;
+    const TriPiBackendOps     *ops;
+    void                      *ops_ctx;
+    TriPiResolvedConfig        resolved_cfg;
+
+    /* R1: per-instance v2 & CIX drafter backend contexts */
+    TriPiV2DenseCtx           *v2_dense_ctx;
+    TriPiV2MoeCtx             *v2_moe_ctx;
+    TriPiV2Q4Ctx              *v2_q4_ctx;
+    TriPiV2GptOssCtx          *v2_gptoss_ctx;
+    void                      *cix_dflash2_ctx;
+    void                     *(*cix_df_bind)(void *);
+    void                      (*cix_df_destroy)(void *);
+    void                      *cix_zaya_ctx;
+    void                     *(*cix_zd_bind)(void *);
+    void                      (*cix_zd_destroy)(void *);
+    bool                       owns_v2_pool_ref;
 };
+
+static inline void tripi_eng_bind_ctx(const TriPiEngine *eng) {
+    if (!eng) return;
+    if (eng->v2_dense_ctx)  (void)tripi_v2_dense_ctx_bind(eng->v2_dense_ctx);
+    if (eng->v2_moe_ctx)    (void)tripi_v2_moe_ctx_bind(eng->v2_moe_ctx);
+    if (eng->v2_q4_ctx)     (void)tripi_v2_q4_ctx_bind(eng->v2_q4_ctx);
+    if (eng->v2_gptoss_ctx) (void)tripi_v2_gptoss_ctx_bind(eng->v2_gptoss_ctx);
+    if (eng->cix_dflash2_ctx && eng->cix_df_bind) (void)eng->cix_df_bind(eng->cix_dflash2_ctx);
+    if (eng->cix_zaya_ctx && eng->cix_zd_bind)    (void)eng->cix_zd_bind(eng->cix_zaya_ctx);
+}
 
 /* Core helpers (tripi_engine_c.c) */
 void        tripi_eng_keep_add(KeepList *kl, void *p);
@@ -184,6 +240,8 @@ const char *tripi_eng_keep_strdup(KeepList *kl, const char *s);
 /* Backend policy, cache discovery & lazy initialization (tripi_engine_backend.c) */
 bool tripi_eng_gpu_head_wants_q4(const TriPiGgufTensor *out_t, bool has_q4_fn);
 int  tripi_eng_init_gpu_head(TriPiEngine *eng, const TriPiGgufTensor *out_t, float frac);
+int  tripi_eng_init_gpu_shared(TriPiEngine *eng);
+void tripi_eng_free_gpu_shared(TriPiEngine *eng);
 bool tripi_eng_arch_supports_tnpu_moe(const char *arch);
 int  tripi_eng_validate_npu_manifest(const TriPiEngine *eng, const char *npu_dir);
 int  tripi_eng_attach_npu_internal(TriPiEngine *eng, TriPiNpuMoe *npu, bool take_ownership);

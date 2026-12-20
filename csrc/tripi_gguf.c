@@ -378,19 +378,27 @@ static int parse_shard(TriPiGguf *g, int sidx, int parse_meta) {
     }
 
     uint64_t data_off = ((r.off + align - 1) / align) * align;
+    if (g->n_tensors > t_start && data_off > sh->size) return -1;
     for (uint64_t i = t_start; i < g->n_tensors; i++) {
         TriPiGgufTensor *t = &g->tensors[i];
+        if (t->file_off > UINT64_MAX - data_off) return -1;
         t->file_off += data_off;
         uint32_t be = 1, bb = 0;
         if (tripi_ggml_type_info(t->ggml_type, NULL, &be, &bb) == 0 && be > 0) {
             uint64_t ne = 1;
-            for (uint32_t d = 0; d < t->ndims; d++) ne *= t->dims[d];
-            t->nbytes    = (ne / be) * bb;
+            for (uint32_t d = 0; d < t->ndims; d++) {
+                if (t->dims[d] > 0 && ne > UINT64_MAX / t->dims[d]) return -1;
+                ne *= t->dims[d];
+            }
+            uint64_t nblk = ne / be;
+            if (bb > 0 && nblk > UINT64_MAX / bb) return -1;
+            t->nbytes    = nblk * bb;
             t->row_bytes = (t->ndims > 0) ? ((t->dims[0] / be) * bb) : 0;
         }
-        if (t->file_off <= sh->size) {
-            t->ptr = sh->map + t->file_off;
+        if (t->file_off > sh->size || t->nbytes > sh->size - t->file_off) {
+            return -1;
         }
+        t->ptr = sh->map + t->file_off;
     }
     return 0;
 }

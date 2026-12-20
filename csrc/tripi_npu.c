@@ -4,239 +4,50 @@
 #define _GNU_SOURCE
 
 #include "tripi_npu.h"
+#include "tripi_npu_core.h"
 #include "tripi_hash.h"
 
 #include <errno.h>
 #include <fcntl.h>
-#include <linux/ioctl.h>
-#include <linux/types.h>
 #include <math.h>
-#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include "tripi_cpu_topo.h"
 
-/* ============================================================================
- * Arm China Zhouyi V3 /dev/aipu Linux Kernel UAPI (armchina_aipu.h)
- * ============================================================================ */
-#define AIPU_ISA_VERSION_ZHOUYI_V3 5u
-/* Sky1 aipu.ko selects the software queue from QOS_SLOW and hardware TSM
- * priority from QOS_FAST. Set exactly one QoS bit (0 splits software/HW queues).
- * SLOW selects normal queue priority without requesting a clock change. */
-#define AIPU_JOB_EXEC_FLAG_QOS_SLOW    (1u << 1)
-#define AIPU_JOB_EXEC_FLAG_MULTI_GROUP (1u << 4)
-#define AIPU_JOB_STATE_DONE            0x1u
-#define AIPU_WBUF_MMAP_CACHED          (1ULL << 35)
-#define AIPU_ASID_WR                   (1ULL << 5)
-#define AIPU_ASID_RD                   (1ULL << 6)
+/* Thin aliases to the single unified NpuDev core in csrc/tripi_npu_core.c (R5) */
+#define mono_sec()                   tripi_npu_dev_mono_sec(NULL)
+#define pread_exact                  tripi_npu_pread_exact
+#define dev_pa_in_asid0              tripi_npu_dev_pa_in_asid0
+#define dev_open_aipu                tripi_npu_dev_open
+#define dev_close_aipu               tripi_npu_dev_close
+#define dev_cache_invalidate         tripi_npu_dev_cache_invalidate
+#define dev_req_buf                  tripi_npu_dev_req_buf
+#define dev_map_all_pinned           tripi_npu_dev_map_all_pinned
+#define dev_alloc_and_reloc_dir      tripi_npu_dev_alloc_and_reloc_dir
+#define dev_slot_map                 tripi_npu_dev_slot_map
+#define dev_submit_and_wait          tripi_npu_dev_submit_and_wait
 
-#define TRIPI_TCB_LEN      128u
-#define TRIPI_GM_WINDOW    (4u << 20)
-#define TRIPI_LOAD_OVERHANG 16u
-#define TRIPI_PAGE_BYTES   4096u
-
-struct aipu_cluster_cap {
-    __u32 core_cnt;
-    __u32 en_core_cnt;
-    __u32 tec_cnt;
-};
-
-struct aipu_partition_cap {
-    __u32 id;
-    __u32 arch;
-    __u32 version;
-    __u32 config;
-    struct {
-        __u64 reg_base;
-    } info;
-    __u32 cluster_cnt;
-    struct aipu_cluster_cap clusters[8];
-};
-
-struct aipu_cap {
-    __u32 partition_cnt;
-    __u32 asid_cnt;
-    __u64 asid_base[4];
-    __u32 is_homogeneous;
-    __u64 dtcm_base;
-    __u32 dtcm_size;
-    __u32 gm0_size;
-    __u32 gm1_size;
-    struct aipu_partition_cap partition_cap;
-};
-
-struct aipu_buf_desc {
-    __u64 pa;
-    __u64 dev_offset;
-    __u64 bytes;
-    __u64 exec_id;
-    __u8  region;
-    __u8  asid;
-};
-
-struct aipu_buf_request {
-    __u64 bytes;
-    __u64 exec_id;
-    __u64 reserve_iova_size;
-    __u32 align_in_page;
-    __u32 data_type;
-    __u8  region;
-    __u8  asid;
-    __u8  alloc_mode;
-    struct aipu_buf_desc desc;
-};
-
-struct aipu_job_desc {
-    __u32 is_defer_run;
-    __u32 version_compatible;
-    __u32 core_id;
-    __u32 partition_id;
-    __u32 do_trigger;
-    __u32 aipu_arch;
-    __u32 aipu_version;
-    __u32 aipu_config;
-    __u32 start_pc_addr;
-    __u32 intr_handler_addr;
-    __u32 data_0_addr;
-    __u32 data_1_addr;
-    __u64 job_id;
-    __u32 enable_prof;
-    __s64 profile_fd;
-    __u64 profile_pa;
-    __u32 profile_sz;
-    __u32 enable_poll_opt;
-    __u32 exec_flag;
-    __u32 dtcm_size_kb;
-    __u64 head_tcb_pa;
-    __u64 first_task_tcb_pa;
-    __u64 last_task_tcb_pa;
-    __u64 tail_tcb_pa;
-    __u32 is_coredump_en;
-    __u64 asid0_base;
-};
-
-struct aipu_job_status_desc {
-    __u64 job_id;
-    __u32 thread_id;
-    __u32 state;
-    struct {
-        __u64 tick_counter;
-        __s64 execution_time_ns;
-        __u32 rdata_tot_msb;
-        __u32 rdata_tot_lsb;
-        __u32 wdata_tot_msb;
-        __u32 wdata_tot_lsb;
-        __u32 tot_cycle_msb;
-        __u32 tot_cycle_lsb;
-    } pdata;
-};
-
-struct aipu_job_status_query {
-    __u32 max_cnt;
-    __u32 of_this_thread;
-    struct aipu_job_status_desc *status;
-    __u32 poll_cnt;
-};
-
-struct aipu_wbuf_req {
-    __u64 bytes;
-    __u64 id;
-    __u64 mmap_offset;
-};
-
-struct aipu_slot_req {
-    __u64 bytes;
-    __u64 id;
-    __u64 pa;
-};
-
-struct aipu_slot_map {
-    __u64 slot_id;
-    __u64 wbuf_id;
-    __u64 offset;
-    __u64 bytes;
-};
-
-/* Custom single-ioctl wait extension present in our Sky1 Zhouyi V3 KMD */
-#define AIPU_IOCTL_WAIT_STATUS      0xC0284123UL
-#define AIPU_WAIT_FLAG_OF_THIS_THR  (1u << 0)
-#define AIPU_WAIT_FLAG_BUSY_POLL    (1u << 1)
-
-struct aipu_wait_status {
-    __u64 job_id;
-    __u64 timeout_ns;
-    __u64 statuses;
-    __u32 max_count;
-    __u32 completed_count;
-    __u32 flags;
-    __u32 reserved;
-};
-
-#define AIPU_IOCTL_MAGIC 'A'
-#define AIPU_IOCTL_QUERY_CAP         _IOR(AIPU_IOCTL_MAGIC,  0, struct aipu_cap)
-#define AIPU_IOCTL_REQ_BUF           _IOWR(AIPU_IOCTL_MAGIC, 2, struct aipu_buf_request)
-#define AIPU_IOCTL_FREE_BUF          _IOW(AIPU_IOCTL_MAGIC,  3, struct aipu_buf_desc)
-#define AIPU_IOCTL_SCHEDULE_JOB      _IOW(AIPU_IOCTL_MAGIC,  6, struct aipu_job_desc)
-#define AIPU_IOCTL_QUERY_STATUS      _IOWR(AIPU_IOCTL_MAGIC, 7, struct aipu_job_status_query)
-#define AIPU_IOCTL_ALLOC_GRID_ID     _IOR(AIPU_IOCTL_MAGIC, 21, int)
-#define AIPU_IOCTL_BUF_CACHE_INVALID _IOW(AIPU_IOCTL_MAGIC, 24, struct aipu_buf_desc)
-#define AIPU_IOCTL_WBUF_ALLOC        _IOWR(AIPU_IOCTL_MAGIC, 30, struct aipu_wbuf_req)
-#define AIPU_IOCTL_WBUF_FREE         _IOW(AIPU_IOCTL_MAGIC,  31, __u64)
-#define AIPU_IOCTL_SLOT_ALLOC        _IOWR(AIPU_IOCTL_MAGIC, 32, struct aipu_slot_req)
-#define AIPU_IOCTL_SLOT_FREE         _IOW(AIPU_IOCTL_MAGIC,  33, __u64)
-#define AIPU_IOCTL_SLOT_MAP          _IOW(AIPU_IOCTL_MAGIC,  34, struct aipu_slot_map)
-
-static double mono_sec(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+static void npu_copy_telemetry(const NpuDev *d, TriPiNpuTelemetry *out) {
+    if (!d || !out) return;
+    TriPiNpuCoreTelemetry t;
+    tripi_npu_dev_get_telemetry(d, &t);
+    out->exposed_wait_s        = t.exposed_wait_s;
+    out->map_time_s            = t.map_time_s;
+    out->cold_to_ready_s       = t.cold_to_ready_s;
+    out->jobs_submitted        = t.jobs_submitted;
+    out->jobs_completed        = t.jobs_completed;
+    out->pipelined_waves       = t.pipelined_waves;
+    out->max_inflight_observed = t.max_inflight_observed;
+    out->pipeline_enabled      = t.pipeline_enabled;
 }
-
-static inline uint64_t mapped_extent(uint64_t nbytes) {
-    uint64_t need = (nbytes ? nbytes : 1u) + TRIPI_LOAD_OVERHANG;
-    return (need + TRIPI_PAGE_BYTES - 1u) & ~(uint64_t)(TRIPI_PAGE_BYTES - 1u);
-}
-
-static int xioctl(int fd, unsigned long req, void *arg) {
-    int rc;
-    do {
-        rc = ioctl(fd, req, arg);
-    } while (rc < 0 && errno == EINTR);
-    return rc;
-}
-
-/* ============================================================================
- * Runtime Structs
- * ============================================================================ */
-typedef struct {
-    struct aipu_buf_desc desc;
-    void                *raw_va;
-    uint8_t             *va;       /* Logical base VA (aligned to 4 MiB for GM window) */
-    uint64_t             pa;       /* Logical base PA */
-    uint32_t             dev_addr; /* (uint32_t)(pa - asid0) */
-    uint64_t             nbytes;
-} NpuBuf;
-
-typedef struct {
-    uint64_t id;
-    uint64_t pa;
-    uint32_t dev_addr;
-} NpuSlot;
-
-typedef struct {
-    uint64_t id;
-    void    *va;
-    uint64_t bytes;
-} NpuWbuf;
 
 typedef enum {
     WTASK_NONE = 0,
@@ -246,235 +57,31 @@ typedef enum {
 } WorkerTaskKind;
 
 struct TriPiNpuMoe {
-    int        fd;
-    int        dma_lat_fd;
-    uint32_t   asid_cnt;
-    uint64_t   asid_base[4];
-    uint64_t   asid0;
-    uint32_t   isa_version;
-    uint32_t   grid_id;
-    uint64_t   next_job_id;
-    bool       use_wait_status;
-
+    NpuDev               dev;
     TriPiNpuBundleHeader hdr;
     TriPiNpuMoeInfo      info;
-    TriPiNpuMoeStats     stats;
 
-    NpuBuf            *bufs;
-    uint32_t           n_bufs;
-    TriPiNpuGraphDesc *graphs;
-    uint32_t           n_graphs;
-    TriPiNpuJobDesc   *jobs;
-    uint32_t           n_jobs;
+    TriPiNpuGraphDesc   *graphs;
+    uint32_t             n_graphs;
+    TriPiNpuJobDesc     *jobs;
+    uint32_t             n_jobs;
 
-    NpuSlot    slots[TRIPI_NPU_MAX_SLOTS];
-    int        slot_layer[TRIPI_NPU_MAX_SLOTS];
-    NpuWbuf   *wbufs;
-    int        n_wbufs;
-
-    /* Persistent cpu0-pinned submission worker */
-    pthread_t       worker;
-    bool            worker_started;
-    pthread_mutex_t mu;
-    pthread_cond_t  cv_go;
-    pthread_cond_t  cv_done;
-    WorkerTaskKind  task_kind;
-    int             task_layer;
-    int             task_bucket;
-    bool            busy;
-    bool            quarantined;
-    bool            dma_uncertain;
-    int             last_err;
-    int             sticky_err;
-    double          last_dt;
+    /* Persistent dedicated submission worker */
+    pthread_t            worker;
+    bool                 worker_started;
+    pthread_mutex_t      mu;
+    pthread_cond_t       cv_go;
+    pthread_cond_t       cv_done;
+    WorkerTaskKind       task_kind;
+    int                  task_layer;
+    int                  task_bucket;
+    bool                 busy;
+    int                  last_err;
+    double               last_dt;
 };
 
-/* ============================================================================
- * Low-Level /dev/aipu Operations
- * ============================================================================ */
-static bool npu_pa_in_asid0(const TriPiNpuMoe *npu, uint64_t pa, uint64_t bytes) {
-    if (pa < npu->asid0 || bytes == 0) return false;
-    uint64_t off = pa - npu->asid0;
-    if (off >= 0x100000000ULL) return false;
-    if (bytes > 0x100000000ULL - off) return false;
-    return true;
-}
-
-static int npu_req_buf(TriPiNpuMoe *npu, uint64_t nbytes, uint32_t data_type, bool is_gm, NpuBuf *out) {
-    memset(out, 0, sizeof(*out));
-    uint64_t req_bytes = is_gm ? mapped_extent(2u * TRIPI_GM_WINDOW) : mapped_extent(nbytes);
-    struct aipu_buf_request rq;
-    memset(&rq, 0, sizeof(rq));
-    rq.bytes         = req_bytes;
-    rq.align_in_page = 1;
-    rq.data_type     = data_type;
-    rq.region        = 0;
-    rq.asid          = 0;
-    if (xioctl(npu->fd, AIPU_IOCTL_REQ_BUF, &rq) < 0) {
-        fprintf(stderr, "[tripi_npu] REQ_BUF(%llu B, dt=%u) failed: %s\n",
-                (unsigned long long)req_bytes, data_type, strerror(errno));
-        return -1;
-    }
-    if (rq.desc.bytes == 0 || rq.desc.pa == 0 || !npu_pa_in_asid0(npu, rq.desc.pa, rq.desc.bytes)) {
-        fprintf(stderr, "[tripi_npu] REQ_BUF PA=0x%llx bytes=%llu outside ASID0 aperture (base=0x%llx)\n",
-                (unsigned long long)rq.desc.pa, (unsigned long long)rq.desc.bytes,
-                (unsigned long long)npu->asid0);
-        if (rq.desc.bytes > 0) xioctl(npu->fd, AIPU_IOCTL_FREE_BUF, &rq.desc);
-        return -1;
-    }
-    void *va = mmap(NULL, (size_t)rq.desc.bytes, PROT_READ | PROT_WRITE, MAP_SHARED,
-                    npu->fd, (off_t)rq.desc.dev_offset);
-    if (va == MAP_FAILED) {
-        fprintf(stderr, "[tripi_npu] mmap(REQ_BUF %llu B) failed: %s\n",
-                (unsigned long long)rq.desc.bytes, strerror(errno));
-        xioctl(npu->fd, AIPU_IOCTL_FREE_BUF, &rq.desc);
-        return -1;
-    }
-    out->desc   = rq.desc;
-    out->raw_va = va;
-    out->nbytes = nbytes;
-    if (is_gm) {
-        uint64_t aligned_pa = (rq.desc.pa + TRIPI_GM_WINDOW - 1u) & ~(uint64_t)(TRIPI_GM_WINDOW - 1u);
-        uint64_t off = aligned_pa - rq.desc.pa;
-        if (off + TRIPI_GM_WINDOW > rq.desc.bytes || !npu_pa_in_asid0(npu, aligned_pa, TRIPI_GM_WINDOW)) {
-            munmap(va, (size_t)rq.desc.bytes);
-            xioctl(npu->fd, AIPU_IOCTL_FREE_BUF, &rq.desc);
-            return -1;
-        }
-        out->pa       = aligned_pa;
-        out->va       = (uint8_t *)va + off;
-        out->dev_addr = (uint32_t)(aligned_pa - npu->asid0);
-        npu->stats.gm_window_bytes += rq.desc.bytes;
-    } else {
-        out->pa       = rq.desc.pa;
-        out->va       = (uint8_t *)va;
-        out->dev_addr = (uint32_t)(rq.desc.pa - npu->asid0);
-    }
-    npu->stats.dma_physical_bytes += rq.desc.bytes;
-    return 0;
-}
-
-static void npu_free_buf(TriPiNpuMoe *npu, NpuBuf *b) {
-    if (!b || !b->raw_va) return;
-    munmap(b->raw_va, (size_t)b->desc.bytes);
-    xioctl(npu->fd, AIPU_IOCTL_FREE_BUF, &b->desc);
-    memset(b, 0, sizeof(*b));
-}
-
-static int npu_slot_map(TriPiNpuMoe *npu, int layer) {
-    int par = layer % TRIPI_NPU_MAX_SLOTS;
-    if (npu->slot_layer[par] == layer) return 0;
-    double t0 = mono_sec();
-    struct aipu_slot_map sm;
-    memset(&sm, 0, sizeof(sm));
-    sm.slot_id = npu->slots[par].id;
-    sm.wbuf_id = npu->wbufs[layer].id;
-    sm.offset  = 0;
-    sm.bytes   = npu->hdr.pack_bytes;
-    if (xioctl(npu->fd, AIPU_IOCTL_SLOT_MAP, &sm) < 0) {
-        fprintf(stderr, "[tripi_npu] SLOT_MAP(par=%d, layer=%d) failed: %s\n", par, layer, strerror(errno));
-        return -1;
-    }
-    npu->slot_layer[par] = layer;
-    npu->stats.slot_maps++;
-    npu->stats.total_map_s += (mono_sec() - t0);
-    return 0;
-}
-
-static int npu_submit_and_wait_job(TriPiNpuMoe *npu, uint32_t tcb_bid, uint32_t tcb_off, uint32_t ntasks) {
-    if (tcb_bid >= npu->n_bufs || ntasks == 0) return -1;
-    uint64_t head_pa  = npu->bufs[tcb_bid].pa + (uint64_t)tcb_off;
-    uint64_t first_pa = head_pa + 3ULL * TRIPI_TCB_LEN;
-    uint64_t last_pa  = head_pa + (3ULL + (uint64_t)(ntasks - 1u)) * TRIPI_TCB_LEN;
-
-    struct aipu_job_desc jd;
-    memset(&jd, 0, sizeof(jd));
-    jd.job_id            = ++npu->next_job_id;
-    jd.aipu_arch         = 0;
-    jd.aipu_version      = npu->isa_version;
-    jd.exec_flag         = AIPU_JOB_EXEC_FLAG_QOS_SLOW | AIPU_JOB_EXEC_FLAG_MULTI_GROUP;
-    jd.enable_poll_opt   = 1;
-    jd.profile_fd        = -1;
-    jd.asid0_base        = npu->asid0;
-    jd.head_tcb_pa       = head_pa;
-    jd.first_task_tcb_pa = first_pa;
-    jd.last_task_tcb_pa  = last_pa;
-    jd.tail_tcb_pa       = last_pa;
-
-    if (xioctl(npu->fd, AIPU_IOCTL_SCHEDULE_JOB, &jd) < 0) {
-        fprintf(stderr, "[tripi_npu] SCHEDULE_JOB failed: %s\n", strerror(errno));
-        return -1;
-    }
-    npu->stats.jobs_submitted++;
-
-    struct aipu_job_status_desc st[16];
-    double t_deadline = mono_sec() + 10.0;
-
-    while (1) {
-        double rem = t_deadline - mono_sec();
-        if (rem <= 0.0) {
-            fprintf(stderr, "[tripi_npu] job 0x%llx timed out after 10s (quarantining runner)\n",
-                    (unsigned long long)jd.job_id);
-            npu->dma_uncertain = true;
-            return -2;
-        }
-        if (npu->use_wait_status) {
-            struct aipu_wait_status ws;
-            memset(&ws, 0, sizeof(ws));
-            ws.job_id     = jd.job_id;
-            ws.timeout_ns = (uint64_t)(rem * 1e9);
-            ws.statuses   = (uint64_t)(uintptr_t)st;
-            ws.max_count  = 16;
-            ws.flags      = AIPU_WAIT_FLAG_OF_THIS_THR | AIPU_WAIT_FLAG_BUSY_POLL;
-            if (xioctl(npu->fd, AIPU_IOCTL_WAIT_STATUS, &ws) == 0) {
-                for (uint32_t k = 0; k < ws.completed_count; k++) {
-                    if (st[k].state != AIPU_JOB_STATE_DONE) {
-                        fprintf(stderr, "[tripi_npu] job 0x%llx EXCEPTION state=%u\n",
-                                (unsigned long long)st[k].job_id, st[k].state);
-                        return -1;
-                    }
-                    if (st[k].job_id == jd.job_id) { npu->stats.jobs_completed++; return 0; }
-                }
-                continue;
-            }
-            if (errno == ENOTTY || errno == EINVAL) {
-                npu->use_wait_status = false;
-            } else if (errno == ETIMEDOUT || errno == EAGAIN) {
-                continue;
-            } else {
-                fprintf(stderr, "[tripi_npu] WAIT_STATUS failed: %s\n", strerror(errno));
-                return -1;
-            }
-        }
-
-        /* Fallback: poll(/dev/aipu) + QUERY_STATUS */
-        struct pollfd pfd;
-        pfd.fd     = npu->fd;
-        pfd.events = POLLIN | POLLERR;
-        int pr = poll(&pfd, 1, (int)(rem * 1e3) + 1);
-        if (pr < 0 && errno == EINTR) continue;
-        struct aipu_job_status_query q;
-        memset(&q, 0, sizeof(q));
-        q.max_cnt        = 16;
-        q.of_this_thread = 1;
-        q.status         = st;
-        if (xioctl(npu->fd, AIPU_IOCTL_QUERY_STATUS, &q) < 0) {
-            fprintf(stderr, "[tripi_npu] QUERY_STATUS failed: %s\n", strerror(errno));
-            return -1;
-        }
-        for (uint32_t k = 0; k < q.poll_cnt; k++) {
-            if (st[k].state != AIPU_JOB_STATE_DONE) {
-                fprintf(stderr, "[tripi_npu] job 0x%llx EXCEPTION state=%u\n",
-                        (unsigned long long)st[k].job_id, st[k].state);
-                return -1;
-            }
-            if (st[k].job_id == jd.job_id) { npu->stats.jobs_completed++; return 0; }
-        }
-    }
-}
-
 static int npu_run_graph(TriPiNpuMoe *npu, int layer, int s_bucket) {
-    if (npu_slot_map(npu, layer) != 0) return -1;
+    if (tripi_npu_dev_slot_map(&npu->dev, layer) != 0) return -1;
     int par = layer % TRIPI_NPU_MAX_SLOTS;
     const TriPiNpuGraphDesc *gd = NULL;
     for (uint32_t i = 0; i < npu->n_graphs; i++) {
@@ -487,11 +94,11 @@ static int npu_run_graph(TriPiNpuMoe *npu, int layer, int s_bucket) {
         fprintf(stderr, "[tripi_npu] missing graph for par=%d s_bucket=%d\n", par, s_bucket);
         return -1;
     }
-    for (uint32_t j = 0; j < gd->n_jobs; j++) {
-        const TriPiNpuJobDesc *job = &npu->jobs[gd->job_first + j];
-        if (npu_submit_and_wait_job(npu, job->tcb_bid, job->tcb_off, job->ntasks) != 0) return -1;
-    }
-    return 0;
+    /* W3b dependency contract: dep_masks_opt=NULL enforces strict serial execution for
+     * legacy jobs (flags==0, e.g. dependent gate/up -> SwiGLU -> down) while allowing
+     * concurrent pipelining for any bundle-annotated TRIPI_NPU_JOB_FLAG_INDEPENDENT /
+     * TRIPI_NPU_JOB_DEP_MASK jobs. */
+    return tripi_npu_dev_run_jobs_dag(&npu->dev, &npu->jobs[gd->job_first], gd->n_jobs, NULL);
 }
 
 /* ============================================================================
@@ -504,36 +111,6 @@ typedef struct {
     pthread_mutex_t mu;
     int          err;
 } WbufLoadCtx;
-
-static int pread_exact(const char *path, uint8_t *dst, uint64_t nbytes) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) {
-        fprintf(stderr, "[tripi_npu] open(%s) failed: %s\n", path, strerror(errno));
-        return -1;
-    }
-    struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < 0 || (uint64_t)st.st_size != nbytes) {
-        fprintf(stderr, "[tripi_npu] size mismatch on %s (got %lld, want %llu)\n",
-                path, (long long)(st.st_size), (unsigned long long)nbytes);
-        close(fd);
-        return -1;
-    }
-    uint64_t done = 0;
-    while (done < nbytes) {
-        size_t chunk = (nbytes - done > (64u << 20)) ? (64u << 20) : (size_t)(nbytes - done);
-        ssize_t got = pread(fd, dst + done, chunk, (off_t)done);
-        if (got < 0) {
-            if (errno == EINTR) continue;
-            close(fd);
-            return -1;
-        }
-        if (got == 0) { close(fd); return -1; }
-        done += (uint64_t)got;
-    }
-    posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-    close(fd);
-    return 0;
-}
 
 static void *wbuf_loader_thread(void *arg) {
     WbufLoadCtx *ctx = (WbufLoadCtx *)arg;
@@ -548,7 +125,7 @@ static void *wbuf_loader_thread(void *arg) {
         int l = ctx->next_layer++;
         pthread_mutex_unlock(&ctx->mu);
 
-        uint8_t *base = (uint8_t *)npu->wbufs[l].va;
+        uint8_t *base = (uint8_t *)npu->dev.wbufs[l].va;
         snprintf(path, sizeof(path), "%s/L%d_gate.bin", ctx->dir, l);
         if (pread_exact(path, base + npu->hdr.off_gate, npu->hdr.sz_gate) != 0) goto fail;
         snprintf(path, sizeof(path), "%s/L%d_up.bin", ctx->dir, l);
@@ -609,22 +186,21 @@ static void *npu_worker_loop(void *arg) {
         double t0 = mono_sec();
         int rc = 0;
         if (kind == WTASK_MAP) {
-            rc = npu_slot_map(npu, layer);
+            rc = tripi_npu_dev_slot_map(&npu->dev, layer);
         } else if (kind == WTASK_RUN) {
             rc = npu_run_graph(npu, layer, bucket);
-            if (rc == 0 && npu->hdr.bid_delta_out >= 0 && (uint32_t)npu->hdr.bid_delta_out < npu->n_bufs) {
-                struct aipu_buf_desc cdesc = npu->bufs[npu->hdr.bid_delta_out].desc;
-                (void)xioctl(npu->fd, AIPU_IOCTL_BUF_CACHE_INVALID, &cdesc);
+            if (rc == 0 && npu->hdr.bid_delta_out >= 0) {
+                tripi_npu_dev_cache_invalidate(&npu->dev, (uint32_t)npu->hdr.bid_delta_out);
             }
         }
         double dt = mono_sec() - t0;
-        if (kind == WTASK_RUN && rc == 0) npu->stats.total_exec_s += dt;
+        if (kind == WTASK_RUN && rc == 0) npu->dev.stats.total_exec_s += dt;
 
         pthread_mutex_lock(&npu->mu);
         npu->last_err = rc;
         if (rc != 0) {
-            npu->quarantined = true;
-            if (npu->sticky_err == 0) npu->sticky_err = rc;
+            npu->dev.quarantined = true;
+            if (npu->dev.sticky_err == 0) npu->dev.sticky_err = rc;
         }
         npu->last_dt  = (kind == WTASK_RUN) ? dt : 0.0;
         npu->busy     = false;
@@ -1027,106 +603,23 @@ TriPiNpuMoe *tripi_npu_moe_open(const char *npu_cache_dir, int split_e_override)
 
     TriPiNpuMoe *npu = (TriPiNpuMoe *)calloc(1, sizeof(TriPiNpuMoe));
     if (!npu) { munmap(bdata, (size_t)st.st_size); return NULL; }
-    npu->fd              = -1;
-    npu->dma_lat_fd      = -1;
+    tripi_npu_dev_init(&npu->dev, NULL);
+    npu->dev.next_job_id = 0x4660000ULL;
     npu->hdr             = hdr;
-    npu->next_job_id     = 0x4660000ULL;
-    npu->use_wait_status = true;
-    npu->slot_layer[0]   = -1;
-    npu->slot_layer[1]   = -1;
     pthread_mutex_init(&npu->mu, NULL);
     pthread_cond_init(&npu->cv_go, NULL);
     pthread_cond_init(&npu->cv_done, NULL);
 
-    /* Hold /dev/cpu_dma_latency=0 if accessible */
-    int lfd = open("/dev/cpu_dma_latency", O_WRONLY);
-    if (lfd >= 0) {
-        int32_t zero = 0;
-        if (write(lfd, &zero, sizeof(zero)) == (ssize_t)sizeof(zero)) {
-            npu->dma_lat_fd = lfd;
-        } else {
-            close(lfd);
-        }
-    }
-
-    npu->fd = open("/dev/aipu", O_RDWR);
-    if (npu->fd < 0) {
-        fprintf(stderr, "[tripi_npu] open(/dev/aipu) failed: %s\n", strerror(errno));
+    char oerr[256] = {0};
+    if (tripi_npu_dev_open(&npu->dev, oerr, sizeof(oerr)) != 0) {
+        fprintf(stderr, "[tripi_npu] %s\n", oerr[0] ? oerr : "dev_open failed");
         goto fail;
     }
 
-    struct aipu_cap cap;
-    memset(&cap, 0, sizeof(cap));
-    if (xioctl(npu->fd, AIPU_IOCTL_QUERY_CAP, &cap) < 0) {
-        fprintf(stderr, "[tripi_npu] QUERY_CAP failed: %s\n", strerror(errno));
+    /* 1-2. Allocate 2 ping-pong SMMU slots + nl weight buffers & load in parallel */
+    if (tripi_npu_dev_alloc_slots_and_wbufs(&npu->dev, hdr.nl, hdr.pack_bytes, oerr, sizeof(oerr)) != 0) {
+        fprintf(stderr, "[tripi_npu] %s\n", oerr[0] ? oerr : "slot/wbuf alloc failed");
         goto fail;
-    }
-    if (cap.partition_cap.version != AIPU_ISA_VERSION_ZHOUYI_V3) {
-        fprintf(stderr, "[tripi_npu] unsupported AIPU ISA version %u\n", cap.partition_cap.version);
-        goto fail;
-    }
-    npu->asid_cnt = cap.asid_cnt;
-    for (int i = 0; i < 4; i++) npu->asid_base[i] = cap.asid_base[i];
-    npu->asid0       = cap.asid_base[0];
-    npu->isa_version = cap.partition_cap.version;
-
-    int gid = 0;
-    if (xioctl(npu->fd, AIPU_IOCTL_ALLOC_GRID_ID, &gid) < 0) {
-        fprintf(stderr, "[tripi_npu] ALLOC_GRID_ID failed: %s\n", strerror(errno));
-        goto fail;
-    }
-    npu->grid_id = (uint32_t)gid;
-
-    /* 1. Allocate 2 ping-pong SMMU slots and validate ASID0 aperture */
-    for (int s = 0; s < TRIPI_NPU_MAX_SLOTS; s++) {
-        struct aipu_slot_req sr;
-        memset(&sr, 0, sizeof(sr));
-        sr.bytes = hdr.pack_bytes;
-        if (xioctl(npu->fd, AIPU_IOCTL_SLOT_ALLOC, &sr) < 0) {
-            fprintf(stderr, "[tripi_npu] SLOT_ALLOC(%llu) failed: %s\n",
-                    (unsigned long long)hdr.pack_bytes, strerror(errno));
-            goto fail;
-        }
-        if (!npu_pa_in_asid0(npu, sr.pa, hdr.pack_bytes)) {
-            fprintf(stderr, "[tripi_npu] SLOT[%d] PA=0x%llx + %llu outside ASID0 aperture\n",
-                    s, (unsigned long long)sr.pa, (unsigned long long)hdr.pack_bytes);
-            __u64 sid = sr.id;
-            xioctl(npu->fd, AIPU_IOCTL_SLOT_FREE, &sid);
-            goto fail;
-        }
-        npu->slots[s].id       = sr.id;
-        npu->slots[s].pa       = sr.pa;
-        npu->slots[s].dev_addr = (uint32_t)(sr.pa - npu->asid0);
-    }
-
-    /* 2. Allocate nl weight buffers & load L{l}_{gate,up,down}.bin in parallel (4 threads) */
-    npu->wbufs   = (NpuWbuf *)calloc((size_t)hdr.nl, sizeof(NpuWbuf));
-    npu->n_wbufs = hdr.nl;
-    if (!npu->wbufs) goto fail;
-    for (int l = 0; l < hdr.nl; l++) {
-        struct aipu_wbuf_req wr;
-        memset(&wr, 0, sizeof(wr));
-        wr.bytes = hdr.pack_bytes;
-        if (xioctl(npu->fd, AIPU_IOCTL_WBUF_ALLOC, &wr) < 0) {
-            fprintf(stderr, "[tripi_npu] WBUF_ALLOC(L%d) failed: %s\n", l, strerror(errno));
-            goto fail;
-        }
-        void *va = mmap(NULL, (size_t)hdr.pack_bytes, PROT_READ | PROT_WRITE, MAP_SHARED,
-                        npu->fd, (off_t)(wr.mmap_offset | AIPU_WBUF_MMAP_CACHED));
-        if (va == MAP_FAILED) {
-            va = mmap(NULL, (size_t)hdr.pack_bytes, PROT_READ | PROT_WRITE, MAP_SHARED,
-                      npu->fd, (off_t)wr.mmap_offset);
-        }
-        if (va == MAP_FAILED) {
-            fprintf(stderr, "[tripi_npu] mmap(WBUF L%d) failed: %s\n", l, strerror(errno));
-            __u64 wid = wr.id;
-            xioctl(npu->fd, AIPU_IOCTL_WBUF_FREE, &wid);
-            goto fail;
-        }
-        npu->wbufs[l].id    = wr.id;
-        npu->wbufs[l].va    = va;
-        npu->wbufs[l].bytes = hdr.pack_bytes;
-        npu->stats.wbuf_physical_bytes += hdr.pack_bytes;
     }
 
     {
@@ -1140,96 +633,27 @@ TriPiNpuMoe *tripi_npu_moe_open(const char *npu_cache_dir, int split_e_override)
         for (int t = 0; t < 4; t++) pthread_join(th[t], NULL);
         pthread_mutex_destroy(&lctx.mu);
         if (lctx.err != 0) goto fail;
-        /* Unmap cached wbuf VAs right after loading so WBUF_FREE succeeds cleanly on close
-         * AND clean cache lines flush to DDR for SMMU reads! */
-        for (int l = 0; l < hdr.nl; l++) {
-            munmap(npu->wbufs[l].va, (size_t)npu->wbufs[l].bytes);
-            npu->wbufs[l].va = NULL;
-        }
+        tripi_npu_dev_unmap_wbuf_vas(&npu->dev);
     }
 
-    /* 3. Allocate all DMA buffers from .tnpu table and populate init data */
+    /* 3-4. Allocate all DMA buffers from .tnpu table, populate init data, and apply relocations */
     const TriPiNpuBufDesc   *bdescs = (const TriPiNpuBufDesc   *)(bdata + hdr.off_bufs);
     const TriPiNpuReloc     *relocs = (const TriPiNpuReloc     *)(bdata + hdr.off_relocs);
     const TriPiNpuGraphDesc *graphs = (const TriPiNpuGraphDesc *)(bdata + hdr.off_graphs);
     const TriPiNpuJobDesc   *jobs   = (const TriPiNpuJobDesc   *)(bdata + hdr.off_jobs);
     const uint8_t           *pay    = bdata + hdr.off_payload;
 
-    npu->n_bufs   = hdr.n_bufs;
-    npu->bufs     = (NpuBuf *)calloc(hdr.n_bufs, sizeof(NpuBuf));
     npu->n_graphs = hdr.n_graphs;
     npu->graphs   = (TriPiNpuGraphDesc *)malloc(hdr.n_graphs * sizeof(TriPiNpuGraphDesc));
     npu->n_jobs   = hdr.n_jobs;
     npu->jobs     = (TriPiNpuJobDesc *)malloc(hdr.n_jobs * sizeof(TriPiNpuJobDesc));
-    if (!npu->bufs || !npu->graphs || !npu->jobs) goto fail;
+    if (!npu->graphs || !npu->jobs) goto fail;
     memcpy(npu->graphs, graphs, hdr.n_graphs * sizeof(TriPiNpuGraphDesc));
     memcpy(npu->jobs,   jobs,   hdr.n_jobs   * sizeof(TriPiNpuJobDesc));
 
-    for (uint32_t i = 0; i < hdr.n_bufs; i++) {
-        bool is_gm = (bdescs[i].flags & TRIPI_NPU_BFLAG_GM_WINDOW) != 0;
-        if (npu_req_buf(npu, bdescs[i].nbytes, bdescs[i].data_type, is_gm, &npu->bufs[i]) != 0) {
-            goto fail;
-        }
-        if ((bdescs[i].flags & TRIPI_NPU_BFLAG_HAS_INIT) && bdescs[i].init_len > 0) {
-            memcpy(npu->bufs[i].va, pay + bdescs[i].init_off, (size_t)bdescs[i].init_len);
-            if (bdescs[i].init_len < bdescs[i].nbytes) {
-                memset(npu->bufs[i].va + bdescs[i].init_len, 0,
-                       (size_t)(bdescs[i].nbytes - bdescs[i].init_len));
-            }
-        } else {
-            memset(npu->bufs[i].va, 0, (size_t)bdescs[i].nbytes);
-        }
-        {
-            struct aipu_buf_desc cdesc = npu->bufs[i].desc;
-            (void)xioctl(npu->fd, AIPU_IOCTL_BUF_CACHE_INVALID, &cdesc);
-        }
-    }
-
-    /* 4. Apply every exact relocation */
-    for (uint32_t r = 0; r < hdr.n_relocs; r++) {
-        const TriPiNpuReloc *rl = &relocs[r];
-        if (rl->dst_bid >= npu->n_bufs) goto fail;
-        uint8_t *dst = npu->bufs[rl->dst_bid].va + rl->dst_off;
-        switch (rl->src_kind) {
-            case TRIPI_NPU_RELOC_BUF_ASID0_U32: {
-                if (rl->src_id >= npu->n_bufs) goto fail;
-                uint32_t v = (uint32_t)((int64_t)npu->bufs[rl->src_id].dev_addr + rl->addend);
-                memcpy(dst, &v, 4);
-                break;
-            }
-            case TRIPI_NPU_RELOC_SLOT_ASID0_U32: {
-                if (rl->src_id >= TRIPI_NPU_MAX_SLOTS) goto fail;
-                uint32_t v = (uint32_t)((int64_t)npu->slots[rl->src_id].dev_addr + rl->addend);
-                memcpy(dst, &v, 4);
-                break;
-            }
-            case TRIPI_NPU_RELOC_GRID_ASID01_64: {
-                uint64_t a0 = npu->asid0 | AIPU_ASID_RD | AIPU_ASID_WR;
-                uint64_t a1 = (npu->asid0 + (uint64_t)rl->addend) | AIPU_ASID_RD | AIPU_ASID_WR;
-                memcpy(dst,     &a0, 8);
-                memcpy(dst + 8, &a1, 8);
-                break;
-            }
-            case TRIPI_NPU_RELOC_GRID_GM_PA_64: {
-                if (rl->src_id >= npu->n_bufs) goto fail;
-                uint64_t pa = (uint64_t)((int64_t)npu->bufs[rl->src_id].pa + rl->addend);
-                memcpy(dst, &pa, 8);
-                break;
-            }
-            case TRIPI_NPU_RELOC_GRID_ID_HI16: {
-                uint32_t v = npu->grid_id << 16;
-                memcpy(dst, &v, 4);
-                break;
-            }
-            case TRIPI_NPU_RELOC_TASK_GRID_ID16: {
-                uint16_t v = (uint16_t)npu->grid_id;
-                memcpy(dst, &v, 2);
-                break;
-            }
-            default:
-                fprintf(stderr, "[tripi_npu] unknown reloc kind %u\n", rl->src_kind);
-                goto fail;
-        }
+    if (tripi_npu_dev_alloc_and_reloc_dir(&npu->dev, bdescs, hdr.n_bufs, relocs, hdr.n_relocs,
+                                          pay, NULL) != 0) {
+        goto fail;
     }
 
     munmap(bdata, (size_t)st.st_size);
@@ -1239,15 +663,15 @@ TriPiNpuMoe *tripi_npu_moe_open(const char *npu_cache_dir, int split_e_override)
     double gm_preload_s = 0.0;
     if (hdr.gm_text_pages > 0 && hdr.preload_tcb_bid >= 0 && hdr.preload_ntasks > 0) {
         double t_gm0 = mono_sec();
-        if (npu_submit_and_wait_job(npu, (uint32_t)hdr.preload_tcb_bid,
-                                    hdr.preload_tcb_off, hdr.preload_ntasks) != 0) {
+        if (tripi_npu_dev_submit_and_wait(&npu->dev, (uint32_t)hdr.preload_tcb_bid,
+                                          hdr.preload_tcb_off, hdr.preload_ntasks) != 0) {
             fprintf(stderr, "[tripi_npu] SYNC_TO_GM preload job failed\n");
             goto fail;
         }
         gm_preload_s = mono_sec() - t_gm0;
     }
 
-    /* 6. Launch persistent cpu0-pinned worker */
+    /* 6. Launch persistent dedicated worker */
     if (pthread_create(&npu->worker, NULL, npu_worker_loop, npu) != 0) goto fail;
     npu->worker_started = true;
 
@@ -1271,21 +695,22 @@ TriPiNpuMoe *tripi_npu_moe_open(const char *npu_cache_dir, int split_e_override)
     for (uint32_t i = 0; i < hdr.n_ladder && i < TRIPI_NPU_MAX_LADDER; i++) {
         in->s_ladder[i] = hdr.s_ladder[i];
     }
-    in->va_hin  = npu->bufs[hdr.bid_h_in].va;
+    in->va_hin  = npu->dev.bufs[hdr.bid_h_in].va;
     in->gm_preload_s = gm_preload_s;
-    in->va_dout = npu->bufs[hdr.bid_delta_out].va;
-    in->va_tok  = npu->bufs[hdr.bid_tok].va;
-    in->va_sg   = npu->bufs[hdr.bid_sel_gu].va;
-    in->va_sd   = npu->bufs[hdr.bid_sel_dn].va;
-    in->va_ent  = npu->bufs[hdr.bid_ent].va;
-    in->va_wrow = npu->bufs[hdr.bid_wrow].va;
+    in->va_dout = npu->dev.bufs[hdr.bid_delta_out].va;
+    in->va_tok  = npu->dev.bufs[hdr.bid_tok].va;
+    in->va_sg   = npu->dev.bufs[hdr.bid_sel_gu].va;
+    in->va_sd   = npu->dev.bufs[hdr.bid_sel_dn].va;
+    in->va_ent  = npu->dev.bufs[hdr.bid_ent].va;
+    in->va_wrow = npu->dev.bufs[hdr.bid_wrow].va;
     in->wbuf_gb = ((double)hdr.nl * (double)hdr.pack_bytes) / 1e9;
     in->load_s  = mono_sec() - t0;
+    npu->dev.telemetry.cold_to_ready_s = in->load_s;
 
     fprintf(stderr,
             "[tripi_npu] Pure-C /dev/aipu Zhouyi V3 ready (split_e=%d/%d, FF=%d, bufs=%u, "
             "graphs=%u, gm_pages=%u, %.2f GB pinned) in %.2fs\n",
-            in->split_e, in->NE, in->FF, npu->n_bufs, npu->n_graphs,
+            in->split_e, in->NE, in->FF, npu->dev.n_bufs, npu->n_graphs,
             hdr.gm_text_pages, in->wbuf_gb, in->load_s);
     return npu;
 
@@ -1307,34 +732,9 @@ void tripi_npu_moe_close(TriPiNpuMoe *npu) {
         pthread_join(npu->worker, NULL);
         npu->worker_started = false;
     }
-    if (npu->fd >= 0) {
-        if (npu->dma_uncertain) {
-            fprintf(stderr, "[tripi_npu] warning: skipping DMA buffer free on uncertain/timed-out runner\n");
-        } else {
-            for (uint32_t i = 0; i < npu->n_bufs; i++) npu_free_buf(npu, &npu->bufs[i]);
-            for (int s = 0; s < TRIPI_NPU_MAX_SLOTS; s++) {
-                if (npu->slots[s].id) {
-                    __u64 sid = npu->slots[s].id;
-                    xioctl(npu->fd, AIPU_IOCTL_SLOT_FREE, &sid);
-                }
-            }
-            if (npu->wbufs) {
-                for (int l = 0; l < npu->n_wbufs; l++) {
-                    if (npu->wbufs[l].va) munmap(npu->wbufs[l].va, (size_t)npu->wbufs[l].bytes);
-                    if (npu->wbufs[l].id) {
-                        __u64 wid = npu->wbufs[l].id;
-                        xioctl(npu->fd, AIPU_IOCTL_WBUF_FREE, &wid);
-                    }
-                }
-            }
-        }
-        close(npu->fd);
-    }
-    if (npu->dma_lat_fd >= 0) close(npu->dma_lat_fd);
-    free(npu->bufs);
+    tripi_npu_dev_close(&npu->dev);
     free(npu->graphs);
     free(npu->jobs);
-    free(npu->wbufs);
     pthread_mutex_destroy(&npu->mu);
     pthread_cond_destroy(&npu->cv_go);
     pthread_cond_destroy(&npu->cv_done);
@@ -1348,16 +748,17 @@ void tripi_npu_moe_info(const TriPiNpuMoe *npu, TriPiNpuMoeInfo *out) {
 
 void tripi_npu_moe_stats(const TriPiNpuMoe *npu, TriPiNpuMoeStats *out) {
     if (!npu || !out) return;
-    *out = npu->stats;
+    *out = npu->dev.stats;
+}
+
+void tripi_npu_moe_telemetry(const TriPiNpuMoe *npu, TriPiNpuTelemetry *out) {
+    if (!npu || !out) return;
+    npu_copy_telemetry(&npu->dev, out);
 }
 
 void tripi_npu_moe_reset_stats(TriPiNpuMoe *npu) {
     if (!npu) return;
-    npu->stats.jobs_submitted = 0;
-    npu->stats.jobs_completed = 0;
-    npu->stats.slot_maps      = 0;
-    npu->stats.total_exec_s   = 0.0;
-    npu->stats.total_map_s    = 0.0;
+    tripi_npu_dev_reset_stats(&npu->dev);
 }
 
 int tripi_npu_moe_pick_bucket(const TriPiNpuMoe *npu, int s_need) {
@@ -1370,20 +771,20 @@ int tripi_npu_moe_pick_bucket(const TriPiNpuMoe *npu, int s_need) {
 
 int tripi_npu_moe_is_quarantined(const TriPiNpuMoe *npu) {
     if (!npu) return 1;
-    return npu->quarantined ? 1 : 0;
+    return npu->dev.quarantined ? 1 : 0;
 }
 
 int tripi_npu_moe_last_error(const TriPiNpuMoe *npu) {
     if (!npu) return -1;
-    return npu->sticky_err;
+    return npu->dev.sticky_err;
 }
 
 int tripi_npu_moe_prefetch_async(TriPiNpuMoe *npu, int layer) {
     if (!npu || layer < 0 || layer >= npu->hdr.nl) return 0;
-    if (npu->quarantined) return -2;
+    if (npu->dev.quarantined) return -2;
     if (npu_join_worker(npu, NULL) != 0) return -2;
-    if (npu->quarantined) return -2;
-    if (npu->slot_layer[layer % TRIPI_NPU_MAX_SLOTS] == layer) return 0;
+    if (npu->dev.quarantined) return -2;
+    if (npu->dev.slot_layer[layer % TRIPI_NPU_MAX_SLOTS] == layer) return 0;
     pthread_mutex_lock(&npu->mu);
     npu->task_kind   = WTASK_MAP;
     npu->task_layer  = layer;
@@ -1396,9 +797,9 @@ int tripi_npu_moe_prefetch_async(TriPiNpuMoe *npu, int layer) {
 
 int tripi_npu_moe_submit_async(TriPiNpuMoe *npu, int layer, int s_bucket) {
     if (!npu || layer < 0 || layer >= npu->hdr.nl || s_bucket <= 0) return -1;
-    if (npu->quarantined) return -2;
+    if (npu->dev.quarantined) return -2;
     if (npu_join_worker(npu, NULL) != 0) return -2;
-    if (npu->quarantined) return -2;
+    if (npu->dev.quarantined) return -2;
     pthread_mutex_lock(&npu->mu);
     npu->task_kind   = WTASK_RUN;
     npu->task_layer  = layer;
@@ -1413,174 +814,13 @@ double tripi_npu_moe_wait(TriPiNpuMoe *npu) {
     if (!npu) return -1.0;
     double dt = 0.0;
     if (npu_join_worker(npu, &dt) != 0) return -1.0;
-    if (npu->quarantined) return -1.0;
+    if (npu->dev.quarantined) return -1.0;
     return dt;
 }
 
 /* ============================================================================
- * Shared Low-Level /dev/aipu Helpers for TNPU0002 (Dense-27B) & TNPU0003 (Gemma-4)
+ * Shared Bundle Validation Helpers (low-level NpuDev lives in tripi_npu_core.c)
  * ============================================================================ */
-typedef struct {
-    uint64_t wid;
-    uint64_t sid;
-    uint64_t pa;
-    uint64_t bytes;
-    void    *va;
-    bool     mapped;
-} NpuPinnedChunk;
-
-typedef struct {
-    int             fd;
-    int             dma_lat_fd;
-    uint64_t        asid0;
-    uint32_t        isa_version;
-    uint32_t        grid_id;
-    uint64_t        next_job_id;
-    bool            use_wait_status;
-    bool            dma_uncertain;
-    bool            quarantined;
-    int             sticky_err;
-    NpuBuf         *bufs;
-    uint32_t        n_bufs;
-    NpuSlot         slots[TRIPI_NPU_MAX_SLOTS];
-    int             slot_layer[TRIPI_NPU_MAX_SLOTS];
-    uint64_t        slot_bytes;
-    NpuWbuf        *wbufs;
-    int             n_wbufs;
-    NpuPinnedChunk *pinned;
-    uint32_t        n_pinned;
-    TriPiNpuMoeStats stats;
-} NpuDev;
-
-static bool dev_pa_in_asid0(const NpuDev *d, uint64_t pa, uint64_t bytes) {
-    if (pa < d->asid0 || bytes == 0) return false;
-    uint64_t off = pa - d->asid0;
-    return (off < 0x100000000ULL) && (bytes <= 0x100000000ULL - off);
-}
-
-static int dev_open_aipu(NpuDev *d, char *err_buf, size_t err_cap) {
-    d->fd = -1;
-    d->dma_lat_fd = -1;
-    d->next_job_id = 0x5660000ULL;
-    d->use_wait_status = true;
-    d->slot_layer[0] = -1;
-    d->slot_layer[1] = -1;
-
-    int lfd = open("/dev/cpu_dma_latency", O_WRONLY);
-    if (lfd >= 0) {
-        int32_t zero = 0;
-        if (write(lfd, &zero, sizeof(zero)) == (ssize_t)sizeof(zero)) d->dma_lat_fd = lfd;
-        else close(lfd);
-    }
-
-    d->fd = open("/dev/aipu", O_RDWR);
-    if (d->fd < 0) { set_err(err_buf, err_cap, "open(/dev/aipu) failed: %s", strerror(errno)); return -1; }
-    struct aipu_cap cap;
-    memset(&cap, 0, sizeof(cap));
-    if (xioctl(d->fd, AIPU_IOCTL_QUERY_CAP, &cap) < 0) {
-        set_err(err_buf, err_cap, "QUERY_CAP failed: %s", strerror(errno));
-        return -1;
-    }
-    if (cap.partition_cap.version != AIPU_ISA_VERSION_ZHOUYI_V3) {
-        set_err(err_buf, err_cap, "unsupported AIPU ISA version %u", cap.partition_cap.version);
-        return -1;
-    }
-    d->asid0 = cap.asid_base[0];
-    d->isa_version = cap.partition_cap.version;
-    int gid = 0;
-    if (xioctl(d->fd, AIPU_IOCTL_ALLOC_GRID_ID, &gid) < 0) {
-        set_err(err_buf, err_cap, "ALLOC_GRID_ID failed: %s", strerror(errno));
-        return -1;
-    }
-    d->grid_id = (uint32_t)gid;
-    return 0;
-}
-
-static void dev_cache_invalidate(NpuDev *d, uint32_t bid) {
-    if (!d || d->fd < 0 || bid >= d->n_bufs || !d->bufs[bid].raw_va) return;
-    struct aipu_buf_desc desc = d->bufs[bid].desc;
-    (void)xioctl(d->fd, AIPU_IOCTL_BUF_CACHE_INVALID, &desc);
-}
-
-static int dev_req_buf(NpuDev *d, uint64_t nbytes, uint32_t data_type, bool is_gm, NpuBuf *out) {
-    memset(out, 0, sizeof(*out));
-    uint64_t req_bytes = is_gm ? mapped_extent(2u * TRIPI_GM_WINDOW) : mapped_extent(nbytes + 16ULL);
-    struct aipu_buf_request rq;
-    memset(&rq, 0, sizeof(rq));
-    rq.bytes = req_bytes;
-    rq.align_in_page = 1;
-    rq.data_type = data_type;
-    if (xioctl(d->fd, AIPU_IOCTL_REQ_BUF, &rq) < 0) return -1;
-    if (rq.desc.bytes == 0 || rq.desc.pa == 0 || !dev_pa_in_asid0(d, rq.desc.pa, rq.desc.bytes)) {
-        if (rq.desc.bytes > 0) xioctl(d->fd, AIPU_IOCTL_FREE_BUF, &rq.desc);
-        return -1;
-    }
-    void *va = mmap(NULL, (size_t)rq.desc.bytes, PROT_READ | PROT_WRITE, MAP_SHARED,
-                    d->fd, (off_t)rq.desc.dev_offset);
-    if (va == MAP_FAILED) { xioctl(d->fd, AIPU_IOCTL_FREE_BUF, &rq.desc); return -1; }
-    out->desc = rq.desc;
-    out->raw_va = va;
-    out->nbytes = nbytes;
-    if (is_gm) {
-        uint64_t aligned_pa = (rq.desc.pa + TRIPI_GM_WINDOW - 1u) & ~(uint64_t)(TRIPI_GM_WINDOW - 1u);
-        uint64_t off = aligned_pa - rq.desc.pa;
-        if (off + TRIPI_GM_WINDOW > rq.desc.bytes || !dev_pa_in_asid0(d, aligned_pa, TRIPI_GM_WINDOW)) {
-            munmap(va, (size_t)rq.desc.bytes);
-            xioctl(d->fd, AIPU_IOCTL_FREE_BUF, &rq.desc);
-            return -1;
-        }
-        out->pa = aligned_pa;
-        out->va = (uint8_t *)va + off;
-        out->dev_addr = (uint32_t)(aligned_pa - d->asid0);
-        d->stats.gm_window_bytes += rq.desc.bytes;
-    } else {
-        out->pa = rq.desc.pa;
-        out->va = (uint8_t *)va;
-        out->dev_addr = (uint32_t)(rq.desc.pa - d->asid0);
-    }
-    d->stats.dma_physical_bytes += rq.desc.bytes;
-    return 0;
-}
-
-static void dev_close_aipu(NpuDev *d) {
-    if (d->fd >= 0) {
-        if (d->dma_uncertain) {
-            fprintf(stderr, "[tripi_npu] warning: skipping DMA buffer free on uncertain runner\n");
-        } else {
-            for (uint32_t i = 0; i < d->n_bufs; i++) {
-                if (d->bufs[i].raw_va) {
-                    munmap(d->bufs[i].raw_va, (size_t)d->bufs[i].desc.bytes);
-                    xioctl(d->fd, AIPU_IOCTL_FREE_BUF, &d->bufs[i].desc);
-                }
-            }
-            for (int s = 0; s < TRIPI_NPU_MAX_SLOTS; s++) {
-                if (d->slots[s].id) { __u64 sid = d->slots[s].id; xioctl(d->fd, AIPU_IOCTL_SLOT_FREE, &sid); }
-            }
-            if (d->wbufs) {
-                for (int l = 0; l < d->n_wbufs; l++) {
-                    if (d->wbufs[l].va) munmap(d->wbufs[l].va, (size_t)d->wbufs[l].bytes);
-                    if (d->wbufs[l].id) { __u64 wid = d->wbufs[l].id; xioctl(d->fd, AIPU_IOCTL_WBUF_FREE, &wid); }
-                }
-            }
-            if (d->pinned) {
-                for (uint32_t i = 0; i < d->n_pinned; i++) {
-                    if (d->pinned[i].sid) { __u64 sid = d->pinned[i].sid; xioctl(d->fd, AIPU_IOCTL_SLOT_FREE, &sid); }
-                }
-                for (uint32_t i = 0; i < d->n_pinned; i++) {
-                    if (d->pinned[i].va) munmap(d->pinned[i].va, (size_t)d->pinned[i].bytes);
-                    if (d->pinned[i].wid) { __u64 wid = d->pinned[i].wid; xioctl(d->fd, AIPU_IOCTL_WBUF_FREE, &wid); }
-                }
-            }
-        }
-        close(d->fd);
-        d->fd = -1;
-    }
-    if (d->dma_lat_fd >= 0) { close(d->dma_lat_fd); d->dma_lat_fd = -1; }
-    free(d->bufs);   d->bufs = NULL;   d->n_bufs = 0;
-    free(d->wbufs);  d->wbufs = NULL;  d->n_wbufs = 0;
-    free(d->pinned); d->pinned = NULL; d->n_pinned = 0;
-}
-
 static bool ext_fname_safe(const uint8_t *p, uint64_t len) {
     if (!p || len < 2 || len > 64 || p[len - 1] != '\0') return false;
     for (uint64_t i = 0; i + 1 < len; i++) {
@@ -1589,352 +829,6 @@ static bool ext_fname_safe(const uint8_t *p, uint64_t len) {
         if (c == '.' && i + 2 < len && p[i + 1] == '.') return false;
     }
     return true;
-}
-
-typedef struct {
-    NpuDev                *d;
-    const TriPiNpuBufDesc *bdescs;
-    uint32_t               n_bufs;
-    const uint8_t         *pay;
-    const char            *cache_dir;
-    uint32_t               next_i;
-    pthread_mutex_t        mu;
-    int                    err;
-} ExtBufLoadCtx;
-
-static void *ext_buf_loader(void *arg) {
-    ExtBufLoadCtx *ctx = (ExtBufLoadCtx *)arg;
-    for (;;) {
-        uint32_t idx = 0;
-        pthread_mutex_lock(&ctx->mu);
-        while (ctx->next_i < ctx->n_bufs && !(ctx->bdescs[ctx->next_i].flags & TRIPI_NPU_BFLAG_EXT_FILE)) {
-            ctx->next_i++;
-        }
-        if (ctx->err != 0 || ctx->next_i >= ctx->n_bufs) {
-            pthread_mutex_unlock(&ctx->mu);
-            return NULL;
-        }
-        idx = ctx->next_i++;
-        pthread_mutex_unlock(&ctx->mu);
-
-        const TriPiNpuBufDesc *bd = &ctx->bdescs[idx];
-        const char *fname = (const char *)(ctx->pay + bd->init_off);
-        char path[1024];
-        snprintf(path, sizeof(path), "%s/%s", ctx->cache_dir, fname);
-        if (pread_exact(path, ctx->d->bufs[idx].va, (size_t)bd->nbytes) != 0) {
-            fprintf(stderr, "[tripi_npu] failed reading external DMA weight %s (%llu B)\n",
-                    path, (unsigned long long)bd->nbytes);
-            pthread_mutex_lock(&ctx->mu);
-            ctx->err = -1;
-            pthread_mutex_unlock(&ctx->mu);
-            return NULL;
-        }
-        dev_cache_invalidate(ctx->d, idx);
-    }
-}
-
-static int dev_alloc_pinned_chunk(NpuDev *d, uint64_t bytes, NpuPinnedChunk *out) {
-    memset(out, 0, sizeof(*out));
-    uint64_t chunk_sz = (bytes + 0x1FFFFFULL) & ~0x1FFFFFULL;
-    if (chunk_sz == 0) chunk_sz = 0x200000ULL;
-    struct aipu_wbuf_req wr;
-    memset(&wr, 0, sizeof(wr));
-    wr.bytes = chunk_sz;
-    if (xioctl(d->fd, AIPU_IOCTL_WBUF_ALLOC, &wr) < 0) {
-        fprintf(stderr, "[tripi_npu] pinned WBUF_ALLOC(%llu B) failed: %s\n",
-                (unsigned long long)chunk_sz, strerror(errno));
-        return -1;
-    }
-    void *va = mmap(NULL, (size_t)chunk_sz, PROT_READ | PROT_WRITE, MAP_SHARED,
-                    d->fd, (off_t)wr.mmap_offset);
-    if (va == MAP_FAILED) {
-        __u64 wid = wr.id;
-        xioctl(d->fd, AIPU_IOCTL_WBUF_FREE, &wid);
-        return -1;
-    }
-    struct aipu_slot_req sr;
-    memset(&sr, 0, sizeof(sr));
-    sr.bytes = chunk_sz;
-    if (xioctl(d->fd, AIPU_IOCTL_SLOT_ALLOC, &sr) < 0 ||
-        !dev_pa_in_asid0(d, sr.pa, chunk_sz)) {
-        fprintf(stderr, "[tripi_npu] pinned SLOT_ALLOC(%llu B) failed: %s\n",
-                (unsigned long long)chunk_sz, strerror(errno));
-        if (sr.id) { __u64 sid = sr.id; xioctl(d->fd, AIPU_IOCTL_SLOT_FREE, &sid); }
-        munmap(va, (size_t)chunk_sz);
-        __u64 wid = wr.id;
-        xioctl(d->fd, AIPU_IOCTL_WBUF_FREE, &wid);
-        return -1;
-    }
-    out->wid   = wr.id;
-    out->sid   = sr.id;
-    out->pa    = sr.pa;
-    out->bytes = chunk_sz;
-    out->va    = va;
-    out->mapped = false;
-    d->stats.wbuf_physical_bytes += chunk_sz;
-    return 0;
-}
-
-static int dev_map_all_pinned(NpuDev *d, bool unmap_va) {
-    for (uint32_t i = 0; i < d->n_pinned; i++) {
-        if (d->pinned[i].mapped) continue;
-        struct aipu_slot_map sm;
-        memset(&sm, 0, sizeof(sm));
-        sm.slot_id = d->pinned[i].sid;
-        sm.wbuf_id = d->pinned[i].wid;
-        sm.offset  = 0;
-        sm.bytes   = d->pinned[i].bytes;
-        if (xioctl(d->fd, AIPU_IOCTL_SLOT_MAP, &sm) < 0) {
-            fprintf(stderr, "[tripi_npu] pinned SLOT_MAP(%u) failed: %s\n", i, strerror(errno));
-            return -1;
-        }
-        d->pinned[i].mapped = true;
-        if (unmap_va && d->pinned[i].va) {
-            uint8_t *lo = (uint8_t *)d->pinned[i].va;
-            uint8_t *hi = lo + d->pinned[i].bytes;
-            for (uint32_t j = 0; j < d->n_bufs; j++) {
-                if (d->bufs[j].va >= lo && d->bufs[j].va < hi) d->bufs[j].va = NULL;
-            }
-            munmap(d->pinned[i].va, (size_t)d->pinned[i].bytes);
-            d->pinned[i].va = NULL;
-        }
-    }
-    return 0;
-}
-
-static int dev_alloc_and_reloc_dir(NpuDev *d, const TriPiNpuBufDesc *bdescs, uint32_t n_bufs,
-                                   const TriPiNpuReloc *relocs, uint32_t n_relocs,
-                                   const uint8_t *pay, const char *cache_dir) {
-    d->bufs = (NpuBuf *)calloc(n_bufs, sizeof(NpuBuf));
-    if (!d->bufs) return -1;
-    d->n_bufs = n_bufs;
-
-    /* 1. Pack all zero-CMA WBUF+SLOT buffers (EXT_FILE & WBUF_PINNED) into <=256 MiB chunks */
-    uint32_t *p_bids = (uint32_t *)malloc(n_bufs * sizeof(uint32_t));
-    uint64_t *p_offs = (uint64_t *)malloc(n_bufs * sizeof(uint64_t));
-    uint32_t *p_cidx = (uint32_t *)malloc(n_bufs * sizeof(uint32_t));
-    uint64_t *c_szs  = (uint64_t *)calloc(n_bufs + 1u, sizeof(uint64_t));
-    if (!p_bids || !p_offs || !p_cidx || !c_szs) {
-        free(p_bids); free(p_offs); free(p_cidx); free(c_szs);
-        return -1;
-    }
-    uint32_t n_pbuf = 0, n_chunks = 0;
-    const uint64_t MAX_CHUNK = 256ULL << 20;
-    bool has_ext = false;
-    for (uint32_t i = 0; i < n_bufs; i++) {
-        uint32_t fl = bdescs[i].flags;
-        if (!(fl & (TRIPI_NPU_BFLAG_EXT_FILE | TRIPI_NPU_BFLAG_WBUF_PINNED))) continue;
-        if (fl & TRIPI_NPU_BFLAG_EXT_FILE) {
-            if (!cache_dir) { free(p_bids); free(p_offs); free(p_cidx); free(c_szs); return -1; }
-            has_ext = true;
-        }
-        uint64_t need = (bdescs[i].nbytes + 16ULL + 4095ULL) & ~4095ULL;
-        if (n_chunks == 0 || (c_szs[n_chunks - 1] > 0 && c_szs[n_chunks - 1] + need > MAX_CHUNK)) {
-            n_chunks++;
-        }
-        uint32_t ci = n_chunks - 1;
-        p_bids[n_pbuf] = i;
-        p_cidx[n_pbuf] = ci;
-        p_offs[n_pbuf] = c_szs[ci];
-        c_szs[ci] += need;
-        n_pbuf++;
-    }
-    if (n_chunks > 0) {
-        d->pinned = (NpuPinnedChunk *)calloc(n_chunks, sizeof(NpuPinnedChunk));
-        if (!d->pinned) { free(p_bids); free(p_offs); free(p_cidx); free(c_szs); return -1; }
-        d->n_pinned = n_chunks;
-        for (uint32_t ci = 0; ci < n_chunks; ci++) {
-            if (dev_alloc_pinned_chunk(d, c_szs[ci], &d->pinned[ci]) != 0) {
-                free(p_bids); free(p_offs); free(p_cidx); free(c_szs);
-                return -1;
-            }
-        }
-        for (uint32_t k = 0; k < n_pbuf; k++) {
-            uint32_t i  = p_bids[k];
-            uint32_t ci = p_cidx[k];
-            uint64_t of = p_offs[k];
-            d->bufs[i].raw_va   = NULL; /* Owned by d->pinned[ci], NOT REQ_BUF */
-            d->bufs[i].va       = (uint8_t *)d->pinned[ci].va + of;
-            d->bufs[i].pa       = d->pinned[ci].pa + of;
-            d->bufs[i].dev_addr = (uint32_t)(d->bufs[i].pa - d->asid0);
-            d->bufs[i].nbytes   = bdescs[i].nbytes;
-        }
-    }
-    free(p_bids); free(p_offs); free(p_cidx); free(c_szs);
-
-    /* 2. Allocate ordinary CMA REQ_BUF buffers */
-    for (uint32_t i = 0; i < n_bufs; i++) {
-        uint32_t fl = bdescs[i].flags;
-        if (fl & (TRIPI_NPU_BFLAG_EXT_FILE | TRIPI_NPU_BFLAG_WBUF_PINNED)) {
-            if ((fl & TRIPI_NPU_BFLAG_HAS_INIT) && bdescs[i].init_len > 0 && !(fl & TRIPI_NPU_BFLAG_EXT_FILE)) {
-                memcpy(d->bufs[i].va, pay + bdescs[i].init_off, (size_t)bdescs[i].init_len);
-            }
-            continue;
-        }
-        bool is_gm = (fl & TRIPI_NPU_BFLAG_GM_WINDOW) != 0;
-        if (dev_req_buf(d, bdescs[i].nbytes, bdescs[i].data_type, is_gm, &d->bufs[i]) != 0) return -1;
-        if ((fl & TRIPI_NPU_BFLAG_HAS_INIT) && bdescs[i].init_len > 0) {
-            memcpy(d->bufs[i].va, pay + bdescs[i].init_off, (size_t)bdescs[i].init_len);
-            if (bdescs[i].init_len < bdescs[i].nbytes) {
-                memset(d->bufs[i].va + bdescs[i].init_len, 0, (size_t)(bdescs[i].nbytes - bdescs[i].init_len));
-            }
-        } else {
-            memset(d->bufs[i].va, 0, (size_t)bdescs[i].nbytes);
-        }
-        /* Invalidate cacheable kernel linear-map alias so subsequent host reads of Normal-NC
-         * DMA buffers never hit stale clean lines left by page allocation/zeroing (dev.py:160). */
-        dev_cache_invalidate(d, i);
-    }
-    if (has_ext) {
-        ExtBufLoadCtx lctx = { d, bdescs, n_bufs, pay, cache_dir, 0, PTHREAD_MUTEX_INITIALIZER, 0 };
-        pthread_t th[4];
-        for (int t = 0; t < 4; t++) pthread_create(&th[t], NULL, ext_buf_loader, &lctx);
-        for (int t = 0; t < 4; t++) pthread_join(th[t], NULL);
-        pthread_mutex_destroy(&lctx.mu);
-        if (lctx.err != 0) return -1;
-    }
-    for (uint32_t r = 0; r < n_relocs; r++) {
-        const TriPiNpuReloc *rl = &relocs[r];
-        if (rl->dst_bid >= d->n_bufs) return -1;
-        uint8_t *dst = d->bufs[rl->dst_bid].va + rl->dst_off;
-        switch (rl->src_kind) {
-            case TRIPI_NPU_RELOC_BUF_ASID0_U32: {
-                if (rl->src_id >= d->n_bufs) return -1;
-                uint32_t v = (uint32_t)((int64_t)d->bufs[rl->src_id].dev_addr + rl->addend);
-                memcpy(dst, &v, 4);
-                break;
-            }
-            case TRIPI_NPU_RELOC_SLOT_ASID0_U32: {
-                if (rl->src_id >= TRIPI_NPU_MAX_SLOTS) return -1;
-                uint32_t v = (uint32_t)((int64_t)d->slots[rl->src_id].dev_addr + rl->addend);
-                memcpy(dst, &v, 4);
-                break;
-            }
-            case TRIPI_NPU_RELOC_GRID_ASID01_64: {
-                uint64_t a0 = d->asid0 | AIPU_ASID_RD | AIPU_ASID_WR;
-                uint64_t a1 = (d->asid0 + (uint64_t)rl->addend) | AIPU_ASID_RD | AIPU_ASID_WR;
-                memcpy(dst, &a0, 8);
-                memcpy(dst + 8, &a1, 8);
-                break;
-            }
-            case TRIPI_NPU_RELOC_GRID_GM_PA_64: {
-                if (rl->src_id >= d->n_bufs) return -1;
-                uint64_t pa = (uint64_t)((int64_t)d->bufs[rl->src_id].pa + rl->addend);
-                memcpy(dst, &pa, 8);
-                break;
-            }
-            case TRIPI_NPU_RELOC_GRID_ID_HI16: {
-                uint32_t v = d->grid_id << 16;
-                memcpy(dst, &v, 4);
-                break;
-            }
-            case TRIPI_NPU_RELOC_TASK_GRID_ID16: {
-                uint16_t v = (uint16_t)d->grid_id;
-                memcpy(dst, &v, 2);
-                break;
-            }
-            default: return -1;
-        }
-    }
-    return 0;
-}
-
-static int dev_slot_map(NpuDev *d, int layer) {
-    int par = layer % TRIPI_NPU_MAX_SLOTS;
-    if (d->slot_layer[par] == layer) return 0;
-    double t0 = mono_sec();
-    struct aipu_slot_map sm;
-    memset(&sm, 0, sizeof(sm));
-    sm.slot_id = d->slots[par].id;
-    sm.wbuf_id = d->wbufs[layer].id;
-    sm.offset  = 0;
-    sm.bytes   = d->slot_bytes;
-    if (xioctl(d->fd, AIPU_IOCTL_SLOT_MAP, &sm) < 0) return -1;
-    d->slot_layer[par] = layer;
-    d->stats.slot_maps++;
-    d->stats.total_map_s += (mono_sec() - t0);
-    return 0;
-}
-
-static int dev_submit_and_wait(NpuDev *d, uint32_t tcb_bid, uint32_t tcb_off, uint32_t ntasks) {
-    if (tcb_bid >= d->n_bufs || ntasks == 0) return -1;
-    uint64_t head_pa  = d->bufs[tcb_bid].pa + (uint64_t)tcb_off;
-    uint64_t first_pa = head_pa + 3ULL * TRIPI_TCB_LEN;
-    uint64_t last_pa  = head_pa + (3ULL + (uint64_t)(ntasks - 1u)) * TRIPI_TCB_LEN;
-
-    struct aipu_job_desc jd;
-    memset(&jd, 0, sizeof(jd));
-    jd.job_id            = ++d->next_job_id;
-    jd.aipu_version      = d->isa_version;
-    jd.exec_flag         = AIPU_JOB_EXEC_FLAG_QOS_SLOW | AIPU_JOB_EXEC_FLAG_MULTI_GROUP;
-    jd.enable_poll_opt   = 1;
-    jd.profile_fd        = -1;
-    jd.asid0_base        = d->asid0;
-    jd.head_tcb_pa       = head_pa;
-    jd.first_task_tcb_pa = first_pa;
-    jd.last_task_tcb_pa  = last_pa;
-    jd.tail_tcb_pa       = last_pa;
-
-    if (xioctl(d->fd, AIPU_IOCTL_SCHEDULE_JOB, &jd) < 0) {
-        fprintf(stderr, "[tripi_npu] dev SCHEDULE_JOB failed: %s (head=0x%llx first=0x%llx last=0x%llx ntasks=%u)\n",
-                strerror(errno), (unsigned long long)head_pa, (unsigned long long)first_pa, (unsigned long long)last_pa, ntasks);
-        return -1;
-    }
-    d->stats.jobs_submitted++;
-
-    struct aipu_job_status_desc st[16];
-    double deadline = mono_sec() + 10.0;
-    for (;;) {
-        double rem = deadline - mono_sec();
-        if (rem <= 0.0) {
-            fprintf(stderr, "[tripi_npu] dev job 0x%llx timed out after 10s\n", (unsigned long long)jd.job_id);
-            d->dma_uncertain = true; d->quarantined = true; return -2;
-        }
-        if (d->use_wait_status) {
-            struct aipu_wait_status ws;
-            memset(&ws, 0, sizeof(ws));
-            ws.job_id     = jd.job_id;
-            ws.timeout_ns = (uint64_t)(rem * 1e9);
-            ws.statuses   = (uint64_t)(uintptr_t)st;
-            ws.max_count  = 16;
-            ws.flags      = AIPU_WAIT_FLAG_OF_THIS_THR | AIPU_WAIT_FLAG_BUSY_POLL;
-            if (xioctl(d->fd, AIPU_IOCTL_WAIT_STATUS, &ws) == 0) {
-                for (uint32_t k = 0; k < ws.completed_count; k++) {
-                    if (st[k].state != AIPU_JOB_STATE_DONE) {
-                        fprintf(stderr, "[tripi_npu] dev job 0x%llx EXCEPTION state=%u\n",
-                                (unsigned long long)st[k].job_id, st[k].state);
-                        return -1;
-                    }
-                    if (st[k].job_id == jd.job_id) { d->stats.jobs_completed++; return 0; }
-                }
-                continue;
-            }
-            if (errno == ENOTTY || errno == EINVAL) d->use_wait_status = false;
-            else if (errno == ETIMEDOUT || errno == EAGAIN) continue;
-            else {
-                fprintf(stderr, "[tripi_npu] dev WAIT_STATUS failed: %s\n", strerror(errno));
-                return -1;
-            }
-        }
-        struct pollfd pfd = { d->fd, POLLIN | POLLERR, 0 };
-        int pr = poll(&pfd, 1, (int)(rem * 1e3) + 1);
-        if (pr < 0 && errno == EINTR) continue;
-        struct aipu_job_status_query q;
-        memset(&q, 0, sizeof(q));
-        q.max_cnt = 16; q.of_this_thread = 1; q.status = st;
-        if (xioctl(d->fd, AIPU_IOCTL_QUERY_STATUS, &q) < 0) {
-            fprintf(stderr, "[tripi_npu] dev QUERY_STATUS failed: %s\n", strerror(errno));
-            return -1;
-        }
-        for (uint32_t k = 0; k < q.poll_cnt; k++) {
-            if (st[k].state != AIPU_JOB_STATE_DONE) {
-                fprintf(stderr, "[tripi_npu] dev job 0x%llx EXCEPTION state=%u\n",
-                        (unsigned long long)st[k].job_id, st[k].state);
-                return -1;
-            }
-            if (st[k].job_id == jd.job_id) { d->stats.jobs_completed++; return 0; }
-        }
-    }
 }
 
 static int validate_common_bufs_relocs_jobs(
@@ -2203,11 +1097,10 @@ static int dense_run_graph(TriPiNpuDense27B *npu, int phase, int layer, int real
         }
     }
     if (!gd) return -1;
-    for (uint32_t j = 0; j < gd->n_jobs; j++) {
-        const TriPiNpuJobDesc *jb = &npu->jobs[gd->job_first + j];
-        int rc = dev_submit_and_wait(&npu->dev, jb->tcb_bid, jb->tcb_off, jb->ntasks);
-        if (rc != 0) return rc;
-    }
+    /* W3b dependency contract: Dense-27B phases have sequential inter-job data dependencies
+     * unless the bundle explicitly sets TRIPI_NPU_JOB_FLAG_INDEPENDENT / DEP_MASK in flags. */
+    int rc = tripi_npu_dev_run_jobs_dag(&npu->dev, &npu->jobs[gd->job_first], gd->n_jobs, NULL);
+    if (rc != 0) return rc;
     int gi = tripi_npu_dense_geom_index(npu, real_m);
     if (gi >= 0) {
         if (phase == TRIPI_NPU_DENSE_PHASE_FFN && npu->geoms[gi].bid_y_out >= 0) {
@@ -2290,51 +1183,14 @@ TriPiNpuDense27B *tripi_npu_dense_open(const char *npu_cache_dir, char *err_buf,
 
     TriPiNpuDense27B *npu = (TriPiNpuDense27B *)calloc(1, sizeof(TriPiNpuDense27B));
     if (!npu) { munmap(mm, (size_t)st.st_size); return NULL; }
+    tripi_npu_dev_init(&npu->dev, NULL);
     npu->hdr = h;
-    npu->dev.fd = -1;
-    npu->dev.dma_lat_fd = -1;
-    npu->dev.slot_bytes = h.pack_bytes;
     pthread_mutex_init(&npu->mu, NULL);
     pthread_cond_init(&npu->cv_go, NULL);
     pthread_cond_init(&npu->cv_done, NULL);
 
     if (dev_open_aipu(&npu->dev, err_buf, err_cap) != 0) goto fail;
-    for (int s = 0; s < TRIPI_NPU_MAX_SLOTS; s++) {
-        struct aipu_slot_req sr;
-        memset(&sr, 0, sizeof(sr));
-        sr.bytes = h.pack_bytes;
-        if (xioctl(npu->dev.fd, AIPU_IOCTL_SLOT_ALLOC, &sr) < 0 || !dev_pa_in_asid0(&npu->dev, sr.pa, h.pack_bytes)) {
-            if (sr.id) { __u64 sid = sr.id; xioctl(npu->dev.fd, AIPU_IOCTL_SLOT_FREE, &sid); }
-            set_err(err_buf, err_cap, "SLOT_ALLOC(%llu) failed", (unsigned long long)h.pack_bytes);
-            goto fail;
-        }
-        npu->dev.slots[s].id = sr.id;
-        npu->dev.slots[s].pa = sr.pa;
-        npu->dev.slots[s].dev_addr = (uint32_t)(sr.pa - npu->dev.asid0);
-    }
-
-    npu->dev.wbufs = (NpuWbuf *)calloc((size_t)h.nl, sizeof(NpuWbuf));
-    npu->dev.n_wbufs = h.nl;
-    if (!npu->dev.wbufs) goto fail;
-    for (int l = 0; l < h.nl; l++) {
-        struct aipu_wbuf_req wr;
-        memset(&wr, 0, sizeof(wr));
-        wr.bytes = h.pack_bytes;
-        if (xioctl(npu->dev.fd, AIPU_IOCTL_WBUF_ALLOC, &wr) < 0) {
-            set_err(err_buf, err_cap, "WBUF_ALLOC(L%d) failed", l); goto fail;
-        }
-        void *va = mmap(NULL, (size_t)h.pack_bytes, PROT_READ | PROT_WRITE, MAP_SHARED,
-                        npu->dev.fd, (off_t)(wr.mmap_offset | AIPU_WBUF_MMAP_CACHED));
-        if (va == MAP_FAILED) {
-            va = mmap(NULL, (size_t)h.pack_bytes, PROT_READ | PROT_WRITE, MAP_SHARED,
-                      npu->dev.fd, (off_t)wr.mmap_offset);
-        }
-        if (va == MAP_FAILED) { __u64 wid = wr.id; xioctl(npu->dev.fd, AIPU_IOCTL_WBUF_FREE, &wid); goto fail; }
-        npu->dev.wbufs[l].id = wr.id;
-        npu->dev.wbufs[l].va = va;
-        npu->dev.wbufs[l].bytes = h.pack_bytes;
-        npu->dev.stats.wbuf_physical_bytes += h.pack_bytes;
-    }
+    if (tripi_npu_dev_alloc_slots_and_wbufs(&npu->dev, h.nl, h.pack_bytes, err_buf, err_cap) != 0) goto fail;
 
     {
         DenseLoadCtx lctx = { npu, npu_cache_dir, 0, PTHREAD_MUTEX_INITIALIZER, 0 };
@@ -2343,10 +1199,7 @@ TriPiNpuDense27B *tripi_npu_dense_open(const char *npu_cache_dir, char *err_buf,
         for (int t = 0; t < 4; t++) pthread_join(th[t], NULL);
         pthread_mutex_destroy(&lctx.mu);
         if (lctx.err != 0) { set_err(err_buf, err_cap, "weight load failed"); goto fail; }
-        for (int l = 0; l < h.nl; l++) {
-            munmap(npu->dev.wbufs[l].va, (size_t)npu->dev.wbufs[l].bytes);
-            npu->dev.wbufs[l].va = NULL;
-        }
+        tripi_npu_dev_unmap_wbuf_vas(&npu->dev);
     }
 
     npu->n_geoms  = h.n_geoms;
@@ -2402,6 +1255,7 @@ TriPiNpuDense27B *tripi_npu_dense_open(const char *npu_cache_dir, char *err_buf,
     in->wbuf_gb      = ((double)h.nl * (double)h.pack_bytes) / 1e9;
     in->gm_preload_s = gm_preload_s;
     in->load_s       = mono_sec() - t0;
+    npu->dev.telemetry.cold_to_ready_s = in->load_s;
     return npu;
 
 fail:
@@ -2434,10 +1288,11 @@ void tripi_npu_dense_close(TriPiNpuDense27B *npu) {
 
 void tripi_npu_dense_info(const TriPiNpuDense27B *npu, TriPiNpuDenseInfo *out) { if (npu && out) *out = npu->info; }
 void tripi_npu_dense_stats(const TriPiNpuDense27B *npu, TriPiNpuMoeStats *out) { if (npu && out) *out = npu->dev.stats; }
+void tripi_npu_dense_telemetry(const TriPiNpuDense27B *npu, TriPiNpuTelemetry *out) {
+    if (npu && out) npu_copy_telemetry(&npu->dev, out);
+}
 void tripi_npu_dense_reset_stats(TriPiNpuDense27B *npu) {
-    if (!npu) return;
-    npu->dev.stats.jobs_submitted = npu->dev.stats.jobs_completed = npu->dev.stats.slot_maps = 0;
-    npu->dev.stats.total_exec_s = npu->dev.stats.total_map_s = 0.0;
+    if (npu) tripi_npu_dev_reset_stats(&npu->dev);
 }
 int tripi_npu_dense_geom_index(const TriPiNpuDense27B *npu, int real_m) {
     if (!npu) return -1;
@@ -2813,9 +1668,8 @@ TriPiNpuGemma4 *tripi_npu_g4_open_file(const char *npu_cache_dir, const char *bu
 
     TriPiNpuGemma4 *npu = (TriPiNpuGemma4 *)calloc(1, sizeof(TriPiNpuGemma4));
     if (!npu) { munmap(mm, (size_t)st.st_size); return NULL; }
+    tripi_npu_dev_init(&npu->dev, NULL);
     npu->hdr = h;
-    npu->dev.fd = -1;
-    npu->dev.dma_lat_fd = -1;
     if (dev_open_aipu(&npu->dev, err_buf, err_cap) != 0) goto fail;
 
     npu->n_graphs  = h.n_graphs;
@@ -2943,6 +1797,7 @@ TriPiNpuGemma4 *tripi_npu_g4_open_file(const char *npu_cache_dir, const char *bu
     in->gm_preload_s = gm_preload_s;
     in->wbuf_bytes   = npu->dev.stats.wbuf_physical_bytes;
     in->load_s       = mono_sec() - t0;
+    npu->dev.telemetry.cold_to_ready_s = in->load_s;
     return npu;
 
 fail:
@@ -2963,10 +1818,11 @@ void tripi_npu_g4_close(TriPiNpuGemma4 *npu) {
 
 void tripi_npu_g4_info(const TriPiNpuGemma4 *npu, TriPiNpuG4Info *out) { if (npu && out) *out = npu->info; }
 void tripi_npu_g4_stats(const TriPiNpuGemma4 *npu, TriPiNpuMoeStats *out) { if (npu && out) *out = npu->dev.stats; }
+void tripi_npu_g4_telemetry(const TriPiNpuGemma4 *npu, TriPiNpuTelemetry *out) {
+    if (npu && out) npu_copy_telemetry(&npu->dev, out);
+}
 void tripi_npu_g4_reset_stats(TriPiNpuGemma4 *npu) {
-    if (!npu) return;
-    npu->dev.stats.jobs_submitted = npu->dev.stats.jobs_completed = 0;
-    npu->dev.stats.total_exec_s = 0.0;
+    if (npu) tripi_npu_dev_reset_stats(&npu->dev);
 }
 
 static const TriPiG4GraphDesc *g4_find_graph(const TriPiNpuGemma4 *npu, int kind, int real_m) {
@@ -3051,9 +1907,11 @@ int tripi_npu_g4_run_graph(TriPiNpuGemma4 *npu, int kind, int real_m,
     }
 
     double t0 = mono_sec();
-    for (uint32_t j = 0; j < gd->n_jobs; j++) {
-        const TriPiNpuJobDesc *jb = &npu->jobs[gd->job_first + j];
-        int rc = dev_submit_and_wait(&npu->dev, jb->tcb_bid, jb->tcb_off, jb->ntasks);
+    {
+        /* W3b dependency contract: always pass dep_masks_opt=NULL so legacy unannotated
+         * bundles (flags == 0) execute strictly serially and only jobs explicitly tagged
+         * with TRIPI_NPU_JOB_FLAG_INDEPENDENT or TRIPI_NPU_JOB_DEP_MASK(...) pipeline. */
+        int rc = tripi_npu_dev_run_jobs_dag(&npu->dev, &npu->jobs[gd->job_first], gd->n_jobs, NULL);
         if (rc != 0) {
             npu->dev.quarantined = true;
             if (!npu->dev.sticky_err) npu->dev.sticky_err = rc;

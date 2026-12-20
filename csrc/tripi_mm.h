@@ -112,6 +112,14 @@ void tripi_mm_info(const TriPiMmContext *mm, TriPiMmInfo *out);
 /* Align requested width/height to positive multiples of (patch_size * n_merge). */
 void tripi_mm_align_resolution(const TriPiMmContext *mm, int req_w, int req_h, int *out_w, int *out_h);
 
+/* Aspect-ratio-preserving smart grid sizing for Qwen3.5 / Bonsai-2 (2B/4B/9B) ViT. */
+void tripi_mm_qwen3vl_grid_size(int src_w, int src_h, int step, int max_tokens, int *out_w, int *out_h);
+
+/* Apply PrismML inverse Hadamard (+ explicit sign vector) to dequantized token_embd rows.
+ * Supports Bonsai-2 2B/4B (block_size=512), 9B (block_size=4096), and 27B (block_size=1024).
+ * Returns 1 if transform applied, 0 if not applicable, negative errno on invalid metadata. */
+int tripi_mm_apply_prism_inverse_hadamard(const TriPiGguf *gguf, float *embs, int n_rows, int H);
+
 /* Scoped container demuxers (Annex-B H.264/HEVC, IVF AV1/VP9/VP8, nonfragmented unencrypted single-track MP4). */
 int  tripi_mm_demux_annexb(const uint8_t *data, size_t len, uint32_t codec_fourcc,
                            uint32_t hint_w, uint32_t hint_h, TriPiVideoStream *out,

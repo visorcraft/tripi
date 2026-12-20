@@ -13,9 +13,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "tripi_config.h"
 #include "tripi_gguf.h"
 #include "tripi_lora_types.h"
 #include "tripi_planner.h"
+#include "tripi_registry.h"
 #include "tripi_stream.h"
 #include "tripi_tokenizer.h"
 #include "tripi_pld.h"
@@ -60,6 +62,7 @@ typedef struct {
     /* Signed TriPiPolicy controls (0 = OFF for zero-init safety, -1 = AUTO, 1 = ON) */
     TriPiPolicy npu_policy;
     TriPiPolicy gpu_head_policy;
+    TriPiPolicy gpu_shared_policy; /* Mali-G720 M=1-only shared-expert offload (W3a/W5b) */
     TriPiPolicy bounded_kv_policy;
     int         eager_npu;         /* 0 = lazy init on eligible prefill, 1 = eager at create */
     int         log_plan;          /* 1 = log resolved planner summary at startup */
@@ -205,11 +208,13 @@ typedef struct {
     bool             has_solospec;
     bool             has_zaya_heads;
     bool             has_gpu_head;
+    bool             has_gpu_shared;
     bool             has_stream;
     bool             has_npu;
     bool             has_lora;
     int              n_loras;
     bool             can_batch;
+    int32_t          max_batch_cap; /* Backend max batch B (e.g. 64 for PixelLM, 8 for MoE/Qwen4/Dense-27B/Gemma-4, 1 otherwise) */
     bool             has_recurrent;
     bool             has_loopres;
     int32_t          num_loops;
@@ -241,7 +246,15 @@ void         tripi_gen_params_default(TriPiGenParams *p);
 bool         tripi_engine_mtp_enabled(const TriPiEngine *eng, const TriPiGenParams *gp);
 
 TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg);
+/* Create an engine backed by a registered/synthetic TriPiArchDescriptor + ops vtable (R7). */
+TriPiEngine *tripi_engine_create_synthetic(const TriPiArchDescriptor *desc,
+                                           void *backend_ctx,
+                                           const TriPiEngineInfo *info,
+                                           const TriPiEngineConfig *cfg);
 void         tripi_engine_destroy(TriPiEngine *eng);
+
+const TriPiResolvedConfig  *tripi_engine_resolved_config(const TriPiEngine *eng);
+const TriPiArchDescriptor  *tripi_engine_descriptor(const TriPiEngine *eng);
 
 struct TriPiGemma4Runner;
 struct TriPiPixelModel;
@@ -283,9 +296,26 @@ int     tripi_engine_batch_forward(TriPiEngine *eng, int B, const int *slot_ids,
                                    int32_t *out_argmax_opt, float *out_h_final_opt);
 /* Batched LM head argmax (routes to Mali-G720 GPU head when active, else CPU). */
 int     tripi_engine_head_batch_argmax(TriPiEngine *eng, const float *h_rows, int M_tok, int32_t *out_ids);
+
+/* W9.1: Generic batched LM-head top-k handoff (template: Gemma-4 fused top-k + tripi_engine_sample_topk). */
+typedef struct {
+    int32_t        top_k;          /* 1..256; <=0 or >256 signals full-vocab fallback */
+    float          repeat_penalty; /* <= 1.0001f means none */
+    const int32_t *recent_ids;
+    int            n_recent;
+    int32_t       *out_ids;        /* caller buffer [top_k], sorted desc by (val, -id) */
+    float         *out_vals;       /* caller buffer [top_k], sorted desc by (val, -id) */
+    int32_t        n_out;          /* output count written (0 if unsupported/fallback) */
+} TriPiHeadTopkReq;
+
+int     tripi_engine_head_batch_topk(TriPiEngine *eng, const float *h_rows, int M_tok,
+                                     TriPiHeadTopkReq *reqs);
 /* Batched MTP drafting across B slots (out_drafts stride k; out_n_drafts[b] in 0..k). */
 int     tripi_engine_batch_mtp_draft(TriPiEngine *eng, int B, const int *slot_ids, const float *last_h,
                                      const int32_t *last_toks, int k, int32_t *out_drafts, int *out_n_drafts);
+/* Optional sequence checkpoint serialization via backend coarse ops facade (R7). */
+int     tripi_engine_checkpoint_save(TriPiEngine *eng, int slot_id, void *buf, size_t cap, size_t *out_len);
+int     tripi_engine_checkpoint_load(TriPiEngine *eng, int slot_id, const void *buf, size_t len);
 void    tripi_canonicalize_sampler(const TriPiGenParams *in, int vocab, TriPiCanonSampler *out);
 int32_t tripi_engine_sample(const float *logits, int vocab, const TriPiGenParams *p, uint64_t *rng_state,
                             const int32_t *recent_ids, int n_recent);

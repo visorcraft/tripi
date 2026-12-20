@@ -559,6 +559,8 @@ typedef struct {
 } VisPool;
 
 static VisPool VPOOL;
+static pthread_mutex_t g_vpool_init_mu     = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_vpool_dispatch_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static void vis_pin_cpu(int cpu) {
     cpu_set_t cs;
@@ -624,7 +626,11 @@ static void *vis_worker_main(void *arg) {
 static void vis_pool_ensure(int nt) {
     if (nt < 1) nt = 1;
     if (nt > VIS_MAX_THREADS) nt = VIS_MAX_THREADS;
-    if (VPOOL.inited) return;
+    pthread_mutex_lock(&g_vpool_init_mu);
+    if (VPOOL.inited) {
+        pthread_mutex_unlock(&g_vpool_init_mu);
+        return;
+    }
     memset(&VPOOL, 0, sizeof(VPOOL));
     VPOOL.nt = nt;
     int a720_cpus[8] = { 0, 9, 10, 11, 5, 6, 7, 8 };
@@ -658,6 +664,7 @@ static void vis_pool_ensure(int nt) {
         pthread_create(&VPOOL.thr[t], NULL, vis_worker_main, (void *)(intptr_t)t);
     }
     VPOOL.inited = 1;
+    pthread_mutex_unlock(&g_vpool_init_mu);
 }
 
 static void vis_parallel(VisTaskFn fn, void *ctx) {
@@ -665,6 +672,7 @@ static void vis_parallel(VisTaskFn fn, void *ctx) {
         fn(0, 1, ctx);
         return;
     }
+    pthread_mutex_lock(&g_vpool_dispatch_mu);
     VPOOL.fn = fn;
     VPOOL.ctx = ctx;
     atomic_store_explicit(&VPOOL.done_cnt, 0, memory_order_relaxed);
@@ -688,6 +696,7 @@ static void vis_parallel(VisTaskFn fn, void *ctx) {
         }
         __asm__ volatile("yield" ::: "memory");
     }
+    pthread_mutex_unlock(&g_vpool_dispatch_mu);
 }
 
 // ============================================================================
@@ -2317,7 +2326,33 @@ typedef struct {
     float         *scores_all;
 } VisScratch;
 
-static VisScratch VSCRATCH;
+static VisScratch g_default_vscratch;
+static pthread_mutex_t g_vscratch_default_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local VisScratch *g_cur_vscratch = &g_default_vscratch;
+#define VSCRATCH (*g_cur_vscratch)
+
+void *tripi_vis_ctx_create(void) {
+    return calloc(1, sizeof(VisScratch));
+}
+void *tripi_vis_ctx_bind(void *ctx) {
+    void *prev = (g_cur_vscratch == &g_default_vscratch) ? NULL : (void *)g_cur_vscratch;
+    g_cur_vscratch = ctx ? (VisScratch *)ctx : &g_default_vscratch;
+    return prev;
+}
+void tripi_vis_ctx_destroy(void *ctx) {
+    if (!ctx) return;
+    VisScratch *s = (VisScratch *)ctx;
+    if (g_cur_vscratch == s) g_cur_vscratch = &g_default_vscratch;
+    free(s->patches); free(s->pos_x); free(s->pos_y);
+    free(s->sp_perm); free(s->inv_perm); free(s->win_lo); free(s->win_hi);
+    free(s->hid); free(s->norm); free(s->q_buf); free(s->k_buf); free(s->v_buf);
+    free(s->o_buf); free(s->kh_all); free(s->vh_all); free(s->pos_res);
+    free(s->buf_a); free(s->buf_b); free(s->clamp_s);
+    free(s->bf_s); free(s->q80_s); free(s->q8k_s);
+    free(s->rope_ca); free(s->rope_sa); free(s->rope_cb); free(s->rope_sb);
+    free(s->scores_all);
+    free(s);
+}
 
 static int vis_scratch_ensure(int n_pos, int H, int patch_dim, int max_dim, int dh) {
     size_t need_patches = (size_t)n_pos * (size_t)patch_dim;
@@ -2436,7 +2471,12 @@ int tripi_vision_encode(
     if (patch_dim > max_dim) max_dim = patch_dim;
 
     vis_pool_ensure(spec->n_threads > 0 ? spec->n_threads : 8);
-    if (vis_scratch_ensure(n_pos, H, patch_dim, max_dim, dh) != 0) return -ENOMEM;
+    const int locked_default_scratch = (g_cur_vscratch == &g_default_vscratch);
+    if (locked_default_scratch) pthread_mutex_lock(&g_vscratch_default_mu);
+    if (vis_scratch_ensure(n_pos, H, patch_dim, max_dim, dh) != 0) {
+        if (locked_default_scratch) pthread_mutex_unlock(&g_vscratch_default_mu);
+        return -ENOMEM;
+    }
 
     float *patches = VSCRATCH.patches;
     int   *pos_x   = VSCRATCH.pos_x;
@@ -2744,9 +2784,13 @@ int tripi_vision_encode(
         // Patches are ALREADY in spatial-merge order -> reshape [n_out, nm*nm*H] directly!
         const int merged_dim = nm * nm * H;
         const int mid_dim = spec->mm0_out_dim > 0 ? spec->mm0_out_dim : merged_dim;
-        vis_linear(&spec->mm0, hid, buf_a, n_out, mid_dim, merged_dim, clamp_s, bf_s, q80_s, q8k_s, gpu);
-        vis_apply_act_parallel(buf_a, NULL, (size_t)n_out * mid_dim, 0, 0);
-        vis_linear(&spec->mm2, buf_a, out_embeds, n_out, spec->proj_dim, mid_dim, clamp_s, bf_s, q80_s, q8k_s, gpu);
+        if (spec->mm2.w) {
+            vis_linear(&spec->mm0, hid, buf_a, n_out, mid_dim, merged_dim, clamp_s, bf_s, q80_s, q8k_s, gpu);
+            vis_apply_act_parallel(buf_a, NULL, (size_t)n_out * mid_dim, 0, 0);
+            vis_linear(&spec->mm2, buf_a, out_embeds, n_out, spec->proj_dim, mid_dim, clamp_s, bf_s, q80_s, q8k_s, gpu);
+        } else {
+            vis_linear(&spec->mm0, hid, out_embeds, n_out, spec->proj_dim, merged_dim, clamp_s, bf_s, q80_s, q8k_s, gpu);
+        }
     } else if (spec->arch == TRIPI_VIS_ARCH_MUSE_GLIMMER) {
         // Single-pass inv_perm + channel-outer pixel-shuffle: out[c*(nm*nm) + s] = hid[inv_perm[orig], c]
         const int merged_dim = nm * nm * H;
@@ -2819,5 +2863,6 @@ int tripi_vision_encode(
         }
     }
 
+    if (locked_default_scratch) pthread_mutex_unlock(&g_vscratch_default_mu);
     return n_out;
 }

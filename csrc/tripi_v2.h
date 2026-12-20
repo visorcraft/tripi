@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include "tripi_lora_types.h"
 #include "tripi_stream.h"
+#include "tripi_stream_policy.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -120,6 +121,26 @@ typedef struct {
     int32_t        output_pf_type;
     const TriPiDenseLayer *layers;
 } TriPiDenseSpec;
+
+typedef struct TriPiV2DenseCtx TriPiV2DenseCtx;
+TriPiV2DenseCtx *tripi_v2_dense_ctx_create(void);
+void             tripi_v2_dense_ctx_destroy(TriPiV2DenseCtx *ctx);
+TriPiV2DenseCtx *tripi_v2_dense_ctx_bind(TriPiV2DenseCtx *ctx);
+
+typedef struct TriPiV2MoeCtx TriPiV2MoeCtx;
+TriPiV2MoeCtx *tripi_v2_moe_ctx_create(void);
+void           tripi_v2_moe_ctx_destroy(TriPiV2MoeCtx *ctx);
+TriPiV2MoeCtx *tripi_v2_moe_ctx_bind(TriPiV2MoeCtx *ctx);
+
+typedef struct TriPiV2Q4Ctx TriPiV2Q4Ctx;
+TriPiV2Q4Ctx *tripi_v2_q4_ctx_create(void);
+void          tripi_v2_q4_ctx_destroy(TriPiV2Q4Ctx *ctx);
+TriPiV2Q4Ctx *tripi_v2_q4_ctx_bind(TriPiV2Q4Ctx *ctx);
+
+typedef struct TriPiV2GptOssCtx TriPiV2GptOssCtx;
+TriPiV2GptOssCtx *tripi_v2_gptoss_ctx_create(void);
+void              tripi_v2_gptoss_ctx_destroy(TriPiV2GptOssCtx *ctx);
+TriPiV2GptOssCtx *tripi_v2_gptoss_ctx_bind(TriPiV2GptOssCtx *ctx);
 
 int     tripi_v2_dense_init(const TriPiDenseSpec *spec);
 int     tripi_v2_dense_set_lora(const TriPiLoraSpec *spec);
@@ -405,6 +426,7 @@ void    tripi_v2_moe_commit_spec_path(const int32_t *node_path, int pos0, int pa
 int     tripi_v2_row_type_supported(int ggml_type, int K);
 void    tripi_v2_dequant_rows_f32(const uint8_t *src, int type, const int32_t *row_ids, int n_rows, int K, float *out_f32);
 int     tripi_v2_dequant_rows_to_q8(const uint8_t *src, int type, const int32_t *row_ids, int n_rows, int K, int8_t *out_q, uint16_t *out_d);
+int     tripi_v2_dequant_rows_to_q8_f32s(const uint8_t *src, int type, const int32_t *row_ids, int n_rows, int K, int8_t *out_q, float *out_d);
 int     tripi_v2_bf16_to_q8(const uint16_t *src, const int32_t *row_ids, int n_rows, int K, int8_t *out_q, uint16_t *out_d);
 
 // Exact PrismML Hadamard Activation Rotation (Ternary-Bonsai-2.5-27B PQ2_0 / Q2_0!)
@@ -426,7 +448,6 @@ void    tripi_v2_fwht_rows_f32(float *x, int n_rows, int K, int block_size, cons
 
 // 3-Way Cooperative Dense FFN Hooks (Qwen3.8-27B & Ternary-Bonsai-2.5-27B: NPU + Mali-G720 GPU + 7x A720!)
 int     tripi_v2_moe_set_spec_capture(int enable, int M_tok);
-void    tripi_v2_moe_set_spec_alloc_fail_for_test(int fail_after);
 void    tripi_v2_moe_dense_attn_prep(int layer, int n, int pos0, float *npu_hin_va, float *gpu_hin_opt);
 void    tripi_v2_moe_dense_attn_start(int layer, int n, int pos0, float *npu_hin_va);
 void    tripi_v2_moe_dense_attn_cpu(int layer, int n, int pos0, int attn_npu);
@@ -808,6 +829,7 @@ void    tripi_v2_q4_clear_error(void);
 int     tripi_v2_q4_set_trace(const char *path);
 void    tripi_v2_q4_get_prefetch_stats(uint64_t *pred_total, uint64_t *pred_hits, uint64_t *actual_total);
 void    tripi_v2_q4_reset_prefetch_stats(void);
+void    tripi_v2_q4_get_policy_stats(TriPiStreamPolicyStats *out);
 
 typedef struct {
     uint16_t expert_id;
@@ -822,6 +844,7 @@ void    tripi_v2_moe_clear_error(void);
 int     tripi_v2_moe_set_trace(const char *path);
 void    tripi_v2_moe_get_prefetch_stats(uint64_t *pred_total, uint64_t *pred_hits, uint64_t *actual_total);
 void    tripi_v2_moe_reset_prefetch_stats(void);
+void    tripi_v2_moe_get_policy_stats(TriPiStreamPolicyStats *out);
 
 // ============================================================================
 // Native gpt-oss (OpenAI MoE: MXFP4 + SWA/Full + Attn Sinks + YaRN + Biases)
@@ -885,6 +908,8 @@ void    tripi_v2_gptoss_clear_error(void);
 int     tripi_v2_gptoss_set_trace(const char *path);
 void    tripi_v2_gptoss_get_prefetch_stats(uint64_t *pred_total, uint64_t *pred_hits, uint64_t *actual_total);
 void    tripi_v2_gptoss_reset_prefetch_stats(void);
+void    tripi_v2_gptoss_get_policy_stats(TriPiStreamPolicyStats *out);
+void    tripi_v2_gptoss_set_prefetch_lookahead(int max_lookahead);
 int32_t tripi_v2_gptoss_prefill(const int32_t *ids, int n, int pos0, float *out_h_opt, int do_head);
 int32_t tripi_v2_gptoss_step(int32_t tok, int pos, float *out_h_opt, int head_r0, int head_r1, float *out_best_val);
 void    tripi_v2_gptoss_logits(const float *h_final, float *out_logits);

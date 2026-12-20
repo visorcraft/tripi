@@ -126,9 +126,10 @@ int test_engine_safety_0a(void) {
     TriPiEngine *e1 = tripi_engine_create(&cfg);
     EXPECT(e1 != NULL, "load ERNIE for 0A safety tests");
 
-    /* 1. Process-level global family ownership guard rejects duplicate simultaneous Dense engine */
+    /* 1. R1 instance-backed backends allow two simultaneous same-family CPU engines */
     TriPiEngine *e2 = tripi_engine_create(&cfg);
-    EXPECT(e2 == NULL, "duplicate simultaneous global family engine must be rejected");
+    EXPECT(e2 != NULL, "R1 simultaneous same-family CPU engine must succeed");
+    tripi_engine_destroy(e2);
 
     /* 2. Status/token separation: headless prefill returns rc=0 with tok=-1 and last_error=0 */
     int32_t pids[4] = { 1, 2, 3, 4 };
