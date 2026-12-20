@@ -10,6 +10,8 @@
 #include <string.h>
 #include <stdbool.h>
 #include <unistd.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 
 static int g_tests_run = 0;
 static int g_tests_failed = 0;
@@ -374,6 +376,54 @@ static void test_ple_cache_admission(void) {
 }
 
 /* ----------------------------------------------------------------------------
+ * 6b. Admitted PLE prewarm + per-chunk dedup/prefetch stays byte-identical
+ * ---------------------------------------------------------------------------- */
+static void test_ple_prewarm_and_chunk_prefetch(void) {
+    const uint32_t row_bytes = 64;
+    const uint64_t n_rows = 32;
+    char tmpl[] = "/tmp/tripi_ple_prewarm_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0, "mkstemp failed");
+    uint8_t *table = (uint8_t *)malloc((size_t)n_rows * row_bytes);
+    CHECK(table != NULL, "table alloc failed");
+    for (uint64_t r = 0; r < n_rows; r++) {
+        memset(table + r * row_bytes, (int)(r + 3), row_bytes);
+    }
+    CHECK(pwrite(fd, table, (size_t)n_rows * row_bytes, 0) == (ssize_t)(n_rows * row_bytes), "pwrite failed");
+    void *map = mmap(NULL, (size_t)n_rows * row_bytes, PROT_READ, MAP_SHARED, fd, 0);
+    CHECK(map != MAP_FAILED, "mmap failed");
+
+    TriPiStreamConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.ple_cache_bytes = 16u * (row_bytes + 8u);
+    cfg.io_backend = TRIPI_STREAM_IO_PREAD_BUFFERED;
+    TriPiStreamStore *st = tripi_stream_create(&cfg);
+    CHECK(st != NULL, "ple-only store create failed");
+    CHECK(tripi_stream_ple_init(st, fd, 0, row_bytes, n_rows, 0) == 0, "ple init failed");
+    CHECK(tripi_stream_ple_bind_mmap(st, map, n_rows * row_bytes) == 0, "bind mmap failed");
+    CHECK(tripi_stream_ple_apply_prewarm(st, 1, 8) == 0, "apply prewarm failed");
+
+    uint32_t chunk[8] = { 3, 3, 7, 1, 7, 9, 1, 3 };
+    CHECK(tripi_stream_ple_prefetch_chunk(st, chunk, 8) == 0, "chunk prefetch failed");
+
+    uint8_t got[8 * 64];
+    uint8_t ref[8 * 64];
+    CHECK(tripi_stream_ple_fetch_raw(st, chunk, 8, got) == 0, "fetch after prewarm failed");
+    for (int i = 0; i < 8; i++) {
+        memcpy(ref + i * row_bytes, table + (size_t)chunk[i] * row_bytes, row_bytes);
+    }
+    CHECK(memcmp(got, ref, sizeof(got)) == 0, "prewarm/prefetch must preserve byte-identical PLE rows");
+
+    CHECK(sizeof(TriPiStreamStats) == 312u, "TriPiStreamStats ABI must stay 312 bytes");
+
+    tripi_stream_destroy(st);
+    munmap(map, (size_t)n_rows * row_bytes);
+    close(fd);
+    unlink(tmpl);
+    free(table);
+}
+
+/* ----------------------------------------------------------------------------
  * 7. End-to-end integration with real TriPiStreamStore (CRC32C + multi-layer)
  * ---------------------------------------------------------------------------- */
 static void test_end_to_end_with_stream_store(void) {
@@ -653,6 +703,20 @@ static void test_measured_recent_io_stall_and_prefill_bypass(void) {
           "policy must adopt measured stall_frac (got %.4f vs %.4f)",
           ps.io_stall_frac, stall_frac);
 
+    /* Stats-read path used to pass -1.0, which overwrote the measured stall
+     * fraction with the miss-rate fallback. A subsequent unknown observation
+     * must leave the measured value intact. */
+    tripi_stream_policy_sync_stats(pol, &ss, -1.0);
+    tripi_stream_policy_get_stats(pol, &ps);
+    CHECK(fabs(ps.io_stall_frac - stall_frac) < 1e-6,
+          "stats read with unknown stall must not clobber measured stall_frac (got %.4f vs %.4f)",
+          ps.io_stall_frac, stall_frac);
+    tripi_stream_policy_sync_stats(pol, &ss, tripi_stream_recent_io_stall_frac(store));
+    tripi_stream_policy_get_stats(pol, &ps);
+    CHECK(fabs(ps.io_stall_frac - stall_frac) < 1e-6,
+          "stats read with recent stall must keep measured stall_frac (got %.4f vs %.4f)",
+          ps.io_stall_frac, stall_frac);
+
     /* P1-11: even with force_enable=1, 64-row minimum safety floor must reject tiny RAM-capped cache */
     TriPiPlePolicyInput pin;
     TriPiPlePolicyDecision pdec;
@@ -888,6 +952,7 @@ int main(void) {
     RUN_TEST(test_high_hit_regime_qwen38_flash);
     RUN_TEST(test_io_stall_regime_gptoss_multilayer);
     RUN_TEST(test_ple_cache_admission);
+    RUN_TEST(test_ple_prewarm_and_chunk_prefetch);
     RUN_TEST(test_end_to_end_with_stream_store);
     RUN_TEST(test_post_io_actual_byte_accounting);
     RUN_TEST(test_measured_recent_io_stall_and_prefill_bypass);

@@ -227,6 +227,13 @@ typedef struct {
     _Atomic uint64_t misses;
     _Atomic uint64_t bytes_read;
     _Atomic uint64_t io_ns;
+    const uint8_t   *mmap_ptr;
+    uint64_t         mmap_bytes;
+    int              admit_prewarm;
+    uint32_t         prewarm_rows;
+    pthread_t        prewarm_thread;
+    int              prewarm_started;
+    volatile int     prewarm_stop;
 } PleStore;
 
 struct TriPiStreamStore {
@@ -1160,6 +1167,11 @@ TriPiStreamStore *tripi_stream_create(const TriPiStreamConfig *cfg) {
 
 void tripi_stream_destroy(TriPiStreamStore *st) {
     if (!st) return;
+    if (st->ple.prewarm_started) {
+        st->ple.prewarm_stop = 1;
+        pthread_join(st->ple.prewarm_thread, NULL);
+        st->ple.prewarm_started = 0;
+    }
     if (st->io_thread_started) {
         pthread_mutex_lock(&st->mu);
         st->stop_worker = 1;
@@ -1998,5 +2010,93 @@ scatter_and_cache:
     atomic_fetch_add(&ps->io_ns, stream_now_ns() - t0);
     free(uniq_idx);
     if (misses != stack_miss) free(misses);
+    return rc;
+}
+
+int tripi_stream_ple_bind_mmap(TriPiStreamStore *st, const void *mmap_ptr, uint64_t nbytes) {
+    if (!st || !st->ple.active) return -1;
+    st->ple.mmap_ptr = (const uint8_t *)mmap_ptr;
+    st->ple.mmap_bytes = nbytes;
+    return 0;
+}
+
+static void *ple_prewarm_worker(void *arg) {
+    TriPiStreamStore *st = (TriPiStreamStore *)arg;
+    PleStore *ps = &st->ple;
+    if (ps->prewarm_stop) return NULL;
+    uint64_t bytes = ps->mmap_bytes;
+    if (ps->prewarm_rows > 0 && ps->row_bytes > 0) {
+        uint64_t want = (uint64_t)ps->prewarm_rows * (uint64_t)ps->row_bytes;
+        if (want < bytes || bytes == 0) bytes = want;
+    }
+    if (ps->mmap_ptr && bytes > 0) {
+        (void)madvise((void *)ps->mmap_ptr, (size_t)bytes, MADV_WILLNEED);
+        volatile uint8_t sink = 0;
+        for (uint64_t off = 0; off < bytes && !ps->prewarm_stop; off += 4096) {
+            sink ^= ps->mmap_ptr[off];
+        }
+        (void)sink;
+    } else if (ps->fd >= 0 && bytes > 0) {
+        (void)posix_fadvise(ps->fd, (off_t)ps->file_off, (off_t)bytes, POSIX_FADV_WILLNEED);
+    }
+    if (!ps->prewarm_stop && ps->prewarm_rows > 0 && ps->n_rows > 0) {
+        uint32_t n = ps->prewarm_rows;
+        if ((uint64_t)n > ps->n_rows) n = (uint32_t)ps->n_rows;
+        if (n > 4096u) n = 4096u;
+        uint32_t *ids = (uint32_t *)malloc((size_t)n * sizeof(uint32_t));
+        if (ids) {
+            for (uint32_t i = 0; i < n; i++) ids[i] = i;
+            (void)tripi_stream_ple_prefetch(st, ids, (int)n);
+            free(ids);
+        }
+    }
+    return NULL;
+}
+
+int tripi_stream_ple_apply_prewarm(TriPiStreamStore *st, int admit_prewarm, uint32_t prewarm_rows) {
+    if (!st || !st->ple.active) return -1;
+    PleStore *ps = &st->ple;
+    if (ps->prewarm_started) {
+        ps->prewarm_stop = 1;
+        pthread_join(ps->prewarm_thread, NULL);
+        ps->prewarm_started = 0;
+    }
+    ps->admit_prewarm = admit_prewarm ? 1 : 0;
+    ps->prewarm_rows = prewarm_rows;
+    ps->prewarm_stop = 0;
+    if (!ps->admit_prewarm || ps->prewarm_rows == 0) return 0;
+    if (pthread_create(&ps->prewarm_thread, NULL, ple_prewarm_worker, st) != 0) return -1;
+    ps->prewarm_started = 1;
+    return 0;
+}
+
+int tripi_stream_ple_prefetch_chunk(TriPiStreamStore *st, const uint32_t *row_ids, int n_rows) {
+    if (!st || !st->ple.active || !row_ids || n_rows <= 0) return 0;
+    if (!st->ple.admit_prewarm) return 0;
+    uint32_t stack_ids[256];
+    uint32_t *uniq = (n_rows <= 256) ? stack_ids : (uint32_t *)malloc((size_t)n_rows * sizeof(uint32_t));
+    if (!uniq) return -ENOMEM;
+    int n_uniq = 0;
+    for (int i = 0; i < n_rows; i++) {
+        uint32_t rid = row_ids[i];
+        int seen = 0;
+        for (int j = 0; j < n_uniq; j++) {
+            if (uniq[j] == rid) { seen = 1; break; }
+        }
+        if (!seen) uniq[n_uniq++] = rid;
+    }
+    int rc = 0;
+    if (st->ple.mmap_ptr && st->ple.row_bytes > 0) {
+        for (int i = 0; i < n_uniq; i++) {
+            uint64_t off = (uint64_t)uniq[i] * (uint64_t)st->ple.row_bytes;
+            if (off < st->ple.mmap_bytes) {
+                size_t len = st->ple.row_bytes;
+                if (off + len > st->ple.mmap_bytes) len = (size_t)(st->ple.mmap_bytes - off);
+                (void)madvise((void *)(st->ple.mmap_ptr + off), len, MADV_WILLNEED);
+            }
+        }
+    }
+    rc = tripi_stream_ple_prefetch(st, uniq, n_uniq);
+    if (uniq != stack_ids) free(uniq);
     return rc;
 }

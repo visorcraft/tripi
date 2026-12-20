@@ -81,6 +81,7 @@ struct TriPiStreamPolicy {
     uint64_t store_nvme_bytes;
     double   cache_hit_rate;
     double   io_stall_frac;
+    int32_t  io_stall_measured;
     double   achieved_qd;
     double   avg_read_ns;
     double   avg_residual_wait_ns;
@@ -206,6 +207,7 @@ TriPiStreamPolicy *tripi_stream_policy_create(const TriPiStreamPolicyConfig *cfg
     pol->last_layer = -1;
     pol->cache_hit_rate = 0.70;
     pol->io_stall_frac = 0.50;
+    pol->io_stall_measured = 0;
     pol->avg_read_ns = ((double)pol->cfg.expert_bytes / (pol->cfg.nvme_bw_gbps * 1e9)) * 1e9;
     pol->avg_residual_wait_ns = 0.0;
     pol->active_lookahead_depth = pol->cfg.max_lookahead_layers;
@@ -258,6 +260,8 @@ void tripi_stream_policy_reset_stats(TriPiStreamPolicy *pol) {
     memset(pol->pending_cnt, 0, (size_t)pol->cfg.n_layers * sizeof(int32_t));
     pol->last_layer = -1;
     pol->last_k = 0;
+    pol->io_stall_measured = 0;
+    pol->io_stall_frac = 0.50;
 }
 
 int tripi_stream_policy_set_transition_table(
@@ -378,8 +382,10 @@ void tripi_stream_policy_sync_stats(
     }
     if (observed_io_stall_frac >= 0.0) {
         pol->io_stall_frac = clamp_d(observed_io_stall_frac, 0.0, 1.0);
-    } else if (tot_acc >= 32) {
-        // Fallback proxy only when caller has not supplied a measured exposed stall fraction
+        pol->io_stall_measured = 1;
+    } else if (!pol->io_stall_measured && tot_acc >= 32) {
+        /* Fallback proxy only when no measured exposed stall fraction has been recorded.
+         * Stats getters must not clobber a previously measured recent stall fraction. */
         double miss_rate = 1.0 - pol->cache_hit_rate;
         pol->io_stall_frac = clamp_d(miss_rate * 2.5, 0.0, 1.0);
     }

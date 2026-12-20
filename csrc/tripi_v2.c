@@ -12,6 +12,7 @@
 #include "tripi_cpu_topo.h"
 #include "tripi_executor.h"
 #include "tripi_quant.inc"
+#include "tripi_spec_moe_mask.h"
 
 #include <pthread.h>
 #include <sched.h>
@@ -3860,6 +3861,8 @@ typedef struct {
     int             gdn_spec_active;      // 1 when gdn_state is immutable committed & verify writes gdn_snap
     int             gdn_spec_written;     // 1 once verify wrote speculative state into gdn_snap
     int             in_verify;            // 1 while inside verify_batch (CPU or hetero)
+    int             spec_moe_mask;        // 1 while verify applies tail routing mask
+    int             spec_moe_keep_last;   // last unmasked verify row
     int             spec_capture;         // 1 during verify_batch (M<=spec_cap) to record recurrent inputs
     int             spec_cap;             // allocated rows in spec_conv_in / spec_gdn_* (16, 32, or 64)
     float         **spec_conv_in;         // [nl][spec_cap * (gdn_c or 3*H)]
@@ -8425,7 +8428,8 @@ void tripi_v2_moe_get_policy_stats(TriPiStreamPolicyStats *out) {
         if (M_STREAM_STORE) {
             TriPiStreamStats ss;
             tripi_stream_get_stats(M_STREAM_STORE, &ss);
-            tripi_stream_policy_sync_stats(M_STREAM_POLICY, &ss, -1.0);
+            tripi_stream_policy_sync_stats(M_STREAM_POLICY, &ss,
+                                          tripi_stream_recent_io_stall_frac(M_STREAM_STORE));
         }
         tripi_stream_policy_get_stats(M_STREAM_POLICY, out);
     } else {
@@ -8850,6 +8854,9 @@ static void v2_moe_run_single_layer(
     }
     if (!early_route) {
         v2_moe_route_tokens(L, s->pre_attn_router ? M.router_in : M.h_buf, n, top_ids, top_wts);
+    }
+    if (M.in_verify && M.spec_moe_mask && n > 2) {
+        M.spec_moe_keep_last = tripi_spec_moe_mask_tail(n, TOPK, top_ids, top_wts);
     }
     {
         uint64_t seen[8] = {0};
@@ -11378,12 +11385,17 @@ void tripi_v2_moe_verify_batch(const int32_t *ids, int M_tok, int pos0,
     }
     M.spec_capture = (sc_rc > 0) ? 1 : 0;
     M.in_verify = 1;
+    M.spec_moe_mask = (tripi_spec_moe_mask_enabled() && M_tok > 2) ? 1 : 0;
+    M.spec_moe_keep_last = M_tok - 1;
     double t_vb0 = v2_now_ms();
     v2_moe_forward_chunk(ids, M_tok, pos0);
     M.prof.verify_body_s += (v2_now_ms() - t_vb0) * 1e-3;
     M.in_verify = 0;
     M.spec_capture = 0;
-    if (M_STREAM_LAST_ERR != 0) return;
+    if (M_STREAM_LAST_ERR != 0) {
+        M.spec_moe_mask = 0;
+        return;
+    }
     // Capture post-last-layer aux if requested (l == nl_mem; LoopRes already captured inside v2_moe_forward_chunk)
     if (!M.loopres_active && M.n_aux > 0 && M.aux_buf) {
         const int nl_end = v2_moe_nl_mem();
@@ -11403,16 +11415,58 @@ void tripi_v2_moe_verify_batch(const int32_t *ids, int M_tok, int pos0,
     if (out_h_norm_opt) {
         memcpy(out_h_norm_opt, M.h_buf, (size_t)M_tok * s->H * sizeof(float));
     }
-    if (out_argmax) {
+    int32_t local_argmax[64];
+    int32_t *argmax_dst = out_argmax;
+    if (M.spec_moe_mask && !argmax_dst && M_tok <= 64) argmax_dst = local_argmax;
+    if (argmax_dst) {
         double t_vh0 = v2_now_ms();
         const float *h_in = M.h_buf;
         if (M.hdmd_block_size > 0 && (M.hdmd_global_mask & TRIPI_HDMD_OUTPUT)) {
             v2_hdmd_transform_batch(M.h_buf, M.hdmd_buf, M_tok, s->H, 0, 0, 0);
             h_in = M.hdmd_buf;
         }
-        v2_run_head_batch_argmax(s->output_w, s->output_type, s->vocab, s->H, h_in, M_tok, out_argmax);
+        v2_run_head_batch_argmax(s->output_w, s->output_type, s->vocab, s->H, h_in, M_tok, argmax_dst);
         M.prof.verify_head_s += (v2_now_ms() - t_vh0) * 1e-3;
     }
+    if (M.spec_moe_mask && argmax_dst) {
+        int a = tripi_spec_greedy_accept(ids, argmax_dst, M_tok);
+        if (tripi_spec_moe_mask_needs_recompute(a, M.spec_moe_keep_last)) {
+            tripi_v2_moe_restore_state();
+            M.spec_moe_mask = 0;
+            M.in_verify = 1;
+            M.spec_capture = (sc_rc > 0) ? 1 : 0;
+            v2_moe_forward_chunk(ids, M_tok, pos0);
+            M.in_verify = 0;
+            M.spec_capture = 0;
+            if (M_STREAM_LAST_ERR != 0) return;
+            if (!M.loopres_active && M.n_aux > 0 && M.aux_buf) {
+                const int nl_end = v2_moe_nl_mem();
+                for (int ai = 0; ai < M.n_aux; ai++) {
+                    if (M.aux_layers[ai] == nl_end) {
+                        for (int t = 0; t < M_tok; t++) {
+                            memcpy(M.aux_buf + ((size_t)t * M.n_aux + ai) * s->H,
+                                   M.x_buf + (size_t)t * s->H, (size_t)s->H * sizeof(float));
+                        }
+                    }
+                }
+            }
+            for (int t = 0; t < M_tok; t++) {
+                v2_rmsnorm(M.x_buf + (size_t)t * s->H, s->out_norm, s->H, s->eps, M.h_buf + (size_t)t * s->H);
+            }
+            if (out_h_norm_opt) {
+                memcpy(out_h_norm_opt, M.h_buf, (size_t)M_tok * s->H * sizeof(float));
+            }
+            if (out_argmax) {
+                const float *h_in = M.h_buf;
+                if (M.hdmd_block_size > 0 && (M.hdmd_global_mask & TRIPI_HDMD_OUTPUT)) {
+                    v2_hdmd_transform_batch(M.h_buf, M.hdmd_buf, M_tok, s->H, 0, 0, 0);
+                    h_in = M.hdmd_buf;
+                }
+                v2_run_head_batch_argmax(s->output_w, s->output_type, s->vocab, s->H, h_in, M_tok, out_argmax);
+            }
+        }
+    }
+    M.spec_moe_mask = 0;
 }
 
 void tripi_v2_moe_commit_spec_state(const int32_t *accepted_ids, int pos0, int n_acc, int M_verified) {
