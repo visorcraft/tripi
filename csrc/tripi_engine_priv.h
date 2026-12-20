@@ -85,18 +85,23 @@ typedef int  (*cix_shared_bank_init_fn)(const char *, uint32_t, uint32_t, uint32
 typedef int  (*cix_shared_bank_set_f32s_fn)(uint32_t, const int8_t *, const float *,
                                             const int8_t *, const float *,
                                             const int8_t *, const float *, const float *);
-typedef int  (*cix_shared_bank_submit_fn)(int, const float *, int);
-typedef int  (*cix_shared_bank_wait_add_fn)(int, float *);
-typedef void (*cix_shared_bank_free_fn)(void);
+typedef int      (*cix_shared_bank_submit_fn)(int, const float *, int);
+typedef int      (*cix_shared_bank_wait_add_fn)(int, float *);
+typedef void     (*cix_shared_bank_free_fn)(void);
+typedef uint64_t (*cix_shared_bank_owner_fn)(void);
+typedef void     (*cix_shared_bank_free_owned_fn)(uint64_t);
 
 typedef struct {
-    void                       *dl;
-    cix_shared_bank_init_fn     bank_init;
-    cix_shared_bank_set_f32s_fn bank_set_layer_f32s;
-    cix_shared_bank_submit_fn   bank_submit;
-    cix_shared_bank_wait_add_fn bank_wait_add;
-    cix_shared_bank_free_fn     bank_free;
-    bool                        active;
+    void                         *dl;
+    cix_shared_bank_init_fn       bank_init;
+    cix_shared_bank_set_f32s_fn   bank_set_layer_f32s;
+    cix_shared_bank_submit_fn     bank_submit;
+    cix_shared_bank_wait_add_fn   bank_wait_add;
+    cix_shared_bank_free_fn       bank_free;
+    cix_shared_bank_owner_fn      bank_owner;
+    cix_shared_bank_free_owned_fn bank_free_owned;
+    uint64_t                      owner_token;
+    bool                          active;
 } GpuSharedState;
 
 struct TriPiEngine {

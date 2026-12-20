@@ -245,7 +245,12 @@ void tripi_eng_free_gpu_shared(TriPiEngine *eng) {
             tripi_v2_q4_set_gpu_shexp(NULL, NULL, 0, 0);
             if (eng->v2_q4_ctx) (void)tripi_v2_q4_ctx_bind(prev);
         }
-        if (gs->bank_free) gs->bank_free();
+        if (gs->bank_free_owned && gs->owner_token != 0ULL) {
+            gs->bank_free_owned(gs->owner_token);
+        } else if (gs->bank_free) {
+            gs->bank_free();
+        }
+        gs->owner_token = 0ULL;
     }
     if (gs->dl) dlclose(gs->dl);
     memset(gs, 0, sizeof(*gs));
@@ -311,6 +316,8 @@ int tripi_eng_init_gpu_shared(TriPiEngine *eng) {
     gs->bank_submit         = (cix_shared_bank_submit_fn)dlsym(dl, "tripi_gpu_shared_bank_submit");
     gs->bank_wait_add       = (cix_shared_bank_wait_add_fn)dlsym(dl, "tripi_gpu_shared_bank_wait_add");
     gs->bank_free           = (cix_shared_bank_free_fn)dlsym(dl, "tripi_gpu_shared_bank_free");
+    gs->bank_owner          = (cix_shared_bank_owner_fn)dlsym(dl, "tripi_gpu_shared_bank_owner");
+    gs->bank_free_owned     = (cix_shared_bank_free_owned_fn)dlsym(dl, "tripi_gpu_shared_bank_free_owned");
     if (!gs->bank_init || !gs->bank_set_layer_f32s || !gs->bank_submit || !gs->bank_wait_add || !gs->bank_free) {
         dlclose(dl);
         memset(gs, 0, sizeof(*gs));
@@ -323,6 +330,7 @@ int tripi_eng_init_gpu_shared(TriPiEngine *eng) {
         memset(gs, 0, sizeof(*gs));
         return -1;
     }
+    gs->owner_token = gs->bank_owner ? gs->bank_owner() : 0ULL;
 
     int8_t *wg_q = (int8_t *)tripi_eng_aligned64_alloc((size_t)sff * (size_t)H);
     float  *wg_s = (float  *)tripi_eng_aligned64_alloc((size_t)sff * (size_t)(H / 32) * sizeof(float));
@@ -332,7 +340,8 @@ int tripi_eng_init_gpu_shared(TriPiEngine *eng) {
     float  *wd_s = (float  *)tripi_eng_aligned64_alloc((size_t)H * (size_t)(sff / 32) * sizeof(float));
     if (!wg_q || !wg_s || !wu_q || !wu_s || !wd_q || !wd_s) {
         free(wg_q); free(wg_s); free(wu_q); free(wu_s); free(wd_q); free(wd_s);
-        gs->bank_free();
+        if (gs->bank_free_owned && gs->owner_token != 0ULL) gs->bank_free_owned(gs->owner_token);
+        else gs->bank_free();
         dlclose(dl);
         memset(gs, 0, sizeof(*gs));
         return -1;
@@ -367,7 +376,8 @@ int tripi_eng_init_gpu_shared(TriPiEngine *eng) {
     free(wg_q); free(wg_s); free(wu_q); free(wu_s); free(wd_q); free(wd_s);
 
     if (rc != 0) {
-        gs->bank_free();
+        if (gs->bank_free_owned && gs->owner_token != 0ULL) gs->bank_free_owned(gs->owner_token);
+        else gs->bank_free();
         dlclose(dl);
         memset(gs, 0, sizeof(*gs));
         return -1;

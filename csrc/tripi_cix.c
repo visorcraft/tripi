@@ -638,6 +638,9 @@ static struct {
     volatile int job_gen;
     volatile int job_type;
     volatile int job_done;
+    /* R1: active per-instance DFlash2/ZAYA TLS contexts propagated to CIX workers */
+    void *active_df_ctx;
+    void *active_zd_ctx;
 
     // Dedicated 4x Cortex-A520 (cpu1..4) work-stealing & async helper pool (0 overhead on A720 chain!)
     int nt_a520;
@@ -3929,8 +3932,16 @@ static void *pool_worker_fn(void *arg) {
             int q1 = (int)(n_q * S.w_pref[w->tid + 1] + 0.5);
             if (q0 < q1) pack_q4_g128_from_q8_range(S.pk_wq, S.pk_ws, S.pk_scol, S.pk_hdiag, q0, q1, S.pk_K, S.pk_dst, S.pk_use_gsq);
         }
-        else if (jt == JOB_DFLASH2) worker_run_dflash2(w);
-        else if (jt == JOB_ZAYA_DRAFT) worker_run_zaya_draft(w);
+        else if (jt == JOB_DFLASH2) {
+            void *prev_df = tripi_cix_dflash2_ctx_bind(S.active_df_ctx);
+            worker_run_dflash2(w);
+            (void)tripi_cix_dflash2_ctx_bind(prev_df);
+        }
+        else if (jt == JOB_ZAYA_DRAFT) {
+            void *prev_zd = tripi_cix_zaya_ctx_bind(S.active_zd_ctx);
+            worker_run_zaya_draft(w);
+            (void)tripi_cix_zaya_ctx_bind(prev_zd);
+        }
         else if (jt == JOB_LOGITS_Q8_FP32) {
             int r0 = (int)(S.lq8_V * S.w_pref[w->tid] + 0.5);
             int r1 = (int)(S.lq8_V * S.w_pref[w->tid + 1] + 0.5);
@@ -4027,7 +4038,12 @@ static void wait_a520(void) {
     }
 }
 
+static void *tripi_cix_dflash2_ctx_current(void);
+static void *tripi_cix_zaya_ctx_current(void);
+
 static void dispatch_pool(int job_type) {
+    S.active_df_ctx = tripi_cix_dflash2_ctx_current();
+    S.active_zd_ctx = tripi_cix_zaya_ctx_current();
     __atomic_store_n(&S.job_type, job_type, __ATOMIC_RELAXED);
     __atomic_store_n(&S.job_done, 0, __ATOMIC_RELAXED);
     __atomic_fetch_add(&S.job_gen, 1, __ATOMIC_RELEASE);
