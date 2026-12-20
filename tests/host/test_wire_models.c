@@ -257,9 +257,10 @@ static void write_synthetic_cascade3_gguf(const char *path) {
 
 typedef struct {
     char     name[128];
+    char     dtype[8];
     int      ndims;
     uint64_t dims[4];
-    float   *data;
+    void    *data;
     size_t   nbytes;
 } StSpec;
 
@@ -269,6 +270,7 @@ static void add_st_f32(StSpec *arr, int *n, const char *name,
     StSpec *e = &arr[(*n)++];
     memset(e, 0, sizeof(*e));
     snprintf(e->name, sizeof(e->name), "%s", name);
+    snprintf(e->dtype, sizeof(e->dtype), "F32");
     e->ndims = ndims;
     e->dims[0] = d0; e->dims[1] = d1; e->dims[2] = d2; e->dims[3] = d3;
     size_t ne = (size_t)d0;
@@ -276,9 +278,37 @@ static void add_st_f32(StSpec *arr, int *n, const char *name,
     if (ndims >= 3) ne *= (size_t)d2;
     if (ndims >= 4) ne *= (size_t)d3;
     e->nbytes = ne * sizeof(float);
-    e->data = (float *)malloc(e->nbytes);
-    CHECK(e->data != NULL, "OOM st tensor %s", name);
-    for (size_t i = 0; i < ne; i++) e->data[i] = next_f32(scale, bias);
+    float *buf = (float *)malloc(e->nbytes);
+    CHECK(buf != NULL, "OOM st tensor %s", name);
+    for (size_t i = 0; i < ne; i++) buf[i] = next_f32(scale, bias);
+    e->data = buf;
+}
+
+static void add_st_nf4(StSpec *arr, int *n, const char *prefix, int out_f, int in_f) {
+    size_t ne = (size_t)out_f * (size_t)in_f;
+    size_t nb = (ne + 1u) / 2u;
+    size_t n_blocks = (ne + 63u) / 64u;
+    StSpec *ew = &arr[(*n)++];
+    memset(ew, 0, sizeof(*ew));
+    snprintf(ew->name, sizeof(ew->name), "%s.weight", prefix);
+    snprintf(ew->dtype, sizeof(ew->dtype), "U8");
+    ew->ndims = 2; ew->dims[0] = (uint64_t)nb; ew->dims[1] = 1;
+    ew->nbytes = nb;
+    uint8_t *wbuf = (uint8_t *)malloc(nb);
+    CHECK(wbuf != NULL, "OOM nf4 weight");
+    for (size_t i = 0; i < nb; i++) wbuf[i] = (uint8_t)(((i * 3u + 5u) & 0x0Fu) << 4 | ((i * 7u + 1u) & 0x0Fu));
+    ew->data = wbuf;
+
+    StSpec *ea = &arr[(*n)++];
+    memset(ea, 0, sizeof(*ea));
+    snprintf(ea->name, sizeof(ea->name), "%s.weight.absmax", prefix);
+    snprintf(ea->dtype, sizeof(ea->dtype), "F32");
+    ea->ndims = 1; ea->dims[0] = (uint64_t)n_blocks;
+    ea->nbytes = n_blocks * sizeof(float);
+    float *abuf = (float *)malloc(ea->nbytes);
+    CHECK(abuf != NULL, "OOM nf4 absmax");
+    for (size_t i = 0; i < n_blocks; i++) abuf[i] = 0.05f;
+    ea->data = abuf;
 }
 
 static void write_st_file(const char *path, StSpec *entries, int n) {
@@ -289,8 +319,8 @@ static void write_st_file(const char *path, StSpec *entries, int n) {
     size_t data_off = 0;
     for (int i = 0; i < n; i++) {
         StSpec *e = &entries[i];
-        hp += (size_t)snprintf(hdr + hp, 65536u - hp, "%s\"%s\":{\"dtype\":\"F32\",\"shape\":[",
-                               i ? "," : "", e->name);
+        hp += (size_t)snprintf(hdr + hp, 65536u - hp, "%s\"%s\":{\"dtype\":\"%s\",\"shape\":[",
+                               i ? "," : "", e->name, e->dtype);
         for (int d = 0; d < e->ndims; d++) {
             hp += (size_t)snprintf(hdr + hp, 65536u - hp, "%s%llu",
                                    d ? "," : "", (unsigned long long)e->dims[d]);
@@ -1008,6 +1038,79 @@ static void test_ideogram4_e2e(const char *tmp_dir) {
     CHECK(strstr(resp, "\"backend\":\"ideogram4\"") != NULL, "/v1/images/generations ideogram4 stats");
     free(resp);
     unsetenv("TRIPI_I4_SYNTHETIC_COND");
+
+    /* Real Qwen3-VL NF4 2-layer text encoder + tokenizer.json + model_index.json (Ideogram4Pipeline)
+     * running WITHOUT TRIPI_I4_SYNTHETIC_COND=1! */
+    {
+        char p3[2048];
+        snprintf(p3, sizeof(p3), "%s/model_index.json", i4_dir);
+        FILE *mf = fopen(p3, "wb"); CHECK(mf != NULL, "fopen model_index.json");
+        fprintf(mf, "{\"_class_name\":\"Ideogram4Pipeline\",\"text_encoder\":[\"transformers\",\"Qwen3VLModel\"]}\n");
+        fclose(mf);
+
+        snprintf(p3, sizeof(p3), "%s/text_encoder", i4_dir);
+        CHECK(mkdir(p3, 0755) == 0 || errno == EEXIST, "mkdir text_encoder");
+        snprintf(p3, sizeof(p3), "%s/tokenizer", i4_dir);
+        CHECK(mkdir(p3, 0755) == 0 || errno == EEXIST, "mkdir tokenizer");
+
+        snprintf(p3, sizeof(p3), "%s/text_encoder/config.json", i4_dir);
+        FILE *tf = fopen(p3, "wb"); CHECK(tf != NULL, "fopen te config.json");
+        fprintf(tf,
+            "{\"text_config\":{\"num_hidden_layers\":2,\"hidden_size\":8,\"intermediate_size\":16,"
+            "\"num_attention_heads\":2,\"num_key_value_heads\":1,\"head_dim\":4,"
+            "\"vocab_size\":64,\"rms_norm_eps\":1e-6,\"rope_theta\":5000000.0}}\n");
+        fclose(tf);
+
+        snprintf(p3, sizeof(p3), "%s/tokenizer/tokenizer.json", i4_dir);
+        FILE *kf = fopen(p3, "wb"); CHECK(kf != NULL, "fopen tokenizer.json");
+        fprintf(kf, "{\"model\":{\"vocab\":{\"a\":1,\"b\":2,\"c\":3,\"n\":4,\"e\":5,\"o\":6,\"r\":7,\"g\":8,"
+                    "\"\\u0120\":9,\"ne\":10,\"on\":11,\"neon\":12},\"merges\":[\"n e\",\"o n\",\"ne on\"]}}\n");
+        fclose(kf);
+
+        StSpec te_e[64];
+        int nte = 0;
+        add_st_f32(te_e, &nte, "language_model.embed_tokens.weight", 2, 64, 8, 0, 0, 0.1f, 0.0f);
+        for (int l = 0; l < 2; l++) {
+            char kn[128];
+            snprintf(kn, sizeof(kn), "language_model.layers.%d.input_layernorm.weight", l);
+            add_st_f32(te_e, &nte, kn, 1, 8, 0, 0, 0, 0.01f, 1.0f);
+            snprintf(kn, sizeof(kn), "language_model.layers.%d.post_attention_layernorm.weight", l);
+            add_st_f32(te_e, &nte, kn, 1, 8, 0, 0, 0, 0.01f, 1.0f);
+            snprintf(kn, sizeof(kn), "language_model.layers.%d.self_attn.q_norm.weight", l);
+            add_st_f32(te_e, &nte, kn, 1, 4, 0, 0, 0, 0.01f, 1.0f);
+            snprintf(kn, sizeof(kn), "language_model.layers.%d.self_attn.k_norm.weight", l);
+            add_st_f32(te_e, &nte, kn, 1, 4, 0, 0, 0, 0.01f, 1.0f);
+            snprintf(kn, sizeof(kn), "language_model.layers.%d.self_attn.q_proj", l);
+            add_st_nf4(te_e, &nte, kn, 8, 8);
+            snprintf(kn, sizeof(kn), "language_model.layers.%d.self_attn.k_proj", l);
+            add_st_nf4(te_e, &nte, kn, 4, 8);
+            snprintf(kn, sizeof(kn), "language_model.layers.%d.self_attn.v_proj", l);
+            add_st_nf4(te_e, &nte, kn, 4, 8);
+            snprintf(kn, sizeof(kn), "language_model.layers.%d.self_attn.o_proj", l);
+            add_st_nf4(te_e, &nte, kn, 8, 8);
+            snprintf(kn, sizeof(kn), "language_model.layers.%d.mlp.gate_proj", l);
+            add_st_nf4(te_e, &nte, kn, 16, 8);
+            snprintf(kn, sizeof(kn), "language_model.layers.%d.mlp.up_proj", l);
+            add_st_nf4(te_e, &nte, kn, 16, 8);
+            snprintf(kn, sizeof(kn), "language_model.layers.%d.mlp.down_proj", l);
+            add_st_nf4(te_e, &nte, kn, 8, 16);
+        }
+        snprintf(p3, sizeof(p3), "%s/text_encoder/model.safetensors", i4_dir);
+        write_st_file(p3, te_e, nte);
+
+        /* Must STILL detect as Ideogram 4 even with text_encoder/model.safetensors present */
+        CHECK(tripi_i4_is_model_dir(i4_dir), "Ideogram4Pipeline with text_encoder must match tripi_i4_is_model_dir");
+
+        uint8_t *png2 = NULL;
+        size_t png2_len = 0;
+        TriPiIdeogram4Stats st2;
+        err[0] = '\0';
+        CHECK(tripi_i4_generate_png(i4_dir, "neon orange", &gcfg, &png2, &png2_len, &st2, err, sizeof(err)) == 0,
+              "real NF4 Qwen3-VL text encoder E2E failed: %s", err);
+        CHECK(png2 != NULL && png2_len > 32 && memcmp(png2, "\x89PNG\r\n\x1a\n", 8) == 0,
+              "real NF4 Qwen3-VL E2E produced valid PNG");
+        free(png2);
+    }
 
     printf("[PASS] test_ideogram4_e2e\n");
     g_pass++;
