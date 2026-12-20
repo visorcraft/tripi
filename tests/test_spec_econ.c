@@ -460,6 +460,145 @@ static int spec_econ_gate_plain_sequence(void) {
     return 0;
 }
 
+/* (ix) Multi-width adaptive convergence across workload classes:
+ *   - Streamed MoE {0,1,2}: k=1 wins (NVMe expert union explodes at k=2)
+ *   - Resident MoE {0,1,2,3}: k=2 wins
+ *   - Dense CPU {0,2,3,4}: k=4 wins
+ *   - Losing workload {0,1,2,3}: k=0 (plain) wins */
+static int spec_econ_adaptive_convergence(void) {
+    /* Streamed MoE: plain=100ms/1tok (0.010 tok/ms), k=1: 120ms/1.8tok (0.015), k=2: 260ms/2.2tok (0.0085) */
+    {
+        TriPiSpecEcon e;
+        const int cands[] = { 0, 1, 2 };
+        tripi_spec_econ_init_widths(&e, cands, 3, 2);
+        for (int step = 0; step < 60; step++) {
+            int k = tripi_spec_econ_select_k(&e);
+            double ms = (k == 0) ? 100.0 : ((k == 1) ? 120.0 : 260.0);
+            int tok = (k == 0) ? 1 : ((k == 1) ? 2 : 2);
+            if (k == 1 && (step % 5 == 0)) tok = 1; /* avg ~1.8 tok -> 0.015 tok/ms */
+            tripi_spec_econ_note_width_pass(&e, k, ms, tok);
+        }
+        EXPECT(tripi_spec_econ_active_k(&e) == 1,
+               "(ix) streamed MoE must converge to k=1 (got %d)", tripi_spec_econ_active_k(&e));
+        EXPECT(e.off == 0, "(ix) streamed MoE k=1 is not off");
+    }
+    /* Resident MoE: plain=10ms/1tok, k=1: 16ms/1.5, k=2: 20ms/3, k=3: 32ms/3 */
+    {
+        TriPiSpecEcon e;
+        const int cands[] = { 0, 1, 2, 3 };
+        tripi_spec_econ_init_widths(&e, cands, 4, 3);
+        for (int step = 0; step < 60; step++) {
+            int k = tripi_spec_econ_select_k(&e);
+            double ms = (k == 0) ? 10.0 : ((k == 1) ? 16.0 : ((k == 2) ? 20.0 : 32.0));
+            int tok = (k == 0) ? 1 : ((k == 1) ? 2 : 3);
+            tripi_spec_econ_note_width_pass(&e, k, ms, tok);
+        }
+        EXPECT(tripi_spec_econ_active_k(&e) == 2,
+               "(ix) resident MoE must converge to k=2 (got %d)", tripi_spec_econ_active_k(&e));
+    }
+    /* Dense CPU {0,2,3,4}: k=4 wins (4.5 tok in 20ms = 0.225 tok/ms vs plain 0.10) */
+    {
+        TriPiSpecEcon e;
+        const int cands[] = { 0, 2, 3, 4 };
+        tripi_spec_econ_init_widths(&e, cands, 4, 2);
+        for (int step = 0; step < 60; step++) {
+            int k = tripi_spec_econ_select_k(&e);
+            double ms = (k == 0) ? 10.0 : ((k == 2) ? 16.0 : ((k == 3) ? 18.0 : 20.0));
+            int tok = (k == 0) ? 1 : ((k == 2) ? 3 : ((k == 3) ? 4 : 5));
+            tripi_spec_econ_note_width_pass(&e, k, ms, tok);
+        }
+        EXPECT(tripi_spec_econ_active_k(&e) == 4,
+               "(ix) dense CPU must converge to k=4 (got %d)", tripi_spec_econ_active_k(&e));
+    }
+    /* Permanently losing workload {0,1,2,3}: k=0 (plain) wins */
+    {
+        TriPiSpecEcon e;
+        const int cands[] = { 0, 1, 2, 3 };
+        tripi_spec_econ_init_widths(&e, cands, 4, 2);
+        for (int step = 0; step < 80; step++) {
+            int k = tripi_spec_econ_select_k(&e);
+            double ms = (k == 0) ? 10.0 : (14.0 + 4.0 * (double)k);
+            int tok = 1;
+            tripi_spec_econ_note_width_pass(&e, k, ms, tok);
+        }
+        EXPECT(tripi_spec_econ_active_k(&e) == 0,
+               "(ix) losing workload must converge to k=0 plain (got %d)", tripi_spec_econ_active_k(&e));
+        EXPECT(e.off == 1 && e.off_events >= 1, "(ix) k=0 marks strategy off");
+    }
+    printf("    [spec-econ] adaptive convergence: streamed->k1, resident->k2, dense->k4, loser->k0\n");
+    return 0;
+}
+
+/* (x) Hysteresis guard: a candidate with only a 3% advantage (< 5% hysteresis margin) must not cause
+ * switching/oscillation after initial selection. */
+static int spec_econ_adaptive_hysteresis(void) {
+    TriPiSpecEcon e;
+    const int cands[] = { 0, 1, 2 };
+    tripi_spec_econ_init_widths(&e, cands, 3, 2);
+    /* During calibration, k=2 is clearly best (20ms / 3 tok = 0.15 tok/ms vs k=1 18ms / 2 = 0.111). */
+    for (int step = 0; step < 10; step++) {
+        int k = tripi_spec_econ_select_k(&e);
+        double ms = (k == 0) ? 10.0 : ((k == 1) ? 18.0 : 20.0);
+        int tok = (k == 0) ? 1 : ((k == 1) ? 2 : 3);
+        tripi_spec_econ_note_width_pass(&e, k, ms, tok);
+    }
+    EXPECT(tripi_spec_econ_active_k(&e) == 2, "(x) initial best is k=2");
+    uint64_t sw0 = e.width_switches;
+    /* Now k=1 becomes only 2.5% faster than k=2 (13.0ms / 2 = 0.1538 vs 20.0ms / 3 = 0.1500):
+     * below the 5% hysteresis margin, so re-probes must not switch away from k=2. */
+    for (int step = 0; step < 300; step++) {
+        int k = tripi_spec_econ_select_k(&e);
+        double ms = (k == 0) ? 10.0 : ((k == 1) ? 13.0 : 20.0);
+        int tok = (k == 0) ? 1 : ((k == 1) ? 2 : 3);
+        tripi_spec_econ_note_width_pass(&e, k, ms, tok);
+    }
+    EXPECT(tripi_spec_econ_active_k(&e) == 2,
+           "(x) hysteresis must keep k=2 under <5%% margin (got %d)", tripi_spec_econ_active_k(&e));
+    EXPECT(e.width_switches == sw0,
+           "(x) no width switches under <5%% margin (got %llu -> %llu)",
+           (unsigned long long)sw0, (unsigned long long)e.width_switches);
+    EXPECT(e.reprobes >= 1, "(x) periodic re-probes ran (%llu)", (unsigned long long)e.reprobes);
+    printf("    [spec-econ] adaptive hysteresis: 0 switches over 300 passes under 2.5%% delta (%llu re-probes)\n",
+           (unsigned long long)e.reprobes);
+    return 0;
+}
+
+/* (xi) Periodic re-probe adapts to a mid-generation regime shift: starts with k=2 optimal,
+ * then acceptance collapses so k=0 (plain) wins, then high acceptance returns so k=3 wins. */
+static int spec_econ_adaptive_regime_shift(void) {
+    TriPiSpecEcon e;
+    const int cands[] = { 0, 1, 2, 3 };
+    tripi_spec_econ_init_widths(&e, cands, 4, 2);
+    /* Phase 1: k=2 wins (20ms / 3 tok = 0.15 tok/ms) */
+    for (int step = 0; step < 30; step++) {
+        int k = tripi_spec_econ_select_k(&e);
+        double ms = (k == 0) ? 10.0 : ((k == 1) ? 18.0 : ((k == 2) ? 20.0 : 34.0));
+        int tok = (k == 0) ? 1 : ((k == 1) ? 2 : 3);
+        tripi_spec_econ_note_width_pass(&e, k, ms, tok);
+    }
+    EXPECT(tripi_spec_econ_active_k(&e) == 2, "(xi) phase 1 selects k=2 (got %d)", tripi_spec_econ_active_k(&e));
+    /* Phase 2: acceptance collapses (every speculative pass commits 1 tok in 20+ms -> k=0 plain wins) */
+    for (int step = 0; step < 40; step++) {
+        int k = tripi_spec_econ_select_k(&e);
+        double ms = (k == 0) ? 10.0 : (16.0 + 4.0 * (double)k);
+        int tok = 1;
+        tripi_spec_econ_note_width_pass(&e, k, ms, tok);
+    }
+    EXPECT(tripi_spec_econ_active_k(&e) == 0, "(xi) phase 2 adapts to k=0 plain (got %d)", tripi_spec_econ_active_k(&e));
+    /* Phase 3: high acceptance returns (k=3 commits 4 tok in 20ms = 0.20 tok/ms) */
+    for (int step = 0; step < 300; step++) {
+        int k = tripi_spec_econ_select_k(&e);
+        double ms = (k == 0) ? 10.0 : ((k == 1) ? 14.0 : ((k == 2) ? 18.0 : 20.0));
+        int tok = (k == 0) ? 1 : (k + 1);
+        tripi_spec_econ_note_width_pass(&e, k, ms, tok);
+    }
+    EXPECT(tripi_spec_econ_active_k(&e) == 3, "(xi) phase 3 re-probes and adapts to k=3 (got %d)", tripi_spec_econ_active_k(&e));
+    EXPECT(e.off == 0, "(xi) phase 3 is back on");
+    printf("    [spec-econ] adaptive regime shift: k=2 -> k=0 -> k=3 (switches=%llu reprobes=%llu)\n",
+           (unsigned long long)e.width_switches, (unsigned long long)e.reprobes);
+    return 0;
+}
+
 int test_spec_econ(void) {
     EXPECT(spec_econ_loss() == 0, "(i) losing strategy (20%% slower): LOSS -> window -> off with growing spacing");
     EXPECT(spec_econ_win() == 0, "(ii) winning strategy (20%% faster): never skips, never off");
@@ -470,5 +609,17 @@ int test_spec_econ(void) {
     EXPECT(spec_econ_thresholds() == 0, "(vi) WIN/NEUTRAL/LOSS thresholds");
     EXPECT(spec_econ_pld_equivalence() == 0, "(vii) bit-exact PLD equivalence over 300k iterations");
     EXPECT(spec_econ_gate_plain_sequence() == 0, "(viii) gate_plain sequencing");
+    EXPECT(spec_econ_adaptive_convergence() == 0, "(ix) adaptive multi-width convergence");
+    EXPECT(spec_econ_adaptive_hysteresis() == 0, "(x) adaptive width hysteresis");
+    EXPECT(spec_econ_adaptive_regime_shift() == 0, "(xi) adaptive periodic re-probe regime shift");
     return 0;
 }
+
+#ifdef TRIPI_SPEC_ECON_STANDALONE
+int main(void) {
+    printf("Running spec_econ host unit tests...\n");
+    int rc = test_spec_econ();
+    if (rc == 0) printf("ALL PASS (spec_econ)\n");
+    return rc == 0 ? 0 : 1;
+}
+#endif

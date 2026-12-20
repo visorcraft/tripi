@@ -135,7 +135,8 @@ static bool spec_gate_plain_tail(
     (*pos)++;
     st->passes++;
     record_pass(ec, dt_ms, 1.0);
-    tripi_spec_econ_note_plain(econ, dt_ms);
+    if (econ->adaptive_k) tripi_spec_econ_note_width_pass(econ, 0, dt_ms, 1);
+    else                  tripi_spec_econ_note_plain(econ, dt_ms);
     if (emit_token(ec, eng->tok, *cur)) {
         snprintf(st->finish_reason, sizeof(st->finish_reason), ec->cancelled ? "cancelled" : "stop");
         return true;
@@ -146,6 +147,42 @@ static bool spec_gate_plain_tail(
         return true;
     }
     return false;
+}
+
+static bool spec_adaptive_k_env_enabled(void) {
+    const char *v = getenv("TRIPI_SPEC_ADAPTIVE_K");
+    if (!v || !v[0]) return true;
+    return !(strcmp(v, "0") == 0 || strcmp(v, "false") == 0 || strcmp(v, "off") == 0);
+}
+
+static void spec_init_adaptive_widths(TriPiSpecEcon *econ, const TriPiEngine *eng,
+                                      int max_cap, int initial_k, bool allow_adaptive) {
+    if (!allow_adaptive || max_cap < 1) return;
+    int cands[TRIPI_SPEC_ECON_MAX_CANDS];
+    int n = 0;
+    cands[n++] = 0;
+    if (eng->info.family == TRIPI_FAMILY_GEMMA4) {
+        /* Compiled Gemma-4 NPU graph: M=4 (k=3) is the supported graph width */
+        if (max_cap >= 3) cands[n++] = 3;
+        else              cands[n++] = max_cap;
+    } else if (eng->info.has_stream && eng->info.NE > 0) {
+        /* Streamed MoE: bounded 0..2 */
+        for (int k = 1; k <= 2 && k <= max_cap; k++) cands[n++] = k;
+    } else if (eng->info.NE > 0) {
+        /* Resident MoE (or NPU MoE): bounded 0..3 (0..2 if NPU graph capped) */
+        int hi = (eng->npu_runner != NULL) ? 2 : 3;
+        for (int k = 1; k <= hi && k <= max_cap; k++) cands[n++] = k;
+    } else if (eng->dense27b_runner != NULL) {
+        /* Compiled Dense-27B NPU: bounded 0..3 */
+        for (int k = 1; k <= 3 && k <= max_cap; k++) cands[n++] = k;
+    } else {
+        /* Dense CPU: bounded 0, 2, 3, 4 (plus 1 if max_cap < 2) */
+        if (max_cap < 2) cands[n++] = 1;
+        for (int k = 2; k <= 4 && k <= max_cap; k++) cands[n++] = k;
+    }
+    if (n >= 2) {
+        tripi_spec_econ_init_widths(econ, cands, n, initial_k);
+    }
 }
 
 static int32_t sample_from_h(TriPiEngine *eng, const float *h, int32_t greedy_tok, const TriPiGenParams *p,
@@ -852,6 +889,7 @@ int tripi_engine_generate_embeds_handoff(
      * for this call and its counters are folded into eng->spec_gate after the decode loop. */
     bool spec_gate = req_cfg.spec_gate &&
                      gp.max_new >= TRIPI_SPEC_ECON_MIN_NEW;
+    bool spec_adaptive_k = spec_gate && spec_adaptive_k_env_enabled();
     TriPiSpecEcon spec_econ;
     tripi_spec_econ_reset(&spec_econ);
 
@@ -878,6 +916,9 @@ int tripi_engine_generate_embeds_handoff(
             } else {
                 if (eff_k > 3) eff_k = 3;
             }
+            if (spec_adaptive_k && strcmp(eng->info.arch, "nanbeige") != 0) {
+                spec_init_adaptive_widths(&spec_econ, eng, dr_cap, eff_k, true);
+            }
         }
         size_t aux_stride = (size_t)di.n_aux * (size_t)eng->info.H;
         float *aux_ver = (float *)tripi_eng_aligned64_alloc(17u * aux_stride * sizeof(float));
@@ -898,10 +939,21 @@ int tripi_engine_generate_embeds_handoff(
         while (gen_rc == 0 && n_out < gp.max_new && pos < eng->info.tmax) {
             double t_pass0 = tripi_eng_now_sec();
             int rem = gp.max_new - n_out;
+            int step_k = eff_k;
+            bool run_plain = false;
+            if (spec_gate) {
+                if (spec_econ.adaptive_k) {
+                    int sel_k = tripi_spec_econ_select_k(&spec_econ);
+                    if (sel_k <= 0) run_plain = true;
+                    else            step_k = sel_k;
+                } else {
+                    run_plain = tripi_spec_econ_gate_plain(&spec_econ);
+                }
+            }
             int max_vd = eng->info.tmax - pos - 1;
-            if (max_vd > eff_k) max_vd = eff_k;
+            if (max_vd > step_k) max_vd = step_k;
             if (max_vd > rem - 1) max_vd = rem - 1;
-            if (max_vd <= 0) {
+            if (!run_plain && max_vd <= 0) {
                 int32_t nt = -1;
                 gen_rc = tripi_engine_step_ex(eng, cur, pos, eng->h_buf, &nt);
                 if (gen_rc != 0) { snprintf(st.finish_reason, sizeof(st.finish_reason), "error"); break; }
@@ -918,8 +970,8 @@ int tripi_engine_generate_embeds_handoff(
                 break;
             }
 
-            /* W1 auto-gate: one timed calibration step, then plain steps while a backoff window is open. */
-            if (spec_gate && tripi_spec_econ_gate_plain(&spec_econ)) {
+            /* W1 auto-gate / adaptive width k=0: timed calibration or plain step. */
+            if (run_plain) {
                 float *aux_new = aux_ver + (size_t)n_pend_aux * aux_stride;
                 int32_t nt = -1;
                 if (eng->info.family == TRIPI_FAMILY_GEMMA4) {
@@ -1052,8 +1104,13 @@ int tripi_engine_generate_embeds_handoff(
             st.passes++;
             if (spec_gate) {
                 double pass_ms = (tripi_eng_now_sec() - t_pass0) * 1e3;
-                tripi_spec_econ_note_pass(&spec_econ, pass_ms, a_commit);
-                tripi_spec_econ_judge(&spec_econ);
+                if (spec_econ.adaptive_k) {
+                    tripi_spec_econ_note_width_pass(&spec_econ, step_k, pass_ms, a_commit);
+                    ph_eff_k = tripi_spec_econ_active_k(&spec_econ);
+                } else {
+                    tripi_spec_econ_note_pass(&spec_econ, pass_ms, a_commit);
+                    tripi_spec_econ_judge(&spec_econ);
+                }
             }
 
             double t_e0 = spec_prof ? tripi_eng_now_sec() : 0.0;
@@ -1130,6 +1187,9 @@ int tripi_engine_generate_embeds_handoff(
         int eff_k_mtp = (gp.mtp_k > 0 && gp.mtp_k <= 15) ? gp.mtp_k : 3;
         int eff_k_pld = (gp.pld_k > 0 && gp.pld_k <= 15) ? gp.pld_k : 6;
         int mtp_r1 = (gp.draft_vocab > 0 && gp.draft_vocab < eng->info.vocab) ? gp.draft_vocab : eng->info.vocab;
+        if (gp.mtp_k <= 0 && spec_adaptive_k) {
+            spec_init_adaptive_widths(&spec_econ, eng, 4, eff_k_mtp, true);
+        }
 
         while (n_out < gp.max_new && pos < eng->info.tmax) {
             double t_pass0 = tripi_eng_now_sec();
@@ -1149,8 +1209,20 @@ int tripi_engine_generate_embeds_handoff(
                 break;
             }
 
-            /* W1 auto-gate: one timed calibration step, then plain steps while a backoff window is open. */
-            if (spec_gate && tripi_spec_econ_gate_plain(&spec_econ)) {
+            int step_k = eff_k_mtp;
+            bool run_plain = false;
+            if (spec_gate) {
+                if (spec_econ.adaptive_k) {
+                    int sel_k = tripi_spec_econ_select_k(&spec_econ);
+                    if (sel_k <= 0) run_plain = true;
+                    else            step_k = sel_k;
+                } else {
+                    run_plain = tripi_spec_econ_gate_plain(&spec_econ);
+                }
+            }
+
+            /* W1 auto-gate / adaptive width k=0: timed calibration or plain step. */
+            if (run_plain) {
                 if (use_pld && eng->pld) tripi_pld_commit(eng->pld, &cur, 1);
                 /* MTP catch-up: commit (cur, h_cur) into the MTP KV at pos-1 (what a PLD-drafted pass does
                  * here and what the first MTP draft step would have written), then advance h_cur. */
@@ -1180,7 +1252,7 @@ int tripi_engine_generate_embeds_handoff(
                 }
             }
             if (kd == 0) {
-                kd = eff_k_mtp;
+                kd = step_k;
                 if (rem < kd) kd = rem;
                 if (max_vd < kd) kd = max_vd;
                 int32_t dt = cur;
@@ -1263,8 +1335,13 @@ int tripi_engine_generate_embeds_handoff(
             st.passes++;
             if (spec_gate) {
                 double pass_ms = (tripi_eng_now_sec() - t_pass0) * 1e3;
-                tripi_spec_econ_note_pass(&spec_econ, pass_ms, a_commit);
-                tripi_spec_econ_judge(&spec_econ);
+                if (spec_econ.adaptive_k) {
+                    tripi_spec_econ_note_width_pass(&spec_econ, step_k, pass_ms, a_commit);
+                    ph_eff_k = tripi_spec_econ_active_k(&spec_econ);
+                } else {
+                    tripi_spec_econ_note_pass(&spec_econ, pass_ms, a_commit);
+                    tripi_spec_econ_judge(&spec_econ);
+                }
             }
 
             int n_before = n_out;
@@ -1300,6 +1377,9 @@ int tripi_engine_generate_embeds_handoff(
         int eff_k_mtp = (gp.mtp_k > 0 && gp.mtp_k <= 15) ? gp.mtp_k : 2;
         int eff_k_pld = (gp.pld_k > 0 && gp.pld_k <= 15) ? gp.pld_k : 6;
         int mtp_pos = pos - 1;
+        if (gp.mtp_k <= 0 && spec_adaptive_k) {
+            spec_init_adaptive_widths(&spec_econ, eng, 4, eff_k_mtp, true);
+        }
 
         while (n_out < gp.max_new && pos < eng->info.tmax) {
             double t_pass0 = tripi_eng_now_sec();
@@ -1322,8 +1402,20 @@ int tripi_engine_generate_embeds_handoff(
                 break;
             }
 
-            /* W1 auto-gate: one timed calibration step, then plain steps while a backoff window is open. */
-            if (spec_gate && tripi_spec_econ_gate_plain(&spec_econ)) {
+            int step_k = eff_k_mtp;
+            bool run_plain = false;
+            if (spec_gate) {
+                if (spec_econ.adaptive_k) {
+                    int sel_k = tripi_spec_econ_select_k(&spec_econ);
+                    if (sel_k <= 0) run_plain = true;
+                    else            step_k = sel_k;
+                } else {
+                    run_plain = tripi_spec_econ_gate_plain(&spec_econ);
+                }
+            }
+
+            /* W1 auto-gate / adaptive width k=0: timed calibration or plain step. */
+            if (run_plain) {
                 if (use_pld && eng->pld) tripi_pld_commit(eng->pld, &cur, 1);
                 /* MTP catch-up: append (cur, h_cur) at mtp_pos (what the pass start does when PLD drafts and
                  * what the first MTP draft step writes), then advance h_cur / mtp_pos with this step. */
@@ -1354,7 +1446,7 @@ int tripi_engine_generate_embeds_handoff(
                 }
             }
             if (kd == 0) {
-                kd = eff_k_mtp;
+                kd = step_k;
                 if (rem < kd) kd = rem;
                 if (max_vd < kd) kd = max_vd;
                 int32_t dt = cur;
@@ -1430,8 +1522,13 @@ int tripi_engine_generate_embeds_handoff(
             st.passes++;
             if (spec_gate) {
                 double pass_ms = (tripi_eng_now_sec() - t_pass0) * 1e3;
-                tripi_spec_econ_note_pass(&spec_econ, pass_ms, a_commit);
-                tripi_spec_econ_judge(&spec_econ);
+                if (spec_econ.adaptive_k) {
+                    tripi_spec_econ_note_width_pass(&spec_econ, step_k, pass_ms, a_commit);
+                    ph_eff_k = tripi_spec_econ_active_k(&spec_econ);
+                } else {
+                    tripi_spec_econ_note_pass(&spec_econ, pass_ms, a_commit);
+                    tripi_spec_econ_judge(&spec_econ);
+                }
             }
 
             int n_before = n_out;
@@ -1480,6 +1577,10 @@ int tripi_engine_generate_embeds_handoff(
             if (k_stream <= 0) k_stream = 1;
             if (eff_k_e3 > k_stream) eff_k_e3 = k_stream;
         }
+        if (gp.eagle3_k <= 0 && spec_adaptive_k) {
+            int e3_cap = eng->info.has_stream ? 2 : 4;
+            spec_init_adaptive_widths(&spec_econ, eng, e3_cap, eff_k_e3, true);
+        }
 
         while (n_out < gp.max_new && pos < eng->info.tmax) {
             double t_pass0 = tripi_eng_now_sec();
@@ -1502,8 +1603,20 @@ int tripi_engine_generate_embeds_handoff(
                 break;
             }
 
-            /* W1 auto-gate: one timed calibration step, then plain steps while a backoff window is open. */
-            if (spec_gate && tripi_spec_econ_gate_plain(&spec_econ)) {
+            int step_k = eff_k_e3;
+            bool run_plain = false;
+            if (spec_gate) {
+                if (spec_econ.adaptive_k) {
+                    int sel_k = tripi_spec_econ_select_k(&spec_econ);
+                    if (sel_k <= 0) run_plain = true;
+                    else            step_k = sel_k;
+                } else {
+                    run_plain = tripi_spec_econ_gate_plain(&spec_econ);
+                }
+            }
+
+            /* W1 auto-gate / adaptive width k=0: timed calibration or plain step. */
+            if (run_plain) {
                 if (use_pld && eng->pld) tripi_pld_commit(eng->pld, &cur, 1);
                 int32_t nt = -1;
                 gen_rc = tripi_engine_step_ex(eng, cur, pos, eng->h_buf, &nt);
@@ -1534,7 +1647,7 @@ int tripi_engine_generate_embeds_handoff(
                 else pld_src = 0;
             }
             if (kd == 0) {
-                kd = eff_k_e3;
+                kd = step_k;
                 if (rem < kd) kd = rem;
                 if (max_vd < kd) kd = max_vd;
                 int32_t dt = cur;
@@ -1577,8 +1690,13 @@ int tripi_engine_generate_embeds_handoff(
             st.passes++;
             if (spec_gate) {
                 double pass_ms = (tripi_eng_now_sec() - t_pass0) * 1e3;
-                tripi_spec_econ_note_pass(&spec_econ, pass_ms, a);
-                tripi_spec_econ_judge(&spec_econ);
+                if (spec_econ.adaptive_k) {
+                    tripi_spec_econ_note_width_pass(&spec_econ, step_k, pass_ms, a);
+                    ph_eff_k = tripi_spec_econ_active_k(&spec_econ);
+                } else {
+                    tripi_spec_econ_note_pass(&spec_econ, pass_ms, a);
+                    tripi_spec_econ_judge(&spec_econ);
+                }
             }
 
             int n_before = n_out;
