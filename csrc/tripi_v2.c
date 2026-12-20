@@ -11114,9 +11114,21 @@ void tripi_v2_moe_run_cpu_exps_cur(int layer, int n, const int32_t *top_ids, con
     if (exp_lo < exp_hi) {
         tripi_v2_moe_run_experts_batch(layer, M.h_buf, n, top_ids, top_wts, exp_lo, exp_hi, M.moe_out);
     }
+    int gpu_sh_ok = 0;
     if (gpu_sh) {
-        M.gpu_sh_wait_add(n, M.moe_out);
-    } else if (L->shexp_ff > 0) {
+        if (M.gpu_sh_wait_add(n, M.moe_out) == 0) {
+            gpu_sh_ok = 1;
+        } else {
+            fprintf(stderr,
+                    "tripi_v2: GPU shared-expert wait failed on hybrid layer %d; disabling GPU shared-expert and falling back to CPU\n",
+                    layer);
+            M.gpu_sh_submit = NULL;
+            M.gpu_sh_wait_add = NULL;
+            M.gpu_sh_min_m = 0;
+            M.gpu_sh_max_m = 0;
+        }
+    }
+    if (!gpu_sh_ok && L->shexp_ff > 0) {
         const int sff = L->shexp_ff;
         const uint8_t *wg = (n > 1 && L->wshexp_gate_pf) ? L->wshexp_gate_pf : L->wshexp_gate;
         const int      tg = (n > 1 && L->wshexp_gate_pf) ? L->tshexp_gate_pf : L->tshexp_gate;

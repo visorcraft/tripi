@@ -467,39 +467,9 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
             bool has_gpu_hint = (eng->cfg.gpu_head_policy != TRIPI_POLICY_OFF);
             tripi_placement_static_lookup(arch, w2_fmt, model_nl_est, has_npu_hint, has_gpu_hint, TRIPI_PHASE_PREFILL, &pf_c);
             tripi_placement_static_lookup(arch, w2_fmt, model_nl_est, has_npu_hint, has_gpu_hint, TRIPI_PHASE_DECODE,  &dec_c);
-            const char *probe_env = getenv("TRIPI_PLACEMENT_PROBE");
-            if (probe_env && probe_env[0] && atoi(probe_env) != 0) {
-                TriPiPlacementCandidate cands[8];
-                double pf_cpu_ms = 0.0, pf_win_ms = 0.0, dec_cpu_ms = 0.0, dec_win_ms = 0.0;
-                bool pf_probed = false, pf_fb = false, dec_probed = false, dec_fb = false;
-                int nc_pf = tripi_placement_build_candidates(arch, w2_fmt, model_nl_est, has_npu_hint, has_gpu_hint,
-                                                             NULL, 0.0, 0.0, 0.0, 0.0f, TRIPI_PHASE_PREFILL, cands, 8);
-                if (nc_pf > 0) {
-                    (void)tripi_placement_probe_phase(TRIPI_PHASE_PREFILL, cands, nc_pf,
-                                                      10.0, 500.0, 2.0, NULL, NULL,
-                                                      &pf_c, &pf_cpu_ms, &pf_win_ms, &pf_probed, &pf_fb);
-                }
-                int nc_dec = tripi_placement_build_candidates(arch, w2_fmt, model_nl_est, has_npu_hint, has_gpu_hint,
-                                                              NULL, 0.0, 0.0, 0.0, 0.0f, TRIPI_PHASE_DECODE, cands, 8);
-                if (nc_dec > 0) {
-                    (void)tripi_placement_probe_phase(TRIPI_PHASE_DECODE, cands, nc_dec,
-                                                      10.0, 500.0, 2.0, NULL, NULL,
-                                                      &dec_c, &dec_cpu_ms, &dec_win_ms, &dec_probed, &dec_fb);
-                }
-                memset(&w2_dec, 0, sizeof(w2_dec));
-                w2_dec.prefill                  = pf_c;
-                w2_dec.decode_m1                = dec_c;
-                w2_dec.verify                   = pf_c;
-                w2_dec.prefill_cpu_ms           = pf_cpu_ms;
-                w2_dec.prefill_win_ms           = pf_win_ms;
-                w2_dec.decode_cpu_ms            = dec_cpu_ms;
-                w2_dec.decode_win_ms            = dec_win_ms;
-                w2_dec.probed                   = (pf_probed || dec_probed);
-                w2_dec.fell_back_to_cpu_prefill = pf_fb;
-                w2_dec.fell_back_to_cpu_decode  = dec_fb;
-                snprintf(w2_dec.source, sizeof(w2_dec.source), "%s", w2_dec.probed ? "probe" : "static");
-                (void)tripi_placement_cache_save(NULL, &w2_fp, &w2_dec);
-            }
+            /* Note: only persist placement cache entries when real non-NULL hardware probe
+             * callbacks are executed; static lookup stays read-only so unmeasured entries
+             * are never written to ~/.cache/tripi/placement/. */
         }
 
         if (eng->cfg.npu_policy == TRIPI_POLICY_AUTO && !pf_c.use_npu && !dec_c.use_npu) {

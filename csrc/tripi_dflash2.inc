@@ -183,6 +183,9 @@ static _Thread_local DFlash2State *g_cur_DF = &g_default_DF;
 
 static void tripi_dflash2_free(void);
 
+static void *tripi_cix_dflash2_ctx_current(void) {
+    return (g_cur_DF == &g_default_DF) ? NULL : (void *)g_cur_DF;
+}
 void *tripi_cix_dflash2_ctx_create(void) {
     return calloc(1, sizeof(DFlash2State));
 }
@@ -2916,6 +2919,9 @@ static ZayaDraftState g_default_ZD;
 static _Thread_local ZayaDraftState *g_cur_ZD = &g_default_ZD;
 #define ZD (*g_cur_ZD)
 
+static void *tripi_cix_zaya_ctx_current(void) {
+    return (g_cur_ZD == &g_default_ZD) ? NULL : (void *)g_cur_ZD;
+}
 void *tripi_cix_zaya_ctx_create(void) {
     return calloc(1, sizeof(ZayaDraftState));
 }
