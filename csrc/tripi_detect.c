@@ -147,6 +147,7 @@ static void load_meta_calibration(const char *meta_path, TriPiDetectCalibration 
     int64_t eos   = tripi_json_get_i64(j, "eos_token_id", cal->eos_id);
     if (eos >= 0 && eos <= INT_MAX) cal->eos_id = (int32_t)eos;
     const char *mid = tripi_json_get_str(j, "model_id", NULL);
+    if (!mid || !mid[0]) mid = tripi_json_get_str(j, "model_name", NULL);
     if (!mid || !mid[0]) mid = tripi_json_get_str(j, "model", NULL);
     if (mid && mid[0]) {
         snprintf(cal->model_id, sizeof(cal->model_id), "%s", mid);
@@ -553,14 +554,69 @@ typedef struct {
     int          act; /* 0 = none, 1 = gelu, 2 = tanh */
 } DetGemvJob;
 
+static void det_gemv_4rows(const float *w, const float *b, const float *x,
+                           float *y, int in_dim, int r0, int r1, int act) {
+    int r = r0;
+#if defined(__ARM_NEON)
+    for (; r + 4 <= r1; r += 4) {
+        const float *w0 = w + (size_t)(r + 0) * (size_t)in_dim;
+        const float *w1 = w + (size_t)(r + 1) * (size_t)in_dim;
+        const float *w2 = w + (size_t)(r + 2) * (size_t)in_dim;
+        const float *w3 = w + (size_t)(r + 3) * (size_t)in_dim;
+        float32x4_t a0 = vdupq_n_f32(0.0f), a0b = vdupq_n_f32(0.0f);
+        float32x4_t a1 = vdupq_n_f32(0.0f), a1b = vdupq_n_f32(0.0f);
+        float32x4_t a2 = vdupq_n_f32(0.0f), a2b = vdupq_n_f32(0.0f);
+        float32x4_t a3 = vdupq_n_f32(0.0f), a3b = vdupq_n_f32(0.0f);
+        int i = 0;
+        for (; i + 8 <= in_dim; i += 8) {
+            float32x4_t xv0 = vld1q_f32(x + i);
+            float32x4_t xv1 = vld1q_f32(x + i + 4);
+            a0  = vfmaq_f32(a0,  vld1q_f32(w0 + i),     xv0);
+            a0b = vfmaq_f32(a0b, vld1q_f32(w0 + i + 4), xv1);
+            a1  = vfmaq_f32(a1,  vld1q_f32(w1 + i),     xv0);
+            a1b = vfmaq_f32(a1b, vld1q_f32(w1 + i + 4), xv1);
+            a2  = vfmaq_f32(a2,  vld1q_f32(w2 + i),     xv0);
+            a2b = vfmaq_f32(a2b, vld1q_f32(w2 + i + 4), xv1);
+            a3  = vfmaq_f32(a3,  vld1q_f32(w3 + i),     xv0);
+            a3b = vfmaq_f32(a3b, vld1q_f32(w3 + i + 4), xv1);
+        }
+        a0 = vaddq_f32(a0, a0b);
+        a1 = vaddq_f32(a1, a1b);
+        a2 = vaddq_f32(a2, a2b);
+        a3 = vaddq_f32(a3, a3b);
+        for (; i + 4 <= in_dim; i += 4) {
+            float32x4_t xv = vld1q_f32(x + i);
+            a0 = vfmaq_f32(a0, vld1q_f32(w0 + i), xv);
+            a1 = vfmaq_f32(a1, vld1q_f32(w1 + i), xv);
+            a2 = vfmaq_f32(a2, vld1q_f32(w2 + i), xv);
+            a3 = vfmaq_f32(a3, vld1q_f32(w3 + i), xv);
+        }
+        float s0 = vaddvq_f32(a0), s1 = vaddvq_f32(a1), s2 = vaddvq_f32(a2), s3 = vaddvq_f32(a3);
+        for (; i < in_dim; i++) {
+            float xv = x[i];
+            s0 += w0[i] * xv; s1 += w1[i] * xv; s2 += w2[i] * xv; s3 += w3[i] * xv;
+        }
+        s0 += b[r + 0]; s1 += b[r + 1]; s2 += b[r + 2]; s3 += b[r + 3];
+        if (act == 1) {
+            s0 = det_gelu_erf(s0); s1 = det_gelu_erf(s1);
+            s2 = det_gelu_erf(s2); s3 = det_gelu_erf(s3);
+        } else if (act == 2) {
+            s0 = tanhf(s0); s1 = tanhf(s1); s2 = tanhf(s2); s3 = tanhf(s3);
+        }
+        y[r + 0] = s0; y[r + 1] = s1; y[r + 2] = s2; y[r + 3] = s3;
+    }
+#endif
+    for (; r < r1; r++) {
+        float v = det_dot_f32(w + (size_t)r * (size_t)in_dim, x, in_dim) + b[r];
+        if (act == 1)      v = det_gelu_erf(v);
+        else if (act == 2) v = tanhf(v);
+        y[r] = v;
+    }
+}
+
 static void *det_gemv_worker(void *arg) {
     DetGemvJob *j = (DetGemvJob *)arg;
-    for (int r = j->r0; r < j->r1; r++) {
-        float v = det_dot_f32(j->w + (size_t)r * (size_t)j->in_dim, j->x, j->in_dim) + j->b[r];
-        if (j->act == 1)      v = det_gelu_erf(v);
-        else if (j->act == 2) v = tanhf(v);
-        j->y[r] = v;
-    }
+    det_gemv_4rows(j->w, j->b, j->x, j->y, j->in_dim, j->r0, j->r1, j->act);
     return NULL;
 }
 
@@ -593,45 +649,130 @@ static void det_linear_act(const float *w, const float *b, const float *x,
         return;
     }
 
-    for (int r = 0; r < out_dim; r++) {
-        float v = det_dot_f32(w + (size_t)r * (size_t)in_dim, x, in_dim) + b[r];
-        if (act == 1)      v = det_gelu_erf(v);
-        else if (act == 2) v = tanhf(v);
-        y[r] = v;
-    }
+    det_gemv_4rows(w, b, x, y, in_dim, 0, out_dim, act);
 }
 
-/* Parallel per-token attention score worker for long sequences */
+/* Weight-stationary tiled attention score worker:
+ * Streams attn_l1_w [attn_mid, H] ONCE across all seq_len tokens (4 rows x 4 tokens in NEON),
+ * fusing tanh + attn_l2_w accumulation into per-thread partial_scores[seq_len]. */
+typedef struct {
+    const TriPiDetector *det;
+    const float         *h_ln_all;       /* [seq_len, H] */
+    float               *partial_scores; /* [seq_len], zeroed by worker */
+    int                  seq_len;
+    int                  r0;
+    int                  r1;
+} DetAttnWSJob;
+
 typedef struct {
     const TriPiDetector *det;
     const float         *h_all;
-    float               *scores;
+    float               *h_ln_all;
     int                  t0;
     int                  t1;
-} DetAttnJob;
+} DetLnJob;
 
-static void *det_attn_score_worker(void *arg) {
-    DetAttnJob *j = (DetAttnJob *)arg;
+static void *det_ln_worker(void *arg) {
+    DetLnJob *j = (DetLnJob *)arg;
+    int H = j->det->H;
+    for (int t = j->t0; t < j->t1; t++) {
+        det_layernorm(j->h_all + (size_t)t * (size_t)H, j->det->attn_ln_w, j->det->attn_ln_b,
+                      H, j->h_ln_all + (size_t)t * (size_t)H);
+    }
+    return NULL;
+}
+
+static void *det_attn_ws_worker(void *arg) {
+    DetAttnWSJob *j = (DetAttnWSJob *)arg;
     const TriPiDetector *d = j->det;
     int H = d->H;
-    int M = d->attn_mid;
-    float *h_ln = (float *)malloc((size_t)H * sizeof(float));
-    float *mid  = (float *)malloc((size_t)M * sizeof(float));
-    if (!h_ln || !mid) {
-        free(h_ln);
-        free(mid);
-        return (void *)(intptr_t)-1;
-    }
-    for (int t = j->t0; t < j->t1; t++) {
-        const float *ht = j->h_all + (size_t)t * (size_t)H;
-        det_layernorm(ht, d->attn_ln_w, d->attn_ln_b, H, h_ln);
-        for (int r = 0; r < M; r++) {
-            mid[r] = tanhf(det_dot_f32(d->attn_l1_w + (size_t)r * (size_t)H, h_ln, H) + d->attn_l1_b[r]);
+    int L = j->seq_len;
+    const float *W = d->attn_l1_w;
+    const float *B = d->attn_l1_b;
+    const float *W2 = d->attn_l2_w;
+    const float *X = j->h_ln_all;
+    float *ps = j->partial_scores;
+    memset(ps, 0, (size_t)L * sizeof(float));
+
+    /* Outer token-block tiling (BT=128 -> ~2 MB X slice stays L3-resident across all threads) */
+    const int BT = 128;
+    for (int t0 = 0; t0 < L; t0 += BT) {
+        int t1 = (t0 + BT < L) ? (t0 + BT) : L;
+        int r = j->r0;
+#if defined(__ARM_NEON)
+        for (; r + 4 <= j->r1; r += 4) {
+            const float *w0 = W + (size_t)(r + 0) * (size_t)H;
+            const float *w1 = W + (size_t)(r + 1) * (size_t)H;
+            const float *w2 = W + (size_t)(r + 2) * (size_t)H;
+            const float *w3 = W + (size_t)(r + 3) * (size_t)H;
+            float b0 = B[r + 0], b1 = B[r + 1], b2 = B[r + 2], b3 = B[r + 3];
+            float u0 = W2[r + 0], u1 = W2[r + 1], u2 = W2[r + 2], u3 = W2[r + 3];
+
+            int t = t0;
+            for (; t + 4 <= t1; t += 4) {
+                const float *x0 = X + (size_t)(t + 0) * (size_t)H;
+                const float *x1 = X + (size_t)(t + 1) * (size_t)H;
+                const float *x2 = X + (size_t)(t + 2) * (size_t)H;
+                const float *x3 = X + (size_t)(t + 3) * (size_t)H;
+                float32x4_t c00 = vdupq_n_f32(0.0f), c01 = vdupq_n_f32(0.0f), c02 = vdupq_n_f32(0.0f), c03 = vdupq_n_f32(0.0f);
+                float32x4_t c10 = vdupq_n_f32(0.0f), c11 = vdupq_n_f32(0.0f), c12 = vdupq_n_f32(0.0f), c13 = vdupq_n_f32(0.0f);
+                float32x4_t c20 = vdupq_n_f32(0.0f), c21 = vdupq_n_f32(0.0f), c22 = vdupq_n_f32(0.0f), c23 = vdupq_n_f32(0.0f);
+                float32x4_t c30 = vdupq_n_f32(0.0f), c31 = vdupq_n_f32(0.0f), c32 = vdupq_n_f32(0.0f), c33 = vdupq_n_f32(0.0f);
+                int k = 0;
+                for (; k + 4 <= H; k += 4) {
+                    float32x4_t wv0 = vld1q_f32(w0 + k);
+                    float32x4_t wv1 = vld1q_f32(w1 + k);
+                    float32x4_t wv2 = vld1q_f32(w2 + k);
+                    float32x4_t wv3 = vld1q_f32(w3 + k);
+                    float32x4_t xv0 = vld1q_f32(x0 + k);
+                    float32x4_t xv1 = vld1q_f32(x1 + k);
+                    float32x4_t xv2 = vld1q_f32(x2 + k);
+                    float32x4_t xv3 = vld1q_f32(x3 + k);
+                    c00 = vfmaq_f32(c00, wv0, xv0); c01 = vfmaq_f32(c01, wv0, xv1);
+                    c02 = vfmaq_f32(c02, wv0, xv2); c03 = vfmaq_f32(c03, wv0, xv3);
+                    c10 = vfmaq_f32(c10, wv1, xv0); c11 = vfmaq_f32(c11, wv1, xv1);
+                    c12 = vfmaq_f32(c12, wv1, xv2); c13 = vfmaq_f32(c13, wv1, xv3);
+                    c20 = vfmaq_f32(c20, wv2, xv0); c21 = vfmaq_f32(c21, wv2, xv1);
+                    c22 = vfmaq_f32(c22, wv2, xv2); c23 = vfmaq_f32(c23, wv2, xv3);
+                    c30 = vfmaq_f32(c30, wv3, xv0); c31 = vfmaq_f32(c31, wv3, xv1);
+                    c32 = vfmaq_f32(c32, wv3, xv2); c33 = vfmaq_f32(c33, wv3, xv3);
+                }
+                float s00 = vaddvq_f32(c00), s01 = vaddvq_f32(c01), s02 = vaddvq_f32(c02), s03 = vaddvq_f32(c03);
+                float s10 = vaddvq_f32(c10), s11 = vaddvq_f32(c11), s12 = vaddvq_f32(c12), s13 = vaddvq_f32(c13);
+                float s20 = vaddvq_f32(c20), s21 = vaddvq_f32(c21), s22 = vaddvq_f32(c22), s23 = vaddvq_f32(c23);
+                float s30 = vaddvq_f32(c30), s31 = vaddvq_f32(c31), s32 = vaddvq_f32(c32), s33 = vaddvq_f32(c33);
+                for (; k < H; k++) {
+                    float a0 = w0[k], a1 = w1[k], a2 = w2[k], a3 = w3[k];
+                    float v0 = x0[k], v1 = x1[k], v2 = x2[k], v3 = x3[k];
+                    s00 += a0 * v0; s01 += a0 * v1; s02 += a0 * v2; s03 += a0 * v3;
+                    s10 += a1 * v0; s11 += a1 * v1; s12 += a1 * v2; s13 += a1 * v3;
+                    s20 += a2 * v0; s21 += a2 * v1; s22 += a2 * v2; s23 += a2 * v3;
+                    s30 += a3 * v0; s31 += a3 * v1; s32 += a3 * v2; s33 += a3 * v3;
+                }
+                ps[t + 0] += u0 * tanhf(s00 + b0) + u1 * tanhf(s10 + b1) + u2 * tanhf(s20 + b2) + u3 * tanhf(s30 + b3);
+                ps[t + 1] += u0 * tanhf(s01 + b0) + u1 * tanhf(s11 + b1) + u2 * tanhf(s21 + b2) + u3 * tanhf(s31 + b3);
+                ps[t + 2] += u0 * tanhf(s02 + b0) + u1 * tanhf(s12 + b1) + u2 * tanhf(s22 + b2) + u3 * tanhf(s32 + b3);
+                ps[t + 3] += u0 * tanhf(s03 + b0) + u1 * tanhf(s13 + b1) + u2 * tanhf(s23 + b2) + u3 * tanhf(s33 + b3);
+            }
+            for (; t < t1; t++) {
+                const float *xt = X + (size_t)t * (size_t)H;
+                ps[t] += u0 * tanhf(det_dot_f32(w0, xt, H) + b0)
+                       + u1 * tanhf(det_dot_f32(w1, xt, H) + b1)
+                       + u2 * tanhf(det_dot_f32(w2, xt, H) + b2)
+                       + u3 * tanhf(det_dot_f32(w3, xt, H) + b3);
+            }
         }
-        j->scores[t] = det_dot_f32(d->attn_l2_w, mid, M) + d->attn_l2_b[0];
+#endif
+        for (; r < j->r1; r++) {
+            const float *wr = W + (size_t)r * (size_t)H;
+            float br = B[r];
+            float ur = W2[r];
+            for (int t = t0; t < t1; t++) {
+                const float *xt = X + (size_t)t * (size_t)H;
+                ps[t] += ur * tanhf(det_dot_f32(wr, xt, H) + br);
+            }
+        }
     }
-    free(h_ln);
-    free(mid);
     return NULL;
 }
 
@@ -642,6 +783,8 @@ int tripi_detect_forward_hidden(const TriPiDetector *det, const float *h_all, in
     }
 
     int H = det->H;
+    int M = det->attn_mid;
+    float *h_ln_all = (float *)malloc((size_t)seq_len * (size_t)H * sizeof(float));
     float *scores = (float *)malloc((size_t)seq_len * sizeof(float));
     float *concat = (float *)calloc((size_t)3 * (size_t)H, sizeof(float));
     float *fuse_in = (float *)malloc((size_t)3 * (size_t)H * sizeof(float));
@@ -652,50 +795,90 @@ int tripi_detect_forward_hidden(const TriPiDetector *det, const float *h_all, in
     if (det->origin_mid > max_hmid) max_hmid = det->origin_mid;
     float *head_tmp = (float *)malloc((size_t)max_hmid * sizeof(float));
 
-    if (!scores || !concat || !fuse_in || !fuse_mid || !feat || !head_tmp) {
-        free(scores); free(concat); free(fuse_in); free(fuse_mid); free(feat); free(head_tmp);
+    if (!h_ln_all || !scores || !concat || !fuse_in || !fuse_mid || !feat || !head_tmp) {
+        free(h_ln_all); free(scores); free(concat); free(fuse_in); free(fuse_mid); free(feat); free(head_tmp);
         return -1;
     }
 
-    /* 1. Attention logits over t in [0, seq_len) */
+    /* 1. LayerNorm all tokens once (parallel for seq_len >= 64), then cache-tiled attention scoring */
     const int k_threads = 8;
-    if (seq_len >= 16 && (size_t)seq_len * (size_t)H * (size_t)det->attn_mid >= (size_t)1024 * 1024) {
-        pthread_t th[k_threads - 1];
-        DetAttnJob jobs[k_threads];
-        int chunk = (seq_len + k_threads - 1) / k_threads;
-        int n_spawned = 0;
+    if (seq_len >= 64) {
+        pthread_t lth[k_threads - 1];
+        DetLnJob ljobs[k_threads];
+        int lchunk = (seq_len + k_threads - 1) / k_threads;
+        int ln_spawned = 0;
         for (int i = 0; i < k_threads; i++) {
-            int t0 = i * chunk;
-            int t1 = t0 + chunk;
+            int t0 = i * lchunk;
+            int t1 = t0 + lchunk;
             if (t1 > seq_len) t1 = seq_len;
-            jobs[i].det = det; jobs[i].h_all = h_all; jobs[i].scores = scores;
-            jobs[i].t0 = t0; jobs[i].t1 = t1;
+            ljobs[i].det = det; ljobs[i].h_all = h_all; ljobs[i].h_ln_all = h_ln_all;
+            ljobs[i].t0 = t0; ljobs[i].t1 = t1;
             if (i > 0 && t0 < t1) {
-                if (pthread_create(&th[n_spawned], NULL, det_attn_score_worker, &jobs[i]) == 0) {
-                    n_spawned++;
+                if (pthread_create(&lth[ln_spawned], NULL, det_ln_worker, &ljobs[i]) == 0) {
+                    ln_spawned++;
                 } else {
-                    det_attn_score_worker(&jobs[i]);
+                    det_ln_worker(&ljobs[i]);
                 }
             }
         }
-        void *rc0 = det_attn_score_worker(&jobs[0]);
-        int err = (rc0 != NULL);
-        for (int i = 0; i < n_spawned; i++) {
-            void *rc = NULL;
-            pthread_join(th[i], &rc);
-            if (rc != NULL) err = 1;
-        }
-        if (err) {
-            free(scores); free(concat); free(fuse_in); free(fuse_mid); free(feat); free(head_tmp);
-            return -1;
-        }
+        det_ln_worker(&ljobs[0]);
+        for (int i = 0; i < ln_spawned; i++) pthread_join(lth[i], NULL);
     } else {
-        DetAttnJob job = { det, h_all, scores, 0, seq_len };
-        if (det_attn_score_worker(&job) != NULL) {
-            free(scores); free(concat); free(fuse_in); free(fuse_mid); free(feat); free(head_tmp);
-            return -1;
+        for (int t = 0; t < seq_len; t++) {
+            det_layernorm(h_all + (size_t)t * (size_t)H, det->attn_ln_w, det->attn_ln_b,
+                          H, h_ln_all + (size_t)t * (size_t)H);
         }
     }
+    if ((size_t)seq_len * (size_t)H * (size_t)M >= (size_t)1024 * 1024 && M >= k_threads * 4) {
+        float *partials = (float *)malloc((size_t)k_threads * (size_t)seq_len * sizeof(float));
+        if (!partials) {
+            free(h_ln_all); free(scores); free(concat); free(fuse_in); free(fuse_mid); free(feat); free(head_tmp);
+            return -1;
+        }
+        pthread_t th[k_threads - 1];
+        DetAttnWSJob jobs[k_threads];
+        int chunk = (M + k_threads - 1) / k_threads;
+        int n_spawned = 0;
+        int active = 0;
+        for (int i = 0; i < k_threads; i++) {
+            int r0 = i * chunk;
+            int r1 = r0 + chunk;
+            if (r1 > M) r1 = M;
+            jobs[i].det = det;
+            jobs[i].h_ln_all = h_ln_all;
+            jobs[i].partial_scores = partials + (size_t)i * (size_t)seq_len;
+            jobs[i].seq_len = seq_len;
+            jobs[i].r0 = r0;
+            jobs[i].r1 = r1;
+            if (r0 < r1) active++;
+            if (i > 0 && r0 < r1) {
+                if (pthread_create(&th[n_spawned], NULL, det_attn_ws_worker, &jobs[i]) == 0) {
+                    n_spawned++;
+                } else {
+                    det_attn_ws_worker(&jobs[i]);
+                }
+            }
+        }
+        det_attn_ws_worker(&jobs[0]);
+        for (int i = 0; i < n_spawned; i++) {
+            pthread_join(th[i], NULL);
+        }
+        float b2 = det->attn_l2_b[0];
+        for (int t = 0; t < seq_len; t++) {
+            double s = (double)b2;
+            for (int i = 0; i < active; i++) {
+                s += (double)partials[(size_t)i * (size_t)seq_len + (size_t)t];
+            }
+            scores[t] = (float)s;
+        }
+        free(partials);
+    } else {
+        DetAttnWSJob job = { det, h_ln_all, scores, seq_len, 0, M };
+        det_attn_ws_worker(&job);
+        float b2 = det->attn_l2_b[0];
+        for (int t = 0; t < seq_len; t++) scores[t] += b2;
+    }
+    free(h_ln_all);
 
     /* 2. Stable softmax over seq_len -> weighted attn_pool[0..H), mean_pool[H..2H), last_pool[2H..3H) */
     double max_s = (double)scores[0];
@@ -716,7 +899,19 @@ int tripi_detect_forward_hidden(const TriPiDetector *det, const float *h_all, in
     for (int t = 0; t < seq_len; t++) {
         float w_t = (float)((double)scores[t] * inv_sum);
         const float *ht = h_all + (size_t)t * (size_t)H;
-        for (int c = 0; c < H; c++) {
+        int c = 0;
+#if defined(__ARM_NEON)
+        float32x4_t wv = vdupq_n_f32(w_t);
+        for (; c + 8 <= H; c += 8) {
+            float32x4_t h0 = vld1q_f32(ht + c);
+            float32x4_t h1 = vld1q_f32(ht + c + 4);
+            vst1q_f32(attn_pool + c,     vfmaq_f32(vld1q_f32(attn_pool + c),     h0, wv));
+            vst1q_f32(attn_pool + c + 4, vfmaq_f32(vld1q_f32(attn_pool + c + 4), h1, wv));
+            vst1q_f32(mean_pool + c,     vaddq_f32(vld1q_f32(mean_pool + c),     h0));
+            vst1q_f32(mean_pool + c + 4, vaddq_f32(vld1q_f32(mean_pool + c + 4), h1));
+        }
+#endif
+        for (; c < H; c++) {
             attn_pool[c] += w_t * ht[c];
             mean_pool[c] += ht[c];
         }

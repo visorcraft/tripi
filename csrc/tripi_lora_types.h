@@ -56,6 +56,7 @@ typedef struct {
     int32_t               nl;
     uint32_t              active_slot_mask; /* bitmask of populated TriPiLoraSlot indices */
     int32_t               has_ffn_lora;     /* 1 if any FFN or SHEXP slot is populated */
+    int32_t               source_is_peft;   /* 1 = HF PEFT SafeTensors (grouped GDN V-heads), 0 = GGUF (tiled) */
     const TriPiLoraLayer *layers;           /* [nl] */
 } TriPiLoraSpec;
 

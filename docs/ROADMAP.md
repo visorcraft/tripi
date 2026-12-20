@@ -1,6 +1,6 @@
-# TriPi Release History & Engineering Record (`v1.0.0` - `v1.7.3`)
+# TriPi Release History & Engineering Record (`v1.0.0` - `v1.8.0`)
 
-TriPi `v1.7.3` is the current release of the C11 and Vulkan SPIR-V 5-complex inference engine for CIX P1 (CD8180 Sky1) systems, covering 27 models / 82 verified benchmark targets (`bench/scoreboard.json`) with full `Jiunsong/SuperMuse-Glimmer-1.5` text + 50-layer ViT vision support, `zamay/Anima-Gem-2.9B` Text-to-Image generation (40-layer Cosmos DiT + Zhouyi V3 `TNPU0005` + `USMMLA Q4_t` + Mali-G720 GPU Flash-Attention + `BFMMLA` Wan 2.1 VAE + OpenAI `POST /v1/images/generations`), `MongrelDB v0.70.3`, and a 27-model CIX P1 board-agnostic `docs/models/` catalog. All core subsystems, hardware packers, upstream ecosystem integrations (`MongrelDB v0.70.3`, `sky1-zhouyi-v3-driver`), multimodal vision/video pipelines, and out-of-core NVMe MoE streaming are unit-tested and hardware-verified.
+TriPi `v1.8.0` is the current release of the C11 and Vulkan SPIR-V 5-complex inference engine for CIX P1 (CD8180 Sky1) systems, covering 28 models / 87 verified benchmark targets (`bench/scoreboard.json`) with universal modular runtime LoRA loading (PEFT SafeTensors + GGUF LoRA, multi-adapter stacking, ARMv9.2 `BF16` `BFMMLA` acceleration across all CPU-capable GGUF families), `EcoSlop-9B` (`ecogpt/dualdet-v3-9b` by EcoGPT) AI-text detection + `POST /v1/detect`, full `Jiunsong/SuperMuse-Glimmer-1.5` text + 50-layer ViT vision support, `zamay/Anima-Gem-2.9B` Text-to-Image generation (40-layer Cosmos DiT + Zhouyi V3 `TNPU0005` + `USMMLA Q4_t` + Mali-G720 GPU Flash-Attention + `BFMMLA` Wan 2.1 VAE + OpenAI `POST /v1/images/generations`), `MongrelDB v0.70.3`, and a 28-model CIX P1 board-agnostic `docs/models/` catalog. All core subsystems, hardware packers, upstream ecosystem integrations (`MongrelDB v0.70.3`, `sky1-zhouyi-v3-driver`), multimodal vision/video pipelines, and out-of-core NVMe MoE streaming are unit-tested and hardware-verified.
 
 ---
 
@@ -113,6 +113,12 @@ TriPi `v1.7.3` is the current release of the C11 and Vulkan SPIR-V 5-complex inf
 
 ---
 
-## Future Hardware-Dependent Opportunities (`v1.8+`)
+## Shipped in `v1.8.0` (`BOARD-VERIFIED`)
+
+- **Universal Modular Runtime LoRA & EcoSlop-9B (`ecogpt/dualdet-v3-9b` by EcoGPT) AI-Text Detector (`28` Models / `87` Targets):** Added model-agnostic, format-agnostic runtime LoRA loading (`csrc/tripi_lora_types.h`, `csrc/tripi_lora.{h,c}`) supporting HuggingFace PEFT SafeTensors (`adapter_config.json`, `alpha_pattern`, `rslora`, automatic Qwen3.5 GDN V-head layout reordering) and `llama.cpp` GGUF LoRA adapters with multi-adapter stacking (up to 8 adapters via repeatable `--lora <path[:scale]>`) and ARMv9.2 `BF16` `BFMMLA` acceleration (`+11%` faster and `2x` smaller RAM than `F32`, only `3.4%` overhead vs offline-merged `Q8_0`) across `DENSE`, `MOE`/GDN/ShortConv, `QWEN4`, `GPTOSS`, and `FLUNG-8B`. Added pure-C11 `MultiScalePool` + 3 Platt-calibrated MLP heads (`csrc/tripi_detect.{h,c}`), `tripi_v2_moe_prefill_all_h()`, `--detect-heads`/`--detect-meta`, and `POST /v1/detect` (single + batch up to 16, strict UTF-8 / 24,000 UTF-16 / 4,000-word / `<= 160,000` byte validation, raw-input SHA-256, zero user-text logging). Board-verified on 32 GB CIX P1 (`75/75` `make strict-test`, `51/51` `make sanitize`, `0` compiler warnings, `0` NPU fallbacks, `8/8` label + `passes_both` agreement vs upstream PyTorch BF16): **`47.23 pp512`** / **`46.05 pp1536`** (`5.46 docs/min`, `3,485 MiB` RSS) on `accel-q4`, **`42.88` / `41.88 tok/s`** (`max |dp| = 0.0031`) on `cpu-q8`, **`41.41` / `40.53 tok/s`** (`max |dp| = 0.0026`) on `lora-q8`, and added `docs/models/ecoslop-9b.md`.
+
+---
+
+## Future Hardware-Dependent Opportunities (`v1.9+`)
 1. **Full Multi-GB DeepSeek/Kimi MLA Checkpoints & Trained EAGLE-3 Drafters:** Kernel and manifest infrastructure is shipped and verified; end-to-end throughput tuning activates as compatible checkpoints are staged on CIX P1 hardware.
 2. **PanVK Driver Evolution:** Re-evaluate Mali-G720 Split-K GPU attention crossover on future Mesa `panvk` releases and larger `M >= 4` batched decode regimes.

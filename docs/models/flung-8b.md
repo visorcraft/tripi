@@ -9,7 +9,7 @@
 | **Quant / Format** | GGUF `Q5_K_M` (`5.59 GB` on disk; `IQ4_XS` also supported) |
 | **Architecture / Params** | `flung` (8B 34-layer TextDiT continuous-latent flow-matching block-diffusion, `L=128` tokens/block, `H=3584`, `FF=9600`) |
 | **RAM + NPU WBUF Footprint** | CPU plain: `6,572.7 MiB` (`6.42 GiB`) RSS; NPU (`flung-q4t`): `6,395.7 MiB` (`6.25 GiB`) RSS (`505.75 MiB` `Q8_0` KV @ `tmax=2048`) |
-| **NPU / Stream Prep** | Prebuilt weight-free `tripi_dense27b_flung-8b_q4t_ff1536_attn1536_wo0_hdmd0.tnpu.gz` from [`v1.7.3` release](https://github.com/visorcraft/tripi/releases/tag/v1.7.3) + `tripi-pack-npu --mode flung-q4t --ff-npu 1536 --attn-npu 1536 --wo-npu 0` |
+| **NPU / Stream Prep** | Prebuilt weight-free `tripi_dense27b_flung-8b_q4t_ff1536_attn1536_wo0_hdmd0.tnpu.gz` from [`v1.8.0` release](https://github.com/visorcraft/tripi/releases/tag/v1.8.0) + `tripi-pack-npu --mode flung-q4t --ff-npu 1536 --attn-npu 1536 --wo-npu 0` |
 | **Drafter / Vision / Tools / Streaming** | Native block-diffusion (`--flung-steps 32` default or `64` for higher quality; early stable-stop lifts chat GeoMean); no external drafter/vision/NVMe streaming |
 | **Best Verified `pp512` / Warm TTFT / `tg`** | `73.40` CPU -> **`76.09 tok/s`** NPU (`+3.7%`) / **`6.73 s`** PF (`73.54 s` to 128-tok block) / **`2.43 tok/s`** CPU GeoMean (`2.29` NPU GeoMean, **`1.92`** `tg128` 32-step) |
 

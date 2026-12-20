@@ -454,6 +454,7 @@ static TriPiLoraAdapter *lora_build_from_st(const TriPiSafetensors *st,
     ad->layers = (TriPiLoraLayer *)calloc((size_t)expected_nl, sizeof(*ad->layers));
     if (!ad->layers) { free(ad); free(t_a); free(t_b); lora_set_err(err_buf, err_cap, "tripi_lora: OOM"); return NULL; }
     ad->spec.nl = expected_nl;
+    ad->spec.source_is_peft = 1;
     ad->spec.layers = ad->layers;
 
     for (int l = 0; l < expected_nl; l++) {
@@ -654,6 +655,7 @@ static TriPiLoraAdapter *lora_open_gguf(const char *path, float scale_override,
     ad->layers = (TriPiLoraLayer *)calloc((size_t)expected_nl, sizeof(*ad->layers));
     if (!ad->layers) { free(ad); free(t_a); free(t_b); tripi_gguf_close(g); lora_set_err(err_buf, err_cap, "tripi_lora: OOM"); return NULL; }
     ad->spec.nl = expected_nl;
+    ad->spec.source_is_peft = 0;
     ad->spec.layers = ad->layers;
 
     for (int l = 0; l < expected_nl; l++) {
@@ -929,6 +931,11 @@ TriPiLoraAdapter *tripi_lora_open_stack(const TriPiLoraLoadItem *items, int n_it
     }
     merged->spec.nl = expected_nl;
     merged->spec.layers = merged->layers;
+    int n_peft = 0;
+    for (int i = 0; i < n_items; i++) {
+        if (subs[i]->spec.source_is_peft) n_peft++;
+    }
+    merged->spec.source_is_peft = (n_peft == n_items) ? 1 : 0;
 
     for (int l = 0; l < expected_nl; l++) {
         for (int s = 0; s < TRIPI_LORA_SLOT_COUNT; s++) {

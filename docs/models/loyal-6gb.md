@@ -9,7 +9,7 @@
 | **Quant / Format** | GGUF `TQ1_0` (`6.16 GB` on disk; `explicit-post` Hadamard signs folded losslessly into `PQ2_0` trits at load/pack time, cached in `~/.cache/tripi/packs/`) |
 | **Architecture / Params** | `qwen35` (27B dense hybrid: 64 layers = 48 GDN + 16 Gated Full-Attn, `H=5120`, `FF=17408`) |
 | **RAM + NPU WBUF Footprint** | NPU+DFlash2 (recommended): `9,672.7 MiB` (`9.45 GiB`) RSS + `3,200.0 MiB` (`3.13 GiB`) WBUF (`128.0 MiB` FP16 KV); NPU plain: `7,630.2 + 3,200.0 MiB` |
-| **NPU / Stream Prep** | Prebuilt weight-free `tripi_dense27b_tern_ff8192_attn8064_wo2304_hdmd1024.tnpu.gz` from [`v1.7.3` release](https://github.com/visorcraft/tripi/releases/tag/v1.7.3) + `tripi-pack-npu --mode dense-tern --ff-npu 8192 --attn-npu 8064 --wo-npu 2304` |
+| **NPU / Stream Prep** | Prebuilt weight-free `tripi_dense27b_tern_ff8192_attn8064_wo2304_hdmd1024.tnpu.gz` from [`v1.8.0` release](https://github.com/visorcraft/tripi/releases/tag/v1.8.0) + `tripi-pack-npu --mode dense-tern --ff-npu 8192 --attn-npu 8064 --wo-npu 2304` |
 | **Drafter / Vision / Tools / Streaming** | External `Qwen3.8-27B-DFlash2-Q4_K_M.gguf` (no built-in MTP head), Qwen3.5 XML tool calling, no NVMe streaming |
 | **Best Verified `pp512` / Warm TTFT / `tg`** | `17.70` CPU -> **`25.81 tok/s`** NPU (`25.47` spec, `9.09x` `llama.cpp`) / **`19.84 s`** (`19,835.07 ms`) / `5.18` plain, **`8.47* tok/s`** GeoMean (**`10.23*`** math, NPU+DF2) |
 

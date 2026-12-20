@@ -9,7 +9,7 @@
 | **Quant / Format** | GGUF `Q4_K_M` (`2.79 GB` on disk) |
 | **Architecture / Params** | `nanbeige` (3B looped transformer: 22 physical layers x 2 loops = 44 effective layers + inter-loop norm, `H=3072`, `FF=10752`) |
 | **RAM + NPU WBUF Footprint** | NPU+GPU+DFlash2 (recommended): `5,510.7 MiB` (`5.38 GiB`) RSS + `660.0 MiB` (`0.64 GiB`) WBUF; NPU+GPU plain: `3,023.4 + 660.0 MiB` (`352.0 MiB` FP16 KV) |
-| **NPU / Stream Prep** | Prebuilt weight-free `tripi_dense27b_nanbeige43-3b_q4t_ff6144_attn0_wo0_hdmd0.tnpu.gz` from [`v1.7.3` release](https://github.com/visorcraft/tripi/releases/tag/v1.7.3) + `tripi-pack-npu --mode dense-q4t --ff-npu 6144 --attn-npu 0 --wo-npu 0` |
+| **NPU / Stream Prep** | Prebuilt weight-free `tripi_dense27b_nanbeige43-3b_q4t_ff6144_attn0_wo0_hdmd0.tnpu.gz` from [`v1.8.0` release](https://github.com/visorcraft/tripi/releases/tag/v1.8.0) + `tripi-pack-npu --mode dense-q4t --ff-npu 6144 --attn-npu 0 --wo-npu 0` |
 | **Drafter / Vision / Tools / Streaming** | Official DFlash2 (`Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf`), Mali-G720 GPU Head (`--gpu-head-frac 0.40`), no vision/NVMe streaming |
 | **Best Verified `pp512` / Warm TTFT / `tg`** | `41.88` CPU -> **`56.07 tok/s`** NPU+GPU (`+33.9%`, `55.62` spec) / **`9.13 s`** (`9,132.03 ms`) / `8.85` plain, **`13.77* tok/s`** GeoMean (**`14.62*`** math, NPU+GPU+DF2) |
 

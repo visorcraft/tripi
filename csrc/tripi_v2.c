@@ -2025,20 +2025,90 @@ typedef struct {
     int             has_ffn;
     int             max_rank;
     int             max_out;
-    TriPiLoraLayer *layers; /* [nl] copied descriptors (a/b ptrs borrowed) */
+    TriPiLoraLayer *layers; /* [nl] copied descriptors */
     float          *mid;    /* [V2_LORA_CHUNK_M * max_rank] */
     float          *out;    /* [V2_LORA_CHUNK_M * max_out] */
+    void          **owned_bufs;
+    int             n_owned;
+    int             cap_owned;
 } V2LoraRuntime;
 
 static void v2_lora_rt_free(V2LoraRuntime *rt) {
     if (!rt) return;
+    if (rt->owned_bufs) {
+        for (int i = 0; i < rt->n_owned; i++) free(rt->owned_bufs[i]);
+        free(rt->owned_bufs);
+    }
     free(rt->layers);
     free(rt->mid);
     free(rt->out);
     memset(rt, 0, sizeof(*rt));
 }
 
-static int v2_lora_rt_init(V2LoraRuntime *rt, const TriPiLoraSpec *spec, int model_nl) {
+static int v2_lora_rt_track(V2LoraRuntime *rt, void *p) {
+    if (!p) return -1;
+    if (rt->n_owned >= rt->cap_owned) {
+        int nc = (rt->cap_owned > 0) ? (rt->cap_owned * 2) : 64;
+        void **nb = (void **)realloc(rt->owned_bufs, (size_t)nc * sizeof(void *));
+        if (!nb) { free(p); return -1; }
+        rt->owned_bufs = nb;
+        rt->cap_owned = nc;
+    }
+    rt->owned_bufs[rt->n_owned++] = p;
+    return 0;
+}
+
+static inline uint16_t v2_f32_to_bf16_rne(float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t)((u >> 16) | 0x0040u);
+    uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return (uint16_t)(u >> 16);
+}
+
+static void v2_lora_reorder_rows_f32(const float *src, float *dst,
+                                     int rows, int cols, int row_off,
+                                     int nk, int n_vpk, int hd) {
+    if (row_off > 0) memcpy(dst, src, (size_t)row_off * (size_t)cols * sizeof(float));
+    int nv = nk * n_vpk;
+    for (int v_sub = 0; v_sub < n_vpk; v_sub++) {
+        for (int k_h = 0; k_h < nk; k_h++) {
+            int new_h = v_sub * nk + k_h;
+            int old_h = k_h * n_vpk + v_sub;
+            memcpy(dst + (size_t)(row_off + new_h * hd) * (size_t)cols,
+                   src + (size_t)(row_off + old_h * hd) * (size_t)cols,
+                   (size_t)hd * (size_t)cols * sizeof(float));
+        }
+    }
+    int tail = row_off + nv * hd;
+    if (tail < rows) {
+        memcpy(dst + (size_t)tail * (size_t)cols,
+               src + (size_t)tail * (size_t)cols,
+               (size_t)(rows - tail) * (size_t)cols * sizeof(float));
+    }
+}
+
+static void v2_lora_reorder_cols_f32(const float *src, float *dst,
+                                     int rows, int cols,
+                                     int nk, int n_vpk, int hd) {
+    for (int r = 0; r < rows; r++) {
+        const float *sr = src + (size_t)r * (size_t)cols;
+        float       *dr = dst + (size_t)r * (size_t)cols;
+        for (int v_sub = 0; v_sub < n_vpk; v_sub++) {
+            for (int k_h = 0; k_h < nk; k_h++) {
+                int new_h = v_sub * nk + k_h;
+                int old_h = k_h * n_vpk + v_sub;
+                memcpy(dr + (size_t)new_h * (size_t)hd,
+                       sr + (size_t)old_h * (size_t)hd,
+                       (size_t)hd * sizeof(float));
+            }
+        }
+    }
+}
+
+static int v2_lora_rt_init_ex(V2LoraRuntime *rt, const TriPiLoraSpec *spec, int model_nl,
+                              const uint8_t *is_gdn_layer, int gdn_nk, int gdn_nv, int gdn_dk, int gdn_dv) {
     v2_lora_rt_free(rt);
     if (!spec || spec->nl <= 0 || !spec->layers) return 0;
     if (spec->nl > model_nl) return -1;
@@ -2075,6 +2145,93 @@ static int v2_lora_rt_init(V2LoraRuntime *rt, const TriPiLoraSpec *spec, int mod
         return -1;
     }
     memcpy(rt->layers, spec->layers, (size_t)spec->nl * sizeof(TriPiLoraLayer));
+
+    const int do_v_reorder = (spec->source_is_peft && is_gdn_layer &&
+                              gdn_nk > 0 && gdn_nv > gdn_nk && (gdn_nv % gdn_nk) == 0);
+    const int n_vpk = do_v_reorder ? (gdn_nv / gdn_nk) : 1;
+    int use_bf16 = 0;
+#ifdef __ARM_FEATURE_BF16_VECTOR_ARITHMETIC
+    use_bf16 = (getenv("TRIPI_LORA_F32") == NULL);
+#endif
+
+    for (int l = 0; l < spec->nl; l++) {
+        const int gdn_l = (do_v_reorder && is_gdn_layer[l]);
+        for (int s = 0; s < TRIPI_LORA_SLOT_COUNT; s++) {
+            TriPiLoraMatrix *lm = &rt->layers[l].slot[s];
+            if (lm->rank <= 0 || lm->fmt != TRIPI_GGML_F32) continue;
+
+            const float *src_a = (const float *)lm->a;
+            const float *src_b = (const float *)lm->b;
+            float *tmp_a = NULL;
+            float *tmp_b = NULL;
+            const size_t na = (size_t)lm->rank * (size_t)lm->in_dim;
+            const size_t nb = (size_t)lm->out_dim * (size_t)lm->rank;
+
+            if (gdn_l) {
+                if (s == TRIPI_LORA_Q && lm->out_dim == 2 * gdn_nk * gdn_dk + gdn_nv * gdn_dv) {
+                    tmp_b = (float *)v2_aligned_alloc(nb * sizeof(float));
+                    if (!tmp_b) { v2_lora_rt_free(rt); return -1; }
+                    v2_lora_reorder_rows_f32(src_b, tmp_b, lm->out_dim, lm->rank,
+                                             2 * gdn_nk * gdn_dk, gdn_nk, n_vpk, gdn_dv);
+                    src_b = tmp_b;
+                } else if ((s == TRIPI_LORA_K || s == TRIPI_LORA_ATTN_GATE) && lm->out_dim == gdn_nv * gdn_dv) {
+                    tmp_b = (float *)v2_aligned_alloc(nb * sizeof(float));
+                    if (!tmp_b) { v2_lora_rt_free(rt); return -1; }
+                    v2_lora_reorder_rows_f32(src_b, tmp_b, lm->out_dim, lm->rank,
+                                             0, gdn_nk, n_vpk, gdn_dv);
+                    src_b = tmp_b;
+                } else if ((s == TRIPI_LORA_ALPHA || s == TRIPI_LORA_BETA) && lm->out_dim == gdn_nv) {
+                    tmp_b = (float *)v2_aligned_alloc(nb * sizeof(float));
+                    if (!tmp_b) { v2_lora_rt_free(rt); return -1; }
+                    v2_lora_reorder_rows_f32(src_b, tmp_b, lm->out_dim, lm->rank,
+                                             0, gdn_nk, n_vpk, 1);
+                    src_b = tmp_b;
+                } else if (s == TRIPI_LORA_O && lm->in_dim == gdn_nv * gdn_dv) {
+                    tmp_a = (float *)v2_aligned_alloc(na * sizeof(float));
+                    if (!tmp_a) { v2_lora_rt_free(rt); return -1; }
+                    v2_lora_reorder_cols_f32(src_a, tmp_a, lm->rank, lm->in_dim,
+                                             gdn_nk, n_vpk, gdn_dv);
+                    src_a = tmp_a;
+                }
+            }
+
+            if (use_bf16 && (lm->in_dim & 3) == 0 && (lm->rank & 3) == 0) {
+                uint16_t *ba = (uint16_t *)v2_aligned_alloc(na * sizeof(uint16_t));
+                uint16_t *bb = (uint16_t *)v2_aligned_alloc(nb * sizeof(uint16_t));
+                if (!ba || !bb) {
+                    free(ba); free(bb); free(tmp_a); free(tmp_b);
+                    v2_lora_rt_free(rt);
+                    return -1;
+                }
+                for (size_t i = 0; i < na; i++) ba[i] = v2_f32_to_bf16_rne(src_a[i]);
+                for (size_t i = 0; i < nb; i++) bb[i] = v2_f32_to_bf16_rne(src_b[i]);
+                free(tmp_a);
+                free(tmp_b);
+                if (v2_lora_rt_track(rt, ba) != 0) {
+                    free(bb);
+                    v2_lora_rt_free(rt);
+                    return -1;
+                }
+                if (v2_lora_rt_track(rt, bb) != 0) {
+                    v2_lora_rt_free(rt);
+                    return -1;
+                }
+                lm->a   = (const uint8_t *)ba;
+                lm->b   = (const uint8_t *)bb;
+                lm->fmt = TRIPI_GGML_BF16;
+            } else {
+                if (tmp_a) {
+                    if (v2_lora_rt_track(rt, tmp_a) != 0) { free(tmp_b); v2_lora_rt_free(rt); return -1; }
+                    lm->a = (const uint8_t *)tmp_a;
+                }
+                if (tmp_b) {
+                    if (v2_lora_rt_track(rt, tmp_b) != 0) { v2_lora_rt_free(rt); return -1; }
+                    lm->b = (const uint8_t *)tmp_b;
+                }
+            }
+        }
+    }
+
     rt->nl          = spec->nl;
     rt->active_mask = mask;
     rt->has_ffn     = has_ffn;
@@ -2082,6 +2239,10 @@ static int v2_lora_rt_init(V2LoraRuntime *rt, const TriPiLoraSpec *spec, int mod
     rt->max_out     = max_o;
     rt->active      = 1;
     return 0;
+}
+
+static int v2_lora_rt_init(V2LoraRuntime *rt, const TriPiLoraSpec *spec, int model_nl) {
+    return v2_lora_rt_init_ex(rt, spec, model_nl, NULL, 0, 0, 0, 0);
 }
 
 static inline int v2_lora_rt_has(const V2LoraRuntime *rt, int layer, int slot_idx) {
@@ -4404,7 +4565,7 @@ int tripi_v2_moe_set_lora(const TriPiLoraSpec *spec) {
         const TriPiMoeLayer *ml = &M.layers[l];
         const int is_sc  = (ml->is_conv == 1);
         const int is_gdn = (ml->is_conv == 2);
-        const int dff    = (ml->dense_ff > 0) ? ml->dense_ff : ms->FF;
+        const int dff    = (ml->ff_exp > 0) ? ml->ff_exp : ms->FF;
         const int sff    = ml->shexp_ff;
         for (int s = 0; s < TRIPI_LORA_SLOT_COUNT; s++) {
             const TriPiLoraMatrix *lm = &spec->layers[l].slot[s];
@@ -4480,7 +4641,15 @@ int tripi_v2_moe_set_lora(const TriPiLoraSpec *spec) {
             }
         }
     }
-    return v2_lora_rt_init(&M.lora, spec, M.spec.nl);
+    uint8_t is_gdn_l[256] = {0};
+    const int n_chk = (spec->nl < 256) ? spec->nl : 256;
+    for (int l = 0; l < n_chk; l++) {
+        is_gdn_l[l] = (M.layers[l].is_conv == 2) ? 1u : 0u;
+    }
+    const int gdn_tiled = (!M.hdmd_gdn_v_grouped && ms->gdn_nv > ms->gdn_nk && ms->gdn_nk > 0);
+    return v2_lora_rt_init_ex(&M.lora, spec, M.spec.nl,
+                              gdn_tiled ? is_gdn_l : NULL,
+                              ms->gdn_nk, ms->gdn_nv, ms->gdn_dk, ms->gdn_dv);
 }
 
 static inline int v2_moe_layer_has_ffn_gu_lora(int layer) {
@@ -10482,7 +10651,7 @@ int tripi_v2_moe_cpu_layer_prep_npu_ex(
             const int      tg_a = (n > 1 && L->wattn_gate_pf) ? L->tattn_gate_pf : L->tattn_gate;
             v2_linear_batch(wq,   tq,   q_dim, H, n, M.h_buf, M.q_buf, q_dim);
             v2_linear_batch(wg_a, tg_a, NH,    H, n, M.h_buf, M.gdn_z, NH);
-            v2_moe_apply_lora_slot(l_w, TRIPI_LORA_ATTN_GATE, M.h_buf, H, n, M.gdn_z, NH);
+            v2_moe_apply_lora_slot(layer, TRIPI_LORA_ATTN_GATE, M.h_buf, H, n, M.gdn_z, NH);
         } else if (s->attn_q_gated == 2 && L->wattn_gate) {
             const uint8_t *wg_a = (n > 1 && L->wattn_gate_pf) ? L->wattn_gate_pf : L->wattn_gate;
             const int      tg_a = (n > 1 && L->wattn_gate_pf) ? L->tattn_gate_pf : L->tattn_gate;
@@ -10751,13 +10920,13 @@ void tripi_v2_moe_run_cpu_exps_cur(int layer, int n, const int32_t *top_ids, con
         const int      td = (n > 1 && L->wshexp_down_pf) ? L->tshexp_down_pf : L->tshexp_down;
         v2_linear_batch(wg, tg, sff, H,   n, M.h_buf,      M.dense_gate, sff);
         v2_linear_batch(wu, tu, sff, H,   n, M.h_buf,      M.dense_up,   sff);
-        v2_moe_apply_lora_slot(l_w, TRIPI_LORA_SHEXP_GATE, M.h_buf, H, n, M.dense_gate, sff);
-        v2_moe_apply_lora_slot(l_w, TRIPI_LORA_SHEXP_UP,   M.h_buf, H, n, M.dense_up,   sff);
+        v2_moe_apply_lora_slot(layer, TRIPI_LORA_SHEXP_GATE, M.h_buf, H, n, M.dense_gate, sff);
+        v2_moe_apply_lora_slot(layer, TRIPI_LORA_SHEXP_UP,   M.h_buf, H, n, M.dense_up,   sff);
         V2SwiGluCtx sc = { NULL, M.dense_gate, M.dense_up, M.dense_gate, n, sff, 0 };
         if (n == 1) v2_swiglu_task(0, 1, &sc);
         else        v2_parallel(v2_swiglu_task, &sc);
         v2_linear_batch(wd, td, H,   sff, n, M.dense_gate, M.o_buf,      H);
-        v2_moe_apply_lora_slot(l_w, TRIPI_LORA_SHEXP_DOWN, M.dense_gate, sff, n, M.o_buf, H);
+        v2_moe_apply_lora_slot(layer, TRIPI_LORA_SHEXP_DOWN, M.dense_gate, sff, n, M.o_buf, H);
         for (int t = 0; t < n; t++) {
             const float *ht = M.h_buf + (size_t)t * H;
             float sg = 1.0f;

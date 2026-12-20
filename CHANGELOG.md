@@ -2,6 +2,23 @@
 
 All notable changes to TriPi are documented in this file.
 
+## v1.8.0
+
+### Added
+- **Universal & Modular Runtime LoRA Engine (`csrc/tripi_lora_types.h`, `csrc/tripi_lora.{h,c}`, `csrc/tripi_v2.{h,c}`, `csrc/tripi_qwen4.inc`, `csrc/tripi_gptoss.inc`, `csrc/tripi_flung.{h,c}`, `csrc/tripi_engine_c.{h,c}`, `csrc/tripi_engine_backend.c`, `csrc/tripi_{cli,server}.c`):**
+  - Added model-agnostic, format-agnostic runtime LoRA loading supporting both HuggingFace PEFT SafeTensors (`adapter_config.json`, `alpha_pattern`, `use_rslora`, 9 prefix families, cross-architecture module aliases, generic directory auto-discovery) and `llama.cpp` GGUF LoRA adapters (auto-detected by `"GGUF"` magic, auto-promoting fused `ffn_up [2*FF, H]` to `FFN_GATE_UP`).
+  - Added multi-adapter rank stacking (`tripi_lora_open_stack` via `A=vstack`, `B=hstack`) and repeatable `--lora <path[:scale]>` + `--lora-scale <float>` CLI/server flags (`TRIPI_MAX_LORAS = 8`).
+  - Wired shared `V2LoraRuntime` across all CPU-capable GGUF model families (`DENSE`, `MOE`/ShortConv/GDN/Full-Attn/Dense-FFN/Shared-Expert, `QWEN4`, `GPTOSS`, and `FLUNG-8B`) with automatic NPU cache bypass when runtime LoRA is active, automatic Qwen3.5 GDN V-head layout reordering for PEFT SafeTensors adapters on tiled-V GGUFs, and ARMv9.2 `BF16` `BFMMLA` LoRA acceleration (`+11%` faster and `2x` smaller LoRA RAM than `F32`, `TRIPI_LORA_F32=1` opt-out).
+- **EcoSlop-9B (`ecogpt/dualdet-v3-9b` by [EcoGPT](https://ecogpt.com)) AI-Text Detector & `POST /v1/detect` (`csrc/tripi_detect.{h,c}`, `csrc/tripi_v2.{h,c}`, `csrc/tripi_{cli,server,bench}.c`, `tests/test_detect.c`, `docs/models/ecoslop-9b.md`):**
+  - Added pure-C11 `MultiScalePool` (`attn_proj` + softmax + `mean`/`last` concat + `fuse`) and 3 MLP classification heads (`head_gz5`, `head_pg41`, `head_origin`) with Platt calibration, weight-stationary NEON 4x4 tiled attention scoring (`BT=128` L3 tiling), parallel `LayerNorm`, and 4-row tiled NEON GEMV.
+  - Added `--detect-heads <safetensors|dir>` and `--detect-meta <meta.json>` to `tripi-cli` and `tripi-server`, plus `POST /v1/detect` supporting single `text` or batch `texts[1..16]`, strict UTF-8 / surrogate / 24,000 UTF-16 code-unit / 4,000-word validation, `<= 160,000` byte request limit (`413`), raw unstripped SHA-256 hashing (`text_sha256`), and zero user-text logging.
+  - Added `tripi_v2_moe_prefill_all_h()` / `tripi_engine_prefill_all_h_ex()` to return all-token RMSNormed hidden states `[L, H]` cleanly across merged CPU, Zhouyi V3 NPU (`TNPU0002`), and runtime-LoRA backbones.
+  - Verified against upstream PyTorch BF16 reference across 8 fixtures (`L=23..1536`): `ecoslop-9b-cpu-q8` `max |dp| = 0.0031`, `ecoslop-9b-lora-q8` `max |dp| = 0.0026`, `ecoslop-9b-cpu-q4` `max |dp| = 0.0117`, `ecoslop-9b-lora-q4` `max |dp| = 0.0084`, `ecoslop-9b-accel-q4` `mean |dp| = 0.0100` (`max 0.0384`, `8/8` label + `passes_both` exact, `0` NPU fallbacks).
+  - Appended 5 verified `ecoslop-9b-*` targets to `bench/scoreboard.json` (`28` models / `87` targets): `47.23 pp512` / `46.05 pp1536` (`5.46 docs/min` @ 512 tok, `3,485 MiB` RSS) on `accel-q4`, `42.88` / `41.88 tok/s` on `cpu-q8`, and `41.41` / `40.53 tok/s` (`3.4%` overhead vs merged) on `lora-q8`.
+  - Added `detect_pool_heads_unit`, `lora_qwen35_runtime_parity`, `lora_universal_modular`, and `detect_ecoslop_9b_board` to `tripi-test` and `make sanitize` (`75/75` `make strict-test` PASS, `51/51` `make sanitize` PASS, `0` warnings), and added `docs/models/ecoslop-9b.md`.
+
+---
+
 ## v1.7.3
 
 ### Fixed
