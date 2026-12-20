@@ -292,18 +292,31 @@ static int mock_shb_wait(MockShbState *s, bool fence_ok) {
     return 0;
 }
 
-static void mock_shb_free(MockShbState *s, bool fence_ok) {
-    if (!s->ready) return;
+static void mock_shb_free_owned(MockShbState *s, uint64_t owner_token, bool fence_ok) {
+    if (owner_token == 0 || !s->ready || owner_token != s->owner_token) return;
     if (s->in_flight && !fence_ok) {
         s->faulted = 1;
         s->ready = 0;
         s->owner_token = 0;
-        return; /* Must NOT free GPU buffers while work is in flight */
+        return;
     }
     s->in_flight = 0;
     s->ready = 0;
     s->owner_token = 0;
-    s->buffers_freed = 1;
+    s->buffers_freed++;
+}
+
+static void mock_shb_free_global(MockShbState *s, bool fence_ok) {
+    /* Global shutdown refuses to clobber an active engine's bank */
+    if (!s->ready || s->owner_token != 0) return;
+    if (s->in_flight && !fence_ok) {
+        s->faulted = 1;
+        s->ready = 0;
+        return;
+    }
+    s->in_flight = 0;
+    s->ready = 0;
+    s->buffers_freed++;
 }
 
 static void test_p03_p04_gpu_shared_quarantine_and_owner(void) {
@@ -315,16 +328,30 @@ static void test_p03_p04_gpu_shared_quarantine_and_owner(void) {
     assert(mock_shb_init(&s, &next_owner) == 0 && s.owner_token == 1);
     assert(mock_shb_init(&s, &next_owner) == -5 && s.owner_token == 1);
 
+    /* Wrong-owner free_owned and zero-token free_owned are strict no-ops */
+    mock_shb_free_owned(&s, 0, true);
+    mock_shb_free_owned(&s, 2, true);
+    assert(s.ready == 1 && s.owner_token == 1 && s.buffers_freed == 0);
+
+    /* Global tripi_gpu_shared_bank_free() while actively owned is a strict no-op */
+    mock_shb_free_global(&s, true);
+    assert(s.ready == 1 && s.owner_token == 1 && s.buffers_freed == 0);
+
+    /* Valid-owner free_owned releases bank cleanly and allows Owner 2 to acquire */
+    mock_shb_free_owned(&s, 1, true);
+    assert(s.ready == 0 && s.owner_token == 0 && s.buffers_freed == 1);
+    assert(mock_shb_init(&s, &next_owner) == 0 && s.owner_token == 2);
+
     /* Fence timeout quarantines bank: in_flight stays 1, faulted becomes 1 */
     s.in_flight = 1;
     assert(mock_shb_wait(&s, false) == -2);
     assert(s.faulted == 1 && s.in_flight == 1);
 
-    /* Free on faulted/in-flight bank must NOT free GPU buffers, and future init is rejected */
-    mock_shb_free(&s, false);
-    assert(s.buffers_freed == 0 && s.faulted == 1);
+    /* Valid-owner free on faulted/in-flight bank must NOT free GPU buffers, and future init is rejected */
+    mock_shb_free_owned(&s, 2, false);
+    assert(s.buffers_freed == 1 && s.faulted == 1);
     assert(mock_shb_init(&s, &next_owner) == -4);
-    printf("ok (p0-3/p0-4) GPU shared-bank owner exclusion + fence-timeout quarantine preserves in-flight buffers\n");
+    printf("ok (p0-3/p0-4) GPU shared-bank owner_token free_owned, global free guard, and quarantine\n");
 }
 
 /* ---- Test 5: P0-6 Gemma-4 batch last-row hidden copy & pos0 validation ---- */
