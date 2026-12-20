@@ -1523,6 +1523,12 @@ static int nh_bind_weight_2d(
                    expect_cols, expect_rows);
         return -2;
     }
+    uint64_t need_bytes = (uint64_t)expect_rows * (uint64_t)t->row_bytes;
+    if (!t->ptr || t->row_bytes == 0 || t->nbytes < need_bytes) {
+        nh_set_err(err_buf, err_cap, "Tensor '%s' truncated (%llu < %llu bytes)",
+                   name, (unsigned long long)t->nbytes, (unsigned long long)need_bytes);
+        return -3;
+    }
     out->data          = t->ptr;
     out->ggml_type     = t->ggml_type;
     out->cols          = expect_cols;
@@ -1554,6 +1560,12 @@ static int nh_bind_weight_3d(
                    (unsigned long long)t->dims[2], expect_cols, expect_rows, expect_exps);
         return -2;
     }
+    uint64_t need_bytes = (uint64_t)expect_exps * (uint64_t)expect_rows * (uint64_t)t->row_bytes;
+    if (!t->ptr || t->row_bytes == 0 || t->nbytes < need_bytes) {
+        nh_set_err(err_buf, err_cap, "3D tensor '%s' truncated (%llu < %llu bytes)",
+                   name, (unsigned long long)t->nbytes, (unsigned long long)need_bytes);
+        return -3;
+    }
     out->data          = t->ptr;
     out->ggml_type     = t->ggml_type;
     out->cols          = expect_cols;
@@ -1563,16 +1575,42 @@ static int nh_bind_weight_3d(
     return 0;
 }
 
-static float *nh_load_f32(TriPiNemotronH *m, const TriPiGguf *g, const char *name, bool required, char *err_buf, size_t err_cap) {
+static float *nh_load_f32(
+    TriPiNemotronH *m,
+    const TriPiGguf *g,
+    const char *name,
+    size_t expect_ne,
+    bool required,
+    bool *out_err,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (out_err) *out_err = false;
+    const TriPiGgufTensor *t = tripi_gguf_find_tensor(g, name);
+    if (!t) {
+        if (required) {
+            nh_set_err(err_buf, err_cap, "Missing required FP32 tensor '%s'", name);
+            if (out_err) *out_err = true;
+        }
+        return NULL;
+    }
     size_t ne = 0;
     float *p = tripi_gguf_alloc_f32(g, name, &ne);
     if (!p) {
-        if (required) nh_set_err(err_buf, err_cap, "Missing required FP32 tensor '%s'", name);
+        nh_set_err(err_buf, err_cap, "Failed to decode FP32 tensor '%s'", name);
+        if (out_err) *out_err = true;
+        return NULL;
+    }
+    if (expect_ne > 0 && ne != expect_ne) {
+        free(p);
+        nh_set_err(err_buf, err_cap, "Tensor '%s' element count %zu != expected %zu", name, ne, expect_ne);
+        if (out_err) *out_err = true;
         return NULL;
     }
     if (nh_track_owned(m, p) != 0) {
         free(p);
         nh_set_err(err_buf, err_cap, "OOM tracking tensor '%s'", name);
+        if (out_err) *out_err = true;
         return NULL;
     }
     return p;
@@ -1603,8 +1641,9 @@ TriPiNemotronH *tripi_nh_open_gguf(
         tripi_nh_close(m);
         return NULL;
     }
-    m->output_norm = nh_load_f32(m, g, "output_norm.weight", true, err_buf, err_cap);
-    if (!m->output_norm) { tripi_nh_close(m); return NULL; }
+    bool f32_err = false;
+    m->output_norm = nh_load_f32(m, g, "output_norm.weight", (size_t)c->hidden_size, true, &f32_err, err_buf, err_cap);
+    if (!m->output_norm || f32_err) { tripi_nh_close(m); return NULL; }
     if (tripi_gguf_find_tensor(g, "output.weight")) {
         if (nh_bind_weight_2d(g, "output.weight", c->hidden_size, c->vocab_size, &m->output_w, err_buf, err_cap) != 0) {
             tripi_nh_close(m);
@@ -1624,8 +1663,8 @@ TriPiNemotronH *tripi_nh_open_gguf(
         L->type = c->layer_types[l];
 
         snprintf(tname, sizeof(tname), "blk.%d.attn_norm.weight", l);
-        L->attn_norm = nh_load_f32(m, g, tname, true, err_buf, err_cap);
-        if (!L->attn_norm) { tripi_nh_close(m); return NULL; }
+        L->attn_norm = nh_load_f32(m, g, tname, (size_t)c->hidden_size, true, &f32_err, err_buf, err_cap);
+        if (!L->attn_norm || f32_err) { tripi_nh_close(m); return NULL; }
 
         if (L->type == TRIPI_NH_LAYER_MAMBA2) {
             L->state_idx = m_idx++;
@@ -1635,25 +1674,31 @@ TriPiNemotronH *tripi_nh_open_gguf(
             if (nh_bind_weight_2d(g, tname, c->ssm_inner_size, c->hidden_size, &L->ssm_out, err_buf, err_cap) != 0) goto fail;
 
             snprintf(tname, sizeof(tname), "blk.%d.ssm_conv1d.weight", l);
-            L->ssm_conv_w = nh_load_f32(m, g, tname, true, err_buf, err_cap);
+            L->ssm_conv_w = nh_load_f32(m, g, tname, (size_t)c->ssm_conv_kernel * (size_t)m->conv_dim, true, &f32_err, err_buf, err_cap);
+            if (!L->ssm_conv_w || f32_err) goto fail;
             snprintf(tname, sizeof(tname), "blk.%d.ssm_conv1d.bias", l);
-            L->ssm_conv_b = nh_load_f32(m, g, tname, false, err_buf, err_cap);
+            L->ssm_conv_b = nh_load_f32(m, g, tname, (size_t)m->conv_dim, false, &f32_err, err_buf, err_cap);
+            if (f32_err) goto fail;
             snprintf(tname, sizeof(tname), "blk.%d.ssm_dt.bias", l);
-            L->ssm_dt_bias = nh_load_f32(m, g, tname, false, err_buf, err_cap);
+            L->ssm_dt_bias = nh_load_f32(m, g, tname, (size_t)c->ssm_n_heads, false, &f32_err, err_buf, err_cap);
+            if (f32_err) goto fail;
             snprintf(tname, sizeof(tname), "blk.%d.ssm_a", l);
-            L->ssm_a = nh_load_f32(m, g, tname, true, err_buf, err_cap);
+            L->ssm_a = nh_load_f32(m, g, tname, (size_t)c->ssm_n_heads, true, &f32_err, err_buf, err_cap);
+            if (!L->ssm_a || f32_err) goto fail;
             snprintf(tname, sizeof(tname), "blk.%d.ssm_d", l);
-            L->ssm_d = nh_load_f32(m, g, tname, false, err_buf, err_cap);
+            L->ssm_d = nh_load_f32(m, g, tname, (size_t)c->ssm_n_heads, false, &f32_err, err_buf, err_cap);
+            if (f32_err) goto fail;
             snprintf(tname, sizeof(tname), "blk.%d.ssm_norm.weight", l);
-            L->ssm_norm = nh_load_f32(m, g, tname, true, err_buf, err_cap);
-            if (!L->ssm_conv_w || !L->ssm_a || !L->ssm_norm) goto fail;
+            L->ssm_norm = nh_load_f32(m, g, tname, (size_t)c->ssm_inner_size, true, &f32_err, err_buf, err_cap);
+            if (!L->ssm_norm || f32_err) goto fail;
 
         } else if (L->type == TRIPI_NH_LAYER_MOE) {
             L->state_idx = -1;
             snprintf(tname, sizeof(tname), "blk.%d.ffn_gate_inp.weight", l);
             if (nh_bind_weight_2d(g, tname, c->hidden_size, c->n_experts, &L->ffn_gate_inp, err_buf, err_cap) != 0) goto fail;
             snprintf(tname, sizeof(tname), "blk.%d.exp_probs_b.bias", l);
-            L->exp_probs_bias = nh_load_f32(m, g, tname, false, err_buf, err_cap);
+            L->exp_probs_bias = nh_load_f32(m, g, tname, (size_t)c->n_experts, false, &f32_err, err_buf, err_cap);
+            if (f32_err) goto fail;
             snprintf(tname, sizeof(tname), "blk.%d.ffn_up_exps.weight", l);
             if (nh_bind_weight_3d(g, tname, c->hidden_size, c->moe_ff_size, c->n_experts, &L->ffn_up_exps, err_buf, err_cap) != 0) goto fail;
             snprintf(tname, sizeof(tname), "blk.%d.ffn_down_exps.weight", l);

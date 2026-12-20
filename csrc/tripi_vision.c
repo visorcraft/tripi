@@ -559,6 +559,8 @@ typedef struct {
 } VisPool;
 
 static VisPool VPOOL;
+static pthread_mutex_t g_vpool_init_mu     = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_vpool_dispatch_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static void vis_pin_cpu(int cpu) {
     cpu_set_t cs;
@@ -624,7 +626,11 @@ static void *vis_worker_main(void *arg) {
 static void vis_pool_ensure(int nt) {
     if (nt < 1) nt = 1;
     if (nt > VIS_MAX_THREADS) nt = VIS_MAX_THREADS;
-    if (VPOOL.inited) return;
+    pthread_mutex_lock(&g_vpool_init_mu);
+    if (VPOOL.inited) {
+        pthread_mutex_unlock(&g_vpool_init_mu);
+        return;
+    }
     memset(&VPOOL, 0, sizeof(VPOOL));
     VPOOL.nt = nt;
     int a720_cpus[8] = { 0, 9, 10, 11, 5, 6, 7, 8 };
@@ -658,6 +664,7 @@ static void vis_pool_ensure(int nt) {
         pthread_create(&VPOOL.thr[t], NULL, vis_worker_main, (void *)(intptr_t)t);
     }
     VPOOL.inited = 1;
+    pthread_mutex_unlock(&g_vpool_init_mu);
 }
 
 static void vis_parallel(VisTaskFn fn, void *ctx) {
@@ -665,6 +672,7 @@ static void vis_parallel(VisTaskFn fn, void *ctx) {
         fn(0, 1, ctx);
         return;
     }
+    pthread_mutex_lock(&g_vpool_dispatch_mu);
     VPOOL.fn = fn;
     VPOOL.ctx = ctx;
     atomic_store_explicit(&VPOOL.done_cnt, 0, memory_order_relaxed);
@@ -688,6 +696,7 @@ static void vis_parallel(VisTaskFn fn, void *ctx) {
         }
         __asm__ volatile("yield" ::: "memory");
     }
+    pthread_mutex_unlock(&g_vpool_dispatch_mu);
 }
 
 // ============================================================================

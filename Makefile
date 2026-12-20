@@ -23,13 +23,16 @@ PATH_DEFS     := -DTRIPI_INSTALL_LIBDIR='"$(LIBDIR)"' -DTRIPI_INSTALL_DATADIR='"
 LTO           ?= 0
 PGO           ?=
 PGO_DIR       ?= $(abspath $(BUILD)/pgo-data)
-LTO_FLAGS     := $(if $(filter 1,$(LTO)),-flto=auto,)
-PGO_CFLAGS    := $(if $(filter gen,$(PGO)),-fprofile-generate=$(PGO_DIR),$(if $(filter use,$(PGO)),-fprofile-use=$(PGO_DIR) -fprofile-correction,))
+HOST_ARCH     := $(shell uname -m 2>/dev/null || echo aarch64)
+IS_CLANG      := $(shell $(CC) --version 2>/dev/null | grep -qi clang && echo 1 || echo 0)
+ARCH_CFLAGS   ?= $(if $(filter aarch64 arm64,$(HOST_ARCH)),-mcpu=cortex-a720+fp16+bf16+i8mm+dotprod,)
+LTO_FLAGS     := $(if $(filter 1,$(LTO)),$(if $(filter 1,$(IS_CLANG)),-flto,-flto=auto),)
+PGO_CFLAGS    := $(if $(filter gen,$(PGO)),-fprofile-generate=$(PGO_DIR),$(if $(filter use,$(PGO)),-fprofile-use=$(PGO_DIR) $(if $(filter 1,$(IS_CLANG)),,-fprofile-correction),))
 PGO_LDFLAGS   := $(if $(filter gen,$(PGO)),-fprofile-generate=$(PGO_DIR),$(if $(filter use,$(PGO)),-fprofile-use=$(PGO_DIR),))
 OPT_IPO_FLAGS := $(LTO_FLAGS) $(PGO_CFLAGS)
 OPT_IPO_LD    := $(LTO_FLAGS) $(PGO_LDFLAGS)
 
-BASE_CFLAGS   := -std=gnu11 -O3 -mcpu=cortex-a720+fp16+bf16+i8mm+dotprod -fno-math-errno -pthread -Wall -Wextra -Wno-unused-parameter $(URING_CFLAGS) $(OPT_IPO_FLAGS)
+BASE_CFLAGS   := -std=gnu11 -O3 $(ARCH_CFLAGS) -fno-math-errno -pthread -Wall -Wextra -Wno-unused-parameter $(URING_CFLAGS) $(OPT_IPO_FLAGS)
 CFLAGS        := $(BASE_CFLAGS) $(PATH_DEFS)
 PIC_CFLAGS    := -fPIC -fvisibility=hidden
 RPATH_FLAGS   := -Wl,-rpath,'$$ORIGIN:$$ORIGIN/../lib'
@@ -63,7 +66,7 @@ PROV_STAMP     := $(OBJ)/.prov.stamp
 SANFLAGS_STAMP := $(SAN_OBJ)/.sanflags.stamp
 SANPIC_STAMP   := $(SAN_PIC)/.sanpicflags.stamp
 
-SAN_FLAGS := -std=gnu11 -O1 -g -mcpu=cortex-a720+fp16+bf16+i8mm+dotprod -fno-omit-frame-pointer -fsanitize=address,undefined -pthread -Wall -Wextra -Wno-unused-parameter $(URING_CFLAGS) $(PATH_DEFS)
+SAN_FLAGS := -std=gnu11 -O1 -g $(ARCH_CFLAGS) -fno-omit-frame-pointer -fsanitize=address,undefined -pthread -Wall -Wextra -Wno-unused-parameter $(URING_CFLAGS) $(PATH_DEFS)
 
 define UPDATE_STAMP
 mkdir -p "$(dir $(1))"; \
