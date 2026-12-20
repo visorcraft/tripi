@@ -1923,6 +1923,11 @@ int tripi_eng_load_gptoss(TriPiEngine *eng) {
     for (int i = 0; i < 3; i++) sp->tap_layers[i] = tap_layers[i];
     sp->layers = layers;
 
+    if (!eng->v2_gptoss_ctx) {
+        eng->v2_gptoss_ctx = tripi_v2_gptoss_ctx_create();
+        if (!eng->v2_gptoss_ctx) return -1;
+    }
+    (void)tripi_v2_gptoss_ctx_bind(eng->v2_gptoss_ctx);
     if (tripi_v2_gptoss_init(sp) != 0) return -1;
 
     /* Load optional native Eagle3 drafter */

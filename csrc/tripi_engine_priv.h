@@ -185,13 +185,16 @@ struct TriPiEngine {
     TriPiV2DenseCtx           *v2_dense_ctx;
     TriPiV2MoeCtx             *v2_moe_ctx;
     TriPiV2Q4Ctx              *v2_q4_ctx;
+    TriPiV2GptOssCtx          *v2_gptoss_ctx;
+    bool                       owns_v2_pool_ref;
 };
 
 static inline void tripi_eng_bind_ctx(const TriPiEngine *eng) {
     if (!eng) return;
-    if (eng->v2_dense_ctx) (void)tripi_v2_dense_ctx_bind(eng->v2_dense_ctx);
-    if (eng->v2_moe_ctx)   (void)tripi_v2_moe_ctx_bind(eng->v2_moe_ctx);
-    if (eng->v2_q4_ctx)    (void)tripi_v2_q4_ctx_bind(eng->v2_q4_ctx);
+    if (eng->v2_dense_ctx)  (void)tripi_v2_dense_ctx_bind(eng->v2_dense_ctx);
+    if (eng->v2_moe_ctx)    (void)tripi_v2_moe_ctx_bind(eng->v2_moe_ctx);
+    if (eng->v2_q4_ctx)     (void)tripi_v2_q4_ctx_bind(eng->v2_q4_ctx);
+    if (eng->v2_gptoss_ctx) (void)tripi_v2_gptoss_ctx_bind(eng->v2_gptoss_ctx);
 }
 
 /* Core helpers (tripi_engine_c.c) */

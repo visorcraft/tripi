@@ -74,24 +74,32 @@ const char *tripi_eng_keep_strdup(KeepList *kl, const char *s) {
     return copy;
 }
 
-/* Process-level ownership guard for global backend family singletons (D, M, Q4, GO, G4, FLUNG) */
-static pthread_mutex_t g_family_owner_mu = PTHREAD_MUTEX_INITIALIZER;
-static bool            g_family_active[6] = { false, false, false, false, false, false };
+/* R1: Global family ownership mutex (g_family_active[6]) retired.
+ * CPU-only models of the same family use per-instance contexts (TriPiV2*Ctx)
+ * and may coexist freely. Hardware /dev/aipu ownership remains serialized via
+ * g_hw_npu_mu / g_hw_npu_active, and shared V2Pool lifetime is refcounted. */
+static pthread_mutex_t g_v2_pool_ref_mu = PTHREAD_MUTEX_INITIALIZER;
+static int             g_v2_pool_refs   = 0;
 
-static bool family_claim(TriPiModelFamily fam) {
-    if ((int)fam < 0 || (int)fam >= 6) return false;
-    pthread_mutex_lock(&g_family_owner_mu);
-    bool ok = !g_family_active[fam];
-    if (ok) g_family_active[fam] = true;
-    pthread_mutex_unlock(&g_family_owner_mu);
-    return ok;
+static void v2_pool_ref_acquire(int n_threads, const int *cpu_ids, int active_override) {
+    pthread_mutex_lock(&g_v2_pool_ref_mu);
+    if (g_v2_pool_refs == 0) {
+        tripi_v2_init_pool(n_threads, cpu_ids);
+        if (active_override > 0) tripi_v2_set_active_threads(active_override);
+    }
+    g_v2_pool_refs++;
+    pthread_mutex_unlock(&g_v2_pool_ref_mu);
 }
 
-static void family_release(TriPiModelFamily fam) {
-    if ((int)fam < 0 || (int)fam >= 6) return;
-    pthread_mutex_lock(&g_family_owner_mu);
-    g_family_active[fam] = false;
-    pthread_mutex_unlock(&g_family_owner_mu);
+static void v2_pool_ref_release(void) {
+    pthread_mutex_lock(&g_v2_pool_ref_mu);
+    if (g_v2_pool_refs > 0) {
+        g_v2_pool_refs--;
+        if (g_v2_pool_refs == 0) {
+            tripi_v2_restore_caller_affinity();
+        }
+    }
+    pthread_mutex_unlock(&g_v2_pool_ref_mu);
 }
 
 void tripi_engine_config_default(TriPiEngineConfig *cfg) {
@@ -415,14 +423,7 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
     TriPiModelFamily target_fam = eng->arch_desc
         ? (TriPiModelFamily)eng->arch_desc->family
         : TRIPI_FAMILY_DENSE;
-    if (!family_claim(target_fam)) {
-        fprintf(stderr, "tripi_engine: global backend family %d is already owned by another active engine\n",
-                (int)target_fam);
-        tripi_engine_destroy(eng);
-        return NULL;
-    }
-    eng->owns_family_slot = true;
-    eng->owned_family     = target_fam;
+    eng->owned_family = target_fam;
 
     /* Resolve evidence-driven defaults: CPU phase, KV dtype, Bounded-KV policy, GPU head */
     bool is_tiny_dense = (target_fam == TRIPI_FAMILY_DENSE && gguf_total_bytes < (1536ULL << 20));
@@ -516,11 +517,11 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
             int coop8[8];
             for (int i = 0; i < 7; i++) coop8[i] = eng->plan.cpu.cpu_ids[i];
             coop8[7] = eng->plan.cpu.npu_host_cpu;
-            tripi_v2_init_pool(8, coop8);
-            tripi_v2_set_active_threads(7);
+            v2_pool_ref_acquire(8, coop8, 7);
         } else {
-            tripi_v2_init_pool(eng->plan.cpu.n_threads, eng->plan.cpu.cpu_ids);
+            v2_pool_ref_acquire(eng->plan.cpu.n_threads, eng->plan.cpu.cpu_ids, 0);
         }
+        eng->owns_v2_pool_ref = true;
     }
 
     if (target_fam != TRIPI_FAMILY_MOE &&
@@ -1058,6 +1059,10 @@ void tripi_engine_destroy(TriPiEngine *eng) {
         eng->v2_q4_ctx = NULL;
     } else if (eng->info.family == TRIPI_FAMILY_QWEN4 && eng->q4_spec.nl > 0) {
         tripi_v2_q4_free();
+    }
+    if (eng->v2_gptoss_ctx) {
+        tripi_v2_gptoss_ctx_destroy(eng->v2_gptoss_ctx);
+        eng->v2_gptoss_ctx = NULL;
     } else if (eng->info.family == TRIPI_FAMILY_GPTOSS && eng->go_spec.nl > 0) {
         if (eng->info.has_eagle3) tripi_v2_eagle3_free();
         tripi_v2_gptoss_free();
@@ -1073,12 +1078,9 @@ void tripi_engine_destroy(TriPiEngine *eng) {
         tripi_pixel_destroy(eng->pixel_model);
         eng->pixel_model = NULL;
     }
-    if (eng->owns_family_slot) {
-        if (eng->owned_family != TRIPI_FAMILY_GEMMA4 && eng->owned_family != TRIPI_FAMILY_FLUNG) {
-            tripi_v2_restore_caller_affinity();
-        }
-        family_release(eng->owned_family);
-        eng->owns_family_slot = false;
+    if (eng->owns_v2_pool_ref) {
+        v2_pool_ref_release();
+        eng->owns_v2_pool_ref = false;
     }
 
     if (eng->stream_store) tripi_stream_destroy(eng->stream_store);

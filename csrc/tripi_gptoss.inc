@@ -68,7 +68,15 @@ typedef struct {
     V2LoraRuntime     lora;
 } TriPiGptOssState;
 
-static TriPiGptOssState GO;
+struct TriPiV2GptOssCtx {
+    TriPiGptOssState go;
+    V2ActBuf         act_buf;
+    void            *e3_buf; /* TriPiEagle3State */
+};
+
+static struct TriPiV2GptOssCtx g_default_go_ctx;
+static _Thread_local struct TriPiV2GptOssCtx *g_cur_go_ctx = &g_default_go_ctx;
+#define GO (g_cur_go_ctx->go)
 
 // Exact YaRN RoPE cos/sin table matching llama.cpp (ggml_rope_yarn_corr_dims + rope_yarn)
 static void go_build_yarn_tables(
@@ -1162,7 +1170,38 @@ typedef struct {
     float          *scores_buf; // [V2_MAX_THREADS, tmax]
 } TriPiEagle3State;
 
-static TriPiEagle3State E3;
+static TriPiEagle3State g_default_e3_state;
+static _Thread_local TriPiEagle3State *g_cur_e3_state = &g_default_e3_state;
+#define E3 (*g_cur_e3_state)
+
+TriPiV2GptOssCtx *tripi_v2_gptoss_ctx_create(void) {
+    TriPiV2GptOssCtx *ctx = (TriPiV2GptOssCtx *)calloc(1, sizeof(TriPiV2GptOssCtx));
+    if (!ctx) return NULL;
+    ctx->e3_buf = calloc(1, sizeof(TriPiEagle3State));
+    if (!ctx->e3_buf) {
+        free(ctx);
+        return NULL;
+    }
+    return ctx;
+}
+
+TriPiV2GptOssCtx *tripi_v2_gptoss_ctx_bind(TriPiV2GptOssCtx *ctx) {
+    TriPiV2GptOssCtx *prev = (g_cur_go_ctx == &g_default_go_ctx) ? NULL : g_cur_go_ctx;
+    g_cur_go_ctx   = ctx ? ctx : &g_default_go_ctx;
+    g_cur_ABUF     = &g_cur_go_ctx->act_buf;
+    g_cur_e3_state = (ctx && ctx->e3_buf) ? (TriPiEagle3State *)ctx->e3_buf : &g_default_e3_state;
+    return prev;
+}
+
+void tripi_v2_gptoss_ctx_destroy(TriPiV2GptOssCtx *ctx) {
+    if (!ctx) return;
+    TriPiV2GptOssCtx *prev = tripi_v2_gptoss_ctx_bind(ctx);
+    tripi_v2_eagle3_free();
+    tripi_v2_gptoss_free();
+    tripi_v2_gptoss_ctx_bind(prev == ctx ? NULL : prev);
+    free(ctx->e3_buf);
+    free(ctx);
+}
 
 int tripi_v2_eagle3_init(const TriPiEagle3Spec *spec) {
     tripi_v2_eagle3_free();

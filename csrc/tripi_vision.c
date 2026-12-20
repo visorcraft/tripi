@@ -2317,7 +2317,29 @@ typedef struct {
     float         *scores_all;
 } VisScratch;
 
-static VisScratch VSCRATCH;
+static VisScratch g_default_vscratch;
+static _Thread_local VisScratch *g_cur_vscratch = &g_default_vscratch;
+#define VSCRATCH (*g_cur_vscratch)
+
+void *tripi_vis_ctx_create(void) {
+    return calloc(1, sizeof(VisScratch));
+}
+void *tripi_vis_ctx_bind(void *ctx) {
+    void *prev = (g_cur_vscratch == &g_default_vscratch) ? NULL : (void *)g_cur_vscratch;
+    g_cur_vscratch = ctx ? (VisScratch *)ctx : &g_default_vscratch;
+    return prev;
+}
+void tripi_vis_ctx_destroy(void *ctx) {
+    if (!ctx) return;
+    VisScratch *s = (VisScratch *)ctx;
+    if (g_cur_vscratch == s) g_cur_vscratch = &g_default_vscratch;
+    free(s->patches); free(s->pos_x); free(s->pos_y); free(s->h); free(s->norm);
+    free(s->qkv); free(s->q); free(s->k); free(s->v); free(s->attn_out);
+    free(s->mlp_a); free(s->mlp_b); free(s->bf16_s); free(s->q80_s); free(s->q8k_s);
+    free(s->rope_ca); free(s->rope_sa); free(s->rope_cb); free(s->rope_sb);
+    free(s->scores_all);
+    free(s);
+}
 
 static int vis_scratch_ensure(int n_pos, int H, int patch_dim, int max_dim, int dh) {
     size_t need_patches = (size_t)n_pos * (size_t)patch_dim;

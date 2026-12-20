@@ -136,6 +136,11 @@ TriPiV2Q4Ctx *tripi_v2_q4_ctx_create(void);
 void          tripi_v2_q4_ctx_destroy(TriPiV2Q4Ctx *ctx);
 TriPiV2Q4Ctx *tripi_v2_q4_ctx_bind(TriPiV2Q4Ctx *ctx);
 
+typedef struct TriPiV2GptOssCtx TriPiV2GptOssCtx;
+TriPiV2GptOssCtx *tripi_v2_gptoss_ctx_create(void);
+void              tripi_v2_gptoss_ctx_destroy(TriPiV2GptOssCtx *ctx);
+TriPiV2GptOssCtx *tripi_v2_gptoss_ctx_bind(TriPiV2GptOssCtx *ctx);
+
 int     tripi_v2_dense_init(const TriPiDenseSpec *spec);
 int     tripi_v2_dense_set_lora(const TriPiLoraSpec *spec);
 void    tripi_v2_dense_free(void);

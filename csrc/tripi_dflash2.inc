@@ -177,7 +177,25 @@ typedef struct {
     double       t_ctx_ms, t_body_ms, t_head_ms, t_sel_ms;
 } DFlash2State;
 
-static DFlash2State DF;
+static DFlash2State g_default_DF;
+static _Thread_local DFlash2State *g_cur_DF = &g_default_DF;
+#define DF (*g_cur_DF)
+
+void *tripi_cix_dflash2_ctx_create(void) {
+    return calloc(1, sizeof(DFlash2State));
+}
+void *tripi_cix_dflash2_ctx_bind(void *ctx) {
+    void *prev = (g_cur_DF == &g_default_DF) ? NULL : (void *)g_cur_DF;
+    g_cur_DF = ctx ? (DFlash2State *)ctx : &g_default_DF;
+    return prev;
+}
+void tripi_cix_dflash2_ctx_destroy(void *ctx) {
+    if (!ctx) return;
+    void *prev = tripi_cix_dflash2_ctx_bind(ctx);
+    tripi_cix_dflash2_free();
+    tripi_cix_dflash2_ctx_bind(prev == ctx ? NULL : prev);
+    free(ctx);
+}
 
 static inline void df_barrier(int *local_sense) {
     *local_sense ^= 1;
@@ -2892,7 +2910,25 @@ typedef struct {
     float          g_max;
 } ZayaDraftState;
 
-static ZayaDraftState ZD;
+static ZayaDraftState g_default_ZD;
+static _Thread_local ZayaDraftState *g_cur_ZD = &g_default_ZD;
+#define ZD (*g_cur_ZD)
+
+void *tripi_cix_zaya_ctx_create(void) {
+    return calloc(1, sizeof(ZayaDraftState));
+}
+void *tripi_cix_zaya_ctx_bind(void *ctx) {
+    void *prev = (g_cur_ZD == &g_default_ZD) ? NULL : (void *)g_cur_ZD;
+    g_cur_ZD = ctx ? (ZayaDraftState *)ctx : &g_default_ZD;
+    return prev;
+}
+void tripi_cix_zaya_ctx_destroy(void *ctx) {
+    if (!ctx) return;
+    void *prev = tripi_cix_zaya_ctx_bind(ctx);
+    tripi_cix_zaya_free();
+    tripi_cix_zaya_ctx_bind(prev == ctx ? NULL : prev);
+    free(ctx);
+}
 
 static inline void zd_barrier(int *local_sense) {
     *local_sense ^= 1;

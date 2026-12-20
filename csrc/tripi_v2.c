@@ -68,6 +68,7 @@ typedef struct {
     void       *active_q4;
     void       *active_q4_slots;
     void       *active_go;
+    void       *active_e3;
 
     // Sleep fallback when idle > 15 ms so idle CPU is 0%
     pthread_mutex_t mu;
@@ -11895,6 +11896,8 @@ static void v2_tls_capture_to_pool(void) {
     P.active_moe_mtp   = g_cur_moe_mtp;
     P.active_q4        = g_cur_q4_ctx;
     P.active_q4_slots  = g_cur_q4_slots;
+    P.active_go        = g_cur_go_ctx;
+    P.active_e3        = g_cur_e3_state;
 }
 
 static void v2_tls_restore_from_pool(void) {
@@ -11905,4 +11908,6 @@ static void v2_tls_restore_from_pool(void) {
     if (P.active_moe_mtp)   g_cur_moe_mtp   = (V2MoeMtp *)P.active_moe_mtp;
     if (P.active_q4)        g_cur_q4_ctx    = (struct TriPiV2Q4Ctx *)P.active_q4;
     if (P.active_q4_slots)  g_cur_q4_slots  = (Q4StateSlot *)P.active_q4_slots;
+    if (P.active_go)        g_cur_go_ctx    = (struct TriPiV2GptOssCtx *)P.active_go;
+    if (P.active_e3)        g_cur_e3_state  = (TriPiEagle3State *)P.active_e3;
 }
