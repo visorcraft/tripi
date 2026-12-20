@@ -27,6 +27,7 @@
 #include <unistd.h>
 
 #include "tripi_engine_c.h"
+#include "tripi_phase_stats.h"
 #include "tripi_anima.h"
 #include "tripi_anima_dit.h"
 #include "tripi_anima_npu.h"
@@ -1410,9 +1411,13 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
 
     double pp_arr[64], dec_arr[64], ttft_arr[64], tau_arr[64], p50_arr[64], p95_arr[64], p99_arr[64];
     double pp50_arr[64], pp95_arr[64], pp99_arr[64], ppmean_arr[64], ptok50_arr[64];
+    double ph_tot_arr[64], ph_dr_arr[64], ph_vr_arr[64], ph_rb_arr[64], ph_io_arr[64], ph_sb_arr[64];
     double last_req_tps[TRIPI_SCHED_MAX_BATCH] = { 0.0 }; /* per-request tg tok/s of the last batch run */
     int n_ok = 0;
     TriPiGenStats last_st = cold_st;
+    TriPiGenPhaseStats last_ph;
+    memset(&last_ph, 0, sizeof(last_ph));
+    (void)tripi_engine_last_phase_stats(eng, &last_ph);
 
     TriPiPmuCaps pmu_caps;
     tripi_pmu_probe_caps(&pmu_caps);
@@ -1450,6 +1455,26 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
         pp99_arr[n_ok]   = st.pass_p99_ms;
         ppmean_arr[n_ok] = st.pass_mean_ms;
         ptok50_arr[n_ok] = st.pass_toks_p50;
+        {
+            TriPiGenPhaseStats ph;
+            memset(&ph, 0, sizeof(ph));
+            if (tripi_engine_last_phase_stats(eng, &ph)) {
+                ph_tot_arr[n_ok] = ph.total_ms_per_tok;
+                ph_dr_arr[n_ok]  = ph.draft_ms_per_tok;
+                ph_vr_arr[n_ok]  = ph.verify_ms_per_tok;
+                ph_rb_arr[n_ok]  = ph.rollback_ms_per_tok;
+                ph_io_arr[n_ok]  = ph.exposed_io_ms_per_tok;
+                ph_sb_arr[n_ok]  = ph.stream_bytes_per_tok;
+                last_ph = ph;
+            } else {
+                ph_tot_arr[n_ok] = (st.decode_tps > 1e-9) ? (1000.0 / st.decode_tps) : 0.0;
+                ph_dr_arr[n_ok]  = 0.0;
+                ph_vr_arr[n_ok]  = ph_tot_arr[n_ok];
+                ph_rb_arr[n_ok]  = 0.0;
+                ph_io_arr[n_ok]  = (st.generated_tokens > 1) ? (st.npu_exposed_wait_s * 1e3 / (double)(st.generated_tokens - 1)) : 0.0;
+                ph_sb_arr[n_ok]  = 0.0;
+            }
+        }
         pmu_prompt_toks += (uint64_t)st.prompt_tokens;
         pmu_dec_toks    += (uint64_t)(st.generated_tokens > 0 ? st.generated_tokens : 0);
         last_st          = st;
@@ -1532,6 +1557,12 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
     double med_pp99   = median_dbl(pp99_arr, n_ok);
     double med_ppmean = median_dbl(ppmean_arr, n_ok);
     double med_ptok50 = median_dbl(ptok50_arr, n_ok);
+    double med_ph_tot = median_dbl(ph_tot_arr, n_ok);
+    double med_ph_dr  = median_dbl(ph_dr_arr,  n_ok);
+    double med_ph_vr  = median_dbl(ph_vr_arr,  n_ok);
+    double med_ph_rb  = median_dbl(ph_rb_arr,  n_ok);
+    double med_ph_io  = median_dbl(ph_io_arr,  n_ok);
+    double med_ph_sb  = median_dbl(ph_sb_arr,  n_ok);
 
     uint64_t model_bytes = 0, drafter_bytes = 0;
     char model_fhash[TRIPI_SHA256_HEX], drafter_fhash[TRIPI_SHA256_HEX];
@@ -1637,7 +1668,10 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
         ",\"gpu_head_dispatches\":%llu"
         ",\"has_npu\":%s,\"has_gpu_head\":%s,\"has_mtp\":%s,\"use_pld\":%s,\"stream\":%s"
         ",\"kv_mib\":%.2f,\"rss_mib\":%.1f,\"hwm_mib\":%.1f,\"npu_wbuf_mib\":%.1f,\"npu_dma_mib\":%.1f"
-        ",\"cpu0_mhz\":%d,\"gpu_mhz\":%d,\"soc_temp_c\":%.1f",
+        ",\"cpu0_mhz\":%d,\"gpu_mhz\":%d,\"soc_temp_c\":%.1f"
+        ",\"cold_pp_tps\":%.2f,\"cold_tg_tps\":%.2f"
+        ",\"phase_ms_per_tok\":{\"total\":%.3f,\"draft\":%.3f,\"verify\":%.3f,\"rollback\":%.3f,\"exposed_io\":%.3f"
+        ",\"eff_draft_k\":%d,\"gate_state\":%d,\"spec_skipped_steps\":%llu,\"spec_reprobes\":%llu,\"stream_bytes_per_tok\":%.1f}",
         pmu_sess.cmn_active ? "true" : "false",
         pmu_sess.cmn_counting ? "true" : "false",
         pmu_sess.dsu_active ? "true" : "false",
@@ -1656,7 +1690,13 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
         (double)info.kv_bytes / (1024.0 * 1024.0), rss_mib, hwm_mib,
         (double)last_st.npu_wbuf_bytes / (1024.0 * 1024.0),
         (double)last_st.npu_dma_bytes / (1024.0 * 1024.0),
-        cpu0_mhz, gpu_mhz, temp_c);
+        cpu0_mhz, gpu_mhz, temp_c,
+        cold_st.pp_tps, cold_st.decode_tps,
+        med_ph_tot, med_ph_dr, med_ph_vr, med_ph_rb, med_ph_io,
+        last_ph.eff_draft_k, last_ph.spec_gate_state,
+        (unsigned long long)last_ph.spec_skipped_steps,
+        (unsigned long long)last_ph.spec_reprobes,
+        med_ph_sb);
     if (info.family == TRIPI_FAMILY_PIXELLM) {
         tripi_jb_printf(jb,
             ",\"unit\":\"bytes/s\",\"batch_size\":%d"
@@ -1679,8 +1719,29 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
     return 0;
 }
 
-static int run_child_isolated(const char *self_exe, const char *target_id, int runs,
-                              int n_prompt, bool geomean, char **out_json) {
+static void apply_env_spec(const char *env_spec) {
+    if (!env_spec || !env_spec[0]) return;
+    const char *p = env_spec;
+    while (*p) {
+        const char *comma = strchr(p, ',');
+        size_t len = comma ? (size_t)(comma - p) : strlen(p);
+        if (len > 0 && len < 256) {
+            char kv[256];
+            memcpy(kv, p, len);
+            kv[len] = '\0';
+            char *eq = strchr(kv, '=');
+            if (eq && eq > kv) {
+                *eq = '\0';
+                setenv(kv, eq + 1, 1);
+            }
+        }
+        if (!comma) break;
+        p = comma + 1;
+    }
+}
+
+static int run_child_isolated_env(const char *self_exe, const char *target_id, int runs,
+                                  int n_prompt, bool geomean, const char *env_spec, char **out_json) {
     int pfd[2];
     if (pipe(pfd) != 0) return -1;
     pid_t pid = fork();
@@ -1689,6 +1750,7 @@ static int run_child_isolated(const char *self_exe, const char *target_id, int r
         close(pfd[0]);
         dup2(pfd[1], STDOUT_FILENO);
         close(pfd[1]);
+        apply_env_spec(env_spec);
         char rbuf[32], pbuf[32];
         snprintf(rbuf, sizeof(rbuf), "%d", runs);
         snprintf(pbuf, sizeof(pbuf), "%d", n_prompt);
@@ -1735,6 +1797,238 @@ static int run_child_isolated(const char *self_exe, const char *target_id, int r
     if (code != 0) { free(buf); return -1; }
     *out_json = buf;
     return 0;
+}
+
+static int run_child_isolated(const char *self_exe, const char *target_id, int runs,
+                              int n_prompt, bool geomean, char **out_json) {
+    return run_child_isolated_env(self_exe, target_id, runs, n_prompt, geomean, NULL, out_json);
+}
+
+typedef struct {
+    double tg_med_tps;
+    double pp_med_tps;
+    double ph_total_ms;
+    double ph_draft_ms;
+    double ph_verify_ms;
+    double ph_rollback_ms;
+    double ph_io_ms;
+    char   prompt_hash[TRIPI_SHA256_HEX];
+    bool   ok;
+} PairedSample;
+
+static bool parse_paired_sample(const char *json_str, PairedSample *out) {
+    memset(out, 0, sizeof(*out));
+    if (!json_str || !json_str[0]) return false;
+    TriPiJson *root = tripi_json_parse(json_str, strlen(json_str));
+    if (!root) return false;
+    out->tg_med_tps = tripi_json_get_num(root, "tg_med_tps", 0.0);
+    out->pp_med_tps = tripi_json_get_num(root, "pp_med_tps", 0.0);
+    const char *phash = tripi_json_get_str(root, "prompt_hash", "");
+    if (phash) snprintf(out->prompt_hash, sizeof(out->prompt_hash), "%s", phash);
+    const TriPiJson *ph = tripi_json_get(root, "phase_ms_per_tok");
+    if (ph) {
+        out->ph_total_ms    = tripi_json_get_num(ph, "total", 0.0);
+        out->ph_draft_ms    = tripi_json_get_num(ph, "draft", 0.0);
+        out->ph_verify_ms   = tripi_json_get_num(ph, "verify", 0.0);
+        out->ph_rollback_ms = tripi_json_get_num(ph, "rollback", 0.0);
+        out->ph_io_ms       = tripi_json_get_num(ph, "exposed_io", 0.0);
+    }
+    out->ok = (out->tg_med_tps > 0.0);
+    tripi_json_free(root);
+    return out->ok;
+}
+
+static double student_t95(int df) {
+    /* Two-sided 95% Student-t critical values for df = 1..30, normal approx above */
+    static const double tbl[31] = {
+        0.0, 12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228,
+        2.201, 2.179, 2.160, 2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086,
+        2.080, 2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048, 2.045, 2.042
+    };
+    if (df <= 0) return 12.706;
+    if (df <= 30) return tbl[df];
+    return 1.960;
+}
+
+static int run_paired_ab(const char *self_exe, const char *paired_arg, const char *env_a,
+                         const char *env_b, int runs, int n_prompt, bool geomean,
+                         int ab_blocks, int aa_blocks, const char *out_path) {
+    char target_a[128], target_b[128];
+    const char *comma = strchr(paired_arg, ',');
+    if (comma) {
+        size_t la = (size_t)(comma - paired_arg);
+        if (la == 0 || la >= sizeof(target_a)) return 1;
+        memcpy(target_a, paired_arg, la);
+        target_a[la] = '\0';
+        snprintf(target_b, sizeof(target_b), "%s", comma + 1);
+    } else {
+        snprintf(target_a, sizeof(target_a), "%s", paired_arg);
+        snprintf(target_b, sizeof(target_b), "%s", paired_arg);
+    }
+    if (ab_blocks < 1) ab_blocks = 1;
+    if (ab_blocks > 16) ab_blocks = 16;
+    if (aa_blocks < 0) aa_blocks = 0;
+    if (aa_blocks > 16) aa_blocks = 16;
+
+    /* 1. A/A noise calibration on target_a (each block = 2 fresh-process A runs -> 1 A/A pair) */
+    double aa_diffs[32];
+    int n_aa = 0;
+    for (int b = 0; b < aa_blocks; b++) {
+        char *j0 = NULL, *j1 = NULL;
+        PairedSample s0, s1;
+        int rc0 = run_child_isolated_env(self_exe, target_a, runs, n_prompt, geomean, env_a, &j0);
+        int rc1 = run_child_isolated_env(self_exe, target_a, runs, n_prompt, geomean, env_a, &j1);
+        bool ok0 = (rc0 == 0 && parse_paired_sample(j0, &s0));
+        bool ok1 = (rc1 == 0 && parse_paired_sample(j1, &s1));
+        free(j0);
+        free(j1);
+        if (!ok0 || !ok1) {
+            fprintf(stderr, "[paired-ab] ERR A/A calibration block %d failed for '%s'\n", b, target_a);
+            return 1;
+        }
+        aa_diffs[n_aa++] = (s1.tg_med_tps - s0.tg_med_tps) / s0.tg_med_tps * 100.0;
+    }
+    double aa_mean = 0.0, aa_abs_mean = 0.0, aa_sd = 0.0;
+    for (int i = 0; i < n_aa; i++) {
+        aa_mean += aa_diffs[i];
+        aa_abs_mean += fabs(aa_diffs[i]);
+    }
+    if (n_aa > 0) { aa_mean /= (double)n_aa; aa_abs_mean /= (double)n_aa; }
+    if (n_aa > 1) {
+        double ss = 0.0;
+        for (int i = 0; i < n_aa; i++) {
+            double d = aa_diffs[i] - aa_mean;
+            ss += d * d;
+        }
+        aa_sd = sqrt(ss / (double)(n_aa - 1));
+    } else if (n_aa == 1) {
+        aa_sd = fabs(aa_diffs[0]);
+    }
+    double noise_thresh_pct = fmax(1.5, 2.0 * aa_sd);
+
+    /* 2. Interleaved ABBA (even blocks) / BAAB (odd blocks) fresh-process A/B measurement */
+    double ab_diffs[32];
+    double a_tps_arr[32], b_tps_arr[32];
+    double d_ph_tot = 0.0, d_ph_dr = 0.0, d_ph_vr = 0.0, d_ph_rb = 0.0, d_ph_io = 0.0;
+    int n_ab = 0;
+    bool prompt_hash_match = true;
+    char ref_hash[TRIPI_SHA256_HEX] = { 0 };
+
+    for (int b = 0; b < ab_blocks; b++) {
+        /* Order: even block -> A, B, B, A (pairs: (0,1) and (3,2)); odd block -> B, A, A, B (pairs: (1,0) and (2,3)) */
+        const int is_b[4] = { (b & 1) ? 1 : 0, (b & 1) ? 0 : 1, (b & 1) ? 0 : 1, (b & 1) ? 1 : 0 };
+        PairedSample slots[4];
+        for (int s = 0; s < 4; s++) {
+            const char *tid = is_b[s] ? target_b : target_a;
+            const char *env = is_b[s] ? env_b : env_a;
+            char *js = NULL;
+            int rc = run_child_isolated_env(self_exe, tid, runs, n_prompt, geomean, env, &js);
+            bool ok = (rc == 0 && parse_paired_sample(js, &slots[s]));
+            free(js);
+            if (!ok) {
+                fprintf(stderr, "[paired-ab] ERR block %d slot %d (%s) failed\n", b, s, tid);
+                return 1;
+            }
+            if (!ref_hash[0]) snprintf(ref_hash, sizeof(ref_hash), "%s", slots[s].prompt_hash);
+            else if (strcmp(ref_hash, slots[s].prompt_hash) != 0) prompt_hash_match = false;
+        }
+        const int pa[2] = { (b & 1) ? 1 : 0, (b & 1) ? 2 : 3 };
+        const int pb[2] = { (b & 1) ? 0 : 1, (b & 1) ? 3 : 2 };
+        for (int p = 0; p < 2; p++) {
+            const PairedSample *sa = &slots[pa[p]];
+            const PairedSample *sb = &slots[pb[p]];
+            a_tps_arr[n_ab] = sa->tg_med_tps;
+            b_tps_arr[n_ab] = sb->tg_med_tps;
+            ab_diffs[n_ab]  = (sb->tg_med_tps - sa->tg_med_tps) / sa->tg_med_tps * 100.0;
+            d_ph_tot += (sb->ph_total_ms    - sa->ph_total_ms);
+            d_ph_dr  += (sb->ph_draft_ms    - sa->ph_draft_ms);
+            d_ph_vr  += (sb->ph_verify_ms   - sa->ph_verify_ms);
+            d_ph_rb  += (sb->ph_rollback_ms - sa->ph_rollback_ms);
+            d_ph_io  += (sb->ph_io_ms       - sa->ph_io_ms);
+            n_ab++;
+        }
+    }
+
+    double mean_pct = 0.0, sd_pct = 0.0, mean_a = 0.0, mean_b = 0.0;
+    for (int i = 0; i < n_ab; i++) {
+        mean_pct += ab_diffs[i];
+        mean_a   += a_tps_arr[i];
+        mean_b   += b_tps_arr[i];
+    }
+    if (n_ab > 0) {
+        mean_pct /= (double)n_ab;
+        mean_a   /= (double)n_ab;
+        mean_b   /= (double)n_ab;
+        d_ph_tot /= (double)n_ab;
+        d_ph_dr  /= (double)n_ab;
+        d_ph_vr  /= (double)n_ab;
+        d_ph_rb  /= (double)n_ab;
+        d_ph_io  /= (double)n_ab;
+    }
+    if (n_ab > 1) {
+        double ss = 0.0;
+        for (int i = 0; i < n_ab; i++) {
+            double d = ab_diffs[i] - mean_pct;
+            ss += d * d;
+        }
+        sd_pct = sqrt(ss / (double)(n_ab - 1));
+    }
+    double se_pct = (n_ab > 0) ? (sd_pct / sqrt((double)n_ab)) : 0.0;
+    double half_ci = student_t95(n_ab - 1) * se_pct;
+    double ci_lo = mean_pct - half_ci;
+    double ci_hi = mean_pct + half_ci;
+    double med_pct = median_dbl(ab_diffs, n_ab);
+
+    const char *verdict = "inconclusive";
+    if (!prompt_hash_match) {
+        verdict = "invalid_prompt_mismatch";
+    } else if (mean_pct > noise_thresh_pct && ci_lo > 0.0) {
+        verdict = "keep";
+    } else if (mean_pct < -noise_thresh_pct && ci_hi < 0.0) {
+        verdict = "revert";
+    }
+
+    fprintf(stderr,
+            "[paired-ab] A=%s (%.2f tok/s) vs B=%s (%.2f tok/s) | pairs=%d (ABBA/BAAB) | "
+            "diff=%+.2f%% (med=%+.2f%%, 95%% CI [%+.2f%%, %+.2f%%]) | "
+            "A/A noise_sd=%.2f%% thresh=%.2f%% | verdict=%s\n",
+            target_a, mean_a, target_b, mean_b, n_ab, mean_pct, med_pct, ci_lo, ci_hi,
+            aa_sd, noise_thresh_pct, verdict);
+
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, 4096);
+    tripi_jb_puts(&jb, "{\"mode\":\"paired_ab\",\"design\":\"ABBA_BAAB\"");
+    tripi_jb_puts(&jb, ",\"target_a\":"); tripi_jb_cstr(&jb, target_a);
+    tripi_jb_puts(&jb, ",\"target_b\":"); tripi_jb_cstr(&jb, target_b);
+    tripi_jb_puts(&jb, ",\"env_a\":");    tripi_jb_cstr(&jb, env_a ? env_a : "");
+    tripi_jb_puts(&jb, ",\"env_b\":");    tripi_jb_cstr(&jb, env_b ? env_b : "");
+    tripi_jb_puts(&jb, ",\"prompt_hash\":"); tripi_jb_cstr(&jb, ref_hash);
+    tripi_jb_printf(&jb,
+        ",\"prompt_hash_match\":%s,\"runs_per_slot\":%d,\"ab_blocks\":%d,\"ab_pairs\":%d,\"aa_pairs\":%d"
+        ",\"mean_a_tps\":%.3f,\"mean_b_tps\":%.3f"
+        ",\"diff_mean_pct\":%.3f,\"diff_med_pct\":%.3f,\"diff_sd_pct\":%.3f,\"ci95_lo_pct\":%.3f,\"ci95_hi_pct\":%.3f"
+        ",\"aa_abs_mean_pct\":%.3f,\"aa_sd_pct\":%.3f,\"noise_threshold_pct\":%.3f"
+        ",\"delta_phase_ms_per_tok\":{\"total\":%.3f,\"draft\":%.3f,\"verify\":%.3f,\"rollback\":%.3f,\"exposed_io\":%.3f}"
+        ",\"verdict\":",
+        prompt_hash_match ? "true" : "false", runs, ab_blocks, n_ab, n_aa,
+        mean_a, mean_b, mean_pct, med_pct, sd_pct, ci_lo, ci_hi,
+        aa_abs_mean, aa_sd, noise_thresh_pct,
+        d_ph_tot, d_ph_dr, d_ph_vr, d_ph_rb, d_ph_io);
+    tripi_jb_cstr(&jb, verdict);
+    tripi_jb_puts(&jb, ",\"paired_diffs_pct\":[");
+    for (int i = 0; i < n_ab; i++) tripi_jb_printf(&jb, "%s%.3f", i ? "," : "", ab_diffs[i]);
+    tripi_jb_puts(&jb, "]}\n");
+
+    if (out_path && out_path[0]) {
+        FILE *f = fopen(out_path, "wb");
+        if (f) {
+            fwrite(jb.buf, 1, jb.len, f);
+            fclose(f);
+        }
+    }
+    fwrite(jb.buf, 1, jb.len, stdout);
+    tripi_jb_free(&jb);
+    return prompt_hash_match ? 0 : 1;
 }
 
 static void bench_recall(TriPiJsonBuf *jb) {
@@ -1801,8 +2095,13 @@ int main(int argc, char **argv) {
     const char *out_path = default_out;
     const char *filter   = NULL;
     const char *child_id = NULL;
+    const char *paired_ab = NULL;
+    const char *env_a    = NULL;
+    const char *env_b    = NULL;
     int runs             = 3;
     int n_prompt         = 512;
+    int ab_blocks        = 2;
+    int aa_blocks        = 1;
     bool include_stream  = false;
     bool geomean         = false;
     bool in_process      = false;
@@ -1811,6 +2110,11 @@ int main(int argc, char **argv) {
         if ((strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--out") == 0) && i + 1 < argc) out_path = argv[++i];
         else if (strcmp(argv[i], "--filter") == 0 && i + 1 < argc) filter = argv[++i];
         else if (strcmp(argv[i], "--child") == 0 && i + 1 < argc) child_id = argv[++i];
+        else if (strcmp(argv[i], "--paired-ab") == 0 && i + 1 < argc) paired_ab = argv[++i];
+        else if (strcmp(argv[i], "--env-a") == 0 && i + 1 < argc) env_a = argv[++i];
+        else if (strcmp(argv[i], "--env-b") == 0 && i + 1 < argc) env_b = argv[++i];
+        else if (strcmp(argv[i], "--blocks") == 0 && i + 1 < argc) ab_blocks = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--aa-blocks") == 0 && i + 1 < argc) aa_blocks = atoi(argv[++i]);
         else if (strcmp(argv[i], "--runs") == 0 && i + 1 < argc) runs = atoi(argv[++i]);
         else if (strcmp(argv[i], "--prompt-tokens") == 0 && i + 1 < argc) n_prompt = atoi(argv[++i]);
         else if (strcmp(argv[i], "--include-streaming") == 0) include_stream = true;
@@ -1844,6 +2148,11 @@ int main(int argc, char **argv) {
     ssize_t sl = readlink("/proc/self/exe", self_exe, sizeof(self_exe) - 1);
     if (sl > 0) self_exe[sl] = '\0';
     else snprintf(self_exe, sizeof(self_exe), "%s", argv[0]);
+
+    if (paired_ab) {
+        return run_paired_ab(self_exe, paired_ab, env_a, env_b, runs, n_prompt,
+                             geomean, ab_blocks, aa_blocks, out_path);
+    }
 
     TriPiPmuCaps top_caps;
     tripi_pmu_probe_caps(&top_caps);

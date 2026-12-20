@@ -7,6 +7,7 @@
 #define TRIPI_ENGINE_PRIV_H
 
 #include "tripi_engine_c.h"
+#include "tripi_phase_stats.h"
 #include "tripi_cix.h"
 #include "tripi_dense27b.h"
 #include "tripi_drafter.h"
@@ -201,6 +202,7 @@ struct TriPiEngine {
     float             *spec_hall;    /* [17 * H] */
     TriPiLoraAdapter  *lora;         /* optional runtime PEFT LoRA adapter (must outlive tripi_v2_moe_free) */
     TriPiSpecGateStats spec_gate;    /* speculation auto-gate aggregate (W1); never reset per request */
+    TriPiGenPhaseStats last_phase_stats; /* per-phase ms/committed-tok telemetry from last generate */
 
     /* R7: model registry descriptor, coarse backend ops facade, and typed resolved config */
     const TriPiArchDescriptor *arch_desc;
