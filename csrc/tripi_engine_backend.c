@@ -316,7 +316,8 @@ int tripi_eng_init_gpu_shared(TriPiEngine *eng) {
     gs->bank_submit         = (cix_shared_bank_submit_fn)dlsym(dl, "tripi_gpu_shared_bank_submit");
     gs->bank_wait_add       = (cix_shared_bank_wait_add_fn)dlsym(dl, "tripi_gpu_shared_bank_wait_add");
     gs->bank_free           = (cix_shared_bank_free_fn)dlsym(dl, "tripi_gpu_shared_bank_free");
-    gs->bank_owner          = (cix_shared_bank_owner_fn)dlsym(dl, "tripi_gpu_shared_bank_owner");
+    gs->bank_owner          = (cix_shared_bank_owner_fn)dlsym(dl, "tripi_gpu_shared_bank_claim_owner");
+    if (!gs->bank_owner) gs->bank_owner = (cix_shared_bank_owner_fn)dlsym(dl, "tripi_gpu_shared_bank_owner");
     gs->bank_free_owned     = (cix_shared_bank_free_owned_fn)dlsym(dl, "tripi_gpu_shared_bank_free_owned");
     if (!gs->bank_init || !gs->bank_set_layer_f32s || !gs->bank_submit || !gs->bank_wait_add || !gs->bank_free) {
         dlclose(dl);

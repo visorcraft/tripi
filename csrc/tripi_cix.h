@@ -360,6 +360,7 @@ int  tripi_gpu_shared_bank_set_layer_f32s(
 int  tripi_gpu_shared_bank_submit(int layer, const float *h_in, int M);
 int  tripi_gpu_shared_bank_wait_add(int M, float *out_accum);
 uint64_t tripi_gpu_shared_bank_owner(void);
+uint64_t tripi_gpu_shared_bank_claim_owner(void);
 void tripi_gpu_shared_bank_free_owned(uint64_t owner_token);
 void tripi_gpu_shared_bank_free(void);
 

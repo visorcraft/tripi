@@ -4038,6 +4038,9 @@ static void wait_a520(void) {
     }
 }
 
+static pthread_mutex_t g_cix_pool_mu = PTHREAD_MUTEX_INITIALIZER;
+static volatile int    g_vk_shutdown_deferred = 0;
+
 static void *tripi_cix_dflash2_ctx_current(void);
 static void *tripi_cix_zaya_ctx_current(void);
 
@@ -5728,6 +5731,13 @@ double tripi_bench_gemm(const uint8_t *w_packed, int fmt, int N, int K, int M,
 #include "tripi_dflash2.inc"
 
 void tripi_shutdown(void) {
+    /* P0-2: Never destroy Vulkan device/pools/state while an engine actively owns G_SHB;
+     * defer shutdown until tripi_gpu_shared_bank_free_owned() releases the active owner. */
+    if (tripi_gpu_shared_bank_owner() != 0ULL) {
+        __atomic_store_n(&g_vk_shutdown_deferred, 1, __ATOMIC_RELEASE);
+        return;
+    }
+    pthread_mutex_lock(&g_cix_pool_mu);
     tripi_dflash2_free();
     tripi_zaya_draft_free();
     if (S.pool_ready) {
@@ -5833,6 +5843,7 @@ void tripi_shutdown(void) {
         vkDestroyInstance(S.inst, NULL);
     }
     memset(&S, 0, sizeof(S));
+    pthread_mutex_unlock(&g_cix_pool_mu);
 }
 
 #include "tripi_gpu_v4.inc"

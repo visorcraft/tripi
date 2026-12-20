@@ -752,6 +752,19 @@ uint64_t tripi_gpu_shared_bank_owner(void) {
     return tok;
 }
 
+uint64_t tripi_gpu_shared_bank_claim_owner(void) {
+    pthread_mutex_lock(&g_shb_mu);
+    if (!G_SHB.ready || G_SHB.owner_token != 0ULL) {
+        pthread_mutex_unlock(&g_shb_mu);
+        return 0ULL;
+    }
+    uint64_t tok = ++g_shb_next_owner;
+    if (tok == 0ULL) tok = ++g_shb_next_owner;
+    G_SHB.owner_token = tok;
+    pthread_mutex_unlock(&g_shb_mu);
+    return tok;
+}
+
 void tripi_gpu_shared_bank_free_owned(uint64_t owner_token) {
     pthread_mutex_lock(&g_shb_mu);
     if (owner_token == 0 || !G_SHB.ready || owner_token != G_SHB.owner_token) {
@@ -760,6 +773,10 @@ void tripi_gpu_shared_bank_free_owned(uint64_t owner_token) {
     }
     v4_gpu_shared_bank_free_locked();
     pthread_mutex_unlock(&g_shb_mu);
+    /* P0-2: Run deferred global CIX/Vulkan shutdown once the last active owner releases G_SHB. */
+    if (__atomic_exchange_n(&g_vk_shutdown_deferred, 0, __ATOMIC_ACQ_REL) != 0) {
+        tripi_shutdown();
+    }
 }
 
 void tripi_gpu_shared_bank_free(void) {
@@ -826,20 +843,45 @@ int tripi_gpu_shared_bank_init(
 
     G_SHB.p_gu = v4_mk_vpipe_only(s_gu, 8, sizeof(GShGuPC));
     G_SHB.p_dn = v4_mk_vpipe_only(s_dn, 6, sizeof(GShDnPC));
-    VBuf *bsw[4] = { &G_SHB.b_og, &G_SHB.b_ou, &G_SHB.b_mq, &G_SHB.b_ms };
-    G_SHB.p_sw = mk_vpipe(s_sw, 4, bsw, sizeof(GShSwPC));
+    /* P1-1: Allocate p_sw descriptor set from G_SHB.dpool (never global S.dpool) so destroy frees it cleanly. */
+    G_SHB.p_sw = v4_mk_vpipe_only(s_sw, 4, sizeof(GShSwPC));
 
     VkDescriptorPoolSize ps = {
         .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        .descriptorCount = n_layers * 14u,
+        .descriptorCount = n_layers * 14u + 4u,
     };
     VkDescriptorPoolCreateInfo dpci = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .maxSets = n_layers * 2u,
+        .maxSets = n_layers * 2u + 1u,
         .poolSizeCount = 1, .pPoolSizes = &ps,
     };
     if (vkCreateDescriptorPool(S.dev, &dpci, NULL, &G_SHB.dpool) != VK_SUCCESS) {
         goto init_fail;
+    }
+
+    {
+        VkDescriptorSetAllocateInfo ai_sw = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .descriptorPool = G_SHB.dpool, .descriptorSetCount = 1, .pSetLayouts = &G_SHB.p_sw.dsl,
+        };
+        if (vkAllocateDescriptorSets(S.dev, &ai_sw, &G_SHB.p_sw.ds) != VK_SUCCESS) {
+            goto init_fail;
+        }
+        VkDescriptorBufferInfo bi_sw[4] = {
+            { G_SHB.b_og.buf, 0, G_SHB.b_og.sz },
+            { G_SHB.b_ou.buf, 0, G_SHB.b_ou.sz },
+            { G_SHB.b_mq.buf, 0, G_SHB.b_mq.sz },
+            { G_SHB.b_ms.buf, 0, G_SHB.b_ms.sz },
+        };
+        VkWriteDescriptorSet w_sw[4] = {0};
+        for (uint32_t i = 0; i < 4u; i++) {
+            w_sw[i] = (VkWriteDescriptorSet){
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = G_SHB.p_sw.ds, .dstBinding = i, .descriptorCount = 1,
+                .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi_sw[i],
+            };
+        }
+        vkUpdateDescriptorSets(S.dev, 4u, w_sw, 0, NULL);
     }
 
     for (uint32_t l = 0; l < n_layers; l++) {
@@ -907,8 +949,9 @@ int tripi_gpu_shared_bank_init(
     if (vkCreateFence(S.dev, &fci, NULL, &G_SHB.fence) != VK_SUCCESS) {
         goto init_fail;
     }
-    G_SHB.owner_token = ++g_shb_next_owner;
-    if (G_SHB.owner_token == 0) G_SHB.owner_token = ++g_shb_next_owner;
+    /* P1-2: Start unowned (owner_token = 0) so legacy init()+free() callers stay 100% compatible;
+     * multi-engine callers invoke tripi_gpu_shared_bank_claim_owner() after init(). */
+    G_SHB.owner_token = 0;
     G_SHB.faulted = 0;
     G_SHB.ready = 1;
     pthread_mutex_unlock(&g_shb_mu);

@@ -2759,8 +2759,10 @@ void tripi_dflash2_step(
     DF.bar_sense       = 0;
     DF.t_ctx_ms = DF.t_body_ms = DF.t_head_ms = DF.t_sel_ms = 0.0;
 
+    pthread_mutex_lock(&g_cix_pool_mu);
     dispatch_pool(JOB_DFLASH2);
     wait_pool();
+    pthread_mutex_unlock(&g_cix_pool_mu);
 
     if (out_ctx_ms)  *out_ctx_ms  = DF.t_ctx_ms;
     if (out_body_ms) *out_body_ms = DF.t_body_ms;
@@ -2797,8 +2799,10 @@ void tripi_dspark_step_tree(
     DF.bar_sense       = 0;
     DF.t_ctx_ms = DF.t_body_ms = DF.t_head_ms = DF.t_sel_ms = 0.0;
 
+    pthread_mutex_lock(&g_cix_pool_mu);
     dispatch_pool(JOB_DFLASH2);
     wait_pool();
+    pthread_mutex_unlock(&g_cix_pool_mu);
 
     if (out_ctx_ms)  *out_ctx_ms  = DF.t_ctx_ms;
     if (out_body_ms) *out_body_ms = DF.t_body_ms;
@@ -3214,8 +3218,10 @@ void tripi_zaya_draft_step(
     DF.xs_us   = ZD.xs_us;
     DF.xsum_us = ZD.xsum_us;
 
+    pthread_mutex_lock(&g_cix_pool_mu);
     dispatch_pool(JOB_ZAYA_DRAFT);
     wait_pool();
+    pthread_mutex_unlock(&g_cix_pool_mu);
 
     DF.xq_i8mm = sv_xq;
     DF.xs_vec  = sv_xv;
