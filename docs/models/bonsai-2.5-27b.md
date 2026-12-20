@@ -9,7 +9,7 @@
 | **Quant / Format** | GGUF `PQ2_0-mtp` (`7.49 GB` on disk, 2.125 bpw Wave 3.5 ternary + PrismML Hadamard + built-in `blk.64` MTP) |
 | **Architecture / Params** | `qwen35` (27B dense hybrid: 64 layers = 48 GDN + 16 Gated Full-Attn, `H=5120`, `FF=17408`) |
 | **RAM + NPU WBUF Footprint** | NPU+MTP (recommended): `7,532.0 MiB` (`7.36 GiB`) RSS + `3,200.0 MiB` (`3.13 GiB`) WBUF (`128.0 MiB` FP16 KV); CPU+MTP: `7,648.5 MiB` RSS |
-| **NPU / Stream Prep** | Prebuilt weight-free `tripi_dense27b_tern_ff8192_attn8064_wo2304_hdmd1024.tnpu.gz` from [`v1.8.0` release](https://github.com/visorcraft/tripi/releases/tag/v1.8.0) + `tripi-pack-npu --mode dense-tern --ff-npu 8192 --attn-npu 8064 --wo-npu 2304` |
+| **NPU / Stream Prep** | Prebuilt weight-free `tripi_dense27b_tern_ff8192_attn8064_wo2304_hdmd1024.tnpu.gz` from [`v1.9.0` release](https://github.com/visorcraft/tripi/releases/tag/v1.9.0) + `tripi-pack-npu --mode dense-tern --ff-npu 8192 --attn-npu 8064 --wo-npu 2304` |
 | **Drafter / Vision / Tools / Streaming** | Built-in `blk.64` Auto-MTP (auto-enabled on greedy runs, zero extra RAM) or optional `Qwen3.8-27B-DFlash2-Q4_K_M.gguf`, vision (`--mmproj`, `547.1 ms` ViT), Qwen3.5 XML tool calling |
 | **Best Verified `pp512` / Warm TTFT / `tg`** | `17.58` CPU -> **`25.58 tok/s`** NPU+MTP (`25.73` peak, `9.06x` `llama.cpp`) / **`20.01 s`** (`19.90 s` peak) / `5.33` plain, **`8.55* tok/s`** GeoMean (**`9.37*`** math, NPU+Auto-MTP) |
 

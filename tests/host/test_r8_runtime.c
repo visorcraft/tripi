@@ -734,6 +734,84 @@ static void test_concurrent_arena_and_executor_tsan(void) {
     printf("ok (6) concurrent multi-caller executor + disjoint worker scratch arena (TSan clean)\n");
 }
 
+static void simple_inc_task(int tid, int nt, void *ctx) {
+    (void)tid; (void)nt;
+    _Atomic int *cnt = (_Atomic int *)ctx;
+    atomic_fetch_add_explicit(cnt, 1, memory_order_relaxed);
+}
+
+static void test_split_range_width_and_multi_executor_affinity(void) {
+    /* 1. Exact once-coverage for tripi_executor_split_range across nt == active, nt == 1, and mismatched nt */
+    TriPiExecutorConfig ecfg;
+    tripi_executor_config_default(&ecfg);
+    ecfg.n_threads  = 4;
+    ecfg.spin_limit = 64;
+    TriPiExecutor *ex = tripi_executor_create(&ecfg);
+    assert(ex != NULL);
+    const double wts[4] = { 1.0, 2.0, 1.5, 0.5 };
+    assert(tripi_executor_set_weights(ex, wts, 4) == 0);
+
+    const int widths[] = { 1, 2, 3, 4, 5 };
+    const int totals[] = { 0, 1, 13, 137, 256 };
+    for (size_t wi = 0; wi < sizeof(widths) / sizeof(widths[0]); wi++) {
+        int nt = widths[wi];
+        for (size_t ti = 0; ti < sizeof(totals) / sizeof(totals[0]); ti++) {
+            int total = totals[ti];
+            int prev_hi = 0;
+            for (int tid = 0; tid < nt; tid++) {
+                int lo = -1, hi = -1;
+                tripi_executor_split_range(ex, tid, nt, total, 4, &lo, &hi);
+                assert(lo == prev_hi);
+                assert(lo <= hi && hi <= total);
+                prev_hi = hi;
+            }
+            assert(prev_hi == total);
+        }
+    }
+    tripi_executor_destroy(ex);
+
+    /* 2. Two pin_caller executors on one thread save/restore nested affinity cleanly */
+    cpu_set_t orig;
+    CPU_ZERO(&orig);
+    assert(pthread_getaffinity_np(pthread_self(), sizeof(orig), &orig) == 0);
+    int c0 = -1, c1 = -1;
+    for (int c = 0; c < CPU_SETSIZE; c++) {
+        if (CPU_ISSET(c, &orig)) {
+            if (c0 < 0) c0 = c;
+            else if (c1 < 0) { c1 = c; break; }
+        }
+    }
+    if (c0 >= 0 && c1 >= 0) {
+        int cpus1[2] = { c0, c1 };
+        int cpus2[2] = { c1, c0 };
+        TriPiExecutorConfig cfg1, cfg2;
+        tripi_executor_config_default(&cfg1);
+        tripi_executor_config_default(&cfg2);
+        cfg1.n_threads = 2; cfg1.cpu_ids = cpus1; cfg1.pin_caller = true; cfg1.spin_limit = 64;
+        cfg2.n_threads = 2; cfg2.cpu_ids = cpus2; cfg2.pin_caller = true; cfg2.spin_limit = 64;
+        TriPiExecutor *ex1 = tripi_executor_create(&cfg1);
+        TriPiExecutor *ex2 = tripi_executor_create(&cfg2);
+        assert(ex1 && ex2);
+        _Atomic int cnt1 = 0, cnt2 = 0;
+        tripi_executor_dispatch(ex1, simple_inc_task, &cnt1);
+        tripi_executor_dispatch(ex2, simple_inc_task, &cnt2);
+        assert(atomic_load(&cnt1) == 2 && atomic_load(&cnt2) == 2);
+        assert(tripi_executor_restore_caller_affinity(ex2) == 0);
+        cpu_set_t mid;
+        CPU_ZERO(&mid);
+        assert(pthread_getaffinity_np(pthread_self(), sizeof(mid), &mid) == 0);
+        assert(CPU_ISSET(c0, &mid));
+        assert(tripi_executor_restore_caller_affinity(ex1) == 0);
+        cpu_set_t fin;
+        CPU_ZERO(&fin);
+        assert(pthread_getaffinity_np(pthread_self(), sizeof(fin), &fin) == 0);
+        assert(CPU_EQUAL(&orig, &fin));
+        tripi_executor_destroy(ex2);
+        tripi_executor_destroy(ex1);
+    }
+    printf("ok (7) split_range exact once-coverage across widths + multi-executor nested affinity restore\n");
+}
+
 int main(void) {
     test_executor_core_and_telemetry();
     test_arena_aliasing_budget_and_worker_slices();
@@ -741,6 +819,7 @@ int main(void) {
     test_zero_extra_threads_and_reduction_order();
     test_caller_affinity_restoration();
     test_concurrent_arena_and_executor_tsan();
-    printf("ALL PASS (r8_runtime_unit: 6/6 groups)\n");
+    test_split_range_width_and_multi_executor_affinity();
+    printf("ALL PASS (r8_runtime_unit: 7/7 groups)\n");
     return 0;
 }

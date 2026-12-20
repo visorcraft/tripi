@@ -35,18 +35,33 @@ static void exec_pin_cpu(int cpu) {
     (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
 }
 
-/* Per-thread saved affinity so non-owner callers pinned by pin_caller can restore cleanly. */
-static _Thread_local bool      g_exec_tls_has_aff = false;
-static _Thread_local cpu_set_t g_exec_tls_orig_aff;
+/* Per-thread saved affinity table keyed by unique monotonic executor ID so
+ * multiple executors on the same thread save/restore independently without ABA. */
+#define EXEC_TLS_AFF_CAP 8
+typedef struct {
+    uint64_t  id;
+    cpu_set_t saved;
+} ExecTlsAffSlot;
 
-static void exec_save_tls_affinity_once(void) {
-    if (g_exec_tls_has_aff) return;
+static _Atomic uint64_t       g_exec_next_id = 1u;
+static _Thread_local ExecTlsAffSlot g_exec_tls_aff[EXEC_TLS_AFF_CAP];
+static _Thread_local int            g_exec_tls_aff_len = 0;
+
+static bool exec_save_tls_affinity_once(uint64_t exec_id) {
+    if (exec_id == 0u) return false;
+    for (int i = 0; i < g_exec_tls_aff_len; i++) {
+        if (g_exec_tls_aff[i].id == exec_id) return true;
+    }
+    if (g_exec_tls_aff_len >= EXEC_TLS_AFF_CAP) return false;
     cpu_set_t cur;
     CPU_ZERO(&cur);
     if (pthread_getaffinity_np(pthread_self(), sizeof(cur), &cur) == 0) {
-        g_exec_tls_orig_aff = cur;
-        g_exec_tls_has_aff  = true;
+        g_exec_tls_aff[g_exec_tls_aff_len].id    = exec_id;
+        g_exec_tls_aff[g_exec_tls_aff_len].saved = cur;
+        g_exec_tls_aff_len++;
+        return true;
     }
+    return false;
 }
 
 static double exec_sysfs_cpu_weight(int cpu) {
@@ -65,6 +80,7 @@ static double exec_sysfs_cpu_weight(int cpu) {
 }
 
 struct TriPiExecutor {
+    uint64_t         exec_id;
     int              spawned_threads;
     _Atomic int      active_threads;
     int              spin_limit;
@@ -209,6 +225,7 @@ TriPiExecutor *tripi_executor_create(const TriPiExecutorConfig *cfg) {
 
     TriPiExecutor *ex = (TriPiExecutor *)calloc(1, sizeof(TriPiExecutor));
     if (!ex) return NULL;
+    ex->exec_id = atomic_fetch_add_explicit(&g_exec_next_id, 1u, memory_order_relaxed);
 
     ex->spawned_threads = nt;
     atomic_init(&ex->active_threads, nt);
@@ -320,8 +337,17 @@ void tripi_executor_split_range(const TriPiExecutor *ex, int tid, int nt,
     if (tid >= nt) { *lo = total; *hi = total; return; }
 
     int units = total / align;
-    int u0 = (int)((double)units * ex->w_pref[tid] + 0.5);
-    int u1 = (int)((double)units * ex->w_pref[tid + 1] + 0.5);
+    int act_nt = atomic_load_explicit(&ex->active_threads, memory_order_acquire);
+    double p0, p1;
+    if (nt == act_nt && nt <= TRIPI_EXEC_MAX_THREADS) {
+        p0 = ex->w_pref[tid];
+        p1 = ex->w_pref[tid + 1];
+    } else {
+        p0 = (double)tid / (double)nt;
+        p1 = (double)(tid + 1) / (double)nt;
+    }
+    int u0 = (int)((double)units * p0 + 0.5);
+    int u1 = (int)((double)units * p1 + 0.5);
     if (tid == 0) u0 = 0;
     if (tid == nt - 1) {
         *lo = u0 * align;
@@ -342,8 +368,9 @@ static void exec_dispatch_impl(TriPiExecutor *ex, TriPiExecTaskFn fn, void *ctx,
     const uint64_t t_start = exec_now_ns();
 
     if (ex->pin_caller && ex->cpu_ids[0] >= 0) {
-        exec_save_tls_affinity_once();
-        exec_pin_cpu(ex->cpu_ids[0]);
+        if (exec_save_tls_affinity_once(ex->exec_id)) {
+            exec_pin_cpu(ex->cpu_ids[0]);
+        }
     }
 
     atomic_fetch_add_explicit(&ex->dispatch_calls, 1u, memory_order_relaxed);
@@ -441,10 +468,31 @@ void tripi_executor_dispatch_coarse(TriPiExecutor *ex, const TriPiExecTaskItem *
 }
 
 int tripi_executor_restore_caller_affinity(const TriPiExecutor *ex) {
-    if (g_exec_tls_has_aff) {
-        cpu_set_t tls_set = g_exec_tls_orig_aff;
-        g_exec_tls_has_aff = false;
-        return pthread_setaffinity_np(pthread_self(), sizeof(tls_set), &tls_set) == 0 ? 0 : -1;
+    if (g_exec_tls_aff_len > 0) {
+        int found = -1;
+        if (!ex) {
+            found = 0;
+        } else {
+            for (int i = g_exec_tls_aff_len - 1; i >= 0; i--) {
+                if (g_exec_tls_aff[i].id == ex->exec_id) { found = i; break; }
+            }
+        }
+        if (found >= 0) {
+            cpu_set_t tls_set = g_exec_tls_aff[found].saved;
+            for (int j = found; j + 1 < g_exec_tls_aff_len; j++) {
+                g_exec_tls_aff[j] = g_exec_tls_aff[j + 1];
+            }
+            g_exec_tls_aff_len--;
+            if (ex) {
+                TriPiExecutor *m = (TriPiExecutor *)ex;
+                pthread_mutex_lock(&m->aff_mu);
+                if (m->has_saved_affinity && pthread_equal(pthread_self(), m->saved_caller_owner)) {
+                    m->has_saved_affinity = false;
+                }
+                pthread_mutex_unlock(&m->aff_mu);
+            }
+            return pthread_setaffinity_np(pthread_self(), sizeof(tls_set), &tls_set) == 0 ? 0 : -1;
+        }
     }
     if (!ex) return 0;
     TriPiExecutor *m = (TriPiExecutor *)ex;

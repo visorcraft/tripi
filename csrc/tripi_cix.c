@@ -734,6 +734,8 @@ static struct {
     volatile int         chain_step_gen;
     volatile int         chain_cancel;
     volatile int         chain_gpu_err;
+    volatile int         gc_faulted;
+    volatile int         gpu_head_faulted;
     int                  chain_aborted;
     volatile int         chain_copy_done;
     volatile int         chain_comp_done;
@@ -3186,6 +3188,21 @@ static void worker_run_chain(WorkerState *w) {
             int knd = S.chain_steps[s].kind & 3;
             S.chain_stats.kind_wait_ms[knd] += d_wait;
 
+            /* P0-4: If a previous step (or prior chain) hit a GPU error/timeout, drain
+             * remaining NPU doorbells without touching GPU resources so the NPU graph
+             * finishes cleanly instead of hanging until timeout. */
+            if (__atomic_load_n(&S.gc_faulted, __ATOMIC_ACQUIRE)) {
+                __atomic_store_n(&S.chain_gpu_err, 1, __ATOMIC_RELEASE);
+                if (S.chain_stats.err == 0) S.chain_stats.err = -(s + 1);
+            }
+            if (__atomic_load_n(&S.chain_gpu_err, __ATOMIC_ACQUIRE)) {
+                S.chain_ack[0] = 1;
+                line_clean((const void *)S.chain_ack);
+                dsb_sy();
+                S.chain_stats.steps_done = s + 1;
+                continue;
+            }
+
             // 2. Dispatch step s to all workers
             S.chain_step_idx = s;
             __atomic_store_n(&S.chain_prep_next_g, 0, __ATOMIC_RELAXED);
@@ -3246,8 +3263,7 @@ static void worker_run_chain(WorkerState *w) {
                     if (svr != VK_SUCCESS) {
                         cix_vk_log(TRIPI_VK_ERR_VK_CALL, svr, "vkQueueSubmit(chain)", __LINE__);
                         __atomic_store_n(&S.chain_gpu_err, 1, __ATOMIC_RELEASE);
-                        __atomic_store_n(&S.chain_cancel, 1, __ATOMIC_RELEASE);
-                        S.chain_stats.err = -(s + 1);
+                        if (S.chain_stats.err == 0) S.chain_stats.err = -(s + 1);
                         __atomic_store_n(&S.chain_gpu_ready, 1, __ATOMIC_RELEASE);
                     }
                     t_sub0 = now_s();
@@ -3269,21 +3285,39 @@ static void worker_run_chain(WorkerState *w) {
                 } else if (!__atomic_load_n(&S.chain_gpu_err, __ATOMIC_ACQUIRE)) {
                     if (S.gc_use_fence) {
                         VkResult fvr;
-                        while ((fvr = vkGetFenceStatus(S.dev, S.gc_fence)) == VK_NOT_READY) {}
+                        uint32_t fspins = 0;
+                        double tf0 = now_s();
+                        while ((fvr = vkGetFenceStatus(S.dev, S.gc_fence)) == VK_NOT_READY) {
+                            if ((++fspins & 4095u) == 0u && (now_s() - tf0) > 4.0) {
+                                fvr = VK_TIMEOUT;
+                                break;
+                            }
+                        }
                         if (fvr != VK_SUCCESS) {
                             cix_vk_log(TRIPI_VK_ERR_VK_CALL, fvr, "vkGetFenceStatus(chain)", __LINE__);
+                            __atomic_store_n(&S.gc_faulted, 1, __ATOMIC_RELEASE);
                             __atomic_store_n(&S.chain_gpu_err, 1, __ATOMIC_RELEASE);
                         } else {
                             VkResult rvr = vkResetFences(S.dev, 1, &S.gc_fence);
                             if (rvr != VK_SUCCESS) {
                                 cix_vk_log(TRIPI_VK_ERR_VK_CALL, rvr, "vkResetFences(chain)", __LINE__);
+                                __atomic_store_n(&S.gc_faulted, 1, __ATOMIC_RELEASE);
                                 __atomic_store_n(&S.chain_gpu_err, 1, __ATOMIC_RELEASE);
                             }
                         }
                     } else {
                         volatile uint32_t *gflag = (volatile uint32_t *)S.gc_flag.map;
                         uint32_t want = (uint32_t)(s + 1);
-                        while (__atomic_load_n(gflag, __ATOMIC_ACQUIRE) != want) {}
+                        uint32_t fspins = 0;
+                        double tf0 = now_s();
+                        while (__atomic_load_n(gflag, __ATOMIC_ACQUIRE) != want) {
+                            if ((++fspins & 4095u) == 0u && (now_s() - tf0) > 4.0) {
+                                cix_vk_log(TRIPI_VK_ERR_VK_CALL, VK_TIMEOUT, "gpu_flag_wait(chain)", __LINE__);
+                                __atomic_store_n(&S.gc_faulted, 1, __ATOMIC_RELEASE);
+                                __atomic_store_n(&S.chain_gpu_err, 1, __ATOMIC_RELEASE);
+                                break;
+                            }
+                        }
                     }
                     __atomic_store_n(&S.chain_gpu_ready, 1, __ATOMIC_RELEASE);
                 }
@@ -3292,8 +3326,7 @@ static void worker_run_chain(WorkerState *w) {
                 S.chain_stats.gpu_steps += 1;
 
                 if (__atomic_load_n(&S.chain_gpu_err, __ATOMIC_ACQUIRE)) {
-                    S.chain_stats.err = -(s + 1);
-                    __atomic_store_n(&S.chain_cancel, 1, __ATOMIC_RELEASE);
+                    if (S.chain_stats.err == 0) S.chain_stats.err = -(s + 1);
                 } else {
                     chain_gpu_scatter_ct(st, 0, nt);
                 }
@@ -5074,6 +5107,17 @@ void tripi_head_launch(const float *h_raw, const float *w_out, float eps, int M)
     const TriPiHeadSplit *sp = &S.splits[M];
     int run_gpu = S.use_gpu && sp->gpu_N > 0 && S.cbs[M] != VK_NULL_HANDLE;
     int run_cpu = S.use_cpu_head && sp->cpu_N > 0;
+    if (run_gpu && __atomic_load_n(&S.gpu_head_faulted, __ATOMIC_ACQUIRE)) {
+        /* P0-4: GPU head is quarantined after a prior timeout/wait error. Never
+         * overwrite potentially live GPU input buffers; keep g_cix_pool_mu held
+         * until tripi_head_wait() signals full CPU fallback and unlocks. */
+        g_tls_head_locked  = 1;
+        g_tls_head_M       = M;
+        g_tls_head_run_cpu = 0;
+        g_tls_head_run_gpu = 0;
+        g_tls_head_gpu_err = 1;
+        return;
+    }
     if (!run_gpu && !run_cpu) {
         g_tls_head_locked = g_tls_head_M = g_tls_head_run_cpu = g_tls_head_run_gpu = g_tls_head_gpu_err = 0;
         pthread_mutex_unlock(&g_cix_pool_mu);
@@ -5306,17 +5350,29 @@ void tripi_head_wait(int M, float *gpu_max, int32_t *gpu_id, float *cpu_max, int
     if (run_gpu) {
         if (S.gpu_head_q4 == 2) {
             volatile uint32_t *gflag = (volatile uint32_t *)S.b_hflag.map;
-            while (__atomic_load_n(gflag, __ATOMIC_ACQUIRE) != 77u) {}
+            uint32_t fspins = 0;
+            double tf0 = now_s();
+            while (__atomic_load_n(gflag, __ATOMIC_ACQUIRE) != 77u) {
+                if ((++fspins & 4095u) == 0u && (now_s() - tf0) > 5.0) {
+                    cix_vk_log(TRIPI_VK_ERR_VK_CALL, VK_TIMEOUT, "gpu_flag_wait(head)", __LINE__);
+                    __atomic_store_n(&S.gpu_head_faulted, 1, __ATOMIC_RELEASE);
+                    gpu_wait_err = 1;
+                    break;
+                }
+            }
         } else {
-            VkResult wvr = vkWaitForFences(S.dev, 1, &S.fence, VK_TRUE, UINT64_MAX);
+            VkResult wvr = vkWaitForFences(S.dev, 1, &S.fence, VK_TRUE, 5000000000ULL);
             if (wvr != VK_SUCCESS) {
                 cix_vk_log(TRIPI_VK_ERR_VK_CALL, wvr, "vkWaitForFences(head)", __LINE__);
+                __atomic_store_n(&S.gpu_head_faulted, 1, __ATOMIC_RELEASE);
                 gpu_wait_err = 1;
-            }
-            VkResult rvr = vkResetFences(S.dev, 1, &S.fence);
-            if (rvr != VK_SUCCESS) {
-                cix_vk_log(TRIPI_VK_ERR_VK_CALL, rvr, "vkResetFences(head)", __LINE__);
-                gpu_wait_err = 1;
+            } else {
+                VkResult rvr = vkResetFences(S.dev, 1, &S.fence);
+                if (rvr != VK_SUCCESS) {
+                    cix_vk_log(TRIPI_VK_ERR_VK_CALL, rvr, "vkResetFences(head)", __LINE__);
+                    __atomic_store_n(&S.gpu_head_faulted, 1, __ATOMIC_RELEASE);
+                    gpu_wait_err = 1;
+                }
             }
         }
         S.gpu_last_ms = (now_s() - S.gpu_t0) * 1e3;
@@ -5371,20 +5427,38 @@ static void *vk_a520_worker_fn(void *arg) {
                 __atomic_store_n(&S.chain_gpu_err, 1, __ATOMIC_RELEASE);
             } else if (S.gc_use_fence) {
                 VkResult fvr;
-                while ((fvr = vkGetFenceStatus(S.dev, S.gc_fence)) == VK_NOT_READY) {}
+                uint32_t fspins = 0;
+                double tf0 = now_s();
+                while ((fvr = vkGetFenceStatus(S.dev, S.gc_fence)) == VK_NOT_READY) {
+                    if ((++fspins & 4095u) == 0u && (now_s() - tf0) > 4.0) {
+                        fvr = VK_TIMEOUT;
+                        break;
+                    }
+                }
                 if (fvr != VK_SUCCESS) {
                     cix_vk_log(TRIPI_VK_ERR_VK_CALL, fvr, "vkGetFenceStatus(a520)", __LINE__);
+                    __atomic_store_n(&S.gc_faulted, 1, __ATOMIC_RELEASE);
                     __atomic_store_n(&S.chain_gpu_err, 1, __ATOMIC_RELEASE);
                 } else {
                     VkResult rvr = vkResetFences(S.dev, 1, &S.gc_fence);
                     if (rvr != VK_SUCCESS) {
                         cix_vk_log(TRIPI_VK_ERR_VK_CALL, rvr, "vkResetFences(a520)", __LINE__);
+                        __atomic_store_n(&S.gc_faulted, 1, __ATOMIC_RELEASE);
                         __atomic_store_n(&S.chain_gpu_err, 1, __ATOMIC_RELEASE);
                     }
                 }
             } else {
                 uint32_t want = (uint32_t)(s + 1);
-                while (__atomic_load_n(gflag, __ATOMIC_ACQUIRE) != want) {}
+                uint32_t fspins = 0;
+                double tf0 = now_s();
+                while (__atomic_load_n(gflag, __ATOMIC_ACQUIRE) != want) {
+                    if ((++fspins & 4095u) == 0u && (now_s() - tf0) > 4.0) {
+                        cix_vk_log(TRIPI_VK_ERR_VK_CALL, VK_TIMEOUT, "gpu_flag_wait(a520)", __LINE__);
+                        __atomic_store_n(&S.gc_faulted, 1, __ATOMIC_RELEASE);
+                        __atomic_store_n(&S.chain_gpu_err, 1, __ATOMIC_RELEASE);
+                        break;
+                    }
+                }
             }
             __atomic_store_n(&S.chain_gpu_ready, 1, __ATOMIC_RELEASE);
         }

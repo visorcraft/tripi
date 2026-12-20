@@ -1780,7 +1780,13 @@ int tripi_eng_load_qwen4(TriPiEngine *eng) {
 
     if (do_stream) {
         if (init_stream_store(eng, nl, NE, false) != 0) return -1;
-        tripi_stream_ple_init(eng->stream_store, ple_t->fd, ple_t->file_off, (uint32_t)ple_t->row_bytes, ple_t->dims[1], 0);
+        int ple_rc = tripi_stream_ple_init(eng->stream_store, ple_t->fd, ple_t->file_off,
+                                           (uint32_t)ple_t->row_bytes, ple_t->dims[1], 0);
+        if (ple_rc != 0) {
+            fprintf(stderr,
+                    "[tripi] warning: streaming PLE cache init failed (rc=%d); falling back to direct PLE reads\n",
+                    ple_rc);
+        }
         tripi_v2_q4_set_stream_store(eng->stream_store, eng->cfg.prefetch_mode, 1);
     } else if (eng->cfg.ple_cache_mib > 0) {
         TriPiPlePolicyInput pin;

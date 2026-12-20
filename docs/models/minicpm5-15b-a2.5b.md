@@ -9,7 +9,7 @@
 | **Quant / Format** | GGUF `Q4_K_M` (`9.12 GB` on disk) |
 | **Architecture / Params** | `minicpm5_moe` (15B total / 2.5B active MoE: 27 layers, `1` leading dense + 26 MoE, `H=2048`, `FF=512`, `NE=160`, `TOPK=16` folded 2x into `K=8`) |
 | **RAM + NPU WBUF Footprint** | CPU plain: `8,923.4 MiB` RSS; NPU (`split112`): `8,798.9 MiB` (`8.59 GiB`) RSS + `5,940.0 MiB` (`5.80 GiB`) WBUF (`56.0 MiB` FP16 KV) |
-| **NPU / Stream Prep** | Prebuilt weight-free `tripi_moe_minicpm5-15b_nl27_H2048_FF512_NE160_K8_split112.tnpu.gz` (or `split128.tnpu.gz`) from [`v1.8.0` release](https://github.com/visorcraft/tripi/releases/tag/v1.8.0) + `tripi-pack-npu --mode moe-q4m --split-e 112` |
+| **NPU / Stream Prep** | Prebuilt weight-free `tripi_moe_minicpm5-15b_nl27_H2048_FF512_NE160_K8_split112.tnpu.gz` (or `split128.tnpu.gz`) from [`v1.9.0` release](https://github.com/visorcraft/tripi/releases/tag/v1.9.0) + `tripi-pack-npu --mode moe-q4m --split-e 112` |
 | **Drafter / Vision / Tools / Streaming** | Optional `--pld` (two-level prompt lookup), continuous batching (`--max-batch 4`), no vision/NVMe streaming |
 | **Best Verified `pp512` / Warm TTFT / `tg`** | `101.95` CPU -> **`123.76 tok/s`** NPU (`+21.4%`) / **`4.14 s`** (`4,137.15 ms`) / **`21.83 tok/s`** (`tg128`) |
 

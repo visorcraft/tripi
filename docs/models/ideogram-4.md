@@ -68,12 +68,12 @@ Every operator in `csrc/tripi_ideogram4.c` is verified directly against `ideogra
 
 ## Verified CIX P1 Board Measurements (`ideogram-4-nf4-diffusers`)
 
-Verified end-to-end on Orange Pi 6 Plus (`CIX P1`, `8x Cortex-A720`, `32 GB LPDDR5`) against real gated `ideogram-ai/ideogram-4-nf4-diffusers` weights (`16.12 GB`, 27/27 SHA-256 verified files) using native C11 streaming Qwen3-VL-8B NF4 13-layer text encoder + NF4 split-QKV 9.3B DiT + FLUX.2 32-ch KL VAE (`--width 256 --height 256 --steps 4 --seed 42 --threads 8`):
+Verified end-to-end on a 32 GB CIX P1 (`Sky1`, `8x Cortex-A720`, `32 GB LPDDR5`) against real gated `ideogram-ai/ideogram-4-nf4-diffusers` weights (`16.12 GB`, 27/27 SHA-256 verified files) using native C11 streaming Qwen3-VL-8B NF4 text encoder (36 executed transformer blocks with 13 retained activation taps) + NF4 split-QKV 9.3B DiT + FLUX.2 32-ch KL VAE (`--width 256 --height 256 --steps 4 --seed 42 --threads 8`):
 
 | Metric | Measured (`CIX P1`, `8x A720`) | Notes |
 | :--- | ---: | :--- |
 | **Output PNG** | `196,947 B` (`256x256` RGB8) | Valid finite non-blank warm-toned RGB (`R=81.7±15.7`, `G=57.4±13.1`, `B=38.8±10.7`), deterministic across runs |
-| **Qwen3-VL-8B NF4 Text Encoder** | `~18 s` | Streamed layer-by-layer & unmapped before DiT load |
+| **Qwen3-VL-8B NF4 Text Encoder** | `~18 s` | 36 executed transformer blocks / 13 retained activation taps; streamed layer-by-layer & unmapped before DiT load |
 | **9.3B NF4 DiT (cond+uncond CFG)** | `158.73 s/step` (`634.90 s` / 4 steps) | Fits cleanly in unified RAM (`10.5 GB` peak RSS, `17 GiB` RAM available, zero swap) |
 | **FLUX.2 32-ch KL VAE Decode** | `97.13 s` (`256x256`) | With `bn.running_mean` / `bn.running_var` latent denormalization |
 | **PNG Encode** | `3.28 ms` | Zero-dep C11 PNG encoder |
@@ -82,6 +82,6 @@ Verified end-to-end on Orange Pi 6 Plus (`CIX P1`, `8x Cortex-A720`, `32 GB LPDD
 
 ```bash
 cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
-  -I csrc tests/host/test_ideogram4.c csrc/tripi_ideogram4.c csrc/tripi_png.c \
+  -I csrc tests/host/test_ideogram4.c csrc/tripi_ideogram4.c csrc/tripi_png.c csrc/tripi_json.c \
   -lm -lpthread -o /tmp/test_ideogram4 && /tmp/test_ideogram4
 ```

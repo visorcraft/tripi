@@ -1006,9 +1006,10 @@ static void test_ideogram4_e2e(const char *tmp_dir) {
     size_t png_len = 0;
     TriPiIdeogram4Stats st;
     err[0] = '\0';
-    CHECK(tripi_i4_generate_png(i4_dir, "neon cyberpunk orange", &gcfg, &png, &png_len, &st, err, sizeof(err)) != 0,
-          "P1-7: production tripi_i4_generate_png must reject hashed prompt without Qwen3-VL encoder");
-    CHECK(strstr(err, "requires Qwen3-VL") != NULL, "P1-7 diagnostic message: %s", err);
+    CHECK(tripi_i4_generate_png(i4_dir, "neon cyberpunk orange", &gcfg, &png, &png_len, &st, err, sizeof(err)) == TRIPI_I4_ERR_UNSUPPORTED,
+          "P1-7: production tripi_i4_generate_png must return TRIPI_I4_ERR_UNSUPPORTED without Qwen3-VL encoder");
+    CHECK(strstr(err, "missing text_encoder") != NULL && strstr(err, "tokenizer.json") != NULL,
+          "P1-7 diagnostic message: %s", err);
 
     /* With explicit opt-in TRIPI_I4_SYNTHETIC_COND=1, synthetic E2E PNG & HTTP dispatch succeed */
     setenv("TRIPI_I4_SYNTHETIC_COND", "1", 1);
@@ -1063,8 +1064,10 @@ static void test_ideogram4_e2e(const char *tmp_dir) {
 
         snprintf(p3, sizeof(p3), "%s/tokenizer/tokenizer.json", i4_dir);
         FILE *kf = fopen(p3, "wb"); CHECK(kf != NULL, "fopen tokenizer.json");
-        fprintf(kf, "{\"model\":{\"vocab\":{\"a\":1,\"b\":2,\"c\":3,\"n\":4,\"e\":5,\"o\":6,\"r\":7,\"g\":8,"
-                    "\"\\u0120\":9,\"ne\":10,\"on\":11,\"neon\":12},\"merges\":[\"n e\",\"o n\",\"ne on\"]}}\n");
+        fprintf(kf, "{\"added_tokens\":[{\"id\":63,\"content\":\"<|im_start|>\",\"special\":true}],"
+                    "\"model\":{\"vocab\":{\"a\":1,\"b\":2,\"c\":3,\"n\":4,\"e\":5,\"o\":6,\"r\":7,\"g\":8,"
+                    "\"\\u0120\":9,\"ne\":10,\"on\":11,\"neon\":12,\"d\":13,\"'\":14,\"t\":15,"
+                    "\"4\":16,\"2\":17,\"!\":18},\"merges\":[\"n e\",\"o n\",\"ne on\"]}}\n");
         fclose(kf);
 
         StSpec te_e[64];
@@ -1209,6 +1212,13 @@ static void test_ideogram4_e2e(const char *tmp_dir) {
             CHECK(png3 != NULL && png3_len > 32 && memcmp(png3, "\x89PNG\r\n\x1a\n", 8) == 0,
                   "diffusers split-QKV E2E produced valid PNG");
             free(png3);
+
+            /* Test BPE pre-tokenizer with contractions, digits, punctuation, and added_tokens */
+            png3 = NULL; png3_len = 0; err[0] = '\0';
+            CHECK(tripi_i4_generate_png(i4_dir, "<|im_start|>don't 42!", &gcfg, &png3, &png3_len, &st3, err, sizeof(err)) == 0,
+                  "BPE pre-tokenizer contractions/digits/added_tokens E2E failed: %s", err);
+            CHECK(png3 != NULL && png3_len > 32, "BPE prompt produced valid PNG");
+            free(png3);
         }
 
         /* Negative tests for NEW-P0-1 (feature dim mismatch), NEW-P0-2 (bad GQA),
@@ -1285,6 +1295,38 @@ static void test_ideogram4_e2e(const char *tmp_dir) {
         CHECK(tripi_i4_vae_load(bad_vae_path, &vcfg, 1, err, sizeof(err)) == NULL,
               "NEW-P1-5: incomplete BN pair must be rejected");
         CHECK(strstr(err, "incomplete VAE batch-norm") != NULL, "NEW-P1-5 msg: %s", err);
+
+        /* Negative VAE BN variance must be rejected cleanly instead of clamped */
+        StSpec bad_vae2[256];
+        int nbv2 = 0;
+        add_vae_conv(bad_vae2, &nbv2, "decoder.post_quant_conv", 4, 4, 1);
+        add_vae_conv(bad_vae2, &nbv2, "decoder.conv_in", 4, 4, 3);
+        add_vae_resblock(bad_vae2, &nbv2, "decoder.mid.block_1", 4, 4);
+        add_vae_gn(bad_vae2, &nbv2, "decoder.mid.attn_1.norm", 4);
+        add_vae_conv(bad_vae2, &nbv2, "decoder.mid.attn_1.q", 4, 4, 1);
+        add_vae_conv(bad_vae2, &nbv2, "decoder.mid.attn_1.k", 4, 4, 1);
+        add_vae_conv(bad_vae2, &nbv2, "decoder.mid.attn_1.v", 4, 4, 1);
+        add_vae_conv(bad_vae2, &nbv2, "decoder.mid.attn_1.proj_out", 4, 4, 1);
+        add_vae_resblock(bad_vae2, &nbv2, "decoder.mid.block_2", 4, 4);
+        for (int lv = 3; lv >= 0; lv--) {
+            for (int b = 0; b < 2; b++) {
+                char bp[128]; snprintf(bp, sizeof(bp), "decoder.up.%d.block.%d", lv, b);
+                add_vae_resblock(bad_vae2, &nbv2, bp, 4, 4);
+            }
+            if (lv != 0) {
+                char up[128]; snprintf(up, sizeof(up), "decoder.up.%d.upsample.conv", lv);
+                add_vae_conv(bad_vae2, &nbv2, up, 4, 4, 3);
+            }
+        }
+        add_vae_gn(bad_vae2, &nbv2, "decoder.norm_out", 4);
+        add_vae_conv(bad_vae2, &nbv2, "decoder.conv_out", 3, 4, 3);
+        add_st_f32(bad_vae2, &nbv2, "bn.running_mean", 1, 16, 0, 0, 0, 0.01f, 0.0f);
+        add_st_f32(bad_vae2, &nbv2, "bn.running_var", 1, 16, 0, 0, 0, -1.0f, 0.0f);
+        write_st_file(bad_vae_path, bad_vae2, nbv2);
+        err[0] = '\0';
+        CHECK(tripi_i4_vae_load(bad_vae_path, &vcfg, 1, err, sizeof(err)) == NULL,
+              "P1: negative VAE BN variance must be rejected");
+        CHECK(strstr(err, "invalid VAE batch-norm stats") != NULL, "negative BN var msg: %s", err);
     }
 
     printf("[PASS] test_ideogram4_e2e\n");

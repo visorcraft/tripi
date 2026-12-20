@@ -3,7 +3,7 @@
  *
  * Compile & run:
  *   cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
- *      -I csrc tests/host/test_ideogram4.c csrc/tripi_ideogram4.c csrc/tripi_png.c \
+ *      -I csrc tests/host/test_ideogram4.c csrc/tripi_ideogram4.c csrc/tripi_png.c csrc/tripi_json.c \
  *      -lm -lpthread -o /tmp/test_ideogram4 && /tmp/test_ideogram4
  */
 #include "tripi_ideogram4.h"
@@ -15,6 +15,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static int g_pass = 0;
 
@@ -619,6 +621,229 @@ static void test_undersized_tensor_rejection(void) {
     g_pass++;
 }
 
+static uint32_t i4_test_lcg(uint32_t *s) {
+    *s = (*s) * 1664525u + 1013904223u;
+    return (*s) >> 16;
+}
+
+static void st_add(StEntry *arr, int *cnt, const char *name, const char *dtype,
+                   int nd, const uint64_t *dims, const void *src, size_t nbytes) {
+    StEntry *e = &arr[(*cnt)++];
+    snprintf(e->name, sizeof(e->name), "%s", name);
+    snprintf(e->dtype, sizeof(e->dtype), "%s", dtype);
+    e->ndims = nd;
+    e->dims[0] = nd > 0 ? dims[0] : 0;
+    e->dims[1] = nd > 1 ? dims[1] : 0;
+    e->nbytes = nbytes;
+    e->data = (uint8_t *)malloc(nbytes);
+    memcpy(e->data, src, nbytes);
+}
+
+static void test_cross_component_geometry_and_split_qkv_parity(void) {
+    /* 1. Cross-component latent geometry mismatch rejected in config_from_dir & pipeline_load */
+    char dir[256];
+    snprintf(dir, sizeof(dir), "/tmp/test_i4_geom_%d", (int)getpid());
+    char d_tr[300], d_vae[300], p_tr[320], p_vae[320];
+    snprintf(d_tr, sizeof(d_tr), "%s/transformer", dir);
+    snprintf(d_vae, sizeof(d_vae), "%s/vae", dir);
+    snprintf(p_tr, sizeof(p_tr), "%s/config.json", d_tr);
+    snprintf(p_vae, sizeof(p_vae), "%s/config.json", d_vae);
+    (void)mkdir(dir, 0755);
+    (void)mkdir(d_tr, 0755);
+    (void)mkdir(d_vae, 0755);
+
+    FILE *f = fopen(p_tr, "wb");
+    CHECK(f != NULL, "write transformer/config.json");
+    fprintf(f, "{\"in_channels\":128,\"patch_size\":2}\n");
+    fclose(f);
+    f = fopen(p_vae, "wb");
+    CHECK(f != NULL, "write mismatched vae/config.json");
+    fprintf(f, "{\"latent_channels\":16,\"in_channels\":3}\n");
+    fclose(f);
+
+    TriPiIdeogram4Config bad_cfg;
+    CHECK(tripi_i4_config_from_dir(dir, &bad_cfg) != 0,
+          "P0: mismatched DiT in_channels=128 vs VAE latent_channels=16*2^2=64 must fail config_from_dir");
+    char err[256] = {0};
+    CHECK(tripi_i4_pipeline_load(dir, NULL, 1, err, sizeof(err)) == NULL,
+          "P0: pipeline_load must reject mismatched merged config");
+    CHECK(strstr(err, "latent channel mismatch") != NULL, "P0 mismatch error");
+
+    TriPiIdeogram4Config caller_bad;
+    tripi_i4_config_default(&caller_bad);
+    caller_bad.in_channels = 64;
+    caller_bad.ae_channels = 32;
+    caller_bad.patch_size  = 2;
+    err[0] = '\0';
+    CHECK(tripi_i4_pipeline_load(dir, &caller_bad, 1, err, sizeof(err)) == NULL,
+          "P0: pipeline_load must reject caller-supplied invalid latent geometry");
+    CHECK(strstr(err, "latent channel mismatch") != NULL, "P0 caller mismatch error");
+
+    remove(p_tr); remove(p_vae); rmdir(d_tr); rmdir(d_vae); rmdir(dir);
+
+    /* 2. Fused vs Split QKV numerical equivalence on identical weights */
+    TriPiIdeogram4Config cfg;
+    tripi_i4_config_default(&cfg);
+    cfg.emb_dim = 16; cfg.num_layers = 1; cfg.num_heads = 2;
+    cfg.intermediate_size = 32; cfg.adaln_dim = 8;
+    cfg.ae_channels = 2; cfg.patch_size = 2; cfg.in_channels = 8;
+    cfg.llm_features_dim = 16;
+    cfg.mrope_section[0] = 2; cfg.mrope_section[1] = 1; cfg.mrope_section[2] = 1;
+
+    StEntry fused[40], split[48];
+    int nf = 0, ns = 0;
+    uint32_t seed = 0xCAFEBABEu;
+    const char *common_lin[][2] = {
+        { "input_proj", NULL }, { "llm_cond_proj", NULL }, { "t_embedding.mlp_in", NULL },
+        { "t_embedding.mlp_out", NULL }, { "adaln_proj", NULL },
+        { "final_layer.adaln_modulation", NULL }, { "final_layer.linear", NULL }
+    };
+    const int common_dims[][2] = {
+        { 16, 8 }, { 16, 16 }, { 16, 16 }, { 16, 16 }, { 8, 16 }, { 16, 8 }, { 8, 16 }
+    };
+    const bool common_bias[] = { true, true, true, true, true, true, true };
+    for (int i = 0; i < 7; i++) {
+        int r = common_dims[i][0], c = common_dims[i][1];
+        float *w = (float *)malloc((size_t)(r * c) * sizeof(float));
+        for (int k = 0; k < r * c; k++) w[k] = (float)((int)(i4_test_lcg(&seed) % 100) - 50) * 0.01f;
+        char nw[128]; snprintf(nw, sizeof(nw), "%s.weight", common_lin[i][0]);
+        uint64_t d2[2] = { (uint64_t)r, (uint64_t)c };
+        st_add(fused, &nf, nw, "F32", 2, d2, w, (size_t)(r * c) * sizeof(float));
+        st_add(split, &ns, nw, "F32", 2, d2, w, (size_t)(r * c) * sizeof(float));
+        free(w);
+        if (common_bias[i]) {
+            float *b = (float *)calloc((size_t)r, sizeof(float));
+            char nb[128]; snprintf(nb, sizeof(nb), "%s.bias", common_lin[i][0]);
+            uint64_t d1[1] = { (uint64_t)r };
+            st_add(fused, &nf, nb, "F32", 1, d1, b, (size_t)r * sizeof(float));
+            st_add(split, &ns, nb, "F32", 1, d1, b, (size_t)r * sizeof(float));
+            free(b);
+        }
+    }
+    /* Shared vectors */
+    {
+        float v16[16]; for (int i = 0; i < 16; i++) v16[i] = 1.0f;
+        float e2[32];  for (int i = 0; i < 32; i++) e2[i] = 0.05f * (float)(i % 5);
+        uint64_t d1[1] = { 16 }, d2[2] = { 2, 16 };
+        st_add(fused, &nf, "llm_cond_norm.weight", "F32", 1, d1, v16, sizeof(v16));
+        st_add(split, &ns, "llm_cond_norm.weight", "F32", 1, d1, v16, sizeof(v16));
+        st_add(fused, &nf, "embed_image_indicator.weight", "F32", 2, d2, e2, sizeof(e2));
+        st_add(split, &ns, "embed_image_indicator.weight", "F32", 2, d2, e2, sizeof(e2));
+
+        const char *lnames[] = {
+            "layers.0.attention_norm1.weight", "layers.0.attention_norm2.weight",
+            "layers.0.ffn_norm1.weight", "layers.0.ffn_norm2.weight"
+        };
+        for (int i = 0; i < 4; i++) {
+            st_add(fused, &nf, lnames[i], "F32", 1, d1, v16, sizeof(v16));
+            st_add(split, &ns, lnames[i], "F32", 1, d1, v16, sizeof(v16));
+        }
+        uint64_t dhd[1] = { 8 };
+        float v8[8]; for (int i = 0; i < 8; i++) v8[i] = 1.0f;
+        st_add(fused, &nf, "layers.0.attention.norm_q.weight", "F32", 1, dhd, v8, sizeof(v8));
+        st_add(fused, &nf, "layers.0.attention.norm_k.weight", "F32", 1, dhd, v8, sizeof(v8));
+        st_add(split, &ns, "layers.0.attention.norm_q.weight", "F32", 1, dhd, v8, sizeof(v8));
+        st_add(split, &ns, "layers.0.attention.norm_k.weight", "F32", 1, dhd, v8, sizeof(v8));
+    }
+    /* Identical QKV weights: fused [48, 16] vs split to_q/to_k/to_v [16, 16] each */
+    {
+        float qkv[48 * 16];
+        for (int i = 0; i < 48 * 16; i++) qkv[i] = (float)((int)(i4_test_lcg(&seed) % 100) - 50) * 0.01f;
+        uint64_t df[2] = { 48, 16 }, ds[2] = { 16, 16 };
+        st_add(fused, &nf, "layers.0.attention.qkv.weight", "F32", 2, df, qkv, sizeof(qkv));
+        st_add(split, &ns, "layers.0.attention.to_q.weight", "F32", 2, ds, qkv, 16 * 16 * sizeof(float));
+        st_add(split, &ns, "layers.0.attention.to_k.weight", "F32", 2, ds, qkv + 16 * 16, 16 * 16 * sizeof(float));
+        st_add(split, &ns, "layers.0.attention.to_v.weight", "F32", 2, ds, qkv + 32 * 16, 16 * 16 * sizeof(float));
+
+        float o_w[16 * 16];
+        for (int i = 0; i < 16 * 16; i++) o_w[i] = (float)((int)(i4_test_lcg(&seed) % 100) - 50) * 0.01f;
+        st_add(fused, &nf, "layers.0.attention.o.weight", "F32", 2, ds, o_w, sizeof(o_w));
+        st_add(split, &ns, "layers.0.attention.to_out.0.weight", "F32", 2, ds, o_w, sizeof(o_w));
+
+        float ada[64 * 8], adab[64];
+        for (int i = 0; i < 64 * 8; i++) ada[i] = (float)((int)(i4_test_lcg(&seed) % 100) - 50) * 0.01f;
+        memset(adab, 0, sizeof(adab));
+        uint64_t da[2] = { 64, 8 }, dab[1] = { 64 };
+        st_add(fused, &nf, "layers.0.adaln_modulation.weight", "F32", 2, da, ada, sizeof(ada));
+        st_add(fused, &nf, "layers.0.adaln_modulation.bias",   "F32", 1, dab, adab, sizeof(adab));
+        st_add(split, &ns, "layers.0.adaln_modulation.weight", "F32", 2, da, ada, sizeof(ada));
+        st_add(split, &ns, "layers.0.adaln_modulation.bias",   "F32", 1, dab, adab, sizeof(adab));
+
+        float w1[32 * 16], w3[32 * 16], w2[16 * 32];
+        for (int i = 0; i < 32 * 16; i++) {
+            w1[i] = (float)((int)(i4_test_lcg(&seed) % 100) - 50) * 0.01f;
+            w3[i] = (float)((int)(i4_test_lcg(&seed) % 100) - 50) * 0.01f;
+            w2[i] = (float)((int)(i4_test_lcg(&seed) % 100) - 50) * 0.01f;
+        }
+        uint64_t d32[2] = { 32, 16 }, d16[2] = { 16, 32 };
+        st_add(fused, &nf, "layers.0.feed_forward.w1.weight", "F32", 2, d32, w1, sizeof(w1));
+        st_add(fused, &nf, "layers.0.feed_forward.w3.weight", "F32", 2, d32, w3, sizeof(w3));
+        st_add(fused, &nf, "layers.0.feed_forward.w2.weight", "F32", 2, d16, w2, sizeof(w2));
+        st_add(split, &ns, "layers.0.feed_forward.w1.weight", "F32", 2, d32, w1, sizeof(w1));
+        st_add(split, &ns, "layers.0.feed_forward.w3.weight", "F32", 2, d32, w3, sizeof(w3));
+        st_add(split, &ns, "layers.0.feed_forward.w2.weight", "F32", 2, d16, w2, sizeof(w2));
+    }
+
+    char pf[256], ps[256];
+    snprintf(pf, sizeof(pf), "/tmp/test_i4_fused_%d.safetensors", (int)getpid());
+    snprintf(ps, sizeof(ps), "/tmp/test_i4_split_%d.safetensors", (int)getpid());
+    StEntry *arrs[2] = { fused, split };
+    int cnts[2] = { nf, ns };
+    const char *paths[2] = { pf, ps };
+    for (int k = 0; k < 2; k++) {
+        char hdr[16384];
+        size_t hp = 0, doff = 0;
+        hp += (size_t)snprintf(hdr + hp, sizeof(hdr) - hp, "{");
+        for (int i = 0; i < cnts[k]; i++) {
+            StEntry *e = &arrs[k][i];
+            hp += (size_t)snprintf(hdr + hp, sizeof(hdr) - hp, "%s\"%s\":{\"dtype\":\"%s\",\"shape\":[",
+                                   i ? "," : "", e->name, e->dtype);
+            for (int d = 0; d < e->ndims; d++) {
+                hp += (size_t)snprintf(hdr + hp, sizeof(hdr) - hp, "%s%llu", d ? "," : "", (unsigned long long)e->dims[d]);
+            }
+            hp += (size_t)snprintf(hdr + hp, sizeof(hdr) - hp, "],\"data_offsets\":[%zu,%zu]}", doff, doff + e->nbytes);
+            doff += e->nbytes;
+        }
+        hp += (size_t)snprintf(hdr + hp, sizeof(hdr) - hp, "}");
+        FILE *fp = fopen(paths[k], "wb");
+        CHECK(fp != NULL, "open fused/split safetensors");
+        uint64_t hl = (uint64_t)hp;
+        CHECK(fwrite(&hl, 8, 1, fp) == 1 && fwrite(hdr, 1, hp, fp) == hp, "write hdr");
+        for (int i = 0; i < cnts[k]; i++) {
+            CHECK(fwrite(arrs[k][i].data, 1, arrs[k][i].nbytes, fp) == arrs[k][i].nbytes, "write data");
+            free(arrs[k][i].data);
+        }
+        fclose(fp);
+    }
+
+    TriPiIdeogram4Dit *df = tripi_i4_dit_load(pf, &cfg, 2, err, sizeof(err));
+    TriPiIdeogram4Dit *ds = tripi_i4_dit_load(ps, &cfg, 2, err, sizeof(err));
+    remove(pf); remove(ps);
+    CHECK(df != NULL && ds != NULL, "load fused and split QKV DiTs");
+
+    int32_t pos[3 * 3] = { 0,0,0,  65536,65536,65536,  65536,65536,65537 };
+    int32_t seg[3] = { 1, 1, 1 };
+    int32_t ind[3] = { TRIPI_I4_INDICATOR_LLM, TRIPI_I4_INDICATOR_IMAGE, TRIPI_I4_INDICATOR_IMAGE };
+    float llm[3 * 16] = { 0 }, x[3 * 8] = { 0 }, out_f[3 * 8] = { 0 }, out_s[3 * 8] = { 0 };
+    for (int i = 0; i < 16; i++) llm[i] = 0.25f * (float)(i + 1) * 0.1f;
+    for (int i = 8; i < 24; i++) x[i] = 0.5f * (float)(i % 7) * 0.1f;
+
+    CHECK(tripi_i4_dit_forward(df, llm, x, 3, 0.4f, pos, seg, ind, out_f) == 0, "fused forward");
+    CHECK(tripi_i4_dit_forward(ds, llm, x, 3, 0.4f, pos, seg, ind, out_s) == 0, "split forward");
+    float max_diff = 0.0f;
+    for (int i = 0; i < 24; i++) {
+        CHECK(isfinite(out_f[i]) && isfinite(out_s[i]), "fused and split QKV outputs finite");
+        float d = fabsf(out_f[i] - out_s[i]);
+        if (d > max_diff) max_diff = d;
+    }
+    CHECK(max_diff < 1e-5f, "fused vs split QKV numerical parity");
+    tripi_i4_dit_free(df);
+    tripi_i4_dit_free(ds);
+
+    printf("[PASS] test_cross_component_geometry_and_split_qkv_parity\n");
+    g_pass++;
+}
+
 int main(void) {
     test_fp8_and_nf4_dequant();
     test_qwen3_13layer_concat();
@@ -629,6 +854,7 @@ int main(void) {
     test_end_to_end_mini_pipeline_and_png();
     test_safetensors_fp8_nf4_loader();
     test_undersized_tensor_rejection();
+    test_cross_component_geometry_and_split_qkv_parity();
     printf("\nAll %d Ideogram 4 unit tests PASSED.\n", g_pass);
     return 0;
 }

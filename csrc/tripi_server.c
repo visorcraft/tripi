@@ -1189,8 +1189,8 @@ static void handle_images_generations(ServerState *srv, int fd, const HttpReq *r
         pthread_mutex_lock(&srv->stat_mu);
         srv->req_err++;
         pthread_mutex_unlock(&srv->stat_mu);
-        if (strstr(err, "requires Qwen3-VL") != NULL || strstr(err, "tokenizer") != NULL) {
-            send_http_error(fd, 501, "Not Implemented", err);
+        if (rc == TRIPI_I4_ERR_UNSUPPORTED) {
+            send_http_error(fd, 501, "Not Implemented", err[0] ? err : "required image conditioning assets unavailable");
         } else {
             send_http_error(fd, 500, "Internal Server Error", err[0] ? err : "image generation failed");
         }

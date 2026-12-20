@@ -63,6 +63,6 @@ All three variants ship under **Apache 2.0** (Qwen3.5 base) with dedicated visio
 
 - **Prefer `mmproj-Q8_0.gguf` on CIX P1:** Cuts ViT memory footprint ~2x vs `BF16` (`~340 MiB` on 2B/4B, `~465 MiB` on 9B) and uses TriPi's native ARMv9.2 `Q8_0 x Q8_0` NEON kernels (`vis_linear`) with optional Mali-G720 GPU row-split offload (`--vision-gpu-frac 0.24`).
 - **Built-in MTP on 4B & 9B:** Use `Ternary-Bonsai-2-{4B,9B}-PQ2_0-MTP-Q8_0.gguf` for zero-extra-RAM greedy speculative decoding alongside vision prefill.
-- **Verified CIX P1 Board Measurements (`agent-orange`, `8x Cortex-A720`, `384x384` geometric-shapes PNG, `mmproj-Q8_0`):**
+- **Verified CIX P1 Board Measurements (`32 GB CIX P1`, `8x Cortex-A720`, `384x384` geometric-shapes PNG, `mmproj-Q8_0`):**
   - **Bonsai 2 2B (`Ternary-Bonsai-2-2B-PQ2_0.gguf` + `mmproj-Q8_0`, `0.88 GB`):** `tripi-cli` `load=88.1 ms`, ViT encode `11.22 s` (`606` tokens), **`pp=237.02 tok/s`**, **`dec=52.81 tok/s`**, `rss=1204.7 MiB` (accurately identified red circle, blue square, green rectangle on white background).
   - **Bonsai 2 4B (`Ternary-Bonsai-2-4B-PQ2_0-MTP-Q8_0.gguf` + `mmproj-Q8_0`, `1.64 GB`):** `tripi-cli` `load=110.0 ms`, ViT encode `11.07 s` (`606` tokens), **`pp=89.02 tok/s`**, **`dec=25.17 tok/s`**, `rss=1921.7 MiB`; `tripi-server` (`/v1/chat/completions`, `multimodal_ready=true, has_mtp=true`) `wall=18.42 s` (`601` prompt / `40` completion tokens, exact 3-shape identification).

@@ -1915,6 +1915,8 @@ static int run_paired_ab(const char *self_exe, const char *paired_arg, const cha
     /* 1. A/A noise calibration on target_a (each block = 2 fresh-process A runs -> 1 A/A pair) */
     double aa_diffs[32];
     int n_aa = 0;
+    bool prompt_hash_match = true;
+    char ref_hash[TRIPI_SHA256_HEX] = { 0 };
     for (int b = 0; b < aa_blocks; b++) {
         char *j0 = NULL, *j1 = NULL;
         PairedSample s0, s1;
@@ -1927,6 +1929,13 @@ static int run_paired_ab(const char *self_exe, const char *paired_arg, const cha
         if (!ok0 || !ok1) {
             fprintf(stderr, "[paired-ab] ERR A/A calibration block %d failed for '%s'\n", b, target_a);
             return 1;
+        }
+        if (!s0.prompt_hash[0] || !s1.prompt_hash[0] || strcmp(s0.prompt_hash, s1.prompt_hash) != 0) {
+            prompt_hash_match = false;
+        } else if (!ref_hash[0]) {
+            snprintf(ref_hash, sizeof(ref_hash), "%s", s0.prompt_hash);
+        } else if (strcmp(ref_hash, s0.prompt_hash) != 0) {
+            prompt_hash_match = false;
         }
         aa_diffs[n_aa++] = (s1.tg_med_tps - s0.tg_med_tps) / s0.tg_med_tps * 100.0;
     }
@@ -1953,8 +1962,6 @@ static int run_paired_ab(const char *self_exe, const char *paired_arg, const cha
     double a_tps_arr[32], b_tps_arr[32];
     double d_ph_tot = 0.0, d_ph_dr = 0.0, d_ph_vr = 0.0, d_ph_rb = 0.0, d_ph_io = 0.0;
     int n_ab = 0;
-    bool prompt_hash_match = true;
-    char ref_hash[TRIPI_SHA256_HEX] = { 0 };
 
     for (int b = 0; b < ab_blocks; b++) {
         /* Order: even block -> A, B, B, A (pairs: (0,1) and (3,2)); odd block -> B, A, A, B (pairs: (1,0) and (2,3)) */
@@ -1971,8 +1978,13 @@ static int run_paired_ab(const char *self_exe, const char *paired_arg, const cha
                 fprintf(stderr, "[paired-ab] ERR block %d slot %d (%s) failed\n", b, s, tid);
                 return 1;
             }
-            if (!ref_hash[0]) snprintf(ref_hash, sizeof(ref_hash), "%s", slots[s].prompt_hash);
-            else if (strcmp(ref_hash, slots[s].prompt_hash) != 0) prompt_hash_match = false;
+            if (!slots[s].prompt_hash[0]) {
+                prompt_hash_match = false;
+            } else if (!ref_hash[0]) {
+                snprintf(ref_hash, sizeof(ref_hash), "%s", slots[s].prompt_hash);
+            } else if (strcmp(ref_hash, slots[s].prompt_hash) != 0) {
+                prompt_hash_match = false;
+            }
         }
         const int pa[2] = { (b & 1) ? 1 : 0, (b & 1) ? 2 : 3 };
         const int pb[2] = { (b & 1) ? 0 : 1, (b & 1) ? 3 : 2 };
@@ -2021,6 +2033,7 @@ static int run_paired_ab(const char *self_exe, const char *paired_arg, const cha
     double ci_hi = mean_pct + half_ci;
     double med_pct = median_dbl(ab_diffs, n_ab);
 
+    if (!ref_hash[0]) prompt_hash_match = false;
     const char *verdict = "inconclusive";
     if (!prompt_hash_match) {
         verdict = "invalid_prompt_mismatch";
@@ -2033,9 +2046,9 @@ static int run_paired_ab(const char *self_exe, const char *paired_arg, const cha
     fprintf(stderr,
             "[paired-ab] A=%s (%.2f tok/s) vs B=%s (%.2f tok/s) | pairs=%d (ABBA/BAAB) | "
             "diff=%+.2f%% (med=%+.2f%%, 95%% CI [%+.2f%%, %+.2f%%]) | "
-            "A/A noise_sd=%.2f%% thresh=%.2f%% | verdict=%s\n",
+            "A/A pairs=%d noise_sd=%.2f%% thresh=%.2f%% | verdict=%s\n",
             target_a, mean_a, target_b, mean_b, n_ab, mean_pct, med_pct, ci_lo, ci_hi,
-            aa_sd, noise_thresh_pct, verdict);
+            n_aa, aa_sd, noise_thresh_pct, verdict);
 
     TriPiJsonBuf jb;
     tripi_jb_init(&jb, 4096);
@@ -2151,7 +2164,7 @@ int main(int argc, char **argv) {
     int runs             = 3;
     int n_prompt         = 512;
     int ab_blocks        = 2;
-    int aa_blocks        = 1;
+    int aa_blocks        = 3;
     bool include_stream  = false;
     bool geomean         = false;
     bool in_process      = false;

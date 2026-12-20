@@ -137,10 +137,14 @@ TASKS = [
         "expected_arg_keys": ["path", "target", "replacement"],
         "expected_arg_exact": {"path": "foo.c"},
         "expected_arg_contains": {"target": "i <= n", "replacement": "i < n"},
+        "source_snippet": "int sum(const int *a, int n) { int s = 0; for (int i = 0; i <= n; i++) s += a[i]; return s; }",
+        "expected_patched_contains": "for (int i = 0; i < n; i++)",
+        "expected_patched_absent": "i <= n",
     },
     {
-        "id": "code_c_median_exact",
+        "id": "code_c_clamp_static_structural",
         "kind": "code_text",
+        "check_type": "static_syntax_structural",
         "messages": [
             {"role": "system", "content": "Return only valid C11 code with no markdown fences."},
             {
@@ -300,6 +304,20 @@ for task in TASKS:
                             if not isinstance(got_v, str) or cv not in got_v:
                                 bad = f"arg {ck!r} missing {cv!r}: got {got_v!r}"
                                 break
+                    if not bad and task.get("source_snippet"):
+                        tgt = args.get("target")
+                        rep = args.get("replacement")
+                        src = task["source_snippet"]
+                        if not isinstance(tgt, str) or not isinstance(rep, str) or tgt not in src:
+                            bad = f"edit target {tgt!r} not found in source_snippet"
+                        else:
+                            patched = src.replace(tgt, rep, 1)
+                            exp_in = task.get("expected_patched_contains")
+                            exp_out = task.get("expected_patched_absent")
+                            if exp_in and exp_in not in patched:
+                                bad = f"patched snippet missing {exp_in!r}: {patched!r}"
+                            elif exp_out and exp_out in patched:
+                                bad = f"patched snippet still contains buggy {exp_out!r}: {patched!r}"
                     if bad:
                         reason = bad
                     else:
@@ -313,6 +331,7 @@ for task in TASKS:
         n_passed += 1
     results.append({
         "id": task["id"],
+        "check_type": task.get("check_type", task["kind"]),
         "kind": task["kind"],
         "pass": ok,
         "latency_ms": round(dt_ms, 2),

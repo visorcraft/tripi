@@ -114,7 +114,7 @@ Use `tripi_nh_format_chat()` to format prompts (with `enable_thinking=true/false
 
 ## Verified CIX P1 Board Measurements (`Q4_K_M`, 22.83 GiB)
 
-Verified end-to-end on Orange Pi 6 Plus (`CIX P1`, `8x Cortex-A720`, `32 GB LPDDR5`) against `Cha0tikdxv/Nemotron-Labs-Cascade-3-30B-A3B-Q4_K_M-GGUF` (`24,515,137,440 B`, SHA-256 `b19cc414...`):
+Verified end-to-end on a 32 GB CIX P1 (`Sky1`, `8x Cortex-A720`, `32 GB LPDDR5`) against `Cha0tikdxv/Nemotron-Labs-Cascade-3-30B-A3B-Q4_K_M-GGUF` (`24,515,137,440 B`, SHA-256 `b19cc414...`):
 
 - **`tripi-bench --filter nemotron-cascade-3-30b-a3b-cpu-plain --prompt-tokens 64`:** `load=106.2 ms`, **`pp64=2.44 tok/s`**, **`tg128=2.31 tok/s`** (`itl_p50=418.81 ms`, `p99=545.28 ms`), `kv=73.12 MiB`, `rss=18,283 MiB` (`17.85 GiB`), `41.0°C`.
 - **`tripi-cli --chat` & `tripi-server` (`/v1/chat/completions`):** Coherent multi-sentence generation (`arch=nemotron_h_moe`, `effective_nl=52`) with `<think>` reasoning cleanly parsed into `reasoning_content`.

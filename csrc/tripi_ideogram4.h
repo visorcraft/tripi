@@ -50,6 +50,10 @@ extern "C" {
 #define TRIPI_I4_INDICATOR_LLM            3
 #define TRIPI_I4_IMAGE_POSITION_OFFSET    65536
 
+/* Typed status code returned when required runtime assets (e.g. text encoder /
+ * tokenizer) are unavailable and synthetic conditioning is not enabled. */
+#define TRIPI_I4_ERR_UNSUPPORTED          (-2)
+
 /* Qwen3-VL-8B-Instruct intermediate layers tapped for conditioning. */
 extern const int TRIPI_I4_QWEN3_VL_LAYERS[TRIPI_I4_NUM_ACTIVATION_LAYERS];
 

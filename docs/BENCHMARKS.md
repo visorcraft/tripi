@@ -4,7 +4,22 @@
 
 Compare [EcoSlop-9B](#ecoslop-9b-ecogptdualdet-v3-9b-ai-detector--universal-runtime-lora), [SuperMuse Glimmer 1.5](#supermuse-glimmer-15-52l-q4_k_m--50l-vit-vision--3-way-npu--dflash-2), [Anima-Gem-2.9B](#anima-gem-29b-40l-cosmos-dit-text-to-image--zhouyi-v3-tnpu0005--wan-21-bfmmla-vae), [Muse Glimmer 1.5 30B](#muse-glimmer-15-30b-52l-31-swarope--fullnope--3-way-npu--dflash-2), [pixelLM-10M](#pixellm-10m-1030m-tokenizer-free-byte-level-looped-video-dit-x-pixelomni-safetensors), [SmolSwarm-9B](#smolswarm-9b-32l-gdn-31--gated-full-attn--vision--b4-batched), the [Six-Model Expansion Scoreboard](#six-model-expansion-scoreboard-quokka-40b-nanbeige43-lfm3-nemotron-bolt-e4b-flung-8b-zaya15), [Roadmap Final Fleet Comparison (`v1.0.0 -> v1.1.0`)](#roadmap-final-fleet-comparison-v100-to-v110), [Sabi-Noema-1.5 LoopRes 96L](#sabi-noema-15-27b-loopres-r2-96-effective-layers), the [Pure-C v1.0.0 Full 5-Complex 15-model scoreboard](#pure-c-v100-full-5-complex-15-model-scoreboard-preserved-baseline), and the [Bonsai 2.5 27B vs Loyal 6GB head-to-head](#prismml-bonsai-25-27b-vs-loyal-ai-loyal-6gb) with the [reference 13-model llama.cpp comparison](#reference-13-model-llamacpp-comparison), then check [Gemma against LiteRT-LM](#gemma-4-e2b-versus-google-litert-lm), [27B dense models](#cooperative-inference-on-27b-dense-models) or [two concurrent agents](#two-concurrent-agents). Separate experiments use different prompts and configurations, so their rates can differ from the headline run.
 
-All measurements below were collected on a 32 GB CIX P1 (Sky1 / CD8180) system (Orange Pi 6 Plus reference board) with `./scripts/perf_mode.sh on`. For models larger than RAM, see [NVMe streaming](NVME_STREAMING.md). For long prompts, see [RULER 128K](LONG_CONTEXT_AND_RECALL.md).
+All measurements below were collected on a 32 GB CIX P1 (Sky1 / CD8180) system (Orange Pi 6 Plus reference board) with `./scripts/perf_mode.sh on`. For models larger than RAM, see [NVMe streaming](NVME_STREAMING.md). For long prompts, see [RULER 128K](LONG_CONTEXT_AND_RECALL.md). For statistically rigorous fresh-process A/B comparisons with interleaved ABBA/BAAB ordering, default 3-pair A/A noise calibration, 95% Student-t CI, and phase breakdown, run `./build/tripi-bench --paired-ab <target> --env-a "..." --env-b "..."`.
+
+## `v1.9.0` Additions (Bonsai 2 Vision, Cascade-3, Ideogram 4 NF4, & Efficiency Wins)
+
+Measured on 32 GB CIX P1 (`Sky1`, `8x Cortex-A720`, `32 GB LPDDR5`) against real checkpoints:
+
+| Model / Optimization | Measured Result (`CIX P1`) | Notes |
+| :--- | :--- | :--- |
+| [**Bonsai 2 2B Vision**](models/bonsai-2-vision.md) (`PQ2_0` + `mmproj-Q8_0`) | **`237.02 pp`** / **`52.81 tg`** (`11.22 s` ViT, `1,204.7 MiB` RSS) | `384x384` PNG (`606` tokens), exact 3-shape ID |
+| [**Bonsai 2 4B Vision**](models/bonsai-2-vision.md) (`PQ2_0-MTP` + `mmproj-Q8_0`) | **`89.02 pp`** / **`25.17 tg`** (`11.07 s` ViT, `1,921.7 MiB` RSS) | OpenAI `/v1/chat/completions` & CLI verified |
+| [**NVIDIA Nemotron-Labs-Cascade-3-30B-A3B**](models/nemotron-cascade-3-30b-a3b.md) (`Q4_K_M`, 52L) | **`2.44 pp64`** / **`2.31 tg128`** (`17.85 GiB` RSS, `73.12 MiB` KV) | Native Mamba-2 + ReLU² MoE + GQA, `<think>` parsed |
+| [**Ideogram 4 NF4**](models/ideogram-4.md) (`9.3B` DiT + FLUX.2 VAE) | **`196,947 B`** `256x256` RGB8 PNG (`10.5 GB` RSS, `0` swap) | `~18 s` streaming Qwen3-VL-8B + `158.7 s/step` DiT + `97.1 s` VAE |
+| **W1 Speculation Auto-Gate** (`TRIPI_SPEC_GATE=1`) | **`+21.4%`** Qwen3-30B-A3B / **`+15.6%`** Nemotron Bolt E4B | Measured committed-token governor, 100% lossless |
+| **W2 Placement + W3b NPU DAG Pipelining** | **`+9.1%`** Muse Glimmer 1.5 | Explicit phase placement + multi-job NPU DAG |
+| **W10 Cost-Aware Streaming Admission** | **`+1.2%`** throughput / **`-759 MiB` RSS** on `gpt-oss-120b` | Unbiased conditional prefetch + measured exposed I/O |
+| **R3 LTO + PGO Build Target** | **`+5.9%`** decode / **`+26.8%`** prefill / **`-49.4%` `.text`** | Compiler profile-guided optimization on ARMv9.2 |
 
 ## EcoSlop-9B (`ecogpt/dualdet-v3-9b` AI Detector + Universal Runtime LoRA)
 

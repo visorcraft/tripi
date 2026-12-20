@@ -884,6 +884,10 @@ int tripi_engine_generate_embeds_handoff(
     memset(&ple0, 0, sizeof(ple0));
     if (eng->stream_store) tripi_stream_get_stats(eng->stream_store, &strm0);
     if (eng->ple_store)    tripi_stream_get_stats(eng->ple_store, &ple0);
+    double dec_npu_wait0 = eng->run_npu_exposed_wait_s;
+    TriPiDense27BStats d27_dec0;
+    memset(&d27_dec0, 0, sizeof(d27_dec0));
+    if (eng->dense27b_runner) tripi_dense27b_stats(eng->dense27b_runner, &d27_dec0);
     /* Speculation auto-gate: TRIPI_SPEC_GATE is read once per call ("0" = always-on for the five non-PLD
      * strategies); short generations keep the always-on behaviour as well. The controller lives on the stack
      * for this call and its counters are folded into eng->spec_gate after the decode loop. */
@@ -1105,7 +1109,9 @@ int tripi_engine_generate_embeds_handoff(
             if (spec_gate) {
                 double pass_ms = (tripi_eng_now_sec() - t_pass0) * 1e3;
                 if (spec_econ.adaptive_k) {
-                    tripi_spec_econ_note_width_pass(&spec_econ, step_k, pass_ms, a_commit);
+                    if (max_vd == step_k) {
+                        tripi_spec_econ_note_width_pass(&spec_econ, step_k, pass_ms, a_commit);
+                    }
                     ph_eff_k = tripi_spec_econ_active_k(&spec_econ);
                 } else {
                     tripi_spec_econ_note_pass(&spec_econ, pass_ms, a_commit);
@@ -1291,12 +1297,26 @@ int tripi_engine_generate_embeds_handoff(
                 float cval[8], gmax[8], cmax[8];
                 int32_t cid[8], gid[8], cidl[8];
                 double gms = 0, cms = 0;
-                for (int i = 0; i < m_ver; i++) { cval[i] = -3.4e38f; cid[i] = -1; }
+                for (int i = 0; i < m_ver; i++) {
+                    cval[i] = -3.4e38f; cid[i] = -1;
+                    gmax[i] = -3.4e38f; gid[i] = -1;
+                }
                 if (eng->gpu_head.cpu_r0 < eng->gpu_head.cpu_r1) {
                     tripi_v2_q4_head_batch_slice(h_all, m_ver, eng->gpu_head.cpu_r0, eng->gpu_head.cpu_r1, cval, cid);
                 }
                 eng->gpu_head.head_wait(m_ver, gmax, gid, cmax, cidl, &gms, &cms);
-                for (int i = 0; i < m_ver; i++) g_ids[i] = (cid[i] < 0 || gmax[i] > cval[i]) ? gid[i] : cid[i];
+                bool gpu_failed = false;
+                for (int i = 0; i < m_ver; i++) {
+                    if (gid[i] < 0) { gpu_failed = true; break; }
+                }
+                if (gpu_failed) {
+                    float full_val[8];
+                    int32_t full_id[8];
+                    tripi_v2_q4_head_batch_slice(h_all, m_ver, 0, eng->info.vocab, full_val, full_id);
+                    for (int i = 0; i < m_ver; i++) g_ids[i] = full_id[i];
+                } else {
+                    for (int i = 0; i < m_ver; i++) g_ids[i] = (cid[i] < 0 || gmax[i] > cval[i]) ? gid[i] : cid[i];
+                }
             } else {
                 tripi_v2_q4_verify_batch(toks, m_ver, pos, g_ids, NULL);
             }
@@ -1336,7 +1356,9 @@ int tripi_engine_generate_embeds_handoff(
             if (spec_gate) {
                 double pass_ms = (tripi_eng_now_sec() - t_pass0) * 1e3;
                 if (spec_econ.adaptive_k) {
-                    tripi_spec_econ_note_width_pass(&spec_econ, step_k, pass_ms, a_commit);
+                    if (pld_src == 0 && kd == step_k) {
+                        tripi_spec_econ_note_width_pass(&spec_econ, step_k, pass_ms, a_commit);
+                    }
                     ph_eff_k = tripi_spec_econ_active_k(&spec_econ);
                 } else {
                     tripi_spec_econ_note_pass(&spec_econ, pass_ms, a_commit);
@@ -1523,7 +1545,9 @@ int tripi_engine_generate_embeds_handoff(
             if (spec_gate) {
                 double pass_ms = (tripi_eng_now_sec() - t_pass0) * 1e3;
                 if (spec_econ.adaptive_k) {
-                    tripi_spec_econ_note_width_pass(&spec_econ, step_k, pass_ms, a_commit);
+                    if (pld_src == 0 && kd == step_k) {
+                        tripi_spec_econ_note_width_pass(&spec_econ, step_k, pass_ms, a_commit);
+                    }
                     ph_eff_k = tripi_spec_econ_active_k(&spec_econ);
                 } else {
                     tripi_spec_econ_note_pass(&spec_econ, pass_ms, a_commit);
@@ -1691,7 +1715,9 @@ int tripi_engine_generate_embeds_handoff(
             if (spec_gate) {
                 double pass_ms = (tripi_eng_now_sec() - t_pass0) * 1e3;
                 if (spec_econ.adaptive_k) {
-                    tripi_spec_econ_note_width_pass(&spec_econ, step_k, pass_ms, a);
+                    if (pld_src == 0 && kd == step_k) {
+                        tripi_spec_econ_note_width_pass(&spec_econ, step_k, pass_ms, a);
+                    }
                     ph_eff_k = tripi_spec_econ_active_k(&spec_econ);
                 } else {
                     tripi_spec_econ_note_pass(&spec_econ, pass_ms, a);
@@ -2166,6 +2192,13 @@ int tripi_engine_generate_embeds_handoff(
     }
 
     if (io_rng_state) *io_rng_state = rng;
+    double dec_npu_wait_s = eng->run_npu_exposed_wait_s - dec_npu_wait0;
+    if (eng->dense27b_runner) {
+        TriPiDense27BStats d27_dec1;
+        tripi_dense27b_stats(eng->dense27b_runner, &d27_dec1);
+        dec_npu_wait_s = d27_dec1.exposed_npu_wait_s - d27_dec0.exposed_npu_wait_s;
+    }
+    if (dec_npu_wait_s < 0.0) dec_npu_wait_s = 0.0;
     {
         TriPiStreamStats strm1, ple1;
         memset(&strm1, 0, sizeof(strm1));
@@ -2173,10 +2206,14 @@ int tripi_engine_generate_embeds_handoff(
         if (eng->stream_store) tripi_stream_get_stats(eng->stream_store, &strm1);
         if (eng->ple_store)    tripi_stream_get_stats(eng->ple_store, &ple1);
         uint64_t d_io_ns = (strm1.io_stall_ns >= strm0.io_stall_ns ? (strm1.io_stall_ns - strm0.io_stall_ns) : 0) +
-                           (ple1.ple_io_ns    >= ple0.ple_io_ns    ? (ple1.ple_io_ns    - ple0.ple_io_ns)    : 0);
+                           (strm1.ple_io_ns   >= strm0.ple_io_ns   ? (strm1.ple_io_ns   - strm0.ple_io_ns)   : 0) +
+                           ((eng->ple_store && eng->ple_store != eng->stream_store && ple1.ple_io_ns >= ple0.ple_io_ns)
+                                ? (ple1.ple_io_ns - ple0.ple_io_ns) : 0);
         uint64_t d_bytes = (strm1.nvme_bytes_read >= strm0.nvme_bytes_read ? (strm1.nvme_bytes_read - strm0.nvme_bytes_read) : 0) +
-                           (ple1.ple_bytes_read   >= ple0.ple_bytes_read   ? (ple1.ple_bytes_read   - ple0.ple_bytes_read)   : 0);
-        double exposed_io_ms = (double)d_io_ns * 1e-6 + st.npu_exposed_wait_s * 1e3;
+                           (strm1.ple_bytes_read  >= strm0.ple_bytes_read  ? (strm1.ple_bytes_read  - strm0.ple_bytes_read)  : 0) +
+                           ((eng->ple_store && eng->ple_store != eng->stream_store && ple1.ple_bytes_read >= ple0.ple_bytes_read)
+                                ? (ple1.ple_bytes_read - ple0.ple_bytes_read) : 0);
+        double exposed_io_ms = (double)d_io_ns * 1e-6 + dec_npu_wait_s * 1e3;
         double total_dec_ms = st.decode_s * 1e3;
         double inv_tok = (n_dec > 0) ? (1.0 / (double)n_dec) : 0.0;
         TriPiGenPhaseStats ph;

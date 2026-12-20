@@ -424,8 +424,7 @@ static void q4_hc_up_gatemix_task(int tid, int nt, void *p) {
     Q4HcUpGateMixCtx *c = (Q4HcUpGateMixCtx *)p;
     const int H = c->H, HC = c->HC, D = c->D, LR = c->LR;
     int j0, j1;
-    (void)nt;
-    v2_split_range(tid, H, 4, &j0, &j1);
+    v2_split_range(tid, nt, H, 4, &j0, &j1);
     if (j0 >= j1) return;
     for (int s = 0; s < HC; s++) {
         v2_matvec_rows_s(c->w_up, c->t_up, D, LR, c->gate, s * H + j0, s * H + j1, 0);

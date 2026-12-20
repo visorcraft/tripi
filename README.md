@@ -19,8 +19,9 @@ Start with any supported GGUF, build with `make -j8`, and run directly from nati
 | Understand the 19.12 MiB KV cache and RULER 128K | [Long context and recall](docs/LONG_CONTEXT_AND_RECALL.md) |
 | Choose PLD, MTP, DFlash2, DSpark, or SoloSpec | [Speculative decoding](docs/SPECULATIVE_DECODING.md) |
 | Run 120B to 235B MoE models on 32 GB | [NVMe streaming](docs/NVME_STREAMING.md) |
-| Serve chat, completions, and recall over HTTP/SSE | [Multimodal inference and serving](docs/MULTIMODAL_AND_SERVING.md) |
+| Serve OpenAI & Ollama chat, completions, vision, image, detect, and recall over HTTP | [Multimodal inference and serving](docs/MULTIMODAL_AND_SERVING.md) · [Ollama API](docs/OLLAMA_API.md) |
 | Explore CIX P1 kernels, Direct-C NPU, and memory layout | [Architecture](docs/ARCHITECTURE.md) |
+| Build, test, and contribute safely (agent & contributor guide) | [AGENTS.md](AGENTS.md) |
 | Review release notes and version history | [Changelog](CHANGELOG.md) |
 | Review engineering milestones and future work | [Roadmap](docs/ROADMAP.md) |
 | Read the SGF and SoloSpec research audits | [Research notes](docs/RESEARCH_SGF_AND_SOLOSPEC.md) |
@@ -59,8 +60,13 @@ Measured on a 32 GB CIX P1 (Sky1 / CD8180; Orange Pi 6 Plus reference board, `./
 | [Qwen3.8-Flash-Next](docs/models/qwen3.8-flash-next.md) `GSQ-RCO-Q2_0` (NVMe) | `15.02` (`16.65` best) | `34.51 s` | `7.33` (`tg64`, `io_uring`, `-15.6%` p99) | `8x A720` + A520 NVMe Stream (`5.53 GiB`) |
 | [gpt-oss-120b](docs/models/gpt-oss-120b.md) `MXFP4` (NVMe) | `12.58` (`13.01` best) | `40.73 s` | **`4.67`** (`tg64`, `io_uring`) | `8x A720` + A520 NVMe Stream (`15.19 GiB`) |
 | [**Anima-Gem-2.9B**](docs/models/anima-gem-2.9b.md) `Q4_t` / `Q8_0` (Text-to-Image) | `1.39 s` text encode | `19.96 s/step` (`512x512`) | **`580.5 s`** 28-step (`7.51 s` `BFMMLA` VAE) | `TNPU0005` (`53,760` jobs, `0` fb) + `8x A720` (`1.13 + 0.16 GiB`, `3.46 GiB` HWM) |
+| [**Bonsai 2 (2B / 4B / 9B) Vision**](docs/models/bonsai-2-vision.md) `PQ2_0` + `mmproj-Q8_0` | **`237.02`** (2B) / **`89.02`** (4B) | `11.1 s` ViT (`384px`) | **`52.81`** (2B) / **`25.17`** (4B) | `8x A720` + Inverse Hadamard Splice + Mali ViT (`1.18` / `1.88 GiB`) |
+| [**NVIDIA Nemotron-Labs-Cascade-3-30B-A3B**](docs/models/nemotron-cascade-3-30b-a3b.md) `Q4_K_M` (`52L` Mamba-2+MoE) | **`2.44`** (`pp64`, `8x A720`) | `26.2 s` (`pp64`) | **`2.31`** (`tg128`, `<think>` + XML tools) | `8x A720` (`17.85 GiB` RSS, `73.12 MiB` KV) |
+| [**Ideogram 4**](docs/models/ideogram-4.md) `NF4` (`9.3B` DiT + FLUX.2 VAE) | `~18 s` Qwen3-VL-8B | `158.7 s/step` (`256px`) | **`196,947 B`** RGB8 PNG (`4` steps + VAE) | `8x A720` streaming NF4 (`10.5 GB` peak RSS, `0` swap) |
 
 Key architecture highlights on CIX P1 (Sky1):
+- **Dual OpenAI (`/v1/*`) & Ollama (`/api/*`) Serving:** `build/tripi-server` serves OpenAI-compatible and Ollama-compatible (`/api/version`, `/api/tags`, `/api/ps`, `/api/show`, `/api/generate`, `/api/chat`, `/api/embed`, `/api/embeddings`) clients concurrently on one port via the shared `TriPiScheduler` continuous batcher, plus `POST /v1/images/generations` (Anima-Gem-2.9B & Ideogram 4) and `POST /v1/detect` (EcoSlop-9B).
+- **Measured Efficiency & Shared Runtime Services (`W1–W10`, `R1–R8`):** Automatic speculation economics governor (`TRIPI_SPEC_GATE=1`: `+21.4%` Qwen3-30B-A3B, `+15.6%` Nemotron Bolt E4B) + opt-in multi-width adaptive drafting (`TRIPI_SPEC_ADAPTIVE_K=1`), static/cached hardware placement + NPU DAG pipelining (`+9.1%` Muse Glimmer), cost-aware NVMe/PLE admission, LTO+PGO build target (`+5.9%` decode, `+26.8%` prefill, `-49.4%` `.text`), consolidated `TriPiExecutor`/`TriPiArena`/`TriPiVkCommon` (zero library `abort()`/`exit()`), and fresh-process ABBA/BAAB `--paired-ab` benchmarking.
 - **Universal Modular Runtime LoRA & AI Detection (`POST /v1/detect`):** Repeatable `--lora <path[:scale]>` loads HuggingFace PEFT SafeTensors (`adapter_config.json`, `alpha_pattern`, `rslora`, automatic Qwen3.5 GDN V-head reordering) and `llama.cpp` GGUF LoRA adapters with multi-adapter rank stacking and ARMv9.2 `BF16` `BFMMLA` acceleration across all CPU-capable GGUF model families (`DENSE`, `MOE`/GDN/ShortConv, `QWEN4`, `GPTOSS`, `FLUNG`), running EcoSlop-9B ([`ecogpt/dualdet-v3-9b`](https://huggingface.co/ecogpt/dualdet-v3-9b) by [EcoGPT](https://ecogpt.com)) at `41.41 tok/s` (`3.4%` overhead vs offline-merged `Q8_0`, `max |dp| = 0.0026` vs PyTorch BF16) or `47.23 tok/s` on Zhouyi V3 NPU (`accel-q4`).
 - **5-complex execution:** Direct-C `/dev/aipu` bundles (`TNPU0001` MoE, `TNPU0002` Dense-27B / Muse Glimmer 1.5 / SmolSwarm-9B / EcoSlop-9B / Quokka / Nanbeige / FLUNG, `TNPU0003` Gemma-4 E2B, `TNPU0004` Gemma-4 E4B, `TNPU0005` Anima-Gem-2.9B DiT), Vulkan Mali-G720 GPU LM Head & ViT, Linlon VPU `/dev/video0` DMA-BUF hardware video decode, native DSpark/DFlash2/SoloSpec drafters, continuous batching (`tripi-server`), text-to-image generation (`POST /v1/images/generations`), persistent `.tpack` weight cache (`0.13-0.30 s` warm 27B load), runtime ACPI/DT CPU topology detection, and Cortex-A520 `MongrelDB v0.70.3` recall (`20.44 ms` ingest, **`0.068 ms`** FM-Index, **`0.111 ms`** Sparse BM25, `20/20` hits).
 - **6 GB Ternary 27B head-to-head (Loyal 6GB vs Bonsai 2.5 27B):** Both convert cleanly into TriPi's Wave 3.5 ternary CPU `USMMLA` and 3-Way Zhouyi V3 NPU kernels (`25.81` vs `25.73 tok/s pp512`). With phase-adaptive `7T <-> 8T` threading and 8-core ternary verify, both achieve peak prefill and peak decode in a single NPU+Spec run: **Bonsai 2.5** (`7.54 GB` disk) hits **`8.55*` GeoMean** (`9.37*` math, `25.59 pp512`) automatically via its built-in `blk.64` Auto-MTP head with zero extra drafter RAM, while **Loyal 6GB** (`6.16 GB` disk) hits **`8.47*` GeoMean** and **`10.23*` math** (`25.51 pp512`) with `Qwen3.8-27B-DFlash2`.
@@ -76,15 +82,15 @@ At 128K context (`131,072` tokens, `19.12 MiB` resident FP16 KV), Cortex-A520 `M
 | Inspect GGUF metadata, architecture, and tensors | `./build/tripi-cli -m /path/to/model.gguf --inspect` |
 | Generate text or chat interactively from a GGUF | `./build/tripi-cli -m /path/to/model.gguf --prompt "..." -n 128` |
 | Run with Direct-C Zhouyi V3 NPU `.tnpu` bundle | `./build/tripi-cli -m /path/to/model.gguf --npu-cache /path/to/npu_dir` |
-| Generate an image (PNG) with Anima-Gem-2.9B | `./build/tripi-cli -m /path/to/anima-gem-2.9b -p "..." --image-out out.png` |
+| Generate an image (PNG) with Anima-Gem-2.9B or Ideogram 4 | `./build/tripi-cli -m /path/to/model_dir --image-backend ideogram4 -p "..." --image-out out.png` |
 | Run AI-text detection (EcoSlop-9B) or runtime LoRA | `./build/tripi-cli -m /path/to/model.gguf --lora /path/to/adapter.safetensors --detect-heads /path/to/dualdet_v3.safetensors -p "..."` |
-| Start the OpenAI-compatible HTTP/1.1 + SSE + Multimodal + Image + Detect + Recall server | `./build/tripi-server -m /path/to/model.gguf --host 127.0.0.1 --port 8000` |
+| Start the OpenAI + Ollama HTTP/1.1 + SSE/NDJSON + Multimodal + Image + Detect + Recall server | `./build/tripi-server -m /path/to/model.gguf --host 127.0.0.1 --port 8000` |
 | Index a repository into Cortex-A520 MongrelDB recall | `./build/tripi-index --out ~/.cache/tripi/recall_db .` |
 | Repack an MoE GGUF into `.tstream` for NVMe streaming | `./build/tripi-pack-stream /path/to/model.gguf -o /path/to/model_4k.tstream` |
 | Pack MoE, Dense, FLUNG, Gemma 4, or Anima weights for Zhouyi V3 NPU | `./build/tripi-pack-npu --mode dense-tern -m /path/to/model.gguf -o /path/to/npu_dir` |
 | Compile a `.tnpu` binary replay graph (`TNPU0001/2/3/4/5`) | `./build/tripi-build-tnpu --mode dense27b --cache /path/to/npu_dir` |
-| Run the automated verification suite (`75/75` strict board) | `make strict-test` |
-| Run the ARM64 fleet benchmark suite | `make bench` |
+| Run the automated verification suite (`77/77` strict board + 15 host sanitizer suites) | `make strict-test` |
+| Run fleet benchmarks or paired ABBA/BAAB A/B comparisons | `make bench` or `./build/tripi-bench --paired-ab <target> --env-a "..." --env-b "..."` |
 
 ## Quick start
 
@@ -136,8 +142,8 @@ For [out-of-core MoE models](docs/NVME_STREAMING.md) larger than RAM, pack exper
 
 ## Repository layout
 
-- [csrc/](csrc/) contains the C11 inference engine, GGUF and SafeTensors loaders (`pixelLM-10M`, `Anima-Gem-2.9B` text-to-image + Wan 2.1 VAE + PNG), BPE/SentencePiece tokenizer, Direct-C `/dev/aipu` NPU runtime, Vulkan Mali-G720 GPU runtime, `io_uring` NVMe streamer, MongrelDB recall engine, HTTP/1.1 + SSE server, offline packers, and benchmark suite (`tripi-bench`).
-- [tests/](tests/) contains the modular verification suite linked into `tripi-test` (`70/70` strict-board cases, `47/47` ASan+UBSan filters).
+- [csrc/](csrc/) contains the C11 inference engine, shared runtime services (`TriPiExecutor`, `TriPiArena`, `TriPiVkCommon`), GGUF and SafeTensors loaders (`pixelLM-10M`, `Anima-Gem-2.9B`, `Ideogram 4` 9.3B DiT + FLUX.2 VAE, `Nemotron-Labs-Cascade-3-30B-A3B` Mamba-2+MoE), BPE/SentencePiece tokenizer, Direct-C `/dev/aipu` NPU runtime, Vulkan Mali-G720 GPU runtime, `io_uring` NVMe streamer, MongrelDB recall engine, OpenAI + Ollama HTTP/1.1 + SSE/NDJSON server, offline packers, and benchmark suite (`tripi-bench`).
+- [tests/](tests/) contains the modular verification suite linked into `tripi-test` (`77/77` strict-board cases, `make sanitize` ASan+UBSan, plus 15 host-native ASan+UBSan+LSan+TSan suites in `tests/host/`).
 - [shaders/](shaders/) contains Valhall Mali-G720 GLSL compute shaders compiled to SPIR-V (`glslc`).
 - [scripts/](scripts/) and [driver/](driver/) contain bash setup utilities, clock/governor scripts (`perf_mode.sh`), and `aipu.ko` driver patches.
 - [bench/](bench/) stores verified ARM64 JSON benchmark scoreboards and telemetry.
@@ -153,6 +159,8 @@ For [out-of-core MoE models](docs/NVME_STREAMING.md) larger than RAM, pack exper
 | `TRIPI_MONGRELDB_LIB` | `vendor/mongreldb/libmongreldb.so` | Path to optional `libmongreldb.so` (`MongrelDB v0.70.3`) for Cortex-A520 recall |
 | `TRIPI_GLOBAL_KV_WINDOW` / `TRIPI_GLOBAL_KV_SINKS` | `2048` / `64` | Bounded-KV window and sink count (`19.12 MiB` @ 1M+ on Gemma 4 E2B) |
 | `TRIPI_NPU_WAIT_STATUS` / `TRIPI_NPU_BUSY_POLL` | `1` / `1` | Enables single-ioctl completion wait on custom `aipu.ko` |
+| `TRIPI_SPEC_GATE` / `TRIPI_SPEC_ADAPTIVE_K` | `1` / `0` | Measured speculation auto-gate (default ON) and opt-in multi-width adaptive draft (`k=0..4`) |
+| `TRIPI_GPU_SHARED` | `0` | Opt-in Mali-G720 GPU shared-expert offload at `M=1` (default OFF on 8x A720) |
 
 ## Board safety
 

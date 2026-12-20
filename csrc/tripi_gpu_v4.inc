@@ -396,8 +396,8 @@ int tripi_gpu_attn_run(
     memcpy(G_ATTN.b_q.map, q_all, q_bytes);
 
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-    vkResetCommandBuffer(G_ATTN.cb, 0);
-    vkBeginCommandBuffer(G_ATTN.cb, &bi);
+    VK_CHECK_RET(vkResetCommandBuffer(G_ATTN.cb, 0));
+    VK_CHECK_RET(vkBeginCommandBuffer(G_ATTN.cb, &bi));
 
     GAttnPartPC ppc = { G_ATTN.NH, G_ATTN.NKV, G_ATTN.HD, M, pos0, G_ATTN.tile_len, n_tiles, first_head, scale };
     vkCmdBindPipeline(G_ATTN.cb, VK_PIPELINE_BIND_POINT_COMPUTE, G_ATTN.p_part.pipe);
@@ -419,8 +419,8 @@ int tripi_gpu_attn_run(
     vkCmdPushConstants(G_ATTN.cb, G_ATTN.p_merge.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(mpc), &mpc);
     vkCmdDispatch(G_ATTN.cb, head_count, M, 1);
 
-    vkEndCommandBuffer(G_ATTN.cb);
-    vkResetFences(S.dev, 1, &G_ATTN.fence);
+    VK_CHECK_RET(vkEndCommandBuffer(G_ATTN.cb));
+    VK_CHECK_RET(vkResetFences(S.dev, 1, &G_ATTN.fence));
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &G_ATTN.cb };
     VK_CHECK_RET(vkQueueSubmit(S.q, 1, &si, G_ATTN.fence));
     VK_CHECK_RET(vkWaitForFences(S.dev, 1, &G_ATTN.fence, VK_TRUE, 5000000000ULL));
@@ -664,8 +664,8 @@ int tripi_gpu_shared_run(
     if (row_scale_opt) memcpy(G_SH.b_rscale.map, row_scale_opt, (size_t)M * sizeof(float));
 
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-    vkResetCommandBuffer(G_SH.cb, 0);
-    vkBeginCommandBuffer(G_SH.cb, &bi);
+    VK_CHECK_RET(vkResetCommandBuffer(G_SH.cb, 0));
+    VK_CHECK_RET(vkBeginCommandBuffer(G_SH.cb, &bi));
 
     VkMemoryBarrier mb = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -697,8 +697,8 @@ int tripi_gpu_shared_run(
     vkCmdPushConstants(G_SH.cb, G_SH.p_dn.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dpc), &dpc);
     vkCmdDispatch(G_SH.cb, (H + 15u) / 16u, (M + 7u) / 8u, 1);
 
-    vkEndCommandBuffer(G_SH.cb);
-    vkResetFences(S.dev, 1, &G_SH.fence);
+    VK_CHECK_RET(vkEndCommandBuffer(G_SH.cb));
+    VK_CHECK_RET(vkResetFences(S.dev, 1, &G_SH.fence));
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &G_SH.cb };
     VK_CHECK_RET(vkQueueSubmit(S.q, 1, &si, G_SH.fence));
     VK_CHECK_RET(vkWaitForFences(S.dev, 1, &G_SH.fence, VK_TRUE, 5000000000ULL));
@@ -1263,8 +1263,8 @@ int tripi_gpu_shared_bank_submit(int layer, const float *h_in, int M_in) {
     }
 
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-    vkResetCommandBuffer(G_SHB.cb, 0);
-    vkBeginCommandBuffer(G_SHB.cb, &bi);
+    VK_CHECK_RET(vkResetCommandBuffer(G_SHB.cb, 0));
+    VK_CHECK_RET(vkBeginCommandBuffer(G_SHB.cb, &bi));
 
     VkMemoryBarrier mb = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -1310,8 +1310,8 @@ int tripi_gpu_shared_bank_submit(int layer, const float *h_in, int M_in) {
     vkCmdPipelineBarrier(G_SHB.cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                          0, 0, NULL, 1, &bmb_host, 0, NULL);
 
-    vkEndCommandBuffer(G_SHB.cb);
-    vkResetFences(S.dev, 1, &G_SHB.fence);
+    VK_CHECK_RET(vkEndCommandBuffer(G_SHB.cb));
+    VK_CHECK_RET(vkResetFences(S.dev, 1, &G_SHB.fence));
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &G_SHB.cb };
     VK_CHECK_RET(vkQueueSubmit(S.q, 1, &si, G_SHB.fence));
     G_SHB.in_flight = 1;
@@ -1476,7 +1476,7 @@ int tripi_gpu_anima_attn_submit(
     vkCmdDispatch(G_ANIMA_ATTN.cb, (M + 3u) / 4u, head_count, 1);
     VK_CHECK_RET(vkEndCommandBuffer(G_ANIMA_ATTN.cb));
 
-    vkResetFences(S.dev, 1, &G_ANIMA_ATTN.fence);
+    VK_CHECK_RET(vkResetFences(S.dev, 1, &G_ANIMA_ATTN.fence));
     VkSubmitInfo si = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .commandBufferCount = 1,

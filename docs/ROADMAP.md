@@ -1,6 +1,6 @@
-# TriPi Release History & Engineering Record (`v1.0.0` - `v1.8.0`)
+# TriPi Release History & Engineering Record (`v1.0.0` - `v1.9.0`)
 
-TriPi `v1.8.0` is the current release of the C11 and Vulkan SPIR-V 5-complex inference engine for CIX P1 (CD8180 Sky1) systems, covering 28 models / 87 verified benchmark targets (`bench/scoreboard.json`) with universal modular runtime LoRA loading (PEFT SafeTensors + GGUF LoRA, multi-adapter stacking, ARMv9.2 `BF16` `BFMMLA` acceleration across all CPU-capable GGUF families), `EcoSlop-9B` (`ecogpt/dualdet-v3-9b` by EcoGPT) AI-text detection + `POST /v1/detect`, full `Jiunsong/SuperMuse-Glimmer-1.5` text + 50-layer ViT vision support, `zamay/Anima-Gem-2.9B` Text-to-Image generation (40-layer Cosmos DiT + Zhouyi V3 `TNPU0005` + `USMMLA Q4_t` + Mali-G720 GPU Flash-Attention + `BFMMLA` Wan 2.1 VAE + OpenAI `POST /v1/images/generations`), `MongrelDB v0.70.3`, and a 28-model CIX P1 board-agnostic `docs/models/` catalog. All core subsystems, hardware packers, upstream ecosystem integrations (`MongrelDB v0.70.3`, `sky1-zhouyi-v3-driver`), multimodal vision/video pipelines, and out-of-core NVMe MoE streaming are unit-tested and hardware-verified.
+TriPi `v1.9.0` is the current release of the C11 and Vulkan SPIR-V 5-complex inference engine for CIX P1 (CD8180 Sky1) systems, covering 31 board-verified models across OpenAI (`/v1/*`) and Ollama (`/api/*`) HTTP serving, PrismML Bonsai 2 (2B/4B/9B) Vision, NVIDIA Nemotron-Labs-Cascade-3-30B-A3B (`nemotron_h_moe` Mamba-2 + ReLU² MoE + GQA), Ideogram 4 (9.3B Single-Stream DiT + streaming Qwen3-VL-8B NF4 + FLUX.2 32-ch KL VAE), universal modular runtime LoRA loading, `EcoSlop-9B` AI-text detection (`POST /v1/detect`), `Anima-Gem-2.9B` Text-to-Image (`TNPU0005`), measured speculation auto-gate & adaptive draft width (`W1`), hardware placement & NPU DAG pipelining (`W2`/`W3b`), cost-aware NVMe/PLE admission (`W10`), consolidated `TriPiExecutor`/`TriPiArena`/`TriPiVkCommon` runtime services (`R8`), LTO+PGO builds (`R3`), paired ABBA/BAAB benchmarking, and `MongrelDB v0.70.3`. All core subsystems, hardware packers, multimodal pipelines, and out-of-core NVMe MoE streaming are unit-tested (15 host ASan/UBSan/LSan/TSan suites) and hardware-verified on CIX P1 (`77/77` `make strict-test`, `100%` `make sanitize`).
 
 ---
 
@@ -119,6 +119,16 @@ TriPi `v1.8.0` is the current release of the C11 and Vulkan SPIR-V 5-complex inf
 
 ---
 
-## Future Hardware-Dependent Opportunities (`v1.9+`)
+## Shipped in `v1.9.0` (`BOARD-VERIFIED`)
+
+- **Ollama-Compatible HTTP API, 3 New Board-Verified Model Families (`31` Models), Efficiency Plan (`W1–W10` / `R1–R8`), & Peer-Reviewed Fault-Isolation Hardening:**
+  - Exposed full Ollama-compatible `/api/*` endpoints (`/api/version`, `/api/tags`, `/api/ps`, `/api/show`, `/api/generate`, `/api/chat`, `/api/embed`, `/api/embeddings`) alongside OpenAI `/v1/*` on `tripi-server` via shared `tripi_server_http` and `TriPiScheduler`.
+  - Board-verified **PrismML Bonsai 2 (2B/4B/9B) Vision** (`2B` `237.02 pp / 52.81 tg`, `4B` `89.02 pp / 25.17 tg`), **NVIDIA Nemotron-Labs-Cascade-3-30B-A3B** (`nemotron_h_moe` `Q4_K_M`: `2.44 pp64 / 2.31 tg128`, `<think>` + XML `<tool_call>`), and **Ideogram 4 NF4** (`9.3B` DiT + streaming 36-block/13-tap Qwen3-VL-8B NF4 + FLUX.2 32-ch KL VAE: `196,947 B` `256x256` RGB8 PNG, `10.5 GB` RSS).
+  - Shipped W1 speculation auto-gate (`+21.4%` Qwen3-30B-A3B, `+15.6%` Nemotron Bolt E4B) + opt-in multi-width adaptive draft (`k=0..4`), W2 placement + W3b NPU DAG pipelining (`+9.1%` Muse Glimmer), W4 dense-27B continuous batching + PixelLM `B=64`, W8 Anima TeaCache, W9.1 batched top-k sampler, W10 cost-aware NVMe/PLE admission (`+1.2%` / `-759 MiB` RSS GPT-OSS), R3 LTO+PGO (`+5.9%` decode, `+26.8%` prefill, `-49.4%` `.text`), R8 runtime consolidation (`TriPiExecutor`/`TriPiArena`/`TriPiVkCommon`), paired ABBA/BAAB `--paired-ab` benchmarking, compile-only `scripts/run_agent_gauntlet.sh`, and `AGENTS.md`.
+  - Closed all P0 correctness & fault-isolation blockers across 4 Codex peer-review passes (Qwen4 full-vocab CPU head fallback, authoritative callback `nt` range splitting, bounded `4.0 s`/`5.0 s` GPU waits with `gc_faulted`/`gpu_head_faulted`/`VisGpuCtx.faulted` quarantine and NPU doorbell draining, Ideogram 4 cross-component latent geometry / NF4 metadata / strict JSON config / 4 GiB encoder budget hardening). Verified on 32 GB CIX P1 (`77/77` `make strict-test`, `100%` `make sanitize`, 15/15 host ASan/UBSan/LSan/TSan suites).
+
+---
+
+## Future Hardware-Dependent Opportunities (`v1.10+`)
 1. **Full Multi-GB DeepSeek/Kimi MLA Checkpoints & Trained EAGLE-3 Drafters:** Kernel and manifest infrastructure is shipped and verified; end-to-end throughput tuning activates as compatible checkpoints are staged on CIX P1 hardware.
 2. **PanVK Driver Evolution:** Re-evaluate Mali-G720 Split-K GPU attention crossover on future Mesa `panvk` releases and larger `M >= 4` batched decode regimes.

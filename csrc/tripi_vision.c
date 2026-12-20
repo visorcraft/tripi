@@ -51,6 +51,7 @@ typedef struct {
     int                   max_tokens;
     int                   max_K;
     int                   max_N_gpu;
+    int                   faulted;
 } VisGpuCtx;
 
 static int vis_vk_status_to_errno(TriPiVkStatus st) {
@@ -1471,7 +1472,7 @@ static void vis_linear_ex(
     float *clamp_scratch, uint16_t *bf_pairs_scratch, TriPiQ80Block *q80_buf, TriPiQ8KBlock *q8k_buf,
     int reuse_bf, VisGpuCtx *gpu
 ) {
-    if (gpu != NULL && lin->gpu_n_slice > 0 && lin->gpu_n_slice < N &&
+    if (gpu != NULL && !gpu->faulted && lin->gpu_n_slice > 0 && lin->gpu_n_slice < N &&
         vis_gpu_fmt_enabled(lin->fmt) && K <= gpu->max_K && M > gpu->max_tokens) {
         const int step = gpu->max_tokens;
         for (int m0 = 0; m0 < M; m0 += step) {
@@ -1484,7 +1485,7 @@ static void vis_linear_ex(
     const float *x_use = x;
     uint16_t *bf_pairs = NULL;
     int gpu_x_ready = 0;
-    const int use_gpu = (gpu != NULL && lin->gpu_n_slice > 0 && lin->gpu_n_slice < N &&
+    const int use_gpu = (gpu != NULL && !gpu->faulted && lin->gpu_n_slice > 0 && lin->gpu_n_slice < N &&
                          vis_gpu_fmt_enabled(lin->fmt) && M <= gpu->max_tokens && K <= gpu->max_K);
     /* Only mirror X into GPU buffer when GPU dispatch will actually run (Phase 7 F11) */
     const int can_mirror_x = use_gpu;
@@ -1530,7 +1531,7 @@ static void vis_linear_ex(
 
     int N_cpu = N;
     int gpu_launched = 0;
-    if (use_gpu && gpu_x_ready) {
+    if (use_gpu && gpu_x_ready && !gpu->faulted) {
         const int ng = lin->gpu_n_slice;
         N_cpu = N - ng;
         // Launch Mali-G720 GPU asynchronously on trailing [N_cpu .. N) columns!
@@ -1594,12 +1595,33 @@ static void vis_linear_ex(
     vis_parallel(vis_gemm_task, &gc);
 
     if (gpu_launched) {
-        while (vkGetFenceStatus(gpu->dev, gpu->fence) == VK_NOT_READY) {
+        VkResult fvr;
+        uint32_t fspins = 0;
+        struct timespec ts0;
+        clock_gettime(CLOCK_MONOTONIC, &ts0);
+        while ((fvr = vkGetFenceStatus(gpu->dev, gpu->fence)) == VK_NOT_READY) {
+            if ((++fspins & 4095u) == 0u) {
+                struct timespec ts1;
+                clock_gettime(CLOCK_MONOTONIC, &ts1);
+                double dt = (double)(ts1.tv_sec - ts0.tv_sec) + (double)(ts1.tv_nsec - ts0.tv_nsec) * 1e-9;
+                if (dt > 5.0) { fvr = VK_TIMEOUT; break; }
+            }
             __asm__ volatile("yield" ::: "memory");
         }
-        vkResetFences(gpu->dev, 1, &gpu->fence);
-        VisGpuScatterCtx sc = { (const float *)gpu->by.map, y, M, N, N_cpu, lin->gpu_n_slice };
-        vis_parallel(vis_gpu_scatter_task, &sc);
+        bool gpu_ok = (fvr == VK_SUCCESS);
+        if (gpu_ok) {
+            VkResult rvr = vkResetFences(gpu->dev, 1, &gpu->fence);
+            if (rvr != VK_SUCCESS) gpu_ok = false;
+        }
+        if (gpu_ok) {
+            VisGpuScatterCtx sc = { (const float *)gpu->by.map, y, M, N, N_cpu, lin->gpu_n_slice };
+            vis_parallel(vis_gpu_scatter_task, &sc);
+        } else {
+            /* GPU fence/reset failed: quarantine GPU path and fall back to full CPU projection. */
+            gpu->faulted = 1;
+            VisGemmCtx gc_fb = { lin, x_use, bf_pairs, y, M, N, N, K, q80_buf, q8k_buf, sq80, sq8k };
+            vis_parallel(vis_gemm_task, &gc_fb);
+        }
     }
 }
 

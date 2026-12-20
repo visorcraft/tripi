@@ -151,9 +151,13 @@ void v2_parallel(V2TaskFn fn, void *ctx) {
     (void)v2_parallel_nt(fn, ctx);
 }
 
-static inline void v2_split_range(int tid, int total, int align, int *lo, int *hi) {
-    int nt = atomic_load_explicit(&P.nt, memory_order_acquire);
-    if (!P.ex || nt <= 1) {
+static inline void v2_split_range(int tid, int nt, int total, int align, int *lo, int *hi) {
+    if (total <= 0) {
+        *lo = 0;
+        *hi = 0;
+        return;
+    }
+    if (nt <= 1 || !P.ex) {
         *lo = 0;
         *hi = total;
         return;
@@ -1785,9 +1789,9 @@ static void v2_lin_dual_task(int tid, int nt, void *p) {
     V2LinDualCtx *c = (V2LinDualCtx *)p;
     int r0, r1;
     (void)nt;
-    v2_split_range(tid, c->N1, 4, &r0, &r1);
+    v2_split_range(tid, nt, c->N1, 4, &r0, &r1);
     if (r0 < r1) v2_matmul_rows_s(c->w1, c->fmt, c->N1, c->K, c->M, c->y1, c->ys1, r0, r1, 0);
-    v2_split_range(tid, c->N2, 4, &r0, &r1);
+    v2_split_range(tid, nt, c->N2, 4, &r0, &r1);
     if (r0 < r1) v2_matmul_rows_s(c->w2, c->fmt, c->N2, c->K, c->M, c->y2, c->ys2, r0, r1, 0);
 }
 
@@ -1805,7 +1809,7 @@ static void v2_lin_multi_task(int tid, int nt, void *p) {
     (void)nt;
     for (int i = 0; i < c->n_mat; i++) {
         int r0, r1;
-        v2_split_range(tid, c->N[i], 4, &r0, &r1);
+        v2_split_range(tid, nt, c->N[i], 4, &r0, &r1);
         if (r0 < r1) v2_matmul_rows_s(c->w[i], c->fmt, c->N[i], c->K, c->M, c->y[i], c->ys[i], r0, r1, c->rs[i]);
     }
 }
@@ -1813,7 +1817,7 @@ static void v2_lin_multi_task(int tid, int nt, void *p) {
 static void v2_lin_task(int tid, int nt, void *p) {
     V2LinCtx *c = (V2LinCtx *)p;
     int r0, r1;
-    v2_split_range(tid, c->N, 4, &r0, &r1);
+    v2_split_range(tid, nt, c->N, 4, &r0, &r1);
     (void)nt;
     v2_matmul_rows_s(c->w, c->fmt, c->N, c->K, c->M, c->y, c->y_stride, r0, r1, c->row_stride);
 }
@@ -1873,8 +1877,7 @@ static void v2_pq48_rows_task(int tid, int nt, void *p) {
     const size_t tile_blocks = (size_t)8 * nb;
     const int rblk = c->rblk;
     int lo, hi;
-    (void)nt;
-    v2_split_range(tid, c->N, 16, &lo, &hi);
+    v2_split_range(tid, nt, c->N, 16, &lo, &hi);
     for (int r0 = lo; r0 < hi; r0 += rblk) {
         const int r1 = (r0 + rblk < hi) ? (r0 + rblk) : hi;
         for (int a = 0; a < c->matrices; a++) {
@@ -2315,8 +2318,7 @@ typedef struct {
 static void v2_lin_swiglu_task(int tid, int nt, void *p) {
     V2LinSwiGluCtx *c = (V2LinSwiGluCtx *)p;
     int r0, r1;
-    (void)nt;
-    v2_split_range(tid, c->N, 4, &r0, &r1);
+    v2_split_range(tid, nt, c->N, 4, &r0, &r1);
     if (r0 >= r1) return;
     v2_matmul_rows_s(c->wg, c->fmt, c->N, c->K, c->M, c->yg, c->y_stride, r0, r1, 0);
     v2_matmul_rows_s(c->wu, c->fmt, c->N, c->K, c->M, c->yu, c->y_stride, r0, r1, 0);
@@ -2461,7 +2463,7 @@ static void v2_head_argmax_task(int tid, int nt, void *p) {
     }
     const int span = (g1 > g0) ? (g1 - g0) : 0;
     int lo_rel, hi_rel;
-    v2_split_range(tid, span, 4, &lo_rel, &hi_rel);
+    v2_split_range(tid, nt, span, 4, &lo_rel, &hi_rel);
     const int lo = g0 + lo_rel, hi = g0 + hi_rel;
     (void)nt;
     float bv = -1e30f, bv2 = -1e30f;
@@ -2589,7 +2591,7 @@ static void v2_head_batch_argmax_task(int tid, int nt, void *p) {
     }
     const int span = (g1 > g0) ? (g1 - g0) : 0;
     int lo_rel, hi_rel;
-    v2_split_range(tid, span, 4, &lo_rel, &hi_rel);
+    v2_split_range(tid, nt, span, 4, &lo_rel, &hi_rel);
     if (tid == nt - 1) hi_rel = span;
     const int lo = g0 + lo_rel, hi = g0 + hi_rel;
     const int M_tok = c->M_tok;
@@ -2671,7 +2673,7 @@ typedef struct {
 static void v2_head_batch_logits_f16_task(int tid, int nt, void *p) {
     V2HeadBatchLogitsCtx *c = (V2HeadBatchLogitsCtx *)p;
     int lo, hi;
-    v2_split_range(tid, c->vocab, 4, &lo, &hi);
+    v2_split_range(tid, nt, c->vocab, 4, &lo, &hi);
     if (tid == nt - 1) hi = c->vocab;
     if (lo >= hi) return;
     const int M_tok = c->M_tok, V = c->vocab;
@@ -2740,7 +2742,7 @@ static inline void v2_topk_insert_desc(float *tv, int32_t *ti, int topk, float v
 static void v2_head_batch_topk_task(int tid, int nt, void *p) {
     V2HeadBatchTopkCtx *c = (V2HeadBatchTopkCtx *)p;
     int lo, hi;
-    v2_split_range(tid, c->vocab, 4, &lo, &hi);
+    v2_split_range(tid, nt, c->vocab, 4, &lo, &hi);
     if (tid == nt - 1) hi = c->vocab;
     const int M_tok = c->M_tok, topk = c->topk, mask_id = c->mask_id;
     float tv[16][V2_TOPK_MAX];
@@ -7272,8 +7274,7 @@ static inline void v2_gdn_gate_range(float *out, const float *z, int count) {
 static void v2_gdn_gate_task(int tid, int nt, void *p) {
     const int count = *(const int *)p;
     int lo, hi;
-    (void)nt;
-    v2_split_range(tid, count, 4, &lo, &hi);
+    v2_split_range(tid, nt, count, 4, &lo, &hi);
     v2_gdn_gate_range(M.gdn_out + lo, M.gdn_z + lo, hi - lo);
 }
 
@@ -10338,7 +10339,7 @@ typedef struct {
 static void v2_lin_pair_task(int tid, int nt, void *p) {
     V2LinPairCtx *c = (V2LinPairCtx *)p;
     int r0, r1;
-    v2_split_range(tid, c->N, 4, &r0, &r1);
+    v2_split_range(tid, nt, c->N, 4, &r0, &r1);
     (void)nt;
     v2_matmul_rows_s(c->wg, c->fmt, c->N, c->K, c->m_rows, c->yg, c->y_stride, r0, r1, 0);
     v2_matmul_rows_s(c->wu, c->fmt, c->N, c->K, c->m_rows, c->yu, c->y_stride, r0, r1, 0);

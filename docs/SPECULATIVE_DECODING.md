@@ -17,9 +17,14 @@ A drafter proposes tokens. The target checks them in a batch and commits the acc
 | External GGUF | A second model shares the `libtripi_v4.so` runtime after tokenizer and memory checks. |
 | SoloSpec | A LoRA adapter lets the target generate its own proposals (available opt-in via `--solospec`; DFlash2 remains faster on LPDDR5). |
 
-## Verification and adaptive skipping
+## Verification, measured auto-gate (`W1`), and adaptive draft width
 
-Tree Verify (`TriPiVerifyTree` in [`csrc/tripi_spec.inc`](../csrc/tripi_spec.inc)) checks branching proposals and compacts the accepted KV path in `O(1)` for `f16`, `q8_0` and `q4_0`. The adaptive controller can skip drafting before paying its cost. See [batched stochastic verification](BENCHMARKS.md#neon-stochastic-verification) for sampling results.
+Tree Verify (`TriPiVerifyTree` in [`csrc/tripi_spec.inc`](../csrc/tripi_spec.inc)) checks branching proposals and compacts the accepted KV path in `O(1)` for `f16`, `q8_0` and `q4_0`.
+
+- **Measured Speculation Auto-Gate (`TRIPI_SPEC_GATE=1`, default ON since `v1.9.0`):** `csrc/tripi_spec_econ.h` measures committed tokens/ms against a plain-decode baseline and automatically backs off drafting (with exponential re-probe spacing) whenever speculation costs more time than it saves. On CIX P1 hardware this lifts `Qwen3-30B-A3B` by **`+21.4%`** and `Nemotron-3.5-Bolt-E4B` by **`+15.6%`** on low-acceptance turns while preserving 100% lossless greedy parity. Set `TRIPI_SPEC_GATE=0` for deterministic fixed-pass tests.
+- **Multi-Width Adaptive Draft Controller (`TRIPI_SPEC_ADAPTIVE_K=1`, opt-in):** Extends `TriPiSpecEcon` to select per-step draft width `k ∈ {0..4}` by maximizing measured committed tokens/ms with hysteresis and source-isolated full-width accounting.
+
+See [batched stochastic verification](BENCHMARKS.md#neon-stochastic-verification) for sampling results.
 
 ### Two-Level PLD and Hybrid PLD+MTP
 
