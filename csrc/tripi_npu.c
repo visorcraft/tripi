@@ -1908,25 +1908,10 @@ int tripi_npu_g4_run_graph(TriPiNpuGemma4 *npu, int kind, int real_m,
 
     double t0 = mono_sec();
     {
-        /* W3b dependency contract:
-         * - Sequential layer graphs (FULL_35L, KV_ONLY_15L, CONT_L14_34, PLE*) have true
-         *   inter-layer data dependencies -> pass NULL (serial unless bundle-annotated).
-         * - TRIPI_G4_GRAPH_HEAD computes disjoint output vocab slices from the same final
-         *   hidden state -> jobs are genuinely independent when flags==0, so pass zero dep
-         *   masks to allow concurrent submission under TRIPI_NPU_PIPELINE=1. */
-        const uint64_t *dep_masks = NULL;
-        uint64_t head_zero_deps[64];
-        if (kind == TRIPI_G4_GRAPH_HEAD && gd->n_jobs > 1u && gd->n_jobs <= 64u) {
-            bool any_explicit = false;
-            for (uint32_t j = 0; j < gd->n_jobs; j++) {
-                if (npu->jobs[gd->job_first + j].flags != 0) { any_explicit = true; break; }
-            }
-            if (!any_explicit) {
-                memset(head_zero_deps, 0, sizeof(head_zero_deps));
-                dep_masks = head_zero_deps;
-            }
-        }
-        int rc = tripi_npu_dev_run_jobs_dag(&npu->dev, &npu->jobs[gd->job_first], gd->n_jobs, dep_masks);
+        /* W3b dependency contract: always pass dep_masks_opt=NULL so legacy unannotated
+         * bundles (flags == 0) execute strictly serially and only jobs explicitly tagged
+         * with TRIPI_NPU_JOB_FLAG_INDEPENDENT or TRIPI_NPU_JOB_DEP_MASK(...) pipeline. */
+        int rc = tripi_npu_dev_run_jobs_dag(&npu->dev, &npu->jobs[gd->job_first], gd->n_jobs, NULL);
         if (rc != 0) {
             npu->dev.quarantined = true;
             if (!npu->dev.sticky_err) npu->dev.sticky_err = rc;
