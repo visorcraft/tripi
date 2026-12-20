@@ -558,6 +558,28 @@ static void test_truncated_tensor_rejection(void) {
     CHECK(strstr(err, "element count") != NULL, "error reports element count mismatch");
     tripi_gguf_close(g);
     remove(path);
+
+    /* Also verify GGUF backing-file EOF bounds reject a truncated shard at open time! */
+    const char *trunc_path = "/tmp/test_nh_eof_trunc.gguf";
+    FILE *tf = fopen(trunc_path, "wb");
+    CHECK(tf != NULL, "create temp EOF-truncated GGUF");
+    fwrite("GGUF", 1, 4, tf);
+    write_u32_le(tf, 3);
+    write_u64_le(tf, 1); /* 1 tensor declaring 512 bytes */
+    write_u64_le(tf, 1);
+    write_str_gguf(tf, "general.architecture"); write_u32_le(tf, TRIPI_GGUF_TYPE_STRING); write_str_gguf(tf, "nemotron_h_moe");
+    write_str_gguf(tf, "token_embd.weight"); write_u32_le(tf, 2); write_u64_le(tf, 16); write_u64_le(tf, 8); write_u32_le(tf, 0); write_u64_le(tf, 0);
+    long tpos = ftell(tf);
+    while (tpos % 32 != 0) { fputc(0, tf); tpos++; }
+    /* Write only 64 bytes instead of 512! */
+    uint8_t short_pay[64];
+    memset(short_pay, 0, sizeof(short_pay));
+    fwrite(short_pay, 1, sizeof(short_pay), tf);
+    fclose(tf);
+
+    TriPiGguf *tg = tripi_gguf_open(trunc_path);
+    CHECK(tg == NULL, "GGUF open rejects tensor extending past shard EOF");
+    remove(trunc_path);
 }
 
 int main(void) {

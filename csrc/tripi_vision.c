@@ -2327,6 +2327,7 @@ typedef struct {
 } VisScratch;
 
 static VisScratch g_default_vscratch;
+static pthread_mutex_t g_vscratch_default_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local VisScratch *g_cur_vscratch = &g_default_vscratch;
 #define VSCRATCH (*g_cur_vscratch)
 
@@ -2470,7 +2471,12 @@ int tripi_vision_encode(
     if (patch_dim > max_dim) max_dim = patch_dim;
 
     vis_pool_ensure(spec->n_threads > 0 ? spec->n_threads : 8);
-    if (vis_scratch_ensure(n_pos, H, patch_dim, max_dim, dh) != 0) return -ENOMEM;
+    const int locked_default_scratch = (g_cur_vscratch == &g_default_vscratch);
+    if (locked_default_scratch) pthread_mutex_lock(&g_vscratch_default_mu);
+    if (vis_scratch_ensure(n_pos, H, patch_dim, max_dim, dh) != 0) {
+        if (locked_default_scratch) pthread_mutex_unlock(&g_vscratch_default_mu);
+        return -ENOMEM;
+    }
 
     float *patches = VSCRATCH.patches;
     int   *pos_x   = VSCRATCH.pos_x;
@@ -2857,5 +2863,6 @@ int tripi_vision_encode(
         }
     }
 
+    if (locked_default_scratch) pthread_mutex_unlock(&g_vscratch_default_mu);
     return n_out;
 }
