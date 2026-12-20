@@ -66,6 +66,18 @@ Every operator in `csrc/tripi_ideogram4.c` is verified directly against `ideogra
   - `0.05 – 0.08`: Recommended quality-preserving speedup (~1.3x–1.6x faster DiT on `V4_DEFAULT_20` / `V4_QUALITY_48`); first and final polish steps are always computed.
   - `0.12 – 0.18`: Aggressive speedup (~1.8x–2.2x) for rapid drafting with `V4_TURBO_12`.
 
+## Verified CIX P1 Board Measurements (`ideogram-4-nf4-diffusers`)
+
+Verified end-to-end on Orange Pi 6 Plus (`CIX P1`, `8x Cortex-A720`, `32 GB LPDDR5`) against real gated `ideogram-ai/ideogram-4-nf4-diffusers` weights (`16.12 GB`, 27/27 SHA-256 verified files) using native C11 streaming Qwen3-VL-8B NF4 13-layer text encoder + NF4 split-QKV 9.3B DiT + FLUX.2 32-ch KL VAE (`--width 256 --height 256 --steps 4 --seed 42 --threads 8`):
+
+| Metric | Measured (`CIX P1`, `8x A720`) | Notes |
+| :--- | ---: | :--- |
+| **Output PNG** | `196,947 B` (`256x256` RGB8) | Valid finite non-blank warm-toned RGB (`R=81.7±15.7`, `G=57.4±13.1`, `B=38.8±10.7`), deterministic across runs |
+| **Qwen3-VL-8B NF4 Text Encoder** | `~18 s` | Streamed layer-by-layer & unmapped before DiT load |
+| **9.3B NF4 DiT (cond+uncond CFG)** | `158.73 s/step` (`634.90 s` / 4 steps) | Fits cleanly in unified RAM (`10.5 GB` peak RSS, `17 GiB` RAM available, zero swap) |
+| **FLUX.2 32-ch KL VAE Decode** | `97.13 s` (`256x256`) | With `bn.running_mean` / `bn.running_var` latent denormalization |
+| **PNG Encode** | `3.28 ms` | Zero-dep C11 PNG encoder |
+
 ## Host Unit Tests
 
 ```bash
