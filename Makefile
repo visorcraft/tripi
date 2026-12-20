@@ -113,7 +113,7 @@ PUB_HDRS := csrc/tripi_version.h csrc/tripi_v2.h csrc/tripi_lora_types.h csrc/tr
             csrc/tripi_kv.h csrc/tripi_npu.h csrc/tripi_cix.h csrc/tripi_vision.h \
             csrc/tripi_vpu.h
 
-.PHONY: all clean check-version test strict-test bench sanitize install uninstall test-sched-unit
+.PHONY: all clean check-version test strict-test bench sanitize install uninstall test-sched-unit test-npu-core-unit
 
 all: check-version $(SPVS) $(LIBS) $(BINS) $(BENCHES)
 
@@ -189,8 +189,8 @@ $(BUILD)/libtripi_vpu.so.$(SOVERSION): $(OBJ_PIC)/tripi_vpu.o csrc/exports/libtr
 $(BUILD)/libtripi_vision.so.$(SOVERSION): $(OBJ_PIC)/tripi_vision.o csrc/exports/libtripi_vision.map $(BUILD)/valhall_vis_bf16.spv $(BUILD)/valhall_vis_i8.spv | $(BUILD)
 	$(call LINK_SHLIB,$(CFLAGS),csrc/exports/libtripi_vision.map,$(OBJ_PIC)/tripi_vision.o,$(LDFLAGS))
 
-$(BUILD)/libtripi_npu.so.$(SOVERSION): $(OBJ_PIC)/tripi_npu.o $(OBJ_PIC)/tripi_hash.o csrc/exports/libtripi_npu.map | $(BUILD)
-	$(call LINK_SHLIB,$(CFLAGS),csrc/exports/libtripi_npu.map,$(OBJ_PIC)/tripi_npu.o $(OBJ_PIC)/tripi_hash.o,-lm -pthread)
+$(BUILD)/libtripi_npu.so.$(SOVERSION): $(OBJ_PIC)/tripi_npu.o $(OBJ_PIC)/tripi_npu_core.o $(OBJ_PIC)/tripi_hash.o csrc/exports/libtripi_npu.map | $(BUILD)
+	$(call LINK_SHLIB,$(CFLAGS),csrc/exports/libtripi_npu.map,$(OBJ_PIC)/tripi_npu.o $(OBJ_PIC)/tripi_npu_core.o $(OBJ_PIC)/tripi_hash.o,-lm -pthread)
 
 # ---- Standalone Pure-C binaries ----
 $(BUILD)/tripi-cli: $(OBJ)/tripi_cli.o $(PUREC_OBJS) $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_npu.so | $(BUILD)
@@ -262,6 +262,9 @@ bench: check-version $(BUILD)/tripi-bench $(LIBS) $(SPVS)
 test-sched-unit:
 	bash tests/host/run_sched_unit.sh
 
+test-npu-core-unit:
+	bash tests/host/run_npu_core_unit.sh
+
 # ---- Sanitizer-instrumented build graph (ASan + UBSan) ----
 $(SAN_OBJ)/%.o: csrc/%.c $(SANFLAGS_STAMP) | $(SAN_OBJ)
 	$(CC_CMD) $(SAN_FLAGS) -MMD -MP -MF $(@:.o=.d) -c $< -o $@
@@ -281,8 +284,8 @@ $(BUILD_SAN)/libtripi_v2.so.$(SOVERSION): $(V2_SAN_OBJS) $(SAN_PIC)/tripi_stream
 $(BUILD_SAN)/libtripi_v4.so.$(SOVERSION): $(V4_SAN_OBJS) csrc/exports/libtripi_v4.map | $(BUILD_SAN)
 	$(call LINK_SHLIB,$(SAN_FLAGS),csrc/exports/libtripi_v4.map,$(V4_SAN_OBJS),-lm -pthread)
 
-$(BUILD_SAN)/libtripi_npu.so.$(SOVERSION): $(SAN_PIC)/tripi_npu.o $(SAN_PIC)/tripi_hash.o csrc/exports/libtripi_npu.map | $(BUILD_SAN)
-	$(call LINK_SHLIB,$(SAN_FLAGS),csrc/exports/libtripi_npu.map,$(SAN_PIC)/tripi_npu.o $(SAN_PIC)/tripi_hash.o,-lm -pthread)
+$(BUILD_SAN)/libtripi_npu.so.$(SOVERSION): $(SAN_PIC)/tripi_npu.o $(SAN_PIC)/tripi_npu_core.o $(SAN_PIC)/tripi_hash.o csrc/exports/libtripi_npu.map | $(BUILD_SAN)
+	$(call LINK_SHLIB,$(SAN_FLAGS),csrc/exports/libtripi_npu.map,$(SAN_PIC)/tripi_npu.o $(SAN_PIC)/tripi_npu_core.o $(SAN_PIC)/tripi_hash.o,-lm -pthread)
 
 $(BUILD_SAN)/libtripi_vpu.so.$(SOVERSION): $(SAN_PIC)/tripi_vpu.o csrc/exports/libtripi_vpu.map | $(BUILD_SAN)
 	$(call LINK_SHLIB,$(SAN_FLAGS),csrc/exports/libtripi_vpu.map,$(SAN_PIC)/tripi_vpu.o,-lm)

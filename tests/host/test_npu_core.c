@@ -1,0 +1,551 @@
+/*
+ * test_npu_core.c - Host-native unit tests for R5 (unified NpuDev core) and
+ *                   W3b (dependency-DAG NPU job pipelining & telemetry).
+ *
+ * Mocks /dev/aipu UAPI ioctls via TriPiNpuIoOps and runs under ASan+UBSan+LSan
+ * and TSan via `make test-npu-core-unit`.
+ */
+#define _GNU_SOURCE
+
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+
+#include "tripi_npu_core.h"
+
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, msg); \
+        exit(1); \
+    } \
+} while (0)
+
+/* ============================================================================
+ * Mock /dev/aipu UAPI Device
+ * ============================================================================ */
+
+#define MOCK_ASID0_BASE 0x100000000ULL
+#define MOCK_MAX_ALLOCS 64
+#define MOCK_MAX_QUEUE  32
+
+typedef struct {
+    void    *va;
+    size_t   bytes;
+    uint64_t pa;
+    uint64_t offset;
+    bool     freed;
+} MockAlloc;
+
+typedef struct {
+    uint64_t job_id;
+    uint64_t head_tcb_pa;
+    uint32_t submit_seq;
+} MockJob;
+
+typedef struct {
+    int       fake_fd;
+    double    sim_clock_s;
+    uint64_t  next_pa;
+    uint64_t  next_off;
+    uint64_t  next_id;
+
+    MockAlloc allocs[MOCK_MAX_ALLOCS];
+    int       n_allocs;
+
+    MockJob   queue[MOCK_MAX_QUEUE];
+    int       q_len;
+    int       max_q_seen;
+
+    /* Recorded submission order (tcb_off / 128 or head_tcb_pa) */
+    uint64_t  submit_order[64];
+    int       n_submitted;
+
+    /* Counters */
+    int       n_slot_maps;
+    int       n_free_bufs;
+    int       n_slot_frees;
+    int       n_wbuf_frees;
+    int       n_wait_status_calls;
+    int       n_query_status_calls;
+    int       n_poll_calls;
+
+    /* Fault injection knobs */
+    bool      force_wait_enotty;
+    bool      force_timeout;
+    bool      force_exception;
+    bool      complete_reverse_order; /* complete newest inflight job first */
+    bool      complete_one_at_a_time;
+    double    wait_step_s;
+    double    map_step_s;
+} MockAipu;
+
+static void mock_aipu_init(MockAipu *m) {
+    memset(m, 0, sizeof(*m));
+    m->fake_fd     = 42;
+    m->sim_clock_s = 100.0;
+    m->next_pa     = MOCK_ASID0_BASE + 0x100000ULL;
+    m->next_off    = 0x10000ULL;
+    m->next_id     = 1;
+    m->wait_step_s = 0.002;
+    m->map_step_s  = 0.0005;
+}
+
+static void mock_aipu_cleanup_leaks(MockAipu *m) {
+    /* Free any backing memory that was intentionally skipped on dma_uncertain close */
+    for (int i = 0; i < m->n_allocs; i++) {
+        if (!m->allocs[i].freed && m->allocs[i].va) {
+            free(m->allocs[i].va);
+            m->allocs[i].va = NULL;
+            m->allocs[i].freed = true;
+        }
+    }
+}
+
+static int mock_open(const char *path, int flags, void *ctx) {
+    (void)flags;
+    MockAipu *m = (MockAipu *)ctx;
+    if (strcmp(path, "/dev/aipu") == 0) return m->fake_fd;
+    errno = ENOENT;
+    return -1;
+}
+
+static int mock_close(int fd, void *ctx) {
+    MockAipu *m = (MockAipu *)ctx;
+    CHECK(fd == m->fake_fd, "close called with unexpected fd");
+    return 0;
+}
+
+static void *mock_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off, void *ctx) {
+    (void)addr; (void)prot; (void)flags; (void)fd;
+    MockAipu *m = (MockAipu *)ctx;
+    uint64_t raw_off = (uint64_t)off & ~AIPU_WBUF_MMAP_CACHED;
+    for (int i = 0; i < m->n_allocs; i++) {
+        if (m->allocs[i].offset == raw_off) {
+            if (!m->allocs[i].va) {
+                m->allocs[i].va = calloc(1, len);
+                m->allocs[i].bytes = len;
+            }
+            return m->allocs[i].va;
+        }
+    }
+    return MAP_FAILED;
+}
+
+static int mock_munmap(void *addr, size_t len, void *ctx) {
+    (void)len;
+    MockAipu *m = (MockAipu *)ctx;
+    for (int i = 0; i < m->n_allocs; i++) {
+        if (m->allocs[i].va == addr) {
+            free(m->allocs[i].va);
+            m->allocs[i].va = NULL;
+            m->allocs[i].freed = true;
+            return 0;
+        }
+    }
+    return 0;
+}
+
+static int mock_poll(struct pollfd *fds, nfds_t nfds, int timeout_ms, void *ctx) {
+    (void)fds; (void)nfds; (void)timeout_ms;
+    MockAipu *m = (MockAipu *)ctx;
+    m->n_poll_calls++;
+    m->sim_clock_s += m->wait_step_s;
+    if (m->force_timeout) return 0;
+    if (fds && nfds > 0) fds[0].revents = POLLIN;
+    return 1;
+}
+
+static double mock_mono_sec(void *ctx) {
+    MockAipu *m = (MockAipu *)ctx;
+    return m->sim_clock_s;
+}
+
+static uint32_t mock_drain_completions(MockAipu *m, struct aipu_job_status_desc *st, uint32_t max_cnt) {
+    if (m->force_timeout) return 0;
+    uint32_t done = 0;
+    while (m->q_len > 0 && done < max_cnt) {
+        int pick = m->complete_reverse_order ? (m->q_len - 1) : 0;
+        st[done].job_id = m->queue[pick].job_id;
+        st[done].state  = m->force_exception ? 0x2u : AIPU_JOB_STATE_DONE;
+        /* Shift queue */
+        for (int i = pick; i + 1 < m->q_len; i++) m->queue[i] = m->queue[i + 1];
+        m->q_len--;
+        done++;
+        if (m->complete_one_at_a_time) break;
+    }
+    return done;
+}
+
+static int mock_ioctl(int fd, unsigned long req, void *arg, void *ctx) {
+    MockAipu *m = (MockAipu *)ctx;
+    CHECK(fd == m->fake_fd, "ioctl on wrong fd");
+
+    if (req == AIPU_IOCTL_QUERY_CAP) {
+        struct aipu_cap *cap = (struct aipu_cap *)arg;
+        memset(cap, 0, sizeof(*cap));
+        cap->asid_cnt = 4;
+        cap->asid_base[0] = MOCK_ASID0_BASE;
+        cap->partition_cap.version = AIPU_ISA_VERSION_ZHOUYI_V3;
+        return 0;
+    }
+    if (req == AIPU_IOCTL_ALLOC_GRID_ID) {
+        *(int *)arg = 0x1234;
+        return 0;
+    }
+    if (req == AIPU_IOCTL_REQ_BUF) {
+        struct aipu_buf_request *rq = (struct aipu_buf_request *)arg;
+        CHECK(m->n_allocs < MOCK_MAX_ALLOCS, "mock alloc table full");
+        uint64_t pa  = (m->next_pa + 4095ULL) & ~4095ULL;
+        uint64_t off = m->next_off;
+        m->next_pa  = pa + rq->bytes + 4096ULL;
+        m->next_off = off + rq->bytes + 4096ULL;
+        rq->desc.pa         = pa;
+        rq->desc.dev_offset = off;
+        rq->desc.bytes      = rq->bytes;
+        m->allocs[m->n_allocs++] = (MockAlloc){ NULL, (size_t)rq->bytes, pa, off, false };
+        return 0;
+    }
+    if (req == AIPU_IOCTL_FREE_BUF) {
+        m->n_free_bufs++;
+        return 0;
+    }
+    if (req == AIPU_IOCTL_BUF_CACHE_INVALID) {
+        return 0;
+    }
+    if (req == AIPU_IOCTL_SLOT_ALLOC) {
+        struct aipu_slot_req *sr = (struct aipu_slot_req *)arg;
+        uint64_t pa = (m->next_pa + 4095ULL) & ~4095ULL;
+        m->next_pa = pa + sr->bytes + 4096ULL;
+        sr->id = m->next_id++;
+        sr->pa = pa;
+        return 0;
+    }
+    if (req == AIPU_IOCTL_SLOT_FREE) {
+        m->n_slot_frees++;
+        return 0;
+    }
+    if (req == AIPU_IOCTL_WBUF_ALLOC) {
+        struct aipu_wbuf_req *wr = (struct aipu_wbuf_req *)arg;
+        CHECK(m->n_allocs < MOCK_MAX_ALLOCS, "mock wbuf table full");
+        uint64_t off = m->next_off;
+        m->next_off = off + wr->bytes + 4096ULL;
+        wr->id = m->next_id++;
+        wr->mmap_offset = off;
+        m->allocs[m->n_allocs++] = (MockAlloc){ NULL, (size_t)wr->bytes, 0, off, false };
+        return 0;
+    }
+    if (req == AIPU_IOCTL_WBUF_FREE) {
+        m->n_wbuf_frees++;
+        return 0;
+    }
+    if (req == AIPU_IOCTL_SLOT_MAP) {
+        m->n_slot_maps++;
+        m->sim_clock_s += m->map_step_s;
+        return 0;
+    }
+    if (req == AIPU_IOCTL_SCHEDULE_JOB) {
+        struct aipu_job_desc *jd = (struct aipu_job_desc *)arg;
+        CHECK(m->q_len < MOCK_MAX_QUEUE, "mock job queue full");
+        m->queue[m->q_len++] = (MockJob){ jd->job_id, jd->head_tcb_pa, (uint32_t)m->n_submitted };
+        if (m->q_len > m->max_q_seen) m->max_q_seen = m->q_len;
+        if (m->n_submitted < 64) m->submit_order[m->n_submitted] = jd->head_tcb_pa;
+        m->n_submitted++;
+        return 0;
+    }
+    if (req == AIPU_IOCTL_WAIT_STATUS) {
+        m->n_wait_status_calls++;
+        m->sim_clock_s += m->wait_step_s;
+        if (m->force_wait_enotty) {
+            errno = ENOTTY;
+            return -1;
+        }
+        if (m->force_timeout) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        struct aipu_wait_status *ws = (struct aipu_wait_status *)arg;
+        struct aipu_job_status_desc *st = (struct aipu_job_status_desc *)(uintptr_t)ws->statuses;
+        ws->completed_count = mock_drain_completions(m, st, ws->max_count);
+        return 0;
+    }
+    if (req == AIPU_IOCTL_QUERY_STATUS) {
+        m->n_query_status_calls++;
+        struct aipu_job_status_query *q = (struct aipu_job_status_query *)arg;
+        q->poll_cnt = mock_drain_completions(m, q->status, q->max_cnt);
+        return 0;
+    }
+    errno = EINVAL;
+    return -1;
+}
+
+static TriPiNpuIoOps make_mock_ops(MockAipu *m) {
+    TriPiNpuIoOps ops;
+    ops.open_fn     = mock_open;
+    ops.close_fn    = mock_close;
+    ops.ioctl_fn    = mock_ioctl;
+    ops.mmap_fn     = mock_mmap;
+    ops.munmap_fn   = mock_munmap;
+    ops.poll_fn     = mock_poll;
+    ops.mono_sec_fn = mock_mono_sec;
+    ops.ctx         = m;
+    return ops;
+}
+
+/* ============================================================================
+ * Test Groups
+ * ============================================================================ */
+
+static void test_core_alloc_reloc_and_slot_map(void) {
+    MockAipu m;
+    mock_aipu_init(&m);
+    TriPiNpuIoOps ops = make_mock_ops(&m);
+
+    NpuDev d;
+    tripi_npu_dev_init(&d, &ops);
+    char err[128] = {0};
+    CHECK(tripi_npu_dev_open(&d, err, sizeof(err)) == 0, "dev_open ok");
+    CHECK(d.asid0 == MOCK_ASID0_BASE && d.grid_id == 0x1234, "cap & grid_id populated");
+
+    /* Allocate 2 ping-pong slots + 4 layer wbufs */
+    CHECK(tripi_npu_dev_alloc_slots_and_wbufs(&d, 4, 4096, err, sizeof(err)) == 0, "slots+wbufs ok");
+    CHECK(d.n_wbufs == 4 && d.slots[0].id != 0 && d.slots[1].id != 0, "2 slots & 4 wbufs allocated");
+    tripi_npu_dev_unmap_wbuf_vas(&d);
+    CHECK(d.wbufs[0].va == NULL && d.wbufs[3].va == NULL, "wbuf VAs unmapped after load");
+
+    /* Allocate buffers: buf[0]=regular TCB buf with init, buf[1]=4 MiB GM window */
+    uint8_t payload[64];
+    memset(payload, 0xAA, sizeof(payload));
+    TriPiNpuBufDesc bdescs[2];
+    memset(bdescs, 0, sizeof(bdescs));
+    bdescs[0].nbytes = 4096; bdescs[0].flags = TRIPI_NPU_BFLAG_HAS_INIT; bdescs[0].init_len = 64; bdescs[0].init_off = 0;
+    bdescs[1].nbytes = TRIPI_GM_WINDOW; bdescs[1].flags = TRIPI_NPU_BFLAG_GM_WINDOW;
+
+    /* Test all 6 relocation kinds into buf[0] */
+    TriPiNpuReloc relocs[6];
+    memset(relocs, 0, sizeof(relocs));
+    relocs[0] = (TriPiNpuReloc){ 0,  0, TRIPI_NPU_RELOC_BUF_ASID0_U32,  1, 16 };
+    relocs[1] = (TriPiNpuReloc){ 0,  4, TRIPI_NPU_RELOC_SLOT_ASID0_U32, 1, 32 };
+    relocs[2] = (TriPiNpuReloc){ 0,  8, TRIPI_NPU_RELOC_GRID_ASID01_64, 0, 0x1000 };
+    relocs[3] = (TriPiNpuReloc){ 0, 24, TRIPI_NPU_RELOC_GRID_GM_PA_64,  1, 0 };
+    relocs[4] = (TriPiNpuReloc){ 0, 32, TRIPI_NPU_RELOC_GRID_ID_HI16,   0, 0 };
+    relocs[5] = (TriPiNpuReloc){ 0, 36, TRIPI_NPU_RELOC_TASK_GRID_ID16, 0, 0 };
+
+    CHECK(tripi_npu_dev_alloc_and_reloc_dir(&d, bdescs, 2, relocs, 6, payload, NULL) == 0, "alloc+reloc ok");
+    CHECK((d.bufs[1].pa & (TRIPI_GM_WINDOW - 1u)) == 0, "GM window PA is 4 MiB aligned");
+
+    uint32_t v0 = 0, v1 = 0, v4 = 0;
+    uint64_t a0 = 0, a1 = 0, gm_pa = 0;
+    uint16_t v5 = 0;
+    memcpy(&v0, d.bufs[0].va + 0, 4);
+    memcpy(&v1, d.bufs[0].va + 4, 4);
+    memcpy(&a0, d.bufs[0].va + 8, 8);
+    memcpy(&a1, d.bufs[0].va + 16, 8);
+    memcpy(&gm_pa, d.bufs[0].va + 24, 8);
+    memcpy(&v4, d.bufs[0].va + 32, 4);
+    memcpy(&v5, d.bufs[0].va + 36, 2);
+    CHECK(v0 == d.bufs[1].dev_addr + 16u, "RELOC_BUF_ASID0_U32");
+    CHECK(v1 == d.slots[1].dev_addr + 32u, "RELOC_SLOT_ASID0_U32");
+    CHECK(a0 == (MOCK_ASID0_BASE | AIPU_ASID_RD | AIPU_ASID_WR), "RELOC_GRID_ASID01_64 a0");
+    CHECK(a1 == ((MOCK_ASID0_BASE + 0x1000ULL) | AIPU_ASID_RD | AIPU_ASID_WR), "RELOC_GRID_ASID01_64 a1");
+    CHECK(gm_pa == d.bufs[1].pa, "RELOC_GRID_GM_PA_64");
+    CHECK(v4 == (0x1234u << 16), "RELOC_GRID_ID_HI16");
+    CHECK(v5 == 0x1234u, "RELOC_TASK_GRID_ID16");
+
+    /* Ping-pong slot mapping & caching */
+    CHECK(tripi_npu_dev_slot_map(&d, 0) == 0 && m.n_slot_maps == 1, "slot_map layer 0");
+    CHECK(tripi_npu_dev_slot_map(&d, 0) == 0 && m.n_slot_maps == 1, "slot_map layer 0 cache hit");
+    CHECK(tripi_npu_dev_slot_map(&d, 1) == 0 && m.n_slot_maps == 2, "slot_map layer 1");
+    CHECK(tripi_npu_dev_slot_map(&d, 2) == 0 && m.n_slot_maps == 3, "slot_map layer 2 evicts slot 0");
+    CHECK(d.telemetry.map_time_s > 0.0014 && d.stats.slot_maps == 3, "map_time_s telemetry recorded");
+
+    tripi_npu_dev_close(&d);
+    CHECK(m.n_free_bufs == 2 && m.n_slot_frees == 2 && m.n_wbuf_frees == 4, "all DMA/slot/wbuf freed cleanly");
+    mock_aipu_cleanup_leaks(&m);
+    printf("ok (1) core open, ASID0, GM align, 6 relocs, ping-pong slot_map, clean close\n");
+}
+
+static void test_wait_fallback_timeout_and_quarantine(void) {
+    /* 1. WAIT_STATUS ENOTTY fallback -> poll() + QUERY_STATUS */
+    {
+        MockAipu m;
+        mock_aipu_init(&m);
+        m.force_wait_enotty = true;
+        TriPiNpuIoOps ops = make_mock_ops(&m);
+        NpuDev d;
+        tripi_npu_dev_init(&d, &ops);
+        CHECK(tripi_npu_dev_open(&d, NULL, 0) == 0, "open ok");
+        TriPiNpuBufDesc bd = { 4096, 0, 0, 0, 0 };
+        CHECK(tripi_npu_dev_alloc_and_reloc_dir(&d, &bd, 1, NULL, 0, NULL, NULL) == 0, "buf ok");
+
+        CHECK(tripi_npu_dev_submit_and_wait(&d, 0, 0, 1) == 0, "fallback poll+QUERY_STATUS succeeds");
+        CHECK(!d.use_wait_status && m.n_wait_status_calls == 1 && m.n_poll_calls == 1 && m.n_query_status_calls == 1,
+              "switched permanently from WAIT_STATUS to poll+QUERY_STATUS");
+        CHECK(d.stats.jobs_submitted == 1 && d.stats.jobs_completed == 1, "job counters incremented");
+
+        tripi_npu_dev_close(&d);
+        mock_aipu_cleanup_leaks(&m);
+    }
+
+    /* 2. Timeout -> quarantine + dma_uncertain + skip DMA frees on close */
+    {
+        MockAipu m;
+        mock_aipu_init(&m);
+        m.force_timeout = true;
+        m.wait_step_s = 0.25;
+        TriPiNpuIoOps ops = make_mock_ops(&m);
+        NpuDev d;
+        tripi_npu_dev_init(&d, &ops);
+        d.job_timeout_s = 0.5;
+        CHECK(tripi_npu_dev_open(&d, NULL, 0) == 0, "open ok");
+        TriPiNpuBufDesc bd = { 4096, 0, 0, 0, 0 };
+        CHECK(tripi_npu_dev_alloc_and_reloc_dir(&d, &bd, 1, NULL, 0, NULL, NULL) == 0, "buf ok");
+
+        int rc = tripi_npu_dev_submit_and_wait(&d, 0, 0, 1);
+        CHECK(rc == -2 && d.quarantined && d.dma_uncertain && d.sticky_err == -2,
+              "timeout returns -2 and quarantines with dma_uncertain");
+        CHECK(tripi_npu_dev_submit_and_wait(&d, 0, 0, 1) == -2, "quarantined dev rejects new jobs");
+
+        tripi_npu_dev_close(&d);
+        CHECK(m.n_free_bufs == 0, "dma_uncertain close skips FREE_BUF ioctl");
+        mock_aipu_cleanup_leaks(&m);
+    }
+
+    /* 3. Exception state -> returns -1 and quarantines */
+    {
+        MockAipu m;
+        mock_aipu_init(&m);
+        m.force_exception = true;
+        TriPiNpuIoOps ops = make_mock_ops(&m);
+        NpuDev d;
+        tripi_npu_dev_init(&d, &ops);
+        CHECK(tripi_npu_dev_open(&d, NULL, 0) == 0, "open ok");
+        TriPiNpuBufDesc bd = { 4096, 0, 0, 0, 0 };
+        CHECK(tripi_npu_dev_alloc_and_reloc_dir(&d, &bd, 1, NULL, 0, NULL, NULL) == 0, "buf ok");
+
+        int rc = tripi_npu_dev_submit_and_wait(&d, 0, 0, 1);
+        CHECK(rc == -1 && d.quarantined && d.sticky_err == -1, "exception quarantines runner");
+        tripi_npu_dev_close(&d);
+        mock_aipu_cleanup_leaks(&m);
+    }
+
+    printf("ok (2) WAIT_STATUS ENOTTY fallback, timeout quarantine + dma_uncertain safety, exception handling\n");
+}
+
+static void test_w3b_dag_pipelining(void) {
+    /* 1. Legacy serial jobs (flags == 0) -> strict 1-at-a-time */
+    {
+        MockAipu m;
+        mock_aipu_init(&m);
+        TriPiNpuIoOps ops = make_mock_ops(&m);
+        NpuDev d;
+        tripi_npu_dev_init(&d, &ops);
+        d.pipeline_enabled = true;
+        CHECK(tripi_npu_dev_open(&d, NULL, 0) == 0, "open ok");
+        TriPiNpuBufDesc bd = { 16384, 0, 0, 0, 0 };
+        CHECK(tripi_npu_dev_alloc_and_reloc_dir(&d, &bd, 1, NULL, 0, NULL, NULL) == 0, "buf ok");
+
+        TriPiNpuJobDesc jobs[4] = {
+            { 0, 0,    1, 0 },
+            { 0, 1024, 1, 0 },
+            { 0, 2048, 1, 0 },
+            { 0, 3072, 1, 0 },
+        };
+        CHECK(tripi_npu_dev_run_jobs_dag(&d, jobs, 4, NULL) == 0, "legacy serial DAG ok");
+        CHECK(m.max_q_seen == 1 && d.telemetry.max_inflight_observed == 1 && d.telemetry.pipelined_waves == 0,
+              "legacy flags==0 runs strictly serially");
+        CHECK(d.telemetry.jobs_submitted == 4 && d.telemetry.jobs_completed == 4, "4/4 completed");
+        tripi_npu_dev_close(&d);
+        mock_aipu_cleanup_leaks(&m);
+    }
+
+    /* 2. 4 independent jobs -> all 4 submitted concurrently before waiting, out-of-order completion */
+    {
+        MockAipu m;
+        mock_aipu_init(&m);
+        m.complete_reverse_order = true;
+        m.complete_one_at_a_time = true;
+        TriPiNpuIoOps ops = make_mock_ops(&m);
+        NpuDev d;
+        tripi_npu_dev_init(&d, &ops);
+        d.pipeline_enabled = true;
+        CHECK(tripi_npu_dev_open(&d, NULL, 0) == 0, "open ok");
+        TriPiNpuBufDesc bd = { 16384, 0, 0, 0, 0 };
+        CHECK(tripi_npu_dev_alloc_and_reloc_dir(&d, &bd, 1, NULL, 0, NULL, NULL) == 0, "buf ok");
+
+        TriPiNpuJobDesc jobs[4] = {
+            { 0, 0,    1, TRIPI_NPU_JOB_FLAG_INDEPENDENT },
+            { 0, 1024, 1, TRIPI_NPU_JOB_FLAG_INDEPENDENT },
+            { 0, 2048, 1, TRIPI_NPU_JOB_FLAG_INDEPENDENT },
+            { 0, 3072, 1, TRIPI_NPU_JOB_FLAG_INDEPENDENT },
+        };
+        CHECK(tripi_npu_dev_run_jobs_dag(&d, jobs, 4, NULL) == 0, "independent wave ok");
+        CHECK(m.max_q_seen == 4 && d.telemetry.max_inflight_observed == 4 && d.telemetry.pipelined_waves >= 1,
+              "all 4 independent jobs overlapped concurrently");
+        CHECK(d.telemetry.jobs_completed == 4 && d.telemetry.exposed_wait_s > 0.0, "telemetry accurate");
+        tripi_npu_dev_close(&d);
+        mock_aipu_cleanup_leaks(&m);
+    }
+
+    /* 3. Diamond DAG: J0 -> {J1, J2} -> J3 (encoded in flags) */
+    {
+        MockAipu m;
+        mock_aipu_init(&m);
+        m.complete_one_at_a_time = true;
+        TriPiNpuIoOps ops = make_mock_ops(&m);
+        NpuDev d;
+        tripi_npu_dev_init(&d, &ops);
+        d.pipeline_enabled = true;
+        CHECK(tripi_npu_dev_open(&d, NULL, 0) == 0, "open ok");
+        TriPiNpuBufDesc bd = { 16384, 0, 0, 0, 0 };
+        CHECK(tripi_npu_dev_alloc_and_reloc_dir(&d, &bd, 1, NULL, 0, NULL, NULL) == 0, "buf ok");
+
+        TriPiNpuJobDesc jobs[4] = {
+            { 0, 0,    1, TRIPI_NPU_JOB_DEP_MASK(0x0) }, /* J0: no deps */
+            { 0, 1024, 1, TRIPI_NPU_JOB_DEP_MASK(0x1) }, /* J1: depends on J0 */
+            { 0, 2048, 1, TRIPI_NPU_JOB_DEP_MASK(0x1) }, /* J2: depends on J0 */
+            { 0, 3072, 1, TRIPI_NPU_JOB_DEP_MASK(0x6) }, /* J3: depends on J1 & J2 */
+        };
+        CHECK(tripi_npu_dev_run_jobs_dag(&d, jobs, 4, NULL) == 0, "diamond DAG ok");
+        CHECK(m.max_q_seen == 2 && d.telemetry.max_inflight_observed == 2, "J1 & J2 ran concurrently (max_inflight=2)");
+        uint64_t base = d.bufs[0].pa;
+        CHECK(m.submit_order[0] == base + 0, "J0 submitted first");
+        CHECK((m.submit_order[1] == base + 1024 && m.submit_order[2] == base + 2048), "J1 & J2 submitted second");
+        CHECK(m.submit_order[3] == base + 3072, "J3 submitted last after J1 & J2");
+
+        /* Same diamond DAG with pipeline_enabled=false -> strictly serial */
+        tripi_npu_dev_reset_stats(&d);
+        m.max_q_seen = 0;
+        d.pipeline_enabled = false;
+        CHECK(tripi_npu_dev_run_jobs_dag(&d, jobs, 4, NULL) == 0, "serial fallback ok");
+        CHECK(m.max_q_seen == 1 && d.telemetry.pipelined_waves == 0, "pipeline_enabled=false forces serial");
+
+        /* Cycle detection: J0 depends on J1, J1 depends on J0 -> -EINVAL, 0 submitted */
+        d.pipeline_enabled = true;
+        TriPiNpuJobDesc cyc[2] = {
+            { 0, 0,    1, TRIPI_NPU_JOB_DEP_MASK(0x2) },
+            { 0, 1024, 1, TRIPI_NPU_JOB_DEP_MASK(0x1) },
+        };
+        int prev_sub = m.n_submitted;
+        CHECK(tripi_npu_dev_run_jobs_dag(&d, cyc, 2, NULL) == -EINVAL && m.n_submitted == prev_sub,
+              "cycle rejected before submitting any job");
+
+        tripi_npu_dev_close(&d);
+        mock_aipu_cleanup_leaks(&m);
+    }
+
+    printf("ok (3) W3b DAG pipelining (serial legacy, independent wave, diamond DAG, toggle off, cycle reject)\n");
+}
+
+int main(void) {
+    test_core_alloc_reloc_and_slot_map();
+    test_wait_fallback_timeout_and_quarantine();
+    test_w3b_dag_pipelining();
+    printf("ALL PASS (3 groups)\n");
+    return 0;
+}
