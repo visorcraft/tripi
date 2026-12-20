@@ -191,10 +191,62 @@ static void test_versioned_placement_cache(void) {
     rmdir(dir);
 }
 
+static void test_runtime_select_autotune(void) {
+    char dir[256];
+    snprintf(dir, sizeof(dir), "/tmp/tripi_test_place_auto_%d", (int)getpid());
+    setenv("TRIPI_PLACEMENT_CACHE_DIR", dir, 1);
+    unsetenv("TRIPI_PLACEMENT_AUTOTUNE");
+    CHECK(!tripi_placement_autotune_requested(), "autotune defaults off");
+    setenv("TRIPI_PLACEMENT_AUTOTUNE", "1", 1);
+    CHECK(tripi_placement_autotune_requested(), "TRIPI_PLACEMENT_AUTOTUNE=1 must enable autotune");
+    setenv("TRIPI_PLACEMENT_AUTOTUNE", "0", 1);
+    CHECK(!tripi_placement_autotune_requested(), "TRIPI_PLACEMENT_AUTOTUNE=0 must disable autotune");
+
+    TriPiPlacementFingerprint fp;
+    tripi_placement_build_fingerprint("model_sha256_auto", "pack_sha256_auto", "1.9.0-w2", "aipu-panvk", &fp);
+
+    TriPiBwProfile bw;
+    memset(&bw, 0, sizeof(bw));
+    TriPiPlacementDecision dec;
+    int rc = tripi_placement_select(
+        "qwen35", TRIPI_WFMT_Q4, 64, true, true, &bw,
+        15e9, 15e9, 0.45, 0.25f, &fp, dir, 0, 100.0, 2500.0, NULL, NULL, &dec);
+    CHECK(rc == 0 && !dec.probed && strcmp(dec.source, "static") == 0,
+          "select without autotune must stay on static lookup (src=%s)", dec.source);
+
+    MockProbeCtx m = { .cpu_ms = 100.0, .gpu_only_ms = 92.0, .npu_only_ms = 90.0, .both_ms = 80.0, .calls = 0 };
+    rc = tripi_placement_select(
+        "qwen35", TRIPI_WFMT_Q4, 64, true, true, &bw,
+        15e9, 15e9, 0.45, 0.25f, &fp, dir, 1, 100.0, 2500.0, mock_probe_fn, &m, &dec);
+    CHECK(rc == 0 && dec.probed && strcmp(dec.source, "probe") == 0,
+          "autotune select must record source=probe (src=%s probed=%d)", dec.source, dec.probed);
+    CHECK(m.calls > 0, "runtime probe callback must run");
+
+    TriPiPlacementDecision cached;
+    CHECK(tripi_placement_cache_load(dir, &fp, &cached) == 0, "autotune winner must be saved to cache");
+    CHECK(cached.from_cache && strcmp(cached.source, "cache") == 0,
+          "warm reload must distinguish cache from probe/static");
+
+    rc = tripi_placement_select(
+        "qwen35", TRIPI_WFMT_Q4, 64, true, true, &bw,
+        15e9, 15e9, 0.45, 0.25f, &fp, dir, 1, 100.0, 2500.0, mock_probe_fn, &m, &dec);
+    CHECK(rc == 0 && dec.from_cache && strcmp(dec.source, "cache") == 0,
+          "second select must hit cache and skip a new probe");
+
+    char fpath[512];
+    snprintf(fpath, sizeof(fpath), "%s/v%u_%016llx.tplace",
+             dir, TRIPI_PLACEMENT_CACHE_VERSION, (unsigned long long)tripi_placement_fingerprint_hash(&fp));
+    unlink(fpath);
+    rmdir(dir);
+    unsetenv("TRIPI_PLACEMENT_CACHE_DIR");
+    unsetenv("TRIPI_PLACEMENT_AUTOTUNE");
+}
+
 int main(void) {
     test_static_policy_table();
     test_candidates_and_bounded_probe();
     test_versioned_placement_cache();
+    test_runtime_select_autotune();
     printf("test_placement_unit: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

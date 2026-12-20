@@ -2634,7 +2634,7 @@ static void print_usage(const char *prog) {
         "  --long-context-policy <exact|bounded>  Explicit long-context KV policy\n"
         "  --gpu-head-frac <f>        Mali-G720 GPU LM head fraction\n"
         "  --cpu-only / --no-npu / --no-gpu / --no-spec / --npu-force\n"
-        "  --eager-npu / --lazy-npu / --log-plan\n"
+        "  --eager-npu / --lazy-npu / --log-plan / --placement-autotune\n"
         "  --mtp / --mtp-k <n>        Explicitly enable MTP (built-in MTP defaults to auto; --no-spec disables)\n"
         "  --pld / --pld-k <n>        Enable L1+L2 PLD speculative decoding (default: off)\n"
         "  --eagle3 <path>            Optional Eagle3 GGUF (for gpt-oss)\n"
@@ -2814,6 +2814,7 @@ int main(int argc, char **argv) {
             cfg.bounded_kv_policy = (strcmp(lcp, "bounded") == 0) ? TRIPI_POLICY_ON : TRIPI_POLICY_OFF;
         }
         else if (strcmp(a, "--log-plan") == 0) cfg.log_plan = 1;
+        else if (strcmp(a, "--placement-autotune") == 0) setenv("TRIPI_PLACEMENT_AUTOTUNE", "1", 1);
         else if (strcmp(a, "--stream") == 0) cfg.stream_experts = 1;
         else if (strcmp(a, "--cache-gib") == 0 && i + 1 < argc) cfg.cache_gib = strtod(argv[++i], NULL);
         else if (strcmp(a, "--io-backend") == 0 && i + 1 < argc) cfg.io_backend = atoi(argv[++i]);

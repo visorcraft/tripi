@@ -87,6 +87,12 @@ TriPiPlacementMode tripi_placement_resolve_mode(void) {
     return TRIPI_PLACE_MODE_AUTO;
 }
 
+bool tripi_placement_autotune_requested(void) {
+    const char *env = getenv("TRIPI_PLACEMENT_AUTOTUNE");
+    if (!env || !env[0]) return false;
+    return (strcmp(env, "1") == 0 || strcmp(env, "true") == 0 || strcmp(env, "on") == 0);
+}
+
 TriPiWeightFmt tripi_placement_classify_ggml_type(int ggml_type, bool is_npu_tern) {
     if (is_npu_tern) return TRIPI_WFMT_SUB4;
     /* Q2_K=10, IQ2_XXS=16, IQ2_XS=17, IQ1_S=19, IQ2_S=22, IQ1_M=29, TQ1_0=34, TQ2_0=35, PQ2_0=42/142 */
@@ -567,6 +573,95 @@ int tripi_placement_cache_save(
     if (rename(tmp_path, path) != 0) {
         unlink(tmp_path);
         return -1;
+    }
+    return 0;
+}
+
+static void placement_fill_static(
+    const char *arch,
+    TriPiWeightFmt wfmt,
+    int nl,
+    bool has_npu_pack,
+    bool has_gpu_head,
+    TriPiPlacementDecision *out
+) {
+    memset(out, 0, sizeof(*out));
+    (void)tripi_placement_static_lookup(arch, wfmt, nl, has_npu_pack, has_gpu_head,
+                                        TRIPI_PHASE_PREFILL, &out->prefill);
+    (void)tripi_placement_static_lookup(arch, wfmt, nl, has_npu_pack, has_gpu_head,
+                                        TRIPI_PHASE_DECODE, &out->decode_m1);
+    out->verify = out->decode_m1;
+    out->from_cache = false;
+    out->probed = false;
+    copy_str_trunc(out->source, sizeof(out->source), "static");
+}
+
+int tripi_placement_select(
+    const char *arch,
+    TriPiWeightFmt wfmt,
+    int nl,
+    bool has_npu_pack,
+    bool has_gpu_head,
+    const TriPiBwProfile *bw_prof,
+    double cpu_ffn_bytes,
+    double npu_ffn_bytes,
+    double bundle_npu_frac,
+    float rec_gpu_head_frac,
+    const TriPiPlacementFingerprint *fp,
+    const char *cache_dir,
+    int autotune,
+    double est_step_ms,
+    double budget_ms,
+    TriPiPlacementProbeFn probe_fn,
+    void *probe_ctx,
+    TriPiPlacementDecision *out
+) {
+    if (!out) return -1;
+    if (fp && tripi_placement_cache_load(cache_dir, fp, out) == 0) {
+        return 0;
+    }
+    placement_fill_static(arch, wfmt, nl, has_npu_pack, has_gpu_head, out);
+    if (!autotune || !probe_fn) return 0;
+
+    TriPiPlacementCandidate pf_cands[TRIPI_PLACEMENT_MAX_CANDS];
+    TriPiPlacementCandidate dec_cands[TRIPI_PLACEMENT_MAX_CANDS];
+    int n_pf = tripi_placement_build_candidates(
+        arch, wfmt, nl, has_npu_pack, has_gpu_head, bw_prof,
+        cpu_ffn_bytes, npu_ffn_bytes, bundle_npu_frac, rec_gpu_head_frac,
+        TRIPI_PHASE_PREFILL, pf_cands, TRIPI_PLACEMENT_MAX_CANDS);
+    int n_dec = tripi_placement_build_candidates(
+        arch, wfmt, nl, has_npu_pack, has_gpu_head, bw_prof,
+        cpu_ffn_bytes, npu_ffn_bytes, bundle_npu_frac, rec_gpu_head_frac,
+        TRIPI_PHASE_DECODE, dec_cands, TRIPI_PLACEMENT_MAX_CANDS);
+    if (n_pf <= 0 || n_dec <= 0) return 0;
+
+    bool probed_pf = false, probed_dec = false;
+    bool fell_pf = false, fell_dec = false;
+    TriPiPlacementCandidate pf_win = out->prefill;
+    TriPiPlacementCandidate dec_win = out->decode_m1;
+    double pf_cpu = 0.0, pf_win_ms = 0.0, dec_cpu = 0.0, dec_win_ms = 0.0;
+    int rc_pf = tripi_placement_probe_phase(
+        TRIPI_PHASE_PREFILL, pf_cands, n_pf, est_step_ms, budget_ms, 2.0,
+        probe_fn, probe_ctx, &pf_win, &pf_cpu, &pf_win_ms, &probed_pf, &fell_pf);
+    int rc_dec = tripi_placement_probe_phase(
+        TRIPI_PHASE_DECODE, dec_cands, n_dec, est_step_ms, budget_ms, 2.0,
+        probe_fn, probe_ctx, &dec_win, &dec_cpu, &dec_win_ms, &probed_dec, &fell_dec);
+    if (rc_pf != 0 && rc_dec != 0) return 0;
+
+    out->prefill = pf_win;
+    out->decode_m1 = dec_win;
+    out->verify = dec_win;
+    out->prefill_cpu_ms = pf_cpu;
+    out->prefill_win_ms = pf_win_ms;
+    out->decode_cpu_ms = dec_cpu;
+    out->decode_win_ms = dec_win_ms;
+    out->fell_back_to_cpu_prefill = fell_pf;
+    out->fell_back_to_cpu_decode = fell_dec;
+    out->from_cache = false;
+    out->probed = probed_pf || probed_dec;
+    copy_str_trunc(out->source, sizeof(out->source), out->probed ? "probe" : "static");
+    if (fp && out->probed) {
+        (void)tripi_placement_cache_save(cache_dir, fp, out);
     }
     return 0;
 }

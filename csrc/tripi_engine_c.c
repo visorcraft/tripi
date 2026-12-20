@@ -500,6 +500,27 @@ static TriPiEngine *create_pixellm_engine(TriPiEngine *eng, double t0) {
     return eng;
 }
 
+static int eng_placement_probe_step(
+    TriPiExecPhase phase,
+    const TriPiPlacementCandidate *cand,
+    double *out_ms,
+    void *ctx
+) {
+    (void)phase;
+    TriPiEngine *eng = (TriPiEngine *)ctx;
+    if (!eng || !cand || !out_ms) return -1;
+    if (cand->use_npu && !eng->npu_runner && access("/dev/aipu", R_OK) != 0) return -1;
+    if (cand->gpu_head_frac > 0.01f && eng->cfg.gpu_head_policy == TRIPI_POLICY_OFF) return -1;
+    int32_t tok = 0;
+    double t0 = tripi_eng_now_sec();
+    int32_t nt = tripi_engine_step(eng, tok, 0, eng->h_buf);
+    double dt = (tripi_eng_now_sec() - t0) * 1e3;
+    tripi_engine_reset(eng);
+    if (nt < 0 || dt <= 0.0) return -1;
+    *out_ms = dt;
+    return 0;
+}
+
 TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
     if (!cfg || !cfg->gguf_path || !cfg->gguf_path[0]) return NULL;
     uint32_t abi_got = 0, abi_exp = 0;
@@ -608,25 +629,18 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
             TRIPI_VERSION, "aipu-panvk", &w2_fp);
 
         TriPiPlacementDecision w2_dec;
-        bool w2_cached = (w2_mode == TRIPI_PLACE_MODE_AUTO &&
-                          tripi_placement_cache_load(NULL, &w2_fp, &w2_dec) == 0);
-
-        TriPiPlacementCandidate pf_c, dec_c;
-        bool pf_known = false, dec_known = false;
-        if (w2_cached) {
-            pf_c      = w2_dec.prefill;
-            dec_c     = w2_dec.decode_m1;
-            pf_known  = true;
-            dec_known = true;
-        } else {
-            bool has_npu_hint = (eng->cfg.npu_policy != TRIPI_POLICY_OFF);
-            bool has_gpu_hint = (eng->cfg.gpu_head_policy != TRIPI_POLICY_OFF);
-            pf_known  = tripi_placement_static_lookup(arch, w2_fmt, model_nl_est, has_npu_hint, has_gpu_hint, TRIPI_PHASE_PREFILL, &pf_c);
-            dec_known = tripi_placement_static_lookup(arch, w2_fmt, model_nl_est, has_npu_hint, has_gpu_hint, TRIPI_PHASE_DECODE,  &dec_c);
-            /* Note: only persist placement cache entries when real non-NULL hardware probe
-             * callbacks are executed; static lookup stays read-only so unmeasured entries
-             * are never written to ~/.cache/tripi/placement/. */
-        }
+        memset(&w2_dec, 0, sizeof(w2_dec));
+        bool has_npu_hint = (eng->cfg.npu_policy != TRIPI_POLICY_OFF);
+        bool has_gpu_hint = (eng->cfg.gpu_head_policy != TRIPI_POLICY_OFF);
+        /* Create-time select uses cache, then static lookup. Runtime probe runs after
+         * load when TRIPI_PLACEMENT_AUTOTUNE=1 and the cache misses. */
+        (void)tripi_placement_select(
+            arch, w2_fmt, model_nl_est, has_npu_hint, has_gpu_hint, NULL,
+            0.0, 0.0, 0.0, 0.25f, &w2_fp, NULL, 0, 0.0, 2500.0, NULL, NULL, &w2_dec);
+        bool w2_cached = w2_dec.from_cache;
+        TriPiPlacementCandidate pf_c = w2_dec.prefill;
+        TriPiPlacementCandidate dec_c = w2_dec.decode_m1;
+        bool pf_known = true, dec_known = true;
 
         if (eng->cfg.npu_policy == TRIPI_POLICY_AUTO &&
             pf_known && dec_known && !pf_c.use_npu && !dec_c.use_npu) {
@@ -640,7 +654,7 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
         }
         if (eng->cfg.log_plan) {
             fprintf(stderr, "[tripi_w2] arch=%s wfmt=%d nl=%d src=%s pf(npu=%d,gpu=%.2f,t=%d) dec(npu=%d,gpu=%.2f,t=%d)\n",
-                    arch, (int)w2_fmt, model_nl_est, w2_cached ? "cache" : "static",
+                    arch, (int)w2_fmt, model_nl_est, w2_dec.source[0] ? w2_dec.source : (w2_cached ? "cache" : "static"),
                     pf_c.use_npu ? 1 : 0, pf_c.gpu_head_frac, pf_c.n_threads,
                     dec_c.use_npu ? 1 : 0, dec_c.gpu_head_frac, dec_c.n_threads);
         }
@@ -1200,6 +1214,43 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
     }
 
     tripi_mem_ledger_refresh(&eng->plan.mem);
+
+    if (tripi_placement_resolve_mode() == TRIPI_PLACE_MODE_AUTO &&
+        tripi_placement_autotune_requested()) {
+        int model_nl_est = eng->info.nl > 0 ? eng->info.nl : (int)tripi_gguf_arch_i64(eng->gguf, "block_count", 0);
+        const TriPiGgufTensor *g0_w2 = tripi_gguf_find_tensor(eng->gguf, "blk.0.ffn_gate.weight");
+        TriPiWeightFmt w2_fmt = tripi_placement_classify_ggml_type(g0_w2 ? g0_w2->ggml_type : 0, false);
+        TriPiPlacementFingerprint w2_fp;
+        tripi_placement_build_fingerprint(
+            eng->model_fp[0] ? eng->model_fp : eng->cfg.gguf_path,
+            (eng->cfg.npu_cache_dir && eng->cfg.npu_cache_dir[0]) ? eng->cfg.npu_cache_dir : "none",
+            TRIPI_VERSION, "aipu-panvk", &w2_fp);
+        TriPiPlacementDecision w2_dec;
+        memset(&w2_dec, 0, sizeof(w2_dec));
+        bool has_npu_hint = (eng->cfg.npu_policy != TRIPI_POLICY_OFF) || eng->npu_runner != NULL;
+        bool has_gpu_hint = (eng->cfg.gpu_head_policy != TRIPI_POLICY_OFF) || eng->cfg.gpu_head_frac > 0.0f;
+        (void)tripi_placement_select(
+            eng->info.arch, w2_fmt, model_nl_est, has_npu_hint, has_gpu_hint, &eng->plan.bw,
+            (double)eng->est_active_bytes_per_tok, (double)eng->est_active_bytes_per_tok, 0.45,
+            eng->plan.rec_gpu_head_frac > 0.0f ? eng->plan.rec_gpu_head_frac : 0.25f,
+            &w2_fp, NULL, 1, eng->plan.est_decode_step_ms, 2500.0,
+            eng_placement_probe_step, eng, &w2_dec);
+        if (eng->cfg.gpu_head_policy == TRIPI_POLICY_AUTO) {
+            eng->cfg.gpu_head_frac = w2_dec.decode_m1.gpu_head_frac;
+            eng->plan.gpu_head_frac = eng->cfg.gpu_head_frac;
+            eng->plan.gpu_head_enabled = (eng->cfg.gpu_head_frac > 0.0f);
+        }
+        if (eng->cfg.npu_policy == TRIPI_POLICY_AUTO && !w2_dec.prefill.use_npu && !w2_dec.decode_m1.use_npu) {
+            eng->cfg.npu_policy = TRIPI_POLICY_OFF;
+        }
+        if (eng->cfg.log_plan) {
+            fprintf(stderr, "[tripi_w2] runtime src=%s probed=%d pf(npu=%d,gpu=%.2f,t=%d) dec(npu=%d,gpu=%.2f,t=%d)\n",
+                    w2_dec.source[0] ? w2_dec.source : "static", w2_dec.probed ? 1 : 0,
+                    w2_dec.prefill.use_npu ? 1 : 0, w2_dec.prefill.gpu_head_frac, w2_dec.prefill.n_threads,
+                    w2_dec.decode_m1.use_npu ? 1 : 0, w2_dec.decode_m1.gpu_head_frac, w2_dec.decode_m1.n_threads);
+        }
+    }
+
     if (eng->cfg.log_plan) {
         tripi_planner_log_summary(eng->info.arch, &eng->plan);
         tripi_config_log_summary(eng->info.arch, &eng->resolved_cfg);
