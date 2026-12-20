@@ -113,7 +113,7 @@ PUB_HDRS := csrc/tripi_version.h csrc/tripi_v2.h csrc/tripi_lora_types.h csrc/tr
             csrc/tripi_kv.h csrc/tripi_npu.h csrc/tripi_cix.h csrc/tripi_vision.h \
             csrc/tripi_vpu.h
 
-.PHONY: all clean check-version test strict-test bench sanitize install uninstall test-sched-unit
+.PHONY: all clean check-version test strict-test bench sanitize install uninstall test-sched-unit test-ollama-unit
 
 all: check-version $(SPVS) $(LIBS) $(BINS) $(BENCHES)
 
@@ -196,8 +196,8 @@ $(BUILD)/libtripi_npu.so.$(SOVERSION): $(OBJ_PIC)/tripi_npu.o $(OBJ_PIC)/tripi_h
 $(BUILD)/tripi-cli: $(OBJ)/tripi_cli.o $(PUREC_OBJS) $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_npu.so | $(BUILD)
 	$(CC) $(CFLAGS) $(OBJ)/tripi_cli.o $(PUREC_OBJS) -L$(BUILD) $(RPATH_FLAGS) -ltripi_v2 -ltripi_npu -ldl -lm -pthread -o $@
 
-$(BUILD)/tripi-server: $(OBJ)/tripi_server.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(PUREC_OBJS) $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_npu.so | $(BUILD)
-	$(CC) $(CFLAGS) $(OBJ)/tripi_server.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(PUREC_OBJS) -L$(BUILD) $(RPATH_FLAGS) -ltripi_v2 -ltripi_npu -ldl -lm -pthread -o $@
+$(BUILD)/tripi-server: $(OBJ)/tripi_server.o $(OBJ)/tripi_server_http.o $(OBJ)/tripi_ollama.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(PUREC_OBJS) $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_npu.so | $(BUILD)
+	$(CC) $(CFLAGS) $(OBJ)/tripi_server.o $(OBJ)/tripi_server_http.o $(OBJ)/tripi_ollama.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(PUREC_OBJS) -L$(BUILD) $(RPATH_FLAGS) -ltripi_v2 -ltripi_npu -ldl -lm -pthread -o $@
 
 $(BUILD)/tripi-index: $(OBJ)/tripi_index.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_gguf.o $(OBJ)/tripi_hash.o $(OBJ)/tripi_json.o $(OBJ)/tripi_tokenizer.o $(OBJ)/tripi_pld.o $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_recall.so | $(BUILD)
 	$(CC) $(CFLAGS) $(OBJ)/tripi_index.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_gguf.o $(OBJ)/tripi_hash.o $(OBJ)/tripi_json.o $(OBJ)/tripi_tokenizer.o $(OBJ)/tripi_pld.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_v2 -ldl -lm -pthread -o $@
@@ -261,6 +261,9 @@ bench: check-version $(BUILD)/tripi-bench $(LIBS) $(SPVS)
 # seeded scheduler defects.
 test-sched-unit:
 	bash tests/host/run_sched_unit.sh
+
+test-ollama-unit:
+	bash tests/host/run_ollama_unit.sh
 
 # ---- Sanitizer-instrumented build graph (ASan + UBSan) ----
 $(SAN_OBJ)/%.o: csrc/%.c $(SANFLAGS_STAMP) | $(SAN_OBJ)
