@@ -378,7 +378,7 @@ static int parse_shard(TriPiGguf *g, int sidx, int parse_meta) {
     }
 
     uint64_t data_off = ((r.off + align - 1) / align) * align;
-    if (data_off > sh->size) return -1;
+    if (g->n_tensors > t_start && data_off > sh->size) return -1;
     for (uint64_t i = t_start; i < g->n_tensors; i++) {
         TriPiGgufTensor *t = &g->tensors[i];
         if (t->file_off > UINT64_MAX - data_off) return -1;
