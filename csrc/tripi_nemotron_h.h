@@ -197,6 +197,11 @@ void tripi_nh_rms_norm(
     float eps
 );
 
+/* Cascade-3 K-quant row dots. Production path is SIMD on NEON/SSE2 hosts.
+ * The scalar entry is the independent reference used by host parity tests. */
+float tripi_nh_dot_kquant_row(const uint8_t *row, int32_t ggml_type, const float *x, int32_t n);
+float tripi_nh_dot_kquant_row_scalar(const uint8_t *row, int32_t ggml_type, const float *x, int32_t n);
+
 /* Grouped gated RMSNorm (MambaRMSNormGated with norm_before_gate = false):
  *   g_i = y_i * silu(z_i), then per-group RMSNorm over (inner_size / n_groups) * w_i. */
 void tripi_nh_gated_rms_norm_grouped(

@@ -48,6 +48,16 @@
 
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
+#elif defined(__SSE2__)
+#include <immintrin.h>
+#endif
+#if !defined(__ARM_NEON) && !defined(__SSE2__)
+/* Portable scalar fallback when neither NEON nor SSE2 is available. */
+#endif
+#if defined(__ARM_NEON) || defined(__SSE2__)
+#define NH_KQUANT_SIMD 1
+#else
+#define NH_KQUANT_SIMD 0
 #endif
 
 /* ============================================================================
@@ -425,8 +435,7 @@ static inline void nh_get_scale_min_k4(int j, const uint8_t *q, uint8_t *d, uint
     }
 }
 
-/* GGML Q4_K: 256 elems / 144 bytes */
-static float nh_dot_q4_k_row(const uint8_t *row, const float *x, int32_t n) {
+static float nh_dot_q4_k_row_scalar(const uint8_t *row, const float *x, int32_t n) {
     const int32_t nb = n / 256;
     float sum = 0.0f;
     for (int32_t b = 0; b < nb; b++) {
@@ -461,8 +470,89 @@ static float nh_dot_q4_k_row(const uint8_t *row, const float *x, int32_t n) {
     return sum;
 }
 
-/* GGML Q5_K: 256 elems / 176 bytes */
-static float nh_dot_q5_k_row(const uint8_t *row, const float *x, int32_t n) {
+/* GGML Q4_K: 256 elems / 144 bytes. SIMD path keeps the scalar f32 math. */
+static float nh_dot_q4_k_row(const uint8_t *row, const float *x, int32_t n) {
+#if !NH_KQUANT_SIMD
+    return nh_dot_q4_k_row_scalar(row, x, n);
+#else
+    const int32_t nb = n / 256;
+    float sum = 0.0f;
+    for (int32_t b = 0; b < nb; b++) {
+        const uint8_t *blk = row + (size_t)b * 144;
+        const float d    = nh_fp16_to_f32(nh_rd_u16(blk));
+        const float dmin = nh_fp16_to_f32(nh_rd_u16(blk + 2));
+        const uint8_t *scales = blk + 4;
+        const uint8_t *qs = blk + 16;
+        const float *xb = x + b * 256;
+        int is = 0;
+        for (int j = 0; j < 256; j += 64) {
+            uint8_t sc0, m0, sc1, m1;
+            nh_get_scale_min_k4(is + 0, scales, &sc0, &m0);
+            nh_get_scale_min_k4(is + 1, scales, &sc1, &m1);
+            const float d1 = d * (float)sc0, min1 = dmin * (float)m0;
+            const float d2 = d * (float)sc1, min2 = dmin * (float)m1;
+            float s1 = 0.0f, x1 = 0.0f, s2 = 0.0f, x2 = 0.0f;
+#if defined(__ARM_NEON)
+            float32x4_t vs1 = vdupq_n_f32(0.0f), vx1 = vdupq_n_f32(0.0f);
+            float32x4_t vs2 = vdupq_n_f32(0.0f), vx2 = vdupq_n_f32(0.0f);
+            for (int l = 0; l < 32; l += 8) {
+                uint8x8_t q8 = vld1_u8(qs + l);
+                uint16x8_t qlo = vmovl_u8(vand_u8(q8, vdup_n_u8(0x0F)));
+                uint16x8_t qhi = vmovl_u8(vshr_n_u8(q8, 4));
+                float32x4_t q0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(qlo)));
+                float32x4_t q1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(qlo)));
+                float32x4_t q2 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(qhi)));
+                float32x4_t q3 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(qhi)));
+                float32x4_t x0 = vld1q_f32(xb + j + l);
+                float32x4_t x1v = vld1q_f32(xb + j + l + 4);
+                float32x4_t x2v = vld1q_f32(xb + j + 32 + l);
+                float32x4_t x3 = vld1q_f32(xb + j + 32 + l + 4);
+                vs1 = vfmaq_f32(vs1, q0, x0);
+                vs1 = vfmaq_f32(vs1, q1, x1v);
+                vx1 = vaddq_f32(vx1, vaddq_f32(x0, x1v));
+                vs2 = vfmaq_f32(vs2, q2, x2v);
+                vs2 = vfmaq_f32(vs2, q3, x3);
+                vx2 = vaddq_f32(vx2, vaddq_f32(x2v, x3));
+            }
+            s1 = vaddvq_f32(vs1); x1 = vaddvq_f32(vx1);
+            s2 = vaddvq_f32(vs2); x2 = vaddvq_f32(vx2);
+#else
+            __m128 vs1 = _mm_setzero_ps(), vx1 = _mm_setzero_ps();
+            __m128 vs2 = _mm_setzero_ps(), vx2 = _mm_setzero_ps();
+            for (int l = 0; l < 32; l += 4) {
+                float q0[4] = {
+                    (float)(qs[l] & 0x0F), (float)(qs[l + 1] & 0x0F),
+                    (float)(qs[l + 2] & 0x0F), (float)(qs[l + 3] & 0x0F)
+                };
+                float q1[4] = {
+                    (float)(qs[l] >> 4), (float)(qs[l + 1] >> 4),
+                    (float)(qs[l + 2] >> 4), (float)(qs[l + 3] >> 4)
+                };
+                __m128 x0 = _mm_loadu_ps(xb + j + l);
+                __m128 x1v = _mm_loadu_ps(xb + j + 32 + l);
+                vs1 = _mm_add_ps(vs1, _mm_mul_ps(_mm_loadu_ps(q0), x0));
+                vx1 = _mm_add_ps(vx1, x0);
+                vs2 = _mm_add_ps(vs2, _mm_mul_ps(_mm_loadu_ps(q1), x1v));
+                vx2 = _mm_add_ps(vx2, x1v);
+            }
+            float t1[4], t2[4], t3[4], t4[4];
+            _mm_storeu_ps(t1, vs1); _mm_storeu_ps(t2, vx1);
+            _mm_storeu_ps(t3, vs2); _mm_storeu_ps(t4, vx2);
+            s1 = t1[0] + t1[1] + t1[2] + t1[3];
+            x1 = t2[0] + t2[1] + t2[2] + t2[3];
+            s2 = t3[0] + t3[1] + t3[2] + t3[3];
+            x2 = t4[0] + t4[1] + t4[2] + t4[3];
+#endif
+            sum += d1 * s1 - min1 * x1 + d2 * s2 - min2 * x2;
+            qs += 32;
+            is += 2;
+        }
+    }
+    return sum;
+#endif
+}
+
+static float nh_dot_q5_k_row_scalar(const uint8_t *row, const float *x, int32_t n) {
     const int32_t nb = n / 256;
     float sum = 0.0f;
     for (int32_t b = 0; b < nb; b++) {
@@ -503,8 +593,85 @@ static float nh_dot_q5_k_row(const uint8_t *row, const float *x, int32_t n) {
     return sum;
 }
 
-/* GGML Q6_K: 256 elems / 210 bytes */
-static float nh_dot_q6_k_row(const uint8_t *row, const float *x, int32_t n) {
+static inline float nh_dot32_f32(const float *q, const float *x, float *xsum) {
+    float s = 0.0f, xs = 0.0f;
+    int l = 0;
+#if defined(__ARM_NEON)
+    float32x4_t vs = vdupq_n_f32(0.0f), vx = vdupq_n_f32(0.0f);
+    for (; l < 32; l += 4) {
+        float32x4_t vq = vld1q_f32(q + l);
+        float32x4_t xx = vld1q_f32(x + l);
+        vs = vfmaq_f32(vs, vq, xx);
+        vx = vaddq_f32(vx, xx);
+    }
+    s = vaddvq_f32(vs);
+    xs = vaddvq_f32(vx);
+#elif defined(__SSE2__)
+    __m128 vs = _mm_setzero_ps(), vx = _mm_setzero_ps();
+    for (; l < 32; l += 4) {
+        __m128 vq = _mm_loadu_ps(q + l);
+        __m128 xx = _mm_loadu_ps(x + l);
+        vs = _mm_add_ps(vs, _mm_mul_ps(vq, xx));
+        vx = _mm_add_ps(vx, xx);
+    }
+    float ts[4], tx[4];
+    _mm_storeu_ps(ts, vs);
+    _mm_storeu_ps(tx, vx);
+    s = ts[0] + ts[1] + ts[2] + ts[3];
+    xs = tx[0] + tx[1] + tx[2] + tx[3];
+#else
+    for (; l < 32; l++) {
+        s += q[l] * x[l];
+        xs += x[l];
+    }
+#endif
+    if (xsum) *xsum = xs;
+    return s;
+}
+
+/* GGML Q5_K: 256 elems / 176 bytes */
+static float nh_dot_q5_k_row(const uint8_t *row, const float *x, int32_t n) {
+#if !NH_KQUANT_SIMD
+    return nh_dot_q5_k_row_scalar(row, x, n);
+#else
+    const int32_t nb = n / 256;
+    float sum = 0.0f;
+    for (int32_t b = 0; b < nb; b++) {
+        const uint8_t *blk = row + (size_t)b * 176;
+        const float d    = nh_fp16_to_f32(nh_rd_u16(blk));
+        const float dmin = nh_fp16_to_f32(nh_rd_u16(blk + 2));
+        const uint8_t *scales = blk + 4;
+        const uint8_t *qh = blk + 16;
+        const uint8_t *qs = blk + 48;
+        const float *xb = x + b * 256;
+        int is = 0;
+        uint8_t u1 = 1, u2 = 2;
+        for (int j = 0; j < 256; j += 64) {
+            uint8_t sc0, m0, sc1, m1;
+            nh_get_scale_min_k4(is + 0, scales, &sc0, &m0);
+            nh_get_scale_min_k4(is + 1, scales, &sc1, &m1);
+            const float d1 = d * (float)sc0, min1 = dmin * (float)m0;
+            const float d2 = d * (float)sc1, min2 = dmin * (float)m1;
+            float q0[32], q1[32];
+            for (int l = 0; l < 32; l++) {
+                q0[l] = (float)((int)(qs[l] & 0x0Fu) + ((qh[l] & u1) ? 16 : 0));
+                q1[l] = (float)((int)(qs[l] >> 4)    + ((qh[l] & u2) ? 16 : 0));
+            }
+            float x1 = 0.0f, x2 = 0.0f;
+            float s1 = nh_dot32_f32(q0, xb + j, &x1);
+            float s2 = nh_dot32_f32(q1, xb + j + 32, &x2);
+            sum += d1 * s1 - min1 * x1 + d2 * s2 - min2 * x2;
+            qs += 32;
+            is += 2;
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+    return sum;
+#endif
+}
+
+static float nh_dot_q6_k_row_scalar(const uint8_t *row, const float *x, int32_t n) {
     const int32_t nb = n / 256;
     float sum = 0.0f;
     for (int32_t b = 0; b < nb; b++) {
@@ -535,6 +702,58 @@ static float nh_dot_q6_k_row(const uint8_t *row, const float *x, int32_t n) {
         sum += d * bsum;
     }
     return sum;
+}
+
+/* GGML Q6_K: 256 elems / 210 bytes */
+static float nh_dot_q6_k_row(const uint8_t *row, const float *x, int32_t n) {
+#if !NH_KQUANT_SIMD
+    return nh_dot_q6_k_row_scalar(row, x, n);
+#else
+    const int32_t nb = n / 256;
+    float sum = 0.0f;
+    for (int32_t b = 0; b < nb; b++) {
+        const uint8_t *blk = row + (size_t)b * 210;
+        const uint8_t *ql = blk;
+        const uint8_t *qh = blk + 128;
+        const int8_t  *sc = (const int8_t *)(blk + 192);
+        const float d = nh_fp16_to_f32(nh_rd_u16(blk + 208));
+        const float *xb = x + b * 256;
+        float bsum = 0.0f;
+        for (int n128 = 0; n128 < 256; n128 += 128) {
+            float q1[32], q2[32], q3[32], q4[32];
+            for (int l = 0; l < 32; l++) {
+                int is = l / 16;
+                q1[l] = (float)(sc[is + 0] * ((int8_t)((ql[l +  0] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32));
+                q2[l] = (float)(sc[is + 2] * ((int8_t)((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32));
+                q3[l] = (float)(sc[is + 4] * ((int8_t)((ql[l +  0] >>  4) | (((qh[l] >> 4) & 3) << 4)) - 32));
+                q4[l] = (float)(sc[is + 6] * ((int8_t)((ql[l + 32] >>  4) | (((qh[l] >> 6) & 3) << 4)) - 32));
+            }
+            bsum += nh_dot32_f32(q1, xb + n128 +  0, NULL);
+            bsum += nh_dot32_f32(q2, xb + n128 + 32, NULL);
+            bsum += nh_dot32_f32(q3, xb + n128 + 64, NULL);
+            bsum += nh_dot32_f32(q4, xb + n128 + 96, NULL);
+            ql += 64;
+            qh += 32;
+            sc += 8;
+        }
+        sum += d * bsum;
+    }
+    return sum;
+#endif
+}
+
+float tripi_nh_dot_kquant_row(const uint8_t *row, int32_t ggml_type, const float *x, int32_t n) {
+    if (ggml_type == 12) return nh_dot_q4_k_row(row, x, n);
+    if (ggml_type == 13) return nh_dot_q5_k_row(row, x, n);
+    if (ggml_type == 14) return nh_dot_q6_k_row(row, x, n);
+    return 0.0f;
+}
+
+float tripi_nh_dot_kquant_row_scalar(const uint8_t *row, int32_t ggml_type, const float *x, int32_t n) {
+    if (ggml_type == 12) return nh_dot_q4_k_row_scalar(row, x, n);
+    if (ggml_type == 13) return nh_dot_q5_k_row_scalar(row, x, n);
+    if (ggml_type == 14) return nh_dot_q6_k_row_scalar(row, x, n);
+    return 0.0f;
 }
 
 static float nh_dot_row(const uint8_t *row, int32_t ggml_type, const float *x, int32_t n) {

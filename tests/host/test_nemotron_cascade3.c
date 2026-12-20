@@ -582,6 +582,49 @@ static void test_truncated_tensor_rejection(void) {
     remove(trunc_path);
 }
 
+static void test_kquant_matvec_parity(void) {
+    printf("[8] Testing Cascade-3 K-quant SIMD/scalar row-dot parity...\n");
+    const int32_t n = 512;
+    uint8_t q4[2 * 144];
+    uint8_t q5[2 * 176];
+    uint8_t q6[2 * 210];
+    float x[512];
+    uint32_t rng = 0xC0FFEEu;
+    for (int i = 0; i < n; i++) {
+        rng = rng * 1664525u + 1013904223u;
+        x[i] = ((int)(rng >> 8) % 2001 - 1000) / 250.0f;
+    }
+    for (size_t i = 0; i < sizeof(q4); i++) {
+        rng = rng * 1664525u + 1013904223u;
+        q4[i] = (uint8_t)(rng >> 24);
+    }
+    for (size_t i = 0; i < sizeof(q5); i++) {
+        rng = rng * 1664525u + 1013904223u;
+        q5[i] = (uint8_t)(rng >> 24);
+    }
+    for (size_t i = 0; i < sizeof(q6); i++) {
+        rng = rng * 1664525u + 1013904223u;
+        q6[i] = (uint8_t)(rng >> 24);
+    }
+    /* Keep fp16 scales finite and modest so the dots stay well-conditioned. */
+    q4[0] = 0x00; q4[1] = 0x3C; q4[2] = 0x00; q4[3] = 0x38;
+    q4[144] = 0x00; q4[145] = 0x3C; q4[146] = 0x00; q4[147] = 0x38;
+    q5[0] = 0x00; q5[1] = 0x3C; q5[2] = 0x00; q5[3] = 0x38;
+    q5[176] = 0x00; q5[177] = 0x3C; q5[178] = 0x00; q5[179] = 0x38;
+    q6[208] = 0x00; q6[209] = 0x3C;
+    q6[210 + 208] = 0x00; q6[210 + 209] = 0x3C;
+
+    float y4 = tripi_nh_dot_kquant_row(q4, 12, x, n);
+    float s4 = tripi_nh_dot_kquant_row_scalar(q4, 12, x, n);
+    float y5 = tripi_nh_dot_kquant_row(q5, 13, x, n);
+    float s5 = tripi_nh_dot_kquant_row_scalar(q5, 13, x, n);
+    float y6 = tripi_nh_dot_kquant_row(q6, 14, x, n);
+    float s6 = tripi_nh_dot_kquant_row_scalar(q6, 14, x, n);
+    CHECK_NEAR(y4, s4, 1e-3 * (1.0 + fabs(s4)), "Q4_K SIMD/scalar parity");
+    CHECK_NEAR(y5, s5, 1e-3 * (1.0 + fabs(s5)), "Q5_K SIMD/scalar parity");
+    CHECK_NEAR(y6, s6, 1e-3 * (1.0 + fabs(s6)), "Q6_K SIMD/scalar parity");
+}
+
 int main(void) {
     printf("=== TriPi Nemotron-Labs-Cascade-3-30B-A3B Unit Tests ===\n");
     test_layer_pattern_detection();
@@ -591,6 +634,7 @@ int main(void) {
     test_synthetic_end_to_end();
     test_chat_and_tool_parser();
     test_truncated_tensor_rejection();
+    test_kquant_matvec_parity();
 
     printf("\nResult: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
