@@ -2,7 +2,7 @@
 
 [TriPi documentation](../README.md)
 
-TriPi ships a standalone OpenAI-compatible HTTP/1.1 + SSE server (`build/tripi-server`). It coordinates all five CIX P1 hardware complexes: Direct-C `/dev/aipu` Zhouyi V3 NPU offload, Mali-G720 GPU LM heads and ViT vision projections, Linlon VPU hardware video decoding, 8x Cortex-A720 continuous batching (`B=1..8`, or `B=1..64` for `pixelLM-10M`) with lossless speculation, and Cortex-A520 `MongrelDB v0.70.3` long-context recall.
+TriPi ships a standalone OpenAI- and Ollama-compatible HTTP/1.1 + SSE/NDJSON server (`build/tripi-server`). It coordinates all five CIX P1 hardware complexes: Direct-C `/dev/aipu` Zhouyi V3 NPU offload, Mali-G720 GPU LM heads and ViT vision projections, Linlon VPU hardware video decoding, 8x Cortex-A720 continuous batching (`B=1..8`, or `B=1..64` for `pixelLM-10M`) with lossless speculation, and Cortex-A520 `MongrelDB v0.70.3` long-context recall.
 
 ## OpenAI Server (`build/tripi-server`)
 
@@ -39,6 +39,7 @@ Supported HTTP endpoints:
 - `POST /v1/recall/query` (microsecond-level FM-index exact substring + Sparse BM25 + Corpus-IDF distillation + optional HNSW hybrid RRF retrieval)
 - `POST /v1/recall/compress` (archives oversized tool outputs in `ToolOutputArchive` and returns a compact preview + handle)
 - `POST /v1/recall/range` (fetches an exact byte/line range from an archived tool output handle)
+- **Ollama-compatible `/api/*` endpoints** (same port and scheduler): `GET /api/version`, `GET /api/tags`, `GET /api/ps`, `POST /api/show`, `POST /api/generate`, `POST /api/chat`, `POST /api/embed`, `POST /api/embeddings` — see [Ollama API Reference](OLLAMA_API.md).
 
 Pass `--api-key <secret>` to enforce Bearer token authentication on all non-health routes. Stop the server cleanly with `SIGINT` or `SIGTERM` (`RC=0`, interrupts blocked HTTP reads and slow SSE drains cleanly). See [Quick Start](QUICKSTART.md) for `curl` examples.
 
