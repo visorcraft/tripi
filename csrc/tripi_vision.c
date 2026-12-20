@@ -2766,9 +2766,13 @@ int tripi_vision_encode(
         // Patches are ALREADY in spatial-merge order -> reshape [n_out, nm*nm*H] directly!
         const int merged_dim = nm * nm * H;
         const int mid_dim = spec->mm0_out_dim > 0 ? spec->mm0_out_dim : merged_dim;
-        vis_linear(&spec->mm0, hid, buf_a, n_out, mid_dim, merged_dim, clamp_s, bf_s, q80_s, q8k_s, gpu);
-        vis_apply_act_parallel(buf_a, NULL, (size_t)n_out * mid_dim, 0, 0);
-        vis_linear(&spec->mm2, buf_a, out_embeds, n_out, spec->proj_dim, mid_dim, clamp_s, bf_s, q80_s, q8k_s, gpu);
+        if (spec->mm2.w) {
+            vis_linear(&spec->mm0, hid, buf_a, n_out, mid_dim, merged_dim, clamp_s, bf_s, q80_s, q8k_s, gpu);
+            vis_apply_act_parallel(buf_a, NULL, (size_t)n_out * mid_dim, 0, 0);
+            vis_linear(&spec->mm2, buf_a, out_embeds, n_out, spec->proj_dim, mid_dim, clamp_s, bf_s, q80_s, q8k_s, gpu);
+        } else {
+            vis_linear(&spec->mm0, hid, out_embeds, n_out, spec->proj_dim, merged_dim, clamp_s, bf_s, q80_s, q8k_s, gpu);
+        }
     } else if (spec->arch == TRIPI_VIS_ARCH_MUSE_GLIMMER) {
         // Single-pass inv_perm + channel-outer pixel-shuffle: out[c*(nm*nm) + s] = hid[inv_perm[orig], c]
         const int merged_dim = nm * nm * H;
