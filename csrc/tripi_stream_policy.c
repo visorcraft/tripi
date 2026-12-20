@@ -359,8 +359,12 @@ void tripi_stream_policy_sync_stats(
     double observed_io_stall_frac
 ) {
     if (!pol || !st) return;
+    /* Only reconcile/clear pending_unacked_bytes on active post-I/O syncs (observed_io_stall_frac >= 0).
+     * Read-only telemetry getters pass observed_io_stall_frac < 0 and must not alter admission budget. */
+    if (observed_io_stall_frac >= 0.0) {
+        pol->pending_unacked_bytes = 0;
+    }
     pol->has_store_stats        = 1;
-    pol->pending_unacked_bytes  = 0; /* reconciled against actual store issued/completed I/O bytes */
     pol->store_cache_hits       = st->cache_hits;
     pol->store_cache_misses     = st->cache_misses;
     pol->store_io_stall_ns      = st->io_stall_ns;

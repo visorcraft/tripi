@@ -233,7 +233,7 @@ typedef struct {
     uint32_t         prewarm_rows;
     pthread_t        prewarm_thread;
     int              prewarm_started;
-    volatile int     prewarm_stop;
+    _Atomic int      prewarm_stop;
 } PleStore;
 
 struct TriPiStreamStore {
@@ -1168,7 +1168,7 @@ TriPiStreamStore *tripi_stream_create(const TriPiStreamConfig *cfg) {
 void tripi_stream_destroy(TriPiStreamStore *st) {
     if (!st) return;
     if (st->ple.prewarm_started) {
-        st->ple.prewarm_stop = 1;
+        atomic_store_explicit(&st->ple.prewarm_stop, 1, memory_order_relaxed);
         pthread_join(st->ple.prewarm_thread, NULL);
         st->ple.prewarm_started = 0;
     }
@@ -1647,6 +1647,16 @@ void tripi_stream_reset_stats(TriPiStreamStore *st) {
     atomic_store(&st->ple.io_ns, 0);
 }
 
+void tripi_stream_reset_stall_window(TriPiStreamStore *st) {
+    if (!st) return;
+    pthread_mutex_lock(&st->mu);
+    memset(st->win_wall_ns, 0, sizeof(st->win_wall_ns));
+    memset(st->win_stall_ns, 0, sizeof(st->win_stall_ns));
+    st->win_wall_sum_ns = st->win_stall_sum_ns = st->win_last_wait_ns = 0;
+    st->win_head = st->win_count = 0;
+    pthread_mutex_unlock(&st->mu);
+}
+
 void tripi_stream_get_stats(const TriPiStreamStore *st, TriPiStreamStats *out) {
     if (!st || !out) return;
     memset(out, 0, sizeof(*out));
@@ -1959,6 +1969,7 @@ int tripi_stream_ple_fetch_raw(
 #endif
 
     // Fallback: synchronous exact_pread_aligned (still LBA-sorted & deduplicated, fail-closed!)
+    if (ps->use_o_direct && ps->bounce) pthread_mutex_lock(&ps->io_mu);
     for (int u = 0; u < n_uniq; u++) {
         int mi = uniq_idx[u];
         uint32_t rid = misses[mi].row_id;
@@ -1968,6 +1979,7 @@ int tripi_stream_ple_fetch_raw(
         if (rc != 0) break;
         bytes_rd += ps->use_o_direct ? align_up(rb, 4096) : rb;
     }
+    if (ps->use_o_direct && ps->bounce) pthread_mutex_unlock(&ps->io_mu);
 
 #ifdef TRIPI_HAS_LIBURING
 scatter_and_cache:
@@ -2013,41 +2025,72 @@ scatter_and_cache:
     return rc;
 }
 
+static size_t ple_page_size(void) {
+    long ps = sysconf(_SC_PAGESIZE);
+    return (ps > 0) ? (size_t)ps : 4096u;
+}
+
+static void ple_madvise_range(const uint8_t *base, uint64_t total_bytes, uint64_t off, uint64_t len) {
+    if (!base || total_bytes == 0 || off >= total_bytes || len == 0) return;
+    if (len > total_bytes - off) len = total_bytes - off;
+    size_t pgsz = ple_page_size();
+    uintptr_t start_addr = (uintptr_t)(base + off);
+    uintptr_t aligned_addr = start_addr & ~((uintptr_t)pgsz - 1u);
+    size_t lead = (size_t)(start_addr - aligned_addr);
+    if (len > (uint64_t)SIZE_MAX - (uint64_t)lead) return;
+    size_t adv_len = (size_t)len + lead;
+    (void)madvise((void *)aligned_addr, adv_len, MADV_WILLNEED);
+}
+
 int tripi_stream_ple_bind_mmap(TriPiStreamStore *st, const void *mmap_ptr, uint64_t nbytes) {
     if (!st || !st->ple.active) return -1;
-    st->ple.mmap_ptr = (const uint8_t *)mmap_ptr;
-    st->ple.mmap_bytes = nbytes;
+    if (mmap_ptr != NULL && nbytes == 0) return -EINVAL;
+    PleStore *ps = &st->ple;
+    if (ps->prewarm_started) {
+        atomic_store_explicit(&ps->prewarm_stop, 1, memory_order_relaxed);
+        pthread_join(ps->prewarm_thread, NULL);
+        ps->prewarm_started = 0;
+    }
+    ps->mmap_ptr = (const uint8_t *)mmap_ptr;
+    ps->mmap_bytes = mmap_ptr ? nbytes : 0;
     return 0;
 }
 
 static void *ple_prewarm_worker(void *arg) {
     TriPiStreamStore *st = (TriPiStreamStore *)arg;
     PleStore *ps = &st->ple;
-    if (ps->prewarm_stop) return NULL;
+    if (atomic_load_explicit(&ps->prewarm_stop, memory_order_relaxed)) return NULL;
     uint64_t bytes = ps->mmap_bytes;
     if (ps->prewarm_rows > 0 && ps->row_bytes > 0) {
         uint64_t want = (uint64_t)ps->prewarm_rows * (uint64_t)ps->row_bytes;
         if (want < bytes || bytes == 0) bytes = want;
     }
-    if (ps->mmap_ptr && bytes > 0) {
-        (void)madvise((void *)ps->mmap_ptr, (size_t)bytes, MADV_WILLNEED);
+    if (ps->mmap_ptr && ps->mmap_bytes > 0 && bytes > 0) {
+        if (bytes > ps->mmap_bytes) bytes = ps->mmap_bytes;
+        ple_madvise_range(ps->mmap_ptr, ps->mmap_bytes, 0, bytes);
+        size_t pgsz = ple_page_size();
         volatile uint8_t sink = 0;
-        for (uint64_t off = 0; off < bytes && !ps->prewarm_stop; off += 4096) {
+        for (uint64_t off = 0;
+             off < bytes && !atomic_load_explicit(&ps->prewarm_stop, memory_order_relaxed);
+             off += (uint64_t)pgsz) {
             sink ^= ps->mmap_ptr[off];
         }
         (void)sink;
     } else if (ps->fd >= 0 && bytes > 0) {
         (void)posix_fadvise(ps->fd, (off_t)ps->file_off, (off_t)bytes, POSIX_FADV_WILLNEED);
     }
-    if (!ps->prewarm_stop && ps->prewarm_rows > 0 && ps->n_rows > 0) {
-        uint32_t n = ps->prewarm_rows;
-        if ((uint64_t)n > ps->n_rows) n = (uint32_t)ps->n_rows;
-        if (n > 4096u) n = 4096u;
-        uint32_t *ids = (uint32_t *)malloc((size_t)n * sizeof(uint32_t));
-        if (ids) {
-            for (uint32_t i = 0; i < n; i++) ids[i] = i;
-            (void)tripi_stream_ple_prefetch(st, ids, (int)n);
-            free(ids);
+    if (!atomic_load_explicit(&ps->prewarm_stop, memory_order_relaxed) &&
+        ps->prewarm_rows > 0 && ps->n_rows > 0) {
+        uint32_t total = ps->prewarm_rows;
+        if ((uint64_t)total > ps->n_rows) total = (uint32_t)ps->n_rows;
+        if (total > 4096u) total = 4096u;
+        uint32_t batch[64];
+        for (uint32_t base = 0; base < total; base += 64u) {
+            if (atomic_load_explicit(&ps->prewarm_stop, memory_order_relaxed)) break;
+            uint32_t cur = total - base;
+            if (cur > 64u) cur = 64u;
+            for (uint32_t i = 0; i < cur; i++) batch[i] = base + i;
+            (void)tripi_stream_ple_prefetch(st, batch, (int)cur);
         }
     }
     return NULL;
@@ -2057,46 +2100,56 @@ int tripi_stream_ple_apply_prewarm(TriPiStreamStore *st, int admit_prewarm, uint
     if (!st || !st->ple.active) return -1;
     PleStore *ps = &st->ple;
     if (ps->prewarm_started) {
-        ps->prewarm_stop = 1;
+        atomic_store_explicit(&ps->prewarm_stop, 1, memory_order_relaxed);
         pthread_join(ps->prewarm_thread, NULL);
         ps->prewarm_started = 0;
     }
     ps->admit_prewarm = admit_prewarm ? 1 : 0;
     ps->prewarm_rows = prewarm_rows;
-    ps->prewarm_stop = 0;
+    atomic_store_explicit(&ps->prewarm_stop, 0, memory_order_relaxed);
     if (!ps->admit_prewarm || ps->prewarm_rows == 0) return 0;
     if (pthread_create(&ps->prewarm_thread, NULL, ple_prewarm_worker, st) != 0) return -1;
     ps->prewarm_started = 1;
     return 0;
 }
 
+static int ple_cmp_u32(const void *a, const void *b) {
+    uint32_t va = *(const uint32_t *)a;
+    uint32_t vb = *(const uint32_t *)b;
+    return (va < vb) ? -1 : ((va > vb) ? 1 : 0);
+}
+
 int tripi_stream_ple_prefetch_chunk(TriPiStreamStore *st, const uint32_t *row_ids, int n_rows) {
     if (!st || !st->ple.active || !row_ids || n_rows <= 0) return 0;
-    if (!st->ple.admit_prewarm) return 0;
+    if (!st->ple.admit_prewarm || st->ple.use_o_direct) return 0;
+    /* Non-blocking advisory page-cache readahead only (never perform a duplicate synchronous fetch).
+     * Sort + linear dedup in O(n log n) and cap advisory syscalls at 256 rows per chunk. */
     uint32_t stack_ids[256];
-    uint32_t *uniq = (n_rows <= 256) ? stack_ids : (uint32_t *)malloc((size_t)n_rows * sizeof(uint32_t));
-    if (!uniq) return -ENOMEM;
-    int n_uniq = 0;
+    uint32_t *sorted = (n_rows <= 256) ? stack_ids : (uint32_t *)malloc((size_t)n_rows * sizeof(uint32_t));
+    if (!sorted) return -ENOMEM;
+    int n_valid = 0;
     for (int i = 0; i < n_rows; i++) {
-        uint32_t rid = row_ids[i];
-        int seen = 0;
-        for (int j = 0; j < n_uniq; j++) {
-            if (uniq[j] == rid) { seen = 1; break; }
-        }
-        if (!seen) uniq[n_uniq++] = rid;
+        if ((uint64_t)row_ids[i] < st->ple.n_rows) sorted[n_valid++] = row_ids[i];
     }
-    int rc = 0;
-    if (st->ple.mmap_ptr && st->ple.row_bytes > 0) {
+    if (n_valid > 1) qsort(sorted, (size_t)n_valid, sizeof(uint32_t), ple_cmp_u32);
+    int n_uniq = 0;
+    for (int i = 0; i < n_valid; i++) {
+        if (i == 0 || sorted[i] != sorted[i - 1]) {
+            sorted[n_uniq++] = sorted[i];
+            if (n_uniq >= 256) break;
+        }
+    }
+    if (st->ple.mmap_ptr && st->ple.mmap_bytes > 0 && st->ple.row_bytes > 0) {
         for (int i = 0; i < n_uniq; i++) {
-            uint64_t off = (uint64_t)uniq[i] * (uint64_t)st->ple.row_bytes;
-            if (off < st->ple.mmap_bytes) {
-                size_t len = st->ple.row_bytes;
-                if (off + len > st->ple.mmap_bytes) len = (size_t)(st->ple.mmap_bytes - off);
-                (void)madvise((void *)(st->ple.mmap_ptr + off), len, MADV_WILLNEED);
-            }
+            uint64_t off = (uint64_t)sorted[i] * (uint64_t)st->ple.row_bytes;
+            ple_madvise_range(st->ple.mmap_ptr, st->ple.mmap_bytes, off, (uint64_t)st->ple.row_bytes);
+        }
+    } else if (st->ple.fd >= 0 && st->ple.row_bytes > 0) {
+        for (int i = 0; i < n_uniq; i++) {
+            uint64_t off = st->ple.file_off + (uint64_t)sorted[i] * (uint64_t)st->ple.row_bytes;
+            (void)posix_fadvise(st->ple.fd, (off_t)off, (off_t)st->ple.row_bytes, POSIX_FADV_WILLNEED);
         }
     }
-    rc = tripi_stream_ple_prefetch(st, uniq, n_uniq);
-    if (uniq != stack_ids) free(uniq);
-    return rc;
+    if (sorted != stack_ids) free(sorted);
+    return 0;
 }

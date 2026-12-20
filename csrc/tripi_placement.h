@@ -17,8 +17,20 @@
 extern "C" {
 #endif
 
-#define TRIPI_PLACEMENT_CACHE_VERSION 1u
+#define TRIPI_PLACEMENT_CACHE_VERSION 2u
 #define TRIPI_PLACEMENT_MAX_CANDS     8
+
+/* Explicit probe callback outcomes */
+enum {
+    TRIPI_PROBE_OK   =  0, /* valid measurement written to *out_ms */
+    TRIPI_PROBE_SKIP =  1, /* candidate unsupported at runtime; skip cleanly */
+    TRIPI_PROBE_ERR  = -1, /* runtime/backend failure during probe */
+};
+
+/* Per-phase validity bits persisted in v2 placement cache */
+#define TRIPI_PLACE_PHASE_PREFILL_BIT (1u << 0)
+#define TRIPI_PLACE_PHASE_DECODE_BIT  (1u << 1)
+#define TRIPI_PLACE_PHASE_VERIFY_BIT  (1u << 2)
 
 typedef enum {
     TRIPI_PLACE_MODE_OFF    = 0, /* legacy static heuristics only */
@@ -59,6 +71,12 @@ typedef struct {
     double                  verify_win_ms;
     bool                    from_cache;
     bool                    probed;
+    bool                    prefill_static_known;
+    bool                    decode_static_known;
+    bool                    verify_static_known;
+    bool                    prefill_probed;
+    bool                    decode_probed;
+    uint32_t                probed_phase_mask;
     bool                    fell_back_to_cpu_prefill;
     bool                    fell_back_to_cpu_decode;
     char                    source[32]; /* "static", "probe", "cache", "fallback-cpu", "forced" */

@@ -6,6 +6,18 @@ Compare [EcoSlop-9B](#ecoslop-9b-ecogptdualdet-v3-9b-ai-detector--universal-runt
 
 All measurements below were collected on a 32 GB CIX P1 (Sky1 / CD8180) system (Orange Pi 6 Plus reference board) with `./scripts/perf_mode.sh on`. For models larger than RAM, see [NVMe streaming](NVME_STREAMING.md). For long prompts, see [RULER 128K](LONG_CONTEXT_AND_RECALL.md). For statistically rigorous fresh-process A/B comparisons with interleaved ABBA/BAAB ordering, default 3-pair A/A noise calibration, 95% Student-t CI, and phase breakdown, run `./build/tripi-bench --paired-ab <target> --env-a "..." --env-b "..."`.
 
+## `v1.10.0` Additions (Cascade-3 CPU SDOT `4.4x–4.8x` + Mali GPU Head `+28%`, W2 Runtime Probing, `LTO=1` Default)
+
+Measured on 32 GB CIX P1 (`Sky1`, `8x Cortex-A720`, `32 GB LPDDR5`, `./scripts/perf_mode.sh on`):
+
+| Model / Optimization | Measured Result (`CIX P1`) | Notes |
+| :--- | :--- | :--- |
+| [**NVIDIA Nemotron-Labs-Cascade-3-30B-A3B**](models/nemotron-cascade-3-30b-a3b.md) (`Q4_K_M`, 52L) | **`11.77 pp512`** (`4.82x`) / **`10.20 tg128`** (`4.42x`) | `tripi-bench` `8x A720` ARMv9.2 SDOT 4-row + MoE activation reuse (`21.9 GiB` RSS, `73.12 MiB` KV) |
+| **Cascade-3 3-Way Paired 32-tok CLI** (`Q4_K_M`) | FP32 ref `2.19` -> SDOT CPU `6.92` (`3.16x`) -> SDOT+Mali GPU (`0.25`) **`8.88 tok/s`** (`4.05x`) | `32/32` bit-exact SDOT CPU vs Mali GPU head (`0.25`) & GPU-failure CPU fallback; `TRIPI_NH_QUANT_ACT=0` preserves strict FP32 ref |
+| **W2 Runtime Placement Probing** (`--placement-autotune`, v2 cache) | `LFM2-8B-A1B`: `src=probe` -> `src=cache` hit -> `STATIC` ignores cache | Positive NPU `jobs_completed` + strict 4/4 GPU decode proofs + `g_v2_pool_ref_mu` isolation |
+| **Release `LTO ?= 1` Default** (`Makefile`) | `Qwen3-30B-A3B`: `73.98 pp / 17.55 tg` vs `LTO=0` `74.20 / 17.53` (`0` warnings) | Neutral on `Qwen3-30B-A3B`; `+7.0% pp / +0.8% dec` on `Qwen3.5-35B-A3B` (`+26.8% / +5.9%` with `PGO=use`) |
+| **Opt-In Adaptive-`k` & Tail-Skipping MoE Mask** (`--paired-ab`, `aa=3`) | Adaptive-`k`: `-0.96%` (inconclusive); MoE mask: `-0.15%` (inconclusive on resident) | Both kept opt-in default OFF; `Qwen3.5-35B-A3B` Rec #5 skip-tail verified `48/48` bit-exact (`thresh=0.10` & `0.95`) |
+
 ## `v1.9.0` Additions (Bonsai 2 Vision, Cascade-3, Ideogram 4 NF4, & Efficiency Wins)
 
 Measured on 32 GB CIX P1 (`Sky1`, `8x Cortex-A720`, `32 GB LPDDR5`) against real checkpoints:

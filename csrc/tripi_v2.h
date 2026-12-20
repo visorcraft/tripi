@@ -403,6 +403,7 @@ void    tripi_v2_moe_get_prof(TriPiMoeProf *out);
 // (Powers PLD + Official DSpark / DFlash / DFlash2 on Qwen3-30B-A3B & Qwen3.5-35B-A3B!)
 void    tripi_v2_moe_set_aux_layers(const int32_t *layer_ids, int n_aux);
 int     tripi_v2_moe_get_aux(float *out_aux, int n_rows);
+void    tripi_v2_moe_set_next_verify_keep_rows(int keep_rows);
 void    tripi_v2_moe_verify_batch(const int32_t *ids, int M_tok, int pos0,
                                   int32_t *out_argmax, float *out_h_norm_opt);
 // Snapshot recurrent GDN/ShortConv state before speculative verify, and commit exact prefix [0..n_acc)!
@@ -705,6 +706,7 @@ void    tripi_v2_q4_get_h_nextn(int row, float *out_8192);
 void    tripi_v2_q4_set_routing(int topk_override, int wyn_mode, float global_alpha);
 void    tripi_v2_q4_set_aux_layers(const int32_t *layer_ids, int n_aux);
 int     tripi_v2_q4_get_aux(float *out_aux, int n_rows);
+void    tripi_v2_q4_set_next_verify_keep_rows(int keep_rows);
 void    tripi_v2_q4_verify_batch(const int32_t *ids, int M_tok, int pos0, int32_t *out_argmax, float *out_h_final_opt);
 void    tripi_v2_q4_snapshot_state(void);
 void    tripi_v2_q4_restore_state(void);

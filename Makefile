@@ -19,8 +19,9 @@ URING_CFLAGS  := $(if $(filter 1,$(HAS_URING)),-DTRIPI_HAS_LIBURING,)
 URING_LDFLAGS := $(if $(filter 1,$(HAS_URING)),-luring,)
 PATH_DEFS     := -DTRIPI_INSTALL_LIBDIR='"$(LIBDIR)"' -DTRIPI_INSTALL_DATADIR='"$(DATADIR)"'
 
-# R3 LTO / PGO build knobs. Release builds default LTO on (iter 207: +26.8% prefill,
-# +5.9% decode on Qwen3.5-35B-A3B with exact parity). Use LTO=0 for fast dev builds.
+# R3 LTO / PGO build knobs. Release builds default LTO on (iter 207: +7.0% prefill / +0.8%
+# decode for LTO=1 alone, +26.8% prefill / +5.9% decode / -49.4% .text with LTO=1 PGO=use
+# on Qwen3.5-35B-A3B; iter 213: neutral on Qwen3-30B-A3B). Use LTO=0 for fast dev builds.
 # Host sanitizer targets compile with SAN_FLAGS and never inherit LTO/PGO.
 LTO           ?= 1
 PGO           ?=
@@ -332,7 +333,7 @@ test-placement-unit:
 
 test-spec-moe-mask-unit:
 	cc -std=gnu11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -Icsrc \
-	   tests/host/test_spec_moe_mask_unit.c -o /tmp/tripi_test_spec_moe_mask_unit && \
+	   tests/host/test_spec_moe_mask_unit.c -lm -o /tmp/tripi_test_spec_moe_mask_unit && \
 	   /tmp/tripi_test_spec_moe_mask_unit && rm -f /tmp/tripi_test_spec_moe_mask_unit
 
 # ---- Sanitizer-instrumented build graph (ASan + UBSan) ----

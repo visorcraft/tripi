@@ -400,8 +400,17 @@ static void test_ple_prewarm_and_chunk_prefetch(void) {
     TriPiStreamStore *st = tripi_stream_create(&cfg);
     CHECK(st != NULL, "ple-only store create failed");
     CHECK(tripi_stream_ple_init(st, fd, 0, row_bytes, n_rows, 0) == 0, "ple init failed");
-    CHECK(tripi_stream_ple_bind_mmap(st, map, n_rows * row_bytes) == 0, "bind mmap failed");
-    CHECK(tripi_stream_ple_apply_prewarm(st, 1, 8) == 0, "apply prewarm failed");
+    CHECK(tripi_stream_ple_bind_mmap(st, map, 0) != 0, "bind mmap with non-null ptr and zero len must fail");
+    CHECK(tripi_stream_ple_bind_mmap(st, (const uint8_t *)map + 17, n_rows * row_bytes - 17) == 0,
+          "unaligned bind mmap must succeed cleanly");
+    CHECK(tripi_stream_ple_apply_prewarm(st, 1, 8) == 0, "prewarm start on unaligned mmap failed");
+    CHECK(tripi_stream_ple_bind_mmap(st, map, n_rows * row_bytes) == 0,
+          "rebind mmap while prewarm running must stop/join safely");
+    for (int iter = 0; iter < 4; iter++) {
+        CHECK(tripi_stream_ple_apply_prewarm(st, 1, 16) == 0, "repeated prewarm start failed");
+        CHECK(tripi_stream_ple_apply_prewarm(st, 0, 0) == 0, "repeated prewarm disable failed");
+    }
+    CHECK(tripi_stream_ple_apply_prewarm(st, 1, 8) == 0, "final prewarm start failed");
 
     uint32_t chunk[8] = { 3, 3, 7, 1, 7, 9, 1, 3 };
     CHECK(tripi_stream_ple_prefetch_chunk(st, chunk, 8) == 0, "chunk prefetch failed");
@@ -944,6 +953,52 @@ static void test_finding5_qwen4_mode4_storage_vs_high_hit(void) {
     tripi_stream_policy_destroy(pol);
 }
 
+/* ----------------------------------------------------------------------------
+ * 12. Idempotent sync_stats: repeated stats queries with unchanged store counters
+ *     must NOT zero pending_unacked_bytes or inflate subsequent admission budget.
+ * ---------------------------------------------------------------------------- */
+static void test_sync_stats_idempotent_pending_bytes(void) {
+    const uint32_t EXP_B = 1024u * 1024u;
+    TriPiStreamPolicyConfig cfg;
+    tripi_stream_policy_config_default(&cfg, TRIPI_STREAM_MODEL_QWEN4, 40, 256, 8, EXP_B);
+    cfg.bootstrap_demand_bytes = 0;
+    cfg.max_read_amp_ratio = 0.25; /* 4 MiB demand -> budget = 1 MiB (1 expert) */
+    TriPiStreamPolicy *pol = tripi_stream_policy_create(&cfg);
+    CHECK(pol != NULL, "policy create failed");
+
+    TriPiStreamStats st;
+    memset(&st, 0, sizeof(st));
+    st.cache_hits = 4;
+    st.cache_misses = 4;
+    st.io_stall_ns = 4ULL * 300000ULL;
+    st.nvme_bytes_read = 4ULL * EXP_B;
+    tripi_stream_policy_sync_stats(pol, &st, 0.50);
+
+    TriPiPrefetchCandidate c1 = { .target_layer = 1, .expert_id = 1, .lookahead_dist = 1, .est_prob = 0.90f };
+    TriPiPrefetchCandidate c2 = { .target_layer = 1, .expert_id = 2, .lookahead_dist = 1, .est_prob = 0.90f };
+    TriPiPrefetchCandidate out[4];
+    int got1 = tripi_stream_policy_admit(pol, &c1, 1, out, 4);
+    CHECK(got1 == 1, "first expert within 1 MiB budget must be admitted");
+
+    /* Repeated read-only sync with unchanged store bytes must NOT reset pending_unacked_bytes
+     * and must preserve the previously measured io_stall_frac (0.50). */
+    tripi_stream_policy_sync_stats(pol, &st, -1.0);
+    tripi_stream_policy_sync_stats(pol, &st, -1.0);
+
+    TriPiStreamPolicyStats ps_ro;
+    tripi_stream_policy_get_stats(pol, &ps_ro);
+    CHECK(fabs(ps_ro.io_stall_frac - 0.50) < 1e-6,
+          "read-only sync must preserve measured io_stall_frac=0.50 (got %.4f)", ps_ro.io_stall_frac);
+    CHECK(ps_ro.admitted_prefetch_bytes == EXP_B,
+          "read-only sync must preserve pending_unacked_bytes=%u (got %llu)",
+          EXP_B, (unsigned long long)ps_ro.admitted_prefetch_bytes);
+
+    int got2 = tripi_stream_policy_admit(pol, &c2, 1, out, 4);
+    CHECK(got2 == 0, "idempotent sync_stats must not allow exceeding 1 MiB read-amp budget (got %d)", got2);
+
+    tripi_stream_policy_destroy(pol);
+}
+
 int main(void) {
     printf("Running W10 stream policy unit tests...\n");
     RUN_TEST(test_observer_transition_and_precision_recall);
@@ -958,6 +1013,7 @@ int main(void) {
     RUN_TEST(test_measured_recent_io_stall_and_prefill_bypass);
     RUN_TEST(test_pitfall3_route_invariance_under_prefetch_and_pressure);
     RUN_TEST(test_finding5_qwen4_mode4_storage_vs_high_hit);
+    RUN_TEST(test_sync_stats_idempotent_pending_bytes);
 
     if (g_tests_failed == 0) {
         printf("ALL PASS (%d/%d tests)\n", g_tests_run, g_tests_run);

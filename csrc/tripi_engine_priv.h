@@ -226,6 +226,14 @@ struct TriPiEngine {
     void                     *(*cix_zd_bind)(void *);
     void                      (*cix_zd_destroy)(void *);
     bool                       owns_v2_pool_ref;
+
+    /* W2: per-phase runtime placement policy (strictly separate from resource ownership) */
+    int                        w2_pf_threads;     /* 0 = default (spawned) */
+    int                        w2_dec_threads;    /* 0 = default (spawned) */
+    int                        w2_pf_allow_npu;   /* -1 = default, 0 = force CPU, 1 = allow NPU */
+    int                        w2_pf_allow_gpu;   /* -1 = default, 0 = force CPU head, 1 = allow GPU head */
+    int                        w2_dec_allow_gpu;  /* -1 = default, 0 = force CPU head, 1 = allow GPU head */
+    bool                       w2_gpu_user_explicit; /* caller passed explicit gpu_head_frac > 0 */
 };
 
 static inline void tripi_eng_bind_ctx(const TriPiEngine *eng) {

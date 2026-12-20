@@ -47,11 +47,11 @@ Run the idempotent build script (compiles all SPIR-V shaders, shared C libraries
 Or drive `make` directly:
 
 ```bash
-make clean && make -j8     # Compile all libraries, SPIR-V shaders, and native binaries (0 warnings)
+make clean && make -j8     # Compile all libraries, SPIR-V shaders, and native binaries (LTO=1 default, 0 warnings; use LTO=0 for faster dev builds)
 make test                  # Run the full test suite (build/tripi-test)
-make strict-test           # Run all 69 board-verified tests with zero skips allowed
-make sanitize              # Build and run all 45 ASan + UBSan checks
-make bench                 # Run the 27-model (82-target) ARM64 benchmark suite (build/tripi-bench)
+make strict-test           # Run all 77 board-verified tests with zero skips allowed
+make sanitize              # Build and run all 52 ASan + UBSan checks
+make bench                 # Run the 31-model ARM64 benchmark suite (build/tripi-bench)
 ```
 
 Useful installer flags:
@@ -79,7 +79,7 @@ Restore power-saving defaults when finished:
 
 ## 3. Running Models with `build/tripi-cli`
 
-For model-specific optimal setup, NPU/NVMe prep, verified speed trade-offs, and gotchas across all 26 supported models, see the [Model guides](models/README.md).
+For model-specific optimal setup, NPU/NVMe prep, verified speed trade-offs, and gotchas across all 31 supported models, see the [Model guides](models/README.md).
 
 All GGUF and SafeTensors loading, single/multi-shard mmap, BPE/SPM tokenization, chat templating, inference, speculative decoding, and Direct-C `/dev/aipu` NPU replay run inside native binaries in `build/`:
 

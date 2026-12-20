@@ -42,8 +42,8 @@ typedef struct {
     int            gdn_spec_active;
     int            gdn_spec_written;
     int            in_verify;
-    int            spec_moe_mask;
-    int            spec_moe_keep_last;
+    int            next_verify_keep_rows;
+    int            spec_keep_rows;
 
     // Persistent Layer-1 PLE dilated conv state ([9, HC * H]) + token history ([tmax])
     float         *ple_conv_state; // [9, 8192]
@@ -306,8 +306,7 @@ void tripi_v2_q4_get_policy_stats(TriPiStreamPolicyStats *out) {
         if (Q4.stream_store) {
             TriPiStreamStats ss;
             tripi_stream_get_stats(Q4.stream_store, &ss);
-            tripi_stream_policy_sync_stats(Q4.stream_policy, &ss,
-                                          tripi_stream_recent_io_stall_frac(Q4.stream_store));
+            tripi_stream_policy_sync_stats(Q4.stream_policy, &ss, -1.0);
         }
         tripi_stream_policy_get_stats(Q4.stream_policy, out);
     } else {
@@ -322,6 +321,7 @@ void tripi_v2_q4_reset_prefetch_stats(void) {
     if (Q4.last_pred_cnt && Q4.spec.nl > 0) memset(Q4.last_pred_cnt, 0, (size_t)Q4.spec.nl * sizeof(int32_t));
     if (Q4.prev_top_valid && Q4.spec.nl > 0) memset(Q4.prev_top_valid, 0, (size_t)Q4.spec.nl * sizeof(int32_t));
     if (Q4.stream_policy) tripi_stream_policy_reset_stats(Q4.stream_policy);
+    if (Q4.stream_store)  tripi_stream_reset_stall_window(Q4.stream_store);
 }
 
 static inline int q4_active_topk(void) {
@@ -2005,9 +2005,6 @@ static void q4_route_tokens(const TriPiQ4Layer *L, const float *h_in, int n, int
     Q4RoutePostCtx rc = { Q4.router_logits, top_ids, top_wts, n, NE, K_TRAIN, TOPK };
     if (n >= 4 && P.nt > 1) v2_parallel(q4_route_post_task, &rc);
     else q4_route_post_task(0, 1, &rc);
-    if (Q4.in_verify && Q4.spec_moe_mask && n > 2) {
-        Q4.spec_moe_keep_last = tripi_spec_moe_mask_tail(n, TOPK, top_ids, top_wts);
-    }
 }
 
 static inline int q4_fmt_uses_q80(int fmt, int K) {
@@ -3395,6 +3392,10 @@ static void q4_forward_chunk_ex(const int32_t *ids, const float *embeds_opt, int
             }
         }
 
+        if (Q4.in_verify && Q4.spec_keep_rows >= 2 && Q4.spec_keep_rows < n) {
+            (void)tripi_spec_moe_skip_tail_strided(n, TOPK, TOPK, Q4.spec_keep_rows, top_ids, top_wts);
+        }
+
         int q4_sh_lora = (v2_lora_rt_has(&Q4.lora, l, TRIPI_LORA_SHEXP_GATE) ||
                           v2_lora_rt_has(&Q4.lora, l, TRIPI_LORA_SHEXP_UP) ||
                           v2_lora_rt_has(&Q4.lora, l, TRIPI_LORA_SHEXP_DOWN));
@@ -4024,12 +4025,18 @@ int tripi_v2_q4_get_aux(float *out_aux, int n_rows) {
     return n_rows;
 }
 
-void tripi_v2_q4_restore_state(void);
+void tripi_v2_q4_set_next_verify_keep_rows(int keep_rows) {
+    if (!Q4.active) return;
+    Q4.next_verify_keep_rows = (keep_rows >= 2) ? keep_rows : 0;
+}
 
 void tripi_v2_q4_verify_batch(const int32_t *ids, int M_tok, int pos0, int32_t *out_argmax, float *out_h_final_opt) {
     const TriPiQ4Spec *s = &Q4.spec;
+    int req_keep = Q4.next_verify_keep_rows;
+    Q4.next_verify_keep_rows = 0;
     if (!Q4.active || M_tok <= 0 || M_tok > 16 || pos0 < 0 || pos0 + M_tok > s->tmax) {
         Q4.last_io_error = -2;
+        Q4.spec_keep_rows = 0;
         if (out_argmax && M_tok > 0) {
             for (int i = 0; i < M_tok; i++) out_argmax[i] = -1;
         }
@@ -4038,37 +4045,30 @@ void tripi_v2_q4_verify_batch(const int32_t *ids, int M_tok, int pos0, int32_t *
     Q4.last_io_error = 0;
     Q4.spec_capture = 1;
     Q4.in_verify = 1;
-    Q4.spec_moe_mask = (tripi_spec_moe_mask_enabled() && M_tok > 2) ? 1 : 0;
-    Q4.spec_moe_keep_last = M_tok - 1;
+    Q4.spec_keep_rows = (req_keep >= 2 && req_keep < M_tok) ? req_keep : 0;
     q4_forward_chunk(ids, M_tok, pos0);
+    Q4.spec_keep_rows = 0;
     Q4.in_verify = 0;
     Q4.spec_capture = 0;
+    if (Q4.last_io_error != 0) {
+        if (out_argmax) {
+            for (int i = 0; i < M_tok; i++) out_argmax[i] = -1;
+        }
+        return;
+    }
     float *h_all = (float *)v2_aligned_alloc((size_t)M_tok * s->H * sizeof(float));
+    if (!h_all) {
+        Q4.last_io_error = -12;
+        if (out_argmax) {
+            for (int i = 0; i < M_tok; i++) out_argmax[i] = -1;
+        }
+        return;
+    }
     q4_collapse_head_rows(Q4.X_buf, M_tok, h_all);
     if (out_h_final_opt) memcpy(out_h_final_opt, h_all, (size_t)M_tok * s->H * sizeof(float));
-    int32_t local_argmax[16];
-    int32_t *argmax_dst = out_argmax ? out_argmax : local_argmax;
-    if (out_argmax || Q4.spec_moe_mask) {
-        v2_run_head_batch_argmax(s->output_w, s->output_type, s->vocab, s->H, h_all, M_tok, argmax_dst);
+    if (out_argmax) {
+        v2_run_head_batch_argmax(s->output_w, s->output_type, s->vocab, s->H, h_all, M_tok, out_argmax);
     }
-    if (Q4.spec_moe_mask) {
-        int a = tripi_spec_greedy_accept(ids, argmax_dst, M_tok);
-        if (tripi_spec_moe_mask_needs_recompute(a, Q4.spec_moe_keep_last)) {
-            tripi_v2_q4_restore_state();
-            Q4.spec_moe_mask = 0;
-            Q4.spec_capture = 1;
-            Q4.in_verify = 1;
-            q4_forward_chunk(ids, M_tok, pos0);
-            Q4.in_verify = 0;
-            Q4.spec_capture = 0;
-            q4_collapse_head_rows(Q4.X_buf, M_tok, h_all);
-            if (out_h_final_opt) memcpy(out_h_final_opt, h_all, (size_t)M_tok * s->H * sizeof(float));
-            if (out_argmax) {
-                v2_run_head_batch_argmax(s->output_w, s->output_type, s->vocab, s->H, h_all, M_tok, out_argmax);
-            }
-        }
-    }
-    Q4.spec_moe_mask = 0;
     free(h_all);
 }
 

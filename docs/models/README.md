@@ -2,7 +2,7 @@
 
 [TriPi Documentation](../../README.md) | [Quick Start](../QUICKSTART.md) | [Benchmarks](../BENCHMARKS.md)
 
-Per-model setup, NPU/NVMe preparation, verified 32 GB CIX P1 (`Sky1 / CD8180`, LPDDR5, `./scripts/perf_mode.sh on`) speed trade-offs from [`bench/scoreboard.json`](../../bench/scoreboard.json), and model-specific gotchas for all 28 supported models.
+Per-model setup, NPU/NVMe preparation, verified 32 GB CIX P1 (`Sky1 / CD8180`, LPDDR5, `./scripts/perf_mode.sh on`) speed trade-offs from [`bench/scoreboard.json`](../../bench/scoreboard.json), and model-specific gotchas for all 31 supported models.
 
 Rates are in tokens per second (`*` = lossless speculative verification, `GeoMean` = 3-prompt chat `tg128` across prose, code, and math; `pixelLM-10M` reports generated UTF-8 bytes per second; `Anima-Gem-2.9B` reports diffusion step and 28-step image latency; `EcoSlop-9B` reports classification prefill and docs/min throughput).
 
@@ -37,5 +37,5 @@ Rates are in tokens per second (`*` = lossless speculative verification, `GeoMea
 | [gpt-oss-120b](gpt-oss-120b.md) | GGUF `MXFP4` + `.tstream` | **`12.58`** (`13.01` best) | `40.73 s` | **`4.67`** (`tg64`) | `15.19 GiB` (`14 GiB` cache) | A520 NVMe `io_uring` (`--prefetch-mode 2`) plain |
 | [Anima-Gem-2.9B](anima-gem-2.9b.md) | SafeTensors `Q4_t` / `Q8_0` -> `TNPU0005` | `1.39 s` text | `19.96 s/step` (`512x512`) | **`580.5 s`** 28-step (`7.51 s` VAE) | `1.13 + 0.16 GiB` (`3.46 GiB` HWM) | `TNPU0005` + `8x A720` `Q4_t` (`--sampler dpmpp2m`) |
 | [Bonsai 2 (2B / 4B / 9B) Vision](bonsai-2-vision.md) | GGUF `PQ2_0` + `mmproj-Q8_0` / `BF16` | **`237.02`** (2B) / **`89.02`** (4B) | `11.1 s` ViT (`384px`) | **`52.81`** (2B) / **`25.17`** (4B) | `1.18` / `1.88 GiB` | `8x A720` + Inverse Hadamard Splice + Mali ViT |
-| [NVIDIA Nemotron-Labs-Cascade-3-30B-A3B](nemotron-cascade-3-30b-a3b.md) | GGUF `Q4_K_M` (`nemotron_h_moe` 52L) | **`2.44`** (`pp64`) | `26.2 s` (`pp64`) | **`2.31`** (`tg128`) | `17.85 GiB` (`73.12 MiB` KV) | `8x A720` Mamba-2 + ReLU² MoE + GQA (`<think>` + XML tools) |
+| [NVIDIA Nemotron-Labs-Cascade-3-30B-A3B](nemotron-cascade-3-30b-a3b.md) | GGUF `Q4_K_M` (`nemotron_h_moe` 52L) | **`11.77`** (`pp512`, `4.82x`) | `43.5 s` (`pp512`) | **`10.20`** (`tg128` SDOT; **`8.88`** CLI GPU `0.25`) | `21.9 GiB` (`73.12 MiB` KV) | `8x A720` ARMv9.2 SDOT + optional `--gpu-head-frac 0.25` |
 | [Ideogram 4](ideogram-4.md) | SafeTensors `NF4` / `FP8` (34L DiT + FLUX.2 VAE) | `~18 s` Qwen3-VL-8B | `158.7 s/step` (`256px`) | **`196,947 B`** RGB8 PNG (`4` steps) | `10.5 GB` peak RSS | `8x A720` streaming NF4 + FLUX.2 32-ch KL VAE |

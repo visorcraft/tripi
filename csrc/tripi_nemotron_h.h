@@ -185,6 +185,27 @@ int tripi_nh_logits_from_hidden(
     float *out_logits
 );
 
+/* Return GGUF tensor name used for the LM head ("output.weight" or "token_embd.weight"). */
+const char *tripi_nh_output_tensor_name(const TriPiNemotronH *m);
+
+/* Apply final output_norm RMSNorm to h [hidden_size] -> out_norm [hidden_size]. */
+int tripi_nh_normalize_output(
+    const TriPiNemotronH *m,
+    const float *h,
+    float *out_norm
+);
+
+/* Evaluate LM head over vocabulary slice [r0, r1) on already-normalized h_norm [hidden_size],
+ * writing the best logit and global token ID (deterministic lowest-ID tie-breaking). Zero malloc. */
+int tripi_nh_head_slice(
+    TriPiNemotronH *m,
+    const float *h_norm,
+    int32_t r0,
+    int32_t r1,
+    float *out_best_val,
+    int32_t *out_best_id
+);
+
 /* ============================================================================
  * Exported low-level math kernels (also directly unit-tested)
  * ============================================================================ */
@@ -201,6 +222,12 @@ void tripi_nh_rms_norm(
  * The scalar entry is the independent reference used by host parity tests. */
 float tripi_nh_dot_kquant_row(const uint8_t *row, int32_t ggml_type, const float *x, int32_t n);
 float tripi_nh_dot_kquant_row_scalar(const uint8_t *row, int32_t ggml_type, const float *x, int32_t n);
+
+/* Quantized-activation (Q8_K / Q8_0) ARMv9.2 SDOT row dot & 4-row dot entrypoints + scalar ref. */
+float tripi_nh_dot_quant_act_row(const uint8_t *row, int32_t ggml_type, const float *x, int32_t n);
+float tripi_nh_dot_quant_act_row_scalar(const uint8_t *row, int32_t ggml_type, const float *x, int32_t n);
+void  tripi_nh_dot_quant_act_4rows(const uint8_t *rows_base, size_t row_bytes, int32_t ggml_type,
+                                   const float *x, int32_t n, float out4[4]);
 
 /* Grouped gated RMSNorm (MambaRMSNormGated with norm_before_gate = false):
  *   g_i = y_i * silu(z_i), then per-group RMSNorm over (inner_size / n_groups) * w_i. */

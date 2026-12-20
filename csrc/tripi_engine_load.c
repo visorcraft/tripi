@@ -1787,6 +1787,8 @@ int tripi_eng_load_qwen4(TriPiEngine *eng) {
                     "[tripi] warning: streaming PLE cache init failed (rc=%d); falling back to direct PLE reads\n",
                     ple_rc);
         } else {
+            TriPiStreamStats st_cur;
+            tripi_stream_get_stats(eng->stream_store, &st_cur);
             TriPiPlePolicyInput pin;
             TriPiPlePolicyDecision pdec;
             memset(&pin, 0, sizeof(pin));
@@ -1798,18 +1800,21 @@ int tripi_eng_load_qwen4(TriPiEngine *eng) {
             pin.expected_ple_io_stall_frac = 0.08;
             pin.rss_overhead_factor = 2.0;
             pin.min_speedup_per_gib = 0.02;
-            pin.force_enable = 1;
-            if (eng->cfg.ple_cache_mib > 0) {
+            pin.force_enable = 0; /* let prewarm admission be evaluated on actual cache budget */
+            if (st_cur.ple_cache_bytes > 0) {
+                pin.requested_cache_bytes = st_cur.ple_cache_bytes;
+            } else if (eng->cfg.ple_cache_mib > 0) {
                 pin.requested_cache_bytes = (uint64_t)eng->cfg.ple_cache_mib * 1024ULL * 1024ULL;
             } else {
-                pin.requested_cache_bytes = ple_t->nbytes > 0 ? ple_t->nbytes : (64ULL * 1024ULL * 1024ULL);
+                pin.requested_cache_bytes = 64ULL * 1024ULL * 1024ULL;
             }
             tripi_stream_policy_recommend_ple(&pin, &pdec);
-            (void)tripi_stream_ple_bind_mmap(eng->stream_store, ple_t->ptr, ple_t->nbytes);
+            int bind_rc = tripi_stream_ple_bind_mmap(eng->stream_store, ple_t->ptr, ple_t->nbytes);
             if (pdec.admit_prewarm && pdec.prewarm_rows > 0) {
-                (void)tripi_stream_ple_apply_prewarm(eng->stream_store, 1, pdec.prewarm_rows);
-                fprintf(stderr, "[tripi] PLE prewarm admitted: rows=%u reason=%s\n",
-                        pdec.prewarm_rows, pdec.reason ? pdec.reason : "admitted");
+                int pw_rc = tripi_stream_ple_apply_prewarm(eng->stream_store, 1, pdec.prewarm_rows);
+                fprintf(stderr, "[tripi] PLE prewarm %s: rows=%u bind_rc=%d reason=%s\n",
+                        (pw_rc == 0) ? "started" : "failed",
+                        pdec.prewarm_rows, bind_rc, pdec.reason[0] ? pdec.reason : "admitted");
             }
         }
         tripi_v2_q4_set_stream_store(eng->stream_store, eng->cfg.prefetch_mode, 1);
@@ -1845,17 +1850,18 @@ int tripi_eng_load_qwen4(TriPiEngine *eng) {
                                                    (uint32_t)ple_t->row_bytes, ple_t->dims[1], 0);
                 if (ple_rc == 0) {
                     tripi_v2_q4_set_ple_store(eng->ple_store);
-                    (void)tripi_stream_ple_bind_mmap(eng->ple_store, ple_t->ptr, ple_t->nbytes);
+                    int bind_rc = tripi_stream_ple_bind_mmap(eng->ple_store, ple_t->ptr, ple_t->nbytes);
+                    int pw_started = 0;
                     if (pdec.admit_prewarm && pdec.prewarm_rows > 0) {
-                        (void)tripi_stream_ple_apply_prewarm(eng->ple_store, 1, pdec.prewarm_rows);
+                        pw_started = (tripi_stream_ple_apply_prewarm(eng->ple_store, 1, pdec.prewarm_rows) == 0);
                     }
                     TriPiStreamStats pst;
                     tripi_stream_get_stats(eng->ple_store, &pst);
-                    fprintf(stderr, "[tripi] PLE cache allocated: %.1f MiB (requested %d MiB, reason=%s, prewarm=%d/%u)\n",
+                    fprintf(stderr, "[tripi] PLE cache allocated: %.1f MiB (requested %d MiB, reason=%s, bind_rc=%d, prewarm_started=%d/%u)\n",
                             (double)pst.ple_cache_bytes / (1024.0 * 1024.0),
                             eng->cfg.ple_cache_mib,
                             pdec.reason[0] ? pdec.reason : "admitted",
-                            pdec.admit_prewarm, pdec.prewarm_rows);
+                            bind_rc, pw_started, pdec.prewarm_rows);
                 } else {
                     fprintf(stderr, "[tripi] PLE cache init failed (rc=%d, requested %d MiB)\n",
                             ple_rc, eng->cfg.ple_cache_mib);

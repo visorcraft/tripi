@@ -230,8 +230,11 @@ int tripi_stream_ple_bind_mmap(TriPiStreamStore *st, const void *mmap_ptr, uint6
 // Apply W10 admit_prewarm / prewarm_rows. Starts a background page-cache prewarm when admitted.
 int tripi_stream_ple_apply_prewarm(TriPiStreamStore *st, int admit_prewarm, uint32_t prewarm_rows);
 
-// Deduplicate row_ids and prefetch unique rows into the exact PLE cache / page cache.
+// Deduplicate row_ids and issue non-blocking advisory page-cache readahead.
 int tripi_stream_ple_prefetch_chunk(TriPiStreamStore *st, const uint32_t *row_ids, int n_rows);
+
+// Reset only the rolling I/O stall window (keeps cumulative stats intact; pairs with policy stats reset).
+void tripi_stream_reset_stall_window(TriPiStreamStore *st);
 
 // CRC32C utility (ARMv8 hardware CRC32C when available)
 uint32_t tripi_crc32c(uint32_t crc, const void *data, size_t len);
