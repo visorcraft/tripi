@@ -54,7 +54,7 @@ make bench               # Fleet benchmark scoreboard
 1. **Versioning & Public ABI:**
    - Keep `VERSION` and `csrc/tripi_version.h` (`TRIPI_VERSION_MAJOR/MINOR/PATCH`, `TRIPI_VERSION`) strictly synchronized.
    - Preserve the `312`-byte `TriPiStreamStats` ABI layout (compile-time asserted).
-   - Keep `csrc/libtripi_engine.map` explicit: never add wildcards (`*`) or internal/test symbols (`for_test`, `tripi_eng_*`). Verify via `make test-abi-smoke`.
+   - Keep `csrc/exports/libtripi_engine.map` explicit: never add wildcards (`*`) or internal/test symbols (`for_test`, `tripi_eng_*`). Verify via `make test-abi-smoke`.
 2. **Runtime Services & Concurrency:**
    - Prefer shared `TriPiExecutor`, `TriPiArena`, and `TriPiVkCommon` services; never call `abort()` or `exit()` from library code.
    - Preserve lock and TLS contracts: `g_cix_pool_mu` (held across `tripi_head_launch()` -> `tripi_head_wait()`), `g_shb_mu` (shared-expert GPU bank lifecycle), and per-executor TLS affinity table (`g_exec_tls_aff`) in `csrc/tripi_executor.c`.
