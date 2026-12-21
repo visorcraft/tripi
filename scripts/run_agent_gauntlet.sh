@@ -9,6 +9,7 @@ CLI_BIN="${TRIPI_CLI_BIN:-./build/tripi-cli}"
 MODEL_PATH="${TRIPI_MODEL_PATH:-}"
 OUT_JSON="${TRIPI_GAUNTLET_OUT:-}"
 MAX_TOKENS=256
+TIMEOUT_SEC="${TRIPI_GAUNTLET_TIMEOUT:-180}"
 DRY_RUN=0
 
 usage() {
@@ -18,6 +19,7 @@ Usage: scripts/run_agent_gauntlet.sh [options]
   --cli PATH         Target tripi-cli binary (used when --server-url is unset)
   --model PATH       Model GGUF path (required for --cli mode)
   --max-tokens N     Max new tokens per turn (default: 256)
+  --timeout SEC      Per-request HTTP / CLI timeout in seconds (default: 180)
   --out FILE         Write JSON summary report to FILE
   --dry-run          Validate task definitions and exit 0 without calling a model
   -h, --help         Show this help
@@ -30,6 +32,7 @@ while [[ $# -gt 0 ]]; do
         --cli)        CLI_BIN="$2"; shift 2 ;;
         --model)      MODEL_PATH="$2"; shift 2 ;;
         --max-tokens) MAX_TOKENS="$2"; shift 2 ;;
+        --timeout)    TIMEOUT_SEC="$2"; shift 2 ;;
         --out)        OUT_JSON="$2"; shift 2 ;;
         --dry-run)    DRY_RUN=1; shift ;;
         -h|--help)    usage; exit 0 ;;
@@ -37,7 +40,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-python3 - "$SERVER_URL" "$CLI_BIN" "$MODEL_PATH" "$MAX_TOKENS" "$OUT_JSON" "$DRY_RUN" <<'PYEOF'
+python3 - "$SERVER_URL" "$CLI_BIN" "$MODEL_PATH" "$MAX_TOKENS" "$OUT_JSON" "$DRY_RUN" "$TIMEOUT_SEC" <<'PYEOF'
 import json
 import os
 import subprocess
@@ -46,8 +49,9 @@ import time
 import urllib.error
 import urllib.request
 
-server_url, cli_bin, model_path, max_tokens_s, out_json, dry_run_s = sys.argv[1:7]
+server_url, cli_bin, model_path, max_tokens_s, out_json, dry_run_s, timeout_s = sys.argv[1:8]
 max_tokens = int(max_tokens_s)
+timeout_sec = max(1.0, float(timeout_s))
 dry_run = (dry_run_s == "1")
 
 TOOLS = [
@@ -172,6 +176,43 @@ if dry_run:
     sys.exit(0)
 
 
+def fetch_server_health(base_url):
+    url = base_url.rstrip("/") + "/health"
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=min(timeout_sec, 10.0)) as resp:
+            h = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(h, dict):
+            h = {}
+        accels = h.get("accelerators")
+        if not isinstance(accels, list):
+            accels = []
+            for flag, label in (
+                ("has_npu", "npu"),
+                ("has_gpu_head", "gpu_head"),
+                ("vision_gpu_active", "vision_gpu"),
+                ("vpu_enabled", "vpu"),
+                ("has_mtp", "mtp"),
+                ("has_recall", "a520_recall"),
+            ):
+                if h.get(flag):
+                    accels.append(label)
+        return {
+            "version": h.get("version", "unknown"),
+            "arch": h.get("arch", "unknown"),
+            "model": h.get("model", "unknown"),
+            "accelerators": accels,
+        }
+    except Exception as exc:
+        return {
+            "version": "unknown",
+            "arch": "unknown",
+            "model": "unknown",
+            "accelerators": [],
+            "health_error": str(exc),
+        }
+
+
 def call_server(messages, use_tools):
     url = server_url.rstrip("/") + "/v1/chat/completions"
     payload = {
@@ -187,7 +228,7 @@ def call_server(messages, use_tools):
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
     t0 = time.monotonic()
-    with urllib.request.urlopen(req, timeout=180) as resp:
+    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
         body = json.loads(resp.read().decode("utf-8"))
     dt_ms = (time.monotonic() - t0) * 1e3
     msg = body["choices"][0]["message"]
@@ -200,7 +241,7 @@ def call_cli(messages):
     prompt = "\n".join(f"{m['role']}: {m.get('content', '')}" for m in messages) + "\nassistant:"
     cmd = [cli_bin, "-m", model_path, "-p", prompt, "-n", str(max_tokens), "--temp", "0"]
     t0 = time.monotonic()
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=180)
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=timeout_sec)
     dt_ms = (time.monotonic() - t0) * 1e3
     raw = proc.stdout
     # Strip echoed prompt / CLI flags so an echo stub cannot pass by repeating the prompt
@@ -268,6 +309,7 @@ for task in TASKS:
     ok = False
     reason = ""
     dt_ms = 0.0
+    t_task0 = time.monotonic()
     try:
         if server_url:
             msg, dt_ms = call_server(task["messages"], use_tools)
@@ -326,6 +368,8 @@ for task in TASKS:
             content = msg.get("content") or ""
             ok, reason = validate_c_clamp(content)
     except Exception as exc:
+        if dt_ms == 0.0:
+            dt_ms = (time.monotonic() - t_task0) * 1e3
         reason = f"error: {exc}"
     if ok:
         n_passed += 1
@@ -338,14 +382,21 @@ for task in TASKS:
         "reason": reason,
     })
 
+server_meta = fetch_server_health(server_url) if server_url else None
+total_latency_ms = round(sum(r["latency_ms"] for r in results), 2)
+
 report = {
     "mode": "server" if server_url else "cli",
     "target": server_url or cli_bin,
+    "timeout_s": timeout_sec,
     "n_tasks": len(TASKS),
     "n_passed": n_passed,
+    "total_latency_ms": total_latency_ms,
     "pass": (n_passed == len(TASKS)),
     "results": results,
 }
+if server_meta is not None:
+    report["server"] = server_meta
 text = json.dumps(report, indent=2) + "\n"
 if out_json:
     with open(out_json, "w", encoding="utf-8") as f:

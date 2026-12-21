@@ -324,6 +324,7 @@ typedef struct {
     bool        gpu_shared;     /* W3a/W5b: enable Mali-G720 M=1-only shared-expert offload */
     const char *rel_mmproj;     /* Non-NULL: multimodal vision benchmark target (mmproj GGUF) */
     float       vis_gpu_frac;   /* Mali-G720 ViT offload fraction (0.0f = CPU-only, e.g. 0.24f) */
+    bool        optional_staged;/* Skip quietly without counting toward skipped_targets if unstaged and !filter */
 } BenchTarget;
 
 /* Build an exact n_target-token prompt without underflow; measure real tokenization latency on exact text */
@@ -631,10 +632,25 @@ static const BenchTarget TARGETS[] = {
       .rel_gguf = "bonsai-2-vision/Ternary-Bonsai-2-4B-PQ2_0-MTP-Q8_0.gguf",
       .rel_mmproj = "bonsai-2-vision/Ternary-Bonsai-2-4B-mmproj-Q8_0.gguf",
       .n_threads = 8, .tmax = 4096, .kv_type = 0, .use_mtp = true,  .n_decode = 128, .vis_gpu_frac = 0.24f },
+    { .id = "bonsai-2-9b-vision-cpu",        .config_class = "cpu-plain",
+      .rel_gguf = "bonsai-2-vision/Ternary-Bonsai-2-9B-PQ2_0-MTP-Q8_0.gguf",
+      .rel_mmproj = "bonsai-2-vision/Ternary-Bonsai-2-9B-mmproj-Q8_0.gguf",
+      .n_threads = 8, .tmax = 4096, .kv_type = 0, .use_mtp = false, .n_decode = 128, .vis_gpu_frac = 0.0f,
+      .optional_staged = true },
+    { .id = "bonsai-2-9b-vision-accel-spec", .config_class = "accel-spec",
+      .rel_gguf = "bonsai-2-vision/Ternary-Bonsai-2-9B-PQ2_0-MTP-Q8_0.gguf",
+      .rel_mmproj = "bonsai-2-vision/Ternary-Bonsai-2-9B-mmproj-Q8_0.gguf",
+      .n_threads = 8, .tmax = 4096, .kv_type = 0, .use_mtp = true,  .n_decode = 128, .vis_gpu_frac = 0.24f,
+      .optional_staged = true },
     /* 30. Ideogram 4 NF4 (9.3B Single-Stream DiT + streaming Qwen3-VL-8B NF4 + FLUX.2 32-ch KL VAE) */
     { .id = "ideogram-4-nf4-cpu",            .config_class = "cpu-nf4",
       .rel_gguf = "ideogram-4-nf4",
       .n_threads = 8, .tmax = 256, .kv_type = 0, .n_decode = 1 },
+    /* 31. DeepSeek / Kimi MLA (optional staged target, runs when staged or requested via --filter) */
+    { .id = "deepseek-mla-cpu-plain",        .config_class = "cpu-plain",
+      .rel_gguf = "deepseek-mla/DeepSeek-MLA-Q4_K_M.gguf",
+      .n_threads = 8, .tmax = 4096, .kv_type = 0, .n_decode = 128,
+      .optional_staged = true },
 };
 #pragma GCC diagnostic pop
 
@@ -2632,6 +2648,17 @@ int main(int argc, char **argv) {
     int n_skipped = 0;
     for (size_t i = 0; i < sizeof(TARGETS) / sizeof(TARGETS[0]); i++) {
         if (TARGETS[i].stream_mode && !include_stream && !filter) continue;
+        if (TARGETS[i].optional_staged && !filter) {
+            char opt_path[1024];
+            snprintf(opt_path, sizeof(opt_path), "%s/%s", root, TARGETS[i].rel_gguf);
+            bool staged = path_exists(opt_path);
+            if (staged && TARGETS[i].rel_mmproj && TARGETS[i].rel_mmproj[0]) {
+                char mm_path[1024];
+                snprintf(mm_path, sizeof(mm_path), "%s/%s", root, TARGETS[i].rel_mmproj);
+                staged = file_exists(mm_path);
+            }
+            if (!staged) continue;
+        }
         if (filter) {
             bool matched = false;
             const char *p = filter;

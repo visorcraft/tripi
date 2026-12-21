@@ -35,6 +35,8 @@
 #include <arm_acle.h>
 #endif
 
+_Static_assert(sizeof(TriPiStreamStats) == 312u, "TriPiStreamStats ABI size must remain 312 bytes");
+
 static inline uint64_t stream_now_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -248,7 +250,7 @@ struct TriPiStreamStore {
     // Direct lookup table: exp_to_slot[layer * NE + expert] -> slot_idx in arena, or -1
     int32_t          *exp_to_slot;
 
-    // Tier B: Expert cache arena
+    // Tier B: Expert cache arena (uniform single-pool or dual-size hot + compact/cold pools)
     uint8_t          *arena_mem;
     size_t            arena_bytes;
     StreamSlot       *arena_slots;
@@ -256,6 +258,24 @@ struct TriPiStreamStore {
     int32_t           n_quarantine_slots;
     int32_t           evict_hand_main;
     int32_t           evict_hand_quar;
+
+    // Dual-size hot/cold pool metadata (dual_active=0 -> hot_slots=n_arena_slots, cold_slots=0)
+    int32_t           dual_active;
+    int32_t           hot_slots;
+    int32_t           cold_slots;
+    int32_t           cold_quar_slots;
+    size_t            hot_slot_stride;
+    size_t            cold_slot_stride;
+    size_t            hot_arena_bytes;
+    size_t            cold_arena_bytes;
+    uint8_t          *cold_arena_mem;
+    int32_t           evict_hand_cold_main;
+    int32_t           evict_hand_cold_quar;
+    uint64_t          hot_hits;
+    uint64_t          hot_misses;
+    uint64_t          cold_hits;
+    uint64_t          cold_misses;
+    uint64_t          scan_bypass_ops;
 
     // Prefill bypass staging ring
     uint8_t          *staging_mem;
@@ -920,15 +940,72 @@ static uint8_t *alloc_huge_arena(size_t bytes, int use_hugepages) {
     return (uint8_t *)p;
 }
 
+// Compute exact maximum buffer bytes required by a descriptor (checks BOTH aligned_bytes and total_bytes).
+static inline size_t desc_required_bytes(const TriPiExpertDesc *d) {
+    if (!d) return 0;
+    if (d->flags & TRIPI_EXP_FLAG_CONTIGUOUS) {
+        size_t ab = (size_t)d->aligned_bytes;
+        size_t tb = (size_t)d->total_bytes;
+        return (ab > tb) ? ab : tb;
+    }
+    size_t o_g  = 0;
+    size_t o_u  = align_up(o_g + d->gate_bytes, 64);
+    size_t o_d  = align_up(o_u + d->up_bytes, 64);
+    size_t o_gb = align_up(o_d + d->down_bytes, 64);
+    size_t o_ub = align_up(o_gb + d->gb_bytes, 64);
+    size_t o_db = align_up(o_ub + d->ub_bytes, 64);
+    return o_db + d->db_bytes;
+}
+
+// Determine whether a descriptor routes to the compact/cold pool (1) or hot/large pool (0).
+static inline int desc_uses_cold_pool(const TriPiStreamStore *st, const TriPiExpertDesc *d) {
+    if (!st->dual_active || st->cold_slots <= 0 || !d) return 0;
+    size_t need = desc_required_bytes(d);
+    return (need > 0 && need <= st->cold_slot_stride) ? 1 : 0;
+}
+
+// Return 1 iff at least one unpinned SLOT_LOADING slot exists in eligible pools or staging
+// (only unpinned loading slots can become evictable victims without the caller unpinning).
+static int has_unpinned_loading_locked(const TriPiStreamStore *st, int pool) {
+    if (st->dual_active && st->cold_slots > 0) {
+        int lo = (pool == 1) ? 0 : 0;
+        int hi = (pool == 1) ? (st->hot_slots + st->cold_slots) : st->hot_slots;
+        for (int idx = lo; idx < hi; idx++) {
+            const StreamSlot *sl = &st->arena_slots[idx];
+            if (sl->state == SLOT_LOADING && sl->pin_count == 0) return 1;
+        }
+    } else {
+        for (int idx = 0; idx < st->n_arena_slots; idx++) {
+            const StreamSlot *sl = &st->arena_slots[idx];
+            if (sl->state == SLOT_LOADING && sl->pin_count == 0) return 1;
+        }
+    }
+    for (int idx = 0; idx < st->n_staging_slots; idx++) {
+        const StreamSlot *sl = &st->staging_slots[idx];
+        if (sl->state == SLOT_LOADING && sl->pin_count == 0) return 1;
+    }
+    return 0;
+}
+
 // Must be called with st->mu held.
-// Picks a free or lowest-(LFU+LRU) unpinned READY slot in either main or quarantine partition.
-static int pick_victim_slot_locked(TriPiStreamStore *st, int want_quarantine) {
-    int lo = want_quarantine ? (st->n_arena_slots - st->n_quarantine_slots) : 0;
-    int hi = want_quarantine ? st->n_arena_slots : (st->n_arena_slots - st->n_quarantine_slots);
-    if (lo >= hi) { lo = 0; hi = st->n_arena_slots; }
+// Picks a free or lowest-(LFU+LRU) unpinned READY slot within `pool` (0=hot/uniform, 1=compact/cold)
+// in either main or quarantine partition. Never crosses pool boundaries so large experts never
+// land in smaller compact slots and compact traffic never evicts hot-pool experts.
+static int pick_victim_slot_pool_locked(TriPiStreamStore *st, int pool, int want_quarantine) {
+    int use_cold = (st->dual_active && pool == 1 && st->cold_slots > 0);
+    int pool_lo = use_cold ? st->hot_slots : 0;
+    int pool_hi = use_cold ? (st->hot_slots + st->cold_slots) : (st->dual_active ? st->hot_slots : st->n_arena_slots);
+    int pool_quar = use_cold ? st->cold_quar_slots : st->n_quarantine_slots;
+    if (pool_lo >= pool_hi) return -1;
+
+    int lo = want_quarantine ? (pool_hi - pool_quar) : pool_lo;
+    int hi = want_quarantine ? pool_hi : (pool_hi - pool_quar);
+    if (lo >= hi) { lo = pool_lo; hi = pool_hi; }
 
     int span = hi - lo;
-    int *hand = want_quarantine ? &st->evict_hand_quar : &st->evict_hand_main;
+    int *hand = use_cold
+        ? (want_quarantine ? &st->evict_hand_cold_quar : &st->evict_hand_cold_main)
+        : (want_quarantine ? &st->evict_hand_quar : &st->evict_hand_main);
 
     // Sample up to 64 candidates (Clock-LFU+LRU: O(1) eviction even for 20,000+ slots!)
     int sample_n = (span < 64) ? span : 64;
@@ -965,11 +1042,11 @@ static int pick_victim_slot_locked(TriPiStreamStore *st, int want_quarantine) {
         if (sl->state == SLOT_READY && sl->pin_count == 0) return idx;
     }
     // Strict quarantine isolation: NEVER let speculative prefetch evict hot main-partition experts!
-    if (want_quarantine && st->n_quarantine_slots > 0) {
+    if (want_quarantine && pool_quar > 0) {
         return -1;
     }
-    // Cross-partition fallback ONLY for demand misses when main partition is 100% pinned
-    for (int idx = 0; idx < st->n_arena_slots; idx++) {
+    // Cross-partition fallback ONLY for demand misses within the SAME pool when main is 100% pinned
+    for (int idx = pool_lo; idx < pool_hi; idx++) {
         StreamSlot *sl = &st->arena_slots[idx];
         if (sl->state == SLOT_FREE) return idx;
         if (sl->state == SLOT_READY && sl->pin_count == 0) return idx;
@@ -1050,10 +1127,17 @@ static int promote_prefetch_to_demand_locked(TriPiStreamStore *st, int slot_idx,
 // ----------------------------------------------------------------------------
 // Public Lifecycle
 // ----------------------------------------------------------------------------
-TriPiStreamStore *tripi_stream_create(const TriPiStreamConfig *cfg) {
+static TriPiStreamStore *tripi_stream_create_internal(
+    const TriPiStreamConfig *cfg,
+    uint32_t hot_expert_bytes,
+    uint32_t cold_expert_bytes,
+    float hot_budget_frac
+) {
     if (!cfg) return NULL;
     const int ple_only = (cfg->n_layers == 0 && cfg->n_experts == 0);
-    if (!ple_only && (cfg->n_layers <= 0 || cfg->n_experts <= 0 || cfg->max_expert_bytes == 0)) return NULL;
+    uint32_t eff_hot_bytes = hot_expert_bytes > cfg->max_expert_bytes
+        ? hot_expert_bytes : cfg->max_expert_bytes;
+    if (!ple_only && (cfg->n_layers <= 0 || cfg->n_experts <= 0 || eff_hot_bytes == 0)) return NULL;
 #if !defined(__ARM_FEATURE_CRC32)
     crc32c_init_table();
 #endif
@@ -1082,7 +1166,10 @@ TriPiStreamStore *tripi_stream_create(const TriPiStreamConfig *cfg) {
         return st;
     }
 
-    st->slot_stride = align_up((size_t)cfg->max_expert_bytes, 4096);
+    size_t hot_stride = align_up((size_t)eff_hot_bytes, 4096);
+    size_t cold_stride = (cold_expert_bytes > 0) ? align_up((size_t)cold_expert_bytes, 4096) : 0;
+    st->slot_stride = hot_stride;
+    st->hot_slot_stride = hot_stride;
 
     size_t total_exp = (size_t)st->n_layers * (size_t)st->n_experts;
     st->descs = (TriPiExpertDesc *)calloc(total_exp, sizeof(TriPiExpertDesc));
@@ -1103,17 +1190,63 @@ TriPiStreamStore *tripi_stream_create(const TriPiStreamConfig *cfg) {
         }
     }
 
-    // Allocate strictly bounded Tier-B expert cache arena (guarantee >= 16 slots so no step deadlocks)
-    int32_t n_slots = (int32_t)(cfg->cache_budget_bytes / st->slot_stride);
-    if (n_slots < 16) n_slots = 16;
-    if (cfg->io_backend == TRIPI_STREAM_IO_MMAP_MADVISE && st->mmap_base) {
-        n_slots = 0; // mmap backend serves directly out of kernel page cache for honest A/B
-    }
-    if (n_slots > 0) {
+    const int use_mmap = (cfg->io_backend == TRIPI_STREAM_IO_MMAP_MADVISE && st->mmap_base != NULL);
+    const int want_dual = (!use_mmap && cold_stride > 0 && cold_stride < hot_stride);
+    const int qpct = (cfg->quarantine_pct >= 0 && cfg->quarantine_pct <= 40) ? cfg->quarantine_pct : 10;
+
+    if (want_dual) {
+        float hfrac = (hot_budget_frac > 0.0f && hot_budget_frac < 1.0f) ? hot_budget_frac : 0.5f;
+        uint64_t total_budget = cfg->cache_budget_bytes;
+        uint64_t hot_budget = (uint64_t)((double)total_budget * (double)hfrac);
+        uint64_t cold_budget = (total_budget > hot_budget) ? (total_budget - hot_budget) : 0;
+
+        int32_t hot_slots = (int32_t)(hot_budget / hot_stride);
+        int32_t cold_slots = (int32_t)(cold_budget / cold_stride);
+        if (hot_slots < 8) hot_slots = 8;
+        if (cold_slots < 8) cold_slots = 8;
+
+        st->dual_active = 1;
+        st->hot_slots = hot_slots;
+        st->cold_slots = cold_slots;
+        st->cold_slot_stride = cold_stride;
+        st->n_arena_slots = hot_slots + cold_slots;
+        st->n_quarantine_slots = (hot_slots >= 32) ? (hot_slots * qpct) / 100 : 0;
+        st->cold_quar_slots = (cold_slots >= 32) ? (cold_slots * qpct) / 100 : 0;
+
+        st->hot_arena_bytes = align_up((size_t)hot_slots * hot_stride, 2 * 1024 * 1024);
+        st->cold_arena_bytes = align_up((size_t)cold_slots * cold_stride, 2 * 1024 * 1024);
+        st->arena_bytes = st->hot_arena_bytes + st->cold_arena_bytes;
+        st->arena_mem = alloc_huge_arena(st->hot_arena_bytes, cfg->use_hugepages);
+        st->cold_arena_mem = alloc_huge_arena(st->cold_arena_bytes, cfg->use_hugepages);
+        st->arena_slots = (StreamSlot *)calloc((size_t)st->n_arena_slots, sizeof(StreamSlot));
+        if (!st->arena_mem || !st->cold_arena_mem || !st->arena_slots) {
+            tripi_stream_destroy(st);
+            return NULL;
+        }
+        for (int32_t i = 0; i < hot_slots; i++) {
+            st->arena_slots[i].state = SLOT_FREE;
+            st->arena_slots[i].layer = -1;
+            st->arena_slots[i].expert = -1;
+            st->arena_slots[i].is_quarantine = (i >= hot_slots - st->n_quarantine_slots) ? 1 : 0;
+            st->arena_slots[i].buf = st->arena_mem + (size_t)i * hot_stride;
+        }
+        for (int32_t j = 0; j < cold_slots; j++) {
+            int32_t idx = hot_slots + j;
+            st->arena_slots[idx].state = SLOT_FREE;
+            st->arena_slots[idx].layer = -1;
+            st->arena_slots[idx].expert = -1;
+            st->arena_slots[idx].is_quarantine = (j >= cold_slots - st->cold_quar_slots) ? 1 : 0;
+            st->arena_slots[idx].buf = st->cold_arena_mem + (size_t)j * cold_stride;
+        }
+    } else if (!use_mmap) {
+        // Uniform single-pool Tier-B expert cache arena (guarantee >= 16 slots so no step deadlocks)
+        int32_t n_slots = (int32_t)(cfg->cache_budget_bytes / st->slot_stride);
+        if (n_slots < 16) n_slots = 16;
         st->n_arena_slots = n_slots;
-        int qpct = (cfg->quarantine_pct >= 0 && cfg->quarantine_pct <= 40) ? cfg->quarantine_pct : 10;
+        st->hot_slots = n_slots;
         st->n_quarantine_slots = (n_slots >= 32) ? (n_slots * qpct) / 100 : 0;
         st->arena_bytes = align_up((size_t)n_slots * st->slot_stride, 2 * 1024 * 1024);
+        st->hot_arena_bytes = st->arena_bytes;
         st->arena_mem = alloc_huge_arena(st->arena_bytes, cfg->use_hugepages);
         st->arena_slots = (StreamSlot *)calloc((size_t)n_slots, sizeof(StreamSlot));
         if (!st->arena_mem || !st->arena_slots) {
@@ -1132,7 +1265,7 @@ TriPiStreamStore *tripi_stream_create(const TriPiStreamConfig *cfg) {
     // Allocate bounded prefill bypass staging ring
     int32_t n_stg = (cfg->staging_bytes > 0) ? (int32_t)(cfg->staging_bytes / st->slot_stride) : 16;
     if (n_stg < 16) n_stg = 16;
-    if (cfg->io_backend == TRIPI_STREAM_IO_MMAP_MADVISE && st->mmap_base) n_stg = 0;
+    if (use_mmap) n_stg = 0;
     if (n_stg > 0) {
         st->n_staging_slots = n_stg;
         st->staging_bytes = align_up((size_t)n_stg * st->slot_stride, 2 * 1024 * 1024);
@@ -1151,7 +1284,7 @@ TriPiStreamStore *tripi_stream_create(const TriPiStreamConfig *cfg) {
     }
 
     // Start dedicated A520 I/O thread for non-mmap backends
-    if (!(cfg->io_backend == TRIPI_STREAM_IO_MMAP_MADVISE && st->mmap_base)) {
+    if (!use_mmap) {
         if (st->f18_enabled && cfg->io_backend == TRIPI_STREAM_IO_URING_DIRECT) {
             st->wake_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
         }
@@ -1163,6 +1296,20 @@ TriPiStreamStore *tripi_stream_create(const TriPiStreamConfig *cfg) {
         }
     }
     return st;
+}
+
+TriPiStreamStore *tripi_stream_create(const TriPiStreamConfig *cfg) {
+    return tripi_stream_create_internal(cfg, 0, 0, 0.0f);
+}
+
+TriPiStreamStore *tripi_stream_create_dual(const TriPiStreamDualArenaConfig *cfg) {
+    if (!cfg) return NULL;
+    return tripi_stream_create_internal(
+        &cfg->base,
+        cfg->hot_expert_bytes,
+        cfg->cold_expert_bytes,
+        cfg->hot_budget_frac
+    );
 }
 
 void tripi_stream_destroy(TriPiStreamStore *st) {
@@ -1183,7 +1330,8 @@ void tripi_stream_destroy(TriPiStreamStore *st) {
         close(st->wake_efd);
         st->wake_efd = -1;
     }
-    if (st->arena_mem) munmap(st->arena_mem, st->arena_bytes);
+    if (st->arena_mem) munmap(st->arena_mem, st->hot_arena_bytes ? st->hot_arena_bytes : st->arena_bytes);
+    if (st->cold_arena_mem) munmap(st->cold_arena_mem, st->cold_arena_bytes);
     if (st->staging_mem) munmap(st->staging_mem, st->staging_bytes);
     if (st->mmap_base) munmap(st->mmap_base, st->mmap_size);
     free(st->arena_slots);
@@ -1212,6 +1360,10 @@ void tripi_stream_destroy(TriPiStreamStore *st) {
 
 int tripi_stream_set_descs(TriPiStreamStore *st, const TriPiExpertDesc *descs, int count) {
     if (!st || !descs || count != st->n_layers * st->n_experts) return -1;
+    for (int i = 0; i < count; i++) {
+        size_t need = desc_required_bytes(&descs[i]);
+        if (st->slot_stride > 0 && need > st->slot_stride) return -1;
+    }
     memcpy(st->descs, descs, (size_t)count * sizeof(TriPiExpertDesc));
     return 0;
 }
@@ -1240,7 +1392,7 @@ int tripi_stream_prewarm(TriPiStreamStore *st, const int32_t *layers, const int3
         return 0;
     }
     // Cap prewarm to main partition capacity (leave quarantine free)
-    int max_warm = st->n_arena_slots - st->n_quarantine_slots;
+    int max_warm = st->n_arena_slots - st->n_quarantine_slots - st->cold_quar_slots;
     if (count > max_warm) count = max_warm;
     int chunk = 32;
     for (int off = 0; off < count; off += chunk) {
@@ -1253,8 +1405,10 @@ int tripi_stream_prewarm(TriPiStreamStore *st, const int32_t *layers, const int3
             if (l < 0 || l >= st->n_layers || e < 0 || e >= st->n_experts) continue;
             size_t key = (size_t)l * st->n_experts + e;
             if (st->exp_to_slot[key] >= 0) continue;
-            int sidx = pick_victim_slot_locked(st, 0);
-            if (sidx < 0) break;
+            const TriPiExpertDesc *d = &st->descs[key];
+            int pool = desc_uses_cold_pool(st, d);
+            int sidx = pick_victim_slot_pool_locked(st, pool, 0);
+            if (sidx < 0) continue;
             StreamSlot *sl = &st->arena_slots[sidx];
             if (sl->state == SLOT_READY && sl->layer >= 0) {
                 st->exp_to_slot[(size_t)sl->layer * st->n_experts + sl->expert] = -1;
@@ -1269,7 +1423,6 @@ int tripi_stream_prewarm(TriPiStreamStore *st, const int32_t *layers, const int3
             sl->last_tick = ++st->tick;
             sl->req_gen = ++st->next_gen;
             st->exp_to_slot[key] = sidx;
-            const TriPiExpertDesc *d = &st->descs[key];
             IoWorkItem wi = { sidx, 0, 1, l, e, sl->req_gen,
                               ((uint64_t)(uint32_t)d->fd_gate << 48) | (d->flags & TRIPI_EXP_FLAG_CONTIGUOUS ? d->off_bundle : d->off_gate) };
             enqueue_work_locked(st, wi);
@@ -1320,11 +1473,14 @@ int tripi_stream_prefetch(TriPiStreamStore *st, int layer, const int32_t *expert
         if (e < 0 || e >= st->n_experts) continue;
         size_t key = (size_t)layer * st->n_experts + e;
         if (st->exp_to_slot[key] >= 0) continue; // already READY or LOADING
-        int want_q = (is_speculative && st->n_quarantine_slots > 0) ? 1 : 0;
-        int sidx = pick_victim_slot_locked(st, want_q);
+        const TriPiExpertDesc *d = &st->descs[key];
+        int pool = desc_uses_cold_pool(st, d);
+        int pool_quar = (pool == 1) ? st->cold_quar_slots : st->n_quarantine_slots;
+        int want_q = (is_speculative && pool_quar > 0) ? 1 : 0;
+        int sidx = pick_victim_slot_pool_locked(st, pool, want_q);
         if (sidx < 0) {
             if (want_q) st->quarantine_drops++;
-            break;
+            continue;
         }
         StreamSlot *sl = &st->arena_slots[sidx];
         if (sl->state == SLOT_READY && sl->layer >= 0) {
@@ -1348,7 +1504,6 @@ int tripi_stream_prefetch(TriPiStreamStore *st, int layer, const int32_t *expert
         sl->last_tick = ++st->tick;
         sl->req_gen = ++st->next_gen;
         st->exp_to_slot[key] = sidx;
-        const TriPiExpertDesc *d = &st->descs[key];
         IoWorkItem wi = { sidx, 0, is_speculative ? 0 : 1, layer, e, sl->req_gen,
                           ((uint64_t)(uint32_t)d->fd_gate << 48) | (d->flags & TRIPI_EXP_FLAG_CONTIGUOUS ? d->off_bundle : d->off_gate) };
         enqueue_work_locked(st, wi);
@@ -1430,8 +1585,14 @@ int tripi_stream_begin_batch(
         if (sidx >= 0) {
             StreamSlot *sl = &st->arena_slots[sidx];
             sl->pin_count++;
-            sl->last_tick = ++st->tick;
-            if (sl->freq < 1000000u) sl->freq++;
+            // Scan-resistant LFU: during wide prefill (bypass_cache == 1), do NOT advance tick
+            // or inflate LFU frequency so hot decode experts stay pinned across long prefills.
+            if (!bypass_cache) {
+                sl->last_tick = ++st->tick;
+                if (sl->freq < 1000000u) sl->freq++;
+            } else {
+                st->scan_bypass_ops++;
+            }
             int is_ready_ok = (sl->state == SLOT_READY && sl->io_status == 0);
             if (is_ready_ok) {
                 if (sl->prefetch_unused) {
@@ -1441,6 +1602,8 @@ int tripi_stream_begin_batch(
                     st->prefetch_useful_bytes += d->aligned_bytes ? d->aligned_bytes : d->total_bytes;
                 }
                 st->cache_hits++;
+                if (st->dual_active && sidx >= st->hot_slots) st->cold_hits++;
+                else st->hot_hits++;
                 hits++;
                 fill_view_from_buf(&views_out[i], d, sl->buf, layer, e, sidx, 0, 1, 0);
             } else if (sl->state == SLOT_READY) {
@@ -1468,8 +1631,26 @@ int tripi_stream_begin_batch(
         // Cache MISS
         st->cache_misses++;
         if (bypass_cache && st->n_staging_slots > 0) {
+            st->scan_bypass_ops++;
             int stg = pick_staging_slot_locked(st);
             while (stg < 0) {
+                int has_unpinned_stg = 0;
+                for (int idx = 0; idx < st->n_staging_slots; idx++) {
+                    if (st->staging_slots[idx].state == SLOT_LOADING && st->staging_slots[idx].pin_count == 0) {
+                        has_unpinned_stg = 1;
+                        break;
+                    }
+                }
+                if (!has_unpinned_stg) {
+                    if (submitted > 0 || promoted > 0) wake_io_worker_locked(st, 1, 0);
+                    pthread_mutex_unlock(&st->mu);
+                    if (i > 0) {
+                        (void)tripi_stream_wait_batch(st, views_out, i);
+                        tripi_stream_release_batch(st, views_out, i);
+                    }
+                    return -1;
+                }
+                if (submitted > 0 || promoted > 0) wake_io_worker_locked(st, 1, 0);
                 pthread_cond_wait(&st->cv_done, &st->mu);
                 stg = pick_staging_slot_locked(st);
             }
@@ -1486,10 +1667,51 @@ int tripi_stream_begin_batch(
             submitted++;
             fill_view_from_buf(&views_out[i], d, sl->buf, layer, e, stg, 1, 0, 0);
         } else {
-            int vidx = pick_victim_slot_locked(st, 0);
-            while (vidx < 0) {
+            int pool = desc_uses_cold_pool(st, d);
+            if (pool == 1) st->cold_misses++;
+            else st->hot_misses++;
+            int vidx = pick_victim_slot_pool_locked(st, pool, 0);
+            int spill_stg = -1;
+            while (vidx < 0 && spill_stg < 0) {
+                /* Compact experts safely fit in hot slots (hot_slot_stride >= cold_slot_stride). */
+                if (pool == 1 && st->dual_active) {
+                    vidx = pick_victim_slot_pool_locked(st, 0, 0);
+                    if (vidx >= 0) break;
+                }
+                /* Spill excess concurrent batch misses into staging ring to avoid self-deadlock
+                 * when a single batch pins all slots of a small dual-arena pool. */
+                if (st->n_staging_slots > 0) {
+                    spill_stg = pick_staging_slot_locked(st);
+                    if (spill_stg >= 0) break;
+                }
+                /* Only unpinned loading slots can become evictable without this batch unpinning. */
+                if (!has_unpinned_loading_locked(st, pool)) {
+                    if (submitted > 0 || promoted > 0) wake_io_worker_locked(st, 1, 0);
+                    pthread_mutex_unlock(&st->mu);
+                    if (i > 0) {
+                        (void)tripi_stream_wait_batch(st, views_out, i);
+                        tripi_stream_release_batch(st, views_out, i);
+                    }
+                    return -1;
+                }
+                if (submitted > 0 || promoted > 0) wake_io_worker_locked(st, 1, 0);
                 pthread_cond_wait(&st->cv_done, &st->mu);
-                vidx = pick_victim_slot_locked(st, 0);
+                vidx = pick_victim_slot_pool_locked(st, pool, 0);
+            }
+            if (spill_stg >= 0) {
+                StreamSlot *sl = &st->staging_slots[spill_stg];
+                sl->state = SLOT_LOADING;
+                sl->layer = layer;
+                sl->expert = e;
+                sl->pin_count = 1;
+                sl->io_status = 0;
+                sl->req_gen = ++st->next_gen;
+                IoWorkItem wi = { spill_stg, 1, 1, layer, e, sl->req_gen,
+                                  ((uint64_t)(uint32_t)d->fd_gate << 48) | (d->flags & TRIPI_EXP_FLAG_CONTIGUOUS ? d->off_bundle : d->off_gate) };
+                enqueue_work_locked(st, wi);
+                submitted++;
+                fill_view_from_buf(&views_out[i], d, sl->buf, layer, e, spill_stg, 1, 0, 0);
+                continue;
             }
             StreamSlot *sl = &st->arena_slots[vidx];
             if (sl->state == SLOT_READY && sl->layer >= 0) {
@@ -1509,8 +1731,15 @@ int tripi_stream_begin_batch(
             sl->prefetch_unused = 0;
             sl->prefetch_inflight_hit = 0;
             sl->io_status = 0;
-            sl->freq = st->prior_freq[key] > 0 ? (st->prior_freq[key] + 1) : 2;
-            sl->last_tick = ++st->tick;
+            if (bypass_cache) {
+                // Bounded scan-admission guard when staging is disabled: do NOT inflate LFU or tick
+                sl->freq = 0;
+                sl->last_tick = 0;
+                st->scan_bypass_ops++;
+            } else {
+                sl->freq = st->prior_freq[key] > 0 ? (st->prior_freq[key] + 1) : 2;
+                sl->last_tick = ++st->tick;
+            }
             sl->req_gen = ++st->next_gen;
             st->exp_to_slot[key] = vidx;
             IoWorkItem wi = { vidx, 0, 1, layer, e, sl->req_gen,
@@ -1636,6 +1865,9 @@ void tripi_stream_reset_stats(TriPiStreamStore *st) {
     st->io_stall_ns = st->io_submit_ns = 0;
     st->qd_sum = st->qd_samples = 0;
     st->checksum_errors = st->io_errors = 0;
+    st->hot_hits = st->hot_misses = 0;
+    st->cold_hits = st->cold_misses = 0;
+    st->scan_bypass_ops = 0;
     memset(st->win_wall_ns, 0, sizeof(st->win_wall_ns));
     memset(st->win_stall_ns, 0, sizeof(st->win_stall_ns));
     st->win_wall_sum_ns = st->win_stall_sum_ns = st->win_last_wait_ns = 0;
@@ -1701,6 +1933,25 @@ void tripi_stream_get_stats(const TriPiStreamStore *st, TriPiStreamStats *out) {
     out->demand_prioritized            = st->demand_prioritized;
     out->prefetch_promoted             = st->prefetch_promoted;
     out->uring_active                  = st->uring_active;
+    pthread_mutex_unlock((pthread_mutex_t *)&st->mu);
+}
+
+void tripi_stream_get_dual_arena_stats(const TriPiStreamStore *st, TriPiStreamDualArenaStats *out) {
+    if (!st || !out) return;
+    memset(out, 0, sizeof(*out));
+    pthread_mutex_lock((pthread_mutex_t *)&st->mu);
+    out->dual_active      = st->dual_active;
+    out->hot_slots        = st->hot_slots;
+    out->cold_slots       = st->cold_slots;
+    out->hot_slot_stride  = (uint32_t)st->hot_slot_stride;
+    out->cold_slot_stride = (uint32_t)st->cold_slot_stride;
+    out->hot_arena_bytes  = st->hot_arena_bytes ? st->hot_arena_bytes : st->arena_bytes;
+    out->cold_arena_bytes = st->cold_arena_bytes;
+    out->hot_hits         = st->hot_hits;
+    out->hot_misses       = st->hot_misses;
+    out->cold_hits        = st->cold_hits;
+    out->cold_misses      = st->cold_misses;
+    out->scan_bypass_ops  = st->scan_bypass_ops;
     pthread_mutex_unlock((pthread_mutex_t *)&st->mu);
 }
 

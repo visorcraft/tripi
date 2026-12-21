@@ -13,6 +13,7 @@
 #include "tripi_executor.h"
 #include "tripi_quant.inc"
 #include "tripi_spec_moe_mask.h"
+#include "tripi_moe_prune.h"
 
 #include <pthread.h>
 #include <sched.h>
@@ -8867,6 +8868,11 @@ static void v2_moe_run_single_layer(
     }
     if (M.in_verify && M.spec_keep_rows >= 2 && M.spec_keep_rows < n) {
         (void)tripi_spec_moe_skip_tail_strided(n, TOPK, TOPK, M.spec_keep_rows, top_ids, top_wts);
+    }
+    if (M.in_verify && M_STREAM_STORE && !L->wgate_exps && n >= 2 &&
+        tripi_moe_prune_mode_from_env() != TRIPI_MOE_PRUNE_OFF) {
+        TriPiMoePruneConfig pcfg = tripi_moe_prune_config_from_env(TOPK);
+        (void)tripi_moe_prune_strided(n, TOPK, TOPK, s->NE, top_ids, top_wts, &pcfg, NULL);
     }
     {
         uint64_t seen[8] = {0};

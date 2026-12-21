@@ -142,9 +142,35 @@ typedef struct {
 
 typedef struct TriPiStreamStore TriPiStreamStore;
 
+// Strictly additive Dual-Size Traffic-Proportioned Hot/Cold MoE Arena config & telemetry.
+// Keeps TriPiStreamConfig and TriPiStreamStats (sizeof == 312) ABI-frozen.
+typedef struct {
+    TriPiStreamConfig base;
+    uint32_t          hot_expert_bytes;   // max aligned bundle size for hot/large pool (0 -> base.max_expert_bytes)
+    uint32_t          cold_expert_bytes;  // aligned bundle size for compact/cold pool (0 or >= hot -> single-pool fallback)
+    float             hot_budget_frac;    // fraction of cache_budget_bytes for hot pool in (0, 1) (default 0.5)
+} TriPiStreamDualArenaConfig;
+
+typedef struct {
+    int32_t  dual_active;        // 1 if dual-size arena is active, 0 if single-pool fallback
+    int32_t  hot_slots;          // total slots in hot/large pool (including hot quarantine)
+    int32_t  cold_slots;         // total slots in compact/cold pool (including cold quarantine)
+    uint32_t hot_slot_stride;    // 4 KiB-aligned slot stride of hot pool
+    uint32_t cold_slot_stride;   // 4 KiB-aligned slot stride of compact/cold pool
+    uint64_t hot_arena_bytes;    // allocated bytes for hot pool (or total arena_bytes in single-pool)
+    uint64_t cold_arena_bytes;   // allocated bytes for compact/cold pool (0 in single-pool)
+    uint64_t hot_hits;           // cache hits served from hot pool
+    uint64_t hot_misses;         // cache misses routed to hot pool
+    uint64_t cold_hits;          // cache hits served from compact/cold pool
+    uint64_t cold_misses;        // cache misses routed to compact/cold pool
+    uint64_t scan_bypass_ops;    // bypass_cache=1 operations guarded from inflating decode LFU
+} TriPiStreamDualArenaStats;
+
 // Lifecycle (caller must ensure all concurrent acquire/prefetch calls have finished before destroy)
 TriPiStreamStore *tripi_stream_create(const TriPiStreamConfig *cfg);
+TriPiStreamStore *tripi_stream_create_dual(const TriPiStreamDualArenaConfig *cfg);
 void              tripi_stream_destroy(TriPiStreamStore *st);
+void              tripi_stream_get_dual_arena_stats(const TriPiStreamStore *st, TriPiStreamDualArenaStats *out);
 
 // Register per-(layer, expert) descriptor table (length = n_layers * n_experts)
 int tripi_stream_set_descs(TriPiStreamStore *st, const TriPiExpertDesc *descs, int count);
