@@ -460,11 +460,12 @@ static int generate_pixellm_request(
     return rc;
 }
 
-int tripi_engine_generate_embeds_handoff(
+static int generate_embeds_handoff_impl(
     TriPiEngine *eng,
     const int32_t *prompt_ids,
     const float *prompt_embeds_opt,
     int n_prompt,
+    int resume_pos,
     const TriPiGenParams *params,
     TriPiTokenCallback cb,
     void *cb_user,
@@ -582,6 +583,7 @@ int tripi_engine_generate_embeds_handoff(
                  ? *io_rng_state
                  : (gp.seed ? gp.seed : 42ULL);
     bool greedy = (gp.temperature <= 1e-6f && gp.repeat_penalty <= 1.0001f);
+    bool det_penalized = (gp.temperature <= 1e-6f && gp.repeat_penalty > 1.0001f);
     /* Re-resolve speculation per request (skip priming when max_new <= 1; AUTO enables native built-in MTP). */
     bool can_spec = (greedy && gp.max_new > 1);
     bool want_mtp    = tripi_engine_mtp_enabled(eng, &gp) &&
@@ -589,6 +591,10 @@ int tripi_engine_generate_embeds_handoff(
     bool want_pld    = (gp.pld_policy == TRIPI_POLICY_ON)    || (gp.pld_policy == TRIPI_POLICY_OFF && gp.use_pld);
     bool want_eagle3 = (gp.eagle3_policy == TRIPI_POLICY_ON) || (gp.eagle3_policy == TRIPI_POLICY_OFF && gp.use_eagle3);
     bool want_draft  = (gp.drafter_policy == TRIPI_POLICY_ON)|| (gp.drafter_policy == TRIPI_POLICY_OFF && gp.use_drafter);
+    bool can_spec_g4_pen = (det_penalized && gp.max_new > 1 &&
+                            eng->info.family == TRIPI_FAMILY_GEMMA4 &&
+                            eng->drafter != NULL && want_draft &&
+                            tripi_gemma4_has_fused_topk(eng->gemma4_runner));
     TriPiRequestConfig req_cfg;
     {
         TriPiConfigRequestInput req_in = {
@@ -609,9 +615,10 @@ int tripi_engine_generate_embeds_handoff(
                          (gp.zaya_sf_policy == TRIPI_POLICY_ON) ||
                          (gp.zaya_sf_policy == TRIPI_POLICY_AUTO && eng->cfg.draft_heads_path && eng->cfg.draft_heads_path[0]) ||
                          (gp.zaya_sf_policy == TRIPI_POLICY_OFF && gp.use_zaya_sf));
-    bool use_drafter = (eng->drafter != NULL && want_draft && can_spec &&
-                        (eng->info.family == TRIPI_FAMILY_MOE || eng->info.family == TRIPI_FAMILY_QWEN4 ||
-                         eng->info.family == TRIPI_FAMILY_GEMMA4));
+    bool use_drafter = (eng->drafter != NULL && want_draft &&
+                        ((can_spec && (eng->info.family == TRIPI_FAMILY_MOE || eng->info.family == TRIPI_FAMILY_QWEN4 ||
+                                       eng->info.family == TRIPI_FAMILY_GEMMA4)) ||
+                         can_spec_g4_pen));
     bool use_zaya_sf = (!use_drafter && eng->zaya_heads != NULL &&
                         strcmp(eng->info.arch, "zaya1") == 0 && want_zaya_sf && can_spec);
     bool use_q4_mtp  = (!use_drafter && !use_zaya_sf && eng->info.family == TRIPI_FAMILY_QWEN4  && want_mtp);
@@ -622,7 +629,16 @@ int tripi_engine_generate_embeds_handoff(
                          eng->info.family == TRIPI_FAMILY_MOE ||
                          eng->info.family == TRIPI_FAMILY_GPTOSS));
 
-    tripi_engine_reset(eng);
+    bool g4_resuming = (resume_pos > 0 && resume_pos < n_prompt && !prompt_embeds_opt &&
+                        eng->info.family == TRIPI_FAMILY_GEMMA4 && eng->gemma4_runner != NULL);
+    int pf_start = g4_resuming ? resume_pos : 0;
+    int pf_len   = n_prompt - pf_start;
+
+    if (!g4_resuming) {
+        tripi_engine_reset(eng);
+    } else {
+        eng->gemma4_logits_ready = false;
+    }
     tripi_eng_clear_backend_err(eng);
     bool pld_pinned = false;
     if (use_pld && eng->pld) {
@@ -646,30 +662,39 @@ int tripi_engine_generate_embeds_handoff(
         if (eng->info.family == TRIPI_FAMILY_GEMMA4) {
             int dr_tmax = (eng->cfg.tmax > 4096) ? eng->cfg.tmax : 4096;
             int eff_tail = req_cfg.g4_tail_aux;
-            if (eff_tail > 0 && n_prompt > eff_tail) {
+            if (eff_tail > 0 && pf_len > eff_tail) {
                 int cap_t = dr_tmax - gp.max_new - 32;
                 if (cap_t < 32) cap_t = 32;
                 if (eff_tail > cap_t) eff_tail = cap_t;
-            } else if (n_prompt + gp.max_new + 32 > dr_tmax) {
+            } else if (pf_len + gp.max_new + 32 > dr_tmax) {
                 eff_tail = dr_tmax - gp.max_new - 32;
                 if (eff_tail > 256) eff_tail = 256;
                 if (eff_tail < 32)  eff_tail = 32;
             } else {
                 eff_tail = 0;
             }
-            int aux_cap = (eff_tail > 0 && n_prompt > eff_tail) ? eff_tail : n_prompt;
+            int aux_cap = (eff_tail > 0 && pf_len > eff_tail) ? eff_tail : pf_len;
             size_t aux_stride = (size_t)di.n_aux * (size_t)eng->info.H;
             float *aux_pf = (float *)tripi_eng_aligned64_alloc((size_t)aux_cap * aux_stride * sizeof(float));
             int aux_rows = 0;
             if (!aux_pf) {
                 gen_rc = -1;
             } else {
+                bool need_std_head = !det_penalized;
                 if (prompt_embeds_opt) {
                     gen_rc = tripi_gemma4_prefill_embeds(eng->gemma4_runner, prompt_embeds_opt, prompt_ids, n_prompt,
-                                                         true, true, aux_pf, &aux_rows, NULL, &cur);
+                                                         need_std_head, true, aux_pf, &aux_rows, NULL, need_std_head ? &cur : NULL);
                 } else {
-                    gen_rc = tripi_gemma4_prefill(eng->gemma4_runner, prompt_ids, n_prompt, true, true,
-                                                  eff_tail, aux_pf, &aux_rows, NULL, &cur);
+                    gen_rc = tripi_gemma4_prefill(eng->gemma4_runner, prompt_ids + pf_start, pf_len, need_std_head, true,
+                                                  eff_tail, aux_pf, &aux_rows, NULL, need_std_head ? &cur : NULL);
+                }
+                if (gen_rc == 0 && det_penalized) {
+                    int32_t tk_ids[4];
+                    float   tk_vals[4];
+                    TriPiG4Topk tk = { 1, gp.repeat_penalty, out, n_out, tk_ids, tk_vals, 0 };
+                    gen_rc = tripi_gemma4_head_last_topk(eng->gemma4_runner, &tk);
+                    if (gen_rc == 0 && tk.n_out > 0) cur = tk.out_ids[0];
+                    else if (gen_rc == 0) gen_rc = -1;
                 }
                 if (gen_rc == 0 && aux_rows > 0) {
                     dr_pos_off = n_prompt - aux_rows;
@@ -838,13 +863,15 @@ int tripi_engine_generate_embeds_handoff(
         if (eng->info.family == TRIPI_FAMILY_GEMMA4 && !greedy) {
             TriPiCanonSampler cs_pf;
             tripi_canonicalize_sampler(&gp, eng->info.vocab, &cs_pf);
-            bool use_fused_tk = (cs_pf.top_k >= 1 && cs_pf.top_k <= 256 &&
+            int eff_tk_pf = (cs_pf.temperature <= 1e-6f) ? 1 : cs_pf.top_k;
+            bool use_fused_tk = (eff_tk_pf >= 1 && eff_tk_pf <= 256 &&
                                  tripi_gemma4_has_fused_topk(eng->gemma4_runner));
             if (use_fused_tk) {
                 int32_t tk_ids[256];
                 float   tk_vals[256];
-                TriPiG4Topk tk = { cs_pf.top_k, cs_pf.repeat_penalty, out, n_out, tk_ids, tk_vals, 0 };
-                gen_rc = tripi_gemma4_prefill_topk(eng->gemma4_runner, prompt_embeds_opt, prompt_ids, n_prompt, &tk);
+                TriPiG4Topk tk = { eff_tk_pf, cs_pf.repeat_penalty, out, n_out, tk_ids, tk_vals, 0 };
+                gen_rc = tripi_gemma4_prefill_topk(eng->gemma4_runner, prompt_embeds_opt,
+                                                   prompt_ids + pf_start, pf_len, &tk);
                 eng->gemma4_logits_ready = false;
                 if (gen_rc == 0) {
                     cur = tripi_engine_sample_topk(tk.out_ids, tk.out_vals, tk.n_out, eng->info.vocab, &gp, &rng);
@@ -854,7 +881,7 @@ int tripi_engine_generate_embeds_handoff(
                     gen_rc = tripi_gemma4_prefill_embeds(eng->gemma4_runner, prompt_embeds_opt, prompt_ids, n_prompt,
                                                          true, false, NULL, NULL, eng->logits_buf, &nt);
                 } else {
-                    gen_rc = tripi_gemma4_prefill(eng->gemma4_runner, prompt_ids, n_prompt, true, false, 0,
+                    gen_rc = tripi_gemma4_prefill(eng->gemma4_runner, prompt_ids + pf_start, pf_len, true, false, 0,
                                                   NULL, NULL, eng->logits_buf, &nt);
                 }
                 if (gen_rc == 0) {
@@ -863,7 +890,7 @@ int tripi_engine_generate_embeds_handoff(
                 }
             }
         } else {
-            gen_rc = tripi_engine_prefill_embeds_ex(eng, prompt_ids, prompt_embeds_opt, n_prompt, 0, greedy, eng->h_buf, &nt);
+            gen_rc = tripi_engine_prefill_embeds_ex(eng, prompt_ids + pf_start, prompt_embeds_opt, pf_len, pf_start, greedy, eng->h_buf, &nt);
             if (gen_rc == 0) cur = sample_from_h(eng, eng->h_buf, nt, &gp, &rng, out, n_out);
         }
     }
@@ -977,7 +1004,13 @@ int tripi_engine_generate_embeds_handoff(
             if (max_vd > rem - 1) max_vd = rem - 1;
             if (!run_plain && max_vd <= 0) {
                 int32_t nt = -1;
-                gen_rc = tripi_engine_step_ex(eng, cur, pos, eng->h_buf, &nt);
+                if (det_penalized && eng->info.family == TRIPI_FAMILY_GEMMA4) {
+                    eng->gemma4_logits_ready = false;
+                    gen_rc = tripi_gemma4_step_penalized(eng->gemma4_runner, cur, false, NULL,
+                                                         gp.repeat_penalty, out, n_out, &nt);
+                } else {
+                    gen_rc = tripi_engine_step_ex(eng, cur, pos, eng->h_buf, &nt);
+                }
                 if (gen_rc != 0) { snprintf(st.finish_reason, sizeof(st.finish_reason), "error"); break; }
                 cur = nt;
                 out[n_out++] = cur;
@@ -998,7 +1031,12 @@ int tripi_engine_generate_embeds_handoff(
                 int32_t nt = -1;
                 if (eng->info.family == TRIPI_FAMILY_GEMMA4) {
                     eng->gemma4_logits_ready = false;
-                    gen_rc = tripi_gemma4_step(eng->gemma4_runner, cur, true, aux_new, NULL, &nt);
+                    if (det_penalized) {
+                        gen_rc = tripi_gemma4_step_penalized(eng->gemma4_runner, cur, true, aux_new,
+                                                             gp.repeat_penalty, out, n_out, &nt);
+                    } else {
+                        gen_rc = tripi_gemma4_step(eng->gemma4_runner, cur, true, aux_new, NULL, &nt);
+                    }
                 } else {
                     gen_rc = tripi_engine_step_ex(eng, cur, pos, eng->h_buf, &nt);
                     if (gen_rc == 0) {
@@ -1082,7 +1120,13 @@ int tripi_engine_generate_embeds_handoff(
             double t_v0 = 0.0;
             if (eng->info.family == TRIPI_FAMILY_GEMMA4) {
                 t_v0 = tripi_eng_now_sec();
-                gen_rc = tripi_gemma4_verify_batch(eng->gemma4_runner, toks, m_ver, g_ids, aux_ver, NULL);
+                if (det_penalized) {
+                    gen_rc = tripi_gemma4_verify_batch_penalized(eng->gemma4_runner, toks, m_ver,
+                                                                 gp.repeat_penalty, out, n_out,
+                                                                 g_ids, aux_ver);
+                } else {
+                    gen_rc = tripi_gemma4_verify_batch(eng->gemma4_runner, toks, m_ver, g_ids, aux_ver, NULL);
+                }
             } else if (eng->info.family == TRIPI_FAMILY_QWEN4) {
                 double t_sn = tripi_eng_now_sec();
                 tripi_v2_q4_snapshot_state();
@@ -1158,21 +1202,18 @@ int tripi_engine_generate_embeds_handoff(
 
             double t_a0 = spec_prof ? tripi_eng_now_sec() : 0.0;
             double t_c0 = 0.0;
-            if (eng->info.family == TRIPI_FAMILY_GEMMA4) {
-                t_c0 = tripi_eng_now_sec();
-                tripi_gemma4_commit_pos(eng->gemma4_runner, a_commit);
-            } else if (eng->info.family == TRIPI_FAMILY_QWEN4) {
+            if (eng->info.family == TRIPI_FAMILY_QWEN4) {
                 tripi_v2_q4_get_aux(aux_ver, a_commit);
                 t_c0 = tripi_eng_now_sec();
                 if (spec_prof) p_aux_ms += (t_c0 - t_a0) * 1e3;
                 tripi_v2_q4_commit_spec_state(toks, pos, a_commit, m_ver);
-            } else {
+            } else if (eng->info.family != TRIPI_FAMILY_GEMMA4) {
                 tripi_v2_moe_get_aux(aux_ver, a_commit);
                 t_c0 = tripi_eng_now_sec();
                 if (spec_prof) p_aux_ms += (t_c0 - t_a0) * 1e3;
                 tripi_v2_moe_commit_spec_state(toks, pos, a_commit, m_ver);
             }
-            {
+            if (eng->info.family != TRIPI_FAMILY_GEMMA4) {
                 double dt_cm = (tripi_eng_now_sec() - t_c0) * 1e3;
                 ph_rollback_ms += dt_cm;
                 if (spec_prof) p_commit_ms += dt_cm;
@@ -1196,6 +1237,15 @@ int tripi_engine_generate_embeds_handoff(
             double t_e0 = spec_prof ? tripi_eng_now_sec() : 0.0;
             int n_before = n_out;
             bool term = emit_spec_accepted(&ec, eng->tok, toks + 1, a_commit - 1, out, &n_out, gp.max_new);
+            int n_acc_emitted = n_out - n_before;
+            int g4_commit = term ? (1 + n_acc_emitted) : a_commit;
+            if (eng->info.family == TRIPI_FAMILY_GEMMA4) {
+                t_c0 = tripi_eng_now_sec();
+                tripi_gemma4_commit_pos(eng->gemma4_runner, g4_commit);
+                double dt_cm = (tripi_eng_now_sec() - t_c0) * 1e3;
+                ph_rollback_ms += dt_cm;
+                if (spec_prof) p_commit_ms += dt_cm;
+            }
             if (!term && !hit_stop && n_out < gp.max_new) {
                 int32_t bonus = g_ids[a_commit - 1];
                 out[n_out++] = bonus;
@@ -1207,7 +1257,7 @@ int tripi_engine_generate_embeds_handoff(
             }
             if (spec_prof) p_emit_ms += (tripi_eng_now_sec() - t_e0) * 1e3;
             record_pass(&ec, (tripi_eng_now_sec() - t_pass0) * 1e3, (double)(n_out - n_before));
-            pos += a_commit;
+            pos += (eng->info.family == TRIPI_FAMILY_GEMMA4) ? g4_commit : a_commit;
             if (term) {
                 snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
                 break;
@@ -2191,8 +2241,9 @@ int tripi_engine_generate_embeds_handoff(
         /* Standard M=1 autoregressive loop: skip redundant argmax head when stochastic sampling */
         TriPiCanonSampler cs_dec;
         tripi_canonicalize_sampler(&gp, eng->info.vocab, &cs_dec);
+        int eff_tk_dec = (cs_dec.temperature <= 1e-6f) ? 1 : cs_dec.top_k;
         bool g4_fused_tk = (eng->info.family == TRIPI_FAMILY_GEMMA4 && !greedy &&
-                            cs_dec.top_k >= 1 && cs_dec.top_k <= 256 &&
+                            eff_tk_dec >= 1 && eff_tk_dec <= 256 &&
                             tripi_gemma4_has_fused_topk(eng->gemma4_runner));
         while (n_out < gp.max_new && pos < eng->info.tmax) {
             double t_pass0 = tripi_eng_now_sec();
@@ -2204,7 +2255,7 @@ int tripi_engine_generate_embeds_handoff(
             } else if (g4_fused_tk) {
                 int32_t tk_ids[256];
                 float   tk_vals[256];
-                TriPiG4Topk tk = { cs_dec.top_k, cs_dec.repeat_penalty, out, n_out, tk_ids, tk_vals, 0 };
+                TriPiG4Topk tk = { eff_tk_dec, cs_dec.repeat_penalty, out, n_out, tk_ids, tk_vals, 0 };
                 gen_rc = tripi_gemma4_step_topk(eng->gemma4_runner, cur, &tk);
                 eng->gemma4_logits_ready = false;
                 if (gen_rc != 0) { snprintf(st.finish_reason, sizeof(st.finish_reason), "error"); break; }
@@ -2384,6 +2435,48 @@ int tripi_engine_generate_embeds_handoff(
         if (out_n_ids_opt) *out_n_ids_opt = n_out;
     }
     return 0;
+}
+
+int tripi_engine_generate_embeds_handoff(
+    TriPiEngine *eng,
+    const int32_t *prompt_ids,
+    const float *prompt_embeds_opt,
+    int n_prompt,
+    const TriPiGenParams *params,
+    TriPiTokenCallback cb,
+    void *cb_user,
+    TriPiYieldCheck yield_fn,
+    void *yield_user,
+    uint64_t *io_rng_state,
+    TriPiGenEmitHandoff *handoff_opt,
+    int32_t **out_ids_opt,
+    int *out_n_ids_opt,
+    TriPiGenStats *out_stats
+) {
+    return generate_embeds_handoff_impl(eng, prompt_ids, prompt_embeds_opt, n_prompt, 0, params,
+                                        cb, cb_user, yield_fn, yield_user, io_rng_state, handoff_opt,
+                                        out_ids_opt, out_n_ids_opt, out_stats);
+}
+
+int tripi_engine_generate_gemma4_resume(
+    TriPiEngine *eng,
+    const int32_t *prompt_ids,
+    int n_prompt,
+    int resume_pos,
+    const TriPiGenParams *params,
+    TriPiTokenCallback cb,
+    void *cb_user,
+    TriPiYieldCheck yield_fn,
+    void *yield_user,
+    uint64_t *io_rng_state,
+    TriPiGenEmitHandoff *handoff_opt,
+    int32_t **out_ids_opt,
+    int *out_n_ids_opt,
+    TriPiGenStats *out_stats
+) {
+    return generate_embeds_handoff_impl(eng, prompt_ids, NULL, n_prompt, resume_pos, params,
+                                        cb, cb_user, yield_fn, yield_user, io_rng_state, handoff_opt,
+                                        out_ids_opt, out_n_ids_opt, out_stats);
 }
 
 int tripi_engine_generate_embeds_ex(

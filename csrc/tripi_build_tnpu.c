@@ -1730,7 +1730,8 @@ static int g4_append_gguf_vec_plus_scalar(const TriPiGguf *g, const char *name, 
 
 static int build_gemma4_tnpu(const char *cache_dir, const char *gguf_override,
                              const int *geom_list, int n_geoms,
-                             const int *aux_list, int n_aux, bool use_gm, bool split_mode) {
+                             const int *aux_list, int n_aux, bool use_gm, bool split_mode,
+                             int global_win) {
     char jp[1024];
     snprintf(jp, sizeof(jp), "%s/gemma4.json", cache_dir);
     TriPiJson *root = tripi_json_parse_file(jp);
@@ -1864,10 +1865,19 @@ static int build_gemma4_tnpu(const char *cache_dir, const char *gguf_override,
     }
     const int PLE_ROWS = (max_m > 12) ? max_m : 12;
     const int LOCAL_RING = W_SWA + 48 + 16; /* W_SWA (512) + 48 + 16 = 576 */
-    const int GLOBAL_WIN = 2048;
     const int GLOBAL_SINK = 64;
-    const int GLOBAL_RING = GLOBAL_WIN + 48 + 16; /* 2048 + 48 + 16 = 2112 */
     const int TMAX_ROPE = 40960;
+    if (global_win != 2048 && global_win != 4096 && global_win != 8192) {
+        if (global_win < 2048 || global_win < W_SWA || (global_win % 64) != 0 ||
+            global_win <= GLOBAL_SINK || global_win + 64 > TMAX_ROPE - 256 || global_win > 16384) {
+            fprintf(stderr, "tripi-build-tnpu: invalid --global-win %d (expected 2048, 4096, 8192, or multiple of 64 in [2048..16384])\n",
+                    global_win);
+            tripi_json_free(root);
+            return -1;
+        }
+    }
+    const int GLOBAL_WIN = global_win;
+    const int GLOBAL_RING = GLOBAL_WIN + 48 + 16; /* GLOBAL_WIN + 48 + 16 */
     const float EPS = 1e-6f;
     const int max_nrb = (max_m <= 12) ? 2 : (max_m / 12);
     const int max_phys_m = (max_m <= 12) ? 24 : max_m;
@@ -3835,6 +3845,7 @@ int main(int argc, char **argv) {
     bool use_gm = true;
     bool split_mode = false;
     bool self_test = false;
+    int global_win = 2048;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--self-test") == 0) self_test = true;
@@ -3858,6 +3869,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--chunk-m") == 0 && i + 1 < argc) moe_cfg.chunk_m = atoi(argv[++i]);
         else if (strcmp(argv[i], "--no-gm") == 0) use_gm = false;
         else if (strcmp(argv[i], "--split") == 0) split_mode = true;
+        else if (strcmp(argv[i], "--global-win") == 0 && i + 1 < argc) global_win = atoi(argv[++i]);
         else if (strcmp(argv[i], "--small-m") == 0) setenv("TRIPI_NPU_SMALL_M", "1", 1);
     }
 
@@ -3877,7 +3889,7 @@ int main(int argc, char **argv) {
                 "       %s --mode moe --cache <dir> [--ladder s1,s2,...] [--chunk-m 512] [--no-gm]\n"
                 "       %s --mode moe -o <out.tnpu> --nl N --H N --FF N --NE N --TOPK N --split-e N [--ladder ...]\n"
                 "       %s --mode dense27b --cache <dir> [--geoms ...] [--no-gm]\n"
-                "       %s --mode gemma4 --cache <dir> [-m <model.gguf>] [--geoms ...] [--aux 1,11,21,31,33] [--split] [--no-gm]\n",
+                "       %s --mode gemma4 --cache <dir> [-m <model.gguf>] [--geoms ...] [--aux 1,11,21,31,33] [--split] [--global-win 2048|4096|8192] [--no-gm]\n",
                 argv[0], argv[0], argv[0], argv[0], argv[0]);
         return 1;
     }
@@ -3906,7 +3918,7 @@ int main(int argc, char **argv) {
             if (na < 0) { fprintf(stderr, "invalid --aux\n"); return 1; }
         }
         if (ng <= 0) { fprintf(stderr, "invalid --geoms\n"); return 1; }
-        return build_gemma4_tnpu(cache_dir, gguf_path, gl, ng, al, na, use_gm, split_mode) == 0 ? 0 : 1;
+        return build_gemma4_tnpu(cache_dir, gguf_path, gl, ng, al, na, use_gm, split_mode, global_win) == 0 ? 0 : 1;
     }
 
     if (strcmp(mode, "anima") == 0) {

@@ -202,7 +202,12 @@ typedef struct {
     int32_t          kv_type;
     int32_t          kv_window;
     int32_t          kv_sinks;
+    int32_t          global_kv_window;
+    int32_t          global_kv_sinks;
+    int32_t          global_kv_ring;
+    int32_t          effective_context_window;
     uint64_t         kv_bytes;
+    bool             has_fused_topk;
     bool             has_mtp;
     bool             has_eagle3;
     bool             has_drafter;

@@ -1113,6 +1113,25 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
     }
     eng->info.kv_window = eng->cfg.kv_window;
     eng->info.kv_sinks  = eng->cfg.kv_sinks;
+    if (eng->info.family == TRIPI_FAMILY_GEMMA4 && eng->gemma4_runner != NULL) {
+        TriPiGemma4Info gi;
+        tripi_gemma4_info(eng->gemma4_runner, &gi);
+        eng->info.kv_window                = gi.global_kv_window;
+        eng->info.kv_sinks                 = gi.global_kv_sinks;
+        eng->info.global_kv_window         = gi.global_kv_window;
+        eng->info.global_kv_sinks          = gi.global_kv_sinks;
+        eng->info.global_kv_ring           = gi.global_kv_ring;
+        eng->info.effective_context_window = (gi.global_kv_window > 0 && gi.global_kv_window < eng->info.tmax)
+                                           ? gi.global_kv_window : eng->info.tmax;
+        eng->info.has_fused_topk           = tripi_gemma4_has_fused_topk(eng->gemma4_runner);
+    } else {
+        eng->info.global_kv_window         = eng->info.kv_window;
+        eng->info.global_kv_sinks          = eng->info.kv_sinks;
+        eng->info.global_kv_ring           = eng->info.kv_window;
+        eng->info.effective_context_window = (eng->info.kv_window > 0 && eng->info.kv_window < eng->info.tmax)
+                                           ? eng->info.kv_window : eng->info.tmax;
+        eng->info.has_fused_topk           = true;
+    }
     snprintf(eng->info.model_fp, sizeof(eng->info.model_fp), "%s", eng->model_fp);
     {
         TriPiSha256 th;
@@ -1770,6 +1789,7 @@ void tripi_engine_reset(TriPiEngine *eng) {
         return;
     }
     tripi_eng_bind_ctx(eng);
+    eng->gemma4_logits_ready = false;
     switch (eng->info.family) {
         case TRIPI_FAMILY_DENSE: {
             TriPiV2DenseCtx *prev_d = tripi_v2_dense_ctx_bind(eng->v2_dense_ctx);
@@ -2474,6 +2494,7 @@ int tripi_engine_head_batch_argmax(TriPiEngine *eng, const float *h_rows, int M_
         return 0;
     }
     if (eng->info.family == TRIPI_FAMILY_GEMMA4 && eng->gemma4_runner) {
+        eng->gemma4_logits_ready = false;
         return tripi_gemma4_head_batch_argmax(eng->gemma4_runner, h_rows, M_tok, out_ids);
     }
     if (eng->info.family == TRIPI_FAMILY_MOE) {
@@ -2559,6 +2580,7 @@ int tripi_engine_head_batch_topk(TriPiEngine *eng, const float *h_rows, int M_to
     tripi_eng_bind_ctx(eng);
 
     if (eng->info.family == TRIPI_FAMILY_GEMMA4 && eng->gemma4_runner) {
+        eng->gemma4_logits_ready = false;
         TriPiG4Topk g4_stack[64];
         TriPiG4Topk *g4_heap = NULL;
         TriPiG4Topk *g4_reqs = g4_stack;
@@ -2611,6 +2633,7 @@ int tripi_engine_batch_forward(TriPiEngine *eng, int B, const int *slot_ids, con
                                          out_argmax_opt, out_h_final_opt, NULL);
     }
     if (eng->info.family == TRIPI_FAMILY_GEMMA4 && eng->gemma4_runner) {
+        eng->gemma4_logits_ready = false;
         return tripi_gemma4_batch_forward(eng->gemma4_runner, B, slot_ids, pos0s, lens, flat_ids,
                                           is_verify, out_argmax_opt, out_h_final_opt);
     }

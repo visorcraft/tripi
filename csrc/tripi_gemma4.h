@@ -199,6 +199,31 @@ int  tripi_gemma4_step_topk(
     int32_t tok,
     TriPiG4Topk *topk
 );
+int  tripi_gemma4_head_last_topk(
+    TriPiGemma4Runner *r,
+    TriPiG4Topk *topk
+);
+void tripi_gemma4_slot_detach_active(TriPiGemma4Runner *r);
+int  tripi_gemma4_step_penalized(
+    TriPiGemma4Runner *r,
+    int32_t tok,
+    bool capture_aux,
+    float *out_aux_1row,
+    float repeat_penalty,
+    const int32_t *recent_ids,
+    int n_recent,
+    int32_t *out_tok
+);
+int  tripi_gemma4_verify_batch_penalized(
+    TriPiGemma4Runner *r,
+    const int32_t *toks,
+    int m_ver,
+    float repeat_penalty,
+    const int32_t *committed_recent,
+    int n_committed,
+    int32_t *out_ids,
+    float *out_aux_opt
+);
 
 int tripi_gemma4_is_quarantined(const TriPiGemma4Runner *r);
 int tripi_gemma4_last_error(const TriPiGemma4Runner *r);

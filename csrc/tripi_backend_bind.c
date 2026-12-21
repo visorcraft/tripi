@@ -110,6 +110,8 @@ int tripi_bind_cix_ops(const char *lib_dir_opt, TriPiCixOps *out, char *err, siz
     TRIPI_BIND_SYM(out->zaya_ctx_destroy,        dl, tripi_cix_zaya_ctx_destroy);
     TRIPI_BIND_SYM(out->q8_0_fp32_logits,        dl, tripi_q8_0_fp32_logits);
     TRIPI_BIND_SYM(out->q8_0_fp32_topk,          dl, tripi_q8_0_fp32_topk);
+    TRIPI_BIND_SYM(out->q4_k_fp32_logits,        dl, tripi_q4_k_fp32_logits);
+    TRIPI_BIND_SYM(out->q4_k_fp32_topk,          dl, tripi_q4_k_fp32_topk);
     TRIPI_BIND_SYM(out->gpu_anima_attn_init,     dl, tripi_gpu_anima_attn_init);
     TRIPI_BIND_SYM(out->gpu_anima_attn_run,      dl, tripi_gpu_anima_attn_run);
     TRIPI_BIND_SYM(out->gpu_anima_attn_submit,   dl, tripi_gpu_anima_attn_submit);

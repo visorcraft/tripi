@@ -96,6 +96,7 @@ TRIPI_ENGINE_1.0 {
         tripi_engine_sample_topk;
         tripi_engine_generate_embeds_ex;
         tripi_engine_generate_embeds_handoff;
+        tripi_engine_generate_gemma4_resume;
         tripi_engine_generate_embeds;
         tripi_engine_generate_ids;
         tripi_proc_mem_mib;
@@ -127,8 +128,14 @@ TRIPI_ENGINE_1.0 {
         tripi_detect_validate_text;
         tripi_format_error;
         tripi_format_usage;
+        tripi_gemma4_phys_offset;
+        tripi_gemma4_phys_pos;
+        tripi_gemma4_rebase_count;
         tripi_gemma4_slot_copy;
+        tripi_gemma4_slot_detach_active;
+        tripi_gemma4_slot_load_live;
         tripi_gemma4_slot_reset;
+        tripi_gemma4_slot_save_live;
         tripi_gguf_arch;
         tripi_gguf_arch_i64;
         tripi_gguf_base_block_count;

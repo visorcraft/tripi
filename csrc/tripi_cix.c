@@ -607,6 +607,8 @@ enum {
     JOB_LOGITS_Q8_FP32 = 8,
     JOB_TOPK_Q8_FP32 = 9,
     JOB_ZAYA_DRAFT = 10,
+    JOB_LOGITS_Q4K_FP32 = 11,
+    JOB_TOPK_Q4K_FP32 = 12,
     JOB_STOP = -1
 };
 
@@ -4121,6 +4123,91 @@ static int q8_0_fp32_topk_range(const uint8_t *emb, const float *hn, int v0, int
     return n_heap;
 }
 
+static inline void cix_get_scale_min_k4(int j, const uint8_t *q, uint8_t *d, uint8_t *m) {
+    if (j < 4) {
+        *d = q[j] & 63u;
+        *m = q[j + 4] & 63u;
+    } else {
+        *d = (uint8_t)((q[j + 4] & 0x0Fu) | ((q[j - 4] >> 6) << 4));
+        *m = (uint8_t)((q[j + 4] >> 4)    | ((q[j]     >> 6) << 4));
+    }
+}
+
+static inline float q4_k_row_dot_f32(const uint8_t *row, const float *hn, int nb, size_t block_bytes) {
+    float acc = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *blk = row + (size_t)b * block_bytes;
+        if (b + 2 < nb) {
+            __builtin_prefetch(blk + 2u * block_bytes, 0, 0);
+        }
+        const float d    = q8_0_f16_scale(blk);
+        const float dmin = q8_0_f16_scale(blk + 2);
+        const uint8_t *scales = blk + 4;
+        const uint8_t *qs     = blk + 16;
+        const float *xb       = hn + (size_t)b * 256u;
+        int is = 0;
+        for (int j = 0; j < 256; j += 64) {
+            uint8_t sc0, m0, sc1, m1;
+            cix_get_scale_min_k4(is + 0, scales, &sc0, &m0);
+            cix_get_scale_min_k4(is + 1, scales, &sc1, &m1);
+            const float d1 = d * (float)sc0, min1 = dmin * (float)m0;
+            const float d2 = d * (float)sc1, min2 = dmin * (float)m1;
+            const uint8x8_t mask_lo = vdup_n_u8(0x0Fu);
+            float32x4_t vs1 = vdupq_n_f32(0.0f), vx1 = vdupq_n_f32(0.0f);
+            float32x4_t vs2 = vdupq_n_f32(0.0f), vx2 = vdupq_n_f32(0.0f);
+            for (int l = 0; l < 32; l += 8) {
+                uint8x8_t q8 = vld1_u8(qs + l);
+                uint16x8_t qlo16 = vmovl_u8(vand_u8(q8, mask_lo));
+                uint16x8_t qhi16 = vmovl_u8(vshr_n_u8(q8, 4));
+                float32x4_t x0a = vld1q_f32(xb + j + l);
+                float32x4_t x0b = vld1q_f32(xb + j + l + 4);
+                float32x4_t x1a = vld1q_f32(xb + j + 32 + l);
+                float32x4_t x1b = vld1q_f32(xb + j + 32 + l + 4);
+                vs1 = vfmaq_f32(vs1, vcvtq_f32_u32(vmovl_u16(vget_low_u16(qlo16))),  x0a);
+                vs1 = vfmaq_f32(vs1, vcvtq_f32_u32(vmovl_u16(vget_high_u16(qlo16))), x0b);
+                vx1 = vaddq_f32(vx1, vaddq_f32(x0a, x0b));
+                vs2 = vfmaq_f32(vs2, vcvtq_f32_u32(vmovl_u16(vget_low_u16(qhi16))),  x1a);
+                vs2 = vfmaq_f32(vs2, vcvtq_f32_u32(vmovl_u16(vget_high_u16(qhi16))), x1b);
+                vx2 = vaddq_f32(vx2, vaddq_f32(x1a, x1b));
+            }
+            acc += d1 * vaddvq_f32(vs1) - min1 * vaddvq_f32(vx1)
+                 + d2 * vaddvq_f32(vs2) - min2 * vaddvq_f32(vx2);
+            qs += 32;
+            is += 2;
+        }
+    }
+    return acc;
+}
+
+static void q4_k_fp32_logits_range(const uint8_t *emb, const float *hn, int v0, int v1, int H, float *out) {
+    const int nb = H / 256;
+    const size_t block_bytes = 144u;
+    const size_t row_bytes = (size_t)nb * block_bytes;
+    for (int v = v0; v < v1; v++) {
+        out[v] = q4_k_row_dot_f32(emb + (size_t)v * row_bytes, hn, nb, block_bytes);
+    }
+}
+
+static int q4_k_fp32_topk_range(const uint8_t *emb, const float *hn, int v0, int v1, int H,
+                                int k, float rp, const int32_t *rec, int n_rec,
+                                CixTopkCand *heap) {
+    const int nb = H / 256;
+    const size_t block_bytes = 144u;
+    const size_t row_bytes = (size_t)nb * block_bytes;
+    int rp_cur = 0;
+    while (rp_cur < n_rec && rec[rp_cur] < v0) rp_cur++;
+    int n_heap = 0;
+    for (int v = v0; v < v1; v++) {
+        float val = q4_k_row_dot_f32(emb + (size_t)v * row_bytes, hn, nb, block_bytes);
+        if (__builtin_expect(rp_cur < n_rec && v == rec[rp_cur], 0)) {
+            val = (val > 0.0f) ? (val / rp) : (val * rp);
+            rp_cur++;
+        }
+        cix_topk_push(heap, &n_heap, k, v, val);
+    }
+    return n_heap;
+}
+
 // =========================================================================
 // Unified Persistent Worker Loop (0% idle CPU via futex!)
 // =========================================================================
@@ -4171,6 +4258,21 @@ static void *pool_worker_fn(void *arg) {
             if (w->tid == S.nt - 1) r1 = S.lq8_V;
             w->tk_n = (r0 < r1)
                     ? q8_0_fp32_topk_range(S.lq8_emb, S.lq8_hn, r0, r1, S.lq8_H,
+                                           S.tk_k, S.tk_rp, S.tk_rec, S.tk_n_rec, w->tk_heap)
+                    : 0;
+        }
+        else if (jt == JOB_LOGITS_Q4K_FP32) {
+            int r0 = (int)(S.lq8_V * S.w_pref[w->tid] + 0.5);
+            int r1 = (int)(S.lq8_V * S.w_pref[w->tid + 1] + 0.5);
+            if (w->tid == S.nt - 1) r1 = S.lq8_V;
+            if (r0 < r1) q4_k_fp32_logits_range(S.lq8_emb, S.lq8_hn, r0, r1, S.lq8_H, S.lq8_out);
+        }
+        else if (jt == JOB_TOPK_Q4K_FP32) {
+            int r0 = (int)(S.lq8_V * S.w_pref[w->tid] + 0.5);
+            int r1 = (int)(S.lq8_V * S.w_pref[w->tid + 1] + 0.5);
+            if (w->tid == S.nt - 1) r1 = S.lq8_V;
+            w->tk_n = (r0 < r1)
+                    ? q4_k_fp32_topk_range(S.lq8_emb, S.lq8_hn, r0, r1, S.lq8_H,
                                            S.tk_k, S.tk_rp, S.tk_rec, S.tk_n_rec, w->tk_heap)
                     : 0;
         }
@@ -4381,6 +4483,100 @@ int tripi_q8_0_fp32_topk(const uint8_t *emb_q8_0, const float *hn, int V, int H,
 
     CixTopkCand heap[256];
     int n_got = q8_0_fp32_topk_range(emb_q8_0, hn, 0, V, H, k, rp, rec_sorted, n_rec, heap);
+    qsort(heap, (size_t)n_got, sizeof(CixTopkCand), cix_cand_cmp_desc);
+    for (int i = 0; i < n_got; i++) {
+        out_ids[i]  = heap[i].id;
+        out_vals[i] = heap[i].val;
+    }
+    return n_got;
+}
+
+void tripi_q4_k_fp32_logits(const uint8_t *emb_q4_k, const float *hn, int V, int H, float *out_logits) {
+    if (!emb_q4_k || !hn || !out_logits || V <= 0 || H <= 0 || (H & 255) != 0) return;
+    if (V >= 256) {
+        pthread_mutex_lock(&g_cix_pool_mu);
+        if (S.pool_ready) {
+            S.lq8_emb = emb_q4_k;
+            S.lq8_hn  = hn;
+            S.lq8_out = out_logits;
+            S.lq8_V   = V;
+            S.lq8_H   = H;
+            dispatch_pool(JOB_LOGITS_Q4K_FP32);
+            wait_pool();
+            pthread_mutex_unlock(&g_cix_pool_mu);
+            return;
+        }
+        pthread_mutex_unlock(&g_cix_pool_mu);
+    }
+    q4_k_fp32_logits_range(emb_q4_k, hn, 0, V, H, out_logits);
+}
+
+int tripi_q4_k_fp32_topk(const uint8_t *emb_q4_k, const float *hn, int V, int H,
+                         int top_k, float repeat_penalty, const int32_t *recent_ids, int n_recent,
+                         int32_t *out_ids, float *out_vals) {
+    if (!emb_q4_k || !hn || !out_ids || !out_vals || V <= 0 || H <= 0 || (H & 255) != 0 ||
+        top_k < 1 || top_k > 256) {
+        return -1;
+    }
+    int k = (top_k < V) ? top_k : V;
+    int32_t rec_sorted[64];
+    int n_rec = 0;
+    float rp = (repeat_penalty > 1.0001f) ? repeat_penalty : 1.0f;
+    if (rp > 1.0001f && recent_ids && n_recent > 0) {
+        int look = (n_recent > 64) ? 64 : n_recent;
+        int32_t tmp[64];
+        for (int i = 0; i < look; i++) tmp[i] = recent_ids[n_recent - look + i];
+        for (int i = 1; i < look; i++) {
+            int32_t x = tmp[i];
+            int j = i - 1;
+            while (j >= 0 && tmp[j] > x) { tmp[j + 1] = tmp[j]; j--; }
+            tmp[j + 1] = x;
+        }
+        for (int i = 0; i < look; i++) {
+            if (tmp[i] >= 0 && tmp[i] < V && (n_rec == 0 || tmp[i] != rec_sorted[n_rec - 1])) {
+                rec_sorted[n_rec++] = tmp[i];
+            }
+        }
+    }
+
+    if (V >= 256) {
+        pthread_mutex_lock(&g_cix_pool_mu);
+        if (S.pool_ready) {
+            S.lq8_emb  = emb_q4_k;
+            S.lq8_hn   = hn;
+            S.lq8_out  = NULL;
+            S.lq8_V    = V;
+            S.lq8_H    = H;
+            S.tk_k     = k;
+            S.tk_rp    = rp;
+            S.tk_n_rec = n_rec;
+            if (n_rec > 0) memcpy(S.tk_rec, rec_sorted, (size_t)n_rec * sizeof(int32_t));
+            dispatch_pool(JOB_TOPK_Q4K_FP32);
+            wait_pool();
+
+            CixTopkCand merged[MAX_THREADS * 256];
+            int n_merged = 0;
+            for (int t = 0; t < S.nt; t++) {
+                int wn = S.ws[t].tk_n;
+                if (wn > 0) {
+                    memcpy(merged + n_merged, S.ws[t].tk_heap, (size_t)wn * sizeof(CixTopkCand));
+                    n_merged += wn;
+                }
+            }
+            pthread_mutex_unlock(&g_cix_pool_mu);
+            qsort(merged, (size_t)n_merged, sizeof(CixTopkCand), cix_cand_cmp_desc);
+            int n_ret = (k < n_merged) ? k : n_merged;
+            for (int i = 0; i < n_ret; i++) {
+                out_ids[i]  = merged[i].id;
+                out_vals[i] = merged[i].val;
+            }
+            return n_ret;
+        }
+        pthread_mutex_unlock(&g_cix_pool_mu);
+    }
+
+    CixTopkCand heap[256];
+    int n_got = q4_k_fp32_topk_range(emb_q4_k, hn, 0, V, H, k, rp, rec_sorted, n_rec, heap);
     qsort(heap, (size_t)n_got, sizeof(CixTopkCand), cix_cand_cmp_desc);
     for (int i = 0; i < n_got; i++) {
         out_ids[i]  = heap[i].id;

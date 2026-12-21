@@ -1,5 +1,6 @@
 # Build artifacts & compiled binaries
 build/
+build-san/
 dist/
 *.o
 *.so

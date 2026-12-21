@@ -616,11 +616,19 @@ static void handle_health(ServerState *srv, int fd) {
     tripi_config_format_json(srv->eng ? tripi_engine_resolved_config(srv->eng) : NULL,
                              cfg_json, sizeof(cfg_json));
     tripi_jb_printf(&jb,
-        ",\"tmax\":%d,\"vocab\":%d,\"has_npu\":%s,\"has_gpu_head\":%s"
+        ",\"tmax\":%d,\"global_kv_window\":%d,\"global_kv_sinks\":%d,\"global_kv_ring\":%d"
+        ",\"effective_context_window\":%d,\"has_fused_topk\":%s,\"supports_assistant_prefill\":true"
+        ",\"vocab\":%d,\"has_npu\":%s,\"has_gpu_head\":%s"
         ",\"has_mtp\":%s,\"has_loopres\":%s,\"effective_nl\":%d,\"has_recall\":%s,\"multimodal_ready\":%s,\"vision_gpu_active\":%s"
         ",\"vpu_enabled\":%s,\"image_gen_ready\":%s,\"can_batch\":%s,\"effective_batch_cap\":%d"
         ",\"kv_mib\":%.2f,\"rss_mib\":%.2f,\"uptime_s\":%.1f,\"resolved_config\":%s}",
-        srv->info.tmax, srv->info.vocab,
+        srv->info.tmax,
+        srv->info.global_kv_window,
+        srv->info.global_kv_sinks,
+        srv->info.global_kv_ring,
+        srv->info.effective_context_window > 0 ? srv->info.effective_context_window : srv->info.tmax,
+        srv->info.has_fused_topk ? "true" : "false",
+        srv->info.vocab,
         srv->info.has_npu ? "true" : "false",
         srv->info.has_gpu_head ? "true" : "false",
         srv->info.has_mtp ? "true" : "false",
@@ -1355,6 +1363,21 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
     const TriPiJson *jtools       = tripi_json_get(j, "tools");
     const TriPiJson *jtool_choice = tripi_json_get(j, "tool_choice");
     const TriPiJson *jresponse_format = tripi_json_get(j, "response_format");
+    const char *asst_prefill = NULL;
+    size_t asst_prefill_len = 0;
+    if (is_chat) {
+        const TriPiJson *jap = tripi_json_get(j, "assistant_prefill");
+        if (jap && jap->type != TRIPI_JSON_NULL) {
+            if (jap->type != TRIPI_JSON_STRING) {
+                tripi_json_free(j);
+                send_http_error_param(fd, 400, "Bad Request", "assistant_prefill",
+                                      "assistant_prefill must be a string");
+                return;
+            }
+            asst_prefill     = jap->v.str.s;
+            asst_prefill_len = jap->v.str.len;
+        }
+    }
     bool parallel_tools           = tripi_json_get_bool(j, "parallel_tool_calls", true);
     int  max_tool_calls           = parallel_tools ? 0 : 1;
     bool has_tools                = (jtools && jtools->type == TRIPI_JSON_ARRAY && jtools->v.arr.len > 0);
@@ -1632,6 +1655,19 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
         if (prompt_buf) {
             if (prompt_len > 0) memcpy(prompt_buf, jp->v.str.s, prompt_len);
             prompt_buf[prompt_len] = '\0';
+        }
+    }
+
+    if (is_chat && prompt_buf && asst_prefill && asst_prefill_len > 0) {
+        char *joined = (char *)realloc(prompt_buf, prompt_len + asst_prefill_len + 1u);
+        if (!joined) {
+            free(prompt_buf);
+            prompt_buf = NULL;
+        } else {
+            memcpy(joined + prompt_len, asst_prefill, asst_prefill_len);
+            prompt_len += asst_prefill_len;
+            joined[prompt_len] = '\0';
+            prompt_buf = joined;
         }
     }
 

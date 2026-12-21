@@ -86,6 +86,24 @@ int tripi_engine_generate_embeds_handoff(
     TriPiGenStats *out_stats
 );
 
+/* Private generation entry point supporting bounded-KV Gemma-4 single-stream prefix resume. */
+int tripi_engine_generate_gemma4_resume(
+    TriPiEngine *eng,
+    const int32_t *prompt_ids,
+    int n_prompt,
+    int resume_pos,
+    const TriPiGenParams *params,
+    TriPiTokenCallback cb,
+    void *cb_user,
+    TriPiYieldCheck yield_fn,
+    void *yield_user,
+    uint64_t *io_rng_state,
+    TriPiGenEmitHandoff *handoff_opt,
+    int32_t **out_ids_opt,
+    int *out_n_ids_opt,
+    TriPiGenStats *out_stats
+);
+
 #ifdef __cplusplus
 }
 #endif

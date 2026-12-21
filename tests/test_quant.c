@@ -819,6 +819,93 @@ int test_w2_fused_topk_parity(void) {
         }
     }
 
+    /* 5. Direct GGUF Q4_K (type 12) fused FP32 logits & top-k parity vs tripi_v2_dequant_rows_f32 */
+    {
+        cix_logits_fn fn_q4k_logits = (cix_logits_fn)dlsym(dl, "tripi_q4_k_fp32_logits");
+        cix_topk_fn   fn_q4k_topk   = (cix_topk_fn)dlsym(dl, "tripi_q4_k_fp32_topk");
+        EXPECT(fn_q4k_logits && fn_q4k_topk, "W2 resolve Q4_K fused symbols");
+
+        const int qV = 1027; /* non-multiple of 4 & worker count */
+        const int qH = 512;  /* 2 Q4_K super-blocks per row */
+        const int qnb = qH / 256;
+        const size_t qrb = (size_t)qnb * 144u;
+        uint8_t *qemb = (uint8_t *)calloc((size_t)qV, qrb);
+        float *qhn    = (float *)calloc((size_t)qH, sizeof(float));
+        float *qdeq   = (float *)calloc((size_t)qV * (size_t)qH, sizeof(float));
+        float *qgot   = (float *)calloc((size_t)qV, sizeof(float));
+        float *qref   = (float *)calloc((size_t)qV, sizeof(float));
+        int32_t *qrows = (int32_t *)malloc((size_t)qV * sizeof(int32_t));
+        EXPECT(qemb && qhn && qdeq && qgot && qref && qrows, "W2 Q4_K alloc");
+
+        for (int i = 0; i < qH; i++) {
+            qhn[i] = (float)(((i * 11) % 19) - 9) * 0.0625f;
+        }
+        uint16_t d_half    = 0x3000u; /* fp16 0.125 */
+        uint16_t dmin_half = 0x2c00u; /* fp16 0.0625 */
+        for (int v = 0; v < qV; v++) {
+            qrows[v] = v;
+            uint8_t *row = qemb + (size_t)v * qrb;
+            for (int b = 0; b < qnb; b++) {
+                uint8_t *blk = row + (size_t)b * 144u;
+                memcpy(blk + 0, &d_half, 2);
+                memcpy(blk + 2, &dmin_half, 2);
+                /* Deterministic 6-bit packed scales/mins covering both j<4 and j>=4 */
+                for (int s = 0; s < 12; s++) {
+                    blk[4 + s] = (uint8_t)(((v * 13 + b * 29 + s * 7) & 0xFFu));
+                }
+                for (int q = 0; q < 128; q++) {
+                    uint8_t lo = (uint8_t)((v * 3 + b * 5 + q) & 0x0Fu);
+                    uint8_t hi = (uint8_t)((v * 7 + b * 2 + q * 3) & 0x0Fu);
+                    blk[16 + q] = (uint8_t)(lo | (hi << 4));
+                }
+            }
+            /* Force exact ties on rows 10 and 20 */
+            if (v == 20) memcpy(qemb + (size_t)v * qrb, qemb + 10u * qrb, qrb);
+        }
+
+        tripi_v2_dequant_rows_f32(qemb, 12 /* TRIPI_GGML_Q4_K */, qrows, qV, qH, qdeq);
+        for (int v = 0; v < qV; v++) {
+            const float *dr = qdeq + (size_t)v * (size_t)qH;
+            double acc = 0.0;
+            for (int i = 0; i < qH; i++) acc += (double)dr[i] * (double)qhn[i];
+            qref[v] = (float)acc;
+        }
+
+        int32_t qhist[6] = { 10, 10, 20, -1, qV + 5, 100 };
+        for (int mt = 0; mt < 2; mt++) {
+            if (mt == 1) EXPECT(fn_init(4, NULL) == 0, "W2 Q4_K init 4-worker pool");
+            fn_q4k_logits(qemb, qhn, qV, qH, qgot);
+            float max_diff = 0.0f;
+            int has_pos = 0, has_neg = 0;
+            for (int v = 0; v < qV; v++) {
+                float d = fabsf(qgot[v] - qref[v]);
+                if (d > max_diff) max_diff = d;
+                if (qref[v] > 0.0f) has_pos = 1;
+                if (qref[v] < 0.0f) has_neg = 1;
+            }
+            EXPECT(has_pos && has_neg, "W2 Q4_K spans positive and negative logits");
+            EXPECT(max_diff < 1e-4f, "W2 Q4_K logits max_diff=%g mt=%d", max_diff, mt);
+
+            /* Check top-k parity with repeat penalty & duplicate recent IDs against brute force */
+            for (int ri = 0; ri < 2; ri++) {
+                float rp = (ri == 0) ? 1.0f : 1.15f;
+                int32_t got_ids[40], ref_ids[40];
+                float   got_vals[40], ref_vals[40];
+                int g = fn_q4k_topk(qemb, qhn, qV, qH, 40, rp, qhist, 6, got_ids, got_vals);
+                int r = w2_ref_rank_topk(qgot, qV, 40, rp, qhist, 6, ref_ids, ref_vals);
+                EXPECT(g == 40 && r == 40, "W2 Q4_K topk count %d vs %d", g, r);
+                for (int j = 0; j < 40; j++) {
+                    EXPECT(got_ids[j] == ref_ids[j] &&
+                           memcmp(&got_vals[j], &ref_vals[j], sizeof(float)) == 0,
+                           "W2 Q4_K topk mismatch mt=%d rp=%.2f j=%d (id %d vs %d, val %.6g vs %.6g)",
+                           mt, rp, j, got_ids[j], ref_ids[j], got_vals[j], ref_vals[j]);
+                }
+            }
+            if (mt == 1) fn_shut();
+        }
+        free(qemb); free(qhn); free(qdeq); free(qgot); free(qref); free(qrows);
+    }
+
     free(emb); free(hn); free(full);
     return 0;
 }

@@ -147,6 +147,8 @@ struct TriPiGemma4Runner {
     g4_pack_q8_fn        fn_pack_q4_g128_gsq;
     g4_q8_fp32_logits_fn fn_q8_0_fp32_logits;
     g4_q8_fp32_topk_fn   fn_q8_0_fp32_topk;
+    g4_q8_fp32_logits_fn fn_q4_k_fp32_logits;
+    g4_q8_fp32_topk_fn   fn_q4_k_fp32_topk;
 
     /* Zero-copy mmap'd tripi_packed chain & head bundles */
     uint8_t         *chain_mm;
@@ -545,6 +547,8 @@ static int g4_load_cix_symbols(TriPiGemma4Runner *r, const char *spv_dir, char *
     r->fn_pack_q4_g128_gsq  = cix.pack_q4_g128_gsq_from_q8;
     r->fn_q8_0_fp32_logits  = cix.q8_0_fp32_logits;
     r->fn_q8_0_fp32_topk    = cix.q8_0_fp32_topk;
+    r->fn_q4_k_fp32_logits  = cix.q4_k_fp32_logits;
+    r->fn_q4_k_fp32_topk    = cix.q4_k_fp32_topk;
     if (!r->fn_init_pool || !r->fn_chain_arm || !r->fn_chain_wait || !r->fn_chain_cancel ||
         !r->fn_head_launch || !r->fn_head_wait || !r->fn_rebase_f16) {
         set_err(err, err_cap, "libtripi_cix.so missing required Gemma-4 symbols");
@@ -1095,6 +1099,11 @@ static int g4_compute_full_logits_row(TriPiGemma4Runner *r, const float *h_raw, 
         g4_apply_softcap_vec(out_logits, V, r->final_logit_softcap);
         return 0;
     }
+    if (r->emb_type == 12 && r->fn_q4_k_fp32_logits) {
+        r->fn_q4_k_fp32_logits(r->emb_ptr, hn, V, H, out_logits);
+        g4_apply_softcap_vec(out_logits, V, r->final_logit_softcap);
+        return 0;
+    }
     if (r->emb_type == 8) {
         const size_t row_bytes = (size_t)(H / 32) * 34u;
         const int nb = H / 32;
@@ -1138,10 +1147,30 @@ static int g4_compute_full_logits_row(TriPiGemma4Runner *r, const float *h_raw, 
     return 0;
 }
 
+static int g4_dispatch_emb_topk(const TriPiGemma4Runner *r, const float *hn, int k,
+                                float rp, const int32_t *rec, int n_rec,
+                                int32_t *out_ids, float *out_vals) {
+    if (r->emb_type == 8 && r->fn_q8_0_fp32_topk) {
+        return r->fn_q8_0_fp32_topk(r->emb_ptr, hn, r->info.vocab, r->H,
+                                    k, rp, rec, n_rec, out_ids, out_vals);
+    }
+    if (r->emb_type == 12 && r->fn_q4_k_fp32_topk) {
+        return r->fn_q4_k_fp32_topk(r->emb_ptr, hn, r->info.vocab, r->H,
+                                    k, rp, rec, n_rec, out_ids, out_vals);
+    }
+    return -1;
+}
+
+static bool g4_emb_has_fused_topk(const TriPiGemma4Runner *r) {
+    if (!r) return false;
+    return (r->emb_type == 8 && r->fn_q8_0_fp32_topk != NULL) ||
+           (r->emb_type == 12 && r->fn_q4_k_fp32_topk != NULL);
+}
+
 /* Compute exact fused top-k [1..256] FP32 candidates directly from raw h_out row without writing full logits (W2). */
 static int g4_compute_topk_row(TriPiGemma4Runner *r, const float *h_raw, TriPiG4Topk *tk) {
     if (!r || !h_raw || !tk || !tk->out_ids || !tk->out_vals ||
-        tk->top_k < 1 || tk->top_k > 256 || r->emb_type != 8 || !r->fn_q8_0_fp32_topk) {
+        tk->top_k < 1 || tk->top_k > 256 || !g4_emb_has_fused_topk(r)) {
         return -1;
     }
     const int H = r->H;
@@ -1155,8 +1184,8 @@ static int g4_compute_topk_row(TriPiGemma4Runner *r, const float *h_raw, TriPiG4
     const float sc = r->final_logit_softcap;
     const float rp = (tk->repeat_penalty > 1.0001f) ? tk->repeat_penalty : 1.0f;
     if (sc <= 0.0f) {
-        int got = r->fn_q8_0_fp32_topk(r->emb_ptr, hn, V, H,
-                                       tk->top_k, tk->repeat_penalty, tk->recent_ids, tk->n_recent,
+        int got = g4_dispatch_emb_topk(r, hn, tk->top_k, tk->repeat_penalty,
+                                       tk->recent_ids, tk->n_recent,
                                        tk->out_ids, tk->out_vals);
         if (got <= 0) return -1;
         tk->n_out = got;
@@ -1165,8 +1194,7 @@ static int g4_compute_topk_row(TriPiGemma4Runner *r, const float *h_raw, TriPiG4
 
     if (rp <= 1.0001f || !tk->recent_ids || tk->n_recent <= 0) {
         /* Monotone softcap preserves top-k membership exactly without repeat penalty */
-        int got = r->fn_q8_0_fp32_topk(r->emb_ptr, hn, V, H,
-                                       tk->top_k, 1.0f, NULL, 0,
+        int got = g4_dispatch_emb_topk(r, hn, tk->top_k, 1.0f, NULL, 0,
                                        tk->out_ids, tk->out_vals);
         if (got <= 0) return -1;
         g4_apply_softcap_vec(tk->out_vals, got, sc);
@@ -1175,7 +1203,7 @@ static int g4_compute_topk_row(TriPiGemma4Runner *r, const float *h_raw, TriPiG4
         return 0;
     }
 
-    /* Deduplicate up to 64 recent IDs (matching tripi_q8_0_fp32_topk window) so repeat penalty applies AFTER softcap */
+    /* Deduplicate up to 64 recent IDs (matching tripi_*_fp32_topk window) so repeat penalty applies AFTER softcap */
     int32_t rec_sorted[64];
     int n_rec = 0;
     {
@@ -1200,7 +1228,7 @@ static int g4_compute_topk_row(TriPiGemma4Runner *r, const float *h_raw, TriPiG4
         /* Penalized tokens only decrease, so exact post-penalty top-k is guaranteed within unpenalized top-(k + n_rec) */
         int32_t cand_ids[256];
         float   cand_vals[256];
-        int got = r->fn_q8_0_fp32_topk(r->emb_ptr, hn, V, H, k_fetch, 1.0f, NULL, 0, cand_ids, cand_vals);
+        int got = g4_dispatch_emb_topk(r, hn, k_fetch, 1.0f, NULL, 0, cand_ids, cand_vals);
         if (got <= 0) return -1;
         const float inv_sc = 1.0f / sc;
         for (int i = 0; i < got; i++) {
@@ -1877,7 +1905,7 @@ static int g4_validate_topk_req(const TriPiGemma4Runner *r, TriPiG4Topk *tk) {
     if (tk) tk->n_out = 0;
     if (!r || !tk || !tk->out_ids || !tk->out_vals ||
         tk->top_k < 1 || tk->top_k > 256 ||
-        r->emb_type != 8 || !r->fn_q8_0_fp32_topk) {
+        !g4_emb_has_fused_topk(r)) {
         return -1;
     }
     if (tripi_gemma4_is_quarantined(r)) return -2;
@@ -2102,7 +2130,7 @@ int tripi_gemma4_prefill_embeds(TriPiGemma4Runner *r, const float *embeds_f32,
 bool tripi_gemma4_has_fused_topk(const TriPiGemma4Runner *r) {
     const char *env = getenv("TRIPI_W2_FUSED_TOPK");
     if (env && env[0] && atoi(env) == 0) return false;
-    return (r && r->emb_type == 8 && r->fn_q8_0_fp32_topk != NULL);
+    return g4_emb_has_fused_topk(r);
 }
 
 int tripi_gemma4_prefill_topk(TriPiGemma4Runner *r, const float *embeds_opt,
@@ -2126,6 +2154,22 @@ int tripi_gemma4_step_topk(TriPiGemma4Runner *r, int32_t tok, TriPiG4Topk *topk)
     return rc;
 }
 
+int tripi_gemma4_head_last_topk(TriPiGemma4Runner *r, TriPiG4Topk *topk) {
+    int vrc = g4_validate_topk_req(r, topk);
+    if (vrc != 0) return vrc;
+    int32_t row = (r->last_h_row_idx >= 0) ? r->last_h_row_idx : 0;
+    double th0 = mono_sec();
+    const float *va_h = (const float *)r->npu_info.va_h_out;
+    if (r->fn_inval) r->fn_inval((void *)va_h, (size_t)(row + 1) * (size_t)r->H * sizeof(float));
+    int rc = g4_compute_topk_row(r, va_h + (size_t)row * (size_t)r->H, topk);
+    r->stats.head_exec_s += (mono_sec() - th0);
+    return rc;
+}
+
+void tripi_gemma4_slot_detach_active(TriPiGemma4Runner *r) {
+    if (r) r->active_slot = -1;
+}
+
 int tripi_gemma4_step(TriPiGemma4Runner *r, int32_t tok, bool capture_aux,
                       float *out_aux_1row, float *out_logits_opt, int32_t *out_tok) {
     if (!r) return -1;
@@ -2133,6 +2177,100 @@ int tripi_gemma4_step(TriPiGemma4Runner *r, int32_t tok, bool capture_aux,
     if (rc != 0) return rc;
     r->phys_pos += 1;
     return g4_run_head(r, 1, 1, out_tok, out_logits_opt);
+}
+
+int tripi_gemma4_step_penalized(
+    TriPiGemma4Runner *r,
+    int32_t tok,
+    bool capture_aux,
+    float *out_aux_1row,
+    float repeat_penalty,
+    const int32_t *recent_ids,
+    int n_recent,
+    int32_t *out_tok
+) {
+    if (!r || !out_tok) return -1;
+    if (tripi_gemma4_is_quarantined(r)) return -2;
+    if (!tripi_gemma4_has_fused_topk(r)) return -1;
+    int rc = g4_run_chunk(r, &tok, NULL, 1, 1, false, capture_aux, out_aux_1row);
+    if (rc != 0) return rc;
+    r->phys_pos += 1;
+    double th0 = mono_sec();
+    const float *va_h = (const float *)r->npu_info.va_h_out;
+    if (r->fn_inval) r->fn_inval((void *)va_h, (size_t)r->H * sizeof(float));
+    int32_t tid = 0;
+    float tval = 0.0f;
+    TriPiG4Topk tk;
+    memset(&tk, 0, sizeof(tk));
+    tk.top_k = 1;
+    tk.repeat_penalty = repeat_penalty;
+    tk.recent_ids = recent_ids;
+    tk.n_recent = n_recent;
+    tk.out_ids = &tid;
+    tk.out_vals = &tval;
+    rc = g4_compute_topk_row(r, va_h, &tk);
+    r->stats.head_exec_s += (mono_sec() - th0);
+    if (rc != 0 || tk.n_out <= 0) return -1;
+    *out_tok = tid;
+    return 0;
+}
+
+int tripi_gemma4_verify_batch_penalized(
+    TriPiGemma4Runner *r,
+    const int32_t *toks,
+    int m_ver,
+    float repeat_penalty,
+    const int32_t *committed_recent,
+    int n_committed,
+    int32_t *out_ids,
+    float *out_aux_opt
+) {
+    if (!r || !toks || m_ver < 1 || m_ver > 12 || !out_ids) return -1;
+    if (tripi_gemma4_is_quarantined(r)) return -2;
+    if (!tripi_gemma4_has_fused_topk(r)) return -1;
+    int gm = g4_pick_verify_geom(r, m_ver);
+    if (gm < 0) return -1;
+    int rc = g4_run_chunk(r, toks, NULL, m_ver, gm, false, (out_aux_opt != NULL), out_aux_opt);
+    if (rc != 0) return rc;
+
+    double th0 = mono_sec();
+    const int H = r->H;
+    const float *va_h = (const float *)r->npu_info.va_h_out;
+    if (r->fn_inval) r->fn_inval((void *)va_h, (size_t)m_ver * (size_t)H * sizeof(float));
+
+    /* Build candidate-path recent window per row: committed_recent (last 64) + toks[1..=j].
+     * toks[0] is cur (already appended to committed_recent by caller). Rejected drafts never enter out[]. */
+    int base_n = (committed_recent && n_committed > 0) ? ((n_committed > 64) ? 64 : n_committed) : 0;
+    const int32_t *base_ptr = (base_n > 0) ? (committed_recent + (n_committed - base_n)) : NULL;
+    int32_t path_rec[80];
+    if (base_n > 0) memcpy(path_rec, base_ptr, (size_t)base_n * sizeof(int32_t));
+
+    for (int j = 0; j < m_ver; j++) {
+        if (j > 0) {
+            path_rec[base_n + (j - 1)] = toks[j];
+        }
+        int total_len = base_n + j;
+        int tail_n = (total_len > 64) ? 64 : total_len;
+        const int32_t *tail_ptr = (tail_n > 0) ? (path_rec + (total_len - tail_n)) : NULL;
+        int32_t tid = 0;
+        float tval = 0.0f;
+        TriPiG4Topk tk;
+        memset(&tk, 0, sizeof(tk));
+        tk.top_k = 1;
+        tk.repeat_penalty = repeat_penalty;
+        tk.recent_ids = tail_ptr;
+        tk.n_recent = tail_n;
+        tk.out_ids = &tid;
+        tk.out_vals = &tval;
+        rc = g4_compute_topk_row(r, va_h + (size_t)j * (size_t)H, &tk);
+        if (rc != 0 || tk.n_out <= 0) {
+            r->stats.head_exec_s += (mono_sec() - th0);
+            return -1;
+        }
+        out_ids[j] = tid;
+    }
+    r->stats.head_exec_s += (mono_sec() - th0);
+    return 0;
 }
 
 int tripi_gemma4_verify_batch(TriPiGemma4Runner *r, const int32_t *toks, int m_ver,
@@ -2294,8 +2432,39 @@ int tripi_gemma4_logits_row(TriPiGemma4Runner *r, const float *h_raw, float *out
 
 int tripi_gemma4_head_batch_argmax(TriPiGemma4Runner *r, const float *h_rows, int M_tok, int32_t *out_ids) {
     if (!r || !h_rows || M_tok <= 0 || !out_ids) return -1;
-    double th0 = mono_sec();
     const int H = r->H;
+
+    /* Prefer 3-way NPU + Mali GPU + CPU split head when healthy and graphs exist */
+    if (!tripi_gemma4_is_quarantined(r) && r->npu_info.va_h_out != NULL) {
+        int off = 0;
+        bool ok = true;
+        while (off < M_tok) {
+            int rem = M_tok - off;
+            int n_chunk = (rem > 12) ? 12 : rem;
+            int gm = g4_pick_verify_geom(r, n_chunk);
+            if (gm < 0 && n_chunk > 1) {
+                n_chunk = 1;
+                gm = g4_pick_verify_geom(r, 1);
+            }
+            if (gm < 0) { ok = false; break; }
+            float *va_h = (float *)r->npu_info.va_h_out;
+            memcpy(va_h, h_rows + (size_t)off * (size_t)H, (size_t)n_chunk * (size_t)H * sizeof(float));
+            for (int p = n_chunk; p < gm; p++) {
+                memcpy(va_h + (size_t)p * (size_t)H,
+                       h_rows + (size_t)(off + n_chunk - 1) * (size_t)H,
+                       (size_t)H * sizeof(float));
+            }
+            if (r->fn_clean) r->fn_clean(va_h, (size_t)gm * (size_t)H * sizeof(float));
+            if (g4_run_head(r, gm, n_chunk, out_ids + off, NULL) != 0) { ok = false; break; }
+            off += n_chunk;
+        }
+        if (ok) {
+            return 0;
+        }
+    }
+
+    double th0 = mono_sec();
+
     for (int m = 0; m < M_tok; m++) {
         int32_t tid = 0;
         float   tval = 0.0f;
