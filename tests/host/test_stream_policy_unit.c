@@ -13,6 +13,8 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 
+_Static_assert(sizeof(TriPiStreamStats) == 312u, "TriPiStreamStats ABI size must remain 312 bytes");
+
 static int g_tests_run = 0;
 static int g_tests_failed = 0;
 
@@ -999,6 +1001,344 @@ static void test_sync_stats_idempotent_pending_bytes(void) {
     tripi_stream_policy_destroy(pol);
 }
 
+/* ----------------------------------------------------------------------------
+ * 13. Dual-Size Hot/Cold Arena: capacity uplift, auto-routing, eviction isolation,
+ *     and clean single-pool fallback when cold_expert_bytes == 0 or >= hot.
+ * ---------------------------------------------------------------------------- */
+static void test_dual_arena_capacity_and_routing(void) {
+    const int NL = 4, NE = 32;
+    const uint32_t HOT_B  = 8192u;
+    const uint32_t COLD_B = 4096u;
+    const int total_exps = NL * NE;
+
+    char tmpl[] = "/tmp/test_sp_dual_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0, "mkstemp failed");
+    unlink(tmpl);
+
+    uint8_t *buf = (uint8_t *)malloc(HOT_B);
+    TriPiExpertDesc *descs = (TriPiExpertDesc *)calloc((size_t)total_exps, sizeof(TriPiExpertDesc));
+    CHECK(buf != NULL && descs != NULL, "alloc failed");
+
+    /* Experts 0..15 per layer are large/hot (8 KiB); experts 16..31 are compact/cold (4 KiB). */
+    uint64_t file_off = 0;
+    for (int l = 0; l < NL; l++) {
+        for (int e = 0; e < NE; e++) {
+            int idx = l * NE + e;
+            uint32_t sz = (e < 16) ? HOT_B : COLD_B;
+            uint8_t pat = (uint8_t)((l * 31 + e * 7 + 11) & 0xFF);
+            memset(buf, pat, sz);
+            CHECK(pwrite(fd, buf, sz, (off_t)file_off) == (ssize_t)sz, "pwrite failed");
+            descs[idx].fd_gate = fd;
+            descs[idx].fd_up = -1;
+            descs[idx].fd_down = -1;
+            descs[idx].off_bundle = file_off;
+            descs[idx].aligned_bytes = sz;
+            descs[idx].total_bytes = sz;
+            descs[idx].off_gate = 0;
+            descs[idx].gate_bytes = sz;
+            descs[idx].crc32c = tripi_crc32c(0, buf, sz);
+            descs[idx].flags = TRIPI_EXP_FLAG_CONTIGUOUS;
+            file_off += sz;
+        }
+    }
+    free(buf);
+
+    /* Identical RAM budget: 32 * 8 KiB = 256 KiB.
+     * Uniform single-pool gets 32 slots; dual-size (50% hot 8K + 50% cold 4K) gets 16 + 32 = 48 slots (+50%!). */
+    const uint64_t budget = 32ULL * HOT_B;
+    TriPiStreamDualArenaConfig dcfg;
+    memset(&dcfg, 0, sizeof(dcfg));
+    dcfg.base.n_layers = NL;
+    dcfg.base.n_experts = NE;
+    dcfg.base.max_expert_bytes = HOT_B;
+    dcfg.base.cache_budget_bytes = budget;
+    dcfg.base.staging_bytes = 16ULL * HOT_B;
+    dcfg.base.io_backend = TRIPI_STREAM_IO_PREAD_BUFFERED;
+    dcfg.base.io_queue_depth = 8;
+    dcfg.base.verify_crc32c = 1;
+    dcfg.base.quarantine_pct = 0;
+
+    /* (a) Fallback check: cold_expert_bytes == 0 and >= hot_expert_bytes both fall back to single-pool */
+    dcfg.hot_expert_bytes = HOT_B;
+    dcfg.cold_expert_bytes = 0;
+    dcfg.hot_budget_frac = 0.5f;
+    TriPiStreamStore *st_fb0 = tripi_stream_create_dual(&dcfg);
+    CHECK(st_fb0 != NULL, "fallback0 create failed");
+    TriPiStreamDualArenaStats ds_fb0;
+    tripi_stream_get_dual_arena_stats(st_fb0, &ds_fb0);
+    CHECK(ds_fb0.dual_active == 0 && ds_fb0.hot_slots == 32 && ds_fb0.cold_slots == 0,
+          "expected uniform fallback (active=%d hot=%d cold=%d)",
+          ds_fb0.dual_active, ds_fb0.hot_slots, ds_fb0.cold_slots);
+    tripi_stream_destroy(st_fb0);
+
+    dcfg.cold_expert_bytes = HOT_B;
+    TriPiStreamStore *st_fb1 = tripi_stream_create_dual(&dcfg);
+    CHECK(st_fb1 != NULL, "fallback1 create failed");
+    TriPiStreamDualArenaStats ds_fb1;
+    tripi_stream_get_dual_arena_stats(st_fb1, &ds_fb1);
+    CHECK(ds_fb1.dual_active == 0 && ds_fb1.hot_slots == 32 && ds_fb1.cold_slots == 0,
+          "expected uniform fallback when cold>=hot");
+    tripi_stream_destroy(st_fb1);
+
+    /* (b) Active dual-size arena: 16 hot (8K) + 32 compact (4K) = 48 slots (+50% uplift in identical budget) */
+    dcfg.cold_expert_bytes = COLD_B;
+    dcfg.hot_budget_frac = 0.5f;
+    TriPiStreamStore *st = tripi_stream_create_dual(&dcfg);
+    CHECK(st != NULL, "dual arena create failed");
+    CHECK(tripi_stream_set_descs(st, descs, total_exps) == 0, "set_descs failed");
+
+    TriPiStreamDualArenaStats ds;
+    tripi_stream_get_dual_arena_stats(st, &ds);
+    CHECK(ds.dual_active == 1, "dual_active must be 1");
+    CHECK(ds.hot_slots == 16 && ds.cold_slots == 32,
+          "expected 16 hot + 32 cold slots, got %d + %d", ds.hot_slots, ds.cold_slots);
+    CHECK(ds.hot_slot_stride == HOT_B && ds.cold_slot_stride == COLD_B,
+          "unexpected strides: hot=%u cold=%u", ds.hot_slot_stride, ds.cold_slot_stride);
+    TriPiStreamStats ss;
+    tripi_stream_get_stats(st, &ss);
+    CHECK(ss.arena_slots == 48 && ss.arena_slots >= (int32_t)(32 * 1.25),
+          "expected >= +25%% capacity uplift (got %d vs 32)", ss.arena_slots);
+
+    /* Warm 8 hot experts (e=0..7 on layer 0) -> must all route into hot pool [0..15] */
+    int32_t hot_ids[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+    TriPiExpertView views[16];
+    CHECK(tripi_stream_acquire_batch(st, 0, hot_ids, 8, 0, views) == 0, "acquire hot failed");
+    for (int i = 0; i < 8; i++) {
+        uint8_t exp_pat = (uint8_t)((0 * 31 + hot_ids[i] * 7 + 11) & 0xFF);
+        CHECK(views[i].slot_id >= 0 && views[i].slot_id < ds.hot_slots,
+              "hot expert %d routed to wrong pool slot %d", hot_ids[i], views[i].slot_id);
+        CHECK(views[i].gate != NULL && views[i].gate[0] == exp_pat && views[i].gate[HOT_B - 1] == exp_pat,
+              "hot expert %d payload mismatch", hot_ids[i]);
+    }
+    tripi_stream_release_batch(st, views, 8);
+
+    /* Flood compact/cold pool with 48 compact experts (> 32 cold_slots) across layers 0..2:
+     * must route into cold pool [16..47] and NEVER evict the 8 hot experts! */
+    for (int l = 0; l < 3; l++) {
+        int32_t cold_ids[16];
+        for (int i = 0; i < 16; i++) cold_ids[i] = 16 + i;
+        CHECK(tripi_stream_acquire_batch(st, l, cold_ids, 16, 0, views) == 0, "acquire cold failed");
+        for (int i = 0; i < 16; i++) {
+            uint8_t exp_pat = (uint8_t)((l * 31 + cold_ids[i] * 7 + 11) & 0xFF);
+            CHECK(views[i].slot_id >= ds.hot_slots && views[i].slot_id < ds.hot_slots + ds.cold_slots,
+                  "cold expert (%d,%d) routed to wrong pool slot %d", l, cold_ids[i], views[i].slot_id);
+            CHECK(views[i].gate != NULL && views[i].gate[0] == exp_pat && views[i].gate[COLD_B - 1] == exp_pat,
+                  "cold expert (%d,%d) payload mismatch", l, cold_ids[i]);
+        }
+        tripi_stream_release_batch(st, views, 16);
+    }
+
+    /* Verify all 8 hot experts are still 100% cache hits despite cold pool thrashing */
+    int n_hits = 0;
+    CHECK(tripi_stream_begin_batch(st, 0, hot_ids, 8, 0, views, &n_hits) == 0, "hot recheck failed");
+    CHECK(tripi_stream_wait_batch(st, views, 8) == 0, "hot wait failed");
+    tripi_stream_release_batch(st, views, 8);
+    CHECK(n_hits == 8, "cold-pool flood must NOT evict hot-pool experts (got %d/8 hits)", n_hits);
+
+    tripi_stream_get_dual_arena_stats(st, &ds);
+    CHECK(ds.hot_hits >= 8 && ds.hot_misses == 8 && ds.cold_misses == 48,
+          "unexpected dual stats: hh=%llu hm=%llu ch=%llu cm=%llu",
+          (unsigned long long)ds.hot_hits, (unsigned long long)ds.hot_misses,
+          (unsigned long long)ds.cold_hits, (unsigned long long)ds.cold_misses);
+
+    tripi_stream_destroy(st);
+    free(descs);
+    close(fd);
+}
+
+/* ----------------------------------------------------------------------------
+ * 14. Scan-resistant LFU: wide prefill (bypass_cache=1) must NOT inflate LFU
+ *     or age down hot decode experts across long prefills.
+ * ---------------------------------------------------------------------------- */
+static void test_scan_resistant_lfu_under_wide_prefill(void) {
+    const int NL = 2, NE = 32;
+    const uint32_t EXP_B = 4096u;
+    const int total_exps = NL * NE;
+
+    char tmpl[] = "/tmp/test_sp_scan_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0, "mkstemp failed");
+    unlink(tmpl);
+
+    uint8_t *buf = (uint8_t *)malloc(EXP_B);
+    TriPiExpertDesc *descs = (TriPiExpertDesc *)calloc((size_t)total_exps, sizeof(TriPiExpertDesc));
+    CHECK(buf != NULL && descs != NULL, "alloc failed");
+    for (int l = 0; l < NL; l++) {
+        for (int e = 0; e < NE; e++) {
+            int idx = l * NE + e;
+            memset(buf, (uint8_t)((l * 19 + e * 5 + 3) & 0xFF), EXP_B);
+            CHECK(pwrite(fd, buf, EXP_B, (off_t)idx * (off_t)EXP_B) == (ssize_t)EXP_B, "pwrite failed");
+            descs[idx].fd_gate = fd;
+            descs[idx].fd_up = -1;
+            descs[idx].fd_down = -1;
+            descs[idx].off_bundle = (uint64_t)idx * EXP_B;
+            descs[idx].aligned_bytes = EXP_B;
+            descs[idx].total_bytes = EXP_B;
+            descs[idx].off_gate = 0;
+            descs[idx].gate_bytes = EXP_B;
+            descs[idx].crc32c = tripi_crc32c(0, buf, EXP_B);
+            descs[idx].flags = TRIPI_EXP_FLAG_CONTIGUOUS;
+        }
+    }
+    free(buf);
+
+    /* 16-slot decode arena, 16-slot prefill staging ring */
+    TriPiStreamConfig scfg;
+    memset(&scfg, 0, sizeof(scfg));
+    scfg.n_layers = NL;
+    scfg.n_experts = NE;
+    scfg.max_expert_bytes = EXP_B;
+    scfg.cache_budget_bytes = 16ULL * EXP_B;
+    scfg.staging_bytes = 16ULL * EXP_B;
+    scfg.io_backend = TRIPI_STREAM_IO_PREAD_BUFFERED;
+    scfg.io_queue_depth = 8;
+    scfg.verify_crc32c = 1;
+    scfg.quarantine_pct = 0;
+
+    TriPiStreamStore *st = tripi_stream_create(&scfg);
+    CHECK(st != NULL, "create failed");
+    CHECK(tripi_stream_set_descs(st, descs, total_exps) == 0, "set_descs failed");
+    free(descs);
+
+    TriPiExpertView views[16];
+    /* Warm hot decode set (0..7) with 5 decode hits each (freq ~ 7) */
+    const int32_t hot[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+    for (int rep = 0; rep < 6; rep++) {
+        CHECK(tripi_stream_acquire_batch(st, 0, hot, 8, 0, views) == 0, "warm hot failed");
+        tripi_stream_release_batch(st, views, 8);
+    }
+    /* Warm cold decode set (8..15) with just 1 decode access (freq = 2) */
+    const int32_t cold[8] = { 8, 9, 10, 11, 12, 13, 14, 15 };
+    CHECK(tripi_stream_acquire_batch(st, 0, cold, 8, 0, views) == 0, "warm cold failed");
+    tripi_stream_release_batch(st, views, 8);
+
+    /* Simulate a long wide prefill scan (bypass_cache=1) that hits cold experts 8..15
+     * 30 times AND scans uncached experts 16..31 repeatedly.
+     * Scan-resistant LFU must NOT inflate cold experts' LFU above hot experts' LFU! */
+    const int32_t scan_uncached[16] = { 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31 };
+    for (int r = 0; r < 30; r++) {
+        CHECK(tripi_stream_acquire_batch(st, 0, cold, 8, 1, views) == 0, "scan cold failed");
+        tripi_stream_release_batch(st, views, 8);
+    }
+    for (int r = 0; r < 10; r++) {
+        CHECK(tripi_stream_acquire_batch(st, 0, scan_uncached, 16, 1, views) == 0, "scan uncached failed");
+        tripi_stream_release_batch(st, views, 16);
+    }
+
+    TriPiStreamDualArenaStats ds;
+    tripi_stream_get_dual_arena_stats(st, &ds);
+    CHECK(ds.scan_bypass_ops >= 30u * 8u + 10u * 16u,
+          "expected scan_bypass_ops >= 400, got %llu", (unsigned long long)ds.scan_bypass_ops);
+
+    /* Now introduce 8 new decode experts (layer 1, experts 0..7) to force 8 evictions:
+     * because scan_bypass did NOT inflate cold(8..15) or age down hot(0..7),
+     * all 8 evictions must come from cold(8..15) and hot(0..7) must remain 100% resident! */
+    CHECK(tripi_stream_acquire_batch(st, 1, hot, 8, 0, views) == 0, "new decode experts failed");
+    tripi_stream_release_batch(st, views, 8);
+
+    int n_hot_hits = 0;
+    CHECK(tripi_stream_begin_batch(st, 0, hot, 8, 0, views, &n_hot_hits) == 0, "recheck hot failed");
+    CHECK(tripi_stream_wait_batch(st, views, 8) == 0, "wait hot failed");
+    tripi_stream_release_batch(st, views, 8);
+    CHECK(n_hot_hits == 8, "hot decode experts must stay pinned after wide prefill (got %d/8 hits)", n_hot_hits);
+
+    tripi_stream_destroy(st);
+    close(fd);
+}
+
+static void test_dual_arena_oversubscribe_and_desc_bounds(void) {
+    /* 1. Oversubscribed 9-expert single batch against 8-slot hot/cold pools:
+     *    - With staging enabled: spills cleanly without deadlocking.
+     *    - With staging disabled and pools exhausted: returns -1 immediately without hanging.
+     * 2. Descriptor size bounds:
+     *    - Contiguous descriptor with aligned_bytes <= cold_stride but total_bytes > cold_stride
+     *      must route to hot pool (no compact-slot overflow).
+     *    - Descriptor exceeding slot_stride must be rejected by tripi_stream_set_descs(). */
+    const uint32_t hot_bytes  = 8192u;
+    const uint32_t cold_bytes = 4096u;
+    const int n_exp = 32;
+    char tmpl[] = "/tmp/tripi_dual_ov_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0, "mkstemp failed");
+    unlink(tmpl);
+
+    uint8_t *buf = (uint8_t *)calloc((size_t)n_exp, hot_bytes);
+    CHECK(buf != NULL, "calloc failed");
+    for (int e = 0; e < n_exp; e++) {
+        memset(buf + (size_t)e * hot_bytes, (uint8_t)(0x40 + e), hot_bytes);
+    }
+    CHECK(write(fd, buf, (size_t)n_exp * hot_bytes) == (ssize_t)((size_t)n_exp * hot_bytes), "write failed");
+    free(buf);
+
+    TriPiExpertDesc descs[32];
+    memset(descs, 0, sizeof(descs));
+    for (int e = 0; e < n_exp; e++) {
+        descs[e].fd_gate = fd;
+        descs[e].fd_up   = -1;
+        descs[e].fd_down = -1;
+        descs[e].off_bundle    = (uint64_t)e * hot_bytes;
+        descs[e].aligned_bytes = (e < 26) ? hot_bytes : cold_bytes;
+        descs[e].total_bytes   = (e < 26) ? hot_bytes : cold_bytes;
+        descs[e].off_gate = 0;
+        descs[e].gate_bytes = 256;
+        descs[e].off_up = 256;
+        descs[e].up_bytes = 256;
+        descs[e].off_down = 512;
+        descs[e].down_bytes = 256;
+        descs[e].flags = TRIPI_EXP_FLAG_CONTIGUOUS;
+    }
+
+    /* Case A: 8 hot slots + 8 cold slots + 16 staging slots -> 10 hot experts succeed via spill */
+    TriPiStreamConfig base;
+    memset(&base, 0, sizeof(base));
+    base.n_layers           = 1;
+    base.n_experts          = n_exp;
+    base.max_expert_bytes   = hot_bytes;
+    base.cache_budget_bytes = (uint64_t)(8u * hot_bytes + 8u * cold_bytes);
+    base.staging_bytes      = (uint64_t)(16u * hot_bytes);
+    base.io_backend         = TRIPI_STREAM_IO_PREAD_BUFFERED;
+    base.io_queue_depth     = 8;
+    base.quarantine_pct     = 0;
+
+    TriPiStreamDualArenaConfig dcfg;
+    memset(&dcfg, 0, sizeof(dcfg));
+    dcfg.base               = base;
+    dcfg.cold_expert_bytes  = cold_bytes;
+    dcfg.hot_budget_frac    = 0.67f;
+
+    TriPiStreamStore *st = tripi_stream_create_dual(&dcfg);
+    CHECK(st != NULL, "tripi_stream_create_dual (with staging) failed");
+
+    /* Oversized descriptor (> slot_stride) must be rejected cleanly */
+    TriPiExpertDesc bad[32];
+    memcpy(bad, descs, sizeof(descs));
+    bad[0].total_bytes = hot_bytes + 4096u;
+    CHECK(tripi_stream_set_descs(st, bad, n_exp) < 0, "oversized total_bytes must be rejected");
+
+    /* Inconsistent descriptor (aligned_bytes=4096, total_bytes=8192) must route to hot pool cleanly */
+    descs[26].aligned_bytes = cold_bytes;
+    descs[26].total_bytes   = hot_bytes;
+    CHECK(tripi_stream_set_descs(st, descs, n_exp) == 0, "set_descs failed");
+
+    int32_t batch10[10] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 26 };
+    TriPiExpertView views[26];
+    CHECK(tripi_stream_acquire_batch(st, 0, batch10, 10, 0, views) == 0,
+          "10-expert batch against 8-slot hot pool with staging spill must succeed without deadlock");
+    for (int i = 0; i < 10; i++) {
+        CHECK(views[i].gate[0] == (uint8_t)(0x40 + batch10[i]), "payload mismatch at %d", i);
+    }
+    tripi_stream_release_batch(st, views, 10);
+
+    /* Case B: 25 distinct hot experts > (8 hot + 16 staging = 24) -> must return -1 immediately without hanging */
+    int32_t batch25[25];
+    for (int i = 0; i < 25; i++) batch25[i] = i;
+    int rc_fail = tripi_stream_acquire_batch(st, 0, batch25, 25, 0, views);
+    CHECK(rc_fail < 0, "oversubscribed 25-expert batch exceeding hot+staging capacity must fail cleanly without deadlocking");
+    tripi_stream_destroy(st);
+    close(fd);
+}
+
 int main(void) {
     printf("Running W10 stream policy unit tests...\n");
     RUN_TEST(test_observer_transition_and_precision_recall);
@@ -1014,6 +1354,9 @@ int main(void) {
     RUN_TEST(test_pitfall3_route_invariance_under_prefetch_and_pressure);
     RUN_TEST(test_finding5_qwen4_mode4_storage_vs_high_hit);
     RUN_TEST(test_sync_stats_idempotent_pending_bytes);
+    RUN_TEST(test_dual_arena_capacity_and_routing);
+    RUN_TEST(test_scan_resistant_lfu_under_wide_prefill);
+    RUN_TEST(test_dual_arena_oversubscribe_and_desc_bounds);
 
     if (g_tests_failed == 0) {
         printf("ALL PASS (%d/%d tests)\n", g_tests_run, g_tests_run);

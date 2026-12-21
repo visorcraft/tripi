@@ -14,9 +14,12 @@ extern "C" {
 #endif
 
 typedef enum {
-    TRIPI_KV_F16  = 0,
-    TRIPI_KV_Q8_0 = 1,
-    TRIPI_KV_Q4_0 = 2
+    TRIPI_KV_F16      = 0,
+    TRIPI_KV_Q8_0     = 1,
+    TRIPI_KV_Q4_0     = 2,
+    TRIPI_KV_HAD4     = 3,
+    TRIPI_KV_HAD3     = 4,
+    TRIPI_KV_K8V4_HAD = 5
 } TriPiKvFormat;
 
 typedef struct {

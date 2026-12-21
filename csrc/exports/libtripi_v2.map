@@ -1,6 +1,9 @@
 {
     global:
         tripi_crc32c;
+        tripi_fwht_inplace;
+        tripi_kv_had_*;
+        tripi_kv_hybrid_*;
         tripi_stream_*;
         tripi_v2_*;
     local:

@@ -15,6 +15,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "tripi_ideogram4.h"
+#include "tripi_arm_bfmmla.h"
 #include "tripi_json.h"
 #include "tripi_png.h"
 
@@ -39,6 +40,12 @@
 #define TRIPI_I4_HAS_NEON 1
 #else
 #define TRIPI_I4_HAS_NEON 0
+#endif
+
+#ifdef __ARM_FEATURE_BF16_VECTOR_ARITHMETIC
+#define TRIPI_I4_HAS_BFMMLA 1
+#else
+#define TRIPI_I4_HAS_BFMMLA 0
 #endif
 
 /* =========================================================================
@@ -174,6 +181,175 @@ static int i4_auto_threads(int req) {
     if (n < 1) n = 1;
     if (n > 8) n = 8;
     return (int)n;
+}
+
+static inline bool i4_fp32_ref_enabled(void) {
+    const char *v = getenv("TRIPI_I4_FP32_REF");
+    return (v && v[0] == '1' && v[1] == '\0');
+}
+
+/* =========================================================================
+ * 2b. Persistent Thread Pool (I4ThreadPool)
+ * ========================================================================= */
+
+typedef void (*I4PoolFn)(int tid, int n_workers, void *ctx);
+
+typedef struct I4ThreadPool I4ThreadPool;
+
+typedef struct {
+    I4ThreadPool *pool;
+    int           tid;
+} I4PoolWorkerArg;
+
+struct I4ThreadPool {
+    int              n_threads;      /* total workers including caller (tid=0) */
+    int              n_spawned;      /* background pthreads (tid = 1..n_spawned) */
+    pthread_t       *threads;
+    I4PoolWorkerArg *args;
+    pthread_mutex_t  dispatch_mu;
+    pthread_mutex_t  mu;
+    pthread_cond_t   cv_work;
+    pthread_cond_t   cv_done;
+    uint64_t         gen;
+    int              done_count;
+    bool             shutdown;
+    I4PoolFn         fn;
+    void            *ctx;
+    int              cur_n_workers;
+};
+
+static void *i4_pool_worker_main(void *arg) {
+    I4PoolWorkerArg *wa = (I4PoolWorkerArg *)arg;
+    I4ThreadPool *p = wa->pool;
+    int tid = wa->tid;
+    uint64_t my_gen = 0;
+
+    pthread_mutex_lock(&p->mu);
+    for (;;) {
+        while (!p->shutdown && p->gen == my_gen) {
+            pthread_cond_wait(&p->cv_work, &p->mu);
+        }
+        if (p->shutdown) break;
+        my_gen = p->gen;
+        int n_workers = p->cur_n_workers;
+        I4PoolFn fn = p->fn;
+        void *ctx = p->ctx;
+        pthread_mutex_unlock(&p->mu);
+
+        if (tid < n_workers && fn) {
+            fn(tid, n_workers, ctx);
+        }
+
+        pthread_mutex_lock(&p->mu);
+        p->done_count++;
+        if (p->done_count >= p->n_spawned) {
+            pthread_cond_signal(&p->cv_done);
+        }
+    }
+    pthread_mutex_unlock(&p->mu);
+    return NULL;
+}
+
+static void i4_pool_destroy(I4ThreadPool *p) {
+    if (!p) return;
+    if (p->n_spawned > 0) {
+        pthread_mutex_lock(&p->mu);
+        p->shutdown = true;
+        pthread_cond_broadcast(&p->cv_work);
+        pthread_mutex_unlock(&p->mu);
+        for (int i = 0; i < p->n_spawned; i++) {
+            pthread_join(p->threads[i], NULL);
+        }
+    }
+    free(p->threads);
+    free(p->args);
+    pthread_cond_destroy(&p->cv_done);
+    pthread_cond_destroy(&p->cv_work);
+    pthread_mutex_destroy(&p->mu);
+    pthread_mutex_destroy(&p->dispatch_mu);
+    free(p);
+}
+
+static I4ThreadPool *i4_pool_create(int n_threads) {
+    if (n_threads <= 1) return NULL;
+    if (n_threads > 64) n_threads = 64;
+    I4ThreadPool *p = (I4ThreadPool *)calloc(1, sizeof(*p));
+    if (!p) return NULL;
+    if (pthread_mutex_init(&p->dispatch_mu, NULL) != 0) {
+        free(p);
+        return NULL;
+    }
+    if (pthread_mutex_init(&p->mu, NULL) != 0) {
+        pthread_mutex_destroy(&p->dispatch_mu);
+        free(p);
+        return NULL;
+    }
+    if (pthread_cond_init(&p->cv_work, NULL) != 0) {
+        pthread_mutex_destroy(&p->mu);
+        pthread_mutex_destroy(&p->dispatch_mu);
+        free(p);
+        return NULL;
+    }
+    if (pthread_cond_init(&p->cv_done, NULL) != 0) {
+        pthread_cond_destroy(&p->cv_work);
+        pthread_mutex_destroy(&p->mu);
+        pthread_mutex_destroy(&p->dispatch_mu);
+        free(p);
+        return NULL;
+    }
+    int bg = n_threads - 1;
+    p->threads = (pthread_t *)calloc((size_t)bg, sizeof(pthread_t));
+    p->args    = (I4PoolWorkerArg *)calloc((size_t)bg, sizeof(I4PoolWorkerArg));
+    if (!p->threads || !p->args) {
+        i4_pool_destroy(p);
+        return NULL;
+    }
+    for (int i = 0; i < bg; i++) {
+        p->args[i].pool = p;
+        p->args[i].tid  = i + 1;
+        if (pthread_create(&p->threads[i], NULL, i4_pool_worker_main, &p->args[i]) != 0) {
+            break;
+        }
+        p->n_spawned = i + 1;
+    }
+    if (p->n_spawned == 0) {
+        i4_pool_destroy(p);
+        return NULL;
+    }
+    p->n_threads = p->n_spawned + 1;
+    return p;
+}
+
+static void i4_pool_run(I4ThreadPool *p, int req_workers, I4PoolFn fn, void *ctx) {
+    if (!fn) return;
+    if (!p || p->n_spawned == 0 || req_workers <= 1) {
+        fn(0, 1, ctx);
+        return;
+    }
+    int nw = req_workers;
+    if (nw > p->n_threads) nw = p->n_threads;
+    if (nw <= 1) {
+        fn(0, 1, ctx);
+        return;
+    }
+    pthread_mutex_lock(&p->dispatch_mu);
+    pthread_mutex_lock(&p->mu);
+    p->fn            = fn;
+    p->ctx           = ctx;
+    p->cur_n_workers = nw;
+    p->done_count    = 0;
+    p->gen++;
+    pthread_cond_broadcast(&p->cv_work);
+    pthread_mutex_unlock(&p->mu);
+
+    fn(0, nw, ctx);
+
+    pthread_mutex_lock(&p->mu);
+    while (p->done_count < p->n_spawned) {
+        pthread_cond_wait(&p->cv_done, &p->mu);
+    }
+    pthread_mutex_unlock(&p->mu);
+    pthread_mutex_unlock(&p->dispatch_mu);
 }
 
 /* SplitMix64 + Box-Muller deterministic Gaussian PRNG. */
@@ -900,12 +1076,35 @@ static void i4_linear_dequant_row(const I4Linear *lin, int r, float *row_buf) {
             const uint8_t *packed = (const uint8_t *)lin->weight;
             const float *lut = lin->quant_map ? lin->quant_map : TRIPI_I4_NF4_LUT;
             int bs = lin->blocksize > 0 ? lin->blocksize : 64;
-            for (int c = 0; c < K; c++) {
-                size_t idx = row_off + (size_t)c;
-                uint8_t byte = packed[idx >> 1];
-                uint8_t q = (idx & 1u) ? (byte & 0x0Fu) : ((byte >> 4) & 0x0Fu);
-                float s = lin->absmax ? lin->absmax[idx / (size_t)bs] : 1.0f;
-                row_buf[c] = lut[q] * s;
+            size_t idx = row_off;
+            size_t blk = idx / (size_t)bs;
+            int blk_rem = bs - (int)(idx % (size_t)bs);
+            int c = 0;
+            while (c < K) {
+                int chunk = K - c;
+                if (chunk > blk_rem) chunk = blk_rem;
+                float s = lin->absmax ? lin->absmax[blk] : 1.0f;
+                float sl[16];
+                for (int q = 0; q < 16; q++) sl[q] = lut[q] * s;
+                int end = c + chunk;
+                if ((idx & 1u) && c < end) {
+                    uint8_t byte = packed[idx >> 1];
+                    row_buf[c++] = sl[byte & 0x0Fu];
+                    idx++;
+                }
+                const uint8_t *bp = packed + (idx >> 1);
+                for (; c + 2 <= end; c += 2, idx += 2, bp++) {
+                    uint8_t byte = *bp;
+                    row_buf[c]     = sl[(byte >> 4) & 0x0Fu];
+                    row_buf[c + 1] = sl[byte & 0x0Fu];
+                }
+                if (c < end) {
+                    uint8_t byte = packed[idx >> 1];
+                    row_buf[c++] = sl[(byte >> 4) & 0x0Fu];
+                    idx++;
+                }
+                blk++;
+                blk_rem = bs;
             }
             break;
         }
@@ -948,31 +1147,464 @@ static void i4_linear_dequant_row(const I4Linear *lin, int r, float *row_buf) {
     }
 }
 
+#if TRIPI_I4_HAS_BFMMLA
+static void i4_linear_dequant_row_bf16(const I4Linear *lin, int r, bfloat16_t *dst, int k_pad) {
+    int K = lin->in_features;
+    size_t row_off = (size_t)r * (size_t)K;
+    switch (lin->dtype) {
+        case TRIPI_I4_DTYPE_F32: {
+            const float *src = (const float *)lin->weight + row_off;
+            int c = 0;
+            for (; c + 4 <= K; c += 4) {
+                vst1_bf16(dst + c, vcvt_bf16_f32(vld1q_f32(src + c)));
+            }
+            for (; c < K; c++) {
+                float t[4] = { src[c], 0.0f, 0.0f, 0.0f };
+                bfloat16_t bt[4];
+                vst1_bf16(bt, vcvt_bf16_f32(vld1q_f32(t)));
+                dst[c] = bt[0];
+            }
+            break;
+        }
+        case TRIPI_I4_DTYPE_BF16:
+            memcpy(dst, (const uint16_t *)lin->weight + row_off, (size_t)K * sizeof(bfloat16_t));
+            break;
+        case TRIPI_I4_DTYPE_F16: {
+            const uint16_t *w = (const uint16_t *)lin->weight + row_off;
+            int c = 0;
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
+            for (; c + 4 <= K; c += 4) {
+                float32x4_t fv = vcvt_f32_f16(vld1_f16((const __fp16 *)(w + c)));
+                vst1_bf16(dst + c, vcvt_bf16_f32(fv));
+            }
+#else
+            for (; c + 4 <= K; c += 4) {
+                float t[4] = {
+                    tripi_i4_f16_to_f32(w[c + 0]), tripi_i4_f16_to_f32(w[c + 1]),
+                    tripi_i4_f16_to_f32(w[c + 2]), tripi_i4_f16_to_f32(w[c + 3])
+                };
+                vst1_bf16(dst + c, vcvt_bf16_f32(vld1q_f32(t)));
+            }
+#endif
+            for (; c < K; c++) {
+                float t[4] = { tripi_i4_f16_to_f32(w[c]), 0.0f, 0.0f, 0.0f };
+                bfloat16_t bt[4];
+                vst1_bf16(bt, vcvt_bf16_f32(vld1q_f32(t)));
+                dst[c] = bt[0];
+            }
+            break;
+        }
+        case TRIPI_I4_DTYPE_FP8_E4M3: {
+            pthread_once(&g_fp8_lut_once, i4_init_fp8_lut);
+            const uint8_t *w = (const uint8_t *)lin->weight + row_off;
+            float s = lin->row_scale ? lin->row_scale[r] : 1.0f;
+            float32x4_t vs = vdupq_n_f32(s);
+            int c = 0;
+            for (; c + 4 <= K; c += 4) {
+                float t[4] = {
+                    g_fp8_e4m3fn_lut[w[c + 0]], g_fp8_e4m3fn_lut[w[c + 1]],
+                    g_fp8_e4m3fn_lut[w[c + 2]], g_fp8_e4m3fn_lut[w[c + 3]]
+                };
+                vst1_bf16(dst + c, vcvt_bf16_f32(vmulq_f32(vld1q_f32(t), vs)));
+            }
+            for (; c < K; c++) {
+                float t[4] = { g_fp8_e4m3fn_lut[w[c]] * s, 0.0f, 0.0f, 0.0f };
+                bfloat16_t bt[4];
+                vst1_bf16(bt, vcvt_bf16_f32(vld1q_f32(t)));
+                dst[c] = bt[0];
+            }
+            break;
+        }
+        case TRIPI_I4_DTYPE_NF4: {
+            const uint8_t *packed = (const uint8_t *)lin->weight;
+            const float *lut = lin->quant_map ? lin->quant_map : TRIPI_I4_NF4_LUT;
+            int bs = lin->blocksize > 0 ? lin->blocksize : 64;
+            size_t idx = row_off;
+            size_t blk = idx / (size_t)bs;
+            int blk_rem = bs - (int)(idx % (size_t)bs);
+            float32x4_t l0 = vld1q_f32(lut + 0);
+            float32x4_t l1 = vld1q_f32(lut + 4);
+            float32x4_t l2 = vld1q_f32(lut + 8);
+            float32x4_t l3 = vld1q_f32(lut + 12);
+            int c = 0;
+            while (c < K) {
+                int chunk = K - c;
+                if (chunk > blk_rem) chunk = blk_rem;
+                float s = lin->absmax ? lin->absmax[blk] : 1.0f;
+                bfloat16_t bf_lut[16];
+                vst1_bf16(bf_lut +  0, vcvt_bf16_f32(vmulq_n_f32(l0, s)));
+                vst1_bf16(bf_lut +  4, vcvt_bf16_f32(vmulq_n_f32(l1, s)));
+                vst1_bf16(bf_lut +  8, vcvt_bf16_f32(vmulq_n_f32(l2, s)));
+                vst1_bf16(bf_lut + 12, vcvt_bf16_f32(vmulq_n_f32(l3, s)));
+                int end = c + chunk;
+                if ((idx & 1u) && c < end) {
+                    uint8_t byte = packed[idx >> 1];
+                    dst[c++] = bf_lut[byte & 0x0Fu];
+                    idx++;
+                }
+                const uint8_t *bp = packed + (idx >> 1);
+                for (; c + 2 <= end; c += 2, idx += 2, bp++) {
+                    uint8_t byte = *bp;
+                    dst[c]     = bf_lut[(byte >> 4) & 0x0Fu];
+                    dst[c + 1] = bf_lut[byte & 0x0Fu];
+                }
+                if (c < end) {
+                    uint8_t byte = packed[idx >> 1];
+                    dst[c++] = bf_lut[(byte >> 4) & 0x0Fu];
+                    idx++;
+                }
+                blk++;
+                blk_rem = bs;
+            }
+            break;
+        }
+        case TRIPI_I4_DTYPE_Q8_0: {
+            const uint8_t *base = (const uint8_t *)lin->weight;
+            size_t blocks_per_row = ((size_t)K + 31u) / 32u;
+            const uint8_t *rb = base + (size_t)r * blocks_per_row * 34u;
+            for (size_t b = 0; b < blocks_per_row; b++) {
+                uint16_t d_bits;
+                memcpy(&d_bits, rb + b * 34u, 2);
+                float d = tripi_i4_f16_to_f32(d_bits);
+                const int8_t *qs = (const int8_t *)(rb + b * 34u + 2u);
+                int base_c = (int)(b * 32u);
+                int lim = base_c + 32 <= K ? 32 : (K - base_c);
+                float32x4_t vd = vdupq_n_f32(d);
+                int j = 0;
+                for (; j + 4 <= lim; j += 4) {
+                    float t[4] = { (float)qs[j + 0], (float)qs[j + 1], (float)qs[j + 2], (float)qs[j + 3] };
+                    vst1_bf16(dst + base_c + j, vcvt_bf16_f32(vmulq_f32(vld1q_f32(t), vd)));
+                }
+                for (; j < lim; j++) {
+                    float t[4] = { (float)qs[j] * d, 0.0f, 0.0f, 0.0f };
+                    bfloat16_t bt[4];
+                    vst1_bf16(bt, vcvt_bf16_f32(vld1q_f32(t)));
+                    dst[base_c + j] = bt[0];
+                }
+            }
+            break;
+        }
+        case TRIPI_I4_DTYPE_Q4_0: {
+            const uint8_t *base = (const uint8_t *)lin->weight;
+            size_t blocks_per_row = ((size_t)K + 31u) / 32u;
+            const uint8_t *rb = base + (size_t)r * blocks_per_row * 18u;
+            for (size_t b = 0; b < blocks_per_row; b++) {
+                uint16_t d_bits;
+                memcpy(&d_bits, rb + b * 18u, 2);
+                float d = tripi_i4_f16_to_f32(d_bits);
+                const uint8_t *qs = rb + b * 18u + 2u;
+                int base_c = (int)(b * 32u);
+                float tmp[32];
+                for (int j = 0; j < 16; j++) {
+                    tmp[j]      = (float)((int)(qs[j] & 0x0Fu) - 8) * d;
+                    tmp[j + 16] = (float)((int)((qs[j] >> 4) & 0x0Fu) - 8) * d;
+                }
+                int lim = base_c + 32 <= K ? 32 : (K - base_c);
+                int j = 0;
+                for (; j + 4 <= lim; j += 4) {
+                    vst1_bf16(dst + base_c + j, vcvt_bf16_f32(vld1q_f32(tmp + j)));
+                }
+                for (; j < lim; j++) {
+                    float t[4] = { tmp[j], 0.0f, 0.0f, 0.0f };
+                    bfloat16_t bt[4];
+                    vst1_bf16(bt, vcvt_bf16_f32(vld1q_f32(t)));
+                    dst[base_c + j] = bt[0];
+                }
+            }
+            break;
+        }
+    }
+    if (k_pad > K) {
+        memset(dst + K, 0, (size_t)(k_pad - K) * sizeof(bfloat16_t));
+    }
+}
+
+static void i4_pack_x_to_bf16_pairs(
+    const float *x,
+    int M,
+    int K,
+    int k_pad,
+    bfloat16_t *x_pairs_all
+) {
+    int nk4 = k_pad / 4;
+    int n_mtiles = (M + 7) / 8;
+    size_t tile_stride = (size_t)4u * (size_t)nk4 * 8u;
+    bfloat16x4_t z4 = vcvt_bf16_f32(vdupq_n_f32(0.0f));
+    for (int mt = 0; mt < n_mtiles; mt++) {
+        int m_base = mt * 8;
+        int mc = M - m_base;
+        if (mc > 8) mc = 8;
+        int mpairs = (mc + 1) / 2;
+        bfloat16_t *xp_tile = x_pairs_all + (size_t)mt * tile_stride;
+        for (int p = 0; p < mpairs; p++) {
+            int m0 = m_base + p * 2;
+            int m1 = m0 + 1;
+            const float *x0 = x + (size_t)m0 * (size_t)K;
+            const float *x1 = (m1 < M) ? (x + (size_t)m1 * (size_t)K) : NULL;
+            bfloat16_t *dst = xp_tile + (size_t)p * (size_t)nk4 * 8u;
+            int g = 0;
+            for (; g * 4 + 4 <= K; g++) {
+                int k0 = g * 4;
+                bfloat16x4_t b0 = vcvt_bf16_f32(vld1q_f32(x0 + k0));
+                bfloat16x4_t b1 = x1 ? vcvt_bf16_f32(vld1q_f32(x1 + k0)) : z4;
+                vst1q_bf16(dst + (size_t)g * 8u, vcombine_bf16(b0, b1));
+            }
+            for (; g < nk4; g++) {
+                int k0 = g * 4;
+                float t0[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                float t1[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                for (int j = 0; j < 4 && k0 + j < K; j++) {
+                    t0[j] = x0[k0 + j];
+                    if (x1) t1[j] = x1[k0 + j];
+                }
+                bfloat16x4_t b0 = vcvt_bf16_f32(vld1q_f32(t0));
+                bfloat16x4_t b1 = vcvt_bf16_f32(vld1q_f32(t1));
+                vst1q_bf16(dst + (size_t)g * 8u, vcombine_bf16(b0, b1));
+            }
+        }
+    }
+}
+
+typedef struct {
+    const I4Linear   *lin;
+    const bfloat16_t *x_pairs_all;
+    float            *y;
+    int               M;
+    int               k_pad;
+    int               errs[64];
+} I4LinearBf16Ctx;
+
+static void i4_linear_bf16_worker_fn(int tid, int n_workers, void *arg) {
+    I4LinearBf16Ctx *ctx = (I4LinearBf16Ctx *)arg;
+    const I4Linear *lin = ctx->lin;
+    int N = lin->out_features;
+    int M = ctx->M;
+    int k_pad = ctx->k_pad;
+    int nk4 = k_pad / 4;
+    int n_mtiles = (M + 7) / 8;
+    size_t tile_stride = (size_t)4u * (size_t)nk4 * 8u;
+
+    int base = N / n_workers;
+    int rem_w = N % n_workers;
+    int r_start = tid * base + (tid < rem_w ? tid : rem_w);
+    int r_end = r_start + base + (tid < rem_w ? 1 : 0);
+    if (r_start >= r_end) return;
+
+    bfloat16_t *w_scratch = (bfloat16_t *)i4_alloc64((size_t)4u * (size_t)k_pad * sizeof(bfloat16_t));
+    if (!w_scratch) {
+        ctx->errs[tid] = -1;
+        return;
+    }
+    bfloat16_t *wb0 = w_scratch + (size_t)0 * (size_t)k_pad;
+    bfloat16_t *wb1 = w_scratch + (size_t)1 * (size_t)k_pad;
+    bfloat16_t *wb2 = w_scratch + (size_t)2 * (size_t)k_pad;
+    bfloat16_t *wb3 = w_scratch + (size_t)3 * (size_t)k_pad;
+
+    int r = r_start;
+    for (; r + 4 <= r_end; r += 4) {
+        i4_linear_dequant_row_bf16(lin, r + 0, wb0, k_pad);
+        i4_linear_dequant_row_bf16(lin, r + 1, wb1, k_pad);
+        i4_linear_dequant_row_bf16(lin, r + 2, wb2, k_pad);
+        i4_linear_dequant_row_bf16(lin, r + 3, wb3, k_pad);
+        float b0 = lin->bias ? lin->bias[r + 0] : 0.0f;
+        float b1 = lin->bias ? lin->bias[r + 1] : 0.0f;
+        float b2 = lin->bias ? lin->bias[r + 2] : 0.0f;
+        float b3 = lin->bias ? lin->bias[r + 3] : 0.0f;
+        for (int mt = 0; mt < n_mtiles; mt++) {
+            int m_base = mt * 8;
+            int mc = M - m_base;
+            if (mc > 8) mc = 8;
+            int mpairs = (mc + 1) / 2;
+            float o0[8], o1[8], o2[8], o3[8];
+            tripi_bfmmla_4rows_m8(wb0, wb1, wb2, wb3,
+                                  ctx->x_pairs_all + (size_t)mt * tile_stride,
+                                  nk4, mpairs, o0, o1, o2, o3);
+            for (int m = 0; m < mc; m++) {
+                float *ym = ctx->y + (size_t)(m_base + m) * (size_t)N + (size_t)r;
+                ym[0] = o0[m] + b0;
+                ym[1] = o1[m] + b1;
+                ym[2] = o2[m] + b2;
+                ym[3] = o3[m] + b3;
+            }
+        }
+    }
+    if (r < r_end) {
+        int rem = r_end - r;
+        bfloat16_t *wbs[4] = { wb0, wb1, wb2, wb3 };
+        for (int j = 0; j < rem; j++) {
+            i4_linear_dequant_row_bf16(lin, r + j, wbs[j], k_pad);
+        }
+        const bfloat16_t *p1 = (rem > 1) ? wb1 : wb0;
+        const bfloat16_t *p2 = (rem > 2) ? wb2 : wb0;
+        for (int mt = 0; mt < n_mtiles; mt++) {
+            int m_base = mt * 8;
+            int mc = M - m_base;
+            if (mc > 8) mc = 8;
+            int mpairs = (mc + 1) / 2;
+            float o0[8], o1[8], o2[8], o3[8];
+            tripi_bfmmla_4rows_m8(wb0, p1, p2, wb0,
+                                  ctx->x_pairs_all + (size_t)mt * tile_stride,
+                                  nk4, mpairs, o0, o1, o2, o3);
+            float *outs[3] = { o0, o1, o2 };
+            for (int m = 0; m < mc; m++) {
+                float *ym = ctx->y + (size_t)(m_base + m) * (size_t)N + (size_t)r;
+                for (int j = 0; j < rem; j++) {
+                    float bj = lin->bias ? lin->bias[r + j] : 0.0f;
+                    ym[j] = outs[j][m] + bj;
+                }
+            }
+        }
+    }
+    free(w_scratch);
+}
+#endif /* TRIPI_I4_HAS_BFMMLA */
+
+static inline void i4_dot_4x4_f32(
+    const float *w0, const float *w1, const float *w2, const float *w3,
+    const float *x0, const float *x1, const float *x2, const float *x3,
+    int K,
+    float out[4][4]
+) {
+#if TRIPI_I4_HAS_NEON
+    float32x4_t c00 = vdupq_n_f32(0.0f), c01 = vdupq_n_f32(0.0f), c02 = vdupq_n_f32(0.0f), c03 = vdupq_n_f32(0.0f);
+    float32x4_t c10 = vdupq_n_f32(0.0f), c11 = vdupq_n_f32(0.0f), c12 = vdupq_n_f32(0.0f), c13 = vdupq_n_f32(0.0f);
+    float32x4_t c20 = vdupq_n_f32(0.0f), c21 = vdupq_n_f32(0.0f), c22 = vdupq_n_f32(0.0f), c23 = vdupq_n_f32(0.0f);
+    float32x4_t c30 = vdupq_n_f32(0.0f), c31 = vdupq_n_f32(0.0f), c32 = vdupq_n_f32(0.0f), c33 = vdupq_n_f32(0.0f);
+    int k = 0;
+    for (; k + 4 <= K; k += 4) {
+        float32x4_t vx0 = vld1q_f32(x0 + k);
+        float32x4_t vx1 = vld1q_f32(x1 + k);
+        float32x4_t vx2 = vld1q_f32(x2 + k);
+        float32x4_t vx3 = vld1q_f32(x3 + k);
+        float32x4_t vw0 = vld1q_f32(w0 + k);
+        c00 = vfmaq_f32(c00, vw0, vx0); c01 = vfmaq_f32(c01, vw0, vx1);
+        c02 = vfmaq_f32(c02, vw0, vx2); c03 = vfmaq_f32(c03, vw0, vx3);
+        float32x4_t vw1 = vld1q_f32(w1 + k);
+        c10 = vfmaq_f32(c10, vw1, vx0); c11 = vfmaq_f32(c11, vw1, vx1);
+        c12 = vfmaq_f32(c12, vw1, vx2); c13 = vfmaq_f32(c13, vw1, vx3);
+        float32x4_t vw2 = vld1q_f32(w2 + k);
+        c20 = vfmaq_f32(c20, vw2, vx0); c21 = vfmaq_f32(c21, vw2, vx1);
+        c22 = vfmaq_f32(c22, vw2, vx2); c23 = vfmaq_f32(c23, vw2, vx3);
+        float32x4_t vw3 = vld1q_f32(w3 + k);
+        c30 = vfmaq_f32(c30, vw3, vx0); c31 = vfmaq_f32(c31, vw3, vx1);
+        c32 = vfmaq_f32(c32, vw3, vx2); c33 = vfmaq_f32(c33, vw3, vx3);
+    }
+    out[0][0] = vaddvq_f32(c00); out[0][1] = vaddvq_f32(c01); out[0][2] = vaddvq_f32(c02); out[0][3] = vaddvq_f32(c03);
+    out[1][0] = vaddvq_f32(c10); out[1][1] = vaddvq_f32(c11); out[1][2] = vaddvq_f32(c12); out[1][3] = vaddvq_f32(c13);
+    out[2][0] = vaddvq_f32(c20); out[2][1] = vaddvq_f32(c21); out[2][2] = vaddvq_f32(c22); out[2][3] = vaddvq_f32(c23);
+    out[3][0] = vaddvq_f32(c30); out[3][1] = vaddvq_f32(c31); out[3][2] = vaddvq_f32(c32); out[3][3] = vaddvq_f32(c33);
+    for (; k < K; k++) {
+        float a0 = w0[k], a1 = w1[k], a2 = w2[k], a3 = w3[k];
+        float b0 = x0[k], b1 = x1[k], b2 = x2[k], b3 = x3[k];
+        out[0][0] += a0 * b0; out[0][1] += a0 * b1; out[0][2] += a0 * b2; out[0][3] += a0 * b3;
+        out[1][0] += a1 * b0; out[1][1] += a1 * b1; out[1][2] += a1 * b2; out[1][3] += a1 * b3;
+        out[2][0] += a2 * b0; out[2][1] += a2 * b1; out[2][2] += a2 * b2; out[2][3] += a2 * b3;
+        out[3][0] += a3 * b0; out[3][1] += a3 * b1; out[3][2] += a3 * b2; out[3][3] += a3 * b3;
+    }
+#else
+    float c00 = 0.0f, c01 = 0.0f, c02 = 0.0f, c03 = 0.0f;
+    float c10 = 0.0f, c11 = 0.0f, c12 = 0.0f, c13 = 0.0f;
+    float c20 = 0.0f, c21 = 0.0f, c22 = 0.0f, c23 = 0.0f;
+    float c30 = 0.0f, c31 = 0.0f, c32 = 0.0f, c33 = 0.0f;
+    for (int k = 0; k < K; k++) {
+        float a0 = w0[k], a1 = w1[k], a2 = w2[k], a3 = w3[k];
+        float b0 = x0[k], b1 = x1[k], b2 = x2[k], b3 = x3[k];
+        c00 += a0 * b0; c01 += a0 * b1; c02 += a0 * b2; c03 += a0 * b3;
+        c10 += a1 * b0; c11 += a1 * b1; c12 += a1 * b2; c13 += a1 * b3;
+        c20 += a2 * b0; c21 += a2 * b1; c22 += a2 * b2; c23 += a2 * b3;
+        c30 += a3 * b0; c31 += a3 * b1; c32 += a3 * b2; c33 += a3 * b3;
+    }
+    out[0][0] = c00; out[0][1] = c01; out[0][2] = c02; out[0][3] = c03;
+    out[1][0] = c10; out[1][1] = c11; out[1][2] = c12; out[1][3] = c13;
+    out[2][0] = c20; out[2][1] = c21; out[2][2] = c22; out[2][3] = c23;
+    out[3][0] = c30; out[3][1] = c31; out[3][2] = c32; out[3][3] = c33;
+#endif
+}
+
 typedef struct {
     const I4Linear *lin;
     const float    *x;
     float          *y;
     int             M;
-    int             r_start;
-    int             r_end;
-    int             err;
-} I4LinearJob;
+    bool            use_tiled_4x4;
+    int             errs[64];
+} I4LinearF32Ctx;
 
-static void *i4_linear_worker(void *arg) {
-    I4LinearJob *job = (I4LinearJob *)arg;
-    const I4Linear *lin = job->lin;
+static void i4_linear_f32_worker_fn(int tid, int n_workers, void *arg) {
+    I4LinearF32Ctx *ctx = (I4LinearF32Ctx *)arg;
+    const I4Linear *lin = ctx->lin;
     int K = lin->in_features;
     int N = lin->out_features;
-    int M = job->M;
+    int M = ctx->M;
+
+    int base = N / n_workers;
+    int rem_w = N % n_workers;
+    int r_start = tid * base + (tid < rem_w ? tid : rem_w);
+    int r_end = r_start + base + (tid < rem_w ? 1 : 0);
+    if (r_start >= r_end) return;
+
+    int n_scratch_rows = (ctx->use_tiled_4x4 && M >= 4) ? 4 : 1;
     float *row_buf = NULL;
     if (lin->dtype != TRIPI_I4_DTYPE_F32) {
-        row_buf = (float *)i4_alloc64((size_t)K * sizeof(float));
+        row_buf = (float *)i4_alloc64((size_t)n_scratch_rows * (size_t)K * sizeof(float));
         if (!row_buf) {
-            job->err = -1;
-            return NULL;
+            ctx->errs[tid] = -1;
+            return;
         }
     }
-    for (int r = job->r_start; r < job->r_end; r++) {
+
+    int r = r_start;
+    if (ctx->use_tiled_4x4 && M >= 4) {
+        for (; r + 4 <= r_end; r += 4) {
+            const float *w0, *w1, *w2, *w3;
+            if (lin->dtype == TRIPI_I4_DTYPE_F32) {
+                const float *wf = (const float *)lin->weight;
+                w0 = wf + (size_t)(r + 0) * (size_t)K;
+                w1 = wf + (size_t)(r + 1) * (size_t)K;
+                w2 = wf + (size_t)(r + 2) * (size_t)K;
+                w3 = wf + (size_t)(r + 3) * (size_t)K;
+            } else {
+                float *b0 = row_buf + (size_t)0 * (size_t)K;
+                float *b1 = row_buf + (size_t)1 * (size_t)K;
+                float *b2 = row_buf + (size_t)2 * (size_t)K;
+                float *b3 = row_buf + (size_t)3 * (size_t)K;
+                i4_linear_dequant_row(lin, r + 0, b0);
+                i4_linear_dequant_row(lin, r + 1, b1);
+                i4_linear_dequant_row(lin, r + 2, b2);
+                i4_linear_dequant_row(lin, r + 3, b3);
+                w0 = b0; w1 = b1; w2 = b2; w3 = b3;
+            }
+            float b0 = lin->bias ? lin->bias[r + 0] : 0.0f;
+            float b1 = lin->bias ? lin->bias[r + 1] : 0.0f;
+            float b2 = lin->bias ? lin->bias[r + 2] : 0.0f;
+            float b3 = lin->bias ? lin->bias[r + 3] : 0.0f;
+            int m = 0;
+            for (; m + 4 <= M; m += 4) {
+                const float *x0 = ctx->x + (size_t)(m + 0) * (size_t)K;
+                const float *x1 = ctx->x + (size_t)(m + 1) * (size_t)K;
+                const float *x2 = ctx->x + (size_t)(m + 2) * (size_t)K;
+                const float *x3 = ctx->x + (size_t)(m + 3) * (size_t)K;
+                float tile[4][4];
+                i4_dot_4x4_f32(w0, w1, w2, w3, x0, x1, x2, x3, K, tile);
+                for (int j = 0; j < 4; j++) {
+                    float *ym = ctx->y + (size_t)(m + j) * (size_t)N + (size_t)r;
+                    ym[0] = tile[0][j] + b0;
+                    ym[1] = tile[1][j] + b1;
+                    ym[2] = tile[2][j] + b2;
+                    ym[3] = tile[3][j] + b3;
+                }
+            }
+            for (; m < M; m++) {
+                const float *xm = ctx->x + (size_t)m * (size_t)K;
+                float *ym = ctx->y + (size_t)m * (size_t)N + (size_t)r;
+                ym[0] = i4_dot_f32(xm, w0, K) + b0;
+                ym[1] = i4_dot_f32(xm, w1, K) + b1;
+                ym[2] = i4_dot_f32(xm, w2, K) + b2;
+                ym[3] = i4_dot_f32(xm, w3, K) + b3;
+            }
+        }
+    }
+    for (; r < r_end; r++) {
         const float *wrow;
         if (lin->dtype == TRIPI_I4_DTYPE_F32) {
             wrow = (const float *)lin->weight + (size_t)r * (size_t)K;
@@ -982,12 +1614,11 @@ static void *i4_linear_worker(void *arg) {
         }
         float b = lin->bias ? lin->bias[r] : 0.0f;
         for (int m = 0; m < M; m++) {
-            const float *xm = job->x + (size_t)m * (size_t)K;
-            job->y[(size_t)m * (size_t)N + (size_t)r] = i4_dot_f32(xm, wrow, K) + b;
+            const float *xm = ctx->x + (size_t)m * (size_t)K;
+            ctx->y[(size_t)m * (size_t)N + (size_t)r] = i4_dot_f32(xm, wrow, K) + b;
         }
     }
     free(row_buf);
-    return NULL;
 }
 
 static inline bool i4_mul_sz(size_t a, size_t b, size_t *out) {
@@ -1001,59 +1632,58 @@ static int i4_linear_forward(
     const float *x,
     int M,
     float *y,
-    int n_threads
+    I4ThreadPool *pool
 ) {
     int N = lin->out_features;
-    int nt = n_threads > 1 ? n_threads : 1;
+    int K = lin->in_features;
+    bool fp32_ref = i4_fp32_ref_enabled();
+
+    int nt = (pool && pool->n_threads > 1) ? pool->n_threads : 1;
     if (nt > N) nt = N;
-    /* Avoid pthread overhead for tiny layers */
-    if (nt <= 1 || (size_t)M * (size_t)N * (size_t)lin->in_features < 131072u) {
-        I4LinearJob job = { lin, x, y, M, 0, N, 0 };
-        i4_linear_worker(&job);
-        return job.err;
+    /* Avoid pool dispatch overhead for tiny layers */
+    if (nt > 1 && (size_t)M * (size_t)N * (size_t)K < 131072u) {
+        nt = 1;
     }
-    pthread_t *threads = (pthread_t *)malloc((size_t)nt * sizeof(pthread_t));
-    I4LinearJob *jobs  = (I4LinearJob *)malloc((size_t)nt * sizeof(I4LinearJob));
-    bool *spawned      = (bool *)calloc((size_t)nt, sizeof(bool));
-    if (!threads || !jobs || !spawned) {
-        free(threads);
-        free(jobs);
-        free(spawned);
-        I4LinearJob job = { lin, x, y, M, 0, N, 0 };
-        i4_linear_worker(&job);
-        return job.err;
-    }
-    int base = N / nt;
-    int rem  = N % nt;
-    int cur  = 0;
-    for (int t = 0; t < nt; t++) {
-        int cnt = base + (t < rem ? 1 : 0);
-        jobs[t].lin     = lin;
-        jobs[t].x       = x;
-        jobs[t].y       = y;
-        jobs[t].M       = M;
-        jobs[t].r_start = cur;
-        jobs[t].r_end   = cur + cnt;
-        jobs[t].err     = 0;
-        cur += cnt;
-        if (t > 0) {
-            if (pthread_create(&threads[t], NULL, i4_linear_worker, &jobs[t]) == 0) {
-                spawned[t] = true;
-            } else {
-                /* Run synchronously on caller if thread creation fails */
-                i4_linear_worker(&jobs[t]);
+
+#if TRIPI_I4_HAS_BFMMLA
+    if (M >= 4 && !fp32_ref) {
+        int k_pad = (K + 7) & ~7;
+        int nk4 = k_pad / 4;
+        int n_mtiles = (M + 7) / 8;
+        size_t xp_elems = (size_t)n_mtiles * (size_t)4u * (size_t)nk4 * 8u;
+        bfloat16_t *x_pairs_all = (bfloat16_t *)i4_alloc64(xp_elems * sizeof(bfloat16_t));
+        if (x_pairs_all) {
+            i4_pack_x_to_bf16_pairs(x, M, K, k_pad, x_pairs_all);
+            I4LinearBf16Ctx bctx;
+            memset(&bctx, 0, sizeof(bctx));
+            bctx.lin         = lin;
+            bctx.x_pairs_all = x_pairs_all;
+            bctx.y           = y;
+            bctx.M           = M;
+            bctx.k_pad       = k_pad;
+            i4_pool_run(nt > 1 ? pool : NULL, nt, i4_linear_bf16_worker_fn, &bctx);
+            free(x_pairs_all);
+            int rc = 0;
+            for (int t = 0; t < nt; t++) {
+                if (bctx.errs[t] != 0) rc = -1;
             }
+            return rc;
         }
     }
-    i4_linear_worker(&jobs[0]);
-    int rc = jobs[0].err;
-    for (int t = 1; t < nt; t++) {
-        if (spawned[t]) pthread_join(threads[t], NULL);
-        if (jobs[t].err != 0) rc = -1;
+#endif
+
+    I4LinearF32Ctx fctx;
+    memset(&fctx, 0, sizeof(fctx));
+    fctx.lin           = lin;
+    fctx.x             = x;
+    fctx.y             = y;
+    fctx.M             = M;
+    fctx.use_tiled_4x4 = (!fp32_ref && M >= 4);
+    i4_pool_run(nt > 1 ? pool : NULL, nt, i4_linear_f32_worker_fn, &fctx);
+    int rc = 0;
+    for (int t = 0; t < nt; t++) {
+        if (fctx.errs[t] != 0) rc = -1;
     }
-    free(threads);
-    free(jobs);
-    free(spawned);
     return rc;
 }
 
@@ -1925,6 +2555,7 @@ typedef struct {
 struct TriPiIdeogram4Dit {
     TriPiIdeogram4Config cfg;
     int                  n_threads;
+    I4ThreadPool        *pool;
     size_t               weight_bytes;
 
     I4Linear             input_proj;            /* [emb_dim, in_channels], bias */
@@ -1973,6 +2604,8 @@ void tripi_i4_dit_free(TriPiIdeogram4Dit *dit) {
     }
     i4_linear_free(&dit->final_adaln);
     i4_linear_free(&dit->final_linear);
+    i4_pool_destroy(dit->pool);
+    dit->pool = NULL;
     free(dit);
 }
 
@@ -2053,6 +2686,7 @@ TriPiIdeogram4Dit *tripi_i4_dit_create_synthetic(
         tripi_i4_dit_free(dit);
         return NULL;
     }
+    dit->pool = i4_pool_create(dit->n_threads);
     return dit;
 }
 
@@ -2170,6 +2804,7 @@ TriPiIdeogram4Dit *tripi_i4_dit_load(
     }
 
     i4_archive_close(ar);
+    dit->pool = i4_pool_create(dit->n_threads);
     return dit;
 
 fail:
@@ -2188,24 +2823,29 @@ typedef struct {
     int            num_heads;
     int            seq_len;
     int            head_dim;
-    int            h_start;
-    int            h_end;
-    int            err;
-} I4AttnJob;
+    int            errs[64];
+} I4AttnCtx;
 
-static void *i4_attn_worker(void *arg) {
-    I4AttnJob *j = (I4AttnJob *)arg;
+static void i4_attn_pool_fn(int tid, int n_workers, void *arg) {
+    I4AttnCtx *j = (I4AttnCtx *)arg;
+    int NH = j->num_heads;
+    int base = NH / n_workers;
+    int rem = NH % n_workers;
+    int h_start = tid * base + (tid < rem ? tid : rem);
+    int h_end = h_start + base + (tid < rem ? 1 : 0);
+    if (h_start >= h_end) return;
+
     int L  = j->seq_len;
     int HD = j->head_dim;
-    int H  = j->num_heads * HD;
+    int H  = NH * HD;
     float scale = 1.0f / sqrtf((float)HD);
     float *scores = (float *)i4_alloc64((size_t)L * sizeof(float));
     if (!scores) {
-        j->err = -1;
-        return NULL;
+        j->errs[tid] = -1;
+        return;
     }
 
-    for (int h = j->h_start; h < j->h_end; h++) {
+    for (int h = h_start; h < h_end; h++) {
         const float *qh = j->q + (size_t)h * (size_t)L * (size_t)HD;
         const float *kh = j->k + (size_t)h * (size_t)L * (size_t)HD;
         const float *vh = j->v + (size_t)h * (size_t)L * (size_t)HD;
@@ -2245,7 +2885,6 @@ static void *i4_attn_worker(void *arg) {
         }
     }
     free(scores);
-    return NULL;
 }
 
 int tripi_i4_dit_block_forward(
@@ -2285,7 +2924,7 @@ int tripi_i4_dit_block_forward(
 
     /* 1. AdaLN modulation: [scale_msa, gate_msa, scale_mlp, gate_mlp] */
     int block_err = 0;
-    if (i4_linear_forward(&blk->adaln_modulation, adaln_input, 1, mod, 1) != 0) block_err = -1;
+    if (i4_linear_forward(&blk->adaln_modulation, adaln_input, 1, mod, NULL) != 0) block_err = -1;
     float *scale_msa = mod;
     float *gate_msa  = mod + H;
     float *scale_mlp = mod + 2 * H;
@@ -2309,9 +2948,9 @@ int tripi_i4_dit_block_forward(
         float *q_buf = qkv;
         float *k_buf = qkv + (size_t)L * (size_t)H;
         float *v_buf = qkv + (size_t)2 * (size_t)L * (size_t)H;
-        if (i4_linear_forward(&blk->to_q, buf_h, L, q_buf, nt) != 0 ||
-            i4_linear_forward(&blk->to_k, buf_h, L, k_buf, nt) != 0 ||
-            i4_linear_forward(&blk->to_v, buf_h, L, v_buf, nt) != 0) block_err = -1;
+        if (i4_linear_forward(&blk->to_q, buf_h, L, q_buf, dit->pool) != 0 ||
+            i4_linear_forward(&blk->to_k, buf_h, L, k_buf, dit->pool) != 0 ||
+            i4_linear_forward(&blk->to_v, buf_h, L, v_buf, dit->pool) != 0) block_err = -1;
         for (int l = 0; l < L; l++) {
             const float *qs = q_buf + (size_t)l * (size_t)H;
             const float *ks = k_buf + (size_t)l * (size_t)H;
@@ -2326,7 +2965,7 @@ int tripi_i4_dit_block_forward(
             }
         }
     } else {
-        if (i4_linear_forward(&blk->qkv, buf_h, L, qkv, nt) != 0) block_err = -1;
+        if (i4_linear_forward(&blk->qkv, buf_h, L, qkv, dit->pool) != 0) block_err = -1;
         for (int l = 0; l < L; l++) {
             const float *src = qkv + (size_t)l * (size_t)(3 * H);
             for (int h = 0; h < NH; h++) {
@@ -2344,48 +2983,29 @@ int tripi_i4_dit_block_forward(
     tripi_i4_apply_rope_inplace(q_hm, NH, L, HD, cos_tbl, sin_tbl);
     tripi_i4_apply_rope_inplace(k_hm, NH, L, HD, cos_tbl, sin_tbl);
 
-    /* 4. Multi-head SDPA (threaded over heads) */
+    /* 4. Multi-head SDPA (threaded over heads via persistent pool) */
     int ant = nt > NH ? NH : nt;
-    if (ant <= 1 || L * NH < 64) {
-        I4AttnJob aj = { q_hm, k_hm, v_hm, buf_h, segment_ids, NH, L, HD, 0, NH, 0 };
-        i4_attn_worker(&aj);
-        if (aj.err != 0) block_err = -1;
-    } else {
-        pthread_t *ath = (pthread_t *)malloc((size_t)ant * sizeof(pthread_t));
-        I4AttnJob *ajs = (I4AttnJob *)malloc((size_t)ant * sizeof(I4AttnJob));
-        bool *aspawned = (bool *)calloc((size_t)ant, sizeof(bool));
-        if (ath && ajs && aspawned) {
-            int base = NH / ant, rem = NH % ant, cur = 0;
-            for (int t = 0; t < ant; t++) {
-                int cnt = base + (t < rem ? 1 : 0);
-                ajs[t] = (I4AttnJob){ q_hm, k_hm, v_hm, buf_h, segment_ids, NH, L, HD, cur, cur + cnt, 0 };
-                cur += cnt;
-                if (t > 0) {
-                    if (pthread_create(&ath[t], NULL, i4_attn_worker, &ajs[t]) == 0) {
-                        aspawned[t] = true;
-                    } else {
-                        i4_attn_worker(&ajs[t]);
-                    }
-                }
-            }
-            i4_attn_worker(&ajs[0]);
-            if (ajs[0].err != 0) block_err = -1;
-            for (int t = 1; t < ant; t++) {
-                if (aspawned[t]) pthread_join(ath[t], NULL);
-                if (ajs[t].err != 0) block_err = -1;
-            }
-        } else {
-            I4AttnJob aj = { q_hm, k_hm, v_hm, buf_h, segment_ids, NH, L, HD, 0, NH, 0 };
-            i4_attn_worker(&aj);
-            if (aj.err != 0) block_err = -1;
+    if (ant > 64) ant = 64;
+    if (L * NH < 64) ant = 1;
+    {
+        I4AttnCtx actx;
+        memset(&actx, 0, sizeof(actx));
+        actx.q           = q_hm;
+        actx.k           = k_hm;
+        actx.v           = v_hm;
+        actx.out         = buf_h;
+        actx.segment_ids = segment_ids;
+        actx.num_heads   = NH;
+        actx.seq_len     = L;
+        actx.head_dim    = HD;
+        i4_pool_run(ant > 1 ? dit->pool : NULL, ant, i4_attn_pool_fn, &actx);
+        for (int t = 0; t < ant; t++) {
+            if (actx.errs[t] != 0) block_err = -1;
         }
-        free(ath);
-        free(ajs);
-        free(aspawned);
     }
 
     /* 5. Output projection + attention_norm2 + gated residual */
-    if (i4_linear_forward(&blk->o, buf_h, L, buf_h2, nt) != 0) block_err = -1;
+    if (i4_linear_forward(&blk->o, buf_h, L, buf_h2, dit->pool) != 0) block_err = -1;
     i4_rms_norm(buf_h2, blk->attention_norm2, L, H, dit->cfg.norm_eps, buf_h2);
     for (int l = 0; l < L; l++) {
         const float *xr = x + (size_t)l * (size_t)H;
@@ -2400,11 +3020,11 @@ int tripi_i4_dit_block_forward(
         float *row = buf_h + (size_t)l * (size_t)H;
         for (int i = 0; i < H; i++) row[i] *= scale_mlp[i];
     }
-    if (i4_linear_forward(&blk->w1, buf_h, L, mlp_g, nt) != 0 ||
-        i4_linear_forward(&blk->w3, buf_h, L, mlp_u, nt) != 0) block_err = -1;
+    if (i4_linear_forward(&blk->w1, buf_h, L, mlp_g, dit->pool) != 0 ||
+        i4_linear_forward(&blk->w3, buf_h, L, mlp_u, dit->pool) != 0) block_err = -1;
     size_t n_ff = (size_t)L * (size_t)FF;
     for (size_t i = 0; i < n_ff; i++) mlp_g[i] = i4_silu(mlp_g[i]) * mlp_u[i];
-    if (i4_linear_forward(&blk->w2, mlp_g, L, buf_h2, nt) != 0) block_err = -1;
+    if (i4_linear_forward(&blk->w2, mlp_g, L, buf_h2, dit->pool) != 0) block_err = -1;
     i4_rms_norm(buf_h2, blk->ffn_norm2, L, H, dit->cfg.norm_eps, buf_h2);
     for (int l = 0; l < L; l++) {
         float *orow = out_x + (size_t)l * (size_t)H;
@@ -2434,13 +3054,13 @@ static int i4_compute_adaln_input(
     /* Ideogram4EmbedScalar(input_range=(0.0, 1.0)): scaled = 1e4 * t */
     i4_sinusoidal_embedding(1e4f * t_scalar, H, 1e4f, emb);
     int rc = 0;
-    if (i4_linear_forward(&dit->t_mlp_in, emb, 1, h1, dit->n_threads) != 0) rc = -1;
+    if (i4_linear_forward(&dit->t_mlp_in, emb, 1, h1, dit->pool) != 0) rc = -1;
     if (rc == 0) {
         for (int i = 0; i < H; i++) h1[i] = i4_silu(h1[i]);
-        if (i4_linear_forward(&dit->t_mlp_out, h1, 1, h2, dit->n_threads) != 0) rc = -1;
+        if (i4_linear_forward(&dit->t_mlp_out, h1, 1, h2, dit->pool) != 0) rc = -1;
     }
     if (rc == 0) {
-        if (i4_linear_forward(&dit->adaln_proj, h2, 1, out_adaln, 1) != 0) rc = -1;
+        if (i4_linear_forward(&dit->adaln_proj, h2, 1, out_adaln, NULL) != 0) rc = -1;
     }
     if (rc == 0) {
         for (int i = 0; i < AD; i++) out_adaln[i] = i4_silu(out_adaln[i]);
@@ -2491,7 +3111,7 @@ int tripi_i4_dit_forward(
             memcpy(x_mask + (size_t)l * (size_t)IC, x + (size_t)l * (size_t)IC, (size_t)IC * sizeof(float));
         }
     }
-    if (i4_linear_forward(&dit->input_proj, x_mask, L, h, dit->n_threads) != 0) {
+    if (i4_linear_forward(&dit->input_proj, x_mask, L, h, dit->pool) != 0) {
         free(adaln); free(h); free(h_next); free(x_mask); free(cos_tbl); free(sin_tbl);
         return -1;
     }
@@ -2513,7 +3133,7 @@ int tripi_i4_dit_forward(
         for (int l = 0; l < L; l++) {
             if (indicator[l] != TRIPI_I4_INDICATOR_LLM) continue;
             i4_rms_norm(llm_features + (size_t)l * (size_t)LD, dit->llm_cond_norm, 1, LD, 1e-6f, llm_normed);
-            if (i4_linear_forward(&dit->llm_cond_proj, llm_normed, 1, llm_proj, dit->n_threads) != 0) {
+            if (i4_linear_forward(&dit->llm_cond_proj, llm_normed, 1, llm_proj, dit->pool) != 0) {
                 free(llm_normed); free(llm_proj);
                 free(adaln); free(h); free(h_next); free(x_mask); free(cos_tbl); free(sin_tbl);
                 return -1;
@@ -2554,7 +3174,7 @@ int tripi_i4_dit_forward(
         return -1;
     }
     for (int i = 0; i < AD; i++) c_silu[i] = i4_silu(adaln[i]);
-    if (i4_linear_forward(&dit->final_adaln, c_silu, 1, fscale, 1) != 0) {
+    if (i4_linear_forward(&dit->final_adaln, c_silu, 1, fscale, NULL) != 0) {
         free(c_silu); free(fscale);
         free(adaln); free(h); free(h_next); free(x_mask); free(cos_tbl); free(sin_tbl);
         return -1;
@@ -2566,7 +3186,7 @@ int tripi_i4_dit_forward(
         float *row = h_next + (size_t)l * (size_t)H;
         for (int i = 0; i < H; i++) row[i] *= fscale[i];
     }
-    int fin_rc = i4_linear_forward(&dit->final_linear, h_next, L, out_velocity, dit->n_threads);
+    int fin_rc = i4_linear_forward(&dit->final_linear, h_next, L, out_velocity, dit->pool);
 
     free(c_silu); free(fscale);
     free(adaln); free(h); free(h_next); free(x_mask); free(cos_tbl); free(sin_tbl);
@@ -2581,7 +3201,11 @@ typedef struct {
     int    in_ch;
     int    out_ch;
     int    k;      /* 1 or 3 */
+    int    k_pad;  /* (in_ch * k * k + 7) & ~7 */
     float *weight; /* [out_ch, in_ch, k, k] */
+#if TRIPI_I4_HAS_BFMMLA
+    bfloat16_t *w_bf16; /* [out_ch, k_pad] 64B-aligned pre-packed BF16 */
+#endif
     float *bias;   /* [out_ch] */
 } I4Conv2d;
 
@@ -2622,6 +3246,7 @@ typedef struct {
 struct TriPiIdeogram4Vae {
     TriPiIdeogram4Config cfg;
     int                  n_threads;
+    I4ThreadPool        *pool;
     size_t               weight_bytes;
 
     I4Conv2d       post_quant_conv; /* [z_ch, z_ch, 1, 1] */
@@ -2639,8 +3264,38 @@ struct TriPiIdeogram4Vae {
 
 static void i4_conv2d_free(I4Conv2d *c) {
     free(c->weight);
+#if TRIPI_I4_HAS_BFMMLA
+    free(c->w_bf16);
+#endif
     free(c->bias);
     memset(c, 0, sizeof(*c));
+}
+
+static int i4_conv2d_pack_bf16(I4Conv2d *c) {
+    int K_in = c->in_ch * c->k * c->k;
+    c->k_pad = (K_in + 7) & ~7;
+#if TRIPI_I4_HAS_BFMMLA
+    size_t bytes = (size_t)c->out_ch * (size_t)c->k_pad * sizeof(bfloat16_t);
+    if (bytes == 0) bytes = 64;
+    bfloat16_t *wb = (bfloat16_t *)i4_alloc64(bytes);
+    if (!wb) return -1;
+    for (int oc = 0; oc < c->out_ch; oc++) {
+        const float *src = c->weight + (size_t)oc * (size_t)K_in;
+        bfloat16_t  *dst = wb + (size_t)oc * (size_t)c->k_pad;
+        int k = 0;
+        for (; k + 4 <= K_in; k += 4) {
+            vst1_bf16(dst + k, vcvt_bf16_f32(vld1q_f32(src + k)));
+        }
+        for (; k < K_in; k++) {
+            float tmp[4] = { src[k], 0.0f, 0.0f, 0.0f };
+            bfloat16_t bt[4];
+            vst1_bf16(bt, vcvt_bf16_f32(vld1q_f32(tmp)));
+            dst[k] = bt[0];
+        }
+    }
+    c->w_bf16 = wb;
+#endif
+    return 0;
 }
 
 static void i4_gn_free(I4GroupNorm *g) {
@@ -2679,6 +3334,8 @@ void tripi_i4_vae_free(TriPiIdeogram4Vae *vae) {
     i4_conv2d_free(&vae->conv_out);
     free(vae->bn_mean);
     free(vae->bn_std);
+    i4_pool_destroy(vae->pool);
+    vae->pool = NULL;
     free(vae);
 }
 
@@ -2689,24 +3346,39 @@ static int i4_effective_groups(int num_ch, int req_groups) {
     return g;
 }
 
-static void i4_group_norm_chw(const I4GroupNorm *gn, const float *x, int H, int W, float *y) {
-    int C  = gn->num_ch;
-    int G  = i4_effective_groups(C, gn->num_groups);
-    int CG = C / G;
-    int HW = H * W;
+typedef struct {
+    const I4GroupNorm *gn;
+    const float       *x;
+    float             *y;
+    int                G;
+    int                CG;
+    int                HW;
+} I4GroupNormCtx;
+
+static void i4_group_norm_worker_fn(int tid, int n_workers, void *arg) {
+    I4GroupNormCtx *ctx = (I4GroupNormCtx *)arg;
+    const I4GroupNorm *gn = ctx->gn;
+    int G  = ctx->G;
+    int CG = ctx->CG;
+    int HW = ctx->HW;
     int gs = CG * HW;
 
-    for (int g = 0; g < G; g++) {
+    int base = G / n_workers;
+    int rem  = G % n_workers;
+    int g_start = tid * base + (tid < rem ? tid : rem);
+    int g_end   = g_start + base + (tid < rem ? 1 : 0);
+
+    for (int g = g_start; g < g_end; g++) {
         int c0 = g * CG;
         double mean = 0.0;
         for (int c = 0; c < CG; c++) {
-            const float *xc = x + (size_t)(c0 + c) * (size_t)HW;
+            const float *xc = ctx->x + (size_t)(c0 + c) * (size_t)HW;
             for (int i = 0; i < HW; i++) mean += (double)xc[i];
         }
         mean /= (double)gs;
         double var = 0.0;
         for (int c = 0; c < CG; c++) {
-            const float *xc = x + (size_t)(c0 + c) * (size_t)HW;
+            const float *xc = ctx->x + (size_t)(c0 + c) * (size_t)HW;
             for (int i = 0; i < HW; i++) {
                 double d = (double)xc[i] - mean;
                 var += d * d;
@@ -2718,60 +3390,499 @@ static void i4_group_norm_chw(const I4GroupNorm *gn, const float *x, int H, int 
             int ch = c0 + c;
             float w = gn->weight ? gn->weight[ch] : 1.0f;
             float b = gn->bias ? gn->bias[ch] : 0.0f;
-            const float *xc = x + (size_t)ch * (size_t)HW;
-            float *yc = y + (size_t)ch * (size_t)HW;
+            const float *xc = ctx->x + (size_t)ch * (size_t)HW;
+            float *yc = ctx->y + (size_t)ch * (size_t)HW;
             for (int i = 0; i < HW; i++) yc[i] = (xc[i] - mf) * inv * w + b;
         }
     }
 }
 
-static void i4_conv2d_chw(const I4Conv2d *conv, const float *x, int H, int W, float *y) {
-    int IC = conv->in_ch;
-    int OC = conv->out_ch;
-    int K  = conv->k;
+static void i4_group_norm_chw(const I4GroupNorm *gn, const float *x, int H, int W, float *y, I4ThreadPool *pool) {
+    int C  = gn->num_ch;
+    int G  = i4_effective_groups(C, gn->num_groups);
+    int CG = C / G;
     int HW = H * W;
-    int pad = K / 2;
 
-    if (K == 1) {
-        for (int oc = 0; oc < OC; oc++) {
-            float b = conv->bias ? conv->bias[oc] : 0.0f;
-            float *yo = y + (size_t)oc * (size_t)HW;
-            for (int i = 0; i < HW; i++) yo[i] = b;
-            const float *wo = conv->weight + (size_t)oc * (size_t)IC;
-            for (int ic = 0; ic < IC; ic++) {
-                float w = wo[ic];
-                const float *xi = x + (size_t)ic * (size_t)HW;
-                for (int i = 0; i < HW; i++) yo[i] += w * xi[i];
+    I4GroupNormCtx ctx = { gn, x, y, G, CG, HW };
+    int nt = (pool && pool->n_threads > 1) ? pool->n_threads : 1;
+    if (nt > G) nt = G;
+    if ((size_t)C * (size_t)HW < 4096u) nt = 1;
+    i4_pool_run(nt > 1 ? pool : NULL, nt, i4_group_norm_worker_fn, &ctx);
+}
+
+#define I4_CONV_M_TILE 64
+
+static void i4_sgemm_tile_4x4(
+    float *Y,
+    size_t HW,
+    size_t p0,
+    int M,
+    const float *W,
+    const float *bias,
+    const float *Col,
+    int K,
+    int Cout,
+    int M_pad
+) {
+#if TRIPI_I4_HAS_NEON
+    int oc = 0;
+    for (; oc + 4 <= Cout; oc += 4) {
+        const float *w0 = W + (size_t)(oc + 0) * (size_t)K;
+        const float *w1 = W + (size_t)(oc + 1) * (size_t)K;
+        const float *w2 = W + (size_t)(oc + 2) * (size_t)K;
+        const float *w3 = W + (size_t)(oc + 3) * (size_t)K;
+        float bf0 = bias ? bias[oc + 0] : 0.0f;
+        float bf1 = bias ? bias[oc + 1] : 0.0f;
+        float bf2 = bias ? bias[oc + 2] : 0.0f;
+        float bf3 = bias ? bias[oc + 3] : 0.0f;
+        float32x4_t b0 = vdupq_n_f32(bf0);
+        float32x4_t b1 = vdupq_n_f32(bf1);
+        float32x4_t b2 = vdupq_n_f32(bf2);
+        float32x4_t b3 = vdupq_n_f32(bf3);
+
+        float *y0 = Y + (size_t)(oc + 0) * HW + p0;
+        float *y1 = Y + (size_t)(oc + 1) * HW + p0;
+        float *y2 = Y + (size_t)(oc + 2) * HW + p0;
+        float *y3 = Y + (size_t)(oc + 3) * HW + p0;
+
+        int m = 0;
+        for (; m + 4 <= M; m += 4) {
+            float32x4_t c0 = b0, c1 = b1, c2 = b2, c3 = b3;
+            const float *cp = Col + m;
+            for (int k = 0; k < K; k++, cp += M_pad) {
+                float32x4_t xv = vld1q_f32(cp);
+                c0 = vfmaq_n_f32(c0, xv, w0[k]);
+                c1 = vfmaq_n_f32(c1, xv, w1[k]);
+                c2 = vfmaq_n_f32(c2, xv, w2[k]);
+                c3 = vfmaq_n_f32(c3, xv, w3[k]);
+            }
+            vst1q_f32(y0 + m, c0);
+            vst1q_f32(y1 + m, c1);
+            vst1q_f32(y2 + m, c2);
+            vst1q_f32(y3 + m, c3);
+        }
+        for (; m < M; m++) {
+            float s0 = bf0, s1 = bf1, s2 = bf2, s3 = bf3;
+            const float *cp = Col + m;
+            for (int k = 0; k < K; k++, cp += M_pad) {
+                float xv = *cp;
+                s0 += w0[k] * xv;
+                s1 += w1[k] * xv;
+                s2 += w2[k] * xv;
+                s3 += w3[k] * xv;
+            }
+            y0[m] = s0; y1[m] = s1; y2[m] = s2; y3[m] = s3;
+        }
+    }
+    for (; oc < Cout; oc++) {
+        const float *w0 = W + (size_t)oc * (size_t)K;
+        float b0 = bias ? bias[oc] : 0.0f;
+        float *y0 = Y + (size_t)oc * HW + p0;
+        for (int m = 0; m < M; m++) {
+            float s = b0;
+            const float *cp = Col + m;
+            for (int k = 0; k < K; k++, cp += M_pad) s += w0[k] * (*cp);
+            y0[m] = s;
+        }
+    }
+#else
+    int oc = 0;
+    for (; oc + 4 <= Cout; oc += 4) {
+        const float *w0 = W + (size_t)(oc + 0) * (size_t)K;
+        const float *w1 = W + (size_t)(oc + 1) * (size_t)K;
+        const float *w2 = W + (size_t)(oc + 2) * (size_t)K;
+        const float *w3 = W + (size_t)(oc + 3) * (size_t)K;
+        float bf0 = bias ? bias[oc + 0] : 0.0f;
+        float bf1 = bias ? bias[oc + 1] : 0.0f;
+        float bf2 = bias ? bias[oc + 2] : 0.0f;
+        float bf3 = bias ? bias[oc + 3] : 0.0f;
+        float *y0 = Y + (size_t)(oc + 0) * HW + p0;
+        float *y1 = Y + (size_t)(oc + 1) * HW + p0;
+        float *y2 = Y + (size_t)(oc + 2) * HW + p0;
+        float *y3 = Y + (size_t)(oc + 3) * HW + p0;
+        int m = 0;
+        for (; m + 4 <= M; m += 4) {
+            float c0[4] = { bf0, bf0, bf0, bf0 };
+            float c1[4] = { bf1, bf1, bf1, bf1 };
+            float c2[4] = { bf2, bf2, bf2, bf2 };
+            float c3[4] = { bf3, bf3, bf3, bf3 };
+            const float *cp = Col + m;
+            for (int k = 0; k < K; k++, cp += M_pad) {
+                float a0 = w0[k], a1 = w1[k], a2 = w2[k], a3 = w3[k];
+                float x0 = cp[0], x1 = cp[1], x2 = cp[2], x3 = cp[3];
+                c0[0] += a0 * x0; c0[1] += a0 * x1; c0[2] += a0 * x2; c0[3] += a0 * x3;
+                c1[0] += a1 * x0; c1[1] += a1 * x1; c1[2] += a1 * x2; c1[3] += a1 * x3;
+                c2[0] += a2 * x0; c2[1] += a2 * x1; c2[2] += a2 * x2; c2[3] += a2 * x3;
+                c3[0] += a3 * x0; c3[1] += a3 * x1; c3[2] += a3 * x2; c3[3] += a3 * x3;
+            }
+            for (int j = 0; j < 4; j++) {
+                y0[m + j] = c0[j]; y1[m + j] = c1[j];
+                y2[m + j] = c2[j]; y3[m + j] = c3[j];
             }
         }
+        for (; m < M; m++) {
+            float s0 = bf0, s1 = bf1, s2 = bf2, s3 = bf3;
+            const float *cp = Col + m;
+            for (int k = 0; k < K; k++, cp += M_pad) {
+                float xv = *cp;
+                s0 += w0[k] * xv; s1 += w1[k] * xv;
+                s2 += w2[k] * xv; s3 += w3[k] * xv;
+            }
+            y0[m] = s0; y1[m] = s1; y2[m] = s2; y3[m] = s3;
+        }
+    }
+    for (; oc < Cout; oc++) {
+        const float *w0 = W + (size_t)oc * (size_t)K;
+        float b0 = bias ? bias[oc] : 0.0f;
+        float *y0 = Y + (size_t)oc * HW + p0;
+        for (int m = 0; m < M; m++) {
+            float s = b0;
+            const float *cp = Col + m;
+            for (int k = 0; k < K; k++, cp += M_pad) s += w0[k] * (*cp);
+            y0[m] = s;
+        }
+    }
+#endif
+}
+
+typedef struct {
+    const I4Conv2d *conv;
+    const float    *X;
+    float          *Y;
+    int             H;
+    int             W;
+    int             errs[64];
+} I4Conv2dCtx;
+
+#if TRIPI_I4_HAS_BFMMLA
+static inline void i4_pack_col8_to_bf16_pairs(
+    const float * restrict col_f32,
+    bfloat16_t * restrict x_pairs,
+    int nk4,
+    int mpairs
+) {
+    for (int g = 0; g < nk4; g++) {
+        const float *r0 = col_f32 + (size_t)(g * 4 + 0) * 8u;
+        const float *r1 = col_f32 + (size_t)(g * 4 + 1) * 8u;
+        const float *r2 = col_f32 + (size_t)(g * 4 + 2) * 8u;
+        const float *r3 = col_f32 + (size_t)(g * 4 + 3) * 8u;
+
+        float32x4_t a0 = vld1q_f32(r0);
+        float32x4_t a1 = vld1q_f32(r1);
+        float32x4_t a2 = vld1q_f32(r2);
+        float32x4_t a3 = vld1q_f32(r3);
+        float32x4_t t0 = vtrn1q_f32(a0, a1);
+        float32x4_t t1 = vtrn2q_f32(a0, a1);
+        float32x4_t t2 = vtrn1q_f32(a2, a3);
+        float32x4_t t3 = vtrn2q_f32(a2, a3);
+        float32x4_t c0 = vcombine_f32(vget_low_f32(t0),  vget_low_f32(t2));
+        float32x4_t c1 = vcombine_f32(vget_low_f32(t1),  vget_low_f32(t3));
+        bfloat16x8_t p0 = vcombine_bf16(vcvt_bf16_f32(c0), vcvt_bf16_f32(c1));
+        vst1q_bf16(x_pairs + (size_t)g * 8u, p0);
+        if (mpairs >= 2) {
+            float32x4_t c2 = vcombine_f32(vget_high_f32(t0), vget_high_f32(t2));
+            float32x4_t c3 = vcombine_f32(vget_high_f32(t1), vget_high_f32(t3));
+            bfloat16x8_t p1 = vcombine_bf16(vcvt_bf16_f32(c2), vcvt_bf16_f32(c3));
+            vst1q_bf16(x_pairs + ((size_t)nk4 + (size_t)g) * 8u, p1);
+        }
+        if (mpairs >= 3) {
+            float32x4_t b0 = vld1q_f32(r0 + 4);
+            float32x4_t b1 = vld1q_f32(r1 + 4);
+            float32x4_t b2 = vld1q_f32(r2 + 4);
+            float32x4_t b3 = vld1q_f32(r3 + 4);
+            float32x4_t u0 = vtrn1q_f32(b0, b1);
+            float32x4_t u1 = vtrn2q_f32(b0, b1);
+            float32x4_t u2 = vtrn1q_f32(b2, b3);
+            float32x4_t u3 = vtrn2q_f32(b2, b3);
+            float32x4_t c4 = vcombine_f32(vget_low_f32(u0),  vget_low_f32(u2));
+            float32x4_t c5 = vcombine_f32(vget_low_f32(u1),  vget_low_f32(u3));
+            bfloat16x8_t p2 = vcombine_bf16(vcvt_bf16_f32(c4), vcvt_bf16_f32(c5));
+            vst1q_bf16(x_pairs + ((size_t)2u * (size_t)nk4 + (size_t)g) * 8u, p2);
+            if (mpairs >= 4) {
+                float32x4_t c6 = vcombine_f32(vget_high_f32(u0), vget_high_f32(u2));
+                float32x4_t c7 = vcombine_f32(vget_high_f32(u1), vget_high_f32(u3));
+                bfloat16x8_t p3 = vcombine_bf16(vcvt_bf16_f32(c6), vcvt_bf16_f32(c7));
+                vst1q_bf16(x_pairs + ((size_t)3u * (size_t)nk4 + (size_t)g) * 8u, p3);
+            }
+        }
+    }
+}
+
+static void i4_conv2d_bf16_worker_fn(int tid, int n_workers, void *arg) {
+    I4Conv2dCtx *ctx = (I4Conv2dCtx *)arg;
+    const I4Conv2d *c = ctx->conv;
+    const int H = ctx->H;
+    const int W = ctx->W;
+    const size_t HW = (size_t)H * (size_t)W;
+    const size_t p_start = (HW * (size_t)tid) / (size_t)n_workers;
+    const size_t p_end   = (HW * (size_t)(tid + 1)) / (size_t)n_workers;
+    if (p_start >= p_end) return;
+
+    const int K = c->in_ch * c->k * c->k;
+    const int k_pad = c->k_pad;
+    const int nk4 = k_pad / 4;
+    const int Cout = c->out_ch;
+    const size_t blk_stride = (size_t)4u * (size_t)nk4 * 8u;
+
+    float *col_f32 = (float *)i4_alloc64((size_t)k_pad * 8u * sizeof(float));
+    bfloat16_t *x_pairs_all = (bfloat16_t *)i4_alloc64((size_t)8u * blk_stride * sizeof(bfloat16_t));
+    if (!col_f32 || !x_pairs_all) {
+        free(col_f32);
+        free(x_pairs_all);
+        ctx->errs[tid] = -1;
         return;
     }
 
-    for (int oc = 0; oc < OC; oc++) {
-        float b = conv->bias ? conv->bias[oc] : 0.0f;
-        float *yo = y + (size_t)oc * (size_t)HW;
-        for (int i = 0; i < HW; i++) yo[i] = b;
-        for (int ic = 0; ic < IC; ic++) {
-            const float *w = conv->weight + ((size_t)oc * (size_t)IC + (size_t)ic) * 9u;
-            const float *xi = x + (size_t)ic * (size_t)HW;
-            for (int ky = 0; ky < 3; ky++) {
-                int dy = ky - pad;
-                for (int kx = 0; kx < 3; kx++) {
-                    int dx = kx - pad;
-                    float wv = w[ky * 3 + kx];
-                    int y0 = dy < 0 ? -dy : 0;
-                    int y1 = dy > 0 ? H - dy : H;
-                    int x0 = dx < 0 ? -dx : 0;
-                    int x1 = dx > 0 ? W - dx : W;
-                    for (int iy = y0; iy < y1; iy++) {
-                        float *yr = yo + (size_t)iy * (size_t)W;
-                        const float *xr = xi + (size_t)(iy + dy) * (size_t)W + dx;
-                        for (int ix = x0; ix < x1; ix++) yr[ix] += wv * xr[ix];
+    for (size_t p_tile = p_start; p_tile < p_end; p_tile += 64u) {
+        int tile_m = (int)((p_end - p_tile < 64u) ? (p_end - p_tile) : 64u);
+        int n_blks = (tile_m + 7) / 8;
+        int blk_mc[8], blk_mp[8];
+
+        for (int bi = 0; bi < n_blks; bi++) {
+            size_t p0 = p_tile + (size_t)bi * 8u;
+            int mc = (int)((p_tile + (size_t)tile_m - p0 < 8u) ? (p_tile + (size_t)tile_m - p0) : 8u);
+            int mpairs = (mc + 1) / 2;
+            blk_mc[bi] = mc;
+            blk_mp[bi] = mpairs;
+
+            if (c->k == 1) {
+                for (int ic = 0; ic < c->in_ch; ic++) {
+                    const float *xrow = ctx->X + (size_t)ic * HW + p0;
+                    float *crow = col_f32 + (size_t)ic * 8u;
+                    if (mc == 8) {
+                        vst1q_f32(crow,     vld1q_f32(xrow));
+                        vst1q_f32(crow + 4, vld1q_f32(xrow + 4));
+                    } else {
+                        for (int m = 0; m < mc; m++) crow[m] = xrow[m];
+                        for (int m = mc; m < 8; m++) crow[m] = 0.0f;
+                    }
+                }
+            } else {
+                int y0 = (int)(p0 / (size_t)W);
+                int x0 = (int)(p0 % (size_t)W);
+                bool fast_interior = (mc == 8 && y0 >= 1 && y0 < H - 1 && x0 >= 1 && x0 + 8 <= W - 1);
+                if (fast_interior) {
+                    size_t base_r0 = (size_t)(y0 - 1) * (size_t)W + (size_t)(x0 - 1);
+                    size_t base_r1 = (size_t)(y0    ) * (size_t)W + (size_t)(x0 - 1);
+                    size_t base_r2 = (size_t)(y0 + 1) * (size_t)W + (size_t)(x0 - 1);
+                    for (int ic = 0; ic < c->in_ch; ic++) {
+                        const float *xp = ctx->X + (size_t)ic * HW;
+                        float *dst = col_f32 + (size_t)(ic * 9) * 8u;
+                        const float *p_r0 = xp + base_r0;
+                        const float *p_r1 = xp + base_r1;
+                        const float *p_r2 = xp + base_r2;
+                        vst1q_f32(dst +  0, vld1q_f32(p_r0 + 0)); vst1q_f32(dst +  4, vld1q_f32(p_r0 + 4));
+                        vst1q_f32(dst +  8, vld1q_f32(p_r0 + 1)); vst1q_f32(dst + 12, vld1q_f32(p_r0 + 5));
+                        vst1q_f32(dst + 16, vld1q_f32(p_r0 + 2)); vst1q_f32(dst + 20, vld1q_f32(p_r0 + 6));
+                        vst1q_f32(dst + 24, vld1q_f32(p_r1 + 0)); vst1q_f32(dst + 28, vld1q_f32(p_r1 + 4));
+                        vst1q_f32(dst + 32, vld1q_f32(p_r1 + 1)); vst1q_f32(dst + 36, vld1q_f32(p_r1 + 5));
+                        vst1q_f32(dst + 40, vld1q_f32(p_r1 + 2)); vst1q_f32(dst + 44, vld1q_f32(p_r1 + 6));
+                        vst1q_f32(dst + 48, vld1q_f32(p_r2 + 0)); vst1q_f32(dst + 52, vld1q_f32(p_r2 + 4));
+                        vst1q_f32(dst + 56, vld1q_f32(p_r2 + 1)); vst1q_f32(dst + 60, vld1q_f32(p_r2 + 5));
+                        vst1q_f32(dst + 64, vld1q_f32(p_r2 + 2)); vst1q_f32(dst + 68, vld1q_f32(p_r2 + 6));
+                    }
+                } else {
+                    int ys[8], xs[8];
+                    for (int m = 0; m < mc; m++) {
+                        size_t p = p0 + (size_t)m;
+                        ys[m] = (int)(p / (size_t)W);
+                        xs[m] = (int)(p % (size_t)W);
+                    }
+                    for (int ic = 0; ic < c->in_ch; ic++) {
+                        const float *xplane = ctx->X + (size_t)ic * HW;
+                        for (int ky = 0; ky < 3; ky++) {
+                            int dy = ky - 1;
+                            for (int kx = 0; kx < 3; kx++) {
+                                int dx = kx - 1;
+                                float *crow = col_f32 + (size_t)((ic * 3 + ky) * 3 + kx) * 8u;
+                                for (int m = 0; m < mc; m++) {
+                                    int y = ys[m] + dy;
+                                    int x = xs[m] + dx;
+                                    crow[m] = ((unsigned)y < (unsigned)H && (unsigned)x < (unsigned)W)
+                                              ? xplane[(size_t)y * (size_t)W + (size_t)x] : 0.0f;
+                                }
+                                for (int m = mc; m < 8; m++) crow[m] = 0.0f;
+                            }
+                        }
+                    }
+                }
+            }
+            (void)K;
+            i4_pack_col8_to_bf16_pairs(col_f32, x_pairs_all + (size_t)bi * blk_stride, nk4, mpairs);
+        }
+
+        const bfloat16_t *wb = c->w_bf16;
+        const float *bias = c->bias;
+        int oc = 0;
+        for (; oc + 4 <= Cout; oc += 4) {
+            const bfloat16_t *w0 = wb + (size_t)(oc + 0) * (size_t)k_pad;
+            const bfloat16_t *w1 = wb + (size_t)(oc + 1) * (size_t)k_pad;
+            const bfloat16_t *w2 = wb + (size_t)(oc + 2) * (size_t)k_pad;
+            const bfloat16_t *w3 = wb + (size_t)(oc + 3) * (size_t)k_pad;
+            float b0 = bias ? bias[oc + 0] : 0.0f;
+            float b1 = bias ? bias[oc + 1] : 0.0f;
+            float b2 = bias ? bias[oc + 2] : 0.0f;
+            float b3 = bias ? bias[oc + 3] : 0.0f;
+            float32x4_t vb0 = vdupq_n_f32(b0), vb1 = vdupq_n_f32(b1);
+            float32x4_t vb2 = vdupq_n_f32(b2), vb3 = vdupq_n_f32(b3);
+            for (int bi = 0; bi < n_blks; bi++) {
+                size_t p0 = p_tile + (size_t)bi * 8u;
+                int mc = blk_mc[bi];
+                float o0[8], o1[8], o2[8], o3[8];
+                tripi_bfmmla_4rows_m8(w0, w1, w2, w3, x_pairs_all + (size_t)bi * blk_stride,
+                                      nk4, blk_mp[bi], o0, o1, o2, o3);
+                float *y0 = ctx->Y + (size_t)(oc + 0) * HW + p0;
+                float *y1 = ctx->Y + (size_t)(oc + 1) * HW + p0;
+                float *y2 = ctx->Y + (size_t)(oc + 2) * HW + p0;
+                float *y3 = ctx->Y + (size_t)(oc + 3) * HW + p0;
+                if (mc == 8) {
+                    vst1q_f32(y0,     vaddq_f32(vld1q_f32(o0),     vb0));
+                    vst1q_f32(y0 + 4, vaddq_f32(vld1q_f32(o0 + 4), vb0));
+                    vst1q_f32(y1,     vaddq_f32(vld1q_f32(o1),     vb1));
+                    vst1q_f32(y1 + 4, vaddq_f32(vld1q_f32(o1 + 4), vb1));
+                    vst1q_f32(y2,     vaddq_f32(vld1q_f32(o2),     vb2));
+                    vst1q_f32(y2 + 4, vaddq_f32(vld1q_f32(o2 + 4), vb2));
+                    vst1q_f32(y3,     vaddq_f32(vld1q_f32(o3),     vb3));
+                    vst1q_f32(y3 + 4, vaddq_f32(vld1q_f32(o3 + 4), vb3));
+                } else {
+                    for (int m = 0; m < mc; m++) {
+                        y0[m] = o0[m] + b0; y1[m] = o1[m] + b1;
+                        y2[m] = o2[m] + b2; y3[m] = o3[m] + b3;
                     }
                 }
             }
         }
+        if (oc < Cout) {
+            int rem = Cout - oc;
+            const bfloat16_t *w0 = wb + (size_t)(oc + 0) * (size_t)k_pad;
+            const bfloat16_t *w1 = (rem > 1) ? wb + (size_t)(oc + 1) * (size_t)k_pad : w0;
+            const bfloat16_t *w2 = (rem > 2) ? wb + (size_t)(oc + 2) * (size_t)k_pad : w0;
+            for (int bi = 0; bi < n_blks; bi++) {
+                size_t p0 = p_tile + (size_t)bi * 8u;
+                int mc = blk_mc[bi];
+                float o0[8], o1[8], o2[8], o3[8];
+                tripi_bfmmla_4rows_m8(w0, w1, w2, w0, x_pairs_all + (size_t)bi * blk_stride,
+                                      nk4, blk_mp[bi], o0, o1, o2, o3);
+                float *outs[3] = { o0, o1, o2 };
+                for (int r = 0; r < rem; r++) {
+                    float br = bias ? bias[oc + r] : 0.0f;
+                    float *yr = ctx->Y + (size_t)(oc + r) * HW + p0;
+                    for (int m = 0; m < mc; m++) yr[m] = outs[r][m] + br;
+                }
+            }
+        }
     }
+
+    free(x_pairs_all);
+    free(col_f32);
+}
+#endif /* TRIPI_I4_HAS_BFMMLA */
+
+static void i4_conv2d_f32_worker_fn(int tid, int n_workers, void *arg) {
+    I4Conv2dCtx *ctx = (I4Conv2dCtx *)arg;
+    const I4Conv2d *c = ctx->conv;
+    const int H = ctx->H;
+    const int W = ctx->W;
+    const size_t HW = (size_t)H * (size_t)W;
+    const size_t p_start = (HW * (size_t)tid) / (size_t)n_workers;
+    const size_t p_end   = (HW * (size_t)(tid + 1)) / (size_t)n_workers;
+    if (p_start >= p_end) return;
+
+    const int K = c->in_ch * c->k * c->k;
+    float *col = (float *)i4_alloc64((size_t)K * (size_t)I4_CONV_M_TILE * sizeof(float));
+    if (!col) {
+        ctx->errs[tid] = -1;
+        return;
+    }
+
+    for (size_t p0 = p_start; p0 < p_end; p0 += (size_t)I4_CONV_M_TILE) {
+        int M = (int)((p_end - p0 < (size_t)I4_CONV_M_TILE) ? (p_end - p0) : (size_t)I4_CONV_M_TILE);
+        int M_pad = (M + 3) & ~3;
+
+        if (c->k == 1) {
+            for (int ic = 0; ic < c->in_ch; ic++) {
+                const float *xrow = ctx->X + (size_t)ic * HW + p0;
+                float *crow = col + (size_t)ic * (size_t)M_pad;
+                memcpy(crow, xrow, (size_t)M * sizeof(float));
+                for (int m = M; m < M_pad; m++) crow[m] = 0.0f;
+            }
+        } else {
+            int y0 = (int)(p0 / (size_t)W);
+            int x0 = (int)(p0 % (size_t)W);
+            bool fast_interior = (y0 >= 1 && y0 < H - 1 && x0 >= 1 && x0 + M <= W - 1);
+            if (fast_interior) {
+                for (int ic = 0; ic < c->in_ch; ic++) {
+                    const float *xplane = ctx->X + (size_t)ic * HW;
+                    for (int ky = 0; ky < 3; ky++) {
+                        const float *row_src = xplane + (size_t)(y0 + ky - 1) * (size_t)W + (size_t)(x0 - 1);
+                        for (int kx = 0; kx < 3; kx++) {
+                            float *crow = col + (size_t)((ic * 3 + ky) * 3 + kx) * (size_t)M_pad;
+                            memcpy(crow, row_src + kx, (size_t)M * sizeof(float));
+                            for (int m = M; m < M_pad; m++) crow[m] = 0.0f;
+                        }
+                    }
+                }
+            } else {
+                int ys[I4_CONV_M_TILE], xs[I4_CONV_M_TILE];
+                for (int m = 0; m < M; m++) {
+                    size_t p = p0 + (size_t)m;
+                    ys[m] = (int)(p / (size_t)W);
+                    xs[m] = (int)(p % (size_t)W);
+                }
+                for (int ic = 0; ic < c->in_ch; ic++) {
+                    const float *xplane = ctx->X + (size_t)ic * HW;
+                    for (int ky = 0; ky < 3; ky++) {
+                        int dy = ky - 1;
+                        for (int kx = 0; kx < 3; kx++) {
+                            int dx = kx - 1;
+                            float *crow = col + (size_t)((ic * 3 + ky) * 3 + kx) * (size_t)M_pad;
+                            for (int m = 0; m < M; m++) {
+                                int y = ys[m] + dy;
+                                int x = xs[m] + dx;
+                                crow[m] = ((unsigned)y < (unsigned)H && (unsigned)x < (unsigned)W)
+                                          ? xplane[(size_t)y * (size_t)W + (size_t)x] : 0.0f;
+                            }
+                            for (int m = M; m < M_pad; m++) crow[m] = 0.0f;
+                        }
+                    }
+                }
+            }
+        }
+        i4_sgemm_tile_4x4(ctx->Y, HW, p0, M, c->weight, c->bias, col, K, c->out_ch, M_pad);
+    }
+    free(col);
+}
+
+static int i4_conv2d_chw(const I4Conv2d *conv, const float *x, int H, int W, float *y, I4ThreadPool *pool) {
+    size_t HW = (size_t)H * (size_t)W;
+    size_t K_in = (size_t)conv->in_ch * (size_t)conv->k * (size_t)conv->k;
+    int nt = (pool && pool->n_threads > 1) ? pool->n_threads : 1;
+    if (nt > 64) nt = 64;
+    if (HW < (size_t)nt) nt = (int)HW;
+    if (nt > 1 && HW * (size_t)conv->out_ch * K_in < 65536u) nt = 1;
+
+    I4Conv2dCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.conv = conv;
+    ctx.X    = x;
+    ctx.Y    = y;
+    ctx.H    = H;
+    ctx.W    = W;
+
+#if TRIPI_I4_HAS_BFMMLA
+    if (conv->w_bf16 && !i4_fp32_ref_enabled()) {
+        i4_pool_run(nt > 1 ? pool : NULL, nt, i4_conv2d_bf16_worker_fn, &ctx);
+        for (int t = 0; t < nt; t++) {
+            if (ctx.errs[t] != 0) return -1;
+        }
+        return 0;
+    }
+#endif
+    i4_pool_run(nt > 1 ? pool : NULL, nt, i4_conv2d_f32_worker_fn, &ctx);
+    for (int t = 0; t < nt; t++) {
+        if (ctx.errs[t] != 0) return -1;
+    }
+    return 0;
 }
 
 static void i4_upsample_2x_nearest(const float *x, int C, int H, int W, float *y) {
@@ -2792,7 +3903,7 @@ static void i4_upsample_2x_nearest(const float *x, int C, int H, int W, float *y
     }
 }
 
-static int i4_resblock_forward(const I4ResnetBlock *rb, const float *x, int H, int W, float *out) {
+static int i4_resblock_forward(const I4ResnetBlock *rb, const float *x, int H, int W, float *out, I4ThreadPool *pool) {
     size_t in_n  = (size_t)rb->in_ch  * (size_t)H * (size_t)W;
     size_t out_n = (size_t)rb->out_ch * (size_t)H * (size_t)W;
     float *h1 = (float *)i4_alloc64(in_n * sizeof(float));
@@ -2800,25 +3911,80 @@ static int i4_resblock_forward(const I4ResnetBlock *rb, const float *x, int H, i
     float *h3 = (float *)i4_alloc64(out_n * sizeof(float));
     if (!h1 || !h2 || !h3) { free(h1); free(h2); free(h3); return -1; }
 
-    i4_group_norm_chw(&rb->norm1, x, H, W, h1);
+    int rc = 0;
+    i4_group_norm_chw(&rb->norm1, x, H, W, h1, pool);
     for (size_t i = 0; i < in_n; i++) h1[i] = i4_silu(h1[i]);
-    i4_conv2d_chw(&rb->conv1, h1, H, W, h2);
+    if (i4_conv2d_chw(&rb->conv1, h1, H, W, h2, pool) != 0) rc = -1;
 
-    i4_group_norm_chw(&rb->norm2, h2, H, W, h3);
-    for (size_t i = 0; i < out_n; i++) h3[i] = i4_silu(h3[i]);
-    i4_conv2d_chw(&rb->conv2, h3, H, W, h2);
+    if (rc == 0) {
+        i4_group_norm_chw(&rb->norm2, h2, H, W, h3, pool);
+        for (size_t i = 0; i < out_n; i++) h3[i] = i4_silu(h3[i]);
+        if (i4_conv2d_chw(&rb->conv2, h3, H, W, h2, pool) != 0) rc = -1;
+    }
 
-    if (rb->has_shortcut) {
-        i4_conv2d_chw(&rb->shortcut, x, H, W, out);
-        for (size_t i = 0; i < out_n; i++) out[i] += h2[i];
-    } else {
-        for (size_t i = 0; i < out_n; i++) out[i] = x[i] + h2[i];
+    if (rc == 0) {
+        if (rb->has_shortcut) {
+            if (i4_conv2d_chw(&rb->shortcut, x, H, W, out, pool) != 0) {
+                rc = -1;
+            } else {
+                for (size_t i = 0; i < out_n; i++) out[i] += h2[i];
+            }
+        } else {
+            for (size_t i = 0; i < out_n; i++) out[i] = x[i] + h2[i];
+        }
     }
     free(h1); free(h2); free(h3);
-    return 0;
+    return rc;
 }
 
-static int i4_vae_attn_forward(const I4VaeAttnBlock *ab, const float *x, int H, int W, float *out) {
+typedef struct {
+    const float *qt; /* [HW, C] */
+    const float *kt; /* [HW, C] */
+    const float *v;  /* [C, HW] */
+    float       *ao; /* [C, HW] */
+    int          C;
+    int          HW;
+    float        scale;
+    int          errs[64];
+} I4VaeAttnCtx;
+
+static void i4_vae_attn_worker_fn(int tid, int n_workers, void *arg) {
+    I4VaeAttnCtx *ctx = (I4VaeAttnCtx *)arg;
+    int C  = ctx->C;
+    int HW = ctx->HW;
+    int base = HW / n_workers;
+    int rem  = HW % n_workers;
+    int i_start = tid * base + (tid < rem ? tid : rem);
+    int i_end   = i_start + base + (tid < rem ? 1 : 0);
+    if (i_start >= i_end) return;
+
+    float *sc = (float *)i4_alloc64((size_t)HW * sizeof(float));
+    if (!sc) {
+        ctx->errs[tid] = -1;
+        return;
+    }
+    float scale = ctx->scale;
+    for (int i = i_start; i < i_end; i++) {
+        const float *qi = ctx->qt + (size_t)i * (size_t)C;
+        float max_s = -INFINITY;
+        for (int j = 0; j < HW; j++) {
+            float dot = i4_dot_f32(qi, ctx->kt + (size_t)j * (size_t)C, C) * scale;
+            sc[j] = dot;
+            if (dot > max_s) max_s = dot;
+        }
+        float sum_e = 0.0f;
+        for (int j = 0; j < HW; j++) { sc[j] = expf(sc[j] - max_s); sum_e += sc[j]; }
+        float inv = 1.0f / (sum_e + 1e-12f);
+        for (int j = 0; j < HW; j++) sc[j] *= inv;
+        for (int c = 0; c < C; c++) {
+            const float *vc = ctx->v + (size_t)c * (size_t)HW;
+            ctx->ao[(size_t)c * (size_t)HW + (size_t)i] = i4_dot_f32(sc, vc, HW);
+        }
+    }
+    free(sc);
+}
+
+static int i4_vae_attn_forward(const I4VaeAttnBlock *ab, const float *x, int H, int W, float *out, I4ThreadPool *pool) {
     int C  = ab->ch;
     int HW = H * W;
     size_t N = (size_t)C * (size_t)HW;
@@ -2826,46 +3992,63 @@ static int i4_vae_attn_forward(const I4VaeAttnBlock *ab, const float *x, int H, 
     float *q  = (float *)i4_alloc64(N * sizeof(float));
     float *k  = (float *)i4_alloc64(N * sizeof(float));
     float *v  = (float *)i4_alloc64(N * sizeof(float));
+    float *qt = (float *)i4_alloc64(N * sizeof(float));
+    float *kt = (float *)i4_alloc64(N * sizeof(float));
     float *ao = (float *)i4_alloc64(N * sizeof(float));
-    float *sc = (float *)i4_alloc64((size_t)HW * sizeof(float));
-    if (!hn || !q || !k || !v || !ao || !sc) {
-        free(hn); free(q); free(k); free(v); free(ao); free(sc);
+    if (!hn || !q || !k || !v || !qt || !kt || !ao) {
+        free(hn); free(q); free(k); free(v); free(qt); free(kt); free(ao);
         return -1;
     }
 
-    i4_group_norm_chw(&ab->norm, x, H, W, hn);
-    i4_conv2d_chw(&ab->q, hn, H, W, q);
-    i4_conv2d_chw(&ab->k, hn, H, W, k);
-    i4_conv2d_chw(&ab->v, hn, H, W, v);
+    i4_group_norm_chw(&ab->norm, x, H, W, hn, pool);
+    if (i4_conv2d_chw(&ab->q, hn, H, W, q, pool) != 0 ||
+        i4_conv2d_chw(&ab->k, hn, H, W, k, pool) != 0 ||
+        i4_conv2d_chw(&ab->v, hn, H, W, v, pool) != 0) {
+        free(hn); free(q); free(k); free(v); free(qt); free(kt); free(ao);
+        return -1;
+    }
 
-    /* Single-head attention over spatial tokens (HW, C) */
-    float scale = 1.0f / sqrtf((float)C);
+    /* Transpose Q, K from [C, HW] to [HW, C] for contiguous SIMD dot products */
     for (int i = 0; i < HW; i++) {
-        float max_s = -INFINITY;
-        for (int j = 0; j < HW; j++) {
-            float dot = 0.0f;
-            for (int c = 0; c < C; c++) {
-                dot += q[(size_t)c * (size_t)HW + (size_t)i] * k[(size_t)c * (size_t)HW + (size_t)j];
-            }
-            dot *= scale;
-            sc[j] = dot;
-            if (dot > max_s) max_s = dot;
-        }
-        float sum_e = 0.0f;
-        for (int j = 0; j < HW; j++) { sc[j] = expf(sc[j] - max_s); sum_e += sc[j]; }
-        float inv = 1.0f / (sum_e + 1e-12f);
+        float *qr = qt + (size_t)i * (size_t)C;
+        float *kr = kt + (size_t)i * (size_t)C;
         for (int c = 0; c < C; c++) {
-            float acc = 0.0f;
-            const float *vc = v + (size_t)c * (size_t)HW;
-            for (int j = 0; j < HW; j++) acc += (sc[j] * inv) * vc[j];
-            ao[(size_t)c * (size_t)HW + (size_t)i] = acc;
+            qr[c] = q[(size_t)c * (size_t)HW + (size_t)i];
+            kr[c] = k[(size_t)c * (size_t)HW + (size_t)i];
         }
     }
-    i4_conv2d_chw(&ab->proj_out, ao, H, W, hn);
-    for (size_t i = 0; i < N; i++) out[i] = x[i] + hn[i];
 
-    free(hn); free(q); free(k); free(v); free(ao); free(sc);
-    return 0;
+    /* Single-head attention over spatial tokens (HW, C) parallelized across spatial positions */
+    I4VaeAttnCtx actx;
+    memset(&actx, 0, sizeof(actx));
+    actx.qt    = qt;
+    actx.kt    = kt;
+    actx.v     = v;
+    actx.ao    = ao;
+    actx.C     = C;
+    actx.HW    = HW;
+    actx.scale = 1.0f / sqrtf((float)C);
+
+    int nt = (pool && pool->n_threads > 1) ? pool->n_threads : 1;
+    if (nt > 64) nt = 64;
+    if (nt > HW) nt = HW;
+    if ((size_t)HW * (size_t)HW * (size_t)C < 65536u) nt = 1;
+    i4_pool_run(nt > 1 ? pool : NULL, nt, i4_vae_attn_worker_fn, &actx);
+    int rc = 0;
+    for (int t = 0; t < nt; t++) {
+        if (actx.errs[t] != 0) rc = -1;
+    }
+
+    if (rc == 0) {
+        if (i4_conv2d_chw(&ab->proj_out, ao, H, W, hn, pool) != 0) {
+            rc = -1;
+        } else {
+            for (size_t i = 0; i < N; i++) out[i] = x[i] + hn[i];
+        }
+    }
+
+    free(hn); free(q); free(k); free(v); free(qt); free(kt); free(ao);
+    return rc;
 }
 
 static int i4_synth_conv2d(I4Conv2d *c, int in_ch, int out_ch, int k, I4Rng *rng, size_t *tb) {
@@ -2878,6 +4061,7 @@ static int i4_synth_conv2d(I4Conv2d *c, int in_ch, int out_ch, int k, I4Rng *rng
     if (!c->weight || !c->bias) return -1;
     float s = 0.5f / sqrtf((float)(in_ch * k * k));
     for (size_t i = 0; i < nw; i++) c->weight[i] = i4_rng_normal(rng) * s;
+    if (i4_conv2d_pack_bf16(c) != 0) return -1;
     if (tb) *tb += (nw + (size_t)out_ch) * sizeof(float);
     return 0;
 }
@@ -2972,6 +4156,7 @@ TriPiIdeogram4Vae *tripi_i4_vae_create_synthetic(
         i4_synth_conv2d(&vae->conv_out, block_in, 3, 3, &rng, &vae->weight_bytes) != 0) {
         tripi_i4_vae_free(vae); return NULL;
     }
+    vae->pool = i4_pool_create(vae->n_threads);
     return vae;
 }
 
@@ -3017,6 +4202,10 @@ static int i4_load_vae_conv2d(
                        nkb, dkb, out_ch);
             return -1;
         }
+    }
+    if (i4_conv2d_pack_bf16(c) != 0) {
+        i4_set_err(err, err_cap, "OOM packing VAE conv BF16 weight %s / %s", nkw, dkw);
+        return -1;
     }
     if (tb) *tb += (nw + (tbi ? (size_t)out_ch : 0u)) * sizeof(float);
     return 0;
@@ -3194,6 +4383,7 @@ TriPiIdeogram4Vae *tripi_i4_vae_load(
     }
 
     i4_archive_close(ar);
+    vae->pool = i4_pool_create(vae->n_threads);
     return vae;
 
 fail:
@@ -3225,19 +4415,23 @@ int tripi_i4_vae_decode(
     if (vae->post_quant_conv.weight) {
         z_pq = (float *)i4_alloc64((size_t)z_ch * (size_t)H * (size_t)W * sizeof(float));
         if (!z_pq) return -1;
-        i4_conv2d_chw(&vae->post_quant_conv, latents_chw, H, W, z_pq);
+        if (i4_conv2d_chw(&vae->post_quant_conv, latents_chw, H, W, z_pq, vae->pool) != 0) {
+            free(z_pq); return -1;
+        }
         conv_in_src = z_pq;
     }
     float *h    = (float *)i4_alloc64((size_t)cur_ch * (size_t)H * (size_t)W * sizeof(float));
     float *tmp  = (float *)i4_alloc64((size_t)cur_ch * (size_t)H * (size_t)W * sizeof(float));
     if (!h || !tmp) { free(z_pq); free(h); free(tmp); return -1; }
 
-    i4_conv2d_chw(&vae->conv_in, conv_in_src, H, W, h);
+    if (i4_conv2d_chw(&vae->conv_in, conv_in_src, H, W, h, vae->pool) != 0) {
+        free(z_pq); free(h); free(tmp); return -1;
+    }
     free(z_pq);
 
-    if (i4_resblock_forward(&vae->mid_block_1, h, H, W, tmp) != 0 ||
-        i4_vae_attn_forward(&vae->mid_attn_1, tmp, H, W, h) != 0 ||
-        i4_resblock_forward(&vae->mid_block_2, h, H, W, tmp) != 0) {
+    if (i4_resblock_forward(&vae->mid_block_1, h, H, W, tmp, vae->pool) != 0 ||
+        i4_vae_attn_forward(&vae->mid_attn_1, tmp, H, W, h, vae->pool) != 0 ||
+        i4_resblock_forward(&vae->mid_block_2, h, H, W, tmp, vae->pool) != 0) {
         free(h); free(tmp); return -1;
     }
     free(h);
@@ -3247,7 +4441,7 @@ int tripi_i4_vae_decode(
         for (int b = 0; b < vae->up[lv].n_blocks; b++) {
             const I4ResnetBlock *rb = &vae->up[lv].blocks[b];
             float *nxt = (float *)i4_alloc64((size_t)rb->out_ch * (size_t)H * (size_t)W * sizeof(float));
-            if (!nxt || i4_resblock_forward(rb, h, H, W, nxt) != 0) {
+            if (!nxt || i4_resblock_forward(rb, h, H, W, nxt, vae->pool) != 0) {
                 free(nxt); free(h); return -1;
             }
             free(h);
@@ -3261,7 +4455,9 @@ int tripi_i4_vae_decode(
             if (!up_nn || !up_conv) { free(up_nn); free(up_conv); free(h); return -1; }
             i4_upsample_2x_nearest(h, cur_ch, H, W, up_nn);
             free(h);
-            i4_conv2d_chw(&vae->up[lv].upsample_conv, up_nn, H2, W2, up_conv);
+            if (i4_conv2d_chw(&vae->up[lv].upsample_conv, up_nn, H2, W2, up_conv, vae->pool) != 0) {
+                free(up_nn); free(up_conv); return -1;
+            }
             free(up_nn);
             h = up_conv;
             H = H2; W = W2;
@@ -3273,10 +4469,12 @@ int tripi_i4_vae_decode(
     float *rgb    = (float *)i4_alloc64((size_t)3 * (size_t)H * (size_t)W * sizeof(float));
     if (!h_norm || !rgb) { free(h_norm); free(rgb); free(h); return -1; }
 
-    i4_group_norm_chw(&vae->norm_out, h, H, W, h_norm);
+    i4_group_norm_chw(&vae->norm_out, h, H, W, h_norm, vae->pool);
     free(h);
     for (size_t i = 0; i < fn; i++) h_norm[i] = i4_silu(h_norm[i]);
-    i4_conv2d_chw(&vae->conv_out, h_norm, H, W, rgb);
+    if (i4_conv2d_chw(&vae->conv_out, h_norm, H, W, rgb, vae->pool) != 0) {
+        free(h_norm); free(rgb); return -1;
+    }
     free(h_norm);
 
     size_t hw = (size_t)H * (size_t)W;
@@ -4747,6 +5945,7 @@ static int i4_qwen3vl_encode_prompt(
     int rc = 0;
     float attn_scale = 1.0f / sqrtf((float)HD);
     int gqa_rep = NH / NKV;
+    I4ThreadPool *qpool = i4_pool_create(nt);
 
     for (int l = 0; l < qc.num_layers; l++) {
         char k[256];
@@ -4809,9 +6008,9 @@ static int i4_qwen3vl_encode_prompt(
         /* 1. Self-Attention with required QK-RMSNorm + 1D RoPE + Causal GQA */
         i4_rms_norm(h, in_ln, L, H, qc.rms_norm_eps, h_norm);
         int lin_err = 0;
-        if (i4_linear_forward(&wq, h_norm, L, q_buf, nt) != 0 ||
-            i4_linear_forward(&wk, h_norm, L, k_buf, nt) != 0 ||
-            i4_linear_forward(&wv, h_norm, L, v_buf, nt) != 0) lin_err = -1;
+        if (i4_linear_forward(&wq, h_norm, L, q_buf, qpool) != 0 ||
+            i4_linear_forward(&wk, h_norm, L, k_buf, qpool) != 0 ||
+            i4_linear_forward(&wv, h_norm, L, v_buf, qpool) != 0) lin_err = -1;
 
         for (int t = 0; t < L && lin_err == 0; t++) {
             for (int hh = 0; hh < NH; hh++) {
@@ -4859,20 +6058,20 @@ static int i4_qwen3vl_encode_prompt(
                 }
             }
         }
-        if (lin_err == 0 && i4_linear_forward(&wo, a_out, L, o_out, nt) != 0) lin_err = -1;
+        if (lin_err == 0 && i4_linear_forward(&wo, a_out, L, o_out, qpool) != 0) lin_err = -1;
         if (lin_err == 0) {
             for (size_t i = 0; i < lh_sz; i++) h[i] += o_out[i];
 
             /* 2. SwiGLU MLP */
             i4_rms_norm(h, post_ln, L, H, qc.rms_norm_eps, h_norm);
-            if (i4_linear_forward(&wg, h_norm, L, g_buf, nt) != 0 ||
-                i4_linear_forward(&wu, h_norm, L, u_buf, nt) != 0) lin_err = -1;
+            if (i4_linear_forward(&wg, h_norm, L, g_buf, qpool) != 0 ||
+                i4_linear_forward(&wu, h_norm, L, u_buf, qpool) != 0) lin_err = -1;
             if (lin_err == 0) {
                 for (size_t i = 0; i < lff_sz; i++) {
                     float gv = g_buf[i];
                     g_buf[i] = (gv / (1.0f + expf(-gv))) * u_buf[i];
                 }
-                if (i4_linear_forward(&wd, g_buf, L, o_out, nt) != 0) lin_err = -1;
+                if (i4_linear_forward(&wd, g_buf, L, o_out, qpool) != 0) lin_err = -1;
                 if (lin_err == 0) {
                     for (size_t i = 0; i < lh_sz; i++) h[i] += o_out[i];
                 }
@@ -4903,6 +6102,7 @@ static int i4_qwen3vl_encode_prompt(
         }
     }
 
+    i4_pool_destroy(qpool);
     i4_archive_close(ar);
     free(tap_layers);
     free(h); free(h_norm); free(q_buf); free(k_buf); free(v_buf);
@@ -5023,5 +6223,196 @@ int tripi_i4_generate_png(
                                                  gcfg, out_png, out_png_len, stats, err, err_cap);
     free(text_features);
     tripi_i4_pipeline_free(pipe);
+    return rc;
+}
+
+/* Internal host-test hook: build a deterministic synthetic I4Linear of any
+ * TriPiI4WeightDtype and execute i4_linear_forward via I4ThreadPool. */
+int tripi_i4_test_linear_forward_dtype(
+    TriPiI4WeightDtype dtype,
+    int M,
+    int N,
+    int K,
+    int n_threads,
+    uint64_t seed,
+    const float *x,
+    float *y
+) {
+    if (!x || !y || M <= 0 || N <= 0 || K <= 0) return -1;
+    size_t ne = (size_t)N * (size_t)K;
+    float *w_ref = (float *)i4_alloc64(ne * sizeof(float));
+    float *bias  = (float *)i4_alloc64((size_t)N * sizeof(float));
+    if (!w_ref || !bias) {
+        free(w_ref); free(bias);
+        return -1;
+    }
+    I4Rng rng;
+    i4_rng_seed(&rng, seed);
+    float s_init = 1.0f / sqrtf((float)K);
+    for (size_t i = 0; i < ne; i++) w_ref[i] = i4_rng_normal(&rng) * s_init;
+    for (int r = 0; r < N; r++) bias[r] = i4_rng_normal(&rng) * 0.1f;
+
+    I4Linear lin;
+    memset(&lin, 0, sizeof(lin));
+    lin.in_features  = K;
+    lin.out_features = N;
+    lin.dtype        = dtype;
+    lin.bias         = bias;
+
+    int prep_rc = 0;
+    switch (dtype) {
+        case TRIPI_I4_DTYPE_F32:
+            lin.weight = w_ref;
+            w_ref = NULL;
+            break;
+        case TRIPI_I4_DTYPE_F16: {
+            uint16_t *w16 = (uint16_t *)i4_alloc64(ne * sizeof(uint16_t));
+            if (!w16) { prep_rc = -1; break; }
+            for (size_t i = 0; i < ne; i++) w16[i] = tripi_i4_f32_to_f16(w_ref[i]);
+            lin.weight = w16;
+            break;
+        }
+        case TRIPI_I4_DTYPE_BF16: {
+            uint16_t *w16 = (uint16_t *)i4_alloc64(ne * sizeof(uint16_t));
+            if (!w16) { prep_rc = -1; break; }
+            for (size_t i = 0; i < ne; i++) w16[i] = tripi_i4_f32_to_bf16(w_ref[i]);
+            lin.weight = w16;
+            break;
+        }
+        case TRIPI_I4_DTYPE_FP8_E4M3: {
+            uint8_t *w8 = (uint8_t *)i4_alloc64(ne);
+            float *sc = (float *)i4_alloc64((size_t)N * sizeof(float));
+            if (!w8 || !sc) { free(w8); free(sc); prep_rc = -1; break; }
+            for (int r = 0; r < N; r++) {
+                const float *wr = w_ref + (size_t)r * (size_t)K;
+                float amax = 1e-6f;
+                for (int c = 0; c < K; c++) {
+                    float a = fabsf(wr[c]);
+                    if (a > amax) amax = a;
+                }
+                float row_s = amax / 448.0f;
+                sc[r] = row_s;
+                for (int c = 0; c < K; c++) {
+                    w8[(size_t)r * (size_t)K + (size_t)c] = tripi_i4_f32_to_fp8_e4m3fn(wr[c] / row_s);
+                }
+            }
+            lin.weight    = w8;
+            lin.row_scale = sc;
+            break;
+        }
+        case TRIPI_I4_DTYPE_NF4: {
+            int bs = 64;
+            size_t n_bytes = (ne + 1u) / 2u;
+            size_t n_blks  = (ne + (size_t)bs - 1u) / (size_t)bs;
+            uint8_t *wp = (uint8_t *)i4_alloc64(n_bytes);
+            float *am = (float *)i4_alloc64(n_blks * sizeof(float));
+            if (!wp || !am) { free(wp); free(am); prep_rc = -1; break; }
+            for (size_t b = 0; b < n_blks; b++) {
+                size_t start = b * (size_t)bs;
+                size_t end = start + (size_t)bs;
+                if (end > ne) end = ne;
+                float amax = 1e-6f;
+                for (size_t i = start; i < end; i++) {
+                    float a = fabsf(w_ref[i]);
+                    if (a > amax) amax = a;
+                }
+                am[b] = amax;
+                for (size_t i = start; i < end; i++) {
+                    float v = w_ref[i] / amax;
+                    uint8_t best_q = 0;
+                    float best_d = fabsf(v - TRIPI_I4_NF4_LUT[0]);
+                    for (uint8_t q = 1; q < 16; q++) {
+                        float d = fabsf(v - TRIPI_I4_NF4_LUT[q]);
+                        if (d < best_d) { best_d = d; best_q = q; }
+                    }
+                    if ((i & 1u) == 0u) wp[i >> 1] |= (uint8_t)(best_q << 4);
+                    else                wp[i >> 1] |= best_q;
+                }
+            }
+            lin.weight    = wp;
+            lin.absmax    = am;
+            lin.blocksize = bs;
+            break;
+        }
+        case TRIPI_I4_DTYPE_Q8_0: {
+            size_t bpr = ((size_t)K + 31u) / 32u;
+            uint8_t *wq = (uint8_t *)i4_alloc64((size_t)N * bpr * 34u);
+            if (!wq) { prep_rc = -1; break; }
+            for (int r = 0; r < N; r++) {
+                const float *wr = w_ref + (size_t)r * (size_t)K;
+                uint8_t *rb = wq + (size_t)r * bpr * 34u;
+                for (size_t b = 0; b < bpr; b++) {
+                    int c0 = (int)(b * 32u);
+                    int lim = (c0 + 32 <= K) ? 32 : (K - c0);
+                    float amax = 1e-6f;
+                    for (int j = 0; j < lim; j++) {
+                        float a = fabsf(wr[c0 + j]);
+                        if (a > amax) amax = a;
+                    }
+                    float d = amax / 127.0f;
+                    uint16_t d16 = tripi_i4_f32_to_f16(d);
+                    float d_actual = tripi_i4_f16_to_f32(d16);
+                    if (d_actual == 0.0f) d_actual = 1e-6f;
+                    memcpy(rb + b * 34u, &d16, 2);
+                    int8_t *qs = (int8_t *)(rb + b * 34u + 2u);
+                    for (int j = 0; j < lim; j++) {
+                        int qv = (int)lroundf(wr[c0 + j] / d_actual);
+                        if (qv < -127) qv = -127;
+                        if (qv >  127) qv =  127;
+                        qs[j] = (int8_t)qv;
+                    }
+                }
+            }
+            lin.weight = wq;
+            break;
+        }
+        case TRIPI_I4_DTYPE_Q4_0: {
+            size_t bpr = ((size_t)K + 31u) / 32u;
+            uint8_t *wq = (uint8_t *)i4_alloc64((size_t)N * bpr * 18u);
+            if (!wq) { prep_rc = -1; break; }
+            for (int r = 0; r < N; r++) {
+                const float *wr = w_ref + (size_t)r * (size_t)K;
+                uint8_t *rb = wq + (size_t)r * bpr * 18u;
+                for (size_t b = 0; b < bpr; b++) {
+                    int c0 = (int)(b * 32u);
+                    int lim = (c0 + 32 <= K) ? 32 : (K - c0);
+                    float amax = 1e-6f;
+                    for (int j = 0; j < lim; j++) {
+                        float a = fabsf(wr[c0 + j]);
+                        if (a > amax) amax = a;
+                    }
+                    float d = amax / 7.0f;
+                    uint16_t d16 = tripi_i4_f32_to_f16(d);
+                    float d_actual = tripi_i4_f16_to_f32(d16);
+                    if (d_actual == 0.0f) d_actual = 1e-6f;
+                    memcpy(rb + b * 18u, &d16, 2);
+                    uint8_t *qs = rb + b * 18u + 2u;
+                    for (int j = 0; j < 16; j++) {
+                        int lo = (j < lim) ? (int)lroundf(wr[c0 + j] / d_actual) + 8 : 8;
+                        int hi = (j + 16 < lim) ? (int)lroundf(wr[c0 + j + 16] / d_actual) + 8 : 8;
+                        if (lo < 0) lo = 0;
+                        if (lo > 15) lo = 15;
+                        if (hi < 0) hi = 0;
+                        if (hi > 15) hi = 15;
+                        qs[j] = (uint8_t)((lo & 0x0F) | ((hi & 0x0F) << 4));
+                    }
+                }
+            }
+            lin.weight = wq;
+            break;
+        }
+        default:
+            prep_rc = -1;
+            break;
+    }
+    free(w_ref);
+
+    int rc = -1;
+    if (prep_rc == 0) {
+        I4ThreadPool *pool = i4_pool_create(n_threads);
+        rc = i4_linear_forward(&lin, x, M, y, pool);
+        i4_pool_destroy(pool);
+    }
+    i4_linear_free(&lin);
     return rc;
 }

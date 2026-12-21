@@ -3395,6 +3395,11 @@ static void q4_forward_chunk_ex(const int32_t *ids, const float *embeds_opt, int
         if (Q4.in_verify && Q4.spec_keep_rows >= 2 && Q4.spec_keep_rows < n) {
             (void)tripi_spec_moe_skip_tail_strided(n, TOPK, TOPK, Q4.spec_keep_rows, top_ids, top_wts);
         }
+        if (Q4.in_verify && Q4.stream_store != NULL && n >= 2 &&
+            tripi_moe_prune_mode_from_env() != TRIPI_MOE_PRUNE_OFF) {
+            TriPiMoePruneConfig pcfg = tripi_moe_prune_config_from_env(TOPK);
+            (void)tripi_moe_prune_strided(n, TOPK, TOPK, s->NE, top_ids, top_wts, &pcfg, NULL);
+        }
 
         int q4_sh_lora = (v2_lora_rt_has(&Q4.lora, l, TRIPI_LORA_SHEXP_GATE) ||
                           v2_lora_rt_has(&Q4.lora, l, TRIPI_LORA_SHEXP_UP) ||

@@ -6,6 +6,19 @@ Compare [EcoSlop-9B](#ecoslop-9b-ecogptdualdet-v3-9b-ai-detector--universal-runt
 
 All measurements below were collected on a 32 GB CIX P1 (Sky1 / CD8180) system (Orange Pi 6 Plus reference board) with `./scripts/perf_mode.sh on`. For models larger than RAM, see [NVMe streaming](NVME_STREAMING.md). For long prompts, see [RULER 128K](LONG_CONTEXT_AND_RECALL.md). For statistically rigorous fresh-process A/B comparisons with interleaved ABBA/BAAB ordering, default 3-pair A/A noise calibration, 95% Student-t CI, and phase breakdown, run `./build/tripi-bench --paired-ab <target> --env-a "..." --env-b "..."`.
 
+## `v1.11.0` Additions (Ideogram 4 `BFMMLA` `5.16x`/`22.67x`, Bonsai-2 9B Vision, Live Gauntlet & PanVK Split-K Probe)
+
+Measured on 32 GB CIX P1 (`Sky1`, `8x Cortex-A720`, `1000 MHz` Mali-G720, `./scripts/perf_mode.sh on`, `LTO=1`; **`31` models / `96` targets** in [`bench/scoreboard.json`](../bench/scoreboard.json), `0` skipped, `0` failed):
+
+| Model / Probe | Measured Result (`CIX P1`) | Notes |
+| :--- | :--- | :--- |
+| [**Ideogram 4 NF4**](models/ideogram-4.md) (`ideogram-4-nf4-cpu`, `256x256`) | **`26.49 s/step`** DiT (**`5.16x`**) / **`2.56 s`** VAE (**`22.67x`**) / **`54.81 s`** 1-step E2E (**`4.18x`**) | Persistent `I4ThreadPool` + ARMv9.2 `BFMMLA` 4×8 GEMM & L2-blocked im2col VAE; `12,433 MiB` HWM (`0` extra weight RAM) |
+| [**Bonsai 2 9B Vision**](models/bonsai-2-vision.md) (`bonsai-2-9b-vision-cpu`, `384px`) | `11.27 s` ViT / **`64.91 pp`** (`622` tok) / `15.85 tg128` (`e2e 28.86 s`, `3,246 MiB` RSS) | `PQ2_0-MTP` + `mmproj-Q8_0` (`576` visual tokens, `runs=3`) |
+| [**Bonsai 2 9B Vision**](models/bonsai-2-vision.md) (`bonsai-2-9b-vision-accel-spec`) | **`10.31 s` ViT (`-8.6%`)** / `64.08 pp` / **`25.87* tg128`** (`+63.2%`, `tau=2.82`, `e2e 24.95 s`) | Mali-G720 ViT (`0.24`) + built-in Auto-MTP (`3,656 MiB` RSS) |
+| **Live Agentic Coding Gauntlet** ([`bench/agent_gauntlet_baseline.json`](../bench/agent_gauntlet_baseline.json)) | **`3/3 PASS`** (`43.31 s` total: `13.93 s` / `19.18 s` / `10.19 s`) | `SmolSwarm-9B-Q4_K_M` + Zhouyi V3 NPU via `tripi-server` `v1.11.0` (`run_agent_gauntlet.sh`) |
+| **PanVK Split-K Attention Crossover** ([`bench/panvk_splitk_crossover.json`](../bench/panvk_splitk_crossover.json)) | **`24/24` correct** (`max_abs_err <= 5e-6`); `f16 M=1` GPU wins at `2048`/`4096` (`1.20x`/`1.63x`) | Mali-G720 MC10 (Mesa `26.2.8-2`) vs `8x A720` FlashDecoding (`NH=32, NKV=8, HD=128`); CPU stays `1.10x–5.7x` faster at `M=4/8` & `q8_0` (`3.4x–5.7x` on all except `q8_0 M=8 ctx=2048`) |
+| **NVMe-Streamed MoE Mask & Prune A/B** (`Qwen4-35B-A3B`, `--stream --cache-gib 4 --mtp`) | `TRIPI_MOE_PRUNE=singleton`: **`6.84 tok/s`** (**`+7.6%`** vs `6.36` warm); `TRIPI_SPEC_MOE_MASK=1`: `100%` bit-exact (`6.03`) | Both strictly opt-in (default OFF); `safehighk`: `6.17 tok/s` (`tau=2.86`) |
+
 ## `v1.10.0` Additions (Cascade-3 CPU SDOT `4.4x–4.8x` + Mali GPU Head `+28%`, W2 Runtime Probing, `LTO=1` Default)
 
 Measured on 32 GB CIX P1 (`Sky1`, `8x Cortex-A720`, `32 GB LPDDR5`, `./scripts/perf_mode.sh on`):

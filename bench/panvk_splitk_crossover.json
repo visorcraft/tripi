@@ -1,0 +1,250 @@
+{
+  "mode": "live",
+  "timestamp": 1797819674,
+  "provenance": {
+    "kernel": "Linux 6.19.0-sky1-latest.r5 aarch64",
+    "mesa_vulkan_drivers": "26.2.8-2",
+    "panvk_info": [
+      "driverVersion      = 26.2.8",
+      "deviceName         = Mali-G720 MC10",
+      "driverID           = DRIVER_ID_MESA_PANVK",
+      "driverName         = panvk",
+      "driverInfo         = Mesa 26.2.8-2",
+      "driverVersion      = 26.2.8"
+    ],
+    "cpu_governor": "performance",
+    "gpu_devfreq_path": "/sys/class/devfreq/15000000.gpu",
+    "gpu_cur_mhz": 1000.0,
+    "gpu_max_mhz": 1000.0
+  },
+  "caps": {
+    "device_name": "Mali-G720 MC10",
+    "api_version": "1.4.354",
+    "vendor_id": 5045,
+    "device_id": 3362783240,
+    "subgroup_size": 16,
+    "has_fp16": true,
+    "has_int8": true,
+    "has_storage_16bit": true,
+    "has_storage_8bit": true,
+    "has_dot_product": true,
+    "coherent_heap_bytes": 24650973184
+  },
+  "config": {
+    "NH": 32,
+    "NKV": 8,
+    "HD": 128,
+    "tile_len": 256,
+    "iters": 5,
+    "cpu_threads": 8,
+    "M_sweep": [
+      1,
+      4,
+      8
+    ],
+    "ctx_sweep": [
+      2048,
+      4096,
+      8192,
+      16384
+    ]
+  },
+  "sweep": {
+    "f16": {
+      "M=1": {
+        "2048": {
+          "cpu_ms": 5.858,
+          "gpu_ms": 4.888,
+          "gpu_speedup_vs_cpu": 1.198,
+          "max_abs_err": 1e-06,
+          "correct": true
+        },
+        "4096": {
+          "cpu_ms": 11.639,
+          "gpu_ms": 7.141,
+          "gpu_speedup_vs_cpu": 1.63,
+          "max_abs_err": 1e-06,
+          "correct": true
+        },
+        "8192": {
+          "cpu_ms": 2.851,
+          "gpu_ms": 14.449,
+          "gpu_speedup_vs_cpu": 0.197,
+          "max_abs_err": 3e-06,
+          "correct": true
+        },
+        "16384": {
+          "cpu_ms": 6.179,
+          "gpu_ms": 25.137,
+          "gpu_speedup_vs_cpu": 0.246,
+          "max_abs_err": 5e-06,
+          "correct": true
+        }
+      },
+      "M=4": {
+        "2048": {
+          "cpu_ms": 2.523,
+          "gpu_ms": 12.956,
+          "gpu_speedup_vs_cpu": 0.195,
+          "max_abs_err": 1e-06,
+          "correct": true
+        },
+        "4096": {
+          "cpu_ms": 4.975,
+          "gpu_ms": 24.918,
+          "gpu_speedup_vs_cpu": 0.2,
+          "max_abs_err": 1e-06,
+          "correct": true
+        },
+        "8192": {
+          "cpu_ms": 11.471,
+          "gpu_ms": 46.195,
+          "gpu_speedup_vs_cpu": 0.248,
+          "max_abs_err": 3e-06,
+          "correct": true
+        },
+        "16384": {
+          "cpu_ms": 25.451,
+          "gpu_ms": 89.936,
+          "gpu_speedup_vs_cpu": 0.283,
+          "max_abs_err": 5e-06,
+          "correct": true
+        }
+      },
+      "M=8": {
+        "2048": {
+          "cpu_ms": 4.813,
+          "gpu_ms": 24.68,
+          "gpu_speedup_vs_cpu": 0.195,
+          "max_abs_err": 1e-06,
+          "correct": true
+        },
+        "4096": {
+          "cpu_ms": 9.728,
+          "gpu_ms": 46.14,
+          "gpu_speedup_vs_cpu": 0.211,
+          "max_abs_err": 1e-06,
+          "correct": true
+        },
+        "8192": {
+          "cpu_ms": 23.282,
+          "gpu_ms": 89.663,
+          "gpu_speedup_vs_cpu": 0.26,
+          "max_abs_err": 3e-06,
+          "correct": true
+        },
+        "16384": {
+          "cpu_ms": 52.045,
+          "gpu_ms": 177.402,
+          "gpu_speedup_vs_cpu": 0.293,
+          "max_abs_err": 5e-06,
+          "correct": true
+        }
+      }
+    },
+    "q8_0": {
+      "M=1": {
+        "2048": {
+          "cpu_ms": 0.915,
+          "gpu_ms": 5.25,
+          "gpu_speedup_vs_cpu": 0.174,
+          "max_abs_err": 1e-06,
+          "correct": true
+        },
+        "4096": {
+          "cpu_ms": 1.687,
+          "gpu_ms": 7.475,
+          "gpu_speedup_vs_cpu": 0.226,
+          "max_abs_err": 2e-06,
+          "correct": true
+        },
+        "8192": {
+          "cpu_ms": 3.299,
+          "gpu_ms": 14.721,
+          "gpu_speedup_vs_cpu": 0.224,
+          "max_abs_err": 2e-06,
+          "correct": true
+        },
+        "16384": {
+          "cpu_ms": 6.511,
+          "gpu_ms": 26.84,
+          "gpu_speedup_vs_cpu": 0.243,
+          "max_abs_err": 5e-06,
+          "correct": true
+        }
+      },
+      "M=4": {
+        "2048": {
+          "cpu_ms": 3.022,
+          "gpu_ms": 14.419,
+          "gpu_speedup_vs_cpu": 0.21,
+          "max_abs_err": 1e-06,
+          "correct": true
+        },
+        "4096": {
+          "cpu_ms": 6.16,
+          "gpu_ms": 25.821,
+          "gpu_speedup_vs_cpu": 0.239,
+          "max_abs_err": 1e-06,
+          "correct": true
+        },
+        "8192": {
+          "cpu_ms": 12.198,
+          "gpu_ms": 47.856,
+          "gpu_speedup_vs_cpu": 0.255,
+          "max_abs_err": 2e-06,
+          "correct": true
+        },
+        "16384": {
+          "cpu_ms": 24.825,
+          "gpu_ms": 92.892,
+          "gpu_speedup_vs_cpu": 0.267,
+          "max_abs_err": 5e-06,
+          "correct": true
+        }
+      },
+      "M=8": {
+        "2048": {
+          "cpu_ms": 23.628,
+          "gpu_ms": 25.92,
+          "gpu_speedup_vs_cpu": 0.912,
+          "max_abs_err": 1e-06,
+          "correct": true
+        },
+        "4096": {
+          "cpu_ms": 11.601,
+          "gpu_ms": 47.817,
+          "gpu_speedup_vs_cpu": 0.243,
+          "max_abs_err": 1e-06,
+          "correct": true
+        },
+        "8192": {
+          "cpu_ms": 23.003,
+          "gpu_ms": 92.707,
+          "gpu_speedup_vs_cpu": 0.248,
+          "max_abs_err": 3e-06,
+          "correct": true
+        },
+        "16384": {
+          "cpu_ms": 46.069,
+          "gpu_ms": 183.922,
+          "gpu_speedup_vs_cpu": 0.25,
+          "max_abs_err": 5e-06,
+          "correct": true
+        }
+      }
+    }
+  },
+  "crossover_ctx": {
+    "f16": {
+      "M=1": 2048,
+      "M=4": null,
+      "M=8": null
+    },
+    "q8_0": {
+      "M=1": null,
+      "M=4": null,
+      "M=8": null
+    }
+  }
+}

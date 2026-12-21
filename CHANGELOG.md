@@ -2,6 +2,28 @@
 
 All notable changes to TriPi are documented in this file.
 
+## v1.11.0
+
+### Added
+- **Ideogram 4 `BFMMLA` DiT & FLUX.2 VAE Acceleration (`csrc/tripi_ideogram4.c`, `tests/host/test_ideogram4.c`):**
+  - Replaced per-matmul `pthread_create`/`pthread_join` with a persistent `I4ThreadPool` (`n_threads <= 1` inline), vectorized all 7 DiT linear weight dtypes (`NF4`, `FP8`, `BF16`, `F16`, `Q8_0`, `Q4_0`, `F32`) with 4-row × 8-token ARMv9.2 `BFMMLA` GEMM (`tripi_bfmmla_4rows_m8`) and a zero-division block-strided NF4 unpacker (zero extra permanent weight RAM; `TRIPI_I4_FP32_REF=1` preserves FP32 reference), and accelerated FLUX.2 32-ch KL VAE decoding with L2-blocked threaded `BFMMLA` im2col Conv2D plus threaded GroupNorm and spatial attention.
+  - Verified on 32 GB CIX P1 (`ideogram-4-nf4-cpu`, `256x256`, `LTO=1`, `./scripts/perf_mode.sh on`): DiT drops from **`136.64 -> 26.49 s/step` (`5.16x` faster)**, FLUX.2 VAE drops from **`58.10 -> 2.56 s` (`22.67x` faster)**, and 1-step E2E drops from **`229.09 -> 54.81 s` (`4.18x` faster)** at `12,433 MiB` HWM (`min_cos=0.999996` linear / `cos=0.999920` VAE vs FP32 reference).
+- **PrismML Ternary Bonsai 2 9B Vision (`csrc/tripi_bench.c`, `bench/scoreboard.json`, `docs/models/bonsai-2-vision.md`):**
+  - Staged and benchmarked `Ternary-Bonsai-2-9B-PQ2_0-MTP-Q8_0.gguf` + `Ternary-Bonsai-2-9B-mmproj-Q8_0.gguf` (`384x384` -> `576` visual / `622` total tokens, `runs=3`) on 32 GB CIX P1: `bonsai-2-9b-vision-cpu` reaches `11.27 s` ViT / `64.91 pp` / `15.85 tg128` (`3,246 MiB` RSS), and `bonsai-2-9b-vision-accel-spec` (Mali-G720 ViT `0.24` + built-in MTP) reaches **`10.31 s` ViT (`-8.6%`)** / `64.08 pp` / **`25.87* tg128` (`+63.2%`, `tau=2.82`)** (`3,656 MiB` RSS). Expanded `bench/scoreboard.json` to **`31` models / `96` targets** (`0` skipped, `0` failed) and added `optional_staged` quiet-skip support (including `deepseek-mla-cpu-plain`).
+- **Hadamard-Rotated Compressed KV Codec (`csrc/tripi_kv.h`, `csrc/tripi_kv_hadamard.{h,c}`, `csrc/exports/libtripi_v2.map`, `tests/host/test_kv_hadamard_unit.c`):**
+  - Added additive `TriPiKvFormat` enums (`TRIPI_KV_HAD4=3`, `TRIPI_KV_HAD3=4`, `TRIPI_KV_K8V4_HAD=5`), NEON+C11 normalized orthogonal FWHT (`tripi_fwht_inplace`), exact `N(0,1)` 3-bit Lloyd-Max (`50 B/head` at `D=128`, `5.12x` vs FP16, `14.73 dB` Gaussian SQNR), `HAD4` (`72 B/head`, `+12.37 dB` SQNR over plain `Q4_0` on 50× outlier channels), and `TriPiKvHybridCache` (exact BF16 recent-token ring + single-Q/single-O rotated-domain attention + rollback + tree compaction; `219/219` ASan+UBSan+LSan PASS).
+- **Opt-In Streaming MoE Pruning, Scan-Resistant LFU & Dual-Size Hot/Cold Arena (`csrc/tripi_moe_prune.h`, `csrc/tripi_stream.{h,c}`, `csrc/tripi_v2.c`, `csrc/tripi_qwen4.inc`, `tests/host/test_moe_prune_unit.c`):**
+  - Added strictly opt-in `TRIPI_MOE_PRUNE=0|singleton|safehighk` (anchor row `0` exact, consensus `>= 2` rows preserved, weights renormalized) wired into streaming verify paths; CIX P1 forced-streamed `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` (`--stream --cache-gib 4 --mtp`) measured **`+7.6%`** (`6.84` vs `6.36 tok/s` warm baseline, deterministic) for `singleton` and `100%` bit-exact parity for `TRIPI_SPEC_MOE_MASK=1`.
+  - Added scan-resistant prefill LFU (`bypass_cache == 1` skips decode LFU inflation) and additive `tripi_stream_create_dual()` dual-size hot/cold arena with compact->hot fallback, staging spill, no-deadlock fail-clean oversubscription handling, and preserved `312`-byte `TriPiStreamStats` ABI.
+- **Live Agentic Coding Gauntlet Baseline & PanVK Split-K Attention Crossover Probe (`scripts/run_agent_gauntlet.sh`, `tests/host/test_gauntlet_unit.sh`, `scripts/run_panvk_splitk_probe.sh`, `bench/agent_gauntlet_baseline.json`, `bench/panvk_splitk_crossover.json`):**
+  - Hardened `run_agent_gauntlet.sh` (`--timeout`, `/health` metadata & auto-model resolution, accurate timeout latency, PanVK-safe graceful `SIGTERM` on CLI timeout) with local mock-server unit test (`test_gauntlet_unit.sh`) and captured live CIX P1 `v1.11.0` baseline on `SmolSwarm-9B-Q4_K_M + NPU` (**`3/3 PASS`**, `43.31 s` total).
+  - Added `run_panvk_splitk_probe.sh` and measured live Mali-G720 MC10 (Mesa `26.2.8-2`) vs 8x Cortex-A720 FlashDecoding across `f16`/`q8_0`, `M ∈ {1,4,8}`, `ctx ∈ {2048..16384}` (**`24/24` correct**, `max_abs_err <= 5e-6`; `f16 M=1` GPU wins at `2048`/`4096` `1.20x/1.63x`, CPU stays `1.10x–5.7x` faster at `M=4/8` and `q8_0`).
+
+### Fixed
+- **Peer-Review Hardening (Codex Review):** Resolved dual-arena / `bypass_cache` batch oversubscription deadlock (`tripi_stream.c`), compact-slot `desc_required_bytes` bounds validation (`max(aligned_bytes, total_bytes)`), `i4_conv2d_chw` worker OOM error propagation and `nt <= 64` clamp (`tripi_ideogram4.c`), `tripi_kv_hadamard.h` `PUB_HDRS` installation (`Makefile`), and full-output `max_abs_err` gating in `run_panvk_splitk_probe.sh`. Expanded host sanitizer coverage to **19 suites** (ASan+UBSan+LSan+TSan) alongside `77/77` CIX P1 `make strict-test` and `100%` `make sanitize`.
+
+---
+
 ## v1.10.0
 
 ### Added

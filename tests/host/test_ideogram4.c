@@ -6,10 +6,12 @@
  *      -I csrc tests/host/test_ideogram4.c csrc/tripi_ideogram4.c csrc/tripi_png.c csrc/tripi_json.c \
  *      -lm -lpthread -o /tmp/test_ideogram4 && /tmp/test_ideogram4
  */
+#define _POSIX_C_SOURCE 200809L
 #include "tripi_ideogram4.h"
 
 #include <assert.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -844,6 +846,232 @@ static void test_cross_component_geometry_and_split_qkv_parity(void) {
     g_pass++;
 }
 
+extern int tripi_i4_test_linear_forward_dtype(
+    TriPiI4WeightDtype dtype,
+    int M,
+    int N,
+    int K,
+    int n_threads,
+    uint64_t seed,
+    const float *x,
+    float *y
+);
+
+static double i4_test_cosine(const float *a, const float *b, size_t n) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        double va = (double)a[i];
+        double vb = (double)b[i];
+        dot += va * vb;
+        na  += va * va;
+        nb  += vb * vb;
+    }
+    if (na == 0.0 && nb == 0.0) return 1.0;
+    if (na == 0.0 || nb == 0.0) return 0.0;
+    return dot / (sqrt(na) * sqrt(nb));
+}
+
+static void test_linear_parity_all_dtypes(void) {
+    const TriPiI4WeightDtype dtypes[7] = {
+        TRIPI_I4_DTYPE_NF4,
+        TRIPI_I4_DTYPE_FP8_E4M3,
+        TRIPI_I4_DTYPE_BF16,
+        TRIPI_I4_DTYPE_F16,
+        TRIPI_I4_DTYPE_Q8_0,
+        TRIPI_I4_DTYPE_Q4_0,
+        TRIPI_I4_DTYPE_F32
+    };
+    const int Ms[5] = { 1, 3, 8, 17, 64 };
+    const int shapes[2][2] = {
+        { 67, 192 }, /* multi-block K + non-multiple-of-4 N */
+        { 35, 131 }  /* odd K tail (non-multiple of 64/32/8) + non-multiple-of-4 N */
+    };
+
+    double min_cos = 1.0;
+    for (int si = 0; si < 2; si++) {
+        int N = shapes[si][0];
+        int K = shapes[si][1];
+        for (int mi = 0; mi < 5; mi++) {
+            int M = Ms[mi];
+            float *x     = (float *)malloc((size_t)M * (size_t)K * sizeof(float));
+            float *y_opt = (float *)malloc((size_t)M * (size_t)N * sizeof(float));
+            float *y_ref = (float *)malloc((size_t)M * (size_t)N * sizeof(float));
+            CHECK(x && y_opt && y_ref, "alloc parity buffers");
+            for (int i = 0; i < M * K; i++) {
+                x[i] = sinf((float)(i * 17 + mi * 7 + si * 3) * 0.031f) * 1.25f;
+            }
+            for (int di = 0; di < 7; di++) {
+                uint64_t seed = 0x1000ULL + (uint64_t)si * 100ULL + (uint64_t)di * 13ULL + (uint64_t)M;
+                unsetenv("TRIPI_I4_FP32_REF");
+                CHECK(tripi_i4_test_linear_forward_dtype(dtypes[di], M, N, K, 4, seed, x, y_opt) == 0,
+                      "fast linear forward");
+                setenv("TRIPI_I4_FP32_REF", "1", 1);
+                CHECK(tripi_i4_test_linear_forward_dtype(dtypes[di], M, N, K, 1, seed, x, y_ref) == 0,
+                      "ref linear forward");
+                unsetenv("TRIPI_I4_FP32_REF");
+
+                size_t total = (size_t)M * (size_t)N;
+                for (size_t i = 0; i < total; i++) {
+                    CHECK(isfinite(y_opt[i]) && isfinite(y_ref[i]), "linear output finite");
+                }
+                double c = i4_test_cosine(y_opt, y_ref, total);
+                if (c < min_cos) min_cos = c;
+                CHECK(c >= 0.9999, "linear fast vs FP32_REF cosine >= 0.9999");
+            }
+            free(x); free(y_opt); free(y_ref);
+        }
+    }
+    printf("[PASS] test_linear_parity_all_dtypes (7 dtypes x 5 M x 2 shapes, min_cos=%.6f)\n", min_cos);
+    g_pass++;
+}
+
+static void test_vae_decode_parity_ref(void) {
+    TriPiIdeogram4Config cfg;
+    tripi_i4_config_default(&cfg);
+    cfg.ae_channels = 32;
+    cfg.ae_scale_factor = 8;
+    cfg.vae_ch = 8;
+    cfg.vae_ch_mult[0] = 1;
+    cfg.vae_ch_mult[1] = 1;
+    cfg.vae_ch_mult[2] = 2;
+    cfg.vae_ch_mult[3] = 2;
+    cfg.vae_num_res_blocks = 1;
+    cfg.vae_num_groups = 4;
+
+    char err[256] = {0};
+    TriPiIdeogram4Vae *vae_mt  = tripi_i4_vae_create_synthetic(&cfg, 777, 4, err, sizeof(err));
+    TriPiIdeogram4Vae *vae_ref = tripi_i4_vae_create_synthetic(&cfg, 777, 1, err, sizeof(err));
+    CHECK(vae_mt != NULL && vae_ref != NULL, "create synthetic VAEs for parity");
+
+    /* 4x4 latent -> 32x32 RGB (exercises both fast interior and boundary 3x3 im2col + 1x1 + GN + attn) */
+    const int lat_h = 4, lat_w = 4;
+    const int out_h = lat_h * 8, out_w = lat_w * 8;
+    size_t n_lat = (size_t)cfg.ae_channels * (size_t)lat_h * (size_t)lat_w;
+    size_t n_rgb = (size_t)3 * (size_t)out_h * (size_t)out_w;
+
+    float *lat     = (float *)malloc(n_lat * sizeof(float));
+    float *rgb_opt = (float *)malloc(n_rgb * sizeof(float));
+    float *rgb_ref = (float *)malloc(n_rgb * sizeof(float));
+    CHECK(lat && rgb_opt && rgb_ref, "alloc vae parity buffers");
+    for (size_t i = 0; i < n_lat; i++) {
+        lat[i] = cosf((float)i * 0.11f) * 0.7f;
+    }
+
+    unsetenv("TRIPI_I4_FP32_REF");
+    CHECK(tripi_i4_vae_decode(vae_mt, lat, lat_h, lat_w, rgb_opt, NULL, err, sizeof(err)) == 0,
+          "threaded VAE decode");
+    setenv("TRIPI_I4_FP32_REF", "1", 1);
+    CHECK(tripi_i4_vae_decode(vae_ref, lat, lat_h, lat_w, rgb_ref, NULL, err, sizeof(err)) == 0,
+          "FP32_REF VAE decode");
+    unsetenv("TRIPI_I4_FP32_REF");
+
+    for (size_t i = 0; i < n_rgb; i++) {
+        CHECK(isfinite(rgb_opt[i]) && isfinite(rgb_ref[i]), "VAE RGB finite");
+    }
+    double c = i4_test_cosine(rgb_opt, rgb_ref, n_rgb);
+    CHECK(c >= 0.9999, "VAE threaded im2col+GEMM vs FP32_REF cosine >= 0.9999");
+
+    free(lat); free(rgb_opt); free(rgb_ref);
+    tripi_i4_vae_free(vae_mt);
+    tripi_i4_vae_free(vae_ref);
+    printf("[PASS] test_vae_decode_parity_ref (32x32 RGB, cos=%.6f)\n", c);
+    g_pass++;
+}
+
+typedef struct {
+    const TriPiIdeogram4Config *cfg;
+    uint64_t                    seed;
+    int                         n_threads;
+    int                         ok;
+} StressArg;
+
+static void *stress_worker_fn(void *p) {
+    StressArg *a = (StressArg *)p;
+    char err[256] = {0};
+    for (int iter = 0; iter < 3; iter++) {
+        TriPiIdeogram4Dit *cond = tripi_i4_dit_create_synthetic(a->cfg, a->seed + (uint64_t)iter, a->n_threads, err, sizeof(err));
+        TriPiIdeogram4Vae *vae  = tripi_i4_vae_create_synthetic(a->cfg, a->seed + 50u + (uint64_t)iter, a->n_threads, err, sizeof(err));
+        if (!cond || !vae) {
+            tripi_i4_dit_free(cond);
+            tripi_i4_vae_free(vae);
+            a->ok = 0;
+            return NULL;
+        }
+        TriPiIdeogram4 *pipe = tripi_i4_pipeline_create(a->cfg, cond, NULL, vae);
+        if (!pipe) {
+            tripi_i4_dit_free(cond);
+            tripi_i4_vae_free(vae);
+            a->ok = 0;
+            return NULL;
+        }
+        float text_feat[2 * 52];
+        for (int i = 0; i < 2 * 52; i++) text_feat[i] = 0.05f * sinf((float)(i + iter));
+        TriPiIdeogram4GenConfig gcfg;
+        tripi_i4_gen_config_preset(&gcfg, TRIPI_I4_PRESET_TURBO_12);
+        gcfg.width = 16;
+        gcfg.height = 16;
+        gcfg.num_steps = 2;
+        gcfg.guidance_schedule = NULL;
+        gcfg.guidance_scale = 1.0f;
+        gcfg.seed = a->seed + (uint64_t)iter;
+        uint8_t *rgb = NULL;
+        int w = 0, h = 0;
+        int rc = tripi_i4_generate_from_features(pipe, text_feat, 2, &gcfg, &rgb, &w, &h, NULL, err, sizeof(err));
+        free(rgb);
+        tripi_i4_pipeline_free(pipe);
+        if (rc != 0 || w != 16 || h != 16) {
+            a->ok = 0;
+            return NULL;
+        }
+    }
+    a->ok = 1;
+    return NULL;
+}
+
+static void test_multithread_pipeline_vae_stress(void) {
+    TriPiIdeogram4Config cfg;
+    tripi_i4_config_default(&cfg);
+    cfg.emb_dim = 32;
+    cfg.num_layers = 1;
+    cfg.num_heads = 2;
+    cfg.intermediate_size = 64;
+    cfg.adaln_dim = 16;
+    cfg.ae_channels = 32;
+    cfg.patch_size = 2;
+    cfg.in_channels = 128;
+    cfg.ae_scale_factor = 8;
+    cfg.qwen_hidden_size = 4;
+    cfg.num_activation_layers = 13;
+    cfg.llm_features_dim = 52;
+    cfg.mrope_section[0] = 2;
+    cfg.mrope_section[1] = 2;
+    cfg.mrope_section[2] = 2;
+    cfg.vae_ch = 8;
+    cfg.vae_ch_mult[0] = 1;
+    cfg.vae_ch_mult[1] = 1;
+    cfg.vae_ch_mult[2] = 2;
+    cfg.vae_ch_mult[3] = 2;
+    cfg.vae_num_res_blocks = 1;
+    cfg.vae_num_groups = 4;
+
+    /* Run 3 concurrent client threads creating/running/destroying pipelines with nt = {1, 2, 4} */
+    pthread_t th[3];
+    StressArg args[3] = {
+        { &cfg, 1001, 1, 0 },
+        { &cfg, 2002, 2, 0 },
+        { &cfg, 3003, 4, 0 }
+    };
+    for (int i = 0; i < 3; i++) {
+        CHECK(pthread_create(&th[i], NULL, stress_worker_fn, &args[i]) == 0, "spawn stress worker");
+    }
+    for (int i = 0; i < 3; i++) {
+        pthread_join(th[i], NULL);
+        CHECK(args[i].ok == 1, "stress worker succeeded cleanly");
+    }
+    printf("[PASS] test_multithread_pipeline_vae_stress (3 concurrent workers x 3 iters, nt={1,2,4})\n");
+    g_pass++;
+}
+
 int main(void) {
     test_fp8_and_nf4_dequant();
     test_qwen3_13layer_concat();
@@ -855,6 +1083,9 @@ int main(void) {
     test_safetensors_fp8_nf4_loader();
     test_undersized_tensor_rejection();
     test_cross_component_geometry_and_split_qkv_parity();
+    test_linear_parity_all_dtypes();
+    test_vae_decode_parity_ref();
+    test_multithread_pipeline_vae_stress();
     printf("\nAll %d Ideogram 4 unit tests PASSED.\n", g_pass);
     return 0;
 }

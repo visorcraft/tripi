@@ -56,7 +56,7 @@ Every operator in `csrc/tripi_ideogram4.c` is verified directly against `ideogra
 
 ## CIX P1 Acceleration & TeaCache Tuning
 
-- **Compact Native Weight Storage:** `I4Linear` retains weights in native FP8 `E4M3FN` (1 B/param + per-row F32 scale) or bitsandbytes `NF4` (0.5 B/param + blockwise absmax) and dequantizes on-the-fly during threaded CPU / ARMv9.2 NEON (`vfmaq_f32`) matmuls, avoiding a 37 GB F32 expansion.
+- **Compact Native Weight Storage & ARMv9.2 `BFMMLA` Acceleration (`v1.11.0`):** `I4Linear` retains weights in native FP8 `E4M3FN` (1 B/param + per-row F32 scale) or bitsandbytes `NF4` (0.5 B/param + blockwise absmax) and executes on a persistent `I4ThreadPool` using 4-row × 8-token ARMv9.2 `BFMMLA` GEMM (`tripi_bfmmla_4rows_m8`) with a zero-division block-strided NF4 unpacker (zero extra permanent weight RAM; set `TRIPI_I4_FP32_REF=1` for FP32 reference fallback). The FLUX.2 32-ch KL VAE uses L2-blocked threaded `BFMMLA` im2col Conv2D plus threaded GroupNorm and spatial self-attention.
 - **32 GB CIX P1 Memory Strategy:**
   - **NF4 (`ideogram-4-nf4-diffusers`):** Run Qwen3-VL-8B first to produce `[L_text, 53248]` conditioning features, release the text encoder, then keep conditional + unconditional DiT (`~9.4 GB`) and FLUX.2 VAE (`~335 MB`) resident in unified RAM.
   - **FP8 (`ideogram-4-fp8`):** Release Qwen3-VL-8B before loading DiT (`~9.3 GB` per transformer); if memory is tight, share `conditional_transformer` for the image-only unconditional branch (`uncond_dit = NULL`) to halve DiT RAM to `~9.3 GB`.
@@ -70,14 +70,14 @@ Every operator in `csrc/tripi_ideogram4.c` is verified directly against `ideogra
 
 Verified end-to-end on a 32 GB CIX P1 (`Sky1`, `8x Cortex-A720`, `32 GB LPDDR5`) against real gated `ideogram-ai/ideogram-4-nf4-diffusers` weights (`16.12 GB`, 27/27 SHA-256 verified files) using native C11 streaming Qwen3-VL-8B NF4 text encoder (36 executed transformer blocks with 13 retained activation taps) + NF4 split-QKV 9.3B DiT + FLUX.2 32-ch KL VAE (`--width 256 --height 256 --steps 4 --seed 42 --threads 8`):
 
-| Metric | Measured (`CIX P1`, `tripi-bench` `LTO=1`, `8x A720`) | Notes |
+| Metric | Measured (`CIX P1`, `tripi-bench` `v1.11.0`, `LTO=1`, `8x A720 BFMMLA`) | Notes |
 | :--- | ---: | :--- |
 | **Scoreboard Target** | `ideogram-4-nf4-cpu` | [`bench/scoreboard.json`](../../bench/scoreboard.json) (`./scripts/perf_mode.sh on`) |
 | **Output PNG** | `196,947 B` (`256x256` RGB8) | Valid finite non-blank warm-toned RGB (`R=81.7±15.7`, `G=57.4±13.1`, `B=38.8±10.7`), deterministic across runs |
-| **Qwen3-VL-8B NF4 Text Encode + Pipeline Load** | `34.31 s` (`~18 s` encode) | 36 executed transformer blocks / 13 retained activation taps; streamed layer-by-layer & unmapped before DiT load |
-| **9.3B NF4 DiT (cond+uncond CFG)** | **`136.64 s/step`** (`639.0 s` 4-step / `1,732.1 s` 12-step) | `-13.9%` faster with `LTO=1` + peak clocks (`158.73 s/step` baseline); fits in unified RAM (`12.46 GiB` HWM, zero swap) |
-| **FLUX.2 32-ch KL VAE Decode** | **`58.10 s`** (`256x256`) | `-40.2%` faster with `LTO=1` + peak clocks (`97.13 s` baseline); with `bn.running_mean` / `bn.running_var` latent denorm |
-| **PNG Encode** | `0.71 ms` | Zero-dep C11 PNG encoder |
+| **Qwen3-VL-8B NF4 Text Encode + Pipeline Load** | **`25.72 s`** | 36 executed transformer blocks / 13 retained activation taps; streamed layer-by-layer & unmapped before DiT load |
+| **9.3B NF4 DiT (cond+uncond CFG)** | **`26.49 s/step`** (`134.24 s` 4-step / `346.14 s` 12-step / `558.05 s` 20-step) | **`5.16x` faster** vs `v1.10.0` (`136.64 s/step`); persistent `I4ThreadPool` + 4×8 `BFMMLA` GEMM (`12.14 GiB` HWM, zero swap, zero extra weight RAM) |
+| **FLUX.2 32-ch KL VAE Decode** | **`2.56 s`** (`256x256`) | **`22.67x` faster** vs `v1.10.0` (`58.10 s`); L2-blocked threaded `BFMMLA` im2col Conv2D + threaded GroupNorm/Attn |
+| **1-Step End-to-End Wall** | **`54.81 s`** (`PNG 0.70 ms`) | **`4.18x` faster** vs `v1.10.0` (`229.09 s`); zero-dep C11 PNG encoder |
 
 ## Host Unit Tests
 

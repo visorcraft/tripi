@@ -1,0 +1,43 @@
+{
+  "mode": "server",
+  "target": "http://127.0.0.1:18080",
+  "timeout_s": 180.0,
+  "n_tasks": 3,
+  "n_passed": 3,
+  "total_latency_ms": 43305.39,
+  "pass": true,
+  "results": [
+    {
+      "id": "tool_read_c_bug",
+      "check_type": "tool_call",
+      "kind": "tool_call",
+      "pass": true,
+      "latency_ms": 13934.03,
+      "reason": ""
+    },
+    {
+      "id": "tool_multistep_edit_after_read",
+      "check_type": "tool_call",
+      "kind": "tool_call",
+      "pass": true,
+      "latency_ms": 19181.56,
+      "reason": ""
+    },
+    {
+      "id": "code_c_clamp_static_structural",
+      "check_type": "static_syntax_structural",
+      "kind": "code_text",
+      "pass": true,
+      "latency_ms": 10189.8,
+      "reason": ""
+    }
+  ],
+  "server": {
+    "version": "1.11.0",
+    "arch": "qwen35",
+    "model": "SmolSwarm-9B-Q4_K_M.gguf",
+    "accelerators": [
+      "npu"
+    ]
+  }
+}

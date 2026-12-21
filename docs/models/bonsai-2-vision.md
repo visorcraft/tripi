@@ -72,5 +72,7 @@ All three variants ship under **Apache 2.0** (Qwen3.5 base) with dedicated visio
     | `bonsai-2-2b-vision-accel` | 2B `PQ2_0` + Mali ViT (`0.24`) | **`8.50 s` (`-9.6%`)** | `324.41 tok/s` | `62.35 tok/s` | **`12.45 s`** | `1,255` |
     | `bonsai-2-4b-vision-cpu` | 4B `PQ2_0` + CPU ViT | `9.51 s` | **`124.34 tok/s`** | `27.49 tok/s` | `19.06 s` | `1,970` |
     | `bonsai-2-4b-vision-accel-spec` | 4B `PQ2_0` + Mali ViT (`0.24`) + MTP | **`8.52 s` (`-10.4%`)** | `124.03 tok/s` | **`36.40* tok/s`** (`+32.4%`, `tau=2.35`) | **`16.99 s` (`-10.9%`)** | `2,257` |
+    | `bonsai-2-9b-vision-cpu` | 9B `PQ2_0` + CPU ViT | `11.27 s` | **`64.91 tok/s`** | `15.85 tok/s` | `28.86 s` | `3,246` |
+    | `bonsai-2-9b-vision-accel-spec` | 9B `PQ2_0` + Mali ViT (`0.24`) + MTP | **`10.31 s` (`-8.6%`)** | `64.08 tok/s` | **`25.87* tok/s`** (`+63.2%`, `tau=2.82`) | **`24.95 s` (`-13.5%`)** | `3,656` |
 
   - **Interactive `tripi-cli` & `tripi-server` VQA verification:** 2B (`1,204.7 MiB` RSS) and 4B (`1,921.7 MiB` RSS, `tripi-server /v1/chat/completions` `multimodal_ready=true, has_mtp=true`) accurately identify all 3 shapes (red circle, blue square, green rectangle on white background).

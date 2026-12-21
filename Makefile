@@ -87,7 +87,7 @@ $(shell $(call UPDATE_STAMP,$(SANPIC_STAMP),$(CC_CMD) $(SAN_FLAGS) $(PIC_CFLAGS)
 endif
 endif
 
-V2_SRCS    := csrc/tripi_v2.c csrc/tripi_v2_pack.c csrc/tripi_v2_attn.c csrc/tripi_quant_common.c csrc/tripi_executor.c
+V2_SRCS    := csrc/tripi_v2.c csrc/tripi_v2_pack.c csrc/tripi_v2_attn.c csrc/tripi_quant_common.c csrc/tripi_executor.c csrc/tripi_kv_hadamard.c
 V4_SRCS    := csrc/tripi_runtime.c csrc/tripi_workspace.c csrc/tripi_sequence.c csrc/tripi_v4_model.c csrc/tripi_quant_common.c csrc/tripi_arena.c
 PUREC_SRCS := csrc/tripi_config.c csrc/tripi_registry.c csrc/tripi_backend_bind.c csrc/tripi_gguf.c csrc/tripi_hash.c csrc/tripi_io.c csrc/tripi_pack_cache.c csrc/tripi_planner.c csrc/tripi_placement.c \
               csrc/tripi_tokenizer.c csrc/tripi_stop_match.c csrc/tripi_sampler.c csrc/tripi_pld.c \
@@ -133,10 +133,10 @@ BENCHES := $(BUILD)/arch_bench \
 
 # Installed public headers matching the installed shared libraries (all self-contained in INCLUDEDIR)
 PUB_HDRS := csrc/tripi_version.h csrc/tripi_engine_abi.h csrc/tripi_v2.h csrc/tripi_lora_types.h csrc/tripi_stream.h csrc/tripi_stream_policy.h csrc/tripi_v4.h \
-            csrc/tripi_kv.h csrc/tripi_npu.h csrc/tripi_cix.h csrc/tripi_vision.h \
+            csrc/tripi_kv.h csrc/tripi_kv_hadamard.h csrc/tripi_npu.h csrc/tripi_cix.h csrc/tripi_vision.h \
             csrc/tripi_vpu.h
 
-.PHONY: all clean check-version test strict-test bench sanitize install uninstall test-sched-unit test-registry-unit test-abi-smoke test-multi-instance test-npu-core-unit test-r8-unit test-tnpu-small-m test-ollama-unit test-stream-policy-unit test-spec-econ-unit test-placement-unit test-wire-models test-spec-moe-mask-unit
+.PHONY: all clean check-version test strict-test bench sanitize install uninstall test-sched-unit test-registry-unit test-abi-smoke test-multi-instance test-npu-core-unit test-r8-unit test-tnpu-small-m test-ollama-unit test-stream-policy-unit test-spec-econ-unit test-placement-unit test-wire-models test-spec-moe-mask-unit test-kv-hadamard-unit test-moe-prune-unit test-gauntlet-unit
 
 all: check-version $(SPVS) $(LIBS) $(BINS) $(BENCHES)
 
@@ -335,6 +335,19 @@ test-spec-moe-mask-unit:
 	cc -std=gnu11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -Icsrc \
 	   tests/host/test_spec_moe_mask_unit.c -lm -o /tmp/tripi_test_spec_moe_mask_unit && \
 	   /tmp/tripi_test_spec_moe_mask_unit && rm -f /tmp/tripi_test_spec_moe_mask_unit
+
+test-kv-hadamard-unit:
+	cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -fsanitize=address,undefined -Icsrc \
+	   tests/host/test_kv_hadamard_unit.c csrc/tripi_kv_hadamard.c -lm -o /tmp/tripi_test_kv_hadamard_unit && \
+	   /tmp/tripi_test_kv_hadamard_unit && rm -f /tmp/tripi_test_kv_hadamard_unit
+
+test-moe-prune-unit:
+	cc -std=gnu11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -Icsrc \
+	   tests/host/test_moe_prune_unit.c -lm -o /tmp/tripi_test_moe_prune_unit && \
+	   /tmp/tripi_test_moe_prune_unit && rm -f /tmp/tripi_test_moe_prune_unit
+
+test-gauntlet-unit:
+	bash tests/host/test_gauntlet_unit.sh
 
 # ---- Sanitizer-instrumented build graph (ASan + UBSan) ----
 $(SAN_OBJ)/%.o: csrc/%.c $(SANFLAGS_STAMP) | $(SAN_OBJ)
