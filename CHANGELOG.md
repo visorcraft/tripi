@@ -2,6 +2,13 @@
 
 All notable changes to TriPi are documented in this file.
 
+## v1.11.4
+
+### Added
+- **Anima-Gem-2.9B `v3` Default Auto-Detection (`csrc/tripi_anima_dit.c`, `csrc/tripi_anima_text.c`, `csrc/tripi_ideogram4.c`, `csrc/tripi_bench.c`, `tests/test_anima_dit.c`, `tests/host/test_wire_models.c`, `docs/`):** Updated Anima-Gem-2.9B checkpoint discovery, adapter lookup, Ideogram-4 exclusion, benchmark runner, and docs to prefer `Anima-Gem-2.9B-v3.safetensors` (falling back cleanly to `v2` / `v1.1` / `v1` or `--dit` override), with live CIX P1 `v3` BF16-ref NPU+CPU parity verification (`Q8` `cos=0.999759`, `Q4_t` `cos=0.980994`, `256x256 B=2 M=512` `cos=0.999940` / `0.998990`, `19.93 s/step` `512x512` `accel-q4` with `0` fallbacks).
+
+---
+
 ## v1.11.3
 
 ### Added
