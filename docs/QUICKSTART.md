@@ -50,7 +50,7 @@ Or drive `make` directly:
 make clean && make -j8     # Compile all libraries, SPIR-V shaders, and native binaries (LTO=1 default, 0 warnings; use LTO=0 for faster dev builds)
 make test                  # Run the full test suite (build/tripi-test)
 make strict-test           # Run all 77 board-verified tests with zero skips allowed
-make sanitize              # Build and run all 52 ASan + UBSan checks
+make sanitize              # Build and run all 53 ASan + UBSan checks (see AGENTS.md for the 21 host sanitizer/TSan suites)
 make bench                 # Run the 31-model ARM64 benchmark suite (build/tripi-bench)
 ```
 
@@ -183,6 +183,22 @@ All GGUF and SafeTensors loading, single/multi-shard mmap, BPE/SPM tokenization,
   --lora /path/to/ecoslop-9b/dualdet_v3.safetensors \
   --detect-heads /path/to/ecoslop-9b/dualdet_v3.safetensors \
   --threads 8 -p "Document text to classify..."
+
+# 14. Run PrismML Ternary Bonsai 2 (4B / 9B) Vision with Mali-G720 ViT offload + built-in MTP
+./build/tripi-cli -m /path/to/Ternary-Bonsai-2-4B-PQ2_0-MTP-Q8_0.gguf \
+  --mmproj /path/to/Ternary-Bonsai-2-4B-mmproj-Q8_0.gguf \
+  --vision-gpu-frac 0.24 --image /path/to/photo.png \
+  --threads 8 --tmax 4096 --chat -p "Describe this image in detail." -n 256
+
+# 15. Run NVIDIA Nemotron-Labs-Cascade-3-30B-A3B (ARMv9.2 SDOT + Mali-G720 GPU LM Head)
+./build/tripi-cli -m /path/to/Nemotron-Labs-Cascade-3-30B-A3B-Q4_K_M.gguf \
+  --gpu-head-frac 0.25 --threads 8 --tmax 8192 --chat \
+  -p "Explain Mamba-2 selective state spaces concisely." -n 128
+
+# 16. Generate a 256x256 PNG with Ideogram 4 NF4 (9.3B BFMMLA DiT + FLUX.2 VAE)
+./build/tripi-cli -m /path/to/ideogram-4-nf4 --image-backend ideogram4 \
+  --width 256 --height 256 --steps 4 --seed 42 --threads 8 \
+  -p "a warm-lit vintage brass lantern on a wooden desk" --image-out out.png
 ```
 
 ---
@@ -316,7 +332,7 @@ Pre-index a code repository or document tree into a `MongrelDB v0.70.4` store (w
 
 ## 5. Serving Over HTTP/1.1 + SSE with `build/tripi-server`
 
-Start the standalone OpenAI-compatible HTTP/1.1 + SSE server with optional Bearer auth, Direct-C NPU offload, Hybrid PLD+MTP speculation, and Cortex-A520 `MongrelDB v0.70.4` recall:
+Start the standalone OpenAI- and Ollama-compatible HTTP/1.1 + SSE/NDJSON server (see [Ollama API](OLLAMA_API.md)) with optional Bearer auth, Direct-C NPU offload, Hybrid PLD+MTP speculation, and Cortex-A520 `MongrelDB v0.70.4` recall (`v1.12.2` rank-weighted token-budgeted packing prevents recall-induced HTTP 400 overflows; benchmark retrieval quality with `bash scripts/run_agent_gauntlet.sh --recall-eval`):
 
 ```bash
 ./build/tripi-server \
@@ -426,5 +442,10 @@ Measured on 32 GB CIX P1 (`SmolSwarm-9B-Q4_K_M`, Zhouyi V3 NPU + Mali-G720 GPU h
 | `TRIPI_MODELS_DIR` | `~/ai_models` | Root directory for GGUFs and NPU caches (used by `tripi-test` and `tripi-bench`) |
 | `TRIPI_MONGRELDB_LIB` | `vendor/mongreldb/libmongreldb.so` | Path to `libmongreldb.so` (`MongrelDB v0.70.4`) for Cortex-A520 recall |
 | `ZHOUYI_TOOLCHAIN_DIR` | `/usr/share/cix/lib/onnxruntime` | Directory containing `libaiputoolchain.so` (and sibling `libaipu_buildingtool.so`, `libaiputoolchain_core.so`) for offline `tripi-build-tnpu` synthesis only |
-| `TRIPI_ANIMA_GPU_ATTN` | `0` | Set to `1` to enable opt-in Mali-G720 FP16 Flash-Attention for Anima-Gem-2.9B (defaults off; `8x A720` NEON Flash-Attention is faster) |
+| `TRIPI_ANIMA_GPU_ATTN` | `0` | Set to `1` to enable opt-in Mali-G720 FP16 Flash-Attention for Anima-Gem-2.9B (defaults off; `8x A720` NEON Flash-Attention is faster at `512x512`) |
 | `TRIPI_LORA_F32` | unset | Set to `1` to keep runtime LoRA matrices in `FP32` instead of the default ARMv9.2 `BF16` `BFMMLA` fast path |
+| `TRIPI_SPEC_GATE` / `TRIPI_SPEC_ADAPTIVE_K` | `1` / `0` | Measured speculation auto-gate (default ON) and opt-in multi-width adaptive draft (`k=0..4`) with engine-local `TriPiSpecEconPrior` |
+| `TRIPI_SPEC_MOE_MASK` / `TRIPI_MOE_PRUNE` | `0` / `0` | Opt-in lossless tail-skipping MoE mask (`1`/`force`) and opt-in lossy streaming MoE verify pruning (`singleton`/`safehighk`, mutually exclusive) |
+| `TRIPI_PLE_PREWARM_MODE` | `1` | Chunked `MADV_POPULATE_READ` PLE prewarm mode (`0` off, `1` chunked default, `2` direct `madvise`) |
+| `TRIPI_NH_QUANT_ACT` | `1` (ARMv9.2) / `0` | Cascade-3 SDOT quantized-activation matvecs (`0` restores strict FP32 activation reference) |
+| `TRIPI_PLACEMENT_AUTOTUNE` | `0` | Enable W2 real runtime phase placement probing and v2 cache persistence (`1` / `--placement-autotune`) |

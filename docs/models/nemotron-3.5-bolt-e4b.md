@@ -63,6 +63,7 @@ Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `7x A720`, `tmax=4096`, `
 
 - **Generalized `TNPU0004` pipeline:** Runs on TriPi's 4-Complex Gemma-4 E4B NPU bundle (`42L`, `own=24`, `H=2560`, `2.38 GiB` WBUF) paired with the `Q4_g128` 3-way Mali-G720 GPU LM head automatically enabled by the Gemma-4 split runtime (leave `--gpu-head-frac` at default `0.0`).
 - **Pass `--drafter-k 3` for DFlash:** DFlash `k=3` lifts chat `tg128` GeoMean by `+27.5%` (`16.29 -> 20.77* tok/s`, peaking at `21.92* tok/s` on prose) at `~1.3 GiB` extra RSS and a modest `pp512` trade-off (`243.24 -> 198.12 tok/s`).
+- **Default-ON W1 Speculation Auto-Gate (`TRIPI_SPEC_GATE=1`):** Automatically backs off drafting on low-acceptance `diverse_512` turns, lifting `nemotron-bolt-e4b-accel-spec` by **`+15.6%`** (`14.97 -> 17.31 tok/s`, beating plain `15.86 tok/s`) with 100% lossless greedy parity.
 - **Cold load time:** Expect `~12.0 s` cold load plain (`~15.2 s` with DFlash BF16) due to the `2.38 GiB` NPU WBUF and `V=262144` GPU head setup; `tripi-server` amortizes this across requests.
 - **Vision support:** Verified `proj_dim=2560` vision encoding via `--mmproj` and `--image`.
 - **Single-stream serving:** Uses the Gemma-4 NPU path and runs serialized at `B=1` in `tripi-server`.

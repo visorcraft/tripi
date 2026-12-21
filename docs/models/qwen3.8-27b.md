@@ -68,4 +68,5 @@ Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `tmax=2048`, `f16` KV `12
 - **DFlash2 over SoloSpec:** Auto-calibrated DFlash2 beats SoloSpec on LPDDR5 (`5.42*` GeoMean vs `4.86*` best SoloSpec chain) because Two-Pass SoloSpec reads the 16 GB weights twice per round ([Speculative Decoding](../SPECULATIVE_DECODING.md)).
 - **Extended NPU split option:** A second prebuilt asset (`tripi_dense27b_q4t_ff9984_attn8064_wo2304_hdmd0.tnpu.gz`) is also available if you pack with `--attn-npu 8064 --wo-npu 2304`.
 - **Vision:** Verified with `Q8_0` `mmproj` (`347.9 ms` for `49` vision tokens, `6.01x` faster than CPU).
-- **Single-stream serving:** Dense-27B runs cleanly serialized at `B=1` in `tripi-server`.
+- **Single-stream serving & W4 `B=4/8` batching:** Dense-27B runs cleanly serialized at `B=1` in `tripi-server` (and `B=1` + DFlash2 remains fastest for interactive latency). `qwen3.8-27b-{cpu,accel}-batch{4,8}` batching was also board-verified cleanly in 32 GB RAM (`128 MiB` KV, `14.8–15.4 GiB` RSS, `0` fallbacks).
+- **W3b NPU DAG pipelining & `TRIPI_NPU_SMALL_M`:** W3b NPU DAG pipelining cuts exposed NPU wait by **`-3.3%`** (`8,412.9 -> 8,134.3 ms`, `0` fallbacks), while `TRIPI_NPU_SMALL_M=0` stays default OFF (`0.0%` delta on Dense-27B).

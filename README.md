@@ -143,7 +143,7 @@ For [out-of-core MoE models](docs/NVME_STREAMING.md) larger than RAM, pack exper
 ## Repository layout
 
 - [csrc/](csrc/) contains the C11 inference engine, shared runtime services (`TriPiExecutor`, `TriPiArena`, `TriPiVkCommon`), GGUF and SafeTensors loaders (`pixelLM-10M`, `Anima-Gem-2.9B`, `Ideogram 4` 9.3B DiT + FLUX.2 VAE, `Nemotron-Labs-Cascade-3-30B-A3B` Mamba-2+MoE), BPE/SentencePiece tokenizer, Direct-C `/dev/aipu` NPU runtime, Vulkan Mali-G720 GPU runtime, `io_uring` NVMe streamer, MongrelDB recall engine, OpenAI + Ollama HTTP/1.1 + SSE/NDJSON server, offline packers, and benchmark suite (`tripi-bench`).
-- [tests/](tests/) contains the modular verification suite linked into `tripi-test` (`77/77` strict-board cases, `make sanitize` ASan+UBSan, plus 16 host-native ASan+UBSan+LSan+TSan suites in `tests/host/`).
+- [tests/](tests/) contains the modular verification suite linked into `tripi-test` (`77/77` strict-board cases, `make sanitize` ASan+UBSan, plus 21 host-native ASan+UBSan+LSan+TSan suites in `tests/host/`).
 - [shaders/](shaders/) contains Valhall Mali-G720 GLSL compute shaders compiled to SPIR-V (`glslc`).
 - [scripts/](scripts/) and [driver/](driver/) contain bash setup utilities, clock/governor scripts (`perf_mode.sh`), and `aipu.ko` driver patches.
 - [bench/](bench/) stores verified ARM64 JSON benchmark scoreboards and telemetry.
@@ -161,6 +161,8 @@ For [out-of-core MoE models](docs/NVME_STREAMING.md) larger than RAM, pack exper
 | `TRIPI_NPU_WAIT_STATUS` / `TRIPI_NPU_BUSY_POLL` | `1` / `1` | Enables single-ioctl completion wait on custom `aipu.ko` |
 | `TRIPI_SPEC_GATE` / `TRIPI_SPEC_ADAPTIVE_K` | `1` / `0` | Measured speculation auto-gate (default ON) and opt-in multi-width adaptive draft (`k=0..4`) |
 | `TRIPI_SPEC_MOE_MASK` / `TRIPI_SPEC_MOE_MASK_THRESH` | `0` / `0.10` | Experimental opt-in tail-skipping MoE mask (`1` streaming, `force` resident) with caller-owned replay |
+| `TRIPI_MOE_PRUNE` | `0` | Opt-in lossy streaming MoE verify pruning (`singleton` or `safehighk`; leave `0` for bit-exact decoding) |
+| `TRIPI_PLE_PREWARM_MODE` | `1` (`0`/`1`/`2`) | Chunked `MADV_POPULATE_READ` PLE prewarm mode (`0` off, `1` chunked default, `2` direct `madvise`) |
 | `TRIPI_NH_QUANT_ACT` | `1` (ARMv9.2) / `0` | Cascade-3 SDOT quantized-activation matvecs (`0` restores strict FP32 activation reference) |
 | `TRIPI_PLACEMENT_AUTOTUNE` | `0` | Enable W2 real runtime phase placement probing and v2 cache persistence (`1` / `--placement-autotune`) |
 | `TRIPI_GPU_SHARED` | `0` | Opt-in Mali-G720 GPU shared-expert offload at `M=1` (default OFF on 8x A720) |

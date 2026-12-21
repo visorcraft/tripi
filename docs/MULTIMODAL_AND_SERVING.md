@@ -78,7 +78,7 @@ Index an entire repository or document tree directly into a Cortex-A520 `Mongrel
 
 ## Four-accelerator vision pipeline
 
-With `--mmproj` and `--vpu` (supported in both `build/tripi-cli` and `build/tripi-server` via [`csrc/tripi_mm.c`](../csrc/tripi_mm.c), [`csrc/tripi_vision.c`](../csrc/tripi_vision.c), and [`csrc/tripi_vpu.c`](../csrc/tripi_vpu.c)), the Linlon VPU decodes H.264/HEVC/IVF/MP4 frames into zero-copy `RGBM` DMA-BUF buffers, while still images (PNG/JPEG/BMP/PPM) decode natively via embedded `stb_image.h`. The Mali-G720 GPU and Cortex-A720 cores run the vision transformer (ViT) with GPU projections, ARMv9.2 `BFMMLA`, and two-query NEON attention (including sparse window attention, 1-indexed NORM 2D RoPE, and 3-layer `GELU_ERF` projection for Muse Glimmer 1.5 / SuperMuse), feeding vision embeddings directly into `tripi_engine_prefill_embeds_ex()` across Gemma 4 E2B, NVIDIA Nemotron-3.5-Bolt-E4B, Qwen4, Qwen3.5, SmolSwarm-9B, Qwen3.8-27B, Ternary-Bonsai-2.5-27B, and Muse Glimmer 1.5 / SuperMuse Glimmer 1.5.
+With `--mmproj` and `--vpu` (supported in both `build/tripi-cli` and `build/tripi-server` via [`csrc/tripi_mm.c`](../csrc/tripi_mm.c), [`csrc/tripi_vision.c`](../csrc/tripi_vision.c), and [`csrc/tripi_vpu.c`](../csrc/tripi_vpu.c)), the Linlon VPU decodes H.264/HEVC/IVF/MP4 frames into zero-copy `RGBM` DMA-BUF buffers, while still images (PNG/JPEG/BMP/PPM) decode natively via embedded `stb_image.h`. The Mali-G720 GPU and Cortex-A720 cores run the vision transformer (ViT) with GPU projections, ARMv9.2 `BFMMLA`, and two-query NEON attention (including sparse window attention, 1-indexed NORM 2D RoPE, and 3-layer `GELU_ERF` projection for Muse Glimmer 1.5 / SuperMuse, plus PrismML Inverse Hadamard Splice for Ternary Bonsai 2 Vision), feeding vision embeddings directly into `tripi_engine_prefill_embeds_ex()` across Gemma 4 E2B, NVIDIA Nemotron-3.5-Bolt-E4B, Qwen4, Qwen3.5, SmolSwarm-9B, Qwen3.8-27B, Ternary-Bonsai-2.5-27B, PrismML Ternary Bonsai 2 (2B/4B/9B) Vision, and Muse Glimmer 1.5 / SuperMuse Glimmer 1.5.
 
 Full historical vision results live in [`bench/vision_vpu_results.json`](../bench/vision_vpu_results.json), [`bench/vqa_qwen4_server.json`](../bench/vqa_qwen4_server.json), and [`bench/vqa_gemma4_server.json`](../bench/vqa_gemma4_server.json).
 
@@ -89,6 +89,8 @@ Full historical vision results live in [`bench/vision_vpu_results.json`](../benc
   - Qwen4-35B-A3B (`256x256`, `64` vis toks): **`420.2 ms`**
   - Qwen3.5-35B-A3B (`256x256`, `64` vis toks): **`420.7 ms`**
   - Ternary-Bonsai-2.5-27B (`F16` mmproj, `49` vis toks): **`547.1 ms`** (`2.48x` faster than CPU)
+  - PrismML Ternary Bonsai 2 (2B / 4B / 9B) Vision (`mmproj-Q8_0`, `384x384`, `576` vis toks, Mali ViT `0.24` + Inverse Hadamard Splice): **`8.50 s`** (2B, `-9.6%`) / **`8.52 s`** (4B, `-10.4%`) / **`10.31 s`** (9B, `-8.6%`)
+  - SuperMuse Glimmer 1.5 (`mmproj-BF16`, 50L ViT, `532x532`, `361` vis toks): **`14.64 s`** end-to-end (open + Mali GPU + `8x A720` `BFMMLA` encode + splice)
 
 ```bash
 # Still-image or hardware Linlon VPU video VQA via tripi-cli:

@@ -4,7 +4,7 @@
 
 Per-model setup, NPU/NVMe preparation, verified 32 GB CIX P1 (`Sky1 / CD8180`, LPDDR5, `./scripts/perf_mode.sh on`) speed trade-offs from [`bench/scoreboard.json`](../../bench/scoreboard.json), and model-specific gotchas for all 31 supported models.
 
-Rates are in tokens per second (`*` = lossless speculative verification, `GeoMean` = 3-prompt chat `tg128` across prose, code, and math; `pixelLM-10M` reports generated UTF-8 bytes per second; `Anima-Gem-2.9B` reports diffusion step and 28-step image latency; `EcoSlop-9B` reports classification prefill and docs/min throughput).
+Rates are in tokens per second (`*` = lossless speculative verification, `GeoMean` = 3-prompt chat `tg128` across prose, code, and math; `pixelLM-10M` reports generated UTF-8 bytes per second; `Anima-Gem-2.9B` reports diffusion step and 28-step image latency; `EcoSlop-9B` reports classification prefill and docs/min throughput; `Bonsai 2 Vision` reports Mali/CPU ViT encode plus multimodal prefill/decode; `Ideogram 4` reports `256px` DiT step, VAE, and 1-step E2E latency).
 
 | Model | Quant / Format | Best `pp512` | Warm TTFT | Best `tg` | RAM (`RSS` + `WBUF`) | Recommended Mode |
 | :--- | :--- | ---: | ---: | ---: | :--- | :--- |
@@ -37,5 +37,5 @@ Rates are in tokens per second (`*` = lossless speculative verification, `GeoMea
 | [gpt-oss-120b](gpt-oss-120b.md) | GGUF `MXFP4` + `.tstream` | **`12.58`** (`13.01` best) | `40.73 s` | **`4.67`** (`tg64`) | `15.19 GiB` (`14 GiB` cache) | A520 NVMe `io_uring` (`--prefetch-mode 2`) plain |
 | [Anima-Gem-2.9B](anima-gem-2.9b.md) | SafeTensors `Q4_t` / `Q8_0` -> `TNPU0005` | `1.39 s` text | `19.96 s/step` (`512x512`) | **`580.5 s`** 28-step (`7.51 s` VAE) | `1.13 + 0.16 GiB` (`3.46 GiB` HWM) | `TNPU0005` + `8x A720` `Q4_t` (`--sampler dpmpp2m`) |
 | [Bonsai 2 (2B / 4B / 9B) Vision](bonsai-2-vision.md) | GGUF `PQ2_0` + `mmproj-Q8_0` / `BF16` | **`326.32`** (2B) / **`124.34`** (4B) / **`64.91`** (9B) | `8.50 / 8.52 / 10.31 s` Mali ViT (`384px`) | **`62.54`** (2B) / **`36.40*`** (4B) / **`25.87*`** (9B MTP) | `1.23 / 2.20 / 3.57 GiB` | `8x A720` + Inverse Hadamard Splice + Mali ViT (`0.24`) + MTP |
-| [NVIDIA Nemotron-Labs-Cascade-3-30B-A3B](nemotron-cascade-3-30b-a3b.md) | GGUF `Q4_K_M` (`nemotron_h_moe` 52L) | **`11.77`** (`pp512`, `4.82x`) | `43.5 s` (`pp512`) | **`10.20`** (`tg128` SDOT; **`8.88`** CLI GPU `0.25`) | `21.9 GiB` (`73.12 MiB` KV) | `8x A720` ARMv9.2 SDOT + optional `--gpu-head-frac 0.25` |
+| [NVIDIA Nemotron-Labs-Cascade-3-30B-A3B](nemotron-cascade-3-30b-a3b.md) | GGUF `Q4_K_M` (`nemotron_h_moe` 52L) | **`10.83`** (`11.77` peak, `4.82x` SDOT) | `47.3 s` (`pp512`) | **`9.65`** (`10.20` peak; `accel-plain` `gpu_head=0.25`) | `21.8 GiB` (`73.12 MiB` KV) | `8x A720` ARMv9.2 SDOT + Mali GPU Head (`--gpu-head-frac 0.25`) |
 | [Ideogram 4](ideogram-4.md) | SafeTensors `NF4` / `FP8` (34L DiT + FLUX.2 VAE) | `15.7 s` txt+ld | **`22.47 s/step`** (`256px`, **`6.08x`**) | **`1.94 s` VAE** (**`29.92x`**), `40.2 s` 1-step E2E | `11.93 GiB` HWM (`0` swap) | `8x A720` `BFMMLA` + zero-copy `mmap` borrow |

@@ -49,3 +49,4 @@ Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `8x A720`, `tmax=2048`, `
 - **CPU-only architecture:** `lfm2moe` is not a `TNPU0001` NPU target; its `1B` active parameters and ShortConv layers run fastest on `8x Cortex-A720` with packed `v2_moe_sm_task` kernels.
 - **Adaptive PLD:** Adding `--pld` gives `1.10x-2.34x` lossless speedup on code editing and structured outputs with automatic backoff on open-ended prose.
 - **Tiny KV footprint:** ShortConv layers require no KV cache, keeping total KV at just `24.0 MiB` (`f16`) at `tmax=2048`.
+- **W2 runtime placement probing & R8 neutrality (`v1.9.0`–`v1.10.0`):** Verified live with `--placement-autotune` (`TRIPI_PLACEMENT_AUTOTUNE=1`, `src=probe` -> v2 cache `src=cache` hit -> `STATIC` override cleanly ignores cache) and R8 runtime consolidation neutrality (`+1.1%` prefill / `+0.8%` decode).

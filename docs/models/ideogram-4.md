@@ -44,6 +44,23 @@ Expected diffusers-layout directory structure:
   vae/diffusion_pytorch_model.safetensors  # FLUX.2 32-ch KL VAE
 ```
 
+## Recommended `tripi-cli` & `tripi-server`
+
+```bash
+# Recommended CLI: 9.3B NF4 BFMMLA DiT + zero-copy mmap Qwen3-VL-8B + FLUX.2 VAE (256x256)
+./build/tripi-cli -m /path/to/ideogram-4-nf4 --image-backend ideogram4 \
+  --width 256 --height 256 --steps 4 --seed 42 --threads 8 \
+  -p "a warm-lit vintage brass lantern on a wooden desk" --image-out out.png
+
+# Recommended Server: OpenAI POST /v1/images/generations
+./build/tripi-server -m /path/to/ideogram-4-nf4 --image-backend ideogram4 \
+  --threads 8 --host 127.0.0.1 --port 8000
+
+curl -s http://127.0.0.1:8000/v1/images/generations \
+  -H "Content-Type: application/json" \
+  -d '{"prompt":"a warm-lit vintage brass lantern on a wooden desk","size":"256x256","steps":4,"seed":42}'
+```
+
 ## Verified Architecture & Math
 
 Every operator in `csrc/tripi_ideogram4.c` is verified directly against `ideogram-oss/ideogram4`:

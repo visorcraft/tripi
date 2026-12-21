@@ -10,7 +10,7 @@
 | **Bonsai 2 4B** | `prism-ml/Ternary-Bonsai-2-4B-gguf` | `32` layers (`24` GDN + `8` Full-Attn), `H=2560`, `FF=9216` | `512` (v2, explicit signs, `gdn_v_grouped`) | `24L` ViT (`H=1024`, `FF=4096`, `16` heads, `pdim=2560`, `334M`) |
 | **Bonsai 2 9B** | `prism-ml/Ternary-Bonsai-2-9B-gguf` | `32` layers (`24` GDN + `8` Full-Attn), `H=4096`, `FF=12288` | `4096` (v1, explicit signs, `gdn_v_grouped`) | `27L` ViT (`H=1152`, `FF=4304`, `16` heads, `pdim=4096`, `456M`) |
 
-All three variants ship under **Apache 2.0** (Qwen3.5 base) with dedicated vision projectors in both **`Q8_0`** (recommended for CIX P1 RAM & bandwidth) and **`BF16`**:
+All three variants ship under **Apache 2.0** (Qwen3.5 base) with dedicated vision projectors in both **`Q8_0`** (recommended for CIX P1 RAM & bandwidth) and **`BF16`**. Best verified CIX P1 results (`384x384`, `576` vis tokens, Mali ViT `0.24` + built-in MTP): **2B** `8.50 s` ViT / **`326.32 pp`** / **`62.54 tg128`**, **4B** `8.52 s` ViT / **`124.34 pp`** / **`36.40* tg128`**, **9B** `10.31 s` ViT / **`64.91 pp`** / **`25.87* tg128`**.
 - `Ternary-Bonsai-2-2B-mmproj-Q8_0.gguf` / `Ternary-Bonsai-2-2B-mmproj-BF16.gguf`
 - `Ternary-Bonsai-2-4B-mmproj-Q8_0.gguf` / `Ternary-Bonsai-2-4B-mmproj-BF16.gguf`
 - `Ternary-Bonsai-2-9B-mmproj-Q8_0.gguf` / `Ternary-Bonsai-2-9B-mmproj-BF16.gguf`

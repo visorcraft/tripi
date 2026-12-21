@@ -169,3 +169,4 @@ TriPi `v1.12.2` is the current release of the C11 and Vulkan SPIR-V 5-complex in
 ## Future Hardware-Dependent Opportunities (`v1.13+`)
 1. **Full Multi-GB DeepSeek/Kimi MLA Checkpoints & Trained EAGLE-3 Drafters:** Kernel, manifest, and optional `deepseek-mla-cpu-plain` `tripi-bench` target are shipped and ready; end-to-end throughput tuning activates as compatible checkpoints are staged on CIX P1 hardware.
 2. **PanVK Driver Evolution:** Re-run `scripts/run_panvk_splitk_probe.sh` on future Mesa `panvk` releases to track Mali-G720 Split-K GPU attention crossover at `M >= 4` and `q8_0` KV.
+3. **Recall@4 Doc-Name & Top-4 Ranking Tuning:** Live `--recall-eval` (`v1.12.2`) verified `100%` HTTP 200 and `66.7%` `span_coverage` at `--tmax 2048` while surfacing an opportunity to boost top-4 document-name and symbol ranking (`Recall@4`).

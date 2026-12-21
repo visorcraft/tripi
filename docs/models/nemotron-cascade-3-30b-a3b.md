@@ -63,6 +63,19 @@ Cascade-3-30B-A3B is uniquely well-suited to 32 GB CIX P1 (8× Cortex-A720 + 4×
 3. **Mali-G720 GPU LM Head Offload:**
    - `output.weight` is `[2688, 131072]` (`~372 MiB` at `Q8_0`), making it the largest single matvec on `M=1` decode. Body/head separation (`tripi_nh_normalize_output` + `tripi_nh_head_slice`) eliminates redundant full-vocab logits on prefill/body steps and enables Mali-G720 Vulkan LM head offload via `--gpu-head-frac 0.25` (with automatic full-vocabulary CPU fallback on GPU error/timeout).
 
+## Recommended `tripi-cli` & `tripi-server`
+
+```bash
+# Recommended CLI: 8x A720 ARMv9.2 SDOT + Mali-G720 GPU LM Head (10.83 pp512, 9.65 tg128)
+./build/tripi-cli -m /path/to/Nemotron-Labs-Cascade-3-30B-A3B-Q4_K_M.gguf \
+  --gpu-head-frac 0.25 --threads 8 --tmax 8192 --chat \
+  -p "Explain Mamba-2 selective state spaces concisely." -n 128
+
+# Recommended Server: OpenAI (/v1/*) + Ollama (/api/*) with <think> & XML tool parsing
+./build/tripi-server -m /path/to/Nemotron-Labs-Cascade-3-30B-A3B-Q4_K_M.gguf \
+  --gpu-head-frac 0.25 --threads 8 --tmax 8192 --host 127.0.0.1 --port 8000
+```
+
 ## Native C API & Usage
 
 Include [`csrc/tripi_nemotron_h.h`](../../csrc/tripi_nemotron_h.h):
