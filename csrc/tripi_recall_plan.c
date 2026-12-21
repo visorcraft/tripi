@@ -13,6 +13,7 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -106,6 +107,8 @@ typedef tripi_recall_raw_result_t *(*fn_tr_query_ex_t)(
     const float *, size_t, size_t, int64_t,
     double, double, uint32_t, int, int);
 typedef void (*fn_tr_res_free_t)(tripi_recall_raw_result_t *);
+typedef size_t  (*fn_tr_export_df_t)(void *, uint64_t *, uint32_t *, uint32_t *, size_t);
+typedef int32_t (*fn_tr_import_df_t)(void *, uint64_t, const uint32_t *, const uint32_t *, size_t);
 
 /* Per-chunk source coordinate record (indexed by chunk_id) */
 typedef struct {
@@ -133,9 +136,11 @@ struct TriPiRecallStore {
     void *db;
     void *tbl;
     void *tr_ctx;
+    char    db_dir[1024];
     int64_t next_cid;
     int64_t next_pos;
     int     embed_dim;
+    bool    meta_dirty;
 
     /* Optional local GGUF embedding model for dense HNSW vectors */
     TriPiGguf             *emb_gguf;
@@ -165,6 +170,8 @@ struct TriPiRecallStore {
     fn_tr_bulk_load_t tr_bulk_load;
     fn_tr_query_ex_t  tr_query_ex;
     fn_tr_res_free_t  tr_res_free;
+    fn_tr_export_df_t tr_export_df;
+    fn_tr_import_df_t tr_import_df;
 };
 
 /* ============================================================================
@@ -213,6 +220,45 @@ static uint64_t fnv1a_lower(const char *s, size_t len) {
     return h ? h : 1ULL;
 }
 
+static void embed_hash_add_camel(const char *seg, size_t seg_len, float *out_vec, int dim, float wt) {
+    if (seg_len < 4u) return;
+    bool has_up = false, has_lo = false;
+    for (size_t i = 0; i < seg_len; i++) {
+        unsigned char c = (unsigned char)seg[i];
+        if (c >= 'A' && c <= 'Z') has_up = true;
+        else if (c >= 'a' && c <= 'z') has_lo = true;
+    }
+    if (!has_up || !has_lo) return;
+    size_t ps = 0;
+    size_t n_parts = 0;
+    size_t starts[32], lens[32];
+    for (size_t i = 1; i < seg_len; i++) {
+        unsigned char c = (unsigned char)seg[i];
+        unsigned char prev = (unsigned char)seg[i - 1];
+        bool split = false;
+        if (c >= 'A' && c <= 'Z') {
+            if ((prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9')) {
+                split = true;
+            } else if ((prev >= 'A' && prev <= 'Z') && (i + 1u) < seg_len &&
+                       (unsigned char)seg[i + 1u] >= 'a' && (unsigned char)seg[i + 1u] <= 'z') {
+                split = true;
+            }
+        }
+        if (split) {
+            if (n_parts < 32u) { starts[n_parts] = ps; lens[n_parts] = i - ps; n_parts++; }
+            ps = i;
+        }
+    }
+    if (n_parts < 32u) { starts[n_parts] = ps; lens[n_parts] = seg_len - ps; n_parts++; }
+    if (n_parts < 2u) return;
+    for (size_t p = 0; p < n_parts; p++) {
+        if (lens[p] >= 2u && lens[p] < seg_len) {
+            uint64_t h = fnv1a_lower(seg + starts[p], lens[p]);
+            out_vec[h % (uint64_t)dim] += ((h >> 63) == 0) ? wt : -wt;
+        }
+    }
+}
+
 void tripi_recall_embed_hash(const char *text, size_t len, float *out_vec, int dim) {
     if (!out_vec || dim <= 0) return;
     memset(out_vec, 0, (size_t)dim * sizeof(float));
@@ -226,15 +272,52 @@ void tripi_recall_embed_hash(const char *text, size_t len, float *out_vec, int d
         uint32_t h  = (c0 * 2654435761u) ^ (c1 * 2246822519u) ^ (c2 * 3266489917u);
         out_vec[h % (uint32_t)dim] += ((h >> 31) == 0) ? 0.35f : -0.35f;
     }
-    /* Word hashes */
+    /* Word hashes + snake_case / CamelCase / <alpha>-<digits> sub-word hashes */
     size_t i = 0;
     while (i < len) {
         while (i < len && !(isalnum((unsigned char)text[i]) || text[i] == '_')) i++;
         size_t s = i;
-        while (i < len && (isalnum((unsigned char)text[i]) || text[i] == '_')) i++;
-        if (i > s) {
-            uint64_t h = fnv1a_lower(text + s, i - s);
+        bool has_under = false;
+        bool all_alpha = true;
+        while (i < len && (isalnum((unsigned char)text[i]) || text[i] == '_')) {
+            if (text[i] == '_') { has_under = true; all_alpha = false; }
+            else if (!isalpha((unsigned char)text[i])) { all_alpha = false; }
+            i++;
+        }
+        size_t wlen = i - s;
+        if (wlen > 0u) {
+            uint64_t h = fnv1a_lower(text + s, wlen);
             out_vec[h % (uint64_t)dim] += ((h >> 63) == 0) ? 1.0f : -1.0f;
+            if (has_under) {
+                size_t p = s;
+                while (p < i) {
+                    while (p < i && text[p] == '_') p++;
+                    size_t ss = p;
+                    while (p < i && text[p] != '_') p++;
+                    size_t sl = p - ss;
+                    if (sl >= 2u && sl < wlen) {
+                        uint64_t sh = fnv1a_lower(text + ss, sl);
+                        out_vec[sh % (uint64_t)dim] += ((sh >> 63) == 0) ? 0.5f : -0.5f;
+                        embed_hash_add_camel(text + ss, sl, out_vec, dim, 0.5f);
+                    }
+                }
+            } else {
+                embed_hash_add_camel(text + s, wlen, out_vec, dim, 0.5f);
+                if (all_alpha && wlen >= 2u && wlen <= 6u && (i + 1u) < len && text[i] == '-' &&
+                    isdigit((unsigned char)text[i + 1u])) {
+                    size_t ds = i + 1u, de = ds;
+                    while (de < len && isdigit((unsigned char)text[de])) de++;
+                    size_t dlen = de - ds;
+                    if (dlen >= 1u && dlen <= 3u &&
+                        (de >= len || !(isalnum((unsigned char)text[de]) || text[de] == '_'))) {
+                        char joined[12];
+                        memcpy(joined, text + s, wlen);
+                        memcpy(joined + wlen, text + ds, dlen);
+                        uint64_t jh = fnv1a_lower(joined, wlen + dlen);
+                        out_vec[jh % (uint64_t)dim] += ((jh >> 63) == 0) ? 0.75f : -0.75f;
+                    }
+                }
+            }
         }
     }
     double ss = 0.0;
@@ -319,6 +402,18 @@ static void df_record_chunk(TriPiRecallStore *rs, const char *text, size_t len) 
     }
 }
 
+static uint32_t df_lookup_raw(const TriPiRecallStore *rs, const char *term, size_t len) {
+    if (!rs || !rs->df_tab || rs->df_total_chunks < 4u || !term || len < 2u) return 0u;
+    uint64_t h = fnv1a_lower(term, len);
+    uint32_t idx = (uint32_t)(h & (DF_BUCKETS - 1u));
+    for (uint32_t probe = 0; probe < 16u; probe++) {
+        const DfSlot *sl = &rs->df_tab[(idx + probe) & (DF_BUCKETS - 1u)];
+        if (sl->hash == 0) break;
+        if (sl->hash == h) return sl->df;
+    }
+    return 0u;
+}
+
 static double df_term_idf(const TriPiRecallStore *rs, const char *term, size_t len) {
     if (!rs || !rs->df_tab || rs->df_total_chunks == 0 || len < 2u) return 1.0;
     uint64_t h = fnv1a_lower(term, len);
@@ -330,6 +425,402 @@ static double df_term_idf(const TriPiRecallStore *rs, const char *term, size_t l
         if (sl->hash == h) { df = sl->df; break; }
     }
     return log(((double)rs->df_total_chunks + 1.0) / ((double)df + 1.0)) + 1.0;
+}
+
+/* ============================================================================
+ * 3b. Atomic Checksummed Metadata & DF Sidecar (<db_dir>/tripi_recall_meta.bin)
+ * ============================================================================ */
+#define TRIPI_RECALL_META_MAGIC   0x314D5254u /* "TRM1" */
+#define TRIPI_RECALL_META_VERSION 1u
+#define TRIPI_RECALL_META_MAX_REC 4000000u
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    int64_t  next_cid;
+    int64_t  next_pos;
+    int32_t  embed_dim;
+    uint32_t df_total_chunks;
+    uint32_t df_doc_seq;
+    uint32_t n_metas;
+    uint32_t n_plan_df;
+    uint32_t n_recall_df;
+    uint64_t recall_df_docs;
+    uint64_t payload_fnv64;
+} TriPiRecallMetaHdr;
+
+typedef struct {
+    int64_t chunk_id;
+    int64_t src_byte_start;
+    int64_t src_byte_end;
+    int64_t src_char_start;
+    int64_t src_char_end;
+    int32_t src_line_start;
+    int32_t src_line_end;
+    char    doc_id[128];
+} ChunkMetaDisk;
+
+typedef struct {
+    uint64_t hash;
+    uint32_t df;
+    uint32_t last_doc_seq;
+} PlanDfDisk;
+
+typedef struct {
+    uint32_t key;
+    uint32_t val;
+} RecallDfDisk;
+
+_Static_assert(sizeof(TriPiRecallMetaHdr) == 64u, "TriPiRecallMetaHdr must be 64 bytes");
+_Static_assert(sizeof(ChunkMetaDisk) == 176u, "ChunkMetaDisk must be 176 bytes");
+_Static_assert(sizeof(PlanDfDisk) == 16u, "PlanDfDisk must be 16 bytes");
+_Static_assert(sizeof(RecallDfDisk) == 8u, "RecallDfDisk must be 8 bytes");
+
+static uint64_t fnv1a_bytes64(const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static int write_all_fd(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t done = 0;
+    while (done < len) {
+        ssize_t w = write(fd, p + done, len - done);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (w == 0) return -1;
+        done += (size_t)w;
+    }
+    return 0;
+}
+
+static int read_all_fd(int fd, void *buf, size_t len) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t done = 0;
+    while (done < len) {
+        ssize_t r = read(fd, p + done, len - done);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) return -1;
+        done += (size_t)r;
+    }
+    return 0;
+}
+
+static int recall_meta_save_locked(TriPiRecallStore *rs) {
+    if (!rs || !rs->db_dir[0]) return -1;
+
+    uint32_t n_plan_df = 0;
+    if (rs->df_tab) {
+        for (uint32_t i = 0; i < DF_BUCKETS; i++) {
+            if (rs->df_tab[i].hash != 0) n_plan_df++;
+        }
+    }
+
+    uint64_t recall_df_docs = 0;
+    size_t   n_recall_df = 0;
+    uint32_t *rkeys = NULL;
+    uint32_t *rvals = NULL;
+    if (rs->tr_ctx && rs->tr_export_df) {
+        size_t sz = rs->tr_export_df(rs->tr_ctx, &recall_df_docs, NULL, NULL, 0);
+        if (sz > 0 && sz <= TRIPI_RECALL_META_MAX_REC) {
+            rkeys = (uint32_t *)malloc(sz * sizeof(uint32_t));
+            rvals = (uint32_t *)malloc(sz * sizeof(uint32_t));
+            if (rkeys && rvals) {
+                size_t got = rs->tr_export_df(rs->tr_ctx, &recall_df_docs, rkeys, rvals, sz);
+                n_recall_df = (got < sz) ? got : sz;
+            } else {
+                free(rkeys); free(rvals);
+                rkeys = NULL; rvals = NULL;
+            }
+        }
+    }
+
+    size_t n_metas = rs->n_metas;
+    if (n_metas > TRIPI_RECALL_META_MAX_REC) n_metas = TRIPI_RECALL_META_MAX_REC;
+
+    size_t payload_bytes = n_metas * sizeof(ChunkMetaDisk)
+                         + (size_t)n_plan_df * sizeof(PlanDfDisk)
+                         + n_recall_df * sizeof(RecallDfDisk);
+    uint8_t *payload = payload_bytes ? (uint8_t *)calloc(1, payload_bytes) : NULL;
+    if (payload_bytes > 0 && !payload) {
+        free(rkeys); free(rvals);
+        return -1;
+    }
+
+    size_t off = 0;
+    for (size_t i = 0; i < n_metas; i++) {
+        ChunkMetaDisk dm;
+        memset(&dm, 0, sizeof(dm));
+        dm.chunk_id       = rs->metas[i].chunk_id;
+        dm.src_byte_start = rs->metas[i].src_byte_start;
+        dm.src_byte_end   = rs->metas[i].src_byte_end;
+        dm.src_char_start = rs->metas[i].src_char_start;
+        dm.src_char_end   = rs->metas[i].src_char_end;
+        dm.src_line_start = rs->metas[i].src_line_start;
+        dm.src_line_end   = rs->metas[i].src_line_end;
+        memcpy(dm.doc_id, rs->metas[i].doc_id, sizeof(dm.doc_id));
+        dm.doc_id[sizeof(dm.doc_id) - 1u] = '\0';
+        memcpy(payload + off, &dm, sizeof(dm));
+        off += sizeof(dm);
+    }
+    if (rs->df_tab) {
+        for (uint32_t i = 0; i < DF_BUCKETS; i++) {
+            if (rs->df_tab[i].hash == 0) continue;
+            PlanDfDisk pd;
+            memset(&pd, 0, sizeof(pd));
+            pd.hash         = rs->df_tab[i].hash;
+            pd.df           = rs->df_tab[i].df;
+            pd.last_doc_seq = rs->df_tab[i].last_doc_seq;
+            memcpy(payload + off, &pd, sizeof(pd));
+            off += sizeof(pd);
+        }
+    }
+    for (size_t i = 0; i < n_recall_df; i++) {
+        RecallDfDisk rd;
+        rd.key = rkeys[i];
+        rd.val = rvals[i];
+        memcpy(payload + off, &rd, sizeof(rd));
+        off += sizeof(rd);
+    }
+    free(rkeys);
+    free(rvals);
+
+    TriPiRecallMetaHdr hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic           = TRIPI_RECALL_META_MAGIC;
+    hdr.version         = TRIPI_RECALL_META_VERSION;
+    hdr.next_cid        = rs->next_cid;
+    hdr.next_pos        = rs->next_pos;
+    hdr.embed_dim       = (int32_t)rs->embed_dim;
+    hdr.df_total_chunks = rs->df_total_chunks;
+    hdr.df_doc_seq      = rs->df_doc_seq;
+    hdr.n_metas         = (uint32_t)n_metas;
+    hdr.n_plan_df       = n_plan_df;
+    hdr.n_recall_df     = (uint32_t)n_recall_df;
+    hdr.recall_df_docs  = recall_df_docs;
+    hdr.payload_fnv64   = fnv1a_bytes64(payload, payload_bytes);
+
+    char meta_path[1100];
+    char tmp_path[1152];
+    snprintf(meta_path, sizeof(meta_path), "%s/tripi_recall_meta.bin", rs->db_dir);
+    snprintf(tmp_path, sizeof(tmp_path), "%s/tripi_recall_meta.bin.tmp.%ld",
+             rs->db_dir, (long)getpid());
+
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        free(payload);
+        return -1;
+    }
+    int rc = write_all_fd(fd, &hdr, sizeof(hdr));
+    if (rc == 0 && payload_bytes > 0) {
+        rc = write_all_fd(fd, payload, payload_bytes);
+    }
+    if (rc == 0 && fsync(fd) != 0) rc = -1;
+    if (close(fd) != 0) rc = -1;
+    free(payload);
+
+    if (rc != 0) {
+        unlink(tmp_path);
+        return -1;
+    }
+    if (rename(tmp_path, meta_path) != 0) {
+        unlink(tmp_path);
+        return -1;
+    }
+    return 0;
+}
+
+static int recall_meta_load_unlocked(TriPiRecallStore *rs) {
+    if (!rs || !rs->db_dir[0]) return 0;
+    char meta_path[1100];
+    snprintf(meta_path, sizeof(meta_path), "%s/tripi_recall_meta.bin", rs->db_dir);
+    int fd = open(meta_path, O_RDONLY);
+    if (fd < 0) {
+        if (errno == ENOENT) return 0;
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(TriPiRecallMetaHdr)) {
+        close(fd);
+        fprintf(stderr, "[tripi_recall_plan] ignoring truncated metadata sidecar %s\n", meta_path);
+        return -1;
+    }
+    TriPiRecallMetaHdr hdr;
+    if (read_all_fd(fd, &hdr, sizeof(hdr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    if (hdr.magic != TRIPI_RECALL_META_MAGIC || hdr.version != TRIPI_RECALL_META_VERSION ||
+        hdr.n_metas > TRIPI_RECALL_META_MAX_REC || hdr.n_plan_df > DF_BUCKETS ||
+        hdr.n_recall_df > TRIPI_RECALL_META_MAX_REC || hdr.embed_dim < 0 || hdr.embed_dim > 8192) {
+        close(fd);
+        fprintf(stderr, "[tripi_recall_plan] ignoring invalid metadata sidecar %s\n", meta_path);
+        return -1;
+    }
+    uint64_t expected_payload = (uint64_t)hdr.n_metas * (uint64_t)sizeof(ChunkMetaDisk)
+                              + (uint64_t)hdr.n_plan_df * (uint64_t)sizeof(PlanDfDisk)
+                              + (uint64_t)hdr.n_recall_df * (uint64_t)sizeof(RecallDfDisk);
+    if ((uint64_t)st.st_size != (uint64_t)sizeof(hdr) + expected_payload) {
+        close(fd);
+        fprintf(stderr, "[tripi_recall_plan] ignoring size-mismatched metadata sidecar %s\n", meta_path);
+        return -1;
+    }
+
+    size_t payload_bytes = (size_t)expected_payload;
+    uint8_t *payload = payload_bytes ? (uint8_t *)malloc(payload_bytes) : NULL;
+    if (payload_bytes > 0 && !payload) {
+        close(fd);
+        return -1;
+    }
+    if (payload_bytes > 0 && read_all_fd(fd, payload, payload_bytes) != 0) {
+        free(payload);
+        close(fd);
+        return -1;
+    }
+    close(fd);
+
+    if (fnv1a_bytes64(payload, payload_bytes) != hdr.payload_fnv64) {
+        free(payload);
+        fprintf(stderr, "[tripi_recall_plan] ignoring checksum-failed metadata sidecar %s\n", meta_path);
+        return -1;
+    }
+
+    /* Decode ChunkMeta[] */
+    size_t off = 0;
+    if (hdr.n_metas > 0) {
+        ChunkMeta *ms = (ChunkMeta *)calloc(hdr.n_metas, sizeof(ChunkMeta));
+        if (!ms) { free(payload); return -1; }
+        for (uint32_t i = 0; i < hdr.n_metas; i++) {
+            ChunkMetaDisk dm;
+            memcpy(&dm, payload + off, sizeof(dm));
+            off += sizeof(dm);
+            ms[i].chunk_id       = dm.chunk_id;
+            ms[i].src_byte_start = dm.src_byte_start;
+            ms[i].src_byte_end   = dm.src_byte_end;
+            ms[i].src_char_start = dm.src_char_start;
+            ms[i].src_char_end   = dm.src_char_end;
+            ms[i].src_line_start = dm.src_line_start;
+            ms[i].src_line_end   = dm.src_line_end;
+            memcpy(ms[i].doc_id, dm.doc_id, sizeof(ms[i].doc_id));
+            ms[i].doc_id[sizeof(ms[i].doc_id) - 1u] = '\0';
+        }
+        free(rs->metas);
+        rs->metas     = ms;
+        rs->n_metas   = hdr.n_metas;
+        rs->cap_metas = hdr.n_metas;
+    }
+
+    /* Decode PlanDfDisk[] */
+    if (rs->df_tab && hdr.n_plan_df > 0) {
+        memset(rs->df_tab, 0, DF_BUCKETS * sizeof(DfSlot));
+        for (uint32_t i = 0; i < hdr.n_plan_df; i++) {
+            PlanDfDisk pd;
+            memcpy(&pd, payload + off, sizeof(pd));
+            off += sizeof(pd);
+            if (pd.hash == 0) continue;
+            uint32_t idx = (uint32_t)(pd.hash & (DF_BUCKETS - 1u));
+            for (uint32_t probe = 0; probe < 16u; probe++) {
+                DfSlot *sl = &rs->df_tab[(idx + probe) & (DF_BUCKETS - 1u)];
+                if (sl->hash == 0 || sl->hash == pd.hash) {
+                    sl->hash         = pd.hash;
+                    sl->df           = pd.df;
+                    sl->last_doc_seq = pd.last_doc_seq;
+                    break;
+                }
+            }
+        }
+    } else {
+        off += (size_t)hdr.n_plan_df * sizeof(PlanDfDisk);
+    }
+    rs->df_total_chunks = hdr.df_total_chunks;
+    rs->df_doc_seq      = hdr.df_doc_seq;
+
+    /* Decode RecallDfDisk[] into libtripi_recall.so */
+    if (hdr.n_recall_df > 0 && rs->tr_ctx && rs->tr_import_df) {
+        uint32_t *rkeys = (uint32_t *)malloc(hdr.n_recall_df * sizeof(uint32_t));
+        uint32_t *rvals = (uint32_t *)malloc(hdr.n_recall_df * sizeof(uint32_t));
+        if (rkeys && rvals) {
+            for (uint32_t i = 0; i < hdr.n_recall_df; i++) {
+                RecallDfDisk rd;
+                memcpy(&rd, payload + off, sizeof(rd));
+                off += sizeof(rd);
+                rkeys[i] = rd.key;
+                rvals[i] = rd.val;
+            }
+            (void)rs->tr_import_df(rs->tr_ctx, hdr.recall_df_docs, rkeys, rvals, hdr.n_recall_df);
+        }
+        free(rkeys);
+        free(rvals);
+    }
+    free(payload);
+
+    if (hdr.next_cid > rs->next_cid) rs->next_cid = hdr.next_cid;
+    if (hdr.next_pos > rs->next_pos) rs->next_pos = hdr.next_pos;
+    if (rs->embed_dim != (int)hdr.embed_dim) {
+        if (rs->embed_dim > 0) {
+            fprintf(stderr, "[tripi_recall_plan] adopting on-disk embed_dim=%d (requested %d) for %s\n",
+                    (int)hdr.embed_dim, rs->embed_dim, rs->db_dir);
+        }
+        rs->embed_dim = (int)hdr.embed_dim;
+    }
+    return 0;
+}
+
+bool tripi_recall_parse_chunk_header(
+    const char *text, size_t text_len,
+    char *out_doc_id, size_t doc_cap,
+    int32_t *out_line_start, int32_t *out_line_end
+) {
+    if (!text || text_len < 6u || text[0] != '[') return false;
+    size_t scan = (text_len < 256u) ? text_len : 256u;
+    const char *nl = (const char *)memchr(text, '\n', scan);
+    size_t hdr_end = nl ? (size_t)(nl - text) : text_len;
+    if (hdr_end > 0 && text[hdr_end - 1u] == '\r') hdr_end--;
+    if (hdr_end < 6u || text[hdr_end - 1u] != ']') return false;
+
+    /* Scan backwards from ']' for ":L<digits>-L<digits>]" so doc_ids containing ':' work cleanly */
+    size_t p = hdr_end - 1u; /* points at ']' */
+    size_t le_end = p;
+    while (p > 1u && isdigit((unsigned char)text[p - 1u])) p--;
+    if (p == le_end || p < 3u || text[p - 1u] != 'L' || text[p - 2u] != '-') return false;
+    int64_t le = 0;
+    for (size_t k = p; k < le_end; k++) {
+        le = le * 10 + (text[k] - '0');
+        if (le > INT32_MAX) return false;
+    }
+    p -= 2u; /* points at '-' */
+    size_t ls_end = p;
+    while (p > 1u && isdigit((unsigned char)text[p - 1u])) p--;
+    if (p == ls_end || p < 3u || text[p - 1u] != 'L' || text[p - 2u] != ':') return false;
+    int64_t ls = 0;
+    for (size_t k = p; k < ls_end; k++) {
+        ls = ls * 10 + (text[k] - '0');
+        if (ls > INT32_MAX) return false;
+    }
+    if (ls < 1 || le < ls) return false;
+
+    size_t doc_end = p - 2u; /* points at ':' */
+    if (doc_end <= 1u) return false;
+    size_t doc_len = doc_end - 1u;
+
+    if (out_doc_id && doc_cap > 0u) {
+        size_t cp = (doc_len < doc_cap - 1u) ? doc_len : (doc_cap - 1u);
+        memcpy(out_doc_id, text + 1u, cp);
+        out_doc_id[cp] = '\0';
+    }
+    if (out_line_start) *out_line_start = (int32_t)ls;
+    if (out_line_end)   *out_line_end   = (int32_t)le;
+    return true;
 }
 
 static void meta_push(TriPiRecallStore *rs, const ChunkMeta *m) {
@@ -492,6 +983,9 @@ TriPiRecallStore *tripi_recall_store_open_ex(
     rs->tr_bulk_load     = rops.bulk_load_flat;
     rs->tr_query_ex      = (fn_tr_query_ex_t)(void *)rops.query_flat_ex;
     rs->tr_res_free      = (fn_tr_res_free_t)(void *)rops.result_free;
+    rs->tr_export_df     = rops.export_df;
+    rs->tr_import_df     = rops.import_df;
+    snprintf(rs->db_dir, sizeof(rs->db_dir), "%s", db_dir);
 
     if (!mdb_create || !mdb_open || !rs->mdb_db_close || !rs->mdb_db_free || !mdb_s_begin || !mdb_s_add_col ||
         !mdb_s_add_idx || !mdb_s_build || !mdb_sb_free || !mdb_create_table || !mdb_db_table ||
@@ -565,7 +1059,22 @@ TriPiRecallStore *tripi_recall_store_open_ex(
 
     rs->tr_ctx = tr_init(eff_mdb_path);
     if (!rs->tr_ctx) { tripi_recall_store_close(rs); return NULL; }
+    if (!is_new) {
+        (void)recall_meta_load_unlocked(rs);
+    }
     return rs;
+}
+
+int tripi_recall_store_sync(TriPiRecallStore *rs) {
+    if (!rs) return -1;
+    pthread_rwlock_wrlock(&rs->lock);
+    int rc = 0;
+    if (rs->meta_dirty && rs->db_dir[0]) {
+        rc = recall_meta_save_locked(rs);
+        if (rc == 0) rs->meta_dirty = false;
+    }
+    pthread_rwlock_unlock(&rs->lock);
+    return rc;
 }
 
 TriPiRecallStore *tripi_recall_store_open(
@@ -579,6 +1088,9 @@ TriPiRecallStore *tripi_recall_store_open(
 
 void tripi_recall_store_close(TriPiRecallStore *rs) {
     if (!rs) return;
+    if (rs->meta_dirty && rs->db_dir[0] && rs->tr_ctx) {
+        (void)tripi_recall_store_sync(rs);
+    }
     if (rs->tr_ctx && rs->tr_free) rs->tr_free(rs->tr_ctx);
     if (rs->tbl && rs->mdb_table_free) rs->mdb_table_free(rs->tbl);
     if (rs->db) {
@@ -803,6 +1315,7 @@ int tripi_recall_store_ingest(
         if (rs->mdb_table_flush) rs->mdb_table_flush(rs->tbl);
         rs->next_cid = base_cid + (int64_t)n_rows;
         rs->next_pos = base_pos + rel_pos;
+        rs->meta_dirty = true;
     }
     pthread_rwlock_unlock(&rs->lock);
 
@@ -811,29 +1324,475 @@ int tripi_recall_store_ingest(
     return (rc == MDB_OK) ? (int)n_rows : -1;
 }
 
-static size_t pick_fm_pattern(const char *q, size_t qlen, char *out, size_t cap) {
-    size_t best_len = 0;
+static bool mem_contains_ci(const char *hay, size_t hlen, const char *ndl, size_t nlen);
+
+static bool is_recall_stopword(const char *s, size_t len) {
+    static const char *const STOPS[] = {
+        "the", "and", "for", "with", "from", "how", "does", "what", "which", "where",
+        "when", "that", "this", "into", "are", "was", "were", "can", "not", "its",
+        "after", "before", "using", "without", "about", "have", "has", "had", "will",
+        "should", "would", "could", "there", "their", "them", "they", "been", "being",
+        "only", "also", "than", "then", "each", "some", "such", "all", "any", "but",
+        "use", "used", "uses", "check", "find", "show", "give", "tell", "list",
+        "summarize", "explain", "describe", "helper", "function", "code", "source",
+        "context", "padding", "valid"
+    };
+    if (len < 2u || len > 12u) return false;
+    char low[16];
+    for (size_t i = 0; i < len; i++) low[i] = (char)tolower((unsigned char)s[i]);
+    low[len] = '\0';
+    for (size_t i = 0; i < sizeof(STOPS) / sizeof(STOPS[0]); i++) {
+        if (strcmp(low, STOPS[i]) == 0) return true;
+    }
+    return false;
+}
+
+static bool is_filename_tok(const char *p, size_t l) {
+    if (!p || l < 4u) return false;
+    size_t last_dot = 0;
+    bool has_dot = false;
+    for (size_t i = 0; i < l; i++) {
+        if (p[i] == '.') { last_dot = i; has_dot = true; }
+    }
+    if (!has_dot || last_dot < 2u || last_dot + 1u >= l) return false;
+    size_t ext_len = l - (last_dot + 1u);
+    if (ext_len < 1u || ext_len > 5u) return false;
+    for (size_t i = last_dot + 1u; i < l; i++) {
+        if (!isalpha((unsigned char)p[i])) return false;
+    }
+    return true;
+}
+
+static bool is_ident_like_tok(const char *p, size_t l) {
+    if (!p || l < 4u) return false;
+    bool has_up = false, has_lo = false;
+    for (size_t i = 0; i < l; i++) {
+        unsigned char c = (unsigned char)p[i];
+        if (c == '_' || c == '-' || isdigit(c)) return true;
+        if (c >= 'A' && c <= 'Z') has_up = true;
+        else if (c >= 'a' && c <= 'z') has_lo = true;
+    }
+    return (has_up && has_lo && l >= 6u);
+}
+
+static size_t pick_fm_pattern(const TriPiRecallStore *rs, const char *q, size_t qlen, char *out, size_t cap) {
+    int      best_tier = -1;
+    uint32_t best_df   = UINT32_MAX;
+    size_t   best_len  = 0;
     const char *best_p = NULL;
+
     size_t i = 0;
     while (i < qlen) {
         while (i < qlen && !(isalnum((unsigned char)q[i]) || q[i] == '_' || q[i] == '-' || q[i] == '.')) i++;
         size_t s = i;
-        bool has_special = false;
-        while (i < qlen && (isalnum((unsigned char)q[i]) || q[i] == '_' || q[i] == '-' || q[i] == '.')) {
-            if (isdigit((unsigned char)q[i]) || q[i] == '_' || q[i] == '-') has_special = true;
-            i++;
+        while (i < qlen && (isalnum((unsigned char)q[i]) || q[i] == '_' || q[i] == '-' || q[i] == '.')) i++;
+        size_t e = i;
+        while (s < e && (q[s] == '.' || q[s] == '-')) s++;
+        while (e > s && (q[e - 1u] == '.' || q[e - 1u] == '-')) e--;
+        size_t l = e - s;
+        if (l < 6u) continue;
+        if (is_filename_tok(q + s, l)) continue;
+
+        bool has_under = false, has_hyphen = false, has_digit = false;
+        for (size_t k = s; k < e; k++) {
+            if (q[k] == '_') has_under = true;
+            else if (q[k] == '-') has_hyphen = true;
+            else if (isdigit((unsigned char)q[k])) has_digit = true;
         }
-        size_t l = i - s;
-        if (has_special && l >= 6 && l > best_len) {
-            best_len = l;
-            best_p   = q + s;
+        if (!has_under && !has_hyphen && !has_digit) continue;
+
+        uint32_t df = has_hyphen ? 0u : df_lookup_raw(rs, q + s, l);
+        int tier = (df > 0u) ? 2 : (has_hyphen ? 1 : 0);
+
+        bool better = false;
+        if (tier > best_tier) {
+            better = true;
+        } else if (tier == best_tier) {
+            if (tier == 2) {
+                if (df < best_df || (df == best_df && l > best_len)) better = true;
+            } else {
+                if (l > best_len) better = true;
+            }
+        }
+        if (better) {
+            best_tier = tier;
+            best_df   = df;
+            best_len  = l;
+            best_p    = q + s;
         }
     }
-    if (!best_p || best_len == 0) return 0;
-    if (best_len >= cap) best_len = cap - 1;
+    if (!best_p || best_len == 0u) return 0;
+    if (best_len >= cap) best_len = cap - 1u;
     memcpy(out, best_p, best_len);
     out[best_len] = '\0';
     return best_len;
+}
+
+static bool mem_contains_word_ci(const char *hay, size_t hlen, const char *ndl, size_t nlen) {
+    if (!hay || !ndl || nlen == 0u || nlen > hlen) return false;
+    for (size_t i = 0; i + nlen <= hlen; i++) {
+        size_t j = 0;
+        while (j < nlen && tolower((unsigned char)hay[i + j]) == tolower((unsigned char)ndl[j])) j++;
+        if (j == nlen) {
+            bool left_ok  = (i == 0u) || !(isalnum((unsigned char)hay[i - 1u]) || hay[i - 1u] == '_');
+            bool right_ok = (i + nlen == hlen) || !(isalnum((unsigned char)hay[i + nlen]) || hay[i + nlen] == '_');
+            if (left_ok && right_ok) return true;
+        }
+    }
+    return false;
+}
+
+static bool mem_contains_stem_ci(const char *hay, size_t hlen, const char *ndl, size_t nlen) {
+    if (!hay || !ndl || nlen < 5u) return false;
+    for (size_t i = 0; i < nlen; i++) {
+        if (!isalpha((unsigned char)ndl[i])) return false;
+    }
+    char last = (char)tolower((unsigned char)ndl[nlen - 1u]);
+    char prev = (char)tolower((unsigned char)ndl[nlen - 2u]);
+    if (last == 's' && prev != 's' && nlen - 1u >= 4u) {
+        if (mem_contains_ci(hay, hlen, ndl, nlen - 1u)) return true;
+    }
+    if (nlen >= 6u && prev == 'e' && last == 'd') {
+        if (mem_contains_ci(hay, hlen, ndl, nlen - 1u)) return true;
+        if (mem_contains_ci(hay, hlen, ndl, nlen - 2u)) return true;
+    }
+    if (nlen >= 6u &&
+        tolower((unsigned char)ndl[nlen - 3u]) == 'i' &&
+        prev == 'n' && last == 'g') {
+        size_t base = nlen - 3u;
+        if (base >= 4u && mem_contains_ci(hay, hlen, ndl, base)) return true;
+        if (base >= 5u && tolower((unsigned char)ndl[base - 1u]) == tolower((unsigned char)ndl[base - 2u])) {
+            if (mem_contains_ci(hay, hlen, ndl, base - 1u)) return true;
+        }
+    }
+    return false;
+}
+
+typedef struct {
+    char   term[64];
+    size_t len;
+    double idf;
+    bool   is_ident;
+    bool   is_filename;
+} RerankTerm;
+
+static void rerank_add_term(RerankTerm *arr, int *n, int cap, const TriPiRecallStore *rs,
+                            const char *s, size_t l, bool is_ident, bool is_filename, double scale) {
+    if (!s || l < 2u || *n >= cap) return;
+    if (l > 63u) l = 63u;
+    if (!is_ident && !is_filename && is_recall_stopword(s, l)) return;
+    char low[64];
+    for (size_t i = 0; i < l; i++) low[i] = (char)tolower((unsigned char)s[i]);
+    low[l] = '\0';
+    for (int i = 0; i < *n; i++) {
+        if (arr[i].len == l && memcmp(arr[i].term, low, l) == 0) return;
+    }
+    double idf = (rs && rs->df_total_chunks >= 4u)
+               ? df_term_idf(rs, low, l)
+               : (is_ident ? 3.5 : 1.5);
+    RerankTerm *t = &arr[(*n)++];
+    memcpy(t->term, low, l + 1u);
+    t->len         = l;
+    t->idf         = idf * scale;
+    t->is_ident    = is_ident;
+    t->is_filename = is_filename;
+}
+
+static void rerank_extract_subterms(const TriPiRecallStore *rs, const char *s, size_t l,
+                                    RerankTerm *subs, int *n_subs, int cap) {
+    bool has_under = false;
+    bool has_hyphen = false;
+    for (size_t i = 0; i < l; i++) {
+        if (s[i] == '_') has_under = true;
+        else if (s[i] == '-') has_hyphen = true;
+    }
+    if (has_under) {
+        size_t p = 0;
+        while (p < l) {
+            while (p < l && s[p] == '_') p++;
+            size_t ss = p;
+            while (p < l && s[p] != '_') p++;
+            size_t sl = p - ss;
+            if (sl >= 3u && sl < l) {
+                rerank_add_term(subs, n_subs, cap, rs, s + ss, sl, false, false, 0.45);
+            }
+        }
+    } else if (has_hyphen) {
+        size_t dash = 0;
+        while (dash < l && s[dash] != '-') dash++;
+        if (dash >= 2u && dash <= 6u && dash + 1u < l) {
+            bool all_a = true, all_d = true;
+            for (size_t k = 0; k < dash; k++) if (!isalpha((unsigned char)s[k])) all_a = false;
+            for (size_t k = dash + 1u; k < l; k++) if (!isdigit((unsigned char)s[k])) all_d = false;
+            size_t dlen = l - (dash + 1u);
+            if (all_a && all_d && dlen >= 1u && dlen <= 3u) {
+                char joined[12];
+                memcpy(joined, s, dash);
+                memcpy(joined + dash, s + dash + 1u, dlen);
+                rerank_add_term(subs, n_subs, cap, rs, joined, dash + dlen, false, false, 0.75);
+            }
+        }
+    } else if (l >= 4u) {
+        bool has_up = false, has_lo = false;
+        for (size_t i = 0; i < l; i++) {
+            if (isupper((unsigned char)s[i])) has_up = true;
+            else if (islower((unsigned char)s[i])) has_lo = true;
+        }
+        if (has_up && has_lo) {
+            size_t ps = 0;
+            for (size_t i = 1; i < l; i++) {
+                bool split = false;
+                if (isupper((unsigned char)s[i])) {
+                    if (islower((unsigned char)s[i - 1u]) || isdigit((unsigned char)s[i - 1u])) {
+                        split = true;
+                    } else if (isupper((unsigned char)s[i - 1u]) && (i + 1u) < l && islower((unsigned char)s[i + 1u])) {
+                        split = true;
+                    }
+                }
+                if (split) {
+                    if (i - ps >= 3u) rerank_add_term(subs, n_subs, cap, rs, s + ps, i - ps, false, false, 0.45);
+                    ps = i;
+                }
+            }
+            if (ps > 0u && l - ps >= 3u) {
+                rerank_add_term(subs, n_subs, cap, rs, s + ps, l - ps, false, false, 0.45);
+            }
+        }
+    }
+}
+
+typedef struct {
+    int     orig_idx;
+    int64_t chunk_id;
+    double  score;
+    int     matched_primary;
+    uint8_t in_fm;
+    int     sp_rank;
+} RerankEntry;
+
+static int cmp_rerank_entry(const void *a, const void *b) {
+    const RerankEntry *ra = (const RerankEntry *)a;
+    const RerankEntry *rb = (const RerankEntry *)b;
+    if (ra->score != rb->score) return (ra->score > rb->score) ? -1 : 1;
+    if (ra->matched_primary != rb->matched_primary) return (ra->matched_primary > rb->matched_primary) ? -1 : 1;
+    if (ra->in_fm != rb->in_fm) return (ra->in_fm > rb->in_fm) ? -1 : 1;
+    int spa = (ra->sp_rank >= 0) ? ra->sp_rank : INT32_MAX;
+    int spb = (rb->sp_rank >= 0) ? rb->sp_rank : INT32_MAX;
+    if (spa != spb) return (spa < spb) ? -1 : 1;
+    if (ra->chunk_id != rb->chunk_id) return (ra->chunk_id < rb->chunk_id) ? -1 : 1;
+    return (ra->orig_idx < rb->orig_idx) ? -1 : ((ra->orig_idx > rb->orig_idx) ? 1 : 0);
+}
+
+void tripi_recall_rerank_hits(
+    const TriPiRecallStore *rs,
+    const char *query, size_t query_len,
+    TriPiRecallHit *hits,
+    const uint8_t *in_fm_opt,
+    const int *sp_rank_opt,
+    int n_hits
+) {
+    if (!query || query_len == 0u || !hits || n_hits <= 1) return;
+
+    RerankTerm prim[32];
+    RerankTerm subs[32];
+    int n_prim = 0;
+    int n_subs = 0;
+
+    size_t qi = 0;
+    while (qi < query_len) {
+        while (qi < query_len && !(isalnum((unsigned char)query[qi]) || query[qi] == '_' ||
+                                   query[qi] == '-' || query[qi] == '.')) qi++;
+        size_t s = qi;
+        while (qi < query_len && (isalnum((unsigned char)query[qi]) || query[qi] == '_' ||
+                                  query[qi] == '-' || query[qi] == '.')) qi++;
+        size_t e = qi;
+        while (s < e && (query[s] == '.' || query[s] == '-')) s++;
+        while (e > s && (query[e - 1u] == '.' || query[e - 1u] == '-')) e--;
+        size_t l = e - s;
+        if (l < 2u) continue;
+        bool is_fn = is_filename_tok(query + s, l);
+        bool is_id = !is_fn && is_ident_like_tok(query + s, l);
+        if (is_fn) {
+            rerank_add_term(prim, &n_prim, 32, rs, query + s, l, false, true, 1.0);
+            const char *dot = (const char *)memrchr(query + s, '.', l);
+            if (dot && (size_t)(dot - (query + s)) >= 2u) {
+                size_t sl = (size_t)(dot - (query + s));
+                rerank_add_term(subs, &n_subs, 32, rs, query + s, sl, false, false, 0.45);
+                rerank_extract_subterms(rs, query + s, sl, subs, &n_subs, 32);
+            }
+        } else {
+            if (l >= 3u || is_id) {
+                rerank_add_term(prim, &n_prim, 32, rs, query + s, l, is_id, false, 1.0);
+            }
+            rerank_extract_subterms(rs, query + s, l, subs, &n_subs, 32);
+        }
+    }
+
+    int n_content_primary = 0;
+    for (int t = 0; t < n_prim; t++) {
+        if (!prim[t].is_filename) n_content_primary++;
+    }
+
+    RerankEntry *entries = (RerankEntry *)malloc((size_t)n_hits * sizeof(RerankEntry));
+    TriPiRecallHit *tmp  = (TriPiRecallHit *)malloc((size_t)n_hits * sizeof(TriPiRecallHit));
+    if (!entries || !tmp) {
+        free(entries);
+        free(tmp);
+        return;
+    }
+
+    for (int i = 0; i < n_hits; i++) {
+        const TriPiRecallHit *h = &hits[i];
+        const char *body = h->text ? h->text : "";
+        size_t body_len  = h->text ? h->text_len : 0u;
+        if (body_len > 0u && body[0] == '[') {
+            size_t scan = (body_len < 256u) ? body_len : 256u;
+            const char *nl = (const char *)memchr(body, '\n', scan);
+            if (nl) {
+                body_len -= (size_t)(nl + 1 - body);
+                body = nl + 1;
+            }
+        }
+
+        double body_score = 0.0;
+        int matched_primary = 0;
+        for (int t = 0; t < n_prim; t++) {
+            if (prim[t].is_filename) continue;
+            if (mem_contains_word_ci(body, body_len, prim[t].term, prim[t].len)) {
+                body_score += prim[t].idf * (prim[t].is_ident ? 1.4 : 1.0);
+                matched_primary++;
+            } else if (mem_contains_ci(body, body_len, prim[t].term, prim[t].len) ||
+                       (!prim[t].is_ident && mem_contains_stem_ci(body, body_len, prim[t].term, prim[t].len))) {
+                body_score += prim[t].idf * 0.55;
+                matched_primary++;
+            }
+        }
+        for (int t = 0; t < n_subs; t++) {
+            if (mem_contains_ci(body, body_len, subs[t].term, subs[t].len)) {
+                body_score += subs[t].idf;
+            }
+        }
+        if (n_content_primary >= 2 && matched_primary >= 2) {
+            body_score += 2.5 * ((double)matched_primary / (double)n_content_primary)
+                        * log2((double)matched_primary + 1.0);
+        }
+
+        /* Body-gated doc_id / basename / sub-token boost */
+        double doc_score = 0.0;
+        if (h->doc_id[0]) {
+            const char *base = strrchr(h->doc_id, '/');
+            base = base ? (base + 1) : h->doc_id;
+            size_t base_len = strlen(base);
+            const char *dot = strrchr(base, '.');
+            size_t stem_len = (dot && dot > base) ? (size_t)(dot - base) : base_len;
+
+            bool exact_base = false;
+            bool exact_stem = false;
+            for (int t = 0; t < n_prim; t++) {
+                if (!exact_base && prim[t].len == base_len &&
+                    strncasecmp(base, prim[t].term, base_len) == 0) {
+                    exact_base = true;
+                }
+                if (!exact_stem && prim[t].len == stem_len &&
+                    strncasecmp(base, prim[t].term, stem_len) == 0) {
+                    exact_stem = true;
+                }
+            }
+            if (exact_base) doc_score += 3.0;
+            else if (exact_stem) doc_score += 2.2;
+
+            /* Distinct basename sub-token matches (len >= 4, non-stopword) */
+            double sub_doc_bonus = 0.0;
+            size_t p = 0;
+            while (p < stem_len && sub_doc_bonus < 1.8) {
+                while (p < stem_len && !(isalnum((unsigned char)base[p]))) p++;
+                size_t ss = p;
+                while (p < stem_len && isalnum((unsigned char)base[p])) p++;
+                size_t sl = p - ss;
+                if (sl < 4u || is_recall_stopword(base + ss, sl)) continue;
+                bool hit_sub = false;
+                for (int t = 0; t < n_prim && !hit_sub; t++) {
+                    if (mem_contains_ci(prim[t].term, prim[t].len, base + ss, sl)) hit_sub = true;
+                }
+                for (int t = 0; t < n_subs && !hit_sub; t++) {
+                    if (subs[t].len == sl && strncasecmp(subs[t].term, base + ss, sl) == 0) hit_sub = true;
+                }
+                if (hit_sub) sub_doc_bonus += 0.45;
+            }
+            if (sub_doc_bonus > 1.8) sub_doc_bonus = 1.8;
+            doc_score += sub_doc_bonus;
+
+            doc_score *= (body_score > 0.0) ? 1.0 : 0.4;
+        }
+
+        double ret_score = 0.0;
+        uint8_t is_fm = (in_fm_opt && in_fm_opt[i]) ? 1u : 0u;
+        int spr = sp_rank_opt ? sp_rank_opt[i] : -1;
+        if (is_fm) ret_score += 1.5;
+        if (spr >= 0) ret_score += 20.0 / (10.0 + (double)spr);
+
+        entries[i].orig_idx        = i;
+        entries[i].chunk_id        = h->chunk_id;
+        entries[i].score           = body_score + doc_score + ret_score;
+        entries[i].matched_primary = matched_primary;
+        entries[i].in_fm           = is_fm;
+        entries[i].sp_rank         = spr;
+    }
+
+    qsort(entries, (size_t)n_hits, sizeof(RerankEntry), cmp_rerank_entry);
+    for (int i = 0; i < n_hits; i++) tmp[i] = hits[entries[i].orig_idx];
+    memcpy(hits, tmp, (size_t)n_hits * sizeof(TriPiRecallHit));
+    free(entries);
+    free(tmp);
+}
+
+static void populate_hit_from_raw(
+    const TriPiRecallStore *rs,
+    const tripi_recall_raw_result_t *res,
+    size_t idx,
+    TriPiRecallHit *dst
+) {
+    memset(dst, 0, sizeof(*dst));
+    dst->chunk_id  = res->chunk_ids[idx];
+    dst->pos_start = res->pos_starts[idx];
+    dst->pos_end   = res->pos_ends[idx];
+
+    size_t tl = (size_t)res->text_lens[idx];
+    dst->text = (char *)malloc(tl + 1u);
+    if (dst->text) {
+        if (tl > 0) memcpy(dst->text, res->text_buf + res->text_offs[idx], tl);
+        dst->text[tl] = '\0';
+        dst->text_len = tl;
+    }
+
+    const ChunkMeta *cm = meta_find(rs, dst->chunk_id);
+    if (cm) {
+        snprintf(dst->doc_id, sizeof(dst->doc_id), "%s", cm->doc_id);
+        dst->src_byte_start = cm->src_byte_start;
+        dst->src_byte_end   = cm->src_byte_end;
+        dst->src_char_start = cm->src_char_start;
+        dst->src_char_end   = cm->src_char_end;
+        dst->src_line_start = cm->src_line_start;
+        dst->src_line_end   = cm->src_line_end;
+    } else if (dst->text && dst->text_len > 0u) {
+        int32_t ls = 0, le = 0;
+        if (tripi_recall_parse_chunk_header(dst->text, dst->text_len,
+                                            dst->doc_id, sizeof(dst->doc_id), &ls, &le)) {
+            dst->src_line_start = ls;
+            dst->src_line_end   = le;
+        }
+    }
+
+    size_t kl = (size_t)res->tok_lens[idx];
+    if (kl > 0 && res->tok_buf) {
+        dst->token_ids = (int32_t *)malloc(kl * sizeof(int32_t));
+        if (dst->token_ids) {
+            for (size_t j = 0; j < kl; j++) {
+                dst->token_ids[j] = (int32_t)res->tok_buf[res->tok_offs[idx] + j];
+            }
+            dst->n_tokens = (int32_t)kl;
+        }
+    }
 }
 
 int tripi_recall_store_query(
@@ -850,80 +1809,156 @@ int tripi_recall_store_query(
     *out_n_hits = 0;
     if (top_k <= 0) top_k = 4;
 
-    char fm_pat[128];
-    size_t fm_len = allow_fm ? pick_fm_pattern(query, query_len, fm_pat, sizeof(fm_pat)) : 0;
+    size_t cand_k = (size_t)top_k * 8u;
+    if (cand_k < 32u) cand_k = 32u;
+    if (cand_k > 64u) cand_k = 64u;
+    if (cand_k < (size_t)top_k) cand_k = (size_t)top_k;
 
-    float *qemb = NULL;
-    int mode = 0;
-    double ann_w = 0.0;
-    if (fm_len > 0) {
-        mode = 1; /* FM exact with automatic sparse fallback */
-    } else if (rs->embed_dim > 0) {
-        qemb = (float *)malloc((size_t)rs->embed_dim * sizeof(float));
-        if (qemb) {
-            recall_compute_embed(rs, query, query_len, qemb);
-            mode  = 3; /* Hybrid Sparse BM25 + Native Rust HNSW Dense ANN via RRF */
-            ann_w = 0.6;
+    pthread_rwlock_rdlock(&rs->lock);
+
+    char fm_pat[128];
+    fm_pat[0] = '\0';
+    size_t fm_len = allow_fm ? pick_fm_pattern(rs, query, query_len, fm_pat, sizeof(fm_pat)) : 0u;
+
+    /* Count extra query signals beyond fm_pat to decide whether to fuse Sparse/Hybrid with FM */
+    int other_ident_or_file = 0;
+    int other_content_words = 0;
+    if (fm_len > 0u) {
+        size_t qi = 0;
+        while (qi < query_len) {
+            while (qi < query_len && !(isalnum((unsigned char)query[qi]) || query[qi] == '_' ||
+                                       query[qi] == '-' || query[qi] == '.')) qi++;
+            size_t s = qi;
+            while (qi < query_len && (isalnum((unsigned char)query[qi]) || query[qi] == '_' ||
+                                      query[qi] == '-' || query[qi] == '.')) qi++;
+            size_t e = qi;
+            while (s < e && (query[s] == '.' || query[s] == '-')) s++;
+            while (e > s && (query[e - 1u] == '.' || query[e - 1u] == '-')) e--;
+            size_t l = e - s;
+            if (l < 3u) continue;
+            if (l == fm_len && strncasecmp(query + s, fm_pat, fm_len) == 0) continue;
+            if (is_filename_tok(query + s, l) || is_ident_like_tok(query + s, l)) {
+                other_ident_or_file++;
+                other_content_words++;
+            } else if (!is_recall_stopword(query + s, l)) {
+                other_content_words++;
+            }
         }
     }
 
-    pthread_rwlock_rdlock(&rs->lock);
-    tripi_recall_raw_result_t *res = rs->tr_query_ex(
-        rs->tr_ctx, rs->tbl, mode, 1,
-        (const uint8_t *)query, query_len,
-        fm_len ? (const uint8_t *)fm_pat : NULL, fm_len,
-        qemb, qemb ? (size_t)rs->embed_dim : 0, (size_t)top_k, -1,
-        1.0, ann_w, 60, 1, 0
-    );
-    free(qemb);
+    tripi_recall_raw_result_t *fm_res = NULL;
+    tripi_recall_raw_result_t *sp_res = NULL;
 
-    if (!res) { pthread_rwlock_unlock(&rs->lock); return -1; }
-    if (res->count == 0) {
-        rs->tr_res_free(res);
+    if (fm_len > 0u) {
+        fm_res = rs->tr_query_ex(
+            rs->tr_ctx, rs->tbl, 1, 0,
+            (const uint8_t *)query, query_len,
+            (const uint8_t *)fm_pat, fm_len,
+            NULL, 0, cand_k, -1,
+            1.0, 0.0, 60, 1, 0
+        );
+    }
+
+    bool need_sparse = (fm_len == 0u) || (!fm_res) || (fm_res->count == 0u) ||
+                       (fm_res->count >= cand_k) || (other_ident_or_file >= 1) ||
+                       (fm_res->count < (size_t)top_k && other_content_words >= 2);
+    if (need_sparse) {
+        float *qemb = NULL;
+        int mode = 0;
+        double ann_w = 0.0;
+        if (rs->embed_dim > 0) {
+            qemb = (float *)malloc((size_t)rs->embed_dim * sizeof(float));
+            if (qemb) {
+                recall_compute_embed(rs, query, query_len, qemb);
+                mode  = 3; /* Hybrid Sparse BM25 + Native Rust HNSW Dense ANN via RRF */
+                ann_w = 0.6;
+            }
+        }
+        sp_res = rs->tr_query_ex(
+            rs->tr_ctx, rs->tbl, mode, 0,
+            (const uint8_t *)query, query_len,
+            NULL, 0,
+            qemb, qemb ? (size_t)rs->embed_dim : 0, cand_k, -1,
+            1.0, ann_w, 60, 1, 0
+        );
+        free(qemb);
+    }
+
+    size_t fm_cnt = fm_res ? fm_res->count : 0u;
+    size_t sp_cnt = sp_res ? sp_res->count : 0u;
+    if (!fm_res && !sp_res) {
+        pthread_rwlock_unlock(&rs->lock);
+        return -1;
+    }
+    if (fm_cnt == 0u && sp_cnt == 0u) {
+        if (fm_res) rs->tr_res_free(fm_res);
+        if (sp_res) rs->tr_res_free(sp_res);
         pthread_rwlock_unlock(&rs->lock);
         return 0;
     }
 
-    TriPiRecallHit *hits = (TriPiRecallHit *)calloc(res->count, sizeof(TriPiRecallHit));
-    if (!hits) { rs->tr_res_free(res); pthread_rwlock_unlock(&rs->lock); return -1; }
+    size_t max_cand = fm_cnt + sp_cnt;
+    TriPiRecallHit *cands = (TriPiRecallHit *)calloc(max_cand, sizeof(TriPiRecallHit));
+    uint8_t *in_fm        = (uint8_t *)calloc(max_cand, sizeof(uint8_t));
+    int     *sp_rank      = (int *)malloc(max_cand * sizeof(int));
+    if (!cands || !in_fm || !sp_rank) {
+        free(cands); free(in_fm); free(sp_rank);
+        if (fm_res) rs->tr_res_free(fm_res);
+        if (sp_res) rs->tr_res_free(sp_res);
+        pthread_rwlock_unlock(&rs->lock);
+        return -1;
+    }
 
-    for (size_t i = 0; i < res->count; i++) {
-        hits[i].chunk_id  = res->chunk_ids[i];
-        hits[i].pos_start = res->pos_starts[i];
-        hits[i].pos_end   = res->pos_ends[i];
-        const ChunkMeta *cm = meta_find(rs, hits[i].chunk_id);
-        if (cm) {
-            snprintf(hits[i].doc_id, sizeof(hits[i].doc_id), "%s", cm->doc_id);
-            hits[i].src_byte_start = cm->src_byte_start;
-            hits[i].src_byte_end   = cm->src_byte_end;
-            hits[i].src_char_start = cm->src_char_start;
-            hits[i].src_char_end   = cm->src_char_end;
-            hits[i].src_line_start = cm->src_line_start;
-            hits[i].src_line_end   = cm->src_line_end;
+    size_t n_cand = 0;
+    for (size_t i = 0; i < fm_cnt; i++) {
+        int64_t cid = fm_res->chunk_ids[i];
+        bool dup = false;
+        for (size_t j = 0; j < n_cand; j++) {
+            if (cands[j].chunk_id == cid) { in_fm[j] = 1u; dup = true; break; }
         }
-        size_t tl = (size_t)res->text_lens[i];
-        hits[i].text = (char *)malloc(tl + 1u);
-        if (hits[i].text) {
-            if (tl > 0) memcpy(hits[i].text, res->text_buf + res->text_offs[i], tl);
-            hits[i].text[tl] = '\0';
-            hits[i].text_len = tl;
-        }
-        size_t kl = (size_t)res->tok_lens[i];
-        if (kl > 0 && res->tok_buf) {
-            hits[i].token_ids = (int32_t *)malloc(kl * sizeof(int32_t));
-            if (hits[i].token_ids) {
-                for (size_t j = 0; j < kl; j++) {
-                    hits[i].token_ids[j] = (int32_t)res->tok_buf[res->tok_offs[i] + j];
-                }
-                hits[i].n_tokens = (int32_t)kl;
-            }
+        if (!dup) {
+            populate_hit_from_raw(rs, fm_res, i, &cands[n_cand]);
+            in_fm[n_cand]   = 1u;
+            sp_rank[n_cand] = -1;
+            n_cand++;
         }
     }
-    pthread_rwlock_unlock(&rs->lock);
+    for (size_t i = 0; i < sp_cnt; i++) {
+        int64_t cid = sp_res->chunk_ids[i];
+        bool dup = false;
+        for (size_t j = 0; j < n_cand; j++) {
+            if (cands[j].chunk_id == cid) {
+                if (sp_rank[j] < 0) sp_rank[j] = (int)i;
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            populate_hit_from_raw(rs, sp_res, i, &cands[n_cand]);
+            in_fm[n_cand]   = 0u;
+            sp_rank[n_cand] = (int)i;
+            n_cand++;
+        }
+    }
 
-    *out_hits   = hits;
-    *out_n_hits = (int)res->count;
-    rs->tr_res_free(res);
+    if (n_cand > 1u) {
+        tripi_recall_rerank_hits(rs, query, query_len, cands, in_fm, sp_rank, (int)n_cand);
+    }
+
+    pthread_rwlock_unlock(&rs->lock);
+    if (fm_res) rs->tr_res_free(fm_res);
+    if (sp_res) rs->tr_res_free(sp_res);
+    free(in_fm);
+    free(sp_rank);
+
+    size_t keep = (n_cand < (size_t)top_k) ? n_cand : (size_t)top_k;
+    for (size_t i = keep; i < n_cand; i++) {
+        free(cands[i].text);
+        free(cands[i].token_ids);
+    }
+
+    *out_hits   = cands;
+    *out_n_hits = (int)keep;
     return 0;
 }
 

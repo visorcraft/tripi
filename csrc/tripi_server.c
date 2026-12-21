@@ -779,6 +779,7 @@ static void handle_recall_ingest(ServerState *srv, int fd, const HttpReq *req) {
         send_http_error(fd, 500, "Internal Server Error", "recall ingest failed");
         return;
     }
+    (void)tripi_recall_store_sync(srv->recall);
     pthread_mutex_lock(&srv->stat_mu);
     srv->recall_ingests++;
     pthread_mutex_unlock(&srv->stat_mu);
@@ -917,6 +918,9 @@ static void handle_recall_compress(ServerState *srv, int fd, const HttpReq *req)
     if (rc != 0) {
         send_http_error(fd, 500, "Internal Server Error", "tool output compression failed");
         return;
+    }
+    if (ingest_recall && srv->recall && res.ingested_chunks > 0) {
+        (void)tripi_recall_store_sync(srv->recall);
     }
     pthread_mutex_lock(&srv->stat_mu);
     srv->recall_compresses++;

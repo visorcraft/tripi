@@ -485,6 +485,23 @@ static inline bool is_comp_alnum(uint8_t c) {
            (c >= '0' && c <= '9') || c == '_';
 }
 
+static int cmp_sp_term_asc(const void *a, const void *b) {
+    const mdb_sparse_term *pa = (const mdb_sparse_term *)a;
+    const mdb_sparse_term *pb = (const mdb_sparse_term *)b;
+    return (pa->token < pb->token) ? -1 : (pa->token > pb->token ? 1 : 0);
+}
+
+static uint32_t fnv1a_plain_lower(const uint8_t *s, size_t len) {
+    /* Bit-exact with mongreldb_sparse_encode_text_v1 (vocab_mod=0). */
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < len; i++) {
+        uint8_t c = s[i];
+        if (c >= 'A' && c <= 'Z') c = (uint8_t)(c + 32u);
+        h = (h ^ (uint32_t)c) * 16777619u;
+    }
+    return h;
+}
+
 static uint32_t fnv1a_compound_hash(const uint8_t *s, size_t len) {
     /* Domain-separated 0x1F prefix prevents collisions with plain MongrelDB word hashes */
     uint32_t h = (2166136261u ^ 0x1Fu) * 16777619u;
@@ -496,10 +513,151 @@ static uint32_t fnv1a_compound_hash(const uint8_t *s, size_t len) {
     return h;
 }
 
-static int cmp_sp_term_asc(const void *a, const void *b) {
-    const mdb_sparse_term *pa = (const mdb_sparse_term *)a;
-    const mdb_sparse_term *pb = (const mdb_sparse_term *)b;
-    return (pa->token < pb->token) ? -1 : (pa->token > pb->token ? 1 : 0);
+static void subtok_add_uniq(uint32_t *uniq_h, uint32_t *uniq_tf, size_t *n_uniq, uint32_t h) {
+    size_t n = *n_uniq;
+    for (size_t u = 0; u < n; u++) {
+        if (uniq_h[u] == h) {
+            uniq_tf[u]++;
+            return;
+        }
+    }
+    if (n < 256u) {
+        uniq_h[n] = h;
+        uniq_tf[n] = 1u;
+        *n_uniq = n + 1u;
+    }
+}
+
+static inline bool is_ascii_alpha(uint8_t c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+static inline bool is_ascii_upper(uint8_t c) { return c >= 'A' && c <= 'Z'; }
+static inline bool is_ascii_lower(uint8_t c) { return c >= 'a' && c <= 'z'; }
+static inline bool is_ascii_digit(uint8_t c) { return c >= '0' && c <= '9'; }
+
+static bool has_any_alpha(const uint8_t *s, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        if (is_ascii_alpha(s[i])) return true;
+    }
+    return false;
+}
+
+static void emit_camel_subtokens(
+    const uint8_t *seg,
+    size_t seg_len,
+    uint32_t *uniq_h,
+    uint32_t *uniq_tf,
+    size_t *n_uniq
+) {
+    if (seg_len < 4) return;
+    bool has_up = false, has_lo = false;
+    for (size_t i = 0; i < seg_len; i++) {
+        if (is_ascii_upper(seg[i])) has_up = true;
+        else if (is_ascii_lower(seg[i])) has_lo = true;
+    }
+    if (!has_up || !has_lo) return;
+
+    size_t starts[32], lens[32];
+    size_t n_parts = 0;
+    size_t ps = 0;
+    for (size_t i = 1; i < seg_len; i++) {
+        bool split = false;
+        if (is_ascii_upper(seg[i])) {
+            if (is_ascii_lower(seg[i - 1]) || is_ascii_digit(seg[i - 1])) {
+                split = true;
+            } else if (is_ascii_upper(seg[i - 1]) && (i + 1) < seg_len && is_ascii_lower(seg[i + 1])) {
+                split = true;
+            }
+        }
+        if (split) {
+            if (n_parts < 32) {
+                starts[n_parts] = ps;
+                lens[n_parts] = i - ps;
+                n_parts++;
+            }
+            ps = i;
+        }
+    }
+    if (n_parts < 32) {
+        starts[n_parts] = ps;
+        lens[n_parts] = seg_len - ps;
+        n_parts++;
+    }
+    if (n_parts < 2) return;
+    for (size_t p = 0; p < n_parts; p++) {
+        if (lens[p] >= 2 && lens[p] < seg_len && has_any_alpha(seg + starts[p], lens[p])) {
+            subtok_add_uniq(uniq_h, uniq_tf, n_uniq, fnv1a_plain_lower(seg + starts[p], lens[p]));
+        }
+    }
+}
+
+/* Decompose snake_case, CamelCase, and <alpha>-<digits> (e.g. UTF-8 -> utf8) into plain
+ * FNV-1a 32-bit sub-tokens so natural-language queries match code identifiers in Sparse BM25. */
+static size_t extract_ident_subtokens(
+    const uint8_t *text,
+    size_t text_len,
+    mdb_sparse_term *out_pairs,
+    size_t cap
+) {
+    if (!text || text_len < 3 || !out_pairs || cap == 0) return 0;
+    uint32_t uniq_h[256];
+    uint32_t uniq_tf[256];
+    size_t n_uniq = 0;
+    size_t i = 0;
+    while (i < text_len) {
+        if (!is_comp_alnum(text[i])) {
+            i++;
+            continue;
+        }
+        size_t s = i;
+        bool has_under = false;
+        bool all_alpha = true;
+        while (i < text_len && is_comp_alnum(text[i])) {
+            if (text[i] == '_') { has_under = true; all_alpha = false; }
+            else if (!is_ascii_alpha(text[i])) { all_alpha = false; }
+            i++;
+        }
+        size_t tok_len = i - s;
+        if (has_under) {
+            size_t p = s;
+            while (p < i) {
+                while (p < i && text[p] == '_') p++;
+                size_t ss = p;
+                while (p < i && text[p] != '_') p++;
+                size_t sl = p - ss;
+                if (sl >= 2 && sl < tok_len && has_any_alpha(text + ss, sl)) {
+                    subtok_add_uniq(uniq_h, uniq_tf, &n_uniq, fnv1a_plain_lower(text + ss, sl));
+                    emit_camel_subtokens(text + ss, sl, uniq_h, uniq_tf, &n_uniq);
+                }
+            }
+        } else {
+            emit_camel_subtokens(text + s, tok_len, uniq_h, uniq_tf, &n_uniq);
+            /* Normalize <alpha>-<digits> (e.g. UTF-8 -> utf8, FP-16 -> fp16) */
+            if (all_alpha && tok_len >= 2 && tok_len <= 6 && (i + 1) < text_len && text[i] == '-' &&
+                is_ascii_digit(text[i + 1])) {
+                size_t ds = i + 1;
+                size_t de = ds;
+                while (de < text_len && is_ascii_digit(text[de])) de++;
+                size_t dlen = de - ds;
+                if (dlen >= 1 && dlen <= 3 && (de >= text_len || !is_comp_alnum(text[de]))) {
+                    uint8_t joined[12];
+                    memcpy(joined, text + s, tok_len);
+                    memcpy(joined + tok_len, text + ds, dlen);
+                    subtok_add_uniq(uniq_h, uniq_tf, &n_uniq, fnv1a_plain_lower(joined, tok_len + dlen));
+                }
+            }
+        }
+    }
+    if (n_uniq == 0) return 0;
+    size_t out_n = (n_uniq < cap) ? n_uniq : cap;
+    for (size_t k = 0; k < out_n; k++) {
+        float tf = (float)uniq_tf[k];
+        out_pairs[k].token = uniq_h[k];
+        out_pairs[k].weight = (tf / (tf + 1.2f)) * 0.55f;
+    }
+    qsort(out_pairs, out_n, sizeof(mdb_sparse_term), cmp_sp_term_asc);
+    return out_n;
 }
 
 /* Scan UTF-8 text for intact hyphenated identifiers/UUIDs (e.g. jade-island, UUIDv4, max-batch-size).
@@ -580,8 +738,10 @@ static bool augment_sparse_blob_with_compounds(
     size_t *out_len
 ) {
     mdb_sparse_term comp[128];
+    mdb_sparse_term sub[256];
     size_t n_comp = extract_compound_pairs(text, text_len, comp, 128);
-    if (n_comp == 0) return false;
+    size_t n_sub  = extract_ident_subtokens(text, text_len, sub, 256);
+    if (n_comp == 0 && n_sub == 0) return false;
 
     size_t n_base = 0;
     if (base_sp && base_len >= 8) {
@@ -589,7 +749,7 @@ static bool augment_sparse_blob_with_compounds(
         memcpy(&c64, base_sp, 8);
         if ((size_t)c64 <= (base_len - 8) / 8) n_base = (size_t)c64;
     }
-    size_t total = n_base + n_comp;
+    size_t total = n_base + n_comp + n_sub;
     mdb_sparse_term *merged = (mdb_sparse_term *)malloc(total * sizeof(mdb_sparse_term));
     if (!merged) return false;
     for (size_t k = 0; k < n_base; k++) {
@@ -598,6 +758,9 @@ static bool augment_sparse_blob_with_compounds(
     }
     for (size_t k = 0; k < n_comp; k++) {
         merged[n_base + k] = comp[k];
+    }
+    for (size_t k = 0; k < n_sub; k++) {
+        merged[n_base + n_comp + k] = sub[k];
     }
     qsort(merged, total, sizeof(mdb_sparse_term), cmp_sp_term_asc);
     size_t uniq = 0;
@@ -1288,10 +1451,12 @@ TRIPI_RECALL_API tripi_recall_result_t *tripi_recall_query_flat_ex(
                 return NULL;
             }
             mdb_sparse_term q_comp[64];
+            mdb_sparse_term q_sub[64];
             size_t n_q_comp = extract_compound_pairs(query_text, query_text_len, q_comp, 64);
-            if (cnt64 > 0 || n_q_comp > 0) {
+            size_t n_q_sub  = extract_ident_subtokens(query_text, query_text_len, q_sub, 64);
+            if (cnt64 > 0 || n_q_comp > 0 || n_q_sub > 0) {
                 const size_t raw_terms = (size_t)cnt64;
-                sp_terms = (mdb_sparse_term *)malloc((raw_terms + n_q_comp) * sizeof(mdb_sparse_term));
+                sp_terms = (mdb_sparse_term *)malloc((raw_terms + n_q_comp + n_q_sub) * sizeof(mdb_sparse_term));
                 if (!sp_terms) {
                     ctx->free_bytes(sp_raw, sp_raw_len);
                     return NULL;
@@ -1332,6 +1497,23 @@ TRIPI_RECALL_API tripi_recall_result_t *tripi_recall_query_flat_ex(
                     sp_terms[kept].weight = (float)wt;
                     kept++;
                 }
+                for (size_t i = 0; i < n_q_sub; i++) {
+                    uint32_t tok_h = q_sub[i].token;
+                    if (filter_stopwords && is_query_stopword_hash(tok_h)) {
+                        continue;
+                    }
+                    double wt = (double)q_sub[i].weight * 0.75;
+                    if (df_docs_snap >= 4) {
+                        uint32_t df = df_lookup_unlocked(ctx, tok_h);
+                        double n_docs = (double)df_docs_snap;
+                        double idf = log(1.0 + (n_docs - (double)df + 0.5) / ((double)df + 0.5));
+                        if (idf < 0.05) idf = 0.05;
+                        wt *= idf;
+                    }
+                    sp_terms[kept].token = tok_h;
+                    sp_terms[kept].weight = (float)wt;
+                    kept++;
+                }
                 pthread_rwlock_unlock(&ctx->df_lock);
                 /* In pure sparse mode, if all query tokens were stopwords, keep unfiltered terms.
                  * In hybrid mode, let ANN answer cleanly without stopword pollution. */
@@ -1344,7 +1526,7 @@ TRIPI_RECALL_API tripi_recall_result_t *tripi_recall_query_flat_ex(
                 }
                 if (kept > 0) {
                     /* Ensure ascending unique token order for MongrelDB sparse retriever */
-                    if (n_q_comp > 0 && kept > 1) {
+                    if ((n_q_comp > 0 || n_q_sub > 0) && kept > 1) {
                         qsort(sp_terms, kept, sizeof(mdb_sparse_term), cmp_sp_term_asc);
                         size_t uniq = 0;
                         for (size_t i = 0; i < kept; i++) {

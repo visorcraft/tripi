@@ -207,6 +207,8 @@ int tripi_bind_recall_ops(const char *lib_dir_opt, TriPiRecallOps *out, char *er
     TRIPI_BIND_RAW(out->bulk_load_flat, dl, "tripi_recall_bulk_load_flat");
     TRIPI_BIND_RAW(out->query_flat_ex,  dl, "tripi_recall_query_flat_ex");
     TRIPI_BIND_RAW(out->result_free,    dl, "tripi_recall_result_free");
+    TRIPI_BIND_RAW(out->export_df,      dl, "tripi_recall_export_df");
+    TRIPI_BIND_RAW(out->import_df,      dl, "tripi_recall_import_df");
     if (!out->init || !out->free_idx || !out->bulk_load_flat || !out->query_flat_ex || !out->result_free) {
         bind_set_err(err, err_cap, "libtripi_recall.so missing required symbols");
         memset(out, 0, sizeof(*out));

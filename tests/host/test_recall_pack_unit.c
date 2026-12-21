@@ -340,12 +340,128 @@ static void test_token_budget_shrinking_and_bounded_fallback(void) {
     }
 }
 
+/* 6. Chunk header fallback parsing ("[doc_id:Lstart-Lend]\n") */
+static void test_parse_chunk_header_fallback(void) {
+    char doc[128];
+    int32_t ls = 0, le = 0;
+
+    const char *h1 = "[csrc/tripi_recall_plan.c:L10-L25]\nint x = 1;\n";
+    CHECK(tripi_recall_parse_chunk_header(h1, strlen(h1), doc, sizeof(doc), &ls, &le) &&
+          strcmp(doc, "csrc/tripi_recall_plan.c") == 0 && ls == 10 && le == 25,
+          "valid standard header failed (doc=%s ls=%d le=%d)", doc, ls, le);
+
+    /* doc_id containing colons (e.g. tool archive ingest) */
+    const char *h2 = "[tool:cc:arc_1_abcdef012345:L40-L45]\nerror line\n";
+    CHECK(tripi_recall_parse_chunk_header(h2, strlen(h2), doc, sizeof(doc), &ls, &le) &&
+          strcmp(doc, "tool:cc:arc_1_abcdef012345") == 0 && ls == 40 && le == 45,
+          "colon doc_id header failed (doc=%s ls=%d le=%d)", doc, ls, le);
+
+    /* Malformed headers must be rejected cleanly */
+    const char *bad[] = {
+        "no_brackets:L1-L2\n",
+        "[missing_close:L1-L2\n",
+        "[reversed.c:L20-L10]\n",
+        "[:L1-L2]\n",
+        "[no_dash.c:L1]\n",
+        "[zero_line.c:L0-L5]\n",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        CHECK(!tripi_recall_parse_chunk_header(bad[i], strlen(bad[i]), doc, sizeof(doc), &ls, &le),
+              "malformed header #%zu should fail: %s", i, bad[i]);
+    }
+}
+
+/* 7. Multi-signal re-ranking (multi-term code symbols, filename+body vs header spam, NL snake_case/UTF-8) */
+static void test_rerank_multi_signal_and_doc_boost(void) {
+    /* 7a. Multi-term code symbol query: 4/4 impl chunk must beat earlier 1/4 FM call sites */
+    const char *q1 = "tripi_recall_stitch_and_distill cmp_span_rank best_rank hit_count";
+    TriPiRecallHit h1[4];
+    h1[0] = make_hit(1, "csrc/tripi_server.c", 100, 300, 10, 20,
+                     "[csrc/tripi_server.c:L10-L20]\ntripi_recall_stitch_and_distill(srv, q, len, hits, nh, 2048, &sp, &ns);\n");
+    h1[1] = make_hit(2, "csrc/tripi_recall_plan.h", 200, 400, 110, 125,
+                     "[csrc/tripi_recall_plan.h:L110-L125]\nint tripi_recall_stitch_and_distill(TriPiRecallStore *rs, ...);\n");
+    h1[2] = make_hit(3, "csrc/tripi_recall_plan.c", 5000, 5600, 955, 1015,
+                     "[csrc/tripi_recall_plan.c:L955-L1015]\n"
+                     "static int cmp_span_rank(const void *a, const void *b) { /* best_rank, hit_count */ }\n"
+                     "int tripi_recall_stitch_and_distill(...) { qsort(spans, ns, sizeof(*spans), cmp_span_rank); }\n");
+    h1[3] = make_hit(4, "tests/test_serving.c", 400, 600, 370, 385,
+                     "[tests/test_serving.c:L370-L385]\nEXPECT(tripi_recall_stitch_and_distill(rs, ...) == 0);\n");
+    uint8_t fm1[4] = { 1, 1, 1, 1 };
+    int     sp1[4] = { 2, 3, 1, 4 };
+    tripi_recall_rerank_hits(NULL, q1, strlen(q1), h1, fm1, sp1, 4);
+    CHECK(h1[0].chunk_id == 3 && strcmp(h1[0].doc_id, "csrc/tripi_recall_plan.c") == 0,
+          "4/4 impl chunk must rank #0 (got cid=%lld doc=%s)", (long long)h1[0].chunk_id, h1[0].doc_id);
+
+    /* 7b. Filename + concept query: matching body in named file beats line-1 header in same file */
+    const char *q2 = "In csrc/tripi_spec_econ.h check hysteresis threshold";
+    TriPiRecallHit h2[3];
+    h2[0] = make_hit(10, "csrc/tripi_spec_econ.h", 0, 200, 1, 15,
+                     "[csrc/tripi_spec_econ.h:L1-L15]\n/* Copyright header and struct forward declarations */\n");
+    h2[1] = make_hit(11, "csrc/tripi_other.c", 100, 300, 20, 35,
+                     "[csrc/tripi_other.c:L20-L35]\ndouble hysteresis = 0.05; double threshold = 1.0;\n");
+    h2[2] = make_hit(12, "csrc/tripi_spec_econ.h", 1200, 1500, 140, 165,
+                     "[csrc/tripi_spec_econ.h:L140-L165]\n/* hysteresis window threshold for spec auto-gate */\n");
+    int sp2[3] = { 0, 1, 2 };
+    tripi_recall_rerank_hits(NULL, q2, strlen(q2), h2, NULL, sp2, 3);
+    CHECK(h2[0].chunk_id == 12,
+          "filename+body chunk (cid=12) must beat header-only (10) and other file (11), got cid=%lld",
+          (long long)h2[0].chunk_id);
+
+    /* 7c. Natural-language query with UTF-8 -> utf8 & snake_case decomposition */
+    const char *q3 = "Which TriPi helper snaps a byte offset to a valid UTF-8 codepoint boundary?";
+    TriPiRecallHit h3[3];
+    h3[0] = make_hit(20, "csrc/tripi_server.c", 10, 200, 1, 10,
+                     "[csrc/tripi_server.c:L1-L10]\n/* HTTP server helper dispatch loop */\n");
+    h3[1] = make_hit(21, "csrc/tripi_recall_plan.c", 400, 900, 170, 205,
+                     "[csrc/tripi_recall_plan.c:L170-L205]\n"
+                     "size_t tripi_utf8_snap_boundary(const char *s, size_t byte_len, size_t byte_off) {\n"
+                     "    /* Snap byte offset to valid UTF-8 codepoint boundary */\n}\n");
+    h3[2] = make_hit(22, "csrc/tripi_v2.c", 50, 250, 10, 25,
+                     "[csrc/tripi_v2.c:L10-L25]\n/* matrix quantization tile boundary */\n");
+    int sp3[3] = { 0, 2, 1 };
+    tripi_recall_rerank_hits(NULL, q3, strlen(q3), h3, NULL, sp3, 3);
+    CHECK(h3[0].chunk_id == 21,
+          "NL UTF-8 boundary query must rank tripi_utf8_snap_boundary #0 (got cid=%lld)",
+          (long long)h3[0].chunk_id);
+
+    /* Determinism check */
+    TriPiRecallHit h3_copy[3] = { h3[2], h3[0], h3[1] };
+    int sp3_copy[3] = { 1, 2, 0 };
+    tripi_recall_rerank_hits(NULL, q3, strlen(q3), h3_copy, NULL, sp3_copy, 3);
+    CHECK(h3_copy[0].chunk_id == 21, "rerank determinism check failed (got cid=%lld)",
+          (long long)h3_copy[0].chunk_id);
+}
+
+/* 8. Sub-word hash embeddings: unit norm + higher similarity for snake_case <-> plain words */
+static void test_embed_hash_subword_similarity(void) {
+    float v_q[128], v_good[128], v_bad[128];
+    const char *q = "UTF-8 snap byte boundary";
+    const char *g = "size_t tripi_utf8_snap_boundary(const char *s, size_t byte_off)";
+    const char *b = "vkCmdDispatch compute shader workgroup barrier descriptor";
+    tripi_recall_embed_hash(q, strlen(q), v_q, 128);
+    tripi_recall_embed_hash(g, strlen(g), v_good, 128);
+    tripi_recall_embed_hash(b, strlen(b), v_bad, 128);
+
+    double norm_q = 0.0, cos_good = 0.0, cos_bad = 0.0;
+    for (int d = 0; d < 128; d++) {
+        norm_q   += (double)v_q[d] * (double)v_q[d];
+        cos_good += (double)v_q[d] * (double)v_good[d];
+        cos_bad  += (double)v_q[d] * (double)v_bad[d];
+    }
+    CHECK(norm_q > 0.99 && norm_q < 1.01, "embed_hash not L2 normalized (norm^2=%.4f)", norm_q);
+    CHECK(cos_good > cos_bad + 0.15,
+          "expected higher cosine for snake_case match (good=%.3f bad=%.3f)", cos_good, cos_bad);
+}
+
 int main(void) {
     test_rank_restoration_and_corroboration();
     test_strict_max_chars_and_rank_weights();
     test_long_line_skip_not_early_break();
     test_utf8_single_line_truncation();
     test_token_budget_shrinking_and_bounded_fallback();
+    test_parse_chunk_header_fallback();
+    test_rerank_multi_signal_and_doc_boost();
+    test_embed_hash_subword_similarity();
 
     if (g_fail == 0) {
         printf("PASS: test_recall_pack_unit (%d checks)\n", g_pass);

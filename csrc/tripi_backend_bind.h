@@ -138,6 +138,8 @@ typedef struct {
         const float *, size_t, size_t, int64_t,
         double, double, uint32_t, int, int);
     void     (*result_free)(void *res);
+    size_t   (*export_df)(void *ctx, uint64_t *out_docs, uint32_t *out_keys, uint32_t *out_vals, size_t cap);
+    int32_t  (*import_df)(void *ctx, uint64_t docs, const uint32_t *keys, const uint32_t *vals, size_t count);
 } TriPiRecallOps;
 
 /* Centralized bind helpers (return 0 on success, <0 if DSO absent, ABI mismatch, or required symbols missing). */

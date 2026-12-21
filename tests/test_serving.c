@@ -385,7 +385,7 @@ int test_scheduler_sse_recall_6(void) {
         tripi_recall_hits_free(hits, nh);
         tripi_recall_store_close(rs);
 
-        /* Pure-C build/tripi-index CLI smoke test */
+        /* Pure-C build/tripi-index CLI smoke test + sidecar reopen, auto-embed_dim, rerank & corruption fallback */
         mkdir(src_dir, 0755);
         char fpath[320];
         snprintf(fpath, sizeof(fpath), "%s/kernel_notes.md", src_dir);
@@ -393,6 +393,24 @@ int test_scheduler_sse_recall_6(void) {
         EXPECT(fp != NULL, "create index fixture");
         fprintf(fp, "# Notes\nThe Zhouyi V3 scheduler key is ZV3_INDEX_OK_616.\n");
         fclose(fp);
+
+        snprintf(fpath, sizeof(fpath), "%s/aaa_caller.c", src_dir);
+        fp = fopen(fpath, "wb");
+        EXPECT(fp != NULL, "create distractor caller fixture");
+        fprintf(fp, "/* Caller file */\nvoid call_snap(const char *p, size_t n) { tripi_utf8_snap_boundary(p, n, 4); }\n");
+        fclose(fp);
+
+        snprintf(fpath, sizeof(fpath), "%s/csrc_utf8_helper.c", src_dir);
+        fp = fopen(fpath, "wb");
+        EXPECT(fp != NULL, "create utf8 helper fixture");
+        fprintf(fp,
+            "/* Helper that snaps a byte offset to a valid UTF-8 codepoint boundary */\n"
+            "size_t tripi_utf8_snap_boundary(const char *s, size_t byte_len, size_t byte_off) {\n"
+            "    while (byte_off > 0 && ((unsigned char)s[byte_off] & 0xC0u) == 0x80u) byte_off--;\n"
+            "    return byte_off;\n"
+            "}\n");
+        fclose(fp);
+
         char idx_bin[1280];
         test_resolve_bin("tripi-index", idx_bin, sizeof(idx_bin));
         EXPECT(path_is_file(idx_bin), "tripi-index binary missing next to tripi-test");
@@ -401,11 +419,55 @@ int test_scheduler_sse_recall_6(void) {
         };
         EXPECT(run_argv_ok(idx_argv, NULL) == 0, "tripi-index CLI failed");
         char cmd[1024];
-        TriPiRecallStore *irs = tripi_recall_store_open_ex(idx_db, NULL, NULL, false, 128, NULL);
-        EXPECT(irs != NULL && tripi_recall_store_chunk_count(irs) >= 1, "reopen tripi-index store");
+        /* Reopen with embed_dim=0 to verify sidecar auto-adopts persisted embed_dim=128 & ChunkMeta! */
+        TriPiRecallStore *irs = tripi_recall_store_open_ex(idx_db, NULL, NULL, false, 0, NULL);
+        EXPECT(irs != NULL && tripi_recall_store_chunk_count(irs) >= 3, "reopen tripi-index store");
+        EXPECT(tripi_recall_store_embed_dim(irs) == 128,
+               "expected sidecar auto-adopted embed_dim=128, got %d", tripi_recall_store_embed_dim(irs));
         EXPECT(tripi_recall_store_query(irs, "ZV3_INDEX_OK_616", 16, 2, true, &hits, &nh) == 0 && nh >= 1 &&
+               strstr(hits[0].doc_id, "kernel_notes.md") != NULL &&
+               hits[0].src_line_start >= 1 && hits[0].src_byte_end > hits[0].src_byte_start &&
                strstr(hits[0].text, "kernel_notes.md") != NULL,
-               "tripi-index provenance header / recall miss");
+               "tripi-index reopened metadata / recall miss (doc=%s ls=%d b0=%lld b1=%lld)",
+               nh >= 1 ? hits[0].doc_id : "", nh >= 1 ? hits[0].src_line_start : 0,
+               nh >= 1 ? (long long)hits[0].src_byte_start : 0LL,
+               nh >= 1 ? (long long)hits[0].src_byte_end : 0LL);
+        tripi_recall_hits_free(hits, nh);
+
+        /* Multi-term symbol query must rank definition chunk (csrc_utf8_helper.c) above earlier caller */
+        const char *mq = "tripi_utf8_snap_boundary byte_off";
+        EXPECT(tripi_recall_store_query(irs, mq, strlen(mq), 4, true, &hits, &nh) == 0 && nh >= 1 &&
+               strstr(hits[0].doc_id, "csrc_utf8_helper.c") != NULL,
+               "multi-term symbol rerank miss (top0=%s)", nh >= 1 ? hits[0].doc_id : "");
+        tripi_recall_hits_free(hits, nh);
+
+        /* Natural-language query (allow_fm=false) must match snake_case/UTF-8 via sub-token sparse+HNSW */
+        const char *nlq = "snaps a byte offset to a valid UTF-8 boundary";
+        EXPECT(tripi_recall_store_query(irs, nlq, strlen(nlq), 2, false, &hits, &nh) == 0 && nh >= 1 &&
+               ((strstr(hits[0].doc_id, "csrc_utf8_helper.c") != NULL) ||
+                (nh >= 2 && strstr(hits[1].doc_id, "csrc_utf8_helper.c") != NULL)),
+               "NL sub-token sparse+HNSW recall miss (nh=%d top0=%s)", nh, nh >= 1 ? hits[0].doc_id : "");
+        tripi_recall_hits_free(hits, nh);
+        tripi_recall_store_close(irs);
+
+        /* Corrupt sidecar checksum -> must reject cleanly without crash and still recover doc_id via header fallback */
+        char meta_path[320];
+        snprintf(meta_path, sizeof(meta_path), "%s/tripi_recall_meta.bin", idx_db);
+        FILE *mfp = fopen(meta_path, "r+b");
+        EXPECT(mfp != NULL, "sidecar tripi_recall_meta.bin missing");
+        if (mfp) {
+            fseek(mfp, 72, SEEK_SET);
+            int b = fgetc(mfp);
+            fseek(mfp, 72, SEEK_SET);
+            fputc(b ^ 0xFF, mfp);
+            fclose(mfp);
+        }
+        irs = tripi_recall_store_open_ex(idx_db, NULL, NULL, false, 128, NULL);
+        EXPECT(irs != NULL, "reopen after corrupt sidecar should not fail");
+        EXPECT(tripi_recall_store_query(irs, "ZV3_INDEX_OK_616", 16, 2, true, &hits, &nh) == 0 && nh >= 1 &&
+               strstr(hits[0].doc_id, "kernel_notes.md") != NULL && hits[0].src_line_start >= 1,
+               "header fallback failed after corrupt sidecar (doc=%s ls=%d)",
+               nh >= 1 ? hits[0].doc_id : "", nh >= 1 ? hits[0].src_line_start : 0);
         tripi_recall_hits_free(hits, nh);
         tripi_recall_store_close(irs);
 

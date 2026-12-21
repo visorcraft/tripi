@@ -83,6 +83,26 @@ void tripi_recall_store_close(TriPiRecallStore *rs);
 uint64_t tripi_recall_store_chunk_count(TriPiRecallStore *rs);
 int      tripi_recall_store_embed_dim(const TriPiRecallStore *rs);
 int      tripi_recall_store_build_info(TriPiRecallStore *rs, char *out, size_t out_cap);
+int      tripi_recall_store_sync(TriPiRecallStore *rs);
+
+/* Parse synthetic chunk provenance header "[doc_id:Lstart-Lend]\n" (fallback for legacy stores). */
+bool tripi_recall_parse_chunk_header(
+    const char *text, size_t text_len,
+    char *out_doc_id, size_t doc_cap,
+    int32_t *out_line_start, int32_t *out_line_end
+);
+
+/* Re-rank candidate hits in-place using corpus-IDF body coverage, multi-term co-occurrence,
+ * body-gated doc_id/basename matching, and FM/Sparse retrieval priors (works with rs == NULL).
+ */
+void tripi_recall_rerank_hits(
+    const TriPiRecallStore *rs,
+    const char *query, size_t query_len,
+    TriPiRecallHit *hits,
+    const uint8_t *in_fm_opt,
+    const int *sp_rank_opt,
+    int n_hits
+);
 
 /* Chunk UTF-8 text preserving exact original source byte/char/line coordinates,
  * update corpus-IDF stats, bulk-load into MongrelDB on A520 cores, and optionally prime L2 PLD.
