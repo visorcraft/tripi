@@ -2,6 +2,16 @@
 
 All notable changes to TriPi are documented in this file.
 
+## v1.11.3
+
+### Added
+- **Direct GGUF `Q6_K` Fused FP32 Logits & Top-K Kernels (`csrc/tripi_cix.{h,c}`, `csrc/tripi_backend_bind.{h,c}`, `csrc/tripi_gemma4.c`, `tests/test_quant.c`):** Added NEON `tripi_q6_k_fp32_logits` and `tripi_q6_k_fp32_topk` kernels bound into `TriPiCixOps` and wired into `TriPiGemma4Runner`, with parity tests against `tripi_v2_dequant_rows_f32`.
+
+### Changed
+- **Gemma-4 Penalized Speculative Verify Opt-In (`csrc/tripi_generate.c`):** Gated Gemma-4 deterministic repeat-penalized speculative verify behind `TRIPI_G4_PEN_SPEC=1` so `Q4_K`/`Q6_K` full-vocab CPU scans keep the faster `M=1` fused NEON top-k default.
+
+---
+
 ## v1.11.2
 
 ### Changed
