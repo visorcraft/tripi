@@ -383,6 +383,12 @@ void tripi_q4_k_fp32_logits(const uint8_t *emb_q4_k, const float *hn, int V, int
 int  tripi_q4_k_fp32_topk(const uint8_t *emb_q4_k, const float *hn, int V, int H,
                           int top_k, float repeat_penalty, const int32_t *recent_ids, int n_recent,
                           int32_t *out_ids, float *out_vals);
+// Parallel 7x A720 direct GGUF Q6_K (type 14) x FP32 full-vocab logits & top-k selection.
+// Avoids materializing FP32 weight tiles. Threading contract: single-submitter on shared worker pool.
+void tripi_q6_k_fp32_logits(const uint8_t *emb_q6_k, const float *hn, int V, int H, float *out_logits);
+int  tripi_q6_k_fp32_topk(const uint8_t *emb_q6_k, const float *hn, int V, int H,
+                          int top_k, float repeat_penalty, const int32_t *recent_ids, int n_recent,
+                          int32_t *out_ids, float *out_vals);
 
 // Mali-G720 Bidirectional FP16 Flash-Attention for Anima DiT (NH=16, HD=128, zero O(M^2) buffer)
 int  tripi_gpu_anima_attn_init(const char *spv_dir, uint32_t NH, uint32_t HD, uint32_t max_M);

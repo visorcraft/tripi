@@ -149,6 +149,8 @@ struct TriPiGemma4Runner {
     g4_q8_fp32_topk_fn   fn_q8_0_fp32_topk;
     g4_q8_fp32_logits_fn fn_q4_k_fp32_logits;
     g4_q8_fp32_topk_fn   fn_q4_k_fp32_topk;
+    g4_q8_fp32_logits_fn fn_q6_k_fp32_logits;
+    g4_q8_fp32_topk_fn   fn_q6_k_fp32_topk;
 
     /* Zero-copy mmap'd tripi_packed chain & head bundles */
     uint8_t         *chain_mm;
@@ -549,6 +551,8 @@ static int g4_load_cix_symbols(TriPiGemma4Runner *r, const char *spv_dir, char *
     r->fn_q8_0_fp32_topk    = cix.q8_0_fp32_topk;
     r->fn_q4_k_fp32_logits  = cix.q4_k_fp32_logits;
     r->fn_q4_k_fp32_topk    = cix.q4_k_fp32_topk;
+    r->fn_q6_k_fp32_logits  = cix.q6_k_fp32_logits;
+    r->fn_q6_k_fp32_topk    = cix.q6_k_fp32_topk;
     if (!r->fn_init_pool || !r->fn_chain_arm || !r->fn_chain_wait || !r->fn_chain_cancel ||
         !r->fn_head_launch || !r->fn_head_wait || !r->fn_rebase_f16) {
         set_err(err, err_cap, "libtripi_cix.so missing required Gemma-4 symbols");
@@ -1104,6 +1108,11 @@ static int g4_compute_full_logits_row(TriPiGemma4Runner *r, const float *h_raw, 
         g4_apply_softcap_vec(out_logits, V, r->final_logit_softcap);
         return 0;
     }
+    if (r->emb_type == 14 && r->fn_q6_k_fp32_logits) {
+        r->fn_q6_k_fp32_logits(r->emb_ptr, hn, V, H, out_logits);
+        g4_apply_softcap_vec(out_logits, V, r->final_logit_softcap);
+        return 0;
+    }
     if (r->emb_type == 8) {
         const size_t row_bytes = (size_t)(H / 32) * 34u;
         const int nb = H / 32;
@@ -1158,13 +1167,18 @@ static int g4_dispatch_emb_topk(const TriPiGemma4Runner *r, const float *hn, int
         return r->fn_q4_k_fp32_topk(r->emb_ptr, hn, r->info.vocab, r->H,
                                     k, rp, rec, n_rec, out_ids, out_vals);
     }
+    if (r->emb_type == 14 && r->fn_q6_k_fp32_topk) {
+        return r->fn_q6_k_fp32_topk(r->emb_ptr, hn, r->info.vocab, r->H,
+                                    k, rp, rec, n_rec, out_ids, out_vals);
+    }
     return -1;
 }
 
 static bool g4_emb_has_fused_topk(const TriPiGemma4Runner *r) {
     if (!r) return false;
     return (r->emb_type == 8 && r->fn_q8_0_fp32_topk != NULL) ||
-           (r->emb_type == 12 && r->fn_q4_k_fp32_topk != NULL);
+           (r->emb_type == 12 && r->fn_q4_k_fp32_topk != NULL) ||
+           (r->emb_type == 14 && r->fn_q6_k_fp32_topk != NULL);
 }
 
 /* Compute exact fused top-k [1..256] FP32 candidates directly from raw h_out row without writing full logits (W2). */

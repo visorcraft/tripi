@@ -89,6 +89,8 @@ typedef struct {
     __typeof__(tripi_q8_0_fp32_topk)            *q8_0_fp32_topk;
     __typeof__(tripi_q4_k_fp32_logits)          *q4_k_fp32_logits;
     __typeof__(tripi_q4_k_fp32_topk)            *q4_k_fp32_topk;
+    __typeof__(tripi_q6_k_fp32_logits)          *q6_k_fp32_logits;
+    __typeof__(tripi_q6_k_fp32_topk)            *q6_k_fp32_topk;
     __typeof__(tripi_gpu_anima_attn_init)       *gpu_anima_attn_init;
     __typeof__(tripi_gpu_anima_attn_run)        *gpu_anima_attn_run;
     __typeof__(tripi_gpu_anima_attn_submit)     *gpu_anima_attn_submit;

@@ -591,7 +591,12 @@ static int generate_embeds_handoff_impl(
     bool want_pld    = (gp.pld_policy == TRIPI_POLICY_ON)    || (gp.pld_policy == TRIPI_POLICY_OFF && gp.use_pld);
     bool want_eagle3 = (gp.eagle3_policy == TRIPI_POLICY_ON) || (gp.eagle3_policy == TRIPI_POLICY_OFF && gp.use_eagle3);
     bool want_draft  = (gp.drafter_policy == TRIPI_POLICY_ON)|| (gp.drafter_policy == TRIPI_POLICY_OFF && gp.use_drafter);
+    /* Opt-in via TRIPI_G4_PEN_SPEC=1: on Q4_K/Q6_K full-vocab CPU scans, M=1 fused NEON top-k
+     * (8.6 tok/s, lower TTFT) currently beats M=4 sequential penalized verify (5.7-7.6 tok/s)
+     * until a fused multi-row penalized head kernel lands. */
+    const char *g4_pen_env = getenv("TRIPI_G4_PEN_SPEC");
     bool can_spec_g4_pen = (det_penalized && gp.max_new > 1 &&
+                            g4_pen_env && g4_pen_env[0] && atoi(g4_pen_env) > 0 &&
                             eng->info.family == TRIPI_FAMILY_GEMMA4 &&
                             eng->drafter != NULL && want_draft &&
                             tripi_gemma4_has_fused_topk(eng->gemma4_runner));
