@@ -54,11 +54,14 @@ typedef struct {
     bool                 next_parse_tools;
     bool                 next_starts_in_think;
     bool                 next_fail_wait;
+    const char          *next_recall_sources;
     /* Captured from last submit for assertions */
     bool                 last_is_chat;
     bool                 last_raw;
     bool                 last_has_images;
     bool                 last_has_response_format;
+    bool                 last_use_recall_explicit;
+    bool                 last_use_recall;
     TriPiGenParams       last_gp;
     int                  last_n_stops;
     int                  submit_count;
@@ -80,6 +83,8 @@ static int mock_submit(void *user, const TriPiOllamaGenReq *req, TriPiOllamaSubm
     mb->last_raw                 = req->raw;
     mb->last_has_images          = req->has_images;
     mb->last_has_response_format = (req->jresponse_format != NULL);
+    mb->last_use_recall_explicit = req->use_recall_explicit;
+    mb->last_use_recall          = req->use_recall;
     mb->last_gp                  = req->gp;
     mb->last_n_stops             = req->n_custom_stops;
 
@@ -100,6 +105,9 @@ static int mock_submit(void *user, const TriPiOllamaGenReq *req, TriPiOllamaSubm
     out->glimmer_mode    = false;
     out->starts_in_think = mb->next_starts_in_think;
     out->req_seq         = (uint64_t)mb->submit_count;
+    if (mb->next_recall_sources && mb->next_recall_sources[0]) {
+        snprintf(out->recall_sources, sizeof(out->recall_sources), "%s", mb->next_recall_sources);
+    }
     return 0;
 }
 
@@ -768,6 +776,31 @@ static void test_generate_and_chat_endpoints(void) {
     CHECK(saw_err_frame && !saw_bad_done, "scheduler error emits Ollama error NDJSON frame, not done:true");
     mb.next_fail_wait = false;
     http_resp_free(&resp);
+
+    /* 7. /api/chat use_recall parsing & X-TriPi-Recall-Sources header (non-streaming + streaming) */
+    mb.next_recall_sources = "csrc/tripi_recall_plan.c:L170-L205";
+    mb.next_full_text = "tripi_utf8_snap_boundary";
+    mb.next_pieces[0] = "tripi_utf8_snap_boundary";
+    mb.n_next_pieces  = 1;
+    do_http(&router, "POST", "/api/chat", NULL,
+            "{\"model\":\"qwen3.5-35b\",\"stream\":false,\"use_recall\":true,\"messages\":[{\"role\":\"user\",\"content\":\"utf8\"}]}",
+            &resp);
+    CHECK(resp.status == 200 && mb.last_use_recall_explicit && mb.last_use_recall,
+          "/api/chat non-stream use_recall=true parsed");
+    CHECK(strstr(resp.headers, "X-TriPi-Recall-Sources: csrc/tripi_recall_plan.c:L170-L205") != NULL &&
+          strstr(resp.headers, "Access-Control-Expose-Headers: X-TriPi-Recall-Sources") != NULL,
+          "/api/chat non-stream X-TriPi-Recall-Sources header");
+    http_resp_free(&resp);
+
+    do_http(&router, "POST", "/api/chat", NULL,
+            "{\"model\":\"qwen3.5-35b\",\"stream\":true,\"use_recall\":false,\"messages\":[{\"role\":\"user\",\"content\":\"utf8\"}]}",
+            &resp);
+    CHECK(resp.status == 200 && mb.last_use_recall_explicit && !mb.last_use_recall,
+          "/api/chat stream use_recall=false parsed");
+    CHECK(strstr(resp.headers, "X-TriPi-Recall-Sources: csrc/tripi_recall_plan.c:L170-L205") != NULL,
+          "/api/chat stream X-TriPi-Recall-Sources header");
+    http_resp_free(&resp);
+    mb.next_recall_sources = NULL;
 
     tripi_ollama_ctx_destroy(&octx);
     printf("ok (4) /api/generate & /api/chat (NDJSON streaming, non-streaming, tools, vision, keep_alive, error frame)\n");

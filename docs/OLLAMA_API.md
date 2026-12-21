@@ -22,7 +22,7 @@ HTTP/1.1 framing, CORS, Bearer authentication, and route dispatch are separated 
 | `GET /api/ps` | Reports the active model, `size_vram`, and `expires_at` derived from the latest `keep_alive`. |
 | `POST /api/show` | Returns `modelfile`, `parameters`, `template`, `details`, `model_info`, and `capabilities` (`completion`, plus `vision` when `--mmproj` is loaded and `tools` for chat models). |
 | `POST /api/generate` | Text and vision generation. Defaults to NDJSON streaming (`stream: true`, `Content-Type: application/x-ndjson`); supports `stream: false`, `raw`, `system`, `images` (base64 or `data:` URI), `options`, `format` (`"json"` or JSON Schema object), `think`, and `keep_alive` load/unload pings. |
-| `POST /api/chat` | Multi-turn chat completions. Defaults to NDJSON streaming (`stream: true`); supports `messages`, per-message `images`, `tools`, bidirectional `tool_calls` translation (JSON object `arguments` on the wire), `options`, `format`, `think`, and `keep_alive`. |
+| `POST /api/chat` | Multi-turn chat completions. Defaults to NDJSON streaming (`stream: true`); supports `messages`, per-message `images`, `tools`, bidirectional `tool_calls` translation (JSON object `arguments` on the wire), `options`, `format`, `think`, `keep_alive`, and Cortex-A520 `MongrelDB v0.70.4` recall (`"use_recall": true|false` override or server-wide `--recall-auto` + `--recall-min-score`, emitting `X-TriPi-Recall-Sources` and `Access-Control-Expose-Headers: X-TriPi-Recall-Sources` on both streaming NDJSON and non-streaming responses). |
 | `POST /api/embed` | Returns a clean Ollama-formatted HTTP 400 error (`{"error":"this model does not support embeddings"}`) for generative models, or batched `embeddings` when wired to an embedding backend. |
 | `POST /api/embeddings` | Legacy single-prompt embedding endpoint; returns the same clean Ollama-formatted error for generative models. |
 
@@ -73,6 +73,17 @@ B64=$(base64 -w0 frame.png)
 curl -s http://127.0.0.1:11434/api/chat \
   -H 'Content-Type: application/json' \
   -d "{\"model\":\"qwen3.5\",\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Describe this image.\",\"images\":[\"$B64\"]}]}"
+
+# Auto-recall chat (requires --index-dir <repo> --recall-auto or --recall-dir <db>; inspects X-TriPi-Recall-Sources)
+curl -si http://127.0.0.1:11434/api/chat \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "qwen3.5",
+    "stream": false,
+    "use_recall": true,
+    "options": {"temperature": 0, "num_predict": 64},
+    "messages": [{"role": "user", "content": "Which helper snaps a byte offset to a valid UTF-8 codepoint boundary?"}]
+  }'
 ```
 
 ## Testing

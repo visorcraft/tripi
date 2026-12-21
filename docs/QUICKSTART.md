@@ -50,7 +50,7 @@ Or drive `make` directly:
 make clean && make -j8     # Compile all libraries, SPIR-V shaders, and native binaries (LTO=1 default, 0 warnings; use LTO=0 for faster dev builds)
 make test                  # Run the full test suite (build/tripi-test)
 make strict-test           # Run all 77 board-verified tests with zero skips allowed
-make sanitize              # Build and run all 53 ASan + UBSan checks (see AGENTS.md for the 21 host sanitizer/TSan suites)
+make sanitize              # Build and run all 53 ASan + UBSan checks (see AGENTS.md for the 22 host sanitizer/TSan suites)
 make bench                 # Run the 31-model ARM64 benchmark suite (build/tripi-bench)
 ```
 
@@ -199,6 +199,14 @@ All GGUF and SafeTensors loading, single/multi-shard mmap, BPE/SPM tokenization,
 ./build/tripi-cli -m /path/to/ideogram-4-nf4 --image-backend ideogram4 \
   --width 256 --height 256 --steps 4 --seed 42 --threads 8 \
   -p "a warm-lit vintage brass lantern on a wooden desk" --image-out out.png
+
+# 17. Ground CLI answers against a local repository with Cortex-A520 MongrelDB recall
+#     (use --index-dir <repo> to auto-index incrementally, or --recall-dir <db> for an existing store;
+#      logs `[tripi-cli] recall sources:` to stderr)
+./build/tripi-cli -m /path/to/smolswarm-9b/SmolSwarm-9B-Q4_K_M.gguf \
+  --npu-cache /path/to/smolswarm-9b/npu-q4t \
+  --index-dir /path/to/repo --chat -n 64 --temp 0 \
+  -p "Which helper snaps a byte offset to a valid UTF-8 codepoint boundary?"
 ```
 
 ---
@@ -321,25 +329,29 @@ gunzip -c tripi_dense27b_q4t_ff9984_attn6144_wo0_hdmd0.tnpu.gz \
 | **Anima-Gem-2.9B** (`40L` Cosmos DiT, `Q8_0` NPU+CPU) | `anima-q8 --npu-ratio 0.15` | `40 / 2048 / 8192` (`geoms=48,144,288`, `342.8 MiB` WBUF) | `tripi_anima_q8_nl40_H2048_FF8192_r15_g48_144_288.tnpu.gz` |
 
 ### Offline Cortex-A520 Repository Indexing (`build/tripi-index`)
-Pre-index a code repository or document tree into a `MongrelDB v0.70.4` store (with optional HNSW embeddings and Repo-PLD tokenization):
+Pre-index a code repository or document tree into a `MongrelDB v0.70.4` store (with `TRM1` v2 metadata/DF/manifest/tombstone sidecar, optional HNSW embeddings, and Repo-PLD tokenization), and incrementally refresh only modified or deleted files with `--update`:
 
 ```bash
+# Initial index build (deferred bulk flush: ~6.6 s for 172 C files / 7,720 chunks with edim=128)
 ./build/tripi-index --out ~/.cache/tripi/recall_db --overwrite --embed-dim 128 \
   --model /path/to/model.gguf /path/to/repo
+
+# Fast incremental update (skips unchanged files via mtime+size/SHA-256, tombstones edited/deleted files)
+./build/tripi-index --out ~/.cache/tripi/recall_db --update /path/to/repo
 ```
 
 ---
 
 ## 5. Serving Over HTTP/1.1 + SSE with `build/tripi-server`
 
-Start the standalone OpenAI- and Ollama-compatible HTTP/1.1 + SSE/NDJSON server (see [Ollama API](OLLAMA_API.md)) with optional Bearer auth, Direct-C NPU offload, Hybrid PLD+MTP speculation, and Cortex-A520 `MongrelDB v0.70.4` recall (`v1.12.2` rank-weighted token-budgeted packing prevents recall-induced HTTP 400 overflows; benchmark retrieval quality with `bash scripts/run_agent_gauntlet.sh --recall-eval`):
+Start the standalone OpenAI- and Ollama-compatible HTTP/1.1 + SSE/NDJSON server (see [Ollama API](OLLAMA_API.md)) with optional Bearer auth, Direct-C NPU offload, Hybrid PLD+MTP speculation, and Cortex-A520 `MongrelDB v0.70.4` auto-recall (`--index-dir <repo> --recall-auto` auto-indexes on startup, skips casual chat below `--recall-min-score 2.5`, works alongside tool calling and Ollama `/api/chat`, emits `X-TriPi-Recall-Sources` + `tripi_stats.recall`, and prevents recall-induced HTTP 400 overflows; benchmark retrieval quality with `bash scripts/run_agent_gauntlet.sh --recall-eval`):
 
 ```bash
 ./build/tripi-server \
   -m /path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
   --npu-cache /path/to/qwen4-gsq-rco-npu \
   --kv-type q8_0 --mtp --pld --tmax 8192 \
-  --recall-dir ~/.cache/tripi/recall_db \
+  --index-dir /path/to/repo --recall-auto \
   --host 127.0.0.1 --port 8000
 ```
 
@@ -366,6 +378,23 @@ curl -s http://127.0.0.1:8000/v1/recall/ingest \
 curl -s http://127.0.0.1:8000/v1/recall/query \
   -H "Content-Type: application/json" \
   -d '{"query":"How does Zhouyi V3 handle MoE prefill?","top_k":4}'
+
+# Incrementally re-index --index-dir after editing files (~4.5 ms when unchanged):
+curl -s http://127.0.0.1:8000/v1/recall/reindex \
+  -H "Content-Type: application/json" -d '{}'
+```
+
+Connect external coding agents (Claude Code, Cline, Codex, OpenCode, Mindfall) to the running server's recall endpoints via the zero-dependency stdio MCP server ([`scripts/tripi_recall_mcp.py`](../scripts/tripi_recall_mcp.py)):
+
+```json
+{
+  "mcpServers": {
+    "tripi-recall": {
+      "command": "python3",
+      "args": ["/path/to/tripi/scripts/tripi_recall_mcp.py", "--url", "http://127.0.0.1:8000"]
+    }
+  }
+}
 ```
 
 Stop any running server gracefully with **`Ctrl+C`** (`SIGINT`) or `kill -TERM <pid>`, and **never `kill -9`**.

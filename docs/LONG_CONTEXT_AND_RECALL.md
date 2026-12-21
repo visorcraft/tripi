@@ -2,7 +2,7 @@
 
 [TriPi documentation](../README.md)
 
-TriPi keeps attention memory fixed as the session grows. The default `W_global=2048, S=64` reserves 64 positions for the start of the prompt and keeps recent tokens in the remaining slots. Cortex-A520 cores retrieve older passages with MongrelDB v0.70.4 using native C corpus-IDF weighting, canonical coordinate span stitching with post-stitch retrieval rank & corroboration restoration (`best_rank`, `hit_count`), strict rank-weighted token-budgeted distillation (`tripi_recall_compute_budget()` / `tripi_recall_pack_user_turn()` verified against `min(tmax, effective_context_window)` so recall never triggers HTTP 400 overflows), and budgeted multi-hop planning. For global word-frequency and occurrence-count questions that sparse top-k retrieval alone cannot solve, TriPi also provides an explicit opt-in single-pass A520 lexical statistics engine (`enable_corpus_stats=True`, off by default), and `scripts/run_agent_gauntlet.sh --recall-eval` provides reproducible retrieval-quality evaluation (live CIX P1 `SmolSwarm-9B + NPU` at `--tmax 2048` over `172` files / `7,625` chunks: **`100%` HTTP 200** with zero HTTP 400s even at `1,086` injected tokens on tight context budgets, lifting `span_coverage` from `0.0%` to **`66.7%`**).
+TriPi keeps attention memory fixed as the session grows. The default `W_global=2048, S=64` reserves 64 positions for the start of the prompt and keeps recent tokens in the remaining slots. Cortex-A520 cores retrieve older passages with MongrelDB v0.70.4 using a persistent `TRM1` v2 sidecar (DF tables, chunk coordinates, file manifest, and tombstones), identifier sub-tokenization (`snake_case`, `CamelCase`, `UTF-8`), multi-signal top-K re-ranking with mixed symbol+NL fusion and a casual-chat relevance floor (`--recall-min-score 2.5`), canonical coordinate span stitching with post-stitch retrieval rank & corroboration restoration (`best_rank`, `hit_count`), strict rank-weighted token-budgeted distillation (`tripi_recall_compute_budget()` / `tripi_recall_pack_user_turn_ex()` verified against `min(tmax, effective_context_window)` so recall never triggers HTTP 400 overflows), and budgeted multi-hop planning. For global word-frequency and occurrence-count questions that sparse top-k retrieval alone cannot solve, TriPi also provides an explicit opt-in single-pass A520 lexical statistics engine (`enable_corpus_stats=True`, off by default), and `scripts/run_agent_gauntlet.sh --recall-eval` provides reproducible retrieval-quality evaluation (live CIX P1 `SmolSwarm-9B + NPU` at `--tmax 2048` with `--index-dir csrc --recall-auto` over `172` files / `7,720` chunks, `embed_dim=128`: cold index **`6.61 s`**, incremental `POST /v1/recall/reindex` **`4.50 ms`**, **`100%` HTTP 200**, **`100%` `recall_at_k`**, **`100%` `span_coverage`**, and **`66.7%` `task_pass_rate`** (`2/3`)).
 
 ## Where the 19.12 MiB goes
 
@@ -133,15 +133,19 @@ TriPi stores mean-pooled, L2-normalized, PCA-debiased hidden states into Mongrel
 
 On live 32K Gemma 4 E2B Layer-34 (`--debias-pcs 4`) zero-keyword-overlap paraphrase needles: **`sparse 0/7 → ann 5/7 @5` (`3/7 @3`, `2/7 @1`, `100%` exact-cosine HNSW fidelity)** in **`2.42 ms` p50** on Cortex-A520 (`3.59 MiB` disk, `62 B` WAL), plus `3/3 @3` lexical controls (`7/7 @1` on synthetic 32K semantic clusters in `2.75 ms`). On a live 32K real SQuAD v2 A/B ([`bench/squad_hybrid_hnsw_ab_results.json`](../bench/squad_hybrid_hnsw_ab_results.json), 203 documents, 20 questions), both Lexical-Only (`43.4 ms`) and Hybrid HNSW (`91.3 ms`) achieve **`100.0%` gold-doc recall** and **`90.0%` strict doc+answer match**.
 
-## Fleet-wide repository indexing and HTTP recall (`tripi-server`)
+## Fleet-wide repository indexing, Auto-Recall, HTTP/Ollama/CLI & Stdio MCP
 
-Cortex-A520 recall (`csrc/tripi_recall_plan.c` + `libtripi_recall.so` + `libmongreldb.so`) is built directly into `./build/tripi-server`:
+Cortex-A520 recall (`csrc/tripi_recall_plan.c` + `libtripi_recall.so` + `libmongreldb.so`) is built directly into `./build/tripi-server`, `./build/tripi-cli`, and `./build/tripi-index`, with a zero-dependency Python 3 stdlib stdio MCP bridge (`scripts/tripi_recall_mcp.py`):
 
 ```bash
-# Start the server with persistent MongrelDB v0.70.4 recall on Cortex-A520
-./build/tripi-server -m /path/to/model.gguf --recall-dir ~/.cache/tripi/recall_db --host 127.0.0.1 --port 8000
+# Start the server with automatic incremental repo indexing & relevance-gated auto-recall
+# (works across OpenAI /v1/chat/completions, Ollama /api/chat, and tool calling;
+#  skips casual chat below --recall-min-score 2.5 and emits X-TriPi-Recall-Sources)
+./build/tripi-server -m /path/to/model.gguf \
+  --index-dir /path/to/repo --recall-auto \
+  --host 127.0.0.1 --port 8000
 
-# Ingest documents and query via HTTP
+# Ingest, query, or incrementally re-index via HTTP
 curl -s http://127.0.0.1:8000/v1/recall/ingest \
   -H "Content-Type: application/json" \
   -d '{"doc_id":"architecture","text":"TriPi runs C11 with Direct-C NPU replay."}'
@@ -149,11 +153,19 @@ curl -s http://127.0.0.1:8000/v1/recall/ingest \
 curl -s http://127.0.0.1:8000/v1/recall/query \
   -H "Content-Type: application/json" \
   -d '{"query":"Direct-C NPU replay","top_k":3}'
+
+curl -s http://127.0.0.1:8000/v1/recall/reindex \
+  -H "Content-Type: application/json" -d '{}'
+
+# Or ground tripi-cli directly against an indexed repository
+./build/tripi-cli -m /path/to/model.gguf --recall-dir /path/to/repo/.tripi-recall \
+  --chat -n 64 --temp 0 -p "Which helper snaps a byte offset to a valid UTF-8 codepoint boundary?"
 ```
 
-Measured on 32 GB CIX P1 ([`bench/scoreboard.json`](../bench/scoreboard.json), [`bench/phase2_3_fleet_recall_results.json`](../bench/phase2_3_fleet_recall_results.json), [`bench/semantic_recall_results.json`](../bench/semantic_recall_results.json)):
+Measured on 32 GB CIX P1 ([`bench/scoreboard.json`](../bench/scoreboard.json), [`bench/iterations.jsonl`](../bench/iterations.jsonl), [`bench/phase2_3_fleet_recall_results.json`](../bench/phase2_3_fleet_recall_results.json), [`bench/semantic_recall_results.json`](../bench/semantic_recall_results.json)):
 - **Pure-C `v1.0.0` A520 recall microbench (`tripi-bench`):** `80` chunks (`79.8 KB`) ingested in **`20.44 ms`**, FM-Index query **`0.068 ms`** (`20/20`), Sparse BM25 query **`0.111 ms`** (`20/20`).
-- **Codebase indexing (`MongrelDB v0.70.4`):** `123` files (`2,242` chunks, `4.3 MB`) indexed in **`1.679 s`** (`4.4x` faster than pre-compaction baseline), **`4.703 MB`** on disk (`-59.7%`), cold reopen + first query **`227.25 ms`** (`9.0x` faster), read-only close **`3.03 ms`**, and **`8/8`** exact symbol accuracy.
+- **Incremental repository indexing & `TRM1` v2 sidecar (`MongrelDB v0.70.4`, deferred bulk flush):** Cold `--index-dir csrc` (`172` files, `7,720` chunks, `embed_dim=128` HNSW + BPE tokenization) completes in **`6.61 s`** (`38.6x` faster than per-file flushing), incremental `POST /v1/recall/reindex` across `172` unchanged files finishes in **`4.50 ms`** (`mtime+size` fast path + SHA-256 fallback + chunk tombstones on modified/deleted files), and `tripi-index --update` provides the same incremental refresh offline.
+- **Live `--recall-eval` & Tier 1–3 E2E (`SmolSwarm-9B + NPU`, `--tmax 2048`):** Persistent `TRM1` v2 DF/coordinate sidecar, identifier sub-tokenization, sub-token boundary matching, and mixed symbol+NL fusion lift `--recall-eval` to **`100%` `recall_at_k`**, **`100%` `span_coverage`**, **`100%` HTTP 200** (`avg_injected_tokens = 1,034.7`), and **`66.7%` `task_pass_rate`** (`2/3`), while `--recall-auto` skips casual greetings with zero false-positive injections and exposes `X-TriPi-Recall-Sources` + `tripi_stats.recall` across OpenAI `/v1/chat/completions` (including tool calling), Ollama `/api/chat` (streaming & non-streaming), `tripi-cli --recall-dir`, and `scripts/tripi_recall_mcp.py` (`recall_search`, `recall_ingest`, `recall_compress`, `recall_read_range`, `recall_reindex`).
 - **Local GGUF semantic hybrid recall:** Embedding chunks and queries locally with `ERNIE-4.5-0.3B-PT-Q8_0.gguf` (`0.328 s` load, `256`-dim) lifted paraphrase + exact-symbol recall from `3/4` sparse-only to **`4/4` hybrid** while keeping exact symbol queries protected (`2/2` top-1).
 - **A520 tool-output compression:** **`94.63%`** character reduction (`49,810 -> 2,675 chars`) in **`14.16 ms`** average archive + ingest, keeping `3/3` failure/traceback lines and `3/3` exact line-range recoveries.
 - **Recall-aware split prefix caching:** On live `ERNIE-4.5-0.3B-PT-Q8_0` (`--kv-type q8_0` + `MongrelDB v0.70.4`), attaching recalled passages to the latest user turn and checkpointing pre-recall boundaries under `recall_digest=""` preserved **`80` cached system-prefix tokens** across completely different recall contexts, cutting Turn-2 TTFT by **`39.84%`** (`1,432.8 -> 862.0 ms`).

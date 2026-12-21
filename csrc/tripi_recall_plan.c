@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "tripi_gguf.h"
@@ -120,7 +121,16 @@ typedef struct {
     int64_t src_char_end;
     int32_t src_line_start;
     int32_t src_line_end;
+    uint8_t deleted;
 } ChunkMeta;
+
+/* Per-file manifest entry for incremental re-indexing */
+typedef struct {
+    char    doc_id[128];
+    int64_t mtime_sec;
+    int64_t file_size;
+    char    sha256_hex[TRIPI_SHA256_HEX];
+} FileManifestEntry;
 
 /* Open-addressed Corpus Document-Frequency table for real-time IDF distillation */
 #define DF_BUCKETS 16384u
@@ -141,6 +151,7 @@ struct TriPiRecallStore {
     int64_t next_pos;
     int     embed_dim;
     bool    meta_dirty;
+    bool    table_dirty;
 
     /* Optional local GGUF embedding model for dense HNSW vectors */
     TriPiGguf             *emb_gguf;
@@ -148,13 +159,17 @@ struct TriPiRecallStore {
     const TriPiGgufTensor *emb_tensor;
     int                    emb_H;
 
-    /* Source coordinate table + Corpus-IDF table */
-    ChunkMeta *metas;
-    size_t     n_metas;
-    size_t     cap_metas;
-    DfSlot    *df_tab;
-    uint32_t   df_total_chunks;
-    uint32_t   df_doc_seq;
+    /* Source coordinate table + Corpus-IDF table + incremental manifest */
+    ChunkMeta         *metas;
+    size_t             n_metas;
+    size_t             cap_metas;
+    size_t             n_tombstones;
+    FileManifestEntry *manifest;
+    size_t             n_manifest;
+    size_t             cap_manifest;
+    DfSlot            *df_tab;
+    uint32_t           df_total_chunks;
+    uint32_t           df_doc_seq;
 
     pthread_rwlock_t lock;
 
@@ -430,9 +445,10 @@ static double df_term_idf(const TriPiRecallStore *rs, const char *term, size_t l
 /* ============================================================================
  * 3b. Atomic Checksummed Metadata & DF Sidecar (<db_dir>/tripi_recall_meta.bin)
  * ============================================================================ */
-#define TRIPI_RECALL_META_MAGIC   0x314D5254u /* "TRM1" */
-#define TRIPI_RECALL_META_VERSION 1u
-#define TRIPI_RECALL_META_MAX_REC 4000000u
+#define TRIPI_RECALL_META_MAGIC    0x314D5254u /* "TRM1" */
+#define TRIPI_RECALL_META_VERSION  2u
+#define TRIPI_RECALL_META_MAX_REC  4000000u
+#define TRIPI_RECALL_META_MAX_MAN  1000000u
 
 typedef struct {
     uint32_t magic;
@@ -448,6 +464,12 @@ typedef struct {
     uint64_t recall_df_docs;
     uint64_t payload_fnv64;
 } TriPiRecallMetaHdr;
+
+typedef struct {
+    uint32_t n_manifest;
+    uint32_t n_tombstones;
+    uint64_t reserved;
+} TriPiRecallMetaV2Ext;
 
 typedef struct {
     int64_t chunk_id;
@@ -471,10 +493,20 @@ typedef struct {
     uint32_t val;
 } RecallDfDisk;
 
+typedef struct {
+    int64_t mtime_sec;
+    int64_t file_size;
+    char    doc_id[128];
+    char    sha256_hex[65];
+    uint8_t pad[7];
+} FileManifestDisk;
+
 _Static_assert(sizeof(TriPiRecallMetaHdr) == 64u, "TriPiRecallMetaHdr must be 64 bytes");
+_Static_assert(sizeof(TriPiRecallMetaV2Ext) == 16u, "TriPiRecallMetaV2Ext must be 16 bytes");
 _Static_assert(sizeof(ChunkMetaDisk) == 176u, "ChunkMetaDisk must be 176 bytes");
 _Static_assert(sizeof(PlanDfDisk) == 16u, "PlanDfDisk must be 16 bytes");
 _Static_assert(sizeof(RecallDfDisk) == 8u, "RecallDfDisk must be 8 bytes");
+_Static_assert(sizeof(FileManifestDisk) == 216u, "FileManifestDisk must be 216 bytes");
 
 static uint64_t fnv1a_bytes64(const void *buf, size_t len) {
     const uint8_t *p = (const uint8_t *)buf;
@@ -547,17 +579,34 @@ static int recall_meta_save_locked(TriPiRecallStore *rs) {
 
     size_t n_metas = rs->n_metas;
     if (n_metas > TRIPI_RECALL_META_MAX_REC) n_metas = TRIPI_RECALL_META_MAX_REC;
+    size_t n_manifest = rs->n_manifest;
+    if (n_manifest > TRIPI_RECALL_META_MAX_MAN) n_manifest = TRIPI_RECALL_META_MAX_MAN;
 
-    size_t payload_bytes = n_metas * sizeof(ChunkMetaDisk)
+    size_t n_tombstones = 0;
+    for (size_t i = 0; i < n_metas; i++) {
+        if (rs->metas[i].deleted) n_tombstones++;
+    }
+
+    size_t payload_bytes = sizeof(TriPiRecallMetaV2Ext)
+                         + n_metas * sizeof(ChunkMetaDisk)
                          + (size_t)n_plan_df * sizeof(PlanDfDisk)
-                         + n_recall_df * sizeof(RecallDfDisk);
-    uint8_t *payload = payload_bytes ? (uint8_t *)calloc(1, payload_bytes) : NULL;
-    if (payload_bytes > 0 && !payload) {
+                         + n_recall_df * sizeof(RecallDfDisk)
+                         + n_manifest * sizeof(FileManifestDisk)
+                         + n_tombstones * sizeof(int64_t);
+    uint8_t *payload = (uint8_t *)calloc(1, payload_bytes);
+    if (!payload) {
         free(rkeys); free(rvals);
         return -1;
     }
 
     size_t off = 0;
+    TriPiRecallMetaV2Ext v2ext;
+    memset(&v2ext, 0, sizeof(v2ext));
+    v2ext.n_manifest   = (uint32_t)n_manifest;
+    v2ext.n_tombstones = (uint32_t)n_tombstones;
+    memcpy(payload + off, &v2ext, sizeof(v2ext));
+    off += sizeof(v2ext);
+
     for (size_t i = 0; i < n_metas; i++) {
         ChunkMetaDisk dm;
         memset(&dm, 0, sizeof(dm));
@@ -594,6 +643,26 @@ static int recall_meta_save_locked(TriPiRecallStore *rs) {
     }
     free(rkeys);
     free(rvals);
+
+    for (size_t i = 0; i < n_manifest; i++) {
+        FileManifestDisk fm;
+        memset(&fm, 0, sizeof(fm));
+        fm.mtime_sec = rs->manifest[i].mtime_sec;
+        fm.file_size = rs->manifest[i].file_size;
+        memcpy(fm.doc_id, rs->manifest[i].doc_id, sizeof(fm.doc_id));
+        fm.doc_id[sizeof(fm.doc_id) - 1u] = '\0';
+        memcpy(fm.sha256_hex, rs->manifest[i].sha256_hex, sizeof(fm.sha256_hex));
+        fm.sha256_hex[sizeof(fm.sha256_hex) - 1u] = '\0';
+        memcpy(payload + off, &fm, sizeof(fm));
+        off += sizeof(fm);
+    }
+    for (size_t i = 0; i < n_metas; i++) {
+        if (rs->metas[i].deleted) {
+            int64_t cid = rs->metas[i].chunk_id;
+            memcpy(payload + off, &cid, sizeof(cid));
+            off += sizeof(cid);
+        }
+    }
 
     TriPiRecallMetaHdr hdr;
     memset(&hdr, 0, sizeof(hdr));
@@ -660,23 +729,34 @@ static int recall_meta_load_unlocked(TriPiRecallStore *rs) {
         close(fd);
         return -1;
     }
-    if (hdr.magic != TRIPI_RECALL_META_MAGIC || hdr.version != TRIPI_RECALL_META_VERSION ||
+    if (hdr.magic != TRIPI_RECALL_META_MAGIC || (hdr.version != 1u && hdr.version != 2u) ||
         hdr.n_metas > TRIPI_RECALL_META_MAX_REC || hdr.n_plan_df > DF_BUCKETS ||
         hdr.n_recall_df > TRIPI_RECALL_META_MAX_REC || hdr.embed_dim < 0 || hdr.embed_dim > 8192) {
         close(fd);
         fprintf(stderr, "[tripi_recall_plan] ignoring invalid metadata sidecar %s\n", meta_path);
         return -1;
     }
-    uint64_t expected_payload = (uint64_t)hdr.n_metas * (uint64_t)sizeof(ChunkMetaDisk)
-                              + (uint64_t)hdr.n_plan_df * (uint64_t)sizeof(PlanDfDisk)
-                              + (uint64_t)hdr.n_recall_df * (uint64_t)sizeof(RecallDfDisk);
-    if ((uint64_t)st.st_size != (uint64_t)sizeof(hdr) + expected_payload) {
-        close(fd);
-        fprintf(stderr, "[tripi_recall_plan] ignoring size-mismatched metadata sidecar %s\n", meta_path);
-        return -1;
+
+    uint64_t base_payload = (uint64_t)hdr.n_metas * (uint64_t)sizeof(ChunkMetaDisk)
+                          + (uint64_t)hdr.n_plan_df * (uint64_t)sizeof(PlanDfDisk)
+                          + (uint64_t)hdr.n_recall_df * (uint64_t)sizeof(RecallDfDisk);
+    uint64_t payload_bytes_u64 = (uint64_t)st.st_size - (uint64_t)sizeof(hdr);
+    if (hdr.version == 1u) {
+        if (payload_bytes_u64 != base_payload) {
+            close(fd);
+            fprintf(stderr, "[tripi_recall_plan] ignoring size-mismatched metadata sidecar %s\n", meta_path);
+            return -1;
+        }
+    } else {
+        if (payload_bytes_u64 < sizeof(TriPiRecallMetaV2Ext) + base_payload ||
+            payload_bytes_u64 > (uint64_t)512u * 1024u * 1024u) {
+            close(fd);
+            fprintf(stderr, "[tripi_recall_plan] ignoring size-mismatched v2 metadata sidecar %s\n", meta_path);
+            return -1;
+        }
     }
 
-    size_t payload_bytes = (size_t)expected_payload;
+    size_t payload_bytes = (size_t)payload_bytes_u64;
     uint8_t *payload = payload_bytes ? (uint8_t *)malloc(payload_bytes) : NULL;
     if (payload_bytes > 0 && !payload) {
         close(fd);
@@ -695,8 +775,27 @@ static int recall_meta_load_unlocked(TriPiRecallStore *rs) {
         return -1;
     }
 
-    /* Decode ChunkMeta[] */
     size_t off = 0;
+    uint32_t n_manifest = 0;
+    uint32_t n_tombstones = 0;
+    if (hdr.version == 2u) {
+        TriPiRecallMetaV2Ext v2ext;
+        memcpy(&v2ext, payload + off, sizeof(v2ext));
+        off += sizeof(v2ext);
+        n_manifest   = v2ext.n_manifest;
+        n_tombstones = v2ext.n_tombstones;
+        uint64_t exp_v2 = (uint64_t)sizeof(v2ext) + base_payload
+                        + (uint64_t)n_manifest * (uint64_t)sizeof(FileManifestDisk)
+                        + (uint64_t)n_tombstones * (uint64_t)sizeof(int64_t);
+        if (n_manifest > TRIPI_RECALL_META_MAX_MAN || n_tombstones > hdr.n_metas ||
+            exp_v2 != payload_bytes_u64) {
+            free(payload);
+            fprintf(stderr, "[tripi_recall_plan] ignoring malformed v2 metadata sidecar %s\n", meta_path);
+            return -1;
+        }
+    }
+
+    /* Decode ChunkMeta[] */
     if (hdr.n_metas > 0) {
         ChunkMeta *ms = (ChunkMeta *)calloc(hdr.n_metas, sizeof(ChunkMeta));
         if (!ms) { free(payload); return -1; }
@@ -711,13 +810,15 @@ static int recall_meta_load_unlocked(TriPiRecallStore *rs) {
             ms[i].src_char_end   = dm.src_char_end;
             ms[i].src_line_start = dm.src_line_start;
             ms[i].src_line_end   = dm.src_line_end;
+            ms[i].deleted        = 0u;
             memcpy(ms[i].doc_id, dm.doc_id, sizeof(ms[i].doc_id));
             ms[i].doc_id[sizeof(ms[i].doc_id) - 1u] = '\0';
         }
         free(rs->metas);
-        rs->metas     = ms;
-        rs->n_metas   = hdr.n_metas;
-        rs->cap_metas = hdr.n_metas;
+        rs->metas        = ms;
+        rs->n_metas      = hdr.n_metas;
+        rs->cap_metas    = hdr.n_metas;
+        rs->n_tombstones = 0;
     }
 
     /* Decode PlanDfDisk[] */
@@ -758,9 +859,56 @@ static int recall_meta_load_unlocked(TriPiRecallStore *rs) {
                 rvals[i] = rd.val;
             }
             (void)rs->tr_import_df(rs->tr_ctx, hdr.recall_df_docs, rkeys, rvals, hdr.n_recall_df);
+        } else {
+            off += (size_t)hdr.n_recall_df * sizeof(RecallDfDisk);
         }
         free(rkeys);
         free(rvals);
+    } else {
+        off += (size_t)hdr.n_recall_df * sizeof(RecallDfDisk);
+    }
+
+    /* Decode v2 FileManifestDisk[] & Tombstones */
+    if (n_manifest > 0) {
+        FileManifestEntry *fm = (FileManifestEntry *)calloc(n_manifest, sizeof(FileManifestEntry));
+        if (fm) {
+            for (uint32_t i = 0; i < n_manifest; i++) {
+                FileManifestDisk dm;
+                memcpy(&dm, payload + off, sizeof(dm));
+                off += sizeof(dm);
+                fm[i].mtime_sec = dm.mtime_sec;
+                fm[i].file_size = dm.file_size;
+                memcpy(fm[i].doc_id, dm.doc_id, sizeof(fm[i].doc_id));
+                fm[i].doc_id[sizeof(fm[i].doc_id) - 1u] = '\0';
+                memcpy(fm[i].sha256_hex, dm.sha256_hex, sizeof(fm[i].sha256_hex));
+                fm[i].sha256_hex[sizeof(fm[i].sha256_hex) - 1u] = '\0';
+            }
+            free(rs->manifest);
+            rs->manifest     = fm;
+            rs->n_manifest   = n_manifest;
+            rs->cap_manifest = n_manifest;
+        } else {
+            off += (size_t)n_manifest * sizeof(FileManifestDisk);
+        }
+    }
+    for (uint32_t i = 0; i < n_tombstones; i++) {
+        int64_t cid = 0;
+        memcpy(&cid, payload + off, sizeof(cid));
+        off += sizeof(cid);
+        if (cid >= 0 && (size_t)cid < rs->n_metas && rs->metas[cid].chunk_id == cid) {
+            if (!rs->metas[cid].deleted) {
+                rs->metas[cid].deleted = 1u;
+                rs->n_tombstones++;
+            }
+        } else {
+            for (size_t j = 0; j < rs->n_metas; j++) {
+                if (rs->metas[j].chunk_id == cid && !rs->metas[j].deleted) {
+                    rs->metas[j].deleted = 1u;
+                    rs->n_tombstones++;
+                    break;
+                }
+            }
+        }
     }
     free(payload);
 
@@ -1069,6 +1217,10 @@ int tripi_recall_store_sync(TriPiRecallStore *rs) {
     if (!rs) return -1;
     pthread_rwlock_wrlock(&rs->lock);
     int rc = 0;
+    if (rs->table_dirty && rs->mdb_table_flush) {
+        rs->mdb_table_flush(rs->tbl);
+        rs->table_dirty = false;
+    }
     if (rs->meta_dirty && rs->db_dir[0]) {
         rc = recall_meta_save_locked(rs);
         if (rc == 0) rs->meta_dirty = false;
@@ -1088,7 +1240,7 @@ TriPiRecallStore *tripi_recall_store_open(
 
 void tripi_recall_store_close(TriPiRecallStore *rs) {
     if (!rs) return;
-    if (rs->meta_dirty && rs->db_dir[0] && rs->tr_ctx) {
+    if ((rs->meta_dirty || rs->table_dirty) && rs->db_dir[0] && rs->tr_ctx) {
         (void)tripi_recall_store_sync(rs);
     }
     if (rs->tr_ctx && rs->tr_free) rs->tr_free(rs->tr_ctx);
@@ -1100,6 +1252,7 @@ void tripi_recall_store_close(TriPiRecallStore *rs) {
     if (rs->emb_tok)  tripi_tok_free(rs->emb_tok);
     if (rs->emb_gguf) tripi_gguf_close(rs->emb_gguf);
     free(rs->metas);
+    free(rs->manifest);
     free(rs->df_tab);
     if (rs->dl_tr)  dlclose(rs->dl_tr);
     if (rs->dl_mdb) dlclose(rs->dl_mdb);
@@ -1142,7 +1295,7 @@ static void scan_lines_and_chars(const char *s, size_t from, size_t to,
     *chars_io = ch;
 }
 
-int tripi_recall_store_ingest(
+static int tripi_recall_store_ingest_impl(
     TriPiRecallStore *rs,
     const char *doc_id,
     const char *text,
@@ -1150,7 +1303,8 @@ int tripi_recall_store_ingest(
     const TriPiTokenizer *tok,
     TriPiPld *pld_opt,
     int chunk_chars,
-    int overlap_chars
+    int overlap_chars,
+    bool flush_now
 ) {
     if (!rs || !text || text_len == 0) return -1;
     if (chunk_chars <= 0) chunk_chars = 1200;
@@ -1312,7 +1466,12 @@ int tripi_recall_store_ingest(
             df_record_chunk(rs, (const char *)(t_buf + t_off[i]), (size_t)t_len[i]);
             meta_push(rs, &cmeta[i]);
         }
-        if (rs->mdb_table_flush) rs->mdb_table_flush(rs->tbl);
+        if (flush_now) {
+            if (rs->mdb_table_flush) rs->mdb_table_flush(rs->tbl);
+            rs->table_dirty = false;
+        } else {
+            rs->table_dirty = true;
+        }
         rs->next_cid = base_cid + (int64_t)n_rows;
         rs->next_pos = base_pos + rel_pos;
         rs->meta_dirty = true;
@@ -1322,6 +1481,340 @@ int tripi_recall_store_ingest(
     free(pos_s); free(pos_e); free(t_off); free(t_len); free(k_off); free(k_len);
     free(cmeta); free(t_buf); free(k_buf); free(emb_buf);
     return (rc == MDB_OK) ? (int)n_rows : -1;
+}
+
+int tripi_recall_store_ingest(
+    TriPiRecallStore *rs,
+    const char *doc_id,
+    const char *text,
+    size_t text_len,
+    const TriPiTokenizer *tok,
+    TriPiPld *pld_opt,
+    int chunk_chars,
+    int overlap_chars
+) {
+    return tripi_recall_store_ingest_impl(
+        rs, doc_id, text, text_len, tok, pld_opt, chunk_chars, overlap_chars, true);
+}
+
+static bool meta_is_deleted(const TriPiRecallStore *rs, int64_t cid) {
+    const ChunkMeta *cm = meta_find(rs, cid);
+    return (cm && cm->deleted != 0u);
+}
+
+int tripi_recall_store_delete_doc(TriPiRecallStore *rs, const char *doc_id) {
+    if (!rs || !doc_id || !doc_id[0]) return -1;
+    pthread_rwlock_wrlock(&rs->lock);
+    int deleted_cnt = 0;
+    for (size_t i = 0; i < rs->n_metas; i++) {
+        if (!rs->metas[i].deleted && strcmp(rs->metas[i].doc_id, doc_id) == 0) {
+            rs->metas[i].deleted = 1u;
+            rs->n_tombstones++;
+            deleted_cnt++;
+        }
+    }
+    for (size_t i = 0; i < rs->n_manifest; i++) {
+        if (strcmp(rs->manifest[i].doc_id, doc_id) == 0) {
+            if (i + 1u < rs->n_manifest) {
+                rs->manifest[i] = rs->manifest[rs->n_manifest - 1u];
+            }
+            rs->n_manifest--;
+            rs->meta_dirty = true;
+            break;
+        }
+    }
+    if (deleted_cnt > 0) rs->meta_dirty = true;
+    pthread_rwlock_unlock(&rs->lock);
+    return deleted_cnt;
+}
+
+static bool idx_dir_should_skip(const char *name) {
+    static const char *const SKIP[] = {
+        ".", "..", ".git", ".hg", ".svn", ".tripi-recall", "build", "build-san",
+        "vendor", "node_modules", "__pycache__", ".venv", "venv", "dist", "target",
+        ".cache", ".pytest_cache"
+    };
+    for (size_t i = 0; i < sizeof(SKIP) / sizeof(SKIP[0]); i++) {
+        if (strcmp(name, SKIP[i]) == 0) return true;
+    }
+    return false;
+}
+
+static bool idx_ext_is_binary(const char *path) {
+    const char *dot = strrchr(path, '.');
+    if (!dot) return false;
+    static const char *const BIN[] = {
+        ".o", ".a", ".so", ".dylib", ".dll", ".exe", ".spv", ".gguf", ".bin",
+        ".tnpu", ".tstream", ".ttrans", ".safetensors", ".pt", ".pth", ".onnx",
+        ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico", ".pdf",
+        ".mp4", ".mkv", ".mov", ".avi", ".webm", ".ivf", ".h264", ".h265", ".hevc",
+        ".mp3", ".wav", ".flac", ".ogg", ".zip", ".tar", ".gz", ".bz2", ".xz", ".zst",
+        ".7z", ".wasm", ".pyc", ".class", ".jar", ".sqlite", ".db", ".mdb", ".npz"
+    };
+    for (size_t i = 0; i < sizeof(BIN) / sizeof(BIN[0]); i++) {
+        if (strcasecmp(dot, BIN[i]) == 0) return true;
+    }
+    return false;
+}
+
+static bool idx_buf_looks_binary(const uint8_t *buf, size_t len) {
+    size_t check = (len < 4096u) ? len : 4096u;
+    size_t ctrl = 0;
+    for (size_t i = 0; i < check; i++) {
+        uint8_t c = buf[i];
+        if (c == 0) return true;
+        if (c < 0x09u || (c > 0x0Du && c < 0x20u)) ctrl++;
+    }
+    return (check > 64u && ctrl * 10u > check);
+}
+
+typedef struct {
+    TriPiRecallStore      *rs;
+    const TriPiTokenizer  *tok;
+    TriPiPld              *pld;
+    int                    chunk_chars;
+    int                    overlap_chars;
+    size_t                 max_file_bytes;
+    bool                   incremental;
+    bool                   verbose;
+    TriPiRecallIndexStats *st;
+    char                 **seen;
+    size_t                 n_seen;
+    size_t                 cap_seen;
+} RecallIdxWalk;
+
+static void idx_seen_add(RecallIdxWalk *w, const char *doc_id) {
+    if (!w || !doc_id || !doc_id[0]) return;
+    if (w->n_seen >= w->cap_seen) {
+        size_t nc = w->cap_seen ? (w->cap_seen * 2u) : 128u;
+        char **ns = (char **)realloc(w->seen, nc * sizeof(char *));
+        if (!ns) return;
+        w->seen     = ns;
+        w->cap_seen = nc;
+    }
+    char *cp = strdup(doc_id);
+    if (cp) w->seen[w->n_seen++] = cp;
+}
+
+static bool idx_manifest_lookup_copy(TriPiRecallStore *rs, const char *doc_id, FileManifestEntry *out) {
+    bool found = false;
+    pthread_rwlock_rdlock(&rs->lock);
+    for (size_t i = 0; i < rs->n_manifest; i++) {
+        if (strcmp(rs->manifest[i].doc_id, doc_id) == 0) {
+            if (out) *out = rs->manifest[i];
+            found = true;
+            break;
+        }
+    }
+    pthread_rwlock_unlock(&rs->lock);
+    return found;
+}
+
+static void idx_manifest_upsert(TriPiRecallStore *rs, const char *doc_id,
+                                int64_t mtime_sec, int64_t file_size, const char sha[TRIPI_SHA256_HEX]) {
+    pthread_rwlock_wrlock(&rs->lock);
+    for (size_t i = 0; i < rs->n_manifest; i++) {
+        if (strcmp(rs->manifest[i].doc_id, doc_id) == 0) {
+            rs->manifest[i].mtime_sec = mtime_sec;
+            rs->manifest[i].file_size = file_size;
+            memcpy(rs->manifest[i].sha256_hex, sha, TRIPI_SHA256_HEX);
+            rs->meta_dirty = true;
+            pthread_rwlock_unlock(&rs->lock);
+            return;
+        }
+    }
+    if (rs->n_manifest >= rs->cap_manifest) {
+        size_t nc = rs->cap_manifest ? (rs->cap_manifest * 2u) : 64u;
+        FileManifestEntry *nm = (FileManifestEntry *)realloc(rs->manifest, nc * sizeof(FileManifestEntry));
+        if (!nm) { pthread_rwlock_unlock(&rs->lock); return; }
+        rs->manifest     = nm;
+        rs->cap_manifest = nc;
+    }
+    FileManifestEntry *e = &rs->manifest[rs->n_manifest++];
+    memset(e, 0, sizeof(*e));
+    snprintf(e->doc_id, sizeof(e->doc_id), "%s", doc_id);
+    e->mtime_sec = mtime_sec;
+    e->file_size = file_size;
+    memcpy(e->sha256_hex, sha, TRIPI_SHA256_HEX);
+    rs->meta_dirty = true;
+    pthread_rwlock_unlock(&rs->lock);
+}
+
+static void idx_one_file(RecallIdxWalk *w, const char *full_path, const char *rel_path) {
+    w->st->files_scanned++;
+    if (idx_ext_is_binary(full_path)) { w->st->files_skipped++; return; }
+
+    struct stat st;
+    if (stat(full_path, &st) != 0 || !S_ISREG(st.st_mode)) { w->st->files_skipped++; return; }
+    if (st.st_size <= 0 || (size_t)st.st_size > w->max_file_bytes) { w->st->files_skipped++; return; }
+
+    char doc_key[128];
+    snprintf(doc_key, sizeof(doc_key), "%s", rel_path);
+    idx_seen_add(w, doc_key);
+
+    FileManifestEntry prev;
+    bool had_prev = idx_manifest_lookup_copy(w->rs, doc_key, &prev);
+    if (w->incremental && had_prev &&
+        prev.mtime_sec == (int64_t)st.st_mtime && prev.file_size == (int64_t)st.st_size) {
+        w->st->files_unchanged++;
+        return;
+    }
+
+    FILE *fp = fopen(full_path, "rb");
+    if (!fp) { w->st->files_skipped++; return; }
+    size_t fsz = (size_t)st.st_size;
+    char *buf = (char *)malloc(fsz + 1u);
+    if (!buf) { fclose(fp); w->st->files_skipped++; return; }
+    size_t nr = fread(buf, 1, fsz, fp);
+    fclose(fp);
+    if (nr == 0) { free(buf); w->st->files_skipped++; return; }
+    buf[nr] = '\0';
+
+    if (idx_buf_looks_binary((const uint8_t *)buf, nr)) {
+        free(buf);
+        w->st->files_skipped++;
+        return;
+    }
+
+    char sha[TRIPI_SHA256_HEX];
+    tripi_sha256_bytes_hex(buf, nr, sha);
+    if (w->incremental && had_prev && strcmp(prev.sha256_hex, sha) == 0) {
+        idx_manifest_upsert(w->rs, doc_key, (int64_t)st.st_mtime, (int64_t)st.st_size, sha);
+        free(buf);
+        w->st->files_unchanged++;
+        return;
+    }
+    if (had_prev) {
+        (void)tripi_recall_store_delete_doc(w->rs, doc_key);
+    }
+
+    int nc = tripi_recall_store_ingest_impl(
+        w->rs, doc_key, buf, nr, w->tok, w->pld, w->chunk_chars, w->overlap_chars, false);
+    free(buf);
+    if (nc > 0) {
+        idx_manifest_upsert(w->rs, doc_key, (int64_t)st.st_mtime, (int64_t)st.st_size, sha);
+        w->st->files_indexed++;
+        w->st->chunks_indexed += (uint64_t)nc;
+        w->st->bytes_indexed  += (uint64_t)nr;
+        if (w->verbose) {
+            fprintf(stderr, "[tripi-index] %s (%zu bytes -> %d chunks)\n", doc_key, nr, nc);
+        }
+    } else {
+        w->st->files_skipped++;
+    }
+}
+
+static void idx_walk_dir(RecallIdxWalk *w, const char *root, const char *sub) {
+    char dir_path[2048];
+    if (sub && sub[0]) snprintf(dir_path, sizeof(dir_path), "%s/%s", root, sub);
+    else               snprintf(dir_path, sizeof(dir_path), "%s", root);
+
+    DIR *d = opendir(dir_path);
+    if (!d) return;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (idx_dir_should_skip(ent->d_name)) continue;
+        char full[2400], rel[1400];
+        int fl = snprintf(full, sizeof(full), "%s/%s", dir_path, ent->d_name);
+        if (fl <= 0 || (size_t)fl >= sizeof(full)) continue;
+        int rl = (sub && sub[0])
+               ? snprintf(rel, sizeof(rel), "%s/%s", sub, ent->d_name)
+               : snprintf(rel, sizeof(rel), "%s", ent->d_name);
+        if (rl <= 0 || (size_t)rl >= sizeof(rel)) continue;
+
+        struct stat st;
+        if (lstat(full, &st) != 0 || S_ISLNK(st.st_mode)) continue;
+        if (S_ISDIR(st.st_mode)) {
+            idx_walk_dir(w, root, rel);
+        } else if (S_ISREG(st.st_mode)) {
+            idx_one_file(w, full, rel);
+        }
+    }
+    closedir(d);
+}
+
+int tripi_recall_store_index_path(
+    TriPiRecallStore *rs,
+    const char *path,
+    const TriPiTokenizer *tok_opt,
+    TriPiPld *pld_opt,
+    int chunk_chars,
+    int overlap_chars,
+    size_t max_file_bytes,
+    bool incremental,
+    bool prune_missing,
+    bool verbose,
+    TriPiRecallIndexStats *out_stats
+) {
+    if (!rs || !path || !path[0]) return -1;
+    struct stat st;
+    if (stat(path, &st) != 0) return -1;
+
+    struct timespec ts0, ts1;
+    clock_gettime(CLOCK_MONOTONIC, &ts0);
+
+    TriPiRecallIndexStats local_st;
+    memset(&local_st, 0, sizeof(local_st));
+
+    RecallIdxWalk w;
+    memset(&w, 0, sizeof(w));
+    w.rs             = rs;
+    w.tok            = tok_opt;
+    w.pld            = pld_opt;
+    w.chunk_chars    = (chunk_chars > 0) ? chunk_chars : 1200;
+    w.overlap_chars  = (overlap_chars >= 0) ? overlap_chars : 200;
+    w.max_file_bytes = max_file_bytes ? max_file_bytes : (1024u * 1024u);
+    w.incremental    = incremental;
+    w.verbose        = verbose;
+    w.st             = &local_st;
+
+    bool is_dir = S_ISDIR(st.st_mode);
+    if (is_dir) {
+        idx_walk_dir(&w, path, "");
+    } else if (S_ISREG(st.st_mode)) {
+        const char *base = strrchr(path, '/');
+        idx_one_file(&w, path, base ? (base + 1) : path);
+    } else {
+        return -1;
+    }
+
+    if (is_dir && incremental && prune_missing) {
+        /* Collect missing manifest entries under rdlock, then delete */
+        char **to_del = NULL;
+        size_t n_del = 0;
+        pthread_rwlock_rdlock(&rs->lock);
+        if (rs->n_manifest > 0) {
+            to_del = (char **)malloc(rs->n_manifest * sizeof(char *));
+            if (to_del) {
+                for (size_t i = 0; i < rs->n_manifest; i++) {
+                    bool found = false;
+                    for (size_t j = 0; j < w.n_seen; j++) {
+                        if (strcmp(rs->manifest[i].doc_id, w.seen[j]) == 0) { found = true; break; }
+                    }
+                    if (!found) {
+                        char *cp = strdup(rs->manifest[i].doc_id);
+                        if (cp) to_del[n_del++] = cp;
+                    }
+                }
+            }
+        }
+        pthread_rwlock_unlock(&rs->lock);
+        for (size_t i = 0; i < n_del; i++) {
+            (void)tripi_recall_store_delete_doc(rs, to_del[i]);
+            local_st.files_deleted++;
+            free(to_del[i]);
+        }
+        free(to_del);
+    }
+
+    for (size_t i = 0; i < w.n_seen; i++) free(w.seen[i]);
+    free(w.seen);
+
+    (void)tripi_recall_store_sync(rs);
+    clock_gettime(CLOCK_MONOTONIC, &ts1);
+    local_st.elapsed_ms = ((double)(ts1.tv_sec - ts0.tv_sec) + (double)(ts1.tv_nsec - ts0.tv_nsec) * 1e-9) * 1e3;
+    if (out_stats) *out_stats = local_st;
+    return 0;
 }
 
 static bool mem_contains_ci(const char *hay, size_t hlen, const char *ndl, size_t nlen);
@@ -1335,7 +1828,9 @@ static bool is_recall_stopword(const char *s, size_t len) {
         "only", "also", "than", "then", "each", "some", "such", "all", "any", "but",
         "use", "used", "uses", "check", "find", "show", "give", "tell", "list",
         "summarize", "explain", "describe", "helper", "function", "code", "source",
-        "context", "padding", "valid"
+        "context", "padding", "valid",
+        "one", "two", "you", "your", "our", "out", "now", "who", "why",
+        "say", "please", "thanks", "thank", "hello", "hey"
     };
     if (len < 2u || len > 12u) return false;
     char low[16];
@@ -1436,6 +1931,22 @@ static bool mem_contains_word_ci(const char *hay, size_t hlen, const char *ndl, 
         if (j == nlen) {
             bool left_ok  = (i == 0u) || !(isalnum((unsigned char)hay[i - 1u]) || hay[i - 1u] == '_');
             bool right_ok = (i + nlen == hlen) || !(isalnum((unsigned char)hay[i + nlen]) || hay[i + nlen] == '_');
+            if (left_ok && right_ok) return true;
+        }
+    }
+    return false;
+}
+
+static bool mem_contains_subtok_ci(const char *hay, size_t hlen, const char *ndl, size_t nlen) {
+    if (!hay || !ndl || nlen == 0u || nlen > hlen) return false;
+    for (size_t i = 0; i + nlen <= hlen; i++) {
+        size_t j = 0;
+        while (j < nlen && tolower((unsigned char)hay[i + j]) == tolower((unsigned char)ndl[j])) j++;
+        if (j == nlen) {
+            bool left_ok = (i == 0u) || !isalpha((unsigned char)hay[i - 1u]) ||
+                           (islower((unsigned char)hay[i - 1u]) && isupper((unsigned char)hay[i]));
+            bool right_ok = (i + nlen == hlen) || !isalpha((unsigned char)hay[i + nlen]) ||
+                            (islower((unsigned char)hay[i + nlen - 1u]) && isupper((unsigned char)hay[i + nlen]));
             if (left_ok && right_ok) return true;
         }
     }
@@ -1591,7 +2102,7 @@ void tripi_recall_rerank_hits(
     const int *sp_rank_opt,
     int n_hits
 ) {
-    if (!query || query_len == 0u || !hits || n_hits <= 1) return;
+    if (!query || query_len == 0u || !hits || n_hits <= 0) return;
 
     RerankTerm prim[32];
     RerankTerm subs[32];
@@ -1656,20 +2167,30 @@ void tripi_recall_rerank_hits(
 
         double body_score = 0.0;
         int matched_primary = 0;
+        int matched_ident = 0;
+        int matched_subs = 0;
+        size_t max_matched_prim_len = 0;
         for (int t = 0; t < n_prim; t++) {
             if (prim[t].is_filename) continue;
             if (mem_contains_word_ci(body, body_len, prim[t].term, prim[t].len)) {
                 body_score += prim[t].idf * (prim[t].is_ident ? 1.4 : 1.0);
                 matched_primary++;
-            } else if (mem_contains_ci(body, body_len, prim[t].term, prim[t].len) ||
+                if (prim[t].is_ident) matched_ident++;
+                if (prim[t].len > max_matched_prim_len) max_matched_prim_len = prim[t].len;
+            } else if ((prim[t].len >= 5u
+                            ? mem_contains_ci(body, body_len, prim[t].term, prim[t].len)
+                            : mem_contains_subtok_ci(body, body_len, prim[t].term, prim[t].len)) ||
                        (!prim[t].is_ident && mem_contains_stem_ci(body, body_len, prim[t].term, prim[t].len))) {
                 body_score += prim[t].idf * 0.55;
                 matched_primary++;
+                if (prim[t].is_ident) matched_ident++;
+                if (prim[t].len > max_matched_prim_len) max_matched_prim_len = prim[t].len;
             }
         }
         for (int t = 0; t < n_subs; t++) {
             if (mem_contains_ci(body, body_len, subs[t].term, subs[t].len)) {
                 body_score += subs[t].idf;
+                matched_subs++;
             }
         }
         if (n_content_primary >= 2 && matched_primary >= 2) {
@@ -1725,23 +2246,31 @@ void tripi_recall_rerank_hits(
             doc_score *= (body_score > 0.0) ? 1.0 : 0.4;
         }
 
-        double ret_score = 0.0;
         uint8_t is_fm = (in_fm_opt && in_fm_opt[i]) ? 1u : 0u;
         int spr = sp_rank_opt ? sp_rank_opt[i] : -1;
-        if (is_fm) ret_score += 1.5;
-        if (spr >= 0) ret_score += 20.0 / (10.0 + (double)spr);
+        double evidence = body_score + doc_score + (is_fm ? 1.5 : 0.0);
+        double sp_prior = (spr >= 0) ? (20.0 / (10.0 + (double)spr)) : 0.0;
+        double rel_score = evidence;
+        if (!is_fm && matched_ident == 0 && doc_score <= 0.0 && matched_subs == 0 &&
+            matched_primary <= 1 && (n_content_primary >= 2 || max_matched_prim_len <= 6u)) {
+            rel_score *= 0.20;
+            if (rel_score > 2.0) rel_score = 2.0;
+        }
+        hits[i].relevance_score = rel_score;
 
         entries[i].orig_idx        = i;
         entries[i].chunk_id        = h->chunk_id;
-        entries[i].score           = body_score + doc_score + ret_score;
+        entries[i].score           = evidence + sp_prior;
         entries[i].matched_primary = matched_primary;
         entries[i].in_fm           = is_fm;
         entries[i].sp_rank         = spr;
     }
 
-    qsort(entries, (size_t)n_hits, sizeof(RerankEntry), cmp_rerank_entry);
-    for (int i = 0; i < n_hits; i++) tmp[i] = hits[entries[i].orig_idx];
-    memcpy(hits, tmp, (size_t)n_hits * sizeof(TriPiRecallHit));
+    if (n_hits > 1) {
+        qsort(entries, (size_t)n_hits, sizeof(RerankEntry), cmp_rerank_entry);
+        for (int i = 0; i < n_hits; i++) tmp[i] = hits[entries[i].orig_idx];
+        memcpy(hits, tmp, (size_t)n_hits * sizeof(TriPiRecallHit));
+    }
     free(entries);
     free(tmp);
 }
@@ -1815,6 +2344,11 @@ int tripi_recall_store_query(
     if (cand_k < (size_t)top_k) cand_k = (size_t)top_k;
 
     pthread_rwlock_rdlock(&rs->lock);
+    if (rs->n_tombstones > 0u) {
+        size_t pad = (rs->n_tombstones < 64u) ? rs->n_tombstones : 64u;
+        cand_k += pad;
+        if (cand_k > 128u) cand_k = 128u;
+    }
 
     char fm_pat[128];
     fm_pat[0] = '\0';
@@ -1861,7 +2395,7 @@ int tripi_recall_store_query(
 
     bool need_sparse = (fm_len == 0u) || (!fm_res) || (fm_res->count == 0u) ||
                        (fm_res->count >= cand_k) || (other_ident_or_file >= 1) ||
-                       (fm_res->count < (size_t)top_k && other_content_words >= 2);
+                       (other_content_words >= 2);
     if (need_sparse) {
         float *qemb = NULL;
         int mode = 0;
@@ -1912,6 +2446,7 @@ int tripi_recall_store_query(
     size_t n_cand = 0;
     for (size_t i = 0; i < fm_cnt; i++) {
         int64_t cid = fm_res->chunk_ids[i];
+        if (meta_is_deleted(rs, cid)) continue;
         bool dup = false;
         for (size_t j = 0; j < n_cand; j++) {
             if (cands[j].chunk_id == cid) { in_fm[j] = 1u; dup = true; break; }
@@ -1925,6 +2460,7 @@ int tripi_recall_store_query(
     }
     for (size_t i = 0; i < sp_cnt; i++) {
         int64_t cid = sp_res->chunk_ids[i];
+        if (meta_is_deleted(rs, cid)) continue;
         bool dup = false;
         for (size_t j = 0; j < n_cand; j++) {
             if (cands[j].chunk_id == cid) {
@@ -1941,7 +2477,7 @@ int tripi_recall_store_query(
         }
     }
 
-    if (n_cand > 1u) {
+    if (n_cand >= 1u) {
         tripi_recall_rerank_hits(rs, query, query_len, cands, in_fm, sp_rank, (int)n_cand);
     }
 
@@ -2368,7 +2904,21 @@ int32_t tripi_recall_compute_budget(
     return avail;
 }
 
-int tripi_recall_pack_user_turn(
+static void append_sanitized_csv_item(char *dst, size_t cap, size_t *io_len, const char *item) {
+    if (!dst || cap == 0u || !io_len || !item || !item[0]) return;
+    size_t cur = *io_len;
+    if (cur + 2u >= cap) return;
+    if (cur > 0u) dst[cur++] = ',';
+    for (const char *p = item; *p && cur + 1u < cap; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '\r' || c == '\n' || c < 0x20u || c == 0x7Fu) continue;
+        dst[cur++] = (c == ',') ? '_' : (char)c;
+    }
+    dst[cur] = '\0';
+    *io_len = cur;
+}
+
+int tripi_recall_pack_user_turn_ex(
     TriPiRecallStore *rs,
     const char *user_query,
     size_t user_query_len,
@@ -2380,11 +2930,14 @@ int tripi_recall_pack_user_turn(
     void *count_ctx,
     bool force_raw_fallback,
     char **out_merged,
-    size_t *out_merged_len
+    size_t *out_merged_len,
+    char *out_sources_csv,
+    size_t sources_cap
 ) {
     if (!out_merged || !out_merged_len) return -1;
     *out_merged = NULL;
     *out_merged_len = 0;
+    if (out_sources_csv && sources_cap > 0u) out_sources_csv[0] = '\0';
     if (!user_query || user_query_len == 0 || !hits || n_hits <= 0 || init_max_chars == 0) {
         return 0;
     }
@@ -2423,6 +2976,17 @@ int tripi_recall_pack_user_turn(
                         fits = (nt > 0 && nt <= max_prompt_toks);
                     }
                     if (fits) {
+                        if (out_sources_csv && sources_cap > 0u) {
+                            size_t slen = 0u;
+                            out_sources_csv[0] = '\0';
+                            for (int si = 0; si < use_ns; si++) {
+                                char item[176];
+                                snprintf(item, sizeof(item), "%s:L%d-L%d",
+                                         spans[si].doc_id[0] ? spans[si].doc_id : "mem",
+                                         spans[si].src_line_start, spans[si].src_line_end);
+                                append_sanitized_csv_item(out_sources_csv, sources_cap, &slen, item);
+                            }
+                        }
                         tripi_recall_spans_free(spans, ns);
                         *out_merged = rb.buf;
                         *out_merged_len = rb.len;
@@ -2441,6 +3005,9 @@ int tripi_recall_pack_user_turn(
             rsb_puts(&rb, "Relevant retrieved context from local memory:\n");
             size_t used_ch = 0;
             int added = 0;
+            char raw_src[512];
+            size_t raw_slen = 0u;
+            raw_src[0] = '\0';
             for (int h = 0; h < n_hits && used_ch < cur_max_chars; h++) {
                 if (!hits[h].text || hits[h].text_len == 0) continue;
                 size_t rem_ch = cur_max_chars - used_ch;
@@ -2456,6 +3023,14 @@ int tripi_recall_pack_user_turn(
                 rsb_puts(&rb, "\n");
                 used_ch += take;
                 added++;
+                char item[176];
+                if (hits[h].doc_id[0]) {
+                    snprintf(item, sizeof(item), "%s:L%d-L%d",
+                             hits[h].doc_id, hits[h].src_line_start, hits[h].src_line_end);
+                } else {
+                    snprintf(item, sizeof(item), "chunk_%lld", (long long)hits[h].chunk_id);
+                }
+                append_sanitized_csv_item(raw_src, sizeof(raw_src), &raw_slen, item);
             }
             if (added == 0) {
                 free(rb.buf);
@@ -2470,6 +3045,9 @@ int tripi_recall_pack_user_turn(
                     fits = (nt > 0 && nt <= max_prompt_toks);
                 }
                 if (fits) {
+                    if (out_sources_csv && sources_cap > 0u) {
+                        snprintf(out_sources_csv, sources_cap, "%s", raw_src);
+                    }
                     *out_merged = rb.buf;
                     *out_merged_len = rb.len;
                     return 0;
@@ -2482,6 +3060,26 @@ int tripi_recall_pack_user_turn(
     }
 
     return 0;
+}
+
+int tripi_recall_pack_user_turn(
+    TriPiRecallStore *rs,
+    const char *user_query,
+    size_t user_query_len,
+    const TriPiRecallHit *hits,
+    int n_hits,
+    size_t init_max_chars,
+    int32_t max_prompt_toks,
+    TriPiRecallCountToksFn count_toks_fn,
+    void *count_ctx,
+    bool force_raw_fallback,
+    char **out_merged,
+    size_t *out_merged_len
+) {
+    return tripi_recall_pack_user_turn_ex(
+        rs, user_query, user_query_len, hits, n_hits,
+        init_max_chars, max_prompt_toks, count_toks_fn, count_ctx,
+        force_raw_fallback, out_merged, out_merged_len, NULL, 0u);
 }
 
 /* ============================================================================

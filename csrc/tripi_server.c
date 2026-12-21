@@ -13,6 +13,7 @@
  *   POST /v1/recall/query      - Query Cortex-A520 MongrelDB recall store (coords + optional IDF distill)
  *   POST /v1/recall/compress   - Compress verbose tool output into Pure-C ToolOutputArchive + recall
  *   POST /v1/recall/range      - Recover exact 1-based line range & UTF-8 coordinates from archive_id
+ *   POST /v1/recall/reindex    - Incrementally re-index configured (or specified) directory into recall store
  *
  * Ollama Endpoints (csrc/tripi_ollama.c):
  *   GET  /api/version          - Server version
@@ -97,6 +98,12 @@ static void send_http_json(int fd, int status, const char *status_text, const ch
     tripi_http_send_json(&tp, fd, status, status_text, body, body_len);
 }
 
+static void send_http_json_ex(int fd, int status, const char *status_text,
+                              const char *extra_headers, const char *body, size_t body_len) {
+    TriPiHttpTransport tp = server_http_tp(0, NULL);
+    tripi_http_send_json_ex(&tp, fd, status, status_text, extra_headers, body, body_len);
+}
+
 static void send_http_error(int fd, int status, const char *status_text, const char *msg) {
     TriPiHttpTransport tp = server_http_tp(0, NULL);
     tripi_http_send_openai_error(&tp, fd, status, status_text, msg);
@@ -143,6 +150,10 @@ typedef struct {
     char               tmpl_override[64];
     char               api_key[256];
     int                recall_top_k;
+    bool               recall_auto;
+    double             recall_min_score;
+    bool               recall_min_score_explicit;
+    char               recall_index_dir[1024];
     bool               default_include_stats;
     size_t             max_body_bytes;
     double             start_time;
@@ -158,6 +169,8 @@ typedef struct {
     uint64_t           prompt_toks_total;
     uint64_t           gen_toks_total;
     uint64_t           recall_ingests;
+    uint64_t           recall_auto_injects;
+    uint64_t           recall_auto_skips;
     uint64_t           recall_queries;
     uint64_t           recall_compresses;
     double             sum_pp_tps;
@@ -357,6 +370,37 @@ static void server_validate_strict_tools(TriPiToolParseResult *tpres, const TriP
     tpres->n_calls = w;
 }
 
+typedef struct {
+    bool   attempted;
+    bool   injected;
+    double top_score;
+    double query_ms;
+    char   sources_csv[512];
+    char  *merged_user;
+    size_t merged_len;
+} ServerRecallInjectResult;
+
+static void jb_append_recall_stats(TriPiJsonBuf *jb, const ServerRecallInjectResult *rres) {
+    if (!jb || !rres || !rres->attempted) return;
+    tripi_jb_printf(jb, ",\"recall\":{\"injected\":%s,\"top_score\":%.3f,\"query_ms\":%.3f,\"sources\":[",
+                    rres->injected ? "true" : "false", rres->top_score, rres->query_ms);
+    if (rres->sources_csv[0]) {
+        const char *p = rres->sources_csv;
+        int idx = 0;
+        while (*p) {
+            const char *c = strchr(p, ',');
+            size_t len = c ? (size_t)(c - p) : strlen(p);
+            if (len > 0u) {
+                if (idx++ > 0) tripi_jb_putc(jb, ',');
+                tripi_jb_str(jb, p, len);
+            }
+            if (!c) break;
+            p = c + 1;
+        }
+    }
+    tripi_jb_puts(jb, "]}");
+}
+
 static int pump_sse_nonblocking(int fd, TriPiSchedReq *sreq, const char *req_id,
                                 const char *model_name, long created, bool is_chat,
                                 bool include_stats, bool include_usage,
@@ -365,6 +409,7 @@ static int pump_sse_nonblocking(int fd, TriPiSchedReq *sreq, const char *req_id,
                                 int max_tool_calls, bool parse_tools, bool starts_in_think,
                                 bool glimmer_mode,
                                 const TriPiMmPrepared *mprep,
+                                const ServerRecallInjectResult *rres,
                                 TriPiGenStats *out_stats) {
     /* Put client socket in O_NONBLOCK so slow readers never stall shutdown or drop fragments */
     int fl = fcntl(fd, F_GETFL, 0);
@@ -399,8 +444,14 @@ static int pump_sse_nonblocking(int fd, TriPiSchedReq *sreq, const char *req_id,
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: text/event-stream\r\n"
         "Cache-Control: no-cache\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
-        "Connection: close\r\n\r\n");
+        "Access-Control-Allow-Origin: *\r\n");
+    if (rres && rres->injected && rres->sources_csv[0]) {
+        tripi_jb_puts(&tx, "Access-Control-Expose-Headers: X-TriPi-Recall-Sources\r\n");
+        tripi_jb_puts(&tx, "X-TriPi-Recall-Sources: ");
+        tripi_jb_puts(&tx, rres->sources_csv);
+        tripi_jb_puts(&tx, "\r\n");
+    }
+    tripi_jb_puts(&tx, "Connection: close\r\n\r\n");
     if (is_chat) {
         tripi_jb_raw(&tx, env_hdr.buf, env_hdr.len);
         tripi_jb_puts(&tx, ",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n");
@@ -487,6 +538,7 @@ static int pump_sse_nonblocking(int fd, TriPiSchedReq *sreq, const char *req_id,
                             tripi_jb_printf(&tx, ",\"media_digest\":\"%s\",\"n_vis_tokens\":%d",
                                             mprep->media_digest, mprep->n_vis_tokens);
                         }
+                        jb_append_recall_stats(&tx, rres);
                         tripi_jb_putc(&tx, '}');
                     }
                     if (include_usage) {
@@ -619,7 +671,7 @@ static void handle_health(ServerState *srv, int fd) {
         ",\"tmax\":%d,\"global_kv_window\":%d,\"global_kv_sinks\":%d,\"global_kv_ring\":%d"
         ",\"effective_context_window\":%d,\"has_fused_topk\":%s,\"supports_assistant_prefill\":true"
         ",\"vocab\":%d,\"has_npu\":%s,\"has_gpu_head\":%s"
-        ",\"has_mtp\":%s,\"has_loopres\":%s,\"effective_nl\":%d,\"has_recall\":%s,\"multimodal_ready\":%s,\"vision_gpu_active\":%s"
+        ",\"has_mtp\":%s,\"has_loopres\":%s,\"effective_nl\":%d,\"has_recall\":%s,\"recall_auto\":%s,\"recall_min_score\":%.2f,\"multimodal_ready\":%s,\"vision_gpu_active\":%s"
         ",\"vpu_enabled\":%s,\"image_gen_ready\":%s,\"can_batch\":%s,\"effective_batch_cap\":%d"
         ",\"kv_mib\":%.2f,\"rss_mib\":%.2f,\"uptime_s\":%.1f,\"resolved_config\":%s}",
         srv->info.tmax,
@@ -635,6 +687,8 @@ static void handle_health(ServerState *srv, int fd) {
         srv->info.has_loopres ? "true" : "false",
         srv->info.has_loopres ? srv->info.loopres_effective_nl : srv->info.nl,
         srv->recall ? "true" : "false",
+        (srv->recall && srv->recall_auto) ? "true" : "false",
+        srv->recall_min_score_explicit ? srv->recall_min_score : (srv->recall_auto ? TRIPI_RECALL_DEFAULT_MIN_SCORE : 0.0),
         srv->mm ? "true" : "false",
         (srv->mm && srv->mm_info.gpu_active) ? "true" : "false",
         (srv->mm && srv->mm_info.vpu_enabled) ? "true" : "false",
@@ -671,6 +725,7 @@ static void handle_metrics(ServerState *srv, int fd) {
     uint64_t rtot = srv->req_total, rok = srv->req_ok, rerr = srv->req_err;
     uint64_t ptot = srv->prompt_toks_total, gtot = srv->gen_toks_total;
     uint64_t ring = srv->recall_ingests, rqry = srv->recall_queries, rcmp = srv->recall_compresses;
+    uint64_t rainj = srv->recall_auto_injects, raskip = srv->recall_auto_skips;
     uint64_t irun = srv->infer_runs;
     double avg_pp  = irun ? (srv->sum_pp_tps  / (double)irun) : 0.0;
     double avg_dec = irun ? (srv->sum_dec_tps / (double)irun) : 0.0;
@@ -707,7 +762,7 @@ static void handle_metrics(ServerState *srv, int fd) {
         ",\"disk_ckpt_hits\":%llu,\"disk_ckpt_saves\":%llu,\"disk_ckpt_rejects\":%llu,\"disk_ckpt_last_bytes\":%llu"
         ",\"prefix_entries\":%d,\"prefix_pinned\":%d,\"prefix_evictions\":%llu,\"prefix_evict_blocked\":%llu"
         ",\"sse_pauses\":%llu,\"sse_cancels\":%llu"
-        ",\"recall_chunks\":%llu,\"recall_embed_dim\":%d,\"recall_ingests\":%llu,\"recall_queries\":%llu,\"recall_compresses\":%llu"
+        ",\"recall_chunks\":%llu,\"recall_embed_dim\":%d,\"recall_auto\":%s,\"recall_ingests\":%llu,\"recall_queries\":%llu,\"recall_compresses\":%llu,\"recall_auto_injects\":%llu,\"recall_auto_skips\":%llu"
         ",\"kv_mib\":%.2f,\"rss_mib\":%.2f,\"hwm_mib\":%.2f"
         ",\"adaptive_b_enabled\":%d,\"adaptive_b_class\":%d,\"adaptive_b_switches\":%llu"
         ",\"adaptive_b_mean_b\":[%.2f,%.2f,%.2f,%.2f],\"adaptive_b_samples\":[%u,%u,%u,%u]"
@@ -732,7 +787,9 @@ static void handle_metrics(ServerState *srv, int fd) {
         (unsigned long long)sst.prefix_evictions, (unsigned long long)sst.prefix_evict_blocked,
         (unsigned long long)sst.sse_pauses, (unsigned long long)sst.sse_cancels,
         (unsigned long long)rchunks, edim,
+        (srv->recall && srv->recall_auto) ? "true" : "false",
         (unsigned long long)ring, (unsigned long long)rqry, (unsigned long long)rcmp,
+        (unsigned long long)rainj, (unsigned long long)raskip,
         (double)srv->info.kv_bytes / (1024.0 * 1024.0), rss, hwm,
         sst.adaptive_b_enabled, sst.adaptive_b_class, (unsigned long long)sst.adaptive_b_switches,
         sst.mean_b_class[0], sst.mean_b_class[1], sst.mean_b_class[2], sst.mean_b_class[3],
@@ -993,6 +1050,73 @@ static void handle_recall_range(ServerState *srv, int fd, const HttpReq *req) {
     send_http_json(fd, 200, "OK", jb.buf, jb.len);
     tripi_jb_free(&jb);
     tripi_tool_range_free(&res);
+}
+
+static void handle_recall_reindex(ServerState *srv, int fd, const HttpReq *req) {
+    if (!srv->recall) {
+        send_http_error(fd, 503, "Service Unavailable", "recall store not enabled (pass --recall-dir or --index-dir)");
+        return;
+    }
+    TriPiJson *j = NULL;
+    if (req->body && req->body_len > 0u) {
+        j = tripi_json_parse(req->body, req->body_len);
+        if (!j || j->type != TRIPI_JSON_OBJECT) {
+            tripi_json_free(j);
+            send_http_error(fd, 400, "Bad Request", "invalid JSON body");
+            return;
+        }
+    }
+    const char *req_path = j ? tripi_json_get_str(j, "path", NULL) : NULL;
+    const char *path = (req_path && req_path[0]) ? req_path : srv->recall_index_dir;
+    bool prune     = j ? tripi_json_get_bool(j, "prune", true) : true;
+    bool overwrite = j ? tripi_json_get_bool(j, "overwrite", false) : false;
+    if (!path || !path[0]) {
+        tripi_json_free(j);
+        send_http_error(fd, 400, "Bad Request", "missing 'path' field and no --index-dir configured");
+        return;
+    }
+
+    char path_copy[1024];
+    snprintf(path_copy, sizeof(path_copy), "%s", path);
+    tripi_json_free(j);
+
+    TriPiRecallIndexStats ist;
+    memset(&ist, 0, sizeof(ist));
+    int rc = tripi_recall_store_index_path(
+        srv->recall, path_copy,
+        srv->eng ? tripi_engine_tokenizer(srv->eng) : NULL,
+        srv->eng ? tripi_engine_pld(srv->eng) : NULL,
+        1200, 200, 1024u * 1024u,
+        !overwrite, prune, false, &ist);
+    if (rc != 0) {
+        send_http_error(fd, 400, "Bad Request", "failed to index path (check path exists)");
+        return;
+    }
+
+    pthread_mutex_lock(&srv->stat_mu);
+    srv->recall_ingests += ist.files_indexed;
+    pthread_mutex_unlock(&srv->stat_mu);
+
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, 512);
+    tripi_jb_puts(&jb, "{\"status\":\"ok\",\"path\":");
+    tripi_jb_cstr(&jb, path_copy);
+    tripi_jb_printf(&jb,
+        ",\"files_scanned\":%llu,\"files_indexed\":%llu,\"files_unchanged\":%llu"
+        ",\"files_deleted\":%llu,\"files_skipped\":%llu"
+        ",\"chunks_indexed\":%llu,\"bytes_indexed\":%llu"
+        ",\"total_chunks\":%llu,\"elapsed_ms\":%.2f}",
+        (unsigned long long)ist.files_scanned,
+        (unsigned long long)ist.files_indexed,
+        (unsigned long long)ist.files_unchanged,
+        (unsigned long long)ist.files_deleted,
+        (unsigned long long)ist.files_skipped,
+        (unsigned long long)ist.chunks_indexed,
+        (unsigned long long)ist.bytes_indexed,
+        (unsigned long long)tripi_recall_store_chunk_count(srv->recall),
+        ist.elapsed_ms);
+    send_http_json(fd, 200, "OK", jb.buf, jb.len);
+    tripi_jb_free(&jb);
 }
 
 typedef struct {
@@ -1258,31 +1382,201 @@ static void handle_images_generations(ServerState *srv, int fd, const HttpReq *r
 }
 
 typedef struct {
-    const char           *arch;
+    ServerState          *srv;
+    const TriPiJson      *jmsgs;
+    TriPiJson            *last_user_jc;
+    const TriPiJson      *jtools;
+    const TriPiJson      *jtool_choice;
+    const TriPiJson      *jresponse_format;
+    bool                  use_tool_prompt;
+    TriPiToolRoute        route;
     const char           *tmpl;
-    TriPiChatMessage     *msgs;
-    int                   out_nm;
-    int                   last_user_idx;
     bool                  enable_think;
     const TriPiTokenizer *tok;
     int32_t               asst_prefill_toks;
-} RecallPromptCountCtx;
+} UnifiedRecallCountCtx;
 
-static int32_t recall_count_chat_prompt_toks(const char *merged_user, size_t merged_len, void *vctx) {
-    (void)merged_len;
-    RecallPromptCountCtx *ctx = (RecallPromptCountCtx *)vctx;
-    const char *saved = ctx->msgs[ctx->last_user_idx].content;
-    ctx->msgs[ctx->last_user_idx].content = merged_user;
+static char *server_render_jmsgs_once(const UnifiedRecallCountCtx *c, size_t *out_len) {
+    char *pbuf = NULL;
     size_t plen = 0;
-    char *pbuf = tripi_chat_render(ctx->arch, ctx->tmpl, ctx->msgs, ctx->out_nm, ctx->enable_think, &plen);
-    ctx->msgs[ctx->last_user_idx].content = saved;
+    if (c->use_tool_prompt) {
+        if (c->route.shell == TRIPI_TOOL_SHELL_GLIMMER) {
+            pbuf = tripi_tools_render_glimmer(c->jmsgs, c->jtools, c->jtool_choice, c->jresponse_format,
+                                              c->route.effort, NULL, true, 0, &plen);
+        } else if (c->route.shell == TRIPI_TOOL_SHELL_QWEN4) {
+            pbuf = tripi_tools_render_qwen4(c->jmsgs, c->jtools, c->jtool_choice, c->route.format,
+                                            c->route.effort, true, 0, &plen);
+        } else if (c->route.shell == TRIPI_TOOL_SHELL_CHATML) {
+            pbuf = tripi_tools_render_json_chatml(c->jmsgs, c->jtools, c->jtool_choice, c->enable_think,
+                                                  true, 0, &plen);
+        } else {
+            pbuf = tripi_tools_render_qwen35(c->jmsgs, c->jtools, c->jtool_choice,
+                                             c->enable_think, true, 0, &plen);
+        }
+        if (c->jresponse_format && c->route.shell != TRIPI_TOOL_SHELL_GLIMMER && pbuf) {
+            pbuf = tripi_tools_apply_response_format(pbuf, &plen, c->jresponse_format);
+        }
+    } else {
+        size_t nm = c->jmsgs->v.arr.len;
+        TriPiChatMessage *msgs = (TriPiChatMessage *)calloc(nm + 2u, sizeof(TriPiChatMessage));
+        if (!msgs) return NULL;
+        int out_nm = 0;
+        for (size_t i = 0; i < nm; i++) {
+            const TriPiJson *m = c->jmsgs->v.arr.items[i];
+            if (!m || m->type != TRIPI_JSON_OBJECT) continue;
+            const char *role = tripi_json_get_str(m, "role", "user");
+            const TriPiJson *jc = tripi_json_get(m, "content");
+            const char *content = (jc && jc->type == TRIPI_JSON_STRING) ? jc->v.str.s : "";
+            msgs[out_nm].role    = role;
+            msgs[out_nm].content = content;
+            out_nm++;
+        }
+        pbuf = tripi_chat_render(c->srv->info.arch, c->tmpl, msgs, out_nm, c->enable_think, &plen);
+        free(msgs);
+        if (c->jresponse_format && pbuf) {
+            pbuf = tripi_tools_apply_response_format(pbuf, &plen, c->jresponse_format);
+        }
+    }
+    if (out_len) *out_len = plen;
+    return pbuf;
+}
+
+static int32_t unified_recall_count_toks(const char *merged_user, size_t merged_len, void *vctx) {
+    UnifiedRecallCountCtx *c = (UnifiedRecallCountCtx *)vctx;
+    char  *saved_s   = c->last_user_jc->v.str.s;
+    size_t saved_len = c->last_user_jc->v.str.len;
+    c->last_user_jc->v.str.s   = (char *)merged_user;
+    c->last_user_jc->v.str.len = merged_len;
+    size_t plen = 0;
+    char *pbuf = server_render_jmsgs_once(c, &plen);
+    c->last_user_jc->v.str.s   = saved_s;
+    c->last_user_jc->v.str.len = saved_len;
     if (!pbuf) return -1;
     int32_t *ids = NULL;
-    int32_t nt = tripi_tok_encode(ctx->tok, pbuf, plen, -1, true, &ids);
+    int32_t nt = tripi_tok_encode(c->tok, pbuf, plen, -1, true, &ids);
     free(ids);
     free(pbuf);
     if (nt <= 0) return -1;
-    return nt + ctx->asst_prefill_toks;
+    return nt + c->asst_prefill_toks;
+}
+
+static TriPiJson *find_last_user_string_content(const TriPiJson *jmsgs) {
+    if (!jmsgs || jmsgs->type != TRIPI_JSON_ARRAY) return NULL;
+    TriPiJson *found = NULL;
+    for (size_t i = 0; i < jmsgs->v.arr.len; i++) {
+        const TriPiJson *m = jmsgs->v.arr.items[i];
+        if (!m || m->type != TRIPI_JSON_OBJECT) continue;
+        const char *role = tripi_json_get_str(m, "role", "");
+        if (strcmp(role, "user") != 0) continue;
+        const TriPiJson *jc = tripi_json_get(m, "content");
+        if (jc && jc->type == TRIPI_JSON_STRING && jc->v.str.len > 0u) {
+            found = (TriPiJson *)jc;
+        }
+    }
+    return found;
+}
+
+static void server_prepare_recall_for_json_msgs(
+    ServerState *srv,
+    const TriPiJson *jmsgs,
+    const TriPiJson *jtools,
+    const TriPiJson *jtool_choice,
+    const TriPiJson *jresponse_format,
+    bool use_tool_prompt,
+    const TriPiToolRoute *route,
+    const char *tmpl,
+    bool enable_think,
+    int32_t max_new,
+    int32_t asst_prefill_toks,
+    bool auto_triggered,
+    TriPiJson **out_target_jc,
+    ServerRecallInjectResult *out
+) {
+    memset(out, 0, sizeof(*out));
+    if (out_target_jc) *out_target_jc = NULL;
+    if (!srv || !srv->recall || !jmsgs) return;
+
+    TriPiJson *last_jc = find_last_user_string_content(jmsgs);
+    if (!last_jc || !last_jc->v.str.s || last_jc->v.str.len == 0u) return;
+
+    out->attempted = true;
+    const TriPiTokenizer *rtok = tripi_engine_tokenizer(srv->eng);
+    UnifiedRecallCountCtx rctx;
+    memset(&rctx, 0, sizeof(rctx));
+    rctx.srv               = srv;
+    rctx.jmsgs             = jmsgs;
+    rctx.last_user_jc      = last_jc;
+    rctx.jtools            = jtools;
+    rctx.jtool_choice      = jtool_choice;
+    rctx.jresponse_format  = jresponse_format;
+    rctx.use_tool_prompt   = use_tool_prompt;
+    if (route) rctx.route  = *route;
+    rctx.tmpl              = tmpl;
+    rctx.enable_think      = enable_think;
+    rctx.tok               = rtok;
+    rctx.asst_prefill_toks = asst_prefill_toks;
+
+    int32_t base_toks = rtok ? unified_recall_count_toks(last_jc->v.str.s, last_jc->v.str.len, &rctx) : 0;
+    int32_t max_prompt_toks = 0;
+    size_t  dyn_max_chars = 0;
+    int32_t avail_toks = tripi_recall_compute_budget(
+        srv->info.tmax, srv->info.effective_context_window,
+        base_toks, max_new, &max_prompt_toks, &dyn_max_chars);
+    if (avail_toks <= 0 || dyn_max_chars == 0u) return;
+
+    TriPiRecallHit *hits = NULL;
+    int nh = 0;
+    double qt0 = tripi_mono_sec();
+    int qrc = tripi_recall_store_query(srv->recall, last_jc->v.str.s, last_jc->v.str.len,
+                                       srv->recall_top_k, true, &hits, &nh);
+    out->query_ms = (tripi_mono_sec() - qt0) * 1e3;
+    pthread_mutex_lock(&srv->stat_mu);
+    srv->recall_queries++;
+    pthread_mutex_unlock(&srv->stat_mu);
+
+    if (qrc != 0 || nh <= 0) {
+        tripi_recall_hits_free(hits, nh);
+        if (auto_triggered) {
+            pthread_mutex_lock(&srv->stat_mu);
+            srv->recall_auto_skips++;
+            pthread_mutex_unlock(&srv->stat_mu);
+        }
+        return;
+    }
+
+    out->top_score = hits[0].relevance_score;
+    double eff_min_score = srv->recall_min_score_explicit
+                         ? srv->recall_min_score
+                         : (auto_triggered ? TRIPI_RECALL_DEFAULT_MIN_SCORE : 0.0);
+    if (eff_min_score > 0.0 && out->top_score < eff_min_score) {
+        tripi_recall_hits_free(hits, nh);
+        if (auto_triggered) {
+            pthread_mutex_lock(&srv->stat_mu);
+            srv->recall_auto_skips++;
+            pthread_mutex_unlock(&srv->stat_mu);
+        }
+        return;
+    }
+
+    if (tripi_recall_pack_user_turn_ex(
+            srv->recall, last_jc->v.str.s, last_jc->v.str.len,
+            hits, nh, dyn_max_chars, max_prompt_toks,
+            unified_recall_count_toks, &rctx, false,
+            &out->merged_user, &out->merged_len,
+            out->sources_csv, sizeof(out->sources_csv)) == 0 && out->merged_user) {
+        out->injected = true;
+        if (out_target_jc) *out_target_jc = last_jc;
+        if (auto_triggered) {
+            pthread_mutex_lock(&srv->stat_mu);
+            srv->recall_auto_injects++;
+            pthread_mutex_unlock(&srv->stat_mu);
+        }
+    } else if (auto_triggered) {
+        pthread_mutex_lock(&srv->stat_mu);
+        srv->recall_auto_skips++;
+        pthread_mutex_unlock(&srv->stat_mu);
+    }
+    tripi_recall_hits_free(hits, nh);
 }
 
 static void handle_completions(ServerState *srv, int fd, const HttpReq *req, bool is_chat) {
@@ -1418,7 +1712,10 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
     bool tool_choice_none         = (jtool_choice && jtool_choice->type == TRIPI_JSON_STRING &&
                                      jtool_choice->v.str.s && strcmp(jtool_choice->v.str.s, "none") == 0);
     bool parse_tools              = (is_chat && has_tools && !tool_choice_none);
-    bool use_recall    = tripi_json_get_bool(j, "use_recall", false);
+    const TriPiJson *juse_rec = tripi_json_get(j, "use_recall");
+    bool use_recall_explicit  = (juse_rec && juse_rec->type == TRIPI_JSON_BOOL);
+    bool use_recall           = use_recall_explicit ? juse_rec->v.b : (srv->recall_auto && srv->recall != NULL);
+    bool recall_auto_trig     = (!use_recall_explicit && use_recall);
     bool include_stats = tripi_json_get_bool(j, "include_tripi_stats", srv->default_include_stats);
     bool pin_ckpt      = tripi_json_get_bool(j, "pin_prefix", false);
     const char *conv_id   = tripi_json_get_str(j, "conversation_id", "");
@@ -1446,7 +1743,8 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
     char *prefix_buf = NULL;
     size_t prefix_str_len = 0;
     char *recall_block = NULL;
-    char *merged_user  = NULL;
+    ServerRecallInjectResult rres;
+    memset(&rres, 0, sizeof(rres));
     const char *tmpl = srv->tmpl_override[0]
                      ? srv->tmpl_override
                      : (srv->info.default_template[0] ? srv->info.default_template : NULL);
@@ -1492,7 +1790,7 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
             }
         }
 
-        if (!has_media && !use_recall) {
+        if (!has_media) {
             const char *top_effort = tripi_json_get_str(j, "reasoning_effort", NULL);
             const TriPiJson *jreas = tripi_json_get(j, "reasoning");
             if (jreas && jreas->type == TRIPI_JSON_OBJECT) {
@@ -1530,20 +1828,40 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
                 }
             }
         }
-        if (!has_media && !use_recall && route.shell != TRIPI_TOOL_SHELL_LEGACY && !tool_choice_none) {
+        if (!has_media && route.shell != TRIPI_TOOL_SHELL_LEGACY && !tool_choice_none) {
             parse_tools = (has_tools || has_tool_msgs);
-        } else if (!has_media && !use_recall) {
+        } else if (!has_media) {
             parse_tools = false;
         }
 
         bool qwen4_special_effort = (route.shell == TRIPI_TOOL_SHELL_QWEN4 &&
                                      strcmp(route.effort, "off") != 0 &&
                                      strcmp(route.effort, "high") != 0);
-        bool use_tool_prompt = (!has_media && !use_recall && route.shell != TRIPI_TOOL_SHELL_LEGACY &&
+        bool use_tool_prompt = (!has_media && route.shell != TRIPI_TOOL_SHELL_LEGACY &&
                                 (route.shell == TRIPI_TOOL_SHELL_QWEN35 ||
                                  route.shell == TRIPI_TOOL_SHELL_GLIMMER || qwen4_special_effort ||
                                  has_tools || has_tool_msgs ||
                                  (jctk && tripi_json_get(jctk, "tool_call_format") != NULL)));
+
+        TriPiJson *recall_jc = NULL;
+        char  *saved_jc_s = NULL;
+        size_t saved_jc_len = 0;
+        if (use_recall && srv->recall && !has_media) {
+            int32_t asst_prefill_toks = 0;
+            const TriPiTokenizer *rtok = tripi_engine_tokenizer(srv->eng);
+            if (asst_prefill && asst_prefill_len > 0 && rtok) {
+                int32_t *ap_ids = NULL;
+                int32_t apt = tripi_tok_encode(rtok, asst_prefill, asst_prefill_len, -1, false, &ap_ids);
+                free(ap_ids);
+                if (apt > 0) asst_prefill_toks = apt;
+            }
+            server_prepare_recall_for_json_msgs(
+                srv, jmsgs, jtools, jtool_choice, jresponse_format,
+                use_tool_prompt, &route, tmpl, enable_think,
+                gp.max_new, asst_prefill_toks, recall_auto_trig,
+                &recall_jc, &rres);
+        }
+
         if (use_tool_prompt) {
             size_t pmsgs = tripi_tools_prefix_msg_count(jmsgs);
             if (route.shell == TRIPI_TOOL_SHELL_GLIMMER) {
@@ -1551,30 +1869,45 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
                     prefix_buf = tripi_tools_render_glimmer(jmsgs, jtools, jtool_choice, jresponse_format,
                                                             route.effort, NULL, false, pmsgs, &prefix_str_len);
                 }
-                prompt_buf = tripi_tools_render_glimmer(jmsgs, jtools, jtool_choice, jresponse_format,
-                                                        route.effort, NULL, true, 0, &prompt_len);
             } else if (route.shell == TRIPI_TOOL_SHELL_QWEN4) {
                 use_qwen4_prompt = true;
                 if (pmsgs > 0) {
                     prefix_buf = tripi_tools_render_qwen4(jmsgs, jtools, jtool_choice, route.format,
                                                           route.effort, false, pmsgs, &prefix_str_len);
                 }
-                prompt_buf = tripi_tools_render_qwen4(jmsgs, jtools, jtool_choice, route.format,
-                                                      route.effort, true, 0, &prompt_len);
             } else if (route.shell == TRIPI_TOOL_SHELL_CHATML) {
                 if (pmsgs > 0) {
                     prefix_buf = tripi_tools_render_json_chatml(jmsgs, jtools, jtool_choice, enable_think,
                                                                 false, pmsgs, &prefix_str_len);
                 }
-                prompt_buf = tripi_tools_render_json_chatml(jmsgs, jtools, jtool_choice, enable_think,
-                                                            true, 0, &prompt_len);
             } else {
                 if (pmsgs > 0) {
                     prefix_buf = tripi_tools_render_qwen35(jmsgs, jtools, jtool_choice,
                                                            enable_think, false, pmsgs, &prefix_str_len);
                 }
+            }
+            if (recall_jc && rres.injected && rres.merged_user) {
+                saved_jc_s   = recall_jc->v.str.s;
+                saved_jc_len = recall_jc->v.str.len;
+                recall_jc->v.str.s   = rres.merged_user;
+                recall_jc->v.str.len = rres.merged_len;
+            }
+            if (route.shell == TRIPI_TOOL_SHELL_GLIMMER) {
+                prompt_buf = tripi_tools_render_glimmer(jmsgs, jtools, jtool_choice, jresponse_format,
+                                                        route.effort, NULL, true, 0, &prompt_len);
+            } else if (route.shell == TRIPI_TOOL_SHELL_QWEN4) {
+                prompt_buf = tripi_tools_render_qwen4(jmsgs, jtools, jtool_choice, route.format,
+                                                      route.effort, true, 0, &prompt_len);
+            } else if (route.shell == TRIPI_TOOL_SHELL_CHATML) {
+                prompt_buf = tripi_tools_render_json_chatml(jmsgs, jtools, jtool_choice, enable_think,
+                                                            true, 0, &prompt_len);
+            } else {
                 prompt_buf = tripi_tools_render_qwen35(jmsgs, jtools, jtool_choice,
                                                        enable_think, true, 0, &prompt_len);
+            }
+            if (recall_jc && saved_jc_s) {
+                recall_jc->v.str.s   = saved_jc_s;
+                recall_jc->v.str.len = saved_jc_len;
             }
             if (jresponse_format && route.shell != TRIPI_TOOL_SHELL_GLIMMER) {
                 if (prefix_buf) prefix_buf = tripi_tools_apply_response_format(prefix_buf, &prefix_str_len, jresponse_format);
@@ -1585,19 +1918,12 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
         TriPiChatMessage *msgs = (TriPiChatMessage *)calloc(nm + 2u, sizeof(TriPiChatMessage));
         int out_nm = 0;
         int last_user_idx = -1;
-        const char *last_user = NULL;
-        size_t last_user_len = 0;
 
         if (has_media) {
             for (int i = 0; i < mprep.n_messages; i++) {
                 const char *role = mprep.text_msgs[i].role ? mprep.text_msgs[i].role : "user";
                 const char *content = mprep.text_msgs[i].content ? mprep.text_msgs[i].content : "";
-                size_t clen = strlen(content);
-                if (strcmp(role, "user") == 0 && clen > 0) {
-                    last_user_idx = out_nm;
-                    last_user     = content;
-                    last_user_len = clen;
-                }
+                if (strcmp(role, "user") == 0 && content[0]) last_user_idx = out_nm;
                 msgs[out_nm].role    = role;
                 msgs[out_nm].content = content;
                 out_nm++;
@@ -1609,62 +1935,20 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
                 const char *role = tripi_json_get_str(m, "role", "user");
                 const TriPiJson *jc = tripi_json_get(m, "content");
                 const char *content = (jc && jc->type == TRIPI_JSON_STRING) ? jc->v.str.s : "";
-                size_t clen = (jc && jc->type == TRIPI_JSON_STRING) ? jc->v.str.len : 0;
-                if (strcmp(role, "user") == 0 && clen > 0) {
-                    last_user_idx = out_nm;
-                    last_user     = content;
-                    last_user_len = clen;
-                }
+                if (strcmp(role, "user") == 0 && content[0]) last_user_idx = out_nm;
                 msgs[out_nm].role    = role;
                 msgs[out_nm].content = content;
                 out_nm++;
             }
         }
 
-        /* Split-Prefix Prompt Ordering:
-         * 1. Stable system -> 2. Stable history -> [Checkpoint Boundary under recall_digest=""]
-         * -> 3. Current retrieved passages (stitched & Corpus-IDF distilled) -> 4. Current user turn -> 5. Assistant marker
-         */
         int stable_prefix_msgs = (last_user_idx > 0) ? last_user_idx : 0;
         if (stable_prefix_msgs > 0 && !has_media) {
             prefix_buf = tripi_chat_render(srv->info.arch, tmpl, msgs, stable_prefix_msgs, false, &prefix_str_len);
         }
-
-        if (use_recall && srv->recall && last_user && last_user_len > 0 && last_user_idx >= 0) {
-            const TriPiTokenizer *rtok = tripi_engine_tokenizer(srv->eng);
-            int32_t asst_prefill_toks = 0;
-            if (asst_prefill && asst_prefill_len > 0 && rtok) {
-                int32_t *ap_ids = NULL;
-                int32_t apt = tripi_tok_encode(rtok, asst_prefill, asst_prefill_len, -1, false, &ap_ids);
-                free(ap_ids);
-                if (apt > 0) asst_prefill_toks = apt;
-            }
-            RecallPromptCountCtx rctx = {
-                srv->info.arch, tmpl, msgs, out_nm, last_user_idx, enable_think, rtok, asst_prefill_toks
-            };
-            int32_t base_toks = rtok ? recall_count_chat_prompt_toks(last_user, last_user_len, &rctx) : 0;
-            int32_t max_prompt_toks = 0;
-            size_t  dyn_max_chars = 0;
-            int32_t avail_recall_toks = tripi_recall_compute_budget(
-                srv->info.tmax, srv->info.effective_context_window,
-                base_toks, gp.max_new, &max_prompt_toks, &dyn_max_chars);
-            if (avail_recall_toks > 0 && dyn_max_chars > 0) {
-                TriPiRecallHit *hits = NULL;
-                int nh = 0;
-                if (tripi_recall_store_query(srv->recall, last_user, last_user_len, srv->recall_top_k, true, &hits, &nh) == 0 && nh > 0) {
-                    size_t merged_len = 0;
-                    if (tripi_recall_pack_user_turn(srv->recall, last_user, last_user_len,
-                                                    hits, nh, dyn_max_chars, max_prompt_toks,
-                                                    recall_count_chat_prompt_toks, &rctx, false,
-                                                    &merged_user, &merged_len) == 0 && merged_user) {
-                        /* Inject AFTER stable system + stable history (at the final user turn!) */
-                        msgs[last_user_idx].content = merged_user;
-                    }
-                    tripi_recall_hits_free(hits, nh);
-                }
-            }
+        if (rres.injected && rres.merged_user && last_user_idx >= 0) {
+            msgs[last_user_idx].content = rres.merged_user;
         }
-
         prompt_buf = tripi_chat_render(srv->info.arch, tmpl, msgs, out_nm, enable_think, &prompt_len);
         free(msgs);
         }
@@ -1708,7 +1992,7 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
     if (!prompt_buf) {
         free(prefix_buf);
         free(recall_block);
-        free(merged_user);
+        free(rres.merged_user);
         tripi_mm_prepared_free(&mprep);
         tripi_json_free(j);
         send_http_error(fd, 500, "Internal Server Error", "failed to render prompt");
@@ -1735,7 +2019,8 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
         free(prompt_buf);
         free(prefix_buf);
         free(recall_block);
-        free(merged_user);
+        free(rres.merged_user);
+        rres.merged_user = NULL;
         if (src != 0) {
             free(prompt_ids);
             free(prompt_embeds);
@@ -1754,7 +2039,8 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
         free(prompt_buf);
         free(prefix_buf);
         free(recall_block);
-        free(merged_user);
+        free(rres.merged_user);
+        rres.merged_user = NULL;
         if (srv->info.family == TRIPI_FAMILY_PIXELLM) {
             if (n_prompt < 0 || n_prompt >= srv->info.tmax) {
                 free(prompt_ids);
@@ -1837,7 +2123,7 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
         int prc = pump_sse_nonblocking(fd, sreq, req_id, srv->model_name, created, is_chat,
                                        include_stats, include_usage, jtools, jresponse_format, seq,
                                        max_tool_calls, parse_tools, enable_think, glimmer_mode,
-                                       &mprep, &st);
+                                       &mprep, &rres, &st);
         bool prefix_hit = tripi_sched_req_was_prefix_hit(sreq);
         (void)prefix_hit;
         tripi_sched_req_release(sreq);
@@ -1985,10 +2271,16 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
                 mprep.vpu_ms, mprep.prep_ms, mprep.encode_ms,
                 mprep.used_vpu ? "true" : "false", mprep.any_cache_hit ? "true" : "false");
         }
+        jb_append_recall_stats(&jb, &rres);
         tripi_jb_putc(&jb, '}');
     }
     tripi_jb_putc(&jb, '}');
-    send_http_json(fd, 200, "OK", jb.buf, jb.len);
+    char extra_hdr[600];
+    extra_hdr[0] = '\0';
+    if (rres.injected && rres.sources_csv[0]) {
+        snprintf(extra_hdr, sizeof(extra_hdr), "X-TriPi-Recall-Sources: %s\r\n", rres.sources_csv);
+    }
+    send_http_json_ex(fd, 200, "OK", extra_hdr[0] ? extra_hdr : NULL, jb.buf, jb.len);
     tripi_jb_free(&jb);
     free(text);
     tripi_mm_prepared_free(&mprep);
@@ -2249,6 +2541,25 @@ static int ollama_be_submit(void *user, const TriPiOllamaGenReq *oreq, TriPiOlla
                                 (route.shell == TRIPI_TOOL_SHELL_QWEN35 ||
                                  route.shell == TRIPI_TOOL_SHELL_GLIMMER ||
                                  has_tools || has_tool_msgs));
+
+        bool o_use_recall = oreq->use_recall_explicit ? oreq->use_recall : (srv->recall_auto && srv->recall != NULL);
+        bool o_auto_trig  = (!oreq->use_recall_explicit && o_use_recall);
+        ServerRecallInjectResult orres;
+        memset(&orres, 0, sizeof(orres));
+        TriPiJson *o_recall_jc = NULL;
+        char  *o_saved_s = NULL;
+        size_t o_saved_len = 0;
+        if (oreq->is_chat && o_use_recall && srv->recall && !has_media) {
+            server_prepare_recall_for_json_msgs(
+                srv, oreq->jmsgs, oreq->jtools, NULL, oreq->jresponse_format,
+                use_tool_prompt, &route, tmpl, enable_think,
+                oreq->gp.max_new, 0, o_auto_trig,
+                &o_recall_jc, &orres);
+            if (orres.injected && orres.sources_csv[0]) {
+                snprintf(out->recall_sources, sizeof(out->recall_sources), "%s", orres.sources_csv);
+            }
+        }
+
         if (use_tool_prompt) {
             size_t pmsgs = tripi_tools_prefix_msg_count(oreq->jmsgs);
             if (route.shell == TRIPI_TOOL_SHELL_GLIMMER) {
@@ -2257,9 +2568,6 @@ static int ollama_be_submit(void *user, const TriPiOllamaGenReq *oreq, TriPiOlla
                                                             oreq->jresponse_format, route.effort,
                                                             NULL, false, pmsgs, &prefix_str_len);
                 }
-                prompt_buf = tripi_tools_render_glimmer(oreq->jmsgs, oreq->jtools, NULL,
-                                                        oreq->jresponse_format, route.effort,
-                                                        NULL, true, 0, &prompt_len);
             } else if (route.shell == TRIPI_TOOL_SHELL_QWEN4) {
                 use_qwen4_prompt = true;
                 if (pmsgs > 0) {
@@ -2267,23 +2575,41 @@ static int ollama_be_submit(void *user, const TriPiOllamaGenReq *oreq, TriPiOlla
                                                           route.format, route.effort,
                                                           false, pmsgs, &prefix_str_len);
                 }
-                prompt_buf = tripi_tools_render_qwen4(oreq->jmsgs, oreq->jtools, NULL,
-                                                      route.format, route.effort,
-                                                      true, 0, &prompt_len);
             } else if (route.shell == TRIPI_TOOL_SHELL_CHATML) {
                 if (pmsgs > 0) {
                     prefix_buf = tripi_tools_render_json_chatml(oreq->jmsgs, oreq->jtools, NULL,
                                                                 enable_think, false, pmsgs, &prefix_str_len);
                 }
-                prompt_buf = tripi_tools_render_json_chatml(oreq->jmsgs, oreq->jtools, NULL,
-                                                            enable_think, true, 0, &prompt_len);
             } else {
                 if (pmsgs > 0) {
                     prefix_buf = tripi_tools_render_qwen35(oreq->jmsgs, oreq->jtools, NULL,
                                                            enable_think, false, pmsgs, &prefix_str_len);
                 }
+            }
+            if (o_recall_jc && orres.injected && orres.merged_user) {
+                o_saved_s   = o_recall_jc->v.str.s;
+                o_saved_len = o_recall_jc->v.str.len;
+                o_recall_jc->v.str.s   = orres.merged_user;
+                o_recall_jc->v.str.len = orres.merged_len;
+            }
+            if (route.shell == TRIPI_TOOL_SHELL_GLIMMER) {
+                prompt_buf = tripi_tools_render_glimmer(oreq->jmsgs, oreq->jtools, NULL,
+                                                        oreq->jresponse_format, route.effort,
+                                                        NULL, true, 0, &prompt_len);
+            } else if (route.shell == TRIPI_TOOL_SHELL_QWEN4) {
+                prompt_buf = tripi_tools_render_qwen4(oreq->jmsgs, oreq->jtools, NULL,
+                                                      route.format, route.effort,
+                                                      true, 0, &prompt_len);
+            } else if (route.shell == TRIPI_TOOL_SHELL_CHATML) {
+                prompt_buf = tripi_tools_render_json_chatml(oreq->jmsgs, oreq->jtools, NULL,
+                                                            enable_think, true, 0, &prompt_len);
+            } else {
                 prompt_buf = tripi_tools_render_qwen35(oreq->jmsgs, oreq->jtools, NULL,
                                                        enable_think, true, 0, &prompt_len);
+            }
+            if (o_recall_jc && o_saved_s) {
+                o_recall_jc->v.str.s   = o_saved_s;
+                o_recall_jc->v.str.len = o_saved_len;
             }
             if (oreq->jresponse_format && route.shell != TRIPI_TOOL_SHELL_GLIMMER) {
                 if (prefix_buf) prefix_buf = tripi_tools_apply_response_format(prefix_buf, &prefix_str_len, oreq->jresponse_format);
@@ -2319,6 +2645,9 @@ static int ollama_be_submit(void *user, const TriPiOllamaGenReq *oreq, TriPiOlla
             if (last_user_idx > 0 && !has_media) {
                 prefix_buf = tripi_chat_render(srv->info.arch, tmpl, msgs, last_user_idx, false, &prefix_str_len);
             }
+            if (orres.injected && orres.merged_user && last_user_idx >= 0) {
+                msgs[last_user_idx].content = orres.merged_user;
+            }
             prompt_buf = tripi_chat_render(srv->info.arch, tmpl, msgs, out_nm, enable_think, &prompt_len);
             free(msgs);
             if (oreq->jresponse_format) {
@@ -2326,6 +2655,7 @@ static int ollama_be_submit(void *user, const TriPiOllamaGenReq *oreq, TriPiOlla
                 if (prompt_buf) prompt_buf = tripi_tools_apply_response_format(prompt_buf, &prompt_len, oreq->jresponse_format);
             }
         }
+        free(orres.merged_user);
 
         const char *const *dstops = tripi_chat_stop_strings(srv->info.arch, tmpl);
         if (dstops) {
@@ -2603,6 +2933,9 @@ static void route_recall_compress(int fd, const TriPiHttpReq *req, void *ctx) {
 static void route_recall_range(int fd, const TriPiHttpReq *req, void *ctx) {
     handle_recall_range((ServerState *)ctx, fd, req);
 }
+static void route_recall_reindex(int fd, const TriPiHttpReq *req, void *ctx) {
+    handle_recall_reindex((ServerState *)ctx, fd, req);
+}
 
 static void server_init_router(ServerState *srv) {
     TriPiHttpTransport tp = server_http_tp(srv->max_body_bytes, srv->api_key[0] ? srv->api_key : NULL);
@@ -2623,6 +2956,7 @@ static void server_init_router(ServerState *srv) {
     tripi_http_router_add(&srv->router, "POST", "/v1/recall/query",       false, route_recall_query,       srv);
     tripi_http_router_add(&srv->router, "POST", "/v1/recall/compress",    false, route_recall_compress,    srv);
     tripi_http_router_add(&srv->router, "POST", "/v1/recall/range",       false, route_recall_range,       srv);
+    tripi_http_router_add(&srv->router, "POST", "/v1/recall/reindex",     false, route_recall_reindex,     srv);
 
     /* Ollama-compatible /api/... endpoints sharing the same port and scheduler */
     TriPiOllamaBackend obe;
@@ -2681,6 +3015,9 @@ static void print_usage(const char *prog) {
         "  --detect-meta <path>       Optional EcoSlop-9B meta.json calibration override\n"
         "  --npu-cache <dir>          Optional Zhouyi V3 NPU pack directory\n"
         "  --recall-dir <dir>         Optional Cortex-A520 MongrelDB recall directory\n"
+        "  --index-dir <path>         Incrementally index directory on startup (enables recall; default DB <path>/.tripi-recall)\n"
+        "  --recall-auto              Auto-inject recall on /v1/chat/completions and /api/chat unless use_recall=false\n"
+        "  --recall-min-score <f>     Minimum relevance score for recall injection (default: 2.5 with --recall-auto, 0.0 explicit)\n"
         "  --recall-overwrite         Clear recall directory on startup\n"
         "  --recall-top-k <n>         Default recall top-K (default: 4)\n"
         "  --recall-embed-dim <n>     Enable HNSW dense recall embeddings (e.g. 128)\n"
@@ -2760,9 +3097,14 @@ int main(int argc, char **argv) {
     const char *api_key    = NULL;
     const char *tmpl       = NULL;
     const char *recall_dir = NULL;
+    const char *index_dir  = NULL;
     bool        recall_ow  = false;
+    bool        recall_auto = false;
+    double      recall_min_score = TRIPI_RECALL_DEFAULT_MIN_SCORE;
+    bool        recall_min_score_explicit = false;
     int         recall_k   = 4;
     int         recall_edim = 0;
+    bool        recall_edim_explicit = false;
     const char *recall_egguf = NULL;
     bool        inc_stats  = false;
     const char *mmproj_path = NULL;
@@ -2828,9 +3170,18 @@ int main(int argc, char **argv) {
         }
         else if (strcmp(a, "--tstream") == 0 && i + 1 < argc) { cfg.tstream_path = argv[++i]; cfg.stream_experts = 1; }
         else if (strcmp(a, "--recall-dir") == 0 && i + 1 < argc) recall_dir = argv[++i];
+        else if (strcmp(a, "--index-dir") == 0 && i + 1 < argc) index_dir = argv[++i];
+        else if (strcmp(a, "--recall-auto") == 0) recall_auto = true;
+        else if (strcmp(a, "--recall-min-score") == 0 && i + 1 < argc) {
+            recall_min_score = strtod(argv[++i], NULL);
+            recall_min_score_explicit = true;
+        }
         else if (strcmp(a, "--recall-overwrite") == 0) recall_ow = true;
         else if (strcmp(a, "--recall-top-k") == 0 && i + 1 < argc) recall_k = atoi(argv[++i]);
-        else if (strcmp(a, "--recall-embed-dim") == 0 && i + 1 < argc) recall_edim = atoi(argv[++i]);
+        else if (strcmp(a, "--recall-embed-dim") == 0 && i + 1 < argc) {
+            recall_edim = atoi(argv[++i]);
+            recall_edim_explicit = true;
+        }
         else if (strcmp(a, "--recall-embed-gguf") == 0 && i + 1 < argc) recall_egguf = argv[++i];
         else if ((strcmp(a, "--max-batch") == 0 || strcmp(a, "-np") == 0) && i + 1 < argc) scfg.max_batch = atoi(argv[++i]);
         else if (strcmp(a, "--max-slots") == 0 && i + 1 < argc) scfg.max_total_slots = atoi(argv[++i]);
@@ -2938,9 +3289,12 @@ int main(int argc, char **argv) {
 
     ServerState srv;
     memset(&srv, 0, sizeof(srv));
-    srv.default_gp            = gp;
-    srv.recall_top_k          = recall_k;
-    srv.default_include_stats = inc_stats;
+    srv.default_gp                = gp;
+    srv.recall_top_k              = recall_k;
+    srv.recall_auto               = recall_auto;
+    srv.recall_min_score          = recall_min_score;
+    srv.recall_min_score_explicit = recall_min_score_explicit;
+    srv.default_include_stats     = inc_stats;
     srv.max_body_bytes        = max_body;
     srv.start_time            = tripi_mono_sec();
     pthread_mutex_init(&srv.stat_mu, NULL);
@@ -3018,12 +3372,47 @@ int main(int argc, char **argv) {
     }
     srv.archive = tripi_tool_archive_create(256u, 32u * 1024u * 1024u, 2400u, 1200u);
 
+    char auto_recall_dir[1100];
+    auto_recall_dir[0] = '\0';
+    if (index_dir && index_dir[0]) {
+        snprintf(srv.recall_index_dir, sizeof(srv.recall_index_dir), "%s", index_dir);
+        size_t il = strlen(srv.recall_index_dir);
+        while (il > 1u && srv.recall_index_dir[il - 1u] == '/') srv.recall_index_dir[--il] = '\0';
+        if (!recall_dir || !recall_dir[0]) {
+            snprintf(auto_recall_dir, sizeof(auto_recall_dir), "%s/.tripi-recall", srv.recall_index_dir);
+            recall_dir = auto_recall_dir;
+        }
+        if (!recall_edim_explicit && recall_edim == 0) recall_edim = 128;
+    }
+
     if (recall_dir && recall_dir[0]) {
         cpu_set_t saved_mask;
         bool has_saved = (pthread_getaffinity_np(pthread_self(), sizeof(saved_mask), &saved_mask) == 0);
         tripi_pin_recall_a520();
         srv.recall = tripi_recall_store_open_ex(recall_dir, NULL, NULL, recall_ow, recall_edim, recall_egguf);
         if (has_saved) (void)pthread_setaffinity_np(pthread_self(), sizeof(saved_mask), &saved_mask);
+        if (srv.recall && srv.recall_index_dir[0]) {
+            TriPiRecallIndexStats ist;
+            memset(&ist, 0, sizeof(ist));
+            if (tripi_recall_store_index_path(
+                    srv.recall, srv.recall_index_dir,
+                    srv.eng ? tripi_engine_tokenizer(srv.eng) : NULL,
+                    srv.eng ? tripi_engine_pld(srv.eng) : NULL,
+                    1200, 200, 1024u * 1024u,
+                    !recall_ow, true, false, &ist) == 0) {
+                fprintf(stderr,
+                    "[tripi-server] indexed %s -> %s (indexed=%llu unchanged=%llu deleted=%llu chunks=%llu edim=%d in %.1f ms)\n",
+                    srv.recall_index_dir, recall_dir,
+                    (unsigned long long)ist.files_indexed,
+                    (unsigned long long)ist.files_unchanged,
+                    (unsigned long long)ist.files_deleted,
+                    (unsigned long long)tripi_recall_store_chunk_count(srv.recall),
+                    tripi_recall_store_embed_dim(srv.recall),
+                    ist.elapsed_ms);
+            } else {
+                fprintf(stderr, "[tripi-server] warning: failed to index --index-dir %s\n", srv.recall_index_dir);
+            }
+        }
         if (!srv.recall) {
             fprintf(stderr, "[tripi-server] warning: failed to open recall store at %s\n", recall_dir);
         }

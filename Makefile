@@ -222,8 +222,8 @@ $(BUILD)/libtripi_engine.so.$(SOVERSION): $(ENGINE_PIC_OBJS) csrc/exports/libtri
 	$(call LINK_SHLIB,$(CFLAGS),csrc/exports/libtripi_engine.map,$(ENGINE_PIC_OBJS),-L$(BUILD) $(RPATH_FLAGS) -ltripi_v2 -ltripi_npu -ldl -lm -pthread)
 
 # ---- Standalone Pure-C binaries ----
-$(BUILD)/tripi-cli: $(OBJ)/tripi_cli.o $(BUILD)/libtripi_engine.so $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_npu.so | $(BUILD)
-	$(CC) $(CFLAGS) $(OBJ)/tripi_cli.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_engine -ltripi_v2 -ltripi_npu -ldl -lm -pthread -o $@
+$(BUILD)/tripi-cli: $(OBJ)/tripi_cli.o $(OBJ)/tripi_recall_plan.o $(BUILD)/libtripi_engine.so $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_npu.so | $(BUILD)
+	$(CC) $(CFLAGS) $(OBJ)/tripi_cli.o $(OBJ)/tripi_recall_plan.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_engine -ltripi_v2 -ltripi_npu -ldl -lm -pthread -o $@
 
 $(BUILD)/tripi-server: $(OBJ)/tripi_server.o $(OBJ)/tripi_server_http.o $(OBJ)/tripi_ollama.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(BUILD)/libtripi_engine.so $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_npu.so | $(BUILD)
 	$(CC) $(CFLAGS) $(OBJ)/tripi_server.o $(OBJ)/tripi_server_http.o $(OBJ)/tripi_ollama.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_engine -ltripi_v2 -ltripi_npu -ldl -lm -pthread -o $@
@@ -358,6 +358,9 @@ test-moe-prune-unit:
 
 test-gauntlet-unit:
 	bash tests/host/test_gauntlet_unit.sh
+
+test-recall-mcp-unit:
+	bash tests/host/test_recall_mcp_unit.sh
 
 # ---- Sanitizer-instrumented build graph (ASan + UBSan) ----
 $(SAN_OBJ)/%.o: csrc/%.c $(SANFLAGS_STAMP) | $(SAN_OBJ)

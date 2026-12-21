@@ -14,7 +14,7 @@ TriPi ships a standalone OpenAI- and Ollama-compatible HTTP/1.1 + SSE/NDJSON ser
 | **`--npu-cache <dir>`** | Heterogeneous Zhouyi V3 NPU + Cortex-A720 execution via `libtripi_npu.so` (`tripi_moe.tnpu`, `tripi_dense27b.tnpu`, `tripi_gemma4_split.tnpu`, `tripi_anima.tnpu`) | Pre-packed NPU weight dir + `.tnpu` bundle |
 | **`--max-batch <1..8>`** | Continuous batching (`TriPiScheduler` in `csrc/tripi_scheduler.c`) with immutable Split-Prefix checkpoints and non-blocking backpressured SSE queues | Supported on MoE/ShortConv/GDN (including SmolSwarm-9B), Qwen4 (`B=1..8`, up to 16 slots), and `pixelLM-10M` (`B=1..64`) |
 | **`--mmproj <path> [--vpu]`** | Still-image (`image_url`) and hardware Linlon VPU video (`video_url`) multimodal VQA via `csrc/tripi_mm.c`, `libtripi_vision.so`, and `libtripi_vpu.so` | Model-matching `mmproj` GGUF (+ `/dev/video0` for `--vpu`) |
-| **`--recall-dir <dir>`** | Persistent Cortex-A520 `MongrelDB v0.70.4` recall (`/v1/recall/{ingest,query,compress,range}`, `"use_recall": true`, optional HNSW via `--recall-embed-dim` / `--recall-embed-gguf`, and L2 Repo-PLD) | `libmongreldb.so` (`v0.70.4`) |
+| **`--recall-dir <dir>` / `--index-dir <path>` / `--recall-auto`** | Persistent Cortex-A520 `MongrelDB v0.70.4` recall (`/v1/recall/{ingest,query,compress,range,reindex}`, incremental updates with tombstones, auto-injection on `/v1/chat/completions` & `/api/chat` with relevance cutoff `--recall-min-score`, `X-TriPi-Recall-Sources` header, tool-calling compatibility, and zero-dependency MCP server `scripts/tripi_recall_mcp.py`) | `libmongreldb.so` (`v0.70.4`) |
 
 ### Launching the server
 
@@ -39,6 +39,9 @@ Supported HTTP endpoints:
 - `POST /v1/recall/query` (microsecond-level FM-index exact substring + Sparse BM25 + Corpus-IDF distillation + optional HNSW hybrid RRF retrieval)
 - `POST /v1/recall/compress` (archives oversized tool outputs in `ToolOutputArchive` and returns a compact preview + handle)
 - `POST /v1/recall/range` (fetches an exact byte/line range from an archived tool output handle)
+- `POST /v1/recall/reindex` (incrementally re-indexes `--index-dir` or an explicit `path`, skipping unchanged files and tombstoning modified/deleted files)
+- **Auto-Recall & Source Transparency:** Pass `--index-dir <repo> --recall-auto` on `tripi-server` (or `--recall-dir <db>` / `--index-dir <repo>` on `tripi-cli`) to auto-inject relevant codebase/doc snippets on `/v1/chat/completions` and Ollama `/api/chat` (works alongside tool calling and `reasoning_effort`, skips casual chat below `--recall-min-score`, and emits `X-TriPi-Recall-Sources` + optional `tripi_stats.recall`).
+- **MCP Server (`scripts/tripi_recall_mcp.py`):** Zero-dependency Python 3 stdlib stdio MCP server exposing `recall_search`, `recall_ingest`, `recall_compress`, `recall_read_range`, and `recall_reindex` to Claude Code, Cline, Codex, OpenCode, and Mindfall (`python3 scripts/tripi_recall_mcp.py --url http://127.0.0.1:8000`).
 - **Ollama-compatible `/api/*` endpoints** (same port and scheduler): `GET /api/version`, `GET /api/tags`, `GET /api/ps`, `POST /api/show`, `POST /api/generate`, `POST /api/chat`, `POST /api/embed`, `POST /api/embeddings` — see [Ollama API Reference](OLLAMA_API.md).
 
 Pass `--api-key <secret>` to enforce Bearer token authentication on all non-health routes. Stop the server cleanly with `SIGINT` or `SIGTERM` (`RC=0`, interrupts blocked HTTP reads and slow SSE drains cleanly). See [Quick Start](QUICKSTART.md) for `curl` examples.
@@ -66,14 +69,37 @@ Pi and pi-swarm use `/v1/chat/completions` (`api: "openai-completions"`). `logpr
 - **Consistent stop-string matching:** Direct generation, single-stream scheduled requests, continuous-batch requests, and requests migrated mid-stream share one request-scoped matcher (`csrc/tripi_stop_match.c`). A request stops on the first complete occurrence of any configured stop string anywhere in decoded UTF-8 bytes, including mid-piece and across token boundaries, retaining at most `max_stop_len - 1` bytes between pieces (with zero allocation or scanning when no stop strings are active). The matching piece is withheld from streaming callbacks and SSE chunks; non-streaming JSON completions decode the recorded generated token IDs.
 - **Exclusive Mali-G720 vision barrier:** Multimodal requests wait for the scheduler to drain before running ViT projections on Mali-G720, preventing concurrent Vulkan contention with GPU LM heads.
 
-### Offline repository indexer (`build/tripi-index`) & Token-Budgeted Recall (`v1.12.2`)
+### Offline repository indexer (`build/tripi-index`), Auto-Recall & Stdio MCP (`scripts/tripi_recall_mcp.py`)
 
-Index an entire repository or document tree directly into a Cortex-A520 `MongrelDB v0.70.4` store (with optional HNSW embeddings and Repo-PLD tokenization) before starting `build/tripi-server`. When `--recall-db` is active, `tripi-server` restores retrieval rank (`best_rank`, `hit_count`) after coordinate stitching, packs spans under strict rank-weighted harmonic budgets (`<= max_chars` guaranteed, non-aborting line picker), budgets recall tokens against `min(tmax, effective_context_window) - base_prompt_tokens - gen_headroom` verified with `tripi_tok_encode` (preventing recall-induced HTTP 400 overflows), and bounds the raw-hits fallback while preserving the split-prefix checkpoint boundary (`recall_digest=""`). Run `bash scripts/run_agent_gauntlet.sh --recall-eval` to benchmark retrieval quality.
+Index an entire repository or document tree directly into a Cortex-A520 `MongrelDB v0.70.4` store (`TRM1` v2 checksummed sidecar persisting DF tables, chunk coordinates, file manifest, and tombstones) either offline via `build/tripi-index` or automatically on server startup via `--index-dir <path>` (deferred bulk flush indexes `172` C files / `7,720` chunks with `embed_dim=128` in `6.61 s` on CIX P1, and incremental `POST /v1/recall/reindex` skips `172` unchanged files in `4.50 ms`):
 
 ```bash
+# Offline build and incremental refresh
 ./build/tripi-index --out ~/.cache/tripi/recall_db --overwrite \
-  --embed-dim 128 --model /path/to/model.gguf \
-  /path/to/repo
+  --embed-dim 128 --model /path/to/model.gguf /path/to/repo
+./build/tripi-index --out ~/.cache/tripi/recall_db --update /path/to/repo
+
+# One-flag server startup with automatic relevance-gated recall (OpenAI + Ollama + tool calling)
+./build/tripi-server -m /path/to/model.gguf --index-dir /path/to/repo --recall-auto \
+  --host 127.0.0.1 --port 8000
+
+# Trigger incremental re-index after edits (tombstones modified/deleted files)
+curl -s http://127.0.0.1:8000/v1/recall/reindex -H 'Content-Type: application/json' -d '{}'
+```
+
+When recall is active (`--recall-dir` / `--index-dir` with `--recall-auto` or per-request `"use_recall": true`), `tripi-server` decomposes identifier sub-tokens (`snake_case`, `CamelCase`, `UTF-8`), fuses FM-index + Sparse BM25 + HNSW candidates with multi-signal re-ranking and a casual-chat relevance cutoff (`--recall-min-score`, default `2.5`), restores post-stitch retrieval rank (`best_rank`, `hit_count`), packs spans under strict rank-weighted harmonic budgets (`<= max_chars` guaranteed, non-aborting line picker), budgets recall tokens against `min(tmax, effective_context_window) - base_prompt_tokens - gen_headroom` verified with `tripi_tok_encode` (preventing recall-induced HTTP 400 overflows), preserves the split-prefix checkpoint boundary (`recall_digest=""`), works alongside OpenAI/Ollama tool calling and `reasoning_effort`, and exposes injected sources via `X-TriPi-Recall-Sources` (`Access-Control-Expose-Headers`) and `tripi_stats.recall`. On live CIX P1 `scripts/run_agent_gauntlet.sh --recall-eval` (`SmolSwarm-9B + NPU`, `--tmax 2048`), this achieves **`100%` `recall_at_k`**, **`100%` `span_coverage`**, **`100%` HTTP 200**, and **`66.7%` `task_pass_rate`** (`2/3`).
+
+Drop-in MCP client config for Claude Code, Cline, Codex, OpenCode, or Mindfall (exposes `recall_search`, `recall_ingest`, `recall_compress`, `recall_read_range`, `recall_reindex` using Python 3 stdlib only):
+
+```json
+{
+  "mcpServers": {
+    "tripi-recall": {
+      "command": "python3",
+      "args": ["/path/to/tripi/scripts/tripi_recall_mcp.py", "--url", "http://127.0.0.1:8000"]
+    }
+  }
+}
 ```
 
 ## Four-accelerator vision pipeline
@@ -138,6 +164,6 @@ Runtime Vulkan 1.4 capability discovery (`Mali-G720 MC10`, `panvk`, `subgroup_si
 
 - [`csrc/`](../csrc/): C11 stack: shared libraries (`libtripi_v2.so`, `libtripi_v4.so`, `libtripi_npu.so`, `libtripi_cix.so`, `libtripi_vision.so`, `libtripi_vpu.so`, `libtripi_recall.so`) and standalone binaries (`tripi-cli`, `tripi-server`, `tripi-index`, `tripi-pack-stream`, `tripi-pack-npu`, `tripi-build-tnpu`, `tripi-test`, `tripi-bench`).
 - [`shaders/`](../shaders/): GLSL compute shaders compiled by `Makefile` (`glslc` -> Vulkan 1.3 SPIR-V) for Mali-G720 Valhall LM heads, Split-K FP16/Q8_0 attention, shared-expert SwiGLU FFN, cooperative GEMMs, and BF16/INT8 vision projections.
-- [`scripts/`](../scripts/): Bash installer ([`install.sh`](../scripts/install.sh)), peak clock manager ([`perf_mode.sh`](../scripts/perf_mode.sh)), and remote sync helper ([`sync_build.sh`](../scripts/sync_build.sh)).
+- [`scripts/`](../scripts/): Bash installer ([`install.sh`](../scripts/install.sh)), peak clock manager ([`perf_mode.sh`](../scripts/perf_mode.sh)), remote sync helper ([`sync_build.sh`](../scripts/sync_build.sh)), agentic gauntlet ([`run_agent_gauntlet.sh`](../scripts/run_agent_gauntlet.sh)), PanVK Split-K probe ([`run_panvk_splitk_probe.sh`](../scripts/run_panvk_splitk_probe.sh)), and zero-dependency stdio MCP recall server ([`tripi_recall_mcp.py`](../scripts/tripi_recall_mcp.py)).
 - [`driver/`](../driver/): Mainline Linux 6.19 Zhouyi V3 DT patch ([`sky1-zhouyi-6.19-dt.patch`](../driver/sky1-zhouyi-6.19-dt.patch)) and reload helper ([`reload_npu_driver.sh`](../driver/reload_npu_driver.sh)).
 - [`bench/`](../bench/): Reproducible ARM64 JSON scoreboards and subsystem telemetry.

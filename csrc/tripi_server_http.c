@@ -75,26 +75,45 @@ int tripi_http_send_all(const TriPiHttpTransport *tp, int fd, const void *buf, s
     return 0;
 }
 
-void tripi_http_send_text(const TriPiHttpTransport *tp, int fd, int status,
-                          const char *status_text, const char *content_type,
-                          const char *body, size_t body_len) {
-    char hdr[512];
+void tripi_http_send_text_ex(const TriPiHttpTransport *tp, int fd, int status,
+                             const char *status_text, const char *content_type,
+                             const char *extra_headers,
+                             const char *body, size_t body_len) {
+    char hdr[1536];
+    const char *eh = (extra_headers && extra_headers[0]) ? extra_headers : "";
+    const char *expose = eh[0] ? "Access-Control-Expose-Headers: X-TriPi-Recall-Sources\r\n" : "";
     int hl = snprintf(hdr, sizeof(hdr),
         "HTTP/1.1 %d %s\r\n"
         "Content-Type: %s\r\n"
         "Content-Length: %zu\r\n"
         "Access-Control-Allow-Origin: *\r\n"
         "Access-Control-Allow-Headers: Authorization, Content-Type, X-Tenant-Id\r\n"
+        "%s%s"
         "Connection: close\r\n\r\n",
-        status, status_text, content_type, body_len);
-    if (hl > 0) (void)tripi_http_send_all(tp, fd, hdr, (size_t)hl);
+        status, status_text, content_type, body_len, expose, eh);
+    if (hl > 0) {
+        size_t hlen = ((size_t)hl < sizeof(hdr)) ? (size_t)hl : (sizeof(hdr) - 1u);
+        (void)tripi_http_send_all(tp, fd, hdr, hlen);
+    }
     if (body && body_len > 0) (void)tripi_http_send_all(tp, fd, body, body_len);
+}
+
+void tripi_http_send_text(const TriPiHttpTransport *tp, int fd, int status,
+                          const char *status_text, const char *content_type,
+                          const char *body, size_t body_len) {
+    tripi_http_send_text_ex(tp, fd, status, status_text, content_type, NULL, body, body_len);
+}
+
+void tripi_http_send_json_ex(const TriPiHttpTransport *tp, int fd, int status,
+                             const char *status_text, const char *extra_headers,
+                             const char *body, size_t body_len) {
+    tripi_http_send_text_ex(tp, fd, status, status_text, "application/json; charset=utf-8",
+                            extra_headers, body, body_len);
 }
 
 void tripi_http_send_json(const TriPiHttpTransport *tp, int fd, int status,
                           const char *status_text, const char *body, size_t body_len) {
-    tripi_http_send_text(tp, fd, status, status_text, "application/json; charset=utf-8",
-                         body, body_len);
+    tripi_http_send_json_ex(tp, fd, status, status_text, NULL, body, body_len);
 }
 
 void tripi_http_send_openai_error(const TriPiHttpTransport *tp, int fd, int status,

@@ -65,6 +65,8 @@ typedef struct {
     int              n_custom_stops;
     char             tenant_hdr[64];
     char             auth[320];
+    bool             use_recall_explicit;
+    bool             use_recall;
 } TriPiOllamaGenReq;
 
 typedef struct {
@@ -73,6 +75,7 @@ typedef struct {
     bool      glimmer_mode;
     bool      starts_in_think;
     uint64_t  req_seq;
+    char      recall_sources[512];
 } TriPiOllamaSubmitOut;
 
 typedef struct {

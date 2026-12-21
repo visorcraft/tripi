@@ -26,133 +26,10 @@
 #include "tripi_v2.h"
 #include "tripi_version.h"
 
-typedef struct {
-    TriPiRecallStore     *store;
-    const TriPiTokenizer *tok;
-    int                   chunk_chars;
-    int                   overlap_chars;
-    size_t                max_file_bytes;
-    uint64_t              files_scanned;
-    uint64_t              files_indexed;
-    uint64_t              files_skipped;
-    uint64_t              chunks_indexed;
-    uint64_t              bytes_indexed;
-    bool                  verbose;
-} IndexCtx;
-
 static double mono_sec(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
-}
-
-static bool dir_should_skip(const char *name) {
-    static const char *SKIP[] = {
-        ".", "..", ".git", ".hg", ".svn", "build", "vendor", "node_modules",
-        "__pycache__", ".venv", "venv", "dist", "target", ".cache", ".pytest_cache"
-    };
-    for (size_t i = 0; i < sizeof(SKIP) / sizeof(SKIP[0]); i++) {
-        if (strcmp(name, SKIP[i]) == 0) return true;
-    }
-    return false;
-}
-
-static bool ext_is_binary(const char *path) {
-    const char *dot = strrchr(path, '.');
-    if (!dot) return false;
-    static const char *BIN[] = {
-        ".o", ".a", ".so", ".dylib", ".dll", ".exe", ".spv", ".gguf", ".bin",
-        ".tnpu", ".tstream", ".ttrans", ".safetensors", ".pt", ".pth", ".onnx",
-        ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico", ".pdf",
-        ".mp4", ".mkv", ".mov", ".avi", ".webm", ".ivf", ".h264", ".h265", ".hevc",
-        ".mp3", ".wav", ".flac", ".ogg", ".zip", ".tar", ".gz", ".bz2", ".xz", ".zst",
-        ".7z", ".wasm", ".pyc", ".class", ".jar", ".sqlite", ".db", ".mdb", ".npz"
-    };
-    for (size_t i = 0; i < sizeof(BIN) / sizeof(BIN[0]); i++) {
-        if (strcasecmp(dot, BIN[i]) == 0) return true;
-    }
-    return false;
-}
-
-static bool buf_looks_binary(const uint8_t *buf, size_t len) {
-    size_t check = (len < 4096u) ? len : 4096u;
-    size_t ctrl = 0;
-    for (size_t i = 0; i < check; i++) {
-        uint8_t c = buf[i];
-        if (c == 0) return true;
-        if (c < 0x09u || (c > 0x0Du && c < 0x20u)) ctrl++;
-    }
-    return (check > 64u && ctrl * 10u > check);
-}
-
-static void index_one_file(IndexCtx *ctx, const char *full_path, const char *rel_path) {
-    ctx->files_scanned++;
-    if (ext_is_binary(full_path)) { ctx->files_skipped++; return; }
-
-    struct stat st;
-    if (stat(full_path, &st) != 0 || !S_ISREG(st.st_mode)) { ctx->files_skipped++; return; }
-    if (st.st_size <= 0 || (size_t)st.st_size > ctx->max_file_bytes) { ctx->files_skipped++; return; }
-
-    FILE *fp = fopen(full_path, "rb");
-    if (!fp) { ctx->files_skipped++; return; }
-    size_t fsz = (size_t)st.st_size;
-    char *buf = (char *)malloc(fsz + 1u);
-    if (!buf) { fclose(fp); ctx->files_skipped++; return; }
-    size_t nr = fread(buf, 1, fsz, fp);
-    fclose(fp);
-    if (nr == 0) { free(buf); ctx->files_skipped++; return; }
-    buf[nr] = '\0';
-
-    if (buf_looks_binary((const uint8_t *)buf, nr)) {
-        free(buf);
-        ctx->files_skipped++;
-        return;
-    }
-
-    int nc = tripi_recall_store_ingest(
-        ctx->store, rel_path, buf, nr, ctx->tok, NULL,
-        ctx->chunk_chars, ctx->overlap_chars);
-    free(buf);
-    if (nc > 0) {
-        ctx->files_indexed++;
-        ctx->chunks_indexed += (uint64_t)nc;
-        ctx->bytes_indexed  += (uint64_t)nr;
-        if (ctx->verbose) {
-            fprintf(stderr, "[tripi-index] %s (%zu bytes -> %d chunks)\n", rel_path, nr, nc);
-        }
-    } else {
-        ctx->files_skipped++;
-    }
-}
-
-static void walk_dir(IndexCtx *ctx, const char *root, const char *sub) {
-    char dir_path[2048];
-    if (sub && sub[0]) snprintf(dir_path, sizeof(dir_path), "%s/%s", root, sub);
-    else               snprintf(dir_path, sizeof(dir_path), "%s", root);
-
-    DIR *d = opendir(dir_path);
-    if (!d) return;
-    struct dirent *ent;
-    while ((ent = readdir(d)) != NULL) {
-        if (dir_should_skip(ent->d_name)) continue;
-        char full[2400], rel[1400];
-        int fl = snprintf(full, sizeof(full), "%s/%s", dir_path, ent->d_name);
-        if (fl <= 0 || (size_t)fl >= sizeof(full)) continue;
-        int rl = (sub && sub[0])
-               ? snprintf(rel, sizeof(rel), "%s/%s", sub, ent->d_name)
-               : snprintf(rel, sizeof(rel), "%s", ent->d_name);
-        if (rl <= 0 || (size_t)rl >= sizeof(rel)) continue;
-
-        struct stat st;
-        if (lstat(full, &st) != 0) continue;
-        if (S_ISLNK(st.st_mode)) continue;
-        if (S_ISDIR(st.st_mode)) {
-            walk_dir(ctx, root, rel);
-        } else if (S_ISREG(st.st_mode)) {
-            index_one_file(ctx, full, rel);
-        }
-    }
-    closedir(d);
 }
 
 static void print_usage(const char *prog) {
@@ -161,6 +38,7 @@ static void print_usage(const char *prog) {
         "  --out <db_dir>            Output MongrelDB v0.70.4 recall store directory (required)\n"
         "  --dir <path>              Directory or file to index (repeatable or positional)\n"
         "  --overwrite               Clear output directory before indexing\n"
+        "  --update                  Incremental update (skip unchanged files, tombstone modified/deleted)\n"
         "  --chunk-chars <n>         Chunk size in bytes/chars (default: 1200)\n"
         "  --overlap-chars <n>       Chunk overlap (default: 200)\n"
         "  --max-file-kb <n>         Skip files larger than this KiB limit (default: 1024)\n"
@@ -187,6 +65,7 @@ int main(int argc, char **argv) {
     const char *model_path  = NULL;
     const char *embed_gguf  = NULL;
     bool        overwrite   = false;
+    bool        incremental = false;
     bool        json_out    = false;
     bool        verbose     = false;
     int         chunk_chars = 1200;
@@ -209,6 +88,7 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--overlap-chars") == 0 && i + 1 < argc) overlap = atoi(argv[++i]);
         else if (strcmp(a, "--max-file-kb") == 0 && i + 1 < argc) max_kb = atoi(argv[++i]);
         else if (strcmp(a, "--overwrite") == 0) overwrite = true;
+        else if (strcmp(a, "--update") == 0) incremental = true;
         else if (strcmp(a, "--json") == 0) json_out = true;
         else if (strcmp(a, "-v") == 0 || strcmp(a, "--verbose") == 0) verbose = true;
         else if (strcmp(a, "-V") == 0 || strcmp(a, "--version") == 0) {
@@ -242,28 +122,27 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    IndexCtx ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.store          = store;
-    ctx.tok            = tok;
-    ctx.chunk_chars    = chunk_chars;
-    ctx.overlap_chars  = overlap;
-    ctx.max_file_bytes = (size_t)(max_kb > 0 ? max_kb : 1024) * 1024u;
-    ctx.verbose        = verbose;
+    TriPiRecallIndexStats tot;
+    memset(&tot, 0, sizeof(tot));
+    size_t max_bytes = (size_t)(max_kb > 0 ? max_kb : 1024) * 1024u;
+    bool prune = incremental && (n_inputs == 1);
 
     double t0 = mono_sec();
     for (int i = 0; i < n_inputs; i++) {
-        struct stat st;
-        if (stat(inputs[i], &st) != 0) {
-            fprintf(stderr, "[tripi-index] warning: cannot stat %s: %s\n", inputs[i], strerror(errno));
+        TriPiRecallIndexStats st_one;
+        if (tripi_recall_store_index_path(store, inputs[i], tok, NULL,
+                                          chunk_chars, overlap, max_bytes,
+                                          incremental && !overwrite, prune, verbose, &st_one) != 0) {
+            fprintf(stderr, "[tripi-index] warning: cannot index %s: %s\n", inputs[i], strerror(errno));
             continue;
         }
-        if (S_ISDIR(st.st_mode)) {
-            walk_dir(&ctx, inputs[i], "");
-        } else if (S_ISREG(st.st_mode)) {
-            const char *base = strrchr(inputs[i], '/');
-            index_one_file(&ctx, inputs[i], base ? base + 1 : inputs[i]);
-        }
+        tot.files_scanned   += st_one.files_scanned;
+        tot.files_indexed   += st_one.files_indexed;
+        tot.files_unchanged += st_one.files_unchanged;
+        tot.files_deleted   += st_one.files_deleted;
+        tot.files_skipped   += st_one.files_skipped;
+        tot.chunks_indexed  += st_one.chunks_indexed;
+        tot.bytes_indexed   += st_one.bytes_indexed;
     }
     double dt_ms = (mono_sec() - t0) * 1e3;
     uint64_t total_chunks = tripi_recall_store_chunk_count(store);
@@ -275,23 +154,28 @@ int main(int argc, char **argv) {
         tripi_jb_puts(&jb, "{\"status\":\"ok\",\"out_dir\":");
         tripi_jb_cstr(&jb, out_dir);
         tripi_jb_printf(&jb,
-            ",\"files_scanned\":%llu,\"files_indexed\":%llu,\"files_skipped\":%llu"
+            ",\"files_scanned\":%llu,\"files_indexed\":%llu,\"files_unchanged\":%llu"
+            ",\"files_deleted\":%llu,\"files_skipped\":%llu"
             ",\"bytes_indexed\":%llu,\"chunks_indexed\":%llu,\"total_chunks\":%llu"
             ",\"embed_dim\":%d,\"elapsed_ms\":%.2f}\n",
-            (unsigned long long)ctx.files_scanned,
-            (unsigned long long)ctx.files_indexed,
-            (unsigned long long)ctx.files_skipped,
-            (unsigned long long)ctx.bytes_indexed,
-            (unsigned long long)ctx.chunks_indexed,
+            (unsigned long long)tot.files_scanned,
+            (unsigned long long)tot.files_indexed,
+            (unsigned long long)tot.files_unchanged,
+            (unsigned long long)tot.files_deleted,
+            (unsigned long long)tot.files_skipped,
+            (unsigned long long)tot.bytes_indexed,
+            (unsigned long long)tot.chunks_indexed,
             (unsigned long long)total_chunks,
             active_edim, dt_ms);
         fputs(jb.buf, stdout);
         tripi_jb_free(&jb);
     } else {
-        printf("tripi-index: indexed %llu files (%llu bytes -> %llu chunks, total=%llu, embed_dim=%d) in %.2f ms\n",
-               (unsigned long long)ctx.files_indexed,
-               (unsigned long long)ctx.bytes_indexed,
-               (unsigned long long)ctx.chunks_indexed,
+        printf("tripi-index: indexed %llu files, unchanged %llu, deleted %llu (%llu bytes -> %llu chunks, total=%llu, embed_dim=%d) in %.2f ms\n",
+               (unsigned long long)tot.files_indexed,
+               (unsigned long long)tot.files_unchanged,
+               (unsigned long long)tot.files_deleted,
+               (unsigned long long)tot.bytes_indexed,
+               (unsigned long long)tot.chunks_indexed,
                (unsigned long long)total_chunks,
                active_edim, dt_ms);
     }

@@ -31,6 +31,7 @@
 #include "tripi_json.h"
 #include "tripi_mm.h"
 #include "tripi_png.h"
+#include "tripi_recall_plan.h"
 #include "tripi_tokenizer.h"
 #include "tripi_version.h"
 
@@ -131,6 +132,10 @@ static void print_usage(const char *prog) {
         "  --io-backend <0..3>        0=io_uring_direct, 1=pread_direct, 2=pread_buf, 3=mmap\n"
         "  --prefetch-mode <0|1|2|4>  NVMe prefetch mode (default: 0)\n"
         "  --ple-cache-mb <n>         PLE row cache size in MiB (default: 0)\n"
+        "  --recall-dir <dir>         Optional Cortex-A520 MongrelDB recall directory\n"
+        "  --index-dir <path>         Incrementally index directory into recall store before querying\n"
+        "  --recall-top-k <n>         Recall top-K hits (default: 4)\n"
+        "  --recall-min-score <f>     Minimum relevance score for recall injection (default: 0.0)\n"
         "\n"
         "Prompt & Generation Options:\n"
         "  -p, --prompt <text>        Prompt text\n"
@@ -335,6 +340,10 @@ int main(int argc, char **argv) {
     const char *image_backend = "auto";
     const char *detect_heads  = NULL;
     const char *detect_meta   = NULL;
+    const char *recall_dir    = NULL;
+    const char *index_dir     = NULL;
+    int         recall_top_k  = 4;
+    double      recall_min_sc = 0.0;
     char        lora_path_bufs[TRIPI_MAX_LORAS][1024];
     TriPiAnimaGenConfig acfg;
     tripi_anima_config_default(&acfg);
@@ -393,6 +402,14 @@ int main(int argc, char **argv) {
             detect_heads = argv[++i];
         } else if (strcmp(a, "--detect-meta") == 0 && i + 1 < argc) {
             detect_meta = argv[++i];
+        } else if (strcmp(a, "--recall-dir") == 0 && i + 1 < argc) {
+            recall_dir = argv[++i];
+        } else if (strcmp(a, "--index-dir") == 0 && i + 1 < argc) {
+            index_dir = argv[++i];
+        } else if (strcmp(a, "--recall-top-k") == 0 && i + 1 < argc) {
+            recall_top_k = atoi(argv[++i]);
+        } else if (strcmp(a, "--recall-min-score") == 0 && i + 1 < argc) {
+            recall_min_sc = strtod(argv[++i], NULL);
         } else if (strcmp(a, "--draft-heads") == 0 && i + 1 < argc) {
             cfg.draft_heads_path = argv[++i];
             gp.use_zaya_sf = true;
@@ -826,6 +843,66 @@ int main(int argc, char **argv) {
 
     const TriPiTokenizer *tok = tripi_engine_tokenizer(eng);
 
+    char *recall_merged = NULL;
+    char  recall_sources[512];
+    recall_sources[0] = '\0';
+    if ((recall_dir && recall_dir[0]) || (index_dir && index_dir[0])) {
+        char auto_rdb[1100];
+        const char *eff_rdb = recall_dir;
+        int init_edim = 0;
+        if (index_dir && index_dir[0] && (!eff_rdb || !eff_rdb[0])) {
+            char clean_idx[1024];
+            snprintf(clean_idx, sizeof(clean_idx), "%s", index_dir);
+            size_t il = strlen(clean_idx);
+            while (il > 1u && clean_idx[il - 1u] == '/') clean_idx[--il] = '\0';
+            snprintf(auto_rdb, sizeof(auto_rdb), "%s/.tripi-recall", clean_idx);
+            eff_rdb = auto_rdb;
+            init_edim = 128;
+        }
+        TriPiRecallStore *rs = tripi_recall_store_open_ex(eff_rdb, NULL, NULL, false, init_edim, NULL);
+        if (rs) {
+            if (index_dir && index_dir[0]) {
+                TriPiRecallIndexStats ist;
+                (void)tripi_recall_store_index_path(rs, index_dir, tok, tripi_engine_pld(eng),
+                                                    1200, 200, 1024u * 1024u, true, true, false, &ist);
+            }
+            int32_t *base_ids = NULL;
+            int32_t base_toks = tripi_tok_encode(tok, prompt, prompt_len, add_bos, true, &base_ids);
+            free(base_ids);
+            if (base_toks < 1) base_toks = (int32_t)(prompt_len / 4u + 1u);
+            int32_t max_prompt_toks = 0;
+            size_t  dyn_max_chars = 0;
+            int32_t avail_toks = tripi_recall_compute_budget(
+                info.tmax, info.effective_context_window, base_toks, gp.max_new,
+                &max_prompt_toks, &dyn_max_chars);
+            if (avail_toks > 0 && dyn_max_chars > 0u) {
+                TriPiRecallHit *hits = NULL;
+                int nh = 0;
+                if (tripi_recall_store_query(rs, prompt, prompt_len, recall_top_k, true, &hits, &nh) == 0 && nh > 0) {
+                    if (recall_min_sc <= 0.0 || hits[0].relevance_score >= recall_min_sc) {
+                        size_t mlen = 0;
+                        if (tripi_recall_pack_user_turn_ex(rs, prompt, prompt_len, hits, nh,
+                                                           dyn_max_chars, max_prompt_toks,
+                                                           NULL, NULL, false,
+                                                           &recall_merged, &mlen,
+                                                           recall_sources, sizeof(recall_sources)) == 0 &&
+                            recall_merged) {
+                            prompt = recall_merged;
+                            prompt_len = mlen;
+                            if (!quiet && recall_sources[0]) {
+                                fprintf(stderr, "[tripi-cli] recall sources: %s\n", recall_sources);
+                            }
+                        }
+                    }
+                    tripi_recall_hits_free(hits, nh);
+                }
+            }
+            tripi_recall_store_close(rs);
+        } else {
+            fprintf(stderr, "[tripi-cli] warning: failed to open recall store at %s\n", eff_rdb ? eff_rdb : "");
+        }
+    }
+
     char *rendered = NULL;
     const char *final_prompt = prompt;
     size_t final_len = prompt_len;
@@ -939,6 +1016,8 @@ int main(int argc, char **argv) {
         }
         n_prompt = tripi_tok_encode(tok, final_prompt, final_len, add_bos, true, &prompt_ids);
     }
+    free(recall_merged);
+    recall_merged = NULL;
     double tok_us = (mono_sec() - t_tok0) * 1e6;
     if ((info.family == TRIPI_FAMILY_PIXELLM) ? (n_prompt < 0 || n_prompt >= info.tmax) : (n_prompt <= 0)) {
         fprintf(stderr, "error: prompt tokenization produced %d %s (max %d)\n",

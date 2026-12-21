@@ -448,6 +448,56 @@ int test_scheduler_sse_recall_6(void) {
                 (nh >= 2 && strstr(hits[1].doc_id, "csrc_utf8_helper.c") != NULL)),
                "NL sub-token sparse+HNSW recall miss (nh=%d top0=%s)", nh, nh >= 1 ? hits[0].doc_id : "");
         tripi_recall_hits_free(hits, nh);
+        /* Incremental indexing & tombstone verification (TRM1 v2 sidecar) */
+        TriPiRecallIndexStats ist;
+        memset(&ist, 0, sizeof(ist));
+        EXPECT(tripi_recall_store_index_path(irs, src_dir, NULL, NULL, 1200, 200, 1024u * 1024u,
+                                             true, true, false, &ist) == 0 &&
+               ist.files_unchanged == 3 && ist.files_indexed == 0 && ist.files_deleted == 0,
+               "unchanged incremental index expected 3 unchanged / 0 indexed (got unch=%llu idx=%llu del=%llu)",
+               (unsigned long long)ist.files_unchanged, (unsigned long long)ist.files_indexed,
+               (unsigned long long)ist.files_deleted);
+
+        /* Modify kernel_notes.md -> must tombstone old key & index new key */
+        snprintf(fpath, sizeof(fpath), "%s/kernel_notes.md", src_dir);
+        fp = fopen(fpath, "wb");
+        EXPECT(fp != NULL, "rewrite kernel_notes.md");
+        fprintf(fp, "# Notes v2\nThe updated Zhouyi V3 scheduler key is ZV3_UPDATED_999.\n");
+        fclose(fp);
+        EXPECT(tripi_recall_store_index_path(irs, src_dir, NULL, NULL, 1200, 200, 1024u * 1024u,
+                                             true, true, false, &ist) == 0 &&
+               ist.files_indexed == 1 && ist.files_unchanged == 2,
+               "modified incremental index expected 1 indexed / 2 unchanged (got idx=%llu unch=%llu)",
+               (unsigned long long)ist.files_indexed, (unsigned long long)ist.files_unchanged);
+        /* Old tombstoned key must NOT be returned; new key must be returned */
+        EXPECT(tripi_recall_store_query(irs, "ZV3_INDEX_OK_616", 16, 2, true, &hits, &nh) == 0 && nh == 0,
+               "tombstoned key ZV3_INDEX_OK_616 should not appear (nh=%d)", nh);
+        tripi_recall_hits_free(hits, nh);
+        EXPECT(tripi_recall_store_query(irs, "ZV3_UPDATED_999", 15, 2, true, &hits, &nh) == 0 && nh >= 1 &&
+               strstr(hits[0].doc_id, "kernel_notes.md") != NULL &&
+               hits[0].relevance_score >= TRIPI_RECALL_DEFAULT_MIN_SCORE,
+               "updated key ZV3_UPDATED_999 miss (nh=%d score=%.2f)", nh, nh >= 1 ? hits[0].relevance_score : 0.0);
+        tripi_recall_hits_free(hits, nh);
+
+        /* Delete aaa_caller.c -> prune_missing must tombstone it & persist across reopen */
+        snprintf(fpath, sizeof(fpath), "%s/aaa_caller.c", src_dir);
+        unlink(fpath);
+        EXPECT(tripi_recall_store_index_path(irs, src_dir, NULL, NULL, 1200, 200, 1024u * 1024u,
+                                             true, true, false, &ist) == 0 &&
+               ist.files_deleted == 1,
+               "expected 1 deleted file on prune (got %llu)", (unsigned long long)ist.files_deleted);
+        tripi_recall_store_close(irs);
+
+        /* Reopen v2 sidecar and confirm tombstones persisted */
+        irs = tripi_recall_store_open_ex(idx_db, NULL, NULL, false, 0, NULL);
+        EXPECT(irs != NULL && tripi_recall_store_embed_dim(irs) == 128, "reopen v2 sidecar after tombstone");
+        EXPECT(tripi_recall_store_query(irs, "ZV3_INDEX_OK_616", 16, 2, true, &hits, &nh) == 0 && nh == 0,
+               "tombstone did not persist across reopen (nh=%d)", nh);
+        tripi_recall_hits_free(hits, nh);
+        EXPECT(tripi_recall_store_query(irs, "ZV3_UPDATED_999", 15, 2, true, &hits, &nh) == 0 && nh >= 1 &&
+               strstr(hits[0].doc_id, "kernel_notes.md") != NULL,
+               "updated doc lost across v2 reopen");
+        tripi_recall_hits_free(hits, nh);
         tripi_recall_store_close(irs);
 
         /* Corrupt sidecar checksum -> must reject cleanly without crash and still recover doc_id via header fallback */
@@ -464,7 +514,7 @@ int test_scheduler_sse_recall_6(void) {
         }
         irs = tripi_recall_store_open_ex(idx_db, NULL, NULL, false, 128, NULL);
         EXPECT(irs != NULL, "reopen after corrupt sidecar should not fail");
-        EXPECT(tripi_recall_store_query(irs, "ZV3_INDEX_OK_616", 16, 2, true, &hits, &nh) == 0 && nh >= 1 &&
+        EXPECT(tripi_recall_store_query(irs, "ZV3_UPDATED_999", 15, 2, true, &hits, &nh) == 0 && nh >= 1 &&
                strstr(hits[0].doc_id, "kernel_notes.md") != NULL && hits[0].src_line_start >= 1,
                "header fallback failed after corrupt sidecar (doc=%s ls=%d)",
                nh >= 1 ? hits[0].doc_id : "", nh >= 1 ? hits[0].src_line_start : 0);

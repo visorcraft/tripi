@@ -62,8 +62,15 @@ int  tripi_http_read_request(const TriPiHttpTransport *tp, int fd, TriPiHttpReq 
 void tripi_http_send_text(const TriPiHttpTransport *tp, int fd, int status,
                           const char *status_text, const char *content_type,
                           const char *body, size_t body_len);
+void tripi_http_send_text_ex(const TriPiHttpTransport *tp, int fd, int status,
+                             const char *status_text, const char *content_type,
+                             const char *extra_headers,
+                             const char *body, size_t body_len);
 void tripi_http_send_json(const TriPiHttpTransport *tp, int fd, int status,
                           const char *status_text, const char *body, size_t body_len);
+void tripi_http_send_json_ex(const TriPiHttpTransport *tp, int fd, int status,
+                             const char *status_text, const char *extra_headers,
+                             const char *body, size_t body_len);
 
 /* OpenAI-formatted error: {"error":{"message":...,"type":...,"param":...,"code":...}} */
 void tripi_http_send_openai_error(const TriPiHttpTransport *tp, int fd, int status,

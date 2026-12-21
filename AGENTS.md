@@ -8,7 +8,7 @@ TriPi is a C11 and Vulkan SPIR-V heterogeneous 5-complex inference engine for CI
 - `shaders/`: Valhall Mali-G720 GLSL compute shaders compiled to SPIR-V (`glslc`).
 - `tests/`: Modular hardware verification suite (`tripi-test`, `make strict-test`, `make sanitize`).
 - `tests/host/`: Host-native (x86_64/ARM64) sanitizer test suites (ASan + UBSan + LSan + TSan).
-- `scripts/`: Setup, clock/governor control (`perf_mode.sh`), agentic coding gauntlet (`run_agent_gauntlet.sh`), and PanVK Split-K attention crossover probe (`run_panvk_splitk_probe.sh`).
+- `scripts/`: Setup, clock/governor control (`perf_mode.sh`), agentic coding gauntlet (`run_agent_gauntlet.sh`), PanVK Split-K attention crossover probe (`run_panvk_splitk_probe.sh`), and zero-dependency stdio MCP recall server (`tripi_recall_mcp.py`).
 - `docs/` & `docs/models/`: Board-agnostic CIX P1 architecture, quickstart, benchmark, Ollama API, and per-model guides (31 models).
 - `bench/`: Verified ARM64 benchmark scoreboards (`scoreboard.json`) and experiment logs (`iterations.jsonl`).
 - `recipes/` & `driver/`: Gemma-4 mixed-precision JSON recipes and `aipu.ko` patches.
@@ -16,14 +16,14 @@ TriPi is a C11 and Vulkan SPIR-V heterogeneous 5-complex inference engine for CI
 ## Build & Verification Commands
 
 ### Host-Native Verification (ASan + UBSan + LSan + TSan)
-Run all 21 host test suites from the repo root:
+Run all 22 host test suites from the repo root:
 
 ```bash
 make test-r8-unit test-wire-models test-stream-policy-unit test-spec-econ-unit \
      test-placement-unit test-ollama-unit test-registry-unit test-abi-smoke \
      test-multi-instance test-npu-core-unit test-tnpu-small-m test-sched-unit \
      test-spec-moe-mask-unit test-kv-hadamard-unit test-kv-compact-unit \
-     test-recall-pack-unit test-moe-prune-unit test-gauntlet-unit
+     test-recall-pack-unit test-moe-prune-unit test-gauntlet-unit test-recall-mcp-unit
 bash tests/host/run_section9_models.sh
 bash scripts/run_agent_gauntlet.sh --dry-run
 bash scripts/run_agent_gauntlet.sh --recall-eval --dry-run

@@ -806,6 +806,7 @@ static int pump_ndjson_nonblocking(TriPiOllamaContext *ctx, int fd, void *handle
                                    const TriPiJson *jtools, uint64_t req_seq,
                                    bool parse_tools, bool starts_in_think, bool glimmer_mode,
                                    bool force_xml_parse,
+                                   const char *recall_sources,
                                    double t0_sec, int64_t load_ns,
                                    TriPiGenStats *out_stats) {
     int fl = fcntl(fd, F_GETFL, 0);
@@ -819,8 +820,14 @@ static int pump_ndjson_nonblocking(TriPiOllamaContext *ctx, int fd, void *handle
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: application/x-ndjson\r\n"
         "Cache-Control: no-cache\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
-        "Connection: close\r\n\r\n");
+        "Access-Control-Allow-Origin: *\r\n");
+    if (recall_sources && recall_sources[0]) {
+        tripi_jb_puts(&tx, "Access-Control-Expose-Headers: X-TriPi-Recall-Sources\r\n");
+        tripi_jb_puts(&tx, "X-TriPi-Recall-Sources: ");
+        tripi_jb_puts(&tx, recall_sources);
+        tripi_jb_puts(&tx, "\r\n");
+    }
+    tripi_jb_puts(&tx, "Connection: close\r\n\r\n");
 
     TriPiToolStreamParser tsparser;
     bool eff_parse_tools = is_chat && (parse_tools || force_xml_parse);
@@ -1055,6 +1062,11 @@ static void handle_ollama_infer(int fd, const TriPiHttpReq *req, TriPiOllamaCont
         oreq.enable_thinking = jthink->v.b;
         oreq.enable_thinking_explicit = true;
     }
+    const TriPiJson *jrec = tripi_json_get(j, "use_recall");
+    if (jrec && jrec->type == TRIPI_JSON_BOOL) {
+        oreq.use_recall_explicit = true;
+        oreq.use_recall = jrec->v.b;
+    }
 
     const TriPiJson *jka = tripi_json_get(j, "keep_alive");
     if (jka && jka->type != TRIPI_JSON_NULL) {
@@ -1193,7 +1205,7 @@ static void handle_ollama_infer(int fd, const TriPiHttpReq *req, TriPiOllamaCont
         int prc = pump_ndjson_nonblocking(ctx, fd, sout.handle, resp_model, is_chat,
                                           oreq.jtools, sout.req_seq,
                                           sout.parse_tools, sout.starts_in_think, sout.glimmer_mode,
-                                          is_nh,
+                                          is_nh, sout.recall_sources,
                                           t0, mi.load_duration_ns, &st);
         if (ctx->backend.release) ctx->backend.release(ctx->backend_user, sout.handle);
         if (ctx->backend.record_result) ctx->backend.record_result(ctx->backend_user, prc == 0, &st);
@@ -1261,7 +1273,12 @@ static void handle_ollama_infer(int fd, const TriPiHttpReq *req, TriPiOllamaCont
                                         st.generated_tokens, dec_ns);
     }
 
-    tripi_http_send_json(ctx->tp, fd, 200, "OK", jb.buf, jb.len);
+    char extra_hdr[600];
+    extra_hdr[0] = '\0';
+    if (sout.recall_sources[0]) {
+        snprintf(extra_hdr, sizeof(extra_hdr), "X-TriPi-Recall-Sources: %s\r\n", sout.recall_sources);
+    }
+    tripi_http_send_json_ex(ctx->tp, fd, 200, "OK", extra_hdr[0] ? extra_hdr : NULL, jb.buf, jb.len);
     tripi_jb_free(&jb);
     free(text);
     tripi_json_free(oreq.jresponse_format);

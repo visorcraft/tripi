@@ -31,7 +31,21 @@ typedef struct {
     size_t   text_len;
     int32_t *token_ids;
     int32_t  n_tokens;
+    double   relevance_score; /* evidence score from tripi_recall_rerank_hits (excl. constant sp_rank prior) */
 } TriPiRecallHit;
+
+#define TRIPI_RECALL_DEFAULT_MIN_SCORE 2.5
+
+typedef struct {
+    uint64_t files_scanned;
+    uint64_t files_indexed;
+    uint64_t files_unchanged;
+    uint64_t files_deleted;
+    uint64_t files_skipped;
+    uint64_t chunks_indexed;
+    uint64_t bytes_indexed;
+    double   elapsed_ms;
+} TriPiRecallIndexStats;
 
 typedef struct {
     char     doc_id[128];
@@ -84,6 +98,26 @@ uint64_t tripi_recall_store_chunk_count(TriPiRecallStore *rs);
 int      tripi_recall_store_embed_dim(const TriPiRecallStore *rs);
 int      tripi_recall_store_build_info(TriPiRecallStore *rs, char *out, size_t out_cap);
 int      tripi_recall_store_sync(TriPiRecallStore *rs);
+int      tripi_recall_store_delete_doc(TriPiRecallStore *rs, const char *doc_id);
+
+/* Recursively index a directory or single file into rs.
+ * When incremental=true, unchanged files (matching mtime+size or SHA-256) are skipped,
+ * modified files tombstone old chunks before re-ingest, and when prune_missing=true
+ * deleted files from a directory root are tombstoned. Syncs sidecar on completion.
+ */
+int tripi_recall_store_index_path(
+    TriPiRecallStore *rs,
+    const char *path,
+    const TriPiTokenizer *tok_opt,
+    TriPiPld *pld_opt,
+    int chunk_chars,
+    int overlap_chars,
+    size_t max_file_bytes,
+    bool incremental,
+    bool prune_missing,
+    bool verbose,
+    TriPiRecallIndexStats *out_stats
+);
 
 /* Parse synthetic chunk provenance header "[doc_id:Lstart-Lend]\n" (fallback for legacy stores). */
 bool tripi_recall_parse_chunk_header(
@@ -177,6 +211,23 @@ int tripi_recall_pack_user_turn(
     bool force_raw_fallback,
     char **out_merged,
     size_t *out_merged_len
+);
+
+int tripi_recall_pack_user_turn_ex(
+    TriPiRecallStore *rs,
+    const char *user_query,
+    size_t user_query_len,
+    const TriPiRecallHit *hits,
+    int n_hits,
+    size_t init_max_chars,
+    int32_t max_prompt_toks,
+    TriPiRecallCountToksFn count_toks_fn,
+    void *count_ctx,
+    bool force_raw_fallback,
+    char **out_merged,
+    size_t *out_merged_len,
+    char *out_sources_csv,
+    size_t sources_cap
 );
 
 /* ============================================================================

@@ -453,6 +453,77 @@ static void test_embed_hash_subword_similarity(void) {
           "expected higher cosine for snake_case match (good=%.3f bad=%.3f)", cos_good, cos_bad);
 }
 
+/* 9. Relevance score (single-hit + casual chatter cutoff) & sources CSV output */
+static void test_relevance_floor_and_sources_csv(void) {
+    /* Casual chatter must produce relevance_score < TRIPI_RECALL_DEFAULT_MIN_SCORE even with sp_rank=0 */
+    const char *casual = "hello write a poem about cats";
+    TriPiRecallHit ch = make_hit(50, "csrc/tripi_v2.c", 10, 200, 1, 10,
+                                 "[csrc/tripi_v2.c:L1-L10]\nint tripi_v2_forward_layer(void *ctx);\n");
+    int spr0 = 0;
+    tripi_recall_rerank_hits(NULL, casual, strlen(casual), &ch, NULL, &spr0, 1);
+    CHECK(ch.relevance_score < TRIPI_RECALL_DEFAULT_MIN_SCORE,
+          "casual chatter should fall below default relevance floor (got %.3f)", ch.relevance_score);
+
+    /* Single accidental plain-word hit ("Hello" inside C test string) must stay below default floor */
+    const char *casual_hello = "Hello! Reply with one word: hi.";
+    TriPiRecallHit hh1 = make_hit(52, "tripi_bench.c", 650, 720, 650, 678,
+                                  "[tripi_bench.c:L650-L678]\nstatic const char PROMPT_PIXELLM[] = \"Hello \";\n");
+    tripi_recall_rerank_hits(NULL, casual_hello, strlen(casual_hello), &hh1, NULL, &spr0, 1);
+    CHECK(hh1.relevance_score < TRIPI_RECALL_DEFAULT_MIN_SCORE,
+          "single accidental plain-word greeting hit should stay below default floor (got %.3f)",
+          hh1.relevance_score);
+
+    const char *short_greet = "Hello!";
+    TriPiRecallHit hh2 = make_hit(53, "tripi_bench.c", 650, 720, 650, 678,
+                                  "[tripi_bench.c:L650-L678]\nstatic const char PROMPT_PIXELLM[] = \"Hello \";\n");
+    tripi_recall_rerank_hits(NULL, short_greet, strlen(short_greet), &hh2, NULL, &spr0, 1);
+    CHECK(hh2.relevance_score < TRIPI_RECALL_DEFAULT_MIN_SCORE,
+          "short greeting hit should stay below default floor (got %.3f)", hh2.relevance_score);
+
+    /* Short 3-char word ("cat") must not substring-match "strcat", while subtok ("byte"/"snap") matches snake_case */
+    const char *cat_q = "Write a quick cat joke";
+    TriPiRecallHit hh3 = make_hit(54, "csrc/util.c", 10, 80, 1, 5,
+                                  "[csrc/util.c:L1-L5]\nstrcat(dst, src);\n");
+    tripi_recall_rerank_hits(NULL, cat_q, strlen(cat_q), &hh3, NULL, &spr0, 1);
+    CHECK(hh3.relevance_score < TRIPI_RECALL_DEFAULT_MIN_SCORE,
+          "3-char word should not substring-match inside strcat (got %.3f)", hh3.relevance_score);
+
+    const char *sub_q = "snap byte offset";
+    TriPiRecallHit hh4 = make_hit(55, "csrc/tripi_recall_plan.c", 10, 120, 1, 5,
+                                  "[csrc/tripi_recall_plan.c:L1-L5]\nsize_t tripi_utf8_snap_boundary(size_t byte_off);\n");
+    tripi_recall_rerank_hits(NULL, sub_q, strlen(sub_q), &hh4, NULL, &spr0, 1);
+    CHECK(hh4.relevance_score >= TRIPI_RECALL_DEFAULT_MIN_SCORE,
+          "subtok match on snake_case (snap/byte) should exceed relevance floor (got %.3f)", hh4.relevance_score);
+
+    /* Real single-hit exact symbol query must score well above TRIPI_RECALL_DEFAULT_MIN_SCORE */
+    const char *realq = "Where is ZV3_INDEX_OK_616 defined?";
+    TriPiRecallHit rh = make_hit(51, "kernel_notes.md", 0, 80, 1, 3,
+                                 "[kernel_notes.md:L1-L3]\nThe Zhouyi V3 scheduler key is ZV3_INDEX_OK_616.\n");
+    uint8_t fm1 = 1u;
+    tripi_recall_rerank_hits(NULL, realq, strlen(realq), &rh, &fm1, NULL, 1);
+    CHECK(rh.relevance_score >= TRIPI_RECALL_DEFAULT_MIN_SCORE,
+          "single-hit exact symbol must exceed relevance floor (got %.3f)", rh.relevance_score);
+
+    /* tripi_recall_pack_user_turn_ex populates sanitized comma-separated sources CSV */
+    TriPiRecallHit hits[2];
+    hits[0] = make_hit(60, "csrc/tripi_recall_plan.c", 100, 220, 10, 22,
+                       "[csrc/tripi_recall_plan.c:L10-L22]\nint tripi_utf8_snap_boundary(void);\n");
+    hits[1] = make_hit(61, "csrc/tripi_server.c\r\n", 10, 90, 5, 9,
+                       "[csrc/tripi_server.c:L5-L9]\ntripi_utf8_snap_boundary();\n");
+    char *merged = NULL;
+    size_t mlen = 0;
+    char csv[256];
+    int rc = tripi_recall_pack_user_turn_ex(NULL, "tripi_utf8_snap_boundary", 24,
+                                            hits, 2, 2048u, 0, NULL, NULL, false,
+                                            &merged, &mlen, csv, sizeof(csv));
+    CHECK(rc == 0 && merged != NULL, "pack_user_turn_ex failed");
+    CHECK(strstr(csv, "csrc/tripi_recall_plan.c:L10-L22") != NULL &&
+          strstr(csv, "csrc/tripi_server.c:L5-L9") != NULL &&
+          strchr(csv, '\r') == NULL && strchr(csv, '\n') == NULL,
+          "sources_csv unexpected or unsanitized: [%s]", csv);
+    free(merged);
+}
+
 int main(void) {
     test_rank_restoration_and_corroboration();
     test_strict_max_chars_and_rank_weights();
@@ -462,6 +533,7 @@ int main(void) {
     test_parse_chunk_header_fallback();
     test_rerank_multi_signal_and_doc_boost();
     test_embed_hash_subword_similarity();
+    test_relevance_floor_and_sources_csv();
 
     if (g_fail == 0) {
         printf("PASS: test_recall_pack_unit (%d checks)\n", g_pass);
