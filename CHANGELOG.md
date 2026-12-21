@@ -2,6 +2,23 @@
 
 All notable changes to TriPi are documented in this file.
 
+## v1.13.0
+
+### Added
+- **Persistent `TRM1` v2 Metadata, DF, Manifest & Tombstone Sidecar (`csrc/tripi_recall_plan.{h,c}`, `csrc/tripi_backend_bind.{h,c}`, `csrc/tripi_recall.c`):** Added atomic FNV-1a64-checksummed `<db_dir>/tripi_recall_meta.bin` (`TRM1` v2, backwards-compatible with v1) persisting DF tables (`tripi_recall_export_df`/`tripi_recall_import_df`), chunk coordinates, file manifests (`mtime+size` fast path + SHA-256 fallback), and chunk tombstones (`tripi_recall_store_delete_doc()`, `tripi_recall_store_index_path()`).
+- **Identifier Sub-Tokenization, Sub-Token Boundary Matching & Multi-Signal Re-Ranking (`csrc/tripi_recall.c`, `csrc/tripi_recall_plan.c`):** Added `fnv1a_plain_lower()` (bit-exact with `mongreldb_sparse_encode_text_v1`), `extract_ident_subtokens()` (`snake_case`, `CamelCase`, `<alpha>-<digits>` such as `UTF-8 → utf8`), sub-word hash embeddings, `mem_contains_subtok_ci()` for short `< 5`-char terms, lowest-DF `pick_fm_pattern()`, mixed symbol+NL query fusion, and multi-signal `tripi_recall_rerank_hits()`.
+- **Auto-Recall Across OpenAI, Ollama, Tool Calling & CLI (`csrc/tripi_server.c`, `csrc/tripi_server_http.{h,c}`, `csrc/tripi_ollama.{h,c}`, `csrc/tripi_index.c`, `csrc/tripi_cli.c`):** Added `tripi-server --index-dir <path>`, `--recall-auto`, `--recall-min-score <f>` (default `2.5` with casual single-word suppression), `POST /v1/recall/reindex`, `tripi-index --update`, `tripi-cli --recall-dir`/`--index-dir`/`--recall-top-k`/`--recall-min-score`, Ollama `/api/chat` `"use_recall"` & auto-recall, tool-calling + recall coexistence, `X-TriPi-Recall-Sources` (`Access-Control-Expose-Headers`), `tripi_stats.recall`, and `/health` + `/metrics` auto-recall telemetry.
+- **Zero-Dependency Stdio MCP Recall Server (`scripts/tripi_recall_mcp.py`, `tests/host/test_recall_mcp_unit.sh`, `Makefile`):** Added Python 3 stdlib JSON-RPC 2.0 MCP server exposing `recall_search`, `recall_ingest`, `recall_compress`, `recall_read_range`, and `recall_reindex`, plus `make test-recall-mcp-unit` (22nd host test suite).
+
+### Changed
+- **38.6× Faster Cold `--index-dir` Indexing (`csrc/tripi_recall_plan.c`, `csrc/tripi_server.c`):** Deferred redundant per-file `mdb_table_flush()` calls inside `tripi_recall_store_index_path()` (flushing once in `tripi_recall_store_sync()`) and restored Cortex-A720 affinity for BPE chunk tokenization during startup bulk indexing, cutting cold `csrc/` indexing (`172` files / `7,720` chunks, `embed_dim=128` HNSW) from `254.96 s` → **`6.61 s`** (server ready in `9 s`), with incremental `POST /v1/recall/reindex` across `172` unchanged files in **`4.50 ms`**.
+
+### Verification
+- **Live CIX P1 `--recall-eval` & Tier 1–3 E2E (`SmolSwarm-9B-Q4_K_M` + Zhouyi V3 NPU, `--tmax 2048`):** **`100%` `recall_at_k`** (up from `0%`), **`100%` `span_coverage`** (up from `66.7%`), **`100%` HTTP 200** (`avg_injected_tokens=1,034.7`, zero HTTP 400s), **`66.7%` `task_pass_rate`** (`2/3`, up from `0%`), zero false-positive injections on casual greetings (`"Hello! Reply with one word: hi."`, `recall_auto_skips=1`), verified tool calling + recall, Ollama `/api/chat` streaming & non-streaming, live stdio MCP, graceful `SIGTERM`, and grounded `tripi-cli --recall-dir` (`tripi_utf8_snap_boundary`).
+- **CIX P1 Hardware & Host Gate:** `22/22` host ASan+UBSan+LSan+TSan suites PASS (`test_recall_pack_unit` 76 checks, `test_ollama_unit` ASan+TSan, `test_recall_mcp_unit`, `test_abi_smoke`), Zig ARM64 `-Werror` clean, CIX P1 `make -j8` (`LTO=1`, 0 warnings), `make strict-test` (**`77/77`**), `make sanitize` (**`53/53`**), `sizeof(TriPiStreamStats) == 312`, `csrc/exports/libtripi_engine.map` unchanged.
+
+---
+
 ## v1.12.2
 
 ### Fixed
