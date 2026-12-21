@@ -8579,24 +8579,28 @@ static void v2_moe_run_stream_layer(int l, int n, int pos0, const int32_t *top_i
             consumed[k] = 1;
             n_done++;
         }
-        // Completion-driven execution: compute each missed expert as soon as its slot finishes!
+        // Batched completion-driven execution: drain all currently ready missed experts per wave!
         while (n_done < TOPK) {
-            int k = -1;
-            int wrc = tripi_stream_wait_next(M_STREAM_STORE, views, consumed, TOPK, &k);
+            uint8_t rmask[32] = {0};
+            int n_ready = 0;
+            int wrc = tripi_stream_wait_ready(M_STREAM_STORE, views, consumed, TOPK, rmask, &n_ready);
             if (wrc < 0) {
                 (void)tripi_stream_wait_batch(M_STREAM_STORE, views, TOPK);
                 tripi_stream_release_batch(M_STREAM_STORE, views, TOPK);
                 M_STREAM_LAST_ERR = -2;
                 return;
             }
-            if (wrc > 0 || k < 0) break;
-            v2_linear_batch(views[k].gate, L->tgate, FF, H, 1, M.h_buf, M.dense_gate, FF);
-            v2_linear_batch(views[k].up,   L->tup,   FF, H, 1, M.h_buf, M.dense_up,   FF);
-            V2SwiGluCtx sc = { NULL, M.dense_gate, M.dense_up, M.dense_gate, 1, FF, 0 };
-            v2_swiglu_task(0, 1, &sc);
-            v2_linear_batch(views[k].down, L->tdown, H, FF, 1, M.dense_gate, M.thr_acc + (size_t)k * H, H);
-            consumed[k] = 1;
-            n_done++;
+            if (wrc > 0 || n_ready <= 0) break;
+            for (int k = 0; k < TOPK; k++) {
+                if (!rmask[k]) continue;
+                v2_linear_batch(views[k].gate, L->tgate, FF, H, 1, M.h_buf, M.dense_gate, FF);
+                v2_linear_batch(views[k].up,   L->tup,   FF, H, 1, M.h_buf, M.dense_up,   FF);
+                V2SwiGluCtx sc = { NULL, M.dense_gate, M.dense_up, M.dense_gate, 1, FF, 0 };
+                v2_swiglu_task(0, 1, &sc);
+                v2_linear_batch(views[k].down, L->tdown, H, FF, 1, M.dense_gate, M.thr_acc + (size_t)k * H, H);
+                consumed[k] = 1;
+                n_done++;
+            }
         }
         tripi_stream_release_batch(M_STREAM_STORE, views, TOPK);
 

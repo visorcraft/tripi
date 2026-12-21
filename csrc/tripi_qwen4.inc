@@ -2077,8 +2077,9 @@ typedef struct {
     const int32_t         *top_ids;
     const float           *top_wts;
     const TriPiExpertView *views;      // optional [n_exp] streamed views
-    const uint8_t         *run_mask;   // optional [n_exp] mask when hit_filter == 3
-    int                    n_exp, phase, hit_filter; // hit_filter: 0=all, 1=hits only, 2=misses only, 3=run_mask
+    const int             *active_ks;  // optional compacted rank indices [n_active] when hit_filter == 3
+    int                    n_active;
+    int                    n_exp, phase, hit_filter; // hit_filter: 0=all, 1=hits only, 2=misses only, 3=active_ks
     float                 *mid_f32;
     TriPiQ8KBlock         *mid_q8k;
     TriPiQ80Block         *mid_q80;
@@ -2093,26 +2094,29 @@ static void q4_moe_m1_task(int tid, int nt, void *p) {
     const size_t rb_u = tripi_ggml_row_bytes(L->tup,   H);
     const size_t rb_d = tripi_ggml_row_bytes(L->tdown, FF);
     const float32x4_t one = vdupq_n_f32(1.0f);
+    const int use_active = (c->hit_filter == 3 && c->active_ks != NULL);
+    const int n_exps = use_active ? c->n_active : c->n_exp;
+    const int target_chunks = (n_exps <= 1) ? 8 : ((n_exps == 2) ? 6 : 4);
     (void)nt;
+    if (n_exps <= 0) return;
 
     if (c->phase == 0) {
         const int down_q80 = q4_fmt_uses_q80(L->tdown, FF);
         const int qblk = down_q80 ? 32 : 256;
         const int can_fuse = (FF >= qblk) && ((FF % qblk) == 0);
-        const int n_chunks = can_fuse ? ((FF / qblk <= 4) ? (FF / qblk) : 4) : 4;
-        const int nq_ff = FF / 4, total = c->n_exp * n_chunks;
+        int n_chunks = can_fuse ? ((FF / qblk < target_chunks) ? (FF / qblk) : target_chunks) : target_chunks;
+        if (n_chunks < 1) n_chunks = 1;
+        const int nq_ff = FF / 4, total = n_exps * n_chunks;
         const int nb_ff = FF / 256, nb32_ff = FF / 32;
         while (1) {
             int job = atomic_fetch_add_explicit(&c->next_job, 1, memory_order_relaxed);
             if (job >= total) break;
-            int k = job / n_chunks, h = job % n_chunks, e = c->top_ids[k];
-            if (c->views && c->hit_filter != 0) {
-                if (c->hit_filter == 3) {
-                    if (!c->run_mask || !c->run_mask[k]) continue;
-                } else {
-                    int is_hit = c->views[k].was_hit ? 1 : 0;
-                    if ((c->hit_filter == 1 && !is_hit) || (c->hit_filter == 2 && is_hit)) continue;
-                }
+            int idx = job / n_chunks, h = job % n_chunks;
+            int k = use_active ? c->active_ks[idx] : idx;
+            int e = c->top_ids[k];
+            if (!use_active && c->views && c->hit_filter != 0) {
+                int is_hit = c->views[k].was_hit ? 1 : 0;
+                if ((c->hit_filter == 1 && !is_hit) || (c->hit_filter == 2 && is_hit)) continue;
             }
             int r0, r1;
             if (can_fuse) {
@@ -2141,19 +2145,20 @@ static void q4_moe_m1_task(int tid, int nt, void *p) {
         }
     } else {
         // Deterministic disjoint per-expert reduction into Q4.thr_acc[k * H] (0 memset, 100% bit-exact at nt=8!)
-        const int n_chunks = 4, nq_h = H / 4, total = c->n_exp * n_chunks;
+        const int nq_h = H / 4;
+        int n_chunks = (nq_h < target_chunks) ? nq_h : target_chunks;
+        if (n_chunks < 1) n_chunks = 1;
+        const int total = n_exps * n_chunks;
         (void)tid;
         while (1) {
             int job = atomic_fetch_add_explicit(&c->next_job, 1, memory_order_relaxed);
             if (job >= total) break;
-            int k = job / n_chunks, h = job % n_chunks, e = c->top_ids[k];
-            if (c->views && c->hit_filter != 0) {
-                if (c->hit_filter == 3) {
-                    if (!c->run_mask || !c->run_mask[k]) continue;
-                } else {
-                    int is_hit = c->views[k].was_hit ? 1 : 0;
-                    if ((c->hit_filter == 1 && !is_hit) || (c->hit_filter == 2 && is_hit)) continue;
-                }
+            int idx = job / n_chunks, h = job % n_chunks;
+            int k = use_active ? c->active_ks[idx] : idx;
+            int e = c->top_ids[k];
+            if (!use_active && c->views && c->hit_filter != 0) {
+                int is_hit = c->views[k].was_hit ? 1 : 0;
+                if ((c->hit_filter == 1 && !is_hit) || (c->hit_filter == 2 && is_hit)) continue;
             }
             float wt = c->top_wts[k];
             int r0 = (nq_h * h / n_chunks) * 4, r1 = (nq_h * (h + 1) / n_chunks) * 4;
@@ -2781,7 +2786,8 @@ static void q4_run_moe_experts_ex(
         Q4MoeM1Ctx mc;
         mc.L = L; mc.top_ids = top_ids; mc.top_wts = top_wts;
         mc.views = use_stream ? views : NULL;
-        mc.run_mask = NULL;
+        mc.active_ks = NULL;
+        mc.n_active = 0;
         mc.n_exp = TOPK;
         mc.mid_f32 = Q4.sm_mid_f32; mc.mid_q8k = Q4.sm_mid_q8k; mc.mid_q80 = Q4.sm_mid_q80;
 
@@ -2793,48 +2799,66 @@ static void q4_run_moe_experts_ex(
             uint8_t consumed[32] = {0};
             int n_done = 0;
             if (n_hits > 0) {
-                // Compute cache-hit routed experts FIRST while remaining misses DMA from NVMe!
-                mc.hit_filter = 1;
+                // Compute cache-hit routed experts FIRST (compacted, zero skipped jobs) while misses DMA!
+                int hit_ks[32];
+                int nh = 0;
+                for (int k = 0; k < TOPK; k++) {
+                    if (views[k].was_hit) hit_ks[nh++] = k;
+                }
+                mc.active_ks = hit_ks;
+                mc.n_active  = nh;
+                mc.hit_filter = 3;
                 mc.phase = 0; atomic_store(&mc.next_job, 0);
                 v2_parallel(q4_moe_m1_task, &mc);
                 if (!can_fuse) {
-                    for (int k = 0; k < TOPK; k++) {
-                        if (!views[k].was_hit) continue;
+                    for (int j = 0; j < nh; j++) {
+                        int k = hit_ks[j];
                         if (down_q80) tripi_quant_row_q8_0(Q4.sm_mid_f32 + (size_t)k * FF, FF, Q4.sm_mid_q80 + (size_t)k * nb32_ff);
                         else          tripi_quant_row_q8_k(Q4.sm_mid_f32 + (size_t)k * FF, FF, Q4.sm_mid_q8k + (size_t)k * nb_ff);
                     }
                 }
                 mc.phase = 1; atomic_store(&mc.next_job, 0);
                 v2_parallel(q4_moe_m1_task, &mc);
-                for (int k = 0; k < TOPK; k++) {
-                    if (views[k].was_hit) { consumed[k] = 1; n_done++; }
+                for (int j = 0; j < nh; j++) {
+                    consumed[hit_ks[j]] = 1;
+                    n_done++;
                 }
             }
-            // Completion-driven execution: compute each missed expert as soon as its slot finishes!
+            // Batched completion-driven execution: drain ALL currently ready missed experts in ONE wave!
             while (n_done < TOPK) {
-                int k = -1;
-                int wrc = tripi_stream_wait_next(Q4.stream_store, views, consumed, TOPK, &k);
+                uint8_t rmask[32] = {0};
+                int n_ready = 0;
+                int wrc = tripi_stream_wait_ready(Q4.stream_store, views, consumed, TOPK, rmask, &n_ready);
                 if (wrc < 0) {
                     Q4.last_io_error = wrc;
                     (void)tripi_stream_wait_batch(Q4.stream_store, views, TOPK);
                     tripi_stream_release_batch(Q4.stream_store, views, TOPK);
                     return;
                 }
-                if (wrc > 0 || k < 0) break;
-                uint8_t rmask[32] = {0};
-                rmask[k] = 1;
-                mc.run_mask = rmask;
+                if (wrc > 0 || n_ready <= 0) break;
+                int wave_ks[32];
+                int nw = 0;
+                for (int k = 0; k < TOPK; k++) {
+                    if (rmask[k]) wave_ks[nw++] = k;
+                }
+                mc.active_ks = wave_ks;
+                mc.n_active  = nw;
                 mc.hit_filter = 3;
                 mc.phase = 0; atomic_store(&mc.next_job, 0);
                 v2_parallel(q4_moe_m1_task, &mc);
                 if (!can_fuse) {
-                    if (down_q80) tripi_quant_row_q8_0(Q4.sm_mid_f32 + (size_t)k * FF, FF, Q4.sm_mid_q80 + (size_t)k * nb32_ff);
-                    else          tripi_quant_row_q8_k(Q4.sm_mid_f32 + (size_t)k * FF, FF, Q4.sm_mid_q8k + (size_t)k * nb_ff);
+                    for (int j = 0; j < nw; j++) {
+                        int k = wave_ks[j];
+                        if (down_q80) tripi_quant_row_q8_0(Q4.sm_mid_f32 + (size_t)k * FF, FF, Q4.sm_mid_q80 + (size_t)k * nb32_ff);
+                        else          tripi_quant_row_q8_k(Q4.sm_mid_f32 + (size_t)k * FF, FF, Q4.sm_mid_q8k + (size_t)k * nb_ff);
+                    }
                 }
                 mc.phase = 1; atomic_store(&mc.next_job, 0);
                 v2_parallel(q4_moe_m1_task, &mc);
-                consumed[k] = 1;
-                n_done++;
+                for (int j = 0; j < nw; j++) {
+                    consumed[wave_ks[j]] = 1;
+                    n_done++;
+                }
             }
         } else {
             if (use_stream) {

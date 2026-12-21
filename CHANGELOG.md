@@ -2,6 +2,15 @@
 
 All notable changes to TriPi are documented in this file.
 
+## v1.12.1
+
+### Fixed
+- **Batched Completion-Driven Streamed MoE Waves & Adaptive Chunking (`csrc/tripi_stream.{h,c}`, `csrc/tripi_qwen4.inc`, `csrc/tripi_v2.c`, `csrc/tripi_gptoss.inc`):** Added `tripi_stream_wait_ready()` to drain all currently completed missed experts in a single mutex acquisition and dispatch them together in one `v2_parallel()` pair instead of 1 expert per barrier, plus compacted `active_ks` and adaptive `target_chunks` (`8`/`6`/`4` for `1`/`2`/`3+` active experts) in `q4_moe_m1_task` so zero jobs are skipped and all 8 Cortex-A720 cores stay saturated.
+- **Exact Prefetch-Expiry Accounting, Lock-Free Fast Path & Stall-Window Calibration (`csrc/tripi_stream.c`):** Added lock-free `pq_count_atomic` fast-path skip and `cap_waiters`-gated `cv_done` wakeup in `tripi_stream_expire_prefetch()`, rolled back `prefetch_issued` and `prefetch_requested_bytes` for unsubmitted expired prefetches so they neither trip the low-hit suppression cliff nor inflate `TriPiStreamPolicy` read-amp budgets, and reset `win_batch_stall_ns` on `tripi_stream_begin_batch()` with a `2.0 s` idle-gap threshold.
+- **CIX P1 Idle Paired A/B Verification (`v1.11.4` → `v1.12.1`, 64/64 bit-exact across all suites):** Flipped `Qwen3.8-Flash-Next` (`--stream --cache-gib 14`) `pf4` decode from `-10.64%` to **`+2.93%`** (`1.47 → 1.51 tok/s`) and warm `pf0` decode to **`+17.95%`** (`1.96 → 2.32 tok/s`); `Qwen4-35B-A3B` (`--stream --cache-gib 4`) plain `pf4` **`+21.06%`** (`+3.4%` warm) and MTP `pf4` **`+11.55%`** (`+2.6%` warm).
+
+---
+
 ## v1.12.0
 
 ### Added

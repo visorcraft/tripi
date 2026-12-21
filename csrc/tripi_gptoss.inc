@@ -689,24 +689,28 @@ static void go_forward_chunk(const int32_t *ids, int M, int pos0) {
                         n_done++;
                     }
                 }
-                // Completion-driven execution: compute each missed expert as soon as its slot finishes!
+                // Batched completion-driven execution: drain all currently ready missed experts per wave!
                 while (n_done < TOPK) {
-                    int j = -1;
-                    int wrc = tripi_stream_wait_next(GO.stream_store, views, consumed, TOPK, &j);
+                    uint8_t rmask[GO_MAX_TOPK] = {0};
+                    int n_ready = 0;
+                    int wrc = tripi_stream_wait_ready(GO.stream_store, views, consumed, TOPK, rmask, &n_ready);
                     if (wrc < 0) {
                         (void)tripi_stream_wait_batch(GO.stream_store, views, TOPK);
                         tripi_stream_release_batch(GO.stream_store, views, TOPK);
                         GO.last_err = -2;
                         return;
                     }
-                    if (wrc > 0 || j < 0) break;
-                    go_run_expert_one(
-                        L, H, FF, views[j].gate, views[j].up, views[j].down,
-                        (const float *)views[j].gate_b, (const float *)views[j].up_b, (const float *)views[j].down_b,
-                        GO.xn_buf, GO.exp_tmp + (size_t)j * H
-                    );
-                    consumed[j] = 1;
-                    n_done++;
+                    if (wrc > 0 || n_ready <= 0) break;
+                    for (int j = 0; j < TOPK; j++) {
+                        if (!rmask[j]) continue;
+                        go_run_expert_one(
+                            L, H, FF, views[j].gate, views[j].up, views[j].down,
+                            (const float *)views[j].gate_b, (const float *)views[j].up_b, (const float *)views[j].down_b,
+                            GO.xn_buf, GO.exp_tmp + (size_t)j * H
+                        );
+                        consumed[j] = 1;
+                        n_done++;
+                    }
                 }
                 tripi_stream_release_batch(GO.stream_store, views, TOPK);
 

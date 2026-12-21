@@ -1608,7 +1608,137 @@ static void test_expire_prefetch_unsubmitted_preserves_demanded(void) {
     }
     tripi_stream_release_batch(st, views, 10);
 
+    /* R4 fast path when queue is empty must return 0 cleanly */
+    CHECK(tripi_stream_expire_prefetch(st, 1, keep_ids, 2) == 0, "empty queue expire must return 0");
+
+    /* R3 accounting check: prefetch_issued & prefetch_requested_bytes must reflect only non-expired items */
+    TriPiStreamStats ss;
+    tripi_stream_get_stats(st, &ss);
+    CHECK(ss.prefetch_requested_bytes == ss.prefetch_issued * (uint64_t)EXP_B,
+          "prefetch_requested_bytes (%llu) must stay synchronized with non-expired prefetch_issued (%llu * %u)",
+          (unsigned long long)ss.prefetch_requested_bytes,
+          (unsigned long long)ss.prefetch_issued, EXP_B);
+
     tripi_stream_destroy(st);
+    close(fd);
+}
+
+static void test_wait_ready_batched_drain_and_error(void) {
+    const int NL = 2, NE = 16;
+    const uint32_t EXP_B = 4096u;
+    const int total_exps = NL * NE;
+
+    char tmpl[] = "/tmp/tripi_wait_ready_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0, "mkstemp failed");
+    unlink(tmpl);
+
+    uint8_t *buf = (uint8_t *)malloc(EXP_B);
+    TriPiExpertDesc *descs = (TriPiExpertDesc *)calloc((size_t)total_exps, sizeof(TriPiExpertDesc));
+    CHECK(buf != NULL && descs != NULL, "alloc failed");
+    for (int l = 0; l < NL; l++) {
+        for (int e = 0; e < NE; e++) {
+            int idx = l * NE + e;
+            memset(buf, (uint8_t)((l * 29 + e * 13 + 3) & 0xFF), EXP_B);
+            CHECK(pwrite(fd, buf, EXP_B, (off_t)idx * (off_t)EXP_B) == (ssize_t)EXP_B, "pwrite failed");
+            descs[idx].fd_gate = fd;
+            descs[idx].fd_up = -1;
+            descs[idx].fd_down = -1;
+            descs[idx].off_bundle = (uint64_t)idx * EXP_B;
+            descs[idx].aligned_bytes = EXP_B;
+            descs[idx].total_bytes = EXP_B;
+            descs[idx].off_gate = 0;
+            descs[idx].gate_bytes = EXP_B;
+            descs[idx].crc32c = tripi_crc32c(0, buf, EXP_B);
+            descs[idx].flags = TRIPI_EXP_FLAG_CONTIGUOUS;
+        }
+    }
+    free(buf);
+
+    TriPiStreamConfig scfg;
+    memset(&scfg, 0, sizeof(scfg));
+    scfg.n_layers = NL;
+    scfg.n_experts = NE;
+    scfg.max_expert_bytes = EXP_B;
+    scfg.cache_budget_bytes = 16ULL * EXP_B;
+    scfg.staging_bytes = 8ULL * EXP_B;
+    scfg.io_backend = TRIPI_STREAM_IO_PREAD_BUFFERED;
+    scfg.io_queue_depth = 8;
+    scfg.verify_crc32c = 1;
+    scfg.quarantine_pct = 0;
+
+    TriPiStreamStore *st = tripi_stream_create(&scfg);
+    CHECK(st != NULL, "wait_ready store create failed");
+    CHECK(tripi_stream_set_descs(st, descs, total_exps) == 0, "set_descs failed");
+
+    for (int b = 0; b < 4; b++) {
+        int layer = b / 2;
+        int base_e = (b % 2) * 8;
+        int32_t eids[8];
+        for (int i = 0; i < 8; i++) eids[i] = base_e + i;
+        TriPiExpertView views[8];
+        int n_hits = 0;
+        CHECK(tripi_stream_begin_batch(st, layer, eids, 8, 0, views, &n_hits) == 0, "begin_batch");
+
+        uint8_t consumed[8] = {0};
+        int n_done = 0;
+        while (n_done < 8) {
+            uint8_t rmask[8] = {0};
+            int n_ready = 0;
+            int wrc = tripi_stream_wait_ready(st, views, consumed, 8, rmask, &n_ready);
+            CHECK(wrc == 0 && n_ready >= 1 && n_ready <= 8 - n_done,
+                  "wait_ready expected >=1 ready (wrc=%d n_ready=%d)", wrc, n_ready);
+            if (wrc != 0) break;
+            int counted = 0;
+            for (int i = 0; i < 8; i++) {
+                if (!rmask[i]) continue;
+                CHECK(consumed[i] == 0, "slot %d returned twice", i);
+                consumed[i] = 1;
+                counted++;
+                uint8_t exp = (uint8_t)((layer * 29 + eids[i] * 13 + 3) & 0xFF);
+                CHECK(views[i].gate != NULL && views[i].gate[0] == exp && views[i].gate[EXP_B - 1u] == exp,
+                      "wait_ready payload mismatch at l=%d e=%d", layer, eids[i]);
+            }
+            CHECK(counted == n_ready, "mask count %d != n_ready %d", counted, n_ready);
+            n_done += n_ready;
+        }
+        uint8_t rmask[8] = {0};
+        int extra_n = -1;
+        CHECK(tripi_stream_wait_ready(st, views, consumed, 8, rmask, &extra_n) == 1 && extra_n == 0,
+              "wait_ready after all consumed must return 1");
+        tripi_stream_release_batch(st, views, 8);
+    }
+
+    double sf = tripi_stream_recent_io_stall_frac(st);
+    CHECK(sf >= 0.0 && sf <= 1.0, "wait_ready must populate recent_io_stall_frac (got %.4f)", sf);
+    tripi_stream_destroy(st);
+
+    /* Error propagation & clean drain check */
+    descs[3].crc32c ^= 0x12345678u;
+    TriPiStreamStore *st_err = tripi_stream_create(&scfg);
+    CHECK(st_err != NULL, "err store create failed");
+    CHECK(tripi_stream_set_descs(st_err, descs, total_exps) == 0, "err set_descs failed");
+
+    int32_t eids[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+    TriPiExpertView views[8];
+    int n_hits = 0;
+    CHECK(tripi_stream_begin_batch(st_err, 0, eids, 8, 0, views, &n_hits) == 0, "err begin_batch");
+    uint8_t consumed[8] = {0};
+    int saw_err = 0;
+    for (int iter = 0; iter < 8; iter++) {
+        uint8_t rmask[8] = {0};
+        int n_ready = 0;
+        int wrc = tripi_stream_wait_ready(st_err, views, consumed, 8, rmask, &n_ready);
+        if (wrc < 0) { saw_err = 1; break; }
+        if (wrc == 1) break;
+        for (int i = 0; i < 8; i++) if (rmask[i]) consumed[i] = 1;
+    }
+    CHECK(saw_err == 1, "wait_ready must surface CRC error on corrupted expert");
+    (void)tripi_stream_wait_batch(st_err, views, 8);
+    tripi_stream_release_batch(st_err, views, 8);
+
+    tripi_stream_destroy(st_err);
+    free(descs);
     close(fd);
 }
 
@@ -1633,6 +1763,7 @@ int main(void) {
     RUN_TEST(test_ple_multiwave_fetch_and_integrity);
     RUN_TEST(test_wait_next_completion_driven_and_error_drain);
     RUN_TEST(test_expire_prefetch_unsubmitted_preserves_demanded);
+    RUN_TEST(test_wait_ready_batched_drain_and_error);
 
     if (g_tests_failed == 0) {
         printf("ALL PASS (%d/%d tests)\n", g_tests_run, g_tests_run);

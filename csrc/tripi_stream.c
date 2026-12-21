@@ -304,6 +304,8 @@ struct TriPiStreamStore {
     int               pq_head;
     int               pq_tail;
     int               pq_count;
+    _Atomic int       pq_count_atomic;    // lock-free mirror of pq_count for fast-path expire skip
+    int               cap_waiters;        // callers parked on cv_done awaiting arena/queue capacity
     int               wake_efd;           // eventfd for waking single-issuer io_uring on demand arrival
     int               wake_signaled;      // 1 while wake_efd is non-empty (protected by st->mu)
     int               io_uring_inflight;  // 1 while worker is in/entering io_uring_wait_cqe (protected by st->mu)
@@ -611,6 +613,7 @@ static void *stream_io_worker(void *arg) {
                 IoWorkItem wi = st->prefetch_q[st->pq_head];
                 st->pq_head = (st->pq_head + 1) % IO_QUEUE_CAP;
                 st->pq_count--;
+                atomic_store_explicit(&st->pq_count_atomic, st->pq_count, memory_order_release);
                 complete_slot_locked(st, &wi, -ECANCELED);
             }
             pthread_cond_broadcast(&st->cv_done);
@@ -688,6 +691,9 @@ static void *stream_io_worker(void *arg) {
                         batch[nb++] = st->prefetch_q[st->pq_head];
                         st->pq_head = (st->pq_head + 1) % IO_QUEUE_CAP;
                         st->pq_count--;
+                    }
+                    if (take_p > 0) {
+                        atomic_store_explicit(&st->pq_count_atomic, st->pq_count, memory_order_release);
                     }
                     n_pf = take_p;
                 }
@@ -1106,7 +1112,9 @@ static void enqueue_work_locked(TriPiStreamStore *st, IoWorkItem item) {
     if (item.is_demand || !st->f18_enabled) {
         while (st->dq_count >= IO_QUEUE_CAP) {
             wake_io_worker_locked(st, 1, 0);
+            st->cap_waiters++;
             pthread_cond_wait(&st->cv_done, &st->mu);
+            st->cap_waiters--;
         }
         st->demand_q[st->dq_tail] = item;
         st->dq_tail = (st->dq_tail + 1) % IO_QUEUE_CAP;
@@ -1114,11 +1122,14 @@ static void enqueue_work_locked(TriPiStreamStore *st, IoWorkItem item) {
     } else {
         while (st->pq_count >= IO_QUEUE_CAP) {
             wake_io_worker_locked(st, 0, 0);
+            st->cap_waiters++;
             pthread_cond_wait(&st->cv_done, &st->mu);
+            st->cap_waiters--;
         }
         st->prefetch_q[st->pq_tail] = item;
         st->pq_tail = (st->pq_tail + 1) % IO_QUEUE_CAP;
         st->pq_count++;
+        atomic_store_explicit(&st->pq_count_atomic, st->pq_count, memory_order_release);
     }
 }
 
@@ -1134,6 +1145,7 @@ static int promote_prefetch_to_demand_locked(TriPiStreamStore *st, int slot_idx,
                 st->prefetch_q[cur] = st->prefetch_q[nxt];
             }
             st->pq_count--;
+            atomic_store_explicit(&st->pq_count_atomic, st->pq_count, memory_order_release);
             st->pq_tail = (st->pq_head + st->pq_count) % IO_QUEUE_CAP;
             wi.is_demand = 1;
             enqueue_work_locked(st, wi);
@@ -1546,6 +1558,8 @@ int tripi_stream_expire_prefetch(
 ) {
     if (!st || layer < 0 || layer >= st->n_layers) return 0;
     if (st->cfg.io_backend == TRIPI_STREAM_IO_MMAP_MADVISE && st->mmap_base) return 0;
+    /* R4 fast path: skip mutex acquisition completely when no speculative reads are queued */
+    if (atomic_load_explicit(&st->pq_count_atomic, memory_order_acquire) == 0) return 0;
 
     int expired = 0;
     pthread_mutex_lock(&st->mu);
@@ -1586,6 +1600,16 @@ int tripi_stream_expire_prefetch(
                         sl->last_tick = 0;
                     }
                 }
+                /* R3: Cancelled before NVMe submission -> roll back issued/requested counters so
+                 * never-read items neither trip low-hit suppression nor inflate read-amp budget. */
+                if (st->prefetch_issued > 0) st->prefetch_issued--;
+                if (wi.layer >= 0 && wi.layer < st->n_layers &&
+                    wi.expert >= 0 && wi.expert < st->n_experts && st->descs) {
+                    const TriPiExpertDesc *d = &st->descs[(size_t)wi.layer * st->n_experts + wi.expert];
+                    uint64_t wb = d->aligned_bytes ? d->aligned_bytes : d->total_bytes;
+                    if (st->prefetch_requested_bytes >= wb) st->prefetch_requested_bytes -= wb;
+                    else st->prefetch_requested_bytes = 0;
+                }
                 st->prefetch_expired++;
                 expired++;
             } else {
@@ -1594,8 +1618,9 @@ int tripi_stream_expire_prefetch(
             }
         }
         st->pq_count = new_count;
+        atomic_store_explicit(&st->pq_count_atomic, new_count, memory_order_release);
         st->pq_tail = (orig_head + new_count) % IO_QUEUE_CAP;
-        if (expired > 0) {
+        if (expired > 0 && st->cap_waiters > 0) {
             pthread_cond_broadcast(&st->cv_done);
         }
     }
@@ -1646,6 +1671,7 @@ int tripi_stream_begin_batch(
     int submitted = 0;
     int promoted = 0;
     pthread_mutex_lock(&st->mu);
+    if (!bypass_cache) st->win_batch_stall_ns = 0;
     for (int i = 0; i < n_exp; i++) {
         int e = experts[i];
         size_t key = (size_t)layer * st->n_experts + e;
@@ -1736,7 +1762,9 @@ int tripi_stream_begin_batch(
                     return -1;
                 }
                 if (submitted > 0 || promoted > 0) wake_io_worker_locked(st, 1, 0);
+                st->cap_waiters++;
                 pthread_cond_wait(&st->cv_done, &st->mu);
+                st->cap_waiters--;
                 stg = pick_staging_slot_locked(st);
             }
             StreamSlot *sl = &st->staging_slots[stg];
@@ -1780,7 +1808,9 @@ int tripi_stream_begin_batch(
                     return -1;
                 }
                 if (submitted > 0 || promoted > 0) wake_io_worker_locked(st, 1, 0);
+                st->cap_waiters++;
                 pthread_cond_wait(&st->cv_done, &st->mu);
+                st->cap_waiters--;
                 vidx = pick_victim_slot_pool_locked(st, pool, 0);
             }
             if (spill_stg >= 0) {
@@ -1979,7 +2009,7 @@ int tripi_stream_wait_next(
                 uint64_t wall_dt = (st->win_last_wait_ns > 0 && t_end > st->win_last_wait_ns)
                     ? (t_end - st->win_last_wait_ns)
                     : b_stall;
-                if (wall_dt > 500000000ULL) wall_dt = b_stall;
+                if (wall_dt > 2000000000ULL) wall_dt = b_stall;
                 if (wall_dt < b_stall) wall_dt = b_stall;
                 if (wall_dt == 0) wall_dt = 1;
                 uint32_t wslot = st->win_head & 63u;
@@ -1998,6 +2028,114 @@ int tripi_stream_wait_next(
             }
             pthread_mutex_unlock(&st->mu);
             if (out_idx) *out_idx = ready_idx;
+            return err;
+        }
+        any_wait = 1;
+        pthread_cond_wait(&st->cv_done, &st->mu);
+    }
+}
+
+int tripi_stream_wait_ready(
+    TriPiStreamStore *st,
+    TriPiExpertView *views,
+    const uint8_t *consumed,
+    int n_exp,
+    uint8_t *ready_mask,
+    int *out_n_ready
+) {
+    if (out_n_ready) *out_n_ready = 0;
+    if (ready_mask && n_exp > 0) memset(ready_mask, 0, (size_t)n_exp);
+    if (!st || !views || !ready_mask || n_exp <= 0) return 1;
+    if (st->cfg.io_backend == TRIPI_STREAM_IO_MMAP_MADVISE && st->mmap_base) {
+        int nr = 0;
+        for (int i = 0; i < n_exp; i++) {
+            if (consumed && consumed[i]) continue;
+            ready_mask[i] = 1;
+            nr++;
+        }
+        if (out_n_ready) *out_n_ready = nr;
+        return (nr > 0) ? 0 : 1;
+    }
+
+    uint64_t t0 = stream_now_ns();
+    int any_wait = 0;
+    pthread_mutex_lock(&st->mu);
+    for (;;) {
+        int remaining = 0;
+        int n_ready = 0;
+        int any_pf_inflight = 0;
+        int err = 0;
+        for (int i = 0; i < n_exp; i++) {
+            if (consumed && consumed[i]) continue;
+            remaining++;
+            if (views[i].slot_id < 0) {
+                ready_mask[i] = 1;
+                n_ready++;
+            } else {
+                StreamSlot *sl = views[i].is_staging
+                    ? &st->staging_slots[views[i].slot_id]
+                    : &st->arena_slots[views[i].slot_id];
+                if (sl->state != SLOT_LOADING) {
+                    ready_mask[i] = 1;
+                    n_ready++;
+                }
+            }
+        }
+        if (remaining == 0) {
+            pthread_mutex_unlock(&st->mu);
+            return 1;
+        }
+        if (n_ready > 0) {
+            uint64_t t_end = stream_now_ns();
+            uint64_t stall_dt = any_wait ? (t_end - t0) : 0;
+            for (int i = 0; i < n_exp; i++) {
+                if (!ready_mask[i] || views[i].slot_id < 0) continue;
+                StreamSlot *sl = views[i].is_staging
+                    ? &st->staging_slots[views[i].slot_id]
+                    : &st->arena_slots[views[i].slot_id];
+                if (!views[i].is_staging && sl->prefetch_inflight_hit) {
+                    any_pf_inflight = 1;
+                    sl->prefetch_inflight_hit = 0;
+                }
+                if (sl->io_status != 0) {
+                    views[i].status = sl->io_status;
+                    if (err == 0) err = sl->io_status;
+                }
+            }
+            if (any_wait) {
+                st->foreground_io_wait_ns += stall_dt;
+                st->io_stall_ns += stall_dt;
+                st->win_batch_stall_ns += stall_dt;
+                if (any_pf_inflight) {
+                    st->prefetch_residual_wait_ns += stall_dt;
+                }
+            }
+            /* Commit exactly one 64-sample exposed-stall window entry on the final ready wave. */
+            if (remaining == n_ready) {
+                uint64_t b_stall = st->win_batch_stall_ns;
+                st->win_batch_stall_ns = 0;
+                uint64_t wall_dt = (st->win_last_wait_ns > 0 && t_end > st->win_last_wait_ns)
+                    ? (t_end - st->win_last_wait_ns)
+                    : b_stall;
+                if (wall_dt > 2000000000ULL) wall_dt = b_stall;
+                if (wall_dt < b_stall) wall_dt = b_stall;
+                if (wall_dt == 0) wall_dt = 1;
+                uint32_t wslot = st->win_head & 63u;
+                if (st->win_count == 64u) {
+                    st->win_wall_sum_ns  -= st->win_wall_ns[wslot];
+                    st->win_stall_sum_ns -= st->win_stall_ns[wslot];
+                } else {
+                    st->win_count++;
+                }
+                st->win_wall_ns[wslot]  = wall_dt;
+                st->win_stall_ns[wslot] = b_stall;
+                st->win_wall_sum_ns    += wall_dt;
+                st->win_stall_sum_ns   += b_stall;
+                st->win_head            = (st->win_head + 1u) & 63u;
+                st->win_last_wait_ns    = t_end;
+            }
+            pthread_mutex_unlock(&st->mu);
+            if (out_n_ready) *out_n_ready = n_ready;
             return err;
         }
         any_wait = 1;

@@ -233,6 +233,18 @@ int tripi_stream_wait_next(
     int n_exp,
     int *out_idx
 );
+// Batched completion-driven wait: waits only if zero unconsumed entries are ready, then marks
+// ready_mask[i] = 1 for ALL currently ready unconsumed entries (consumed[i] == 0) and sets
+// *out_n_ready. Returns 0 when >=1 entries are ready, 1 when all entries are already consumed,
+// or <0 on any slot I/O error (views[i].status populated for all failed ready slots).
+int tripi_stream_wait_ready(
+    TriPiStreamStore *st,
+    TriPiExpertView *views,
+    const uint8_t *consumed,
+    int n_exp,
+    uint8_t *ready_mask,
+    int *out_n_ready
+);
 
 // Release pinned views back to the arena / staging ring
 void tripi_stream_release_batch(TriPiStreamStore *st, const TriPiExpertView *views, int n_exp);
