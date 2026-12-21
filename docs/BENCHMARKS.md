@@ -6,13 +6,25 @@ Compare [EcoSlop-9B](#ecoslop-9b-ecogptdualdet-v3-9b-ai-detector--universal-runt
 
 All measurements below were collected on a 32 GB CIX P1 (Sky1 / CD8180) system (Orange Pi 6 Plus reference board) with `./scripts/perf_mode.sh on`. For models larger than RAM, see [NVMe streaming](NVME_STREAMING.md). For long prompts, see [RULER 128K](LONG_CONTEXT_AND_RECALL.md). For statistically rigorous fresh-process A/B comparisons with interleaved ABBA/BAAB ordering, default 3-pair A/A noise calibration, 95% Student-t CI, and phase breakdown, run `./build/tripi-bench --paired-ab <target> --env-a "..." --env-b "..."`.
 
+## `v1.12.0` / `v1.12.1` Additions (Async I/O Pipeline, Batched Completion-Driven Streamed MoE & Ideogram 4 Zero-Copy `mmap` Borrow)
+
+Clean idle paired A-B-B-A verification (`v1.11.4` → `v1.12.1`, identical `LTO=1` + `liburing` builds, `./scripts/perf_mode.sh on`, 100% bit-exact parity across all suites):
+
+| Model / Mode | Measured Result (`v1.11.4` → `v1.12.1`) | Notes |
+| :--- | :--- | :--- |
+| [**Ideogram 4 NF4**](models/ideogram-4.md) (`ideogram-4-nf4-cpu`, `256x256`) | **`22.47 s/step`** DiT (**`-15.3%`**, **`6.08x`** vs `v1.10.0`) / **`1.94 s`** VAE (**`-24.2%`**, **`29.92x`**) / **`40.23 s`** 1-step E2E (**`-9.5%`**, **`5.69x`**) | Zero-copy `mmap` weight borrow + `MADV_WILLNEED` lookahead on 36-block Qwen3-VL-8B; **`12,214 MiB` HWM** (**`-14.5%` / `-2.07 GiB`** peak RAM vs `v1.11.4`), 4-step `124.00 -> 107.55 s` (`-13.3%`), exact `196,947 B` PNG |
+| [**Qwen3.8-Flash-Next**](models/qwen3.8-flash-next.md) (`--stream --cache-gib 14`, `pf0`, warm) | Decode `1.96` → **`2.32 tok/s`** (**`+18.0%`**) / Prefill `8.23` → **`8.32 tok/s`** (**`+1.0%`**) | `64/64` bit-exact; batched `tripi_stream_wait_ready()` + compacted `active_ks` + adaptive `target_chunks` |
+| [**Qwen3.8-Flash-Next**](models/qwen3.8-flash-next.md) (`--stream --cache-gib 14`, `pf4`) | Decode `1.47` → **`1.51 tok/s`** (**`+2.9%`**) | `64/64` bit-exact; lock-free `tripi_stream_expire_prefetch()` + exact `prefetch_issued`/`prefetch_requested_bytes` rollback |
+| [**Qwen4-35B-A3B**](models/qwen4-35b-a3b-iq3-xxs.md) (`--stream --cache-gib 4`, plain `pf4`) | Warm decode `6.26` → **`6.47 tok/s`** (**`+3.4%`**, `+21.1%` mean) / Warm prefill **`+1.9%`** | `64/64` bit-exact; unified multi-slot `q4_ple_apply_multi()` + batched completion-driven waves |
+| [**Qwen4-35B-A3B**](models/qwen4-35b-a3b-iq3-xxs.md) (`--stream --cache-gib 4`, MTP `pf4`) | Warm decode `6.09` → **`6.25 tok/s`** (**`+2.6%`**, **`+11.6%`** mean) / Prefill **`+0.5%`** | `64/64` bit-exact (`TRIPI_SPEC_GATE=0`) |
+
 ## `v1.11.0` Additions (Ideogram 4 `BFMMLA` `5.16x`/`22.67x`, Bonsai-2 9B Vision, Live Gauntlet & PanVK Split-K Probe)
 
 Measured on 32 GB CIX P1 (`Sky1`, `8x Cortex-A720`, `1000 MHz` Mali-G720, `./scripts/perf_mode.sh on`, `LTO=1`; **`31` models / `96` targets** in [`bench/scoreboard.json`](../bench/scoreboard.json), `0` skipped, `0` failed):
 
 | Model / Probe | Measured Result (`CIX P1`) | Notes |
 | :--- | :--- | :--- |
-| [**Ideogram 4 NF4**](models/ideogram-4.md) (`ideogram-4-nf4-cpu`, `256x256`) | **`22.47 s/step`** DiT (**`6.08x`**) / **`1.94 s`** VAE (**`29.92x`**) / **`40.23 s`** 1-step E2E (**`5.69x`**) | Persistent `I4ThreadPool` + ARMv9.2 `BFMMLA` 4×8 GEMM & zero-copy Qwen3-VL `mmap` borrow (`v1.12.0`); `12,214 MiB` HWM (`-14.5%` peak RAM vs `v1.11.4`) |
+| [**Ideogram 4 NF4**](models/ideogram-4.md) (`ideogram-4-nf4-cpu`, `256x256`) | **`26.49 s/step`** DiT (**`5.16x`**) / **`2.56 s`** VAE (**`22.67x`**) / **`54.81 s`** 1-step E2E (**`4.18x`**) | Historical `v1.11.0` baseline (`12,433 MiB` HWM); superseded by `v1.12.0` zero-copy `mmap` borrow above (`22.47 s/step`, `1.94 s` VAE, `40.23 s` E2E, `12,214 MiB` HWM) |
 | [**Bonsai 2 9B Vision**](models/bonsai-2-vision.md) (`bonsai-2-9b-vision-cpu`, `384px`) | `11.27 s` ViT / **`64.91 pp`** (`622` tok) / `15.85 tg128` (`e2e 28.86 s`, `3,246 MiB` RSS) | `PQ2_0-MTP` + `mmproj-Q8_0` (`576` visual tokens, `runs=3`) |
 | [**Bonsai 2 9B Vision**](models/bonsai-2-vision.md) (`bonsai-2-9b-vision-accel-spec`) | **`10.31 s` ViT (`-8.6%`)** / `64.08 pp` / **`25.87* tg128`** (`+63.2%`, `tau=2.82`, `e2e 24.95 s`) | Mali-G720 ViT (`0.24`) + built-in Auto-MTP (`3,656 MiB` RSS) |
 | **Live Agentic Coding Gauntlet** ([`bench/agent_gauntlet_baseline.json`](../bench/agent_gauntlet_baseline.json)) | **`3/3 PASS`** (`43.31 s` total: `13.93 s` / `19.18 s` / `10.19 s`) | `SmolSwarm-9B-Q4_K_M` + Zhouyi V3 NPU via `tripi-server` `v1.11.0` (`run_agent_gauntlet.sh`) |

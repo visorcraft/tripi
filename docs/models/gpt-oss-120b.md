@@ -57,3 +57,4 @@ Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `8x A720` + Cortex-A520 `
 - **Use `--prefetch-mode 2` (`pf2_markov`):** Best prefetch policy for `gpt-oss-120b` (`77.7%` cache hit rate, `62-65%` of sustained PCIe Gen4 x4 SSD ceiling). Increase `--cache-gib` up to `18.0` on a dedicated 32 GB board for `4.78-4.96 tok/s` decode and `28.05 tok/s` warmed `pp512` ([NVMe Streaming](../NVME_STREAMING.md)).
 - **Do not use `mmap` fallback:** `io_uring + O_DIRECT` (`--io-backend 0`) delivers `9.39x` the `pp512` rate and `8.00x` the decode rate of `mmap_madvise` with `8.81 GiB` lower RSS.
 - **Single-stream serving:** NVMe-streamed models run serialized at `B=1` in `tripi-server`.
+- **Batched completion-driven waves (`v1.12.1`):** Streamed `M=1` execution uses `tripi_stream_wait_ready()` and lock-free `tripi_stream_expire_prefetch()` with exact prefetch-expiry accounting while preserving bit-exact ascending router-rank FP32 reduction.

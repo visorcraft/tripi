@@ -56,7 +56,7 @@ Every operator in `csrc/tripi_ideogram4.c` is verified directly against `ideogra
 
 ## CIX P1 Acceleration & TeaCache Tuning
 
-- **Compact Native Weight Storage & ARMv9.2 `BFMMLA` Acceleration (`v1.11.0`):** `I4Linear` retains weights in native FP8 `E4M3FN` (1 B/param + per-row F32 scale) or bitsandbytes `NF4` (0.5 B/param + blockwise absmax) and executes on a persistent `I4ThreadPool` using 4-row × 8-token ARMv9.2 `BFMMLA` GEMM (`tripi_bfmmla_4rows_m8`) with a zero-division block-strided NF4 unpacker (zero extra permanent weight RAM; set `TRIPI_I4_FP32_REF=1` for FP32 reference fallback). The FLUX.2 32-ch KL VAE uses L2-blocked threaded `BFMMLA` im2col Conv2D plus threaded GroupNorm and spatial self-attention.
+- **Compact Native Weight Storage, ARMv9.2 `BFMMLA` & Zero-Copy `mmap` Borrow (`v1.11.0`–`v1.12.0`):** `I4Linear` retains weights in native FP8 `E4M3FN` (1 B/param + per-row F32 scale) or bitsandbytes `NF4` (0.5 B/param + blockwise absmax) and executes on a persistent `I4ThreadPool` using 4-row × 8-token ARMv9.2 `BFMMLA` GEMM (`tripi_bfmmla_4rows_m8`) with a zero-division block-strided NF4 unpacker (zero extra permanent weight RAM; set `TRIPI_I4_FP32_REF=1` for FP32 reference fallback). In `v1.12.0`, the 36-block / 13-tap Qwen3-VL-8B streaming encoder borrows weights directly from the active `mmap` archive (`borrowed_weight` + alignment check, eliminating ~4.2 GB of redundant copy churn) with page-aligned next-block `MADV_WILLNEED` lookahead, reducing peak RAM by **`-14.5%`** (`-2.07 GiB` HWM) and 1-step E2E wall time by **`-9.5%`** (`40.23 s`, 4-step `-13.3%` to `107.55 s`) vs `v1.11.4`. The FLUX.2 32-ch KL VAE uses L2-blocked threaded `BFMMLA` im2col Conv2D plus threaded GroupNorm and spatial self-attention.
 - **32 GB CIX P1 Memory Strategy:**
   - **NF4 (`ideogram-4-nf4-diffusers`):** Run Qwen3-VL-8B first to produce `[L_text, 53248]` conditioning features, release the text encoder, then keep conditional + unconditional DiT (`~9.4 GB`) and FLUX.2 VAE (`~335 MB`) resident in unified RAM.
   - **FP8 (`ideogram-4-fp8`):** Release Qwen3-VL-8B before loading DiT (`~9.3 GB` per transformer); if memory is tight, share `conditional_transformer` for the image-only unconditional branch (`uncond_dit = NULL`) to halve DiT RAM to `~9.3 GB`.
@@ -70,7 +70,7 @@ Every operator in `csrc/tripi_ideogram4.c` is verified directly against `ideogra
 
 Verified end-to-end on a 32 GB CIX P1 (`Sky1`, `8x Cortex-A720`, `32 GB LPDDR5`) against real gated `ideogram-ai/ideogram-4-nf4-diffusers` weights (`16.12 GB`, 27/27 SHA-256 verified files) using native C11 streaming Qwen3-VL-8B NF4 text encoder (36 executed transformer blocks with 13 retained activation taps) + NF4 split-QKV 9.3B DiT + FLUX.2 32-ch KL VAE (`--width 256 --height 256 --steps 4 --seed 42 --threads 8`):
 
-| Metric | Measured (`CIX P1`, `tripi-bench` `v1.11.0`, `LTO=1`, `8x A720 BFMMLA`) | Notes |
+| Metric | Measured (`CIX P1`, `tripi-bench` `v1.12.0+`, `LTO=1`, `8x A720 BFMMLA`) | Notes |
 | :--- | ---: | :--- |
 | **Scoreboard Target** | `ideogram-4-nf4-cpu` | [`bench/scoreboard.json`](../../bench/scoreboard.json) (`./scripts/perf_mode.sh on`) |
 | **Output PNG** | `196,947 B` (`256x256` RGB8) | Valid finite non-blank warm-toned RGB (`R=81.7±15.7`, `G=57.4±13.1`, `B=38.8±10.7`), deterministic across runs |
