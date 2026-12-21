@@ -2,6 +2,21 @@
 
 All notable changes to TriPi are documented in this file.
 
+## v1.11.1
+
+### Added
+- **Direct GGUF `Q4_K` Fused FP32 Logits & Top-K Kernels (`csrc/tripi_cix.{h,c}`, `csrc/tripi_backend_bind.{h,c}`, `tests/test_quant.c`):** Added NEON `tripi_q4_k_fp32_logits` and `tripi_q4_k_fp32_topk` kernels bound into `TriPiCixOps`, with parity tests against `tripi_v2_dequant_rows_f32`.
+- **Gemma-4 Bounded-KV Prefix Resume & Deterministic Repeat-Penalized Speculation (`csrc/tripi_gemma4.{h,c}`, `csrc/tripi_engine_c.{h,c}`, `csrc/tripi_generate.c`, `csrc/tripi_scheduler.c`, `csrc/tripi_stop_match.h`, `csrc/exports/libtripi_engine.map`):**
+  - Added single-stream bounded-KV prefix checkpoint save/load/detach (`tripi_gemma4_slot_save_live`, `tripi_gemma4_slot_load_live`, `tripi_gemma4_slot_detach_active`, `tripi_gemma4_phys_pos`, `tripi_gemma4_phys_offset`, `tripi_gemma4_rebase_count`) and `tripi_engine_generate_gemma4_resume()` wired into `TriPiScheduler`.
+  - Added deterministic repeat-penalized decode and speculative verification (`tripi_gemma4_head_last_topk`, `tripi_gemma4_step_penalized`, `tripi_gemma4_verify_batch_penalized`) plus `gemma4_logits_ready` invalidation across reset, head, and batched forward paths.
+  - Added configurable `--global-win 2048|4096|8192` to `csrc/tripi_build_tnpu.c` for Gemma-4 `.tnpu` graph builds.
+- **Server `/health` KV Metadata & `assistant_prefill` (`csrc/tripi_server.c`):** Added `assistant_prefill` string support to `/v1/chat/completions`, and exposed `global_kv_window`, `global_kv_sinks`, `global_kv_ring`, `effective_context_window`, `has_fused_topk`, and `supports_assistant_prefill` on `/health`.
+
+### Fixed
+- **Repository Hygiene (`.gitignore`):** Added `build-san/` to `.gitignore`.
+
+---
+
 ## v1.11.0
 
 ### Added
