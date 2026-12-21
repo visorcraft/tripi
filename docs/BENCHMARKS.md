@@ -12,7 +12,7 @@ Measured on 32 GB CIX P1 (`Sky1`, `8x Cortex-A720`, `1000 MHz` Mali-G720, `./scr
 
 | Model / Probe | Measured Result (`CIX P1`) | Notes |
 | :--- | :--- | :--- |
-| [**Ideogram 4 NF4**](models/ideogram-4.md) (`ideogram-4-nf4-cpu`, `256x256`) | **`26.49 s/step`** DiT (**`5.16x`**) / **`2.56 s`** VAE (**`22.67x`**) / **`54.81 s`** 1-step E2E (**`4.18x`**) | Persistent `I4ThreadPool` + ARMv9.2 `BFMMLA` 4×8 GEMM & L2-blocked im2col VAE; `12,433 MiB` HWM (`0` extra weight RAM) |
+| [**Ideogram 4 NF4**](models/ideogram-4.md) (`ideogram-4-nf4-cpu`, `256x256`) | **`22.47 s/step`** DiT (**`6.08x`**) / **`1.94 s`** VAE (**`29.92x`**) / **`40.23 s`** 1-step E2E (**`5.69x`**) | Persistent `I4ThreadPool` + ARMv9.2 `BFMMLA` 4×8 GEMM & zero-copy Qwen3-VL `mmap` borrow (`v1.12.0`); `12,214 MiB` HWM (`-14.5%` peak RAM vs `v1.11.4`) |
 | [**Bonsai 2 9B Vision**](models/bonsai-2-vision.md) (`bonsai-2-9b-vision-cpu`, `384px`) | `11.27 s` ViT / **`64.91 pp`** (`622` tok) / `15.85 tg128` (`e2e 28.86 s`, `3,246 MiB` RSS) | `PQ2_0-MTP` + `mmproj-Q8_0` (`576` visual tokens, `runs=3`) |
 | [**Bonsai 2 9B Vision**](models/bonsai-2-vision.md) (`bonsai-2-9b-vision-accel-spec`) | **`10.31 s` ViT (`-8.6%`)** / `64.08 pp` / **`25.87* tg128`** (`+63.2%`, `tau=2.82`, `e2e 24.95 s`) | Mali-G720 ViT (`0.24`) + built-in Auto-MTP (`3,656 MiB` RSS) |
 | **Live Agentic Coding Gauntlet** ([`bench/agent_gauntlet_baseline.json`](../bench/agent_gauntlet_baseline.json)) | **`3/3 PASS`** (`43.31 s` total: `13.93 s` / `19.18 s` / `10.19 s`) | `SmolSwarm-9B-Q4_K_M` + Zhouyi V3 NPU via `tripi-server` `v1.11.0` (`run_agent_gauntlet.sh`) |

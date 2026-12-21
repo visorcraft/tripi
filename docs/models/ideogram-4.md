@@ -74,10 +74,10 @@ Verified end-to-end on a 32 GB CIX P1 (`Sky1`, `8x Cortex-A720`, `32 GB LPDDR5`)
 | :--- | ---: | :--- |
 | **Scoreboard Target** | `ideogram-4-nf4-cpu` | [`bench/scoreboard.json`](../../bench/scoreboard.json) (`./scripts/perf_mode.sh on`) |
 | **Output PNG** | `196,947 B` (`256x256` RGB8) | Valid finite non-blank warm-toned RGB (`R=81.7±15.7`, `G=57.4±13.1`, `B=38.8±10.7`), deterministic across runs |
-| **Qwen3-VL-8B NF4 Text Encode + Pipeline Load** | **`25.72 s`** | 36 executed transformer blocks / 13 retained activation taps; streamed layer-by-layer & unmapped before DiT load |
-| **9.3B NF4 DiT (cond+uncond CFG)** | **`26.49 s/step`** (`134.24 s` 4-step / `346.14 s` 12-step / `558.05 s` 20-step) | **`5.16x` faster** vs `v1.10.0` (`136.64 s/step`); persistent `I4ThreadPool` + 4×8 `BFMMLA` GEMM (`12.14 GiB` HWM, zero swap, zero extra weight RAM) |
-| **FLUX.2 32-ch KL VAE Decode** | **`2.56 s`** (`256x256`) | **`22.67x` faster** vs `v1.10.0` (`58.10 s`); L2-blocked threaded `BFMMLA` im2col Conv2D + threaded GroupNorm/Attn |
-| **1-Step End-to-End Wall** | **`54.81 s`** (`PNG 0.70 ms`) | **`4.18x` faster** vs `v1.10.0` (`229.09 s`); zero-dep C11 PNG encoder |
+| **Qwen3-VL-8B NF4 Text Encode + Pipeline Load** | **`15.74 s`** | 36 executed transformer blocks / 13 retained activation taps; zero-copy `mmap` weight borrow + `MADV_WILLNEED` lookahead (`v1.12.0`, `-14.5%` / `-2.07 GiB` peak HWM vs `v1.11.4`), unmapped before DiT load |
+| **9.3B NF4 DiT (cond+uncond CFG)** | **`22.47 s/step`** (`107.55 s` 4-step / `287.27 s` 12-step / `467.00 s` 20-step) | **`6.08x` faster** vs `v1.10.0` (`136.64 s/step`); persistent `I4ThreadPool` + 4×8 `BFMMLA` GEMM (`11.93 GiB` HWM, zero swap, zero extra weight RAM) |
+| **FLUX.2 32-ch KL VAE Decode** | **`1.94 s`** (`256x256`) | **`29.92x` faster** vs `v1.10.0` (`58.10 s`); L2-blocked threaded `BFMMLA` im2col Conv2D + threaded GroupNorm/Attn |
+| **1-Step End-to-End Wall** | **`40.23 s`** (`PNG 0.65 ms`) | **`5.69x` faster** vs `v1.10.0` (`229.09 s`); zero-dep C11 PNG encoder |
 
 ## Host Unit Tests
 
