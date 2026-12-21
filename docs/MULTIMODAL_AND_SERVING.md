@@ -2,7 +2,7 @@
 
 [TriPi documentation](../README.md)
 
-TriPi ships a standalone OpenAI- and Ollama-compatible HTTP/1.1 + SSE/NDJSON server (`build/tripi-server`). It coordinates all five CIX P1 hardware complexes: Direct-C `/dev/aipu` Zhouyi V3 NPU offload, Mali-G720 GPU LM heads and ViT vision projections, Linlon VPU hardware video decoding, 8x Cortex-A720 continuous batching (`B=1..8`, or `B=1..64` for `pixelLM-10M`) with lossless speculation, and Cortex-A520 `MongrelDB v0.70.3` long-context recall.
+TriPi ships a standalone OpenAI- and Ollama-compatible HTTP/1.1 + SSE/NDJSON server (`build/tripi-server`). It coordinates all five CIX P1 hardware complexes: Direct-C `/dev/aipu` Zhouyi V3 NPU offload, Mali-G720 GPU LM heads and ViT vision projections, Linlon VPU hardware video decoding, 8x Cortex-A720 continuous batching (`B=1..8`, or `B=1..64` for `pixelLM-10M`) with lossless speculation, and Cortex-A520 `MongrelDB v0.70.4` long-context recall.
 
 ## OpenAI Server (`build/tripi-server`)
 
@@ -14,7 +14,7 @@ TriPi ships a standalone OpenAI- and Ollama-compatible HTTP/1.1 + SSE/NDJSON ser
 | **`--npu-cache <dir>`** | Heterogeneous Zhouyi V3 NPU + Cortex-A720 execution via `libtripi_npu.so` (`tripi_moe.tnpu`, `tripi_dense27b.tnpu`, `tripi_gemma4_split.tnpu`, `tripi_anima.tnpu`) | Pre-packed NPU weight dir + `.tnpu` bundle |
 | **`--max-batch <1..8>`** | Continuous batching (`TriPiScheduler` in `csrc/tripi_scheduler.c`) with immutable Split-Prefix checkpoints and non-blocking backpressured SSE queues | Supported on MoE/ShortConv/GDN (including SmolSwarm-9B), Qwen4 (`B=1..8`, up to 16 slots), and `pixelLM-10M` (`B=1..64`) |
 | **`--mmproj <path> [--vpu]`** | Still-image (`image_url`) and hardware Linlon VPU video (`video_url`) multimodal VQA via `csrc/tripi_mm.c`, `libtripi_vision.so`, and `libtripi_vpu.so` | Model-matching `mmproj` GGUF (+ `/dev/video0` for `--vpu`) |
-| **`--recall-dir <dir>`** | Persistent Cortex-A520 `MongrelDB v0.70.3` recall (`/v1/recall/{ingest,query,compress,range}`, `"use_recall": true`, optional HNSW via `--recall-embed-dim` / `--recall-embed-gguf`, and L2 Repo-PLD) | `libmongreldb.so` (`v0.70.3`) |
+| **`--recall-dir <dir>`** | Persistent Cortex-A520 `MongrelDB v0.70.4` recall (`/v1/recall/{ingest,query,compress,range}`, `"use_recall": true`, optional HNSW via `--recall-embed-dim` / `--recall-embed-gguf`, and L2 Repo-PLD) | `libmongreldb.so` (`v0.70.4`) |
 
 ### Launching the server
 
@@ -35,7 +35,7 @@ Supported HTTP endpoints:
 - `POST /v1/completions` (raw text completions, SSE + non-streaming)
 - `POST /v1/images/generations` (OpenAI text-to-image generation for Anima-Gem-2.9B and Ideogram 4; returns `{"created":...,"data":[{"b64_json":"..."}]}` with base64-encoded PNG, supporting `prompt`, `negative_prompt`, `size`, `width`, `height`, `steps`, `cfg_scale`, `seed`, `sampler`, `teacache`, and `vae_tiling`)
 - `POST /v1/detect` (AI-text and humanized-AI detection when `--detect-heads` is loaded, e.g., EcoSlop-9B `ecogpt/dualdet-v3-9b`; accepts single `{"text":"..."}` or batch `{"texts":[...]}` up to 16 items, enforces strict UTF-8 / `<= 24,000` UTF-16 units / `<= 4,000` words / `<= 160,000` request bytes (`413`), returns calibrated `label`, `p_human`, `p_ai`, `p_gz5_human`, `p_pg41_human`, `origin_probs`, `passes_*`, raw-input `text_sha256`, and never logs or echoes user text)
-- `POST /v1/recall/ingest` (chunks UTF-8 text on Cortex-A520 cores with exact source byte/line coordinates into MongrelDB `v0.70.3` FM-index + Sparse BM25 + optional HNSW, and feeds L2 Repo-PLD)
+- `POST /v1/recall/ingest` (chunks UTF-8 text on Cortex-A520 cores with exact source byte/line coordinates into MongrelDB `v0.70.4` FM-index + Sparse BM25 + optional HNSW, and feeds L2 Repo-PLD)
 - `POST /v1/recall/query` (microsecond-level FM-index exact substring + Sparse BM25 + Corpus-IDF distillation + optional HNSW hybrid RRF retrieval)
 - `POST /v1/recall/compress` (archives oversized tool outputs in `ToolOutputArchive` and returns a compact preview + handle)
 - `POST /v1/recall/range` (fetches an exact byte/line range from an archived tool output handle)
@@ -68,7 +68,7 @@ Pi and pi-swarm use `/v1/chat/completions` (`api: "openai-completions"`). `logpr
 
 ### Offline repository indexer (`build/tripi-index`)
 
-Index an entire repository or document tree directly into a Cortex-A520 `MongrelDB v0.70.3` store (with optional HNSW embeddings and Repo-PLD tokenization) before starting `build/tripi-server`:
+Index an entire repository or document tree directly into a Cortex-A520 `MongrelDB v0.70.4` store (with optional HNSW embeddings and Repo-PLD tokenization) before starting `build/tripi-server`:
 
 ```bash
 ./build/tripi-index --out ~/.cache/tripi/recall_db --overwrite \
@@ -129,7 +129,7 @@ Runtime Vulkan 1.4 capability discovery (`Mali-G720 MC10`, `panvk`, `subgroup_si
 | Arm China Zhouyi V3 | 30 TOPS, 3 cores x 4 TECs via Direct-C `/dev/aipu` (`libtripi_npu.so`, `tripi-build-tnpu`, `tripi-pack-npu`). |
 | Arm Mali-G720 Immortalis MC10 | Mainline Panthor and Mesa `panvk` Vulkan 1.4 (`libtripi_cix.so`, `libtripi_vision.so`) for LM heads and ViT vision. |
 | 7 to 8 Armv9.2 Cortex-A720 cores | C11 NEON kernels (`libtripi_v2.so`, `libtripi_v4.so`) using `SMMLA`, `USMMLA`, `BFMMLA`, `USDOT`, and `SDOT`. |
-| 4 Cortex-A520 cores | `cpu1` handles Vulkan submission and coherent flag polling; `cpu2` handles async NPU submission; `cpu2..4` handle `MongrelDB v0.70.3` recall (`libtripi_recall.so`) and `io_uring` NVMe streaming (`csrc/tripi_stream.c`). |
+| 4 Cortex-A520 cores | `cpu1` handles Vulkan submission and coherent flag polling; `cpu2` handles async NPU submission; `cpu2..4` handle `MongrelDB v0.70.4` recall (`libtripi_recall.so`) and `io_uring` NVMe streaming (`csrc/tripi_stream.c`). |
 | Linlon VPU | The `amvx` V4L2 M2M driver exposes `/dev/video0` (`libtripi_vpu.so`) for zero-copy `RGBM` DMA-BUF video decode. |
 
 ## Runtime and build components

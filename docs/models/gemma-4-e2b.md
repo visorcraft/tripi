@@ -79,6 +79,6 @@ Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `7x A720`, `tmax=4096`, `
 
 - **NPU bundle required:** Unlike MoE and Dense-27B models, Gemma 4 E2B requires a compatible `TNPU0003` split bundle (`tripi_gemma4_split.tnpu`) and `build/libtripi_cix.so` for accelerated execution; it fails to load if `--npu-cache` is missing its bundle.
 - **DSpark `k=3` auto-calibration:** Speculative decoding automatically selects `k=3` (`M=4` NPU graph), lifting `tg128` by `+54%` on `fast` (`27.52 -> 42.47* tok/s`) and `+68%` on `lossless` (`16.84 -> 28.29* tok/s`). Note that `pp512` is lower when DSpark is loaded because the drafter also prefills the prompt.
-- **19.12 MiB bounded KV + 128K recall:** Default `TRIPI_GLOBAL_KV_WINDOW=2048` / `TRIPI_GLOBAL_KV_SINKS=64` keeps KV flat at `19.12 MiB` even at 128K-1M+ tokens. Pair with `--recall-dir` (Cortex-A520 `MongrelDB v0.70.3`) for `90.0%-100.0%` strict 128K retrieval ([Long Context & Recall](../LONG_CONTEXT_AND_RECALL.md)).
+- **19.12 MiB bounded KV + 128K recall:** Default `TRIPI_GLOBAL_KV_WINDOW=2048` / `TRIPI_GLOBAL_KV_SINKS=64` keeps KV flat at `19.12 MiB` even at 128K-1M+ tokens. Pair with `--recall-dir` (Cortex-A520 `MongrelDB v0.70.4`) for `90.0%-100.0%` strict 128K retrieval ([Long Context & Recall](../LONG_CONTEXT_AND_RECALL.md)).
 - **Single-stream serving:** Gemma 4 runs cleanly serialized at `B=1` inside `tripi-server`.
 - **Vision & VPU:** Still images (`240x240` in `142.5 ms`, `384x384` in `430.3 ms`) and Linlon VPU H.264/HEVC video (`0.32 ms` warm frame) run natively with `--mmproj` and `--vpu`.

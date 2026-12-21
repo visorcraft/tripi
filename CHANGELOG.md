@@ -2,6 +2,13 @@
 
 All notable changes to TriPi are documented in this file.
 
+## v1.11.2
+
+### Changed
+- **MongrelDB `v0.70.4` Upgrade (`csrc/tripi_version.h`, recall sources, tests, docs):** Updated `TRIPI_MONGRELDB_VERSION` and runtime/documentation references from `0.70.3` to official `visorcraft/MongrelDB v0.70.4` (hardened bitmap visibility across recovery/spill/checkpoint open/pin rebuild, snapshot-keyed RLS caching, and visibility-ordered native query limits; 100% C FFI ABI compatible, live-verified against `libmongreldb.so` `v0.70.4`).
+
+---
+
 ## v1.11.1
 
 ### Added

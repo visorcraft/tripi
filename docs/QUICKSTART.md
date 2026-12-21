@@ -10,7 +10,7 @@ Step-by-step guide to build, verify, and run **TriPi** (C11 + Vulkan SPIR-V) on 
 
 ## 1. Prerequisites
 
-Plain CPU execution on the 8x Armv9.2 Cortex-A720 cores runs any supported GGUF or SafeTensors model out of the box with only `gcc` and `make`. Adding the optional Zhouyi V3 NPU driver, Mali-G720 PanVK Vulkan stack, Linlon VPU, `liburing`, and MongrelDB `v0.70.3` unlocks full 5-complex heterogeneous acceleration.
+Plain CPU execution on the 8x Armv9.2 Cortex-A720 cores runs any supported GGUF or SafeTensors model out of the box with only `gcc` and `make`. Adding the optional Zhouyi V3 NPU driver, Mali-G720 PanVK Vulkan stack, Linlon VPU, `liburing`, and MongrelDB `v0.70.4` unlocks full 5-complex heterogeneous acceleration.
 
 | Component | Required? | Reference Configuration |
 | :--- | :--- | :--- |
@@ -21,7 +21,7 @@ Plain CPU execution on the 8x Armv9.2 Cortex-A720 cores runs any supported GGUF 
 | **Zhouyi V3 NPU Driver** | Optional (NPU offload) | [`visorcraft/sky1-zhouyi-v3-driver`](https://github.com/visorcraft/sky1-zhouyi-v3-driver) zero-copy `aipu.ko` (`/dev/aipu`) on Linux `6.19+` DT (`acpi=off`). Runtime inference only needs `aipu.ko` + a `.tnpu` bundle. |
 | **Zhouyi V3 Toolchain (`libaiputoolchain.so`)** | Optional (building `.tnpu` bundles only) | Shipped at `/usr/share/cix/lib/onnxruntime/` by the aarch64 CIX vendor package `cix-npu-onnxruntime` (preinstalled in the official CIX Debian/Ubuntu image; requires sibling `libaipu_buildingtool.so` and `libaiputoolchain_core.so`, and does **not** link or require `libAIPUOGB.so.1`). Override with `ZHOUYI_TOOLCHAIN_DIR`. **Not required** for `tripi-cli`, `tripi-server`, `tripi-pack-npu`, or when using prebuilt weight-free MoE (`TNPU0001`), Dense/FLUNG (`TNPU0002`), and Anima-Gem-2.9B (`TNPU0005`) `.tnpu` release assets. Building Gemma 4 E2B (`TNPU0003`) and Nemotron-3.5-Bolt-E4B (`TNPU0004`) bundles locally does require `libaiputoolchain.so`. |
 | **Linlon VPU** | Optional (hardware video) | `/dev/video0` (`amvx` V4L2 M2M) for zero-copy H.264/HEVC to `RGBM` DMA-BUF decode |
-| **MongrelDB `v0.70.3`** | Optional (1M+ recall) | `libmongreldb.so` placed under `vendor/mongreldb/` or set via `TRIPI_MONGRELDB_LIB` |
+| **MongrelDB `v0.70.4`** | Optional (1M+ recall) | `libmongreldb.so` placed under `vendor/mongreldb/` or set via `TRIPI_MONGRELDB_LIB` |
 
 Install OS build dependencies on CIX P1 Linux:
 
@@ -305,7 +305,7 @@ gunzip -c tripi_dense27b_q4t_ff9984_attn6144_wo0_hdmd0.tnpu.gz \
 | **Anima-Gem-2.9B** (`40L` Cosmos DiT, `Q8_0` NPU+CPU) | `anima-q8 --npu-ratio 0.15` | `40 / 2048 / 8192` (`geoms=48,144,288`, `342.8 MiB` WBUF) | `tripi_anima_q8_nl40_H2048_FF8192_r15_g48_144_288.tnpu.gz` |
 
 ### Offline Cortex-A520 Repository Indexing (`build/tripi-index`)
-Pre-index a code repository or document tree into a `MongrelDB v0.70.3` store (with optional HNSW embeddings and Repo-PLD tokenization):
+Pre-index a code repository or document tree into a `MongrelDB v0.70.4` store (with optional HNSW embeddings and Repo-PLD tokenization):
 
 ```bash
 ./build/tripi-index --out ~/.cache/tripi/recall_db --overwrite --embed-dim 128 \
@@ -316,7 +316,7 @@ Pre-index a code repository or document tree into a `MongrelDB v0.70.3` store (w
 
 ## 5. Serving Over HTTP/1.1 + SSE with `build/tripi-server`
 
-Start the standalone OpenAI-compatible HTTP/1.1 + SSE server with optional Bearer auth, Direct-C NPU offload, Hybrid PLD+MTP speculation, and Cortex-A520 `MongrelDB v0.70.3` recall:
+Start the standalone OpenAI-compatible HTTP/1.1 + SSE server with optional Bearer auth, Direct-C NPU offload, Hybrid PLD+MTP speculation, and Cortex-A520 `MongrelDB v0.70.4` recall:
 
 ```bash
 ./build/tripi-server \
@@ -424,7 +424,7 @@ Measured on 32 GB CIX P1 (`SmolSwarm-9B-Q4_K_M`, Zhouyi V3 NPU + Mali-G720 GPU h
 | Environment Variable | Default | Description |
 | :--- | :--- | :--- |
 | `TRIPI_MODELS_DIR` | `~/ai_models` | Root directory for GGUFs and NPU caches (used by `tripi-test` and `tripi-bench`) |
-| `TRIPI_MONGRELDB_LIB` | `vendor/mongreldb/libmongreldb.so` | Path to `libmongreldb.so` (`MongrelDB v0.70.3`) for Cortex-A520 recall |
+| `TRIPI_MONGRELDB_LIB` | `vendor/mongreldb/libmongreldb.so` | Path to `libmongreldb.so` (`MongrelDB v0.70.4`) for Cortex-A520 recall |
 | `ZHOUYI_TOOLCHAIN_DIR` | `/usr/share/cix/lib/onnxruntime` | Directory containing `libaiputoolchain.so` (and sibling `libaipu_buildingtool.so`, `libaiputoolchain_core.so`) for offline `tripi-build-tnpu` synthesis only |
 | `TRIPI_ANIMA_GPU_ATTN` | `0` | Set to `1` to enable opt-in Mali-G720 FP16 Flash-Attention for Anima-Gem-2.9B (defaults off; `8x A720` NEON Flash-Attention is faster) |
 | `TRIPI_LORA_F32` | unset | Set to `1` to keep runtime LoRA matrices in `FP32` instead of the default ARMv9.2 `BF16` `BFMMLA` fast path |

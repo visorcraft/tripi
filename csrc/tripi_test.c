@@ -7,7 +7,7 @@
  *   3. TriPi v4 runtime lifecycle, resource counters, MXFP4/FP8/Tree validation
  *   4. Hardware CRC32C & NVMe StreamStore bounded lifecycle
  *   5. GGUF single & multi-shard reader + BPE/SPM tokenizer roundtrip & streaming UTF-8
- *   6. Cortex-A520 MongrelDB v0.70.3 Recall ingest, FM-index, and Sparse BM25 query
+ *   6. Cortex-A520 MongrelDB v0.70.4 Recall ingest, FM-index, and Sparse BM25 query
  *   7. Pure-C Dense GQA & MoE inference determinism, stop strings, and sampling seed parity
  *   8. Pure-C HTTP/1.1 + SSE Server (health, auth, models, recall, chat, SSE, metrics, SIGTERM)
  */

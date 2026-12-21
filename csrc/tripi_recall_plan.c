@@ -1,5 +1,5 @@
 /*
- * tripi_recall_plan.c - Pure-C Cortex-A520 MongrelDB v0.70.3 Recall Manager,
+ * tripi_recall_plan.c - Pure-C Cortex-A520 MongrelDB v0.70.4 Recall Manager,
  *                       UTF-8 Coordinate Stitcher, Corpus-IDF Distillation,
  *                       HNSW Embeddings, and ToolOutputArchive.
  */
@@ -25,7 +25,7 @@
 #include "tripi_hash.h"
 #include "tripi_v2.h"
 
-/* MongrelDB v0.70.3 C ABI subset */
+/* MongrelDB v0.70.4 C ABI subset */
 #define MDB_OK                   0
 #define MDB_COL_PRIMARY_KEY      2
 #define MDB_TYPE_INT64           4

@@ -9,7 +9,7 @@
  *   POST /v1/completions       - OpenAI text completions (SSE streaming + non-streaming)
  *   POST /v1/images/generations - OpenAI text-to-image generation (Anima-Gem-2.9B, b64_json PNG)
  *   POST /v1/detect            - EcoSlop-9B AI-text classification
- *   POST /v1/recall/ingest     - Ingest document into Cortex-A520 MongrelDB v0.70.3 + L2 Repo-PLD
+ *   POST /v1/recall/ingest     - Ingest document into Cortex-A520 MongrelDB v0.70.4 + L2 Repo-PLD
  *   POST /v1/recall/query      - Query Cortex-A520 MongrelDB recall store (coords + optional IDF distill)
  *   POST /v1/recall/compress   - Compress verbose tool output into Pure-C ToolOutputArchive + recall
  *   POST /v1/recall/range      - Recover exact 1-based line range & UTF-8 coordinates from archive_id
