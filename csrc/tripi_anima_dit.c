@@ -1380,7 +1380,10 @@ static int resolve_dit_st_path(const char *model_path, char *out_path, size_t ca
     }
     if (S_ISDIR(sb.st_mode)) {
         static const char *CANDS[] = {
+            "%s/Anima-Gem-2.9B-v3.safetensors",
             "%s/Anima-Gem-2.9B-v2.safetensors",
+            "%s/Anima-Gem-2.9B-v1.1.safetensors",
+            "%s/Anima-Gem-2.9B-v1.safetensors",
             "%s/diffusers_merged/transformer/diffusion_pytorch_model.safetensors",
             "%s/transformer/diffusion_pytorch_model.safetensors",
             "%s/diffusion_pytorch_model.safetensors",

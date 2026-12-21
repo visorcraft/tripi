@@ -133,11 +133,18 @@ int test_anima_dit_unit(void) {
         }
     }
 
-    /* 5. Optional live PyTorch parity check when Anima-Gem-2.9B-v2 is present on board */
+    /* 5. Optional live parity check when Anima-Gem-2.9B-v3 or v2 is present on board */
     char models_root[512], ckpt[1024];
     resolve_models_root(models_root, sizeof(models_root));
-    snprintf(ckpt, sizeof(ckpt), "%s/anima-gem-2.9b/Anima-Gem-2.9B-v2.safetensors", models_root);
-    if (path_is_file(ckpt) && path_is_file("/tmp/anima_dit_ref/out_bf16.f32")) {
+    bool is_v3 = false;
+    snprintf(ckpt, sizeof(ckpt), "%s/anima-gem-2.9b/Anima-Gem-2.9B-v3.safetensors", models_root);
+    if (path_is_file(ckpt)) {
+        is_v3 = true;
+    } else {
+        snprintf(ckpt, sizeof(ckpt), "%s/anima-gem-2.9b/Anima-Gem-2.9B-v2.safetensors", models_root);
+    }
+    bool has_v2_ref = (!is_v3 && path_is_file("/tmp/anima_dit_ref/out_bf16.f32"));
+    if (path_is_file(ckpt) && (is_v3 || has_v2_ref)) {
         const int lat_h = 16, lat_w = 16, ctx_len = 32;
         const size_t lat_n = 16u * (size_t)lat_h * (size_t)lat_w;
         float *lat_in = (float *)malloc(lat_n * sizeof(float));
@@ -146,35 +153,47 @@ int test_anima_dit_unit(void) {
         float *got_out = (float *)malloc(lat_n * sizeof(float));
         EXPECT(lat_in && ctx_in && ref_out && got_out, "OOM in parity test");
 
-        FILE *f1 = fopen("/tmp/anima_dit_ref/latent_in.f32", "rb");
-        FILE *f2 = fopen("/tmp/anima_dit_ref/ctx_in.f32", "rb");
-        FILE *f3 = fopen("/tmp/anima_dit_ref/out_bf16.f32", "rb");
-        EXPECT(f1 && f2 && f3, "failed opening ref dumps");
-        size_t n1 = fread(lat_in, sizeof(float), lat_n, f1);
-        size_t n2 = fread(ctx_in, sizeof(float), (size_t)ctx_len * 1024u, f2);
-        size_t n3 = fread(ref_out, sizeof(float), lat_n, f3);
-        fclose(f1); fclose(f2); fclose(f3);
-        EXPECT(n1 == lat_n && n2 == (size_t)ctx_len * 1024u && n3 == lat_n, "short read on ref dumps");
+        const char *ref_label = "PyTorch BF16 ref";
+        if (has_v2_ref) {
+            FILE *f1 = fopen("/tmp/anima_dit_ref/latent_in.f32", "rb");
+            FILE *f2 = fopen("/tmp/anima_dit_ref/ctx_in.f32", "rb");
+            FILE *f3 = fopen("/tmp/anima_dit_ref/out_bf16.f32", "rb");
+            EXPECT(f1 && f2 && f3, "failed opening ref dumps");
+            size_t n1 = fread(lat_in, sizeof(float), lat_n, f1);
+            size_t n2 = fread(ctx_in, sizeof(float), (size_t)ctx_len * 1024u, f2);
+            size_t n3 = fread(ref_out, sizeof(float), lat_n, f3);
+            fclose(f1); fclose(f2); fclose(f3);
+            EXPECT(n1 == lat_n && n2 == (size_t)ctx_len * 1024u && n3 == lat_n, "short read on ref dumps");
+        } else {
+            ref_label = "BF16 CPU ref (v3)";
+            tripi_anima_randn(77, lat_in, lat_n);
+            tripi_anima_randn(78, ctx_in, (size_t)ctx_len * 1024u);
+            TriPiAnimaDit *dit_ref = tripi_anima_dit_open(ckpt, TRIPI_ANIMA_QUANT_BF16, NULL, NULL, err, sizeof(err));
+            EXPECT(dit_ref != NULL, "tripi_anima_dit_open(BF16 ref) failed: %s", err);
+            EXPECT(tripi_anima_dit_forward(dit_ref, lat_in, 1, lat_h, lat_w, 0.75f, ctx_in, ctx_len, ref_out) == 0,
+                   "tripi_anima_dit_forward(BF16 ref) failed");
+            tripi_anima_dit_close(dit_ref);
+        }
 
-        /* Test Q8_0 parity against PyTorch BF16 reference */
+        /* Test Q8_0 parity against BF16 reference */
         TriPiAnimaDit *dit = tripi_anima_dit_open(ckpt, TRIPI_ANIMA_QUANT_Q8, NULL, NULL, err, sizeof(err));
         EXPECT(dit != NULL, "tripi_anima_dit_open(Q8) failed: %s", err);
         EXPECT(tripi_anima_dit_forward(dit, lat_in, 1, lat_h, lat_w, 0.75f, ctx_in, ctx_len, got_out) == 0,
                "tripi_anima_dit_forward(Q8) failed");
         double cos_q8 = cosine_sim(got_out, ref_out, lat_n);
-        printf("    [anima-dit] Q8 vs PyTorch BF16 ref (128x128, 40L): cos=%.6f (w=%.2f GB)\n",
-               cos_q8, (double)tripi_anima_dit_weight_bytes(dit) / 1e9);
+        printf("    [anima-dit] Q8 vs %s (128x128, 40L): cos=%.6f (w=%.2f GB)\n",
+               ref_label, cos_q8, (double)tripi_anima_dit_weight_bytes(dit) / 1e9);
         tripi_anima_dit_close(dit);
         EXPECT(cos_q8 > 0.995, "Q8 DiT parity too low: cos=%.6f", cos_q8);
 
-        /* Test Q4_t parity against PyTorch BF16 reference */
+        /* Test Q4_t parity against BF16 reference */
         dit = tripi_anima_dit_open(ckpt, TRIPI_ANIMA_QUANT_Q4, NULL, NULL, err, sizeof(err));
         EXPECT(dit != NULL, "tripi_anima_dit_open(Q4) failed: %s", err);
         EXPECT(tripi_anima_dit_forward(dit, lat_in, 1, lat_h, lat_w, 0.75f, ctx_in, ctx_len, got_out) == 0,
                "tripi_anima_dit_forward(Q4) failed");
         double cos_q4 = cosine_sim(got_out, ref_out, lat_n);
-        printf("    [anima-dit] Q4_t vs PyTorch BF16 ref (128x128, 40L): cos=%.6f (w=%.2f GB)\n",
-               cos_q4, (double)tripi_anima_dit_weight_bytes(dit) / 1e9);
+        printf("    [anima-dit] Q4_t vs %s (128x128, 40L): cos=%.6f (w=%.2f GB)\n",
+               ref_label, cos_q4, (double)tripi_anima_dit_weight_bytes(dit) / 1e9);
         tripi_anima_dit_close(dit);
         EXPECT(cos_q4 > 0.96, "Q4_t DiT parity too low: cos=%.6f", cos_q4);
 
@@ -188,7 +207,7 @@ int test_anima_dit_unit(void) {
             EXPECT(tripi_anima_dit_forward(dit, lat_in, 1, lat_h, lat_w, 0.75f, ctx_in, ctx_len, got_out) == 0,
                    "tripi_anima_dit_forward(NPU Q8) failed");
             double cos_npu_q8 = cosine_sim(got_out, ref_out, lat_n);
-            printf("    [anima-dit] NPU+CPU Q8 vs PyTorch BF16 ref (128x128, 40L): cos=%.6f\n", cos_npu_q8);
+            printf("    [anima-dit] NPU+CPU Q8 vs %s (128x128, 40L): cos=%.6f\n", ref_label, cos_npu_q8);
             tripi_anima_dit_close(dit);
             EXPECT(cos_npu_q8 > 0.995, "NPU Q8 DiT parity too low: cos=%.6f", cos_npu_q8);
         }
@@ -198,7 +217,7 @@ int test_anima_dit_unit(void) {
             EXPECT(tripi_anima_dit_forward(dit, lat_in, 1, lat_h, lat_w, 0.75f, ctx_in, ctx_len, got_out) == 0,
                    "tripi_anima_dit_forward(NPU Q4) failed");
             double cos_npu_q4 = cosine_sim(got_out, ref_out, lat_n);
-            printf("    [anima-dit] NPU+CPU Q4_t vs PyTorch BF16 ref (128x128, 40L): cos=%.6f\n", cos_npu_q4);
+            printf("    [anima-dit] NPU+CPU Q4_t vs %s (128x128, 40L): cos=%.6f\n", ref_label, cos_npu_q4);
             tripi_anima_dit_close(dit);
             EXPECT(cos_npu_q4 > 0.96, "NPU Q4_t DiT parity too low: cos=%.6f", cos_npu_q4);
         }

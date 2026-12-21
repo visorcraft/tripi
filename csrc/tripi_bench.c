@@ -960,9 +960,20 @@ static int run_sched_batch_once(const char *id, TriPiScheduler *sched, const int
 static int run_anima_target_json(const BenchTarget *bt, const char *root, int runs, TriPiJsonBuf *jb) {
     char model_dir[1024], ckpt_path[1100], npu_dir[1024] = {0};
     snprintf(model_dir, sizeof(model_dir), "%s/%s", root, bt->rel_gguf);
-    snprintf(ckpt_path, sizeof(ckpt_path), "%s/Anima-Gem-2.9B-v2.safetensors", model_dir);
-    if (!file_exists(ckpt_path)) {
-        fprintf(stderr, "[bench] SKIP %-28s (missing %s)\n", bt->id, ckpt_path);
+    static const char *ANIMA_CKPTS[] = {
+        "%s/Anima-Gem-2.9B-v3.safetensors",
+        "%s/Anima-Gem-2.9B-v2.safetensors",
+        "%s/Anima-Gem-2.9B-v1.1.safetensors",
+        "%s/Anima-Gem-2.9B-v1.safetensors",
+    };
+    ckpt_path[0] = '\0';
+    for (size_t i = 0; i < sizeof(ANIMA_CKPTS) / sizeof(ANIMA_CKPTS[0]); i++) {
+        snprintf(ckpt_path, sizeof(ckpt_path), ANIMA_CKPTS[i], model_dir);
+        if (file_exists(ckpt_path)) break;
+        ckpt_path[0] = '\0';
+    }
+    if (!ckpt_path[0]) {
+        fprintf(stderr, "[bench] SKIP %-28s (missing Anima-Gem-2.9B-v{3,2,1.1,1}.safetensors in %s)\n", bt->id, model_dir);
         return 2;
     }
 

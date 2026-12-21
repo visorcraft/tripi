@@ -253,7 +253,7 @@ Pack GGUF or SafeTensors weights for MoE, Dense, Gemma 4, FLUNG, or Anima (`buil
 ./build/tripi-build-tnpu --mode dense27b --cache /path/to/muse-glimmer-npu
 
 ./build/tripi-pack-npu --mode anima-q4t --npu-ratio 0.15 \
-  -m /path/to/anima-gem-2.9b/Anima-Gem-2.9B-v2.safetensors -o /path/to/anima-gem-2.9b/npu_q4t
+  -m /path/to/anima-gem-2.9b/Anima-Gem-2.9B-v3.safetensors -o /path/to/anima-gem-2.9b/npu_q4t
 ./build/tripi-build-tnpu --mode anima --cache /path/to/anima-gem-2.9b/npu_q4t --geoms 48,144,288
 ```
 

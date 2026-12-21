@@ -6,7 +6,7 @@
 
 | Property | Value |
 | :--- | :--- |
-| **Quant / Format** | SafeTensors (`Anima-Gem-2.9B-v2.safetensors` `5.84 GB`, `Qwen3-0.6B` `1.19 GB`, Wan 2.1 16-ch VAE `254 MB`, HF `tokenizer.json`), runtime `Q8_0` (`--anima-quant q8`), `Q4_t` (`--anima-quant q4`, recommended with NPU), or `BF16` (`--anima-quant bf16`) |
+| **Quant / Format** | SafeTensors (`Anima-Gem-2.9B-v3.safetensors` `5.84 GB`, drop-in upgrade over `v2`; `Qwen3-0.6B` `1.19 GB`, Wan 2.1 16-ch VAE `254 MB`, HF `tokenizer.json`), runtime `Q8_0` (`--anima-quant q8`), `Q4_t` (`--anima-quant q4`, recommended with NPU), or `BF16` (`--anima-quant bf16`) |
 | **Architecture / Params** | `anima-cosmos-2.9b` (40-layer `CosmosTransformer3DModel` DiT, `H=2048`, `FF=8192`, `NH=16`, `HD=128`, 3D spatial-temporal RoPE `rope_scale=[1,4,4]`, AdaLN-LoRA; `Qwen3-0.6B` + 6-layer `AnimaLLMAdapter` text encoder; Wan 2.1 `AutoencoderKLWan` `T=1` 2D-collapsed `BFMMLA` VAE decoder) |
 | **RAM + NPU WBUF Footprint** | NPU+CPU `Q4_t` (recommended): `1,158.7 MiB` CPU weights + `166.9 MiB` WBUF (`3,543.9 MiB` peak HWM, `-62%` vs CPU `Q8_0`); NPU+CPU `Q8_0`: `2,207.3 + 342.8 MiB` (`4,565.1 MiB` HWM); CPU `Q8_0`: `2,550.0 + 0 MiB` (`9,370.4 MiB` HWM) |
 | **NPU / Stream Prep** | Optional Zhouyi V3 `TNPU0005` (`tripi-pack-npu --mode anima-q4t` or `anima-q8` + prebuilt weight-free `tripi_anima_q4t_nl40_H2048_FF8192_r15_g48_144_288.tnpu.gz` / `tripi_anima_q8_nl40_H2048_FF8192_r15_g48_144_288.tnpu.gz` from [`v1.9.0` release](https://github.com/visorcraft/tripi/releases/tag/v1.9.0), or build locally with `tripi-build-tnpu --mode anima --geoms 48,144,288`); runs out of the box on `8x Cortex-A720` CPU without packing |
@@ -17,12 +17,12 @@
 
 ### Preparation (Download + Optional `TNPU0005` Pack & Build)
 
-Download `zamay/Anima-Gem-2.9B` assets (`Anima-Gem-2.9B-v2.safetensors`, `diffusers_merged/text_encoder/`, `diffusers_merged/tokenizer/`, `diffusers_merged/t5_tokenizer/`, `diffusers_merged/vae/`, and configs) into `/path/to/anima-gem-2.9b/`. For Zhouyi V3 NPU + `8x Cortex-A720` acceleration (`0` fallbacks, `-62%` peak RAM), pack the DiT weights and either decompress the prebuilt weight-free `TNPU0005` bundle from the [`v1.9.0` release](https://github.com/visorcraft/tripi/releases/tag/v1.9.0) or build it locally:
+Download `zamay/Anima-Gem-2.9B` assets (`Anima-Gem-2.9B-v3.safetensors`, `diffusers_merged/text_encoder/`, `diffusers_merged/tokenizer/`, `diffusers_merged/t5_tokenizer/`, `diffusers_merged/vae/`, and configs) into `/path/to/anima-gem-2.9b/`. TriPi automatically selects `Anima-Gem-2.9B-v3.safetensors` first (falling back to `v2`, `v1.1`, `v1`, or `--dit <file>` override). For Zhouyi V3 NPU + `8x Cortex-A720` acceleration (`0` fallbacks, `-62%` peak RAM), pack the DiT weights and either decompress the prebuilt weight-free `TNPU0005` bundle from the [`v1.9.0` release](https://github.com/visorcraft/tripi/releases/tag/v1.9.0) or build it locally:
 
 ```bash
 # Recommended Q4_t NPU+CPU pack (1,158.7 MiB CPU + 166.9 MiB WBUF, 19.96 s/step at 512x512)
 ./build/tripi-pack-npu --mode anima-q4t --npu-ratio 0.15 \
-  -m /path/to/anima-gem-2.9b/Anima-Gem-2.9B-v2.safetensors \
+  -m /path/to/anima-gem-2.9b/Anima-Gem-2.9B-v3.safetensors \
   -o /path/to/anima-gem-2.9b/npu_q4t
 # Option A (no vendor NPU compiler needed): decompress prebuilt release bundle
 gunzip -c tripi_anima_q4t_nl40_H2048_FF8192_r15_g48_144_288.tnpu.gz \
@@ -32,7 +32,7 @@ gunzip -c tripi_anima_q4t_nl40_H2048_FF8192_r15_g48_144_288.tnpu.gz \
 
 # High-precision Q8_0 NPU+CPU pack (2,207.3 MiB CPU + 342.8 MiB WBUF, 22.41 s/step at 512x512)
 ./build/tripi-pack-npu --mode anima-q8 --npu-ratio 0.15 \
-  -m /path/to/anima-gem-2.9b/Anima-Gem-2.9B-v2.safetensors \
+  -m /path/to/anima-gem-2.9b/Anima-Gem-2.9B-v3.safetensors \
   -o /path/to/anima-gem-2.9b/npu_q8
 gunzip -c tripi_anima_q8_nl40_H2048_FF8192_r15_g48_144_288.tnpu.gz \
   > /path/to/anima-gem-2.9b/npu_q8/tripi_anima.tnpu

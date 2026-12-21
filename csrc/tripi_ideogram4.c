@@ -4578,8 +4578,16 @@ bool tripi_i4_is_model_dir(const char *path) {
     if (i4_path_is_file(buf)) return true;
 
     /* Explicitly exclude Anima model directories without Ideogram4Pipeline metadata. */
-    snprintf(buf, sizeof(buf), "%s/Anima-Gem-2.9B-v2.safetensors", path);
-    if (i4_path_is_file(buf)) return false;
+    static const char *ANIMA_EXCL[] = {
+        "%s/Anima-Gem-2.9B-v3.safetensors",
+        "%s/Anima-Gem-2.9B-v2.safetensors",
+        "%s/Anima-Gem-2.9B-v1.1.safetensors",
+        "%s/Anima-Gem-2.9B-v1.safetensors",
+    };
+    for (size_t i = 0; i < sizeof(ANIMA_EXCL) / sizeof(ANIMA_EXCL[0]); i++) {
+        snprintf(buf, sizeof(buf), ANIMA_EXCL[i], path);
+        if (i4_path_is_file(buf)) return false;
+    }
     snprintf(buf, sizeof(buf), "%s/diffusers_merged/text_encoder/model.safetensors", path);
     if (i4_path_is_file(buf)) return false;
     snprintf(buf, sizeof(buf), "%s/text_encoder/model.safetensors", path);

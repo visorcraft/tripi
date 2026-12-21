@@ -992,6 +992,16 @@ static void test_ideogram4_e2e(const char *tmp_dir) {
     CHECK(!tripi_i4_is_model_dir(anima_dir), "tripi_i4_is_model_dir false on Anima single-file dir");
     CHECK(!tripi_i4_is_model_dir(empty_dir), "tripi_i4_is_model_dir false on empty dir");
 
+    /* Anima-Gem-2.9B-v3 single-file dir must also be excluded from Ideogram 4 */
+    char anima_v3_dir[1024], anima_v3_marker[2048];
+    snprintf(anima_v3_dir, sizeof(anima_v3_dir), "%s/anima_v3_fake", tmp_dir);
+    CHECK(mkdir(anima_v3_dir, 0755) == 0 || errno == EEXIST, "mkdir anima_v3_dir");
+    snprintf(anima_v3_marker, sizeof(anima_v3_marker), "%s/Anima-Gem-2.9B-v3.safetensors", anima_v3_dir);
+    af = fopen(anima_v3_marker, "wb");
+    CHECK(af != NULL, "touch anima v3 marker");
+    fclose(af);
+    CHECK(!tripi_i4_is_model_dir(anima_v3_dir), "tripi_i4_is_model_dir false on Anima v3 dir");
+
     /* Anima diffusers dir with text_encoder/model.safetensors + transformer/ + vae/ must NOT match Ideogram 4 */
     char anima_diff[1024], p2[2048];
     snprintf(anima_diff, sizeof(anima_diff), "%s/anima_diffusers", tmp_dir);

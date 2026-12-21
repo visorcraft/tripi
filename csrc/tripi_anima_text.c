@@ -90,8 +90,16 @@ bool tripi_anima_is_model_dir(const char *path) {
         if (file_exists(buf)) return true;
         snprintf(buf, sizeof(buf), "%s/text_encoder/model.safetensors", path);
         if (file_exists(buf)) return true;
-        snprintf(buf, sizeof(buf), "%s/Anima-Gem-2.9B-v2.safetensors", path);
-        if (file_exists(buf)) return true;
+        static const char *ANIMA_CKPTS[] = {
+            "%s/Anima-Gem-2.9B-v3.safetensors",
+            "%s/Anima-Gem-2.9B-v2.safetensors",
+            "%s/Anima-Gem-2.9B-v1.1.safetensors",
+            "%s/Anima-Gem-2.9B-v1.safetensors",
+        };
+        for (size_t i = 0; i < sizeof(ANIMA_CKPTS) / sizeof(ANIMA_CKPTS[0]); i++) {
+            snprintf(buf, sizeof(buf), ANIMA_CKPTS[i], path);
+            if (file_exists(buf)) return true;
+        }
     } else if (file_exists(path)) {
         size_t n = strlen(path);
         if (n > 12 && strcmp(path + n - 12, ".safetensors") == 0) {
@@ -1276,14 +1284,24 @@ TriPiAnimaTextEncoder *tripi_anima_text_load(
         snprintf(p_qwen, sizeof(p_qwen), "%s/text_encoder/model.safetensors", model_dir);
     }
 
-    /* Adapter weights: prefer dit_path_override -> Anima-Gem-2.9B-v2.safetensors -> diffusers_merged/llm_adapter */
+    /* Adapter weights: prefer dit_path_override -> Anima-Gem-2.9B-v3/v2/v1.1/v1 -> diffusers_merged/llm_adapter */
     const char *adapt_prefix = "net.llm_adapter.";
     p_adapt[0] = '\0';
     if (dit_path_override && file_exists(dit_path_override)) {
         snprintf(p_adapt, sizeof(p_adapt), "%s", dit_path_override);
     } else {
-        snprintf(p_adapt, sizeof(p_adapt), "%s/Anima-Gem-2.9B-v2.safetensors", model_dir);
-        if (!file_exists(p_adapt)) {
+        static const char *ADAPT_CKPTS[] = {
+            "%s/Anima-Gem-2.9B-v3.safetensors",
+            "%s/Anima-Gem-2.9B-v2.safetensors",
+            "%s/Anima-Gem-2.9B-v1.1.safetensors",
+            "%s/Anima-Gem-2.9B-v1.safetensors",
+        };
+        bool found_ckpt = false;
+        for (size_t i = 0; i < sizeof(ADAPT_CKPTS) / sizeof(ADAPT_CKPTS[0]); i++) {
+            snprintf(p_adapt, sizeof(p_adapt), ADAPT_CKPTS[i], model_dir);
+            if (file_exists(p_adapt)) { found_ckpt = true; break; }
+        }
+        if (!found_ckpt) {
             snprintf(p_adapt, sizeof(p_adapt), "%s/diffusers_merged/llm_adapter/diffusion_pytorch_model.safetensors", model_dir);
             adapt_prefix = "";
             if (!file_exists(p_adapt)) {
