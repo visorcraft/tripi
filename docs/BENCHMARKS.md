@@ -12,11 +12,25 @@ Measured on 32 GB CIX P1 (`Sky1`, `8x Cortex-A720`, `32 GB LPDDR5`, `./scripts/p
 
 | Model / Optimization | Measured Result (`CIX P1`) | Notes |
 | :--- | :--- | :--- |
-| [**NVIDIA Nemotron-Labs-Cascade-3-30B-A3B**](models/nemotron-cascade-3-30b-a3b.md) (`Q4_K_M`, 52L) | **`11.77 pp512`** (`4.82x`) / **`10.20 tg128`** (`4.42x`) | `tripi-bench` `8x A720` ARMv9.2 SDOT 4-row + MoE activation reuse (`21.9 GiB` RSS, `73.12 MiB` KV) |
+| [**NVIDIA Nemotron-Labs-Cascade-3-30B-A3B**](models/nemotron-cascade-3-30b-a3b.md) (`Q4_K_M`, 52L) | **`10.83 pp512`** (`10.96` best) / **`9.65 tg128`** (`9.80` best, `accel-plain`, `gpu_head=0.25`) | `tripi-bench` `runs=3` (`cpu-plain`: `10.60 pp512 / 9.43 tg128`, peak `11.77 / 10.20`; `gpu_head_dispatches=128`, `21.8 GiB` RSS, `73.12 MiB` KV) |
 | **Cascade-3 3-Way Paired 32-tok CLI** (`Q4_K_M`) | FP32 ref `2.19` -> SDOT CPU `6.92` (`3.16x`) -> SDOT+Mali GPU (`0.25`) **`8.88 tok/s`** (`4.05x`) | `32/32` bit-exact SDOT CPU vs Mali GPU head (`0.25`) & GPU-failure CPU fallback; `TRIPI_NH_QUANT_ACT=0` preserves strict FP32 ref |
 | **W2 Runtime Placement Probing** (`--placement-autotune`, v2 cache) | `LFM2-8B-A1B`: `src=probe` -> `src=cache` hit -> `STATIC` ignores cache | Positive NPU `jobs_completed` + strict 4/4 GPU decode proofs + `g_v2_pool_ref_mu` isolation |
 | **Release `LTO ?= 1` Default** (`Makefile`) | `Qwen3-30B-A3B`: `73.98 pp / 17.55 tg` vs `LTO=0` `74.20 / 17.53` (`0` warnings) | Neutral on `Qwen3-30B-A3B`; `+7.0% pp / +0.8% dec` on `Qwen3.5-35B-A3B` (`+26.8% / +5.9%` with `PGO=use`) |
 | **Opt-In Adaptive-`k` & Tail-Skipping MoE Mask** (`--paired-ab`, `aa=3`) | Adaptive-`k`: `-0.96%` (inconclusive); MoE mask: `-0.15%` (inconclusive on resident) | Both kept opt-in default OFF; `Qwen3.5-35B-A3B` Rec #5 skip-tail verified `48/48` bit-exact (`thresh=0.10` & `0.95`) |
+
+### `v1.10.0` `tripi-bench` Scoreboard Additions (`31` Models / `94` Targets in [`bench/scoreboard.json`](../bench/scoreboard.json))
+
+Isolated subprocesses (`LTO=1`, `./scripts/perf_mode.sh on`, `0` skipped, `0` failed):
+
+| Target | Mode | Prefill / ViT / Step | Decode / VAE / E2E | RSS / HWM (MiB) |
+| :--- | :--- | :--- | :--- | ---: |
+| `nemotron-cascade-3-30b-a3b-cpu-plain` | `8x A720` SDOT (`Q8_0` KV) | `10.60 pp512` (`10.81` best) | `9.43 tg128` (`9.60` best, `p50=104.3 ms`) | `22,361` |
+| `nemotron-cascade-3-30b-a3b-accel-plain` | `8x A720` SDOT + Mali GPU Head (`0.25`) | **`10.83 pp512`** (`10.96` best) | **`9.65 tg128`** (`9.80` best, `p50=102.6 ms`, `128` GPU disp) | `22,372` |
+| `bonsai-2-2b-vision-cpu` | `PQ2_0` + `mmproj-Q8_0` CPU ViT (`384px`) | `9.40 s` ViT / **`326.32 pp`** (`621` tok) | **`62.54 tg128`** (`e2e 13.36 s`) | `1,202` |
+| `bonsai-2-2b-vision-accel` | `PQ2_0` + `mmproj-Q8_0` Mali ViT (`0.24`) | **`8.50 s` ViT (`-9.6%`)** / `324.41 pp` | `62.35 tg128` (**`e2e 12.45 s`**) | `1,255` |
+| `bonsai-2-4b-vision-cpu` | `PQ2_0-MTP` + `mmproj-Q8_0` CPU ViT | `9.51 s` ViT / **`124.34 pp`** (`622` tok) | `27.49 tg128` (`e2e 19.06 s`) | `1,970` |
+| `bonsai-2-4b-vision-accel-spec` | `PQ2_0-MTP` + Mali ViT (`0.24`) + Auto-MTP | **`8.52 s` ViT (`-10.4%`)** / `124.03 pp` | **`36.40* tg128`** (`+32.4%`, `tau=2.35`, **`e2e 16.99 s`**) | `2,257` |
+| `ideogram-4-nf4-cpu` | `9.3B` NF4 DiT + Qwen3-VL-8B + FLUX.2 VAE (`256px`) | **`136.64 s/step`** DiT (`34.31 s` txt+ld) | **`58.10 s` VAE** (`196,947 B` PNG, `4s=639.0 s`) | `12,760` HWM |
 
 ## `v1.9.0` Additions (Bonsai 2 Vision, Cascade-3, Ideogram 4 NF4, & Efficiency Wins)
 

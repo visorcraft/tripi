@@ -63,6 +63,14 @@ All three variants ship under **Apache 2.0** (Qwen3.5 base) with dedicated visio
 
 - **Prefer `mmproj-Q8_0.gguf` on CIX P1:** Cuts ViT memory footprint ~2x vs `BF16` (`~340 MiB` on 2B/4B, `~465 MiB` on 9B) and uses TriPi's native ARMv9.2 `Q8_0 x Q8_0` NEON kernels (`vis_linear`) with optional Mali-G720 GPU row-split offload (`--vision-gpu-frac 0.24`).
 - **Built-in MTP on 4B & 9B:** Use `Ternary-Bonsai-2-{4B,9B}-PQ2_0-MTP-Q8_0.gguf` for zero-extra-RAM greedy speculative decoding alongside vision prefill.
-- **Verified CIX P1 Board Measurements (`32 GB CIX P1`, `8x Cortex-A720`, `384x384` geometric-shapes PNG, `mmproj-Q8_0`):**
-  - **Bonsai 2 2B (`Ternary-Bonsai-2-2B-PQ2_0.gguf` + `mmproj-Q8_0`, `0.88 GB`):** `tripi-cli` `load=88.1 ms`, ViT encode `11.22 s` (`606` tokens), **`pp=237.02 tok/s`**, **`dec=52.81 tok/s`**, `rss=1204.7 MiB` (accurately identified red circle, blue square, green rectangle on white background).
-  - **Bonsai 2 4B (`Ternary-Bonsai-2-4B-PQ2_0-MTP-Q8_0.gguf` + `mmproj-Q8_0`, `1.64 GB`):** `tripi-cli` `load=110.0 ms`, ViT encode `11.07 s` (`606` tokens), **`pp=89.02 tok/s`**, **`dec=25.17 tok/s`**, `rss=1921.7 MiB`; `tripi-server` (`/v1/chat/completions`, `multimodal_ready=true, has_mtp=true`) `wall=18.42 s` (`601` prompt / `40` completion tokens, exact 3-shape identification).
+- **Verified CIX P1 Board Measurements (`32 GB CIX P1`, `8x Cortex-A720`, `./scripts/perf_mode.sh on`, `384x384` geometric-shapes image -> `576` visual tokens / `621–622` total prompt tokens, `mmproj-Q8_0`):**
+  - **`tripi-bench --runs 3 --filter bonsai-2-` ([`bench/scoreboard.json`](../../bench/scoreboard.json), `LTO=1`, `gen=128`):**
+
+    | Target | Mode | ViT Encode | Prefill (`pp`) | Decode (`tg128`) | End-to-End | RSS (MiB) |
+    | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+    | `bonsai-2-2b-vision-cpu` | 2B `PQ2_0` + CPU ViT | `9.40 s` | **`326.32 tok/s`** | **`62.54 tok/s`** | `13.36 s` | `1,202` |
+    | `bonsai-2-2b-vision-accel` | 2B `PQ2_0` + Mali ViT (`0.24`) | **`8.50 s` (`-9.6%`)** | `324.41 tok/s` | `62.35 tok/s` | **`12.45 s`** | `1,255` |
+    | `bonsai-2-4b-vision-cpu` | 4B `PQ2_0` + CPU ViT | `9.51 s` | **`124.34 tok/s`** | `27.49 tok/s` | `19.06 s` | `1,970` |
+    | `bonsai-2-4b-vision-accel-spec` | 4B `PQ2_0` + Mali ViT (`0.24`) + MTP | **`8.52 s` (`-10.4%`)** | `124.03 tok/s` | **`36.40* tok/s`** (`+32.4%`, `tau=2.35`) | **`16.99 s` (`-10.9%`)** | `2,257` |
+
+  - **Interactive `tripi-cli` & `tripi-server` VQA verification:** 2B (`1,204.7 MiB` RSS) and 4B (`1,921.7 MiB` RSS, `tripi-server /v1/chat/completions` `multimodal_ready=true, has_mtp=true`) accurately identify all 3 shapes (red circle, blue square, green rectangle on white background).

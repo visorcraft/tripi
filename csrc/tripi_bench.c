@@ -32,6 +32,9 @@
 #include "tripi_anima_dit.h"
 #include "tripi_anima_npu.h"
 #include "tripi_detect.h"
+#include "tripi_ideogram4.h"
+#include "tripi_mm.h"
+#include "tripi_png.h"
 #include "tripi_pixel.h"
 #include "tripi_hash.h"
 #include "tripi_json.h"
@@ -319,6 +322,8 @@ typedef struct {
                                  * multi-request batch path (pixellm: run_pixellm_batch_once,
                                  * everything else: TriPiScheduler generic batch path) */
     bool        gpu_shared;     /* W3a/W5b: enable Mali-G720 M=1-only shared-expert offload */
+    const char *rel_mmproj;     /* Non-NULL: multimodal vision benchmark target (mmproj GGUF) */
+    float       vis_gpu_frac;   /* Mali-G720 ViT offload fraction (0.0f = CPU-only, e.g. 0.24f) */
 } BenchTarget;
 
 /* Build an exact n_target-token prompt without underflow; measure real tokenization latency on exact text */
@@ -534,6 +539,8 @@ static const BenchTarget TARGETS[] = {
     /* 18b. NVIDIA Nemotron-Labs-Cascade-3-30B-A3B (52L hybrid Mamba-2 + 128E top-6 ReLU2 MoE + Partial-RoPE GQA) */
     { "nemotron-cascade-3-30b-a3b-cpu-plain", "cpu-plain", "nemotron-cascade-3-30b-a3b/Nemotron-Labs-Cascade-3-30B-A3B-Q4_K_M.gguf",
       NULL, NULL, NULL, 8, 8192, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
+    { "nemotron-cascade-3-30b-a3b-accel-plain", "accel-plain", "nemotron-cascade-3-30b-a3b/Nemotron-Labs-Cascade-3-30B-A3B-Q4_K_M.gguf",
+      NULL, NULL, NULL, 8, 8192, 1, 0.25f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
     /* 19. FLUNG-8B (34L TextDiT continuous-latent flow-matching block-diffusion, L=128) */
     { "flung-8b-cpu-plain",           "cpu-plain",   "flung-8b/FLUNG-8B-5.6G-Q5_K_M.gguf",
       NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 32, NULL },
@@ -607,6 +614,27 @@ static const BenchTarget TARGETS[] = {
     { "ecoslop-9b-lora-q4",           "lora-q4",     "ecoslop-9b/Qwen3.5-9B-Base-Q4_K_M.gguf",
       NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 0, 0, 0, NULL,
       "ecoslop-9b/dualdet_v3.safetensors", "ecoslop-9b/dualdet_v3.safetensors" },
+    /* 29. PrismML Ternary Bonsai 2 (2B / 4B) Vision (Qwen3.5 PQ2_0 + mmproj-Q8_0 ViT + optional Mali-G720 ViT & MTP) */
+    { .id = "bonsai-2-2b-vision-cpu",        .config_class = "cpu-plain",
+      .rel_gguf = "bonsai-2-vision/Ternary-Bonsai-2-2B-PQ2_0.gguf",
+      .rel_mmproj = "bonsai-2-vision/Ternary-Bonsai-2-2B-mmproj-Q8_0.gguf",
+      .n_threads = 8, .tmax = 4096, .kv_type = 0, .use_mtp = false, .n_decode = 128, .vis_gpu_frac = 0.0f },
+    { .id = "bonsai-2-2b-vision-accel",      .config_class = "accel-plain",
+      .rel_gguf = "bonsai-2-vision/Ternary-Bonsai-2-2B-PQ2_0.gguf",
+      .rel_mmproj = "bonsai-2-vision/Ternary-Bonsai-2-2B-mmproj-Q8_0.gguf",
+      .n_threads = 8, .tmax = 4096, .kv_type = 0, .use_mtp = false, .n_decode = 128, .vis_gpu_frac = 0.24f },
+    { .id = "bonsai-2-4b-vision-cpu",        .config_class = "cpu-plain",
+      .rel_gguf = "bonsai-2-vision/Ternary-Bonsai-2-4B-PQ2_0-MTP-Q8_0.gguf",
+      .rel_mmproj = "bonsai-2-vision/Ternary-Bonsai-2-4B-mmproj-Q8_0.gguf",
+      .n_threads = 8, .tmax = 4096, .kv_type = 0, .use_mtp = false, .n_decode = 128, .vis_gpu_frac = 0.0f },
+    { .id = "bonsai-2-4b-vision-accel-spec", .config_class = "accel-spec",
+      .rel_gguf = "bonsai-2-vision/Ternary-Bonsai-2-4B-PQ2_0-MTP-Q8_0.gguf",
+      .rel_mmproj = "bonsai-2-vision/Ternary-Bonsai-2-4B-mmproj-Q8_0.gguf",
+      .n_threads = 8, .tmax = 4096, .kv_type = 0, .use_mtp = true,  .n_decode = 128, .vis_gpu_frac = 0.24f },
+    /* 30. Ideogram 4 NF4 (9.3B Single-Stream DiT + streaming Qwen3-VL-8B NF4 + FLUX.2 32-ch KL VAE) */
+    { .id = "ideogram-4-nf4-cpu",            .config_class = "cpu-nf4",
+      .rel_gguf = "ideogram-4-nf4",
+      .n_threads = 8, .tmax = 256, .kv_type = 0, .n_decode = 1 },
 };
 #pragma GCC diagnostic pop
 
@@ -1234,19 +1262,391 @@ static int run_detect_target_json(const BenchTarget *bt, const char *root, int r
     return 0;
 }
 
+static uint64_t dir_tree_bytes(const char *dir_path) {
+    DIR *d = opendir(dir_path);
+    if (!d) return 0;
+    uint64_t total = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        char child[2048];
+        int n = snprintf(child, sizeof(child), "%s/%s", dir_path, ent->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(child)) continue;
+        struct stat st;
+        if (stat(child, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            total += dir_tree_bytes(child);
+        } else if (S_ISREG(st.st_mode)) {
+            total += (uint64_t)st.st_size;
+        }
+    }
+    closedir(d);
+    return total;
+}
+
+static int run_ideogram4_target_json(const BenchTarget *bt, const char *root, int runs, TriPiJsonBuf *jb) {
+    (void)runs;
+    char model_dir[1024];
+    snprintf(model_dir, sizeof(model_dir), "%s/%s", root, bt->rel_gguf);
+    if (!tripi_i4_is_model_dir(model_dir)) {
+        fprintf(stderr, "[bench] SKIP %-28s (Ideogram 4 model dir not found)\n", bt->id);
+        return 2;
+    }
+
+    TriPiIdeogram4GenConfig gcfg;
+    tripi_i4_gen_config_preset(&gcfg, TRIPI_I4_PRESET_DEFAULT_20);
+    gcfg.width     = 256;
+    gcfg.height    = 256;
+    gcfg.num_steps = (bt->n_decode > 0) ? bt->n_decode : 1;
+    gcfg.seed      = 42;
+    gcfg.n_threads = bt->n_threads;
+
+    const char *prompt =
+        "A warm sunlit wooden workshop with brass tools and a glowing glass lantern, photorealistic editorial photography";
+    uint8_t *png_buf = NULL;
+    size_t png_len = 0;
+    TriPiIdeogram4Stats i4st;
+    memset(&i4st, 0, sizeof(i4st));
+    char err[256] = {0};
+
+    double t0 = mono_sec();
+    int rc = tripi_i4_generate_png(model_dir, prompt, &gcfg, &png_buf, &png_len, &i4st, err, sizeof(err));
+    double wall_ms = (mono_sec() - t0) * 1e3;
+    if (rc != 0 || !png_buf || png_len <= 8u) {
+        fprintf(stderr, "[bench] ERR  %-28s Ideogram 4 failed: %s\n", bt->id, err[0] ? err : "invalid PNG");
+        free(png_buf);
+        return -1;
+    }
+    free(png_buf);
+
+    double text_and_load_ms = (wall_ms > i4st.total_ms) ? (wall_ms - i4st.total_ms) : 0.0;
+    double step_ms          = i4st.dit_step_avg_ms;
+    double vae_ms           = i4st.vae_decode_ms;
+    double png_ms           = i4st.png_encode_ms;
+    double img_4s           = (text_and_load_ms + step_ms * 4.0  + vae_ms + png_ms) / 1e3;
+    double img_12s          = (text_and_load_ms + step_ms * 12.0 + vae_ms + png_ms) / 1e3;
+    double img_20s          = (text_and_load_ms + step_ms * 20.0 + vae_ms + png_ms) / 1e3;
+
+    uint64_t model_bytes = dir_tree_bytes(model_dir);
+    double rss_mib = 0.0, hwm_mib = 0.0;
+    tripi_proc_mem_mib(&rss_mib, &hwm_mib);
+    int cpu0_mhz = 0, gpu_mhz = 0;
+    double temp_c = 0.0;
+    sample_board_telemetry(&cpu0_mhz, &gpu_mhz, &temp_c);
+
+    fprintf(stderr,
+            "[bench] OK   %-28s 256x256 step=%.1f ms (4s=%.1fs 12s=%.1fs) | vae=%.1f ms | txt+ld=%.1f ms | png=%zu B | hwm=%.0fMiB\n",
+            bt->id, step_ms, img_4s, img_12s, vae_ms, text_and_load_ms, png_len, hwm_mib);
+
+    tripi_jb_printf(jb,
+        "{\"id\":\"%s\",\"config_class\":\"%s\",\"arch\":\"ideogram4\","
+        "\"model_rel_path\":\"%s\",\"model_size_bytes\":%llu,"
+        "\"runs\":1,\"batch\":1,\"threads\":%d,"
+        "\"width\":%d,\"height\":%d,\"steps_measured\":%d,\"teacache_skipped\":%d,"
+        "\"png_bytes\":%zu,\"text_and_load_ms\":%.2f,"
+        "\"dit_step_256_ms\":%.2f,\"vae_256_ms\":%.2f,\"png_encode_ms\":%.2f,\"wall_ms\":%.2f,"
+        "\"img_256_4step_s\":%.2f,\"img_256_12step_s\":%.2f,\"img_256_20step_s\":%.2f,"
+        "\"weight_mib\":%.1f,\"rss_mib\":%.1f,\"hwm_mib\":%.1f,"
+        "\"cpu0_mhz\":%d,\"gpu_mhz\":%d,\"soc_temp_c\":%.1f}",
+        bt->id, bt->config_class, bt->rel_gguf, (unsigned long long)model_bytes,
+        bt->n_threads,
+        gcfg.width, gcfg.height, i4st.steps_executed, i4st.teacache_skipped_steps,
+        png_len, text_and_load_ms,
+        step_ms, vae_ms, png_ms, wall_ms,
+        img_4s, img_12s, img_20s,
+        (double)i4st.weight_bytes / (1024.0 * 1024.0), rss_mib, hwm_mib,
+        cpu0_mhz, gpu_mhz, temp_c);
+    return 0;
+}
+
+/* Deterministic 384x384 P6 PPM: white background, red circle, blue square, green rectangle. */
+static uint8_t *build_shapes_ppm_384(int run_idx, size_t *out_len) {
+    const int W = 384, H = 384;
+    char hdr[64];
+    int hlen = snprintf(hdr, sizeof(hdr), "P6\n%d %d\n255\n", W, H);
+    if (hlen <= 0) return NULL;
+    size_t pix_bytes = (size_t)W * (size_t)H * 3u;
+    size_t tot = (size_t)hlen + pix_bytes;
+    uint8_t *buf = (uint8_t *)malloc(tot);
+    if (!buf) return NULL;
+    memcpy(buf, hdr, (size_t)hlen);
+    uint8_t *px = buf + hlen;
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            uint8_t r = 255, g = 255, b = 255;
+            int dx = x - 108, dy = y - 120;
+            if (dx * dx + dy * dy <= 52 * 52) {
+                r = 220; g = 30; b = 30;
+            } else if (x >= 220 && x <= 324 && y >= 68 && y <= 172) {
+                r = 30; g = 70; b = 220;
+            } else if (x >= 80 && x <= 304 && y >= 236 && y <= 316) {
+                r = 30; g = 180; b = 60;
+            }
+            size_t off = ((size_t)y * (size_t)W + (size_t)x) * 3u;
+            px[off + 0] = r;
+            px[off + 1] = g;
+            px[off + 2] = b;
+        }
+    }
+    /* Perturb 1 corner pixel per run so media cache digest is unique across timed runs. */
+    px[pix_bytes - 1u] = (uint8_t)(255 - (run_idx & 0x3F));
+    if (out_len) *out_len = tot;
+    return buf;
+}
+
+static int run_vision_target_json(const BenchTarget *bt, const char *root, int runs, TriPiJsonBuf *jb) {
+    char gguf_path[1024], mmproj_path[1024];
+    snprintf(gguf_path, sizeof(gguf_path), "%s/%s", root, bt->rel_gguf);
+    snprintf(mmproj_path, sizeof(mmproj_path), "%s/%s", root, bt->rel_mmproj);
+    if (!file_exists(gguf_path) || !file_exists(mmproj_path)) {
+        fprintf(stderr, "[bench] SKIP %-28s (model or mmproj not found)\n", bt->id);
+        return 2;
+    }
+
+    TriPiEngineConfig cfg;
+    tripi_engine_config_default(&cfg);
+    cfg.gguf_path         = gguf_path;
+    cfg.n_threads         = bt->n_threads;
+    cfg.tmax              = bt->tmax;
+    cfg.kv_type           = bt->kv_type;
+    cfg.gpu_head_policy   = TRIPI_POLICY_OFF;
+    cfg.gpu_shared_policy = TRIPI_POLICY_OFF;
+    cfg.npu_policy        = TRIPI_POLICY_OFF;
+    cfg.load_mtp          = bt->use_mtp ? 1 : 0;
+
+    double t_ld0 = mono_sec();
+    TriPiEngine *eng = tripi_engine_create(&cfg);
+    if (!eng) {
+        fprintf(stderr, "[bench] ERR  %-28s failed to load engine\n", bt->id);
+        return -1;
+    }
+    TriPiEngineInfo info;
+    tripi_engine_info(eng, &info);
+
+    double t_mm0 = mono_sec();
+    char merr[256] = {0};
+    TriPiMmContext *mm = tripi_mm_open(mmproj_path, NULL, NULL,
+                                       0, "/dev/video0", bt->n_threads,
+                                       bt->vis_gpu_frac, 1, 0, merr, sizeof(merr));
+    double mmproj_open_ms = (mono_sec() - t_mm0) * 1e3;
+    double load_ms        = (mono_sec() - t_ld0) * 1e3;
+    if (!mm) {
+        fprintf(stderr, "[bench] ERR  %-28s tripi_mm_open failed: %s\n", bt->id, merr);
+        tripi_engine_destroy(eng);
+        return -1;
+    }
+    TriPiMmInfo mminfo;
+    memset(&mminfo, 0, sizeof(mminfo));
+    tripi_mm_info(mm, &mminfo);
+
+    const TriPiTokenizer *tok = tripi_engine_tokenizer(eng);
+    const char *eff_tmpl = info.default_template[0] ? info.default_template : NULL;
+    const char *const *stops = tripi_chat_stop_strings(info.arch, eff_tmpl);
+    int n_stops = 0;
+    if (stops) { while (stops[n_stops]) n_stops++; }
+
+    TriPiGenParams gp;
+    tripi_gen_params_default(&gp);
+    gp.max_new        = bt->n_decode > 0 ? bt->n_decode : 128;
+    gp.temperature    = 0.0f;
+    gp.use_mtp        = bt->use_mtp;
+    gp.mtp_policy     = bt->use_mtp ? TRIPI_POLICY_ON : TRIPI_POLICY_OFF;
+    gp.pld_policy     = TRIPI_POLICY_OFF;
+    gp.eagle3_policy  = TRIPI_POLICY_OFF;
+    gp.drafter_policy = TRIPI_POLICY_OFF;
+    gp.stop_strings   = stops;
+    gp.n_stop_strings = n_stops;
+
+    int n_runs = (runs < 1) ? 1 : ((runs > 16) ? 16 : runs);
+    double enc_arr[16], prep_arr[16], pp_arr[16], ttft_arr[16];
+    double dec_arr[16], tau_arr[16], itl50_arr[16], pass50_arr[16], e2e_arr[16];
+    double sum_enc = 0.0, best_enc = 1e18;
+    double sum_pp = 0.0, best_pp = 0.0;
+    double sum_dec = 0.0, best_dec = 0.0;
+    int last_vis_toks = 0, last_prompt_toks = 0, last_gen_toks = 0;
+
+    for (int r = 0; r < n_runs; r++) {
+        size_t ppm_len = 0;
+        uint8_t *ppm = build_shapes_ppm_384(r, &ppm_len);
+        if (!ppm) { tripi_mm_close(mm); tripi_engine_destroy(eng); return -1; }
+        size_t b64_len = 0;
+        char *b64 = tripi_base64_encode(ppm, ppm_len, &b64_len);
+        free(ppm);
+        if (!b64) { tripi_mm_close(mm); tripi_engine_destroy(eng); return -1; }
+
+        TriPiJsonBuf mb;
+        tripi_jb_init(&mb, b64_len + 512u);
+        tripi_jb_puts(&mb, "[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/x-portable-pixmap;base64,");
+        tripi_jb_raw(&mb, b64, b64_len);
+        tripi_jb_puts(&mb, "\"}},{\"type\":\"text\",\"text\":\"Describe every geometric shape, its color, position, relative size, spatial arrangement, and background details in this image thoroughly across several paragraphs.\"}]}]");
+        free(b64);
+
+        TriPiJson *jmsgs = tripi_json_parse(mb.buf, mb.len);
+        tripi_jb_free(&mb);
+        TriPiMmPrepared mprep;
+        memset(&mprep, 0, sizeof(mprep));
+        int mrc = jmsgs ? tripi_mm_prepare_messages(mm, jmsgs, info.H, &mprep, merr, sizeof(merr)) : -1;
+        tripi_json_free(jmsgs);
+        if (mrc != 0) {
+            fprintf(stderr, "[bench] ERR  %-28s multimodal prepare failed: %s\n", bt->id, merr);
+            tripi_mm_prepared_free(&mprep);
+            tripi_mm_close(mm);
+            tripi_engine_destroy(eng);
+            return -1;
+        }
+
+        size_t final_len = 0;
+        char *rendered = tripi_chat_render(info.arch, eff_tmpl, mprep.text_msgs, mprep.n_messages, false, &final_len);
+        if (!rendered) {
+            tripi_mm_prepared_free(&mprep);
+            tripi_mm_close(mm);
+            tripi_engine_destroy(eng);
+            return -1;
+        }
+
+        int32_t *prompt_ids = NULL;
+        float *prompt_embeds = NULL;
+        int32_t n_prompt_toks = 0;
+        if (tripi_mm_splice_prompt(info.arch, tripi_engine_gguf(eng), tok,
+                                   rendered, final_len, &mprep, info.H, info.tmax,
+                                   &prompt_ids, &prompt_embeds, &n_prompt_toks, merr, sizeof(merr)) != 0) {
+            fprintf(stderr, "[bench] ERR  %-28s multimodal splice failed: %s\n", bt->id, merr);
+            free(rendered);
+            tripi_mm_prepared_free(&mprep);
+            tripi_mm_close(mm);
+            tripi_engine_destroy(eng);
+            return -1;
+        }
+        free(rendered);
+
+        tripi_engine_reset(eng);
+        TriPiGenStats st;
+        memset(&st, 0, sizeof(st));
+        int grc = tripi_engine_generate_embeds(eng, prompt_ids, prompt_embeds, n_prompt_toks,
+                                               &gp, NULL, NULL, NULL, NULL, &st);
+        free(prompt_ids);
+        free(prompt_embeds);
+
+        if (grc != 0) {
+            fprintf(stderr, "[bench] ERR  %-28s generate_embeds failed (rc=%d)\n", bt->id, grc);
+            tripi_mm_prepared_free(&mprep);
+            tripi_mm_close(mm);
+            tripi_engine_destroy(eng);
+            return -1;
+        }
+
+        enc_arr[r]    = mprep.encode_ms;
+        prep_arr[r]   = mprep.prep_ms;
+        pp_arr[r]     = st.pp_tps;
+        ttft_arr[r]   = st.ttft_ms;
+        dec_arr[r]    = st.decode_tps;
+        tau_arr[r]    = (st.toks_per_pass > 0.0) ? st.toks_per_pass : 1.0;
+        itl50_arr[r]  = st.itl_p50_ms;
+        pass50_arr[r] = st.pass_p50_ms;
+        e2e_arr[r]    = mprep.encode_ms + (st.prefill_s + st.decode_s) * 1e3;
+
+        sum_enc += mprep.encode_ms;
+        if (mprep.encode_ms < best_enc) best_enc = mprep.encode_ms;
+        sum_pp += st.pp_tps;
+        if (st.pp_tps > best_pp) best_pp = st.pp_tps;
+        sum_dec += st.decode_tps;
+        if (st.decode_tps > best_dec) best_dec = st.decode_tps;
+        last_vis_toks    = mprep.n_vis_tokens;
+        last_prompt_toks = n_prompt_toks;
+        last_gen_toks    = st.generated_tokens;
+
+        tripi_mm_prepared_free(&mprep);
+    }
+
+    uint64_t model_bytes = 0, mmproj_bytes = 0;
+    char model_fhash[TRIPI_SHA256_HEX];
+    hash_path_and_size(gguf_path, &model_bytes, model_fhash);
+    struct stat mst;
+    if (stat(mmproj_path, &mst) == 0) mmproj_bytes = (uint64_t)mst.st_size;
+
+    double rss_mib = 0.0, hwm_mib = 0.0;
+    tripi_proc_mem_mib(&rss_mib, &hwm_mib);
+    int cpu0_mhz = 0, gpu_mhz = 0;
+    double temp_c = 0.0;
+    sample_board_telemetry(&cpu0_mhz, &gpu_mhz, &temp_c);
+
+    double med_enc    = median_dbl(enc_arr, n_runs);
+    double med_prep   = median_dbl(prep_arr, n_runs);
+    double med_pp     = median_dbl(pp_arr, n_runs);
+    double med_ttft   = median_dbl(ttft_arr, n_runs);
+    double med_dec    = median_dbl(dec_arr, n_runs);
+    double med_tau    = median_dbl(tau_arr, n_runs);
+    double med_itl50  = median_dbl(itl50_arr, n_runs);
+    double med_pass50 = median_dbl(pass50_arr, n_runs);
+    double med_e2e    = median_dbl(e2e_arr, n_runs);
+
+    fprintf(stderr,
+            "[bench] OK   %-28s vit=%.1f ms (gpu=%d, %d vis/%d tot tok) | pp=%.2f tg=%.2f tok/s (tau=%.2f gen=%d) | e2e=%.1f ms | rss=%.0fMiB\n",
+            bt->id, med_enc, mminfo.gpu_active ? 1 : 0, last_vis_toks, last_prompt_toks,
+            med_pp, med_dec, med_tau, last_gen_toks, med_e2e, rss_mib);
+
+    tripi_jb_puts(jb, "{\"id\":");
+    tripi_jb_cstr(jb, bt->id);
+    tripi_jb_puts(jb, ",\"config_class\":");
+    tripi_jb_cstr(jb, bt->config_class);
+    tripi_jb_puts(jb, ",\"arch\":");
+    tripi_jb_cstr(jb, info.arch);
+    tripi_jb_puts(jb, ",\"model_rel_path\":");
+    tripi_jb_cstr(jb, bt->rel_gguf);
+    tripi_jb_printf(jb, ",\"model_size_bytes\":%llu,\"model_hash\":", (unsigned long long)model_bytes);
+    tripi_jb_cstr(jb, info.model_fp[0] ? info.model_fp : model_fhash);
+    tripi_jb_puts(jb, ",\"mmproj_rel_path\":");
+    tripi_jb_cstr(jb, bt->rel_mmproj);
+    tripi_jb_printf(jb,
+        ",\"mmproj_size_bytes\":%llu,\"runs\":%d,\"batch\":1,\"kv_type\":%d,\"threads\":%d"
+        ",\"load_ms\":%.2f,\"mmproj_open_ms\":%.2f"
+        ",\"vis_w\":384,\"vis_h\":384,\"vis_tokens\":%d,\"prompt_tokens\":%d"
+        ",\"vis_encode_med_ms\":%.2f,\"vis_encode_avg_ms\":%.2f,\"vis_encode_best_ms\":%.2f,\"vis_prep_med_ms\":%.2f"
+        ",\"pp_med_tps\":%.2f,\"pp_avg_tps\":%.2f,\"pp_best_tps\":%.2f,\"ttft_med_ms\":%.2f"
+        ",\"tg_tokens\":%d,\"tg_med_tps\":%.2f,\"tg_avg_tps\":%.2f,\"tg_best_tps\":%.2f,\"tau_med\":%.3f"
+        ",\"itl_p50_ms\":%.2f,\"pass_p50_ms\":%.2f,\"e2e_med_ms\":%.2f"
+        ",\"has_mtp\":%s,\"has_vis_gpu\":%s"
+        ",\"kv_mib\":%.2f,\"rss_mib\":%.1f,\"hwm_mib\":%.1f"
+        ",\"cpu0_mhz\":%d,\"gpu_mhz\":%d,\"soc_temp_c\":%.1f}",
+        (unsigned long long)mmproj_bytes, n_runs, info.kv_type, bt->n_threads,
+        load_ms, mmproj_open_ms,
+        last_vis_toks, last_prompt_toks,
+        med_enc, sum_enc / (double)n_runs, best_enc, med_prep,
+        med_pp, sum_pp / (double)n_runs, best_pp, med_ttft,
+        last_gen_toks, med_dec, sum_dec / (double)n_runs, best_dec, med_tau,
+        med_itl50, med_pass50, med_e2e,
+        (info.has_mtp && bt->use_mtp) ? "true" : "false",
+        mminfo.gpu_active ? "true" : "false",
+        (double)info.kv_bytes / (1024.0 * 1024.0), rss_mib, hwm_mib,
+        cpu0_mhz, gpu_mhz, temp_c);
+
+    tripi_mm_close(mm);
+    tripi_engine_destroy(eng);
+    return 0;
+}
+
 static int run_one_target_json(const BenchTarget *bt, const char *root, int runs, int n_prompt,
                                bool geomean_suite, TriPiJsonBuf *jb) {
     if (bt->batch > 1 &&
-        (strncmp(bt->id, "anima-gem-2.9b-", 15) == 0 || (bt->rel_detect_heads && bt->rel_detect_heads[0]))) {
-        fprintf(stderr, "[bench] ERR  %-28s batch=%d is not supported for anima/detect targets -- refusing to run silently at B=1\n",
+        (strncmp(bt->id, "anima-gem-2.9b-", 15) == 0 ||
+         strncmp(bt->id, "ideogram-4-", 11) == 0 ||
+         (bt->rel_detect_heads && bt->rel_detect_heads[0]) ||
+         (bt->rel_mmproj && bt->rel_mmproj[0]))) {
+        fprintf(stderr, "[bench] ERR  %-28s batch=%d is not supported for anima/ideogram4/detect/vision targets -- refusing to run silently at B=1\n",
                 bt->id, bt->batch);
         return -1;
     }
     if (strncmp(bt->id, "anima-gem-2.9b-", 15) == 0) {
         return run_anima_target_json(bt, root, runs, jb);
     }
+    if (strncmp(bt->id, "ideogram-4-", 11) == 0) {
+        return run_ideogram4_target_json(bt, root, runs, jb);
+    }
     if (bt->rel_detect_heads && bt->rel_detect_heads[0]) {
         return run_detect_target_json(bt, root, runs, jb);
+    }
+    if (bt->rel_mmproj && bt->rel_mmproj[0]) {
+        return run_vision_target_json(bt, root, runs, jb);
     }
     char gguf_path[1024], npu_dir[1024], npu_bundle[1060], npu_d27[1060], npu_g4[1060], npu_g4s[1060], e3_path[1024], dr_path[1024], dh_path[1024];
     snprintf(gguf_path, sizeof(gguf_path), "%s/%s", root, bt->rel_gguf);

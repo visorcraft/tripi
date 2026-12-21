@@ -70,13 +70,14 @@ Every operator in `csrc/tripi_ideogram4.c` is verified directly against `ideogra
 
 Verified end-to-end on a 32 GB CIX P1 (`Sky1`, `8x Cortex-A720`, `32 GB LPDDR5`) against real gated `ideogram-ai/ideogram-4-nf4-diffusers` weights (`16.12 GB`, 27/27 SHA-256 verified files) using native C11 streaming Qwen3-VL-8B NF4 text encoder (36 executed transformer blocks with 13 retained activation taps) + NF4 split-QKV 9.3B DiT + FLUX.2 32-ch KL VAE (`--width 256 --height 256 --steps 4 --seed 42 --threads 8`):
 
-| Metric | Measured (`CIX P1`, `8x A720`) | Notes |
+| Metric | Measured (`CIX P1`, `tripi-bench` `LTO=1`, `8x A720`) | Notes |
 | :--- | ---: | :--- |
+| **Scoreboard Target** | `ideogram-4-nf4-cpu` | [`bench/scoreboard.json`](../../bench/scoreboard.json) (`./scripts/perf_mode.sh on`) |
 | **Output PNG** | `196,947 B` (`256x256` RGB8) | Valid finite non-blank warm-toned RGB (`R=81.7±15.7`, `G=57.4±13.1`, `B=38.8±10.7`), deterministic across runs |
-| **Qwen3-VL-8B NF4 Text Encoder** | `~18 s` | 36 executed transformer blocks / 13 retained activation taps; streamed layer-by-layer & unmapped before DiT load |
-| **9.3B NF4 DiT (cond+uncond CFG)** | `158.73 s/step` (`634.90 s` / 4 steps) | Fits cleanly in unified RAM (`10.5 GB` peak RSS, `17 GiB` RAM available, zero swap) |
-| **FLUX.2 32-ch KL VAE Decode** | `97.13 s` (`256x256`) | With `bn.running_mean` / `bn.running_var` latent denormalization |
-| **PNG Encode** | `3.28 ms` | Zero-dep C11 PNG encoder |
+| **Qwen3-VL-8B NF4 Text Encode + Pipeline Load** | `34.31 s` (`~18 s` encode) | 36 executed transformer blocks / 13 retained activation taps; streamed layer-by-layer & unmapped before DiT load |
+| **9.3B NF4 DiT (cond+uncond CFG)** | **`136.64 s/step`** (`639.0 s` 4-step / `1,732.1 s` 12-step) | `-13.9%` faster with `LTO=1` + peak clocks (`158.73 s/step` baseline); fits in unified RAM (`12.46 GiB` HWM, zero swap) |
+| **FLUX.2 32-ch KL VAE Decode** | **`58.10 s`** (`256x256`) | `-40.2%` faster with `LTO=1` + peak clocks (`97.13 s` baseline); with `bn.running_mean` / `bn.running_var` latent denorm |
+| **PNG Encode** | `0.71 ms` | Zero-dep C11 PNG encoder |
 
 ## Host Unit Tests
 

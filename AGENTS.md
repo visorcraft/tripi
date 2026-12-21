@@ -68,4 +68,5 @@ make bench               # Fleet benchmark scoreboard
 5. **Documentation & Release Hygiene:**
    - Keep all public documentation CIX P1 (Sky1 / CD8180) board-agnostic; avoid referencing internal hostnames or over-mentioning a single SBC brand.
    - Never fabricate weights, mocks, or benchmark numbers.
+   - **Mandatory Scoreboard & Catalog Update for New/Optimized Models:** Whenever a new model achieves optimal performance, always add its `tripi-bench` target(s) in `csrc/tripi_bench.c`, run them on CIX P1 hardware (`./scripts/perf_mode.sh on`, then `off`), merge the live JSON output into `bench/scoreboard.json` (keeping `total_models` and `total_targets` synchronized), and update `docs/models/<slug>.md`, `docs/models/README.md`, `docs/BENCHMARKS.md`, and `README.md`.
    - Sign all commits and release tags with GPG (`git commit -S`, `git tag -s`) and verify `git diff --check` before pushing.

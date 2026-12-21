@@ -115,7 +115,9 @@ Use `tripi_nh_format_chat()` to format prompts (with `enable_thinking=true/false
 
 Verified end-to-end on a 32 GB CIX P1 (`Sky1`, `8x Cortex-A720`, `32 GB LPDDR5`, `./scripts/perf_mode.sh on`) against `Cha0tikdxv/Nemotron-Labs-Cascade-3-30B-A3B-Q4_K_M-GGUF` (`24,515,137,440 B`, SHA-256 `b19cc414...`):
 
-- **`tripi-bench --filter nemotron-cascade-3-30b-a3b-cpu-plain` (`v1.10.0`, `8x A720` ARMv9.2 SDOT):** **`pp512 = 11.77 tok/s`** (**`4.82x`** vs `v1.9.0` scalar `2.44`), **`tg128 = 10.20 tok/s`** (**`4.42x`** vs `v1.9.0` scalar `2.31`), `pass_p50 = 96.91 ms`, `kv = 73.12 MiB`, `rss = 22,410 MiB` (`21.9 GiB`).
+- **`tripi-bench --runs 3 --filter nemotron-cascade-3-30b-a3b` (`bench/scoreboard.json`, `LTO=1`, `8x A720` ARMv9.2 SDOT):**
+  - `nemotron-cascade-3-30b-a3b-cpu-plain`: **`pp512 = 10.60 tok/s`** (`best 10.81`; peak single-run `11.77`, `4.82x` vs `v1.9.0` scalar `2.44`), **`tg128 = 9.43 tok/s`** (`best 9.60`; peak single-run `10.20`, `4.42x` vs `v1.9.0` scalar `2.31`), `pass_p50 = 104.27 ms`, `kv = 73.12 MiB`, `rss = 22,361 MiB`.
+  - `nemotron-cascade-3-30b-a3b-accel-plain` (`--gpu-head-frac 0.25`, `gpu_head_dispatches = 128`): **`pp512 = 10.83 tok/s`** (`best 10.96`), **`tg128 = 9.65 tok/s`** (`best 9.80`), `pass_p50 = 102.56 ms`, `kv = 73.12 MiB`, `rss = 22,372 MiB`.
 - **3-way paired 32-token CLI comparison (same binary & prompt):**
   - Strict FP32 activation reference (`TRIPI_NH_QUANT_ACT=0 --gpu-head-frac 0.0`): `2.19 tok/s`
   - Default SDOT CPU (`gpu_head_policy=OFF`, zero extra flags): **`6.92 tok/s`** (**`3.16x`** vs FP32 ref; agrees on first `17/32` tokens within expected Q8_K/Q8_0 activation quantization tolerance)

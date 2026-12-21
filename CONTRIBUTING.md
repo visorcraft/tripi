@@ -43,11 +43,13 @@ For full OS setup (udev rules, `aipu.ko`, peak clocks, and troubleshooting), see
 
 ## Adding a New Model
 
-Every pull request that adds support for a new model must also update the model catalog before merge:
+Every pull request that adds support for a new model (or achieves optimal performance on one) must also update the benchmark scoreboard and model catalog before merge:
 
+- [ ] Add the model's `tripi-bench` target(s) (baseline + optimal accelerated/speculative configs) in [`csrc/tripi_bench.c`](csrc/tripi_bench.c).
+- [ ] Run the target(s) on CIX P1 hardware (`./scripts/perf_mode.sh on`, then `./scripts/perf_mode.sh off`) and merge the live JSON results into [`bench/scoreboard.json`](bench/scoreboard.json) (keeping `total_models` and `total_targets` synchronized).
 - [ ] Add `docs/models/<slug>.md` using the 4-section template (`At-a-Glance Card`, `Optimal Setup & Commands`, `Mode & Speed Trade-Offs` pulled from `bench/scoreboard.json`, and `Model-Specific Notes & Gotchas`).
 - [ ] Add a corresponding index row with a clickable link in [`docs/models/README.md`](docs/models/README.md).
-- [ ] Add or update the model's row in [`README.md`](README.md) with a clickable link to `docs/models/<slug>.md`.
+- [ ] Add or update the model's row in [`README.md`](README.md) and [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) with a clickable link to `docs/models/<slug>.md`.
 
 ## License
 
