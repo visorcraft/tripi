@@ -667,6 +667,7 @@ static void go_forward_chunk(const int32_t *ids, int M, int pos0) {
             if (GO.stream_store) {
                 TriPiExpertView views[GO_MAX_TOPK];
                 int n_hits = 0;
+                (void)tripi_stream_expire_prefetch(GO.stream_store, l, eids, TOPK);
                 if (tripi_stream_begin_batch(GO.stream_store, l, eids, TOPK, 0, views, &n_hits) != 0) {
                     GO.last_err = -1;
                     return;
@@ -675,6 +676,8 @@ static void go_forward_chunk(const int32_t *ids, int M, int pos0) {
                 go_issue_next_layer_prefetch(l, GO.x_buf, eids, TOPK);
 
                 // Compute cache hits IMMEDIATELY while A520 fetches misses in parallel!
+                uint8_t consumed[GO_MAX_TOPK] = {0};
+                int n_done = 0;
                 for (int j = 0; j < TOPK; j++) {
                     if (views[j].was_hit) {
                         go_run_expert_one(
@@ -682,24 +685,28 @@ static void go_forward_chunk(const int32_t *ids, int M, int pos0) {
                             (const float *)views[j].gate_b, (const float *)views[j].up_b, (const float *)views[j].down_b,
                             GO.xn_buf, GO.exp_tmp + (size_t)j * H
                         );
+                        consumed[j] = 1;
+                        n_done++;
                     }
                 }
-                // Wait for remaining misses and compute them
-                if (n_hits < TOPK) {
-                    if (tripi_stream_wait_batch(GO.stream_store, views, TOPK) != 0) {
+                // Completion-driven execution: compute each missed expert as soon as its slot finishes!
+                while (n_done < TOPK) {
+                    int j = -1;
+                    int wrc = tripi_stream_wait_next(GO.stream_store, views, consumed, TOPK, &j);
+                    if (wrc < 0) {
+                        (void)tripi_stream_wait_batch(GO.stream_store, views, TOPK);
                         tripi_stream_release_batch(GO.stream_store, views, TOPK);
                         GO.last_err = -2;
                         return;
                     }
-                    for (int j = 0; j < TOPK; j++) {
-                        if (!views[j].was_hit) {
-                            go_run_expert_one(
-                                L, H, FF, views[j].gate, views[j].up, views[j].down,
-                                (const float *)views[j].gate_b, (const float *)views[j].up_b, (const float *)views[j].down_b,
-                                GO.xn_buf, GO.exp_tmp + (size_t)j * H
-                            );
-                        }
-                    }
+                    if (wrc > 0 || j < 0) break;
+                    go_run_expert_one(
+                        L, H, FF, views[j].gate, views[j].up, views[j].down,
+                        (const float *)views[j].gate_b, (const float *)views[j].up_b, (const float *)views[j].down_b,
+                        GO.xn_buf, GO.exp_tmp + (size_t)j * H
+                    );
+                    consumed[j] = 1;
+                    n_done++;
                 }
                 tripi_stream_release_batch(GO.stream_store, views, TOPK);
 

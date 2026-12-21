@@ -8559,6 +8559,7 @@ static void v2_moe_run_stream_layer(int l, int n, int pos0, const int32_t *top_i
 
         TriPiExpertView views[32];
         int n_hits = 0;
+        (void)tripi_stream_expire_prefetch(M_STREAM_STORE, l, top_ids, TOPK);
         if (tripi_stream_begin_batch(M_STREAM_STORE, l, top_ids, TOPK, 0, views, &n_hits) != 0) {
             M_STREAM_LAST_ERR = -1;
             return;
@@ -8566,22 +8567,36 @@ static void v2_moe_run_stream_layer(int l, int n, int pos0, const int32_t *top_i
         v2_moe_stream_prefetch_next(l, M.x_buf, top_ids, TOPK);
 
         // Compute cache hits immediately while A520 streams misses!
-        for (int pass = 0; pass < 2; pass++) {
-            if (pass == 1 && n_hits < TOPK) {
-                if (tripi_stream_wait_batch(M_STREAM_STORE, views, TOPK) != 0) {
-                    tripi_stream_release_batch(M_STREAM_STORE, views, TOPK);
-                    M_STREAM_LAST_ERR = -2;
-                    return;
-                }
+        uint8_t consumed[32] = {0};
+        int n_done = 0;
+        for (int k = 0; k < TOPK; k++) {
+            if (!views[k].was_hit) continue;
+            v2_linear_batch(views[k].gate, L->tgate, FF, H, 1, M.h_buf, M.dense_gate, FF);
+            v2_linear_batch(views[k].up,   L->tup,   FF, H, 1, M.h_buf, M.dense_up,   FF);
+            V2SwiGluCtx sc = { NULL, M.dense_gate, M.dense_up, M.dense_gate, 1, FF, 0 };
+            v2_swiglu_task(0, 1, &sc);
+            v2_linear_batch(views[k].down, L->tdown, H, FF, 1, M.dense_gate, M.thr_acc + (size_t)k * H, H);
+            consumed[k] = 1;
+            n_done++;
+        }
+        // Completion-driven execution: compute each missed expert as soon as its slot finishes!
+        while (n_done < TOPK) {
+            int k = -1;
+            int wrc = tripi_stream_wait_next(M_STREAM_STORE, views, consumed, TOPK, &k);
+            if (wrc < 0) {
+                (void)tripi_stream_wait_batch(M_STREAM_STORE, views, TOPK);
+                tripi_stream_release_batch(M_STREAM_STORE, views, TOPK);
+                M_STREAM_LAST_ERR = -2;
+                return;
             }
-            for (int k = 0; k < TOPK; k++) {
-                if ((views[k].was_hit != 0) != (pass == 0)) continue;
-                v2_linear_batch(views[k].gate, L->tgate, FF, H, 1, M.h_buf, M.dense_gate, FF);
-                v2_linear_batch(views[k].up,   L->tup,   FF, H, 1, M.h_buf, M.dense_up,   FF);
-                V2SwiGluCtx sc = { NULL, M.dense_gate, M.dense_up, M.dense_gate, 1, FF, 0 };
-                v2_swiglu_task(0, 1, &sc);
-                v2_linear_batch(views[k].down, L->tdown, H, FF, 1, M.dense_gate, M.thr_acc + (size_t)k * H, H);
-            }
+            if (wrc > 0 || k < 0) break;
+            v2_linear_batch(views[k].gate, L->tgate, FF, H, 1, M.h_buf, M.dense_gate, FF);
+            v2_linear_batch(views[k].up,   L->tup,   FF, H, 1, M.h_buf, M.dense_up,   FF);
+            V2SwiGluCtx sc = { NULL, M.dense_gate, M.dense_up, M.dense_gate, 1, FF, 0 };
+            v2_swiglu_task(0, 1, &sc);
+            v2_linear_batch(views[k].down, L->tdown, H, FF, 1, M.dense_gate, M.thr_acc + (size_t)k * H, H);
+            consumed[k] = 1;
+            n_done++;
         }
         tripi_stream_release_batch(M_STREAM_STORE, views, TOPK);
 

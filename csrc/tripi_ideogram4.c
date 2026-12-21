@@ -1010,18 +1010,19 @@ typedef struct {
     int                in_features;
     int                out_features;
     TriPiI4WeightDtype dtype;
-    void              *weight;     /* Owned buffer in native dtype */
-    float             *row_scale;  /* FP8 per-row float32 scale [out_features] */
-    float             *absmax;     /* NF4 blockwise absmax */
-    float             *quant_map;  /* Optional 16-entry NF4 codebook from checkpoint */
-    int                blocksize;  /* NF4 blocksize (default 64) */
-    float             *bias;       /* Optional [out_features] */
-    size_t             nbytes;     /* Memory footprint */
+    void              *weight;          /* Owned or mmap-borrowed buffer in native dtype */
+    bool               borrowed_weight; /* true when weight points directly into active archive mmap */
+    float             *row_scale;       /* FP8 per-row float32 scale [out_features] */
+    float             *absmax;          /* NF4 blockwise absmax */
+    float             *quant_map;       /* Optional 16-entry NF4 codebook from checkpoint */
+    int                blocksize;       /* NF4 blocksize (default 64) */
+    float             *bias;            /* Optional [out_features] */
+    size_t             nbytes;          /* Memory footprint */
 } I4Linear;
 
 static void i4_linear_free(I4Linear *lin) {
     if (!lin) return;
-    free(lin->weight);
+    if (!lin->borrowed_weight) free(lin->weight);
     free(lin->row_scale);
     free(lin->absmax);
     free(lin->quant_map);
@@ -2280,12 +2281,13 @@ static float *i4_raw_to_f32(const I4RawTensor *t, size_t expected_elems) {
     return out;
 }
 
-static int i4_load_linear_from_archive(
+static int i4_load_linear_from_archive_ex(
     const I4WeightArchive *ar,
     const char *prefix,
     int in_f,
     int out_f,
     bool has_bias,
+    bool borrow_mmap,
     I4Linear *lin,
     size_t *total_bytes,
     char *err,
@@ -2322,9 +2324,14 @@ static int i4_load_linear_from_archive(
             return -1;
         }
         lin->dtype = TRIPI_I4_DTYPE_FP8_E4M3;
-        lin->weight = i4_alloc64(total_elems);
-        if (!lin->weight) return -1;
-        memcpy(lin->weight, tw->ptr, total_elems);
+        if (borrow_mmap) {
+            lin->weight = (void *)(uintptr_t)tw->ptr;
+            lin->borrowed_weight = true;
+        } else {
+            lin->weight = i4_alloc64(total_elems);
+            if (!lin->weight) return -1;
+            memcpy(lin->weight, tw->ptr, total_elems);
+        }
         lin->nbytes = total_elems;
         if (ts) {
             lin->row_scale = i4_raw_to_f32(ts, (size_t)out_f);
@@ -2435,9 +2442,14 @@ static int i4_load_linear_from_archive(
             }
         }
         lin->dtype = TRIPI_I4_DTYPE_NF4;
-        lin->weight = i4_alloc64(need_nf4);
-        if (!lin->weight) { free(loaded_qmap); return -1; }
-        memcpy(lin->weight, tw->ptr, need_nf4);
+        if (borrow_mmap) {
+            lin->weight = (void *)(uintptr_t)tw->ptr;
+            lin->borrowed_weight = true;
+        } else {
+            lin->weight = i4_alloc64(need_nf4);
+            if (!lin->weight) { free(loaded_qmap); return -1; }
+            memcpy(lin->weight, tw->ptr, need_nf4);
+        }
         lin->nbytes = need_nf4;
         lin->absmax = i4_raw_to_f32(tam, n_blocks);
         if (!lin->absmax) { free(loaded_qmap); i4_linear_free(lin); return -1; }
@@ -2477,9 +2489,17 @@ static int i4_load_linear_from_archive(
                        k_w, (unsigned long long)tw->nbytes, need_bytes);
             return -1;
         }
-        lin->weight = i4_alloc64(need_bytes);
-        if (!lin->weight) return -1;
-        memcpy(lin->weight, tw->ptr, need_bytes);
+        bool align_ok = true;
+        if (tw->dtype == I4_RAW_F32) align_ok = (((uintptr_t)tw->ptr & 3u) == 0u);
+        else if (tw->dtype == I4_RAW_BF16 || tw->dtype == I4_RAW_F16) align_ok = (((uintptr_t)tw->ptr & 1u) == 0u);
+        if (borrow_mmap && align_ok) {
+            lin->weight = (void *)(uintptr_t)tw->ptr;
+            lin->borrowed_weight = true;
+        } else {
+            lin->weight = i4_alloc64(need_bytes);
+            if (!lin->weight) return -1;
+            memcpy(lin->weight, tw->ptr, need_bytes);
+        }
         lin->nbytes = need_bytes;
     } else {
         i4_set_err(err, err_cap, "unsupported dtype for %s", k_w);
@@ -2496,6 +2516,21 @@ static int i4_load_linear_from_archive(
     }
     if (total_bytes) *total_bytes += lin->nbytes;
     return 0;
+}
+
+static int i4_load_linear_from_archive(
+    const I4WeightArchive *ar,
+    const char *prefix,
+    int in_f,
+    int out_f,
+    bool has_bias,
+    I4Linear *lin,
+    size_t *total_bytes,
+    char *err,
+    size_t err_cap
+) {
+    return i4_load_linear_from_archive_ex(ar, prefix, in_f, out_f, has_bias, false,
+                                          lin, total_bytes, err, err_cap);
 }
 
 static int i4_init_synthetic_linear(
@@ -5733,7 +5768,7 @@ static void i4_qwen_apply_rope_1d(float *x, int n_heads, int seq_len, int head_d
     }
 }
 
-/* Streaming layer-by-layer Qwen3-VL-8B NF4 13-layer hidden-state feature extractor.
+/* Streaming layer-by-layer Qwen3-VL-8B NF4 36-block / 13-tap hidden-state feature extractor.
  * Writes tapped layers directly into the final interleaved [L, H, num_taps] output buffer
  * (halving peak tap RAM vs intermediate per-layer copies), frees each layer immediately,
  * and unmaps text_encoder/model.safetensors before returning so it never coexists with DiT! */
@@ -5955,6 +5990,33 @@ static int i4_qwen3vl_encode_prompt(
     int gqa_rep = NH / NKV;
     I4ThreadPool *qpool = i4_pool_create(nt);
 
+#ifdef MADV_WILLNEED
+    long page_sz_l = sysconf(_SC_PAGESIZE);
+    size_t page_sz = (page_sz_l > 0) ? (size_t)page_sz_l : 4096u;
+#define I4_ADVISE_QWEN3_BLOCK(layer_idx) do { \
+        static const char *const k_sub[] = { \
+            "self_attn.q_proj.weight", "self_attn.q_proj.weight.absmax", \
+            "self_attn.k_proj.weight", "self_attn.k_proj.weight.absmax", \
+            "self_attn.v_proj.weight", "self_attn.v_proj.weight.absmax", \
+            "self_attn.o_proj.weight", "self_attn.o_proj.weight.absmax", \
+            "mlp.gate_proj.weight",    "mlp.gate_proj.weight.absmax", \
+            "mlp.up_proj.weight",      "mlp.up_proj.weight.absmax", \
+            "mlp.down_proj.weight",    "mlp.down_proj.weight.absmax" \
+        }; \
+        char ak[256]; \
+        for (size_t ai = 0; ai < sizeof(k_sub) / sizeof(k_sub[0]); ai++) { \
+            snprintf(ak, sizeof(ak), "%s.%d.%s", pfx, (layer_idx), k_sub[ai]); \
+            const I4RawTensor *at = i4_archive_find(ar, ak); \
+            if (at && at->ptr && at->nbytes > 0) { \
+                uintptr_t a0 = (uintptr_t)at->ptr & ~(uintptr_t)(page_sz - 1u); \
+                uintptr_t a1 = (uintptr_t)at->ptr + (size_t)at->nbytes; \
+                if (a1 > a0) (void)madvise((void *)a0, (size_t)(a1 - a0), MADV_WILLNEED); \
+            } \
+        } \
+    } while (0)
+    if (qc.num_layers > 0) I4_ADVISE_QWEN3_BLOCK(0);
+#endif
+
     for (int l = 0; l < qc.num_layers; l++) {
         char k[256];
         size_t wb = 0;
@@ -5978,32 +6040,34 @@ static int i4_qwen3vl_encode_prompt(
             if (!k_norm) norm_ok = false;
         }
 
+        /* P1-C: Zero-copy borrow directly from active mmap archive; all 7 linears are freed
+         * at end of block l before i4_archive_close(ar), avoiding ~4.2 GB of copy churn. */
         snprintf(k, sizeof(k), "%s.%d.self_attn.q_proj", pfx, l);
         int ok = (norm_ok &&
-                  i4_load_linear_from_archive(ar, k, H, (int)q_dim_sz, false, &wq, &wb, err, err_cap) == 0);
+                  i4_load_linear_from_archive_ex(ar, k, H, (int)q_dim_sz, false, true, &wq, &wb, err, err_cap) == 0);
         if (ok) {
             snprintf(k, sizeof(k), "%s.%d.self_attn.k_proj", pfx, l);
-            ok = (i4_load_linear_from_archive(ar, k, H, (int)kv_dim_sz, false, &wk, &wb, err, err_cap) == 0);
+            ok = (i4_load_linear_from_archive_ex(ar, k, H, (int)kv_dim_sz, false, true, &wk, &wb, err, err_cap) == 0);
         }
         if (ok) {
             snprintf(k, sizeof(k), "%s.%d.self_attn.v_proj", pfx, l);
-            ok = (i4_load_linear_from_archive(ar, k, H, (int)kv_dim_sz, false, &wv, &wb, err, err_cap) == 0);
+            ok = (i4_load_linear_from_archive_ex(ar, k, H, (int)kv_dim_sz, false, true, &wv, &wb, err, err_cap) == 0);
         }
         if (ok) {
             snprintf(k, sizeof(k), "%s.%d.self_attn.o_proj", pfx, l);
-            ok = (i4_load_linear_from_archive(ar, k, (int)q_dim_sz, H, false, &wo, &wb, err, err_cap) == 0);
+            ok = (i4_load_linear_from_archive_ex(ar, k, (int)q_dim_sz, H, false, true, &wo, &wb, err, err_cap) == 0);
         }
         if (ok) {
             snprintf(k, sizeof(k), "%s.%d.mlp.gate_proj", pfx, l);
-            ok = (i4_load_linear_from_archive(ar, k, H, FF, false, &wg, &wb, err, err_cap) == 0);
+            ok = (i4_load_linear_from_archive_ex(ar, k, H, FF, false, true, &wg, &wb, err, err_cap) == 0);
         }
         if (ok) {
             snprintf(k, sizeof(k), "%s.%d.mlp.up_proj", pfx, l);
-            ok = (i4_load_linear_from_archive(ar, k, H, FF, false, &wu, &wb, err, err_cap) == 0);
+            ok = (i4_load_linear_from_archive_ex(ar, k, H, FF, false, true, &wu, &wb, err, err_cap) == 0);
         }
         if (ok) {
             snprintf(k, sizeof(k), "%s.%d.mlp.down_proj", pfx, l);
-            ok = (i4_load_linear_from_archive(ar, k, FF, H, false, &wd, &wb, err, err_cap) == 0);
+            ok = (i4_load_linear_from_archive_ex(ar, k, FF, H, false, true, &wd, &wb, err, err_cap) == 0);
         }
         if (!ok) {
             free(in_ln); free(post_ln); free(q_norm); free(k_norm);
@@ -6012,6 +6076,9 @@ static int i4_qwen3vl_encode_prompt(
             rc = -1;
             break;
         }
+#ifdef MADV_WILLNEED
+        if (l + 1 < qc.num_layers) I4_ADVISE_QWEN3_BLOCK(l + 1);
+#endif
 
         /* 1. Self-Attention with required QK-RMSNorm + 1D RoPE + Causal GQA */
         i4_rms_norm(h, in_ln, L, H, qc.rms_norm_eps, h_norm);
@@ -6111,6 +6178,9 @@ static int i4_qwen3vl_encode_prompt(
     }
 
     i4_pool_destroy(qpool);
+#ifdef MADV_WILLNEED
+#undef I4_ADVISE_QWEN3_BLOCK
+#endif
     i4_archive_close(ar);
     free(tap_layers);
     free(h); free(h_norm); free(q_buf); free(k_buf); free(v_buf);
@@ -6163,7 +6233,7 @@ int tripi_i4_generate_png(
 
     if (prompt && prompt[0]) {
         if (has_text_encoder) {
-            /* Phase 1: Run Qwen3-VL-8B NF4 13-layer encoder & free it BEFORE loading DiT+VAE */
+            /* Phase 1: Run Qwen3-VL-8B NF4 36-block / 13-tap encoder & free it BEFORE loading DiT+VAE */
             if (i4_qwen3vl_encode_prompt(model_dir, prompt, &dir_cfg, gcfg->n_threads,
                                          &text_features, &num_text_tokens, err, err_cap) != 0) {
                 return -1;

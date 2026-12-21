@@ -184,6 +184,52 @@ typedef struct {
     bool  done;
 } ExclusiveJob;
 
+#define DISK_CKPT_INDEX_CAP          64
+#define DISK_PREFETCH_SLOTS          8
+#define DISK_CKPT_MAX_PENDING_BYTES  (512ULL << 20) /* 512 MiB byte-bounded async I/O queue */
+
+enum {
+    DISK_JOB_SAVE     = 1,
+    DISK_JOB_PREFETCH = 2,
+};
+
+typedef struct {
+    bool      valid;
+    bool      on_disk;
+    uint64_t  lru_tick;
+    char      ctx_key_hex[TRIPI_SHA256_HEX];
+    char      key_hex[TRIPI_SHA256_HEX];
+    int32_t  *tokens;
+    int32_t   n_tokens;
+    uint64_t  file_bytes;
+} DiskCkptIndexEntry;
+
+typedef struct {
+    bool      valid;
+    bool      ready;
+    uint64_t  req_gen;
+    char      key_hex[TRIPI_SHA256_HEX];
+    int32_t   n_tokens;
+    int       load_rc;      /* 1 = valid blob ready, 0 = ENOENT, -1 = corrupt/rejected */
+    uint8_t  *blob;
+    size_t    blob_sz;
+    uint64_t  file_bytes;
+} DiskPrefetchSlot;
+
+typedef struct DiskCkptJob {
+    int                 kind;
+    uint64_t            req_gen;
+    uint64_t            save_seq;
+    char                ctx_key_hex[TRIPI_SHA256_HEX];
+    char                key_hex[TRIPI_SHA256_HEX];
+    int32_t            *tokens;
+    int32_t             n_tokens;
+    uint8_t            *blob;
+    size_t              blob_sz;
+    uint64_t            queued_bytes;
+    struct DiskCkptJob *next;
+} DiskCkptJob;
+
 struct TriPiScheduler {
     TriPiEngine          *eng;
     TriPiEngineInfo       info;
@@ -213,6 +259,26 @@ struct TriPiScheduler {
     uint64_t              cached_mem_avail_ms;
     int                   mixed_pf_chunk;
     char                  checkpoint_dir[512];
+
+    /* P1-B: Byte-bounded background disk checkpoint worker + causal prefix index
+     * Lock ordering: NEVER nest disk_mu with mu (always acquire independently). */
+    pthread_t             disk_thread;
+    bool                  disk_thread_started;
+    bool                  disk_mu_init;        /* immutable after create */
+    bool                  disk_worker_ready;   /* protected by disk_mu */
+    pthread_mutex_t       disk_mu;
+    pthread_cond_t        disk_cv;
+    pthread_cond_t        disk_done_cv;
+    bool                  disk_stop;
+    DiskCkptJob          *disk_q_head;
+    DiskCkptJob          *disk_q_tail;
+    uint64_t              disk_pending_bytes;
+    uint64_t              disk_max_pending_bytes;
+    uint64_t              disk_save_seq;
+    uint64_t              disk_lru_clock;
+    char                  disk_saving_key[TRIPI_SHA256_HEX];
+    DiskCkptIndexEntry    disk_index[DISK_CKPT_INDEX_CAP];
+    DiskPrefetchSlot      disk_prefetches[DISK_PREFETCH_SLOTS];
 
     /* Optional exclusive barrier (e.g. Mali-G720 vision encode) */
     ExclusiveJob         *excl_job;
@@ -691,35 +757,30 @@ static void sched_sha256_raw(const void *data, size_t len, uint8_t out[TRIPI_SHA
     tripi_sha256_final(&h, out);
 }
 
-static int sched_disk_ckpt_save(TriPiScheduler *s, int slot_id, uint64_t req_gen,
-                                const char *key_hex, const int32_t *toks, int32_t n_toks,
-                                uint64_t *out_total_bytes) {
+static int sched_disk_ckpt_write_blob(const char *checkpoint_dir, const TriPiEngineInfo *info,
+                                      uint64_t req_gen, uint64_t save_seq,
+                                      const char *key_hex, const int32_t *toks, int32_t n_toks,
+                                      const uint8_t *blob, size_t blob_sz,
+                                      uint64_t *out_total_bytes) {
     if (out_total_bytes) *out_total_bytes = 0;
-    if (!s->checkpoint_dir[0] || !key_hex || strlen(key_hex) != 64u || !toks || n_toks <= 0) return -1;
-    size_t blob_sz = backend_slot_serialized_size(s, slot_id);
-    if (blob_sz < 16u || blob_sz > (2ULL << 30)) return -2;
-
-    uint8_t *blob = (uint8_t *)malloc(blob_sz);
-    if (!blob) return -3;
-    size_t written_sz = 0;
-    if (backend_slot_serialize(s, slot_id, blob, blob_sz, &written_sz) != 0 || written_sz != blob_sz) {
-        free(blob);
-        return -4;
+    if (!checkpoint_dir || !checkpoint_dir[0] || !info || !key_hex || strlen(key_hex) != 64u ||
+        !toks || n_toks <= 0 || !blob || blob_sz < 16u || blob_sz > (2ULL << 30)) {
+        return -1;
     }
 
     TriPiDiskCkptHeader hdr;
     memset(&hdr, 0, sizeof(hdr));
     memcpy(hdr.magic, "TCKP0001", 8u);
     hdr.version       = 1u;
-    hdr.family        = (uint32_t)s->info.family;
-    hdr.nl            = (uint32_t)s->info.nl;
-    hdr.H             = (uint32_t)s->info.H;
-    hdr.NH            = (uint32_t)s->info.NH;
-    hdr.NKV           = (uint32_t)s->info.NKV;
-    hdr.HD            = (uint32_t)s->info.HD;
-    hdr.kv_type       = (uint32_t)s->info.kv_type;
+    hdr.family        = (uint32_t)info->family;
+    hdr.nl            = (uint32_t)info->nl;
+    hdr.H             = (uint32_t)info->H;
+    hdr.NH            = (uint32_t)info->NH;
+    hdr.NKV           = (uint32_t)info->NKV;
+    hdr.HD            = (uint32_t)info->HD;
+    hdr.kv_type       = (uint32_t)info->kv_type;
     hdr.n_pos         = n_toks;
-    hdr.flags         = s->info.has_recurrent ? 1u : 0u;
+    hdr.flags         = info->has_recurrent ? 1u : 0u;
     hdr.payload_bytes = (uint64_t)blob_sz;
     sched_sha256_raw(key_hex, 64u, hdr.key_sha256);
     sched_sha256_raw(toks, (size_t)n_toks * sizeof(int32_t), hdr.tokens_sha256);
@@ -727,18 +788,15 @@ static int sched_disk_ckpt_save(TriPiScheduler *s, int slot_id, uint64_t req_gen
     sched_sha256_raw(&hdr, offsetof(TriPiDiskCkptHeader, header_sha256), hdr.header_sha256);
 
     char tmp_path[640], dst_path[640];
-    int n1 = snprintf(tmp_path, sizeof(tmp_path), "%s/.tmp.%ld.%llu.tckp",
-                      s->checkpoint_dir, (long)getpid(), (unsigned long long)req_gen);
-    int n2 = snprintf(dst_path, sizeof(dst_path), "%s/%s.tckp", s->checkpoint_dir, key_hex);
+    int n1 = snprintf(tmp_path, sizeof(tmp_path), "%s/.tmp.%ld.%llu.%llu.tckp",
+                      checkpoint_dir, (long)getpid(),
+                      (unsigned long long)req_gen, (unsigned long long)save_seq);
+    int n2 = snprintf(dst_path, sizeof(dst_path), "%s/%s.tckp", checkpoint_dir, key_hex);
     if (n1 <= 0 || (size_t)n1 >= sizeof(tmp_path) || n2 <= 0 || (size_t)n2 >= sizeof(dst_path)) {
-        free(blob);
         return -5;
     }
     int fd = open(tmp_path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
-    if (fd < 0) {
-        free(blob);
-        return -6;
-    }
+    if (fd < 0) return -6;
     int rc = 0;
     if (write_all_fd(fd, &hdr, sizeof(hdr)) != 0 ||
         write_all_fd(fd, blob, blob_sz) != 0 ||
@@ -746,7 +804,6 @@ static int sched_disk_ckpt_save(TriPiScheduler *s, int slot_id, uint64_t req_gen
         rc = -7;
     }
     if (close(fd) != 0) rc = -8;
-    free(blob);
     if (rc != 0) {
         unlink(tmp_path);
         return rc;
@@ -759,15 +816,22 @@ static int sched_disk_ckpt_save(TriPiScheduler *s, int slot_id, uint64_t req_gen
     return 0;
 }
 
-/* Returns: 1 = restored valid checkpoint, 0 = not found, -1 = found but rejected/corrupt/incompatible */
-static int sched_disk_ckpt_load(TriPiScheduler *s, int slot_id,
-                                const char *key_hex, const int32_t *toks, int32_t n_toks,
-                                uint64_t *out_total_bytes) {
+/* Reads and cryptographically verifies a disk checkpoint payload into a malloc'd buffer.
+ * Returns: 1 = valid blob in *out_blob, 0 = not found (ENOENT), -1 = corrupt/incompatible. */
+static int sched_disk_ckpt_read_blob(const char *checkpoint_dir, const TriPiEngineInfo *info,
+                                     const char *key_hex, const int32_t *toks, int32_t n_toks,
+                                     uint8_t **out_blob, size_t *out_blob_sz,
+                                     uint64_t *out_total_bytes) {
+    if (out_blob) *out_blob = NULL;
+    if (out_blob_sz) *out_blob_sz = 0;
     if (out_total_bytes) *out_total_bytes = 0;
-    if (!s->checkpoint_dir[0] || !key_hex || strlen(key_hex) != 64u || !toks || n_toks <= 0) return 0;
+    if (!checkpoint_dir || !checkpoint_dir[0] || !info || !key_hex || strlen(key_hex) != 64u ||
+        !toks || n_toks <= 0 || !out_blob || !out_blob_sz) {
+        return 0;
+    }
 
     char path[640];
-    int n = snprintf(path, sizeof(path), "%s/%s.tckp", s->checkpoint_dir, key_hex);
+    int n = snprintf(path, sizeof(path), "%s/%s.tckp", checkpoint_dir, key_hex);
     if (n <= 0 || (size_t)n >= sizeof(path)) return 0;
 
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
@@ -794,13 +858,13 @@ static int sched_disk_ckpt_load(TriPiScheduler *s, int slot_id,
         close(fd);
         return -1;
     }
-    if (hdr.family  != (uint32_t)s->info.family ||
-        hdr.nl      != (uint32_t)s->info.nl ||
-        hdr.H       != (uint32_t)s->info.H ||
-        hdr.NH      != (uint32_t)s->info.NH ||
-        hdr.NKV     != (uint32_t)s->info.NKV ||
-        hdr.HD      != (uint32_t)s->info.HD ||
-        hdr.kv_type != (uint32_t)s->info.kv_type ||
+    if (hdr.family  != (uint32_t)info->family ||
+        hdr.nl      != (uint32_t)info->nl ||
+        hdr.H       != (uint32_t)info->H ||
+        hdr.NH      != (uint32_t)info->NH ||
+        hdr.NKV     != (uint32_t)info->NKV ||
+        hdr.HD      != (uint32_t)info->HD ||
+        hdr.kv_type != (uint32_t)info->kv_type ||
         hdr.n_pos   != n_toks ||
         hdr.payload_bytes < 16u ||
         hdr.payload_bytes > (2ULL << 30) ||
@@ -836,13 +900,561 @@ static int sched_disk_ckpt_load(TriPiScheduler *s, int slot_id,
         free(blob);
         return -1;
     }
+    *out_blob = blob;
+    *out_blob_sz = blob_sz;
+    if (out_total_bytes) *out_total_bytes = (uint64_t)(sizeof(hdr) + blob_sz);
+    return 1;
+}
+
+static void sched_disk_index_upsert_locked(TriPiScheduler *s, const char *ctx_key,
+                                           const char *key_hex, const int32_t *toks,
+                                           int32_t n_toks, bool on_disk, uint64_t file_bytes) {
+    if (!key_hex || strlen(key_hex) != 64u || !toks || n_toks < 16) return;
+    int free_idx = -1, lru_idx = 0;
+    uint64_t oldest = UINT64_MAX;
+    for (int i = 0; i < DISK_CKPT_INDEX_CAP; i++) {
+        DiskCkptIndexEntry *e = &s->disk_index[i];
+        if (e->valid && strcmp(e->key_hex, key_hex) == 0) {
+            e->lru_tick = ++s->disk_lru_clock;
+            if (on_disk) e->on_disk = true;
+            if (file_bytes > 0) e->file_bytes = file_bytes;
+            return;
+        }
+        if (!e->valid && free_idx < 0) free_idx = i;
+        if (e->valid && e->lru_tick < oldest) {
+            oldest = e->lru_tick;
+            lru_idx = i;
+        }
+    }
+    int idx = (free_idx >= 0) ? free_idx : lru_idx;
+    DiskCkptIndexEntry *e = &s->disk_index[idx];
+    int32_t *cp = (int32_t *)malloc((size_t)n_toks * sizeof(int32_t));
+    if (!cp) return;
+    memcpy(cp, toks, (size_t)n_toks * sizeof(int32_t));
+    free(e->tokens);
+    memset(e, 0, sizeof(*e));
+    e->valid      = true;
+    e->on_disk    = on_disk;
+    e->lru_tick   = ++s->disk_lru_clock;
+    e->tokens     = cp;
+    e->n_tokens   = n_toks;
+    e->file_bytes = file_bytes;
+    if (ctx_key && ctx_key[0]) {
+        snprintf(e->ctx_key_hex, sizeof(e->ctx_key_hex), "%s", ctx_key);
+    }
+    snprintf(e->key_hex, sizeof(e->key_hex), "%s", key_hex);
+}
+
+static bool sched_disk_has_pending_save_locked(const TriPiScheduler *s, const char *key_hex);
+
+/* Strictly causal longest-complete-prefix lookup in the in-memory disk checkpoint index.
+ * Requires exact token match on [0 .. n_tokens - 1] with n_tokens < n_prompt; NEVER matches suffixes.
+ * Only selects entries that are already persisted on disk OR currently queued/saving. */
+static bool sched_disk_index_find_longest_locked(TriPiScheduler *s, const char *ctx_key,
+                                                 const int32_t *toks, int32_t n_prompt,
+                                                 char out_key_hex[TRIPI_SHA256_HEX],
+                                                 int32_t *out_n_toks) {
+    if (!ctx_key || !ctx_key[0] || !toks || n_prompt <= 16) return false;
+    int best = -1;
+    int32_t best_len = 0;
+    for (int i = 0; i < DISK_CKPT_INDEX_CAP; i++) {
+        DiskCkptIndexEntry *e = &s->disk_index[i];
+        if (!e->valid || !e->tokens || e->n_tokens < 16 || e->n_tokens >= n_prompt) continue;
+        if (!e->on_disk && !sched_disk_has_pending_save_locked(s, e->key_hex)) continue;
+        if (e->n_tokens <= best_len) continue;
+        if (strcmp(e->ctx_key_hex, ctx_key) != 0) continue;
+        if (memcmp(e->tokens, toks, (size_t)e->n_tokens * sizeof(int32_t)) == 0) {
+            best = i;
+            best_len = e->n_tokens;
+        }
+    }
+    if (best < 0) return false;
+    s->disk_index[best].lru_tick = ++s->disk_lru_clock;
+    if (out_key_hex) memcpy(out_key_hex, s->disk_index[best].key_hex, TRIPI_SHA256_HEX);
+    if (out_n_toks) *out_n_toks = best_len;
+    return true;
+}
+
+static bool sched_disk_has_pending_save_locked(const TriPiScheduler *s, const char *key_hex) {
+    if (!key_hex || !key_hex[0]) return false;
+    if (s->disk_saving_key[0] && strcmp(s->disk_saving_key, key_hex) == 0) return true;
+    for (const DiskCkptJob *j = s->disk_q_head; j; j = j->next) {
+        if (j->kind == DISK_JOB_SAVE && strcmp(j->key_hex, key_hex) == 0) return true;
+    }
+    return false;
+}
+
+static void sched_disk_job_free(DiskCkptJob *j) {
+    if (!j) return;
+    free(j->tokens);
+    free(j->blob);
+    free(j);
+}
+
+static void *sched_disk_worker_main(void *arg) {
+    TriPiScheduler *s = (TriPiScheduler *)arg;
+    for (;;) {
+        pthread_mutex_lock(&s->disk_mu);
+        while (!s->disk_q_head && !s->disk_stop) {
+            pthread_cond_wait(&s->disk_cv, &s->disk_mu);
+        }
+        if (!s->disk_q_head && s->disk_stop) {
+            pthread_mutex_unlock(&s->disk_mu);
+            break;
+        }
+        DiskCkptJob *job = s->disk_q_head;
+        s->disk_q_head = job->next;
+        if (!s->disk_q_head) s->disk_q_tail = NULL;
+        job->next = NULL;
+
+        if (job->kind == DISK_JOB_SAVE) {
+            memcpy(s->disk_saving_key, job->key_hex, TRIPI_SHA256_HEX);
+            pthread_mutex_unlock(&s->disk_mu);
+
+            uint64_t fbytes = 0;
+            int wrc = sched_disk_ckpt_write_blob(s->checkpoint_dir, &s->info,
+                                                 job->req_gen, job->save_seq,
+                                                 job->key_hex, job->tokens, job->n_tokens,
+                                                 job->blob, job->blob_sz, &fbytes);
+            if (wrc == 0) {
+                pthread_mutex_lock(&s->mu);
+                s->stats.disk_ckpt_saves++;
+                s->stats.disk_ckpt_last_bytes = fbytes;
+                pthread_mutex_unlock(&s->mu);
+            }
+
+            pthread_mutex_lock(&s->disk_mu);
+            s->disk_saving_key[0] = '\0';
+            if (s->disk_pending_bytes >= job->queued_bytes) {
+                s->disk_pending_bytes -= job->queued_bytes;
+            } else {
+                s->disk_pending_bytes = 0;
+            }
+            if (wrc == 0) {
+                sched_disk_index_upsert_locked(s, job->ctx_key_hex, job->key_hex,
+                                               job->tokens, job->n_tokens, true, fbytes);
+            } else {
+                /* Failed save must not leave an unpersisted index entry obscuring shorter valid prefixes */
+                for (int i = 0; i < DISK_CKPT_INDEX_CAP; i++) {
+                    DiskCkptIndexEntry *e = &s->disk_index[i];
+                    if (e->valid && !e->on_disk && strcmp(e->key_hex, job->key_hex) == 0 &&
+                        !sched_disk_has_pending_save_locked(s, job->key_hex)) {
+                        free(e->tokens);
+                        memset(e, 0, sizeof(*e));
+                    }
+                }
+            }
+            pthread_cond_broadcast(&s->disk_done_cv);
+            pthread_mutex_unlock(&s->disk_mu);
+            sched_disk_job_free(job);
+        } else if (job->kind == DISK_JOB_PREFETCH) {
+            /* Skip prefetch if stopping or if the request was already cancelled/discarded */
+            int slot_idx = -1;
+            if (!s->disk_stop) {
+                for (int i = 0; i < DISK_PREFETCH_SLOTS; i++) {
+                    if (s->disk_prefetches[i].valid && !s->disk_prefetches[i].ready &&
+                        s->disk_prefetches[i].req_gen == job->req_gen) {
+                        slot_idx = i;
+                        break;
+                    }
+                }
+            }
+            if (slot_idx < 0) {
+                pthread_cond_broadcast(&s->disk_done_cv);
+                pthread_mutex_unlock(&s->disk_mu);
+                sched_disk_job_free(job);
+                continue;
+            }
+            pthread_mutex_unlock(&s->disk_mu);
+
+            uint8_t *blob = NULL;
+            size_t blob_sz = 0;
+            uint64_t fbytes = 0;
+            int lrc = sched_disk_ckpt_read_blob(s->checkpoint_dir, &s->info,
+                                                job->key_hex, job->tokens, job->n_tokens,
+                                                &blob, &blob_sz, &fbytes);
+
+            pthread_mutex_lock(&s->disk_mu);
+            bool still_live = (s->disk_prefetches[slot_idx].valid &&
+                               !s->disk_prefetches[slot_idx].ready &&
+                               s->disk_prefetches[slot_idx].req_gen == job->req_gen);
+            if (still_live && !s->disk_stop) {
+                /* Enforce pending-byte cap strictly on prefetched blobs too */
+                uint64_t max_b = s->disk_max_pending_bytes ? s->disk_max_pending_bytes : DISK_CKPT_MAX_PENDING_BYTES;
+                if (lrc == 1 && blob && (blob_sz > max_b || s->disk_pending_bytes + blob_sz > max_b)) {
+                    free(blob);
+                    blob = NULL;
+                    blob_sz = 0;
+                    lrc = 0;
+                }
+                s->disk_prefetches[slot_idx].load_rc    = lrc;
+                s->disk_prefetches[slot_idx].blob       = blob;
+                s->disk_prefetches[slot_idx].blob_sz    = blob_sz;
+                s->disk_prefetches[slot_idx].file_bytes = fbytes;
+                s->disk_prefetches[slot_idx].ready      = true;
+                if (lrc == 1 && blob) s->disk_pending_bytes += blob_sz;
+            } else {
+                free(blob);
+            }
+            pthread_cond_broadcast(&s->disk_done_cv);
+            pthread_mutex_unlock(&s->disk_mu);
+            sched_disk_job_free(job);
+        } else {
+            pthread_mutex_unlock(&s->disk_mu);
+            sched_disk_job_free(job);
+        }
+    }
+    return NULL;
+}
+
+static int sched_disk_worker_start(TriPiScheduler *s) {
+    if (!s || !s->checkpoint_dir[0]) return 0;
+    if (!s->disk_mu_init) {
+        pthread_mutex_init(&s->disk_mu, NULL);
+        pthread_cond_init(&s->disk_cv, NULL);
+        pthread_cond_init(&s->disk_done_cv, NULL);
+        s->disk_mu_init = true;
+    }
+    if (s->disk_max_pending_bytes == 0) {
+        s->disk_max_pending_bytes = DISK_CKPT_MAX_PENDING_BYTES;
+    }
+    pthread_mutex_lock(&s->disk_mu);
+    s->disk_stop = false;
+    s->disk_worker_ready = true;
+    pthread_mutex_unlock(&s->disk_mu);
+    if (pthread_create(&s->disk_thread, NULL, sched_disk_worker_main, s) != 0) {
+        pthread_mutex_lock(&s->disk_mu);
+        s->disk_worker_ready = false;
+        s->disk_stop = true;
+        pthread_mutex_unlock(&s->disk_mu);
+        return -1;
+    }
+    s->disk_thread_started = true;
+    return 0;
+}
+
+static void sched_disk_worker_stop(TriPiScheduler *s) {
+    if (!s || !s->disk_mu_init) return;
+    pthread_mutex_lock(&s->disk_mu);
+    s->disk_stop = true;
+    s->disk_worker_ready = false;
+    pthread_cond_broadcast(&s->disk_cv);
+    pthread_cond_broadcast(&s->disk_done_cv);
+    pthread_mutex_unlock(&s->disk_mu);
+    if (s->disk_thread_started) {
+        pthread_join(s->disk_thread, NULL);
+        s->disk_thread_started = false;
+    }
+}
+
+static void sched_disk_worker_destroy(TriPiScheduler *s) {
+    if (!s || !s->disk_mu_init) return;
+    sched_disk_worker_stop(s);
+    while (s->disk_q_head) {
+        DiskCkptJob *j = s->disk_q_head;
+        s->disk_q_head = j->next;
+        sched_disk_job_free(j);
+    }
+    s->disk_q_tail = NULL;
+    for (int i = 0; i < DISK_CKPT_INDEX_CAP; i++) {
+        free(s->disk_index[i].tokens);
+        memset(&s->disk_index[i], 0, sizeof(s->disk_index[i]));
+    }
+    for (int i = 0; i < DISK_PREFETCH_SLOTS; i++) {
+        free(s->disk_prefetches[i].blob);
+        memset(&s->disk_prefetches[i], 0, sizeof(s->disk_prefetches[i]));
+    }
+    s->disk_pending_bytes = 0;
+    pthread_cond_destroy(&s->disk_done_cv);
+    pthread_cond_destroy(&s->disk_cv);
+    pthread_mutex_destroy(&s->disk_mu);
+    s->disk_mu_init = false;
+}
+
+/* Enqueues a pre-serialized checkpoint payload onto the byte-bounded background disk worker.
+ * Takes ownership of `blob` on success (0); caller retains/frees `blob` on non-zero error. */
+static int sched_disk_ckpt_enqueue_blob(TriPiScheduler *s, uint64_t req_gen,
+                                        const char *ctx_key, const char *key_hex,
+                                        const int32_t *toks, int32_t n_toks,
+                                        uint8_t *blob, size_t blob_sz) {
+    if (!s || !s->disk_mu_init || !s->checkpoint_dir[0] || !key_hex ||
+        strlen(key_hex) != 64u || !toks || n_toks < 16 || !blob || blob_sz < 16u) {
+        return -EINVAL;
+    }
+    int32_t *tok_cp = (int32_t *)malloc((size_t)n_toks * sizeof(int32_t));
+    DiskCkptJob *job = (DiskCkptJob *)calloc(1, sizeof(DiskCkptJob));
+    if (!tok_cp || !job) {
+        free(tok_cp);
+        free(job);
+        return -ENOMEM;
+    }
+    memcpy(tok_cp, toks, (size_t)n_toks * sizeof(int32_t));
+    job->kind         = DISK_JOB_SAVE;
+    job->req_gen      = req_gen;
+    job->tokens       = tok_cp;
+    job->n_tokens     = n_toks;
+    job->blob         = blob;
+    job->blob_sz      = blob_sz;
+    job->queued_bytes = (uint64_t)blob_sz;
+    if (ctx_key && ctx_key[0]) snprintf(job->ctx_key_hex, sizeof(job->ctx_key_hex), "%s", ctx_key);
+    snprintf(job->key_hex, sizeof(job->key_hex), "%s", key_hex);
+
+    pthread_mutex_lock(&s->disk_mu);
+    uint64_t max_b = s->disk_max_pending_bytes ? s->disk_max_pending_bytes : DISK_CKPT_MAX_PENDING_BYTES;
+    if (s->disk_stop || !s->disk_worker_ready ||
+        job->queued_bytes > max_b || s->disk_pending_bytes + job->queued_bytes > max_b) {
+        pthread_mutex_unlock(&s->disk_mu);
+        job->blob = NULL; /* caller still owns blob on error */
+        sched_disk_job_free(job);
+        return -ENOSPC;
+    }
+    job->save_seq = ++s->disk_save_seq;
+    s->disk_pending_bytes += job->queued_bytes;
+    sched_disk_index_upsert_locked(s, ctx_key, key_hex, toks, n_toks, false, 0);
+    if (s->disk_q_tail) s->disk_q_tail->next = job;
+    else                s->disk_q_head = job;
+    s->disk_q_tail = job;
+    pthread_cond_signal(&s->disk_cv);
+    pthread_mutex_unlock(&s->disk_mu);
+    return 0;
+}
+
+static int sched_disk_ckpt_enqueue_save(TriPiScheduler *s, int slot_id, uint64_t req_gen,
+                                        const char *ctx_key, const char *key_hex,
+                                        const int32_t *toks, int32_t n_toks) {
+    if (!s || !s->checkpoint_dir[0] || !key_hex || strlen(key_hex) != 64u || !toks || n_toks < 16) return -1;
+    size_t blob_sz = backend_slot_serialized_size(s, slot_id);
+    if (blob_sz < 16u || blob_sz > (2ULL << 30)) return -2;
+
+    uint8_t *blob = (uint8_t *)malloc(blob_sz);
+    if (!blob) return -3;
+    size_t written_sz = 0;
+    if (backend_slot_serialize(s, slot_id, blob, blob_sz, &written_sz) != 0 || written_sz != blob_sz) {
+        free(blob);
+        return -4;
+    }
+    if (s->disk_mu_init) {
+        int rc = sched_disk_ckpt_enqueue_blob(s, req_gen, ctx_key, key_hex, toks, n_toks, blob, blob_sz);
+        if (rc != 0) free(blob);
+        return rc;
+    }
+    /* Synchronous fallback if disk worker was not started */
+    uint64_t fbytes = 0;
+    int rc = sched_disk_ckpt_write_blob(s->checkpoint_dir, &s->info, req_gen, 0,
+                                        key_hex, toks, n_toks, blob, blob_sz, &fbytes);
+    free(blob);
+    if (rc == 0) {
+        pthread_mutex_lock(&s->mu);
+        s->stats.disk_ckpt_saves++;
+        s->stats.disk_ckpt_last_bytes = fbytes;
+        pthread_mutex_unlock(&s->mu);
+    }
+    return rc;
+}
+
+static void sched_disk_prefetch_start(TriPiScheduler *s, uint64_t req_gen,
+                                      const char *ctx_key, const char *prefix_key,
+                                      const int32_t *toks, int32_t n_prompt, int32_t prefix_len) {
+    if (!s || !s->disk_mu_init || !s->checkpoint_dir[0] || !toks || n_prompt <= 16) return;
+
+    char target_key[TRIPI_SHA256_HEX];
+    target_key[0] = '\0';
+    int32_t target_len = 0;
+
+    pthread_mutex_lock(&s->disk_mu);
+    if (s->disk_stop || !s->disk_worker_ready) {
+        pthread_mutex_unlock(&s->disk_mu);
+        return;
+    }
+    if (ctx_key && ctx_key[0]) {
+        (void)sched_disk_index_find_longest_locked(s, ctx_key, toks, n_prompt, target_key, &target_len);
+    }
+    if (!target_key[0] && prefix_len >= 16 && prefix_len < n_prompt && prefix_key && strlen(prefix_key) == 64u) {
+        memcpy(target_key, prefix_key, TRIPI_SHA256_HEX);
+        target_len = prefix_len;
+    }
+    if (!target_key[0] || target_len < 16 || target_len >= n_prompt) {
+        pthread_mutex_unlock(&s->disk_mu);
+        return;
+    }
+    int slot_idx = -1;
+    for (int i = 0; i < DISK_PREFETCH_SLOTS; i++) {
+        if (!s->disk_prefetches[i].valid) { slot_idx = i; break; }
+    }
+    if (slot_idx < 0) {
+        pthread_mutex_unlock(&s->disk_mu);
+        return;
+    }
+
+    int32_t *tok_cp = (int32_t *)malloc((size_t)target_len * sizeof(int32_t));
+    DiskCkptJob *job = (DiskCkptJob *)calloc(1, sizeof(DiskCkptJob));
+    if (!tok_cp || !job) {
+        free(tok_cp);
+        free(job);
+        pthread_mutex_unlock(&s->disk_mu);
+        return;
+    }
+    memcpy(tok_cp, toks, (size_t)target_len * sizeof(int32_t));
+    job->kind     = DISK_JOB_PREFETCH;
+    job->req_gen  = req_gen;
+    job->tokens   = tok_cp;
+    job->n_tokens = target_len;
+    memcpy(job->key_hex, target_key, TRIPI_SHA256_HEX);
+
+    DiskPrefetchSlot *ps = &s->disk_prefetches[slot_idx];
+    memset(ps, 0, sizeof(*ps));
+    ps->valid    = true;
+    ps->ready    = false;
+    ps->req_gen  = req_gen;
+    ps->n_tokens = target_len;
+    memcpy(ps->key_hex, target_key, TRIPI_SHA256_HEX);
+
+    if (s->disk_q_tail) s->disk_q_tail->next = job;
+    else                s->disk_q_head = job;
+    s->disk_q_tail = job;
+    pthread_cond_signal(&s->disk_cv);
+    pthread_mutex_unlock(&s->disk_mu);
+}
+
+static void sched_disk_prefetch_discard(TriPiScheduler *s, uint64_t req_gen) {
+    if (!s || !s->disk_mu_init || req_gen == 0) return;
+    pthread_mutex_lock(&s->disk_mu);
+    bool discarded = false;
+    for (int i = 0; i < DISK_PREFETCH_SLOTS; i++) {
+        DiskPrefetchSlot *ps = &s->disk_prefetches[i];
+        if (ps->valid && ps->req_gen == req_gen) {
+            if (ps->ready && ps->blob) {
+                if (s->disk_pending_bytes >= ps->blob_sz) s->disk_pending_bytes -= ps->blob_sz;
+                else s->disk_pending_bytes = 0;
+                free(ps->blob);
+            }
+            memset(ps, 0, sizeof(*ps));
+            discarded = true;
+        }
+    }
+    if (discarded) {
+        pthread_cond_broadcast(&s->disk_done_cv);
+    }
+    pthread_mutex_unlock(&s->disk_mu);
+}
+
+/* Consumes a prefetched (or synchronously loaded) verified disk checkpoint blob for `r`.
+ * Waits for any in-flight save of the target key so back-to-back requests never see ENOENT.
+ * Returns: 1 = valid blob in *out_blob, 0 = not found, -1 = corrupt/rejected. */
+static int sched_disk_ckpt_acquire_blob(TriPiScheduler *s, uint64_t req_gen,
+                                        const char *ctx_key, const char *prefix_key,
+                                        const int32_t *toks, int32_t n_prompt, int32_t prefix_len,
+                                        char out_key_hex[TRIPI_SHA256_HEX], int32_t *out_n_toks,
+                                        uint8_t **out_blob, size_t *out_blob_sz,
+                                        uint64_t *out_total_bytes) {
+    if (out_key_hex) out_key_hex[0] = '\0';
+    if (out_n_toks) *out_n_toks = 0;
+    if (out_blob) *out_blob = NULL;
+    if (out_blob_sz) *out_blob_sz = 0;
+    if (out_total_bytes) *out_total_bytes = 0;
+    if (!s || !s->checkpoint_dir[0] || !toks || n_prompt <= 16) return 0;
+
+    /* 1. Check if submit() already started an async prefetch for this exact req_gen */
+    if (s->disk_mu_init) {
+        pthread_mutex_lock(&s->disk_mu);
+        int slot_idx = -1;
+        for (int i = 0; i < DISK_PREFETCH_SLOTS; i++) {
+            if (s->disk_prefetches[i].valid && s->disk_prefetches[i].req_gen == req_gen) {
+                slot_idx = i;
+                break;
+            }
+        }
+        if (slot_idx >= 0) {
+            while (s->disk_prefetches[slot_idx].valid &&
+                   s->disk_prefetches[slot_idx].req_gen == req_gen &&
+                   !s->disk_prefetches[slot_idx].ready && !s->disk_stop) {
+                pthread_cond_wait(&s->disk_done_cv, &s->disk_mu);
+            }
+            DiskPrefetchSlot *ps = &s->disk_prefetches[slot_idx];
+            if (ps->valid && ps->req_gen == req_gen && ps->ready) {
+                int lrc = ps->load_rc;
+                if (lrc == 1 && ps->blob) {
+                    if (s->disk_pending_bytes >= ps->blob_sz) s->disk_pending_bytes -= ps->blob_sz;
+                    else s->disk_pending_bytes = 0;
+                    *out_blob = ps->blob;
+                    *out_blob_sz = ps->blob_sz;
+                    if (out_total_bytes) *out_total_bytes = ps->file_bytes;
+                    if (out_key_hex) memcpy(out_key_hex, ps->key_hex, TRIPI_SHA256_HEX);
+                    if (out_n_toks) *out_n_toks = ps->n_tokens;
+                } else {
+                    free(ps->blob);
+                }
+                memset(ps, 0, sizeof(*ps));
+                pthread_mutex_unlock(&s->disk_mu);
+                return lrc;
+            }
+            /* Prefetch slot was invalidated (request cancelled) or stopping: do not fall back to sync I/O */
+            pthread_mutex_unlock(&s->disk_mu);
+            return 0;
+        } else {
+            pthread_mutex_unlock(&s->disk_mu);
+        }
+    }
+
+    /* 2. Direct fallback: resolve longest causal prefix in disk_index or explicit prefix_key,
+     *    wait for any in-flight save for that key, then read+verify. */
+    char target_key[TRIPI_SHA256_HEX];
+    target_key[0] = '\0';
+    int32_t target_len = 0;
+
+    if (s->disk_mu_init) {
+        pthread_mutex_lock(&s->disk_mu);
+        if (ctx_key && ctx_key[0]) {
+            (void)sched_disk_index_find_longest_locked(s, ctx_key, toks, n_prompt, target_key, &target_len);
+        }
+        if (!target_key[0] && prefix_len >= 16 && prefix_len < n_prompt && prefix_key && strlen(prefix_key) == 64u) {
+            memcpy(target_key, prefix_key, TRIPI_SHA256_HEX);
+            target_len = prefix_len;
+        }
+        while (target_key[0] && sched_disk_has_pending_save_locked(s, target_key) && !s->disk_stop) {
+            pthread_cond_wait(&s->disk_done_cv, &s->disk_mu);
+        }
+        pthread_mutex_unlock(&s->disk_mu);
+    } else if (prefix_len >= 16 && prefix_len < n_prompt && prefix_key && strlen(prefix_key) == 64u) {
+        memcpy(target_key, prefix_key, TRIPI_SHA256_HEX);
+        target_len = prefix_len;
+    }
+
+    if (!target_key[0] || target_len < 16 || target_len >= n_prompt) return 0;
+    int lrc = sched_disk_ckpt_read_blob(s->checkpoint_dir, &s->info,
+                                        target_key, toks, target_len,
+                                        out_blob, out_blob_sz, out_total_bytes);
+    if (lrc == 1) {
+        if (out_key_hex) memcpy(out_key_hex, target_key, TRIPI_SHA256_HEX);
+        if (out_n_toks) *out_n_toks = target_len;
+        if (s->disk_mu_init && ctx_key && ctx_key[0]) {
+            pthread_mutex_lock(&s->disk_mu);
+            sched_disk_index_upsert_locked(s, ctx_key, target_key, toks, target_len,
+                                           true, out_total_bytes ? *out_total_bytes : 0);
+            pthread_mutex_unlock(&s->disk_mu);
+        }
+    }
+    return lrc;
+}
+
+static int sched_disk_ckpt_load_for_req(TriPiScheduler *s, TriPiSchedReq *r,
+                                        char out_key_hex[TRIPI_SHA256_HEX],
+                                        int32_t *out_n_toks, uint64_t *out_total_bytes) {
+    uint8_t *blob = NULL;
+    size_t blob_sz = 0;
+    int32_t n_toks = 0;
+    int lrc = sched_disk_ckpt_acquire_blob(s, r->req_gen, r->ctx_key, r->prefix_key,
+                                           r->prompt_ids, r->n_prompt, r->prefix_len,
+                                           out_key_hex, &n_toks, &blob, &blob_sz, out_total_bytes);
+    if (lrc != 1) return lrc;
+
     int restored_pos = 0;
-    int drc = backend_slot_deserialize(s, slot_id, blob, blob_sz, &restored_pos);
+    int drc = backend_slot_deserialize(s, r->slot_id, blob, blob_sz, &restored_pos);
     free(blob);
     if (drc != 0 || restored_pos != n_toks) {
         return -1;
     }
-    if (out_total_bytes) *out_total_bytes = (uint64_t)(sizeof(hdr) + blob_sz);
+    if (out_n_toks) *out_n_toks = restored_pos;
     return 1;
 }
 
@@ -1203,6 +1815,9 @@ static void req_finish(TriPiScheduler *s, TriPiSchedReq *r, int rc, const char *
     pthread_cond_broadcast(&r->done_cv);
     pthread_mutex_unlock(&r->mu);
     efd_signal(r->wake_efd);
+
+    /* Discard any unconsumed disk prefetch belonging to this request */
+    sched_disk_prefetch_discard(s, r->req_gen);
 
     /* Zero-copy turn-boundary checkpoint save for multi-turn agent conversations */
     int32_t *turn_toks = NULL;
@@ -1844,6 +2459,8 @@ static void sched_prepare_newly_admitted(TriPiScheduler *s) {
         if (r->pf_done > 0 || r->have_cur_tok) continue;
 
         if (r->pinned_entry_idx >= 0) {
+            /* RAM prefix hit: discard any speculative disk prefetch for this request */
+            sched_disk_prefetch_discard(s, r->req_gen);
             pthread_mutex_lock(&s->mu);
             int src_sid = s->prefixes[r->pinned_entry_idx].slot_id;
             int32_t np  = s->prefixes[r->pinned_entry_idx].n_tokens;
@@ -1871,15 +2488,19 @@ static void sched_prepare_newly_admitted(TriPiScheduler *s) {
             }
         } else {
             bool restored_disk = false;
-            if (s->checkpoint_dir[0] && r->prefix_len >= 16 && r->prefix_len < r->n_prompt && r->prefix_key[0]) {
+            if (s->checkpoint_dir[0] &&
+                ((r->ctx_key[0] != '\0' && r->n_prompt > 16) ||
+                 (r->prefix_len >= 16 && r->prefix_len < r->n_prompt && r->prefix_key[0]))) {
                 uint64_t fbytes = 0;
-                int lrc = sched_disk_ckpt_load(s, r->slot_id, r->prefix_key, r->prompt_ids, r->prefix_len, &fbytes);
-                if (lrc == 1) {
-                    r->pf_done             = r->prefix_len;
-                    r->pos                 = r->prefix_len;
+                char loaded_key[TRIPI_SHA256_HEX];
+                int32_t loaded_len = 0;
+                int lrc = sched_disk_ckpt_load_for_req(s, r, loaded_key, &loaded_len, &fbytes);
+                if (lrc == 1 && loaded_len >= 16 && loaded_len < r->n_prompt) {
+                    r->pf_done             = loaded_len;
+                    r->pos                 = loaded_len;
                     r->prefix_hit          = true;
-                    r->restored_prefix_len = r->prefix_len;
-                    r->prefix_saved        = true;
+                    r->restored_prefix_len = loaded_len;
+                    r->prefix_saved        = (loaded_len >= r->prefix_len);
                     restored_disk          = true;
 
                     /* Also warm-populate RAM prefix cache so subsequent hits avoid disk I/O */
@@ -1889,15 +2510,22 @@ static void sched_prepare_newly_admitted(TriPiScheduler *s) {
                     s->stats.disk_ckpt_last_bytes = fbytes;
                     s->stats.prefix_hits++;
                     if (s->stats.prefix_misses > 0) s->stats.prefix_misses--;
-                    int dst_sid = sched_reserve_prefix_slot_locked(s, r->ctx_key, r->prefix_key, r->prompt_ids, r->prefix_len, &eidx);
+                    int dst_sid = sched_reserve_prefix_slot_locked(s, r->ctx_key, loaded_key, r->prompt_ids, loaded_len, &eidx);
                     pthread_mutex_unlock(&s->mu);
                     if (dst_sid >= 0 && eidx >= 0) {
                         int crc = backend_slot_copy(s, dst_sid, r->slot_id);
                         pthread_mutex_lock(&s->mu);
                         if (crc == 0) {
                             s->prefixes[eidx].complete = true;
-                            if (r->pin_checkpoint) r->pinned_entry_idx = eidx;
-                            else s->prefixes[eidx].pin_count--;
+                            if (r->pin_checkpoint) {
+                                if (r->pinned_entry_idx >= 0 && r->pinned_entry_idx < TRIPI_SCHED_MAX_SLOTS &&
+                                    r->pinned_entry_idx != eidx && s->prefixes[r->pinned_entry_idx].pin_count > 0) {
+                                    s->prefixes[r->pinned_entry_idx].pin_count--;
+                                }
+                                r->pinned_entry_idx = eidx;
+                            } else {
+                                s->prefixes[eidx].pin_count--;
+                            }
                         } else {
                             free(s->prefixes[eidx].tokens);
                             memset(&s->prefixes[eidx], 0, sizeof(PrefixEntry));
@@ -2232,6 +2860,10 @@ static void sched_step_active_batch(TriPiScheduler *s) {
                                 s->prefixes[eidx].complete = true;
                                 s->stats.prefix_saves++;
                                 if (r->pin_checkpoint) {
+                                    if (r->pinned_entry_idx >= 0 && r->pinned_entry_idx < TRIPI_SCHED_MAX_SLOTS &&
+                                        r->pinned_entry_idx != eidx && s->prefixes[r->pinned_entry_idx].pin_count > 0) {
+                                        s->prefixes[r->pinned_entry_idx].pin_count--;
+                                    }
                                     r->pinned_entry_idx = eidx; /* Keep pin_count == 1 while active */
                                 } else {
                                     s->prefixes[eidx].pin_count--;
@@ -2245,14 +2877,9 @@ static void sched_step_active_batch(TriPiScheduler *s) {
                             pthread_mutex_unlock(&s->mu);
                         }
                         if (s->checkpoint_dir[0]) {
-                            uint64_t fbytes = 0;
-                            if (sched_disk_ckpt_save(s, r->slot_id, r->req_gen, r->prefix_key,
-                                                     r->prompt_ids, r->prefix_len, &fbytes) == 0) {
-                                pthread_mutex_lock(&s->mu);
-                                s->stats.disk_ckpt_saves++;
-                                s->stats.disk_ckpt_last_bytes = fbytes;
-                                pthread_mutex_unlock(&s->mu);
-                            }
+                            (void)sched_disk_ckpt_enqueue_save(s, r->slot_id, r->req_gen,
+                                                               r->ctx_key, r->prefix_key,
+                                                               r->prompt_ids, r->prefix_len);
                         }
                     }
 
@@ -2871,7 +3498,12 @@ TriPiScheduler *tripi_scheduler_create(TriPiEngine *eng, const TriPiSchedulerCon
     (void)sched_compute_effective_B_locked(s);
     pthread_mutex_unlock(&s->mu);
 
+    if (s->checkpoint_dir[0]) {
+        (void)sched_disk_worker_start(s);
+    }
+
     if (pthread_create(&s->thread, NULL, scheduler_main, s) != 0) {
+        sched_disk_worker_destroy(s);
         pthread_cond_destroy(&s->excl_cv);
         pthread_cond_destroy(&s->wake_cv);
         pthread_mutex_destroy(&s->mu);
@@ -2914,11 +3546,13 @@ void tripi_scheduler_stop(TriPiScheduler *s) {
         pthread_join(s->thread, NULL);
         s->thread_started = false;
     }
+    sched_disk_worker_stop(s);
 }
 
 void tripi_scheduler_destroy(TriPiScheduler *s) {
     if (!s) return;
     tripi_scheduler_stop(s);
+    sched_disk_worker_destroy(s);
     for (int i = 0; i < TRIPI_SCHED_MAX_SLOTS; i++) {
         free(s->prefixes[i].tokens);
     }
@@ -3055,6 +3689,39 @@ TriPiSchedReq *tripi_scheduler_submit(TriPiScheduler *s, const TriPiSchedSubmit 
     }
     r->req_gen = ++s->next_gen;
     s->stats.req_gen_last = r->req_gen;
+    uint64_t assigned_gen = r->req_gen;
+    bool want_disk_pf = (s->disk_mu_init && s->checkpoint_dir[0] != '\0' && !r->prompt_embeds &&
+                         ((r->ctx_key[0] != '\0' && r->n_prompt > 16) ||
+                          (r->prefix_len >= 16 && r->prefix_len < r->n_prompt && r->prefix_key[0])));
+    if (!want_disk_pf) {
+        s->stats.total_submitted++;
+        if (s->wait_tail) s->wait_tail->q_next = r;
+        else              s->wait_head = r;
+        s->wait_tail = r;
+        s->n_waiting++;
+        if (req_is_batch_eligible(s, r)) {
+            s->n_waiting_batch++;
+            atomic_store_explicit(&s->waiting_batch_atomic, s->n_waiting_batch, memory_order_release);
+        }
+        s->stats.queued_requests = s->n_waiting;
+        pthread_cond_broadcast(&s->wake_cv);
+        pthread_mutex_unlock(&s->mu);
+        return r;
+    }
+    pthread_mutex_unlock(&s->mu);
+
+    /* P1-B: Kick off async disk checkpoint pre-read + SHA-256 verification BEFORE publishing r
+     * to the wait queue so admit/finish/cancel always observe it cleanly with zero lock nesting. */
+    sched_disk_prefetch_start(s, assigned_gen, r->ctx_key, r->prefix_key,
+                              r->prompt_ids, r->n_prompt, r->prefix_len);
+
+    pthread_mutex_lock(&s->mu);
+    if (sched_is_stopped(s)) {
+        pthread_mutex_unlock(&s->mu);
+        sched_disk_prefetch_discard(s, assigned_gen);
+        req_destroy(r);
+        return NULL;
+    }
     s->stats.total_submitted++;
     if (s->wait_tail) s->wait_tail->q_next = r;
     else              s->wait_head = r;
@@ -3218,6 +3885,7 @@ void tripi_sched_req_cancel(TriPiSchedReq *r, const char *reason) {
     pthread_mutex_lock(&r->owner->mu);
     pthread_cond_broadcast(&r->owner->wake_cv);
     pthread_mutex_unlock(&r->owner->mu);
+    sched_disk_prefetch_discard(r->owner, r->req_gen);
 }
 
 int tripi_sched_req_wait_done(TriPiSchedReq *r, int32_t **out_ids_opt, int *out_n_ids_opt,

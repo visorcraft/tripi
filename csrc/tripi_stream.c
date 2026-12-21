@@ -333,6 +333,8 @@ struct TriPiStreamStore {
     uint64_t          demand_wakeups;
     uint64_t          demand_prioritized;
     uint64_t          prefetch_promoted;
+    uint64_t          prefetch_expired;
+    uint64_t          win_batch_stall_ns;
     int32_t           uring_active;
     uint64_t          pf_probe_counter;
     uint64_t          quarantine_drops;
@@ -1536,6 +1538,71 @@ int tripi_stream_prefetch(TriPiStreamStore *st, int layer, const int32_t *expert
     return submitted;
 }
 
+int tripi_stream_expire_prefetch(
+    TriPiStreamStore *st,
+    int layer,
+    const int32_t *keep_experts,
+    int n_keep
+) {
+    if (!st || layer < 0 || layer >= st->n_layers) return 0;
+    if (st->cfg.io_backend == TRIPI_STREAM_IO_MMAP_MADVISE && st->mmap_base) return 0;
+
+    int expired = 0;
+    pthread_mutex_lock(&st->mu);
+    if (st->pq_count > 0) {
+        int orig_n = st->pq_count;
+        int orig_head = st->pq_head;
+        int new_count = 0;
+        for (int idx = 0; idx < orig_n; idx++) {
+            IoWorkItem wi = st->prefetch_q[(orig_head + idx) % IO_QUEUE_CAP];
+            int drop = 0;
+            if (wi.layer == layer && !wi.is_demand && !wi.is_staging) {
+                int keep = 0;
+                if (keep_experts && n_keep > 0) {
+                    for (int k = 0; k < n_keep; k++) {
+                        if (keep_experts[k] == wi.expert) { keep = 1; break; }
+                    }
+                }
+                if (!keep) drop = 1;
+            }
+            if (drop) {
+                if (wi.slot_idx >= 0 && wi.slot_idx < st->n_arena_slots) {
+                    StreamSlot *sl = &st->arena_slots[wi.slot_idx];
+                    if (sl->state == SLOT_LOADING && sl->req_gen == wi.req_gen && sl->pin_count == 0) {
+                        if (sl->layer >= 0 && sl->layer < st->n_layers &&
+                            sl->expert >= 0 && sl->expert < st->n_experts) {
+                            size_t key = (size_t)sl->layer * st->n_experts + sl->expert;
+                            if (st->exp_to_slot[key] == wi.slot_idx) {
+                                st->exp_to_slot[key] = -1;
+                            }
+                        }
+                        sl->state = SLOT_FREE;
+                        sl->layer = -1;
+                        sl->expert = -1;
+                        sl->prefetch_unused = 0;
+                        sl->prefetch_inflight_hit = 0;
+                        sl->io_status = 0;
+                        sl->freq = 0;
+                        sl->last_tick = 0;
+                    }
+                }
+                st->prefetch_expired++;
+                expired++;
+            } else {
+                st->prefetch_q[(orig_head + new_count) % IO_QUEUE_CAP] = wi;
+                new_count++;
+            }
+        }
+        st->pq_count = new_count;
+        st->pq_tail = (orig_head + new_count) % IO_QUEUE_CAP;
+        if (expired > 0) {
+            pthread_cond_broadcast(&st->cv_done);
+        }
+    }
+    pthread_mutex_unlock(&st->mu);
+    return expired;
+}
+
 // ----------------------------------------------------------------------------
 // Split Async Demand Acquire: begin_batch() -> compute hits -> wait_batch()
 // ----------------------------------------------------------------------------
@@ -1835,6 +1902,107 @@ int tripi_stream_wait_batch(TriPiStreamStore *st, TriPiExpertView *views, int n_
     }
     pthread_mutex_unlock(&st->mu);
     return err;
+}
+
+int tripi_stream_wait_next(
+    TriPiStreamStore *st,
+    TriPiExpertView *views,
+    const uint8_t *consumed,
+    int n_exp,
+    int *out_idx
+) {
+    if (out_idx) *out_idx = -1;
+    if (!st || !views || n_exp <= 0) return 1;
+    if (st->cfg.io_backend == TRIPI_STREAM_IO_MMAP_MADVISE && st->mmap_base) {
+        for (int i = 0; i < n_exp; i++) {
+            if (consumed && consumed[i]) continue;
+            if (out_idx) *out_idx = i;
+            return 0;
+        }
+        return 1;
+    }
+
+    uint64_t t0 = stream_now_ns();
+    int any_wait = 0;
+    pthread_mutex_lock(&st->mu);
+    for (;;) {
+        int remaining = 0;
+        int ready_idx = -1;
+        for (int i = 0; i < n_exp; i++) {
+            if (consumed && consumed[i]) continue;
+            remaining++;
+            if (ready_idx < 0) {
+                if (views[i].slot_id < 0) {
+                    ready_idx = i;
+                } else {
+                    StreamSlot *sl = views[i].is_staging
+                        ? &st->staging_slots[views[i].slot_id]
+                        : &st->arena_slots[views[i].slot_id];
+                    if (sl->state != SLOT_LOADING) {
+                        ready_idx = i;
+                    }
+                }
+            }
+        }
+        if (remaining == 0) {
+            pthread_mutex_unlock(&st->mu);
+            return 1;
+        }
+        if (ready_idx >= 0) {
+            int err = 0;
+            uint64_t t_end = stream_now_ns();
+            uint64_t stall_dt = any_wait ? (t_end - t0) : 0;
+            if (views[ready_idx].slot_id >= 0) {
+                StreamSlot *sl = views[ready_idx].is_staging
+                    ? &st->staging_slots[views[ready_idx].slot_id]
+                    : &st->arena_slots[views[ready_idx].slot_id];
+                if (any_wait) {
+                    st->foreground_io_wait_ns += stall_dt;
+                    st->io_stall_ns += stall_dt;
+                    st->win_batch_stall_ns += stall_dt;
+                    if (!views[ready_idx].is_staging && sl->prefetch_inflight_hit) {
+                        st->prefetch_residual_wait_ns += stall_dt;
+                    }
+                }
+                if (!views[ready_idx].is_staging && sl->prefetch_inflight_hit) {
+                    sl->prefetch_inflight_hit = 0;
+                }
+                if (sl->io_status != 0) {
+                    views[ready_idx].status = sl->io_status;
+                    err = sl->io_status;
+                }
+            }
+            /* Commit one 64-sample exposed-stall window entry when the final unconsumed slot completes. */
+            if (remaining == 1) {
+                uint64_t b_stall = st->win_batch_stall_ns;
+                st->win_batch_stall_ns = 0;
+                uint64_t wall_dt = (st->win_last_wait_ns > 0 && t_end > st->win_last_wait_ns)
+                    ? (t_end - st->win_last_wait_ns)
+                    : b_stall;
+                if (wall_dt > 500000000ULL) wall_dt = b_stall;
+                if (wall_dt < b_stall) wall_dt = b_stall;
+                if (wall_dt == 0) wall_dt = 1;
+                uint32_t wslot = st->win_head & 63u;
+                if (st->win_count == 64u) {
+                    st->win_wall_sum_ns  -= st->win_wall_ns[wslot];
+                    st->win_stall_sum_ns -= st->win_stall_ns[wslot];
+                } else {
+                    st->win_count++;
+                }
+                st->win_wall_ns[wslot]  = wall_dt;
+                st->win_stall_ns[wslot] = b_stall;
+                st->win_wall_sum_ns    += wall_dt;
+                st->win_stall_sum_ns   += b_stall;
+                st->win_head            = (st->win_head + 1u) & 63u;
+                st->win_last_wait_ns    = t_end;
+            }
+            pthread_mutex_unlock(&st->mu);
+            if (out_idx) *out_idx = ready_idx;
+            return err;
+        }
+        any_wait = 1;
+        pthread_cond_wait(&st->cv_done, &st->mu);
+    }
 }
 
 int tripi_stream_acquire_batch(
@@ -2179,13 +2347,25 @@ int tripi_stream_ple_fetch_raw(
         while (pos < n_uniq && rc == 0) {
             int chunk = n_uniq - pos;
             if (chunk > 64) chunk = 64;
+            int n_sqe = 0;
+            int pre_submitted = 0;
             for (int c = 0; c < chunk; c++) {
                 int mi = uniq_idx[pos + c];
                 uint32_t rid = misses[mi].row_id;
                 uint64_t off = ps->file_off + (uint64_t)rid * rb;
                 uint8_t *dst = out_raw + (size_t)misses[mi].out_idx * rb;
                 struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
-                if (!sqe) { io_uring_submit(ring); sqe = io_uring_get_sqe(ring); }
+                if (!sqe) {
+                    int s_rc;
+                    do { s_rc = io_uring_submit(ring); } while (s_rc == -EINTR);
+                    if (s_rc > 0) pre_submitted += s_rc;
+                    else if (s_rc < 0) { rc = s_rc; break; }
+                    sqe = io_uring_get_sqe(ring);
+                    if (!sqe) {
+                        if (n_sqe == 0) rc = -EIO;
+                        break;
+                    }
+                }
                 if (ps->use_o_direct && ps->bounce && (size_t)(c + 1) * 8192 <= ps->bounce_cap) {
                     uint64_t a_off = align_down_u64(off, 4096);
                     size_t head = (size_t)(off - a_off);
@@ -2195,15 +2375,40 @@ int tripi_stream_ple_fetch_raw(
                     io_uring_prep_read(sqe, ps->fd, dst, rb, off);
                 }
                 io_uring_sqe_set_data64(sqe, (uint64_t)c);
+                n_sqe++;
             }
-            io_uring_submit(ring);
-            for (int d = 0; d < chunk; d++) {
+            int total_submitted = pre_submitted;
+            int ring_corrupt = 0;
+            while (total_submitted < n_sqe) {
+                int s_rc;
+                do { s_rc = io_uring_submit(ring); } while (s_rc == -EINTR);
+                if (s_rc > 0) {
+                    total_submitted += s_rc;
+                } else {
+                    rc = (s_rc < 0) ? s_rc : -EIO;
+                    ring_corrupt = 1;
+                    break;
+                }
+            }
+            int reaped = 0;
+            for (int d = 0; d < total_submitted; d++) {
                 struct io_uring_cqe *cqe = NULL;
-                int wrc = io_uring_wait_cqe(ring, &cqe);
-                if (wrc != 0 || !cqe) { rc = -EIO; continue; }
+                int wrc;
+                do { wrc = io_uring_wait_cqe(ring, &cqe); } while (wrc == -EINTR);
+                if (wrc != 0 || !cqe) {
+                    if (rc == 0) rc = (wrc < 0) ? wrc : -EIO;
+                    ring_corrupt = 1;
+                    break;
+                }
+                reaped++;
                 int c = (int)io_uring_cqe_get_data64(cqe);
                 int res = cqe->res;
                 io_uring_cqe_seen(ring, cqe);
+                if (c < 0 || c >= n_sqe) {
+                    if (rc == 0) rc = -EIO;
+                    ring_corrupt = 1;
+                    continue;
+                }
                 int mi = uniq_idx[pos + c];
                 uint32_t rid = misses[mi].row_id;
                 uint64_t off = ps->file_off + (uint64_t)rid * rb;
@@ -2215,7 +2420,7 @@ int tripi_stream_ple_fetch_raw(
                     if (res == (int)a_len) {
                         memcpy(dst, ps->bounce + (size_t)c * 8192 + head, rb);
                         bytes_rd += a_len;
-                    } else {
+                    } else if (rc == 0) {
                         rc = (res < 0) ? res : -EIO;
                     }
                 } else {
@@ -2224,13 +2429,25 @@ int tripi_stream_ple_fetch_raw(
                     } else if (res > 0 && (size_t)res < rb) {
                         int rrc = exact_pread(ps->fd, dst + res, rb - (size_t)res, off + (uint64_t)res);
                         if (rrc == 0) bytes_rd += rb;
-                        else rc = rrc;
-                    } else {
+                        else if (rc == 0) rc = rrc;
+                    } else if (rc == 0) {
                         rc = (res < 0) ? res : -EIO;
                     }
                 }
             }
-            pos += chunk;
+            if (ring_corrupt || reaped < total_submitted || total_submitted < n_sqe) {
+                /* Tear down persistent ring immediately so kernel cancels/drains any in-flight
+                 * SQEs referencing caller memory before we return, and future calls fall back cleanly. */
+                io_uring_queue_exit(ring);
+                ps->ring_ready = 0;
+                if (rc == 0) rc = -EIO;
+                break;
+            }
+            if (n_sqe <= 0) {
+                if (rc == 0) rc = -EIO;
+                break;
+            }
+            pos += n_sqe;
         }
         pthread_mutex_unlock(&ps->io_mu);
         goto scatter_and_cache;

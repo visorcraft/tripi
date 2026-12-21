@@ -1007,6 +1007,135 @@ static void test_capability_caps_and_pixellm_b64(void) {
     printf("ok (8) W4 backend capability caps: PixelLM B=64 admitted, Gemma-4 B=8, non-batch B=1\n");
 }
 
+/* ================================================================= (9) P1-B async disk checkpoints & causal prefix index */
+static void test_async_disk_checkpoints_and_prefix_index(void) {
+    char dir_tmpl[] = "/tmp/tripi_sched_ckpt_XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    CHECK(dir != NULL, "mkdtemp failed");
+
+    TriPiScheduler s;
+    sched_fake(&s, 4);
+    s.info.family  = TRIPI_FAMILY_QWEN4;
+    s.info.nl      = 40;
+    s.info.H       = 2560;
+    s.info.NH      = 20;
+    s.info.NKV     = 4;
+    s.info.HD      = 128;
+    s.info.kv_type = 0;
+    snprintf(s.checkpoint_dir, sizeof(s.checkpoint_dir), "%s", dir);
+    s.disk_max_pending_bytes = 8192u; /* Tight 8 KiB cap to exercise byte-bounded admission */
+    CHECK(sched_disk_worker_start(&s) == 0, "sched_disk_worker_start failed");
+
+    /* Build two causal prefixes (20 tokens and 32 tokens) sharing the same ctx_key */
+    TriPiPrefixIdentity pid;
+    memset(&pid, 0, sizeof(pid));
+    snprintf(pid.conversation_id, sizeof(pid.conversation_id), "conv-p1b");
+    char ctx_key[TRIPI_SHA256_HEX], key20[TRIPI_SHA256_HEX], key32[TRIPI_SHA256_HEX];
+    compute_ctx_key(&s.info, &pid, ctx_key);
+
+    int32_t prompt[48];
+    for (int i = 0; i < 48; i++) prompt[i] = 100 + i;
+    compute_prefix_key(&s.info, &pid, prompt, 20, key20);
+    compute_prefix_key(&s.info, &pid, prompt, 32, key32);
+
+    /* (a) Async save of 20-token prefix (4096 bytes) + immediate save-in-flight coherent acquire */
+    const size_t BLOB_SZ = 4096u;
+    uint8_t *b20 = (uint8_t *)malloc(BLOB_SZ);
+    CHECK(b20 != NULL, "malloc b20");
+    memset(b20, 0xA5, BLOB_SZ);
+    CHECK(sched_disk_ckpt_enqueue_blob(&s, 1, ctx_key, key20, prompt, 20, b20, BLOB_SZ) == 0,
+          "enqueue b20 failed");
+
+    /* Immediate acquire while save may still be in-flight must wait cleanly and return 1 */
+    char got_key[TRIPI_SHA256_HEX];
+    int32_t got_len = 0;
+    uint8_t *got_blob = NULL;
+    size_t got_sz = 0;
+    uint64_t got_fbytes = 0;
+    int lrc = sched_disk_ckpt_acquire_blob(&s, 2, ctx_key, key20, prompt, 48, 20,
+                                           got_key, &got_len, &got_blob, &got_sz, &got_fbytes);
+    CHECK(lrc == 1 && got_len == 20 && got_sz == BLOB_SZ && got_blob != NULL &&
+          got_blob[0] == 0xA5 && got_blob[BLOB_SZ - 1] == 0xA5 &&
+          strcmp(got_key, key20) == 0,
+          "save-in-flight coherent acquire failed (lrc=%d len=%d sz=%zu)", lrc, got_len, got_sz);
+    free(got_blob);
+
+    /* (b) Enqueue longer 32-token prefix -> causal index must prefer 32 over 20! */
+    uint8_t *b32 = (uint8_t *)malloc(BLOB_SZ);
+    CHECK(b32 != NULL, "malloc b32");
+    memset(b32, 0x5C, BLOB_SZ);
+    CHECK(sched_disk_ckpt_enqueue_blob(&s, 3, ctx_key, key32, prompt, 32, b32, BLOB_SZ) == 0,
+          "enqueue b32 failed");
+
+    /* Async pre-read for req_gen=4 with full 48-token prompt must pick longest causal prefix (32) */
+    sched_disk_prefetch_start(&s, 4, ctx_key, key20, prompt, 48, 20);
+    got_blob = NULL;
+    lrc = sched_disk_ckpt_acquire_blob(&s, 4, ctx_key, key20, prompt, 48, 20,
+                                       got_key, &got_len, &got_blob, &got_sz, &got_fbytes);
+    CHECK(lrc == 1 && got_len == 32 && got_sz == BLOB_SZ && got_blob != NULL &&
+          got_blob[0] == 0x5C && strcmp(got_key, key32) == 0,
+          "longest-complete-prefix disk lookup failed (lrc=%d len=%d)", lrc, got_len);
+    free(got_blob);
+
+    /* (c) Strictly causal prefix-only: changing token 0 (suffix still matches!) must NOT match! */
+    int32_t bad_prompt[48];
+    memcpy(bad_prompt, prompt, sizeof(prompt));
+    bad_prompt[0] = 99999; /* Break prefix at pos 0; suffix [1..47] identical */
+    got_blob = NULL;
+    lrc = sched_disk_ckpt_acquire_blob(&s, 5, ctx_key, "", bad_prompt, 48, 0,
+                                       got_key, &got_len, &got_blob, &got_sz, &got_fbytes);
+    CHECK(lrc == 0 && got_blob == NULL,
+          "mismatched causal prefix must NEVER reuse suffix (lrc=%d)", lrc);
+
+    /* (d) Stale req_gen prefetch discard on cancel: must free ready/in-flight buffer with zero leaks */
+    sched_disk_prefetch_start(&s, 6, ctx_key, key32, prompt, 48, 32);
+    sched_disk_prefetch_discard(&s, 6);
+    /* Start another, let worker finish, then discard */
+    sched_disk_prefetch_start(&s, 7, ctx_key, key32, prompt, 48, 32);
+    for (int w = 0; w < 200; w++) {
+        pthread_mutex_lock(&s.disk_mu);
+        bool done_pf = false;
+        for (int i = 0; i < DISK_PREFETCH_SLOTS; i++) {
+            if (s.disk_prefetches[i].valid && s.disk_prefetches[i].req_gen == 7 && s.disk_prefetches[i].ready) {
+                done_pf = true;
+            }
+        }
+        pthread_mutex_unlock(&s.disk_mu);
+        if (done_pf) break;
+        usleep(1000);
+    }
+    sched_disk_prefetch_discard(&s, 7);
+
+    /* (e) Byte-bounded queue cap: hold disk_pending_bytes >= cap -> enqueue must reject with -ENOSPC */
+    pthread_mutex_lock(&s.disk_mu);
+    uint64_t saved_pending = s.disk_pending_bytes;
+    s.disk_pending_bytes = 6000u; /* 6000 + 4096 > 8192 cap */
+    pthread_mutex_unlock(&s.disk_mu);
+    uint8_t *b_over = (uint8_t *)malloc(BLOB_SZ);
+    CHECK(b_over != NULL, "malloc b_over");
+    memset(b_over, 0x33, BLOB_SZ);
+    int ov_rc = sched_disk_ckpt_enqueue_blob(&s, 8, ctx_key, key20, prompt, 20, b_over, BLOB_SZ);
+    CHECK(ov_rc == -ENOSPC, "expected -ENOSPC when exceeding byte-bounded disk cap (got %d)", ov_rc);
+    free(b_over);
+    pthread_mutex_lock(&s.disk_mu);
+    s.disk_pending_bytes = saved_pending;
+    pthread_mutex_unlock(&s.disk_mu);
+
+    sched_disk_worker_destroy(&s);
+    CHECK(s.stats.disk_ckpt_saves >= 2, "expected >= 2 async disk saves (got %llu)",
+          (unsigned long long)s.stats.disk_ckpt_saves);
+
+    /* Clean up temporary checkpoint files & directory */
+    char p20[640], p32[640];
+    snprintf(p20, sizeof(p20), "%s/%s.tckp", dir, key20);
+    snprintf(p32, sizeof(p32), "%s/%s.tckp", dir, key32);
+    unlink(p20);
+    unlink(p32);
+    rmdir(dir);
+    owner_destroy(&s);
+    printf("ok (9) P1-B async disk checkpoints: off-thread save, causal prefix index, stale prefetch discard, byte cap\n");
+}
+
 typedef struct {
     const char *name;
     void      (*fn)(void);
@@ -1028,6 +1157,7 @@ static const TestGroup k_groups[] = {
     { "6",  test_adaptive_cap_and_exploration },
     { "7",  test_submit_lifecycle },
     { "8",  test_capability_caps_and_pixellm_b64 },
+    { "9",  test_async_disk_checkpoints_and_prefix_index },
 };
 
 int main(int argc, char **argv) {
