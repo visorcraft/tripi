@@ -4,11 +4,11 @@ TriPi is a C11 and Vulkan SPIR-V heterogeneous 5-complex inference engine for CI
 
 ## Repository Layout
 
-- `csrc/`: Core C11 inference engine, shared runtime services (`tripi_executor`, `tripi_arena`, `tripi_vk_common`, `tripi_placement`, `tripi_spec_econ`, `tripi_spec_moe_mask.h`, `tripi_stream_policy`), GGUF/SafeTensors loaders, model backends (`tripi_v2`, `tripi_qwen4.inc`, `tripi_gptoss.inc`, `tripi_gemma4`, `tripi_nemotron_h`, `tripi_nh_quant.inc`, `tripi_flung`, `tripi_pixellm`, `tripi_anima`, `tripi_ideogram4`, `tripi_lora`, `tripi_detect`), Direct-C `/dev/aipu` NPU runtime (`tripi_npu_core`, `tripi_npu_moe`, `tripi_npu_dense27b`, `tripi_npu_gemma4`, `tripi_npu_anima`), Vulkan Mali-G720 runtime (`tripi_cix`, `tripi_gpu_v4.inc`, `tripi_vision`), HTTP/1.1 + SSE/NDJSON server (`tripi_server`, `tripi_server_http`, `tripi_ollama`), CLI (`tripi_cli`), packers (`tripi_pack_npu`, `tripi_pack_stream`, `tripi_build_tnpu`), and benchmark runner (`tripi_bench`).
+- `csrc/`: Core C11 inference engine, shared runtime services (`tripi_executor`, `tripi_arena`, `tripi_vk_common`, `tripi_placement`, `tripi_spec_econ`, `tripi_spec_moe_mask.h`, `tripi_moe_prune.h`, `tripi_stream_policy`, `tripi_kv_hadamard`), GGUF/SafeTensors loaders, model backends (`tripi_v2`, `tripi_qwen4.inc`, `tripi_gptoss.inc`, `tripi_gemma4`, `tripi_nemotron_h`, `tripi_nh_quant.inc`, `tripi_flung`, `tripi_pixellm`, `tripi_anima`, `tripi_ideogram4`, `tripi_lora`, `tripi_detect`), Direct-C `/dev/aipu` NPU runtime (`tripi_npu_core`, `tripi_npu_moe`, `tripi_npu_dense27b`, `tripi_npu_gemma4`, `tripi_npu_anima`), Vulkan Mali-G720 runtime (`tripi_cix`, `tripi_gpu_v4.inc`, `tripi_vision`), HTTP/1.1 + SSE/NDJSON server (`tripi_server`, `tripi_server_http`, `tripi_ollama`), CLI (`tripi_cli`), packers (`tripi_pack_npu`, `tripi_pack_stream`, `tripi_build_tnpu`), and benchmark runner (`tripi_bench`).
 - `shaders/`: Valhall Mali-G720 GLSL compute shaders compiled to SPIR-V (`glslc`).
 - `tests/`: Modular hardware verification suite (`tripi-test`, `make strict-test`, `make sanitize`).
 - `tests/host/`: Host-native (x86_64/ARM64) sanitizer test suites (ASan + UBSan + LSan + TSan).
-- `scripts/`: Setup, clock/governor control (`perf_mode.sh`), and compile-only agentic gauntlet (`run_agent_gauntlet.sh`).
+- `scripts/`: Setup, clock/governor control (`perf_mode.sh`), agentic coding gauntlet (`run_agent_gauntlet.sh`), and PanVK Split-K attention crossover probe (`run_panvk_splitk_probe.sh`).
 - `docs/` & `docs/models/`: Board-agnostic CIX P1 architecture, quickstart, benchmark, Ollama API, and per-model guides (31 models).
 - `bench/`: Verified ARM64 benchmark scoreboards (`scoreboard.json`) and experiment logs (`iterations.jsonl`).
 - `recipes/` & `driver/`: Gemma-4 mixed-precision JSON recipes and `aipu.ko` patches.
@@ -16,15 +16,17 @@ TriPi is a C11 and Vulkan SPIR-V heterogeneous 5-complex inference engine for CI
 ## Build & Verification Commands
 
 ### Host-Native Verification (ASan + UBSan + LSan + TSan)
-Run all 16 host test suites from the repo root:
+Run all 19 host test suites from the repo root:
 
 ```bash
 make test-r8-unit test-wire-models test-stream-policy-unit test-spec-econ-unit \
      test-placement-unit test-ollama-unit test-registry-unit test-abi-smoke \
      test-multi-instance test-npu-core-unit test-tnpu-small-m test-sched-unit \
-     test-spec-moe-mask-unit
+     test-spec-moe-mask-unit test-kv-hadamard-unit test-moe-prune-unit \
+     test-gauntlet-unit
 bash tests/host/run_section9_models.sh
 bash scripts/run_agent_gauntlet.sh --dry-run
+bash scripts/run_panvk_splitk_probe.sh --dry-run
 gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
     -fsanitize=address,undefined -fno-omit-frame-pointer \
     -Icsrc tests/host/test_decode_accel_unit.c csrc/tripi_sampler.c \

@@ -157,3 +157,11 @@ Measured on 32 GB CIX P1 ([`bench/scoreboard.json`](../bench/scoreboard.json), [
 - **Local GGUF semantic hybrid recall:** Embedding chunks and queries locally with `ERNIE-4.5-0.3B-PT-Q8_0.gguf` (`0.328 s` load, `256`-dim) lifted paraphrase + exact-symbol recall from `3/4` sparse-only to **`4/4` hybrid** while keeping exact symbol queries protected (`2/2` top-1).
 - **A520 tool-output compression:** **`94.63%`** character reduction (`49,810 -> 2,675 chars`) in **`14.16 ms`** average archive + ingest, keeping `3/3` failure/traceback lines and `3/3` exact line-range recoveries.
 - **Recall-aware split prefix caching:** On live `ERNIE-4.5-0.3B-PT-Q8_0` (`--kv-type q8_0` + `MongrelDB v0.70.3`), attaching recalled passages to the latest user turn and checkpointing pre-recall boundaries under `recall_digest=""` preserved **`80` cached system-prefix tokens** across completely different recall contexts, cutting Turn-2 TTFT by **`39.84%`** (`1,432.8 -> 862.0 ms`).
+
+## Hadamard-Rotated Compressed KV Codec (`tripi_kv_hadamard`)
+
+For ultra-long-context sessions where uncompressed FP16 KV memory becomes the bottleneck, [`csrc/tripi_kv_hadamard.h`](../csrc/tripi_kv_hadamard.h) and [`csrc/tripi_kv_hadamard.c`](../csrc/tripi_kv_hadamard.c) provide an exported C11/NEON Hadamard-rotated KV compression library (`TriPiKvFormat`: `TRIPI_KV_HAD4`, `TRIPI_KV_HAD3`, and mixed `TRIPI_KV_K8V4_HAD`) paired with an exact BF16 recent-token ring (`TriPiKvHybridCache`):
+
+- **Orthogonal FWHT (`tripi_fwht_inplace`):** Power-of-two normalized Fast Walsh-Hadamard Transform spreads channel outliers uniformly before quantization (`+12.37 dB` SQNR over plain `Q4_0` on 50× outlier channels).
+- **3-bit Gaussian Lloyd-Max (`TRIPI_KV_HAD3`):** Optimal 8-level scalar quantizer (`50 B/head` at `D=128`, `5.12x` vs FP16, `14.73 dB` Gaussian SQNR) alongside 4-bit `TRIPI_KV_HAD4` (`72 B/head`, `3.56x`) and `TRIPI_KV_K8V4_HAD`.
+- **Hybrid BF16 Recent-Token Ring (`TriPiKvHybridCache`):** Keeps the newest window (e.g., `2,048` tokens) exact in BF16 while older tokens spill into rotated quantized storage, supporting single-query / single-output rotated-domain attention, speculative rollback, and tree KV compaction (host-verified `219/219` ASan+UBSan+LSan via `make test-kv-hadamard-unit`).
