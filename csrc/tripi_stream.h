@@ -185,6 +185,15 @@ int tripi_stream_prewarm(TriPiStreamStore *st, const int32_t *layers, const int3
 // is_speculative=1 places misses into quarantine slots so proven hot experts are never evicted.
 int tripi_stream_prefetch(TriPiStreamStore *st, int layer, const int32_t *experts, int n_exp, int is_speculative);
 
+// Expire obsolete unsubmitted speculative reads from prefetch_q for `layer` whose expert is
+// not in keep_experts[0..n_keep). Never cancels already-submitted in-flight I/O. Returns count expired.
+int tripi_stream_expire_prefetch(
+    TriPiStreamStore *st,
+    int layer,
+    const int32_t *keep_experts,
+    int n_keep
+);
+
 // Acquire a batch of unique or repeated expert IDs for `layer`.
 // Splits hits (immediately READY) vs misses (submitted as one LBA-sorted high-QD batch).
 // If bypass_cache=1 (prefill), uncached experts stream into the staging ring without evicting decode hot set.
@@ -199,7 +208,7 @@ int tripi_stream_acquire_batch(
 );
 
 // Async split API: kick off misses immediately without blocking, execute hits/shared expert first,
-// then call tripi_stream_wait_batch() before executing the missed experts.
+// then call tripi_stream_wait_batch() or completion-driven tripi_stream_wait_next() before executing misses.
 int tripi_stream_begin_batch(
     TriPiStreamStore *st,
     int layer,
@@ -213,6 +222,16 @@ int tripi_stream_wait_batch(
     TriPiStreamStore *st,
     TriPiExpertView *views,
     int n_exp
+);
+// Completion-driven wait: returns 0 with *out_idx set to the index of a newly ready unconsumed
+// entry (consumed[i] == 0), 1 with *out_idx = -1 when all entries are already consumed, or <0 on
+// slot I/O error (with *out_idx and views[*out_idx].status populated).
+int tripi_stream_wait_next(
+    TriPiStreamStore *st,
+    TriPiExpertView *views,
+    const uint8_t *consumed,
+    int n_exp,
+    int *out_idx
 );
 
 // Release pinned views back to the arena / staging ring

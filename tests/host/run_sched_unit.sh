@@ -32,7 +32,8 @@ bash "$HERE/sched_gen_stubs.sh" "$W" || { echo "stub generation failed (kept $W)
 build() { # $1 = sanitizer flags, $2 = output name
   echo "== $CC $COMMON $1 -fno-omit-frame-pointer -I$REPO/csrc -c $TEST"
   $CC $COMMON "$1" -fno-omit-frame-pointer -I"$REPO/csrc" -c "$TEST" -o "$W/$2.o" || return 1
-  $CC $COMMON "$1" $WRAP "$W/$2.o" "$W/stubs.o" -pthread -lm -o "$W/$2" || return 1
+  $CC $COMMON "$1" -fno-omit-frame-pointer -I"$REPO/csrc" -c "$REPO/csrc/tripi_hash.c" -o "$W/$2_hash.o" || return 1
+  $CC $COMMON "$1" $WRAP "$W/$2.o" "$W/$2_hash.o" "$W/stubs.o" -pthread -lm -o "$W/$2" || return 1
 }
 
 # ---- ASan + UBSan + LSan ---------------------------------------------------------------

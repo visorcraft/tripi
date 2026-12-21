@@ -1339,6 +1339,279 @@ static void test_dual_arena_oversubscribe_and_desc_bounds(void) {
     close(fd);
 }
 
+/* ----------------------------------------------------------------------------
+ * 15. Hardened multi-wave PLE io_uring fetch (>64 rows) + completion-driven
+ *     tripi_stream_wait_next() + obsolete prefetch expiration.
+ * ---------------------------------------------------------------------------- */
+static void test_ple_multiwave_fetch_and_integrity(void) {
+    const int N_ROWS = 160;
+    const uint32_t ROW_B = 512u;
+    const int N_FETCH = 140; /* > 2x 64-entry io_uring ring depth */
+
+    char tmpl[] = "/tmp/tripi_ple_wave_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0, "mkstemp failed");
+    unlink(tmpl);
+
+    uint8_t *row_buf = (uint8_t *)malloc(ROW_B);
+    CHECK(row_buf != NULL, "malloc failed");
+    for (int r = 0; r < N_ROWS; r++) {
+        for (uint32_t b = 0; b < ROW_B; b++) {
+            row_buf[b] = (uint8_t)((r * 29u + b * 7u + 3u) & 0xFFu);
+        }
+        CHECK(pwrite(fd, row_buf, ROW_B, (off_t)r * (off_t)ROW_B) == (ssize_t)ROW_B, "pwrite failed");
+    }
+    free(row_buf);
+
+    /* Small 32-row cache forces multi-wave raw fetches across >64 uncached rows */
+    TriPiStreamConfig scfg;
+    memset(&scfg, 0, sizeof(scfg));
+    scfg.n_layers = 1;
+    scfg.n_experts = 1;
+    scfg.max_expert_bytes = 4096u;
+    scfg.cache_budget_bytes = 4u * 4096u;
+    scfg.ple_cache_bytes = 32ULL * ROW_B;
+    scfg.io_backend = TRIPI_STREAM_IO_PREAD_BUFFERED;
+    scfg.io_queue_depth = 8;
+    TriPiStreamStore *ps = tripi_stream_create(&scfg);
+    CHECK(ps != NULL, "tripi_stream_create for PLE failed");
+    CHECK(tripi_stream_ple_init(ps, fd, 0, ROW_B, (uint64_t)N_ROWS, 0) == 0,
+          "tripi_stream_ple_init failed");
+
+    uint32_t ids[140];
+    for (int i = 0; i < N_FETCH; i++) {
+        /* Permuted order across 0..159 with a few duplicates */
+        ids[i] = (uint32_t)((i < 130) ? ((i * 17) % N_ROWS) : (i - 130));
+    }
+
+    uint8_t *out = (uint8_t *)calloc((size_t)N_FETCH, ROW_B);
+    CHECK(out != NULL, "calloc out failed");
+    CHECK(tripi_stream_ple_fetch_raw(ps, ids, N_FETCH, out) == 0,
+          "multi-wave tripi_stream_ple_fetch_raw failed");
+
+    for (int i = 0; i < N_FETCH; i++) {
+        uint32_t r = ids[i];
+        const uint8_t *got = out + (size_t)i * ROW_B;
+        for (uint32_t b = 0; b < ROW_B; b++) {
+            uint8_t exp = (uint8_t)((r * 29u + b * 7u + 3u) & 0xFFu);
+            CHECK(got[b] == exp, "PLE multi-wave mismatch at idx=%d row=%u byte=%u (got=%u exp=%u)",
+                  i, r, b, got[b], exp);
+            if (got[b] != exp) break;
+        }
+    }
+
+    /* Also exercise prefetch_chunk + fetch_raw with >64 rows */
+    int prefetched = tripi_stream_ple_prefetch_chunk(ps, ids, N_FETCH);
+    CHECK(prefetched >= 0, "tripi_stream_ple_prefetch_chunk failed");
+    memset(out, 0, (size_t)N_FETCH * ROW_B);
+    CHECK(tripi_stream_ple_fetch_raw(ps, ids, N_FETCH, out) == 0,
+          "second multi-wave fetch failed");
+    for (int i = 0; i < N_FETCH; i++) {
+        uint32_t r = ids[i];
+        uint8_t exp0 = (uint8_t)((r * 29u + 3u) & 0xFFu);
+        uint8_t exp_last = (uint8_t)((r * 29u + (ROW_B - 1u) * 7u + 3u) & 0xFFu);
+        const uint8_t *got = out + (size_t)i * ROW_B;
+        CHECK(got[0] == exp0 && got[ROW_B - 1u] == exp_last,
+              "PLE post-prefetch mismatch at idx=%d row=%u", i, r);
+    }
+
+    free(out);
+    tripi_stream_destroy(ps);
+    close(fd);
+}
+
+static void test_wait_next_completion_driven_and_error_drain(void) {
+    const int NL = 2, NE = 16;
+    const uint32_t EXP_B = 4096u;
+    const int total_exps = NL * NE;
+
+    char tmpl[] = "/tmp/tripi_wait_next_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0, "mkstemp failed");
+    unlink(tmpl);
+
+    uint8_t *buf = (uint8_t *)malloc(EXP_B);
+    TriPiExpertDesc *descs = (TriPiExpertDesc *)calloc((size_t)total_exps, sizeof(TriPiExpertDesc));
+    CHECK(buf != NULL && descs != NULL, "alloc failed");
+    for (int l = 0; l < NL; l++) {
+        for (int e = 0; e < NE; e++) {
+            int idx = l * NE + e;
+            memset(buf, (uint8_t)((l * 41 + e * 11 + 7) & 0xFF), EXP_B);
+            CHECK(pwrite(fd, buf, EXP_B, (off_t)idx * (off_t)EXP_B) == (ssize_t)EXP_B, "pwrite failed");
+            descs[idx].fd_gate = fd;
+            descs[idx].fd_up = -1;
+            descs[idx].fd_down = -1;
+            descs[idx].off_bundle = (uint64_t)idx * EXP_B;
+            descs[idx].aligned_bytes = EXP_B;
+            descs[idx].total_bytes = EXP_B;
+            descs[idx].off_gate = 0;
+            descs[idx].gate_bytes = EXP_B;
+            descs[idx].crc32c = tripi_crc32c(0, buf, EXP_B);
+            descs[idx].flags = TRIPI_EXP_FLAG_CONTIGUOUS;
+        }
+    }
+    free(buf);
+
+    TriPiStreamConfig scfg;
+    memset(&scfg, 0, sizeof(scfg));
+    scfg.n_layers = NL;
+    scfg.n_experts = NE;
+    scfg.max_expert_bytes = EXP_B;
+    scfg.cache_budget_bytes = 16ULL * EXP_B;
+    scfg.staging_bytes = 8ULL * EXP_B;
+    scfg.io_backend = TRIPI_STREAM_IO_PREAD_BUFFERED;
+    scfg.io_queue_depth = 8;
+    scfg.verify_crc32c = 1;
+    scfg.quarantine_pct = 0;
+
+    TriPiStreamStore *st = tripi_stream_create(&scfg);
+    CHECK(st != NULL, "stream create failed");
+    CHECK(tripi_stream_set_descs(st, descs, total_exps) == 0, "set_descs failed");
+
+    /* Run 4 completion-driven batches so recent_io_stall_frac window populates */
+    for (int b = 0; b < 4; b++) {
+        int layer = b / 2;
+        int base_e = (b % 2) * 8;
+        int32_t eids[8];
+        for (int i = 0; i < 8; i++) eids[i] = base_e + i;
+        TriPiExpertView views[8];
+        int n_hits = 0;
+        CHECK(tripi_stream_begin_batch(st, layer, eids, 8, 0, views, &n_hits) == 0, "begin_batch");
+
+        uint8_t consumed[8] = {0};
+        int n_done = 0;
+        while (n_done < 8) {
+            int ready_idx = -1;
+            int wrc = tripi_stream_wait_next(st, views, consumed, 8, &ready_idx);
+            CHECK(wrc == 0 && ready_idx >= 0 && ready_idx < 8,
+                  "wait_next expected ready slot (wrc=%d idx=%d)", wrc, ready_idx);
+            if (wrc != 0) break;
+            CHECK(consumed[ready_idx] == 0, "slot %d returned twice", ready_idx);
+            consumed[ready_idx] = 1;
+            uint8_t exp = (uint8_t)((layer * 41 + eids[ready_idx] * 11 + 7) & 0xFF);
+            CHECK(views[ready_idx].gate != NULL && views[ready_idx].gate[0] == exp &&
+                  views[ready_idx].gate[EXP_B - 1u] == exp,
+                  "wait_next payload mismatch at l=%d e=%d", layer, eids[ready_idx]);
+            n_done++;
+        }
+        int extra_idx = -2;
+        CHECK(tripi_stream_wait_next(st, views, consumed, 8, &extra_idx) == 1 && extra_idx == -1,
+              "wait_next after all consumed must return 1");
+        tripi_stream_release_batch(st, views, 8);
+    }
+
+    double sf = tripi_stream_recent_io_stall_frac(st);
+    CHECK(sf >= 0.0 && sf <= 1.0, "wait_next must populate recent_io_stall_frac (got %.4f)", sf);
+    tripi_stream_destroy(st);
+
+    /* Error-drain check: corrupt CRC32C on (0, 5) and verify wait_next surfaces error + wait_batch drains */
+    descs[5].crc32c ^= 0xDEADBEEFu;
+    TriPiStreamStore *st_err = tripi_stream_create(&scfg);
+    CHECK(st_err != NULL, "err store create failed");
+    CHECK(tripi_stream_set_descs(st_err, descs, total_exps) == 0, "err set_descs failed");
+
+    int32_t eids[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+    TriPiExpertView views[8];
+    int n_hits = 0;
+    CHECK(tripi_stream_begin_batch(st_err, 0, eids, 8, 0, views, &n_hits) == 0, "err begin_batch");
+    uint8_t consumed[8] = {0};
+    int saw_err = 0;
+    for (int iter = 0; iter < 8; iter++) {
+        int ready_idx = -1;
+        int wrc = tripi_stream_wait_next(st_err, views, consumed, 8, &ready_idx);
+        if (wrc < 0) {
+            saw_err = 1;
+            break;
+        }
+        if (wrc == 1) break;
+        consumed[ready_idx] = 1;
+    }
+    CHECK(saw_err == 1, "wait_next must report CRC error on corrupted expert");
+    /* Drain remaining in-flight reads before release */
+    (void)tripi_stream_wait_batch(st_err, views, 8);
+    tripi_stream_release_batch(st_err, views, 8);
+
+    tripi_stream_destroy(st_err);
+    free(descs);
+    close(fd);
+}
+
+static void test_expire_prefetch_unsubmitted_preserves_demanded(void) {
+    const int NL = 2, NE = 16;
+    const uint32_t EXP_B = 4096u;
+    const int total_exps = NL * NE;
+
+    char tmpl[] = "/tmp/tripi_expire_pf_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0, "mkstemp failed");
+    unlink(tmpl);
+
+    uint8_t *buf = (uint8_t *)malloc(EXP_B);
+    TriPiExpertDesc *descs = (TriPiExpertDesc *)calloc((size_t)total_exps, sizeof(TriPiExpertDesc));
+    CHECK(buf != NULL && descs != NULL, "alloc failed");
+    for (int l = 0; l < NL; l++) {
+        for (int e = 0; e < NE; e++) {
+            int idx = l * NE + e;
+            memset(buf, (uint8_t)((l * 53 + e * 9 + 1) & 0xFF), EXP_B);
+            CHECK(pwrite(fd, buf, EXP_B, (off_t)idx * (off_t)EXP_B) == (ssize_t)EXP_B, "pwrite failed");
+            descs[idx].fd_gate = fd;
+            descs[idx].fd_up = -1;
+            descs[idx].fd_down = -1;
+            descs[idx].off_bundle = (uint64_t)idx * EXP_B;
+            descs[idx].aligned_bytes = EXP_B;
+            descs[idx].total_bytes = EXP_B;
+            descs[idx].off_gate = 0;
+            descs[idx].gate_bytes = EXP_B;
+            descs[idx].crc32c = tripi_crc32c(0, buf, EXP_B);
+            descs[idx].flags = TRIPI_EXP_FLAG_CONTIGUOUS;
+        }
+    }
+    free(buf);
+
+    TriPiStreamConfig scfg;
+    memset(&scfg, 0, sizeof(scfg));
+    scfg.n_layers = NL;
+    scfg.n_experts = NE;
+    scfg.max_expert_bytes = EXP_B;
+    scfg.cache_budget_bytes = 24ULL * EXP_B;
+    scfg.staging_bytes = 8ULL * EXP_B;
+    scfg.io_backend = TRIPI_STREAM_IO_PREAD_BUFFERED;
+    scfg.io_queue_depth = 2;
+    scfg.verify_crc32c = 1;
+    scfg.quarantine_pct = 0;
+
+    TriPiStreamStore *st = tripi_stream_create(&scfg);
+    CHECK(st != NULL, "expire store create failed");
+    CHECK(tripi_stream_set_descs(st, descs, total_exps) == 0, "set_descs failed");
+    free(descs);
+
+    int32_t pf_ids[12] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+    int32_t keep_ids[2] = { 0, 1 };
+    (void)tripi_stream_prefetch(st, 1, pf_ids, 12, 1);
+    int n_exp = tripi_stream_expire_prefetch(st, 1, keep_ids, 2);
+    CHECK(n_exp >= 0, "tripi_stream_expire_prefetch returned error %d", n_exp);
+
+    /* Demanded kept experts must load cleanly with exact bytes */
+    TriPiExpertView views[12];
+    CHECK(tripi_stream_acquire_batch(st, 1, keep_ids, 2, 0, views) == 0, "acquire kept failed");
+    for (int i = 0; i < 2; i++) {
+        uint8_t exp = (uint8_t)((1 * 53 + keep_ids[i] * 9 + 1) & 0xFF);
+        CHECK(views[i].gate != NULL && views[i].gate[0] == exp, "kept expert %d mismatch", keep_ids[i]);
+    }
+    tripi_stream_release_batch(st, views, 2);
+
+    /* Expired experts must NOT remain stuck in SLOT_LOADING; re-acquiring them must succeed cleanly */
+    CHECK(tripi_stream_acquire_batch(st, 1, pf_ids + 2, 10, 0, views) == 0, "acquire expired failed");
+    for (int i = 0; i < 10; i++) {
+        uint8_t exp = (uint8_t)((1 * 53 + pf_ids[i + 2] * 9 + 1) & 0xFF);
+        CHECK(views[i].gate != NULL && views[i].gate[0] == exp, "re-acquired expert %d mismatch", pf_ids[i + 2]);
+    }
+    tripi_stream_release_batch(st, views, 10);
+
+    tripi_stream_destroy(st);
+    close(fd);
+}
+
 int main(void) {
     printf("Running W10 stream policy unit tests...\n");
     RUN_TEST(test_observer_transition_and_precision_recall);
@@ -1357,6 +1630,9 @@ int main(void) {
     RUN_TEST(test_dual_arena_capacity_and_routing);
     RUN_TEST(test_scan_resistant_lfu_under_wide_prefill);
     RUN_TEST(test_dual_arena_oversubscribe_and_desc_bounds);
+    RUN_TEST(test_ple_multiwave_fetch_and_integrity);
+    RUN_TEST(test_wait_next_completion_driven_and_error_drain);
+    RUN_TEST(test_expire_prefetch_unsubmitted_preserves_demanded);
 
     if (g_tests_failed == 0) {
         printf("ALL PASS (%d/%d tests)\n", g_tests_run, g_tests_run);

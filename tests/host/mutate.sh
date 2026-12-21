@@ -18,6 +18,7 @@ W=$(mktemp -d "${TMPDIR:-/tmp}/tripi-sched-mutate.XXXXXX") || exit 2
 M="$W/mut"
 mkdir -p "$M"
 bash "$HERE/sched_gen_stubs.sh" "$W" || { echo "stub generation failed (kept $W)"; exit 2; }
+$CC $COMMON -fsanitize=address,undefined -fno-omit-frame-pointer -I"$REPO/csrc" -c "$REPO/csrc/tripi_hash.c" -o "$W/hash.o" || { echo "hash compile failed"; exit 2; }
 
 # name ~ sed expression ~ test group(s)   ('~' because C expressions contain '|')
 MUTANTS=(
@@ -48,7 +49,7 @@ for spec in "${MUTANTS[@]}"; do
   if ! $CC $COMMON -fsanitize=address,undefined -fno-omit-frame-pointer -I"$M/$name" -I"$REPO/csrc" -c "$TEST" -o "$M/$name/test.o" 2> "$M/$name/build.log"; then
     echo "$name: BUILD FAILED (mutant not valid C) -> check is void (see $M/$name/build.log)"; continue
   fi
-  $CC $COMMON -fsanitize=address,undefined $WRAP "$M/$name/test.o" "$W/stubs.o" -pthread -lm -o "$M/$name/test" || { echo "$name: LINK FAILED"; continue; }
+  $CC $COMMON -fsanitize=address,undefined $WRAP "$M/$name/test.o" "$W/hash.o" "$W/stubs.o" -pthread -lm -o "$M/$name/test" || { echo "$name: LINK FAILED"; continue; }
   # sanitizer findings exit with a code here (no abort_on_error): a non-zero exit is all that is needed
   ASAN_OPTIONS="detect_leaks=1" UBSAN_OPTIONS="halt_on_error=1" timeout 120 "$M/$name/test" 12345 "$grp" > "$M/$name/run.log" 2>&1
   rc=$?

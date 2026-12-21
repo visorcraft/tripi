@@ -2077,7 +2077,8 @@ typedef struct {
     const int32_t         *top_ids;
     const float           *top_wts;
     const TriPiExpertView *views;      // optional [n_exp] streamed views
-    int                    n_exp, phase, hit_filter; // hit_filter: 0=all, 1=hits only, 2=misses only
+    const uint8_t         *run_mask;   // optional [n_exp] mask when hit_filter == 3
+    int                    n_exp, phase, hit_filter; // hit_filter: 0=all, 1=hits only, 2=misses only, 3=run_mask
     float                 *mid_f32;
     TriPiQ8KBlock         *mid_q8k;
     TriPiQ80Block         *mid_q80;
@@ -2106,8 +2107,12 @@ static void q4_moe_m1_task(int tid, int nt, void *p) {
             if (job >= total) break;
             int k = job / n_chunks, h = job % n_chunks, e = c->top_ids[k];
             if (c->views && c->hit_filter != 0) {
-                int is_hit = c->views[k].was_hit ? 1 : 0;
-                if ((c->hit_filter == 1 && !is_hit) || (c->hit_filter == 2 && is_hit)) continue;
+                if (c->hit_filter == 3) {
+                    if (!c->run_mask || !c->run_mask[k]) continue;
+                } else {
+                    int is_hit = c->views[k].was_hit ? 1 : 0;
+                    if ((c->hit_filter == 1 && !is_hit) || (c->hit_filter == 2 && is_hit)) continue;
+                }
             }
             int r0, r1;
             if (can_fuse) {
@@ -2143,8 +2148,12 @@ static void q4_moe_m1_task(int tid, int nt, void *p) {
             if (job >= total) break;
             int k = job / n_chunks, h = job % n_chunks, e = c->top_ids[k];
             if (c->views && c->hit_filter != 0) {
-                int is_hit = c->views[k].was_hit ? 1 : 0;
-                if ((c->hit_filter == 1 && !is_hit) || (c->hit_filter == 2 && is_hit)) continue;
+                if (c->hit_filter == 3) {
+                    if (!c->run_mask || !c->run_mask[k]) continue;
+                } else {
+                    int is_hit = c->views[k].was_hit ? 1 : 0;
+                    if ((c->hit_filter == 1 && !is_hit) || (c->hit_filter == 2 && is_hit)) continue;
+                }
             }
             float wt = c->top_wts[k];
             int r0 = (nq_h * h / n_chunks) * 4, r1 = (nq_h * (h + 1) / n_chunks) * 4;
@@ -2748,6 +2757,7 @@ static void q4_run_moe_experts_ex(
         TriPiExpertView views[32];
         int n_hits = TOPK;
         if (use_stream) {
+            (void)tripi_stream_expire_prefetch(Q4.stream_store, li, top_ids, TOPK);
             int brc = tripi_stream_begin_batch(Q4.stream_store, li, top_ids, TOPK, 0, views, &n_hits);
             if (brc != 0) {
                 Q4.last_io_error = brc;
@@ -2771,6 +2781,7 @@ static void q4_run_moe_experts_ex(
         Q4MoeM1Ctx mc;
         mc.L = L; mc.top_ids = top_ids; mc.top_wts = top_wts;
         mc.views = use_stream ? views : NULL;
+        mc.run_mask = NULL;
         mc.n_exp = TOPK;
         mc.mid_f32 = Q4.sm_mid_f32; mc.mid_q8k = Q4.sm_mid_q8k; mc.mid_q80 = Q4.sm_mid_q80;
 
@@ -2778,41 +2789,53 @@ static void q4_run_moe_experts_ex(
         const int qblk = down_q80 ? 32 : 256;
         const int can_fuse = (FF >= qblk) && ((FF % qblk) == 0);
 
-        if (use_stream && n_hits > 0 && n_hits < TOPK) {
-            // Compute cache-hit routed experts FIRST while remaining misses DMA from NVMe!
-            mc.hit_filter = 1;
-            mc.phase = 0; atomic_store(&mc.next_job, 0);
-            v2_parallel(q4_moe_m1_task, &mc);
-            if (!can_fuse) {
+        if (use_stream && n_hits < TOPK) {
+            uint8_t consumed[32] = {0};
+            int n_done = 0;
+            if (n_hits > 0) {
+                // Compute cache-hit routed experts FIRST while remaining misses DMA from NVMe!
+                mc.hit_filter = 1;
+                mc.phase = 0; atomic_store(&mc.next_job, 0);
+                v2_parallel(q4_moe_m1_task, &mc);
+                if (!can_fuse) {
+                    for (int k = 0; k < TOPK; k++) {
+                        if (!views[k].was_hit) continue;
+                        if (down_q80) tripi_quant_row_q8_0(Q4.sm_mid_f32 + (size_t)k * FF, FF, Q4.sm_mid_q80 + (size_t)k * nb32_ff);
+                        else          tripi_quant_row_q8_k(Q4.sm_mid_f32 + (size_t)k * FF, FF, Q4.sm_mid_q8k + (size_t)k * nb_ff);
+                    }
+                }
+                mc.phase = 1; atomic_store(&mc.next_job, 0);
+                v2_parallel(q4_moe_m1_task, &mc);
                 for (int k = 0; k < TOPK; k++) {
-                    if (!views[k].was_hit) continue;
+                    if (views[k].was_hit) { consumed[k] = 1; n_done++; }
+                }
+            }
+            // Completion-driven execution: compute each missed expert as soon as its slot finishes!
+            while (n_done < TOPK) {
+                int k = -1;
+                int wrc = tripi_stream_wait_next(Q4.stream_store, views, consumed, TOPK, &k);
+                if (wrc < 0) {
+                    Q4.last_io_error = wrc;
+                    (void)tripi_stream_wait_batch(Q4.stream_store, views, TOPK);
+                    tripi_stream_release_batch(Q4.stream_store, views, TOPK);
+                    return;
+                }
+                if (wrc > 0 || k < 0) break;
+                uint8_t rmask[32] = {0};
+                rmask[k] = 1;
+                mc.run_mask = rmask;
+                mc.hit_filter = 3;
+                mc.phase = 0; atomic_store(&mc.next_job, 0);
+                v2_parallel(q4_moe_m1_task, &mc);
+                if (!can_fuse) {
                     if (down_q80) tripi_quant_row_q8_0(Q4.sm_mid_f32 + (size_t)k * FF, FF, Q4.sm_mid_q80 + (size_t)k * nb32_ff);
                     else          tripi_quant_row_q8_k(Q4.sm_mid_f32 + (size_t)k * FF, FF, Q4.sm_mid_q8k + (size_t)k * nb_ff);
                 }
+                mc.phase = 1; atomic_store(&mc.next_job, 0);
+                v2_parallel(q4_moe_m1_task, &mc);
+                consumed[k] = 1;
+                n_done++;
             }
-            mc.phase = 1; atomic_store(&mc.next_job, 0);
-            v2_parallel(q4_moe_m1_task, &mc);
-
-            // Now wait for missed experts (fail-closed!)
-            int wrc = tripi_stream_wait_batch(Q4.stream_store, views, TOPK);
-            if (wrc != 0) {
-                Q4.last_io_error = wrc;
-                tripi_stream_release_batch(Q4.stream_store, views, TOPK);
-                return;
-            }
-            // Compute missed experts into their exact rank slots Q4.thr_acc[k * H]
-            mc.hit_filter = 2;
-            mc.phase = 0; atomic_store(&mc.next_job, 0);
-            v2_parallel(q4_moe_m1_task, &mc);
-            if (!can_fuse) {
-                for (int k = 0; k < TOPK; k++) {
-                    if (views[k].was_hit) continue;
-                    if (down_q80) tripi_quant_row_q8_0(Q4.sm_mid_f32 + (size_t)k * FF, FF, Q4.sm_mid_q80 + (size_t)k * nb32_ff);
-                    else          tripi_quant_row_q8_k(Q4.sm_mid_f32 + (size_t)k * FF, FF, Q4.sm_mid_q8k + (size_t)k * nb_ff);
-                }
-            }
-            mc.phase = 1; atomic_store(&mc.next_job, 0);
-            v2_parallel(q4_moe_m1_task, &mc);
         } else {
             if (use_stream) {
                 int wrc = tripi_stream_wait_batch(Q4.stream_store, views, TOPK);
@@ -5144,7 +5167,7 @@ int tripi_v2_q4_slot_load(int slot_id, int *out_n_pos, float *out_last_h_nextn_o
 // ----------------------------------------------------------------------------
 // Multi-Slot Continuous Batched Layer Primitives (B=1..8 shared dense/MoE!)
 // ----------------------------------------------------------------------------
-static void q4_ple_apply_multi(
+static int q4_ple_apply_multi(
     const TriPiQ4Layer *L, float *X,
     int B, const int32_t *sids, const int32_t *pos0s, const int32_t *offs, const int32_t *lens,
     int total_n, int spec_capture
@@ -5156,6 +5179,10 @@ static void q4_ple_apply_multi(
     const int64_t eos = (int64_t)s->ple_eos_id;
 
     uint32_t *rows = (uint32_t *)malloc((size_t)total_n * n_h * sizeof(uint32_t));
+    if (!rows) {
+        Q4.last_io_error = -ENOMEM;
+        return -ENOMEM;
+    }
     for (int b = 0; b < B; b++) {
         Q4StateSlot *sl = &Q4_SLOTS[sids[b]];
         const int pos0 = pos0s[b], n = lens[b], off = offs[b];
@@ -5184,12 +5211,44 @@ static void q4_ple_apply_multi(
         }
     }
 
-    // Batched zero-RAM streaming pread/io_uring + projections + norms + gating across ALL total_n tokens!
-    Q4PleReadCtx rc = { rows, Q4.ple_emb, total_n, n_h, s->ple_head_dim, 0 };
-    if (total_n * n_h >= 16 && P.nt > 1) v2_parallel(q4_ple_read_task, &rc);
-    else q4_ple_read_task(0, 1, &rc);
-    if (atomic_load(&rc.io_err) != 0) Q4.last_io_error = atomic_load(&rc.io_err);
+    // Unified multi-slot PLE read: share bounded PLE cache, cross-request dedup & batched io_uring!
+    TriPiStreamStore *pstore = Q4.ple_store ? Q4.ple_store : Q4.stream_store;
+    if (pstore) {
+        const int total_rows = total_n * n_h;
+        const size_t rb = (size_t)s->ple_row_bytes;
+        const size_t need_bytes = (size_t)total_rows * rb;
+        uint8_t stack_raw[8192];
+        uint8_t *raw_all = (need_bytes <= sizeof(stack_raw)) ? stack_raw : (uint8_t *)malloc(need_bytes);
+        if (!raw_all) {
+            Q4.last_io_error = -ENOMEM;
+            free(rows);
+            return -ENOMEM;
+        }
+        (void)tripi_stream_ple_prefetch_chunk(pstore, rows, total_rows);
+        int frc = tripi_stream_ple_fetch_raw(pstore, rows, total_rows, raw_all);
+        if (frc == 0) {
+            Q4PleDeqCtx dc = { raw_all, Q4.ple_emb, total_rows, s->ple_head_dim, s->ple_type, rb, s->ple_scale };
+            if (total_rows >= 64 && P.nt > 1) v2_parallel(q4_ple_deq_task, &dc);
+            else q4_ple_deq_task(0, 1, &dc);
+        } else if (frc == -EINVAL) {
+            Q4PleReadCtx rc = { rows, Q4.ple_emb, total_n, n_h, s->ple_head_dim, 0 };
+            if (total_n * n_h >= 16 && P.nt > 1) v2_parallel(q4_ple_read_task, &rc);
+            else q4_ple_read_task(0, 1, &rc);
+            int rerr = atomic_load(&rc.io_err);
+            if (rerr != 0) Q4.last_io_error = rerr;
+        } else {
+            Q4.last_io_error = frc;
+        }
+        if (raw_all != stack_raw) free(raw_all);
+    } else {
+        Q4PleReadCtx rc = { rows, Q4.ple_emb, total_n, n_h, s->ple_head_dim, 0 };
+        if (total_n * n_h >= 16 && P.nt > 1) v2_parallel(q4_ple_read_task, &rc);
+        else q4_ple_read_task(0, 1, &rc);
+        int rerr = atomic_load(&rc.io_err);
+        if (rerr != 0) Q4.last_io_error = rerr;
+    }
     free(rows);
+    if (Q4.last_io_error != 0) return Q4.last_io_error;
 
     v2_linear_batch(L->ple_key_w, L->t_ple_key, D, H, total_n, Q4.ple_emb, Q4.ple_key, D);
     v2_linear_batch(L->ple_val_w, L->t_ple_val, H, H, total_n, Q4.ple_emb, Q4.ple_val, H);
@@ -5230,6 +5289,7 @@ static void q4_ple_apply_multi(
         if (P.nt > 1) v2_parallel(q4_ple_conv_task, &pcc);
         else q4_ple_conv_task(0, 1, &pcc);
     }
+    return 0;
 }
 
 typedef struct {
@@ -5779,7 +5839,8 @@ int tripi_v2_q4_batch_forward(
         }
         const TriPiQ4Layer *L = &Q4.layers[l];
         if (L->is_ple) {
-            q4_ple_apply_multi(L, Q4.X_buf, B, slot_ids, pos0s, offs, lens, total_n, spec_cap);
+            int ple_rc = q4_ple_apply_multi(L, Q4.X_buf, B, slot_ids, pos0s, offs, lens, total_n, spec_cap);
+            if (ple_rc != 0) return ple_rc;
         }
 
         const uint8_t *adi = q4_use_pf(pf_m, L->hc_attn_di_pf, L->t_hc_attn_di_pf) ? L->hc_attn_di_pf : L->hc_attn_di;

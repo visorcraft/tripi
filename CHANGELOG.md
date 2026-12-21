@@ -2,6 +2,18 @@
 
 All notable changes to TriPi are documented in this file.
 
+## v1.12.0
+
+### Added
+- **Completion-Driven Streamed MoE `M=1` Execution & Obsolete Prefetch Expiration (`csrc/tripi_stream.{h,c}`, `csrc/tripi_gptoss.inc`, `csrc/tripi_v2.c`, `csrc/tripi_qwen4.inc`):** Added `tripi_stream_wait_next()` so each missed NVMe-streamed MoE expert executes as soon as its individual slot finishes instead of waiting on a full batch barrier, while preserving bit-exact ascending router-rank FP32 reduction (`32/32` bit-exact parity verified on CIX P1 for `Qwen4-35B-A3B` plain & MTP and `Qwen3.8-Flash-Next`) and the `312`-byte `TriPiStreamStats` ABI. Added `tripi_stream_expire_prefetch()` to drop obsolete unsubmitted queued speculative reads once exact routing for a layer is known without cancelling in-flight `O_DIRECT` I/O.
+- **Byte-Bounded Async Disk Checkpoints & Causal Prefix Index (`csrc/tripi_scheduler.c`, `tests/host/test_sched_unit.c`):** Offloaded disk checkpoint SHA-256 hashing, atomic write, `fsync()`, and rename onto a `512 MiB` byte-bounded background worker thread; added an in-memory strictly causal longest-complete-prefix `DiskCkptIndex` (prefix-only, never suffix reuse), save-in-flight coherence, and submit-time async disk pre-read + SHA-256 verification with `req_gen` stale discard on cancel.
+- **Ideogram 4 Zero-Copy `mmap` Borrow & `MADV_WILLNEED` Lookahead (`csrc/tripi_ideogram4.c`):** Added alignment-checked `borrowed_weight` support (`i4_load_linear_from_archive_ex`) for the 36-block / 13-tap Qwen3-VL-8B streaming text encoder (eliminating ~4.2 GB of per-block `malloc`/`memcpy`/`free` churn) plus page-aligned next-block `MADV_WILLNEED` lookahead, reducing CIX P1 `text_and_load_ms` by `-14.1%` (`25721.32 -> 22104.66 ms`) and peak RAM `hwm_mib` by `-506 MiB` (`12433.0 -> 11927.1 MiB`) with exact `png_bytes=196947` parity.
+
+### Fixed
+- **Hardened PLE `io_uring` Wave Loop & Unified Multi-Slot Qwen4 PLE (`csrc/tripi_stream.c`, `csrc/tripi_qwen4.inc`):** Guarded `io_uring_get_sqe()` NULL returns, checked partial/error `io_uring_submit()`, retried `-EINTR` on submit/wait, bounds-checked CQE indices, advanced waves by `n_sqe`, and tore down/reset the persistent ring on uncertain submission/completion errors. Unified multi-slot `q4_ple_apply_multi()` with `tripi_stream_ple_prefetch_chunk()` + `tripi_stream_ple_fetch_raw()` + `q4_ple_deq_task()` with explicit error propagation through `tripi_v2_q4_batch_forward()`.
+
+---
+
 ## v1.11.4
 
 ### Added
