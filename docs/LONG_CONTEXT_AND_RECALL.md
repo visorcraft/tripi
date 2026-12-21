@@ -2,7 +2,7 @@
 
 [TriPi documentation](../README.md)
 
-TriPi keeps attention memory fixed as the session grows. The default `W_global=2048, S=64` reserves 64 positions for the start of the prompt and keeps recent tokens in the remaining slots. Cortex-A520 cores retrieve older passages with MongrelDB v0.70.4 using native C corpus-IDF weighting, canonical coordinate span stitching, salient sentence distillation, and budgeted multi-hop planning. For global word-frequency and occurrence-count questions that sparse top-k retrieval alone cannot solve, TriPi also provides an explicit opt-in single-pass A520 lexical statistics engine (`enable_corpus_stats=True`, off by default).
+TriPi keeps attention memory fixed as the session grows. The default `W_global=2048, S=64` reserves 64 positions for the start of the prompt and keeps recent tokens in the remaining slots. Cortex-A520 cores retrieve older passages with MongrelDB v0.70.4 using native C corpus-IDF weighting, canonical coordinate span stitching with post-stitch retrieval rank & corroboration restoration (`best_rank`, `hit_count`), strict rank-weighted token-budgeted distillation (`tripi_recall_compute_budget()` / `tripi_recall_pack_user_turn()` verified against `min(tmax, effective_context_window)` so recall never triggers HTTP 400 overflows), and budgeted multi-hop planning. For global word-frequency and occurrence-count questions that sparse top-k retrieval alone cannot solve, TriPi also provides an explicit opt-in single-pass A520 lexical statistics engine (`enable_corpus_stats=True`, off by default), and `scripts/run_agent_gauntlet.sh --recall-eval` provides reproducible retrieval-quality evaluation.
 
 ## Where the 19.12 MiB goes
 

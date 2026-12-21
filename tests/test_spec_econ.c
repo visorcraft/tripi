@@ -9,6 +9,7 @@
  * The controller is host-independent: this file can also be linked with a main() that simply returns
  * test_spec_econ() to run the same checks off the board.
  */
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -599,6 +600,301 @@ static int spec_econ_adaptive_regime_shift(void) {
     return 0;
 }
 
+/* (xiii) Patch 6: a=0 / a=1 boundaries, right-censored trials (first rejection, partial, full),
+ * shared acceptance across widths, and smoothed Beta-prior alpha_upper parking guard. */
+static int spec_econ_censored_acceptance(void) {
+    /* Expected tokens E_k(a) iterative geometric sum boundaries */
+    EXPECT(fabs(tripi_spec_econ_expected_tok(0, 0.0) - 1.0) < 1e-12, "(xiii) E_0(0) == 1");
+    EXPECT(fabs(tripi_spec_econ_expected_tok(4, 0.0) - 1.0) < 1e-12, "(xiii) E_4(0) == 1");
+    EXPECT(fabs(tripi_spec_econ_expected_tok(4, 1.0) - 5.0) < 1e-12, "(xiii) E_4(1) == 5");
+    EXPECT(fabs(tripi_spec_econ_expected_tok(3, 0.5) - 1.875) < 1e-12, "(xiii) E_3(0.5) == 1.875");
+
+    TriPiSpecEcon e;
+    const int cands[] = { 0, 1, 2, 3 };
+    tripi_spec_econ_init_widths(&e, cands, 4, 2);
+    e.warmup = 0;
+
+    /* First rejection at k=3: s=0 -> t=1 (right-censored!) */
+    tripi_spec_econ_note_width_pass_ex(&e, 3, 20.0, 1, 0, TRIPI_SPEC_PASS_STEADY);
+    EXPECT(fabs(e.req_hits - 0.0) < 1e-12, "(xiii) first rejection hits=0 (got %.6f)", e.req_hits);
+    EXPECT(fabs(e.req_trials - 1.0) < 1e-12, "(xiii) first rejection trials=1 (got %.6f)", e.req_trials);
+    EXPECT(fabs(tripi_spec_econ_acc_hat(&e) - 0.0) < 1e-12, "(xiii) a_hat == 0 after first rejection");
+    /* Smoothed Beta(1,1) 1-SE upper bound avoids a=0 -> SE=0 lock-in */
+    double u1 = tripi_spec_econ_acc_upper(&e);
+    EXPECT(u1 > 0.5 && u1 < 0.7, "(xiii) alpha_upper avoids a=0 lock-in (got %.4f)", u1);
+
+    /* Partial acceptance at k=3: s=1 -> t=2 */
+    tripi_spec_econ_init_widths(&e, cands, 4, 2);
+    e.warmup = 0;
+    tripi_spec_econ_note_width_pass_ex(&e, 3, 20.0, 2, 1, TRIPI_SPEC_PASS_STEADY);
+    EXPECT(fabs(e.req_hits - 1.0) < 1e-12 && fabs(e.req_trials - 2.0) < 1e-12,
+           "(xiii) partial acceptance s=1,k=3 -> t=2 (got %.3f/%.3f)", e.req_hits, e.req_trials);
+
+    /* Full acceptance at k=3: s=3 -> t=3 (no miss trial!) */
+    tripi_spec_econ_init_widths(&e, cands, 4, 2);
+    e.warmup = 0;
+    tripi_spec_econ_note_width_pass_ex(&e, 3, 20.0, 4, 3, TRIPI_SPEC_PASS_STEADY);
+    EXPECT(fabs(e.req_hits - 3.0) < 1e-12 && fabs(e.req_trials - 3.0) < 1e-12,
+           "(xiii) full acceptance s=3,k=3 -> t=3 (got %.3f/%.3f)", e.req_hits, e.req_trials);
+    EXPECT(fabs(tripi_spec_econ_acc_hat(&e) - 1.0) < 1e-12, "(xiii) a_hat == 1.0 on full accept");
+
+    /* Shared acceptance across widths: k=1..3 have fixed costs, active=k=1.
+     * Observing high acceptance on k=1 raises shared a_hat -> E_3(a_hat)/cost_3 beats k=1 without re-probing k=3! */
+    tripi_spec_econ_init_widths(&e, cands, 4, 1);
+    e.warmup = 0;
+    e.calib_idx = e.n_cands;
+    e.cands[0].ema_ms = 10.0; e.cands[0].samples = 2; e.ema_plain_ms = 10.0;
+    e.cands[1].ema_ms = 12.0; e.cands[1].samples = 2; /* at a=1: 2/12 = 0.167 */
+    e.cands[2].ema_ms = 16.0; e.cands[2].samples = 2; /* at a=1: 3/16 = 0.1875 */
+    e.cands[3].ema_ms = 18.0; e.cands[3].samples = 2; /* at a=1: 4/18 = 0.222 */
+    e.active_idx = 1;
+    for (int i = 0; i < 10; i++) {
+        tripi_spec_econ_note_width_pass_ex(&e, 1, 12.0, 2, 1, TRIPI_SPEC_PASS_STEADY);
+    }
+    EXPECT(tripi_spec_econ_active_k(&e) == 3,
+           "(xiii) shared acceptance across widths switches k=1 -> k=3 (got %d)", tripi_spec_econ_active_k(&e));
+    printf("    [spec-econ] censored acceptance: a=0/a=1, right-censored trials, alpha_upper=%.3f, shared switch -> k=3\n", u1);
+    return 0;
+}
+
+/* (xiv) Patch 5: explicit pass classification — TRANSITION exclusion in both directions & TRUNCATED exclusion. */
+static int spec_econ_transitions_and_truncated(void) {
+    TriPiSpecEcon e;
+    const int cands[] = { 0, 1, 2 };
+    tripi_spec_econ_init_widths(&e, cands, 3, 2);
+
+    /* Warmup pass (cold 500ms) must be excluded from cost and acceptance */
+    TriPiSpecPassKind pk = TRIPI_SPEC_PASS_STEADY;
+    int k = tripi_spec_econ_select_k_ex(&e, &pk);
+    EXPECT(pk == TRIPI_SPEC_PASS_WARMUP && k == 2, "(xiv) first pass is WARMUP on initial_k=2");
+    tripi_spec_econ_note_width_pass_ex(&e, k, 500.0, 1, 0, pk);
+    EXPECT(e.cands[2].samples == 0 && e.req_trials == 0.0, "(xiv) WARMUP excluded from cost and acceptance");
+
+    /* Calibration k=0: first plain pass after spec has n_pend_aux>0 -> TRANSITION (999ms) */
+    k = tripi_spec_econ_select_k_ex(&e, &pk);
+    EXPECT(k == 0 && pk == TRIPI_SPEC_PASS_PROBE, "(xiv) calib selects k=0");
+    tripi_spec_econ_note_width_pass_ex(&e, 0, 999.0, 1, 0, TRIPI_SPEC_PASS_TRANSITION);
+    EXPECT(e.cands[0].samples == 0 && e.ema_plain_ms == 0.0 && e.calib_idx == 0,
+           "(xiv) k=0 TRANSITION excluded from cost and holds calib_idx=0");
+
+    /* Steady k=0 plain pass (10ms) prices k=0 and advances calib_idx to 1 */
+    k = tripi_spec_econ_select_k_ex(&e, &pk);
+    EXPECT(k == 0 && pk == TRIPI_SPEC_PASS_PROBE, "(xiv) calib retries k=0 after TRANSITION");
+    tripi_spec_econ_note_width_pass_ex(&e, 0, 10.0, 1, 0, pk);
+    EXPECT(e.cands[0].samples == 1 && fabs(e.cands[0].ema_ms - 10.0) < 1e-9 && e.calib_idx == 1,
+           "(xiv) steady k=0 priced at 10ms and advanced to calib_idx=1");
+
+    /* Calibration k=1 (2-round probe): round 1 after run_plain is TRANSITION (999ms) -> cost excluded,
+     * acceptance updated, calib_rem decrements 2 -> 1; round 2 is PROBE (14ms) -> prices steady cost! */
+    k = tripi_spec_econ_select_k_ex(&e, &pk);
+    EXPECT(k == 1 && pk == TRIPI_SPEC_PASS_PROBE, "(xiv) calib selects k=1 round 1");
+    tripi_spec_econ_note_width_pass_ex(&e, 1, 999.0, 2, 1, TRIPI_SPEC_PASS_TRANSITION);
+    EXPECT(e.cands[1].samples == 0 && e.calib_idx == 1 && e.calib_rem == 1 && e.req_hits > 0.0,
+           "(xiv) k=1 TRANSITION excluded from cost, updated acceptance, decremented calib_rem");
+
+    k = tripi_spec_econ_select_k_ex(&e, &pk);
+    EXPECT(k == 1 && pk == TRIPI_SPEC_PASS_PROBE, "(xiv) calib selects k=1 round 2");
+    tripi_spec_econ_note_width_pass_ex(&e, 1, 14.0, 2, 1, pk);
+    EXPECT(e.cands[1].samples == 1 && fabs(e.cands[1].ema_ms - 14.0) < 1e-9 && e.calib_idx == 2,
+           "(xiv) k=1 round 2 priced steady cost 14ms cleanly without 999ms contamination");
+
+    /* TRUNCATED pass on k=2 (888ms) must not touch cost, acceptance, or calib_rem */
+    double prev_trials = e.req_trials;
+    tripi_spec_econ_note_width_pass_ex(&e, 2, 888.0, 1, 0, TRIPI_SPEC_PASS_TRUNCATED);
+    EXPECT(e.cands[2].samples == 0 && e.calib_idx == 2 && fabs(e.req_trials - prev_trials) < 1e-12,
+           "(xiv) TRUNCATED excluded from cost, acceptance, and calib progress");
+
+    printf("    [spec-econ] transitions & truncated: both directions excluded, 2-round probe priced cleanly\n");
+    return 0;
+}
+
+/* (xv) Patch 5: 100/106/110 global-argmax-first hysteresis test. */
+static int spec_econ_hysteresis_100_106_110(void) {
+    TriPiSpecEcon e;
+    const int cands[] = { 0, 1, 2, 3 };
+    tripi_spec_econ_init_widths(&e, cands, 4, 1);
+    e.warmup = 0;
+    e.calib_idx = e.n_cands;
+    e.active_idx = 1; /* k=1 active at 100 tok/ms */
+    e.steps_since_switch = TRIPI_SPEC_ECON_ADAPT_MIN_HOLD;
+    /* Set a_hat = 1.0 (E_1=2, E_2=3, E_3=4) */
+    e.req_hits = 10.0;
+    e.req_trials = 10.0;
+    /* k=0: 50 tok/ms, k=1: 100 tok/ms, k=2: 106 tok/ms, k=3: 110 tok/ms */
+    e.cands[0].ema_ms = 1.0 / 50.0;  e.cands[0].samples = 4; e.ema_plain_ms = 1.0 / 50.0;
+    e.cands[1].ema_ms = 2.0 / 100.0; e.cands[1].samples = 4;
+    e.cands[2].ema_ms = 3.0 / 106.0; e.cands[2].samples = 4;
+    e.cands[3].ema_ms = 4.0 / 110.0; e.cands[3].samples = 4;
+
+    /* One steady pass on active k=1 triggers switch check: must pick global argmax k=3 (110), NOT k=2 (106)! */
+    tripi_spec_econ_note_width_pass_ex(&e, 1, 2.0 / 100.0, 2, 1, TRIPI_SPEC_PASS_STEADY);
+    EXPECT(tripi_spec_econ_active_k(&e) == 3,
+           "(xv) 100/106/110 hysteresis must pick global argmax k=3 (110), got k=%d",
+           tripi_spec_econ_active_k(&e));
+    printf("    [spec-econ] hysteresis 100/106/110: global argmax selected k=3 (110)\n");
+    return 0;
+}
+
+/* (xvi) Patch 5: bounded PLD calibration-opportunity cap prevents calibration starvation. */
+static int spec_econ_pld_starvation_cap(void) {
+    TriPiSpecEcon e;
+    const int cands[] = { 0, 1, 2 };
+    tripi_spec_econ_init_widths(&e, cands, 3, 2);
+    /* Consume warmup */
+    (void)tripi_spec_econ_select_k(&e);
+    tripi_spec_econ_note_width_pass_ex(&e, 2, 20.0, 3, 2, TRIPI_SPEC_PASS_WARMUP);
+    /* Price k=0 */
+    EXPECT(tripi_spec_econ_select_k(&e) == 0, "(xvi) calib k=0");
+    tripi_spec_econ_note_width_pass_ex(&e, 0, 10.0, 1, 0, TRIPI_SPEC_PASS_PROBE);
+    /* Now calibrating k=1 under 100% PLD hits */
+    int allowed = 0;
+    while (tripi_spec_econ_allow_pld(&e)) {
+        tripi_spec_econ_note_pld_skip(&e);
+        allowed++;
+        EXPECT(allowed <= (int)TRIPI_SPEC_ECON_PLD_CALIB_SKIP_CAP + 2, "(xvi) PLD cap did not trip");
+    }
+    EXPECT(allowed == (int)TRIPI_SPEC_ECON_PLD_CALIB_SKIP_CAP,
+           "(xvi) PLD allowed %d skips before forcing calibration (want %u)",
+           allowed, TRIPI_SPEC_ECON_PLD_CALIB_SKIP_CAP);
+    /* Once calibration step runs, pld_calib_skips resets and PLD is allowed again */
+    EXPECT(tripi_spec_econ_select_k(&e) == 1, "(xvi) forced calibration selects k=1");
+    tripi_spec_econ_note_width_pass_ex(&e, 1, 14.0, 2, 1, TRIPI_SPEC_PASS_PROBE);
+    EXPECT(tripi_spec_econ_allow_pld(&e) == true, "(xvi) PLD re-enabled after calibration step");
+    printf("    [spec-econ] PLD starvation cap: tripped after %d skips and reset on calib\n", allowed);
+    return 0;
+}
+
+/* (xvii) Patch 7: persisted cost reuse, skipping already-priced widths, and key invalidation. */
+static int spec_econ_prior_persistence(void) {
+    TriPiSpecEconPrior prior;
+    tripi_spec_econ_prior_reset(&prior);
+    const TriPiSpecEconPriorKey key1 = {
+        .strategy_kind = 1, .backend_flags = 0x3u, .has_stream = 0,
+        .draft_vocab = 32000, .dec_threads = 8, .lora_active = 0
+    };
+    const int cands[] = { 0, 1, 2, 3 };
+
+    /* Request 1 learns costs where k=2 clearly wins (20ms / 3tok vs k=0 10ms, k=1 16ms, k=3 32ms) */
+    TriPiSpecEcon e1;
+    tripi_spec_econ_init_widths(&e1, cands, 4, 3);
+    for (int step = 0; step < 25; step++) {
+        int k = tripi_spec_econ_select_k(&e1);
+        double ms = (k == 0) ? 10.0 : ((k == 1) ? 16.0 : ((k == 2) ? 20.0 : 32.0));
+        int tok = (k == 0) ? 1 : ((k == 1) ? 2 : 3);
+        tripi_spec_econ_note_width_pass(&e1, k, ms, tok);
+    }
+    EXPECT(tripi_spec_econ_active_k(&e1) == 2, "(xvii) req1 converges to k=2");
+    tripi_spec_econ_commit_to_prior(&prior, &key1, &e1);
+    EXPECT(prior.valid && prior.requests_committed == 1, "(xvii) prior committed");
+
+    /* Request 2 with SAME key: skips calibration and starts directly on k=2! */
+    TriPiSpecEcon e2;
+    tripi_spec_econ_init_widths(&e2, cands, 4, 3);
+    EXPECT(tripi_spec_econ_seed_from_prior(&e2, &prior, &key1) == true, "(xvii) compatible key seeds");
+    EXPECT(e2.calib_idx == e2.n_cands, "(xvii) all widths already priced -> calibration skipped");
+    EXPECT(tripi_spec_econ_active_k(&e2) == 2, "(xvii) seeded active width is k=2 (got %d)", tripi_spec_econ_active_k(&e2));
+
+    /* Request 3 with CHANGED key (each field triggers invalidation): must NOT seed! */
+    for (int field = 0; field < 6; field++) {
+        TriPiSpecEconPriorKey bad = key1;
+        if (field == 0) bad.strategy_kind = 2;
+        if (field == 1) bad.backend_flags ^= 0x1u;
+        if (field == 2) bad.has_stream = 1;
+        if (field == 3) bad.draft_vocab = 16000;
+        if (field == 4) bad.dec_threads = 4;
+        if (field == 5) bad.lora_active = 1;
+        TriPiSpecEcon e3;
+        tripi_spec_econ_init_widths(&e3, cands, 4, 3);
+        EXPECT(tripi_spec_econ_seed_from_prior(&e3, &prior, &bad) == false,
+               "(xvii) mismatched key field %d must not seed", field);
+        EXPECT(e3.calib_idx == 0, "(xvii) mismatched key field %d keeps full calibration", field);
+    }
+    printf("    [spec-econ] prior persistence: compatible reuse skips calib, all 6 key fields invalidate\n");
+    return 0;
+}
+
+/* (xviii) Patch 5/6: sustained cost increase & recovery, asymmetric EMA, re-probe preservation, and NaN/Inf guards. */
+static int spec_econ_cost_shift_and_guards(void) {
+    /* 1. Sustained cost increase on k=2 forces switch to k=1; later cost recovery switches back to k=2 */
+    for (int asym = 0; asym <= 1; asym++) {
+        TriPiSpecEcon e;
+        const int cands[] = { 0, 1, 2 };
+        tripi_spec_econ_init_widths(&e, cands, 3, 2);
+        tripi_spec_econ_set_asym_ema(&e, asym != 0);
+        for (int step = 0; step < 25; step++) {
+            int k = tripi_spec_econ_select_k(&e);
+            double ms = (k == 0) ? 10.0 : ((k == 1) ? 15.0 : 18.0); /* k=2: 3/18=0.167 > k=1: 2/15=0.133 */
+            int tok = k + 1;
+            tripi_spec_econ_note_width_pass(&e, k, ms, tok);
+        }
+        EXPECT(tripi_spec_econ_active_k(&e) == 2, "(xviii) initial k=2 (asym=%d)", asym);
+        /* Sustained cost increase on k=2: 18ms -> 30ms (3/30=0.100 < k=1 2/15=0.133) */
+        for (int step = 0; step < 30; step++) {
+            int k = tripi_spec_econ_select_k(&e);
+            double ms = (k == 0) ? 10.0 : ((k == 1) ? 15.0 : 30.0);
+            int tok = k + 1;
+            tripi_spec_econ_note_width_pass(&e, k, ms, tok);
+        }
+        EXPECT(tripi_spec_econ_active_k(&e) == 1,
+               "(xviii) sustained cost increase switches k=2 -> k=1 (asym=%d, got %d)",
+               asym, tripi_spec_econ_active_k(&e));
+        /* Recovery: k=2 drops back to 18ms -> periodic re-probe recovers k=2 */
+        for (int step = 0; step < 200; step++) {
+            int k = tripi_spec_econ_select_k(&e);
+            double ms = (k == 0) ? 10.0 : ((k == 1) ? 15.0 : 18.0);
+            int tok = k + 1;
+            tripi_spec_econ_note_width_pass(&e, k, ms, tok);
+        }
+        EXPECT(tripi_spec_econ_active_k(&e) == 2,
+               "(xviii) cost recovery re-probes back to k=2 (asym=%d, got %d)",
+               asym, tripi_spec_econ_active_k(&e));
+    }
+
+    /* 2. Re-probe preserves existing cost_ms if interrupted (no eligible observation) */
+    {
+        TriPiSpecEcon e;
+        const int cands[] = { 0, 1, 2 };
+        tripi_spec_econ_init_widths(&e, cands, 3, 2);
+        e.warmup = 0;
+        e.calib_idx = e.n_cands;
+        e.active_idx = 2;
+        e.cands[0].ema_ms = 10.0; e.cands[0].samples = 2;
+        e.cands[1].ema_ms = 15.0; e.cands[1].samples = 2;
+        e.cands[2].ema_ms = 18.0; e.cands[2].samples = 2;
+        e.steps_since_switch = TRIPI_SPEC_ECON_ADAPT_MIN_HOLD;
+        e.steps_since_reprobe = e.reprobe_interval;
+        e.probe_rr = 1;
+        int pk_w = tripi_spec_econ_select_k(&e);
+        EXPECT(pk_w == 1 && e.probe_idx == 1, "(xviii) re-probe starts on k=1");
+        EXPECT(fabs(e.cands[1].ema_ms - 15.0) < 1e-9 && e.cands[1].samples == 2,
+               "(xviii) re-probe start must NOT zero existing cost_ms/samples!");
+    }
+
+    /* 3. NaN / Inf / -Inf / 0.0 / negative elapsed time guards */
+    {
+        TriPiSpecEcon e;
+        const int cands[] = { 0, 1, 2 };
+        tripi_spec_econ_init_widths(&e, cands, 3, 2);
+        e.warmup = 0;
+        e.calib_idx = e.n_cands;
+        e.cands[0].ema_ms = 10.0; e.cands[0].samples = 2; e.ema_plain_ms = 10.0;
+        e.cands[1].ema_ms = 14.0; e.cands[1].samples = 2;
+        e.cands[2].ema_ms = 18.0; e.cands[2].samples = 2;
+        double bad_vals[] = { NAN, INFINITY, -INFINITY, 0.0, -5.0 };
+        for (size_t i = 0; i < sizeof(bad_vals) / sizeof(bad_vals[0]); i++) {
+            tripi_spec_econ_note_plain(&e, bad_vals[i]);
+            (void)tripi_spec_econ_note_pass(&e, bad_vals[i], 2);
+            tripi_spec_econ_note_width_pass_ex(&e, 2, bad_vals[i], 3, 2, TRIPI_SPEC_PASS_STEADY);
+        }
+        EXPECT(fabs(e.ema_plain_ms - 10.0) < 1e-9, "(xviii) invalid elapsed time must not corrupt ema_plain_ms");
+        EXPECT(fabs(e.cands[2].ema_ms - 18.0) < 1e-9 && e.cands[2].samples == 2,
+               "(xviii) invalid elapsed time must not corrupt arm ema_ms");
+        EXPECT(isfinite(e.ema_spec_tok_ms) && isfinite(e.ema_spec_ms), "(xviii) EWMAs remain finite");
+    }
+    printf("    [spec-econ] cost shift (sym/asym), re-probe preservation, and NaN/Inf/<=0 guards PASS\n");
+    return 0;
+}
+
 int test_spec_econ(void) {
     EXPECT(spec_econ_loss() == 0, "(i) losing strategy (20%% slower): LOSS -> window -> off with growing spacing");
     EXPECT(spec_econ_win() == 0, "(ii) winning strategy (20%% faster): never skips, never off");
@@ -618,6 +914,12 @@ int test_spec_econ(void) {
     EXPECT(tripi_spec_eagle3_stream_cap_k(2, 1, 2) == 1, "(xii) streamed Eagle3 remaps explicit k=2 to k=1");
     EXPECT(tripi_spec_eagle3_stream_cap_k(4, 1, 3) == 3, "(xii) streamed Eagle3 honors explicit k=3 override");
     printf("    [spec-econ] streamed Eagle3 cap: k=2 remapped to k=1, non-streamed unchanged\n");
+    EXPECT(spec_econ_censored_acceptance() == 0, "(xiii) censored acceptance & alpha_upper parking guard");
+    EXPECT(spec_econ_transitions_and_truncated() == 0, "(xiv) TRANSITION & TRUNCATED pass exclusion");
+    EXPECT(spec_econ_hysteresis_100_106_110() == 0, "(xv) 100/106/110 global-argmax-first hysteresis");
+    EXPECT(spec_econ_pld_starvation_cap() == 0, "(xvi) bounded PLD calibration-opportunity cap");
+    EXPECT(spec_econ_prior_persistence() == 0, "(xvii) persisted cost reuse & key invalidation");
+    EXPECT(spec_econ_cost_shift_and_guards() == 0, "(xviii) sustained cost shift/recovery, re-probe preservation & NaN/Inf guards");
     return 0;
 }
 

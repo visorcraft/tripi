@@ -3862,8 +3862,9 @@ typedef struct {
     int             gdn_spec_active;      // 1 when gdn_state is immutable committed & verify writes gdn_snap
     int             gdn_spec_written;     // 1 once verify wrote speculative state into gdn_snap
     int             in_verify;            // 1 while inside verify_batch (CPU or hetero)
-    int             next_verify_keep_rows;// caller-requested keep_rows for next verify_batch (0 = full)
+    int             next_verify_keep_rows;// caller-requested keep_rows for next verify_batch (0 = full, <0 = exact replay)
     int             spec_keep_rows;       // active keep_rows inside verify_batch (0 = full)
+    int             spec_exact_replay;    // 1 during exact replay verify pass (keeps approx pruning disabled)
     int             spec_capture;         // 1 during verify_batch (M<=spec_cap) to record recurrent inputs
     int             spec_cap;             // allocated rows in spec_conv_in / spec_gdn_* (16, 32, or 64)
     float         **spec_conv_in;         // [nl][spec_cap * (gdn_c or 3*H)]
@@ -4075,6 +4076,9 @@ static void v2_moe_free_spec_and_snap(int n_slots) {
     M.gdn_spec_written = 0;
     M.in_verify = 0;
     M.spec_capture = 0;
+    M.next_verify_keep_rows = 0;
+    M.spec_keep_rows = 0;
+    M.spec_exact_replay = 0;
 }
 
 static void v2_loopres_free_buffers(void) {
@@ -5400,6 +5404,9 @@ void tripi_v2_moe_reset_kv(void) {
     M.gdn_spec_written = 0;
     M.in_verify = 0;
     M.spec_capture = 0;
+    M.next_verify_keep_rows = 0;
+    M.spec_keep_rows = 0;
+    M.spec_exact_replay = 0;
     const int nl_mem = v2_moe_nl_mem();
     const int gdn_c = (M.spec.gdn_nv > 0) ? (2 * M.spec.gdn_nk * M.spec.gdn_dk + M.spec.gdn_nv * M.spec.gdn_dv) : 0;
     for (int l = 0; l < nl_mem; l++) {
@@ -8889,6 +8896,7 @@ static void v2_moe_run_single_layer(
         (void)tripi_spec_moe_skip_tail_strided(n, TOPK, TOPK, M.spec_keep_rows, top_ids, top_wts);
     }
     if (M.in_verify && M_STREAM_STORE && !L->wgate_exps && n >= 2 &&
+        tripi_spec_moe_prune_allowed(M.spec_keep_rows, tripi_spec_moe_mask_enabled(), M.spec_exact_replay) &&
         tripi_moe_prune_mode_from_env() != TRIPI_MOE_PRUNE_OFF) {
         TriPiMoePruneConfig pcfg = tripi_moe_prune_config_from_env(TOPK);
         (void)tripi_moe_prune_strided(n, TOPK, TOPK, s->NE, top_ids, top_wts, &pcfg, NULL);
@@ -9750,6 +9758,9 @@ int tripi_v2_moe_set_spec_capture(int enable, int M_tok) {
     if (!enable) {
         M.spec_capture = 0;
         M.in_verify = 0;
+        M.next_verify_keep_rows = 0;
+        M.spec_keep_rows = 0;
+        M.spec_exact_replay = 0;
         return 0;
     }
     if (enable == 2) {
@@ -11335,6 +11346,9 @@ void tripi_v2_moe_snapshot_state(void) {
     }
     M.gdn_spec_active = 1;
     M.gdn_spec_written = 0;
+    M.next_verify_keep_rows = 0;
+    M.spec_keep_rows = 0;
+    M.spec_exact_replay = 0;
 }
 
 void tripi_v2_moe_restore_state(void) {
@@ -11360,6 +11374,9 @@ void tripi_v2_moe_restore_state(void) {
         }
     }
     M.gdn_spec_written = 0;
+    M.next_verify_keep_rows = 0;
+    M.spec_keep_rows = 0;
+    M.spec_exact_replay = 0;
 }
 
 typedef struct {
@@ -11410,7 +11427,13 @@ static void v2_gdn_state_replay_task(int tid, int nt, void *p) {
 
 void tripi_v2_moe_set_next_verify_keep_rows(int keep_rows) {
     if (!M.active) return;
-    M.next_verify_keep_rows = (keep_rows >= 2) ? keep_rows : 0;
+    if (keep_rows >= 2) {
+        M.next_verify_keep_rows = keep_rows;
+    } else if (keep_rows < 0) {
+        M.next_verify_keep_rows = TRIPI_SPEC_MOE_KEEP_EXACT_REPLAY;
+    } else {
+        M.next_verify_keep_rows = 0;
+    }
 }
 
 void tripi_v2_moe_verify_batch(const int32_t *ids, int M_tok, int pos0,
@@ -11418,8 +11441,9 @@ void tripi_v2_moe_verify_batch(const int32_t *ids, int M_tok, int pos0,
     const TriPiMoeSpec *s = &M.spec;
     int req_keep = M.next_verify_keep_rows;
     M.next_verify_keep_rows = 0;
-    if (M_tok <= 0) {
+    if (!M.active || M_tok <= 0) {
         M.spec_keep_rows = 0;
+        M.spec_exact_replay = 0;
         return;
     }
     if (M_tok > M.max_pf) M_tok = M.max_pf;
@@ -11427,15 +11451,18 @@ void tripi_v2_moe_verify_batch(const int32_t *ids, int M_tok, int pos0,
     if (sc_rc < 0) {
         M_STREAM_LAST_ERR = -12;
         M.spec_keep_rows = 0;
+        M.spec_exact_replay = 0;
         return;
     }
     M.spec_capture = (sc_rc > 0) ? 1 : 0;
     M.in_verify = 1;
-    M.spec_keep_rows = (req_keep >= 2 && req_keep < M_tok) ? req_keep : 0;
+    M.spec_exact_replay = (req_keep < 0) ? 1 : 0;
+    M.spec_keep_rows = (s->NE > 0 && req_keep >= 2 && req_keep < M_tok) ? req_keep : 0;
     double t_vb0 = v2_now_ms();
     v2_moe_forward_chunk(ids, M_tok, pos0);
     M.prof.verify_body_s += (v2_now_ms() - t_vb0) * 1e-3;
     M.spec_keep_rows = 0;
+    M.spec_exact_replay = 0;
     M.in_verify = 0;
     M.spec_capture = 0;
     if (M_STREAM_LAST_ERR != 0) {

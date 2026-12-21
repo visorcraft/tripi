@@ -945,12 +945,27 @@ typedef struct {
 } HitRef;
 
 static int cmp_hit_coord(const void *a, const void *b) {
-    const TriPiRecallHit *ha = ((const HitRef *)a)->hit;
-    const TriPiRecallHit *hb = ((const HitRef *)b)->hit;
+    const HitRef *ra = (const HitRef *)a;
+    const HitRef *rb = (const HitRef *)b;
+    const TriPiRecallHit *ha = ra->hit;
+    const TriPiRecallHit *hb = rb->hit;
     int dc = strcmp(ha->doc_id, hb->doc_id);
     if (dc != 0) return dc;
     if (ha->src_byte_start != hb->src_byte_start) return (ha->src_byte_start < hb->src_byte_start) ? -1 : 1;
-    return (ha->pos_start < hb->pos_start) ? -1 : ((ha->pos_start > hb->pos_start) ? 1 : 0);
+    if (ha->pos_start != hb->pos_start) return (ha->pos_start < hb->pos_start) ? -1 : 1;
+    return (ra->orig_idx < rb->orig_idx) ? -1 : ((ra->orig_idx > rb->orig_idx) ? 1 : 0);
+}
+
+static int cmp_span_rank(const void *a, const void *b) {
+    const TriPiRecallSpan *sa = (const TriPiRecallSpan *)a;
+    const TriPiRecallSpan *sb = (const TriPiRecallSpan *)b;
+    if (sa->best_rank != sb->best_rank) return (sa->best_rank < sb->best_rank) ? -1 : 1;
+    if (sa->idf_score != sb->idf_score) return (sa->idf_score > sb->idf_score) ? -1 : 1;
+    if (sa->hit_count != sb->hit_count) return (sa->hit_count > sb->hit_count) ? -1 : 1;
+    int dc = strcmp(sa->doc_id, sb->doc_id);
+    if (dc != 0) return dc;
+    if (sa->src_byte_start != sb->src_byte_start) return (sa->src_byte_start < sb->src_byte_start) ? -1 : 1;
+    return (sa->pos_start < sb->pos_start) ? -1 : ((sa->pos_start > sb->pos_start) ? 1 : 0);
 }
 
 static bool mem_contains_ci(const char *hay, size_t hlen, const char *ndl, size_t nlen) {
@@ -1053,6 +1068,8 @@ int tripi_recall_stitch_and_distill(
             if (h->src_char_end > prev->src_char_end)     prev->src_char_end   = h->src_char_end;
             if (h->src_line_end > prev->src_line_end)     prev->src_line_end   = h->src_line_end;
             prev->idf_score += score_text_idf(rs, query, query_len, h->text, h->text_len);
+            if (refs[i].orig_idx < prev->best_rank)       prev->best_rank      = refs[i].orig_idx;
+            prev->hit_count++;
         } else {
             TriPiRecallSpan *sp = &spans[ns++];
             snprintf(sp->doc_id, sizeof(sp->doc_id), "%s", h->doc_id);
@@ -1071,63 +1088,161 @@ int tripi_recall_stitch_and_distill(
                 sp->text_len = h->text_len;
             }
             sp->idf_score = score_text_idf(rs, query, query_len, h->text, h->text_len);
+            sp->best_rank = refs[i].orig_idx;
+            sp->hit_count = 1;
         }
     }
 
-    /* Corpus-IDF distillation when total stitched chars exceed budget (keeps highest-IDF lines in order) */
+    /* Restore retrieval rank + corroboration order after temporary coordinate stitching */
+    if (ns > 1) {
+        qsort(spans, (size_t)ns, sizeof(TriPiRecallSpan), cmp_span_rank);
+    }
+
+    /* Relevance-weighted packing + non-aborting Corpus-IDF distillation (strict <= max_chars) */
     size_t total_chars = 0;
     for (int i = 0; i < ns; i++) total_chars += spans[i].text_len;
     if (total_chars > max_chars && ns > 0) {
-        size_t per_span = max_chars / (size_t)ns;
-        if (per_span < 160u) per_span = 160u;
+        size_t rem = max_chars;
+        int kept_ns = 0;
         for (int i = 0; i < ns; i++) {
             TriPiRecallSpan *sp = &spans[i];
-            if (sp->text_len <= per_span) continue;
-            /* Score lines by IDF and retain top-scoring lines preserving document order */
-            size_t cap_l = 128, nl = 0;
-            const char **ls = (const char **)malloc(cap_l * sizeof(const char *));
-            size_t *ll = (size_t *)malloc(cap_l * sizeof(size_t));
-            double *sc = (double *)malloc(cap_l * sizeof(double));
-            if (!ls || !ll || !sc) { free(ls); free(ll); free(sc); continue; }
-            const char *p = sp->text, *end = sp->text + sp->text_len;
-            while (p < end) {
-                const char *e = memchr(p, '\n', (size_t)(end - p));
-                size_t l = e ? (size_t)(e - p + 1) : (size_t)(end - p);
-                if (nl >= cap_l) {
-                    cap_l *= 2u;
-                    ls = (const char **)realloc(ls, cap_l * sizeof(const char *));
-                    ll = (size_t *)realloc(ll, cap_l * sizeof(size_t));
-                    sc = (double *)realloc(sc, cap_l * sizeof(double));
-                }
-                ls[nl] = p; ll[nl] = l;
-                sc[nl] = (nl == 0 && p[0] == '[') ? 1e6 : score_text_idf(rs, query, query_len, p, l);
-                nl++;
-                p += l;
-            }
-            bool *keep = (bool *)calloc(nl, sizeof(bool));
-            size_t used = 0;
-            for (;;) {
-                int best = -1; double bv = -1.0;
-                for (size_t j = 0; j < nl; j++) {
-                    if (!keep[j] && sc[j] > bv) { bv = sc[j]; best = (int)j; }
-                }
-                if (best < 0 || used + ll[best] > per_span) break;
-                keep[best] = true;
-                used += ll[best];
-            }
-            char *dist = (char *)malloc(used + 32u);
-            if (dist) {
-                size_t o = 0;
-                for (size_t j = 0; j < nl; j++) {
-                    if (keep[j]) { memcpy(dist + o, ls[j], ll[j]); o += ll[j]; }
-                }
-                dist[o] = '\0';
+            if (!sp->text || sp->text_len == 0 || rem == 0 || (i > 0 && rem < 16u)) {
                 free(sp->text);
-                sp->text     = dist;
-                sp->text_len = o;
+                sp->text = NULL;
+                sp->text_len = 0;
+                continue;
             }
-            free(keep); free(ls); free(ll); free(sc);
+            /* Rank-weighted share over the spans that can be meaningfully funded */
+            int max_funded = (int)(rem / 64u);
+            if (max_funded < 1) max_funded = 1;
+            int end_k = (i + max_funded < ns) ? (i + max_funded) : ns;
+            double w_self = 1.0 / (double)(i + 1);
+            double w_sum  = 0.0;
+            for (int k = i; k < end_k; k++) {
+                w_sum += 1.0 / (double)(k + 1);
+            }
+            size_t span_budget = (w_sum > 0.0) ? (size_t)((double)rem * (w_self / w_sum)) : rem;
+            if (span_budget == 0) span_budget = 1u;
+            if (span_budget > rem) span_budget = rem;
+
+            if (sp->text_len > span_budget) {
+                /* Score lines by IDF and retain highest-IDF lines that fit, preserving doc order */
+                size_t cap_l = 128, nl = 0;
+                const char **ls = (const char **)malloc(cap_l * sizeof(const char *));
+                size_t *ll = (size_t *)malloc(cap_l * sizeof(size_t));
+                double *sc = (double *)malloc(cap_l * sizeof(double));
+                bool oom = (!ls || !ll || !sc);
+                if (!oom) {
+                    const char *p = sp->text, *end = sp->text + sp->text_len;
+                    while (p < end) {
+                        const char *e = memchr(p, '\n', (size_t)(end - p));
+                        size_t l = e ? (size_t)(e - p + 1) : (size_t)(end - p);
+                        if (nl >= cap_l) {
+                            size_t ncap = cap_l * 2u;
+                            const char **nls = (const char **)realloc(ls, ncap * sizeof(const char *));
+                            if (!nls) { oom = true; break; }
+                            ls = nls;
+                            size_t *nll = (size_t *)realloc(ll, ncap * sizeof(size_t));
+                            if (!nll) { oom = true; break; }
+                            ll = nll;
+                            double *nsc = (double *)realloc(sc, ncap * sizeof(double));
+                            if (!nsc) { oom = true; break; }
+                            sc = nsc;
+                            cap_l = ncap;
+                        }
+                        ls[nl] = p; ll[nl] = l;
+                        sc[nl] = (nl == 0 && p[0] == '[') ? 1e6 : score_text_idf(rs, query, query_len, p, l);
+                        nl++;
+                        p += l;
+                    }
+                }
+                uint8_t *state = (!oom && nl > 0) ? (uint8_t *)calloc(nl, sizeof(uint8_t)) : NULL;
+                if (state) {
+                    size_t used = 0;
+                    for (;;) {
+                        int best = -1; double bv = -1.0;
+                        for (size_t j = 0; j < nl; j++) {
+                            if (state[j] == 0 && sc[j] > bv) { bv = sc[j]; best = (int)j; }
+                        }
+                        if (best < 0) break;
+                        if (used + ll[best] > span_budget) {
+                            state[best] = 2; /* skip oversized line and continue checking smaller lines */
+                            continue;
+                        }
+                        state[best] = 1;
+                        used += ll[best];
+                    }
+                    if (used > 0) {
+                        char *dist = (char *)malloc(used + 1u);
+                        if (dist) {
+                            size_t o = 0;
+                            for (size_t j = 0; j < nl; j++) {
+                                if (state[j] == 1) { memcpy(dist + o, ls[j], ll[j]); o += ll[j]; }
+                            }
+                            dist[o] = '\0';
+                            free(sp->text);
+                            sp->text     = dist;
+                            sp->text_len = o;
+                        } else {
+                            oom = true;
+                        }
+                    } else {
+                        /* No single line fit: UTF-8-snap-truncate the highest-IDF line */
+                        size_t best_j = 0;
+                        double bv = sc[0];
+                        for (size_t j = 1; j < nl; j++) {
+                            if (sc[j] > bv) { bv = sc[j]; best_j = j; }
+                        }
+                        size_t cut = tripi_utf8_snap_boundary(ls[best_j], ll[best_j], span_budget);
+                        if (cut > 0) {
+                            char *dist = (char *)malloc(cut + 1u);
+                            if (dist) {
+                                memcpy(dist, ls[best_j], cut);
+                                dist[cut] = '\0';
+                                free(sp->text);
+                                sp->text     = dist;
+                                sp->text_len = cut;
+                            } else {
+                                oom = true;
+                            }
+                        } else {
+                            free(sp->text);
+                            sp->text     = NULL;
+                            sp->text_len = 0;
+                        }
+                    }
+                    free(state);
+                } else {
+                    oom = true;
+                }
+                free(ls); free(ll); free(sc);
+                /* Fallback on OOM: enforce span_budget in-place on UTF-8 boundary */
+                if (oom && sp->text && sp->text_len > span_budget) {
+                    size_t cut = tripi_utf8_snap_boundary(sp->text, sp->text_len, span_budget);
+                    sp->text[cut] = '\0';
+                    sp->text_len  = cut;
+                    if (cut == 0) {
+                        free(sp->text);
+                        sp->text = NULL;
+                    }
+                }
+            }
+
+            if (sp->text && sp->text_len > 0) {
+                if (sp->text_len <= rem) rem -= sp->text_len;
+                else rem = 0;
+                if (kept_ns != i) {
+                    spans[kept_ns] = *sp;
+                    memset(sp, 0, sizeof(*sp));
+                }
+                kept_ns++;
+            } else {
+                free(sp->text);
+                sp->text = NULL;
+                sp->text_len = 0;
+            }
         }
+        ns = kept_ns;
     }
     if (rs) pthread_rwlock_unlock(&rs->lock);
     free(refs);
@@ -1141,6 +1256,197 @@ void tripi_recall_spans_free(TriPiRecallSpan *spans, int n_spans) {
     if (!spans) return;
     for (int i = 0; i < n_spans; i++) free(spans[i].text);
     free(spans);
+}
+
+/* ============================================================================
+ * 5b. Context/Headroom-Aware Recall Budgeting & Bounded Injection Packer
+ * ============================================================================ */
+typedef struct {
+    char  *buf;
+    size_t len;
+    size_t cap;
+    bool   oom;
+} RecallStrBuf;
+
+static void rsb_init(RecallStrBuf *b, size_t init_cap) {
+    b->cap = init_cap ? init_cap : 512u;
+    b->buf = (char *)malloc(b->cap);
+    b->len = 0;
+    b->oom = (b->buf == NULL);
+    if (b->buf) b->buf[0] = '\0';
+}
+
+static void rsb_append(RecallStrBuf *b, const char *s, size_t n) {
+    if (b->oom || !s || n == 0) return;
+    if (b->len + n + 1u > b->cap) {
+        size_t ncap = b->cap ? b->cap : 512u;
+        while (ncap < b->len + n + 1u) ncap *= 2u;
+        char *nb = (char *)realloc(b->buf, ncap);
+        if (!nb) { b->oom = true; return; }
+        b->buf = nb;
+        b->cap = ncap;
+    }
+    memcpy(b->buf + b->len, s, n);
+    b->len += n;
+    b->buf[b->len] = '\0';
+}
+
+static void rsb_puts(RecallStrBuf *b, const char *s) {
+    if (s) rsb_append(b, s, strlen(s));
+}
+
+int32_t tripi_recall_compute_budget(
+    int32_t tmax,
+    int32_t effective_ctx,
+    int32_t base_toks,
+    int32_t max_new,
+    int32_t *out_max_prompt_toks,
+    size_t  *out_max_chars
+) {
+    if (out_max_prompt_toks) *out_max_prompt_toks = 0;
+    if (out_max_chars) *out_max_chars = 0;
+    if (tmax <= 1 || base_toks <= 0) return 0;
+
+    int32_t ctx_lim = (effective_ctx > 0 && effective_ctx < tmax) ? effective_ctx : tmax;
+    if (ctx_lim <= 1) return 0;
+
+    int32_t gen_headroom = (max_new > 0) ? max_new : 256;
+    int32_t max_headroom = ctx_lim / 4;
+    if (max_headroom < 64) max_headroom = (ctx_lim > 64) ? 64 : (ctx_lim / 2);
+    if (gen_headroom > max_headroom) gen_headroom = max_headroom;
+    if (gen_headroom < 1) gen_headroom = 1;
+
+    int32_t max_prompt = ctx_lim - gen_headroom;
+    if (max_prompt >= tmax) max_prompt = tmax - 1;
+    if (max_prompt <= 0) return 0;
+
+    if (out_max_prompt_toks) *out_max_prompt_toks = max_prompt;
+
+    int32_t avail = max_prompt - base_toks - 16;
+    int32_t cap = ctx_lim / 2;
+    if (avail > cap) avail = cap;
+    if (avail <= 0) return 0;
+
+    size_t mc = (size_t)avail * 3u;
+    if (mc > 32768u) mc = 32768u;
+    if (out_max_chars) *out_max_chars = mc;
+    return avail;
+}
+
+int tripi_recall_pack_user_turn(
+    TriPiRecallStore *rs,
+    const char *user_query,
+    size_t user_query_len,
+    const TriPiRecallHit *hits,
+    int n_hits,
+    size_t init_max_chars,
+    int32_t max_prompt_toks,
+    TriPiRecallCountToksFn count_toks_fn,
+    void *count_ctx,
+    bool force_raw_fallback,
+    char **out_merged,
+    size_t *out_merged_len
+) {
+    if (!out_merged || !out_merged_len) return -1;
+    *out_merged = NULL;
+    *out_merged_len = 0;
+    if (!user_query || user_query_len == 0 || !hits || n_hits <= 0 || init_max_chars == 0) {
+        return 0;
+    }
+
+    size_t cur_max_chars = init_max_chars;
+    while (cur_max_chars >= 32u) {
+        TriPiRecallSpan *spans = NULL;
+        int ns = 0;
+        bool used_spans = false;
+        if (!force_raw_fallback &&
+            tripi_recall_stitch_and_distill(rs, user_query, user_query_len,
+                                            hits, n_hits, cur_max_chars, &spans, &ns) == 0 &&
+            ns > 0) {
+            used_spans = true;
+            for (int use_ns = ns; use_ns >= 1; use_ns--) {
+                RecallStrBuf rb;
+                rsb_init(&rb, cur_max_chars + user_query_len + 256u);
+                rsb_puts(&rb, "Relevant retrieved context from local memory:\n");
+                for (int si = 0; si < use_ns; si++) {
+                    char hdr[200];
+                    int hl = snprintf(hdr, sizeof(hdr), "--- %s:L%d-L%d ---\n",
+                                      spans[si].doc_id[0] ? spans[si].doc_id : "mem",
+                                      spans[si].src_line_start, spans[si].src_line_end);
+                    if (hl > 0) rsb_append(&rb, hdr, (size_t)hl < sizeof(hdr) ? (size_t)hl : sizeof(hdr) - 1u);
+                    if (spans[si].text && spans[si].text_len > 0) {
+                        rsb_append(&rb, spans[si].text, spans[si].text_len);
+                    }
+                    rsb_puts(&rb, "\n");
+                }
+                rsb_puts(&rb, "\nUser query:\n");
+                rsb_append(&rb, user_query, user_query_len);
+                if (!rb.oom && rb.buf) {
+                    bool fits = true;
+                    if (count_toks_fn && max_prompt_toks > 0) {
+                        int32_t nt = count_toks_fn(rb.buf, rb.len, count_ctx);
+                        fits = (nt > 0 && nt <= max_prompt_toks);
+                    }
+                    if (fits) {
+                        tripi_recall_spans_free(spans, ns);
+                        *out_merged = rb.buf;
+                        *out_merged_len = rb.len;
+                        return 0;
+                    }
+                }
+                free(rb.buf);
+            }
+            tripi_recall_spans_free(spans, ns);
+        }
+
+        if (!used_spans) {
+            /* Bounded raw-hits fallback: strictly <= cur_max_chars on UTF-8 boundary */
+            RecallStrBuf rb;
+            rsb_init(&rb, cur_max_chars + user_query_len + 256u);
+            rsb_puts(&rb, "Relevant retrieved context from local memory:\n");
+            size_t used_ch = 0;
+            int added = 0;
+            for (int h = 0; h < n_hits && used_ch < cur_max_chars; h++) {
+                if (!hits[h].text || hits[h].text_len == 0) continue;
+                size_t rem_ch = cur_max_chars - used_ch;
+                size_t take = hits[h].text_len;
+                if (take > rem_ch) {
+                    take = tripi_utf8_snap_boundary(hits[h].text, hits[h].text_len, rem_ch);
+                }
+                if (take == 0) break;
+                char hdr[96];
+                int hl = snprintf(hdr, sizeof(hdr), "--- Chunk %lld ---\n", (long long)hits[h].chunk_id);
+                if (hl > 0) rsb_append(&rb, hdr, (size_t)hl < sizeof(hdr) ? (size_t)hl : sizeof(hdr) - 1u);
+                rsb_append(&rb, hits[h].text, take);
+                rsb_puts(&rb, "\n");
+                used_ch += take;
+                added++;
+            }
+            if (added == 0) {
+                free(rb.buf);
+                break;
+            }
+            rsb_puts(&rb, "\nUser query:\n");
+            rsb_append(&rb, user_query, user_query_len);
+            if (!rb.oom && rb.buf) {
+                bool fits = true;
+                if (count_toks_fn && max_prompt_toks > 0) {
+                    int32_t nt = count_toks_fn(rb.buf, rb.len, count_ctx);
+                    fits = (nt > 0 && nt <= max_prompt_toks);
+                }
+                if (fits) {
+                    *out_merged = rb.buf;
+                    *out_merged_len = rb.len;
+                    return 0;
+                }
+            }
+            free(rb.buf);
+        }
+
+        cur_max_chars /= 2u;
+    }
+
+    return 0;
 }
 
 /* ============================================================================

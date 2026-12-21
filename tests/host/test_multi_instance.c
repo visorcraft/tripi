@@ -6,6 +6,7 @@
 #define _GNU_SOURCE
 #include "tripi_backend_bind.h"
 #include "tripi_engine_c.h"
+#include "tripi_engine_priv.h"
 #include "tripi_registry.h"
 
 #include <pthread.h>
@@ -295,16 +296,99 @@ static int test_r4b_typed_binding_absence(void) {
     return 0;
 }
 
+typedef struct {
+    TriPiEngine *eng;
+    bool         high_accept;
+    int          iters;
+    int          rc;
+} PriorThreadArg;
+
+static void *prior_worker_fn(void *arg) {
+    PriorThreadArg *a = (PriorThreadArg *)arg;
+    a->rc = 0;
+    const int cands[] = { 0, 1, 2, 3 };
+    const TriPiSpecEconPriorKey key = {
+        .strategy_kind = 1, .backend_flags = 0x1u, .has_stream = 0,
+        .draft_vocab = MI_VOCAB, .dec_threads = 4, .lora_active = 0
+    };
+    for (int it = 0; it < a->iters; it++) {
+        TriPiSpecEcon econ;
+        tripi_spec_econ_init_widths(&econ, cands, 4, 2);
+
+        pthread_mutex_lock(&a->eng->spec_prior_mu);
+        bool seeded = tripi_spec_econ_seed_from_prior(&econ, &a->eng->spec_prior, &key);
+        pthread_mutex_unlock(&a->eng->spec_prior_mu);
+
+        if (it > 0 && !seeded) { a->rc = -1; return NULL; }
+        if (it > 0) {
+            int expected_k = a->high_accept ? 3 : 0;
+            if (tripi_spec_econ_active_k(&econ) != expected_k) { a->rc = -2; return NULL; }
+        }
+
+        for (int step = 0; step < 20; step++) {
+            TriPiSpecPassKind pk = TRIPI_SPEC_PASS_STEADY;
+            int k = tripi_spec_econ_select_k_ex(&econ, &pk);
+            double ms;
+            int tok, acc;
+            if (a->high_accept) {
+                ms  = (k == 0) ? 10.0 : (12.0 + 2.0 * (double)k); /* k=3: 4/18=0.222 wins */
+                tok = k + 1;
+                acc = k;
+            } else {
+                ms  = (k == 0) ? 10.0 : (16.0 + 4.0 * (double)k); /* a=0: k=0 (0.100) wins */
+                tok = 1;
+                acc = 0;
+            }
+            tripi_spec_econ_note_width_pass_ex(&econ, k, ms, tok, acc, pk);
+        }
+
+        int final_k = tripi_spec_econ_active_k(&econ);
+        if (final_k != (a->high_accept ? 3 : 0)) { a->rc = -3; return NULL; }
+
+        pthread_mutex_lock(&a->eng->spec_prior_mu);
+        tripi_spec_econ_commit_to_prior(&a->eng->spec_prior, &key, &econ);
+        pthread_mutex_unlock(&a->eng->spec_prior_mu);
+    }
+    return NULL;
+}
+
+static int test_concurrent_spec_prior_isolation(void) {
+    MiInstance stA, stB;
+    TriPiEngine *engA = make_mi_engine(&stA, 30, 5, NULL, NULL);
+    TriPiEngine *engB = make_mi_engine(&stB, 40, 19, NULL, NULL);
+    CHECK(engA != NULL && engB != NULL, "prior isolation create");
+
+    PriorThreadArg argA = { engA, true,  100, 0 };
+    PriorThreadArg argB = { engB, false, 100, 0 };
+    pthread_t tA, tB;
+    CHECK(pthread_create(&tA, NULL, prior_worker_fn, &argA) == 0, "spawn prior tA");
+    CHECK(pthread_create(&tB, NULL, prior_worker_fn, &argB) == 0, "spawn prior tB");
+    pthread_join(tA, NULL);
+    pthread_join(tB, NULL);
+    CHECK(argA.rc == 0 && argB.rc == 0,
+          "concurrent opposing spec priors isolated (rcA=%d rcB=%d)", argA.rc, argB.rc);
+    CHECK(engA->spec_prior.valid && engA->spec_prior.requests_committed == 100, "engA prior committed");
+    CHECK(engB->spec_prior.valid && engB->spec_prior.requests_committed == 100, "engB prior committed");
+    CHECK(engA->spec_prior.prior_hits > engB->spec_prior.prior_hits + 1.0,
+          "opposing priors must not cross-contaminate (A=%.2f B=%.2f)",
+          engA->spec_prior.prior_hits, engB->spec_prior.prior_hits);
+
+    tripi_engine_destroy(engB);
+    tripi_engine_destroy(engA);
+    return 0;
+}
+
 int main(void) {
     if (tripi_registry_register(&g_mi_dense_desc) != 0) {
         fprintf(stderr, "failed to register mi-dense\n");
         return 1;
     }
     int rc = test_interleave_and_destroy_orders();
+    if (rc == 0) rc = test_concurrent_spec_prior_isolation();
     if (rc == 0) rc = test_r4b_typed_binding_absence();
     (void)tripi_registry_unregister("mi-dense");
     if (rc == 0) {
-        printf("test_multi_instance: PASS (interleave + reset + A/B & B/A destroy + TSan + R4b bind)\n");
+        printf("test_multi_instance: PASS (interleave + reset + A/B & B/A destroy + TSan + spec_prior + R4b bind)\n");
     } else {
         fprintf(stderr, "test_multi_instance: FAIL (%d)\n", rc);
     }

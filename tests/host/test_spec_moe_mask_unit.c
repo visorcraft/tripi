@@ -137,6 +137,150 @@ int main(void) {
     int skip_after = tripi_spec_moe_unique_count_strided(GO_ROWS, GO_TOPK, PAD_STRIDE, &skip_ids[0][0], 128);
     CHECK(skip_after == 8, "skipped unique experts should drop 20 -> 8, got %d", skip_after);
 
+    /* 7. Every rejection position through retained boundary & surviving prefix with invalid tail */
+    {
+        const int32_t dtoks[6] = { 10, 11, 12, 13, 14, 15 };
+        for (int keep = 2; keep <= 5; keep++) {
+            /* Reject at every exact index r in [0 .. keep - 1] -> must NOT replay */
+            for (int r = 0; r < keep; r++) {
+                int32_t g[6] = { 11, 12, 13, 14, 15, 16 };
+                g[r] = 999; /* exact rejection at position r */
+                /* Poison approximate tail outputs [keep .. 5] with invalid token IDs */
+                for (int t = keep; t < 6; t++) g[t] = -999;
+                CHECK(tripi_spec_moe_prefix_survived(dtoks, g, 6, keep) == 0,
+                      "reject at r=%d with keep=%d must not replay", r, keep);
+                CHECK(tripi_spec_greedy_accept(dtoks, g, 6) == r + 1,
+                      "greedy accept at r=%d with keep=%d must be %d", r, keep, r + 1);
+            }
+            /* Survive entire exact prefix [0 .. keep - 1] even with invalid tail -> MUST replay */
+            int32_t g_all[6] = { 11, 12, 13, 14, 15, 16 };
+            for (int t = keep; t < 6; t++) g_all[t] = -12345;
+            CHECK(tripi_spec_moe_prefix_survived(dtoks, g_all, 6, keep) == 1,
+                  "surviving prefix keep=%d with invalid tail must trigger replay", keep);
+        }
+        /* No replay when keep == m_ver or keep < 2 */
+        int32_t g_ok[6] = { 11, 12, 13, 14, 15, 16 };
+        CHECK(tripi_spec_moe_prefix_survived(dtoks, g_ok, 6, 6) == 0, "keep == m_ver must not replay");
+        CHECK(tripi_spec_moe_prefix_survived(dtoks, g_ok, 6, 1) == 0, "keep < 2 must not replay");
+    }
+
+    /* 8. Mutual exclusion between strict lossless masking and approximate pruning */
+    CHECK(tripi_spec_moe_prune_allowed(0, 0, 0) == 1, "prune allowed when mask disabled and not active");
+    CHECK(tripi_spec_moe_prune_allowed(2, 0, 0) == 0, "prune forbidden when spec_keep_rows active");
+    CHECK(tripi_spec_moe_prune_allowed(0, 1, 0) == 0, "prune forbidden when mask_enabled");
+    CHECK(tripi_spec_moe_prune_allowed(0, 0, 1) == 0, "prune forbidden on exact replay pass");
+    CHECK(tripi_spec_moe_prune_allowed(3, 1, 1) == 0, "prune forbidden when all flags set");
+
+    /* 9. Invalid confidence fallbacks (Inf, -Inf, NaN, >0, kd < 2, invalid threshold) */
+    {
+        float inf_lp[4] = { logf(0.8f), INFINITY, logf(0.5f), logf(0.5f) };
+        float ninf_lp[4] = { logf(0.8f), -INFINITY, logf(0.5f), logf(0.5f) };
+        CHECK(tripi_spec_moe_choose_keep_rows(inf_lp, 4, log_th) == 5, "+Inf logp must keep all");
+        CHECK(tripi_spec_moe_choose_keep_rows(ninf_lp, 4, log_th) == 5, "-Inf logp must keep all");
+        CHECK(tripi_spec_moe_choose_keep_rows(lo2_lp, 1, log_th) == 2, "kd < 2 must keep all");
+        CHECK(tripi_spec_moe_choose_keep_rows(lo2_lp, 4, NAN) == 5, "NaN threshold must keep all");
+    }
+
+    /* 10. Economic replay gate (TriPiSpecMoeMaskEcon) */
+    {
+        /* 10a. Initial warmup hard cutoff (before C_full is observed): 3/4 replays -> reject */
+        TriPiSpecMoeMaskEcon econ;
+        tripi_spec_moe_mask_econ_init(&econ);
+        CHECK(tripi_spec_moe_mask_econ_admit(&econ, 5) == 1, "fresh econ admits during warmup");
+        tripi_spec_moe_mask_econ_observe_masked(&econ, 5, 40.0, 1, 100.0);
+        tripi_spec_moe_mask_econ_observe_masked(&econ, 5, 40.0, 1, 100.0);
+        tripi_spec_moe_mask_econ_observe_masked(&econ, 5, 40.0, 1, 100.0);
+        CHECK(tripi_spec_moe_mask_econ_admit(&econ, 5) == 1, "under 4 attempts still admits in warmup");
+        tripi_spec_moe_mask_econ_observe_masked(&econ, 5, 40.0, 0, 0.0);
+        CHECK(tripi_spec_moe_mask_econ_admit(&econ, 5) == 0,
+              "warmup cutoff rejects when attempts>=4 and replays*2 > attempts without C_full");
+
+        /* 10b. Positive break-even savings: C_masked + p_replay * C_replay < C_full */
+        TriPiSpecMoeMaskEcon econ_pos;
+        tripi_spec_moe_mask_econ_init(&econ_pos);
+        tripi_spec_moe_mask_econ_observe_full(&econ_pos, 5, 100.0);
+        /* Even with 75% replay (>50%), if C_masked=15 and C_replay=100 -> 15 + 0.75*100 = 90 < 100 -> ADMIT */
+        tripi_spec_moe_mask_econ_observe_masked(&econ_pos, 5, 15.0, 1, 100.0);
+        tripi_spec_moe_mask_econ_observe_masked(&econ_pos, 5, 15.0, 1, 100.0);
+        tripi_spec_moe_mask_econ_observe_masked(&econ_pos, 5, 15.0, 1, 100.0);
+        tripi_spec_moe_mask_econ_observe_masked(&econ_pos, 5, 15.0, 0, 0.0);
+        double exp_pos = tripi_spec_moe_mask_econ_expected_ms(&econ_pos, 5);
+        CHECK(isfinite(exp_pos) && exp_pos < 100.0, "expected masked cost should be 90ms < 100ms, got %.2f", exp_pos);
+        CHECK(tripi_spec_moe_mask_econ_admit(&econ_pos, 5) == 1,
+              "break-even gate admits positive savings even when p_replay > 0.5");
+
+        /* 10c. Negative break-even savings: C_masked + p_replay * C_replay >= C_full */
+        TriPiSpecMoeMaskEcon econ_neg;
+        tripi_spec_moe_mask_econ_init(&econ_neg);
+        tripi_spec_moe_mask_econ_observe_full(&econ_neg, 5, 100.0);
+        /* Even with 25% replay (<50%), if C_masked=80 and C_replay=100 -> 80 + 0.25*100 = 105 >= 100 -> REJECT */
+        tripi_spec_moe_mask_econ_observe_masked(&econ_neg, 5, 80.0, 1, 100.0);
+        tripi_spec_moe_mask_econ_observe_masked(&econ_neg, 5, 80.0, 0, 0.0);
+        tripi_spec_moe_mask_econ_observe_masked(&econ_neg, 5, 80.0, 0, 0.0);
+        tripi_spec_moe_mask_econ_observe_masked(&econ_neg, 5, 80.0, 0, 0.0);
+        double exp_neg = tripi_spec_moe_mask_econ_expected_ms(&econ_neg, 5);
+        CHECK(isfinite(exp_neg) && exp_neg >= 100.0, "expected masked cost should be 105ms >= 100ms, got %.2f", exp_neg);
+        CHECK(tripi_spec_moe_mask_econ_admit(&econ_neg, 5) == 0,
+              "break-even gate rejects negative savings even when p_replay < 0.5");
+        /* Other width (m_ver=7) remains independent */
+        CHECK(tripi_spec_moe_mask_econ_admit(&econ_neg, 7) == 1, "other width m_ver=7 remains independent");
+        CHECK(tripi_spec_moe_mask_econ_admit(&econ_neg, 2) == 0, "m_ver < 3 ineligible");
+    }
+
+    /* 11. Experimental Qwen4 MTP margin calibration & telemetry helpers */
+    {
+        unsetenv("TRIPI_MTP_CONF_PROF");
+        unsetenv("TRIPI_SPEC_MOE_MASK_MTP");
+        CHECK(tripi_mtp_conf_prof_enabled() == 0, "TRIPI_MTP_CONF_PROF defaults OFF");
+        CHECK(tripi_spec_moe_mask_mtp_enabled() == 0, "TRIPI_SPEC_MOE_MASK_MTP defaults OFF");
+        setenv("TRIPI_MTP_CONF_PROF", "1", 1);
+        setenv("TRIPI_SPEC_MOE_MASK_MTP", "1", 1);
+        CHECK(tripi_mtp_conf_prof_enabled() == 1, "TRIPI_MTP_CONF_PROF=1 enables prof");
+        CHECK(tripi_spec_moe_mask_mtp_enabled() == 1, "TRIPI_SPEC_MOE_MASK_MTP=1 enables MTP mask");
+        unsetenv("TRIPI_MTP_CONF_PROF");
+        unsetenv("TRIPI_SPEC_MOE_MASK_MTP");
+
+        CHECK(tripi_mtp_conf_vocab_regime(151936, 151936) == TRIPI_MTP_VOCAB_FULL, "full vocab regime");
+        CHECK(tripi_mtp_conf_vocab_regime(32768, 151936) == TRIPI_MTP_VOCAB_REDUCED, "reduced draft-vocab regime");
+        CHECK(tripi_mtp_conf_margin_bin(NAN) == -1, "NaN margin invalid");
+        CHECK(tripi_mtp_conf_margin_bin(-0.1f) == -1, "negative margin invalid");
+        CHECK(tripi_mtp_conf_margin_bin(0.2f) == 0, "low margin bin 0");
+        CHECK(tripi_mtp_conf_margin_bin(10.0f) == TRIPI_MTP_CONF_N_BINS - 1, "high margin top bin");
+
+        TriPiMtpConfCalib calib;
+        tripi_mtp_conf_calib_init(&calib);
+        const float m_low[4]  = { 0.2f, 0.2f, 0.2f, 0.2f };
+        const float m_high[4] = { 9.0f, 9.0f, 9.0f, 9.0f };
+        const float m_nan[4]  = { 0.2f, NAN,  0.2f, 0.2f };
+
+        /* Uncalibrated buckets must conservatively keep all rows */
+        CHECK(tripi_mtp_conf_choose_keep_rows(&calib, TRIPI_MTP_VOCAB_FULL, 0, m_low, 4, log_th) == 5,
+              "uncalibrated MTP must keep all rows");
+
+        /* Populate FULL vocab regime only: low margin rejects, high margin accepts */
+        for (int d = 0; d < 4; d++) {
+            for (int i = 0; i < 16; i++) {
+                tripi_mtp_conf_observe(&calib, TRIPI_MTP_VOCAB_FULL, d, 0.2f, 0);
+                tripi_mtp_conf_observe(&calib, TRIPI_MTP_VOCAB_FULL, d, 9.0f, 1);
+            }
+        }
+        /* Calibrated FULL vocab low margin -> truncates at keep_rows = 2 */
+        CHECK(tripi_mtp_conf_choose_keep_rows(&calib, TRIPI_MTP_VOCAB_FULL, 0, m_low, 4, log_th) == 2,
+              "calibrated FULL low margin must truncate to 2");
+        /* Calibrated FULL vocab high margin -> keeps all 5 */
+        CHECK(tripi_mtp_conf_choose_keep_rows(&calib, TRIPI_MTP_VOCAB_FULL, 0, m_high, 4, log_th) == 5,
+              "calibrated FULL high margin must keep all 5");
+        /* GPU head used -> always ineligible, keeps all 5 */
+        CHECK(tripi_mtp_conf_choose_keep_rows(&calib, TRIPI_MTP_VOCAB_FULL, 1, m_low, 4, log_th) == 5,
+              "GPU head must remain ineligible for MTP masking");
+        /* NaN margin -> ineligible, keeps all 5 */
+        CHECK(tripi_mtp_conf_choose_keep_rows(&calib, TRIPI_MTP_VOCAB_FULL, 0, m_nan, 4, log_th) == 5,
+              "NaN margin must keep all 5");
+        /* REDUCED draft-vocab regime was NOT calibrated -> must stay separate and keep all 5 */
+        CHECK(tripi_mtp_conf_choose_keep_rows(&calib, TRIPI_MTP_VOCAB_REDUCED, 0, m_low, 4, log_th) == 5,
+              "REDUCED vocab regime must remain separate from FULL calibration");
+    }
+
     printf("test_spec_moe_mask_unit: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

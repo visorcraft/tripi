@@ -18,8 +18,10 @@
 #include "tripi_npu.h"
 #include "tripi_pack_cache.h"
 #include "tripi_pixel.h"
+#include "tripi_spec_econ.h"
 #include "tripi_v2.h"
 
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -206,6 +208,8 @@ struct TriPiEngine {
     float             *spec_hall;    /* [17 * H] */
     TriPiLoraAdapter  *lora;         /* optional runtime PEFT LoRA adapter (must outlive tripi_v2_moe_free) */
     TriPiSpecGateStats spec_gate;    /* speculation auto-gate aggregate (W1); never reset per request */
+    TriPiSpecEconPrior spec_prior;   /* per-engine persisted adaptive-k steady cost & weak acceptance prior */
+    pthread_mutex_t    spec_prior_mu;/* protects spec_prior */
     TriPiGenPhaseStats last_phase_stats; /* per-phase ms/committed-tok telemetry from last generate */
 
     /* R7: model registry descriptor, coarse backend ops facade, and typed resolved config */

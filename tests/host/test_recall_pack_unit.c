@@ -1,0 +1,356 @@
+/*
+ * Host-native ASan/UBSan unit tests for TriPi recall stitching, rank restoration,
+ * relevance-weighted packing, non-aborting IDF line picker, UTF-8-safe truncation,
+ * context/headroom token budgeting, and bounded raw-hits fallback.
+ */
+#define _GNU_SOURCE
+#include "tripi_backend_bind.h"
+#include "tripi_gguf.h"
+#include "tripi_hash.h"
+#include "tripi_pld.h"
+#include "tripi_recall_plan.h"
+#include "tripi_tokenizer.h"
+#include "tripi_v2.h"
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Minimal link stubs for symbols referenced by other (untested) functions in tripi_recall_plan.c */
+int tripi_bind_recall_ops(const char *lib_dir_opt, TriPiRecallOps *out, char *err, size_t err_cap) {
+    (void)lib_dir_opt; (void)out;
+    if (err && err_cap > 0) err[0] = '\0';
+    return -1;
+}
+TriPiGguf *tripi_gguf_open(const char *path) { (void)path; return NULL; }
+void tripi_gguf_close(TriPiGguf *g) { (void)g; }
+const TriPiGgufTensor *tripi_gguf_find_tensor(const TriPiGguf *g, const char *name) {
+    (void)g; (void)name; return NULL;
+}
+void tripi_sha256_bytes_hex(const void *data, size_t len, char out_hex[TRIPI_SHA256_HEX]) {
+    (void)data; (void)len;
+    memset(out_hex, '0', TRIPI_SHA256_HEX - 1);
+    out_hex[TRIPI_SHA256_HEX - 1] = '\0';
+}
+int tripi_pld_add_corpus_block(TriPiPld *pld, const int32_t *tokens, int n_tokens) {
+    (void)pld; (void)tokens; (void)n_tokens; return 0;
+}
+TriPiTokenizer *tripi_tok_from_gguf(const TriPiGguf *g) { (void)g; return NULL; }
+void tripi_tok_free(TriPiTokenizer *tok) { (void)tok; }
+int32_t tripi_tok_encode(const TriPiTokenizer *tok, const char *text, size_t text_len,
+                         int add_bos, bool allow_special, int32_t **out_ids) {
+    (void)tok; (void)text; (void)text_len; (void)add_bos; (void)allow_special;
+    if (out_ids) *out_ids = NULL;
+    return 0;
+}
+void tripi_v2_dequant_rows_f32(const uint8_t *src, int type, const int32_t *row_ids,
+                               int n_rows, int K, float *out_f32) {
+    (void)src; (void)type; (void)row_ids; (void)n_rows; (void)K; (void)out_f32;
+}
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+#define CHECK(cond, fmt, ...) do { \
+    if (cond) { g_pass++; } \
+    else { \
+        fprintf(stderr, "FAIL [%s:%d]: " fmt "\n", __FILE__, __LINE__, ##__VA_ARGS__); \
+        g_fail++; \
+    } \
+} while (0)
+
+static bool is_valid_utf8(const char *s, size_t len) {
+    const unsigned char *p = (const unsigned char *)s;
+    size_t i = 0;
+    while (i < len) {
+        unsigned char c = p[i];
+        if (c < 0x80u) {
+            i += 1u;
+        } else if ((c & 0xE0u) == 0xC0u) {
+            if (i + 1u >= len || (p[i + 1u] & 0xC0u) != 0x80u) return false;
+            i += 2u;
+        } else if ((c & 0xF0u) == 0xE0u) {
+            if (i + 2u >= len || (p[i + 1u] & 0xC0u) != 0x80u || (p[i + 2u] & 0xC0u) != 0x80u) return false;
+            i += 3u;
+        } else if ((c & 0xF8u) == 0xF0u) {
+            if (i + 3u >= len || (p[i + 1u] & 0xC0u) != 0x80u ||
+                (p[i + 2u] & 0xC0u) != 0x80u || (p[i + 3u] & 0xC0u) != 0x80u) return false;
+            i += 4u;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+static TriPiRecallHit make_hit(int64_t cid, const char *doc_id, int64_t bstart, int64_t bend,
+                               int32_t lstart, int32_t lend, const char *text) {
+    TriPiRecallHit h;
+    memset(&h, 0, sizeof(h));
+    h.chunk_id = cid;
+    h.pos_start = bstart;
+    h.pos_end = bend;
+    snprintf(h.doc_id, sizeof(h.doc_id), "%s", doc_id);
+    h.src_byte_start = bstart;
+    h.src_byte_end = bend;
+    h.src_char_start = bstart;
+    h.src_char_end = bend;
+    h.src_line_start = lstart;
+    h.src_line_end = lend;
+    h.text = (char *)text;
+    h.text_len = strlen(text);
+    return h;
+}
+
+/* 1. Rank restoration + corroboration after coordinate stitching */
+static void test_rank_restoration_and_corroboration(void) {
+    const char *q = "tripi_spec_hysteresis threshold_gamma";
+    TriPiRecallHit hits[4];
+    /* Rank 0: z_zeta.c (alphabetically LAST, must lead after stitching!) */
+    hits[0] = make_hit(10, "z_zeta.c", 100, 180, 10, 15,
+                       "[z_zeta.c:L10-L15]\nint tripi_spec_hysteresis = 42;\n");
+    /* Rank 1: a_alpha.c (alphabetically FIRST, must be #2!) */
+    hits[1] = make_hit(20, "a_alpha.c", 10, 80, 1, 5,
+                       "[a_alpha.c:L1-L5]\nint unrelated_alpha = 1;\n");
+    /* Rank 2: z_zeta.c adjacent/overlapping chunk -> merges with rank 0 (hit_count=2, best_rank=0) */
+    hits[2] = make_hit(11, "z_zeta.c", 170, 260, 14, 22,
+                       "[z_zeta.c:L14-L22]\nint threshold_gamma = 99;\n");
+    /* Rank 3: m_mid.c */
+    hits[3] = make_hit(30, "m_mid.c", 50, 120, 5, 9,
+                       "[m_mid.c:L5-L9]\nint mid_val = 7;\n");
+
+    TriPiRecallSpan *spans = NULL;
+    int ns = 0;
+    int rc = tripi_recall_stitch_and_distill(NULL, q, strlen(q), hits, 4, 4096u, &spans, &ns);
+    CHECK(rc == 0 && ns == 3, "expected 3 stitched spans, got rc=%d ns=%d", rc, ns);
+    if (rc == 0 && ns == 3) {
+        CHECK(strcmp(spans[0].doc_id, "z_zeta.c") == 0,
+              "rank #0 z_zeta.c must lead instead of alphabetical a_alpha.c (got %s)", spans[0].doc_id);
+        CHECK(spans[0].best_rank == 0 && spans[0].hit_count == 2,
+              "z_zeta.c expected best_rank=0 hit_count=2, got rank=%d count=%d",
+              spans[0].best_rank, spans[0].hit_count);
+        CHECK(spans[0].src_line_start == 10 && spans[0].src_line_end == 22,
+              "merged line range expected 10..22, got %d..%d",
+              spans[0].src_line_start, spans[0].src_line_end);
+        CHECK(strcmp(spans[1].doc_id, "a_alpha.c") == 0 && spans[1].best_rank == 1 && spans[1].hit_count == 1,
+              "span[1] expected a_alpha.c rank=1 count=1, got %s rank=%d count=%d",
+              spans[1].doc_id, spans[1].best_rank, spans[1].hit_count);
+        CHECK(strcmp(spans[2].doc_id, "m_mid.c") == 0 && spans[2].best_rank == 3 && spans[2].hit_count == 1,
+              "span[2] expected m_mid.c rank=3 count=1, got %s rank=%d count=%d",
+              spans[2].doc_id, spans[2].best_rank, spans[2].hit_count);
+    }
+    tripi_recall_spans_free(spans, ns);
+}
+
+/* 2. Strict <= max_chars when ns * 160 > max_chars + rank-weighted allocation */
+static void test_strict_max_chars_and_rank_weights(void) {
+    const char *q = "salient_token_xyz";
+    char buf[8][512];
+    TriPiRecallHit hits[8];
+    for (int i = 0; i < 8; i++) {
+        char doc[64];
+        snprintf(doc, sizeof(doc), "doc_%02d.c", 8 - i); /* reverse alphabetical vs rank */
+        snprintf(buf[i], sizeof(buf[i]),
+                 "[%s:L1-L8]\n"
+                 "line1 salient_token_xyz rank_%d aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
+                 "line2 salient_token_xyz rank_%d bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"
+                 "line3 salient_token_xyz rank_%d cccccccccccccccccccccccccccccccc\n"
+                 "line4 salient_token_xyz rank_%d dddddddddddddddddddddddddddddddd\n"
+                 "line5 filler_line_extra rank_%d eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\n",
+                 doc, i, i, i, i, i);
+        hits[i] = make_hit(100 + i, doc, 10, 400, 1, 8, buf[i]);
+    }
+
+    /* 8 * 160 = 1280 >> 350! Old code overflowed 1280 > 350. New code MUST stay <= 350. */
+    size_t max_chars = 350u;
+    TriPiRecallSpan *spans = NULL;
+    int ns = 0;
+    int rc = tripi_recall_stitch_and_distill(NULL, q, strlen(q), hits, 8, max_chars, &spans, &ns);
+    CHECK(rc == 0 && ns >= 1 && ns < 8, "expected tail spans dropped under tight budget (rc=%d ns=%d)", rc, ns);
+    size_t total = 0;
+    for (int i = 0; i < ns; i++) total += spans[i].text_len;
+    CHECK(total <= max_chars, "total stitched len %zu exceeded max_chars %zu", total, max_chars);
+    if (ns >= 1) {
+        CHECK(strcmp(spans[0].doc_id, "doc_08.c") == 0 && spans[0].best_rank == 0,
+              "rank #0 doc_08.c must be preserved first (got %s rank=%d)",
+              spans[0].doc_id, spans[0].best_rank);
+    }
+    if (ns >= 2) {
+        CHECK(spans[0].text_len >= spans[1].text_len,
+              "rank #0 should receive >= budget than rank #1 (%zu vs %zu)",
+              spans[0].text_len, spans[1].text_len);
+    }
+    tripi_recall_spans_free(spans, ns);
+}
+
+/* 3. Non-aborting IDF line picker: skip oversized high-IDF line instead of breaking immediately */
+static void test_long_line_skip_not_early_break(void) {
+    const char *q = "target_alpha target_beta";
+    char long_line[512];
+    memset(long_line, 'x', 300);
+    long_line[300] = '\0';
+
+    char text[1024];
+    snprintf(text, sizeof(text),
+             "[skip_test.c:L1-L4]\n"
+             "target_alpha target_beta %s\n"
+             "short_hit target_beta = 777;\n"
+             "trailing_noise_line_0000\n",
+             long_line);
+
+    TriPiRecallHit hit = make_hit(1, "skip_test.c", 10, (int64_t)strlen(text) + 10, 1, 4, text);
+    TriPiRecallSpan *spans = NULL;
+    int ns = 0;
+    size_t max_chars = 100u; /* smaller than 326-byte line 1, large enough for header + short_hit */
+    int rc = tripi_recall_stitch_and_distill(NULL, q, strlen(q), &hit, 1, max_chars, &spans, &ns);
+    CHECK(rc == 0 && ns == 1, "expected 1 distilled span (rc=%d ns=%d)", rc, ns);
+    if (rc == 0 && ns == 1) {
+        CHECK(spans[0].text_len <= max_chars, "span len %zu > max_chars %zu", spans[0].text_len, max_chars);
+        CHECK(spans[0].text && strstr(spans[0].text, "short_hit target_beta = 777;") != NULL,
+              "line picker broke early on oversized line instead of picking smaller high-IDF line: [%s]",
+              spans[0].text ? spans[0].text : "(null)");
+    }
+    tripi_recall_spans_free(spans, ns);
+}
+
+/* 4. UTF-8-safe single-line truncation when no single line fits */
+static void test_utf8_single_line_truncation(void) {
+    /* Single minified line with 3-byte (中 = E4 B8 AD) and 4-byte (🚀 = F0 9F 9A 80) UTF-8 chars */
+    const char *q = "minified_key";
+    char single[512];
+    size_t pos = 0;
+    const char *prefix = "minified_key=";
+    memcpy(single + pos, prefix, strlen(prefix));
+    pos += strlen(prefix);
+    for (int i = 0; i < 30; i++) {
+        const char *u = "\xE4\xB8\xAD\xF0\x9F\x9A\x80"; /* 7 bytes: 3-byte + 4-byte */
+        memcpy(single + pos, u, 7);
+        pos += 7;
+    }
+    single[pos] = '\0';
+
+    TriPiRecallHit hit = make_hit(2, "minified.js", 10, (int64_t)pos + 10, 1, 1, single);
+    for (size_t budget = 17u; budget <= 45u; budget += 3u) {
+        TriPiRecallSpan *spans = NULL;
+        int ns = 0;
+        int rc = tripi_recall_stitch_and_distill(NULL, q, strlen(q), &hit, 1, budget, &spans, &ns);
+        CHECK(rc == 0 && ns == 1, "single-line truncation failed for budget=%zu (rc=%d ns=%d)", budget, rc, ns);
+        if (rc == 0 && ns == 1) {
+            CHECK(spans[0].text_len > 0 && spans[0].text_len <= budget,
+                  "truncated len %zu out of (0, %zu]", spans[0].text_len, budget);
+            CHECK(is_valid_utf8(spans[0].text, spans[0].text_len),
+                  "truncated single line split a UTF-8 codepoint at budget=%zu", budget);
+        }
+        tripi_recall_spans_free(spans, ns);
+    }
+}
+
+/* 5. Token-budget calculation, iterative shrinking, omission on overflow, and bounded raw fallback */
+typedef struct {
+    int32_t base_overhead_toks;
+    size_t  bytes_per_tok;
+    int     calls;
+} MockTokCtx;
+
+static int32_t mock_count_toks(const char *merged_user, size_t merged_len, void *vctx) {
+    (void)merged_user;
+    MockTokCtx *c = (MockTokCtx *)vctx;
+    c->calls++;
+    size_t bpt = c->bytes_per_tok ? c->bytes_per_tok : 2u;
+    return c->base_overhead_toks + (int32_t)((merged_len + bpt - 1u) / bpt);
+}
+
+static void test_token_budget_shrinking_and_bounded_fallback(void) {
+    /* 5a. tripi_recall_compute_budget respects effective_context_window & headroom */
+    int32_t max_prompt = 0;
+    size_t  max_chars = 0;
+    int32_t avail = tripi_recall_compute_budget(4096, 1024, 120, 2048, &max_prompt, &max_chars);
+    /* ctx_lim = 1024, gen_headroom clamped to 256, max_prompt = 768, avail = min(768-120-16=632, 512) = 512 */
+    CHECK(avail == 512 && max_prompt == 768 && max_chars == 1536u,
+          "budget expected avail=512 max_prompt=768 max_chars=1536, got avail=%d mp=%d mc=%zu",
+          avail, max_prompt, max_chars);
+
+    /* Tight base prompt near effective_context_window -> must skip recall cleanly (avail == 0) */
+    avail = tripi_recall_compute_budget(4096, 512, 420, 128, &max_prompt, &max_chars);
+    CHECK(avail == 0 && max_chars == 0,
+          "tight base prompt should skip recall cleanly (got avail=%d mc=%zu)", avail, max_chars);
+
+    /* 5b. Iterative shrinking: drops tail spans / shrinks max_chars to fit max_prompt_toks */
+    const char *q = "check_budget_shrinking";
+    char hbuf[3][384];
+    TriPiRecallHit hits[3];
+    for (int i = 0; i < 3; i++) {
+        snprintf(hbuf[i], sizeof(hbuf[i]),
+                 "[rank_%d.c:L1-L4]\ncheck_budget_shrinking payload_%d "
+                 "11111111112222222222333333333344444444445555555555\n"
+                 "extra_line_%d 6666666666777777777788888888889999999999\n",
+                 i, i, i);
+        hits[i] = make_hit(i + 1, i == 0 ? "rank_0.c" : (i == 1 ? "rank_1.c" : "rank_2.c"),
+                           10, 220, 1, 4, hbuf[i]);
+    }
+
+    MockTokCtx mctx = { 100, 2u, 0 }; /* 100 base overhead + 1 tok per 2 bytes */
+    char *merged = NULL;
+    size_t merged_len = 0;
+    /* Allow max_prompt_toks = 230 => at most ~260 bytes of merged_user; all 3 spans (~650B) won't fit */
+    int rc = tripi_recall_pack_user_turn(NULL, q, strlen(q), hits, 3, 1200u, 230,
+                                         mock_count_toks, &mctx, false, &merged, &merged_len);
+    CHECK(rc == 0 && merged != NULL, "shrinking pack should succeed (rc=%d merged=%p)", rc, (void *)merged);
+    if (merged) {
+        int32_t final_toks = mock_count_toks(merged, merged_len, &mctx);
+        CHECK(final_toks <= 230, "packed prompt tokens %d exceeded max_prompt_toks 230", final_toks);
+        CHECK(strstr(merged, "rank_0.c") != NULL, "rank #0 span must be kept when shrinking");
+        CHECK(strstr(merged, "rank_2.c") == NULL, "tail span rank_2.c should be dropped under tight budget");
+        free(merged);
+    }
+
+    /* 5c. Ultra-tight budget: cannot fit even minimal recall -> cleanly omits recall (merged == NULL) */
+    MockTokCtx tight_ctx = { 225, 2u, 0 };
+    merged = NULL;
+    merged_len = 0;
+    rc = tripi_recall_pack_user_turn(NULL, q, strlen(q), hits, 3, 1200u, 230,
+                                     mock_count_toks, &tight_ctx, false, &merged, &merged_len);
+    CHECK(rc == 0 && merged == NULL && merged_len == 0,
+          "ultra-tight budget must cleanly omit recall instead of overflowing (rc=%d merged=%p len=%zu)",
+          rc, (void *)merged, merged_len);
+
+    /* 5d. Bounded raw-hits fallback: UTF-8-safe truncation, never dumps unbounded hit text */
+    char huge[2048];
+    size_t hp = 0;
+    while (hp + 7u < sizeof(huge) - 1u) {
+        memcpy(huge + hp, "\xE4\xB8\xAD\xF0\x9F\x9A\x80", 7u);
+        hp += 7u;
+    }
+    huge[hp] = '\0';
+    TriPiRecallHit huge_hit = make_hit(99, "huge_utf8.txt", 1, (int64_t)hp, 1, 1, huge);
+    MockTokCtx fb_ctx = { 50, 2u, 0 };
+    merged = NULL;
+    merged_len = 0;
+    rc = tripi_recall_pack_user_turn(NULL, q, strlen(q), &huge_hit, 1, 512u, 150,
+                                     mock_count_toks, &fb_ctx, true, &merged, &merged_len);
+    CHECK(rc == 0 && merged != NULL, "bounded raw fallback should fit after shrinking (rc=%d)", rc);
+    if (merged) {
+        int32_t final_toks = mock_count_toks(merged, merged_len, &fb_ctx);
+        CHECK(final_toks <= 150, "raw fallback tokens %d exceeded max_prompt_toks 150", final_toks);
+        CHECK(merged_len < 300u, "raw fallback dumped unbounded text (%zu bytes)", merged_len);
+        CHECK(is_valid_utf8(merged, merged_len), "raw fallback produced invalid UTF-8");
+        free(merged);
+    }
+}
+
+int main(void) {
+    test_rank_restoration_and_corroboration();
+    test_strict_max_chars_and_rank_weights();
+    test_long_line_skip_not_early_break();
+    test_utf8_single_line_truncation();
+    test_token_budget_shrinking_and_bounded_fallback();
+
+    if (g_fail == 0) {
+        printf("PASS: test_recall_pack_unit (%d checks)\n", g_pass);
+        return 0;
+    }
+    fprintf(stderr, "FAIL: test_recall_pack_unit (%d passed, %d failed)\n", g_pass, g_fail);
+    return 1;
+}

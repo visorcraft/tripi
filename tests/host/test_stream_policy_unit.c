@@ -5,6 +5,7 @@
 #include <assert.h>
 #include <fcntl.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1742,6 +1743,470 @@ static void test_wait_ready_batched_drain_and_error(void) {
     close(fd);
 }
 
+/* ----------------------------------------------------------------------------
+ * 21. Concurrent PLE foreground fetch + background prewarm (TSan + ASan)
+ * ---------------------------------------------------------------------------- */
+typedef struct {
+    TriPiStreamStore *st;
+    uint32_t row_bytes;
+    uint32_t n_rows;
+    int tid;
+    int iters;
+    int failed;
+} PleConcReaderArg;
+
+static void *ple_conc_reader_worker(void *arg) {
+    PleConcReaderArg *a = (PleConcReaderArg *)arg;
+    const int batch_n = 16;
+    uint32_t ids[16];
+    uint8_t *out = (uint8_t *)malloc((size_t)batch_n * a->row_bytes);
+    if (!out) {
+        a->failed = 1;
+        return NULL;
+    }
+    for (int it = 0; it < a->iters; it++) {
+        for (int i = 0; i < batch_n; i++) {
+            ids[i] = (uint32_t)((it * 13 + a->tid * 29 + i * 7) % (int)a->n_rows);
+        }
+        ids[batch_n - 1] = ids[0]; /* duplicate row in batch */
+        if (tripi_stream_ple_fetch_raw(a->st, ids, batch_n, out) != 0) {
+            a->failed = 1;
+            break;
+        }
+        for (int i = 0; i < batch_n; i++) {
+            const uint8_t *got = out + (size_t)i * a->row_bytes;
+            uint32_t r = ids[i];
+            uint8_t exp0 = (uint8_t)((r * 37u + 5u) & 0xFFu);
+            uint8_t exp_last = (uint8_t)((r * 37u + (a->row_bytes - 1u) * 11u + 5u) & 0xFFu);
+            if (got[0] != exp0 || got[a->row_bytes - 1u] != exp_last) {
+                a->failed = 2;
+                break;
+            }
+        }
+        if (a->failed) break;
+    }
+    free(out);
+    return NULL;
+}
+
+static void test_ple_concurrent_fetch_and_prewarm(void) {
+    const uint32_t ROW_B = 128u;
+    const uint32_t N_ROWS = 512u;
+    char tmpl[] = "/tmp/tripi_ple_conc_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0, "mkstemp failed");
+    unlink(tmpl);
+
+    uint8_t *row = (uint8_t *)malloc(ROW_B);
+    CHECK(row != NULL, "malloc failed");
+    for (uint32_t r = 0; r < N_ROWS; r++) {
+        for (uint32_t b = 0; b < ROW_B; b++) {
+            row[b] = (uint8_t)((r * 37u + b * 11u + 5u) & 0xFFu);
+        }
+        CHECK(pwrite(fd, row, ROW_B, (off_t)r * (off_t)ROW_B) == (ssize_t)ROW_B, "pwrite failed");
+    }
+    free(row);
+
+    size_t map_sz = (size_t)N_ROWS * ROW_B;
+    void *map = mmap(NULL, map_sz, PROT_READ, MAP_SHARED, fd, 0);
+    CHECK(map != MAP_FAILED, "mmap failed");
+
+    TriPiStreamConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.ple_cache_bytes = 64ULL * (ROW_B + 8u);
+    cfg.io_backend = TRIPI_STREAM_IO_PREAD_BUFFERED;
+    TriPiStreamStore *st = tripi_stream_create(&cfg);
+    CHECK(st != NULL, "ple store create failed");
+    CHECK(tripi_stream_ple_init(st, fd, 0, ROW_B, N_ROWS, 0) == 0, "ple_init failed");
+    CHECK(tripi_stream_ple_bind_mmap(st, map, (uint64_t)map_sz) == 0, "bind_mmap failed");
+    CHECK(tripi_stream_ple_apply_prewarm(st, 1, N_ROWS) == 0, "apply_prewarm failed");
+
+    pthread_t th[3];
+    PleConcReaderArg args[3];
+    for (int t = 0; t < 3; t++) {
+        args[t].st = st;
+        args[t].row_bytes = ROW_B;
+        args[t].n_rows = N_ROWS;
+        args[t].tid = t;
+        args[t].iters = 40;
+        args[t].failed = 0;
+        CHECK(pthread_create(&th[t], NULL, ple_conc_reader_worker, &args[t]) == 0, "pthread_create failed");
+    }
+    for (int t = 0; t < 3; t++) {
+        pthread_join(th[t], NULL);
+        CHECK(args[t].failed == 0, "concurrent reader %d failed (code=%d)", t, args[t].failed);
+    }
+
+    tripi_stream_destroy(st);
+    munmap(map, map_sz);
+    close(fd);
+}
+
+/* ----------------------------------------------------------------------------
+ * 22. PLE io_uring failure fallback under concurrency + recovery on reinit
+ * ---------------------------------------------------------------------------- */
+typedef struct {
+    TriPiStreamStore *st;
+    uint32_t row_bytes;
+    int expect_err;
+    int failed;
+} PleErrConcArg;
+
+static void *ple_err_conc_worker(void *arg) {
+    PleErrConcArg *a = (PleErrConcArg *)arg;
+    uint32_t ids[4] = { 0, 1, 2, 3 };
+    uint8_t *out = (uint8_t *)calloc(4, a->row_bytes);
+    if (!out) { a->failed = 1; return NULL; }
+    for (int i = 0; i < 12; i++) {
+        int rc = tripi_stream_ple_fetch_raw(a->st, ids, 4, out);
+        if (a->expect_err) {
+            if (rc >= 0) { a->failed = 2; break; }
+        } else {
+            if (rc != 0) { a->failed = 3; break; }
+            for (int j = 0; j < 4; j++) {
+                uint8_t exp = (uint8_t)((ids[j] * 19u + 7u) & 0xFFu);
+                if (out[(size_t)j * a->row_bytes] != exp) { a->failed = 4; break; }
+            }
+            if (a->failed) break;
+        }
+    }
+    free(out);
+    return NULL;
+}
+
+static void test_ple_uring_failure_fallback_under_concurrency(void) {
+    const uint32_t ROW_B = 256u;
+    const uint32_t N_ROWS = 16u;
+    char tmpl[] = "/tmp/tripi_ple_err_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0, "mkstemp failed");
+    unlink(tmpl);
+
+    uint8_t buf[256];
+    for (uint32_t r = 0; r < N_ROWS; r++) {
+        memset(buf, (int)((r * 19u + 7u) & 0xFFu), ROW_B);
+        CHECK(pwrite(fd, buf, ROW_B, (off_t)r * (off_t)ROW_B) == (ssize_t)ROW_B, "pwrite failed");
+    }
+
+    int bad_fd = dup(fd);
+    CHECK(bad_fd >= 0, "dup failed");
+
+    TriPiStreamConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.ple_cache_bytes = 0; /* bypass cache so every fetch hits I/O path */
+    cfg.io_backend = TRIPI_STREAM_IO_PREAD_BUFFERED;
+    TriPiStreamStore *st = tripi_stream_create(&cfg);
+    CHECK(st != NULL, "store create failed");
+    CHECK(tripi_stream_ple_init(st, bad_fd, 0, ROW_B, N_ROWS, 0) == 0, "ple_init(bad_fd) failed");
+    close(bad_fd); /* close AFTER ple_init so io_uring_queue_init cannot reuse bad_fd */
+
+    pthread_t th[4];
+    PleErrConcArg args[4];
+    for (int t = 0; t < 4; t++) {
+        args[t].st = st;
+        args[t].row_bytes = ROW_B;
+        args[t].expect_err = 1;
+        args[t].failed = 0;
+        CHECK(pthread_create(&th[t], NULL, ple_err_conc_worker, &args[t]) == 0, "pthread_create failed");
+    }
+    for (int t = 0; t < 4; t++) {
+        pthread_join(th[t], NULL);
+        CHECK(args[t].failed == 0, "error fallback worker %d failed (code=%d)", t, args[t].failed);
+    }
+
+    /* Reinit onto valid fd and verify concurrent fetches recover cleanly */
+    CHECK(tripi_stream_ple_init(st, fd, 0, ROW_B, N_ROWS, 0) == 0, "ple_init(valid_fd) failed");
+    for (int t = 0; t < 4; t++) {
+        args[t].expect_err = 0;
+        args[t].failed = 0;
+        CHECK(pthread_create(&th[t], NULL, ple_err_conc_worker, &args[t]) == 0, "pthread_create failed");
+    }
+    for (int t = 0; t < 4; t++) {
+        pthread_join(th[t], NULL);
+        CHECK(args[t].failed == 0, "recovery worker %d failed (code=%d)", t, args[t].failed);
+    }
+
+    tripi_stream_destroy(st);
+    close(fd);
+}
+
+/* ----------------------------------------------------------------------------
+ * 23. PLE reinit (including nb==0 clearing), rebind, and destroy cycles
+ * ---------------------------------------------------------------------------- */
+static void test_ple_reinit_rebind_destroy_cycles(void) {
+    char tmpl[] = "/tmp/tripi_ple_reinit_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0, "mkstemp failed");
+    unlink(tmpl);
+
+    const size_t file_sz = 64u * 4096u;
+    uint8_t *data = (uint8_t *)malloc(file_sz);
+    CHECK(data != NULL, "malloc failed");
+    for (size_t i = 0; i < file_sz; i++) data[i] = (uint8_t)((i * 13u + 1u) & 0xFFu);
+    CHECK(pwrite(fd, data, file_sz, 0) == (ssize_t)file_sz, "pwrite failed");
+
+    void *map = mmap(NULL, file_sz, PROT_READ, MAP_SHARED, fd, 0);
+    CHECK(map != MAP_FAILED, "mmap failed");
+
+    TriPiStreamConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.ple_cache_bytes = 2048u; /* enough for 64B rows, too small for 4096B rows (nb == 0) */
+    cfg.io_backend = TRIPI_STREAM_IO_PREAD_BUFFERED;
+    TriPiStreamStore *st = tripi_stream_create(&cfg);
+    CHECK(st != NULL, "store create failed");
+
+    /* Cycle 1: small rows (nb > 0) + active prewarm */
+    CHECK(tripi_stream_ple_init(st, fd, 0, 64u, 256u, 0) == 0, "init small failed");
+    CHECK(tripi_stream_ple_bind_mmap(st, map, (uint64_t)file_sz) == 0, "bind failed");
+    CHECK(tripi_stream_ple_apply_prewarm(st, 1, 256u) == 0, "prewarm failed");
+
+    /* Cycle 2: reinit directly while prewarm active into nb == 0 (row_bytes > budget) */
+    CHECK(tripi_stream_ple_init(st, fd, 0, 4096u, 32u, 0) == 0, "reinit nb==0 failed");
+    uint32_t ids2[4] = { 0, 3, 7, 15 };
+    uint8_t *out4k = (uint8_t *)malloc(4u * 4096u);
+    CHECK(out4k != NULL, "malloc out4k failed");
+    CHECK(tripi_stream_ple_prefetch(st, ids2, 4) == 0, "prefetch with nb==0 must no-op cleanly");
+    CHECK(tripi_stream_ple_fetch_raw(st, ids2, 4, out4k) == 0, "fetch with nb==0 failed");
+    for (int i = 0; i < 4; i++) {
+        CHECK(memcmp(out4k + (size_t)i * 4096u, data + (size_t)ids2[i] * 4096u, 4096u) == 0,
+              "nb==0 fetch mismatch at %d", i);
+    }
+    free(out4k);
+
+    /* Cycle 3: reinit back to small rows, rebind NULL/unaligned, destroy while prewarm active */
+    CHECK(tripi_stream_ple_init(st, fd, 128u, 64u, 128u, 0) == 0, "reinit small2 failed");
+    CHECK(tripi_stream_ple_bind_mmap(st, NULL, 0) == 0, "unbind mmap failed");
+    CHECK(tripi_stream_ple_bind_mmap(st, (const uint8_t *)map + 128u, (uint64_t)(file_sz - 128u)) == 0,
+          "rebind offset mmap failed");
+    CHECK(tripi_stream_ple_apply_prewarm(st, 1, 128u) == 0, "prewarm2 failed");
+
+    uint8_t out64[4 * 64];
+    CHECK(tripi_stream_ple_fetch_raw(st, ids2, 4, out64) == 0, "fetch after reinit failed");
+    for (int i = 0; i < 4; i++) {
+        CHECK(memcmp(out64 + (size_t)i * 64u, data + 128u + (size_t)ids2[i] * 64u, 64u) == 0,
+              "reinit offset fetch mismatch at %d", i);
+    }
+
+    tripi_stream_destroy(st);
+    munmap(map, file_sz);
+    free(data);
+    close(fd);
+}
+
+/* ----------------------------------------------------------------------------
+ * 24. PLE O_DIRECT rows > 8192B, unaligned offsets, short-at-EOF, and >bounce_cap
+ * ---------------------------------------------------------------------------- */
+static void test_ple_o_direct_large_rows_unaligned_and_eof(void) {
+    /* Part A: row_bytes = 20000 (> 8192B, slot_stride = 24576 -> max_batch = 42 < 64),
+     * unaligned file_off = 513, N_ROWS = 75 -> non-4K-aligned EOF, fetch 70 unique rows (>64 & >max_batch). */
+    const uint32_t ROW_B = 20000u;
+    const uint64_t FILE_OFF = 513u;
+    const uint32_t N_ROWS = 75u;
+    const size_t total_sz = (size_t)FILE_OFF + (size_t)N_ROWS * ROW_B;
+
+    char tmpl[] = "/tmp/tripi_ple_odirect_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0, "mkstemp failed");
+    unlink(tmpl);
+
+    uint8_t *file_buf = (uint8_t *)malloc(total_sz);
+    CHECK(file_buf != NULL, "malloc file_buf failed");
+    memset(file_buf, 0xA5, (size_t)FILE_OFF);
+    for (uint32_t r = 0; r < N_ROWS; r++) {
+        uint8_t *dst = file_buf + FILE_OFF + (size_t)r * ROW_B;
+        for (uint32_t b = 0; b < ROW_B; b++) {
+            dst[b] = (uint8_t)((r * 43u + b * 3u + 17u) & 0xFFu);
+        }
+    }
+    CHECK(pwrite(fd, file_buf, total_sz, 0) == (ssize_t)total_sz, "pwrite failed");
+
+    TriPiStreamConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.ple_cache_bytes = 0; /* force every row through direct-I/O bounce path */
+    cfg.io_backend = TRIPI_STREAM_IO_PREAD_BUFFERED;
+    TriPiStreamStore *st = tripi_stream_create(&cfg);
+    CHECK(st != NULL, "store create failed");
+    CHECK(tripi_stream_ple_init(st, fd, FILE_OFF, ROW_B, N_ROWS, 1) == 0, "ple_init o_direct failed");
+
+    /* Fetch 72 rows (70 unique including final row N_ROWS-1 at unaligned EOF + 2 duplicates) */
+    uint32_t ids[72];
+    for (int i = 0; i < 69; i++) ids[i] = (uint32_t)((i * 7 + 1) % (int)(N_ROWS - 1));
+    ids[69] = N_ROWS - 1u; /* exact EOF row */
+    ids[70] = N_ROWS - 1u; /* duplicate EOF row */
+    ids[71] = ids[0];
+
+    uint8_t *out = (uint8_t *)calloc(72u, ROW_B);
+    CHECK(out != NULL, "calloc out failed");
+    CHECK(tripi_stream_ple_fetch_raw(st, ids, 72, out) == 0,
+          "O_DIRECT large-row unaligned+EOF fetch failed");
+    for (int i = 0; i < 72; i++) {
+        const uint8_t *exp = file_buf + FILE_OFF + (size_t)ids[i] * ROW_B;
+        const uint8_t *got = out + (size_t)i * ROW_B;
+        CHECK(memcmp(got, exp, ROW_B) == 0,
+              "O_DIRECT large-row mismatch at idx=%d row=%u", i, ids[i]);
+    }
+    free(out);
+    free(file_buf);
+    close(fd);
+
+    /* Part B: row_bytes > bounce_cap (1 MiB + 4096 = 1052672B) with use_o_direct = 1 and unaligned EOF.
+     * Must cleanly fall back to exact_pread_aligned without overflowing bounce or issuing unaligned uring. */
+    const uint32_t HUGE_RB = 1024u * 1024u + 4096u;
+    const uint64_t HUGE_OFF = 123u;
+    const uint32_t HUGE_N = 3u;
+    const size_t huge_sz = (size_t)HUGE_OFF + (size_t)HUGE_N * HUGE_RB;
+
+    char tmpl2[] = "/tmp/tripi_ple_huge_XXXXXX";
+    int fd2 = mkstemp(tmpl2);
+    CHECK(fd2 >= 0, "mkstemp2 failed");
+    unlink(tmpl2);
+
+    uint8_t *hrow = (uint8_t *)malloc(HUGE_RB);
+    CHECK(hrow != NULL, "malloc hrow failed");
+    uint8_t pad[123];
+    memset(pad, 0x5A, sizeof(pad));
+    CHECK(pwrite(fd2, pad, sizeof(pad), 0) == (ssize_t)sizeof(pad), "pwrite pad failed");
+    for (uint32_t r = 0; r < HUGE_N; r++) {
+        memset(hrow, (int)(0x30u + r), HUGE_RB);
+        hrow[0] = (uint8_t)(0xA0u + r);
+        hrow[HUGE_RB - 1u] = (uint8_t)(0xB0u + r);
+        CHECK(pwrite(fd2, hrow, HUGE_RB, (off_t)(HUGE_OFF + (uint64_t)r * HUGE_RB)) == (ssize_t)HUGE_RB,
+              "pwrite huge row failed");
+    }
+    free(hrow);
+
+    CHECK(tripi_stream_ple_init(st, fd2, HUGE_OFF, HUGE_RB, HUGE_N, 1) == 0, "ple_init huge o_direct failed");
+    uint32_t hids[3] = { 2, 0, 1 };
+    uint8_t *hout = (uint8_t *)calloc(3u, HUGE_RB);
+    CHECK(hout != NULL, "calloc hout failed");
+    CHECK(tripi_stream_ple_fetch_raw(st, hids, 3, hout) == 0, "huge O_DIRECT fallback fetch failed");
+    for (int i = 0; i < 3; i++) {
+        const uint8_t *got = hout + (size_t)i * HUGE_RB;
+        uint32_t r = hids[i];
+        CHECK(got[0] == (uint8_t)(0xA0u + r) &&
+              got[HUGE_RB / 2u] == (uint8_t)(0x30u + r) &&
+              got[HUGE_RB - 1u] == (uint8_t)(0xB0u + r),
+              "huge O_DIRECT payload mismatch at idx=%d row=%u", i, r);
+    }
+    free(hout);
+    tripi_stream_destroy(st);
+    close(fd2);
+    (void)huge_sz;
+}
+
+/* ----------------------------------------------------------------------------
+ * 25. Patch 9: MADV_POPULATE_READ modes (0/1/2), chunking, unaligned end,
+ *     prewarm_rows clamping, O_DIRECT skip, resident exclusion, and 312B ABI
+ * ---------------------------------------------------------------------------- */
+static void test_ple_prewarm_modes_and_unaligned_end(void) {
+    CHECK(sizeof(TriPiStreamStats) == 312u, "TriPiStreamStats ABI must remain 312 bytes");
+
+    /* Verify is_resident_mode == 1 exclusion from auto-prewarm (normal and forced) */
+    TriPiPlePolicyInput pin;
+    TriPiPlePolicyDecision dec;
+    memset(&pin, 0, sizeof(pin));
+    pin.model_kind = TRIPI_STREAM_MODEL_QWEN4;
+    pin.is_resident_mode = 1;
+    pin.ple_table_bytes = 512ULL * 1024ULL * 1024ULL;
+    pin.ple_row_bytes = 2048u;
+    pin.requested_cache_bytes = 64ULL * 1024ULL * 1024ULL;
+    pin.available_ram_bytes = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+    pin.expected_ple_io_stall_frac = 0.25; /* high stall, but resident mode must still skip prewarm */
+    pin.force_enable = 1;
+    tripi_stream_policy_recommend_ple(&pin, &dec);
+    CHECK(dec.admit_prewarm == 0 && dec.prewarm_rows == 0,
+          "resident mode must exclude auto-prewarm even when forced");
+    pin.force_enable = 0;
+    tripi_stream_policy_recommend_ple(&pin, &dec);
+    CHECK(dec.admit_prewarm == 0 && dec.prewarm_rows == 0,
+          "resident mode must exclude auto-prewarm");
+
+    /* Unaligned-start & unaligned-end mapping spanning 3 pages */
+    long pgsz_l = sysconf(_SC_PAGESIZE);
+    size_t pgsz = (pgsz_l > 0) ? (size_t)pgsz_l : 4096u;
+    const uint32_t ROW_B = 512u;
+    const uint32_t N_ROWS = (uint32_t)((pgsz + 1024u) / ROW_B);
+    const size_t lead_off = pgsz - 37u; /* starts 37 bytes before page 1 */
+    const size_t file_sz = lead_off + (size_t)N_ROWS * ROW_B; /* ends mid-page */
+
+    char tmpl[] = "/tmp/tripi_ple_madv_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0, "mkstemp failed");
+    unlink(tmpl);
+
+    uint8_t *file_buf = (uint8_t *)malloc(file_sz);
+    CHECK(file_buf != NULL, "malloc failed");
+    memset(file_buf, 0xCC, lead_off);
+    for (uint32_t r = 0; r < N_ROWS; r++) {
+        memset(file_buf + lead_off + (size_t)r * ROW_B, (int)((r * 17u + 9u) & 0xFFu), ROW_B);
+    }
+    CHECK(pwrite(fd, file_buf, file_sz, 0) == (ssize_t)file_sz, "pwrite failed");
+
+    void *map = mmap(NULL, file_sz, PROT_READ, MAP_SHARED, fd, 0);
+    CHECK(map != MAP_FAILED, "mmap failed");
+
+    const char *modes[3] = { "0", "1", "2" };
+    for (int m = 0; m < 3; m++) {
+        setenv("TRIPI_PLE_PREWARM_MODE", modes[m], 1);
+        setenv("TRIPI_PLE_PREWARM_CHUNK_MB", "1", 1);
+
+        TriPiStreamConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.ple_cache_bytes = 32ULL * (ROW_B + 8u);
+        cfg.io_backend = TRIPI_STREAM_IO_PREAD_BUFFERED;
+        TriPiStreamStore *st = tripi_stream_create(&cfg);
+        CHECK(st != NULL, "store create failed for mode %s", modes[m]);
+        CHECK(tripi_stream_ple_init(st, fd, (uint64_t)lead_off, ROW_B, N_ROWS, 0) == 0,
+              "ple_init failed for mode %s", modes[m]);
+        CHECK(tripi_stream_ple_bind_mmap(st, (const uint8_t *)map + lead_off, (uint64_t)N_ROWS * ROW_B) == 0,
+              "bind_mmap unaligned failed for mode %s", modes[m]);
+        /* Intentionally pass prewarm_rows >> N_ROWS to verify clamping against ps->n_rows */
+        CHECK(tripi_stream_ple_apply_prewarm(st, 1, N_ROWS + 50000u) == 0,
+              "apply_prewarm clamped failed for mode %s", modes[m]);
+
+        uint32_t ids[4] = { 0, N_ROWS / 2u, N_ROWS - 1u, 1 };
+        uint8_t out[4 * 512];
+        CHECK(tripi_stream_ple_fetch_raw(st, ids, 4, out) == 0,
+              "fetch failed in prewarm mode %s", modes[m]);
+        for (int i = 0; i < 4; i++) {
+            CHECK(memcmp(out + (size_t)i * ROW_B,
+                         file_buf + lead_off + (size_t)ids[i] * ROW_B, ROW_B) == 0,
+                  "payload mismatch in prewarm mode %s at %d", modes[m], i);
+        }
+        /* Join prewarm worker before changing env vars */
+        tripi_stream_destroy(st);
+    }
+
+    /* Also verify O_DIRECT skips page-cache population cleanly during prewarm */
+    setenv("TRIPI_PLE_PREWARM_MODE", "1", 1);
+    TriPiStreamConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.ple_cache_bytes = 32ULL * (ROW_B + 8u);
+    cfg.io_backend = TRIPI_STREAM_IO_PREAD_BUFFERED;
+    TriPiStreamStore *st_od = tripi_stream_create(&cfg);
+    CHECK(st_od != NULL, "store create failed for o_direct prewarm");
+    CHECK(tripi_stream_ple_init(st_od, fd, (uint64_t)lead_off, ROW_B, N_ROWS, 1) == 0, "ple_init od failed");
+    CHECK(tripi_stream_ple_bind_mmap(st_od, (const uint8_t *)map + lead_off, (uint64_t)N_ROWS * ROW_B) == 0,
+          "bind_mmap od failed");
+    CHECK(tripi_stream_ple_apply_prewarm(st_od, 1, N_ROWS) == 0, "apply_prewarm od failed");
+    uint32_t ids_od[2] = { 0, N_ROWS - 1u };
+    uint8_t out_od[2 * 512];
+    CHECK(tripi_stream_ple_fetch_raw(st_od, ids_od, 2, out_od) == 0, "fetch od after prewarm failed");
+    for (int i = 0; i < 2; i++) {
+        CHECK(memcmp(out_od + (size_t)i * ROW_B,
+                     file_buf + lead_off + (size_t)ids_od[i] * ROW_B, ROW_B) == 0,
+              "od payload mismatch at %d", i);
+    }
+    tripi_stream_destroy(st_od);
+
+    unsetenv("TRIPI_PLE_PREWARM_MODE");
+    unsetenv("TRIPI_PLE_PREWARM_CHUNK_MB");
+
+    munmap(map, file_sz);
+    free(file_buf);
+    close(fd);
+}
+
 int main(void) {
     printf("Running W10 stream policy unit tests...\n");
     RUN_TEST(test_observer_transition_and_precision_recall);
@@ -1764,6 +2229,11 @@ int main(void) {
     RUN_TEST(test_wait_next_completion_driven_and_error_drain);
     RUN_TEST(test_expire_prefetch_unsubmitted_preserves_demanded);
     RUN_TEST(test_wait_ready_batched_drain_and_error);
+    RUN_TEST(test_ple_concurrent_fetch_and_prewarm);
+    RUN_TEST(test_ple_uring_failure_fallback_under_concurrency);
+    RUN_TEST(test_ple_reinit_rebind_destroy_cycles);
+    RUN_TEST(test_ple_o_direct_large_rows_unaligned_and_eof);
+    RUN_TEST(test_ple_prewarm_modes_and_unaligned_end);
 
     if (g_tests_failed == 0) {
         printf("ALL PASS (%d/%d tests)\n", g_tests_run, g_tests_run);

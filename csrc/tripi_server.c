@@ -863,10 +863,12 @@ static void handle_recall_query(ServerState *srv, int fd, const HttpReq *req) {
                 tripi_jb_printf(&jb,
                     ",\"src_byte_start\":%lld,\"src_byte_end\":%lld"
                     ",\"src_char_start\":%lld,\"src_char_end\":%lld"
-                    ",\"src_line_start\":%d,\"src_line_end\":%d,\"idf_score\":%.3f,\"text\":",
+                    ",\"src_line_start\":%d,\"src_line_end\":%d,\"idf_score\":%.3f"
+                    ",\"best_rank\":%d,\"hit_count\":%d,\"text\":",
                     (long long)spans[i].src_byte_start, (long long)spans[i].src_byte_end,
                     (long long)spans[i].src_char_start, (long long)spans[i].src_char_end,
-                    spans[i].src_line_start, spans[i].src_line_end, spans[i].idf_score);
+                    spans[i].src_line_start, spans[i].src_line_end, spans[i].idf_score,
+                    spans[i].best_rank, spans[i].hit_count);
                 tripi_jb_str(&jb, spans[i].text ? spans[i].text : "", spans[i].text_len);
                 tripi_jb_putc(&jb, '}');
             }
@@ -1251,6 +1253,34 @@ static void handle_images_generations(ServerState *srv, int fd, const HttpReq *r
     tripi_jb_free(&jb);
 }
 
+typedef struct {
+    const char           *arch;
+    const char           *tmpl;
+    TriPiChatMessage     *msgs;
+    int                   out_nm;
+    int                   last_user_idx;
+    bool                  enable_think;
+    const TriPiTokenizer *tok;
+    int32_t               asst_prefill_toks;
+} RecallPromptCountCtx;
+
+static int32_t recall_count_chat_prompt_toks(const char *merged_user, size_t merged_len, void *vctx) {
+    (void)merged_len;
+    RecallPromptCountCtx *ctx = (RecallPromptCountCtx *)vctx;
+    const char *saved = ctx->msgs[ctx->last_user_idx].content;
+    ctx->msgs[ctx->last_user_idx].content = merged_user;
+    size_t plen = 0;
+    char *pbuf = tripi_chat_render(ctx->arch, ctx->tmpl, ctx->msgs, ctx->out_nm, ctx->enable_think, &plen);
+    ctx->msgs[ctx->last_user_idx].content = saved;
+    if (!pbuf) return -1;
+    int32_t *ids = NULL;
+    int32_t nt = tripi_tok_encode(ctx->tok, pbuf, plen, -1, true, &ids);
+    free(ids);
+    free(pbuf);
+    if (nt <= 0) return -1;
+    return nt + ctx->asst_prefill_toks;
+}
+
 static void handle_completions(ServerState *srv, int fd, const HttpReq *req, bool is_chat) {
     if (srv->is_anima || srv->is_ideogram4) {
         send_http_error(fd, 400, "Bad Request", "loaded model is text-to-image; use POST /v1/images/generations");
@@ -1597,37 +1627,37 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
         }
 
         if (use_recall && srv->recall && last_user && last_user_len > 0 && last_user_idx >= 0) {
-            TriPiRecallHit *hits = NULL;
-            int nh = 0;
-            if (tripi_recall_store_query(srv->recall, last_user, last_user_len, srv->recall_top_k, true, &hits, &nh) == 0 && nh > 0) {
-                TriPiRecallSpan *spans = NULL;
-                int ns = 0;
-                TriPiJsonBuf rb;
-                tripi_jb_init(&rb, 2048);
-                tripi_jb_puts(&rb, "Relevant retrieved context from local memory:\n");
-                if (tripi_recall_stitch_and_distill(srv->recall, last_user, last_user_len,
-                                                    hits, nh, 4096u, &spans, &ns) == 0 && ns > 0) {
-                    for (int si = 0; si < ns; si++) {
-                        tripi_jb_printf(&rb, "--- %s:L%d-L%d ---\n",
-                                        spans[si].doc_id[0] ? spans[si].doc_id : "mem",
-                                        spans[si].src_line_start, spans[si].src_line_end);
-                        tripi_jb_raw(&rb, spans[si].text ? spans[si].text : "", spans[si].text_len);
-                        tripi_jb_puts(&rb, "\n");
+            const TriPiTokenizer *rtok = tripi_engine_tokenizer(srv->eng);
+            int32_t asst_prefill_toks = 0;
+            if (asst_prefill && asst_prefill_len > 0 && rtok) {
+                int32_t *ap_ids = NULL;
+                int32_t apt = tripi_tok_encode(rtok, asst_prefill, asst_prefill_len, -1, false, &ap_ids);
+                free(ap_ids);
+                if (apt > 0) asst_prefill_toks = apt;
+            }
+            RecallPromptCountCtx rctx = {
+                srv->info.arch, tmpl, msgs, out_nm, last_user_idx, enable_think, rtok, asst_prefill_toks
+            };
+            int32_t base_toks = rtok ? recall_count_chat_prompt_toks(last_user, last_user_len, &rctx) : 0;
+            int32_t max_prompt_toks = 0;
+            size_t  dyn_max_chars = 0;
+            int32_t avail_recall_toks = tripi_recall_compute_budget(
+                srv->info.tmax, srv->info.effective_context_window,
+                base_toks, gp.max_new, &max_prompt_toks, &dyn_max_chars);
+            if (avail_recall_toks > 0 && dyn_max_chars > 0) {
+                TriPiRecallHit *hits = NULL;
+                int nh = 0;
+                if (tripi_recall_store_query(srv->recall, last_user, last_user_len, srv->recall_top_k, true, &hits, &nh) == 0 && nh > 0) {
+                    size_t merged_len = 0;
+                    if (tripi_recall_pack_user_turn(srv->recall, last_user, last_user_len,
+                                                    hits, nh, dyn_max_chars, max_prompt_toks,
+                                                    recall_count_chat_prompt_toks, &rctx, false,
+                                                    &merged_user, &merged_len) == 0 && merged_user) {
+                        /* Inject AFTER stable system + stable history (at the final user turn!) */
+                        msgs[last_user_idx].content = merged_user;
                     }
-                    tripi_recall_spans_free(spans, ns);
-                } else {
-                    for (int h = 0; h < nh; h++) {
-                        tripi_jb_printf(&rb, "--- Chunk %lld ---\n", (long long)hits[h].chunk_id);
-                        tripi_jb_raw(&rb, hits[h].text ? hits[h].text : "", hits[h].text_len);
-                        tripi_jb_puts(&rb, "\n");
-                    }
+                    tripi_recall_hits_free(hits, nh);
                 }
-                tripi_recall_hits_free(hits, nh);
-                tripi_jb_puts(&rb, "\nUser query:\n");
-                tripi_jb_raw(&rb, last_user, last_user_len);
-                merged_user = rb.buf;
-                /* Inject AFTER stable system + stable history (at the final user turn!) */
-                msgs[last_user_idx].content = merged_user;
             }
         }
 

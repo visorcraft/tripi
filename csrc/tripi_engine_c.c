@@ -768,10 +768,14 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
     TriPiEngine *eng = (TriPiEngine *)calloc(1, sizeof(TriPiEngine));
     if (!eng) return NULL;
     eng->dma_lat_fd = -1;
+    tripi_spec_econ_prior_reset(&eng->spec_prior);
+    pthread_mutex_init(&eng->spec_prior_mu, NULL);
     eng->w2_pf_allow_npu  = -1;
     eng->w2_pf_allow_gpu  = -1;
     eng->w2_dec_allow_gpu = -1;
     memset(&eng->spec_gate, 0, sizeof(eng->spec_gate)); /* speculation auto-gate aggregate starts at zero */
+    tripi_spec_econ_prior_reset(&eng->spec_prior);
+    pthread_mutex_init(&eng->spec_prior_mu, NULL);
     eng->cfg = *cfg;
     eng->w2_gpu_user_explicit = (cfg->gpu_head_frac > 0.0f);
     eng->cfg.gguf_path     = tripi_eng_keep_strdup(&eng->keep, cfg->gguf_path);
@@ -1539,6 +1543,8 @@ TriPiEngine *tripi_engine_create_synthetic(const TriPiArchDescriptor *desc,
     TriPiEngine *eng = (TriPiEngine *)calloc(1, sizeof(TriPiEngine));
     if (!eng) return NULL;
     eng->dma_lat_fd = -1;
+    tripi_spec_econ_prior_reset(&eng->spec_prior);
+    pthread_mutex_init(&eng->spec_prior_mu, NULL);
     if (cfg) eng->cfg = *cfg;
     else tripi_engine_config_default(&eng->cfg);
     if (info) {
@@ -1584,6 +1590,7 @@ TriPiEngine *tripi_engine_create_synthetic(const TriPiArchDescriptor *desc,
     if (eng->info.H > 0) {
         eng->h_buf = (float *)calloc((size_t)eng->info.H, sizeof(float));
         if (!eng->h_buf) {
+            pthread_mutex_destroy(&eng->spec_prior_mu);
             free(eng);
             return NULL;
         }
@@ -1592,6 +1599,7 @@ TriPiEngine *tripi_engine_create_synthetic(const TriPiArchDescriptor *desc,
         eng->logits_buf = (float *)calloc((size_t)eng->info.vocab, sizeof(float));
         if (!eng->logits_buf) {
             free(eng->h_buf);
+            pthread_mutex_destroy(&eng->spec_prior_mu);
             free(eng);
             return NULL;
         }
@@ -1622,6 +1630,7 @@ void tripi_engine_destroy(TriPiEngine *eng) {
         free(eng->spec_h3);
         free(eng->spec_hall);
         tripi_eng_keep_free_all(&eng->keep);
+        pthread_mutex_destroy(&eng->spec_prior_mu);
         free(eng);
         return;
     }
@@ -1748,6 +1757,7 @@ void tripi_engine_destroy(TriPiEngine *eng) {
     tripi_gguf_close(eng->mtp_gguf);
     tripi_gguf_close(eng->eagle3_gguf);
     tripi_gguf_close(eng->gguf);
+    pthread_mutex_destroy(&eng->spec_prior_mu);
     free(eng);
 }
 
@@ -1935,6 +1945,7 @@ int tripi_eng_moe_verify_batch(TriPiEngine *eng, const int32_t *toks, int m_ver,
         !tripi_dense27b_is_quarantined(eng->dense27b_runner) &&
         !(cpu_ver_max > 0 && m_ver <= cpu_ver_max && tripi_dense27b_uses_cpu_m1(eng->dense27b_runner)) &&
         tripi_dense27b_pick_verify_geom(eng->dense27b_runner, m_ver) > 0) {
+        tripi_v2_moe_set_next_verify_keep_rows(0);
         int rc = tripi_dense27b_verify_body(eng->dense27b_runner, toks, m_ver, pos, h_dst);
         if (rc != 0) return rc;
         if (out_g_ids) tripi_eng_run_moe_head_batch(eng, h_dst, m_ver, out_g_ids);

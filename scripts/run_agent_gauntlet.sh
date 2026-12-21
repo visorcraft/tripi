@@ -11,6 +11,7 @@ OUT_JSON="${TRIPI_GAUNTLET_OUT:-}"
 MAX_TOKENS=256
 TIMEOUT_SEC="${TRIPI_GAUNTLET_TIMEOUT:-180}"
 DRY_RUN=0
+RECALL_EVAL=0
 
 usage() {
     cat <<'EOF'
@@ -21,6 +22,7 @@ Usage: scripts/run_agent_gauntlet.sh [options]
   --max-tokens N     Max new tokens per turn (default: 256)
   --timeout SEC      Per-request HTTP / CLI timeout in seconds (default: 180)
   --out FILE         Write JSON summary report to FILE
+  --recall-eval      Run TriPi-source retrieval-quality evaluation (Recall@K, span coverage, budget safety)
   --dry-run          Validate task definitions and exit 0 without calling a model
   -h, --help         Show this help
 EOF
@@ -28,19 +30,20 @@ EOF
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --server-url) SERVER_URL="$2"; shift 2 ;;
-        --cli)        CLI_BIN="$2"; shift 2 ;;
-        --model)      MODEL_PATH="$2"; shift 2 ;;
-        --max-tokens) MAX_TOKENS="$2"; shift 2 ;;
-        --timeout)    TIMEOUT_SEC="$2"; shift 2 ;;
-        --out)        OUT_JSON="$2"; shift 2 ;;
-        --dry-run)    DRY_RUN=1; shift ;;
-        -h|--help)    usage; exit 0 ;;
-        *)            echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+        --server-url)  SERVER_URL="$2"; shift 2 ;;
+        --cli)         CLI_BIN="$2"; shift 2 ;;
+        --model)       MODEL_PATH="$2"; shift 2 ;;
+        --max-tokens)  MAX_TOKENS="$2"; shift 2 ;;
+        --timeout)     TIMEOUT_SEC="$2"; shift 2 ;;
+        --out)         OUT_JSON="$2"; shift 2 ;;
+        --recall-eval) RECALL_EVAL=1; shift ;;
+        --dry-run)     DRY_RUN=1; shift ;;
+        -h|--help)     usage; exit 0 ;;
+        *)             echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
     esac
 done
 
-python3 - "$SERVER_URL" "$CLI_BIN" "$MODEL_PATH" "$MAX_TOKENS" "$OUT_JSON" "$DRY_RUN" "$TIMEOUT_SEC" <<'PYEOF'
+python3 - "$SERVER_URL" "$CLI_BIN" "$MODEL_PATH" "$MAX_TOKENS" "$OUT_JSON" "$DRY_RUN" "$TIMEOUT_SEC" "$RECALL_EVAL" <<'PYEOF'
 import json
 import os
 import subprocess
@@ -49,10 +52,11 @@ import time
 import urllib.error
 import urllib.request
 
-server_url, cli_bin, model_path, max_tokens_s, out_json, dry_run_s, timeout_s = sys.argv[1:8]
+server_url, cli_bin, model_path, max_tokens_s, out_json, dry_run_s, timeout_s, recall_eval_s = sys.argv[1:9]
 max_tokens = int(max_tokens_s)
 timeout_sec = max(1.0, float(timeout_s))
 dry_run = (dry_run_s == "1")
+recall_eval = (recall_eval_s == "1")
 
 TOOLS = [
     {
@@ -159,6 +163,88 @@ TASKS = [
         "required_tokens": ["clamp_i32", "return", "lo", "hi"],
     },
 ]
+
+RECALL_EVAL_TASKS = [
+    {
+        "id": "recall_stitch_rank_sort",
+        "recall_query": "tripi_recall_stitch_and_distill cmp_span_rank best_rank hit_count",
+        "messages": [
+            {"role": "system", "content": "Answer concisely using the retrieved TriPi source context."},
+            {"role": "user", "content": "How does tripi_recall_stitch_and_distill sort stitched spans after coordinate merging?"},
+        ],
+        "expected_doc_substrings": ["tripi_recall_plan"],
+        "expected_span_tokens": ["best_rank", "hit_count"],
+        "expected_answer_any": ["best_rank", "idf_score", "hit_count"],
+        "top_k": 4,
+        "max_chars": 2048,
+        "max_tokens": 96,
+        "tight_context_budget": False,
+    },
+    {
+        "id": "recall_utf8_snap_boundary",
+        "recall_query": "tripi_utf8_snap_boundary byte_off",
+        "messages": [
+            {"role": "system", "content": "Answer concisely using the retrieved TriPi source context."},
+            {"role": "user", "content": "Which TriPi helper snaps a byte offset to a valid UTF-8 codepoint boundary?"},
+        ],
+        "expected_doc_substrings": ["tripi_recall_plan"],
+        "expected_span_tokens": ["tripi_utf8_snap_boundary"],
+        "expected_answer_any": ["tripi_utf8_snap_boundary"],
+        "top_k": 4,
+        "max_chars": 1024,
+        "max_tokens": 64,
+        "tight_context_budget": False,
+    },
+    {
+        "id": "recall_tight_context_budget_safety",
+        "recall_query": "tripi_recall_compute_budget effective_context_window gen_headroom",
+        "messages": [
+            {"role": "system", "content": "Answer concisely in one sentence using retrieved context when available."},
+            {
+                "role": "user",
+                "content": (
+                    "Context padding: "
+                    + ("tripi_recall_budget_probe " * 48)
+                    + "\nSummarize how tripi_recall_compute_budget reserves generation headroom."
+                ),
+            },
+        ],
+        "expected_doc_substrings": ["tripi_recall_plan", "tripi_server"],
+        "expected_span_tokens": ["tripi_recall_compute_budget"],
+        "expected_answer_any": ["tripi_recall_compute_budget", "headroom", "effective_context_window", "budget"],
+        "top_k": 6,
+        "max_chars": 1024,
+        "max_tokens": 64,
+        "tight_context_budget": True,
+    },
+]
+
+if recall_eval and dry_run:
+    for t in RECALL_EVAL_TASKS:
+        assert t.get("id") and t.get("recall_query") and t.get("messages"), f"invalid recall task: {t}"
+        assert t.get("expected_doc_substrings") and t.get("expected_span_tokens") and t.get("expected_answer_any")
+        assert int(t.get("top_k", 0)) > 0
+    report = {
+        "mode": "recall_eval_dry_run",
+        "recall_eval": True,
+        "tasks": [t["id"] for t in RECALL_EVAL_TASKS],
+        "n_tasks": len(RECALL_EVAL_TASKS),
+        "n_passed": len(RECALL_EVAL_TASKS),
+        "metrics": {
+            "recall_at_k": 1.0,
+            "span_coverage": 1.0,
+            "avg_injected_tokens": 0.0,
+            "task_pass_rate": 1.0,
+            "http_200_rate": 1.0,
+        },
+        "pass": True,
+    }
+    text = json.dumps(report, indent=2) + "\n"
+    if out_json:
+        with open(out_json, "w", encoding="utf-8") as f:
+            f.write(text)
+    sys.stdout.write(text)
+    sys.exit(0)
 
 if dry_run:
     report = {
@@ -320,6 +406,171 @@ resolved_model = model_path or (
     if server_meta and server_meta.get("model") and server_meta.get("model") != "unknown"
     else "default"
 )
+
+if recall_eval:
+    if not server_url:
+        sys.stderr.write("ERROR: --recall-eval requires --server-url (or --dry-run)\n")
+        sys.exit(2)
+
+    def post_json_with_status(path, payload):
+        url = server_url.rstrip("/") + path
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+        t0 = time.monotonic()
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                status = int(getattr(resp, "status", 200))
+                body = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as he:
+            dt_ms = (time.monotonic() - t0) * 1e3
+            err_body = he.read().decode("utf-8", errors="replace")
+            return int(he.code), {"error": err_body[:240]}, dt_ms
+        dt_ms = (time.monotonic() - t0) * 1e3
+        return status, body, dt_ms
+
+    results = []
+    n_passed = 0
+    recall_hits_sum = 0.0
+    span_cov_sum = 0.0
+    injected_toks_sum = 0.0
+    http_200_count = 0
+
+    for task in RECALL_EVAL_TASKS:
+        ok = False
+        reason = ""
+        recall_status = 0
+        chat_status = 0
+        recall_at_k_hit = 0.0
+        span_cov = 0.0
+        injected_tokens = 0
+        dt_ms = 0.0
+        t_task0 = time.monotonic()
+        try:
+            r_status, r_body, r_ms = post_json_with_status(
+                "/v1/recall/query",
+                {
+                    "query": task["recall_query"],
+                    "top_k": int(task["top_k"]),
+                    "distill": True,
+                    "max_chars": int(task.get("max_chars", 2048)),
+                },
+            )
+            recall_status = r_status
+            dt_ms += r_ms
+            hits = r_body.get("hits") if isinstance(r_body, dict) else None
+            spans = r_body.get("spans") if isinstance(r_body, dict) else None
+            hits = hits if isinstance(hits, list) else []
+            spans = spans if isinstance(spans, list) else []
+
+            doc_needles = [d.lower() for d in task["expected_doc_substrings"]]
+            all_docs = [
+                str(x.get("doc_id", "")).lower()
+                for x in (spans + hits)
+                if isinstance(x, dict)
+            ]
+            if any(any(ndl in doc for ndl in doc_needles) for doc in all_docs):
+                recall_at_k_hit = 1.0
+
+            span_text = "\n".join(
+                str(s.get("text", "")) for s in spans if isinstance(s, dict)
+            ).lower()
+            exp_toks = [tok.lower() for tok in task["expected_span_tokens"]]
+            if exp_toks:
+                matched = sum(1 for tok in exp_toks if tok in span_text)
+                span_cov = matched / float(len(exp_toks))
+            injected_tokens = max(0, (len(span_text) + 3) // 4)
+
+            c_status, c_body, c_ms = post_json_with_status(
+                "/v1/chat/completions",
+                {
+                    "model": resolved_model,
+                    "messages": task["messages"],
+                    "temperature": 0.0,
+                    "max_tokens": min(max_tokens, int(task.get("max_tokens", max_tokens))),
+                    "stream": False,
+                    "use_recall": True,
+                },
+            )
+            chat_status = c_status
+            dt_ms += c_ms
+            if chat_status == 200:
+                http_200_count += 1
+                usage = c_body.get("usage") if isinstance(c_body, dict) else None
+                if isinstance(usage, dict) and isinstance(usage.get("prompt_tokens"), int):
+                    # Estimate injected tokens from prompt_tokens minus raw user+system chars/4
+                    base_chars = sum(len(str(m.get("content", ""))) for m in task["messages"])
+                    est_base = max(1, (base_chars + 3) // 4)
+                    if usage["prompt_tokens"] > est_base:
+                        injected_tokens = usage["prompt_tokens"] - est_base
+                choices = c_body.get("choices") if isinstance(c_body, dict) else None
+                content = ""
+                if isinstance(choices, list) and choices:
+                    content = str((choices[0].get("message") or {}).get("content") or "")
+                low_content = content.lower()
+                ans_ok = any(tok.lower() in low_content for tok in task["expected_answer_any"])
+                if recall_status != 200:
+                    reason = f"recall query HTTP {recall_status}"
+                elif recall_at_k_hit < 1.0:
+                    reason = f"Recall@{task['top_k']} miss: expected doc matching {task['expected_doc_substrings']}"
+                elif span_cov <= 0.0:
+                    reason = f"span coverage 0.0: missing {task['expected_span_tokens']}"
+                elif not ans_ok:
+                    reason = f"answer missing expected terms {task['expected_answer_any']}"
+                else:
+                    ok = True
+            else:
+                reason = f"chat completion HTTP {chat_status}: {c_body.get('error', '')}"
+        except Exception as exc:
+            if dt_ms == 0.0:
+                dt_ms = (time.monotonic() - t_task0) * 1e3
+            reason = f"error: {exc}"
+
+        if ok:
+            n_passed += 1
+        recall_hits_sum += recall_at_k_hit
+        span_cov_sum += span_cov
+        injected_toks_sum += float(injected_tokens)
+        results.append({
+            "id": task["id"],
+            "tight_context_budget": bool(task.get("tight_context_budget", False)),
+            "recall_http_status": recall_status,
+            "chat_http_status": chat_status,
+            "recall_at_k": round(recall_at_k_hit, 4),
+            "span_coverage": round(span_cov, 4),
+            "injected_tokens": int(injected_tokens),
+            "pass": ok,
+            "latency_ms": round(dt_ms, 2),
+            "reason": reason,
+        })
+
+    n_tasks = len(RECALL_EVAL_TASKS)
+    total_latency_ms = round(sum(r["latency_ms"] for r in results), 2)
+    report = {
+        "mode": "recall_eval_server",
+        "recall_eval": True,
+        "target": server_url,
+        "timeout_s": timeout_sec,
+        "n_tasks": n_tasks,
+        "n_passed": n_passed,
+        "total_latency_ms": total_latency_ms,
+        "metrics": {
+            "recall_at_k": round(recall_hits_sum / float(n_tasks), 4) if n_tasks else 0.0,
+            "span_coverage": round(span_cov_sum / float(n_tasks), 4) if n_tasks else 0.0,
+            "avg_injected_tokens": round(injected_toks_sum / float(n_tasks), 2) if n_tasks else 0.0,
+            "task_pass_rate": round(n_passed / float(n_tasks), 4) if n_tasks else 0.0,
+            "http_200_rate": round(http_200_count / float(n_tasks), 4) if n_tasks else 0.0,
+        },
+        "pass": (n_passed == n_tasks),
+        "results": results,
+    }
+    if server_meta is not None:
+        report["server"] = server_meta
+    text = json.dumps(report, indent=2) + "\n"
+    if out_json:
+        with open(out_json, "w", encoding="utf-8") as f:
+            f.write(text)
+    sys.stdout.write(text)
+    sys.exit(0 if report["pass"] else 1)
 
 results = []
 n_passed = 0

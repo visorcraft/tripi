@@ -50,13 +50,72 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(404, {"error": "not found"})
 
     def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        req = json.loads(self.rfile.read(n).decode("utf-8"))
+
+        if self.path == "/v1/recall/query":
+            q = str(req.get("query", ""))
+            if "cmp_span_rank" in q:
+                span = {
+                    "doc_id": "csrc/tripi_recall_plan.c",
+                    "src_line_start": 956,
+                    "src_line_end": 966,
+                    "idf_score": 4.2,
+                    "best_rank": 0,
+                    "hit_count": 2,
+                    "text": "cmp_span_rank sorts stitched spans by best_rank ASC, idf_score DESC, hit_count DESC.",
+                }
+            elif "tripi_utf8_snap_boundary" in q:
+                span = {
+                    "doc_id": "csrc/tripi_recall_plan.c",
+                    "src_line_start": 195,
+                    "src_line_end": 202,
+                    "idf_score": 3.8,
+                    "best_rank": 0,
+                    "hit_count": 1,
+                    "text": "size_t tripi_utf8_snap_boundary(const char *s, size_t byte_len, size_t byte_off)",
+                }
+            else:
+                span = {
+                    "doc_id": "csrc/tripi_recall_plan.c",
+                    "src_line_start": 1170,
+                    "src_line_end": 1200,
+                    "idf_score": 4.0,
+                    "best_rank": 0,
+                    "hit_count": 1,
+                    "text": "tripi_recall_compute_budget computes ctx_lim from effective_context_window and reserves gen_headroom.",
+                }
+            self._send_json(200, {
+                "query_ms": 0.4,
+                "count": 1,
+                "hits": [{"chunk_id": 1, "doc_id": span["doc_id"], "text": span["text"]}],
+                "spans": [span],
+            })
+            return
+
         if self.path != "/v1/chat/completions":
             self._send_json(404, {"error": "not found"})
             return
-        n = int(self.headers.get("Content-Length", "0"))
-        req = json.loads(self.rfile.read(n).decode("utf-8"))
         msgs = req.get("messages", [])
         user_text = "\n".join(m.get("content", "") for m in msgs if m.get("role") == "user")
+
+        if req.get("use_recall"):
+            if self.mode == "recall_tight_400" and "tripi_recall_budget_probe" in user_text:
+                self._send_json(400, {"error": "prompt empty or exceeds model max context length"})
+                return
+            if "tripi_recall_stitch_and_distill" in user_text:
+                ans = "It re-sorts stitched spans by best_rank ASC, idf_score DESC, hit_count DESC."
+            elif "UTF-8 codepoint boundary" in user_text:
+                ans = "The helper is tripi_utf8_snap_boundary."
+            else:
+                ans = "tripi_recall_compute_budget reserves clamped gen_headroom against effective_context_window."
+            self._send_json(200, {
+                "id": "chatcmpl-recall-mock",
+                "object": "chat.completion",
+                "usage": {"prompt_tokens": 220, "completion_tokens": 18, "total_tokens": 238},
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": ans}, "finish_reason": "stop"}],
+            })
+            return
 
         if "tripi_spec_econ.h" in user_text:
             if self.mode == "wrong_tool":
@@ -192,9 +251,37 @@ try:
         rc = next(r for r in doc_bc["results"] if r["id"] == "code_c_clamp_static_structural")
         assert rc["pass"] is False, rc
         assert "C static check failed" in rc["reason"], rc
+
+        # (e) --recall-eval --dry-run
+        p_rdry = run_gauntlet("--recall-eval", "--dry-run")
+        assert p_rdry.returncode == 0, f"recall-eval dry-run failed: rc={p_rdry.returncode} stderr={p_rdry.stderr}"
+        doc_rdry = json.loads(p_rdry.stdout)
+        assert doc_rdry["mode"] == "recall_eval_dry_run", doc_rdry
+        assert doc_rdry["recall_eval"] is True and doc_rdry["pass"] is True, doc_rdry
+        assert doc_rdry["n_tasks"] >= 3 and doc_rdry["n_passed"] == doc_rdry["n_tasks"], doc_rdry
+
+        # (f) --recall-eval --server-url all-pass
+        MockHandler.mode = "all_pass"
+        p_rok = run_gauntlet("--recall-eval", "--server-url", base_url, "--timeout", "10")
+        assert p_rok.returncode == 0, f"recall-eval server failed: rc={p_rok.returncode}\nstdout={p_rok.stdout}\nstderr={p_rok.stderr}"
+        doc_rok = json.loads(p_rok.stdout)
+        assert doc_rok["mode"] == "recall_eval_server", doc_rok
+        assert doc_rok["pass"] is True, doc_rok
+        assert doc_rok["metrics"]["recall_at_k"] == 1.0, doc_rok
+        assert doc_rok["metrics"]["span_coverage"] == 1.0, doc_rok
+        assert doc_rok["metrics"]["http_200_rate"] == 1.0, doc_rok
+        assert doc_rok["metrics"]["task_pass_rate"] == 1.0, doc_rok
+
+        # (g) --recall-eval catches HTTP 400 on tight-context budget
+        MockHandler.mode = "recall_tight_400"
+        p_r400 = run_gauntlet("--recall-eval", "--server-url", base_url, "--timeout", "10")
+        assert p_r400.returncode != 0, f"recall_tight_400 unexpectedly passed: {p_r400.stdout}"
+        doc_r400 = json.loads(p_r400.stdout)
+        assert doc_r400["pass"] is False, doc_r400
+        assert doc_r400["metrics"]["http_200_rate"] < 1.0, doc_r400
 finally:
     server.shutdown()
     server.server_close()
 
-print("PASS: test_gauntlet_unit (dry_run, all_pass+health, wrong_tool, bad_c_syntax)")
+print("PASS: test_gauntlet_unit (dry_run, all_pass+health, wrong_tool, bad_c_syntax, recall_eval)")
 PYEOF

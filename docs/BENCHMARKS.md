@@ -6,12 +6,14 @@ Compare [EcoSlop-9B](#ecoslop-9b-ecogptdualdet-v3-9b-ai-detector--universal-runt
 
 All measurements below were collected on a 32 GB CIX P1 (Sky1 / CD8180) system (Orange Pi 6 Plus reference board) with `./scripts/perf_mode.sh on`. For models larger than RAM, see [NVMe streaming](NVME_STREAMING.md). For long prompts, see [RULER 128K](LONG_CONTEXT_AND_RECALL.md). For statistically rigorous fresh-process A/B comparisons with interleaved ABBA/BAAB ordering, default 3-pair A/A noise calibration, 95% Student-t CI, and phase breakdown, run `./build/tripi-bench --paired-ab <target> --env-a "..." --env-b "..."`.
 
-## `v1.12.0` / `v1.12.1` Additions (Async I/O Pipeline, Batched Completion-Driven Streamed MoE & Ideogram 4 Zero-Copy `mmap` Borrow)
+## `v1.12.0`–`v1.12.2` Additions (Async I/O Pipeline, Batched Completion-Driven Streamed MoE, Adaptive-`k` Prior Reuse & Ideogram 4 Zero-Copy `mmap` Borrow)
 
-Clean idle paired A-B-B-A verification (`v1.11.4` → `v1.12.1`, identical `LTO=1` + `liburing` builds, `./scripts/perf_mode.sh on`, 100% bit-exact parity across all suites):
+Clean idle paired A-B-B-A verification (`LTO=1` + `liburing` builds, `./scripts/perf_mode.sh on`, 100% bit-exact parity across all suites):
 
-| Model / Mode | Measured Result (`v1.11.4` → `v1.12.1`) | Notes |
+| Model / Mode | Measured Result (`CIX P1`) | Notes |
 | :--- | :--- | :--- |
+| **Adaptive-`k` (`TRIPI_SPEC_ADAPTIVE_K=1`, `v1.12.2`)** (`qwen3-30b-a3b-cpu-spec`, `--blocks 4 --aa-blocks 3`) | `15.85` → **`16.44 tok/s`** (**`+3.77%` mean / `+4.43%` median**, `sym`) / **`+3.71%`** (`asym`) | **`verdict=keep`** (`95% CI [+1.48%, +6.06%]`, AA noise `0.69%`, `prompt_hash_match=true`); shared right-censored acceptance + Beta 1-SE parking + engine-local `TriPiSpecEconPrior` |
+| **Multi-Request Same-Engine `spec_prior` Reuse (`v1.12.2`)** (`Qwen3-30B-A3B + dspark`, `tripi-server`) | Cold req #1 `9.43 tok/s` (`12.44 s`) → Warm reqs #2–4 **`18.40 → 18.85 tok/s`** (`4.67 s`, **`2.0x`**) | `Qwen4-35B-RCO` MTP multi-req: `4/4` bit-exact and `AK=0 == AK=1` 100% bit-exact (`479/479` chars) |
 | [**Ideogram 4 NF4**](models/ideogram-4.md) (`ideogram-4-nf4-cpu`, `256x256`) | **`22.47 s/step`** DiT (**`-15.3%`**, **`6.08x`** vs `v1.10.0`) / **`1.94 s`** VAE (**`-24.2%`**, **`29.92x`**) / **`40.23 s`** 1-step E2E (**`-9.5%`**, **`5.69x`**) | Zero-copy `mmap` weight borrow + `MADV_WILLNEED` lookahead on 36-block Qwen3-VL-8B; **`12,214 MiB` HWM** (**`-14.5%` / `-2.07 GiB`** peak RAM vs `v1.11.4`), 4-step `124.00 -> 107.55 s` (`-13.3%`), exact `196,947 B` PNG |
 | [**Qwen3.8-Flash-Next**](models/qwen3.8-flash-next.md) (`--stream --cache-gib 14`, `pf0`, warm) | Decode `1.96` → **`2.32 tok/s`** (**`+18.0%`**) / Prefill `8.23` → **`8.32 tok/s`** (**`+1.0%`**) | `64/64` bit-exact; batched `tripi_stream_wait_ready()` + compacted `active_ks` + adaptive `target_chunks` |
 | [**Qwen3.8-Flash-Next**](models/qwen3.8-flash-next.md) (`--stream --cache-gib 14`, `pf4`) | Decode `1.47` → **`1.51 tok/s`** (**`+2.9%`**) | `64/64` bit-exact; lock-free `tripi_stream_expire_prefetch()` + exact `prefetch_issued`/`prefetch_requested_bytes` rollback |

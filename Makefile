@@ -341,6 +341,16 @@ test-kv-hadamard-unit:
 	   tests/host/test_kv_hadamard_unit.c csrc/tripi_kv_hadamard.c -lm -o /tmp/tripi_test_kv_hadamard_unit && \
 	   /tmp/tripi_test_kv_hadamard_unit && rm -f /tmp/tripi_test_kv_hadamard_unit
 
+test-kv-compact-unit:
+	cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -fsanitize=address,undefined -Icsrc \
+	   tests/host/test_kv_compact_unit.c -lm -o /tmp/tripi_test_kv_compact_unit && \
+	   /tmp/tripi_test_kv_compact_unit && rm -f /tmp/tripi_test_kv_compact_unit
+
+test-recall-pack-unit:
+	cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -fsanitize=address,undefined -Icsrc \
+	   tests/host/test_recall_pack_unit.c csrc/tripi_recall_plan.c -lm -ldl -lpthread -o /tmp/tripi_test_recall_pack_unit && \
+	   /tmp/tripi_test_recall_pack_unit && rm -f /tmp/tripi_test_recall_pack_unit
+
 test-moe-prune-unit:
 	cc -std=gnu11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -Icsrc \
 	   tests/host/test_moe_prune_unit.c -lm -o /tmp/tripi_test_moe_prune_unit && \

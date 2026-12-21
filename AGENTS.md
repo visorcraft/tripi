@@ -16,16 +16,17 @@ TriPi is a C11 and Vulkan SPIR-V heterogeneous 5-complex inference engine for CI
 ## Build & Verification Commands
 
 ### Host-Native Verification (ASan + UBSan + LSan + TSan)
-Run all 19 host test suites from the repo root:
+Run all 21 host test suites from the repo root:
 
 ```bash
 make test-r8-unit test-wire-models test-stream-policy-unit test-spec-econ-unit \
      test-placement-unit test-ollama-unit test-registry-unit test-abi-smoke \
      test-multi-instance test-npu-core-unit test-tnpu-small-m test-sched-unit \
-     test-spec-moe-mask-unit test-kv-hadamard-unit test-moe-prune-unit \
-     test-gauntlet-unit
+     test-spec-moe-mask-unit test-kv-hadamard-unit test-kv-compact-unit \
+     test-recall-pack-unit test-moe-prune-unit test-gauntlet-unit
 bash tests/host/run_section9_models.sh
 bash scripts/run_agent_gauntlet.sh --dry-run
+bash scripts/run_agent_gauntlet.sh --recall-eval --dry-run
 bash scripts/run_panvk_splitk_probe.sh --dry-run
 gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
     -fsanitize=address,undefined -fno-omit-frame-pointer \

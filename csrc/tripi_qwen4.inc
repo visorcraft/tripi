@@ -44,6 +44,7 @@ typedef struct {
     int            in_verify;
     int            next_verify_keep_rows;
     int            spec_keep_rows;
+    int            spec_exact_replay;
 
     // Persistent Layer-1 PLE dilated conv state ([9, HC * H]) + token history ([tmax])
     float         *ple_conv_state; // [9, 8192]
@@ -3365,13 +3366,14 @@ static void q4_forward_chunk_ex(const int32_t *ids, const float *embeds_opt, int
         q4_route_tokens(L, Q4.h_buf, n, top_ids, top_wts);
 
         // Publish routing event to shared observer/predictor (W10)
-        if (Q4.stream_policy && n == 1) {
+        // Exclude speculative verify/masked/replay passes from committed route telemetry.
+        if (Q4.stream_policy && n == 1 && !Q4.in_verify) {
             TriPiRouteEvent rev = { l, pos0, TOPK, 1, top_ids, top_wts, Q4.cur_ple_h3 };
             tripi_stream_policy_observe_route(Q4.stream_policy, &rev);
         }
 
         // Score any prefetch predictions issued for layer l (decode / small-M)
-        if (Q4.stream_store && Q4.stream_prefetch_mode > 0 && n == 1 && Q4.last_pred_cnt) {
+        if (Q4.stream_store && Q4.stream_prefetch_mode > 0 && n == 1 && !Q4.in_verify && Q4.last_pred_cnt) {
             int pc = Q4.last_pred_cnt[l];
             if (pc > 0) {
                 const int32_t *pids = Q4.last_pred_ids + (size_t)l * 32;
@@ -3387,14 +3389,17 @@ static void q4_forward_chunk_ex(const int32_t *ids, const float *embeds_opt, int
         }
 
         // Phase 0 routing trace (read-only telemetry; computes early router[l+1] on h_buf without touching activations)
-        if (Q4.trace_fp && l < s->nl) {
+        // Never record masked tail rows or speculative replay passes as normal committed routes.
+        if (Q4.trace_fp && l < s->nl && !Q4.spec_exact_replay) {
+            int trace_n = (Q4.in_verify && Q4.spec_keep_rows >= 2 && Q4.spec_keep_rows < n)
+                        ? Q4.spec_keep_rows : n;
             int32_t early_next[32];
             int have_early = 0;
-            if (l + 1 < s->nl && n <= 8) {
+            if (l + 1 < s->nl && trace_n <= 8) {
                 int32_t tmp_ids[8 * 32];
                 float   tmp_wts[8 * 32];
-                q4_route_tokens(&Q4.layers[l + 1], Q4.h_buf, n, tmp_ids, tmp_wts);
-                for (int t = 0; t < n; t++) {
+                q4_route_tokens(&Q4.layers[l + 1], Q4.h_buf, trace_n, tmp_ids, tmp_wts);
+                for (int t = 0; t < trace_n; t++) {
                     int32_t rec_hdr[4] = { l, pos0 + t, (pos0 + t < s->tmax) ? Q4.tok_hist[pos0 + t] : -1, TOPK };
                     uint64_t h3 = Q4.cur_ple_h3;
                     fwrite(rec_hdr, sizeof(int32_t), 4, Q4.trace_fp);
@@ -3406,7 +3411,7 @@ static void q4_forward_chunk_ex(const int32_t *ids, const float *embeds_opt, int
             }
             if (!have_early) {
                 for (int k = 0; k < TOPK && k < 32; k++) early_next[k] = -1;
-                for (int t = 0; t < n; t++) {
+                for (int t = 0; t < trace_n; t++) {
                     int32_t rec_hdr[4] = { l, pos0 + t, (pos0 + t < s->tmax) ? Q4.tok_hist[pos0 + t] : -1, TOPK };
                     uint64_t h3 = Q4.cur_ple_h3;
                     fwrite(rec_hdr, sizeof(int32_t), 4, Q4.trace_fp);
@@ -3418,7 +3423,8 @@ static void q4_forward_chunk_ex(const int32_t *ids, const float *embeds_opt, int
         }
 
         // Update online previous-token, PLE-hash & layer-to-layer transition tables
-        if (Q4.prev_top_ids && n == 1) {
+        // Exclude speculative verify/masked/replay rows from polluting ple_route_tag / ple_route_ids.
+        if (Q4.prev_top_ids && n == 1 && !Q4.in_verify) {
             if (Q4.trans_top && !Q4.trans_loaded_file && l > 0 && Q4.prev_top_valid[l - 1]) {
                 const int32_t *prev_l = Q4.prev_top_ids + (size_t)(l - 1) * 32;
                 int e_prev = prev_l[0];
@@ -3443,6 +3449,9 @@ static void q4_forward_chunk_ex(const int32_t *ids, const float *embeds_opt, int
             (void)tripi_spec_moe_skip_tail_strided(n, TOPK, TOPK, Q4.spec_keep_rows, top_ids, top_wts);
         }
         if (Q4.in_verify && Q4.stream_store != NULL && n >= 2 &&
+            tripi_spec_moe_prune_allowed(Q4.spec_keep_rows,
+                                         tripi_spec_moe_mask_enabled() || tripi_spec_moe_mask_mtp_enabled(),
+                                         Q4.spec_exact_replay) &&
             tripi_moe_prune_mode_from_env() != TRIPI_MOE_PRUNE_OFF) {
             TriPiMoePruneConfig pcfg = tripi_moe_prune_config_from_env(TOPK);
             (void)tripi_moe_prune_strided(n, TOPK, TOPK, s->NE, top_ids, top_wts, &pcfg, NULL);
@@ -3476,7 +3485,7 @@ static void q4_forward_chunk_ex(const int32_t *ids, const float *embeds_opt, int
         q4_hc_combine(Q4.X_buf, Q4.moe_out, Q4.hc_inj, n);
 
         // Phase 2: Next-layer speculative expert prefetch (overlaps Layer l+1 attention/GDN!)
-        if (Q4.stream_store && Q4.stream_prefetch_mode > 0 && n == 1 && l + 1 < s->nl) {
+        if (Q4.stream_store && Q4.stream_prefetch_mode > 0 && n == 1 && !Q4.in_verify && l + 1 < s->nl) {
             int32_t pred[32];
             int n_pred = 0;
             if (Q4.stream_prefetch_mode == 1 || Q4.stream_prefetch_mode == 3) {
@@ -3941,6 +3950,9 @@ void tripi_v2_q4_reset_kv(void) {
     Q4.gdn_spec_written = 0;
     Q4.in_verify = 0;
     Q4.spec_capture = 0;
+    Q4.next_verify_keep_rows = 0;
+    Q4.spec_keep_rows = 0;
+    Q4.spec_exact_replay = 0;
     const TriPiQ4Spec *s = &Q4.spec;
     const int n_all = s->nl + (s->has_mtp ? 1 : 0);
     const int gdn_c = 2 * s->gdn_nk * s->gdn_dk + s->gdn_nv * s->gdn_dv;
@@ -4079,7 +4091,13 @@ int tripi_v2_q4_get_aux(float *out_aux, int n_rows) {
 
 void tripi_v2_q4_set_next_verify_keep_rows(int keep_rows) {
     if (!Q4.active) return;
-    Q4.next_verify_keep_rows = (keep_rows >= 2) ? keep_rows : 0;
+    if (keep_rows >= 2) {
+        Q4.next_verify_keep_rows = keep_rows;
+    } else if (keep_rows < 0) {
+        Q4.next_verify_keep_rows = TRIPI_SPEC_MOE_KEEP_EXACT_REPLAY;
+    } else {
+        Q4.next_verify_keep_rows = 0;
+    }
 }
 
 void tripi_v2_q4_verify_batch(const int32_t *ids, int M_tok, int pos0, int32_t *out_argmax, float *out_h_final_opt) {
@@ -4089,6 +4107,7 @@ void tripi_v2_q4_verify_batch(const int32_t *ids, int M_tok, int pos0, int32_t *
     if (!Q4.active || M_tok <= 0 || M_tok > 16 || pos0 < 0 || pos0 + M_tok > s->tmax) {
         Q4.last_io_error = -2;
         Q4.spec_keep_rows = 0;
+        Q4.spec_exact_replay = 0;
         if (out_argmax && M_tok > 0) {
             for (int i = 0; i < M_tok; i++) out_argmax[i] = -1;
         }
@@ -4097,9 +4116,11 @@ void tripi_v2_q4_verify_batch(const int32_t *ids, int M_tok, int pos0, int32_t *
     Q4.last_io_error = 0;
     Q4.spec_capture = 1;
     Q4.in_verify = 1;
-    Q4.spec_keep_rows = (req_keep >= 2 && req_keep < M_tok) ? req_keep : 0;
+    Q4.spec_exact_replay = (req_keep < 0) ? 1 : 0;
+    Q4.spec_keep_rows = (s->NE > 0 && req_keep >= 2 && req_keep < M_tok) ? req_keep : 0;
     q4_forward_chunk(ids, M_tok, pos0);
     Q4.spec_keep_rows = 0;
+    Q4.spec_exact_replay = 0;
     Q4.in_verify = 0;
     Q4.spec_capture = 0;
     if (Q4.last_io_error != 0) {
@@ -4155,6 +4176,9 @@ void tripi_v2_q4_restore_state(void) {
     const int ple_hist = (s->ple_conv_k - 1) * s->ple_ngram;
     memcpy(Q4.ple_conv_state, Q4.ple_conv_snap, (size_t)ple_hist * s->HC * s->H * sizeof(float));
     Q4.gdn_spec_written = 0;
+    Q4.next_verify_keep_rows = 0;
+    Q4.spec_keep_rows = 0;
+    Q4.spec_exact_replay = 0;
 }
 
 typedef struct {
@@ -4329,6 +4353,8 @@ int32_t tripi_v2_q4_mtp_step_ex(
     float *out_h_next_8192, float *out_h_final_opt,
     int head_r0, int head_r1, float *out_best_val, float *out_margin
 ) {
+    if (out_best_val) *out_best_val = -3.4e38f;
+    if (out_margin) *out_margin = NAN;
     if (!Q4.active || !Q4.spec.has_mtp) return -1;
     const TriPiQ4Spec *s = &Q4.spec;
     const float *hin = h_in_8192 ? h_in_8192 : Q4.X_buf;
@@ -5166,6 +5192,9 @@ int tripi_v2_q4_slot_load(int slot_id, int *out_n_pos, float *out_last_h_nextn_o
     Q4.gdn_spec_written = 0;
     Q4.in_verify = 0;
     Q4.spec_capture = 0;
+    Q4.next_verify_keep_rows = 0;
+    Q4.spec_keep_rows = 0;
+    Q4.spec_exact_replay = 0;
 
     for (int l = 0; l < n_all; l++) {
         const int n_pool = n_pos / q4_layer_pool_stride(l);

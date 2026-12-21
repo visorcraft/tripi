@@ -331,19 +331,7 @@ void tripi_kv_cache_reset(TriPiKvCache *kv) {
 }
 
 int tripi_kv_cache_copy_prefix(TriPiKvCache *dst, const TriPiKvCache *src, uint32_t n_tokens) {
-    if (!dst || !src) return -1;
-    if (dst->k.format != src->k.format || dst->v.format != src->v.format) return -1;
-    if (dst->k.kv_heads != src->k.kv_heads || dst->k.head_dim != src->k.head_dim) return -1;
-    if (n_tokens > dst->k.capacity_tokens || n_tokens > src->k.capacity_tokens) return -4;
-    if (n_tokens > 0) {
-        memcpy(dst->k.data, src->k.data, (size_t)n_tokens * src->k.token_stride);
-        memcpy(dst->v.data, src->v.data, (size_t)n_tokens * src->v.token_stride);
-    }
-    dst->position = n_tokens;
-    dst->window = src->window;
-    dst->sinks = src->sinks;
-    dst->ring_start = src->ring_start;
-    return 0;
+    return tripi_kv_copy_prefix_rows(dst, src, n_tokens);
 }
 
 int tripi_kv_cache_write_row(
@@ -399,24 +387,7 @@ int tripi_kv_cache_read_row(
 int tripi_kv_cache_compact_rows(
     TriPiKvCache *kv, uint32_t base_pos, const int32_t *src_offsets, uint32_t n_keep
 ) {
-    if (!kv || (!src_offsets && n_keep > 0)) return -1;
-    if (base_pos + n_keep > kv->k.capacity_tokens) return -4;
-    for (uint32_t i = 0; i < n_keep; i++) {
-        int32_t off = src_offsets[i];
-        if (off < 0 || base_pos + (uint32_t)off >= kv->k.capacity_tokens) return -1;
-        uint32_t src_pos = base_pos + (uint32_t)off;
-        uint32_t dst_pos = base_pos + i;
-        if (src_pos != dst_pos) {
-            memmove((uint8_t *)kv->k.data + (size_t)dst_pos * kv->k.token_stride,
-                    (const uint8_t *)kv->k.data + (size_t)src_pos * kv->k.token_stride,
-                    kv->k.token_stride);
-            memmove((uint8_t *)kv->v.data + (size_t)dst_pos * kv->v.token_stride,
-                    (const uint8_t *)kv->v.data + (size_t)src_pos * kv->v.token_stride,
-                    kv->v.token_stride);
-        }
-    }
-    kv->position = base_pos + n_keep;
-    return 0;
+    return tripi_kv_compact_rows_inplace(kv, base_pos, src_offsets, n_keep);
 }
 #endif
 

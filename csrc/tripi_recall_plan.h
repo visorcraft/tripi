@@ -46,6 +46,8 @@ typedef struct {
     double   idf_score;
     char    *text;
     size_t   text_len;
+    int      best_rank;
+    int      hit_count;
 } TriPiRecallSpan;
 
 typedef struct TriPiRecallStore TriPiRecallStore;
@@ -122,6 +124,40 @@ int tripi_recall_stitch_and_distill(
     int *out_n_spans
 );
 void tripi_recall_spans_free(TriPiRecallSpan *spans, int n_spans);
+
+typedef int32_t (*TriPiRecallCountToksFn)(const char *merged_user, size_t merged_len, void *ctx);
+
+/* Compute context/headroom-aware recall budget.
+ * Returns available recall token budget (> 0 to inject recall, 0 to skip recall cleanly).
+ */
+int32_t tripi_recall_compute_budget(
+    int32_t tmax,
+    int32_t effective_ctx,
+    int32_t base_toks,
+    int32_t max_new,
+    int32_t *out_max_prompt_toks,
+    size_t  *out_max_chars
+);
+
+/* Stitch, distill, and pack recall into a user turn bounded by init_max_chars and verified
+ * against max_prompt_toks via count_toks_fn (if non-NULL). Drops tail spans or shrinks
+ * max_chars down to 0 (omitting recall cleanly with *out_merged=NULL) so recall injection
+ * never overflows context. Raw-hits fallback is bounded to the same budget (UTF-8-safe).
+ */
+int tripi_recall_pack_user_turn(
+    TriPiRecallStore *rs,
+    const char *user_query,
+    size_t user_query_len,
+    const TriPiRecallHit *hits,
+    int n_hits,
+    size_t init_max_chars,
+    int32_t max_prompt_toks,
+    TriPiRecallCountToksFn count_toks_fn,
+    void *count_ctx,
+    bool force_raw_fallback,
+    char **out_merged,
+    size_t *out_merged_len
+);
 
 /* ============================================================================
  * Pure-C ToolOutputArchive (/v1/recall/compress & /v1/recall/range)

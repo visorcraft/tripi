@@ -389,10 +389,23 @@ int tripi_sequence_compact_tree(
     const int32_t *accepted_nodes, uint32_t n_accepted
 ) {
     if (!seq || !seq->model || (!accepted_nodes && n_accepted > 0)) return TRIPI_EINVAL;
-    if (base_pos + n_accepted > seq->capacity) return TRIPI_ECAPACITY;
-    for (uint32_t l = 0; l < seq->model->spec.n_layers; l++) {
+    if (base_pos > seq->capacity || n_accepted > seq->capacity - base_pos) return TRIPI_ECAPACITY;
+    int rc = tripi_kv_validate_compact_rows(seq->capacity, base_pos, accepted_nodes, n_accepted);
+    if (rc != 0) return rc;
+    const uint32_t nl = seq->model->spec.n_layers;
+    for (uint32_t l = 0; l < nl; l++) {
         if (v4_layer_has_kv(seq->model->layers[l].attention)) {
-            int rc = tripi_kv_cache_compact_rows(&seq->kv[l], base_pos, accepted_nodes, n_accepted);
+            if (!seq->kv) return TRIPI_EINVAL;
+            uint32_t cap = seq->kv[l].k.capacity_tokens;
+            if (seq->kv[l].v.capacity_tokens < cap) cap = seq->kv[l].v.capacity_tokens;
+            rc = tripi_kv_validate_compact_rows(cap, base_pos, accepted_nodes, n_accepted);
+            if (rc != 0) return rc;
+            if (n_accepted > 0 && (!seq->kv[l].k.data || !seq->kv[l].v.data)) return TRIPI_EINVAL;
+        }
+    }
+    for (uint32_t l = 0; l < nl; l++) {
+        if (v4_layer_has_kv(seq->model->layers[l].attention)) {
+            rc = tripi_kv_cache_compact_rows(&seq->kv[l], base_pos, accepted_nodes, n_accepted);
             if (rc != 0) return rc;
         }
     }

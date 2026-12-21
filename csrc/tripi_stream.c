@@ -144,7 +144,22 @@ static int exact_pread_aligned(
         if (posix_memalign((void **)&tmp, 4096, a_len) != 0) return -ENOMEM;
         need_free = 1;
     }
-    int rc = exact_pread(fd, tmp, a_len, a_off);
+    size_t got = 0;
+    int rc = 0;
+    while (got < a_len) {
+        ssize_t r = pread(fd, tmp + got, a_len - got, (off_t)(a_off + got));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            rc = -errno;
+            break;
+        }
+        if (r == 0) {
+            if (got < head + len) rc = -EIO;
+            break;
+        }
+        got += (size_t)r;
+        if (got >= head + len) break;
+    }
     if (rc == 0) {
         memcpy(dst, tmp + head, len);
     }
@@ -2323,10 +2338,34 @@ int tripi_stream_ple_init(
 ) {
     if (!st || ple_fd < 0 || ple_row_bytes == 0 || ple_n_rows == 0) return -1;
     PleStore *ps = &st->ple;
+
+    /* Stop and join any active prewarm worker before mutating PLE state or ring. */
+    if (ps->prewarm_started) {
+        atomic_store_explicit(&ps->prewarm_stop, 1, memory_order_release);
+        pthread_join(ps->prewarm_thread, NULL);
+        ps->prewarm_started = 0;
+    }
+
+    /* Consistent lock order: ps->mu -> ps->io_mu */
     pthread_mutex_lock(&ps->mu);
+    pthread_mutex_lock(&ps->io_mu);
+
     free(ps->meta); ps->meta = NULL;
     free(ps->raw_pool); ps->raw_pool = NULL;
     free(ps->bounce); ps->bounce = NULL;
+    ps->bounce_cap = 0;
+    ps->n_buckets = 0;
+    ps->cap_mask = 0;
+    ps->mmap_ptr = NULL;
+    ps->mmap_bytes = 0;
+    ps->admit_prewarm = 0;
+    ps->prewarm_rows = 0;
+#ifdef TRIPI_HAS_LIBURING
+    if (ps->ring_ready) {
+        io_uring_queue_exit(&ps->ring);
+        ps->ring_ready = 0;
+    }
+#endif
 
     ps->fd = ple_fd;
     ps->file_off = ple_file_off;
@@ -2359,22 +2398,26 @@ int tripi_stream_ple_init(
             free(ps->raw_pool); ps->raw_pool = NULL;
             ps->n_buckets = 0;
             ps->cap_mask = 0;
+            ps->active = 0;
+            pthread_mutex_unlock(&ps->io_mu);
             pthread_mutex_unlock(&ps->mu);
             return -ENOMEM;
         }
     }
-    ps->bounce_cap = 256 * 4096; // 1 MiB aligned bounce pool for batched PLE reads
-    if (posix_memalign((void **)&ps->bounce, 4096, ps->bounce_cap) != 0) ps->bounce = NULL;
-#ifdef TRIPI_HAS_LIBURING
-    if (ps->ring_ready) {
-        io_uring_queue_exit(&ps->ring);
-        ps->ring_ready = 0;
+    size_t want_bounce = 256u * 4096u; // 1 MiB aligned bounce pool for batched PLE reads
+    if (posix_memalign((void **)&ps->bounce, 4096, want_bounce) == 0) {
+        ps->bounce_cap = want_bounce;
+    } else {
+        ps->bounce = NULL;
+        ps->bounce_cap = 0;
     }
+#ifdef TRIPI_HAS_LIBURING
     if (io_uring_queue_init(128, &ps->ring, 0) == 0) {
         ps->ring_ready = 1;
     }
 #endif
     ps->active = 1;
+    pthread_mutex_unlock(&ps->io_mu);
     pthread_mutex_unlock(&ps->mu);
     return 0;
 }
@@ -2394,8 +2437,12 @@ int tripi_stream_ple_prefetch(TriPiStreamStore *st, const uint32_t *row_ids, int
     // Lightweight warm into bounded exact row cache (can be called before Layer 0)
     if (!st || !st->ple.active || !row_ids || n_rows <= 0) return 0;
     PleStore *ps = &st->ple;
-    if (ps->n_buckets == 0) return 0;
-    uint8_t *tmp = (uint8_t *)malloc((size_t)n_rows * ps->row_bytes);
+    pthread_mutex_lock(&ps->mu);
+    uint32_t nb = ps->n_buckets;
+    uint32_t rb = ps->row_bytes;
+    pthread_mutex_unlock(&ps->mu);
+    if (nb == 0 || rb == 0) return 0;
+    uint8_t *tmp = (uint8_t *)malloc((size_t)n_rows * rb);
     if (!tmp) return -ENOMEM;
     int rc = tripi_stream_ple_fetch_raw(st, row_ids, n_rows, tmp);
     free(tmp);
@@ -2478,122 +2525,153 @@ int tripi_stream_ple_fetch_raw(
 
 #ifdef TRIPI_HAS_LIBURING
     // 3. Persistent batched io_uring read for all unique missed PLE rows (QD=64, zero queue_init overhead!)
-    if (n_uniq >= 2 && ps->ring_ready) {
+    if (n_uniq >= 2) {
+        size_t slot_stride = 0;
+        int max_batch = 64;
+        int can_use_uring = 0;
         pthread_mutex_lock(&ps->io_mu);
-        struct io_uring *ring = &ps->ring;
-        int pos = 0;
-        while (pos < n_uniq && rc == 0) {
-            int chunk = n_uniq - pos;
-            if (chunk > 64) chunk = 64;
-            int n_sqe = 0;
-            int pre_submitted = 0;
-            for (int c = 0; c < chunk; c++) {
-                int mi = uniq_idx[pos + c];
-                uint32_t rid = misses[mi].row_id;
-                uint64_t off = ps->file_off + (uint64_t)rid * rb;
-                uint8_t *dst = out_raw + (size_t)misses[mi].out_idx * rb;
-                struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
-                if (!sqe) {
+        if (ps->ring_ready) {
+            if (ps->use_o_direct) {
+                if (rb <= UINT32_MAX - 8192u) {
+                    slot_stride = align_up((size_t)rb + 4096u, 4096u);
+                    if (ps->bounce && slot_stride > 0 && slot_stride <= ps->bounce_cap) {
+                        size_t cap_slots = ps->bounce_cap / slot_stride;
+                        if (cap_slots > 0) {
+                            if (cap_slots < (size_t)max_batch) max_batch = (int)cap_slots;
+                            can_use_uring = 1;
+                        }
+                    }
+                }
+            } else {
+                can_use_uring = 1;
+            }
+        }
+        if (!can_use_uring) {
+            pthread_mutex_unlock(&ps->io_mu);
+        } else {
+            struct io_uring *ring = &ps->ring;
+            int pos = 0;
+            while (pos < n_uniq && rc == 0) {
+                int chunk = n_uniq - pos;
+                if (chunk > max_batch) chunk = max_batch;
+                int n_sqe = 0;
+                int pre_submitted = 0;
+                for (int c = 0; c < chunk; c++) {
+                    int mi = uniq_idx[pos + c];
+                    uint32_t rid = misses[mi].row_id;
+                    uint64_t off = ps->file_off + (uint64_t)rid * rb;
+                    uint8_t *dst = out_raw + (size_t)misses[mi].out_idx * rb;
+                    uint64_t a_off = 0;
+                    size_t a_len = 0;
+                    if (ps->use_o_direct) {
+                        a_off = align_down_u64(off, 4096);
+                        size_t head = (size_t)(off - a_off);
+                        a_len = align_up(head + rb, 4096);
+                        if (a_len > slot_stride || (size_t)(c + 1) * slot_stride > ps->bounce_cap) {
+                            rc = -EINVAL;
+                            break;
+                        }
+                    }
+                    struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
+                    if (!sqe) {
+                        int s_rc;
+                        do { s_rc = io_uring_submit(ring); } while (s_rc == -EINTR);
+                        if (s_rc > 0) pre_submitted += s_rc;
+                        else if (s_rc < 0) { rc = s_rc; break; }
+                        sqe = io_uring_get_sqe(ring);
+                        if (!sqe) {
+                            if (n_sqe == 0) rc = -EIO;
+                            break;
+                        }
+                    }
+                    if (ps->use_o_direct) {
+                        io_uring_prep_read(sqe, ps->fd, ps->bounce + (size_t)c * slot_stride, (unsigned)a_len, a_off);
+                    } else {
+                        io_uring_prep_read(sqe, ps->fd, dst, rb, off);
+                    }
+                    io_uring_sqe_set_data64(sqe, (uint64_t)c);
+                    n_sqe++;
+                }
+                int total_submitted = pre_submitted;
+                int ring_corrupt = 0;
+                while (total_submitted < n_sqe) {
                     int s_rc;
                     do { s_rc = io_uring_submit(ring); } while (s_rc == -EINTR);
-                    if (s_rc > 0) pre_submitted += s_rc;
-                    else if (s_rc < 0) { rc = s_rc; break; }
-                    sqe = io_uring_get_sqe(ring);
-                    if (!sqe) {
-                        if (n_sqe == 0) rc = -EIO;
+                    if (s_rc > 0) {
+                        total_submitted += s_rc;
+                    } else {
+                        rc = (s_rc < 0) ? s_rc : -EIO;
+                        ring_corrupt = 1;
                         break;
                     }
                 }
-                if (ps->use_o_direct && ps->bounce && (size_t)(c + 1) * 8192 <= ps->bounce_cap) {
-                    uint64_t a_off = align_down_u64(off, 4096);
-                    size_t head = (size_t)(off - a_off);
-                    size_t a_len = align_up(head + rb, 4096);
-                    io_uring_prep_read(sqe, ps->fd, ps->bounce + (size_t)c * 8192, (unsigned)a_len, a_off);
-                } else {
-                    io_uring_prep_read(sqe, ps->fd, dst, rb, off);
+                int reaped = 0;
+                for (int d = 0; d < total_submitted; d++) {
+                    struct io_uring_cqe *cqe = NULL;
+                    int wrc;
+                    do { wrc = io_uring_wait_cqe(ring, &cqe); } while (wrc == -EINTR);
+                    if (wrc != 0 || !cqe) {
+                        if (rc == 0) rc = (wrc < 0) ? wrc : -EIO;
+                        ring_corrupt = 1;
+                        break;
+                    }
+                    reaped++;
+                    int c = (int)io_uring_cqe_get_data64(cqe);
+                    int res = cqe->res;
+                    io_uring_cqe_seen(ring, cqe);
+                    if (c < 0 || c >= n_sqe) {
+                        if (rc == 0) rc = -EIO;
+                        ring_corrupt = 1;
+                        continue;
+                    }
+                    int mi = uniq_idx[pos + c];
+                    uint32_t rid = misses[mi].row_id;
+                    uint64_t off = ps->file_off + (uint64_t)rid * rb;
+                    uint8_t *dst = out_raw + (size_t)misses[mi].out_idx * rb;
+                    if (ps->use_o_direct) {
+                        uint64_t a_off = align_down_u64(off, 4096);
+                        size_t head = (size_t)(off - a_off);
+                        size_t a_len = align_up(head + rb, 4096);
+                        if (res >= 0 && (size_t)res >= head + (size_t)rb && (size_t)res <= a_len) {
+                            memcpy(dst, ps->bounce + (size_t)c * slot_stride + head, rb);
+                            bytes_rd += (uint64_t)res;
+                        } else if (rc == 0) {
+                            rc = (res < 0) ? res : -EIO;
+                        }
+                    } else {
+                        if (res == (int)rb) {
+                            bytes_rd += rb;
+                        } else if (res > 0 && (size_t)res < rb) {
+                            int rrc = exact_pread(ps->fd, dst + res, rb - (size_t)res, off + (uint64_t)res);
+                            if (rrc == 0) bytes_rd += rb;
+                            else if (rc == 0) rc = rrc;
+                        } else if (rc == 0) {
+                            rc = (res < 0) ? res : -EIO;
+                        }
+                    }
                 }
-                io_uring_sqe_set_data64(sqe, (uint64_t)c);
-                n_sqe++;
-            }
-            int total_submitted = pre_submitted;
-            int ring_corrupt = 0;
-            while (total_submitted < n_sqe) {
-                int s_rc;
-                do { s_rc = io_uring_submit(ring); } while (s_rc == -EINTR);
-                if (s_rc > 0) {
-                    total_submitted += s_rc;
-                } else {
-                    rc = (s_rc < 0) ? s_rc : -EIO;
-                    ring_corrupt = 1;
-                    break;
-                }
-            }
-            int reaped = 0;
-            for (int d = 0; d < total_submitted; d++) {
-                struct io_uring_cqe *cqe = NULL;
-                int wrc;
-                do { wrc = io_uring_wait_cqe(ring, &cqe); } while (wrc == -EINTR);
-                if (wrc != 0 || !cqe) {
-                    if (rc == 0) rc = (wrc < 0) ? wrc : -EIO;
-                    ring_corrupt = 1;
-                    break;
-                }
-                reaped++;
-                int c = (int)io_uring_cqe_get_data64(cqe);
-                int res = cqe->res;
-                io_uring_cqe_seen(ring, cqe);
-                if (c < 0 || c >= n_sqe) {
+                if (ring_corrupt || reaped < total_submitted || total_submitted < n_sqe) {
+                    /* Tear down persistent ring immediately while holding ps->io_mu so kernel cancels/drains
+                     * any in-flight SQEs referencing caller memory before we return, and future calls fall back. */
+                    io_uring_queue_exit(ring);
+                    ps->ring_ready = 0;
                     if (rc == 0) rc = -EIO;
-                    ring_corrupt = 1;
-                    continue;
+                    break;
                 }
-                int mi = uniq_idx[pos + c];
-                uint32_t rid = misses[mi].row_id;
-                uint64_t off = ps->file_off + (uint64_t)rid * rb;
-                uint8_t *dst = out_raw + (size_t)misses[mi].out_idx * rb;
-                if (ps->use_o_direct && ps->bounce && (size_t)(c + 1) * 8192 <= ps->bounce_cap) {
-                    uint64_t a_off = align_down_u64(off, 4096);
-                    size_t head = (size_t)(off - a_off);
-                    size_t a_len = align_up(head + rb, 4096);
-                    if (res == (int)a_len) {
-                        memcpy(dst, ps->bounce + (size_t)c * 8192 + head, rb);
-                        bytes_rd += a_len;
-                    } else if (rc == 0) {
-                        rc = (res < 0) ? res : -EIO;
-                    }
-                } else {
-                    if (res == (int)rb) {
-                        bytes_rd += rb;
-                    } else if (res > 0 && (size_t)res < rb) {
-                        int rrc = exact_pread(ps->fd, dst + res, rb - (size_t)res, off + (uint64_t)res);
-                        if (rrc == 0) bytes_rd += rb;
-                        else if (rc == 0) rc = rrc;
-                    } else if (rc == 0) {
-                        rc = (res < 0) ? res : -EIO;
-                    }
+                if (n_sqe <= 0) {
+                    if (rc == 0) rc = -EIO;
+                    break;
                 }
+                pos += n_sqe;
             }
-            if (ring_corrupt || reaped < total_submitted || total_submitted < n_sqe) {
-                /* Tear down persistent ring immediately so kernel cancels/drains any in-flight
-                 * SQEs referencing caller memory before we return, and future calls fall back cleanly. */
-                io_uring_queue_exit(ring);
-                ps->ring_ready = 0;
-                if (rc == 0) rc = -EIO;
-                break;
-            }
-            if (n_sqe <= 0) {
-                if (rc == 0) rc = -EIO;
-                break;
-            }
-            pos += n_sqe;
+            pthread_mutex_unlock(&ps->io_mu);
+            goto scatter_and_cache;
         }
-        pthread_mutex_unlock(&ps->io_mu);
-        goto scatter_and_cache;
     }
 #endif
 
     // Fallback: synchronous exact_pread_aligned (still LBA-sorted & deduplicated, fail-closed!)
-    if (ps->use_o_direct && ps->bounce) pthread_mutex_lock(&ps->io_mu);
+    if (ps->use_o_direct) pthread_mutex_lock(&ps->io_mu);
     for (int u = 0; u < n_uniq; u++) {
         int mi = uniq_idx[u];
         uint32_t rid = misses[mi].row_id;
@@ -2603,7 +2681,7 @@ int tripi_stream_ple_fetch_raw(
         if (rc != 0) break;
         bytes_rd += ps->use_o_direct ? align_up(rb, 4096) : rb;
     }
-    if (ps->use_o_direct && ps->bounce) pthread_mutex_unlock(&ps->io_mu);
+    if (ps->use_o_direct) pthread_mutex_unlock(&ps->io_mu);
 
 #ifdef TRIPI_HAS_LIBURING
 scatter_and_cache:
@@ -2619,8 +2697,8 @@ scatter_and_cache:
             }
         }
         // Populate exact bounded 2-way cache
-        if (ps->n_buckets > 0) {
-            pthread_mutex_lock(&ps->mu);
+        pthread_mutex_lock(&ps->mu);
+        if (ps->n_buckets > 0 && ps->meta && ps->raw_pool) {
             for (int u = 0; u < n_uniq; u++) {
                 int mi = uniq_idx[u];
                 uint32_t rid = misses[mi].row_id;
@@ -2637,8 +2715,8 @@ scatter_and_cache:
                 ps->meta[dst_b].clock_use = 1;
                 memcpy(ps->raw_pool + (size_t)dst_b * rb, src, rb);
             }
-            pthread_mutex_unlock(&ps->mu);
         }
+        pthread_mutex_unlock(&ps->mu);
     }
 
     atomic_fetch_add(&ps->misses, (uint64_t)n_miss);
@@ -2654,16 +2732,67 @@ static size_t ple_page_size(void) {
     return (ps > 0) ? (size_t)ps : 4096u;
 }
 
-static void ple_madvise_range(const uint8_t *base, uint64_t total_bytes, uint64_t off, uint64_t len) {
-    if (!base || total_bytes == 0 || off >= total_bytes || len == 0) return;
+static int ple_align_madvise_range(
+    const uint8_t *base, uint64_t total_bytes, uint64_t off, uint64_t len,
+    void **out_addr, size_t *out_len
+) {
+    if (!base || total_bytes == 0 || off >= total_bytes || len == 0) return 0;
     if (len > total_bytes - off) len = total_bytes - off;
     size_t pgsz = ple_page_size();
     uintptr_t start_addr = (uintptr_t)(base + off);
     uintptr_t aligned_addr = start_addr & ~((uintptr_t)pgsz - 1u);
     size_t lead = (size_t)(start_addr - aligned_addr);
-    if (len > (uint64_t)SIZE_MAX - (uint64_t)lead) return;
-    size_t adv_len = (size_t)len + lead;
-    (void)madvise((void *)aligned_addr, adv_len, MADV_WILLNEED);
+    if (len > (uint64_t)SIZE_MAX - (uint64_t)lead) return 0;
+    size_t raw_len = (size_t)len + lead;
+    if (raw_len > SIZE_MAX - (pgsz - 1u)) return 0;
+    size_t adv_len = align_up(raw_len, pgsz);
+    *out_addr = (void *)aligned_addr;
+    *out_len = adv_len;
+    return 1;
+}
+
+static void ple_madvise_range(const uint8_t *base, uint64_t total_bytes, uint64_t off, uint64_t len) {
+    void *adv_addr = NULL;
+    size_t adv_len = 0;
+    if (!ple_align_madvise_range(base, total_bytes, off, len, &adv_addr, &adv_len)) return;
+    (void)madvise(adv_addr, adv_len, MADV_WILLNEED);
+}
+
+static void ple_touch_pages(const uint8_t *base, uint64_t bytes, _Atomic int *stop_flag) {
+    if (!base || bytes == 0) return;
+    size_t pgsz = ple_page_size();
+    volatile uint8_t sink = 0;
+    uint64_t off = 0;
+    while (off < bytes && !atomic_load_explicit(stop_flag, memory_order_acquire)) {
+        sink ^= base[off];
+        if (bytes - off <= (uint64_t)pgsz) break;
+        off += (uint64_t)pgsz;
+    }
+    if (!atomic_load_explicit(stop_flag, memory_order_acquire)) {
+        sink ^= base[bytes - 1u];
+    }
+    (void)sink;
+}
+
+static int ple_prewarm_mode_from_env(void) {
+    const char *env = getenv("TRIPI_PLE_PREWARM_MODE");
+    if (!env || !env[0]) return 1;
+    char *end = NULL;
+    long v = strtol(env, &end, 10);
+    if (end == env || (end && *end != '\0')) return 1;
+    if (v == 0 || v == 1 || v == 2) return (int)v;
+    return 1;
+}
+
+static uint64_t ple_prewarm_chunk_bytes_from_env(void) {
+    const uint64_t def_bytes = 16ULL * 1024ULL * 1024ULL;
+    const char *env = getenv("TRIPI_PLE_PREWARM_CHUNK_MB");
+    if (!env || !env[0]) return def_bytes;
+    char *end = NULL;
+    long mb = strtol(env, &end, 10);
+    if (end == env || (end && *end != '\0') || mb <= 0) return def_bytes;
+    if (mb > 1024L) mb = 1024L;
+    return (uint64_t)mb * 1024ULL * 1024ULL;
 }
 
 int tripi_stream_ple_bind_mmap(TriPiStreamStore *st, const void *mmap_ptr, uint64_t nbytes) {
@@ -2671,7 +2800,7 @@ int tripi_stream_ple_bind_mmap(TriPiStreamStore *st, const void *mmap_ptr, uint6
     if (mmap_ptr != NULL && nbytes == 0) return -EINVAL;
     PleStore *ps = &st->ple;
     if (ps->prewarm_started) {
-        atomic_store_explicit(&ps->prewarm_stop, 1, memory_order_relaxed);
+        atomic_store_explicit(&ps->prewarm_stop, 1, memory_order_release);
         pthread_join(ps->prewarm_thread, NULL);
         ps->prewarm_started = 0;
     }
@@ -2683,34 +2812,66 @@ int tripi_stream_ple_bind_mmap(TriPiStreamStore *st, const void *mmap_ptr, uint6
 static void *ple_prewarm_worker(void *arg) {
     TriPiStreamStore *st = (TriPiStreamStore *)arg;
     PleStore *ps = &st->ple;
-    if (atomic_load_explicit(&ps->prewarm_stop, memory_order_relaxed)) return NULL;
+    if (atomic_load_explicit(&ps->prewarm_stop, memory_order_acquire)) return NULL;
+
+    uint32_t clamped_rows = ps->prewarm_rows;
+    if ((uint64_t)clamped_rows > ps->n_rows) {
+        clamped_rows = (ps->n_rows > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)ps->n_rows;
+    }
+
     uint64_t bytes = ps->mmap_bytes;
-    if (ps->prewarm_rows > 0 && ps->row_bytes > 0) {
-        uint64_t want = (uint64_t)ps->prewarm_rows * (uint64_t)ps->row_bytes;
+    if (clamped_rows > 0 && ps->row_bytes > 0) {
+        uint64_t want = (uint64_t)clamped_rows * (uint64_t)ps->row_bytes;
         if (want < bytes || bytes == 0) bytes = want;
     }
-    if (ps->mmap_ptr && ps->mmap_bytes > 0 && bytes > 0) {
-        if (bytes > ps->mmap_bytes) bytes = ps->mmap_bytes;
-        ple_madvise_range(ps->mmap_ptr, ps->mmap_bytes, 0, bytes);
-        size_t pgsz = ple_page_size();
-        volatile uint8_t sink = 0;
-        for (uint64_t off = 0;
-             off < bytes && !atomic_load_explicit(&ps->prewarm_stop, memory_order_relaxed);
-             off += (uint64_t)pgsz) {
-            sink ^= ps->mmap_ptr[off];
-        }
-        (void)sink;
-    } else if (ps->fd >= 0 && bytes > 0) {
-        (void)posix_fadvise(ps->fd, (off_t)ps->file_off, (off_t)bytes, POSIX_FADV_WILLNEED);
+    if (ps->mmap_ptr && ps->mmap_bytes > 0 && bytes > ps->mmap_bytes) {
+        bytes = ps->mmap_bytes;
     }
-    if (!atomic_load_explicit(&ps->prewarm_stop, memory_order_relaxed) &&
-        ps->prewarm_rows > 0 && ps->n_rows > 0) {
-        uint32_t total = ps->prewarm_rows;
-        if ((uint64_t)total > ps->n_rows) total = (uint32_t)ps->n_rows;
+
+    int mode = ple_prewarm_mode_from_env();
+    if (ps->use_o_direct == 0 && mode != 2) {
+        if (ps->mmap_ptr && ps->mmap_bytes > 0 && bytes > 0) {
+            if (mode == 0) {
+                ple_madvise_range(ps->mmap_ptr, ps->mmap_bytes, 0, bytes);
+                ple_touch_pages(ps->mmap_ptr, bytes, &ps->prewarm_stop);
+            } else {
+#ifdef MADV_POPULATE_READ
+                uint64_t chunk_bytes = ple_prewarm_chunk_bytes_from_env();
+                uint64_t off = 0;
+                while (off < bytes && !atomic_load_explicit(&ps->prewarm_stop, memory_order_acquire)) {
+                    uint64_t cur_len = bytes - off;
+                    if (cur_len > chunk_bytes) cur_len = chunk_bytes;
+                    void *adv_addr = NULL;
+                    size_t adv_len = 0;
+                    if (!ple_align_madvise_range(ps->mmap_ptr, ps->mmap_bytes, off, cur_len, &adv_addr, &adv_len)) {
+                        break;
+                    }
+                    if (madvise(adv_addr, adv_len, MADV_POPULATE_READ) != 0) {
+                        int err = errno;
+                        if (err == EINVAL || err == ENOSYS) {
+                            ple_touch_pages(ps->mmap_ptr + off, bytes - off, &ps->prewarm_stop);
+                        }
+                        break;
+                    }
+                    off += cur_len;
+                }
+#else
+                ple_madvise_range(ps->mmap_ptr, ps->mmap_bytes, 0, bytes);
+                ple_touch_pages(ps->mmap_ptr, bytes, &ps->prewarm_stop);
+#endif
+            }
+        } else if (ps->fd >= 0 && bytes > 0) {
+            (void)posix_fadvise(ps->fd, (off_t)ps->file_off, (off_t)bytes, POSIX_FADV_WILLNEED);
+        }
+    }
+
+    if (!atomic_load_explicit(&ps->prewarm_stop, memory_order_acquire) &&
+        clamped_rows > 0 && ps->n_rows > 0) {
+        uint32_t total = clamped_rows;
         if (total > 4096u) total = 4096u;
         uint32_t batch[64];
         for (uint32_t base = 0; base < total; base += 64u) {
-            if (atomic_load_explicit(&ps->prewarm_stop, memory_order_relaxed)) break;
+            if (atomic_load_explicit(&ps->prewarm_stop, memory_order_acquire)) break;
             uint32_t cur = total - base;
             if (cur > 64u) cur = 64u;
             for (uint32_t i = 0; i < cur; i++) batch[i] = base + i;
@@ -2724,13 +2885,13 @@ int tripi_stream_ple_apply_prewarm(TriPiStreamStore *st, int admit_prewarm, uint
     if (!st || !st->ple.active) return -1;
     PleStore *ps = &st->ple;
     if (ps->prewarm_started) {
-        atomic_store_explicit(&ps->prewarm_stop, 1, memory_order_relaxed);
+        atomic_store_explicit(&ps->prewarm_stop, 1, memory_order_release);
         pthread_join(ps->prewarm_thread, NULL);
         ps->prewarm_started = 0;
     }
     ps->admit_prewarm = admit_prewarm ? 1 : 0;
     ps->prewarm_rows = prewarm_rows;
-    atomic_store_explicit(&ps->prewarm_stop, 0, memory_order_relaxed);
+    atomic_store_explicit(&ps->prewarm_stop, 0, memory_order_release);
     if (!ps->admit_prewarm || ps->prewarm_rows == 0) return 0;
     if (pthread_create(&ps->prewarm_thread, NULL, ple_prewarm_worker, st) != 0) return -1;
     ps->prewarm_started = 1;

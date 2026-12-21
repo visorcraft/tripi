@@ -66,9 +66,9 @@ Pi and pi-swarm use `/v1/chat/completions` (`api: "openai-completions"`). `logpr
 - **Consistent stop-string matching:** Direct generation, single-stream scheduled requests, continuous-batch requests, and requests migrated mid-stream share one request-scoped matcher (`csrc/tripi_stop_match.c`). A request stops on the first complete occurrence of any configured stop string anywhere in decoded UTF-8 bytes, including mid-piece and across token boundaries, retaining at most `max_stop_len - 1` bytes between pieces (with zero allocation or scanning when no stop strings are active). The matching piece is withheld from streaming callbacks and SSE chunks; non-streaming JSON completions decode the recorded generated token IDs.
 - **Exclusive Mali-G720 vision barrier:** Multimodal requests wait for the scheduler to drain before running ViT projections on Mali-G720, preventing concurrent Vulkan contention with GPU LM heads.
 
-### Offline repository indexer (`build/tripi-index`)
+### Offline repository indexer (`build/tripi-index`) & Token-Budgeted Recall (`v1.12.2`)
 
-Index an entire repository or document tree directly into a Cortex-A520 `MongrelDB v0.70.4` store (with optional HNSW embeddings and Repo-PLD tokenization) before starting `build/tripi-server`:
+Index an entire repository or document tree directly into a Cortex-A520 `MongrelDB v0.70.4` store (with optional HNSW embeddings and Repo-PLD tokenization) before starting `build/tripi-server`. When `--recall-db` is active, `tripi-server` restores retrieval rank (`best_rank`, `hit_count`) after coordinate stitching, packs spans under strict rank-weighted harmonic budgets (`<= max_chars` guaranteed, non-aborting line picker), budgets recall tokens against `min(tmax, effective_context_window) - base_prompt_tokens - gen_headroom` verified with `tripi_tok_encode` (preventing recall-induced HTTP 400 overflows), and bounds the raw-hits fallback while preserving the split-prefix checkpoint boundary (`recall_digest=""`). Run `bash scripts/run_agent_gauntlet.sh --recall-eval` to benchmark retrieval quality.
 
 ```bash
 ./build/tripi-index --out ~/.cache/tripi/recall_db --overwrite \
