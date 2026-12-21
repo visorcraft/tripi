@@ -213,10 +213,10 @@ def fetch_server_health(base_url):
         }
 
 
-def call_server(messages, use_tools):
+def call_server(messages, use_tools, resolved_model="default"):
     url = server_url.rstrip("/") + "/v1/chat/completions"
     payload = {
-        "model": model_path or "default",
+        "model": resolved_model,
         "messages": messages,
         "temperature": 0.0,
         "max_tokens": max_tokens,
@@ -241,9 +241,21 @@ def call_cli(messages):
     prompt = "\n".join(f"{m['role']}: {m.get('content', '')}" for m in messages) + "\nassistant:"
     cmd = [cli_bin, "-m", model_path, "-p", prompt, "-n", str(max_tokens), "--temp", "0"]
     t0 = time.monotonic()
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=timeout_sec)
+    # Use Popen + SIGTERM (never SIGKILL) to respect PanVK GPU process safety on CIX P1.
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        stdout_s, stderr_s = proc.communicate(timeout=timeout_sec)
+    except subprocess.TimeoutExpired:
+        proc.terminate()
+        try:
+            proc.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            pass
+        raise RuntimeError(f"CLI command timed out after {timeout_sec:.1f}s (sent SIGTERM)")
     dt_ms = (time.monotonic() - t0) * 1e3
-    raw = proc.stdout
+    if proc.returncode != 0:
+        raise RuntimeError(f"CLI exited with code {proc.returncode}: {(stderr_s or '').strip()[:200]}")
+    raw = stdout_s
     # Strip echoed prompt / CLI flags so an echo stub cannot pass by repeating the prompt
     if prompt in raw:
         raw = raw.split(prompt, 1)[1]
@@ -302,6 +314,13 @@ def extract_cli_tool_call(content):
     return None
 
 
+server_meta = fetch_server_health(server_url) if server_url else None
+resolved_model = model_path or (
+    server_meta.get("model")
+    if server_meta and server_meta.get("model") and server_meta.get("model") != "unknown"
+    else "default"
+)
+
 results = []
 n_passed = 0
 for task in TASKS:
@@ -312,7 +331,7 @@ for task in TASKS:
     t_task0 = time.monotonic()
     try:
         if server_url:
-            msg, dt_ms = call_server(task["messages"], use_tools)
+            msg, dt_ms = call_server(task["messages"], use_tools, resolved_model)
         else:
             msg, dt_ms = call_cli(task["messages"])
         if task["kind"] == "tool_call":
@@ -382,7 +401,6 @@ for task in TASKS:
         "reason": reason,
     })
 
-server_meta = fetch_server_health(server_url) if server_url else None
 total_latency_ms = round(sum(r["latency_ms"] for r in results), 2)
 
 report = {

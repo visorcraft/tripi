@@ -406,9 +406,20 @@ try:
                         gpu_times.append(gpu_ms_c.value)
 
                     n_chk = m_val * NH * HD
-                    max_err = max(abs(out_cpu[i] - out_gpu[i]) for i in range(n_chk))
+                    all_finite = True
+                    max_err = 0.0
+                    for i in range(n_chk):
+                        cv = out_cpu[i]
+                        gv = out_gpu[i]
+                        if not (math.isfinite(cv) and math.isfinite(gv)):
+                            all_finite = False
+                            max_err = float("inf")
+                            break
+                        diff = abs(cv - gv)
+                        if diff > max_err:
+                            max_err = diff
                     err_tol = 0.05 if kv_name == "q8_0" else 0.01
-                    correct = (max_err <= err_tol)
+                    correct = all_finite and math.isfinite(max_err) and (max_err <= err_tol)
                     cpu_med = statistics.median(cpu_times)
                     gpu_med = statistics.median(gpu_times)
                     speedup = (cpu_med / gpu_med) if gpu_med > 0 else 0.0
@@ -419,7 +430,7 @@ try:
                         "cpu_ms": round(cpu_med, 3),
                         "gpu_ms": round(gpu_med, 3),
                         "gpu_speedup_vs_cpu": round(speedup, 3),
-                        "max_abs_err": round(max_err, 6),
+                        "max_abs_err": round(max_err, 6) if math.isfinite(max_err) else None,
                         "correct": correct,
                     }
                 crossover[kv_name][m_key] = first_gpu_win

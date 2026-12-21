@@ -940,13 +940,31 @@ static uint8_t *alloc_huge_arena(size_t bytes, int use_hugepages) {
     return (uint8_t *)p;
 }
 
-// Compute exact maximum buffer bytes required by a descriptor (checks BOTH aligned_bytes and total_bytes).
+// Compute exact maximum buffer bytes required by a descriptor (checks aligned_bytes, total_bytes,
+// and every individual tensor extent within a contiguous bundle with overflow protection).
+static inline size_t desc_extent_end(uint64_t off, uint32_t len) {
+    if (len == 0) return 0;
+    if (off > (uint64_t)SIZE_MAX - (uint64_t)len) return SIZE_MAX;
+    return (size_t)(off + (uint64_t)len);
+}
+
 static inline size_t desc_required_bytes(const TriPiExpertDesc *d) {
     if (!d) return 0;
     if (d->flags & TRIPI_EXP_FLAG_CONTIGUOUS) {
-        size_t ab = (size_t)d->aligned_bytes;
-        size_t tb = (size_t)d->total_bytes;
-        return (ab > tb) ? ab : tb;
+        size_t need = (size_t)d->aligned_bytes;
+        if ((size_t)d->total_bytes > need) need = (size_t)d->total_bytes;
+        size_t ends[6] = {
+            desc_extent_end(d->off_gate, d->gate_bytes),
+            desc_extent_end(d->off_up,   d->up_bytes),
+            desc_extent_end(d->off_down, d->down_bytes),
+            desc_extent_end(d->off_gb,   d->gb_bytes),
+            desc_extent_end(d->off_ub,   d->ub_bytes),
+            desc_extent_end(d->off_db,   d->db_bytes),
+        };
+        for (int i = 0; i < 6; i++) {
+            if (ends[i] > need) need = ends[i];
+        }
+        return need;
     }
     size_t o_g  = 0;
     size_t o_u  = align_up(o_g + d->gate_bytes, 64);
