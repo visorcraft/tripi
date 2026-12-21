@@ -1,6 +1,6 @@
 # Speculative decoding and SoloSpec
 
-[TriPi documentation](../README.md)
+[TriPi documentation](../README.md) · [Docs Index](README.md)
 
 A drafter proposes tokens. The target checks them in a batch and commits the accepted path. The gain depends on how much work each accepted token saves. On Qwen3.8-27B, DFlash2 reaches **7.70 tok/s**. With just a SoloSpec adapter, the best tested chain reaches **4.86 tok/s**, 2.01x plain generation.
 

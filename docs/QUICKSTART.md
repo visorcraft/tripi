@@ -1,5 +1,7 @@
 # TriPi CIX P1 Engine: Quick Start Guide
 
+[TriPi documentation](../README.md) · [Docs Index](README.md)
+
 Step-by-step guide to build, verify, and run **TriPi** (C11 + Vulkan SPIR-V) on **CIX P1 (Sky1 / CD8180)** systems.
 
 > **Board Safety Rules (Read First):**

@@ -1,6 +1,8 @@
 # Test report: TriPi and the Zhouyi V3 driver on a CIX Sky1 board booted with ACPI
 
-[TriPi documentation](../README.md)
+[TriPi documentation](../README.md) · [Docs Index](README.md)
+
+> **Archived Field Report (2026-12-16, TriPi `ae398ba`):** The MoE NPU questions raised below (`tripi-build-tnpu --mode moe`, prebuilt weight-free `.tnpu` release bundles, and clear `stderr` diagnostics when `tripi_npu_validate_dir()` fails) were resolved in `v1.0.1+`; see [Quick Start](QUICKSTART.md#zhouyi-v3-npu-weight-packs--tnpu-bundles).
 
 Results from testing TriPi and `sky1-zhouyi-v3-driver` on an Orion O6N (CIX Sky1, 12 cores) running a mainline-based 7.4.0-rc7 kernel booted with `acpi=force` (not the 6.19 device-tree setup the docs assume). Everything below was measured on one board on 2026-12-16 with TriPi at `ae398ba`. Numbers are medians; run counts are given.
 

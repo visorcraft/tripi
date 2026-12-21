@@ -1,5 +1,9 @@
 # R2 Step 0: Emitted `.inc` Duplication Audit (`5954300`)
 
+[TriPi documentation](../README.md) · [Docs Index](README.md)
+
+> **Archived Engineering Audit:** Step-0 baseline measurement on commit `5954300` that informed `R2`/`R3` (`LTO=1` release default).
+
 Measured on commit `5954300` using `zig cc -target aarch64-linux-gnu -std=gnu11 -O3 -mcpu=cortex_a720 -fno-math-errno -pthread -fPIC -fvisibility=hidden` with `size` and `llvm-nm -S --defined-only`.
 
 > **Environment note:** One Clang/LLVM compatibility quirk in `csrc/tripi_quant.inc:589` (`vshrq_n_u8(..., shift)` with loop variable `shift`, which GCC unrolls before checking) was temporarily substituted with `vshlq_u8(..., vdupq_n_s8(-shift))` in an out-of-tree `/tmp` overlay solely to collect aarch64 object measurements. `csrc/tripi_vision.c` could not be cross-compiled on this x86_64 host because `<vulkan/vulkan.h>` is not installed; its `tripi_quant.inc` footprint is inferred by inspection (`#include "tripi_quant.inc"` at line 9 pulls in the same `static __attribute__((constructor))` tables as `tripi_v2_pack.o`).

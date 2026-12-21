@@ -1,6 +1,6 @@
 # Ollama-Compatible HTTP API (`tripi-server`)
 
-[TriPi documentation](../README.md) · [Serving and multimodal inference](MULTIMODAL_AND_SERVING.md)
+[TriPi documentation](../README.md) · [Docs Index](README.md) · [Serving and multimodal inference](MULTIMODAL_AND_SERVING.md)
 
 `build/tripi-server` exposes an **Ollama-compatible HTTP API (`/api/*`)** alongside the existing OpenAI-compatible (`/v1/*`) and TriPi (`/health`, `/metrics`, `/v1/recall/*`) routes on the same listening port, sharing the same single-owner continuous batching scheduler (`TriPiScheduler`), split-prefix checkpoint cache, and hardware accelerators.
 

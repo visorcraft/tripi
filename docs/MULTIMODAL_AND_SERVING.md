@@ -1,6 +1,6 @@
 # Serving and multimodal inference
 
-[TriPi documentation](../README.md)
+[TriPi documentation](../README.md) · [Docs Index](README.md)
 
 TriPi ships a standalone OpenAI- and Ollama-compatible HTTP/1.1 + SSE/NDJSON server (`build/tripi-server`). It coordinates all five CIX P1 hardware complexes: Direct-C `/dev/aipu` Zhouyi V3 NPU offload, Mali-G720 GPU LM heads and ViT vision projections, Linlon VPU hardware video decoding, 8x Cortex-A720 continuous batching (`B=1..8`, or `B=1..64` for `pixelLM-10M`) with lossless speculation, and Cortex-A520 `MongrelDB v0.70.4` long-context recall.
 

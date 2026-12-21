@@ -1,6 +1,6 @@
 # Streaming MoE experts from NVMe
 
-[TriPi documentation](../README.md)
+[TriPi documentation](../README.md) · [Docs Index](README.md)
 
 On a 32 GB CIX P1 system, TriPi ran models roughly 2x to 3x larger than memory by keeping frequently used experts in RAM and reading the rest from SSD. The largest file was 85.7 GB. The [experiment log](../bench/nvme_streaming_experiment_log.md) records the controlled comparisons and the reported ratios against 30.6 GiB usable RAM.
 

@@ -1,6 +1,8 @@
 # CIX P1 (Sky1) OS, Driver & Hardware Setup Guide
 
-This guide documents **every OS, kernel, driver, permission, governor, IOVA, and safety fix** discovered while building `TriPi` (`v1.12.2`) on CIX P1 (CD8180 Sky1) Linux hardware. Following these steps ensures your board reproduces our exact **`811.4 tok/s` (`256t`) / `743.4 tok/s` (`pp512`) Gemma 4 E2B prefill**, **`79-100 tok/s` speculative decode**, **`19.12 MiB` Bounded-KV `32K->1M+` (`452 tok/s` PF / `45.8 tok/s` spec)**, **`28.52 tok/s` continuous-batched Qwen4-35B-A3B (`47.49 s` Weschera two-agent)**, **`Q8_0` 48-layer KV cache (`-46.9%` RAM, `1.30x-1.62x` faster)**, and **27B Dense Three-Phase Hetero + LoopRes 96L + 4-Accel VPU/GPU Vision** safely and reliably.
+[TriPi documentation](../README.md) · [Docs Index](README.md)
+
+This guide documents **every OS, kernel, driver, permission, governor, IOVA, and safety fix** discovered while building `TriPi` (`v1.13.0`) on CIX P1 (CD8180 Sky1) Linux hardware. Following these steps ensures your board reproduces our exact **`811.4 tok/s` (`256t`) / `743.4 tok/s` (`pp512`) Gemma 4 E2B prefill**, **`79-100 tok/s` speculative decode**, **`19.12 MiB` Bounded-KV `32K->1M+` (`452 tok/s` PF / `45.8 tok/s` spec)**, **`28.52 tok/s` continuous-batched Qwen4-35B-A3B (`47.49 s` Weschera two-agent)**, **`Q8_0` 48-layer KV cache (`-46.9%` RAM, `1.30x-1.62x` faster)**, and **27B Dense Three-Phase Hetero + LoopRes 96L + 4-Accel VPU/GPU Vision** safely and reliably.
 
 ---
 
@@ -15,7 +17,7 @@ This guide documents **every OS, kernel, driver, permission, governor, IOVA, and
 | **VPU** | Arm Linlon VPU (`/dev/video0` `amvx`), H.264/HEVC → 3-plane `RGBM` DMA-BUF (`0.32 ms` warm frame) |
 | **Linux Kernel** | `6.19.0-sky1-latest.r5` DT boot (`acpi=off`) with custom [`visorcraft/sky1-zhouyi-v3-driver`](https://github.com/visorcraft/sky1-zhouyi-v3-driver) `aipu.ko` (`WAIT_STATUS`, `BUSY_POLL`, `MT_NORMAL_NC`, 6.19 DMA-BUF `_unlocked()`) and mainline `panthor` DRM driver |
 | **Vulkan / GPU Userspace** | Mesa `26.2.7+` (`panvk` Vulkan 1.3/1.4 compute with `VK_KHR_shader_integer_dot_product` & `VK_EXT_external_memory_dma_buf`) |
-| **Compiler** | `gcc` with `-O3 -mcpu=cortex-a720+fp16+i8mm+dotprod` + `glslc` (shaderc) targeting `vulkan1.3` |
+| **Compiler** | `gcc` with `-O3 -mcpu=cortex-a720+fp16+bf16+i8mm+dotprod` + `glslc` (shaderc) targeting `vulkan1.3` |
 
 > **Note on NPU Firmware:** Unlike Zhouyi V1/V2, the Zhouyi V3/X2 NPU on CIX Sky1 does **not** require an external firmware blob for LLM execution: compiled TEC machine code is dispatched directly via TCB chains through `/dev/aipu`.
 
@@ -165,7 +167,7 @@ cd /path/to/tripi
 make clean && make -j8
 ```
 
-TriPi is built in C11 and Vulkan SPIR-V. All inference (`build/tripi-cli`), OpenAI HTTP/1.1 + SSE serving (`build/tripi-server`), Direct-C `/dev/aipu` Zhouyi V3 NPU replay (`build/libtripi_npu.so`), NVMe `.tstream` repacking (`build/tripi-pack-stream`), Zhouyi V3 NPU weight packing (`build/tripi-pack-npu`), `.tnpu` graph compilation (`build/tripi-build-tnpu`), repository indexing (`build/tripi-index`), testing (`build/tripi-test`), and benchmarking (`build/tripi-bench`) compile natively with `gcc` and `glslc`.
+TriPi is built in C11 and Vulkan SPIR-V. All inference (`build/tripi-cli`), OpenAI and Ollama HTTP/1.1 + SSE/NDJSON serving (`build/tripi-server`), Direct-C `/dev/aipu` Zhouyi V3 NPU replay (`build/libtripi_npu.so`), NVMe `.tstream` repacking (`build/tripi-pack-stream`), Zhouyi V3 NPU weight packing (`build/tripi-pack-npu`), `.tnpu` graph compilation (`build/tripi-build-tnpu`), repository indexing (`build/tripi-index`), testing (`build/tripi-test`), and benchmarking (`build/tripi-bench`) compile natively with `gcc` and `glslc` (plus the zero-dependency Python 3 stdlib stdio MCP server `scripts/tripi_recall_mcp.py`).
 
 ### Reproducing Exact Milestone Numbers
 
@@ -175,7 +177,7 @@ TriPi is built in C11 and Vulkan SPIR-V. All inference (`build/tripi-cli`), Open
 # 1. Verify zero-copy /dev/aipu <-> PanVK dma-buf interop (expect mismatches_raw=0 & rc=0):
 ./build/dmabuf_ct_probe
 
-# 2. Run the full 77-case native test suite (use `make strict-test` = 77/77 and `make sanitize` = 53/53 on a provisioned board):
+# 2. Run the full 77-case native test suite (use `make strict-test` = 77/77 and `make sanitize` = 53/53 on a provisioned board; see `AGENTS.md` for all 22 host sanitizer/TSan suites):
 make test
 
 # 3. Run the native fleet benchmark suite across all models & accelerators:

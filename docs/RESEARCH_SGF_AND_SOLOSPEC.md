@@ -1,5 +1,7 @@
 # External Research Audits: Semantic Gravity Fields (SGF) & NVIDIA SoloSpec vs TriPi CIX P1 Engine
 
+[TriPi documentation](../README.md) · [Docs Index](README.md)
+
 Technical architecture audits comparing the full papers (`arXiv:2612.17084` and `NVlabs/SoloSpec`) directly against the TriPi CIX P1 Engine codebase.
 
 *Note: This is an archived pre-`v1.0.0` research audit referencing legacy prototype file paths (such as `tripi/engine.py` and `tripi/dflash2.py`); the shipped implementations live in [`csrc/`](../csrc/).*
