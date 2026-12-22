@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #include "tripi_backend_bind.h"
 #include "tripi_engine_priv.h"
+#include "tripi_head_select.h"
 #include "tripi_paths.h"
 #include "tripi_dense27b.h"
 #include "tripi_drafter.h"
@@ -813,6 +814,11 @@ static TriPiEngine *create_pixellm_engine(TriPiEngine *eng, double t0) {
     eng->info.kv_bytes = 5505024ULL + 12288ULL;
     eng->info.num_loops = pi.global_loops;
     eng->HC            = 1;
+    eng->logits_buf = (float *)tripi_eng_aligned64_alloc((size_t)TRIPI_PIXEL_VOCAB_SIZE * sizeof(float));
+    if (!eng->logits_buf) {
+        tripi_engine_destroy(eng);
+        return NULL;
+    }
 
     /* Compute model fingerprint from model.safetensors if accessible */
     char st_path[1024];
@@ -2985,6 +2991,9 @@ void tripi_engine_destroy(TriPiEngine *eng) {
     tripi_gguf_close(eng->eagle3_gguf);
     tripi_gguf_close(eng->gguf);
     pthread_mutex_destroy(&eng->spec_prior_mu);
+    if (tripi_head_select_engine_cleanup) {
+        tripi_head_select_engine_cleanup(eng);
+    }
     free(eng);
 }
 
@@ -3123,14 +3132,41 @@ int tripi_engine_last_error(const TriPiEngine *eng) {
     return eng ? eng->last_error : -1;
 }
 
+static inline int32_t eng_g4_live_pos(const TriPiEngine *eng) {
+    if (!eng || !eng->gemma4_runner) return -1;
+    return tripi_gemma4_phys_offset(eng->gemma4_runner) + tripi_gemma4_phys_pos(eng->gemma4_runner);
+}
+
+static inline void eng_g4_inval_cache(TriPiEngine *eng, TriPiG4CacheInvalReason reason) {
+    if (!eng) return;
+    eng->gemma4_logits_ready = false;
+    if (tripi_g4_logits_cache_invalidate_eng) {
+        tripi_g4_logits_cache_invalidate_eng(eng, reason);
+    }
+}
+
+static inline void eng_g4_stamp_cache(TriPiEngine *eng, int32_t slot_id, int32_t pos) {
+    if (!eng) return;
+    eng->gemma4_logits_ready = true;
+    if (tripi_g4_logits_cache_stamp_eng) {
+        (void)tripi_g4_logits_cache_stamp_eng(eng, slot_id, pos, eng->h_buf);
+    }
+}
+
+static inline void eng_clear_logits_on_err(const TriPiEngine *eng, float *out_logits) {
+    if (out_logits && eng && eng->info.vocab > 0) {
+        memset(out_logits, 0, (size_t)eng->info.vocab * sizeof(float));
+    }
+}
+
 void tripi_engine_reset(TriPiEngine *eng) {
     if (!eng) return;
+    eng_g4_inval_cache(eng, TRIPI_G4_INVAL_RESET);
     if (eng->ops) {
         tripi_ops_reset(eng->ops, eng->ops_ctx);
         return;
     }
     tripi_eng_bind_ctx(eng);
-    eng->gemma4_logits_ready = false;
     switch (eng->info.family) {
         case TRIPI_FAMILY_DENSE: {
             TriPiV2DenseCtx *prev_d = tripi_v2_dense_ctx_bind(eng->v2_dense_ctx);
@@ -3152,7 +3188,7 @@ void tripi_engine_reset(TriPiEngine *eng) {
             break;
         case TRIPI_FAMILY_GEMMA4:
             if (eng->gemma4_runner) tripi_gemma4_reset(eng->gemma4_runner);
-            eng->gemma4_logits_ready = false;
+            eng_g4_inval_cache(eng, TRIPI_G4_INVAL_RESET);
             break;
         case TRIPI_FAMILY_FLUNG:
             if (eng->flung) tripi_flung_reset_kv(eng->flung);
@@ -3669,8 +3705,12 @@ int tripi_engine_prefill_embeds_ex(TriPiEngine *eng, const int32_t *ids, const f
             tok = tripi_v2_gptoss_prefill(ids, n, pos0, h, do_head ? 1 : 0);
             break;
         case TRIPI_FAMILY_GEMMA4:
-            if (pos0 == 0 && eng->gemma4_runner) tripi_gemma4_reset(eng->gemma4_runner);
-            eng->gemma4_logits_ready = false;
+            if (pos0 == 0 && eng->gemma4_runner) {
+                tripi_gemma4_reset(eng->gemma4_runner);
+                eng_g4_inval_cache(eng, TRIPI_G4_INVAL_RESET);
+            } else {
+                eng_g4_inval_cache(eng, TRIPI_G4_INVAL_NON_LOGITS);
+            }
             if (embeds_opt) {
                 rc = tripi_gemma4_prefill_embeds(eng->gemma4_runner, embeds_opt, ids, n, do_head, false, 0,
                                                  NULL, NULL, NULL, &tok);
@@ -3681,7 +3721,7 @@ int tripi_engine_prefill_embeds_ex(TriPiEngine *eng, const int32_t *ids, const f
             break;
         case TRIPI_FAMILY_FLUNG:
         case TRIPI_FAMILY_PIXELLM:
-            rc = -1;
+            rc = TRIPI_OPS_ERR_UNSUPPORTED;
             break;
         case TRIPI_FAMILY_NEMOTRON_H:
             rc = tripi_eng_nh_ops_prefill(eng, ids, embeds_opt, n, pos0, do_head, h, &tok);
@@ -3790,16 +3830,19 @@ int tripi_engine_step_ex(TriPiEngine *eng, int32_t tok, int pos, float *out_h, i
             nt = tripi_v2_gptoss_step(tok, pos, h, 0, eng->info.vocab, NULL);
             break;
         case TRIPI_FAMILY_GEMMA4:
-            eng->gemma4_logits_ready = false;
+            eng_g4_inval_cache(eng, TRIPI_G4_INVAL_NON_LOGITS);
             if (tripi_gemma4_step(eng->gemma4_runner, tok, false, NULL, NULL, &nt) != 0) {
                 if (out_tok) *out_tok = -1;
-                return tripi_gemma4_last_error(eng->gemma4_runner);
+                eng->last_error = tripi_gemma4_last_error(eng->gemma4_runner);
+                if (eng->last_error == 0) eng->last_error = TRIPI_OPS_ERR_BACKEND;
+                return eng->last_error;
             }
             break;
         case TRIPI_FAMILY_FLUNG:
         case TRIPI_FAMILY_PIXELLM:
             if (out_tok) *out_tok = -1;
-            return -1;
+            eng->last_error = TRIPI_OPS_ERR_UNSUPPORTED;
+            return TRIPI_OPS_ERR_UNSUPPORTED;
         case TRIPI_FAMILY_NEMOTRON_H: {
             int nrc = tripi_eng_nh_ops_step(eng, tok, pos, h, &nt);
             if (nrc != 0) {
@@ -3854,15 +3897,26 @@ int tripi_engine_body_step_ex(TriPiEngine *eng, int32_t tok, int pos, float *out
             (void)tripi_v2_gptoss_step(tok, pos, h, 0, 0, NULL);
             break;
         case TRIPI_FAMILY_GEMMA4: {
+            eng_g4_inval_cache(eng, TRIPI_G4_INVAL_NON_LOGITS);
+            if (!eng->gemma4_runner || !eng->logits_buf) {
+                eng->last_error = TRIPI_OPS_ERR_BACKEND;
+                return TRIPI_OPS_ERR_BACKEND;
+            }
             int32_t dummy = -1;
             int grc = tripi_gemma4_step(eng->gemma4_runner, tok, false, NULL, eng->logits_buf, &dummy);
-            if (grc != 0) return grc;
-            eng->gemma4_logits_ready = true;
+            if (grc != 0) {
+                eng_clear_logits_on_err(eng, eng->logits_buf);
+                eng_g4_inval_cache(eng, TRIPI_G4_INVAL_ERROR);
+                eng->last_error = grc;
+                return grc;
+            }
+            eng_g4_stamp_cache(eng, -1, eng_g4_live_pos(eng));
             break;
         }
         case TRIPI_FAMILY_FLUNG:
         case TRIPI_FAMILY_PIXELLM:
-            return -1;
+            eng->last_error = TRIPI_OPS_ERR_UNSUPPORTED;
+            return TRIPI_OPS_ERR_UNSUPPORTED;
         case TRIPI_FAMILY_NEMOTRON_H:
             return tripi_eng_nh_ops_body_step(eng, tok, pos, h);
     }
@@ -3888,6 +3942,7 @@ int tripi_engine_save_live_slot(TriPiEngine *eng, int slot_id, int n_pos) {
         return tripi_v2_moe_slot_save(slot_id, n_pos);
     }
     if (eng->info.family == TRIPI_FAMILY_GEMMA4 && eng->gemma4_runner) {
+        eng_g4_inval_cache(eng, TRIPI_G4_INVAL_SLOT_CHANGE);
         return tripi_gemma4_slot_save_live(eng->gemma4_runner, slot_id);
     }
     return -1;
@@ -3904,7 +3959,7 @@ int tripi_engine_head_batch_argmax(TriPiEngine *eng, const float *h_rows, int M_
         return 0;
     }
     if (eng->info.family == TRIPI_FAMILY_GEMMA4 && eng->gemma4_runner) {
-        eng->gemma4_logits_ready = false;
+        eng_g4_inval_cache(eng, TRIPI_G4_INVAL_NON_LOGITS);
         return tripi_gemma4_head_batch_argmax(eng->gemma4_runner, h_rows, M_tok, out_ids);
     }
     if (eng->info.family == TRIPI_FAMILY_MOE) {
@@ -3925,12 +3980,19 @@ int tripi_engine_head_batch_argmax(TriPiEngine *eng, const float *h_rows, int M_
     return -1;
 }
 
+static inline int eng_cand_worse(float va, int32_t ia, float vb, int32_t ib) {
+    int na = isnan(va), nb = isnan(vb);
+    if (na != nb) return na;
+    if (na) return ia > ib;
+    return (va < vb) || (va == vb && ia > ib);
+}
+
 static void eng_topk_sort_desc(int32_t *ids, float *vals, int n) {
     for (int i = 1; i < n; i++) {
         int32_t id = ids[i];
         float   v  = vals[i];
         int j = i - 1;
-        while (j >= 0 && (vals[j] < v || (vals[j] == v && ids[j] > id))) {
+        while (j >= 0 && eng_cand_worse(vals[j], ids[j], v, id)) {
             vals[j + 1] = vals[j];
             ids[j + 1]  = ids[j];
             j--;
@@ -3940,8 +4002,8 @@ static void eng_topk_sort_desc(int32_t *ids, float *vals, int n) {
     }
 }
 
-/* Extract exact top-k (sorted desc by (val, -id)) from a full FP32 logits row after applying
- * repeat_penalty on up to 64 unique recent_ids, matching tripi_engine_sample() bit-for-bit. */
+/* Extract exact top-k (sorted desc by (val, -id), NaN last) from a full FP32 logits row after
+ * applying repeat_penalty on up to 64 unique recent_ids, matching tripi_engine_sample() bit-for-bit. */
 static void eng_extract_topk_from_logits(float *logits, int V, TriPiHeadTopkReq *req) {
     if (req->repeat_penalty > 1.0001f && req->recent_ids && req->n_recent > 0) {
         int start = (req->n_recent > 64) ? (req->n_recent - 64) : 0;
@@ -3967,11 +4029,9 @@ static void eng_extract_topk_from_logits(float *logits, int V, TriPiHeadTopkReq 
             req->out_vals[n_out] = val;
             n_out++;
             if (n_out == k_want) eng_topk_sort_desc(req->out_ids, req->out_vals, n_out);
-        } else if (val > req->out_vals[k_want - 1] ||
-                   (val == req->out_vals[k_want - 1] && v < req->out_ids[k_want - 1])) {
+        } else if (eng_cand_worse(req->out_vals[k_want - 1], req->out_ids[k_want - 1], val, v)) {
             int j = k_want - 1;
-            while (j > 0 && (req->out_vals[j - 1] < val ||
-                             (req->out_vals[j - 1] == val && req->out_ids[j - 1] > v))) {
+            while (j > 0 && eng_cand_worse(req->out_vals[j - 1], req->out_ids[j - 1], val, v)) {
                 req->out_vals[j] = req->out_vals[j - 1];
                 req->out_ids[j]  = req->out_ids[j - 1];
                 j--;
@@ -3986,44 +4046,96 @@ static void eng_extract_topk_from_logits(float *logits, int V, TriPiHeadTopkReq 
 
 int tripi_engine_head_batch_topk(TriPiEngine *eng, const float *h_rows, int M_tok,
                                  TriPiHeadTopkReq *reqs) {
-    if (!eng || !h_rows || M_tok <= 0 || !reqs) return -1;
+    if (!eng || M_tok <= 0 || !reqs) return TRIPI_OPS_ERR_INVAL;
+    for (int m = 0; m < M_tok; m++) reqs[m].n_out = 0;
+    if (!h_rows && eng->info.family != TRIPI_FAMILY_PIXELLM) {
+        eng->last_error = TRIPI_OPS_ERR_INVAL;
+        return TRIPI_OPS_ERR_INVAL;
+    }
+
+    if (!eng->ops && eng->info.family == TRIPI_FAMILY_FLUNG) {
+        eng->last_error = TRIPI_OPS_ERR_UNSUPPORTED;
+        return TRIPI_OPS_ERR_UNSUPPORTED;
+    }
+
+    if (!eng->ops && eng->info.family == TRIPI_FAMILY_PIXELLM) {
+        if (M_tok != 1 || !eng->pixel_model || !eng->pixel_state ||
+            !eng->logits_buf || eng->info.vocab != TRIPI_PIXEL_VOCAB_SIZE) {
+            eng->last_error = TRIPI_OPS_ERR_UNSUPPORTED;
+            return TRIPI_OPS_ERR_UNSUPPORTED;
+        }
+        TriPiHeadTopkReq *req = &reqs[0];
+        if (!req->out_ids || !req->out_vals || req->top_k < 1 || req->top_k > 256) return 0;
+        int lrc = tripi_engine_logits(eng, NULL, eng->logits_buf);
+        if (lrc != 0) {
+            req->n_out = 0;
+            return lrc;
+        }
+        eng_extract_topk_from_logits(eng->logits_buf, TRIPI_PIXEL_VOCAB_SIZE, req);
+        return 0;
+    }
+
+    if (eng->ops && !eng->ops->logits) {
+        eng->last_error = TRIPI_OPS_ERR_UNSUPPORTED;
+        return TRIPI_OPS_ERR_UNSUPPORTED;
+    }
+
     tripi_eng_bind_ctx(eng);
 
-    if (eng->info.family == TRIPI_FAMILY_GEMMA4 && eng->gemma4_runner) {
-        eng->gemma4_logits_ready = false;
-        TriPiG4Topk g4_stack[64];
-        TriPiG4Topk *g4_heap = NULL;
-        TriPiG4Topk *g4_reqs = g4_stack;
-        if (M_tok > 64) {
-            g4_heap = (TriPiG4Topk *)calloc((size_t)M_tok, sizeof(TriPiG4Topk));
-            if (!g4_heap) return -1;
-            g4_reqs = g4_heap;
-        } else {
-            memset(g4_stack, 0, (size_t)M_tok * sizeof(TriPiG4Topk));
+    if (!eng->ops && eng->info.family == TRIPI_FAMILY_GEMMA4 && eng->gemma4_runner) {
+        eng_g4_inval_cache(eng, TRIPI_G4_INVAL_NON_LOGITS);
+        if (tripi_gemma4_has_fused_topk(eng->gemma4_runner)) {
+            TriPiG4Topk g4_stack[64];
+            TriPiG4Topk *g4_heap = NULL;
+            TriPiG4Topk *g4_reqs = g4_stack;
+            if (M_tok > 64) {
+                g4_heap = (TriPiG4Topk *)calloc((size_t)M_tok, sizeof(TriPiG4Topk));
+                if (!g4_heap) {
+                    eng->last_error = TRIPI_OPS_ERR_NO_MEMORY;
+                    return TRIPI_OPS_ERR_NO_MEMORY;
+                }
+                g4_reqs = g4_heap;
+            } else {
+                memset(g4_stack, 0, (size_t)M_tok * sizeof(TriPiG4Topk));
+            }
+            for (int m = 0; m < M_tok; m++) {
+                g4_reqs[m].top_k          = reqs[m].top_k;
+                g4_reqs[m].repeat_penalty = reqs[m].repeat_penalty;
+                g4_reqs[m].recent_ids     = reqs[m].recent_ids;
+                g4_reqs[m].n_recent       = reqs[m].n_recent;
+                g4_reqs[m].out_ids        = reqs[m].out_ids;
+                g4_reqs[m].out_vals       = reqs[m].out_vals;
+                g4_reqs[m].n_out          = 0;
+            }
+            int rc = tripi_gemma4_head_batch_topk(eng->gemma4_runner, h_rows, M_tok, g4_reqs);
+            if (rc != 0) {
+                for (int m = 0; m < M_tok; m++) reqs[m].n_out = 0;
+                eng->last_error = rc;
+                free(g4_heap);
+                return rc;
+            }
+            for (int m = 0; m < M_tok; m++) reqs[m].n_out = g4_reqs[m].n_out;
+            free(g4_heap);
+            return 0;
         }
-        for (int m = 0; m < M_tok; m++) {
-            g4_reqs[m].top_k          = reqs[m].top_k;
-            g4_reqs[m].repeat_penalty = reqs[m].repeat_penalty;
-            g4_reqs[m].recent_ids     = reqs[m].recent_ids;
-            g4_reqs[m].n_recent       = reqs[m].n_recent;
-            g4_reqs[m].out_ids        = reqs[m].out_ids;
-            g4_reqs[m].out_vals       = reqs[m].out_vals;
-            g4_reqs[m].n_out          = 0;
-        }
-        int rc = tripi_gemma4_head_batch_topk(eng->gemma4_runner, h_rows, M_tok, g4_reqs);
-        for (int m = 0; m < M_tok; m++) reqs[m].n_out = g4_reqs[m].n_out;
-        free(g4_heap);
-        return rc;
     }
 
     const int H = eng->info.H;
     const int V = eng->info.vocab;
-    if (V <= 0 || !eng->logits_buf) return -1;
+    if (V <= 0 || !eng->logits_buf) {
+        eng->last_error = TRIPI_OPS_ERR_BACKEND;
+        return TRIPI_OPS_ERR_BACKEND;
+    }
     for (int m = 0; m < M_tok; m++) {
         TriPiHeadTopkReq *req = &reqs[m];
         req->n_out = 0;
         if (!req->out_ids || !req->out_vals || req->top_k < 1 || req->top_k > 256) continue;
-        if (tripi_engine_logits(eng, h_rows + (size_t)m * (size_t)H, eng->logits_buf) != 0) return -1;
+        int lrc = tripi_engine_logits(eng, h_rows + (size_t)m * (size_t)H, eng->logits_buf);
+        if (lrc != 0) {
+            for (int k = 0; k < M_tok; k++) reqs[k].n_out = 0;
+            eng->last_error = lrc;
+            return lrc;
+        }
         eng_extract_topk_from_logits(eng->logits_buf, V, req);
     }
     return 0;
@@ -4043,7 +4155,7 @@ int tripi_engine_batch_forward(TriPiEngine *eng, int B, const int *slot_ids, con
                                          out_argmax_opt, out_h_final_opt, NULL);
     }
     if (eng->info.family == TRIPI_FAMILY_GEMMA4 && eng->gemma4_runner) {
-        eng->gemma4_logits_ready = false;
+        eng_g4_inval_cache(eng, TRIPI_G4_INVAL_SLOT_CHANGE);
         return tripi_gemma4_batch_forward(eng->gemma4_runner, B, slot_ids, pos0s, lens, flat_ids,
                                           is_verify, out_argmax_opt, out_h_final_opt);
     }
@@ -4136,39 +4248,111 @@ int tripi_engine_batch_mtp_draft(TriPiEngine *eng, int B, const int *slot_ids, c
 }
 
 int tripi_engine_logits(TriPiEngine *eng, const float *h, float *out_logits) {
-    if (!eng || !h || !out_logits) return -1;
+    if (!eng || !out_logits) return TRIPI_OPS_ERR_INVAL;
     if (eng->ops) {
-        return tripi_ops_logits(eng->ops, eng->ops_ctx, h, out_logits);
+        int orc = tripi_ops_logits(eng->ops, eng->ops_ctx, h, out_logits);
+        if (orc != 0) {
+            eng_clear_logits_on_err(eng, out_logits);
+            eng->last_error = orc;
+        }
+        return orc;
+    }
+    if (!h && eng->info.family != TRIPI_FAMILY_PIXELLM && eng->info.family != TRIPI_FAMILY_GEMMA4) {
+        eng_clear_logits_on_err(eng, out_logits);
+        eng->last_error = TRIPI_OPS_ERR_INVAL;
+        return TRIPI_OPS_ERR_INVAL;
     }
     tripi_eng_bind_ctx(eng);
+    tripi_eng_clear_backend_err(eng);
     switch (eng->info.family) {
         case TRIPI_FAMILY_DENSE: {
             TriPiV2DenseCtx *prev_d = tripi_v2_dense_ctx_bind(eng->v2_dense_ctx);
             tripi_v2_dense_logits(h, out_logits);
             tripi_v2_dense_ctx_bind(prev_d);
-            return 0;
+            break;
         }
-        case TRIPI_FAMILY_MOE:    tripi_v2_moe_logits(h, out_logits);    return 0;
-        case TRIPI_FAMILY_QWEN4:  tripi_v2_q4_logits(h, out_logits);     return 0;
-        case TRIPI_FAMILY_GPTOSS: tripi_v2_gptoss_logits(h, out_logits); return 0;
-        case TRIPI_FAMILY_GEMMA4:
-            if (eng->gemma4_logits_ready) {
-                if (out_logits != eng->logits_buf) {
+        case TRIPI_FAMILY_MOE:
+            tripi_v2_moe_logits(h, out_logits);
+            break;
+        case TRIPI_FAMILY_QWEN4:
+            tripi_v2_q4_logits(h, out_logits);
+            break;
+        case TRIPI_FAMILY_GPTOSS:
+            tripi_v2_gptoss_logits(h, out_logits);
+            break;
+        case TRIPI_FAMILY_GEMMA4: {
+            /* Single-stream Gemma-4 prefill/step never writes eng->h_buf: only reuse cached
+             * eng->logits_buf when (slot_id, pos, seq_gen) identity validates cleanly.
+             * Explicit batch hidden rows (h != NULL && h != eng->h_buf) project directly. */
+            bool is_live_buf = (h == NULL || h == eng->h_buf);
+            if (is_live_buf) {
+                int32_t live_pos = eng_g4_live_pos(eng);
+                bool id_ok = eng->gemma4_logits_ready && eng->logits_buf != NULL &&
+                             (!tripi_g4_logits_cache_validate_eng ||
+                              tripi_g4_logits_cache_validate_eng(eng, -1, live_pos, h));
+                if (!id_ok) {
+                    eng_clear_logits_on_err(eng, out_logits);
+                    eng->last_error = TRIPI_OPS_ERR_BACKEND;
+                    return TRIPI_OPS_ERR_BACKEND;
+                }
+                if (out_logits != eng->logits_buf && eng->info.vocab > 0) {
                     memcpy(out_logits, eng->logits_buf, (size_t)eng->info.vocab * sizeof(float));
                 }
                 return 0;
             }
-            if (eng->gemma4_runner) {
-                return tripi_gemma4_logits_row(eng->gemma4_runner, h, out_logits);
+            if (!eng->gemma4_runner) {
+                eng_clear_logits_on_err(eng, out_logits);
+                eng->last_error = TRIPI_OPS_ERR_UNSUPPORTED;
+                return TRIPI_OPS_ERR_UNSUPPORTED;
             }
-            return -1;
+            int grc = tripi_gemma4_logits_row(eng->gemma4_runner, h, out_logits);
+            if (grc != 0) {
+                eng_clear_logits_on_err(eng, out_logits);
+                eng->last_error = grc;
+            }
+            return grc;
+        }
+        case TRIPI_FAMILY_PIXELLM: {
+            if (!eng->pixel_model || !eng->pixel_state ||
+                eng->info.vocab != TRIPI_PIXEL_VOCAB_SIZE) {
+                eng_clear_logits_on_err(eng, out_logits);
+                eng->last_error = TRIPI_OPS_ERR_UNSUPPORTED;
+                return TRIPI_OPS_ERR_UNSUPPORTED;
+            }
+            int prc = tripi_pixel_extract_logits_257
+                    ? tripi_pixel_extract_logits_257(eng->pixel_model, eng->pixel_state,
+                                                     true, out_logits, NULL)
+                    : tripi_pixel_logits(eng->pixel_model, eng->pixel_state, out_logits);
+            if (prc != 0) {
+                eng_clear_logits_on_err(eng, out_logits);
+                eng->last_error = TRIPI_OPS_ERR_BACKEND;
+                return TRIPI_OPS_ERR_BACKEND;
+            }
+            return 0;
+        }
         case TRIPI_FAMILY_FLUNG:
-        case TRIPI_FAMILY_PIXELLM:
-            return -1;
-        case TRIPI_FAMILY_NEMOTRON_H:
-            return tripi_eng_nh_ops_logits(eng, h, out_logits);
+            eng_clear_logits_on_err(eng, out_logits);
+            eng->last_error = TRIPI_OPS_ERR_UNSUPPORTED;
+            return TRIPI_OPS_ERR_UNSUPPORTED;
+        case TRIPI_FAMILY_NEMOTRON_H: {
+            int nrc = tripi_eng_nh_ops_logits(eng, h, out_logits);
+            if (nrc != 0) {
+                eng_clear_logits_on_err(eng, out_logits);
+                eng->last_error = nrc;
+            }
+            return nrc;
+        }
+        default:
+            eng_clear_logits_on_err(eng, out_logits);
+            eng->last_error = TRIPI_OPS_ERR_UNSUPPORTED;
+            return TRIPI_OPS_ERR_UNSUPPORTED;
     }
-    return -1;
+    int berr = tripi_eng_check_backend_err(eng);
+    if (berr != 0) {
+        eng_clear_logits_on_err(eng, out_logits);
+        return berr;
+    }
+    return 0;
 }
 
 int tripi_engine_checkpoint_save(TriPiEngine *eng, int slot_id, void *buf, size_t cap, size_t *out_len) {

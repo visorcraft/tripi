@@ -2302,12 +2302,81 @@ int tripi_pixel_prefill(TriPiPixelModel *m, TriPiPixelState *st,
 }
 
 int tripi_pixel_logits(TriPiPixelModel *m, TriPiPixelState *st, float out_logits[257]) {
-    if (!m || !st || !out_logits) return -1;
+    if (!out_logits) return -1;
+    if (!m || !st) {
+        memset(out_logits, 0, TRIPI_PIXEL_VOCAB_SIZE * sizeof(float));
+        return -1;
+    }
     px_pool_enter(m->pool);
     int rc = px_ensure_ready(m, st, NULL, NULL);
     if (rc == 0) rc = px_compute_logits_ready(m, st, out_logits);
     px_pool_leave(m->pool);
+    if (rc != 0) {
+        memset(out_logits, 0, TRIPI_PIXEL_VOCAB_SIZE * sizeof(float));
+    }
     return rc;
+}
+
+void tripi_pixel_apply_utf8_mask_257(float logits[257], int utf8_state) {
+    if (!logits) return;
+    px_utf8_init_table();
+    if (utf8_state < 0 || utf8_state >= 8) {
+        for (int c = 0; c < TRIPI_PIXEL_VOCAB_SIZE; c++) logits[c] = -INFINITY;
+        return;
+    }
+    for (int c = 0; c < TRIPI_PIXEL_VOCAB_SIZE; c++) {
+        if (g_utf8_trans[utf8_state][c] < 0) {
+            logits[c] = -INFINITY;
+        }
+    }
+}
+
+int tripi_pixel_extract_logits_257(TriPiPixelModel *m, TriPiPixelState *st,
+                                   bool apply_utf8_mask,
+                                   float out_logits[257],
+                                   int *out_utf8_state_opt) {
+    if (out_utf8_state_opt) *out_utf8_state_opt = 0;
+    if (!out_logits) return -1;
+    if (!m || !st) {
+        memset(out_logits, 0, TRIPI_PIXEL_VOCAB_SIZE * sizeof(float));
+        return -1;
+    }
+    int rc = tripi_pixel_logits(m, st, out_logits);
+    if (rc != 0) return rc;
+    int ustate = (int)st->utf8_state;
+    if (out_utf8_state_opt) *out_utf8_state_opt = ustate;
+    if (apply_utf8_mask) {
+        tripi_pixel_apply_utf8_mask_257(out_logits, ustate);
+    }
+    return 0;
+}
+
+int tripi_pixel_sample_logits_257(const float logits[257], int utf8_state,
+                                  const TriPiPixelGenParams *params,
+                                  uint64_t *rng_state) {
+    if (!logits || utf8_state < 0 || utf8_state >= 8) return TRIPI_PIXEL_EOS_ID;
+    uint64_t local_rng = (params && params->seed != 0ULL) ? params->seed : 1ULL;
+    uint64_t *rp = rng_state ? rng_state : &local_rng;
+    return px_sample_class(logits, utf8_state, params, rp);
+}
+
+int tripi_pixel_advance_byte_257(TriPiPixelModel *m, TriPiPixelState *st,
+                                 uint8_t byte_val,
+                                 int *out_len_opt, int *out_utf8_state_opt) {
+    int rc = tripi_pixel_accept_byte(m, st, byte_val);
+    if (rc == 0) {
+        if (out_len_opt)        *out_len_opt        = (int)st->raw_len;
+        if (out_utf8_state_opt) *out_utf8_state_opt = (int)st->utf8_state;
+    }
+    return rc;
+}
+
+int tripi_pixel_state_query_257(const TriPiPixelState *st,
+                                int *out_len_opt, int *out_utf8_state_opt) {
+    if (!st) return -1;
+    if (out_len_opt)        *out_len_opt        = (int)st->raw_len;
+    if (out_utf8_state_opt) *out_utf8_state_opt = (int)st->utf8_state;
+    return 0;
 }
 
 int tripi_pixel_accept_byte(TriPiPixelModel *m, TriPiPixelState *st, uint8_t byte_val) {

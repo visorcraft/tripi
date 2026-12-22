@@ -20,6 +20,7 @@
 #include <unistd.h>
 
 #include "tripi_gemma4.h"
+#include "tripi_head_select.h"
 #include "tripi_pixel.h"
 #include "tripi_pld.h"
 #include "tripi_stop_match.h"
@@ -654,10 +655,122 @@ static void compute_prefix_key(const TriPiEngineInfo *info, const TriPiPrefixIde
 /* ============================================================================
  * Slot & Prefix Checkpoint Management (under sched->mu)
  * ============================================================================ */
+static inline void sched_g4_inval_cache(TriPiScheduler *s, TriPiG4CacheInvalReason reason) {
+    if (s && s->eng && s->info.family == TRIPI_FAMILY_GEMMA4 &&
+        tripi_g4_logits_cache_invalidate_eng) {
+        tripi_g4_logits_cache_invalidate_eng(s->eng, reason);
+    }
+}
+
+static void sched_query_head_caps(const TriPiScheduler *s,
+                                  bool is_mkkv,
+                                  bool has_prompt_embeds,
+                                  bool has_literal_hints,
+                                  TriPiFamilyPhaseCaps *out) {
+    memset(out, 0, sizeof(*out));
+    if (!s) return;
+    TriPiHeadRuntimeCaps rt;
+    memset(&rt, 0, sizeof(rt));
+    rt.has_fused_topk    = s->info.has_fused_topk;
+    rt.has_mtp           = s->info.has_mtp;
+    rt.has_eagle3        = s->info.has_eagle3;
+    rt.has_drafter       = s->info.has_drafter;
+    rt.has_dflash        = s->info.has_drafter;
+    rt.has_solospec      = s->info.has_solospec;
+    rt.has_zaya_heads    = s->info.has_zaya_heads;
+    rt.has_pld           = true;
+    rt.has_literal_hints = has_literal_hints;
+    rt.has_gpu_head      = s->info.has_gpu_head;
+    rt.has_npu           = s->info.has_npu;
+    rt.has_stream        = s->info.has_stream;
+    rt.has_loopres       = s->info.has_loopres;
+    rt.can_batch         = s->info.can_batch;
+    rt.is_mkkv           = is_mkkv;
+    rt.has_prompt_embeds = has_prompt_embeds;
+    if (tripi_head_select_query_caps) {
+        tripi_head_select_query_caps(&s->info, &rt, out);
+        return;
+    }
+    /* Conservative fallback for partial-linkage host harnesses */
+    out->family = s->info.family;
+    out->max_topk_fast = 256;
+    out->phase_caps = TRIPI_HPC_PREFILL | TRIPI_HPC_STEP | TRIPI_HPC_ARGMAX |
+                      TRIPI_HPC_FULL_LOGITS | TRIPI_HPC_BATCHED_TOPK;
+    if (s->info.can_batch) out->phase_caps |= TRIPI_HPC_BATCH_FORWARD | TRIPI_HPC_BATCH_HIDDEN_ROW;
+    if (s->info.family == TRIPI_FAMILY_FLUNG) {
+        out->phase_caps = TRIPI_HPC_SPECIALIZED_GEN;
+        out->max_topk_fast = 0;
+    } else if (s->info.family == TRIPI_FAMILY_PIXELLM) {
+        out->phase_caps = TRIPI_HPC_PREFILL | TRIPI_HPC_STEP | TRIPI_HPC_FULL_LOGITS |
+                          TRIPI_HPC_NATIVE_257_LOGITS | TRIPI_HPC_SPECIALIZED_GEN |
+                          TRIPI_HPC_BATCH_FORWARD;
+        out->max_topk_fast = 0;
+    }
+    out->family_spec_routes = TRIPI_SPEC_ROUTE_ALL_MASK;
+    out->spec_routes        = TRIPI_SPEC_ROUTE_ALL_MASK;
+}
+
+static TriPiHeadRoute sched_decide_head(const TriPiScheduler *s,
+                                        TriPiHeadPhase phase,
+                                        const TriPiGenParams *gp,
+                                        const TriPiReqOptions *opts,
+                                        bool allow_native_special,
+                                        TriPiHeadSelectDecision *out) {
+    TriPiFamilyPhaseCaps caps;
+    sched_query_head_caps(s, false, false, false, &caps);
+    TriPiHeadSelectInput in;
+    memset(&in, 0, sizeof(in));
+    in.phase                = phase;
+    in.vocab                = s ? s->info.vocab : 0;
+    in.gp                   = gp;
+    in.opts                 = opts;
+    in.allow_native_special = allow_native_special;
+    if (tripi_head_select_route) {
+        return tripi_head_select_route(&caps, &in, out);
+    }
+    memset(out, 0, sizeof(*out));
+    TriPiCanonSampler cs;
+    tripi_canonicalize_sampler(gp, in.vocab, &cs);
+    bool has_ext = tripi_req_opts_has_sampling_extensions(opts);
+    if (caps.family == TRIPI_FAMILY_FLUNG) {
+        out->route = TRIPI_HEAD_ROUTE_NATIVE_SPECIAL;
+        return out->route;
+    }
+    if (caps.family == TRIPI_FAMILY_PIXELLM) {
+        if (!has_ext && cs.repeat_penalty <= 1.0001f && allow_native_special) {
+            out->route = TRIPI_HEAD_ROUTE_NATIVE_SPECIAL;
+        } else {
+            out->route = TRIPI_HEAD_ROUTE_FULL_LOGITS;
+            out->use_native_257 = true;
+            out->requires_full_logits = true;
+        }
+        return out->route;
+    }
+    if (has_ext) {
+        out->route = TRIPI_HEAD_ROUTE_FULL_LOGITS;
+        out->requires_full_logits = true;
+        return out->route;
+    }
+    if (cs.greedy) {
+        out->route = TRIPI_HEAD_ROUTE_ARGMAX;
+        return out->route;
+    }
+    int eff_tk = (cs.temperature <= 1e-6f && cs.repeat_penalty > 1.0001f) ? 1 : cs.top_k;
+    if (eff_tk >= 1 && eff_tk <= 256) {
+        out->route = TRIPI_HEAD_ROUTE_TOPK;
+        out->eff_top_k = eff_tk;
+    } else {
+        out->route = TRIPI_HEAD_ROUTE_FULL_LOGITS;
+        out->requires_full_logits = true;
+    }
+    return out->route;
+}
+
 static int backend_slot_reset(TriPiScheduler *s, int slot_id) {
     if (s->info.family == TRIPI_FAMILY_QWEN4) return tripi_v2_q4_slot_reset(slot_id);
     if (s->info.family == TRIPI_FAMILY_MOE)   return tripi_v2_moe_slot_reset(slot_id);
     if (s->info.family == TRIPI_FAMILY_GEMMA4) {
+        sched_g4_inval_cache(s, TRIPI_G4_INVAL_SLOT_CHANGE);
         TriPiGemma4Runner *g4 = tripi_engine_gemma4_runner(s->eng);
         return g4 ? tripi_gemma4_slot_reset(g4, slot_id) : -1;
     }
@@ -668,6 +781,7 @@ static int backend_slot_copy(TriPiScheduler *s, int dst_slot, int src_slot) {
     if (s->info.family == TRIPI_FAMILY_QWEN4) return tripi_v2_q4_slot_copy(dst_slot, src_slot);
     if (s->info.family == TRIPI_FAMILY_MOE)   return tripi_v2_moe_slot_copy(dst_slot, src_slot);
     if (s->info.family == TRIPI_FAMILY_GEMMA4) {
+        sched_g4_inval_cache(s, TRIPI_G4_INVAL_SLOT_CHANGE);
         TriPiGemma4Runner *g4 = tripi_engine_gemma4_runner(s->eng);
         return g4 ? tripi_gemma4_slot_copy(g4, dst_slot, src_slot) : -1;
     }
@@ -2005,6 +2119,30 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
     bool has_hints = (r->literal_hint_ids != NULL && r->literal_hint_len > 0);
     bool can_migrate = (!is_mkkv && !has_hints && s->info.can_batch && !s->info.has_stream &&
                         s->info.kv_window == 0 && r->prompt_embeds == NULL);
+    if (can_migrate && tripi_spec_gate_caps) {
+        TriPiFamilyPhaseCaps hcaps;
+        sched_query_head_caps(s, is_mkkv, r->prompt_embeds != NULL, has_hints, &hcaps);
+        TriPiHeadSelectDecision hdec;
+        sched_decide_head(s, TRIPI_HEAD_PHASE_STEP, &r->gp, &r->opts, true, &hdec);
+        TriPiSpecGateInput sgin;
+        memset(&sgin, 0, sizeof(sgin));
+        sgin.requested_routes = TRIPI_SPEC_ROUTE_HANDOFF;
+        sgin.max_new          = r->gp.max_new;
+        sgin.gp               = &r->gp;
+        sgin.opts             = &r->opts;
+        sgin.head_dec         = &hdec;
+        sgin.is_multimodal    = (r->prompt_embeds != NULL);
+        sgin.is_mkkv          = is_mkkv;
+        sgin.has_kv_window    = (s->info.kv_window > 0);
+        TriPiSpecGateDecision sgdec;
+        double tg0 = sched_mono_sec();
+        (void)tripi_spec_gate_caps(&hcaps, &sgin, &sgdec, NULL);
+        double tg_us = (sched_mono_sec() - tg0) * 1e6;
+        if (tripi_head_select_engine_record_gate) {
+            tripi_head_select_engine_record_gate(s->eng, &sgin, &sgdec, tg_us);
+        }
+        can_migrate = ((sgdec.allowed_routes & TRIPI_SPEC_ROUTE_HANDOFF) != 0u);
+    }
     TriPiGemma4Runner *g4 = (s->info.family == TRIPI_FAMILY_GEMMA4)
                           ? tripi_engine_gemma4_runner(s->eng)
                           : NULL;
@@ -2031,6 +2169,7 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
         if (tripi_gemma4_inject_mkkv_v2(g4, mkkv_ptr, r->mkkv_v2_len,
                                         r->mkkv_pos_offset, &mst, merr, sizeof(merr)) != 0) {
             fprintf(stderr, "tripi-sched: MKKV injection failed: %s\n", merr[0] ? merr : "unknown error");
+            sched_g4_inval_cache(s, TRIPI_G4_INVAL_RESET);
             tripi_gemma4_slot_detach_active(g4);
             tripi_gemma4_reset(g4);
             snprintf(r->stats.finish_reason, sizeof(r->stats.finish_reason), "error");
@@ -2041,6 +2180,7 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
             req_finish(s, r, -1, "error");
             return false;
         }
+        sched_g4_inval_cache(s, TRIPI_G4_INVAL_SLOT_CHANGE);
         r->mkkv_injected   = true;
         r->mkkv_tokens     = mst.injected_tokens;
         r->mkkv_dequant_ms = mst.dequant_ms;
@@ -2063,10 +2203,12 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
         if (hit_idx >= 0) {
             bool load_ok = false;
             if (np >= 16 && np < r->n_prompt) {
+                sched_g4_inval_cache(s, TRIPI_G4_INVAL_SLOT_CHANGE);
                 tripi_gemma4_slot_detach_active(g4);
                 load_ok = (tripi_gemma4_slot_load_live(g4, src_sid) == 0);
                 /* Detach immediately so the immutable checkpoint slot is never overwritten. */
                 tripi_gemma4_slot_detach_active(g4);
+                sched_g4_inval_cache(s, TRIPI_G4_INVAL_SLOT_CHANGE);
             }
             if (load_ok) {
                 if (tripi_gemma4_phys_offset(g4) == 0 &&
@@ -2116,6 +2258,7 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
             s, r->ctx_key, pre_key, r->prompt_ids, pre_len, &eidx);
         pthread_mutex_unlock(&s->mu);
         if (dst_sid >= 0 && eidx >= 0) {
+            sched_g4_inval_cache(s, TRIPI_G4_INVAL_SLOT_CHANGE);
             tripi_gemma4_slot_detach_active(g4);
             if (resume_pos == 0) tripi_gemma4_reset(g4);
             double t_pre0 = sched_mono_sec();
@@ -2129,6 +2272,7 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
                 save_ok = (tripi_gemma4_slot_save_live(g4, dst_sid) == 0);
                 tripi_gemma4_slot_detach_active(g4);
             }
+            sched_g4_inval_cache(s, TRIPI_G4_INVAL_SLOT_CHANGE);
             pthread_mutex_lock(&s->mu);
             if (save_ok) {
                 s->prefixes[eidx].complete = true;
@@ -2196,6 +2340,7 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
     if (is_mkkv && g4) {
         /* Reset active KV positions on completion/cancel/error so subsequent requests
          * cannot attend to injected latent KV state (Codex R17 P2-04). */
+        sched_g4_inval_cache(s, TRIPI_G4_INVAL_RESET);
         tripi_gemma4_slot_detach_active(g4);
         tripi_gemma4_reset(g4);
     }
@@ -2292,9 +2437,11 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
                     s, r->ctx_key, turn_key, turn_toks, live_pos, &eidx);
                 pthread_mutex_unlock(&s->mu);
                 if (dst_sid >= 0 && eidx >= 0) {
+                    sched_g4_inval_cache(s, TRIPI_G4_INVAL_SLOT_CHANGE);
                     tripi_gemma4_slot_detach_active(g4);
                     int src = tripi_gemma4_slot_save_live(g4, dst_sid);
                     tripi_gemma4_slot_detach_active(g4);
+                    sched_g4_inval_cache(s, TRIPI_G4_INVAL_SLOT_CHANGE);
                     pthread_mutex_lock(&s->mu);
                     if (src == 0) {
                         s->prefixes[eidx].complete = true;
@@ -2337,9 +2484,10 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
  * Path A: Multi-Slot Continuous Batching (B=1..8 on MoE & Qwen4) + Split-Prefix
  * ============================================================================ */
 static inline bool sched_req_is_sampled(const TriPiScheduler *s, const TriPiSchedReq *r) {
-    TriPiCanonSampler cs;
-    tripi_canonicalize_sampler(&r->gp, s->info.vocab, &cs);
-    return !cs.greedy || tripi_req_opts_has_sampling_extensions(&r->opts);
+    TriPiHeadSelectDecision dec;
+    TriPiHeadRoute route = sched_decide_head(s, TRIPI_HEAD_PHASE_BATCH_DECODE,
+                                             &r->gp, &r->opts, false, &dec);
+    return (route != TRIPI_HEAD_ROUTE_ARGMAX);
 }
 
 static bool req_wants_single_stream(const TriPiScheduler *s, const TriPiSchedReq *r, int n_waiting) {
@@ -2706,11 +2854,33 @@ static void sched_compact_active(TriPiScheduler *s) {
 }
 
 static int32_t sample_row_from_h(TriPiScheduler *s, TriPiSchedReq *r, const float *h_row) {
+    TriPiHeadSelectDecision dec;
+    TriPiHeadRoute route = sched_decide_head(s, TRIPI_HEAD_PHASE_BATCH_DECODE,
+                                             &r->gp, &r->opts, false, &dec);
+    if (route == TRIPI_HEAD_ROUTE_REJECT) {
+        if (s->eng && tripi_head_select_engine_set_error) {
+            tripi_head_select_engine_set_error(s->eng, dec.error_msg);
+        }
+        return -1;
+    }
     double th0 = sched_mono_sec();
     if (tripi_engine_logits(s->eng, h_row, s->logits_buf) != 0) return -1;
     double head_ms = (sched_mono_sec() - th0) * 1e3;
     double ts0 = sched_mono_sec();
-    int32_t tok = tripi_engine_sample(s->logits_buf, s->info.vocab, &r->gp, &r->rng_state, r->gen_ids, r->n_gen);
+    bool applied_rep = false;
+    bool need_apply = tripi_head_opts_need_pre_rank_apply
+                    ? tripi_head_opts_need_pre_rank_apply(&r->gp, &r->opts, NULL)
+                    : false;
+    if (need_apply && tripi_head_apply_pre_rank_transforms) {
+        if (tripi_head_apply_pre_rank_transforms(s->logits_buf, s->info.vocab,
+                                                 &r->gp, &r->opts, r->gen_ids, r->n_gen,
+                                                 NULL, NULL, &applied_rep) != 0) {
+            return -1;
+        }
+    }
+    TriPiGenParams eff_gp = r->gp;
+    if (applied_rep) eff_gp.repeat_penalty = 1.0f;
+    int32_t tok = tripi_engine_sample(s->logits_buf, s->info.vocab, &eff_gp, &r->rng_state, r->gen_ids, r->n_gen);
     double samp_ms = (sched_mono_sec() - ts0) * 1e3;
     pthread_mutex_lock(&s->mu);
     s->stats.batch_head_ms += head_ms;
@@ -2718,12 +2888,14 @@ static int32_t sample_row_from_h(TriPiScheduler *s, TriPiSchedReq *r, const floa
     s->stats.batch_sampler_ms += samp_ms;
     s->stats.batch_sampler_calls++;
     pthread_mutex_unlock(&s->mu);
+    if (tok < 0 || tok >= s->info.vocab) return -1;
     return tok;
 }
 
-/* W9.1: Batched sampled LM-head top-k handoff + per-request seeded sampling with separate
- * head/sampler timing attribution. Falls back to exact full-vocab logits when top_k is outside
- * 1..256 so seeded parity vs B=1 is 100% preserved for every sampler configuration. */
+/* W9.1 + E3: Batched sampled LM-head top-k handoff + per-request seeded sampling with
+ * pre-candidate-discard routing via tripi_head_select_route(). Requests with pre-ranking
+ * transforms, strict masks, logprobs, or unproven bounds bypass fast top-k directly to
+ * exact full logits; unexpected head/logits errors propagate cleanly as -1 without stale emit. */
 static void sched_sample_batch_from_h(
     TriPiScheduler *s,
     int n_rows,
@@ -2736,18 +2908,29 @@ static void sched_sample_batch_from_h(
     float   top_vals[TRIPI_SCHED_MAX_BATCH][256];
     TriPiHeadTopkReq tk_reqs[TRIPI_SCHED_MAX_BATCH];
     int     tk_map[TRIPI_SCHED_MAX_BATCH];
+    bool    row_failed[TRIPI_SCHED_MAX_BATCH];
     int     n_tk = 0;
 
     for (int i = 0; i < n_rows; i++) {
-        out_toks[i] = -1;
-        TriPiCanonSampler cs;
-        tripi_canonicalize_sampler(&reqs[i]->gp, s->info.vocab, &cs);
-        int eff_tk = (cs.temperature <= 1e-6f && cs.repeat_penalty > 1.0001f) ? 1 : cs.top_k;
-        if (eff_tk >= 1 && eff_tk <= 256) {
+        out_toks[i]   = -1;
+        row_failed[i] = false;
+        TriPiHeadSelectDecision dec;
+        TriPiHeadRoute route = sched_decide_head(s, TRIPI_HEAD_PHASE_BATCH_DECODE,
+                                                 &reqs[i]->gp, &reqs[i]->opts, false, &dec);
+        if (route == TRIPI_HEAD_ROUTE_REJECT) {
+            if (s->eng && tripi_head_select_engine_set_error) {
+                tripi_head_select_engine_set_error(s->eng, dec.error_msg);
+            }
+            row_failed[i] = true;
+            continue;
+        }
+        if (route == TRIPI_HEAD_ROUTE_TOPK && dec.eff_top_k >= 1 && dec.eff_top_k <= 256) {
+            TriPiCanonSampler cs;
+            tripi_canonicalize_sampler(&reqs[i]->gp, s->info.vocab, &cs);
             memcpy(s->h_sampled_buf + (size_t)n_tk * (size_t)s->info.H,
                    h_rows + (size_t)i * (size_t)s->info.H,
                    (size_t)s->info.H * sizeof(float));
-            tk_reqs[n_tk].top_k          = eff_tk;
+            tk_reqs[n_tk].top_k          = dec.eff_top_k;
             tk_reqs[n_tk].repeat_penalty = cs.repeat_penalty;
             tk_reqs[n_tk].recent_ids     = reqs[i]->gen_ids;
             tk_reqs[n_tk].n_recent       = reqs[i]->n_gen;
@@ -2773,6 +2956,12 @@ static void sched_sample_batch_from_h(
                         s->info.vocab, &reqs[idx]->gp, &reqs[idx]->rng_state);
                 }
             }
+        } else if (hrc != TRIPI_OPS_ERR_UNSUPPORTED) {
+            /* Unexpected logits/head failure: propagate as terminal error without stale fallback */
+            for (int k = 0; k < n_tk; k++) {
+                row_failed[tk_map[k]] = true;
+                out_toks[tk_map[k]]   = -1;
+            }
         }
         double samp_ms = (sched_mono_sec() - ts0) * 1e3;
         pthread_mutex_lock(&s->mu);
@@ -2784,7 +2973,7 @@ static void sched_sample_batch_from_h(
     }
 
     for (int i = 0; i < n_rows; i++) {
-        if (out_toks[i] < 0) {
+        if (!row_failed[i] && out_toks[i] < 0) {
             out_toks[i] = sample_row_from_h(s, reqs[i], h_rows + (size_t)i * (size_t)s->info.H);
         }
     }
@@ -3026,12 +3215,14 @@ static void sched_step_active_batch(TriPiScheduler *s) {
                         r->passes++;
                         int32_t tok0 = (greedy_pos[b] >= 0)
                                      ? greedy_ids[greedy_pos[b]]
-                                     : ((samp_pos[b] >= 0 && samp_ids[samp_pos[b]] >= 0)
+                                     : ((samp_pos[b] >= 0)
                                         ? samp_ids[samp_pos[b]]
                                         : sample_row_from_h(s, r, s->h_batch_buf + (size_t)b * (size_t)s->info.H));
                         bool stop = false;
-                        if (tok0 < 0 || !req_record_token(s, r, tok0, &stop) || stop) {
-                            sched_finish_active_slot(s, idx_map[b], (tok0 < 0) ? -1 : 0, "stop");
+                        if (tok0 < 0) {
+                            sched_finish_active_slot(s, idx_map[b], -1, "error");
+                        } else if (!req_record_token(s, r, tok0, &stop) || stop) {
+                            sched_finish_active_slot(s, idx_map[b], 0, "stop");
                         } else {
                             r->cur_tok      = tok0;
                             r->have_cur_tok = true;
@@ -3043,12 +3234,14 @@ static void sched_step_active_batch(TriPiScheduler *s) {
                     r->passes++;
                     int32_t next_tok = (greedy_pos[b] >= 0)
                                      ? greedy_ids[greedy_pos[b]]
-                                     : ((samp_pos[b] >= 0 && samp_ids[samp_pos[b]] >= 0)
+                                     : ((samp_pos[b] >= 0)
                                         ? samp_ids[samp_pos[b]]
                                         : sample_row_from_h(s, r, s->h_batch_buf + (size_t)b * (size_t)s->info.H));
                     bool stop = false;
-                    if (next_tok < 0 || !req_record_token(s, r, next_tok, &stop) || stop) {
-                        sched_finish_active_slot(s, idx_map[b], (next_tok < 0) ? -1 : 0, "stop");
+                    if (next_tok < 0) {
+                        sched_finish_active_slot(s, idx_map[b], -1, "error");
+                    } else if (!req_record_token(s, r, next_tok, &stop) || stop) {
+                        sched_finish_active_slot(s, idx_map[b], 0, "stop");
                     } else {
                         r->cur_tok = next_tok;
                     }
@@ -3068,6 +3261,9 @@ static void sched_step_active_batch(TriPiScheduler *s) {
     int n_dec = 0;
     bool dec_sampled = false;
     bool all_pld_eligible = true;
+    bool any_pld_bypassed = false;
+    TriPiFamilyPhaseCaps batch_caps;
+    sched_query_head_caps(s, false, false, false, &batch_caps);
     for (int i = 0; i < s->n_active; i++) {
         TriPiSchedReq *r = s->active[i];
         if (!r->have_cur_tok) continue;
@@ -3077,14 +3273,42 @@ static void sched_step_active_batch(TriPiScheduler *s) {
         sids[n_dec]    = r->slot_id;
         pos0s[n_dec]   = r->pos;
         idx_map[n_dec] = i;
-        if (sched_req_is_sampled(s, r)) {
+        TriPiHeadSelectDecision rdec;
+        TriPiHeadRoute rroute = sched_decide_head(s, TRIPI_HEAD_PHASE_BATCH_DECODE,
+                                                  &r->gp, &r->opts, false, &rdec);
+        if (rroute != TRIPI_HEAD_ROUTE_ARGMAX) {
             dec_sampled = true;
             all_pld_eligible = false;
         }
-        if (!(r->gp.use_pld || r->gp.pld_policy == TRIPI_POLICY_ON) ||
-            r->opts.spec_disable_all == TRIPI_OPT_TRI_ON ||
-            r->opts.spec_prefill_mode == TRIPI_SPEC_PREFILL_OFF ||
-            r->pos + 16 >= s->info.tmax) {
+        bool want_pld_r = (r->gp.use_pld || r->gp.pld_policy == TRIPI_POLICY_ON);
+        if (!want_pld_r || r->pos + 16 >= s->info.tmax) {
+            all_pld_eligible = false;
+        } else if (tripi_spec_gate_caps) {
+            TriPiSpecGateInput sgin;
+            memset(&sgin, 0, sizeof(sgin));
+            sgin.requested_routes = TRIPI_SPEC_ROUTE_BATCHED_VERIFY | TRIPI_SPEC_ROUTE_PLD;
+            sgin.forced_on_routes = (r->gp.pld_policy == TRIPI_POLICY_ON || r->gp.use_pld)
+                                  ? (TRIPI_SPEC_ROUTE_BATCHED_VERIFY | TRIPI_SPEC_ROUTE_PLD) : 0u;
+            sgin.max_new          = r->gp.max_new - r->n_gen;
+            sgin.gp               = &r->gp;
+            sgin.opts             = &r->opts;
+            sgin.head_dec         = &rdec;
+            sgin.is_batched       = true;
+            sgin.has_kv_window    = (s->info.kv_window > 0);
+            TriPiSpecGateDecision sgdec;
+            double tg0 = sched_mono_sec();
+            (void)tripi_spec_gate_caps(&batch_caps, &sgin, &sgdec, NULL);
+            double tg_us = (sched_mono_sec() - tg0) * 1e6;
+            if (tripi_head_select_engine_record_gate) {
+                tripi_head_select_engine_record_gate(s->eng, &sgin, &sgdec, tg_us);
+            }
+            if ((sgdec.allowed_routes & (TRIPI_SPEC_ROUTE_BATCHED_VERIFY | TRIPI_SPEC_ROUTE_PLD)) !=
+                (TRIPI_SPEC_ROUTE_BATCHED_VERIFY | TRIPI_SPEC_ROUTE_PLD)) {
+                all_pld_eligible = false;
+                if (sgdec.bypassed_routes != 0u) any_pld_bypassed = true;
+            }
+        } else if (r->opts.spec_disable_all == TRIPI_OPT_TRI_ON ||
+                   r->opts.spec_prefill_mode == TRIPI_SPEC_PREFILL_OFF) {
             all_pld_eligible = false;
         }
         n_dec++;
@@ -3249,13 +3473,18 @@ static void sched_step_active_batch(TriPiScheduler *s) {
             r->passes++;
             int32_t next_tok = dec_sampled ? dec_samp_ids[b] : s->argmax_buf[b];
             bool stop = false;
-            if (next_tok < 0 || !req_record_token(s, r, next_tok, &stop) || stop) {
-                sched_finish_active_slot(s, idx_map[b], (next_tok < 0) ? -1 : 0, "stop");
+            if (next_tok < 0) {
+                sched_finish_active_slot(s, idx_map[b], -1, "error");
+            } else if (!req_record_token(s, r, next_tok, &stop) || stop) {
+                sched_finish_active_slot(s, idx_map[b], 0, "stop");
             } else {
                 r->cur_tok = next_tok;
             }
         }
         double dt_ms = (sched_mono_sec() - t0) * 1e3;
+        if (any_pld_bypassed && tripi_head_select_engine_record_fallback_cost) {
+            tripi_head_select_engine_record_fallback_cost(s->eng, (uint64_t)n_dec, dt_ms);
+        }
         double ms_per_tok = dt_ms / (double)max_i(1, n_dec);
         s->ewma_plain_ms[bc] = (s->ewma_plain_ms[bc] > 0.0)
                              ? (0.8 * s->ewma_plain_ms[bc] + 0.2 * ms_per_tok) : ms_per_tok;
@@ -3340,6 +3569,81 @@ static void sched_step_pixellm_batch(TriPiScheduler *s) {
             r->t_last_tok = r->t_pf_end;
         }
         if (paused) continue;
+
+        /* E3: Check whether this PixelLM request requires native 257-way logits transforms */
+        TriPiHeadSelectDecision pdec;
+        TriPiHeadRoute proute = sched_decide_head(s, TRIPI_HEAD_PHASE_STEP,
+                                                  &r->gp, &r->opts, true, &pdec);
+        if (proute == TRIPI_HEAD_ROUTE_REJECT) {
+            if (s->eng && tripi_head_select_engine_set_error) {
+                tripi_head_select_engine_set_error(s->eng, pdec.error_msg);
+            }
+            s->active[i] = NULL;
+            req_finish(s, r, TRIPI_OPS_ERR_UNSUPPORTED, "error");
+            continue;
+        }
+        if (proute == TRIPI_HEAD_ROUTE_FULL_LOGITS && pdec.use_native_257) {
+            int cur_len = r->pos;
+            int ustate = 0;
+            if (tripi_pixel_state_query_257) {
+                (void)tripi_pixel_state_query_257(r->pixel_state, &cur_len, &ustate);
+            }
+            if (cur_len >= s->info.tmax) {
+                s->active[i] = NULL;
+                req_finish(s, r, 0, "length");
+                continue;
+            }
+            float px_logits[TRIPI_PIXEL_VOCAB_SIZE];
+            int lrc = tripi_pixel_extract_logits_257
+                    ? tripi_pixel_extract_logits_257(pm, r->pixel_state, true, px_logits, &ustate)
+                    : TRIPI_OPS_ERR_UNSUPPORTED;
+            if (lrc != 0) {
+                s->active[i] = NULL;
+                req_finish(s, r, lrc, "error");
+                continue;
+            }
+            bool applied_rep = false;
+            bool need_apply = tripi_head_opts_need_pre_rank_apply
+                            ? tripi_head_opts_need_pre_rank_apply(&r->gp, &r->opts, NULL)
+                            : false;
+            if (need_apply && tripi_head_apply_pre_rank_transforms) {
+                if (tripi_head_apply_pre_rank_transforms(px_logits, TRIPI_PIXEL_VOCAB_SIZE,
+                                                         &r->gp, &r->opts, r->gen_ids, r->n_gen,
+                                                         NULL, NULL, &applied_rep) != 0) {
+                    s->active[i] = NULL;
+                    req_finish(s, r, -1, "error");
+                    continue;
+                }
+                if (tripi_pixel_apply_utf8_mask_257) {
+                    tripi_pixel_apply_utf8_mask_257(px_logits, ustate);
+                }
+            }
+            TriPiGenParams eff_gp = r->gp;
+            if (applied_rep) eff_gp.repeat_penalty = 1.0f;
+            int32_t cid = tripi_engine_sample(px_logits, TRIPI_PIXEL_VOCAB_SIZE,
+                                              &eff_gp, &r->rng_state, r->gen_ids, r->n_gen);
+            r->passes++;
+            if (cid == TRIPI_PIXEL_EOS_ID) {
+                s->active[i] = NULL;
+                req_finish(s, r, 0, "stop");
+                continue;
+            }
+            if (cid < 0 || cid > 255 || !tripi_pixel_advance_byte_257 ||
+                tripi_pixel_advance_byte_257(pm, r->pixel_state, (uint8_t)cid, NULL, NULL) != 0) {
+                s->active[i] = NULL;
+                req_finish(s, r, -1, "error");
+                continue;
+            }
+            bool stop = false;
+            bool ok = req_record_token(s, r, cid, &stop);
+            r->pos++;
+            if (!ok || stop) {
+                s->active[i] = NULL;
+                req_finish(s, r, ok ? 0 : -1,
+                           r->stats.finish_reason[0] ? r->stats.finish_reason : (ok ? "length" : "error"));
+            }
+            continue;
+        }
 
         TriPiPixelGenParams pp;
         tripi_pixel_gen_params_default(&pp);
@@ -3805,6 +4109,21 @@ TriPiSchedReq *tripi_scheduler_submit(TriPiScheduler *s, const TriPiSchedSubmit 
         if (sub->prefix_id.conversation_id[0] != '\0' &&
             sub->opts->conversation_id && sub->opts->conversation_id[0] != '\0' &&
             strcmp(sub->prefix_id.conversation_id, sub->opts->conversation_id) != 0) {
+            return NULL;
+        }
+    }
+    /* E3: Reject unsupported family + parameter combinations BEFORE queuing/inference.
+     * Guarded on s->eng != NULL so white-box unit tests without an engine (s->eng == NULL)
+     * never touch engine-side capability helpers. */
+    if (s->eng != NULL) {
+        TriPiHeadSelectDecision pre_dec;
+        TriPiHeadRoute pre_route = sched_decide_head(s, TRIPI_HEAD_PHASE_PREFILL,
+                                                     &sub->gp, sub->opts, true, &pre_dec);
+        if (pre_route == TRIPI_HEAD_ROUTE_REJECT) {
+            if (tripi_head_select_engine_set_error) {
+                tripi_head_select_engine_set_error(s->eng, pre_dec.error_msg);
+            }
+            fprintf(stderr, "%s\n", pre_dec.error_msg[0] ? pre_dec.error_msg : "tripi-sched: unsupported head/parameter combination");
             return NULL;
         }
     }
