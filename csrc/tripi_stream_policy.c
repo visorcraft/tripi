@@ -1,8 +1,12 @@
 #include "tripi_stream_policy.h"
 
+#include <limits.h>
+#include <math.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
-#include <math.h>
+
+_Static_assert(sizeof(TriPiStreamStats) == 312u, "TriPiStreamStats ABI size must remain 312 bytes");
 
 typedef struct {
     int16_t  expert_id;
@@ -1011,4 +1015,742 @@ void tripi_stream_policy_recommend_ple(
         out->prewarm_rows = (uint32_t)pw;
     }
     out->reason = "admitted";
+}
+
+// ============================================================================
+// X4 Opt-In Routing-History Expert Prefetch Predictor (TriPiRoutingPrefetcher)
+// ============================================================================
+
+#define RP_MAX_LAYERS  256
+#define RP_MAX_EXPERTS 1024
+
+typedef struct {
+    int16_t  expert_id;
+    uint16_t count;
+} RpCooccurSlot;
+
+typedef struct {
+    int16_t ids[TRIPI_ROUTING_PREFETCH_MAX_TOPK];
+    int16_t k;
+} RpHistEntry;
+
+typedef struct {
+    int32_t expert_id;
+    uint8_t active;
+} RpPendingEntry;
+
+struct TriPiRoutingPrefetcher {
+    pthread_mutex_t            mu;
+    TriPiRoutingPrefetchConfig cfg;
+
+    /* Bounded per-layer cross-layer co-occurrence: [(n_layers - 1) * n_experts * fanout] */
+    RpCooccurSlot *cross_cooccur;
+    uint32_t      *cross_row_total;
+    size_t         cross_rows;
+
+    /* Bounded per-layer temporal co-occurrence: [n_layers * n_experts * fanout] */
+    RpCooccurSlot *temp_cooccur;
+    uint32_t      *temp_row_total;
+    size_t         temp_rows;
+
+    /* Per-(slot, layer) bounded recent history ring: [max_slots * n_layers * history_window] */
+    RpHistEntry   *slot_hist;
+    int32_t       *slot_hist_head;  /* [max_slots * n_layers] */
+    int32_t       *slot_hist_count; /* [max_slots * n_layers] */
+
+    /* Per-layer bounded pending prefetch table: [n_layers * TRIPI_ROUTING_PREFETCH_MAX_PENDING] */
+    RpPendingEntry *pending;
+
+    /* Telemetry (outside ABI-frozen TriPiStreamStats) */
+    uint64_t routes_observed;
+    uint64_t proposals_evaluated;
+    uint64_t prefetches_proposed;
+    uint64_t prefetches_useful;
+    uint64_t prefetches_wasted;
+    uint64_t demand_stalls;
+    uint64_t demand_stall_ns;
+    uint64_t demand_reads_total;
+    uint64_t demand_guard_deferrals;
+    uint64_t cache_pollution_events;
+    uint64_t waste_gate_suppressions;
+    uint64_t deduplicated_skips;
+    uint64_t waste_gate_skip_counter;
+};
+
+static int rp_checked_mul(size_t a, size_t b, size_t *out) {
+    if (a != 0u && b > SIZE_MAX / a) return 0;
+    *out = a * b;
+    return 1;
+}
+
+void tripi_stream_routing_prefetch_config_default(
+    TriPiRoutingPrefetchConfig *cfg,
+    int32_t n_layers,
+    int32_t n_experts,
+    int32_t max_slots
+) {
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->enabled                 = 0; /* Strictly opt-in (default OFF) */
+    cfg->n_layers                = (n_layers > 0 && n_layers <= RP_MAX_LAYERS) ? n_layers : 1;
+    cfg->n_experts               = (n_experts > 0 && n_experts <= RP_MAX_EXPERTS) ? n_experts : 1;
+    cfg->max_slots               = (max_slots > 0 && max_slots <= TRIPI_ROUTING_PREFETCH_MAX_SLOTS)
+                                       ? max_slots : 8;
+    cfg->history_window          = 8;
+    cfg->max_cooccur_per_expert  = 8;
+    cfg->max_candidates_per_call = 4;
+    cfg->max_inflight_prefetch   = 4;
+    cfg->total_qd                = 16;
+    cfg->demand_headroom_qd      = 4;
+    cfg->min_confidence          = 0.35;
+    cfg->max_waste_ratio         = 0.60;
+    cfg->decay_interval          = 128u;
+    cfg->reprobe_interval        = 32u;
+    cfg->expert_bytes            = 4u * 1024u * 1024u;
+}
+
+void tripi_stream_routing_prefetch_apply_env(TriPiRoutingPrefetchConfig *cfg) {
+    if (!cfg) return;
+    const char *env_en = getenv("TRIPI_STREAM_ROUTING_PREFETCH");
+    if (env_en && env_en[0]) {
+        cfg->enabled = (atoi(env_en) != 0) ? 1 : 0;
+    }
+    const char *env_mc = getenv("TRIPI_STREAM_ROUTING_PREFETCH_MAX_CANDS");
+    if (env_mc && env_mc[0]) {
+        int v = atoi(env_mc);
+        if (v >= 1 && v <= TRIPI_ROUTING_PREFETCH_MAX_CANDS) {
+            cfg->max_candidates_per_call = v;
+        }
+    }
+    const char *env_conf = getenv("TRIPI_STREAM_ROUTING_PREFETCH_MIN_CONF");
+    if (env_conf && env_conf[0]) {
+        double v = atof(env_conf);
+        if (v >= 0.0 && v <= 1.0) cfg->min_confidence = v;
+    }
+    const char *env_hr = getenv("TRIPI_STREAM_ROUTING_PREFETCH_DEMAND_HEADROOM");
+    if (env_hr && env_hr[0]) {
+        int v = atoi(env_hr);
+        if (v >= 1 && v <= 64) cfg->demand_headroom_qd = v;
+    }
+}
+
+TriPiRoutingPrefetcher *tripi_stream_routing_prefetch_create(
+    const TriPiRoutingPrefetchConfig *cfg
+) {
+    if (!cfg) return NULL;
+    if (cfg->n_layers <= 0 || cfg->n_layers > RP_MAX_LAYERS) return NULL;
+    if (cfg->n_experts <= 0 || cfg->n_experts > RP_MAX_EXPERTS) return NULL;
+    if (cfg->max_slots <= 0 || cfg->max_slots > TRIPI_ROUTING_PREFETCH_MAX_SLOTS) return NULL;
+
+    TriPiRoutingPrefetcher *pf =
+        (TriPiRoutingPrefetcher *)calloc(1u, sizeof(TriPiRoutingPrefetcher));
+    if (!pf) return NULL;
+
+    if (pthread_mutex_init(&pf->mu, NULL) != 0) {
+        free(pf);
+        return NULL;
+    }
+
+    pf->cfg = *cfg;
+    pf->cfg.enabled = cfg->enabled ? 1 : 0;
+    if (pf->cfg.history_window < 1) pf->cfg.history_window = 1;
+    if (pf->cfg.history_window > TRIPI_ROUTING_PREFETCH_MAX_HIST) {
+        pf->cfg.history_window = TRIPI_ROUTING_PREFETCH_MAX_HIST;
+    }
+    if (pf->cfg.max_cooccur_per_expert < 1) pf->cfg.max_cooccur_per_expert = 1;
+    if (pf->cfg.max_cooccur_per_expert > TRIPI_ROUTING_PREFETCH_MAX_FANOUT) {
+        pf->cfg.max_cooccur_per_expert = TRIPI_ROUTING_PREFETCH_MAX_FANOUT;
+    }
+    if (pf->cfg.max_candidates_per_call < 1) pf->cfg.max_candidates_per_call = 1;
+    if (pf->cfg.max_candidates_per_call > TRIPI_ROUTING_PREFETCH_MAX_CANDS) {
+        pf->cfg.max_candidates_per_call = TRIPI_ROUTING_PREFETCH_MAX_CANDS;
+    }
+    if (pf->cfg.max_inflight_prefetch < 1) pf->cfg.max_inflight_prefetch = 1;
+    if (pf->cfg.total_qd < 2) pf->cfg.total_qd = 2;
+    if (pf->cfg.demand_headroom_qd < 1) pf->cfg.demand_headroom_qd = 1;
+    if (pf->cfg.demand_headroom_qd >= pf->cfg.total_qd) {
+        pf->cfg.demand_headroom_qd = pf->cfg.total_qd - 1;
+    }
+    pf->cfg.min_confidence = isfinite(pf->cfg.min_confidence)
+        ? clamp_d(pf->cfg.min_confidence, 0.0, 1.0) : 0.35;
+    pf->cfg.max_waste_ratio = isfinite(pf->cfg.max_waste_ratio)
+        ? clamp_d(pf->cfg.max_waste_ratio, 0.05, 1.0) : 0.60;
+    if (pf->cfg.decay_interval < 16u) pf->cfg.decay_interval = 128u;
+    if (pf->cfg.reprobe_interval == 0u) pf->cfg.reprobe_interval = 32u;
+
+    size_t fan = (size_t)pf->cfg.max_cooccur_per_expert;
+    pf->cross_rows = (pf->cfg.n_layers > 1)
+        ? (size_t)(pf->cfg.n_layers - 1) * (size_t)pf->cfg.n_experts
+        : 1u;
+    pf->temp_rows = (size_t)pf->cfg.n_layers * (size_t)pf->cfg.n_experts;
+
+    size_t cross_elems = 0u, temp_elems = 0u, sl_pairs = 0u, hist_elems = 0u, pend_elems = 0u;
+    if (!rp_checked_mul(pf->cross_rows, fan, &cross_elems) ||
+        !rp_checked_mul(pf->temp_rows, fan, &temp_elems) ||
+        !rp_checked_mul((size_t)pf->cfg.max_slots, (size_t)pf->cfg.n_layers, &sl_pairs) ||
+        !rp_checked_mul(sl_pairs, (size_t)pf->cfg.history_window, &hist_elems) ||
+        !rp_checked_mul((size_t)pf->cfg.n_layers, TRIPI_ROUTING_PREFETCH_MAX_PENDING, &pend_elems)) {
+        tripi_stream_routing_prefetch_destroy(pf);
+        return NULL;
+    }
+
+    pf->cross_cooccur   = (RpCooccurSlot *)calloc(cross_elems, sizeof(RpCooccurSlot));
+    pf->cross_row_total = (uint32_t *)calloc(pf->cross_rows, sizeof(uint32_t));
+    pf->temp_cooccur    = (RpCooccurSlot *)calloc(temp_elems, sizeof(RpCooccurSlot));
+    pf->temp_row_total  = (uint32_t *)calloc(pf->temp_rows, sizeof(uint32_t));
+    pf->slot_hist       = (RpHistEntry *)calloc(hist_elems, sizeof(RpHistEntry));
+    pf->slot_hist_head  = (int32_t *)calloc(sl_pairs, sizeof(int32_t));
+    pf->slot_hist_count = (int32_t *)calloc(sl_pairs, sizeof(int32_t));
+    pf->pending         = (RpPendingEntry *)calloc(pend_elems, sizeof(RpPendingEntry));
+
+    if (!pf->cross_cooccur || !pf->cross_row_total || !pf->temp_cooccur || !pf->temp_row_total ||
+        !pf->slot_hist || !pf->slot_hist_head || !pf->slot_hist_count || !pf->pending) {
+        tripi_stream_routing_prefetch_destroy(pf);
+        return NULL;
+    }
+
+    for (size_t i = 0u; i < cross_elems; i++) pf->cross_cooccur[i].expert_id = -1;
+    for (size_t i = 0u; i < temp_elems; i++)  pf->temp_cooccur[i].expert_id = -1;
+    return pf;
+}
+
+void tripi_stream_routing_prefetch_destroy(TriPiRoutingPrefetcher *pf) {
+    if (!pf) return;
+    pthread_mutex_lock(&pf->mu);
+    free(pf->cross_cooccur);
+    free(pf->cross_row_total);
+    free(pf->temp_cooccur);
+    free(pf->temp_row_total);
+    free(pf->slot_hist);
+    free(pf->slot_hist_head);
+    free(pf->slot_hist_count);
+    free(pf->pending);
+    pf->cross_cooccur   = NULL;
+    pf->cross_row_total = NULL;
+    pf->temp_cooccur    = NULL;
+    pf->temp_row_total  = NULL;
+    pf->slot_hist       = NULL;
+    pf->slot_hist_head  = NULL;
+    pf->slot_hist_count = NULL;
+    pf->pending         = NULL;
+    pthread_mutex_unlock(&pf->mu);
+    pthread_mutex_destroy(&pf->mu);
+    free(pf);
+}
+
+void tripi_stream_routing_prefetch_reset(TriPiRoutingPrefetcher *pf) {
+    if (!pf) return;
+    pthread_mutex_lock(&pf->mu);
+    size_t fan = (size_t)pf->cfg.max_cooccur_per_expert;
+    size_t cross_elems = pf->cross_rows * fan;
+    size_t temp_elems  = pf->temp_rows * fan;
+    size_t sl_pairs    = (size_t)pf->cfg.max_slots * (size_t)pf->cfg.n_layers;
+    size_t hist_elems  = sl_pairs * (size_t)pf->cfg.history_window;
+    size_t pend_elems  = (size_t)pf->cfg.n_layers * TRIPI_ROUTING_PREFETCH_MAX_PENDING;
+
+    memset(pf->cross_cooccur, 0, cross_elems * sizeof(RpCooccurSlot));
+    for (size_t i = 0u; i < cross_elems; i++) pf->cross_cooccur[i].expert_id = -1;
+    memset(pf->cross_row_total, 0, pf->cross_rows * sizeof(uint32_t));
+
+    memset(pf->temp_cooccur, 0, temp_elems * sizeof(RpCooccurSlot));
+    for (size_t i = 0u; i < temp_elems; i++) pf->temp_cooccur[i].expert_id = -1;
+    memset(pf->temp_row_total, 0, pf->temp_rows * sizeof(uint32_t));
+
+    memset(pf->slot_hist, 0, hist_elems * sizeof(RpHistEntry));
+    memset(pf->slot_hist_head, 0, sl_pairs * sizeof(int32_t));
+    memset(pf->slot_hist_count, 0, sl_pairs * sizeof(int32_t));
+    memset(pf->pending, 0, pend_elems * sizeof(RpPendingEntry));
+
+    pf->routes_observed         = 0u;
+    pf->proposals_evaluated     = 0u;
+    pf->prefetches_proposed     = 0u;
+    pf->prefetches_useful       = 0u;
+    pf->prefetches_wasted       = 0u;
+    pf->demand_stalls           = 0u;
+    pf->demand_stall_ns         = 0u;
+    pf->demand_reads_total      = 0u;
+    pf->demand_guard_deferrals  = 0u;
+    pf->cache_pollution_events  = 0u;
+    pf->waste_gate_suppressions = 0u;
+    pf->deduplicated_skips      = 0u;
+    pf->waste_gate_skip_counter = 0u;
+    pthread_mutex_unlock(&pf->mu);
+}
+
+void tripi_stream_routing_prefetch_reset_slot(TriPiRoutingPrefetcher *pf, int32_t slot_id) {
+    if (!pf) return;
+    pthread_mutex_lock(&pf->mu);
+    if (slot_id >= 0 && slot_id < pf->cfg.max_slots) {
+        size_t base = (size_t)slot_id * (size_t)pf->cfg.n_layers;
+        size_t hw   = (size_t)pf->cfg.history_window;
+        memset(pf->slot_hist + base * hw, 0,
+               (size_t)pf->cfg.n_layers * hw * sizeof(RpHistEntry));
+        memset(pf->slot_hist_head + base, 0, (size_t)pf->cfg.n_layers * sizeof(int32_t));
+        memset(pf->slot_hist_count + base, 0, (size_t)pf->cfg.n_layers * sizeof(int32_t));
+    }
+    pthread_mutex_unlock(&pf->mu);
+}
+
+static void rp_update_table_edge(
+    RpCooccurSlot *table,
+    uint32_t *row_totals,
+    size_t row_idx,
+    int32_t fanout,
+    uint32_t decay_thresh,
+    int32_t dst_expert
+) {
+    RpCooccurSlot *row = table + row_idx * (size_t)fanout;
+    if (row_totals[row_idx] >= decay_thresh) {
+        uint32_t new_tot = 0u;
+        for (int32_t j = 0; j < fanout; j++) {
+            if (row[j].expert_id >= 0) {
+                row[j].count = (uint16_t)(row[j].count >> 1);
+                if (row[j].count == 0u) row[j].expert_id = -1;
+                else new_tot += row[j].count;
+            }
+        }
+        row_totals[row_idx] = new_tot;
+    }
+
+    int32_t free_idx = -1;
+    int32_t min_idx  = 0;
+    uint16_t min_cnt = 0xFFFFu;
+    for (int32_t j = 0; j < fanout; j++) {
+        if (row[j].expert_id == (int16_t)dst_expert) {
+            if (row[j].count < 0xFFFEu) row[j].count++;
+            row_totals[row_idx]++;
+            return;
+        }
+        if (row[j].expert_id < 0 && free_idx < 0) free_idx = j;
+        if (row[j].count < min_cnt) {
+            min_cnt = row[j].count;
+            min_idx = j;
+        }
+    }
+
+    int32_t dst = (free_idx >= 0) ? free_idx : min_idx;
+    if (free_idx < 0 && row_totals[row_idx] >= row[dst].count) {
+        row_totals[row_idx] -= row[dst].count;
+    }
+    row[dst].expert_id = (int16_t)dst_expert;
+    row[dst].count = 1u;
+    row_totals[row_idx]++;
+}
+
+static int rp_consume_pending_locked(TriPiRoutingPrefetcher *pf, int32_t layer, int32_t expert_id) {
+    if (layer < 0 || layer >= pf->cfg.n_layers) return 0;
+    RpPendingEntry *plist = pf->pending + (size_t)layer * TRIPI_ROUTING_PREFETCH_MAX_PENDING;
+    for (int i = 0; i < TRIPI_ROUTING_PREFETCH_MAX_PENDING; i++) {
+        if (plist[i].active && plist[i].expert_id == expert_id) {
+            plist[i].active = 0u;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int rp_is_pending_locked(const TriPiRoutingPrefetcher *pf, int32_t layer, int32_t expert_id) {
+    if (layer < 0 || layer >= pf->cfg.n_layers) return 0;
+    const RpPendingEntry *plist = pf->pending + (size_t)layer * TRIPI_ROUTING_PREFETCH_MAX_PENDING;
+    for (int i = 0; i < TRIPI_ROUTING_PREFETCH_MAX_PENDING; i++) {
+        if (plist[i].active && plist[i].expert_id == expert_id) return 1;
+    }
+    return 0;
+}
+
+static int rp_add_pending_locked(TriPiRoutingPrefetcher *pf, int32_t layer, int32_t expert_id) {
+    if (layer < 0 || layer >= pf->cfg.n_layers) return 0;
+    RpPendingEntry *plist = pf->pending + (size_t)layer * TRIPI_ROUTING_PREFETCH_MAX_PENDING;
+    int free_idx = -1;
+    for (int i = 0; i < TRIPI_ROUTING_PREFETCH_MAX_PENDING; i++) {
+        if (plist[i].active && plist[i].expert_id == expert_id) return 0;
+        if (!plist[i].active && free_idx < 0) free_idx = i;
+    }
+    if (free_idx < 0) return 0;
+    plist[free_idx].expert_id = expert_id;
+    plist[free_idx].active = 1u;
+    return 1;
+}
+
+void tripi_stream_routing_prefetch_observe(
+    TriPiRoutingPrefetcher *pf,
+    int32_t slot_id,
+    int32_t layer,
+    const int32_t *expert_ids,
+    int32_t top_k
+) {
+    if (!pf || !expert_ids || top_k <= 0) return;
+    pthread_mutex_lock(&pf->mu);
+    if (!pf->cfg.enabled) {
+        pthread_mutex_unlock(&pf->mu);
+        return;
+    }
+    if (slot_id < 0 || slot_id >= pf->cfg.max_slots ||
+        layer < 0 || layer >= pf->cfg.n_layers) {
+        pthread_mutex_unlock(&pf->mu);
+        return;
+    }
+
+    int32_t k = (top_k > TRIPI_ROUTING_PREFETCH_MAX_TOPK) ? TRIPI_ROUTING_PREFETCH_MAX_TOPK : top_k;
+    pf->routes_observed++;
+
+    /* Resolve any pending prefetches matched by this actual route as useful. */
+    for (int32_t i = 0; i < k; i++) {
+        int32_t e = expert_ids[i];
+        if (e < 0 || e >= pf->cfg.n_experts) continue;
+        if (rp_consume_pending_locked(pf, layer, e)) {
+            pf->prefetches_useful++;
+        }
+    }
+
+    size_t sl_idx = (size_t)slot_id * (size_t)pf->cfg.n_layers + (size_t)layer;
+    size_t hw     = (size_t)pf->cfg.history_window;
+    int32_t fan   = pf->cfg.max_cooccur_per_expert;
+
+    /* 1. Update temporal co-occurrence from slot's previous step at this same layer. */
+    if (pf->slot_hist_count[sl_idx] > 0) {
+        int32_t prev_pos = (pf->slot_hist_head[sl_idx] + pf->cfg.history_window - 1) %
+                           pf->cfg.history_window;
+        const RpHistEntry *prev = &pf->slot_hist[sl_idx * hw + (size_t)prev_pos];
+        for (int32_t pi = 0; pi < prev->k; pi++) {
+            int32_t pe = (int32_t)prev->ids[pi];
+            if (pe < 0 || pe >= pf->cfg.n_experts) continue;
+            size_t row_idx = (size_t)layer * (size_t)pf->cfg.n_experts + (size_t)pe;
+            for (int32_t ci = 0; ci < k; ci++) {
+                int32_t ce = expert_ids[ci];
+                if (ce < 0 || ce >= pf->cfg.n_experts) continue;
+                rp_update_table_edge(
+                    pf->temp_cooccur, pf->temp_row_total, row_idx, fan,
+                    pf->cfg.decay_interval, ce
+                );
+            }
+        }
+    }
+
+    /* 2. Update cross-layer co-occurrence from slot's most recent observation at (layer - 1). */
+    if (layer > 0) {
+        size_t prev_sl_idx = (size_t)slot_id * (size_t)pf->cfg.n_layers + (size_t)(layer - 1);
+        if (pf->slot_hist_count[prev_sl_idx] > 0) {
+            int32_t prev_pos = (pf->slot_hist_head[prev_sl_idx] + pf->cfg.history_window - 1) %
+                               pf->cfg.history_window;
+            const RpHistEntry *prev_l = &pf->slot_hist[prev_sl_idx * hw + (size_t)prev_pos];
+            for (int32_t pi = 0; pi < prev_l->k; pi++) {
+                int32_t pe = (int32_t)prev_l->ids[pi];
+                if (pe < 0 || pe >= pf->cfg.n_experts) continue;
+                size_t row_idx = (size_t)(layer - 1) * (size_t)pf->cfg.n_experts + (size_t)pe;
+                for (int32_t ci = 0; ci < k; ci++) {
+                    int32_t ce = expert_ids[ci];
+                    if (ce < 0 || ce >= pf->cfg.n_experts) continue;
+                    rp_update_table_edge(
+                        pf->cross_cooccur, pf->cross_row_total, row_idx, fan,
+                        pf->cfg.decay_interval, ce
+                    );
+                }
+            }
+        }
+    }
+
+    /* 3. Append sanitized expert IDs into bounded per-(slot, layer) ring buffer. */
+    int32_t head = pf->slot_hist_head[sl_idx];
+    RpHistEntry *dst = &pf->slot_hist[sl_idx * hw + (size_t)head];
+    int16_t valid_k = 0;
+    for (int32_t i = 0; i < k; i++) {
+        int32_t e = expert_ids[i];
+        if (e >= 0 && e < pf->cfg.n_experts) {
+            dst->ids[valid_k++] = (int16_t)e;
+        }
+    }
+    dst->k = valid_k;
+    pf->slot_hist_head[sl_idx] = (head + 1) % pf->cfg.history_window;
+    if (pf->slot_hist_count[sl_idx] < pf->cfg.history_window) {
+        pf->slot_hist_count[sl_idx]++;
+    }
+
+    pthread_mutex_unlock(&pf->mu);
+}
+
+int tripi_stream_routing_prefetch_propose(
+    TriPiRoutingPrefetcher *pf,
+    int32_t target_layer,
+    const int32_t *slot_ids,
+    int32_t n_slots,
+    int32_t demand_pending,
+    int32_t demand_inflight,
+    int32_t prefetch_inflight,
+    TriPiStreamResidentFn is_resident_fn,
+    const void *res_ctx,
+    TriPiRoutingPrefetchCandidate *out_cands,
+    int32_t max_out
+) {
+    if (!pf || !slot_ids || n_slots <= 0 || !out_cands || max_out <= 0) return 0;
+
+    pthread_mutex_lock(&pf->mu);
+    if (!pf->cfg.enabled) {
+        pthread_mutex_unlock(&pf->mu);
+        return 0;
+    }
+    if (target_layer < 0 || target_layer >= pf->cfg.n_layers) {
+        pthread_mutex_unlock(&pf->mu);
+        return 0;
+    }
+
+    pf->proposals_evaluated++;
+
+    /* Demand-starvation guard: never consume queue capacity needed for demand reads. */
+    if (demand_pending > 0 || demand_inflight < 0 || prefetch_inflight < 0) {
+        pf->demand_guard_deferrals++;
+        pthread_mutex_unlock(&pf->mu);
+        return 0;
+    }
+    int32_t pf_qd_ceiling = pf->cfg.total_qd - pf->cfg.demand_headroom_qd;
+    if (pf_qd_ceiling <= 0 ||
+        demand_inflight + prefetch_inflight >= pf_qd_ceiling ||
+        prefetch_inflight >= pf->cfg.max_inflight_prefetch) {
+        pf->demand_guard_deferrals++;
+        pthread_mutex_unlock(&pf->mu);
+        return 0;
+    }
+
+    int32_t avail_qd = pf_qd_ceiling - (demand_inflight + prefetch_inflight);
+    int32_t avail_pf = pf->cfg.max_inflight_prefetch - prefetch_inflight;
+    int32_t budget   = max_out;
+    if (pf->cfg.max_candidates_per_call < budget) budget = pf->cfg.max_candidates_per_call;
+    if (avail_qd < budget) budget = avail_qd;
+    if (avail_pf < budget) budget = avail_pf;
+    if (budget <= 0) {
+        pf->demand_guard_deferrals++;
+        pthread_mutex_unlock(&pf->mu);
+        return 0;
+    }
+
+    /* Waste-ratio circuit breaker to curb cache pollution on unpredictable routing. */
+    uint64_t resolved = pf->prefetches_useful + pf->prefetches_wasted;
+    if (resolved >= 16u) {
+        double wr = (double)pf->prefetches_wasted / (double)resolved;
+        if (wr > pf->cfg.max_waste_ratio) {
+            pf->waste_gate_skip_counter++;
+            if ((pf->waste_gate_skip_counter % pf->cfg.reprobe_interval) != 0u) {
+                pf->waste_gate_suppressions++;
+                pthread_mutex_unlock(&pf->mu);
+                return 0;
+            }
+            budget = 1; /* Single bounded re-probe candidate */
+        }
+    }
+
+    const int32_t NE = pf->cfg.n_experts;
+    const int32_t fan = pf->cfg.max_cooccur_per_expert;
+    const size_t  hw  = (size_t)pf->cfg.history_window;
+
+    float   batch_score[RP_MAX_EXPERTS];
+    int32_t support_cnt[RP_MAX_EXPERTS];
+    memset(batch_score, 0, (size_t)NE * sizeof(float));
+    memset(support_cnt, 0, (size_t)NE * sizeof(int32_t));
+
+    for (int32_t si = 0; si < n_slots; si++) {
+        int32_t sid = slot_ids[si];
+        if (sid < 0 || sid >= pf->cfg.max_slots) continue;
+
+        float slot_sc[RP_MAX_EXPERTS];
+        memset(slot_sc, 0, (size_t)NE * sizeof(float));
+
+        /* Signal A: cross-layer co-occurrence from (target_layer - 1) -> target_layer */
+        if (target_layer > 0) {
+            size_t prev_sl = (size_t)sid * (size_t)pf->cfg.n_layers + (size_t)(target_layer - 1);
+            if (pf->slot_hist_count[prev_sl] > 0) {
+                int32_t prev_pos = (pf->slot_hist_head[prev_sl] + pf->cfg.history_window - 1) %
+                                   pf->cfg.history_window;
+                const RpHistEntry *prev_l = &pf->slot_hist[prev_sl * hw + (size_t)prev_pos];
+                for (int32_t pi = 0; pi < prev_l->k; pi++) {
+                    int32_t pe = (int32_t)prev_l->ids[pi];
+                    if (pe < 0 || pe >= NE) continue;
+                    size_t ridx = (size_t)(target_layer - 1) * (size_t)NE + (size_t)pe;
+                    uint32_t rtot = pf->cross_row_total[ridx];
+                    if (rtot == 0u) continue;
+                    const RpCooccurSlot *row = pf->cross_cooccur + ridx * (size_t)fan;
+                    for (int32_t j = 0; j < fan; j++) {
+                        if (row[j].expert_id < 0 || row[j].expert_id >= NE || row[j].count == 0u) {
+                            continue;
+                        }
+                        float p = ((float)row[j].count * (float)(prev_l->k > 0 ? prev_l->k : 1)) /
+                                  (float)rtot;
+                        if (p > 0.95f) p = 0.95f;
+                        int32_t ne = (int32_t)row[j].expert_id;
+                        slot_sc[ne] = 1.0f - (1.0f - slot_sc[ne]) * (1.0f - p);
+                    }
+                }
+            }
+        }
+
+        /* Signal B: temporal co-occurrence & recency from slot's history at target_layer */
+        size_t cur_sl = (size_t)sid * (size_t)pf->cfg.n_layers + (size_t)target_layer;
+        int32_t hcnt = pf->slot_hist_count[cur_sl];
+        if (hcnt > 0) {
+            int32_t last_pos = (pf->slot_hist_head[cur_sl] + pf->cfg.history_window - 1) %
+                               pf->cfg.history_window;
+            const RpHistEntry *last_e = &pf->slot_hist[cur_sl * hw + (size_t)last_pos];
+            for (int32_t pi = 0; pi < last_e->k; pi++) {
+                int32_t pe = (int32_t)last_e->ids[pi];
+                if (pe < 0 || pe >= NE) continue;
+                size_t ridx = (size_t)target_layer * (size_t)NE + (size_t)pe;
+                uint32_t rtot = pf->temp_row_total[ridx];
+                if (rtot == 0u) continue;
+                const RpCooccurSlot *row = pf->temp_cooccur + ridx * (size_t)fan;
+                for (int32_t j = 0; j < fan; j++) {
+                    if (row[j].expert_id < 0 || row[j].expert_id >= NE || row[j].count == 0u) {
+                        continue;
+                    }
+                    float p = ((float)row[j].count * (float)(last_e->k > 0 ? last_e->k : 1)) /
+                              (float)rtot;
+                    if (p > 0.90f) p = 0.90f;
+                    int32_t ne = (int32_t)row[j].expert_id;
+                    slot_sc[ne] = 1.0f - (1.0f - slot_sc[ne]) * (1.0f - p);
+                }
+            }
+        }
+
+        for (int32_t e = 0; e < NE; e++) {
+            if (slot_sc[e] > 0.0f) {
+                batch_score[e] = 1.0f - (1.0f - batch_score[e]) * (1.0f - slot_sc[e]);
+                support_cnt[e]++;
+            }
+        }
+    }
+
+    int32_t emitted = 0;
+    const float min_conf = (float)pf->cfg.min_confidence;
+
+    while (emitted < budget) {
+        int32_t best_e = -1;
+        float   best_s = -1.0f;
+        int32_t best_sup = -1;
+
+        for (int32_t e = 0; e < NE; e++) {
+            if (batch_score[e] < min_conf) continue;
+            if (best_e < 0 ||
+                batch_score[e] > best_s ||
+                (batch_score[e] == best_s && support_cnt[e] > best_sup)) {
+                best_e = e;
+                best_s = batch_score[e];
+                best_sup = support_cnt[e];
+            }
+        }
+        if (best_e < 0) break;
+        batch_score[best_e] = -1.0f; /* consumed */
+
+        if ((is_resident_fn && is_resident_fn(res_ctx, target_layer, best_e)) ||
+            rp_is_pending_locked(pf, target_layer, best_e)) {
+            pf->deduplicated_skips++;
+            continue;
+        }
+        if (!rp_add_pending_locked(pf, target_layer, best_e)) {
+            break;
+        }
+
+        out_cands[emitted].target_layer  = target_layer;
+        out_cands[emitted].expert_id     = best_e;
+        out_cands[emitted].score         = best_s;
+        out_cands[emitted].support_slots = best_sup;
+        emitted++;
+        pf->prefetches_proposed++;
+    }
+
+    pthread_mutex_unlock(&pf->mu);
+    return emitted;
+}
+
+void tripi_stream_routing_prefetch_record_demand(
+    TriPiRoutingPrefetcher *pf,
+    int32_t layer,
+    int32_t expert_id,
+    int was_stall,
+    uint64_t stall_ns
+) {
+    if (!pf) return;
+    pthread_mutex_lock(&pf->mu);
+    pf->demand_reads_total++;
+    if (was_stall) {
+        pf->demand_stalls++;
+        pf->demand_stall_ns += stall_ns;
+    }
+    if (layer >= 0 && layer < pf->cfg.n_layers &&
+        expert_id >= 0 && expert_id < pf->cfg.n_experts) {
+        if (rp_consume_pending_locked(pf, layer, expert_id)) {
+            pf->prefetches_useful++;
+        }
+    }
+    pthread_mutex_unlock(&pf->mu);
+}
+
+void tripi_stream_routing_prefetch_record_eviction(
+    TriPiRoutingPrefetcher *pf,
+    int32_t layer,
+    int32_t expert_id,
+    int displaced_hot_entry
+) {
+    if (!pf) return;
+    pthread_mutex_lock(&pf->mu);
+    if (layer >= 0 && layer < pf->cfg.n_layers &&
+        expert_id >= 0 && expert_id < pf->cfg.n_experts) {
+        if (rp_consume_pending_locked(pf, layer, expert_id)) {
+            pf->prefetches_wasted++;
+            if (displaced_hot_entry) {
+                pf->cache_pollution_events++;
+            }
+        }
+    }
+    pthread_mutex_unlock(&pf->mu);
+}
+
+int tripi_stream_routing_prefetch_flush_unused(
+    TriPiRoutingPrefetcher *pf,
+    int32_t layer,
+    int count_as_pollution
+) {
+    if (!pf) return 0;
+    pthread_mutex_lock(&pf->mu);
+    int flushed = 0;
+    if (layer >= 0 && layer < pf->cfg.n_layers) {
+        RpPendingEntry *plist = pf->pending + (size_t)layer * TRIPI_ROUTING_PREFETCH_MAX_PENDING;
+        for (int i = 0; i < TRIPI_ROUTING_PREFETCH_MAX_PENDING; i++) {
+            if (plist[i].active) {
+                plist[i].active = 0u;
+                pf->prefetches_wasted++;
+                if (count_as_pollution) {
+                    pf->cache_pollution_events++;
+                }
+                flushed++;
+            }
+        }
+    }
+    pthread_mutex_unlock(&pf->mu);
+    return flushed;
+}
+
+void tripi_stream_routing_prefetch_get_stats(
+    const TriPiRoutingPrefetcher *pf,
+    TriPiRoutingPrefetchStats *out
+) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!pf) return;
+
+    pthread_mutex_lock((pthread_mutex_t *)&pf->mu);
+    out->enabled                 = pf->cfg.enabled;
+    out->routes_observed         = pf->routes_observed;
+    out->proposals_evaluated     = pf->proposals_evaluated;
+    out->prefetches_proposed     = pf->prefetches_proposed;
+    out->prefetches_useful       = pf->prefetches_useful;
+    out->prefetches_wasted       = pf->prefetches_wasted;
+    out->demand_stalls           = pf->demand_stalls;
+    out->demand_stall_ns         = pf->demand_stall_ns;
+    out->demand_reads_total      = pf->demand_reads_total;
+    out->demand_guard_deferrals  = pf->demand_guard_deferrals;
+    out->cache_pollution_events  = pf->cache_pollution_events;
+    out->waste_gate_suppressions = pf->waste_gate_suppressions;
+    out->deduplicated_skips      = pf->deduplicated_skips;
+    uint64_t tot = pf->prefetches_useful + pf->prefetches_wasted;
+    out->useful_ratio            = (tot > 0u) ? ((double)pf->prefetches_useful / (double)tot) : 0.0;
+    out->waste_ratio             = (tot > 0u) ? ((double)pf->prefetches_wasted / (double)tot) : 0.0;
+    pthread_mutex_unlock((pthread_mutex_t *)&pf->mu);
 }

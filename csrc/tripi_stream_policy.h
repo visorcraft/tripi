@@ -244,6 +244,144 @@ void tripi_stream_policy_recommend_ple(
     TriPiPlePolicyDecision *out
 );
 
+// ============================================================================
+// X4 Opt-In Routing-History Expert Prefetch Predictor (default OFF)
+//
+// Tracks bounded per-layer and per-slot recent expert co-occurrence history to
+// propose bounded prefetch candidates across active batch slots without
+// starving foreground demand reads. All telemetry lives outside TriPiStreamStats
+// so sizeof(TriPiStreamStats) == 312 remains strictly ABI-frozen.
+// ============================================================================
+
+#define TRIPI_ROUTING_PREFETCH_MAX_SLOTS   16
+#define TRIPI_ROUTING_PREFETCH_MAX_HIST    32
+#define TRIPI_ROUTING_PREFETCH_MAX_FANOUT  16
+#define TRIPI_ROUTING_PREFETCH_MAX_TOPK    16
+#define TRIPI_ROUTING_PREFETCH_MAX_CANDS   16
+#define TRIPI_ROUTING_PREFETCH_MAX_PENDING 64
+
+typedef struct {
+    int32_t  enabled;                 // 0 = OFF (default, opt-in), 1 = ON
+    int32_t  n_layers;                // Model layers (1..256)
+    int32_t  n_experts;               // Experts per layer (1..1024)
+    int32_t  max_slots;               // Concurrent batch slots (1..TRIPI_ROUTING_PREFETCH_MAX_SLOTS)
+    int32_t  history_window;          // Bounded recent steps per (slot, layer) (default 8, max 32)
+    int32_t  max_cooccur_per_expert;  // Bounded fanout per expert (default 8, max 16)
+    int32_t  max_candidates_per_call; // Max prefetches proposed per call (default 4, max 16)
+    int32_t  max_inflight_prefetch;   // Max concurrent in-flight prefetches (default 4)
+    int32_t  total_qd;                // Total NVMe I/O queue depth (default 16)
+    int32_t  demand_headroom_qd;      // Queue slots strictly reserved for demand reads (default 4)
+    double   min_confidence;          // Minimum score in [0, 1] to propose (default 0.35)
+    double   max_waste_ratio;         // Circuit breaker ceiling in [0, 1] (default 0.60)
+    uint32_t decay_interval;          // Count threshold for periodic halving (default 128)
+    uint32_t reprobe_interval;        // Re-probe cadence when waste-gated (default 32)
+    uint32_t expert_bytes;            // Aligned bytes per expert (informational)
+} TriPiRoutingPrefetchConfig;
+
+typedef struct {
+    int32_t target_layer;
+    int32_t expert_id;
+    float   score;                    // Aggregated co-occurrence / recency score in [0, 1]
+    int32_t support_slots;            // Number of active slots supporting this candidate
+} TriPiRoutingPrefetchCandidate;
+
+// Standalone telemetry (kept outside ABI-frozen 312-byte TriPiStreamStats)
+typedef struct {
+    int32_t  enabled;
+    uint64_t routes_observed;
+    uint64_t proposals_evaluated;
+    uint64_t prefetches_proposed;
+    uint64_t prefetches_useful;
+    uint64_t prefetches_wasted;
+    uint64_t demand_stalls;
+    uint64_t demand_stall_ns;
+    uint64_t demand_reads_total;
+    uint64_t demand_guard_deferrals;
+    uint64_t cache_pollution_events;
+    uint64_t waste_gate_suppressions;
+    uint64_t deduplicated_skips;
+    double   useful_ratio;
+    double   waste_ratio;
+} TriPiRoutingPrefetchStats;
+
+typedef struct TriPiRoutingPrefetcher TriPiRoutingPrefetcher;
+
+// Populate safe defaults (enabled = 0, strictly opt-in).
+void tripi_stream_routing_prefetch_config_default(
+    TriPiRoutingPrefetchConfig *cfg,
+    int32_t n_layers,
+    int32_t n_experts,
+    int32_t max_slots
+);
+
+// Apply opt-in environment overrides (TRIPI_STREAM_ROUTING_PREFETCH, etc.).
+void tripi_stream_routing_prefetch_apply_env(TriPiRoutingPrefetchConfig *cfg);
+
+// Lifecycle (thread-safe across slots and I/O completion callbacks).
+TriPiRoutingPrefetcher *tripi_stream_routing_prefetch_create(
+    const TriPiRoutingPrefetchConfig *cfg
+);
+void tripi_stream_routing_prefetch_destroy(TriPiRoutingPrefetcher *pf);
+void tripi_stream_routing_prefetch_reset(TriPiRoutingPrefetcher *pf);
+void tripi_stream_routing_prefetch_reset_slot(TriPiRoutingPrefetcher *pf, int32_t slot_id);
+
+// Record actual routed experts for (slot_id, layer). Resolves matching pending
+// prefetches as useful and updates bounded cross-layer and temporal co-occurrence.
+void tripi_stream_routing_prefetch_observe(
+    TriPiRoutingPrefetcher *pf,
+    int32_t slot_id,
+    int32_t layer,
+    const int32_t *expert_ids,
+    int32_t top_k
+);
+
+// Propose bounded prefetch candidates for target_layer across active slots.
+// Returns 0 immediately when disabled (default OFF) or when demand_pending > 0
+// or queue headroom would starve foreground demand reads.
+int tripi_stream_routing_prefetch_propose(
+    TriPiRoutingPrefetcher *pf,
+    int32_t target_layer,
+    const int32_t *slot_ids,
+    int32_t n_slots,
+    int32_t demand_pending,
+    int32_t demand_inflight,
+    int32_t prefetch_inflight,
+    TriPiStreamResidentFn is_resident_fn,
+    const void *res_ctx,
+    TriPiRoutingPrefetchCandidate *out_cands,
+    int32_t max_out
+);
+
+// Record a foreground demand read (and optional I/O stall) for telemetry & pending hit resolution.
+void tripi_stream_routing_prefetch_record_demand(
+    TriPiRoutingPrefetcher *pf,
+    int32_t layer,
+    int32_t expert_id,
+    int was_stall,
+    uint64_t stall_ns
+);
+
+// Record eviction/expiry of an unused prefetched expert (and whether it displaced a hot entry).
+void tripi_stream_routing_prefetch_record_eviction(
+    TriPiRoutingPrefetcher *pf,
+    int32_t layer,
+    int32_t expert_id,
+    int displaced_hot_entry
+);
+
+// Expire all remaining pending prefetches for a layer as wasted (optional pollution count).
+int tripi_stream_routing_prefetch_flush_unused(
+    TriPiRoutingPrefetcher *pf,
+    int32_t layer,
+    int count_as_pollution
+);
+
+// Thread-safe telemetry snapshot.
+void tripi_stream_routing_prefetch_get_stats(
+    const TriPiRoutingPrefetcher *pf,
+    TriPiRoutingPrefetchStats *out
+);
+
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC visibility pop
 #endif
