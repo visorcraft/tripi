@@ -1,0 +1,166 @@
+// tripi_inference.proto - Versioned gRPC service contract for TriPi (Wave 6 Task H6).
+//
+// Mirrors authenticated HTTP/1.1 service operations (/v1/chat/completions,
+// /v1/embeddings, /health, /ready), carrying authentication metadata, tenant
+// identity, request IDs, monotonic deadlines (grpc-timeout), cancellation, and
+// canonical backpressure / error mapping.
+//
+// Standard gRPC metadata headers propagated by tools/grpc_gateway/gateway.py:
+//   - authorization      : "Bearer <token>"
+//   - x-api-key          : "<token>" (canonical equivalent; conflicting values rejected)
+//   - x-tenant-id        : optional explicit tenant selector (verified in scoped auth mode)
+//   - x-request-id       : bounded [A-Za-z0-9._-]{1,64} correlation ID echoed on responses
+//   - grpc-timeout       : RFC/gRPC deadline (e.g. "5000m", "30S") forwarded to backend
+//
+// Canonical HTTP -> gRPC status mapping:
+//   200 -> OK (0)
+//   400 -> INVALID_ARGUMENT (3)
+//   401 -> UNAUTHENTICATED (16)
+//   403 -> PERMISSION_DENIED (7)
+//   404 -> NOT_FOUND (5)
+//   408 -> DEADLINE_EXCEEDED (4)
+//   409 -> ABORTED (10)
+//   413 -> INVALID_ARGUMENT (3)
+//   429 -> RESOURCE_EXHAUSTED (8)  (+ retry-after metadata)
+//   500 -> INTERNAL (13)
+//   503 -> UNAVAILABLE (14)        (+ retry-after metadata during DRAINING/saturation)
+//   client cancel -> CANCELLED (1)
+
+syntax = "proto3";
+
+package tripi.inference.v1;
+
+option go_package = "github.com/visorcraft/tripi/proto/tripi/inference/v1;inferencev1";
+
+service TriPiInferenceService {
+  // Non-streaming chat/text completion routed through tripi-server /v1/chat/completions.
+  rpc Generate(GenerateRequest) returns (GenerateResponse);
+
+  // Server-streaming completion bridging tripi-server SSE deltas with immediate
+  // upstream cancellation on client abort or deadline expiration.
+  rpc GenerateStream(GenerateRequest) returns (stream GenerateStreamChunk);
+
+  // Static or contextual embeddings routed through tripi-server /v1/embeddings.
+  rpc Embed(EmbedRequest) returns (EmbedResponse);
+
+  // Public liveness probe mirroring GET /health.
+  rpc Health(HealthRequest) returns (HealthResponse);
+
+  // Readiness probe mirroring GET /ready (UNAVAILABLE when STARTING/DRAINING/STOPPING).
+  rpc Ready(ReadyRequest) returns (ReadyResponse);
+}
+
+message ChatMessage {
+  string role = 1;         // "system", "user", "assistant", "tool"
+  string content = 2;
+  string name = 3;         // optional speaker / tool name
+  string tool_call_id = 4; // optional tool result correlation ID
+}
+
+message SamplingOptions {
+  uint32 max_tokens = 1;
+  float temperature = 2;
+  float top_p = 3;
+  uint32 top_k = 4;
+  float min_p = 5;
+  float presence_penalty = 6;
+  float frequency_penalty = 7;
+  uint64 seed = 8;
+  bool has_seed = 9;
+  repeated string stop = 10;
+}
+
+message SchedulingOptions {
+  // Priority class ("interactive", "normal", "batch").
+  string priority = 1;
+  // Bounded queue wait timeout in milliseconds (clamped by effective gRPC deadline).
+  uint32 queue_timeout_ms = 2;
+  // Optional conversation identifier for tenant-scoped sessions.
+  string conversation_id = 3;
+}
+
+message GenerateRequest {
+  string model = 1;
+  repeated ChatMessage messages = 2;
+  SamplingOptions sampling = 3;
+  SchedulingOptions scheduling = 4;
+  // Optional correlation override (also accepted via x-request-id metadata).
+  string request_id = 5;
+}
+
+message ToolCall {
+  string id = 1;
+  string name = 2;
+  string arguments_json = 3;
+}
+
+message UsageStats {
+  uint32 prompt_tokens = 1;
+  uint32 completion_tokens = 2;
+  uint32 total_tokens = 3;
+  uint32 cached_prompt_tokens = 4;
+}
+
+message GenerateResponse {
+  string id = 1;
+  string model = 2;
+  string request_id = 3;
+  string content = 4;
+  string reasoning_content = 5;
+  repeated ToolCall tool_calls = 6;
+  string finish_reason = 7; // "stop", "length", "tool_calls", "cancelled"
+  UsageStats usage = 8;
+}
+
+message GenerateStreamChunk {
+  string id = 1;
+  string model = 2;
+  string request_id = 3;
+  uint32 sequence = 4;
+  string delta_content = 5;
+  string delta_reasoning = 6;
+  repeated ToolCall delta_tool_calls = 7;
+  string finish_reason = 8; // empty until final chunk
+  UsageStats usage = 9;     // populated on terminal chunk when available
+  bool is_final = 10;
+}
+
+message EmbedRequest {
+  string model = 1;
+  repeated string inputs = 2;
+  string encoding_format = 3; // "float" (default) or "base64"
+  uint32 dimensions = 4;      // optional Matryoshka truncation (0 = full model dim)
+  string request_id = 5;
+}
+
+message EmbeddingVector {
+  uint32 index = 1;
+  repeated float values = 2;
+  string base64_values = 3;
+}
+
+message EmbedResponse {
+  string model = 1;
+  string role = 2; // "static" or "contextual"
+  string request_id = 3;
+  repeated EmbeddingVector data = 4;
+  UsageStats usage = 5;
+}
+
+message HealthRequest {}
+
+message HealthResponse {
+  string status = 1;  // "ok"
+  string version = 2;
+  string state = 3;   // "STARTING", "READY", "DRAINING", "STOPPING"
+}
+
+message ReadyRequest {}
+
+message ReadyResponse {
+  bool ready = 1;
+  string state = 2;
+  uint32 loaded_models = 3;
+  uint32 configured_models = 4;
+  string detail = 5;
+}

@@ -1,0 +1,1062 @@
+/*
+ * test_upload_unit.c - Host ASan+UBSan+LSan and TSan unit suite for H7
+ *                      (Streaming Authenticated Upload Sink: csrc/tripi_upload.{h,c}).
+ *
+ * Covers:
+ *   1. Route body-limit isolation (small JSON routes strictly capped vs upload routes)
+ *   2. Pre-flight authorization (401/403/503), declared-size ceiling (413), and
+ *      atomic disk-quota reservation (507) BEFORE payload ingestion
+ *   3. Path-traversal & opaque server-generated temp/final filename immunity
+ *   4. Fixed Content-Length and RFC 9112 chunked Transfer-Encoding streaming,
+ *      1-byte splits, trailers, SHA-256 verification & mismatch rejection
+ *   5. Multi-GB logical (5 GiB > UINT32_MAX) AND 256 MiB real disk streaming check
+ *      proving O(1) bounded RSS (< 1 MiB heap/RSS delta)
+ *   6. ENOSPC disk exhaustion, free-space floor, monotonic deadline timeout (408),
+ *      and partial-data / disconnect abort cleanup (zero incomplete objects visible)
+ *   7. Restart orphan temp-file sweep (deleting stale .part while preserving active)
+ *   8. Namespace isolation (MODEL_BLOB vs PRIVATE_ARTIFACT), tenant isolation,
+ *      blob deduplication, pin protection (409), and TTL expiry
+ *   9. Concurrent 8-thread TSan upload, abort, quota, lookup, sweep & delete stress
+ */
+#define _GNU_SOURCE
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "tripi_upload.h"
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        return 1; \
+    } \
+} while (0)
+
+/* ============================================================================
+ * Recursive /tmp Cleanup & RSS Measurement Helpers
+ * ============================================================================ */
+
+static void rm_rf(const char *path) {
+    struct stat sb;
+    if (lstat(path, &sb) != 0) return;
+    if (S_ISDIR(sb.st_mode)) {
+        DIR *dp = opendir(path);
+        if (dp) {
+            struct dirent *de;
+            while ((de = readdir(dp)) != NULL) {
+                if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+                char child[1024];
+                int n = snprintf(child, sizeof(child), "%s/%s", path, de->d_name);
+                if (n > 0 && (size_t)n < sizeof(child)) rm_rf(child);
+            }
+            closedir(dp);
+        }
+        (void)rmdir(path);
+    } else {
+        (void)unlink(path);
+    }
+}
+
+static size_t count_dir_entries(const char *dir) {
+    DIR *dp = opendir(dir);
+    if (!dp) return 0u;
+    size_t cnt = 0u;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        cnt++;
+    }
+    closedir(dp);
+    return cnt;
+}
+
+/* Stack-only /proc/self/statm reader (zero heap allocations so RSS measurement
+ * never perturbs ASan/glibc allocators). */
+static uint64_t read_self_rss_bytes(void) {
+    int fd = open("/proc/self/statm", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0u;
+    char buf[128];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1u);
+    close(fd);
+    if (n <= 0) return 0u;
+    buf[n] = '\0';
+    char *p = buf;
+    (void)strtoull(p, &p, 10); /* VmSize */
+    unsigned long long resident = strtoull(p, NULL, 10);
+    long ps = sysconf(_SC_PAGESIZE);
+    return (uint64_t)resident * (uint64_t)(ps > 0 ? ps : 4096L);
+}
+
+static TriPiAuthPrincipal make_scoped_principal(const char *tenant, TriPiAuthScopes scopes) {
+    TriPiAuthPrincipal p;
+    memset(&p, 0, sizeof(p));
+    p.mode = TRIPI_AUTH_MODE_SCOPED;
+    p.authenticated = true;
+    p.scopes = scopes;
+    if (tenant) (void)snprintf(p.tenant_id, sizeof(p.tenant_id), "%s", tenant);
+    return p;
+}
+
+typedef struct {
+    double   now_sec;
+    uint64_t fake_disk_free;
+    bool     use_fake_disk_free;
+    int      fail_after_offset_enabled;
+    uint64_t fail_after_offset;
+    int      fail_errno;
+    bool     logical_sink_mode;
+    uint64_t logical_bytes_seen;
+} MockHooksCtx;
+
+static double mock_clock(void *ctx) {
+    return ((MockHooksCtx *)ctx)->now_sec;
+}
+
+static int mock_disk_free(const char *dir, uint64_t *out_avail, void *ctx) {
+    (void)dir;
+    MockHooksCtx *m = (MockHooksCtx *)ctx;
+    if (m->use_fake_disk_free) {
+        *out_avail = m->fake_disk_free;
+        return 0;
+    }
+    *out_avail = 1024ULL * 1024ULL * 1024ULL * 1024ULL;
+    return 0;
+}
+
+static int mock_on_flush(uint64_t offset, size_t len, void *ctx) {
+    MockHooksCtx *m = (MockHooksCtx *)ctx;
+    if (m->fail_after_offset_enabled && offset >= m->fail_after_offset) {
+        return m->fail_errno;
+    }
+    if (m->logical_sink_mode) {
+        m->logical_bytes_seen += (uint64_t)len;
+        return -1; /* skip physical write while keeping full streaming SHA-256 + buffer + quota */
+    }
+    return 0;
+}
+
+/* ============================================================================
+ * 1. Route Classification & Small JSON Path Caps
+ * ============================================================================ */
+
+static int test_route_caps(const char *root) {
+    TriPiUploadConfig cfg;
+    tripi_upload_config_default(&cfg, root);
+    cfg.ns_policy[TRIPI_UPLOAD_NS_MODEL_BLOB].max_object_bytes = 8ULL << 30;
+    cfg.ns_policy[TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT].max_object_bytes = 256ULL << 20;
+
+    TriPiUploadError err = TRIPI_UPLOAD_OK;
+    TriPiUploadStore *st = tripi_upload_store_create(&cfg, &err, NULL, 0u);
+    CHECK(st != NULL && err == TRIPI_UPLOAD_OK);
+
+    const uint64_t small_cap = 32ULL << 20;
+    TriPiUploadNamespace ns = TRIPI_UPLOAD_NS_MODEL_BLOB;
+    bool is_up = true;
+
+    CHECK(tripi_upload_route_body_limit(st, "POST", "/v1/chat/completions", small_cap, &ns, &is_up) == small_cap);
+    CHECK(!is_up);
+    CHECK(tripi_upload_route_body_limit(st, "POST", "/api/chat", small_cap, &ns, &is_up) == small_cap);
+    CHECK(!is_up);
+    CHECK(tripi_upload_route_body_limit(st, "GET", "/v1/files", small_cap, &ns, &is_up) == small_cap);
+    CHECK(!is_up);
+    CHECK(tripi_upload_route_body_limit(st, "POST", "/api/blobs/", small_cap, &ns, &is_up) == small_cap);
+    CHECK(!is_up);
+
+    CHECK(tripi_upload_route_body_limit(st, "POST", "/api/blobs/sha256:abcd", small_cap, &ns, &is_up) == (8ULL << 30));
+    CHECK(is_up && ns == TRIPI_UPLOAD_NS_MODEL_BLOB);
+    CHECK(tripi_upload_route_body_limit(st, "PUT", "/api/blobs/sha256:abcd", small_cap, &ns, &is_up) == (8ULL << 30));
+    CHECK(is_up && ns == TRIPI_UPLOAD_NS_MODEL_BLOB);
+    CHECK(tripi_upload_route_body_limit(st, "POST", "/v1/files", small_cap, &ns, &is_up) == (256ULL << 20));
+    CHECK(is_up && ns == TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT);
+
+    tripi_upload_store_destroy(st);
+    printf("  [PASS] test_route_caps\n");
+    return 0;
+}
+
+/* ============================================================================
+ * 2. Pre-Flight Auth (401/403/503), Declared Size (413) & Quota (507)
+ * ============================================================================ */
+
+static int test_preflight_rejections(const char *root) {
+    char sub[512];
+    snprintf(sub, sizeof(sub), "%s/preflight", root);
+
+    TriPiUploadConfig cfg;
+    tripi_upload_config_default(&cfg, sub);
+    cfg.admin_enabled = false;
+    cfg.global_quota_bytes = 200000u;
+    cfg.ns_policy[TRIPI_UPLOAD_NS_MODEL_BLOB].max_object_bytes = 150000u;
+    cfg.ns_policy[TRIPI_UPLOAD_NS_MODEL_BLOB].quota_bytes = 180000u;
+    cfg.ns_policy[TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT].max_object_bytes = 100000u;
+    cfg.ns_policy[TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT].quota_bytes = 150000u;
+    cfg.ns_policy[TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT].per_tenant_quota_bytes = 80000u;
+
+    TriPiUploadStore *st = tripi_upload_store_create(&cfg, NULL, NULL, 0u);
+    CHECK(st != NULL);
+
+    TriPiAuthPrincipal admin = make_scoped_principal("ops", TRIPI_AUTH_SCOPE_ADMIN | TRIPI_AUTH_SCOPE_INFERENCE);
+    TriPiAuthPrincipal user  = make_scoped_principal("tenantA", TRIPI_AUTH_SCOPE_INFERENCE);
+    TriPiAuthPrincipal metrics_only = make_scoped_principal("tenantA", TRIPI_AUTH_SCOPE_METRICS);
+    TriPiAuthPrincipal unauth;
+    memset(&unauth, 0, sizeof(unauth));
+    unauth.mode = TRIPI_AUTH_MODE_SCOPED;
+    unauth.authenticated = false;
+    TriPiAuthPrincipal legacy_key;
+    memset(&legacy_key, 0, sizeof(legacy_key));
+    legacy_key.mode = TRIPI_AUTH_MODE_LEGACY_KEY;
+    legacy_key.authenticated = true;
+
+    TriPiUploadRequest req;
+    memset(&req, 0, sizeof(req));
+    req.ns = TRIPI_UPLOAD_NS_MODEL_BLOB;
+    req.framing = TRIPI_UPLOAD_FRAMING_FIXED;
+    req.declared_size = 1024u;
+
+    TriPiUploadSession *sess = NULL;
+    char ebuf[160];
+
+    /* Admin disabled -> 503 */
+    req.principal = &admin;
+    TriPiUploadError rc = tripi_upload_begin(st, &req, &sess, ebuf, sizeof(ebuf));
+    CHECK(rc == TRIPI_UPLOAD_ERR_BUSY && tripi_upload_error_http_status(rc) == 503 && sess == NULL);
+    tripi_upload_store_destroy(st);
+
+    /* Re-create with admin_enabled = true */
+    cfg.admin_enabled = true;
+    st = tripi_upload_store_create(&cfg, NULL, NULL, 0u);
+    CHECK(st != NULL);
+
+    /* 401 unauthenticated */
+    req.principal = NULL;
+    rc = tripi_upload_begin(st, &req, &sess, ebuf, sizeof(ebuf));
+    CHECK(rc == TRIPI_UPLOAD_ERR_UNAUTHENTICATED && tripi_upload_error_http_status(rc) == 401);
+
+    req.principal = &unauth;
+    rc = tripi_upload_begin(st, &req, &sess, ebuf, sizeof(ebuf));
+    CHECK(rc == TRIPI_UPLOAD_ERR_UNAUTHENTICATED && tripi_upload_error_http_status(rc) == 401);
+
+    /* 403 non-admin scoped user AND legacy api-key on MODEL_BLOB */
+    req.principal = &user;
+    rc = tripi_upload_begin(st, &req, &sess, ebuf, sizeof(ebuf));
+    CHECK(rc == TRIPI_UPLOAD_ERR_FORBIDDEN && tripi_upload_error_http_status(rc) == 403);
+
+    req.principal = &legacy_key;
+    rc = tripi_upload_begin(st, &req, &sess, ebuf, sizeof(ebuf));
+    CHECK(rc == TRIPI_UPLOAD_ERR_FORBIDDEN && tripi_upload_error_http_status(rc) == 403);
+
+    /* 403 metrics-only scope on PRIVATE_ARTIFACT */
+    req.ns = TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT;
+    req.principal = &metrics_only;
+    rc = tripi_upload_begin(st, &req, &sess, ebuf, sizeof(ebuf));
+    CHECK(rc == TRIPI_UPLOAD_ERR_FORBIDDEN && tripi_upload_error_http_status(rc) == 403);
+
+    /* 413 declared size exceeds namespace max_object_bytes */
+    req.principal = &user;
+    req.declared_size = 100001u;
+    rc = tripi_upload_begin(st, &req, &sess, ebuf, sizeof(ebuf));
+    CHECK(rc == TRIPI_UPLOAD_ERR_TOO_LARGE && tripi_upload_error_http_status(rc) == 413);
+
+    /* 507 declared size exceeds per-tenant quota (80000) */
+    req.declared_size = 80001u;
+    rc = tripi_upload_begin(st, &req, &sess, ebuf, sizeof(ebuf));
+    CHECK(rc == TRIPI_UPLOAD_ERR_QUOTA_EXCEEDED && tripi_upload_error_http_status(rc) == 507);
+
+    /* Verify zero temp files & zero reserved bytes after all preflight rejections */
+    TriPiUploadStoreStats stats;
+    tripi_upload_store_get_stats(st, &stats);
+    CHECK(stats.global_reserved_bytes == 0u && stats.active_uploads == 0u);
+    CHECK(stats.total_preflight_rejects == 7u);
+    char tmpdir[600];
+    snprintf(tmpdir, sizeof(tmpdir), "%s/blobs/.tmp", sub);
+    CHECK(count_dir_entries(tmpdir) == 0u);
+    snprintf(tmpdir, sizeof(tmpdir), "%s/artifacts/.tmp", sub);
+    CHECK(count_dir_entries(tmpdir) == 0u);
+
+    tripi_upload_store_destroy(st);
+    printf("  [PASS] test_preflight_rejections\n");
+    return 0;
+}
+
+/* ============================================================================
+ * 3. Path-Traversal Filename Immunity & Opaque Server Paths
+ * ============================================================================ */
+
+static int test_filename_traversal_immunity(const char *root) {
+    char sub[512];
+    snprintf(sub, sizeof(sub), "%s/traversal", root);
+    TriPiUploadConfig cfg;
+    tripi_upload_config_default(&cfg, sub);
+    cfg.sync_on_commit = false;
+    TriPiUploadStore *st = tripi_upload_store_create(&cfg, NULL, NULL, 0u);
+    CHECK(st != NULL);
+
+    static const char *const kBadNames[] = {
+        "", ".", "..", "../etc/passwd", "../../shadow", "dir/file.txt",
+        "dir\\file.txt", ".hidden", "a..b.txt", "C:evil.bin", "file%2e%2e.bin",
+        "file%2fslash", "file%5cback", "bad\x01ctrl", "bad\r\nline",
+        " leading", "trailing ", "quote\"bad", "pipe|bad"
+    };
+    char san[256];
+    for (size_t i = 0u; i < sizeof(kBadNames) / sizeof(kBadNames[0]); i++) {
+        CHECK(tripi_upload_validate_filename(kBadNames[i], strlen(kBadNames[i]),
+                                             san, sizeof(san)) == TRIPI_UPLOAD_ERR_INVALID_ARG);
+    }
+    /* Embedded NUL inside buffer */
+    const char nul_name[8] = { 'g', 'o', 'o', '\0', 'd', '.', 't', 'x' };
+    CHECK(tripi_upload_validate_filename(nul_name, sizeof(nul_name),
+                                         san, sizeof(san)) == TRIPI_UPLOAD_ERR_INVALID_ARG);
+
+    /* Overlong name (> 255) */
+    char long_name[260];
+    memset(long_name, 'a', 256);
+    long_name[256] = '\0';
+    CHECK(tripi_upload_validate_filename(long_name, 256u, san, sizeof(san)) == TRIPI_UPLOAD_ERR_INVALID_ARG);
+
+    /* Valid filename must be stored ONLY as metadata, NEVER in temp or final path */
+    TriPiAuthPrincipal user = make_scoped_principal("tenantA", TRIPI_AUTH_SCOPE_INFERENCE);
+    TriPiUploadRequest req;
+    memset(&req, 0, sizeof(req));
+    req.ns = TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT;
+    req.framing = TRIPI_UPLOAD_FRAMING_FIXED;
+    req.principal = &user;
+    req.declared_size = 5u;
+    req.client_filename = "secret_client_report.json";
+    req.content_type = "application/json";
+
+    TriPiUploadSession *s = NULL;
+    CHECK(tripi_upload_begin(st, &req, &s, NULL, 0u) == TRIPI_UPLOAD_OK);
+    CHECK(strstr(tripi_upload_session_tmp_path(s), "secret_client_report") == NULL);
+    CHECK(tripi_upload_write_chunk(s, "hello", 5u, NULL, 0u) == TRIPI_UPLOAD_OK);
+    TriPiUploadObject obj;
+    CHECK(tripi_upload_commit(s, &obj, NULL, 0u) == TRIPI_UPLOAD_OK);
+    CHECK(strcmp(obj.sanitized_filename, "secret_client_report.json") == 0);
+    CHECK(strstr(obj.final_path, "secret_client_report") == NULL);
+    CHECK(strstr(obj.final_path, "tenantA") == NULL); /* tenant dir is hashed, never raw */
+    CHECK(strncmp(obj.object_id, "file_", 5u) == 0);
+    tripi_upload_session_destroy(s);
+
+    tripi_upload_store_destroy(st);
+    printf("  [PASS] test_filename_traversal_immunity\n");
+    return 0;
+}
+
+/* ============================================================================
+ * 4. Fixed + Chunked Streaming, Digest Mismatch & Truncation Rejection
+ * ============================================================================ */
+
+static int test_streaming_and_digest_checks(const char *root) {
+    char sub[512];
+    snprintf(sub, sizeof(sub), "%s/stream", root);
+    TriPiUploadConfig cfg;
+    tripi_upload_config_default(&cfg, sub);
+    cfg.admin_enabled = true;
+    cfg.sync_on_commit = true;
+    TriPiUploadStore *st = tripi_upload_store_create(&cfg, NULL, NULL, 0u);
+    CHECK(st != NULL);
+
+    TriPiAuthPrincipal admin = make_scoped_principal("ops", TRIPI_AUTH_SCOPE_ADMIN);
+    const char *payload = "The quick brown fox jumps over the lazy dog - TriPi H7 upload test!";
+    size_t plen = strlen(payload);
+    char expected_hex[TRIPI_SHA256_HEX];
+    tripi_sha256_bytes_hex(payload, plen, expected_hex);
+    char prefixed_hex[80];
+    snprintf(prefixed_hex, sizeof(prefixed_hex), "sha256:%s", expected_hex);
+
+    /* 4a. Fixed upload with sha256:<hex> match */
+    TriPiUploadRequest req;
+    memset(&req, 0, sizeof(req));
+    req.ns = TRIPI_UPLOAD_NS_MODEL_BLOB;
+    req.framing = TRIPI_UPLOAD_FRAMING_FIXED;
+    req.principal = &admin;
+    req.declared_size = plen;
+    req.expected_sha256 = prefixed_hex;
+
+    TriPiUploadSession *s = NULL;
+    CHECK(tripi_upload_begin(st, &req, &s, NULL, 0u) == TRIPI_UPLOAD_OK);
+    CHECK(tripi_upload_write_chunk(s, payload, 17u, NULL, 0u) == TRIPI_UPLOAD_OK);
+    CHECK(tripi_upload_write_chunk(s, payload + 17u, plen - 17u, NULL, 0u) == TRIPI_UPLOAD_OK);
+    TriPiUploadObject obj;
+    CHECK(tripi_upload_commit(s, &obj, NULL, 0u) == TRIPI_UPLOAD_OK);
+    CHECK(strcmp(obj.sha256_hex, expected_hex) == 0);
+    CHECK(obj.size_bytes == plen);
+    CHECK(!obj.deduplicated);
+    tripi_upload_session_destroy(s);
+
+    /* Verify on-disk published bytes match exact payload */
+    int fd = open(obj.final_path, O_RDONLY);
+    CHECK(fd >= 0);
+    char rbuf[256];
+    ssize_t rn = read(fd, rbuf, sizeof(rbuf));
+    close(fd);
+    CHECK(rn == (ssize_t)plen && memcmp(rbuf, payload, plen) == 0);
+
+    /* 4b. SHA-256 digest mismatch -> rejected, temp file deleted, destination NOT published */
+    char wrong_hex[TRIPI_SHA256_HEX];
+    memcpy(wrong_hex, expected_hex, sizeof(wrong_hex));
+    wrong_hex[0] = (wrong_hex[0] == 'a') ? 'b' : 'a';
+    TriPiAuthPrincipal user = make_scoped_principal("tenantA", TRIPI_AUTH_SCOPE_INFERENCE);
+    memset(&req, 0, sizeof(req));
+    req.ns = TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT;
+    req.framing = TRIPI_UPLOAD_FRAMING_FIXED;
+    req.principal = &user;
+    req.declared_size = plen;
+    req.expected_sha256 = wrong_hex;
+    CHECK(tripi_upload_begin(st, &req, &s, NULL, 0u) == TRIPI_UPLOAD_OK);
+    char tmp_copy[TRIPI_UPLOAD_MAX_PATH_LEN];
+    snprintf(tmp_copy, sizeof(tmp_copy), "%s", tripi_upload_session_tmp_path(s));
+    CHECK(tripi_upload_write_chunk(s, payload, plen, NULL, 0u) == TRIPI_UPLOAD_OK);
+    CHECK(tripi_upload_commit(s, &obj, NULL, 0u) == TRIPI_UPLOAD_ERR_DIGEST_MISMATCH);
+    struct stat sb;
+    CHECK(stat(tmp_copy, &sb) != 0 && errno == ENOENT); /* temp unconditionally deleted */
+    tripi_upload_session_destroy(s);
+
+    /* 4c. Truncated fixed upload -> SIZE_MISMATCH, temp deleted, quota released */
+    req.expected_sha256 = NULL;
+    CHECK(tripi_upload_begin(st, &req, &s, NULL, 0u) == TRIPI_UPLOAD_OK);
+    snprintf(tmp_copy, sizeof(tmp_copy), "%s", tripi_upload_session_tmp_path(s));
+    CHECK(tripi_upload_write_chunk(s, payload, plen - 5u, NULL, 0u) == TRIPI_UPLOAD_OK);
+    CHECK(tripi_upload_commit(s, &obj, NULL, 0u) == TRIPI_UPLOAD_ERR_SIZE_MISMATCH);
+    CHECK(stat(tmp_copy, &sb) != 0 && errno == ENOENT);
+    tripi_upload_session_destroy(s);
+
+    /* 4d. RFC 9112 chunked upload fed 1 byte at a time with chunk-ext & benign trailer */
+    const char *wire =
+        "5;ext=1\r\nHello\r\n"
+        "7;q=\"a\\b\"\r\n, TriPi\r\n"
+        "0\r\n"
+        "X-Checksum-Note: ok\r\n"
+        "\r\n";
+    char chunked_hex[TRIPI_SHA256_HEX];
+    tripi_sha256_bytes_hex("Hello, TriPi", 12u, chunked_hex);
+
+    memset(&req, 0, sizeof(req));
+    req.ns = TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT;
+    req.framing = TRIPI_UPLOAD_FRAMING_CHUNKED;
+    req.principal = &user;
+    req.expected_sha256 = chunked_hex;
+    CHECK(tripi_upload_begin(st, &req, &s, NULL, 0u) == TRIPI_UPLOAD_OK);
+    size_t wlen = strlen(wire);
+    TriPiUploadChunkResult cr = TRIPI_UPLOAD_CHUNK_NEED_DATA;
+    for (size_t i = 0u; i < wlen; i++) {
+        size_t cons = 0u;
+        TriPiUploadError cerr = TRIPI_UPLOAD_OK;
+        cr = tripi_upload_feed_chunked(s, (const uint8_t *)wire + i, 1u, &cons, &cerr, NULL, 0u);
+        CHECK(cons == 1u && cerr == TRIPI_UPLOAD_OK);
+        if (i + 1u < wlen) CHECK(cr == TRIPI_UPLOAD_CHUNK_NEED_DATA);
+    }
+    CHECK(cr == TRIPI_UPLOAD_CHUNK_COMPLETE);
+    CHECK(tripi_upload_commit(s, &obj, NULL, 0u) == TRIPI_UPLOAD_OK);
+    CHECK(obj.size_bytes == 12u && strcmp(obj.sha256_hex, chunked_hex) == 0);
+    tripi_upload_session_destroy(s);
+
+    /* 4e. Forbidden security trailer rejected & cleaned up */
+    const char *bad_trailer = "3\r\nabc\r\n0\r\nAuthorization: Bearer evil\r\n\r\n";
+    req.expected_sha256 = NULL;
+    CHECK(tripi_upload_begin(st, &req, &s, NULL, 0u) == TRIPI_UPLOAD_OK);
+    snprintf(tmp_copy, sizeof(tmp_copy), "%s", tripi_upload_session_tmp_path(s));
+    size_t cons = 0u;
+    TriPiUploadError cerr = TRIPI_UPLOAD_OK;
+    cr = tripi_upload_feed_chunked(s, (const uint8_t *)bad_trailer, strlen(bad_trailer),
+                                   &cons, &cerr, NULL, 0u);
+    CHECK(cr == TRIPI_UPLOAD_CHUNK_ERROR && cerr == TRIPI_UPLOAD_ERR_FORBIDDEN_TRAILER);
+    CHECK(stat(tmp_copy, &sb) != 0 && errno == ENOENT);
+    tripi_upload_session_destroy(s);
+
+    /* 4f. Zero-byte fixed upload */
+    char empty_hex[TRIPI_SHA256_HEX];
+    tripi_sha256_bytes_hex("", 0u, empty_hex);
+    memset(&req, 0, sizeof(req));
+    req.ns = TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT;
+    req.framing = TRIPI_UPLOAD_FRAMING_FIXED;
+    req.principal = &user;
+    req.declared_size = 0u;
+    req.expected_sha256 = empty_hex;
+    CHECK(tripi_upload_begin(st, &req, &s, NULL, 0u) == TRIPI_UPLOAD_OK);
+    CHECK(tripi_upload_commit(s, &obj, NULL, 0u) == TRIPI_UPLOAD_OK);
+    CHECK(obj.size_bytes == 0u && strcmp(obj.sha256_hex, empty_hex) == 0);
+    tripi_upload_session_destroy(s);
+
+    TriPiUploadStoreStats stats;
+    tripi_upload_store_get_stats(st, &stats);
+    CHECK(stats.global_reserved_bytes == 0u && stats.active_uploads == 0u);
+    CHECK(stats.global_used_bytes == plen + 12u);
+
+    tripi_upload_store_destroy(st);
+    printf("  [PASS] test_streaming_and_digest_checks\n");
+    return 0;
+}
+
+/* ============================================================================
+ * 5. Multi-GB Logical (5 GiB) + Real 256 MiB Bounded-RSS Streaming Check
+ * ============================================================================ */
+
+static int test_bounded_rss_and_multi_gb(const char *root) {
+    char sub[512];
+    snprintf(sub, sizeof(sub), "%s/big", root);
+
+    /* 5a. Real disk-backed streaming of 256 MiB (64 MiB under TSan for runtime budget)
+     * verifying O(1) bounded RSS (< 1 MiB delta across the entire upload). */
+#if defined(__SANITIZE_THREAD__)
+    const uint64_t real_bytes = 64ULL * 1024ULL * 1024ULL;
+#else
+    const uint64_t real_bytes = 256ULL * 1024ULL * 1024ULL;
+#endif
+
+    TriPiUploadConfig cfg;
+    tripi_upload_config_default(&cfg, sub);
+    cfg.admin_enabled = true;
+    cfg.sync_on_commit = false;
+    TriPiUploadStore *st = tripi_upload_store_create(&cfg, NULL, NULL, 0u);
+    CHECK(st != NULL);
+
+    TriPiAuthPrincipal admin = make_scoped_principal("ops", TRIPI_AUTH_SCOPE_ADMIN);
+    TriPiUploadRequest req;
+    memset(&req, 0, sizeof(req));
+    req.ns = TRIPI_UPLOAD_NS_MODEL_BLOB;
+    req.framing = TRIPI_UPLOAD_FRAMING_FIXED;
+    req.principal = &admin;
+    req.declared_size = real_bytes;
+
+    /* Reusable 64 KiB caller pattern buffer (allocated once before baseline RSS). */
+    uint8_t *chunk_buf = (uint8_t *)malloc(TRIPI_UPLOAD_WRITE_BUF_BYTES);
+    CHECK(chunk_buf != NULL);
+    for (size_t i = 0u; i < TRIPI_UPLOAD_WRITE_BUF_BYTES; i++) {
+        chunk_buf[i] = (uint8_t)((i * 31u + 7u) & 0xFFu);
+    }
+
+    TriPiUploadSession *s = NULL;
+    CHECK(tripi_upload_begin(st, &req, &s, NULL, 0u) == TRIPI_UPLOAD_OK);
+
+    /* Warm one write to settle page faults, then measure RSS delta across the stream. */
+    CHECK(tripi_upload_write_chunk(s, chunk_buf, TRIPI_UPLOAD_WRITE_BUF_BYTES, NULL, 0u) == TRIPI_UPLOAD_OK);
+    uint64_t rss_before = read_self_rss_bytes();
+    uint64_t rss_peak = rss_before;
+
+    uint64_t sent = TRIPI_UPLOAD_WRITE_BUF_BYTES;
+    while (sent < real_bytes) {
+        size_t step = TRIPI_UPLOAD_WRITE_BUF_BYTES;
+        if (real_bytes - sent < step) step = (size_t)(real_bytes - sent);
+        CHECK(tripi_upload_write_chunk(s, chunk_buf, step, NULL, 0u) == TRIPI_UPLOAD_OK);
+        sent += step;
+        if ((sent % (32ULL * 1024ULL * 1024ULL)) == 0u) {
+            uint64_t cur = read_self_rss_bytes();
+            if (cur > rss_peak) rss_peak = cur;
+        }
+    }
+    uint64_t rss_after = read_self_rss_bytes();
+    if (rss_after > rss_peak) rss_peak = rss_after;
+    uint64_t rss_delta = (rss_peak > rss_before) ? (rss_peak - rss_before) : 0u;
+    /* Strict O(1) RSS proof across 64..256 MiB streaming (< 1 MiB delta)! */
+    CHECK(rss_delta < (1024ULL * 1024ULL));
+
+    TriPiUploadObject obj;
+    CHECK(tripi_upload_commit(s, &obj, NULL, 0u) == TRIPI_UPLOAD_OK);
+    tripi_upload_session_destroy(s);
+
+    struct stat sb;
+    CHECK(stat(obj.final_path, &sb) == 0 && (uint64_t)sb.st_size == real_bytes);
+
+    /* Delete immediately to reclaim /tmp space */
+    CHECK(tripi_upload_delete_object(st, TRIPI_UPLOAD_NS_MODEL_BLOB, &admin,
+                                     obj.object_id, NULL, 0u) == TRIPI_UPLOAD_OK);
+    tripi_upload_store_destroy(st);
+
+    /* 5b. Multi-GB 64-bit arithmetic & quota check (> UINT32_MAX: 5 GiB declared & chunked) */
+    MockHooksCtx mctx;
+    memset(&mctx, 0, sizeof(mctx));
+    mctx.now_sec = 100.0;
+    mctx.logical_sink_mode = true;
+
+    tripi_upload_config_default(&cfg, sub);
+    cfg.admin_enabled = true;
+    cfg.sync_on_commit = false;
+    cfg.global_quota_bytes = 8ULL << 30;
+    cfg.ns_policy[TRIPI_UPLOAD_NS_MODEL_BLOB].max_object_bytes = 6ULL << 30;
+    cfg.ns_policy[TRIPI_UPLOAD_NS_MODEL_BLOB].quota_bytes = 8ULL << 30;
+    cfg.hooks.clock_fn = mock_clock;
+    cfg.hooks.on_flush_fn = mock_on_flush;
+    cfg.hooks.ctx = &mctx;
+
+    st = tripi_upload_store_create(&cfg, NULL, NULL, 0u);
+    CHECK(st != NULL);
+
+    const uint64_t five_gib = 5ULL * 1024ULL * 1024ULL * 1024ULL;
+    const uint64_t seven_gib = 7ULL * 1024ULL * 1024ULL * 1024ULL;
+
+    /* 7 GiB > 6 GiB limit -> 413 */
+    req.declared_size = seven_gib;
+    CHECK(tripi_upload_begin(st, &req, &s, NULL, 0u) == TRIPI_UPLOAD_ERR_TOO_LARGE);
+
+    /* 5 GiB accepted at preflight; atomic reservation holds exact 5 GiB */
+    req.declared_size = five_gib;
+    CHECK(tripi_upload_begin(st, &req, &s, NULL, 0u) == TRIPI_UPLOAD_OK);
+    TriPiUploadStoreStats stats;
+    tripi_upload_store_get_stats(st, &stats);
+    CHECK(stats.global_reserved_bytes == five_gib);
+
+    /* Second concurrent 5 GiB exceeds 8 GiB global quota -> 507 */
+    TriPiUploadSession *s2 = NULL;
+    CHECK(tripi_upload_begin(st, &req, &s2, NULL, 0u) == TRIPI_UPLOAD_ERR_QUOTA_EXCEEDED);
+
+    /* Stream 2 MiB into the 5 GiB session via logical sink, then abort and verify 5 GiB released */
+    for (int i = 0; i < 32; i++) {
+        CHECK(tripi_upload_write_chunk(s, chunk_buf, TRIPI_UPLOAD_WRITE_BUF_BYTES, NULL, 0u) == TRIPI_UPLOAD_OK);
+    }
+    CHECK(mctx.logical_bytes_seen == 2ULL * 1024ULL * 1024ULL);
+    tripi_upload_abort(s);
+    tripi_upload_session_destroy(s);
+
+    tripi_upload_store_get_stats(st, &stats);
+    CHECK(stats.global_reserved_bytes == 0u && stats.active_uploads == 0u);
+
+    /* Chunked 64-bit hex header declaring 7 GiB chunk ("1c0000000\r\n") rejected 413 BEFORE data */
+    memset(&req, 0, sizeof(req));
+    req.ns = TRIPI_UPLOAD_NS_MODEL_BLOB;
+    req.framing = TRIPI_UPLOAD_FRAMING_CHUNKED;
+    req.principal = &admin;
+    CHECK(tripi_upload_begin(st, &req, &s, NULL, 0u) == TRIPI_UPLOAD_OK);
+    const char *huge_chunk = "1c0000000\r\n";
+    size_t cons = 0u;
+    TriPiUploadError cerr = TRIPI_UPLOAD_OK;
+    CHECK(tripi_upload_feed_chunked(s, (const uint8_t *)huge_chunk, strlen(huge_chunk),
+                                    &cons, &cerr, NULL, 0u) == TRIPI_UPLOAD_CHUNK_ERROR);
+    CHECK(cerr == TRIPI_UPLOAD_ERR_TOO_LARGE);
+    tripi_upload_session_destroy(s);
+
+    free(chunk_buf);
+    tripi_upload_store_destroy(st);
+    printf("  [PASS] test_bounded_rss_and_multi_gb (real=%" PRIu64 " MiB, rss_delta=%" PRIu64 " KiB)\n",
+           real_bytes >> 20, rss_delta >> 10);
+    return 0;
+}
+
+/* ============================================================================
+ * 6. ENOSPC Disk Exhaustion, Free-Space Floor, Deadline & Abort Cleanup
+ * ============================================================================ */
+
+static int test_disk_full_deadline_and_abort(const char *root) {
+    char sub[512];
+    snprintf(sub, sizeof(sub), "%s/faults", root);
+
+    MockHooksCtx mctx;
+    memset(&mctx, 0, sizeof(mctx));
+    mctx.now_sec = 500.0;
+    mctx.use_fake_disk_free = true;
+    mctx.fake_disk_free = 1000000u;
+
+    TriPiUploadConfig cfg;
+    tripi_upload_config_default(&cfg, sub);
+    cfg.min_free_disk_bytes = 500000u;
+    cfg.sync_on_commit = false;
+    cfg.hooks.clock_fn = mock_clock;
+    cfg.hooks.disk_free_fn = mock_disk_free;
+    cfg.hooks.on_flush_fn = mock_on_flush;
+    cfg.hooks.ctx = &mctx;
+
+    TriPiUploadStore *st = tripi_upload_store_create(&cfg, NULL, NULL, 0u);
+    CHECK(st != NULL);
+
+    TriPiAuthPrincipal user = make_scoped_principal("tenantA", TRIPI_AUTH_SCOPE_INFERENCE);
+    TriPiUploadRequest req;
+    memset(&req, 0, sizeof(req));
+    req.ns = TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT;
+    req.framing = TRIPI_UPLOAD_FRAMING_FIXED;
+    req.principal = &user;
+
+    /* 6a. Free-space floor triggers 507 at preflight */
+    req.declared_size = 600000u; /* 600000 + 500000 floor > 1000000 avail */
+    TriPiUploadSession *s = NULL;
+    CHECK(tripi_upload_begin(st, &req, &s, NULL, 0u) == TRIPI_UPLOAD_ERR_DISK_FULL);
+
+    /* 6b. ENOSPC mid-stream deletes temp file & releases quota */
+    mctx.fake_disk_free = 10000000u;
+    mctx.fail_after_offset_enabled = 1;
+    mctx.fail_after_offset = TRIPI_UPLOAD_WRITE_BUF_BYTES;
+    mctx.fail_errno = ENOSPC;
+
+    req.declared_size = TRIPI_UPLOAD_WRITE_BUF_BYTES * 3u;
+    CHECK(tripi_upload_begin(st, &req, &s, NULL, 0u) == TRIPI_UPLOAD_OK);
+    char tmp_copy[TRIPI_UPLOAD_MAX_PATH_LEN];
+    snprintf(tmp_copy, sizeof(tmp_copy), "%s", tripi_upload_session_tmp_path(s));
+
+    uint8_t *blk = (uint8_t *)calloc(1u, TRIPI_UPLOAD_WRITE_BUF_BYTES);
+    CHECK(blk != NULL);
+    CHECK(tripi_upload_write_chunk(s, blk, TRIPI_UPLOAD_WRITE_BUF_BYTES, NULL, 0u) == TRIPI_UPLOAD_OK);
+    CHECK(tripi_upload_write_chunk(s, blk, TRIPI_UPLOAD_WRITE_BUF_BYTES, NULL, 0u) == TRIPI_UPLOAD_ERR_DISK_FULL);
+    struct stat sb;
+    CHECK(stat(tmp_copy, &sb) != 0 && errno == ENOENT);
+    tripi_upload_session_destroy(s);
+
+    TriPiUploadStoreStats stats;
+    tripi_upload_store_get_stats(st, &stats);
+    CHECK(stats.global_reserved_bytes == 0u && stats.active_uploads == 0u);
+
+    /* 6c. Monotonic deadline expiration mid-stream -> 408 */
+    mctx.fail_after_offset_enabled = 0;
+    req.declared_size = 1024u;
+    req.deadline_ms = 5000u;
+    CHECK(tripi_upload_begin(st, &req, &s, NULL, 0u) == TRIPI_UPLOAD_OK);
+    snprintf(tmp_copy, sizeof(tmp_copy), "%s", tripi_upload_session_tmp_path(s));
+    CHECK(tripi_upload_write_chunk(s, blk, 256u, NULL, 0u) == TRIPI_UPLOAD_OK);
+    mctx.now_sec += 5.5; /* Past 5000 ms deadline */
+    TriPiUploadError rc = tripi_upload_write_chunk(s, blk, 256u, NULL, 0u);
+    CHECK(rc == TRIPI_UPLOAD_ERR_TIMEOUT && tripi_upload_error_http_status(rc) == 408);
+    CHECK(stat(tmp_copy, &sb) != 0 && errno == ENOENT);
+    tripi_upload_session_destroy(s);
+
+    /* 6d. Partial upload + disconnect abort (idempotent double abort) */
+    CHECK(tripi_upload_begin(st, &req, &s, NULL, 0u) == TRIPI_UPLOAD_OK);
+    snprintf(tmp_copy, sizeof(tmp_copy), "%s", tripi_upload_session_tmp_path(s));
+    CHECK(tripi_upload_write_chunk(s, blk, 512u, NULL, 0u) == TRIPI_UPLOAD_OK);
+    tripi_upload_abort(s);
+    tripi_upload_abort(s); /* idempotent */
+    CHECK(stat(tmp_copy, &sb) != 0 && errno == ENOENT);
+    tripi_upload_session_destroy(s);
+
+    tripi_upload_store_get_stats(st, &stats);
+    CHECK(stats.global_reserved_bytes == 0u && stats.global_used_bytes == 0u && stats.active_uploads == 0u);
+
+    free(blk);
+    tripi_upload_store_destroy(st);
+    printf("  [PASS] test_disk_full_deadline_and_abort\n");
+    return 0;
+}
+
+/* ============================================================================
+ * 7. Restart Orphan Temp Sweep
+ * ============================================================================ */
+
+static int test_restart_orphan_sweep(const char *root) {
+    char sub[512];
+    snprintf(sub, sizeof(sub), "%s/orphan", root);
+    TriPiUploadConfig cfg;
+    tripi_upload_config_default(&cfg, sub);
+    cfg.admin_enabled = true;
+    cfg.sync_on_commit = false;
+    TriPiUploadStore *st = tripi_upload_store_create(&cfg, NULL, NULL, 0u);
+    CHECK(st != NULL);
+
+    /* Plant 2 stale crashed .part orphan files (one per namespace) */
+    char p1[600], p2[600];
+    snprintf(p1, sizeof(p1), "%s/blobs/.tmp/up-crashed-1.part", sub);
+    snprintf(p2, sizeof(p2), "%s/artifacts/.tmp/up-crashed-2.part", sub);
+    int fd1 = open(p1, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    int fd2 = open(p2, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    CHECK(fd1 >= 0 && fd2 >= 0);
+    CHECK(write(fd1, "stale1", 6u) == 6);
+    CHECK(write(fd2, "stale22", 7u) == 7);
+    close(fd1);
+    close(fd2);
+
+    /* Start 1 live in-flight upload session */
+    TriPiAuthPrincipal user = make_scoped_principal("tenantA", TRIPI_AUTH_SCOPE_INFERENCE);
+    TriPiUploadRequest req;
+    memset(&req, 0, sizeof(req));
+    req.ns = TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT;
+    req.framing = TRIPI_UPLOAD_FRAMING_FIXED;
+    req.principal = &user;
+    req.declared_size = 4u;
+    TriPiUploadSession *live = NULL;
+    CHECK(tripi_upload_begin(st, &req, &live, NULL, 0u) == TRIPI_UPLOAD_OK);
+    CHECK(tripi_upload_write_chunk(live, "live", 4u, NULL, 0u) == TRIPI_UPLOAD_OK);
+
+    /* Sweep must delete both orphans AND skip the live active temp file */
+    TriPiUploadSweepStats sw;
+    CHECK(tripi_upload_sweep_orphans(st, &sw) == TRIPI_UPLOAD_OK);
+    CHECK(sw.orphans_removed == 2u);
+    CHECK(sw.orphan_bytes_reclaimed == 13u);
+    CHECK(sw.active_skipped == 1u);
+    CHECK(sw.errors == 0u);
+
+    struct stat sb;
+    CHECK(stat(p1, &sb) != 0 && errno == ENOENT);
+    CHECK(stat(p2, &sb) != 0 && errno == ENOENT);
+
+    /* Live session still commits cleanly! */
+    TriPiUploadObject obj;
+    CHECK(tripi_upload_commit(live, &obj, NULL, 0u) == TRIPI_UPLOAD_OK);
+    CHECK(obj.size_bytes == 4u);
+    tripi_upload_session_destroy(live);
+
+    tripi_upload_store_destroy(st);
+    printf("  [PASS] test_restart_orphan_sweep\n");
+    return 0;
+}
+
+/* ============================================================================
+ * 8. Namespace Separation, Tenant Isolation, Dedup, Pin & TTL Expiry
+ * ============================================================================ */
+
+static int test_namespace_isolation_and_policies(const char *root) {
+    char sub[512];
+    snprintf(sub, sizeof(sub), "%s/ns", root);
+
+    MockHooksCtx mctx;
+    memset(&mctx, 0, sizeof(mctx));
+    mctx.now_sec = 1000.0;
+
+    TriPiUploadConfig cfg;
+    tripi_upload_config_default(&cfg, sub);
+    cfg.admin_enabled = true;
+    cfg.sync_on_commit = false;
+    cfg.ns_policy[TRIPI_UPLOAD_NS_MODEL_BLOB].ttl_sec = 0.0;
+    cfg.ns_policy[TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT].ttl_sec = 60.0;
+    cfg.hooks.clock_fn = mock_clock;
+    cfg.hooks.ctx = &mctx;
+
+    TriPiUploadStore *st = tripi_upload_store_create(&cfg, NULL, NULL, 0u);
+    CHECK(st != NULL);
+
+    TriPiAuthPrincipal admin = make_scoped_principal("ops", TRIPI_AUTH_SCOPE_ADMIN);
+    TriPiAuthPrincipal tA    = make_scoped_principal("tenantA", TRIPI_AUTH_SCOPE_INFERENCE);
+    TriPiAuthPrincipal tB    = make_scoped_principal("tenantB", TRIPI_AUTH_SCOPE_INFERENCE);
+
+    /* Upload MODEL_BLOB */
+    TriPiUploadRequest req;
+    memset(&req, 0, sizeof(req));
+    req.ns = TRIPI_UPLOAD_NS_MODEL_BLOB;
+    req.framing = TRIPI_UPLOAD_FRAMING_FIXED;
+    req.principal = &admin;
+    req.declared_size = 10u;
+
+    TriPiUploadSession *s = NULL;
+    TriPiUploadObject blob1, blob_dup, artA;
+    CHECK(tripi_upload_begin(st, &req, &s, NULL, 0u) == TRIPI_UPLOAD_OK);
+    CHECK(tripi_upload_write_chunk(s, "0123456789", 10u, NULL, 0u) == TRIPI_UPLOAD_OK);
+    CHECK(tripi_upload_commit(s, &blob1, NULL, 0u) == TRIPI_UPLOAD_OK);
+    tripi_upload_session_destroy(s);
+
+    /* Duplicate MODEL_BLOB upload deduplicates cleanly without double-counting quota */
+    CHECK(tripi_upload_begin(st, &req, &s, NULL, 0u) == TRIPI_UPLOAD_OK);
+    CHECK(tripi_upload_write_chunk(s, "0123456789", 10u, NULL, 0u) == TRIPI_UPLOAD_OK);
+    CHECK(tripi_upload_commit(s, &blob_dup, NULL, 0u) == TRIPI_UPLOAD_OK);
+    CHECK(blob_dup.deduplicated && strcmp(blob_dup.object_id, blob1.object_id) == 0);
+    tripi_upload_session_destroy(s);
+
+    /* Upload PRIVATE_ARTIFACT for tenantA */
+    memset(&req, 0, sizeof(req));
+    req.ns = TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT;
+    req.framing = TRIPI_UPLOAD_FRAMING_FIXED;
+    req.principal = &tA;
+    req.declared_size = 12u;
+    CHECK(tripi_upload_begin(st, &req, &s, NULL, 0u) == TRIPI_UPLOAD_OK);
+    CHECK(tripi_upload_write_chunk(s, "tenantA-data", 12u, NULL, 0u) == TRIPI_UPLOAD_OK);
+    CHECK(tripi_upload_commit(s, &artA, NULL, 0u) == TRIPI_UPLOAD_OK);
+    tripi_upload_session_destroy(s);
+
+    /* Cross-namespace lookups fail cleanly */
+    CHECK(tripi_upload_lookup_object(st, TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT, &admin,
+                                     blob1.object_id, NULL) == TRIPI_UPLOAD_ERR_NOT_FOUND);
+    CHECK(tripi_upload_lookup_object(st, TRIPI_UPLOAD_NS_MODEL_BLOB, &admin,
+                                     artA.object_id, NULL) == TRIPI_UPLOAD_ERR_NOT_FOUND);
+
+    /* Cross-tenant artifact lookup & delete denied (403) */
+    CHECK(tripi_upload_lookup_object(st, TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT, &tA,
+                                     artA.object_id, NULL) == TRIPI_UPLOAD_OK);
+    CHECK(tripi_upload_lookup_object(st, TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT, &tB,
+                                     artA.object_id, NULL) == TRIPI_UPLOAD_ERR_FORBIDDEN);
+    CHECK(tripi_upload_delete_object(st, TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT, &tB,
+                                     artA.object_id, NULL, 0u) == TRIPI_UPLOAD_ERR_FORBIDDEN);
+
+    /* Pin protection on MODEL_BLOB -> 409 Conflict until unpinned */
+    CHECK(tripi_upload_pin_object(st, TRIPI_UPLOAD_NS_MODEL_BLOB, blob1.object_id) == TRIPI_UPLOAD_OK);
+    CHECK(tripi_upload_delete_object(st, TRIPI_UPLOAD_NS_MODEL_BLOB, &admin,
+                                     blob1.object_id, NULL, 0u) == TRIPI_UPLOAD_ERR_CONFLICT);
+    CHECK(tripi_upload_unpin_object(st, TRIPI_UPLOAD_NS_MODEL_BLOB, blob1.object_id) == TRIPI_UPLOAD_OK);
+
+    /* Advance clock past PRIVATE_ARTIFACT 60s TTL -> expires ONLY artifact, NOT model blob */
+    mctx.now_sec = 1065.0;
+    CHECK(tripi_upload_expire_artifacts(st) == 1u);
+    CHECK(tripi_upload_lookup_object(st, TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT, &tA,
+                                     artA.object_id, NULL) == TRIPI_UPLOAD_ERR_NOT_FOUND);
+    CHECK(tripi_upload_lookup_object(st, TRIPI_UPLOAD_NS_MODEL_BLOB, &admin,
+                                     blob1.object_id, NULL) == TRIPI_UPLOAD_OK);
+
+    TriPiUploadStoreStats stats;
+    tripi_upload_store_get_stats(st, &stats);
+    CHECK(stats.global_used_bytes == 10u);
+    CHECK(stats.ns_used_bytes[TRIPI_UPLOAD_NS_MODEL_BLOB] == 10u);
+    CHECK(stats.ns_used_bytes[TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT] == 0u);
+
+    tripi_upload_store_destroy(st);
+    printf("  [PASS] test_namespace_isolation_and_policies\n");
+    return 0;
+}
+
+/* ============================================================================
+ * 9. Concurrent 8-Thread TSan Stress Test
+ * ============================================================================ */
+
+typedef struct {
+    TriPiUploadStore *store;
+    int               tid;
+    int               failed;
+} StressArg;
+
+static void *stress_worker(void *arg) {
+    StressArg *a = (StressArg *)arg;
+    char tenant_name[32];
+    snprintf(tenant_name, sizeof(tenant_name), "tenant-%d", a->tid % 4);
+
+    TriPiAuthPrincipal admin = make_scoped_principal("ops", TRIPI_AUTH_SCOPE_ADMIN);
+    TriPiAuthPrincipal user  = make_scoped_principal(tenant_name, TRIPI_AUTH_SCOPE_INFERENCE);
+
+    for (int iter = 0; iter < 24; iter++) {
+        char payload[256];
+        int plen = snprintf(payload, sizeof(payload), "worker=%d iter=%d data=%08x",
+                            a->tid, iter, (unsigned)(a->tid * 997 + iter * 31));
+        char hex[TRIPI_SHA256_HEX];
+        tripi_sha256_bytes_hex(payload, (size_t)plen, hex);
+
+        TriPiUploadRequest req;
+        memset(&req, 0, sizeof(req));
+        bool is_blob = ((iter % 3) == 0);
+        bool is_chunked = ((iter % 2) == 1);
+        req.ns = is_blob ? TRIPI_UPLOAD_NS_MODEL_BLOB : TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT;
+        req.framing = is_chunked ? TRIPI_UPLOAD_FRAMING_CHUNKED : TRIPI_UPLOAD_FRAMING_FIXED;
+        req.principal = is_blob ? &admin : &user;
+        req.declared_size = is_chunked ? 0u : (uint64_t)plen;
+        req.expected_sha256 = (iter % 5 == 0) ? NULL : hex;
+
+        TriPiUploadSession *s = NULL;
+        TriPiUploadError rc = tripi_upload_begin(a->store, &req, &s, NULL, 0u);
+        if (rc == TRIPI_UPLOAD_ERR_BUSY || rc == TRIPI_UPLOAD_ERR_QUOTA_EXCEEDED) {
+            continue;
+        }
+        if (rc != TRIPI_UPLOAD_OK || !s) {
+            a->failed = 1;
+            return NULL;
+        }
+
+        if (iter % 7 == 0) {
+            /* Deliberate partial abort */
+            (void)tripi_upload_write_chunk(s, payload, (size_t)plen / 2u, NULL, 0u);
+            tripi_upload_abort(s);
+            tripi_upload_session_destroy(s);
+            continue;
+        }
+
+        if (is_chunked) {
+            char wire[512];
+            int wn = snprintf(wire, sizeof(wire), "%x\r\n%.*s\r\n0\r\n\r\n",
+                              (unsigned)plen, plen, payload);
+            size_t cons = 0u;
+            TriPiUploadError cerr = TRIPI_UPLOAD_OK;
+            TriPiUploadChunkResult cr = tripi_upload_feed_chunked(
+                s, (const uint8_t *)wire, (size_t)wn, &cons, &cerr, NULL, 0u);
+            if (cr != TRIPI_UPLOAD_CHUNK_COMPLETE || cerr != TRIPI_UPLOAD_OK) {
+                tripi_upload_session_destroy(s);
+                a->failed = 1;
+                return NULL;
+            }
+        } else {
+            if (tripi_upload_write_chunk(s, payload, (size_t)plen, NULL, 0u) != TRIPI_UPLOAD_OK) {
+                tripi_upload_session_destroy(s);
+                a->failed = 1;
+                return NULL;
+            }
+        }
+
+        TriPiUploadObject obj;
+        rc = tripi_upload_commit(s, &obj, NULL, 0u);
+        tripi_upload_session_destroy(s);
+        if (rc != TRIPI_UPLOAD_OK) {
+            a->failed = 1;
+            return NULL;
+        }
+
+        if (iter % 6 == 0) {
+            TriPiUploadSweepStats sw;
+            (void)tripi_upload_sweep_orphans(a->store, &sw);
+        }
+
+        if (!is_blob && (iter % 4 == 0)) {
+            (void)tripi_upload_delete_object(a->store, TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT,
+                                             &user, obj.object_id, NULL, 0u);
+        }
+    }
+    return NULL;
+}
+
+static int test_concurrent_tsan_stress(const char *root) {
+    char sub[512];
+    snprintf(sub, sizeof(sub), "%s/tsan", root);
+
+    TriPiUploadConfig cfg;
+    tripi_upload_config_default(&cfg, sub);
+    cfg.admin_enabled = true;
+    cfg.sync_on_commit = false;
+    cfg.max_concurrent_uploads = 16u;
+    cfg.global_quota_bytes = 64ULL << 20;
+    cfg.ns_policy[TRIPI_UPLOAD_NS_MODEL_BLOB].quota_bytes = 32ULL << 20;
+    cfg.ns_policy[TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT].quota_bytes = 32ULL << 20;
+    cfg.ns_policy[TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT].per_tenant_quota_bytes = 16ULL << 20;
+
+    TriPiUploadStore *st = tripi_upload_store_create(&cfg, NULL, NULL, 0u);
+    CHECK(st != NULL);
+
+    pthread_t th[8];
+    StressArg args[8];
+    for (int i = 0; i < 8; i++) {
+        args[i].store = st;
+        args[i].tid = i;
+        args[i].failed = 0;
+        CHECK(pthread_create(&th[i], NULL, stress_worker, &args[i]) == 0);
+    }
+    for (int i = 0; i < 8; i++) {
+        CHECK(pthread_join(th[i], NULL) == 0);
+        CHECK(args[i].failed == 0);
+    }
+
+    TriPiUploadStoreStats stats;
+    tripi_upload_store_get_stats(st, &stats);
+    CHECK(stats.global_reserved_bytes == 0u);
+    CHECK(stats.active_uploads == 0u);
+    CHECK(stats.ns_reserved_bytes[0] == 0u && stats.ns_reserved_bytes[1] == 0u);
+    CHECK(stats.global_used_bytes ==
+          stats.ns_used_bytes[TRIPI_UPLOAD_NS_MODEL_BLOB] +
+          stats.ns_used_bytes[TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT]);
+    CHECK(stats.total_commits > 0u && stats.total_aborts > 0u);
+
+    tripi_upload_store_destroy(st);
+    printf("  [PASS] test_concurrent_tsan_stress (commits=%" PRIu64 ", aborts=%" PRIu64 ")\n",
+           stats.total_commits, stats.total_aborts);
+    return 0;
+}
+
+int main(void) {
+    char root_tmpl[] = "/tmp/tripi_upload_unit.XXXXXX";
+    char *root = mkdtemp(root_tmpl);
+    if (!root) {
+        perror("mkdtemp");
+        return 1;
+    }
+
+    int rc = 0;
+    if (!rc) rc = test_route_caps(root);
+    if (!rc) rc = test_preflight_rejections(root);
+    if (!rc) rc = test_filename_traversal_immunity(root);
+    if (!rc) rc = test_streaming_and_digest_checks(root);
+    if (!rc) rc = test_bounded_rss_and_multi_gb(root);
+    if (!rc) rc = test_disk_full_deadline_and_abort(root);
+    if (!rc) rc = test_restart_orphan_sweep(root);
+    if (!rc) rc = test_namespace_isolation_and_policies(root);
+    if (!rc) rc = test_concurrent_tsan_stress(root);
+
+    rm_rf(root);
+    if (rc == 0) {
+        printf("test_upload_unit: ALL PASS\n");
+    }
+    return rc;
+}
