@@ -111,6 +111,15 @@ struct TriPiSchedReq {
     bool               prefix_hit;
     bool               prefix_saved;
     bool               checked_prefix;
+    uint8_t           *mkkv_v2_blob;
+    size_t             mkkv_v2_len;
+    int32_t            mkkv_pos_offset;
+    int32_t           *literal_hint_ids;
+    int32_t            literal_hint_len;
+    bool               mkkv_injected;
+    int32_t            mkkv_tokens;
+    double             mkkv_dequant_ms;
+    double             mkkv_inject_ms;
     int                pinned_entry_idx; /* >= 0 while holding a checkpoint pin */
     uint64_t           rng_state;
     TriPiStreamDecoder sdec;
@@ -489,6 +498,8 @@ static void req_destroy(TriPiSchedReq *r) {
     if (r->wake_efd >= 0) close(r->wake_efd);
     free(r->prompt_ids);
     free(r->prompt_embeds);
+    free(r->mkkv_v2_blob);
+    free(r->literal_hint_ids);
     for (int i = 0; i < r->n_stops; i++) free(r->stop_copies[i]);
     free(r->stop_copies);
     free(r->stop_ptrs);
@@ -2000,15 +2011,51 @@ static int single_token_cb(int32_t tok_id, const char *piece, size_t len, void *
 }
 
 static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
-    bool can_migrate = (s->info.can_batch && !s->info.has_stream &&
+    bool is_mkkv = (r->mkkv_v2_blob != NULL && r->mkkv_v2_len > 0);
+    bool has_hints = (r->literal_hint_ids != NULL && r->literal_hint_len > 0);
+    bool can_migrate = (!is_mkkv && !has_hints && s->info.can_batch && !s->info.has_stream &&
                         s->info.kv_window == 0 && r->prompt_embeds == NULL);
     TriPiGemma4Runner *g4 = (s->info.family == TRIPI_FAMILY_GEMMA4)
                           ? tripi_engine_gemma4_runner(s->eng)
                           : NULL;
     int32_t resume_pos = 0;
     int32_t win_lim = (s->info.global_kv_window > 0) ? s->info.global_kv_window : s->info.tmax;
-    bool g4_ckpt_eligible = (g4 != NULL && r->prompt_embeds == NULL &&
+    bool g4_ckpt_eligible = (!is_mkkv && g4 != NULL && r->prompt_embeds == NULL &&
                              s->cfg.max_prefix_slots > 0 && r->ctx_key[0] != '\0');
+    int32_t mkkv_kv_pos = 0;
+    if (is_mkkv) {
+        if (!g4) {
+            r->stats.finish_reason[0] = '\0';
+            snprintf(r->stats.finish_reason, sizeof(r->stats.finish_reason), "error");
+            pthread_mutex_lock(&s->mu);
+            s->single_active = NULL;
+            s->stats.active_requests = s->n_active;
+            pthread_mutex_unlock(&s->mu);
+            req_finish(s, r, -1, "error");
+            return false;
+        }
+        TriPiMkkvInjectStats mst;
+        memset(&mst, 0, sizeof(mst));
+        char merr[256] = {0};
+        if (tripi_gemma4_inject_mkkv_v2(g4, r->mkkv_v2_blob, r->mkkv_v2_len,
+                                        r->mkkv_pos_offset, &mst, merr, sizeof(merr)) != 0) {
+            fprintf(stderr, "tripi-sched: MKKV injection failed: %s\n", merr[0] ? merr : "unknown error");
+            tripi_gemma4_slot_detach_active(g4);
+            tripi_gemma4_reset(g4);
+            snprintf(r->stats.finish_reason, sizeof(r->stats.finish_reason), "error");
+            pthread_mutex_lock(&s->mu);
+            s->single_active = NULL;
+            s->stats.active_requests = s->n_active;
+            pthread_mutex_unlock(&s->mu);
+            req_finish(s, r, -1, "error");
+            return false;
+        }
+        r->mkkv_injected   = true;
+        r->mkkv_tokens     = mst.injected_tokens;
+        r->mkkv_dequant_ms = mst.dequant_ms;
+        r->mkkv_inject_ms  = mst.inject_ms;
+        mkkv_kv_pos        = r->mkkv_pos_offset + mst.injected_tokens;
+    }
     if (g4_ckpt_eligible && r->n_prompt > 16 && r->n_prompt <= win_lim) {
         int hit_idx = -1;
         int src_sid = -1;
@@ -2061,15 +2108,83 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
         }
     }
 
+    /* Tier 2 #9: Save an immutable pre-decode checkpoint at pre_len = n_prompt - 1 on
+     * bounded-KV Gemma-4 single-stream misses (and longer extensions of shorter hits)
+     * so repeated prompts and same-prefix follow-ups get immediate prefix_hit: true
+     * without overwriting the 512-tok SWA ring during decode. */
+    double t_req_pf_wall0 = sched_mono_sec();
+    double pre_pf_s = 0.0;
+    int pre_pin_eidx = -1;
+    int32_t pre_len = r->n_prompt - 1;
+    if (g4_ckpt_eligible && r->n_prompt >= 32 && r->n_prompt <= win_lim &&
+        resume_pos < pre_len && (r->pin_checkpoint || r->n_prompt >= 64)) {
+        char pre_key[TRIPI_SHA256_HEX];
+        compute_prefix_key(&s->info, &r->prefix_id, r->prompt_ids, pre_len, pre_key);
+        int eidx = -1;
+        pthread_mutex_lock(&s->mu);
+        int dst_sid = sched_reserve_prefix_slot_locked(
+            s, r->ctx_key, pre_key, r->prompt_ids, pre_len, &eidx);
+        pthread_mutex_unlock(&s->mu);
+        if (dst_sid >= 0 && eidx >= 0) {
+            tripi_gemma4_slot_detach_active(g4);
+            if (resume_pos == 0) tripi_gemma4_reset(g4);
+            double t_pre0 = sched_mono_sec();
+            int prc = tripi_gemma4_prefill(g4, r->prompt_ids + resume_pos, pre_len - resume_pos,
+                                           false, false, 0, NULL, NULL, NULL, NULL);
+            double elapsed_pre = sched_mono_sec() - t_pre0;
+            bool save_ok = false;
+            if (prc == 0 && tripi_gemma4_rebase_count(g4) == 0 &&
+                tripi_gemma4_phys_offset(g4) == 0 && tripi_gemma4_phys_pos(g4) == pre_len) {
+                tripi_gemma4_slot_detach_active(g4);
+                save_ok = (tripi_gemma4_slot_save_live(g4, dst_sid) == 0);
+                tripi_gemma4_slot_detach_active(g4);
+            }
+            pthread_mutex_lock(&s->mu);
+            if (save_ok) {
+                s->prefixes[eidx].complete = true;
+                s->stats.prefix_saves++;
+                /* Keep pre-decode checkpoint pinned until after post-decode save decision so a
+                 * saturated cache cannot immediately evict our own n_prompt-1 slot (Codex R17 P1-04). */
+                pre_pin_eidx = eidx;
+            } else {
+                free(s->prefixes[eidx].tokens);
+                memset(&s->prefixes[eidx], 0, sizeof(PrefixEntry));
+                s->slot_state[dst_sid] = 0;
+            }
+            (void)sched_compute_effective_B_locked(s);
+            pthread_mutex_unlock(&s->mu);
+            if (save_ok) {
+                resume_pos = pre_len;
+                pre_pf_s = elapsed_pre;
+            } else {
+                tripi_gemma4_slot_detach_active(g4);
+                tripi_gemma4_reset(g4);
+                resume_pos = 0;
+                r->prefix_hit = false;
+                r->restored_prefix_len = 0;
+            }
+        }
+    }
+
     SingleCbCtx sc = { s, r, can_migrate };
-    TriPiGenEmitHandoff handoff = { &r->sdec, &r->stop_matcher };
+    TriPiGenEmitHandoff handoff = { &r->sdec, &r->stop_matcher,
+                                    r->literal_hint_ids, r->literal_hint_len };
     int32_t *out_ids = NULL;
     int n_out = 0;
     TriPiGenStats st;
     memset(&st, 0, sizeof(st));
     double t_pf0 = sched_mono_sec();
 
-    int rc = (resume_pos > 0)
+    int rc = is_mkkv
+        ? tripi_engine_generate_gemma4_from_kv(
+            s->eng, r->prompt_ids, r->n_prompt, mkkv_kv_pos, &r->gp,
+            r->stream ? single_token_cb : NULL,
+            r->stream ? &sc : NULL,
+            NULL, NULL,
+            &r->rng_state,
+            &handoff,
+            &out_ids, &n_out, &st)
+        : (resume_pos > 0)
         ? tripi_engine_generate_gemma4_resume(
             s->eng, r->prompt_ids, r->n_prompt, resume_pos, &r->gp,
             r->stream ? single_token_cb : NULL,
@@ -2087,6 +2202,22 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
             &r->rng_state,
             &handoff,
             &out_ids, &n_out, &st);
+
+    if (is_mkkv && g4) {
+        /* Reset active KV positions on completion/cancel/error so subsequent requests
+         * cannot attend to injected latent KV state (Codex R17 P2-04). */
+        tripi_gemma4_slot_detach_active(g4);
+        tripi_gemma4_reset(g4);
+    }
+
+    double pre_wall_s = (t_pf0 > t_req_pf_wall0) ? (t_pf0 - t_req_pf_wall0) : 0.0;
+    if (pre_pf_s > 0.0) {
+        st.prefill_s += pre_pf_s;
+        st.pp_tps     = (st.prefill_s > 1e-9) ? ((double)r->n_prompt / st.prefill_s) : 0.0;
+    }
+    if (pre_wall_s > 0.0) {
+        st.ttft_ms   += pre_wall_s * 1e3;
+    }
 
     /* Seamless single-stream -> continuous-batch live migration on peer arrival */
     if (can_migrate && rc == 0 && strcmp(st.finish_reason, "yield") == 0 &&
@@ -2119,6 +2250,10 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
                 r->stats.prompt_tokens = 0;
                 r->stats.finish_reason[0] = '\0';
                 pthread_mutex_lock(&s->mu);
+                if (pre_pin_eidx >= 0 && s->prefixes[pre_pin_eidx].pin_count > 0) {
+                    s->prefixes[pre_pin_eidx].pin_count--;
+                    pre_pin_eidx = -1;
+                }
                 s->single_active = NULL;
                 s->active[s->n_active++] = r;
                 s->stats.active_requests = s->n_active;
@@ -2188,6 +2323,16 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
         }
     }
 
+    if (pre_pin_eidx >= 0) {
+        pthread_mutex_lock(&s->mu);
+        if (s->prefixes[pre_pin_eidx].pin_count > 0) {
+            s->prefixes[pre_pin_eidx].pin_count--;
+        }
+        (void)sched_compute_effective_B_locked(s);
+        pthread_mutex_unlock(&s->mu);
+        pre_pin_eidx = -1;
+    }
+
     r->stats = st;
     /* Clear published single_active pointer under s->mu BEFORE releasing scheduler ref in req_finish */
     pthread_mutex_lock(&s->mu);
@@ -2208,6 +2353,7 @@ static inline bool sched_req_is_sampled(const TriPiScheduler *s, const TriPiSche
 }
 
 static bool req_wants_single_stream(const TriPiScheduler *s, const TriPiSchedReq *r, int n_waiting) {
+    if (r->mkkv_v2_blob != NULL || r->literal_hint_ids != NULL) return true;
     if (!s->info.can_batch || s->info.has_stream || r->prompt_embeds != NULL) return true;
     if (s->cfg.force_batch_path) return false;
     /* Preserve Gemma-4 single-stream NPU + Mali GPU head + DFlash path even when prefix_len >= 16
@@ -2249,7 +2395,8 @@ static int batch_commit_dispatch(TriPiScheduler *s, int B, const int32_t *sids,
 }
 
 static bool req_is_batch_eligible(const TriPiScheduler *s, const TriPiSchedReq *r) {
-    return s->info.can_batch && !s->info.has_stream && r && r->prompt_embeds == NULL;
+    return s->info.can_batch && !s->info.has_stream && r &&
+           r->prompt_embeds == NULL && r->mkkv_v2_blob == NULL && r->literal_hint_ids == NULL;
 }
 
 static int batch_head_argmax_dispatch(TriPiScheduler *s, int M_tok, const float *h_rows, int32_t *out_ids) {
@@ -2403,8 +2550,8 @@ static void sched_admit_batch_locked(TriPiScheduler *s) {
     }
     while (s->n_active < eff_B && s->wait_head) {
         TriPiSchedReq *r = s->wait_head;
-        /* Don't mix B=1 single-stream-only requests into an active batch */
-        if (s->n_active > 0 && (r->prompt_embeds != NULL || !s->info.can_batch)) break;
+        /* Don't mix B=1 single-stream-only requests (incl. MKKV/literal_hints) into an active batch (Codex R17 P1-01) */
+        if (s->n_active > 0 && !req_is_batch_eligible(s, r)) break;
         if (s->n_active == 0 && req_wants_single_stream(s, r, s->n_waiting - 1)) break;
 
         int sid = sched_alloc_active_slot_locked(s, r->req_gen);
@@ -3646,6 +3793,22 @@ TriPiSchedReq *tripi_scheduler_submit(TriPiScheduler *s, const TriPiSchedSubmit 
         memcpy(r->prompt_embeds, sub->prompt_embeds, nb);
     }
 
+    if (sub->mkkv_v2_blob && sub->mkkv_v2_len > 0) {
+        r->mkkv_v2_blob = (uint8_t *)malloc(sub->mkkv_v2_len);
+        if (!r->mkkv_v2_blob) { req_destroy(r); return NULL; }
+        memcpy(r->mkkv_v2_blob, sub->mkkv_v2_blob, sub->mkkv_v2_len);
+        r->mkkv_v2_len     = sub->mkkv_v2_len;
+        r->mkkv_pos_offset = sub->mkkv_pos_offset;
+    }
+
+    if (sub->literal_hint_ids && sub->literal_hint_len > 0) {
+        size_t hbytes = (size_t)sub->literal_hint_len * sizeof(int32_t);
+        r->literal_hint_ids = (int32_t *)malloc(hbytes);
+        if (!r->literal_hint_ids) { req_destroy(r); return NULL; }
+        memcpy(r->literal_hint_ids, sub->literal_hint_ids, hbytes);
+        r->literal_hint_len = sub->literal_hint_len;
+    }
+
     if (sub->gp.stop_strings && sub->gp.n_stop_strings > 0) {
         r->stop_copies = (char **)calloc((size_t)sub->gp.n_stop_strings, sizeof(char *));
         r->stop_ptrs   = (const char **)calloc((size_t)sub->gp.n_stop_strings, sizeof(const char *));
@@ -3674,7 +3837,9 @@ TriPiSchedReq *tripi_scheduler_submit(TriPiScheduler *s, const TriPiSchedSubmit 
 
     r->prefix_len = (sub->prefix_len > 0 && sub->prefix_len < sub->n_prompt) ? sub->prefix_len : 0;
     r->prefix_id  = sub->prefix_id;
-    if (!r->prompt_embeds && (r->prefix_len >= 16 || r->prefix_id.conversation_id[0] != '\0')) {
+    if (!r->prompt_embeds && !r->mkkv_v2_blob &&
+        (r->prefix_len >= 16 || r->prefix_id.conversation_id[0] != '\0' ||
+         (s->info.family == TRIPI_FAMILY_GEMMA4 && r->n_prompt >= 32))) {
         compute_ctx_key(&s->info, &r->prefix_id, r->ctx_key);
     }
     if (r->prefix_len >= 16) {
@@ -3745,6 +3910,10 @@ int      tripi_sched_req_cached_tokens(const TriPiSchedReq *r) {
     return r->restored_prefix_len;
 }
 const char *tripi_sched_req_prefix_key(const TriPiSchedReq *r) { return r ? r->prefix_key : ""; }
+bool     tripi_sched_req_was_mkkv_injected(const TriPiSchedReq *r) { return r ? r->mkkv_injected : false; }
+int      tripi_sched_req_mkkv_tokens(const TriPiSchedReq *r) { return r ? r->mkkv_tokens : 0; }
+double   tripi_sched_req_mkkv_dequant_ms(const TriPiSchedReq *r) { return r ? r->mkkv_dequant_ms : 0.0; }
+double   tripi_sched_req_mkkv_inject_ms(const TriPiSchedReq *r) { return r ? r->mkkv_inject_ms : 0.0; }
 
 bool tripi_sched_req_is_done(const TriPiSchedReq *r_const) {
     TriPiSchedReq *r = (TriPiSchedReq *)r_const;

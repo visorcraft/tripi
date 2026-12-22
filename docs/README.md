@@ -2,7 +2,7 @@
 
 [TriPi Documentation](../README.md)
 
-Complete guide index for **TriPi** (`v1.14.0`), a C11 and Vulkan SPIR-V 5-complex inference engine for **CIX P1 (Sky1 / CD8180)** systems.
+Complete guide index for **TriPi** (`v1.15.0`), a C11 and Vulkan SPIR-V 5-complex inference engine for **CIX P1 (Sky1 / CD8180)** systems.
 
 ## Getting Started & Hardware Setup
 
@@ -10,7 +10,7 @@ Complete guide index for **TriPi** (`v1.14.0`), a C11 and Vulkan SPIR-V 5-comple
 | :--- | :--- |
 | [Quick Start Guide](QUICKSTART.md) | Prerequisites, build/test commands, peak clocks (`perf_mode.sh`), `tripi-cli` & `tripi-server` examples, NPU/NVMe packing, repo indexing, `pi-swarm`, and environment variables. |
 | [CIX P1 (Sky1) OS, Driver & Hardware Setup](ORANGEPI6PLUS_SETUP.md) | Kernel/driver verification, mandatory board safety rules, udev permissions, CPU/GPU clock configuration, 12-core topology, and troubleshooting. |
-| [Model Guides Catalog (31 Models)](models/README.md) | Per-model setup, NPU/NVMe prep, verified [`bench/scoreboard.json`](../bench/scoreboard.json) speed/RAM trade-offs, and gotchas for all 31 supported models. |
+| [Model Guides Catalog (32 Models)](models/README.md) | Per-model setup, NPU/NVMe prep, verified [`bench/scoreboard.json`](../bench/scoreboard.json) speed/RAM trade-offs, and gotchas for all 32 supported models. |
 
 ## Serving, Recall & Inference Features
 
@@ -27,10 +27,10 @@ Complete guide index for **TriPi** (`v1.14.0`), a C11 and Vulkan SPIR-V 5-comple
 | Guide | What You Will Find |
 | :--- | :--- |
 | [Architecture & Silicon Characterization](ARCHITECTURE.md) | CIX P1 5-complex hardware topology, Zhouyi V3 NPU / Mali-G720 / Cortex-A720 / Cortex-A520 / Linlon VPU execution, shared-library ABI/packaging, and multi-instance serving rules. |
-| [Benchmarks](BENCHMARKS.md) | Verified 31-model / 96-target CIX P1 scoreboards, paired ABBA/BAAB comparisons, live `--recall-eval`, and `llama.cpp` / LiteRT-LM reference comparisons. |
-| [Release History & Roadmap](ROADMAP.md) | Complete `v1.0.0`–`v1.14.0` engineering record and future hardware-dependent roadmap. |
+| [Benchmarks](BENCHMARKS.md) | Verified 32-model / 101-target CIX P1 scoreboards, paired ABBA/BAAB comparisons, live `--recall-eval`, and `llama.cpp` / LiteRT-LM reference comparisons. |
+| [Release History & Roadmap](ROADMAP.md) | Complete `v1.0.0`–`v1.15.0` engineering record and future hardware-dependent roadmap. |
 | [Changelog](../CHANGELOG.md) | Version-by-version release notes. |
-| [Contributing](../CONTRIBUTING.md) · [Agent Guide](../AGENTS.md) · [Security](../SECURITY.md) | Contributor standards, 22 host sanitizer/TSan suites, CIX P1 hardware gate, ABI invariants, and security/hardware safety policy. |
+| [Contributing](../CONTRIBUTING.md) · [Agent Guide](../AGENTS.md) · [Security](../SECURITY.md) | Contributor standards, 24 host sanitizer/TSan suites, CIX P1 hardware gate, ABI invariants, and security/hardware safety policy. |
 
 ## Archived Research Audits & Field Reports
 

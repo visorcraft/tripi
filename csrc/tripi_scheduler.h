@@ -54,6 +54,13 @@ typedef struct {
     bool                 save_turn_checkpoint; /* Zero-copy save active slot at turn end for multi-turn reuse */
     bool                 stream;
     TriPiGenParams       gp;
+    /* Optional Tier 2 #8 MKKV v1/v2 page payload (deep-copied by submit(), single-stream only) */
+    const uint8_t       *mkkv_v2_blob;
+    size_t               mkkv_v2_len;
+    int32_t              mkkv_pos_offset;
+    /* Optional Tier 2 #10 flat -1-delimited literal-hint token blocks (deep-copied by submit()) */
+    const int32_t       *literal_hint_ids;
+    int32_t              literal_hint_len;
     /* Optional custom stop strings copied internally by submit() */
 } TriPiSchedSubmit;
 
@@ -132,6 +139,10 @@ bool            tripi_sched_req_was_cancelled(const TriPiSchedReq *req);
 bool            tripi_sched_req_was_prefix_hit(const TriPiSchedReq *req);
 int             tripi_sched_req_cached_tokens(const TriPiSchedReq *req);
 const char     *tripi_sched_req_prefix_key(const TriPiSchedReq *req);
+bool            tripi_sched_req_was_mkkv_injected(const TriPiSchedReq *req);
+int             tripi_sched_req_mkkv_tokens(const TriPiSchedReq *req);
+double          tripi_sched_req_mkkv_dequant_ms(const TriPiSchedReq *req);
+double          tripi_sched_req_mkkv_inject_ms(const TriPiSchedReq *req);
 
 /* Pop the next complete UTF-8 token fragment from the non-blocking SSE queue.
  * Returns:

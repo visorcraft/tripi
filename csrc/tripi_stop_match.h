@@ -66,6 +66,8 @@ TriPiStopDecStatus tripi_stop_decode_token(
 typedef struct {
     TriPiStreamDecoder *sdec;
     TriPiStopMatcher   *stop_matcher;
+    const int32_t      *literal_hint_ids; /* optional flat -1-delimited hint token blocks (Tier 2 #10) */
+    int32_t             literal_hint_len;
 } TriPiGenEmitHandoff;
 
 /* Private generation entry point carrying optional caller-owned decoder/matcher state. */
@@ -92,6 +94,25 @@ int tripi_engine_generate_gemma4_resume(
     const int32_t *prompt_ids,
     int n_prompt,
     int resume_pos,
+    const TriPiGenParams *params,
+    TriPiTokenCallback cb,
+    void *cb_user,
+    TriPiYieldCheck yield_fn,
+    void *yield_user,
+    uint64_t *io_rng_state,
+    TriPiGenEmitHandoff *handoff_opt,
+    int32_t **out_ids_opt,
+    int *out_n_ids_opt,
+    TriPiGenStats *out_stats
+);
+
+/* Private generation entry point running ALL prompt_ids[0..n_prompt) on top of
+ * pre-injected Gemma-4 KV state at kv_injected_pos (Tier 2 #8 MKKV v2). */
+int tripi_engine_generate_gemma4_from_kv(
+    TriPiEngine *eng,
+    const int32_t *prompt_ids,
+    int n_prompt,
+    int kv_injected_pos,
     const TriPiGenParams *params,
     TriPiTokenCallback cb,
     void *cb_user,

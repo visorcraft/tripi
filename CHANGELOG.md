@@ -2,6 +2,18 @@
 
 All notable changes to TriPi are documented in this file.
 
+## v1.15.0
+
+### Added
+- **Canonical MKKV v1/v2 MongrelKV Page Codec, Strict Validator & Proportional RoPE Rebaser (`csrc/tripi_mkkv.{h,c}`, `csrc/exports/libtripi_engine.map`, `tests/host/test_mkkv_unit.c`, `Makefile`):** Added zero-alloc MKKV v1/v2 wire parsing (`BF16`, `INT8_G32`, `INT4_G32`, mixed v2 quant `0xFF`, 8 layer scopes `FULL_0_23`..`TOP_11_23`), fail-closed finite/FP16-overflow validation (`tripi_mkkv_validate_numeric`), Gemma-4 proportional split-half RoPE rebasing (`tripi_mkkv_rebase_proportional_rope_f32`), IEEE-754 FP16 ring-buffer dequantization, canonical v2 encoding, explicit ABI exports (9 symbols), and `make test-mkkv-unit` (24th host ASan+UBSan+LSan suite).
+- **Live Gemma-4 Bounded-KV MKKV Capture/Injection & From-KV Generation (`csrc/tripi_gemma4.{h,c}`, `csrc/tripi_generate.c`, `csrc/tripi_scheduler.{h,c}`, `csrc/tripi_server.c`, `csrc/tripi_stop_match.h`, `tests/test_mkkv_npu_semantic.c`, `tests/test_engine_spec.c`):** Added `tripi_gemma4_inject_mkkv_v2()`, `tripi_gemma4_capture_mkkv_v2()`, and `tripi_engine_generate_gemma4_from_kv()`; wired `mongrel_kv_v2_b64` and `mongrel_kv_pos_offset` request handling into `tripi-server` with base64/wire/numeric/SWA-offset/multimodal/ring-capacity fail-closed HTTP 400 validation, `/health` `supports_mongrel_kv_v2` capability advertisement, and response telemetry (`mongrel_kv_injected`, `mkkv_tokens`, `mkkv_dequant_ms`, `mkkv_inject_ms`).
+- **Request-Scoped `literal_hints` & L2-Only Prompt-Lookup Drafting (`csrc/tripi_pld.{h,c}`, `csrc/tripi_generate.c`, `csrc/tripi_scheduler.{h,c}`, `csrc/tripi_server.c`, `csrc/tripi_stop_match.h`):** Added `tripi_pld_propose_l2_only()` probing pinned/published L2 corpus snapshots without L1 prompt echoes, request-scoped `literal_hints` JSON array support (up to 64 strings, `<= 256` bytes each, tokenized into flat `-1`-delimited hint blocks), `/health` `supports_literal_hints` advertisement, and `pld_l2_accepted` response stats.
+
+### Security / Fixed
+- **Hardened Tenant & Conversation Prefix Isolation (`csrc/tripi_server.c`):** Enforced strict length bounds (`tenant_id <= 63` bytes, `conversation_id <= 127` bytes) and SHA-256 auth-namespaced tenant keys (`auth_<ahash>_<thash>`) so authenticated clients cannot collide across prefix-cache slots.
+
+---
+
 ## v1.14.0
 
 ### Added

@@ -92,7 +92,7 @@ V4_SRCS    := csrc/tripi_runtime.c csrc/tripi_workspace.c csrc/tripi_sequence.c 
 PUREC_SRCS := csrc/tripi_config.c csrc/tripi_registry.c csrc/tripi_backend_bind.c csrc/tripi_gguf.c csrc/tripi_hash.c csrc/tripi_io.c csrc/tripi_pack_cache.c csrc/tripi_planner.c csrc/tripi_placement.c \
               csrc/tripi_tokenizer.c csrc/tripi_stop_match.c csrc/tripi_sampler.c csrc/tripi_pld.c \
               csrc/tripi_json.c csrc/tripi_tools.c csrc/tripi_safetensors.c csrc/tripi_drafter.c csrc/tripi_dense27b.c \
-              csrc/tripi_gemma4.c csrc/tripi_flung.c csrc/tripi_pixel.c csrc/tripi_mm.c \
+              csrc/tripi_gemma4.c csrc/tripi_mkkv.c csrc/tripi_flung.c csrc/tripi_pixel.c csrc/tripi_mm.c \
               csrc/tripi_nemotron_h.c csrc/tripi_ideogram4.c \
               csrc/tripi_png.c csrc/tripi_anima_text.c csrc/tripi_anima_vae.c csrc/tripi_anima_dit.c \
               csrc/tripi_lora.c csrc/tripi_detect.c \
@@ -136,7 +136,7 @@ PUB_HDRS := csrc/tripi_version.h csrc/tripi_engine_abi.h csrc/tripi_v2.h csrc/tr
             csrc/tripi_kv.h csrc/tripi_kv_hadamard.h csrc/tripi_npu.h csrc/tripi_cix.h csrc/tripi_vision.h \
             csrc/tripi_vpu.h
 
-.PHONY: all clean check-version test strict-test bench sanitize install uninstall test-sched-unit test-registry-unit test-abi-smoke test-multi-instance test-npu-core-unit test-r8-unit test-tnpu-small-m test-ollama-unit test-stream-policy-unit test-spec-econ-unit test-placement-unit test-wire-models test-spec-moe-mask-unit test-kv-hadamard-unit test-moe-prune-unit test-gauntlet-unit
+.PHONY: all clean check-version test strict-test bench sanitize install uninstall test-sched-unit test-registry-unit test-abi-smoke test-multi-instance test-npu-core-unit test-r8-unit test-tnpu-small-m test-ollama-unit test-stream-policy-unit test-spec-econ-unit test-placement-unit test-wire-models test-spec-moe-mask-unit test-kv-hadamard-unit test-moe-prune-unit test-gauntlet-unit test-mkkv-unit
 
 all: check-version $(SPVS) $(LIBS) $(BINS) $(BENCHES)
 
@@ -225,8 +225,8 @@ $(BUILD)/libtripi_engine.so.$(SOVERSION): $(ENGINE_PIC_OBJS) csrc/exports/libtri
 $(BUILD)/tripi-cli: $(OBJ)/tripi_cli.o $(OBJ)/tripi_recall_plan.o $(BUILD)/libtripi_engine.so $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_npu.so | $(BUILD)
 	$(CC) $(CFLAGS) $(OBJ)/tripi_cli.o $(OBJ)/tripi_recall_plan.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_engine -ltripi_v2 -ltripi_npu -ldl -lm -pthread -o $@
 
-$(BUILD)/tripi-server: $(OBJ)/tripi_server.o $(OBJ)/tripi_server_http.o $(OBJ)/tripi_ollama.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(BUILD)/libtripi_engine.so $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_npu.so | $(BUILD)
-	$(CC) $(CFLAGS) $(OBJ)/tripi_server.o $(OBJ)/tripi_server_http.o $(OBJ)/tripi_ollama.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_engine -ltripi_v2 -ltripi_npu -ldl -lm -pthread -o $@
+$(BUILD)/tripi-server: $(OBJ)/tripi_server.o $(OBJ)/tripi_server_http.o $(OBJ)/tripi_ollama.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_mkkv_cache.o $(BUILD)/libtripi_engine.so $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_npu.so | $(BUILD)
+	$(CC) $(CFLAGS) $(OBJ)/tripi_server.o $(OBJ)/tripi_server_http.o $(OBJ)/tripi_ollama.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_mkkv_cache.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_engine -ltripi_v2 -ltripi_npu -ldl -lm -pthread -o $@
 
 $(BUILD)/tripi-index: $(OBJ)/tripi_index.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_backend_bind.o $(OBJ)/tripi_gguf.o $(OBJ)/tripi_hash.o $(OBJ)/tripi_json.o $(OBJ)/tripi_tokenizer.o $(OBJ)/tripi_pld.o $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_recall.so | $(BUILD)
 	$(CC) $(CFLAGS) $(OBJ)/tripi_index.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_backend_bind.o $(OBJ)/tripi_gguf.o $(OBJ)/tripi_hash.o $(OBJ)/tripi_json.o $(OBJ)/tripi_tokenizer.o $(OBJ)/tripi_pld.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_v2 -ldl -lm -pthread -o $@
@@ -288,6 +288,12 @@ bench: check-version $(BUILD)/tripi-bench $(LIBS) $(SPVS)
 #     make test-sched-unit
 # tests/host/mutate.sh (manual, not a make target) additionally checks that the suite fails on 12
 # seeded scheduler defects.
+test-mkkv-unit:
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -Icsrc \
+	  csrc/tripi_mkkv.c csrc/tripi_mkkv_cache.c csrc/tripi_pld.c tests/host/test_mkkv_unit.c -lm -pthread -o /tmp/tripi_test_mkkv_unit && \
+	  ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" UBSAN_OPTIONS="halt_on_error=1" /tmp/tripi_test_mkkv_unit && \
+	  rm -f /tmp/tripi_test_mkkv_unit
+
 test-sched-unit:
 	bash tests/host/run_sched_unit.sh
 

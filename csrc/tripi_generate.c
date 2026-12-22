@@ -518,6 +518,7 @@ static int generate_embeds_handoff_impl(
     const float *prompt_embeds_opt,
     int n_prompt,
     int resume_pos,
+    bool g4_from_kv,
     const TriPiGenParams *params,
     TriPiTokenCallback cb,
     void *cb_user,
@@ -545,7 +546,11 @@ static int generate_embeds_handoff_impl(
         return -1;
     }
     if (gp.max_new <= 0) gp.max_new = 1;
-    if (n_prompt >= eng->info.tmax) return -2;
+    if (g4_from_kv) {
+        if (resume_pos < 0 || resume_pos + n_prompt >= eng->info.tmax) return -2;
+    } else {
+        if (n_prompt >= eng->info.tmax) return -2;
+    }
 
     if (eng->info.family == TRIPI_FAMILY_FLUNG) {
         return generate_flung_request(eng, prompt_ids, n_prompt, &gp, cb, cb_user,
@@ -686,12 +691,14 @@ static int generate_embeds_handoff_impl(
                          eng->info.family == TRIPI_FAMILY_MOE ||
                          eng->info.family == TRIPI_FAMILY_GPTOSS));
 
-    bool g4_resuming = (resume_pos > 0 && resume_pos < n_prompt && !prompt_embeds_opt &&
+    bool g4_kv_active = (g4_from_kv && resume_pos > 0 && !prompt_embeds_opt &&
+                         eng->info.family == TRIPI_FAMILY_GEMMA4 && eng->gemma4_runner != NULL);
+    bool g4_resuming = (!g4_from_kv && resume_pos > 0 && resume_pos < n_prompt && !prompt_embeds_opt &&
                         eng->info.family == TRIPI_FAMILY_GEMMA4 && eng->gemma4_runner != NULL);
     int pf_start = g4_resuming ? resume_pos : 0;
     int pf_len   = n_prompt - pf_start;
 
-    if (!g4_resuming) {
+    if (!g4_resuming && !g4_kv_active) {
         tripi_engine_reset(eng);
     } else {
         eng->gemma4_logits_ready = false;
@@ -706,7 +713,7 @@ static int generate_embeds_handoff_impl(
 
     double t_pf0 = tripi_eng_now_sec();
     int32_t cur = -1;
-    int pos = n_prompt;
+    int pos = g4_kv_active ? (resume_pos + n_prompt) : n_prompt;
     int gen_rc = 0;
     int dr_pos_off = 0;
     float *e3_g_last = NULL;
@@ -754,8 +761,12 @@ static int generate_embeds_handoff_impl(
                     else if (gen_rc == 0) gen_rc = -1;
                 }
                 if (gen_rc == 0 && aux_rows > 0) {
-                    dr_pos_off = n_prompt - aux_rows;
+                    /* Keep drafter context & anchor in local 0..aux_rows coordinates even when
+                     * g4_kv_active resumes target pos at resume_pos + n_prompt (Codex R17 P0-01). */
+                    dr_pos_off = pos - aux_rows;
                     tripi_drafter_step_linear(eng->drafter, aux_pf, aux_rows, 0, 0, aux_rows, 0, 0, NULL);
+                } else if (gen_rc == 0) {
+                    dr_pos_off = pos;
                 }
             }
             free(aux_pf);
@@ -947,7 +958,8 @@ static int generate_embeds_handoff_impl(
                 }
             }
         } else {
-            gen_rc = tripi_engine_prefill_embeds_ex(eng, prompt_ids + pf_start, prompt_embeds_opt, pf_len, pf_start, greedy, eng->h_buf, &nt);
+            int pf_pos0 = g4_kv_active ? resume_pos : pf_start;
+            gen_rc = tripi_engine_prefill_embeds_ex(eng, prompt_ids + pf_start, prompt_embeds_opt, pf_len, pf_pos0, greedy, eng->h_buf, &nt);
             if (gen_rc == 0) cur = sample_from_h(eng, eng->h_buf, nt, &gp, &rng, out, n_out);
         }
     }
@@ -1030,7 +1042,7 @@ static int generate_embeds_handoff_impl(
         size_t aux_stride = (size_t)di.n_aux * (size_t)eng->info.H;
         float *aux_ver = (float *)tripi_eng_aligned64_alloc(17u * aux_stride * sizeof(float));
         int n_pend_aux = 0;
-        int ctx_pos0 = n_prompt - dr_pos_off;
+        int ctx_pos0 = pos - dr_pos_off;
         if (!aux_ver) { gen_rc = -1; }
 
         bool spec_prof = req_cfg.spec_profile;
@@ -1052,6 +1064,25 @@ static int generate_embeds_handoff_impl(
         if (spec_prof && eng->info.family == TRIPI_FAMILY_MOE) tripi_v2_moe_get_prof(&mp0);
 
         bool prev_was_plain = false;
+        TriPiPld *hint_pld = NULL;
+        if (eng->info.family == TRIPI_FAMILY_GEMMA4 && handoff_opt &&
+            handoff_opt->literal_hint_ids && handoff_opt->literal_hint_len > 0) {
+            hint_pld = tripi_pld_create(2, 12, 2);
+            if (hint_pld) {
+                int32_t hi = 0;
+                while (hi < handoff_opt->literal_hint_len) {
+                    while (hi < handoff_opt->literal_hint_len && handoff_opt->literal_hint_ids[hi] < 0) hi++;
+                    int32_t hstart = hi;
+                    while (hi < handoff_opt->literal_hint_len && handoff_opt->literal_hint_ids[hi] >= 0) hi++;
+                    int32_t hlen = hi - hstart;
+                    if (hlen >= 2) {
+                        (void)tripi_pld_add_corpus_block(hint_pld, handoff_opt->literal_hint_ids + hstart, hlen);
+                    }
+                }
+                tripi_pld_begin_request(hint_pld);
+                tripi_pld_prefill(hint_pld, prompt_ids, n_prompt, 0);
+            }
+        }
 
         while (gen_rc == 0 && n_out < gp.max_new && pos < eng->info.tmax) {
             double t_pass0 = tripi_eng_now_sec();
@@ -1072,6 +1103,7 @@ static int generate_embeds_handoff_impl(
             if (max_vd > step_k) max_vd = step_k;
             if (max_vd > rem - 1) max_vd = rem - 1;
             if (!run_plain && max_vd <= 0) {
+                if (hint_pld) tripi_pld_commit(hint_pld, &cur, 1);
                 int32_t nt = -1;
                 if (det_penalized && eng->info.family == TRIPI_FAMILY_GEMMA4) {
                     eng->gemma4_logits_ready = false;
@@ -1124,6 +1156,7 @@ static int generate_embeds_handoff_impl(
                 }
                 if (gen_rc != 0) { snprintf(st.finish_reason, sizeof(st.finish_reason), "error"); break; }
                 prev_was_plain = true;
+                if (hint_pld) tripi_pld_commit(hint_pld, &cur, 1);
                 TriPiSpecPassKind plain_kind = (pend_aux_before > 0) ? TRIPI_SPEC_PASS_TRANSITION : sel_kind;
                 if (spec_gate_plain_tail(&ec, eng, &st, &gp, yield_fn, yield_user, out, &n_out, &cur, &pos, nt,
                                          (tripi_eng_now_sec() - t_pass0) * 1e3, &spec_econ, plain_kind)) {
@@ -1138,13 +1171,36 @@ static int generate_embeds_handoff_impl(
             int32_t d_toks[16];
             double t_s0 = tripi_eng_now_sec();
             double d_ctx = 0.0, d_body = 0.0, d_head = 0.0, d_sel = 0.0;
-            int got_d = tripi_drafter_step_linear_timed(
-                eng->drafter, n_pend_aux > 0 ? aux_ver : NULL, n_pend_aux,
-                ctx_pos0, cur, pos - dr_pos_off, max_vd, 1, d_toks,
-                spec_prof ? &d_ctx : NULL, spec_prof ? &d_body : NULL,
-                spec_prof ? &d_head : NULL, spec_prof ? &d_sel : NULL);
-            if (got_d < 0) { gen_rc = -1; snprintf(st.finish_reason, sizeof(st.finish_reason), "error"); break; }
-            if (got_d < max_vd) max_vd = got_d;
+            bool used_hint_pld = false;
+            if (hint_pld && max_vd >= 2) {
+                int got_p = tripi_pld_propose_l2_only(hint_pld, cur, max_vd, d_toks);
+                if (got_p >= 2) {
+                    if (n_pend_aux > 0) {
+                        if (tripi_drafter_step_linear(eng->drafter, aux_ver, n_pend_aux,
+                                                      ctx_pos0, cur, pos - dr_pos_off,
+                                                      0, 0, NULL) < 0) {
+                            gen_rc = -1;
+                            snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
+                            break;
+                        }
+                        ctx_pos0 += n_pend_aux;
+                        n_pend_aux = 0;
+                    }
+                    max_vd = got_p;
+                    used_hint_pld = true;
+                }
+            }
+            if (!used_hint_pld) {
+                int got_d = tripi_drafter_step_linear_timed(
+                    eng->drafter, n_pend_aux > 0 ? aux_ver : NULL, n_pend_aux,
+                    ctx_pos0, cur, pos - dr_pos_off, max_vd, 1, d_toks,
+                    spec_prof ? &d_ctx : NULL, spec_prof ? &d_body : NULL,
+                    spec_prof ? &d_head : NULL, spec_prof ? &d_sel : NULL);
+                if (got_d < 0) { gen_rc = -1; snprintf(st.finish_reason, sizeof(st.finish_reason), "error"); break; }
+                if (got_d < max_vd) max_vd = got_d;
+                ctx_pos0 += n_pend_aux;
+                n_pend_aux = 0;
+            }
             {
                 double dt_dr = (tripi_eng_now_sec() - t_s0) * 1e3;
                 ph_draft_ms += dt_dr;
@@ -1154,8 +1210,6 @@ static int generate_embeds_handoff_impl(
                     p_dr_ctx += d_ctx; p_dr_body += d_body; p_dr_head += d_head; p_dr_sel += d_sel;
                 }
             }
-            ctx_pos0 += n_pend_aux;
-            n_pend_aux = 0;
 
             int32_t toks[17], g_ids[17];
             toks[0] = cur;
@@ -1314,6 +1368,10 @@ static int generate_embeds_handoff_impl(
             bool term = emit_spec_accepted(&ec, eng->tok, toks + 1, state_committed - 1, out, &n_out, gp.max_new);
             int n_acc_emitted = n_out - n_before;
             int g4_commit = term ? (1 + n_acc_emitted) : state_committed;
+            if (hint_pld) {
+                tripi_pld_commit(hint_pld, toks,
+                                 (eng->info.family == TRIPI_FAMILY_GEMMA4) ? g4_commit : state_committed);
+            }
             if (eng->info.family == TRIPI_FAMILY_GEMMA4) {
                 t_c0 = tripi_eng_now_sec();
                 tripi_gemma4_commit_pos(eng->gemma4_runner, g4_commit);
@@ -1334,7 +1392,7 @@ static int generate_embeds_handoff_impl(
             if (spec_prof) p_emit_ms += (tripi_eng_now_sec() - t_e0) * 1e3;
             int tokens_emitted = n_out - n_before;
             int drafts_accepted = n_acc_emitted;
-            record_spec_accept(&st, drafts_accepted, 0, true);
+            record_spec_accept(&st, drafts_accepted, used_hint_pld ? 2 : 0, true);
             if (spec_gate) {
                 bool truncated = (max_vd < step_k) || hit_stop || term || (tokens_emitted < state_committed);
                 if (spec_econ.adaptive_k) {
@@ -1399,6 +1457,10 @@ static int generate_embeds_handoff_impl(
                     (unsigned long long)(mp1.commit_fast_replay - mp0.commit_fast_replay),
                     (unsigned long long)(mp1.commit_full_fallback - mp0.commit_full_fallback));
             }
+        }
+        if (hint_pld) {
+            tripi_pld_end_request(hint_pld);
+            tripi_pld_destroy(hint_pld);
         }
         free(aux_ver);
     } else if (!stopped && use_q4_mtp) {
@@ -2693,7 +2755,7 @@ int tripi_engine_generate_embeds_handoff(
     int *out_n_ids_opt,
     TriPiGenStats *out_stats
 ) {
-    return generate_embeds_handoff_impl(eng, prompt_ids, prompt_embeds_opt, n_prompt, 0, params,
+    return generate_embeds_handoff_impl(eng, prompt_ids, prompt_embeds_opt, n_prompt, 0, false, params,
                                         cb, cb_user, yield_fn, yield_user, io_rng_state, handoff_opt,
                                         out_ids_opt, out_n_ids_opt, out_stats);
 }
@@ -2714,7 +2776,28 @@ int tripi_engine_generate_gemma4_resume(
     int *out_n_ids_opt,
     TriPiGenStats *out_stats
 ) {
-    return generate_embeds_handoff_impl(eng, prompt_ids, NULL, n_prompt, resume_pos, params,
+    return generate_embeds_handoff_impl(eng, prompt_ids, NULL, n_prompt, resume_pos, false, params,
+                                        cb, cb_user, yield_fn, yield_user, io_rng_state, handoff_opt,
+                                        out_ids_opt, out_n_ids_opt, out_stats);
+}
+
+int tripi_engine_generate_gemma4_from_kv(
+    TriPiEngine *eng,
+    const int32_t *prompt_ids,
+    int n_prompt,
+    int kv_injected_pos,
+    const TriPiGenParams *params,
+    TriPiTokenCallback cb,
+    void *cb_user,
+    TriPiYieldCheck yield_fn,
+    void *yield_user,
+    uint64_t *io_rng_state,
+    TriPiGenEmitHandoff *handoff_opt,
+    int32_t **out_ids_opt,
+    int *out_n_ids_opt,
+    TriPiGenStats *out_stats
+) {
+    return generate_embeds_handoff_impl(eng, prompt_ids, NULL, n_prompt, kv_injected_pos, true, params,
                                         cb, cb_user, yield_fn, yield_user, io_rng_state, handoff_opt,
                                         out_ids_opt, out_n_ids_opt, out_stats);
 }

@@ -228,6 +228,35 @@ int  tripi_gemma4_verify_batch_penalized(
 int tripi_gemma4_is_quarantined(const TriPiGemma4Runner *r);
 int tripi_gemma4_last_error(const TriPiGemma4Runner *r);
 
+/* Tier 2 #8: Live MKKV v1/v2 page injection into bounded-KV Gemma-4 DMA rings. */
+typedef struct {
+    int32_t injected_tokens;
+    int32_t n_layers_written;
+    double  dequant_ms;
+    double  inject_ms;
+} TriPiMkkvInjectStats;
+
+int tripi_gemma4_inject_mkkv_v2(
+    TriPiGemma4Runner *r,
+    const uint8_t *blob,
+    size_t blob_len,
+    int32_t pos_offset,
+    TriPiMkkvInjectStats *out_stats,
+    char *err,
+    size_t err_cap
+);
+
+int tripi_gemma4_capture_mkkv_v2(
+    TriPiGemma4Runner *r,
+    uint8_t scope_id,
+    const uint8_t *layer_quants_v2,
+    int32_t n_tokens,
+    uint8_t **out_blob,
+    size_t *out_len,
+    char *err,
+    size_t err_cap
+);
+
 /* W4/W9.1: Multi-slot KV state management and batched head/forward (exact per-slot parity vs B=1) */
 #define TRIPI_G4_MAX_SLOTS 16
 int tripi_gemma4_slot_reset(TriPiGemma4Runner *r, int slot_id);

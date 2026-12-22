@@ -45,6 +45,16 @@ int tripi_pld_propose(
     int *out_source_opt
 );
 
+/* Probe ONLY the pinned/published L2 corpus snapshot (never L1 prompt echoes).
+ * Returns number of drafted tokens (0 if miss).
+ */
+int tripi_pld_propose_l2_only(
+    TriPiPld *pld,
+    int32_t cur,
+    int max_k,
+    int32_t *out_draft
+);
+
 typedef struct {
     uint64_t l1_proposals;
     uint64_t l1_proposed_tokens;

@@ -58,6 +58,8 @@
 #include "tripi_v2.h"
 #include "tripi_hash.h"
 #include "tripi_json.h"
+#include "tripi_mkkv.h"
+#include "tripi_mkkv_cache.h"
 #include "tripi_mm.h"
 #include "tripi_ollama.h"
 #include "tripi_pld.h"
@@ -160,6 +162,7 @@ typedef struct {
 
     TriPiHttpRouter    router;
     TriPiOllamaContext ollama_ctx;
+    TriPiMkkvCache    *mkkv_cache;
 
     pthread_mutex_t    stat_mu;
     pthread_mutex_t    mm_mu;
@@ -538,8 +541,22 @@ static int pump_sse_nonblocking(int fd, TriPiSchedReq *sreq, const char *req_id,
                             tripi_jb_printf(&tx, ",\"media_digest\":\"%s\",\"n_vis_tokens\":%d",
                                             mprep->media_digest, mprep->n_vis_tokens);
                         }
+                        if (tripi_sched_req_was_mkkv_injected(sreq)) {
+                            tripi_jb_printf(&tx,
+                                ",\"mongrel_kv_injected\":true,\"mkkv_tokens\":%d"
+                                ",\"mkkv_dequant_ms\":%.2f,\"mkkv_inject_ms\":%.2f",
+                                tripi_sched_req_mkkv_tokens(sreq),
+                                tripi_sched_req_mkkv_dequant_ms(sreq),
+                                tripi_sched_req_mkkv_inject_ms(sreq));
+                        }
+                        if (out_stats->pld_l2_accepted > 0) {
+                            tripi_jb_printf(&tx, ",\"pld_l2_accepted\":%d", out_stats->pld_l2_accepted);
+                        }
                         jb_append_recall_stats(&tx, rres);
                         tripi_jb_putc(&tx, '}');
+                    }
+                    if (tripi_sched_req_was_mkkv_injected(sreq)) {
+                        tripi_jb_puts(&tx, ",\"mongrel_kv_injected\":true");
                     }
                     if (include_usage) {
                         tripi_jb_puts(&tx, "}\n\ndata: {\"id\":");
@@ -651,6 +668,29 @@ static void split_thinking(const char *text, size_t len,
 /* ============================================================================
  * Endpoint Handlers
  * ============================================================================ */
+static int resolve_http_tenant_id(const TriPiHttpReq *req, const char *tenant_js,
+                                  char *out, size_t out_cap) {
+    const char *raw_tenant = (tenant_js && tenant_js[0]) ? tenant_js
+                           : ((req && req->tenant_hdr[0]) ? req->tenant_hdr : "");
+    if (strlen(raw_tenant) >= out_cap) return -1;
+    if (req && req->auth[0]) {
+        char ahash[TRIPI_SHA256_HEX];
+        tripi_sha256_bytes_hex(req->auth, strlen(req->auth), ahash);
+        if (raw_tenant[0]) {
+            char thash[TRIPI_SHA256_HEX];
+            tripi_sha256_bytes_hex(raw_tenant, strlen(raw_tenant), thash);
+            snprintf(out, out_cap, "auth_%.16s_%.16s", ahash, thash);
+        } else {
+            snprintf(out, out_cap, "auth_%.16s", ahash);
+        }
+    } else if (raw_tenant[0]) {
+        snprintf(out, out_cap, "%s", raw_tenant);
+    } else {
+        snprintf(out, out_cap, "default");
+    }
+    return 0;
+}
+
 static void handle_health(ServerState *srv, int fd) {
     double rss = 0, hwm = 0;
     tripi_proc_mem_mib(&rss, &hwm);
@@ -670,6 +710,9 @@ static void handle_health(ServerState *srv, int fd) {
     tripi_jb_printf(&jb,
         ",\"tmax\":%d,\"global_kv_window\":%d,\"global_kv_sinks\":%d,\"global_kv_ring\":%d"
         ",\"effective_context_window\":%d,\"has_fused_topk\":%s,\"supports_assistant_prefill\":true"
+        ",\"supports_mongrel_kv_v2\":%s"
+        ",\"supports_mongrel_kv_page_cache\":%s"
+        ",\"supports_literal_hints\":%s"
         ",\"vocab\":%d,\"has_npu\":%s,\"has_gpu_head\":%s"
         ",\"has_mtp\":%s,\"has_loopres\":%s,\"effective_nl\":%d,\"has_recall\":%s,\"recall_auto\":%s,\"recall_min_score\":%.2f,\"multimodal_ready\":%s,\"vision_gpu_active\":%s"
         ",\"vpu_enabled\":%s,\"image_gen_ready\":%s,\"can_batch\":%s,\"effective_batch_cap\":%d"
@@ -680,6 +723,9 @@ static void handle_health(ServerState *srv, int fd) {
         srv->info.global_kv_ring,
         srv->info.effective_context_window > 0 ? srv->info.effective_context_window : srv->info.tmax,
         srv->info.has_fused_topk ? "true" : "false",
+        (srv->info.family == TRIPI_FAMILY_GEMMA4 && srv->info.global_kv_ring > 0) ? "true" : "false",
+        (srv->info.family == TRIPI_FAMILY_GEMMA4 && srv->info.global_kv_ring > 0 && srv->mkkv_cache != NULL) ? "true" : "false",
+        (srv->info.family == TRIPI_FAMILY_GEMMA4 && srv->info.has_drafter) ? "true" : "false",
         srv->info.vocab,
         srv->info.has_npu ? "true" : "false",
         srv->info.has_gpu_head ? "true" : "false",
@@ -1721,6 +1767,198 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
     const char *conv_id   = tripi_json_get_str(j, "conversation_id", "");
     const char *tenant_js = tripi_json_get_str(j, "tenant_id", "");
 
+    /* Optional Tier 2 #8 MKKV v1/v2 page payload (inline base64 or resident page handle) */
+    uint8_t *mkkv_blob = NULL;
+    TriPiMkkvCacheEntry *mkkv_ref = NULL;
+    size_t   mkkv_len  = 0;
+    int32_t  mkkv_pos_offset = 0;
+    uint32_t mkkv_n_tokens   = 0;
+    const TriPiJson *jmkkv   = tripi_json_get(j, "mongrel_kv_v2_b64");
+    const TriPiJson *jhandle = tripi_json_get(j, "mongrel_kv_page_handle");
+    bool has_jmkkv   = (jmkkv && jmkkv->type != TRIPI_JSON_NULL);
+    bool has_jhandle = (jhandle && jhandle->type != TRIPI_JSON_NULL);
+    if (has_jmkkv && has_jhandle) {
+        tripi_json_free(j);
+        send_http_error_param(fd, 400, "Bad Request", "mongrel_kv_page_handle",
+                              "cannot specify both mongrel_kv_v2_b64 and mongrel_kv_page_handle");
+        return;
+    }
+    if (has_jmkkv || has_jhandle) {
+        if (srv->info.family != TRIPI_FAMILY_GEMMA4 || srv->info.global_kv_ring <= 0) {
+            tripi_json_free(j);
+            send_http_error_param(fd, 400, "Bad Request",
+                                  has_jhandle ? "mongrel_kv_page_handle" : "mongrel_kv_v2_b64",
+                                  "server does not support mongrel_kv_v2 injection on this model");
+            return;
+        }
+        const TriPiJson *jpoff = tripi_json_get(j, "mongrel_kv_pos_offset");
+        if (jpoff && jpoff->type != TRIPI_JSON_NULL) {
+            if (jpoff->type != TRIPI_JSON_NUMBER || jpoff->v.num < 0.0 || jpoff->v.num > 1e9 ||
+                (double)(int32_t)jpoff->v.num != jpoff->v.num) {
+                tripi_json_free(j);
+                send_http_error_param(fd, 400, "Bad Request", "mongrel_kv_pos_offset",
+                                      "mongrel_kv_pos_offset must be a non-negative integer");
+                return;
+            }
+            mkkv_pos_offset = (int32_t)jpoff->v.num;
+        }
+    }
+    if (has_jhandle) {
+        if (!srv->mkkv_cache || jhandle->type != TRIPI_JSON_STRING ||
+            !tripi_mkkv_cache_handle_valid(jhandle->v.str.s)) {
+            tripi_json_free(j);
+            send_http_error_param(fd, 400, "Bad Request", "mongrel_kv_page_handle",
+                                  "invalid mongrel_kv_page_handle");
+            return;
+        }
+        char eff_tenant[64];
+        if (resolve_http_tenant_id(req, tenant_js, eff_tenant, sizeof(eff_tenant)) != 0) {
+            tripi_json_free(j);
+            send_http_error_param(fd, 400, "Bad Request", "tenant_id",
+                                  "tenant_id exceeds maximum length of 63 bytes");
+            return;
+        }
+        mkkv_ref = tripi_mkkv_cache_get_ref(srv->mkkv_cache, eff_tenant, jhandle->v.str.s);
+        if (!mkkv_ref) {
+            tripi_json_free(j);
+            send_http_error_param(fd, 404, "Not Found", "mongrel_kv_page_handle",
+                                  "resident MKKV page handle not found for tenant");
+            return;
+        }
+        if (mkkv_pos_offset > 0 && mkkv_ref->has_local) {
+            tripi_mkkv_cache_release(srv->mkkv_cache, mkkv_ref);
+            tripi_json_free(j);
+            send_http_error_param(fd, 400, "Bad Request", "mongrel_kv_pos_offset",
+                                  "nonzero mongrel_kv_pos_offset unsupported on scope with local SWA layers");
+            return;
+        }
+        mkkv_len      = mkkv_ref->len;
+        mkkv_n_tokens = mkkv_ref->n_tokens;
+    } else if (has_jmkkv) {
+        if (jmkkv->type != TRIPI_JSON_STRING || !jmkkv->v.str.s || jmkkv->v.str.len == 0) {
+            tripi_json_free(j);
+            send_http_error_param(fd, 400, "Bad Request", "mongrel_kv_v2_b64",
+                                  "mongrel_kv_v2_b64 must be a non-empty base64 string");
+            return;
+        }
+        if (tripi_base64_decode(jmkkv->v.str.s, jmkkv->v.str.len, &mkkv_blob, &mkkv_len) != 0) {
+            free(mkkv_blob);
+            tripi_json_free(j);
+            send_http_error_param(fd, 400, "Bad Request", "mongrel_kv_v2_b64",
+                                  "invalid base64 payload in mongrel_kv_v2_b64");
+            return;
+        }
+        TriPiMkkvParsed mp;
+        char merr[256] = {0};
+        if (tripi_mkkv_parse(mkkv_blob, mkkv_len, &mp, merr, sizeof(merr)) != 0 ||
+            tripi_mkkv_validate_numeric(&mp, merr, sizeof(merr)) != 0) {
+            free(mkkv_blob);
+            tripi_json_free(j);
+            send_http_error_param(fd, 400, "Bad Request", "mongrel_kv_v2_b64",
+                                  merr[0] ? merr : "invalid MKKV v1/v2 payload");
+            return;
+        }
+        if (mkkv_pos_offset > 0 && tripi_mkkv_scope_has_local(mp.scope_id)) {
+            free(mkkv_blob);
+            tripi_json_free(j);
+            send_http_error_param(fd, 400, "Bad Request", "mongrel_kv_pos_offset",
+                                  "nonzero mongrel_kv_pos_offset unsupported on scope with local SWA layers");
+            return;
+        }
+        mkkv_n_tokens = mp.n_tokens;
+    }
+    const bool has_mkkv = (mkkv_blob != NULL || mkkv_ref != NULL);
+    const uint8_t *mkkv_src = mkkv_blob ? mkkv_blob : (mkkv_ref ? mkkv_ref->blob : NULL);
+
+    /* Optional Tier 2 #10 per-request tenant-isolated literal_hints for L2 PLD speculation */
+    int32_t *hint_ids = NULL;
+    int32_t  hint_len = 0;
+    const TriPiJson *jhints = tripi_json_get(j, "literal_hints");
+    if (jhints && jhints->type != TRIPI_JSON_NULL) {
+        if (jhints->type != TRIPI_JSON_ARRAY) {
+            free(mkkv_blob);
+            tripi_json_free(j);
+            send_http_error_param(fd, 400, "Bad Request", "literal_hints",
+                                  "literal_hints must be an array of strings");
+            return;
+        }
+        if (jhints->v.arr.len > 64u) {
+            free(mkkv_blob);
+            tripi_json_free(j);
+            send_http_error_param(fd, 400, "Bad Request", "literal_hints",
+                                  "literal_hints exceeds maximum of 64 entries");
+            return;
+        }
+        for (size_t i = 0; i < jhints->v.arr.len; i++) {
+            const TriPiJson *it = jhints->v.arr.items[i];
+            if (!it || it->type != TRIPI_JSON_STRING || !it->v.str.s) {
+                free(hint_ids);
+                free(mkkv_blob);
+                tripi_json_free(j);
+                send_http_error_param(fd, 400, "Bad Request", "literal_hints",
+                                      "every literal_hints entry must be a string");
+                return;
+            }
+            if (it->v.str.len > 256u) {
+                free(hint_ids);
+                free(mkkv_blob);
+                tripi_json_free(j);
+                send_http_error_param(fd, 400, "Bad Request", "literal_hints",
+                                      "literal_hints entry exceeds maximum length of 256 bytes");
+                return;
+            }
+        }
+        const TriPiTokenizer *htok = tripi_engine_tokenizer(srv->eng);
+        if (htok && jhints->v.arr.len > 0) {
+            const int32_t max_hint_ints = 16384;
+            int32_t cap = 256;
+            hint_ids = (int32_t *)malloc((size_t)cap * sizeof(int32_t));
+            if (hint_ids) {
+                char sp_buf[260];
+                for (size_t i = 0; i < jhints->v.arr.len && hint_len < max_hint_ints; i++) {
+                    const TriPiJson *it = jhints->v.arr.items[i];
+                    if (it->v.str.len == 0) continue;
+                    int variants = (it->v.str.s[0] != ' ') ? 2 : 1;
+                    for (int v = 0; v < variants && hint_len < max_hint_ints; v++) {
+                        const char *ts = it->v.str.s;
+                        size_t tl = it->v.str.len;
+                        if (v == 1) {
+                            sp_buf[0] = ' ';
+                            memcpy(sp_buf + 1, it->v.str.s, it->v.str.len);
+                            sp_buf[1 + it->v.str.len] = '\0';
+                            ts = sp_buf;
+                            tl = it->v.str.len + 1u;
+                        }
+                        int32_t *enc = NULL;
+                        int32_t nenc = tripi_tok_encode(htok, ts, tl, 0, false, &enc);
+                        if (nenc >= 2 && enc) {
+                            int32_t need = nenc + 1; /* +1 for -1 sentinel */
+                            if (hint_len + need <= max_hint_ints) {
+                                if (hint_len + need > cap) {
+                                    int32_t ncap = cap;
+                                    while (ncap < hint_len + need) ncap *= 2;
+                                    if (ncap > max_hint_ints) ncap = max_hint_ints;
+                                    int32_t *nh = (int32_t *)realloc(hint_ids, (size_t)ncap * sizeof(int32_t));
+                                    if (nh) { hint_ids = nh; cap = ncap; }
+                                }
+                                if (hint_len + need <= cap) {
+                                    memcpy(hint_ids + hint_len, enc, (size_t)nenc * sizeof(int32_t));
+                                    hint_len += nenc;
+                                    hint_ids[hint_len++] = -1;
+                                }
+                            }
+                        }
+                        free(enc);
+                    }
+                }
+                if (hint_len == 0) {
+                    free(hint_ids);
+                    hint_ids = NULL;
+                }
+            }
+        }
+    }
+
     const char *custom_stops[16];
     int n_custom_stops = 0;
     const TriPiJson *jstop = tripi_json_get(j, "stop");
@@ -1756,13 +1994,24 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
     if (is_chat) {
         const TriPiJson *jmsgs = tripi_json_get(j, "messages");
         if (!jmsgs || jmsgs->type != TRIPI_JSON_ARRAY || jmsgs->v.arr.len == 0) {
+            free(hint_ids);
+            free(mkkv_blob);
             tripi_json_free(j);
             send_http_error(fd, 400, "Bad Request", "missing non-empty 'messages' array");
             return;
         }
         bool has_media = tripi_mm_messages_have_media(jmsgs);
         if (has_media) {
+            if (mkkv_blob) {
+                free(hint_ids);
+                free(mkkv_blob);
+                tripi_json_free(j);
+                send_http_error_param(fd, 400, "Bad Request", "mongrel_kv_v2_b64",
+                                      "mongrel_kv_v2_b64 cannot be combined with multimodal media");
+                return;
+            }
             if (!srv->mm) {
+                free(hint_ids);
                 tripi_json_free(j);
                 send_http_error(fd, 400, "Bad Request",
                                 "multimodal input received, but loaded model has no --mmproj vision projector");
@@ -1783,6 +2032,7 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
                 mrc = tripi_scheduler_run_exclusive(srv->sched, mm_prepare_excl_fn, &mctx);
             }
             if (mrc != 0) {
+                free(hint_ids);
                 tripi_mm_prepared_free(&mprep);
                 tripi_json_free(j);
                 send_http_error(fd, 400, "Bad Request", mm_err[0] ? mm_err : "multimodal preprocessing failed");
@@ -1797,6 +2047,8 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
                 const char *re_eff = tripi_json_get_str(jreas, "effort", NULL);
                 if (re_eff && re_eff[0]) {
                     if (top_effort && top_effort[0] && strcmp(top_effort, re_eff) != 0) {
+                        free(hint_ids);
+                        free(mkkv_blob);
                         tripi_json_free(j);
                         send_http_error(fd, 400, "Bad Request", "conflicting reasoning_effort controls");
                         return;
@@ -1806,6 +2058,8 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
             }
             if (tripi_tools_route(srv->info.arch, tmpl, jctk, enable_think, enable_think_explicit, top_effort, &route) != 0 ||
                 route.err != 0) {
+                free(hint_ids);
+                free(mkkv_blob);
                 tripi_json_free(j);
                 send_http_error(fd, 400, "Bad Request",
                     route.err == 1
@@ -1963,6 +2217,8 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
         const TriPiJson *jp = tripi_json_get(j, "prompt");
         bool allow_empty = (srv->info.family == TRIPI_FAMILY_PIXELLM);
         if (!jp || jp->type != TRIPI_JSON_STRING || (!allow_empty && jp->v.str.len == 0)) {
+            free(hint_ids);
+            free(mkkv_blob);
             tripi_json_free(j);
             send_http_error(fd, 400, "Bad Request",
                             allow_empty ? "missing 'prompt' string" : "missing non-empty 'prompt' string");
@@ -1990,6 +2246,8 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
     }
 
     if (!prompt_buf) {
+        free(hint_ids);
+        free(mkkv_blob);
         free(prefix_buf);
         free(recall_block);
         free(rres.merged_user);
@@ -2022,6 +2280,7 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
         free(rres.merged_user);
         rres.merged_user = NULL;
         if (src != 0) {
+            free(hint_ids);
             free(prompt_ids);
             free(prompt_embeds);
             tripi_mm_prepared_free(&mprep);
@@ -2043,6 +2302,8 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
         rres.merged_user = NULL;
         if (srv->info.family == TRIPI_FAMILY_PIXELLM) {
             if (n_prompt < 0 || n_prompt >= srv->info.tmax) {
+                free(hint_ids);
+                free(mkkv_blob);
                 free(prompt_ids);
                 tripi_json_free(j);
                 send_http_error(fd, 400, "Bad Request", "prompt exceeds 768-byte context limit");
@@ -2052,6 +2313,8 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
                 gp.max_new = srv->info.tmax - n_prompt;
             }
         } else if (n_prompt <= 0 || n_prompt >= srv->info.tmax) {
+            free(hint_ids);
+            free(mkkv_blob);
             free(prompt_ids);
             tripi_json_free(j);
             send_http_error(fd, 400, "Bad Request", "prompt empty or exceeds model max context length");
@@ -2067,17 +2330,51 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
     snprintf(req_id, sizeof(req_id), "%s-%llu", is_chat ? "chatcmpl" : "cmpl", (unsigned long long)seq);
     long created = (long)time(NULL);
 
+    if (has_mkkv) {
+        int32_t win_lim = (srv->info.global_kv_window > 0) ? srv->info.global_kv_window : srv->info.global_kv_ring;
+        if (mprep.has_media) {
+            free(hint_ids);
+            tripi_mkkv_cache_release(srv->mkkv_cache, mkkv_ref);
+            free(mkkv_blob);
+            free(prompt_ids);
+            free(prompt_embeds);
+            tripi_mm_prepared_free(&mprep);
+            tripi_json_free(j);
+            send_http_error_param(fd, 400, "Bad Request", "mongrel_kv_v2_b64",
+                                  "mongrel_kv_v2_b64 cannot be combined with multimodal media");
+            return;
+        }
+        if ((uint64_t)mkkv_pos_offset + (uint64_t)mkkv_n_tokens + (uint64_t)n_prompt > (uint64_t)win_lim ||
+            (uint64_t)mkkv_pos_offset + (uint64_t)mkkv_n_tokens + (uint64_t)n_prompt >= (uint64_t)srv->info.global_kv_ring) {
+            free(hint_ids);
+            tripi_mkkv_cache_release(srv->mkkv_cache, mkkv_ref);
+            free(mkkv_blob);
+            free(prompt_ids);
+            free(prompt_embeds);
+            tripi_mm_prepared_free(&mprep);
+            tripi_json_free(j);
+            send_http_error_param(fd, 400, "Bad Request", "mongrel_kv_v2_b64",
+                                  "injected KV tokens + prompt tokens exceed global KV ring/window");
+            return;
+        }
+    }
+
     /* Build full split-prefix checkpoint identity (always recall_digest="" at checkpoint boundary) */
     TriPiSchedSubmit sub;
     memset(&sub, 0, sizeof(sub));
     sub.prompt_ids     = prompt_ids;
     sub.prompt_embeds  = prompt_embeds;
     sub.n_prompt       = n_prompt;
-    sub.prefix_len           = prefix_tok_len;
-    sub.pin_checkpoint       = pin_ckpt;
-    sub.save_turn_checkpoint = (is_chat && !mprep.has_media && prefix_tok_len >= 16);
+    sub.prefix_len           = has_mkkv ? 0 : prefix_tok_len;
+    sub.pin_checkpoint       = has_mkkv ? false : pin_ckpt;
+    sub.save_turn_checkpoint = (!has_mkkv && is_chat && !mprep.has_media && prefix_tok_len >= 16);
     sub.stream               = stream;
-    sub.gp             = gp;
+    sub.gp                   = gp;
+    sub.mkkv_v2_blob         = mkkv_src;
+    sub.mkkv_v2_len          = mkkv_len;
+    sub.mkkv_pos_offset      = mkkv_pos_offset;
+    sub.literal_hint_ids     = hint_ids;
+    sub.literal_hint_len     = hint_len;
     snprintf(sub.prefix_id.template_id, sizeof(sub.prefix_id.template_id), "%s",
              tmpl ? tmpl : srv->info.arch);
     if (use_qwen4_prompt) {
@@ -2087,21 +2384,38 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
     if (mprep.has_media) {
         snprintf(sub.prefix_id.media_digest, sizeof(sub.prefix_id.media_digest), "%s", mprep.media_digest);
     }
-    if (tenant_js && tenant_js[0]) {
-        snprintf(sub.prefix_id.tenant_id, sizeof(sub.prefix_id.tenant_id), "%s", tenant_js);
-    } else if (req->tenant_hdr[0]) {
-        snprintf(sub.prefix_id.tenant_id, sizeof(sub.prefix_id.tenant_id), "%s", req->tenant_hdr);
-    } else if (req->auth[0]) {
-        char ahash[TRIPI_SHA256_HEX];
-        tripi_sha256_bytes_hex(req->auth, strlen(req->auth), ahash);
-        snprintf(sub.prefix_id.tenant_id, sizeof(sub.prefix_id.tenant_id), "auth_%.16s", ahash);
-    } else {
-        snprintf(sub.prefix_id.tenant_id, sizeof(sub.prefix_id.tenant_id), "default");
+    if (resolve_http_tenant_id(req, tenant_js, sub.prefix_id.tenant_id,
+                               sizeof(sub.prefix_id.tenant_id)) != 0) {
+        free(hint_ids);
+        tripi_mkkv_cache_release(srv->mkkv_cache, mkkv_ref);
+        free(mkkv_blob);
+        free(prompt_ids);
+        free(prompt_embeds);
+        tripi_mm_prepared_free(&mprep);
+        tripi_json_free(j);
+        send_http_error_param(fd, 400, "Bad Request", "tenant_id",
+                              "tenant_id exceeds maximum length of 63 bytes");
+        return;
+    }
+    if (conv_id && strlen(conv_id) >= sizeof(sub.prefix_id.conversation_id)) {
+        free(hint_ids);
+        tripi_mkkv_cache_release(srv->mkkv_cache, mkkv_ref);
+        free(mkkv_blob);
+        free(prompt_ids);
+        free(prompt_embeds);
+        tripi_mm_prepared_free(&mprep);
+        tripi_json_free(j);
+        send_http_error_param(fd, 400, "Bad Request", "conversation_id",
+                              "conversation_id exceeds maximum length of 127 bytes");
+        return;
     }
     snprintf(sub.prefix_id.conversation_id, sizeof(sub.prefix_id.conversation_id), "%s", conv_id ? conv_id : "");
     sub.prefix_id.recall_digest[0] = '\0'; /* Split-prefix checkpoint is ALWAYS independent of dynamic recall */
 
     TriPiSchedReq *sreq = tripi_scheduler_submit(srv->sched, &sub);
+    tripi_mkkv_cache_release(srv->mkkv_cache, mkkv_ref);
+    free(hint_ids);
+    free(mkkv_blob);
     free(prompt_ids);
     free(prompt_embeds);
 
@@ -2149,6 +2463,10 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
     int rc = tripi_sched_req_wait_done(sreq, &gen_ids, &n_gen, &st);
     bool prefix_hit = tripi_sched_req_was_prefix_hit(sreq);
     int cached = tripi_sched_req_cached_tokens(sreq);
+    bool mkkv_injected = tripi_sched_req_was_mkkv_injected(sreq);
+    int mkkv_toks = tripi_sched_req_mkkv_tokens(sreq);
+    double mkkv_dq_ms = tripi_sched_req_mkkv_dequant_ms(sreq);
+    double mkkv_inj_ms = tripi_sched_req_mkkv_inject_ms(sreq);
     tripi_sched_req_release(sreq);
 
     if (rc != 0) {
@@ -2258,11 +2576,23 @@ static void handle_completions(ServerState *srv, int fd, const HttpReq *req, boo
     tripi_json_free(j);
     tripi_jb_putc(&jb, ',');
     tripi_format_usage(&jb, st.prompt_tokens, st.generated_tokens, cached);
+    if (mkkv_injected) {
+        tripi_jb_puts(&jb, ",\"mongrel_kv_injected\":true");
+    }
     if (include_stats) {
         tripi_jb_printf(&jb,
             ",\"tripi_stats\":{\"pp_tps\":%.2f,\"decode_tps\":%.2f,\"ttft_ms\":%.2f"
             ",\"toks_per_pass\":%.3f,\"prefix_hit\":%s",
             st.pp_tps, st.decode_tps, st.ttft_ms, st.toks_per_pass, prefix_hit ? "true" : "false");
+        if (mkkv_injected) {
+            tripi_jb_printf(&jb,
+                ",\"mongrel_kv_injected\":true,\"mkkv_tokens\":%d"
+                ",\"mkkv_dequant_ms\":%.2f,\"mkkv_inject_ms\":%.2f",
+                mkkv_toks, mkkv_dq_ms, mkkv_inj_ms);
+        }
+        if (st.pld_l2_accepted > 0) {
+            tripi_jb_printf(&jb, ",\"pld_l2_accepted\":%d", st.pld_l2_accepted);
+        }
         if (mprep.has_media) {
             tripi_jb_printf(&jb,
                 ",\"media_digest\":\"%s\",\"n_vis_tokens\":%d,\"n_images\":%d,\"n_video_frames\":%d"
@@ -2921,6 +3251,108 @@ static void route_images_generations(int fd, const TriPiHttpReq *req, void *ctx)
 static void route_detect(int fd, const TriPiHttpReq *req, void *ctx) {
     handle_detect((ServerState *)ctx, fd, req);
 }
+static void handle_mkkv_page_put(ServerState *srv, int fd, const TriPiHttpReq *req) {
+    if (!srv->mkkv_cache || srv->info.family != TRIPI_FAMILY_GEMMA4 || srv->info.global_kv_ring <= 0) {
+        send_http_error(fd, 400, "Bad Request", "resident MKKV page cache unavailable on this model");
+        return;
+    }
+    TriPiJson *j = tripi_json_parse(req->body, req->body_len);
+    if (!j || j->type != TRIPI_JSON_OBJECT) {
+        tripi_json_free(j);
+        send_http_error(fd, 400, "Bad Request", "invalid JSON body");
+        return;
+    }
+    const char *handle    = tripi_json_get_str(j, "page_handle", "");
+    const char *tenant_js = tripi_json_get_str(j, "tenant_id", "");
+    const TriPiJson *jmkkv = tripi_json_get(j, "mongrel_kv_v2_b64");
+    if (!tripi_mkkv_cache_handle_valid(handle)) {
+        tripi_json_free(j);
+        send_http_error_param(fd, 400, "Bad Request", "page_handle",
+                              "page_handle must be 1..64 ASCII [A-Za-z0-9._:-]");
+        return;
+    }
+    if (!jmkkv || jmkkv->type != TRIPI_JSON_STRING || !jmkkv->v.str.s || jmkkv->v.str.len == 0) {
+        tripi_json_free(j);
+        send_http_error_param(fd, 400, "Bad Request", "mongrel_kv_v2_b64",
+                              "mongrel_kv_v2_b64 must be a non-empty base64 string");
+        return;
+    }
+    char eff_tenant[64];
+    if (resolve_http_tenant_id(req, tenant_js, eff_tenant, sizeof(eff_tenant)) != 0) {
+        tripi_json_free(j);
+        send_http_error_param(fd, 400, "Bad Request", "tenant_id",
+                              "tenant_id exceeds maximum length of 63 bytes");
+        return;
+    }
+    uint8_t *blob = NULL;
+    size_t blen = 0;
+    if (tripi_base64_decode(jmkkv->v.str.s, jmkkv->v.str.len, &blob, &blen) != 0) {
+        free(blob);
+        tripi_json_free(j);
+        send_http_error_param(fd, 400, "Bad Request", "mongrel_kv_v2_b64",
+                              "invalid base64 payload");
+        return;
+    }
+    TriPiMkkvParsed mp;
+    char merr[256] = {0};
+    if (tripi_mkkv_parse(blob, blen, &mp, merr, sizeof(merr)) != 0 ||
+        tripi_mkkv_validate_numeric(&mp, merr, sizeof(merr)) != 0) {
+        free(blob);
+        tripi_json_free(j);
+        send_http_error_param(fd, 400, "Bad Request", "mongrel_kv_v2_b64",
+                              merr[0] ? merr : "invalid MKKV v1/v2 payload");
+        return;
+    }
+    bool has_local = tripi_mkkv_scope_has_local(mp.scope_id);
+    int prc = tripi_mkkv_cache_put(srv->mkkv_cache, eff_tenant, handle, blob, blen, mp.n_tokens, has_local);
+    free(blob);
+    if (prc != 0) {
+        tripi_json_free(j);
+        send_http_error(fd, 507, "Insufficient Storage", "MKKV page cache full or page exceeds cache cap");
+        return;
+    }
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, 256);
+    tripi_jb_puts(&jb, "{\"stored\":true,\"page_handle\":");
+    tripi_jb_cstr(&jb, handle);
+    tripi_jb_printf(&jb, ",\"bytes\":%zu,\"n_tokens\":%u,\"has_local\":%s}",
+                    blen, (unsigned)mp.n_tokens, has_local ? "true" : "false");
+    tripi_json_free(j);
+    send_http_json(fd, 200, "OK", jb.buf, jb.len);
+    tripi_jb_free(&jb);
+}
+
+static void handle_mkkv_page_delete(ServerState *srv, int fd, const TriPiHttpReq *req) {
+    static const char prefix[] = "/v1/mkkv/pages/";
+    const char *handle = req->path + (sizeof(prefix) - 1u);
+    if (!srv->mkkv_cache || !tripi_mkkv_cache_handle_valid(handle)) {
+        send_http_error_param(fd, 400, "Bad Request", "page_handle",
+                              "invalid mongrel_kv_page_handle");
+        return;
+    }
+    char eff_tenant[64];
+    if (resolve_http_tenant_id(req, "", eff_tenant, sizeof(eff_tenant)) != 0) {
+        send_http_error_param(fd, 400, "Bad Request", "tenant_id",
+                              "tenant_id exceeds maximum length of 63 bytes");
+        return;
+    }
+    bool deleted = tripi_mkkv_cache_del(srv->mkkv_cache, eff_tenant, handle);
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, 128);
+    tripi_jb_printf(&jb, "{\"deleted\":%s,\"page_handle\":", deleted ? "true" : "false");
+    tripi_jb_cstr(&jb, handle);
+    tripi_jb_putc(&jb, '}');
+    send_http_json(fd, 200, "OK", jb.buf, jb.len);
+    tripi_jb_free(&jb);
+}
+
+static void route_mkkv_page_put(int fd, const TriPiHttpReq *req, void *ctx) {
+    handle_mkkv_page_put((ServerState *)ctx, fd, req);
+}
+static void route_mkkv_page_delete(int fd, const TriPiHttpReq *req, void *ctx) {
+    handle_mkkv_page_delete((ServerState *)ctx, fd, req);
+}
+
 static void route_recall_ingest(int fd, const TriPiHttpReq *req, void *ctx) {
     handle_recall_ingest((ServerState *)ctx, fd, req);
 }
@@ -2957,6 +3389,8 @@ static void server_init_router(ServerState *srv) {
     tripi_http_router_add(&srv->router, "POST", "/v1/recall/compress",    false, route_recall_compress,    srv);
     tripi_http_router_add(&srv->router, "POST", "/v1/recall/range",       false, route_recall_range,       srv);
     tripi_http_router_add(&srv->router, "POST", "/v1/recall/reindex",     false, route_recall_reindex,     srv);
+    tripi_http_router_add(&srv->router, "POST", "/v1/mkkv/pages",         false, route_mkkv_page_put,      srv);
+    tripi_http_router_add(&srv->router, "DELETE", "/v1/mkkv/pages/",      true,  route_mkkv_page_delete,   srv);
 
     /* Ollama-compatible /api/... endpoints sharing the same port and scheduler */
     TriPiOllamaBackend obe;
@@ -3297,6 +3731,8 @@ int main(int argc, char **argv) {
     srv.default_include_stats     = inc_stats;
     srv.max_body_bytes        = max_body;
     srv.start_time            = tripi_mono_sec();
+    srv.mkkv_cache            = tripi_mkkv_cache_create(TRIPI_MKKV_CACHE_DEFAULT_MAX_BYTES,
+                                                        TRIPI_MKKV_CACHE_DEFAULT_MAX_ENTRIES);
     pthread_mutex_init(&srv.stat_mu, NULL);
     pthread_mutex_init(&srv.mm_mu, NULL);
     pthread_mutex_init(&srv.ptok_mu, NULL);
@@ -3571,6 +4007,8 @@ int main(int argc, char **argv) {
     tripi_mm_close(srv.mm);
     tripi_recall_store_close(srv.recall);
     tripi_tool_archive_destroy(srv.archive);
+    tripi_mkkv_cache_destroy(srv.mkkv_cache);
+    srv.mkkv_cache = NULL;
     if (srv.sched) tripi_scheduler_destroy(srv.sched);
     if (srv.eng) tripi_engine_destroy(srv.eng);
     for (int i = 0; i < TRIPI_PTOK_CACHE_SLOTS; i++) {

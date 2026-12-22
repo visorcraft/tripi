@@ -421,6 +421,41 @@ int tripi_pld_propose(
     return 0;
 }
 
+int tripi_pld_propose_l2_only(
+    TriPiPld *pld,
+    int32_t cur,
+    int max_k,
+    int32_t *out_draft
+) {
+    if (!pld || !out_draft || max_k <= 0) return 0;
+
+    PldCorpusSnapshot *snap = pld->pinned;
+    bool temp_ref = false;
+    if (!snap) {
+        snap = snapshot_acquire_published(pld);
+        temp_ref = (snap != NULL);
+    }
+    if (snap && snap->corp_len > 0) {
+        int n = probe_index(
+            snap->corp, snap->corp_len, &snap->idx2, &snap->idx3,
+            pld->hist, pld->hist_len, cur,
+            pld->min_ngram, pld->max_ngram, pld->min_proposal_len, pld->bigram_max_span, max_k,
+            out_draft
+        );
+        if (temp_ref) snapshot_release(snap);
+        if (n > 0) {
+            pld->stats.l2_proposals++;
+            pld->stats.l2_proposed_tokens += (uint64_t)n;
+            return n;
+        }
+    } else if (temp_ref) {
+        snapshot_release(snap);
+    }
+
+    pld->stats.misses++;
+    return 0;
+}
+
 void tripi_pld_get_stats(const TriPiPld *pld, TriPiPldStats *out) {
     if (!pld || !out) return;
     *out = pld->stats;

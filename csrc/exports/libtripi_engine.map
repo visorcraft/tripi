@@ -97,6 +97,7 @@ TRIPI_ENGINE_1.0 {
         tripi_engine_generate_embeds_ex;
         tripi_engine_generate_embeds_handoff;
         tripi_engine_generate_gemma4_resume;
+        tripi_engine_generate_gemma4_from_kv;
         tripi_engine_generate_embeds;
         tripi_engine_generate_ids;
         tripi_proc_mem_mib;
@@ -115,6 +116,7 @@ TRIPI_ENGINE_1.0 {
         tripi_anima_vae_free;
         tripi_anima_vae_load;
         tripi_base64_encode;
+        tripi_base64_decode;
         tripi_bind_cix_ops;
         tripi_bind_vision_ops;
         tripi_bind_vpu_ops;
@@ -128,9 +130,13 @@ TRIPI_ENGINE_1.0 {
         tripi_detect_validate_text;
         tripi_format_error;
         tripi_format_usage;
+        tripi_gemma4_capture_mkkv_v2;
+        tripi_gemma4_inject_mkkv_v2;
         tripi_gemma4_phys_offset;
         tripi_gemma4_phys_pos;
+        tripi_gemma4_prefill;
         tripi_gemma4_rebase_count;
+        tripi_gemma4_reset;
         tripi_gemma4_slot_copy;
         tripi_gemma4_slot_detach_active;
         tripi_gemma4_slot_load_live;
@@ -152,6 +158,9 @@ TRIPI_ENGINE_1.0 {
         tripi_i4_pipeline_free;
         tripi_i4_pipeline_load;
         tripi_jb_cstr;
+        tripi_mkkv_parse;
+        tripi_mkkv_validate_numeric;
+        tripi_mkkv_scope_has_local;
         tripi_jb_free;
         tripi_jb_init;
         tripi_jb_json;
