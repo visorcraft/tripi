@@ -228,7 +228,31 @@ typedef struct {
     size_t               df_cap;
     size_t               df_size;
     uint64_t             df_docs;
+    /* R2: Immutable server-derived scope binding (empty for trusted repo partition) */
+    char                 scope_key[65];
+    bool                 is_scoped;
 } tripi_recall_ctx_t;
+
+static bool recall_scope_key_valid(const char *k) {
+    if (!k || !k[0]) return false;
+    size_t len = 0;
+    for (; k[len]; len++) {
+        unsigned char c = (unsigned char)k[len];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '-';
+        if (!ok || len >= 64u) return false;
+    }
+    return len > 0u;
+}
+
+static bool recall_ctx_matches_scope(const tripi_recall_ctx_t *ctx, const char *expected_scope_key) {
+    if (!ctx) return false;
+    if (ctx->is_scoped) {
+        return (expected_scope_key && expected_scope_key[0] &&
+                strcmp(ctx->scope_key, expected_scope_key) == 0);
+    }
+    return (!expected_scope_key || !expected_scope_key[0]);
+}
 
 #define LOAD_SYM(ctx, field, sym)                                      \
     do {                                                               \
@@ -245,7 +269,8 @@ TRIPI_RECALL_API tripi_recall_ctx_t *tripi_recall_init(const char *libmongreldb_
     if (!libmongreldb_path || !libmongreldb_path[0]) return NULL;
     tripi_recall_ctx_t *ctx = (tripi_recall_ctx_t *)calloc(1, sizeof(*ctx));
     if (!ctx) return NULL;
-    ctx->dl = dlopen(libmongreldb_path, RTLD_NOW | RTLD_LOCAL);
+    bool is_self = (strcmp(libmongreldb_path, "@self") == 0);
+    ctx->dl = dlopen(is_self ? NULL : libmongreldb_path, RTLD_NOW | RTLD_LOCAL);
     if (!ctx->dl) {
         free(ctx);
         return NULL;
@@ -272,6 +297,30 @@ TRIPI_RECALL_API tripi_recall_ctx_t *tripi_recall_init(const char *libmongreldb_
     }
     ctx->df_lock_init = true;
     return ctx;
+}
+
+TRIPI_RECALL_API void tripi_recall_free(tripi_recall_ctx_t *ctx);
+
+TRIPI_RECALL_API tripi_recall_ctx_t *tripi_recall_init_scoped(
+    const char *libmongreldb_path,
+    const char *scope_key
+) {
+    if (!recall_scope_key_valid(scope_key)) return NULL;
+    tripi_recall_ctx_t *ctx = tripi_recall_init(libmongreldb_path);
+    if (!ctx) return NULL;
+    size_t klen = strlen(scope_key);
+    if (klen >= sizeof(ctx->scope_key)) {
+        tripi_recall_free(ctx);
+        return NULL;
+    }
+    memcpy(ctx->scope_key, scope_key, klen + 1u);
+    ctx->is_scoped = true;
+    return ctx;
+}
+
+TRIPI_RECALL_API const char *tripi_recall_ctx_scope_key(const tripi_recall_ctx_t *ctx) {
+    if (!ctx) return "";
+    return ctx->scope_key;
 }
 
 TRIPI_RECALL_API void tripi_recall_reset_df(tripi_recall_ctx_t *ctx) {
@@ -999,6 +1048,8 @@ TRIPI_RECALL_API int32_t tripi_recall_bulk_load_flat(
     if (n_rows < 256) nt = 1;
 
     int32_t rc = MDB_OK;
+    bool worker_join_failed = false;
+    encode_job_t *heap_jobs = NULL;
     if (nt == 1) {
         encode_job_t job = {
             .ctx = ctx, .start = 0, .end = n_rows, .start_cid = start_cid,
@@ -1012,7 +1063,15 @@ TRIPI_RECALL_API int32_t tripi_recall_bulk_load_flat(
         encode_worker_run(&job);
         rc = job.rc;
     } else {
-        encode_job_t jobs[3];
+        heap_jobs = (encode_job_t *)calloc(3, sizeof(encode_job_t));
+        if (!heap_jobs) {
+            free(cells);
+            free(row_slices);
+            free(sp_ptrs);
+            free(sp_lens);
+            free(sp_owned);
+            return -8;
+        }
         pthread_t th[3];
         bool spawned[3] = { false, false, false };
         size_t chunk = (n_rows + (size_t)nt - 1) / (size_t)nt;
@@ -1022,7 +1081,7 @@ TRIPI_RECALL_API int32_t tripi_recall_bulk_load_flat(
             size_t e = s + chunk;
             if (s >= n_rows) break;
             if (e > n_rows) e = n_rows;
-            jobs[t] = (encode_job_t){
+            heap_jobs[t] = (encode_job_t){
                 .ctx = ctx, .start = s, .end = e, .start_cid = start_cid,
                 .ncols = ncols, .embed_dim = (embs ? embed_dim : 0),
                 .pos_start = pos_start, .pos_end = pos_end,
@@ -1033,30 +1092,37 @@ TRIPI_RECALL_API int32_t tripi_recall_bulk_load_flat(
             };
             n_jobs = t + 1;
             if (t > 0) {
-                if (pthread_create(&th[t], NULL, encode_worker_thread, &jobs[t]) == 0) {
+                if (pthread_create(&th[t], NULL, encode_worker_thread, &heap_jobs[t]) == 0) {
                     spawned[t] = true;
                 } else {
-                    encode_worker_run(&jobs[t]);
+                    encode_worker_run(&heap_jobs[t]);
                 }
             }
         }
         if (n_jobs > 0) {
-            encode_worker_run(&jobs[0]);
+            encode_worker_run(&heap_jobs[0]);
         }
         for (int t = 1; t < n_jobs; t++) {
             if (spawned[t]) {
                 int jrc = pthread_join(th[t], NULL);
                 if (jrc != 0) {
-                    /* Unjoined worker may still hold pointers to stack jobs[] or
-                     * shared buffers; abort immediately rather than risk UAF. */
-                    abort();
+                    /* Fail safely without terminating the process or causing UAF on buffers an unjoined worker could still touch. */
+                    worker_join_failed = true;
+                    rc = -1;
                 }
             }
         }
-        for (int t = 0; t < n_jobs; t++) {
-            if (jobs[t].rc != MDB_OK && rc == MDB_OK) rc = jobs[t].rc;
+        if (!worker_join_failed) {
+            for (int t = 0; t < n_jobs; t++) {
+                if (heap_jobs[t].rc != MDB_OK && rc == MDB_OK) rc = heap_jobs[t].rc;
+            }
         }
     }
+
+    if (worker_join_failed) {
+        return -1;
+    }
+    free(heap_jobs);
 
     if (rc == MDB_OK) {
         mdb_row_input_array batch_in = { .data = row_slices, .len = n_rows };
@@ -1603,6 +1669,66 @@ TRIPI_RECALL_API tripi_recall_result_t *tripi_recall_query_flat_ex(
     return res;
 }
 
+TRIPI_RECALL_API int32_t tripi_recall_bulk_load_scoped(
+    tripi_recall_ctx_t *ctx,
+    const char *expected_scope_key,
+    mongreldb_table_t *tbl,
+    int64_t start_cid,
+    size_t n_rows,
+    const int64_t  *pos_start,
+    const int64_t  *pos_end,
+    const uint8_t  *text_buf,
+    size_t          text_buf_len,
+    const uint64_t *text_offs,
+    const uint64_t *text_lens,
+    const uint32_t *tok_buf,
+    size_t          tok_buf_elems,
+    const uint64_t *tok_offs,
+    const uint64_t *tok_lens,
+    const float    *embs,
+    size_t          emb_buf_elems,
+    size_t          embed_dim,
+    int             n_threads
+) {
+    if (!recall_ctx_matches_scope(ctx, expected_scope_key)) return -2;
+    return tripi_recall_bulk_load_flat(
+        ctx, tbl, start_cid, n_rows,
+        pos_start, pos_end,
+        text_buf, text_buf_len, text_offs, text_lens,
+        tok_buf, tok_buf_elems, tok_offs, tok_lens,
+        embs, emb_buf_elems, embed_dim, n_threads
+    );
+}
+
+TRIPI_RECALL_API tripi_recall_result_t *tripi_recall_query_scoped_ex(
+    tripi_recall_ctx_t *ctx,
+    const char *expected_scope_key,
+    mongreldb_table_t *tbl,
+    int mode,
+    int allow_fm_fallback,
+    const uint8_t *query_text,
+    size_t query_text_len,
+    const uint8_t *fm_pat,
+    size_t fm_pat_len,
+    const float *query_emb,
+    size_t embed_dim,
+    size_t top_k,
+    int64_t max_pos,
+    double sparse_weight,
+    double ann_weight,
+    uint32_t rrf_k,
+    int filter_stopwords,
+    int ann_rerank
+) {
+    if (!recall_ctx_matches_scope(ctx, expected_scope_key)) return NULL;
+    return tripi_recall_query_flat_ex(
+        ctx, tbl, mode, allow_fm_fallback,
+        query_text, query_text_len, fm_pat, fm_pat_len,
+        query_emb, embed_dim, top_k, max_pos,
+        sparse_weight, ann_weight, rrf_k, filter_stopwords, ann_rerank
+    );
+}
+
 TRIPI_RECALL_API tripi_recall_result_t *tripi_recall_query_flat(
     tripi_recall_ctx_t *ctx,
     mongreldb_table_t *tbl,
@@ -1651,6 +1777,8 @@ typedef struct {
     size_t             carry_len;
     uint64_t           total_terms;
     uint64_t           distinct_terms;
+    char               scope_key[65];
+    bool               is_scoped;
 } tripi_stats_t;
 
 typedef struct {
@@ -1696,6 +1824,24 @@ static inline uint8_t stats_lower_byte(uint8_t b) {
 
 TRIPI_RECALL_API tripi_stats_t *tripi_stats_create(void) {
     return (tripi_stats_t *)calloc(1, sizeof(tripi_stats_t));
+}
+
+TRIPI_RECALL_API tripi_stats_t *tripi_stats_create_scoped(const char *scope_key) {
+    if (!recall_scope_key_valid(scope_key)) return NULL;
+    tripi_stats_t *st = (tripi_stats_t *)calloc(1, sizeof(tripi_stats_t));
+    if (!st) return NULL;
+    size_t klen = strlen(scope_key);
+    if (klen >= sizeof(st->scope_key)) {
+        free(st);
+        return NULL;
+    }
+    memcpy(st->scope_key, scope_key, klen + 1u);
+    st->is_scoped = true;
+    return st;
+}
+
+TRIPI_RECALL_API const char *tripi_stats_scope_key(const tripi_stats_t *st) {
+    return st ? st->scope_key : "";
 }
 
 TRIPI_RECALL_API void tripi_stats_reset(tripi_stats_t *st) {

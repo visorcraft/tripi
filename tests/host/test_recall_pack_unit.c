@@ -524,6 +524,53 @@ static void test_relevance_floor_and_sources_csv(void) {
     free(merged);
 }
 
+/* 10. R2 scope boundary in stitching + ep:: reserved prefix guard */
+static void test_scope_stitch_isolation_and_ep_guard(void) {
+    const char *q = "shared_symbol_xyz";
+    TriPiRecallHit hits[3];
+    /* Same doc_id & overlapping byte coordinates across repo, tenant A, and tenant B */
+    hits[0] = make_hit(100, "shared.c", 10, 110, 1, 5, "[shared.c:L1-L5]\nint shared_symbol_xyz = 1; /* REPO */\n");
+    hits[0].is_private = false;
+    hits[0].scope_key[0] = '\0';
+
+    hits[1] = make_hit(101, "shared.c", 60, 160, 4, 9, "[shared.c:L4-L9]\nint shared_symbol_xyz = 2; /* TENANT_A */\n");
+    hits[1].is_private = true;
+    snprintf(hits[1].scope_key, sizeof(hits[1].scope_key), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+
+    hits[2] = make_hit(102, "shared.c", 90, 190, 6, 12, "[shared.c:L6-L12]\nint shared_symbol_xyz = 3; /* TENANT_B */\n");
+    hits[2].is_private = true;
+    snprintf(hits[2].scope_key, sizeof(hits[2].scope_key), "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+
+    TriPiRecallSpan *spans = NULL;
+    int ns = 0;
+    int rc = tripi_recall_stitch_and_distill(NULL, q, strlen(q), hits, 3, 4096u, &spans, &ns);
+    CHECK(rc == 0 && ns == 3,
+          "overlapping hits from different scopes MUST NOT stitch together (got rc=%d ns=%d)", rc, ns);
+    if (rc == 0 && ns == 3) {
+        CHECK(strstr(spans[0].text, "TENANT_A") == NULL && strstr(spans[0].text, "TENANT_B") == NULL,
+              "repo span stitched private tenant text");
+        CHECK(strstr(spans[1].text, "REPO") == NULL && strstr(spans[1].text, "TENANT_B") == NULL,
+              "tenant A span stitched repo or tenant B text");
+        CHECK(strstr(spans[2].text, "REPO") == NULL && strstr(spans[2].text, "TENANT_A") == NULL,
+              "tenant B span stitched repo or tenant A text");
+    }
+    tripi_recall_spans_free(spans, ns);
+
+    /* Scoped stitch filters out unauthorized scopes */
+    TriPiRecallScope repo_sc = tripi_recall_scope_repo();
+    spans = NULL;
+    ns = 0;
+    rc = tripi_recall_plan_stitch_and_distill_scoped(NULL, &repo_sc, q, strlen(q), hits, 3, 4096u, &spans, &ns);
+    CHECK(rc == 0 && ns == 1 && !spans[0].is_private && strstr(spans[0].text, "REPO") != NULL,
+          "repo scoped stitch must retain only repo hit (rc=%d ns=%d)", rc, ns);
+    tripi_recall_spans_free(spans, ns);
+
+    CHECK(tripi_recall_doc_id_has_reserved_ep("ep::turn1") &&
+          tripi_recall_doc_id_has_reserved_ep("dir/EP::turn2") &&
+          !tripi_recall_doc_id_has_reserved_ep("csrc/tripi_recall_plan.c"),
+          "reserved ep:: prefix detection failed");
+}
+
 int main(void) {
     test_rank_restoration_and_corroboration();
     test_strict_max_chars_and_rank_weights();
@@ -534,6 +581,7 @@ int main(void) {
     test_rerank_multi_signal_and_doc_boost();
     test_embed_hash_subword_similarity();
     test_relevance_floor_and_sources_csv();
+    test_scope_stitch_isolation_and_ep_guard();
 
     if (g_fail == 0) {
         printf("PASS: test_recall_pack_unit (%d checks)\n", g_pass);

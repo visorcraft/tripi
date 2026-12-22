@@ -1,0 +1,1306 @@
+/*
+ * Host-native ASan+UBSan+LSan + TSan end-to-end isolation test suite for R2:
+ *   - 4 concurrent tenants with overlapping identical doc_ids & identifiers
+ *     across HNSW vector, Sparse BM25, FM substring, reranking, stitching,
+ *     tool archive compress/range, metadata, reindex, and deletion
+ *   - Zero candidate starvation & zero cross-tenant DF/IDF statistics leakage
+ *   - 2 conversations within 1 tenant isolated
+ *   - Reload / recovery persistence & tampered scope-binding rejection
+ *   - Forged `ep::` rejected in ordinary ingest, scoped ingest, and imported filenames
+ *   - Legacy unscoped callers strictly exclude private & `ep::` entries while
+ *     retaining exact trusted repository retrieval quality
+ *   - Private conversation tokens & compressed private tool outputs NEVER enter
+ *     shared PLD caches (plus L1 scrubbing after private requests)
+ *   - Low-level tripi_recall.c scoped API & DF isolation
+ */
+#define _GNU_SOURCE
+
+#include "tripi_backend_bind.h"
+#include "tripi_gguf.h"
+#include "tripi_hash.h"
+#include "tripi_pld.h"
+#include "tripi_recall_plan.h"
+#include "tripi_tokenizer.h"
+#include "tripi_v2.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+/* ============================================================================
+ * Link Real csrc/tripi_recall.c Directly & Stub Only Unused GGUF/V2 Helpers
+ * ============================================================================ */
+extern void *tripi_recall_init(const char *libmongreldb_path);
+extern void *tripi_recall_init_scoped(const char *libmongreldb_path, const char *scope_key);
+extern const char *tripi_recall_ctx_scope_key(const void *ctx);
+extern void  tripi_recall_free(void *ctx);
+extern int32_t tripi_recall_bulk_load_flat(
+    void *, void *, int64_t, size_t,
+    const int64_t *, const int64_t *,
+    const uint8_t *, size_t, const uint64_t *, const uint64_t *,
+    const uint32_t *, size_t, const uint64_t *, const uint64_t *,
+    const float *, size_t, size_t, int);
+extern int32_t tripi_recall_bulk_load_scoped(
+    void *, const char *, void *, int64_t, size_t,
+    const int64_t *, const int64_t *,
+    const uint8_t *, size_t, const uint64_t *, const uint64_t *,
+    const uint32_t *, size_t, const uint64_t *, const uint64_t *,
+    const float *, size_t, size_t, int);
+extern void *tripi_recall_query_flat_ex(
+    void *, void *, int, int,
+    const uint8_t *, size_t, const uint8_t *, size_t,
+    const float *, size_t, size_t, int64_t,
+    double, double, uint32_t, int, int);
+extern void *tripi_recall_query_scoped_ex(
+    void *, const char *, void *, int, int,
+    const uint8_t *, size_t, const uint8_t *, size_t,
+    const float *, size_t, size_t, int64_t,
+    double, double, uint32_t, int, int);
+extern void    tripi_recall_result_free(void *res);
+extern size_t  tripi_recall_export_df(void *, uint64_t *, uint32_t *, uint32_t *, size_t);
+extern int32_t tripi_recall_import_df(void *, uint64_t, const uint32_t *, const uint32_t *, size_t);
+extern uint64_t tripi_recall_doc_count(void *ctx);
+extern void   *tripi_stats_create_scoped(const char *scope_key);
+extern const char *tripi_stats_scope_key(const void *st);
+extern void    tripi_stats_free(void *st);
+
+int tripi_bind_recall_ops(const char *lib_dir_opt, TriPiRecallOps *out, char *err, size_t err_cap) {
+    (void)lib_dir_opt;
+    if (err && err_cap > 0) err[0] = '\0';
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    out->dl             = NULL; /* statically linked into test binary */
+    out->abi_version    = TRIPI_BACKEND_BIND_ABI_VERSION;
+    out->init           = tripi_recall_init;
+    out->free_idx       = tripi_recall_free;
+    out->bulk_load_flat = tripi_recall_bulk_load_flat;
+    out->query_flat_ex  = tripi_recall_query_flat_ex;
+    out->result_free    = tripi_recall_result_free;
+    out->export_df      = tripi_recall_export_df;
+    out->import_df      = tripi_recall_import_df;
+    return 0;
+}
+
+void tripi_v2_dequant_rows_f32(const uint8_t *src, int type, const int32_t *row_ids,
+                               int n_rows, int K, float *out_f32) {
+    (void)src; (void)type; (void)row_ids; (void)n_rows; (void)K; (void)out_f32;
+}
+
+/* ============================================================================
+ * Faithful File-Persisted In-Process MongrelDB v0.70.4 ABI Test Engine
+ * (exported via -rdynamic and resolved by tripi_recall_plan + tripi_recall via "@self")
+ * ============================================================================ */
+#define MDB_OK                   0
+#define MDB_COND_FM_CONTAINS     5
+#define MDB_COND_RANGE_INT       7
+#define MDB_VALUE_INT64          2
+#define MDB_VALUE_BYTES          4
+#define MDB_VALUE_EMBEDDING      5
+#define MDB_RETRIEVER_ANN        0
+#define MDB_RETRIEVER_SPARSE     1
+
+typedef struct { const uint8_t *data; size_t len; } mdb_bytes_view;
+typedef struct { const float *data; size_t len; } mdb_embedding_view;
+typedef struct { const mdb_bytes_view *items; size_t len; } mdb_bytes_view_array;
+typedef struct { uint32_t token; float weight; } mdb_sparse_term;
+typedef struct { const mdb_sparse_term *items; size_t len; } mdb_sparse_term_array;
+typedef struct { const char *const *items; size_t len; } mdb_minhash_members;
+typedef struct { int64_t months; int32_t days; int64_t nanos; } mdb_interval;
+
+typedef struct {
+    int32_t tag;
+    union {
+        uint8_t b;
+        int64_t i64;
+        double f64;
+        mdb_bytes_view bytes;
+        mdb_embedding_view embedding;
+        uint8_t decimal[16];
+        mdb_interval interval;
+        uint8_t uuid[16];
+    } v;
+} mdb_value;
+
+typedef struct { uint16_t column_id; mdb_value value; } mdb_cell;
+typedef struct { const mdb_cell *data; size_t len; } mdb_cell_slice;
+typedef struct { uint64_t row_id; mdb_cell_slice cells; } mdb_row;
+typedef struct { const mdb_cell_slice *data; size_t len; } mdb_row_input_array;
+
+typedef struct {
+    int32_t kind; uint16_t column_id;
+    int64_t int64_lo; int64_t int64_hi;
+    double float64_lo; double float64_hi;
+    uint8_t lo_inclusive; uint8_t hi_inclusive;
+    uint32_t k;
+    mdb_bytes_view bytes;
+    mdb_bytes_view_array byte_values;
+    mdb_embedding_view embedding;
+    mdb_sparse_term_array sparse;
+    mdb_minhash_members minhash_members;
+} mdb_condition;
+
+typedef struct {
+    int32_t kind; uint16_t column_id; const char *name;
+    double weight; uint32_t k;
+    mdb_embedding_view embedding;
+    mdb_sparse_term_array sparse_terms;
+    mdb_minhash_members minhash_members;
+} mdb_retriever;
+
+typedef struct { const mdb_retriever *data; size_t len; } mdb_retriever_array;
+typedef struct { int32_t kind; uint32_t reciprocal_rank_constant; } mdb_fusion;
+typedef struct {
+    int32_t kind; uint16_t embedding_column; mdb_embedding_view query;
+    int32_t metric; uint32_t candidate_limit; double weight;
+} mdb_rerank;
+typedef struct { const mdb_condition *data; size_t len; } mdb_condition_array;
+typedef struct { const uint16_t *data; size_t len; } mdb_projection;
+typedef struct {
+    mdb_condition_array must;
+    mdb_retriever_array retrievers;
+    mdb_fusion fusion;
+    const mdb_rerank *rerank;
+    size_t limit;
+    mdb_projection projection;
+} mdb_search_request;
+
+typedef struct {
+    int64_t  chunk_id;
+    int64_t  pos_start;
+    int64_t  pos_end;
+    uint8_t *text;
+    size_t   text_len;
+    uint8_t *toks;
+    size_t   toks_len;
+    uint8_t *sparse;
+    size_t   sparse_len;
+    float   *emb;
+    size_t   emb_dim;
+} MockRow;
+
+typedef struct {
+    pthread_rwlock_t lock;
+    char     dir[1408];
+    MockRow *rows;
+    size_t   n_rows;
+    size_t   cap_rows;
+} MockTable;
+
+typedef struct {
+    char       dir[1408];
+    MockTable *tbl;
+} MockDb;
+
+typedef struct {
+    uint8_t *fm_pat;
+    size_t   fm_len;
+    int64_t  max_pos;
+    uint64_t limit;
+} MockQuery;
+
+typedef struct {
+    MockRow  *rows;
+    mdb_cell *cells; /* 5 cells per row */
+    size_t    count;
+} MockResult;
+
+static uint32_t mock_fnv1a_lower(const uint8_t *s, size_t n) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n; i++) {
+        uint8_t c = s[i];
+        if (c >= 'A' && c <= 'Z') c = (uint8_t)(c + 32u);
+        h = (h ^ (uint32_t)c) * 16777619u;
+    }
+    return h;
+}
+
+static int mock_cmp_term(const void *a, const void *b) {
+    const mdb_sparse_term *x = (const mdb_sparse_term *)a;
+    const mdb_sparse_term *y = (const mdb_sparse_term *)b;
+    return (x->token < y->token) ? -1 : ((x->token > y->token) ? 1 : 0);
+}
+
+int32_t mongreldb_sparse_encode_text_v1(const uint8_t *text, size_t len, uint32_t vocab_mod,
+                                        uint8_t **out_ptr, size_t *out_len) {
+    (void)vocab_mod;
+    if (!out_ptr || !out_len) return -1;
+    mdb_sparse_term terms[512];
+    size_t nt = 0;
+    size_t i = 0;
+    while (text && i < len) {
+        while (i < len && !(isalnum(text[i]) || text[i] == '_')) i++;
+        size_t s = i;
+        while (i < len && (isalnum(text[i]) || text[i] == '_')) i++;
+        if (i > s) {
+            uint32_t h = mock_fnv1a_lower(text + s, i - s);
+            bool found = false;
+            for (size_t k = 0; k < nt; k++) {
+                if (terms[k].token == h) { terms[k].weight += 1.0f; found = true; break; }
+            }
+            if (!found && nt < 512u) {
+                terms[nt].token  = h;
+                terms[nt].weight = 1.0f;
+                nt++;
+            }
+        }
+    }
+    if (nt > 1u) qsort(terms, nt, sizeof(mdb_sparse_term), mock_cmp_term);
+    for (size_t k = 0; k < nt; k++) {
+        float tf = terms[k].weight;
+        terms[k].weight = tf / (tf + 1.2f);
+    }
+    size_t blen = 8u + nt * 8u;
+    uint8_t *buf = (uint8_t *)malloc(blen);
+    if (!buf) return -1;
+    uint64_t c64 = (uint64_t)nt;
+    memcpy(buf, &c64, 8u);
+    for (size_t k = 0; k < nt; k++) {
+        memcpy(buf + 8u + k * 8u,      &terms[k].token,  4u);
+        memcpy(buf + 8u + k * 8u + 4u, &terms[k].weight, 4u);
+    }
+    *out_ptr = buf;
+    *out_len = blen;
+    return MDB_OK;
+}
+
+void mongreldb_free_bytes(uint8_t *ptr, size_t len) { (void)len; free(ptr); }
+
+static void mock_row_free(MockRow *r) {
+    free(r->text);
+    free(r->toks);
+    free(r->sparse);
+    free(r->emb);
+    memset(r, 0, sizeof(*r));
+}
+
+static int mock_table_save_locked(MockTable *t) {
+    char path[1536], tmp[1600];
+    snprintf(path, sizeof(path), "%s/mock_chunks.bin", t->dir);
+    snprintf(tmp,  sizeof(tmp),  "%s/mock_chunks.bin.tmp.%ld", t->dir, (long)getpid());
+    FILE *fp = fopen(tmp, "wb");
+    if (!fp) return -1;
+    uint64_t n = (uint64_t)t->n_rows;
+    if (fwrite(&n, sizeof(n), 1, fp) != 1) { fclose(fp); unlink(tmp); return -1; }
+    for (size_t i = 0; i < t->n_rows; i++) {
+        const MockRow *r = &t->rows[i];
+        uint64_t meta[7] = {
+            (uint64_t)r->chunk_id, (uint64_t)r->pos_start, (uint64_t)r->pos_end,
+            (uint64_t)r->text_len, (uint64_t)r->toks_len, (uint64_t)r->sparse_len,
+            (uint64_t)r->emb_dim
+        };
+        if (fwrite(meta, sizeof(meta), 1, fp) != 1) { fclose(fp); unlink(tmp); return -1; }
+        if (r->text_len   > 0 && fwrite(r->text,   1, r->text_len,   fp) != r->text_len)   { fclose(fp); unlink(tmp); return -1; }
+        if (r->toks_len   > 0 && fwrite(r->toks,   1, r->toks_len,   fp) != r->toks_len)   { fclose(fp); unlink(tmp); return -1; }
+        if (r->sparse_len > 0 && fwrite(r->sparse, 1, r->sparse_len, fp) != r->sparse_len) { fclose(fp); unlink(tmp); return -1; }
+        if (r->emb_dim    > 0 && fwrite(r->emb, sizeof(float), r->emb_dim, fp) != r->emb_dim) { fclose(fp); unlink(tmp); return -1; }
+    }
+    fclose(fp);
+    return (rename(tmp, path) == 0) ? 0 : -1;
+}
+
+static void mock_table_load(MockTable *t) {
+    char path[1536];
+    snprintf(path, sizeof(path), "%s/mock_chunks.bin", t->dir);
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return;
+    uint64_t n = 0;
+    if (fread(&n, sizeof(n), 1, fp) != 1 || n > 1000000u) { fclose(fp); return; }
+    if (n > 0) {
+        t->rows = (MockRow *)calloc((size_t)n, sizeof(MockRow));
+        t->cap_rows = (size_t)n;
+        for (size_t i = 0; i < (size_t)n; i++) {
+            uint64_t meta[7];
+            if (fread(meta, sizeof(meta), 1, fp) != 1) break;
+            MockRow *r = &t->rows[t->n_rows];
+            r->chunk_id   = (int64_t)meta[0];
+            r->pos_start  = (int64_t)meta[1];
+            r->pos_end    = (int64_t)meta[2];
+            r->text_len   = (size_t)meta[3];
+            r->toks_len   = (size_t)meta[4];
+            r->sparse_len = (size_t)meta[5];
+            r->emb_dim    = (size_t)meta[6];
+            if (r->text_len)   { r->text   = (uint8_t *)malloc(r->text_len);   if (fread(r->text, 1, r->text_len, fp) != r->text_len) break; }
+            if (r->toks_len)   { r->toks   = (uint8_t *)malloc(r->toks_len);   if (fread(r->toks, 1, r->toks_len, fp) != r->toks_len) break; }
+            if (r->sparse_len) { r->sparse = (uint8_t *)malloc(r->sparse_len); if (fread(r->sparse, 1, r->sparse_len, fp) != r->sparse_len) break; }
+            if (r->emb_dim)    { r->emb    = (float   *)malloc(r->emb_dim * sizeof(float)); if (fread(r->emb, sizeof(float), r->emb_dim, fp) != r->emb_dim) break; }
+            t->n_rows++;
+        }
+    }
+    fclose(fp);
+}
+
+void *mongreldb_create(const char *dir) {
+    MockDb *db = (MockDb *)calloc(1, sizeof(MockDb));
+    if (!db) return NULL;
+    snprintf(db->dir, sizeof(db->dir), "%s", dir);
+    db->tbl = (MockTable *)calloc(1, sizeof(MockTable));
+    if (!db->tbl) { free(db); return NULL; }
+    pthread_rwlock_init(&db->tbl->lock, NULL);
+    snprintf(db->tbl->dir, sizeof(db->tbl->dir), "%s", dir);
+    return db;
+}
+
+void *mongreldb_open(const char *dir) {
+    MockDb *db = (MockDb *)mongreldb_create(dir);
+    if (!db) return NULL;
+    mock_table_load(db->tbl);
+    return db;
+}
+
+int32_t mongreldb_database_set_history_retention_epochs(void *db, uint64_t e) { (void)db; (void)e; return MDB_OK; }
+void   *mongreldb_schema_begin(void) { return malloc(1); }
+int32_t mongreldb_schema_add_column(void *b, const void *c) { (void)b; (void)c; return MDB_OK; }
+int32_t mongreldb_schema_add_index(void *b, const void *i) { (void)b; (void)i; return MDB_OK; }
+void   *mongreldb_schema_build(void *b) { (void)b; return malloc(1); }
+void    mongreldb_schema_builder_free(void *b) { free(b); }
+int32_t mongreldb_create_table(void *db, const char *name, void *schema, uint64_t *tid) {
+    (void)db; (void)name;
+    free(schema);
+    if (tid) *tid = 1;
+    return MDB_OK;
+}
+void *mongreldb_database_table(void *vdb, const char *name) {
+    (void)name;
+    MockDb *db = (MockDb *)vdb;
+    return db ? db->tbl : NULL;
+}
+void mongreldb_table_free(void *tbl) { (void)tbl; /* owned by db */ }
+int32_t mongreldb_table_flush(void *vtbl) {
+    MockTable *t = (MockTable *)vtbl;
+    if (!t) return -1;
+    pthread_rwlock_rdlock(&t->lock);
+    int rc = mock_table_save_locked(t);
+    pthread_rwlock_unlock(&t->lock);
+    return rc;
+}
+int32_t mongreldb_table_count(void *vtbl, uint64_t *out) {
+    MockTable *t = (MockTable *)vtbl;
+    if (!t || !out) return -1;
+    pthread_rwlock_rdlock(&t->lock);
+    *out = (uint64_t)t->n_rows;
+    pthread_rwlock_unlock(&t->lock);
+    return MDB_OK;
+}
+int32_t mongreldb_database_close(void *vdb) {
+    MockDb *db = (MockDb *)vdb;
+    if (db && db->tbl) (void)mongreldb_table_flush(db->tbl);
+    return MDB_OK;
+}
+void mongreldb_database_free(void *vdb) {
+    MockDb *db = (MockDb *)vdb;
+    if (!db) return;
+    if (db->tbl) {
+        for (size_t i = 0; i < db->tbl->n_rows; i++) mock_row_free(&db->tbl->rows[i]);
+        free(db->tbl->rows);
+        pthread_rwlock_destroy(&db->tbl->lock);
+        free(db->tbl);
+    }
+    free(db);
+}
+char *mongreldb_build_info(void) { return strdup("mock-mongreldb-v0.70.4"); }
+void  mongreldb_free_string(char *s) { free(s); }
+
+int32_t mongreldb_table_bulk_load(void *vtbl, const mdb_row_input_array *batch) {
+    MockTable *t = (MockTable *)vtbl;
+    if (!t || !batch) return -1;
+    pthread_rwlock_wrlock(&t->lock);
+    if (t->n_rows + batch->len > t->cap_rows) {
+        size_t nc = t->cap_rows ? t->cap_rows * 2u : 64u;
+        while (nc < t->n_rows + batch->len) nc *= 2u;
+        MockRow *nr = (MockRow *)realloc(t->rows, nc * sizeof(MockRow));
+        if (!nr) { pthread_rwlock_unlock(&t->lock); return -1; }
+        t->rows = nr;
+        t->cap_rows = nc;
+    }
+    for (size_t i = 0; i < batch->len; i++) {
+        MockRow *r = &t->rows[t->n_rows];
+        memset(r, 0, sizeof(*r));
+        const mdb_cell_slice *cs = &batch->data[i];
+        for (size_t c = 0; c < cs->len; c++) {
+            const mdb_cell *cell = &cs->data[c];
+            if (cell->column_id == 1) r->chunk_id = cell->value.v.i64;
+            else if (cell->column_id == 2) r->pos_start = cell->value.v.i64;
+            else if (cell->column_id == 3) r->pos_end   = cell->value.v.i64;
+            else if (cell->column_id == 4 && cell->value.v.bytes.len > 0) {
+                r->text_len = cell->value.v.bytes.len;
+                r->text = (uint8_t *)malloc(r->text_len);
+                memcpy(r->text, cell->value.v.bytes.data, r->text_len);
+            } else if (cell->column_id == 5 && cell->value.v.bytes.len > 0) {
+                r->toks_len = cell->value.v.bytes.len;
+                r->toks = (uint8_t *)malloc(r->toks_len);
+                memcpy(r->toks, cell->value.v.bytes.data, r->toks_len);
+            } else if (cell->column_id == 6 && cell->value.v.bytes.len > 0) {
+                r->sparse_len = cell->value.v.bytes.len;
+                r->sparse = (uint8_t *)malloc(r->sparse_len);
+                memcpy(r->sparse, cell->value.v.bytes.data, r->sparse_len);
+            } else if (cell->column_id == 7 && cell->value.v.embedding.len > 0) {
+                r->emb_dim = cell->value.v.embedding.len;
+                r->emb = (float *)malloc(r->emb_dim * sizeof(float));
+                memcpy(r->emb, cell->value.v.embedding.data, r->emb_dim * sizeof(float));
+            }
+        }
+        t->n_rows++;
+    }
+    pthread_rwlock_unlock(&t->lock);
+    return MDB_OK;
+}
+
+void *mongreldb_query_begin(void) {
+    MockQuery *q = (MockQuery *)calloc(1, sizeof(MockQuery));
+    if (q) { q->max_pos = -1; q->limit = 64; }
+    return q;
+}
+int32_t mongreldb_query_add(void *vq, const mdb_condition *c) {
+    MockQuery *q = (MockQuery *)vq;
+    if (!q || !c) return -1;
+    if (c->kind == MDB_COND_FM_CONTAINS && c->bytes.data && c->bytes.len > 0) {
+        free(q->fm_pat);
+        q->fm_pat = (uint8_t *)malloc(c->bytes.len);
+        memcpy(q->fm_pat, c->bytes.data, c->bytes.len);
+        q->fm_len = c->bytes.len;
+    } else if (c->kind == MDB_COND_RANGE_INT) {
+        q->max_pos = c->int64_hi;
+    }
+    return MDB_OK;
+}
+int32_t mongreldb_query_set_projection(void *vq, const uint16_t *p, size_t n) { (void)vq; (void)p; (void)n; return MDB_OK; }
+int32_t mongreldb_query_set_limit(void *vq, uint64_t lim) { ((MockQuery *)vq)->limit = lim; return MDB_OK; }
+void    mongreldb_query_free(void *vq) {
+    MockQuery *q = (MockQuery *)vq;
+    if (!q) return;
+    free(q->fm_pat);
+    free(q);
+}
+
+static MockResult *build_mock_result(const MockRow *src_rows, const size_t *idxs, size_t n) {
+    MockResult *res = (MockResult *)calloc(1, sizeof(MockResult));
+    if (!res) return NULL;
+    if (n == 0) return res;
+    res->rows  = (MockRow  *)calloc(n, sizeof(MockRow));
+    res->cells = (mdb_cell *)calloc(n * 5u, sizeof(mdb_cell));
+    res->count = n;
+    for (size_t i = 0; i < n; i++) {
+        const MockRow *s = &src_rows[idxs[i]];
+        MockRow *d = &res->rows[i];
+        d->chunk_id  = s->chunk_id;
+        d->pos_start = s->pos_start;
+        d->pos_end   = s->pos_end;
+        if (s->text_len) { d->text = (uint8_t *)malloc(s->text_len); memcpy(d->text, s->text, s->text_len); d->text_len = s->text_len; }
+        if (s->toks_len) { d->toks = (uint8_t *)malloc(s->toks_len); memcpy(d->toks, s->toks, s->toks_len); d->toks_len = s->toks_len; }
+        mdb_cell *c = res->cells + i * 5u;
+        c[0].column_id = 1; c[0].value.tag = MDB_VALUE_INT64; c[0].value.v.i64 = d->chunk_id;
+        c[1].column_id = 2; c[1].value.tag = MDB_VALUE_INT64; c[1].value.v.i64 = d->pos_start;
+        c[2].column_id = 3; c[2].value.tag = MDB_VALUE_INT64; c[2].value.v.i64 = d->pos_end;
+        c[3].column_id = 4; c[3].value.tag = MDB_VALUE_BYTES; c[3].value.v.bytes.data = d->text; c[3].value.v.bytes.len = d->text_len;
+        c[4].column_id = 5; c[4].value.tag = MDB_VALUE_BYTES; c[4].value.v.bytes.data = d->toks; c[4].value.v.bytes.len = d->toks_len;
+    }
+    return res;
+}
+
+void *mongreldb_table_query(void *vtbl, void *vq) {
+    MockTable *t = (MockTable *)vtbl;
+    MockQuery *q = (MockQuery *)vq;
+    if (!t || !q) return NULL;
+    pthread_rwlock_rdlock(&t->lock);
+    size_t *hits = t->n_rows ? (size_t *)malloc(t->n_rows * sizeof(size_t)) : NULL;
+    size_t nh = 0;
+    for (size_t i = 0; i < t->n_rows && nh < q->limit; i++) {
+        const MockRow *r = &t->rows[i];
+        if (q->max_pos >= 0 && r->pos_start >= q->max_pos) continue;
+        if (q->fm_pat && q->fm_len > 0) {
+            if (!r->text || r->text_len < q->fm_len) continue;
+            if (!memmem(r->text, r->text_len, q->fm_pat, q->fm_len)) continue;
+        }
+        hits[nh++] = i;
+    }
+    MockResult *res = build_mock_result(t->rows, hits, nh);
+    free(hits);
+    pthread_rwlock_unlock(&t->lock);
+    return res;
+}
+
+typedef struct { size_t idx; double score; } ScoredIdx;
+static int cmp_scored_desc(const void *a, const void *b) {
+    const ScoredIdx *x = (const ScoredIdx *)a;
+    const ScoredIdx *y = (const ScoredIdx *)b;
+    if (x->score != y->score) return (x->score > y->score) ? -1 : 1;
+    return (x->idx < y->idx) ? -1 : ((x->idx > y->idx) ? 1 : 0);
+}
+
+static double sparse_dot(const uint8_t *blob, size_t blen, const mdb_sparse_term *qt, size_t nq) {
+    if (!blob || blen < 8u || !qt || nq == 0u) return 0.0;
+    uint64_t cnt = 0;
+    memcpy(&cnt, blob, 8u);
+    if ((size_t)cnt > (blen - 8u) / 8u) cnt = (blen - 8u) / 8u;
+    double sum = 0.0;
+    size_t a = 0, b = 0;
+    while (a < (size_t)cnt && b < nq) {
+        uint32_t dt = 0;
+        float dw = 0.0f;
+        memcpy(&dt, blob + 8u + a * 8u, 4u);
+        memcpy(&dw, blob + 8u + a * 8u + 4u, 4u);
+        if (dt == qt[b].token) { sum += (double)dw * (double)qt[b].weight; a++; b++; }
+        else if (dt < qt[b].token) a++;
+        else b++;
+    }
+    return sum;
+}
+
+void *mongreldb_table_search(void *vtbl, const mdb_search_request *req) {
+    MockTable *t = (MockTable *)vtbl;
+    if (!t || !req) return NULL;
+    pthread_rwlock_rdlock(&t->lock);
+    if (t->n_rows == 0) {
+        pthread_rwlock_unlock(&t->lock);
+        return build_mock_result(NULL, NULL, 0);
+    }
+
+    double *rrf = (double *)calloc(t->n_rows, sizeof(double));
+    ScoredIdx *tmp = (ScoredIdx *)malloc(t->n_rows * sizeof(ScoredIdx));
+    uint32_t rrf_k = req->fusion.reciprocal_rank_constant ? req->fusion.reciprocal_rank_constant : 60u;
+
+    for (size_t ri = 0; ri < req->retrievers.len; ri++) {
+        const mdb_retriever *ret = &req->retrievers.data[ri];
+        size_t n_sc = 0;
+        for (size_t i = 0; i < t->n_rows; i++) {
+            const MockRow *r = &t->rows[i];
+            double s = 0.0;
+            if (ret->kind == MDB_RETRIEVER_SPARSE) {
+                s = sparse_dot(r->sparse, r->sparse_len, ret->sparse_terms.items, ret->sparse_terms.len);
+                if (s <= 0.0) continue;
+            } else if (ret->kind == MDB_RETRIEVER_ANN) {
+                if (!r->emb || r->emb_dim != ret->embedding.len || r->emb_dim == 0) continue;
+                for (size_t d = 0; d < r->emb_dim; d++) s += (double)r->emb[d] * (double)ret->embedding.data[d];
+            }
+            tmp[n_sc].idx = i;
+            tmp[n_sc].score = s;
+            n_sc++;
+        }
+        qsort(tmp, n_sc, sizeof(ScoredIdx), cmp_scored_desc);
+        size_t lim = (ret->k > 0 && ret->k < n_sc) ? (size_t)ret->k : n_sc;
+        for (size_t rank = 0; rank < lim; rank++) {
+            rrf[tmp[rank].idx] += ret->weight / ((double)rrf_k + (double)(rank + 1u));
+        }
+    }
+
+    size_t n_out = 0;
+    for (size_t i = 0; i < t->n_rows; i++) {
+        if (rrf[i] > 0.0) { tmp[n_out].idx = i; tmp[n_out].score = rrf[i]; n_out++; }
+    }
+    qsort(tmp, n_out, sizeof(ScoredIdx), cmp_scored_desc);
+    size_t keep = (req->limit < n_out) ? req->limit : n_out;
+    size_t *idxs = keep ? (size_t *)malloc(keep * sizeof(size_t)) : NULL;
+    for (size_t i = 0; i < keep; i++) idxs[i] = tmp[i].idx;
+    MockResult *res = build_mock_result(t->rows, idxs, keep);
+    free(idxs);
+    free(tmp);
+    free(rrf);
+    pthread_rwlock_unlock(&t->lock);
+    return res;
+}
+
+size_t  mongreldb_result_count(void *vres) { return vres ? ((MockResult *)vres)->count : 0u; }
+int32_t mongreldb_result_row(void *vres, size_t idx, mdb_row *out) {
+    MockResult *r = (MockResult *)vres;
+    if (!r || idx >= r->count || !out) return -1;
+    out->row_id = (uint64_t)idx;
+    out->cells.data = r->cells + idx * 5u;
+    out->cells.len  = 5u;
+    return MDB_OK;
+}
+size_t  mongreldb_row_cell_count(const mdb_row *row) { return row ? row->cells.len : 0u; }
+int32_t mongreldb_row_cell(const mdb_row *row, size_t idx, mdb_cell *out) {
+    if (!row || idx >= row->cells.len || !out) return -1;
+    *out = row->cells.data[idx];
+    return MDB_OK;
+}
+void mongreldb_result_free(void *vres) {
+    MockResult *r = (MockResult *)vres;
+    if (!r) return;
+    for (size_t i = 0; i < r->count; i++) mock_row_free(&r->rows[i]);
+    free(r->rows);
+    free(r->cells);
+    free(r);
+}
+
+/* ============================================================================
+ * Test Harness Helpers
+ * ============================================================================ */
+static atomic_int g_pass = 0;
+static atomic_int g_fail = 0;
+
+#define CHECK(cond, fmt, ...) do { \
+    if (cond) { atomic_fetch_add(&g_pass, 1); } \
+    else { \
+        fprintf(stderr, "FAIL [%s:%d]: " fmt "\n", __FILE__, __LINE__, ##__VA_ARGS__); \
+        atomic_fetch_add(&g_fail, 1); \
+    } \
+} while (0)
+
+static void rm_tree(const char *path) {
+    char cmd[1536];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", path);
+    int rc = system(cmd);
+    (void)rc;
+}
+
+/* 1. Scope validation, server-derived keys, and ep:: forgery detection */
+static void test_scope_validation_and_ep_guards(void) {
+    TriPiRecallScope sc;
+    char k1[TRIPI_RECALL_SCOPE_KEY_LEN], k2[TRIPI_RECALL_SCOPE_KEY_LEN];
+
+    TriPiRecallScope repo = tripi_recall_scope_repo();
+    CHECK(tripi_recall_scope_validate(&repo) && !tripi_recall_scope_is_private(&repo), "repo scope valid");
+
+    CHECK(tripi_recall_scope_init_tenant(&sc, "tenant_alpha", false) == 0, "valid tenant");
+    CHECK(tripi_recall_scope_validate(&sc) && tripi_recall_scope_is_private(&sc), "tenant private");
+    CHECK(tripi_recall_scope_derive_key(&sc, k1) == 0 && strlen(k1) == 32u, "derived 32-hex key");
+
+    TriPiRecallScope sc_conv;
+    CHECK(tripi_recall_scope_init_conversation(&sc_conv, "tenant_alpha", "conv_1", false) == 0, "valid conv");
+    CHECK(tripi_recall_scope_derive_key(&sc_conv, k2) == 0 && strcmp(k1, k2) != 0,
+          "tenant key and conv key must differ");
+
+    /* Reject path traversal, slashes, control chars, empty, oversized */
+    const char *bad_ids[] = { "", "../etc", "a/b", "a\\b", ".hidden", "foo..bar", "has space", "ep::forged" };
+    for (size_t i = 0; i < sizeof(bad_ids) / sizeof(bad_ids[0]); i++) {
+        CHECK(tripi_recall_scope_init_tenant(&sc, bad_ids[i], false) != 0,
+              "invalid tenant_id '%s' must be rejected", bad_ids[i]);
+    }
+    CHECK(tripi_recall_scope_init_conversation(&sc_conv, "tenant_a", "../escape", false) != 0,
+          "traversal conv_id rejected");
+
+    /* Reserved ep:: forgery variants */
+    const char *forged[] = {
+        "ep::turn1", "EP::turn1", "Ep::turn1", "  ep::turn1",
+        "/ep::turn1", "./ep::turn1", "src/ep::turn1", "a\\EP::turn1",
+        "tenant::ep::turn1", "tool:ep::arc_1"
+    };
+    for (size_t i = 0; i < sizeof(forged) / sizeof(forged[0]); i++) {
+        CHECK(tripi_recall_doc_id_has_reserved_ep(forged[i]),
+              "forged ep:: '%s' must be detected", forged[i]);
+    }
+    CHECK(!tripi_recall_doc_id_has_reserved_ep("csrc/tripi_recall_plan.c"), "normal path allowed");
+    CHECK(!tripi_recall_doc_id_has_reserved_ep("deep_sleep.c"), "normal word containing ep allowed");
+}
+
+/* 2. 4 Tenants overlapping identical doc_ids & symbols: zero cross-reads, starvation, DF/IDF leakage */
+static void test_four_tenants_isolation_and_zero_df_leakage(const char *root_dir) {
+    char db_dir[1024];
+    snprintf(db_dir, sizeof(db_dir), "%s/db_4tenants", root_dir);
+
+    TriPiRecallStore *rs = tripi_recall_store_open_ex(db_dir, NULL, "@self", true, 128, NULL);
+    CHECK(rs != NULL, "open store with in-process mock MongrelDB");
+
+    TriPiRecallScope t[4];
+    for (int i = 0; i < 4; i++) {
+        char tid[32];
+        snprintf(tid, sizeof(tid), "tenant_%d", i);
+        CHECK(tripi_recall_scope_init_tenant(&t[i], tid, false) == 0, "init tenant %d", i);
+    }
+
+    /* Trusted repo baseline doc */
+    const char *repo_txt = "size_t tripi_utf8_snap_boundary(const char *s) { /* OVERLAP_KEY_999 REPO_ONLY_9001 */ }\n";
+    CHECK(tripi_recall_store_ingest(rs, "csrc/tripi_recall_plan.c", repo_txt, strlen(repo_txt),
+                                    NULL, NULL, 1200, 128) == 1, "repo ingest");
+
+    /* Tenant 0 ingests its overlapping document */
+    const char *t0_txt = "int OVERLAP_KEY_999 = 100; /* SECRET_PAYLOAD_T0 FLOOD_TERM_ALPHA */\n";
+    CHECK(tripi_recall_plan_ingest_scoped(rs, &t[0], "shared_config.c", t0_txt, strlen(t0_txt),
+                                          NULL, NULL, 1200, 128) == 1, "tenant 0 ingest");
+
+    /* Record Tenant 0's exact baseline DF/IDF and query relevance score BEFORE Tenants 1..3 flood */
+    uint32_t t0_df_before = tripi_recall_plan_scope_df_chunks(rs, &t[0]);
+    double t0_idf_key_before = tripi_recall_plan_scope_term_idf(rs, &t[0], "OVERLAP_KEY_999", 15);
+    double t0_idf_flood_before = tripi_recall_plan_scope_term_idf(rs, &t[0], "FLOOD_TERM_ALPHA", 16);
+
+    TriPiRecallHit *hits_before = NULL;
+    int nh_before = 0;
+    const char *q_ov = "OVERLAP_KEY_999 FLOOD_TERM_ALPHA";
+    CHECK(tripi_recall_plan_query_scoped(rs, &t[0], q_ov, strlen(q_ov), 4, true, &hits_before, &nh_before) == 0 &&
+          nh_before == 1, "tenant 0 baseline query (nh=%d)", nh_before);
+    double t0_score_before = (nh_before == 1) ? hits_before[0].relevance_score : -1.0;
+    tripi_recall_hits_free(hits_before, nh_before);
+
+    /* Tenants 1, 2, 3 flood 40 overlapping chunks EACH with identical doc_id + OVERLAP_KEY_999 + FLOOD_TERM_ALPHA */
+    for (int ti = 1; ti < 4; ti++) {
+        for (int k = 0; k < 40; k++) {
+            char buf[256];
+            snprintf(buf, sizeof(buf),
+                     "int OVERLAP_KEY_999 = %d; /* SECRET_PAYLOAD_T%d FLOOD_TERM_ALPHA flood_%d */\n",
+                     ti * 1000 + k, ti, k);
+            CHECK(tripi_recall_plan_ingest_scoped(rs, &t[ti], "shared_config.c", buf, strlen(buf),
+                                                  NULL, NULL, 1200, 128) == 1, "flood ingest t%d #%d", ti, k);
+        }
+    }
+
+    /* 2a. ZERO DF/IDF leakage into Tenant 0! */
+    uint32_t t0_df_after = tripi_recall_plan_scope_df_chunks(rs, &t[0]);
+    double t0_idf_key_after = tripi_recall_plan_scope_term_idf(rs, &t[0], "OVERLAP_KEY_999", 15);
+    double t0_idf_flood_after = tripi_recall_plan_scope_term_idf(rs, &t[0], "FLOOD_TERM_ALPHA", 16);
+    CHECK(t0_df_before == t0_df_after && t0_df_after == 1u,
+          "tenant 0 df_total_chunks leaked (%u -> %u)", t0_df_before, t0_df_after);
+    CHECK(t0_idf_key_before == t0_idf_key_after && t0_idf_flood_before == t0_idf_flood_after,
+          "tenant 0 IDF shifted after other tenants flooded (%.6f vs %.6f)", t0_idf_key_before, t0_idf_key_after);
+
+    /* 2b. ZERO candidate starvation & ZERO cross-tenant reads (both FM enabled AND pure Hybrid Sparse+HNSW)! */
+    for (int allow_fm = 0; allow_fm <= 1; allow_fm++) {
+        TriPiRecallHit *hits = NULL;
+        int nh = 0;
+        CHECK(tripi_recall_plan_query_scoped(rs, &t[0], q_ov, strlen(q_ov), 4, allow_fm != 0, &hits, &nh) == 0 &&
+              nh == 1, "tenant 0 starved or leaked (allow_fm=%d nh=%d)", allow_fm, nh);
+        if (nh == 1) {
+            CHECK(strstr(hits[0].text, "SECRET_PAYLOAD_T0") != NULL, "tenant 0 missing own secret");
+            CHECK(strstr(hits[0].text, "SECRET_PAYLOAD_T1") == NULL &&
+                  strstr(hits[0].text, "SECRET_PAYLOAD_T2") == NULL &&
+                  strstr(hits[0].text, "SECRET_PAYLOAD_T3") == NULL &&
+                  strstr(hits[0].text, "REPO_ONLY_9001") == NULL,
+                  "cross-tenant or repo data leaked into tenant 0");
+            if (allow_fm) {
+                CHECK(fabs(hits[0].relevance_score - t0_score_before) < 1e-12,
+                      "tenant 0 relevance_score shifted (%.9f vs %.9f)", hits[0].relevance_score, t0_score_before);
+            }
+        }
+        tripi_recall_hits_free(hits, nh);
+    }
+
+    /* 2c. Legacy unscoped query sees ONLY repo doc, NEVER any private tenant chunk! */
+    TriPiRecallHit *rhits = NULL;
+    int rnh = 0;
+    CHECK(tripi_recall_store_query(rs, "OVERLAP_KEY_999", 15, 10, true, &rhits, &rnh) == 0 && rnh == 1,
+          "legacy query should see only repo doc (got rnh=%d)", rnh);
+    if (rnh == 1) {
+        CHECK(strstr(rhits[0].text, "REPO_ONLY_9001") != NULL && !rhits[0].is_private,
+              "legacy query leaked private hit");
+    }
+    tripi_recall_hits_free(rhits, rnh);
+
+    /* 2d. Tenant 1 deleting shared_config.c or its entire scope NEVER touches Tenant 0, 2, 3, or Repo! */
+    CHECK(tripi_recall_plan_delete_doc_scoped(rs, &t[1], "shared_config.c") == 40, "t1 delete own doc");
+    CHECK(tripi_recall_plan_delete_scope(rs, &t[1]) == 1, "t1 delete own scope");
+    CHECK(tripi_recall_plan_scope_chunk_count(rs, &t[0]) == 1u, "t0 untouched after t1 delete");
+    CHECK(tripi_recall_plan_scope_chunk_count(rs, &t[2]) == 40u, "t2 untouched after t1 delete");
+    CHECK(tripi_recall_plan_scope_chunk_count(rs, &t[3]) == 40u, "t3 untouched after t1 delete");
+    CHECK(tripi_recall_store_chunk_count(rs) == 1u, "repo untouched after t1 delete");
+
+    /* 2e. Private scopes cannot invoke filesystem reindex! */
+    TriPiRecallIndexStats ist;
+    CHECK(tripi_recall_plan_reindex_scoped(rs, &t[0], root_dir, NULL, NULL, 1200, 128, 1024*1024,
+                                           true, true, false, &ist) == -EPERM,
+          "private scope reindex must be rejected with -EPERM");
+
+    /* 2f. Cannot delete REPO via delete_scope */
+    TriPiRecallScope repo = tripi_recall_scope_repo();
+    CHECK(tripi_recall_plan_delete_scope(rs, &repo) == -EPERM, "delete_scope must reject REPO");
+
+    tripi_recall_store_close(rs);
+}
+
+/* 3. Two conversations in one tenant + episodic ingest + recovery/reload + tampered binding check */
+static void test_conversations_episodic_and_reload_recovery(const char *root_dir) {
+    char db_dir[1024];
+    snprintf(db_dir, sizeof(db_dir), "%s/db_conv_reload", root_dir);
+
+    TriPiRecallStore *rs = tripi_recall_store_open_ex(db_dir, NULL, "@self", true, 128, NULL);
+    CHECK(rs != NULL, "open db_conv_reload");
+
+    TriPiRecallScope c1, c2, ten_only;
+    CHECK(tripi_recall_scope_init_conversation(&c1, "acme", "conv_alpha", false) == 0, "c1 init");
+    CHECK(tripi_recall_scope_init_conversation(&c2, "acme", "conv_beta",  false) == 0, "c2 init");
+    CHECK(tripi_recall_scope_init_tenant(&ten_only, "acme", false) == 0, "acme tenant init");
+
+    /* Trusted repo + 2 conversations + tenant-level all with overlapping doc_id & symbol */
+    const char *repo_doc = "const char *CONV_OVERLAP_SYM = \"REPO_VAL\";\n";
+    CHECK(tripi_recall_store_ingest(rs, "notes.md", repo_doc, strlen(repo_doc), NULL, NULL, 1200, 128) == 1, "repo");
+
+    const char *c1_doc = "CONV_OVERLAP_SYM belongs strictly to CONV_ALPHA_SECRET.\n";
+    const char *c2_doc = "CONV_OVERLAP_SYM belongs strictly to CONV_BETA_SECRET.\n";
+    const char *c1_ep  = "Episodic turn 1: CONV_OVERLAP_SYM EPISODIC_ALPHA_777.\n";
+    const char *c2_ep  = "Episodic turn 1: CONV_OVERLAP_SYM EPISODIC_BETA_888.\n";
+    CHECK(tripi_recall_plan_ingest_scoped(rs, &c1, "notes.md", c1_doc, strlen(c1_doc), NULL, NULL, 1200, 128) == 1, "c1 ingest");
+    CHECK(tripi_recall_plan_ingest_scoped(rs, &c2, "notes.md", c2_doc, strlen(c2_doc), NULL, NULL, 1200, 128) == 1, "c2 ingest");
+    CHECK(tripi_recall_plan_ingest_episodic(rs, &c1, "turn_001", c1_ep, strlen(c1_ep), NULL, 1200, 128) == 1, "c1 ep");
+    CHECK(tripi_recall_plan_ingest_episodic(rs, &c2, "turn_001", c2_ep, strlen(c2_ep), NULL, 1200, 128) == 1, "c2 ep");
+
+    /* Client attempting to forge ep:: directly into c1 or repo is REJECTED */
+    CHECK(tripi_recall_plan_ingest_scoped(rs, &c1, "ep::forged_turn", c1_ep, strlen(c1_ep),
+                                          NULL, NULL, 1200, 128) == -EPERM,
+          "client forged ep:: in scoped ingest must be rejected");
+    CHECK(tripi_recall_store_ingest(rs, "ep::forged_repo", c1_ep, strlen(c1_ep),
+                                    NULL, NULL, 1200, 128) == -EPERM,
+          "client forged ep:: in repo ingest must be rejected");
+
+    /* Verify c1 sees ONLY c1 docs/episodic, never c2 or repo */
+    TriPiRecallHit *hits = NULL;
+    int nh = 0;
+    CHECK(tripi_recall_plan_query_scoped(rs, &c1, "CONV_OVERLAP_SYM", 16, 10, true, &hits, &nh) == 0 && nh == 2,
+          "c1 should get 2 own hits (got %d)", nh);
+    for (int i = 0; i < nh; i++) {
+        CHECK(strstr(hits[i].text, "BETA") == NULL && strstr(hits[i].text, "REPO_VAL") == NULL,
+              "c1 leaked c2 or repo: %s", hits[i].text);
+    }
+    tripi_recall_hits_free(hits, nh);
+
+    /* With allow_repo=true, c1 gets c1 + repo, NEVER stitches repo notes.md with c1 notes.md! */
+    TriPiRecallScope c1_with_repo = c1;
+    c1_with_repo.allow_repo = true;
+    CHECK(tripi_recall_plan_query_scoped(rs, &c1_with_repo, "CONV_OVERLAP_SYM", 16, 10, true, &hits, &nh) == 0 && nh == 3,
+          "c1+repo should get 3 hits (got %d)", nh);
+    TriPiRecallSpan *spans = NULL;
+    int nsp = 0;
+    CHECK(tripi_recall_plan_stitch_and_distill_scoped(rs, &c1_with_repo, "CONV_OVERLAP_SYM", 16,
+                                                      hits, nh, 4096u, &spans, &nsp) == 0, "stitch scoped");
+    bool saw_priv_notes = false, saw_repo_notes = false;
+    for (int i = 0; i < nsp; i++) {
+        if (strcmp(spans[i].doc_id, "notes.md") == 0) {
+            if (spans[i].is_private) {
+                saw_priv_notes = true;
+                CHECK(strstr(spans[i].text, "REPO_VAL") == NULL, "private notes.md stitched with repo!");
+            } else {
+                saw_repo_notes = true;
+                CHECK(strstr(spans[i].text, "CONV_ALPHA_SECRET") == NULL, "repo notes.md stitched with private!");
+            }
+        }
+    }
+    CHECK(saw_priv_notes && saw_repo_notes, "expected separate private & repo spans for identical doc_id notes.md");
+    tripi_recall_spans_free(spans, nsp);
+    tripi_recall_hits_free(hits, nh);
+
+    /* Close & REOPEN (recovery/reload!) */
+    tripi_recall_store_close(rs);
+    rs = tripi_recall_store_open_ex(db_dir, NULL, "@self", false, 128, NULL);
+    CHECK(rs != NULL, "reopen store after close");
+
+    /* Isolation & data fully preserved after reload */
+    CHECK(tripi_recall_plan_query_scoped(rs, &c1, "EPISODIC_ALPHA_777", 18, 4, true, &hits, &nh) == 0 &&
+          nh >= 1 && strstr(hits[0].text, "EPISODIC_ALPHA_777") != NULL &&
+          hits[0].relevance_score >= TRIPI_RECALL_DEFAULT_MIN_SCORE,
+          "c1 episodic preserved after reload (nh=%d)", nh);
+    tripi_recall_hits_free(hits, nh);
+
+    /* Hybrid ANN only ever searches c2's own partition: zero c1 text, zero high-relevance match */
+    CHECK(tripi_recall_plan_query_scoped(rs, &c2, "EPISODIC_ALPHA_777", 18, 4, true, &hits, &nh) == 0,
+          "c2 query after reload");
+    for (int i = 0; i < nh; i++) {
+        CHECK(strstr(hits[i].text, "EPISODIC_ALPHA_777") == NULL &&
+              strstr(hits[i].text, "CONV_ALPHA_SECRET") == NULL &&
+              hits[i].relevance_score < TRIPI_RECALL_DEFAULT_MIN_SCORE,
+              "c2 must NOT see c1 episodic after reload (hit=%s score=%.2f)",
+              hits[i].text, hits[i].relevance_score);
+    }
+    tripi_recall_hits_free(hits, nh);
+
+    /* Legacy query only searches root repo partition: zero private/ep:: text, zero is_private */
+    CHECK(tripi_recall_store_query(rs, "EPISODIC_ALPHA_777", 18, 4, true, &hits, &nh) == 0,
+          "legacy query after reload");
+    for (int i = 0; i < nh; i++) {
+        CHECK(!hits[i].is_private &&
+              strstr(hits[i].text, "EPISODIC_ALPHA_777") == NULL &&
+              strstr(hits[i].text, "EPISODIC_BETA_888") == NULL &&
+              !tripi_recall_doc_id_has_reserved_ep(hits[i].doc_id) &&
+              hits[i].relevance_score < TRIPI_RECALL_DEFAULT_MIN_SCORE,
+              "legacy query leaked private episodic after reload (doc=%s text=%s)",
+              hits[i].doc_id, hits[i].text);
+    }
+    tripi_recall_hits_free(hits, nh);
+
+    /* Delete c1 ONLY -> c2 remains intact after reload, c1 stays gone after reload */
+    CHECK(tripi_recall_plan_delete_scope(rs, &c1) == 1, "delete c1 scope");
+    tripi_recall_store_close(rs);
+    rs = tripi_recall_store_open_ex(db_dir, NULL, "@self", false, 128, NULL);
+    CHECK(rs != NULL, "reopen after c1 delete");
+    CHECK(tripi_recall_plan_query_scoped(rs, &c1, "CONV_OVERLAP_SYM", 16, 4, true, &hits, &nh) == 0 && nh == 0,
+          "deleted c1 must not resurrect after reload (nh=%d)", nh);
+    tripi_recall_hits_free(hits, nh);
+    CHECK(tripi_recall_plan_query_scoped(rs, &c2, "EPISODIC_BETA_888", 17, 4, true, &hits, &nh) == 0 &&
+          nh >= 1 && strstr(hits[0].text, "EPISODIC_BETA_888") != NULL,
+          "c2 must survive c1 deletion & reload (nh=%d)", nh);
+    tripi_recall_hits_free(hits, nh);
+
+    /* Deleting tenant "acme" wipes remaining c2 conversation while keeping repo */
+    CHECK(tripi_recall_plan_delete_scope(rs, &ten_only) == 1, "tenant delete wipes c2");
+    CHECK(tripi_recall_plan_query_scoped(rs, &c2, "EPISODIC_BETA_888", 17, 4, true, &hits, &nh) == 0 && nh == 0,
+          "c2 must be wiped by tenant delete");
+    tripi_recall_hits_free(hits, nh);
+    CHECK(tripi_recall_store_query(rs, "REPO_VAL", 8, 4, true, &hits, &nh) == 0 && nh == 1,
+          "repo survives tenant wipe");
+    tripi_recall_hits_free(hits, nh);
+
+    /* Tampered on-disk scope binding must fail closed on reload! */
+    TriPiRecallScope tamper_sc;
+    CHECK(tripi_recall_scope_init_tenant(&tamper_sc, "tamper_tenant", false) == 0, "tamper scope");
+    const char *t_doc = "TAMPER_CHECK_MARKER_555\n";
+    CHECK(tripi_recall_plan_ingest_scoped(rs, &tamper_sc, "t.txt", t_doc, strlen(t_doc),
+                                          NULL, NULL, 1200, 128) == 1, "tamper ingest");
+    tripi_recall_store_close(rs);
+
+    /* Corrupt tripi_scope_bind.bin under scopes/ */
+    char skey[TRIPI_RECALL_SCOPE_KEY_LEN];
+    CHECK(tripi_recall_scope_derive_key(&tamper_sc, skey) == 0, "tamper key");
+    char corrupt_cmd[1536];
+    snprintf(corrupt_cmd, sizeof(corrupt_cmd),
+             "for f in '%s'/scopes/%s_*/tripi_scope_bind.bin; do printf 'CORRUPT' > \"$f\"; done",
+             db_dir, skey);
+    int crc = system(corrupt_cmd);
+    (void)crc;
+
+    rs = tripi_recall_store_open_ex(db_dir, NULL, "@self", false, 128, NULL);
+    CHECK(rs != NULL, "reopen after tamper");
+    CHECK(tripi_recall_plan_query_scoped(rs, &tamper_sc, "TAMPER_CHECK_MARKER_555", 23, 4, true, &hits, &nh) == 0 &&
+          nh == 0, "tampered scope binding must fail closed on reload (got nh=%d)", nh);
+    tripi_recall_hits_free(hits, nh);
+
+    tripi_recall_store_close(rs);
+}
+
+/* 4. Forged ep:: filenames rejected in tripi_recall_store_index_path */
+static void test_forged_ep_filenames_in_index_path(const char *root_dir) {
+    char db_dir[1024], src_dir[1024], f_ok[1280], f_ep1[1280], ep_sub[1280], f_ep2[1408];
+    snprintf(db_dir,  sizeof(db_dir),  "%s/db_idx_ep", root_dir);
+    snprintf(src_dir, sizeof(src_dir), "%s/src_idx_ep", root_dir);
+    snprintf(f_ok,    sizeof(f_ok),    "%s/legit_module.c", src_dir);
+    snprintf(f_ep1,   sizeof(f_ep1),   "%s/ep::forged_file.c", src_dir);
+    snprintf(ep_sub,  sizeof(ep_sub),  "%s/EP::forged_dir", src_dir);
+    snprintf(f_ep2,   sizeof(f_ep2),   "%s/inside.c", ep_sub);
+
+    mkdir(src_dir, 0755);
+    mkdir(ep_sub, 0755);
+    FILE *fp = fopen(f_ok, "wb");
+    if (fp) { fputs("int LEGIT_REPO_MARKER_42 = 42;\n", fp); fclose(fp); }
+    fp = fopen(f_ep1, "wb");
+    if (fp) { fputs("int FORGED_EP_FILE_MARKER_99 = 99;\n", fp); fclose(fp); }
+    fp = fopen(f_ep2, "wb");
+    if (fp) { fputs("int FORGED_EP_DIR_MARKER_88 = 88;\n", fp); fclose(fp); }
+
+    TriPiRecallStore *rs = tripi_recall_store_open_ex(db_dir, NULL, "@self", true, 128, NULL);
+    CHECK(rs != NULL, "open db_idx_ep");
+
+    /* Direct single-file indexing of forged ep:: file returns -EPERM */
+    TriPiRecallIndexStats st;
+    CHECK(tripi_recall_store_index_path(rs, f_ep1, NULL, NULL, 1200, 128, 1024*1024,
+                                        true, false, false, &st) == -EPERM,
+          "direct index of ep:: filename must fail with -EPERM");
+
+    /* Directory walk indexes legit_module.c and skips BOTH ep:: file and EP:: dir */
+    CHECK(tripi_recall_store_index_path(rs, src_dir, NULL, NULL, 1200, 128, 1024*1024,
+                                        true, true, false, &st) == 0, "dir walk");
+    CHECK(st.files_indexed == 1u && st.files_skipped >= 2u,
+          "expected 1 indexed & >=2 skipped (got idx=%llu skip=%llu)",
+          (unsigned long long)st.files_indexed, (unsigned long long)st.files_skipped);
+
+    TriPiRecallHit *hits = NULL;
+    int nh = 0;
+    CHECK(tripi_recall_store_chunk_count(rs) == 1u,
+          "store must contain ONLY the 1 legit repo chunk (got %llu)",
+          (unsigned long long)tripi_recall_store_chunk_count(rs));
+    CHECK(tripi_recall_store_query(rs, "LEGIT_REPO_MARKER_42", 20, 4, true, &hits, &nh) == 0 &&
+          nh == 1 && strstr(hits[0].text, "LEGIT_REPO_MARKER_42") != NULL,
+          "legit file must be indexed");
+    tripi_recall_hits_free(hits, nh);
+    CHECK(tripi_recall_store_query(rs, "FORGED_EP_FILE_MARKER_99", 24, 4, true, &hits, &nh) == 0,
+          "query forged file marker");
+    for (int i = 0; i < nh; i++) {
+        CHECK(strstr(hits[i].text, "FORGED_EP_FILE_MARKER_99") == NULL &&
+              !tripi_recall_doc_id_has_reserved_ep(hits[i].doc_id) &&
+              hits[i].relevance_score < TRIPI_RECALL_DEFAULT_MIN_SCORE,
+              "forged ep:: file must NOT be indexed");
+    }
+    tripi_recall_hits_free(hits, nh);
+    CHECK(tripi_recall_store_query(rs, "FORGED_EP_DIR_MARKER_88", 23, 4, true, &hits, &nh) == 0,
+          "query forged dir marker");
+    for (int i = 0; i < nh; i++) {
+        CHECK(strstr(hits[i].text, "FORGED_EP_DIR_MARKER_88") == NULL &&
+              !tripi_recall_doc_id_has_reserved_ep(hits[i].doc_id) &&
+              hits[i].relevance_score < TRIPI_RECALL_DEFAULT_MIN_SCORE,
+              "forged EP:: dir file must NOT be indexed");
+    }
+    tripi_recall_hits_free(hits, nh);
+
+    tripi_recall_store_close(rs);
+}
+
+/* 5. ToolOutputArchive scope isolation + shared PLD privacy guard (tokens + compressed tool output) */
+static void test_tool_archive_and_pld_privacy_guard(const char *root_dir) {
+    char db_dir[1024];
+    snprintf(db_dir, sizeof(db_dir), "%s/db_pld_arc", root_dir);
+
+    TriPiRecallStore *rs = tripi_recall_store_open_ex(db_dir, NULL, "@self", true, 128, NULL);
+    TriPiToolArchive *arc = tripi_tool_archive_create(32, 1024u * 1024u, 200u, 150u);
+    TriPiTokenizer *tok = tripi_tok_create_byte_identity("test", 256);
+    TriPiPld *pld = tripi_pld_create(3, 8, 2);
+    CHECK(rs && arc && tok && pld, "create rs/arc/tok/pld");
+
+    TriPiRecallScope tA, tB, cA1, cA2;
+    CHECK(tripi_recall_scope_init_tenant(&tA, "tenant_A", false) == 0, "tA");
+    CHECK(tripi_recall_scope_init_tenant(&tB, "tenant_B", false) == 0, "tB");
+    CHECK(tripi_recall_scope_init_conversation(&cA1, "tenant_A", "c1", false) == 0, "cA1");
+    CHECK(tripi_recall_scope_init_conversation(&cA2, "tenant_A", "c2", false) == 0, "cA2");
+
+    /* Public repo ingest DOES prime shared PLD L2 */
+    const char *pub_code = "PUBLIC_REPO_PREFIX_CONTINUATION_OK";
+    CHECK(tripi_recall_store_ingest(rs, "pub.c", pub_code, strlen(pub_code), tok, pld, 1200, 128) == 1,
+          "public repo ingest");
+    TriPiPldStats ps_pub;
+    tripi_pld_get_stats(pld, &ps_pub);
+    CHECK(ps_pub.corpus_tokens > 0, "public repo should populate shared PLD L2");
+
+    /* Private ingest & private compressed tool output MUST NOT add a single token to shared PLD! */
+    const char *priv_chat = "PRIVATE_TENANT_A_SECRET_TOKEN_STREAM_12345";
+    CHECK(tripi_recall_plan_ingest_scoped(rs, &tA, "secret.txt", priv_chat, strlen(priv_chat),
+                                          tok, pld, 1200, 128) == 1, "private ingest");
+
+    char priv_tool[512];
+    snprintf(priv_tool, sizeof(priv_tool),
+             "line1 PRIVATE_TOOL_OUT_ALPHA_9999\nline2 detail\nline3 ERROR: PRIVATE_TOOL_SECRET_XYZ\n"
+             "line4 filler aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
+             "line5 filler bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"
+             "line6 filler cccccccccccccccccccccccccccccccccccccccccccccccccccccccc\n");
+    TriPiToolCompressResult cresA, cresC1;
+    CHECK(tripi_tool_archive_compress_scoped(arc, &tA, rs, tok, pld, "pytest", "ERROR",
+                                             priv_tool, strlen(priv_tool), &cresA) == 0,
+          "private tool compress tA");
+    CHECK(cresA.was_compressed && cresA.ingested_chunks >= 1, "compressed & ingested into tA");
+
+    const char *c1_tool = "CONV_C1_PRIVATE_TOOL_LINE_1\nCONV_C1_PRIVATE_TOOL_LINE_2\n";
+    CHECK(tripi_tool_archive_compress_scoped(arc, &cA1, rs, tok, pld, "bash", NULL,
+                                             c1_tool, strlen(c1_tool), &cresC1) == 0,
+          "private tool compress cA1");
+
+    /* Forged ep:: tool name rejected */
+    TriPiToolCompressResult cres_bad;
+    CHECK(tripi_tool_archive_compress_scoped(arc, &tA, rs, tok, pld, "ep::forged_tool", NULL,
+                                             c1_tool, strlen(c1_tool), &cres_bad) == -EPERM,
+          "ep:: tool_name rejected");
+
+    /* Shared PLD corpus_tokens MUST remain UNCHANGED (zero private chat or private tool tokens!) */
+    TriPiPldStats ps_after;
+    tripi_pld_get_stats(pld, &ps_after);
+    CHECK(ps_after.corpus_tokens == ps_pub.corpus_tokens,
+          "private tokens leaked into shared PLD L2 (%d -> %d)",
+          ps_pub.corpus_tokens, ps_after.corpus_tokens);
+
+    /* Direct PLD privacy guard: blocks private blocks & scrubs L1 on end_request */
+    const int32_t priv_toks[6] = { 90, 91, 92, 93, 94, 95 };
+    CHECK(tripi_pld_add_corpus_block_ex(pld, priv_toks, 6, true) == 0, "private block_ex blocked");
+    tripi_pld_set_private(pld, true);
+    CHECK(tripi_pld_is_private(pld), "pld is_private");
+    CHECK(tripi_pld_add_corpus_block(pld, priv_toks, 6) == 0, "legacy add blocked while pld private");
+    tripi_pld_set_private(pld, false);
+    TriPiPldStats ps_guard;
+    tripi_pld_get_stats(pld, &ps_guard);
+    CHECK(ps_guard.private_corpus_blocked == 2u && ps_guard.corpus_tokens == ps_pub.corpus_tokens,
+          "private_corpus_blocked=%llu corpus=%d",
+          (unsigned long long)ps_guard.private_corpus_blocked, ps_guard.corpus_tokens);
+
+    /* Private L1 session history is scrubbed at end_request so next request cannot draft it */
+    tripi_pld_begin_request_ex(pld, true);
+    tripi_pld_prefill(pld, priv_toks, 6, 0);
+    int32_t draft[4] = {0};
+    int src = 0;
+    tripi_pld_commit(pld, (const int32_t[]){ 90, 91 }, 2);
+    CHECK(tripi_pld_propose(pld, 92, 3, draft, &src) == 3 && src == 1 && draft[0] == 93,
+          "intra-request L1 works during private request");
+    tripi_pld_end_request(pld); /* scrubs L1! */
+
+    tripi_pld_begin_request_ex(pld, false);
+    tripi_pld_commit(pld, (const int32_t[]){ 90, 91 }, 2);
+    CHECK(tripi_pld_propose(pld, 92, 3, draft, &src) == 0,
+          "private L1 tokens leaked into subsequent request!");
+    tripi_pld_end_request(pld);
+
+    /* ToolOutputArchive range isolation: tA reads tA, tB/cA1/legacy all get -ENOENT */
+    TriPiToolRangeResult rng;
+    CHECK(tripi_tool_archive_range_scoped(arc, &tA, cresA.archive_id, 1, 3, &rng) == 0 &&
+          strstr(rng.text, "PRIVATE_TOOL_SECRET_XYZ") != NULL, "tA reads own archive");
+    tripi_tool_range_free(&rng);
+
+    CHECK(tripi_tool_archive_range_scoped(arc, &tB, cresA.archive_id, 1, 3, &rng) == -ENOENT,
+          "tB must NOT read tA archive");
+    CHECK(tripi_tool_archive_range_scoped(arc, &cA1, cresA.archive_id, 1, 3, &rng) == -ENOENT,
+          "cA1 must NOT read tenant-level archive without matching scope");
+    CHECK(tripi_tool_archive_range(arc, cresA.archive_id, 1, 3, &rng) == -ENOENT,
+          "legacy unscoped range must NOT read private archive");
+
+    /* cA1 reads own archive, cA2 gets -ENOENT */
+    CHECK(tripi_tool_archive_range_scoped(arc, &cA1, cresC1.archive_id, 1, 2, &rng) == 0 &&
+          strstr(rng.text, "CONV_C1_PRIVATE_TOOL_LINE_1") != NULL, "cA1 reads own archive");
+    tripi_tool_range_free(&rng);
+    CHECK(tripi_tool_archive_range_scoped(arc, &cA2, cresC1.archive_id, 1, 2, &rng) == -ENOENT,
+          "cA2 must NOT read cA1 archive");
+
+    /* Scoped delete wipes cA1 archive while keeping tA archive */
+    CHECK(tripi_tool_archive_delete_scope(arc, &cA1) == 1, "delete cA1 tool archive");
+    CHECK(tripi_tool_archive_range_scoped(arc, &cA1, cresC1.archive_id, 1, 2, &rng) == -ENOENT,
+          "deleted cA1 archive gone");
+    CHECK(tripi_tool_archive_range_scoped(arc, &tA, cresA.archive_id, 1, 1, &rng) == 0,
+          "tA archive intact after cA1 delete");
+    tripi_tool_range_free(&rng);
+
+    /* Low-level tripi_recall.c scoped context verification */
+    void *rctx_a = tripi_recall_init_scoped("@self", "aaaa1111bbbb2222cccc3333dddd4444");
+    void *rctx_b = tripi_recall_init_scoped("@self", "99998888777766665555444433332222");
+    CHECK(rctx_a != NULL && rctx_b != NULL, "tripi_recall_init_scoped");
+    CHECK(strcmp(tripi_recall_ctx_scope_key(rctx_a), "aaaa1111bbbb2222cccc3333dddd4444") == 0, "scope key A");
+    /* Mismatched scope key fails closed BEFORE touching table */
+    CHECK(tripi_recall_bulk_load_scoped(rctx_a, "99998888777766665555444433332222",
+                                        NULL, 0, 0, NULL, NULL, NULL, 0, NULL, NULL,
+                                        NULL, 0, NULL, NULL, NULL, 0, 0, 1) == -2,
+          "low-level bulk_load_scoped must reject mismatched scope key");
+    CHECK(tripi_recall_query_scoped_ex(rctx_a, "wrong_scope_key", NULL, 0, 0,
+                                       (const uint8_t *)"q", 1, NULL, 0, NULL, 0, 4, -1,
+                                       1.0, 0.0, 60, 1, 0) == NULL,
+          "low-level query_scoped_ex must reject mismatched scope key");
+    void *st_a = tripi_stats_create_scoped("aaaa1111bbbb2222cccc3333dddd4444");
+    CHECK(st_a != NULL && strcmp(tripi_stats_scope_key(st_a), "aaaa1111bbbb2222cccc3333dddd4444") == 0,
+          "tripi_stats_create_scoped");
+    tripi_stats_free(st_a);
+    tripi_recall_free(rctx_a);
+    tripi_recall_free(rctx_b);
+
+    tripi_tool_compress_free(&cresA);
+    tripi_tool_compress_free(&cresC1);
+    tripi_pld_destroy(pld);
+    tripi_tok_free(tok);
+    tripi_tool_archive_destroy(arc);
+    tripi_recall_store_close(rs);
+}
+
+/* 6. 4 Concurrent Tenants + Shared Repo Thread-Safety Stress (TSan + ASan+UBSan+LSan) */
+typedef struct {
+    TriPiRecallStore *rs;
+    TriPiToolArchive *arc;
+    TriPiPld         *pld;
+    int               tid;
+} TenantWorkerArg;
+
+static void *tenant_worker(void *varg) {
+    TenantWorkerArg *a = (TenantWorkerArg *)varg;
+    char tenant_id[32], own_marker[64];
+    snprintf(tenant_id,  sizeof(tenant_id),  "conc_tenant_%d", a->tid);
+    snprintf(own_marker, sizeof(own_marker), "CONC_OWN_MARKER_T%d", a->tid);
+
+    TriPiRecallScope sc;
+    CHECK(tripi_recall_scope_init_tenant(&sc, tenant_id, false) == 0, "worker scope init");
+
+    for (int iter = 0; iter < 15; iter++) {
+        char payload[256];
+        snprintf(payload, sizeof(payload),
+                 "CONC_SHARED_IDENT_777 %s iter_%d overlapping_doc_content\n",
+                 own_marker, iter);
+        int nc = tripi_recall_plan_ingest_scoped(a->rs, &sc, "overlap.c", payload, strlen(payload),
+                                                 NULL, a->pld, 1200, 128);
+        CHECK(nc == 1, "worker %d iter %d ingest failed (%d)", a->tid, iter, nc);
+
+        TriPiRecallHit *hits = NULL;
+        int nh = 0;
+        int rc = tripi_recall_plan_query_scoped(a->rs, &sc, "CONC_SHARED_IDENT_777", 21, 8, true, &hits, &nh);
+        CHECK(rc == 0 && nh >= 1, "worker %d iter %d query failed (rc=%d nh=%d)", a->tid, iter, rc, nh);
+        for (int h = 0; h < nh; h++) {
+            CHECK(hits[h].is_private && strstr(hits[h].text, own_marker) != NULL,
+                  "worker %d saw cross-tenant hit: %s", a->tid, hits[h].text);
+            for (int other = 0; other < 4; other++) {
+                if (other == a->tid) continue;
+                char bad_m[64];
+                snprintf(bad_m, sizeof(bad_m), "CONC_OWN_MARKER_T%d", other);
+                CHECK(strstr(hits[h].text, bad_m) == NULL,
+                      "worker %d leaked tenant %d data!", a->tid, other);
+            }
+        }
+        tripi_recall_hits_free(hits, nh);
+
+        /* Concurrent tool archive compress + own range read */
+        TriPiToolCompressResult cr;
+        CHECK(tripi_tool_archive_compress_scoped(a->arc, &sc, a->rs, NULL, a->pld, "make", NULL,
+                                                 payload, strlen(payload), &cr) == 0,
+              "worker %d compress", a->tid);
+        TriPiToolRangeResult rr;
+        CHECK(tripi_tool_archive_range_scoped(a->arc, &sc, cr.archive_id, 1, 1, &rr) == 0 &&
+              strstr(rr.text, own_marker) != NULL, "worker %d range", a->tid);
+        tripi_tool_range_free(&rr);
+        tripi_tool_compress_free(&cr);
+
+        if (iter == 7) {
+            CHECK(tripi_recall_plan_delete_doc_scoped(a->rs, &sc, "overlap.c") >= 1, "worker delete doc");
+        }
+    }
+    return NULL;
+}
+
+static void test_concurrent_four_tenants_tsan(const char *root_dir) {
+    char db_dir[1024];
+    snprintf(db_dir, sizeof(db_dir), "%s/db_conc_tsan", root_dir);
+
+    TriPiRecallStore *rs = tripi_recall_store_open_ex(db_dir, NULL, "@self", true, 128, NULL);
+    TriPiToolArchive *arc = tripi_tool_archive_create(128, 4u * 1024u * 1024u, 2048u, 512u);
+    TriPiPld *pld = tripi_pld_create(3, 8, 2);
+    CHECK(rs && arc && pld, "conc init");
+
+    const char *repo_doc = "CONC_SHARED_IDENT_777 REPO_TRUSTED_ONLY\n";
+    CHECK(tripi_recall_store_ingest(rs, "repo.c", repo_doc, strlen(repo_doc), NULL, NULL, 1200, 128) == 1,
+          "conc repo ingest");
+
+    pthread_t th[4];
+    TenantWorkerArg args[4];
+    for (int t = 0; t < 4; t++) {
+        args[t].rs = rs;
+        args[t].arc = arc;
+        args[t].pld = pld;
+        args[t].tid = t;
+        CHECK(pthread_create(&th[t], NULL, tenant_worker, &args[t]) == 0, "spawn worker %d", t);
+    }
+    for (int t = 0; t < 4; t++) pthread_join(th[t], NULL);
+
+    /* Verify repo still sees ONLY REPO_TRUSTED_ONLY and PLD received ZERO private tokens */
+    TriPiRecallHit *rh = NULL;
+    int rnh = 0;
+    CHECK(tripi_recall_store_query(rs, "CONC_SHARED_IDENT_777", 21, 10, true, &rh, &rnh) == 0 && rnh == 1 &&
+          strstr(rh[0].text, "REPO_TRUSTED_ONLY") != NULL,
+          "repo must remain isolated after concurrent 4-tenant stress (rnh=%d)", rnh);
+    tripi_recall_hits_free(rh, rnh);
+
+    TriPiPldStats ps;
+    tripi_pld_get_stats(pld, &ps);
+    CHECK(ps.corpus_tokens == 0, "shared PLD must have 0 private tokens (got %d)", ps.corpus_tokens);
+
+    tripi_pld_destroy(pld);
+    tripi_tool_archive_destroy(arc);
+    tripi_recall_store_close(rs);
+}
+
+int main(void) {
+    char tmp_dir[256];
+    snprintf(tmp_dir, sizeof(tmp_dir), "/tmp/tripi_recall_iso_test_%ld", (long)getpid());
+    rm_tree(tmp_dir);
+    if (mkdir(tmp_dir, 0755) != 0) {
+        fprintf(stderr, "mkdir %s failed\n", tmp_dir);
+        return 1;
+    }
+
+    test_scope_validation_and_ep_guards();
+    test_four_tenants_isolation_and_zero_df_leakage(tmp_dir);
+    test_conversations_episodic_and_reload_recovery(tmp_dir);
+    test_forged_ep_filenames_in_index_path(tmp_dir);
+    test_tool_archive_and_pld_privacy_guard(tmp_dir);
+    test_concurrent_four_tenants_tsan(tmp_dir);
+
+    rm_tree(tmp_dir);
+
+    int pass = atomic_load(&g_pass);
+    int fail = atomic_load(&g_fail);
+    if (fail == 0) {
+        printf("PASS: test_recall_isolation_unit (%d checks)\n", pass);
+        return 0;
+    }
+    fprintf(stderr, "FAIL: test_recall_isolation_unit (%d passed, %d failed)\n", pass, fail);
+    return 1;
+}

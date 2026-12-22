@@ -57,6 +57,11 @@ struct TriPiPld {
     PldCorpusSnapshot *published;
     PldCorpusSnapshot *pinned; /* non-NULL while inside begin_request..end_request */
 
+    /* R2 Privacy guard: blocks private tokens/tool outputs from shared L2 & scrubs L1 */
+    atomic_bool           is_private;
+    bool                  request_private;
+    atomic_uint_least64_t private_corpus_blocked;
+
     TriPiPldStats stats;
 };
 
@@ -177,6 +182,19 @@ static PldCorpusSnapshot *snapshot_build_append(const PldCorpusSnapshot *prev, c
     return s;
 }
 
+static void pld_scrub_l1(TriPiPld *pld) {
+    if (!pld) return;
+    if (pld->hist && pld->hist_len > 0) {
+        volatile int32_t *vp = (volatile int32_t *)pld->hist;
+        int n = pld->hist_len;
+        if (n > pld->hist_cap) n = pld->hist_cap;
+        for (int i = 0; i < n; i++) vp[i] = 0;
+    }
+    pld->hist_len = 0;
+    pos_index_clear(&pld->l1_idx2);
+    pos_index_clear(&pld->l1_idx3);
+}
+
 TriPiPld *tripi_pld_create(int min_ngram, int max_ngram, int min_proposal_len) {
     TriPiPld *pld = (TriPiPld *)calloc(1, sizeof(TriPiPld));
     if (!pld) return NULL;
@@ -184,6 +202,8 @@ TriPiPld *tripi_pld_create(int min_ngram, int max_ngram, int min_proposal_len) {
     pld->max_ngram        = (max_ngram >= pld->min_ngram) ? max_ngram : pld->min_ngram;
     pld->min_proposal_len = (min_proposal_len >= 1) ? min_proposal_len : 1;
     pld->bigram_max_span  = 3;
+    atomic_init(&pld->is_private, false);
+    atomic_init(&pld->private_corpus_blocked, 0u);
 
     pld->hist_cap = 4096;
     pld->hist     = (int32_t *)malloc((size_t)pld->hist_cap * sizeof(int32_t));
@@ -202,6 +222,7 @@ TriPiPld *tripi_pld_create(int min_ngram, int max_ngram, int min_proposal_len) {
 
 void tripi_pld_destroy(TriPiPld *pld) {
     if (!pld) return;
+    pld_scrub_l1(pld);
     snapshot_release(pld->pinned);
     pld->pinned = NULL;
     pthread_mutex_lock(&pld->pub_mu);
@@ -217,16 +238,38 @@ void tripi_pld_destroy(TriPiPld *pld) {
     free(pld);
 }
 
-void tripi_pld_begin_request(TriPiPld *pld) {
+void tripi_pld_set_private(TriPiPld *pld, bool is_private) {
     if (!pld) return;
+    atomic_store_explicit(&pld->is_private, is_private, memory_order_release);
+}
+
+bool tripi_pld_is_private(const TriPiPld *pld) {
+    if (!pld) return false;
+    return atomic_load_explicit(&pld->is_private, memory_order_acquire);
+}
+
+void tripi_pld_begin_request_ex(TriPiPld *pld, bool is_private) {
+    if (!pld) return;
+    if (pld->request_private) {
+        pld_scrub_l1(pld);
+    }
+    pld->request_private = is_private;
     snapshot_release(pld->pinned);
     pld->pinned = snapshot_acquire_published(pld);
+}
+
+void tripi_pld_begin_request(TriPiPld *pld) {
+    tripi_pld_begin_request_ex(pld, false);
 }
 
 void tripi_pld_end_request(TriPiPld *pld) {
     if (!pld) return;
     snapshot_release(pld->pinned);
     pld->pinned = NULL;
+    if (pld->request_private || atomic_load_explicit(&pld->is_private, memory_order_acquire)) {
+        pld_scrub_l1(pld);
+    }
+    pld->request_private = false;
 }
 
 void tripi_pld_clear_corpus(TriPiPld *pld) {
@@ -279,8 +322,12 @@ void tripi_pld_prefill(TriPiPld *pld, const int32_t *tokens, int n_tokens, int c
     if (tokens && n_tokens > 0) tripi_pld_commit(pld, tokens, n_tokens);
 }
 
-int tripi_pld_add_corpus_block(TriPiPld *pld, const int32_t *tokens, int n_tokens) {
+int tripi_pld_add_corpus_block_ex(TriPiPld *pld, const int32_t *tokens, int n_tokens, bool is_private) {
     if (!pld || !tokens || n_tokens < 2) return 0;
+    if (is_private || atomic_load_explicit(&pld->is_private, memory_order_acquire)) {
+        atomic_fetch_add_explicit(&pld->private_corpus_blocked, 1u, memory_order_relaxed);
+        return 0;
+    }
 
     pthread_mutex_lock(&pld->pub_mu);
     PldCorpusSnapshot *prev = pld->published;
@@ -302,6 +349,10 @@ int tripi_pld_add_corpus_block(TriPiPld *pld, const int32_t *tokens, int n_token
 
     snapshot_release(prev);
     return take;
+}
+
+int tripi_pld_add_corpus_block(TriPiPld *pld, const int32_t *tokens, int n_tokens) {
+    return tripi_pld_add_corpus_block_ex(pld, tokens, n_tokens, false);
 }
 
 static int probe_index(
@@ -462,4 +513,5 @@ void tripi_pld_get_stats(const TriPiPld *pld, TriPiPldStats *out) {
     pthread_mutex_lock((pthread_mutex_t *)&pld->pub_mu);
     out->corpus_tokens = pld->published ? pld->published->corp_real_tokens : 0;
     pthread_mutex_unlock((pthread_mutex_t *)&pld->pub_mu);
+    out->private_corpus_blocked = atomic_load_explicit(&pld->private_corpus_blocked, memory_order_relaxed);
 }

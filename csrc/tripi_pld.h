@@ -5,6 +5,7 @@
 #ifndef TRIPI_PLD_H
 #define TRIPI_PLD_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -25,12 +26,25 @@ void tripi_pld_prefill(TriPiPld *pld, const int32_t *tokens, int n_tokens, int c
 void tripi_pld_commit(TriPiPld *pld, const int32_t *tokens, int n_tokens);
 
 /* Add one L2 corpus token block (e.g. retrieved from Cortex-A520 MongrelDB).
- * Safe to call concurrently with generation: publishes an immutable ref-counted snapshot. */
+ * Safe to call concurrently with generation: publishes an immutable ref-counted snapshot.
+ * Blocked automatically when the PLD privacy guard is active (returns 0). */
 int  tripi_pld_add_corpus_block(TriPiPld *pld, const int32_t *tokens, int n_tokens);
+/* Privacy-aware L2 corpus insertion: when is_private is true (or PLD privacy guard is set),
+ * private conversation tokens and compressed private tool outputs are NEVER inserted into
+ * shared L2 caches (returns 0 and increments stats.private_corpus_blocked). */
+int  tripi_pld_add_corpus_block_ex(TriPiPld *pld, const int32_t *tokens, int n_tokens, bool is_private);
 void tripi_pld_clear_corpus(TriPiPld *pld);
 
-/* Pin / release the current immutable L2 corpus snapshot for request-boundary visibility. */
+/* Privacy guard for shared PLD instances: when active, refuses ALL shared L2 corpus insertions
+ * and scrubs L1 token history on tripi_pld_end_request(). */
+void tripi_pld_set_private(TriPiPld *pld, bool is_private);
+bool tripi_pld_is_private(const TriPiPld *pld);
+
+/* Pin / release the current immutable L2 corpus snapshot for request-boundary visibility.
+ * tripi_pld_begin_request_ex(..., true) marks the request private so L1 history is scrubbed
+ * on tripi_pld_end_request() and private tokens never leak across requests. */
 void tripi_pld_begin_request(TriPiPld *pld);
+void tripi_pld_begin_request_ex(TriPiPld *pld, bool is_private);
 void tripi_pld_end_request(TriPiPld *pld);
 
 /* Propose up to max_k continuation tokens given current token `cur`.
@@ -62,6 +76,7 @@ typedef struct {
     uint64_t l2_proposed_tokens;
     uint64_t misses;
     int32_t  corpus_tokens;
+    uint64_t private_corpus_blocked;
 } TriPiPldStats;
 
 void tripi_pld_get_stats(const TriPiPld *pld, TriPiPldStats *out);
