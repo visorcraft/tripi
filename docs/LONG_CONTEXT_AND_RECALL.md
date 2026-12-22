@@ -170,6 +170,55 @@ Measured on 32 GB CIX P1 ([`bench/scoreboard.json`](../bench/scoreboard.json), [
 - **A520 tool-output compression:** **`94.63%`** character reduction (`49,810 -> 2,675 chars`) in **`14.16 ms`** average archive + ingest, keeping `3/3` failure/traceback lines and `3/3` exact line-range recoveries.
 - **Recall-aware split prefix caching:** On live `ERNIE-4.5-0.3B-PT-Q8_0` (`--kv-type q8_0` + `MongrelDB v0.70.4`), attaching recalled passages to the latest user turn and checkpointing pre-recall boundaries under `recall_digest=""` preserved **`80` cached system-prefix tokens** across completely different recall contexts, cutting Turn-2 TTFT by **`39.84%`** (`1,432.8 -> 862.0 ms`).
 
+## Cost-Aware Adaptive Recall Arbiter (R1)
+
+To avoid spending recall query latency and extra prefill tokens on casual acknowledgements, trivial formatting turns, low-signal noisy hits, or facts already verbatim in the active conversation window, [`csrc/tripi_recall_arbiter.h`](../csrc/tripi_recall_arbiter.h) and [`csrc/tripi_recall_arbiter.c`](../csrc/tripi_recall_arbiter.c) implement a server-only cost-aware recall arbiter hooked at `server_prepare_recall_for_json_msgs` for **both** OpenAI (`/v1/chat/completions`) and Ollama (`/api/chat`) through the shared [`csrc/tripi_prompt.c`](../csrc/tripi_prompt.c) pipeline.
+
+### Controls & Precedence
+
+Configuration follows `explicit per-request override > CLI > env > default`, preserving existing default behavior (`off`):
+
+| Control | Values | Default | Notes |
+| :--- | :--- | :--- | :--- |
+| `--recall-arbiter` (`TRIPI_RECALL_ARBITER`) | `off \| balanced \| strict` | `off` | `off` preserves legacy auto-recall behavior unchanged |
+| `--recall-min-score <f>` | float `>= 0` | `2.5` (`balanced`), `3.5` (`strict`) | Explicit floor override shared with the arbiter |
+| Request `use_recall` | `true \| false` | inherit `--recall-auto` | Explicit `true` bypasses pre-skip/floor/overlap within H2 auth & hard context limits |
+| Request `recall_budget_mode` | `auto \| skip \| compact \| medium \| full` | `auto` | Explicit `full` forces full `tripi_recall_compute_budget` within auth & hard context limits; `compact` caps at `<= 256` extra tokens; `medium` caps at `<= 512` extra tokens |
+
+> [!NOTE]
+> In scoped multi-tenant authentication mode (`--auth-config`), shared recall, tool archives, and auto-injection remain disabled (`HTTP 403` on explicit recall requests, startup warning disabling global `--recall-auto`) until R2 tenant isolation lands.
+
+```bash
+# Opt-in balanced cost-aware recall arbitration alongside incremental repo indexing
+./build/tripi-server -m /path/to/model.gguf \
+  --index-dir /path/to/repo --recall-auto --recall-arbiter balanced \
+  --host 127.0.0.1 --port 8000
+```
+
+### Two-Stage Decision & Per-Tier Utility Architecture
+
+1. **Pre-search fast skip (zero extra tokenization, zero store lookup):** Before extra recall token counting or MongrelDB retrieval runs, `balanced` and `strict` skip high-confidence acknowledgements (`"ok"`, `"thanks!"`, `"looks good"`, `"got it"`, `"lgtm"`) and trivial formatting turns (`"format that as json"`, `"make it shorter"`, `"convert to markdown"`). Queries containing short identifiers (`snake_case`, `camelCase`, `ALL_CAPS`, dot-members, unknown single tokens), file paths or build filenames (`csrc/...`, `Makefile`), code syntax, error numbers/codes (`ENOENT`, `HTTP 403`, `0x1F`, `rc=-1`), non-English UTF-8 text, or explicit overrides (`use_recall=true` / `recall_budget_mode="full"`) are **strictly protected** from pre-search skipping.
+2. **Post-search calibrated filtering:** After retrieval, hits are filtered against calibrated score floors (`2.5` balanced / `3.5` strict), cross-document score separation margins (`0.25` balanced / `0.50` strict — protected when a case-sensitive exact identifier matches or same-document hits corroborate), multi-document diversity, and bounded case-sensitive answer-line overlap against the visible active window (default `80%` configurable tuning threshold over the tail `64 KiB` / `512` lines). A bare symbol mention in the visible window **never** satisfies answer-line overlap, and case differences in code lines are strictly preserved.
+3. **Per-tier utility scoring with sunk-search accounting:** For `skip` (`0`), `compact` (`<= 256` extra tokens), `medium` (`<= 512` extra tokens), and `full` (within `tripi_recall_compute_budget`), the arbiter estimates incremental evidence value per tier and subtracts incremental packing and prefill cost using per-model prefill EWMA (learned from observed uncached prefill timings) and expected prefix reuse probability. Predicted query latency is used before search while measured query latency is used strictly for EWMA learning and reporting — once search has executed, its latency is treated as **sunk cost** and never subtracted from post-search tier utility. The chosen tier is packed, re-rendered, and token-recounted against exact token/character caps, headroom, and UTF-8 codepoint boundaries while keeping the pre-recall split-prefix checkpoint (`recall_digest=""`) unchanged.
+
+### Observability & False-Skip Accounting
+
+- **Per-request `tripi_stats.recall`:** Exposes `injected`, `top_score`, `query_ms`, `sources`, `arbiter_mode`, `reason`, `budget_tier`, `visible_overlap`, `score_margin`, `injected_tokens`, `search_executed`, and `false_skip_tracked`.
+- **Bounded server metrics (`GET /metrics` & `GET /metrics/prometheus`):** Mirrors query duration (`tripi_recall_query_duration_seconds`), hits/misses, skips, and single-counted `tripi_recall_injected_tokens_total` into H3 `TriPiMetrics`, plus dedicated bounded arbiter series (`tripi_recall_arbiter_decisions_total{reason=...}`, `tripi_recall_arbiter_tier_total{tier=...}`, `tripi_recall_arbiter_false_skips_total{phase="pre_search|post_search"}`, `tripi_recall_arbiter_prefill_ewma_seconds`). False skips are tracked uniformly whether a skip occurred before or after store lookup.
+
+### R1 Promotion Gate & Verification Status
+
+Promoting `--recall-arbiter balanced` beyond opt-in requires paired CIX P1 board measurements on both **`SmolSwarm-9B`** and **`Gemma-4 E2B`** comparing `off`, `balanced`, `strict`, and disabled-retrieval controls:
+
+| Gate Criterion | Target | Status |
+| :--- | :--- | :--- |
+| Host unit verification (`test-recall-arbiter-unit`, ASan+UBSan+LSan + TSan) | 100% pass (overrides, fast-skip protection, floors/margins/overlap, all 4 tiers, sunk-search, bad timings, UTF-8/token caps, metrics, TSan stress) | **PASS** (host-verified) |
+| False-positive & redundant injection reduction (control strata) | `>= 95%` reduction (reporting absolute counts & zero-baseline cases) | **PENDING** (CIX P1 board run required) |
+| Mixed-turn median TTFT improvement | `>= 15%` lower median TTFT | **PENDING** (CIX P1 board run required) |
+| Quality & retrieval preservation (`task_pass_rate`, positive `Recall@K`, `span_coverage`) | Zero regression (`0.0 pts` loss) on `SmolSwarm-9B` & `Gemma-4 E2B` | **PENDING** (CIX P1 board run required) |
+
+Until the live CIX P1 board promotion gate is measured and recorded, `--recall-arbiter` remains strictly opt-in with default `off`.
+
 ## Hadamard-Rotated Compressed KV Codec (`tripi_kv_hadamard`)
 
 For ultra-long-context sessions where uncompressed FP16 KV memory becomes the bottleneck, [`csrc/tripi_kv_hadamard.h`](../csrc/tripi_kv_hadamard.h) and [`csrc/tripi_kv_hadamard.c`](../csrc/tripi_kv_hadamard.c) provide an exported C11/NEON Hadamard-rotated KV compression library (`TriPiKvFormat`: `TRIPI_KV_HAD4`, `TRIPI_KV_HAD3`, and mixed `TRIPI_KV_K8V4_HAD`) paired with an exact BF16 recent-token ring (`TriPiKvHybridCache`):

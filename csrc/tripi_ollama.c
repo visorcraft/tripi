@@ -738,6 +738,10 @@ typedef struct {
     const char            *model;
     bool                   is_chat;
     TriPiToolStreamParser *tsparser;
+    const char            *forced_tool_name;
+    int                    max_tool_calls;
+    int                    emitted_tool_calls;
+    bool                   suppress_cur_tool;
     bool                   has_pending_tool;
     int                    pending_tool_idx;
     char                   pending_tool_name[256];
@@ -762,23 +766,31 @@ static void ndjson_emit_delta_cb(const TriPiSseDelta *d, void *user) {
     char ts[36];
     if (d->kind == TRIPI_SSE_DELTA_CONTENT) {
         ndjson_flush_pending_tool(c);
+        c->suppress_cur_tool = false;
         tripi_ollama_now_timestamp(ts);
         tripi_ollama_format_stream_chunk(c->tx, c->is_chat, c->model, ts,
                                          d->data, d->len, NULL, 0);
     } else if (d->kind == TRIPI_SSE_DELTA_REASONING) {
         ndjson_flush_pending_tool(c);
+        c->suppress_cur_tool = false;
         tripi_ollama_now_timestamp(ts);
         tripi_ollama_format_stream_chunk(c->tx, c->is_chat, c->model, ts,
                                          "", 0, d->data, d->len);
     } else if (d->kind == TRIPI_SSE_DELTA_TOOL_HEAD) {
         ndjson_flush_pending_tool(c);
+        c->suppress_cur_tool = false;
+        const char *tname = d->name ? d->name : "";
+        if ((c->forced_tool_name && c->forced_tool_name[0] && strcmp(tname, c->forced_tool_name) != 0) ||
+            (c->max_tool_calls > 0 && c->emitted_tool_calls >= c->max_tool_calls)) {
+            c->suppress_cur_tool = true;
+            return;
+        }
         c->has_pending_tool = true;
-        c->pending_tool_idx = d->tool_index;
-        snprintf(c->pending_tool_name, sizeof(c->pending_tool_name), "%s",
-                 d->name ? d->name : "");
+        c->pending_tool_idx = c->emitted_tool_calls++;
+        snprintf(c->pending_tool_name, sizeof(c->pending_tool_name), "%s", tname);
         c->pending_tool_args.len = 0;
     } else if (d->kind == TRIPI_SSE_DELTA_TOOL_ARGS) {
-        if (c->has_pending_tool && d->data && d->len > 0) {
+        if (!c->suppress_cur_tool && c->has_pending_tool && d->data && d->len > 0) {
             tripi_jb_raw(&c->pending_tool_args, d->data, d->len);
         }
     }
@@ -806,6 +818,9 @@ static int pump_ndjson_nonblocking(TriPiOllamaContext *ctx, TriPiHttpConn *conn,
                                    const TriPiJson *jtools, uint64_t req_seq,
                                    bool parse_tools, bool starts_in_think, bool glimmer_mode,
                                    bool force_xml_parse,
+                                   TriPiToolParserMode tool_parser_mode,
+                                   const char *forced_tool_name,
+                                   int max_tool_calls,
                                    const char *recall_sources,
                                    double t0_sec, int64_t load_ns,
                                    TriPiGenStats *out_stats) {
@@ -836,20 +851,24 @@ static int pump_ndjson_nonblocking(TriPiOllamaContext *ctx, TriPiHttpConn *conn,
     tripi_jb_raw(&tx, hdr_buf, hdr_len);
 
     TriPiToolStreamParser tsparser;
-    bool eff_parse_tools = is_chat && (parse_tools || force_xml_parse);
+    bool parser_disabled = (tool_parser_mode == TRIPI_TOOL_PARSER_NONE);
+    bool eff_parse_tools = is_chat && !parser_disabled && (parse_tools || force_xml_parse);
     bool use_tsparser = (is_chat && (eff_parse_tools || starts_in_think || glimmer_mode)) ||
-                        (!is_chat && (starts_in_think || force_xml_parse));
+                        (!is_chat && (starts_in_think || (!parser_disabled && force_xml_parse)));
     NdjsonAppendCtx nctx;
     memset(&nctx, 0, sizeof(nctx));
-    nctx.tx = &tx;
-    nctx.model = model_name;
-    nctx.is_chat = is_chat;
+    nctx.tx               = &tx;
+    nctx.model            = model_name;
+    nctx.is_chat          = is_chat;
+    nctx.forced_tool_name = forced_tool_name;
+    nctx.max_tool_calls   = max_tool_calls;
     tripi_jb_init(&nctx.pending_tool_args, 256u);
 
     if (use_tsparser) {
-        tripi_tool_stream_init(&tsparser, jtools, req_seq, 0,
+        tripi_tool_stream_init(&tsparser, jtools, req_seq, max_tool_calls,
                                eff_parse_tools, starts_in_think, ndjson_emit_delta_cb, &nctx);
         if (glimmer_mode) tripi_tool_stream_set_glimmer(&tsparser, true);
+        tripi_tool_stream_set_mode(&tsparser, tool_parser_mode);
         nctx.tsparser = &tsparser;
     }
 
@@ -870,6 +889,9 @@ static int pump_ndjson_nonblocking(TriPiOllamaContext *ctx, TriPiHttpConn *conn,
             if (wrc > 0) {
                 tx_sent += wrote;
                 write_stall_since = 0.0;
+                if (ctx->backend.on_wire_chunk) {
+                    ctx->backend.on_wire_chunk(ctx->backend_user, handle, wrote);
+                }
             } else if (wrc == 0) {
                 if (write_stall_since == 0.0) write_stall_since = tripi_mono_sec();
                 else if (tripi_mono_sec() - write_stall_since >= write_timeout_s) {
@@ -1100,6 +1122,39 @@ static void handle_ollama_infer(TriPiHttpConn *conn, const TriPiHttpReq *req, Tr
         oreq.use_recall_explicit = true;
         oreq.use_recall = jrec->v.b;
     }
+    const TriPiJson *jrbm = tripi_json_get(j, "recall_budget_mode");
+    if (jrbm && jrbm->type != TRIPI_JSON_NULL) {
+        if (jrbm->type != TRIPI_JSON_STRING || !jrbm->v.str.s || jrbm->v.str.len == 0u ||
+            memchr(jrbm->v.str.s, '\0', jrbm->v.str.len) != NULL ||
+            jrbm->v.str.len >= sizeof(oreq.recall_budget_mode)) {
+            tripi_json_free(j);
+            (void)tripi_http_conn_send_ollama_error(
+                conn, 400, "Bad Request",
+                "recall_budget_mode must be auto, skip, compact, medium, or full");
+            return;
+        }
+        oreq.recall_budget_mode_explicit = true;
+        memcpy(oreq.recall_budget_mode, jrbm->v.str.s, jrbm->v.str.len);
+        oreq.recall_budget_mode[jrbm->v.str.len] = '\0';
+    }
+    const TriPiJson *jten = tripi_json_get(j, "tenant_id");
+    if (jten && jten->type != TRIPI_JSON_NULL) {
+        if (jten->type != TRIPI_JSON_STRING || !jten->v.str.s ||
+            (jten->v.str.len > 0u && memchr(jten->v.str.s, '\0', jten->v.str.len) != NULL)) {
+            tripi_json_free(j);
+            (void)tripi_http_conn_send_ollama_error(conn, 400, "Bad Request",
+                                                    "tenant_id must be a string without embedded NUL bytes");
+            return;
+        }
+        oreq.body_tenant     = jten->v.str.s;
+        oreq.body_tenant_len = jten->v.str.len;
+    }
+    oreq.parallel_tool_calls = true;
+    const TriPiJson *jptc = tripi_json_get(j, "parallel_tool_calls");
+    if (jptc && jptc->type == TRIPI_JSON_BOOL) {
+        oreq.parallel_tool_calls_present = true;
+        oreq.parallel_tool_calls = jptc->v.b;
+    }
 
     const TriPiJson *jka = tripi_json_get(j, "keep_alive");
     if (jka && jka->type != TRIPI_JSON_NULL) {
@@ -1180,7 +1235,8 @@ static void handle_ollama_infer(TriPiHttpConn *conn, const TriPiHttpReq *req, Tr
             (void)tripi_http_conn_send_ollama_error(conn, 400, "Bad Request", merr);
             return;
         }
-        oreq.jtools = tripi_json_get(j, "tools");
+        oreq.jtools       = tripi_json_get(j, "tools");
+        oreq.jtool_choice = tripi_json_get(j, "tool_choice");
     }
 
     char ferr[256] = {0};
@@ -1222,24 +1278,50 @@ static void handle_ollama_infer(TriPiHttpConn *conn, const TriPiHttpReq *req, Tr
         tripi_json_free(oreq.jmsgs);
         tripi_json_free(j);
         const char *st_text = (err_status == 400) ? "Bad Request"
+                            : (err_status == 401) ? "Unauthorized"
+                            : (err_status == 403) ? "Forbidden"
                             : (err_status == 404) ? "Not Found"
+                            : (err_status == 408) ? "Request Timeout"
+                            : (err_status == 429) ? "Too Many Requests"
                             : (err_status == 503) ? "Service Unavailable"
                             : "Internal Server Error";
-        (void)tripi_http_conn_send_ollama_error(conn, err_status, st_text,
-                                                err_msg[0] ? err_msg : "inference submission failed");
+        const char *emsg = err_msg[0] ? err_msg : "inference submission failed";
+        if (sout.retry_after_s > 0) {
+            char extra_err_hdr[64];
+            snprintf(extra_err_hdr, sizeof(extra_err_hdr), "Retry-After: %d\r\n", sout.retry_after_s);
+            TriPiJsonBuf ejb;
+            tripi_jb_init(&ejb, strlen(emsg) + 32u);
+            tripi_jb_puts(&ejb, "{\"error\":");
+            tripi_jb_cstr(&ejb, emsg);
+            tripi_jb_putc(&ejb, '}');
+            (void)tripi_http_conn_send_json_ex(conn, err_status, st_text, extra_err_hdr, ejb.buf, ejb.len);
+            tripi_jb_free(&ejb);
+        } else {
+            (void)tripi_http_conn_send_ollama_error(conn, err_status, st_text, emsg);
+        }
         return;
     }
 
     TriPiGenStats st;
     memset(&st, 0, sizeof(st));
     bool is_nh = ollama_arch_is_nemotron_h(mi.arch);
+    const char *eff_forced_tool = sout.forced_tool_name[0]
+                                ? sout.forced_tool_name
+                                : tripi_tool_choice_forced_name(oreq.jtool_choice);
 
     if (oreq.stream) {
         int prc = pump_ndjson_nonblocking(ctx, conn, sout.handle, resp_model, is_chat,
                                           oreq.jtools, sout.req_seq,
                                           sout.parse_tools, sout.starts_in_think, sout.glimmer_mode,
-                                          is_nh, sout.recall_sources,
+                                          is_nh, sout.tool_parser_mode,
+                                          eff_forced_tool, sout.max_tool_calls,
+                                          sout.recall_sources,
                                           t0, mi.load_duration_ns, &st);
+        bool was_canc = ctx->backend.was_cancelled
+                      ? ctx->backend.was_cancelled(ctx->backend_user, sout.handle) : false;
+        if (ctx->backend.on_infer_done) {
+            ctx->backend.on_infer_done(ctx->backend_user, sout.handle, prc == 0, was_canc, &st);
+        }
         if (ctx->backend.release) ctx->backend.release(ctx->backend_user, sout.handle);
         if (ctx->backend.record_result) ctx->backend.record_result(ctx->backend_user, prc == 0, &st);
         tripi_json_free(oreq.jresponse_format);
@@ -1254,6 +1336,11 @@ static void handle_ollama_infer(TriPiHttpConn *conn, const TriPiHttpReq *req, Tr
     int wrc = ctx->backend.wait_done
         ? ctx->backend.wait_done(ctx->backend_user, sout.handle, &text, &text_len, &st)
         : -1;
+    bool was_canc = ctx->backend.was_cancelled
+                  ? ctx->backend.was_cancelled(ctx->backend_user, sout.handle) : false;
+    if (ctx->backend.on_infer_done) {
+        ctx->backend.on_infer_done(ctx->backend_user, sout.handle, wrc == 0, was_canc, &st);
+    }
     if (ctx->backend.release) ctx->backend.release(ctx->backend_user, sout.handle);
 
     if (wrc != 0) {
@@ -1279,10 +1366,16 @@ static void handle_ollama_infer(TriPiHttpConn *conn, const TriPiHttpReq *req, Tr
     TriPiJsonBuf jb;
     tripi_jb_init(&jb, text_len + 512u);
 
-    if (is_chat && (sout.parse_tools || sout.glimmer_mode || is_nh)) {
+    bool do_parse_tools = is_chat && (sout.tool_parser_mode != TRIPI_TOOL_PARSER_NONE) &&
+                          (sout.parse_tools || sout.glimmer_mode || is_nh);
+    if (do_parse_tools) {
         TriPiToolParseResult tpres;
         memset(&tpres, 0, sizeof(tpres));
-        (void)tripi_tools_parse_output(text, text_len, oreq.jtools, sout.req_seq, 0, &tpres);
+        (void)tripi_tools_parse_output_mode(text, text_len, oreq.jtools, sout.req_seq,
+                                            sout.max_tool_calls, sout.tool_parser_mode, &tpres);
+        if (eff_forced_tool && eff_forced_tool[0]) {
+            tripi_tools_keep_named_calls(&tpres, eff_forced_tool);
+        }
         const char *content_s = tpres.content ? tpres.content : "";
         const char *think_s   = tpres.reasoning_content;
         tripi_ollama_format_done_object(&jb, true, false, resp_model, ts,

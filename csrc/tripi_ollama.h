@@ -70,15 +70,28 @@ typedef struct {
     char             request_id[TRIPI_HTTP_MAX_REQ_ID_LEN + 1u];
     bool             use_recall_explicit;
     bool             use_recall;
+    /* P1 / R1 / H2 extensions (append-only, safe to zero-init) */
+    const TriPiJson *jtool_choice;              /* borrowed from parsed request JSON */
+    bool             parallel_tool_calls_present;
+    bool             parallel_tool_calls;
+    bool             recall_budget_mode_explicit;
+    char             recall_budget_mode[16];
+    const char      *body_tenant;               /* borrowed from parsed request JSON */
+    size_t           body_tenant_len;
 } TriPiOllamaGenReq;
 
 typedef struct {
-    void     *handle;           /* backend-owned opaque request handle */
-    bool      parse_tools;
-    bool      glimmer_mode;
-    bool      starts_in_think;
-    uint64_t  req_seq;
-    char      recall_sources[512];
+    void               *handle;                 /* backend-owned opaque request handle */
+    bool                parse_tools;
+    bool                glimmer_mode;
+    bool                starts_in_think;
+    uint64_t            req_seq;
+    char                recall_sources[512];
+    /* P1 / H2 extensions (append-only, zero-init == AUTO / no forced tool / no Retry-After) */
+    TriPiToolParserMode tool_parser_mode;
+    char                forced_tool_name[256];
+    int                 max_tool_calls;
+    int                 retry_after_s;
 } TriPiOllamaSubmitOut;
 
 typedef struct {
@@ -108,6 +121,12 @@ typedef struct {
     int  (*embed)(void *user, const char *const *inputs, size_t n_inputs,
                   float **out_vecs, int *out_dim, int *out_prompt_tokens,
                   char *err_msg, size_t err_cap);
+
+    /* Optional H3/H2 wire-chunk and single-observation inference completion callbacks
+     * (append-only; NULL in standalone unit tests). Invoked BEFORE release(). */
+    void (*on_wire_chunk)(void *user, void *handle, size_t bytes_written);
+    void (*on_infer_done)(void *user, void *handle, bool ok, bool cancelled,
+                          const TriPiGenStats *st);
 } TriPiOllamaBackend;
 
 typedef struct {
