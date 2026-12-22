@@ -36,13 +36,15 @@ static bool arch_eq(const TriPiArchProbe *p, const char *s) {
     return (p && p->arch && strcmp(p->arch, s) == 0);
 }
 
-/* ---- Built-in architecture matchers ---- */
+/* ---- Built-in architecture matchers (strict, no broad wildcards) ---- */
 
 static bool match_gemma4(const TriPiArchProbe *p) {
+    if (!p || !p->arch || p->expert_count > 0) return false;
     return arch_eq(p, "gemma4") || arch_eq(p, "gemma3n");
 }
 
 static bool match_flung(const TriPiArchProbe *p) {
+    if (!p || !p->arch || p->expert_count > 0) return false;
     return arch_eq(p, "flung");
 }
 
@@ -55,6 +57,7 @@ static bool match_gptoss(const TriPiArchProbe *p) {
 }
 
 static bool match_pixellm(const TriPiArchProbe *p) {
+    if (!p || !p->arch || p->expert_count > 0) return false;
     return arch_eq(p, "pixellm");
 }
 
@@ -68,17 +71,36 @@ static bool match_ideogram4(const TriPiArchProbe *p) {
 
 static bool match_moe_family(const TriPiArchProbe *p) {
     if (!p || !p->arch) return false;
-    if (p->expert_count > 0) return true;
-    return arch_eq(p, "qwen3moe") || arch_eq(p, "qwen35moe") ||
-           arch_eq(p, "qwen35")   || arch_eq(p, "smallthinker") ||
-           arch_eq(p, "lfm2moe")  || arch_eq(p, "minicpm5_moe") ||
-           arch_eq(p, "lfm3")     || arch_eq(p, "nanbeige") ||
-           arch_eq(p, "quokka")   || arch_eq(p, "zaya1") ||
-           arch_eq(p, "muse-glimmer");
+    /* Explicitly supported MoE architectures (never wildcard expert_count > 0). */
+    if (arch_eq(p, "qwen3moe")     || arch_eq(p, "qwen35moe") ||
+        arch_eq(p, "smallthinker") || arch_eq(p, "lfm2moe")   ||
+        arch_eq(p, "minicpm5_moe") || arch_eq(p, "zaya1")) {
+        return true;
+    }
+    /* Explicitly supported non-expert hybrid / recurrent / dense-27B architectures
+     * routed through tripi_eng_load_moe_family (must not carry routed experts). */
+    if (p->expert_count <= 0 &&
+        (arch_eq(p, "qwen35")   || arch_eq(p, "lfm3") ||
+         arch_eq(p, "nanbeige") || arch_eq(p, "quokka") ||
+         arch_eq(p, "muse-glimmer"))) {
+        return true;
+    }
+    return false;
 }
 
-static bool match_dense_fallback(const TriPiArchProbe *p) {
-    return (p != NULL && p->arch != NULL && p->arch[0] != '\0');
+static bool match_dense_family(const TriPiArchProbe *p) {
+    if (!p || !p->arch || !p->arch[0]) return false;
+    if (p->expert_count > 0) return false;
+    /* Recognized dense GQA architectures implemented by tripi_eng_load_dense_gqa
+     * (positively layout-validated before allocation in tripi_engine_create):
+     *   - llama    (NORM RoPE: Llama 1/2/3, SmolLM/SmolLM2, Mistral-7B v0.2/v0.3)
+     *   - ernie4_5 (NORM RoPE: ERNIE-4.5 dense)
+     *   - qwen3    (NEOX RoPE + optional QK-norm: Qwen3 dense)
+     *   - qwen2    (NEOX RoPE: bias-free Qwen2 dense; QKV-biased files rejected at load) */
+    return arch_eq(p, "llama")    ||
+           arch_eq(p, "ernie4_5") ||
+           arch_eq(p, "qwen3")    ||
+           arch_eq(p, "qwen2");
 }
 
 /* ---- W6a KV default resolvers ---- */
@@ -111,7 +133,7 @@ static bool can_batch_pixellm(const TriPiArchProbe *p) {
     return (p != NULL);
 }
 
-/* ---- Built-in descriptor table (ordered by specificity; dense is fallback) ---- */
+/* ---- Built-in descriptor table (ordered by specificity; no catch-all fallback) ---- */
 
 static const TriPiArchDescriptor g_builtin_descs[] = {
     {
@@ -267,7 +289,7 @@ static const TriPiArchDescriptor g_builtin_descs[] = {
         .drafter_caps      = TRIPI_DRAFT_CAP_NONE,
         .max_batch         = 1,
         .max_slots         = 1,
-        .match             = match_dense_fallback,
+        .match             = match_dense_family,
         .resolve_kv_type   = NULL,
         .can_batch_probe   = NULL,
         .load              = NULL,
@@ -326,7 +348,7 @@ int tripi_registry_unregister(const char *name) {
 }
 
 const TriPiArchDescriptor *tripi_registry_find(const TriPiArchProbe *probe) {
-    if (!probe || !probe->arch || !probe->arch[0]) return NULL;
+    if (!probe || !probe->arch || !probe->arch[0] || probe->expert_count < 0) return NULL;
     /* Check custom / synthetic descriptors first (most recently registered wins). */
     pthread_mutex_lock(&g_reg_mu);
     for (size_t i = g_n_custom; i > 0; i--) {
@@ -344,6 +366,17 @@ const TriPiArchDescriptor *tripi_registry_find(const TriPiArchProbe *probe) {
         }
     }
     return NULL;
+}
+
+bool tripi_registry_is_builtin(const TriPiArchDescriptor *desc) {
+    if (!desc) return false;
+    return (desc >= &g_builtin_descs[0] && desc < &g_builtin_descs[g_n_builtins]);
+}
+
+const char *tripi_registry_supported_archs_summary(void) {
+    return "gemma4, gemma3n, flung, qwen4exp, gpt-oss, pixellm, nemotron_h_moe, nemotron_h, "
+           "qwen3moe, qwen35moe, qwen35, smallthinker, lfm2moe, minicpm5_moe, lfm3, nanbeige, "
+           "quokka, zaya1, muse-glimmer, llama, ernie4_5, qwen3, qwen2";
 }
 
 const TriPiArchDescriptor *tripi_registry_find_by_name(const char *name) {

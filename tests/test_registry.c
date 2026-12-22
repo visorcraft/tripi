@@ -325,8 +325,120 @@ int test_registry_conformance(void) {
         memset(&p, 0, sizeof(p));
         p.arch = "llama";
         d = tripi_registry_find(&p);
-        EXPECT(d != NULL && strcmp(d->name, "dense") == 0, "unknown arch falls back to dense");
+        EXPECT(d != NULL && strcmp(d->name, "dense") == 0, "llama matches dense descriptor");
         EXPECT(tripi_registry_resolve_kv_type(d, &p) == 0, "W6a: dense default KV must be F16");
+        EXPECT(tripi_registry_is_builtin(d), "dense must report builtin");
+        EXPECT(tripi_registry_supported_archs_summary() != NULL &&
+               strstr(tripi_registry_supported_archs_summary(), "llama") != NULL,
+               "supported archs summary lists llama");
+
+        /* E1: All recognized built-in architectures and aliases retain exact routing */
+        static const struct {
+            const char *arch;
+            int32_t     ne;
+            const char *want_desc;
+        } kKnown[] = {
+            { "gemma4",         0,   "gemma4" },
+            { "gemma3n",        0,   "gemma4" },
+            { "flung",          0,   "flung" },
+            { "qwen4exp",       256, "qwen4exp" },
+            { "gpt-oss",        128, "gpt-oss" },
+            { "pixellm",        0,   "pixellm" },
+            { "nemotron_h_moe", 128, "nemotron_h_moe" },
+            { "nemotron_h",     0,   "nemotron_h_moe" },
+            { "ideogram4",      0,   "ideogram4" },
+            { "ideogram4-dit",  0,   "ideogram4" },
+            { "qwen3moe",       128, "moe" },
+            { "qwen35moe",      256, "moe" },
+            { "smallthinker",   32,  "moe" },
+            { "lfm2moe",        32,  "moe" },
+            { "minicpm5_moe",   128, "moe" },
+            { "zaya1",          16,  "moe" },
+            { "qwen35",         0,   "moe" },
+            { "lfm3",           0,   "moe" },
+            { "nanbeige",       0,   "moe" },
+            { "quokka",         0,   "moe" },
+            { "muse-glimmer",   0,   "moe" },
+            { "llama",          0,   "dense" },
+            { "ernie4_5",       0,   "dense" },
+            { "qwen3",          0,   "dense" },
+            { "qwen2",          0,   "dense" },
+        };
+        for (size_t i = 0; i < sizeof(kKnown) / sizeof(kKnown[0]); i++) {
+            memset(&p, 0, sizeof(p));
+            p.arch         = kKnown[i].arch;
+            p.expert_count = kKnown[i].ne;
+            d = tripi_registry_find(&p);
+            EXPECT(d != NULL && strcmp(d->name, kKnown[i].want_desc) == 0,
+                   "E1 known arch '%s' (NE=%d) expected '%s'",
+                   kKnown[i].arch, kKnown[i].ne, kKnown[i].want_desc);
+            EXPECT(tripi_registry_is_builtin(d), "known arch '%s' must be builtin", kKnown[i].arch);
+        }
+
+        /* E1: Missing, unknown, ambiguous, and unknown expert architectures MUST return NULL */
+        EXPECT(tripi_registry_find(NULL) == NULL, "NULL probe must return NULL");
+        static const struct {
+            const char *arch;
+            int32_t     ne;
+        } kRejected[] = {
+            { NULL,           0  },
+            { "",             0  },
+            { "llama",       -1  },
+            { "qwen3moe",    -1  },
+            { "unknown_arch", 0  },
+            { "bert",         0  },
+            { "nomic-bert",   0  },
+            { "mamba",        0  },
+            { "rwkv6",        0  },
+            { "gemma",        0  },
+            { "gemma2",       0  },
+            { "gemma3",       0  },
+            { "phi2",         0  },
+            { "phi3",         0  },
+            { "mistral",      0  },
+            { "mistral3",     0  },
+            { "smollm3",      0  },
+            { "deepseek",     0  },
+            { "lfm2",         0  },
+            { "olmo2",        0  },
+            { "granite",      0  },
+            { "command-r",    0  },
+            { "glm4",         0  },
+            { "starcoder2",   0  },
+            { "LLAMA",        0  },
+            { "muse_glimmer", 0  },
+            /* Unknown MoE architectures (must NOT match wildcard expert_count > 0) */
+            { "deepseek2",    64 },
+            { "qwen2moe",     60 },
+            { "mixtral",      8  },
+            { "unknown_moe",  16 },
+            { "phimoe",       16 },
+            { "olmoe",        64 },
+            { "glm4moe",      128 },
+            /* Known non-MoE archs carrying unexpected routed experts */
+            { "llama",        8  },
+            { "ernie4_5",     8  },
+            { "qwen3",        8  },
+            { "qwen2",        8  },
+            { "qwen35",       8  },
+            { "lfm3",         8  },
+            { "nanbeige",     4  },
+            { "quokka",       4  },
+            { "muse-glimmer", 4  },
+            { "gemma4",       4  },
+            { "flung",        4  },
+            { "pixellm",      4  },
+        };
+        for (size_t i = 0; i < sizeof(kRejected) / sizeof(kRejected[0]); i++) {
+            memset(&p, 0, sizeof(p));
+            p.arch         = kRejected[i].arch;
+            p.expert_count = kRejected[i].ne;
+            d = tripi_registry_find(&p);
+            EXPECT(d == NULL, "E1 rejected arch='%s' (NE=%d) must return NULL (got '%s')",
+                   kRejected[i].arch ? kRejected[i].arch : "(null)",
+                   kRejected[i].ne, d ? d->name : "(null)");
+        }
+        EXPECT(!tripi_registry_is_builtin(NULL), "NULL is not builtin");
     }
 
     /* 2. Dynamic synthetic backend registration + duplicate rejection */
@@ -339,6 +451,7 @@ int test_registry_conformance(void) {
     TriPiArchProbe sp = { .arch = "synthetic-full" };
     const TriPiArchDescriptor *fd = tripi_registry_find(&sp);
     EXPECT(fd == &g_syn_full_desc, "lookup synthetic-full failed");
+    EXPECT(!tripi_registry_is_builtin(fd), "custom dynamic descriptor must not report builtin");
 
     /* 3. Full synthetic backend conformance via TriPiEngine facade */
     {

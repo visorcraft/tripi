@@ -748,6 +748,670 @@ cleanup:
     return rc;
 }
 
+/* ============================================================================
+ * E1: Pre-allocation GGUF architecture & layout validation
+ *
+ * Runs strictly before tokenizer allocation, CPU worker pool acquisition,
+ * weight packing, buffer allocation, or accelerator device access.
+ * ============================================================================ */
+
+#define ENG_VAL_MAX_K     20480
+#define ENG_VAL_MAX_NL    512
+#define ENG_VAL_MAX_NH    2048
+#define ENG_VAL_MAX_VOCAB 2000000
+
+static bool eng_gguf_has_loopres_tensors(const TriPiGguf *g) {
+    if (!g) return false;
+    return tripi_gguf_find_tensor(g, "loopres.norm_key.weight")   != NULL ||
+           tripi_gguf_find_tensor(g, "loopres.norm_query.weight") != NULL ||
+           tripi_gguf_find_tensor(g, "loopres.k_loop.weight")     != NULL ||
+           tripi_gguf_find_tensor(g, "loopres.w_pseudo.weight")   != NULL ||
+           tripi_gguf_find_tensor(g, "loopres.rel_bias.weight")   != NULL ||
+           tripi_gguf_find_tensor(g, "loopres.a_q.weight")        != NULL ||
+           tripi_gguf_find_tensor(g, "loopres.b_q.weight")        != NULL;
+}
+
+static bool eng_ggml_norm_type_supported(int32_t ggml_type, uint64_t ne) {
+    uint64_t be = 0;
+    switch (ggml_type) {
+        case 0:   /* F32 */
+        case 1:   /* F16 */
+        case 30:  be = 1;   break; /* BF16 */
+        case 2:   /* Q4_0 */
+        case 8:   /* Q8_0 */
+        case 20:  /* IQ4_NL */
+        case 39:  be = 32;  break; /* MXFP4 */
+        case 42:  be = 64;  break; /* Q2_0 */
+        case 142: be = 128; break; /* PQ2_0 */
+        case 12:  /* Q4_K */
+        case 13:  /* Q5_K */
+        case 14:  /* Q6_K */
+        case 34:  be = 256; break; /* TQ1_0 */
+        default:  return false;
+    }
+    return (ne > 0 && (ne % be) == 0);
+}
+
+static bool eng_v2_linear_type_supported(int32_t ggml_type, uint64_t K) {
+    uint64_t be = 0;
+    switch (ggml_type) {
+        case 0:   /* F32 */
+        case 1:   /* F16 */
+        case 30:  be = 1;   break; /* BF16 */
+        case 2:   /* Q4_0 */
+        case 6:   /* Q5_0 */
+        case 8:   /* Q8_0 */
+        case 20:  /* IQ4_NL */
+        case 39:  be = 32;  break; /* MXFP4 */
+        case 42:  be = 64;  break; /* Q2_0 */
+        case 10:  /* Q2_K */
+        case 11:  /* Q3_K */
+        case 12:  /* Q4_K */
+        case 13:  /* Q5_K */
+        case 14:  /* Q6_K */
+        case 16:  /* IQ2_XXS */
+        case 17:  /* IQ2_XS */
+        case 18:  /* IQ3_XXS */
+        case 21:  /* IQ3_S */
+        case 22:  /* IQ2_S */
+        case 23:  /* IQ4_XS */
+        case 29:  /* IQ1_M */
+        case 142: be = 256; break; /* PQ2_0 (v2_matvec uses K/256) */
+        default:  return false;
+    }
+    return (K > 0 && (K % be) == 0);
+}
+
+static bool eng_v2_embd_type_supported(int32_t ggml_type, uint64_t K) {
+    if (eng_v2_linear_type_supported(ggml_type, K)) return true;
+    uint64_t be = 0;
+    switch (ggml_type) {
+        case 3:   /* Q4_1 */
+        case 7:   be = 32;  break; /* Q5_1 */
+        case 142: be = 128; break; /* PQ2_0 row dequant */
+        case 34:  be = 256; break; /* TQ1_0 row dequant */
+        default:  return false;
+    }
+    return (K > 0 && (K % be) == 0);
+}
+
+static int eng_check_gguf_tok_vocab(const TriPiGguf *g, int64_t *out_vocab, char *err, size_t err_cap) {
+    const TriPiGgufKv *kv_tok = tripi_gguf_find_kv(g, "tokenizer.ggml.tokens");
+    if (!kv_tok || kv_tok->vtype != TRIPI_GGUF_TYPE_ARRAY ||
+        kv_tok->v.arr.elem_type != TRIPI_GGUF_TYPE_STRING ||
+        kv_tok->v.arr.count == 0 || kv_tok->v.arr.count > ENG_VAL_MAX_VOCAB) {
+        snprintf(err, err_cap, "missing or invalid tokenizer.ggml.tokens vocabulary");
+        return -1;
+    }
+    if (out_vocab) *out_vocab = (int64_t)kv_tok->v.arr.count;
+    return 0;
+}
+
+static int eng_check_tensor_1d_norm(const TriPiGguf *g, const char *name, bool required,
+                                    uint64_t exp_d0, char *err, size_t err_cap) {
+    const TriPiGgufTensor *t = tripi_gguf_find_tensor(g, name);
+    if (!t) {
+        if (!required) return 0;
+        snprintf(err, err_cap, "missing required 1D tensor '%s'", name);
+        return -1;
+    }
+    if (!t->ptr || t->nbytes == 0 || t->ndims != 1 || t->dims[0] != exp_d0) {
+        snprintf(err, err_cap, "tensor '%s' shape mismatch (ndims=%u d0=%llu expected [%llu])",
+                 name, t->ndims, (unsigned long long)t->dims[0], (unsigned long long)exp_d0);
+        return -1;
+    }
+    if (!eng_ggml_norm_type_supported(t->ggml_type, exp_d0)) {
+        snprintf(err, err_cap, "tensor '%s' has unsupported norm ggml_type=%d for dim=%llu",
+                 name, t->ggml_type, (unsigned long long)exp_d0);
+        return -1;
+    }
+    uint32_t be = 0, bb = 0;
+    if (tripi_ggml_type_info(t->ggml_type, NULL, &be, &bb) != 0 || be == 0 ||
+        (exp_d0 % be) != 0 || (exp_d0 / be) * (uint64_t)bb > t->nbytes) {
+        snprintf(err, err_cap, "tensor '%s' byte size mismatch (nbytes=%llu)",
+                 name, (unsigned long long)t->nbytes);
+        return -1;
+    }
+    return 0;
+}
+
+static int eng_check_tensor_2d_weight(const TriPiGguf *g, const char *name, bool required,
+                                      uint64_t exp_k, uint64_t exp_n, bool allow_ge_n,
+                                      bool untied_embd, char *err, size_t err_cap) {
+    const TriPiGgufTensor *t = tripi_gguf_find_tensor(g, name);
+    if (!t) {
+        if (!required) return 0;
+        snprintf(err, err_cap, "missing required 2D tensor '%s'", name);
+        return -1;
+    }
+    if (!t->ptr || t->nbytes == 0 || t->ndims != 2 || t->dims[0] != exp_k ||
+        (allow_ge_n ? (t->dims[1] < exp_n) : (t->dims[1] != exp_n))) {
+        snprintf(err, err_cap, "tensor '%s' shape mismatch (ndims=%u [%llu,%llu] expected [%llu,%s%llu])",
+                 name, t->ndims, (unsigned long long)t->dims[0], (unsigned long long)t->dims[1],
+                 (unsigned long long)exp_k, allow_ge_n ? ">=" : "", (unsigned long long)exp_n);
+        return -1;
+    }
+    if (allow_ge_n && t->dims[1] > ENG_VAL_MAX_VOCAB) {
+        snprintf(err, err_cap, "tensor '%s' rows=%llu exceeds maximum (%d)",
+                 name, (unsigned long long)t->dims[1], ENG_VAL_MAX_VOCAB);
+        return -1;
+    }
+    bool tok_ok = untied_embd ? eng_v2_embd_type_supported(t->ggml_type, exp_k)
+                              : eng_v2_linear_type_supported(t->ggml_type, exp_k);
+    if (!tok_ok) {
+        snprintf(err, err_cap, "tensor '%s' has unsupported weight ggml_type=%d for K=%llu",
+                 name, t->ggml_type, (unsigned long long)exp_k);
+        return -1;
+    }
+    uint32_t be = 0, bb = 0;
+    if (tripi_ggml_type_info(t->ggml_type, NULL, &be, &bb) != 0 || be == 0 ||
+        (exp_k % be) != 0) {
+        snprintf(err, err_cap, "tensor '%s' invalid GGML type geometry (type=%d K=%llu)",
+                 name, t->ggml_type, (unsigned long long)exp_k);
+        return -1;
+    }
+    uint64_t row_b = (exp_k / be) * (uint64_t)bb;
+    if (row_b == 0 || t->dims[1] > UINT64_MAX / row_b || row_b * t->dims[1] > t->nbytes) {
+        snprintf(err, err_cap, "tensor '%s' byte size mismatch (nbytes=%llu)",
+                 name, (unsigned long long)t->nbytes);
+        return -1;
+    }
+    return 0;
+}
+
+static bool eng_dense_tensor_name_allowed(const char *name, int64_t nl) {
+    if (!name || !name[0]) return false;
+    if (strcmp(name, "token_embd.weight") == 0 ||
+        strcmp(name, "output_norm.weight") == 0 ||
+        strcmp(name, "output.weight") == 0) {
+        return true;
+    }
+    if (strncmp(name, "blk.", 4) != 0) return false;
+    const char *p = name + 4;
+    if (*p < '0' || *p > '9') return false;
+    if (*p == '0' && p[1] >= '0' && p[1] <= '9') return false;
+    int64_t idx = 0;
+    while (*p >= '0' && *p <= '9') {
+        idx = idx * 10 + (*p - '0');
+        if (idx >= nl) return false;
+        p++;
+    }
+    if (*p != '.') return false;
+    const char *suf = p + 1;
+    return strcmp(suf, "attn_norm.weight")   == 0 ||
+           strcmp(suf, "ffn_norm.weight")    == 0 ||
+           strcmp(suf, "attn_q_norm.weight") == 0 ||
+           strcmp(suf, "attn_k_norm.weight") == 0 ||
+           strcmp(suf, "attn_q.weight")      == 0 ||
+           strcmp(suf, "attn_k.weight")      == 0 ||
+           strcmp(suf, "attn_v.weight")      == 0 ||
+           strcmp(suf, "attn_output.weight") == 0 ||
+           strcmp(suf, "ffn_gate.weight")    == 0 ||
+           strcmp(suf, "ffn_up.weight")      == 0 ||
+           strcmp(suf, "ffn_down.weight")    == 0;
+}
+
+static int eng_validate_dense_gqa_layout(const TriPiGguf *g, const char *arch,
+                                         char *err, size_t err_cap) {
+    (void)arch;
+    int64_t nl = tripi_gguf_arch_i64(g, "block_count", 0);
+    int64_t H  = tripi_gguf_arch_i64(g, "embedding_length", 0);
+    int64_t NH = tripi_gguf_arch_i64(g, "attention.head_count", 0);
+    if (nl <= 0 || nl > ENG_VAL_MAX_NL) {
+        snprintf(err, err_cap, "invalid block_count=%lld (must be 1..%d)", (long long)nl, ENG_VAL_MAX_NL);
+        return -1;
+    }
+    if (H <= 0 || H > ENG_VAL_MAX_K || (H & 3) != 0) {
+        snprintf(err, err_cap, "invalid embedding_length=%lld (must be multiple of 4 in 4..%d)",
+                 (long long)H, ENG_VAL_MAX_K);
+        return -1;
+    }
+    if (NH <= 0 || NH > ENG_VAL_MAX_NH) {
+        snprintf(err, err_cap, "invalid attention.head_count=%lld (must be 1..%d)",
+                 (long long)NH, ENG_VAL_MAX_NH);
+        return -1;
+    }
+
+    int64_t NKV = NH;
+    const TriPiGgufKv *kv_nkv = tripi_gguf_arch_kv(g, "attention.head_count_kv");
+    if (kv_nkv && kv_nkv->vtype == TRIPI_GGUF_TYPE_ARRAY) {
+        if ((int64_t)kv_nkv->v.arr.count < nl) {
+            snprintf(err, err_cap, "attention.head_count_kv array too short (%llu < %lld)",
+                     (unsigned long long)kv_nkv->v.arr.count, (long long)nl);
+            return -1;
+        }
+        NKV = tripi_gguf_arr_i64(&kv_nkv->v.arr, 0);
+        for (int64_t l = 0; l < nl; l++) {
+            int64_t lv = tripi_gguf_arr_i64(&kv_nkv->v.arr, (uint64_t)l);
+            if (lv <= 0 || lv != NKV) {
+                snprintf(err, err_cap,
+                         "dense GQA requires uniform positive attention.head_count_kv (layer %lld has %lld vs %lld)",
+                         (long long)l, (long long)lv, (long long)NKV);
+                return -1;
+            }
+        }
+    } else if (kv_nkv) {
+        NKV = tripi_gguf_arch_i64(g, "attention.head_count_kv", NH);
+    }
+    if (NKV <= 0 || NKV > NH || (NH % NKV) != 0) {
+        snprintf(err, err_cap, "invalid GQA head counts (NH=%lld NKV=%lld)", (long long)NH, (long long)NKV);
+        return -1;
+    }
+
+    int64_t HD = 0;
+    if (tripi_gguf_arch_kv(g, "attention.key_length") != NULL) {
+        HD = tripi_gguf_arch_i64(g, "attention.key_length", 0);
+    } else if ((H % NH) == 0) {
+        HD = H / NH;
+    }
+    if (HD <= 0 || HD > ENG_VAL_MAX_K || (HD & 7) != 0 || NH > ENG_VAL_MAX_K / HD) {
+        snprintf(err, err_cap, "invalid head_dim=%lld for NH=%lld (must be multiple of 8 with NH*HD <= %d)",
+                 (long long)HD, (long long)NH, ENG_VAL_MAX_K);
+        return -1;
+    }
+    if (tripi_gguf_arch_kv(g, "attention.value_length") != NULL) {
+        int64_t vhd = tripi_gguf_arch_i64(g, "attention.value_length", 0);
+        if (vhd != HD) {
+            snprintf(err, err_cap, "dense GQA requires attention.value_length (%lld) == key_length (%lld)",
+                     (long long)vhd, (long long)HD);
+            return -1;
+        }
+    }
+
+    int64_t FF = 0;
+    const TriPiGgufKv *kv_ff = tripi_gguf_arch_kv(g, "feed_forward_length");
+    if (kv_ff && kv_ff->vtype == TRIPI_GGUF_TYPE_ARRAY) {
+        if ((int64_t)kv_ff->v.arr.count < nl) {
+            snprintf(err, err_cap, "feed_forward_length array too short (%llu < %lld)",
+                     (unsigned long long)kv_ff->v.arr.count, (long long)nl);
+            return -1;
+        }
+        FF = tripi_gguf_arr_i64(&kv_ff->v.arr, 0);
+        for (int64_t l = 0; l < nl; l++) {
+            int64_t lv = tripi_gguf_arr_i64(&kv_ff->v.arr, (uint64_t)l);
+            if (lv <= 0 || lv != FF) {
+                snprintf(err, err_cap, "dense GQA requires uniform feed_forward_length across layers");
+                return -1;
+            }
+        }
+    } else {
+        FF = tripi_gguf_arch_i64(g, "feed_forward_length", 0);
+    }
+    if (FF <= 0 || FF > ENG_VAL_MAX_K) {
+        snprintf(err, err_cap, "invalid feed_forward_length=%lld (must be 1..%d)",
+                 (long long)FF, ENG_VAL_MAX_K);
+        return -1;
+    }
+
+    double eps = tripi_gguf_arch_f64(g, "attention.layer_norm_rms_epsilon", 1e-5);
+    double theta = tripi_gguf_arch_f64(g, "rope.freq_base", 10000.0);
+    if (!isfinite(eps) || eps <= 0.0 || !isfinite(theta) || theta <= 0.0) {
+        snprintf(err, err_cap, "invalid rms_epsilon=%g or rope.freq_base=%g", eps, theta);
+        return -1;
+    }
+
+    /* Reject MoE / attention / RoPE / recurrence / scaling / auxiliary-pass metadata unsupported by v2_dense */
+    if (tripi_gguf_arch_i64(g, "expert_count", 0) > 0 ||
+        tripi_gguf_arch_i64(g, "expert_used_count", 0) > 0 ||
+        tripi_gguf_arch_i64(g, "expert_shared_count", 0) > 0 ||
+        tripi_gguf_arch_i64(g, "expert_feed_forward_length", 0) > 0) {
+        snprintf(err, err_cap, "MoE metadata present on dense GQA path");
+        return -1;
+    }
+    {
+        const TriPiGgufKv *kv_causal = tripi_gguf_arch_kv(g, "attention.causal");
+        if (kv_causal) {
+            bool is_causal = (kv_causal->vtype == TRIPI_GGUF_TYPE_BOOL)
+                           ? kv_causal->v.b
+                           : (tripi_gguf_arch_i64(g, "attention.causal", 1) != 0);
+            if (!is_causal) {
+                snprintf(err, err_cap, "non-causal (bidirectional) attention is not supported by dense GQA");
+                return -1;
+            }
+        }
+    }
+    if (tripi_gguf_arch_i64(g, "attention.sliding_window", 0) > 0 ||
+        tripi_gguf_arch_kv(g, "attention.sliding_window_pattern") != NULL) {
+        snprintf(err, err_cap, "sliding-window attention is not supported by dense GQA");
+        return -1;
+    }
+    if (tripi_gguf_arch_i64(g, "attention.kv_lora_rank", 0) > 0 ||
+        tripi_gguf_arch_i64(g, "attention.q_lora_rank", 0) > 0) {
+        snprintf(err, err_cap, "MLA (kv_lora_rank/q_lora_rank) is not supported by dense GQA");
+        return -1;
+    }
+    if (tripi_gguf_arch_f64(g, "attention.logit_softcapping", 0.0) > 0.0 ||
+        tripi_gguf_arch_f64(g, "attn_logit_softcapping", 0.0) > 0.0 ||
+        tripi_gguf_arch_f64(g, "final_logit_softcapping", 0.0) > 0.0) {
+        snprintf(err, err_cap, "logit softcapping is not supported by dense GQA");
+        return -1;
+    }
+    if (tripi_gguf_arch_kv(g, "attention.layer_norm_epsilon") != NULL &&
+        tripi_gguf_arch_kv(g, "attention.layer_norm_rms_epsilon") == NULL) {
+        snprintf(err, err_cap, "LayerNorm (attention.layer_norm_epsilon without RMSNorm) is not supported by dense GQA");
+        return -1;
+    }
+    if (tripi_gguf_arch_bool(g, "parallel_residual", false) ||
+        tripi_gguf_arch_bool(g, "use_parallel_residual", false)) {
+        snprintf(err, err_cap, "parallel residual blocks are not supported by dense GQA");
+        return -1;
+    }
+    {
+        int64_t rope_dim = tripi_gguf_arch_i64(g, "rope.dimension_count", 0);
+        if (rope_dim < 0 || (rope_dim > 0 && rope_dim != HD)) {
+            snprintf(err, err_cap, "partial RoPE (rope.dimension_count=%lld != HD=%lld) is not supported by dense GQA",
+                     (long long)rope_dim, (long long)HD);
+            return -1;
+        }
+        const TriPiGgufKv *kv_rst = tripi_gguf_arch_kv(g, "rope.scaling.type");
+        if (kv_rst && kv_rst->vtype == TRIPI_GGUF_TYPE_STRING &&
+            kv_rst->v.str.data && kv_rst->v.str.data[0] &&
+            strcmp(kv_rst->v.str.data, "none") != 0) {
+            snprintf(err, err_cap, "RoPE scaling type '%s' is not supported by dense GQA", kv_rst->v.str.data);
+            return -1;
+        }
+        if (tripi_gguf_arch_kv(g, "rope.scaling.factor") != NULL) {
+            double rsf = tripi_gguf_arch_f64(g, "rope.scaling.factor", 1.0);
+            if (!isfinite(rsf) || fabs(rsf - 1.0) > 1e-6) {
+                snprintf(err, err_cap, "RoPE scaling factor=%g is not supported by dense GQA", rsf);
+                return -1;
+            }
+        }
+    }
+    if (tripi_gguf_arch_kv(g, "ssm.conv_kernel") != NULL ||
+        tripi_gguf_arch_kv(g, "ssm.state_size") != NULL ||
+        tripi_gguf_arch_kv(g, "ssm.group_count") != NULL ||
+        tripi_gguf_arch_kv(g, "ssm.inner_size") != NULL ||
+        tripi_gguf_arch_kv(g, "ssm.time_step_rank") != NULL ||
+        tripi_gguf_arch_kv(g, "shortconv.l_cache") != NULL ||
+        tripi_gguf_arch_kv(g, "attention.recurrent_layers") != NULL ||
+        tripi_gguf_arch_i64(g, "full_attention_interval", 0) > 0) {
+        snprintf(err, err_cap, "SSM/ShortConv/recurrent metadata is not supported by dense GQA");
+        return -1;
+    }
+    if (tripi_gguf_arch_kv(g, "embedding_scale") != NULL) {
+        double es = tripi_gguf_arch_f64(g, "embedding_scale", 1.0);
+        if (!isfinite(es) || fabs(es - 1.0) > 1e-6) {
+            snprintf(err, err_cap, "non-unit embedding_scale=%g is not supported by dense GQA", es);
+            return -1;
+        }
+    }
+    if (tripi_gguf_arch_kv(g, "logit_scale") != NULL) {
+        double ls = tripi_gguf_arch_f64(g, "logit_scale", 1.0);
+        if (!isfinite(ls) || fabs(ls - 1.0) > 1e-6) {
+            snprintf(err, err_cap, "non-unit logit_scale=%g is not supported by dense GQA", ls);
+            return -1;
+        }
+    }
+    if (tripi_gguf_arch_i64(g, "loopres.num_loops", 0) >= 2 || eng_gguf_has_loopres_tensors(g) ||
+        tripi_gguf_arch_i64(g, "num_loops", 1) > 1 ||
+        tripi_gguf_arch_i64(g, "hyper_connection.count", 1) > 1 ||
+        tripi_gguf_arch_i64(g, "nextn_predict_layers", 0) > 0 ||
+        tripi_gguf_arch_i64(g, "relay_after_layer", -1) >= 0 ||
+        tripi_gguf_get_i64(g, "prism.hadamard.version", 0) > 0) {
+        snprintf(err, err_cap, "auxiliary pass metadata (LoopRes/num_loops/HC/MTP/Relay/Hadamard) is not supported by dense GQA");
+        return -1;
+    }
+
+    int64_t V = 0;
+    if (eng_check_gguf_tok_vocab(g, &V, err, err_cap) != 0) return -1;
+    if (tripi_gguf_arch_kv(g, "vocab_size") != NULL) {
+        int64_t mv = tripi_gguf_arch_i64(g, "vocab_size", 0);
+        if (mv <= 0 || mv > ENG_VAL_MAX_VOCAB) {
+            snprintf(err, err_cap, "invalid vocab_size=%lld", (long long)mv);
+            return -1;
+        }
+    }
+
+    /* Reject ANY unrecognized/auxiliary/bias/post-norm/gate/recurrence/MoE tensor in the GGUF */
+    uint64_t nt_all = tripi_gguf_num_tensors(g);
+    for (uint64_t i = 0; i < nt_all; i++) {
+        const TriPiGgufTensor *t = tripi_gguf_tensor_at(g, i);
+        if (!t || !t->name || !eng_dense_tensor_name_allowed(t->name, nl)) {
+            snprintf(err, err_cap,
+                     "unsupported tensor '%s' for dense GQA backend (bias/post-norm/gate/recurrence/auxiliary pass not supported)",
+                     (t && t->name) ? t->name : "(null)");
+            return -1;
+        }
+    }
+
+    /* Validate global tensors (embedding, output norm, optional output head) */
+    bool has_out = (tripi_gguf_find_tensor(g, "output.weight") != NULL);
+    if (eng_check_tensor_2d_weight(g, "token_embd.weight", true, (uint64_t)H, (uint64_t)V, true,
+                                   has_out, err, err_cap) != 0) return -1;
+    if (eng_check_tensor_1d_norm(g, "output_norm.weight", true, (uint64_t)H, err, err_cap) != 0) return -1;
+    if (has_out) {
+        if (eng_check_tensor_2d_weight(g, "output.weight", true, (uint64_t)H, (uint64_t)V, true,
+                                       false, err, err_cap) != 0) return -1;
+    }
+
+    /* Validate every layer's required/optional tensors, shapes, and supported GGML types */
+    uint64_t q_dim  = (uint64_t)NH * (uint64_t)HD;
+    uint64_t kv_dim = (uint64_t)NKV * (uint64_t)HD;
+    char tname[128];
+    for (int64_t l = 0; l < nl; l++) {
+        snprintf(tname, sizeof(tname), "blk.%lld.attn_norm.weight", (long long)l);
+        if (eng_check_tensor_1d_norm(g, tname, true, (uint64_t)H, err, err_cap) != 0) return -1;
+        snprintf(tname, sizeof(tname), "blk.%lld.ffn_norm.weight", (long long)l);
+        if (eng_check_tensor_1d_norm(g, tname, true, (uint64_t)H, err, err_cap) != 0) return -1;
+        snprintf(tname, sizeof(tname), "blk.%lld.attn_q_norm.weight", (long long)l);
+        if (eng_check_tensor_1d_norm(g, tname, false, (uint64_t)HD, err, err_cap) != 0) return -1;
+        snprintf(tname, sizeof(tname), "blk.%lld.attn_k_norm.weight", (long long)l);
+        if (eng_check_tensor_1d_norm(g, tname, false, (uint64_t)HD, err, err_cap) != 0) return -1;
+
+        snprintf(tname, sizeof(tname), "blk.%lld.attn_q.weight", (long long)l);
+        if (eng_check_tensor_2d_weight(g, tname, true, (uint64_t)H, q_dim, false, false, err, err_cap) != 0) return -1;
+        snprintf(tname, sizeof(tname), "blk.%lld.attn_k.weight", (long long)l);
+        if (eng_check_tensor_2d_weight(g, tname, true, (uint64_t)H, kv_dim, false, false, err, err_cap) != 0) return -1;
+        snprintf(tname, sizeof(tname), "blk.%lld.attn_v.weight", (long long)l);
+        if (eng_check_tensor_2d_weight(g, tname, true, (uint64_t)H, kv_dim, false, false, err, err_cap) != 0) return -1;
+        snprintf(tname, sizeof(tname), "blk.%lld.attn_output.weight", (long long)l);
+        if (eng_check_tensor_2d_weight(g, tname, true, q_dim, (uint64_t)H, false, false, err, err_cap) != 0) return -1;
+        snprintf(tname, sizeof(tname), "blk.%lld.ffn_gate.weight", (long long)l);
+        if (eng_check_tensor_2d_weight(g, tname, true, (uint64_t)H, (uint64_t)FF, false, false, err, err_cap) != 0) return -1;
+        snprintf(tname, sizeof(tname), "blk.%lld.ffn_up.weight", (long long)l);
+        if (eng_check_tensor_2d_weight(g, tname, true, (uint64_t)H, (uint64_t)FF, false, false, err, err_cap) != 0) return -1;
+        snprintf(tname, sizeof(tname), "blk.%lld.ffn_down.weight", (long long)l);
+        if (eng_check_tensor_2d_weight(g, tname, true, (uint64_t)FF, (uint64_t)H, false, false, err, err_cap) != 0) return -1;
+    }
+    return 0;
+}
+
+static bool eng_arch_requires_experts(const char *arch) {
+    if (!arch) return false;
+    return strcmp(arch, "qwen3moe") == 0     || strcmp(arch, "qwen35moe") == 0 ||
+           strcmp(arch, "smallthinker") == 0 || strcmp(arch, "lfm2moe") == 0   ||
+           strcmp(arch, "minicpm5_moe") == 0 || strcmp(arch, "zaya1") == 0     ||
+           strcmp(arch, "qwen4exp") == 0     || strcmp(arch, "gpt-oss") == 0;
+}
+
+static int eng_validate_gguf_layout(const TriPiGguf *g, const char *arch,
+                                    TriPiModelFamily fam, int ne,
+                                    char *err, size_t err_cap) {
+    if (fam == TRIPI_FAMILY_DENSE) {
+        return eng_validate_dense_gqa_layout(g, arch, err, err_cap);
+    }
+
+    int64_t V = 0;
+    if (eng_check_gguf_tok_vocab(g, &V, err, err_cap) != 0) return -1;
+
+    if (fam == TRIPI_FAMILY_MOE) {
+        int nl = tripi_gguf_base_block_count(g, NULL);
+        int64_t H  = tripi_gguf_arch_i64(g, "embedding_length", 0);
+        int64_t NH = tripi_gguf_arch_i64(g, "attention.head_count", 0);
+        if (nl <= 0 || nl > ENG_VAL_MAX_NL) {
+            snprintf(err, err_cap, "invalid base block_count=%d", nl);
+            return -1;
+        }
+        if (H <= 0 || H > ENG_VAL_MAX_K || (H & 3) != 0) {
+            snprintf(err, err_cap, "invalid embedding_length=%lld", (long long)H);
+            return -1;
+        }
+        if (NH <= 0 || NH > ENG_VAL_MAX_NH) {
+            snprintf(err, err_cap, "invalid attention.head_count=%lld", (long long)NH);
+            return -1;
+        }
+        int64_t NKV = 0;
+        const TriPiGgufKv *kv_nkv = tripi_gguf_arch_kv(g, "attention.head_count_kv");
+        if (kv_nkv && kv_nkv->vtype == TRIPI_GGUF_TYPE_ARRAY) {
+            for (int l = 0; l < nl && (uint64_t)l < kv_nkv->v.arr.count; l++) {
+                int64_t lv = tripi_gguf_arr_i64(&kv_nkv->v.arr, (uint64_t)l);
+                if (lv > NKV) NKV = lv;
+            }
+        } else {
+            NKV = tripi_gguf_arch_i64(g, "attention.head_count_kv", NH);
+        }
+        if (NKV <= 0 || NKV > NH || (NH % NKV) != 0) {
+            snprintf(err, err_cap, "invalid GQA head counts (NH=%lld NKV=%lld)", (long long)NH, (long long)NKV);
+            return -1;
+        }
+        int64_t HD = tripi_gguf_arch_i64(g, "attention.key_length", (H % NH == 0) ? (H / NH) : 0);
+        if (HD <= 0 || HD > ENG_VAL_MAX_K || (HD & 7) != 0) {
+            snprintf(err, err_cap, "invalid head_dim=%lld", (long long)HD);
+            return -1;
+        }
+        int64_t topk = tripi_gguf_arch_i64(g, "expert_used_count", 0);
+        if (eng_arch_requires_experts(arch) && (ne <= 0 || topk <= 0)) {
+            snprintf(err, err_cap, "arch=%s requires positive expert_count (%d) and expert_used_count (%lld)",
+                     arch, ne, (long long)topk);
+            return -1;
+        }
+        if (ne > 512 || topk < 0 || topk > 32 || (ne > 0 && (topk <= 0 || topk > ne))) {
+            snprintf(err, err_cap, "invalid MoE routing counts (NE=%d TOPK=%lld)", ne, (long long)topk);
+            return -1;
+        }
+        int64_t dense_ff = tripi_gguf_arch_i64(g, "feed_forward_length", 0);
+        int64_t FF = 0;
+        const TriPiGgufKv *kv_eff = tripi_gguf_arch_kv(g, "expert_feed_forward_length");
+        if (kv_eff && kv_eff->vtype == TRIPI_GGUF_TYPE_ARRAY && kv_eff->v.arr.count > 0) {
+            for (uint64_t i = 0; i < kv_eff->v.arr.count; i++) {
+                int64_t fv = tripi_gguf_arr_i64(&kv_eff->v.arr, i);
+                if (fv > 0) { FF = fv; break; }
+            }
+        } else {
+            FF = tripi_gguf_arch_i64(g, "expert_feed_forward_length", dense_ff);
+        }
+        if (FF <= 0) FF = dense_ff;
+        if (FF <= 0 || FF > ENG_VAL_MAX_K) {
+            snprintf(err, err_cap, "invalid feed_forward_length=%lld", (long long)FF);
+            return -1;
+        }
+        if (eng_gguf_has_loopres_tensors(g) && tripi_gguf_arch_i64(g, "loopres.num_loops", 0) < 2) {
+            snprintf(err, err_cap, "GGUF contains loopres.* tensors but loopres.num_loops < 2");
+            return -1;
+        }
+        const TriPiGgufTensor *emb = tripi_gguf_find_tensor(g, "token_embd.weight");
+        if (!emb || !emb->ptr || emb->ndims != 2 || emb->dims[0] != (uint64_t)H || emb->dims[1] < (uint64_t)V) {
+            snprintf(err, err_cap, "missing or mismatched token_embd.weight for H=%lld V=%lld",
+                     (long long)H, (long long)V);
+            return -1;
+        }
+        const TriPiGgufTensor *out = tripi_gguf_find_tensor(g, "output.weight");
+        if (out && (!out->ptr || out->ndims != 2 || out->dims[0] != (uint64_t)H || out->dims[1] < (uint64_t)V)) {
+            snprintf(err, err_cap, "mismatched output.weight for H=%lld V=%lld", (long long)H, (long long)V);
+            return -1;
+        }
+        const TriPiGgufTensor *onorm = tripi_gguf_find_tensor(g, "output_norm.weight");
+        if (!onorm) onorm = tripi_gguf_find_tensor(g, "token_embd_norm.weight");
+        if (!onorm || !onorm->ptr || onorm->ndims != 1 || onorm->dims[0] != (uint64_t)H) {
+            snprintf(err, err_cap, "missing or mismatched output_norm.weight for H=%lld", (long long)H);
+            return -1;
+        }
+        return 0;
+    }
+
+    if (fam == TRIPI_FAMILY_QWEN4) {
+        int nl = tripi_gguf_base_block_count(g, NULL);
+        int64_t H    = tripi_gguf_arch_i64(g, "embedding_length", 2048);
+        int64_t NH   = tripi_gguf_arch_i64(g, "attention.head_count", 16);
+        int64_t NKV  = tripi_gguf_arch_i64(g, "attention.head_count_kv", 2);
+        int64_t HD   = tripi_gguf_arch_i64(g, "attention.key_length", 256);
+        int64_t topk = tripi_gguf_arch_i64(g, "expert_used_count", 8);
+        if (nl <= 0 || nl > 128 || H <= 0 || H > ENG_VAL_MAX_K || (H & 3) != 0 ||
+            NH <= 0 || NKV <= 0 || (NH % NKV) != 0 || HD <= 0 || (HD & 7) != 0 ||
+            ne <= 0 || ne > 512 || topk <= 0 || topk > ne) {
+            snprintf(err, err_cap, "invalid qwen4exp dimensions or MoE counts (nl=%d H=%lld NE=%d TOPK=%lld)",
+                     nl, (long long)H, ne, (long long)topk);
+            return -1;
+        }
+        const TriPiGgufTensor *emb = tripi_gguf_find_tensor(g, "token_embd.weight");
+        if (!emb || !emb->ptr || emb->ndims != 2 || emb->dims[0] != (uint64_t)H || emb->dims[1] < (uint64_t)V ||
+            !tripi_gguf_find_tensor(g, "per_layer_token_embd.weight") ||
+            !tripi_gguf_find_tensor(g, "output_hc_norm.weight") ||
+            !tripi_gguf_find_tensor(g, "output_hc_down.weight") ||
+            !tripi_gguf_find_tensor(g, "output_hc_up.weight")) {
+            snprintf(err, err_cap, "missing required qwen4exp global/PLE/HC tensors");
+            return -1;
+        }
+        return 0;
+    }
+
+    if (fam == TRIPI_FAMILY_GPTOSS) {
+        int64_t nl   = tripi_gguf_arch_i64(g, "block_count", 36);
+        int64_t H    = tripi_gguf_arch_i64(g, "embedding_length", 2880);
+        int64_t NH   = tripi_gguf_arch_i64(g, "attention.head_count", 64);
+        int64_t NKV  = tripi_gguf_arch_i64(g, "attention.head_count_kv", 8);
+        int64_t HD   = tripi_gguf_arch_i64(g, "attention.key_length", 64);
+        int64_t topk = tripi_gguf_arch_i64(g, "expert_used_count", 4);
+        if (nl <= 0 || nl > ENG_VAL_MAX_NL || H <= 0 || H > ENG_VAL_MAX_K ||
+            NH <= 0 || NKV <= 0 || (NH % NKV) != 0 || HD <= 0 ||
+            ne <= 0 || ne > 512 || topk <= 0 || topk > ne) {
+            snprintf(err, err_cap, "invalid gpt-oss dimensions or MoE counts (nl=%lld H=%lld NE=%d TOPK=%lld)",
+                     (long long)nl, (long long)H, ne, (long long)topk);
+            return -1;
+        }
+        const TriPiGgufTensor *emb = tripi_gguf_find_tensor(g, "token_embd.weight");
+        const TriPiGgufTensor *onorm = tripi_gguf_find_tensor(g, "output_norm.weight");
+        if (!emb || !emb->ptr || emb->ndims != 2 || emb->dims[0] != (uint64_t)H || emb->dims[1] < (uint64_t)V ||
+            !onorm || !onorm->ptr || onorm->ndims != 1 || onorm->dims[0] != (uint64_t)H) {
+            snprintf(err, err_cap, "missing or mismatched gpt-oss global tensors");
+            return -1;
+        }
+        return 0;
+    }
+
+    if (fam == TRIPI_FAMILY_FLUNG) {
+        int64_t nl = tripi_gguf_arch_i64(g, "block_count", TRIPI_FLUNG_DEFAULT_NL);
+        int64_t H  = tripi_gguf_arch_i64(g, "embedding_length", TRIPI_FLUNG_DEFAULT_H);
+        int64_t NH = tripi_gguf_arch_i64(g, "attention.head_count", TRIPI_FLUNG_DEFAULT_NH);
+        int64_t FF = tripi_gguf_arch_i64(g, "feed_forward_length", TRIPI_FLUNG_DEFAULT_FF);
+        const TriPiGgufTensor *emb = tripi_gguf_find_tensor(g, "token_embd.weight");
+        if (nl <= 0 || nl > ENG_VAL_MAX_NL || H <= 0 || H > ENG_VAL_MAX_K || NH <= 0 || FF <= 0 ||
+            !emb || !emb->ptr || emb->ndims != 2 || emb->dims[0] != (uint64_t)H || emb->dims[1] < (uint64_t)V) {
+            snprintf(err, err_cap, "missing or mismatched flung dimensions or token_embd.weight");
+            return -1;
+        }
+        return 0;
+    }
+
+    if (fam == TRIPI_FAMILY_GEMMA4) {
+        int nl = tripi_gguf_base_block_count(g, NULL);
+        int64_t H = tripi_gguf_arch_i64(g, "embedding_length", 0);
+        if (nl <= 0 || H <= 0) {
+            snprintf(err, err_cap, "invalid gemma4 block_count=%d or embedding_length=%lld", nl, (long long)H);
+            return -1;
+        }
+        return 0;
+    }
+
+    if (fam == TRIPI_FAMILY_NEMOTRON_H) {
+        int64_t nl = tripi_gguf_arch_i64(g, "block_count", 0);
+        int64_t H  = tripi_gguf_arch_i64(g, "embedding_length", 0);
+        const TriPiGgufTensor *emb = tripi_gguf_find_tensor(g, "token_embd.weight");
+        const TriPiGgufTensor *onorm = tripi_gguf_find_tensor(g, "output_norm.weight");
+        if (nl <= 0 || H <= 0 ||
+            !emb || !emb->ptr || emb->ndims != 2 || emb->dims[0] != (uint64_t)H || emb->dims[1] < (uint64_t)V ||
+            !onorm || !onorm->ptr || onorm->ndims != 1 || onorm->dims[0] != (uint64_t)H) {
+            snprintf(err, err_cap, "missing or mismatched nemotron_h global metadata/tensors");
+            return -1;
+        }
+        return 0;
+    }
+
+    snprintf(err, err_cap, "unhandled backend family=%d", (int)fam);
+    return -1;
+}
+
 TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
     if (!cfg || !cfg->gguf_path || !cfg->gguf_path[0]) return NULL;
     uint32_t abi_got = 0, abi_exp = 0;
@@ -808,19 +1472,7 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
     double t_gg0 = tripi_eng_now_sec();
     eng->gguf = tripi_gguf_open(eng->cfg.gguf_path);
     if (!eng->gguf) { tripi_engine_destroy(eng); return NULL; }
-    (void)tripi_hash_gguf_model(eng->gguf, 0, eng->model_fp);
     eng->info.load_timers.gguf_open_ms = (tripi_eng_now_sec() - t_gg0) * 1e3;
-
-    double t_tk0 = tripi_eng_now_sec();
-    eng->tok = tripi_tok_from_gguf(eng->gguf);
-    if (!eng->tok) { tripi_engine_destroy(eng); return NULL; }
-    eng->info.load_timers.tok_init_ms = (tripi_eng_now_sec() - t_tk0) * 1e3;
-    eng->pld = tripi_pld_create(3, 12, 2);
-
-    const char *arch = tripi_gguf_arch(eng->gguf);
-    snprintf(eng->info.arch, sizeof(eng->info.arch), "%s", arch);
-    snprintf(eng->info.default_template, sizeof(eng->info.default_template), "%s",
-             tripi_tok_default_template(eng->tok));
 
     uint64_t gguf_total_bytes = 0;
     for (int s = 0; s < tripi_gguf_num_shards(eng->gguf); s++) {
@@ -828,26 +1480,116 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
     }
     eng->plan.mem.file_map_bytes = gguf_total_bytes;
 
-    int ne = (int)tripi_gguf_arch_i64(eng->gguf, "expert_count", 0);
+    const char *arch = tripi_gguf_arch(eng->gguf);
+    if (!arch || !arch[0]) {
+        fprintf(stderr,
+                "tripi_engine: error: GGUF '%s' is missing required 'general.architecture' metadata; "
+                "refusing to guess a backend (use 'tripi-cli --inspect -m <path>' to inspect unknown files)\n",
+                eng->cfg.gguf_path);
+        tripi_engine_destroy(eng);
+        return NULL;
+    }
+    snprintf(eng->info.arch, sizeof(eng->info.arch), "%s", arch);
+
+    int64_t ne_i64 = tripi_gguf_arch_i64(eng->gguf, "expert_count", 0);
+    if (ne_i64 < 0 || ne_i64 > 65536) {
+        fprintf(stderr,
+                "tripi_engine: error: arch=%s has invalid expert_count=%lld in '%s'\n",
+                arch, (long long)ne_i64, eng->cfg.gguf_path);
+        tripi_engine_destroy(eng);
+        return NULL;
+    }
+    int ne = (int)ne_i64;
+
     TriPiArchProbe probe;
     memset(&probe, 0, sizeof(probe));
     probe.arch             = arch;
     probe.expert_count     = ne;
     probe.gguf_total_bytes = gguf_total_bytes;
     eng->arch_desc = tripi_registry_find(&probe);
-    if (eng->arch_desc && (eng->arch_desc->caps & TRIPI_CAP_STANDALONE) != 0 &&
-        eng->arch_desc->load == NULL) {
-        fprintf(stderr,
-                "tripi_engine: error: arch=%s ('%s') uses a standalone backend API "
-                "(TriPiNemotronH / TriPiIdeogram4) and is not yet wired into tripi_engine_create()\n",
-                arch, eng->arch_desc->name ? eng->arch_desc->name : arch);
+    if (!eng->arch_desc) {
+        if (ne > 0) {
+            fprintf(stderr,
+                    "tripi_engine: error: unsupported MoE architecture '%s' (expert_count=%d) in '%s'; "
+                    "refusing generic MoE/dense fallback (supported: %s; use 'tripi-cli --inspect' to inspect)\n",
+                    arch, ne, eng->cfg.gguf_path, tripi_registry_supported_archs_summary());
+        } else {
+            fprintf(stderr,
+                    "tripi_engine: error: unsupported or ambiguous architecture '%s' in '%s'; "
+                    "refusing dense fallback (supported: %s; use 'tripi-cli --inspect' to inspect)\n",
+                    arch, eng->cfg.gguf_path, tripi_registry_supported_archs_summary());
+        }
         tripi_engine_destroy(eng);
         return NULL;
     }
-    TriPiModelFamily target_fam = eng->arch_desc
-        ? (TriPiModelFamily)eng->arch_desc->family
-        : TRIPI_FAMILY_DENSE;
+
+    if ((eng->arch_desc->caps & TRIPI_CAP_STANDALONE) != 0) {
+        if (eng->arch_desc->load) {
+            (void)eng->arch_desc->load(eng);
+        } else {
+            fprintf(stderr,
+                    "tripi_engine: error: arch=%s ('%s') uses a standalone backend API "
+                    "(TriPiNemotronH / TriPiIdeogram4) and is not yet wired into tripi_engine_create()\n",
+                    arch, eng->arch_desc->name ? eng->arch_desc->name : arch);
+        }
+        tripi_engine_destroy(eng);
+        return NULL;
+    }
+
+    bool desc_is_builtin = tripi_registry_is_builtin(eng->arch_desc);
+    if (eng->arch_desc->load == NULL &&
+        ((eng->arch_desc->caps & TRIPI_CAP_SYNTHETIC) != 0 ||
+         eng->arch_desc->family < TRIPI_FAMILY_DENSE ||
+         eng->arch_desc->family > TRIPI_FAMILY_NEMOTRON_H)) {
+        fprintf(stderr,
+                "tripi_engine: error: arch=%s matched descriptor '%s' (family=%d) which has no GGUF loader hook\n",
+                arch, eng->arch_desc->name ? eng->arch_desc->name : arch, eng->arch_desc->family);
+        tripi_engine_destroy(eng);
+        return NULL;
+    }
+
+    TriPiModelFamily target_fam = (TriPiModelFamily)eng->arch_desc->family;
     eng->owned_family = target_fam;
+
+    if (eng->arch_desc->load == NULL && target_fam == TRIPI_FAMILY_PIXELLM) {
+        fprintf(stderr,
+                "tripi_engine: error: arch=%s requires SafeTensors model directory/file, not GGUF ('%s')\n",
+                arch, eng->cfg.gguf_path);
+        tripi_engine_destroy(eng);
+        return NULL;
+    }
+
+    /* Keep existing LoopRes guard BEFORE any tokenizer, pool, buffer, or device allocation */
+    if ((desc_is_builtin || eng->arch_desc->load == NULL) && target_fam != TRIPI_FAMILY_MOE &&
+        (tripi_gguf_arch_i64(eng->gguf, "loopres.num_loops", 0) >= 2 || eng_gguf_has_loopres_tensors(eng->gguf))) {
+        fprintf(stderr,
+                "tripi_engine: error: LoopRes model detected on arch=%s (unsupported family); refusing to silently skip Pass 2\n",
+                arch);
+        tripi_engine_destroy(eng);
+        return NULL;
+    }
+
+    /* Validate GGUF layout (metadata, ranges, attention, recurrence, vocabulary, tensor shapes/types,
+     * and auxiliary passes) BEFORE hashing, tokenizer allocation, placement, worker pool, packing, or device access. */
+    if (desc_is_builtin || eng->arch_desc->load == NULL) {
+        char verr[384] = {0};
+        if (eng_validate_gguf_layout(eng->gguf, arch, target_fam, ne, verr, sizeof(verr)) != 0) {
+            fprintf(stderr, "tripi_engine: error: incompatible layout for arch=%s ('%s'): %s\n",
+                    arch, eng->cfg.gguf_path, verr[0] ? verr : "layout validation failed");
+            tripi_engine_destroy(eng);
+            return NULL;
+        }
+    }
+
+    (void)tripi_hash_gguf_model(eng->gguf, 0, eng->model_fp);
+
+    double t_tk0 = tripi_eng_now_sec();
+    eng->tok = tripi_tok_from_gguf(eng->gguf);
+    if (!eng->tok) { tripi_engine_destroy(eng); return NULL; }
+    eng->info.load_timers.tok_init_ms = (tripi_eng_now_sec() - t_tk0) * 1e3;
+    eng->pld = tripi_pld_create(3, 12, 2);
+    snprintf(eng->info.default_template, sizeof(eng->info.default_template), "%s",
+             tripi_tok_default_template(eng->tok));
 
     /* W2: Placement policy hints before load (static table only; post-load uses the canonical
      * capability fingerprint to load/save v2 placement cache and optionally run bounded probes).
@@ -976,8 +1718,12 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
         if (write(lfd, &zero, sizeof(zero)) == (ssize_t)sizeof(zero)) eng->dma_lat_fd = lfd;
         else close(lfd);
     }
-    if (target_fam != TRIPI_FAMILY_GEMMA4 && target_fam != TRIPI_FAMILY_FLUNG &&
-        target_fam != TRIPI_FAMILY_NEMOTRON_H) {
+    bool needs_v2_pool = (eng->arch_desc->load == NULL) &&
+                         (target_fam == TRIPI_FAMILY_DENSE ||
+                          target_fam == TRIPI_FAMILY_MOE ||
+                          target_fam == TRIPI_FAMILY_QWEN4 ||
+                          target_fam == TRIPI_FAMILY_GPTOSS);
+    if (needs_v2_pool) {
         bool allow_phase_thr = eng->resolved_cfg.runtime.f9_phase_threads;
         int pool_rc = 0;
         if (allow_phase_thr && is_dense27b_npu_cand && eng->plan.cpu.is_cix_p1 &&
@@ -1000,29 +1746,26 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
         eng->owns_v2_pool_ref = true;
     }
 
-    if (target_fam != TRIPI_FAMILY_MOE &&
-        (tripi_gguf_arch_i64(eng->gguf, "loopres.num_loops", 0) >= 2 || tripi_eng_gguf_has_loopres_tensors(eng->gguf))) {
-        fprintf(stderr,
-                "tripi_engine: error: LoopRes model detected on arch=%s (unsupported family); refusing to silently skip Pass 2\n",
-                arch);
-        tripi_engine_destroy(eng);
-        return NULL;
-    }
-
     int rc = -1;
-    if (eng->arch_desc && eng->arch_desc->load) rc = eng->arch_desc->load(eng);
-    else if (target_fam == TRIPI_FAMILY_GEMMA4) rc = load_gemma4(eng);
-    else if (target_fam == TRIPI_FAMILY_FLUNG)  rc = load_flung(eng);
+    if (eng->arch_desc && eng->arch_desc->load)     rc = eng->arch_desc->load(eng);
+    else if (target_fam == TRIPI_FAMILY_GEMMA4)     rc = load_gemma4(eng);
+    else if (target_fam == TRIPI_FAMILY_FLUNG)      rc = load_flung(eng);
     else if (target_fam == TRIPI_FAMILY_NEMOTRON_H) rc = tripi_eng_load_nemotron_h(eng);
-    else if (target_fam == TRIPI_FAMILY_QWEN4)  rc = tripi_eng_load_qwen4(eng);
-    else if (target_fam == TRIPI_FAMILY_GPTOSS) rc = tripi_eng_load_gptoss(eng);
-    else if (target_fam == TRIPI_FAMILY_MOE)    rc = tripi_eng_load_moe_family(eng);
-    else                                        rc = tripi_eng_load_dense_gqa(eng);
+    else if (target_fam == TRIPI_FAMILY_QWEN4)      rc = tripi_eng_load_qwen4(eng);
+    else if (target_fam == TRIPI_FAMILY_GPTOSS)     rc = tripi_eng_load_gptoss(eng);
+    else if (target_fam == TRIPI_FAMILY_MOE)        rc = tripi_eng_load_moe_family(eng);
+    else if (target_fam == TRIPI_FAMILY_DENSE)      rc = tripi_eng_load_dense_gqa(eng);
+    else {
+        fprintf(stderr, "tripi_engine: error: no backend loader for arch=%s (family=%d)\n",
+                arch, (int)target_fam);
+        rc = -1;
+    }
     if (rc != 0) {
         fprintf(stderr, "tripi_engine: failed to load arch=%s (%s)\n", arch, eng->cfg.gguf_path);
         tripi_engine_destroy(eng);
         return NULL;
     }
+    if (eng->HC < 1) eng->HC = 1;
     eng->plan.mem.host_anon_bytes += eng->info.kv_bytes;
 
     {
@@ -1474,11 +2217,7 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
         int model_nl_est = eng->info.nl > 0 ? eng->info.nl : (int)tripi_gguf_arch_i64(eng->gguf, "block_count", 0);
         const TriPiGgufTensor *g0_w2 = tripi_gguf_find_tensor(eng->gguf, "blk.0.ffn_gate.weight");
         TriPiWeightFmt w2_fmt = tripi_placement_classify_ggml_type(g0_w2 ? g0_w2->ggml_type : 0, false);
-        int cap_threads = (eng->owns_v2_pool_ref ||
-                           eng->info.family == TRIPI_FAMILY_MOE ||
-                           eng->info.family == TRIPI_FAMILY_QWEN4 ||
-                           eng->info.family == TRIPI_FAMILY_DENSE ||
-                           eng->info.family == TRIPI_FAMILY_GPTOSS)
+        int cap_threads = eng->owns_v2_pool_ref
                         ? tripi_v2_get_spawned_threads()
                         : eng->plan.cpu.n_threads;
         bool has_npu_ready = (eng->npu_runner != NULL && !tripi_npu_moe_is_quarantined(eng->npu_runner));

@@ -136,6 +136,8 @@ const TriPiArchDescriptor *tripi_registry_find(const TriPiArchProbe *probe);
 const TriPiArchDescriptor *tripi_registry_find_by_name(const char *name);
 size_t                     tripi_registry_count(void);
 const TriPiArchDescriptor *tripi_registry_get(size_t index);
+bool                       tripi_registry_is_builtin(const TriPiArchDescriptor *desc);
+const char                *tripi_registry_supported_archs_summary(void);
 
 /* Dynamic registration for custom / synthetic backends (returns 0 on success, <0 on error). */
 int tripi_registry_register(const TriPiArchDescriptor *desc);
