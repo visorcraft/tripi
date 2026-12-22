@@ -11,6 +11,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__LP64__)
+_Static_assert(sizeof(TriPiMkkvParsed) == 1944u,
+               "TriPiMkkvParsed TRIPI_ENGINE_1.0 LP64 size must remain 1944 bytes");
+_Static_assert(offsetof(TriPiMkkvParsed, layers) == 24u,
+               "TriPiMkkvParsed TRIPI_ENGINE_1.0 LP64 layers offset must remain 24 bytes");
+#endif
+
 #if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
 #include <arm_neon.h>
 #define TRIPI_MKKV_HAS_ARM64_FP16_NEON 1

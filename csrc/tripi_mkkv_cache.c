@@ -1,13 +1,20 @@
 /*
  * tripi_mkkv_cache.c - Thread-safe bounded LRU cache of verified compressed MKKV blobs,
- *                      strictly scoped by (tenant_id, page_handle) with ref-counted entries.
+ *                      strictly scoped by (tenant_id, page_handle) with ref-counted entries,
+ *                      byte-derived geometry, immutable trusted provenance metadata,
+ *                      and a synchronized secondary index for automatic document routing (R4).
  */
 #include "tripi_mkkv_cache.h"
 #include "tripi_hash.h"
 
+#include <math.h>
 #include <pthread.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define MKKV_JSON_MAX_DEPTH 64u
 
 struct TriPiMkkvCache {
     pthread_mutex_t       mu;
@@ -19,9 +26,39 @@ struct TriPiMkkvCache {
     uint64_t              hits;
     uint64_t              misses;
     uint64_t              evictions;
+    uint64_t              auto_hits;
+    uint64_t              auto_misses;
+    size_t                active_refs;
+    bool                  destroying;
+    char                  active_model_fp[TRIPI_MKKV_CACHE_MODEL_ID_MAX_LEN + 1u];
     TriPiMkkvCacheEntry **slots;
     size_t                slot_cap;
+    /* Synchronized open-addressed secondary index (power-of-two cap >= 2*max_entries,
+     * backward-shift deletion so tombstones never accumulate). Holds ONLY live in-cache
+     * TRIPI_MKKV_PROV_SERVER_VERIFIED entries with valid doc_id + digests. */
+    TriPiMkkvCacheEntry **doc_idx;
+    size_t                doc_idx_cap;
+    size_t                doc_idx_count;
 };
+
+/* ============================================================================
+ * Helpers & Field Validators
+ * ============================================================================ */
+
+static void cache_set_err(char *err, size_t err_cap, const char *fmt, ...) {
+    if (!err || err_cap == 0u || !fmt) return;
+    va_list ap;
+    va_start(ap, fmt);
+    (void)vsnprintf(err, err_cap, fmt, ap);
+    va_end(ap);
+}
+
+static size_t bounded_strlen(const char *s, size_t max_len) {
+    if (!s) return max_len + 1u;
+    size_t n = 0;
+    while (n <= max_len && s[n] != '\0') n++;
+    return n;
+}
 
 bool tripi_mkkv_cache_handle_valid(const char *handle) {
     if (!handle || !handle[0]) return false;
@@ -37,15 +74,1127 @@ bool tripi_mkkv_cache_handle_valid(const char *handle) {
     return n >= 1u && n <= TRIPI_MKKV_CACHE_HANDLE_MAX_LEN;
 }
 
+static bool safe_path_id_valid(const char *s, size_t max_len) {
+    if (!s || !s[0]) return false;
+    if (s[0] == '/') return false;
+    size_t n = 0;
+    for (; s[n]; n++) {
+        if (n >= max_len) return false;
+        unsigned char c = (unsigned char)s[n];
+        bool ok = (c >= 'A' && c <= 'Z') ||
+                  (c >= 'a' && c <= 'z') ||
+                  (c >= '0' && c <= '9') ||
+                  c == '.' || c == '_' || c == ':' || c == '-' || c == '/' || c == '@';
+        if (!ok) return false;
+        if (c == '.' && s[n + 1u] == '.') return false;
+    }
+    return n >= 1u && n <= max_len;
+}
+
+bool tripi_mkkv_cache_doc_id_valid(const char *doc_id) {
+    return safe_path_id_valid(doc_id, TRIPI_MKKV_CACHE_DOC_ID_MAX_LEN);
+}
+
+bool tripi_mkkv_cache_model_fp_valid(const char *model_fp) {
+    return safe_path_id_valid(model_fp, TRIPI_MKKV_CACHE_MODEL_ID_MAX_LEN);
+}
+
+bool tripi_mkkv_cache_doc_rev_valid(const char *doc_rev) {
+    if (!doc_rev || !doc_rev[0]) return false;
+    size_t n = 0;
+    for (; doc_rev[n]; n++) {
+        if (n >= TRIPI_MKKV_CACHE_DOC_REV_MAX_LEN) return false;
+        unsigned char c = (unsigned char)doc_rev[n];
+        bool ok = (c >= 'A' && c <= 'Z') ||
+                  (c >= 'a' && c <= 'z') ||
+                  (c >= '0' && c <= '9') ||
+                  c == '.' || c == '_' || c == ':' || c == '-';
+        if (!ok) return false;
+    }
+    return n >= 1u && n <= TRIPI_MKKV_CACHE_DOC_REV_MAX_LEN;
+}
+
+bool tripi_mkkv_cache_sha256_valid(const char *hex) {
+    if (!hex) return false;
+    for (size_t i = 0; i < TRIPI_MKKV_CACHE_SHA256_HEX_LEN; i++) {
+        unsigned char c = (unsigned char)hex[i];
+        bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        if (!ok) return false;
+    }
+    return hex[TRIPI_MKKV_CACHE_SHA256_HEX_LEN] == '\0';
+}
+
+const char *tripi_mkkv_provenance_trust_name(TriPiMkkvProvenanceTrust trust) {
+    switch (trust) {
+        case TRIPI_MKKV_PROV_SERVER_VERIFIED:  return "server_verified";
+        case TRIPI_MKKV_PROV_CLIENT_UNTRUSTED: return "client_untrusted";
+        default:                               return "unknown";
+    }
+}
+
+const char *tripi_mkkv_pos_policy_name(TriPiMkkvPosPolicy policy) {
+    switch (policy) {
+        case TRIPI_MKKV_POS_ZERO_OFFSET_EXACT:   return "zero_offset_exact";
+        case TRIPI_MKKV_POS_GLOBAL_ROPE_REBASED: return "global_rope_rebased";
+        default:                                 return "unknown";
+    }
+}
+
+int tripi_mkkv_cache_make_content_handle(const char sha256_hex[65], char out_handle[48]) {
+    if (!out_handle) return -1;
+    out_handle[0] = '\0';
+    if (!tripi_mkkv_cache_sha256_valid(sha256_hex)) return -1;
+    (void)snprintf(out_handle, 48u, "mkkv_%.32s", sha256_hex);
+    return 0;
+}
+
+static bool tenant_valid(const char *tenant_id) {
+    if (!tenant_id || !tenant_id[0]) return false;
+    return bounded_strlen(tenant_id, TRIPI_MKKV_CACHE_TENANT_MAX_LEN) <= TRIPI_MKKV_CACHE_TENANT_MAX_LEN;
+}
+
+static bool trust_enum_valid(TriPiMkkvProvenanceTrust t) {
+    return t == TRIPI_MKKV_PROV_CLIENT_UNTRUSTED || t == TRIPI_MKKV_PROV_SERVER_VERIFIED;
+}
+
+static bool pos_policy_valid(TriPiMkkvPosPolicy p) {
+    return p == TRIPI_MKKV_POS_ZERO_OFFSET_EXACT || p == TRIPI_MKKV_POS_GLOBAL_ROPE_REBASED;
+}
+
+/* ============================================================================
+ * Canonical Digest Builders
+ * ============================================================================ */
+
+static void hash_u8(TriPiSha256 *h, uint8_t v) {
+    tripi_sha256_update(h, &v, 1u);
+}
+
+static void hash_u32_le(TriPiSha256 *h, uint32_t v) {
+    uint8_t b[4] = {
+        (uint8_t)(v & 0xFFu),
+        (uint8_t)((v >> 8) & 0xFFu),
+        (uint8_t)((v >> 16) & 0xFFu),
+        (uint8_t)((v >> 24) & 0xFFu),
+    };
+    tripi_sha256_update(h, b, sizeof(b));
+}
+
+static void hash_i32_le(TriPiSha256 *h, int32_t v) {
+    hash_u32_le(h, (uint32_t)v);
+}
+
+static void hash_u64_le(TriPiSha256 *h, uint64_t v) {
+    uint8_t b[8] = {
+        (uint8_t)(v & 0xFFu),
+        (uint8_t)((v >> 8) & 0xFFu),
+        (uint8_t)((v >> 16) & 0xFFu),
+        (uint8_t)((v >> 24) & 0xFFu),
+        (uint8_t)((v >> 32) & 0xFFu),
+        (uint8_t)((v >> 40) & 0xFFu),
+        (uint8_t)((v >> 48) & 0xFFu),
+        (uint8_t)((v >> 56) & 0xFFu),
+    };
+    tripi_sha256_update(h, b, sizeof(b));
+}
+
+static void hash_f64_canon_le(TriPiSha256 *h, double v) {
+    if (v == 0.0) v = 0.0; /* normalize -0.0 -> +0.0 */
+    uint64_t bits = 0;
+    memcpy(&bits, &v, sizeof(bits));
+    hash_u64_le(h, bits);
+}
+
+static void hash_str_lp(TriPiSha256 *h, const char *s) {
+    if (!s || !s[0]) {
+        hash_u32_le(h, 0u);
+        return;
+    }
+    size_t len = strlen(s);
+    uint32_t ulen = (len > 0xFFFFFFFFu) ? 0xFFFFFFFFu : (uint32_t)len;
+    hash_u32_le(h, ulen);
+    tripi_sha256_update(h, s, (size_t)ulen);
+}
+
+int tripi_mkkv_compute_token_prefix_sha256(const int32_t *tokens, size_t n_tokens,
+                                           char out_hex[65]) {
+    if (!out_hex) return -1;
+    out_hex[0] = '\0';
+    if (!tokens || n_tokens == 0u) return -1;
+
+    TriPiSha256 h;
+    tripi_sha256_init(&h);
+    static const char k_dom[] = "tripi.mkkv.token_prefix.v1";
+    tripi_sha256_update(&h, k_dom, sizeof(k_dom));
+    hash_u64_le(&h, (uint64_t)n_tokens);
+    for (size_t i = 0; i < n_tokens; i++) {
+        hash_i32_le(&h, tokens[i]);
+    }
+    uint8_t dig[TRIPI_SHA256_BYTES];
+    tripi_sha256_final(&h, dig);
+    tripi_sha256_hex(dig, out_hex);
+    return 0;
+}
+
+int tripi_mkkv_compute_ctx_compat_sha256(const TriPiMkkvCtxCompatInput *in,
+                                         char out_hex[65]) {
+    if (!out_hex) return -1;
+    out_hex[0] = '\0';
+    if (!in) return -1;
+
+    if (!in->model_fp || !tripi_mkkv_cache_model_fp_valid(in->model_fp)) return -1;
+    if (!in->tokenizer_fp || !in->tokenizer_fp[0]) return -1;
+    if (!tenant_valid(in->tenant_id)) return -1;
+    if (!tripi_mkkv_cache_sha256_valid(in->compatible_prefix_sha256)) return -1;
+    if (in->doc_id && in->doc_id[0] && !tripi_mkkv_cache_doc_id_valid(in->doc_id)) return -1;
+    if (in->doc_rev && in->doc_rev[0] && !tripi_mkkv_cache_doc_rev_valid(in->doc_rev)) return -1;
+    if (!pos_policy_valid(in->pos_policy)) return -1;
+    if (in->pos_offset < 0) return -1;
+    if (in->pos_policy == TRIPI_MKKV_POS_ZERO_OFFSET_EXACT && in->pos_offset != 0) return -1;
+    if (in->scope_id > (uint8_t)TRIPI_MKKV_SCOPE_TOP_11_23) return -1;
+    if (in->pos_policy == TRIPI_MKKV_POS_GLOBAL_ROPE_REBASED &&
+        tripi_mkkv_scope_has_local(in->scope_id)) {
+        return -1;
+    }
+    if ((in->quant_mask & (uint8_t)~(TRIPI_MKKV_QUANT_MASK_BF16 |
+                                     TRIPI_MKKV_QUANT_MASK_INT8_G32 |
+                                     TRIPI_MKKV_QUANT_MASK_INT4_G32)) != 0u) {
+        return -1;
+    }
+    if (in->kv_window < 0 || in->global_kv_ring < 0) return -1;
+    if (in->rope_dim < 0 || (in->rope_dim % 2) != 0) return -1;
+    if (in->rope_base != 0.0 && (!isfinite(in->rope_base) || in->rope_base <= 1.0)) return -1;
+
+    TriPiSha256 h;
+    tripi_sha256_init(&h);
+    static const char k_dom[] = "tripi.mkkv.ctx_compat.v1";
+    tripi_sha256_update(&h, k_dom, sizeof(k_dom));
+    hash_u32_le(&h, 1u);
+
+    hash_str_lp(&h, in->model_fp);
+    hash_str_lp(&h, in->tokenizer_fp);
+    hash_str_lp(&h, in->adapter_digest);
+    hash_str_lp(&h, in->template_id);
+    hash_str_lp(&h, in->renderer_digest);
+    hash_u8(&h, in->enable_thinking ? 1u : 0u);
+    hash_str_lp(&h, in->tenant_id);
+    hash_str_lp(&h, in->doc_id);
+    hash_str_lp(&h, in->doc_rev);
+    hash_str_lp(&h, in->compatible_prefix_sha256);
+    hash_u32_le(&h, (uint32_t)in->pos_policy);
+    hash_i32_le(&h, in->pos_offset);
+    hash_u8(&h, in->scope_id);
+    hash_u8(&h, in->quant_mask);
+    hash_i32_le(&h, in->kv_window);
+    hash_i32_le(&h, in->global_kv_ring);
+    hash_i32_le(&h, in->rope_dim);
+    hash_f64_canon_le(&h, in->rope_base);
+
+    uint8_t dig[TRIPI_SHA256_BYTES];
+    tripi_sha256_final(&h, dig);
+    tripi_sha256_hex(dig, out_hex);
+    return 0;
+}
+
+void tripi_mkkv_put_meta_init(TriPiMkkvPutMeta *meta) {
+    if (!meta) return;
+    memset(meta, 0, sizeof(*meta));
+    meta->provenance_trust = TRIPI_MKKV_PROV_CLIENT_UNTRUSTED;
+    meta->pos_policy       = TRIPI_MKKV_POS_ZERO_OFFSET_EXACT;
+    meta->pos_offset       = 0;
+}
+
+int tripi_mkkv_put_meta_set_client(TriPiMkkvPutMeta *meta,
+                                   const char *doc_id,
+                                   const char *doc_rev,
+                                   const char *compatible_prefix_sha256) {
+    if (!meta) return -1;
+    TriPiMkkvPutMeta tmp;
+    tripi_mkkv_put_meta_init(&tmp);
+    if (doc_id && doc_id[0]) {
+        if (!tripi_mkkv_cache_doc_id_valid(doc_id)) return -1;
+        memcpy(tmp.doc_id, doc_id, strlen(doc_id) + 1u);
+    }
+    if (doc_rev && doc_rev[0]) {
+        if (!tripi_mkkv_cache_doc_rev_valid(doc_rev)) return -1;
+        memcpy(tmp.doc_rev, doc_rev, strlen(doc_rev) + 1u);
+    }
+    if (compatible_prefix_sha256 && compatible_prefix_sha256[0]) {
+        if (!tripi_mkkv_cache_sha256_valid(compatible_prefix_sha256)) return -1;
+        memcpy(tmp.compatible_prefix_sha256, compatible_prefix_sha256,
+               TRIPI_MKKV_CACHE_SHA256_HEX_LEN + 1u);
+    }
+    *meta = tmp;
+    return 0;
+}
+
+int tripi_mkkv_put_meta_set_server_verified(TriPiMkkvPutMeta *meta,
+                                            const TriPiMkkvCtxCompatInput *ctx_in) {
+    if (!meta || !ctx_in) return -1;
+    char ctx_hex[TRIPI_SHA256_HEX];
+    if (tripi_mkkv_compute_ctx_compat_sha256(ctx_in, ctx_hex) != 0) return -1;
+
+    TriPiMkkvPutMeta tmp;
+    tripi_mkkv_put_meta_init(&tmp);
+    tmp.provenance_trust = TRIPI_MKKV_PROV_SERVER_VERIFIED;
+    tmp.pos_policy       = ctx_in->pos_policy;
+    tmp.pos_offset       = ctx_in->pos_offset;
+    memcpy(tmp.model_fp, ctx_in->model_fp, strlen(ctx_in->model_fp) + 1u);
+    if (ctx_in->doc_id && ctx_in->doc_id[0]) {
+        memcpy(tmp.doc_id, ctx_in->doc_id, strlen(ctx_in->doc_id) + 1u);
+    }
+    if (ctx_in->doc_rev && ctx_in->doc_rev[0]) {
+        memcpy(tmp.doc_rev, ctx_in->doc_rev, strlen(ctx_in->doc_rev) + 1u);
+    }
+    memcpy(tmp.compatible_prefix_sha256, ctx_in->compatible_prefix_sha256,
+           TRIPI_MKKV_CACHE_SHA256_HEX_LEN + 1u);
+    memcpy(tmp.ctx_compat_sha256, ctx_hex, TRIPI_MKKV_CACHE_SHA256_HEX_LEN + 1u);
+    *meta = tmp;
+    return 0;
+}
+
+void tripi_mkkv_ctx_compat_bind_parsed(TriPiMkkvCtxCompatInput *ctx_in,
+                                       const TriPiMkkvParsed *parsed) {
+    if (!ctx_in || !parsed) return;
+    TriPiMkkvPageSummary sum;
+    tripi_mkkv_summarize_parsed(parsed, &sum);
+    ctx_in->scope_id   = sum.scope_id;
+    ctx_in->quant_mask = sum.quant_mask;
+}
+
+/* ============================================================================
+ * Self-Contained RFC-8259 JSON Metadata Parser & Serializer
+ * ============================================================================ */
+
+typedef struct {
+    const char *p;
+    const char *end;
+    char       *err;
+    size_t      err_cap;
+} MkkvJsonScan;
+
+static void jscan_ws(MkkvJsonScan *sc) {
+    while (sc->p < sc->end) {
+        char c = *sc->p;
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') sc->p++;
+        else break;
+    }
+}
+
+static int jscan_hex4(MkkvJsonScan *sc, uint32_t *out) {
+    if ((size_t)(sc->end - sc->p) < 4u) return -1;
+    uint32_t v = 0;
+    for (int i = 0; i < 4; i++) {
+        unsigned char c = (unsigned char)sc->p[i];
+        uint32_t d;
+        if (c >= '0' && c <= '9') d = (uint32_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (uint32_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (uint32_t)(c - 'A' + 10);
+        else return -1;
+        v = (v << 4) | d;
+    }
+    sc->p += 4;
+    *out = v;
+    return 0;
+}
+
+static int jscan_utf8_append(char *dst, size_t dst_cap, size_t *io_len,
+                             size_t *io_written, bool capture, bool *io_truncated, uint32_t cp) {
+    uint8_t u[4];
+    size_t n = 0;
+    if (cp <= 0x7Fu) {
+        u[0] = (uint8_t)cp;
+        n = 1u;
+    } else if (cp <= 0x7FFu) {
+        u[0] = (uint8_t)(0xC0u | (cp >> 6));
+        u[1] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        n = 2u;
+    } else if (cp <= 0xFFFFu) {
+        u[0] = (uint8_t)(0xE0u | (cp >> 12));
+        u[1] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+        u[2] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        n = 3u;
+    } else if (cp <= 0x10FFFFu) {
+        u[0] = (uint8_t)(0xF0u | (cp >> 18));
+        u[1] = (uint8_t)(0x80u | ((cp >> 12) & 0x3Fu));
+        u[2] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+        u[3] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        n = 4u;
+    } else {
+        return -1;
+    }
+    if (capture) {
+        if (!(*io_truncated) && *io_written + n < dst_cap) {
+            memcpy(dst + *io_written, u, n);
+            *io_written += n;
+        } else {
+            *io_truncated = true;
+        }
+    }
+    *io_len += n;
+    return 0;
+}
+
+/* Parse a JSON string starting at '"'.
+ * Always consumes the entire valid JSON string through its closing '"'.
+ * If dst != NULL, copies up to dst_cap-1 decoded bytes and sets *out_truncated = true
+ * if the decoded string exceeded dst_cap-1.
+ * If reject_nul is true, rejects embedded NUL bytes (raw or \u0000).
+ * Returns 0 on syntax-valid string, -1 on syntax/escape/NUL error. */
+static int jscan_string(MkkvJsonScan *sc, char *dst, size_t dst_cap,
+                        size_t *out_len, bool *out_truncated, bool reject_nul) {
+    if (out_truncated) *out_truncated = false;
+    if (sc->p >= sc->end || *sc->p != '"') return -1;
+    sc->p++;
+    size_t len = 0;
+    size_t written = 0;
+    bool truncated = false;
+    const bool capture = (dst != NULL && dst_cap > 0u);
+    while (sc->p < sc->end) {
+        unsigned char c = (unsigned char)*sc->p++;
+        if (c == '"') {
+            if (capture) dst[written] = '\0';
+            if (out_len) *out_len = len;
+            if (out_truncated) *out_truncated = truncated;
+            return 0;
+        }
+        if (c < 0x20u) {
+            cache_set_err(sc->err, sc->err_cap, "unescaped control character in JSON string");
+            return -1;
+        }
+        if (c == '\\') {
+            if (sc->p >= sc->end) return -1;
+            unsigned char esc = (unsigned char)*sc->p++;
+            uint32_t cp = 0;
+            switch (esc) {
+                case '"':  cp = '"';  break;
+                case '\\': cp = '\\'; break;
+                case '/':  cp = '/';  break;
+                case 'b':  cp = '\b'; break;
+                case 'f':  cp = '\f'; break;
+                case 'n':  cp = '\n'; break;
+                case 'r':  cp = '\r'; break;
+                case 't':  cp = '\t'; break;
+                case 'u': {
+                    uint32_t u1 = 0;
+                    if (jscan_hex4(sc, &u1) != 0) {
+                        cache_set_err(sc->err, sc->err_cap, "invalid \\uXXXX escape in JSON string");
+                        return -1;
+                    }
+                    if (u1 >= 0xDC00u && u1 <= 0xDFFFu) {
+                        cache_set_err(sc->err, sc->err_cap, "lone low UTF-16 surrogate in JSON string");
+                        return -1;
+                    }
+                    if (u1 >= 0xD800u && u1 <= 0xDBFFu) {
+                        if ((size_t)(sc->end - sc->p) < 6u || sc->p[0] != '\\' || sc->p[1] != 'u') {
+                            cache_set_err(sc->err, sc->err_cap, "lone high UTF-16 surrogate in JSON string");
+                            return -1;
+                        }
+                        sc->p += 2;
+                        uint32_t u2 = 0;
+                        if (jscan_hex4(sc, &u2) != 0 || u2 < 0xDC00u || u2 > 0xDFFFu) {
+                            cache_set_err(sc->err, sc->err_cap, "invalid UTF-16 surrogate pair in JSON string");
+                            return -1;
+                        }
+                        cp = 0x10000u + (((u1 - 0xD800u) << 10) | (u2 - 0xDC00u));
+                    } else {
+                        cp = u1;
+                    }
+                    break;
+                }
+                default:
+                    cache_set_err(sc->err, sc->err_cap, "invalid JSON escape sequence");
+                    return -1;
+            }
+            if (cp == 0u && reject_nul) {
+                cache_set_err(sc->err, sc->err_cap, "embedded NUL byte not allowed in JSON string");
+                return -1;
+            }
+            if (jscan_utf8_append(dst, dst_cap, &len, &written, capture, &truncated, cp) != 0) {
+                return -1;
+            }
+        } else {
+            if (capture) {
+                if (!truncated && written + 1u < dst_cap) {
+                    dst[written++] = (char)c;
+                } else {
+                    truncated = true;
+                }
+            }
+            len++;
+        }
+    }
+    cache_set_err(sc->err, sc->err_cap, "unterminated JSON string");
+    return -1;
+}
+
+static int jscan_skip_number(MkkvJsonScan *sc) {
+    if (sc->p < sc->end && *sc->p == '-') sc->p++;
+    if (sc->p >= sc->end) return -1;
+    if (*sc->p == '0') {
+        sc->p++;
+        if (sc->p < sc->end && *sc->p >= '0' && *sc->p <= '9') return -1; /* leading zero */
+    } else if (*sc->p >= '1' && *sc->p <= '9') {
+        while (sc->p < sc->end && *sc->p >= '0' && *sc->p <= '9') sc->p++;
+    } else {
+        return -1;
+    }
+    if (sc->p < sc->end && *sc->p == '.') {
+        sc->p++;
+        if (sc->p >= sc->end || *sc->p < '0' || *sc->p > '9') return -1;
+        while (sc->p < sc->end && *sc->p >= '0' && *sc->p <= '9') sc->p++;
+    }
+    if (sc->p < sc->end && (*sc->p == 'e' || *sc->p == 'E')) {
+        sc->p++;
+        if (sc->p < sc->end && (*sc->p == '+' || *sc->p == '-')) sc->p++;
+        if (sc->p >= sc->end || *sc->p < '0' || *sc->p > '9') return -1;
+        while (sc->p < sc->end && *sc->p >= '0' && *sc->p <= '9') sc->p++;
+    }
+    return 0;
+}
+
+static int jscan_skip_value(MkkvJsonScan *sc, unsigned depth) {
+    if (depth > MKKV_JSON_MAX_DEPTH) {
+        cache_set_err(sc->err, sc->err_cap, "JSON nesting depth exceeds %u", MKKV_JSON_MAX_DEPTH);
+        return -1;
+    }
+    jscan_ws(sc);
+    if (sc->p >= sc->end) return -1;
+    char c = *sc->p;
+    if (c == '"') {
+        return jscan_string(sc, NULL, 0u, NULL, NULL, false);
+    }
+    if (c == '{') {
+        sc->p++;
+        jscan_ws(sc);
+        if (sc->p < sc->end && *sc->p == '}') { sc->p++; return 0; }
+        for (;;) {
+            jscan_ws(sc);
+            if (jscan_string(sc, NULL, 0u, NULL, NULL, true) != 0) return -1;
+            jscan_ws(sc);
+            if (sc->p >= sc->end || *sc->p != ':') return -1;
+            sc->p++;
+            if (jscan_skip_value(sc, depth + 1u) != 0) return -1;
+            jscan_ws(sc);
+            if (sc->p >= sc->end) return -1;
+            if (*sc->p == '}') { sc->p++; return 0; }
+            if (*sc->p != ',') return -1;
+            sc->p++;
+        }
+    }
+    if (c == '[') {
+        sc->p++;
+        jscan_ws(sc);
+        if (sc->p < sc->end && *sc->p == ']') { sc->p++; return 0; }
+        for (;;) {
+            if (jscan_skip_value(sc, depth + 1u) != 0) return -1;
+            jscan_ws(sc);
+            if (sc->p >= sc->end) return -1;
+            if (*sc->p == ']') { sc->p++; return 0; }
+            if (*sc->p != ',') return -1;
+            sc->p++;
+        }
+    }
+    if (c == 't') {
+        if ((size_t)(sc->end - sc->p) < 4u || memcmp(sc->p, "true", 4u) != 0) return -1;
+        sc->p += 4;
+        return 0;
+    }
+    if (c == 'f') {
+        if ((size_t)(sc->end - sc->p) < 5u || memcmp(sc->p, "false", 5u) != 0) return -1;
+        sc->p += 5;
+        return 0;
+    }
+    if (c == 'n') {
+        if ((size_t)(sc->end - sc->p) < 4u || memcmp(sc->p, "null", 4u) != 0) return -1;
+        sc->p += 4;
+        return 0;
+    }
+    if (c == '-' || (c >= '0' && c <= '9')) {
+        return jscan_skip_number(sc);
+    }
+    return -1;
+}
+
+static bool jscan_consume_null(MkkvJsonScan *sc) {
+    if ((size_t)(sc->end - sc->p) >= 4u && memcmp(sc->p, "null", 4u) == 0) {
+        if ((size_t)(sc->end - sc->p) == 4u ||
+            sc->p[4] == ' ' || sc->p[4] == '\t' || sc->p[4] == '\r' ||
+            sc->p[4] == '\n' || sc->p[4] == ',' || sc->p[4] == '}') {
+            sc->p += 4;
+            return true;
+        }
+    }
+    return false;
+}
+
+int tripi_mkkv_cache_parse_put_meta_json(const char *json, size_t json_len,
+                                         TriPiMkkvPutMeta *out_meta,
+                                         char *err, size_t err_cap) {
+    if (err && err_cap > 0u) err[0] = '\0';
+    if (!json || !out_meta) {
+        cache_set_err(err, err_cap, "null JSON input or output metadata");
+        return -1;
+    }
+    TriPiMkkvPutMeta tmp;
+    tripi_mkkv_put_meta_init(&tmp);
+
+    MkkvJsonScan sc = { json, json + json_len, err, err_cap };
+    jscan_ws(&sc);
+    if (sc.p >= sc.end || *sc.p != '{') {
+        cache_set_err(err, err_cap, "MKKV page request body must be a JSON object");
+        return -1;
+    }
+    sc.p++;
+    jscan_ws(&sc);
+
+    bool seen_doc_id = false;
+    bool seen_doc_rev = false;
+    bool seen_prefix = false;
+    bool seen_trust = false;
+    bool seen_ctx = false;
+
+    if (sc.p < sc.end && *sc.p == '}') {
+        sc.p++;
+    } else {
+        for (;;) {
+            jscan_ws(&sc);
+            char key_buf[64];
+            size_t key_len = 0;
+            bool long_key = false;
+            if (jscan_string(&sc, key_buf, sizeof(key_buf), &key_len, &long_key, true) != 0) {
+                if (!err || !err[0]) cache_set_err(err, err_cap, "invalid JSON object key");
+                return -1;
+            }
+
+            jscan_ws(&sc);
+            if (sc.p >= sc.end || *sc.p != ':') {
+                cache_set_err(err, err_cap, "expected ':' after JSON object key");
+                return -1;
+            }
+            sc.p++;
+            jscan_ws(&sc);
+
+            if (!long_key && strcmp(key_buf, "doc_id") == 0) {
+                if (seen_doc_id) {
+                    cache_set_err(err, err_cap, "duplicate key 'doc_id'");
+                    return -1;
+                }
+                seen_doc_id = true;
+                if (!jscan_consume_null(&sc)) {
+                    size_t vlen = 0;
+                    bool vtrunc = false;
+                    if (jscan_string(&sc, tmp.doc_id, sizeof(tmp.doc_id), &vlen, &vtrunc, true) != 0) {
+                        if (!err || !err[0]) cache_set_err(err, err_cap, "doc_id must be a string or null");
+                        return -1;
+                    }
+                    if (vtrunc) {
+                        cache_set_err(err, err_cap, "doc_id exceeds max length %u",
+                                      (unsigned)TRIPI_MKKV_CACHE_DOC_ID_MAX_LEN);
+                        return -1;
+                    }
+                    if (!tripi_mkkv_cache_doc_id_valid(tmp.doc_id)) {
+                        cache_set_err(err, err_cap, "invalid doc_id format");
+                        return -1;
+                    }
+                }
+            } else if (!long_key && strcmp(key_buf, "doc_rev") == 0) {
+                if (seen_doc_rev) {
+                    cache_set_err(err, err_cap, "duplicate key 'doc_rev'");
+                    return -1;
+                }
+                seen_doc_rev = true;
+                if (!jscan_consume_null(&sc)) {
+                    size_t vlen = 0;
+                    bool vtrunc = false;
+                    if (jscan_string(&sc, tmp.doc_rev, sizeof(tmp.doc_rev), &vlen, &vtrunc, true) != 0) {
+                        if (!err || !err[0]) cache_set_err(err, err_cap, "doc_rev must be a string or null");
+                        return -1;
+                    }
+                    if (vtrunc) {
+                        cache_set_err(err, err_cap, "doc_rev exceeds max length %u",
+                                      (unsigned)TRIPI_MKKV_CACHE_DOC_REV_MAX_LEN);
+                        return -1;
+                    }
+                    if (!tripi_mkkv_cache_doc_rev_valid(tmp.doc_rev)) {
+                        cache_set_err(err, err_cap, "invalid doc_rev format");
+                        return -1;
+                    }
+                }
+            } else if (!long_key && strcmp(key_buf, "compatible_prefix_sha256") == 0) {
+                if (seen_prefix) {
+                    cache_set_err(err, err_cap, "duplicate key 'compatible_prefix_sha256'");
+                    return -1;
+                }
+                seen_prefix = true;
+                if (!jscan_consume_null(&sc)) {
+                    size_t vlen = 0;
+                    bool vtrunc = false;
+                    if (jscan_string(&sc, tmp.compatible_prefix_sha256,
+                                     sizeof(tmp.compatible_prefix_sha256), &vlen, &vtrunc, true) != 0) {
+                        if (!err || !err[0]) {
+                            cache_set_err(err, err_cap, "compatible_prefix_sha256 must be a string or null");
+                        }
+                        return -1;
+                    }
+                    if (vtrunc || !tripi_mkkv_cache_sha256_valid(tmp.compatible_prefix_sha256)) {
+                        cache_set_err(err, err_cap, "compatible_prefix_sha256 must be 64 lowercase hex chars");
+                        return -1;
+                    }
+                }
+            } else if (!long_key && strcmp(key_buf, "provenance_trust") == 0) {
+                if (seen_trust) {
+                    cache_set_err(err, err_cap, "duplicate key 'provenance_trust'");
+                    return -1;
+                }
+                seen_trust = true;
+                if (!jscan_consume_null(&sc)) {
+                    cache_set_err(err, err_cap, "client upload cannot specify provenance_trust");
+                    return -1;
+                }
+            } else if (!long_key && strcmp(key_buf, "ctx_compat_sha256") == 0) {
+                if (seen_ctx) {
+                    cache_set_err(err, err_cap, "duplicate key 'ctx_compat_sha256'");
+                    return -1;
+                }
+                seen_ctx = true;
+                if (!jscan_consume_null(&sc)) {
+                    cache_set_err(err, err_cap, "client upload cannot specify ctx_compat_sha256");
+                    return -1;
+                }
+            } else {
+                if (jscan_skip_value(&sc, 1u) != 0) {
+                    if (!err || !err[0]) cache_set_err(err, err_cap, "invalid JSON value");
+                    return -1;
+                }
+            }
+
+            jscan_ws(&sc);
+            if (sc.p >= sc.end) {
+                cache_set_err(err, err_cap, "unterminated JSON object");
+                return -1;
+            }
+            if (*sc.p == '}') {
+                sc.p++;
+                break;
+            }
+            if (*sc.p != ',') {
+                cache_set_err(err, err_cap, "expected ',' or '}' in JSON object");
+                return -1;
+            }
+            sc.p++;
+        }
+    }
+
+    jscan_ws(&sc);
+    if (sc.p != sc.end) {
+        cache_set_err(err, err_cap, "unexpected trailing data after JSON object");
+        return -1;
+    }
+
+    tmp.provenance_trust = TRIPI_MKKV_PROV_CLIENT_UNTRUSTED;
+    tmp.ctx_compat_sha256[0] = '\0';
+    *out_meta = tmp;
+    return 0;
+}
+
+int tripi_mkkv_cache_parse_put_meta_jobj(const TriPiJson *jobj,
+                                         TriPiMkkvPutMeta *out_meta,
+                                         char *err, size_t err_cap) {
+    if (err && err_cap > 0u) err[0] = '\0';
+    if (!jobj || jobj->type != TRIPI_JSON_OBJECT || !out_meta) {
+        cache_set_err(err, err_cap, "MKKV metadata source must be a JSON object");
+        return -1;
+    }
+    TriPiMkkvPutMeta tmp;
+    tripi_mkkv_put_meta_init(&tmp);
+
+    bool seen_doc_id = false;
+    bool seen_doc_rev = false;
+    bool seen_prefix = false;
+    bool seen_trust = false;
+    bool seen_ctx = false;
+
+    for (size_t i = 0; i < jobj->v.obj.len; i++) {
+        const char *k = jobj->v.obj.keys[i];
+        const TriPiJson *v = jobj->v.obj.vals[i];
+        if (!k || !v) continue;
+
+        if (strcmp(k, "doc_id") == 0) {
+            if (seen_doc_id) {
+                cache_set_err(err, err_cap, "duplicate key 'doc_id'");
+                return -1;
+            }
+            seen_doc_id = true;
+            if (v->type == TRIPI_JSON_NULL) continue;
+            if (v->type != TRIPI_JSON_STRING || !v->v.str.s || tripi_json_str_has_nul(v)) {
+                cache_set_err(err, err_cap, "doc_id must be a string without embedded NUL bytes");
+                return -1;
+            }
+            if (v->v.str.len > TRIPI_MKKV_CACHE_DOC_ID_MAX_LEN ||
+                !tripi_mkkv_cache_doc_id_valid(v->v.str.s)) {
+                cache_set_err(err, err_cap, "invalid doc_id format");
+                return -1;
+            }
+            memcpy(tmp.doc_id, v->v.str.s, v->v.str.len + 1u);
+        } else if (strcmp(k, "doc_rev") == 0) {
+            if (seen_doc_rev) {
+                cache_set_err(err, err_cap, "duplicate key 'doc_rev'");
+                return -1;
+            }
+            seen_doc_rev = true;
+            if (v->type == TRIPI_JSON_NULL) continue;
+            if (v->type != TRIPI_JSON_STRING || !v->v.str.s || tripi_json_str_has_nul(v)) {
+                cache_set_err(err, err_cap, "doc_rev must be a string without embedded NUL bytes");
+                return -1;
+            }
+            if (v->v.str.len > TRIPI_MKKV_CACHE_DOC_REV_MAX_LEN ||
+                !tripi_mkkv_cache_doc_rev_valid(v->v.str.s)) {
+                cache_set_err(err, err_cap, "invalid doc_rev format");
+                return -1;
+            }
+            memcpy(tmp.doc_rev, v->v.str.s, v->v.str.len + 1u);
+        } else if (strcmp(k, "compatible_prefix_sha256") == 0) {
+            if (seen_prefix) {
+                cache_set_err(err, err_cap, "duplicate key 'compatible_prefix_sha256'");
+                return -1;
+            }
+            seen_prefix = true;
+            if (v->type == TRIPI_JSON_NULL) continue;
+            if (v->type != TRIPI_JSON_STRING || !v->v.str.s || tripi_json_str_has_nul(v)) {
+                cache_set_err(err, err_cap, "compatible_prefix_sha256 must be a string without NUL bytes");
+                return -1;
+            }
+            if (v->v.str.len != TRIPI_MKKV_CACHE_SHA256_HEX_LEN ||
+                !tripi_mkkv_cache_sha256_valid(v->v.str.s)) {
+                cache_set_err(err, err_cap, "compatible_prefix_sha256 must be 64 lowercase hex chars");
+                return -1;
+            }
+            memcpy(tmp.compatible_prefix_sha256, v->v.str.s, TRIPI_MKKV_CACHE_SHA256_HEX_LEN + 1u);
+        } else if (strcmp(k, "provenance_trust") == 0) {
+            if (seen_trust) {
+                cache_set_err(err, err_cap, "duplicate key 'provenance_trust'");
+                return -1;
+            }
+            seen_trust = true;
+            if (v->type != TRIPI_JSON_NULL) {
+                cache_set_err(err, err_cap, "client upload cannot specify provenance_trust");
+                return -1;
+            }
+        } else if (strcmp(k, "ctx_compat_sha256") == 0) {
+            if (seen_ctx) {
+                cache_set_err(err, err_cap, "duplicate key 'ctx_compat_sha256'");
+                return -1;
+            }
+            seen_ctx = true;
+            if (v->type != TRIPI_JSON_NULL) {
+                cache_set_err(err, err_cap, "client upload cannot specify ctx_compat_sha256");
+                return -1;
+            }
+        }
+    }
+
+    tmp.provenance_trust = TRIPI_MKKV_PROV_CLIENT_UNTRUSTED;
+    tmp.ctx_compat_sha256[0] = '\0';
+    *out_meta = tmp;
+    return 0;
+}
+
+typedef struct {
+    char  *buf;
+    size_t cap;
+    size_t pos;
+    bool   overflow;
+} MkkvJsonWriter;
+
+static void jw_raw(MkkvJsonWriter *w, const char *s, size_t n) {
+    if (w->cap > 0u && w->pos < w->cap - 1u) {
+        size_t avail = (w->cap - 1u) - w->pos;
+        size_t copy = n < avail ? n : avail;
+        if (copy > 0u) memcpy(w->buf + w->pos, s, copy);
+        if (copy < n) w->overflow = true;
+    } else if (n > 0u) {
+        w->overflow = true;
+    }
+    w->pos += n;
+}
+
+static void jw_puts(MkkvJsonWriter *w, const char *s) {
+    jw_raw(w, s, strlen(s));
+}
+
+static void jw_putc(MkkvJsonWriter *w, char c) {
+    jw_raw(w, &c, 1u);
+}
+
+static void jw_cstr(MkkvJsonWriter *w, const char *s) {
+    jw_putc(w, '"');
+    if (s) {
+        for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+            unsigned char c = *p;
+            if (c == '"')       jw_puts(w, "\\\"");
+            else if (c == '\\') jw_puts(w, "\\\\");
+            else if (c == '\b') jw_puts(w, "\\b");
+            else if (c == '\f') jw_puts(w, "\\f");
+            else if (c == '\n') jw_puts(w, "\\n");
+            else if (c == '\r') jw_puts(w, "\\r");
+            else if (c == '\t') jw_puts(w, "\\t");
+            else if (c < 0x20u) {
+                char u[8];
+                int n = snprintf(u, sizeof(u), "\\u%04x", (unsigned)c);
+                if (n > 0) jw_raw(w, u, (size_t)n);
+            } else {
+                jw_putc(w, (char)c);
+            }
+        }
+    }
+    jw_putc(w, '"');
+}
+
+static void jw_printf(MkkvJsonWriter *w, const char *fmt, ...) {
+    char tmp[128];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        size_t len = (size_t)n;
+        if (len >= sizeof(tmp)) len = sizeof(tmp) - 1u;
+        jw_raw(w, tmp, len);
+    }
+}
+
+static bool entry_eligible_for_doc_index(const TriPiMkkvCacheEntry *e) {
+    return e != NULL &&
+           e->provenance.provenance_trust == TRIPI_MKKV_PROV_SERVER_VERIFIED &&
+           e->provenance.doc_id[0] != '\0' &&
+           e->provenance.ctx_compat_sha256[0] != '\0' &&
+           e->provenance.compatible_prefix_sha256[0] != '\0';
+}
+
+int tripi_mkkv_cache_format_meta_json(const TriPiMkkvCacheEntry *entry,
+                                      bool wrap_object,
+                                      char *out_buf,
+                                      size_t out_cap,
+                                      size_t *out_len) {
+    if (out_len) *out_len = 0u;
+    if (out_buf && out_cap > 0u) out_buf[0] = '\0';
+    if (!entry) return -1;
+
+    TriPiMkkvPageSummary sum;
+    memset(&sum, 0, sizeof(sum));
+    sum.version          = entry->mkkv_version;
+    sum.is_mixed_v2      = entry->is_mixed_v2;
+    sum.scope_id         = entry->scope_id;
+    sum.has_local        = entry->has_local;
+    sum.is_uniform_quant = entry->is_uniform_quant;
+    sum.uniform_quant    = entry->page_quant;
+    sum.quant_mask       = entry->quant_mask;
+    sum.n_kv_heads       = entry->n_kv_heads;
+    sum.n_layers         = entry->n_layers;
+    sum.n_tokens         = entry->n_tokens;
+    sum.layer_mask       = entry->layer_mask;
+
+    MkkvJsonWriter w = { out_buf, out_cap, 0u, false };
+    if (wrap_object) {
+        jw_putc(&w, '{');
+        jw_puts(&w, "\"page_handle\":");
+        jw_cstr(&w, entry->handle);
+        jw_puts(&w, ",\"sha256\":");
+        jw_cstr(&w, entry->content_sha256);
+        jw_printf(&w, ",\"bytes\":%zu,\"n_tokens\":%u,\"has_local\":%s,",
+                  entry->len, (unsigned)entry->n_tokens, entry->has_local ? "true" : "false");
+    }
+
+    jw_printf(&w, "\"mkkv_version\":%u,\"scope_id\":%u,\"scope\":",
+              (unsigned)entry->mkkv_version, (unsigned)entry->scope_id);
+    jw_cstr(&w, tripi_mkkv_scope_name(entry->scope_id));
+    jw_puts(&w, ",\"quant\":");
+    jw_cstr(&w, tripi_mkkv_summary_quant_label(&sum));
+    jw_printf(&w, ",\"quant_mask\":%u,\"n_layers\":%u,\"layer_mask\":%llu",
+              (unsigned)entry->quant_mask,
+              (unsigned)entry->n_layers,
+              (unsigned long long)entry->layer_mask);
+    jw_puts(&w, ",\"provenance_trust\":");
+    jw_cstr(&w, tripi_mkkv_provenance_trust_name(entry->provenance.provenance_trust));
+    jw_printf(&w, ",\"auto_routable\":%s,\"pos_policy\":",
+              entry_eligible_for_doc_index(entry) ? "true" : "false");
+    jw_cstr(&w, tripi_mkkv_pos_policy_name(entry->provenance.pos_policy));
+    jw_printf(&w, ",\"pos_offset\":%d", entry->provenance.pos_offset);
+
+    if (entry->provenance.model_fp[0]) {
+        jw_puts(&w, ",\"model_fp\":");
+        jw_cstr(&w, entry->provenance.model_fp);
+    }
+    if (entry->provenance.doc_id[0]) {
+        jw_puts(&w, ",\"doc_id\":");
+        jw_cstr(&w, entry->provenance.doc_id);
+    }
+    if (entry->provenance.doc_rev[0]) {
+        jw_puts(&w, ",\"doc_rev\":");
+        jw_cstr(&w, entry->provenance.doc_rev);
+    }
+    if (entry->provenance.compatible_prefix_sha256[0]) {
+        jw_puts(&w, ",\"compatible_prefix_sha256\":");
+        jw_cstr(&w, entry->provenance.compatible_prefix_sha256);
+    }
+    if (entry->provenance.ctx_compat_sha256[0]) {
+        jw_puts(&w, ",\"ctx_compat_sha256\":");
+        jw_cstr(&w, entry->provenance.ctx_compat_sha256);
+    }
+    if (wrap_object) jw_putc(&w, '}');
+
+    if (out_buf && out_cap > 0u) {
+        size_t nul_pos = (w.pos < out_cap) ? w.pos : (out_cap - 1u);
+        out_buf[nul_pos] = '\0';
+    }
+    if (out_len) *out_len = w.pos;
+    if (!out_buf || out_cap == 0u || w.overflow) return -1;
+    return 0;
+}
+
+/* ============================================================================
+ * Internal Secondary Index (Open-Addressed Hash Table w/ Backward-Shift Delete)
+ * ============================================================================ */
+
+static uint64_t fnv1a_mix_str(uint64_t h, const char *s) {
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h ^= (uint64_t)(*p);
+        h *= 1099511628211ULL;
+    }
+    h ^= 0xFFULL;
+    h *= 1099511628211ULL;
+    return h;
+}
+
+static uint64_t doc_idx_hash_key(const char *tenant_id,
+                                 const char *doc_id,
+                                 const char *ctx_compat_sha256,
+                                 const char *compatible_prefix_sha256) {
+    uint64_t h = 14695981039346656037ULL;
+    h = fnv1a_mix_str(h, tenant_id);
+    h = fnv1a_mix_str(h, doc_id);
+    h = fnv1a_mix_str(h, ctx_compat_sha256);
+    h = fnv1a_mix_str(h, compatible_prefix_sha256);
+    return h;
+}
+
+static uint64_t doc_idx_entry_hash(const TriPiMkkvCacheEntry *e) {
+    return doc_idx_hash_key(e->tenant_id,
+                            e->provenance.doc_id,
+                            e->provenance.ctx_compat_sha256,
+                            e->provenance.compatible_prefix_sha256);
+}
+
+static bool doc_idx_matches(const TriPiMkkvCacheEntry *e,
+                            const char *tenant_id,
+                            const char *doc_id,
+                            const char *ctx_compat_sha256,
+                            const char *compatible_prefix_sha256) {
+    return e != NULL &&
+           e->in_cache &&
+           e->in_doc_index &&
+           e->provenance.provenance_trust == TRIPI_MKKV_PROV_SERVER_VERIFIED &&
+           strcmp(e->tenant_id, tenant_id) == 0 &&
+           strcmp(e->provenance.doc_id, doc_id) == 0 &&
+           strcmp(e->provenance.ctx_compat_sha256, ctx_compat_sha256) == 0 &&
+           strcmp(e->provenance.compatible_prefix_sha256, compatible_prefix_sha256) == 0;
+}
+
+static TriPiMkkvCacheEntry *doc_idx_find_locked(const TriPiMkkvCache *c,
+                                                const char *tenant_id,
+                                                const char *doc_id,
+                                                const char *ctx_compat_sha256,
+                                                const char *compatible_prefix_sha256) {
+    if (!c || !c->doc_idx || c->doc_idx_cap == 0u || c->doc_idx_count == 0u) return NULL;
+    size_t mask = c->doc_idx_cap - 1u;
+    size_t idx = (size_t)(doc_idx_hash_key(tenant_id, doc_id, ctx_compat_sha256,
+                                           compatible_prefix_sha256) & mask);
+    for (size_t step = 0; step < c->doc_idx_cap; step++) {
+        TriPiMkkvCacheEntry *e = c->doc_idx[idx];
+        if (!e) return NULL;
+        if (doc_idx_matches(e, tenant_id, doc_id, ctx_compat_sha256, compatible_prefix_sha256)) {
+            return e;
+        }
+        idx = (idx + 1u) & mask;
+    }
+    return NULL;
+}
+
+static void doc_idx_insert_locked(TriPiMkkvCache *c, TriPiMkkvCacheEntry *e) {
+    if (!c || !c->doc_idx || !entry_eligible_for_doc_index(e) || e->in_doc_index) return;
+    size_t mask = c->doc_idx_cap - 1u;
+    size_t idx = (size_t)(doc_idx_entry_hash(e) & mask);
+    for (size_t step = 0; step < c->doc_idx_cap; step++) {
+        if (!c->doc_idx[idx]) {
+            c->doc_idx[idx] = e;
+            e->in_doc_index = true;
+            c->doc_idx_count++;
+            return;
+        }
+        idx = (idx + 1u) & mask;
+    }
+}
+
+static void doc_idx_remove_locked(TriPiMkkvCache *c, TriPiMkkvCacheEntry *e) {
+    if (!c || !c->doc_idx || !e || !e->in_doc_index) return;
+    size_t mask = c->doc_idx_cap - 1u;
+    size_t idx = (size_t)(doc_idx_entry_hash(e) & mask);
+    size_t found = c->doc_idx_cap;
+    for (size_t step = 0; step < c->doc_idx_cap; step++) {
+        if (!c->doc_idx[idx]) break;
+        if (c->doc_idx[idx] == e) {
+            found = idx;
+            break;
+        }
+        idx = (idx + 1u) & mask;
+    }
+    e->in_doc_index = false;
+    if (found == c->doc_idx_cap) return;
+    if (c->doc_idx_count > 0u) c->doc_idx_count--;
+
+    size_t hole = found;
+    size_t cur = (hole + 1u) & mask;
+    while (c->doc_idx[cur] != NULL) {
+        size_t home = (size_t)(doc_idx_entry_hash(c->doc_idx[cur]) & mask);
+        size_t dist_cur  = (cur - home) & mask;
+        size_t dist_hole = (hole - home) & mask;
+        if (dist_hole < dist_cur) {
+            c->doc_idx[hole] = c->doc_idx[cur];
+            hole = cur;
+        }
+        cur = (cur + 1u) & mask;
+    }
+    c->doc_idx[hole] = NULL;
+}
+
+/* ============================================================================
+ * Internal Cache Entry & Slot Helpers
+ * ============================================================================ */
+
 static void entry_free(TriPiMkkvCacheEntry *e) {
     if (!e) return;
     free(e->blob);
     free(e);
 }
 
-static bool tenant_valid(const char *tenant_id) {
-    if (!tenant_id || !tenant_id[0]) return false;
-    return strlen(tenant_id) <= TRIPI_MKKV_CACHE_TENANT_MAX_LEN;
+static void entry_free_list(TriPiMkkvCacheEntry *head) {
+    while (head) {
+        TriPiMkkvCacheEntry *next = head->free_next;
+        head->free_next = NULL;
+        entry_free(head);
+        head = next;
+    }
+}
+
+static bool provenance_equal(const TriPiMkkvProvenance *a, const TriPiMkkvProvenance *b) {
+    return a->provenance_trust == b->provenance_trust &&
+           a->pos_policy       == b->pos_policy &&
+           a->pos_offset       == b->pos_offset &&
+           strcmp(a->model_fp, b->model_fp) == 0 &&
+           strcmp(a->doc_id, b->doc_id) == 0 &&
+           strcmp(a->doc_rev, b->doc_rev) == 0 &&
+           strcmp(a->compatible_prefix_sha256, b->compatible_prefix_sha256) == 0 &&
+           strcmp(a->ctx_compat_sha256, b->ctx_compat_sha256) == 0;
 }
 
 static int find_slot_locked(const TriPiMkkvCache *c, const char *tenant_id, const char *handle) {
@@ -58,7 +1207,25 @@ static int find_slot_locked(const TriPiMkkvCache *c, const char *tenant_id, cons
     return -1;
 }
 
-static void evict_one_lru_locked(TriPiMkkvCache *c) {
+/* Single authoritative unlink path for primary slots AND secondary index.
+ * Unreferenced entries are pushed onto *free_head for lock-free deallocation;
+ * referenced entries remain safely readable until their final release(). */
+static void unlink_slot_locked(TriPiMkkvCache *c, size_t slot_idx,
+                               TriPiMkkvCacheEntry **free_head) {
+    TriPiMkkvCacheEntry *e = c->slots[slot_idx];
+    if (!e) return;
+    doc_idx_remove_locked(c, e);
+    c->slots[slot_idx] = NULL;
+    e->in_cache = false;
+    c->used_bytes -= e->len;
+    c->n_entries--;
+    if (e->refcount == 0) {
+        e->free_next = *free_head;
+        *free_head = e;
+    }
+}
+
+static bool evict_one_lru_locked(TriPiMkkvCache *c, TriPiMkkvCacheEntry **free_head) {
     int best = -1;
     uint64_t best_seq = UINT64_MAX;
     for (size_t i = 0; i < c->slot_cap; i++) {
@@ -69,23 +1236,42 @@ static void evict_one_lru_locked(TriPiMkkvCache *c) {
             best = (int)i;
         }
     }
-    if (best < 0) return;
-    TriPiMkkvCacheEntry *victim = c->slots[best];
-    c->slots[best] = NULL;
-    victim->in_cache = false;
-    c->used_bytes -= victim->len;
-    c->n_entries--;
+    if (best < 0) return false;
+    unlink_slot_locked(c, (size_t)best, free_head);
     c->evictions++;
-    entry_free(victim);
+    return true;
 }
 
+static size_t next_pow2_min16(size_t v) {
+    size_t cap = 16u;
+    while (cap < v && cap <= (SIZE_MAX >> 1)) cap <<= 1;
+    return cap;
+}
+
+static void cache_final_free(TriPiMkkvCache *cache) {
+    free(cache->slots);
+    free(cache->doc_idx);
+    pthread_mutex_destroy(&cache->mu);
+    free(cache);
+}
+
+/* ============================================================================
+ * Public Cache Lifecycle & Operations
+ * ============================================================================ */
+
 TriPiMkkvCache *tripi_mkkv_cache_create(size_t max_bytes, size_t max_entries) {
-    if (max_bytes == 0) max_bytes = TRIPI_MKKV_CACHE_DEFAULT_MAX_BYTES;
-    if (max_entries == 0) max_entries = TRIPI_MKKV_CACHE_DEFAULT_MAX_ENTRIES;
+    if (max_bytes == 0u) max_bytes = TRIPI_MKKV_CACHE_DEFAULT_MAX_BYTES;
+    if (max_entries == 0u) max_entries = TRIPI_MKKV_CACHE_DEFAULT_MAX_ENTRIES;
+    if (max_entries > (SIZE_MAX / 4u)) return NULL;
+
     TriPiMkkvCache *c = (TriPiMkkvCache *)calloc(1, sizeof(TriPiMkkvCache));
     if (!c) return NULL;
     c->slots = (TriPiMkkvCacheEntry **)calloc(max_entries, sizeof(TriPiMkkvCacheEntry *));
-    if (!c->slots) {
+    size_t idx_cap = next_pow2_min16(max_entries * 2u);
+    c->doc_idx = (TriPiMkkvCacheEntry **)calloc(idx_cap, sizeof(TriPiMkkvCacheEntry *));
+    if (!c->slots || !c->doc_idx) {
+        free(c->slots);
+        free(c->doc_idx);
         free(c);
         return NULL;
     }
@@ -93,39 +1279,128 @@ TriPiMkkvCache *tripi_mkkv_cache_create(size_t max_bytes, size_t max_entries) {
     c->max_bytes   = max_bytes;
     c->max_entries = max_entries;
     c->slot_cap    = max_entries;
+    c->doc_idx_cap = idx_cap;
     return c;
 }
 
 void tripi_mkkv_cache_destroy(TriPiMkkvCache *cache) {
     if (!cache) return;
+    TriPiMkkvCacheEntry *to_free = NULL;
+    bool free_cache = false;
+
     pthread_mutex_lock(&cache->mu);
+    if (cache->destroying) {
+        pthread_mutex_unlock(&cache->mu);
+        return;
+    }
+    cache->destroying = true;
+    cache->active_model_fp[0] = '\0';
     for (size_t i = 0; i < cache->slot_cap; i++) {
         if (cache->slots[i]) {
-            entry_free(cache->slots[i]);
-            cache->slots[i] = NULL;
+            unlink_slot_locked(cache, i, &to_free);
         }
     }
-    free(cache->slots);
-    cache->slots = NULL;
-    cache->n_entries = 0;
-    cache->used_bytes = 0;
+    free_cache = (cache->active_refs == 0u);
     pthread_mutex_unlock(&cache->mu);
-    pthread_mutex_destroy(&cache->mu);
-    free(cache);
+
+    entry_free_list(to_free);
+    if (free_cache) {
+        cache_final_free(cache);
+    }
 }
 
-int tripi_mkkv_cache_put(TriPiMkkvCache *cache,
-                         const char *tenant_id,
-                         const char *handle,
-                         const uint8_t *blob,
-                         size_t len,
-                         uint32_t n_tokens,
-                         bool has_local) {
-    if (!cache || !blob || len == 0 || n_tokens == 0) return TRIPI_MKKV_CACHE_ERR_INVALID;
+size_t tripi_mkkv_cache_active_refs(TriPiMkkvCache *cache) {
+    if (!cache) return 0u;
+    pthread_mutex_lock(&cache->mu);
+    size_t n = cache->active_refs;
+    pthread_mutex_unlock(&cache->mu);
+    return n;
+}
+
+static int normalize_and_validate_meta(const TriPiMkkvPutMeta *meta,
+                                       bool page_has_local,
+                                       TriPiMkkvProvenance *out) {
+    tripi_mkkv_put_meta_init(out);
+    if (!meta) return 0;
+
+    if (!trust_enum_valid(meta->provenance_trust)) return -1;
+    if (!pos_policy_valid(meta->pos_policy)) return -1;
+    if (meta->pos_offset < 0) return -1;
+    if (meta->pos_policy == TRIPI_MKKV_POS_ZERO_OFFSET_EXACT && meta->pos_offset != 0) {
+        return -1;
+    }
+    /* Local sliding-window layers cannot be RoPE-rebased to a nonzero offset. */
+    if (page_has_local &&
+        (meta->pos_offset > 0 || meta->pos_policy == TRIPI_MKKV_POS_GLOBAL_ROPE_REBASED)) {
+        return -1;
+    }
+
+    size_t mlen = bounded_strlen(meta->model_fp, TRIPI_MKKV_CACHE_MODEL_ID_MAX_LEN);
+    size_t dlen = bounded_strlen(meta->doc_id, TRIPI_MKKV_CACHE_DOC_ID_MAX_LEN);
+    size_t rlen = bounded_strlen(meta->doc_rev, TRIPI_MKKV_CACHE_DOC_REV_MAX_LEN);
+    size_t plen = bounded_strlen(meta->compatible_prefix_sha256, TRIPI_MKKV_CACHE_SHA256_HEX_LEN);
+    size_t clen = bounded_strlen(meta->ctx_compat_sha256, TRIPI_MKKV_CACHE_SHA256_HEX_LEN);
+
+    if (mlen > TRIPI_MKKV_CACHE_MODEL_ID_MAX_LEN) return -1;
+    if (dlen > TRIPI_MKKV_CACHE_DOC_ID_MAX_LEN) return -1;
+    if (rlen > TRIPI_MKKV_CACHE_DOC_REV_MAX_LEN) return -1;
+    if (plen > TRIPI_MKKV_CACHE_SHA256_HEX_LEN) return -1;
+    if (clen > TRIPI_MKKV_CACHE_SHA256_HEX_LEN) return -1;
+
+    if (mlen > 0u && !tripi_mkkv_cache_model_fp_valid(meta->model_fp)) return -1;
+    if (dlen > 0u && !tripi_mkkv_cache_doc_id_valid(meta->doc_id)) return -1;
+    if (rlen > 0u && !tripi_mkkv_cache_doc_rev_valid(meta->doc_rev)) return -1;
+    if (plen > 0u && !tripi_mkkv_cache_sha256_valid(meta->compatible_prefix_sha256)) return -1;
+    if (clen > 0u && !tripi_mkkv_cache_sha256_valid(meta->ctx_compat_sha256)) return -1;
+
+    if (meta->provenance_trust == TRIPI_MKKV_PROV_SERVER_VERIFIED) {
+        if (mlen == 0u ||
+            plen != TRIPI_MKKV_CACHE_SHA256_HEX_LEN ||
+            clen != TRIPI_MKKV_CACHE_SHA256_HEX_LEN) {
+            return -1;
+        }
+    }
+
+    out->provenance_trust = meta->provenance_trust;
+    out->pos_policy       = meta->pos_policy;
+    out->pos_offset       = meta->pos_offset;
+    if (mlen > 0u) memcpy(out->model_fp, meta->model_fp, mlen + 1u);
+    if (dlen > 0u) memcpy(out->doc_id, meta->doc_id, dlen + 1u);
+    if (rlen > 0u) memcpy(out->doc_rev, meta->doc_rev, rlen + 1u);
+    if (plen > 0u) memcpy(out->compatible_prefix_sha256, meta->compatible_prefix_sha256, plen + 1u);
+    if (clen > 0u) memcpy(out->ctx_compat_sha256, meta->ctx_compat_sha256, clen + 1u);
+    return 0;
+}
+
+int tripi_mkkv_cache_put_ex(TriPiMkkvCache *cache,
+                            const char *tenant_id,
+                            const char *handle,
+                            const uint8_t *blob,
+                            size_t len,
+                            const TriPiMkkvPutMeta *meta) {
+    if (!cache || !blob || len == 0u) return TRIPI_MKKV_CACHE_ERR_INVALID;
     if (!tenant_valid(tenant_id) || !tripi_mkkv_cache_handle_valid(handle)) {
         return TRIPI_MKKV_CACHE_ERR_INVALID;
     }
-    if (len > cache->max_bytes) return TRIPI_MKKV_CACHE_ERR_FULL;
+
+    /* Strictly parse & validate MKKV binary bytes: derive scope, quant, layer mask,
+     * has_local, and token count exclusively from validated bytes (never caller claims). */
+    TriPiMkkvParsed mp;
+    char merr[128] = {0};
+    if (tripi_mkkv_parse(blob, len, &mp, merr, sizeof(merr)) != 0 ||
+        tripi_mkkv_validate_numeric(&mp, merr, sizeof(merr)) != 0) {
+        return TRIPI_MKKV_CACHE_ERR_INVALID;
+    }
+    TriPiMkkvPageSummary sum;
+    tripi_mkkv_summarize_parsed(&mp, &sum);
+    if (sum.n_tokens == 0u || sum.n_layers == 0u) {
+        return TRIPI_MKKV_CACHE_ERR_INVALID;
+    }
+
+    TriPiMkkvProvenance norm_prov;
+    if (normalize_and_validate_meta(meta, sum.has_local, &norm_prov) != 0) {
+        return TRIPI_MKKV_CACHE_ERR_INVALID;
+    }
 
     char digest[TRIPI_SHA256_HEX];
     tripi_sha256_bytes_hex(blob, len, digest);
@@ -138,6 +1413,32 @@ int tripi_mkkv_cache_put(TriPiMkkvCache *cache,
         }
     }
 
+    /* Oversized valid MKKV blob: still report CONFLICT if stale model_fp, handle, or verified
+     * secondary key is already bound, else FULL. */
+    if (len > cache->max_bytes) {
+        pthread_mutex_lock(&cache->mu);
+        if (cache->destroying) {
+            pthread_mutex_unlock(&cache->mu);
+            return TRIPI_MKKV_CACHE_ERR_INVALID;
+        }
+        bool conflict = (cache->active_model_fp[0] != '\0' &&
+                         norm_prov.model_fp[0] != '\0' &&
+                         strcmp(norm_prov.model_fp, cache->active_model_fp) != 0);
+        if (!conflict) {
+            conflict = (find_slot_locked(cache, tenant_id, handle) >= 0);
+        }
+        if (!conflict &&
+            norm_prov.provenance_trust == TRIPI_MKKV_PROV_SERVER_VERIFIED &&
+            norm_prov.doc_id[0] != '\0' &&
+            doc_idx_find_locked(cache, tenant_id, norm_prov.doc_id,
+                                norm_prov.ctx_compat_sha256,
+                                norm_prov.compatible_prefix_sha256) != NULL) {
+            conflict = true;
+        }
+        pthread_mutex_unlock(&cache->mu);
+        return conflict ? TRIPI_MKKV_CACHE_ERR_CONFLICT : TRIPI_MKKV_CACHE_ERR_FULL;
+    }
+
     TriPiMkkvCacheEntry *ne = (TriPiMkkvCacheEntry *)calloc(1, sizeof(TriPiMkkvCacheEntry));
     if (!ne) return TRIPI_MKKV_CACHE_ERR_OOM;
     ne->blob = (uint8_t *)malloc(len);
@@ -146,35 +1447,82 @@ int tripi_mkkv_cache_put(TriPiMkkvCache *cache,
         return TRIPI_MKKV_CACHE_ERR_OOM;
     }
     memcpy(ne->blob, blob, len);
-    strncpy(ne->tenant_id, tenant_id, sizeof(ne->tenant_id) - 1);
-    strncpy(ne->handle, handle, sizeof(ne->handle) - 1);
+    strncpy(ne->tenant_id, tenant_id, sizeof(ne->tenant_id) - 1u);
+    strncpy(ne->handle, handle, sizeof(ne->handle) - 1u);
     memcpy(ne->content_sha256, digest, sizeof(ne->content_sha256));
-    ne->len       = len;
-    ne->n_tokens  = n_tokens;
-    ne->has_local = has_local;
-    ne->refcount  = 0;
-    ne->in_cache  = true;
+    ne->len              = len;
+    ne->n_tokens         = sum.n_tokens;
+    ne->has_local        = sum.has_local;
+    ne->mkkv_version     = sum.version;
+    ne->is_mixed_v2      = sum.is_mixed_v2;
+    ne->scope_id         = sum.scope_id;
+    ne->page_quant       = sum.uniform_quant;
+    ne->is_uniform_quant = sum.is_uniform_quant;
+    ne->quant_mask       = sum.quant_mask;
+    ne->n_kv_heads       = sum.n_kv_heads;
+    ne->n_layers         = sum.n_layers;
+    ne->layer_mask       = sum.layer_mask;
+    ne->provenance       = norm_prov;
+    ne->refcount         = 0;
+    ne->in_cache         = true;
+    ne->in_doc_index     = false;
+    ne->free_next        = NULL;
+
+    TriPiMkkvCacheEntry *evicted_list = NULL;
 
     pthread_mutex_lock(&cache->mu);
+    if (cache->destroying) {
+        pthread_mutex_unlock(&cache->mu);
+        entry_free(ne);
+        return TRIPI_MKKV_CACHE_ERR_INVALID;
+    }
+
+    /* Inherit active cache model_fp when caller did not tag one explicitly; reject
+     * stale captures tagged with an older model_fp after an active model switch. */
+    if (cache->active_model_fp[0] != '\0') {
+        if (ne->provenance.model_fp[0] == '\0') {
+            memcpy(ne->provenance.model_fp, cache->active_model_fp,
+                   sizeof(ne->provenance.model_fp));
+        } else if (strcmp(ne->provenance.model_fp, cache->active_model_fp) != 0) {
+            pthread_mutex_unlock(&cache->mu);
+            entry_free(ne);
+            return TRIPI_MKKV_CACHE_ERR_CONFLICT;
+        }
+    }
+
+    /* 1. Existing (tenant_id, handle): identical bytes + identical metadata -> idempotent;
+     *    different bytes OR conflicting metadata -> CONFLICT (original untouched). */
     int existing = find_slot_locked(cache, tenant_id, handle);
     if (existing >= 0) {
         TriPiMkkvCacheEntry *old = cache->slots[existing];
         if (old->len == len &&
             strcmp(old->content_sha256, digest) == 0 &&
-            memcmp(old->blob, blob, len) == 0) {
-            /* Idempotent re-PUT of identical immutable content */
+            memcmp(old->blob, blob, len) == 0 &&
+            provenance_equal(&old->provenance, &ne->provenance)) {
             old->lru_seq = ++cache->lru_clock;
             pthread_mutex_unlock(&cache->mu);
             entry_free(ne);
             return TRIPI_MKKV_CACHE_OK;
         }
-        /* Immutable handle conflict: preserve existing entry untouched */
         pthread_mutex_unlock(&cache->mu);
         entry_free(ne);
         return TRIPI_MKKV_CACHE_ERR_CONFLICT;
     }
 
-    /* Check reclaimable unlocked capacity BEFORE committing any eviction (Codex R19-P2-01). */
+    /* 2. Secondary index uniqueness for SERVER_VERIFIED auto-routable entries:
+     *    conflicting registration for the same (tenant, doc_id, ctx_compat, prefix) -> CONFLICT. */
+    if (entry_eligible_for_doc_index(ne)) {
+        TriPiMkkvCacheEntry *dup = doc_idx_find_locked(
+            cache, ne->tenant_id, ne->provenance.doc_id,
+            ne->provenance.ctx_compat_sha256, ne->provenance.compatible_prefix_sha256);
+        if (dup != NULL) {
+            pthread_mutex_unlock(&cache->mu);
+            entry_free(ne);
+            return TRIPI_MKKV_CACHE_ERR_CONFLICT;
+        }
+    }
+
+    /* 3. Check reclaimable unlocked capacity BEFORE committing any eviction (Codex R19-P2-01). */
     size_t pinned_entries = 0;
     size_t pinned_bytes = 0;
     for (size_t i = 0; i < cache->slot_cap; i++) {
@@ -194,10 +1542,9 @@ int tripi_mkkv_cache_put(TriPiMkkvCache *cache,
 
     while (cache->n_entries >= cache->max_entries ||
            cache->used_bytes + len > cache->max_bytes) {
-        size_t before = cache->n_entries;
-        evict_one_lru_locked(cache);
-        if (cache->n_entries == before) {
+        if (!evict_one_lru_locked(cache, &evicted_list)) {
             pthread_mutex_unlock(&cache->mu);
+            entry_free_list(evicted_list);
             entry_free(ne);
             return TRIPI_MKKV_CACHE_ERR_FULL;
         }
@@ -212,15 +1559,34 @@ int tripi_mkkv_cache_put(TriPiMkkvCache *cache,
     }
     if (free_idx < 0) {
         pthread_mutex_unlock(&cache->mu);
+        entry_free_list(evicted_list);
         entry_free(ne);
         return TRIPI_MKKV_CACHE_ERR_FULL;
     }
+
     ne->lru_seq = ++cache->lru_clock;
     cache->slots[free_idx] = ne;
     cache->used_bytes += len;
     cache->n_entries++;
+    if (entry_eligible_for_doc_index(ne)) {
+        doc_idx_insert_locked(cache, ne);
+    }
     pthread_mutex_unlock(&cache->mu);
+
+    entry_free_list(evicted_list);
     return TRIPI_MKKV_CACHE_OK;
+}
+
+int tripi_mkkv_cache_put(TriPiMkkvCache *cache,
+                         const char *tenant_id,
+                         const char *handle,
+                         const uint8_t *blob,
+                         size_t len,
+                         uint32_t n_tokens,
+                         bool has_local) {
+    (void)has_local;
+    if (n_tokens == 0u) return TRIPI_MKKV_CACHE_ERR_INVALID;
+    return tripi_mkkv_cache_put_ex(cache, tenant_id, handle, blob, len, NULL);
 }
 
 TriPiMkkvCacheEntry *tripi_mkkv_cache_get_ref(TriPiMkkvCache *cache,
@@ -230,6 +1596,10 @@ TriPiMkkvCacheEntry *tripi_mkkv_cache_get_ref(TriPiMkkvCache *cache,
         return NULL;
     }
     pthread_mutex_lock(&cache->mu);
+    if (cache->destroying) {
+        pthread_mutex_unlock(&cache->mu);
+        return NULL;
+    }
     int idx = find_slot_locked(cache, tenant_id, handle);
     if (idx < 0) {
         cache->misses++;
@@ -239,21 +1609,64 @@ TriPiMkkvCacheEntry *tripi_mkkv_cache_get_ref(TriPiMkkvCache *cache,
     TriPiMkkvCacheEntry *e = cache->slots[idx];
     e->lru_seq = ++cache->lru_clock;
     e->refcount++;
+    cache->active_refs++;
     cache->hits++;
+    pthread_mutex_unlock(&cache->mu);
+    return e;
+}
+
+TriPiMkkvPageRef *tripi_mkkv_cache_lookup_auto_by_doc(TriPiMkkvCache *cache,
+                                                      const char *tenant_id,
+                                                      const char *doc_id,
+                                                      const char *ctx_compat_sha256,
+                                                      const char *compatible_prefix_sha256) {
+    if (!cache || !tenant_valid(tenant_id) ||
+        !tripi_mkkv_cache_doc_id_valid(doc_id) ||
+        !tripi_mkkv_cache_sha256_valid(ctx_compat_sha256) ||
+        !tripi_mkkv_cache_sha256_valid(compatible_prefix_sha256)) {
+        return NULL;
+    }
+    pthread_mutex_lock(&cache->mu);
+    if (cache->destroying) {
+        pthread_mutex_unlock(&cache->mu);
+        return NULL;
+    }
+    TriPiMkkvCacheEntry *e = doc_idx_find_locked(
+        cache, tenant_id, doc_id, ctx_compat_sha256, compatible_prefix_sha256);
+    if (!e || !e->in_cache ||
+        e->provenance.provenance_trust != TRIPI_MKKV_PROV_SERVER_VERIFIED) {
+        cache->auto_misses++;
+        pthread_mutex_unlock(&cache->mu);
+        return NULL;
+    }
+    e->lru_seq = ++cache->lru_clock;
+    e->refcount++;
+    cache->active_refs++;
+    cache->auto_hits++;
     pthread_mutex_unlock(&cache->mu);
     return e;
 }
 
 void tripi_mkkv_cache_release(TriPiMkkvCache *cache, TriPiMkkvCacheEntry *entry) {
     if (!cache || !entry) return;
-    bool should_free = false;
+    bool should_free_entry = false;
+    bool should_free_cache = false;
+
     pthread_mutex_lock(&cache->mu);
-    if (entry->refcount > 0) entry->refcount--;
-    if (entry->refcount == 0 && !entry->in_cache) {
-        should_free = true;
+    if (entry->refcount > 0) {
+        entry->refcount--;
+        if (cache->active_refs > 0u) cache->active_refs--;
+        if (entry->refcount == 0 && !entry->in_cache) {
+            should_free_entry = true;
+        }
+        if (cache->destroying && cache->active_refs == 0u) {
+            should_free_cache = true;
+        }
     }
     pthread_mutex_unlock(&cache->mu);
-    if (should_free) entry_free(entry);
+
+    if (should_free_entry) entry_free(entry);
+    if (should_free_cache) cache_final_free(cache);
 }
 
 bool tripi_mkkv_cache_del(TriPiMkkvCache *cache,
@@ -263,23 +1676,109 @@ bool tripi_mkkv_cache_del(TriPiMkkvCache *cache,
         return false;
     }
     bool found = false;
-    TriPiMkkvCacheEntry *old = NULL;
+    TriPiMkkvCacheEntry *to_free = NULL;
     pthread_mutex_lock(&cache->mu);
-    int idx = find_slot_locked(cache, tenant_id, handle);
-    if (idx >= 0) {
-        found = true;
-        old = cache->slots[idx];
-        cache->slots[idx] = NULL;
-        old->in_cache = false;
-        cache->used_bytes -= old->len;
-        cache->n_entries--;
-        if (old->refcount > 0) {
-            old = NULL; /* freed later on final release */
+    if (!cache->destroying) {
+        int idx = find_slot_locked(cache, tenant_id, handle);
+        if (idx >= 0) {
+            found = true;
+            unlink_slot_locked(cache, (size_t)idx, &to_free);
         }
     }
     pthread_mutex_unlock(&cache->mu);
-    if (old) entry_free(old);
+    entry_free_list(to_free);
     return found;
+}
+
+size_t tripi_mkkv_cache_wipe_tenant(TriPiMkkvCache *cache, const char *tenant_id) {
+    if (!cache || !tenant_valid(tenant_id)) return 0u;
+    size_t removed = 0u;
+    TriPiMkkvCacheEntry *to_free = NULL;
+    pthread_mutex_lock(&cache->mu);
+    if (!cache->destroying) {
+        for (size_t i = 0; i < cache->slot_cap; i++) {
+            TriPiMkkvCacheEntry *e = cache->slots[i];
+            if (e && strcmp(e->tenant_id, tenant_id) == 0) {
+                unlink_slot_locked(cache, i, &to_free);
+                removed++;
+            }
+        }
+    }
+    pthread_mutex_unlock(&cache->mu);
+    entry_free_list(to_free);
+    return removed;
+}
+
+size_t tripi_mkkv_cache_wipe_model(TriPiMkkvCache *cache, const char *model_fp) {
+    if (!cache) return 0u;
+    if (!model_fp || !model_fp[0]) {
+        return tripi_mkkv_cache_clear(cache);
+    }
+    size_t removed = 0u;
+    TriPiMkkvCacheEntry *to_free = NULL;
+    pthread_mutex_lock(&cache->mu);
+    if (!cache->destroying) {
+        for (size_t i = 0; i < cache->slot_cap; i++) {
+            TriPiMkkvCacheEntry *e = cache->slots[i];
+            if (e && strcmp(e->provenance.model_fp, model_fp) == 0) {
+                unlink_slot_locked(cache, i, &to_free);
+                removed++;
+            }
+        }
+        if (strcmp(cache->active_model_fp, model_fp) == 0) {
+            cache->active_model_fp[0] = '\0';
+        }
+    }
+    pthread_mutex_unlock(&cache->mu);
+    entry_free_list(to_free);
+    return removed;
+}
+
+int tripi_mkkv_cache_set_model(TriPiMkkvCache *cache, const char *model_fp, size_t *out_wiped) {
+    if (out_wiped) *out_wiped = 0u;
+    if (!cache) return -1;
+    if (!model_fp || !model_fp[0]) {
+        size_t n = tripi_mkkv_cache_clear(cache);
+        if (out_wiped) *out_wiped = n;
+        return 0;
+    }
+    if (!tripi_mkkv_cache_model_fp_valid(model_fp)) return -1;
+    size_t removed = 0u;
+    TriPiMkkvCacheEntry *to_free = NULL;
+    pthread_mutex_lock(&cache->mu);
+    if (!cache->destroying) {
+        for (size_t i = 0; i < cache->slot_cap; i++) {
+            TriPiMkkvCacheEntry *e = cache->slots[i];
+            if (e && strcmp(e->provenance.model_fp, model_fp) != 0) {
+                unlink_slot_locked(cache, i, &to_free);
+                removed++;
+            }
+        }
+        memcpy(cache->active_model_fp, model_fp, strlen(model_fp) + 1u);
+    }
+    pthread_mutex_unlock(&cache->mu);
+    entry_free_list(to_free);
+    if (out_wiped) *out_wiped = removed;
+    return 0;
+}
+
+size_t tripi_mkkv_cache_clear(TriPiMkkvCache *cache) {
+    if (!cache) return 0u;
+    size_t removed = 0u;
+    TriPiMkkvCacheEntry *to_free = NULL;
+    pthread_mutex_lock(&cache->mu);
+    if (!cache->destroying) {
+        for (size_t i = 0; i < cache->slot_cap; i++) {
+            if (cache->slots[i]) {
+                unlink_slot_locked(cache, i, &to_free);
+                removed++;
+            }
+        }
+        cache->active_model_fp[0] = '\0';
+    }
+    pthread_mutex_unlock(&cache->mu);
+    entry_free_list(to_free);
+    return removed;
 }
 
 void tripi_mkkv_cache_stats(TriPiMkkvCache *cache, TriPiMkkvCacheStats *out) {
@@ -287,10 +1786,14 @@ void tripi_mkkv_cache_stats(TriPiMkkvCache *cache, TriPiMkkvCacheStats *out) {
     memset(out, 0, sizeof(*out));
     if (!cache) return;
     pthread_mutex_lock(&cache->mu);
-    out->entries   = cache->n_entries;
-    out->bytes     = cache->used_bytes;
-    out->hits      = cache->hits;
-    out->misses    = cache->misses;
-    out->evictions = cache->evictions;
+    out->entries           = cache->n_entries;
+    out->bytes             = cache->used_bytes;
+    out->hits              = cache->hits;
+    out->misses            = cache->misses;
+    out->evictions         = cache->evictions;
+    out->doc_index_entries = cache->doc_idx_count;
+    out->active_refs       = cache->active_refs;
+    out->auto_hits         = cache->auto_hits;
+    out->auto_misses       = cache->auto_misses;
     pthread_mutex_unlock(&cache->mu);
 }

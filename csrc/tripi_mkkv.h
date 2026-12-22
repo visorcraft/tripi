@@ -33,6 +33,10 @@ typedef enum {
     TRIPI_MKKV_QUANT_INT4_G32 = 2
 } TriPiMkkvQuant;
 
+#define TRIPI_MKKV_QUANT_MASK_BF16     (1u << TRIPI_MKKV_QUANT_BF16)
+#define TRIPI_MKKV_QUANT_MASK_INT8_G32 (1u << TRIPI_MKKV_QUANT_INT8_G32)
+#define TRIPI_MKKV_QUANT_MASK_INT4_G32 (1u << TRIPI_MKKV_QUANT_INT4_G32)
+
 typedef enum {
     TRIPI_MKKV_SCOPE_FULL_0_23       = 0,
     TRIPI_MKKV_SCOPE_TOP_17_23       = 1,
@@ -61,6 +65,9 @@ typedef struct {
     size_t         v_scales_len;
 } TriPiMkkvLayerView;
 
+/* Frozen TRIPI_ENGINE_1.0 ABI layout (LP64: sizeof == 1944, offsetof(layers) == 24).
+ * Do not insert or reorder fields; derive layer_mask/quant_mask/has_local via
+ * tripi_mkkv_summarize_parsed(). */
 typedef struct {
     uint16_t           version;
     bool               is_mixed_v2;
@@ -72,6 +79,96 @@ typedef struct {
     uint16_t           n_layers;
     TriPiMkkvLayerView layers[TRIPI_MKKV_MAX_LAYERS];
 } TriPiMkkvParsed;
+
+/* Byte-derived summary of a validated MKKV v1/v2 page (never from caller claims). */
+typedef struct {
+    uint16_t       version;
+    bool           is_mixed_v2;
+    uint8_t        scope_id;
+    bool           has_local;
+    bool           is_uniform_quant;
+    TriPiMkkvQuant uniform_quant;
+    uint8_t        quant_mask;
+    uint16_t       n_kv_heads;
+    uint16_t       n_layers;
+    uint32_t       n_tokens;
+    uint64_t       layer_mask;
+} TriPiMkkvPageSummary;
+
+/* Header-inline byte-derived summary & label helpers (no extra DSO exports required). */
+static inline void tripi_mkkv_summarize_parsed(const TriPiMkkvParsed *p,
+                                               TriPiMkkvPageSummary *out) {
+    if (!out) return;
+    out->version          = 0u;
+    out->is_mixed_v2      = false;
+    out->scope_id         = 0u;
+    out->has_local        = false;
+    out->is_uniform_quant = false;
+    out->uniform_quant    = TRIPI_MKKV_QUANT_BF16;
+    out->quant_mask       = 0u;
+    out->n_kv_heads       = 0u;
+    out->n_layers         = 0u;
+    out->n_tokens         = 0u;
+    out->layer_mask       = 0ULL;
+    if (!p || p->n_layers == 0u || p->n_layers > TRIPI_MKKV_MAX_LAYERS) return;
+
+    uint64_t lmask = 0ULL;
+    uint8_t  qmask = 0u;
+    bool     local = false;
+    TriPiMkkvQuant first_q = p->layers[0].quant;
+    bool     uniform = true;
+
+    for (uint16_t i = 0; i < p->n_layers; i++) {
+        const TriPiMkkvLayerView *lv = &p->layers[i];
+        if (lv->layer_id < 64u) lmask |= (1ULL << lv->layer_id);
+        if ((unsigned)lv->quant <= (unsigned)TRIPI_MKKV_QUANT_INT4_G32) {
+            qmask |= (uint8_t)(1u << (unsigned)lv->quant);
+        }
+        if (!lv->is_global) local = true;
+        if (lv->quant != first_q) uniform = false;
+    }
+
+    out->version          = p->version;
+    out->is_mixed_v2      = p->is_mixed_v2;
+    out->scope_id         = p->scope_id;
+    out->has_local        = local;
+    out->is_uniform_quant = uniform;
+    out->uniform_quant    = uniform ? first_q : p->page_quant;
+    out->quant_mask       = qmask;
+    out->n_kv_heads       = p->n_kv_heads;
+    out->n_layers         = p->n_layers;
+    out->n_tokens         = p->n_tokens;
+    out->layer_mask       = lmask;
+}
+
+static inline const char *tripi_mkkv_scope_name(uint8_t scope_id) {
+    switch (scope_id) {
+        case TRIPI_MKKV_SCOPE_FULL_0_23:     return "full_0_23";
+        case TRIPI_MKKV_SCOPE_TOP_17_23:     return "top_17_23";
+        case TRIPI_MKKV_SCOPE_DONOR_22_23:   return "donor_22_23";
+        case TRIPI_MKKV_SCOPE_DONOR_23_ONLY: return "donor_23_only";
+        case TRIPI_MKKV_SCOPE_FA_5_11_17_23: return "fa_5_11_17_23";
+        case TRIPI_MKKV_SCOPE_FA_PLUS_22:    return "fa_plus_22";
+        case TRIPI_MKKV_SCOPE_FA_PLUS_TOP17: return "fa_plus_top17";
+        case TRIPI_MKKV_SCOPE_TOP_11_23:     return "top_11_23";
+        default:                             return "unknown";
+    }
+}
+
+static inline const char *tripi_mkkv_quant_name(TriPiMkkvQuant q) {
+    switch (q) {
+        case TRIPI_MKKV_QUANT_BF16:     return "bf16";
+        case TRIPI_MKKV_QUANT_INT8_G32: return "int8_g32";
+        case TRIPI_MKKV_QUANT_INT4_G32: return "int4_g32";
+        default:                        return "unknown";
+    }
+}
+
+static inline const char *tripi_mkkv_summary_quant_label(const TriPiMkkvPageSummary *s) {
+    if (!s || s->quant_mask == 0u) return "unknown";
+    if (!s->is_uniform_quant) return "mixed_v2";
+    return tripi_mkkv_quant_name(s->uniform_quant);
+}
 
 /* Returns true if scope_id contains any local sliding-window layer. */
 bool tripi_mkkv_scope_has_local(uint8_t scope_id);

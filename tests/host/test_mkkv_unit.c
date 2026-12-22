@@ -1,13 +1,17 @@
 /*
- * test_mkkv_unit.c - Host ASan+UBSan+LSan unit tests for csrc/tripi_mkkv.c
+ * test_mkkv_unit.c - Host ASan+UBSan+LSan and TSan unit tests for csrc/tripi_mkkv.c
+ *                    and csrc/tripi_mkkv_cache.c (including R4 trusted provenance).
  */
 #include <assert.h>
 #include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "tripi_hash.h"
 #include "tripi_mkkv.h"
 #include "tripi_mkkv_cache.h"
 #include "tripi_pld.h"
@@ -488,84 +492,1106 @@ static void test_pld_l2_only(void) {
     printf("ok tripi_pld_propose_l2_only (ignores L1, 2/3-gram L2 hits, sentinel safe)\n");
 }
 
+/* Helper: build a valid MKKV v2 blob for any scope/tokens/uniform-or-mixed quant with a
+ * deterministic salt byte so distinct blobs produce distinct SHA-256 digests. */
+static uint8_t *build_scoped_v2_blob(uint8_t scope_id, uint32_t n_tokens,
+                                     TriPiMkkvQuant quant, uint8_t salt,
+                                     size_t *out_len) {
+    const uint16_t *lids = NULL;
+    size_t n_layers = 0;
+    assert(tripi_mkkv_scope_layers(scope_id, &lids, &n_layers) == 0);
+    assert(n_layers > 0 && n_layers <= TRIPI_MKKV_MAX_LAYERS);
+
+    uint8_t *buf = NULL;
+    size_t cap = 0, len = 0;
+    uint8_t hdr[TRIPI_MKKV_HEADER_BYTES];
+    memset(hdr, 0, sizeof(hdr));
+    memcpy(hdr, TRIPI_MKKV_MAGIC, 4);
+    put_u16_le(hdr + 4, TRIPI_MKKV_VERSION_V2);
+    hdr[6] = scope_id;
+    hdr[7] = TRIPI_MKKV_QUANT_MIXED_V2;
+    put_u16_le(hdr + 8, 0);
+    put_u16_le(hdr + 10, 2);
+    put_u32_le(hdr + 12, n_tokens);
+    put_u16_le(hdr + 16, (uint16_t)n_layers);
+    put_u16_le(hdr + 18, 0);
+    len = append_buf(&buf, &cap, len, hdr, sizeof(hdr));
+
+    uint8_t lq_id = (quant == TRIPI_MKKV_QUANT_BF16) ? 1u
+                  : (quant == TRIPI_MKKV_QUANT_INT8_G32 ? 2u : 3u);
+    uint8_t gs = (quant == TRIPI_MKKV_QUANT_BF16) ? 0u : 32u;
+
+    for (size_t li = 0; li < n_layers; li++) {
+        uint16_t lid = lids[li];
+        uint16_t hd  = tripi_mkkv_is_global_layer(lid) ? 512u : 256u;
+        size_t elems = (size_t)n_tokens * 2u * (size_t)hd;
+        size_t ng    = elems / 32u;
+        uint32_t dlen = (quant == TRIPI_MKKV_QUANT_BF16) ? (uint32_t)(elems * 2u)
+                      : (quant == TRIPI_MKKV_QUANT_INT8_G32) ? (uint32_t)elems
+                      : (uint32_t)(elems / 2u);
+        uint32_t slen = (quant == TRIPI_MKKV_QUANT_BF16) ? 0u : (uint32_t)(ng * 2u);
+
+        uint8_t desc[TRIPI_MKKV_V2_DESC_BYTES];
+        memset(desc, 0, sizeof(desc));
+        put_u16_le(desc + 0, lid);
+        put_u16_le(desc + 2, hd);
+        desc[4] = lq_id;
+        desc[5] = gs;
+        put_u32_le(desc + 8, dlen);
+        put_u32_le(desc + 12, dlen);
+        put_u32_le(desc + 16, slen);
+        put_u32_le(desc + 20, slen);
+        len = append_buf(&buf, &cap, len, desc, sizeof(desc));
+
+        uint8_t *kd = (uint8_t *)calloc(1, dlen);
+        uint8_t *vd = (uint8_t *)calloc(1, dlen);
+        uint8_t *ks = slen ? (uint8_t *)calloc(1, slen) : NULL;
+        uint8_t *vs = slen ? (uint8_t *)calloc(1, slen) : NULL;
+        assert(kd && vd);
+
+        if (quant == TRIPI_MKKV_QUANT_BF16) {
+            for (size_t e = 0; e < elems; e++) {
+                float fk = (float)((int)((e + salt) % 13) - 6) * 0.125f;
+                float fv = -fk * 0.5f;
+                put_u16_le(kd + e * 2u, f32_to_bf16_trunc(fk));
+                put_u16_le(vd + e * 2u, f32_to_bf16_trunc(fv));
+            }
+        } else if (quant == TRIPI_MKKV_QUANT_INT8_G32) {
+            for (size_t e = 0; e < elems; e++) {
+                ((int8_t *)kd)[e] = (int8_t)((int)((e + salt) % 11) - 5);
+                ((int8_t *)vd)[e] = (int8_t)(5 - (int)((e + salt) % 11));
+            }
+            for (size_t g = 0; g < ng; g++) {
+                put_u16_le(ks + g * 2u, tripi_mkkv_f32_to_f16_bits(0.125f));
+                put_u16_le(vs + g * 2u, tripi_mkkv_f32_to_f16_bits(0.25f));
+            }
+        } else {
+            for (size_t b = 0; b < dlen; b++) {
+                int lo = (int)((b + salt) % 7) - 3;
+                int hi = (int)((b + salt + 2u) % 7) - 3;
+                kd[b] = (uint8_t)((lo & 0x0F) | ((hi & 0x0F) << 4));
+                vd[b] = (uint8_t)((hi & 0x0F) | ((lo & 0x0F) << 4));
+            }
+            for (size_t g = 0; g < ng; g++) {
+                put_u16_le(ks + g * 2u, tripi_mkkv_f32_to_f16_bits(0.25f));
+                put_u16_le(vs + g * 2u, tripi_mkkv_f32_to_f16_bits(0.125f));
+            }
+        }
+
+        len = append_buf(&buf, &cap, len, kd, dlen);
+        len = append_buf(&buf, &cap, len, vd, dlen);
+        if (slen) {
+            len = append_buf(&buf, &cap, len, ks, slen);
+            len = append_buf(&buf, &cap, len, vs, slen);
+        }
+        free(kd); free(vd); free(ks); free(vs);
+    }
+
+    *out_len = len;
+    return buf;
+}
+
+/* Helper: build a valid MKKV v1 blob (uniform quant) for DONOR_23_ONLY. */
+static uint8_t *build_donor23_v1_blob(uint32_t n_tokens, TriPiMkkvQuant quant, uint8_t salt,
+                                      size_t *out_len) {
+    uint8_t *buf = NULL;
+    size_t cap = 0, len = 0;
+    uint8_t q1 = (uint8_t)quant;
+    uint16_t gs = (quant == TRIPI_MKKV_QUANT_BF16) ? 0u : 32u;
+
+    uint8_t hdr[TRIPI_MKKV_HEADER_BYTES];
+    memset(hdr, 0, sizeof(hdr));
+    memcpy(hdr, TRIPI_MKKV_MAGIC, 4);
+    put_u16_le(hdr + 4, TRIPI_MKKV_VERSION_V1);
+    hdr[6] = TRIPI_MKKV_SCOPE_DONOR_23_ONLY;
+    hdr[7] = q1;
+    put_u16_le(hdr + 8, gs);
+    put_u16_le(hdr + 10, 2);
+    put_u32_le(hdr + 12, n_tokens);
+    put_u16_le(hdr + 16, 1);
+    put_u16_le(hdr + 18, 0);
+    len = append_buf(&buf, &cap, len, hdr, sizeof(hdr));
+
+    size_t elems = (size_t)n_tokens * 2u * 512u;
+    size_t ng = elems / 32u;
+    uint32_t dlen = (quant == TRIPI_MKKV_QUANT_BF16) ? (uint32_t)(elems * 2u)
+                  : (quant == TRIPI_MKKV_QUANT_INT8_G32) ? (uint32_t)elems
+                  : (uint32_t)(elems / 2u);
+    uint32_t slen = (quant == TRIPI_MKKV_QUANT_BF16) ? 0u : (uint32_t)(ng * 2u);
+
+    uint8_t desc[TRIPI_MKKV_V1_DESC_BYTES];
+    memset(desc, 0, sizeof(desc));
+    put_u16_le(desc + 0, 23);
+    put_u16_le(desc + 2, 512);
+    desc[4] = 1; /* is_global */
+    desc[5] = 0; /* reserved */
+    put_u32_le(desc + 6, dlen);
+    put_u32_le(desc + 10, dlen);
+    put_u32_le(desc + 14, slen);
+    put_u32_le(desc + 18, slen);
+    len = append_buf(&buf, &cap, len, desc, sizeof(desc));
+
+    uint8_t *kd = (uint8_t *)calloc(1, dlen);
+    uint8_t *vd = (uint8_t *)calloc(1, dlen);
+    uint8_t *ks = slen ? (uint8_t *)calloc(1, slen) : NULL;
+    uint8_t *vs = slen ? (uint8_t *)calloc(1, slen) : NULL;
+    assert(kd && vd);
+    if (quant == TRIPI_MKKV_QUANT_INT4_G32) {
+        memset(kd, (uint8_t)(0x21u ^ salt), dlen);
+        memset(vd, (uint8_t)(0x12u ^ salt), dlen);
+        for (size_t g = 0; g < ng; g++) {
+            put_u16_le(ks + g * 2u, tripi_mkkv_f32_to_f16_bits(0.25f));
+            put_u16_le(vs + g * 2u, tripi_mkkv_f32_to_f16_bits(0.25f));
+        }
+    } else if (quant == TRIPI_MKKV_QUANT_INT8_G32) {
+        memset(kd, (int)(salt % 7), dlen);
+        memset(vd, (int)((salt + 1) % 7), dlen);
+        for (size_t g = 0; g < ng; g++) {
+            put_u16_le(ks + g * 2u, tripi_mkkv_f32_to_f16_bits(0.125f));
+            put_u16_le(vs + g * 2u, tripi_mkkv_f32_to_f16_bits(0.125f));
+        }
+    } else {
+        for (size_t e = 0; e < elems; e++) {
+            put_u16_le(kd + e * 2u, f32_to_bf16_trunc(0.25f));
+            put_u16_le(vd + e * 2u, f32_to_bf16_trunc(-0.25f));
+        }
+    }
+    len = append_buf(&buf, &cap, len, kd, dlen);
+    len = append_buf(&buf, &cap, len, vd, dlen);
+    if (slen) {
+        len = append_buf(&buf, &cap, len, ks, slen);
+        len = append_buf(&buf, &cap, len, vs, slen);
+    }
+    free(kd); free(vd); free(ks); free(vs);
+    *out_len = len;
+    return buf;
+}
+
 static void test_mkkv_cache(void) {
     assert(tripi_mkkv_cache_handle_valid("page_01:v2-alpha.bin"));
     assert(!tripi_mkkv_cache_handle_valid(""));
     assert(!tripi_mkkv_cache_handle_valid("../escape"));
     assert(!tripi_mkkv_cache_handle_valid("has space"));
 
-    TriPiMkkvCache *c = tripi_mkkv_cache_create(128, 2);
-    assert(c != NULL);
-    const uint8_t b1[64] = { 1, 2, 3, 4 };
-    const uint8_t b2[64] = { 5, 6, 7, 8 };
-    const uint8_t b3[64] = { 9, 10, 11, 12 };
+    /* Build compact valid MKKV v2 blobs (DONOR_23_ONLY INT4_G32 1 tok = 1196 bytes each) */
+    size_t l1 = 0, l2 = 0, l3 = 0, lbig = 0;
+    uint8_t *b1 = build_scoped_v2_blob(TRIPI_MKKV_SCOPE_DONOR_23_ONLY, 1, TRIPI_MKKV_QUANT_INT4_G32, 1, &l1);
+    uint8_t *b2 = build_scoped_v2_blob(TRIPI_MKKV_SCOPE_DONOR_22_23,   1, TRIPI_MKKV_QUANT_INT4_G32, 2, &l2);
+    uint8_t *b3 = build_scoped_v2_blob(TRIPI_MKKV_SCOPE_DONOR_23_ONLY, 1, TRIPI_MKKV_QUANT_INT4_G32, 3, &l3);
+    uint8_t *bbig = build_scoped_v2_blob(TRIPI_MKKV_SCOPE_DONOR_23_ONLY, 4, TRIPI_MKKV_QUANT_INT4_G32, 4, &lbig);
+    assert(l1 == 1196u && l2 == 1796u && l3 == 1196u && lbig > 3000u);
 
-    assert(tripi_mkkv_cache_put(c, "tenant_a", "p1", b1, sizeof(b1), 16, false) == TRIPI_MKKV_CACHE_OK);
+    TriPiMkkvCache *c = tripi_mkkv_cache_create(3000u, 2);
+    assert(c != NULL);
+
+    /* Reject non-MKKV garbage bytes with ERR_INVALID */
+    const uint8_t garbage[64] = { 1, 2, 3, 4 };
+    assert(tripi_mkkv_cache_put(c, "tenant_a", "bad", garbage, sizeof(garbage), 16, false) == TRIPI_MKKV_CACHE_ERR_INVALID);
+    assert(tripi_mkkv_cache_put_ex(c, "tenant_a", "bad", garbage, sizeof(garbage), NULL) == TRIPI_MKKV_CACHE_ERR_INVALID);
+
+    /* Legacy put with spoofed n_tokens=999, has_local=true MUST derive true byte header values (1, false)! */
+    assert(tripi_mkkv_cache_put(c, "tenant_a", "p1", b1, l1, 999, true) == TRIPI_MKKV_CACHE_OK);
     /* Idempotent re-PUT with identical content refreshes LRU and returns OK */
-    assert(tripi_mkkv_cache_put(c, "tenant_a", "p1", b1, sizeof(b1), 16, false) == TRIPI_MKKV_CACHE_OK);
+    assert(tripi_mkkv_cache_put(c, "tenant_a", "p1", b1, l1, 1, false) == TRIPI_MKKV_CACHE_OK);
     /* Immutable conflict: different content under existing handle returns CONFLICT and preserves original */
-    assert(tripi_mkkv_cache_put(c, "tenant_a", "p1", b2, sizeof(b2), 32, true) == TRIPI_MKKV_CACHE_ERR_CONFLICT);
+    assert(tripi_mkkv_cache_put(c, "tenant_a", "p1", b2, l2, 1, true) == TRIPI_MKKV_CACHE_ERR_CONFLICT);
     /* Cross-tenant isolation */
     assert(tripi_mkkv_cache_get_ref(c, "tenant_b", "p1") == NULL);
     assert(!tripi_mkkv_cache_del(c, "tenant_b", "p1"));
 
-    /* Ref-counted delete stays valid until release */
+    /* Verify byte-derived geometry strictly ignored caller's spoofed claims */
     TriPiMkkvCacheEntry *e1 = tripi_mkkv_cache_get_ref(c, "tenant_a", "p1");
-    assert(e1 != NULL && e1->blob[0] == 1 && e1->n_tokens == 16 && strlen(e1->content_sha256) == 64);
-    assert(tripi_mkkv_cache_put(c, "tenant_a", "p2", b2, sizeof(b2), 32, true) == TRIPI_MKKV_CACHE_OK);
-    /* When ALL entries are pinned and cache is full, put fails with FULL and preserves existing entries */
+    assert(e1 != NULL);
+    assert(e1->n_tokens == 1u);
+    assert(e1->has_local == false);
+    assert(e1->scope_id == TRIPI_MKKV_SCOPE_DONOR_23_ONLY);
+    assert(e1->mkkv_version == 2u && e1->is_mixed_v2 == true);
+    assert(e1->is_uniform_quant == true && e1->page_quant == TRIPI_MKKV_QUANT_INT4_G32);
+    assert(e1->quant_mask == TRIPI_MKKV_QUANT_MASK_INT4_G32);
+    assert(e1->n_layers == 1u && e1->layer_mask == (1ULL << 23));
+    assert(e1->provenance.provenance_trust == TRIPI_MKKV_PROV_CLIENT_UNTRUSTED);
+    assert(strlen(e1->content_sha256) == 64u);
+
+    /* p2 has local layer 22 + global layer 23 -> has_local derived as true even if caller claims false */
+    assert(tripi_mkkv_cache_put(c, "tenant_a", "p2", b2, l2, 777, false) == TRIPI_MKKV_CACHE_OK);
     TriPiMkkvCacheEntry *e2 = tripi_mkkv_cache_get_ref(c, "tenant_a", "p2");
-    assert(e2 != NULL && e2->blob[0] == 5);
-    assert(tripi_mkkv_cache_put(c, "tenant_a", "p3", b3, sizeof(b3), 48, false) == TRIPI_MKKV_CACHE_ERR_FULL);
+    assert(e2 != NULL && e2->n_tokens == 1u && e2->has_local == true);
+    assert(e2->scope_id == TRIPI_MKKV_SCOPE_DONOR_22_23);
+    assert(e2->layer_mask == ((1ULL << 22) | (1ULL << 23)));
+
+    /* When ALL entries are pinned and cache is full, put fails with FULL and preserves existing entries */
+    assert(tripi_mkkv_cache_put(c, "tenant_a", "p3", b3, l3, 1, false) == TRIPI_MKKV_CACHE_ERR_FULL);
     tripi_mkkv_cache_release(c, e2);
     /* Now p2 is unpinned -> inserting p3 evicts unlocked p2, NOT pinned p1! */
-    assert(tripi_mkkv_cache_put(c, "tenant_a", "p3", b3, sizeof(b3), 48, false) == TRIPI_MKKV_CACHE_OK);
+    assert(tripi_mkkv_cache_put(c, "tenant_a", "p3", b3, l3, 1, false) == TRIPI_MKKV_CACHE_OK);
     assert(tripi_mkkv_cache_get_ref(c, "tenant_a", "p2") == NULL);
     assert(tripi_mkkv_cache_del(c, "tenant_a", "p1"));
-    assert(e1->blob[0] == 1); /* still alive until release */
+    assert(memcmp(e1->blob, b1, l1) == 0); /* still alive until release */
     tripi_mkkv_cache_release(c, e1);
 
     TriPiMkkvCacheEntry *e3 = tripi_mkkv_cache_get_ref(c, "tenant_a", "p3");
-    assert(e3 != NULL && e3->blob[0] == 9 && e3->n_tokens == 48);
+    assert(e3 != NULL && memcmp(e3->blob, b3, l3) == 0 && e3->n_tokens == 1u);
     char e3_sha[65];
     memcpy(e3_sha, e3->content_sha256, sizeof(e3_sha));
     tripi_mkkv_cache_release(c, e3);
 
-    /* Reject blob > max_bytes */
-    uint8_t big[129] = {0};
-    assert(tripi_mkkv_cache_put(c, "tenant_a", "big", big, sizeof(big), 1, false) == TRIPI_MKKV_CACHE_ERR_FULL);
+    /* Reject valid blob > max_bytes with FULL (and CONFLICT if targeting an existing handle!) */
+    assert(tripi_mkkv_cache_put(c, "tenant_a", "big", bbig, lbig, 4, false) == TRIPI_MKKV_CACHE_ERR_FULL);
+    assert(tripi_mkkv_cache_put(c, "tenant_a", "p3", bbig, lbig, 4, false) == TRIPI_MKKV_CACHE_ERR_CONFLICT);
 
     /* Reserved mkkv_ content-addressed namespace: mismatched digest returns CONFLICT; matching succeeds */
     assert(tripi_mkkv_cache_put(c, "tenant_a", "mkkv_00000000000000000000000000000000",
-                                b1, sizeof(b1), 16, false) == TRIPI_MKKV_CACHE_ERR_CONFLICT);
+                                b1, l1, 1, false) == TRIPI_MKKV_CACHE_ERR_CONFLICT);
     assert(tripi_mkkv_cache_put(c, "tenant_a", "mkkv_short",
-                                b1, sizeof(b1), 16, false) == TRIPI_MKKV_CACHE_ERR_CONFLICT);
+                                b1, l1, 1, false) == TRIPI_MKKV_CACHE_ERR_CONFLICT);
     char valid_ca[48];
-    snprintf(valid_ca, sizeof(valid_ca), "mkkv_%.32s", e3_sha);
+    assert(tripi_mkkv_cache_make_content_handle(e3_sha, valid_ca) == 0);
     assert(tripi_mkkv_cache_del(c, "tenant_a", "p3"));
-    assert(tripi_mkkv_cache_put(c, "tenant_a", valid_ca, b3, sizeof(b3), 48, false) == TRIPI_MKKV_CACHE_OK);
+    assert(tripi_mkkv_cache_put(c, "tenant_a", valid_ca, b3, l3, 1, false) == TRIPI_MKKV_CACHE_OK);
 
     /* Mixed pinned + unpinned capacity failure (Codex R19-P2-01):
-     * 128-byte cache holding 80B pinned + 40B unpinned rejects 64B admission with FULL
-     * WITHOUT evicting the 40B unpinned entry. */
-    TriPiMkkvCache *mc = tripi_mkkv_cache_create(128, 4);
+     * 3200-byte cache holding ~1796B pinned + ~1196B unpinned rejects ~1796B admission with FULL
+     * WITHOUT evicting the ~1196B unpinned entry. */
+    TriPiMkkvCache *mc = tripi_mkkv_cache_create(3200u, 4);
     assert(mc != NULL);
-    uint8_t b80[80] = { 10 };
-    uint8_t b40[40] = { 20 };
-    uint8_t b64[64] = { 30 };
-    assert(tripi_mkkv_cache_put(mc, "t1", "pin80", b80, sizeof(b80), 8, false) == TRIPI_MKKV_CACHE_OK);
-    assert(tripi_mkkv_cache_put(mc, "t1", "free40", b40, sizeof(b40), 4, false) == TRIPI_MKKV_CACHE_OK);
-    TriPiMkkvCacheEntry *ep80 = tripi_mkkv_cache_get_ref(mc, "t1", "pin80");
-    assert(ep80 != NULL);
-    assert(tripi_mkkv_cache_put(mc, "t1", "new64", b64, sizeof(b64), 6, false) == TRIPI_MKKV_CACHE_ERR_FULL);
-    TriPiMkkvCacheEntry *ef40 = tripi_mkkv_cache_get_ref(mc, "t1", "free40");
-    assert(ef40 != NULL && ef40->blob[0] == 20); /* MUST NOT have been evicted! */
-    tripi_mkkv_cache_release(mc, ef40);
-    tripi_mkkv_cache_release(mc, ep80);
+    size_t l2b = 0;
+    uint8_t *b2b = build_scoped_v2_blob(TRIPI_MKKV_SCOPE_DONOR_22_23, 1, TRIPI_MKKV_QUANT_INT4_G32, 9, &l2b);
+    assert(tripi_mkkv_cache_put(mc, "t1", "pin_hi", b2, l2, 1, true) == TRIPI_MKKV_CACHE_OK);
+    assert(tripi_mkkv_cache_put(mc, "t1", "free_lo", b1, l1, 1, false) == TRIPI_MKKV_CACHE_OK);
+    TriPiMkkvCacheEntry *ep = tripi_mkkv_cache_get_ref(mc, "t1", "pin_hi");
+    assert(ep != NULL);
+    assert(tripi_mkkv_cache_put(mc, "t1", "new_hi", b2b, l2b, 1, true) == TRIPI_MKKV_CACHE_ERR_FULL);
+    TriPiMkkvCacheEntry *ef = tripi_mkkv_cache_get_ref(mc, "t1", "free_lo");
+    assert(ef != NULL && memcmp(ef->blob, b1, l1) == 0); /* MUST NOT have been evicted! */
+    tripi_mkkv_cache_release(mc, ef);
+    tripi_mkkv_cache_release(mc, ep);
+    assert(tripi_mkkv_cache_active_refs(mc) == 0u);
     tripi_mkkv_cache_destroy(mc);
+    free(b2b);
+
+    assert(tripi_mkkv_cache_active_refs(c) == 0u);
+    tripi_mkkv_cache_destroy(c);
+    free(b1); free(b2); free(b3); free(bbig);
+    printf("ok tripi_mkkv_cache (byte-derived geometry, immutable conflict, reserved mkkv_, mixed-pin FULL preserve, LRU, cross-tenant)\n");
+}
+
+static TriPiMkkvCtxCompatInput make_base_ctx_input(const char *tenant, const char *doc_id,
+                                                   const char *doc_rev, const char *prefix_sha) {
+    TriPiMkkvCtxCompatInput in;
+    memset(&in, 0, sizeof(in));
+    in.model_fp                 = "gemma4-e2b:sha256-model-v1";
+    in.tokenizer_fp             = "tok-gemma4-v1";
+    in.adapter_digest           = "";
+    in.template_id              = "gemma4";
+    in.renderer_digest          = "renderer-v1";
+    in.enable_thinking          = false;
+    in.tenant_id                = tenant;
+    in.doc_id                   = doc_id;
+    in.doc_rev                  = doc_rev;
+    in.compatible_prefix_sha256 = prefix_sha;
+    in.pos_policy               = TRIPI_MKKV_POS_ZERO_OFFSET_EXACT;
+    in.pos_offset               = 0;
+    in.scope_id                 = TRIPI_MKKV_SCOPE_FA_5_11_17_23;
+    in.quant_mask               = TRIPI_MKKV_QUANT_MASK_INT4_G32;
+    in.kv_window                = 1024;
+    in.global_kv_ring           = 4096;
+    in.rope_dim                 = 128;
+    in.rope_base                = 1000000.0;
+    return in;
+}
+
+static void test_mkkv_provenance_and_auto_routing(void) {
+    /* 1. Compute canonical token-prefix digest & verify single-token / length sensitivity */
+    const int32_t toks_v1[4] = { 2, 101, 202, 303 };
+    const int32_t toks_v2[4] = { 2, 101, 202, 304 };
+    const int32_t toks_sh[3] = { 2, 101, 202 };
+    char pre_v1[65], pre_v2[65], pre_sh[65];
+    assert(tripi_mkkv_compute_token_prefix_sha256(toks_v1, 4, pre_v1) == 0);
+    assert(tripi_mkkv_compute_token_prefix_sha256(toks_v2, 4, pre_v2) == 0);
+    assert(tripi_mkkv_compute_token_prefix_sha256(toks_sh, 3, pre_sh) == 0);
+    assert(tripi_mkkv_cache_sha256_valid(pre_v1));
+    assert(strcmp(pre_v1, pre_v2) != 0);
+    assert(strcmp(pre_v1, pre_sh) != 0);
+    assert(tripi_mkkv_compute_token_prefix_sha256(NULL, 4, pre_v1) != 0);
+    assert(tripi_mkkv_compute_token_prefix_sha256(toks_v1, 0, pre_v1) != 0);
+    assert(tripi_mkkv_compute_token_prefix_sha256(toks_v1, 4, pre_v1) == 0);
+
+    /* 2. Build real mixed-quant v2 FA4 blob + v1 blob + local-layer blob */
+    const TriPiMkkvQuant q_mixed[4] = {
+        TRIPI_MKKV_QUANT_INT4_G32, TRIPI_MKKV_QUANT_INT8_G32,
+        TRIPI_MKKV_QUANT_INT4_G32, TRIPI_MKKV_QUANT_BF16
+    };
+    size_t mixed_len = 0;
+    uint8_t *mixed_blob = build_fa4_v2_blob(2, q_mixed, &mixed_len, false);
+    TriPiMkkvParsed mp_mixed;
+    char err[256] = {0};
+    assert(tripi_mkkv_parse(mixed_blob, mixed_len, &mp_mixed, err, sizeof(err)) == 0);
+    TriPiMkkvPageSummary sum_mixed;
+    tripi_mkkv_summarize_parsed(&mp_mixed, &sum_mixed);
+    assert(sum_mixed.layer_mask == ((1ULL << 5) | (1ULL << 11) | (1ULL << 17) | (1ULL << 23)));
+    assert(sum_mixed.quant_mask == (TRIPI_MKKV_QUANT_MASK_BF16 |
+                                    TRIPI_MKKV_QUANT_MASK_INT8_G32 |
+                                    TRIPI_MKKV_QUANT_MASK_INT4_G32));
+    assert(sum_mixed.has_local == false);
+    assert(!sum_mixed.is_uniform_quant);
+    assert(strcmp(tripi_mkkv_summary_quant_label(&sum_mixed), "mixed_v2") == 0);
+    assert(strcmp(tripi_mkkv_scope_name(sum_mixed.scope_id), "fa_5_11_17_23") == 0);
+
+    size_t v1_len = 0;
+    uint8_t *v1_blob = build_donor23_v1_blob(2, TRIPI_MKKV_QUANT_INT8_G32, 7, &v1_len);
+    size_t loc_len = 0;
+    uint8_t *loc_blob = build_scoped_v2_blob(TRIPI_MKKV_SCOPE_DONOR_22_23, 2,
+                                             TRIPI_MKKV_QUANT_INT4_G32, 11, &loc_len);
+    size_t g1_len = 0, g2_len = 0;
+    uint8_t *g1_blob = build_scoped_v2_blob(TRIPI_MKKV_SCOPE_FA_5_11_17_23, 2,
+                                            TRIPI_MKKV_QUANT_INT4_G32, 13, &g1_len);
+    uint8_t *g2_blob = build_scoped_v2_blob(TRIPI_MKKV_SCOPE_FA_5_11_17_23, 2,
+                                            TRIPI_MKKV_QUANT_INT4_G32, 17, &g2_len);
+
+    /* 3. Verify ctx_compat_sha256 changes for EVERY single bound dimension */
+    TriPiMkkvCtxCompatInput base = make_base_ctx_input("tenant_alpha", "docs/arch.md", "rev-001", pre_v1);
+    char ctx_base[65], ctx_alt[65];
+    assert(tripi_mkkv_compute_ctx_compat_sha256(&base, ctx_base) == 0);
+    assert(tripi_mkkv_cache_sha256_valid(ctx_base));
+
+    /* Deterministic repeat */
+    assert(tripi_mkkv_compute_ctx_compat_sha256(&base, ctx_alt) == 0);
+    assert(strcmp(ctx_base, ctx_alt) == 0);
+
+    /* Model mismatch */
+    TriPiMkkvCtxCompatInput mod = base;
+    mod.model_fp = "gemma4-e2b:sha256-model-v2";
+    assert(tripi_mkkv_compute_ctx_compat_sha256(&mod, ctx_alt) == 0 && strcmp(ctx_base, ctx_alt) != 0);
+
+    /* Tokenizer mismatch */
+    mod = base;
+    mod.tokenizer_fp = "tok-gemma4-v2";
+    assert(tripi_mkkv_compute_ctx_compat_sha256(&mod, ctx_alt) == 0 && strcmp(ctx_base, ctx_alt) != 0);
+
+    /* Adapter mismatch */
+    mod = base;
+    mod.adapter_digest = "lora:abc123@0.75";
+    assert(tripi_mkkv_compute_ctx_compat_sha256(&mod, ctx_alt) == 0 && strcmp(ctx_base, ctx_alt) != 0);
+
+    /* Template mismatch */
+    mod = base;
+    mod.template_id = "chatml";
+    assert(tripi_mkkv_compute_ctx_compat_sha256(&mod, ctx_alt) == 0 && strcmp(ctx_base, ctx_alt) != 0);
+
+    /* Renderer / thinking mismatch */
+    mod = base;
+    mod.renderer_digest = "renderer-v2";
+    assert(tripi_mkkv_compute_ctx_compat_sha256(&mod, ctx_alt) == 0 && strcmp(ctx_base, ctx_alt) != 0);
+    mod = base;
+    mod.enable_thinking = true;
+    assert(tripi_mkkv_compute_ctx_compat_sha256(&mod, ctx_alt) == 0 && strcmp(ctx_base, ctx_alt) != 0);
+
+    /* Tenant mismatch */
+    mod = base;
+    mod.tenant_id = "tenant_beta";
+    assert(tripi_mkkv_compute_ctx_compat_sha256(&mod, ctx_alt) == 0 && strcmp(ctx_base, ctx_alt) != 0);
+
+    /* Document revision mismatch */
+    mod = base;
+    mod.doc_rev = "rev-002";
+    assert(tripi_mkkv_compute_ctx_compat_sha256(&mod, ctx_alt) == 0 && strcmp(ctx_base, ctx_alt) != 0);
+
+    /* Actual token-prefix digest mismatch */
+    mod = base;
+    mod.compatible_prefix_sha256 = pre_v2;
+    assert(tripi_mkkv_compute_ctx_compat_sha256(&mod, ctx_alt) == 0 && strcmp(ctx_base, ctx_alt) != 0);
+
+    /* Position policy mismatch (both policy kind AND offset) */
+    mod = base;
+    mod.pos_policy = TRIPI_MKKV_POS_GLOBAL_ROPE_REBASED;
+    mod.pos_offset = 0; /* same offset=0, different pos_policy must still differ! */
+    assert(tripi_mkkv_compute_ctx_compat_sha256(&mod, ctx_alt) == 0 && strcmp(ctx_base, ctx_alt) != 0);
+    mod = base;
+    mod.pos_policy = TRIPI_MKKV_POS_GLOBAL_ROPE_REBASED;
+    mod.pos_offset = 64;
+    assert(tripi_mkkv_compute_ctx_compat_sha256(&mod, ctx_alt) == 0 && strcmp(ctx_base, ctx_alt) != 0);
+
+    /* Reject blob containing non-finite F16 scale inside cache put_ex (fail closed) */
+    {
+        const TriPiMkkvQuant q8[4] = {
+            TRIPI_MKKV_QUANT_INT8_G32, TRIPI_MKKV_QUANT_INT8_G32,
+            TRIPI_MKKV_QUANT_INT8_G32, TRIPI_MKKV_QUANT_INT8_G32
+        };
+        size_t bad_len = 0;
+        uint8_t *bad_blob = build_fa4_v2_blob(1, q8, &bad_len, true);
+        TriPiMkkvCache *tmpc = tripi_mkkv_cache_create(1024u * 1024u, 4);
+        assert(tmpc != NULL);
+        assert(tripi_mkkv_cache_put_ex(tmpc, "tenant_alpha", "bad_nf", bad_blob, bad_len, NULL) == TRIPI_MKKV_CACHE_ERR_INVALID);
+        tripi_mkkv_cache_destroy(tmpc);
+        free(bad_blob);
+    }
+
+    /* Inline blob path preserved alongside cache: offset-aware numeric check + local offset reject */
+    {
+        TriPiMkkvParsed p_g, p_l;
+        assert(tripi_mkkv_parse(g1_blob, g1_len, &p_g, err, sizeof(err)) == 0);
+        assert(tripi_mkkv_validate_numeric_at_offset(&p_g, 0, 128, 1000000.0, err, sizeof(err)) == 0);
+        assert(tripi_mkkv_validate_numeric_at_offset(&p_g, 16, 128, 1000000.0, err, sizeof(err)) == 0);
+        assert(tripi_mkkv_parse(loc_blob, loc_len, &p_l, err, sizeof(err)) == 0);
+        assert(tripi_mkkv_validate_numeric_at_offset(&p_l, 0, 128, 1000000.0, err, sizeof(err)) == 0);
+        assert(tripi_mkkv_validate_numeric_at_offset(&p_l, 16, 128, 1000000.0, err, sizeof(err)) != 0);
+    }
+
+    /* Invalid position policy combinations fail closed */
+    mod = base;
+    mod.pos_policy = TRIPI_MKKV_POS_ZERO_OFFSET_EXACT;
+    mod.pos_offset = 16; /* nonzero offset with ZERO_OFFSET_EXACT must fail! */
+    assert(tripi_mkkv_compute_ctx_compat_sha256(&mod, ctx_alt) != 0);
+    mod = base;
+    mod.pos_policy = TRIPI_MKKV_POS_GLOBAL_ROPE_REBASED;
+    mod.scope_id   = TRIPI_MKKV_SCOPE_DONOR_22_23; /* local layer with GLOBAL_ROPE_REBASED must fail! */
+    assert(tripi_mkkv_compute_ctx_compat_sha256(&mod, ctx_alt) != 0);
+
+    /* 4. Trust invariant: forged client provenance claims NEVER qualify for auto-lookup! */
+    TriPiMkkvCache *c = tripi_mkkv_cache_create(4u * 1024u * 1024u, 16);
+    assert(c != NULL);
+
+    /* Case A: Client-supplied doc_id + compatible_prefix_sha256 via client helper */
+    TriPiMkkvPutMeta client_meta;
+    assert(tripi_mkkv_put_meta_set_client(&client_meta, "docs/arch.md", "rev-001", pre_v1) == 0);
+    /* Even if an attacker tries to forge the exact ctx_compat_sha256 on a CLIENT_UNTRUSTED entry: */
+    memcpy(client_meta.ctx_compat_sha256, ctx_base, sizeof(ctx_base));
+    assert(client_meta.provenance_trust == TRIPI_MKKV_PROV_CLIENT_UNTRUSTED);
+    assert(tripi_mkkv_cache_put_ex(c, "tenant_alpha", "client_forged", g1_blob, g1_len, &client_meta) == TRIPI_MKKV_CACHE_OK);
+
+    /* Auto-lookup MUST reject the forged CLIENT_UNTRUSTED page! */
+    assert(tripi_mkkv_cache_lookup_auto_by_doc(c, "tenant_alpha", "docs/arch.md", ctx_base, pre_v1) == NULL);
+    TriPiMkkvCacheStats st;
+    tripi_mkkv_cache_stats(c, &st);
+    assert(st.entries == 1u && st.doc_index_entries == 0u && st.auto_misses == 1u && st.auto_hits == 0u);
+
+    /* Manual handle lookup for the client-uploaded page STILL works and is NEVER rerouted! */
+    TriPiMkkvPageRef *mref = tripi_mkkv_cache_get_ref(c, "tenant_alpha", "client_forged");
+    assert(mref != NULL && strcmp(mref->handle, "client_forged") == 0);
+    assert(mref->provenance.provenance_trust == TRIPI_MKKV_PROV_CLIENT_UNTRUSTED);
+    assert(strcmp(mref->provenance.doc_id, "docs/arch.md") == 0);
+    tripi_mkkv_cache_release(c, mref);
+
+    /* Case B: Server-verified provenance MUST succeed and qualify for auto-lookup */
+    TriPiMkkvPutMeta verified_meta;
+    assert(tripi_mkkv_put_meta_set_server_verified(&verified_meta, &base) == 0);
+    assert(verified_meta.provenance_trust == TRIPI_MKKV_PROV_SERVER_VERIFIED);
+    assert(strcmp(verified_meta.ctx_compat_sha256, ctx_base) == 0);
+
+    /* SERVER_VERIFIED without digests OR without model_fp fails closed */
+    TriPiMkkvPutMeta bad_verified = verified_meta;
+    bad_verified.ctx_compat_sha256[0] = '\0';
+    assert(tripi_mkkv_cache_put_ex(c, "tenant_alpha", "bad_v", g1_blob, g1_len, &bad_verified) == TRIPI_MKKV_CACHE_ERR_INVALID);
+    bad_verified = verified_meta;
+    bad_verified.model_fp[0] = '\0';
+    assert(tripi_mkkv_cache_put_ex(c, "tenant_alpha", "bad_vm", g1_blob, g1_len, &bad_verified) == TRIPI_MKKV_CACHE_ERR_INVALID);
+
+    /* Local-layer page with GLOBAL_ROPE_REBASED or nonzero pos_offset fails closed */
+    TriPiMkkvPutMeta bad_pos = verified_meta;
+    bad_pos.pos_policy = TRIPI_MKKV_POS_GLOBAL_ROPE_REBASED;
+    bad_pos.pos_offset = 16;
+    assert(tripi_mkkv_cache_put_ex(c, "tenant_alpha", "bad_loc", loc_blob, loc_len, &bad_pos) == TRIPI_MKKV_CACHE_ERR_INVALID);
+
+    /* Admit verified page under handle "srv_v1" */
+    assert(tripi_mkkv_cache_put_ex(c, "tenant_alpha", "srv_v1", g1_blob, g1_len, &verified_meta) == TRIPI_MKKV_CACHE_OK);
+    tripi_mkkv_cache_stats(c, &st);
+    assert(st.entries == 2u && st.doc_index_entries == 1u);
+
+    /* Exact verified match returns retained ref pointing to "srv_v1" (NEVER "client_forged") */
+    TriPiMkkvPageRef *aref = tripi_mkkv_cache_lookup_auto_by_doc(c, "tenant_alpha", "docs/arch.md", ctx_base, pre_v1);
+    assert(aref != NULL);
+    assert(strcmp(aref->handle, "srv_v1") == 0);
+    assert(aref->provenance.provenance_trust == TRIPI_MKKV_PROV_SERVER_VERIFIED);
+    assert(aref->n_tokens == 2u && aref->scope_id == TRIPI_MKKV_SCOPE_FA_5_11_17_23);
+    assert(aref->layer_mask == ((1ULL << 5) | (1ULL << 11) | (1ULL << 17) | (1ULL << 23)));
+    tripi_mkkv_cache_release(c, aref);
+
+    /* Explicit manual handle lookup for "client_forged" STILL returns "client_forged" (never silently rerouted!) */
+    mref = tripi_mkkv_cache_get_ref(c, "tenant_alpha", "client_forged");
+    assert(mref != NULL && strcmp(mref->handle, "client_forged") == 0);
+    tripi_mkkv_cache_release(c, mref);
+
+    /* Wrong tenant, wrong doc_id, wrong ctx_compat_sha256, or wrong prefix_sha256 all miss! */
+    assert(tripi_mkkv_cache_lookup_auto_by_doc(c, "tenant_beta",  "docs/arch.md",  ctx_base, pre_v1) == NULL);
+    assert(tripi_mkkv_cache_lookup_auto_by_doc(c, "tenant_alpha", "docs/other.md", ctx_base, pre_v1) == NULL);
+    assert(tripi_mkkv_cache_lookup_auto_by_doc(c, "tenant_alpha", "docs/arch.md",  ctx_alt,  pre_v1) == NULL);
+    assert(tripi_mkkv_cache_lookup_auto_by_doc(c, "tenant_alpha", "docs/arch.md",  ctx_base, pre_v2) == NULL);
+
+    /* 5. Metadata idempotence vs conflict checks */
+    /* Identical bytes + identical metadata -> OK (idempotent) */
+    assert(tripi_mkkv_cache_put_ex(c, "tenant_alpha", "srv_v1", g1_blob, g1_len, &verified_meta) == TRIPI_MKKV_CACHE_OK);
+
+    /* Conflicting doc_id / doc_rev / prefix / ctx_compat / trust / pos_policy on SAME handle -> CONFLICT! */
+    TriPiMkkvPutMeta diff = verified_meta;
+    strcpy(diff.doc_id, "docs/other.md");
+    assert(tripi_mkkv_cache_put_ex(c, "tenant_alpha", "srv_v1", g1_blob, g1_len, &diff) == TRIPI_MKKV_CACHE_ERR_CONFLICT);
+
+    diff = verified_meta;
+    strcpy(diff.doc_rev, "rev-999");
+    assert(tripi_mkkv_cache_put_ex(c, "tenant_alpha", "srv_v1", g1_blob, g1_len, &diff) == TRIPI_MKKV_CACHE_ERR_CONFLICT);
+
+    diff = verified_meta;
+    memcpy(diff.compatible_prefix_sha256, pre_v2, sizeof(pre_v2));
+    assert(tripi_mkkv_cache_put_ex(c, "tenant_alpha", "srv_v1", g1_blob, g1_len, &diff) == TRIPI_MKKV_CACHE_ERR_CONFLICT);
+
+    diff = verified_meta;
+    diff.provenance_trust = TRIPI_MKKV_PROV_CLIENT_UNTRUSTED;
+    assert(tripi_mkkv_cache_put_ex(c, "tenant_alpha", "srv_v1", g1_blob, g1_len, &diff) == TRIPI_MKKV_CACHE_ERR_CONFLICT);
+
+    /* Attempting to upgrade "client_forged" from CLIENT_UNTRUSTED to SERVER_VERIFIED -> CONFLICT! */
+    assert(tripi_mkkv_cache_put_ex(c, "tenant_alpha", "client_forged", g1_blob, g1_len, &verified_meta) == TRIPI_MKKV_CACHE_ERR_CONFLICT);
+
+    /* Duplicate SERVER_VERIFIED secondary key under a DIFFERENT handle -> CONFLICT! */
+    assert(tripi_mkkv_cache_put_ex(c, "tenant_alpha", "srv_dup", g2_blob, g2_len, &verified_meta) == TRIPI_MKKV_CACHE_ERR_CONFLICT);
+
+    /* Content-addressed mkkv_<sha> handle with identical bytes + different metadata -> CONFLICT! */
+    char v1_sha[65], v1_ca[48];
+    tripi_sha256_bytes_hex(v1_blob, v1_len, v1_sha);
+    assert(tripi_mkkv_cache_make_content_handle(v1_sha, v1_ca) == 0);
+    TriPiMkkvPutMeta ca_m1, ca_m2;
+    assert(tripi_mkkv_put_meta_set_client(&ca_m1, "docs/v1.md", "r1", pre_v1) == 0);
+    assert(tripi_mkkv_put_meta_set_client(&ca_m2, "docs/v1.md", "r2", pre_v1) == 0);
+    assert(tripi_mkkv_cache_put_ex(c, "tenant_alpha", v1_ca, v1_blob, v1_len, &ca_m1) == TRIPI_MKKV_CACHE_OK);
+    assert(tripi_mkkv_cache_put_ex(c, "tenant_alpha", v1_ca, v1_blob, v1_len, &ca_m1) == TRIPI_MKKV_CACHE_OK);
+    assert(tripi_mkkv_cache_put_ex(c, "tenant_alpha", v1_ca, v1_blob, v1_len, &ca_m2) == TRIPI_MKKV_CACHE_ERR_CONFLICT);
+
+    /* Verify MKKV v1 entry byte-derived fields */
+    TriPiMkkvPageRef *v1_ref = tripi_mkkv_cache_get_ref(c, "tenant_alpha", v1_ca);
+    assert(v1_ref != NULL && v1_ref->mkkv_version == 1u && !v1_ref->is_mixed_v2);
+    assert(v1_ref->page_quant == TRIPI_MKKV_QUANT_INT8_G32 && v1_ref->quant_mask == TRIPI_MKKV_QUANT_MASK_INT8_G32);
+    assert(v1_ref->layer_mask == (1ULL << 23) && v1_ref->n_tokens == 2u && !v1_ref->has_local);
+    tripi_mkkv_cache_release(c, v1_ref);
+
+    /* 6. Content / revision change coexists cleanly without returning stale rev-001! */
+    TriPiMkkvCtxCompatInput rev2_in = make_base_ctx_input("tenant_alpha", "docs/arch.md", "rev-002", pre_v2);
+    char ctx_rev2[65];
+    assert(tripi_mkkv_compute_ctx_compat_sha256(&rev2_in, ctx_rev2) == 0);
+    TriPiMkkvPutMeta rev2_meta;
+    assert(tripi_mkkv_put_meta_set_server_verified(&rev2_meta, &rev2_in) == 0);
+    assert(tripi_mkkv_cache_put_ex(c, "tenant_alpha", "srv_v2", g2_blob, g2_len, &rev2_meta) == TRIPI_MKKV_CACHE_OK);
+
+    TriPiMkkvPageRef *r1 = tripi_mkkv_cache_lookup_auto_by_doc(c, "tenant_alpha", "docs/arch.md", ctx_base, pre_v1);
+    TriPiMkkvPageRef *r2 = tripi_mkkv_cache_lookup_auto_by_doc(c, "tenant_alpha", "docs/arch.md", ctx_rev2, pre_v2);
+    assert(r1 != NULL && strcmp(r1->handle, "srv_v1") == 0);
+    assert(r2 != NULL && strcmp(r2->handle, "srv_v2") == 0);
+    /* Deleting srv_v1 while holding r1 removes it from secondary index immediately, while r1 stays readable! */
+    assert(tripi_mkkv_cache_del(c, "tenant_alpha", "srv_v1"));
+    assert(tripi_mkkv_cache_lookup_auto_by_doc(c, "tenant_alpha", "docs/arch.md", ctx_base, pre_v1) == NULL);
+    assert(memcmp(r1->blob, g1_blob, g1_len) == 0);
+    /* Re-inserting srv_v1 after delete succeeds cleanly */
+    assert(tripi_mkkv_cache_put_ex(c, "tenant_alpha", "srv_v1", g1_blob, g1_len, &verified_meta) == TRIPI_MKKV_CACHE_OK);
+    tripi_mkkv_cache_release(c, r1);
+    tripi_mkkv_cache_release(c, r2);
+
+    /* 7. Mixed-quant v2 bind helper */
+    TriPiMkkvCtxCompatInput mix_in = make_base_ctx_input("tenant_alpha", "docs/mixed.md", "rev-mix", pre_v1);
+    tripi_mkkv_ctx_compat_bind_parsed(&mix_in, &mp_mixed);
+    assert(mix_in.scope_id == TRIPI_MKKV_SCOPE_FA_5_11_17_23);
+    assert(mix_in.quant_mask == sum_mixed.quant_mask);
+    TriPiMkkvPutMeta mix_meta;
+    assert(tripi_mkkv_put_meta_set_server_verified(&mix_meta, &mix_in) == 0);
+    assert(tripi_mkkv_cache_put_ex(c, "tenant_alpha", "srv_mixed", mixed_blob, mixed_len, &mix_meta) == TRIPI_MKKV_CACHE_OK);
+    TriPiMkkvPageRef *mix_ref = tripi_mkkv_cache_lookup_auto_by_doc(
+        c, "tenant_alpha", "docs/mixed.md", mix_meta.ctx_compat_sha256, pre_v1);
+    assert(mix_ref != NULL && !mix_ref->is_uniform_quant && mix_ref->quant_mask == sum_mixed.quant_mask);
+    tripi_mkkv_cache_release(c, mix_ref);
+
+    assert(tripi_mkkv_cache_active_refs(c) == 0u);
+    tripi_mkkv_cache_destroy(c);
+    free(mixed_blob); free(v1_blob); free(loc_blob); free(g1_blob); free(g2_blob);
+    printf("ok R4 provenance trust, ctx_compat binding, auto-routing & conflict checks\n");
+}
+
+static void test_mkkv_wipes_eviction_and_secondary_index(void) {
+    /* Verify LRU eviction, wipe_tenant, wipe_model, set_model, clear, and backward-shift hash delete */
+    const int32_t toks[4] = { 10, 20, 30, 40 };
+    char pre[65];
+    assert(tripi_mkkv_compute_token_prefix_sha256(toks, 4, pre) == 0);
+
+    size_t blen = 0;
+    uint8_t *blob = build_scoped_v2_blob(TRIPI_MKKV_SCOPE_DONOR_23_ONLY, 1,
+                                         TRIPI_MKKV_QUANT_INT4_G32, 21, &blen);
+
+    /* A. LRU eviction MUST remove evicted entry from secondary index (zero stale hits!) */
+    TriPiMkkvCache *lru = tripi_mkkv_cache_create(blen * 2u + 64u, 2);
+    assert(lru != NULL);
+    TriPiMkkvCtxCompatInput in1 = make_base_ctx_input("t1", "doc/1", "r1", pre);
+    TriPiMkkvCtxCompatInput in2 = make_base_ctx_input("t1", "doc/2", "r1", pre);
+    TriPiMkkvCtxCompatInput in3 = make_base_ctx_input("t1", "doc/3", "r1", pre);
+    in1.scope_id = in2.scope_id = in3.scope_id = TRIPI_MKKV_SCOPE_DONOR_23_ONLY;
+    TriPiMkkvPutMeta m1, m2, m3;
+    assert(tripi_mkkv_put_meta_set_server_verified(&m1, &in1) == 0);
+    assert(tripi_mkkv_put_meta_set_server_verified(&m2, &in2) == 0);
+    assert(tripi_mkkv_put_meta_set_server_verified(&m3, &in3) == 0);
+
+    assert(tripi_mkkv_cache_put_ex(lru, "t1", "h1", blob, blen, &m1) == TRIPI_MKKV_CACHE_OK);
+    assert(tripi_mkkv_cache_put_ex(lru, "t1", "h2", blob, blen, &m2) == TRIPI_MKKV_CACHE_OK);
+    /* Touch h1 via auto-lookup so h2 becomes the LRU victim */
+    TriPiMkkvPageRef *r1 = tripi_mkkv_cache_lookup_auto_by_doc(lru, "t1", "doc/1", m1.ctx_compat_sha256, pre);
+    assert(r1 != NULL);
+    tripi_mkkv_cache_release(lru, r1);
+    /* Insert h3 -> evicts h2 from BOTH primary table and secondary index! */
+    assert(tripi_mkkv_cache_put_ex(lru, "t1", "h3", blob, blen, &m3) == TRIPI_MKKV_CACHE_OK);
+    assert(tripi_mkkv_cache_lookup_auto_by_doc(lru, "t1", "doc/2", m2.ctx_compat_sha256, pre) == NULL);
+    assert(tripi_mkkv_cache_get_ref(lru, "t1", "h2") == NULL);
+    TriPiMkkvPageRef *r3 = tripi_mkkv_cache_lookup_auto_by_doc(lru, "t1", "doc/3", m3.ctx_compat_sha256, pre);
+    assert(r3 != NULL && strcmp(r3->handle, "h3") == 0);
+    tripi_mkkv_cache_release(lru, r3);
+    TriPiMkkvCacheStats st;
+    tripi_mkkv_cache_stats(lru, &st);
+    assert(st.entries == 2u && st.doc_index_entries == 2u && st.evictions == 1u);
+    tripi_mkkv_cache_destroy(lru);
+
+    /* B. wipe_tenant, wipe_model, set_model, clear + retained ref safety */
+    TriPiMkkvCache *c = tripi_mkkv_cache_create(blen * 64u, 32);
+    assert(c != NULL);
+    TriPiMkkvCtxCompatInput ma_t1 = make_base_ctx_input("tenant_1", "doc/shared", "r1", pre);
+    TriPiMkkvCtxCompatInput ma_t2 = make_base_ctx_input("tenant_2", "doc/shared", "r1", pre);
+    TriPiMkkvCtxCompatInput mb_t2 = make_base_ctx_input("tenant_2", "doc/shared", "r1", pre);
+    ma_t1.scope_id = ma_t2.scope_id = mb_t2.scope_id = TRIPI_MKKV_SCOPE_DONOR_23_ONLY;
+    ma_t1.model_fp = "model_A";
+    ma_t2.model_fp = "model_A";
+    mb_t2.model_fp = "model_B";
+    TriPiMkkvPutMeta pm_a1, pm_a2, pm_b2;
+    assert(tripi_mkkv_put_meta_set_server_verified(&pm_a1, &ma_t1) == 0);
+    assert(tripi_mkkv_put_meta_set_server_verified(&pm_a2, &ma_t2) == 0);
+    assert(tripi_mkkv_put_meta_set_server_verified(&pm_b2, &mb_t2) == 0);
+
+    assert(tripi_mkkv_cache_put_ex(c, "tenant_1", "ha1", blob, blen, &pm_a1) == TRIPI_MKKV_CACHE_OK);
+    assert(tripi_mkkv_cache_put_ex(c, "tenant_2", "ha2", blob, blen, &pm_a2) == TRIPI_MKKV_CACHE_OK);
+    assert(tripi_mkkv_cache_put_ex(c, "tenant_2", "hb2", blob, blen, &pm_b2) == TRIPI_MKKV_CACHE_OK);
+
+    /* Hold retained ref to ha1 while wiping tenant_1 */
+    TriPiMkkvPageRef *held_a1 = tripi_mkkv_cache_lookup_auto_by_doc(c, "tenant_1", "doc/shared", pm_a1.ctx_compat_sha256, pre);
+    assert(held_a1 != NULL);
+    assert(tripi_mkkv_cache_wipe_tenant(c, "tenant_1") == 1u);
+    assert(tripi_mkkv_cache_lookup_auto_by_doc(c, "tenant_1", "doc/shared", pm_a1.ctx_compat_sha256, pre) == NULL);
+    assert(tripi_mkkv_cache_get_ref(c, "tenant_1", "ha1") == NULL);
+    /* Retained ref stays safely readable until release! */
+    assert(memcmp(held_a1->blob, blob, blen) == 0 && strcmp(held_a1->provenance.model_fp, "model_A") == 0);
+    tripi_mkkv_cache_release(c, held_a1);
+
+    /* tenant_2's entries are untouched; now wipe model_A while retaining ha2 */
+    TriPiMkkvPageRef *held_a2 = tripi_mkkv_cache_lookup_auto_by_doc(c, "tenant_2", "doc/shared", pm_a2.ctx_compat_sha256, pre);
+    assert(held_a2 != NULL);
+    assert(tripi_mkkv_cache_wipe_model(c, "model_A") == 1u);
+    assert(tripi_mkkv_cache_lookup_auto_by_doc(c, "tenant_2", "doc/shared", pm_a2.ctx_compat_sha256, pre) == NULL);
+    /* model_B entry MUST survive wipe_model("model_A") */
+    TriPiMkkvPageRef *live_b2 = tripi_mkkv_cache_lookup_auto_by_doc(c, "tenant_2", "doc/shared", pm_b2.ctx_compat_sha256, pre);
+    assert(live_b2 != NULL && strcmp(live_b2->handle, "hb2") == 0);
+    assert(memcmp(held_a2->blob, blob, blen) == 0);
+    tripi_mkkv_cache_release(c, held_a2);
+    tripi_mkkv_cache_release(c, live_b2);
+
+    /* set_model switches active model to model_C -> wipes model_B, rejects stale model_B puts,
+     * and tags untagged puts as model_C */
+    size_t wiped = 0;
+    assert(tripi_mkkv_cache_set_model(c, "../bad", &wiped) != 0);
+    assert(tripi_mkkv_cache_set_model(c, "model_C", &wiped) == 0 && wiped == 1u);
+    assert(tripi_mkkv_cache_lookup_auto_by_doc(c, "tenant_2", "doc/shared", pm_b2.ctx_compat_sha256, pre) == NULL);
+    /* Stale in-flight capture from old model_B MUST be rejected with CONFLICT after switch to model_C */
+    assert(tripi_mkkv_cache_put_ex(c, "tenant_2", "stale_b", blob, blen, &pm_b2) == TRIPI_MKKV_CACHE_ERR_CONFLICT);
+    assert(tripi_mkkv_cache_lookup_auto_by_doc(c, "tenant_2", "doc/shared", pm_b2.ctx_compat_sha256, pre) == NULL);
+    assert(tripi_mkkv_cache_get_ref(c, "tenant_2", "stale_b") == NULL);
+    assert(tripi_mkkv_cache_put(c, "tenant_2", "untagged_c", blob, blen, 1, false) == TRIPI_MKKV_CACHE_OK);
+    TriPiMkkvPageRef *rc = tripi_mkkv_cache_get_ref(c, "tenant_2", "untagged_c");
+    assert(rc != NULL && strcmp(rc->provenance.model_fp, "model_C") == 0);
+    tripi_mkkv_cache_release(c, rc);
+
+    /* clear / wipe_model(NULL) / set_model(NULL) remove everything including secondary index */
+    assert(tripi_mkkv_cache_wipe_model(c, NULL) == 1u);
+    assert(tripi_mkkv_cache_put(c, "tenant_2", "untagged_c2", blob, blen, 1, false) == TRIPI_MKKV_CACHE_OK);
+    assert(tripi_mkkv_cache_set_model(c, NULL, &wiped) == 0 && wiped == 1u);
+    assert(tripi_mkkv_cache_clear(c) == 0u);
+    tripi_mkkv_cache_stats(c, &st);
+    assert(st.entries == 0u && st.bytes == 0u && st.doc_index_entries == 0u && st.active_refs == 0u);
+
+    /* C. Hash table backward-shift deletion stress across 32 verified docs */
+    TriPiMkkvPutMeta metas[32];
+    char handles[32][32];
+    char doc_ids[32][32];
+    for (int i = 0; i < 32; i++) {
+        snprintf(handles[i], sizeof(handles[i]), "h_%02d", i);
+        snprintf(doc_ids[i], sizeof(doc_ids[i]), "repo/doc_%02d.c", i);
+        TriPiMkkvCtxCompatInput in = make_base_ctx_input("t_hash", doc_ids[i], "r1", pre);
+        in.scope_id = TRIPI_MKKV_SCOPE_DONOR_23_ONLY;
+        assert(tripi_mkkv_put_meta_set_server_verified(&metas[i], &in) == 0);
+        assert(tripi_mkkv_cache_put_ex(c, "t_hash", handles[i], blob, blen, &metas[i]) == TRIPI_MKKV_CACHE_OK);
+    }
+    /* Delete all odd entries -> verify all even entries remain reachable through backward shift */
+    for (int i = 1; i < 32; i += 2) {
+        assert(tripi_mkkv_cache_del(c, "t_hash", handles[i]));
+    }
+    for (int i = 0; i < 32; i++) {
+        TriPiMkkvPageRef *r = tripi_mkkv_cache_lookup_auto_by_doc(
+            c, "t_hash", doc_ids[i], metas[i].ctx_compat_sha256, pre);
+        if (i % 2 == 0) {
+            assert(r != NULL && strcmp(r->handle, handles[i]) == 0);
+            tripi_mkkv_cache_release(c, r);
+        } else {
+            assert(r == NULL);
+        }
+    }
+    tripi_mkkv_cache_stats(c, &st);
+    assert(st.entries == 16u && st.doc_index_entries == 16u && st.active_refs == 0u);
+    assert(tripi_mkkv_cache_clear(c) == 16u);
+    tripi_mkkv_cache_stats(c, &st);
+    assert(st.entries == 0u && st.doc_index_entries == 0u);
 
     tripi_mkkv_cache_destroy(c);
-    printf("ok tripi_mkkv_cache (immutable conflict, reserved mkkv_, mixed-pin 507 preserve, LRU, cross-tenant)\n");
+    free(blob);
+    printf("ok R4 LRU eviction, wipe_tenant, wipe_model, set_model, clear & secondary index stress\n");
+}
+
+static void test_mkkv_json_meta_helpers(void) {
+    const int32_t toks[3] = { 7, 8, 9 };
+    char pre[65];
+    assert(tripi_mkkv_compute_token_prefix_sha256(toks, 3, pre) == 0);
+
+    /* 1. Valid POST /v1/mkkv/pages body with optional doc_id, doc_rev, compatible_prefix_sha256 */
+    char body[1024];
+    snprintf(body, sizeof(body),
+             "{"
+             "\"page_handle\":\"manual_1\","
+             "\"tenant_id\":\"t1\","
+             "\"mongrel_kv_v2_b64\":\"AAAA\","
+             "\"extra_nested\":{\"arr\":[1,2,-3.5e+2,true,false,null,\"\\u0041\\uD83D\\uDE00\"]},"
+             "\"very_long_ignored_key_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":123,"
+             "\"doc_id\":\"docs/guide_v1.md\","
+             "\"doc_rev\":\"git:deadbeef\","
+             "\"compatible_prefix_sha256\":\"%s\""
+             "}", pre);
+
+    TriPiMkkvPutMeta meta;
+    char err[256] = {0};
+    assert(tripi_mkkv_cache_parse_put_meta_json(body, strlen(body), &meta, err, sizeof(err)) == 0);
+    assert(meta.provenance_trust == TRIPI_MKKV_PROV_CLIENT_UNTRUSTED);
+    assert(meta.ctx_compat_sha256[0] == '\0');
+    assert(strcmp(meta.doc_id, "docs/guide_v1.md") == 0);
+    assert(strcmp(meta.doc_rev, "git:deadbeef") == 0);
+    assert(strcmp(meta.compatible_prefix_sha256, pre) == 0);
+
+    /* Explicit null optional fields are accepted and left unset */
+    const char *null_body = "{\"doc_id\":null,\"doc_rev\":null,\"compatible_prefix_sha256\":null,\"provenance_trust\":null,\"ctx_compat_sha256\":null}";
+    assert(tripi_mkkv_cache_parse_put_meta_json(null_body, strlen(null_body), &meta, err, sizeof(err)) == 0);
+    assert(meta.doc_id[0] == '\0' && meta.doc_rev[0] == '\0' && meta.compatible_prefix_sha256[0] == '\0');
+    assert(meta.provenance_trust == TRIPI_MKKV_PROV_CLIENT_UNTRUSTED);
+
+    /* Reject forged provenance_trust or ctx_compat_sha256 in client JSON */
+    const char *forged_trust = "{\"doc_id\":\"a/b\",\"provenance_trust\":\"server_verified\"}";
+    assert(tripi_mkkv_cache_parse_put_meta_json(forged_trust, strlen(forged_trust), &meta, err, sizeof(err)) != 0);
+    char forged_ctx[256];
+    snprintf(forged_ctx, sizeof(forged_ctx), "{\"doc_id\":\"a/b\",\"ctx_compat_sha256\":\"%s\"}", pre);
+    assert(tripi_mkkv_cache_parse_put_meta_json(forged_ctx, strlen(forged_ctx), &meta, err, sizeof(err)) != 0);
+
+    /* Reject duplicate keys, embedded NUL, bad formats, uppercase hex, trailing garbage, malformed syntax */
+    const char *bad_cases[] = {
+        "{\"doc_id\":\"a\",\"doc_id\":\"b\"}",
+        "{\"doc_id\":\"../etc/passwd\"}",
+        "{\"doc_id\":\"/abs/path\"}",
+        "{\"doc_id\":\"has space\"}",
+        "{\"doc_id\":\"\"}",
+        "{\"doc_id\":123}",
+        "{\"doc_id\":\"abc\\u0000def\"}",
+        "{\"doc_rev\":\"bad rev\"}",
+        "{\"compatible_prefix_sha256\":\"0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef\"}",
+        "{\"compatible_prefix_sha256\":\"short\"}",
+        "{\"doc_id\":\"ok\"} trailing",
+        "{\"bad_num\":01}",
+        "{\"lone_surr\":\"\\uD800\"}",
+        "[]",
+        "{",
+    };
+    for (size_t i = 0; i < sizeof(bad_cases) / sizeof(bad_cases[0]); i++) {
+        assert(tripi_mkkv_cache_parse_put_meta_json(bad_cases[i], strlen(bad_cases[i]), &meta, err, sizeof(err)) != 0);
+    }
+
+    /* 2. Test tripi_mkkv_cache_parse_put_meta_jobj directly on stack TriPiJson (no tripi_json.c link needed) */
+    TriPiJson j_doc = { .type = TRIPI_JSON_STRING, .v.str = { .s = "kb/spec.md", .len = 10 } };
+    TriPiJson j_pre = { .type = TRIPI_JSON_STRING, .v.str = { .s = pre, .len = 64 } };
+    char *keys[2] = { "doc_id", "compatible_prefix_sha256" };
+    TriPiJson *vals[2] = { &j_doc, &j_pre };
+    TriPiJson jobj = { .type = TRIPI_JSON_OBJECT, .v.obj = { .keys = keys, .vals = vals, .len = 2, .cap = 2 } };
+    assert(tripi_mkkv_cache_parse_put_meta_jobj(&jobj, &meta, err, sizeof(err)) == 0);
+    assert(meta.provenance_trust == TRIPI_MKKV_PROV_CLIENT_UNTRUSTED);
+    assert(strcmp(meta.doc_id, "kb/spec.md") == 0 && strcmp(meta.compatible_prefix_sha256, pre) == 0);
+
+    /* Reject forged provenance_trust and embedded NUL in TriPiJson path too */
+    TriPiJson j_trust = { .type = TRIPI_JSON_STRING, .v.str = { .s = "server_verified", .len = 15 } };
+    char *bad_keys[2] = { "doc_id", "provenance_trust" };
+    TriPiJson *bad_vals[2] = { &j_doc, &j_trust };
+    TriPiJson bad_jobj = { .type = TRIPI_JSON_OBJECT, .v.obj = { .keys = bad_keys, .vals = bad_vals, .len = 2, .cap = 2 } };
+    assert(tripi_mkkv_cache_parse_put_meta_jobj(&bad_jobj, &meta, err, sizeof(err)) != 0);
+
+    char nul_str[5] = { 'a', 'b', '\0', 'c', '\0' };
+    TriPiJson j_nul = { .type = TRIPI_JSON_STRING, .v.str = { .s = nul_str, .len = 4 } };
+    char *nul_keys[1] = { "doc_id" };
+    TriPiJson *nul_vals[1] = { &j_nul };
+    TriPiJson nul_jobj = { .type = TRIPI_JSON_OBJECT, .v.obj = { .keys = nul_keys, .vals = nul_vals, .len = 1, .cap = 1 } };
+    assert(tripi_mkkv_cache_parse_put_meta_jobj(&nul_jobj, &meta, err, sizeof(err)) != 0);
+
+    /* 3. Serializer helper (both wrapped full JSON object and embeddable fields fragment) */
+    size_t blen = 0;
+    uint8_t *blob = build_scoped_v2_blob(TRIPI_MKKV_SCOPE_DONOR_23_ONLY, 2,
+                                         TRIPI_MKKV_QUANT_INT4_G32, 33, &blen);
+    TriPiMkkvCache *c = tripi_mkkv_cache_create(blen * 4u, 4);
+    assert(c != NULL);
+    TriPiMkkvCtxCompatInput in = make_base_ctx_input("t1", "docs/guide_v1.md", "rev-7", pre);
+    in.scope_id = TRIPI_MKKV_SCOPE_DONOR_23_ONLY;
+    TriPiMkkvPutMeta sv;
+    assert(tripi_mkkv_put_meta_set_server_verified(&sv, &in) == 0);
+    assert(tripi_mkkv_cache_put_ex(c, "t1", "h_fmt", blob, blen, &sv) == TRIPI_MKKV_CACHE_OK);
+
+    TriPiMkkvPageRef *ref = tripi_mkkv_cache_get_ref(c, "t1", "h_fmt");
+    assert(ref != NULL);
+
+    /* Size probe with out_cap=0 returns -1 and exact required length */
+    size_t req_len = 0;
+    assert(tripi_mkkv_cache_format_meta_json(ref, true, NULL, 0, &req_len) != 0);
+    assert(req_len > 100u);
+    char *jbuf = (char *)malloc(req_len + 1u);
+    assert(jbuf != NULL);
+    size_t written = 0;
+    assert(tripi_mkkv_cache_format_meta_json(ref, true, jbuf, req_len + 1u, &written) == 0);
+    assert(written == req_len);
+    assert(jbuf[0] == '{' && jbuf[written - 1u] == '}');
+    assert(strstr(jbuf, "\"scope\":\"donor_23_only\"") != NULL);
+    assert(strstr(jbuf, "\"quant\":\"int4_g32\"") != NULL);
+    assert(strstr(jbuf, "\"layer_mask\":8388608") != NULL); /* 1 << 23 */
+    assert(strstr(jbuf, "\"provenance_trust\":\"server_verified\"") != NULL);
+    assert(strstr(jbuf, "\"auto_routable\":true") != NULL);
+    assert(strstr(jbuf, "\"doc_id\":\"docs/guide_v1.md\"") != NULL);
+    assert(strstr(jbuf, "\"doc_rev\":\"rev-7\"") != NULL);
+    free(jbuf);
+
+    /* Fragment mode (wrap_object = false) */
+    char frag[1024];
+    assert(tripi_mkkv_cache_format_meta_json(ref, false, frag, sizeof(frag), &written) == 0);
+    assert(frag[0] == '"' && frag[written - 1u] != '}');
+    assert(strstr(frag, "\"pos_policy\":\"zero_offset_exact\"") != NULL);
+
+    /* End-to-end JSON upload -> put_ex -> manual hit, auto miss, idempotence, conflict */
+    assert(tripi_mkkv_cache_parse_put_meta_json(body, strlen(body), &meta, err, sizeof(err)) == 0);
+    assert(tripi_mkkv_cache_put_ex(c, "t1", "json_client_h", blob, blen, &meta) == TRIPI_MKKV_CACHE_OK);
+    assert(tripi_mkkv_cache_put_ex(c, "t1", "json_client_h", blob, blen, &meta) == TRIPI_MKKV_CACHE_OK);
+    TriPiMkkvPageRef *jref = tripi_mkkv_cache_get_ref(c, "t1", "json_client_h");
+    assert(jref != NULL && jref->provenance.provenance_trust == TRIPI_MKKV_PROV_CLIENT_UNTRUSTED);
+    assert(strcmp(jref->provenance.doc_id, "docs/guide_v1.md") == 0);
+    tripi_mkkv_cache_release(c, jref);
+    /* Re-uploading same handle with altered doc_rev in JSON -> CONFLICT */
+    TriPiMkkvPutMeta meta2;
+    const char *body2 = "{\"doc_id\":\"docs/guide_v1.md\",\"doc_rev\":\"git:otherrev\"}";
+    assert(tripi_mkkv_cache_parse_put_meta_json(body2, strlen(body2), &meta2, err, sizeof(err)) == 0);
+    assert(tripi_mkkv_cache_put_ex(c, "t1", "json_client_h", blob, blen, &meta2) == TRIPI_MKKV_CACHE_ERR_CONFLICT);
+
+    tripi_mkkv_cache_release(c, ref);
+    tripi_mkkv_cache_destroy(c);
+    free(blob);
+    printf("ok R4 JSON metadata parser/serializer helpers (raw JSON + TriPiJson + anti-forgery)\n");
+}
+
+/* ---- Concurrent TSan + ASan Stress Tests ---- */
+
+typedef struct {
+    TriPiMkkvCache    *cache;
+    uint8_t          **blobs;
+    size_t            *blens;
+    TriPiMkkvPutMeta  *verified_metas;
+    TriPiMkkvPutMeta  *untrusted_metas;
+    char               doc_ids[8][32];
+    char               handles[8][32];
+    char               prefix_sha[65];
+    atomic_int         stop;
+    atomic_ulong       auto_hits;
+    atomic_ulong       manual_hits;
+    atomic_ulong       puts_ok;
+} MkkvStressCtx;
+
+static void *stress_worker_fn(void *arg) {
+    MkkvStressCtx *sc = (MkkvStressCtx *)arg;
+    unsigned int seed = (unsigned int)(uintptr_t)pthread_self() ^ 0x9E3779B9u;
+
+    for (int iter = 0; iter < 400; iter++) {
+        seed = seed * 1664525u + 1013904223u;
+        int slot = (int)((seed >> 16) & 7u);
+        int op   = (int)((seed >> 24) & 15u);
+        const char *tenant = (slot < 4) ? "tenant_0" : "tenant_1";
+
+        if (op < 5) {
+            /* Insert verified entry (may hit OK, CONFLICT, or FULL) */
+            int rc = tripi_mkkv_cache_put_ex(sc->cache, tenant, sc->handles[slot],
+                                             sc->blobs[slot], sc->blens[slot],
+                                             &sc->verified_metas[slot]);
+            if (rc == TRIPI_MKKV_CACHE_OK) {
+                atomic_fetch_add_explicit(&sc->puts_ok, 1u, memory_order_relaxed);
+            } else {
+                assert(rc == TRIPI_MKKV_CACHE_ERR_CONFLICT || rc == TRIPI_MKKV_CACHE_ERR_FULL);
+            }
+        } else if (op == 5) {
+            /* Insert untrusted client entry under distinct handle (NEVER returned by auto-lookup!) */
+            char uh[40];
+            snprintf(uh, sizeof(uh), "cli_%d", slot);
+            int rc = tripi_mkkv_cache_put_ex(sc->cache, tenant, uh,
+                                             sc->blobs[slot], sc->blens[slot],
+                                             &sc->untrusted_metas[slot]);
+            assert(rc == TRIPI_MKKV_CACHE_OK || rc == TRIPI_MKKV_CACHE_ERR_CONFLICT ||
+                   rc == TRIPI_MKKV_CACHE_ERR_FULL);
+        } else if (op < 10) {
+            /* Auto-lookup by doc, validate immutable bytes & metadata while concurrent del/evict/wipe runs */
+            TriPiMkkvPageRef *ref = tripi_mkkv_cache_lookup_auto_by_doc(
+                sc->cache, tenant, sc->doc_ids[slot],
+                sc->verified_metas[slot].ctx_compat_sha256, sc->prefix_sha);
+            if (ref) {
+                assert(ref->provenance.provenance_trust == TRIPI_MKKV_PROV_SERVER_VERIFIED);
+                assert(strcmp(ref->handle, sc->handles[slot]) == 0);
+                assert(ref->len == sc->blens[slot]);
+                assert(memcmp(ref->blob, sc->blobs[slot], ref->len) == 0);
+                assert(ref->n_tokens == 1u && ref->layer_mask == (1ULL << 23));
+                char jbuf[1024];
+                size_t jlen = 0;
+                assert(tripi_mkkv_cache_format_meta_json(ref, true, jbuf, sizeof(jbuf), &jlen) == 0);
+                assert(jlen > 0u);
+                atomic_fetch_add_explicit(&sc->auto_hits, 1u, memory_order_relaxed);
+                tripi_mkkv_cache_release(sc->cache, ref);
+            }
+        } else if (op < 12) {
+            /* Manual handle lookup */
+            TriPiMkkvPageRef *ref = tripi_mkkv_cache_get_ref(sc->cache, tenant, sc->handles[slot]);
+            if (ref) {
+                assert(ref->len == sc->blens[slot]);
+                assert(memcmp(ref->blob, sc->blobs[slot], ref->len) == 0);
+                atomic_fetch_add_explicit(&sc->manual_hits, 1u, memory_order_relaxed);
+                tripi_mkkv_cache_release(sc->cache, ref);
+            }
+        } else if (op == 12) {
+            (void)tripi_mkkv_cache_del(sc->cache, tenant, sc->handles[slot]);
+        } else if (op == 13) {
+            (void)tripi_mkkv_cache_wipe_tenant(sc->cache, tenant);
+        } else if (op == 14) {
+            const char *mfp = (slot & 1) ? "model_X" : "model_Y";
+            (void)tripi_mkkv_cache_wipe_model(sc->cache, mfp);
+        } else {
+            TriPiMkkvCacheStats st;
+            tripi_mkkv_cache_stats(sc->cache, &st);
+            assert(st.doc_index_entries <= st.entries);
+        }
+    }
+    return NULL;
+}
+
+typedef struct {
+    TriPiMkkvCache   *cache;
+    TriPiMkkvPageRef *held_ref;
+    const uint8_t    *expected_blob;
+    size_t            expected_len;
+    pthread_mutex_t   mu;
+    pthread_cond_t    cv;
+    bool              destroyed_called;
+} DeferredDrainCtx;
+
+static void *deferred_drain_holder_fn(void *arg) {
+    DeferredDrainCtx *dc = (DeferredDrainCtx *)arg;
+    pthread_mutex_lock(&dc->mu);
+    while (!dc->destroyed_called) {
+        pthread_cond_wait(&dc->cv, &dc->mu);
+    }
+    pthread_mutex_unlock(&dc->mu);
+
+    /* Even AFTER tripi_mkkv_cache_destroy() returned on main thread, held_ref MUST stay
+     * completely valid and race-free until final release! */
+    assert(dc->held_ref->len == dc->expected_len);
+    assert(memcmp(dc->held_ref->blob, dc->expected_blob, dc->expected_len) == 0);
+    assert(dc->held_ref->provenance.provenance_trust == TRIPI_MKKV_PROV_SERVER_VERIFIED);
+    tripi_mkkv_cache_release(dc->cache, dc->held_ref);
+    return NULL;
+}
+
+static void test_mkkv_cache_concurrency_tsan(void) {
+    const int32_t toks[4] = { 42, 43, 44, 45 };
+    MkkvStressCtx sc;
+    memset(&sc, 0, sizeof(sc));
+    assert(tripi_mkkv_compute_token_prefix_sha256(toks, 4, sc.prefix_sha) == 0);
+
+    uint8_t *blobs[8];
+    size_t blens[8];
+    TriPiMkkvPutMeta vmetas[8];
+    TriPiMkkvPutMeta umetas[8];
+    for (int i = 0; i < 8; i++) {
+        blobs[i] = build_scoped_v2_blob(TRIPI_MKKV_SCOPE_DONOR_23_ONLY, 1,
+                                        TRIPI_MKKV_QUANT_INT4_G32, (uint8_t)(50 + i), &blens[i]);
+        snprintf(sc.doc_ids[i], sizeof(sc.doc_ids[i]), "docs/s_%d.md", i);
+        snprintf(sc.handles[i], sizeof(sc.handles[i]), "srv_%d", i);
+        const char *tenant = (i < 4) ? "tenant_0" : "tenant_1";
+        TriPiMkkvCtxCompatInput in = make_base_ctx_input(tenant, sc.doc_ids[i], "r1", sc.prefix_sha);
+        in.scope_id = TRIPI_MKKV_SCOPE_DONOR_23_ONLY;
+        in.model_fp = (i & 1) ? "model_X" : "model_Y";
+        assert(tripi_mkkv_put_meta_set_server_verified(&vmetas[i], &in) == 0);
+        assert(tripi_mkkv_put_meta_set_client(&umetas[i], sc.doc_ids[i], "r1", sc.prefix_sha) == 0);
+        /* Deliberately plant matching ctx_compat on untrusted entry to verify it is NEVER returned */
+        memcpy(umetas[i].ctx_compat_sha256, vmetas[i].ctx_compat_sha256, 65);
+    }
+    sc.blobs = blobs;
+    sc.blens = blens;
+    sc.verified_metas = vmetas;
+    sc.untrusted_metas = umetas;
+    /* Deliberately tight 4-slot cache to force heavy LRU eviction under concurrency */
+    sc.cache = tripi_mkkv_cache_create(blens[0] * 4u + 128u, 4);
+    assert(sc.cache != NULL);
+
+    pthread_t th[6];
+    for (int i = 0; i < 6; i++) {
+        assert(pthread_create(&th[i], NULL, stress_worker_fn, &sc) == 0);
+    }
+    for (int i = 0; i < 6; i++) {
+        assert(pthread_join(th[i], NULL) == 0);
+    }
+
+    assert(tripi_mkkv_cache_active_refs(sc.cache) == 0u);
+    assert(atomic_load(&sc.puts_ok) > 0u);
+    assert(atomic_load(&sc.auto_hits) > 0u);
+    (void)tripi_mkkv_cache_clear(sc.cache);
+    TriPiMkkvCacheStats st;
+    tripi_mkkv_cache_stats(sc.cache, &st);
+    assert(st.entries == 0u && st.doc_index_entries == 0u && st.active_refs == 0u);
+    tripi_mkkv_cache_destroy(sc.cache);
+
+    /* Deferred drain test: destroy cache while worker thread holds a retained TriPiMkkvPageRef* */
+    TriPiMkkvCache *dc_cache = tripi_mkkv_cache_create(blens[0] * 4u, 4);
+    assert(dc_cache != NULL);
+    assert(tripi_mkkv_cache_put_ex(dc_cache, "tenant_0", "srv_0", blobs[0], blens[0], &vmetas[0]) == TRIPI_MKKV_CACHE_OK);
+    TriPiMkkvPageRef *held = tripi_mkkv_cache_lookup_auto_by_doc(
+        dc_cache, "tenant_0", sc.doc_ids[0], vmetas[0].ctx_compat_sha256, sc.prefix_sha);
+    assert(held != NULL && tripi_mkkv_cache_active_refs(dc_cache) == 1u);
+
+    DeferredDrainCtx dc;
+    memset(&dc, 0, sizeof(dc));
+    dc.cache = dc_cache;
+    dc.held_ref = held;
+    dc.expected_blob = blobs[0];
+    dc.expected_len = blens[0];
+    pthread_mutex_init(&dc.mu, NULL);
+    pthread_cond_init(&dc.cv, NULL);
+
+    pthread_t holder;
+    assert(pthread_create(&holder, NULL, deferred_drain_holder_fn, &dc) == 0);
+
+    /* Destroy while holder still owns ref -> must NOT UAF or leak! */
+    tripi_mkkv_cache_destroy(dc_cache);
+
+    pthread_mutex_lock(&dc.mu);
+    dc.destroyed_called = true;
+    pthread_cond_signal(&dc.cv);
+    pthread_mutex_unlock(&dc.mu);
+
+    assert(pthread_join(holder, NULL) == 0);
+    pthread_cond_destroy(&dc.cv);
+    pthread_mutex_destroy(&dc.mu);
+
+    for (int i = 0; i < 8; i++) free(blobs[i]);
+    printf("ok R4 concurrent TSan/ASan stress (puts=%lu auto_hits=%lu manual_hits=%lu + deferred drain)\n",
+           (unsigned long)atomic_load(&sc.puts_ok),
+           (unsigned long)atomic_load(&sc.auto_hits),
+           (unsigned long)atomic_load(&sc.manual_hits));
 }
 
 int main(void) {
@@ -576,6 +1602,10 @@ int main(void) {
     test_dequant_rope_rebase_all_quants();
     test_pld_l2_only();
     test_mkkv_cache();
+    test_mkkv_provenance_and_auto_routing();
+    test_mkkv_wipes_eviction_and_secondary_index();
+    test_mkkv_json_meta_helpers();
+    test_mkkv_cache_concurrency_tsan();
     printf("test_mkkv_unit: ALL PASS\n");
     return 0;
 }
