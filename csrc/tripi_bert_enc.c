@@ -1,0 +1,1675 @@
+/*
+ * tripi_bert_enc.c - Real Bidirectional BERT / RoBERTa / XLM-R Encoder (V7).
+ */
+#define _GNU_SOURCE
+
+#include "tripi_bert_enc.h"
+
+#include <ctype.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef M_SQRT1_2
+#define M_SQRT1_2 0.70710678118654752440
+#endif
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+/* ============================================================================
+ * Internal Helpers (Errors, IEEE-754 F16/Q8_0 Conversions, GGUF KV Access)
+ * ============================================================================ */
+static void set_err(char *buf, size_t cap, const char *fmt, ...) {
+    if (!buf || cap == 0u) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, cap, fmt, ap);
+    va_end(ap);
+}
+
+static inline float bert_fp16_to_f32(uint16_t h) {
+    uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16;
+    uint32_t exp  = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x03FFu;
+    uint32_t bits;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            bits = sign;
+        } else {
+            uint32_t e = 127u - 14u;
+            while ((mant & 0x0400u) == 0u) { mant <<= 1; e--; }
+            mant &= 0x03FFu;
+            bits = sign | (e << 23) | (mant << 13);
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 127u - 15u) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+static inline uint16_t bert_f32_to_fp16(float x) {
+    uint32_t bits = 0u;
+    memcpy(&bits, &x, sizeof(bits));
+    uint16_t sign = (uint16_t)((bits >> 16) & 0x8000u);
+    uint32_t exp  = (bits >> 23) & 0xFFu;
+    uint32_t mant = bits & 0x007FFFFFu;
+
+    if (exp == 255u) {
+        if (mant != 0u) return (uint16_t)(sign | 0x7E00u); /* qNaN */
+        return (uint16_t)(sign | 0x7C00u);                 /* Inf */
+    }
+    int32_t new_exp = (int32_t)exp - 127 + 15;
+    if (new_exp >= 31) {
+        return (uint16_t)(sign | 0x7C00u);
+    }
+    if (new_exp <= 0) {
+        if (new_exp < -10) return sign;
+        uint32_t m = mant | 0x00800000u;
+        int shift = 14 - new_exp;
+        uint32_t rounded = (m + (1u << (shift - 1))) >> shift;
+        return (uint16_t)(sign | (uint16_t)rounded);
+    }
+    /* Round to nearest even */
+    uint32_t half_m = mant >> 13;
+    uint32_t rem    = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (half_m & 1u))) {
+        half_m++;
+        if (half_m == 0x0400u) {
+            half_m = 0u;
+            new_exp++;
+            if (new_exp >= 31) return (uint16_t)(sign | 0x7C00u);
+        }
+    }
+    return (uint16_t)(sign | ((uint16_t)new_exp << 10) | (uint16_t)half_m);
+}
+
+static inline float bert_bf16_to_f32(uint16_t b) {
+    uint32_t bits = ((uint32_t)b) << 16;
+    float f = 0.0f;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+static const TriPiGgufKv *bert_kv_arch(const TriPiGguf *g, const char *arch, const char *suf) {
+    if (!g || !arch || !arch[0] || !suf) return NULL;
+    char key[192];
+    int n = snprintf(key, sizeof(key), "%s.%s", arch, suf);
+    if (n <= 0 || (size_t)n >= sizeof(key)) return NULL;
+    return tripi_gguf_find_kv(g, key);
+}
+
+static int64_t bert_kv_i64(const TriPiGgufKv *kv, int64_t def) {
+    if (!kv) return def;
+    switch (kv->vtype) {
+        case TRIPI_GGUF_TYPE_UINT8:
+        case TRIPI_GGUF_TYPE_UINT16:
+        case TRIPI_GGUF_TYPE_UINT32:
+        case TRIPI_GGUF_TYPE_UINT64: return (int64_t)kv->v.u64;
+        case TRIPI_GGUF_TYPE_INT8:
+        case TRIPI_GGUF_TYPE_INT16:
+        case TRIPI_GGUF_TYPE_INT32:
+        case TRIPI_GGUF_TYPE_INT64:  return kv->v.i64;
+        default:                     return def;
+    }
+}
+
+static double bert_kv_f64(const TriPiGgufKv *kv, double def) {
+    if (!kv) return def;
+    switch (kv->vtype) {
+        case TRIPI_GGUF_TYPE_FLOAT32:
+        case TRIPI_GGUF_TYPE_FLOAT64: return kv->v.f64;
+        default:                      return def;
+    }
+}
+
+/* ============================================================================
+ * Public Name, Geometry, Packer, Config & Capability Helpers
+ * ============================================================================ */
+const char *tripi_bert_arch_name(TriPiBertArch arch) {
+    switch (arch) {
+        case TRIPI_BERT_ARCH_BERT:        return "bert";
+        case TRIPI_BERT_ARCH_ROBERTA:     return "roberta";
+        case TRIPI_BERT_ARCH_XLM_ROBERTA: return "xlm-roberta";
+        case TRIPI_BERT_ARCH_UNKNOWN:
+        default:                          return "unknown";
+    }
+}
+
+const char *tripi_bert_dtype_name(TriPiBertWeightDtype dt) {
+    switch (dt) {
+        case TRIPI_BERT_DTYPE_F32:  return "cpu_fp32";
+        case TRIPI_BERT_DTYPE_F16:  return "cpu_f16";
+        case TRIPI_BERT_DTYPE_Q8_0: return "cpu_q8_0";
+        default:                    return "unsupported";
+    }
+}
+
+const char *tripi_bert_pooling_name(TriPiBertPooling pool) {
+    switch (pool) {
+        case TRIPI_BERT_POOL_CLS:  return "cls";
+        case TRIPI_BERT_POOL_MEAN: return "mean";
+        case TRIPI_BERT_POOL_MAX:  return "max";
+        default:                   return "unknown";
+    }
+}
+
+const char *tripi_bert_status_name(TriPiBertStatus st) {
+    switch (st) {
+        case TRIPI_BERT_OK:                  return "ok";
+        case TRIPI_BERT_ERR_INVALID_ARG:     return "invalid_arg";
+        case TRIPI_BERT_ERR_INVALID_CONFIG:  return "invalid_config";
+        case TRIPI_BERT_ERR_UNSUPPORTED:     return "unsupported";
+        case TRIPI_BERT_ERR_BAD_WEIGHTS:     return "bad_weights";
+        case TRIPI_BERT_ERR_BAD_TOKEN_ID:    return "bad_token_id";
+        case TRIPI_BERT_ERR_SEQ_TOO_LONG:    return "seq_too_long";
+        case TRIPI_BERT_ERR_EMPTY_MASK:      return "empty_attention_mask";
+        case TRIPI_BERT_ERR_DEGENERATE_NORM: return "degenerate_norm";
+        case TRIPI_BERT_ERR_OOM:             return "out_of_memory";
+        default:                             return "error";
+    }
+}
+
+size_t tripi_bert_matrix_nbytes(int32_t rows, int32_t cols, TriPiBertWeightDtype dtype) {
+    if (rows <= 0 || cols <= 0) return 0u;
+    size_t row_bytes = 0u;
+    switch (dtype) {
+        case TRIPI_BERT_DTYPE_F32:
+            if ((size_t)cols > SIZE_MAX / 4u) return 0u;
+            row_bytes = (size_t)cols * 4u;
+            break;
+        case TRIPI_BERT_DTYPE_F16:
+            if ((size_t)cols > SIZE_MAX / 2u) return 0u;
+            row_bytes = (size_t)cols * 2u;
+            break;
+        case TRIPI_BERT_DTYPE_Q8_0:
+            if ((cols % 32) != 0) return 0u;
+            if ((size_t)(cols / 32) > SIZE_MAX / 34u) return 0u;
+            row_bytes = (size_t)(cols / 32) * 34u;
+            break;
+        default:
+            return 0u;
+    }
+    if ((size_t)rows > SIZE_MAX / row_bytes) return 0u;
+    return (size_t)rows * row_bytes;
+}
+
+int tripi_bert_pack_f16_matrix(const float *src, int32_t rows, int32_t cols, uint16_t *dst) {
+    if (!src || !dst || rows <= 0 || cols <= 0) return -1;
+    size_t n = (size_t)rows * (size_t)cols;
+    for (size_t i = 0; i < n; i++) {
+        dst[i] = bert_f32_to_fp16(src[i]);
+    }
+    return 0;
+}
+
+int tripi_bert_pack_q8_0_matrix(const float *src, int32_t rows, int32_t cols, uint8_t *dst) {
+    if (!src || !dst || rows <= 0 || cols <= 0 || (cols % 32) != 0) return -1;
+    int32_t nb = cols / 32;
+    size_t row_bytes = (size_t)nb * 34u;
+    for (int32_t r = 0; r < rows; r++) {
+        const float *sr = src + (size_t)r * (size_t)cols;
+        uint8_t *dr = dst + (size_t)r * row_bytes;
+        for (int32_t b = 0; b < nb; b++) {
+            const float *x = sr + (size_t)b * 32u;
+            float amax = 0.0f;
+            for (int i = 0; i < 32; i++) {
+                float a = fabsf(x[i]);
+                if (a > amax) amax = a;
+            }
+            float d  = amax / 127.0f;
+            float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+            uint16_t dh = bert_f32_to_fp16(d);
+            uint8_t *blk = dr + (size_t)b * 34u;
+            memcpy(blk, &dh, 2u);
+            int8_t *qs = (int8_t *)(blk + 2u);
+            for (int i = 0; i < 32; i++) {
+                long q = lrintf(x[i] * id);
+                if (q > 127)  q = 127;
+                if (q < -127) q = -127;
+                qs[i] = (int8_t)q;
+            }
+        }
+    }
+    return 0;
+}
+
+void tripi_bert_config_init(TriPiBertConfig *cfg, TriPiBertArch arch) {
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->arch             = arch;
+    cfg->gelu_mode        = TRIPI_BERT_GELU_EXACT;
+    cfg->weight_dtype     = TRIPI_BERT_DTYPE_F32;
+    cfg->is_bidirectional = true;
+    cfg->layer_norm_eps   = 1e-12f;
+
+    if (arch == TRIPI_BERT_ARCH_XLM_ROBERTA || arch == TRIPI_BERT_ARCH_ROBERTA) {
+        cfg->tok_kind        = TRIPI_BERT_TOK_UNIGRAM;
+        cfg->default_pooling = TRIPI_BERT_POOL_CLS;
+        cfg->cls_id          = 0; /* <s> */
+        cfg->pad_id          = 1; /* <pad> */
+        cfg->sep_id          = 2; /* </s> */
+        cfg->unk_id          = 3; /* <unk> */
+        cfg->pos_offset      = 2; /* pad_id + 1 */
+        cfg->type_vocab_size = 1;
+        cfg->lowercase       = false;
+        cfg->layer_norm_eps  = 1e-5f;
+    } else {
+        cfg->tok_kind        = TRIPI_BERT_TOK_WORDPIECE;
+        cfg->default_pooling = TRIPI_BERT_POOL_MEAN;
+        cfg->pad_id          = 0;   /* [PAD] */
+        cfg->unk_id          = 100; /* [UNK] */
+        cfg->cls_id          = 101; /* [CLS] */
+        cfg->sep_id          = 102; /* [SEP] */
+        cfg->pos_offset      = 0;
+        cfg->type_vocab_size = 2;
+        cfg->lowercase       = true;
+    }
+}
+
+TriPiBertStatus tripi_bert_validate_config(const TriPiBertConfig *cfg, char *err_buf, size_t err_cap) {
+    if (!cfg) {
+        set_err(err_buf, err_cap, "NULL TriPiBertConfig");
+        return TRIPI_BERT_ERR_INVALID_ARG;
+    }
+    if (cfg->arch != TRIPI_BERT_ARCH_BERT &&
+        cfg->arch != TRIPI_BERT_ARCH_ROBERTA &&
+        cfg->arch != TRIPI_BERT_ARCH_XLM_ROBERTA) {
+        set_err(err_buf, err_cap, "unsupported bidirectional encoder arch=%d", (int)cfg->arch);
+        return TRIPI_BERT_ERR_INVALID_CONFIG;
+    }
+    if (!cfg->is_bidirectional) {
+        set_err(err_buf, err_cap,
+                "bidirectional encoder rejects causal configuration (is_bidirectional must be true)");
+        return TRIPI_BERT_ERR_INVALID_CONFIG;
+    }
+    if (cfg->n_layers <= 0 || cfg->n_layers > TRIPI_BERT_MAX_LAYERS) {
+        set_err(err_buf, err_cap, "invalid n_layers=%d (must be in [1, %d])",
+                cfg->n_layers, TRIPI_BERT_MAX_LAYERS);
+        return TRIPI_BERT_ERR_INVALID_CONFIG;
+    }
+    if (cfg->hidden_dim < 4 || cfg->hidden_dim > 8192 ||
+        cfg->n_heads <= 0 || cfg->n_heads > 128 ||
+        (cfg->hidden_dim % cfg->n_heads) != 0) {
+        set_err(err_buf, err_cap, "invalid hidden_dim=%d / n_heads=%d",
+                cfg->hidden_dim, cfg->n_heads);
+        return TRIPI_BERT_ERR_INVALID_CONFIG;
+    }
+    if (cfg->ffn_dim < 4 || cfg->ffn_dim > 32768) {
+        set_err(err_buf, err_cap, "invalid ffn_dim=%d", cfg->ffn_dim);
+        return TRIPI_BERT_ERR_INVALID_CONFIG;
+    }
+    if (cfg->vocab_size < 4 || cfg->vocab_size > 512000) {
+        set_err(err_buf, err_cap, "invalid vocab_size=%d", cfg->vocab_size);
+        return TRIPI_BERT_ERR_INVALID_CONFIG;
+    }
+    if (cfg->max_position_embeddings < 4 || cfg->max_position_embeddings > TRIPI_BERT_MAX_SEQ) {
+        set_err(err_buf, err_cap, "invalid max_position_embeddings=%d",
+                cfg->max_position_embeddings);
+        return TRIPI_BERT_ERR_INVALID_CONFIG;
+    }
+    if (cfg->type_vocab_size < 1 || cfg->type_vocab_size > 16) {
+        set_err(err_buf, err_cap, "invalid type_vocab_size=%d", cfg->type_vocab_size);
+        return TRIPI_BERT_ERR_INVALID_CONFIG;
+    }
+    if (cfg->pos_offset < 0 || cfg->pos_offset >= cfg->max_position_embeddings - 2) {
+        set_err(err_buf, err_cap, "invalid pos_offset=%d for max_pos=%d",
+                cfg->pos_offset, cfg->max_position_embeddings);
+        return TRIPI_BERT_ERR_INVALID_CONFIG;
+    }
+    if (cfg->cls_id < 0 || cfg->cls_id >= cfg->vocab_size ||
+        cfg->sep_id < 0 || cfg->sep_id >= cfg->vocab_size ||
+        cfg->pad_id < 0 || cfg->pad_id >= cfg->vocab_size ||
+        cfg->unk_id < 0 || cfg->unk_id >= cfg->vocab_size) {
+        set_err(err_buf, err_cap, "special token IDs out of vocab range [0, %d)", cfg->vocab_size);
+        return TRIPI_BERT_ERR_INVALID_CONFIG;
+    }
+    if (!isfinite(cfg->layer_norm_eps) || cfg->layer_norm_eps <= 0.0f || cfg->layer_norm_eps >= 1.0f) {
+        set_err(err_buf, err_cap, "invalid layer_norm_eps=%.3e", (double)cfg->layer_norm_eps);
+        return TRIPI_BERT_ERR_INVALID_CONFIG;
+    }
+    if (cfg->gelu_mode != TRIPI_BERT_GELU_EXACT && cfg->gelu_mode != TRIPI_BERT_GELU_TANH) {
+        set_err(err_buf, err_cap, "invalid gelu_mode=%d", (int)cfg->gelu_mode);
+        return TRIPI_BERT_ERR_INVALID_CONFIG;
+    }
+    if (cfg->default_pooling != TRIPI_BERT_POOL_CLS &&
+        cfg->default_pooling != TRIPI_BERT_POOL_MEAN &&
+        cfg->default_pooling != TRIPI_BERT_POOL_MAX) {
+        set_err(err_buf, err_cap, "invalid default_pooling=%d", (int)cfg->default_pooling);
+        return TRIPI_BERT_ERR_INVALID_CONFIG;
+    }
+    if (cfg->weight_dtype != TRIPI_BERT_DTYPE_F32 &&
+        cfg->weight_dtype != TRIPI_BERT_DTYPE_F16 &&
+        cfg->weight_dtype != TRIPI_BERT_DTYPE_Q8_0) {
+        set_err(err_buf, err_cap, "unsupported weight_dtype=%d", (int)cfg->weight_dtype);
+        return TRIPI_BERT_ERR_UNSUPPORTED;
+    }
+    if (cfg->weight_dtype == TRIPI_BERT_DTYPE_Q8_0 &&
+        ((cfg->hidden_dim % 32) != 0 || (cfg->ffn_dim % 32) != 0)) {
+        set_err(err_buf, err_cap, "Q8_0 requires hidden_dim (%d) and ffn_dim (%d) multiples of 32",
+                cfg->hidden_dim, cfg->ffn_dim);
+        return TRIPI_BERT_ERR_INVALID_CONFIG;
+    }
+    return TRIPI_BERT_OK;
+}
+
+void tripi_bert_query_caps(const TriPiBertConfig *cfg_opt, TriPiBertCaps *out_caps) {
+    if (!out_caps) return;
+    memset(out_caps, 0, sizeof(*out_caps));
+    /* Report ONLY genuinely demonstrated CPU execution modes. */
+    out_caps->cpu_fp32           = true;
+    out_caps->cpu_f16            = true;
+    out_caps->cpu_q8_0           = true;
+    out_caps->npu_verified       = false;
+    out_caps->npu_enabled        = false;
+    out_caps->gpu_verified       = false;
+    out_caps->is_bidirectional   = true;
+    out_caps->supports_wordpiece = true;
+    out_caps->supports_unigram   = true;
+    out_caps->supports_cls_pool  = true;
+    out_caps->supports_mean_pool = true;
+    out_caps->supports_max_pool  = true;
+    snprintf(out_caps->active_mode, sizeof(out_caps->active_mode), "%s",
+             cfg_opt ? tripi_bert_dtype_name(cfg_opt->weight_dtype) : "cpu_fp32");
+    snprintf(out_caps->npu_status_note, sizeof(out_caps->npu_status_note),
+             "npu unverified/off pending post-CPU-parity CIX P1 qualification; "
+             "historical ~667 tok/s in docs/SKY1_ACPI_TEST_REPORT.md must be re-measured locally");
+}
+
+static bool bert_arch_match(const TriPiArchProbe *p) {
+    if (!p || !p->arch || p->expert_count > 0) return false;
+    return (strcmp(p->arch, "bert") == 0 ||
+            strcmp(p->arch, "roberta") == 0 ||
+            strcmp(p->arch, "xlm-roberta") == 0);
+}
+
+TriPiArchDescriptor tripi_bert_arch_descriptor(void) {
+    TriPiArchDescriptor d;
+    memset(&d, 0, sizeof(d));
+    d.name              = "bert_encoder";
+    d.family            = 107; /* V7 dedicated bidirectional encoder family */
+    d.caps              = TRIPI_CAP_PREFILL | TRIPI_CAP_PREFILL_ALL_H | TRIPI_CAP_STANDALONE;
+    d.supported_kv_mask = TRIPI_KV_FMT_NONE; /* Encoders have no autoregressive KV cache */
+    d.default_kv_type   = 0;
+    d.drafter_caps      = TRIPI_DRAFT_CAP_NONE;
+    d.max_batch         = 1;
+    d.max_slots         = 1;
+    d.match             = bert_arch_match;
+    return d;
+}
+
+/* ============================================================================
+ * WordPiece & Unigram Vocabulary / Token Preparation
+ * ============================================================================ */
+struct TriPiBertVocab {
+    TriPiBertTokKind kind;
+    int32_t          vocab_size;
+    int32_t          unk_id;
+    bool             lowercase;
+    char           **tokens;
+    size_t          *tok_lens;
+    float           *scores;      /* [vocab_size] */
+    int32_t         *hash_table;  /* open-addressed: stores (id + 1), 0 = empty */
+    uint32_t         hash_mask;
+    size_t           max_tok_len;
+};
+
+static uint64_t fnv1a_str(const char *s, size_t n) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint8_t)s[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint32_t bert_next_pow2(size_t v) {
+    size_t p = 16u;
+    while (p < v && p < (1u << 28)) p <<= 1u;
+    return (uint32_t)p;
+}
+
+static int32_t vocab_lookup(const TriPiBertVocab *v, const char *s, size_t len) {
+    if (!v || !s || !v->hash_table) return -1;
+    uint32_t slot = (uint32_t)(fnv1a_str(s, len) & (uint64_t)v->hash_mask);
+    for (uint32_t step = 0; step <= v->hash_mask; step++) {
+        int32_t e = v->hash_table[slot];
+        if (e == 0) return -1;
+        int32_t id = e - 1;
+        if (v->tok_lens[id] == len && memcmp(v->tokens[id], s, len) == 0) {
+            return id;
+        }
+        slot = (slot + 1u) & v->hash_mask;
+    }
+    return -1;
+}
+
+TriPiBertVocab *tripi_bert_vocab_create(
+    TriPiBertTokKind kind,
+    const char *const *tokens,
+    const float *scores_opt,
+    int32_t vocab_size,
+    int32_t unk_id,
+    bool lowercase,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!tokens || vocab_size <= 0 || vocab_size > 512000) {
+        set_err(err_buf, err_cap, "invalid vocabulary arguments");
+        return NULL;
+    }
+    if (unk_id < 0 || unk_id >= vocab_size) {
+        set_err(err_buf, err_cap, "unk_id=%d out of range [0, %d)", unk_id, vocab_size);
+        return NULL;
+    }
+
+    TriPiBertVocab *v = (TriPiBertVocab *)calloc(1u, sizeof(TriPiBertVocab));
+    if (!v) { set_err(err_buf, err_cap, "OOM allocating vocab"); return NULL; }
+    v->kind       = kind;
+    v->vocab_size = vocab_size;
+    v->unk_id     = unk_id;
+    v->lowercase  = lowercase;
+
+    uint32_t hcap = bert_next_pow2((size_t)vocab_size * 2u + 8u);
+    v->hash_mask  = hcap - 1u;
+    v->tokens     = (char   **)calloc((size_t)vocab_size, sizeof(char *));
+    v->tok_lens   = (size_t  *)calloc((size_t)vocab_size, sizeof(size_t));
+    v->scores     = (float   *)calloc((size_t)vocab_size, sizeof(float));
+    v->hash_table = (int32_t *)calloc((size_t)hcap, sizeof(int32_t));
+    if (!v->tokens || !v->tok_lens || !v->scores || !v->hash_table) {
+        tripi_bert_vocab_destroy(v);
+        set_err(err_buf, err_cap, "OOM allocating vocab tables");
+        return NULL;
+    }
+
+    for (int32_t i = 0; i < vocab_size; i++) {
+        const char *s = tokens[i] ? tokens[i] : "";
+        size_t len = strlen(s);
+        v->tokens[i] = (char *)malloc(len + 1u);
+        if (!v->tokens[i]) {
+            tripi_bert_vocab_destroy(v);
+            set_err(err_buf, err_cap, "OOM copying vocab token %d", i);
+            return NULL;
+        }
+        memcpy(v->tokens[i], s, len + 1u);
+        v->tok_lens[i] = len;
+        if (len > v->max_tok_len) v->max_tok_len = len;
+        v->scores[i] = scores_opt ? scores_opt[i] : -((float)len + 1.0f);
+
+        uint32_t slot = (uint32_t)(fnv1a_str(s, len) & (uint64_t)v->hash_mask);
+        while (v->hash_table[slot] != 0) {
+            int32_t existing = v->hash_table[slot] - 1;
+            if (v->tok_lens[existing] == len && memcmp(v->tokens[existing], s, len) == 0) break;
+            slot = (slot + 1u) & v->hash_mask;
+        }
+        if (v->hash_table[slot] == 0) v->hash_table[slot] = i + 1;
+    }
+    return v;
+}
+
+TriPiBertVocab *tripi_bert_vocab_from_gguf(
+    const TriPiGguf *g,
+    TriPiBertTokKind kind,
+    bool lowercase,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!g) { set_err(err_buf, err_cap, "NULL GGUF"); return NULL; }
+    const TriPiGgufKv *kv_t = tripi_gguf_find_kv(g, "tokenizer.ggml.tokens");
+    if (!kv_t || kv_t->vtype != TRIPI_GGUF_TYPE_ARRAY ||
+        kv_t->v.arr.elem_type != TRIPI_GGUF_TYPE_STRING ||
+        kv_t->v.arr.count < 4u || kv_t->v.arr.count > 512000u) {
+        set_err(err_buf, err_cap, "GGUF missing valid tokenizer.ggml.tokens array");
+        return NULL;
+    }
+    int32_t vsz = (int32_t)kv_t->v.arr.count;
+    int32_t unk = (int32_t)bert_kv_i64(tripi_gguf_find_kv(g, "tokenizer.ggml.unknown_token_id"),
+                                       (kind == TRIPI_BERT_TOK_UNIGRAM) ? 3 : 0);
+    if (unk < 0 || unk >= vsz) unk = 0;
+
+    const char **ptrs = (const char **)calloc((size_t)vsz, sizeof(const char *));
+    float *scores = NULL;
+    if (!ptrs) { set_err(err_buf, err_cap, "OOM"); return NULL; }
+    for (int32_t i = 0; i < vsz; i++) {
+        ptrs[i] = kv_t->v.arr.data.strs[i].data ? kv_t->v.arr.data.strs[i].data : "";
+    }
+    const TriPiGgufKv *kv_s = tripi_gguf_find_kv(g, "tokenizer.ggml.scores");
+    if (kv_s && kv_s->vtype == TRIPI_GGUF_TYPE_ARRAY && kv_s->v.arr.count == (uint64_t)vsz &&
+        kv_s->v.arr.elem_type == TRIPI_GGUF_TYPE_FLOAT32 && kv_s->v.arr.data.f32) {
+        scores = kv_s->v.arr.data.f32;
+    }
+    TriPiBertVocab *v = tripi_bert_vocab_create(kind, ptrs, scores, vsz, unk, lowercase, err_buf, err_cap);
+    free(ptrs);
+    return v;
+}
+
+void tripi_bert_vocab_destroy(TriPiBertVocab *v) {
+    if (!v) return;
+    if (v->tokens) {
+        for (int32_t i = 0; i < v->vocab_size; i++) free(v->tokens[i]);
+        free(v->tokens);
+    }
+    free(v->tok_lens);
+    free(v->scores);
+    free(v->hash_table);
+    free(v);
+}
+
+static bool is_ascii_punct(unsigned char c) {
+    return (c >= 33 && c <= 47) || (c >= 58 && c <= 64) ||
+           (c >= 91 && c <= 96) || (c >= 123 && c <= 126);
+}
+
+static int push_id(int32_t **arr, int32_t *len, int32_t *cap, int32_t id) {
+    if (*len >= *cap) {
+        int32_t nc = (*cap > 0) ? (*cap * 2) : 64;
+        int32_t *na = (int32_t *)realloc(*arr, (size_t)nc * sizeof(int32_t));
+        if (!na) return -1;
+        *arr = na;
+        *cap = nc;
+    }
+    (*arr)[(*len)++] = id;
+    return 0;
+}
+
+static int wordpiece_encode_word(
+    const TriPiBertVocab *v,
+    const char *word,
+    size_t wlen,
+    int32_t **out_arr,
+    int32_t *out_len,
+    int32_t *out_cap
+) {
+    if (wlen == 0u) return 0;
+    int32_t tmp[128];
+    int32_t n_tmp = 0;
+    size_t start = 0u;
+    bool bad = false;
+
+    char *scratch = (char *)malloc(wlen + 4u);
+    if (!scratch) return -1;
+
+    while (start < wlen) {
+        size_t end = wlen;
+        int32_t found = -1;
+        while (start < end) {
+            size_t sub_len = end - start;
+            size_t qlen = 0u;
+            if (start > 0u) {
+                scratch[0] = '#';
+                scratch[1] = '#';
+                memcpy(scratch + 2u, word + start, sub_len);
+                qlen = sub_len + 2u;
+            } else {
+                memcpy(scratch, word + start, sub_len);
+                qlen = sub_len;
+            }
+            int32_t id = vocab_lookup(v, scratch, qlen);
+            if (id >= 0) { found = id; break; }
+            end--;
+        }
+        if (found < 0 || n_tmp >= 128) {
+            bad = true;
+            break;
+        }
+        tmp[n_tmp++] = found;
+        start = end;
+    }
+    free(scratch);
+
+    if (bad) {
+        return push_id(out_arr, out_len, out_cap, v->unk_id);
+    }
+    for (int32_t i = 0; i < n_tmp; i++) {
+        if (push_id(out_arr, out_len, out_cap, tmp[i]) != 0) return -1;
+    }
+    return 0;
+}
+
+static int32_t encode_wordpiece(const TriPiBertVocab *v, const char *text, size_t len, int32_t **out_ids) {
+    char *norm = (char *)malloc(len + 1u);
+    if (!norm) return -1;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)text[i];
+        norm[i] = v->lowercase ? (char)tolower(c) : (char)c;
+    }
+    norm[len] = '\0';
+
+    int32_t *ids = NULL;
+    int32_t n = 0, cap = 0;
+    size_t i = 0u;
+    while (i < len) {
+        unsigned char c = (unsigned char)norm[i];
+        if (isspace(c)) { i++; continue; }
+        if (is_ascii_punct(c)) {
+            if (wordpiece_encode_word(v, norm + i, 1u, &ids, &n, &cap) != 0) {
+                free(norm); free(ids); return -1;
+            }
+            i++;
+            continue;
+        }
+        size_t s = i;
+        while (i < len && !isspace((unsigned char)norm[i]) && !is_ascii_punct((unsigned char)norm[i])) {
+            i++;
+        }
+        if (wordpiece_encode_word(v, norm + s, i - s, &ids, &n, &cap) != 0) {
+            free(norm); free(ids); return -1;
+        }
+    }
+    free(norm);
+    *out_ids = ids;
+    return n;
+}
+
+/* SentencePiece Unigram Viterbi encoding with U+2581 ('▁') space normalization */
+static int32_t encode_unigram(const TriPiBertVocab *v, const char *text, size_t len, int32_t **out_ids) {
+    static const char kSpU[3] = { (char)0xE2, (char)0x96, (char)0x81 };
+    if (len == 0u) { *out_ids = NULL; return 0; }
+
+    /* Normalize leading space + ASCII whitespace runs to U+2581 */
+    size_t cap_norm = len * 3u + 4u;
+    char *norm = (char *)malloc(cap_norm);
+    if (!norm) return -1;
+    size_t nlen = 0u;
+    bool prev_space = true; /* SentencePiece adds leading ▁ before first word */
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)text[i];
+        if (isspace(c)) {
+            prev_space = true;
+        } else {
+            if (prev_space) {
+                memcpy(norm + nlen, kSpU, 3u);
+                nlen += 3u;
+                prev_space = false;
+            }
+            norm[nlen++] = (char)c;
+        }
+    }
+    if (nlen == 0u) { free(norm); *out_ids = NULL; return 0; }
+
+    double  *best_score = (double  *)malloc((nlen + 1u) * sizeof(double));
+    int32_t *best_prev  = (int32_t *)malloc((nlen + 1u) * sizeof(int32_t));
+    int32_t *best_tok   = (int32_t *)malloc((nlen + 1u) * sizeof(int32_t));
+    if (!best_score || !best_prev || !best_tok) {
+        free(norm); free(best_score); free(best_prev); free(best_tok);
+        return -1;
+    }
+    for (size_t i = 0; i <= nlen; i++) {
+        best_score[i] = -1e30;
+        best_prev[i]  = -1;
+        best_tok[i]   = v->unk_id;
+    }
+    best_score[0] = 0.0;
+
+    size_t max_piece = (v->max_tok_len > 0u) ? v->max_tok_len : 32u;
+    for (size_t i = 0; i < nlen; i++) {
+        if (best_score[i] <= -1e29) continue;
+        bool matched_any = false;
+        size_t lim = (i + max_piece < nlen) ? (i + max_piece) : nlen;
+        for (size_t j = i + 1u; j <= lim; j++) {
+            int32_t id = vocab_lookup(v, norm + i, j - i);
+            if (id >= 0) {
+                matched_any = true;
+                double cand = best_score[i] + (double)v->scores[id];
+                if (cand > best_score[j]) {
+                    best_score[j] = cand;
+                    best_prev[j]  = (int32_t)i;
+                    best_tok[j]   = id;
+                }
+            }
+        }
+        if (!matched_any) {
+            /* Advance one UTF-8 character as UNK */
+            size_t adv = 1u;
+            unsigned char c = (unsigned char)norm[i];
+            if ((c & 0xE0u) == 0xC0u && i + 2u <= nlen) adv = 2u;
+            else if ((c & 0xF0u) == 0xE0u && i + 3u <= nlen) adv = 3u;
+            else if ((c & 0xF8u) == 0xF0u && i + 4u <= nlen) adv = 4u;
+            size_t j = i + adv;
+            double cand = best_score[i] - 100.0;
+            if (cand > best_score[j]) {
+                best_score[j] = cand;
+                best_prev[j]  = (int32_t)i;
+                best_tok[j]   = v->unk_id;
+            }
+        }
+    }
+
+    int32_t *rev = NULL;
+    int32_t n = 0, cap = 0;
+    size_t cur = nlen;
+    while (cur > 0u) {
+        if (best_prev[cur] < 0) { free(norm); free(best_score); free(best_prev); free(best_tok); free(rev); return -1; }
+        if (push_id(&rev, &n, &cap, best_tok[cur]) != 0) {
+            free(norm); free(best_score); free(best_prev); free(best_tok); free(rev); return -1;
+        }
+        cur = (size_t)best_prev[cur];
+    }
+    for (int32_t l = 0, r = n - 1; l < r; l++, r--) {
+        int32_t t = rev[l]; rev[l] = rev[r]; rev[r] = t;
+    }
+
+    free(norm);
+    free(best_score);
+    free(best_prev);
+    free(best_tok);
+    *out_ids = rev;
+    return n;
+}
+
+int32_t tripi_bert_vocab_encode(
+    const TriPiBertVocab *vocab,
+    const char *text,
+    size_t text_len,
+    int32_t **out_ids
+) {
+    if (!vocab || !out_ids) return -1;
+    *out_ids = NULL;
+    if (!text || text_len == 0u) return 0;
+    if (vocab->kind == TRIPI_BERT_TOK_UNIGRAM) {
+        return encode_unigram(vocab, text, text_len, out_ids);
+    }
+    return encode_wordpiece(vocab, text, text_len, out_ids);
+}
+
+TriPiBertStatus tripi_bert_prepare_tokens(
+    const TriPiBertConfig *cfg,
+    const int32_t *ids_a,
+    int32_t n_a,
+    const int32_t *ids_b_opt,
+    int32_t n_b,
+    int32_t max_seq_len,
+    int32_t pad_to_len,
+    TriPiBertPreparedSeq *out_seq,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!out_seq) { set_err(err_buf, err_cap, "out_seq is NULL"); return TRIPI_BERT_ERR_INVALID_ARG; }
+    memset(out_seq, 0, sizeof(*out_seq));
+
+    TriPiBertStatus cst = tripi_bert_validate_config(cfg, err_buf, err_cap);
+    if (cst != TRIPI_BERT_OK) return cst;
+    if ((!ids_a && n_a > 0) || n_a < 0 || (!ids_b_opt && n_b > 0) || n_b < 0) {
+        set_err(err_buf, err_cap, "invalid input token arrays");
+        return TRIPI_BERT_ERR_INVALID_ARG;
+    }
+
+    /* Validate all provided content token IDs */
+    for (int32_t i = 0; i < n_a; i++) {
+        if (ids_a[i] < 0 || ids_a[i] >= cfg->vocab_size) {
+            set_err(err_buf, err_cap, "ids_a[%d]=%d out of vocab [0, %d)", i, ids_a[i], cfg->vocab_size);
+            return TRIPI_BERT_ERR_BAD_TOKEN_ID;
+        }
+    }
+    for (int32_t i = 0; i < n_b; i++) {
+        if (ids_b_opt[i] < 0 || ids_b_opt[i] >= cfg->vocab_size) {
+            set_err(err_buf, err_cap, "ids_b[%d]=%d out of vocab [0, %d)", i, ids_b_opt[i], cfg->vocab_size);
+            return TRIPI_BERT_ERR_BAD_TOKEN_ID;
+        }
+    }
+
+    int32_t max_pos_usable = cfg->max_position_embeddings - cfg->pos_offset;
+    int32_t eff_max = (max_seq_len > 0) ? max_seq_len : max_pos_usable;
+    if (eff_max > max_pos_usable) eff_max = max_pos_usable;
+
+    bool has_pair = (ids_b_opt != NULL && n_b > 0);
+    bool is_roberta = (cfg->arch == TRIPI_BERT_ARCH_ROBERTA || cfg->arch == TRIPI_BERT_ARCH_XLM_ROBERTA);
+    /* BERT single: [CLS] A [SEP] (2 specials). Pair: [CLS] A [SEP] B [SEP] (3 specials).
+     * RoBERTa/XLM-R single: <s> A </s> (2). Pair: <s> A </s> </s> B </s> (4 specials). */
+    int32_t n_specials = has_pair ? (is_roberta ? 4 : 3) : 2;
+    if (eff_max < n_specials) {
+        set_err(err_buf, err_cap, "max_seq_len=%d too small for %d special tokens", eff_max, n_specials);
+        return TRIPI_BERT_ERR_SEQ_TOO_LONG;
+    }
+
+    int32_t use_a = n_a;
+    int32_t use_b = has_pair ? n_b : 0;
+    bool truncated = false;
+    int32_t budget = eff_max - n_specials;
+    while (use_a + use_b > budget) {
+        truncated = true;
+        if (use_a >= use_b && use_a > 0) use_a--;
+        else if (use_b > 0)              use_b--;
+        else break;
+    }
+
+    int32_t active_len = n_specials + use_a + use_b;
+    int32_t total_len  = active_len;
+    if (pad_to_len > 0) {
+        if (pad_to_len > max_pos_usable) {
+            set_err(err_buf, err_cap, "pad_to_len=%d exceeds max usable positions %d",
+                    pad_to_len, max_pos_usable);
+            return TRIPI_BERT_ERR_SEQ_TOO_LONG;
+        }
+        if (pad_to_len > total_len) total_len = pad_to_len;
+    }
+
+    int32_t *tids  = (int32_t *)calloc((size_t)total_len, sizeof(int32_t));
+    int32_t *ttype = (int32_t *)calloc((size_t)total_len, sizeof(int32_t));
+    int32_t *pids  = (int32_t *)calloc((size_t)total_len, sizeof(int32_t));
+    uint8_t *mask  = (uint8_t *)calloc((size_t)total_len, sizeof(uint8_t));
+    if (!tids || !ttype || !pids || !mask) {
+        free(tids); free(ttype); free(pids); free(mask);
+        set_err(err_buf, err_cap, "OOM allocating prepared sequence");
+        return TRIPI_BERT_ERR_OOM;
+    }
+
+    int32_t p = 0;
+    tids[p] = cfg->cls_id; ttype[p] = 0; mask[p] = 1u; p++;
+    for (int32_t i = 0; i < use_a; i++) {
+        tids[p] = ids_a[i]; ttype[p] = 0; mask[p] = 1u; p++;
+    }
+    tids[p] = cfg->sep_id; ttype[p] = 0; mask[p] = 1u; p++;
+    if (has_pair) {
+        int32_t seg_b = (cfg->type_vocab_size > 1 && !is_roberta) ? 1 : 0;
+        if (is_roberta) {
+            tids[p] = cfg->sep_id; ttype[p] = 0; mask[p] = 1u; p++;
+        }
+        for (int32_t i = 0; i < use_b; i++) {
+            tids[p] = ids_b_opt[i]; ttype[p] = seg_b; mask[p] = 1u; p++;
+        }
+        tids[p] = cfg->sep_id; ttype[p] = seg_b; mask[p] = 1u; p++;
+    }
+    for (int32_t i = 0; i < p; i++) {
+        pids[i] = cfg->pos_offset + i;
+    }
+    for (int32_t i = p; i < total_len; i++) {
+        tids[i]  = cfg->pad_id;
+        ttype[i] = 0;
+        pids[i]  = (cfg->pos_offset > 0) ? cfg->pad_id : i;
+        mask[i]  = 0u;
+    }
+
+    out_seq->token_ids      = tids;
+    out_seq->token_type_ids = ttype;
+    out_seq->position_ids   = pids;
+    out_seq->attention_mask = mask;
+    out_seq->seq_len        = total_len;
+    out_seq->active_len     = active_len;
+    out_seq->truncated      = truncated;
+    return TRIPI_BERT_OK;
+}
+
+TriPiBertStatus tripi_bert_tokenize_and_prepare(
+    const TriPiBertConfig *cfg,
+    const TriPiBertVocab *vocab,
+    const char *text_a,
+    size_t len_a,
+    const char *text_b_opt,
+    size_t len_b,
+    int32_t max_seq_len,
+    int32_t pad_to_len,
+    TriPiBertPreparedSeq *out_seq,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!vocab) { set_err(err_buf, err_cap, "NULL vocab"); return TRIPI_BERT_ERR_INVALID_ARG; }
+    int32_t *ids_a = NULL, *ids_b = NULL;
+    int32_t na = tripi_bert_vocab_encode(vocab, text_a, len_a, &ids_a);
+    if (na < 0) { set_err(err_buf, err_cap, "tokenization failed on text_a"); return TRIPI_BERT_ERR_OOM; }
+    int32_t nb = 0;
+    if (text_b_opt && len_b > 0u) {
+        nb = tripi_bert_vocab_encode(vocab, text_b_opt, len_b, &ids_b);
+        if (nb < 0) {
+            free(ids_a);
+            set_err(err_buf, err_cap, "tokenization failed on text_b");
+            return TRIPI_BERT_ERR_OOM;
+        }
+    }
+    TriPiBertStatus st = tripi_bert_prepare_tokens(
+        cfg, ids_a, na, (nb > 0) ? ids_b : NULL, nb,
+        max_seq_len, pad_to_len, out_seq, err_buf, err_cap);
+    free(ids_a);
+    free(ids_b);
+    return st;
+}
+
+void tripi_bert_prepared_free(TriPiBertPreparedSeq *seq) {
+    if (!seq) return;
+    free(seq->token_ids);
+    free(seq->token_type_ids);
+    free(seq->position_ids);
+    free(seq->attention_mask);
+    memset(seq, 0, sizeof(*seq));
+}
+
+/* ============================================================================
+ * Core Validated CPU Math Kernels (F32 / F16 / Q8_0, LayerNorm, GELU, Bidir Attn)
+ * ============================================================================ */
+static bool validate_matrix(const TriPiBertMatrix *m, int32_t exp_r, int32_t exp_c,
+                            const char *label, char *err_buf, size_t err_cap) {
+    if (!m || !m->data || m->rows != exp_r || m->cols != exp_c) {
+        set_err(err_buf, err_cap, "matrix '%s' invalid shape (got %dx%d, expected %dx%d)",
+                label, m ? m->rows : 0, m ? m->cols : 0, exp_r, exp_c);
+        return false;
+    }
+    size_t req = tripi_bert_matrix_nbytes(exp_r, exp_c, m->dtype);
+    if (req == 0u || m->nbytes < req) {
+        set_err(err_buf, err_cap, "matrix '%s' unsupported dtype %d or truncated (%zu < %zu B)",
+                label, (int)m->dtype, m->nbytes, req);
+        return false;
+    }
+    return true;
+}
+
+static void mat_dequant_row(const TriPiBertMatrix *m, int32_t row, float *out) {
+    const int32_t cols = m->cols;
+    if (m->dtype == TRIPI_BERT_DTYPE_F32) {
+        const float *p = (const float *)m->data + (size_t)row * (size_t)cols;
+        memcpy(out, p, (size_t)cols * sizeof(float));
+    } else if (m->dtype == TRIPI_BERT_DTYPE_F16) {
+        const uint16_t *p = (const uint16_t *)m->data + (size_t)row * (size_t)cols;
+        for (int32_t c = 0; c < cols; c++) out[c] = bert_fp16_to_f32(p[c]);
+    } else { /* Q8_0 */
+        const int32_t nb = cols / 32;
+        const size_t rb  = (size_t)nb * 34u;
+        const uint8_t *p = (const uint8_t *)m->data + (size_t)row * rb;
+        for (int32_t b = 0; b < nb; b++) {
+            const uint8_t *blk = p + (size_t)b * 34u;
+            uint16_t dh = 0u;
+            memcpy(&dh, blk, 2u);
+            float d = bert_fp16_to_f32(dh);
+            const int8_t *qs = (const int8_t *)(blk + 2u);
+            float *dst = out + (size_t)b * 32u;
+            for (int i = 0; i < 32; i++) dst[i] = d * (float)qs[i];
+        }
+    }
+}
+
+/* y[0..R-1] = W[R, C] * x[0..C-1] + bias_opt[0..R-1] */
+static void matvec_linear(const TriPiBertMatrix *W, const float *bias_opt, const float *x, float *y) {
+    const int32_t R = W->rows;
+    const int32_t C = W->cols;
+    if (W->dtype == TRIPI_BERT_DTYPE_F32) {
+        const float *wp = (const float *)W->data;
+        for (int32_t r = 0; r < R; r++) {
+            const float *wr = wp + (size_t)r * (size_t)C;
+            double acc = bias_opt ? (double)bias_opt[r] : 0.0;
+            for (int32_t c = 0; c < C; c++) acc += (double)wr[c] * (double)x[c];
+            y[r] = (float)acc;
+        }
+    } else if (W->dtype == TRIPI_BERT_DTYPE_F16) {
+        const uint16_t *wp = (const uint16_t *)W->data;
+        for (int32_t r = 0; r < R; r++) {
+            const uint16_t *wr = wp + (size_t)r * (size_t)C;
+            double acc = bias_opt ? (double)bias_opt[r] : 0.0;
+            for (int32_t c = 0; c < C; c++) acc += (double)bert_fp16_to_f32(wr[c]) * (double)x[c];
+            y[r] = (float)acc;
+        }
+    } else { /* Q8_0 */
+        const int32_t nb = C / 32;
+        const size_t rb  = (size_t)nb * 34u;
+        const uint8_t *wp = (const uint8_t *)W->data;
+        for (int32_t r = 0; r < R; r++) {
+            const uint8_t *wr = wp + (size_t)r * rb;
+            double acc = bias_opt ? (double)bias_opt[r] : 0.0;
+            for (int32_t b = 0; b < nb; b++) {
+                const uint8_t *blk = wr + (size_t)b * 34u;
+                uint16_t dh = 0u;
+                memcpy(&dh, blk, 2u);
+                double d = (double)bert_fp16_to_f32(dh);
+                const int8_t *qs = (const int8_t *)(blk + 2u);
+                const float *xb  = x + (size_t)b * 32u;
+                double bsum = 0.0;
+                for (int i = 0; i < 32; i++) bsum += (double)qs[i] * (double)xb[i];
+                acc += d * bsum;
+            }
+            y[r] = (float)acc;
+        }
+    }
+}
+
+static void layer_norm_f32(
+    const float *x,
+    const float *w_opt,
+    const float *b_opt,
+    int32_t H,
+    float eps,
+    float *y
+) {
+    double mean = 0.0;
+    for (int32_t d = 0; d < H; d++) mean += (double)x[d];
+    mean /= (double)H;
+
+    double var = 0.0;
+    for (int32_t d = 0; d < H; d++) {
+        double diff = (double)x[d] - mean;
+        var += diff * diff;
+    }
+    var /= (double)H;
+    double inv_std = 1.0 / sqrt(var + (double)eps);
+
+    for (int32_t d = 0; d < H; d++) {
+        double n = ((double)x[d] - mean) * inv_std;
+        if (w_opt) n *= (double)w_opt[d];
+        if (b_opt) n += (double)b_opt[d];
+        y[d] = (float)n;
+    }
+}
+
+static inline float apply_gelu(float x, TriPiBertGeluMode mode) {
+    double xd = (double)x;
+    if (mode == TRIPI_BERT_GELU_TANH) {
+        const double kSqrt2OverPi = 0.79788456080286535588; /* sqrt(2 / pi) */
+        double inner = kSqrt2OverPi * (xd + 0.044715 * xd * xd * xd);
+        return (float)(0.5 * xd * (1.0 + tanh(inner)));
+    }
+    return (float)(0.5 * xd * (1.0 + erf(xd * M_SQRT1_2)));
+}
+
+/* ============================================================================
+ * Encoder Struct & Lifecycle (In-Memory & GGUF)
+ * ============================================================================ */
+struct TriPiBertEncoder {
+    TriPiBertConfig        cfg;
+    TriPiBertWeights       w;
+    TriPiBertLayerWeights *owned_layers;
+    TriPiGguf             *owned_gguf;
+    TriPiBertVocab        *owned_vocab;
+    void                 **keep_ptrs;
+    size_t                 n_keep;
+    size_t                 cap_keep;
+};
+
+static int keep_add(TriPiBertEncoder *e, void *p) {
+    if (!p) return 0;
+    if (e->n_keep >= e->cap_keep) {
+        size_t nc = e->cap_keep ? (e->cap_keep * 2u) : 64u;
+        void **np = (void **)realloc(e->keep_ptrs, nc * sizeof(void *));
+        if (!np) return -1;
+        e->keep_ptrs = np;
+        e->cap_keep  = nc;
+    }
+    e->keep_ptrs[e->n_keep++] = p;
+    return 0;
+}
+
+static float *gguf_tensor_to_f32_copy(TriPiBertEncoder *e, const TriPiGguf *g, const char *name, int32_t exp_ne) {
+    const TriPiGgufTensor *t = tripi_gguf_find_tensor(g, name);
+    if (!t || !t->ptr) return NULL;
+    uint64_t ne = 1u;
+    for (uint32_t i = 0; i < t->ndims; i++) ne *= t->dims[i];
+    if (exp_ne > 0 && ne != (uint64_t)exp_ne) return NULL;
+    float *buf = (float *)malloc((size_t)ne * sizeof(float));
+    if (!buf) return NULL;
+    if (t->ggml_type == 0) {
+        memcpy(buf, t->ptr, (size_t)ne * sizeof(float));
+    } else if (t->ggml_type == 1) {
+        for (uint64_t i = 0; i < ne; i++) {
+            uint16_t h = 0u; memcpy(&h, t->ptr + i * 2u, 2u);
+            buf[i] = bert_fp16_to_f32(h);
+        }
+    } else if (t->ggml_type == 30) {
+        for (uint64_t i = 0; i < ne; i++) {
+            uint16_t b = 0u; memcpy(&b, t->ptr + i * 2u, 2u);
+            buf[i] = bert_bf16_to_f32(b);
+        }
+    } else {
+        free(buf);
+        return NULL;
+    }
+    if (keep_add(e, buf) != 0) { free(buf); return NULL; }
+    return buf;
+}
+
+static bool bind_gguf_mat(const TriPiGguf *g, const char *name, int32_t rows, int32_t cols,
+                          TriPiBertMatrix *out, char *err_buf, size_t err_cap) {
+    const TriPiGgufTensor *t = tripi_gguf_find_tensor(g, name);
+    if (!t || !t->ptr || t->ndims != 2u ||
+        (int32_t)t->dims[0] != cols || (int32_t)t->dims[1] != rows) {
+        set_err(err_buf, err_cap, "GGUF missing or mismatched 2D tensor '%s' (expected [%d, %d])",
+                name, cols, rows);
+        return false;
+    }
+    if (t->ggml_type != 0 && t->ggml_type != 1 && t->ggml_type != 8) {
+        set_err(err_buf, err_cap, "tensor '%s' has unsupported dtype %d (demonstrated: F32, F16, Q8_0)",
+                name, t->ggml_type);
+        return false;
+    }
+    out->data   = t->ptr;
+    out->nbytes = (size_t)t->nbytes;
+    out->rows   = rows;
+    out->cols   = cols;
+    out->dtype  = (TriPiBertWeightDtype)t->ggml_type;
+    return validate_matrix(out, rows, cols, name, err_buf, err_cap);
+}
+
+TriPiBertEncoder *tripi_bert_enc_create(
+    const TriPiBertConfig *cfg,
+    const TriPiBertWeights *weights,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (tripi_bert_validate_config(cfg, err_buf, err_cap) != TRIPI_BERT_OK) return NULL;
+    if (!weights || !weights->layers) {
+        set_err(err_buf, err_cap, "NULL weights or layers");
+        return NULL;
+    }
+    const int32_t H = cfg->hidden_dim, FF = cfg->ffn_dim;
+    if (!validate_matrix(&weights->token_embd, cfg->vocab_size, H, "token_embd", err_buf, err_cap) ||
+        !validate_matrix(&weights->pos_embd, cfg->max_position_embeddings, H, "pos_embd", err_buf, err_cap)) {
+        return NULL;
+    }
+    if (weights->type_embd.data) {
+        if (!validate_matrix(&weights->type_embd, cfg->type_vocab_size, H, "type_embd", err_buf, err_cap)) {
+            return NULL;
+        }
+    }
+    for (int32_t l = 0; l < cfg->n_layers; l++) {
+        const TriPiBertLayerWeights *L = &weights->layers[l];
+        char tag[64];
+        snprintf(tag, sizeof(tag), "blk.%d.wq", l);
+        if (!validate_matrix(&L->wq, H, H, tag, err_buf, err_cap)) return NULL;
+        snprintf(tag, sizeof(tag), "blk.%d.wk", l);
+        if (!validate_matrix(&L->wk, H, H, tag, err_buf, err_cap)) return NULL;
+        snprintf(tag, sizeof(tag), "blk.%d.wv", l);
+        if (!validate_matrix(&L->wv, H, H, tag, err_buf, err_cap)) return NULL;
+        snprintf(tag, sizeof(tag), "blk.%d.wo", l);
+        if (!validate_matrix(&L->wo, H, H, tag, err_buf, err_cap)) return NULL;
+        snprintf(tag, sizeof(tag), "blk.%d.w_up", l);
+        if (!validate_matrix(&L->w_up, FF, H, tag, err_buf, err_cap)) return NULL;
+        snprintf(tag, sizeof(tag), "blk.%d.w_down", l);
+        if (!validate_matrix(&L->w_down, H, FF, tag, err_buf, err_cap)) return NULL;
+    }
+
+    TriPiBertEncoder *e = (TriPiBertEncoder *)calloc(1u, sizeof(TriPiBertEncoder));
+    if (!e) { set_err(err_buf, err_cap, "OOM allocating encoder"); return NULL; }
+    e->cfg = *cfg;
+    e->owned_layers = (TriPiBertLayerWeights *)calloc((size_t)cfg->n_layers, sizeof(TriPiBertLayerWeights));
+    if (!e->owned_layers) {
+        free(e);
+        set_err(err_buf, err_cap, "OOM copying layer descriptors");
+        return NULL;
+    }
+    memcpy(e->owned_layers, weights->layers, (size_t)cfg->n_layers * sizeof(TriPiBertLayerWeights));
+    e->w        = *weights;
+    e->w.layers = e->owned_layers;
+    return e;
+}
+
+TriPiBertEncoder *tripi_bert_enc_open_gguf(const char *gguf_path, char *err_buf, size_t err_cap) {
+    if (!gguf_path || !gguf_path[0]) {
+        set_err(err_buf, err_cap, "empty gguf_path");
+        return NULL;
+    }
+    TriPiGguf *g = tripi_gguf_open(gguf_path);
+    if (!g) {
+        set_err(err_buf, err_cap, "failed to open GGUF: %s", gguf_path);
+        return NULL;
+    }
+    const char *arch_s = tripi_gguf_arch(g);
+    TriPiBertArch arch = TRIPI_BERT_ARCH_UNKNOWN;
+    if (arch_s && strcmp(arch_s, "bert") == 0) arch = TRIPI_BERT_ARCH_BERT;
+    else if (arch_s && strcmp(arch_s, "roberta") == 0) arch = TRIPI_BERT_ARCH_ROBERTA;
+    else if (arch_s && strcmp(arch_s, "xlm-roberta") == 0) arch = TRIPI_BERT_ARCH_XLM_ROBERTA;
+    if (arch == TRIPI_BERT_ARCH_UNKNOWN) {
+        set_err(err_buf, err_cap, "unsupported GGUF encoder architecture '%s'", arch_s ? arch_s : "");
+        tripi_gguf_close(g);
+        return NULL;
+    }
+
+    TriPiBertConfig cfg;
+    tripi_bert_config_init(&cfg, arch);
+    cfg.n_layers                = (int32_t)bert_kv_i64(bert_kv_arch(g, arch_s, "block_count"), 0);
+    cfg.hidden_dim              = (int32_t)bert_kv_i64(bert_kv_arch(g, arch_s, "embedding_length"), 0);
+    cfg.n_heads                 = (int32_t)bert_kv_i64(bert_kv_arch(g, arch_s, "attention.head_count"), 0);
+    cfg.ffn_dim                 = (int32_t)bert_kv_i64(bert_kv_arch(g, arch_s, "feed_forward_length"), 0);
+    cfg.max_position_embeddings = (int32_t)bert_kv_i64(bert_kv_arch(g, arch_s, "context_length"), 512);
+    cfg.layer_norm_eps          = (float)bert_kv_f64(bert_kv_arch(g, arch_s, "attention.layer_norm_epsilon"),
+                                                     (double)cfg.layer_norm_eps);
+
+    const TriPiGgufTensor *t_emb = tripi_gguf_find_tensor(g, "token_embd.weight");
+    const TriPiGgufTensor *t_pos = tripi_gguf_find_tensor(g, "position_embd.weight");
+    const TriPiGgufTensor *t_typ = tripi_gguf_find_tensor(g, "token_types.weight");
+    const TriPiGgufTensor *t_q0  = tripi_gguf_find_tensor(g, "blk.0.attn_q.weight");
+    if (!t_emb || !t_pos || !t_q0) {
+        set_err(err_buf, err_cap, "GGUF missing required BERT/XLM-R tensors (token_embd/position_embd/blk.0.attn_q)");
+        tripi_gguf_close(g);
+        return NULL;
+    }
+    cfg.vocab_size              = (int32_t)t_emb->dims[1];
+    cfg.max_position_embeddings = (int32_t)t_pos->dims[1];
+    cfg.type_vocab_size         = (t_typ && t_typ->ndims >= 2u) ? (int32_t)t_typ->dims[1] : 1;
+    cfg.weight_dtype            = (TriPiBertWeightDtype)t_q0->ggml_type;
+
+    /* Read tokenizer special IDs from GGUF if present */
+    int64_t kv_cls = bert_kv_i64(tripi_gguf_find_kv(g, "tokenizer.ggml.cls_token_id"),
+                                 bert_kv_i64(tripi_gguf_find_kv(g, "tokenizer.ggml.bos_token_id"), cfg.cls_id));
+    int64_t kv_sep = bert_kv_i64(tripi_gguf_find_kv(g, "tokenizer.ggml.sep_token_id"),
+                                 bert_kv_i64(tripi_gguf_find_kv(g, "tokenizer.ggml.eos_token_id"), cfg.sep_id));
+    int64_t kv_pad = bert_kv_i64(tripi_gguf_find_kv(g, "tokenizer.ggml.padding_token_id"), cfg.pad_id);
+    int64_t kv_unk = bert_kv_i64(tripi_gguf_find_kv(g, "tokenizer.ggml.unknown_token_id"), cfg.unk_id);
+    cfg.cls_id = (int32_t)kv_cls;
+    cfg.sep_id = (int32_t)kv_sep;
+    cfg.pad_id = (int32_t)kv_pad;
+    cfg.unk_id = (int32_t)kv_unk;
+    /* llama.cpp GGUF converters typically remap position_embd to 0-based; honor explicit key if set */
+    cfg.pos_offset = (int32_t)bert_kv_i64(bert_kv_arch(g, arch_s, "position_offset"), 0);
+
+    if (tripi_bert_validate_config(&cfg, err_buf, err_cap) != TRIPI_BERT_OK) {
+        tripi_gguf_close(g);
+        return NULL;
+    }
+
+    TriPiBertEncoder *e = (TriPiBertEncoder *)calloc(1u, sizeof(TriPiBertEncoder));
+    if (!e) { tripi_gguf_close(g); set_err(err_buf, err_cap, "OOM"); return NULL; }
+    e->cfg          = cfg;
+    e->owned_gguf   = g;
+    e->owned_layers = (TriPiBertLayerWeights *)calloc((size_t)cfg.n_layers, sizeof(TriPiBertLayerWeights));
+    if (!e->owned_layers) { tripi_bert_enc_destroy(e); set_err(err_buf, err_cap, "OOM"); return NULL; }
+    e->w.layers     = e->owned_layers;
+
+    if (!bind_gguf_mat(g, "token_embd.weight", cfg.vocab_size, cfg.hidden_dim, &e->w.token_embd, err_buf, err_cap) ||
+        !bind_gguf_mat(g, "position_embd.weight", cfg.max_position_embeddings, cfg.hidden_dim, &e->w.pos_embd, err_buf, err_cap)) {
+        tripi_bert_enc_destroy(e);
+        return NULL;
+    }
+    if (t_typ && !bind_gguf_mat(g, "token_types.weight", cfg.type_vocab_size, cfg.hidden_dim, &e->w.type_embd, err_buf, err_cap)) {
+        tripi_bert_enc_destroy(e);
+        return NULL;
+    }
+    e->w.embd_norm_w = gguf_tensor_to_f32_copy(e, g, "token_embd_norm.weight", cfg.hidden_dim);
+    e->w.embd_norm_b = gguf_tensor_to_f32_copy(e, g, "token_embd_norm.bias",   cfg.hidden_dim);
+
+    const int32_t H = cfg.hidden_dim, FF = cfg.ffn_dim;
+    for (int32_t l = 0; l < cfg.n_layers; l++) {
+        TriPiBertLayerWeights *L = &e->owned_layers[l];
+        char nm[96];
+        snprintf(nm, sizeof(nm), "blk.%d.attn_q.weight", l);
+        if (!bind_gguf_mat(g, nm, H, H, &L->wq, err_buf, err_cap)) { tripi_bert_enc_destroy(e); return NULL; }
+        snprintf(nm, sizeof(nm), "blk.%d.attn_k.weight", l);
+        if (!bind_gguf_mat(g, nm, H, H, &L->wk, err_buf, err_cap)) { tripi_bert_enc_destroy(e); return NULL; }
+        snprintf(nm, sizeof(nm), "blk.%d.attn_v.weight", l);
+        if (!bind_gguf_mat(g, nm, H, H, &L->wv, err_buf, err_cap)) { tripi_bert_enc_destroy(e); return NULL; }
+        snprintf(nm, sizeof(nm), "blk.%d.attn_output.weight", l);
+        if (!bind_gguf_mat(g, nm, H, H, &L->wo, err_buf, err_cap)) { tripi_bert_enc_destroy(e); return NULL; }
+        snprintf(nm, sizeof(nm), "blk.%d.ffn_up.weight", l);
+        if (!bind_gguf_mat(g, nm, FF, H, &L->w_up, err_buf, err_cap)) { tripi_bert_enc_destroy(e); return NULL; }
+        snprintf(nm, sizeof(nm), "blk.%d.ffn_down.weight", l);
+        if (!bind_gguf_mat(g, nm, H, FF, &L->w_down, err_buf, err_cap)) { tripi_bert_enc_destroy(e); return NULL; }
+
+        snprintf(nm, sizeof(nm), "blk.%d.attn_q.bias", l);             L->bq          = gguf_tensor_to_f32_copy(e, g, nm, H);
+        snprintf(nm, sizeof(nm), "blk.%d.attn_k.bias", l);             L->bk          = gguf_tensor_to_f32_copy(e, g, nm, H);
+        snprintf(nm, sizeof(nm), "blk.%d.attn_v.bias", l);             L->bv          = gguf_tensor_to_f32_copy(e, g, nm, H);
+        snprintf(nm, sizeof(nm), "blk.%d.attn_output.bias", l);        L->bo          = gguf_tensor_to_f32_copy(e, g, nm, H);
+        snprintf(nm, sizeof(nm), "blk.%d.attn_output_norm.weight", l); L->attn_norm_w = gguf_tensor_to_f32_copy(e, g, nm, H);
+        snprintf(nm, sizeof(nm), "blk.%d.attn_output_norm.bias", l);   L->attn_norm_b = gguf_tensor_to_f32_copy(e, g, nm, H);
+        snprintf(nm, sizeof(nm), "blk.%d.ffn_up.bias", l);             L->b_up        = gguf_tensor_to_f32_copy(e, g, nm, FF);
+        snprintf(nm, sizeof(nm), "blk.%d.ffn_down.bias", l);           L->b_down      = gguf_tensor_to_f32_copy(e, g, nm, H);
+        snprintf(nm, sizeof(nm), "blk.%d.layer_output_norm.weight", l);L->ffn_norm_w  = gguf_tensor_to_f32_copy(e, g, nm, H);
+        snprintf(nm, sizeof(nm), "blk.%d.layer_output_norm.bias", l);  L->ffn_norm_b  = gguf_tensor_to_f32_copy(e, g, nm, H);
+    }
+
+    char verr[128] = {0};
+    e->owned_vocab = tripi_bert_vocab_from_gguf(g, cfg.tok_kind, cfg.lowercase, verr, sizeof(verr));
+    return e;
+}
+
+void tripi_bert_enc_destroy(TriPiBertEncoder *enc) {
+    if (!enc) return;
+    tripi_bert_vocab_destroy(enc->owned_vocab);
+    for (size_t i = 0; i < enc->n_keep; i++) free(enc->keep_ptrs[i]);
+    free(enc->keep_ptrs);
+    free(enc->owned_layers);
+    if (enc->owned_gguf) tripi_gguf_close(enc->owned_gguf);
+    free(enc);
+}
+
+const TriPiBertConfig *tripi_bert_enc_config(const TriPiBertEncoder *enc) {
+    return enc ? &enc->cfg : NULL;
+}
+
+const TriPiBertVocab *tripi_bert_enc_vocab(const TriPiBertEncoder *enc) {
+    return enc ? enc->owned_vocab : NULL;
+}
+
+void tripi_bert_enc_caps(const TriPiBertEncoder *enc, TriPiBertCaps *out_caps) {
+    tripi_bert_query_caps(enc ? &enc->cfg : NULL, out_caps);
+}
+
+/* ============================================================================
+ * Genuine Unmasked Bidirectional Multi-Head Transformer Forward Pass
+ * ============================================================================ */
+TriPiBertStatus tripi_bert_enc_forward(
+    const TriPiBertEncoder *enc,
+    const TriPiBertPreparedSeq *seq,
+    TriPiBertPooling pooling,
+    bool l2_normalize,
+    float *out_layer_hidden_opt,
+    float *out_final_hidden_opt,
+    float *out_pooled_opt,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!enc || !seq || !seq->token_ids || !seq->attention_mask || seq->seq_len <= 0) {
+        set_err(err_buf, err_cap, "invalid encoder or prepared sequence");
+        return TRIPI_BERT_ERR_INVALID_ARG;
+    }
+    const TriPiBertConfig *cfg = &enc->cfg;
+    const int32_t S  = seq->seq_len;
+    const int32_t H  = cfg->hidden_dim;
+    const int32_t NH = cfg->n_heads;
+    const int32_t HD = H / NH;
+    const int32_t FF = cfg->ffn_dim;
+
+    if (S > cfg->max_position_embeddings) {
+        set_err(err_buf, err_cap, "seq_len=%d exceeds max_position_embeddings=%d",
+                S, cfg->max_position_embeddings);
+        return TRIPI_BERT_ERR_SEQ_TOO_LONG;
+    }
+
+    int32_t active_cnt = 0;
+    for (int32_t t = 0; t < S; t++) {
+        int32_t tid = seq->token_ids[t];
+        int32_t pid = seq->position_ids ? seq->position_ids[t] : (cfg->pos_offset + t);
+        int32_t sid = seq->token_type_ids ? seq->token_type_ids[t] : 0;
+        if (tid < 0 || tid >= cfg->vocab_size) {
+            set_err(err_buf, err_cap, "token_ids[%d]=%d out of vocab [0, %d)", t, tid, cfg->vocab_size);
+            return TRIPI_BERT_ERR_BAD_TOKEN_ID;
+        }
+        if (pid < 0 || pid >= cfg->max_position_embeddings) {
+            set_err(err_buf, err_cap, "position_ids[%d]=%d out of [0, %d)", t, pid, cfg->max_position_embeddings);
+            return TRIPI_BERT_ERR_SEQ_TOO_LONG;
+        }
+        if (sid < 0 || sid >= cfg->type_vocab_size) {
+            set_err(err_buf, err_cap, "token_type_ids[%d]=%d out of [0, %d)", t, sid, cfg->type_vocab_size);
+            return TRIPI_BERT_ERR_BAD_TOKEN_ID;
+        }
+        if (seq->attention_mask[t] != 0u) active_cnt++;
+    }
+    if (active_cnt == 0) {
+        set_err(err_buf, err_cap, "attention_mask has zero active tokens");
+        return TRIPI_BERT_ERR_EMPTY_MASK;
+    }
+
+    /* Per-call scratch buffers (read-only on enc -> 100% thread-safe!) */
+    size_t sh = (size_t)S * (size_t)H;
+    float  *x        = (float  *)calloc(sh, sizeof(float));
+    float  *q_buf    = (float  *)malloc(sh * sizeof(float));
+    float  *k_buf    = (float  *)malloc(sh * sizeof(float));
+    float  *v_buf    = (float  *)malloc(sh * sizeof(float));
+    float  *ctx_buf  = (float  *)malloc(sh * sizeof(float));
+    float  *h1_buf   = (float  *)malloc(sh * sizeof(float));
+    float  *tmp_row  = (float  *)malloc((size_t)H * sizeof(float));
+    float  *tmp_pos  = (float  *)malloc((size_t)H * sizeof(float));
+    float  *tmp_typ  = (float  *)malloc((size_t)H * sizeof(float));
+    float  *ff_mid   = (float  *)malloc((size_t)FF * sizeof(float));
+    double *scores   = (double *)malloc((size_t)S * sizeof(double));
+    double *probs    = (double *)malloc((size_t)S * sizeof(double));
+
+    if (!x || !q_buf || !k_buf || !v_buf || !ctx_buf || !h1_buf ||
+        !tmp_row || !tmp_pos || !tmp_typ || !ff_mid || !scores || !probs) {
+        free(x); free(q_buf); free(k_buf); free(v_buf); free(ctx_buf); free(h1_buf);
+        free(tmp_row); free(tmp_pos); free(tmp_typ); free(ff_mid); free(scores); free(probs);
+        set_err(err_buf, err_cap, "OOM allocating BERT encoder forward scratch");
+        return TRIPI_BERT_ERR_OOM;
+    }
+
+    /* 1. Token + Position + Segment Embeddings + Embedding LayerNorm */
+    for (int32_t t = 0; t < S; t++) {
+        int32_t tid = seq->token_ids[t];
+        int32_t pid = seq->position_ids ? seq->position_ids[t] : (cfg->pos_offset + t);
+        int32_t sid = seq->token_type_ids ? seq->token_type_ids[t] : 0;
+
+        mat_dequant_row(&enc->w.token_embd, tid, tmp_row);
+        mat_dequant_row(&enc->w.pos_embd, pid, tmp_pos);
+        if (enc->w.type_embd.data) {
+            mat_dequant_row(&enc->w.type_embd, sid, tmp_typ);
+            for (int32_t d = 0; d < H; d++) tmp_row[d] += tmp_pos[d] + tmp_typ[d];
+        } else {
+            for (int32_t d = 0; d < H; d++) tmp_row[d] += tmp_pos[d];
+        }
+
+        float *xt = x + (size_t)t * (size_t)H;
+        if (enc->w.embd_norm_w || enc->w.embd_norm_b) {
+            layer_norm_f32(tmp_row, enc->w.embd_norm_w, enc->w.embd_norm_b, H, cfg->layer_norm_eps, xt);
+        } else {
+            memcpy(xt, tmp_row, (size_t)H * sizeof(float));
+        }
+    }
+
+    const double inv_sqrt_hd = 1.0 / sqrt((double)HD);
+
+    /* 2. Stacked Bidirectional Transformer Encoder Layers (Post-Norm) */
+    for (int32_t l = 0; l < cfg->n_layers; l++) {
+        const TriPiBertLayerWeights *L = &enc->w.layers[l];
+
+        /* 2a. Q, K, V projections for all tokens */
+        for (int32_t t = 0; t < S; t++) {
+            const float *xt = x + (size_t)t * (size_t)H;
+            matvec_linear(&L->wq, L->bq, xt, q_buf + (size_t)t * (size_t)H);
+            matvec_linear(&L->wk, L->bk, xt, k_buf + (size_t)t * (size_t)H);
+            matvec_linear(&L->wv, L->bv, xt, v_buf + (size_t)t * (size_t)H);
+        }
+
+        /* 2b. TRUE UNMASKED BIDIRECTIONAL Multi-Head Self-Attention:
+         *     Query i attends to EVERY key j in [0, S) where attention_mask[j] != 0
+         *     (BOTH past j <= i AND future j > i). Padded keys (mask[j] == 0) receive -inf. */
+        memset(ctx_buf, 0, sh * sizeof(float));
+        for (int32_t h = 0; h < NH; h++) {
+            const int32_t hoff = h * HD;
+            for (int32_t i = 0; i < S; i++) {
+                const float *qi = q_buf + (size_t)i * (size_t)H + hoff;
+                double max_s = -INFINITY;
+                for (int32_t j = 0; j < S; j++) {
+                    if (seq->attention_mask[j] == 0u) {
+                        scores[j] = -INFINITY;
+                        continue;
+                    }
+                    const float *kj = k_buf + (size_t)j * (size_t)H + hoff;
+                    double dot = 0.0;
+                    for (int32_t d = 0; d < HD; d++) dot += (double)qi[d] * (double)kj[d];
+                    double sc = dot * inv_sqrt_hd;
+                    scores[j] = sc;
+                    if (sc > max_s) max_s = sc;
+                }
+
+                double sum_exp = 0.0;
+                for (int32_t j = 0; j < S; j++) {
+                    if (seq->attention_mask[j] == 0u) {
+                        probs[j] = 0.0;
+                    } else {
+                        double p = exp(scores[j] - max_s);
+                        probs[j] = p;
+                        sum_exp += p;
+                    }
+                }
+                double inv_sum = (sum_exp > 0.0) ? (1.0 / sum_exp) : 0.0;
+                float *ci = ctx_buf + (size_t)i * (size_t)H + hoff;
+                for (int32_t d = 0; d < HD; d++) {
+                    double acc = 0.0;
+                    for (int32_t j = 0; j < S; j++) {
+                        if (probs[j] == 0.0) continue;
+                        const float *vj = v_buf + (size_t)j * (size_t)H + hoff;
+                        acc += (probs[j] * inv_sum) * (double)vj[d];
+                    }
+                    ci[d] = (float)acc;
+                }
+            }
+        }
+
+        /* 2c. Output projection + residual + Post-Norm LayerNorm */
+        for (int32_t t = 0; t < S; t++) {
+            const float *xt  = x       + (size_t)t * (size_t)H;
+            const float *ct  = ctx_buf + (size_t)t * (size_t)H;
+            float       *h1t = h1_buf  + (size_t)t * (size_t)H;
+            matvec_linear(&L->wo, L->bo, ct, tmp_row);
+            for (int32_t d = 0; d < H; d++) tmp_row[d] += xt[d];
+            if (L->attn_norm_w || L->attn_norm_b) {
+                layer_norm_f32(tmp_row, L->attn_norm_w, L->attn_norm_b, H, cfg->layer_norm_eps, h1t);
+            } else {
+                memcpy(h1t, tmp_row, (size_t)H * sizeof(float));
+            }
+        }
+
+        /* 2d. FFN (Up -> GELU -> Down) + residual + Post-Norm LayerNorm */
+        for (int32_t t = 0; t < S; t++) {
+            const float *h1t = h1_buf + (size_t)t * (size_t)H;
+            float       *xt  = x      + (size_t)t * (size_t)H;
+            matvec_linear(&L->w_up, L->b_up, h1t, ff_mid);
+            for (int32_t f = 0; f < FF; f++) {
+                ff_mid[f] = apply_gelu(ff_mid[f], cfg->gelu_mode);
+            }
+            matvec_linear(&L->w_down, L->b_down, ff_mid, tmp_row);
+            for (int32_t d = 0; d < H; d++) tmp_row[d] += h1t[d];
+            if (L->ffn_norm_w || L->ffn_norm_b) {
+                layer_norm_f32(tmp_row, L->ffn_norm_w, L->ffn_norm_b, H, cfg->layer_norm_eps, xt);
+            } else {
+                memcpy(xt, tmp_row, (size_t)H * sizeof(float));
+            }
+        }
+
+        if (out_layer_hidden_opt) {
+            memcpy(out_layer_hidden_opt + (size_t)l * sh, x, sh * sizeof(float));
+        }
+    }
+
+    if (out_final_hidden_opt) {
+        memcpy(out_final_hidden_opt, x, sh * sizeof(float));
+    }
+
+    /* 3. Pooling (CLS / Attention-Masked Mean / Attention-Masked Max) + L2 Normalization */
+    TriPiBertStatus st = TRIPI_BERT_OK;
+    if (out_pooled_opt) {
+        double *acc = (double *)calloc((size_t)H, sizeof(double));
+        if (!acc) {
+            set_err(err_buf, err_cap, "OOM allocating pooling buffer");
+            st = TRIPI_BERT_ERR_OOM;
+            goto cleanup;
+        }
+        if (pooling == TRIPI_BERT_POOL_CLS) {
+            if (seq->attention_mask[0] == 0u) {
+                free(acc);
+                set_err(err_buf, err_cap, "token 0 masked out for CLS pooling");
+                st = TRIPI_BERT_ERR_EMPTY_MASK;
+                goto cleanup;
+            }
+            for (int32_t d = 0; d < H; d++) acc[d] = (double)x[d];
+        } else if (pooling == TRIPI_BERT_POOL_MEAN) {
+            for (int32_t t = 0; t < S; t++) {
+                if (seq->attention_mask[t] == 0u) continue;
+                const float *xt = x + (size_t)t * (size_t)H;
+                for (int32_t d = 0; d < H; d++) acc[d] += (double)xt[d];
+            }
+            double inv = 1.0 / (double)active_cnt;
+            for (int32_t d = 0; d < H; d++) acc[d] *= inv;
+        } else if (pooling == TRIPI_BERT_POOL_MAX) {
+            bool any = false;
+            for (int32_t t = 0; t < S; t++) {
+                if (seq->attention_mask[t] == 0u) continue;
+                const float *xt = x + (size_t)t * (size_t)H;
+                for (int32_t d = 0; d < H; d++) {
+                    if (!any || (double)xt[d] > acc[d]) acc[d] = (double)xt[d];
+                }
+                any = true;
+            }
+        } else {
+            free(acc);
+            set_err(err_buf, err_cap, "unsupported pooling=%d", (int)pooling);
+            st = TRIPI_BERT_ERR_INVALID_ARG;
+            goto cleanup;
+        }
+
+        double ss = 0.0;
+        for (int32_t d = 0; d < H; d++) {
+            if (!isfinite(acc[d])) {
+                free(acc);
+                set_err(err_buf, err_cap, "non-finite pooled embedding at dim %d", d);
+                st = TRIPI_BERT_ERR_DEGENERATE_NORM;
+                goto cleanup;
+            }
+            ss += acc[d] * acc[d];
+        }
+        if (l2_normalize) {
+            if (!isfinite(ss) || ss <= 1e-12) {
+                free(acc);
+                set_err(err_buf, err_cap, "degenerate/zero norm during L2 normalization (ss=%.3e)", ss);
+                st = TRIPI_BERT_ERR_DEGENERATE_NORM;
+                goto cleanup;
+            }
+            double inv_n = 1.0 / sqrt(ss);
+            for (int32_t d = 0; d < H; d++) out_pooled_opt[d] = (float)(acc[d] * inv_n);
+        } else {
+            for (int32_t d = 0; d < H; d++) out_pooled_opt[d] = (float)acc[d];
+        }
+        free(acc);
+    }
+
+cleanup:
+    free(x); free(q_buf); free(k_buf); free(v_buf); free(ctx_buf); free(h1_buf);
+    free(tmp_row); free(tmp_pos); free(tmp_typ); free(ff_mid); free(scores); free(probs);
+    return st;
+}
+
+/* Drop-in callback matching V2 TriPiEmbedBackendOps::forward_hidden */
+int tripi_bert_enc_forward_hidden_cb(
+    void *ctx,
+    const int32_t *token_ids,
+    const uint8_t *attention_mask_opt,
+    int32_t n_tokens,
+    bool want_all_hidden,
+    float *out_hidden,
+    char *err_buf,
+    size_t err_cap
+) {
+    const TriPiBertEncoder *enc = (const TriPiBertEncoder *)ctx;
+    if (!enc || !token_ids || n_tokens <= 0 || !out_hidden) {
+        set_err(err_buf, err_cap, "invalid BERT backend callback args");
+        return -1;
+    }
+    uint8_t *mask = (uint8_t *)malloc((size_t)n_tokens);
+    int32_t *pids = (int32_t *)malloc((size_t)n_tokens * sizeof(int32_t));
+    int32_t *sids = (int32_t *)calloc((size_t)n_tokens, sizeof(int32_t));
+    if (!mask || !pids || !sids) {
+        free(mask); free(pids); free(sids);
+        set_err(err_buf, err_cap, "OOM in BERT backend callback");
+        return -1;
+    }
+    int32_t active_pos = 0;
+    for (int32_t t = 0; t < n_tokens; t++) {
+        mask[t] = attention_mask_opt ? attention_mask_opt[t] : 1u;
+        if (mask[t] != 0u) {
+            pids[t] = enc->cfg.pos_offset + active_pos;
+            active_pos++;
+        } else {
+            pids[t] = (enc->cfg.pos_offset > 0) ? enc->cfg.pad_id : t;
+        }
+    }
+
+    TriPiBertPreparedSeq seq;
+    seq.token_ids      = (int32_t *)token_ids; /* read-only in forward */
+    seq.token_type_ids = sids;
+    seq.position_ids   = pids;
+    seq.attention_mask = mask;
+    seq.seq_len        = n_tokens;
+    seq.active_len     = active_pos;
+    seq.truncated      = false;
+
+    float *all_h = want_all_hidden ? out_hidden : (float *)malloc((size_t)n_tokens * (size_t)enc->cfg.hidden_dim * sizeof(float));
+    if (!all_h) {
+        free(mask); free(pids); free(sids);
+        set_err(err_buf, err_cap, "OOM allocating hidden scratch");
+        return -1;
+    }
+
+    TriPiBertStatus st = tripi_bert_enc_forward(
+        enc, &seq, enc->cfg.default_pooling, false,
+        NULL, all_h, NULL, err_buf, err_cap);
+    if (st == TRIPI_BERT_OK && !want_all_hidden) {
+        int32_t last_idx = n_tokens - 1;
+        while (last_idx > 0 && mask[last_idx] == 0u) last_idx--;
+        memcpy(out_hidden, all_h + (size_t)last_idx * (size_t)enc->cfg.hidden_dim,
+               (size_t)enc->cfg.hidden_dim * sizeof(float));
+    }
+
+    if (!want_all_hidden) free(all_h);
+    free(mask); free(pids); free(sids);
+    return (st == TRIPI_BERT_OK) ? 0 : -1;
+}
