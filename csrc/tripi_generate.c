@@ -216,8 +216,10 @@ static bool gen_deliver_one_logprob(
             TriPiStreamDecoder alt_sdec = *sdec_before;
             alt_sdec.skip_special = false;
             char apiece[256];
+            apiece[0] = '\0';
             size_t aplen = tripi_sdec_push(&alt_sdec, atid, apiece, sizeof(apiece));
-            gen_decode_piece_delta(sdec_before, &alt_sdec, apiece, aplen, atid,
+            gen_decode_piece_delta(sdec_before, &alt_sdec,
+                                   (aplen > 0u) ? apiece : NULL, aplen, atid,
                                    alt_bufs[k], sizeof(alt_bufs[k]), &alen);
         }
         alt_info[k].utf8_bytes = alt_bufs[k];
@@ -315,6 +317,7 @@ static bool emit_token_ex(EmitCtx *ec, const TriPiTokenizer *tok, int32_t tid,
     }
 
     char piece[1024];
+    piece[0] = '\0';
     size_t plen = 0;
     TriPiStopDecStatus ds = tripi_stop_decode_token(ec->sdec, ec->stop_matcher, tid,
                                                     piece, sizeof(piece), &plen);
@@ -333,7 +336,8 @@ static bool emit_token_ex(EmitCtx *ec, const TriPiTokenizer *tok, int32_t tid,
     char raw_bytes[1024];
     size_t raw_len = 0u;
     if (want_sink) {
-        gen_decode_piece_delta(&sdec_before, ec->sdec, piece, plen, tid,
+        gen_decode_piece_delta(&sdec_before, ec->sdec,
+                               (plen > 0u) ? piece : NULL, plen, tid,
                                raw_bytes, sizeof(raw_bytes), &raw_len);
     }
 

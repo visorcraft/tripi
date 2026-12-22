@@ -131,6 +131,7 @@ int test_smol_engine_batched_ckpt(void) {
     int32_t *pf_arg  = (int32_t *)malloc((size_t)total_pf * sizeof(int32_t));
     EXPECT(flat_pf != NULL && pf_arg != NULL, "alloc batch prefill buffers");
     int off = 0;
+    EXPECT(tripi_engine_bind_context(eng) == 0, "bind SmolSwarm context");
     for (int b = 0; b < 4; b++) {
         EXPECT(tripi_v2_moe_slot_reset(sids[b]) == 0, "slot_reset %d", b);
         memcpy(flat_pf + off, pids[b], (size_t)plen[b] * sizeof(int32_t));
@@ -224,6 +225,7 @@ int test_smol_engine_batched_ckpt(void) {
 
     for (int b = 0; b < 4; b++) free(pids[b]);
     tripi_v2_moe_slot_free_all();
+    tripi_engine_unbind_context(eng);
     tripi_engine_destroy(eng);
 
     /* 5. NPU+GPU B=4 batched decode throughput & checkpoint parity (if npu-q4t cache exists) */
@@ -262,6 +264,7 @@ int test_smol_engine_batched_ckpt(void) {
         int32_t *narg  = (int32_t *)malloc((size_t)ntot * sizeof(int32_t));
         EXPECT(nflat != NULL && narg != NULL, "alloc NPU batch prefill buffers");
         int noff = 0;
+        EXPECT(tripi_engine_bind_context(neng) == 0, "bind NPU+GPU SmolSwarm context");
         for (int b = 0; b < 4; b++) {
             EXPECT(tripi_v2_moe_slot_reset(sids[b]) == 0, "NPU slot_reset %d", b);
             memcpy(nflat + noff, npids[b], (size_t)nplen[b] * sizeof(int32_t));
@@ -318,6 +321,7 @@ int test_smol_engine_batched_ckpt(void) {
 
         for (int b = 0; b < 4; b++) free(npids[b]);
         tripi_v2_moe_slot_free_all();
+        tripi_engine_unbind_context(neng);
         tripi_engine_destroy(neng);
     }
     return 0;

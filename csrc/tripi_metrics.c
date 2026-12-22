@@ -669,6 +669,8 @@ struct TriPiMetrics {
     uint64_t                 http_requests_ok;
     uint64_t                 http_requests_err;
     int64_t                  http_requests_in_flight;
+    uint64_t                 infer_requests_ok;
+    uint64_t                 infer_requests_err;
 
     /* Bounded route & model tables */
     char                     routes[TRIPI_METRICS_TOTAL_ROUTE_SLOTS][TRIPI_METRICS_ROUTE_MAX];
@@ -1549,6 +1551,12 @@ bool tripi_metrics_guard_on_infer_complete_at_ns(TriPiMetricsGuard *g,
     pthread_mutex_lock(&g->metrics->mu);
     uint32_t mslot = resolve_model_slot_locked(g->metrics, g->model);
     record_infer_series_locked(g->metrics, mslot, g->api, res->outcome);
+    if (res->outcome == TRIPI_METRICS_INFER_OK ||
+        res->outcome == TRIPI_METRICS_INFER_LENGTH) {
+        g->metrics->infer_requests_ok++;
+    } else {
+        g->metrics->infer_requests_err++;
+    }
 
     TriPiMetricsModelSlot *ms = &g->metrics->models[mslot];
     ms->prompt_tokens_total          += res->prompt_tokens;
@@ -1719,6 +1727,8 @@ void tripi_metrics_snapshot_at_ns(TriPiMetrics *m, uint64_t now_mono_ns,
     out->http_requests_ok        = m->http_requests_ok;
     out->http_requests_err       = m->http_requests_err;
     out->http_requests_in_flight = m->http_requests_in_flight;
+    out->infer_requests_ok       = m->infer_requests_ok;
+    out->infer_requests_err      = m->infer_requests_err;
 
     memcpy(out->routes, m->routes, sizeof(out->routes));
     out->n_routes = m->n_routes;
@@ -2489,6 +2499,7 @@ size_t tripi_metrics_format_json(const TriPiMetricsSnapshot *snap,
     fb_printf(&fb,
         "{\"engine\":\"tripi-pure-c\",\"uptime_s\":%.2f,\"load_ms\":%.2f"
         ",\"requests_total\":%llu,\"requests_ok\":%llu,\"requests_err\":%llu"
+        ",\"http_requests_ok\":%llu,\"http_requests_err\":%llu"
         ",\"prompt_tokens_total\":%llu,\"generated_tokens_total\":%llu"
         ",\"avg_pp_tps\":%.2f,\"avg_decode_tps\":%.2f"
         ",\"effective_batch_cap\":%d,\"compat_batch_cap\":%d,\"active_requests\":%d,\"queued_requests\":%d"
@@ -2517,6 +2528,8 @@ size_t tripi_metrics_format_json(const TriPiMetricsSnapshot *snap,
         sanitize_finite_nonneg(snap->uptime_seconds),
         sanitize_finite_nonneg(snap->gauges.load_ms),
         (unsigned long long)snap->http_requests_total,
+        (unsigned long long)snap->infer_requests_ok,
+        (unsigned long long)snap->infer_requests_err,
         (unsigned long long)snap->http_requests_ok,
         (unsigned long long)snap->http_requests_err,
         (unsigned long long)snap->prompt_tokens_total,

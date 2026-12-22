@@ -117,6 +117,7 @@ int test_http_sse_server(void) {
             "--recall-overwrite",
             "--tmax", "512",
             "--threads", "8",
+            "--shutdown-grace-ms", "2000",
             NULL
         };
         execv(srv_bin, args);
@@ -837,6 +838,7 @@ int test_scheduler_sse_recall_6(void) {
                   "--sse-high-water", "32",
                   "--sse-hard-water", "96",
                   "--sse-stall-ms", "300",
+                  "--shutdown-grace-ms", "2000",
                   (char *)NULL);
             _exit(127);
         }
@@ -1233,6 +1235,7 @@ int test_phase5_serving_sched_b1(void) {
         int cur_n = part_n;
         int pos = np + part_n - 1;
         int32_t cur = part_ids[part_n - 1];
+        EXPECT(tripi_engine_bind_context(eng) == 0, "p5 bind context");
         while (cur_n < 12) {
             int32_t sid = 0, p0 = pos, ln = 1;
             EXPECT(tripi_v2_moe_batch_forward(1, &sid, &p0, &ln, &cur, 0, NULL, hrow) == 0, "p5 cont step");
@@ -1246,6 +1249,7 @@ int test_phase5_serving_sched_b1(void) {
                "p5 seeded stochastic migration RNG parity mismatch");
         free(hrow); free(lbuf); free(part_ids); free(full_ids);
         tripi_v2_moe_slot_free_all();
+        tripi_engine_unbind_context(eng);
     }
 
     /* 8. F16 mixed prefill + decode step verification */

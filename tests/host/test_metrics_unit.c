@@ -1266,6 +1266,53 @@ static void test_s5_slots_and_json_compat(void) {
     tripi_metrics_inc_queue_rejection(m, TRIPI_METRICS_QREJECT_TENANT_LIMIT);
     tripi_metrics_inc_queue_timeout(m);
 
+    /* Regression: JSON /metrics requests_ok/requests_err count ONLY inference completions
+     * (matching legacy tripi_server.c contract), NOT /health, /metrics, /v1/models, or recall
+     * endpoints, while http_requests_ok/err and Prometheus tripi_http_requests_total count all HTTP. */
+    {
+        const struct {
+            const char                  *route;
+            TriPiMetricsApi              api;
+            int                          status;
+            TriPiMetricsTransportOutcome transport;
+        } non_infer[] = {
+            { "/health",          TRIPI_METRICS_API_SYSTEM, 200, TRIPI_METRICS_TRANSPORT_OK },
+            { "/v1/models",       TRIPI_METRICS_API_OPENAI, 401, TRIPI_METRICS_TRANSPORT_CLIENT_ERROR },
+            { "/v1/models",       TRIPI_METRICS_API_OPENAI, 200, TRIPI_METRICS_TRANSPORT_OK },
+            { "/v1/recall/ingest",TRIPI_METRICS_API_OPENAI, 200, TRIPI_METRICS_TRANSPORT_OK },
+            { "/v1/recall/query", TRIPI_METRICS_API_OPENAI, 200, TRIPI_METRICS_TRANSPORT_OK },
+            { "/metrics",         TRIPI_METRICS_API_SYSTEM, 200, TRIPI_METRICS_TRANSPORT_OK },
+        };
+        for (size_t i = 0u; i < sizeof(non_infer) / sizeof(non_infer[0]); i++) {
+            TriPiMetricsGuard ng;
+            tripi_metrics_guard_begin(&ng, m, non_infer[i].route, non_infer[i].api, NULL);
+            CHECK(tripi_metrics_guard_finish(&ng, non_infer[i].status, non_infer[i].transport),
+                  "non-infer http finish");
+        }
+        const struct {
+            TriPiMetricsInferOutcome     outcome;
+            int                          status;
+            TriPiMetricsTransportOutcome transport;
+        } infer_cases[] = {
+            { TRIPI_METRICS_INFER_OK,       200, TRIPI_METRICS_TRANSPORT_OK },
+            { TRIPI_METRICS_INFER_OK,       200, TRIPI_METRICS_TRANSPORT_OK },
+            { TRIPI_METRICS_INFER_LENGTH,   200, TRIPI_METRICS_TRANSPORT_OK },
+            { TRIPI_METRICS_INFER_ERROR,    500, TRIPI_METRICS_TRANSPORT_SERVER_ERROR },
+            { TRIPI_METRICS_INFER_REJECTED, 429, TRIPI_METRICS_TRANSPORT_CLIENT_ERROR },
+        };
+        for (size_t i = 0u; i < sizeof(infer_cases) / sizeof(infer_cases[0]); i++) {
+            TriPiMetricsGuard ig;
+            tripi_metrics_guard_begin(&ig, m, "/v1/chat/completions", TRIPI_METRICS_API_OPENAI, NULL);
+            tripi_metrics_guard_set_model(&ig, "qwen4-35b-a3b");
+            TriPiMetricsInferResult ir;
+            memset(&ir, 0, sizeof(ir));
+            ir.outcome = infer_cases[i].outcome;
+            CHECK(tripi_metrics_guard_on_infer_complete(&ig, &ir), "infer complete");
+            CHECK(tripi_metrics_guard_finish(&ig, infer_cases[i].status, infer_cases[i].transport),
+                  "infer http finish");
+        }
+    }
+
     TriPiMetricsSnapshot snap;
     tripi_metrics_snapshot_at_ns(m, 61000000000ULL, &snap); /* uptime = 60.0s */
 
@@ -1289,9 +1336,15 @@ static void test_s5_slots_and_json_compat(void) {
     CHECK(strcmp(tripi_json_get_str(root, "engine", ""), "tripi-pure-c") == 0, "engine");
     CHECK(fabs(tripi_json_get_num(root, "uptime_s", -1.0) - 60.0) < 0.01, "uptime_s");
     CHECK(fabs(tripi_json_get_num(root, "load_ms", -1.0) - 1420.5) < 0.01, "load_ms");
-    CHECK(tripi_json_get(root, "requests_total") != NULL, "requests_total");
-    CHECK(tripi_json_get(root, "requests_ok") != NULL, "requests_ok");
-    CHECK(tripi_json_get(root, "requests_err") != NULL, "requests_err");
+    CHECK(tripi_json_get_i64(root, "requests_total", -1) == 11, "requests_total counts all HTTP requests");
+    CHECK(tripi_json_get_i64(root, "requests_ok", -1) == 3,
+          "legacy requests_ok counts ONLY inference OK+LENGTH (not /health, /v1/models, /metrics)");
+    CHECK(tripi_json_get_i64(root, "requests_err", -1) == 2,
+          "legacy requests_err counts ONLY inference errors/rejections (not HTTP 401 on /v1/models)");
+    CHECK(tripi_json_get_i64(root, "http_requests_ok", -1) == 8,
+          "additive http_requests_ok counts all 2xx/3xx HTTP requests");
+    CHECK(tripi_json_get_i64(root, "http_requests_err", -1) == 3,
+          "additive http_requests_err counts all non-OK HTTP requests");
     CHECK(tripi_json_get(root, "prompt_tokens_total") != NULL, "prompt_tokens_total");
     CHECK(tripi_json_get(root, "generated_tokens_total") != NULL, "generated_tokens_total");
     CHECK(tripi_json_get(root, "avg_pp_tps") != NULL, "avg_pp_tps");
@@ -1356,6 +1409,25 @@ static void test_s5_slots_and_json_compat(void) {
     CHECK(strstr(prom, "tripi_model_slot_loads_total{model=\"qwen4-35b-a3b\"} 1\n") != NULL, "s5 loads");
     CHECK(strstr(prom, "tripi_model_slot_faults_total{model=\"gemma-4-e2b\"} 1\n") != NULL, "s5 faults");
     CHECK(strstr(prom, "tripi_server_lifecycle_state 1\n") != NULL, "server ready=1");
+    /* Prometheus counters remain strictly intact: all HTTP routes + all inference outcomes */
+    CHECK(strstr(prom, "tripi_http_requests_total{route=\"/health\",api=\"system\",status=\"200\",transport_outcome=\"ok\"} 1\n") != NULL,
+          "prom http /health");
+    CHECK(strstr(prom, "tripi_http_requests_total{route=\"/metrics\",api=\"system\",status=\"200\",transport_outcome=\"ok\"} 1\n") != NULL,
+          "prom http /metrics");
+    CHECK(strstr(prom, "tripi_http_requests_total{route=\"/v1/models\",api=\"openai\",status=\"200\",transport_outcome=\"ok\"} 1\n") != NULL,
+          "prom http /v1/models 200");
+    CHECK(strstr(prom, "tripi_http_requests_total{route=\"/v1/models\",api=\"openai\",status=\"401\",transport_outcome=\"client_error\"} 1\n") != NULL,
+          "prom http /v1/models 401");
+    CHECK(strstr(prom, "tripi_http_requests_total{route=\"/v1/chat/completions\",api=\"openai\",status=\"200\",transport_outcome=\"ok\"} 3\n") != NULL,
+          "prom http /v1/chat/completions 200");
+    CHECK(strstr(prom, "tripi_inference_completions_total{model=\"qwen4-35b-a3b\",api=\"openai\",outcome=\"ok\"} 2\n") != NULL,
+          "prom infer ok=2");
+    CHECK(strstr(prom, "tripi_inference_completions_total{model=\"qwen4-35b-a3b\",api=\"openai\",outcome=\"length\"} 1\n") != NULL,
+          "prom infer length=1");
+    CHECK(strstr(prom, "tripi_inference_completions_total{model=\"qwen4-35b-a3b\",api=\"openai\",outcome=\"error\"} 1\n") != NULL,
+          "prom infer error=1");
+    CHECK(strstr(prom, "tripi_inference_completions_total{model=\"qwen4-35b-a3b\",api=\"openai\",outcome=\"rejected\"} 1\n") != NULL,
+          "prom infer rejected=1");
 
     free(prom);
     tripi_json_free(root);

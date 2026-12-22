@@ -174,6 +174,7 @@ int test_engine_safety_0a(void) {
         EXPECT(tripi_engine_step_ex(me, ord_t0, 4, NULL, &ord_t1) == 0, "MiniCPM5 ordinary M=1 step");
 
         /* Run exact same prompt + M=1 step via continuous-batching executor (slot 0) */
+        EXPECT(tripi_engine_bind_context(me) == 0, "bind MiniCPM5 context");
         tripi_v2_moe_slot_reset(0);
         int32_t slots[1] = { 0 }, pos0s[1] = { 0 }, lens[1] = { 4 }, b_arg[4] = { -1, -1, -1, -1 }, b_t1 = -1;
         EXPECT(tripi_v2_moe_batch_forward(1, slots, pos0s, lens, prompt, 0, b_arg, NULL) == 0,
@@ -185,6 +186,7 @@ int test_engine_safety_0a(void) {
         EXPECT(b_t0 == ord_t0 && b_t1 == ord_t1,
                "MiniCPM5 TOPK=16 ordinary vs batch M=1 must match exactly (ord=%d/%d batch=%d/%d)",
                ord_t0, ord_t1, b_t0, b_t1);
+        tripi_engine_unbind_context(me);
         tripi_engine_destroy(me);
     }
     return 0;
@@ -576,6 +578,7 @@ int test_silicon_opts_0d(void) {
         /* Poison slots [0..126] AND set distinct sentinel in reserved zero_row slot 127 */
         memset(tok, 0x7F, 128u * (size_t)ER * sizeof(int32_t));
         tok[zero_row] = 0x12345678;
+        EXPECT(tripi_engine_bind_context(eng) == 0, "bind MiniCPM5 context for prep_npu_ex");
         int32_t pids[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
         tripi_v2_moe_embed_batch(pids, n);
         TriPiNpuPrepTelemetry tel;
@@ -590,6 +593,7 @@ int test_silicon_opts_0d(void) {
         }
         EXPECT(tel.assignment_utilization > 0.0f && tel.assignment_utilization <= 1.0f, "valid utilization");
         free(hin); free(tok); free(sg); free(sd); free(ent); free(wrow); free(tids); free(twts);
+        tripi_engine_unbind_context(eng);
         tripi_engine_destroy(eng);
     }
     return 0;
@@ -1463,6 +1467,7 @@ int test_stop_matching_char_2(void) {
             int pos = np + p_n - 1;
             int32_t cur = p_ids[p_n - 1];
             bool m_stopped = false;
+            EXPECT(tripi_engine_bind_context(eng) == 0, "bind handoff context");
             while (m_n < gps.max_new && !m_stopped) {
                 int32_t sid = 0, p0 = pos, ln = 1;
                 EXPECT(tripi_v2_moe_batch_forward(1, &sid, &p0, &ln, &cur, 0, NULL, hrow) == 0, "handoff step");
@@ -1491,6 +1496,7 @@ int test_stop_matching_char_2(void) {
             tripi_jb_free(&ha.jb);
             tripi_stop_match_free(&h_sm);
             tripi_v2_moe_slot_free_all();
+            tripi_engine_unbind_context(eng);
         }
         free(d_ids); free(b_ids);
         tripi_jb_free(&da.jb); tripi_jb_free(&ba.jb);
@@ -1674,12 +1680,14 @@ int test_spec_emit_contract_3(void) {
         float *lbuf = (float *)malloc((size_t)einfo.vocab * sizeof(float));
         EXPECT(hrow && lbuf, "spec_emit resume bufs");
         int32_t sid = 0, p0 = np + p_n - 1, ln = 1, cur = p_ids[p_n - 1];
+        EXPECT(tripi_engine_bind_context(eng) == 0, "bind spec_emit context");
         EXPECT(tripi_v2_moe_batch_forward(1, &sid, &p0, &ln, &cur, 0, NULL, hrow) == 0, "spec_emit resume step");
         EXPECT(tripi_engine_logits(eng, hrow, lbuf) == 0, "spec_emit resume logits");
         int32_t next_tok = tripi_engine_sample(lbuf, einfo.vocab, &gp_plain, &rng, p_ids, p_n);
         EXPECT(next_tok == plain_ids[p_n], "spec_emit resumed next token=%d expected=%d", next_tok, plain_ids[p_n]);
         free(hrow); free(lbuf); free(p_ids);
         tripi_v2_moe_slot_free_all();
+        tripi_engine_unbind_context(eng);
     }
 
     free(plain_ids);

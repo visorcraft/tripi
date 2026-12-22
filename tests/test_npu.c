@@ -517,6 +517,7 @@ int test_tnpu0002_dense27b_2a(void) {
             ecfg.pack_experts = 0;
             TriPiEngine *eng = tripi_engine_create(&ecfg);
             EXPECT(eng != NULL, "%s load GGUF for L0 parity", targets[ti].label);
+            EXPECT(tripi_engine_bind_context(eng) == 0, "%s bind context", targets[ti].label);
 
             int32_t tok = 9707; /* "Hello" */
             float *x_pre  = (float *)malloc((size_t)info.H * sizeof(float));
@@ -551,6 +552,7 @@ int test_tnpu0002_dense27b_2a(void) {
                    "%s L0 FFN cosine %.6f < %.4f", targets[ti].label, cos_sim, targets[ti].min_cos);
 
             free(x_pre); free(x_post); free(zeros);
+            tripi_engine_unbind_context(eng);
             tripi_engine_destroy(eng);
         }
 
@@ -850,6 +852,7 @@ int test_dense27b_hetero_3(void) {
         TriPiEngineInfo einfo;
         tripi_engine_info(eng, &einfo);
         EXPECT(einfo.has_npu && einfo.has_mtp, "Bonsai-27B has NPU & built-in MTP");
+        EXPECT(tripi_engine_bind_context(eng) == 0, "bind Bonsai-27B context");
 
         /* 1a. Fallible spec_capture OOM test (zero partial mutation) */
         tripi_v2_moe_clear_error();
@@ -961,6 +964,7 @@ int test_dense27b_hetero_3(void) {
         float cvals[4];
         tripi_v2_moe_head_batch_slice(h_ref, 4, 0, einfo.vocab, cvals, cpu_ids);
         int32_t cpu_id0 = cpu_ids[0];
+        tripi_engine_unbind_context(eng);
         tripi_engine_destroy(eng);
 
         /* Re-open with Mixed GPU head (0.25) and GPU-only head (1.0) to verify single-application Hadamard parity! */
@@ -2045,6 +2049,7 @@ int test_strict_board_matrix_7(void) {
         }
         int32_t sid = 0, pos0 = 0, len = np;
         int32_t am[64];
+        EXPECT(tripi_engine_bind_context(eng) == 0, "LFM2 bind context");
         EXPECT(tripi_v2_moe_slot_reset(0) == 0, "LFM2 slot reset");
         EXPECT(tripi_v2_moe_batch_forward(1, &sid, &pos0, &len, pids, 0, am, NULL) == 0, "LFM2 B=1 prefill");
         bat[0] = am[np - 1];
@@ -2056,6 +2061,7 @@ int test_strict_board_matrix_7(void) {
         EXPECT(memcmp(ord, bat, sizeof(ord)) == 0, "LFM2 TOPK<nt ordinary vs B=1 batched mismatch");
         fprintf(stderr, "    [7 TOPK<nt Parity] LFM2 (TOPK=%d, nt=8) ordinary vs B=1 batched 8/8 exact!\n", info.TOPK);
         free(pids);
+        tripi_engine_unbind_context(eng);
         tripi_engine_destroy(eng);
     } else if (g_strict_board) {
         EXPECT(0, "LFM2 model missing in --strict-board mode");
@@ -2127,6 +2133,7 @@ int test_strict_board_matrix_7(void) {
             ord[i] = t;
         }
         int32_t sid = 0, pos0 = 0, len = 8, am[16];
+        EXPECT(tripi_engine_bind_context(eng) == 0, "MiniCPM5 bind context");
         EXPECT(tripi_v2_moe_slot_reset(0) == 0, "MiniCPM5 slot reset");
         EXPECT(tripi_v2_moe_batch_forward(1, &sid, &pos0, &len, pids, 0, am, NULL) == 0, "MiniCPM5 B=1 prefill");
         bat[0] = am[7];
@@ -2140,6 +2147,7 @@ int test_strict_board_matrix_7(void) {
                 (unsigned long long)st.npu_jobs_completed);
         free(out_ids);
         free(pids);
+        tripi_engine_unbind_context(eng);
         tripi_engine_destroy(eng);
     } else if (g_strict_board) {
         EXPECT(0, "MiniCPM5 model or minicpm5-15b-npu112 missing in --strict-board mode");

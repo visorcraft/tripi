@@ -209,7 +209,8 @@ int test_anima_cli_and_server_board(void) {
         const char *sargv[] = {
             srv_bin, "-m", model_dir,
             "--host", "127.0.0.1", "--port", port_s,
-            "--anima-quant", "q4", NULL
+            "--anima-quant", "q4",
+            "--shutdown-grace-ms", "2000", NULL
         };
         execv(srv_bin, (char *const *)sargv);
         _exit(127);

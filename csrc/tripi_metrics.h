@@ -312,11 +312,16 @@ typedef struct {
     bool     has_build_revision;
     double   uptime_seconds;
 
-    /* Aggregate request counters (also feeds legacy JSON requests_total/ok/err) */
+    /* Aggregate HTTP transport request counters (also feeds additive JSON http_requests_ok/err
+     * and legacy requests_total) */
     uint64_t http_requests_total;
     uint64_t http_requests_ok;
     uint64_t http_requests_err;
     int64_t  http_requests_in_flight;
+
+    /* Aggregate inference outcome counters (feeds legacy JSON requests_ok/requests_err) */
+    uint64_t infer_requests_ok;
+    uint64_t infer_requests_err;
 
     /* Bounded route & model lookup tables */
     char                  routes[TRIPI_METRICS_TOTAL_ROUTE_SLOTS][TRIPI_METRICS_ROUTE_MAX];

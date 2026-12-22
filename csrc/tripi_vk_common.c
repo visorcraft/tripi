@@ -234,7 +234,8 @@ static TriPiVkStatus vk_native_init(TriPiVkContext *ctx, bool prefer_integrated,
 
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(ctx->phys, &props);
-    snprintf(ctx->info.device_name, sizeof(ctx->info.device_name), "%s", props.deviceName);
+    snprintf(ctx->info.device_name, sizeof(ctx->info.device_name), "%.*s",
+             (int)(sizeof(ctx->info.device_name) - 1u), props.deviceName);
     ctx->info.api_version          = props.apiVersion;
     ctx->info.vendor_id            = props.vendorID;
     ctx->info.device_id            = props.deviceID;
