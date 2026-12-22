@@ -1,6 +1,7 @@
 /*
  * tripi_backend_bind.h - Centralized, compile-time-checked typed internal
- *                        binding for optional in-tree hardware/service DSOs (R4b).
+ *                        binding for optional in-tree hardware/service DSOs (R4b)
+ *                        and hardened TLS-bound context management (S2).
  *
  * Replaces scattered ad-hoc dlsym() calls across tripi_gemma4.c, tripi_drafter.c,
  * tripi_engine_backend.c, tripi_anima_dit.c, tripi_mm.c, and tripi_recall_plan.c
@@ -14,6 +15,8 @@
 #include "tripi_vision.h"
 #include "tripi_vpu.h"
 
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -43,6 +46,9 @@ typedef struct {
 } TriPiRecallRawResult;
 
 #define TRIPI_BACKEND_BIND_ABI_VERSION 0x00010000u
+
+/* Optional cross-DSO fault notification callback signature (tripi_cix / tripi_vision -> device lease). */
+typedef void (*TriPiDsoFaultCallback)(uint32_t dom_mask, int reason, const char *detail);
 
 /* Typed ops table for optional libtripi_cix.so (compile-time checked against tripi_cix.h) */
 typedef struct {
@@ -97,6 +103,19 @@ typedef struct {
     __typeof__(tripi_gpu_anima_attn_submit)     *gpu_anima_attn_submit;
     __typeof__(tripi_gpu_anima_attn_wait)       *gpu_anima_attn_wait;
     __typeof__(tripi_gpu_anima_attn_free)       *gpu_anima_attn_free;
+    /* S2: Typed shared-expert GPU bank & quarantine fault bridge */
+    __typeof__(tripi_gpu_shared_bank_init)           *gpu_shared_bank_init;
+    __typeof__(tripi_gpu_shared_bank_init_owned)     *gpu_shared_bank_init_owned;
+    __typeof__(tripi_gpu_shared_bank_set_layer)      *gpu_shared_bank_set_layer;
+    __typeof__(tripi_gpu_shared_bank_set_layer_f32s) *gpu_shared_bank_set_layer_f32s;
+    __typeof__(tripi_gpu_shared_bank_submit)         *gpu_shared_bank_submit;
+    __typeof__(tripi_gpu_shared_bank_wait_add)       *gpu_shared_bank_wait_add;
+    __typeof__(tripi_gpu_shared_bank_owner)          *gpu_shared_bank_owner;
+    __typeof__(tripi_gpu_shared_bank_claim_owner)    *gpu_shared_bank_claim_owner;
+    __typeof__(tripi_gpu_shared_bank_free_owned)     *gpu_shared_bank_free_owned;
+    __typeof__(tripi_gpu_shared_bank_free)           *gpu_shared_bank_free;
+    void     (*set_fault_callback)(TriPiDsoFaultCallback cb);
+    uint32_t (*fault_mask)(void);
 } TriPiCixOps;
 
 /* Typed ops table for optional libtripi_vision.so (compile-time checked against tripi_vision.h) */
@@ -106,6 +125,9 @@ typedef struct {
     __typeof__(tripi_vision_encode)        *encode;
     __typeof__(tripi_vision_gpu_attach_ex) *gpu_attach_ex;
     __typeof__(tripi_vision_gpu_detach)    *gpu_detach;
+    /* S2: Optional quarantine fault bridge */
+    void (*set_fault_callback)(TriPiDsoFaultCallback cb);
+    int  (*gpu_is_faulted)(const TriPiVisSpec *spec);
 } TriPiVisionOps;
 
 /* Typed ops table for optional libtripi_vpu.so (compile-time checked against tripi_vpu.h) */
@@ -149,6 +171,76 @@ int tripi_bind_cix_ops(const char *lib_dir_opt, TriPiCixOps *out, char *err, siz
 int tripi_bind_vision_ops(const char *lib_dir_opt, TriPiVisionOps *out, char *err, size_t err_cap);
 int tripi_bind_vpu_ops(const char *lib_dir_opt, TriPiVpuOps *out, char *err, size_t err_cap);
 int tripi_bind_recall_ops(const char *lib_dir_opt, TriPiRecallOps *out, char *err, size_t err_cap);
+
+/* ============================================================================
+ * S2: Hardened TLS-Bound Context Management & Ownership Checks
+ *
+ * Tracks per-instance backend context handles (v2 dense/moe/q4/gptoss and
+ * CIX dflash2/zaya) with monotonic IDs, liveness gating, thread-ownership
+ * verification on scoped unbind, and UAF-safe restoration when another thread
+ * destroys a previously bound context.
+ * ============================================================================ */
+typedef enum {
+    TRIPI_CTX_V2_DENSE    = 0,
+    TRIPI_CTX_V2_MOE      = 1,
+    TRIPI_CTX_V2_QWEN4    = 2,
+    TRIPI_CTX_V2_GPTOSS   = 3,
+    TRIPI_CTX_CIX_DFLASH2 = 4,
+    TRIPI_CTX_CIX_ZAYA    = 5,
+    TRIPI_CTX_KIND_COUNT  = 6,
+} TriPiCtxKind;
+
+typedef enum {
+    TRIPI_CTX_STATE_UNINIT     = 0,
+    TRIPI_CTX_STATE_ALIVE      = 1,
+    TRIPI_CTX_STATE_DESTROYING = 2,
+    TRIPI_CTX_STATE_DESTROYED  = 3,
+} TriPiCtxState;
+
+typedef void *(*TriPiRawCtxBindFn)(void *raw_ctx);
+
+typedef struct {
+    TriPiCtxKind       kind;
+    void              *raw_ctx;
+    TriPiRawCtxBindFn  raw_bind;
+    uint64_t           ctx_id;
+    _Atomic int        state;        /* TriPiCtxState */
+    _Atomic int        active_binds; /* live scoped binds via tripi_ctx_bind_enter */
+} TriPiBoundCtx;
+
+typedef struct {
+    TriPiBoundCtx     *target;
+    uint64_t           target_id;
+    TriPiCtxKind       kind;
+    uint64_t           prev_id;
+    void              *prev_raw;
+    pthread_t          owner_thread;
+    bool               active;
+} TriPiCtxBindGuard;
+
+/* Weak linkage for new S2 tripi_ctx_* helpers when consumed by partial-linkage
+ * host test harnesses that omit tripi_backend_bind.c. */
+#if defined(__GNUC__) && !defined(TRIPI_BACKEND_BIND_IMPL)
+#define TRIPI_CTX_BIND_DECL __attribute__((weak))
+#else
+#define TRIPI_CTX_BIND_DECL
+#endif
+
+int  tripi_ctx_handle_init(TriPiBoundCtx *h, TriPiCtxKind kind, void *raw_ctx,
+                           TriPiRawCtxBindFn raw_bind) TRIPI_CTX_BIND_DECL;
+int  tripi_ctx_handle_mark_destroying(TriPiBoundCtx *h) TRIPI_CTX_BIND_DECL;
+int  tripi_ctx_handle_destroy(TriPiBoundCtx *h) TRIPI_CTX_BIND_DECL;
+
+int  tripi_ctx_bind_enter(TriPiBoundCtx *h, TriPiCtxBindGuard *guard) TRIPI_CTX_BIND_DECL;
+int  tripi_ctx_bind_leave(TriPiCtxBindGuard *guard) TRIPI_CTX_BIND_DECL;
+
+int  tripi_ctx_bind_persistent(TriPiBoundCtx *h) TRIPI_CTX_BIND_DECL;
+int  tripi_ctx_unbind_persistent(TriPiBoundCtx *h) TRIPI_CTX_BIND_DECL;
+
+bool tripi_ctx_is_bound_on_current_thread(const TriPiBoundCtx *h) TRIPI_CTX_BIND_DECL;
+bool tripi_ctx_is_alive(const TriPiBoundCtx *h) TRIPI_CTX_BIND_DECL;
+int  tripi_ctx_active_binds(const TriPiBoundCtx *h) TRIPI_CTX_BIND_DECL;
+TriPiBoundCtx *tripi_ctx_current(TriPiCtxKind kind) TRIPI_CTX_BIND_DECL;
 
 #ifdef __cplusplus
 }

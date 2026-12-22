@@ -265,6 +265,14 @@ const TriPiArchDescriptor  *tripi_engine_descriptor(const TriPiEngine *eng);
 struct TriPiGemma4Runner;
 struct TriPiPixelModel;
 void                   tripi_engine_info(const TriPiEngine *eng, TriPiEngineInfo *out);
+/* Explicit owned TLS context operations (S2): tripi_engine_info() is pure read-only with no
+ * thread-binding side effects. Use tripi_engine_bind_context() to explicitly bind eng on the
+ * calling thread, tripi_engine_unbind_context() to clear eng if bound on this thread, and
+ * tripi_engine_free_family_slots() to safely free MoE/Qwen4 slots on ANY thread while preserving
+ * the calling thread's prior context binding. */
+int                    tripi_engine_bind_context(const TriPiEngine *eng);
+void                   tripi_engine_unbind_context(const TriPiEngine *eng);
+void                   tripi_engine_free_family_slots(TriPiEngine *eng);
 bool                   tripi_engine_stream_stats(const TriPiEngine *eng, TriPiStreamStats *out);
 const TriPiTokenizer  *tripi_engine_tokenizer(const TriPiEngine *eng);
 const TriPiGguf       *tripi_engine_gguf(const TriPiEngine *eng);

@@ -18,10 +18,27 @@
 #include <sys/stat.h>
 
 static inline uint16_t eng_f32_to_f16_u16(float x) {
+#if defined(__aarch64__) || defined(__arm__)
     __fp16 h = (__fp16)x;
     uint16_t u;
     memcpy(&u, &h, 2);
     return u;
+#else
+    uint32_t f = 0;
+    memcpy(&f, &x, sizeof(f));
+    uint32_t sign = (f >> 16) & 0x8000u;
+    int32_t  exp  = (int32_t)((f >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = f & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t)sign;
+        mant |= 0x00800000u;
+        uint32_t shift = (uint32_t)(14 - exp);
+        uint32_t round = 1u << (shift - 1u);
+        return (uint16_t)(sign | ((mant + round) >> shift));
+    }
+    if (exp >= 31) return (uint16_t)(sign | 0x7C00u);
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | ((mant + 0x00001000u) >> 13));
+#endif
 }
 
 bool tripi_eng_gpu_head_wants_q4(const TriPiGgufTensor *out_t, bool has_q4_fn) {
@@ -36,7 +53,16 @@ bool tripi_eng_gpu_head_wants_q4(const TriPiGgufTensor *out_t, bool has_q4_fn) {
 }
 
 int tripi_eng_init_gpu_head(TriPiEngine *eng, const TriPiGgufTensor *out_t, float frac) {
-    if (!out_t || frac <= 0.0f) return 0;
+    if (!eng || !out_t || frac <= 0.0f) return 0;
+    if (eng->unreserved_cpu_only ||
+        eng->cfg.gpu_head_policy == TRIPI_POLICY_OFF ||
+        (eng->reserved_dev_mask & TRIPI_LEASE_DEV_GPU_HEAD) == 0u) {
+        return 0;
+    }
+    if (tripi_dev_lease_is_quarantined && tripi_dev_lease_is_quarantined(TRIPI_LEASE_DEV_GPU_HEAD)) {
+        fprintf(stderr, "tripi_engine: refusing GPU head init: GPU head is quarantined after prior timeout/fault\n");
+        return -1;
+    }
     double t_gh0 = tripi_eng_now_sec();
     int K = (int)out_t->dims[0];
     int V = (int)out_t->dims[1];
@@ -213,7 +239,16 @@ int tripi_eng_init_gpu_head(TriPiEngine *eng, const TriPiGgufTensor *out_t, floa
     }
 
     if (rc != 0) {
-        if (gh->shutdown) gh->shutdown();
+        if (gh->shutdown) {
+            bool do_vk_sd = true;
+            if (tripi_dev_lease_request_vk_shutdown) {
+                (void)tripi_dev_lease_request_vk_shutdown(&do_vk_sd);
+            }
+            if (do_vk_sd) {
+                gh->shutdown();
+                if (tripi_dev_lease_finish_vk_shutdown) tripi_dev_lease_finish_vk_shutdown();
+            }
+        }
         dlclose(dl);
         memset(gh, 0, sizeof(*gh));
         return -1;
@@ -234,16 +269,16 @@ void tripi_eng_free_gpu_shared(TriPiEngine *eng) {
     if (!eng) return;
     GpuSharedState *gs = &eng->gpu_shared;
     if (gs->active) {
-        /* P0-4: Bind this engine's own v2 context before clearing its GPU callbacks
-         * so we never wipe another live engine's callbacks or touch stale TLS. */
+        /* P0-4 / S2: Bind this engine's own v2 context with save/restore before clearing
+         * GPU callbacks so we never wipe another live engine's callbacks or clobber caller TLS. */
         if (eng->info.family == TRIPI_FAMILY_MOE) {
             TriPiV2MoeCtx *prev = eng->v2_moe_ctx ? tripi_v2_moe_ctx_bind(eng->v2_moe_ctx) : NULL;
             tripi_v2_moe_set_gpu_shexp(NULL, NULL, 0, 0);
-            if (eng->v2_moe_ctx) (void)tripi_v2_moe_ctx_bind(prev);
+            if (eng->v2_moe_ctx) (void)tripi_v2_moe_ctx_bind(prev == eng->v2_moe_ctx ? NULL : prev);
         } else if (eng->info.family == TRIPI_FAMILY_QWEN4) {
             TriPiV2Q4Ctx *prev = eng->v2_q4_ctx ? tripi_v2_q4_ctx_bind(eng->v2_q4_ctx) : NULL;
             tripi_v2_q4_set_gpu_shexp(NULL, NULL, 0, 0);
-            if (eng->v2_q4_ctx) (void)tripi_v2_q4_ctx_bind(prev);
+            if (eng->v2_q4_ctx) (void)tripi_v2_q4_ctx_bind(prev == eng->v2_q4_ctx ? NULL : prev);
         }
         if (gs->bank_free_owned && gs->owner_token != 0ULL) {
             gs->bank_free_owned(gs->owner_token);
@@ -251,6 +286,16 @@ void tripi_eng_free_gpu_shared(TriPiEngine *eng) {
             gs->bank_free();
         }
         gs->owner_token = 0ULL;
+        if (gs->lease_shb_token != 0ULL && tripi_dev_lease_shared_bank_release) {
+            bool run_deferred_vk = false;
+            (void)tripi_dev_lease_shared_bank_release(&eng->dev_lease, gs->lease_shb_token,
+                                                      &run_deferred_vk);
+            gs->lease_shb_token = 0ULL;
+            if (run_deferred_vk) {
+                if (gs->cix_shutdown) gs->cix_shutdown();
+                if (tripi_dev_lease_finish_vk_shutdown) tripi_dev_lease_finish_vk_shutdown();
+            }
+        }
     }
     if (gs->dl) dlclose(gs->dl);
     memset(gs, 0, sizeof(*gs));
@@ -263,6 +308,11 @@ void tripi_eng_free_gpu_shared(TriPiEngine *eng) {
  * Strictly sets min_m = 1, max_m = 1 so prefill (M > 1) and verify stay on CPU/NPU. */
 int tripi_eng_init_gpu_shared(TriPiEngine *eng) {
     if (!eng) return -1;
+    if (eng->unreserved_cpu_only || (eng->reserved_dev_mask & TRIPI_LEASE_DEV_GPU_SHARED) == 0u) return 0;
+    if (tripi_dev_lease_is_quarantined && tripi_dev_lease_is_quarantined(TRIPI_LEASE_DEV_GPU_SHARED)) {
+        fprintf(stderr, "tripi_engine: refusing GPU shared-expert init: GPU shared bank is quarantined\n");
+        return -1;
+    }
     if (eng->info.family != TRIPI_FAMILY_MOE && eng->info.family != TRIPI_FAMILY_QWEN4) return 0;
 
     int nl = 0, H = 0, sff = 0;
@@ -302,29 +352,40 @@ int tripi_eng_init_gpu_shared(TriPiEngine *eng) {
         return -1;
     }
 
-    void *dl = tripi_dlopen_lib(NULL, "libtripi_cix.so", RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
-    if (!dl) {
-        fprintf(stderr, "tripi_engine: warning: libtripi_cix.so unavailable (%s), staying on CPU shared-expert\n", dlerror());
+    TriPiCixOps cix;
+    char bind_err[256] = {0};
+    if (tripi_bind_cix_ops(NULL, &cix, bind_err, sizeof(bind_err)) != 0) {
+        fprintf(stderr, "tripi_engine: warning: %s, staying on CPU shared-expert\n",
+                bind_err[0] ? bind_err : "libtripi_cix.so unavailable");
         return -1;
     }
 
     GpuSharedState *gs = &eng->gpu_shared;
     memset(gs, 0, sizeof(*gs));
-    gs->dl                  = dl;
-    gs->bank_init           = (cix_shared_bank_init_fn)dlsym(dl, "tripi_gpu_shared_bank_init");
-    gs->bank_init_owned     = (cix_shared_bank_init_owned_fn)dlsym(dl, "tripi_gpu_shared_bank_init_owned");
-    gs->bank_set_layer_f32s = (cix_shared_bank_set_f32s_fn)dlsym(dl, "tripi_gpu_shared_bank_set_layer_f32s");
-    gs->bank_submit         = (cix_shared_bank_submit_fn)dlsym(dl, "tripi_gpu_shared_bank_submit");
-    gs->bank_wait_add       = (cix_shared_bank_wait_add_fn)dlsym(dl, "tripi_gpu_shared_bank_wait_add");
-    gs->bank_free           = (cix_shared_bank_free_fn)dlsym(dl, "tripi_gpu_shared_bank_free");
-    gs->bank_owner          = (cix_shared_bank_owner_fn)dlsym(dl, "tripi_gpu_shared_bank_claim_owner");
-    if (!gs->bank_owner) gs->bank_owner = (cix_shared_bank_owner_fn)dlsym(dl, "tripi_gpu_shared_bank_owner");
-    gs->bank_free_owned     = (cix_shared_bank_free_owned_fn)dlsym(dl, "tripi_gpu_shared_bank_free_owned");
+    gs->dl                  = cix.dl;
+    gs->cix_shutdown        = cix.shutdown;
+    gs->bank_init           = cix.gpu_shared_bank_init;
+    gs->bank_init_owned     = cix.gpu_shared_bank_init_owned;
+    gs->bank_set_layer_f32s = cix.gpu_shared_bank_set_layer_f32s;
+    gs->bank_submit         = cix.gpu_shared_bank_submit;
+    gs->bank_wait_add       = cix.gpu_shared_bank_wait_add;
+    gs->bank_free           = cix.gpu_shared_bank_free;
+    gs->bank_owner          = cix.gpu_shared_bank_claim_owner ? cix.gpu_shared_bank_claim_owner
+                                                              : cix.gpu_shared_bank_owner;
+    gs->bank_free_owned     = cix.gpu_shared_bank_free_owned;
     if ((!gs->bank_init_owned && !gs->bank_init) || !gs->bank_set_layer_f32s ||
         !gs->bank_submit || !gs->bank_wait_add || !gs->bank_free) {
-        dlclose(dl);
+        dlclose(gs->dl);
         memset(gs, 0, sizeof(*gs));
         return -1;
+    }
+
+    if (eng->dev_lease.active && tripi_dev_lease_shared_bank_acquire) {
+        if (tripi_dev_lease_shared_bank_acquire(&eng->dev_lease, &gs->lease_shb_token) != TRIPI_DEV_LEASE_OK) {
+            dlclose(gs->dl);
+            memset(gs, 0, sizeof(*gs));
+            return -1;
+        }
     }
 
     /* M=1 ONLY: allocate activation scratch for max_M = 1 so prefill/verify never touch GPU shared bank.
@@ -332,20 +393,35 @@ int tripi_eng_init_gpu_shared(TriPiEngine *eng) {
     if (gs->bank_init_owned) {
         if (gs->bank_init_owned(sdir, (uint32_t)nl, (uint32_t)H, (uint32_t)sff, 1u, &gs->owner_token) != 0 ||
             gs->owner_token == 0ULL) {
-            dlclose(dl);
+            if (gs->lease_shb_token != 0ULL && tripi_dev_lease_shared_bank_release) {
+                bool run_def = false;
+                (void)tripi_dev_lease_shared_bank_release(&eng->dev_lease, gs->lease_shb_token, &run_def);
+                if (run_def && tripi_dev_lease_finish_vk_shutdown) tripi_dev_lease_finish_vk_shutdown();
+            }
+            dlclose(gs->dl);
             memset(gs, 0, sizeof(*gs));
             return -1;
         }
     } else {
         if (gs->bank_init(sdir, (uint32_t)nl, (uint32_t)H, (uint32_t)sff, 1u) != 0) {
-            dlclose(dl);
+            if (gs->lease_shb_token != 0ULL && tripi_dev_lease_shared_bank_release) {
+                bool run_def = false;
+                (void)tripi_dev_lease_shared_bank_release(&eng->dev_lease, gs->lease_shb_token, &run_def);
+                if (run_def && tripi_dev_lease_finish_vk_shutdown) tripi_dev_lease_finish_vk_shutdown();
+            }
+            dlclose(gs->dl);
             memset(gs, 0, sizeof(*gs));
             return -1;
         }
         gs->owner_token = gs->bank_owner ? gs->bank_owner() : 0ULL;
         if (gs->bank_owner && gs->owner_token == 0ULL) {
             gs->bank_free();
-            dlclose(dl);
+            if (gs->lease_shb_token != 0ULL && tripi_dev_lease_shared_bank_release) {
+                bool run_def = false;
+                (void)tripi_dev_lease_shared_bank_release(&eng->dev_lease, gs->lease_shb_token, &run_def);
+                if (run_def && tripi_dev_lease_finish_vk_shutdown) tripi_dev_lease_finish_vk_shutdown();
+            }
+            dlclose(gs->dl);
             memset(gs, 0, sizeof(*gs));
             return -1;
         }
@@ -361,7 +437,13 @@ int tripi_eng_init_gpu_shared(TriPiEngine *eng) {
         free(wg_q); free(wg_s); free(wu_q); free(wu_s); free(wd_q); free(wd_s);
         if (gs->bank_free_owned && gs->owner_token != 0ULL) gs->bank_free_owned(gs->owner_token);
         else gs->bank_free();
-        dlclose(dl);
+        if (gs->lease_shb_token != 0ULL && tripi_dev_lease_shared_bank_release) {
+            bool run_def = false;
+            (void)tripi_dev_lease_shared_bank_release(&eng->dev_lease, gs->lease_shb_token, &run_def);
+            if (run_def && gs->cix_shutdown) gs->cix_shutdown();
+            if (run_def && tripi_dev_lease_finish_vk_shutdown) tripi_dev_lease_finish_vk_shutdown();
+        }
+        dlclose(gs->dl);
         memset(gs, 0, sizeof(*gs));
         return -1;
     }
@@ -397,16 +479,26 @@ int tripi_eng_init_gpu_shared(TriPiEngine *eng) {
     if (rc != 0) {
         if (gs->bank_free_owned && gs->owner_token != 0ULL) gs->bank_free_owned(gs->owner_token);
         else gs->bank_free();
-        dlclose(dl);
+        if (gs->lease_shb_token != 0ULL && tripi_dev_lease_shared_bank_release) {
+            bool run_def = false;
+            (void)tripi_dev_lease_shared_bank_release(&eng->dev_lease, gs->lease_shb_token, &run_def);
+            if (run_def && gs->cix_shutdown) gs->cix_shutdown();
+            if (run_def && tripi_dev_lease_finish_vk_shutdown) tripi_dev_lease_finish_vk_shutdown();
+        }
+        dlclose(gs->dl);
         memset(gs, 0, sizeof(*gs));
         return -1;
     }
 
-    /* Wire strictly for M=1 decode (min_m=1, max_m=1); prefill & verify remain on CPU/NPU. */
+    /* Wire strictly for M=1 decode (min_m=1, max_m=1) with scoped context bind so caller TLS is preserved. */
     if (eng->info.family == TRIPI_FAMILY_MOE) {
+        TriPiV2MoeCtx *prev = eng->v2_moe_ctx ? tripi_v2_moe_ctx_bind(eng->v2_moe_ctx) : NULL;
         tripi_v2_moe_set_gpu_shexp(gs->bank_submit, gs->bank_wait_add, 1, 1);
+        if (eng->v2_moe_ctx) (void)tripi_v2_moe_ctx_bind(prev == eng->v2_moe_ctx ? NULL : prev);
     } else {
+        TriPiV2Q4Ctx *prev = eng->v2_q4_ctx ? tripi_v2_q4_ctx_bind(eng->v2_q4_ctx) : NULL;
         tripi_v2_q4_set_gpu_shexp(gs->bank_submit, gs->bank_wait_add, 1, 1);
+        if (eng->v2_q4_ctx) (void)tripi_v2_q4_ctx_bind(prev == eng->v2_q4_ctx ? NULL : prev);
     }
     gs->active = true;
     eng->info.has_gpu_shared = true;
@@ -486,6 +578,15 @@ int tripi_eng_attach_npu_internal(TriPiEngine *eng, TriPiNpuMoe *npu, bool take_
         free(eng->npu_top_wts); eng->npu_top_wts = NULL;
         return 0;
     }
+    if (eng->unreserved_cpu_only || eng->cfg.npu_policy == TRIPI_POLICY_OFF ||
+        (eng->reserved_dev_mask & TRIPI_LEASE_DEV_NPU) == 0u) {
+        fprintf(stderr, "tripi_engine: refusing TNPU attachment on CPU-only/unreserved engine (%s)\n", eng->info.arch);
+        return -4;
+    }
+    if (tripi_dev_lease_is_quarantined && tripi_dev_lease_is_quarantined(TRIPI_LEASE_DEV_NPU)) {
+        fprintf(stderr, "tripi_engine: refusing TNPU attachment: NPU is quarantined after prior fault/timeout\n");
+        return -4;
+    }
     if (eng->info.has_stream) {
         fprintf(stderr, "tripi_engine: refusing TNPU attachment on NVMe-streaming model (%s)\n", eng->info.arch);
         return -2;
@@ -500,6 +601,10 @@ int tripi_eng_attach_npu_internal(TriPiEngine *eng, TriPiNpuMoe *npu, bool take_
         return -3;
     }
     if (tripi_npu_moe_is_quarantined(npu)) {
+        if (tripi_dev_lease_quarantine) {
+            tripi_dev_lease_quarantine(TRIPI_LEASE_DEV_NPU, TRIPI_DEV_FAULT_NPU_TIMEOUT,
+                                       "quarantined NPU MoE runner rejected on attach");
+        }
         fprintf(stderr, "tripi_engine: refusing quarantined NPU runner\n");
         return -4;
     }
@@ -599,6 +704,10 @@ int tripi_eng_validate_json_fingerprint(const TriPiEngine *eng, const char *npu_
 
 bool tripi_eng_discover_gemma4_cache(const TriPiEngine *eng, char out_dir[1024]) {
     if (!eng || !eng->gguf) return false;
+    if (eng->unreserved_cpu_only || eng->cfg.npu_policy == TRIPI_POLICY_OFF ||
+        (eng->reserved_dev_mask & TRIPI_LEASE_DEV_NPU) == 0u) {
+        return false;
+    }
     const int exp_nl = tripi_gguf_base_block_count(eng->gguf, NULL);
     const int exp_H  = (int)tripi_gguf_arch_i64(eng->gguf, "embedding_length", 0);
     if (eng->cfg.npu_cache_dir && eng->cfg.npu_cache_dir[0]) {
@@ -677,6 +786,10 @@ bool tripi_eng_discover_gemma4_cache(const TriPiEngine *eng, char out_dir[1024])
 
 bool tripi_eng_discover_dense27b_cache(const TriPiEngine *eng, char out_dir[1024]) {
     if (!eng || !eng->gguf) return false;
+    if (eng->unreserved_cpu_only || eng->cfg.npu_policy == TRIPI_POLICY_OFF ||
+        (eng->reserved_dev_mask & TRIPI_LEASE_DEV_NPU) == 0u) {
+        return false;
+    }
     const int exp_nl = tripi_gguf_base_block_count(eng->gguf, NULL);
     const int exp_H  = (int)tripi_gguf_arch_i64(eng->gguf, "embedding_length", 0);
     const int exp_FF = (int)tripi_gguf_arch_i64(eng->gguf, "feed_forward_length", 0);
@@ -777,7 +890,26 @@ bool tripi_eng_discover_dense27b_cache(const TriPiEngine *eng, char out_dir[1024
 
 bool tripi_eng_try_lazy_dense27b_init(TriPiEngine *eng) {
     if (!eng) return false;
-    if (eng->dense27b_runner) return !tripi_dense27b_is_quarantined(eng->dense27b_runner);
+    if (eng->dense27b_runner) {
+        if (tripi_dense27b_is_quarantined(eng->dense27b_runner)) {
+            if (tripi_dev_lease_quarantine) {
+                tripi_dev_lease_quarantine(TRIPI_LEASE_DEV_NPU, TRIPI_DEV_FAULT_NPU_TIMEOUT,
+                                           "Dense-27B NPU runner quarantined");
+            }
+            return false;
+        }
+        return true;
+    }
+    if (eng->unreserved_cpu_only || eng->cfg.npu_policy == TRIPI_POLICY_OFF ||
+        (eng->reserved_dev_mask & TRIPI_LEASE_DEV_NPU) == 0u) {
+        eng->dense27b_lazy_pending = false;
+        return false;
+    }
+    if (tripi_dev_lease_is_quarantined && tripi_dev_lease_is_quarantined(TRIPI_LEASE_DEV_NPU)) {
+        eng->dense27b_lazy_failed  = true;
+        eng->dense27b_lazy_pending = false;
+        return false;
+    }
     if (!eng->dense27b_lazy_pending || eng->dense27b_lazy_failed || !eng->dense27b_dir[0]) return false;
 
     tripi_mem_ledger_refresh(&eng->plan.mem);
@@ -824,7 +956,27 @@ bool tripi_eng_try_lazy_dense27b_init(TriPiEngine *eng) {
 }
 
 bool tripi_eng_try_lazy_npu_init(TriPiEngine *eng) {
-    if (!eng || eng->npu_runner) return (eng && eng->npu_runner != NULL);
+    if (!eng) return false;
+    if (eng->npu_runner) {
+        if (tripi_npu_moe_is_quarantined(eng->npu_runner)) {
+            if (tripi_dev_lease_quarantine) {
+                tripi_dev_lease_quarantine(TRIPI_LEASE_DEV_NPU, TRIPI_DEV_FAULT_NPU_TIMEOUT,
+                                           "NPU MoE runner quarantined");
+            }
+            return false;
+        }
+        return true;
+    }
+    if (eng->unreserved_cpu_only || eng->cfg.npu_policy == TRIPI_POLICY_OFF ||
+        (eng->reserved_dev_mask & TRIPI_LEASE_DEV_NPU) == 0u) {
+        eng->npu_lazy_pending = false;
+        return false;
+    }
+    if (tripi_dev_lease_is_quarantined && tripi_dev_lease_is_quarantined(TRIPI_LEASE_DEV_NPU)) {
+        eng->npu_lazy_failed  = true;
+        eng->npu_lazy_pending = false;
+        return false;
+    }
     if (!eng->npu_lazy_pending || eng->npu_lazy_failed || !eng->cfg.npu_cache_dir) return false;
 
     /* Re-check physical memory ledger immediately before lazy NPU allocation */

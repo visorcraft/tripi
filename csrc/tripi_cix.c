@@ -849,6 +849,39 @@ static struct {
     int             tk_n_rec;
 } S;
 
+/* S2: Persistent process-lifetime GPU fault quarantine latch (survives memset(&S, 0, sizeof(S)))
+ * and cross-DSO notification hook into TriPiDeviceLease. Bit values match TriPiLeaseDeviceDomain. */
+typedef void (*CixFaultNotifyFn)(uint32_t dom_mask, int reason, const char *detail);
+#define CIX_DEV_GPU_HEAD_BIT   (1u << 2)
+#define CIX_DEV_GPU_SHARED_BIT (1u << 3)
+#define CIX_DEV_GPU_CHAIN_BIT  (1u << 4)
+#define CIX_DEV_GPU_AUX_BIT    (1u << 6)
+#define CIX_DEV_GPU_ALL_BITS   (CIX_DEV_GPU_HEAD_BIT | CIX_DEV_GPU_SHARED_BIT | \
+                                CIX_DEV_GPU_CHAIN_BIT | CIX_DEV_GPU_AUX_BIT)
+#define CIX_FAULT_GPU_CHAIN_TO 1
+#define CIX_FAULT_GPU_HEAD_TO  2
+
+static volatile uint32_t  g_cix_fault_mask = 0u;
+static volatile uintptr_t g_cix_fault_cb   = 0u;
+
+void tripi_cix_set_fault_callback(CixFaultNotifyFn cb) {
+    uintptr_t raw = 0u;
+    memcpy(&raw, &cb, sizeof(cb));
+    __atomic_store_n(&g_cix_fault_cb, raw, __ATOMIC_RELEASE);
+}
+
+uint32_t tripi_cix_fault_mask(void) {
+    return __atomic_load_n(&g_cix_fault_mask, __ATOMIC_ACQUIRE);
+}
+
+static void cix_record_gpu_fault(uint32_t dom_mask, int reason, const char *detail) {
+    __atomic_fetch_or(&g_cix_fault_mask, dom_mask, __ATOMIC_ACQ_REL);
+    uintptr_t raw = __atomic_load_n(&g_cix_fault_cb, __ATOMIC_ACQUIRE);
+    CixFaultNotifyFn cb = NULL;
+    memcpy(&cb, &raw, sizeof(cb));
+    if (cb) cb(dom_mask, reason, detail);
+}
+
 // =========================================================================
 // Vulkan helpers (R8 TriPiVkCommon error propagation, zero library abort())
 // =========================================================================
@@ -3300,12 +3333,14 @@ static void worker_run_chain(WorkerState *w) {
                         if (fvr != VK_SUCCESS) {
                             cix_vk_log(TRIPI_VK_ERR_VK_CALL, fvr, "vkGetFenceStatus(chain)", __LINE__);
                             __atomic_store_n(&S.gc_faulted, 1, __ATOMIC_RELEASE);
+                            cix_record_gpu_fault(CIX_DEV_GPU_ALL_BITS, CIX_FAULT_GPU_CHAIN_TO, "vkGetFenceStatus(chain) timeout/error");
                             __atomic_store_n(&S.chain_gpu_err, 1, __ATOMIC_RELEASE);
                         } else {
                             VkResult rvr = vkResetFences(S.dev, 1, &S.gc_fence);
                             if (rvr != VK_SUCCESS) {
                                 cix_vk_log(TRIPI_VK_ERR_VK_CALL, rvr, "vkResetFences(chain)", __LINE__);
                                 __atomic_store_n(&S.gc_faulted, 1, __ATOMIC_RELEASE);
+                                cix_record_gpu_fault(CIX_DEV_GPU_ALL_BITS, CIX_FAULT_GPU_CHAIN_TO, "vkResetFences(chain) error");
                                 __atomic_store_n(&S.chain_gpu_err, 1, __ATOMIC_RELEASE);
                             }
                         }
@@ -3318,6 +3353,7 @@ static void worker_run_chain(WorkerState *w) {
                             if ((++fspins & 4095u) == 0u && (now_s() - tf0) > 4.0) {
                                 cix_vk_log(TRIPI_VK_ERR_VK_CALL, VK_TIMEOUT, "gpu_flag_wait(chain)", __LINE__);
                                 __atomic_store_n(&S.gc_faulted, 1, __ATOMIC_RELEASE);
+                                cix_record_gpu_fault(CIX_DEV_GPU_ALL_BITS, CIX_FAULT_GPU_CHAIN_TO, "gpu_flag_wait(chain) timeout");
                                 __atomic_store_n(&S.chain_gpu_err, 1, __ATOMIC_RELEASE);
                                 break;
                             }
@@ -4971,6 +5007,10 @@ int tripi_head_init(const char *spv_dir, int K,
 static int init_gpu_head(const char *spv_dir, int K,
                          uint32_t gpu_buf_off, uint32_t gpu_buf_N, int is_q4,
                          const void *w0, const void *w1, const void *w2) {
+    if (__atomic_load_n(&g_cix_fault_mask, __ATOMIC_ACQUIRE) & CIX_DEV_GPU_HEAD_BIT) {
+        fprintf(stderr, "[tripi_cix] refusing GPU head init: GPU is quarantined after prior timeout/fault\n");
+        return -1;
+    }
     char spv_buf[1024];
     spv_dir = tripi_resolve_spv_dir(spv_dir, spv_buf, sizeof(spv_buf));
     if (!spv_dir) return -1;
@@ -5500,7 +5540,8 @@ void tripi_head_launch(const float *h_raw, const float *w_out, float eps, int M)
     const TriPiHeadSplit *sp = &S.splits[M];
     int run_gpu = S.use_gpu && sp->gpu_N > 0 && S.cbs[M] != VK_NULL_HANDLE;
     int run_cpu = S.use_cpu_head && sp->cpu_N > 0;
-    if (run_gpu && __atomic_load_n(&S.gpu_head_faulted, __ATOMIC_ACQUIRE)) {
+    if (run_gpu && (__atomic_load_n(&S.gpu_head_faulted, __ATOMIC_ACQUIRE) ||
+                    (__atomic_load_n(&g_cix_fault_mask, __ATOMIC_ACQUIRE) & CIX_DEV_GPU_HEAD_BIT))) {
         /* P0-4: GPU head is quarantined after a prior timeout/wait error. Never
          * overwrite potentially live GPU input buffers; keep g_cix_pool_mu held
          * until tripi_head_wait() signals full CPU fallback and unlocks. */
@@ -5653,6 +5694,7 @@ void tripi_head_launch(const float *h_raw, const float *w_out, float eps, int M)
             if (svr != VK_SUCCESS) {
                 cix_vk_log(TRIPI_VK_ERR_VK_CALL, svr, "vkQueueSubmit(head_q4)", __LINE__);
                 __atomic_store_n(&S.gpu_head_faulted, 1, __ATOMIC_RELEASE);
+                cix_record_gpu_fault(CIX_DEV_GPU_ALL_BITS, CIX_FAULT_GPU_HEAD_TO, "vkQueueSubmit(head_q4) error");
                 run_gpu = 0;
                 run_cpu = 0;
                 gpu_submit_err = 1;
@@ -5662,6 +5704,7 @@ void tripi_head_launch(const float *h_raw, const float *w_out, float eps, int M)
             if (svr != VK_SUCCESS) {
                 cix_vk_log(TRIPI_VK_ERR_VK_CALL, svr, "vkQueueSubmit(head)", __LINE__);
                 __atomic_store_n(&S.gpu_head_faulted, 1, __ATOMIC_RELEASE);
+                cix_record_gpu_fault(CIX_DEV_GPU_ALL_BITS, CIX_FAULT_GPU_HEAD_TO, "vkQueueSubmit(head) error");
                 run_gpu = 0;
                 run_cpu = 0;
                 gpu_submit_err = 1;
@@ -5751,6 +5794,7 @@ void tripi_head_wait(int M, float *gpu_max, int32_t *gpu_id, float *cpu_max, int
                 if ((++fspins & 4095u) == 0u && (now_s() - tf0) > 5.0) {
                     cix_vk_log(TRIPI_VK_ERR_VK_CALL, VK_TIMEOUT, "gpu_flag_wait(head)", __LINE__);
                     __atomic_store_n(&S.gpu_head_faulted, 1, __ATOMIC_RELEASE);
+                    cix_record_gpu_fault(CIX_DEV_GPU_ALL_BITS, CIX_FAULT_GPU_HEAD_TO, "gpu_flag_wait(head) 5.0s timeout");
                     gpu_wait_err = 1;
                     break;
                 }
@@ -5760,12 +5804,14 @@ void tripi_head_wait(int M, float *gpu_max, int32_t *gpu_id, float *cpu_max, int
             if (wvr != VK_SUCCESS) {
                 cix_vk_log(TRIPI_VK_ERR_VK_CALL, wvr, "vkWaitForFences(head)", __LINE__);
                 __atomic_store_n(&S.gpu_head_faulted, 1, __ATOMIC_RELEASE);
+                cix_record_gpu_fault(CIX_DEV_GPU_ALL_BITS, CIX_FAULT_GPU_HEAD_TO, "vkWaitForFences(head) 5.0s timeout/error");
                 gpu_wait_err = 1;
             } else {
                 VkResult rvr = vkResetFences(S.dev, 1, &S.fence);
                 if (rvr != VK_SUCCESS) {
                     cix_vk_log(TRIPI_VK_ERR_VK_CALL, rvr, "vkResetFences(head)", __LINE__);
                     __atomic_store_n(&S.gpu_head_faulted, 1, __ATOMIC_RELEASE);
+                    cix_record_gpu_fault(CIX_DEV_GPU_ALL_BITS, CIX_FAULT_GPU_HEAD_TO, "vkResetFences(head) error");
                     gpu_wait_err = 1;
                 }
             }
@@ -5819,6 +5865,8 @@ static void *vk_a520_worker_fn(void *arg) {
             S.vk_sub_ms_acc += (now_s() - ts0) * 1e3;
             if (svr != VK_SUCCESS) {
                 cix_vk_log(TRIPI_VK_ERR_VK_CALL, svr, "vkQueueSubmit(a520)", __LINE__);
+                __atomic_store_n(&S.gc_faulted, 1, __ATOMIC_RELEASE);
+                cix_record_gpu_fault(CIX_DEV_GPU_ALL_BITS, CIX_FAULT_GPU_CHAIN_TO, "vkQueueSubmit(a520) error");
                 __atomic_store_n(&S.chain_gpu_err, 1, __ATOMIC_RELEASE);
             } else if (S.gc_use_fence) {
                 VkResult fvr;
@@ -5833,12 +5881,14 @@ static void *vk_a520_worker_fn(void *arg) {
                 if (fvr != VK_SUCCESS) {
                     cix_vk_log(TRIPI_VK_ERR_VK_CALL, fvr, "vkGetFenceStatus(a520)", __LINE__);
                     __atomic_store_n(&S.gc_faulted, 1, __ATOMIC_RELEASE);
+                    cix_record_gpu_fault(CIX_DEV_GPU_ALL_BITS, CIX_FAULT_GPU_CHAIN_TO, "vkGetFenceStatus(a520) 4.0s timeout/error");
                     __atomic_store_n(&S.chain_gpu_err, 1, __ATOMIC_RELEASE);
                 } else {
                     VkResult rvr = vkResetFences(S.dev, 1, &S.gc_fence);
                     if (rvr != VK_SUCCESS) {
                         cix_vk_log(TRIPI_VK_ERR_VK_CALL, rvr, "vkResetFences(a520)", __LINE__);
                         __atomic_store_n(&S.gc_faulted, 1, __ATOMIC_RELEASE);
+                        cix_record_gpu_fault(CIX_DEV_GPU_ALL_BITS, CIX_FAULT_GPU_CHAIN_TO, "vkResetFences(a520) error");
                         __atomic_store_n(&S.chain_gpu_err, 1, __ATOMIC_RELEASE);
                     }
                 }
@@ -5850,6 +5900,7 @@ static void *vk_a520_worker_fn(void *arg) {
                     if ((++fspins & 4095u) == 0u && (now_s() - tf0) > 4.0) {
                         cix_vk_log(TRIPI_VK_ERR_VK_CALL, VK_TIMEOUT, "gpu_flag_wait(a520)", __LINE__);
                         __atomic_store_n(&S.gc_faulted, 1, __ATOMIC_RELEASE);
+                        cix_record_gpu_fault(CIX_DEV_GPU_ALL_BITS, CIX_FAULT_GPU_CHAIN_TO, "gpu_flag_wait(a520) 4.0s timeout");
                         __atomic_store_n(&S.chain_gpu_err, 1, __ATOMIC_RELEASE);
                         break;
                     }
@@ -5863,6 +5914,10 @@ static void *vk_a520_worker_fn(void *arg) {
 
 int tripi_gpu_chain_init(const char *spv_dir, size_t total_wq_bytes, size_t total_ws_bytes,
                         int max_M, int max_out_floats) {
+    if (__atomic_load_n(&g_cix_fault_mask, __ATOMIC_ACQUIRE) & CIX_DEV_GPU_CHAIN_BIT) {
+        fprintf(stderr, "[tripi_hetero] refusing GPU chain init: GPU is quarantined after prior timeout/fault\n");
+        return -1;
+    }
     char spv_buf[1024];
     spv_dir = tripi_resolve_spv_dir(spv_dir, spv_buf, sizeof(spv_buf));
     if (!spv_dir) return -1;
@@ -6663,50 +6718,65 @@ void tripi_shutdown(void) {
         free(S.mf_k_loc); free(S.mf_v_loc); free(S.mf_k_glo); free(S.mf_v_glo);
     }
     if (S.vk_ready) {
-        tripi_gpu_attn_free();
-        tripi_gpu_anima_attn_free();
-        tripi_gpu_shared_free();
-        tripi_gpu_shared_bank_free();
-        vkDeviceWaitIdle(S.dev);
-        if (S.use_gpu) {
-            vkDestroyFence(S.dev, S.fence, NULL);
-            VPipe *ps[5] = { &S.pipe_m1, &S.pipe_m4, &S.pipe_m8, &S.pipe_red, &S.pipe_hnop };
-            for (int i = 0; i < 5; i++) {
-                if (!ps[i]->pipe) continue;
-                vkDestroyPipeline(S.dev, ps[i]->pipe, NULL);
-                vkDestroyPipelineLayout(S.dev, ps[i]->pl, NULL);
-                vkDestroyDescriptorSetLayout(S.dev, ps[i]->dsl, NULL);
-                vkDestroyShaderModule(S.dev, ps[i]->sm, NULL);
+        int gpu_wedged = __atomic_load_n(&S.gc_faulted, __ATOMIC_ACQUIRE) ||
+                         __atomic_load_n(&S.gpu_head_faulted, __ATOMIC_ACQUIRE) ||
+                         (__atomic_load_n(&g_cix_fault_mask, __ATOMIC_ACQUIRE) != 0u);
+        if (gpu_wedged) {
+            /* S2 safety: never call vkDeviceWaitIdle() or free potentially live GPU buffers
+             * after a GPU timeout/fault. Keep g_cix_fault_mask permanently latched so no
+             * subsequent engine can reacquire uncertain hardware resources. */
+            fprintf(stderr,
+                    "[tripi_cix] skipping Vulkan teardown while GPU is quarantined (fault_mask=0x%x)\n",
+                    (unsigned)__atomic_load_n(&g_cix_fault_mask, __ATOMIC_ACQUIRE));
+            if (S.use_gpu_chain) {
+                for (int c = 0; c < S.gc_cb_ncache; c++) free(S.gc_cb_cache[c].cbs);
             }
-            VBuf *bs[9] = { &S.b_wq, &S.b_ws, &S.b_xq, &S.b_xs, &S.b_omax, &S.b_oid, &S.b_fmax, &S.b_fid, &S.b_hflag };
-            for (int i = 0; i < 9; i++) {
-                if (!bs[i]->mem) continue;
-                vkUnmapMemory(S.dev, bs[i]->mem);
-                vkDestroyBuffer(S.dev, bs[i]->buf, NULL);
-                vkFreeMemory(S.dev, bs[i]->mem, NULL);
+        } else {
+            tripi_gpu_attn_free();
+            tripi_gpu_anima_attn_free();
+            tripi_gpu_shared_free();
+            tripi_gpu_shared_bank_free();
+            vkDeviceWaitIdle(S.dev);
+            if (S.use_gpu) {
+                vkDestroyFence(S.dev, S.fence, NULL);
+                VPipe *ps[5] = { &S.pipe_m1, &S.pipe_m4, &S.pipe_m8, &S.pipe_red, &S.pipe_hnop };
+                for (int i = 0; i < 5; i++) {
+                    if (!ps[i]->pipe) continue;
+                    vkDestroyPipeline(S.dev, ps[i]->pipe, NULL);
+                    vkDestroyPipelineLayout(S.dev, ps[i]->pl, NULL);
+                    vkDestroyDescriptorSetLayout(S.dev, ps[i]->dsl, NULL);
+                    vkDestroyShaderModule(S.dev, ps[i]->sm, NULL);
+                }
+                VBuf *bs[9] = { &S.b_wq, &S.b_ws, &S.b_xq, &S.b_xs, &S.b_omax, &S.b_oid, &S.b_fmax, &S.b_fid, &S.b_hflag };
+                for (int i = 0; i < 9; i++) {
+                    if (!bs[i]->mem) continue;
+                    vkUnmapMemory(S.dev, bs[i]->mem);
+                    vkDestroyBuffer(S.dev, bs[i]->buf, NULL);
+                    vkFreeMemory(S.dev, bs[i]->mem, NULL);
+                }
             }
+            if (S.use_gpu_chain) {
+                for (int c = 0; c < S.gc_cb_ncache; c++) free(S.gc_cb_cache[c].cbs);
+                vkDestroyFence(S.dev, S.gc_fence, NULL);
+                VPipe *gps[6] = { &S.gc_pipe_gu, &S.gc_pipe_dn, &S.gc_pipe_gu_ws48, &S.gc_pipe_dn_ws48, &S.gc_pipe_skred, &S.gc_pipe_nop };
+                for (int i = 0; i < 6; i++) {
+                    if (gps[i]->pipe) vkDestroyPipeline(S.dev, gps[i]->pipe, NULL);
+                    if (gps[i]->pl)   vkDestroyPipelineLayout(S.dev, gps[i]->pl, NULL);
+                    if (gps[i]->dsl)  vkDestroyDescriptorSetLayout(S.dev, gps[i]->dsl, NULL);
+                    if (gps[i]->sm)   vkDestroyShaderModule(S.dev, gps[i]->sm, NULL);
+                }
+                VBuf *gbs[7] = { &S.gc_wq, &S.gc_ws, &S.gc_xq, &S.gc_xs, &S.gc_part, &S.gc_out, &S.gc_flag };
+                for (int i = 0; i < 7; i++) {
+                    vkUnmapMemory(S.dev, gbs[i]->mem);
+                    vkDestroyBuffer(S.dev, gbs[i]->buf, NULL);
+                    vkFreeMemory(S.dev, gbs[i]->mem, NULL);
+                }
+            }
+            vkDestroyDescriptorPool(S.dev, S.dpool, NULL);
+            vkDestroyCommandPool(S.dev, S.pool, NULL);
+            vkDestroyDevice(S.dev, NULL);
+            vkDestroyInstance(S.inst, NULL);
         }
-        if (S.use_gpu_chain) {
-            for (int c = 0; c < S.gc_cb_ncache; c++) free(S.gc_cb_cache[c].cbs);
-            vkDestroyFence(S.dev, S.gc_fence, NULL);
-            VPipe *gps[6] = { &S.gc_pipe_gu, &S.gc_pipe_dn, &S.gc_pipe_gu_ws48, &S.gc_pipe_dn_ws48, &S.gc_pipe_skred, &S.gc_pipe_nop };
-            for (int i = 0; i < 6; i++) {
-                if (gps[i]->pipe) vkDestroyPipeline(S.dev, gps[i]->pipe, NULL);
-                if (gps[i]->pl)   vkDestroyPipelineLayout(S.dev, gps[i]->pl, NULL);
-                if (gps[i]->dsl)  vkDestroyDescriptorSetLayout(S.dev, gps[i]->dsl, NULL);
-                if (gps[i]->sm)   vkDestroyShaderModule(S.dev, gps[i]->sm, NULL);
-            }
-            VBuf *gbs[7] = { &S.gc_wq, &S.gc_ws, &S.gc_xq, &S.gc_xs, &S.gc_part, &S.gc_out, &S.gc_flag };
-            for (int i = 0; i < 7; i++) {
-                vkUnmapMemory(S.dev, gbs[i]->mem);
-                vkDestroyBuffer(S.dev, gbs[i]->buf, NULL);
-                vkFreeMemory(S.dev, gbs[i]->mem, NULL);
-            }
-        }
-        vkDestroyDescriptorPool(S.dev, S.dpool, NULL);
-        vkDestroyCommandPool(S.dev, S.pool, NULL);
-        vkDestroyDevice(S.dev, NULL);
-        vkDestroyInstance(S.inst, NULL);
     }
     memset(&S, 0, sizeof(S));
     pthread_mutex_unlock(&g_cix_pool_mu);

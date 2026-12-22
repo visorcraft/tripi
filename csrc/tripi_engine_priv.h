@@ -7,6 +7,8 @@
 #define TRIPI_ENGINE_PRIV_H
 
 #include "tripi_engine_c.h"
+#include "tripi_backend_bind.h"
+#include "tripi_device_lease.h"
 #include "tripi_phase_stats.h"
 #include "tripi_cix.h"
 #include "tripi_dense27b.h"
@@ -98,6 +100,7 @@ typedef void     (*cix_shared_bank_free_owned_fn)(uint64_t);
 
 typedef struct {
     void                         *dl;
+    cix_shutdown_fn               cix_shutdown;
     cix_shared_bank_init_fn       bank_init;
     cix_shared_bank_init_owned_fn bank_init_owned;
     cix_shared_bank_set_f32s_fn   bank_set_layer_f32s;
@@ -107,6 +110,7 @@ typedef struct {
     cix_shared_bank_owner_fn      bank_owner;
     cix_shared_bank_free_owned_fn bank_free_owned;
     uint64_t                      owner_token;
+    uint64_t                      lease_shb_token;
     bool                          active;
 } GpuSharedState;
 
@@ -238,16 +242,23 @@ struct TriPiEngine {
     int                        w2_pf_allow_gpu;   /* -1 = default, 0 = force CPU head, 1 = allow GPU head */
     int                        w2_dec_allow_gpu;  /* -1 = default, 0 = force CPU head, 1 = allow GPU head */
     bool                       w2_gpu_user_explicit; /* caller passed explicit gpu_head_frac > 0 */
+
+    /* S2: process-wide device lease, reservation mask, fault isolation & tracked TLS contexts */
+    TriPiDeviceLease           dev_lease;
+    uint32_t                   reserved_dev_mask;
+    uint32_t                   mandatory_dev_mask;
+    bool                       unreserved_cpu_only;
+    bool                       gpu_head_faulted;
+    TriPiBoundCtx              ctx_v2_dense;
+    TriPiBoundCtx              ctx_v2_moe;
+    TriPiBoundCtx              ctx_v2_q4;
+    TriPiBoundCtx              ctx_v2_gptoss;
+    TriPiBoundCtx              ctx_cix_df;
+    TriPiBoundCtx              ctx_cix_zd;
 };
 
 static inline void tripi_eng_bind_ctx(const TriPiEngine *eng) {
-    if (!eng) return;
-    if (eng->v2_dense_ctx)  (void)tripi_v2_dense_ctx_bind(eng->v2_dense_ctx);
-    if (eng->v2_moe_ctx)    (void)tripi_v2_moe_ctx_bind(eng->v2_moe_ctx);
-    if (eng->v2_q4_ctx)     (void)tripi_v2_q4_ctx_bind(eng->v2_q4_ctx);
-    if (eng->v2_gptoss_ctx) (void)tripi_v2_gptoss_ctx_bind(eng->v2_gptoss_ctx);
-    if (eng->cix_dflash2_ctx && eng->cix_df_bind) (void)eng->cix_df_bind(eng->cix_dflash2_ctx);
-    if (eng->cix_zaya_ctx && eng->cix_zd_bind)    (void)eng->cix_zd_bind(eng->cix_zaya_ctx);
+    (void)tripi_engine_bind_context(eng);
 }
 
 /* Core helpers (tripi_engine_c.c) */

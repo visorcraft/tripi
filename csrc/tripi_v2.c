@@ -269,6 +269,15 @@ void tripi_v2_shutdown(void) {
     }
     TriPiExecutor *ex = P.ex;
     P.ex = NULL;
+    P.active_abuf      = NULL;
+    P.active_dense     = NULL;
+    P.active_moe       = NULL;
+    P.active_moe_slots = NULL;
+    P.active_moe_mtp   = NULL;
+    P.active_q4        = NULL;
+    P.active_q4_slots  = NULL;
+    P.active_go        = NULL;
+    P.active_e3        = NULL;
     atomic_store_explicit(&P.initialized, 0, memory_order_release);
     atomic_store_explicit(&P.nt, 0, memory_order_release);
     atomic_store_explicit(&P.n_spawned, 0, memory_order_release);
@@ -3475,9 +3484,13 @@ TriPiV2DenseCtx *tripi_v2_dense_ctx_bind(TriPiV2DenseCtx *ctx) {
 
 void tripi_v2_dense_ctx_destroy(TriPiV2DenseCtx *ctx) {
     if (!ctx) return;
+    V2ActBuf *prev_abuf = g_cur_ABUF;
     TriPiV2DenseCtx *prev = tripi_v2_dense_ctx_bind(ctx);
     tripi_v2_dense_free();
     tripi_v2_dense_ctx_bind(prev == ctx ? NULL : prev);
+    if (prev_abuf && prev_abuf != &ctx->act_buf) {
+        g_cur_ABUF = prev_abuf;
+    }
     free(ctx);
 }
 

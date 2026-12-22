@@ -54,6 +54,39 @@ typedef struct {
     int                   faulted;
 } VisGpuCtx;
 
+/* S2: Persistent process-lifetime vision GPU quarantine latch and cross-DSO fault bridge.
+ * Bit/reason values match TriPiLeaseDeviceDomain / TriPiDevFaultReason in tripi_device_lease.h. */
+typedef void (*VisFaultNotifyFn)(uint32_t dom_mask, int reason, const char *detail);
+#define VIS_DEV_GPU_VISION_BIT  (1u << 5)
+#define VIS_FAULT_GPU_VISION_TO 4
+
+static _Atomic int       g_vis_gpu_quarantined = 0;
+static _Atomic uintptr_t g_vis_fault_cb        = 0;
+
+void tripi_vision_set_fault_callback(VisFaultNotifyFn cb) {
+    uintptr_t raw = 0u;
+    memcpy(&raw, &cb, sizeof(cb));
+    atomic_store_explicit(&g_vis_fault_cb, raw, memory_order_release);
+}
+
+int tripi_vision_gpu_is_faulted(const TriPiVisSpec *spec) {
+    if (atomic_load_explicit(&g_vis_gpu_quarantined, memory_order_acquire) != 0) return 1;
+    if (spec && spec->gpu_ctx) {
+        const VisGpuCtx *g = (const VisGpuCtx *)spec->gpu_ctx;
+        return g->faulted ? 1 : 0;
+    }
+    return 0;
+}
+
+static void vis_mark_gpu_faulted(VisGpuCtx *gpu, const char *detail) {
+    if (gpu) gpu->faulted = 1;
+    atomic_store_explicit(&g_vis_gpu_quarantined, 1, memory_order_release);
+    uintptr_t raw = atomic_load_explicit(&g_vis_fault_cb, memory_order_acquire);
+    VisFaultNotifyFn cb = NULL;
+    memcpy(&cb, &raw, sizeof(cb));
+    if (cb) cb(VIS_DEV_GPU_VISION_BIT, VIS_FAULT_GPU_VISION_TO, detail);
+}
+
 static int vis_vk_status_to_errno(TriPiVkStatus st) {
     switch (st) {
         case TRIPI_VK_OK:              return 0;
@@ -143,6 +176,13 @@ static void vis_vk_free_buf(VisGpuCtx *g, VisVkBuf *b) {
 
 static void vis_gpu_destroy(VisGpuCtx *g) {
     if (!g) return;
+    if (g->faulted) {
+        /* S2 safety: after a vision GPU timeout/submit fault, never call vkDeviceWaitIdle()
+         * or free potentially live Vulkan buffers/device (prevents PanVK hang/UAF). */
+        fprintf(stderr, "[tripi_vision] skipping Vulkan teardown on quarantined vision GPU context\n");
+        free(g);
+        return;
+    }
     if (g->dev) {
         vkDeviceWaitIdle(g->dev);
         if (g->fence) vkDestroyFence(g->dev, g->fence, NULL);
@@ -337,6 +377,10 @@ static int vis_validate_spec(const TriPiVisSpec *spec) {
 int tripi_vision_gpu_attach_ex(TriPiVisSpec *spec, const char *spv_path, float gpu_frac, int max_tokens, int gpu_mode) {
     if (!spec || !spv_path || !spec->layers || gpu_frac <= 0.01f) return -EINVAL;
     if (gpu_mode != 1 && gpu_mode != 2) return -EINVAL;
+    if (atomic_load_explicit(&g_vis_gpu_quarantined, memory_order_acquire) != 0) {
+        fprintf(stderr, "[tripi_vision] refusing GPU attach: vision GPU is quarantined after prior timeout/fault\n");
+        return -EIO;
+    }
     if (vis_validate_spec(spec) != 0) return -EINVAL;
     if (spec->gpu_ctx) tripi_vision_gpu_detach(spec);
 
@@ -1657,7 +1701,7 @@ static void vis_linear_ex(
         }
         if (!gpu_launched) {
             /* Command reset/record/submit failed: quarantine GPU context and fall back to full CPU. */
-            gpu->faulted = 1;
+            vis_mark_gpu_faulted(gpu, "vision GPU command record/submit failed");
             N_cpu = N;
         }
     }
@@ -1690,7 +1734,8 @@ static void vis_linear_ex(
             vis_parallel(vis_gpu_scatter_task, &sc);
         } else {
             /* GPU fence/reset failed: quarantine GPU path and fall back to full CPU projection. */
-            gpu->faulted = 1;
+            vis_mark_gpu_faulted(gpu, (fvr == VK_TIMEOUT) ? "vision GPU fence 5.0s timeout"
+                                                          : "vision GPU fence/reset error");
             VisGemmCtx gc_fb = { lin, x_use, bf_pairs, y, M, N, N, K, q80_buf, q8k_buf, sq80, sq8k };
             vis_parallel(vis_gemm_task, &gc_fb);
         }

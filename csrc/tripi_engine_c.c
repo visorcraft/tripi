@@ -160,14 +160,284 @@ bool tripi_engine_mtp_enabled(const TriPiEngine *eng, const TriPiGenParams *gp) 
     return false;
 }
 
+static void *eng_raw_bind_dense(void *p)  { return (void *)tripi_v2_dense_ctx_bind((TriPiV2DenseCtx *)p); }
+static void *eng_raw_bind_moe(void *p)    { return (void *)tripi_v2_moe_ctx_bind((TriPiV2MoeCtx *)p); }
+static void *eng_raw_bind_q4(void *p)     { return (void *)tripi_v2_q4_ctx_bind((TriPiV2Q4Ctx *)p); }
+static void *eng_raw_bind_gptoss(void *p) { return (void *)tripi_v2_gptoss_ctx_bind((TriPiV2GptOssCtx *)p); }
+
+static void eng_register_v2_contexts(TriPiEngine *eng) {
+    if (!eng || !tripi_ctx_handle_init) return;
+    if (eng->v2_dense_ctx && eng->ctx_v2_dense.ctx_id == 0ULL) {
+        (void)tripi_ctx_handle_init(&eng->ctx_v2_dense, TRIPI_CTX_V2_DENSE,
+                                    eng->v2_dense_ctx, eng_raw_bind_dense);
+    }
+    if (eng->v2_moe_ctx && eng->ctx_v2_moe.ctx_id == 0ULL) {
+        (void)tripi_ctx_handle_init(&eng->ctx_v2_moe, TRIPI_CTX_V2_MOE,
+                                    eng->v2_moe_ctx, eng_raw_bind_moe);
+    }
+    if (eng->v2_q4_ctx && eng->ctx_v2_q4.ctx_id == 0ULL) {
+        (void)tripi_ctx_handle_init(&eng->ctx_v2_q4, TRIPI_CTX_V2_QWEN4,
+                                    eng->v2_q4_ctx, eng_raw_bind_q4);
+    }
+    if (eng->v2_gptoss_ctx && eng->ctx_v2_gptoss.ctx_id == 0ULL) {
+        (void)tripi_ctx_handle_init(&eng->ctx_v2_gptoss, TRIPI_CTX_V2_GPTOSS,
+                                    eng->v2_gptoss_ctx, eng_raw_bind_gptoss);
+    }
+}
+
+static bool eng_has_lora_request(const TriPiEngineConfig *cfg) {
+    if (!cfg) return false;
+    if (cfg->n_loras > 0) {
+        for (int i = 0; i < cfg->n_loras && i < TRIPI_MAX_LORAS; i++) {
+            if (cfg->lora_paths[i] && cfg->lora_paths[i][0]) return true;
+        }
+    }
+    return (cfg->lora_path && cfg->lora_path[0]);
+}
+
+static bool eng_arch_is_dense27b_npu(const char *arch) {
+    if (!arch) return false;
+    return (strcmp(arch, "qwen35") == 0 || strcmp(arch, "quokka") == 0 ||
+            strcmp(arch, "nanbeige") == 0 || strcmp(arch, "muse-glimmer") == 0);
+}
+
+static void eng_force_cpu_only(TriPiEngine *eng) {
+    if (!eng) return;
+    eng->unreserved_cpu_only   = true;
+    eng->reserved_dev_mask     = TRIPI_LEASE_DEV_CPU;
+    eng->cfg.npu_policy        = TRIPI_POLICY_OFF;
+    eng->cfg.gpu_head_policy   = TRIPI_POLICY_OFF;
+    eng->cfg.gpu_shared_policy = TRIPI_POLICY_OFF;
+    eng->cfg.gpu_head_frac     = 0.0f;
+    eng->cfg.eager_npu         = 0;
+    eng->cfg.npu_cache_dir     = NULL;
+    eng->w2_gpu_user_explicit  = false;
+    eng->w2_pf_allow_npu       = 0;
+    eng->w2_pf_allow_gpu       = 0;
+    eng->w2_dec_allow_gpu      = 0;
+    eng->plan.npu_available    = false;
+    eng->plan.npu_enabled      = false;
+    eng->plan.npu_lazy         = false;
+    eng->plan.gpu_head_enabled = false;
+    eng->plan.gpu_head_frac    = 0.0f;
+}
+
+static void eng_apply_reserved_mask(TriPiEngine *eng) {
+    if (!eng) return;
+    uint32_t m = eng->reserved_dev_mask;
+    if ((m & TRIPI_LEASE_DEV_NPU) == 0u) {
+        eng->cfg.npu_policy    = TRIPI_POLICY_OFF;
+        eng->cfg.eager_npu     = 0;
+        eng->cfg.npu_cache_dir = NULL;
+        eng->w2_pf_allow_npu   = 0;
+    }
+    if ((m & TRIPI_LEASE_DEV_GPU_HEAD) == 0u) {
+        eng->cfg.gpu_head_policy   = TRIPI_POLICY_OFF;
+        eng->cfg.gpu_head_frac     = 0.0f;
+        eng->w2_gpu_user_explicit  = false;
+        eng->w2_pf_allow_gpu       = 0;
+        eng->w2_dec_allow_gpu      = 0;
+        eng->plan.gpu_head_enabled = false;
+        eng->plan.gpu_head_frac    = 0.0f;
+    }
+    if ((m & TRIPI_LEASE_DEV_GPU_SHARED) == 0u) {
+        eng->cfg.gpu_shared_policy = TRIPI_POLICY_OFF;
+    }
+}
+
+/* S2: Resolve ALL accelerator requirements and validate incompatible configs BEFORE
+ * opening any backend, probing caches, or touching /dev/aipu / Vulkan / VPU. */
+static int eng_resolve_and_acquire_device_lease(TriPiEngine *eng,
+                                                const char *arch,
+                                                TriPiModelFamily target_fam,
+                                                int ne) {
+    if (!eng || !arch) return -1;
+    bool has_lora_req = eng_has_lora_request(&eng->cfg);
+
+    /* Reject incompatible configurations BEFORE attach */
+    if (target_fam == TRIPI_FAMILY_GEMMA4 && eng->cfg.npu_policy == TRIPI_POLICY_OFF) {
+        fprintf(stderr,
+                "tripi_engine: error: arch=%s requires a Zhouyi V3 NPU TNPU bundle and cannot run with npu_policy=OFF\n",
+                arch);
+        return -1;
+    }
+    if (has_lora_req) {
+        if (target_fam == TRIPI_FAMILY_GEMMA4) {
+            fprintf(stderr,
+                    "tripi_engine: error: runtime --lora requires CPU projection execution; "
+                    "arch=%s runs fused TNPU0003/TNPU0004 binary graphs (use an offline-merged GGUF)\n",
+                    arch);
+            return -1;
+        }
+        if (target_fam == TRIPI_FAMILY_PIXELLM || target_fam == TRIPI_FAMILY_NEMOTRON_H) {
+            fprintf(stderr, "tripi_engine: error: runtime --lora is not supported for arch=%s\n", arch);
+            return -1;
+        }
+    }
+
+    /* Strictly honor gpu_head_policy == OFF even if a positive gpu_head_frac was passed. */
+    if (eng->cfg.gpu_head_policy == TRIPI_POLICY_OFF) {
+        eng->cfg.gpu_head_frac    = 0.0f;
+        eng->w2_gpu_user_explicit = false;
+    } else {
+        eng->w2_gpu_user_explicit = (eng->cfg.gpu_head_frac > 0.0f);
+    }
+
+    bool explicit_cpu_only = (eng->cfg.npu_policy == TRIPI_POLICY_OFF &&
+                              eng->cfg.gpu_head_policy == TRIPI_POLICY_OFF &&
+                              eng->cfg.gpu_shared_policy == TRIPI_POLICY_OFF);
+
+    uint32_t mandatory_accel = 0u;
+    uint32_t optional_accel  = 0u;
+
+    /* 1. NPU requirements */
+    if (target_fam == TRIPI_FAMILY_GEMMA4) {
+        mandatory_accel |= TRIPI_LEASE_DEV_NPU;
+    } else if (eng->cfg.npu_policy == TRIPI_POLICY_ON) {
+        mandatory_accel |= TRIPI_LEASE_DEV_NPU;
+    } else if (eng->cfg.npu_policy == TRIPI_POLICY_AUTO &&
+               !has_lora_req && !eng->cfg.stream_experts) {
+        bool can_auto_npu = (target_fam == TRIPI_FAMILY_FLUNG) ||
+                            (target_fam == TRIPI_FAMILY_MOE && ne == 0 && eng_arch_is_dense27b_npu(arch)) ||
+                            ((target_fam == TRIPI_FAMILY_MOE || target_fam == TRIPI_FAMILY_QWEN4) &&
+                             eng->cfg.npu_cache_dir && eng->cfg.npu_cache_dir[0] &&
+                             tripi_eng_arch_supports_tnpu_moe(arch));
+        if (can_auto_npu) optional_accel |= TRIPI_LEASE_DEV_NPU;
+    }
+
+    /* 2. GPU LM-Head & GPU Chain requirements */
+    if (target_fam != TRIPI_FAMILY_FLUNG && target_fam != TRIPI_FAMILY_PIXELLM) {
+        if (eng->cfg.gpu_head_policy == TRIPI_POLICY_ON) {
+            mandatory_accel |= TRIPI_LEASE_DEV_GPU_HEAD;
+        } else if (eng->cfg.gpu_head_policy == TRIPI_POLICY_AUTO) {
+            optional_accel |= TRIPI_LEASE_DEV_GPU_HEAD;
+        }
+    }
+    if (target_fam == TRIPI_FAMILY_GEMMA4 && eng->cfg.gpu_head_policy != TRIPI_POLICY_OFF) {
+        optional_accel |= (TRIPI_LEASE_DEV_GPU_CHAIN | TRIPI_LEASE_DEV_GPU_HEAD);
+    }
+
+    /* 3. GPU M=1 Shared-Expert Bank requirements (suppress TRIPI_GPU_SHARED env on explicit CPU-only) */
+    if (!has_lora_req &&
+        (target_fam == TRIPI_FAMILY_MOE || target_fam == TRIPI_FAMILY_QWEN4)) {
+        if (eng->cfg.gpu_shared_policy == TRIPI_POLICY_ON) {
+            mandatory_accel |= TRIPI_LEASE_DEV_GPU_SHARED;
+        } else if (!explicit_cpu_only) {
+            const char *gsh_env = getenv("TRIPI_GPU_SHARED");
+            if (gsh_env && gsh_env[0] && atoi(gsh_env) > 0) {
+                optional_accel |= TRIPI_LEASE_DEV_GPU_SHARED;
+            }
+        }
+    }
+
+    /* 4. Auxiliary GPU/CIX drafter & ZAYA1.5 requirements (suppressed on explicit CPU-only) */
+    if (!explicit_cpu_only) {
+        if (eng->cfg.drafter_path && eng->cfg.drafter_path[0] &&
+            (target_fam == TRIPI_FAMILY_MOE || target_fam == TRIPI_FAMILY_QWEN4 ||
+             target_fam == TRIPI_FAMILY_GEMMA4)) {
+            optional_accel |= TRIPI_LEASE_DEV_GPU_AUX;
+        }
+        if (strcmp(arch, "zaya1") == 0) {
+            const char *zenv = getenv("TRIPI_ZAYA_SF");
+            if ((eng->cfg.draft_heads_path && eng->cfg.draft_heads_path[0]) ||
+                (zenv && zenv[0] && atoi(zenv) > 0)) {
+                optional_accel |= TRIPI_LEASE_DEV_GPU_AUX;
+            }
+        }
+    }
+
+    eng->mandatory_dev_mask = TRIPI_LEASE_DEV_CPU | mandatory_accel;
+    char lerr[256] = {0};
+
+    /* Case A: Pure CPU-only (no mandatory or opportunistic accelerator requested) */
+    if ((mandatory_accel | optional_accel) == 0u) {
+        if (tripi_dev_lease_acquire) {
+            TriPiDevLeaseStatus st = tripi_dev_lease_acquire(TRIPI_LEASE_DEV_CPU, arch, &eng->dev_lease,
+                                                             lerr, sizeof(lerr));
+            if (st != TRIPI_DEV_LEASE_OK) {
+                fprintf(stderr, "tripi_engine: error: cannot acquire CPU device lease for arch=%s: %s\n",
+                        arch, lerr[0] ? lerr : tripi_dev_lease_status_str(st));
+                return -1;
+            }
+        }
+        eng_force_cpu_only(eng);
+        return 0;
+    }
+
+    /* Case B: Mandatory accelerator reservation required BEFORE attach */
+    if (mandatory_accel != 0u) {
+        if (!tripi_dev_lease_acquire) {
+            fprintf(stderr,
+                    "tripi_engine: error: device lease registry unavailable for mandatory accelerator reservation (arch=%s)\n",
+                    arch);
+            return -1;
+        }
+        uint32_t qmask = tripi_dev_lease_quarantined_mask ? tripi_dev_lease_quarantined_mask() : 0u;
+        if ((mandatory_accel & qmask) != 0u) {
+            char qbuf[128] = {0};
+            fprintf(stderr,
+                    "tripi_engine: error: cannot load arch=%s: mandatory accelerator [%s] is quarantined after prior timeout/fault\n",
+                    arch, tripi_dev_lease_domains_str ? tripi_dev_lease_domains_str(mandatory_accel & qmask, qbuf, sizeof(qbuf)) : "accel");
+            return -1;
+        }
+        uint32_t req = TRIPI_LEASE_DEV_CPU | mandatory_accel | (optional_accel & ~qmask);
+        TriPiDevLeaseStatus st = tripi_dev_lease_acquire(req, arch, &eng->dev_lease, lerr, sizeof(lerr));
+        if (st != TRIPI_DEV_LEASE_OK) {
+            fprintf(stderr, "tripi_engine: error: cannot reserve accelerator for arch=%s: %s\n",
+                    arch, lerr[0] ? lerr : tripi_dev_lease_status_str(st));
+            return -1;
+        }
+        eng->reserved_dev_mask   = eng->dev_lease.domains;
+        eng->unreserved_cpu_only = false;
+        eng_apply_reserved_mask(eng);
+        return 0;
+    }
+
+    /* Case C: Opportunistic (AUTO) accelerator request — degrade cleanly to CPU-only if busy or quarantined */
+    if (!tripi_dev_lease_acquire) {
+        eng_force_cpu_only(eng);
+        return 0;
+    }
+    uint32_t qmask = tripi_dev_lease_quarantined_mask ? tripi_dev_lease_quarantined_mask() : 0u;
+    uint32_t try_opt = optional_accel & ~qmask;
+    if (try_opt != 0u) {
+        TriPiDevLeaseStatus st = tripi_dev_lease_acquire(TRIPI_LEASE_DEV_CPU | try_opt, arch,
+                                                         &eng->dev_lease, lerr, sizeof(lerr));
+        if (st == TRIPI_DEV_LEASE_OK) {
+            eng->reserved_dev_mask   = eng->dev_lease.domains;
+            eng->unreserved_cpu_only = false;
+            eng_apply_reserved_mask(eng);
+            return 0;
+        }
+        fprintf(stderr,
+                "tripi_engine: note: opportunistic accelerator lease unavailable for arch=%s (%s); forcing CPU-only isolation\n",
+                arch, lerr[0] ? lerr : tripi_dev_lease_status_str(st));
+    }
+    TriPiDevLeaseStatus cst = tripi_dev_lease_acquire(TRIPI_LEASE_DEV_CPU, arch, &eng->dev_lease,
+                                                      lerr, sizeof(lerr));
+    if (cst != TRIPI_DEV_LEASE_OK) {
+        fprintf(stderr, "tripi_engine: error: cannot acquire CPU fallback lease for arch=%s: %s\n",
+                arch, lerr[0] ? lerr : tripi_dev_lease_status_str(cst));
+        return -1;
+    }
+    eng_force_cpu_only(eng);
+    return 0;
+}
+
 static int load_gemma4(TriPiEngine *eng) {
+    if (eng->unreserved_cpu_only || eng->cfg.npu_policy == TRIPI_POLICY_OFF ||
+        (eng->reserved_dev_mask & TRIPI_LEASE_DEV_NPU) == 0u) {
+        fprintf(stderr, "tripi_engine: error: Gemma-4 requires reserved Zhouyi V3 NPU lease\n");
+        return -1;
+    }
     double t_nv0 = tripi_eng_now_sec();
     if (!tripi_eng_discover_gemma4_cache(eng, eng->gemma4_dir)) {
         fprintf(stderr, "tripi_engine: no TNPU0003/TNPU0004 Gemma-4 bundle found (pass --npu-cache-dir)\n");
         return -1;
     }
     eng->info.load_timers.npu_validate_ms += (tripi_eng_now_sec() - t_nv0) * 1e3;
-    bool allow_split = (eng->cfg.npu_policy != TRIPI_POLICY_OFF);
+    bool allow_split = ((eng->reserved_dev_mask & TRIPI_LEASE_DEV_NPU) != 0u &&
+                        eng->cfg.npu_policy != TRIPI_POLICY_OFF);
     char gerr[256];
     eng->gemma4_runner = tripi_gemma4_open(eng->gemma4_dir, eng->gguf, eng->cfg.spv_dir,
                                            allow_split, gerr, sizeof(gerr));
@@ -221,7 +491,10 @@ static int load_flung(TriPiEngine *eng) {
         return -1;
     }
 
-    if (eng->cfg.npu_policy != TRIPI_POLICY_OFF && tripi_eng_discover_dense27b_cache(eng, eng->dense27b_dir)) {
+    if (!eng->unreserved_cpu_only &&
+        eng->cfg.npu_policy != TRIPI_POLICY_OFF &&
+        (eng->reserved_dev_mask & TRIPI_LEASE_DEV_NPU) != 0u &&
+        tripi_eng_discover_dense27b_cache(eng, eng->dense27b_dir)) {
         char nerr[256] = {0};
         if (tripi_flung_attach_npu_dir(eng->flung, eng->dense27b_dir, nerr, sizeof(nerr)) == 0) {
             eng->plan.npu_available = true;
@@ -290,7 +563,10 @@ int tripi_eng_load_nemotron_h(TriPiEngine *eng) {
     eng->info.has_recurrent = true;
     eng->HC                 = 1;
     eng->nh_logits_ready    = false;
-    if (eng->cfg.gpu_head_policy != TRIPI_POLICY_OFF && eng->cfg.gpu_head_frac > 0.0f) {
+    if (!eng->unreserved_cpu_only &&
+        eng->cfg.gpu_head_policy != TRIPI_POLICY_OFF &&
+        (eng->reserved_dev_mask & TRIPI_LEASE_DEV_GPU_HEAD) != 0u &&
+        eng->cfg.gpu_head_frac > 0.0f) {
         const char *out_name = tripi_nh_output_tensor_name(eng->nh_model);
         const TriPiGgufTensor *out_t = tripi_gguf_find_tensor(eng->gguf, out_name);
         if (out_t) {
@@ -349,7 +625,18 @@ static int32_t tripi_eng_run_nh_head(TriPiEngine *eng, const float *h_raw) {
     if (!eng || !eng->nh_model || !h_raw || !eng->x_raw_buf) return -1;
     float *h_norm = eng->x_raw_buf;
     if (tripi_nh_normalize_output(eng->nh_model, h_raw, h_norm) != 0) return -1;
-    if (eng->gpu_head.active) {
+    bool gpu_q = eng->gpu_head_faulted ||
+                 (tripi_dev_lease_is_quarantined && tripi_dev_lease_is_quarantined(TRIPI_LEASE_DEV_GPU_HEAD));
+    if (eng->gpu_head.active && !gpu_q) {
+        bool tracked_job = false;
+        if (eng->dev_lease.active && (eng->dev_lease.domains & TRIPI_LEASE_DEV_GPU_HEAD) != 0u &&
+            tripi_dev_lease_job_begin) {
+            if (tripi_dev_lease_job_begin(&eng->dev_lease, TRIPI_LEASE_DEV_GPU_HEAD) == TRIPI_DEV_LEASE_OK) {
+                tracked_job = true;
+            } else {
+                goto nh_cpu_full;
+            }
+        }
         GpuHeadState *gh = &eng->gpu_head;
         gh->head_launch(h_norm, NULL, 0.0f, 1);
         float cval = -3.4e38f;
@@ -361,6 +648,7 @@ static int32_t tripi_eng_run_nh_head(TriPiEngine *eng, const float *h_raw) {
         int32_t gid[8], cidl[8];
         double gms = 0.0, cms = 0.0;
         gh->head_wait(1, gmax, gid, cmax, cidl, &gms, &cms);
+        if (tracked_job && tripi_dev_lease_job_end) (void)tripi_dev_lease_job_end(&eng->dev_lease);
         if (gid[0] >= 0) {
             eng->run_gpu_head_dispatches++;
             if (cid < 0 || gmax[0] > cval || (gmax[0] == cval && gid[0] < cid)) {
@@ -368,7 +656,13 @@ static int32_t tripi_eng_run_nh_head(TriPiEngine *eng, const float *h_raw) {
             }
             return cid;
         }
+        eng->gpu_head_faulted = true;
+        if (tripi_dev_lease_quarantine) {
+            tripi_dev_lease_quarantine(TRIPI_LEASE_DEV_GPU_HEAD, TRIPI_DEV_FAULT_GPU_HEAD_TIMEOUT,
+                                       "GPU LM-head returned invalid token id on nemotron_h");
+        }
     }
+nh_cpu_full:;
     float cval = -3.4e38f;
     int32_t cid = -1;
     if (tripi_nh_head_slice(eng->nh_model, h_norm, 0, eng->info.vocab, &cval, &cid) != 0) return -1;
@@ -448,6 +742,24 @@ int tripi_eng_nh_ops_logits(void *ctx, const float *h, float *out_logits) {
 }
 
 static TriPiEngine *create_pixellm_engine(TriPiEngine *eng, double t0) {
+    if (eng_has_lora_request(&eng->cfg)) {
+        fprintf(stderr, "tripi_engine: error: runtime --lora is not supported for arch=pixellm\n");
+        tripi_engine_destroy(eng);
+        return NULL;
+    }
+    if (tripi_dev_lease_acquire) {
+        char lerr[256] = {0};
+        TriPiDevLeaseStatus st = tripi_dev_lease_acquire(TRIPI_LEASE_DEV_CPU, "pixellm", &eng->dev_lease,
+                                                         lerr, sizeof(lerr));
+        if (st != TRIPI_DEV_LEASE_OK) {
+            fprintf(stderr, "tripi_engine: error: cannot acquire CPU lease for pixellm: %s\n",
+                    lerr[0] ? lerr : tripi_dev_lease_status_str(st));
+            tripi_engine_destroy(eng);
+            return NULL;
+        }
+    }
+    eng_force_cpu_only(eng);
+
     TriPiPixelConfig pcfg;
     tripi_pixel_config_default(&pcfg);
     pcfg.n_threads     = eng->cfg.n_threads;
@@ -552,13 +864,15 @@ static int eng_phase_threads(const TriPiEngine *eng, TriPiExecPhase phase) {
 }
 
 static bool eng_gpu_head_enabled_for(const TriPiEngine *eng, TriPiExecPhase phase) {
-    if (!eng || !eng->gpu_head.active) return false;
+    if (!eng || !eng->gpu_head.active || eng->gpu_head_faulted) return false;
+    if (tripi_dev_lease_is_quarantined && tripi_dev_lease_is_quarantined(TRIPI_LEASE_DEV_GPU_HEAD)) return false;
     int allow = (phase == TRIPI_PHASE_PREFILL) ? eng->w2_pf_allow_gpu : eng->w2_dec_allow_gpu;
     return (allow != 0);
 }
 
 static bool eng_npu_prefill_enabled(const TriPiEngine *eng) {
-    if (!eng) return false;
+    if (!eng || eng->unreserved_cpu_only || (eng->reserved_dev_mask & TRIPI_LEASE_DEV_NPU) == 0u) return false;
+    if (tripi_dev_lease_is_quarantined && tripi_dev_lease_is_quarantined(TRIPI_LEASE_DEV_NPU)) return false;
     return (eng->w2_pf_allow_npu != 0);
 }
 
@@ -1432,8 +1746,6 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
     TriPiEngine *eng = (TriPiEngine *)calloc(1, sizeof(TriPiEngine));
     if (!eng) return NULL;
     eng->dma_lat_fd = -1;
-    tripi_spec_econ_prior_reset(&eng->spec_prior);
-    pthread_mutex_init(&eng->spec_prior_mu, NULL);
     eng->w2_pf_allow_npu  = -1;
     eng->w2_pf_allow_gpu  = -1;
     eng->w2_dec_allow_gpu = -1;
@@ -1441,7 +1753,7 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
     tripi_spec_econ_prior_reset(&eng->spec_prior);
     pthread_mutex_init(&eng->spec_prior_mu, NULL);
     eng->cfg = *cfg;
-    eng->w2_gpu_user_explicit = (cfg->gpu_head_frac > 0.0f);
+    eng->w2_gpu_user_explicit = (cfg->gpu_head_policy != TRIPI_POLICY_OFF && cfg->gpu_head_frac > 0.0f);
     eng->cfg.gguf_path     = tripi_eng_keep_strdup(&eng->keep, cfg->gguf_path);
     eng->cfg.eagle3_path   = tripi_eng_keep_strdup(&eng->keep, cfg->eagle3_path);
     eng->cfg.mtp_gguf_path = tripi_eng_keep_strdup(&eng->keep, cfg->mtp_gguf_path);
@@ -1583,6 +1895,13 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
 
     (void)tripi_hash_gguf_model(eng->gguf, 0, eng->model_fp);
 
+    /* S2: Resolve ALL device requirements, reject incompatible configs, and reserve accelerator
+     * leases BEFORE tokenizer init, placement probes, cache discovery, or any backend open. */
+    if (eng_resolve_and_acquire_device_lease(eng, arch, target_fam, ne) != 0) {
+        tripi_engine_destroy(eng);
+        return NULL;
+    }
+
     double t_tk0 = tripi_eng_now_sec();
     eng->tok = tripi_tok_from_gguf(eng->gguf);
     if (!eng->tok) { tripi_engine_destroy(eng); return NULL; }
@@ -1591,11 +1910,11 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
     snprintf(eng->info.default_template, sizeof(eng->info.default_template), "%s",
              tripi_tok_default_template(eng->tok));
 
-    /* W2: Placement policy hints before load (static table only; post-load uses the canonical
-     * capability fingerprint to load/save v2 placement cache and optionally run bounded probes).
-     * Explicit user-forced placement (TRIPI_POLICY_ON / TRIPI_POLICY_OFF / explicit gpu_head_frac) is preserved. */
-    TriPiPlacementMode w2_mode = tripi_placement_resolve_mode();
-    bool w2_autotune_req = (w2_mode == TRIPI_PLACE_MODE_AUTO) && tripi_placement_autotune_requested();
+    /* W2: Placement policy hints before load (suppressed on unreserved CPU-only engines so
+     * TRIPI_PLACEMENT_POLICY / TRIPI_PLACEMENT_AUTOTUNE cannot trigger probes or accel hints). */
+    TriPiPlacementMode w2_mode = eng->unreserved_cpu_only ? TRIPI_PLACE_MODE_OFF : tripi_placement_resolve_mode();
+    bool w2_autotune_req = (!eng->unreserved_cpu_only && w2_mode == TRIPI_PLACE_MODE_AUTO) &&
+                           tripi_placement_autotune_requested();
     if (w2_mode != TRIPI_PLACE_MODE_OFF) {
         int model_nl_est = (int)tripi_gguf_arch_i64(eng->gguf, "block_count", 0);
         const TriPiGgufTensor *g0_w2 = tripi_gguf_find_tensor(eng->gguf, "blk.0.ffn_gate.weight");
@@ -1638,10 +1957,11 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
 
     /* Resolve evidence-driven defaults: CPU phase, KV dtype, Bounded-KV policy, GPU head */
     bool is_tiny_dense = (target_fam == TRIPI_FAMILY_DENSE && gguf_total_bytes < (1536ULL << 20));
-    bool is_dense27b_arch = (strcmp(arch, "qwen35") == 0 || strcmp(arch, "quokka") == 0 ||
-                             strcmp(arch, "nanbeige") == 0 || strcmp(arch, "muse-glimmer") == 0);
-    bool is_dense27b_npu_cand = (target_fam == TRIPI_FAMILY_MOE && ne == 0 && is_dense27b_arch &&
+    bool is_dense27b_arch = eng_arch_is_dense27b_npu(arch);
+    bool is_dense27b_npu_cand = (!eng->unreserved_cpu_only &&
+                                 target_fam == TRIPI_FAMILY_MOE && ne == 0 && is_dense27b_arch &&
                                  eng->cfg.npu_policy != TRIPI_POLICY_OFF &&
+                                 (eng->reserved_dev_mask & TRIPI_LEASE_DEV_NPU) != 0u &&
                                  tripi_eng_discover_dense27b_cache(eng, eng->dense27b_dir));
     TriPiCpuPhase cpu_phase = is_tiny_dense ? TRIPI_CPU_PHASE_TINY_DENSE
                             : ((is_dense27b_npu_cand || target_fam == TRIPI_FAMILY_GEMMA4)
@@ -1699,14 +2019,14 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
         eng->plan.bounded_kv_enabled = (eng->cfg.kv_window > 0);
     }
 
-    if (eng->cfg.gpu_head_policy == TRIPI_POLICY_ON && eng->cfg.gpu_head_frac <= 0.0f) {
+    if (eng->unreserved_cpu_only || eng->cfg.gpu_head_policy == TRIPI_POLICY_OFF ||
+        (eng->reserved_dev_mask & TRIPI_LEASE_DEV_GPU_HEAD) == 0u) {
+        eng->cfg.gpu_head_frac    = 0.0f;
+        eng->w2_gpu_user_explicit = false;
+    } else if (eng->cfg.gpu_head_policy == TRIPI_POLICY_ON && eng->cfg.gpu_head_frac <= 0.0f) {
         /* TRIPI_POLICY_ON with gpu_head_frac <= 0 requests B6 calibrated placement (may select 0.0 on
          * small vocabularies where GPU dispatch latency outweighs split savings). */
         eng->cfg.gpu_head_frac = eng->plan.rec_gpu_head_frac;
-    } else if (eng->cfg.gpu_head_policy == TRIPI_POLICY_OFF && eng->cfg.gpu_head_frac <= 0.0f) {
-        eng->cfg.gpu_head_frac = 0.0f;
-    } else if (eng->cfg.gpu_head_policy == TRIPI_POLICY_OFF) {
-        /* Explicit gpu_head_frac > 0 with default zero-init gpu_head_policy keeps backward compat */
     }
     eng->plan.gpu_head_frac    = eng->cfg.gpu_head_frac;
     eng->plan.gpu_head_enabled = (eng->cfg.gpu_head_frac > 0.0f);
@@ -1765,6 +2085,7 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
         tripi_engine_destroy(eng);
         return NULL;
     }
+    eng_register_v2_contexts(eng);
     if (eng->HC < 1) eng->HC = 1;
     eng->plan.mem.host_anon_bytes += eng->info.kv_bytes;
 
@@ -1817,9 +2138,24 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
                     tripi_v2_dense_ctx_bind(prev_d);
                     break;
                 }
-                case TRIPI_FAMILY_MOE:    attach_rc = tripi_v2_moe_set_lora(lspec); break;
-                case TRIPI_FAMILY_QWEN4:  attach_rc = tripi_v2_q4_set_lora(lspec); break;
-                case TRIPI_FAMILY_GPTOSS: attach_rc = tripi_v2_gptoss_set_lora(lspec); break;
+                case TRIPI_FAMILY_MOE: {
+                    TriPiV2MoeCtx *prev_m = eng->v2_moe_ctx ? tripi_v2_moe_ctx_bind(eng->v2_moe_ctx) : NULL;
+                    attach_rc = tripi_v2_moe_set_lora(lspec);
+                    if (eng->v2_moe_ctx) (void)tripi_v2_moe_ctx_bind(prev_m);
+                    break;
+                }
+                case TRIPI_FAMILY_QWEN4: {
+                    TriPiV2Q4Ctx *prev_q = eng->v2_q4_ctx ? tripi_v2_q4_ctx_bind(eng->v2_q4_ctx) : NULL;
+                    attach_rc = tripi_v2_q4_set_lora(lspec);
+                    if (eng->v2_q4_ctx) (void)tripi_v2_q4_ctx_bind(prev_q);
+                    break;
+                }
+                case TRIPI_FAMILY_GPTOSS: {
+                    TriPiV2GptOssCtx *prev_g = eng->v2_gptoss_ctx ? tripi_v2_gptoss_ctx_bind(eng->v2_gptoss_ctx) : NULL;
+                    attach_rc = tripi_v2_gptoss_set_lora(lspec);
+                    if (eng->v2_gptoss_ctx) (void)tripi_v2_gptoss_ctx_bind(prev_g);
+                    break;
+                }
                 case TRIPI_FAMILY_FLUNG:  attach_rc = tripi_flung_set_lora(eng->flung, lspec); break;
                 default: attach_rc = -1; break;
             }
@@ -2002,7 +2338,9 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
         }
     }
 
-    bool want_npu = (eng->cfg.npu_cache_dir && eng->cfg.npu_cache_dir[0] &&
+    bool want_npu = (!eng->unreserved_cpu_only &&
+                     (eng->reserved_dev_mask & TRIPI_LEASE_DEV_NPU) != 0u &&
+                     eng->cfg.npu_cache_dir && eng->cfg.npu_cache_dir[0] &&
                      eng->cfg.npu_policy != TRIPI_POLICY_OFF &&
                      !eng->info.has_stream && !eng->info.has_loopres && !eng->info.has_lora &&
                      tripi_eng_arch_supports_tnpu_moe(eng->info.arch) &&
@@ -2052,7 +2390,8 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
                 eng->cfg.npu_cache_dir, eng->info.arch, eng->info.has_stream ? 1 : 0);
     }
 
-    if (eng->cfg.drafter_path && eng->cfg.drafter_path[0] &&
+    if (!eng->unreserved_cpu_only && (eng->reserved_dev_mask & TRIPI_LEASE_DEV_GPU_AUX) != 0u &&
+        eng->cfg.drafter_path && eng->cfg.drafter_path[0] &&
         (eng->info.family == TRIPI_FAMILY_MOE || eng->info.family == TRIPI_FAMILY_QWEN4 ||
          eng->info.family == TRIPI_FAMILY_GEMMA4)) {
         char derr[256];
@@ -2060,6 +2399,7 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
                     ? ((eng->cfg.tmax > 4096) ? eng->cfg.tmax : 4096)
                     : eng->cfg.tmax;
         double t_dr0 = tripi_eng_now_sec();
+        void *prev_df = NULL;
         {
             TriPiCixOps cix;
             if (tripi_bind_cix_ops(NULL, &cix, NULL, 0) == 0 &&
@@ -2068,22 +2408,33 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
                 if (eng->cix_dflash2_ctx) {
                     eng->cix_df_bind    = cix.dflash2_ctx_bind;
                     eng->cix_df_destroy = cix.dflash2_ctx_destroy;
-                    (void)eng->cix_df_bind(eng->cix_dflash2_ctx);
+                    if (tripi_ctx_handle_init) {
+                        (void)tripi_ctx_handle_init(&eng->ctx_cix_df, TRIPI_CTX_CIX_DFLASH2,
+                                                    eng->cix_dflash2_ctx, eng->cix_df_bind);
+                    }
+                    prev_df = eng->cix_df_bind(eng->cix_dflash2_ctx);
                 }
             }
         }
         eng->drafter = tripi_drafter_open(eng->cfg.drafter_path, eng->gguf, eng->tok,
                                           eng->cfg.spv_dir, dr_tmax, 1, 1,
                                           eng->cfg.drafter_head_vocab, derr, sizeof(derr));
+        if (eng->cix_dflash2_ctx && eng->cix_df_bind) {
+            (void)eng->cix_df_bind(prev_df == eng->cix_dflash2_ctx ? NULL : prev_df);
+        }
         eng->info.load_timers.drafter_open_ms += (tripi_eng_now_sec() - t_dr0) * 1e3;
         if (eng->drafter) {
             TriPiDrafterInfo di;
             tripi_drafter_info(eng->drafter, &di);
             eng->drafter_bytes_per_pass = (double)di.pack_bytes;
             if (eng->info.family == TRIPI_FAMILY_MOE) {
+                TriPiV2MoeCtx *prev_m = eng->v2_moe_ctx ? tripi_v2_moe_ctx_bind(eng->v2_moe_ctx) : NULL;
                 tripi_v2_moe_set_aux_layers(di.capture_layers, di.n_aux);
+                if (eng->v2_moe_ctx) (void)tripi_v2_moe_ctx_bind(prev_m);
             } else if (eng->info.family == TRIPI_FAMILY_QWEN4) {
+                TriPiV2Q4Ctx *prev_q = eng->v2_q4_ctx ? tripi_v2_q4_ctx_bind(eng->v2_q4_ctx) : NULL;
                 tripi_v2_q4_set_aux_layers(di.capture_layers, di.n_aux);
+                if (eng->v2_q4_ctx) (void)tripi_v2_q4_ctx_bind(prev_q);
             }
             eng->info.has_drafter = true;
         } else {
@@ -2104,7 +2455,8 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
             fprintf(stderr, "tripi_engine: warning: solospec load failed (%s)\n", serr);
         }
     }
-    if (strcmp(eng->info.arch, "zaya1") == 0) {
+    if (!eng->unreserved_cpu_only && (eng->reserved_dev_mask & TRIPI_LEASE_DEV_GPU_AUX) != 0u &&
+        strcmp(eng->info.arch, "zaya1") == 0) {
         const char *dhp = eng->cfg.draft_heads_path;
         bool zsf_want = (dhp && dhp[0]) || (eng->resolved_cfg.request.zaya_sf_override > 0);
         if (zsf_want && (!dhp || !dhp[0])) {
@@ -2125,6 +2477,7 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
         if (zsf_want && dhp && dhp[0]) {
             char zerr[256] = {0};
             double t_zh0 = tripi_eng_now_sec();
+            void *prev_zd = NULL;
             {
                 TriPiCixOps cix;
                 if (tripi_bind_cix_ops(NULL, &cix, NULL, 0) == 0 &&
@@ -2133,13 +2486,20 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
                     if (eng->cix_zaya_ctx) {
                         eng->cix_zd_bind    = cix.zaya_ctx_bind;
                         eng->cix_zd_destroy = cix.zaya_ctx_destroy;
-                        (void)eng->cix_zd_bind(eng->cix_zaya_ctx);
+                        if (tripi_ctx_handle_init) {
+                            (void)tripi_ctx_handle_init(&eng->ctx_cix_zd, TRIPI_CTX_CIX_ZAYA,
+                                                        eng->cix_zaya_ctx, eng->cix_zd_bind);
+                        }
+                        prev_zd = eng->cix_zd_bind(eng->cix_zaya_ctx);
                     }
                 }
             }
             eng->zaya_heads = tripi_zaya_heads_open(dhp, eng->tok, eng->info.vocab, eng->info.H,
                                                     1 /* Q4_g128 */, eng->cfg.drafter_head_vocab,
                                                     zerr, sizeof(zerr));
+            if (eng->cix_zaya_ctx && eng->cix_zd_bind) {
+                (void)eng->cix_zd_bind(prev_zd == eng->cix_zaya_ctx ? NULL : prev_zd);
+            }
             eng->info.load_timers.drafter_open_ms += (tripi_eng_now_sec() - t_zh0) * 1e3;
             if (eng->zaya_heads) {
                 eng->info.has_zaya_heads = true;
@@ -2150,11 +2510,11 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
         }
     }
 
-    /* W3a/W5b: optional Mali-G720 M=1-only shared-expert offload for MoE & Qwen4.
-     * Precedence: explicit API TRIPI_POLICY_ON > env TRIPI_GPU_SHARED > default OFF.
-     * (Note: zero-initialized gpu_shared_policy == TRIPI_POLICY_OFF allows TRIPI_GPU_SHARED=1
-     *  for A/B testing; explicit TRIPI_POLICY_ON always overrides TRIPI_GPU_SHARED=0.) */
-    if (!eng->info.has_lora &&
+    /* W3a/W5b / S2: optional Mali-G720 M=1-only shared-expert offload for MoE & Qwen4.
+     * Suppressed unconditionally on unreserved CPU-only models (including TRIPI_GPU_SHARED=1). */
+    if (!eng->unreserved_cpu_only &&
+        (eng->reserved_dev_mask & TRIPI_LEASE_DEV_GPU_SHARED) != 0u &&
+        !eng->info.has_lora &&
         (eng->info.family == TRIPI_FAMILY_MOE || eng->info.family == TRIPI_FAMILY_QWEN4)) {
         const char *gsh_env = getenv("TRIPI_GPU_SHARED");
         bool want_gsh = (eng->cfg.gpu_shared_policy == TRIPI_POLICY_ON);
@@ -2265,6 +2625,23 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
         }
     }
 
+    /* S2: If an opportunistic (AUTO) engine reserved an accelerator slot before load
+     * but ended up with zero hardware attached and no lazy NPU pending, downgrade its
+     * lease back to CPU-only so another accelerated engine can use the hardware. */
+    if (eng->dev_lease.active &&
+        (eng->dev_lease.domains & TRIPI_LEASE_DEV_ACCEL_MASK) != 0u &&
+        (eng->mandatory_dev_mask & TRIPI_LEASE_DEV_ACCEL_MASK) == 0u) {
+        bool holds_hw = eng->info.has_npu || eng->info.has_gpu_head || eng->info.has_gpu_shared ||
+                        eng->npu_lazy_pending || eng->dense27b_lazy_pending ||
+                        (eng->gemma4_runner != NULL) ||
+                        (eng->cix_dflash2_ctx != NULL) || (eng->cix_zaya_ctx != NULL);
+        if (!holds_hw && tripi_dev_lease_downgrade_to_cpu) {
+            if (tripi_dev_lease_downgrade_to_cpu(&eng->dev_lease) == TRIPI_DEV_LEASE_OK) {
+                eng_force_cpu_only(eng);
+            }
+        }
+    }
+
     if (eng->cfg.log_plan) {
         tripi_planner_log_summary(eng->info.arch, &eng->plan);
         tripi_config_log_summary(eng->info.arch, &eng->resolved_cfg);
@@ -2326,9 +2703,24 @@ TriPiEngine *tripi_engine_create_synthetic(const TriPiArchDescriptor *desc,
     eng->ops_ctx      = backend_ctx;
     eng->is_synthetic = true;
 
+    if (tripi_dev_lease_acquire) {
+        char lerr[128] = {0};
+        if (tripi_dev_lease_acquire(TRIPI_LEASE_DEV_CPU, eng->info.arch, &eng->dev_lease,
+                                    lerr, sizeof(lerr)) != TRIPI_DEV_LEASE_OK) {
+            pthread_mutex_destroy(&eng->spec_prior_mu);
+            free(eng);
+            return NULL;
+        }
+    }
+    eng->reserved_dev_mask   = TRIPI_LEASE_DEV_CPU;
+    eng->unreserved_cpu_only = true;
+
     if (eng->info.H > 0) {
         eng->h_buf = (float *)calloc((size_t)eng->info.H, sizeof(float));
         if (!eng->h_buf) {
+            if (eng->dev_lease.active && tripi_dev_lease_release) {
+                (void)tripi_dev_lease_release(&eng->dev_lease);
+            }
             pthread_mutex_destroy(&eng->spec_prior_mu);
             free(eng);
             return NULL;
@@ -2338,6 +2730,9 @@ TriPiEngine *tripi_engine_create_synthetic(const TriPiArchDescriptor *desc,
         eng->logits_buf = (float *)calloc((size_t)eng->info.vocab, sizeof(float));
         if (!eng->logits_buf) {
             free(eng->h_buf);
+            if (eng->dev_lease.active && tripi_dev_lease_release) {
+                (void)tripi_dev_lease_release(&eng->dev_lease);
+            }
             pthread_mutex_destroy(&eng->spec_prior_mu);
             free(eng);
             return NULL;
@@ -2348,6 +2743,26 @@ TriPiEngine *tripi_engine_create_synthetic(const TriPiArchDescriptor *desc,
 
 void tripi_engine_destroy(TriPiEngine *eng) {
     if (!eng) return;
+
+    /* S2: Wait for all in-flight accelerator jobs to drain before tearing down hardware
+     * (wait_idle automatically quarantines held accelerator domains on timeout hang). */
+    bool lease_idle = true;
+    if (eng->dev_lease.active && tripi_dev_lease_wait_idle) {
+        if (tripi_dev_lease_wait_idle(&eng->dev_lease, 5000u) != TRIPI_DEV_LEASE_OK) {
+            lease_idle = false;
+        }
+    }
+
+    /* Prevent any new TLS context binds while destroying. */
+    if (tripi_ctx_handle_mark_destroying) {
+        (void)tripi_ctx_handle_mark_destroying(&eng->ctx_v2_dense);
+        (void)tripi_ctx_handle_mark_destroying(&eng->ctx_v2_moe);
+        (void)tripi_ctx_handle_mark_destroying(&eng->ctx_v2_q4);
+        (void)tripi_ctx_handle_mark_destroying(&eng->ctx_v2_gptoss);
+        (void)tripi_ctx_handle_mark_destroying(&eng->ctx_cix_df);
+        (void)tripi_ctx_handle_mark_destroying(&eng->ctx_cix_zd);
+    }
+
     bool was_synthetic = eng->is_synthetic;
     if (eng->ops) {
         tripi_ops_destroy(eng->ops, eng->ops_ctx);
@@ -2355,6 +2770,9 @@ void tripi_engine_destroy(TriPiEngine *eng) {
         eng->ops_ctx = NULL;
     }
     if (was_synthetic) {
+        if (eng->dev_lease.active && lease_idle && tripi_dev_lease_release) {
+            (void)tripi_dev_lease_release(&eng->dev_lease);
+        }
         free(eng->h_buf);
         free(eng->x_raw_buf);
         free(eng->h_nextn_buf);
@@ -2373,6 +2791,21 @@ void tripi_engine_destroy(TriPiEngine *eng) {
         free(eng);
         return;
     }
+
+    /* Propagate any hardware fault quarantine before closing runners so quarantine persists. */
+    if (eng->npu_runner && tripi_npu_moe_is_quarantined(eng->npu_runner) && tripi_dev_lease_quarantine) {
+        tripi_dev_lease_quarantine(TRIPI_LEASE_DEV_NPU, TRIPI_DEV_FAULT_NPU_TIMEOUT,
+                                   "NPU MoE runner quarantined prior to destroy");
+    }
+    if (eng->dense27b_runner && tripi_dense27b_is_quarantined(eng->dense27b_runner) && tripi_dev_lease_quarantine) {
+        tripi_dev_lease_quarantine(TRIPI_LEASE_DEV_NPU, TRIPI_DEV_FAULT_NPU_TIMEOUT,
+                                   "Dense-27B NPU runner quarantined prior to destroy");
+    }
+    if (eng->gpu_head_faulted && tripi_dev_lease_quarantine) {
+        tripi_dev_lease_quarantine(TRIPI_LEASE_DEV_GPU_HEAD, TRIPI_DEV_FAULT_GPU_HEAD_TIMEOUT,
+                                   "GPU head faulted prior to destroy");
+    }
+
     if (eng->npu_runner && eng->npu_owned) {
         tripi_npu_moe_close(eng->npu_runner);
         eng->npu_runner = NULL;
@@ -2387,18 +2820,29 @@ void tripi_engine_destroy(TriPiEngine *eng) {
     free(eng->npu_top_ids);
     free(eng->npu_top_wts);
 
-    /* P0-4: Tear down GPU shared-expert while eng's own v2 context is still bound and alive,
-     * BEFORE destroying v2_moe_ctx / v2_q4_ctx (prevents wiping another engine's callbacks). */
-    tripi_eng_bind_ctx(eng);
+    /* S2: Do NOT persistently bind eng on the destroying thread; preserve whatever OTHER
+     * live engine may currently be bound on this thread across every teardown step. */
     tripi_eng_free_gpu_shared(eng);
 
+    /* Detach SoloSpec ONLY when this engine actually owns one, using scoped save/restore
+     * BEFORE destroying eng->v2_moe_ctx so another engine's SoloSpec/TLS is untouched. */
+    if (eng->solospec) {
+        TriPiV2MoeCtx *prev_m = eng->v2_moe_ctx ? tripi_v2_moe_ctx_bind(eng->v2_moe_ctx) : NULL;
+        tripi_solospec_detach();
+        if (eng->v2_moe_ctx) (void)tripi_v2_moe_ctx_bind(prev_m == eng->v2_moe_ctx ? NULL : prev_m);
+        tripi_solospec_close(eng->solospec);
+        eng->solospec = NULL;
+    }
+
     if (eng->v2_dense_ctx) {
+        if (tripi_ctx_handle_destroy) (void)tripi_ctx_handle_destroy(&eng->ctx_v2_dense);
         tripi_v2_dense_ctx_destroy(eng->v2_dense_ctx);
         eng->v2_dense_ctx = NULL;
     } else if (eng->info.family == TRIPI_FAMILY_DENSE && eng->dense_spec.nl > 0) {
         tripi_v2_dense_free();
     }
     if (eng->v2_moe_ctx) {
+        if (tripi_ctx_handle_destroy) (void)tripi_ctx_handle_destroy(&eng->ctx_v2_moe);
         tripi_v2_moe_ctx_destroy(eng->v2_moe_ctx);
         eng->v2_moe_ctx = NULL;
     } else if (eng->info.family == TRIPI_FAMILY_MOE && eng->moe_spec.nl > 0) {
@@ -2406,12 +2850,14 @@ void tripi_engine_destroy(TriPiEngine *eng) {
         tripi_v2_moe_free();
     }
     if (eng->v2_q4_ctx) {
+        if (tripi_ctx_handle_destroy) (void)tripi_ctx_handle_destroy(&eng->ctx_v2_q4);
         tripi_v2_q4_ctx_destroy(eng->v2_q4_ctx);
         eng->v2_q4_ctx = NULL;
     } else if (eng->info.family == TRIPI_FAMILY_QWEN4 && eng->q4_spec.nl > 0) {
         tripi_v2_q4_free();
     }
     if (eng->v2_gptoss_ctx) {
+        if (tripi_ctx_handle_destroy) (void)tripi_ctx_handle_destroy(&eng->ctx_v2_gptoss);
         tripi_v2_gptoss_ctx_destroy(eng->v2_gptoss_ctx);
         eng->v2_gptoss_ctx = NULL;
     } else if (eng->info.family == TRIPI_FAMILY_GPTOSS && eng->go_spec.nl > 0) {
@@ -2445,24 +2891,35 @@ void tripi_engine_destroy(TriPiEngine *eng) {
     }
     free(eng->stream_fds);
 
-    tripi_solospec_detach();
-    tripi_solospec_close(eng->solospec);
-    if (eng->cix_dflash2_ctx && eng->cix_df_bind) (void)eng->cix_df_bind(eng->cix_dflash2_ctx);
-    tripi_drafter_close(eng->drafter);
-    if (eng->cix_dflash2_ctx && eng->cix_df_destroy) {
-        eng->cix_df_destroy(eng->cix_dflash2_ctx);
-        eng->cix_dflash2_ctx = NULL;
+    if (eng->drafter || eng->cix_dflash2_ctx) {
+        void *prev_df = (eng->cix_dflash2_ctx && eng->cix_df_bind)
+                      ? eng->cix_df_bind(eng->cix_dflash2_ctx) : NULL;
+        tripi_drafter_close(eng->drafter);
+        eng->drafter = NULL;
+        if (eng->cix_dflash2_ctx && eng->cix_df_bind) {
+            (void)eng->cix_df_bind(prev_df == eng->cix_dflash2_ctx ? NULL : prev_df);
+        }
+        if (eng->cix_dflash2_ctx) {
+            if (tripi_ctx_handle_destroy) (void)tripi_ctx_handle_destroy(&eng->ctx_cix_df);
+            if (eng->cix_df_destroy) eng->cix_df_destroy(eng->cix_dflash2_ctx);
+            eng->cix_dflash2_ctx = NULL;
+        }
     }
-    if (eng->cix_zaya_ctx && eng->cix_zd_bind) (void)eng->cix_zd_bind(eng->cix_zaya_ctx);
-    tripi_zaya_heads_close(eng->zaya_heads);
-    if (eng->cix_zaya_ctx && eng->cix_zd_destroy) {
-        eng->cix_zd_destroy(eng->cix_zaya_ctx);
-        eng->cix_zaya_ctx = NULL;
+    if (eng->zaya_heads || eng->cix_zaya_ctx) {
+        void *prev_zd = (eng->cix_zaya_ctx && eng->cix_zd_bind)
+                      ? eng->cix_zd_bind(eng->cix_zaya_ctx) : NULL;
+        tripi_zaya_heads_close(eng->zaya_heads);
+        eng->zaya_heads = NULL;
+        if (eng->cix_zaya_ctx && eng->cix_zd_bind) {
+            (void)eng->cix_zd_bind(prev_zd == eng->cix_zaya_ctx ? NULL : prev_zd);
+        }
+        if (eng->cix_zaya_ctx) {
+            if (tripi_ctx_handle_destroy) (void)tripi_ctx_handle_destroy(&eng->ctx_cix_zd);
+            if (eng->cix_zd_destroy) eng->cix_zd_destroy(eng->cix_zaya_ctx);
+            eng->cix_zaya_ctx = NULL;
+        }
     }
     tripi_lora_close(eng->lora);
-    eng->drafter = NULL;
-    eng->solospec = NULL;
-    eng->zaya_heads = NULL;
     eng->lora = NULL;
 
     /* Close Gemma-4 runner AFTER drafter because tripi_gemma4_close shuts down libtripi_cix */
@@ -2472,8 +2929,23 @@ void tripi_engine_destroy(TriPiEngine *eng) {
     }
 
     if (eng->gpu_head.active) {
-        if (eng->gpu_head.shutdown) eng->gpu_head.shutdown();
+        if (eng->gpu_head.shutdown) {
+            bool do_vk_sd = true;
+            if (tripi_dev_lease_request_vk_shutdown) {
+                (void)tripi_dev_lease_request_vk_shutdown(&do_vk_sd);
+            }
+            if (do_vk_sd) {
+                eng->gpu_head.shutdown();
+                if (tripi_dev_lease_finish_vk_shutdown) tripi_dev_lease_finish_vk_shutdown();
+            }
+        }
         if (eng->gpu_head.dl) dlclose(eng->gpu_head.dl);
+        memset(&eng->gpu_head, 0, sizeof(eng->gpu_head));
+    }
+
+    /* Release device lease ONLY AFTER all hardware & shared-bank teardown has completed. */
+    if (eng->dev_lease.active && lease_idle && tripi_dev_lease_release) {
+        (void)tripi_dev_lease_release(&eng->dev_lease);
     }
 
     free(eng->h_buf);
@@ -2502,8 +2974,112 @@ void tripi_engine_destroy(TriPiEngine *eng) {
 
 void tripi_engine_info(const TriPiEngine *eng, TriPiEngineInfo *out) {
     if (!eng || !out) return;
-    tripi_eng_bind_ctx(eng);
     *out = eng->info;
+}
+
+int tripi_engine_bind_context(const TriPiEngine *eng) {
+    if (!eng) return -EINVAL;
+    TriPiEngine *m = (TriPiEngine *)eng;
+    int rc = 0;
+    if (m->v2_dense_ctx) {
+        if (tripi_ctx_bind_persistent && m->ctx_v2_dense.ctx_id != 0ULL) {
+            int b = tripi_ctx_bind_persistent(&m->ctx_v2_dense);
+            if (b != 0) rc = b;
+        } else {
+            (void)tripi_v2_dense_ctx_bind(m->v2_dense_ctx);
+        }
+    }
+    if (m->v2_moe_ctx) {
+        if (tripi_ctx_bind_persistent && m->ctx_v2_moe.ctx_id != 0ULL) {
+            int b = tripi_ctx_bind_persistent(&m->ctx_v2_moe);
+            if (b != 0) rc = b;
+        } else {
+            (void)tripi_v2_moe_ctx_bind(m->v2_moe_ctx);
+        }
+    }
+    if (m->v2_q4_ctx) {
+        if (tripi_ctx_bind_persistent && m->ctx_v2_q4.ctx_id != 0ULL) {
+            int b = tripi_ctx_bind_persistent(&m->ctx_v2_q4);
+            if (b != 0) rc = b;
+        } else {
+            (void)tripi_v2_q4_ctx_bind(m->v2_q4_ctx);
+        }
+    }
+    if (m->v2_gptoss_ctx) {
+        if (tripi_ctx_bind_persistent && m->ctx_v2_gptoss.ctx_id != 0ULL) {
+            int b = tripi_ctx_bind_persistent(&m->ctx_v2_gptoss);
+            if (b != 0) rc = b;
+        } else {
+            (void)tripi_v2_gptoss_ctx_bind(m->v2_gptoss_ctx);
+        }
+    }
+    if (m->cix_dflash2_ctx && m->cix_df_bind) {
+        if (tripi_ctx_bind_persistent && m->ctx_cix_df.ctx_id != 0ULL) {
+            int b = tripi_ctx_bind_persistent(&m->ctx_cix_df);
+            if (b != 0) rc = b;
+        } else {
+            (void)m->cix_df_bind(m->cix_dflash2_ctx);
+        }
+    }
+    if (m->cix_zaya_ctx && m->cix_zd_bind) {
+        if (tripi_ctx_bind_persistent && m->ctx_cix_zd.ctx_id != 0ULL) {
+            int b = tripi_ctx_bind_persistent(&m->ctx_cix_zd);
+            if (b != 0) rc = b;
+        } else {
+            (void)m->cix_zd_bind(m->cix_zaya_ctx);
+        }
+    }
+    return rc;
+}
+
+void tripi_engine_unbind_context(const TriPiEngine *eng) {
+    if (!eng) return;
+    TriPiEngine *m = (TriPiEngine *)eng;
+    if (tripi_ctx_unbind_persistent) {
+        if (m->ctx_v2_dense.ctx_id != 0ULL)  (void)tripi_ctx_unbind_persistent(&m->ctx_v2_dense);
+        if (m->ctx_v2_moe.ctx_id != 0ULL)    (void)tripi_ctx_unbind_persistent(&m->ctx_v2_moe);
+        if (m->ctx_v2_q4.ctx_id != 0ULL)     (void)tripi_ctx_unbind_persistent(&m->ctx_v2_q4);
+        if (m->ctx_v2_gptoss.ctx_id != 0ULL) (void)tripi_ctx_unbind_persistent(&m->ctx_v2_gptoss);
+        if (m->ctx_cix_df.ctx_id != 0ULL)    (void)tripi_ctx_unbind_persistent(&m->ctx_cix_df);
+        if (m->ctx_cix_zd.ctx_id != 0ULL)    (void)tripi_ctx_unbind_persistent(&m->ctx_cix_zd);
+    }
+}
+
+void tripi_engine_free_family_slots(TriPiEngine *eng) {
+    if (!eng) return;
+    if (eng->info.family == TRIPI_FAMILY_MOE) {
+        if (eng->v2_moe_ctx) {
+            if (tripi_ctx_bind_enter && eng->ctx_v2_moe.ctx_id != 0ULL) {
+                TriPiCtxBindGuard g;
+                if (tripi_ctx_bind_enter(&eng->ctx_v2_moe, &g) == 0) {
+                    tripi_v2_moe_slot_free_all();
+                    (void)tripi_ctx_bind_leave(&g);
+                }
+            } else {
+                TriPiV2MoeCtx *prev = tripi_v2_moe_ctx_bind(eng->v2_moe_ctx);
+                tripi_v2_moe_slot_free_all();
+                (void)tripi_v2_moe_ctx_bind(prev == eng->v2_moe_ctx ? NULL : prev);
+            }
+        } else {
+            tripi_v2_moe_slot_free_all();
+        }
+    } else if (eng->info.family == TRIPI_FAMILY_QWEN4) {
+        if (eng->v2_q4_ctx) {
+            if (tripi_ctx_bind_enter && eng->ctx_v2_q4.ctx_id != 0ULL) {
+                TriPiCtxBindGuard g;
+                if (tripi_ctx_bind_enter(&eng->ctx_v2_q4, &g) == 0) {
+                    tripi_v2_q4_slot_free_all();
+                    (void)tripi_ctx_bind_leave(&g);
+                }
+            } else {
+                TriPiV2Q4Ctx *prev = tripi_v2_q4_ctx_bind(eng->v2_q4_ctx);
+                tripi_v2_q4_slot_free_all();
+                (void)tripi_v2_q4_ctx_bind(prev == eng->v2_q4_ctx ? NULL : prev);
+            }
+        } else {
+            tripi_v2_q4_slot_free_all();
+        }
+    }
 }
 bool tripi_engine_stream_stats(const TriPiEngine *eng, TriPiStreamStats *out) {
     if (!eng || !out || !eng->stream_store) return false;
@@ -2579,7 +3155,18 @@ void tripi_engine_reset(TriPiEngine *eng) {
  * GPU+CPU Split Head Helper & Low-level Prefill / Step / Logits
  * ============================================================================ */
 static int32_t tripi_eng_run_q4_head_ex(TriPiEngine *eng, const float *h_final, bool allow_gpu) {
-    if (eng->gpu_head.active && allow_gpu) {
+    bool gpu_q = eng->gpu_head_faulted ||
+                 (tripi_dev_lease_is_quarantined && tripi_dev_lease_is_quarantined(TRIPI_LEASE_DEV_GPU_HEAD));
+    if (eng->gpu_head.active && allow_gpu && !gpu_q) {
+        bool tracked_job = false;
+        if (eng->dev_lease.active && (eng->dev_lease.domains & TRIPI_LEASE_DEV_GPU_HEAD) != 0u &&
+            tripi_dev_lease_job_begin) {
+            if (tripi_dev_lease_job_begin(&eng->dev_lease, TRIPI_LEASE_DEV_GPU_HEAD) == TRIPI_DEV_LEASE_OK) {
+                tracked_job = true;
+            } else {
+                goto q4_cpu_full;
+            }
+        }
         GpuHeadState *gh = &eng->gpu_head;
         gh->head_launch(h_final, NULL, 0.0f, 1);
         float cval = -1e30f;
@@ -2591,11 +3178,18 @@ static int32_t tripi_eng_run_q4_head_ex(TriPiEngine *eng, const float *h_final, 
         int32_t gid[8], cidl[8];
         double gms = 0, cms = 0;
         gh->head_wait(1, gmax, gid, cmax, cidl, &gms, &cms);
+        if (tracked_job && tripi_dev_lease_job_end) (void)tripi_dev_lease_job_end(&eng->dev_lease);
         if (gid[0] >= 0) {
             eng->run_gpu_head_dispatches++;
             return (cid < 0 || gmax[0] > cval) ? gid[0] : cid;
         }
+        eng->gpu_head_faulted = true;
+        if (tripi_dev_lease_quarantine) {
+            tripi_dev_lease_quarantine(TRIPI_LEASE_DEV_GPU_HEAD, TRIPI_DEV_FAULT_GPU_HEAD_TIMEOUT,
+                                       "GPU LM-head returned invalid token id on qwen4");
+        }
     }
+q4_cpu_full:;
     float cval = 0.0f;
     int32_t cid = 0;
     tripi_v2_q4_head_slice(h_final, 0, eng->info.vocab, &cval, &cid);
@@ -2607,7 +3201,18 @@ int32_t tripi_eng_run_q4_head(TriPiEngine *eng, const float *h_final) {
 }
 
 static int32_t tripi_eng_run_moe_head_ex(TriPiEngine *eng, const float *x_raw, const float *h_norm, bool allow_gpu) {
-    if (eng->gpu_head.active && allow_gpu) {
+    bool gpu_q = eng->gpu_head_faulted ||
+                 (tripi_dev_lease_is_quarantined && tripi_dev_lease_is_quarantined(TRIPI_LEASE_DEV_GPU_HEAD));
+    if (eng->gpu_head.active && allow_gpu && !gpu_q) {
+        bool tracked_job = false;
+        if (eng->dev_lease.active && (eng->dev_lease.domains & TRIPI_LEASE_DEV_GPU_HEAD) != 0u &&
+            tripi_dev_lease_job_begin) {
+            if (tripi_dev_lease_job_begin(&eng->dev_lease, TRIPI_LEASE_DEV_GPU_HEAD) == TRIPI_DEV_LEASE_OK) {
+                tracked_job = true;
+            } else {
+                goto moe_cpu_full;
+            }
+        }
         GpuHeadState *gh = &eng->gpu_head;
         if (eng->hdmd_output) {
             /* Single-application Hadamard for GPU head matching CPU head_slice exactly */
@@ -2627,11 +3232,18 @@ static int32_t tripi_eng_run_moe_head_ex(TriPiEngine *eng, const float *x_raw, c
         int32_t gid[8], cidl[8];
         double gms = 0, cms = 0;
         gh->head_wait(1, gmax, gid, cmax, cidl, &gms, &cms);
+        if (tracked_job && tripi_dev_lease_job_end) (void)tripi_dev_lease_job_end(&eng->dev_lease);
         if (gid[0] >= 0) {
             eng->run_gpu_head_dispatches++;
             return (cid < 0 || gmax[0] > cval) ? gid[0] : cid;
         }
+        eng->gpu_head_faulted = true;
+        if (tripi_dev_lease_quarantine) {
+            tripi_dev_lease_quarantine(TRIPI_LEASE_DEV_GPU_HEAD, TRIPI_DEV_FAULT_GPU_HEAD_TIMEOUT,
+                                       "GPU LM-head returned invalid token id on moe");
+        }
     }
+moe_cpu_full:;
     float cval = 0.0f;
     int32_t cid = 0;
     tripi_v2_moe_head_slice(h_norm, 0, eng->info.vocab, &cval, &cid);
@@ -2644,6 +3256,15 @@ int32_t tripi_eng_run_moe_head(TriPiEngine *eng, const float *x_raw, const float
 
 void tripi_eng_run_moe_head_batch(TriPiEngine *eng, const float *h_all, int m_ver, int32_t *out_ids) {
     if (eng_gpu_head_enabled_for(eng, TRIPI_PHASE_DECODE) && m_ver >= 1 && m_ver <= 8) {
+        bool tracked_job = false;
+        if (eng->dev_lease.active && (eng->dev_lease.domains & TRIPI_LEASE_DEV_GPU_HEAD) != 0u &&
+            tripi_dev_lease_job_begin) {
+            if (tripi_dev_lease_job_begin(&eng->dev_lease, TRIPI_LEASE_DEV_GPU_HEAD) == TRIPI_DEV_LEASE_OK) {
+                tracked_job = true;
+            } else {
+                goto moe_batch_cpu_full;
+            }
+        }
         GpuHeadState *gh = &eng->gpu_head;
         if (eng->hdmd_output) {
             tripi_v2_moe_prep_head_rows(h_all, m_ver, eng->gpu_head_rot_buf);
@@ -2659,6 +3280,7 @@ void tripi_eng_run_moe_head_batch(TriPiEngine *eng, const float *h_all, int m_ve
         }
         double gms = 0, cms = 0;
         gh->head_wait(m_ver, gmax, gid, cmax, cidl, &gms, &cms);
+        if (tracked_job && tripi_dev_lease_job_end) (void)tripi_dev_lease_job_end(&eng->dev_lease);
         bool gpu_ok = true;
         for (int i = 0; i < m_ver; i++) {
             if (gid[i] < 0) { gpu_ok = false; break; }
@@ -2670,7 +3292,13 @@ void tripi_eng_run_moe_head_batch(TriPiEngine *eng, const float *h_all, int m_ve
             }
             return;
         }
+        eng->gpu_head_faulted = true;
+        if (tripi_dev_lease_quarantine) {
+            tripi_dev_lease_quarantine(TRIPI_LEASE_DEV_GPU_HEAD, TRIPI_DEV_FAULT_GPU_HEAD_TIMEOUT,
+                                       "GPU LM-head batch returned invalid token id on moe");
+        }
     }
+moe_batch_cpu_full:;
     float cvals[17];
     tripi_v2_moe_head_batch_slice(h_all, m_ver, 0, eng->info.vocab, cvals, out_ids);
 }
@@ -2792,6 +3420,10 @@ int tripi_eng_prefill_moe_hetero(TriPiEngine *eng, const int32_t *ids, const flo
                 int src = tripi_npu_moe_submit_async(npu, npu_wbuf, s_bucket);
                 if (src == -2) {
                     /* Quarantined or prior async prefetch failure: abort immediately, do not reuse DMA */
+                    if (tripi_dev_lease_quarantine) {
+                        tripi_dev_lease_quarantine(TRIPI_LEASE_DEV_NPU, TRIPI_DEV_FAULT_NPU_TIMEOUT,
+                                                   "NPU MoE submit returned quarantined (-2)");
+                    }
                     eng->last_error = -12;
                     return -12;
                 }
@@ -2807,6 +3439,10 @@ int tripi_eng_prefill_moe_hetero(TriPiEngine *eng, const int32_t *ids, const flo
             if (use_npu) {
                 double tw0 = tripi_eng_now_sec();
                 if (tripi_npu_moe_wait(npu) < 0.0) {
+                    if (tripi_dev_lease_quarantine) {
+                        tripi_dev_lease_quarantine(TRIPI_LEASE_DEV_NPU, TRIPI_DEV_FAULT_NPU_TIMEOUT,
+                                                   "NPU MoE wait failed/timed out");
+                    }
                     eng->last_error = -13;
                     return -13;
                 }
@@ -2894,6 +3530,10 @@ int tripi_eng_prefill_q4_hetero(TriPiEngine *eng, const int32_t *ids, const floa
             if (use_npu) {
                 int src = tripi_npu_moe_submit_async(npu, l, s_bucket);
                 if (src == -2) {
+                    if (tripi_dev_lease_quarantine) {
+                        tripi_dev_lease_quarantine(TRIPI_LEASE_DEV_NPU, TRIPI_DEV_FAULT_NPU_TIMEOUT,
+                                                   "NPU Qwen4 submit returned quarantined (-2)");
+                    }
                     eng->last_error = -12;
                     return -12;
                 }
@@ -2909,6 +3549,10 @@ int tripi_eng_prefill_q4_hetero(TriPiEngine *eng, const int32_t *ids, const floa
             if (use_npu) {
                 double tw0 = tripi_eng_now_sec();
                 if (tripi_npu_moe_wait(npu) < 0.0) {
+                    if (tripi_dev_lease_quarantine) {
+                        tripi_dev_lease_quarantine(TRIPI_LEASE_DEV_NPU, TRIPI_DEV_FAULT_NPU_TIMEOUT,
+                                                   "NPU Qwen4 wait failed/timed out");
+                    }
                     eng->last_error = -13;
                     return -13;
                 }

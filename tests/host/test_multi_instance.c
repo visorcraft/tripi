@@ -1,19 +1,25 @@
 /*
- * test_multi_instance.c - R1 multi-instance same-family isolation, interleaving,
- *                         independent reset, destruction-order (A-then-B & B-then-A),
- *                         concurrent thread-safety, and R4b typed binding tests.
+ * test_multi_instance.c - R1 multi-instance same-family isolation, R4b typed binding,
+ *                         and S2 engine isolation, device lease, pre-attach rejection,
+ *                         third-thread destroy, deferred shared-bank teardown,
+ *                         unreserved CPU suppression, and quarantine tests.
  */
 #define _GNU_SOURCE
 #include "tripi_backend_bind.h"
+#include "tripi_device_lease.h"
 #include "tripi_engine_c.h"
 #include "tripi_engine_priv.h"
+#include "tripi_gguf.h"
 #include "tripi_registry.h"
 
+#include <errno.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define CHECK(cond, msg, ...) do { \
     if (!(cond)) { \
@@ -22,7 +28,449 @@
     } \
 } while (0)
 
-/* Per-instance isolated CPU backend state (simulates two same-family CPU engines) */
+/* ============================================================================
+ * Instrumented Mock Backend Layer for Real tripi_engine_create() / destroy()
+ * ============================================================================ */
+struct TriPiV2DenseCtx {
+    int id;
+    int32_t bias;
+    int32_t kv_hash;
+    int32_t pos;
+    _Atomic int freed;
+};
+
+struct TriPiV2MoeCtx {
+    int id;
+    int32_t bias;
+    int32_t kv_hash;
+    int32_t pos;
+    _Atomic int slot_frees;
+    _Atomic int freed;
+    _Atomic int destroyed;
+};
+
+struct TriPiV2Q4Ctx {
+    int id;
+    _Atomic int slot_frees;
+    _Atomic int freed;
+};
+
+static _Thread_local TriPiV2DenseCtx *g_tls_mock_dense = NULL;
+static _Thread_local TriPiV2MoeCtx   *g_tls_mock_moe   = NULL;
+static _Thread_local TriPiV2Q4Ctx    *g_tls_mock_q4    = NULL;
+
+static _Atomic int g_next_mock_ctx_id   = 1;
+static _Atomic int g_fail_next_load     = 0;
+static _Atomic int g_load_calls         = 0;
+static _Atomic int g_gemma4_open_calls  = 0;
+static _Atomic int g_npu_probe_calls    = 0;
+static _Atomic int g_drafter_open_calls = 0;
+static _Atomic int g_zaya_open_calls    = 0;
+static _Atomic int g_solospec_detaches  = 0;
+static _Atomic int g_v2_pool_inits      = 0;
+static _Atomic int g_v2_active_threads  = 4;
+static _Atomic int g_mock_moe_bias_next = 3;
+
+static void reset_mock_counters(void) {
+    atomic_store(&g_fail_next_load, 0);
+    atomic_store(&g_load_calls, 0);
+    atomic_store(&g_gemma4_open_calls, 0);
+    atomic_store(&g_npu_probe_calls, 0);
+    atomic_store(&g_drafter_open_calls, 0);
+    atomic_store(&g_zaya_open_calls, 0);
+    atomic_store(&g_solospec_detaches, 0);
+}
+
+uint32_t tripi_v2_abi_version(void) { return TRIPI_V2_ABI_VERSION; }
+int  tripi_v2_init_pool(int n_threads, const int *cpu_ids) {
+    (void)cpu_ids;
+    atomic_fetch_add(&g_v2_pool_inits, 1);
+    atomic_store(&g_v2_active_threads, n_threads > 0 ? n_threads : 1);
+    return 0;
+}
+int  tripi_v2_set_active_threads(int n_active) {
+    atomic_store(&g_v2_active_threads, n_active > 0 ? n_active : 1);
+    return atomic_load(&g_v2_active_threads);
+}
+int  tripi_v2_get_spawned_threads(void) { return 4; }
+int  tripi_v2_get_active_threads(void)  { return atomic_load(&g_v2_active_threads); }
+void tripi_v2_restore_caller_affinity(void) {}
+int  tripi_v2_row_type_supported(int ggml_type, int K) { (void)ggml_type; (void)K; return 1; }
+int  tripi_v2_dequant_rows_to_q8(const uint8_t *src, int t, const int32_t *r, int nr, int K, int8_t *q, uint16_t *s) {
+    (void)src; (void)t; (void)r; (void)nr; (void)K; (void)q; (void)s; return -1;
+}
+int  tripi_v2_dequant_rows_to_q8_f32s(const uint8_t *src, int t, const int32_t *r, int nr, int K, int8_t *q, float *s) {
+    (void)src; (void)t; (void)r; (void)nr; (void)K; (void)q; (void)s; return -1;
+}
+void tripi_v2_dequant_rows_f32(const uint8_t *src, int t, const int32_t *r, int nr, int K, float *out) {
+    (void)src; (void)t; (void)r; (void)nr; (void)K; (void)out;
+}
+bool tripi_pixel_is_model_path(const char *path) { (void)path; return false; }
+bool tripi_eng_gguf_has_loopres_tensors(const TriPiGguf *g) { (void)g; return false; }
+
+TriPiV2DenseCtx *tripi_v2_dense_ctx_create(void) {
+    TriPiV2DenseCtx *c = (TriPiV2DenseCtx *)calloc(1, sizeof(*c));
+    if (c) c->id = atomic_fetch_add(&g_next_mock_ctx_id, 1);
+    return c;
+}
+TriPiV2DenseCtx *tripi_v2_dense_ctx_bind(TriPiV2DenseCtx *ctx) {
+    TriPiV2DenseCtx *prev = g_tls_mock_dense;
+    g_tls_mock_dense = ctx;
+    return prev;
+}
+void tripi_v2_dense_ctx_destroy(TriPiV2DenseCtx *ctx) {
+    if (!ctx) return;
+    TriPiV2DenseCtx *prev = tripi_v2_dense_ctx_bind(ctx);
+    atomic_store(&ctx->freed, 1);
+    tripi_v2_dense_ctx_bind(prev == ctx ? NULL : prev);
+    free(ctx);
+}
+void tripi_v2_dense_free(void) {}
+void tripi_v2_dense_reset_kv(void) {
+    if (g_tls_mock_dense) {
+        g_tls_mock_dense->kv_hash = g_tls_mock_dense->bias;
+        g_tls_mock_dense->pos     = 0;
+    }
+}
+int32_t tripi_v2_dense_prefill(const int32_t *ids, int n, int pos0, float *out_h_opt, int do_head) {
+    TriPiV2DenseCtx *c = g_tls_mock_dense;
+    if (!c || !ids || n <= 0) return -1;
+    if (pos0 == 0) c->kv_hash = c->bias;
+    int32_t h = c->kv_hash;
+    for (int i = 0; i < n; i++) h = (h * 11 + ids[i] + (pos0 + i + 1) * 3) & 31;
+    c->kv_hash = h;
+    c->pos     = pos0 + n;
+    if (out_h_opt) out_h_opt[0] = (float)h;
+    return do_head ? ((h + 5) & 31) : -1;
+}
+int32_t tripi_v2_dense_step(int32_t tok, int pos, float *out_h_opt, int head_r0, int head_r1, float *out_best_val) {
+    (void)head_r0; (void)head_r1; (void)out_best_val;
+    TriPiV2DenseCtx *c = g_tls_mock_dense;
+    if (!c) return -1;
+    int32_t h = (c->kv_hash * 5 + tok + (pos + 1) * 7) & 31;
+    c->kv_hash = h;
+    c->pos     = pos + 1;
+    if (out_h_opt) out_h_opt[0] = (float)h;
+    return (h + 3) & 31;
+}
+
+TriPiV2MoeCtx *tripi_v2_moe_ctx_create(void) {
+    TriPiV2MoeCtx *c = (TriPiV2MoeCtx *)calloc(1, sizeof(*c));
+    if (c) {
+        c->id   = atomic_fetch_add(&g_next_mock_ctx_id, 1);
+        c->bias = atomic_fetch_add(&g_mock_moe_bias_next, 7);
+    }
+    return c;
+}
+TriPiV2MoeCtx *tripi_v2_moe_ctx_bind(TriPiV2MoeCtx *ctx) {
+    TriPiV2MoeCtx *prev = g_tls_mock_moe;
+    g_tls_mock_moe = ctx;
+    return prev;
+}
+void tripi_v2_moe_ctx_destroy(TriPiV2MoeCtx *ctx) {
+    if (!ctx) return;
+    TriPiV2MoeCtx *prev = tripi_v2_moe_ctx_bind(ctx);
+    atomic_store(&ctx->freed, 1);
+    atomic_store(&ctx->destroyed, 1);
+    tripi_v2_moe_ctx_bind(prev == ctx ? NULL : prev);
+    free(ctx);
+}
+void tripi_v2_moe_free(void) {}
+void tripi_v2_moe_mtp_free(void) {}
+void tripi_v2_moe_clear_error(void) {}
+int  tripi_v2_moe_get_last_error(void) { return 0; }
+void tripi_v2_moe_reset_kv(void) {
+    if (g_tls_mock_moe) {
+        g_tls_mock_moe->kv_hash = g_tls_mock_moe->bias;
+        g_tls_mock_moe->pos     = 0;
+    }
+}
+void tripi_v2_moe_slot_free_all(void) {
+    if (g_tls_mock_moe) {
+        atomic_fetch_add(&g_tls_mock_moe->slot_frees, 1);
+    }
+}
+int32_t tripi_v2_moe_prefill(const int32_t *ids, int n, int pos0, float *out_h_opt, int do_head) {
+    TriPiV2MoeCtx *c = g_tls_mock_moe;
+    if (!c || !ids || n <= 0) return -1;
+    if (pos0 == 0) c->kv_hash = c->bias;
+    int32_t h = c->kv_hash;
+    for (int i = 0; i < n; i++) h = (h * 13 + ids[i] + (pos0 + i + 1) * 5) & 31;
+    c->kv_hash = h;
+    c->pos     = pos0 + n;
+    if (out_h_opt) out_h_opt[0] = (float)h;
+    return do_head ? ((h + 7) & 31) : -1;
+}
+int32_t tripi_v2_moe_step(int32_t tok, int pos, float *out_h_opt, int head_r0, int head_r1, float *out_best_val) {
+    (void)head_r0; (void)head_r1; (void)out_best_val;
+    TriPiV2MoeCtx *c = g_tls_mock_moe;
+    if (!c) return -1;
+    int32_t h = (c->kv_hash * 7 + tok + (pos + 1) * 9) & 31;
+    c->kv_hash = h;
+    c->pos     = pos + 1;
+    if (out_h_opt) out_h_opt[0] = (float)h;
+    return (h + 1) & 31;
+}
+void tripi_v2_moe_set_gpu_shexp(TriPiGpuShexpSubmitFn submit_fn, TriPiGpuShexpWaitAddFn wait_add_fn, int min_m, int max_m) {
+    (void)submit_fn; (void)wait_add_fn; (void)min_m; (void)max_m;
+}
+
+TriPiV2Q4Ctx *tripi_v2_q4_ctx_create(void) {
+    TriPiV2Q4Ctx *c = (TriPiV2Q4Ctx *)calloc(1, sizeof(*c));
+    if (c) c->id = atomic_fetch_add(&g_next_mock_ctx_id, 1);
+    return c;
+}
+TriPiV2Q4Ctx *tripi_v2_q4_ctx_bind(TriPiV2Q4Ctx *ctx) {
+    TriPiV2Q4Ctx *prev = g_tls_mock_q4;
+    g_tls_mock_q4 = ctx;
+    return prev;
+}
+void tripi_v2_q4_ctx_destroy(TriPiV2Q4Ctx *ctx) {
+    if (!ctx) return;
+    TriPiV2Q4Ctx *prev = tripi_v2_q4_ctx_bind(ctx);
+    atomic_store(&ctx->freed, 1);
+    tripi_v2_q4_ctx_bind(prev == ctx ? NULL : prev);
+    free(ctx);
+}
+void tripi_v2_q4_free(void) {}
+void tripi_v2_q4_slot_free_all(void) {
+    if (g_tls_mock_q4) atomic_fetch_add(&g_tls_mock_q4->slot_frees, 1);
+}
+void tripi_v2_q4_set_gpu_shexp(TriPiGpuShexpSubmitFn submit_fn, TriPiGpuShexpWaitAddFn wait_add_fn, int min_m, int max_m) {
+    (void)submit_fn; (void)wait_add_fn; (void)min_m; (void)max_m;
+}
+
+void tripi_solospec_detach(void) { atomic_fetch_add(&g_solospec_detaches, 1); }
+void tripi_solospec_close(TriPiSoloSpecAdapter *ss) { (void)ss; }
+TriPiDrafter *tripi_drafter_open(const char *path, const TriPiGguf *g, const TriPiTokenizer *tok,
+                                 const char *spv, int tmax, int u1, int u2, int hv,
+                                 char *err, size_t err_cap) {
+    (void)path; (void)g; (void)tok; (void)spv; (void)tmax; (void)u1; (void)u2; (void)hv;
+    atomic_fetch_add(&g_drafter_open_calls, 1);
+    if (err && err_cap) snprintf(err, err_cap, "mock drafter unavailable");
+    return NULL;
+}
+void tripi_drafter_close(TriPiDrafter *dr) { (void)dr; }
+TriPiZayaHeads *tripi_zaya_heads_open(const char *path, const TriPiTokenizer *tok, int vocab, int H,
+                                      int qfmt, int hv, char *err, size_t err_cap) {
+    (void)path; (void)tok; (void)vocab; (void)H; (void)qfmt; (void)hv;
+    atomic_fetch_add(&g_zaya_open_calls, 1);
+    if (err && err_cap) snprintf(err, err_cap, "mock zaya heads unavailable");
+    return NULL;
+}
+void tripi_zaya_heads_close(TriPiZayaHeads *zh) { (void)zh; }
+void tripi_lora_close(TriPiLoraAdapter *ad) { (void)ad; }
+void tripi_pack_cache_close(TriPiPackCache *pc) { (void)pc; }
+TriPiPackCache *tripi_pack_cache_open(const char *fp, const char *kind, const TriPiPackItemDesc *d, uint32_t n) {
+    (void)fp; (void)kind; (void)d; (void)n; return NULL;
+}
+double tripi_pack_cache_madvise_ms(const TriPiPackCache *pc) { (void)pc; return 0.0; }
+const uint8_t *tripi_pack_cache_ptr(const TriPiPackCache *pc, uint32_t i) { (void)pc; (void)i; return NULL; }
+int tripi_pack_cache_save(const char *fp, const char *kind, const TriPiPackItemDesc *d, const uint8_t *const *p, uint32_t n) {
+    (void)fp; (void)kind; (void)d; (void)p; (void)n; return -1;
+}
+
+int tripi_npu_g4_validate_file_v4(const char *dir, const char *name, TriPiG4BundleHeaderV4 *out, char *err, size_t cap) {
+    (void)dir; (void)name; (void)out;
+    atomic_fetch_add(&g_npu_probe_calls, 1);
+    if (err && cap) snprintf(err, cap, "mock g4 bundle absent");
+    return -1;
+}
+int tripi_npu_dense_validate_dir(const char *dir, TriPiDenseBundleHeader *out, char *err, size_t cap) {
+    (void)dir; (void)out;
+    atomic_fetch_add(&g_npu_probe_calls, 1);
+    if (err && cap) snprintf(err, cap, "mock dense27b bundle absent");
+    return -1;
+}
+int tripi_npu_validate_dir(const char *dir, TriPiNpuBundleHeader *out, char *err, size_t cap) {
+    (void)dir; (void)out;
+    atomic_fetch_add(&g_npu_probe_calls, 1);
+    if (err && cap) snprintf(err, cap, "mock moe bundle absent");
+    return -1;
+}
+TriPiNpuMoe *tripi_npu_moe_open(const char *dir, int split_e) {
+    (void)dir; (void)split_e;
+    atomic_fetch_add(&g_npu_probe_calls, 1);
+    return NULL;
+}
+void tripi_npu_moe_close(TriPiNpuMoe *npu) { (void)npu; }
+int  tripi_npu_moe_is_quarantined(const TriPiNpuMoe *npu) { (void)npu; return 0; }
+void tripi_npu_moe_info(const TriPiNpuMoe *npu, TriPiNpuMoeInfo *out) { (void)npu; if (out) memset(out, 0, sizeof(*out)); }
+void tripi_npu_moe_stats(const TriPiNpuMoe *npu, TriPiNpuMoeStats *out) { (void)npu; if (out) memset(out, 0, sizeof(*out)); }
+TriPiDense27BRunner *tripi_dense27b_open(const char *dir, const TriPiGguf *g, int nl, int H, int FF, int c, char *err, size_t cap) {
+    (void)dir; (void)g; (void)nl; (void)H; (void)FF; (void)c;
+    atomic_fetch_add(&g_npu_probe_calls, 1);
+    if (err && cap) snprintf(err, cap, "mock dense27b open fail");
+    return NULL;
+}
+void tripi_dense27b_close(TriPiDense27BRunner *r) { (void)r; }
+int  tripi_dense27b_is_quarantined(const TriPiDense27BRunner *r) { (void)r; return 0; }
+void tripi_dense27b_info(const TriPiDense27BRunner *r, TriPiNpuDenseInfo *out) { (void)r; if (out) memset(out, 0, sizeof(*out)); }
+TriPiGemma4Runner *tripi_gemma4_open(const char *dir, const TriPiGguf *g, const char *spv, bool allow_split, char *err, size_t cap) {
+    (void)dir; (void)g; (void)spv; (void)allow_split;
+    atomic_fetch_add(&g_gemma4_open_calls, 1);
+    if (err && cap) snprintf(err, cap, "mock gemma4 open fail");
+    return NULL;
+}
+void tripi_gemma4_close(TriPiGemma4Runner *r) { (void)r; }
+
+int tripi_eng_load_dense_gqa(TriPiEngine *eng) {
+    atomic_fetch_add(&g_load_calls, 1);
+    if (atomic_exchange(&g_fail_next_load, 0) != 0) return -1;
+    eng->v2_dense_ctx = tripi_v2_dense_ctx_create();
+    if (!eng->v2_dense_ctx) return -1;
+    eng->v2_dense_ctx->bias = 5;
+    eng->HC = 1;
+    eng->info.family = TRIPI_FAMILY_DENSE;
+    eng->info.nl = 1; eng->info.H = 16; eng->info.NH = 2; eng->info.NKV = 1;
+    eng->info.HD = 8; eng->info.FF = 32; eng->info.vocab = 32; eng->info.tmax = eng->cfg.tmax;
+    return 0;
+}
+
+int tripi_eng_load_moe_family(TriPiEngine *eng) {
+    atomic_fetch_add(&g_load_calls, 1);
+    if (atomic_exchange(&g_fail_next_load, 0) != 0) return -1;
+    eng->v2_moe_ctx = tripi_v2_moe_ctx_create();
+    if (!eng->v2_moe_ctx) return -1;
+    eng->HC = 1;
+    eng->info.family = TRIPI_FAMILY_MOE;
+    eng->info.nl = 1; eng->info.H = 32; eng->info.NH = 2; eng->info.NKV = 1;
+    eng->info.HD = 16; eng->info.NE = (int)tripi_gguf_arch_i64(eng->gguf, "expert_count", 0);
+    eng->info.TOPK = (int)tripi_gguf_arch_i64(eng->gguf, "expert_used_count", 0);
+    eng->info.FF = 64; eng->info.vocab = 32; eng->info.tmax = eng->cfg.tmax;
+    return 0;
+}
+
+/* ============================================================================
+ * Minimal GGUF v3 Fixture Writer (llama / qwen3moe / qwen35 / gemma4)
+ * ============================================================================ */
+static void w_u32(FILE *f, uint32_t v) { fwrite(&v, 4, 1, f); }
+static void w_f32(FILE *f, float v)    { fwrite(&v, 4, 1, f); }
+static void w_u64(FILE *f, uint64_t v) { fwrite(&v, 8, 1, f); }
+static void w_str(FILE *f, const char *s) {
+    uint64_t l = (uint64_t)strlen(s);
+    w_u64(f, l);
+    if (l > 0) fwrite(s, 1, (size_t)l, f);
+}
+static void w_kv_str(FILE *f, const char *k, const char *v) {
+    w_str(f, k); w_u32(f, TRIPI_GGUF_TYPE_STRING); w_str(f, v);
+}
+static void w_kv_u32(FILE *f, const char *k, uint32_t v) {
+    w_str(f, k); w_u32(f, TRIPI_GGUF_TYPE_UINT32); w_u32(f, v);
+}
+static void w_kv_f32(FILE *f, const char *k, float v) {
+    w_str(f, k); w_u32(f, TRIPI_GGUF_TYPE_FLOAT32); w_f32(f, v);
+}
+static void w_kv_str_arr(FILE *f, const char *k, const char *const *vals, uint64_t n) {
+    w_str(f, k); w_u32(f, TRIPI_GGUF_TYPE_ARRAY); w_u32(f, TRIPI_GGUF_TYPE_STRING); w_u64(f, n);
+    for (uint64_t i = 0; i < n; i++) w_str(f, vals[i]);
+}
+static void w_kv_f32_arr(FILE *f, const char *k, const float *vals, uint64_t n) {
+    w_str(f, k); w_u32(f, TRIPI_GGUF_TYPE_ARRAY); w_u32(f, TRIPI_GGUF_TYPE_FLOAT32); w_u64(f, n);
+    for (uint64_t i = 0; i < n; i++) w_f32(f, vals[i]);
+}
+
+typedef struct {
+    char     name[96];
+    uint32_t ndims;
+    uint64_t dims[2];
+    int32_t  ggml_type;
+    size_t   nbytes;
+    uint64_t offset;
+} FixTensor;
+
+static void ft_add(FixTensor *arr, int *n, const char *name, uint32_t nd, uint64_t d0, uint64_t d1) {
+    FixTensor *t = &arr[(*n)++];
+    memset(t, 0, sizeof(*t));
+    snprintf(t->name, sizeof(t->name), "%s", name);
+    t->ndims = nd; t->dims[0] = d0; t->dims[1] = d1;
+    t->ggml_type = 0; /* F32 */
+    t->nbytes = (size_t)(d0 * (nd >= 2 ? d1 : 1u) * 4u);
+}
+
+static int write_fixture_gguf(const char *path, const char *arch, uint32_t H, uint32_t NH,
+                              uint32_t NKV, uint32_t HD, uint32_t FF, uint32_t ne, uint32_t topk,
+                              bool dense_blk_tensors) {
+    static const char *const VOCAB[32] = {
+        "<unk>","<s>","</s>","a","b","c","d","e","f","g","h","i","j","k","l","m",
+        "n","o","p","q","r","s","t","u","v","w","x","y","z","0","1","2"
+    };
+    float scores[32];
+    for (int i = 0; i < 32; i++) scores[i] = 0.0f;
+
+    FixTensor ts[24];
+    int nt = 0;
+    ft_add(ts, &nt, "token_embd.weight", 2, H, 32);
+    ft_add(ts, &nt, "output_norm.weight", 1, H, 1);
+    ft_add(ts, &nt, "output.weight", 2, H, 32);
+    if (dense_blk_tensors) {
+        uint64_t qd = (uint64_t)NH * HD, kvd = (uint64_t)NKV * HD;
+        ft_add(ts, &nt, "blk.0.attn_norm.weight", 1, H, 1);
+        ft_add(ts, &nt, "blk.0.ffn_norm.weight", 1, H, 1);
+        ft_add(ts, &nt, "blk.0.attn_q.weight", 2, H, qd);
+        ft_add(ts, &nt, "blk.0.attn_k.weight", 2, H, kvd);
+        ft_add(ts, &nt, "blk.0.attn_v.weight", 2, H, kvd);
+        ft_add(ts, &nt, "blk.0.attn_output.weight", 2, qd, H);
+        ft_add(ts, &nt, "blk.0.ffn_gate.weight", 2, H, FF);
+        ft_add(ts, &nt, "blk.0.ffn_up.weight", 2, H, FF);
+        ft_add(ts, &nt, "blk.0.ffn_down.weight", 2, FF, H);
+    }
+
+    uint64_t off = 0;
+    for (int i = 0; i < nt; i++) {
+        off = (off + 31u) & ~31ULL;
+        ts[i].offset = off;
+        off += ts[i].nbytes;
+    }
+
+    uint64_t n_kv = 13 + (ne > 0 ? 2 : 0);
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    fwrite("GGUF", 1, 4, f);
+    w_u32(f, 3u);
+    w_u64(f, (uint64_t)nt);
+    w_u64(f, n_kv);
+
+    char k[128];
+    w_kv_str(f, "general.architecture", arch);
+    snprintf(k, sizeof(k), "%s.block_count", arch);                   w_kv_u32(f, k, 1u);
+    snprintf(k, sizeof(k), "%s.embedding_length", arch);              w_kv_u32(f, k, H);
+    snprintf(k, sizeof(k), "%s.attention.head_count", arch);          w_kv_u32(f, k, NH);
+    snprintf(k, sizeof(k), "%s.attention.head_count_kv", arch);       w_kv_u32(f, k, NKV);
+    snprintf(k, sizeof(k), "%s.attention.key_length", arch);          w_kv_u32(f, k, HD);
+    snprintf(k, sizeof(k), "%s.feed_forward_length", arch);           w_kv_u32(f, k, FF);
+    snprintf(k, sizeof(k), "%s.attention.layer_norm_rms_epsilon", arch); w_kv_f32(f, k, 1e-5f);
+    snprintf(k, sizeof(k), "%s.rope.freq_base", arch);                w_kv_f32(f, k, 10000.0f);
+    if (ne > 0) {
+        snprintf(k, sizeof(k), "%s.expert_count", arch);              w_kv_u32(f, k, ne);
+        snprintf(k, sizeof(k), "%s.expert_used_count", arch);         w_kv_u32(f, k, topk);
+    }
+    w_kv_str(f, "tokenizer.ggml.model", "llama");
+    w_kv_str_arr(f, "tokenizer.ggml.tokens", VOCAB, 32);
+    w_kv_f32_arr(f, "tokenizer.ggml.scores", scores, 32);
+    w_kv_u32(f, "tokenizer.ggml.bos_token_id", 1u);
+
+    for (int i = 0; i < nt; i++) {
+        w_str(f, ts[i].name);
+        w_u32(f, ts[i].ndims);
+        for (uint32_t d = 0; d < ts[i].ndims; d++) w_u64(f, ts[i].dims[d]);
+        w_u32(f, (uint32_t)ts[i].ggml_type);
+        w_u64(f, ts[i].offset);
+    }
+    long cur = ftell(f);
+    long pad = ((cur + 31L) & ~31L) - cur;
+    for (long p = 0; p < pad; p++) fputc(0, f);
+    uint8_t *zeros = (uint8_t *)calloc(1, (size_t)off);
+    if (!zeros) { fclose(f); return -1; }
+    fwrite(zeros, 1, (size_t)off, f);
+    free(zeros);
+    fclose(f);
+    return 0;
+}
+
+/* ============================================================================
+ * Part 1: Original R1 Synthetic Multi-Instance + Spec Prior + R4b Binding Tests
+ * ============================================================================ */
 #define MI_H     8
 #define MI_VOCAB 64
 
@@ -32,9 +480,9 @@ typedef struct {
     int32_t pos;
     int     resets;
     int     destroys;
-    int     *destroy_order_log;
-    int     *destroy_order_idx;
-    int      id;
+    int    *destroy_order_log;
+    int    *destroy_order_idx;
+    int     id;
 } MiInstance;
 
 static void mi_destroy(void *ctx) {
@@ -95,7 +543,7 @@ static bool match_mi_dense(const TriPiArchProbe *p) {
 
 static const TriPiArchDescriptor g_mi_dense_desc = {
     .name              = "mi-dense",
-    .family            = TRIPI_FAMILY_DENSE, /* Same built-in family! */
+    .family            = TRIPI_FAMILY_DENSE,
     .caps              = TRIPI_CAP_PREFILL | TRIPI_CAP_STEP | TRIPI_CAP_SYNTHETIC,
     .supported_kv_mask = TRIPI_KV_FMT_F16 | TRIPI_KV_FMT_Q8_0,
     .default_kv_type   = 0,
@@ -155,6 +603,8 @@ typedef struct {
     int            n_steps;
     const int32_t *expected;
     int            iters;
+    _Atomic int   *started_flag;
+    _Atomic int   *stop_flag;
     int            rc;
 } ThreadArg;
 
@@ -162,6 +612,7 @@ static void *worker_thread_fn(void *arg) {
     ThreadArg *a = (ThreadArg *)arg;
     a->rc = 0;
     for (int it = 0; it < a->iters; it++) {
+        if (it == 1 && a->started_flag) atomic_store(a->started_flag, 1);
         tripi_engine_reset(a->eng);
         int32_t tok = -1;
         if (tripi_engine_prefill_ex(a->eng, a->prompt, a->n_prompt, 0, true, NULL, &tok) != 0 ||
@@ -178,6 +629,7 @@ static void *worker_thread_fn(void *arg) {
             }
             tok = nt;
         }
+        if (a->stop_flag && atomic_load(a->stop_flag) && it >= 25) break;
     }
     return NULL;
 }
@@ -189,7 +641,6 @@ static int test_interleave_and_destroy_orders(void) {
     CHECK(run_solo_reference(3, promptA, 3, 6, refA) == 0, "solo ref A");
     CHECK(run_solo_reference(17, promptB, 4, 6, refB) == 0, "solo ref B");
 
-    /* Pass 1: destroy A then B; Pass 2: destroy B then A */
     for (int order = 0; order < 2; order++) {
         int dlog[2] = { -1, -1 };
         int didx = 0;
@@ -198,14 +649,12 @@ static int test_interleave_and_destroy_orders(void) {
         TriPiEngine *engB = make_mi_engine(&stB, 2, 17, dlog, &didx);
         CHECK(engA != NULL && engB != NULL, "same-family simultaneous create (order=%d)", order);
 
-        /* Interleaved prefill */
         int32_t tokA = -1, tokB = -1;
         CHECK(tripi_engine_prefill_ex(engA, promptA, 3, 0, true, NULL, &tokA) == 0 && tokA == refA[0],
               "interleaved prefill A");
         CHECK(tripi_engine_prefill_ex(engB, promptB, 4, 0, true, NULL, &tokB) == 0 && tokB == refB[0],
               "interleaved prefill B");
 
-        /* Interleaved decode steps 0..2 */
         for (int s = 0; s < 3; s++) {
             int32_t nA = -1, nB = -1;
             CHECK(tripi_engine_step_ex(engA, tokA, 3 + s, NULL, &nA) == 0 && nA == refA[1 + s],
@@ -216,7 +665,6 @@ static int test_interleave_and_destroy_orders(void) {
             tokB = nB;
         }
 
-        /* Reset A ONLY: B must continue steps 3..5 unaffected while A restarts from 0! */
         tripi_engine_reset(engA);
         CHECK(stA.resets == 1 && stB.resets == 0, "independent reset counts");
         CHECK(tripi_engine_prefill_ex(engA, promptA, 3, 0, true, NULL, &tokA) == 0 && tokA == refA[0],
@@ -231,7 +679,6 @@ static int test_interleave_and_destroy_orders(void) {
             tokB = nB;
         }
 
-        /* Destroy in both orders */
         if (order == 0) {
             tripi_engine_destroy(engA);
             tripi_engine_destroy(engB);
@@ -244,15 +691,14 @@ static int test_interleave_and_destroy_orders(void) {
         CHECK(stA.destroys == 1 && stB.destroys == 1, "both destroyed exactly once");
     }
 
-    /* Concurrent threads running two same-family engines simultaneously (TSan check) */
     {
         MiInstance stA, stB;
         TriPiEngine *engA = make_mi_engine(&stA, 10, 3, NULL, NULL);
         TriPiEngine *engB = make_mi_engine(&stB, 20, 17, NULL, NULL);
         CHECK(engA != NULL && engB != NULL, "concurrent create");
 
-        ThreadArg argA = { engA, promptA, 3, 6, refA, 200, 0 };
-        ThreadArg argB = { engB, promptB, 4, 6, refB, 200, 0 };
+        ThreadArg argA = { engA, promptA, 3, 6, refA, 200, NULL, NULL, 0 };
+        ThreadArg argB = { engB, promptB, 4, 6, refB, 200, NULL, NULL, 0 };
         pthread_t tA, tB;
         CHECK(pthread_create(&tA, NULL, worker_thread_fn, &argA) == 0, "spawn tA");
         CHECK(pthread_create(&tB, NULL, worker_thread_fn, &argB) == 0, "spawn tB");
@@ -263,7 +709,6 @@ static int test_interleave_and_destroy_orders(void) {
         tripi_engine_destroy(engB);
         tripi_engine_destroy(engA);
     }
-
     return 0;
 }
 
@@ -331,11 +776,11 @@ static void *prior_worker_fn(void *arg) {
             double ms;
             int tok, acc;
             if (a->high_accept) {
-                ms  = (k == 0) ? 10.0 : (12.0 + 2.0 * (double)k); /* k=3: 4/18=0.222 wins */
+                ms  = (k == 0) ? 10.0 : (12.0 + 2.0 * (double)k);
                 tok = k + 1;
                 acc = k;
             } else {
-                ms  = (k == 0) ? 10.0 : (16.0 + 4.0 * (double)k); /* a=0: k=0 (0.100) wins */
+                ms  = (k == 0) ? 10.0 : (16.0 + 4.0 * (double)k);
                 tok = 1;
                 acc = 0;
             }
@@ -378,17 +823,638 @@ static int test_concurrent_spec_prior_isolation(void) {
     return 0;
 }
 
+/* ============================================================================
+ * Part 2: S2 Engine Isolation, Device Lease, Teardown & Quarantine Suites
+ * ============================================================================ */
+
+typedef struct {
+    TriPiEngine *victim;
+    TriPiEngine *survivor;
+    bool         bind_survivor_on_destroyer;
+    int          rc;
+} ThirdThreadDestroyArg;
+
+static void *third_thread_destroy_fn(void *arg) {
+    ThirdThreadDestroyArg *a = (ThirdThreadDestroyArg *)arg;
+    a->rc = 0;
+    TriPiV2MoeCtx *surv_ctx = a->survivor ? a->survivor->v2_moe_ctx : NULL;
+    if (a->bind_survivor_on_destroyer && a->survivor) {
+        if (tripi_engine_bind_context(a->survivor) != 0) { a->rc = -1; return NULL; }
+        if (g_tls_mock_moe != surv_ctx) { a->rc = -2; return NULL; }
+    }
+    /* Explicit slot cleanup on victim from THIRD thread must NOT touch survivor's slots or TLS! */
+    tripi_engine_free_family_slots(a->victim);
+    if (a->bind_survivor_on_destroyer && surv_ctx) {
+        if (g_tls_mock_moe != surv_ctx) { a->rc = -3; return NULL; }
+        if (atomic_load(&surv_ctx->slot_frees) != 0) { a->rc = -4; return NULL; }
+    }
+    /* Destroy victim from THIRD thread: survivor's TLS binding on this thread must remain intact! */
+    tripi_engine_destroy(a->victim);
+    if (a->bind_survivor_on_destroyer && surv_ctx) {
+        if (g_tls_mock_moe != surv_ctx) { a->rc = -5; return NULL; }
+        tripi_engine_unbind_context(a->survivor);
+        if (g_tls_mock_moe != NULL) { a->rc = -6; return NULL; }
+    }
+    return NULL;
+}
+
+static int run_moe_reference(TriPiEngine *eng, const int32_t *prompt, int n_prompt,
+                             int n_steps, int32_t *out_toks) {
+    tripi_engine_reset(eng);
+    int32_t tok = -1;
+    CHECK(tripi_engine_prefill_ex(eng, prompt, n_prompt, 0, true, NULL, &tok) == 0, "moe ref prefill");
+    out_toks[0] = tok;
+    for (int s = 0; s < n_steps; s++) {
+        int32_t nt = -1;
+        CHECK(tripi_engine_step_ex(eng, tok, n_prompt + s, NULL, &nt) == 0, "moe ref step");
+        out_toks[1 + s] = nt;
+        tok = nt;
+    }
+    return 0;
+}
+
+/* S2 Scenario (1): Destroy Engine A from a THIRD thread while same-family Engine B continues
+ * producing bit-identical tokens (and verify tripi_engine_info has zero TLS side effect +
+ * tripi_engine_free_family_slots works from a third thread), then reverse (destroy B while A runs). */
+static int test_s2_third_thread_destroy_and_explicit_ctx(const char *moe_gguf) {
+    reset_mock_counters();
+    const int32_t promptA[3] = { 2, 5, 11 };
+    const int32_t promptB[4] = { 3, 9, 1, 7 };
+
+    for (int dir = 0; dir < 2; dir++) {
+        TriPiEngineConfig cfg;
+        tripi_engine_config_default(&cfg);
+        cfg.gguf_path       = moe_gguf;
+        cfg.npu_policy      = TRIPI_POLICY_OFF;
+        cfg.gpu_head_policy = TRIPI_POLICY_OFF;
+
+        TriPiEngine *engA = tripi_engine_create(&cfg);
+        TriPiEngine *engB = tripi_engine_create(&cfg);
+        CHECK(engA != NULL && engB != NULL, "S2(1) create two same-family MoE engines (dir=%d)", dir);
+        CHECK(engA->v2_moe_ctx != NULL && engB->v2_moe_ctx != NULL && engA->v2_moe_ctx != engB->v2_moe_ctx,
+              "distinct per-instance v2_moe_ctx");
+
+        int32_t refA[7], refB[7];
+        CHECK(run_moe_reference(engA, promptA, 3, 6, refA) == 0, "ref A");
+        CHECK(run_moe_reference(engB, promptB, 4, 6, refB) == 0, "ref B");
+
+        /* Prove tripi_engine_info() is pure read-only with ZERO TLS side effects */
+        CHECK(tripi_engine_bind_context(engB) == 0, "explicit bind engB");
+        CHECK(g_tls_mock_moe == engB->v2_moe_ctx, "engB bound on current thread");
+        TriPiEngineInfo infoA;
+        tripi_engine_info(engA, &infoA);
+        CHECK(g_tls_mock_moe == engB->v2_moe_ctx,
+              "tripi_engine_info(engA) must NOT overwrite current thread's binding to engB");
+        tripi_engine_unbind_context(engB);
+        CHECK(g_tls_mock_moe == NULL, "explicit unbind cleared engB");
+
+        TriPiEngine   *victim   = (dir == 0) ? engA : engB;
+        TriPiEngine   *survivor = (dir == 0) ? engB : engA;
+        const int32_t *surv_p   = (dir == 0) ? promptB : promptA;
+        int            surv_np  = (dir == 0) ? 4 : 3;
+        const int32_t *surv_ref = (dir == 0) ? refB : refA;
+
+        _Atomic int started = 0;
+        _Atomic int stop    = 0;
+        ThreadArg run_arg = { survivor, surv_p, surv_np, 6, surv_ref, 300, &started, &stop, 0 };
+        pthread_t runner_th, destroyer_th;
+        CHECK(pthread_create(&runner_th, NULL, worker_thread_fn, &run_arg) == 0, "spawn survivor runner");
+        while (!atomic_load(&started)) sched_yield();
+
+        /* Destroy victim from a THIRD thread while survivor runs continuously on runner_th */
+        ThirdThreadDestroyArg darg = { victim, survivor, true, 0 };
+        CHECK(pthread_create(&destroyer_th, NULL, third_thread_destroy_fn, &darg) == 0, "spawn 3rd-thread destroyer");
+        pthread_join(destroyer_th, NULL);
+        atomic_store(&stop, 1);
+        pthread_join(runner_th, NULL);
+
+        CHECK(darg.rc == 0, "3rd-thread slot-free & destroy failed (dir=%d rc=%d)", dir, darg.rc);
+        CHECK(run_arg.rc == 0, "survivor engine parity broke during 3rd-thread destroy (dir=%d rc=%d)", dir, run_arg.rc);
+        CHECK(atomic_load(&g_solospec_detaches) == 0, "must not call solospec_detach when victim owns no solospec");
+
+        /* Survivor still produces exact reference tokens even after victim is completely gone */
+        int32_t post_toks[7];
+        CHECK(run_moe_reference(survivor, surv_p, surv_np, 6, post_toks) == 0, "post-destroy survivor run");
+        CHECK(memcmp(post_toks, surv_ref, sizeof(post_toks)) == 0,
+              "survivor post-destroy tokens must match solo reference bit-for-bit (dir=%d)", dir);
+
+        tripi_engine_destroy(survivor);
+    }
+    return 0;
+}
+
+/* S2 Scenario (2): Failed load cleanup releases device leases cleanly (accel + CPU). */
+static int test_s2_failed_load_releases_leases(const char *dense_gguf) {
+    TriPiDevLeaseSnapshot snap;
+    tripi_dev_lease_snapshot(&snap);
+    CHECK(snap.active_accel_owners == 0 && snap.active_cpu_owners == 0, "pre-test lease clean");
+
+    /* 2a. Accelerated load failure releases accelerator lease cleanly */
+    reset_mock_counters();
+    atomic_store(&g_fail_next_load, 1);
+    TriPiEngineConfig cfg;
+    tripi_engine_config_default(&cfg);
+    cfg.gguf_path       = dense_gguf;
+    cfg.npu_policy      = TRIPI_POLICY_ON;
+    cfg.gpu_head_policy = TRIPI_POLICY_ON;
+    cfg.gpu_head_frac   = 0.25f;
+
+    TriPiEngine *failed_accel = tripi_engine_create(&cfg);
+    CHECK(failed_accel == NULL, "injected accel load failure must return NULL");
+    CHECK(atomic_load(&g_load_calls) == 1, "loader was reached once before failing");
+
+    tripi_dev_lease_snapshot(&snap);
+    CHECK(snap.active_accel_owners == 0 && snap.accel_owner_id == 0 &&
+          snap.active_accel_domains == 0 && snap.active_cpu_owners == 0,
+          "failed accel load must release reserved accelerator lease completely");
+
+    /* 2b. CPU-only load failure releases CPU lease cleanly */
+    atomic_store(&g_fail_next_load, 1);
+    cfg.npu_policy      = TRIPI_POLICY_OFF;
+    cfg.gpu_head_policy = TRIPI_POLICY_OFF;
+    cfg.gpu_head_frac   = 0.0f;
+    TriPiEngine *failed_cpu = tripi_engine_create(&cfg);
+    CHECK(failed_cpu == NULL, "injected CPU load failure must return NULL");
+    tripi_dev_lease_snapshot(&snap);
+    CHECK(snap.active_cpu_owners == 0 && snap.active_accel_owners == 0,
+          "failed CPU load must release CPU lease completely");
+
+    /* 2c. Immediate subsequent accelerated create succeeds */
+    cfg.npu_policy      = TRIPI_POLICY_ON;
+    cfg.gpu_head_policy = TRIPI_POLICY_OFF;
+    TriPiEngine *ok_eng = tripi_engine_create(&cfg);
+    CHECK(ok_eng != NULL, "subsequent accel create after failed-load unwind must succeed");
+    tripi_engine_destroy(ok_eng);
+    tripi_dev_lease_snapshot(&snap);
+    CHECK(snap.active_accel_owners == 0 && snap.active_cpu_owners == 0, "post-test lease clean");
+    return 0;
+}
+
+/* S2 Scenario (3): Conflicting accelerator acquisition & incompatible configs rejected BEFORE attach. */
+static int test_s2_conflict_and_preattach_rejection(const char *dense_gguf,
+                                                    const char *qwen35_gguf,
+                                                    const char *gemma4_gguf) {
+    reset_mock_counters();
+
+    /* Incompatible Gemma-4 config (npu_policy=OFF) rejected BEFORE touching cache or gemma4_open */
+    {
+        TriPiEngineConfig gcfg;
+        tripi_engine_config_default(&gcfg);
+        gcfg.gguf_path       = gemma4_gguf;
+        gcfg.npu_policy      = TRIPI_POLICY_OFF;
+        gcfg.gpu_head_policy = TRIPI_POLICY_OFF;
+        TriPiEngine *g_bad = tripi_engine_create(&gcfg);
+        CHECK(g_bad == NULL, "Gemma-4 with npu_policy=OFF must be rejected");
+        CHECK(atomic_load(&g_gemma4_open_calls) == 0 && atomic_load(&g_npu_probe_calls) == 0,
+              "Gemma-4 incompatible config must reject BEFORE attach/probe");
+    }
+
+    /* Engine 1 acquires single active accelerator slot */
+    TriPiEngineConfig cfg1;
+    tripi_engine_config_default(&cfg1);
+    cfg1.gguf_path       = dense_gguf;
+    cfg1.npu_policy      = TRIPI_POLICY_ON;
+    cfg1.gpu_head_policy = TRIPI_POLICY_OFF;
+    TriPiEngine *eng1 = tripi_engine_create(&cfg1);
+    CHECK(eng1 != NULL, "eng1 mandatory NPU lease create");
+
+    TriPiDevLeaseSnapshot snap;
+    tripi_dev_lease_snapshot(&snap);
+    CHECK(snap.active_accel_owners == 1 && (snap.active_accel_domains & TRIPI_LEASE_DEV_NPU) != 0u,
+          "eng1 holds process-wide accelerator lease");
+
+    /* Reset counters: conflicting engines must be rejected BEFORE calling any backend loader */
+    reset_mock_counters();
+    TriPiEngineConfig cfg_conflict_npu = cfg1;
+    CHECK(tripi_engine_create(&cfg_conflict_npu) == NULL,
+          "conflicting mandatory NPU engine must be rejected");
+    CHECK(atomic_load(&g_load_calls) == 0 && atomic_load(&g_npu_probe_calls) == 0,
+          "conflicting NPU acquisition rejected BEFORE attach (loads=%d probes=%d)",
+          atomic_load(&g_load_calls), atomic_load(&g_npu_probe_calls));
+
+    TriPiEngineConfig cfg_conflict_gpu;
+    tripi_engine_config_default(&cfg_conflict_gpu);
+    cfg_conflict_gpu.gguf_path       = dense_gguf;
+    cfg_conflict_gpu.npu_policy      = TRIPI_POLICY_OFF;
+    cfg_conflict_gpu.gpu_head_policy = TRIPI_POLICY_ON;
+    cfg_conflict_gpu.gpu_head_frac   = 0.25f;
+    CHECK(tripi_engine_create(&cfg_conflict_gpu) == NULL,
+          "conflicting mandatory GPU head engine must be rejected while accel slot occupied");
+    CHECK(atomic_load(&g_load_calls) == 0,
+          "conflicting GPU acquisition rejected BEFORE attach");
+
+    /* Concurrent CPU-only engine MUST succeed alongside active accelerated engine */
+    TriPiEngineConfig cfg_cpu;
+    tripi_engine_config_default(&cfg_cpu);
+    cfg_cpu.gguf_path       = dense_gguf;
+    cfg_cpu.npu_policy      = TRIPI_POLICY_OFF;
+    cfg_cpu.gpu_head_policy = TRIPI_POLICY_OFF;
+    TriPiEngine *eng_cpu = tripi_engine_create(&cfg_cpu);
+    CHECK(eng_cpu != NULL && eng_cpu->unreserved_cpu_only,
+          "CPU-only engine must co-reside safely alongside active accelerated engine");
+
+    /* Opportunistic AUTO engine (qwen35) must degrade cleanly to CPU-only with ZERO NPU probes */
+    reset_mock_counters();
+    TriPiEngineConfig cfg_auto;
+    tripi_engine_config_default(&cfg_auto);
+    cfg_auto.gguf_path       = qwen35_gguf;
+    cfg_auto.npu_policy      = TRIPI_POLICY_AUTO;
+    cfg_auto.gpu_head_policy = TRIPI_POLICY_OFF;
+    TriPiEngine *eng_auto = tripi_engine_create(&cfg_auto);
+    CHECK(eng_auto != NULL && eng_auto->unreserved_cpu_only,
+          "opportunistic AUTO engine degrades cleanly to unreserved CPU-only while accel busy");
+    CHECK(atomic_load(&g_npu_probe_calls) == 0,
+          "denied opportunistic engine must NOT probe NPU caches (got %d)",
+          atomic_load(&g_npu_probe_calls));
+
+    tripi_dev_lease_snapshot(&snap);
+    CHECK(snap.active_accel_owners == 1 && snap.active_cpu_owners == 2,
+          "expected 1 accel + 2 CPU co-resident owners (got accel=%u cpu=%u)",
+          snap.active_accel_owners, snap.active_cpu_owners);
+
+    tripi_engine_destroy(eng_auto);
+    tripi_engine_destroy(eng_cpu);
+    tripi_engine_destroy(eng1);
+    tripi_dev_lease_snapshot(&snap);
+    CHECK(snap.active_accel_owners == 0 && snap.active_cpu_owners == 0, "all leases released");
+    return 0;
+}
+
+typedef struct {
+    TriPiEngine *eng;
+    _Atomic int  done;
+} AsyncDestroyArg;
+
+static void *async_destroy_fn(void *arg) {
+    AsyncDestroyArg *a = (AsyncDestroyArg *)arg;
+    tripi_engine_destroy(a->eng);
+    atomic_store(&a->done, 1);
+    return NULL;
+}
+
+/* S2 Scenario (4): Clean teardown waits for in-flight jobs, handles deferred shared-bank
+ * teardown, and allows immediate clean reacquisition afterwards. */
+static int test_s2_clean_teardown_and_reacquire(const char *dense_gguf) {
+    /* 4a. Engine in-flight job drain + clean reacquire */
+    TriPiEngineConfig cfg;
+    tripi_engine_config_default(&cfg);
+    cfg.gguf_path       = dense_gguf;
+    cfg.npu_policy      = TRIPI_POLICY_ON;
+    cfg.gpu_head_policy = TRIPI_POLICY_ON;
+    cfg.gpu_head_frac   = 0.25f;
+
+    TriPiEngine *eng1 = tripi_engine_create(&cfg);
+    CHECK(eng1 != NULL && eng1->dev_lease.active, "eng1 accel create");
+    CHECK(tripi_dev_lease_job_begin(&eng1->dev_lease, TRIPI_LEASE_DEV_NPU) == TRIPI_DEV_LEASE_OK,
+          "begin in-flight NPU job");
+
+    AsyncDestroyArg da = { eng1, 0 };
+    pthread_t dth;
+    CHECK(pthread_create(&dth, NULL, async_destroy_fn, &da) == 0, "spawn async destroy");
+    usleep(25000);
+    /* Teardown must NOT complete or release lease while job is still in flight */
+    CHECK(atomic_load(&da.done) == 0, "destroy must wait for in-flight job to finish");
+    TriPiDevLeaseSnapshot snap;
+    tripi_dev_lease_snapshot(&snap);
+    CHECK(snap.active_accel_owners == 1 && snap.total_inflight_jobs == 1,
+          "lease remains held while job in flight");
+
+    /* Finishing the in-flight job unblocks teardown and releases lease cleanly */
+    CHECK(tripi_dev_lease_job_end(&eng1->dev_lease) == TRIPI_DEV_LEASE_OK, "end in-flight NPU job");
+    pthread_join(dth, NULL);
+    CHECK(atomic_load(&da.done) == 1, "destroy completed after in-flight job drained");
+
+    tripi_dev_lease_snapshot(&snap);
+    CHECK(snap.active_accel_owners == 0 && snap.total_inflight_jobs == 0,
+          "clean teardown released lease completely");
+
+    /* Immediate reacquisition MUST succeed */
+    TriPiEngine *eng2 = tripi_engine_create(&cfg);
+    CHECK(eng2 != NULL && eng2->dev_lease.active, "reacquisition after clean teardown succeeded");
+    tripi_engine_destroy(eng2);
+
+    /* 4b. Deferred Vulkan shared-bank teardown lifecycle on isolated registry */
+    TriPiDeviceLeaseRegistry reg;
+    CHECK(tripi_dev_lease_registry_init(&reg) == TRIPI_DEV_LEASE_OK, "init isolated reg");
+    TriPiDeviceLease l1, l2;
+    char err[256] = {0};
+    CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_GPU_HEAD | TRIPI_LEASE_DEV_GPU_SHARED,
+                                     "shb-owner", &l1, err, sizeof(err)) == TRIPI_DEV_LEASE_OK,
+          "acquire shared-bank lease");
+    uint64_t shb_tok = 0;
+    CHECK(tripi_dev_lease_shared_bank_acquire(&l1, &shb_tok) == TRIPI_DEV_LEASE_OK && shb_tok != 0,
+          "claim shared bank");
+    bool sd_now = true;
+    CHECK(tripi_dev_lease_request_vk_shutdown_in(&reg, &sd_now) == TRIPI_DEV_LEASE_OK && !sd_now,
+          "vk shutdown must be deferred while shared bank is active");
+    /* Premature lease release before shared-bank release must be refused */
+    CHECK(tripi_dev_lease_release_in(&l1) == TRIPI_DEV_LEASE_ERR_INFLIGHT,
+          "cannot release lease while shared bank still owned");
+    /* Conflicting engine cannot acquire during deferred teardown */
+    CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_NPU, "other", &l2, err, sizeof(err))
+          == TRIPI_DEV_LEASE_ERR_BUSY, "conflicting accel rejected while shared bank active");
+    /* Releasing shared bank triggers deferred vk shutdown */
+    bool run_deferred = false;
+    CHECK(tripi_dev_lease_shared_bank_release(&l1, shb_tok, &run_deferred) == TRIPI_DEV_LEASE_OK &&
+          run_deferred, "shared bank release must trigger deferred vk shutdown");
+    /* While vk_shutting_down is active, conflicting accel still rejected */
+    CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_NPU, "other", &l2, err, sizeof(err))
+          == TRIPI_DEV_LEASE_ERR_BUSY, "conflicting accel rejected during deferred vk shutdown");
+    tripi_dev_lease_finish_vk_shutdown_in(&reg);
+    CHECK(tripi_dev_lease_release_in(&l1) == TRIPI_DEV_LEASE_OK, "lease release after shb teardown");
+    CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_NPU, "next", &l2, err, sizeof(err))
+          == TRIPI_DEV_LEASE_OK, "reacquisition succeeds after deferred shb teardown finishes");
+    CHECK(tripi_dev_lease_release_in(&l2) == TRIPI_DEV_LEASE_OK, "release l2");
+    tripi_dev_lease_registry_destroy(&reg);
+    return 0;
+}
+
+/* S2 Scenario (6): Unreserved CPU model suppresses env overrides & positive GPU fractions. */
+static int test_s2_unreserved_cpu_suppresses_overrides(const char *moe_gguf, const char *qwen35_gguf) {
+    setenv("TRIPI_GPU_SHARED", "1", 1);
+    setenv("TRIPI_PLACEMENT_POLICY", "auto", 1);
+    setenv("TRIPI_PLACEMENT_AUTOTUNE", "1", 1);
+    setenv("TRIPI_ZAYA_SF", "1", 1);
+
+    const char *fixtures[2] = { moe_gguf, qwen35_gguf };
+    for (int i = 0; i < 2; i++) {
+        reset_mock_counters();
+        TriPiEngineConfig cfg;
+        tripi_engine_config_default(&cfg);
+        cfg.gguf_path         = fixtures[i];
+        cfg.npu_policy        = TRIPI_POLICY_OFF;
+        cfg.gpu_head_policy   = TRIPI_POLICY_OFF;
+        cfg.gpu_shared_policy = TRIPI_POLICY_OFF;
+        cfg.gpu_head_frac     = 0.50f;             /* Positive GPU fraction with OFF policy! */
+        cfg.eager_npu         = 1;                 /* Eager NPU flag with OFF policy! */
+        cfg.npu_cache_dir     = "/tmp/fake_npu_cache";
+        cfg.drafter_path      = "/tmp/fake_drafter";
+
+        TriPiEngine *eng = tripi_engine_create(&cfg);
+        CHECK(eng != NULL, "unreserved CPU engine create (i=%d)", i);
+        TriPiEngineInfo info;
+        tripi_engine_info(eng, &info);
+
+        CHECK(eng->unreserved_cpu_only, "unreserved_cpu_only must be true (i=%d)", i);
+        CHECK(eng->reserved_dev_mask == TRIPI_LEASE_DEV_CPU, "reserved mask CPU-only (i=%d)", i);
+        CHECK(eng->cfg.gpu_head_frac == 0.0f, "positive gpu_head_frac suppressed to 0.0 (i=%d)", i);
+        CHECK(!eng->plan.gpu_head_enabled && eng->plan.gpu_head_frac == 0.0f,
+              "plan GPU head disabled (i=%d)", i);
+        CHECK(!eng->plan.npu_enabled && !eng->plan.npu_available && !eng->plan.npu_lazy,
+              "plan NPU disabled (i=%d)", i);
+        CHECK(!info.has_npu && !info.has_gpu_head && !info.has_gpu_shared &&
+              !info.has_drafter && !info.has_zaya_heads,
+              "all hardware/aux flags must remain false (i=%d)", i);
+        CHECK(atomic_load(&g_npu_probe_calls) == 0 &&
+              atomic_load(&g_drafter_open_calls) == 0 &&
+              atomic_load(&g_zaya_open_calls) == 0,
+              "zero NPU/cache/drafter/zaya probes on unreserved CPU model (i=%d)", i);
+
+        /* Direct backend helpers must ALSO refuse to attach or probe on unreserved CPU engine */
+        char ddir[1024] = {0};
+        CHECK(!tripi_eng_discover_dense27b_cache(eng, ddir), "discover_dense27b_cache suppressed");
+        CHECK(!tripi_eng_discover_gemma4_cache(eng, ddir), "discover_gemma4_cache suppressed");
+        CHECK(!tripi_eng_try_lazy_dense27b_init(eng), "lazy dense27b suppressed");
+        CHECK(!tripi_eng_try_lazy_npu_init(eng), "lazy npu suppressed");
+        CHECK(tripi_eng_init_gpu_shared(eng) == 0 && !eng->info.has_gpu_shared, "gpu_shared suppressed");
+        CHECK(atomic_load(&g_npu_probe_calls) == 0, "still zero NPU probes after direct helper calls");
+
+        tripi_engine_destroy(eng);
+    }
+
+    unsetenv("TRIPI_GPU_SHARED");
+    unsetenv("TRIPI_PLACEMENT_POLICY");
+    unsetenv("TRIPI_PLACEMENT_AUTOTUNE");
+    unsetenv("TRIPI_ZAYA_SF");
+    return 0;
+}
+
+/* S2 Hardened TLS Context Ownership & UAF-Safe Cross-Thread Destruction Tests */
+static _Thread_local void *g_tls_test_raw = NULL;
+static void *test_raw_bind(void *p) {
+    void *prev = g_tls_test_raw;
+    g_tls_test_raw = p;
+    return prev;
+}
+
+typedef struct {
+    TriPiCtxBindGuard *guard;
+    int                leave_rc;
+} WrongThreadLeaveArg;
+
+static void *wrong_thread_leave_fn(void *arg) {
+    WrongThreadLeaveArg *a = (WrongThreadLeaveArg *)arg;
+    a->leave_rc = tripi_ctx_bind_leave(a->guard);
+    return NULL;
+}
+
+static void *destroy_bound_ctx_fn(void *arg) {
+    TriPiBoundCtx *h = (TriPiBoundCtx *)arg;
+    (void)tripi_ctx_handle_mark_destroying(h);
+    (void)tripi_ctx_handle_destroy(h);
+    return NULL;
+}
+
+static int test_s2_ctx_ownership_and_uaf_safety(void) {
+    int dummyA = 1, dummyB = 2;
+    TriPiBoundCtx *hA = (TriPiBoundCtx *)calloc(1, sizeof(*hA));
+    TriPiBoundCtx *hB = (TriPiBoundCtx *)calloc(1, sizeof(*hB));
+    CHECK(hA && hB, "alloc bound ctxs");
+    CHECK(tripi_ctx_handle_init(hA, TRIPI_CTX_V2_MOE, &dummyA, test_raw_bind) == 0, "init hA");
+    CHECK(tripi_ctx_handle_init(hB, TRIPI_CTX_V2_MOE, &dummyB, test_raw_bind) == 0, "init hB");
+
+    /* Scoped enter + wrong-thread leave rejection (-EPERM) + busy destroy rejection (-EBUSY) */
+    TriPiCtxBindGuard gA;
+    CHECK(tripi_ctx_bind_enter(hA, &gA) == 0, "enter hA");
+    CHECK(tripi_ctx_is_bound_on_current_thread(hA) && g_tls_test_raw == &dummyA, "hA bound");
+    CHECK(tripi_ctx_active_binds(hA) == 1, "active_binds == 1");
+
+    WrongThreadLeaveArg wla = { &gA, 0 };
+    pthread_t wth;
+    CHECK(pthread_create(&wth, NULL, wrong_thread_leave_fn, &wla) == 0, "spawn wrong-thread leave");
+    pthread_join(wth, NULL);
+    CHECK(wla.leave_rc == -EPERM, "cross-thread bind_leave must return -EPERM (got %d)", wla.leave_rc);
+    CHECK(tripi_ctx_active_binds(hA) == 1 && gA.active, "wrong-thread leave did not corrupt guard");
+
+    /* Destroying hA while scoped bind is active must fail with -EBUSY */
+    CHECK(tripi_ctx_handle_destroy(hA) == -EBUSY, "destroy with active scoped bind must return -EBUSY");
+    CHECK(tripi_ctx_bind_leave(&gA) == 0, "owner thread leave succeeds");
+    CHECK(tripi_ctx_active_binds(hA) == 0 && g_tls_test_raw == NULL, "restored NULL");
+    CHECK(tripi_ctx_handle_destroy(hA) == 0, "destroy succeeds after active_binds == 0");
+    free(hA);
+
+    /* Cross-thread persistent destroy + UAF safety under ASan:
+     * Main thread persistently binds hA2; Thread 2 destroys & frees hA2;
+     * Main thread calls tripi_ctx_current() and scoped enter/leave on hB -> ZERO UAF! */
+    TriPiBoundCtx *hA2 = (TriPiBoundCtx *)calloc(1, sizeof(*hA2));
+    CHECK(tripi_ctx_handle_init(hA2, TRIPI_CTX_V2_MOE, &dummyA, test_raw_bind) == 0, "init hA2");
+    CHECK(tripi_ctx_bind_persistent(hA2) == 0 && g_tls_test_raw == &dummyA, "persistent bind hA2");
+
+    pthread_t dth;
+    CHECK(pthread_create(&dth, NULL, destroy_bound_ctx_fn, hA2) == 0, "spawn cross-thread destroy");
+    pthread_join(dth, NULL);
+    free(hA2); /* Freed! Any dereference of hA2 will immediately trap under ASan */
+
+    CHECK(tripi_ctx_current(TRIPI_CTX_V2_MOE) == NULL, "tripi_ctx_current safely drops destroyed ctx");
+    TriPiCtxBindGuard gB;
+    CHECK(tripi_ctx_bind_enter(hB, &gB) == 0 && g_tls_test_raw == &dummyB, "enter hB after hA2 freed");
+    CHECK(tripi_ctx_bind_leave(&gB) == 0 && g_tls_test_raw == NULL, "leave hB restores NULL, never freed hA2");
+    CHECK(tripi_ctx_handle_destroy(hB) == 0, "destroy hB");
+    free(hB);
+    return 0;
+}
+
+/* S2 Scenario (5): Timeout/fault quarantine blocks reacquisition (isolated + global E2E). */
+static int test_s2_quarantine_blocks_reacquisition(const char *dense_gguf, const char *gemma4_gguf) {
+    /* 5a. Isolated registry tests for EVERY accelerator fault domain + teardown hang */
+    {
+        TriPiDeviceLeaseRegistry reg;
+        CHECK(tripi_dev_lease_registry_init(&reg) == TRIPI_DEV_LEASE_OK, "init qreg");
+        char err[256] = {0};
+        TriPiDeviceLease l;
+
+        /* GPU chain 4.0s timeout */
+        tripi_dev_lease_quarantine_in(&reg, TRIPI_LEASE_DEV_GPU_CHAIN,
+                                      TRIPI_DEV_FAULT_GPU_CHAIN_TIMEOUT, "4.0s S.gc_faulted");
+        CHECK(tripi_dev_lease_is_quarantined_in(&reg, TRIPI_LEASE_DEV_GPU_CHAIN), "gpu_chain quarantined");
+        CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_GPU_CHAIN, "c", &l, err, sizeof(err))
+              == TRIPI_DEV_LEASE_ERR_QUARANTINED, "gpu_chain reacquire blocked");
+        TriPiDevFaultInfo fi;
+        CHECK(tripi_dev_lease_fault_info_in(&reg, TRIPI_LEASE_DEV_GPU_CHAIN, &fi) &&
+              fi.quarantined && fi.reason == TRIPI_DEV_FAULT_GPU_CHAIN_TIMEOUT && fi.fault_count == 1,
+              "gpu_chain fault info recorded");
+
+        /* GPU head 5.0s timeout */
+        tripi_dev_lease_quarantine_in(&reg, TRIPI_LEASE_DEV_GPU_HEAD,
+                                      TRIPI_DEV_FAULT_GPU_HEAD_TIMEOUT, "5.0s S.gpu_head_faulted");
+        CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_GPU_HEAD, "h", &l, err, sizeof(err))
+              == TRIPI_DEV_LEASE_ERR_QUARANTINED, "gpu_head reacquire blocked");
+
+        /* Vision GPU 5.0s timeout */
+        tripi_dev_lease_quarantine_in(&reg, TRIPI_LEASE_DEV_GPU_VISION,
+                                      TRIPI_DEV_FAULT_GPU_VISION_TIMEOUT, "5.0s gpu->faulted");
+        CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_GPU_VISION, "v", &l, err, sizeof(err))
+              == TRIPI_DEV_LEASE_ERR_QUARANTINED, "gpu_vision reacquire blocked");
+
+        /* Teardown hang auto-quarantines held NPU domain */
+        CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_NPU, "hang", &l, err, sizeof(err))
+              == TRIPI_DEV_LEASE_OK, "acquire NPU before hang");
+        CHECK(tripi_dev_lease_job_begin(&l, TRIPI_LEASE_DEV_NPU) == TRIPI_DEV_LEASE_OK, "start stuck job");
+        CHECK(tripi_dev_lease_wait_idle(&l, 15u) == TRIPI_DEV_LEASE_ERR_TIMEOUT,
+              "wait_idle times out on stuck job");
+        CHECK(tripi_dev_lease_is_quarantined_in(&reg, TRIPI_LEASE_DEV_NPU),
+              "teardown hang auto-quarantined NPU");
+        CHECK(tripi_dev_lease_fault_info_in(&reg, TRIPI_LEASE_DEV_NPU, &fi) &&
+              fi.reason == TRIPI_DEV_FAULT_TEARDOWN_HANG, "fault reason is TEARDOWN_HANG");
+        /* Drain late job and release, then confirm NPU stays permanently quarantined */
+        CHECK(tripi_dev_lease_job_end(&l) == TRIPI_DEV_LEASE_OK, "late job end");
+        CHECK(tripi_dev_lease_release_in(&l) == TRIPI_DEV_LEASE_OK, "release after late end");
+        CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_NPU, "retry", &l, err, sizeof(err))
+              == TRIPI_DEV_LEASE_ERR_QUARANTINED, "NPU remains permanently quarantined");
+
+        /* CPU-only lease STILL succeeds even when all accelerators are quarantined! */
+        CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_CPU, "cpu-ok", &l, err, sizeof(err))
+              == TRIPI_DEV_LEASE_OK, "CPU lease succeeds while accelerators quarantined");
+        CHECK(tripi_dev_lease_release_in(&l) == TRIPI_DEV_LEASE_OK, "release cpu");
+        tripi_dev_lease_registry_destroy(&reg);
+    }
+
+    /* 5b. End-to-end irreversible process-wide quarantine through tripi_engine_create() (runs LAST!) */
+    tripi_dev_lease_quarantine(TRIPI_LEASE_DEV_GPU_HEAD, TRIPI_DEV_FAULT_GPU_HEAD_TIMEOUT,
+                               "simulated 5.0s GPU head timeout");
+    reset_mock_counters();
+    TriPiEngineConfig gcfg;
+    tripi_engine_config_default(&gcfg);
+    gcfg.gguf_path       = dense_gguf;
+    gcfg.npu_policy      = TRIPI_POLICY_OFF;
+    gcfg.gpu_head_policy = TRIPI_POLICY_ON;
+    gcfg.gpu_head_frac   = 0.25f;
+    CHECK(tripi_engine_create(&gcfg) == NULL,
+          "mandatory GPU head engine rejected after GPU_HEAD quarantine");
+    CHECK(atomic_load(&g_load_calls) == 0,
+          "quarantined GPU head rejected BEFORE attach");
+
+    tripi_dev_lease_quarantine(TRIPI_LEASE_DEV_NPU, TRIPI_DEV_FAULT_NPU_TIMEOUT,
+                               "simulated NPU timeout");
+    reset_mock_counters();
+    TriPiEngineConfig ncfg;
+    tripi_engine_config_default(&ncfg);
+    ncfg.gguf_path       = dense_gguf;
+    ncfg.npu_policy      = TRIPI_POLICY_ON;
+    ncfg.gpu_head_policy = TRIPI_POLICY_OFF;
+    CHECK(tripi_engine_create(&ncfg) == NULL,
+          "mandatory NPU engine rejected after NPU quarantine");
+    CHECK(atomic_load(&g_load_calls) == 0,
+          "quarantined NPU rejected BEFORE attach");
+
+    TriPiEngineConfig g4cfg;
+    tripi_engine_config_default(&g4cfg);
+    g4cfg.gguf_path       = gemma4_gguf;
+    g4cfg.npu_policy      = TRIPI_POLICY_AUTO;
+    g4cfg.gpu_head_policy = TRIPI_POLICY_OFF;
+    CHECK(tripi_engine_create(&g4cfg) == NULL,
+          "Gemma-4 rejected BEFORE attach when NPU quarantined");
+    CHECK(atomic_load(&g_gemma4_open_calls) == 0 && atomic_load(&g_npu_probe_calls) == 0,
+          "quarantined Gemma-4 touched zero hardware/cache paths");
+
+    /* CPU-only engine MUST still succeed even when NPU and GPU head are quarantined! */
+    TriPiEngineConfig cpu_cfg;
+    tripi_engine_config_default(&cpu_cfg);
+    cpu_cfg.gguf_path       = dense_gguf;
+    cpu_cfg.npu_policy      = TRIPI_POLICY_OFF;
+    cpu_cfg.gpu_head_policy = TRIPI_POLICY_OFF;
+    TriPiEngine *cpu_ok = tripi_engine_create(&cpu_cfg);
+    CHECK(cpu_ok != NULL && cpu_ok->unreserved_cpu_only,
+          "CPU-only engine still succeeds after accelerator quarantine");
+    tripi_engine_destroy(cpu_ok);
+    return 0;
+}
+
 int main(void) {
-    if (tripi_registry_register(&g_mi_dense_desc) != 0) {
-        fprintf(stderr, "failed to register mi-dense\n");
+    char tmpdir[] = "/tmp/tripi_s2_fix.XXXXXX";
+    if (!mkdtemp(tmpdir)) {
+        fprintf(stderr, "mkdtemp failed\n");
         return 1;
     }
-    int rc = test_interleave_and_destroy_orders();
+    char dense_p[512], moe_p[512], qwen35_p[512], gemma4_p[512];
+    snprintf(dense_p,  sizeof(dense_p),  "%s/dense.gguf",  tmpdir);
+    snprintf(moe_p,    sizeof(moe_p),    "%s/moe.gguf",    tmpdir);
+    snprintf(qwen35_p, sizeof(qwen35_p), "%s/qwen35.gguf", tmpdir);
+    snprintf(gemma4_p, sizeof(gemma4_p), "%s/gemma4.gguf", tmpdir);
+
+    int rc = 0;
+    if (write_fixture_gguf(dense_p,  "llama",    16, 2, 1, 8,  32, 0, 0, true)  != 0 ||
+        write_fixture_gguf(moe_p,    "qwen3moe", 32, 2, 1, 16, 64, 8, 2, false) != 0 ||
+        write_fixture_gguf(qwen35_p, "qwen35",   32, 2, 1, 16, 64, 0, 0, false) != 0 ||
+        write_fixture_gguf(gemma4_p, "gemma4",   32, 2, 1, 16, 64, 0, 0, false) != 0) {
+        fprintf(stderr, "failed to write synthetic GGUF fixtures\n");
+        rc = -1;
+    }
+
+    if (rc == 0 && tripi_registry_register(&g_mi_dense_desc) != 0) {
+        fprintf(stderr, "failed to register mi-dense\n");
+        rc = -1;
+    }
+    if (rc == 0) rc = test_interleave_and_destroy_orders();
     if (rc == 0) rc = test_concurrent_spec_prior_isolation();
     if (rc == 0) rc = test_r4b_typed_binding_absence();
+    if (rc == 0) rc = test_s2_third_thread_destroy_and_explicit_ctx(moe_p);
+    if (rc == 0) rc = test_s2_failed_load_releases_leases(dense_p);
+    if (rc == 0) rc = test_s2_conflict_and_preattach_rejection(dense_p, qwen35_p, gemma4_p);
+    if (rc == 0) rc = test_s2_clean_teardown_and_reacquire(dense_p);
+    if (rc == 0) rc = test_s2_unreserved_cpu_suppresses_overrides(moe_p, qwen35_p);
+    if (rc == 0) rc = test_s2_ctx_ownership_and_uaf_safety();
+    if (rc == 0) rc = test_s2_quarantine_blocks_reacquisition(dense_p, gemma4_p);
+
     (void)tripi_registry_unregister("mi-dense");
+    unlink(dense_p);
+    unlink(moe_p);
+    unlink(qwen35_p);
+    unlink(gemma4_p);
+    rmdir(tmpdir);
+
     if (rc == 0) {
-        printf("test_multi_instance: PASS (interleave + reset + A/B & B/A destroy + TSan + spec_prior + R4b bind)\n");
+        printf("test_multi_instance: PASS (R1 interleave/TSan + R4b bind + S2 3rd-thread destroy/ctx/lease/conflict/drain/shb/cpu-override/quarantine)\n");
     } else {
         fprintf(stderr, "test_multi_instance: FAIL (%d)\n", rc);
     }

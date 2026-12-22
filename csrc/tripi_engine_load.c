@@ -598,7 +598,12 @@ int tripi_eng_load_dense_gqa(TriPiEngine *eng) {
     eng->info.HD = HD; eng->info.FF = FF; eng->info.vocab = V; eng->info.tmax = eng->cfg.tmax;
     eng->info.kv_bytes = (uint64_t)nl * (uint64_t)eng->cfg.tmax * (uint64_t)(NKV * HD) * 4ULL;
 
-    if (eng->cfg.gpu_head_frac > 0.0f) tripi_eng_init_gpu_head(eng, out, eng->cfg.gpu_head_frac);
+    if (!eng->unreserved_cpu_only &&
+        eng->cfg.gpu_head_policy != TRIPI_POLICY_OFF &&
+        (eng->reserved_dev_mask & TRIPI_LEASE_DEV_GPU_HEAD) != 0u &&
+        eng->cfg.gpu_head_frac > 0.0f) {
+        tripi_eng_init_gpu_head(eng, out, eng->cfg.gpu_head_frac);
+    }
     return 0;
 }
 
@@ -1440,19 +1445,28 @@ int tripi_eng_load_moe_family(TriPiEngine *eng) {
         eng->v2_moe_ctx = tripi_v2_moe_ctx_create();
         if (!eng->v2_moe_ctx) return -1;
     }
-    (void)tripi_v2_moe_ctx_bind(eng->v2_moe_ctx);
+    TriPiV2MoeCtx *prev_m = tripi_v2_moe_ctx_bind(eng->v2_moe_ctx);
     tripi_v2_moe_set_next_kv_config(eng->cfg.kv_type, eng->cfg.kv_window, eng->cfg.kv_sinks);
-    if (tripi_v2_moe_init(sp) != 0) return -1;
+    if (tripi_v2_moe_init(sp) != 0) {
+        (void)tripi_v2_moe_ctx_bind(prev_m);
+        return -1;
+    }
     eng->info.family = TRIPI_FAMILY_MOE;
 
     init_moe_hadamard(eng, nl);
-    if (init_moe_loopres(eng, nl, H) != 0) return -1;
+    if (init_moe_loopres(eng, nl, H) != 0) {
+        (void)tripi_v2_moe_ctx_bind(prev_m);
+        return -1;
+    }
     if (eng->cfg.load_mtp && (has_builtin_mtp || (eng->cfg.mtp_gguf_path && eng->cfg.mtp_gguf_path[0]))) {
         init_moe_mtp(eng, nl);
     }
 
     if (do_stream) {
-        if (init_stream_store(eng, nl, NE, false) != 0) return -1;
+        if (init_stream_store(eng, nl, NE, false) != 0) {
+            (void)tripi_v2_moe_ctx_bind(prev_m);
+            return -1;
+        }
         tripi_v2_moe_set_stream_store(eng->stream_store, eng->cfg.prefetch_mode, 1);
         tripi_gguf_fadvise_dontneed_all(g);
     }
@@ -1467,6 +1481,7 @@ int tripi_eng_load_moe_family(TriPiEngine *eng) {
     eng->info.num_loops = num_loops;
     eng->info.kv_type  = tripi_v2_moe_get_kv_type();
     eng->info.kv_bytes = tripi_v2_moe_get_kv_bytes();
+    (void)tripi_v2_moe_ctx_bind(prev_m);
     for (int l = 0; l < nl; l++) {
         if (layers[l].is_conv != 0) { eng->info.has_recurrent = true; break; }
     }
@@ -1490,7 +1505,12 @@ int tripi_eng_load_moe_family(TriPiEngine *eng) {
         eng->n_expert_layers = nw;
     }
 
-    if (eng->cfg.gpu_head_frac > 0.0f) tripi_eng_init_gpu_head(eng, out, eng->cfg.gpu_head_frac);
+    if (!eng->unreserved_cpu_only &&
+        eng->cfg.gpu_head_policy != TRIPI_POLICY_OFF &&
+        (eng->reserved_dev_mask & TRIPI_LEASE_DEV_GPU_HEAD) != 0u &&
+        eng->cfg.gpu_head_frac > 0.0f) {
+        tripi_eng_init_gpu_head(eng, out, eng->cfg.gpu_head_frac);
+    }
     return 0;
 }
 
@@ -1774,12 +1794,18 @@ int tripi_eng_load_qwen4(TriPiEngine *eng) {
         eng->v2_q4_ctx = tripi_v2_q4_ctx_create();
         if (!eng->v2_q4_ctx) return -1;
     }
-    (void)tripi_v2_q4_ctx_bind(eng->v2_q4_ctx);
+    TriPiV2Q4Ctx *prev_q4 = tripi_v2_q4_ctx_bind(eng->v2_q4_ctx);
     tripi_v2_q4_set_next_kv_config(eng->cfg.kv_type);
-    if (tripi_v2_q4_init(sp) != 0) return -1;
+    if (tripi_v2_q4_init(sp) != 0) {
+        (void)tripi_v2_q4_ctx_bind(prev_q4);
+        return -1;
+    }
 
     if (do_stream) {
-        if (init_stream_store(eng, nl, NE, false) != 0) return -1;
+        if (init_stream_store(eng, nl, NE, false) != 0) {
+            (void)tripi_v2_q4_ctx_bind(prev_q4);
+            return -1;
+        }
         int ple_rc = tripi_stream_ple_init(eng->stream_store, ple_t->fd, ple_t->file_off,
                                            (uint32_t)ple_t->row_bytes, ple_t->dims[1], 0);
         if (ple_rc != 0) {
@@ -1889,6 +1915,7 @@ int tripi_eng_load_qwen4(TriPiEngine *eng) {
     eng->info.has_mtp  = (has_mtp != 0);
     eng->info.kv_type  = tripi_v2_q4_get_kv_type();
     eng->info.kv_bytes = tripi_v2_q4_get_kv_bytes();
+    (void)tripi_v2_q4_ctx_bind(prev_q4);
     eng->info.has_recurrent = true;
 
     eng->model_nl = nl;
@@ -1904,7 +1931,12 @@ int tripi_eng_load_qwen4(TriPiEngine *eng) {
         }
     }
 
-    if (eng->cfg.gpu_head_frac > 0.0f) tripi_eng_init_gpu_head(eng, out, eng->cfg.gpu_head_frac);
+    if (!eng->unreserved_cpu_only &&
+        eng->cfg.gpu_head_policy != TRIPI_POLICY_OFF &&
+        (eng->reserved_dev_mask & TRIPI_LEASE_DEV_GPU_HEAD) != 0u &&
+        eng->cfg.gpu_head_frac > 0.0f) {
+        tripi_eng_init_gpu_head(eng, out, eng->cfg.gpu_head_frac);
+    }
     return 0;
 }
 
@@ -2011,8 +2043,11 @@ int tripi_eng_load_gptoss(TriPiEngine *eng) {
         eng->v2_gptoss_ctx = tripi_v2_gptoss_ctx_create();
         if (!eng->v2_gptoss_ctx) return -1;
     }
-    (void)tripi_v2_gptoss_ctx_bind(eng->v2_gptoss_ctx);
-    if (tripi_v2_gptoss_init(sp) != 0) return -1;
+    TriPiV2GptOssCtx *prev_go = tripi_v2_gptoss_ctx_bind(eng->v2_gptoss_ctx);
+    if (tripi_v2_gptoss_init(sp) != 0) {
+        (void)tripi_v2_gptoss_ctx_bind(prev_go);
+        return -1;
+    }
 
     /* Load optional native Eagle3 drafter */
     if (eng->eagle3_gguf) {
@@ -2071,10 +2106,14 @@ int tripi_eng_load_gptoss(TriPiEngine *eng) {
     }
 
     if (do_stream) {
-        if (init_stream_store(eng, nl, NE, true) != 0) return -1;
+        if (init_stream_store(eng, nl, NE, true) != 0) {
+            (void)tripi_v2_gptoss_ctx_bind(prev_go);
+            return -1;
+        }
         tripi_v2_gptoss_set_stream_store(eng->stream_store, eng->cfg.prefetch_mode, 1);
         tripi_gguf_fadvise_dontneed_all(g);
     }
+    (void)tripi_v2_gptoss_ctx_bind(prev_go);
 
     eng->HC = 1;
     eng->eps = eps;

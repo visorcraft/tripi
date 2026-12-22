@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Host-native ASan+UBSan(+LSan) and TSan runner for tests/host/test_multi_instance.c (R1 + R4b).
+# Host-native ASan+UBSan(+LSan) and TSan runner for tests/host/test_multi_instance.c (R1 + R4b + S2).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -10,8 +10,17 @@ CC="${CC:-gcc}"
 SRCS=(
     "$ROOT/csrc/tripi_config.c"
     "$ROOT/csrc/tripi_registry.c"
+    "$ROOT/csrc/tripi_device_lease.c"
     "$ROOT/csrc/tripi_backend_bind.c"
     "$ROOT/csrc/tripi_engine_c.c"
+    "$ROOT/csrc/tripi_engine_backend.c"
+    "$ROOT/csrc/tripi_gguf.c"
+    "$ROOT/csrc/tripi_hash.c"
+    "$ROOT/csrc/tripi_json.c"
+    "$ROOT/csrc/tripi_tokenizer.c"
+    "$ROOT/csrc/tripi_pld.c"
+    "$ROOT/csrc/tripi_planner.c"
+    "$ROOT/csrc/tripi_placement.c"
     "$ROOT/tests/host/test_multi_instance.c"
 )
 
