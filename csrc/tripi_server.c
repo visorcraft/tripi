@@ -52,6 +52,7 @@
 #include "tripi_anima.h"
 #include "tripi_auth.h"
 #include "tripi_embed_static.h"
+#include "tripi_episodic_archive.h"
 #include "tripi_ideogram4.h"
 #include "tripi_detect.h"
 #include "tripi_engine_c.h"
@@ -64,6 +65,7 @@
 #include "tripi_json.h"
 #include "tripi_mkkv.h"
 #include "tripi_mkkv_cache.h"
+#include "tripi_mkkv_route.h"
 #include "tripi_mm.h"
 #include "tripi_ollama.h"
 #include "tripi_pld.h"
@@ -73,6 +75,7 @@
 #include "tripi_recall_plan.h"
 #include "tripi_req_opts.h"
 #include "tripi_scheduler.h"
+#include "tripi_server_admin.h"
 #include "tripi_server_http.h"
 #include "tripi_server_lifecycle.h"
 #include "tripi_server_models.h"
@@ -199,7 +202,8 @@ typedef struct {
     size_t                  max_body_bytes;
     double                  start_time;
 
-    /* H2 Auth/CORS/Quotas, H3 Metrics/OTLP, P1 ToolParser, R1 Recall Arbiter */
+    /* H2 Auth/CORS/Quotas, H3 Metrics/OTLP, P1 ToolParser, R1 Recall Arbiter,
+     * R3 Episodic Archive, R6 MKKV Auto-Route, S6 Admin Context */
     TriPiAuth               auth;
     bool                    auth_initialized;
     bool                    cors_configured;
@@ -208,9 +212,14 @@ typedef struct {
     TriPiRecallArbiter     *arbiter;
     TriPiRecallArbiterMode  recall_arbiter_mode;
     TriPiToolParserMode     tool_parser;
+    TriPiEpisodicArchive   *episodic;
+    TriPiEpisodicConfig     episodic_cfg;
+    TriPiMkkvRouter        *mkkv_router;
+    TriPiMkkvRouteMode      mkkv_route_mode;
 
     TriPiHttpRouter         router;
     TriPiOllamaContext      ollama_ctx;
+    TriPiServerAdminContext admin_ctx;
     TriPiServerLifecycle    lifecycle;
 
     pthread_mutex_t         stat_mu;
@@ -1141,6 +1150,7 @@ static void handle_health(ServerState *srv, TriPiHttpConn *conn) {
         ",\"catalog_mode\":\"%s\",\"models_configured\":%zu,\"models_loaded\":%u"
         ",\"models_loading\":%u,\"models_faulted\":%u,\"active_leases\":%u"
         ",\"ram_budget_bytes\":%llu,\"ram_reserved_bytes\":%llu,\"device_reservations\":%u"
+        ",\"admin_enabled\":%s,\"episodic_archive\":%s,\"mkkv_auto_route\":\"%s\""
         ",\"resolved_config\":%s}",
         hs.primary_info.tmax,
         hs.primary_info.global_kv_window,
@@ -1182,6 +1192,9 @@ static void handle_health(ServerState *srv, TriPiHttpConn *conn) {
         (unsigned long long)hs.ram_budget_bytes,
         (unsigned long long)hs.ram_reserved_bytes,
         (unsigned)hs.device_reservations,
+        tripi_auth_admin_enabled(&srv->auth) ? "true" : "false",
+        srv->episodic ? "true" : "false",
+        tripi_mkkv_route_mode_name(srv->mkkv_route_mode),
         hs.primary_resolved_cfg_json);
     (void)send_http_json(conn, 200, "OK", jb.buf, jb.len);
     tripi_jb_free(&jb);
@@ -1313,6 +1326,13 @@ static void handle_metrics_prometheus(ServerState *srv, TriPiHttpConn *conn) {
 
     size_t prom_len = tripi_metrics_format_prometheus(&snap, NULL, 0u);
     size_t arb_len  = tripi_recall_arbiter_format_prometheus(&arb, NULL, 0u);
+    TriPiMkkvRouteStats mrsnap;
+    memset(&mrsnap, 0, sizeof(mrsnap));
+    size_t mr_len = 0u;
+    if (srv->mkkv_router) {
+        tripi_mkkv_router_snapshot(srv->mkkv_router, &mrsnap);
+        mr_len = tripi_mkkv_route_format_prometheus(&mrsnap, NULL, 0u);
+    }
     char *ext_buf = NULL;
     size_t ext_len = 0u;
     {
@@ -1330,7 +1350,7 @@ static void handle_metrics_prometheus(ServerState *srv, TriPiHttpConn *conn) {
             cap = actual + 1024u;
         }
     }
-    char *buf = (char *)malloc(prom_len + arb_len + ext_len + 2u);
+    char *buf = (char *)malloc(prom_len + arb_len + mr_len + ext_len + 2u);
     if (!buf) {
         free(ext_buf);
         (void)send_http_error(conn, 500, "Internal Server Error", "out of memory formatting prometheus metrics");
@@ -1338,13 +1358,17 @@ static void handle_metrics_prometheus(ServerState *srv, TriPiHttpConn *conn) {
     }
     (void)tripi_metrics_format_prometheus(&snap, buf, prom_len + 1u);
     (void)tripi_recall_arbiter_format_prometheus(&arb, buf + prom_len, arb_len + 1u);
-    if (ext_buf && ext_len > 0u) {
-        memcpy(buf + prom_len + arb_len, ext_buf, ext_len);
+    if (srv->mkkv_router && mr_len > 0u) {
+        (void)tripi_mkkv_route_format_prometheus(&mrsnap, buf + prom_len + arb_len, mr_len + 1u);
     }
-    buf[prom_len + arb_len + ext_len] = '\0';
+    if (ext_buf && ext_len > 0u) {
+        memcpy(buf + prom_len + arb_len + mr_len, ext_buf, ext_len);
+    }
+    size_t total_len = prom_len + arb_len + mr_len + ext_len;
+    buf[total_len] = '\0';
     free(ext_buf);
     (void)tripi_http_conn_send_text(conn, 200, "OK", TRIPI_METRICS_PROMETHEUS_CONTENT_TYPE,
-                                    buf, prom_len + arb_len + ext_len);
+                                    buf, total_len);
     free(buf);
 }
 
@@ -2489,6 +2513,206 @@ static void server_prepare_recall_for_json_msgs(
     preq->recall_query_user     = cb_ctx;
 }
 
+/* ============================================================================
+ * R3 Post-Commit Episodic Turn & Large Tool Output Capture (Off-Path, Opt-In)
+ * ============================================================================ */
+
+static void server_episodic_capture_chat_commit(
+    ServerState *srv,
+    const char *eff_tenant,
+    const char *conv_id,
+    bool archive_opt_out,
+    const TriPiJson *jmsgs,
+    const char *assistant_text,
+    size_t assistant_len,
+    int32_t prompt_tokens,
+    int32_t effective_ctx_limit
+) {
+    if (!srv || !srv->episodic || archive_opt_out || !conv_id || !conv_id[0]) return;
+    if (!eff_tenant || !eff_tenant[0]) return;
+
+    TriPiRecallScope scope;
+    if (tripi_recall_scope_init_conversation(&scope, eff_tenant, conv_id, false) != 0) return;
+
+    TriPiEpisodicTriggerCtx trig;
+    memset(&trig, 0, sizeof(trig));
+    trig.logical_history_tokens = prompt_tokens;
+    trig.effective_ctx_limit    = effective_ctx_limit;
+    trig.force_archive          = false;
+
+    if (jmsgs && jmsgs->type == TRIPI_JSON_ARRAY) {
+        for (size_t i = 0u; i < jmsgs->v.arr.len; i++) {
+            const TriPiJson *m = jmsgs->v.arr.items[i];
+            if (!m || m->type != TRIPI_JSON_OBJECT) continue;
+            const char *role_s = tripi_json_get_str(m, "role", "");
+            TriPiEpisodicRole erole = TRIPI_EP_ROLE_SYSTEM;
+            if (strcmp(role_s, "user") == 0)           erole = TRIPI_EP_ROLE_USER;
+            else if (strcmp(role_s, "tool") == 0)      erole = TRIPI_EP_ROLE_TOOL;
+            else if (strcmp(role_s, "assistant") == 0) erole = TRIPI_EP_ROLE_ASSISTANT;
+            else continue;
+
+            const TriPiJson *jc = tripi_json_get(m, "content");
+            if (!jc || jc->type != TRIPI_JSON_STRING || !jc->v.str.s || jc->v.str.len == 0u) continue;
+
+            char tid_buf[48];
+            const char *t_id = tripi_json_get_str(m, "tool_call_id", NULL);
+            if (!t_id || !t_id[0]) {
+                snprintf(tid_buf, sizeof(tid_buf), "msg_%zu", i);
+                t_id = tid_buf;
+            }
+            const char *tname = tripi_json_get_str(m, "name", NULL);
+            if (!tname) tname = tripi_json_get_str(m, "tool_name", NULL);
+
+            TriPiEpisodicTurnInput tin;
+            memset(&tin, 0, sizeof(tin));
+            tin.role            = erole;
+            tin.status          = TRIPI_EP_TURN_COMMITTED;
+            tin.turn_or_tool_id = t_id;
+            tin.tool_name       = tname;
+            tin.text            = jc->v.str.s;
+            tin.text_len        = jc->v.str.len;
+            (void)tripi_episodic_enqueue_committed(srv->episodic, &scope, &tin, &trig, NULL);
+        }
+    }
+
+    if (assistant_text && assistant_len > 0u) {
+        TriPiEpisodicTurnInput atin;
+        memset(&atin, 0, sizeof(atin));
+        atin.role            = TRIPI_EP_ROLE_ASSISTANT;
+        atin.status          = TRIPI_EP_TURN_COMMITTED;
+        atin.text            = assistant_text;
+        atin.text_len        = assistant_len;
+        (void)tripi_episodic_enqueue_committed(srv->episodic, &scope, &atin, &trig, NULL);
+    }
+}
+
+/* ============================================================================
+ * R6 Pre-Merge Automatic Resident MKKV Page Routing (Strictly Opt-In)
+ * ============================================================================ */
+
+static void server_try_mkkv_auto_route(
+    ServerState *srv,
+    const TriPiModelRuntime *rt,
+    const TriPiPromptModelCtx *pmctx,
+    const TriPiPromptRequest *base_preq,
+    const TriPiJson *jmsgs,
+    const char *eff_tenant,
+    int32_t max_new,
+    bool has_manual_mkkv,
+    bool has_media,
+    bool recall_explicit_off,
+    bool eff_should_recall,
+    TriPiMkkvRouteDecision *out_dec,
+    TriPiMkkvRouteBinding *out_bind
+) {
+    memset(out_dec, 0, sizeof(*out_dec));
+    out_dec->fallback_to_text = true;
+    memset(out_bind, 0, sizeof(*out_bind));
+
+    if (!srv || !srv->mkkv_router || !rt || !pmctx || !base_preq || !jmsgs) return;
+    if (!rt->supports_mkkv || !rt->mkkv_cache || rt->info.family != TRIPI_FAMILY_GEMMA4) return;
+    if (has_manual_mkkv || has_media || recall_explicit_off || !eff_should_recall || !srv->recall) return;
+
+    ssize_t last_idx = -1;
+    const TriPiJson *last_jc = find_last_user_string_content_const(jmsgs, &last_idx);
+    if (!last_jc || !last_jc->v.str.s || last_jc->v.str.len == 0u) return;
+
+    TriPiRecallHit *hits = NULL;
+    int nh = 0;
+    if (tripi_recall_store_query(srv->recall, last_jc->v.str.s, last_jc->v.str.len,
+                                   srv->recall_top_k, true, &hits, &nh) != 0 || nh <= 0) {
+        tripi_recall_hits_free(hits, nh);
+        return;
+    }
+
+    TriPiMkkvRouteDocCandidate cands[16];
+    size_t n_cands = 0u;
+    for (int i = 0; i < nh && n_cands < 16u; i++) {
+        if (!hits[i].doc_id[0]) continue;
+        cands[n_cands].doc_id     = hits[i].doc_id;
+        cands[n_cands].doc_rev    = NULL;
+        cands[n_cands].score      = hits[i].relevance_score;
+        cands[n_cands].authorized = true;
+        n_cands++;
+    }
+
+    /* Render unaugmented base prompt ONCE to verify exact prefix/tail token boundaries */
+    TriPiPromptRequest probe_req = *base_preq;
+    probe_req.use_recall_explicit = true;
+    probe_req.use_recall          = false;
+    probe_req.recall_query_fn     = NULL;
+    probe_req.recall_query_user   = NULL;
+
+    TriPiPromptPrepared probe_prep;
+    memset(&probe_prep, 0, sizeof(probe_prep));
+    char perr[128] = {0};
+    if (tripi_prompt_prepare(pmctx, &probe_req, &probe_prep, perr, sizeof(perr)) != 0 ||
+        probe_prep.prefix_len <= 0 || probe_prep.n_prompt <= probe_prep.prefix_len) {
+        tripi_prompt_prepared_free(&probe_prep);
+        tripi_recall_hits_free(hits, nh);
+        return;
+    }
+
+    TriPiSchedStats sst;
+    memset(&sst, 0, sizeof(sst));
+    if (rt->sched) tripi_scheduler_stats(rt->sched, &sst);
+    const TriPiGemma4Runner *g4r = rt->eng ? tripi_engine_gemma4_runner(rt->eng) : NULL;
+
+    TriPiMkkvRouteBackendCtx bctx;
+    memset(&bctx, 0, sizeof(bctx));
+    bctx.family                = rt->info.family;
+    bctx.model_fp              = rt->info.model_fp[0] ? rt->info.model_fp : rt->model_id;
+    bctx.tokenizer_fp          = rt->info.tok_fp;
+    bctx.adapter_digest        = rt->adapter_digest[0] ? rt->adapter_digest : NULL;
+    bctx.own_lim               = (rt->info.nl >= 42) ? 24 : ((rt->info.nl >= 35) ? 15 : rt->info.nl);
+    bctx.n_kv_heads            = rt->info.NKV;
+    bctx.hd_swa                = (rt->info.HD > 0) ? rt->info.HD : 256;
+    bctx.hd_glob               = (rt->info.HD > 0) ? (rt->info.HD * 2) : 512;
+    bctx.local_kv_ring         = (rt->info.kv_window > 0) ? rt->info.kv_window : 576;
+    bctx.global_kv_ring        = rt->info.global_kv_ring;
+    bctx.kv_window             = rt->info.global_kv_window;
+    bctx.tmax                  = rt->info.tmax;
+    bctx.rope_dim              = g4r ? tripi_gemma4_global_rope_dim(g4r) : 0;
+    bctx.rope_base             = g4r ? tripi_gemma4_rope_theta_global(g4r) : 0.0;
+    bctx.can_batch             = rt->info.can_batch;
+    bctx.active_batch_requests = sst.active_requests;
+    bctx.queued_requests       = sst.queued_requests;
+
+    TriPiMkkvRouteInput rin;
+    memset(&rin, 0, sizeof(rin));
+    rin.cache                  = rt->mkkv_cache;
+    rin.backend                = &bctx;
+    rin.tenant_id              = eff_tenant;
+    rin.template_id            = rt->active_template;
+    rin.renderer_digest        = probe_prep.renderer_digest;
+    rin.enable_thinking        = probe_prep.enable_thinking;
+    rin.has_manual_mkkv        = has_manual_mkkv;
+    rin.has_media              = has_media;
+    rin.recall_explicit_off    = recall_explicit_off;
+    rin.has_incompatible_lora  = (rt->adapter_digest[0] != '\0');
+    rin.has_literal_hints      = (probe_prep.literal_hint_len > 0);
+    rin.n_choices              = 1;
+    rin.candidates             = cands;
+    rin.n_candidates           = n_cands;
+    rin.requested_pos_policy   = TRIPI_MKKV_POS_ZERO_OFFSET_EXACT;
+    rin.requested_pos_offset   = 0;
+    rin.rendered_prefix_tokens = probe_prep.prompt_ids;
+    rin.n_prefix_tokens        = (size_t)probe_prep.prefix_len;
+    rin.full_prompt_tokens     = probe_prep.prompt_ids;
+    rin.n_full_prompt_tokens   = (size_t)probe_prep.n_prompt;
+    rin.tail_tokens            = (uint64_t)(probe_prep.n_prompt - probe_prep.prefix_len);
+    rin.max_new                = max_new;
+    rin.would_save_turn_checkpoint = (probe_prep.prefix_len >= 16);
+
+    (void)tripi_mkkv_route_decide(srv->mkkv_router, &rin, out_dec);
+    if (out_dec->use_mkkv && out_dec->page_ref) {
+        tripi_mkkv_route_binding_init(out_bind, rt->mkkv_cache, out_dec);
+    }
+
+    tripi_prompt_prepared_free(&probe_prep);
+    tripi_recall_hits_free(hits, nh);
+}
+
 static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const HttpReq *req, bool is_chat) {
     ServerReqCtx *rctx = server_current_req_ctx(conn);
     TriPiMetricsGuard *mguard = rctx ? &rctx->mguard : NULL;
@@ -2636,6 +2860,19 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         (void)send_http_error_param(conn, 400, "Bad Request", "conversation_id",
                                     "conversation_id must be a string without embedded NUL bytes");
         return;
+    }
+    bool archive_opt_out = false;
+    {
+        const TriPiJson *jaoo = tripi_json_get(j, "archive_opt_out");
+        if (jaoo && jaoo->type != TRIPI_JSON_NULL) {
+            if (jaoo->type != TRIPI_JSON_BOOL) {
+                tripi_json_free(j);
+                (void)send_http_error_param(conn, 400, "Bad Request", "archive_opt_out",
+                                            "archive_opt_out must be a boolean");
+                return;
+            }
+            archive_opt_out = jaoo->v.b;
+        }
     }
     const char *tenant_js = "";
     size_t tenant_js_len = 0;
@@ -2897,11 +3134,34 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         preq.tool_parser = rt->tool_parser;
     }
 
+    TriPiPromptModelCtx pmctx;
+    server_fill_prompt_model_ctx(rt, &pmctx);
+
+    /* R6: Opt-in pre-merge automatic MKKV page routing (runs BEFORE merging recall text;
+     * strictly OFF by default, zero behavior change unless --mkkv-auto-route[-shadow]). */
+    TriPiMkkvRouteDecision mkkv_auto_dec;
+    TriPiMkkvRouteBinding  mkkv_auto_bind;
+    memset(&mkkv_auto_dec, 0, sizeof(mkkv_auto_dec));
+    mkkv_auto_dec.fallback_to_text = true;
+    memset(&mkkv_auto_bind, 0, sizeof(mkkv_auto_bind));
+    if (is_chat && srv->mkkv_router && !has_mkkv && !mprep.has_media) {
+        server_try_mkkv_auto_route(
+            srv, rt, &pmctx, &preq, preq.jmsgs, eff_tenant, gp.max_new,
+            has_mkkv, mprep.has_media,
+            (use_recall_explicit && !use_recall_req), eff_should_recall,
+            &mkkv_auto_dec, &mkkv_auto_bind);
+    }
+    const bool has_auto_mkkv = (mkkv_auto_dec.use_mkkv && mkkv_auto_bind.page_ref != NULL);
+    const bool eff_has_mkkv  = (has_mkkv || has_auto_mkkv);
+    if (has_auto_mkkv) {
+        preq.has_mkkv = true;
+    }
+
     ServerRecallInjectResult rres;
     ServerRecallPromptCtx    rcb_ctx;
     memset(&rres, 0, sizeof(rres));
     memset(&rcb_ctx, 0, sizeof(rcb_ctx));
-    if (is_chat && srv->recall && !mprep.has_media && eff_should_recall) {
+    if (is_chat && srv->recall && !mprep.has_media && eff_should_recall && !mkkv_auto_dec.skip_recall_text_merge) {
         server_prepare_recall_for_json_msgs(
             srv, rt, &preq, preq.jmsgs, gp.max_new,
             use_recall_explicit, use_recall_req, recall_auto_trig,
@@ -2912,8 +3172,6 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         preq.use_recall          = false;
     }
 
-    TriPiPromptModelCtx pmctx;
-    server_fill_prompt_model_ctx(rt, &pmctx);
     TriPiPromptPrepared prep;
     memset(&prep, 0, sizeof(prep));
     int prc_prep = tripi_prompt_prepare(&pmctx, &preq, &prep, perr, sizeof(perr));
@@ -2921,6 +3179,7 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
     tripi_prompt_req_free_owned(&preq);
 
     if (prc_prep != 0) {
+        tripi_mkkv_route_binding_release(&mkkv_auto_bind);
         tripi_prompt_prepared_free(&prep);
         tripi_mm_prepared_free(&mprep);
         free(mkkv_blob);
@@ -2937,6 +3196,7 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
     tripi_req_opts_init_default(&req_opts);
     if (tripi_prompt_apply_to_req_opts(&prep, &req_opts) != 0 ||
         (rt->adapter_digest[0] && tripi_req_opts_add_adapter(&req_opts, rt->adapter_digest, 1.0f) != 0)) {
+        tripi_mkkv_route_binding_release(&mkkv_auto_bind);
         tripi_req_opts_destroy(&req_opts);
         tripi_prompt_prepared_free(&prep);
         tripi_mm_prepared_free(&mprep);
@@ -3030,6 +3290,7 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         if (tripi_auth_quota_acquire_for_route(&srv->auth, TRIPI_AUTH_ROUTE_INFERENCE,
                                                &rctx->principal, reserve,
                                                &rctx->quota_lease, &qres) != TRIPI_AUTH_QUOTA_OK) {
+            tripi_mkkv_route_binding_release(&mkkv_auto_bind);
             tripi_mkkv_cache_release(rt->mkkv_cache, mkkv_ref);
             tripi_req_opts_destroy(&req_opts);
             tripi_prompt_prepared_free(&prep);
@@ -3056,9 +3317,9 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
     sub.prompt_ids           = prep.prompt_ids;
     sub.prompt_embeds        = prep.prompt_embeds;
     sub.n_prompt             = prep.n_prompt;
-    sub.prefix_len           = has_mkkv ? 0 : prep.prefix_len;
-    sub.pin_checkpoint       = has_mkkv ? false : pin_ckpt;
-    sub.save_turn_checkpoint = (!has_mkkv && is_chat && !mprep.has_media && prep.prefix_len >= 16);
+    sub.prefix_len           = eff_has_mkkv ? 0 : prep.prefix_len;
+    sub.pin_checkpoint       = eff_has_mkkv ? false : pin_ckpt;
+    sub.save_turn_checkpoint = (!eff_has_mkkv && is_chat && !mprep.has_media && prep.prefix_len >= 16);
     sub.stream               = stream;
     sub.gp                   = gp;
     sub.opts                 = &req_opts;
@@ -3074,6 +3335,14 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         sub.mkkv_v2_ref         = mkkv_ref;
         sub.mkkv_v2_ref_ctx     = rt->mkkv_cache;
         sub.mkkv_v2_ref_release = mkkv_cache_release_cb;
+    } else if (has_auto_mkkv) {
+        /* R6: Replace only the proven zero-offset prefix, feeding remaining tail tokens */
+        if (mkkv_auto_dec.replaced_prefix_tokens > 0u &&
+            (uint64_t)mkkv_auto_dec.replaced_prefix_tokens < (uint64_t)prep.n_prompt) {
+            sub.prompt_ids = prep.prompt_ids + mkkv_auto_dec.replaced_prefix_tokens;
+            sub.n_prompt   = prep.n_prompt - (int32_t)mkkv_auto_dec.replaced_prefix_tokens;
+        }
+        (void)tripi_mkkv_route_binding_apply_submit(&mkkv_auto_bind, &sub, &req_opts);
     }
     tripi_prompt_fill_prefix_identity(&prep, &sub.prefix_id);
     if (mprep.has_media) {
@@ -3085,7 +3354,9 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
 
     TriPiSchedSubmitStatus sub_st = TRIPI_SCHED_OK;
     TriPiSchedReq *sreq = tripi_scheduler_submit_ex(rt->sched, &sub, &sub_st);
-    if (!sreq && mkkv_ref) {
+    if (has_auto_mkkv) {
+        tripi_mkkv_route_binding_on_submit_result(&mkkv_auto_bind, sreq != NULL);
+    } else if (!sreq && mkkv_ref) {
         tripi_mkkv_cache_release(rt->mkkv_cache, mkkv_ref);
     }
     tripi_req_opts_destroy(&req_opts);
@@ -3186,6 +3457,13 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
                 tripi_recall_arbiter_observe_prefill(srv->arbiter, rt->model_id, uncached, st.prefill_s * 1e3);
             }
         }
+        if (prc == 0 && !was_canc && !was_to && is_chat && srv->episodic) {
+            int32_t eff_ctx = (rt->info.effective_context_window > 0)
+                            ? rt->info.effective_context_window : rt->info.tmax;
+            server_episodic_capture_chat_commit(
+                srv, eff_tenant, conv_id, archive_opt_out,
+                tripi_json_get(j, "messages"), NULL, 0u, st.prompt_tokens, eff_ctx);
+        }
         tripi_prompt_prepared_free(&prep);
         tripi_mm_prepared_free(&mprep);
         (void)tripi_server_models_release_lease(srv->models, &mlease);
@@ -3273,6 +3551,13 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
     size_t text_len = 0;
     char *text = tripi_tok_decode(rt->tok, gen_ids, n_gen, true, &text_len);
     if (!text) { text = strdup(""); text_len = 0; }
+    if (is_chat && srv->episodic) {
+        int32_t eff_ctx = (rt->info.effective_context_window > 0)
+                        ? rt->info.effective_context_window : rt->info.tmax;
+        server_episodic_capture_chat_commit(
+            srv, eff_tenant, conv_id, archive_opt_out,
+            tripi_json_get(j, "messages"), text, text_len, st.prompt_tokens, eff_ctx);
+    }
     char resp_model[TRIPI_CATALOG_ID_MAX_LEN + 1u];
     snprintf(resp_model, sizeof(resp_model), "%s", rt->model_id);
 
@@ -3631,17 +3916,37 @@ static void handle_detect(ServerState *srv, TriPiHttpConn *conn, const HttpReq *
  * Ollama Backend Adapter (TriPiOllamaBackend -> ServerState / TriPiScheduler)
  * ============================================================================ */
 typedef struct {
-    TriPiModelLease    lease;
-    TriPiModelRuntime *rt;
-    size_t             entry_index;
-    uint64_t           active_reg_id;
-    char               model_id[TRIPI_CATALOG_ID_MAX_LEN + 1u];
-    TriPiSchedReq     *sreq;
-    TriPiMmPrepared    mprep;
-    ServerReqCtx      *rctx;
-    uint64_t           t_enq_ns;
-    bool               is_stream;
-    bool               done_recorded;
+    TriPiEpisodicRole role;
+    char              turn_or_tool_id[64];
+    char              tool_name[64];
+    char             *text;
+    size_t            text_len;
+} OllamaEpisodicSpan;
+
+typedef struct {
+    TriPiModelLease         lease;
+    TriPiModelRuntime      *rt;
+    size_t                  entry_index;
+    uint64_t                active_reg_id;
+    char                    model_id[TRIPI_CATALOG_ID_MAX_LEN + 1u];
+    TriPiSchedReq          *sreq;
+    TriPiMmPrepared         mprep;
+    ServerReqCtx           *rctx;
+    uint64_t                t_enq_ns;
+    bool                    is_stream;
+    bool                    done_recorded;
+    /* S6 real residency policy carried to release */
+    bool                    keep_alive_present;
+    int64_t                 keep_alive_ms;
+    TriPiKeepAlivePolicyCtx keep_alive_pol;
+    /* R3 episodic post-commit capture metadata (owned copies; never borrow request JSON) */
+    bool                    is_chat;
+    bool                    archive_opt_out;
+    char                    eff_tenant[64];
+    char                    conv_id[TRIPI_RECALL_CONV_MAX_LEN + 1u];
+    OllamaEpisodicSpan     *ep_spans;
+    size_t                  n_ep_spans;
+    int32_t                 effective_ctx_limit;
 } OllamaReqHandle;
 
 typedef struct {
@@ -3836,39 +4141,82 @@ static int ollama_be_handle_embed(void *user, bool legacy_single,
     return 0;
 }
 
-static int ollama_be_handle_keep_alive_ping(void *user, const char *req_model_opt, bool is_chat,
-                                            bool keep_alive_present, int64_t keep_alive_s,
-                                            char *out_model, size_t out_model_cap,
-                                            int64_t *out_load_ns,
-                                            int *err_status, char *err_msg, size_t err_cap) {
-    ServerState *srv = (ServerState *)user;
+static int64_t ollama_effective_keep_alive_ms(const TriPiOllamaGenReq *oreq) {
+    if (!oreq || !oreq->keep_alive_present) return 0LL;
+    if (oreq->keep_alive_ms != 0LL || oreq->keep_alive_s == 0LL) {
+        return oreq->keep_alive_ms;
+    }
+    return (oreq->keep_alive_s < 0LL) ? -1LL : (oreq->keep_alive_s * 1000LL);
+}
+
+static int ollama_apply_keep_alive_ping_impl(ServerState *srv,
+                                             const TriPiHttpConn *conn,
+                                             const char *req_model_opt,
+                                             bool is_chat,
+                                             bool keep_alive_present,
+                                             int64_t ttl_ms,
+                                             char *out_model, size_t out_model_cap,
+                                             int64_t *out_load_ns,
+                                             int *err_status, char *err_msg, size_t err_cap) {
     if (out_model && out_model_cap > 0u) out_model[0] = '\0';
     if (out_load_ns) *out_load_ns = 0;
 
-    if (keep_alive_present && keep_alive_s == 0) {
-        /* Resolve without forcing a lazy load on unload ping */
-        size_t idx = 0u;
-        int mhttp = 500;
-        if (tripi_server_models_resolve_index(
-                srv->models, req_model_opt,
-                is_chat ? TRIPI_SRV_OP_CHAT : TRIPI_SRV_OP_COMPLETION,
-                true, &idx, &mhttp, err_msg, err_cap) != TRIPI_SRV_MODELS_OK) {
-            if (err_status) *err_status = mhttp;
+    TriPiModelManager *mgr = tripi_server_models_manager(srv->models);
+    ServerReqCtx *rctx = server_current_req_ctx(conn);
+    const TriPiAuthPrincipal *princ = (rctx && rctx->has_principal) ? &rctx->principal : NULL;
+
+    /* Resolve target index FIRST (without forcing a lazy load) so unknown/incompatible
+     * models and forbidden residency mutations fail fast before touching any runtime! */
+    size_t idx = 0u;
+    int mhttp = 500;
+    if (tripi_server_models_resolve_index(
+            srv->models, req_model_opt,
+            is_chat ? TRIPI_SRV_OP_CHAT : TRIPI_SRV_OP_COMPLETION,
+            true, &idx, &mhttp, err_msg, err_cap) != TRIPI_SRV_MODELS_OK) {
+        if (err_status) *err_status = mhttp;
+        return -1;
+    }
+    const TriPiCatalogModelSpec *sp = tripi_model_manager_spec_by_index(mgr, idx);
+    if (!sp || !sp->id) {
+        if (err_status) *err_status = 404;
+        snprintf(err_msg, err_cap, "model not found");
+        return -1;
+    }
+
+    TriPiKeepAlivePolicyCtx pol;
+    tripi_admin_build_keep_alive_policy_ctx(&srv->auth, princ, &pol);
+
+    if (keep_alive_present) {
+        int perm_st = 403;
+        if (tripi_admin_check_keep_alive_permission(&srv->auth, princ, mgr, sp->id, ttl_ms,
+                                                    &perm_st, err_msg, err_cap) != 0) {
+            if (err_status) *err_status = perm_st;
             return -1;
         }
-        TriPiModelSnapshot snap;
-        if (tripi_model_manager_snapshot_by_index(
-                tripi_server_models_manager(srv->models), idx, &snap) == TRIPI_MM_OK) {
-            if (out_model && out_model_cap > 0u) snprintf(out_model, out_model_cap, "%s", snap.id);
+    }
+
+    /* Unload ping (keep_alive == 0): NEVER lazy-load; request real manager eviction! */
+    if (keep_alive_present && ttl_ms == 0LL) {
+        TriPiKeepAliveResult kres;
+        TriPiModelMgrStatus mst = tripi_model_manager_apply_keep_alive_ms(
+            mgr, sp->id, /*target_generation=*/0u, 0LL, &pol, &kres, err_msg, err_cap);
+        if (mst != TRIPI_MM_OK) {
+            if (err_status) {
+                *err_status = (mst == TRIPI_MM_ERR_FORBIDDEN) ? 403
+                            : (mst == TRIPI_MM_ERR_NOT_FOUND) ? 404
+                            : (mst == TRIPI_MM_ERR_INVAL) ? 400 : 503;
+            }
+            return -1;
         }
+        if (out_model && out_model_cap > 0u) snprintf(out_model, out_model_cap, "%s", sp->id);
         return 0;
     }
 
+    /* Load ping (keep_alive != 0 or omitted): actually load/acquire model without running inference! */
     TriPiModelLease mlease;
     memset(&mlease, 0, sizeof(mlease));
-    int mhttp = 500;
     if (tripi_server_models_resolve_and_acquire(
-            srv->models, req_model_opt,
+            srv->models, sp->id,
             is_chat ? TRIPI_SRV_OP_CHAT : TRIPI_SRV_OP_COMPLETION,
             true, &mlease, &mhttp, err_msg, err_cap) != TRIPI_SRV_MODELS_OK) {
         if (err_status) *err_status = mhttp;
@@ -3878,9 +4226,55 @@ static int ollama_be_handle_keep_alive_ping(void *user, const char *req_model_op
     if (rt) {
         if (out_model && out_model_cap > 0u) snprintf(out_model, out_model_cap, "%s", rt->model_id);
         if (out_load_ns) *out_load_ns = rt->load_duration_ns;
+        tripi_server_models_note_runtime_stats(srv->models, mlease.entry_index, rt, srv->metrics);
     }
-    (void)tripi_server_models_release_lease(srv->models, &mlease);
+    if (keep_alive_present) {
+        TriPiKeepAliveResult kres;
+        TriPiModelMgrStatus mst = tripi_model_manager_apply_keep_alive_and_release_ms(
+            &mlease, ttl_ms, &pol, &kres, err_msg, err_cap);
+        if (mst != TRIPI_MM_OK) {
+            if (err_status) {
+                *err_status = (mst == TRIPI_MM_ERR_FORBIDDEN) ? 403
+                            : (mst == TRIPI_MM_ERR_INVAL) ? 400 : 503;
+            }
+            return -1;
+        }
+    } else {
+        (void)tripi_server_models_release_lease(srv->models, &mlease);
+    }
     return 0;
+}
+
+static int ollama_be_handle_keep_alive_ping(void *user, const char *req_model_opt, bool is_chat,
+                                            bool keep_alive_present, int64_t keep_alive_s,
+                                            char *out_model, size_t out_model_cap,
+                                            int64_t *out_load_ns,
+                                            int *err_status, char *err_msg, size_t err_cap) {
+    int64_t ttl_ms = (keep_alive_s < 0LL) ? -1LL : (keep_alive_s * 1000LL);
+    return ollama_apply_keep_alive_ping_impl((ServerState *)user, NULL, req_model_opt, is_chat,
+                                             keep_alive_present, ttl_ms,
+                                             out_model, out_model_cap, out_load_ns,
+                                             err_status, err_msg, err_cap);
+}
+
+static int ollama_be_handle_keep_alive_ping_ex(void *user, TriPiHttpConn *conn,
+                                               const TriPiHttpReq *http_req,
+                                               const TriPiOllamaGenReq *oreq,
+                                               char *out_model, size_t out_model_cap,
+                                               int64_t *out_load_ns,
+                                               int *err_status, char *err_msg, size_t err_cap) {
+    (void)http_req;
+    if (!oreq) {
+        if (err_status) *err_status = 400;
+        snprintf(err_msg, err_cap, "invalid keep_alive ping request");
+        return -1;
+    }
+    int64_t ttl_ms = ollama_effective_keep_alive_ms(oreq);
+    return ollama_apply_keep_alive_ping_impl((ServerState *)user, conn,
+                                             oreq->requested_model, oreq->is_chat,
+                                             oreq->keep_alive_present, ttl_ms,
+                                             out_model, out_model_cap, out_load_ns,
+                                             err_status, err_msg, err_cap);
 }
 
 static int ollama_be_submit(void *user, const TriPiOllamaGenReq *oreq, TriPiOllamaSubmitOut *out,
@@ -3942,6 +4336,34 @@ static int ollama_be_submit(void *user, const TriPiOllamaGenReq *oreq, TriPiOlla
         }
     }
     bool recall_auto_trig = (!explicit_recall_pos && eff_should_recall);
+
+    /* S6: Pre-check keep_alive policy permission in scoped/shared mode BEFORE loading or running inference! */
+    TriPiModelManager *mgr = tripi_server_models_manager(srv->models);
+    const TriPiAuthPrincipal *princ = (rctx && rctx->has_principal) ? &rctx->principal : NULL;
+    TriPiKeepAlivePolicyCtx ka_pol;
+    tripi_admin_build_keep_alive_policy_ctx(&srv->auth, princ, &ka_pol);
+    int64_t ka_ttl_ms = ollama_effective_keep_alive_ms(oreq);
+    if (oreq->keep_alive_present) {
+        size_t pre_idx = 0u;
+        int pre_http = 500;
+        if (tripi_server_models_resolve_index(
+                srv->models,
+                (oreq->requested_model && oreq->requested_model[0]) ? oreq->requested_model : NULL,
+                oreq->is_chat ? TRIPI_SRV_OP_CHAT : TRIPI_SRV_OP_COMPLETION,
+                true, &pre_idx, &pre_http, err_msg, err_cap) != TRIPI_SRV_MODELS_OK) {
+            if (err_status) *err_status = pre_http;
+            return -1;
+        }
+        const TriPiCatalogModelSpec *pre_sp = tripi_model_manager_spec_by_index(mgr, pre_idx);
+        int perm_st = 403;
+        if (tripi_admin_check_keep_alive_permission(&srv->auth, princ, mgr,
+                                                    pre_sp ? pre_sp->id : NULL,
+                                                    ka_ttl_ms, &perm_st,
+                                                    err_msg, err_cap) != 0) {
+            if (err_status) *err_status = perm_st;
+            return -1;
+        }
+    }
 
     /* S5: Resolve requested model + role compatibility & acquire generation-checked lease
      * BEFORE reading model defaults or executing any model-dependent work! */
@@ -4028,7 +4450,8 @@ static int ollama_be_submit(void *user, const TriPiOllamaGenReq *oreq, TriPiOlla
     preq.n_custom_stops           = n_custom_stops;
     preq.max_new                  = gp.max_new;
     preq.tenant_id                = eff_tenant;
-    preq.conversation_id          = "";
+    preq.conversation_id          = (oreq->conversation_id && oreq->conversation_id_len > 0u)
+                                  ? oreq->conversation_id : "";
     preq.prefix_cache             = &rt->prefix_cache;
 
     /* R1: Shared cost-aware recall arbiter for Ollama /api/chat */
@@ -4193,16 +4616,85 @@ static int ollama_be_submit(void *user, const TriPiOllamaGenReq *oreq, TriPiOlla
         snprintf(err_msg, err_cap, "out of memory");
         return -1;
     }
-    h->lease         = mlease;
-    h->rt            = rt;
-    h->entry_index   = mlease.entry_index;
-    h->active_reg_id = tripi_server_models_register_active_req(srv->models, sreq);
+    h->lease               = mlease;
+    h->rt                  = rt;
+    h->entry_index         = mlease.entry_index;
+    h->active_reg_id       = tripi_server_models_register_active_req(srv->models, sreq);
     snprintf(h->model_id, sizeof(h->model_id), "%s", rt->model_id);
-    h->sreq          = sreq;
-    h->mprep         = mprep;
-    h->rctx          = rctx;
-    h->t_enq_ns      = t_enq_ns;
-    h->is_stream     = oreq->stream;
+    h->sreq                = sreq;
+    h->mprep               = mprep;
+    h->rctx                = rctx;
+    h->t_enq_ns            = t_enq_ns;
+    h->is_stream           = oreq->stream;
+    h->keep_alive_present  = oreq->keep_alive_present;
+    h->keep_alive_ms       = ka_ttl_ms;
+    h->keep_alive_pol      = ka_pol;
+    h->is_chat             = oreq->is_chat;
+    h->archive_opt_out     = oreq->archive_opt_out;
+    snprintf(h->eff_tenant, sizeof(h->eff_tenant), "%s", eff_tenant);
+    if (oreq->conversation_id && oreq->conversation_id_len > 0u &&
+        oreq->conversation_id_len < sizeof(h->conv_id)) {
+        memcpy(h->conv_id, oreq->conversation_id, oreq->conversation_id_len);
+        h->conv_id[oreq->conversation_id_len] = '\0';
+    }
+    h->effective_ctx_limit = (rt->info.effective_context_window > 0)
+                           ? rt->info.effective_context_window : rt->info.tmax;
+    if (srv->episodic && oreq->is_chat && h->conv_id[0] && !h->archive_opt_out &&
+        oreq->jmsgs && oreq->jmsgs->type == TRIPI_JSON_ARRAY && oreq->jmsgs->v.arr.len > 0u) {
+        size_t n_arr = oreq->jmsgs->v.arr.len;
+        OllamaEpisodicSpan *spans = (OllamaEpisodicSpan *)calloc(n_arr, sizeof(OllamaEpisodicSpan));
+        if (spans) {
+            size_t ns = 0u;
+            for (size_t mi = 0u; mi < n_arr; mi++) {
+                const TriPiJson *m = oreq->jmsgs->v.arr.items[mi];
+                if (!m || m->type != TRIPI_JSON_OBJECT) continue;
+                const char *role_s = tripi_json_get_str(m, "role", "");
+                TriPiEpisodicRole erole = TRIPI_EP_ROLE_SYSTEM;
+                if (strcmp(role_s, "user") == 0)           erole = TRIPI_EP_ROLE_USER;
+                else if (strcmp(role_s, "tool") == 0)      erole = TRIPI_EP_ROLE_TOOL;
+                else if (strcmp(role_s, "assistant") == 0) erole = TRIPI_EP_ROLE_ASSISTANT;
+                else continue;
+
+                const TriPiJson *jc = tripi_json_get(m, "content");
+                if (!jc || jc->type != TRIPI_JSON_STRING || !jc->v.str.s || jc->v.str.len == 0u) {
+                    continue;
+                }
+                char *cp = (char *)malloc(jc->v.str.len + 1u);
+                if (!cp) continue;
+                memcpy(cp, jc->v.str.s, jc->v.str.len);
+                cp[jc->v.str.len] = '\0';
+
+                spans[ns].role     = erole;
+                spans[ns].text     = cp;
+                spans[ns].text_len = jc->v.str.len;
+                const char *t_id = tripi_json_get_str(m, "tool_call_id", NULL);
+                if (t_id && t_id[0]) {
+                    snprintf(spans[ns].turn_or_tool_id, sizeof(spans[ns].turn_or_tool_id), "%s", t_id);
+                } else {
+                    snprintf(spans[ns].turn_or_tool_id, sizeof(spans[ns].turn_or_tool_id), "msg_%zu", mi);
+                }
+                const char *tname = tripi_json_get_str(m, "name", NULL);
+                if (!tname) tname = tripi_json_get_str(m, "tool_name", NULL);
+                if (tname && tname[0]) {
+                    snprintf(spans[ns].tool_name, sizeof(spans[ns].tool_name), "%s", tname);
+                }
+                ns++;
+            }
+            if (ns > 0u) {
+                h->ep_spans   = spans;
+                h->n_ep_spans = ns;
+            } else {
+                free(spans);
+            }
+        }
+    }
+    /* S6: For keep_alive==0, arm sticky pending_evict_gen on THIS generation immediately
+     * after scheduler admission so overlapping/new acquires are rejected with 503 while
+     * in-flight matching leases finish cleanly! */
+    if (h->keep_alive_present && h->keep_alive_ms == 0LL) {
+        (void)tripi_model_manager_apply_keep_alive_ms(
+            mgr, rt->model_id, mlease.generation, 0LL, &ka_pol, NULL, NULL, 0u);
+    }
     if (oreq->stream && mguard) {
         uint64_t t_adm = tripi_metrics_now_mono_ns();
         tripi_metrics_guard_on_admit_at_ns(mguard, t_adm);
@@ -4333,6 +4825,29 @@ static void ollama_be_on_infer_done(void *user, void *handle, bool ok, bool canc
                                                  uncached, st->prefill_s * 1e3);
         }
     }
+    if (ok && !cancelled && !was_to && srv->episodic && h->is_chat &&
+        h->conv_id[0] && !h->archive_opt_out && h->ep_spans && h->n_ep_spans > 0u) {
+        TriPiRecallScope ep_scope;
+        if (tripi_recall_scope_init_conversation(&ep_scope, h->eff_tenant, h->conv_id, false) == 0) {
+            TriPiEpisodicTriggerCtx trig;
+            memset(&trig, 0, sizeof(trig));
+            trig.logical_history_tokens = st ? st->prompt_tokens : 0;
+            trig.effective_ctx_limit    = h->effective_ctx_limit;
+            for (size_t si = 0u; si < h->n_ep_spans; si++) {
+                const OllamaEpisodicSpan *sp = &h->ep_spans[si];
+                if (!sp->text || sp->text_len == 0u) continue;
+                TriPiEpisodicTurnInput tin;
+                memset(&tin, 0, sizeof(tin));
+                tin.role            = sp->role;
+                tin.status          = TRIPI_EP_TURN_COMMITTED;
+                tin.turn_or_tool_id = sp->turn_or_tool_id[0] ? sp->turn_or_tool_id : NULL;
+                tin.tool_name       = sp->tool_name[0] ? sp->tool_name : NULL;
+                tin.text            = sp->text;
+                tin.text_len        = sp->text_len;
+                (void)tripi_episodic_enqueue_committed(srv->episodic, &ep_scope, &tin, &trig, NULL);
+            }
+        }
+    }
     pthread_mutex_lock(&srv->stat_mu);
     if (ok && st) {
         srv->req_ok++;
@@ -4356,7 +4871,23 @@ static void ollama_be_release(void *user, void *handle) {
         (void)tripi_auth_quota_release(&h->rctx->quota_lease);
     }
     tripi_mm_prepared_free(&h->mprep);
+    if (h->ep_spans) {
+        for (size_t si = 0u; si < h->n_ep_spans; si++) {
+            free(h->ep_spans[si].text);
+        }
+        free(h->ep_spans);
+        h->ep_spans   = NULL;
+        h->n_ep_spans = 0u;
+    }
     if (h->sreq && !tripi_sched_req_is_done(h->sreq)) {
+        /* Apply keep_alive policy to this generation BEFORE detaching so final detached
+         * lease release still honors keep_alive without holding a separate policy struct. */
+        if (h->keep_alive_present && h->lease.active) {
+            (void)tripi_model_manager_apply_keep_alive_ms(
+                tripi_server_models_manager(srv->models),
+                h->model_id, h->lease.generation, h->keep_alive_ms,
+                &h->keep_alive_pol, NULL, NULL, 0u);
+        }
         /* Early client disconnect with active scheduler work: retain lease until done! */
         if (tripi_server_models_detach_cancelled_op(
                 srv->models, &h->lease, h->sreq, h->active_reg_id,
@@ -4372,7 +4903,15 @@ static void ollama_be_release(void *user, void *handle) {
     }
     if (h->sreq) tripi_sched_req_release(h->sreq);
     if (h->lease.active) {
-        (void)tripi_server_models_release_lease(srv->models, &h->lease);
+        if (h->keep_alive_present) {
+            if (h->rt) {
+                tripi_server_models_note_runtime_stats(srv->models, h->entry_index, h->rt, NULL);
+            }
+            (void)tripi_model_manager_apply_keep_alive_and_release_ms(
+                &h->lease, h->keep_alive_ms, &h->keep_alive_pol, NULL, NULL, 0u);
+        } else {
+            (void)tripi_server_models_release_lease(srv->models, &h->lease);
+        }
     }
     free(h);
 }
@@ -4678,6 +5217,66 @@ static void handle_mkkv_page_delete(ServerState *srv, TriPiHttpConn *conn, const
     tripi_jb_free(&jb);
 }
 
+static void handle_memory_session_delete(ServerState *srv, TriPiHttpConn *conn, const HttpReq *req) {
+    if (!srv->episodic) {
+        (void)send_http_error(conn, 503, "Service Unavailable",
+                              "episodic archive is not enabled (start server with --episodic-archive)");
+        return;
+    }
+
+    ServerReqCtx *rctx = server_current_req_ctx(conn);
+    char eff_tenant[64];
+    eff_tenant[0] = '\0';
+    bool authenticated = false;
+    bool authorized    = false;
+
+    if (tripi_auth_mode(&srv->auth) == TRIPI_AUTH_MODE_SCOPED) {
+        if (rctx && rctx->has_principal && rctx->principal.authenticated) {
+            authenticated = true;
+            authorized    = ((rctx->principal.scopes &
+                              (TRIPI_AUTH_SCOPE_INFERENCE | TRIPI_AUTH_SCOPE_ADMIN)) != 0u);
+            snprintf(eff_tenant, sizeof(eff_tenant), "%s", rctx->principal.tenant_id);
+        }
+    } else {
+        int ten_status = 400;
+        char ten_err[192] = {0};
+        if (server_resolve_tenant_http(srv, conn, req, "", 0u,
+                                       eff_tenant, sizeof(eff_tenant),
+                                       &ten_status, ten_err, sizeof(ten_err)) != 0) {
+            (void)send_http_error(conn, ten_status, server_http_status_text(ten_status),
+                                  ten_err[0] ? ten_err : "invalid tenant_id");
+            return;
+        }
+        authenticated = true;
+        authorized    = true;
+    }
+
+    TriPiEpisodicDeleteHttpReq dreq;
+    memset(&dreq, 0, sizeof(dreq));
+    dreq.authenticated        = authenticated;
+    dreq.authorized           = authorized;
+    dreq.authenticated_tenant = eff_tenant;
+    dreq.header_conv_id       = NULL;
+    dreq.query_string         = req->query[0] ? req->query : NULL;
+    dreq.body                 = req->body;
+    dreq.body_len             = req->body_len;
+
+    TriPiEpisodicDeleteHttpResp dresp;
+    memset(&dresp, 0, sizeof(dresp));
+    (void)tripi_episodic_handle_delete_session_http(srv->episodic, &dreq, &dresp);
+    int st = (dresp.http_status >= 200 && dresp.http_status <= 599) ? dresp.http_status : 500;
+    if (dresp.json_body && dresp.json_len > 0u) {
+        (void)send_http_json(conn, st, server_http_status_text(st), dresp.json_body, dresp.json_len);
+    } else {
+        (void)send_http_error(conn, st, server_http_status_text(st), "session memory deletion failed");
+    }
+    tripi_episodic_delete_http_resp_free(&dresp);
+}
+
+static void route_memory_session_delete(TriPiHttpConn *conn, const TriPiHttpReq *req, void *ctx) {
+    handle_memory_session_delete((ServerState *)ctx, conn, req);
+}
+
 static void route_mkkv_page_put(TriPiHttpConn *conn, const TriPiHttpReq *req, void *ctx) {
     handle_mkkv_page_put((ServerState *)ctx, conn, req);
 }
@@ -4732,6 +5331,13 @@ static int server_init_router(ServerState *srv) {
     if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/recall/reindex",     false, TRIPI_HTTP_ROUTE_INFERENCE,                          route_recall_reindex,         srv) != 0) return -1;
     if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/mkkv/pages",         false, TRIPI_HTTP_ROUTE_INFERENCE,                          route_mkkv_page_put,          srv) != 0) return -1;
     if (tripi_http_router_add_conn(&srv->router, "DELETE", "/v1/mkkv/pages/",      true,  TRIPI_HTTP_ROUTE_INFERENCE,                          route_mkkv_page_delete,       srv) != 0) return -1;
+    if (tripi_http_router_add_conn(&srv->router, "DELETE", "/v1/memory/session",   false, TRIPI_HTTP_ROUTE_NONE,                               route_memory_session_delete,  srv) != 0) return -1;
+
+    /* S6 Scoped Admin Operations (/v1/admin/drain, /v1/admin/resume, /v1/admin/models/{id}/{unload,reload}) */
+    tripi_admin_ctx_init(&srv->admin_ctx, &srv->lifecycle,
+                         tripi_server_models_manager(srv->models),
+                         &srv->auth, srv->model_drain_timeout_ms);
+    if (tripi_admin_register_routes(&srv->router, &srv->admin_ctx) != 0) return -1;
 
     /* Ollama-compatible /api/... endpoints routed through S5 model-scoped runtime state */
     TriPiOllamaBackend obe;
@@ -4754,8 +5360,9 @@ static int server_init_router(ServerState *srv) {
     obe.format_tags            = ollama_be_format_tags;
     obe.format_ps              = ollama_be_format_ps;
     obe.format_show            = ollama_be_format_show;
-    obe.handle_embed           = ollama_be_handle_embed;
-    obe.handle_keep_alive_ping = ollama_be_handle_keep_alive_ping;
+    obe.handle_embed              = ollama_be_handle_embed;
+    obe.handle_keep_alive_ping    = ollama_be_handle_keep_alive_ping;
+    obe.handle_keep_alive_ping_ex = ollama_be_handle_keep_alive_ping_ex;
     tripi_ollama_ctx_init(&srv->ollama_ctx, &srv->router.tp, &obe, srv);
     if (tripi_ollama_register_routes(&srv->router, &srv->ollama_ctx) != 0) {
         tripi_ollama_ctx_destroy(&srv->ollama_ctx);
@@ -5100,6 +5707,15 @@ static void server_cleanup_resources(ServerState *srv, bool router_inited) {
         tripi_server_models_destroy(srv->models);
         srv->models = NULL;
     }
+    /* R3: Drain and join episodic archive worker strictly BEFORE closing borrowed recall/archive! */
+    if (srv->episodic) {
+        tripi_episodic_archive_destroy(srv->episodic);
+        srv->episodic = NULL;
+    }
+    if (srv->mkkv_router) {
+        tripi_mkkv_router_destroy(srv->mkkv_router);
+        srv->mkkv_router = NULL;
+    }
     tripi_recall_store_close(srv->recall);
     srv->recall = NULL;
     tripi_tool_archive_destroy(srv->archive);
@@ -5164,6 +5780,12 @@ static void print_usage(const char *prog) {
         "  --otel-service-name <name> OTLP service.name attribute (default: tripi-server)\n"
         "  --tool-parser <mode>       Output tool parser: auto|qwen35_xml|qwen4_json|qwen4_xml|chatml_json|glimmer_atem|none (default: auto)\n"
         "  --recall-arbiter <mode>    Cost-aware recall arbiter: off|balanced|strict (default: off)\n"
+        "  --episodic-archive         Opt-in off-path episodic turn & large tool archive (default: off)\n"
+        "  --episodic-state-dir <dir> Optional directory for persisted episodic archive FIFO/epoch metadata\n"
+        "  --episodic-pressure-ratio <f> Logical context pressure trigger ratio (0.0..1.0, default: 0.70)\n"
+        "  --episodic-tool-chars <n>  Oversized tool output archival threshold in UTF-8 chars (default: 2048)\n"
+        "  --mkkv-auto-route          Opt-in automatic resident Gemma-4 MKKV page routing (default: off)\n"
+        "  --mkkv-auto-route-shadow   Opt-in shadow evaluation for MKKV auto-routing (exclusive with --mkkv-auto-route)\n"
         "  --max-body-mb <1..4096>    Maximum HTTP request body size in MiB (default: 32)\n"
         "  --shutdown-grace-ms <ms>   Graceful drain wait before forced cancel (0..600000, default: 30000)\n"
         "  --http-keep-alive-ms <ms>  Opt-in HTTP/1.1 keep-alive idle timeout (0=off..300000, default: 0)\n"
@@ -5275,6 +5897,14 @@ int main(int argc, char **argv) {
     bool                   tool_parser_cli_set = false;
     TriPiRecallArbiterMode recall_arbiter_mode = TRIPI_RECALL_ARBITER_OFF;
     bool                   recall_arbiter_cli_set = false;
+    bool                   episodic_cli_on = false;
+    const char            *episodic_state_dir = NULL;
+    double                 episodic_pressure_ratio = 0.0;
+    bool                   episodic_pressure_set = false;
+    size_t                 episodic_tool_chars = 0u;
+    bool                   episodic_tool_chars_set = false;
+    bool                   mkkv_auto_cli_on = false;
+    bool                   mkkv_auto_cli_shadow = false;
     const char *tmpl        = NULL;
     const char *recall_dir  = NULL;
     const char *index_dir   = NULL;
@@ -5387,6 +6017,54 @@ int main(int argc, char **argv) {
                 return 2;
             }
             recall_arbiter_cli_set = true;
+        }
+        else if (strcmp(a, "--episodic-archive") == 0) {
+            episodic_cli_on = true;
+        }
+        else if (strcmp(a, "--episodic-state-dir") == 0) {
+            if (i + 1 >= argc || !argv[i + 1][0]) {
+                fprintf(stderr, "error: --episodic-state-dir requires a directory path\n");
+                return 2;
+            }
+            episodic_state_dir = argv[++i];
+        }
+        else if (strcmp(a, "--episodic-pressure-ratio") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --episodic-pressure-ratio requires a float in (0.0, 1.0]\n");
+                return 2;
+            }
+            const char *v = argv[++i];
+            char *ep = NULL;
+            double pr = strtod(v, &ep);
+            if (!v[0] || ep == v || *ep != '\0' || !isfinite(pr) || pr <= 0.0 || pr > 1.0) {
+                fprintf(stderr, "error: --episodic-pressure-ratio must be a finite float in (0.0, 1.0]\n");
+                return 2;
+            }
+            episodic_pressure_ratio = pr;
+            episodic_pressure_set = true;
+        }
+        else if (strcmp(a, "--episodic-tool-chars") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --episodic-tool-chars requires a non-negative integer\n");
+                return 2;
+            }
+            const char *v = argv[++i];
+            char *ep = NULL;
+            errno = 0;
+            unsigned long long tc = strtoull(v, &ep, 10);
+            if (!v[0] || v[0] == '-' || v[0] == '+' || ep == v || *ep != '\0' ||
+                errno == ERANGE || tc > (1024ULL * 1024ULL)) {
+                fprintf(stderr, "error: --episodic-tool-chars must be an integer in [0, 1048576]\n");
+                return 2;
+            }
+            episodic_tool_chars = (size_t)tc;
+            episodic_tool_chars_set = true;
+        }
+        else if (strcmp(a, "--mkkv-auto-route") == 0) {
+            mkkv_auto_cli_on = true;
+        }
+        else if (strcmp(a, "--mkkv-auto-route-shadow") == 0) {
+            mkkv_auto_cli_shadow = true;
         }
         else if (strcmp(a, "--template") == 0 && i + 1 < argc) tmpl = argv[++i];
         else if (strcmp(a, "--npu-cache") == 0 && i + 1 < argc) cfg.npu_cache_dir = argv[++i];
@@ -5767,9 +6445,38 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* R3: Resolve episodic archive config (CLI > TRIPI_EPISODIC_* env > default OFF) */
+    TriPiEpisodicConfig ep_cfg;
+    tripi_episodic_config_default(&ep_cfg);
+    tripi_episodic_config_from_env(&ep_cfg);
+    if (episodic_cli_on) ep_cfg.enabled = true;
+    if (episodic_state_dir) {
+        snprintf(ep_cfg.state_dir, sizeof(ep_cfg.state_dir), "%s", episodic_state_dir);
+    }
+    if (episodic_pressure_set)   ep_cfg.pressure_ratio            = episodic_pressure_ratio;
+    if (episodic_tool_chars_set) ep_cfg.tool_output_trigger_chars = episodic_tool_chars;
+    {
+        char ep_err[256] = {0};
+        if (tripi_episodic_config_validate(&ep_cfg, ep_err, sizeof(ep_err)) != 0) {
+            fprintf(stderr, "error: invalid episodic archive config: %s\n",
+                    ep_err[0] ? ep_err : "validation failed");
+            return 2;
+        }
+    }
+
+    /* R6: Resolve MKKV auto-route mode (CLI > TRIPI_MKKV_AUTO_ROUTE env > default OFF) */
+    TriPiMkkvRouteMode mkkv_route_mode = TRIPI_MKKV_ROUTE_MODE_OFF;
+    if (tripi_mkkv_route_resolve_mode(mkkv_auto_cli_on, mkkv_auto_cli_shadow,
+                                      getenv("TRIPI_MKKV_AUTO_ROUTE"), &mkkv_route_mode) != 0) {
+        fprintf(stderr, "error: invalid or conflicting --mkkv-auto-route / --mkkv-auto-route-shadow / TRIPI_MKKV_AUTO_ROUTE\n");
+        return 2;
+    }
+
     ServerState srv;
     memset(&srv, 0, sizeof(srv));
     srv.model_drain_timeout_ms    = model_drain_ms;
+    srv.episodic_cfg              = ep_cfg;
+    srv.mkkv_route_mode           = mkkv_route_mode;
     srv.recall_top_k              = recall_k;
     srv.recall_auto               = recall_auto;
     srv.recall_min_score          = recall_min_score;
@@ -5894,6 +6601,8 @@ int main(int argc, char **argv) {
             "/v1/recall/ingest", "/v1/recall/query", "/v1/recall/compress",
             "/v1/recall/range", "/v1/recall/reindex",
             "/v1/mkkv/pages", "/v1/mkkv/pages/*",
+            "/v1/memory/session",
+            "/v1/admin/drain", "/v1/admin/resume", "/v1/admin/models/*",
             "/api/version", "/api/tags", "/api/ps", "/api/show",
             "/api/generate", "/api/chat", "/api/embed", "/api/embeddings"
         };
@@ -6056,13 +6765,15 @@ int main(int argc, char **argv) {
         if (!recall_edim_explicit && recall_edim == 0) recall_edim = 128;
     }
 
-    if (recall_dir && recall_dir[0] && tripi_auth_mode(&srv.auth) != TRIPI_AUTH_MODE_SCOPED) {
+    if (recall_dir && recall_dir[0] &&
+        (tripi_auth_mode(&srv.auth) != TRIPI_AUTH_MODE_SCOPED || srv.episodic_cfg.enabled)) {
         cpu_set_t saved_mask;
         bool has_saved = (pthread_getaffinity_np(pthread_self(), sizeof(saved_mask), &saved_mask) == 0);
         tripi_pin_recall_a520();
         srv.recall = tripi_recall_store_open_ex(recall_dir, NULL, NULL, recall_ow, recall_edim, recall_egguf);
         if (has_saved) (void)pthread_setaffinity_np(pthread_self(), sizeof(saved_mask), &saved_mask);
-        if (srv.recall && srv.recall_index_dir[0]) {
+        if (srv.recall && srv.recall_index_dir[0] &&
+            tripi_auth_mode(&srv.auth) != TRIPI_AUTH_MODE_SCOPED) {
             TriPiModelLease rlease;
             int rhttp = 200;
             (void)server_acquire_optional_recall_lease(&srv, NULL, &rlease, &rhttp, NULL, 0u);
@@ -6091,6 +6802,38 @@ int main(int argc, char **argv) {
         }
         if (!srv.recall) {
             fprintf(stderr, "[tripi-server] warning: failed to open recall store at %s\n", recall_dir);
+        }
+    }
+
+    /* R3: Initialize off-path episodic archive only when opted in (--episodic-archive / env) */
+    if (srv.episodic_cfg.enabled) {
+        if (!srv.episodic_cfg.state_dir[0] && recall_dir && recall_dir[0]) {
+            snprintf(srv.episodic_cfg.state_dir, sizeof(srv.episodic_cfg.state_dir), "%s", recall_dir);
+        }
+        TriPiEpisodicBackendOps ep_ops;
+        memset(&ep_ops, 0, sizeof(ep_ops));
+        ep_ops.recall_store = srv.recall;
+        ep_ops.tool_archive = srv.archive;
+        char ep_err[256] = {0};
+        srv.episodic = tripi_episodic_archive_create(&srv.episodic_cfg, &ep_ops, ep_err, sizeof(ep_err));
+        if (!srv.episodic) {
+            fprintf(stderr, "[tripi-server] fatal: failed to initialize episodic archive: %s\n",
+                    ep_err[0] ? ep_err : "unknown error");
+            server_cleanup_resources(&srv, false);
+            return 1;
+        }
+    }
+
+    /* R6: Initialize opt-in MKKV auto-router only when enabled or shadow */
+    if (srv.mkkv_route_mode != TRIPI_MKKV_ROUTE_MODE_OFF) {
+        TriPiMkkvRouteConfig mrcfg;
+        tripi_mkkv_route_config_default(&mrcfg);
+        mrcfg.mode = srv.mkkv_route_mode;
+        srv.mkkv_router = tripi_mkkv_router_create(&mrcfg);
+        if (!srv.mkkv_router) {
+            fprintf(stderr, "[tripi-server] fatal: failed to initialize MKKV auto-router\n");
+            server_cleanup_resources(&srv, false);
+            return 1;
         }
     }
 

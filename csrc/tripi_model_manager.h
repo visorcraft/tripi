@@ -255,6 +255,7 @@ typedef enum {
     TRIPI_MM_ERR_OOM           = -11, /* internal heap allocation failure (HTTP 500) */
     TRIPI_MM_ERR_STALE_LEASE   = -12, /* stale generation or duplicate/invalid lease release */
     TRIPI_MM_ERR_FAULTED       = -13, /* entry is FAULTED; requires explicit reload/retry */
+    TRIPI_MM_ERR_FORBIDDEN     = -14, /* policy mutation denied (admin/policy scope required, HTTP 403) */
 } TriPiModelMgrStatus;
 
 typedef struct TriPiModelManager TriPiModelManager;
@@ -346,6 +347,25 @@ typedef struct TriPiModelManagerStats {
     uint64_t           total_duplicate_lease_rejections;
     bool               shutting_down;
 } TriPiModelManagerStats;
+
+/* S6 keep_alive policy permission context (kept independent of tripi_auth.h so
+ * model manager stays self-contained for lightweight catalog/lease unit tests). */
+typedef struct TriPiKeepAlivePolicyCtx {
+    bool               shared_scoped_deployment;  /* true in multi-tenant scoped mode (--auth-config) */
+    bool               has_policy_mutation_scope; /* true iff caller holds explicit admin/policy scope */
+} TriPiKeepAlivePolicyCtx;
+
+/* Value-only outcome of tripi_model_manager_apply_keep_alive[_and_release](). */
+typedef struct TriPiKeepAliveResult {
+    TriPiModelState    state;
+    uint64_t           generation;
+    int64_t            effective_ttl_ms;
+    bool               pinned;
+    bool               pending_evict;
+    bool               eviction_enqueued;
+    bool               ignored_stale_generation;
+    bool               overridden_by_sticky_zero;
+} TriPiKeepAliveResult;
 
 /* Pluggable backend hooks invoked strictly OUTSIDE the S4 manager lock. */
 typedef struct TriPiModelRuntimeOps {
@@ -518,6 +538,55 @@ TriPiModelMgrStatus tripi_model_manager_set_residency_ms(TriPiModelManager *mgr,
 TriPiModelMgrStatus tripi_model_manager_set_residency(TriPiModelManager *mgr,
                                                       const char *id_or_alias,
                                                       int64_t ttl_seconds,
+                                                      char *err_buf, size_t err_cap);
+
+/* S6 Residency / keep_alive policy engine:
+ * - Pre-check permission without mutating state (returns TRIPI_MM_ERR_FORBIDDEN when
+ *   shared_scoped_deployment && !has_policy_mutation_scope attempts keep_alive=0, -1, or unpin).
+ * - apply_keep_alive[_ms]: serialized under manager lock; target_generation > 0 strictly
+ *   guards against evicting/mutating a newer replacement generation; ttl==0 sets sticky
+ *   pending_evict across overlapping leases (rejecting new acquires with DRAINING/503) and
+ *   evicts immediately when idle or on final matching lease release; ttl==-1 pins; ttl>0
+ *   updates idle expiry deadline unless sticky 0 is already pending on this generation.
+ * - apply_keep_alive_and_release[_ms]: atomically applies policy and releases the lease
+ *   under one manager mutex acquisition (always releases a valid lease even if policy fails). */
+TriPiModelMgrStatus tripi_model_manager_check_keep_alive_policy(
+                                                      TriPiModelManager *mgr,
+                                                      const char *id_or_alias,
+                                                      int64_t ttl_ms,
+                                                      const TriPiKeepAlivePolicyCtx *policy,
+                                                      char *err_buf, size_t err_cap);
+
+TriPiModelMgrStatus tripi_model_manager_apply_keep_alive_ms(
+                                                      TriPiModelManager *mgr,
+                                                      const char *id_or_alias,
+                                                      uint64_t target_generation,
+                                                      int64_t ttl_ms,
+                                                      const TriPiKeepAlivePolicyCtx *policy,
+                                                      TriPiKeepAliveResult *out_res,
+                                                      char *err_buf, size_t err_cap);
+
+TriPiModelMgrStatus tripi_model_manager_apply_keep_alive(
+                                                      TriPiModelManager *mgr,
+                                                      const char *id_or_alias,
+                                                      uint64_t target_generation,
+                                                      int64_t ttl_seconds,
+                                                      const TriPiKeepAlivePolicyCtx *policy,
+                                                      TriPiKeepAliveResult *out_res,
+                                                      char *err_buf, size_t err_cap);
+
+TriPiModelMgrStatus tripi_model_manager_apply_keep_alive_and_release_ms(
+                                                      TriPiModelLease *lease,
+                                                      int64_t ttl_ms,
+                                                      const TriPiKeepAlivePolicyCtx *policy,
+                                                      TriPiKeepAliveResult *out_res,
+                                                      char *err_buf, size_t err_cap);
+
+TriPiModelMgrStatus tripi_model_manager_apply_keep_alive_and_release(
+                                                      TriPiModelLease *lease,
+                                                      int64_t ttl_seconds,
+                                                      const TriPiKeepAlivePolicyCtx *policy,
+                                                      TriPiKeepAliveResult *out_res,
                                                       char *err_buf, size_t err_cap);
 
 TriPiModelMgrStatus tripi_model_manager_update_observed_bytes(TriPiModelManager *mgr,

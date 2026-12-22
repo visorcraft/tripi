@@ -1746,6 +1746,14 @@ static void mm_release_entry_mem_locked(TriPiModelManager *m, MMModelEntry *e,
     e->loading_peak_bytes    = 0;
 }
 
+static void mm_reset_entry_residency_to_spec_locked(TriPiModelManager *m, size_t idx) {
+    const TriPiCatalogModelSpec *sp = &m->catalog.models[idx];
+    MMModelEntry *e = &m->entries[idx];
+    e->pinned            = sp->pinned || (sp->ttl_seconds < 0);
+    e->ttl_ms            = e->pinned ? -1LL : (sp->ttl_seconds * 1000LL);
+    e->pending_evict_gen = 0;
+}
+
 static void mm_enqueue_destroy_locked(TriPiModelManager *m, size_t idx,
                                       bool is_eviction, bool is_ttl) {
     MMModelEntry *e = &m->entries[idx];
@@ -1861,6 +1869,7 @@ static void mm_evict_victim_inline_locked(TriPiModelManager *m, size_t victim_id
     v->destroying = false;
     if (v->state == TRIPI_MODEL_STATE_DRAINING) {
         v->state = TRIPI_MODEL_STATE_EMPTY;
+        mm_reset_entry_residency_to_spec_locked(m, victim_idx);
     }
     if (m->active_destroys > 0) m->active_destroys--;
     pthread_cond_broadcast(&m->destroy_cv);
@@ -1897,6 +1906,7 @@ static void *mm_destructor_thread(void *arg) {
         e->destroying = false;
         if (e->state == TRIPI_MODEL_STATE_DRAINING) {
             e->state = TRIPI_MODEL_STATE_EMPTY;
+            mm_reset_entry_residency_to_spec_locked(m, job.entry_index);
         }
         if (m->active_destroys > 0) m->active_destroys--;
         pthread_cond_broadcast(&m->destroy_cv);
@@ -2279,11 +2289,10 @@ static void mm_fill_snapshot_locked(const TriPiModelManager *m, size_t idx,
     out->device_policy             = spec->device_policy;
     out->state                     = e->state;
     out->generation                = e->generation;
+    bool pe = (e->pending_evict_gen != 0 && e->pending_evict_gen == e->generation);
     out->resident_bytes            = spec->resident_bytes;
     out->reserved_bytes            = e->reserved_bytes;
-    out->ttl_seconds               = (e->ttl_ms < 0) ? -1LL : (e->ttl_ms / 1000LL);
     out->preload                   = spec->preload;
-    out->pinned                    = e->pinned;
     out->active_leases             = e->active_leases;
     out->load_count                = e->load_count;
     out->evict_count               = e->evict_count;
@@ -2298,10 +2307,17 @@ static void mm_fill_snapshot_locked(const TriPiModelManager *m, size_t idx,
     out->ttl_evict_count           = e->ttl_evict_count;
     out->unload_count              = e->unload_count;
     out->last_used_ns              = e->last_used_ns;
-    out->ttl_ms                    = e->ttl_ms;
     out->has_device_reservation    = e->has_device_reservation;
-    out->pending_evict             = (e->pending_evict_gen != 0 &&
-                                      e->pending_evict_gen == e->generation);
+    out->pending_evict             = pe;
+    if (pe) {
+        out->pinned      = false;
+        out->ttl_ms      = 0LL;
+        out->ttl_seconds = 0LL;
+    } else {
+        out->pinned      = e->pinned;
+        out->ttl_ms      = e->ttl_ms;
+        out->ttl_seconds = (e->ttl_ms < 0) ? -1LL : (e->ttl_ms / 1000LL);
+    }
 }
 
 /* ---- Public S4 Functions ---- */
@@ -2322,6 +2338,7 @@ const char *tripi_model_mgr_status_name(TriPiModelMgrStatus st) {
         case TRIPI_MM_ERR_OOM:           return "ERR_OOM";
         case TRIPI_MM_ERR_STALE_LEASE:   return "ERR_STALE_LEASE";
         case TRIPI_MM_ERR_FAULTED:       return "ERR_FAULTED";
+        case TRIPI_MM_ERR_FORBIDDEN:     return "ERR_FORBIDDEN";
     }
     return "ERR_UNKNOWN";
 }
@@ -2606,6 +2623,7 @@ TriPiModelMgrStatus tripi_model_manager_preload_all(TriPiModelManager *mgr,
                 mm_release_entry_mem_locked(mgr, e, res, obs);
                 e->destroying = false;
                 e->state      = TRIPI_MODEL_STATE_EMPTY;
+                mm_reset_entry_residency_to_spec_locked(mgr, j);
                 if (mgr->active_destroys > 0) mgr->active_destroys--;
                 pthread_cond_broadcast(&mgr->destroy_cv);
                 pthread_cond_broadcast(&mgr->state_cv);
@@ -3015,6 +3033,7 @@ TriPiModelMgrStatus tripi_model_manager_unload(TriPiModelManager *mgr,
     mm_release_entry_mem_locked(mgr, e, res, obs);
     e->destroying = false;
     e->state      = TRIPI_MODEL_STATE_EMPTY;
+    mm_reset_entry_residency_to_spec_locked(mgr, idx);
     e->unload_count++;
     if (mgr->active_destroys > 0) mgr->active_destroys--;
     mgr->active_ops--;
@@ -3122,6 +3141,7 @@ static TriPiModelMgrStatus mm_reload_impl(TriPiModelManager *mgr,
         pthread_mutex_lock(&mgr->mu);
 
         mm_release_entry_mem_locked(mgr, e, old_res, old_obs);
+        mm_reset_entry_residency_to_spec_locked(mgr, idx);
         e->destroying = false;
         if (mgr->active_destroys > 0) mgr->active_destroys--;
         destroyed_old = true;
@@ -3237,6 +3257,390 @@ TriPiModelMgrStatus tripi_model_manager_reset_fault(TriPiModelManager *mgr,
     return TRIPI_MM_OK;
 }
 
+static void mm_fill_keep_alive_result_locked(const MMModelEntry *e,
+                                             bool eviction_enqueued,
+                                             bool ignored_stale_gen,
+                                             bool overridden_sticky_zero,
+                                             TriPiKeepAliveResult *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!e) return;
+    bool pe = eviction_enqueued ||
+              (e->pending_evict_gen != 0 && e->pending_evict_gen == e->generation);
+    out->state                     = e->state;
+    out->generation                = e->generation;
+    out->pending_evict             = pe;
+    out->pinned                    = pe ? false : e->pinned;
+    out->effective_ttl_ms          = pe ? 0LL : e->ttl_ms;
+    out->eviction_enqueued         = eviction_enqueued;
+    out->ignored_stale_generation  = ignored_stale_gen;
+    out->overridden_by_sticky_zero = overridden_sticky_zero;
+}
+
+static TriPiModelMgrStatus mm_check_keep_alive_policy_locked(
+    const MMModelEntry *e,
+    const TriPiCatalogModelSpec *spec,
+    int64_t ttl_ms,
+    const TriPiKeepAlivePolicyCtx *policy,
+    char *err_buf, size_t err_cap
+) {
+    if (!policy || !policy->shared_scoped_deployment || policy->has_policy_mutation_scope) {
+        return TRIPI_MM_OK;
+    }
+    const char *mid = (spec && spec->id) ? spec->id : "(unknown)";
+    if (ttl_ms == 0LL) {
+        mm_set_err(err_buf, err_cap,
+                   "evicting shared model '%s' (keep_alive=0) requires explicit admin/policy-mutation scope",
+                   mid);
+        return TRIPI_MM_ERR_FORBIDDEN;
+    }
+    if (ttl_ms < 0LL) {
+        mm_set_err(err_buf, err_cap,
+                   "pinning shared model '%s' (keep_alive=-1) requires explicit admin/policy-mutation scope",
+                   mid);
+        return TRIPI_MM_ERR_FORBIDDEN;
+    }
+    if (e && e->pinned) {
+        mm_set_err(err_buf, err_cap,
+                   "unpinning shared model '%s' requires explicit admin/policy-mutation scope",
+                   mid);
+        return TRIPI_MM_ERR_FORBIDDEN;
+    }
+    return TRIPI_MM_OK;
+}
+
+static TriPiModelMgrStatus mm_apply_keep_alive_locked(
+    TriPiModelManager *mgr,
+    size_t idx,
+    uint64_t target_generation,
+    int64_t ttl_ms,
+    const TriPiKeepAlivePolicyCtx *policy,
+    bool allow_empty_zero_config,
+    TriPiKeepAliveResult *out_res,
+    char *err_buf, size_t err_cap
+) {
+    MMModelEntry *e = &mgr->entries[idx];
+    const TriPiCatalogModelSpec *spec = &mgr->catalog.models[idx];
+
+    if (mgr->shutting_down) {
+        mm_fill_keep_alive_result_locked(e, false, false, false, out_res);
+        mm_set_err(err_buf, err_cap, "model manager is shutting down");
+        return TRIPI_MM_ERR_SHUTDOWN;
+    }
+    if (ttl_ms < -1LL || ttl_ms > TRIPI_CATALOG_MAX_TTL_S * 1000LL) {
+        mm_fill_keep_alive_result_locked(e, false, false, false, out_res);
+        mm_set_err(err_buf, err_cap, "ttl_ms %" PRId64 " out of range", ttl_ms);
+        return TRIPI_MM_ERR_INVAL;
+    }
+
+    TriPiModelMgrStatus pst = mm_check_keep_alive_policy_locked(e, spec, ttl_ms, policy, err_buf, err_cap);
+    if (pst != TRIPI_MM_OK) {
+        mm_fill_keep_alive_result_locked(e, false, false, false, out_res);
+        return pst;
+    }
+
+    if (target_generation != 0u) {
+        if (e->state != TRIPI_MODEL_STATE_READY || e->generation != target_generation) {
+            mm_fill_keep_alive_result_locked(e, false, true, false, out_res);
+            mm_set_err(err_buf, err_cap,
+                       "stale generation %" PRIu64 " ignored for model '%s' (current %" PRIu64 ", state %s)",
+                       target_generation, spec->id, e->generation, tripi_model_state_name(e->state));
+            return TRIPI_MM_ERR_STALE_LEASE;
+        }
+    } else {
+        if (e->state == TRIPI_MODEL_STATE_EMPTY || e->state == TRIPI_MODEL_STATE_FAULTED) {
+            if (ttl_ms < 0LL) {
+                e->pinned            = true;
+                e->ttl_ms            = -1LL;
+                e->pending_evict_gen = 0;
+            } else if (ttl_ms > 0LL) {
+                e->pinned            = false;
+                e->ttl_ms            = ttl_ms;
+                e->pending_evict_gen = 0;
+            } else if (allow_empty_zero_config) {
+                e->pinned            = false;
+                e->ttl_ms            = 0LL;
+                e->pending_evict_gen = 0;
+            }
+            mm_fill_keep_alive_result_locked(e, false, false, false, out_res);
+            pthread_cond_broadcast(&mgr->state_cv);
+            return TRIPI_MM_OK;
+        }
+        if (e->state == TRIPI_MODEL_STATE_DRAINING) {
+            mm_fill_keep_alive_result_locked(e, false, false, false, out_res);
+            if (ttl_ms == 0LL) {
+                return TRIPI_MM_OK;
+            }
+            mm_set_err(err_buf, err_cap, "model '%s' is DRAINING", spec->id);
+            return TRIPI_MM_ERR_DRAINING;
+        }
+        if (e->state == TRIPI_MODEL_STATE_LOADING || e->state == TRIPI_MODEL_STATE_RELOADING) {
+            mm_fill_keep_alive_result_locked(e, false, false, false, out_res);
+            mm_set_err(err_buf, err_cap, "model '%s' is busy (%s)",
+                       spec->id, tripi_model_state_name(e->state));
+            return TRIPI_MM_ERR_BUSY;
+        }
+    }
+
+    /* Entry is READY (and generation matches when target_generation != 0) */
+    bool eviction_enqueued = false;
+    bool overridden_sticky = false;
+
+    if (ttl_ms == 0LL) {
+        /* Sticky immediate eviction on THIS generation only (never poisons replacement gen!) */
+        e->pending_evict_gen = e->generation;
+        if (!e->preload_pin && e->active_leases == 0 && e->coalesced_waiters == 0) {
+            mm_enqueue_destroy_locked(mgr, idx, /*is_eviction=*/true, /*is_ttl=*/true);
+            eviction_enqueued = true;
+        }
+    } else if (e->pending_evict_gen != 0 && e->pending_evict_gen == e->generation) {
+        /* Sticky 0 already active on this generation: overlapping positive/pinned policies MUST NOT clear it! */
+        overridden_sticky = true;
+    } else if (ttl_ms < 0LL) {
+        e->pinned       = true;
+        e->ttl_ms       = -1LL;
+        e->last_used_ns = mm_now_mono_ns();
+    } else {
+        e->pinned       = false;
+        e->ttl_ms       = ttl_ms;
+        e->last_used_ns = mm_now_mono_ns();
+        if (e->active_leases == 0) {
+            pthread_cond_signal(&mgr->reaper_cv);
+        }
+    }
+
+    mm_fill_keep_alive_result_locked(e, eviction_enqueued, false, overridden_sticky, out_res);
+    pthread_cond_broadcast(&mgr->state_cv);
+    return TRIPI_MM_OK;
+}
+
+TriPiModelMgrStatus tripi_model_manager_check_keep_alive_policy(
+    TriPiModelManager *mgr,
+    const char *id_or_alias,
+    int64_t ttl_ms,
+    const TriPiKeepAlivePolicyCtx *policy,
+    char *err_buf, size_t err_cap
+) {
+    if (err_buf && err_cap > 0u) err_buf[0] = '\0';
+    if (ttl_ms < -1LL || ttl_ms > TRIPI_CATALOG_MAX_TTL_S * 1000LL) {
+        mm_set_err(err_buf, err_cap, "ttl_ms %" PRId64 " out of range", ttl_ms);
+        return TRIPI_MM_ERR_INVAL;
+    }
+    if (!policy || !policy->shared_scoped_deployment || policy->has_policy_mutation_scope) {
+        return TRIPI_MM_OK;
+    }
+    if (mgr && id_or_alias && id_or_alias[0]) {
+        size_t idx = 0u;
+        if (tripi_model_catalog_find_index(&mgr->catalog, id_or_alias, &idx) != 0) {
+            mm_set_err(err_buf, err_cap, "unknown model '%s'", id_or_alias);
+            return TRIPI_MM_ERR_NOT_FOUND;
+        }
+        pthread_mutex_lock(&mgr->mu);
+        TriPiModelMgrStatus st = mm_check_keep_alive_policy_locked(
+            &mgr->entries[idx], &mgr->catalog.models[idx], ttl_ms, policy, err_buf, err_cap);
+        pthread_mutex_unlock(&mgr->mu);
+        return st;
+    }
+    return mm_check_keep_alive_policy_locked(NULL, NULL, ttl_ms, policy, err_buf, err_cap);
+}
+
+TriPiModelMgrStatus tripi_model_manager_apply_keep_alive_ms(
+    TriPiModelManager *mgr,
+    const char *id_or_alias,
+    uint64_t target_generation,
+    int64_t ttl_ms,
+    const TriPiKeepAlivePolicyCtx *policy,
+    TriPiKeepAliveResult *out_res,
+    char *err_buf, size_t err_cap
+) {
+    if (err_buf && err_cap > 0u) err_buf[0] = '\0';
+    if (out_res) memset(out_res, 0, sizeof(*out_res));
+    if (!mgr || !id_or_alias || !id_or_alias[0]) {
+        mm_set_err(err_buf, err_cap, "invalid argument to tripi_model_manager_apply_keep_alive");
+        return TRIPI_MM_ERR_INVAL;
+    }
+    size_t idx = 0u;
+    if (tripi_model_catalog_find_index(&mgr->catalog, id_or_alias, &idx) != 0) {
+        mm_set_err(err_buf, err_cap, "unknown model '%s'", id_or_alias);
+        return TRIPI_MM_ERR_NOT_FOUND;
+    }
+    pthread_mutex_lock(&mgr->mu);
+    TriPiModelMgrStatus st = mm_apply_keep_alive_locked(
+        mgr, idx, target_generation, ttl_ms, policy,
+        /*allow_empty_zero_config=*/false, out_res, err_buf, err_cap);
+    pthread_mutex_unlock(&mgr->mu);
+    return st;
+}
+
+TriPiModelMgrStatus tripi_model_manager_apply_keep_alive(
+    TriPiModelManager *mgr,
+    const char *id_or_alias,
+    uint64_t target_generation,
+    int64_t ttl_seconds,
+    const TriPiKeepAlivePolicyCtx *policy,
+    TriPiKeepAliveResult *out_res,
+    char *err_buf, size_t err_cap
+) {
+    if (err_buf && err_cap > 0u) err_buf[0] = '\0';
+    if (out_res) memset(out_res, 0, sizeof(*out_res));
+    if (ttl_seconds < -1LL || ttl_seconds > TRIPI_CATALOG_MAX_TTL_S) {
+        mm_set_err(err_buf, err_cap, "ttl_seconds %" PRId64 " out of range", ttl_seconds);
+        return TRIPI_MM_ERR_INVAL;
+    }
+    int64_t ttl_ms = (ttl_seconds < 0LL) ? -1LL : (ttl_seconds * 1000LL);
+    return tripi_model_manager_apply_keep_alive_ms(
+        mgr, id_or_alias, target_generation, ttl_ms, policy, out_res, err_buf, err_cap);
+}
+
+TriPiModelMgrStatus tripi_model_manager_apply_keep_alive_and_release_ms(
+    TriPiModelLease *lease,
+    int64_t ttl_ms,
+    const TriPiKeepAlivePolicyCtx *policy,
+    TriPiKeepAliveResult *out_res,
+    char *err_buf, size_t err_cap
+) {
+    if (err_buf && err_cap > 0u) err_buf[0] = '\0';
+    if (out_res) memset(out_res, 0, sizeof(*out_res));
+    if (!lease || !lease->active || !lease->manager || lease->lease_id == 0u) {
+        if (lease) {
+            lease->active   = false;
+            lease->runtime  = NULL;
+            lease->lease_id = 0u;
+        }
+        mm_set_err(err_buf, err_cap, "invalid or inactive model lease");
+        return TRIPI_MM_ERR_STALE_LEASE;
+    }
+
+    TriPiModelManager *m = lease->manager;
+    size_t   idx         = lease->entry_index;
+    uint64_t gen         = lease->generation;
+    uint64_t lid         = lease->lease_id;
+
+    pthread_mutex_lock(&m->mu);
+
+    if (idx >= m->n_entries) {
+        m->total_stale_lease_rejections++;
+        pthread_mutex_unlock(&m->mu);
+        lease->active     = false;
+        lease->runtime    = NULL;
+        lease->lease_id   = 0u;
+        lease->generation = 0u;
+        lease->manager    = NULL;
+        mm_set_err(err_buf, err_cap, "lease entry_index out of range");
+        return TRIPI_MM_ERR_INVAL;
+    }
+
+    MMModelEntry *e = &m->entries[idx];
+    const TriPiCatalogModelSpec *spec = &m->catalog.models[idx];
+
+    /* Generation check FIRST: never mutate or decrement a newer generation! */
+    if (e->generation != gen || gen == 0u) {
+        m->total_stale_lease_rejections++;
+        mm_fill_keep_alive_result_locked(e, false, true, false, out_res);
+        pthread_mutex_unlock(&m->mu);
+        lease->active     = false;
+        lease->runtime    = NULL;
+        lease->lease_id   = 0u;
+        lease->generation = 0u;
+        lease->manager    = NULL;
+        mm_set_err(err_buf, err_cap, "stale lease generation");
+        return TRIPI_MM_ERR_STALE_LEASE;
+    }
+
+    if (!mm_lease_set_remove(&e->lease_ids, lid)) {
+        m->total_duplicate_lease_rejections++;
+        mm_fill_keep_alive_result_locked(e, false, true, false, out_res);
+        pthread_mutex_unlock(&m->mu);
+        lease->active     = false;
+        lease->runtime    = NULL;
+        lease->lease_id   = 0u;
+        lease->generation = 0u;
+        lease->manager    = NULL;
+        mm_set_err(err_buf, err_cap, "duplicate lease release rejected");
+        return TRIPI_MM_ERR_STALE_LEASE;
+    }
+
+    /* Lease is now released atomically under m->mu */
+    e->active_leases  = (uint32_t)e->lease_ids.count;
+    e->last_used_ns   = mm_now_mono_ns();
+    e->lru_seq        = ++m->lru_clock;
+
+    lease->active     = false;
+    lease->runtime    = NULL;
+    lease->lease_id   = 0u;
+    lease->generation = 0u;
+    lease->manager    = NULL;
+
+    /* Apply keep_alive policy atomically under the SAME mutex hold */
+    TriPiModelMgrStatus ret = TRIPI_MM_OK;
+    bool overridden_sticky  = false;
+    bool eviction_enqueued  = false;
+
+    if (ttl_ms < -1LL || ttl_ms > TRIPI_CATALOG_MAX_TTL_S * 1000LL) {
+        mm_set_err(err_buf, err_cap, "ttl_ms %" PRId64 " out of range", ttl_ms);
+        ret = TRIPI_MM_ERR_INVAL;
+    } else {
+        TriPiModelMgrStatus pst = mm_check_keep_alive_policy_locked(
+            e, spec, ttl_ms, policy, err_buf, err_cap);
+        if (pst != TRIPI_MM_OK) {
+            ret = pst;
+        } else if (e->state == TRIPI_MODEL_STATE_READY) {
+            if (ttl_ms == 0LL) {
+                e->pending_evict_gen = e->generation;
+            } else if (e->pending_evict_gen != 0 && e->pending_evict_gen == e->generation) {
+                overridden_sticky = true;
+            } else if (ttl_ms < 0LL) {
+                e->pinned = true;
+                e->ttl_ms = -1LL;
+            } else {
+                e->pinned = false;
+                e->ttl_ms = ttl_ms;
+            }
+        }
+    }
+
+    /* Final matching lease release trigger */
+    if (e->active_leases == 0) {
+        pthread_cond_broadcast(&m->state_cv);
+        if (!m->shutting_down &&
+            e->state == TRIPI_MODEL_STATE_READY &&
+            e->coalesced_waiters == 0 &&
+            !e->preload_pin) {
+            if ((e->pending_evict_gen != 0 && e->pending_evict_gen == e->generation) ||
+                (!e->pinned && e->ttl_ms == 0LL)) {
+                mm_enqueue_destroy_locked(m, idx, /*is_eviction=*/true, /*is_ttl=*/true);
+                eviction_enqueued = true;
+            } else if (!e->pinned && e->ttl_ms > 0LL) {
+                pthread_cond_signal(&m->reaper_cv);
+            }
+        }
+    }
+
+    mm_fill_keep_alive_result_locked(e, eviction_enqueued, false, overridden_sticky, out_res);
+    pthread_mutex_unlock(&m->mu);
+    return ret;
+}
+
+TriPiModelMgrStatus tripi_model_manager_apply_keep_alive_and_release(
+    TriPiModelLease *lease,
+    int64_t ttl_seconds,
+    const TriPiKeepAlivePolicyCtx *policy,
+    TriPiKeepAliveResult *out_res,
+    char *err_buf, size_t err_cap
+) {
+    if (err_buf && err_cap > 0u) err_buf[0] = '\0';
+    if (out_res) memset(out_res, 0, sizeof(*out_res));
+    if (ttl_seconds < -1LL || ttl_seconds > TRIPI_CATALOG_MAX_TTL_S) {
+        /* Release valid lease so caller never leaks even on invalid ttl_seconds */
+        if (lease && lease->active) (void)tripi_model_lease_release(lease);
+        mm_set_err(err_buf, err_cap, "ttl_seconds %" PRId64 " out of range", ttl_seconds);
+        return TRIPI_MM_ERR_INVAL;
+    }
+    int64_t ttl_ms = (ttl_seconds < 0LL) ? -1LL : (ttl_seconds * 1000LL);
+    return tripi_model_manager_apply_keep_alive_and_release_ms(
+        lease, ttl_ms, policy, out_res, err_buf, err_cap);
+}
+
 TriPiModelMgrStatus tripi_model_manager_set_residency_ms(TriPiModelManager *mgr,
                                                          const char *id_or_alias,
                                                          int64_t ttl_ms,
@@ -3257,40 +3661,11 @@ TriPiModelMgrStatus tripi_model_manager_set_residency_ms(TriPiModelManager *mgr,
     }
 
     pthread_mutex_lock(&mgr->mu);
-    if (mgr->shutting_down) {
-        pthread_mutex_unlock(&mgr->mu);
-        mm_set_err(err_buf, err_cap, "model manager is shutting down");
-        return TRIPI_MM_ERR_SHUTDOWN;
-    }
-
-    MMModelEntry *e = &mgr->entries[idx];
-    if (ttl_ms < 0) {
-        e->pinned            = true;
-        e->ttl_ms            = -1LL;
-        e->pending_evict_gen = 0;
-    } else if (ttl_ms > 0) {
-        e->pinned            = false;
-        e->ttl_ms            = ttl_ms;
-        e->pending_evict_gen = 0;
-        if (e->state == TRIPI_MODEL_STATE_READY && e->active_leases == 0) {
-            pthread_cond_signal(&mgr->reaper_cv);
-        }
-    } else {
-        /* ttl_ms == 0: immediate unload (sticky for current generation if leases active) */
-        e->pinned = false;
-        e->ttl_ms = 0LL;
-        if (e->state == TRIPI_MODEL_STATE_READY && !e->preload_pin) {
-            if (e->active_leases == 0 && e->coalesced_waiters == 0) {
-                mm_enqueue_destroy_locked(mgr, idx, /*is_eviction=*/true, /*is_ttl=*/true);
-            } else {
-                e->pending_evict_gen = e->generation;
-            }
-        }
-    }
-
-    pthread_cond_broadcast(&mgr->state_cv);
+    TriPiModelMgrStatus st = mm_apply_keep_alive_locked(
+        mgr, idx, /*target_generation=*/0u, ttl_ms, /*policy=*/NULL,
+        /*allow_empty_zero_config=*/true, /*out_res=*/NULL, err_buf, err_cap);
     pthread_mutex_unlock(&mgr->mu);
-    return TRIPI_MM_OK;
+    return st;
 }
 
 TriPiModelMgrStatus tripi_model_manager_set_residency(TriPiModelManager *mgr,

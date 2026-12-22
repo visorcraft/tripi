@@ -83,6 +83,12 @@ typedef struct {
     const TriPiJson   *joptions;                /* borrowed from parsed request JSON "options" */
     TriPiSchedPriority priority;                /* optional "tripi_priority" (default NORMAL) */
     uint32_t           queue_timeout_ms;        /* optional "tripi_queue_timeout_ms" (0 = inherit) */
+    /* S6 / R3 extensions (append-only, safe to zero-init) */
+    int64_t            keep_alive_ms;           /* exact ms (-1 = pin, 0 = unload, >0 = idle ms) */
+    const char        *conversation_id;         /* optional borrowed conversation_id (R3) */
+    size_t             conversation_id_len;
+    bool               archive_opt_out_explicit;
+    bool               archive_opt_out;
 } TriPiOllamaGenReq;
 
 typedef struct {
@@ -151,6 +157,16 @@ typedef struct {
                                    char *out_model, size_t out_model_cap,
                                    int64_t *out_load_ns,
                                    int *err_status, char *err_msg, size_t err_cap);
+
+    /* Optional S6 extended keep_alive ping hook (append-only; NULL falls back to
+     * handle_keep_alive_ping). Receives connection, HTTP request, and parsed TriPiOllamaGenReq
+     * (including exact keep_alive_ms and auth headers) for real manager residency + policy checks. */
+    int  (*handle_keep_alive_ping_ex)(void *user, TriPiHttpConn *conn,
+                                      const TriPiHttpReq *http_req,
+                                      const TriPiOllamaGenReq *oreq,
+                                      char *out_model, size_t out_model_cap,
+                                      int64_t *out_load_ns,
+                                      int *err_status, char *err_msg, size_t err_cap);
 } TriPiOllamaBackend;
 
 typedef struct {
@@ -177,8 +193,12 @@ int  tripi_ollama_register_routes(TriPiHttpRouter *router, TriPiOllamaContext *c
 bool tripi_ollama_model_matches(const char *requested, const char *served);
 
 /* Parse Ollama keep_alive JSON value (number of seconds or duration string like "5m", "1h30m", "0s", "-1").
- * Returns 0 on success, -1 on invalid format. */
+ * Returns 0 on success, -1 on invalid format or overflow. */
 int  tripi_ollama_parse_keep_alive(const TriPiJson *jval, int64_t *out_seconds);
+
+/* Exact millisecond variant of tripi_ollama_parse_keep_alive: preserves sub-second positive
+ * durations (e.g. "250ms" -> 250) instead of truncating to 0. Returns -1 on pin, 0 on unload. */
+int  tripi_ollama_parse_keep_alive_ms(const TriPiJson *jval, int64_t *out_ms);
 
 /* Format UTC ISO-8601 timestamp with microsecond precision: "YYYY-MM-DDTHH:MM:SS.uuuuuuZ". */
 void tripi_ollama_format_timestamp(time_t sec, long nsec, char out[36]);
