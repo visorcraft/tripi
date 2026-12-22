@@ -1,0 +1,1944 @@
+#!/usr/bin/env python3
+"""
+tools/replica_router/router.py - Zero-dependency Python 3 multi-board
+authenticated model-aware HTTP/SSE replica router & transfer-economics probe
+for TriPi (Phase 10 X5).
+
+Key guarantees:
+  - Zero external dependencies (Python 3 stdlib only).
+  - Periodic /health + /ready probing with exponential backoff and circuit
+    breaking for unhealthy, draining (503), or lost CIX P1 replicas.
+  - Model-aware + prefix-locality consistent-hashing routing (mapping
+    (model, tenant, prefix_digest) deterministically to warm replicas while
+    enforcing per-replica max_inflight admission caps -> 503 backpressure).
+  - Bounded pre-first-byte retries ONLY: once the first HTTP response byte has
+    been emitted to the client, strictly ZERO retries occur (preventing
+    duplicate tokens or duplicate side effects).
+  - Immediate client-disconnect cancellation propagation: monitors the client
+    socket and aborts/closes the downstream replica socket immediately on peer
+    close so the replica cancels active prefill/decode promptly.
+  - Constant-time SHA-256 authentication validation & credential forwarding with
+    strict CRLF/conflict rejection and redacted logging (never logs raw tokens).
+  - Built-in --probe-economics CLI mode printing analytical transfer-vs-recompute,
+    disaggregation, and pipeline crossover curves for 1 Gbps, 2.5 Gbps, and
+    10 Gbps Ethernet without fabricating live multi-board hardware measurements.
+"""
+
+from __future__ import annotations
+
+import argparse
+import bisect
+import hashlib
+import hmac
+import http.client
+import http.server
+import json
+import logging
+import math
+import os
+import re
+import select
+import signal
+import socket
+import socketserver
+import ssl
+import sys
+import threading
+import time
+import urllib.parse
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+
+ROUTER_VERSION = "1.0.0"
+
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,63}$")
+SAFE_REQ_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+SENSITIVE_HEADER_NAMES: Set[str] = {
+    "authorization",
+    "x-api-key",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "x-tripi-peer-secret",
+}
+
+HOP_BY_HOP_HEADERS: Set[str] = {
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+    "host",
+    "content-length",
+}
+
+DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB
+DEFAULT_TRANSFER_MARGIN = 0.15
+
+
+# ============================================================================
+# Redaction & Authentication Helpers
+# ============================================================================
+
+def sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def redact_token_fingerprint(token: str) -> str:
+    """Return a non-reversible short SHA-256 fingerprint safe for logs/locality."""
+    return "sha256:" + sha256_hex(token.encode("utf-8", errors="surrogatepass"))[:12]
+
+
+def redact_headers(headers: Iterable[Tuple[str, str]]) -> Dict[str, str]:
+    """Return a copy of HTTP headers with all secret/credential values redacted."""
+    out: Dict[str, str] = {}
+    for k, v in headers:
+        lk = k.lower()
+        if lk in SENSITIVE_HEADER_NAMES:
+            out[k] = "[REDACTED]"
+        else:
+            out[k] = v
+    return out
+
+
+def has_crlf_or_nul(s: str) -> bool:
+    return ("\r" in s) or ("\n" in s) or ("\x00" in s)
+
+
+class CredentialError(Exception):
+    def __init__(self, status: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+
+
+def extract_client_credentials(headers: http.client.HTTPMessage) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Extract canonical client credential token from Authorization / X-API-Key.
+
+    Returns (token, scheme_header_used) or (None, None) when no auth headers exist.
+    Raises CredentialError(400) on malformed, duplicate, or conflicting credentials.
+    """
+    auth_vals = headers.get_all("Authorization") or []
+    key_vals = headers.get_all("X-API-Key") or []
+
+    if len(auth_vals) > 1:
+        raise CredentialError(400, "duplicate_authorization", "duplicate Authorization header")
+    if len(key_vals) > 1:
+        raise CredentialError(400, "duplicate_api_key", "duplicate X-API-Key header")
+
+    auth_token: Optional[str] = None
+    if auth_vals:
+        raw = auth_vals[0]
+        if has_crlf_or_nul(raw):
+            raise CredentialError(400, "invalid_header", "forbidden control character in Authorization")
+        parts = raw.strip().split(None, 1)
+        if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+            raise CredentialError(400, "malformed_authorization", "Authorization must be 'Bearer <token>'")
+        auth_token = parts[1].strip()
+        if any(c.isspace() for c in auth_token) or len(auth_token) > 255:
+            raise CredentialError(400, "malformed_authorization", "invalid Bearer token format")
+
+    key_token: Optional[str] = None
+    if key_vals:
+        raw = key_vals[0]
+        if has_crlf_or_nul(raw):
+            raise CredentialError(400, "invalid_header", "forbidden control character in X-API-Key")
+        key_token = raw.strip()
+        if not key_token or any(c.isspace() for c in key_token) or len(key_token) > 255:
+            raise CredentialError(400, "malformed_api_key", "invalid X-API-Key format")
+
+    if auth_token is not None and key_token is not None:
+        if not hmac.compare_digest(auth_token.encode("utf-8"), key_token.encode("utf-8")):
+            raise CredentialError(
+                400,
+                "conflicting_credentials",
+                "Authorization and X-API-Key headers carry different credentials",
+            )
+        return auth_token, "authorization"
+    if auth_token is not None:
+        return auth_token, "authorization"
+    if key_token is not None:
+        return key_token, "x-api-key"
+    return None, None
+
+
+def verify_token_constant_time(token: Optional[str], allowed_sha256_hex: Sequence[str]) -> bool:
+    """Verify token against all allowed SHA-256 hex digests without short-circuiting."""
+    if not allowed_sha256_hex:
+        return True
+    if not token:
+        return False
+    presented = sha256_hex(token.encode("utf-8")).encode("ascii")
+    matched = False
+    for expected in allowed_sha256_hex:
+        # Always iterate over every configured key slot (no early return)
+        if hmac.compare_digest(presented, expected.encode("ascii")):
+            matched = True
+    return matched
+
+
+# ============================================================================
+# Transfer-vs-Recompute & Disaggregation Economics Calculator
+# ============================================================================
+
+@dataclass(frozen=True)
+class EconomicsInput:
+    prefix_tokens: int
+    link_bandwidth_mbps: float
+    rtt_handshake_ms: float
+    serdes_ms: float
+    target_prefill_tps: float
+    kv_bytes: int = 0
+    bytes_per_token: float = 0.0
+    fixed_state_bytes: int = 0
+    local_prefill_overhead_ms: float = 0.0
+    transfer_win_margin: float = DEFAULT_TRANSFER_MARGIN
+    state_complete: bool = True
+    kv_layout_compatible: bool = True
+    replica_has_warm_prefix: bool = False
+
+
+@dataclass(frozen=True)
+class EconomicsResult:
+    decision: str  # "TRANSFER" | "RECOMPUTE_LOCAL" | "INDEPENDENT_REPLICA"
+    prefer_independent_replicas: bool
+    can_break_even: bool
+    can_break_even_with_margin: bool
+    effective_total_bytes: int
+    effective_bytes_per_token: float
+    wire_transfer_ms: float
+    total_transfer_ms: float
+    local_recompute_ms: float
+    time_saved_ms: float
+    transfer_speedup_ratio: float
+    breakeven_prefix_tokens: float
+    margin_breakeven_tokens: float
+    reason: str
+
+
+def evaluate_transfer_economics(inp: EconomicsInput) -> EconomicsResult:
+    """
+    Analytical transfer-vs-recompute calculator matching
+    tripi_ckpt_transfer_eval_economics() in csrc/tripi_ckpt_transfer.c.
+    """
+    if inp.prefix_tokens <= 0:
+        raise ValueError("prefix_tokens must be > 0")
+    if not math.isfinite(inp.link_bandwidth_mbps) or inp.link_bandwidth_mbps <= 0.0:
+        raise ValueError("link_bandwidth_mbps must be finite and > 0")
+    if not math.isfinite(inp.target_prefill_tps) or inp.target_prefill_tps <= 0.0:
+        raise ValueError("target_prefill_tps must be finite and > 0")
+    if inp.rtt_handshake_ms < 0.0 or inp.serdes_ms < 0.0 or inp.local_prefill_overhead_ms < 0.0:
+        raise ValueError("latencies must be >= 0")
+    margin = inp.transfer_win_margin if inp.transfer_win_margin > 0.0 else DEFAULT_TRANSFER_MARGIN
+    if not (0.0 <= margin < 0.95):
+        raise ValueError("transfer_win_margin must be in [0, 0.95)")
+
+    if inp.kv_bytes > 0:
+        total_bytes = int(inp.kv_bytes)
+        if inp.bytes_per_token > 0.0:
+            bpt = float(inp.bytes_per_token)
+        else:
+            var_bytes = max(0, total_bytes - inp.fixed_state_bytes) if total_bytes > inp.fixed_state_bytes else total_bytes
+            bpt = var_bytes / float(inp.prefix_tokens)
+    elif inp.bytes_per_token > 0.0:
+        bpt = float(inp.bytes_per_token)
+        total_bytes = int(round(bpt * inp.prefix_tokens + inp.fixed_state_bytes))
+    else:
+        raise ValueError("either kv_bytes or bytes_per_token must be > 0")
+
+    bytes_per_ms = inp.link_bandwidth_mbps * 1000.0  # MB/s (10^6 B/s) -> B/ms
+    wire_ms = total_bytes / bytes_per_ms
+    fixed_wire_ms = inp.fixed_state_bytes / bytes_per_ms
+    total_xfer_ms = inp.rtt_handshake_ms + inp.serdes_ms + wire_ms
+    recompute_ms = inp.local_prefill_overhead_ms + (1000.0 * inp.prefix_tokens) / inp.target_prefill_tps
+
+    c_recomp = 1000.0 / inp.target_prefill_tps
+    c_xfer = bpt / bytes_per_ms
+    fixed_xfer_ms = inp.rtt_handshake_ms + inp.serdes_ms + fixed_wire_ms
+
+    if c_recomp > c_xfer:
+        can_be = True
+        num = fixed_xfer_ms - inp.local_prefill_overhead_ms
+        be_tok = (num / (c_recomp - c_xfer)) if num > 0.0 else 0.0
+    else:
+        can_be = False
+        be_tok = 0.0
+
+    eff_recomp_m = (1.0 - margin) * c_recomp
+    if eff_recomp_m > c_xfer:
+        can_be_m = True
+        num_m = fixed_xfer_ms - (1.0 - margin) * inp.local_prefill_overhead_ms
+        be_tok_m = (num_m / (eff_recomp_m - c_xfer)) if num_m > 0.0 else 0.0
+    else:
+        can_be_m = False
+        be_tok_m = 0.0
+
+    if inp.replica_has_warm_prefix:
+        decision = "INDEPENDENT_REPLICA"
+        reason = "warm_replica_locality"
+    elif not inp.state_complete:
+        decision = "RECOMPUTE_LOCAL"
+        reason = "incomplete_state_transfer_disabled"
+    elif not inp.kv_layout_compatible:
+        decision = "RECOMPUTE_LOCAL"
+        reason = "kv_layout_incompatible"
+    elif not can_be or not can_be_m:
+        decision = "INDEPENDENT_REPLICA"
+        reason = "link_slower_than_prefill_use_independent_replicas"
+    elif total_xfer_ms <= recompute_ms * (1.0 - margin):
+        decision = "TRANSFER"
+        reason = "transfer_wins_above_breakeven"
+    else:
+        decision = "RECOMPUTE_LOCAL"
+        reason = "below_breakeven_recompute_local"
+
+    return EconomicsResult(
+        decision=decision,
+        prefer_independent_replicas=(decision != "TRANSFER"),
+        can_break_even=can_be,
+        can_break_even_with_margin=can_be_m,
+        effective_total_bytes=total_bytes,
+        effective_bytes_per_token=bpt,
+        wire_transfer_ms=wire_ms,
+        total_transfer_ms=total_xfer_ms,
+        local_recompute_ms=recompute_ms,
+        time_saved_ms=recompute_ms - total_xfer_ms,
+        transfer_speedup_ratio=(recompute_ms / total_xfer_ms) if total_xfer_ms > 0.0 else 0.0,
+        breakeven_prefix_tokens=be_tok,
+        margin_breakeven_tokens=be_tok_m,
+        reason=reason,
+    )
+
+
+# Documented single-board CIX P1 reference profiles from bench/scoreboard.json.
+# Used strictly as analytical inputs; multi-board execution status remains PENDING.
+DOCUMENTED_CIX_P1_PROFILES: List[Dict[str, Any]] = [
+    {
+        "profile_id": "gemma4-fast-accel-plain",
+        "source": "bench/scoreboard.json (single-board CIX P1 baseline)",
+        "kv_codec": "f16",
+        "bytes_per_token": 10035.0,  # ~19.12 MiB @ tmax=2048
+        "fixed_state_bytes": 0,
+        "prefill_tps": 656.45,
+        "decode_tps": 27.52,
+        "fixed_graph_note": "TNPU fixed KV ring locks cross-board layout; prefer independent replicas.",
+        "state_complete": True,
+        "kv_layout_compatible": False,  # Static compiled TNPU ring
+    },
+    {
+        "profile_id": "qwen3-30b-a3b-cpu-plain",
+        "source": "bench/scoreboard.json (single-board CIX P1 baseline)",
+        "kv_codec": "q8_0",
+        "bytes_per_token": 52224.0,  # 51.0 KiB/tok (102.0 MiB @ tmax=2048)
+        "fixed_state_bytes": 0,
+        "prefill_tps": 71.78,
+        "decode_tps": 17.45,
+        "fixed_graph_note": "Dynamic CPU Q8_0 KV; transferable when state_complete=true.",
+        "state_complete": True,
+        "kv_layout_compatible": True,
+    },
+    {
+        "profile_id": "smolswarm-9b-accel-plain",
+        "source": "bench/scoreboard.json (single-board CIX P1 baseline)",
+        "kv_codec": "q8_0",
+        "bytes_per_token": 17408.0,  # 17.0 KiB/tok (34.0 MiB @ tmax=2048)
+        "fixed_state_bytes": 2 * 1024 * 1024,  # GDN recurrent state snapshot estimate
+        "prefill_tps": 45.97,
+        "decode_tps": 8.89,
+        "fixed_graph_note": "Hybrid GDN+Attn: requires complete recurrent state snapshot.",
+        "state_complete": True,
+        "kv_layout_compatible": True,
+    },
+    {
+        "profile_id": "qwen3.8-27b-accel-plain",
+        "source": "bench/scoreboard.json (single-board CIX P1 baseline)",
+        "kv_codec": "f16",
+        "bytes_per_token": 65536.0,  # 64.0 KiB/tok (128.0 MiB @ tmax=2048)
+        "fixed_state_bytes": 4 * 1024 * 1024,  # GDN recurrent state snapshot estimate
+        "prefill_tps": 17.14,
+        "decode_tps": 2.52,
+        "fixed_graph_note": "Slow prefill + large KV: checkpoint transfer wins strongly at long contexts.",
+        "state_complete": True,
+        "kv_layout_compatible": True,
+    },
+    {
+        "profile_id": "supermuse-glimmer-1.5-accel-plain",
+        "source": "bench/scoreboard.json (single-board CIX P1 baseline)",
+        "kv_codec": "q8_0",
+        "bytes_per_token": 28288.0,  # ~27.625 KiB/tok (55.25 MiB @ tmax=2048)
+        "fixed_state_bytes": 0,
+        "prefill_tps": 14.20,
+        "decode_tps": 2.38,
+        "fixed_graph_note": "Dynamic Q8_0 KV; checkpoint transfer wins at medium/long cold prefixes.",
+        "state_complete": True,
+        "kv_layout_compatible": True,
+    },
+    {
+        "profile_id": "high-prefill-f16-stress",
+        "source": "analytical stress boundary (dense F16 KV @ 600 tok/s)",
+        "kv_codec": "f16",
+        "bytes_per_token": 262144.0,  # 256 KiB/tok dense F16 KV
+        "fixed_state_bytes": 0,
+        "prefill_tps": 600.0,
+        "decode_tps": 30.0,
+        "fixed_graph_note": "Demonstrates 1 Gbps asymptotic loss -> INDEPENDENT_REPLICA.",
+        "state_complete": True,
+        "kv_layout_compatible": True,
+    },
+]
+
+CIX_P1_LINK_PROFILES: List[Dict[str, Any]] = [
+    {"label": "1 Gbps Ethernet", "line_gbps": 1.0, "effective_mbps": 112.0, "rtt_handshake_ms": 1.2, "serdes_ms": 18.0},
+    {"label": "2.5 Gbps Ethernet", "line_gbps": 2.5, "effective_mbps": 280.0, "rtt_handshake_ms": 0.9, "serdes_ms": 15.0},
+    {"label": "10 Gbps Ethernet", "line_gbps": 10.0, "effective_mbps": 1125.0, "rtt_handshake_ms": 0.5, "serdes_ms": 12.0},
+]
+
+
+def build_economics_probe_report(
+    prefix_lengths: Sequence[int] = (512, 2048, 8192, 32768),
+    margin: float = DEFAULT_TRANSFER_MARGIN,
+) -> Dict[str, Any]:
+    """
+    Generate analytical transfer-vs-recompute, prefill/decode disaggregation,
+    and pipeline-partitioning crossover curves for 1/2.5/10 Gbps Ethernet.
+    """
+    curves: List[Dict[str, Any]] = []
+    for prof in DOCUMENTED_CIX_P1_PROFILES:
+        link_rows: List[Dict[str, Any]] = []
+        for link in CIX_P1_LINK_PROFILES:
+            points: List[Dict[str, Any]] = []
+            sample_be = 0.0
+            sample_be_m = 0.0
+            can_be = False
+            can_be_m = False
+            for n_tok in prefix_lengths:
+                res = evaluate_transfer_economics(
+                    EconomicsInput(
+                        prefix_tokens=n_tok,
+                        bytes_per_token=prof["bytes_per_token"],
+                        fixed_state_bytes=prof["fixed_state_bytes"],
+                        link_bandwidth_mbps=link["effective_mbps"],
+                        rtt_handshake_ms=link["rtt_handshake_ms"],
+                        serdes_ms=link["serdes_ms"],
+                        target_prefill_tps=prof["prefill_tps"],
+                        transfer_win_margin=margin,
+                        state_complete=prof["state_complete"],
+                        kv_layout_compatible=prof["kv_layout_compatible"],
+                        replica_has_warm_prefix=False,
+                    )
+                )
+                sample_be = res.breakeven_prefix_tokens
+                sample_be_m = res.margin_breakeven_tokens
+                can_be = res.can_break_even
+                can_be_m = res.can_break_even_with_margin
+                # Disaggregation penalty: mandatory KV transfer stall on EVERY request
+                # expressed as equivalent decode tokens lost at single-stream decode_tps.
+                decode_tps = float(prof["decode_tps"])
+                disagg_stall_ms = res.total_transfer_ms
+                disagg_equiv_decode_toks = (disagg_stall_ms / 1000.0) * decode_tps
+                # Disaggregation becomes attractive only when transfer stall is <= 20%
+                # of prefill time AND link can beat local prefill AND layout is transferable.
+                disagg_viable = (
+                    prof["state_complete"]
+                    and prof["kv_layout_compatible"]
+                    and res.can_break_even_with_margin
+                    and (disagg_stall_ms <= 0.25 * res.local_recompute_ms)
+                )
+                points.append({
+                    "prefix_tokens": n_tok,
+                    "kv_mib": round(res.effective_total_bytes / (1024.0 * 1024.0), 2),
+                    "wire_ms": round(res.wire_transfer_ms, 2),
+                    "transfer_ms": round(res.total_transfer_ms, 2),
+                    "recompute_ms": round(res.local_recompute_ms, 2),
+                    "speedup_ratio": round(res.transfer_speedup_ratio, 2),
+                    "decision": res.decision,
+                    "reason": res.reason,
+                    "disagg_stall_ms": round(disagg_stall_ms, 2),
+                    "disagg_equiv_decode_tokens": round(disagg_equiv_decode_toks, 1),
+                    "disagg_viable_under_high_concurrency": disagg_viable,
+                })
+
+            # 2-stage pipeline partitioning analytical hop penalty per token:
+            # 2 inter-board boundary hops (fwd stage0->1, stage1->0 logits/token) per decode step
+            # assuming 4096-dim BF16 hidden vector (8 KiB) + RTT per hop.
+            pipe_2stage_hop_ms = 2.0 * (link["rtt_handshake_ms"] + (8192.0 / (link["effective_mbps"] * 1000.0)))
+            base_itl_ms = 1000.0 / float(prof["decode_tps"])
+            pipe_overhead_pct = (pipe_2stage_hop_ms / base_itl_ms) * 100.0
+
+            link_rows.append({
+                "link": link["label"],
+                "line_gbps": link["line_gbps"],
+                "effective_mbps": link["effective_mbps"],
+                "rtt_handshake_ms": link["rtt_handshake_ms"],
+                "serdes_ms": link["serdes_ms"],
+                "can_break_even": can_be,
+                "can_break_even_with_margin": can_be_m,
+                "breakeven_prefix_tokens": round(sample_be, 1),
+                "margin_breakeven_tokens": round(sample_be_m, 1),
+                "pipeline_2stage_hop_ms_per_tok": round(pipe_2stage_hop_ms, 3),
+                "pipeline_2stage_b1_overhead_pct": round(pipe_overhead_pct, 2),
+                "points": points,
+            })
+
+        curves.append({
+            "profile_id": prof["profile_id"],
+            "source": prof["source"],
+            "kv_codec": prof["kv_codec"],
+            "bytes_per_token": prof["bytes_per_token"],
+            "fixed_state_bytes": prof["fixed_state_bytes"],
+            "prefill_tps": prof["prefill_tps"],
+            "decode_tps": prof["decode_tps"],
+            "kv_layout_compatible": prof["kv_layout_compatible"],
+            "fixed_graph_note": prof["fixed_graph_note"],
+            "links": link_rows,
+        })
+
+    return {
+        "schema": "tripi.x5.economics_probe.v1",
+        "measurement_type": "analytical_model_only",
+        "multi_board_hardware_gate": "PENDING",
+        "disclaimer": (
+            "Analytical crossover curves parameterized by documented single-board "
+            "CIX P1 baselines in bench/scoreboard.json. Zero live multi-board "
+            "hardware measurements are fabricated."
+        ),
+        "transfer_win_margin": margin,
+        "link_speeds_gbps": [1.0, 2.5, 10.0],
+        "curves": curves,
+    }
+
+
+def format_economics_report_text(report: Dict[str, Any]) -> str:
+    lines: List[str] = []
+    lines.append("=== TriPi X5 Multi-Board Transfer, Disaggregation & Pipeline Economics Probe ===")
+    lines.append(f"Measurement Type         : {report['measurement_type']}")
+    lines.append(f"Multi-Board Hardware Gate: {report['multi_board_hardware_gate']}")
+    lines.append(f"Transfer Win Margin      : {report['transfer_win_margin'] * 100.0:.0f}%")
+    lines.append(f"Note: {report['disclaimer']}")
+    lines.append("")
+
+    for curve in report["curves"]:
+        lines.append(
+            f"Model Profile: {curve['profile_id']} "
+            f"(pp={curve['prefill_tps']:.2f} tok/s, tg={curve['decode_tps']:.2f} tok/s, "
+            f"kv={curve['bytes_per_token'] / 1024.0:.1f} KiB/tok {curve['kv_codec']}, "
+            f"fixed={curve['fixed_state_bytes'] / (1024.0 * 1024.0):.1f} MiB)"
+        )
+        lines.append(f"  Note: {curve['fixed_graph_note']}")
+        lines.append(
+            f"  {'Link':<18} {'BreakEven(tok)':>14} {'N=512':>19} {'N=2048':>19} "
+            f"{'N=8192':>19} {'Disagg@2K':>12} {'Pipe2H/tok':>11}"
+        )
+        for lr in curve["links"]:
+            if not curve["kv_layout_compatible"]:
+                be_str = "DISABLED"
+            elif lr["can_break_even_with_margin"]:
+                be_val = max(1, int(math.ceil(lr["margin_breakeven_tokens"])))
+                be_str = f"{be_val}"
+            else:
+                be_str = "NEVER"
+            by_n = {p["prefix_tokens"]: p for p in lr["points"]}
+
+            def fmt_pt(n: int) -> str:
+                p = by_n.get(n)
+                if not p:
+                    return "-"
+                tag = {"TRANSFER": "XFER", "RECOMPUTE_LOCAL": "RECOMP", "INDEPENDENT_REPLICA": "REPLICA"}[p["decision"]]
+                return f"{tag}({p['transfer_ms']:.0f}/{p['recompute_ms']:.0f}ms)"
+
+            p2k = by_n.get(2048)
+            disagg_str = (
+                f"{'OK' if p2k['disagg_viable_under_high_concurrency'] else 'NO'}({p2k['disagg_stall_ms']:.0f}ms)"
+                if p2k
+                else "-"
+            )
+            lines.append(
+                f"  {lr['link']:<18} {be_str:>14} {fmt_pt(512):>19} {fmt_pt(2048):>19} "
+                f"{fmt_pt(8192):>19} {disagg_str:>12} {lr['pipeline_2stage_hop_ms_per_tok']:>8.2f}ms"
+            )
+        lines.append("")
+    lines.append("Policy summary: prefer INDEPENDENT_REPLICA whenever transfer loses, prefix is warm, or state is incomplete/fixed-graph.")
+    return "\n".join(lines)
+
+
+# ============================================================================
+# Replica Pool, Consistent Hashing, Health Prober & Circuit Breaker
+# ============================================================================
+
+@dataclass
+class ReplicaConfig:
+    replica_id: str
+    url: str
+    models: Set[str] = field(default_factory=set)  # Empty = serves any model
+    max_inflight: int = 4
+    weight: int = 100
+
+    def __post_init__(self) -> None:
+        if not SAFE_ID_RE.match(self.replica_id):
+            raise ValueError(f"invalid replica_id: {self.replica_id!r}")
+        parsed = urllib.parse.urlparse(self.url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError(f"invalid replica url: {self.url!r}")
+        if self.max_inflight <= 0:
+            raise ValueError("max_inflight must be > 0")
+        if self.weight <= 0:
+            raise ValueError("weight must be > 0")
+
+    @property
+    def scheme(self) -> str:
+        return urllib.parse.urlparse(self.url).scheme
+
+    @property
+    def host(self) -> str:
+        return urllib.parse.urlparse(self.url).hostname or "127.0.0.1"
+
+    @property
+    def port(self) -> int:
+        parsed = urllib.parse.urlparse(self.url)
+        if parsed.port is not None:
+            return parsed.port
+        return 443 if parsed.scheme == "https" else 80
+
+    @property
+    def base_path(self) -> str:
+        return urllib.parse.urlparse(self.url).path.rstrip("/")
+
+
+@dataclass
+class ReplicaState:
+    config: ReplicaConfig
+    healthy: bool = True
+    ready: bool = True
+    circuit_state: str = "CLOSED"  # CLOSED | OPEN | HALF_OPEN
+    consecutive_failures: int = 0
+    consecutive_successes: int = 0
+    backoff_s: float = 1.0
+    next_probe_mono: float = 0.0
+    circuit_open_until_mono: float = 0.0
+    inflight: int = 0
+    total_requests: int = 0
+    total_errors: int = 0
+    total_503_capped: int = 0
+    last_health_status: int = 0
+    last_ready_status: int = 0
+    last_error: str = ""
+
+    def serves_model(self, model: Optional[str]) -> bool:
+        if not model or not self.config.models:
+            return True
+        return model in self.config.models
+
+    def is_routable(self) -> bool:
+        return self.healthy and self.ready and self.circuit_state != "OPEN"
+
+
+class ConsistentHashRing:
+    """Deterministic SHA-256 consistent-hash ring with virtual nodes."""
+
+    def __init__(self, replicas: Sequence[ReplicaState]) -> None:
+        ring: List[Tuple[int, str]] = []
+        for r in replicas:
+            vnodes = max(1, min(r.config.weight, 256))
+            rid = r.config.replica_id
+            for i in range(vnodes):
+                h = hashlib.sha256(f"{rid}#vn{i}".encode("utf-8")).digest()
+                ring.append((int.from_bytes(h[:8], "big"), rid))
+        ring.sort(key=lambda item: (item[0], item[1]))
+        self._keys: List[int] = [k for k, _ in ring]
+        self._ids: List[str] = [rid for _, rid in ring]
+        self._by_id: Dict[str, ReplicaState] = {r.config.replica_id: r for r in replicas}
+
+    def rank(self, routing_key: str) -> List[ReplicaState]:
+        if not self._keys:
+            return []
+        digest = hashlib.sha256(routing_key.encode("utf-8")).digest()
+        pos = int.from_bytes(digest[:8], "big")
+        idx = bisect.bisect_left(self._keys, pos)
+        seen: Set[str] = set()
+        ordered: List[ReplicaState] = []
+        n = len(self._keys)
+        for off in range(n):
+            rid = self._ids[(idx + off) % n]
+            if rid not in seen:
+                seen.add(rid)
+                ordered.append(self._by_id[rid])
+                if len(ordered) == len(self._by_id):
+                    break
+        return ordered
+
+
+@dataclass
+class RouterConfig:
+    host: str = "127.0.0.1"
+    port: int = 8080
+    replicas: List[ReplicaConfig] = field(default_factory=list)
+    allowed_key_hashes: List[str] = field(default_factory=list)
+    upstream_api_key: Optional[str] = None
+    probe_interval_s: float = 2.0
+    probe_timeout_s: float = 1.0
+    max_backoff_s: float = 30.0
+    circuit_failure_threshold: int = 2
+    circuit_open_s: float = 5.0
+    max_retries: int = 2
+    connect_timeout_s: float = 2.0
+    request_timeout_s: float = 60.0
+    max_body_bytes: int = DEFAULT_MAX_BODY_BYTES
+    initial_probe: bool = True
+
+
+class ReplicaPool:
+    """Thread-safe replica registry, health/readiness prober, circuit breaker & admission guard."""
+
+    def __init__(self, cfg: RouterConfig, logger: logging.Logger) -> None:
+        self._cfg = cfg
+        self._log = logger
+        self._lock = threading.Lock()
+        self._replicas: Dict[str, ReplicaState] = {}
+        self._order: List[str] = []
+        now = time.monotonic()
+        for rc in cfg.replicas:
+            if rc.replica_id in self._replicas:
+                raise ValueError(f"duplicate replica_id: {rc.replica_id!r}")
+            st = ReplicaState(
+                config=rc,
+                healthy=True,
+                ready=True,
+                backoff_s=cfg.probe_interval_s,
+                next_probe_mono=now,
+            )
+            self._replicas[rc.replica_id] = st
+            self._order.append(rc.replica_id)
+
+        self._stop_event = threading.Event()
+        self._probe_thread: Optional[threading.Thread] = None
+
+        # Global router metrics
+        self.pre_byte_retries: int = 0
+        self.mid_stream_aborts: int = 0
+        self.client_disconnects: int = 0
+        self.auth_rejects: int = 0
+        self.capacity_rejects: int = 0
+
+    def start_prober(self) -> None:
+        if self._cfg.initial_probe:
+            self.probe_all_once()
+        if self._probe_thread is not None:
+            return
+        self._stop_event.clear()
+        self._probe_thread = threading.Thread(
+            target=self._probe_loop,
+            name="tripi-replica-prober",
+            daemon=True,
+        )
+        self._probe_thread.start()
+
+    def stop_prober(self) -> None:
+        self._stop_event.set()
+        t = self._probe_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=3.0)
+        self._probe_thread = None
+
+    def _probe_http_endpoint(self, rc: ReplicaConfig, path: str) -> Tuple[int, str]:
+        conn: Optional[http.client.HTTPConnection] = None
+        try:
+            if rc.scheme == "https":
+                conn = http.client.HTTPSConnection(
+                    rc.host, rc.port, timeout=self._cfg.probe_timeout_s
+                )
+            else:
+                conn = http.client.HTTPConnection(
+                    rc.host, rc.port, timeout=self._cfg.probe_timeout_s
+                )
+            full_path = rc.base_path + path
+            conn.request("GET", full_path, headers={"User-Agent": f"tripi-router/{ROUTER_VERSION}"})
+            resp = conn.getresponse()
+            _ = resp.read(4096)
+            return resp.status, ""
+        except Exception as exc:
+            return 0, f"{type(exc).__name__}: {exc}"
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def probe_replica(self, replica_id: str) -> bool:
+        with self._lock:
+            st = self._replicas.get(replica_id)
+            if st is None:
+                return False
+            rc = st.config
+
+        h_code, h_err = self._probe_http_endpoint(rc, "/health")
+        r_code, r_err = (0, h_err)
+        if h_code == 200:
+            r_code, r_err = self._probe_http_endpoint(rc, "/ready")
+
+        ok = (h_code == 200 and r_code == 200)
+        now = time.monotonic()
+
+        with self._lock:
+            st = self._replicas[replica_id]
+            st.last_health_status = h_code
+            st.last_ready_status = r_code
+            if ok:
+                prev_state = st.circuit_state
+                was_down = not (st.healthy and st.ready)
+                st.healthy = True
+                st.ready = True
+                st.circuit_state = "CLOSED"
+                st.consecutive_failures = 0
+                st.consecutive_successes += 1
+                st.backoff_s = self._cfg.probe_interval_s
+                st.next_probe_mono = now + self._cfg.probe_interval_s
+                st.circuit_open_until_mono = 0.0
+                st.last_error = ""
+                if was_down or prev_state != "CLOSED":
+                    self._log.info("replica=%s recovered health=200 ready=200 circuit=CLOSED", replica_id)
+            else:
+                err_msg = r_err or h_err or f"health={h_code} ready={r_code}"
+                self._apply_failure_locked(st, now, err_msg, immediate_open=False)
+        return ok
+
+    def _apply_failure_locked(
+        self,
+        st: ReplicaState,
+        now: float,
+        err_msg: str,
+        immediate_open: bool,
+    ) -> None:
+        st.healthy = False
+        st.ready = False
+        st.consecutive_failures += 1
+        st.consecutive_successes = 0
+        st.total_errors += 1
+        st.last_error = err_msg[:200]
+
+        exp_shift = min(st.consecutive_failures - 1, 8)
+        st.backoff_s = min(self._cfg.max_backoff_s, self._cfg.probe_interval_s * (2 ** exp_shift))
+        st.next_probe_mono = now + st.backoff_s
+
+        if immediate_open or st.consecutive_failures >= self._cfg.circuit_failure_threshold or st.circuit_state == "HALF_OPEN":
+            st.circuit_state = "OPEN"
+            open_shift = max(0, min(st.consecutive_failures - self._cfg.circuit_failure_threshold, 6))
+            open_dur = min(self._cfg.max_backoff_s, self._cfg.circuit_open_s * (2 ** open_shift))
+            st.circuit_open_until_mono = now + open_dur
+
+        self._log.warning(
+            "replica=%s unhealthy circuit=%s failures=%d backoff_s=%.2f err=%s",
+            st.config.replica_id,
+            st.circuit_state,
+            st.consecutive_failures,
+            st.backoff_s,
+            st.last_error,
+        )
+
+    def probe_all_once(self) -> None:
+        for rid in list(self._order):
+            self.probe_replica(rid)
+
+    def _probe_loop(self) -> None:
+        while not self._stop_event.is_set():
+            now = time.monotonic()
+            due: List[str] = []
+            next_wake = now + max(0.05, self._cfg.probe_interval_s)
+            with self._lock:
+                for rid in self._order:
+                    st = self._replicas[rid]
+                    if st.circuit_state == "OPEN" and now >= st.circuit_open_until_mono:
+                        st.circuit_state = "HALF_OPEN"
+                        due.append(rid)
+                    elif now >= st.next_probe_mono:
+                        due.append(rid)
+                    else:
+                        next_wake = min(next_wake, st.next_probe_mono)
+            for rid in due:
+                if self._stop_event.is_set():
+                    break
+                self.probe_replica(rid)
+            wait_s = max(0.02, min(0.5, next_wake - time.monotonic()))
+            self._stop_event.wait(timeout=wait_s)
+
+    def record_request_failure(self, replica_id: str, err_msg: str, immediate_open: bool = True) -> None:
+        now = time.monotonic()
+        with self._lock:
+            st = self._replicas.get(replica_id)
+            if st is not None:
+                self._apply_failure_locked(st, now, err_msg, immediate_open=immediate_open)
+
+    def record_request_success(self, replica_id: str) -> None:
+        with self._lock:
+            st = self._replicas.get(replica_id)
+            if st is not None and st.circuit_state == "HALF_OPEN":
+                st.healthy = True
+                st.ready = True
+                st.circuit_state = "CLOSED"
+                st.consecutive_failures = 0
+                st.backoff_s = self._cfg.probe_interval_s
+
+    def select_and_acquire(
+        self,
+        model: Optional[str],
+        tenant: str,
+        prefix_digest: str,
+        excluded_ids: Set[str],
+    ) -> Tuple[Optional[ReplicaConfig], int, str]:
+        """
+        Atomically pick the highest-ranked healthy model-matching replica under its
+        max_inflight cap and reserve one in-flight slot.
+        """
+        now = time.monotonic()
+        with self._lock:
+            all_reps = [self._replicas[rid] for rid in self._order]
+            model_reps = [r for r in all_reps if r.serves_model(model)]
+            if model and not model_reps:
+                return None, 404, f"model '{model}' is not served by any configured replica"
+
+            candidates = [
+                r for r in model_reps
+                if r.config.replica_id not in excluded_ids and r.is_routable()
+            ]
+            if not candidates:
+                # Check if any OPEN replica's cooldown has elapsed for a single HALF_OPEN canary
+                for r in model_reps:
+                    if (
+                        r.config.replica_id not in excluded_ids
+                        and r.circuit_state == "OPEN"
+                        and now >= r.circuit_open_until_mono
+                        and r.inflight == 0
+                    ):
+                        r.circuit_state = "HALF_OPEN"
+                        candidates.append(r)
+                        break
+
+            if not candidates:
+                return None, 503, "no healthy ready replica available"
+
+            routing_key = f"{model or '*'}|{tenant}|{prefix_digest}"
+            ring = ConsistentHashRing(candidates)
+            ranked = ring.rank(routing_key)
+
+            for r in ranked:
+                if r.inflight < r.config.max_inflight:
+                    r.inflight += 1
+                    r.total_requests += 1
+                    return r.config, 200, ""
+
+            for r in ranked:
+                r.total_503_capped += 1
+            self.capacity_rejects += 1
+            return None, 503, "all healthy replicas are at max_inflight concurrency capacity"
+
+    def inc_pre_byte_retries(self) -> None:
+        with self._lock:
+            self.pre_byte_retries += 1
+
+    def inc_mid_stream_aborts(self) -> None:
+        with self._lock:
+            self.mid_stream_aborts += 1
+
+    def inc_client_disconnects(self) -> None:
+        with self._lock:
+            self.client_disconnects += 1
+
+    def inc_auth_rejects(self) -> None:
+        with self._lock:
+            self.auth_rejects += 1
+
+    def release(self, replica_id: str) -> None:
+        with self._lock:
+            st = self._replicas.get(replica_id)
+            if st is not None and st.inflight > 0:
+                st.inflight -= 1
+
+    def has_ready_replica(self) -> bool:
+        with self._lock:
+            return any(r.is_routable() for r in self._replicas.values())
+
+    def snapshot_status(self) -> Dict[str, Any]:
+        with self._lock:
+            reps = []
+            for rid in self._order:
+                r = self._replicas[rid]
+                reps.append({
+                    "replica_id": r.config.replica_id,
+                    "url": r.config.url,
+                    "models": sorted(r.config.models),
+                    "healthy": r.healthy,
+                    "ready": r.ready,
+                    "circuit_state": r.circuit_state,
+                    "consecutive_failures": r.consecutive_failures,
+                    "backoff_s": round(r.backoff_s, 3),
+                    "inflight": r.inflight,
+                    "max_inflight": r.config.max_inflight,
+                    "total_requests": r.total_requests,
+                    "total_errors": r.total_errors,
+                    "total_503_capped": r.total_503_capped,
+                    "last_health_status": r.last_health_status,
+                    "last_ready_status": r.last_ready_status,
+                    "last_error": r.last_error,
+                })
+            return {
+                "service": "tripi-replica-router",
+                "version": ROUTER_VERSION,
+                "auth_enabled": bool(self._cfg.allowed_key_hashes),
+                "ready_replicas": sum(1 for r in reps if r["healthy"] and r["ready"] and r["circuit_state"] != "OPEN"),
+                "total_replicas": len(reps),
+                "pre_byte_retries": self.pre_byte_retries,
+                "mid_stream_aborts": self.mid_stream_aborts,
+                "client_disconnects": self.client_disconnects,
+                "auth_rejects": self.auth_rejects,
+                "capacity_rejects": self.capacity_rejects,
+                "replicas": reps,
+            }
+
+
+# ============================================================================
+# Routing Context Extraction (Model + Tenant + Prefix Locality)
+# ============================================================================
+
+def extract_routing_context(
+    path: str,
+    headers: http.client.HTTPMessage,
+    body_bytes: bytes,
+    auth_token: Optional[str],
+) -> Tuple[Optional[str], str, str]:
+    """
+    Extract (model, tenant, prefix_digest) for model-aware consistent-hash locality.
+    Never exposes raw auth tokens; derives redacted SHA-256 fingerprint for tenant fallback.
+    """
+    parsed_url = urllib.parse.urlsplit(path)
+    query = urllib.parse.parse_qs(parsed_url.query)
+
+    body_json: Optional[Dict[str, Any]] = None
+    if body_bytes:
+        stripped = body_bytes.lstrip()
+        if stripped.startswith(b"{"):
+            try:
+                val = json.loads(body_bytes.decode("utf-8"))
+                if isinstance(val, dict):
+                    body_json = val
+            except Exception:
+                body_json = None
+
+    # 1. Model selection
+    model: Optional[str] = None
+    if body_json and isinstance(body_json.get("model"), str) and body_json["model"].strip():
+        model = body_json["model"].strip()
+    elif headers.get("X-TriPi-Model"):
+        model = headers.get("X-TriPi-Model", "").strip() or None
+    elif "model" in query and query["model"]:
+        model = query["model"][0].strip() or None
+
+    # 2. Tenant scope (validated header or redacted token fingerprint)
+    raw_tenant = (headers.get("X-Tenant-ID") or "").strip()
+    if raw_tenant and SAFE_ID_RE.match(raw_tenant):
+        tenant = raw_tenant
+    elif auth_token:
+        tenant = redact_token_fingerprint(auth_token)
+    else:
+        tenant = "default"
+
+    # 3. Prefix locality digest (explicit header or deterministic stable prefix hash)
+    explicit_prefix = (headers.get("X-TriPi-Prefix-Digest") or "").strip()
+    if explicit_prefix and len(explicit_prefix) <= 128 and not has_crlf_or_nul(explicit_prefix):
+        prefix_digest = explicit_prefix
+    elif body_json is not None:
+        prefix_parts: List[str] = []
+        if isinstance(body_json.get("system"), str):
+            prefix_parts.append("sys:" + body_json["system"][:2048])
+        msgs = body_json.get("messages")
+        if isinstance(msgs, list) and msgs:
+            # Stable conversation prefix: system messages + opening non-system message
+            user_seen = False
+            for m in msgs:
+                if not isinstance(m, dict):
+                    continue
+                role = str(m.get("role", ""))
+                content = m.get("content", "")
+                if isinstance(content, list):
+                    content = json.dumps(content, sort_keys=True, separators=(",", ":"))
+                elif not isinstance(content, str):
+                    content = str(content)
+                if role == "system":
+                    prefix_parts.append("sys:" + content[:2048])
+                elif not user_seen:
+                    prefix_parts.append(f"{role}:" + content[:2048])
+                    user_seen = True
+                    break
+        elif isinstance(body_json.get("prompt"), str):
+            prefix_parts.append("prompt:" + body_json["prompt"][:2048])
+        elif isinstance(body_json.get("input"), str):
+            prefix_parts.append("input:" + body_json["input"][:2048])
+        elif isinstance(body_json.get("input"), list) and body_json["input"]:
+            prefix_parts.append("input0:" + str(body_json["input"][0])[:2048])
+
+        if prefix_parts:
+            prefix_digest = sha256_hex("\x1f".join(prefix_parts).encode("utf-8"))[:32]
+        else:
+            prefix_digest = sha256_hex(parsed_url.path.encode("utf-8"))[:32]
+    else:
+        prefix_digest = sha256_hex(parsed_url.path.encode("utf-8"))[:32]
+
+    return model, tenant, prefix_digest
+
+
+# ============================================================================
+# Client Disconnect Cancellation Monitor
+# ============================================================================
+
+class ClientDisconnectWatcher:
+    """
+    Watches the client TCP socket with select + MSG_PEEK and invokes abort_fn()
+    immediately if the client closes or resets the connection (even during slow
+    prefill before first byte or between SSE chunks).
+    """
+
+    def __init__(self, client_sock: socket.socket) -> None:
+        self._client_sock = client_sock
+        self._lock = threading.Lock()
+        self._upstream_conn: Optional[http.client.HTTPConnection] = None
+        self._upstream_sock: Optional[socket.socket] = None
+        self._stop = threading.Event()
+        self.disconnected = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run,
+            name="tripi-client-cancel-watch",
+            daemon=True,
+        )
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def attach_upstream(
+        self,
+        conn: Optional[http.client.HTTPConnection],
+        raw_sock: Optional[socket.socket] = None,
+    ) -> None:
+        should_abort = False
+        with self._lock:
+            self._upstream_conn = conn
+            self._upstream_sock = raw_sock if raw_sock is not None else (
+                getattr(conn, "sock", None) if conn is not None else None
+            )
+            should_abort = self.disconnected.is_set() and (
+                conn is not None or self._upstream_sock is not None
+            )
+        if should_abort:
+            self.abort_upstream()
+
+    def abort_upstream(self) -> None:
+        with self._lock:
+            conn = self._upstream_conn
+            sock = self._upstream_sock
+            self._upstream_conn = None
+            self._upstream_sock = None
+        if sock is None and conn is not None:
+            sock = getattr(conn, "sock", None)
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                rlist, _, xlist = select.select([self._client_sock], [], [self._client_sock], 0.025)
+            except (OSError, ValueError):
+                self.disconnected.set()
+                self.abort_upstream()
+                return
+            if self._stop.is_set():
+                return
+            if rlist or xlist:
+                try:
+                    peek = self._client_sock.recv(1, socket.MSG_PEEK)
+                    if peek == b"":
+                        self.disconnected.set()
+                        self.abort_upstream()
+                        return
+                    # Unread pipelined bytes present; wait briefly before re-checking
+                    self._stop.wait(0.05)
+                except (BlockingIOError, InterruptedError):
+                    continue
+                except OSError:
+                    self.disconnected.set()
+                    self.abort_upstream()
+                    return
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=1.0)
+
+
+# ============================================================================
+# HTTP/1.1 + SSE Proxy Server
+# ============================================================================
+
+class ReplicaRouterServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    block_on_close = False
+
+    def __init__(
+        self,
+        server_address: Tuple[str, int],
+        cfg: RouterConfig,
+        pool: ReplicaPool,
+        logger: logging.Logger,
+    ) -> None:
+        self.router_cfg = cfg
+        self.replica_pool = pool
+        self.logger = logger
+        super().__init__(server_address, ReplicaRouterHandler)
+
+
+class ReplicaRouterHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        # Suppress default stderr logging; use structured redacted logger instead.
+        pass
+
+    def _get_request_id(self) -> str:
+        req_id = (self.headers.get("X-Request-ID") or "").strip()
+        if req_id and SAFE_REQ_ID_RE.match(req_id):
+            return req_id
+        raw = f"{time.monotonic_ns()}:{threading.get_ident()}:{id(self)}".encode("utf-8")
+        return "rt-" + sha256_hex(raw)[:16]
+
+    def _send_json(
+        self,
+        status: int,
+        payload: Dict[str, Any],
+        req_id: str,
+        extra_headers: Optional[Dict[str, str]] = None,
+    ) -> None:
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Request-ID", req_id)
+        self.send_header("Connection", "close")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+        self.wfile.flush()
+        self.close_connection = True
+
+    def _send_error_json(
+        self,
+        status: int,
+        err_type: str,
+        code: str,
+        message: str,
+        req_id: str,
+        extra_headers: Optional[Dict[str, str]] = None,
+    ) -> None:
+        self._send_json(
+            status,
+            {"error": {"type": err_type, "code": code, "message": message}},
+            req_id=req_id,
+            extra_headers=extra_headers,
+        )
+
+    def _read_request_body(self, max_bytes: int) -> Tuple[Optional[bytes], Optional[Tuple[int, str, str]]]:
+        te_vals = self.headers.get_all("Transfer-Encoding") or []
+        cl_vals = self.headers.get_all("Content-Length") or []
+        if len(cl_vals) > 1:
+            return None, (400, "duplicate_content_length", "duplicate Content-Length header")
+        if te_vals and cl_vals:
+            return None, (400, "ambiguous_framing", "ambiguous Transfer-Encoding with Content-Length")
+        if te_vals:
+            codings: List[str] = []
+            for raw_te in te_vals:
+                if has_crlf_or_nul(raw_te):
+                    return None, (400, "invalid_transfer_encoding", "forbidden control char in Transfer-Encoding")
+                for part in raw_te.split(","):
+                    tok = part.strip().lower()
+                    if not tok:
+                        return None, (400, "invalid_transfer_encoding", "empty Transfer-Encoding coding")
+                    codings.append(tok)
+            if not codings:
+                return None, (400, "invalid_transfer_encoding", "empty Transfer-Encoding header")
+            if codings != ["chunked"]:
+                if codings.count("chunked") > 1 or ("chunked" in codings and codings[-1] != "chunked"):
+                    return None, (
+                        400,
+                        "invalid_transfer_encoding",
+                        f"invalid Transfer-Encoding sequence: {', '.join(codings)}",
+                    )
+                return None, (
+                    501,
+                    "unsupported_transfer_encoding",
+                    f"unsupported Transfer-Encoding: {', '.join(codings)}",
+                )
+            chunks: List[bytes] = []
+            total = 0
+            while True:
+                line = self.rfile.readline(65536)
+                if not line or not line.endswith(b"\n"):
+                    return None, (400, "invalid_request", "truncated chunked request body")
+                size_str = line.split(b";", 1)[0].strip()
+                if not size_str or not re.fullmatch(rb"[0-9A-Fa-f]{1,16}", size_str):
+                    return None, (400, "invalid_request", "malformed chunk size")
+                chunk_sz = int(size_str, 16)
+                if chunk_sz == 0:
+                    # Consume trailing CRLF / trailer headers until blank line
+                    while True:
+                        trailer = self.rfile.readline(65536)
+                        if not trailer or trailer in (b"\r\n", b"\n"):
+                            break
+                    break
+                total += chunk_sz
+                if total > max_bytes:
+                    return None, (413, "payload_too_large", f"request body exceeds {max_bytes} bytes")
+                data = self.rfile.read(chunk_sz)
+                if len(data) != chunk_sz:
+                    return None, (400, "invalid_request", "truncated chunk data")
+                crlf = self.rfile.read(2)
+                if crlf != b"\r\n":
+                    return None, (400, "invalid_request", "missing CRLF after chunk")
+                chunks.append(data)
+            return b"".join(chunks), None
+        if cl_vals:
+            cl_str = cl_vals[0].strip()
+            if has_crlf_or_nul(cl_vals[0]) or not re.fullmatch(r"[0-9]{1,20}", cl_str):
+                return None, (400, "invalid_content_length", "invalid Content-Length header")
+            cl = int(cl_str)
+            if cl > max_bytes:
+                return None, (413, "payload_too_large", f"request body exceeds {max_bytes} bytes")
+            if cl == 0:
+                return b"", None
+            body = self.rfile.read(cl)
+            if len(body) != cl:
+                return None, (400, "invalid_request", "truncated request body")
+            return body, None
+        return b"", None
+
+    def _handle_all(self) -> None:
+        srv: ReplicaRouterServer = self.server  # type: ignore[assignment]
+        cfg = srv.router_cfg
+        pool = srv.replica_pool
+        req_id = self._get_request_id()
+        parsed_url = urllib.parse.urlsplit(self.path)
+        clean_path = parsed_url.path
+
+        # 1. Public router health / readiness endpoints
+        if self.command in ("GET", "HEAD") and clean_path == "/health":
+            self._send_json(200, {"status": "ok", "service": "tripi-replica-router"}, req_id)
+            return
+        if self.command in ("GET", "HEAD") and clean_path == "/ready":
+            ready = pool.has_ready_replica()
+            snap = pool.snapshot_status()
+            self._send_json(
+                200 if ready else 503,
+                {
+                    "status": "ready" if ready else "not_ready",
+                    "ready_replicas": snap["ready_replicas"],
+                    "total_replicas": snap["total_replicas"],
+                },
+                req_id,
+                extra_headers=None if ready else {"Retry-After": "1"},
+            )
+            return
+
+        # 2. Authenticate BEFORE reading expensive request bodies
+        try:
+            token, cred_src = extract_client_credentials(self.headers)
+        except CredentialError as exc:
+            pool.inc_auth_rejects()
+            srv.logger.warning(
+                "req_id=%s path=%s auth_error=%s status=%d",
+                req_id, clean_path, exc.code, exc.status,
+            )
+            self._send_error_json(exc.status, "invalid_request_error", exc.code, exc.message, req_id)
+            return
+
+        if cfg.allowed_key_hashes:
+            if not verify_token_constant_time(token, cfg.allowed_key_hashes):
+                pool.inc_auth_rejects()
+                srv.logger.warning(
+                    "req_id=%s path=%s auth_denied=true token_present=%s",
+                    req_id, clean_path, bool(token),
+                )
+                self._send_error_json(
+                    401,
+                    "authentication_error",
+                    "unauthorized",
+                    "invalid or missing authentication credentials",
+                    req_id,
+                    extra_headers={"WWW-Authenticate": "Bearer"},
+                )
+                return
+
+        # 3. Authenticated router status endpoint (secrets strictly redacted)
+        if self.command in ("GET", "HEAD") and clean_path == "/router/status":
+            self._send_json(200, pool.snapshot_status(), req_id)
+            return
+
+        # 3b. Validate X-Tenant-ID and X-Request-ID strictly (case-insensitive via get_all)
+        tenant_vals = self.headers.get_all("X-Tenant-ID") or []
+        if len(tenant_vals) > 1:
+            self._send_error_json(
+                400, "invalid_request_error", "duplicate_tenant", "duplicate X-Tenant-ID header", req_id
+            )
+            return
+        if len(tenant_vals) == 1:
+            raw_tv = tenant_vals[0]
+            tv = raw_tv.strip()
+            if has_crlf_or_nul(raw_tv) or not tv or not SAFE_ID_RE.match(tv):
+                self._send_error_json(
+                    400, "invalid_request_error", "invalid_tenant", "invalid X-Tenant-ID header", req_id
+                )
+                return
+
+        req_id_vals = self.headers.get_all("X-Request-ID") or []
+        if len(req_id_vals) > 1:
+            self._send_error_json(
+                400, "invalid_request_error", "duplicate_request_id", "duplicate X-Request-ID header", req_id
+            )
+            return
+        if len(req_id_vals) == 1 and has_crlf_or_nul(req_id_vals[0]):
+            self._send_error_json(
+                400, "invalid_request_error", "invalid_header", "forbidden control char in X-Request-ID", req_id
+            )
+            return
+
+        # 4. Read request body cleanly before starting disconnect watcher
+        body, body_err = self._read_request_body(cfg.max_body_bytes)
+        if body_err is not None:
+            st_code, err_code, err_msg = body_err
+            self._send_error_json(st_code, "invalid_request_error", err_code, err_msg, req_id)
+            return
+        assert body is not None
+
+        # 5. Extract model + tenant + prefix-locality routing context
+        model, tenant, prefix_digest = extract_routing_context(
+            self.path, self.headers, body, token
+        )
+
+        # Build sanitized forwarded headers (no hop-by-hop, no CRLF injection,
+        # case-insensitive stripping of router-managed auth/tenant/request-id headers)
+        fwd_headers: Dict[str, str] = {}
+        for k, v in self.headers.items():
+            lk = k.lower()
+            if lk in HOP_BY_HOP_HEADERS:
+                continue
+            if has_crlf_or_nul(k) or has_crlf_or_nul(v):
+                self._send_error_json(
+                    400, "invalid_request_error", "invalid_header", "forbidden control char in header", req_id
+                )
+                return
+            if lk in ("authorization", "x-api-key", "x-request-id", "x-tenant-id"):
+                continue  # Handled canonically below (prevents case-variant duplicates)
+            fwd_headers[k] = v
+
+        # Credential forwarding policy
+        if cfg.upstream_api_key:
+            fwd_headers["Authorization"] = f"Bearer {cfg.upstream_api_key}"
+        elif token is not None:
+            if cred_src == "x-api-key":
+                fwd_headers["X-API-Key"] = token
+            else:
+                fwd_headers["Authorization"] = f"Bearer {token}"
+
+        fwd_headers["X-Request-ID"] = req_id
+        fwd_headers["X-Tenant-ID"] = tenant
+        if body:
+            fwd_headers["Content-Length"] = str(len(body))
+        fwd_headers["Connection"] = "close"
+
+        # Log safely with ALL secrets redacted
+        srv.logger.info(
+            "req_id=%s method=%s path=%s model=%s tenant=%s prefix=%s headers=%s",
+            req_id,
+            self.command,
+            clean_path,
+            model or "-",
+            tenant,
+            prefix_digest[:12],
+            json.dumps(redact_headers(fwd_headers.items()), separators=(",", ":")),
+        )
+
+        # 6. Proxy with bounded pre-first-byte retries & live client-disconnect cancellation
+        watcher = ClientDisconnectWatcher(self.connection)
+        watcher.start()
+        first_byte_sent = False
+        excluded: Set[str] = set()
+        max_attempts = 1 + max(0, cfg.max_retries)
+        last_err_status = 503
+        last_err_msg = "no healthy ready replica available"
+
+        try:
+            for attempt in range(max_attempts):
+                if watcher.disconnected.is_set():
+                    pool.inc_client_disconnects()
+                    self.close_connection = True
+                    return
+
+                replica, sel_status, sel_err = pool.select_and_acquire(
+                    model, tenant, prefix_digest, excluded
+                )
+                if replica is None:
+                    last_err_status = sel_status
+                    last_err_msg = sel_err
+                    break
+
+                conn: Optional[http.client.HTTPConnection] = None
+                resp: Optional[http.client.HTTPResponse] = None
+                try:
+                    if replica.scheme == "https":
+                        conn = http.client.HTTPSConnection(
+                            replica.host, replica.port, timeout=cfg.connect_timeout_s
+                        )
+                    else:
+                        conn = http.client.HTTPConnection(
+                            replica.host, replica.port, timeout=cfg.connect_timeout_s
+                        )
+                    conn.connect()
+                    upstream_sock = conn.sock
+                    watcher.attach_upstream(conn, upstream_sock)
+                    if upstream_sock is not None:
+                        upstream_sock.settimeout(cfg.request_timeout_s)
+
+                    target_path = replica.base_path + self.path
+                    conn.putrequest(self.command, target_path, skip_accept_encoding=True)
+                    for hk, hv in fwd_headers.items():
+                        conn.putheader(hk, hv)
+                    conn.endheaders(message_body=body if body else None)
+
+                    resp = conn.getresponse()
+
+                    if watcher.disconnected.is_set():
+                        pool.inc_client_disconnects()
+                        self.close_connection = True
+                        return
+
+                    # Bounded retry ONLY BEFORE first response byte is emitted!
+                    if (
+                        resp.status in (502, 503, 504)
+                        and not first_byte_sent
+                        and (attempt + 1) < max_attempts
+                    ):
+                        try:
+                            _ = resp.read(1024)
+                        except Exception:
+                            pass
+                        pool.record_request_failure(
+                            replica.replica_id, f"upstream HTTP {resp.status}", immediate_open=False
+                        )
+                        pool.inc_pre_byte_retries()
+                        excluded.add(replica.replica_id)
+                        last_err_status = resp.status
+                        last_err_msg = f"upstream replica {replica.replica_id} returned {resp.status}"
+                        continue
+
+                    pool.record_request_success(replica.replica_id)
+
+                    # Prepare response headers; mark first_byte_sent BEFORE touching client socket!
+                    upstream_cl_hdr = resp.getheader("Content-Length")
+                    upstream_te_hdr = (resp.getheader("Transfer-Encoding") or "").lower()
+                    upstream_ct_hdr = (resp.getheader("Content-Type") or "").lower()
+                    is_sse = "text/event-stream" in upstream_ct_hdr
+                    use_chunked_out = (
+                        is_sse
+                        or ("chunked" in upstream_te_hdr)
+                        or (upstream_cl_hdr is None and self.command != "HEAD" and resp.status not in (204, 304))
+                    )
+                    # Always parse expected_cl whenever Content-Length is present (and not chunked)
+                    # so SSE responses carrying Content-Length still enforce exact byte truncation detection!
+                    expected_cl: Optional[int] = None
+                    if upstream_cl_hdr is not None and "chunked" not in upstream_te_hdr:
+                        cl_s = upstream_cl_hdr.strip()
+                        if re.fullmatch(r"[0-9]{1,20}", cl_s):
+                            expected_cl = int(cl_s)
+                        else:
+                            expected_cl = None
+                            use_chunked_out = True
+
+                    # CRITICAL INVARIANT: Mark first_byte_sent BEFORE writing response headers to client.
+                    # Any client write failure during header flush must abort upstream without retrying
+                    # or tripping the healthy replica's circuit breaker.
+                    first_byte_sent = True
+                    self.close_connection = True
+                    try:
+                        self.send_response(resp.status, resp.reason)
+                        for rk, rv in resp.getheaders():
+                            lrk = rk.lower()
+                            if lrk in HOP_BY_HOP_HEADERS:
+                                continue
+                            if lrk in ("x-request-id", "x-tripi-replica-id"):
+                                continue
+                            self.send_header(rk, rv)
+                        self.send_header("X-Request-ID", req_id)
+                        self.send_header("X-TriPi-Replica-ID", replica.replica_id)
+                        if use_chunked_out:
+                            self.send_header("Transfer-Encoding", "chunked")
+                        elif expected_cl is not None:
+                            self.send_header("Content-Length", str(expected_cl))
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        watcher.disconnected.set()
+                        watcher.abort_upstream()
+                        pool.inc_client_disconnects()
+                        return
+
+                    if self.command == "HEAD" or resp.status in (204, 304):
+                        return
+
+                    # Stream body chunks directly to client without buffering entire SSE stream.
+                    total_forwarded = 0
+                    aborted = False
+                    while True:
+                        if watcher.disconnected.is_set():
+                            pool.inc_client_disconnects()
+                            aborted = True
+                            break
+                        try:
+                            chunk = resp.read1(4096)
+                        except (http.client.IncompleteRead, OSError, http.client.HTTPException) as exc:
+                            # Upstream failed mid-stream AFTER first byte: strictly ZERO retries!
+                            if watcher.disconnected.is_set():
+                                pool.inc_client_disconnects()
+                            else:
+                                pool.inc_mid_stream_aborts()
+                                srv.logger.warning(
+                                    "req_id=%s replica=%s mid_stream_abort=true err=%s",
+                                    req_id, replica.replica_id, type(exc).__name__,
+                                )
+                            aborted = True
+                            break
+                        if not chunk:
+                            if expected_cl is not None and total_forwarded < expected_cl:
+                                pool.inc_mid_stream_aborts()
+                                srv.logger.warning(
+                                    "req_id=%s replica=%s mid_stream_short_read=%d/%d",
+                                    req_id, replica.replica_id, total_forwarded, expected_cl,
+                                )
+                                aborted = True
+                            break
+                        total_forwarded += len(chunk)
+                        try:
+                            if use_chunked_out:
+                                frame = f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n"
+                                self.wfile.write(frame)
+                            else:
+                                self.wfile.write(chunk)
+                            self.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError, OSError):
+                            watcher.disconnected.set()
+                            watcher.abort_upstream()
+                            pool.inc_client_disconnects()
+                            aborted = True
+                            break
+
+                    if use_chunked_out and not aborted:
+                        try:
+                            self.wfile.write(b"0\r\n\r\n")
+                            self.wfile.flush()
+                        except OSError:
+                            pass
+                    return
+
+                except (ConnectionError, TimeoutError, OSError, http.client.HTTPException) as exc:
+                    if watcher.disconnected.is_set():
+                        pool.inc_client_disconnects()
+                        self.close_connection = True
+                        return
+                    if first_byte_sent:
+                        # Strictly zero retries after first response byte emitted!
+                        pool.inc_mid_stream_aborts()
+                        self.close_connection = True
+                        return
+                    pool.record_request_failure(
+                        replica.replica_id, f"{type(exc).__name__}: {exc}", immediate_open=True
+                    )
+                    excluded.add(replica.replica_id)
+                    last_err_status = 503
+                    last_err_msg = f"upstream replica {replica.replica_id} failed before first byte"
+                    if (attempt + 1) < max_attempts:
+                        pool.inc_pre_byte_retries()
+                        continue
+                    break
+                finally:
+                    watcher.attach_upstream(None, None)
+                    if resp is not None:
+                        try:
+                            resp.close()
+                        except Exception:
+                            pass
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                    pool.release(replica.replica_id)
+
+            # All attempts exhausted before first byte emitted
+            if not first_byte_sent and not watcher.disconnected.is_set():
+                extra = {"Retry-After": "1"} if last_err_status == 503 else None
+                err_type = "not_found_error" if last_err_status == 404 else "server_overloaded"
+                err_code = "model_not_found" if last_err_status == 404 else "replica_unavailable"
+                self._send_error_json(
+                    last_err_status, err_type, err_code, last_err_msg, req_id, extra_headers=extra
+                )
+        finally:
+            watcher.stop()
+
+    def do_GET(self) -> None:
+        self._handle_all()
+
+    def do_POST(self) -> None:
+        self._handle_all()
+
+    def do_PUT(self) -> None:
+        self._handle_all()
+
+    def do_DELETE(self) -> None:
+        self._handle_all()
+
+    def do_HEAD(self) -> None:
+        self._handle_all()
+
+
+# ============================================================================
+# CLI & Config Parsing (explicit CLI > config file > TRIPI_ROUTER_* env > default)
+# ============================================================================
+
+def parse_replica_spec(spec: str) -> ReplicaConfig:
+    """
+    Parse --replica spec:
+      id=board1,url=http://127.0.0.1:8081,models=smolswarm-9b;gemma4,max_inflight=4,weight=100
+    """
+    kv: Dict[str, str] = {}
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "=" not in part:
+            raise ValueError(f"malformed replica field (expected key=val): {part!r}")
+        k, v = part.split("=", 1)
+        kv[k.strip()] = v.strip()
+
+    if "id" not in kv or "url" not in kv:
+        raise ValueError(f"replica spec requires 'id' and 'url': {spec!r}")
+    models: Set[str] = set()
+    if kv.get("models"):
+        models = {m.strip() for m in kv["models"].split(";") if m.strip()}
+    max_inflight = int(kv.get("max_inflight", "4"))
+    weight = int(kv.get("weight", "100"))
+    return ReplicaConfig(
+        replica_id=kv["id"],
+        url=kv["url"],
+        models=models,
+        max_inflight=max_inflight,
+        weight=weight,
+    )
+
+
+def load_router_config(args: argparse.Namespace) -> RouterConfig:
+    file_cfg: Dict[str, Any] = {}
+    if args.config:
+        with open(args.config, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        if not isinstance(raw, dict):
+            raise ValueError("config JSON root must be an object")
+        allowed_keys = {
+            "host", "port", "replicas", "api_keys_sha256", "upstream_api_key",
+            "probe_interval_s", "probe_timeout_s", "max_backoff_s",
+            "circuit_failure_threshold", "circuit_open_s", "max_retries",
+            "connect_timeout_s", "request_timeout_s", "max_body_bytes",
+        }
+        unknown = set(raw.keys()) - allowed_keys
+        if unknown:
+            raise ValueError(f"unknown keys in router config: {sorted(unknown)}")
+        file_cfg = raw
+
+    def pick(cli_val: Any, cfg_key: str, env_key: str, default: Any, cast: Callable[[Any], Any]) -> Any:
+        if cli_val is not None:
+            return cast(cli_val)
+        if cfg_key in file_cfg:
+            return cast(file_cfg[cfg_key])
+        env_v = os.environ.get(env_key)
+        if env_v is not None and env_v != "":
+            return cast(env_v)
+        return default
+
+    replicas: List[ReplicaConfig] = []
+    if args.replica:
+        for spec in args.replica:
+            replicas.append(parse_replica_spec(spec))
+    elif "replicas" in file_cfg:
+        if not isinstance(file_cfg["replicas"], list):
+            raise ValueError("config 'replicas' must be a list")
+        for item in file_cfg["replicas"]:
+            replicas.append(
+                ReplicaConfig(
+                    replica_id=str(item["id"]),
+                    url=str(item["url"]),
+                    models=set(item.get("models") or []),
+                    max_inflight=int(item.get("max_inflight", 4)),
+                    weight=int(item.get("weight", 100)),
+                )
+            )
+    if not replicas:
+        raise ValueError("at least one --replica or config 'replicas' entry is required")
+
+    key_hashes: List[str] = []
+    if args.api_key:
+        key_hashes.append(sha256_hex(args.api_key.encode("utf-8")))
+    elif args.api_keys_sha256:
+        for h in args.api_keys_sha256.split(","):
+            h = h.strip().lower()
+            if not HEX64_RE.match(h):
+                raise ValueError(f"invalid SHA-256 hex digest in --api-keys-sha256: {h!r}")
+            key_hashes.append(h)
+    elif "api_keys_sha256" in file_cfg:
+        for h in file_cfg["api_keys_sha256"]:
+            hs = str(h).strip().lower()
+            if not HEX64_RE.match(hs):
+                raise ValueError(f"invalid SHA-256 hex digest in config: {hs!r}")
+            key_hashes.append(hs)
+    elif os.environ.get("TRIPI_ROUTER_API_KEY"):
+        key_hashes.append(sha256_hex(os.environ["TRIPI_ROUTER_API_KEY"].encode("utf-8")))
+
+    upstream_key = pick(args.upstream_api_key, "upstream_api_key", "TRIPI_ROUTER_UPSTREAM_API_KEY", None, str)
+
+    return RouterConfig(
+        host=pick(args.host, "host", "TRIPI_ROUTER_HOST", "127.0.0.1", str),
+        port=pick(args.port, "port", "TRIPI_ROUTER_PORT", 8080, int),
+        replicas=replicas,
+        allowed_key_hashes=key_hashes,
+        upstream_api_key=upstream_key,
+        probe_interval_s=pick(args.probe_interval, "probe_interval_s", "TRIPI_ROUTER_PROBE_INTERVAL", 2.0, float),
+        probe_timeout_s=pick(args.probe_timeout, "probe_timeout_s", "TRIPI_ROUTER_PROBE_TIMEOUT", 1.0, float),
+        max_backoff_s=pick(args.max_backoff, "max_backoff_s", "TRIPI_ROUTER_MAX_BACKOFF", 30.0, float),
+        circuit_failure_threshold=pick(args.circuit_failures, "circuit_failure_threshold", "TRIPI_ROUTER_CIRCUIT_FAILURES", 2, int),
+        circuit_open_s=pick(args.circuit_open, "circuit_open_s", "TRIPI_ROUTER_CIRCUIT_OPEN", 5.0, float),
+        max_retries=pick(args.max_retries, "max_retries", "TRIPI_ROUTER_MAX_RETRIES", 2, int),
+        connect_timeout_s=pick(args.connect_timeout, "connect_timeout_s", "TRIPI_ROUTER_CONNECT_TIMEOUT", 2.0, float),
+        request_timeout_s=pick(args.request_timeout, "request_timeout_s", "TRIPI_ROUTER_REQUEST_TIMEOUT", 60.0, float),
+        max_body_bytes=pick(args.max_body_bytes, "max_body_bytes", "TRIPI_ROUTER_MAX_BODY_BYTES", DEFAULT_MAX_BODY_BYTES, int),
+    )
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="TriPi X5 multi-board authenticated model-aware HTTP/SSE replica router"
+    )
+    p.add_argument("--host", default=None, help="Bind host (default: 127.0.0.1)")
+    p.add_argument("--port", type=int, default=None, help="Bind port (default: 8080)")
+    p.add_argument("--config", default=None, help="Strict JSON router configuration file")
+    p.add_argument(
+        "--replica",
+        action="append",
+        default=[],
+        help="Repeatable replica spec: id=b1,url=http://127.0.0.1:8081,models=m1;m2,max_inflight=4,weight=100",
+    )
+    p.add_argument("--api-key", default=None, help="Client bearer/API key (hashed to SHA-256 in memory)")
+    p.add_argument("--api-keys-sha256", default=None, help="Comma-separated 64-hex SHA-256 client key digests")
+    p.add_argument("--upstream-api-key", default=None, help="Optional credential override for upstream replicas")
+    p.add_argument("--probe-interval", type=float, default=None, help="Health/ready probe interval seconds")
+    p.add_argument("--probe-timeout", type=float, default=None, help="Health/ready probe timeout seconds")
+    p.add_argument("--max-backoff", type=float, default=None, help="Max exponential backoff seconds")
+    p.add_argument("--circuit-failures", type=int, default=None, help="Consecutive failures to open circuit")
+    p.add_argument("--circuit-open", type=float, default=None, help="Base circuit-breaker open duration seconds")
+    p.add_argument("--max-retries", type=int, default=None, help="Max pre-first-byte retries across replicas")
+    p.add_argument("--connect-timeout", type=float, default=None, help="Upstream connect timeout seconds")
+    p.add_argument("--request-timeout", type=float, default=None, help="Upstream response timeout seconds")
+    p.add_argument("--max-body-bytes", type=int, default=None, help="Max request body bytes")
+    p.add_argument(
+        "--probe-economics",
+        action="store_true",
+        help="Print analytical transfer-vs-recompute & disaggregation curves for 1/2.5/10 Gbps Ethernet and exit",
+    )
+    p.add_argument("--json", action="store_true", help="Emit JSON output for --probe-economics")
+    p.add_argument("--margin", type=float, default=DEFAULT_TRANSFER_MARGIN, help="Transfer win margin for --probe-economics")
+    p.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
+    return p
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    if args.probe_economics:
+        report = build_economics_probe_report(margin=args.margin)
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(format_economics_report_text(report))
+        return 0
+
+    logging.basicConfig(
+        level=getattr(logging, args.log_level),
+        format="%(asctime)s %(levelname)s [tripi-router] %(message)s",
+    )
+    logger = logging.getLogger("tripi.replica_router")
+
+    try:
+        cfg = load_router_config(args)
+    except Exception as exc:
+        logger.error("configuration error: %s", exc)
+        return 2
+
+    pool = ReplicaPool(cfg, logger)
+    srv = ReplicaRouterServer((cfg.host, cfg.port), cfg, pool, logger)
+    pool.start_prober()
+
+    shutdown_once = threading.Event()
+
+    def handle_signal(signum: int, _frame: Any) -> None:
+        if not shutdown_once.is_set():
+            shutdown_once.set()
+            logger.info("received signal %d; shutting down cleanly", signum)
+            threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+
+    actual_host, actual_port = srv.server_address[:2]
+    logger.info(
+        "listening on %s:%d replicas=%d auth=%s",
+        actual_host,
+        actual_port,
+        len(cfg.replicas),
+        "enabled" if cfg.allowed_key_hashes else "disabled",
+    )
+    try:
+        srv.serve_forever(poll_interval=0.2)
+    finally:
+        pool.stop_prober()
+        srv.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
