@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "tripi_auth.h"
@@ -346,11 +347,17 @@ static void test_registration_and_file_digest(void) {
     const char *tampered = "TAMPERED-WEIGHTS";
     CHECK(fwrite(tampered, 1u, strlen(tampered), f) == strlen(tampered), "write tampered");
     fclose(f);
+    int loads_before = mst.load_calls;
     CHECK(tripi_lora_registry_acquire(reg, &sel, &lease, &http, err, sizeof(err)) == TRIPI_LORA_REG_ERR_DIGEST_MISMATCH,
           "tampered file rejected with DIGEST_MISMATCH");
-    CHECK(http == 500, "digest mismatch -> 500");
+    CHECK(http == 500 && mst.load_calls == loads_before, "digest mismatch -> 500, loader not invoked");
 
+    /* Unlink file before reload -> MUST fail CLOSED with DIGEST_MISMATCH (never fail-open)! */
     unlink(fpath);
+    CHECK(tripi_lora_registry_acquire(reg, &sel, &lease, &http, err, sizeof(err)) == TRIPI_LORA_REG_ERR_DIGEST_MISMATCH,
+          "deleted file fails closed with DIGEST_MISMATCH");
+    CHECK(http == 500 && mst.load_calls == loads_before, "deleted file -> 500, loader not invoked");
+
     tripi_lora_registry_destroy(reg);
     mock_state_destroy(&mst);
     printf("[PASS] test_registration_and_file_digest\n");
@@ -850,12 +857,227 @@ static void test_multithreaded_churn_tsan(void) {
            (unsigned long long)st.total_acquires, (unsigned long long)st.total_deferred_unloads);
 }
 
+/* ============================================================================
+ * Test 6: Slot-Reuse & Post-Load Shutdown Race Regression Tests (ASan + TSan)
+ * ============================================================================ */
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    bool            entered_load;
+    bool            release_load;
+    bool            fail_ad_old;
+    int             live_allocs;
+    int             unloads;
+} GatedLoaderCtx;
+
+static int gated_load_cb(
+    const TriPiLoraRegSpec *spec,
+    void **out_handle,
+    uint64_t *out_bytes,
+    char *err_buf,
+    size_t err_cap,
+    void *user
+) {
+    GatedLoaderCtx *g = (GatedLoaderCtx *)user;
+    pthread_mutex_lock(&g->mu);
+    if (strcmp(spec->id, "ad-old") == 0 || strcmp(spec->id, "ad-shut") == 0) {
+        g->entered_load = true;
+        pthread_cond_broadcast(&g->cv);
+        while (!g->release_load) {
+            pthread_cond_wait(&g->cv, &g->mu);
+        }
+    }
+    bool should_fail = (g->fail_ad_old && strcmp(spec->id, "ad-old") == 0);
+    pthread_mutex_unlock(&g->mu);
+
+    if (should_fail) {
+        snprintf(err_buf, err_cap, "intentional load fail for %s", spec->id);
+        return -1;
+    }
+
+    MockAdapterWeights *w = (MockAdapterWeights *)calloc(1u, sizeof(*w));
+    CHECK(w != NULL, "oom gated weights");
+    w->magic = MOCK_WEIGHT_MAGIC;
+    snprintf(w->adapter_id, sizeof(w->adapter_id), "%s", spec->id);
+
+    pthread_mutex_lock(&g->mu);
+    g->live_allocs++;
+    pthread_mutex_unlock(&g->mu);
+
+    *out_handle = w;
+    *out_bytes  = spec->ram_bytes;
+    return 0;
+}
+
+static void gated_unload_cb(const TriPiLoraRegSpec *spec, void *handle, void *user) {
+    (void)spec;
+    GatedLoaderCtx *g = (GatedLoaderCtx *)user;
+    MockAdapterWeights *w = (MockAdapterWeights *)handle;
+    CHECK(w != NULL && w->magic == MOCK_WEIGHT_MAGIC, "gated unload valid handle");
+    w->magic = 0xDEADDEADDEADDEADULL;
+    free(w);
+    pthread_mutex_lock(&g->mu);
+    g->live_allocs--;
+    g->unloads++;
+    pthread_mutex_unlock(&g->mu);
+}
+
+typedef struct {
+    TriPiLoraRegistry        *reg;
+    const TriPiLoraSelection *sel;
+    TriPiLoraRegStatus        rc;
+    int                       http;
+    TriPiLoraLease            lease;
+} AcqThreadArg;
+
+static void *acq_thread_fn(void *arg) {
+    AcqThreadArg *a = (AcqThreadArg *)arg;
+    char err[128] = {0};
+    a->rc = tripi_lora_registry_acquire(a->reg, a->sel, &a->lease, &a->http, err, sizeof(err));
+    return NULL;
+}
+
+static void *destroy_thread_fn(void *arg) {
+    TriPiLoraRegistry *reg = (TriPiLoraRegistry *)arg;
+    tripi_lora_registry_destroy(reg);
+    return NULL;
+}
+
+static void test_slot_reuse_and_shutdown_during_load(void) {
+    char err[256] = {0};
+    int http = 0;
+
+    /* Part A: Slot-reuse identity check after waking from LOADING wait */
+    {
+        GatedLoaderCtx g;
+        memset(&g, 0, sizeof(g));
+        CHECK(pthread_mutex_init(&g.mu, NULL) == 0, "g.mu");
+        CHECK(pthread_cond_init(&g.cv, NULL) == 0, "g.cv");
+        g.fail_ad_old = true;
+
+        TriPiLoraRegistryConfig cfg;
+        tripi_lora_registry_config_default(&cfg);
+        cfg.ops.load_adapter   = gated_load_cb;
+        cfg.ops.unload_adapter = gated_unload_cb;
+        cfg.ops.user           = &g;
+
+        TriPiLoraRegistry *reg = tripi_lora_registry_create(&cfg);
+        TriPiLoraRegSpec sp_old = make_spec("ad-old", "qwen3", "seed-old", 1.0f, 4096ULL, "t1", NULL, false);
+        CHECK(tripi_lora_registry_register(reg, &sp_old, err, sizeof(err)) == TRIPI_LORA_REG_OK, "reg ad-old");
+
+        TriPiAuthPrincipal t1 = make_principal("t1", TRIPI_AUTH_SCOPE_INFERENCE, true);
+        TriPiLoraBackendTarget tgt = make_target(TRIPI_FAMILY_DENSE, "qwen3", "qwen3", false);
+        TriPiLoraSelection sel_old;
+        CHECK(tripi_lora_registry_resolve(reg, TRIPI_AUTH_MODE_SCOPED, &t1, "qwen3+ad-old", NULL, &tgt,
+                                          NULL, NULL, &sel_old, &http, err, sizeof(err)) == TRIPI_LORA_REG_OK,
+              "resolve ad-old");
+
+        AcqThreadArg a1 = { reg, &sel_old, TRIPI_LORA_REG_OK, 0, {0} };
+        AcqThreadArg a2 = { reg, &sel_old, TRIPI_LORA_REG_OK, 0, {0} };
+        pthread_t th1, th2;
+        CHECK(pthread_create(&th1, NULL, acq_thread_fn, &a1) == 0, "spawn loader");
+
+        pthread_mutex_lock(&g.mu);
+        while (!g.entered_load) pthread_cond_wait(&g.cv, &g.mu);
+        pthread_mutex_unlock(&g.mu);
+
+        /* Spawn second acquirer that blocks on LOADING for slot 0 */
+        CHECK(pthread_create(&th2, NULL, acq_thread_fn, &a2) == 0, "spawn waiter");
+        /* Let th1 fail load, then immediately replace slot 0 with a completely different adapter */
+        struct timespec ts = { 0, 5000000L }; /* 5 ms so th2 parks on LOADING */
+        nanosleep(&ts, NULL);
+
+        pthread_mutex_lock(&g.mu);
+        g.release_load = true;
+        pthread_cond_broadcast(&g.cv);
+        pthread_mutex_unlock(&g.mu);
+
+        pthread_join(th1, NULL);
+        CHECK(a1.rc == TRIPI_LORA_REG_ERR_LOAD_FAILED, "loader failed as injected");
+
+        /* Swap slot 0 from ad-old to ad-new (may race cleanly with th2's re-check) */
+        if (tripi_lora_registry_unregister(reg, "ad-old", err, sizeof(err)) == TRIPI_LORA_REG_OK) {
+            TriPiLoraRegSpec sp_new = make_spec("ad-new", "qwen3", "seed-new", 1.0f, 4096ULL, "t1", NULL, false);
+            CHECK(tripi_lora_registry_register(reg, &sp_new, err, sizeof(err)) == TRIPI_LORA_REG_OK,
+                  "register ad-new into reused slot 0");
+        }
+        pthread_join(th2, NULL);
+        /* Waiter MUST NEVER succeed with ad-new's weights! */
+        CHECK(a2.rc == TRIPI_LORA_REG_ERR_NOT_FOUND || a2.rc == TRIPI_LORA_REG_ERR_LOAD_FAILED,
+              "waiter rejected on slot reuse / load fail (never acquired ad-new)");
+        CHECK(!a2.lease.active, "no wrong lease acquired");
+
+        tripi_lora_registry_destroy(reg);
+        CHECK(g.live_allocs == 0, "part A zero leaks");
+        pthread_cond_destroy(&g.cv);
+        pthread_mutex_destroy(&g.mu);
+    }
+
+    /* Part B: Post-load shutdown race discards freshly loaded handle cleanly (zero leaks!) */
+    {
+        GatedLoaderCtx g;
+        memset(&g, 0, sizeof(g));
+        CHECK(pthread_mutex_init(&g.mu, NULL) == 0, "g.mu");
+        CHECK(pthread_cond_init(&g.cv, NULL) == 0, "g.cv");
+        g.fail_ad_old = false;
+
+        TriPiLoraRegistryConfig cfg;
+        tripi_lora_registry_config_default(&cfg);
+        cfg.ops.load_adapter   = gated_load_cb;
+        cfg.ops.unload_adapter = gated_unload_cb;
+        cfg.ops.user           = &g;
+
+        TriPiLoraRegistry *reg = tripi_lora_registry_create(&cfg);
+        TriPiLoraRegSpec sp = make_spec("ad-shut", "qwen3", "seed-shut", 1.0f, 4096ULL, "t1", NULL, false);
+        CHECK(tripi_lora_registry_register(reg, &sp, err, sizeof(err)) == TRIPI_LORA_REG_OK, "reg ad-shut");
+
+        TriPiAuthPrincipal t1 = make_principal("t1", TRIPI_AUTH_SCOPE_INFERENCE, true);
+        TriPiLoraBackendTarget tgt = make_target(TRIPI_FAMILY_DENSE, "qwen3", "qwen3", false);
+        TriPiLoraSelection sel;
+        CHECK(tripi_lora_registry_resolve(reg, TRIPI_AUTH_MODE_SCOPED, &t1, "qwen3+ad-shut", NULL, &tgt,
+                                          NULL, NULL, &sel, &http, err, sizeof(err)) == TRIPI_LORA_REG_OK,
+              "resolve ad-shut");
+
+        AcqThreadArg a1 = { reg, &sel, TRIPI_LORA_REG_OK, 0, {0} };
+        pthread_t th_acq, th_dest;
+        CHECK(pthread_create(&th_acq, NULL, acq_thread_fn, &a1) == 0, "spawn acq");
+
+        pthread_mutex_lock(&g.mu);
+        while (!g.entered_load) pthread_cond_wait(&g.cv, &g.mu);
+        pthread_mutex_unlock(&g.mu);
+
+        /* Trigger registry destruction while load_adapter is in flight */
+        CHECK(pthread_create(&th_dest, NULL, destroy_thread_fn, reg) == 0, "spawn destroy");
+        struct timespec ts = { 0, 5000000L }; /* 5 ms so destroy sets shutting_down & waits */
+        nanosleep(&ts, NULL);
+
+        pthread_mutex_lock(&g.mu);
+        g.release_load = true;
+        pthread_cond_broadcast(&g.cv);
+        pthread_mutex_unlock(&g.mu);
+
+        pthread_join(th_acq, NULL);
+        pthread_join(th_dest, NULL);
+
+        CHECK(a1.rc == TRIPI_LORA_REG_ERR_SHUTDOWN && a1.http == 503 && !a1.lease.active,
+              "acquire aborted cleanly on concurrent shutdown (503)");
+        CHECK(g.live_allocs == 0 && g.unloads == 1,
+              "freshly loaded handle discarded cleanly outside lock (zero leak)");
+        pthread_cond_destroy(&g.cv);
+        pthread_mutex_destroy(&g.mu);
+    }
+
+    printf("[PASS] test_slot_reuse_and_shutdown_during_load\n");
+}
+
 int main(void) {
     test_registration_and_file_digest();
     test_auth_resolution_and_families();
     test_digests_e2_keys_batching_mkkv();
     test_deferred_unload_lru_and_owner();
     test_multithreaded_churn_tsan();
+    test_slot_reuse_and_shutdown_during_load();
     printf("ALL test_lora_registry_unit PASSED\n");
     return 0;
 }

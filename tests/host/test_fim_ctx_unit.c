@@ -1036,11 +1036,30 @@ static void test_context_overflow_policies(const TriPiTokenizer *tok) {
         CHECK(r_rec1.http_status == 400 && sctx.calls == 1, "no recursive summarizer call on depth>=1");
         tripi_ctx_policy_result_free(&r_rec1);
 
-        /* Recursion test #2: re-summarizing a conversation whose omitted span already has is_summary=true */
+        /* Recursion test #2: feeding UNMUTATED res.out_msgs (summary pinned with role="system")
+         * plus extra turns back into SUMMARIZE MUST refuse with 0 summarizer calls! */
         pol.summarization_depth = 0u;
-        pol.tmax = 140; /* force res.out_msgs (containing summary msg) to overflow again */
+        pol.tmax = 280;
+        pol.output_reserve_tokens = 40;
+        size_t n_ext = res.n_out_msgs + 2u;
+        TriPiCtxMessage *unmut_in = (TriPiCtxMessage *)calloc(n_ext, sizeof(TriPiCtxMessage));
+        CHECK(unmut_in != NULL, "oom unmut_in");
+        for (size_t i = 0u; i < res.n_out_msgs; i++) unmut_in[i] = res.out_msgs[i];
+        unmut_in[res.n_out_msgs].role = (char *)"user";
+        unmut_in[res.n_out_msgs].content = (char *)"Additional long follow-up message 0123456789012345678901234567890123456789012345678901234567890123456789";
+        unmut_in[res.n_out_msgs + 1u].role = (char *)"user";
+        unmut_in[res.n_out_msgs + 1u].content = (char *)"Second long follow-up message abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789";
+        TriPiCtxPolicyResult r_rec_unmut;
+        CHECK(tripi_ctx_apply_message_policy(&pol, unmut_in, n_ext, mock_count_tokens, NULL,
+                                             mock_summarize_cb, &sctx, &r_rec_unmut) ==
+              TRIPI_CTX_ERR_RECURSIVE_SUMMARY, "unmutated summary history refused");
+        CHECK(r_rec_unmut.http_status == 400 && sctx.calls == 1, "0 extra summarizer calls on unmutated summary");
+        free(unmut_in);
+        tripi_ctx_policy_result_free(&r_rec_unmut);
+
+        /* Recursion test #3: also reject when summary appears as non-system user message */
+        pol.tmax = 140;
         pol.output_reserve_tokens = 20;
-        /* Mark summary msg as non-system user/summary so it falls in droppable span */
         TriPiCtxMessage *resum_in = (TriPiCtxMessage *)calloc(res.n_out_msgs, sizeof(TriPiCtxMessage));
         CHECK(resum_in != NULL, "oom resum_in");
         for (size_t i = 0u; i < res.n_out_msgs; i++) {

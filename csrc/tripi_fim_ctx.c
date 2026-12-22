@@ -2609,6 +2609,20 @@ TriPiCtxPolicyStatus tripi_ctx_apply_message_policy(
 
     /* ---- Opt-In Bounded Non-Recursive SUMMARIZE Policy ---- */
     if (policy->mode == TRIPI_CTX_OVERFLOW_SUMMARIZE) {
+        /* Scan ALL messages (including pinned system/developer summaries) so feeding an
+         * already-summarized history back into SUMMARIZE NEVER stacks or loops recursively. */
+        for (size_t i = 0u; i < n_msgs; i++) {
+            if (msgs[i].is_summary ||
+                (msgs[i].content && strstr(msgs[i].content, TRIPI_CTX_SUMMARY_PROVENANCE_PREFIX) != NULL)) {
+                free(sys_idx);
+                units_free(units, n_units);
+                out->status = TRIPI_CTX_ERR_RECURSIVE_SUMMARY;
+                snprintf(out->detail, sizeof(out->detail),
+                         "recursive summarization refused: history already contains a context summary (msg %zu)",
+                         i);
+                return out->status;
+            }
+        }
         if (max_droppable_units == 0u) {
             free(sys_idx); units_free(units, n_units);
             out->status = TRIPI_CTX_ERR_IMPOSSIBLE_BUDGET;

@@ -1145,10 +1145,15 @@ static bool try_evict_lru_for_bytes_locked(TriPiLoraRegistry *reg,
     return true;
 }
 
-static int cmp_u32_asc(const void *pa, const void *pb) {
-    uint32_t a = *(const uint32_t *)pa;
-    uint32_t b = *(const uint32_t *)pb;
-    return (a < b) ? -1 : ((a > b) ? 1 : 0);
+typedef struct {
+    uint32_t slot_idx;
+    size_t   item_idx;
+} AcquireSlotRef;
+
+static int cmp_acquire_slot_asc(const void *pa, const void *pb) {
+    const AcquireSlotRef *a = (const AcquireSlotRef *)pa;
+    const AcquireSlotRef *b = (const AcquireSlotRef *)pb;
+    return (a->slot_idx < b->slot_idx) ? -1 : ((a->slot_idx > b->slot_idx) ? 1 : 0);
 }
 
 TriPiLoraRegStatus tripi_lora_registry_acquire(
@@ -1182,7 +1187,7 @@ TriPiLoraRegStatus tripi_lora_registry_acquire(
     }
 
     uint32_t req_slots[TRIPI_LORA_REG_MAX_SELECT];
-    uint32_t sorted_slots[TRIPI_LORA_REG_MAX_SELECT];
+    AcquireSlotRef sorted_slots[TRIPI_LORA_REG_MAX_SELECT];
     uint32_t acquired_slots[TRIPI_LORA_REG_MAX_SELECT];
     size_t n_acquired = 0u;
     TriPiLoraLoaderOps ops_copy;
@@ -1214,14 +1219,15 @@ TriPiLoraRegStatus tripi_lora_registry_acquire(
             lreg_set_err(err_buf, err_cap, "LoRA adapter '%s' digest mismatch", sel->items[i].id);
             return TRIPI_LORA_REG_ERR_DIGEST_MISMATCH;
         }
-        req_slots[i]    = (uint32_t)idx;
-        sorted_slots[i] = (uint32_t)idx;
+        req_slots[i]             = (uint32_t)idx;
+        sorted_slots[i].slot_idx = (uint32_t)idx;
+        sorted_slots[i].item_idx = i;
     }
 
     /* Deduplicate check & canonical ascending slot order for deadlock-free loading */
-    qsort(sorted_slots, sel->n_items, sizeof(uint32_t), cmp_u32_asc);
+    qsort(sorted_slots, sel->n_items, sizeof(AcquireSlotRef), cmp_acquire_slot_asc);
     for (size_t i = 1u; i < sel->n_items; i++) {
-        if (sorted_slots[i] == sorted_slots[i - 1u]) {
+        if (sorted_slots[i].slot_idx == sorted_slots[i - 1u].slot_idx) {
             pthread_mutex_unlock(&reg->mu);
             lreg_set_err(err_buf, err_cap, "duplicate adapter in selection");
             return TRIPI_LORA_REG_ERR_INVALID;
@@ -1231,8 +1237,9 @@ TriPiLoraRegStatus tripi_lora_registry_acquire(
     TriPiLoraRegStatus fail_st = TRIPI_LORA_REG_OK;
 
     for (size_t i = 0u; i < sel->n_items; i++) {
-        uint32_t sidx = sorted_slots[i];
-        LoraRegSlot *s = &reg->slots[sidx];
+        uint32_t sidx     = sorted_slots[i].slot_idx;
+        size_t   item_idx = sorted_slots[i].item_idx;
+        LoraRegSlot *s    = &reg->slots[sidx];
 
         for (;;) {
             if (reg->shutting_down) {
@@ -1244,9 +1251,19 @@ TriPiLoraRegStatus tripi_lora_registry_acquire(
                 pthread_cond_wait(&reg->cv, &reg->mu);
                 continue;
             }
-            if (s->state == TRIPI_LORA_STATE_EMPTY || s->state == TRIPI_LORA_STATE_REMOVING) {
+            /* Re-verify slot identity & immutable SHA-256 after any wait/unlock */
+            if (s->state == TRIPI_LORA_STATE_EMPTY || s->state == TRIPI_LORA_STATE_REMOVING ||
+                strcmp(s->spec.id, sel->items[item_idx].id) != 0) {
                 fail_st = TRIPI_LORA_REG_ERR_NOT_FOUND;
-                lreg_set_err(err_buf, err_cap, "LoRA adapter removed during acquire");
+                lreg_set_err(err_buf, err_cap, "LoRA adapter '%s' removed or replaced during acquire",
+                             sel->items[item_idx].id);
+                break;
+            }
+            if (sel->items[item_idx].sha256_hex[0] &&
+                strcmp(s->spec.sha256_hex, sel->items[item_idx].sha256_hex) != 0) {
+                fail_st = TRIPI_LORA_REG_ERR_DIGEST_MISMATCH;
+                lreg_set_err(err_buf, err_cap, "LoRA adapter '%s' digest changed during acquire",
+                             sel->items[item_idx].id);
                 break;
             }
             if (s->state == TRIPI_LORA_STATE_UNLOAD_PENDING) {
@@ -1288,18 +1305,21 @@ TriPiLoraRegStatus tripi_lora_registry_acquire(
             /* Unload evicted LRU victims outside registry lock */
             invoke_detached_unloads(&ops_copy, victims, n_victims);
 
-            /* Optional on-disk SHA-256 verification before load */
+            /* Fail-closed on-disk SHA-256 verification before load */
             bool digest_ok = true;
             if (verify_digest) {
                 struct stat st;
-                if (stat(spec_copy.path, &st) == 0 && S_ISREG(st.st_mode)) {
-                    char actual_hex[TRIPI_SHA256_HEX];
-                    if (lora_sha256_file_full(spec_copy.path, actual_hex) != 0 ||
-                        strcmp(actual_hex, spec_copy.sha256_hex) != 0) {
-                        digest_ok = false;
-                        lreg_set_err(err_buf, err_cap,
-                                     "LoRA adapter '%s' SHA-256 verification failed", spec_copy.id);
-                    }
+                char actual_hex[TRIPI_SHA256_HEX];
+                if (stat(spec_copy.path, &st) != 0 || !S_ISREG(st.st_mode)) {
+                    digest_ok = false;
+                    lreg_set_err(err_buf, err_cap,
+                                 "LoRA adapter '%s' missing or non-regular file during SHA-256 check",
+                                 spec_copy.id);
+                } else if (lora_sha256_file_full(spec_copy.path, actual_hex) != 0 ||
+                           strcmp(actual_hex, spec_copy.sha256_hex) != 0) {
+                    digest_ok = false;
+                    lreg_set_err(err_buf, err_cap,
+                                 "LoRA adapter '%s' SHA-256 verification failed", spec_copy.id);
                 }
             }
 
@@ -1323,6 +1343,28 @@ TriPiLoraRegStatus tripi_lora_registry_acquire(
             else reg->ram_used_bytes = 0ULL;
             s->reserved_bytes = 0ULL;
 
+            /* Never publish a freshly loaded handle if registry shutdown began during load.
+             * Roll back any prior acquired slots while s->state is still LOADING (holding off
+             * destroy()), then transition to UNLOADED, unlock, unload outside lock, and return
+             * immediately without ever touching `reg` again! */
+            if (reg->shutting_down) {
+                DetachedUnload deferred[TRIPI_LORA_REG_MAX_ADAPTERS];
+                size_t n_deferred = 0u;
+                rollback_acquired_slots_locked(reg, acquired_slots, n_acquired, deferred, &n_deferred);
+                s->state = TRIPI_LORA_STATE_UNLOADED;
+                pthread_cond_broadcast(&reg->cv);
+                pthread_mutex_unlock(&reg->mu);
+                if (digest_ok && lrc == 0 && handle != NULL) {
+                    DetachedUnload disc = { spec_copy, handle };
+                    invoke_detached_unloads(&ops_copy, &disc, 1u);
+                }
+                invoke_detached_unloads(&ops_copy, deferred, n_deferred);
+                lreg_set_err(err_buf, err_cap, "LoRA registry shutting down during load of '%s'",
+                             spec_copy.id);
+                if (out_http_status) *out_http_status = 503;
+                return TRIPI_LORA_REG_ERR_SHUTDOWN;
+            }
+
             if (!digest_ok || lrc != 0) {
                 s->state = TRIPI_LORA_STATE_UNLOADED;
                 pthread_cond_broadcast(&reg->cv);
@@ -1336,18 +1378,21 @@ TriPiLoraRegStatus tripi_lora_registry_acquire(
             /* Check actual_bytes against budget if loader reported larger size than estimate */
             if (actual_bytes > reg->cfg.ram_budget_bytes ||
                 reg->ram_used_bytes > reg->cfg.ram_budget_bytes - actual_bytes) {
+                DetachedUnload deferred[TRIPI_LORA_REG_MAX_ADAPTERS];
+                size_t n_deferred = 0u;
+                rollback_acquired_slots_locked(reg, acquired_slots, n_acquired, deferred, &n_deferred);
                 s->state = TRIPI_LORA_STATE_UNLOADED;
                 reg->total_budget_rejections++;
                 pthread_cond_broadcast(&reg->cv);
                 pthread_mutex_unlock(&reg->mu);
                 DetachedUnload over = { spec_copy, handle };
                 invoke_detached_unloads(&ops_copy, &over, 1u);
-                pthread_mutex_lock(&reg->mu);
-                fail_st = TRIPI_LORA_REG_ERR_BUDGET_EXCEEDED;
+                invoke_detached_unloads(&ops_copy, deferred, n_deferred);
                 lreg_set_err(err_buf, err_cap,
                              "LoRA adapter '%s' actual RAM (%llu B) exceeds budget",
                              spec_copy.id, (unsigned long long)actual_bytes);
-                break;
+                if (out_http_status) *out_http_status = 400;
+                return TRIPI_LORA_REG_ERR_BUDGET_EXCEEDED;
             }
 
             reg->ram_used_bytes += actual_bytes;
