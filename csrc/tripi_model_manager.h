@@ -1,7 +1,7 @@
 /*
- * tripi_model_manager.h - Owned Model Catalog Configuration, Parser & Lifecycle Contracts (S3/S4).
+ * tripi_model_manager.h - Owned Model Catalog Configuration, Parser & S4 Lease/Eviction Manager.
  *
- * S3 (this module):
+ * S3:
  *   - Pure-C11 strict model catalog parser built on tripi_strict_cfg.{h,c} (A5).
  *   - Zero engine DSO link dependency (server/utility-side; links only tripi_strict_cfg + tripi_json).
  *   - Supports `--models <catalog.json>` (1 MiB bounded read) and synthesizing a preloaded,
@@ -9,10 +9,16 @@
  *   - Owns ALL strings in heap-allocated stable storage: freeing source JSON or moving a
  *     TriPiModelCatalog / TriPiCatalogModelSpec never leaves a dangling borrowed pointer.
  *
- * S4 (Wave 3 extensibility):
- *   - Declares TriPiModelState (EMPTY/LOADING/READY/DRAINING/RELOADING/FAULTED),
- *     TriPiModelManager (opaque), TriPiModelLease, TriPiModelSnapshot, and TriPiModelRuntimeOps
- *     so Wave 3 lease/eviction/reload management extends this header without breaking S3's API.
+ * S4:
+ *   - Full TriPiModelManager runtime with up to 32 stable entry slots and explicit state machine
+ *     (EMPTY, LOADING, READY, DRAINING, RELOADING, FAULTED).
+ *   - Pluggable backend ops (load / load_with_device / destroy / probe_ram / device_reserve /
+ *     device_release) invoked strictly OUTSIDE the manager mutex.
+ *   - Synchronous preload with complete unwind on failure, coalesced concurrent lazy loads,
+ *     generation-checked exact-once leases (rejecting stale & copied duplicate releases),
+ *     value-owning snapshots, RAM+device pre-load admission with LRU eviction, monotonic TTL
+ *     background reaping (CLOCK_MONOTONIC), off-listener slow destruction queue, safe drain/reload
+ *     restoration & FAULTED recovery, and clean non-cancelling shutdown.
  *
  * Note on naming: the catalog entry struct is named `TriPiCatalogModelSpec` rather than
  * `TriPiModelSpec` because `csrc/tripi_v4.h` already defines `TriPiModelSpec` for the V4
@@ -227,10 +233,46 @@ typedef struct TriPiLegacyModelOpts {
 } TriPiLegacyModelOpts;
 
 /* ============================================================================
- * S4 Forward Contracts (Implemented in Wave 3 without breaking S3's API)
+ * S4 Runtime Contracts: Status Codes, Memory Estimates, Leases, Snapshots & Ops
  * ============================================================================ */
 
+#define TRIPI_MM_DEFAULT_DRAIN_TIMEOUT_MS         30000u
+#define TRIPI_MM_DEFAULT_SHUTDOWN_DRAIN_MS        30000u
+#define TRIPI_MM_DEFAULT_REAPER_INTERVAL_MS       500u
+
+typedef enum {
+    TRIPI_MM_OK                =   0,
+    TRIPI_MM_ERR_INVAL         =  -1, /* invalid argument or illegal state for operation */
+    TRIPI_MM_ERR_NOT_FOUND     =  -2, /* unknown model ID or alias (HTTP 404) */
+    TRIPI_MM_ERR_CAPACITY      =  -3, /* RAM budget exceeded even after LRU eviction (HTTP 503) */
+    TRIPI_MM_ERR_DEVICE_BUSY   =  -4, /* device/accelerator conflict or quarantine (HTTP 503) */
+    TRIPI_MM_ERR_LOAD_FAILED   =  -5, /* backend load callback failed (HTTP 500) */
+    TRIPI_MM_ERR_DRAINING      =  -6, /* model is draining/reloading/pending eviction (HTTP 503) */
+    TRIPI_MM_ERR_TIMEOUT       =  -7, /* drain, acquire wait, or shutdown drain timed out (HTTP 503) */
+    TRIPI_MM_ERR_ALREADY_EMPTY =  -8, /* unload requested on EMPTY/FAULTED entry (HTTP 409) */
+    TRIPI_MM_ERR_BUSY          =  -9, /* another lifecycle op owns this slot (HTTP 503) */
+    TRIPI_MM_ERR_SHUTDOWN      = -10, /* manager is shutting down or stopped (HTTP 503) */
+    TRIPI_MM_ERR_OOM           = -11, /* internal heap allocation failure (HTTP 500) */
+    TRIPI_MM_ERR_STALE_LEASE   = -12, /* stale generation or duplicate/invalid lease release */
+    TRIPI_MM_ERR_FAULTED       = -13, /* entry is FAULTED; requires explicit reload/retry */
+} TriPiModelMgrStatus;
+
 typedef struct TriPiModelManager TriPiModelManager;
+
+/* Detailed pre-load RAM reservation breakdown on shared memory.
+ * Steady reservation = sum of all fields except loading_peak_bytes.
+ * Peak reservation during load = steady + loading_peak_bytes (loading_peak_bytes released on publish). */
+typedef struct TriPiModelMemEstimate {
+    uint64_t model_resident_bytes;   /* base model weight residency (default: spec->resident_bytes) */
+    uint64_t loading_peak_bytes;     /* extra transient peak memory during load only */
+    uint64_t kv_slots_bytes;         /* per-slot KV cache footprint across max_batch */
+    uint64_t tokenizer_bytes;        /* tokenizer vocab & buffers */
+    uint64_t mkkv_bytes;             /* model-scoped MKKV cache footprint */
+    uint64_t stream_hot_bytes;       /* NVMe-streamed expert hot-set memory */
+    uint64_t device_pinned_bytes;    /* pinned / DMA / NPU / GPU shared memory */
+    uint64_t aux_engines_bytes;      /* drafter, vision projector, LoRA, auxiliary engines */
+    uint64_t queue_overhead_bytes;   /* scheduler queue & request staging overhead */
+} TriPiModelMemEstimate;
 
 /* Generation-checked lease handle returned by S4 acquire and released exactly once. */
 typedef struct TriPiModelLease {
@@ -239,6 +281,7 @@ typedef struct TriPiModelLease {
     uint64_t           generation;
     void              *runtime;      /* opaque model-scoped runtime pointer (S5 TriPiModelRuntime*) */
     bool               active;
+    uint64_t           lease_id;     /* unique token preventing by-value copied duplicate releases */
 } TriPiModelLease;
 
 /* Owned value snapshot of a catalog entry's live S4 state (never borrows runtime pointers). */
@@ -258,15 +301,84 @@ typedef struct TriPiModelSnapshot {
     uint64_t           evict_count;
     uint64_t           fault_count;
     char               last_error[256];
+    /* Extended S4 telemetry (pure scalars, zero borrowed pointers) */
+    uint64_t           steady_reserved_bytes;
+    uint64_t           reserved_high_water_bytes;
+    uint64_t           observed_bytes;
+    uint64_t           observed_high_water_bytes;
+    uint64_t           reload_count;
+    uint64_t           lru_evict_count;
+    uint64_t           ttl_evict_count;
+    uint64_t           unload_count;
+    uint64_t           last_used_ns;
+    int64_t            ttl_ms;
+    bool               has_device_reservation;
+    bool               pending_evict;
 } TriPiModelSnapshot;
 
-/* Pluggable load/destroy hooks invoked outside the S4 manager lock. */
+/* Manager-wide value-owning aggregate snapshot (for observability, metrics & verification). */
+typedef struct TriPiModelManagerStats {
+    size_t             n_models;
+    uint64_t           ram_budget_bytes;
+    uint64_t           server_headroom_bytes;
+    uint64_t           total_reserved_bytes;
+    uint64_t           reserved_high_water_bytes;
+    uint64_t           total_observed_bytes;
+    uint64_t           observed_high_water_bytes;
+    uint64_t           ram_overrun_count;
+    uint32_t           empty_count;
+    uint32_t           loading_count;
+    uint32_t           ready_count;
+    uint32_t           draining_count;
+    uint32_t           reloading_count;
+    uint32_t           faulted_count;
+    uint32_t           total_active_leases;
+    uint32_t           pending_destroys;
+    uint64_t           total_loads;
+    uint64_t           total_load_failures;
+    uint64_t           total_evictions;
+    uint64_t           total_lru_evictions;
+    uint64_t           total_ttl_evictions;
+    uint64_t           total_reloads;
+    uint64_t           total_capacity_rejections;
+    uint64_t           total_device_rejections;
+    uint64_t           total_stale_lease_rejections;
+    uint64_t           total_duplicate_lease_rejections;
+    bool               shutting_down;
+} TriPiModelManagerStats;
+
+/* Pluggable backend hooks invoked strictly OUTSIDE the S4 manager lock. */
 typedef struct TriPiModelRuntimeOps {
+    /* Primary load hook (used when load_with_device is NULL). Returns opaque runtime or NULL. */
     void *(*load)(const TriPiCatalogModelSpec *spec, void *user,
                   uint64_t *out_actual_bytes, char *err_buf, size_t err_cap);
+    /* Required teardown hook. Invoked outside lock and off-listener for evicted/reaped models. */
     void  (*destroy)(const TriPiCatalogModelSpec *spec, void *runtime, void *user);
     void  *user;
+
+    /* Optional load hook that also receives the dev_handle returned by device_reserve. */
+    void *(*load_with_device)(const TriPiCatalogModelSpec *spec, void *dev_handle, void *user,
+                              uint64_t *out_actual_bytes, char *err_buf, size_t err_cap);
+    /* Optional pre-load RAM breakdown probe. Manager pre-fills model_resident_bytes = spec->resident_bytes. */
+    int   (*probe_ram)(const TriPiCatalogModelSpec *spec, void *user,
+                       TriPiModelMemEstimate *out_est, char *err_buf, size_t err_cap);
+    /* Optional device/accelerator reservation before load (e.g. TriPiDeviceLease).
+     * Return 0 on success, TRIPI_MM_ERR_DEVICE_BUSY if eviction of an idle model may free capacity,
+     * or another negative code (e.g. TRIPI_MM_ERR_LOAD_FAILED) for non-recoverable failure/quarantine. */
+    int   (*device_reserve)(const TriPiCatalogModelSpec *spec, void *user,
+                            void **out_dev_handle, char *err_buf, size_t err_cap);
+    /* Optional device release invoked strictly AFTER destroy completes (or after failed load). */
+    void  (*device_release)(const TriPiCatalogModelSpec *spec, void *dev_handle, void *user);
 } TriPiModelRuntimeOps;
+
+/* Manager runtime configuration. Initialize with tripi_model_manager_config_default(). */
+typedef struct TriPiModelManagerConfig {
+    uint64_t           server_headroom_bytes;     /* permanent shared RAM headroom (default 0) */
+    uint32_t           default_drain_timeout_ms;  /* default unload/reload drain timeout (default 30000) */
+    uint32_t           shutdown_drain_timeout_ms; /* default shutdown drain timeout (default 30000) */
+    uint32_t           reaper_interval_ms;        /* max TTL reaper sleep interval (default 500) */
+    bool               disable_reaper_thread;     /* opt-in disable for manual-reap unit tests (default false) */
+} TriPiModelManagerConfig;
 
 /* ============================================================================
  * S3 Public API: Enum Helpers, Validation, Parsing, Synthesis & Ownership
@@ -337,6 +449,113 @@ int         tripi_model_catalog_find_index(const TriPiModelCatalog *cat,
 
 /* Free all owned heap storage and reset cat to empty (idempotent; NULL-safe). */
 void        tripi_model_catalog_free(TriPiModelCatalog *cat);
+
+/* ============================================================================
+ * S4 Public API: Model Manager Lifecycle, Leases, Admission, Eviction & Reload
+ * ============================================================================ */
+
+const char         *tripi_model_mgr_status_name(TriPiModelMgrStatus st);
+
+int                 tripi_model_mem_estimate_steady(const TriPiModelMemEstimate *est,
+                                                    uint64_t *out_bytes);
+int                 tripi_model_mem_estimate_peak(const TriPiModelMemEstimate *est,
+                                                  uint64_t *out_bytes);
+
+void                tripi_model_manager_config_default(TriPiModelManagerConfig *cfg);
+
+TriPiModelManager  *tripi_model_manager_create(const TriPiModelCatalog *catalog,
+                                               const TriPiModelRuntimeOps *ops,
+                                               const TriPiModelManagerConfig *cfg,
+                                               char *err_buf, size_t err_cap);
+
+TriPiModelMgrStatus tripi_model_manager_preload_all(TriPiModelManager *mgr,
+                                                    char *err_buf, size_t err_cap);
+
+TriPiModelMgrStatus tripi_model_manager_acquire(TriPiModelManager *mgr,
+                                                const char *id_or_alias,
+                                                TriPiModelLease *out_lease,
+                                                char *err_buf, size_t err_cap);
+
+TriPiModelMgrStatus tripi_model_manager_acquire_ex(TriPiModelManager *mgr,
+                                                   const char *id_or_alias,
+                                                   uint32_t wait_timeout_ms,
+                                                   TriPiModelLease *out_lease,
+                                                   char *err_buf, size_t err_cap);
+
+TriPiModelMgrStatus tripi_model_manager_acquire_index(TriPiModelManager *mgr,
+                                                      size_t entry_index,
+                                                      uint32_t wait_timeout_ms,
+                                                      TriPiModelLease *out_lease,
+                                                      char *err_buf, size_t err_cap);
+
+TriPiModelMgrStatus tripi_model_lease_release(TriPiModelLease *lease);
+
+TriPiModelMgrStatus tripi_model_manager_unload(TriPiModelManager *mgr,
+                                               const char *id_or_alias,
+                                               int32_t drain_timeout_ms,
+                                               char *err_buf, size_t err_cap);
+
+TriPiModelMgrStatus tripi_model_manager_reload(TriPiModelManager *mgr,
+                                               const char *id_or_alias,
+                                               int32_t drain_timeout_ms,
+                                               uint64_t *out_new_generation,
+                                               char *err_buf, size_t err_cap);
+
+TriPiModelMgrStatus tripi_model_manager_retry(TriPiModelManager *mgr,
+                                              const char *id_or_alias,
+                                              uint64_t *out_new_generation,
+                                              char *err_buf, size_t err_cap);
+
+TriPiModelMgrStatus tripi_model_manager_reset_fault(TriPiModelManager *mgr,
+                                                    const char *id_or_alias,
+                                                    char *err_buf, size_t err_cap);
+
+TriPiModelMgrStatus tripi_model_manager_set_residency_ms(TriPiModelManager *mgr,
+                                                         const char *id_or_alias,
+                                                         int64_t ttl_ms,
+                                                         char *err_buf, size_t err_cap);
+
+TriPiModelMgrStatus tripi_model_manager_set_residency(TriPiModelManager *mgr,
+                                                      const char *id_or_alias,
+                                                      int64_t ttl_seconds,
+                                                      char *err_buf, size_t err_cap);
+
+TriPiModelMgrStatus tripi_model_manager_update_observed_bytes(TriPiModelManager *mgr,
+                                                              size_t entry_index,
+                                                              uint64_t generation,
+                                                              uint64_t observed_bytes);
+
+size_t              tripi_model_manager_reap_expired(TriPiModelManager *mgr);
+
+TriPiModelMgrStatus tripi_model_manager_wait_destroys(TriPiModelManager *mgr,
+                                                      int32_t timeout_ms);
+
+TriPiModelMgrStatus tripi_model_manager_snapshot(TriPiModelManager *mgr,
+                                                 const char *id_or_alias,
+                                                 TriPiModelSnapshot *out);
+
+TriPiModelMgrStatus tripi_model_manager_snapshot_by_index(TriPiModelManager *mgr,
+                                                          size_t entry_index,
+                                                          TriPiModelSnapshot *out);
+
+size_t              tripi_model_manager_snapshot_all(TriPiModelManager *mgr,
+                                                     TriPiModelSnapshot *out,
+                                                     size_t cap);
+
+TriPiModelMgrStatus tripi_model_manager_stats(TriPiModelManager *mgr,
+                                              TriPiModelManagerStats *out);
+
+size_t                       tripi_model_manager_model_count(const TriPiModelManager *mgr);
+const TriPiCatalogModelSpec *tripi_model_manager_spec_by_index(const TriPiModelManager *mgr,
+                                                               size_t entry_index);
+const TriPiCatalogModelSpec *tripi_model_manager_spec_find(const TriPiModelManager *mgr,
+                                                           const char *id_or_alias,
+                                                           size_t *out_index);
+
+TriPiModelMgrStatus tripi_model_manager_shutdown(TriPiModelManager *mgr,
+                                                 int32_t drain_timeout_ms);
+
+void                tripi_model_manager_destroy(TriPiModelManager *mgr);
 
 #ifdef __cplusplus
 }

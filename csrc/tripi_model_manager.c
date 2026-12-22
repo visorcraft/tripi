@@ -1,22 +1,28 @@
 /*
- * tripi_model_manager.c - Owned Model Catalog Configuration & Strict Parser (S3).
+ * tripi_model_manager.c - Owned Model Catalog Parser (S3) & Runtime Lease/Eviction Manager (S4).
  *
- * Built strictly on tripi_strict_cfg.{h,c} (A5) with zero engine DSO link dependency.
+ * S3: Built strictly on tripi_strict_cfg.{h,c} (A5) with zero engine DSO link dependency.
  * Every parsed or synthesized string is individually heap-allocated and owned by its
  * TriPiCatalogModelSpec so freeing source JSON or moving structs never dangles a pointer.
+ *
+ * S4: Generation-checked leases, memory/device admission, LRU eviction, monotonic TTL background
+ * reaping, off-listener slow destruction queue, drain/reload semantics, and clean shutdown.
  */
 #define _GNU_SOURCE
 #include "tripi_model_manager.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #include "tripi_strict_cfg.h"
 
@@ -1468,4 +1474,2133 @@ int tripi_model_catalog_synth_legacy(const TriPiLegacyModelOpts *opts,
 
     tripi_model_catalog_move(out, &tmp);
     return 0;
+}
+
+/* ============================================================================
+ * S4 Runtime: Model Manager, Generation-Checked Leases, Admission & Eviction
+ * ============================================================================ */
+
+#define MM_INLINE_LEASE_IDS 32u
+
+typedef struct {
+    uint64_t  inline_ids[MM_INLINE_LEASE_IDS];
+    uint64_t *heap_ids;
+    size_t    count;
+    size_t    cap;
+} MMLeaseIdSet;
+
+typedef struct {
+    TriPiModelState     state;
+    uint64_t            generation;
+    void               *runtime;
+    void               *dev_handle;
+    bool                has_device_reservation;
+
+    /* Memory accounting (all guarded by m->mu) */
+    uint64_t            reserved_bytes;
+    uint64_t            steady_reserved_bytes;
+    uint64_t            loading_peak_bytes;
+    uint64_t            reserved_high_water_bytes;
+    uint64_t            observed_bytes;
+    uint64_t            observed_high_water_bytes;
+
+    /* Residency & LRU */
+    bool                pinned;
+    int64_t             ttl_ms;            /* -1 = pinned, 0 = immediate unload, >0 = idle TTL ms */
+    uint64_t            last_used_ns;
+    uint64_t            lru_seq;
+    uint64_t            pending_evict_gen; /* non-zero: sticky immediate unload on that gen */
+    bool                preload_pin;       /* shields already-preloaded entries during preload_all */
+
+    /* Leases & coalescing */
+    uint32_t            active_leases;     /* invariant: always == lease_ids.count */
+    MMLeaseIdSet        lease_ids;
+    uint32_t            coalesced_waiters;
+    uint64_t            load_epoch;
+    uint64_t            last_load_epoch;
+    uint64_t            last_load_gen;
+    TriPiModelMgrStatus last_load_status;
+    char                last_load_error[256];
+
+    /* Teardown tracking */
+    bool                destroying;
+
+    /* Telemetry counters */
+    uint64_t            load_count;
+    uint64_t            reload_count;
+    uint64_t            evict_count;
+    uint64_t            lru_evict_count;
+    uint64_t            ttl_evict_count;
+    uint64_t            unload_count;
+    uint64_t            fault_count;
+    char                last_error[256];
+} MMModelEntry;
+
+typedef struct {
+    size_t   entry_index;
+    void    *runtime;
+    void    *dev_handle;
+    bool     has_device_reservation;
+    uint64_t reserved_bytes;
+    uint64_t observed_bytes;
+} MMDestroyJob;
+
+struct TriPiModelManager {
+    TriPiModelCatalog       catalog; /* immutable owned deep copy */
+    TriPiModelRuntimeOps    ops;
+    TriPiModelManagerConfig cfg;
+
+    pthread_mutex_t mu;
+    pthread_cond_t  state_cv;   /* CLOCK_MONOTONIC */
+    pthread_cond_t  reaper_cv;  /* CLOCK_MONOTONIC */
+    pthread_cond_t  destroy_cv; /* CLOCK_MONOTONIC */
+
+    MMModelEntry    entries[TRIPI_CATALOG_MAX_MODELS];
+    size_t          n_entries;
+
+    uint64_t        lru_clock;
+    uint64_t        next_lease_id;
+
+    /* Shared RAM budget & telemetry */
+    uint64_t        ram_budget_bytes;
+    uint64_t        server_headroom_bytes;
+    uint64_t        total_reserved_bytes;
+    uint64_t        reserved_high_water_bytes;
+    uint64_t        total_observed_bytes;
+    uint64_t        observed_high_water_bytes;
+    uint64_t        ram_overrun_count;
+
+    uint64_t        total_loads;
+    uint64_t        total_load_failures;
+    uint64_t        total_evictions;
+    uint64_t        total_lru_evictions;
+    uint64_t        total_ttl_evictions;
+    uint64_t        total_reloads;
+    uint64_t        total_capacity_rejections;
+    uint64_t        total_device_rejections;
+    uint64_t        total_stale_lease_rejections;
+    uint64_t        total_duplicate_lease_rejections;
+
+    /* Bounded off-listener slow destruction ring (max 1 in-flight per slot <= 32) */
+    MMDestroyJob    destroy_ring[TRIPI_CATALOG_MAX_MODELS];
+    size_t          destroy_head;
+    size_t          destroy_tail;
+    size_t          destroy_count;
+    uint32_t        active_destroys; /* queued + running destructors (bg + inline) */
+
+    /* Background threads */
+    pthread_t       reaper_thread;
+    bool            reaper_started;
+    bool            reaper_joined;
+    pthread_t       destructor_thread;
+    bool            destructor_started;
+    bool            destructor_joined;
+
+    /* Lifecycle coordination */
+    bool            preloading;
+    bool            shutting_down;
+    bool            shutdown_in_progress;
+    bool            stop_destructor;
+    bool            shutdown_complete;
+    uint32_t        active_ops; /* live loaders, coalesced waiters, unloaders, reloaders, preloaders */
+};
+
+/* ---- Internal S4 utility helpers ---- */
+
+static int mm_add_u64_checked(uint64_t a, uint64_t b, uint64_t *out) {
+    if (a > UINT64_MAX - b) return -1;
+    *out = a + b;
+    return 0;
+}
+
+static void mm_copy_cstr(char *dst, size_t dst_cap, const char *src) {
+    if (!dst || dst_cap == 0) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t len = strnlen(src, dst_cap - 1u);
+    if (len > 0) memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
+static uint64_t mm_now_mono_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0ULL;
+    if (ts.tv_sec < 0) return 0ULL;
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static struct timespec mm_ns_to_timespec(uint64_t ns) {
+    struct timespec ts;
+    uint64_t sec = ns / 1000000000ULL;
+    uint64_t rem = ns % 1000000000ULL;
+    /* Clamp safely against signed time_t overflow on 32-bit/64-bit targets */
+    uint64_t max_sec = (uint64_t)(~(uint64_t)0 >> 1) - 1ULL;
+    if (sizeof(time_t) == 4) {
+        max_sec = 0x7FFFFFFEULL;
+    }
+    if (sec > max_sec) {
+        sec = max_sec;
+        rem = 0ULL;
+    }
+    ts.tv_sec  = (time_t)sec;
+    ts.tv_nsec = (long)rem;
+    return ts;
+}
+
+static uint64_t mm_deadline_ns_from_ms(uint64_t now_ns, uint32_t timeout_ms) {
+    uint64_t delta_ns = (uint64_t)timeout_ms * 1000000ULL;
+    if (UINT64_MAX - now_ns < delta_ns) return UINT64_MAX;
+    return now_ns + delta_ns;
+}
+
+static int mm_cond_init_mono(pthread_cond_t *cv) {
+    pthread_condattr_t attr;
+    if (pthread_condattr_init(&attr) != 0) return -1;
+    int rc = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    if (rc == 0) {
+        rc = pthread_cond_init(cv, &attr);
+    }
+    pthread_condattr_destroy(&attr);
+    return (rc == 0) ? 0 : -1;
+}
+
+static int mm_lease_set_add(MMLeaseIdSet *set, uint64_t id) {
+    if (!set->heap_ids) {
+        if (set->count < MM_INLINE_LEASE_IDS) {
+            set->inline_ids[set->count++] = id;
+            return 0;
+        }
+        size_t new_cap = MM_INLINE_LEASE_IDS * 2u;
+        uint64_t *arr = (uint64_t *)malloc(new_cap * sizeof(uint64_t));
+        if (!arr) return -1;
+        memcpy(arr, set->inline_ids, set->count * sizeof(uint64_t));
+        set->heap_ids = arr;
+        set->cap = new_cap;
+        set->heap_ids[set->count++] = id;
+        return 0;
+    }
+    if (set->count == set->cap) {
+        if (set->cap > (SIZE_MAX / 2u) / sizeof(uint64_t)) return -1;
+        size_t new_cap = set->cap * 2u;
+        uint64_t *arr = (uint64_t *)realloc(set->heap_ids, new_cap * sizeof(uint64_t));
+        if (!arr) return -1;
+        set->heap_ids = arr;
+        set->cap = new_cap;
+    }
+    set->heap_ids[set->count++] = id;
+    return 0;
+}
+
+static bool mm_lease_set_remove(MMLeaseIdSet *set, uint64_t id) {
+    uint64_t *arr = set->heap_ids ? set->heap_ids : set->inline_ids;
+    for (size_t i = 0; i < set->count; i++) {
+        if (arr[i] == id) {
+            arr[i] = arr[set->count - 1u];
+            set->count--;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void mm_lease_set_free(MMLeaseIdSet *set) {
+    free(set->heap_ids);
+    memset(set, 0, sizeof(*set));
+}
+
+static uint32_t mm_total_active_leases_locked(const TriPiModelManager *m) {
+    uint32_t sum = 0;
+    for (size_t i = 0; i < m->n_entries; i++) {
+        sum += m->entries[i].active_leases;
+    }
+    return sum;
+}
+
+static void mm_release_entry_mem_locked(TriPiModelManager *m, MMModelEntry *e,
+                                        uint64_t res_bytes, uint64_t obs_bytes) {
+    if (m->total_reserved_bytes >= res_bytes) {
+        m->total_reserved_bytes -= res_bytes;
+    } else {
+        m->total_reserved_bytes = m->server_headroom_bytes;
+    }
+    if (m->total_reserved_bytes < m->server_headroom_bytes) {
+        m->total_reserved_bytes = m->server_headroom_bytes;
+    }
+
+    if (m->total_observed_bytes >= obs_bytes) {
+        m->total_observed_bytes -= obs_bytes;
+    } else {
+        m->total_observed_bytes = m->server_headroom_bytes;
+    }
+    if (m->total_observed_bytes < m->server_headroom_bytes) {
+        m->total_observed_bytes = m->server_headroom_bytes;
+    }
+
+    if (e->reserved_bytes >= res_bytes) e->reserved_bytes -= res_bytes;
+    else e->reserved_bytes = 0;
+    if (e->observed_bytes >= obs_bytes) e->observed_bytes -= obs_bytes;
+    else e->observed_bytes = 0;
+    e->steady_reserved_bytes = 0;
+    e->loading_peak_bytes    = 0;
+}
+
+static void mm_enqueue_destroy_locked(TriPiModelManager *m, size_t idx,
+                                      bool is_eviction, bool is_ttl) {
+    MMModelEntry *e = &m->entries[idx];
+    MMDestroyJob job;
+    memset(&job, 0, sizeof(job));
+    job.entry_index            = idx;
+    job.runtime                = e->runtime;
+    job.dev_handle             = e->dev_handle;
+    job.has_device_reservation = e->has_device_reservation;
+    job.reserved_bytes         = e->reserved_bytes;
+    job.observed_bytes         = e->observed_bytes;
+
+    e->runtime                = NULL;
+    e->dev_handle             = NULL;
+    e->has_device_reservation = false;
+    e->pending_evict_gen      = 0;
+    e->state                  = TRIPI_MODEL_STATE_DRAINING;
+    e->destroying             = true;
+
+    if (is_eviction) {
+        e->evict_count++;
+        m->total_evictions++;
+        if (is_ttl) {
+            e->ttl_evict_count++;
+            m->total_ttl_evictions++;
+        } else {
+            e->lru_evict_count++;
+            m->total_lru_evictions++;
+        }
+    }
+
+    /* Ring capacity == TRIPI_CATALOG_MAX_MODELS; at most 1 job per entry can be live */
+    m->destroy_ring[m->destroy_tail] = job;
+    m->destroy_tail = (m->destroy_tail + 1u) % TRIPI_CATALOG_MAX_MODELS;
+    m->destroy_count++;
+    m->active_destroys++;
+
+    pthread_cond_signal(&m->destroy_cv);
+    pthread_cond_broadcast(&m->state_cv);
+}
+
+/* Pick LRU eligible idle, unpinned READY entry (excluding self_idx).
+ * When require_non_cpu is true (accelerator device contention), strictly skip CPU-only entries
+ * so an active accelerator conflict never pointlessly evicts innocent CPU-only models. */
+static bool mm_find_lru_victim_locked(const TriPiModelManager *m, size_t self_idx,
+                                      bool require_device, bool require_non_cpu,
+                                      size_t *out_idx) {
+    bool     found = false;
+    size_t   best  = 0;
+    uint64_t best_seq = UINT64_MAX;
+
+    for (size_t i = 0; i < m->n_entries; i++) {
+        if (i == self_idx) continue;
+        const MMModelEntry *e = &m->entries[i];
+        if (e->state != TRIPI_MODEL_STATE_READY) continue;
+        if (e->active_leases > 0 || e->coalesced_waiters > 0) continue;
+        if (e->pinned || e->ttl_ms < 0 || e->preload_pin) continue;
+        if (e->destroying) continue;
+        if (require_device && !e->has_device_reservation) continue;
+        if (require_non_cpu && m->catalog.models[i].device_policy == TRIPI_DEV_POLICY_CPU) continue;
+
+        if (!found || e->lru_seq < best_seq) {
+            found    = true;
+            best     = i;
+            best_seq = e->lru_seq;
+        }
+    }
+
+    if (found) {
+        *out_idx = best;
+        return true;
+    }
+    return false;
+}
+
+/* Synchronously evict & destroy a READY idle victim OUTSIDE m->mu.
+ * Caller holds m->mu on entry and holds m->mu on return. */
+static void mm_evict_victim_inline_locked(TriPiModelManager *m, size_t victim_idx) {
+    MMModelEntry *v = &m->entries[victim_idx];
+    const TriPiCatalogModelSpec *vspec = &m->catalog.models[victim_idx];
+
+    void    *v_rt      = v->runtime;
+    void    *v_dev     = v->dev_handle;
+    bool     v_has_dev = v->has_device_reservation;
+    uint64_t v_res     = v->reserved_bytes;
+    uint64_t v_obs     = v->observed_bytes;
+
+    v->runtime                = NULL;
+    v->dev_handle             = NULL;
+    v->has_device_reservation = false;
+    v->pending_evict_gen      = 0;
+    v->state                  = TRIPI_MODEL_STATE_DRAINING;
+    v->destroying             = true;
+    v->evict_count++;
+    v->lru_evict_count++;
+    m->total_evictions++;
+    m->total_lru_evictions++;
+    m->active_destroys++;
+    pthread_cond_broadcast(&m->state_cv);
+
+    pthread_mutex_unlock(&m->mu);
+
+    if (v_rt != NULL && m->ops.destroy != NULL) {
+        m->ops.destroy(vspec, v_rt, m->ops.user);
+    }
+    if (v_has_dev && m->ops.device_release != NULL) {
+        m->ops.device_release(vspec, v_dev, m->ops.user);
+    }
+
+    pthread_mutex_lock(&m->mu);
+
+    mm_release_entry_mem_locked(m, v, v_res, v_obs);
+    v->destroying = false;
+    if (v->state == TRIPI_MODEL_STATE_DRAINING) {
+        v->state = TRIPI_MODEL_STATE_EMPTY;
+    }
+    if (m->active_destroys > 0) m->active_destroys--;
+    pthread_cond_broadcast(&m->destroy_cv);
+    pthread_cond_broadcast(&m->state_cv);
+}
+
+/* Background off-listener destructor worker thread. */
+static void *mm_destructor_thread(void *arg) {
+    TriPiModelManager *m = (TriPiModelManager *)arg;
+    pthread_mutex_lock(&m->mu);
+    for (;;) {
+        while (m->destroy_count == 0 && !m->stop_destructor) {
+            pthread_cond_wait(&m->destroy_cv, &m->mu);
+        }
+        if (m->destroy_count == 0 && m->stop_destructor) {
+            break;
+        }
+        MMDestroyJob job = m->destroy_ring[m->destroy_head];
+        m->destroy_head = (m->destroy_head + 1u) % TRIPI_CATALOG_MAX_MODELS;
+        m->destroy_count--;
+        const TriPiCatalogModelSpec *spec = &m->catalog.models[job.entry_index];
+        pthread_mutex_unlock(&m->mu);
+
+        if (job.runtime != NULL && m->ops.destroy != NULL) {
+            m->ops.destroy(spec, job.runtime, m->ops.user);
+        }
+        if (job.has_device_reservation && m->ops.device_release != NULL) {
+            m->ops.device_release(spec, job.dev_handle, m->ops.user);
+        }
+
+        pthread_mutex_lock(&m->mu);
+        MMModelEntry *e = &m->entries[job.entry_index];
+        mm_release_entry_mem_locked(m, e, job.reserved_bytes, job.observed_bytes);
+        e->destroying = false;
+        if (e->state == TRIPI_MODEL_STATE_DRAINING) {
+            e->state = TRIPI_MODEL_STATE_EMPTY;
+        }
+        if (m->active_destroys > 0) m->active_destroys--;
+        pthread_cond_broadcast(&m->destroy_cv);
+        pthread_cond_broadcast(&m->state_cv);
+    }
+    pthread_mutex_unlock(&m->mu);
+    return NULL;
+}
+
+static size_t mm_reap_expired_scan_locked(TriPiModelManager *m, uint64_t now_ns,
+                                          uint64_t *out_next_wake_ns) {
+    size_t reaped = 0;
+    uint64_t next_wake_ns = 0;
+
+    for (size_t i = 0; i < m->n_entries; i++) {
+        MMModelEntry *e = &m->entries[i];
+        if (e->state != TRIPI_MODEL_STATE_READY) continue;
+        if (e->active_leases > 0 || e->coalesced_waiters > 0) continue;
+        if (e->pinned || e->ttl_ms <= 0 || e->preload_pin) continue;
+        if (e->destroying) continue;
+
+        uint64_t ttl_ns = (uint64_t)e->ttl_ms * 1000000ULL;
+        uint64_t expire_ns = (UINT64_MAX - e->last_used_ns < ttl_ns)
+                           ? UINT64_MAX
+                           : (e->last_used_ns + ttl_ns);
+        if (now_ns >= expire_ns) {
+            mm_enqueue_destroy_locked(m, i, /*is_eviction=*/true, /*is_ttl=*/true);
+            reaped++;
+        } else if (next_wake_ns == 0 || expire_ns < next_wake_ns) {
+            next_wake_ns = expire_ns;
+        }
+    }
+
+    if (out_next_wake_ns) *out_next_wake_ns = next_wake_ns;
+    return reaped;
+}
+
+/* Background monotonic TTL reaper thread (runs even with zero incoming traffic). */
+static void *mm_reaper_thread(void *arg) {
+    TriPiModelManager *m = (TriPiModelManager *)arg;
+    pthread_mutex_lock(&m->mu);
+    while (!m->shutting_down) {
+        uint64_t now_ns = mm_now_mono_ns();
+        uint64_t next_wake_ns = 0;
+        (void)mm_reap_expired_scan_locked(m, now_ns, &next_wake_ns);
+
+        if (m->shutting_down) break;
+
+        if (next_wake_ns == 0) {
+            if (m->cfg.reaper_interval_ms > 0) {
+                uint64_t wake_ns = mm_deadline_ns_from_ms(now_ns, m->cfg.reaper_interval_ms);
+                struct timespec dl = mm_ns_to_timespec(wake_ns);
+                (void)pthread_cond_timedwait(&m->reaper_cv, &m->mu, &dl);
+            } else {
+                (void)pthread_cond_wait(&m->reaper_cv, &m->mu);
+            }
+        } else {
+            uint64_t wake_ns = next_wake_ns;
+            if (m->cfg.reaper_interval_ms > 0) {
+                uint64_t cap_ns = mm_deadline_ns_from_ms(now_ns, m->cfg.reaper_interval_ms);
+                if (cap_ns < wake_ns) wake_ns = cap_ns;
+            }
+            struct timespec dl = mm_ns_to_timespec(wake_ns);
+            (void)pthread_cond_timedwait(&m->reaper_cv, &m->mu, &dl);
+        }
+    }
+    pthread_mutex_unlock(&m->mu);
+    return NULL;
+}
+
+/* Core load path shared by lazy acquire, preload_all, reload, and retry.
+ * Preconditions:
+ *   - Caller holds m->mu and has already incremented m->active_ops++.
+ *   - entry->state is LOADING or RELOADING, entry->runtime == NULL, entry->reserved_bytes == 0.
+ * Postconditions (still holding m->mu):
+ *   - On TRIPI_MM_OK: entry->state == READY, entry->generation incremented, runtime & dev published,
+ *     steady RAM reserved (loading peak released), observed RAM recorded, stats incremented.
+ *   - On error: entry->runtime == NULL, entry->reserved_bytes == 0, dev released; caller decides
+ *     final state (EMPTY vs FAULTED) and broadcasts state_cv. */
+static TriPiModelMgrStatus mm_perform_load_locked(TriPiModelManager *m,
+                                                  size_t idx,
+                                                  char *err_buf, size_t err_cap) {
+    MMModelEntry *e = &m->entries[idx];
+    const TriPiCatalogModelSpec *spec = &m->catalog.models[idx];
+    char local_err[256] = {0};
+
+    /* 1. Probe pre-load memory breakdown strictly OUTSIDE m->mu */
+    pthread_mutex_unlock(&m->mu);
+
+    TriPiModelMemEstimate est;
+    memset(&est, 0, sizeof(est));
+    est.model_resident_bytes = spec->resident_bytes;
+
+    int probe_rc = 0;
+    if (m->ops.probe_ram) {
+        probe_rc = m->ops.probe_ram(spec, m->ops.user, &est, local_err, sizeof(local_err));
+    }
+
+    uint64_t steady_bytes = 0;
+    uint64_t peak_bytes   = 0;
+    int est_rc = 0;
+    if (probe_rc == 0) {
+        est_rc = (tripi_model_mem_estimate_steady(&est, &steady_bytes) == 0 &&
+                  tripi_model_mem_estimate_peak(&est, &peak_bytes) == 0 &&
+                  steady_bytes > 0ULL && peak_bytes >= steady_bytes)
+               ? 0 : -1;
+    }
+
+    pthread_mutex_lock(&m->mu);
+
+    if (m->shutting_down) {
+        mm_set_err(err_buf, err_cap, "model manager is shutting down");
+        return TRIPI_MM_ERR_SHUTDOWN;
+    }
+    if (probe_rc != 0) {
+        mm_set_err(err_buf, err_cap, "%s",
+                   local_err[0] ? local_err : "RAM probe callback failed");
+        return TRIPI_MM_ERR_CAPACITY;
+    }
+    if (est_rc != 0) {
+        m->total_capacity_rejections++;
+        mm_set_err(err_buf, err_cap, "model '%s': invalid or overflowing RAM estimate", spec->id);
+        return TRIPI_MM_ERR_CAPACITY;
+    }
+
+    /* 2. RAM admission + LRU eviction of idle unpinned READY entries */
+    uint64_t avail_budget = (m->ram_budget_bytes > m->server_headroom_bytes)
+                          ? (m->ram_budget_bytes - m->server_headroom_bytes)
+                          : 0ULL;
+    if (peak_bytes > avail_budget) {
+        m->total_capacity_rejections++;
+        mm_set_err(err_buf, err_cap,
+                   "model '%s' peak RAM %" PRIu64 " exceeds available budget %" PRIu64,
+                   spec->id, peak_bytes, avail_budget);
+        return TRIPI_MM_ERR_CAPACITY;
+    }
+
+    for (;;) {
+        if (m->shutting_down) {
+            mm_set_err(err_buf, err_cap, "model manager is shutting down");
+            return TRIPI_MM_ERR_SHUTDOWN;
+        }
+        if (m->total_reserved_bytes <= m->ram_budget_bytes &&
+            peak_bytes <= (m->ram_budget_bytes - m->total_reserved_bytes)) {
+            break;
+        }
+
+        /* First let any in-flight destructions complete so their RAM is recovered */
+        if (m->active_destroys > 0) {
+            (void)pthread_cond_wait(&m->destroy_cv, &m->mu);
+            continue;
+        }
+
+        /* Otherwise evict LRU idle unpinned READY victim */
+        size_t victim_idx = 0;
+        if (mm_find_lru_victim_locked(m, idx, /*require_device=*/false,
+                                      /*prefer_non_cpu=*/false, &victim_idx)) {
+            mm_evict_victim_inline_locked(m, victim_idx);
+            continue;
+        }
+
+        m->total_capacity_rejections++;
+        mm_set_err(err_buf, err_cap,
+                   "RAM budget exhausted for model '%s' (need %" PRIu64 ", reserved %" PRIu64 "/%" PRIu64 ")",
+                   spec->id, peak_bytes, m->total_reserved_bytes, m->ram_budget_bytes);
+        return TRIPI_MM_ERR_CAPACITY;
+    }
+
+    /* Reserve peak_bytes atomically under m->mu */
+    e->reserved_bytes        = peak_bytes;
+    e->steady_reserved_bytes = steady_bytes;
+    e->loading_peak_bytes    = peak_bytes - steady_bytes;
+    if (peak_bytes > e->reserved_high_water_bytes) {
+        e->reserved_high_water_bytes = peak_bytes;
+    }
+    m->total_reserved_bytes += peak_bytes;
+    if (m->total_reserved_bytes > m->reserved_high_water_bytes) {
+        m->reserved_high_water_bytes = m->total_reserved_bytes;
+    }
+
+    /* 3. Device reservation + device-capacity LRU eviction (strictly outside m->mu) */
+    void *dev_handle = NULL;
+    bool  has_dev    = false;
+
+    if (m->ops.device_reserve) {
+        size_t evict_rounds = 0;
+        size_t wait_rounds  = 0;
+        for (;;) {
+            if (m->shutting_down) {
+                mm_release_entry_mem_locked(m, e, e->reserved_bytes, 0);
+                pthread_cond_broadcast(&m->destroy_cv);
+                mm_set_err(err_buf, err_cap, "model manager is shutting down");
+                return TRIPI_MM_ERR_SHUTDOWN;
+            }
+
+            local_err[0] = '\0';
+            void *cand_dev = NULL;
+            pthread_mutex_unlock(&m->mu);
+            int drc = m->ops.device_reserve(spec, m->ops.user, &cand_dev, local_err, sizeof(local_err));
+            pthread_mutex_lock(&m->mu);
+
+            if (drc == 0) {
+                dev_handle = cand_dev;
+                has_dev    = true;
+                if (m->shutting_down) {
+                    pthread_mutex_unlock(&m->mu);
+                    if (m->ops.device_release) {
+                        m->ops.device_release(spec, dev_handle, m->ops.user);
+                    }
+                    pthread_mutex_lock(&m->mu);
+                    mm_release_entry_mem_locked(m, e, e->reserved_bytes, 0);
+                    pthread_cond_broadcast(&m->destroy_cv);
+                    mm_set_err(err_buf, err_cap, "model manager is shutting down");
+                    return TRIPI_MM_ERR_SHUTDOWN;
+                }
+                break;
+            }
+
+            if (drc == TRIPI_MM_ERR_DEVICE_BUSY) {
+                if (m->active_destroys > 0 && wait_rounds < (m->n_entries * 2u + 4u)) {
+                    wait_rounds++;
+                    (void)pthread_cond_wait(&m->destroy_cv, &m->mu);
+                    continue;
+                }
+                size_t victim_idx = 0;
+                bool require_non_cpu = (spec->device_policy != TRIPI_DEV_POLICY_CPU);
+                if (evict_rounds < m->n_entries &&
+                    mm_find_lru_victim_locked(m, idx, /*require_device=*/true,
+                                              require_non_cpu, &victim_idx)) {
+                    evict_rounds++;
+                    mm_evict_victim_inline_locked(m, victim_idx);
+                    continue;
+                }
+            }
+
+            m->total_device_rejections++;
+            mm_release_entry_mem_locked(m, e, e->reserved_bytes, 0);
+            pthread_cond_broadcast(&m->destroy_cv);
+            mm_set_err(err_buf, err_cap, "%s",
+                       local_err[0] ? local_err : "device reservation unavailable");
+            return TRIPI_MM_ERR_DEVICE_BUSY;
+        }
+    }
+
+    /* 4. Invoke backend load callback strictly OUTSIDE m->mu (never cancelled!) */
+    if (m->shutting_down) {
+        if (has_dev && m->ops.device_release) {
+            pthread_mutex_unlock(&m->mu);
+            m->ops.device_release(spec, dev_handle, m->ops.user);
+            pthread_mutex_lock(&m->mu);
+        }
+        mm_release_entry_mem_locked(m, e, e->reserved_bytes, 0);
+        pthread_cond_broadcast(&m->destroy_cv);
+        mm_set_err(err_buf, err_cap, "model manager is shutting down");
+        return TRIPI_MM_ERR_SHUTDOWN;
+    }
+
+    uint64_t actual_bytes = 0;
+    local_err[0] = '\0';
+    pthread_mutex_unlock(&m->mu);
+
+    void *rt = NULL;
+    if (m->ops.load_with_device) {
+        rt = m->ops.load_with_device(spec, dev_handle, m->ops.user,
+                                     &actual_bytes, local_err, sizeof(local_err));
+    } else {
+        rt = m->ops.load(spec, m->ops.user, &actual_bytes, local_err, sizeof(local_err));
+    }
+
+    pthread_mutex_lock(&m->mu);
+
+    /* If shutdown began during the slow load, wait completed cleanly -> unwind runtime & device */
+    if (m->shutting_down) {
+        if (rt != NULL || has_dev) {
+            e->destroying = true;
+            m->active_destroys++;
+            pthread_mutex_unlock(&m->mu);
+            if (rt != NULL && m->ops.destroy != NULL) {
+                m->ops.destroy(spec, rt, m->ops.user);
+            }
+            if (has_dev && m->ops.device_release != NULL) {
+                m->ops.device_release(spec, dev_handle, m->ops.user);
+            }
+            pthread_mutex_lock(&m->mu);
+            e->destroying = false;
+            if (m->active_destroys > 0) m->active_destroys--;
+        }
+        mm_release_entry_mem_locked(m, e, e->reserved_bytes, 0);
+        pthread_cond_broadcast(&m->destroy_cv);
+        mm_set_err(err_buf, err_cap, "model manager shut down during load");
+        return TRIPI_MM_ERR_SHUTDOWN;
+    }
+
+    if (rt == NULL) {
+        if (has_dev && m->ops.device_release != NULL) {
+            pthread_mutex_unlock(&m->mu);
+            m->ops.device_release(spec, dev_handle, m->ops.user);
+            pthread_mutex_lock(&m->mu);
+        }
+        mm_release_entry_mem_locked(m, e, e->reserved_bytes, 0);
+        pthread_cond_broadcast(&m->destroy_cv);
+        mm_set_err(err_buf, err_cap, "%s",
+                   local_err[0] ? local_err : "model load failed");
+        return TRIPI_MM_ERR_LOAD_FAILED;
+    }
+
+    /* 5. Publish complete runtime atomically under m->mu */
+    uint64_t peak_delta = (e->reserved_bytes > steady_bytes)
+                        ? (e->reserved_bytes - steady_bytes)
+                        : 0ULL;
+    if (peak_delta > 0ULL) {
+        if (m->total_reserved_bytes >= peak_delta) m->total_reserved_bytes -= peak_delta;
+        else m->total_reserved_bytes = m->server_headroom_bytes;
+        e->reserved_bytes = steady_bytes;
+        e->loading_peak_bytes = 0;
+        pthread_cond_broadcast(&m->destroy_cv);
+    }
+
+    uint64_t obs = (actual_bytes > 0ULL) ? actual_bytes : steady_bytes;
+    e->observed_bytes = obs;
+    if (obs > e->observed_high_water_bytes) {
+        e->observed_high_water_bytes = obs;
+    }
+    if (mm_add_u64_checked(m->total_observed_bytes, obs, &m->total_observed_bytes) != 0) {
+        m->total_observed_bytes = UINT64_MAX;
+    }
+    if (m->total_observed_bytes > m->observed_high_water_bytes) {
+        m->observed_high_water_bytes = m->total_observed_bytes;
+    }
+    if (obs > steady_bytes) {
+        m->ram_overrun_count++;
+    }
+
+    e->runtime                = rt;
+    e->dev_handle             = dev_handle;
+    e->has_device_reservation = has_dev;
+    e->generation++;
+    e->load_count++;
+    m->total_loads++;
+    e->last_error[0]          = '\0';
+    e->pending_evict_gen      = 0;
+    e->last_used_ns           = mm_now_mono_ns();
+    e->lru_seq                = ++m->lru_clock;
+    e->state                  = TRIPI_MODEL_STATE_READY;
+
+    if (!e->pinned && e->ttl_ms > 0) {
+        pthread_cond_signal(&m->reaper_cv);
+    }
+    return TRIPI_MM_OK;
+}
+
+static TriPiModelMgrStatus mm_grant_lease_locked(TriPiModelManager *m, size_t idx,
+                                                 TriPiModelLease *out_lease) {
+    MMModelEntry *e = &m->entries[idx];
+    uint64_t lid = ++m->next_lease_id;
+    if (lid == 0) lid = ++m->next_lease_id;
+    if (mm_lease_set_add(&e->lease_ids, lid) != 0) {
+        return TRIPI_MM_ERR_OOM;
+    }
+    e->active_leases = (uint32_t)e->lease_ids.count;
+    e->last_used_ns  = mm_now_mono_ns();
+    e->lru_seq       = ++m->lru_clock;
+
+    out_lease->manager     = m;
+    out_lease->entry_index = idx;
+    out_lease->generation  = e->generation;
+    out_lease->runtime     = e->runtime;
+    out_lease->active      = true;
+    out_lease->lease_id    = lid;
+    return TRIPI_MM_OK;
+}
+
+static void mm_fill_snapshot_locked(const TriPiModelManager *m, size_t idx,
+                                    TriPiModelSnapshot *out) {
+    const TriPiCatalogModelSpec *spec = &m->catalog.models[idx];
+    const MMModelEntry *e = &m->entries[idx];
+    memset(out, 0, sizeof(*out));
+    mm_copy_cstr(out->id, sizeof(out->id), spec->id);
+    out->role                      = spec->role;
+    out->device_policy             = spec->device_policy;
+    out->state                     = e->state;
+    out->generation                = e->generation;
+    out->resident_bytes            = spec->resident_bytes;
+    out->reserved_bytes            = e->reserved_bytes;
+    out->ttl_seconds               = (e->ttl_ms < 0) ? -1LL : (e->ttl_ms / 1000LL);
+    out->preload                   = spec->preload;
+    out->pinned                    = e->pinned;
+    out->active_leases             = e->active_leases;
+    out->load_count                = e->load_count;
+    out->evict_count               = e->evict_count;
+    out->fault_count               = e->fault_count;
+    mm_copy_cstr(out->last_error, sizeof(out->last_error), e->last_error);
+    out->steady_reserved_bytes     = e->steady_reserved_bytes;
+    out->reserved_high_water_bytes = e->reserved_high_water_bytes;
+    out->observed_bytes            = e->observed_bytes;
+    out->observed_high_water_bytes = e->observed_high_water_bytes;
+    out->reload_count              = e->reload_count;
+    out->lru_evict_count           = e->lru_evict_count;
+    out->ttl_evict_count           = e->ttl_evict_count;
+    out->unload_count              = e->unload_count;
+    out->last_used_ns              = e->last_used_ns;
+    out->ttl_ms                    = e->ttl_ms;
+    out->has_device_reservation    = e->has_device_reservation;
+    out->pending_evict             = (e->pending_evict_gen != 0 &&
+                                      e->pending_evict_gen == e->generation);
+}
+
+/* ---- Public S4 Functions ---- */
+
+const char *tripi_model_mgr_status_name(TriPiModelMgrStatus st) {
+    switch (st) {
+        case TRIPI_MM_OK:                return "OK";
+        case TRIPI_MM_ERR_INVAL:         return "ERR_INVAL";
+        case TRIPI_MM_ERR_NOT_FOUND:     return "ERR_NOT_FOUND";
+        case TRIPI_MM_ERR_CAPACITY:      return "ERR_CAPACITY";
+        case TRIPI_MM_ERR_DEVICE_BUSY:   return "ERR_DEVICE_BUSY";
+        case TRIPI_MM_ERR_LOAD_FAILED:   return "ERR_LOAD_FAILED";
+        case TRIPI_MM_ERR_DRAINING:      return "ERR_DRAINING";
+        case TRIPI_MM_ERR_TIMEOUT:       return "ERR_TIMEOUT";
+        case TRIPI_MM_ERR_ALREADY_EMPTY: return "ERR_ALREADY_EMPTY";
+        case TRIPI_MM_ERR_BUSY:          return "ERR_BUSY";
+        case TRIPI_MM_ERR_SHUTDOWN:      return "ERR_SHUTDOWN";
+        case TRIPI_MM_ERR_OOM:           return "ERR_OOM";
+        case TRIPI_MM_ERR_STALE_LEASE:   return "ERR_STALE_LEASE";
+        case TRIPI_MM_ERR_FAULTED:       return "ERR_FAULTED";
+    }
+    return "ERR_UNKNOWN";
+}
+
+int tripi_model_mem_estimate_steady(const TriPiModelMemEstimate *est, uint64_t *out_bytes) {
+    if (!est || !out_bytes) return -1;
+    uint64_t sum = 0;
+    const uint64_t parts[] = {
+        est->model_resident_bytes,
+        est->kv_slots_bytes,
+        est->tokenizer_bytes,
+        est->mkkv_bytes,
+        est->stream_hot_bytes,
+        est->device_pinned_bytes,
+        est->aux_engines_bytes,
+        est->queue_overhead_bytes,
+    };
+    for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
+        if (mm_add_u64_checked(sum, parts[i], &sum) != 0) return -1;
+    }
+    *out_bytes = sum;
+    return 0;
+}
+
+int tripi_model_mem_estimate_peak(const TriPiModelMemEstimate *est, uint64_t *out_bytes) {
+    if (!est || !out_bytes) return -1;
+    uint64_t steady = 0;
+    if (tripi_model_mem_estimate_steady(est, &steady) != 0) return -1;
+    if (mm_add_u64_checked(steady, est->loading_peak_bytes, out_bytes) != 0) return -1;
+    return 0;
+}
+
+void tripi_model_manager_config_default(TriPiModelManagerConfig *cfg) {
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->server_headroom_bytes     = 0ULL;
+    cfg->default_drain_timeout_ms  = TRIPI_MM_DEFAULT_DRAIN_TIMEOUT_MS;
+    cfg->shutdown_drain_timeout_ms = TRIPI_MM_DEFAULT_SHUTDOWN_DRAIN_MS;
+    cfg->reaper_interval_ms        = TRIPI_MM_DEFAULT_REAPER_INTERVAL_MS;
+    cfg->disable_reaper_thread     = false;
+}
+
+TriPiModelManager *tripi_model_manager_create(const TriPiModelCatalog *catalog,
+                                              const TriPiModelRuntimeOps *ops,
+                                              const TriPiModelManagerConfig *cfg,
+                                              char *err_buf, size_t err_cap) {
+    if (err_buf && err_cap > 0) err_buf[0] = '\0';
+    if (!catalog || !catalog->models || catalog->n_models == 0 ||
+        catalog->n_models > TRIPI_CATALOG_MAX_MODELS || catalog->ram_budget_bytes == 0ULL) {
+        mm_set_err(err_buf, err_cap, "invalid model catalog passed to tripi_model_manager_create");
+        return NULL;
+    }
+    if (!ops || (!ops->load && !ops->load_with_device) || !ops->destroy) {
+        mm_set_err(err_buf, err_cap, "TriPiModelRuntimeOps requires load (or load_with_device) and destroy");
+        return NULL;
+    }
+
+    TriPiModelManagerConfig eff_cfg;
+    tripi_model_manager_config_default(&eff_cfg);
+    if (cfg) {
+        eff_cfg = *cfg;
+        if (eff_cfg.default_drain_timeout_ms == 0) {
+            eff_cfg.default_drain_timeout_ms = TRIPI_MM_DEFAULT_DRAIN_TIMEOUT_MS;
+        }
+        if (eff_cfg.shutdown_drain_timeout_ms == 0) {
+            eff_cfg.shutdown_drain_timeout_ms = TRIPI_MM_DEFAULT_SHUTDOWN_DRAIN_MS;
+        }
+    }
+    if (eff_cfg.server_headroom_bytes > catalog->ram_budget_bytes) {
+        mm_set_err(err_buf, err_cap,
+                   "server_headroom_bytes (%" PRIu64 ") exceeds ram_budget_bytes (%" PRIu64 ")",
+                   eff_cfg.server_headroom_bytes, catalog->ram_budget_bytes);
+        return NULL;
+    }
+
+    TriPiModelManager *m = (TriPiModelManager *)calloc(1u, sizeof(TriPiModelManager));
+    if (!m) {
+        mm_set_err(err_buf, err_cap, "OOM allocating TriPiModelManager");
+        return NULL;
+    }
+
+    tripi_model_catalog_init(&m->catalog);
+    if (tripi_model_catalog_clone(&m->catalog, catalog, err_buf, err_cap) != 0) {
+        free(m);
+        return NULL;
+    }
+
+    m->ops                       = *ops;
+    m->cfg                       = eff_cfg;
+    m->n_entries                 = m->catalog.n_models;
+    m->ram_budget_bytes          = m->catalog.ram_budget_bytes;
+    m->server_headroom_bytes     = eff_cfg.server_headroom_bytes;
+    m->total_reserved_bytes      = eff_cfg.server_headroom_bytes;
+    m->reserved_high_water_bytes = eff_cfg.server_headroom_bytes;
+    m->total_observed_bytes      = eff_cfg.server_headroom_bytes;
+    m->observed_high_water_bytes = eff_cfg.server_headroom_bytes;
+
+    for (size_t i = 0; i < m->n_entries; i++) {
+        const TriPiCatalogModelSpec *sp = &m->catalog.models[i];
+        MMModelEntry *e = &m->entries[i];
+        e->state  = TRIPI_MODEL_STATE_EMPTY;
+        e->pinned = sp->pinned || (sp->ttl_seconds < 0);
+        if (e->pinned) {
+            e->ttl_ms = -1LL;
+        } else {
+            e->ttl_ms = sp->ttl_seconds * 1000LL;
+        }
+    }
+
+    bool mu_ok = false, st_ok = false, rp_ok = false, ds_ok = false;
+    if (pthread_mutex_init(&m->mu, NULL) != 0) {
+        mm_set_err(err_buf, err_cap, "pthread_mutex_init failed");
+        goto fail;
+    }
+    mu_ok = true;
+    if (mm_cond_init_mono(&m->state_cv) != 0) {
+        mm_set_err(err_buf, err_cap, "pthread_cond_init(state_cv) failed");
+        goto fail;
+    }
+    st_ok = true;
+    if (mm_cond_init_mono(&m->reaper_cv) != 0) {
+        mm_set_err(err_buf, err_cap, "pthread_cond_init(reaper_cv) failed");
+        goto fail;
+    }
+    rp_ok = true;
+    if (mm_cond_init_mono(&m->destroy_cv) != 0) {
+        mm_set_err(err_buf, err_cap, "pthread_cond_init(destroy_cv) failed");
+        goto fail;
+    }
+    ds_ok = true;
+
+    if (pthread_create(&m->destructor_thread, NULL, mm_destructor_thread, m) != 0) {
+        mm_set_err(err_buf, err_cap, "failed to spawn destructor worker thread");
+        goto fail;
+    }
+    m->destructor_started = true;
+
+    if (!m->cfg.disable_reaper_thread) {
+        if (pthread_create(&m->reaper_thread, NULL, mm_reaper_thread, m) != 0) {
+            mm_set_err(err_buf, err_cap, "failed to spawn TTL reaper thread");
+            pthread_mutex_lock(&m->mu);
+            m->shutting_down   = true;
+            m->stop_destructor = true;
+            pthread_cond_broadcast(&m->destroy_cv);
+            pthread_mutex_unlock(&m->mu);
+            pthread_join(m->destructor_thread, NULL);
+            m->destructor_joined = true;
+            goto fail;
+        }
+        m->reaper_started = true;
+    }
+
+    return m;
+
+fail:
+    if (ds_ok) pthread_cond_destroy(&m->destroy_cv);
+    if (rp_ok) pthread_cond_destroy(&m->reaper_cv);
+    if (st_ok) pthread_cond_destroy(&m->state_cv);
+    if (mu_ok) pthread_mutex_destroy(&m->mu);
+    tripi_model_catalog_free(&m->catalog);
+    free(m);
+    return NULL;
+}
+
+TriPiModelMgrStatus tripi_model_manager_preload_all(TriPiModelManager *mgr,
+                                                    char *err_buf, size_t err_cap) {
+    if (err_buf && err_cap > 0) err_buf[0] = '\0';
+    if (!mgr) {
+        mm_set_err(err_buf, err_cap, "null TriPiModelManager");
+        return TRIPI_MM_ERR_INVAL;
+    }
+
+    bool     loaded_by_us[TRIPI_CATALOG_MAX_MODELS];
+    uint64_t loaded_gen[TRIPI_CATALOG_MAX_MODELS];
+    memset(loaded_by_us, 0, sizeof(loaded_by_us));
+    memset(loaded_gen, 0, sizeof(loaded_gen));
+
+    pthread_mutex_lock(&mgr->mu);
+    if (mgr->shutting_down) {
+        pthread_mutex_unlock(&mgr->mu);
+        mm_set_err(err_buf, err_cap, "model manager is shutting down");
+        return TRIPI_MM_ERR_SHUTDOWN;
+    }
+    if (mgr->preloading) {
+        pthread_mutex_unlock(&mgr->mu);
+        mm_set_err(err_buf, err_cap, "preload_all already in progress");
+        return TRIPI_MM_ERR_BUSY;
+    }
+    mgr->preloading = true;
+    mgr->active_ops++;
+
+    TriPiModelMgrStatus fail_st = TRIPI_MM_OK;
+    char fail_err[256] = {0};
+
+    for (size_t i = 0; i < mgr->n_entries; i++) {
+        if (!mgr->catalog.models[i].preload) continue;
+        if (mgr->shutting_down) {
+            fail_st = TRIPI_MM_ERR_SHUTDOWN;
+            mm_copy_cstr(fail_err, sizeof(fail_err), "model manager shut down during preload");
+            break;
+        }
+
+        MMModelEntry *e = &mgr->entries[i];
+        if (e->state == TRIPI_MODEL_STATE_READY) {
+            continue;
+        }
+        if (e->state != TRIPI_MODEL_STATE_EMPTY) {
+            fail_st = TRIPI_MM_ERR_BUSY;
+            snprintf(fail_err, sizeof(fail_err),
+                     "preload model '%s' in non-EMPTY state %s",
+                     mgr->catalog.models[i].id, tripi_model_state_name(e->state));
+            break;
+        }
+
+        e->state = TRIPI_MODEL_STATE_LOADING;
+        uint64_t my_epoch = ++e->load_epoch;
+
+        char load_err[256] = {0};
+        TriPiModelMgrStatus st = mm_perform_load_locked(mgr, i, load_err, sizeof(load_err));
+        if (st == TRIPI_MM_OK) {
+            e->preload_pin      = true;
+            e->last_load_epoch  = my_epoch;
+            e->last_load_gen    = e->generation;
+            e->last_load_status = TRIPI_MM_OK;
+            e->last_load_error[0] = '\0';
+            loaded_by_us[i] = true;
+            loaded_gen[i]   = e->generation;
+            pthread_cond_broadcast(&mgr->state_cv);
+        } else {
+            e->state = TRIPI_MODEL_STATE_EMPTY;
+            if (st != TRIPI_MM_ERR_SHUTDOWN) {
+                e->fault_count++;
+                mgr->total_load_failures++;
+            }
+            mm_copy_cstr(e->last_error, sizeof(e->last_error), load_err);
+            e->last_load_epoch  = my_epoch;
+            e->last_load_gen    = 0;
+            e->last_load_status = st;
+            mm_copy_cstr(e->last_load_error, sizeof(e->last_load_error), load_err);
+            pthread_cond_broadcast(&mgr->state_cv);
+            fail_st = st;
+            mm_copy_cstr(fail_err, sizeof(fail_err), load_err);
+            break;
+        }
+    }
+
+    if (fail_st != TRIPI_MM_OK) {
+        /* Unwind completely in reverse order */
+        for (size_t k = mgr->n_entries; k > 0; k--) {
+            size_t j = k - 1u;
+            if (!loaded_by_us[j]) continue;
+            MMModelEntry *e = &mgr->entries[j];
+            e->preload_pin = false;
+            if (e->state == TRIPI_MODEL_STATE_READY && e->generation == loaded_gen[j]) {
+                e->state = TRIPI_MODEL_STATE_DRAINING;
+                pthread_cond_broadcast(&mgr->state_cv);
+                while (e->active_leases > 0 || e->coalesced_waiters > 0) {
+                    (void)pthread_cond_wait(&mgr->state_cv, &mgr->mu);
+                }
+                void    *rt      = e->runtime;
+                void    *dev     = e->dev_handle;
+                bool     has_dev = e->has_device_reservation;
+                uint64_t res     = e->reserved_bytes;
+                uint64_t obs     = e->observed_bytes;
+                const TriPiCatalogModelSpec *sp = &mgr->catalog.models[j];
+
+                e->runtime                = NULL;
+                e->dev_handle             = NULL;
+                e->has_device_reservation = false;
+                e->destroying             = true;
+                mgr->active_destroys++;
+                pthread_mutex_unlock(&mgr->mu);
+
+                if (rt != NULL && mgr->ops.destroy != NULL) {
+                    mgr->ops.destroy(sp, rt, mgr->ops.user);
+                }
+                if (has_dev && mgr->ops.device_release != NULL) {
+                    mgr->ops.device_release(sp, dev, mgr->ops.user);
+                }
+
+                pthread_mutex_lock(&mgr->mu);
+                mm_release_entry_mem_locked(mgr, e, res, obs);
+                e->destroying = false;
+                e->state      = TRIPI_MODEL_STATE_EMPTY;
+                if (mgr->active_destroys > 0) mgr->active_destroys--;
+                pthread_cond_broadcast(&mgr->destroy_cv);
+                pthread_cond_broadcast(&mgr->state_cv);
+            }
+        }
+        mgr->preloading = false;
+        mgr->active_ops--;
+        pthread_cond_broadcast(&mgr->state_cv);
+        pthread_mutex_unlock(&mgr->mu);
+        mm_set_err(err_buf, err_cap, "%s", fail_err);
+        return fail_st;
+    }
+
+    /* Success: clear temporary preload_pin and refresh idle timestamps */
+    uint64_t now_ns = mm_now_mono_ns();
+    bool signal_reaper = false;
+    for (size_t i = 0; i < mgr->n_entries; i++) {
+        if (loaded_by_us[i]) {
+            MMModelEntry *e = &mgr->entries[i];
+            e->preload_pin = false;
+            if (e->active_leases == 0) {
+                e->last_used_ns = now_ns;
+                if (!e->pinned && e->ttl_ms > 0) signal_reaper = true;
+            }
+        }
+    }
+    if (signal_reaper) pthread_cond_signal(&mgr->reaper_cv);
+
+    mgr->preloading = false;
+    mgr->active_ops--;
+    pthread_cond_broadcast(&mgr->state_cv);
+    pthread_mutex_unlock(&mgr->mu);
+    return TRIPI_MM_OK;
+}
+
+TriPiModelMgrStatus tripi_model_manager_acquire_index(TriPiModelManager *mgr,
+                                                      size_t entry_index,
+                                                      uint32_t wait_timeout_ms,
+                                                      TriPiModelLease *out_lease,
+                                                      char *err_buf, size_t err_cap) {
+    if (err_buf && err_cap > 0) err_buf[0] = '\0';
+    if (out_lease) memset(out_lease, 0, sizeof(*out_lease));
+    if (!mgr || !out_lease) {
+        mm_set_err(err_buf, err_cap, "null argument to tripi_model_manager_acquire");
+        return TRIPI_MM_ERR_INVAL;
+    }
+    if (entry_index >= mgr->n_entries) {
+        mm_set_err(err_buf, err_cap, "model entry index %zu out of range", entry_index);
+        return TRIPI_MM_ERR_NOT_FOUND;
+    }
+
+    pthread_mutex_lock(&mgr->mu);
+    if (mgr->shutting_down) {
+        pthread_mutex_unlock(&mgr->mu);
+        mm_set_err(err_buf, err_cap, "model manager is shutting down");
+        return TRIPI_MM_ERR_SHUTDOWN;
+    }
+
+    MMModelEntry *e = &mgr->entries[entry_index];
+    const TriPiCatalogModelSpec *spec = &mgr->catalog.models[entry_index];
+
+    /* Fast path: READY */
+    if (e->state == TRIPI_MODEL_STATE_READY) {
+        if (e->pending_evict_gen != 0 && e->pending_evict_gen == e->generation) {
+            pthread_mutex_unlock(&mgr->mu);
+            mm_set_err(err_buf, err_cap, "model '%s' is pending immediate eviction", spec->id);
+            return TRIPI_MM_ERR_DRAINING;
+        }
+        TriPiModelMgrStatus st = mm_grant_lease_locked(mgr, entry_index, out_lease);
+        pthread_mutex_unlock(&mgr->mu);
+        if (st != TRIPI_MM_OK) {
+            mm_set_err(err_buf, err_cap, "OOM tracking active lease for model '%s'", spec->id);
+        }
+        return st;
+    }
+
+    /* Reject draining / reloading / faulted immediately */
+    if (e->state == TRIPI_MODEL_STATE_DRAINING || e->state == TRIPI_MODEL_STATE_RELOADING) {
+        TriPiModelState cur = e->state;
+        pthread_mutex_unlock(&mgr->mu);
+        mm_set_err(err_buf, err_cap, "model '%s' is %s", spec->id, tripi_model_state_name(cur));
+        return TRIPI_MM_ERR_DRAINING;
+    }
+    if (e->state == TRIPI_MODEL_STATE_FAULTED) {
+        mm_set_err(err_buf, err_cap, "model '%s' is FAULTED: %s",
+                   spec->id, e->last_error[0] ? e->last_error : "reload failed");
+        pthread_mutex_unlock(&mgr->mu);
+        return TRIPI_MM_ERR_FAULTED;
+    }
+
+    /* Coalesced waiter path: already LOADING */
+    if (e->state == TRIPI_MODEL_STATE_LOADING) {
+        uint64_t wait_epoch = e->load_epoch;
+        e->coalesced_waiters++;
+        mgr->active_ops++;
+
+        bool timed_out = false;
+        uint64_t dl_ns = 0;
+        if (wait_timeout_ms > 0) {
+            dl_ns = mm_deadline_ns_from_ms(mm_now_mono_ns(), wait_timeout_ms);
+        }
+
+        while (e->state == TRIPI_MODEL_STATE_LOADING &&
+               e->load_epoch == wait_epoch &&
+               !mgr->shutting_down) {
+            if (wait_timeout_ms > 0) {
+                struct timespec dl = mm_ns_to_timespec(dl_ns);
+                int wrc = pthread_cond_timedwait(&mgr->state_cv, &mgr->mu, &dl);
+                if (wrc == ETIMEDOUT) {
+                    timed_out = true;
+                    break;
+                }
+            } else {
+                (void)pthread_cond_wait(&mgr->state_cv, &mgr->mu);
+            }
+        }
+
+        TriPiModelMgrStatus result = TRIPI_MM_ERR_LOAD_FAILED;
+        if (mgr->shutting_down) {
+            mm_set_err(err_buf, err_cap, "model manager is shutting down");
+            result = TRIPI_MM_ERR_SHUTDOWN;
+        } else if (timed_out && e->state == TRIPI_MODEL_STATE_LOADING && e->load_epoch == wait_epoch) {
+            mm_set_err(err_buf, err_cap, "timed out waiting for coalesced load of '%s'", spec->id);
+            result = TRIPI_MM_ERR_TIMEOUT;
+        } else if (e->last_load_epoch == wait_epoch && e->last_load_status != TRIPI_MM_OK) {
+            mm_set_err(err_buf, err_cap, "%s",
+                       e->last_load_error[0] ? e->last_load_error : "coalesced load failed");
+            result = e->last_load_status;
+        } else if (e->state == TRIPI_MODEL_STATE_READY &&
+                   e->generation == e->last_load_gen &&
+                   !(e->pending_evict_gen != 0 && e->pending_evict_gen == e->generation)) {
+            result = mm_grant_lease_locked(mgr, entry_index, out_lease);
+            if (result != TRIPI_MM_OK) {
+                mm_set_err(err_buf, err_cap, "OOM tracking active lease for model '%s'", spec->id);
+            }
+        } else if (e->state == TRIPI_MODEL_STATE_FAULTED) {
+            mm_set_err(err_buf, err_cap, "model '%s' is FAULTED", spec->id);
+            result = TRIPI_MM_ERR_FAULTED;
+        } else {
+            mm_set_err(err_buf, err_cap, "model '%s' became unavailable (%s)",
+                       spec->id, tripi_model_state_name(e->state));
+            result = TRIPI_MM_ERR_DRAINING;
+        }
+
+        e->coalesced_waiters--;
+        /* If loader already released a ttl==0 or pending_evict model while we were waiting, trigger teardown now */
+        if (e->coalesced_waiters == 0 && e->active_leases == 0 &&
+            !mgr->shutting_down && e->state == TRIPI_MODEL_STATE_READY && !e->preload_pin) {
+            if ((e->pending_evict_gen != 0 && e->pending_evict_gen == e->generation) ||
+                (!e->pinned && e->ttl_ms == 0)) {
+                mm_enqueue_destroy_locked(mgr, entry_index, /*is_eviction=*/true, /*is_ttl=*/true);
+            } else if (!e->pinned && e->ttl_ms > 0) {
+                pthread_cond_signal(&mgr->reaper_cv);
+            }
+        }
+
+        mgr->active_ops--;
+        pthread_cond_broadcast(&mgr->state_cv);
+        pthread_mutex_unlock(&mgr->mu);
+        return result;
+    }
+
+    /* Initial lazy load path: EMPTY -> LOADING */
+    e->state = TRIPI_MODEL_STATE_LOADING;
+    uint64_t my_epoch = ++e->load_epoch;
+    mgr->active_ops++;
+
+    char load_err[256] = {0};
+    TriPiModelMgrStatus st = mm_perform_load_locked(mgr, entry_index, load_err, sizeof(load_err));
+    if (st == TRIPI_MM_OK) {
+        e->last_load_epoch    = my_epoch;
+        e->last_load_gen      = e->generation;
+        e->last_load_status   = TRIPI_MM_OK;
+        e->last_load_error[0] = '\0';
+
+        st = mm_grant_lease_locked(mgr, entry_index, out_lease);
+        if (st != TRIPI_MM_OK) {
+            mm_set_err(err_buf, err_cap, "OOM tracking active lease for model '%s'", spec->id);
+        }
+    } else {
+        /* Initial lazy load failure from EMPTY returns cleanly to EMPTY! */
+        e->state = TRIPI_MODEL_STATE_EMPTY;
+        if (st != TRIPI_MM_ERR_SHUTDOWN) {
+            e->fault_count++;
+            mgr->total_load_failures++;
+        }
+        mm_copy_cstr(e->last_error, sizeof(e->last_error), load_err);
+        e->last_load_epoch  = my_epoch;
+        e->last_load_gen    = 0;
+        e->last_load_status = st;
+        mm_copy_cstr(e->last_load_error, sizeof(e->last_load_error), load_err);
+        mm_set_err(err_buf, err_cap, "%s", load_err);
+    }
+
+    mgr->active_ops--;
+    pthread_cond_broadcast(&mgr->state_cv);
+    pthread_mutex_unlock(&mgr->mu);
+    return st;
+}
+
+TriPiModelMgrStatus tripi_model_manager_acquire_ex(TriPiModelManager *mgr,
+                                                   const char *id_or_alias,
+                                                   uint32_t wait_timeout_ms,
+                                                   TriPiModelLease *out_lease,
+                                                   char *err_buf, size_t err_cap) {
+    if (err_buf && err_cap > 0) err_buf[0] = '\0';
+    if (out_lease) memset(out_lease, 0, sizeof(*out_lease));
+    if (!mgr || !id_or_alias || !id_or_alias[0] || !out_lease) {
+        mm_set_err(err_buf, err_cap, "invalid argument to tripi_model_manager_acquire");
+        return TRIPI_MM_ERR_INVAL;
+    }
+    size_t idx = 0;
+    if (tripi_model_catalog_find_index(&mgr->catalog, id_or_alias, &idx) != 0) {
+        mm_set_err(err_buf, err_cap, "unknown model '%s'", id_or_alias);
+        return TRIPI_MM_ERR_NOT_FOUND;
+    }
+    return tripi_model_manager_acquire_index(mgr, idx, wait_timeout_ms, out_lease, err_buf, err_cap);
+}
+
+TriPiModelMgrStatus tripi_model_manager_acquire(TriPiModelManager *mgr,
+                                                const char *id_or_alias,
+                                                TriPiModelLease *out_lease,
+                                                char *err_buf, size_t err_cap) {
+    return tripi_model_manager_acquire_ex(mgr, id_or_alias, 0u, out_lease, err_buf, err_cap);
+}
+
+TriPiModelMgrStatus tripi_model_lease_release(TriPiModelLease *lease) {
+    if (!lease || !lease->active || !lease->manager || lease->lease_id == 0) {
+        if (lease) {
+            lease->active   = false;
+            lease->runtime  = NULL;
+            lease->lease_id = 0;
+        }
+        return TRIPI_MM_ERR_STALE_LEASE;
+    }
+
+    TriPiModelManager *m = lease->manager;
+    size_t   idx         = lease->entry_index;
+    uint64_t gen         = lease->generation;
+    uint64_t lid         = lease->lease_id;
+
+    pthread_mutex_lock(&m->mu);
+
+    if (idx >= m->n_entries) {
+        m->total_stale_lease_rejections++;
+        pthread_mutex_unlock(&m->mu);
+        lease->active   = false;
+        lease->runtime  = NULL;
+        lease->lease_id = 0;
+        return TRIPI_MM_ERR_INVAL;
+    }
+
+    MMModelEntry *e = &m->entries[idx];
+
+    /* Generation check FIRST: never decrement a newer generation! */
+    if (e->generation != gen || gen == 0) {
+        m->total_stale_lease_rejections++;
+        pthread_mutex_unlock(&m->mu);
+        lease->active     = false;
+        lease->runtime    = NULL;
+        lease->lease_id   = 0;
+        lease->generation = 0;
+        lease->manager    = NULL;
+        return TRIPI_MM_ERR_STALE_LEASE;
+    }
+
+    /* Exact-once lease token check: catches by-value copied duplicate releases on SAME generation! */
+    if (!mm_lease_set_remove(&e->lease_ids, lid)) {
+        m->total_duplicate_lease_rejections++;
+        pthread_mutex_unlock(&m->mu);
+        lease->active     = false;
+        lease->runtime    = NULL;
+        lease->lease_id   = 0;
+        lease->generation = 0;
+        lease->manager    = NULL;
+        return TRIPI_MM_ERR_STALE_LEASE;
+    }
+
+    e->active_leases = (uint32_t)e->lease_ids.count;
+    e->last_used_ns  = mm_now_mono_ns();
+    e->lru_seq       = ++m->lru_clock;
+
+    lease->active     = false;
+    lease->runtime    = NULL;
+    lease->lease_id   = 0;
+    lease->generation = 0;
+    lease->manager    = NULL;
+
+    if (e->active_leases == 0) {
+        pthread_cond_broadcast(&m->state_cv);
+
+        if (!m->shutting_down &&
+            e->state == TRIPI_MODEL_STATE_READY &&
+            e->coalesced_waiters == 0 &&
+            !e->preload_pin) {
+            if ((e->pending_evict_gen != 0 && e->pending_evict_gen == e->generation) ||
+                (!e->pinned && e->ttl_ms == 0)) {
+                /* Off-listener slow destruction: never block lease_release() on destroy_fn! */
+                mm_enqueue_destroy_locked(m, idx, /*is_eviction=*/true, /*is_ttl=*/true);
+            } else if (!e->pinned && e->ttl_ms > 0) {
+                pthread_cond_signal(&m->reaper_cv);
+            }
+        }
+    }
+
+    pthread_mutex_unlock(&m->mu);
+    return TRIPI_MM_OK;
+}
+
+TriPiModelMgrStatus tripi_model_manager_unload(TriPiModelManager *mgr,
+                                               const char *id_or_alias,
+                                               int32_t drain_timeout_ms,
+                                               char *err_buf, size_t err_cap) {
+    if (err_buf && err_cap > 0) err_buf[0] = '\0';
+    if (!mgr || !id_or_alias || !id_or_alias[0]) {
+        mm_set_err(err_buf, err_cap, "invalid argument to tripi_model_manager_unload");
+        return TRIPI_MM_ERR_INVAL;
+    }
+
+    size_t idx = 0;
+    if (tripi_model_catalog_find_index(&mgr->catalog, id_or_alias, &idx) != 0) {
+        mm_set_err(err_buf, err_cap, "unknown model '%s'", id_or_alias);
+        return TRIPI_MM_ERR_NOT_FOUND;
+    }
+
+    uint32_t timeout_ms = (drain_timeout_ms < 0)
+                        ? mgr->cfg.default_drain_timeout_ms
+                        : (uint32_t)drain_timeout_ms;
+
+    pthread_mutex_lock(&mgr->mu);
+    if (mgr->shutting_down) {
+        pthread_mutex_unlock(&mgr->mu);
+        mm_set_err(err_buf, err_cap, "model manager is shutting down");
+        return TRIPI_MM_ERR_SHUTDOWN;
+    }
+
+    MMModelEntry *e = &mgr->entries[idx];
+    const TriPiCatalogModelSpec *spec = &mgr->catalog.models[idx];
+
+    if (e->state == TRIPI_MODEL_STATE_EMPTY || e->state == TRIPI_MODEL_STATE_FAULTED) {
+        TriPiModelState cur = e->state;
+        pthread_mutex_unlock(&mgr->mu);
+        mm_set_err(err_buf, err_cap, "model '%s' is already %s", spec->id, tripi_model_state_name(cur));
+        return TRIPI_MM_ERR_ALREADY_EMPTY;
+    }
+    if (e->state != TRIPI_MODEL_STATE_READY) {
+        TriPiModelState cur = e->state;
+        pthread_mutex_unlock(&mgr->mu);
+        mm_set_err(err_buf, err_cap, "model '%s' is busy (%s)", spec->id, tripi_model_state_name(cur));
+        return TRIPI_MM_ERR_BUSY;
+    }
+
+    /* Transition READY -> DRAINING; reject new leases immediately */
+    e->state = TRIPI_MODEL_STATE_DRAINING;
+    mgr->active_ops++;
+    pthread_cond_broadcast(&mgr->state_cv);
+
+    uint64_t dl_ns = mm_deadline_ns_from_ms(mm_now_mono_ns(), timeout_ms);
+    while ((e->active_leases > 0 || e->coalesced_waiters > 0) && !mgr->shutting_down) {
+        if (timeout_ms == 0) break;
+        struct timespec dl = mm_ns_to_timespec(dl_ns);
+        int wrc = pthread_cond_timedwait(&mgr->state_cv, &mgr->mu, &dl);
+        if (wrc == ETIMEDOUT) break;
+    }
+
+    if (e->active_leases > 0 || e->coalesced_waiters > 0) {
+        /* Drain timed out (or shutdown interrupted) BEFORE destructive work:
+         * restore old READY generation cleanly with ZERO disruption! */
+        e->state = TRIPI_MODEL_STATE_READY;
+        TriPiModelMgrStatus st = mgr->shutting_down ? TRIPI_MM_ERR_SHUTDOWN : TRIPI_MM_ERR_TIMEOUT;
+        mm_set_err(err_buf, err_cap,
+                   mgr->shutting_down
+                       ? "model manager shutting down during unload drain"
+                       : "unload drain timed out for model '%s' (%u active leases); old generation %" PRIu64 " restored",
+                   spec->id, e->active_leases, e->generation);
+        mgr->active_ops--;
+        pthread_cond_broadcast(&mgr->state_cv);
+        pthread_mutex_unlock(&mgr->mu);
+        return st;
+    }
+
+    /* Drain complete: detach runtime & destroy strictly OUTSIDE m->mu */
+    void    *rt      = e->runtime;
+    void    *dev     = e->dev_handle;
+    bool     has_dev = e->has_device_reservation;
+    uint64_t res     = e->reserved_bytes;
+    uint64_t obs     = e->observed_bytes;
+
+    e->runtime                = NULL;
+    e->dev_handle             = NULL;
+    e->has_device_reservation = false;
+    e->pending_evict_gen      = 0;
+    e->destroying             = true;
+    mgr->active_destroys++;
+
+    pthread_mutex_unlock(&mgr->mu);
+
+    if (rt != NULL && mgr->ops.destroy != NULL) {
+        mgr->ops.destroy(spec, rt, mgr->ops.user);
+    }
+    if (has_dev && mgr->ops.device_release != NULL) {
+        mgr->ops.device_release(spec, dev, mgr->ops.user);
+    }
+
+    pthread_mutex_lock(&mgr->mu);
+
+    mm_release_entry_mem_locked(mgr, e, res, obs);
+    e->destroying = false;
+    e->state      = TRIPI_MODEL_STATE_EMPTY;
+    e->unload_count++;
+    if (mgr->active_destroys > 0) mgr->active_destroys--;
+    mgr->active_ops--;
+    pthread_cond_broadcast(&mgr->destroy_cv);
+    pthread_cond_broadcast(&mgr->state_cv);
+    pthread_mutex_unlock(&mgr->mu);
+    return TRIPI_MM_OK;
+}
+
+static TriPiModelMgrStatus mm_reload_impl(TriPiModelManager *mgr,
+                                          size_t idx,
+                                          int32_t drain_timeout_ms,
+                                          bool faulted_only,
+                                          uint64_t *out_new_generation,
+                                          char *err_buf, size_t err_cap) {
+    if (out_new_generation) *out_new_generation = 0;
+
+    uint32_t timeout_ms = (drain_timeout_ms < 0)
+                        ? mgr->cfg.default_drain_timeout_ms
+                        : (uint32_t)drain_timeout_ms;
+
+    pthread_mutex_lock(&mgr->mu);
+    if (mgr->shutting_down) {
+        pthread_mutex_unlock(&mgr->mu);
+        mm_set_err(err_buf, err_cap, "model manager is shutting down");
+        return TRIPI_MM_ERR_SHUTDOWN;
+    }
+
+    MMModelEntry *e = &mgr->entries[idx];
+    const TriPiCatalogModelSpec *spec = &mgr->catalog.models[idx];
+
+    if (faulted_only && e->state != TRIPI_MODEL_STATE_FAULTED) {
+        TriPiModelState cur = e->state;
+        pthread_mutex_unlock(&mgr->mu);
+        mm_set_err(err_buf, err_cap, "model '%s' is %s (retry requires FAULTED)",
+                   spec->id, tripi_model_state_name(cur));
+        return TRIPI_MM_ERR_INVAL;
+    }
+
+    bool started_from_ready   = (e->state == TRIPI_MODEL_STATE_READY);
+    bool started_from_faulted = (e->state == TRIPI_MODEL_STATE_FAULTED);
+    bool started_from_empty   = (e->state == TRIPI_MODEL_STATE_EMPTY);
+
+    if (!started_from_ready && !started_from_faulted && !started_from_empty) {
+        TriPiModelState cur = e->state;
+        pthread_mutex_unlock(&mgr->mu);
+        mm_set_err(err_buf, err_cap, "model '%s' is busy (%s)", spec->id, tripi_model_state_name(cur));
+        return TRIPI_MM_ERR_BUSY;
+    }
+
+    /* Take exclusive RELOADING ownership continuously through drain -> teardown -> recreation */
+    e->state = TRIPI_MODEL_STATE_RELOADING;
+    mgr->active_ops++;
+    pthread_cond_broadcast(&mgr->state_cv);
+
+    bool destroyed_old = false;
+
+    if (started_from_ready) {
+        uint64_t dl_ns = mm_deadline_ns_from_ms(mm_now_mono_ns(), timeout_ms);
+        while ((e->active_leases > 0 || e->coalesced_waiters > 0) && !mgr->shutting_down) {
+            if (timeout_ms == 0) break;
+            struct timespec dl = mm_ns_to_timespec(dl_ns);
+            int wrc = pthread_cond_timedwait(&mgr->state_cv, &mgr->mu, &dl);
+            if (wrc == ETIMEDOUT) break;
+        }
+
+        if (e->active_leases > 0 || e->coalesced_waiters > 0) {
+            /* Timeout BEFORE teardown: restore old READY generation with ZERO disruption! */
+            e->state = TRIPI_MODEL_STATE_READY;
+            TriPiModelMgrStatus st = mgr->shutting_down ? TRIPI_MM_ERR_SHUTDOWN : TRIPI_MM_ERR_TIMEOUT;
+            mm_set_err(err_buf, err_cap,
+                       mgr->shutting_down
+                           ? "model manager shutting down during reload drain"
+                           : "reload drain timed out for model '%s' (%u active leases); old generation %" PRIu64 " restored",
+                       spec->id, e->active_leases, e->generation);
+            mgr->active_ops--;
+            pthread_cond_broadcast(&mgr->state_cv);
+            pthread_mutex_unlock(&mgr->mu);
+            return st;
+        }
+
+        /* Drain succeeded: teardown old runtime strictly outside m->mu while STAYING in RELOADING */
+        void    *old_rt      = e->runtime;
+        void    *old_dev     = e->dev_handle;
+        bool     old_has_dev = e->has_device_reservation;
+        uint64_t old_res     = e->reserved_bytes;
+        uint64_t old_obs     = e->observed_bytes;
+
+        e->runtime                = NULL;
+        e->dev_handle             = NULL;
+        e->has_device_reservation = false;
+        e->pending_evict_gen      = 0;
+        e->destroying             = true;
+        mgr->active_destroys++;
+
+        pthread_mutex_unlock(&mgr->mu);
+
+        if (old_rt != NULL && mgr->ops.destroy != NULL) {
+            mgr->ops.destroy(spec, old_rt, mgr->ops.user);
+        }
+        if (old_has_dev && mgr->ops.device_release != NULL) {
+            mgr->ops.device_release(spec, old_dev, mgr->ops.user);
+        }
+
+        pthread_mutex_lock(&mgr->mu);
+
+        mm_release_entry_mem_locked(mgr, e, old_res, old_obs);
+        e->destroying = false;
+        if (mgr->active_destroys > 0) mgr->active_destroys--;
+        destroyed_old = true;
+        pthread_cond_broadcast(&mgr->destroy_cv);
+    }
+
+    if (mgr->shutting_down) {
+        e->state = TRIPI_MODEL_STATE_EMPTY;
+        mgr->active_ops--;
+        pthread_cond_broadcast(&mgr->state_cv);
+        pthread_mutex_unlock(&mgr->mu);
+        mm_set_err(err_buf, err_cap, "model manager shutting down during reload");
+        return TRIPI_MM_ERR_SHUTDOWN;
+    }
+
+    /* Recreation phase (STILL exclusively in RELOADING) */
+    char load_err[256] = {0};
+    TriPiModelMgrStatus st = mm_perform_load_locked(mgr, idx, load_err, sizeof(load_err));
+    if (st == TRIPI_MM_OK) {
+        e->reload_count++;
+        mgr->total_reloads++;
+        if (out_new_generation) *out_new_generation = e->generation;
+    } else if (st == TRIPI_MM_ERR_SHUTDOWN) {
+        e->state = TRIPI_MODEL_STATE_EMPTY;
+        mm_set_err(err_buf, err_cap, "%s", load_err);
+    } else {
+        /* Failure AFTER teardown (or retrying FAULTED) -> FAULTED with safe resources released! */
+        if (destroyed_old || started_from_faulted) {
+            e->state = TRIPI_MODEL_STATE_FAULTED;
+        } else {
+            e->state = TRIPI_MODEL_STATE_EMPTY;
+        }
+        e->fault_count++;
+        mgr->total_load_failures++;
+        mm_copy_cstr(e->last_error, sizeof(e->last_error), load_err);
+        mm_set_err(err_buf, err_cap, "%s", load_err);
+    }
+
+    mgr->active_ops--;
+    pthread_cond_broadcast(&mgr->state_cv);
+    pthread_mutex_unlock(&mgr->mu);
+    return st;
+}
+
+TriPiModelMgrStatus tripi_model_manager_reload(TriPiModelManager *mgr,
+                                               const char *id_or_alias,
+                                               int32_t drain_timeout_ms,
+                                               uint64_t *out_new_generation,
+                                               char *err_buf, size_t err_cap) {
+    if (err_buf && err_cap > 0) err_buf[0] = '\0';
+    if (!mgr || !id_or_alias || !id_or_alias[0]) {
+        mm_set_err(err_buf, err_cap, "invalid argument to tripi_model_manager_reload");
+        return TRIPI_MM_ERR_INVAL;
+    }
+    size_t idx = 0;
+    if (tripi_model_catalog_find_index(&mgr->catalog, id_or_alias, &idx) != 0) {
+        mm_set_err(err_buf, err_cap, "unknown model '%s'", id_or_alias);
+        return TRIPI_MM_ERR_NOT_FOUND;
+    }
+    return mm_reload_impl(mgr, idx, drain_timeout_ms, /*faulted_only=*/false,
+                          out_new_generation, err_buf, err_cap);
+}
+
+TriPiModelMgrStatus tripi_model_manager_retry(TriPiModelManager *mgr,
+                                              const char *id_or_alias,
+                                              uint64_t *out_new_generation,
+                                              char *err_buf, size_t err_cap) {
+    if (err_buf && err_cap > 0) err_buf[0] = '\0';
+    if (!mgr || !id_or_alias || !id_or_alias[0]) {
+        mm_set_err(err_buf, err_cap, "invalid argument to tripi_model_manager_retry");
+        return TRIPI_MM_ERR_INVAL;
+    }
+    size_t idx = 0;
+    if (tripi_model_catalog_find_index(&mgr->catalog, id_or_alias, &idx) != 0) {
+        mm_set_err(err_buf, err_cap, "unknown model '%s'", id_or_alias);
+        return TRIPI_MM_ERR_NOT_FOUND;
+    }
+    return mm_reload_impl(mgr, idx, -1, /*faulted_only=*/true,
+                          out_new_generation, err_buf, err_cap);
+}
+
+TriPiModelMgrStatus tripi_model_manager_reset_fault(TriPiModelManager *mgr,
+                                                    const char *id_or_alias,
+                                                    char *err_buf, size_t err_cap) {
+    if (err_buf && err_cap > 0) err_buf[0] = '\0';
+    if (!mgr || !id_or_alias || !id_or_alias[0]) {
+        mm_set_err(err_buf, err_cap, "invalid argument to tripi_model_manager_reset_fault");
+        return TRIPI_MM_ERR_INVAL;
+    }
+    size_t idx = 0;
+    if (tripi_model_catalog_find_index(&mgr->catalog, id_or_alias, &idx) != 0) {
+        mm_set_err(err_buf, err_cap, "unknown model '%s'", id_or_alias);
+        return TRIPI_MM_ERR_NOT_FOUND;
+    }
+    pthread_mutex_lock(&mgr->mu);
+    if (mgr->shutting_down) {
+        pthread_mutex_unlock(&mgr->mu);
+        mm_set_err(err_buf, err_cap, "model manager is shutting down");
+        return TRIPI_MM_ERR_SHUTDOWN;
+    }
+    MMModelEntry *e = &mgr->entries[idx];
+    if (e->state != TRIPI_MODEL_STATE_FAULTED) {
+        TriPiModelState cur = e->state;
+        pthread_mutex_unlock(&mgr->mu);
+        mm_set_err(err_buf, err_cap, "model '%s' is %s (not FAULTED)",
+                   mgr->catalog.models[idx].id, tripi_model_state_name(cur));
+        return TRIPI_MM_ERR_INVAL;
+    }
+    e->state         = TRIPI_MODEL_STATE_EMPTY;
+    e->last_error[0] = '\0';
+    pthread_cond_broadcast(&mgr->state_cv);
+    pthread_mutex_unlock(&mgr->mu);
+    return TRIPI_MM_OK;
+}
+
+TriPiModelMgrStatus tripi_model_manager_set_residency_ms(TriPiModelManager *mgr,
+                                                         const char *id_or_alias,
+                                                         int64_t ttl_ms,
+                                                         char *err_buf, size_t err_cap) {
+    if (err_buf && err_cap > 0) err_buf[0] = '\0';
+    if (!mgr || !id_or_alias || !id_or_alias[0]) {
+        mm_set_err(err_buf, err_cap, "invalid argument to tripi_model_manager_set_residency_ms");
+        return TRIPI_MM_ERR_INVAL;
+    }
+    if (ttl_ms < -1LL || ttl_ms > TRIPI_CATALOG_MAX_TTL_S * 1000LL) {
+        mm_set_err(err_buf, err_cap, "ttl_ms %" PRId64 " out of range", ttl_ms);
+        return TRIPI_MM_ERR_INVAL;
+    }
+    size_t idx = 0;
+    if (tripi_model_catalog_find_index(&mgr->catalog, id_or_alias, &idx) != 0) {
+        mm_set_err(err_buf, err_cap, "unknown model '%s'", id_or_alias);
+        return TRIPI_MM_ERR_NOT_FOUND;
+    }
+
+    pthread_mutex_lock(&mgr->mu);
+    if (mgr->shutting_down) {
+        pthread_mutex_unlock(&mgr->mu);
+        mm_set_err(err_buf, err_cap, "model manager is shutting down");
+        return TRIPI_MM_ERR_SHUTDOWN;
+    }
+
+    MMModelEntry *e = &mgr->entries[idx];
+    if (ttl_ms < 0) {
+        e->pinned            = true;
+        e->ttl_ms            = -1LL;
+        e->pending_evict_gen = 0;
+    } else if (ttl_ms > 0) {
+        e->pinned            = false;
+        e->ttl_ms            = ttl_ms;
+        e->pending_evict_gen = 0;
+        if (e->state == TRIPI_MODEL_STATE_READY && e->active_leases == 0) {
+            pthread_cond_signal(&mgr->reaper_cv);
+        }
+    } else {
+        /* ttl_ms == 0: immediate unload (sticky for current generation if leases active) */
+        e->pinned = false;
+        e->ttl_ms = 0LL;
+        if (e->state == TRIPI_MODEL_STATE_READY && !e->preload_pin) {
+            if (e->active_leases == 0 && e->coalesced_waiters == 0) {
+                mm_enqueue_destroy_locked(mgr, idx, /*is_eviction=*/true, /*is_ttl=*/true);
+            } else {
+                e->pending_evict_gen = e->generation;
+            }
+        }
+    }
+
+    pthread_cond_broadcast(&mgr->state_cv);
+    pthread_mutex_unlock(&mgr->mu);
+    return TRIPI_MM_OK;
+}
+
+TriPiModelMgrStatus tripi_model_manager_set_residency(TriPiModelManager *mgr,
+                                                      const char *id_or_alias,
+                                                      int64_t ttl_seconds,
+                                                      char *err_buf, size_t err_cap) {
+    if (ttl_seconds < -1LL || ttl_seconds > TRIPI_CATALOG_MAX_TTL_S) {
+        mm_set_err(err_buf, err_cap, "ttl_seconds %" PRId64 " out of range", ttl_seconds);
+        return TRIPI_MM_ERR_INVAL;
+    }
+    int64_t ttl_ms = (ttl_seconds < 0) ? -1LL : (ttl_seconds * 1000LL);
+    return tripi_model_manager_set_residency_ms(mgr, id_or_alias, ttl_ms, err_buf, err_cap);
+}
+
+TriPiModelMgrStatus tripi_model_manager_update_observed_bytes(TriPiModelManager *mgr,
+                                                              size_t entry_index,
+                                                              uint64_t generation,
+                                                              uint64_t observed_bytes) {
+    if (!mgr || entry_index >= mgr->n_entries || generation == 0) {
+        return TRIPI_MM_ERR_INVAL;
+    }
+    pthread_mutex_lock(&mgr->mu);
+    MMModelEntry *e = &mgr->entries[entry_index];
+    if (e->state != TRIPI_MODEL_STATE_READY || e->generation != generation) {
+        pthread_mutex_unlock(&mgr->mu);
+        return TRIPI_MM_ERR_STALE_LEASE;
+    }
+
+    uint64_t old_obs = e->observed_bytes;
+    if (mgr->total_observed_bytes >= old_obs) {
+        mgr->total_observed_bytes -= old_obs;
+    } else {
+        mgr->total_observed_bytes = mgr->server_headroom_bytes;
+    }
+    e->observed_bytes = observed_bytes;
+    if (observed_bytes > e->observed_high_water_bytes) {
+        e->observed_high_water_bytes = observed_bytes;
+    }
+    if (mm_add_u64_checked(mgr->total_observed_bytes, observed_bytes, &mgr->total_observed_bytes) != 0) {
+        mgr->total_observed_bytes = UINT64_MAX;
+    }
+    if (mgr->total_observed_bytes > mgr->observed_high_water_bytes) {
+        mgr->observed_high_water_bytes = mgr->total_observed_bytes;
+    }
+    if (observed_bytes > e->steady_reserved_bytes) {
+        mgr->ram_overrun_count++;
+    }
+    pthread_mutex_unlock(&mgr->mu);
+    return TRIPI_MM_OK;
+}
+
+size_t tripi_model_manager_reap_expired(TriPiModelManager *mgr) {
+    if (!mgr) return 0;
+    pthread_mutex_lock(&mgr->mu);
+    size_t n = 0;
+    if (!mgr->shutting_down) {
+        n = mm_reap_expired_scan_locked(mgr, mm_now_mono_ns(), NULL);
+    }
+    pthread_mutex_unlock(&mgr->mu);
+    return n;
+}
+
+TriPiModelMgrStatus tripi_model_manager_wait_destroys(TriPiModelManager *mgr,
+                                                      int32_t timeout_ms) {
+    if (!mgr) return TRIPI_MM_ERR_INVAL;
+    pthread_mutex_lock(&mgr->mu);
+    if (timeout_ms < 0) {
+        while (mgr->active_destroys > 0) {
+            (void)pthread_cond_wait(&mgr->destroy_cv, &mgr->mu);
+        }
+    } else if (timeout_ms == 0) {
+        /* non-blocking check */
+    } else {
+        uint64_t dl_ns = mm_deadline_ns_from_ms(mm_now_mono_ns(), (uint32_t)timeout_ms);
+        while (mgr->active_destroys > 0) {
+            struct timespec dl = mm_ns_to_timespec(dl_ns);
+            int wrc = pthread_cond_timedwait(&mgr->destroy_cv, &mgr->mu, &dl);
+            if (wrc == ETIMEDOUT) break;
+        }
+    }
+    TriPiModelMgrStatus st = (mgr->active_destroys == 0) ? TRIPI_MM_OK : TRIPI_MM_ERR_TIMEOUT;
+    pthread_mutex_unlock(&mgr->mu);
+    return st;
+}
+
+TriPiModelMgrStatus tripi_model_manager_snapshot_by_index(TriPiModelManager *mgr,
+                                                          size_t entry_index,
+                                                          TriPiModelSnapshot *out) {
+    if (!mgr || !out) return TRIPI_MM_ERR_INVAL;
+    if (entry_index >= mgr->n_entries) return TRIPI_MM_ERR_NOT_FOUND;
+    pthread_mutex_lock(&mgr->mu);
+    mm_fill_snapshot_locked(mgr, entry_index, out);
+    pthread_mutex_unlock(&mgr->mu);
+    return TRIPI_MM_OK;
+}
+
+TriPiModelMgrStatus tripi_model_manager_snapshot(TriPiModelManager *mgr,
+                                                 const char *id_or_alias,
+                                                 TriPiModelSnapshot *out) {
+    if (!mgr || !id_or_alias || !id_or_alias[0] || !out) return TRIPI_MM_ERR_INVAL;
+    size_t idx = 0;
+    if (tripi_model_catalog_find_index(&mgr->catalog, id_or_alias, &idx) != 0) {
+        return TRIPI_MM_ERR_NOT_FOUND;
+    }
+    return tripi_model_manager_snapshot_by_index(mgr, idx, out);
+}
+
+size_t tripi_model_manager_snapshot_all(TriPiModelManager *mgr,
+                                        TriPiModelSnapshot *out,
+                                        size_t cap) {
+    if (!mgr) return 0;
+    pthread_mutex_lock(&mgr->mu);
+    size_t n = mgr->n_entries;
+    if (out && cap > 0) {
+        size_t copy_n = (n < cap) ? n : cap;
+        for (size_t i = 0; i < copy_n; i++) {
+            mm_fill_snapshot_locked(mgr, i, &out[i]);
+        }
+    }
+    pthread_mutex_unlock(&mgr->mu);
+    return n;
+}
+
+TriPiModelMgrStatus tripi_model_manager_stats(TriPiModelManager *mgr,
+                                              TriPiModelManagerStats *out) {
+    if (!mgr || !out) return TRIPI_MM_ERR_INVAL;
+    memset(out, 0, sizeof(*out));
+    pthread_mutex_lock(&mgr->mu);
+    out->n_models                        = mgr->n_entries;
+    out->ram_budget_bytes                = mgr->ram_budget_bytes;
+    out->server_headroom_bytes           = mgr->server_headroom_bytes;
+    out->total_reserved_bytes            = mgr->total_reserved_bytes;
+    out->reserved_high_water_bytes       = mgr->reserved_high_water_bytes;
+    out->total_observed_bytes            = mgr->total_observed_bytes;
+    out->observed_high_water_bytes       = mgr->observed_high_water_bytes;
+    out->ram_overrun_count               = mgr->ram_overrun_count;
+    out->pending_destroys                = mgr->active_destroys;
+    out->total_loads                     = mgr->total_loads;
+    out->total_load_failures             = mgr->total_load_failures;
+    out->total_evictions                 = mgr->total_evictions;
+    out->total_lru_evictions             = mgr->total_lru_evictions;
+    out->total_ttl_evictions             = mgr->total_ttl_evictions;
+    out->total_reloads                   = mgr->total_reloads;
+    out->total_capacity_rejections       = mgr->total_capacity_rejections;
+    out->total_device_rejections         = mgr->total_device_rejections;
+    out->total_stale_lease_rejections    = mgr->total_stale_lease_rejections;
+    out->total_duplicate_lease_rejections = mgr->total_duplicate_lease_rejections;
+    out->shutting_down                   = mgr->shutting_down;
+
+    for (size_t i = 0; i < mgr->n_entries; i++) {
+        const MMModelEntry *e = &mgr->entries[i];
+        out->total_active_leases += e->active_leases;
+        switch (e->state) {
+            case TRIPI_MODEL_STATE_EMPTY:     out->empty_count++;     break;
+            case TRIPI_MODEL_STATE_LOADING:   out->loading_count++;   break;
+            case TRIPI_MODEL_STATE_READY:     out->ready_count++;     break;
+            case TRIPI_MODEL_STATE_DRAINING:  out->draining_count++;  break;
+            case TRIPI_MODEL_STATE_RELOADING: out->reloading_count++; break;
+            case TRIPI_MODEL_STATE_FAULTED:   out->faulted_count++;   break;
+        }
+    }
+    pthread_mutex_unlock(&mgr->mu);
+    return TRIPI_MM_OK;
+}
+
+size_t tripi_model_manager_model_count(const TriPiModelManager *mgr) {
+    return mgr ? mgr->n_entries : 0;
+}
+
+const TriPiCatalogModelSpec *tripi_model_manager_spec_by_index(const TriPiModelManager *mgr,
+                                                               size_t entry_index) {
+    if (!mgr || entry_index >= mgr->n_entries) return NULL;
+    return &mgr->catalog.models[entry_index];
+}
+
+const TriPiCatalogModelSpec *tripi_model_manager_spec_find(const TriPiModelManager *mgr,
+                                                           const char *id_or_alias,
+                                                           size_t *out_index) {
+    if (!mgr || !id_or_alias || !id_or_alias[0]) return NULL;
+    size_t idx = 0;
+    if (tripi_model_catalog_find_index(&mgr->catalog, id_or_alias, &idx) != 0) return NULL;
+    if (out_index) *out_index = idx;
+    return &mgr->catalog.models[idx];
+}
+
+TriPiModelMgrStatus tripi_model_manager_shutdown(TriPiModelManager *mgr,
+                                                 int32_t drain_timeout_ms) {
+    if (!mgr) return TRIPI_MM_ERR_INVAL;
+
+    uint32_t timeout_ms = (drain_timeout_ms < 0)
+                        ? mgr->cfg.shutdown_drain_timeout_ms
+                        : (uint32_t)drain_timeout_ms;
+
+    pthread_mutex_lock(&mgr->mu);
+
+    if (mgr->shutdown_complete) {
+        pthread_mutex_unlock(&mgr->mu);
+        return TRIPI_MM_OK;
+    }
+
+    /* Serialize concurrent shutdown callers */
+    while (mgr->shutdown_in_progress) {
+        (void)pthread_cond_wait(&mgr->state_cv, &mgr->mu);
+    }
+    if (mgr->shutdown_complete) {
+        pthread_mutex_unlock(&mgr->mu);
+        return TRIPI_MM_OK;
+    }
+    mgr->shutdown_in_progress = true;
+
+    /* Phase 1: Stop all new acquisitions & transitions, wake all waiters */
+    mgr->shutting_down = true;
+    pthread_cond_broadcast(&mgr->state_cv);
+    pthread_cond_broadcast(&mgr->reaper_cv);
+    pthread_cond_broadcast(&mgr->destroy_cv);
+
+    /* Phase 2: Join TTL reaper thread outside lock */
+    if (mgr->reaper_started && !mgr->reaper_joined) {
+        pthread_mutex_unlock(&mgr->mu);
+        (void)pthread_join(mgr->reaper_thread, NULL);
+        pthread_mutex_lock(&mgr->mu);
+        mgr->reaper_joined = true;
+    }
+
+    /* Phase 3: Bounded drain wait for active leases (SEPARATE from loader/device completion!) */
+    uint64_t dl_ns = mm_deadline_ns_from_ms(mm_now_mono_ns(), timeout_ms);
+    while (mm_total_active_leases_locked(mgr) > 0) {
+        if (timeout_ms == 0) break;
+        struct timespec dl = mm_ns_to_timespec(dl_ns);
+        int wrc = pthread_cond_timedwait(&mgr->state_cv, &mgr->mu, &dl);
+        if (wrc == ETIMEDOUT) break;
+    }
+
+    /* Phase 4: Wait (unbounded) for ALL in-progress loaders, coalesced waiters,
+     * unloaders, reloaders, and preloaders to finish cleanly (NEVER forcibly cancel a loader!) */
+    while (mgr->active_ops > 0) {
+        (void)pthread_cond_wait(&mgr->state_cv, &mgr->mu);
+    }
+
+    /* Phase 5: Enqueue all remaining idle READY runtimes for teardown & wait for ALL destroys */
+    for (size_t i = 0; i < mgr->n_entries; i++) {
+        MMModelEntry *e = &mgr->entries[i];
+        if (e->state == TRIPI_MODEL_STATE_READY && e->active_leases == 0 && !e->destroying) {
+            mm_enqueue_destroy_locked(mgr, i, /*is_eviction=*/false, /*is_ttl=*/false);
+        }
+    }
+    while (mgr->active_destroys > 0) {
+        (void)pthread_cond_wait(&mgr->destroy_cv, &mgr->mu);
+    }
+
+    uint32_t remaining_leases = mm_total_active_leases_locked(mgr);
+    if (remaining_leases > 0) {
+        /* Do NOT free runtimes with live active leases; allow caller to release & retry shutdown */
+        mgr->shutdown_in_progress = false;
+        pthread_cond_broadcast(&mgr->state_cv);
+        pthread_mutex_unlock(&mgr->mu);
+        return TRIPI_MM_ERR_TIMEOUT;
+    }
+
+    /* Phase 6: Stop and join off-listener destructor thread */
+    if (mgr->destructor_started && !mgr->destructor_joined) {
+        mgr->stop_destructor = true;
+        pthread_cond_broadcast(&mgr->destroy_cv);
+        pthread_mutex_unlock(&mgr->mu);
+        (void)pthread_join(mgr->destructor_thread, NULL);
+        pthread_mutex_lock(&mgr->mu);
+        mgr->destructor_joined = true;
+    }
+
+    mgr->shutdown_complete    = true;
+    mgr->shutdown_in_progress = false;
+    pthread_cond_broadcast(&mgr->state_cv);
+    pthread_mutex_unlock(&mgr->mu);
+    return TRIPI_MM_OK;
+}
+
+void tripi_model_manager_destroy(TriPiModelManager *mgr) {
+    if (!mgr) return;
+
+    (void)tripi_model_manager_shutdown(mgr, -1);
+
+    /* Ensure background threads are joined even if a caller abandoned a lease */
+    pthread_mutex_lock(&mgr->mu);
+    bool need_reaper_join = (mgr->reaper_started && !mgr->reaper_joined);
+    bool need_dest_join   = (mgr->destructor_started && !mgr->destructor_joined);
+    mgr->shutting_down   = true;
+    mgr->stop_destructor = true;
+    pthread_cond_broadcast(&mgr->reaper_cv);
+    pthread_cond_broadcast(&mgr->destroy_cv);
+    pthread_cond_broadcast(&mgr->state_cv);
+    pthread_mutex_unlock(&mgr->mu);
+
+    if (need_reaper_join) {
+        (void)pthread_join(mgr->reaper_thread, NULL);
+        mgr->reaper_joined = true;
+    }
+    if (need_dest_join) {
+        (void)pthread_join(mgr->destructor_thread, NULL);
+        mgr->destructor_joined = true;
+    }
+
+    for (size_t i = 0; i < mgr->n_entries; i++) {
+        mm_lease_set_free(&mgr->entries[i].lease_ids);
+    }
+    tripi_model_catalog_free(&mgr->catalog);
+
+    /* Destroy synchronization primitives LAST */
+    pthread_cond_destroy(&mgr->destroy_cv);
+    pthread_cond_destroy(&mgr->reaper_cv);
+    pthread_cond_destroy(&mgr->state_cv);
+    pthread_mutex_destroy(&mgr->mu);
+    free(mgr);
 }
