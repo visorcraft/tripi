@@ -494,11 +494,11 @@ int tripi_eng_init_gpu_shared(TriPiEngine *eng) {
     if (eng->info.family == TRIPI_FAMILY_MOE) {
         TriPiV2MoeCtx *prev = eng->v2_moe_ctx ? tripi_v2_moe_ctx_bind(eng->v2_moe_ctx) : NULL;
         tripi_v2_moe_set_gpu_shexp(gs->bank_submit, gs->bank_wait_add, 1, 1);
-        if (eng->v2_moe_ctx) (void)tripi_v2_moe_ctx_bind(prev == eng->v2_moe_ctx ? NULL : prev);
+        if (eng->v2_moe_ctx) (void)tripi_v2_moe_ctx_bind(prev);
     } else {
         TriPiV2Q4Ctx *prev = eng->v2_q4_ctx ? tripi_v2_q4_ctx_bind(eng->v2_q4_ctx) : NULL;
         tripi_v2_q4_set_gpu_shexp(gs->bank_submit, gs->bank_wait_add, 1, 1);
-        if (eng->v2_q4_ctx) (void)tripi_v2_q4_ctx_bind(prev == eng->v2_q4_ctx ? NULL : prev);
+        if (eng->v2_q4_ctx) (void)tripi_v2_q4_ctx_bind(prev);
     }
     gs->active = true;
     eng->info.has_gpu_shared = true;

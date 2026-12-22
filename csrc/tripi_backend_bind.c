@@ -466,7 +466,7 @@ int tripi_ctx_bind_leave(TriPiCtxBindGuard *guard) {
 
     uint64_t restore_id  = 0ULL;
     void    *restore_raw = NULL;
-    if (guard->prev_id != 0ULL && guard->prev_id != guard->target_id) {
+    if (guard->prev_id != 0ULL) {
         int pidx = ctx_live_find_locked(guard->prev_id);
         if (pidx >= 0 && g_ctx_live[pidx].handle &&
             atomic_load_explicit(&g_ctx_live[pidx].handle->state, memory_order_acquire) == TRIPI_CTX_STATE_ALIVE) {
@@ -474,9 +474,10 @@ int tripi_ctx_bind_leave(TriPiCtxBindGuard *guard) {
             restore_raw = g_ctx_live[pidx].raw_ctx;
             if (g_ctx_live[pidx].raw_bind) bind_fn = g_ctx_live[pidx].raw_bind;
         }
-    } else if (guard->prev_id == 0ULL && guard->prev_raw != NULL &&
-               guard->prev_raw != target->raw_ctx) {
-        /* Preserve an unmanaged external raw binding that existed prior to enter. */
+    } else if (guard->prev_raw != NULL &&
+               (guard->prev_raw != target->raw_ctx ||
+                atomic_load_explicit(&target->state, memory_order_acquire) == TRIPI_CTX_STATE_ALIVE)) {
+        /* Preserve an unmanaged external raw binding (including target->raw_ctx if still alive). */
         restore_raw = guard->prev_raw;
     }
 

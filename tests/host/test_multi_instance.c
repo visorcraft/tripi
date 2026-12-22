@@ -211,6 +211,30 @@ int32_t tripi_v2_moe_step(int32_t tok, int pos, float *out_h_opt, int head_r0, i
     if (out_h_opt) out_h_opt[0] = (float)h;
     return (h + 1) & 31;
 }
+static _Atomic int g_mock_gpu_head_launches = 0;
+static _Atomic int g_mock_moe_batch_argmax  = 0;
+
+static void mock_batch_gpu_head_launch(const float *h, const float *w, float eps, int M) {
+    (void)h; (void)w; (void)eps; (void)M;
+    atomic_fetch_add(&g_mock_gpu_head_launches, 1);
+}
+static void mock_batch_gpu_head_wait_fail(int M, float *gmax, int32_t *gid, float *cmax, int32_t *cid,
+                                          double *gms, double *cms) {
+    for (int i = 0; i < M; i++) { gmax[i] = -1e30f; gid[i] = -1; cmax[i] = -1e30f; cid[i] = -1; }
+    if (gms) *gms = 0.0;
+    if (cms) *cms = 0.0;
+}
+
+void tripi_v2_moe_head_batch_argmax(const float *h_rows, int M_tok, int32_t *out_ids) {
+    (void)h_rows;
+    atomic_fetch_add(&g_mock_moe_batch_argmax, 1);
+    for (int i = 0; i < M_tok; i++) out_ids[i] = (i + 7) & 31;
+}
+void tripi_v2_moe_head_batch_slice(const float *h_rows, int M_tok, int r0, int r1, float *out_vals, int32_t *out_ids) {
+    (void)h_rows; (void)r0; (void)r1;
+    for (int i = 0; i < M_tok; i++) { out_vals[i] = 1.0f; out_ids[i] = (i + 7) & 31; }
+}
+
 void tripi_v2_moe_set_gpu_shexp(TriPiGpuShexpSubmitFn submit_fn, TriPiGpuShexpWaitAddFn wait_add_fn, int min_m, int max_m) {
     (void)submit_fn; (void)wait_add_fn; (void)min_m; (void)max_m;
 }
@@ -905,6 +929,16 @@ static int test_s2_third_thread_destroy_and_explicit_ctx(const char *moe_gguf) {
         tripi_engine_info(engA, &infoA);
         CHECK(g_tls_mock_moe == engB->v2_moe_ctx,
               "tripi_engine_info(engA) must NOT overwrite current thread's binding to engB");
+        /* Calling tripi_engine_free_family_slots(engB) while engB is ALREADY bound on this
+         * thread must free engB's slots AND preserve engB's live TLS binding! */
+        int prev_b_frees = atomic_load(&engB->v2_moe_ctx->slot_frees);
+        tripi_engine_free_family_slots(engB);
+        CHECK(atomic_load(&engB->v2_moe_ctx->slot_frees) == prev_b_frees + 1,
+              "self-bound free_family_slots freed engB slots");
+        CHECK(g_tls_mock_moe == engB->v2_moe_ctx &&
+              tripi_ctx_is_bound_on_current_thread(&engB->ctx_v2_moe),
+              "self-bound free_family_slots(engB) must preserve engB binding on calling thread");
+        atomic_store(&engB->v2_moe_ctx->slot_frees, 0);
         tripi_engine_unbind_context(engB);
         CHECK(g_tls_mock_moe == NULL, "explicit unbind cleared engB");
 
@@ -1263,6 +1297,21 @@ static int test_s2_ctx_ownership_and_uaf_safety(void) {
     CHECK(tripi_ctx_handle_init(hA, TRIPI_CTX_V2_MOE, &dummyA, test_raw_bind) == 0, "init hA");
     CHECK(tripi_ctx_handle_init(hB, TRIPI_CTX_V2_MOE, &dummyB, test_raw_bind) == 0, "init hB");
 
+    /* Nested same-context scoped bind (persistent + inner enter, and nested enter/enter/leave/leave)
+     * must preserve hA's live TLS binding on leave! */
+    CHECK(tripi_ctx_bind_persistent(hA) == 0 && g_tls_test_raw == &dummyA, "persistent bind hA");
+    TriPiCtxBindGuard gA_nested1, gA_nested2;
+    CHECK(tripi_ctx_bind_enter(hA, &gA_nested1) == 0, "nested enter 1 over persistent hA");
+    CHECK(tripi_ctx_bind_enter(hA, &gA_nested2) == 0, "nested enter 2 over scoped hA");
+    CHECK(tripi_ctx_active_binds(hA) == 2 && g_tls_test_raw == &dummyA, "active_binds == 2");
+    CHECK(tripi_ctx_bind_leave(&gA_nested2) == 0, "inner leave 2");
+    CHECK(tripi_ctx_is_bound_on_current_thread(hA) && g_tls_test_raw == &dummyA,
+          "inner same-ctx leave must preserve hA binding");
+    CHECK(tripi_ctx_bind_leave(&gA_nested1) == 0, "outer leave 1");
+    CHECK(tripi_ctx_is_bound_on_current_thread(hA) && g_tls_test_raw == &dummyA,
+          "scoped same-ctx leave over persistent bind must preserve hA binding");
+    CHECK(tripi_ctx_unbind_persistent(hA) == 0 && g_tls_test_raw == NULL, "unbind persistent hA");
+
     /* Scoped enter + wrong-thread leave rejection (-EPERM) + busy destroy rejection (-EBUSY) */
     TriPiCtxBindGuard gA;
     CHECK(tripi_ctx_bind_enter(hA, &gA) == 0, "enter hA");
@@ -1305,7 +1354,7 @@ static int test_s2_ctx_ownership_and_uaf_safety(void) {
 }
 
 /* S2 Scenario (5): Timeout/fault quarantine blocks reacquisition (isolated + global E2E). */
-static int test_s2_quarantine_blocks_reacquisition(const char *dense_gguf, const char *gemma4_gguf) {
+static int test_s2_quarantine_blocks_reacquisition(const char *dense_gguf, const char *moe_gguf, const char *gemma4_gguf) {
     /* 5a. Isolated registry tests for EVERY accelerator fault domain + teardown hang */
     {
         TriPiDeviceLeaseRegistry reg;
@@ -1407,6 +1456,35 @@ static int test_s2_quarantine_blocks_reacquisition(const char *dense_gguf, const
     CHECK(cpu_ok != NULL && cpu_ok->unreserved_cpu_only,
           "CPU-only engine still succeeds after accelerator quarantine");
     tripi_engine_destroy(cpu_ok);
+
+    /* Batched GPU head argmax must bypass GPU immediately when GPU_HEAD is quarantined! */
+    {
+        TriPiEngineConfig mcfg;
+        tripi_engine_config_default(&mcfg);
+        mcfg.gguf_path       = moe_gguf;
+        mcfg.npu_policy      = TRIPI_POLICY_OFF;
+        mcfg.gpu_head_policy = TRIPI_POLICY_OFF;
+        TriPiEngine *meng = tripi_engine_create(&mcfg);
+        CHECK(meng != NULL, "create moe engine for batch GPU head quarantine test");
+        meng->gpu_head.active      = true;
+        meng->gpu_head.cpu_r0      = 0;
+        meng->gpu_head.cpu_r1      = 1;
+        meng->gpu_head.head_launch = mock_batch_gpu_head_launch;
+        meng->gpu_head.head_wait   = mock_batch_gpu_head_wait_fail;
+        atomic_store(&g_mock_gpu_head_launches, 0);
+        atomic_store(&g_mock_moe_batch_argmax, 0);
+        float h_rows[2 * 32];
+        memset(h_rows, 0, sizeof(h_rows));
+        int32_t out_ids[2] = { -1, -1 };
+        CHECK(tripi_engine_head_batch_argmax(meng, h_rows, 2, out_ids) == 0,
+              "head_batch_argmax falls back to full CPU when GPU_HEAD quarantined");
+        CHECK(atomic_load(&g_mock_gpu_head_launches) == 0,
+              "quarantined GPU_HEAD must NOT launch GPU head in head_batch_argmax");
+        CHECK(atomic_load(&g_mock_moe_batch_argmax) == 1 && out_ids[0] == 7 && out_ids[1] == 8,
+              "head_batch_argmax routed directly to full CPU batch argmax");
+        meng->gpu_head.active = false;
+        tripi_engine_destroy(meng);
+    }
     return 0;
 }
 
@@ -1444,7 +1522,7 @@ int main(void) {
     if (rc == 0) rc = test_s2_clean_teardown_and_reacquire(dense_p);
     if (rc == 0) rc = test_s2_unreserved_cpu_suppresses_overrides(moe_p, qwen35_p);
     if (rc == 0) rc = test_s2_ctx_ownership_and_uaf_safety();
-    if (rc == 0) rc = test_s2_quarantine_blocks_reacquisition(dense_p, gemma4_p);
+    if (rc == 0) rc = test_s2_quarantine_blocks_reacquisition(dense_p, moe_p, gemma4_p);
 
     (void)tripi_registry_unregister("mi-dense");
     unlink(dense_p);

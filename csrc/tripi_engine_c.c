@@ -2420,7 +2420,7 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
                                           eng->cfg.spv_dir, dr_tmax, 1, 1,
                                           eng->cfg.drafter_head_vocab, derr, sizeof(derr));
         if (eng->cix_dflash2_ctx && eng->cix_df_bind) {
-            (void)eng->cix_df_bind(prev_df == eng->cix_dflash2_ctx ? NULL : prev_df);
+            (void)eng->cix_df_bind(prev_df);
         }
         eng->info.load_timers.drafter_open_ms += (tripi_eng_now_sec() - t_dr0) * 1e3;
         if (eng->drafter) {
@@ -2498,7 +2498,7 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
                                                     1 /* Q4_g128 */, eng->cfg.drafter_head_vocab,
                                                     zerr, sizeof(zerr));
             if (eng->cix_zaya_ctx && eng->cix_zd_bind) {
-                (void)eng->cix_zd_bind(prev_zd == eng->cix_zaya_ctx ? NULL : prev_zd);
+                (void)eng->cix_zd_bind(prev_zd);
             }
             eng->info.load_timers.drafter_open_ms += (tripi_eng_now_sec() - t_zh0) * 1e3;
             if (eng->zaya_heads) {
@@ -2806,12 +2806,19 @@ void tripi_engine_destroy(TriPiEngine *eng) {
                                    "GPU head faulted prior to destroy");
     }
 
+    if (!lease_idle) {
+        fprintf(stderr,
+                "tripi_engine: warning: in-flight accelerator job failed to drain before teardown deadline (arch=%s); "
+                "skipping unsafe hardware close on quarantined devices\n",
+                eng->info.arch);
+    }
+
     if (eng->npu_runner && eng->npu_owned) {
-        tripi_npu_moe_close(eng->npu_runner);
+        if (lease_idle) tripi_npu_moe_close(eng->npu_runner);
         eng->npu_runner = NULL;
     }
     if (eng->dense27b_runner) {
-        tripi_dense27b_close(eng->dense27b_runner);
+        if (lease_idle) tripi_dense27b_close(eng->dense27b_runner);
         eng->dense27b_runner = NULL;
     }
     free(eng->gpu_head_rot_buf);
@@ -2821,8 +2828,14 @@ void tripi_engine_destroy(TriPiEngine *eng) {
     free(eng->npu_top_wts);
 
     /* S2: Do NOT persistently bind eng on the destroying thread; preserve whatever OTHER
-     * live engine may currently be bound on this thread across every teardown step. */
-    tripi_eng_free_gpu_shared(eng);
+     * live engine may currently be bound on this thread across every teardown step.
+     * Skip Vulkan shared-bank teardown when an in-flight job hung (!lease_idle). */
+    if (lease_idle) {
+        tripi_eng_free_gpu_shared(eng);
+    } else {
+        memset(&eng->gpu_shared, 0, sizeof(eng->gpu_shared));
+        eng->info.has_gpu_shared = false;
+    }
 
     /* Detach SoloSpec ONLY when this engine actually owns one, using scoped save/restore
      * BEFORE destroying eng->v2_moe_ctx so another engine's SoloSpec/TLS is untouched. */
@@ -2897,7 +2910,7 @@ void tripi_engine_destroy(TriPiEngine *eng) {
         tripi_drafter_close(eng->drafter);
         eng->drafter = NULL;
         if (eng->cix_dflash2_ctx && eng->cix_df_bind) {
-            (void)eng->cix_df_bind(prev_df == eng->cix_dflash2_ctx ? NULL : prev_df);
+            (void)eng->cix_df_bind(prev_df);
         }
         if (eng->cix_dflash2_ctx) {
             if (tripi_ctx_handle_destroy) (void)tripi_ctx_handle_destroy(&eng->ctx_cix_df);
@@ -2922,24 +2935,27 @@ void tripi_engine_destroy(TriPiEngine *eng) {
     tripi_lora_close(eng->lora);
     eng->lora = NULL;
 
-    /* Close Gemma-4 runner AFTER drafter because tripi_gemma4_close shuts down libtripi_cix */
+    /* Close Gemma-4 runner AFTER drafter because tripi_gemma4_close shuts down libtripi_cix.
+     * Skip unsafe hardware close if an in-flight accelerator job failed to drain (!lease_idle). */
     if (eng->gemma4_runner) {
-        tripi_gemma4_close(eng->gemma4_runner);
+        if (lease_idle) tripi_gemma4_close(eng->gemma4_runner);
         eng->gemma4_runner = NULL;
     }
 
     if (eng->gpu_head.active) {
-        if (eng->gpu_head.shutdown) {
-            bool do_vk_sd = true;
-            if (tripi_dev_lease_request_vk_shutdown) {
-                (void)tripi_dev_lease_request_vk_shutdown(&do_vk_sd);
+        if (lease_idle) {
+            if (eng->gpu_head.shutdown) {
+                bool do_vk_sd = true;
+                if (tripi_dev_lease_request_vk_shutdown) {
+                    (void)tripi_dev_lease_request_vk_shutdown(&do_vk_sd);
+                }
+                if (do_vk_sd) {
+                    eng->gpu_head.shutdown();
+                    if (tripi_dev_lease_finish_vk_shutdown) tripi_dev_lease_finish_vk_shutdown();
+                }
             }
-            if (do_vk_sd) {
-                eng->gpu_head.shutdown();
-                if (tripi_dev_lease_finish_vk_shutdown) tripi_dev_lease_finish_vk_shutdown();
-            }
+            if (eng->gpu_head.dl) dlclose(eng->gpu_head.dl);
         }
-        if (eng->gpu_head.dl) dlclose(eng->gpu_head.dl);
         memset(&eng->gpu_head, 0, sizeof(eng->gpu_head));
     }
 
@@ -3058,7 +3074,7 @@ void tripi_engine_free_family_slots(TriPiEngine *eng) {
             } else {
                 TriPiV2MoeCtx *prev = tripi_v2_moe_ctx_bind(eng->v2_moe_ctx);
                 tripi_v2_moe_slot_free_all();
-                (void)tripi_v2_moe_ctx_bind(prev == eng->v2_moe_ctx ? NULL : prev);
+                (void)tripi_v2_moe_ctx_bind(prev);
             }
         } else {
             tripi_v2_moe_slot_free_all();
@@ -3074,7 +3090,7 @@ void tripi_engine_free_family_slots(TriPiEngine *eng) {
             } else {
                 TriPiV2Q4Ctx *prev = tripi_v2_q4_ctx_bind(eng->v2_q4_ctx);
                 tripi_v2_q4_slot_free_all();
-                (void)tripi_v2_q4_ctx_bind(prev == eng->v2_q4_ctx ? NULL : prev);
+                (void)tripi_v2_q4_ctx_bind(prev);
             }
         } else {
             tripi_v2_q4_slot_free_all();
@@ -3892,7 +3908,7 @@ int tripi_engine_head_batch_argmax(TriPiEngine *eng, const float *h_rows, int M_
         return tripi_gemma4_head_batch_argmax(eng->gemma4_runner, h_rows, M_tok, out_ids);
     }
     if (eng->info.family == TRIPI_FAMILY_MOE) {
-        if (eng->gpu_head.active) {
+        if (eng_gpu_head_enabled_for(eng, TRIPI_PHASE_DECODE)) {
             const int H = eng->info.H;
             int done = 0;
             while (done < M_tok) {
@@ -4038,7 +4054,7 @@ int tripi_engine_batch_forward(TriPiEngine *eng, int B, const int *slot_ids, con
         if (lens[b] <= 0) return -1;
         total_n += lens[b];
     }
-    const bool use_gpu_head = (out_argmax_opt != NULL && eng->gpu_head.active);
+    const bool use_gpu_head = (out_argmax_opt != NULL && eng_gpu_head_enabled_for(eng, TRIPI_PHASE_DECODE));
     float *h_tmp = NULL;
     float *h_dst = out_h_final_opt;
     if (use_gpu_head && !h_dst) {

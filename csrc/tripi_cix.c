@@ -858,8 +858,9 @@ typedef void (*CixFaultNotifyFn)(uint32_t dom_mask, int reason, const char *deta
 #define CIX_DEV_GPU_AUX_BIT    (1u << 6)
 #define CIX_DEV_GPU_ALL_BITS   (CIX_DEV_GPU_HEAD_BIT | CIX_DEV_GPU_SHARED_BIT | \
                                 CIX_DEV_GPU_CHAIN_BIT | CIX_DEV_GPU_AUX_BIT)
-#define CIX_FAULT_GPU_CHAIN_TO 1
-#define CIX_FAULT_GPU_HEAD_TO  2
+#define CIX_FAULT_GPU_CHAIN_TO  1
+#define CIX_FAULT_GPU_HEAD_TO   2
+#define CIX_FAULT_GPU_SHARED_TO 3
 
 static volatile uint32_t  g_cix_fault_mask = 0u;
 static volatile uintptr_t g_cix_fault_cb   = 0u;
@@ -1041,6 +1042,12 @@ static TriPiVkStatus mk_vpipe(const char *spv_path, int n_bind, VBuf **arr, uint
 }
 
 static int ensure_vk_init(void) {
+    if (__atomic_load_n(&g_cix_fault_mask, __ATOMIC_ACQUIRE) != 0u) {
+        fprintf(stderr,
+                "[tripi_cix] refusing Vulkan init: GPU is quarantined after prior timeout/fault (mask=0x%x)\n",
+                (unsigned)__atomic_load_n(&g_cix_fault_mask, __ATOMIC_ACQUIRE));
+        return -1;
+    }
     if (S.vk_ready) return 0;
     VkApplicationInfo app = { .sType=VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion=VK_API_VERSION_1_3 };
     VkInstanceCreateInfo ici = { .sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo=&app };
@@ -6648,9 +6655,7 @@ double tripi_bench_gemm(const uint8_t *w_packed, int fmt, int N, int K, int M,
 }
 
 #include "tripi_dflash2.inc"
-
-static int  tripi_gpu_shared_bank_begin_shutdown(void);
-static void tripi_gpu_shared_bank_end_shutdown(void);
+#include "tripi_gpu_v4.inc"
 
 void tripi_shutdown(void) {
     /* P0-2: Atomically check-and-defer under g_shb_mu so no TOCTOU race can lose
@@ -6718,13 +6723,23 @@ void tripi_shutdown(void) {
         free(S.mf_k_loc); free(S.mf_v_loc); free(S.mf_k_glo); free(S.mf_v_glo);
     }
     if (S.vk_ready) {
+        pthread_mutex_lock(&g_shb_mu);
+        int shb_faulted = G_SHB.faulted;
+        pthread_mutex_unlock(&g_shb_mu);
+        int v4_faulted = shb_faulted || G_ATTN.faulted || G_SH.faulted || G_ANIMA_ATTN.faulted;
+        if (v4_faulted) {
+            cix_record_gpu_fault(CIX_DEV_GPU_ALL_BITS, CIX_FAULT_GPU_SHARED_TO,
+                                 "tripi_gpu_v4 subsystem faulted prior to shutdown");
+        }
         int gpu_wedged = __atomic_load_n(&S.gc_faulted, __ATOMIC_ACQUIRE) ||
                          __atomic_load_n(&S.gpu_head_faulted, __ATOMIC_ACQUIRE) ||
+                         v4_faulted ||
                          (__atomic_load_n(&g_cix_fault_mask, __ATOMIC_ACQUIRE) != 0u);
         if (gpu_wedged) {
             /* S2 safety: never call vkDeviceWaitIdle() or free potentially live GPU buffers
-             * after a GPU timeout/fault. Keep g_cix_fault_mask permanently latched so no
-             * subsequent engine can reacquire uncertain hardware resources. */
+             * after a GPU timeout/fault (including tripi_gpu_v4 shared/attn/anima faults).
+             * Keep g_cix_fault_mask permanently latched so no subsequent engine can reacquire
+             * uncertain hardware resources. */
             fprintf(stderr,
                     "[tripi_cix] skipping Vulkan teardown while GPU is quarantined (fault_mask=0x%x)\n",
                     (unsigned)__atomic_load_n(&g_cix_fault_mask, __ATOMIC_ACQUIRE));
@@ -6782,5 +6797,3 @@ void tripi_shutdown(void) {
     pthread_mutex_unlock(&g_cix_pool_mu);
     tripi_gpu_shared_bank_end_shutdown();
 }
-
-#include "tripi_gpu_v4.inc"
