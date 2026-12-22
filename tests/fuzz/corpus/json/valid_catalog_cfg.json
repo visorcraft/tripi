@@ -1,0 +1,1 @@
+{"ram_budget_bytes":9007199254740993,"models":[{"id":"qwen","resident_bytes":4096,"ttl_s":300,"preload":false}]}

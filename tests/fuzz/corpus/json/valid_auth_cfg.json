@@ -1,0 +1,1 @@
+{"enabled": true, "limit": 100, "keys": [{"id": "team-a", "resident_bytes": 1024, "ttl_s": 300, "preload": true}]}

@@ -5,6 +5,8 @@
 #include "tripi_json.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -18,7 +20,18 @@ typedef struct {
     size_t      len;
     size_t      pos;
     int         depth;
+    unsigned    flags;
+    char       *err_buf;
+    size_t      err_cap;
 } Parser;
+
+static void parser_set_err(Parser *p, const char *fmt, ...) {
+    if (!p || !p->err_buf || p->err_cap == 0 || p->err_buf[0] != '\0') return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(p->err_buf, p->err_cap, fmt, ap);
+    va_end(ap);
+}
 
 static void skip_ws(Parser *p) {
     while (p->pos < p->len) {
@@ -89,24 +102,85 @@ static void sb_append_utf8(TriPiJsonBuf *jb, uint32_t cp) {
     }
 }
 
-static int parse_raw_string(Parser *p, char **out_s, size_t *out_len) {
-    if (p->pos >= p->len || p->s[p->pos] != '"') return -1;
+static bool valid_utf8_bytes(const char *s, size_t len) {
+    const unsigned char *b = (const unsigned char *)s;
+    size_t i = 0;
+    while (i < len) {
+        unsigned char c0 = b[i];
+        if (c0 < 0x80u) {
+            i++;
+        } else if ((c0 & 0xE0u) == 0xC0u) {
+            if (i + 1 >= len || (b[i + 1] & 0xC0u) != 0x80u) return false;
+            uint32_t cp = ((uint32_t)(c0 & 0x1Fu) << 6) | (uint32_t)(b[i + 1] & 0x3Fu);
+            if (cp < 0x80u) return false;
+            i += 2;
+        } else if ((c0 & 0xF0u) == 0xE0u) {
+            if (i + 2 >= len || (b[i + 1] & 0xC0u) != 0x80u || (b[i + 2] & 0xC0u) != 0x80u) return false;
+            uint32_t cp = ((uint32_t)(c0 & 0x0Fu) << 12) |
+                          ((uint32_t)(b[i + 1] & 0x3Fu) << 6) |
+                          (uint32_t)(b[i + 2] & 0x3Fu);
+            if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) return false;
+            i += 3;
+        } else if ((c0 & 0xF8u) == 0xF0u) {
+            if (i + 3 >= len || (b[i + 1] & 0xC0u) != 0x80u ||
+                (b[i + 2] & 0xC0u) != 0x80u || (b[i + 3] & 0xC0u) != 0x80u) return false;
+            uint32_t cp = ((uint32_t)(c0 & 0x07u) << 18) |
+                          ((uint32_t)(b[i + 1] & 0x3Fu) << 12) |
+                          ((uint32_t)(b[i + 2] & 0x3Fu) << 6) |
+                          (uint32_t)(b[i + 3] & 0x3Fu);
+            if (cp < 0x10000u || cp > 0x10FFFFu) return false;
+            i += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int parse_raw_string(Parser *p, char **out_s, size_t *out_len, bool reject_nul) {
+    if (p->pos >= p->len || p->s[p->pos] != '"') {
+        parser_set_err(p, "expected '\"' to start JSON string");
+        return -1;
+    }
     p->pos++;
     TriPiJsonBuf jb;
     tripi_jb_init(&jb, 64);
+    if (!jb.buf) {
+        parser_set_err(p, "OOM allocating JSON string buffer");
+        return -1;
+    }
     while (p->pos < p->len) {
         char c = p->s[p->pos++];
         if (c == '"') {
-            *out_s = jb.buf ? jb.buf : strdup("");
+            if (!jb.buf) {
+                parser_set_err(p, "OOM growing JSON string buffer");
+                return -1;
+            }
+            if (reject_nul && memchr(jb.buf, '\0', jb.len) != NULL) {
+                tripi_jb_free(&jb);
+                parser_set_err(p, "embedded NUL byte not allowed in JSON string");
+                return -1;
+            }
+            if ((p->flags & TRIPI_JSON_PARSE_STRICT_UTF8) && !valid_utf8_bytes(jb.buf, jb.len)) {
+                tripi_jb_free(&jb);
+                parser_set_err(p, "invalid UTF-8 sequence in JSON string");
+                return -1;
+            }
+            *out_s = jb.buf;
             if (out_len) *out_len = jb.len;
             return 0;
         }
         if ((unsigned char)c < 0x20) {
             tripi_jb_free(&jb);
+            parser_set_err(p, "unescaped control character in JSON string");
             return -1;
         }
         if (c == '\\') {
-            if (p->pos >= p->len) { tripi_jb_free(&jb); return -1; }
+            if (p->pos >= p->len) {
+                tripi_jb_free(&jb);
+                parser_set_err(p, "unterminated escape sequence in JSON string");
+                return -1;
+            }
             char e = p->s[p->pos++];
             switch (e) {
                 case '"':  tripi_jb_putc(&jb, '"');  break;
@@ -118,37 +192,131 @@ static int parse_raw_string(Parser *p, char **out_s, size_t *out_len) {
                 case 'r':  tripi_jb_putc(&jb, '\r'); break;
                 case 't':  tripi_jb_putc(&jb, '\t'); break;
                 case 'u': {
-                    if (p->pos + 4 > p->len) { tripi_jb_free(&jb); return -1; }
+                    if (p->pos + 4 > p->len) {
+                        tripi_jb_free(&jb);
+                        parser_set_err(p, "truncated \\uXXXX escape");
+                        return -1;
+                    }
                     uint32_t cp = 0;
-                    if (parse_hex4(p->s + p->pos, &cp) != 0) { tripi_jb_free(&jb); return -1; }
+                    if (parse_hex4(p->s + p->pos, &cp) != 0) {
+                        tripi_jb_free(&jb);
+                        parser_set_err(p, "invalid hex digits in \\uXXXX escape");
+                        return -1;
+                    }
                     p->pos += 4;
-                    if (cp >= 0xD800 && cp <= 0xDBFF &&
-                        p->pos + 6 <= p->len && p->s[p->pos] == '\\' && p->s[p->pos + 1] == 'u') {
-                        uint32_t lo = 0;
-                        if (parse_hex4(p->s + p->pos + 2, &lo) == 0 && lo >= 0xDC00 && lo <= 0xDFFF) {
-                            p->pos += 6;
-                            cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                    if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                        bool paired = false;
+                        if (p->pos + 6 <= p->len && p->s[p->pos] == '\\' && p->s[p->pos + 1] == 'u') {
+                            uint32_t lo = 0;
+                            if (parse_hex4(p->s + p->pos + 2, &lo) == 0 && lo >= 0xDC00u && lo <= 0xDFFFu) {
+                                p->pos += 6;
+                                cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                                paired = true;
+                            }
                         }
+                        if (!paired && (p->flags & TRIPI_JSON_PARSE_STRICT_UTF8)) {
+                            tripi_jb_free(&jb);
+                            parser_set_err(p, "unpaired high UTF-16 surrogate in JSON string");
+                            return -1;
+                        }
+                    } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                        if (p->flags & TRIPI_JSON_PARSE_STRICT_UTF8) {
+                            tripi_jb_free(&jb);
+                            parser_set_err(p, "unpaired low UTF-16 surrogate in JSON string");
+                            return -1;
+                        }
+                    }
+                    if (cp == 0u && reject_nul) {
+                        tripi_jb_free(&jb);
+                        parser_set_err(p, "embedded NUL (\\u0000) not allowed in JSON string");
+                        return -1;
                     }
                     sb_append_utf8(&jb, cp);
                     break;
                 }
                 default:
                     tripi_jb_free(&jb);
+                    parser_set_err(p, "invalid escape character '\\%c' in JSON string", e);
                     return -1;
             }
         } else {
             tripi_jb_putc(&jb, c);
         }
+        if (!jb.buf) {
+            parser_set_err(p, "OOM growing JSON string buffer");
+            return -1;
+        }
     }
     tripi_jb_free(&jb);
+    parser_set_err(p, "unterminated JSON string");
     return -1;
+}
+
+static uint64_t json_fnv1a(const char *s, size_t n) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint8_t)s[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+typedef struct {
+    size_t *slots; /* 1-based index into obj->v.obj.keys, 0 = empty */
+    size_t  cap;   /* power of 2 */
+} KeySet;
+
+static int keyset_rebuild(KeySet *ks, char *const *keys, size_t count, size_t min_cap) {
+    size_t cap = 32;
+    while (cap < min_cap) {
+        if (cap > SIZE_MAX / 2u) return -1;
+        cap <<= 1;
+    }
+    if (cap > SIZE_MAX / sizeof(size_t)) return -1;
+    size_t *slots = (size_t *)calloc(cap, sizeof(size_t));
+    if (!slots) return -1;
+    size_t mask = cap - 1;
+    for (size_t i = 0; i < count; i++) {
+        size_t sl = (size_t)json_fnv1a(keys[i], strlen(keys[i])) & mask;
+        while (slots[sl] != 0) sl = (sl + 1) & mask;
+        slots[sl] = i + 1;
+    }
+    free(ks->slots);
+    ks->slots = slots;
+    ks->cap   = cap;
+    return 0;
+}
+
+static int keyset_check_and_insert(KeySet *ks, char *const *keys, size_t cur_len,
+                                   const char *key, size_t klen) {
+    if (cur_len < 16 && !ks->slots) {
+        for (size_t i = 0; i < cur_len; i++) {
+            if (strcmp(keys[i], key) == 0) return 1; /* duplicate */
+        }
+        return 0;
+    }
+    if (!ks->slots || (cur_len + 1) * 2 >= ks->cap) {
+        size_t want = (cur_len + 1) * 4;
+        if (want < 64) want = 64;
+        if (keyset_rebuild(ks, keys, cur_len, want) != 0) return -1;
+    }
+    size_t mask = ks->cap - 1;
+    size_t sl = (size_t)json_fnv1a(key, klen) & mask;
+    while (ks->slots[sl] != 0) {
+        if (strcmp(keys[ks->slots[sl] - 1], key) == 0) return 1; /* duplicate */
+        sl = (sl + 1) & mask;
+    }
+    ks->slots[sl] = cur_len + 1;
+    return 0;
 }
 
 static TriPiJson *parse_value(Parser *p);
 
 static TriPiJson *parse_array(Parser *p) {
-    if (p->depth >= JSON_MAX_DEPTH) return NULL;
+    if (p->depth >= JSON_MAX_DEPTH) {
+        parser_set_err(p, "maximum JSON nesting depth (%d) exceeded", JSON_MAX_DEPTH);
+        return NULL;
+    }
     p->depth++;
     p->pos++; /* skip '[' */
     TriPiJson *arr = new_node(TRIPI_JSON_ARRAY);
@@ -163,6 +331,9 @@ static TriPiJson *parse_array(Parser *p) {
         TriPiJson *item = parse_value(p);
         if (!item) { tripi_json_free(arr); p->depth--; return NULL; }
         if (arr->v.arr.len >= arr->v.arr.cap) {
+            if (arr->v.arr.cap > SIZE_MAX / (2u * sizeof(TriPiJson *))) {
+                tripi_json_free(item); tripi_json_free(arr); p->depth--; return NULL;
+            }
             size_t ncap = arr->v.arr.cap ? arr->v.arr.cap * 2 : 8;
             TriPiJson **ni = (TriPiJson **)realloc(arr->v.arr.items, ncap * sizeof(TriPiJson *));
             if (!ni) { tripi_json_free(item); tripi_json_free(arr); p->depth--; return NULL; }
@@ -181,19 +352,25 @@ static TriPiJson *parse_array(Parser *p) {
             p->depth--;
             return arr;
         }
+        parser_set_err(p, "expected ',' or ']' in JSON array");
         break;
     }
+    parser_set_err(p, "unterminated JSON array");
     tripi_json_free(arr);
     p->depth--;
     return NULL;
 }
 
 static TriPiJson *parse_object(Parser *p) {
-    if (p->depth >= JSON_MAX_DEPTH) return NULL;
+    if (p->depth >= JSON_MAX_DEPTH) {
+        parser_set_err(p, "maximum JSON nesting depth (%d) exceeded", JSON_MAX_DEPTH);
+        return NULL;
+    }
     p->depth++;
     p->pos++; /* skip '{' */
     TriPiJson *obj = new_node(TRIPI_JSON_OBJECT);
     if (!obj) { p->depth--; return NULL; }
+    KeySet ks = { NULL, 0 };
     skip_ws(p);
     if (p->pos < p->len && p->s[p->pos] == '}') {
         p->pos++;
@@ -204,20 +381,55 @@ static TriPiJson *parse_object(Parser *p) {
         skip_ws(p);
         char *key = NULL;
         size_t klen = 0;
-        if (parse_raw_string(p, &key, &klen) != 0) { tripi_json_free(obj); p->depth--; return NULL; }
+        /* Always reject embedded NUL bytes inside JSON object keys at parse time
+         * before key length is discarded (obj.keys stores NUL-terminated C strings). */
+        if (parse_raw_string(p, &key, &klen, true) != 0) {
+            free(ks.slots);
+            tripi_json_free(obj);
+            p->depth--;
+            return NULL;
+        }
+        if (p->flags & TRIPI_JSON_PARSE_STRICT_KEYS) {
+            int dup_rc = keyset_check_and_insert(&ks, obj->v.obj.keys, obj->v.obj.len, key, klen);
+            if (dup_rc != 0) {
+                if (dup_rc > 0) parser_set_err(p, "duplicate JSON object key '%s'", key);
+                else parser_set_err(p, "OOM checking duplicate JSON keys");
+                free(key);
+                free(ks.slots);
+                tripi_json_free(obj);
+                p->depth--;
+                return NULL;
+            }
+        }
         skip_ws(p);
-        if (p->pos >= p->len || p->s[p->pos] != ':') { free(key); tripi_json_free(obj); p->depth--; return NULL; }
+        if (p->pos >= p->len || p->s[p->pos] != ':') {
+            parser_set_err(p, "expected ':' after JSON object key '%s'", key);
+            free(key);
+            free(ks.slots);
+            tripi_json_free(obj);
+            p->depth--;
+            return NULL;
+        }
         p->pos++;
         TriPiJson *val = parse_value(p);
-        if (!val) { free(key); tripi_json_free(obj); p->depth--; return NULL; }
+        if (!val) {
+            free(key);
+            free(ks.slots);
+            tripi_json_free(obj);
+            p->depth--;
+            return NULL;
+        }
         if (obj->v.obj.len >= obj->v.obj.cap) {
+            if (obj->v.obj.cap > SIZE_MAX / (2u * sizeof(char *))) {
+                free(key); tripi_json_free(val); free(ks.slots); tripi_json_free(obj); p->depth--; return NULL;
+            }
             size_t ncap = obj->v.obj.cap ? obj->v.obj.cap * 2 : 8;
             char **nk = (char **)realloc(obj->v.obj.keys, ncap * sizeof(char *));
             TriPiJson **nv = (TriPiJson **)realloc(obj->v.obj.vals, ncap * sizeof(TriPiJson *));
             if (!nk || !nv) {
                 if (nk) obj->v.obj.keys = nk;
                 if (nv) obj->v.obj.vals = nv;
-                free(key); tripi_json_free(val); tripi_json_free(obj); p->depth--; return NULL;
+                free(key); tripi_json_free(val); free(ks.slots); tripi_json_free(obj); p->depth--; return NULL;
             }
             obj->v.obj.keys = nk;
             obj->v.obj.vals = nv;
@@ -233,11 +445,15 @@ static TriPiJson *parse_object(Parser *p) {
         }
         if (p->pos < p->len && p->s[p->pos] == '}') {
             p->pos++;
+            free(ks.slots);
             p->depth--;
             return obj;
         }
+        parser_set_err(p, "expected ',' or '}' in JSON object");
         break;
     }
+    parser_set_err(p, "unterminated JSON object");
+    free(ks.slots);
     tripi_json_free(obj);
     p->depth--;
     return NULL;
@@ -245,43 +461,131 @@ static TriPiJson *parse_object(Parser *p) {
 
 static TriPiJson *parse_number(Parser *p) {
     size_t start = p->pos;
-    if (p->pos < p->len && p->s[p->pos] == '-') p->pos++;
-    if (p->pos >= p->len || !isdigit((unsigned char)p->s[p->pos])) return NULL;
-    while (p->pos < p->len && isdigit((unsigned char)p->s[p->pos])) p->pos++;
-    if (p->pos < p->len && p->s[p->pos] == '.') {
+    uint32_t flags = 0;
+    bool neg = false;
+    if (p->pos < p->len && p->s[p->pos] == '-') {
+        neg = true;
+        flags |= TRIPI_JSON_NUM_NEGATIVE;
         p->pos++;
-        if (p->pos >= p->len || !isdigit((unsigned char)p->s[p->pos])) return NULL;
+    }
+    if (p->pos >= p->len || !isdigit((unsigned char)p->s[p->pos])) {
+        parser_set_err(p, "invalid JSON number");
+        return NULL;
+    }
+    size_t int_start = p->pos;
+    while (p->pos < p->len && isdigit((unsigned char)p->s[p->pos])) p->pos++;
+    size_t int_end = p->pos;
+    if (int_end - int_start > 1u && p->s[int_start] == '0') {
+        flags |= TRIPI_JSON_NUM_LEAD_ZERO;
+        if (p->flags & TRIPI_JSON_PARSE_STRICT_NUMBERS) {
+            parser_set_err(p, "leading zeros are not allowed in JSON numbers");
+            return NULL;
+        }
+    }
+    if (p->pos < p->len && p->s[p->pos] == '.') {
+        flags |= TRIPI_JSON_NUM_HAS_FRAC;
+        p->pos++;
+        if (p->pos >= p->len || !isdigit((unsigned char)p->s[p->pos])) {
+            parser_set_err(p, "invalid fractional JSON number");
+            return NULL;
+        }
         while (p->pos < p->len && isdigit((unsigned char)p->s[p->pos])) p->pos++;
     }
     if (p->pos < p->len && (p->s[p->pos] == 'e' || p->s[p->pos] == 'E')) {
+        flags |= TRIPI_JSON_NUM_HAS_EXP;
         p->pos++;
         if (p->pos < p->len && (p->s[p->pos] == '+' || p->s[p->pos] == '-')) p->pos++;
-        if (p->pos >= p->len || !isdigit((unsigned char)p->s[p->pos])) return NULL;
+        if (p->pos >= p->len || !isdigit((unsigned char)p->s[p->pos])) {
+            parser_set_err(p, "invalid exponent in JSON number");
+            return NULL;
+        }
         while (p->pos < p->len && isdigit((unsigned char)p->s[p->pos])) p->pos++;
     }
     size_t n = p->pos - start;
     char tmp[128];
-    if (n >= sizeof(tmp)) return NULL;
+    if (n >= sizeof(tmp)) {
+        parser_set_err(p, "JSON number lexeme too long");
+        return NULL;
+    }
     memcpy(tmp, p->s + start, n);
     tmp[n] = '\0';
+    errno = 0;
     char *endp = NULL;
     double val = strtod(tmp, &endp);
-    if (endp != tmp + n) return NULL;
+    if (endp != tmp + n) {
+        parser_set_err(p, "malformed JSON number");
+        return NULL;
+    }
+    if (!isfinite(val)) {
+        flags |= TRIPI_JSON_NUM_F64_OVERFLOW;
+        if (p->flags & TRIPI_JSON_PARSE_STRICT_NUMBERS) {
+            parser_set_err(p, "JSON number overflows finite double range");
+            return NULL;
+        }
+    }
+
+    int64_t  exact_i64 = 0;
+    uint64_t exact_u64 = 0;
+    if ((flags & (TRIPI_JSON_NUM_HAS_FRAC | TRIPI_JSON_NUM_HAS_EXP | TRIPI_JSON_NUM_LEAD_ZERO)) == 0u) {
+        uint64_t mag = 0;
+        bool ovf = false;
+        for (size_t i = int_start; i < int_end; i++) {
+            uint64_t d = (uint64_t)(p->s[i] - '0');
+            if (mag > (UINT64_MAX - d) / 10ULL) {
+                ovf = true;
+                break;
+            }
+            mag = mag * 10ULL + d;
+        }
+        if (ovf) {
+            flags |= TRIPI_JSON_NUM_INT_OVERFLOW;
+        } else if (neg) {
+            const uint64_t max_neg_mag = (uint64_t)INT64_MAX + 1ULL;
+            if (mag == 0ULL) {
+                flags |= TRIPI_JSON_NUM_HAS_INT64;
+                exact_i64 = 0;
+            } else if (mag < max_neg_mag) {
+                flags |= TRIPI_JSON_NUM_HAS_INT64;
+                exact_i64 = -(int64_t)mag;
+            } else if (mag == max_neg_mag) {
+                flags |= TRIPI_JSON_NUM_HAS_INT64;
+                exact_i64 = INT64_MIN;
+            } else {
+                flags |= TRIPI_JSON_NUM_INT_OVERFLOW;
+            }
+        } else {
+            flags |= TRIPI_JSON_NUM_HAS_UINT64;
+            exact_u64 = mag;
+            if (mag <= (uint64_t)INT64_MAX) {
+                flags |= TRIPI_JSON_NUM_HAS_INT64;
+                exact_i64 = (int64_t)mag;
+            }
+        }
+    }
+
     TriPiJson *j = new_node(TRIPI_JSON_NUMBER);
-    if (j) j->v.num = val;
+    if (!j) return NULL;
+    j->v.num         = val;
+    j->num_flags     = flags;
+    j->num_exact.i64 = exact_i64;
+    j->num_exact.u64 = exact_u64;
     return j;
 }
 
 static TriPiJson *parse_value(Parser *p) {
     skip_ws(p);
-    if (p->pos >= p->len) return NULL;
+    if (p->pos >= p->len) {
+        parser_set_err(p, "unexpected end of JSON input");
+        return NULL;
+    }
     char c = p->s[p->pos];
     if (c == '{') return parse_object(p);
     if (c == '[') return parse_array(p);
     if (c == '"') {
         char *s = NULL;
         size_t sl = 0;
-        if (parse_raw_string(p, &s, &sl) != 0) return NULL;
+        bool reject_nul = (p->flags & TRIPI_JSON_PARSE_NO_STRING_NUL) != 0u;
+        if (parse_raw_string(p, &s, &sl, reject_nul) != 0) return NULL;
         TriPiJson *j = new_node(TRIPI_JSON_STRING);
         if (!j) { free(s); return NULL; }
         j->v.str.s = s;
@@ -305,23 +609,35 @@ static TriPiJson *parse_value(Parser *p) {
         p->pos += 4;
         return new_node(TRIPI_JSON_NULL);
     }
+    parser_set_err(p, "unexpected token at offset %zu", p->pos);
     return NULL;
 }
 
-TriPiJson *tripi_json_parse(const char *src, size_t len) {
-    if (!src) return NULL;
-    Parser p = { src, len, 0, 0 };
+TriPiJson *tripi_json_parse_ex(const char *src, size_t len, unsigned flags,
+                               char *err_buf, size_t err_cap) {
+    if (err_buf && err_cap > 0) err_buf[0] = '\0';
+    if (!src) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "null JSON input");
+        return NULL;
+    }
+    Parser p = { src, len, 0, 0, flags, err_buf, err_cap };
     TriPiJson *j = parse_value(&p);
     if (!j) return NULL;
     skip_ws(&p);
     if (p.pos != p.len) {
+        parser_set_err(&p, "trailing data after JSON value at offset %zu", p.pos);
         tripi_json_free(j);
         return NULL;
     }
     return j;
 }
 
+TriPiJson *tripi_json_parse(const char *src, size_t len) {
+    return tripi_json_parse_ex(src, len, 0u, NULL, 0);
+}
+
 TriPiJson *tripi_json_parse_file(const char *path) {
+    if (!path) return NULL;
     FILE *fp = fopen(path, "rb");
     if (!fp) return NULL;
     if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return NULL; }
@@ -331,7 +647,12 @@ TriPiJson *tripi_json_parse_file(const char *path) {
     char *buf = (char *)malloc((size_t)sz + 1);
     if (!buf) { fclose(fp); return NULL; }
     size_t got = fread(buf, 1, (size_t)sz, fp);
+    int io_err = ferror(fp);
     fclose(fp);
+    if (io_err || got != (size_t)sz) {
+        free(buf);
+        return NULL;
+    }
     buf[got] = '\0';
     TriPiJson *j = tripi_json_parse(buf, got);
     free(buf);
@@ -358,7 +679,12 @@ double tripi_json_get_num(const TriPiJson *obj, const char *key, double def) {
 
 int64_t tripi_json_get_i64(const TriPiJson *obj, const char *key, int64_t def) {
     const TriPiJson *v = tripi_json_get(obj, key);
-    return (v && v->type == TRIPI_JSON_NUMBER) ? (int64_t)llround(v->v.num) : def;
+    if (!v || v->type != TRIPI_JSON_NUMBER) return def;
+    if (v->num_flags & TRIPI_JSON_NUM_HAS_INT64) return v->num_exact.i64;
+    if (!isfinite(v->v.num)) return def;
+    if (v->v.num >= 9223372036854774784.0) return INT64_MAX;
+    if (v->v.num <= -9223372036854775808.0) return INT64_MIN;
+    return (int64_t)llround(v->v.num);
 }
 
 bool tripi_json_get_bool(const TriPiJson *obj, const char *key, bool def) {
@@ -475,6 +801,7 @@ void tripi_jb_printf(TriPiJsonBuf *jb, const char *fmt, ...) {
 }
 
 void tripi_jb_str(TriPiJsonBuf *jb, const char *s, size_t n) {
+    if (!jb || (!s && n > 0)) return;
     tripi_jb_putc(jb, '"');
     for (size_t i = 0; i < n; i++) {
         unsigned char c = (unsigned char)s[i];
@@ -517,15 +844,21 @@ static void jb_json_rec(TriPiJsonBuf *jb, const TriPiJson *j, int depth) {
             else        tripi_jb_raw(jb, "false", 5);
             break;
         case TRIPI_JSON_NUMBER: {
-            double d = j->v.num;
-            if (!isfinite(d)) {
-                tripi_jb_raw(jb, "null", 4);
-            } else if (d == 0.0) {
-                tripi_jb_putc(jb, '0');
-            } else if (trunc(d) == d && fabs(d) < 9007199254740992.0) {
-                tripi_jb_printf(jb, "%lld", (long long)d);
+            if (j->num_flags & TRIPI_JSON_NUM_HAS_INT64) {
+                tripi_jb_printf(jb, "%lld", (long long)j->num_exact.i64);
+            } else if (j->num_flags & TRIPI_JSON_NUM_HAS_UINT64) {
+                tripi_jb_printf(jb, "%llu", (unsigned long long)j->num_exact.u64);
             } else {
-                tripi_jb_printf(jb, "%.15g", d);
+                double d = j->v.num;
+                if (!isfinite(d)) {
+                    tripi_jb_raw(jb, "null", 4);
+                } else if (d == 0.0) {
+                    tripi_jb_putc(jb, '0');
+                } else if (trunc(d) == d && fabs(d) < 9007199254740992.0) {
+                    tripi_jb_printf(jb, "%lld", (long long)d);
+                } else {
+                    tripi_jb_printf(jb, "%.15g", d);
+                }
             }
             break;
         }
