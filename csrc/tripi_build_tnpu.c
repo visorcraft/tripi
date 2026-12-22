@@ -1464,7 +1464,7 @@ static int g4_emit_layer_ops(
         };
         if (tripi_v3_bundle_chain_add_cl(b, gk->iid_un_q[hi], 12, a_uq, 4, 3, NULL, NULL) < 0) return -1;
 
-        TriPiV3Arg a_pt[9] = {
+        TriPiV3Arg a_pt[10] = {
             tripi_v3_arg_buf((uint32_t)bid_ga_part, 0),
             tripi_v3_arg_buf((uint32_t)bid_q_rows, 0),
             tripi_v3_arg_buf((uint32_t)bid_kv_k_src, 0),
@@ -1473,9 +1473,10 @@ static int g4_emit_layer_ops(
             tripi_v3_arg_buf((uint32_t)bid_cs, 0),
             tripi_v3_arg_buf((uint32_t)bid_posb, 0),
             tripi_v3_arg_buf((uint32_t)gk->bid_d_part[hi], 0),
+            tripi_v3_arg_u32((uint32_t)ly->kv_src),
             tripi_v3_arg_u32(0),
         };
-        if (tripi_v3_bundle_chain_add_cl(b, gk->iid_part[hi], 12, a_pt, 9, 8, NULL, NULL) < 0) return -1;
+        if (tripi_v3_bundle_chain_add_cl(b, gk->iid_part[hi], 12, a_pt, 10, 9, NULL, NULL) < 0) return -1;
 
         TriPiV3Arg a_cb[4] = {
             tripi_v3_arg_buf((uint32_t)bid_o_rows, 0),
@@ -2235,7 +2236,7 @@ static int build_gemma4_tnpu(const char *cache_dir, const char *gguf_override,
     int32_t bid_x2      = tripi_v3_bundle_add_buf(b, row_h_bytes, TRIPI_V3_MM_REUSE, 0, NULL, 0);
     int32_t bid_ple_in  = tripi_v3_bundle_add_buf(b, (uint64_t)NL * PLE_ROWS * PLE * 4ULL, TRIPI_V3_MM_REUSE, 0, NULL, 0);
     int32_t bid_ple_tok = tripi_v3_bundle_add_buf(b, (uint64_t)PLE_ROWS * NL * PLE * 4ULL, TRIPI_V3_MM_REUSE, 0, NULL, 0);
-    int32_t bid_posb    = tripi_v3_bundle_add_buf(b, 16ULL * 4ULL, TRIPI_V3_MM_REUSE, 0, NULL, 0);
+    int32_t bid_posb    = tripi_v3_bundle_add_buf(b, (uint64_t)TRIPI_NPU_G4_POSB_WORDS * 4ULL, TRIPI_V3_MM_REUSE, 0, NULL, 0);
     int32_t pidx_init[64];
     for (int l = 0; l < NL; l++) pidx_init[l] = l * PLE_ROWS * PLE;
     int32_t bid_pidx_all = tripi_v3_bundle_add_buf(b, (size_t)NL * sizeof(int32_t), TRIPI_V3_MM_STATIC, 0, pidx_init, (size_t)NL * sizeof(int32_t));

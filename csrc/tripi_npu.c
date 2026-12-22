@@ -1345,6 +1345,7 @@ struct TriPiNpuGemma4 {
     uint32_t              n_patches;
     TriPiG4ChainStepDesc *steps;
     uint32_t              n_steps;
+    int32_t               kv_min_pos[TRIPI_NPU_G4_MAX_KV_LAYERS];
 };
 
 static void g4_hdr_v3_to_v4(const TriPiG4BundleHeader *v3, TriPiG4BundleHeaderV4 *v4) {
@@ -1854,6 +1855,22 @@ void *tripi_npu_g4_buf_va(const TriPiNpuGemma4 *npu, int32_t bid, uint64_t *out_
 int tripi_npu_g4_is_quarantined(const TriPiNpuGemma4 *npu) { return (!npu || npu->dev.quarantined) ? 1 : 0; }
 int tripi_npu_g4_last_error(const TriPiNpuGemma4 *npu) { return npu ? npu->dev.sticky_err : -1; }
 
+int tripi_npu_g4_has_kv_min_pos(const TriPiNpuGemma4 *npu) {
+    if (!npu || npu->hdr.bid_posb < 0 || (uint32_t)npu->hdr.bid_posb >= npu->dev.n_bufs) return 0;
+    uint64_t need = (uint64_t)(TRIPI_NPU_G4_POSB_MIN_POS_OFF + TRIPI_NPU_G4_MAX_KV_LAYERS) * sizeof(int32_t);
+    return (npu->dev.bufs[npu->hdr.bid_posb].nbytes >= need) ? 1 : 0;
+}
+
+void tripi_npu_g4_set_kv_min_pos(TriPiNpuGemma4 *npu, const int32_t *kv_min_pos, int n_layers) {
+    if (!npu) return;
+    memset(npu->kv_min_pos, 0, sizeof(npu->kv_min_pos));
+    if (!kv_min_pos || n_layers <= 0) return;
+    int lim = (n_layers > TRIPI_NPU_G4_MAX_KV_LAYERS) ? TRIPI_NPU_G4_MAX_KV_LAYERS : n_layers;
+    for (int i = 0; i < lim; i++) {
+        npu->kv_min_pos[i] = (kv_min_pos[i] > 0) ? kv_min_pos[i] : 0;
+    }
+}
+
 int tripi_npu_g4_run_graph(TriPiNpuGemma4 *npu, int kind, int real_m,
                            uint32_t pos, uint32_t seq_len, uint32_t kv_ring_pos,
                            const uint8_t *block_mask_opt, size_t block_mask_bytes,
@@ -1872,6 +1889,10 @@ int tripi_npu_g4_run_graph(TriPiNpuGemma4 *npu, int kind, int real_m,
             memcpy(&pb[2], block_mask_opt, cp);
         } else {
             pb[1] = 0;
+        }
+        if (tripi_npu_g4_has_kv_min_pos(npu)) {
+            memcpy(&pb[TRIPI_NPU_G4_POSB_MIN_POS_OFF], npu->kv_min_pos,
+                   TRIPI_NPU_G4_MAX_KV_LAYERS * sizeof(int32_t));
         }
     }
 

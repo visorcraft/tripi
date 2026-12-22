@@ -88,6 +88,8 @@ typedef struct {
     int32_t  phys_pos;
     int32_t  phys_offset;
     int32_t  n_rebases;
+    int32_t  kv_min_pos[G4_MAX_KV_LAYERS];
+    bool     mkkv_active;
     uint8_t *kv_blob;      /* contiguous copy of all own_lim K+V rings */
     size_t   kv_blob_bytes;
 } G4SlotState;
@@ -175,6 +177,8 @@ struct TriPiGemma4Runner {
     int32_t          phys_offset;
     int32_t          rebase_limit;
     int32_t          n_rebases;
+    int32_t          kv_min_pos[G4_MAX_KV_LAYERS];
+    bool             mkkv_active;
     bool             quarantined;
     int32_t          last_error;
 
@@ -1473,6 +1477,11 @@ static int32_t g4_rebase_bounded_kv(TriPiGemma4Runner *r, int32_t pos) {
     r->phys_offset += shift;
     r->n_rebases++;
     r->stats.n_rebases++;
+    for (int l = 0; l < r->own_lim; l++) {
+        if (r->kv_min_pos[l] > shift) r->kv_min_pos[l] -= shift;
+        else                          r->kv_min_pos[l] = 0;
+    }
+    tripi_npu_g4_set_kv_min_pos(r->npu, r->kv_min_pos, r->own_lim);
     r->stats.rebase_s += (mono_sec() - tr0);
     return W_glo;
 }
@@ -1901,12 +1910,21 @@ void tripi_gemma4_reset_stats(TriPiGemma4Runner *r) {
     if (r->npu) tripi_npu_g4_reset_stats(r->npu);
 }
 
+static void g4_sync_kv_min_pos(TriPiGemma4Runner *r) {
+    if (r && r->npu) {
+        tripi_npu_g4_set_kv_min_pos(r->npu, r->kv_min_pos, r->own_lim);
+    }
+}
+
 void tripi_gemma4_reset(TriPiGemma4Runner *r) {
     if (!r) return;
     r->phys_pos    = 0;
     r->phys_offset = 0;
     r->n_rebases   = 0;
     r->active_slot = -1;
+    memset(r->kv_min_pos, 0, sizeof(r->kv_min_pos));
+    r->mkkv_active = false;
+    g4_sync_kv_min_pos(r);
 }
 
 static size_t g4_layer_kv_bytes(const TriPiGemma4Runner *r, int l);
@@ -1997,6 +2015,14 @@ int tripi_gemma4_inject_mkkv_v2(
         }
     }
 
+    if ((parsed.n_layers < (uint16_t)r->own_lim || pos_offset > 0) &&
+        !tripi_npu_g4_has_kv_min_pos(r->npu)) {
+        set_err(err, err_cap,
+                "partial/offset MKKV (%u/%d layers, pos_offset=%d) requires rebuilt .tnpu bundle with per-layer kv_min_pos support",
+                (unsigned)parsed.n_layers, r->own_lim, pos_offset);
+        return -1;
+    }
+
     double t_inj0 = mono_sec();
     tripi_gemma4_slot_detach_active(r);
     tripi_gemma4_reset(r);
@@ -2061,6 +2087,13 @@ int tripi_gemma4_inject_mkkv_v2(
     r->phys_pos    = total_pos;
     r->phys_offset = 0;
     r->n_rebases   = 0;
+    for (int l = 0; l < r->own_lim; l++) r->kv_min_pos[l] = total_pos;
+    for (uint16_t i = 0; i < parsed.n_layers; i++) {
+        int lid = (int)parsed.layers[i].layer_id;
+        if (lid >= 0 && lid < r->own_lim) r->kv_min_pos[lid] = pos_offset;
+    }
+    r->mkkv_active = true;
+    g4_sync_kv_min_pos(r);
 
     if (out_stats) {
         out_stats->injected_tokens  = (int32_t)parsed.n_tokens;
@@ -2235,7 +2268,7 @@ static int g4_prefill_impl(TriPiGemma4Runner *r, const int32_t *ids, const float
 
     /* 2. Hybrid KV-only prefix + FULL tail when return_aux is requested on long prompts */
     int c0 = 0;
-    if (return_aux && tail_aux_keep > 0 && n > tail_aux_keep) {
+    if (!r->mkkv_active && return_aux && tail_aux_keep > 0 && n > tail_aux_keep) {
         int kv_prefix = n - tail_aux_keep;
         int max_c = kv_prefix + 64;
         int *chunks = (int *)malloc((size_t)max_c * sizeof(int));
@@ -2260,7 +2293,7 @@ static int g4_prefill_impl(TriPiGemma4Runner *r, const int32_t *ids, const float
 
     /* 3. Plain prefill (return_aux == false): DP KV-only (L0..own_lim-1) + validated continuation */
     const char *kv_env = getenv("TRIPI_KV_ONLY_PREFILL");
-    bool kv_opt = (!kv_env || atoi(kv_env) != 0);
+    bool kv_opt = (!kv_env || atoi(kv_env) != 0) && !r->mkkv_active;
     if (!return_aux && kv_opt && n > 1 && tripi_npu_g4_has_graph(r->npu, TRIPI_G4_GRAPH_KV_ONLY_15L, 1)) {
         /* Enforce ALL 6 continuation prerequisites strictly */
         bool use_cont = (r->npu_info.va_ple_in != NULL &&
@@ -2679,6 +2712,8 @@ int tripi_gemma4_slot_save_live(TriPiGemma4Runner *r, int slot_id) {
     sl->phys_pos    = r->phys_pos;
     sl->phys_offset = r->phys_offset;
     sl->n_rebases   = r->n_rebases;
+    memcpy(sl->kv_min_pos, r->kv_min_pos, sizeof(sl->kv_min_pos));
+    sl->mkkv_active = r->mkkv_active;
     if (sl->kv_blob && sl->kv_blob_bytes > 0) {
         size_t off = 0;
         for (int l = 0; l < r->own_lim; l++) {
@@ -2707,6 +2742,9 @@ int tripi_gemma4_slot_load_live(TriPiGemma4Runner *r, int slot_id) {
     r->phys_pos    = sl->phys_pos;
     r->phys_offset = sl->phys_offset;
     r->n_rebases   = sl->n_rebases;
+    memcpy(r->kv_min_pos, sl->kv_min_pos, sizeof(r->kv_min_pos));
+    r->mkkv_active = sl->mkkv_active;
+    g4_sync_kv_min_pos(r);
     if (sl->kv_blob && sl->kv_blob_bytes > 0) {
         size_t off = 0;
         for (int l = 0; l < r->own_lim; l++) {
@@ -2731,11 +2769,16 @@ int tripi_gemma4_slot_reset(TriPiGemma4Runner *r, int slot_id) {
     sl->phys_pos    = 0;
     sl->phys_offset = 0;
     sl->n_rebases   = 0;
+    memset(sl->kv_min_pos, 0, sizeof(sl->kv_min_pos));
+    sl->mkkv_active = false;
     if (sl->kv_blob && sl->kv_blob_bytes > 0) memset(sl->kv_blob, 0, sl->kv_blob_bytes);
     if (r->active_slot == slot_id) {
         r->phys_pos    = 0;
         r->phys_offset = 0;
         r->n_rebases   = 0;
+        memset(r->kv_min_pos, 0, sizeof(r->kv_min_pos));
+        r->mkkv_active = false;
+        g4_sync_kv_min_pos(r);
     }
     return 0;
 }
@@ -2762,6 +2805,8 @@ int tripi_gemma4_slot_copy(TriPiGemma4Runner *r, int dst_slot, int src_slot) {
     dst->phys_pos    = src->phys_pos;
     dst->phys_offset = src->phys_offset;
     dst->n_rebases   = src->n_rebases;
+    memcpy(dst->kv_min_pos, src->kv_min_pos, sizeof(dst->kv_min_pos));
+    dst->mkkv_active = src->mkkv_active;
     if (dst->kv_blob && src->kv_blob && dst->kv_blob_bytes == src->kv_blob_bytes) {
         memcpy(dst->kv_blob, src->kv_blob, dst->kv_blob_bytes);
     }
@@ -2882,10 +2927,13 @@ int tripi_gemma4_batch_forward(
         if (sid < 0 || sid >= TRIPI_G4_MAX_SLOTS || n <= 0 || pos0s[b] < 0) return -1;
         if (tripi_gemma4_slot_load_live(r, sid) != 0) return -1;
         if (pos0s[b] == 0) {
-            if (r->phys_pos != 0 || r->phys_offset != 0) {
+            if (r->phys_pos != 0 || r->phys_offset != 0 || r->mkkv_active) {
                 r->phys_pos    = 0;
                 r->phys_offset = 0;
                 r->n_rebases   = 0;
+                memset(r->kv_min_pos, 0, sizeof(r->kv_min_pos));
+                r->mkkv_active = false;
+                g4_sync_kv_min_pos(r);
             }
         } else {
             /* Explicitly validate caller pos0 against slot's logical KV position */

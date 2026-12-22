@@ -26,6 +26,8 @@ extern "C" {
 #define TRIPI_NPU_G4_MAGIC        "TNPU0003"
 #define TRIPI_NPU_G4_V4_MAGIC     "TNPU0004"
 #define TRIPI_NPU_G4_MAX_KV_LAYERS 32
+#define TRIPI_NPU_G4_POSB_MIN_POS_OFF 16
+#define TRIPI_NPU_G4_POSB_WORDS       64 /* [0]=pos, [1]=tree, [2..15]=tree mask, [16..47]=kv_min_pos[32] */
 #define TRIPI_NPU_MAX_SLOTS       2
 #define TRIPI_NPU_MAX_LADDER      16
 #define TRIPI_NPU_MAX_GEOMS       16
@@ -628,6 +630,8 @@ int tripi_npu_g4_run_graph(TriPiNpuGemma4 *npu, int kind, int real_m,
                            uint32_t pos, uint32_t seq_len, uint32_t kv_ring_pos,
                            const uint8_t *block_mask_opt, size_t block_mask_bytes,
                            double *out_exec_s);
+int  tripi_npu_g4_has_kv_min_pos(const TriPiNpuGemma4 *npu);
+void tripi_npu_g4_set_kv_min_pos(TriPiNpuGemma4 *npu, const int32_t *kv_min_pos, int n_layers);
 
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC visibility pop

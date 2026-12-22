@@ -11,6 +11,7 @@ trap 'rm -rf "$W"' EXIT
 
 SRCS=(
   "$REPO/csrc/tripi_npu_core.c"
+  "$REPO/csrc/tripi_hash.c"
   "$HERE/test_npu_core.c"
 )
 

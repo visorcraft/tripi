@@ -1256,8 +1256,9 @@ int tripi_g4_emit_gattn_part_f16_cl(int nh, int nkv, int hd, float eps, int m, i
     }
 
     tripi_v3_sb_printf(&sb,
-        "__kernel void gattn_part_f16(__global float* restrict part, __global float* restrict q_rows, __global half* restrict Kc, __global half* restrict Vc, __global float* restrict qnw, __global float* restrict cs, __global int* restrict idx, __global int* restrict desc, const int core_id) {\n"
-        "  int pos = idx[0]; int tree = idx[1];\n"
+        "__kernel void gattn_part_f16(__global float* restrict part, __global float* restrict q_rows, __global half* restrict Kc, __global half* restrict Vc, __global float* restrict qnw, __global float* restrict cs, __global int* restrict idx, __global int* restrict desc, const int kv_src, const int core_id) {\n"
+        "  int pos = idx[0]; int tree = idx[1]; int min_pos = idx[16 + kv_src];\n"
+        "  if (min_pos < 0) min_pos = 0;\n"
         "  __global half* qs = LSH(%d); __global float* os = LSF(%d); __global float* ml = LSF(%d);\n"
         "  for (int u = core_id; u < %d; u += 12) {\n"
         "    int kh = u / %d, hg = (u / %d) %% %d, rg = (u / %d) %% %d, c = u %% %d;\n"
@@ -1284,32 +1285,41 @@ int tripi_g4_emit_gattn_part_f16_cl(int nh, int nkv, int hd, float eps, int m, i
     if (sink > 0) {
         tripi_v3_sb_printf(&sb,
             "    int lo_raw = _g4_lo(pos, tree ? 0 : r0);\n"
-            "    int sink_eff = (lo_raw > %d) ? %d : 0;\n"
-            "    int lo = (sink_eff > 0) ? lo_raw : 0;\n"
+            "    int sink_eff = (lo_raw > %d && min_pos < %d) ? %d : 0;\n"
+            "    int lo = (lo_raw > %d) ? lo_raw : 0;\n"
+            "    if (min_pos > lo) lo = min_pos;\n"
             "    int T = pos + r0 + %d - lo;\n"
+            "    if (T < 0) T = 0;\n"
             "    int main_t0 = lo + c * T / %d, main_t1 = lo + (c + 1) * T / %d;\n"
-            "    int s_blks = (sink_eff + %d) / %d;\n"
-            "    int sink_t0 = (c * s_blks / %d) * %d, sink_t1 = ((c + 1) * s_blks / %d) * %d;\n"
-            "    if (sink_t1 > sink_eff) sink_t1 = sink_eff;\n"
+            "    int sink_t0 = 0, sink_t1 = 0;\n"
+            "    if (sink_eff > min_pos) {\n"
+            "      int s_blks = (sink_eff - min_pos + %d) / %d;\n"
+            "      sink_t0 = min_pos + (c * s_blks / %d) * %d;\n"
+            "      sink_t1 = min_pos + ((c + 1) * s_blks / %d) * %d;\n"
+            "      if (sink_t1 > sink_eff) sink_t1 = sink_eff;\n"
+            "    }\n"
             "    for (int seg_ = 0; seg_ < 2; seg_++) {\n"
             "      int t0 = (seg_ == 0) ? sink_t0 : main_t0;\n"
             "      int t1 = (seg_ == 0) ? sink_t1 : main_t1;\n"
             "      if (t0 >= t1) continue;\n",
-            sink, sink, mr, p, p, bt - 1, bt, p, bt, p, bt);
+            sink, sink, sink, sink, mr, p, p, bt - 1, bt, p, bt, p, bt);
     } else {
         tripi_v3_sb_printf(&sb,
-            "    int lo = _g4_lo(pos, tree ? 0 : r0), T = pos + r0 + %d - lo;\n"
+            "    int lo = _g4_lo(pos, tree ? 0 : r0);\n"
+            "    if (min_pos > lo) lo = min_pos;\n"
+            "    int T = pos + r0 + %d - lo;\n"
+            "    if (T < 0) T = 0;\n"
             "    int t0 = lo + c * T / %d, t1 = lo + (c + 1) * T / %d;\n"
             "    for (int seg_ = 0; seg_ < 1; seg_++) {\n"
             "      if (t0 >= t1) continue;\n",
             mr, p, p);
     }
 
-    char skip_cond[64];
-    char fh_cond[128];
+    char skip_cond[96];
+    char fh_cond[160];
     if (sink > 0) {
-        snprintf(skip_cond, sizeof(skip_cond), "tt >= %d && tt < lr", sink);
-        snprintf(fh_cond, sizeof(fh_cond), "(bl == %d && (t >= lr0 || tn <= %d) && tn <= pos)", bt, sink);
+        snprintf(skip_cond, sizeof(skip_cond), "tt < min_pos || (tt >= %d && tt < lr)", sink);
+        snprintf(fh_cond, sizeof(fh_cond), "(bl == %d && t >= min_pos && (t >= lr0 || tn <= %d) && tn <= pos)", bt, sink);
     } else {
         snprintf(skip_cond, sizeof(skip_cond), "tt < lr");
         snprintf(fh_cond, sizeof(fh_cond), "(bl == %d && t >= lr0 && tn <= pos)", bt);
@@ -1330,7 +1340,7 @@ int tripi_g4_emit_gattn_part_f16_cl(int nh, int nkv, int hd, float eps, int m, i
             "        int r_ent0 = tree ? idx[2 + r0] : 0;\n"
             "        int r_off0 = tree ? (r_ent0 >> 16) : r0;\n"
             "        int r_msk0 = r_ent0 & 0xFFFF;\n"
-            "        int lr0 = _g4_lo(pos, r_off0), hr0 = pos + r0;\n"
+            "        int lr0 = _g4_lo(pos, r_off0); if (min_pos > lr0) lr0 = min_pos; int hr0 = pos + r0;\n"
             "        float8 s8a_all[%d], s8b_all[%d];\n"
             "        int j_lo = 0, j_hi = bl;\n"
             "        if %s {\n"
@@ -1472,7 +1482,7 @@ int tripi_g4_emit_gattn_part_f16_cl(int nh, int nkv, int hd, float eps, int m, i
             tripi_v3_sb_printf(&sb,
                 "        int r_ent0 = tree ? idx[2 + r0] : 0;\n"
                 "        int r_off0 = tree ? (r_ent0 >> 16) : r0;\n"
-                "        int lr0 = _g4_lo(pos, r_off0);\n"
+                "        int lr0 = _g4_lo(pos, r_off0); if (min_pos > lr0) lr0 = min_pos;\n"
                 "        if %s {\n"
                 "          for (int h = 0; h < %d; h += 2) {\n"
                 "            __global half* qa = qs + h * %d; __global half* qb = qa + %d;\n"
@@ -1552,7 +1562,7 @@ int tripi_g4_emit_gattn_part_f16_cl(int nh, int nkv, int hd, float eps, int m, i
             "          int r_ent = tree ? idx[2 + r0 + r] : 0;\n"
             "          int r_off = tree ? (r_ent >> 16) : (r0 + r);\n"
             "          int r_msk = r_ent & 0xFFFF;\n"
-            "          int lr = _g4_lo(pos, r_off), hr = pos + r0 + r;\n"
+            "          int lr = _g4_lo(pos, r_off); if (min_pos > lr) lr = min_pos; int hr = pos + r0 + r;\n"
             "          float8 s8[%d];\n"
             "          for (int h = 0; h < %d; h++) s8[h] = BC(-3.0e38f);\n"
             "          int j_lo = bl, j_hi = 0;\n"

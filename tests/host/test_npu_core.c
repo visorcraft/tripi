@@ -18,6 +18,7 @@
 #include <sys/mman.h>
 
 #include "tripi_npu_core.h"
+#include "tripi_npu.c"
 
 #define CHECK(cond, msg) do { \
     if (!(cond)) { \
@@ -600,10 +601,74 @@ static void test_w3b_dag_pipelining(void) {
     printf("ok (3) W3b DAG pipelining (serial legacy, independent wave, diamond DAG, toggle off, cycle reject)\n");
 }
 
+static void test_g4_kv_min_pos_contract(void) {
+    CHECK(TRIPI_NPU_G4_POSB_MIN_POS_OFF == 16, "posb min_pos offset");
+    CHECK(TRIPI_NPU_G4_POSB_WORDS == 64, "posb total words");
+
+    TriPiNpuGemma4 npu;
+    memset(&npu, 0, sizeof(npu));
+
+    /* Legacy 16-word posb buffer must report kv_min_pos unsupported (fail-closed gate). */
+    NpuBuf b_small;
+    memset(&b_small, 0, sizeof(b_small));
+    int32_t small_words[16];
+    memset(small_words, 0, sizeof(small_words));
+    b_small.va = (uint8_t *)small_words;
+    b_small.nbytes = sizeof(small_words);
+    npu.dev.bufs = &b_small;
+    npu.dev.n_bufs = 1;
+    npu.hdr.bid_posb = 0;
+    CHECK(tripi_npu_g4_has_kv_min_pos(&npu) == 0, "legacy 16-word posb rejected");
+
+    npu.hdr.bid_posb = -1;
+    CHECK(tripi_npu_g4_has_kv_min_pos(&npu) == 0, "negative bid_posb rejected");
+
+    /* 64-word posb buffer supports per-KV-owner kv_min_pos[0..31] at words [16..47]. */
+    NpuBuf b_full;
+    memset(&b_full, 0, sizeof(b_full));
+    int32_t full_words[TRIPI_NPU_G4_POSB_WORDS];
+    memset(full_words, 0, sizeof(full_words));
+    b_full.va = (uint8_t *)full_words;
+    b_full.nbytes = sizeof(full_words);
+    npu.dev.bufs = &b_full;
+    npu.dev.n_bufs = 1;
+    npu.hdr.bid_posb = 0;
+    CHECK(tripi_npu_g4_has_kv_min_pos(&npu) == 1, "64-word posb accepted");
+
+    int32_t vals[24];
+    for (int i = 0; i < 24; i++) vals[i] = 480;
+    vals[5] = 0;
+    vals[11] = -7;
+    vals[17] = 0;
+    vals[23] = 64;
+    tripi_npu_g4_set_kv_min_pos(&npu, vals, 24);
+    CHECK(npu.kv_min_pos[0] == 480, "non-injected local clamped to total_pos");
+    CHECK(npu.kv_min_pos[5] == 0, "injected layer 5 min_pos=0");
+    CHECK(npu.kv_min_pos[11] == 0, "negative min_pos clamped to 0");
+    CHECK(npu.kv_min_pos[17] == 0, "injected layer 17 min_pos=0");
+    CHECK(npu.kv_min_pos[23] == 64, "offset layer 23 min_pos=64");
+    for (int i = 24; i < TRIPI_NPU_G4_MAX_KV_LAYERS; i++) {
+        CHECK(npu.kv_min_pos[i] == 0, "tail slots zeroed");
+    }
+
+    int32_t big[40];
+    for (int i = 0; i < 40; i++) big[i] = i + 1;
+    tripi_npu_g4_set_kv_min_pos(&npu, big, 40);
+    CHECK(npu.kv_min_pos[0] == 1 && npu.kv_min_pos[31] == 32, "oversized n_layers clamped");
+
+    tripi_npu_g4_set_kv_min_pos(&npu, NULL, 0);
+    for (int i = 0; i < TRIPI_NPU_G4_MAX_KV_LAYERS; i++) {
+        CHECK(npu.kv_min_pos[i] == 0, "NULL/0 reset clears all slots");
+    }
+
+    printf("ok (4) Gemma-4 per-layer kv_min_pos contract (legacy reject, clamp, tail zero, reset)\n");
+}
+
 int main(void) {
     test_core_alloc_reloc_and_slot_map();
     test_wait_fallback_timeout_and_quarantine();
     test_w3b_dag_pipelining();
-    printf("ALL PASS (3 groups)\n");
+    test_g4_kv_min_pos_contract();
+    printf("ALL PASS (4 groups)\n");
     return 0;
 }
