@@ -274,6 +274,7 @@ typedef struct TriPiServerHealthSummary {
     TriPiMmInfo     primary_mm_info;
     bool            primary_is_image_gen;
     bool            primary_supports_mkkv;
+    bool            primary_supports_mkkv_kv_min_pos;
     int             primary_effective_batch_cap;
     char            primary_resolved_cfg_json[1024];
 } TriPiServerHealthSummary;

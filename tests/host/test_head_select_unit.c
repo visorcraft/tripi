@@ -571,6 +571,7 @@ int32_t tripi_gemma4_rebase_count(const TriPiGemma4Runner *r) { return r ? r->re
 int  tripi_gemma4_is_quarantined(const TriPiGemma4Runner *r)  { (void)r; return 0; }
 int  tripi_gemma4_last_error(const TriPiGemma4Runner *r)      { return r ? r->last_error : -1; }
 bool tripi_gemma4_has_fused_topk(const TriPiGemma4Runner *r)  { return r ? r->has_fused_topk : false; }
+bool tripi_gemma4_has_kv_min_pos(const TriPiGemma4Runner *r)  { (void)r; return false; }
 void tripi_gemma4_slot_detach_active(TriPiGemma4Runner *r)    { if (r) r->active_slot = -1; }
 void tripi_gemma4_commit_pos(TriPiGemma4Runner *r, int n)     { if (r && n > 0) r->live.n_pos += n; }
 

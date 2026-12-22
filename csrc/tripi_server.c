@@ -1129,6 +1129,9 @@ static void handle_health(ServerState *srv, TriPiHttpConn *conn) {
         ",\"effective_context_window\":%d,\"has_fused_topk\":%s,\"supports_assistant_prefill\":true"
         ",\"supports_mongrel_kv_v2\":%s"
         ",\"supports_mongrel_kv_page_cache\":%s"
+        ",\"supports_mkkv_kv_min_pos\":%s"
+        ",\"supports_mkkv_partial_inject\":%s"
+        ",\"supports_mkkv_nonzero_offset\":%s"
         ",\"supports_literal_hints\":%s"
         ",\"vocab\":%d,\"has_npu\":%s,\"has_gpu_head\":%s"
         ",\"has_mtp\":%s,\"has_loopres\":%s,\"effective_nl\":%d,\"has_recall\":%s,\"recall_auto\":%s,\"recall_min_score\":%.2f"
@@ -1147,7 +1150,10 @@ static void handle_health(ServerState *srv, TriPiHttpConn *conn) {
         hs.primary_info.has_fused_topk ? "true" : "false",
         (hs.primary_info.family == TRIPI_FAMILY_GEMMA4 && hs.primary_info.global_kv_ring > 0) ? "true" : "false",
         hs.primary_supports_mkkv ? "true" : "false",
-        (hs.primary_info.family == TRIPI_FAMILY_GEMMA4 && hs.primary_info.has_drafter) ? "true" : "false",
+        hs.primary_supports_mkkv_kv_min_pos ? "true" : "false",
+        hs.primary_supports_mkkv_kv_min_pos ? "true" : "false",
+        hs.primary_supports_mkkv_kv_min_pos ? "true" : "false",
+        (hs.primary_info.family == TRIPI_FAMILY_GEMMA4 && (hs.primary_info.has_drafter || hs.primary_info.has_fused_topk)) ? "true" : "false",
         hs.primary_info.vocab,
         hs.primary_info.has_npu ? "true" : "false",
         hs.primary_info.has_gpu_head ? "true" : "false",

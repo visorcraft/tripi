@@ -2997,6 +2997,10 @@ void tripi_engine_destroy(TriPiEngine *eng) {
     free(eng);
 }
 
+bool tripi_engine_has_kv_min_pos(const TriPiEngine *eng) {
+    return (eng && eng->gemma4_runner) ? tripi_gemma4_has_kv_min_pos(eng->gemma4_runner) : false;
+}
+
 void tripi_engine_info(const TriPiEngine *eng, TriPiEngineInfo *out) {
     if (!eng || !out) return;
     *out = eng->info;

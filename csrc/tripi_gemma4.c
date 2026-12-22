@@ -1478,8 +1478,8 @@ static int32_t g4_rebase_bounded_kv(TriPiGemma4Runner *r, int32_t pos) {
     r->n_rebases++;
     r->stats.n_rebases++;
     for (int l = 0; l < r->own_lim; l++) {
-        if (r->kv_min_pos[l] > shift) r->kv_min_pos[l] -= shift;
-        else                          r->kv_min_pos[l] = 0;
+        r->kv_min_pos[l] = tripi_g4_rebase_kv_min_pos(
+            r->kv_min_pos[l], shift, S_glo, r->is_swa[l] != 0);
     }
     tripi_npu_g4_set_kv_min_pos(r->npu, r->kv_min_pos, r->own_lim);
     r->stats.rebase_s += (mono_sec() - tr0);
@@ -2158,10 +2158,16 @@ int tripi_gemma4_capture_mkkv_v2(
             set_err(err, err_cap, "capture n_tokens=%d exceeds layer %d ring=%d", n_tokens, lid, ring);
             return -1;
         }
-        /* Local SWA rings wrap in place once phys_pos exceeds ring capacity, overwriting prefix rows (Codex R17 P1-05). */
-        if (!is_glob && r->phys_pos > ring) {
-            set_err(err, err_cap, "cannot capture local SWA layer %d after ring wrap (phys_pos=%d ring=%d)",
-                    lid, r->phys_pos, ring);
+        /* Reject capture of any owner whose prefix starts above 0 (e.g. uninjected/cleared after partial MKKV inject). */
+        if (r->kv_min_pos[lid] > 0) {
+            set_err(err, err_cap, "cannot capture layer %d with non-zero kv_min_pos=%d",
+                    lid, r->kv_min_pos[lid]);
+            return -1;
+        }
+        /* Rings wrap in place once phys_pos exceeds ring capacity, overwriting prefix rows (Codex R17 P1-05, R30 P1-02). */
+        if (r->phys_pos > ring) {
+            set_err(err, err_cap, "cannot capture %s layer %d after ring wrap (phys_pos=%d ring=%d)",
+                    is_glob ? "global" : "local SWA", lid, r->phys_pos, ring);
             return -1;
         }
         int32_t hd = is_glob ? r->hd_glob : r->hd_swa;
@@ -2493,6 +2499,10 @@ bool tripi_gemma4_has_fused_topk(const TriPiGemma4Runner *r) {
     const char *env = getenv("TRIPI_W2_FUSED_TOPK");
     if (env && env[0] && atoi(env) == 0) return false;
     return g4_emb_has_fused_topk(r);
+}
+
+bool tripi_gemma4_has_kv_min_pos(const TriPiGemma4Runner *r) {
+    return (r && r->npu && tripi_npu_g4_has_kv_min_pos(r->npu) != 0);
 }
 
 int tripi_gemma4_prefill_topk(TriPiGemma4Runner *r, const float *embeds_opt,

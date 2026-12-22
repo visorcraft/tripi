@@ -216,6 +216,7 @@ typedef struct {
 } TriPiG4Topk;
 
 bool tripi_gemma4_has_fused_topk(const TriPiGemma4Runner *r);
+bool tripi_gemma4_has_kv_min_pos(const TriPiGemma4Runner *r);
 int  tripi_gemma4_prefill_topk(
     TriPiGemma4Runner *r,
     const float *embeds_opt,

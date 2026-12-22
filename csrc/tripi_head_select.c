@@ -348,7 +348,7 @@ void tripi_head_select_query_caps(const TriPiEngineInfo *info,
     if ((out->family_spec_routes & TRIPI_SPEC_ROUTE_PLD) && has_pld) {
         eff |= TRIPI_SPEC_ROUTE_PLD;
     }
-    if ((out->family_spec_routes & TRIPI_SPEC_ROUTE_PLD_HINTS) && has_hints && has_drafter) {
+    if ((out->family_spec_routes & TRIPI_SPEC_ROUTE_PLD_HINTS) && has_hints && (has_drafter || fused_tk)) {
         eff |= TRIPI_SPEC_ROUTE_PLD_HINTS;
     }
     if ((out->family_spec_routes & TRIPI_SPEC_ROUTE_DFLASH) && has_dflash) {
@@ -368,7 +368,7 @@ void tripi_head_select_query_caps(const TriPiEngineInfo *info,
         eff |= TRIPI_SPEC_ROUTE_ZAYA;
     }
     if ((out->family_spec_routes & TRIPI_SPEC_ROUTE_PENALIZED_VERIFY) &&
-        has_drafter && fused_tk) {
+        (has_drafter || (has_hints && fused_tk)) && fused_tk) {
         eff |= TRIPI_SPEC_ROUTE_PENALIZED_VERIFY;
     }
     if ((out->family_spec_routes & TRIPI_SPEC_ROUTE_HANDOFF) &&

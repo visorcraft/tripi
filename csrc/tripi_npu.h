@@ -633,6 +633,19 @@ int tripi_npu_g4_run_graph(TriPiNpuGemma4 *npu, int kind, int real_m,
 int  tripi_npu_g4_has_kv_min_pos(const TriPiNpuGemma4 *npu);
 void tripi_npu_g4_set_kv_min_pos(TriPiNpuGemma4 *npu, const int32_t *kv_min_pos, int n_layers);
 
+/* Exact rebase update for a KV owner's lower visibility bound: global permanent sinks [0..s_glo)
+ * do not shift during rebase, so invalid sink rows must never be shifted down to become attendable. */
+static inline int32_t tripi_g4_rebase_kv_min_pos(int32_t m, int32_t shift, int32_t s_glo, bool is_swa) {
+    if (m <= 0) return 0;
+    if (shift <= 0) return m;
+    int32_t sub = (m > shift) ? (m - shift) : 0;
+    if (!is_swa && s_glo > 0) {
+        int32_t floor_v = (m < s_glo) ? m : s_glo;
+        return (sub > floor_v) ? sub : floor_v;
+    }
+    return sub;
+}
+
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC visibility pop
 #endif

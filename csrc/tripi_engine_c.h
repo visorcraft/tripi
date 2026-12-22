@@ -265,6 +265,7 @@ const TriPiArchDescriptor  *tripi_engine_descriptor(const TriPiEngine *eng);
 struct TriPiGemma4Runner;
 struct TriPiPixelModel;
 void                   tripi_engine_info(const TriPiEngine *eng, TriPiEngineInfo *out);
+bool                   tripi_engine_has_kv_min_pos(const TriPiEngine *eng);
 /* Explicit owned TLS context operations (S2): tripi_engine_info() is pure read-only with no
  * thread-binding side effects. Use tripi_engine_bind_context() to explicitly bind eng on the
  * calling thread, tripi_engine_unbind_context() to clear eng if bound on this thread, and

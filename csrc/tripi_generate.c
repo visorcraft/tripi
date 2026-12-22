@@ -2385,6 +2385,152 @@ static int generate_embeds_handoff_impl(
             tripi_pld_destroy(hint_pld);
         }
         free(aux_ver);
+    } else if (!stopped && !use_drafter && use_hint_pld_allowed &&
+               eng->info.family == TRIPI_FAMILY_GEMMA4 && eng->gemma4_runner &&
+               handoff_opt && handoff_opt->literal_hint_ids && handoff_opt->literal_hint_len > 0 &&
+               tripi_gemma4_has_fused_topk(eng->gemma4_runner)) {
+        /* Standalone KV-grounded L2 literal-hint speculative decode for Gemma-4 without a drafter. */
+        TriPiPld *hint_pld = tripi_pld_create(2, 12, 2);
+        if (hint_pld) {
+            int32_t hi = 0;
+            while (hi < handoff_opt->literal_hint_len) {
+                while (hi < handoff_opt->literal_hint_len && handoff_opt->literal_hint_ids[hi] < 0) hi++;
+                int32_t hstart = hi;
+                while (hi < handoff_opt->literal_hint_len && handoff_opt->literal_hint_ids[hi] >= 0) hi++;
+                int32_t hlen = hi - hstart;
+                if (hlen >= 2) {
+                    (void)tripi_pld_add_corpus_block_ex(hint_pld, handoff_opt->literal_hint_ids + hstart, hlen, true);
+                }
+            }
+            tripi_pld_begin_request_ex(hint_pld, true);
+            tripi_pld_prefill(hint_pld, prompt_ids, n_prompt, 0);
+        }
+        int base_k = (gp.pld_k > 0 && gp.pld_k <= 8) ? gp.pld_k : 6;
+        TriPiSpecEcon *econ = &spec_econ;
+        while (gen_rc == 0 && n_out < gp.max_new && pos < eng->info.tmax) {
+            double t_pass0 = tripi_eng_now_sec();
+            int rem = gp.max_new - n_out;
+            int max_d = eng->info.tmax - pos - 1;
+            if (max_d > base_k) max_d = base_k;
+            if (max_d > rem - 1) max_d = rem - 1;
+            int32_t d_toks[16];
+            int kd = 0;
+            if (hint_pld && !tripi_spec_econ_should_skip(econ) && max_d >= 2) {
+                double t_dr0 = tripi_eng_now_sec();
+                kd = tripi_pld_propose_l2_only(hint_pld, cur, max_d, d_toks);
+                ph_draft_ms += (tripi_eng_now_sec() - t_dr0) * 1e3;
+                if (kd > 0) ph_eff_k = kd;
+            }
+            if (kd < 2) {
+                if (hint_pld) tripi_pld_commit(hint_pld, &cur, 1);
+                double ts0 = tripi_eng_now_sec();
+                int32_t nt = -1;
+                gen_g4_inval_cache(eng, TRIPI_G4_INVAL_NON_LOGITS);
+                if (det_penalized) {
+                    gen_rc = tripi_gemma4_step_penalized(eng->gemma4_runner, cur, false, NULL,
+                                                         gp.repeat_penalty, out, n_out, &nt);
+                } else {
+                    gen_rc = tripi_gemma4_step(eng->gemma4_runner, cur, false, NULL, NULL, &nt);
+                }
+                if (gen_rc != 0) { snprintf(st.finish_reason, sizeof(st.finish_reason), "error"); break; }
+                double step_ms = (tripi_eng_now_sec() - ts0) * 1e3;
+                double plain_ms = (tripi_eng_now_sec() - t_pass0) * 1e3;
+                ph_verify_ms += step_ms;
+                cur = nt;
+                out[n_out++] = cur;
+                pos++;
+                st.passes++;
+                record_pass(&ec, plain_ms, 1.0);
+                bool term = emit_token(&ec, eng->tok, cur);
+                if (!term) {
+                    tripi_spec_econ_note_plain(econ, plain_ms);
+                } else {
+                    econ->plain_steps_since_probe++;
+                    snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
+                    break;
+                }
+                if (yield_fn && ec.sdec->pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
+                    yield_fn(yield_user)) {
+                    snprintf(st.finish_reason, sizeof(st.finish_reason), "yield");
+                    break;
+                }
+                continue;
+            }
+            int32_t toks[17], g_ids[17];
+            toks[0] = cur;
+            for (int j = 0; j < kd; j++) toks[1 + j] = d_toks[j];
+            int m_ver = 1 + kd;
+            st.drafted += kd;
+            double t_v0 = tripi_eng_now_sec();
+            gen_g4_inval_cache(eng, TRIPI_G4_INVAL_NON_LOGITS);
+            if (det_penalized) {
+                gen_rc = tripi_gemma4_verify_batch_penalized(eng->gemma4_runner, toks, m_ver,
+                                                             gp.repeat_penalty, out, n_out, g_ids, NULL);
+            } else {
+                gen_rc = tripi_gemma4_verify_batch(eng->gemma4_runner, toks, m_ver, g_ids, NULL, NULL);
+            }
+            ph_verify_ms += (tripi_eng_now_sec() - t_v0) * 1e3;
+            if (gen_rc != 0 || !spec_gids_valid(g_ids, m_ver, eng->info.vocab)) {
+                if (gen_rc == 0) gen_rc = -1;
+                snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
+                break;
+            }
+            int a = 1;
+            while (a < m_ver && toks[a] == g_ids[a - 1]) a++;
+            int a_commit = a;
+            bool hit_stop = false;
+            for (int j = 1; j < a; j++) {
+                if (n_out + j >= gp.max_new || tripi_tok_is_eos(eng->tok, toks[j])) {
+                    a_commit = j + 1;
+                    hit_stop = true;
+                    break;
+                }
+            }
+            int n_before = n_out;
+            bool term = emit_spec_accepted(&ec, eng->tok, toks + 1, a_commit - 1, out, &n_out, gp.max_new);
+            int n_acc_emitted = n_out - n_before;
+            int g4_commit = term ? (1 + n_acc_emitted) : a_commit;
+            if (hint_pld) tripi_pld_commit(hint_pld, toks, g4_commit);
+            double t_c0 = tripi_eng_now_sec();
+            tripi_gemma4_commit_pos(eng->gemma4_runner, g4_commit);
+            gen_g4_inval_cache(eng, TRIPI_G4_INVAL_ROLLBACK);
+            ph_rollback_ms += (tripi_eng_now_sec() - t_c0) * 1e3;
+            if (!term && !hit_stop && n_out < gp.max_new) {
+                int32_t bonus = g_ids[a_commit - 1];
+                out[n_out++] = bonus;
+                if (emit_token(&ec, eng->tok, bonus)) term = true;
+                cur = bonus;
+            } else {
+                cur = (n_acc_emitted > 0) ? toks[n_acc_emitted] : toks[0];
+                if (hit_stop) term = true;
+            }
+            int tokens_emitted = n_out - n_before;
+            record_spec_accept(&st, n_acc_emitted, 2, false);
+            st.passes++;
+            double pass_ms = (tripi_eng_now_sec() - t_pass0) * 1e3;
+            bool truncated = hit_stop || term || (tokens_emitted < a_commit);
+            if (!truncated && tokens_emitted > 0) {
+                TriPiSpecEconVerdict verdict = tripi_spec_econ_note_pass(econ, pass_ms, tokens_emitted);
+                if (tokens_emitted == 1 || verdict == TRIPI_SPEC_ECON_LOSS) {
+                    tripi_spec_econ_open_window(econ, 12);
+                }
+            }
+            record_pass(&ec, pass_ms, (double)tokens_emitted);
+            pos += g4_commit;
+            if (term) {
+                snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
+                break;
+            }
+            if (yield_fn && ec.sdec->pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
+                yield_fn(yield_user)) {
+                snprintf(st.finish_reason, sizeof(st.finish_reason), "yield");
+                break;
+            }
+        }
+        if (hint_pld) {
+            tripi_pld_end_request(hint_pld);
+            tripi_pld_destroy(hint_pld);
+        }
     } else if (!stopped && use_q4_mtp) {
         /* Native C Qwen4 Hybrid (L1/L2 PLD -> MTP blk.40) Speculative Decode (zero-alloc scratch) */
         int D = eng->HC * eng->info.H;

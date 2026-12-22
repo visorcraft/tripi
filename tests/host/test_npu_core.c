@@ -661,7 +661,76 @@ static void test_g4_kv_min_pos_contract(void) {
         CHECK(npu.kv_min_pos[i] == 0, "NULL/0 reset clears all slots");
     }
 
-    printf("ok (4) Gemma-4 per-layer kv_min_pos contract (legacy reject, clamp, tail zero, reset)\n");
+    /* P1-01 exact global-sink rebase floor check using the production helper. */
+    const int32_t m_cases[] = { 0, 1, 32, 63, 64, 65, 200, 2048 };
+    const int32_t s_cases[] = { 0, 64 };
+    const int32_t sh_cases[] = { 128, 2500 };
+    for (size_t mi = 0; mi < sizeof(m_cases) / sizeof(m_cases[0]); mi++) {
+        int32_t m_val = m_cases[mi];
+        for (size_t si = 0; si < sizeof(s_cases) / sizeof(s_cases[0]); si++) {
+            int32_t s_glo = s_cases[si];
+            for (size_t shi = 0; shi < sizeof(sh_cases) / sizeof(sh_cases[0]); shi++) {
+                int32_t sh = sh_cases[shi];
+                int32_t exp_swa = (m_val > sh) ? (m_val - sh) : 0;
+                CHECK(tripi_g4_rebase_kv_min_pos(m_val, sh, s_glo, true) == exp_swa,
+                      "local SWA rebase shifts uniformly and clamps at 0");
+                int32_t floor_v = (s_glo > 0 && m_val < s_glo) ? m_val : (s_glo > 0 ? s_glo : 0);
+                int32_t exp_glo = (exp_swa > floor_v) ? exp_swa : floor_v;
+                CHECK(tripi_g4_rebase_kv_min_pos(m_val, sh, s_glo, false) == exp_glo,
+                      "global rebase preserves invalid sink floor");
+            }
+        }
+    }
+    CHECK(tripi_g4_rebase_kv_min_pos(32, 128, 64, false) == 32, "partial sink stays invalid across rebase");
+    CHECK(tripi_g4_rebase_kv_min_pos(2048, 2500, 64, false) == 64, "uninjected global keeps full sink invalid");
+    CHECK(tripi_g4_rebase_kv_min_pos(200, 128, 64, false) == 72, "above-sink global shifts down cleanly");
+
+    /* P2-03 tree mask validation and stale-entry clearing via tripi_npu_g4_run_graph. */
+    TriPiG4GraphDesc gd;
+    memset(&gd, 0, sizeof(gd));
+    gd.kind = TRIPI_G4_GRAPH_FULL_35L;
+    gd.real_m = 1;
+    gd.n_jobs = 0;
+    gd.n_patches = 0;
+    npu.graphs = &gd;
+    npu.n_graphs = 1;
+    npu.hdr.n_graphs = 1;
+    npu.hdr.bid_h_out = -1;
+    npu.info.is_split = true;
+    npu.dev.quarantined = false;
+    MockAipu m;
+    mock_aipu_init(&m);
+    npu.dev.io = make_mock_ops(&m);
+
+    /* Fill stale tree words to verify unused entries are cleared. */
+    for (int i = 2; i < 16; i++) full_words[i] = 0x7777;
+    uint8_t bad_short[2] = { 1, 2 };
+    uint8_t bad_unaligned[5] = { 1, 2, 3, 4, 5 };
+    uint8_t bad_oversize[60];
+    memset(bad_oversize, 0x11, sizeof(bad_oversize));
+    CHECK(tripi_npu_g4_run_graph(&npu, TRIPI_G4_GRAPH_FULL_35L, 1, 10, 11, 10, bad_short, sizeof(bad_short), NULL) == -1,
+          "short tree mask rejected");
+    CHECK(tripi_npu_g4_run_graph(&npu, TRIPI_G4_GRAPH_FULL_35L, 1, 10, 11, 10, bad_unaligned, sizeof(bad_unaligned), NULL) == -1,
+          "unaligned tree mask rejected");
+    CHECK(tripi_npu_g4_run_graph(&npu, TRIPI_G4_GRAPH_FULL_35L, 1, 10, 11, 10, bad_oversize, sizeof(bad_oversize), NULL) == -1,
+          "oversized tree mask rejected");
+
+    int32_t valid_mask[2] = { 0x13, 0x29 };
+    tripi_npu_g4_set_kv_min_pos(&npu, vals, 24);
+    CHECK(tripi_npu_g4_run_graph(&npu, TRIPI_G4_GRAPH_FULL_35L, 1, 10, 11, 10, (const uint8_t *)valid_mask, sizeof(valid_mask), NULL) == 0,
+          "valid tree mask accepted");
+    CHECK(full_words[0] == 10 && full_words[1] == 1, "pos0 and tree flag written");
+    CHECK(full_words[2] == 0x13 && full_words[3] == 0x29, "valid tree mask copied");
+    for (int i = 4; i < 16; i++) CHECK(full_words[i] == 0, "unused tree words cleared");
+    CHECK(full_words[TRIPI_NPU_G4_POSB_MIN_POS_OFF + 0] == 480, "kv_min_pos[0] copied");
+    CHECK(full_words[TRIPI_NPU_G4_POSB_MIN_POS_OFF + 23] == 64, "kv_min_pos[23] copied");
+
+    CHECK(tripi_npu_g4_run_graph(&npu, TRIPI_G4_GRAPH_FULL_35L, 1, 12, 13, 12, NULL, 0, NULL) == 0,
+          "NULL tree mask accepted");
+    CHECK(full_words[1] == 0, "tree flag cleared on NULL mask");
+    for (int i = 2; i < 16; i++) CHECK(full_words[i] == 0, "stale tree words cleared on NULL mask");
+
+    printf("ok (4) Gemma-4 per-layer kv_min_pos & tree-mask contract\n");
 }
 
 int main(void) {

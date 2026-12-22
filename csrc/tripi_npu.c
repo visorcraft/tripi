@@ -1883,12 +1883,16 @@ int tripi_npu_g4_run_graph(TriPiNpuGemma4 *npu, int kind, int real_m,
     if (npu->hdr.bid_posb >= 0 && (uint32_t)npu->hdr.bid_posb < npu->dev.n_bufs) {
         int32_t *pb = (int32_t *)npu->dev.bufs[npu->hdr.bid_posb].va;
         pb[0] = (int32_t)pos;
-        if (block_mask_opt && block_mask_bytes >= 4) {
+        if (block_mask_opt) {
+            if (block_mask_bytes < 4u || block_mask_bytes > 14u * 4u || (block_mask_bytes & 3u) != 0u) {
+                return -1;
+            }
             pb[1] = 1;
-            size_t cp = block_mask_bytes > 14u * 4u ? 14u * 4u : block_mask_bytes;
-            memcpy(&pb[2], block_mask_opt, cp);
+            memset(&pb[2], 0, 14u * 4u);
+            memcpy(&pb[2], block_mask_opt, block_mask_bytes);
         } else {
             pb[1] = 0;
+            memset(&pb[2], 0, 14u * 4u);
         }
         if (tripi_npu_g4_has_kv_min_pos(npu)) {
             memcpy(&pb[TRIPI_NPU_G4_POSB_MIN_POS_OFF], npu->kv_min_pos,
