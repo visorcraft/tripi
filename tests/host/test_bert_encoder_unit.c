@@ -824,6 +824,7 @@ static void gb_str(GgufBuf *b, const char *s) { uint64_t l = strlen(s); gb_u64(b
 static void gb_kv_str(GgufBuf *b, const char *k, const char *v) { gb_str(b, k); gb_u32(b, TRIPI_GGUF_TYPE_STRING); gb_str(b, v); }
 static void gb_kv_u32(GgufBuf *b, const char *k, uint32_t v)    { gb_str(b, k); gb_u32(b, TRIPI_GGUF_TYPE_UINT32); gb_u32(b, v); }
 static void gb_kv_f32(GgufBuf *b, const char *k, float v)       { gb_str(b, k); gb_u32(b, TRIPI_GGUF_TYPE_FLOAT32); gb_f32(b, v); }
+static void gb_kv_bool(GgufBuf *b, const char *k, bool v)       { uint8_t bv = v ? 1u : 0u; gb_str(b, k); gb_u32(b, TRIPI_GGUF_TYPE_BOOL); gb_add(b, &bv, 1u); }
 
 static void gb_ten2d_f32(GgufBuf *ti, GgufBuf *td, uint64_t *nt, const char *nm, int32_t rows, int32_t cols, const float *data) {
     gb_str(ti, nm); gb_u32(ti, 2u); gb_u64(ti, (uint64_t)cols); gb_u64(ti, (uint64_t)rows);
@@ -925,6 +926,25 @@ static void test_bert_open_gguf_roundtrip(void) {
     }
 
     unlink(path);
+
+    /* Negative check: GGUF with bert.attention.causal = true MUST be rejected by tripi_bert_enc_open_gguf()! */
+    gb_kv_bool(&kv, "bert.attention.causal", true); nkv++;
+    GgufBuf out_causal = {0};
+    gb_add(&out_causal, "GGUF", 4u); gb_u32(&out_causal, 3u); gb_u64(&out_causal, nt); gb_u64(&out_causal, nkv);
+    gb_add(&out_causal, kv.buf, kv.len); gb_add(&out_causal, ti.buf, ti.len); gb_pad32(&out_causal); gb_add(&out_causal, td.buf, td.len);
+    char cpath[128];
+    snprintf(cpath, sizeof(cpath), "/tmp/tripi_v7_bert_causal_%d.gguf", (int)getpid());
+    FILE *cfp = fopen(cpath, "wb");
+    CHECK(cfp != NULL && fwrite(out_causal.buf, 1u, out_causal.len, cfp) == out_causal.len, "write causal BERT GGUF");
+    if (cfp) fclose(cfp);
+    err[0] = '\0';
+    TriPiBertEncoder *bad_c = tripi_bert_enc_open_gguf(cpath, err, sizeof(err));
+    CHECK(bad_c == NULL && strstr(err, "causal") != NULL,
+          "tripi_bert_enc_open_gguf MUST reject bert.attention.causal=true (err=%s)", err);
+    if (bad_c) tripi_bert_enc_destroy(bad_c);
+    unlink(cpath);
+    free(out_causal.buf);
+
     free(kv.buf); free(ti.buf); free(td.buf); free(out.buf);
     synth_model_free(&sm);
 }

@@ -130,6 +130,22 @@ static double bert_kv_f64(const TriPiGgufKv *kv, double def) {
     }
 }
 
+static bool bert_kv_bool(const TriPiGgufKv *kv, bool def) {
+    if (!kv) return def;
+    switch (kv->vtype) {
+        case TRIPI_GGUF_TYPE_BOOL:   return kv->v.b;
+        case TRIPI_GGUF_TYPE_UINT8:
+        case TRIPI_GGUF_TYPE_UINT16:
+        case TRIPI_GGUF_TYPE_UINT32:
+        case TRIPI_GGUF_TYPE_UINT64: return kv->v.u64 != 0u;
+        case TRIPI_GGUF_TYPE_INT8:
+        case TRIPI_GGUF_TYPE_INT16:
+        case TRIPI_GGUF_TYPE_INT32:
+        case TRIPI_GGUF_TYPE_INT64:  return kv->v.i64 != 0;
+        default:                     return def;
+    }
+}
+
 /* ============================================================================
  * Public Name, Geometry, Packer, Config & Capability Helpers
  * ============================================================================ */
@@ -1252,6 +1268,12 @@ TriPiBertEncoder *tripi_bert_enc_open_gguf(const char *gguf_path, char *err_buf,
     cfg.unk_id = (int32_t)kv_unk;
     /* llama.cpp GGUF converters typically remap position_embd to 0-based; honor explicit key if set */
     cfg.pos_offset = (int32_t)bert_kv_i64(bert_kv_arch(g, arch_s, "position_offset"), 0);
+
+    /* Honor <arch>.attention.causal if present so causal GGUFs cannot silently open as bidirectional */
+    const TriPiGgufKv *kv_causal = bert_kv_arch(g, arch_s, "attention.causal");
+    if (kv_causal) {
+        cfg.is_bidirectional = !bert_kv_bool(kv_causal, false);
+    }
 
     if (tripi_bert_validate_config(&cfg, err_buf, err_cap) != TRIPI_BERT_OK) {
         tripi_gguf_close(g);

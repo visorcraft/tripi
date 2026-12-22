@@ -1379,10 +1379,26 @@ TriPiEmbedStatus tripi_embed_provider_encode(
             memcpy(seq_ids, raw_ids, use_n * sizeof(int32_t));
         }
         memset(seq_mask, 1u, use_n);
+        size_t active_tokens = use_n;
         if (prov->meta.pad_id >= 0 && in->kind == TRIPI_EMBED_INPUT_TOKENS) {
+            active_tokens = 0u;
             for (size_t r = 0; r < use_n; r++) {
-                if (seq_ids[r] == prov->meta.pad_id) seq_mask[r] = 0u;
+                if (seq_ids[r] == prov->meta.pad_id) {
+                    seq_mask[r] = 0u;
+                } else {
+                    active_tokens++;
+                }
             }
+        }
+        if (active_tokens == 0u) {
+            set_err(err_buf, err_cap, "input[%zu] contains only padding tokens (0 active tokens)", i);
+            st = TRIPI_EMBED_ERR_EMPTY_INPUT;
+            goto fail;
+        }
+        if (prov->meta.pooling == TRIPI_EMBED_POOL_CLS && seq_mask[0] == 0u) {
+            set_err(err_buf, err_cap, "input[%zu] token 0 is masked as pad for CLS pooling", i);
+            st = TRIPI_EMBED_ERR_EMPTY_INPUT;
+            goto fail;
         }
 
         size_t hidden_elems = (want_all_hidden ? use_n : 1u) * (size_t)prov->meta.hidden_dim;
@@ -1401,13 +1417,46 @@ TriPiEmbedStatus tripi_embed_provider_encode(
             goto fail;
         }
 
-        /* CRITICAL V2 INVARIANT: verify EVERY float was overwritten and finite! */
+        /* CRITICAL V2 INVARIANT: verify EVERY float in every active hidden row was overwritten and finite!
+         * When want_all_hidden==true, check every element of every active row (seq_mask[t]!=0) so
+         * backends that skip trailing pad rows (e.g. TriPiEngine prefill_all_h on active prefix)
+         * succeed while still catching any unwritten/partial/non-finite float in any active row. */
         TriPiEmbedSentinelReport srep;
-        if (!tripi_embed_verify_sentinel(hidden_buf, hidden_elems, &srep)) {
+        memset(&srep, 0, sizeof(srep));
+        srep.ok = true;
+        size_t checked_elems = 0u;
+        if (!want_all_hidden) {
+            checked_elems = (size_t)prov->meta.hidden_dim;
+            (void)tripi_embed_verify_sentinel(hidden_buf, checked_elems, &srep);
+        } else {
+            bool first_bad_set = false;
+            const size_t Hsz = (size_t)prov->meta.hidden_dim;
+            for (size_t t = 0; t < use_n; t++) {
+                if (seq_mask[t] == 0u) continue;
+                TriPiEmbedSentinelReport rrep;
+                if (!tripi_embed_verify_sentinel(hidden_buf + t * Hsz, Hsz, &rrep)) {
+                    srep.ok = false;
+                    if (!first_bad_set) {
+                        srep.first_bad_index = t * Hsz + rrep.first_bad_index;
+                        first_bad_set = true;
+                    }
+                    if (rrep.unwritten_sentinel) {
+                        srep.unwritten_sentinel = true;
+                        srep.sentinel_count    += rrep.sentinel_count;
+                    }
+                    if (rrep.nonfinite_value) {
+                        srep.nonfinite_value = true;
+                        srep.nonfinite_count += rrep.nonfinite_count;
+                    }
+                }
+                checked_elems += Hsz;
+            }
+        }
+        if (!srep.ok) {
             if (srep.unwritten_sentinel) {
                 set_err(err_buf, err_cap,
                         "input[%zu] hidden buffer retained sentinel 0x7FC0BEEF (%zu/%zu unwritten, first idx=%zu)",
-                        i, srep.sentinel_count, hidden_elems, srep.first_bad_index);
+                        i, srep.sentinel_count, checked_elems, srep.first_bad_index);
                 detail = TRIPI_EMBED_CTX_ERR_SENTINEL;
                 st     = TRIPI_EMBED_ERR_MISSING_MATRIX;
             } else {

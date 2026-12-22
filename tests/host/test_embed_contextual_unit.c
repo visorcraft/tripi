@@ -322,6 +322,8 @@ typedef enum {
     MOCK_MODE_NAN             = 3, /* overwrites element 3 with quiet NaN != sentinel */
     MOCK_MODE_ZERO_NORM       = 4, /* writes all zeros -> degenerate norm */
     MOCK_MODE_BACKEND_ERR     = 5, /* returns -1 */
+    MOCK_MODE_ACTIVE_ROWS_ONLY = 6, /* writes only active_n rows (skips trailing pad rows, like TriPiEngine) */
+    MOCK_MODE_ACTIVE_PARTIAL   = 7, /* writes active_n rows except leaves last float of last active row as sentinel */
 } MockMode;
 
 typedef struct {
@@ -417,6 +419,32 @@ static int mock_forward_hidden(
     } else if (b->mode == MOCK_MODE_ZERO_NORM) {
         memset(out_hidden, 0, total * sizeof(float));
         rc = 0;
+    } else if (b->mode == MOCK_MODE_ACTIVE_ROWS_ONLY || b->mode == MOCK_MODE_ACTIVE_PARTIAL) {
+        int32_t active_n = n_tokens;
+        if (attention_mask_opt) {
+            while (active_n > 0 && attention_mask_opt[active_n - 1] == 0u) active_n--;
+        }
+        if (active_n <= 0) {
+            snprintf(err_buf, err_cap, "all tokens masked as pad");
+            rc = -1;
+        } else if (want_all_hidden) {
+            for (int32_t t = 0; t < active_n; t++) {
+                for (int32_t d = 0; d < H; d++) {
+                    if (b->mode == MOCK_MODE_ACTIVE_PARTIAL && t == active_n - 1 && d == H - 1) {
+                        continue; /* leave 1 float in active row untouched as 0x7FC0BEEF */
+                    }
+                    out_hidden[(size_t)t * (size_t)H + (size_t)d] =
+                        synth_hidden_val(token_ids, attention_mask_opt, n_tokens, t, d);
+                }
+            }
+            /* Trailing pad rows [active_n..n_tokens-1] deliberately left as 0x7FC0BEEF */
+            rc = 0;
+        } else {
+            for (int32_t d = 0; d < H; d++) {
+                out_hidden[d] = synth_hidden_val(token_ids, attention_mask_opt, n_tokens, active_n - 1, d);
+            }
+            rc = 0;
+        }
     } else {
         if (want_all_hidden) {
             for (int32_t t = 0; t < n_tokens; t++) {
@@ -592,6 +620,90 @@ static void test_sentinel_verification(void) {
           "all-zero hidden output must fail with DEGENERATE_NORM (st=%d)", (int)st);
     tripi_embed_provider_destroy(p_zero);
     mock_backend_destroy(&bad_zero);
+
+    /* Regression checks: padded token-ID handling (all-pad -> EMPTY_INPUT / HTTP 400;
+     * active-rows-only backend with trailing pad passes mean pooling; missing 1 float in
+     * an active row still fails SENTINEL). */
+    MockCtxBackend be_act_only, be_act_part;
+    mock_backend_init(&be_act_only, H, MOCK_MODE_ACTIVE_ROWS_ONLY);
+    mock_backend_init(&be_act_part, H, MOCK_MODE_ACTIVE_PARTIAL);
+
+    TriPiEmbedConfig mcfg;
+    tripi_embed_config_init(&mcfg);
+    mcfg.meta.arch_kind  = TRIPI_EMBED_ARCH_BERT;
+    mcfg.meta.pooling    = TRIPI_EMBED_POOL_MEAN;
+    mcfg.meta.hidden_dim = H;
+    mcfg.meta.vocab_size = 257;
+    mcfg.meta.pad_id     = 0;
+    mcfg.probe_on_create = true;
+
+    TriPiEmbedProvider *p_act = tripi_embed_provider_create("mean-pad-ok", NULL, &ops, &be_act_only, &mcfg, err, sizeof(err));
+    CHECK(p_act != NULL && tripi_embed_provider_hidden_verified(p_act), "create active-rows-only provider: %s", err);
+
+    /* (a) All-pad token input -> pre-forward TRIPI_EMBED_ERR_EMPTY_INPUT (HTTP 400), never backend HTTP 500 */
+    int32_t all_pad_ids[4] = { 0, 0, 0, 0 };
+    TriPiEmbedInput pad_in = { .kind = TRIPI_EMBED_INPUT_TOKENS, .token_ids = all_pad_ids, .n_tokens = 4u };
+    TriPiEmbedRequest pad_req;
+    tripi_embed_request_init(&pad_req);
+    pad_req.inputs = &pad_in; pad_req.n_inputs = 1u;
+    int calls_before_pad = atomic_load(&be_act_only.forward_calls);
+    st = tripi_embed_provider_encode(p_act, &pad_req, NULL, NULL, &resp, &detail, err, sizeof(err));
+    CHECK(st == TRIPI_EMBED_ERR_EMPTY_INPUT && tripi_embed_status_http(st) == 400 &&
+          atomic_load(&be_act_only.forward_calls) == calls_before_pad,
+          "all-pad input must fail pre-forward with EMPTY_INPUT/400 (st=%d calls=%d)",
+          (int)st, atomic_load(&be_act_only.forward_calls) - calls_before_pad);
+
+    /* Also verify all-pad input through OpenAI JSON handler returns HTTP 400 */
+    TriPiEmbedOwner *pad_owner = tripi_embed_owner_create(p_act, NULL, err, sizeof(err));
+    CHECK(pad_owner != NULL, "create pad owner");
+    int http_pad = 0;
+    TriPiJsonBuf jb_pad;
+    tripi_jb_init(&jb_pad, 256u);
+    const char *j_all_pad = "{\"model\":\"mean-pad-ok\",\"input\":[0,0,0]}";
+    TriPiEmbedStatus jst_pad = tripi_embed_ctx_handle_openai_json(
+        pad_owner, "mean-pad-ok", TRIPI_EMBED_ROLE_CONTEXTUAL, true,
+        j_all_pad, strlen(j_all_pad), &http_pad, &jb_pad);
+    CHECK(jst_pad == TRIPI_EMBED_ERR_EMPTY_INPUT && http_pad == 400,
+          "OpenAI JSON all-pad input must return HTTP 400 (st=%d http=%d)", (int)jst_pad, http_pad);
+    tripi_jb_free(&jb_pad);
+    tripi_embed_owner_destroy(pad_owner);
+
+    /* (b) want_all_hidden=true (mean pooling) with trailing pad tokens where backend only writes
+     * active_n rows (leaving trailing pad rows as 0x7FC0BEEF) -> MUST PASS and match float64 ref! */
+    int32_t trail_pad_ids[6] = { 12, 34, 56, 78, 0, 0 };
+    uint8_t trail_pad_msk[6] = { 1, 1, 1, 1, 0, 0 };
+    TriPiEmbedInput tp_in = { .kind = TRIPI_EMBED_INPUT_TOKENS, .token_ids = trail_pad_ids, .n_tokens = 6u };
+    TriPiEmbedRequest tp_req;
+    tripi_embed_request_init(&tp_req);
+    tp_req.inputs = &tp_in; tp_req.n_inputs = 1u;
+    st = tripi_embed_provider_encode(p_act, &tp_req, NULL, NULL, &resp, &detail, err, sizeof(err));
+    CHECK(st == TRIPI_EMBED_OK && detail == TRIPI_EMBED_CTX_OK,
+          "active-rows-only backend with trailing pad must pass (st=%d detail=%d err=%s)",
+          (int)st, (int)detail, err);
+    if (st == TRIPI_EMBED_OK) {
+        double ref_tp[32];
+        ref_pool_and_mrl_f64(trail_pad_ids, trail_pad_msk, 6, H, TRIPI_EMBED_POOL_MEAN, H, true, ref_tp);
+        double merr = 0.0;
+        for (int32_t d = 0; d < H; d++) {
+            double df = fabs((double)resp.vectors[d] - ref_tp[d]);
+            if (df > merr) merr = df;
+        }
+        CHECK(merr < 1e-6, "active-rows-only mean pooling parity failed (merr=%.3e)", merr);
+        tripi_embed_response_free(&resp);
+    }
+    tripi_embed_provider_destroy(p_act);
+
+    /* (c) Same trailing-pad sequence, but backend leaves 1 float of an ACTIVE row unwritten -> MUST FAIL SENTINEL! */
+    mcfg.probe_on_create = false;
+    TriPiEmbedProvider *p_apart = tripi_embed_provider_create("mean-pad-part", NULL, &ops, &be_act_part, &mcfg, err, sizeof(err));
+    CHECK(p_apart != NULL, "create active-partial provider");
+    st = tripi_embed_provider_encode(p_apart, &tp_req, NULL, NULL, &resp, &detail, err, sizeof(err));
+    CHECK(st != TRIPI_EMBED_OK && detail == TRIPI_EMBED_CTX_ERR_SENTINEL,
+          "missing 1 float in active row with trailing pad must still fail SENTINEL (st=%d detail=%d)",
+          (int)st, (int)detail);
+    tripi_embed_provider_destroy(p_apart);
+    mock_backend_destroy(&be_act_only);
+    mock_backend_destroy(&be_act_part);
 }
 
 /* ============================================================================
