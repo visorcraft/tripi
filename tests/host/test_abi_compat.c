@@ -24,6 +24,7 @@
  */
 #include "tripi_engine_abi.h"
 #include "tripi_engine_c.h"
+#include "tripi_req_opts.h"
 #include "tripi_stream.h"
 #include "abi_v1_0_snapshot.h"
 
@@ -562,6 +563,19 @@ int tripi_engine_generate_ids(TriPiEngine *eng,
         free(ids);
     }
     return 0;
+}
+
+int tripi_engine_generate_ids_opts(TriPiEngine *eng,
+                                   const int32_t *prompt_ids, int n_prompt,
+                                   const TriPiGenParams *params,
+                                   const TriPiReqOptions *opts,
+                                   TriPiTokenCallback cb, void *cb_user,
+                                   int32_t **out_ids_opt, int *out_n_ids_opt,
+                                   TriPiGenStats *out_stats) {
+    (void)opts;
+    return tripi_engine_generate_ids(eng, prompt_ids, n_prompt, params,
+                                     cb, cb_user,
+                                     out_ids_opt, out_n_ids_opt, out_stats);
 }
 
 /* ============================================================================

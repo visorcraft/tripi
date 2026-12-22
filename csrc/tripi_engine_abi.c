@@ -4,6 +4,7 @@
  */
 #include "tripi_engine_abi.h"
 #include "tripi_engine_c.h"
+#include "tripi_req_opts.h"
 #include "tripi_config.h"
 #include "tripi_registry.h"
 
@@ -316,17 +317,62 @@ int tripi_abi_engine_generate_ids_ex(TriPiEngine *eng,
     if (params && abi_read_struct_size(params) != sizeof(*params)) return -1;
     if (out_stats && abi_read_struct_size(out_stats) != sizeof(*out_stats)) return -1;
 
+    /* NULL opts strictly preserves exact v1.0 generation semantics. */
+    if (!opts) {
+        return tripi_abi_engine_generate_ids(eng, prompt_ids, n_prompt, params,
+                                             cb, cb_user,
+                                             out_ids_opt, out_n_ids_opt, out_stats);
+    }
+
     TriPiAbiGenOptions resolved_opts;
     if (tripi_abi_validate_gen_options(opts, &resolved_opts) != 0) {
         return -1;
     }
     (void)resolved_opts;
 
-    /* ABI v1.1 defines no active override flags; NULL and validated default options
-     * execute with identical semantics to tripi_abi_engine_generate_ids(). */
-    return tripi_abi_engine_generate_ids(eng, prompt_ids, n_prompt, params,
-                                         cb, cb_user,
-                                         out_ids_opt, out_n_ids_opt, out_stats);
+    TriPiReqOptions req_opts;
+    if (tripi_req_opts_from_abi(opts, NULL, &req_opts) != 0) {
+        return -1;
+    }
+
+    TriPiGenParams gp;
+    tripi_gen_params_default(&gp);
+    if (params) {
+        gp.max_new        = params->max_new;
+        gp.temperature    = params->temperature;
+        gp.top_k          = params->top_k;
+        gp.top_p          = params->top_p;
+        gp.repeat_penalty = params->repeat_penalty;
+        gp.seed           = params->seed;
+        gp.mtp_policy     = (TriPiPolicy)params->mtp_policy;
+        gp.pld_policy     = (TriPiPolicy)params->pld_policy;
+        gp.eagle3_policy  = (TriPiPolicy)params->eagle3_policy;
+        gp.drafter_policy = (TriPiPolicy)params->drafter_policy;
+        gp.stop_strings   = params->stop_strings;
+        gp.n_stop_strings = params->n_stop_strings;
+    }
+
+    TriPiGenStats st;
+    memset(&st, 0, sizeof(st));
+    int rc = tripi_engine_generate_ids_opts(eng, prompt_ids, n_prompt, &gp, &req_opts,
+                                            (TriPiTokenCallback)cb, cb_user,
+                                            out_ids_opt, out_n_ids_opt,
+                                            out_stats ? &st : NULL);
+    tripi_req_opts_destroy(&req_opts);
+    if (out_stats) {
+        memset(out_stats, 0, sizeof(*out_stats));
+        out_stats->struct_size      = (uint32_t)sizeof(*out_stats);
+        out_stats->prompt_tokens    = st.prompt_tokens;
+        out_stats->generated_tokens = st.generated_tokens;
+        out_stats->prefill_s        = st.prefill_s;
+        out_stats->decode_s         = st.decode_s;
+        out_stats->pp_tps           = st.pp_tps;
+        out_stats->decode_tps       = st.decode_tps;
+        out_stats->ttft_ms          = st.ttft_ms;
+        memcpy(out_stats->finish_reason, st.finish_reason, sizeof(out_stats->finish_reason));
+        out_stats->finish_reason[sizeof(out_stats->finish_reason) - 1] = '\0';
+    }
+    return rc;
 }
 
 static const char ABI_SPIECE_UNDERLINE[3] = { (char)0xE2, (char)0x96, (char)0x81 };

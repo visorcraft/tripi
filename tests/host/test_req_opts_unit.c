@@ -448,6 +448,9 @@ int tripi_v2_moe_slot_deserialize(int slot_id, const void *buf, size_t len, int 
     return 0;
 }
 void tripi_v2_moe_slot_free_all(void) {}
+int  tripi_engine_bind_context(const TriPiEngine *eng) { (void)eng; return 0; }
+void tripi_engine_unbind_context(const TriPiEngine *eng) { (void)eng; }
+void tripi_engine_free_family_slots(TriPiEngine *eng) { (void)eng; }
 int  tripi_v2_moe_batch_snapshot(int B, const int *sids) {
     if (!g_active_syn) return -1;
     for (int i = 0; i < B; i++) g_active_syn->snap_slots[sids[i]] = g_active_syn->slots[sids[i]];

@@ -3420,8 +3420,7 @@ static void *scheduler_main(void *arg) {
     /* Bind engine's R1 thread-local backend contexts on the scheduler worker thread
      * before any direct backend_slot_* / disk checkpoint calls. */
     if (s->eng) {
-        TriPiEngineInfo w_info;
-        tripi_engine_info(s->eng, &w_info);
+        (void)tripi_engine_bind_context(s->eng);
     }
     /* Scheduler thread executes tid=0 of the A720 v2 pool; pin it directly to P.cpu_ids[0]. */
     tripi_v2_pin_caller();
@@ -3700,8 +3699,12 @@ void tripi_scheduler_destroy(TriPiScheduler *s) {
     for (int i = 0; i < TRIPI_SCHED_MAX_SLOTS; i++) {
         free(s->prefixes[i].tokens);
     }
-    if (s->info.family == TRIPI_FAMILY_MOE)   tripi_v2_moe_slot_free_all();
-    if (s->info.family == TRIPI_FAMILY_QWEN4) tripi_v2_q4_slot_free_all();
+    if (s->eng) {
+        tripi_engine_free_family_slots(s->eng);
+    } else {
+        if (s->info.family == TRIPI_FAMILY_MOE)   tripi_v2_moe_slot_free_all();
+        if (s->info.family == TRIPI_FAMILY_QWEN4) tripi_v2_q4_slot_free_all();
+    }
     pthread_cond_destroy(&s->excl_cv);
     pthread_cond_destroy(&s->wake_cv);
     pthread_mutex_destroy(&s->mu);

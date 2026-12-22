@@ -63,12 +63,14 @@ typedef void (*VisFaultNotifyFn)(uint32_t dom_mask, int reason, const char *deta
 static _Atomic int       g_vis_gpu_quarantined = 0;
 static _Atomic uintptr_t g_vis_fault_cb        = 0;
 
+__attribute__((visibility("default")))
 void tripi_vision_set_fault_callback(VisFaultNotifyFn cb) {
     uintptr_t raw = 0u;
     memcpy(&raw, &cb, sizeof(cb));
     atomic_store_explicit(&g_vis_fault_cb, raw, memory_order_release);
 }
 
+__attribute__((visibility("default")))
 int tripi_vision_gpu_is_faulted(const TriPiVisSpec *spec) {
     if (atomic_load_explicit(&g_vis_gpu_quarantined, memory_order_acquire) != 0) return 1;
     if (spec && spec->gpu_ctx) {

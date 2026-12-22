@@ -50,6 +50,7 @@ done
 ENGINE_SRCS=(
     "$ROOT/csrc/tripi_config.c"
     "$ROOT/csrc/tripi_registry.c"
+    "$ROOT/csrc/tripi_req_opts.c"
     "$ROOT/csrc/tripi_engine_c.c"
     "$ROOT/csrc/tripi_engine_abi.c"
     "$ROOT/csrc/tripi_sampler.c"
@@ -90,6 +91,7 @@ build_and_test() {
 #include <stdlib.h>
 #include <string.h>
 #include "tripi_engine_c.h"
+#include "tripi_req_opts.h"
 
 uint32_t tripi_v2_abi_version(void) { return ${V2_ABI_VER}; }
 bool tripi_pixel_is_model_path(const char *p) { (void)p; return false; }
@@ -143,6 +145,19 @@ int tripi_engine_generate_ids(TriPiEngine *eng,
     }
     return 0;
 }
+
+int tripi_engine_generate_ids_opts(TriPiEngine *eng,
+                                   const int32_t *prompt_ids, int n_prompt,
+                                   const TriPiGenParams *params,
+                                   const TriPiReqOptions *opts,
+                                   TriPiTokenCallback cb, void *cb_user,
+                                   int32_t **out_ids_opt, int *out_n_ids_opt,
+                                   TriPiGenStats *out_stats) {
+    (void)opts;
+    return tripi_engine_generate_ids(eng, prompt_ids, n_prompt, params,
+                                     cb, cb_user,
+                                     out_ids_opt, out_n_ids_opt, out_stats);
+}
 EOF
     "$CC" -std=gnu11 -O1 -g -fPIC -Wall -Wextra -Werror -Wno-unused-parameter \
         -I"$ROOT/csrc" "${extra_flags[@]}" -c "$work/stubs_typed.c" -o "$work/obj/stubs_typed.o"
@@ -152,7 +167,7 @@ EOF
         while IFS= read -r sym; do
             [ -z "$sym" ] && continue
             case "$sym" in
-                tripi_v2_abi_version|tripi_pixel_is_model_path|tripi_engine_generate_ids)
+                tripi_v2_abi_version|tripi_pixel_is_model_path|tripi_engine_generate_ids|tripi_engine_generate_ids_opts)
                     continue ;;
             esac
             echo "int ${sym}(void) { return -1; }"

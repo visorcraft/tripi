@@ -865,12 +865,14 @@ typedef void (*CixFaultNotifyFn)(uint32_t dom_mask, int reason, const char *deta
 static volatile uint32_t  g_cix_fault_mask = 0u;
 static volatile uintptr_t g_cix_fault_cb   = 0u;
 
+__attribute__((visibility("default")))
 void tripi_cix_set_fault_callback(CixFaultNotifyFn cb) {
     uintptr_t raw = 0u;
     memcpy(&raw, &cb, sizeof(cb));
     __atomic_store_n(&g_cix_fault_cb, raw, __ATOMIC_RELEASE);
 }
 
+__attribute__((visibility("default")))
 uint32_t tripi_cix_fault_mask(void) {
     return __atomic_load_n(&g_cix_fault_mask, __ATOMIC_ACQUIRE);
 }

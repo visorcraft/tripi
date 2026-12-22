@@ -66,6 +66,9 @@ TRIPI_ENGINE_1.0 {
         tripi_engine_resolved_config;
         tripi_engine_descriptor;
         tripi_engine_info;
+        tripi_engine_bind_context;
+        tripi_engine_unbind_context;
+        tripi_engine_free_family_slots;
         tripi_engine_stream_stats;
         tripi_engine_tokenizer;
         tripi_engine_gguf;
@@ -100,6 +103,31 @@ TRIPI_ENGINE_1.0 {
         tripi_engine_generate_gemma4_from_kv;
         tripi_engine_generate_embeds;
         tripi_engine_generate_ids;
+        tripi_engine_generate_embeds_handoff_opts;
+        tripi_engine_generate_embeds_opts;
+        tripi_engine_generate_gemma4_from_kv_opts;
+        tripi_engine_generate_gemma4_resume_opts;
+        tripi_engine_generate_ids_opts;
+        tripi_req_opts_add_adapter;
+        tripi_req_opts_add_logit_bias;
+        tripi_req_opts_add_stop;
+        tripi_req_opts_clone;
+        tripi_req_opts_destroy;
+        tripi_req_opts_equal;
+        tripi_req_opts_from_abi;
+        tripi_req_opts_hash_ctx_key_v2;
+        tripi_req_opts_hash_prefix_key_v2;
+        tripi_req_opts_has_sampling_extensions;
+        tripi_req_opts_init_default;
+        tripi_req_opts_is_empty;
+        tripi_req_opts_set_constraint;
+        tripi_req_opts_set_conversation_id;
+        tripi_req_opts_set_model_namespace;
+        tripi_req_opts_set_renderer_digest;
+        tripi_req_opts_set_request_id;
+        tripi_req_opts_set_state_options_digest;
+        tripi_req_opts_set_tenant_id;
+        tripi_req_opts_validate;
         tripi_proc_mem_mib;
 
         /* Runtime support symbols required by tripi-cli, tripi-server, tripi-bench */

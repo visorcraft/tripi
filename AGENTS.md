@@ -16,10 +16,10 @@ TriPi is a C11 and Vulkan SPIR-V heterogeneous 5-complex inference engine for CI
 ## Build & Verification Commands
 
 ### Host-Native Verification (ASan + UBSan + LSan + TSan)
-Run the full **36-entry portable host verification manifest** (`28` Make targets + `3` Section-9 programs from `tests/host/run_section9_models.sh` + `1` standalone decode-acceleration sanitizer build + `4` dry runs) via `make ci-host` (`bash scripts/ci_host_suites.sh`), plus CI gate negative/safety self-tests via `make test-ci-gates` (`bash tests/host/test_ci_gates.sh`). Note that `make strict-test` executes **only** the CIX P1 hardware binary (`tripi-test`) and does **not** run host suites.
+Run the full **41-entry portable host verification manifest** (`33` Make targets + `3` Section-9 programs from `tests/host/run_section9_models.sh` + `1` standalone decode-acceleration sanitizer build + `4` dry runs) via `make ci-host` (`bash scripts/ci_host_suites.sh`), plus CI gate negative/safety self-tests via `make test-ci-gates` (`bash tests/host/test_ci_gates.sh`). Note that `make strict-test` executes **only** the CIX P1 hardware binary (`tripi-test`) and does **not** run host suites.
 
 ```bash
-# Preferred manifest runner (reports all 36 entries separately, sanitizer modes, skips, and live tripi-test inventory):
+# Preferred manifest runner (reports all 41 entries separately, sanitizer modes, skips, and live tripi-test inventory):
 make ci-host
 make test-ci-gates
 
@@ -31,7 +31,8 @@ make test-r8-unit test-wire-models test-stream-policy-unit test-spec-econ-unit \
      test-recall-pack-unit test-moe-prune-unit test-gauntlet-unit test-recall-mcp-unit \
      test-lfm3-vl-unit test-mkkv-unit test-sampler-golden test-api-transcript-goldens \
      test-eval-harness-unit test-fuzz-corpus test-strict-cfg-unit \
-     test-safetensors-portable-unit
+     test-safetensors-portable-unit test-req-opts-unit test-http-framing-unit \
+     test-python-abi-unit test-model-catalog-unit test-hf-quantize-unit
 bash tests/host/run_section9_models.sh
 bash scripts/run_agent_gauntlet.sh --dry-run
 bash scripts/run_agent_gauntlet.sh --recall-eval --dry-run
