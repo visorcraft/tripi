@@ -16,9 +16,14 @@ TriPi is a C11 and Vulkan SPIR-V heterogeneous 5-complex inference engine for CI
 ## Build & Verification Commands
 
 ### Host-Native Verification (ASan + UBSan + LSan + TSan)
-Run all 24 host test suites from the repo root:
+Run the full **28-entry portable host verification manifest** (`21` Make targets + `3` Section-9 programs from `tests/host/run_section9_models.sh` + `1` standalone decode-acceleration sanitizer build + `3` dry runs) via `make ci-host` (`bash scripts/ci_host_suites.sh`), plus CI gate negative/safety self-tests via `make test-ci-gates` (`bash tests/host/test_ci_gates.sh`). Note that `make strict-test` executes **only** the CIX P1 hardware binary (`tripi-test`) and does **not** run host suites.
 
 ```bash
+# Preferred manifest runner (reports all 28 entries separately, sanitizer modes, skips, and live tripi-test inventory):
+make ci-host
+make test-ci-gates
+
+# Equivalent explicit commands:
 make test-r8-unit test-wire-models test-stream-policy-unit test-spec-econ-unit \
      test-placement-unit test-ollama-unit test-registry-unit test-abi-smoke \
      test-multi-instance test-npu-core-unit test-tnpu-small-m test-sched-unit \
@@ -36,16 +41,22 @@ gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
 ```
 
 ### ARM64 Cross-Compile Check (on x86_64 host)
+Note: x86_64 runs portable host tests and AArch64 cross-checks only; unconditional NEON and ARM FP16 paths preclude treating x86_64 as a production build.
 ```bash
+# Full Makefile-derived AArch64 cross-check (with .inc dependency awareness and unique /tmp outputs):
+make ci-crosscheck
+
+# Single-file spot check:
 zig cc -target aarch64-linux-gnu -mcpu=cortex_a720 -std=gnu11 -O2 \
-    -Wall -Wextra -Wno-unused-function -I csrc -c <file.c> -o /tmp/chk.o
+    -Wall -Wextra -Wno-unused-function -I csrc -c <file.c> -o /tmp/chk_<unique>.o
 ```
 
 ### CIX P1 Hardware Build & Gate (ARM64)
+Execute on a trusted CIX P1 (Sky1 / CD8180) board and record status (`PENDING` / `FAILED` / `MEASURED`) using the template in `docs/CI_AND_TESTING.md`. `csrc/tripi_test.c` has `79` live registered cases (`32` model-dependent); a registration count never establishes a passing board run. Keep `TRIPI_MODELS_DIR=/nonexistent` strictly local to `anima_dit_unit` in `Makefile`'s `sanitize` target.
 ```bash
-make -j8                 # Standard release build (LTO=1 default; pass LTO=0 for fast dev builds, PGO=gen/use supported)
-make strict-test         # Full CIX P1 hardware verification suite (zero skipped/failed)
-make sanitize            # ARM64 ASan + UBSan suite
+make -j8 WERROR=1        # Release build with opt-in -Werror (LTO=1 default; LTO=0 for fast dev builds; PGO=gen/use supported)
+make strict-test         # CIX P1 hardware verification suite ONLY (zero skipped/failed; --filter asserts nonzero selection)
+make sanitize WERROR=1   # ARM64 ASan + UBSan suite (55 filtered cases)
 make bench               # Fleet benchmark scoreboard
 ./build/tripi-bench --paired-ab <target> --env-a "..." --env-b "..." --blocks 2 --aa-blocks 3
 ```
@@ -67,9 +78,13 @@ make bench               # Fleet benchmark scoreboard
    - Vision GPU fence/reset/timeout failures (`5.0 s`) must set `gpu->faulted = 1`, skip GPU mirroring/submission on subsequent calls, and fall back to full CPU projection.
 4. **CIX P1 Board Safety Rules:**
    - **Never** write to `/sys/class/devfreq/*aipu*` (causes kernel lockup).
-   - **Never** send `kill -9` to an active PanVK GPU process.
+   - **Never** send `kill -9` (`SIGKILL`) to an active PanVK GPU process. Subprocess server teardown (`test_stop_server_safe` in `csrc/tripi_test.c`) must send `SIGTERM` -> bounded grace wait -> `SIGINT` -> bounded second wait -> on hang report live PID, fail the case, mark `g_board_unsafe`, and stop dependent hardware tests while leaving the process running.
    - Always restore normal clocks with `./scripts/perf_mode.sh off` after benchmarking.
-5. **Documentation & Release Hygiene:**
+   - Keep untrusted PR code strictly off CIX P1 hardware runners.
+5. **Configuration Precedence & Feature Gating:**
+   - Expose one authoritative option per behavior using `explicit CLI/API > config file > TRIPI_<AREA>_<NAME> env > arch/library default` (see `docs/CI_AND_TESTING.md`).
+   - Preserve existing defaults; gate new behavior that alters results, resource use, or exposure behind opt-in controls. Safety fixes apply unconditionally.
+6. **Documentation & Release Hygiene:**
    - Keep all public documentation CIX P1 (Sky1 / CD8180) board-agnostic; avoid referencing internal hostnames or over-mentioning a single SBC brand.
    - Never fabricate weights, mocks, or benchmark numbers.
    - **Mandatory Scoreboard & Catalog Update for New/Optimized Models:** Whenever a new model achieves optimal performance, always add its `tripi-bench` target(s) in `csrc/tripi_bench.c`, run them on CIX P1 hardware (`./scripts/perf_mode.sh on`, then `off`), merge the live JSON output into `bench/scoreboard.json` (keeping `total_models` and `total_targets` synchronized), and update `docs/models/<slug>.md`, `docs/models/README.md`, `docs/BENCHMARKS.md`, and `README.md`.

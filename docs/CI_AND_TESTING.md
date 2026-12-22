@@ -1,0 +1,243 @@
+# CI, Testing & CIX P1 Hardware Gate
+
+This guide defines the authoritative portable verification manifest, AArch64 cross-compilation gate, read-only PR CI workflow, configuration precedence rules, safe board teardown contract, and CIX P1 hardware gate record format for **TriPi**.
+
+---
+
+## 1. Portable vs. CIX P1 Hardware Verification
+
+TriPi separates **portable host verification** from **CIX P1 (Sky1 / CD8180) hardware verification**:
+
+- **Portable x86_64 CI is NOT a production build.** Unconditional ARMv9.2 NEON and ARM FP16 code paths in the core runtime preclude treating x86_64 compilation or tests as a production target. x86_64 runners execute portable sanitizer/TSan host unit tests, ABI/export checks, dry runs, and AArch64 (`cortex_a720`) cross-compilation checks only.
+- **`make strict-test` does NOT run host suites.** `make strict-test` executes `./build/tripi-test --strict-board` (the native ARM64 CIX P1 hardware & model verification binary) and fails if any registered case skips. Portable host sanitizer and TSan suites run separately via `make ci-host` (`bash scripts/ci_host_suites.sh`).
+- **A live registration count cannot establish a passing board result.** `scripts/ci_host_suites.sh` inspects `csrc/tripi_test.c` to report live registration counts and model-dependent inventory (`79` registered cases at baseline), while explicitly marking board execution status as pending until measured on CIX P1 hardware.
+- **Untrusted PR code never runs on hardware runners.** Pull requests run exclusively on read-only GitHub-hosted portable runners (`.github/workflows/ci.yml`). Real CIX P1 hardware gates run only via manual or trusted maintainer execution.
+
+---
+
+## 2. Authoritative Host Verification Manifest (`make ci-host`)
+
+Run the complete portable host manifest from the repository root:
+
+```bash
+make ci-host
+# equivalent to:
+bash scripts/ci_host_suites.sh
+```
+
+`scripts/ci_host_suites.sh` verifies `VERSION` / `csrc/tripi_version.h` sync, explicit `csrc/exports/libtripi_engine.map` hygiene, bidirectional manifest completeness against `Makefile` and `tests/host/run_section9_models.sh`, and `TRIPI_MODELS_DIR=/nonexistent` locality (strictly local to `anima_dit_unit` in `Makefile`'s `sanitize` target, never exported globally). It runs and reports all **28 manifest entries** separately with sanitizer mode tracking and unexpected-skip detection:
+
+### 2.1 Make Host Targets (21 Entries)
+
+| # | Make Target | Sanitizer / Verification Mode |
+|---:|---|---|
+| 1 | `test-r8-unit` | ASan + UBSan + LSan, TSan |
+| 2 | `test-wire-models` | ASan + UBSan + LSan |
+| 3 | `test-stream-policy-unit` | ASan + UBSan + LSan, TSan (`+liburing` variant when `<liburing.h>` present; required in CI via `--require-uring`) |
+| 4 | `test-spec-econ-unit` | ASan + UBSan + LSan |
+| 5 | `test-placement-unit` | ASan + UBSan + LSan |
+| 6 | `test-ollama-unit` | ASan + UBSan + LSan, TSan |
+| 7 | `test-registry-unit` | ASan + UBSan + LSan, TSan |
+| 8 | `test-abi-smoke` | Release + ASan + UBSan + LSan (`libtripi_engine.so.1` SONAME, `$ORIGIN` RPATH, staged install/uninstall, external client) |
+| 9 | `test-multi-instance` | ASan + UBSan + LSan, TSan |
+| 10 | `test-npu-core-unit` | ASan + UBSan + LSan, TSan |
+| 11 | `test-tnpu-small-m` | ASan + UBSan + LSan |
+| 12 | `test-sched-unit` | ASan + UBSan + LSan (40-seed differential sweep), TSan |
+| 13 | `test-spec-moe-mask-unit` | ASan + UBSan + LSan |
+| 14 | `test-kv-hadamard-unit` | ASan + UBSan + LSan |
+| 15 | `test-kv-compact-unit` | ASan + UBSan + LSan |
+| 16 | `test-recall-pack-unit` | ASan + UBSan + LSan |
+| 17 | `test-moe-prune-unit` | ASan + UBSan + LSan |
+| 18 | `test-gauntlet-unit` | Shell / Python 3 mock HTTP + CLI harness |
+| 19 | `test-recall-mcp-unit` | Shell / Python 3 stdio JSON-RPC MCP harness |
+| 20 | `test-lfm3-vl-unit` | ASan + UBSan + LSan |
+| 21 | `test-mkkv-unit` | ASan + UBSan + LSan |
+
+### 2.2 Section 9 Model Host Programs (3 Separate Entries from `tests/host/run_section9_models.sh`)
+
+| # | Entry | Sanitizer Mode |
+|---:|---|---|
+| 22 | `section9:test_bonsai2_vision` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
+| 23 | `section9:test_nemotron_cascade3` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
+| 24 | `section9:test_ideogram4` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
+
+### 2.3 Standalone Decode-Acceleration Sanitizer Build (1 Entry)
+
+| # | Entry | Sanitizer Mode |
+|---:|---|---|
+| 25 | `standalone:test_decode_accel_unit` | ASan + UBSan + LSan (`tests/host/test_decode_accel_unit.c` + `csrc/tripi_sampler.c`) |
+
+### 2.4 Script Dry Runs (3 Separate Entries)
+
+| # | Entry | Command |
+|---:|---|---|
+| 26 | `dry-run:agent-gauntlet` | `bash scripts/run_agent_gauntlet.sh --dry-run` |
+| 27 | `dry-run:agent-gauntlet-recall-eval` | `bash scripts/run_agent_gauntlet.sh --recall-eval --dry-run` |
+| 28 | `dry-run:panvk-splitk-probe` | `bash scripts/run_panvk_splitk_probe.sh --dry-run` |
+
+### 2.5 CI Gate Negative & Safety Self-Tests
+
+Run `make test-ci-gates` (`bash tests/host/test_ci_gates.sh`) to verify that gates fail on:
+- Missing Make test targets or missing Section-9 programs
+- Unintended exports in `csrc/exports/libtripi_engine.map` (wildcards, `*_for_test`, `tripi_eng_*`, missing `local: *;`)
+- Compiler errors and `--werror` diagnostics in `scripts/ci_crosscheck.sh`
+- `Makefile` `WERROR=1` immediate-expansion wiring into `CFLAGS`, `SAN_FLAGS`, `PROV_CFLAGS`, and all 5 build stamps
+- Empty `--filter` board test selection in `csrc/tripi_test.c`
+- Hung server teardown leaving the live PID running (zero `SIGKILL`), marking `g_board_unsafe`, and halting dependent hardware tests
+
+---
+
+## 3. AArch64 Cross-Compilation Gate (`make ci-crosscheck`)
+
+```bash
+make ci-crosscheck
+# With strict warnings-as-errors:
+make WERROR=1 ci-crosscheck
+# In CI with target-compatible headers required:
+bash scripts/ci_crosscheck.sh --require-vulkan --require-uring
+```
+
+`scripts/ci_crosscheck.sh`:
+- Derives all C translation units dynamically from `Makefile` (CLI, server, scheduler, V2, V4, engine, offline packers/tools, benchmarks, and `tests/*.c`).
+- Scans transitive `#include` edges for every `csrc/*.inc` file so `.inc` changes map cleanly to every parent translation unit (`--changed <file>` expands `.inc` edits automatically).
+- Compiles each TU with `zig cc -target aarch64-linux-gnu -mcpu=cortex_a720 -std=gnu11 -O2 -Wall -Wextra -Wno-unused-function -I csrc -c <file.c> -o <unique.o>` into isolated unique object paths under `/tmp`.
+- Stages arch-independent `<vulkan/vulkan.h>` and `<liburing.h>` headers when present (never exposing x86_64 glibc headers) and compiles `shaders/*.comp` via `glslc` when installed.
+- Explicitly enumerates every unavailable platform-only check and every runtime hardware check that requires native ARM64 / CIX P1 verification. Any compiler error fails the job.
+
+### Opt-in `WERROR=1` in `Makefile`
+
+`Makefile` wires `WERROR ?= 0` into `WERROR_FLAGS` **before** immediate (`:=`) expansion of `BASE_CFLAGS`, `CFLAGS`, `PROV_CFLAGS`, `SAN_FLAGS`, and content-sensitive stamps (`CFLAGS_STAMP`, `PICFLAGS_STAMP`, `PROV_STAMP`, `SANFLAGS_STAMP`, `SANPIC_STAMP`). Toggling `WERROR=0` / `WERROR=1` automatically invalidates stamps and triggers exact rebuilds:
+
+```bash
+make -j8 WERROR=1              # Warning-free native ARM64 release build
+make sanitize WERROR=1         # Warning-free native ARM64 ASan+UBSan build & suite
+```
+
+---
+
+## 4. Read-Only PR CI (`.github/workflows/ci.yml`)
+
+`.github/workflows/ci.yml` enforces:
+- Read-only permissions (`permissions: contents: read`; never `pull_request_target`).
+- Automatic cancellation of obsolete portable jobs (`concurrency.cancel-in-progress: true`).
+- Reproducible caching only: the pinned Zig toolchain tarball verified by SHA-256 checksum (no mutable `build/` or cross-PR `ccache` reuse).
+- Jobs:
+  1. `hygiene-and-abi`: `git diff --check`, `make check-version`, explicit export-map contract check, manifest completeness check, `make test-abi-smoke`.
+  2. `host-manifest`: `bash scripts/ci_host_suites.sh --require-uring` on `ubuntu-24.04`.
+  3. `fuzz-corpus-replay`: placeholder hook that runs `bash tests/fuzz/run_fuzz_corpus.sh` automatically once A5 lands (reports `PENDING (A5)` explicitly beforehand without fabricating a pass).
+  4. `aarch64-crosscheck`: installs `libvulkan-dev` + `liburing-dev`, runs `bash scripts/ci_crosscheck.sh --require-vulkan --require-uring`, and runs `bash tests/host/test_ci_gates.sh`.
+
+Where native ARM64 cloud runners (such as `ubuntu-24.04-arm`) are available, run the same portable `scripts/ci_host_suites.sh` manifest natively on ARM64 for host-side ARM64 coverage while keeping untrusted PRs strictly off CIX P1 hardware runners.
+
+---
+
+## 5. Safe Board Teardown & Nonzero Filter Selection
+
+### 5.1 Never `SIGKILL` Potentially GPU-Active Processes
+
+On CIX P1 (Mali-G720 PanVK / Panthor), `kill -9` (`SIGKILL`) against an active GPU process can wedge the Panthor MCU until reboot. All server-spawning test cases (`tests/test_serving.c`, `tests/test_anima_serve.c`) use the shared `test_stop_server_safe()` helper in `csrc/tripi_test.c`:
+
+1. Send `SIGTERM` and wait through a bounded grace period (`5000 ms` with margin).
+2. If still alive, log a warning, send `SIGINT`, and wait through a bounded second period (`3000 ms`).
+3. If still alive after both waits:
+   - **Never send `SIGKILL`.**
+   - Report the live PID and `[BOARD-UNSAFE]` diagnostic to `stderr`.
+   - Fail the active test case.
+   - Set `g_board_unsafe = true` and `g_board_unsafe_pid = pid` so `tripi-test` stops executing all remaining dependent hardware tests and exits non-zero, leaving the hung process running for safe inspection or reboot.
+
+Audit summary of existing launchers and scripts:
+- `tests/test_serving.c`: removed unconditional `SIGKILL` fallback and unbounded `waitpid`; all server shutdowns use `test_stop_server_safe()`.
+- `tests/test_anima_serve.c`: replaced unbounded `waitpid` calls with `test_stop_server_safe()`.
+- `scripts/run_agent_gauntlet.sh`: uses `Popen` + `SIGTERM` + 15 s wait (never `SIGKILL`).
+- `scripts/run_panvk_splitk_probe.sh`: only timeouts read-only info utilities (`dpkg-query`, `vulkaninfo`); Vulkan probe runs in-process.
+- `tests/host/mutate.sh`: CPU-only host scheduler test mutants (no GPU/NPU hardware).
+- `tests/host/test_ci_gates.sh`: enforces a static check confirming zero `SIGKILL` / `kill -9` escalations in `tests/*.c`, `csrc/tripi_test.c`, and `scripts/*.sh`.
+
+### 5.2 Nonzero Board Test Filter Selection
+
+In `csrc/tripi_test.c`, passing `--filter <substring>` (or `make test FILTER=<substring>`, e.g., `FILTER=json_`, `FILTER=tool_`, or future `FILTER=grammar_`) asserts that at least one registered test case matched. If `matched == 0` (or `--filter` is empty/missing its argument), `tripi-test` prints an error to `stderr` and exits `1` so typos can never produce a false green run.
+
+---
+
+## 6. Authoritative Configuration & Feature Gating Policy
+
+Every runtime, model, serving, or request behavior has **one authoritative option** following TriPi's existing `TriPiResolvedConfig` (`csrc/tripi_config.h`) and CLI conventions:
+
+### Precedence Order (Highest to Lowest)
+
+1. **Explicit per-request / CLI / public ABI argument** (e.g., `--kv-type`, `--tmax`, `--threads`, request JSON fields, versioned ABI options) — provenance: `explicit`
+2. **Configuration file entry** (for auth, model catalog, and service configs when enabled via strict JSON config reader) — provenance: `config`
+3. **Environment variable (`TRIPI_<AREA>_<NAME>`)** (e.g., `TRIPI_MODELS_DIR`, `TRIPI_KV_TYPE`, `TRIPI_SPEC_GATE`, `TRIPI_PLACEMENT_AUTOTUNE`) — provenance: `env`
+4. **Architecture / library default** — provenance: `default`
+
+### Compatibility & Rollout Rules
+
+- **Preserve existing defaults.** Existing single-model CLI, server, OpenAI/Ollama endpoints, and public ABI callers retain identical behavior when new options are omitted.
+- **Gate new behavior explicitly.** Any feature that changes generation outputs, memory/accelerator resource use, latency trade-offs, or network/API exposure must ship behind an explicit opt-in CLI flag / config key / `TRIPI_<AREA>_<NAME>` toggle until hardware gates justify promotion.
+- **Safety fixes apply unconditionally.** Memory-safety fixes, ABI/bounds checks, timeout quarantine, authentication hardening, and PanVK/NPU board-safety fixes (such as removing `SIGKILL` escalation and asserting nonzero filter selection) apply unconditionally with no opt-out flag required.
+
+---
+
+## 7. CIX P1 Manual / Trusted Hardware Gate Record Template
+
+Record every CIX P1 (Sky1 / CD8180) hardware verification run using the status enum below. **Never fabricate, copy forward across code revisions, or infer a `MEASURED` status from host tests or registration counts.**
+
+Status values:
+- `PENDING` — Not yet executed on CIX P1 hardware for this exact revision.
+- `FAILED` — Executed on CIX P1 hardware and failed build warnings, test assertions, skips in strict mode, sanitizer checks, or board-safety checks.
+- `MEASURED` — Executed cleanly on CIX P1 hardware for this exact commit SHA with recorded raw counts and device stack provenance.
+
+### Hardware Gate Record Template
+
+```yaml
+# Copy and fill in on a trusted CIX P1 (Sky1 / CD8180) board after running:
+#   make clean && make -j8 WERROR=1
+#   make strict-test
+#   make sanitize WERROR=1
+hardware_gate_record:
+  status: PENDING # Allowed values: PENDING | FAILED | MEASURED
+  date_utc: "<YYYY-MM-DDTHH:MM:SSZ or PENDING>"
+  git_commit: "<full 40-char SHA>"
+  git_dirty: false
+  version: "1.15.2"
+  board_profile: "CIX P1 (Sky1 / CD8180), 32 GB RAM"
+  software_stack:
+    kernel: "<uname -srm>"
+    gcc: "<gcc --version | head -n1>"
+    mesa_panvk: "<dpkg-query -W -f='${Version}' mesa-vulkan-drivers>"
+    aipu_driver: "<modinfo/dmesg aipu.ko version>"
+    mongreldb: "0.70.4"
+  gates:
+    release_build_werror:
+      command: "make clean && make -j8 WERROR=1"
+      status: PENDING # PENDING | FAILED | MEASURED
+      warnings: null
+    strict_board_suite:
+      command: "make strict-test"
+      status: PENDING # PENDING | FAILED | MEASURED
+      registered_cases: 79
+      passed: null
+      skipped: null
+      failed: null
+      board_unsafe: false
+    board_sanitize_suite:
+      command: "make sanitize WERROR=1"
+      status: PENDING # PENDING | FAILED | MEASURED
+      filtered_cases: 55
+      passed: null
+      failed: null
+    host_manifest_arm64:
+      command: "bash scripts/ci_host_suites.sh --require-uring"
+      status: PENDING # PENDING | FAILED | MEASURED
+      passed: null
+      total: 28
+  untested_paths:
+    - "<explicitly enumerate any models/devices/features not exercised>"
+  notes: "<link to logs or paired-ab artifacts; confirm ./scripts/perf_mode.sh off restored>"
+```
+
+### Current Gate Status (Baseline Foundations)
+
+| Revision | Scope | Portable x86_64 Gate (`ci-host` + `ci-crosscheck` + `test-ci-gates`) | CIX P1 Hardware Gate (`make -j8 WERROR=1`, `strict-test`, `sanitize`) | Notes |
+|---|---|---|---|---|
+| `v1.15.2` (Phase 1 A1+A2) | CI manifest, safe teardown, AArch64 cross-check, `WERROR=1` | `MEASURED` (see PR/commit log) | `PENDING` (awaiting trusted CIX P1 board run) | Live `csrc/tripi_test.c` has `79` registrations (`32` model-dependent); registration count does not establish a passing board run. |

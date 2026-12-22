@@ -26,6 +26,8 @@ PATH_DEFS     := -DTRIPI_INSTALL_LIBDIR='"$(LIBDIR)"' -DTRIPI_INSTALL_DATADIR='"
 LTO           ?= 1
 PGO           ?=
 PGO_DIR       ?= $(abspath $(BUILD)/pgo-data)
+WERROR        ?= 0
+WERROR_FLAGS  := $(if $(filter 1,$(WERROR)),-Werror,)
 HOST_ARCH     := $(shell uname -m 2>/dev/null || echo aarch64)
 IS_CLANG      := $(shell $(CC) --version 2>/dev/null | grep -qi clang && echo 1 || echo 0)
 ARCH_CFLAGS   ?= $(if $(filter aarch64 arm64,$(HOST_ARCH)),-mcpu=cortex-a720+fp16+bf16+i8mm+dotprod,)
@@ -35,7 +37,7 @@ PGO_LDFLAGS   := $(if $(filter gen,$(PGO)),-fprofile-generate=$(PGO_DIR),$(if $(
 OPT_IPO_FLAGS := $(LTO_FLAGS) $(PGO_CFLAGS)
 OPT_IPO_LD    := $(LTO_FLAGS) $(PGO_LDFLAGS)
 
-BASE_CFLAGS   := -std=gnu11 -O3 $(ARCH_CFLAGS) -fno-math-errno -pthread -Wall -Wextra -Wno-unused-parameter $(URING_CFLAGS) $(OPT_IPO_FLAGS)
+BASE_CFLAGS   := -std=gnu11 -O3 $(ARCH_CFLAGS) -fno-math-errno -pthread -Wall -Wextra -Wno-unused-parameter $(WERROR_FLAGS) $(URING_CFLAGS) $(OPT_IPO_FLAGS)
 CFLAGS        := $(BASE_CFLAGS) $(PATH_DEFS)
 PIC_CFLAGS    := -fPIC -fvisibility=hidden
 RPATH_FLAGS   := -Wl,-rpath,'$$ORIGIN:$$ORIGIN/../lib'
@@ -69,7 +71,7 @@ PROV_STAMP     := $(OBJ)/.prov.stamp
 SANFLAGS_STAMP := $(SAN_OBJ)/.sanflags.stamp
 SANPIC_STAMP   := $(SAN_PIC)/.sanpicflags.stamp
 
-SAN_FLAGS := -std=gnu11 -O1 -g $(ARCH_CFLAGS) -fno-omit-frame-pointer -fsanitize=address,undefined -pthread -Wall -Wextra -Wno-unused-parameter $(URING_CFLAGS) $(PATH_DEFS)
+SAN_FLAGS := -std=gnu11 -O1 -g $(ARCH_CFLAGS) -fno-omit-frame-pointer -fsanitize=address,undefined -pthread -Wall -Wextra -Wno-unused-parameter $(WERROR_FLAGS) $(URING_CFLAGS) $(PATH_DEFS)
 
 define UPDATE_STAMP
 mkdir -p "$(dir $(1))"; \
@@ -136,7 +138,14 @@ PUB_HDRS := csrc/tripi_version.h csrc/tripi_engine_abi.h csrc/tripi_v2.h csrc/tr
             csrc/tripi_kv.h csrc/tripi_kv_hadamard.h csrc/tripi_npu.h csrc/tripi_cix.h csrc/tripi_vision.h \
             csrc/tripi_vpu.h
 
-.PHONY: all clean check-version test strict-test bench sanitize install uninstall test-sched-unit test-registry-unit test-abi-smoke test-multi-instance test-npu-core-unit test-r8-unit test-tnpu-small-m test-ollama-unit test-stream-policy-unit test-spec-econ-unit test-placement-unit test-wire-models test-spec-moe-mask-unit test-kv-hadamard-unit test-moe-prune-unit test-gauntlet-unit test-mkkv-unit
+.PHONY: all clean check-version test strict-test bench sanitize install uninstall \
+        ci-host ci-crosscheck test-ci-gates \
+        test-sched-unit test-registry-unit test-abi-smoke test-multi-instance \
+        test-npu-core-unit test-r8-unit test-tnpu-small-m test-ollama-unit \
+        test-stream-policy-unit test-spec-econ-unit test-placement-unit \
+        test-wire-models test-spec-moe-mask-unit test-kv-hadamard-unit \
+        test-kv-compact-unit test-recall-pack-unit test-moe-prune-unit \
+        test-gauntlet-unit test-recall-mcp-unit test-lfm3-vl-unit test-mkkv-unit
 
 all: check-version $(SPVS) $(LIBS) $(BINS) $(BENCHES)
 
@@ -278,6 +287,16 @@ strict-test: check-version $(TEST_DEPS)
 
 bench: check-version $(BUILD)/tripi-bench $(LIBS) $(SPVS)
 	./$(BUILD)/tripi-bench
+
+# ---- Portable Host CI & ARM64 Cross-Compilation Gates ----
+ci-host:
+	bash scripts/ci_host_suites.sh
+
+ci-crosscheck:
+	WERROR=$(WERROR) bash scripts/ci_crosscheck.sh
+
+test-ci-gates:
+	bash tests/host/test_ci_gates.sh
 
 # ---- Host-native scheduler unit test (opt-in) ----
 # test-sched-unit is HOST-NATIVE (x86 or any other Linux host) and NOT part of `all`, `test`,

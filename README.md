@@ -23,6 +23,7 @@ Start with any supported GGUF, build with `make -j8`, and run directly from nati
 | Serve OpenAI & Ollama chat, completions, vision, image, detect, and recall over HTTP | [Multimodal inference and serving](docs/MULTIMODAL_AND_SERVING.md) · [Ollama API](docs/OLLAMA_API.md) |
 | Explore CIX P1 kernels, Direct-C NPU, and memory layout | [Architecture](docs/ARCHITECTURE.md) |
 | Build, test, and contribute safely (agent & contributor guide) | [AGENTS.md](AGENTS.md) |
+| Run portable host CI, AArch64 cross-checks, and CIX P1 hardware gates | [CI, Testing & Hardware Gate](docs/CI_AND_TESTING.md) |
 | Review release notes and version history | [Changelog](CHANGELOG.md) |
 | Review engineering milestones and future work | [Roadmap](docs/ROADMAP.md) |
 | Read the SGF and SoloSpec research audits | [Research notes](docs/RESEARCH_SGF_AND_SOLOSPEC.md) |
@@ -92,7 +93,9 @@ At 128K context (`131,072` tokens, `19.12 MiB` resident FP16 KV), Cortex-A520 `M
 | Repack an MoE GGUF into `.tstream` for NVMe streaming | `./build/tripi-pack-stream /path/to/model.gguf -o /path/to/model_4k.tstream` |
 | Pack MoE, Dense, FLUNG, Gemma 4, or Anima weights for Zhouyi V3 NPU | `./build/tripi-pack-npu --mode dense-tern -m /path/to/model.gguf -o /path/to/npu_dir` |
 | Compile a `.tnpu` binary replay graph (`TNPU0001/2/3/4/5`) | `./build/tripi-build-tnpu --mode dense27b --cache /path/to/npu_dir` |
-| Run the automated verification suite (`77/77` strict board + 22 host sanitizer/TSan suites) | `make strict-test` |
+| Run the portable host verification manifest (28 entries: 21 Make targets + 3 Section-9 programs + 1 standalone ASan/UBSan + 3 dry runs) | `make ci-host` (or `bash scripts/ci_host_suites.sh`) |
+| Run the AArch64 Cortex-A720 cross-compilation check (`zig cc`) and CI gate self-tests | `make ci-crosscheck` and `make test-ci-gates` |
+| Run the CIX P1 ARM64 hardware suite (79 registered cases, zero skips; does **not** run host suites) | `make strict-test` (and `make sanitize` for 55 board ASan/UBSan cases) |
 | Run fleet benchmarks or paired ABBA/BAAB A/B comparisons | `make bench` or `./build/tripi-bench --paired-ab <target> --env-a "..." --env-b "..."` |
 
 ## Quick start
@@ -146,7 +149,7 @@ For [out-of-core MoE models](docs/NVME_STREAMING.md) larger than RAM, pack exper
 ## Repository layout
 
 - [csrc/](csrc/) contains the C11 inference engine, shared runtime services (`TriPiExecutor`, `TriPiArena`, `TriPiVkCommon`), GGUF and SafeTensors loaders (`pixelLM-10M`, `Anima-Gem-2.9B`, `Ideogram 4` 9.3B DiT + FLUX.2 VAE, `Nemotron-Labs-Cascade-3-30B-A3B` Mamba-2+MoE), BPE/SentencePiece tokenizer, Direct-C `/dev/aipu` NPU runtime, Vulkan Mali-G720 GPU runtime, `io_uring` NVMe streamer, MongrelDB recall engine, OpenAI + Ollama HTTP/1.1 + SSE/NDJSON server, offline packers, and benchmark suite (`tripi-bench`).
-- [tests/](tests/) contains the modular verification suite linked into `tripi-test` (`77/77` strict-board cases, `make sanitize` ASan+UBSan, plus 22 host-native ASan+UBSan+LSan+TSan suites in `tests/host/`).
+- [tests/](tests/) contains the modular verification suite linked into `tripi-test` (`79` registered CIX P1 board cases via `make test` / `make strict-test`, `55` filtered board ASan+UBSan cases via `make sanitize`) plus the separate `28`-entry portable host manifest in `tests/host/` (`make ci-host` / `scripts/ci_host_suites.sh`: `21` Make sanitizer/TSan targets, `3` Section-9 programs, `1` standalone decode-accel build, and `3` dry runs). See [CI, Testing & Hardware Gate](docs/CI_AND_TESTING.md).
 - [shaders/](shaders/) contains Valhall Mali-G720 GLSL compute shaders compiled to SPIR-V (`glslc`).
 - [scripts/](scripts/) and [driver/](driver/) contain bash setup utilities, clock/governor scripts (`perf_mode.sh`), agentic coding gauntlet (`run_agent_gauntlet.sh`), PanVK Split-K crossover probe (`run_panvk_splitk_probe.sh`), zero-dependency stdio MCP recall server (`tripi_recall_mcp.py`), and `aipu.ko` driver patches.
 - [bench/](bench/) stores verified ARM64 JSON benchmark scoreboards and telemetry.
@@ -154,6 +157,8 @@ For [out-of-core MoE models](docs/NVME_STREAMING.md) larger than RAM, pack exper
 - [recipes/](recipes/) holds Gemma-4 mixed-precision JSON quantization recipes (`recipes/rco_v*.json`) for `tripi-pack-npu --mode gemma4-rco --recipe <file>`.
 
 ## Key environment variables
+
+Configuration follows one authoritative precedence order: **explicit CLI/API option > configuration file > `TRIPI_<AREA>_<NAME>` environment variable > architecture/library default** (see [CI, Testing & Hardware Gate](docs/CI_AND_TESTING.md#6-authoritative-configuration--feature-gating-policy)). Existing defaults are preserved; new behavior that changes results, resource use, or exposure is gated behind explicit opt-in options, while safety fixes apply unconditionally.
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |

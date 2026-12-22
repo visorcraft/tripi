@@ -14,29 +14,44 @@ Before testing changes on CIX P1 / Sky1 Linux hardware, follow these mandatory h
 
 ## Local Development Setup
 
+Portable host verification (x86_64 or ARM64 Linux host — runs separately from `make strict-test`):
+
+```bash
+# 1. Run the full 28-entry portable host verification manifest (21 Make targets + 3 Section-9 + 1 standalone + 3 dry runs)
+make ci-host
+
+# 2. Run the AArch64 Cortex-A720 cross-compilation gate (zig cc) and CI gate negative self-tests
+make ci-crosscheck
+make test-ci-gates
+```
+
+CIX P1 (ARM64) hardware build & verification (note: `make strict-test` executes ONLY the native `tripi-test` hardware suite and does **not** run host suites):
+
 ```bash
 # 1. Inspect toolchain and CIX P1 hardware devices
 ./scripts/install.sh --check-only
 
-# 2. Build all native libraries, SPIR-V shaders, and C11 binaries + run tests
-./scripts/install.sh
+# 2. Build all native libraries, SPIR-V shaders, and C11 binaries (opt-in WERROR=1 supported)
+make -j8 WERROR=1
 
-# 3. Run the test suite directly (optional FILTER=<substring>, strict-board, or ASan/UBSan)
+# 3. Run the CIX P1 hardware verification suite (optional FILTER=<substring>; empty match fails non-zero)
 make test
 make strict-test
-make sanitize
+make sanitize WERROR=1
 
 # 4. Run the native fleet benchmark suite
 make bench
 ```
 
-For full OS setup (udev rules, `aipu.ko`, peak clocks, and troubleshooting), see [docs/ORANGEPI6PLUS_SETUP.md](docs/ORANGEPI6PLUS_SETUP.md). For the full documentation index and contributor/agent verification commands (including all 22 host ASan/UBSan/LSan/TSan suites), see [docs/README.md](docs/README.md) and [AGENTS.md](AGENTS.md).
+For full OS setup (udev rules, `aipu.ko`, peak clocks, and troubleshooting), see [docs/ORANGEPI6PLUS_SETUP.md](docs/ORANGEPI6PLUS_SETUP.md). For the portable manifest, PR CI rules, configuration precedence, and the CIX P1 manual/trusted hardware gate record template, see [docs/CI_AND_TESTING.md](docs/CI_AND_TESTING.md), [docs/README.md](docs/README.md), and [AGENTS.md](AGENTS.md).
 
 ## Engineering Standards for Pull Requests
 
 - **Native C11 / GLSL / POSIX shell codebase:** All inference, serving, packing, testing, and benchmarking code lives in C11 (`csrc/` and `tests/`), GLSL compute shaders (`shaders/`), and POSIX shell utilities (`scripts/`), plus the zero-dependency Python 3 stdlib stdio MCP bridge (`scripts/tripi_recall_mcp.py`).
-- **Zero compiler warnings:** `make clean && make -j8` on CIX P1 (`aarch64` ARMv9.2) must compile with zero warnings under `-Wall -Wextra -Wno-unused-parameter`.
-- **Full test parity:** All 22 host sanitizer/TSan suites (see [`AGENTS.md`](AGENTS.md)) and all CIX P1 board tests in `csrc/tripi_test.c` / `tests/*.c` must pass (`make test`, `make strict-test` = `77/77`, and `make sanitize` = `53/53`).
+- **Zero compiler warnings:** `make clean && make -j8 WERROR=1` and `make sanitize WERROR=1` on CIX P1 (`aarch64` ARMv9.2) must compile with zero warnings under `-Wall -Wextra -Wno-unused-parameter -Werror`.
+- **Full portable + hardware gate separation:** All `28` portable host manifest entries (`make ci-host`: `21` Make targets, `3` Section-9 programs, `1` standalone ASan/UBSan decode-accel build, `3` dry runs), `make ci-crosscheck`, and `make test-ci-gates` must pass on portable hosts. Separately, on trusted CIX P1 hardware, all `79` registered cases in `csrc/tripi_test.c` (`make strict-test`, zero skipped/failed) and `55` filtered `make sanitize` cases must pass and be recorded in the hardware gate template (a live registration count never substitutes for a measured board run).
+- **Authoritative options & precedence:** Expose one authoritative option per behavior using `explicit CLI/API > config file > TRIPI_<AREA>_<NAME> env > arch/library default`. Preserve existing defaults, gate new behavior that changes outputs, resource usage, or exposure behind explicit opt-in flags, and apply safety fixes unconditionally.
+- **Safe server teardown:** Never escalate to `SIGKILL` (`kill -9`) against potentially GPU-active processes. Server tests and launchers must follow `SIGTERM` -> bounded grace wait -> `SIGINT` -> bounded second wait -> report live PID, fail case, mark board-unsafe, and halt dependent hardware tests while leaving the process running.
 - **Signed commits & clean diffs:** Sign commits and release tags with GPG (`git commit -S`, `git tag -s`) and verify `git diff --check` before pushing.
 - **Honest hardware measurement:** Performance optimizations must be backed by real isolated hardware measurements on CIX P1 hardware (`./scripts/perf_mode.sh on`) with verified bit-exact greedy parity. Reject and keep disabled by default any kernel or offload path that regresses end-to-end throughput.
 - **No hardcoded user paths or secrets:** Use `TRIPI_MODELS_DIR` / `TRIPI_MONGRELDB_LIB` and CLI arguments rather than machine-specific paths or hostnames.

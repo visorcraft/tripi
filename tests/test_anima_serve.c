@@ -228,8 +228,7 @@ int test_anima_cli_and_server_board(void) {
         usleep(100000);
     }
     if (!ready) {
-        kill(pid, SIGTERM);
-        waitpid(pid, NULL, 0);
+        (void)test_stop_server_safe(pid, "tripi-server(anima_ready)", 5000, 3000, NULL, NULL);
         EXPECT(ready, "tripi-server did not become healthy");
     }
     EXPECT(strstr(body, "\"image_gen_ready\":true") != NULL, "health missing image_gen_ready:true: %s", body);
@@ -239,8 +238,7 @@ int test_anima_cli_and_server_board(void) {
     int rc = http_request(port, "GET", "/v1/models", NULL, &status, &body, &blen);
     if (rc != 0 || status != 200 || !strstr(body, "anima-gem-2.9b")) {
         free(body);
-        kill(pid, SIGTERM);
-        waitpid(pid, NULL, 0);
+        (void)test_stop_server_safe(pid, "tripi-server(anima_models)", 5000, 3000, NULL, NULL);
         EXPECT(false, "GET /v1/models failed (rc=%d status=%d)", rc, status);
     }
     free(body); body = NULL;
@@ -249,8 +247,7 @@ int test_anima_cli_and_server_board(void) {
     rc = http_request(port, "POST", "/v1/images/generations", "{\"prompt\":\"\"}", &status, &body, &blen);
     free(body); body = NULL;
     if (rc != 0 || status != 400) {
-        kill(pid, SIGTERM);
-        waitpid(pid, NULL, 0);
+        (void)test_stop_server_safe(pid, "tripi-server(anima_400)", 5000, 3000, NULL, NULL);
         EXPECT(false, "expected 400 for empty prompt, got rc=%d status=%d", rc, status);
     }
 
@@ -259,8 +256,8 @@ int test_anima_cli_and_server_board(void) {
         "{\"prompt\":\"a red apple on a wooden table\","
         "\"size\":\"128x128\",\"steps\":2,\"sampler\":\"dpmpp2m\",\"seed\":42}";
     rc = http_request(port, "POST", "/v1/images/generations", req_json, &status, &body, &blen);
-    kill(pid, SIGTERM);
-    waitpid(pid, NULL, 0);
+    int stop_rc = test_stop_server_safe(pid, "tripi-server(anima)", 5000, 3000, NULL, NULL);
+    EXPECT(stop_rc == 0, "tripi-server(anima) did not exit cleanly (stop_rc=%d)", stop_rc);
 
     EXPECT(rc == 0 && status == 200 && body != NULL,
            "POST /v1/images/generations failed (rc=%d status=%d)", rc, status);

@@ -1,0 +1,624 @@
+#!/usr/bin/env bash
+# scripts/ci_host_suites.sh - Authoritative portable host verification manifest for TriPi.
+#
+# Executes and reports separately every entry from the AGENTS.md host verification block:
+#   - 21 Make host sanitizer/TSan/script targets
+#   -  3 Section 9 model programs from tests/host/run_section9_models.sh (individually)
+#   -  1 standalone decode-acceleration ASan+UBSan+LSan build (test_decode_accel_unit)
+#   -  3 script dry runs (agent gauntlet, recall-eval, PanVK Split-K probe)
+#
+# Also records host/toolchain/device provenance, verifies VERSION sync and explicit export map
+# hygiene, audits TRIPI_MODELS_DIR=/nonexistent locality (anima_dit_unit only), and inventories
+# live tripi-test registrations from csrc/tripi_test.c without fabricating board results.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MAKEFILE_PATH="${ROOT}/Makefile"
+SECTION9_SCRIPT="${ROOT}/tests/host/run_section9_models.sh"
+EXPORT_MAP="${ROOT}/csrc/exports/libtripi_engine.map"
+JSON_OUT=""
+FILTER=""
+CHECK_MANIFEST_ONLY=0
+CHECK_EXPORTS_ONLY=0
+REQUIRE_URING=0
+CC_BIN="${CC:-gcc}"
+
+usage() {
+    cat <<'EOF'
+Usage: scripts/ci_host_suites.sh [options]
+  --json FILE             Write machine-readable JSON report to FILE
+  --filter SUBSTR         Run only manifest entries whose ID contains SUBSTR (must match >= 1)
+  --check-manifest-only   Validate manifest, Makefile sync, export map, and inventory only
+  --check-exports [MAP]   Validate explicit libtripi_engine export map contract and exit
+  --makefile PATH         Override Makefile path (for manifest/gate testing)
+  --section9-script PATH  Override run_section9_models.sh path (for manifest/gate testing)
+  --export-map PATH       Override libtripi_engine.map path (for export-gate testing)
+  --require-uring         Treat missing <liburing.h> skip in test-stream-policy-unit as failure
+  -h, --help              Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --json)                JSON_OUT="$2"; shift 2 ;;
+        --filter)              FILTER="$2"; shift 2 ;;
+        --check-manifest-only) CHECK_MANIFEST_ONLY=1; shift ;;
+        --check-exports)
+            CHECK_EXPORTS_ONLY=1
+            if [[ $# -ge 2 && "${2}" != -* ]]; then
+                EXPORT_MAP="$2"
+                shift 2
+            else
+                shift
+            fi
+            ;;
+        --makefile)            MAKEFILE_PATH="$2"; shift 2 ;;
+        --section9-script)     SECTION9_SCRIPT="$2"; shift 2 ;;
+        --export-map)          EXPORT_MAP="$2"; shift 2 ;;
+        --require-uring)       REQUIRE_URING=1; shift ;;
+        -h|--help)             usage; exit 0 ;;
+        *)                     echo "error: unknown option: $1" >&2; usage >&2; exit 2 ;;
+    esac
+done
+
+export ROOT MAKEFILE_PATH SECTION9_SCRIPT EXPORT_MAP JSON_OUT FILTER
+export CHECK_MANIFEST_ONLY CHECK_EXPORTS_ONLY REQUIRE_URING CC_BIN
+
+python3 - <<'PYEOF'
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.environ["ROOT"]
+MAKEFILE_PATH = os.environ["MAKEFILE_PATH"]
+SECTION9_SCRIPT = os.environ["SECTION9_SCRIPT"]
+EXPORT_MAP = os.environ["EXPORT_MAP"]
+JSON_OUT = os.environ["JSON_OUT"]
+FILTER = os.environ["FILTER"]
+CHECK_MANIFEST_ONLY = os.environ["CHECK_MANIFEST_ONLY"] == "1"
+CHECK_EXPORTS_ONLY = os.environ["CHECK_EXPORTS_ONLY"] == "1"
+REQUIRE_URING = os.environ["REQUIRE_URING"] == "1"
+CC_BIN = os.environ["CC_BIN"]
+
+# Meta/self-test targets in Makefile that are intentionally outside the 21 baseline host targets
+META_TEST_TARGETS = {"test-ci-gates"}
+
+# Authoritative 21 Make targets from AGENTS.md with documented sanitizer coverage
+MAKE_MANIFEST = [
+    ("test-r8-unit",            "ASan+UBSan+LSan, TSan"),
+    ("test-wire-models",        "ASan+UBSan+LSan"),
+    ("test-stream-policy-unit", "ASan+UBSan+LSan, TSan (+liburing if header present)"),
+    ("test-spec-econ-unit",     "ASan+UBSan+LSan"),
+    ("test-placement-unit",     "ASan+UBSan+LSan"),
+    ("test-ollama-unit",        "ASan+UBSan+LSan, TSan"),
+    ("test-registry-unit",      "ASan+UBSan+LSan, TSan"),
+    ("test-abi-smoke",          "release, ASan+UBSan+LSan"),
+    ("test-multi-instance",     "ASan+UBSan+LSan, TSan"),
+    ("test-npu-core-unit",      "ASan+UBSan+LSan, TSan"),
+    ("test-tnpu-small-m",       "ASan+UBSan+LSan"),
+    ("test-sched-unit",         "ASan+UBSan+LSan (40-seed), TSan"),
+    ("test-spec-moe-mask-unit", "ASan+UBSan+LSan"),
+    ("test-kv-hadamard-unit",   "ASan+UBSan+LSan"),
+    ("test-kv-compact-unit",    "ASan+UBSan+LSan"),
+    ("test-recall-pack-unit",   "ASan+UBSan+LSan"),
+    ("test-moe-prune-unit",     "ASan+UBSan+LSan"),
+    ("test-gauntlet-unit",      "none (shell/python3)"),
+    ("test-recall-mcp-unit",    "none (shell/python3)"),
+    ("test-lfm3-vl-unit",       "ASan+UBSan+LSan"),
+    ("test-mkkv-unit",          "ASan+UBSan+LSan"),
+]
+
+# Authoritative 3 Section 9 model programs from tests/host/run_section9_models.sh (reported separately)
+SECTION9_MANIFEST = [
+    (
+        "section9:test_bonsai2_vision",
+        "ASan+UBSan+LSan",
+        [
+            "tests/host/test_bonsai2_vision.c",
+            "csrc/tripi_mm.c",
+            "csrc/tripi_backend_bind.c",
+            "csrc/tripi_gguf.c",
+            "csrc/tripi_json.c",
+            "csrc/tripi_tokenizer.c",
+            "csrc/tripi_png.c",
+            "csrc/tripi_hash.c",
+        ],
+        ["-lm", "-ldl", "-lpthread"],
+    ),
+    (
+        "section9:test_nemotron_cascade3",
+        "ASan+UBSan+LSan",
+        [
+            "tests/host/test_nemotron_cascade3.c",
+            "csrc/tripi_nemotron_h.c",
+            "csrc/tripi_gguf.c",
+            "csrc/tripi_hash.c",
+        ],
+        ["-lm", "-lpthread"],
+    ),
+    (
+        "section9:test_ideogram4",
+        "ASan+UBSan+LSan",
+        [
+            "tests/host/test_ideogram4.c",
+            "csrc/tripi_ideogram4.c",
+            "csrc/tripi_png.c",
+            "csrc/tripi_json.c",
+        ],
+        ["-lm", "-lpthread"],
+    ),
+]
+
+STANDALONE_MANIFEST = [
+    (
+        "standalone:test_decode_accel_unit",
+        "ASan+UBSan+LSan",
+        ["tests/host/test_decode_accel_unit.c", "csrc/tripi_sampler.c"],
+        ["-lm"],
+    ),
+]
+
+DRY_RUN_MANIFEST = [
+    ("dry-run:agent-gauntlet",             "none (dry-run)", ["bash", "scripts/run_agent_gauntlet.sh", "--dry-run"]),
+    ("dry-run:agent-gauntlet-recall-eval", "none (dry-run)", ["bash", "scripts/run_agent_gauntlet.sh", "--recall-eval", "--dry-run"]),
+    ("dry-run:panvk-splitk-probe",         "none (dry-run)", ["bash", "scripts/run_panvk_splitk_probe.sh", "--dry-run"]),
+]
+
+
+def cmd_out(cmd, cwd=ROOT):
+    try:
+        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=10)
+        if p.returncode == 0:
+            return p.stdout.strip()
+    except Exception:
+        pass
+    return "unavailable"
+
+
+def check_export_map(map_path):
+    errors = []
+    if not os.path.isfile(map_path):
+        return [f"export map not found: {map_path}"]
+    with open(map_path, "r", encoding="utf-8") as f:
+        raw = f.read()
+    # Strip C comments cleanly
+    stripped = re.sub(r"/\*.*?\*/", "", raw, flags=re.S)
+    glob_matches = list(re.finditer(r"\bglobal\s*:(.*?)(?:\blocal\s*:|\})", stripped, flags=re.S))
+    if not glob_matches:
+        errors.append(f"{map_path}: missing 'global:' section")
+    else:
+        for m_glob in glob_matches:
+            glob_body = m_glob.group(1)
+            if "*" in glob_body or "?" in glob_body:
+                errors.append(f"{map_path}: wildcard forbidden in global: section of libtripi_engine.map")
+            syms = [s.strip() for s in re.findall(r"([A-Za-z0-9_*?]+)\s*;", glob_body)]
+            for sym in syms:
+                if "for_test" in sym:
+                    errors.append(f"{map_path}: forbidden test hook exported: {sym}")
+                if sym.startswith("tripi_eng_"):
+                    errors.append(f"{map_path}: forbidden internal symbol exported: {sym}")
+                if sym.startswith("tripi_server_") or sym.startswith("tripi_sched_"):
+                    errors.append(f"{map_path}: forbidden server/scheduler internal exported: {sym}")
+    m_loc = re.search(r"\blocal\s*:\s*\*\s*;", stripped)
+    if not m_loc:
+        errors.append(f"{map_path}: missing explicit 'local: *;' default hiding rule")
+
+    # Check public headers for leaked test hooks
+    for rel in ("csrc/tripi_engine_abi.h", "csrc/tripi_v2.h"):
+        hp = os.path.join(ROOT, rel)
+        if os.path.isfile(hp):
+            with open(hp, "r", encoding="utf-8") as hf:
+                if "for_test" in hf.read():
+                    errors.append(f"{rel}: forbidden 'for_test' symbol in public header")
+    return errors
+
+
+if CHECK_EXPORTS_ONLY:
+    errs = check_export_map(EXPORT_MAP)
+    if errs:
+        for e in errs:
+            sys.stderr.write(f"[FAIL] export-check: {e}\n")
+        sys.exit(1)
+    print(f"[PASS] export-check: {EXPORT_MAP} is explicit, hides local symbols, and leaks no test/internal hooks")
+    sys.exit(0)
+
+
+def check_version_sync():
+    vfile_path = os.path.join(ROOT, "VERSION")
+    vhdr_path = os.path.join(ROOT, "csrc", "tripi_version.h")
+    with open(vfile_path, "r", encoding="utf-8") as f:
+        vfile = f.read().strip()
+    with open(vhdr_path, "r", encoding="utf-8") as f:
+        hdr = f.read()
+    m_str = re.search(r'^#define\s+TRIPI_VERSION\s+"([^"]+)"', hdr, re.M)
+    m_maj = re.search(r"^#define\s+TRIPI_VERSION_MAJOR\s+([0-9]+)", hdr, re.M)
+    m_min = re.search(r"^#define\s+TRIPI_VERSION_MINOR\s+([0-9]+)", hdr, re.M)
+    m_pat = re.search(r"^#define\s+TRIPI_VERSION_PATCH\s+([0-9]+)", hdr, re.M)
+    vhdr = m_str.group(1) if m_str else ""
+    vnum = f"{m_maj.group(1)}.{m_min.group(1)}.{m_pat.group(1)}" if (m_maj and m_min and m_pat) else ""
+    ok = bool(vfile) and (vfile == vhdr == vnum)
+    return {"ok": ok, "version_file": vfile, "header_str": vhdr, "header_num": vnum}
+
+
+def audit_tripi_test_inventory(makefile_text):
+    test_c = os.path.join(ROOT, "csrc", "tripi_test.c")
+    with open(test_c, "r", encoding="utf-8") as f:
+        src = f.read()
+    m = re.search(r"TestCase\s+suite\[\]\s*=\s*\{(.*?)\};", src, re.S)
+    entries = re.findall(r'\{\s*"([^"]+)"\s*,\s*([a-zA-Z0-9_]+)\s*\}', m.group(1)) if m else []
+
+    # Load test function bodies from tests/*.c
+    fn_bodies = {}
+    tests_dir = os.path.join(ROOT, "tests")
+    for fn_name in sorted(os.listdir(tests_dir)):
+        if not fn_name.endswith(".c"):
+            continue
+        p = os.path.join(tests_dir, fn_name)
+        with open(p, "r", encoding="utf-8") as f:
+            txt = f.read()
+        starts = [(mm.start(), mm.group(1)) for mm in re.finditer(r"(?m)^int\s+(test_[a-zA-Z0-9_]+)\s*\(\s*void\s*\)\s*\{", txt)]
+        for i, (pos, sym) in enumerate(starts):
+            end = starts[i + 1][0] if i + 1 < len(starts) else len(txt)
+            fn_bodies[sym] = (f"tests/{fn_name}", txt[pos:end])
+
+    model_dep = []
+    hw_or_optlib = []
+    synthetic_unit = []
+    for case_name, fn_sym in entries:
+        src_file, body = fn_bodies.get(fn_sym, ("unknown", ""))
+        uses_models = ("resolve_models_root" in body) or ("TRIPI_MODELS_DIR" in body)
+        uses_hw = any(tok in body for tok in ("/dev/aipu", "/dev/video", "libtripi_cix", "libtripi_vision", "libmongreldb"))
+        can_skip = "g_skip++" in body
+        rec = {"name": case_name, "fn": fn_sym, "file": src_file, "can_skip": can_skip, "uses_hw": uses_hw}
+        if uses_models:
+            model_dep.append(rec)
+        elif uses_hw or can_skip:
+            hw_or_optlib.append(rec)
+        else:
+            synthetic_unit.append(rec)
+
+    san_filters = re.findall(r"tripi-test-san\s+--filter\s+([a-zA-Z0-9_]+)", makefile_text)
+    nonexistent_lines = [
+        ln.strip() for ln in makefile_text.splitlines()
+        if "TRIPI_MODELS_DIR=/nonexistent" in ln
+    ]
+    nonexistent_local_ok = (
+        len(nonexistent_lines) == 1
+        and "--filter anima_dit_unit" in nonexistent_lines[0]
+        and not nonexistent_lines[0].startswith("export")
+    )
+    return {
+        "registered_total": len(entries),
+        "model_dependent_count": len(model_dep),
+        "model_dependent_cases": [r["name"] for r in model_dep],
+        "hw_or_optlib_count": len(hw_or_optlib),
+        "hw_or_optlib_cases": [r["name"] for r in hw_or_optlib],
+        "synthetic_unit_count": len(synthetic_unit),
+        "makefile_sanitize_filters": len(san_filters),
+        "anima_nonexistent_local_only": nonexistent_local_ok,
+        "board_execution_status": "NOT_RUN_ON_HOST",
+    }
+
+
+def check_manifest_integrity(makefile_text):
+    errors = []
+    mk_targets = set(re.findall(r"^(test-[a-zA-Z0-9_-]+)\s*:", makefile_text, re.M))
+    manifest_targets = {t for t, _ in MAKE_MANIFEST}
+
+    missing_in_mk = sorted(manifest_targets - mk_targets)
+    unlisted_in_manifest = sorted((mk_targets - META_TEST_TARGETS) - manifest_targets)
+    if missing_in_mk:
+        errors.append(f"manifest Make target(s) missing from {MAKEFILE_PATH}: {missing_in_mk}")
+    if unlisted_in_manifest:
+        errors.append(f"Makefile test-* target(s) missing from ci_host_suites.sh manifest: {unlisted_in_manifest}")
+
+    # Check Section 9 script matches the 3 separately reported programs
+    if not os.path.isfile(SECTION9_SCRIPT):
+        errors.append(f"Section 9 script missing: {SECTION9_SCRIPT}")
+    else:
+        with open(SECTION9_SCRIPT, "r", encoding="utf-8") as f:
+            s9_txt = f.read()
+        s9_progs = sorted(set(re.findall(r"tests/host/(test_[a-zA-Z0-9_]+)\.c", s9_txt)))
+        expected_s9 = sorted(name.split(":", 1)[1] for name, _, _, _ in SECTION9_MANIFEST)
+        if s9_progs != expected_s9:
+            errors.append(f"Section 9 program mismatch: script has {s9_progs}, manifest expects {expected_s9}")
+
+    # Check all standalone/section9/dry-run source files exist
+    for name, _, srcs, _ in SECTION9_MANIFEST + STANDALONE_MANIFEST:
+        for s in srcs:
+            if not os.path.isfile(os.path.join(ROOT, s)):
+                errors.append(f"{name}: missing source file {s}")
+    for name, _, cmd in DRY_RUN_MANIFEST:
+        script_path = os.path.join(ROOT, cmd[1])
+        if not os.path.isfile(script_path):
+            errors.append(f"{name}: missing script {cmd[1]}")
+
+    # Export map check
+    errors.extend(check_export_map(EXPORT_MAP))
+    return errors
+
+
+def collect_provenance(makefile_text):
+    git_head = cmd_out(["git", "rev-parse", "HEAD"])
+    git_short = cmd_out(["git", "rev-parse", "--short", "HEAD"])
+    git_branch = cmd_out(["git", "rev-parse", "--abbrev-ref", "HEAD"])
+    dirty_p = subprocess.run(["git", "status", "--porcelain"], cwd=ROOT, capture_output=True, text=True)
+    git_dirty = bool(dirty_p.stdout.strip()) if dirty_p.returncode == 0 else None
+
+    m_lto = re.search(r"^LTO\s*\?=\s*(\S+)", makefile_text, re.M)
+    m_werr = re.search(r"^WERROR\s*\?=\s*(\S+)", makefile_text, re.M)
+    has_uring_hdr = os.path.isfile("/usr/include/liburing.h")
+    has_vk_hdr = os.path.isfile("/usr/include/vulkan/vulkan.h")
+    return {
+        "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "worktree": ROOT,
+        "git_head": git_head,
+        "git_short": git_short,
+        "git_branch": git_branch,
+        "git_dirty": git_dirty,
+        "host_os": f"{platform.system()} {platform.release()} {platform.machine()}",
+        "cpus": os.cpu_count(),
+        "cc": cmd_out([CC_BIN, "--version"]).splitlines()[0] if shutil.which(CC_BIN) else f"missing:{CC_BIN}",
+        "clang": cmd_out(["clang", "--version"]).splitlines()[0] if shutil.which("clang") else "unavailable",
+        "zig": cmd_out(["zig", "version"]) if shutil.which("zig") else "unavailable",
+        "glslc": cmd_out(["glslc", "--version"]).splitlines()[0] if shutil.which("glslc") else "unavailable",
+        "python3": platform.python_version(),
+        "devices": {
+            "dev_aipu": os.path.exists("/dev/aipu"),
+            "dev_dri_renderD128": os.path.exists("/dev/dri/renderD128"),
+            "dev_video0": os.path.exists("/dev/video0"),
+            "liburing_header": has_uring_hdr,
+            "vulkan_header": has_vk_hdr,
+            "mongreldb_lib": os.path.isfile(os.path.join(ROOT, "vendor/mongreldb/libmongreldb.so"))
+                             or bool(os.environ.get("TRIPI_MONGRELDB_LIB") and os.path.isfile(os.environ["TRIPI_MONGRELDB_LIB"])),
+        },
+        "defaults": {
+            "makefile_LTO": m_lto.group(1) if m_lto else "unknown",
+            "makefile_WERROR": m_werr.group(1) if m_werr else "unknown",
+            "env_TRIPI_MODELS_DIR": os.environ.get("TRIPI_MODELS_DIR", "<unset>"),
+        },
+    }
+
+
+def detect_skips(entry_id, output, has_uring_hdr):
+    unexpected = []
+    expected = []
+    skip_patterns = [
+        re.compile(r"\[SKIP\]"),
+        re.compile(r"\bSKIPPED\b"),
+        re.compile(r"\bsweep skipped\b", re.I),
+        re.compile(r"\bSkipping\b"),
+        re.compile(r"\b[1-9][0-9]*\s+test\(s\)\s+skipped\b", re.I),
+        re.compile(r"\bskipped:\s*[1-9][0-9]*\b", re.I),
+    ]
+    for line in output.splitlines():
+        if entry_id == "test-stream-policy-unit" and "Skipping liburing host variant" in line:
+            if has_uring_hdr or REQUIRE_URING:
+                unexpected.append(line.strip())
+            else:
+                expected.append("liburing_header_unavailable")
+            continue
+        for pat in skip_patterns:
+            if pat.search(line):
+                unexpected.append(line.strip())
+                break
+    return unexpected, expected
+
+
+with open(MAKEFILE_PATH, "r", encoding="utf-8") as mf:
+    makefile_text = mf.read()
+
+prov = collect_provenance(makefile_text)
+ver = check_version_sync()
+inv = audit_tripi_test_inventory(makefile_text)
+manifest_errors = check_manifest_integrity(makefile_text)
+
+print("=== TriPi Portable Host Verification Manifest ===")
+print(f"Revision : {prov['git_short']} ({prov['git_head']}) branch={prov['git_branch']} dirty={prov['git_dirty']}")
+print(f"Worktree : {prov['worktree']}")
+print(f"Version  : VERSION={ver['version_file']} header={ver['header_str']} ({'OK' if ver['ok'] else 'MISMATCH'})")
+print(f"Host     : {prov['host_os']} ({prov['cpus']} CPUs)")
+print(f"Toolchain: CC={prov['cc']} | zig={prov['zig']} | glslc={prov['glslc']} | python3={prov['python3']}")
+print(
+    f"Devices  : /dev/aipu={prov['devices']['dev_aipu']} renderD128={prov['devices']['dev_dri_renderD128']} "
+    f"/dev/video0={prov['devices']['dev_video0']} liburing.h={prov['devices']['liburing_header']} "
+    f"vulkan.h={prov['devices']['vulkan_header']}"
+)
+print(
+    f"Defaults : LTO={prov['defaults']['makefile_LTO']} WERROR={prov['defaults']['makefile_WERROR']} "
+    f"TRIPI_MODELS_DIR={prov['defaults']['env_TRIPI_MODELS_DIR']}"
+)
+print(
+    f"Board Inv: csrc/tripi_test.c live registrations={inv['registered_total']} "
+    f"(model-dependent={inv['model_dependent_count']}, hw/opt-lib={inv['hw_or_optlib_count']}, "
+    f"synthetic-unit={inv['synthetic_unit_count']}); Makefile sanitize filters={inv['makefile_sanitize_filters']}; "
+    f"TRIPI_MODELS_DIR=/nonexistent local to anima_dit_unit={'OK' if inv['anima_nonexistent_local_only'] else 'VIOLATION'}"
+)
+print("NOTE     : Live tripi-test registrations are inventory only and do NOT establish passing CIX P1 board results.")
+
+if not ver["ok"]:
+    manifest_errors.append(f"VERSION mismatch: file={ver['version_file']} hdr={ver['header_str']} num={ver['header_num']}")
+if not inv["anima_nonexistent_local_only"]:
+    manifest_errors.append("TRIPI_MODELS_DIR=/nonexistent is not scoped strictly to anima_dit_unit in Makefile")
+if os.environ.get("TRIPI_MODELS_DIR") == "/nonexistent":
+    manifest_errors.append("TRIPI_MODELS_DIR=/nonexistent must NOT be set globally for host suites")
+
+if manifest_errors:
+    print("\n=== Manifest / Hygiene Gate FAILED ===")
+    for e in manifest_errors:
+        print(f"  [FAIL] {e}", file=sys.stderr)
+    sys.exit(1)
+
+print("Manifest : OK (21 Make targets + 3 Section-9 programs + 1 standalone + 3 dry runs = 28 entries; export map clean)")
+
+if CHECK_MANIFEST_ONLY:
+    sys.exit(0)
+
+# Build flat runnable schedule of all 28 entries
+entries = []
+for target, san in MAKE_MANIFEST:
+    entries.append({"group": "make", "id": target, "sanitizer": san, "kind": "make", "target": target})
+for name, san, srcs, libs in SECTION9_MANIFEST:
+    entries.append({"group": "section9", "id": name, "sanitizer": san, "kind": "c_build", "std": "c11", "opt": "-O2", "srcs": srcs, "libs": libs})
+for name, san, srcs, libs in STANDALONE_MANIFEST:
+    entries.append({"group": "standalone", "id": name, "sanitizer": san, "kind": "c_build", "std": "gnu11", "opt": "-O1", "extra": ["-g", "-Wno-unused-parameter", "-fno-omit-frame-pointer"], "srcs": srcs, "libs": libs})
+for name, san, cmd in DRY_RUN_MANIFEST:
+    entries.append({"group": "dry_run", "id": name, "sanitizer": san, "kind": "dry_run", "cmd": cmd})
+
+if FILTER:
+    entries = [e for e in entries if FILTER in e["id"]]
+    if not entries:
+        print(f"error: --filter '{FILTER}' matched 0 host manifest entries", file=sys.stderr)
+        sys.exit(1)
+
+has_uring_hdr = prov["devices"]["liburing_header"]
+results = []
+n_pass = 0
+n_fail = 0
+n_unexp_skip = 0
+
+tmpdir = tempfile.mkdtemp(prefix="tripi_ci_host_")
+try:
+    base_env = os.environ.copy()
+    base_env.setdefault("ASAN_OPTIONS", "detect_leaks=1:abort_on_error=1")
+    base_env.setdefault("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+    base_env.setdefault("TSAN_OPTIONS", "halt_on_error=1")
+
+    print(f"\nRunning {len(entries)} host manifest entries...")
+    for idx, entry in enumerate(entries, 1):
+        eid = entry["id"]
+        t0 = time.monotonic()
+        rc = 0
+        out = ""
+        err_note = ""
+
+        if entry["kind"] == "make":
+            cmd = ["make", "--no-print-directory", "-C", ROOT, "-f", MAKEFILE_PATH, f"CC={CC_BIN}", entry["target"]]
+            p = subprocess.run(cmd, cwd=ROOT, env=base_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            rc = p.returncode
+            out = p.stdout
+        elif entry["kind"] == "c_build":
+            bin_path = os.path.join(tmpdir, re.sub(r"[^A-Za-z0-9_]", "_", eid))
+            c_cmd = [
+                CC_BIN,
+                f"-std={entry['std']}",
+                entry["opt"],
+                "-Wall", "-Wextra", "-Werror",
+                "-fsanitize=address,undefined",
+                *entry.get("extra", []),
+                f"-I{os.path.join(ROOT, 'csrc')}",
+                *[os.path.join(ROOT, s) for s in entry["srcs"]],
+                *entry["libs"],
+                "-o", bin_path,
+            ]
+            pc = subprocess.run(c_cmd, cwd=ROOT, env=base_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            out = pc.stdout
+            if pc.returncode != 0:
+                rc = pc.returncode
+                err_note = "compile failed"
+            else:
+                pr = subprocess.run([bin_path], cwd=ROOT, env=base_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                rc = pr.returncode
+                out += pr.stdout
+        elif entry["kind"] == "dry_run":
+            p = subprocess.run(entry["cmd"], cwd=ROOT, env=base_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            rc = p.returncode
+            out = p.stdout
+            if rc == 0:
+                try:
+                    parsed = json.loads(out)
+                    if parsed.get("pass") is not True:
+                        rc = 1
+                        err_note = "dry-run JSON pass != true"
+                except Exception as ex:
+                    rc = 1
+                    err_note = f"invalid dry-run JSON: {ex}"
+
+        dt = round(time.monotonic() - t0, 2)
+        unexp_skips, exp_skips = detect_skips(eid, out, has_uring_hdr)
+
+        if rc != 0:
+            status = "FAIL"
+            n_fail += 1
+        elif unexp_skips:
+            status = "FAIL_SKIP"
+            n_fail += 1
+            n_unexp_skip += len(unexp_skips)
+        else:
+            status = "PASS"
+            n_pass += 1
+
+        results.append({
+            "index": idx,
+            "group": entry["group"],
+            "id": eid,
+            "sanitizer": entry["sanitizer"],
+            "status": status,
+            "exit_code": rc,
+            "duration_s": dt,
+            "unexpected_skips": unexp_skips,
+            "expected_notes": exp_skips,
+            "error_note": err_note,
+        })
+
+        note_s = ""
+        if exp_skips:
+            note_s = f" (note: {','.join(exp_skips)})"
+        if unexp_skips:
+            note_s = f" (UNEXPECTED SKIP: {unexp_skips[0]})"
+        elif err_note:
+            note_s = f" ({err_note})"
+        print(f"  [{status:9s}] {idx:2d}/{len(entries):2d} {eid:36s} | {entry['sanitizer']:48s} | {dt:6.2f}s{note_s}", flush=True)
+        if status != "PASS":
+            tail = "\n".join(out.splitlines()[-30:])
+            print(f"--- output tail for {eid} ---\n{tail}\n--- end {eid} ---", file=sys.stderr, flush=True)
+finally:
+    shutil.rmtree(tmpdir, ignore_errors=True)
+
+by_group = {}
+for r in results:
+    g = r["group"]
+    by_group.setdefault(g, {"total": 0, "pass": 0, "fail": 0})
+    by_group[g]["total"] += 1
+    if r["status"] == "PASS":
+        by_group[g]["pass"] += 1
+    else:
+        by_group[g]["fail"] += 1
+
+print("\n=== Host Manifest Summary ===")
+for g in ("make", "section9", "standalone", "dry_run"):
+    if g in by_group:
+        st = by_group[g]
+        print(f"  {g:12s}: {st['pass']}/{st['total']} passed, {st['fail']} failed")
+print(f"  TOTAL       : {n_pass}/{len(results)} passed, {n_fail} failed, {n_unexp_skip} unexpected skips")
+print(f"  BOARD GATE  : PENDING (live csrc/tripi_test.c has {inv['registered_total']} registered cases; run make strict-test on CIX P1)")
+
+report = {
+    "provenance": prov,
+    "version_sync": ver,
+    "board_inventory": inv,
+    "summary": {
+        "total": len(results),
+        "passed": n_pass,
+        "failed": n_fail,
+        "unexpected_skips": n_unexp_skip,
+        "by_group": by_group,
+    },
+    "entries": results,
+}
+if JSON_OUT:
+    out_dir = os.path.dirname(os.path.abspath(JSON_OUT))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    with open(JSON_OUT, "w", encoding="utf-8") as jf:
+        json.dump(report, jf, indent=2)
+        jf.write("\n")
+
+sys.exit(0 if n_fail == 0 else 1)
+PYEOF

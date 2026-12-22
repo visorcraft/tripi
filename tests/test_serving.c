@@ -233,12 +233,15 @@ int test_http_sse_server(void) {
     }
 
 cleanup:
-    kill(pid, SIGTERM);
-    int wstatus = 0;
-    waitpid(pid, &wstatus, 0);
-    if (rc == 0 && (!WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0)) {
-        fprintf(stderr, "  [FAIL] tripi-server did not exit cleanly on SIGTERM (wstatus=%d)\n", wstatus);
-        rc = -1;
+    {
+        int wstatus = 0;
+        int stop_rc = test_stop_server_safe(pid, "tripi-server(http_sse)", 5000, 3000, &wstatus, NULL);
+        if (stop_rc < 0) {
+            rc = -1;
+        } else if (rc == 0 && stop_rc != 0) {
+            fprintf(stderr, "  [FAIL] tripi-server did not exit cleanly on SIGTERM/SIGINT (wstatus=%d)\n", wstatus);
+            rc = -1;
+        }
     }
     char cmd[256];
     snprintf(cmd, sizeof(cmd), "rm -rf %s", recall_dir);
@@ -249,12 +252,6 @@ cleanup:
  * Milestone 6: Continuous Batching (B=1..8), Split-Prefix, Backpressured SSE,
  *              ToolOutputArchive, UTF-8 Coords, HNSW Recall & tripi-index
  * ============================================================================ */
-static double test_mono_sec(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
-}
-
 typedef struct {
     pthread_mutex_t mu;
     pthread_cond_t  cv;
@@ -941,26 +938,20 @@ int test_scheduler_sse_recall_6(void) {
             }
         }
 
-        /* Verify clean SIGTERM exit while incomplete-HTTP + stalled-SSE connections are still open! */
-        double t_sig = test_mono_sec();
-        kill(pid, SIGTERM);
+        /* Verify clean SIGTERM exit while incomplete-HTTP + stalled-SSE connections are still open!
+         * Safe teardown: TERM -> bounded grace (5s) -> INT -> bounded second wait (3s).
+         * NEVER escalate to SIGKILL against a potentially GPU-active server process. */
         int wstatus = 0;
-        bool exited = false;
-        for (int i = 0; i < 60; i++) {
-            pid_t wr = waitpid(pid, &wstatus, WNOHANG);
-            if (wr == pid) { exited = true; break; }
-            usleep(50000);
-        }
-        double shutdown_ms = (test_mono_sec() - t_sig) * 1e3;
+        double shutdown_ms = 0.0;
+        int stop_rc = test_stop_server_safe(pid, "tripi-server(m6)", 5000, 3000, &wstatus, &shutdown_ms);
         if (inc_fd >= 0) close(inc_fd);
         if (sse_fd >= 0) close(sse_fd);
-        if (!exited) {
-            kill(pid, SIGKILL);
-            waitpid(pid, &wstatus, 0);
-            fprintf(stderr, "  [FAIL] tripi-server hung on SIGTERM with incomplete-HTTP + blocked-SSE\n");
+        if (stop_rc < 0) {
+            fprintf(stderr, "  [FAIL] tripi-server (pid=%ld) hung with incomplete-HTTP + blocked-SSE; left running (board-unsafe)\n",
+                    (long)pid);
             rc = -1;
-        } else if (!WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0) {
-            fprintf(stderr, "  [FAIL] tripi-server non-zero exit on SIGTERM (wstatus=%d)\n", wstatus);
+        } else if (stop_rc != 0) {
+            fprintf(stderr, "  [FAIL] tripi-server non-zero exit on SIGTERM/SIGINT (wstatus=%d)\n", wstatus);
             rc = -1;
         } else {
             fprintf(stderr, "    [6 Live Server] /v1/recall/compress+range OK, incomplete-HTTP+blocked-SSE SIGTERM in %.1f ms\n",
@@ -972,8 +963,9 @@ int test_scheduler_sse_recall_6(void) {
         return rc;
 
 srv_cleanup:
-        kill(pid, SIGTERM);
-        waitpid(pid, NULL, 0);
+        if (test_stop_server_safe(pid, "tripi-server(m6_cleanup)", 5000, 3000, NULL, NULL) < 0) {
+            rc = -1;
+        }
         {
             char cmd[256];
             snprintf(cmd, sizeof(cmd), "rm -rf %s", rdir);

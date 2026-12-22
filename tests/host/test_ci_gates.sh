@@ -1,0 +1,471 @@
+#!/usr/bin/env bash
+# tests/host/test_ci_gates.sh - Negative & safety self-tests for TriPi A1+A2 CI gates.
+#
+# Proves that the portable CI gates FAIL on:
+#   1. Missing host test target in Makefile / missing Section-9 program
+#   2. Unintended symbol export (wildcard, *_for_test, tripi_eng_*, missing local: *;)
+#   3. Compiler error & -Werror diagnostic under scripts/ci_crosscheck.sh, plus Makefile
+#      WERROR=1 immediate-expansion wiring into CFLAGS, SAN_FLAGS, PROV_CFLAGS, and stamps
+#   4. Empty board test filter selection in csrc/tripi_test.c (--filter nonexistent)
+#   5. Safe server teardown contract (SIGTERM -> bounded grace -> SIGINT -> bounded second wait
+#      -> on hang report PID, set g_board_unsafe, leave process running without SIGKILL, and
+#      stop remaining dependent tests in csrc/tripi_test.c)
+#   6. Static audit confirming zero SIGKILL / kill -9 against server/GPU processes in tests/ & scripts/
+#   7. VERSION synchronization and TRIPI_MODELS_DIR=/nonexistent locality to anima_dit_unit
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+CC="${CC:-gcc}"
+TMP="$(mktemp -d /tmp/tripi_ci_gates.XXXXXX)"
+trap 'rm -rf "$TMP"' EXIT
+
+PASS=0
+FAIL=0
+
+pass() {
+    PASS=$((PASS + 1))
+    printf '  [PASS] %s\n' "$1"
+}
+
+fail() {
+    FAIL=$((FAIL + 1))
+    printf '  [FAIL] %s\n' "$1" >&2
+}
+
+echo "=== TriPi CI Gate Negative & Safety Self-Tests ==="
+
+# ---------------------------------------------------------------------------
+# 1. Manifest completeness (positive + negative: missing test target & Section-9 program)
+# ---------------------------------------------------------------------------
+if bash "$ROOT/scripts/ci_host_suites.sh" --check-manifest-only >/dev/null 2>&1; then
+    pass "1a. Real Makefile + host manifest check passes"
+else
+    fail "1a. Real Makefile + host manifest check unexpectedly failed"
+fi
+
+awk '
+    /^test-mkkv-unit:/ { skip=1; next }
+    skip && /^\t/ { next }
+    skip { skip=0 }
+    { print }
+' "$ROOT/Makefile" > "$TMP/Makefile.missing_test"
+
+if bash "$ROOT/scripts/ci_host_suites.sh" --check-manifest-only --makefile "$TMP/Makefile.missing_test" >"$TMP/neg1b.log" 2>&1; then
+    fail "1b. Missing Make test target was NOT rejected"
+else
+    if grep -q "test-mkkv-unit" "$TMP/neg1b.log"; then
+        pass "1b. Missing Make test target cleanly detected and rejected"
+    else
+        fail "1b. Failed but did not name missing target test-mkkv-unit"
+    fi
+fi
+
+grep -v 'test_ideogram4' "$ROOT/tests/host/run_section9_models.sh" > "$TMP/run_s9.missing.sh"
+if bash "$ROOT/scripts/ci_host_suites.sh" --check-manifest-only --section9-script "$TMP/run_s9.missing.sh" >"$TMP/neg1c.log" 2>&1; then
+    fail "1c. Missing Section-9 program was NOT rejected"
+else
+    if grep -q "test_ideogram4" "$TMP/neg1c.log"; then
+        pass "1c. Missing Section-9 program cleanly detected and rejected"
+    else
+        fail "1c. Failed but did not name missing test_ideogram4"
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# 2. Explicit export map contract (positive + negative: wildcard, for_test, tripi_eng_*, no local)
+# ---------------------------------------------------------------------------
+if bash "$ROOT/scripts/ci_host_suites.sh" --check-exports >/dev/null 2>&1; then
+    pass "2a. Production csrc/exports/libtripi_engine.map passes export contract"
+else
+    fail "2a. Production csrc/exports/libtripi_engine.map failed export contract"
+fi
+
+sed 's/tripi_abi_free;/tripi_*;/' "$ROOT/csrc/exports/libtripi_engine.map" > "$TMP/map.wildcard"
+if bash "$ROOT/scripts/ci_host_suites.sh" --check-exports "$TMP/map.wildcard" >"$TMP/neg2b.log" 2>&1; then
+    fail "2b. Wildcard in global: was NOT rejected"
+else
+    pass "2b. Wildcard in global: rejected"
+fi
+
+sed 's/tripi_abi_free;/tripi_abi_free;\n        tripi_leak_for_test;/' "$ROOT/csrc/exports/libtripi_engine.map" > "$TMP/map.fortest"
+if bash "$ROOT/scripts/ci_host_suites.sh" --check-exports "$TMP/map.fortest" >"$TMP/neg2c.log" 2>&1; then
+    fail "2c. *_for_test export was NOT rejected"
+else
+    pass "2c. *_for_test export rejected"
+fi
+
+sed 's/tripi_abi_free;/tripi_abi_free;\n        tripi_eng_internal_leak;/' "$ROOT/csrc/exports/libtripi_engine.map" > "$TMP/map.eng"
+if bash "$ROOT/scripts/ci_host_suites.sh" --check-exports "$TMP/map.eng" >"$TMP/neg2d.log" 2>&1; then
+    fail "2d. tripi_eng_* internal export was NOT rejected"
+else
+    pass "2d. tripi_eng_* internal export rejected"
+fi
+
+grep -v 'local:' "$ROOT/csrc/exports/libtripi_engine.map" | grep -v '\*;' > "$TMP/map.nolocal"
+if bash "$ROOT/scripts/ci_host_suites.sh" --check-exports "$TMP/map.nolocal" >"$TMP/neg2e.log" 2>&1; then
+    fail "2e. Missing local: *; hiding rule was NOT rejected"
+else
+    pass "2e. Missing local: *; hiding rule rejected"
+fi
+
+cat "$ROOT/csrc/exports/libtripi_engine.map" > "$TMP/map.v11_leak"
+cat >> "$TMP/map.v11_leak" <<'EOF'
+TRIPI_ENGINE_1.1 {
+    global:
+        tripi_eng_leaked_in_v11;
+} TRIPI_ENGINE_1.0;
+EOF
+if bash "$ROOT/scripts/ci_host_suites.sh" --check-exports "$TMP/map.v11_leak" >"$TMP/neg2f.log" 2>&1; then
+    fail "2f. Unintended export in secondary version node (TRIPI_ENGINE_1.1) was NOT rejected"
+else
+    pass "2f. Unintended export in secondary version node (TRIPI_ENGINE_1.1) rejected"
+fi
+
+# ---------------------------------------------------------------------------
+# 3. Compiler diagnostic detection (ci_crosscheck.sh + Makefile WERROR=1 stamps)
+# ---------------------------------------------------------------------------
+cat > "$TMP/good_tu.c" <<'EOF'
+int tripi_gate_good_fn(int x) { return x + 1; }
+EOF
+cat > "$TMP/err_tu.c" <<'EOF'
+int tripi_gate_err_fn(void) { return nonexistent_identifier_xyz; }
+EOF
+cat > "$TMP/warn_tu.c" <<'EOF'
+int tripi_gate_warn_fn(void) { int unused_local = 42; return 0; }
+EOF
+
+if bash "$ROOT/scripts/ci_crosscheck.sh" --only-file "$TMP/good_tu.c" >/dev/null 2>&1; then
+    pass "3a. ci_crosscheck.sh accepts clean AArch64 translation unit"
+else
+    fail "3a. ci_crosscheck.sh failed on clean C file"
+fi
+
+if bash "$ROOT/scripts/ci_crosscheck.sh" --only-file "$TMP/err_tu.c" >"$TMP/neg3b.log" 2>&1; then
+    fail "3b. ci_crosscheck.sh did NOT fail on compiler error"
+else
+    pass "3b. ci_crosscheck.sh fails on compiler error"
+fi
+
+if bash "$ROOT/scripts/ci_crosscheck.sh" --werror --only-file "$TMP/warn_tu.c" >"$TMP/neg3c.log" 2>&1; then
+    fail "3c. ci_crosscheck.sh --werror did NOT fail on compiler warning"
+else
+    pass "3c. ci_crosscheck.sh --werror fails on compiler warning diagnostic"
+fi
+
+if bash "$ROOT/scripts/ci_crosscheck.sh" --changed csrc/tripi_nh_quant.inc >"$TMP/pos3inc.log" 2>&1 \
+    && grep -q "1 affected TUs" "$TMP/pos3inc.log" \
+    && grep -q "Compiled : 1/1 C translation units OK" "$TMP/pos3inc.log"; then
+    pass "3c2. ci_crosscheck.sh --changed expands .inc dependency to parent TU (tripi_nh_quant.inc -> tripi_nemotron_h.c)"
+else
+    fail "3c2. ci_crosscheck.sh --changed .inc expansion check failed"
+fi
+
+# Verify Makefile WERROR=1 immediate expansion BEFORE stamps (using isolated BUILD/BUILD_SAN in $TMP)
+make -C "$ROOT" -n BUILD="$TMP/b0" BUILD_SAN="$TMP/bs0" WERROR=0 "$TMP/bs0/tripi-test-san" >/dev/null 2>&1 || true
+make -C "$ROOT" -n BUILD="$TMP/b1" BUILD_SAN="$TMP/bs1" WERROR=1 "$TMP/bs1/tripi-test-san" >/dev/null 2>&1 || true
+
+W0_OK=1
+grep -q -- '-Werror' "$TMP/b0/obj/.cflags.stamp" 2>/dev/null && W0_OK=0
+grep -q -- '-Werror' "$TMP/bs0/obj/.sanflags.stamp" 2>/dev/null && W0_OK=0
+
+W1_OK=1
+for stf in \
+    "$TMP/b1/obj/.cflags.stamp" \
+    "$TMP/b1/obj_pic/.picflags.stamp" \
+    "$TMP/b1/obj/.prov.stamp" \
+    "$TMP/bs1/obj/.sanflags.stamp" \
+    "$TMP/bs1/obj_pic/.sanpicflags.stamp"; do
+    if ! grep -q -- '-Werror' "$stf" 2>/dev/null; then
+        echo "missing -Werror in $stf" >&2
+        W1_OK=0
+    fi
+done
+
+if [[ "$W0_OK" -eq 1 && "$W1_OK" -eq 1 ]]; then
+    pass "3d. Makefile WERROR=0/1 wires -Werror before immediate expansion into CFLAGS, SAN_FLAGS, and all 5 stamps"
+else
+    fail "3d. Makefile WERROR=1 stamp expansion check failed (W0_OK=$W0_OK W1_OK=$W1_OK)"
+fi
+
+# ---------------------------------------------------------------------------
+# 4 & 5. Real csrc/tripi_test.c: empty board filter fails + safe server teardown
+#        (TERM -> INT -> hung PID left running, g_board_unsafe stops dependent tests, never SIGKILL)
+# ---------------------------------------------------------------------------
+python3 - "$ROOT" "$TMP/tripi_test_stubs.c" <<'PYEOF'
+import re, sys
+root, out_c = sys.argv[1], sys.argv[2]
+with open(f"{root}/csrc/tripi_test.c", "r", encoding="utf-8") as f:
+    src = f.read()
+m = re.search(r"TestCase\s+suite\[\]\s*=\s*\{(.*?)\};", src, re.S)
+fns = sorted(set(re.findall(r'\{\s*"[^"]+"\s*,\s*([a-zA-Z0-9_]+)\s*\}', m.group(1))))
+
+with open(out_c, "w", encoding="utf-8") as out:
+    out.write('''#define _GNU_SOURCE
+#include <errno.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include "tripi_v2.h"
+#include "test_harness.h"
+
+uint32_t tripi_v2_abi_version(void) {
+    return TRIPI_V2_ABI_VERSION;
+}
+
+static void noop_sig(int sig) { (void)sig; }
+
+/* Behavior-controlled teardown test cases driven by TRIPI_GATE_TEST_MODE:
+ *   term_ok  : child exits 0 on SIGTERM
+ *   int_ok   : child ignores SIGTERM, exits 0 on SIGINT
+ *   hang_safe: child ignores BOTH SIGTERM and SIGINT until parent closes control pipe
+ *              after verifying g_board_unsafe stopped subsequent test cases and child stayed alive. */
+static int g_second_case_ran = 0;
+static int g_ctrl_wfd = -1;
+static pid_t g_hung_pid = -1;
+
+static void cleanup_hung_child_on_exit(void) {
+    if (g_ctrl_wfd >= 0) {
+        close(g_ctrl_wfd);
+        g_ctrl_wfd = -1;
+    }
+    if (g_hung_pid > 0) {
+        int st = 0;
+        for (int i = 0; i < 40; i++) {
+            if (waitpid(g_hung_pid, &st, WNOHANG) == g_hung_pid) break;
+            usleep(25000);
+        }
+    }
+}
+
+int test_json(void) {
+    const char *mode = getenv("TRIPI_GATE_TEST_MODE");
+    if (!mode || !mode[0]) return 0;
+
+    if (strcmp(mode, "term_ok") == 0) {
+        int ready_pipe[2];
+        if (pipe(ready_pipe) != 0) return -1;
+        pid_t pid = fork();
+        if (pid < 0) return -1;
+        if (pid == 0) {
+            close(ready_pipe[0]);
+            struct sigaction sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sa_handler = noop_sig;
+            sigaction(SIGTERM, &sa, NULL);
+            char c = 'R';
+            (void)write(ready_pipe[1], &c, 1);
+            close(ready_pipe[1]);
+            pause();
+            _exit(0);
+        }
+        close(ready_pipe[1]);
+        char c = 0;
+        (void)read(ready_pipe[0], &c, 1);
+        close(ready_pipe[0]);
+        int st = 0;
+        double ms = 0.0;
+        int rc = test_stop_server_safe(pid, "mock-term-ok", 1000, 500, &st, &ms);
+        return (rc == 0 && !g_board_unsafe) ? 0 : -1;
+    }
+
+    if (strcmp(mode, "int_ok") == 0) {
+        int ready_pipe[2];
+        if (pipe(ready_pipe) != 0) return -1;
+        pid_t pid = fork();
+        if (pid < 0) return -1;
+        if (pid == 0) {
+            close(ready_pipe[0]);
+            signal(SIGTERM, SIG_IGN);
+            struct sigaction sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sa_handler = noop_sig;
+            sigaction(SIGINT, &sa, NULL);
+            char c = 'R';
+            (void)write(ready_pipe[1], &c, 1);
+            close(ready_pipe[1]);
+            pause();
+            _exit(0);
+        }
+        close(ready_pipe[1]);
+        char c = 0;
+        (void)read(ready_pipe[0], &c, 1);
+        close(ready_pipe[0]);
+        int st = 0;
+        int rc = test_stop_server_safe(pid, "mock-int-ok", 150, 1000, &st, NULL);
+        return (rc == 0 && !g_board_unsafe) ? 0 : -1;
+    }
+
+    if (strcmp(mode, "hang_safe") == 0) {
+        int ready_pipe[2], ctrl_pipe[2];
+        if (pipe(ready_pipe) != 0 || pipe(ctrl_pipe) != 0) return -1;
+        pid_t pid = fork();
+        if (pid < 0) return -1;
+        if (pid == 0) {
+            close(ready_pipe[0]);
+            close(ctrl_pipe[1]);
+            signal(SIGTERM, SIG_IGN);
+            signal(SIGINT, SIG_IGN);
+            char c = 'R';
+            (void)write(ready_pipe[1], &c, 1);
+            close(ready_pipe[1]);
+            /* Wait until parent closes ctrl_pipe[1] on clean host harness exit */
+            char b = 0;
+            while (read(ctrl_pipe[0], &b, 1) < 0 && errno == EINTR) {}
+            close(ctrl_pipe[0]);
+            _exit(0);
+        }
+        close(ready_pipe[1]);
+        close(ctrl_pipe[0]);
+        char c = 0;
+        (void)read(ready_pipe[0], &c, 1);
+        close(ready_pipe[0]);
+
+        g_ctrl_wfd = ctrl_pipe[1];
+        g_hung_pid = pid;
+        atexit(cleanup_hung_child_on_exit);
+
+        int st = 0;
+        int rc = test_stop_server_safe(pid, "mock-hung-gpu-server", 150, 150, &st, NULL);
+        /* Process MUST still be alive (never SIGKILLed) and g_board_unsafe MUST be set! */
+        if (rc != -1 || !g_board_unsafe || g_board_unsafe_pid != pid) {
+            fprintf(stderr, "BAD_HANG_STATE rc=%d unsafe=%d upid=%ld pid=%ld\\n",
+                    rc, (int)g_board_unsafe, (long)g_board_unsafe_pid, (long)pid);
+            return 0; /* wrong */
+        }
+        if (kill(pid, 0) != 0) {
+            fprintf(stderr, "BAD_KILLED_CHILD pid=%ld\\n", (long)pid);
+            return 0; /* wrong: process was killed! */
+        }
+        fprintf(stderr, "VERIFIED_HUNG_ALIVE pid=%ld\\n", (long)pid);
+        return -1;
+    }
+    return 0;
+}
+
+int test_pld(void) {
+    g_second_case_ran = 1;
+    fprintf(stderr, "SECOND_CASE_EXECUTED\\n");
+    return 0;
+}
+''')
+    for fn in fns:
+        if fn in ("test_json", "test_pld"):
+            continue
+        out.write(f"int {fn}(void) {{ return 0; }}\n")
+PYEOF
+
+"$CC" -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+    -fsanitize=address,undefined -fno-omit-frame-pointer \
+    -I"$ROOT/csrc" -I"$ROOT/tests" \
+    "$ROOT/csrc/tripi_test.c" "$TMP/tripi_test_stubs.c" \
+    -lm -o "$TMP/tripi_test_gate_harness"
+
+# 4a. Nonzero board filter assertion: empty filter selection MUST fail non-zero
+if ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" UBSAN_OPTIONS="halt_on_error=1" \
+    "$TMP/tripi_test_gate_harness" --filter nonexistent_board_case_xyz >"$TMP/neg4a.log" 2>&1; then
+    fail "4a. Empty --filter selection in tripi_test.c did NOT fail"
+else
+    if grep -q "matched 0 test cases" "$TMP/neg4a.log"; then
+        pass "4a. Empty --filter selection in tripi_test.c fails non-zero with clear error"
+    else
+        fail "4a. Empty --filter failed without expected diagnostic"
+    fi
+fi
+
+# 4b. Matching substring filter passes with nonzero selection
+if ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" UBSAN_OPTIONS="halt_on_error=1" \
+    "$TMP/tripi_test_gate_harness" --filter json_parser_writer_fuzz >"$TMP/pos4b.log" 2>&1 \
+    && grep -q "1 passed, 0 skipped, 0 failed" "$TMP/pos4b.log"; then
+    pass "4b. Matching --filter substring passes with nonzero selection"
+else
+    fail "4b. Matching --filter substring failed"
+fi
+
+# 5a. Safe teardown: normal SIGTERM exit
+if TRIPI_GATE_TEST_MODE=term_ok ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" UBSAN_OPTIONS="halt_on_error=1" \
+    "$TMP/tripi_test_gate_harness" --filter json_parser_writer_fuzz >"$TMP/pos5a.log" 2>&1; then
+    pass "5a. Safe teardown: clean SIGTERM exit passes"
+else
+    fail "5a. Safe teardown: clean SIGTERM exit failed"
+fi
+
+# 5b. Safe teardown: SIGTERM ignored -> SIGINT fallback exits cleanly
+if TRIPI_GATE_TEST_MODE=int_ok ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" UBSAN_OPTIONS="halt_on_error=1" \
+    "$TMP/tripi_test_gate_harness" --filter json_parser_writer_fuzz >"$TMP/pos5b.log" 2>&1 \
+    && grep -q "sending SIGINT" "$TMP/pos5b.log"; then
+    pass "5b. Safe teardown: bounded TERM wait escalates cleanly to SIGINT"
+else
+    fail "5b. Safe teardown: TERM -> INT progression failed"
+fi
+
+# 5c. Safe teardown: SIGTERM + SIGINT hung -> reports PID, leaves child alive (NO SIGKILL),
+#     sets g_board_unsafe, and stops subsequent test cases in tripi-test!
+if TRIPI_GATE_TEST_MODE=hang_safe ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" UBSAN_OPTIONS="halt_on_error=1" \
+    "$TMP/tripi_test_gate_harness" >"$TMP/neg5c.log" 2>&1; then
+    fail "5c. Hung server teardown unexpectedly passed"
+else
+    if grep -q "VERIFIED_HUNG_ALIVE" "$TMP/neg5c.log" \
+        && grep -q "BOARD-UNSAFE" "$TMP/neg5c.log" \
+        && grep -q "not run: board-unsafe" "$TMP/neg5c.log" \
+        && ! grep -q "SECOND_CASE_EXECUTED" "$TMP/neg5c.log"; then
+        pass "5c. Hung server leaves PID running (no SIGKILL), reports PID, marks board-unsafe, and stops dependent tests"
+    else
+        cat "$TMP/neg5c.log" >&2
+        fail "5c. Hung server did not satisfy all board-unsafe invariants"
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# 6. Static SIGKILL / kill -9 audit across tests/*.c and scripts/*.sh
+# ---------------------------------------------------------------------------
+SIGKILL_HITS="$(python3 - "$ROOT" <<'PYEOF'
+import glob, os, re, sys
+root = sys.argv[1]
+hits = []
+for pat in ("tests/*.c", "csrc/tripi_test.c"):
+    for p in sorted(glob.glob(os.path.join(root, pat))):
+        with open(p, "r", encoding="utf-8") as f:
+            txt = f.read()
+        # Strip C comments and string literals so diagnostic messages mentioning "never SIGKILL" are ignored
+        code = re.sub(r"/\*.*?\*/", "", txt, flags=re.S)
+        code = re.sub(r"//.*", "", code)
+        code = re.sub(r'"(?:\\.|[^"\\])*"', '""', code)
+        if re.search(r"\bSIGKILL\b", code) or re.search(r"\bkill\s*\([^,]+,\s*9\s*\)", code):
+            hits.append(os.path.relpath(p, root))
+for p in sorted(glob.glob(os.path.join(root, "scripts/*.sh"))):
+    with open(p, "r", encoding="utf-8") as f:
+        for i, ln in enumerate(f, 1):
+            code = ln.split("#", 1)[0]
+            if re.search(r"\b(SIGKILL|kill\s+-9|kill\s+-KILL|timeout\s+-k)\b", code):
+                hits.append(f"{os.path.relpath(p, root)}:{i}")
+print("\n".join(hits))
+PYEOF
+)"
+if [[ -z "$SIGKILL_HITS" ]]; then
+    pass "6. Static SIGKILL audit: zero SIGKILL/kill -9 escalations in tests/*.c, csrc/tripi_test.c, and scripts/*.sh"
+else
+    fail "6. Static SIGKILL audit found forbidden escalation: $SIGKILL_HITS"
+fi
+
+# ---------------------------------------------------------------------------
+# 7. Version check & TRIPI_MODELS_DIR=/nonexistent locality
+# ---------------------------------------------------------------------------
+if make --no-print-directory -C "$ROOT" check-version >/dev/null 2>&1; then
+    pass "7a. make check-version passes"
+else
+    fail "7a. make check-version failed"
+fi
+
+if grep -n 'TRIPI_MODELS_DIR=/nonexistent' "$ROOT/Makefile" | awk 'END{exit (NR==1 ? 0 : 1)}' \
+    && grep -q 'TRIPI_MODELS_DIR=/nonexistent.*--filter anima_dit_unit' "$ROOT/Makefile"; then
+    pass "7b. TRIPI_MODELS_DIR=/nonexistent is scoped strictly to anima_dit_unit in Makefile"
+else
+    fail "7b. TRIPI_MODELS_DIR=/nonexistent locality violated in Makefile"
+fi
+
+echo "=== CI Gate Self-Tests Summary: $PASS passed, $FAIL failed ==="
+exit $([[ "$FAIL" -eq 0 ]] && echo 0 || echo 1)

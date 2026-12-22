@@ -15,12 +15,14 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -33,6 +35,80 @@ static int g_pass = 0;
 static int g_fail = 0;
 int        g_skip = 0;
 bool       g_strict_board = false;
+bool       g_board_unsafe = false;
+pid_t      g_board_unsafe_pid = -1;
+
+static double test_mono_now_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static int test_wait_pid_bounded(pid_t pid, int timeout_ms, int *out_wstatus) {
+    int status = 0;
+    double deadline = test_mono_now_sec() + ((timeout_ms > 0) ? ((double)timeout_ms * 1e-3) : 0.0);
+    for (;;) {
+        pid_t wr = waitpid(pid, &status, WNOHANG);
+        if (wr == pid) {
+            if (out_wstatus) *out_wstatus = status;
+            return 1;
+        }
+        if (wr < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (test_mono_now_sec() >= deadline) return 0;
+        usleep(25000);
+    }
+}
+
+int test_stop_server_safe(pid_t pid, const char *label,
+                          int term_grace_ms, int int_grace_ms,
+                          int *out_wstatus, double *out_elapsed_ms) {
+    if (out_wstatus) *out_wstatus = 0;
+    if (out_elapsed_ms) *out_elapsed_ms = 0.0;
+    if (pid <= 0) return -1;
+
+    const char *tag = (label && label[0]) ? label : "tripi-server";
+    double t0 = test_mono_now_sec();
+    int wstatus = 0;
+
+    int exited = test_wait_pid_bounded(pid, 0, &wstatus);
+    if (exited == 0) {
+        if (kill(pid, SIGTERM) != 0 && errno != ESRCH) {
+            fprintf(stderr, "  [FAIL] %s (pid=%ld): kill(SIGTERM) failed: %s\n",
+                    tag, (long)pid, strerror(errno));
+        }
+        exited = test_wait_pid_bounded(pid, term_grace_ms, &wstatus);
+    }
+
+    if (exited == 0) {
+        fprintf(stderr,
+                "  [WARN] %s (pid=%ld) did not exit within %d ms after SIGTERM; sending SIGINT\n",
+                tag, (long)pid, term_grace_ms);
+        if (kill(pid, SIGINT) != 0 && errno != ESRCH) {
+            fprintf(stderr, "  [FAIL] %s (pid=%ld): kill(SIGINT) failed: %s\n",
+                    tag, (long)pid, strerror(errno));
+        }
+        exited = test_wait_pid_bounded(pid, int_grace_ms, &wstatus);
+    }
+
+    if (out_elapsed_ms) *out_elapsed_ms = (test_mono_now_sec() - t0) * 1e3;
+    if (out_wstatus) *out_wstatus = wstatus;
+
+    if (exited <= 0) {
+        /* CIX P1 safety: NEVER escalate to SIGKILL against potentially GPU-active servers. */
+        g_board_unsafe = true;
+        g_board_unsafe_pid = pid;
+        fprintf(stderr,
+                "  [FAIL] [BOARD-UNSAFE] %s (pid=%ld) hung after SIGTERM (%d ms) + SIGINT (%d ms); "
+                "leaving process running (never SIGKILL GPU-active process) and stopping dependent hardware tests\n",
+                tag, (long)pid, term_grace_ms, int_grace_ms);
+        return -1;
+    }
+
+    return (WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0) ? 0 : 1;
+}
 
 bool path_is_file(const char *p) {
     struct stat st;
@@ -133,8 +209,15 @@ int main(int argc, char **argv) {
     }
     const char *filter = NULL;
     for (int a = 1; a < argc; a++) {
-        if (strcmp(argv[a], "--filter") == 0 && a + 1 < argc) filter = argv[++a];
-        else if (strcmp(argv[a], "--strict-board") == 0 || strcmp(argv[a], "--fail-on-skip") == 0) g_strict_board = true;
+        if (strcmp(argv[a], "--filter") == 0) {
+            if (a + 1 >= argc || argv[a + 1][0] == '\0') {
+                fprintf(stderr, "tripi-test: error: --filter requires a non-empty substring argument\n");
+                return 1;
+            }
+            filter = argv[++a];
+        } else if (strcmp(argv[a], "--strict-board") == 0 || strcmp(argv[a], "--fail-on-skip") == 0) {
+            g_strict_board = true;
+        }
     }
     TestCase suite[] = {
         { "json_parser_writer_fuzz",      test_json },
@@ -231,15 +314,22 @@ int main(int argc, char **argv) {
     };
 
     printf("=== TriPi Pure-C Test Suite%s ===\n", g_strict_board ? " (--strict-board)" : "");
+    size_t matched = 0;
+    size_t stopped_unsafe = 0;
     for (size_t i = 0; i < sizeof(suite) / sizeof(suite[0]); i++) {
         if (filter && strstr(suite[i].name, filter) == NULL) continue;
+        matched++;
+        if (g_board_unsafe) {
+            stopped_unsafe++;
+            continue;
+        }
         int prev_skip = g_skip;
         struct timespec t0, t1;
         clock_gettime(CLOCK_MONOTONIC, &t0);
         int rc = suite[i].fn();
         clock_gettime(CLOCK_MONOTONIC, &t1);
         double dt = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9;
-        if (rc == 0) {
+        if (rc == 0 && !g_board_unsafe) {
             if (g_skip > prev_skip) {
                 if (g_strict_board) {
                     g_fail++;
@@ -253,9 +343,29 @@ int main(int argc, char **argv) {
             }
         } else {
             g_fail++;
-            printf("  [FAIL] %-32s (%.2fs)\n", suite[i].name, dt);
+            printf("  [FAIL] %-32s (%.2fs%s)\n", suite[i].name, dt,
+                   g_board_unsafe ? ", board-unsafe!" : "");
+        }
+        if (g_board_unsafe) {
+            fprintf(stderr,
+                    "  [STOP] Board marked UNSAFE due to hung subprocess (pid=%ld); "
+                    "stopping remaining dependent hardware tests.\n",
+                    (long)g_board_unsafe_pid);
         }
         fflush(stdout);
+    }
+    if (filter && matched == 0) {
+        fprintf(stderr, "tripi-test: error: --filter '%s' matched 0 test cases\n", filter);
+        return 1;
+    }
+    if (matched == 0) {
+        fprintf(stderr, "tripi-test: error: 0 test cases registered\n");
+        return 1;
+    }
+    if (g_board_unsafe) {
+        printf("=== Summary: %d passed, %d skipped, %d failed (%zu not run: board-unsafe pid=%ld) ===\n",
+               g_pass, g_skip, g_fail, stopped_unsafe, (long)g_board_unsafe_pid);
+        return 1;
     }
     printf("=== Summary: %d passed, %d skipped, %d failed ===\n", g_pass, g_skip, g_fail);
     if (g_skip > 0 && !g_strict_board) {

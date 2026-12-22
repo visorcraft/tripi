@@ -1,0 +1,141 @@
+name: Portable CI Gate
+
+# Read-only portable PR CI gate.
+# SECURITY & HARDWARE SAFETY:
+#   - Never use `pull_request_target` or run untrusted PR code on CIX P1 hardware runners.
+#   - x86_64 runs portable host sanitizer suites and AArch64 cross-compilation checks only;
+#     unconditional NEON / ARM FP16 code preclude treating x86_64 as a production build.
+#   - Real CIX P1 (Sky1 / CD8180) hardware verification (`make -j8 WERROR=1`, `make strict-test`,
+#     `make sanitize`) is recorded separately via the manual/trusted gate in docs/CI_AND_TESTING.md.
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: portable-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ZIG_VERSION: "0.14.0"
+  ZIG_TARBALL_SHA256: "473ec26806133cf4d1918caf1a410f8403a13d979726a9045b421b685031a982"
+
+jobs:
+  hygiene-and-abi:
+    name: Hygiene, Version, Export Contract & ABI Smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check whitespace and conflict markers (git diff --check)
+        run: |
+          git diff --check
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git diff --check "${{ github.event.pull_request.base.sha }}...HEAD"
+          fi
+
+      - name: Verify VERSION and csrc/tripi_version.h synchronization
+        run: make check-version
+
+      - name: Verify explicit export map contract and manifest integrity
+        run: |
+          bash scripts/ci_host_suites.sh --check-exports
+          bash scripts/ci_host_suites.sh --check-manifest-only
+
+      - name: Run public libtripi_engine ABI smoke test (release + ASan/UBSan/LSan)
+        run: make test-abi-smoke
+
+  host-manifest:
+    name: Host Sanitizer & TSan Manifest (x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install portable build & liburing headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential liburing-dev python3
+
+      - name: Run full 28-entry host verification manifest
+        run: bash scripts/ci_host_suites.sh --require-uring --json /tmp/ci_host_report.json
+
+      - name: Upload host verification report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: host-manifest-report-x86_64
+          path: /tmp/ci_host_report.json
+          if-no-files-found: ignore
+
+  fuzz-corpus-replay:
+    name: Portable Parser Fuzz Corpus Replay (A5 Hook)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Replay parser fuzz corpora when A5 lands
+        run: |
+          if [ -f tests/fuzz/run_fuzz_corpus.sh ]; then
+            bash tests/fuzz/run_fuzz_corpus.sh
+          else
+            echo "PENDING (A5): tests/fuzz/run_fuzz_corpus.sh not yet present in tree; skipping without fabricating a fuzz pass."
+          fi
+
+  aarch64-crosscheck:
+    name: AArch64 Cortex-A720 Cross-Check & Gate Self-Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Vulkan, liburing, and SPIR-V shader headers/tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential libvulkan-dev liburing-dev glslang-tools python3 curl xz-utils
+
+      - name: Cache reproducible pinned Zig toolchain tarball
+        id: cache-zig
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/tripi-ci-zig
+          key: zig-${{ runner.os }}-${{ runner.arch }}-${{ env.ZIG_VERSION }}-${{ env.ZIG_TARBALL_SHA256 }}
+
+      - name: Install pinned Zig toolchain (SHA-256 verified)
+        run: |
+          mkdir -p "$HOME/.cache/tripi-ci-zig" "$HOME/.local/zig"
+          TARBALL="$HOME/.cache/tripi-ci-zig/zig-linux-x86_64-${ZIG_VERSION}.tar.xz"
+          if [ ! -f "$TARBALL" ]; then
+            curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz" -o "$TARBALL"
+          fi
+          echo "${ZIG_TARBALL_SHA256}  ${TARBALL}" | sha256sum -c -
+          tar -xf "$TARBALL" -C "$HOME/.local/zig" --strip-components=1
+          echo "$HOME/.local/zig" >> "$GITHUB_PATH"
+
+      - name: Run full AArch64 cross-compilation check (all Makefile TUs + Vulkan + liburing)
+        run: bash scripts/ci_crosscheck.sh --require-vulkan --require-uring --json /tmp/ci_crosscheck_report.json
+
+      - name: Run CI gate negative & safety self-tests
+        run: bash tests/host/test_ci_gates.sh
+
+      - name: Upload cross-check report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aarch64-crosscheck-report
+          path: /tmp/ci_crosscheck_report.json
+          if-no-files-found: ignore

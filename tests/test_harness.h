@@ -9,9 +9,12 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <sys/types.h>
 
-extern int  g_skip;
-extern bool g_strict_board;
+extern int   g_skip;
+extern bool  g_strict_board;
+extern bool  g_board_unsafe;
+extern pid_t g_board_unsafe_pid;
 
 #define EXPECT(cond, msg, ...) do { \
     if (!(cond)) { \
@@ -28,6 +31,15 @@ void        resolve_models_root(char *out, size_t cap);
 int         run_argv_wait(const char *const argv[], const char *stderr_path);
 int         run_argv_ok(const char *const argv[], const char *stderr_path);
 bool        file_contains_str(const char *path, const char *needle);
+
+/* Safe teardown for potentially GPU-active server subprocesses (never SIGKILL):
+ *   SIGTERM -> bounded term_grace_ms wait -> SIGINT -> bounded int_grace_ms wait.
+ * On hang: reports live PID, sets g_board_unsafe = true / g_board_unsafe_pid = pid
+ * so tripi-test stops dependent hardware tests, leaves process running, returns -1.
+ * Returns 0 on clean exit (exit status 0), 1 on non-zero/signaled exit, -1 on hang/error. */
+int         test_stop_server_safe(pid_t pid, const char *label,
+                                  int term_grace_ms, int int_grace_ms,
+                                  int *out_wstatus, double *out_elapsed_ms);
 
 /* Test cases in tests/ */
 int test_json(void);
