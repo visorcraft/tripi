@@ -50,14 +50,20 @@
 
 #include "tripi_affinity.h"
 #include "tripi_anima.h"
+#include "tripi_anthropic.h"
 #include "tripi_auth.h"
 #include "tripi_embed_static.h"
 #include "tripi_episodic_archive.h"
+#include "tripi_fanout.h"
+#include "tripi_fim_ctx.h"
+#include "tripi_gemini.h"
+#include "tripi_gen_compat.h"
 #include "tripi_ideogram4.h"
 #include "tripi_detect.h"
 #include "tripi_engine_c.h"
 #include "tripi_gemma4.h"
 #include "tripi_lora.h"
+#include "tripi_lora_registry.h"
 #include "tripi_metrics.h"
 #include "tripi_model_manager.h"
 #include "tripi_v2.h"
@@ -70,22 +76,29 @@
 #include "tripi_ollama.h"
 #include "tripi_pld.h"
 #include "tripi_png.h"
+#include "tripi_prefix_index.h"
 #include "tripi_prompt.h"
 #include "tripi_recall_arbiter.h"
 #include "tripi_recall_plan.h"
 #include "tripi_req_opts.h"
+#include "tripi_response_store.h"
+#include "tripi_responses.h"
 #include "tripi_scheduler.h"
 #include "tripi_server_admin.h"
 #include "tripi_server_http.h"
 #include "tripi_server_lifecycle.h"
 #include "tripi_server_models.h"
+#include "tripi_strict_cfg.h"
 #include "tripi_time.h"
+#include "tripi_tls.h"
 #include "tripi_tokenizer.h"
 #include "tripi_tools.h"
 #include "tripi_version.h"
 
 #include <limits.h>
 #include <math.h>
+
+extern const TriPiJson *tripi_ollama_current_request_json(void);
 
 static TriPiHttpTransport server_http_tp(TriPiServerLifecycle *lc, size_t max_body_bytes, const char *api_key) {
     TriPiHttpTransport tp;
@@ -222,6 +235,20 @@ typedef struct {
     TriPiServerAdminContext admin_ctx;
     TriPiServerLifecycle    lifecycle;
 
+    /* Wave 6 + R7 + X1 Production Wiring (all opt-in defaults OFF / preserved) */
+    TriPiContextOverflowMode ctx_overflow_mode;   /* P4: default TRIPI_CTX_OVERFLOW_REJECT */
+    TriPiFanoutPolicy        fanout_policy;       /* X1: bounded n / best_of policy */
+    TriPiResponseStore      *response_store;      /* P6: NULL = stateless P5 mode */
+    TriPiResponsesContext    responses_ctx;       /* P5/P6: /v1/responses */
+    bool                     responses_inited;
+    TriPiAnthropicContext    anthropic_ctx;       /* P7: /v1/messages & count_tokens */
+    bool                     anthropic_inited;
+    TriPiGeminiContext       gemini_ctx;          /* P8: /v1beta/models/... */
+    bool                     gemini_inited;
+    TriPiTlsCtx             *tls_ctx;             /* H6: NULL = plaintext default */
+    TriPiLoraRegistry       *lora_registry;       /* S7: NULL = disabled */
+    char                     prefix_index_dir[512]; /* R7: "" = disabled */
+
     pthread_mutex_t         stat_mu;
     uint64_t                req_total;
     uint64_t                req_ok;
@@ -269,9 +296,18 @@ static TriPiMetricsApi server_api_for_path(const char *path) {
     if (!path || !path[0]) return TRIPI_METRICS_API_UNKNOWN;
     if (strncmp(path, "/api/", 5) == 0) return TRIPI_METRICS_API_OLLAMA;
     if (strncmp(path, "/v1/admin/", 10) == 0) return TRIPI_METRICS_API_ADMIN;
-    if (strncmp(path, "/v1/", 4) == 0) return TRIPI_METRICS_API_OPENAI;
+    if (strcmp(path, "/v1/messages") == 0 || strcmp(path, "/v1/messages/count_tokens") == 0) {
+        return TRIPI_METRICS_API_ANTHROPIC;
+    }
+    if (strncmp(path, "/v1beta/models/", 15) == 0) return TRIPI_METRICS_API_GEMINI;
+    if (strncmp(path, "/v1/", 4) == 0 ||
+        strcmp(path, "/tokenize") == 0 || strcmp(path, "/detokenize") == 0 ||
+        strcmp(path, "/infill") == 0 || strcmp(path, "/embedding") == 0) {
+        return TRIPI_METRICS_API_OPENAI;
+    }
     if (strcmp(path, "/health") == 0 || strcmp(path, "/ready") == 0 ||
-        strcmp(path, "/metrics") == 0 || strcmp(path, "/metrics/prometheus") == 0) {
+        strcmp(path, "/metrics") == 0 || strcmp(path, "/metrics/prometheus") == 0 ||
+        strcmp(path, "/props") == 0 || strcmp(path, "/slots") == 0) {
         return TRIPI_METRICS_API_SYSTEM;
     }
     return TRIPI_METRICS_API_UNKNOWN;
@@ -658,11 +694,25 @@ typedef struct {
     size_t                   pfx_len;
     const char              *sfx;
     size_t                   sfx_len;
-    bool                     is_chat;
-    TriPiPromptStreamParser *pparser;
-    TriPiJsonBuf            *rf_content;
-    TriPiMetricsGuard       *mguard;
+    bool                          is_chat;
+    TriPiPromptStreamParser      *pparser;
+    TriPiJsonBuf                 *rf_content;
+    TriPiMetricsGuard            *mguard;
+    TriPiFanoutLogprobCollector  *lp_col;
 } ServerSseAppendCtx;
+
+static void server_sse_append_pending_logprobs(ServerSseAppendCtx *c) {
+    if (!c || !c->lp_col || !c->lp_col->mu_init) return;
+    pthread_mutex_lock(&c->lp_col->mu);
+    size_t start = c->lp_col->stream_cursor;
+    size_t cnt   = (c->lp_col->buf.count > start) ? (c->lp_col->buf.count - start) : 0u;
+    if (cnt > 0u) {
+        tripi_jb_puts(c->tx, ",\"logprobs\":");
+        tripi_openai_logprobs_format_stream_slice(c->tx, &c->lp_col->buf, start, cnt);
+        c->lp_col->stream_cursor = c->lp_col->buf.count;
+    }
+    pthread_mutex_unlock(&c->lp_col->mu);
+}
 
 static void server_sse_emit_delta_cb(const TriPiPromptDelta *d, void *user) {
     ServerSseAppendCtx *c = (ServerSseAppendCtx *)user;
@@ -670,9 +720,18 @@ static void server_sse_emit_delta_cb(const TriPiPromptDelta *d, void *user) {
         if (c->rf_content && d->data && d->len > 0u) {
             tripi_jb_raw(c->rf_content, d->data, d->len);
         }
-        tripi_jb_raw(c->tx, c->pfx, c->pfx_len);
-        tripi_jb_str(c->tx, d->data, d->len);
-        tripi_jb_raw(c->tx, c->sfx, c->sfx_len);
+        if (c->lp_col) {
+            tripi_jb_raw(c->tx, c->hdr, c->hdr_len);
+            tripi_jb_puts(c->tx, ",\"choices\":[{\"index\":0,\"delta\":{\"content\":");
+            tripi_jb_str(c->tx, d->data, d->len);
+            tripi_jb_putc(c->tx, '}');
+            server_sse_append_pending_logprobs(c);
+            tripi_jb_puts(c->tx, ",\"finish_reason\":null}]}\n\n");
+        } else {
+            tripi_jb_raw(c->tx, c->pfx, c->pfx_len);
+            tripi_jb_str(c->tx, d->data, d->len);
+            tripi_jb_raw(c->tx, c->sfx, c->sfx_len);
+        }
     } else if (d->kind == TRIPI_PROMPT_DELTA_THINKING) {
         tripi_jb_raw(c->tx, c->hdr, c->hdr_len);
         tripi_jb_puts(c->tx, ",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":");
@@ -705,6 +764,14 @@ static void server_sse_append_chunk_cb(int32_t tok_id, const char *piece, size_t
         tripi_prompt_stream_feed(c->pparser, piece, plen);
         return;
     }
+    if (c->lp_col) {
+        tripi_jb_raw(c->tx, c->hdr, c->hdr_len);
+        tripi_jb_puts(c->tx, ",\"choices\":[{\"index\":0,\"text\":");
+        tripi_jb_str(c->tx, piece, plen);
+        server_sse_append_pending_logprobs(c);
+        tripi_jb_puts(c->tx, ",\"finish_reason\":null}]}\n\n");
+        return;
+    }
     tripi_jb_raw(c->tx, c->pfx, c->pfx_len);
     tripi_jb_str(c->tx, piece, plen);
     tripi_jb_raw(c->tx, c->sfx, c->sfx_len);
@@ -718,6 +785,9 @@ static int pump_sse_nonblocking(TriPiHttpConn *conn, TriPiSchedReq *sreq, const 
                                 uint64_t req_seq,
                                 const TriPiMmPrepared *mprep,
                                 const ServerRecallInjectResult *rres,
+                                TriPiFanoutLogprobCollector *lp_col_opt,
+                                const char *echo_prefix_opt,
+                                size_t echo_prefix_len,
                                 TriPiMetricsGuard *mguard,
                                 TriPiGenStats *out_stats,
                                 bool *out_disconnected) {
@@ -771,6 +841,10 @@ static int pump_sse_nonblocking(TriPiHttpConn *conn, TriPiSchedReq *sreq, const 
     if (is_chat) {
         tripi_jb_raw(&tx, env_hdr.buf, env_hdr.len);
         tripi_jb_puts(&tx, ",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n");
+    } else if (echo_prefix_opt && echo_prefix_len > 0u) {
+        tripi_jb_raw(&tx, env_pfx.buf, env_pfx.len);
+        tripi_jb_str(&tx, echo_prefix_opt, echo_prefix_len);
+        tripi_jb_raw(&tx, env_sfx, env_sfx_len);
     }
 
     TriPiPromptStreamParser pparser;
@@ -792,6 +866,7 @@ static int pump_sse_nonblocking(TriPiHttpConn *conn, TriPiSchedReq *sreq, const 
         .pparser    = NULL,
         .rf_content = (is_chat && rf_mode != 0) ? &rf_content : NULL,
         .mguard     = mguard,
+        .lp_col     = lp_col_opt,
     };
     if (is_chat) {
         tripi_prompt_stream_init(&pparser, prep, req_seq, server_sse_emit_delta_cb, &sctx);
@@ -871,9 +946,10 @@ static int pump_sse_nonblocking(TriPiHttpConn *conn, TriPiSchedReq *sreq, const 
                 if (is_chat) {
                     tripi_prompt_stream_finish(&pparser);
                     const char *raw_reason = st_out->finish_reason[0] ? st_out->finish_reason : "stop";
-                    const char *fin_reason = (pparser.emitted_tool_calls > 0 && strcmp(raw_reason, "length") != 0)
-                                           ? "tool_calls" : raw_reason;
+                    const char *fin_reason = tripi_gen_compat_finish_reason_str(
+                        raw_reason, pparser.emitted_tool_calls > 0 && strcmp(raw_reason, "length") != 0);
                     if (rf_mode != 0 && strcmp(raw_reason, "length") != 0 &&
+                        strcmp(raw_reason, TRIPI_FINISH_GRAMMAR_INCOMPLETE) != 0 &&
                         rf_content.buf && rf_content.len > 0u &&
                         !rf_validate_content(rf_content.buf, rf_content.len, rf_mode, rf_schema)) {
                         fin_reason = "content_filter";
@@ -928,9 +1004,11 @@ static int pump_sse_nonblocking(TriPiHttpConn *conn, TriPiSchedReq *sreq, const 
                         tripi_jb_puts(&tx, "}\n\ndata: [DONE]\n\n");
                     }
                 } else {
+                    const char *fin_reason = tripi_gen_compat_finish_reason_str(
+                        st_out->finish_reason[0] ? st_out->finish_reason : "stop", false);
                     tripi_jb_raw(&tx, env_hdr.buf, env_hdr.len);
                     tripi_jb_puts(&tx, ",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":");
-                    tripi_jb_cstr(&tx, st_out->finish_reason[0] ? st_out->finish_reason : "stop");
+                    tripi_jb_cstr(&tx, fin_reason);
                     tripi_jb_puts(&tx, "}]}\n\ndata: [DONE]\n\n");
                 }
                 sent_final = true;
@@ -2715,6 +2793,1146 @@ static void server_try_mkkv_auto_route(
     tripi_recall_hits_free(hits, nh);
 }
 
+/* ============================================================================
+ * S7 Authorized Request-Selected LoRA Registry Loader & Post-Auth Resolution
+ * ============================================================================ */
+
+static bool server_lora_known_model_cb(const char *model_name, void *user) {
+    ServerState *srv = (ServerState *)user;
+    if (!srv || !srv->models || !model_name || !model_name[0]) return false;
+    size_t idx = 0u;
+    int st = 404;
+    return tripi_server_models_resolve_index(srv->models, model_name, TRIPI_SRV_OP_ANY,
+                                             false, &idx, &st, NULL, 0u) == TRIPI_SRV_MODELS_OK;
+}
+
+static int server_lora_json_copy_str(const TriPiJson *obj,
+                                     const char *key,
+                                     bool required,
+                                     char *dst,
+                                     size_t dst_cap,
+                                     size_t *out_len,
+                                     char *err_buf,
+                                     size_t err_cap,
+                                     const char *ctx_label) {
+    if (out_len) *out_len = 0u;
+    if (dst && dst_cap > 0u) dst[0] = '\0';
+    const TriPiJson *v = tripi_json_get(obj, key);
+    if (!v) {
+        if (required) {
+            snprintf(err_buf, err_cap, "%s missing required string field '%s'", ctx_label, key);
+            return -1;
+        }
+        return 0;
+    }
+    if (v->type != TRIPI_JSON_STRING || !v->v.str.s) {
+        snprintf(err_buf, err_cap, "%s field '%s' must be a string", ctx_label, key);
+        return -1;
+    }
+    if (memchr(v->v.str.s, '\0', v->v.str.len) != NULL) {
+        snprintf(err_buf, err_cap, "%s field '%s' contains embedded NUL byte", ctx_label, key);
+        return -1;
+    }
+    if (required && v->v.str.len == 0u) {
+        snprintf(err_buf, err_cap, "%s field '%s' must be non-empty", ctx_label, key);
+        return -1;
+    }
+    if (v->v.str.len >= dst_cap) {
+        snprintf(err_buf, err_cap, "%s field '%s' exceeds maximum length (%zu >= %zu)",
+                 ctx_label, key, v->v.str.len, dst_cap);
+        return -1;
+    }
+    memcpy(dst, v->v.str.s, v->v.str.len);
+    dst[v->v.str.len] = '\0';
+    if (out_len) *out_len = v->v.str.len;
+    return 0;
+}
+
+static TriPiLoraRegistry *server_load_lora_registry_file(const char *path,
+                                                         char *err_buf,
+                                                         size_t err_cap) {
+    if (!path || !path[0]) {
+        snprintf(err_buf, err_cap, "empty --lora-registry path");
+        return NULL;
+    }
+    struct stat sb;
+    if (stat(path, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size <= 0 ||
+        (uint64_t)sb.st_size > (1024ULL * 1024ULL)) {
+        snprintf(err_buf, err_cap, "cannot read regular --lora-registry file '%s' (<= 1 MiB)", path);
+        return NULL;
+    }
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        snprintf(err_buf, err_cap, "failed to open --lora-registry '%s': %s", path, strerror(errno));
+        return NULL;
+    }
+    size_t flen = (size_t)sb.st_size;
+    char *buf = (char *)malloc(flen + 1u);
+    if (!buf) {
+        fclose(fp);
+        snprintf(err_buf, err_cap, "out of memory reading --lora-registry");
+        return NULL;
+    }
+    size_t got = fread(buf, 1u, flen, fp);
+    fclose(fp);
+    if (got != flen) {
+        free(buf);
+        snprintf(err_buf, err_cap, "short read on --lora-registry '%s'", path);
+        return NULL;
+    }
+    buf[flen] = '\0';
+
+    TriPiJson *root = tripi_json_parse(buf, flen);
+    free(buf);
+    if (!root || root->type != TRIPI_JSON_OBJECT) {
+        tripi_json_free(root);
+        snprintf(err_buf, err_cap, "--lora-registry must contain a valid JSON object");
+        return NULL;
+    }
+
+    TriPiLoraRegistryConfig rcfg;
+    tripi_lora_registry_config_default(&rcfg);
+
+    const TriPiJson *jrb = tripi_json_get(root, "ram_budget_bytes");
+    if (jrb) {
+        if (jrb->type != TRIPI_JSON_NUMBER || !isfinite(jrb->v.num) ||
+            jrb->v.num < 1.0 || jrb->v.num > 1.0e18 || floor(jrb->v.num) != jrb->v.num) {
+            tripi_json_free(root);
+            snprintf(err_buf, err_cap,
+                     "--lora-registry 'ram_budget_bytes' must be a positive integer in [1, 1e18]");
+            return NULL;
+        }
+        rcfg.ram_budget_bytes = (uint64_t)jrb->v.num;
+    }
+    const TriPiJson *jms = tripi_json_get(root, "max_scale");
+    if (jms) {
+        if (jms->type != TRIPI_JSON_NUMBER || !isfinite(jms->v.num) ||
+            jms->v.num <= 0.0 || jms->v.num > 1024.0 ||
+            !isfinite((float)jms->v.num) || (float)jms->v.num <= 0.0f) {
+            tripi_json_free(root);
+            snprintf(err_buf, err_cap,
+                     "--lora-registry 'max_scale' must be a finite number in (0, 1024]");
+            return NULL;
+        }
+        rcfg.max_scale = (float)jms->v.num;
+    }
+    const TriPiJson *jvf = tripi_json_get(root, "verify_file_on_register");
+    if (jvf) {
+        if (jvf->type != TRIPI_JSON_BOOL) {
+            tripi_json_free(root);
+            snprintf(err_buf, err_cap, "--lora-registry 'verify_file_on_register' must be a boolean");
+            return NULL;
+        }
+        rcfg.verify_file_on_register = jvf->v.b;
+    }
+    const TriPiJson *jvd = tripi_json_get(root, "verify_digest_on_load");
+    if (jvd) {
+        if (jvd->type != TRIPI_JSON_BOOL) {
+            tripi_json_free(root);
+            snprintf(err_buf, err_cap, "--lora-registry 'verify_digest_on_load' must be a boolean");
+            return NULL;
+        }
+        rcfg.verify_digest_on_load = jvd->v.b;
+    }
+
+    const TriPiJson *jads = tripi_json_get(root, "adapters");
+    if (!jads || jads->type != TRIPI_JSON_ARRAY) {
+        tripi_json_free(root);
+        snprintf(err_buf, err_cap, "--lora-registry must include an 'adapters' array");
+        return NULL;
+    }
+
+    TriPiLoraRegistry *reg = tripi_lora_registry_create(&rcfg);
+    if (!reg) {
+        tripi_json_free(root);
+        snprintf(err_buf, err_cap, "failed to create LoRA registry (check ram_budget_bytes/max_scale)");
+        return NULL;
+    }
+
+    for (size_t i = 0u; i < jads->v.arr.len; i++) {
+        char alabel[48];
+        snprintf(alabel, sizeof(alabel), "adapters[%zu]", i);
+        const TriPiJson *it = jads->v.arr.items[i];
+        if (!it || it->type != TRIPI_JSON_OBJECT) {
+            tripi_lora_registry_destroy(reg);
+            tripi_json_free(root);
+            snprintf(err_buf, err_cap, "%s must be a JSON object", alabel);
+            return NULL;
+        }
+        TriPiLoraRegSpec sp;
+        memset(&sp, 0, sizeof(sp));
+        sp.default_scale   = 1.0f;
+        sp.required_scopes = TRIPI_AUTH_SCOPE_INFERENCE;
+
+        if (server_lora_json_copy_str(it, "id", true, sp.id, sizeof(sp.id),
+                                      NULL, err_buf, err_cap, alabel) != 0 ||
+            server_lora_json_copy_str(it, "base_model_id", false, sp.base_model_id, sizeof(sp.base_model_id),
+                                      NULL, err_buf, err_cap, alabel) != 0 ||
+            server_lora_json_copy_str(it, "path", true, sp.path, sizeof(sp.path),
+                                      NULL, err_buf, err_cap, alabel) != 0) {
+            tripi_lora_registry_destroy(reg);
+            tripi_json_free(root);
+            return NULL;
+        }
+
+        const TriPiJson *jsh_hex = tripi_json_get(it, "sha256_hex");
+        const TriPiJson *jsh_alt = tripi_json_get(it, "sha256");
+        if (jsh_hex && jsh_alt) {
+            tripi_lora_registry_destroy(reg);
+            tripi_json_free(root);
+            snprintf(err_buf, err_cap, "%s must not specify both 'sha256_hex' and 'sha256'", alabel);
+            return NULL;
+        }
+        const char *sh_key = jsh_hex ? "sha256_hex" : "sha256";
+        size_t sh_len = 0u;
+        if (server_lora_json_copy_str(it, sh_key, true, sp.sha256_hex, sizeof(sp.sha256_hex),
+                                      &sh_len, err_buf, err_cap, alabel) != 0) {
+            tripi_lora_registry_destroy(reg);
+            tripi_json_free(root);
+            return NULL;
+        }
+        if (sh_len != TRIPI_SHA256_HEX - 1u) {
+            tripi_lora_registry_destroy(reg);
+            tripi_json_free(root);
+            snprintf(err_buf, err_cap, "%s field '%s' must be exactly 64 hex chars (got %zu)",
+                     alabel, sh_key, sh_len);
+            return NULL;
+        }
+
+        const TriPiJson *jds = tripi_json_get(it, "default_scale");
+        if (jds) {
+            if (jds->type != TRIPI_JSON_NUMBER || !isfinite(jds->v.num) ||
+                jds->v.num <= 0.0 || jds->v.num > (double)rcfg.max_scale ||
+                !isfinite((float)jds->v.num) || (float)jds->v.num <= 0.0f) {
+                tripi_lora_registry_destroy(reg);
+                tripi_json_free(root);
+                snprintf(err_buf, err_cap,
+                         "%s field 'default_scale' must be a finite number in (0, %.4g]",
+                         alabel, (double)rcfg.max_scale);
+                return NULL;
+            }
+            sp.default_scale = (float)jds->v.num;
+        }
+
+        const TriPiJson *jram = tripi_json_get(it, "ram_bytes");
+        if (jram) {
+            if (jram->type != TRIPI_JSON_NUMBER || !isfinite(jram->v.num) ||
+                jram->v.num < 1.0 || jram->v.num > 1.0e18 || floor(jram->v.num) != jram->v.num) {
+                tripi_lora_registry_destroy(reg);
+                tripi_json_free(root);
+                snprintf(err_buf, err_cap,
+                         "%s field 'ram_bytes' must be a positive integer in [1, 1e18]", alabel);
+                return NULL;
+            }
+            sp.ram_bytes = (uint64_t)jram->v.num;
+        } else {
+            sp.ram_bytes = 16ULL * 1024ULL * 1024ULL;
+        }
+
+        const TriPiJson *jaat = tripi_json_get(it, "allow_all_tenants");
+        if (jaat) {
+            if (jaat->type != TRIPI_JSON_BOOL) {
+                tripi_lora_registry_destroy(reg);
+                tripi_json_free(root);
+                snprintf(err_buf, err_cap, "%s field 'allow_all_tenants' must be a boolean", alabel);
+                return NULL;
+            }
+            sp.allow_all_tenants = jaat->v.b;
+        }
+
+        const TriPiJson *jts = tripi_json_get(it, "authorized_tenants");
+        if (jts) {
+            if (jts->type != TRIPI_JSON_ARRAY) {
+                tripi_lora_registry_destroy(reg);
+                tripi_json_free(root);
+                snprintf(err_buf, err_cap, "%s field 'authorized_tenants' must be an array", alabel);
+                return NULL;
+            }
+            if (jts->v.arr.len > TRIPI_LORA_REG_MAX_TENANTS) {
+                tripi_lora_registry_destroy(reg);
+                tripi_json_free(root);
+                snprintf(err_buf, err_cap,
+                         "%s field 'authorized_tenants' exceeds max %u entries (got %zu)",
+                         alabel, (unsigned)TRIPI_LORA_REG_MAX_TENANTS, jts->v.arr.len);
+                return NULL;
+            }
+            for (size_t ti = 0u; ti < jts->v.arr.len; ti++) {
+                const TriPiJson *tn = jts->v.arr.items[ti];
+                if (!tn || tn->type != TRIPI_JSON_STRING || !tn->v.str.s ||
+                    tn->v.str.len == 0u || memchr(tn->v.str.s, '\0', tn->v.str.len) != NULL ||
+                    tn->v.str.len >= sizeof(sp.authorized_tenants[0])) {
+                    tripi_lora_registry_destroy(reg);
+                    tripi_json_free(root);
+                    snprintf(err_buf, err_cap,
+                             "%s field 'authorized_tenants[%zu]' must be a non-empty string (< %zu bytes)",
+                             alabel, ti, sizeof(sp.authorized_tenants[0]));
+                    return NULL;
+                }
+                memcpy(sp.authorized_tenants[sp.n_authorized_tenants], tn->v.str.s, tn->v.str.len);
+                sp.authorized_tenants[sp.n_authorized_tenants][tn->v.str.len] = '\0';
+                sp.n_authorized_tenants++;
+            }
+        }
+
+        const TriPiJson *jsc = tripi_json_get(it, "required_scopes");
+        if (jsc) {
+            if (jsc->type != TRIPI_JSON_ARRAY || jsc->v.arr.len == 0u) {
+                tripi_lora_registry_destroy(reg);
+                tripi_json_free(root);
+                snprintf(err_buf, err_cap,
+                         "%s field 'required_scopes' must be a non-empty array of scope names", alabel);
+                return NULL;
+            }
+            TriPiAuthScopes mask = TRIPI_AUTH_SCOPE_NONE;
+            for (size_t si = 0u; si < jsc->v.arr.len; si++) {
+                const TriPiJson *sn = jsc->v.arr.items[si];
+                if (!sn || sn->type != TRIPI_JSON_STRING || !sn->v.str.s ||
+                    sn->v.str.len == 0u || memchr(sn->v.str.s, '\0', sn->v.str.len) != NULL) {
+                    tripi_lora_registry_destroy(reg);
+                    tripi_json_free(root);
+                    snprintf(err_buf, err_cap,
+                             "%s field 'required_scopes[%zu]' must be a non-empty string", alabel, si);
+                    return NULL;
+                }
+                if (strcmp(sn->v.str.s, "inference") == 0) {
+                    mask |= TRIPI_AUTH_SCOPE_INFERENCE;
+                } else if (strcmp(sn->v.str.s, "metrics") == 0) {
+                    mask |= TRIPI_AUTH_SCOPE_METRICS;
+                } else if (strcmp(sn->v.str.s, "admin") == 0) {
+                    mask |= TRIPI_AUTH_SCOPE_ADMIN;
+                } else {
+                    tripi_lora_registry_destroy(reg);
+                    tripi_json_free(root);
+                    snprintf(err_buf, err_cap,
+                             "%s field 'required_scopes[%zu]' unknown scope '%s' "
+                             "(expected inference|metrics|admin)",
+                             alabel, si, sn->v.str.s);
+                    return NULL;
+                }
+            }
+            sp.required_scopes = mask;
+        }
+
+        char rerr[256] = {0};
+        if (tripi_lora_registry_register(reg, &sp, rerr, sizeof(rerr)) != TRIPI_LORA_REG_OK) {
+            snprintf(err_buf, err_cap, "%s ('%s'): %s",
+                     alabel, sp.id, rerr[0] ? rerr : "registration failed");
+            tripi_lora_registry_destroy(reg);
+            tripi_json_free(root);
+            return NULL;
+        }
+    }
+
+    tripi_json_free(root);
+    return reg;
+}
+
+/* Extract the base model prefix before '+' when S7 LoRA registry is active and
+ * the full string is not itself a known catalog model ID. */
+static const char *server_lora_extract_base_model(ServerState *srv,
+                                                  const char *req_model,
+                                                  char base_buf[128]) {
+    base_buf[0] = '\0';
+    if (!req_model || !req_model[0]) return NULL;
+    if (!srv || !srv->lora_registry) return req_model;
+    const char *plus = strchr(req_model, '+');
+    if (!plus) return req_model;
+    if (server_lora_known_model_cb(req_model, srv)) return req_model;
+    size_t blen = (size_t)(plus - req_model);
+    if (blen == 0u || blen >= 128u) return req_model;
+    memcpy(base_buf, req_model, blen);
+    base_buf[blen] = '\0';
+    return base_buf;
+}
+
+/* ============================================================================
+ * P2 OpenAI Compat JSON Filter & P4 Context Overflow Helper
+ * ============================================================================ */
+
+static const TriPiJson *server_compat_view_openai_json(const TriPiJson *j,
+                                                       TriPiJson **out_owned) {
+    *out_owned = NULL;
+    if (!j || j->type != TRIPI_JSON_OBJECT) return j;
+    bool need_filter = false;
+    for (size_t i = 0u; i < j->v.obj.len; i++) {
+        const char *k = j->v.obj.keys[i];
+        if (!k) continue;
+        if (strcmp(k, "n") == 0 || strcmp(k, "best_of") == 0 ||
+            strcmp(k, "echo") == 0 || strcmp(k, "suffix") == 0 ||
+            strcmp(k, "adapters") == 0 || strcmp(k, "best_of_length_penalty") == 0 ||
+            strcmp(k, "length_norm_alpha") == 0) {
+            need_filter = true;
+            break;
+        }
+    }
+    if (!need_filter) return j;
+
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, 512u);
+    tripi_jb_putc(&jb, '{');
+    bool first = true;
+    for (size_t i = 0u; i < j->v.obj.len; i++) {
+        const char *k = j->v.obj.keys[i];
+        if (!k) continue;
+        if (strcmp(k, "n") == 0 || strcmp(k, "best_of") == 0 ||
+            strcmp(k, "echo") == 0 || strcmp(k, "suffix") == 0 ||
+            strcmp(k, "adapters") == 0 || strcmp(k, "best_of_length_penalty") == 0 ||
+            strcmp(k, "length_norm_alpha") == 0) {
+            continue;
+        }
+        if (!first) tripi_jb_putc(&jb, ',');
+        first = false;
+        tripi_jb_cstr(&jb, k);
+        tripi_jb_putc(&jb, ':');
+        tripi_jb_json(&jb, j->v.obj.vals[i]);
+    }
+    tripi_jb_putc(&jb, '}');
+    TriPiJson *filtered = tripi_json_parse(jb.buf, jb.len);
+    tripi_jb_free(&jb);
+    *out_owned = filtered;
+    return filtered ? filtered : j;
+}
+
+typedef struct {
+    TriPiModelRuntime *rt;
+    const char        *tenant_id;
+} ServerCtxSummarizeUser;
+
+static int server_ctx_summarize_cb(const TriPiCtxMessage *omitted_msgs,
+                                   size_t n_omitted,
+                                   int32_t max_summary_tokens,
+                                   uint32_t depth,
+                                   char *out_summary,
+                                   size_t out_cap,
+                                   int32_t *out_summary_input_tokens,
+                                   int32_t *out_summary_output_tokens,
+                                   void *user) {
+    ServerCtxSummarizeUser *su = (ServerCtxSummarizeUser *)user;
+    if (!su || !su->rt || !su->rt->sched || !su->rt->tok || !omitted_msgs || n_omitted == 0u ||
+        depth != 1u || !out_summary || out_cap < 32u) {
+        return -1;
+    }
+
+    TriPiJsonBuf pb;
+    tripi_jb_init(&pb, 1024u);
+    tripi_jb_puts(&pb, "Summarize the following earlier conversation turns concisely, preserving key facts and tool outputs:\n");
+    for (size_t i = 0u; i < n_omitted; i++) {
+        const char *role = omitted_msgs[i].role ? omitted_msgs[i].role : "user";
+        const char *cont = omitted_msgs[i].content ? omitted_msgs[i].content : "";
+        tripi_jb_printf(&pb, "[%s]: %s\n", role, cont);
+    }
+    tripi_jb_puts(&pb, "\nSummary:");
+
+    int32_t *pids = NULL;
+    int32_t n_pids = tripi_tok_encode(su->rt->tok, pb.buf, pb.len, true, false, &pids);
+    tripi_jb_free(&pb);
+    if (n_pids <= 0 || !pids) {
+        free(pids);
+        return -1;
+    }
+    int32_t max_in = (su->rt->info.tmax > 64) ? (su->rt->info.tmax - max_summary_tokens - 16) : 512;
+    if (max_in < 32) max_in = 32;
+    if (n_pids > max_in) n_pids = max_in;
+
+    TriPiSchedSubmit sub;
+    memset(&sub, 0, sizeof(sub));
+    sub.prompt_ids = pids;
+    sub.n_prompt   = n_pids;
+    sub.stream     = false;
+    sub.gp         = su->rt->default_gp;
+    sub.gp.max_new = (max_summary_tokens > 0) ? max_summary_tokens : TRIPI_CTX_DEFAULT_SUMMARY_MAX_TOKS;
+    sub.gp.temperature = 0.0f;
+    sub.tenant_id  = su->tenant_id;
+
+    TriPiSchedReq *sreq = tripi_scheduler_submit(su->rt->sched, &sub);
+    free(pids);
+    if (!sreq) return -1;
+
+    int32_t *gids = NULL;
+    int n_gids = 0;
+    TriPiGenStats gst;
+    memset(&gst, 0, sizeof(gst));
+    int rc = tripi_sched_req_wait_done(sreq, &gids, &n_gids, &gst);
+    tripi_sched_req_release(sreq);
+    if (rc != 0) {
+        free(gids);
+        return -1;
+    }
+    size_t dlen = 0u;
+    char *txt = tripi_tok_decode(su->rt->tok, gids, n_gids, true, &dlen);
+    free(gids);
+    if (!txt) return -1;
+    size_t cp = (dlen < out_cap - 1u) ? dlen : (out_cap - 1u);
+    memcpy(out_summary, txt, cp);
+    out_summary[cp] = '\0';
+    free(txt);
+    if (out_summary_input_tokens)  *out_summary_input_tokens  = n_pids;
+    if (out_summary_output_tokens) *out_summary_output_tokens = n_gids;
+    return 0;
+}
+
+static int server_apply_ctx_overflow_for_chat(ServerState *srv,
+                                              TriPiModelRuntime *rt,
+                                              const char *eff_tenant,
+                                              const TriPiJson *jmsgs_in,
+                                              int32_t max_new,
+                                              TriPiJson **out_modified_jmsgs,
+                                              bool *out_invalidate_ckpts,
+                                              int *out_http_status,
+                                              char *err_buf, size_t err_cap) {
+    *out_modified_jmsgs   = NULL;
+    *out_invalidate_ckpts = false;
+    if (out_http_status) *out_http_status = 200;
+    if (!srv || srv->ctx_overflow_mode == TRIPI_CTX_OVERFLOW_REJECT ||
+        !rt || !rt->tok || !jmsgs_in) {
+        return 0; /* Default REJECT preserves existing prompt prepare behavior untouched */
+    }
+    if (srv->ctx_overflow_mode == TRIPI_CTX_OVERFLOW_SHIFT) {
+        return 0; /* Token-level shift handled post-tokenization if opted in */
+    }
+
+    TriPiCtxMessage *msgs = NULL;
+    size_t n_msgs = 0u;
+    if (tripi_ctx_messages_from_json(jmsgs_in, &msgs, &n_msgs, err_buf, err_cap) != 0) {
+        if (out_http_status) *out_http_status = 400;
+        return -1;
+    }
+    TriPiContextPolicy cpol;
+    tripi_ctx_policy_default(&cpol, rt->info.tmax);
+    cpol.mode                  = srv->ctx_overflow_mode;
+    cpol.effective_window      = (rt->info.effective_context_window > 0)
+                               ? rt->info.effective_context_window : rt->info.tmax;
+    cpol.output_reserve_tokens = (max_new > 0) ? max_new : 1;
+
+    ServerCtxSummarizeUser suser = { rt, eff_tenant };
+    TriPiCtxPolicyResult cres;
+    memset(&cres, 0, sizeof(cres));
+    TriPiCtxPolicyStatus cst = tripi_ctx_apply_message_policy(
+        &cpol, msgs, n_msgs,
+        tripi_ctx_default_count_tokens, (void *)rt->tok,
+        (cpol.mode == TRIPI_CTX_OVERFLOW_SUMMARIZE) ? server_ctx_summarize_cb : NULL,
+        &suser, &cres);
+    tripi_ctx_messages_free(msgs, n_msgs);
+
+    if (cst != TRIPI_CTX_OK) {
+        if (out_http_status) *out_http_status = (cres.http_status >= 400) ? cres.http_status : 400;
+        if (err_buf && err_cap > 0u) {
+            snprintf(err_buf, err_cap, "%s",
+                     cres.detail[0] ? cres.detail : "context overflow policy rejected request");
+        }
+        tripi_ctx_policy_result_free(&cres);
+        return -1;
+    }
+
+    if (cres.modified && cres.out_msgs && cres.n_out_msgs > 0u) {
+        TriPiJsonBuf mjb;
+        tripi_jb_init(&mjb, 512u);
+        if (tripi_ctx_messages_to_json(cres.out_msgs, cres.n_out_msgs, &mjb) == 0) {
+            *out_modified_jmsgs = tripi_json_parse(mjb.buf, mjb.len);
+        }
+        tripi_jb_free(&mjb);
+        *out_invalidate_ckpts = cres.invalidate_checkpoints;
+    }
+    tripi_ctx_policy_result_free(&cres);
+    return 0;
+}
+
+/* ============================================================================
+ * X1 Multi-Choice (`n > 1`) & `best_of` Fan-Out Handler for OpenAI Endpoints
+ * ============================================================================ */
+
+typedef struct {
+    ServerState               *srv;
+    TriPiModelRuntime         *rt;
+    const TriPiPromptPrepared *prep;
+    const int32_t             *prompt_ids;
+    int32_t                    n_prompt;
+    int32_t                    prefix_len;
+    const char                *eff_tenant;
+    const char                *media_digest;
+    bool                       has_media;
+    TriPiSchedPriority         prio;
+    uint32_t                   queue_timeout_ms;
+} ServerFanoutSchedCtx;
+
+typedef struct {
+    TriPiSchedReq *sreq;
+    uint64_t       active_reg_id;
+} ServerFanoutSlotHandle;
+
+static int server_fanout_submit_choice(void *user,
+                                       uint32_t choice_index,
+                                       const TriPiGenParams *child_gp,
+                                       const TriPiReqOptions *child_opts,
+                                       bool stream,
+                                       bool pin_shared_prefix,
+                                       void **out_handle,
+                                       TriPiFanoutError *err) {
+    (void)choice_index;
+    ServerFanoutSchedCtx *fc = (ServerFanoutSchedCtx *)user;
+    if (!fc || !fc->rt || !fc->rt->sched || !out_handle) return -1;
+    *out_handle = NULL;
+
+    TriPiSchedSubmit sub;
+    memset(&sub, 0, sizeof(sub));
+    sub.prompt_ids           = fc->prompt_ids;
+    sub.prompt_embeds        = fc->prep ? fc->prep->prompt_embeds : NULL;
+    sub.n_prompt             = fc->n_prompt;
+    sub.prefix_len           = fc->prefix_len;
+    sub.pin_checkpoint       = pin_shared_prefix && (fc->prefix_len >= 16);
+    sub.save_turn_checkpoint = false; /* Do not overwrite turn checkpoint across divergent choices */
+    sub.stream               = stream;
+    sub.gp                   = *child_gp;
+    sub.opts                 = child_opts;
+    sub.literal_hint_ids     = fc->prep ? fc->prep->literal_hint_ids : NULL;
+    sub.literal_hint_len     = fc->prep ? fc->prep->literal_hint_len : 0;
+    sub.priority             = fc->prio;
+    sub.queue_timeout_ms     = fc->queue_timeout_ms;
+    sub.tenant_id            = fc->eff_tenant;
+    if (fc->prep) tripi_prompt_fill_prefix_identity(fc->prep, &sub.prefix_id);
+    if (fc->has_media && fc->media_digest && fc->media_digest[0]) {
+        snprintf(sub.prefix_id.media_digest, sizeof(sub.prefix_id.media_digest), "%s", fc->media_digest);
+    }
+
+    TriPiSchedSubmitStatus sub_st = TRIPI_SCHED_OK;
+    TriPiSchedReq *sreq = tripi_scheduler_submit_ex(fc->rt->sched, &sub, &sub_st);
+    if (!sreq) {
+        int retry_after = 0;
+        TriPiMetricsQueueRejectReason qrej = TRIPI_METRICS_QREJECT_SHUTDOWN;
+        bool is_to = false;
+        const char *st_txt = NULL, *emsg = NULL;
+        int http_code = tripi_server_models_sched_submit_http_error(
+            sub_st, &retry_after, &qrej, &is_to, &st_txt, &emsg);
+        (void)st_txt;
+        if (err) {
+            err->http_status   = http_code;
+            err->retry_after_s = retry_after;
+            snprintf(err->message, sizeof(err->message), "%s", emsg ? emsg : "scheduler unavailable");
+        }
+        return -1;
+    }
+    ServerFanoutSlotHandle *sh = (ServerFanoutSlotHandle *)calloc(1u, sizeof(ServerFanoutSlotHandle));
+    if (!sh) {
+        tripi_sched_req_cancel(sreq, "oom");
+        (void)tripi_sched_req_wait_done(sreq, NULL, NULL, NULL);
+        tripi_sched_req_release(sreq);
+        if (err) {
+            err->http_status = 500;
+            snprintf(err->message, sizeof(err->message), "out of memory");
+        }
+        return -1;
+    }
+    sh->sreq          = sreq;
+    sh->active_reg_id = tripi_server_models_register_active_req(fc->srv->models, sreq);
+    *out_handle       = sh;
+    return 0;
+}
+
+static int server_fanout_wake_fd(void *user, void *handle) {
+    (void)user;
+    ServerFanoutSlotHandle *sh = (ServerFanoutSlotHandle *)handle;
+    return (sh && sh->sreq) ? tripi_sched_req_wake_fd(sh->sreq) : -1;
+}
+static int server_fanout_drain_chunks(void *user, void *handle, TriPiSseChunkCb cb, void *cb_user) {
+    (void)user;
+    ServerFanoutSlotHandle *sh = (ServerFanoutSlotHandle *)handle;
+    return (sh && sh->sreq) ? tripi_sched_req_drain_chunks(sh->sreq, cb, cb_user) : -1;
+}
+static bool server_fanout_is_done(void *user, void *handle) {
+    (void)user;
+    ServerFanoutSlotHandle *sh = (ServerFanoutSlotHandle *)handle;
+    return !sh || !sh->sreq || tripi_sched_req_is_done(sh->sreq);
+}
+static bool server_fanout_was_cancelled(void *user, void *handle) {
+    (void)user;
+    ServerFanoutSlotHandle *sh = (ServerFanoutSlotHandle *)handle;
+    return sh && sh->sreq && tripi_sched_req_was_cancelled(sh->sreq);
+}
+static bool server_fanout_was_timed_out(void *user, void *handle) {
+    (void)user;
+    ServerFanoutSlotHandle *sh = (ServerFanoutSlotHandle *)handle;
+    return sh && sh->sreq && tripi_sched_req_was_timed_out(sh->sreq);
+}
+static void server_fanout_cancel(void *user, void *handle, const char *reason) {
+    (void)user;
+    ServerFanoutSlotHandle *sh = (ServerFanoutSlotHandle *)handle;
+    if (sh && sh->sreq) tripi_sched_req_cancel(sh->sreq, reason);
+}
+static int server_fanout_wait_done(void *user, void *handle,
+                                   int32_t **out_ids_opt, int *out_n_ids_opt,
+                                   char **out_text_opt, size_t *out_text_len_opt,
+                                   TriPiGenStats *out_stats_opt) {
+    ServerFanoutSchedCtx *fc = (ServerFanoutSchedCtx *)user;
+    ServerFanoutSlotHandle *sh = (ServerFanoutSlotHandle *)handle;
+    if (!sh || !sh->sreq) return -1;
+    int32_t *gids = NULL;
+    int n_gids = 0;
+    int rc = tripi_sched_req_wait_done(sh->sreq,
+                                       (out_ids_opt || out_text_opt) ? &gids : NULL,
+                                       (out_ids_opt || out_text_opt) ? &n_gids : NULL,
+                                       out_stats_opt);
+    if (rc != 0) {
+        free(gids);
+        return rc;
+    }
+    if (out_text_opt) {
+        size_t tlen = 0u;
+        char *txt = (fc && fc->rt && fc->rt->tok)
+                  ? tripi_tok_decode(fc->rt->tok, gids, n_gids, true, &tlen)
+                  : NULL;
+        *out_text_opt = txt ? txt : strdup("");
+        if (out_text_len_opt) *out_text_len_opt = txt ? tlen : 0u;
+    }
+    if (out_ids_opt) {
+        *out_ids_opt = gids;
+        if (out_n_ids_opt) *out_n_ids_opt = n_gids;
+    } else {
+        free(gids);
+    }
+    return 0;
+}
+static void server_fanout_release(void *user, void *handle) {
+    ServerFanoutSchedCtx *fc = (ServerFanoutSchedCtx *)user;
+    ServerFanoutSlotHandle *sh = (ServerFanoutSlotHandle *)handle;
+    if (!sh) return;
+    if (sh->active_reg_id && fc && fc->srv && fc->srv->models) {
+        tripi_server_models_unregister_active_req(fc->srv->models, sh->active_reg_id);
+    }
+    if (sh->sreq) tripi_sched_req_release(sh->sreq);
+    free(sh);
+}
+static int server_fanout_cached_tokens(void *user, void *handle) {
+    (void)user;
+    ServerFanoutSlotHandle *sh = (ServerFanoutSlotHandle *)handle;
+    return (sh && sh->sreq) ? tripi_sched_req_cached_tokens(sh->sreq) : 0;
+}
+static bool server_fanout_was_prefix_hit(void *user, void *handle) {
+    (void)user;
+    ServerFanoutSlotHandle *sh = (ServerFanoutSlotHandle *)handle;
+    return sh && sh->sreq && tripi_sched_req_was_prefix_hit(sh->sreq);
+}
+
+typedef struct {
+    TriPiHttpConn *conn;
+    const char    *env_hdr;
+    size_t         env_hdr_len;
+    bool           is_chat;
+    bool           want_logprobs;
+    TriPiMetricsGuard *mguard;
+} ServerFanoutSseCtx;
+
+static int server_fanout_sse_ev_cb(const TriPiFanoutStreamEvent *ev, void *user) {
+    ServerFanoutSseCtx *sc = (ServerFanoutSseCtx *)user;
+    if (!sc || !sc->conn || !ev) return -1;
+
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, 512u);
+    tripi_jb_raw(&jb, sc->env_hdr, sc->env_hdr_len);
+
+    if (ev->kind == TRIPI_FANOUT_EV_CHUNK) {
+        if (sc->mguard) tripi_metrics_guard_on_committed_tokens(sc->mguard, 1u);
+        if (sc->is_chat) {
+            tripi_jb_printf(&jb, ",\"choices\":[{\"index\":%u,\"delta\":{\"content\":", ev->choice_index);
+            tripi_jb_str(&jb, ev->piece ? ev->piece : "", ev->piece_len);
+            tripi_jb_putc(&jb, '}');
+        } else {
+            tripi_jb_printf(&jb, ",\"choices\":[{\"index\":%u,\"text\":", ev->choice_index);
+            tripi_jb_str(&jb, ev->piece ? ev->piece : "", ev->piece_len);
+        }
+        if (sc->want_logprobs && ev->lp_collector && ev->lp_collector->mu_init) {
+            pthread_mutex_lock(&ev->lp_collector->mu);
+            size_t st  = ev->lp_collector->stream_cursor;
+            size_t cnt = (ev->lp_collector->buf.count > st) ? (ev->lp_collector->buf.count - st) : 0u;
+            if (cnt > 0u) {
+                tripi_jb_puts(&jb, ",\"logprobs\":");
+                tripi_openai_logprobs_format_stream_slice(&jb, &ev->lp_collector->buf, st, cnt);
+                ev->lp_collector->stream_cursor = ev->lp_collector->buf.count;
+            }
+            pthread_mutex_unlock(&ev->lp_collector->mu);
+        }
+        tripi_jb_puts(&jb, ",\"finish_reason\":null}]}\n\n");
+    } else if (ev->kind == TRIPI_FANOUT_EV_CHOICE_DONE) {
+        const char *fin = tripi_gen_compat_finish_reason_str(
+            ev->finish_reason ? ev->finish_reason : "stop", false);
+        if (sc->is_chat) {
+            tripi_jb_printf(&jb, ",\"choices\":[{\"index\":%u,\"delta\":{},\"finish_reason\":", ev->choice_index);
+        } else {
+            tripi_jb_printf(&jb, ",\"choices\":[{\"index\":%u,\"text\":\"\",\"finish_reason\":", ev->choice_index);
+        }
+        tripi_jb_cstr(&jb, fin);
+        tripi_jb_puts(&jb, "}]}\n\n");
+    }
+
+    int wrc = tripi_http_conn_write_all(sc->conn, jb.buf, jb.len);
+    if (wrc == TRIPI_HTTP_SEND_OK && sc->mguard) {
+        tripi_metrics_guard_on_wire_chunk(sc->mguard, jb.len);
+    }
+    tripi_jb_free(&jb);
+    return (wrc == TRIPI_HTTP_SEND_OK) ? 0 : -1;
+}
+
+static void server_handle_completions_fanout(
+    ServerState *srv,
+    TriPiHttpConn *conn,
+    ServerReqCtx *rctx,
+    TriPiModelRuntime *rt,
+    size_t model_entry_index,
+    const TriPiFanoutSpec *fspec,
+    const char *req_id,
+    long created,
+    uint64_t seq,
+    bool is_chat,
+    bool include_usage,
+    bool echo_enabled,
+    const char *echo_prefix,
+    size_t echo_prefix_len,
+    const TriPiPromptPrepared *prep,
+    const int32_t *prompt_ids,
+    int32_t n_prompt,
+    int32_t prefix_len,
+    const TriPiJson *jtools,
+    const TriPiJson *jresponse_format,
+    const TriPiGenParams *gp,
+    const TriPiReqOptions *req_opts,
+    const char *eff_tenant,
+    const TriPiMmPrepared *mprep,
+    TriPiSchedPriority sched_prio,
+    uint32_t sched_timeout_ms
+) {
+    TriPiMetricsGuard *mguard = rctx ? &rctx->mguard : NULL;
+
+    ServerFanoutSchedCtx fctx;
+    memset(&fctx, 0, sizeof(fctx));
+    fctx.srv              = srv;
+    fctx.rt               = rt;
+    fctx.prep             = prep;
+    fctx.prompt_ids       = prompt_ids;
+    fctx.n_prompt         = n_prompt;
+    fctx.prefix_len       = prefix_len;
+    fctx.eff_tenant       = eff_tenant;
+    fctx.has_media        = (mprep && mprep->has_media);
+    fctx.media_digest     = (mprep && mprep->has_media) ? mprep->media_digest : NULL;
+    fctx.prio             = sched_prio;
+    fctx.queue_timeout_ms = sched_timeout_ms;
+
+    TriPiFanoutExecOps fops;
+    memset(&fops, 0, sizeof(fops));
+    fops.submit_choice  = server_fanout_submit_choice;
+    fops.wake_fd        = server_fanout_wake_fd;
+    fops.drain_chunks   = server_fanout_drain_chunks;
+    fops.is_done        = server_fanout_is_done;
+    fops.was_cancelled  = server_fanout_was_cancelled;
+    fops.was_timed_out  = server_fanout_was_timed_out;
+    fops.cancel         = server_fanout_cancel;
+    fops.wait_done      = server_fanout_wait_done;
+    fops.release        = server_fanout_release;
+    fops.cached_tokens  = server_fanout_cached_tokens;
+    fops.was_prefix_hit = server_fanout_was_prefix_hit;
+
+    TriPiFanoutAuthQuotaCtx aqctx;
+    memset(&aqctx, 0, sizeof(aqctx));
+    aqctx.auth        = &srv->auth;
+    aqctx.principal   = (rctx && rctx->has_principal) ? &rctx->principal : NULL;
+    aqctx.route_class = TRIPI_AUTH_ROUTE_INFERENCE;
+
+    uint64_t t_enq_ns = tripi_metrics_now_mono_ns();
+    if (mguard) tripi_metrics_guard_on_enqueue_at_ns(mguard, t_enq_ns);
+
+    TriPiFanoutError ferr;
+    memset(&ferr, 0, sizeof(ferr));
+    TriPiFanoutManager *fmgr = tripi_fanout_create(
+        fspec, &srv->fanout_policy, n_prompt, gp, req_opts,
+        (rctx && rctx->has_principal) ? &k_tripi_fanout_auth_quota_ops : NULL,
+        (rctx && rctx->has_principal) ? &aqctx : NULL,
+        &fops, &fctx, &ferr);
+    if (!fmgr) {
+        int st = (ferr.http_status >= 400) ? ferr.http_status : 503;
+        tripi_server_models_note_queue_rejection(srv->models, model_entry_index, st == 408);
+        if (mguard) {
+            TriPiMetricsInferResult rej = {
+                .outcome = (st == 408) ? TRIPI_METRICS_INFER_TIMEOUT : TRIPI_METRICS_INFER_REJECTED
+            };
+            (void)tripi_metrics_guard_on_infer_complete(mguard, &rej);
+        }
+        pthread_mutex_lock(&srv->stat_mu);
+        srv->req_err++;
+        pthread_mutex_unlock(&srv->stat_mu);
+        (void)send_http_error_ex(conn, st, NULL, ferr.retry_after_s,
+                                 ferr.param[0] ? ferr.param : NULL,
+                                 ferr.message[0] ? ferr.message : "fan-out admission failed");
+        return;
+    }
+
+    if (fspec->stream) {
+        if (tripi_http_conn_begin_stream(conn, 200, "OK", "text/event-stream",
+                                         NULL, NULL, 0u, NULL) != TRIPI_HTTP_SEND_OK) {
+            tripi_fanout_cancel_all(fmgr, "stream_header_error");
+            tripi_fanout_destroy(fmgr);
+            return;
+        }
+        TriPiJsonBuf env_hdr;
+        tripi_jb_init(&env_hdr, 256u);
+        tripi_jb_puts(&env_hdr, "data: {\"id\":");
+        tripi_jb_cstr(&env_hdr, req_id);
+        tripi_jb_printf(&env_hdr, ",\"object\":\"%s\",\"created\":%ld,\"model\":",
+                        is_chat ? "chat.completion.chunk" : "text_completion", created);
+        tripi_jb_cstr(&env_hdr, rt->model_id);
+
+        if (is_chat) {
+            TriPiJsonBuf role_jb;
+            tripi_jb_init(&role_jb, 256u * (size_t)fspec->n);
+            for (int ci = 0; ci < fspec->n; ci++) {
+                tripi_jb_raw(&role_jb, env_hdr.buf, env_hdr.len);
+                tripi_jb_printf(&role_jb, ",\"choices\":[{\"index\":%d,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n", ci);
+            }
+            (void)tripi_http_conn_write_all(conn, role_jb.buf, role_jb.len);
+            tripi_jb_free(&role_jb);
+        } else if (echo_enabled && echo_prefix && echo_prefix_len > 0u) {
+            TriPiJsonBuf echo_jb;
+            tripi_jb_init(&echo_jb, (256u + echo_prefix_len) * (size_t)fspec->n);
+            for (int ci = 0; ci < fspec->n; ci++) {
+                tripi_jb_raw(&echo_jb, env_hdr.buf, env_hdr.len);
+                tripi_jb_printf(&echo_jb, ",\"choices\":[{\"index\":%d,\"text\":", ci);
+                tripi_jb_str(&echo_jb, echo_prefix, echo_prefix_len);
+                tripi_jb_puts(&echo_jb, ",\"finish_reason\":null}]}\n\n");
+            }
+            (void)tripi_http_conn_write_all(conn, echo_jb.buf, echo_jb.len);
+            tripi_jb_free(&echo_jb);
+        }
+
+        ServerFanoutSseCtx sctx = {
+            .conn          = conn,
+            .env_hdr       = env_hdr.buf,
+            .env_hdr_len   = env_hdr.len,
+            .is_chat       = is_chat,
+            .want_logprobs = (req_opts && req_opts->logprobs),
+            .mguard        = mguard,
+        };
+        TriPiFanoutUsage fusage;
+        int src = tripi_fanout_run_stream(fmgr, conn->fd, conn->tp.stop_efd,
+                                          server_fanout_sse_ev_cb, &sctx, &fusage);
+        if (src == 0) {
+            TriPiJsonBuf tail;
+            tripi_jb_init(&tail, 256u);
+            if (is_chat && include_usage) {
+                tripi_jb_raw(&tail, env_hdr.buf, env_hdr.len);
+                tripi_jb_puts(&tail, ",\"choices\":[],");
+                tripi_format_usage(&tail, fusage.prompt_tokens, fusage.completion_tokens, fusage.cached_tokens);
+                tripi_jb_puts(&tail, "}\n\n");
+            }
+            tripi_jb_puts(&tail, "data: [DONE]\n\n");
+            (void)tripi_http_conn_write_all(conn, tail.buf, tail.len);
+            tripi_jb_free(&tail);
+        }
+        tripi_jb_free(&env_hdr);
+        tripi_fanout_destroy(fmgr);
+        tripi_server_models_note_runtime_stats(srv->models, model_entry_index, rt, srv->metrics);
+        if (mguard) {
+            TriPiMetricsInferResult ir;
+            memset(&ir, 0, sizeof(ir));
+            ir.outcome          = (src == 0) ? TRIPI_METRICS_INFER_OK : TRIPI_METRICS_INFER_CANCELLED;
+            ir.prompt_tokens    = (fusage.prompt_tokens > 0) ? (uint64_t)fusage.prompt_tokens : 0u;
+            ir.generated_tokens = (fusage.completion_tokens > 0) ? (uint64_t)fusage.completion_tokens : 0u;
+            ir.cached_tokens    = (fusage.cached_tokens > 0) ? (uint64_t)fusage.cached_tokens : 0u;
+            (void)tripi_metrics_guard_on_infer_complete(mguard, &ir);
+        }
+        pthread_mutex_lock(&srv->stat_mu);
+        if (src == 0) {
+            srv->req_ok++;
+            srv->prompt_toks_total += (uint64_t)fusage.prompt_tokens;
+            srv->gen_toks_total    += (uint64_t)fusage.completion_tokens;
+        } else {
+            srv->req_err++;
+        }
+        pthread_mutex_unlock(&srv->stat_mu);
+        return;
+    }
+
+    /* Buffered non-streaming execution + offline best_of ranking */
+    TriPiFanoutResult fres;
+    memset(&fres, 0, sizeof(fres));
+    int brc = tripi_fanout_run_buffered(fmgr, conn->fd, conn->tp.stop_efd, &fres);
+    tripi_fanout_destroy(fmgr);
+    tripi_server_models_note_runtime_stats(srv->models, model_entry_index, rt, srv->metrics);
+
+    if (brc != 0 || !fres.winners || fres.n_winners <= 0) {
+        bool was_to   = fres.any_timed_out;
+        bool was_canc = fres.any_cancelled;
+        tripi_fanout_result_free(&fres);
+        if (mguard) {
+            TriPiMetricsInferResult ir;
+            memset(&ir, 0, sizeof(ir));
+            ir.outcome = was_to ? TRIPI_METRICS_INFER_TIMEOUT
+                       : (was_canc ? TRIPI_METRICS_INFER_CANCELLED : TRIPI_METRICS_INFER_ERROR);
+            (void)tripi_metrics_guard_on_infer_complete(mguard, &ir);
+        }
+        pthread_mutex_lock(&srv->stat_mu);
+        srv->req_err++;
+        pthread_mutex_unlock(&srv->stat_mu);
+        if (was_to) {
+            (void)send_http_error_ex(conn, 408, "Request Timeout", 0, NULL,
+                                     "fan-out candidate timed out waiting in scheduler queue");
+        } else if (was_canc) {
+            (void)send_http_error(conn, 503, "Service Unavailable", "fan-out request cancelled");
+        } else {
+            (void)send_http_error(conn, 500, "Internal Server Error", "fan-out generation failed");
+        }
+        return;
+    }
+
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, 1024u * (size_t)fres.n_winners);
+    tripi_jb_puts(&jb, "{\"id\":");
+    tripi_jb_cstr(&jb, req_id);
+    tripi_jb_printf(&jb, ",\"object\":\"%s\",\"created\":%ld,\"model\":",
+                    is_chat ? "chat.completion" : "text_completion", created);
+    tripi_jb_cstr(&jb, rt->model_id);
+    tripi_jb_puts(&jb, ",\"choices\":[");
+
+    int rf_mode = 0;
+    const TriPiJson *rf_schema = is_chat ? rf_extract_schema(jresponse_format, &rf_mode) : NULL;
+
+    for (int w = 0; w < fres.n_winners; w++) {
+        const TriPiFanoutChoiceResult *cr = &fres.winners[w];
+        const char *text = cr->text ? cr->text : "";
+        size_t text_len  = cr->text ? cr->text_len : 0u;
+        const char *raw_reason = cr->stats.finish_reason[0] ? cr->stats.finish_reason : "stop";
+
+        if (w > 0) tripi_jb_putc(&jb, ',');
+        if (is_chat) {
+            bool do_tool_parse = prep && (prep->resolved_tool_parser != TRIPI_TOOL_PARSER_NONE) &&
+                                 (prep->parse_tools || prep->glimmer_mode);
+            if (do_tool_parse) {
+                TriPiToolParseResult tpres;
+                memset(&tpres, 0, sizeof(tpres));
+                (void)tripi_tools_parse_output_mode(text, text_len, jtools, seq + (uint64_t)w,
+                                                    prep->max_tool_calls, prep->resolved_tool_parser, &tpres);
+                if (prep->forced_tool_name[0]) {
+                    tripi_tools_keep_named_calls(&tpres, prep->forced_tool_name);
+                }
+                server_validate_strict_tools(&tpres, jtools);
+                tripi_jb_printf(&jb, "{\"index\":%u,\"message\":{\"role\":\"assistant\",\"content\":",
+                                cr->output_index);
+                if (tpres.content && tpres.content[0]) {
+                    tripi_jb_cstr(&jb, tpres.content);
+                } else if (tpres.n_calls > 0) {
+                    tripi_jb_puts(&jb, "null");
+                } else {
+                    tripi_jb_puts(&jb, "\"\"");
+                }
+                if (tpres.reasoning_content && tpres.reasoning_content[0]) {
+                    tripi_jb_puts(&jb, ",\"reasoning_content\":");
+                    tripi_jb_cstr(&jb, tpres.reasoning_content);
+                }
+                if (tpres.n_calls > 0) {
+                    tripi_jb_puts(&jb, ",\"tool_calls\":[");
+                    for (int ti = 0; ti < tpres.n_calls; ti++) {
+                        if (ti > 0) tripi_jb_putc(&jb, ',');
+                        tripi_jb_puts(&jb, "{\"id\":");
+                        tripi_jb_cstr(&jb, tpres.calls[ti].id ? tpres.calls[ti].id : "");
+                        tripi_jb_puts(&jb, ",\"type\":\"function\",\"function\":{\"name\":");
+                        tripi_jb_cstr(&jb, tpres.calls[ti].name ? tpres.calls[ti].name : "");
+                        tripi_jb_puts(&jb, ",\"arguments\":");
+                        tripi_jb_cstr(&jb, tpres.calls[ti].arguments ? tpres.calls[ti].arguments : "{}");
+                        tripi_jb_puts(&jb, "}}");
+                    }
+                    tripi_jb_putc(&jb, ']');
+                }
+                const char *fin_reason = tripi_gen_compat_finish_reason_str(
+                    raw_reason, tpres.n_calls > 0 && strcmp(raw_reason, "length") != 0);
+                if (rf_mode != 0 && strcmp(raw_reason, "length") != 0 &&
+                    strcmp(raw_reason, TRIPI_FINISH_GRAMMAR_INCOMPLETE) != 0 &&
+                    tpres.content && tpres.content[0] &&
+                    !rf_validate_content(tpres.content, strlen(tpres.content), rf_mode, rf_schema)) {
+                    fin_reason = "content_filter";
+                }
+                tripi_jb_putc(&jb, '}');
+                if (req_opts && req_opts->logprobs) {
+                    tripi_jb_puts(&jb, ",\"logprobs\":");
+                    tripi_openai_logprobs_format_nonstream(&jb, &cr->logprobs);
+                }
+                tripi_jb_puts(&jb, ",\"finish_reason\":");
+                tripi_jb_cstr(&jb, fin_reason);
+                tripi_jb_putc(&jb, '}');
+                tripi_tool_parse_result_free(&tpres);
+            } else {
+                const char *rs = NULL, *as = NULL;
+                size_t rl = 0u, al = 0u;
+                split_thinking(text, text_len, &rs, &rl, &as, &al);
+                tripi_jb_printf(&jb, "{\"index\":%u,\"message\":{\"role\":\"assistant\",\"content\":",
+                                cr->output_index);
+                tripi_jb_str(&jb, as ? as : "", al);
+                if (rs && rl > 0u) {
+                    tripi_jb_puts(&jb, ",\"reasoning_content\":");
+                    tripi_jb_str(&jb, rs, rl);
+                }
+                const char *fin_reason = tripi_gen_compat_finish_reason_str(raw_reason, false);
+                if (rf_mode != 0 && strcmp(raw_reason, "length") != 0 &&
+                    strcmp(raw_reason, TRIPI_FINISH_GRAMMAR_INCOMPLETE) != 0 &&
+                    as && al > 0u && !rf_validate_content(as, al, rf_mode, rf_schema)) {
+                    fin_reason = "content_filter";
+                }
+                tripi_jb_putc(&jb, '}');
+                if (req_opts && req_opts->logprobs) {
+                    tripi_jb_puts(&jb, ",\"logprobs\":");
+                    tripi_openai_logprobs_format_nonstream(&jb, &cr->logprobs);
+                }
+                tripi_jb_puts(&jb, ",\"finish_reason\":");
+                tripi_jb_cstr(&jb, fin_reason);
+                tripi_jb_putc(&jb, '}');
+            }
+        } else {
+            TriPiEchoResult eres;
+            memset(&eres, 0, sizeof(eres));
+            const char *out_s = text;
+            size_t out_l      = text_len;
+            if (echo_enabled &&
+                tripi_fim_ctx_apply_echo(true, echo_prefix, echo_prefix_len,
+                                         text, text_len, n_prompt, cr->n_gen,
+                                         &eres, NULL, 0u) == 0 &&
+                eres.output_text) {
+                out_s = eres.output_text;
+                out_l = eres.output_len;
+            }
+            tripi_jb_printf(&jb, "{\"index\":%u,\"text\":", cr->output_index);
+            tripi_jb_str(&jb, out_s, out_l);
+            if (req_opts && req_opts->logprobs) {
+                tripi_jb_puts(&jb, ",\"logprobs\":");
+                tripi_openai_logprobs_format_nonstream(&jb, &cr->logprobs);
+            }
+            const char *fin_reason = tripi_gen_compat_finish_reason_str(raw_reason, false);
+            tripi_jb_puts(&jb, ",\"finish_reason\":");
+            tripi_jb_cstr(&jb, fin_reason);
+            tripi_jb_putc(&jb, '}');
+            tripi_echo_result_free(&eres);
+        }
+    }
+    tripi_jb_puts(&jb, "],");
+    /* Billed usage ALWAYS sums ALL generated candidate tokens (not only winners)! */
+    tripi_format_usage(&jb, fres.usage.prompt_tokens, fres.usage.completion_tokens, fres.usage.cached_tokens);
+    tripi_jb_putc(&jb, '}');
+
+    pthread_mutex_lock(&srv->stat_mu);
+    srv->req_ok++;
+    srv->prompt_toks_total += (uint64_t)fres.usage.prompt_tokens;
+    srv->gen_toks_total    += (uint64_t)fres.usage.completion_tokens;
+    pthread_mutex_unlock(&srv->stat_mu);
+
+    if (mguard) {
+        TriPiMetricsInferResult ir;
+        memset(&ir, 0, sizeof(ir));
+        ir.outcome          = TRIPI_METRICS_INFER_OK;
+        ir.prompt_tokens    = (fres.usage.prompt_tokens > 0) ? (uint64_t)fres.usage.prompt_tokens : 0u;
+        ir.generated_tokens = (fres.usage.completion_tokens > 0) ? (uint64_t)fres.usage.completion_tokens : 0u;
+        ir.cached_tokens    = (fres.usage.cached_tokens > 0) ? (uint64_t)fres.usage.cached_tokens : 0u;
+        (void)tripi_metrics_guard_on_infer_complete(mguard, &ir);
+        tripi_metrics_guard_on_wire_chunk(mguard, jb.len);
+    }
+    (void)send_http_json(conn, 200, "OK", jb.buf, jb.len);
+    tripi_jb_free(&jb);
+    tripi_fanout_result_free(&fres);
+}
+
 static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const HttpReq *req, bool is_chat) {
     ServerReqCtx *rctx = server_current_req_ctx(conn);
     TriPiMetricsGuard *mguard = rctx ? &rctx->mguard : NULL;
@@ -2741,37 +3959,8 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
             return;
         }
     }
-    const TriPiJson *jn = tripi_json_get(j, "n");
-    if (jn && jn->type != TRIPI_JSON_NULL && (jn->type != TRIPI_JSON_NUMBER || jn->v.num != 1.0)) {
-        tripi_json_free(j);
-        (void)send_http_error_param(conn, 400, "Bad Request", "n", "only n=1 is supported");
-        return;
-    }
-    const TriPiJson *jlp = tripi_json_get(j, "logprobs");
-    if (jlp && ((jlp->type == TRIPI_JSON_BOOL && jlp->v.b) ||
-                (jlp->type == TRIPI_JSON_NUMBER && jlp->v.num != 0.0))) {
-        tripi_json_free(j);
-        (void)send_http_error_param(conn, 400, "Bad Request", "logprobs", "logprobs is not supported");
-        return;
-    }
-    const TriPiJson *jlb = tripi_json_get(j, "logit_bias");
-    if (jlb && jlb->type == TRIPI_JSON_OBJECT && jlb->v.obj.len > 0) {
-        tripi_json_free(j);
-        (void)send_http_error_param(conn, 400, "Bad Request", "logit_bias", "logit_bias is not supported");
-        return;
-    }
-    const TriPiJson *jpp = tripi_json_get(j, "presence_penalty");
-    if (jpp && jpp->type != TRIPI_JSON_NULL && (jpp->type != TRIPI_JSON_NUMBER || jpp->v.num != 0.0)) {
-        tripi_json_free(j);
-        (void)send_http_error_param(conn, 400, "Bad Request", "presence_penalty", "non-zero presence_penalty is not supported");
-        return;
-    }
-    const TriPiJson *jfp = tripi_json_get(j, "frequency_penalty");
-    if (jfp && jfp->type != TRIPI_JSON_NULL && (jfp->type != TRIPI_JSON_NUMBER || jfp->v.num != 0.0)) {
-        tripi_json_free(j);
-        (void)send_http_error_param(conn, 400, "Bad Request", "frequency_penalty", "non-zero frequency_penalty is not supported");
-        return;
-    }
+
+    /* Still explicitly reject unsupported multimodal-output / speculative-prediction fields */
     const TriPiJson *jmod = tripi_json_get(j, "modalities");
     if (jmod && jmod->type != TRIPI_JSON_NULL) {
         tripi_json_free(j);
@@ -2790,23 +3979,64 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         (void)send_http_error_param(conn, 400, "Bad Request", "prediction", "prediction is not supported");
         return;
     }
-    const TriPiJson *jbo = tripi_json_get(j, "best_of");
-    if (jbo && jbo->type != TRIPI_JSON_NULL) {
+
+    /* X1: Parse & validate bounded `n` and `best_of` BEFORE model acquisition (rejects
+     * stream=true + best_of > n pre-header with HTTP 400, param="best_of"). */
+    TriPiFanoutSpec fspec;
+    TriPiFanoutError ferr;
+    memset(&fspec, 0, sizeof(fspec));
+    memset(&ferr, 0, sizeof(ferr));
+    if (tripi_fanout_parse_json(j, is_chat, &srv->fanout_policy, &fspec, &ferr) != 0) {
         tripi_json_free(j);
-        (void)send_http_error_param(conn, 400, "Bad Request", "best_of", "best_of is not supported");
+        (void)send_http_error_ex(conn, ferr.http_status >= 400 ? ferr.http_status : 400,
+                                 NULL, 0, ferr.param[0] ? ferr.param : "n",
+                                 ferr.message[0] ? ferr.message : "invalid n/best_of parameters");
         return;
     }
-    const TriPiJson *jecho = tripi_json_get(j, "echo");
-    if (jecho && jecho->type == TRIPI_JSON_BOOL && jecho->v.b) {
-        tripi_json_free(j);
-        (void)send_http_error_param(conn, 400, "Bad Request", "echo", "echo is not supported");
-        return;
-    }
-    const TriPiJson *jsfx = tripi_json_get(j, "suffix");
-    if (jsfx && jsfx->type == TRIPI_JSON_STRING && jsfx->v.str.len > 0) {
-        tripi_json_free(j);
-        (void)send_http_error_param(conn, 400, "Bad Request", "suffix", "suffix is not supported");
-        return;
+
+    /* P4: Parse `echo` & `suffix` (allowed on /v1/completions; rejected on /v1/chat/completions) */
+    bool echo_req = false;
+    bool has_fim  = false;
+    TriPiFimRequest fim_req;
+    tripi_fim_request_init(&fim_req);
+    {
+        const TriPiJson *jecho = tripi_json_get(j, "echo");
+        if (jecho && jecho->type != TRIPI_JSON_NULL) {
+            if (jecho->type != TRIPI_JSON_BOOL) {
+                tripi_json_free(j);
+                (void)send_http_error_param(conn, 400, "Bad Request", "echo", "echo must be a boolean");
+                return;
+            }
+            if (is_chat && jecho->v.b) {
+                tripi_json_free(j);
+                (void)send_http_error_param(conn, 400, "Bad Request", "echo",
+                                            "echo is only supported on /v1/completions");
+                return;
+            }
+            echo_req = jecho->v.b;
+        }
+        const TriPiJson *jsfx = tripi_json_get(j, "suffix");
+        if (is_chat) {
+            if (jsfx && jsfx->type != TRIPI_JSON_NULL &&
+                (jsfx->type != TRIPI_JSON_STRING || jsfx->v.str.len > 0u)) {
+                tripi_json_free(j);
+                (void)send_http_error_param(conn, 400, "Bad Request", "suffix",
+                                            "suffix is only supported on /v1/completions");
+                return;
+            }
+        } else if (jsfx && jsfx->type != TRIPI_JSON_NULL) {
+            int fim_http = 400;
+            char fim_err[256] = {0};
+            if (tripi_fim_from_openai_completion_json(j, &fim_req, &has_fim, &fim_http,
+                                                      fim_err, sizeof(fim_err)) != 0) {
+                tripi_fim_request_free(&fim_req);
+                tripi_json_free(j);
+                (void)send_http_error_param(conn, fim_http >= 400 ? fim_http : 400,
+                                            NULL, "suffix",
+                                            fim_err[0] ? fim_err : "invalid FIM suffix request");
+                return;
+            }
+        }
     }
 
     /* S1: Parse optional tripi_priority & tripi_queue_timeout_ms before acquiring model */
@@ -2816,6 +4046,7 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         char sc_err[192] = {0};
         if (tripi_server_models_parse_sched_controls(j, &sched_prio, &sched_timeout_ms,
                                                      sc_err, sizeof(sc_err)) != 0) {
+            tripi_fim_request_free(&fim_req);
             tripi_json_free(j);
             (void)send_http_error(conn, 400, "Bad Request",
                                   sc_err[0] ? sc_err : "invalid queue control parameters");
@@ -2844,6 +4075,7 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         size_t rbm_len = 0u;
         if (!json_str_clean(jrbm, &rbm_s, &rbm_len) || rbm_len == 0u ||
             tripi_recall_budget_mode_parse(rbm_s, &budget_mode) != 0) {
+            tripi_fim_request_free(&fim_req);
             tripi_json_free(j);
             (void)send_http_error_param(conn, 400, "Bad Request", "recall_budget_mode",
                                         "recall_budget_mode must be auto, skip, compact, medium, or full");
@@ -2858,6 +4090,7 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
     size_t conv_id_len = 0;
     const TriPiJson *jconv = tripi_json_get(j, "conversation_id");
     if (jconv && jconv->type != TRIPI_JSON_NULL && !json_str_clean(jconv, &conv_id, &conv_id_len)) {
+        tripi_fim_request_free(&fim_req);
         tripi_json_free(j);
         (void)send_http_error_param(conn, 400, "Bad Request", "conversation_id",
                                     "conversation_id must be a string without embedded NUL bytes");
@@ -2868,6 +4101,7 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         const TriPiJson *jaoo = tripi_json_get(j, "archive_opt_out");
         if (jaoo && jaoo->type != TRIPI_JSON_NULL) {
             if (jaoo->type != TRIPI_JSON_BOOL) {
+                tripi_fim_request_free(&fim_req);
                 tripi_json_free(j);
                 (void)send_http_error_param(conn, 400, "Bad Request", "archive_opt_out",
                                             "archive_opt_out must be a boolean");
@@ -2880,6 +4114,7 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
     size_t tenant_js_len = 0;
     const TriPiJson *jten = tripi_json_get(j, "tenant_id");
     if (jten && jten->type != TRIPI_JSON_NULL && !json_str_clean(jten, &tenant_js, &tenant_js_len)) {
+        tripi_fim_request_free(&fim_req);
         tripi_json_free(j);
         (void)send_http_error_param(conn, 400, "Bad Request", "tenant_id",
                                     "tenant_id must be a string without embedded NUL bytes");
@@ -2893,6 +4128,7 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
     if (server_resolve_tenant_http(srv, conn, req, tenant_js, tenant_js_len,
                                    eff_tenant, sizeof(eff_tenant),
                                    &ten_status, ten_err, sizeof(ten_err)) != 0) {
+        tripi_fim_request_free(&fim_req);
         tripi_json_free(j);
         const char *st_txt = (ten_status == 403) ? "Forbidden"
                            : (ten_status == 401) ? "Unauthorized" : "Bad Request";
@@ -2901,6 +4137,7 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         return;
     }
     if (conv_id_len >= sizeof(((TriPiPrefixIdentity *)0)->conversation_id)) {
+        tripi_fim_request_free(&fim_req);
         tripi_json_free(j);
         (void)send_http_error_param(conn, 400, "Bad Request", "conversation_id",
                                     "conversation_id exceeds maximum length of 127 bytes");
@@ -2921,6 +4158,7 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
             (rctx && rctx->has_principal) ? &rctx->principal : NULL,
             explicit_recall_pos, auto_recall_elig,
             &eff_should_recall, &rec_http_status, rec_err, sizeof(rec_err)) != 0) {
+        tripi_fim_request_free(&fim_req);
         tripi_json_free(j);
         (void)send_http_error(conn, rec_http_status,
                               (rec_http_status == 403) ? "Forbidden" : "Internal Server Error",
@@ -2929,6 +4167,20 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
     }
     bool recall_auto_trig = (!explicit_recall_pos && eff_should_recall);
 
+    /* S7: Extract base model ID when `base+adapter` syntax is used under --lora-registry */
+    char base_model_buf[128];
+    const char *base_model_sel = server_lora_extract_base_model(srv, req_model, base_model_buf);
+    const TriPiJson *jadapters = tripi_json_get(j, "adapters");
+    bool has_lora_req = (jadapters && jadapters->type != TRIPI_JSON_NULL) ||
+                        (req_model && strchr(req_model, '+') != NULL && srv->lora_registry != NULL);
+    if ((jadapters && jadapters->type != TRIPI_JSON_NULL) && !srv->lora_registry) {
+        tripi_fim_request_free(&fim_req);
+        tripi_json_free(j);
+        (void)send_http_error_param(conn, 400, "Bad Request", "adapters",
+                                    "request-selected LoRA adapters require --lora-registry");
+        return;
+    }
+
     /* S5: Resolve requested model + role compatibility & acquire generation-checked lease
      * BEFORE reading any model-specific defaults, caches, tokenizer, or scheduler! */
     TriPiModelLease mlease;
@@ -2936,9 +4188,10 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
     int mhttp = 500;
     char merr_res[256] = {0};
     if (tripi_server_models_resolve_and_acquire(
-            srv->models, (req_model && req_model[0]) ? req_model : NULL,
+            srv->models, (base_model_sel && base_model_sel[0]) ? base_model_sel : NULL,
             is_chat ? TRIPI_SRV_OP_CHAT : TRIPI_SRV_OP_COMPLETION,
             false, &mlease, &mhttp, merr_res, sizeof(merr_res)) != TRIPI_SRV_MODELS_OK) {
+        tripi_fim_request_free(&fim_req);
         tripi_json_free(j);
         (void)send_http_error_ex(conn, mhttp, NULL, (mhttp == 503) ? 1 : 0, "model",
                                  merr_res[0] ? merr_res : "model unavailable");
@@ -2947,40 +4200,79 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
     TriPiModelRuntime *rt = tripi_server_models_lease_runtime(&mlease);
     if (!rt || !rt->eng || !rt->sched || !rt->tok) {
         (void)tripi_server_models_release_lease(srv->models, &mlease);
+        tripi_fim_request_free(&fim_req);
         tripi_json_free(j);
         (void)send_http_error(conn, 503, "Service Unavailable", "model runtime not ready");
         return;
     }
     if (mguard) tripi_metrics_guard_set_model(mguard, rt->model_id);
 
-    TriPiGenParams gp = rt->default_gp;
-    {
-        int64_t ctx_cap = (rt->info.tmax > 0) ? (int64_t)rt->info.tmax : (int64_t)1048576;
-        int64_t hard_cap = (int64_t)INT_MAX - 64;
-        if (ctx_cap > hard_cap) ctx_cap = hard_cap;
-        const TriPiJson *jmt = tripi_json_get(j, "max_tokens");
-        const TriPiJson *jmct = tripi_json_get(j, "max_completion_tokens");
-        const TriPiJson *jlim = (jmt && jmt->type != TRIPI_JSON_NULL) ? jmt
-                              : ((jmct && jmct->type != TRIPI_JSON_NULL) ? jmct : NULL);
-        const char *lim_param = (jmt && jmt->type != TRIPI_JSON_NULL) ? "max_tokens" : "max_completion_tokens";
-        if (jlim) {
-            if (jlim->type != TRIPI_JSON_NUMBER || !isfinite(jlim->v.num) ||
-                jlim->v.num < 1.0 || jlim->v.num > (double)ctx_cap ||
-                floor(jlim->v.num) != jlim->v.num) {
-                (void)tripi_server_models_release_lease(srv->models, &mlease);
-                tripi_json_free(j);
-                (void)send_http_error_param(conn, 400, "Bad Request", lim_param,
-                                            "token limit must be an integer between 1 and model max context");
-                return;
-            }
-            gp.max_new = (int)(int64_t)jlim->v.num;
+    /* S7: Post-auth authorized LoRA resolution & refcounted lease acquisition */
+    TriPiLoraSelection lora_sel;
+    TriPiLoraLease lora_lease;
+    memset(&lora_sel, 0, sizeof(lora_sel));
+    memset(&lora_lease, 0, sizeof(lora_lease));
+    if (has_lora_req && srv->lora_registry) {
+        TriPiLoraBackendTarget ltarget;
+        tripi_lora_backend_target_from_info(&rt->info, rt->model_id, false, &ltarget);
+        int lhttp = 400;
+        char lerr[256] = {0};
+        if (tripi_lora_registry_resolve(
+                srv->lora_registry, tripi_auth_mode(&srv->auth),
+                (rctx && rctx->has_principal) ? &rctx->principal : NULL,
+                req_model, jadapters, &ltarget,
+                server_lora_known_model_cb, srv,
+                &lora_sel, &lhttp, lerr, sizeof(lerr)) != TRIPI_LORA_REG_OK ||
+            tripi_lora_registry_acquire(
+                srv->lora_registry, &lora_sel, &lora_lease,
+                &lhttp, lerr, sizeof(lerr)) != TRIPI_LORA_REG_OK) {
+            tripi_lora_registry_release(&lora_lease);
+            (void)tripi_server_models_release_lease(srv->models, &mlease);
+            tripi_fim_request_free(&fim_req);
+            tripi_json_free(j);
+            (void)send_http_error_ex(conn, lhttp >= 400 ? lhttp : 400, NULL, 0, "adapters",
+                                     lerr[0] ? lerr : "LoRA adapter resolution failed");
+            return;
         }
     }
-    gp.temperature    = (float)tripi_json_get_num(j, "temperature", gp.temperature);
-    gp.top_k          = (int)tripi_json_get_i64(j, "top_k", gp.top_k);
-    gp.top_p          = (float)tripi_json_get_num(j, "top_p", gp.top_p);
-    gp.repeat_penalty = (float)tripi_json_get_num(j, "repeat_penalty", gp.repeat_penalty);
-    if (tripi_json_get(j, "seed")) gp.seed = (uint64_t)tripi_json_get_i64(j, "seed", (int64_t)gp.seed);
+
+    /* P2: Shared OpenAI generation parameter, extended sampler, logprobs, strict-grammar,
+     * and capability-first speculation validation (preserves defaults byte-compatibly). */
+    TriPiGenCompatResult compat_res;
+    TriPiGenCompatError  compat_err;
+    tripi_gen_compat_result_init(&compat_res);
+    memset(&compat_err, 0, sizeof(compat_err));
+    {
+        TriPiJson *j_compat_owned = NULL;
+        const TriPiJson *j_compat = server_compat_view_openai_json(j, &j_compat_owned);
+        int crc = tripi_gen_compat_parse_openai(
+            j_compat, is_chat, &rt->info, &rt->default_gp, NULL, 0, &compat_res, &compat_err);
+        tripi_json_free(j_compat_owned);
+        if (crc != 0) {
+            tripi_gen_compat_result_free(&compat_res);
+            tripi_lora_registry_release(&lora_lease);
+            (void)tripi_server_models_release_lease(srv->models, &mlease);
+            tripi_fim_request_free(&fim_req);
+            tripi_json_free(j);
+            (void)send_http_error_ex(conn, compat_err.http_status >= 400 ? compat_err.http_status : 400,
+                                     NULL, 0, compat_err.param[0] ? compat_err.param : NULL,
+                                     compat_err.message[0] ? compat_err.message : "invalid generation parameters");
+            return;
+        }
+        if (compat_res.spec_bypassed ||
+            (compat_res.opts.constraint_strict && compat_res.opts.constraint_kind != TRIPI_CONSTRAINT_NONE)) {
+            TriPiGenCompatMetricObs cobs;
+            memset(&cobs, 0, sizeof(cobs));
+            cobs.spec_bypassed      = compat_res.spec_bypassed;
+            cobs.spec_bypass_reason = compat_res.spec_bypass_reason;
+            cobs.grammar_active     = (compat_res.opts.constraint_strict &&
+                                       compat_res.opts.constraint_kind != TRIPI_CONSTRAINT_NONE);
+            cobs.grammar_compile_ms = compat_res.grammar_compile_ms;
+            tripi_gen_compat_record_h3_metrics(srv->metrics, mguard, &cobs);
+        }
+    }
+
+    TriPiGenParams gp = compat_res.gp;
 
     /* Optional Tier 2 #8 MKKV v1/v2 page payload (model-scoped cache!) */
     uint8_t *mkkv_blob = NULL;
@@ -2994,15 +4286,44 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
     bool has_jmkkv   = (jmkkv && jmkkv->type != TRIPI_JSON_NULL);
     bool has_jhandle = (jhandle && jhandle->type != TRIPI_JSON_NULL);
     if (has_jmkkv && has_jhandle) {
+        tripi_gen_compat_result_free(&compat_res);
+        tripi_lora_registry_release(&lora_lease);
         (void)tripi_server_models_release_lease(srv->models, &mlease);
+        tripi_fim_request_free(&fim_req);
         tripi_json_free(j);
         (void)send_http_error_param(conn, 400, "Bad Request", "mongrel_kv_page_handle",
                                     "cannot specify both mongrel_kv_v2_b64 and mongrel_kv_page_handle");
         return;
     }
+    if ((has_jmkkv || has_jhandle) &&
+        lora_sel.n_items > 0u && !tripi_lora_selection_compatible_with_mkkv(&lora_sel, NULL)) {
+        tripi_gen_compat_result_free(&compat_res);
+        tripi_lora_registry_release(&lora_lease);
+        (void)tripi_server_models_release_lease(srv->models, &mlease);
+        tripi_fim_request_free(&fim_req);
+        tripi_json_free(j);
+        (void)send_http_error_param(conn, 400, "Bad Request",
+                                    has_jhandle ? "mongrel_kv_page_handle" : "mongrel_kv_v2_b64",
+                                    "mongrel_kv_v2 page reuse is disabled while request-selected LoRA adapters are active");
+        return;
+    }
     if (has_jmkkv || has_jhandle) {
-        if (!rt->supports_mkkv || rt->info.family != TRIPI_FAMILY_GEMMA4 || rt->info.global_kv_ring <= 0) {
+        if (has_fim || tripi_fanout_is_multi(&fspec)) {
+            tripi_gen_compat_result_free(&compat_res);
+            tripi_lora_registry_release(&lora_lease);
             (void)tripi_server_models_release_lease(srv->models, &mlease);
+            tripi_fim_request_free(&fim_req);
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request",
+                                        has_jhandle ? "mongrel_kv_page_handle" : "mongrel_kv_v2_b64",
+                                        "mongrel_kv_v2 cannot be combined with FIM suffix or multi-choice fan-out");
+            return;
+        }
+        if (!rt->supports_mkkv || rt->info.family != TRIPI_FAMILY_GEMMA4 || rt->info.global_kv_ring <= 0) {
+            tripi_gen_compat_result_free(&compat_res);
+            tripi_lora_registry_release(&lora_lease);
+            (void)tripi_server_models_release_lease(srv->models, &mlease);
+            tripi_fim_request_free(&fim_req);
             tripi_json_free(j);
             (void)send_http_error_param(conn, 400, "Bad Request",
                                         has_jhandle ? "mongrel_kv_page_handle" : "mongrel_kv_v2_b64",
@@ -3014,7 +4335,10 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
             if (jpoff->type != TRIPI_JSON_NUMBER || !isfinite(jpoff->v.num) ||
                 jpoff->v.num < 0.0 || jpoff->v.num > 1e9 ||
                 (double)(int32_t)jpoff->v.num != jpoff->v.num) {
+                tripi_gen_compat_result_free(&compat_res);
+                tripi_lora_registry_release(&lora_lease);
                 (void)tripi_server_models_release_lease(srv->models, &mlease);
+                tripi_fim_request_free(&fim_req);
                 tripi_json_free(j);
                 (void)send_http_error_param(conn, 400, "Bad Request", "mongrel_kv_pos_offset",
                                             "mongrel_kv_pos_offset must be a non-negative integer");
@@ -3027,7 +4351,10 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         size_t hlen = 0;
         if (!rt->mkkv_cache || !json_str_clean(jhandle, &mkkv_handle_str, &hlen) ||
             !tripi_mkkv_cache_handle_valid(mkkv_handle_str)) {
+            tripi_gen_compat_result_free(&compat_res);
+            tripi_lora_registry_release(&lora_lease);
             (void)tripi_server_models_release_lease(srv->models, &mlease);
+            tripi_fim_request_free(&fim_req);
             tripi_json_free(j);
             (void)send_http_error_param(conn, 400, "Bad Request", "mongrel_kv_page_handle",
                                         "invalid mongrel_kv_page_handle");
@@ -3035,7 +4362,10 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         }
     } else if (has_jmkkv) {
         if (jmkkv->type != TRIPI_JSON_STRING || !jmkkv->v.str.s || jmkkv->v.str.len == 0) {
+            tripi_gen_compat_result_free(&compat_res);
+            tripi_lora_registry_release(&lora_lease);
             (void)tripi_server_models_release_lease(srv->models, &mlease);
+            tripi_fim_request_free(&fim_req);
             tripi_json_free(j);
             (void)send_http_error_param(conn, 400, "Bad Request", "mongrel_kv_v2_b64",
                                         "mongrel_kv_v2_b64 must be a non-empty base64 string");
@@ -3043,7 +4373,10 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         }
         if (tripi_base64_decode(jmkkv->v.str.s, jmkkv->v.str.len, &mkkv_blob, &mkkv_len) != 0) {
             free(mkkv_blob);
+            tripi_gen_compat_result_free(&compat_res);
+            tripi_lora_registry_release(&lora_lease);
             (void)tripi_server_models_release_lease(srv->models, &mlease);
+            tripi_fim_request_free(&fim_req);
             tripi_json_free(j);
             (void)send_http_error_param(conn, 400, "Bad Request", "mongrel_kv_v2_b64",
                                         "invalid base64 payload in mongrel_kv_v2_b64");
@@ -3059,7 +4392,10 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
                 tripi_gemma4_rope_theta_global(g4r),
                 merr, sizeof(merr)) != 0) {
             free(mkkv_blob);
+            tripi_gen_compat_result_free(&compat_res);
+            tripi_lora_registry_release(&lora_lease);
             (void)tripi_server_models_release_lease(srv->models, &mlease);
+            tripi_fim_request_free(&fim_req);
             tripi_json_free(j);
             (void)send_http_error_param(conn, 400, "Bad Request", "mongrel_kv_v2_b64",
                                         merr[0] ? merr : "invalid MKKV v1/v2 payload");
@@ -3069,141 +4405,335 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
     }
     const bool has_mkkv = (has_jhandle || mkkv_blob != NULL);
 
-    /* P1: Lower OpenAI JSON into protocol-neutral immutable TriPiPromptRequest */
-    TriPiPromptRequest preq;
-    char perr[256] = {0};
-    if (tripi_prompt_from_openai_json(j, is_chat, &preq, perr, sizeof(perr)) != 0) {
-        free(mkkv_blob);
-        (void)tripi_server_models_release_lease(srv->models, &mlease);
-        tripi_json_free(j);
-        (void)send_http_error(conn, 400, "Bad Request", perr[0] ? perr : "invalid prompt request");
-        return;
-    }
-
-    TriPiMmPrepared mprep;
+    /* Prompt preparation: either P4 built-in FIM (non-chat with `suffix`) OR P1 shared prep */
+    TriPiMmPrepared          mprep;
+    TriPiMkkvRouteDecision   mkkv_auto_dec;
+    TriPiMkkvRouteBinding    mkkv_auto_bind;
+    ServerRecallInjectResult rres;
+    TriPiPromptPrepared      prep;
+    TriPiFimPrepared         fim_prep;
+    TriPiJson               *ctx_mod_jmsgs = NULL;
+    bool                     ctx_inval_ckpts = false;
+    TriPiCtxPolicyResult     shift_res;
+    bool                     used_shift = false;
     memset(&mprep, 0, sizeof(mprep));
-    char mm_err[256] = {0};
-    if (is_chat && preq.jmsgs && tripi_mm_messages_have_media(preq.jmsgs)) {
-        if (has_mkkv) {
-            tripi_prompt_req_free_owned(&preq);
-            free(mkkv_blob);
-            (void)tripi_server_models_release_lease(srv->models, &mlease);
-            tripi_json_free(j);
-            (void)send_http_error_param(conn, 400, "Bad Request",
-                                        has_jhandle ? "mongrel_kv_page_handle" : "mongrel_kv_v2_b64",
-                                        "mongrel_kv_v2 cannot be combined with multimodal media");
-            return;
-        }
-        if (!rt->mm) {
-            tripi_prompt_req_free_owned(&preq);
-            free(mkkv_blob);
-            (void)tripi_server_models_release_lease(srv->models, &mlease);
-            tripi_json_free(j);
-            (void)send_http_error(conn, 400, "Bad Request",
-                                  "multimodal input received, but selected model has no --mmproj vision projector");
-            return;
-        }
-        MmPrepExclCtx mctx_mm = { rt->mm, preq.jmsgs, rt->info.H, &mprep, mm_err, sizeof(mm_err) };
-        const char *mm_conc_env = getenv("TRIPI_MM_CONCURRENT");
-        bool allow_mm_conc = (!rt->info.has_gpu_head) &&
-                             (!mm_conc_env || !mm_conc_env[0] || atoi(mm_conc_env) != 0);
-        int mrc;
-        if (allow_mm_conc) {
-            pthread_mutex_lock(&rt->mm_mu);
-            mrc = mm_prepare_excl_fn(&mctx_mm);
-            pthread_mutex_unlock(&rt->mm_mu);
-        } else {
-            mrc = tripi_scheduler_run_exclusive(rt->sched, mm_prepare_excl_fn, &mctx_mm);
-        }
-        if (mrc != 0) {
-            tripi_prompt_req_free_owned(&preq);
-            tripi_mm_prepared_free(&mprep);
-            free(mkkv_blob);
-            (void)tripi_server_models_release_lease(srv->models, &mlease);
-            tripi_json_free(j);
-            (void)send_http_error(conn, 400, "Bad Request", mm_err[0] ? mm_err : "multimodal preprocessing failed");
-            return;
-        }
-        preq.precomputed_mm = &mprep;
-    }
-
-    preq.max_new         = gp.max_new;
-    preq.has_mkkv        = has_mkkv;
-    preq.tenant_id       = eff_tenant;
-    preq.conversation_id = conv_id;
-    preq.prefix_cache    = &rt->prefix_cache;
-    if (!preq.tool_parser_explicit) {
-        preq.tool_parser = rt->tool_parser;
-    }
-
-    TriPiPromptModelCtx pmctx;
-    server_fill_prompt_model_ctx(rt, &pmctx);
-
-    /* R6: Opt-in pre-merge automatic MKKV page routing (runs BEFORE merging recall text;
-     * strictly OFF by default, zero behavior change unless --mkkv-auto-route[-shadow]). */
-    TriPiMkkvRouteDecision mkkv_auto_dec;
-    TriPiMkkvRouteBinding  mkkv_auto_bind;
     memset(&mkkv_auto_dec, 0, sizeof(mkkv_auto_dec));
     mkkv_auto_dec.fallback_to_text = true;
     memset(&mkkv_auto_bind, 0, sizeof(mkkv_auto_bind));
-    if (is_chat && srv->mkkv_router && !has_mkkv && !mprep.has_media) {
-        server_try_mkkv_auto_route(
-            srv, rt, &pmctx, &preq, preq.jmsgs, eff_tenant, gp.max_new,
-            has_mkkv, mprep.has_media,
-            (use_recall_explicit && !use_recall_req), eff_should_recall,
-            &mkkv_auto_dec, &mkkv_auto_bind);
+    memset(&rres, 0, sizeof(rres));
+    memset(&prep, 0, sizeof(prep));
+    memset(&fim_prep, 0, sizeof(fim_prep));
+    memset(&shift_res, 0, sizeof(shift_res));
+
+    const int32_t *eff_prompt_ids = NULL;
+    int32_t        eff_n_prompt   = 0;
+    int32_t        eff_prefix_len = 0;
+    const char    *echo_prefix    = NULL;
+    size_t         echo_prefix_len = 0u;
+
+    if (!is_chat && has_fim) {
+        TriPiFimPolicy fpol;
+        int fim_http = 400;
+        char fim_err[256] = {0};
+        if (tripi_fim_resolve_policy(rt->tok, rt->info.arch, tripi_engine_gguf(rt->eng),
+                                     &fpol, &fim_http, fim_err, sizeof(fim_err)) != 0) {
+            free(mkkv_blob);
+            tripi_gen_compat_result_free(&compat_res);
+            tripi_lora_registry_release(&lora_lease);
+            (void)tripi_server_models_release_lease(srv->models, &mlease);
+            tripi_fim_request_free(&fim_req);
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, fim_http >= 400 ? fim_http : 400,
+                                        NULL, "suffix",
+                                        fim_err[0] ? fim_err : "model does not support FIM");
+            return;
+        }
+        fim_req.max_prompt_toks = (rt->info.tmax > 1) ? (rt->info.tmax - 1) : 0;
+        if (tripi_fim_build(rt->tok, &fpol, &fim_req, &fim_prep,
+                            &fim_http, fim_err, sizeof(fim_err)) != 0) {
+            tripi_fim_prepared_free(&fim_prep);
+            free(mkkv_blob);
+            tripi_gen_compat_result_free(&compat_res);
+            tripi_lora_registry_release(&lora_lease);
+            (void)tripi_server_models_release_lease(srv->models, &mlease);
+            tripi_fim_request_free(&fim_req);
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, fim_http >= 400 ? fim_http : 400,
+                                        NULL, "suffix",
+                                        fim_err[0] ? fim_err : "failed to build FIM prompt");
+            return;
+        }
+        eff_prompt_ids  = fim_prep.prompt_ids;
+        eff_n_prompt    = fim_prep.n_prompt;
+        eff_prefix_len  = 0;
+        echo_prefix     = fim_req.prefix;
+        echo_prefix_len = fim_req.prefix_len;
+        if (rt->info.tmax > 0 && eff_n_prompt + gp.max_new > rt->info.tmax) {
+            int32_t avail = rt->info.tmax - eff_n_prompt;
+            if (avail < 1) avail = 1;
+            gp.max_new = avail;
+        }
+    } else {
+        /* P1: Lower OpenAI JSON into protocol-neutral immutable TriPiPromptRequest */
+        TriPiPromptRequest preq;
+        char perr[256] = {0};
+        if (tripi_prompt_from_openai_json(j, is_chat, &preq, perr, sizeof(perr)) != 0) {
+            free(mkkv_blob);
+            tripi_gen_compat_result_free(&compat_res);
+            tripi_lora_registry_release(&lora_lease);
+            (void)tripi_server_models_release_lease(srv->models, &mlease);
+            tripi_fim_request_free(&fim_req);
+            tripi_json_free(j);
+            (void)send_http_error(conn, 400, "Bad Request", perr[0] ? perr : "invalid prompt request");
+            return;
+        }
+
+        if (!is_chat && echo_req) {
+            echo_prefix     = preq.raw_prompt;
+            echo_prefix_len = preq.raw_prompt_len;
+        }
+
+        char mm_err[256] = {0};
+        if (is_chat && preq.jmsgs && tripi_mm_messages_have_media(preq.jmsgs)) {
+            if (has_mkkv) {
+                tripi_prompt_req_free_owned(&preq);
+                free(mkkv_blob);
+                tripi_gen_compat_result_free(&compat_res);
+                tripi_lora_registry_release(&lora_lease);
+                (void)tripi_server_models_release_lease(srv->models, &mlease);
+                tripi_fim_request_free(&fim_req);
+                tripi_json_free(j);
+                (void)send_http_error_param(conn, 400, "Bad Request",
+                                            has_jhandle ? "mongrel_kv_page_handle" : "mongrel_kv_v2_b64",
+                                            "mongrel_kv_v2 cannot be combined with multimodal media");
+                return;
+            }
+            if (!rt->mm) {
+                tripi_prompt_req_free_owned(&preq);
+                free(mkkv_blob);
+                tripi_gen_compat_result_free(&compat_res);
+                tripi_lora_registry_release(&lora_lease);
+                (void)tripi_server_models_release_lease(srv->models, &mlease);
+                tripi_fim_request_free(&fim_req);
+                tripi_json_free(j);
+                (void)send_http_error(conn, 400, "Bad Request",
+                                      "multimodal input received, but selected model has no --mmproj vision projector");
+                return;
+            }
+            MmPrepExclCtx mctx_mm = { rt->mm, preq.jmsgs, rt->info.H, &mprep, mm_err, sizeof(mm_err) };
+            const char *mm_conc_env = getenv("TRIPI_MM_CONCURRENT");
+            bool allow_mm_conc = (!rt->info.has_gpu_head) &&
+                                 (!mm_conc_env || !mm_conc_env[0] || atoi(mm_conc_env) != 0);
+            int mrc;
+            if (allow_mm_conc) {
+                pthread_mutex_lock(&rt->mm_mu);
+                mrc = mm_prepare_excl_fn(&mctx_mm);
+                pthread_mutex_unlock(&rt->mm_mu);
+            } else {
+                mrc = tripi_scheduler_run_exclusive(rt->sched, mm_prepare_excl_fn, &mctx_mm);
+            }
+            if (mrc != 0) {
+                tripi_prompt_req_free_owned(&preq);
+                tripi_mm_prepared_free(&mprep);
+                free(mkkv_blob);
+                tripi_gen_compat_result_free(&compat_res);
+                tripi_lora_registry_release(&lora_lease);
+                (void)tripi_server_models_release_lease(srv->models, &mlease);
+                tripi_fim_request_free(&fim_req);
+                tripi_json_free(j);
+                (void)send_http_error(conn, 400, "Bad Request", mm_err[0] ? mm_err : "multimodal preprocessing failed");
+                return;
+            }
+            preq.precomputed_mm = &mprep;
+        }
+
+        /* P4: Opt-in context overflow policy (TRUNCATE / SUMMARIZE; default REJECT is a no-op) */
+        if (is_chat && preq.jmsgs && !mprep.has_media &&
+            srv->ctx_overflow_mode != TRIPI_CTX_OVERFLOW_REJECT) {
+            int ctx_http = 400;
+            char ctx_err[256] = {0};
+            if (server_apply_ctx_overflow_for_chat(
+                    srv, rt, eff_tenant, preq.jmsgs, gp.max_new,
+                    &ctx_mod_jmsgs, &ctx_inval_ckpts,
+                    &ctx_http, ctx_err, sizeof(ctx_err)) != 0) {
+                tripi_prompt_req_free_owned(&preq);
+                tripi_mm_prepared_free(&mprep);
+                free(mkkv_blob);
+                tripi_gen_compat_result_free(&compat_res);
+                tripi_lora_registry_release(&lora_lease);
+                (void)tripi_server_models_release_lease(srv->models, &mlease);
+                tripi_fim_request_free(&fim_req);
+                tripi_json_free(j);
+                (void)send_http_error(conn, ctx_http >= 400 ? ctx_http : 400,
+                                      server_http_status_text(ctx_http),
+                                      ctx_err[0] ? ctx_err : "context overflow policy failed");
+                return;
+            }
+            if (ctx_mod_jmsgs) {
+                preq.jmsgs = ctx_mod_jmsgs;
+                if (ctx_inval_ckpts) preq.disable_prefix_reuse = true;
+            }
+        }
+        if (srv->ctx_overflow_mode == TRIPI_CTX_OVERFLOW_SHIFT) {
+            preq.enforce_context_limit = false;
+        }
+
+        preq.max_new         = gp.max_new;
+        preq.has_mkkv        = has_mkkv;
+        preq.tenant_id       = eff_tenant;
+        preq.conversation_id = conv_id;
+        preq.prefix_cache    = &rt->prefix_cache;
+        if (!preq.tool_parser_explicit) {
+            preq.tool_parser = rt->tool_parser;
+        }
+
+        TriPiPromptModelCtx pmctx;
+        server_fill_prompt_model_ctx(rt, &pmctx);
+
+        /* R6: Opt-in pre-merge automatic MKKV page routing (disabled under S7 LoRA or X1 fan-out) */
+        bool lora_blocks_mkkv = (lora_sel.n_items > 0u &&
+                                 !tripi_lora_selection_compatible_with_mkkv(&lora_sel, NULL));
+        if (is_chat && srv->mkkv_router && !has_mkkv && !mprep.has_media &&
+            !lora_blocks_mkkv && !tripi_fanout_is_multi(&fspec)) {
+            server_try_mkkv_auto_route(
+                srv, rt, &pmctx, &preq, preq.jmsgs, eff_tenant, gp.max_new,
+                has_mkkv, mprep.has_media,
+                (use_recall_explicit && !use_recall_req), eff_should_recall,
+                &mkkv_auto_dec, &mkkv_auto_bind);
+        }
+        if (mkkv_auto_dec.use_mkkv && mkkv_auto_bind.page_ref != NULL) {
+            preq.has_mkkv = true;
+        }
+
+        ServerRecallPromptCtx rcb_ctx;
+        memset(&rcb_ctx, 0, sizeof(rcb_ctx));
+        if (is_chat && srv->recall && !mprep.has_media && eff_should_recall &&
+            !mkkv_auto_dec.skip_recall_text_merge) {
+            server_prepare_recall_for_json_msgs(
+                srv, rt, &preq, preq.jmsgs, gp.max_new,
+                use_recall_explicit, use_recall_req, recall_auto_trig,
+                budget_mode, budget_mode_explicit,
+                mguard, &rcb_ctx, &rres);
+        } else {
+            preq.use_recall_explicit = true;
+            preq.use_recall          = false;
+        }
+
+        int prc_prep = tripi_prompt_prepare(&pmctx, &preq, &prep, perr, sizeof(perr));
+        server_recall_prompt_ctx_free(&rcb_ctx);
+        tripi_prompt_req_free_owned(&preq);
+
+        if (prc_prep != 0) {
+            tripi_mkkv_route_binding_release(&mkkv_auto_bind);
+            tripi_prompt_prepared_free(&prep);
+            tripi_mm_prepared_free(&mprep);
+            tripi_json_free(ctx_mod_jmsgs);
+            free(mkkv_blob);
+            tripi_gen_compat_result_free(&compat_res);
+            tripi_lora_registry_release(&lora_lease);
+            (void)tripi_server_models_release_lease(srv->models, &mlease);
+            tripi_fim_request_free(&fim_req);
+            tripi_json_free(j);
+            (void)send_http_error(conn, 400, "Bad Request", perr[0] ? perr : "failed to prepare prompt");
+            return;
+        }
+
+        gp.max_new = prep.clamped_max_new;
+        tripi_prompt_apply_to_gen_params(&prep, &gp);
+
+        eff_prompt_ids = prep.prompt_ids;
+        eff_n_prompt   = prep.n_prompt;
+        eff_prefix_len = prep.prefix_len;
+
+        /* P4: Experimental SHIFT policy (strictly layout-gated; rejects recurrent/Gemma4/Qwen4) */
+        if (srv->ctx_overflow_mode == TRIPI_CTX_OVERFLOW_SHIFT && !mprep.has_media && !has_mkkv) {
+            int32_t eff_lim = (rt->info.effective_context_window > 0)
+                            ? rt->info.effective_context_window : rt->info.tmax;
+            if (eff_lim > 0 && eff_n_prompt + gp.max_new > eff_lim) {
+                TriPiContextPolicy spol;
+                tripi_ctx_policy_default(&spol, rt->info.tmax);
+                spol.mode                  = TRIPI_CTX_OVERFLOW_SHIFT;
+                spol.effective_window      = eff_lim;
+                spol.output_reserve_tokens = (gp.max_new > 0) ? gp.max_new : 1;
+                TriPiCtxKvLayoutInfo kvl;
+                tripi_ctx_kv_layout_from_engine_info(&rt->info, &kvl);
+                if (tripi_ctx_apply_token_shift_policy(&spol, &kvl, eff_prompt_ids, eff_n_prompt,
+                                                       &shift_res) != TRIPI_CTX_OK) {
+                    int s_http = (shift_res.http_status >= 400) ? shift_res.http_status : 400;
+                    char s_err[256];
+                    snprintf(s_err, sizeof(s_err), "%s",
+                             shift_res.detail[0] ? shift_res.detail : "context shift rejected");
+                    tripi_ctx_policy_result_free(&shift_res);
+                    tripi_mkkv_route_binding_release(&mkkv_auto_bind);
+                    tripi_prompt_prepared_free(&prep);
+                    tripi_mm_prepared_free(&mprep);
+                    tripi_json_free(ctx_mod_jmsgs);
+                    free(mkkv_blob);
+                    tripi_gen_compat_result_free(&compat_res);
+                    tripi_lora_registry_release(&lora_lease);
+                    (void)tripi_server_models_release_lease(srv->models, &mlease);
+                    tripi_fim_request_free(&fim_req);
+                    tripi_json_free(j);
+                    (void)send_http_error(conn, s_http, server_http_status_text(s_http), s_err);
+                    return;
+                }
+                if (shift_res.modified && shift_res.out_tokens && shift_res.n_out_tokens > 0) {
+                    eff_prompt_ids = shift_res.out_tokens;
+                    eff_n_prompt   = shift_res.n_out_tokens;
+                    eff_prefix_len = 0;
+                    ctx_inval_ckpts = true;
+                    used_shift = true;
+                }
+            }
+        }
     }
+
     const bool has_auto_mkkv = (mkkv_auto_dec.use_mkkv && mkkv_auto_bind.page_ref != NULL);
     const bool eff_has_mkkv  = (has_mkkv || has_auto_mkkv);
-    if (has_auto_mkkv) {
-        preq.has_mkkv = true;
-    }
 
-    ServerRecallInjectResult rres;
-    ServerRecallPromptCtx    rcb_ctx;
-    memset(&rres, 0, sizeof(rres));
-    memset(&rcb_ctx, 0, sizeof(rcb_ctx));
-    if (is_chat && srv->recall && !mprep.has_media && eff_should_recall && !mkkv_auto_dec.skip_recall_text_merge) {
-        server_prepare_recall_for_json_msgs(
-            srv, rt, &preq, preq.jmsgs, gp.max_new,
-            use_recall_explicit, use_recall_req, recall_auto_trig,
-            budget_mode, budget_mode_explicit,
-            mguard, &rcb_ctx, &rres);
+    /* Transfer P2 parsed TriPiReqOptions (extended sampler, logprobs, strict grammar, X2)
+     * and merge P1/FIM stops + S7 LoRA identity into req_opts. */
+    TriPiReqOptions req_opts = compat_res.opts;
+    tripi_req_opts_init_default(&compat_res.opts);
+    bool opts_ok = true;
+    if (!is_chat && has_fim) {
+        for (size_t si = 0u; si < fim_prep.n_stops && opts_ok; si++) {
+            if (fim_prep.stop_ptrs[si] && fim_prep.stop_ptrs[si][0]) {
+                if (tripi_req_opts_add_stop(&req_opts, fim_prep.stop_ptrs[si]) != 0) opts_ok = false;
+            }
+        }
+        if (opts_ok && rt->model_namespace[0]) {
+            if (tripi_req_opts_set_model_namespace(&req_opts, rt->model_namespace) != 0) opts_ok = false;
+        }
+        if (opts_ok && eff_tenant[0]) {
+            if (tripi_req_opts_set_tenant_id(&req_opts, eff_tenant) != 0) opts_ok = false;
+        }
     } else {
-        preq.use_recall_explicit = true;
-        preq.use_recall          = false;
+        if (tripi_prompt_apply_to_req_opts(&prep, &req_opts) != 0) opts_ok = false;
     }
-
-    TriPiPromptPrepared prep;
-    memset(&prep, 0, sizeof(prep));
-    int prc_prep = tripi_prompt_prepare(&pmctx, &preq, &prep, perr, sizeof(perr));
-    server_recall_prompt_ctx_free(&rcb_ctx);
-    tripi_prompt_req_free_owned(&preq);
-
-    if (prc_prep != 0) {
-        tripi_mkkv_route_binding_release(&mkkv_auto_bind);
-        tripi_prompt_prepared_free(&prep);
-        tripi_mm_prepared_free(&mprep);
-        free(mkkv_blob);
-        (void)tripi_server_models_release_lease(srv->models, &mlease);
-        tripi_json_free(j);
-        (void)send_http_error(conn, 400, "Bad Request", perr[0] ? perr : "failed to prepare prompt");
-        return;
+    if (opts_ok && ctx_inval_ckpts) {
+        req_opts.state_option_flags |= TRIPI_STATE_OPT_NO_PREFIX_REUSE;
     }
-
-    gp.max_new = prep.clamped_max_new;
-    tripi_prompt_apply_to_gen_params(&prep, &gp);
-
-    TriPiReqOptions req_opts;
-    tripi_req_opts_init_default(&req_opts);
-    if (tripi_prompt_apply_to_req_opts(&prep, &req_opts) != 0 ||
-        (rt->adapter_digest[0] && tripi_req_opts_add_adapter(&req_opts, rt->adapter_digest, 1.0f) != 0)) {
+    if (opts_ok) {
+        if (lora_sel.n_items > 0u) {
+            if (tripi_lora_selection_apply_req_opts(&lora_sel, &req_opts) != 0) opts_ok = false;
+        } else if (rt->adapter_digest[0]) {
+            if (tripi_req_opts_add_adapter(&req_opts, rt->adapter_digest, 1.0f) != 0) opts_ok = false;
+        }
+    }
+    if (!opts_ok) {
+        tripi_ctx_policy_result_free(&shift_res);
         tripi_mkkv_route_binding_release(&mkkv_auto_bind);
         tripi_req_opts_destroy(&req_opts);
+        tripi_gen_compat_result_free(&compat_res);
+        tripi_fim_prepared_free(&fim_prep);
         tripi_prompt_prepared_free(&prep);
         tripi_mm_prepared_free(&mprep);
+        tripi_json_free(ctx_mod_jmsgs);
         free(mkkv_blob);
+        tripi_lora_registry_release(&lora_lease);
         (void)tripi_server_models_release_lease(srv->models, &mlease);
+        tripi_fim_request_free(&fim_req);
         tripi_json_free(j);
         (void)send_http_error(conn, 500, "Internal Server Error", "out of memory building request options");
         return;
@@ -3217,13 +4747,46 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
     snprintf(req_id, sizeof(req_id), "%s-%llu", is_chat ? "chatcmpl" : "cmpl", (unsigned long long)seq);
     long created = (long)time(NULL);
 
+    /* X1: Dispatch bounded multi-choice (`n > 1`) / `best_of` fan-out path! */
+    if (tripi_fanout_is_multi(&fspec)) {
+        server_handle_completions_fanout(
+            srv, conn, rctx, rt, mlease.entry_index, &fspec,
+            req_id, created, seq, is_chat, include_usage,
+            (!is_chat && echo_req), echo_prefix, echo_prefix_len,
+            (!is_chat && has_fim) ? NULL : &prep,
+            eff_prompt_ids, eff_n_prompt,
+            (ctx_inval_ckpts || used_shift) ? 0 : eff_prefix_len,
+            jtools, jresponse_format, &gp, &req_opts,
+            eff_tenant, &mprep, sched_prio, sched_timeout_ms);
+        tripi_ctx_policy_result_free(&shift_res);
+        tripi_mkkv_route_binding_release(&mkkv_auto_bind);
+        tripi_req_opts_destroy(&req_opts);
+        tripi_gen_compat_result_free(&compat_res);
+        tripi_fim_prepared_free(&fim_prep);
+        tripi_prompt_prepared_free(&prep);
+        tripi_mm_prepared_free(&mprep);
+        tripi_json_free(ctx_mod_jmsgs);
+        free(mkkv_blob);
+        tripi_lora_registry_release(&lora_lease);
+        (void)tripi_server_models_release_lease(srv->models, &mlease);
+        tripi_fim_request_free(&fim_req);
+        tripi_json_free(j);
+        return;
+    }
+
     if (has_mkkv) {
         if (mprep.has_media) {
+            tripi_ctx_policy_result_free(&shift_res);
             tripi_req_opts_destroy(&req_opts);
+            tripi_gen_compat_result_free(&compat_res);
+            tripi_fim_prepared_free(&fim_prep);
             tripi_prompt_prepared_free(&prep);
             free(mkkv_blob);
             tripi_mm_prepared_free(&mprep);
+            tripi_json_free(ctx_mod_jmsgs);
+            tripi_lora_registry_release(&lora_lease);
             (void)tripi_server_models_release_lease(srv->models, &mlease);
+            tripi_fim_request_free(&fim_req);
             tripi_json_free(j);
             (void)send_http_error_param(conn, 400, "Bad Request", "mongrel_kv_v2_b64",
                                         "mongrel_kv_v2_b64 cannot be combined with multimodal media");
@@ -3232,11 +4795,17 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         if (has_jhandle) {
             mkkv_ref = tripi_mkkv_cache_get_ref(rt->mkkv_cache, eff_tenant, mkkv_handle_str);
             if (!mkkv_ref) {
+                tripi_ctx_policy_result_free(&shift_res);
                 tripi_req_opts_destroy(&req_opts);
+                tripi_gen_compat_result_free(&compat_res);
+                tripi_fim_prepared_free(&fim_prep);
                 tripi_prompt_prepared_free(&prep);
                 free(mkkv_blob);
                 tripi_mm_prepared_free(&mprep);
+                tripi_json_free(ctx_mod_jmsgs);
+                tripi_lora_registry_release(&lora_lease);
                 (void)tripi_server_models_release_lease(srv->models, &mlease);
+                tripi_fim_request_free(&fim_req);
                 tripi_json_free(j);
                 (void)send_http_error_param(conn, 404, "Not Found", "mongrel_kv_page_handle",
                                             "resident MKKV page handle not found for tenant and model");
@@ -3254,11 +4823,17 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
                         tripi_gemma4_rope_theta_global(g4r),
                         rmerr, sizeof(rmerr)) != 0) {
                     tripi_mkkv_cache_release(rt->mkkv_cache, mkkv_ref);
+                    tripi_ctx_policy_result_free(&shift_res);
                     tripi_req_opts_destroy(&req_opts);
+                    tripi_gen_compat_result_free(&compat_res);
+                    tripi_fim_prepared_free(&fim_prep);
                     tripi_prompt_prepared_free(&prep);
                     free(mkkv_blob);
                     tripi_mm_prepared_free(&mprep);
+                    tripi_json_free(ctx_mod_jmsgs);
+                    tripi_lora_registry_release(&lora_lease);
                     (void)tripi_server_models_release_lease(srv->models, &mlease);
+                    tripi_fim_request_free(&fim_req);
                     tripi_json_free(j);
                     (void)send_http_error_param(conn, 400, "Bad Request", "mongrel_kv_pos_offset",
                                                 rmerr[0] ? rmerr : "nonzero mongrel_kv_pos_offset unsupported on scope with local SWA layers");
@@ -3269,14 +4844,20 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
             mkkv_n_tokens = mkkv_ref->n_tokens;
         }
         int32_t win_lim = (rt->info.global_kv_window > 0) ? rt->info.global_kv_window : rt->info.global_kv_ring;
-        if ((uint64_t)mkkv_pos_offset + (uint64_t)mkkv_n_tokens + (uint64_t)prep.n_prompt > (uint64_t)win_lim ||
-            (uint64_t)mkkv_pos_offset + (uint64_t)mkkv_n_tokens + (uint64_t)prep.n_prompt >= (uint64_t)rt->info.global_kv_ring) {
+        if ((uint64_t)mkkv_pos_offset + (uint64_t)mkkv_n_tokens + (uint64_t)eff_n_prompt > (uint64_t)win_lim ||
+            (uint64_t)mkkv_pos_offset + (uint64_t)mkkv_n_tokens + (uint64_t)eff_n_prompt >= (uint64_t)rt->info.global_kv_ring) {
             tripi_mkkv_cache_release(rt->mkkv_cache, mkkv_ref);
+            tripi_ctx_policy_result_free(&shift_res);
             tripi_req_opts_destroy(&req_opts);
+            tripi_gen_compat_result_free(&compat_res);
+            tripi_fim_prepared_free(&fim_prep);
             tripi_prompt_prepared_free(&prep);
             free(mkkv_blob);
             tripi_mm_prepared_free(&mprep);
+            tripi_json_free(ctx_mod_jmsgs);
+            tripi_lora_registry_release(&lora_lease);
             (void)tripi_server_models_release_lease(srv->models, &mlease);
+            tripi_fim_request_free(&fim_req);
             tripi_json_free(j);
             (void)send_http_error_param(conn, 400, "Bad Request", "mongrel_kv_v2_b64",
                                         "injected KV tokens + prompt tokens exceed global KV ring/window");
@@ -3287,18 +4868,24 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
     /* H2: Acquire shared per-tenant quota BEFORE scheduler submission (429 + Retry-After) */
     if (rctx && rctx->has_principal) {
         TriPiAuthQuotaResult qres;
-        uint64_t reserve = (uint64_t)(prep.n_prompt > 0 ? prep.n_prompt : 0) +
+        uint64_t reserve = (uint64_t)(eff_n_prompt > 0 ? eff_n_prompt : 0) +
                            (uint64_t)(gp.max_new > 0 ? gp.max_new : 0);
         if (tripi_auth_quota_acquire_for_route(&srv->auth, TRIPI_AUTH_ROUTE_INFERENCE,
                                                &rctx->principal, reserve,
                                                &rctx->quota_lease, &qres) != TRIPI_AUTH_QUOTA_OK) {
+            tripi_ctx_policy_result_free(&shift_res);
             tripi_mkkv_route_binding_release(&mkkv_auto_bind);
             tripi_mkkv_cache_release(rt->mkkv_cache, mkkv_ref);
             tripi_req_opts_destroy(&req_opts);
+            tripi_gen_compat_result_free(&compat_res);
+            tripi_fim_prepared_free(&fim_prep);
             tripi_prompt_prepared_free(&prep);
             free(mkkv_blob);
             tripi_mm_prepared_free(&mprep);
+            tripi_json_free(ctx_mod_jmsgs);
+            tripi_lora_registry_release(&lora_lease);
             (void)tripi_server_models_release_lease(srv->models, &mlease);
+            tripi_fim_request_free(&fim_req);
             tripi_json_free(j);
             tripi_metrics_inc_queue_rejection(srv->metrics, TRIPI_METRICS_QREJECT_TENANT_LIMIT);
             tripi_server_models_note_queue_rejection(srv->models, mlease.entry_index, false);
@@ -3311,25 +4898,38 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         }
     }
 
+    /* P2: Attach thread-safe logprobs collector when requested */
+    TriPiFanoutLogprobCollector single_lp;
+    memset(&single_lp, 0, sizeof(single_lp));
+    bool has_single_lp = false;
+    if (req_opts.logprobs) {
+        if (tripi_fanout_lp_init(&single_lp, true, false) == 0) {
+            has_single_lp           = true;
+            req_opts.logprob_sink      = tripi_fanout_lp_sink_cb;
+            req_opts.logprob_sink_user = &single_lp;
+        }
+    }
+
     const uint8_t *mkkv_src = mkkv_blob ? mkkv_blob : (mkkv_ref ? mkkv_ref->blob : NULL);
 
     /* Build full split-prefix checkpoint identity via P1 + S1 fairness/deadline fields */
     TriPiSchedSubmit sub;
     memset(&sub, 0, sizeof(sub));
-    sub.prompt_ids           = prep.prompt_ids;
-    sub.prompt_embeds        = prep.prompt_embeds;
-    sub.n_prompt             = prep.n_prompt;
-    sub.prefix_len           = eff_has_mkkv ? 0 : prep.prefix_len;
-    sub.pin_checkpoint       = eff_has_mkkv ? false : pin_ckpt;
-    sub.save_turn_checkpoint = (!eff_has_mkkv && is_chat && !mprep.has_media && prep.prefix_len >= 16);
+    sub.prompt_ids           = eff_prompt_ids;
+    sub.prompt_embeds        = (!is_chat && has_fim) ? NULL : prep.prompt_embeds;
+    sub.n_prompt             = eff_n_prompt;
+    sub.prefix_len           = (eff_has_mkkv || ctx_inval_ckpts || used_shift) ? 0 : eff_prefix_len;
+    sub.pin_checkpoint       = (eff_has_mkkv || ctx_inval_ckpts || used_shift) ? false : pin_ckpt;
+    sub.save_turn_checkpoint = (!eff_has_mkkv && !ctx_inval_ckpts && !used_shift &&
+                                is_chat && !mprep.has_media && eff_prefix_len >= 16);
     sub.stream               = stream;
     sub.gp                   = gp;
     sub.opts                 = &req_opts;
     sub.mkkv_v2_blob         = mkkv_src;
     sub.mkkv_v2_len          = mkkv_len;
     sub.mkkv_pos_offset      = mkkv_pos_offset;
-    sub.literal_hint_ids     = prep.literal_hint_ids;
-    sub.literal_hint_len     = prep.literal_hint_len;
+    sub.literal_hint_ids     = (!is_chat && has_fim) ? NULL : prep.literal_hint_ids;
+    sub.literal_hint_len     = (!is_chat && has_fim) ? 0 : prep.literal_hint_len;
     sub.priority             = sched_prio;
     sub.queue_timeout_ms     = sched_timeout_ms;
     sub.tenant_id            = eff_tenant;
@@ -3338,15 +4938,16 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         sub.mkkv_v2_ref_ctx     = rt->mkkv_cache;
         sub.mkkv_v2_ref_release = mkkv_cache_release_cb;
     } else if (has_auto_mkkv) {
-        /* R6: Replace only the proven zero-offset prefix, feeding remaining tail tokens */
         if (mkkv_auto_dec.replaced_prefix_tokens > 0u &&
-            (uint64_t)mkkv_auto_dec.replaced_prefix_tokens < (uint64_t)prep.n_prompt) {
-            sub.prompt_ids = prep.prompt_ids + mkkv_auto_dec.replaced_prefix_tokens;
-            sub.n_prompt   = prep.n_prompt - (int32_t)mkkv_auto_dec.replaced_prefix_tokens;
+            (uint64_t)mkkv_auto_dec.replaced_prefix_tokens < (uint64_t)eff_n_prompt) {
+            sub.prompt_ids = eff_prompt_ids + mkkv_auto_dec.replaced_prefix_tokens;
+            sub.n_prompt   = eff_n_prompt - (int32_t)mkkv_auto_dec.replaced_prefix_tokens;
         }
         (void)tripi_mkkv_route_binding_apply_submit(&mkkv_auto_bind, &sub, &req_opts);
     }
-    tripi_prompt_fill_prefix_identity(&prep, &sub.prefix_id);
+    if (is_chat || !has_fim) {
+        tripi_prompt_fill_prefix_identity(&prep, &sub.prefix_id);
+    }
     if (mprep.has_media) {
         snprintf(sub.prefix_id.media_digest, sizeof(sub.prefix_id.media_digest), "%s", mprep.media_digest);
     }
@@ -3362,6 +4963,7 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         tripi_mkkv_cache_release(rt->mkkv_cache, mkkv_ref);
     }
     tripi_req_opts_destroy(&req_opts);
+    tripi_gen_compat_result_free(&compat_res);
     free(mkkv_blob);
 
     if (!sreq) {
@@ -3386,9 +4988,15 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
             };
             (void)tripi_metrics_guard_on_infer_complete(mguard, &rej);
         }
+        if (has_single_lp) tripi_fanout_lp_destroy(&single_lp);
+        tripi_ctx_policy_result_free(&shift_res);
+        tripi_fim_prepared_free(&fim_prep);
         tripi_prompt_prepared_free(&prep);
         tripi_mm_prepared_free(&mprep);
+        tripi_json_free(ctx_mod_jmsgs);
+        tripi_lora_registry_release(&lora_lease);
         (void)tripi_server_models_release_lease(srv->models, &mlease);
+        tripi_fim_request_free(&fim_req);
         tripi_json_free(j);
         pthread_mutex_lock(&srv->stat_mu);
         srv->req_err++;
@@ -3410,21 +5018,32 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         bool disconnected = false;
         int prc = pump_sse_nonblocking(conn, sreq, req_id, rt->model_id, created, is_chat,
                                        include_stats, include_usage, &prep, jresponse_format, seq,
-                                       &mprep, &rres, mguard, &st, &disconnected);
+                                       &mprep, &rres,
+                                       has_single_lp ? &single_lp : NULL,
+                                       (!is_chat && echo_req) ? echo_prefix : NULL,
+                                       (!is_chat && echo_req) ? echo_prefix_len : 0u,
+                                       mguard, &st, &disconnected);
         if (disconnected && !tripi_sched_req_is_done(sreq)) {
             if (rctx && tripi_auth_quota_lease_is_active(&rctx->quota_lease)) {
                 (void)tripi_auth_quota_reconcile(&rctx->quota_lease, 0u, 0u);
                 (void)tripi_auth_quota_release(&rctx->quota_lease);
             }
             server_record_infer_complete_sync(mguard, t_enq_ns, false, true, false, 0, &st);
+            tripi_ctx_policy_result_free(&shift_res);
+            tripi_fim_prepared_free(&fim_prep);
             tripi_prompt_prepared_free(&prep);
             tripi_mm_prepared_free(&mprep);
+            tripi_json_free(ctx_mod_jmsgs);
+            tripi_fim_request_free(&fim_req);
             tripi_json_free(j);
             pthread_mutex_lock(&srv->stat_mu);
             srv->req_err++;
             pthread_mutex_unlock(&srv->stat_mu);
-            /* S5: Retain operation & lease ownership until scheduler completion! */
-            if (tripi_server_models_detach_cancelled_op(
+            /* S5: Retain operation & lease ownership until scheduler completion!
+             * When stack-allocated single_lp or S7 lora_lease is held, wait synchronously
+             * so callbacks/leases never dangle. */
+            if (!has_single_lp && !lora_lease.active &&
+                tripi_server_models_detach_cancelled_op(
                     srv->models, &mlease, sreq, active_reg_id,
                     "client_disconnect", NULL, NULL) == 0) {
                 return;
@@ -3432,6 +5051,8 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
             (void)tripi_sched_req_wait_done(sreq, NULL, NULL, &st);
             tripi_server_models_unregister_active_req(srv->models, active_reg_id);
             tripi_sched_req_release(sreq);
+            if (has_single_lp) tripi_fanout_lp_destroy(&single_lp);
+            tripi_lora_registry_release(&lora_lease);
             (void)tripi_server_models_release_lease(srv->models, &mlease);
             return;
         }
@@ -3444,6 +5065,7 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         }
         tripi_server_models_unregister_active_req(srv->models, active_reg_id);
         tripi_sched_req_release(sreq);
+        if (has_single_lp) tripi_fanout_lp_destroy(&single_lp);
         tripi_server_models_note_runtime_stats(srv->models, mlease.entry_index, rt, srv->metrics);
 
         if (rctx && tripi_auth_quota_lease_is_active(&rctx->quota_lease)) {
@@ -3466,9 +5088,14 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
                 srv, eff_tenant, conv_id, archive_opt_out,
                 tripi_json_get(j, "messages"), NULL, 0u, st.prompt_tokens, eff_ctx);
         }
+        tripi_ctx_policy_result_free(&shift_res);
+        tripi_fim_prepared_free(&fim_prep);
         tripi_prompt_prepared_free(&prep);
         tripi_mm_prepared_free(&mprep);
+        tripi_json_free(ctx_mod_jmsgs);
+        tripi_lora_registry_release(&lora_lease);
         (void)tripi_server_models_release_lease(srv->models, &mlease);
+        tripi_fim_request_free(&fim_req);
         tripi_json_free(j);
         pthread_mutex_lock(&srv->stat_mu);
         if (prc == 0) {
@@ -3514,9 +5141,15 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
                                       was_canc || rc == -ECANCELED, was_to, cached, &st);
 
     if (rc != 0) {
+        if (has_single_lp) tripi_fanout_lp_destroy(&single_lp);
+        tripi_ctx_policy_result_free(&shift_res);
+        tripi_fim_prepared_free(&fim_prep);
         tripi_prompt_prepared_free(&prep);
         tripi_mm_prepared_free(&mprep);
+        tripi_json_free(ctx_mod_jmsgs);
+        tripi_lora_registry_release(&lora_lease);
         (void)tripi_server_models_release_lease(srv->models, &mlease);
+        tripi_fim_request_free(&fim_req);
         tripi_json_free(j);
         free(gen_ids);
         pthread_mutex_lock(&srv->stat_mu);
@@ -3611,14 +5244,20 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
                 }
                 tripi_jb_putc(&jb, ']');
             }
-            const char *fin_reason = (tpres.n_calls > 0 && strcmp(raw_reason, "length") != 0)
-                                   ? "tool_calls" : raw_reason;
+            const char *fin_reason = tripi_gen_compat_finish_reason_str(
+                raw_reason, tpres.n_calls > 0 && strcmp(raw_reason, "length") != 0);
             if (rf_mode != 0 && strcmp(raw_reason, "length") != 0 &&
+                strcmp(raw_reason, TRIPI_FINISH_GRAMMAR_INCOMPLETE) != 0 &&
                 tpres.content && tpres.content[0] &&
                 !rf_validate_content(tpres.content, strlen(tpres.content), rf_mode, rf_schema)) {
                 fin_reason = "content_filter";
             }
-            tripi_jb_puts(&jb, "},\"finish_reason\":");
+            tripi_jb_putc(&jb, '}');
+            if (has_single_lp) {
+                tripi_jb_puts(&jb, ",\"logprobs\":");
+                tripi_openai_logprobs_format_nonstream(&jb, &single_lp.buf);
+            }
+            tripi_jb_puts(&jb, ",\"finish_reason\":");
             tripi_jb_cstr(&jb, fin_reason);
             tripi_jb_puts(&jb, "}]");
             tripi_tool_parse_result_free(&tpres);
@@ -3632,23 +5271,53 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
                 tripi_jb_puts(&jb, ",\"reasoning_content\":");
                 tripi_jb_str(&jb, rs, rl);
             }
-            const char *fin_reason = raw_reason;
+            const char *fin_reason = tripi_gen_compat_finish_reason_str(raw_reason, false);
             if (rf_mode != 0 && strcmp(raw_reason, "length") != 0 &&
+                strcmp(raw_reason, TRIPI_FINISH_GRAMMAR_INCOMPLETE) != 0 &&
                 as && al > 0 && !rf_validate_content(as, al, rf_mode, rf_schema)) {
                 fin_reason = "content_filter";
             }
-            tripi_jb_puts(&jb, "},\"finish_reason\":");
+            tripi_jb_putc(&jb, '}');
+            if (has_single_lp) {
+                tripi_jb_puts(&jb, ",\"logprobs\":");
+                tripi_openai_logprobs_format_nonstream(&jb, &single_lp.buf);
+            }
+            tripi_jb_puts(&jb, ",\"finish_reason\":");
             tripi_jb_cstr(&jb, fin_reason);
             tripi_jb_puts(&jb, "}]");
         }
     } else {
+        TriPiEchoResult eres;
+        memset(&eres, 0, sizeof(eres));
+        const char *out_s = text;
+        size_t out_l      = text_len;
+        if (echo_req &&
+            tripi_fim_ctx_apply_echo(true, echo_prefix, echo_prefix_len,
+                                     text, text_len, st.prompt_tokens, st.generated_tokens,
+                                     &eres, NULL, 0u) == 0 &&
+            eres.output_text) {
+            out_s = eres.output_text;
+            out_l = eres.output_len;
+        }
+        const char *fin_reason = tripi_gen_compat_finish_reason_str(
+            st.finish_reason[0] ? st.finish_reason : "stop", false);
         tripi_jb_puts(&jb, ",\"choices\":[{\"index\":0,\"text\":");
-        tripi_jb_str(&jb, text, text_len);
+        tripi_jb_str(&jb, out_s, out_l);
+        if (has_single_lp) {
+            tripi_jb_puts(&jb, ",\"logprobs\":");
+            tripi_openai_logprobs_format_nonstream(&jb, &single_lp.buf);
+        }
         tripi_jb_puts(&jb, ",\"finish_reason\":");
-        tripi_jb_cstr(&jb, st.finish_reason[0] ? st.finish_reason : "stop");
+        tripi_jb_cstr(&jb, fin_reason);
         tripi_jb_puts(&jb, "}]");
+        tripi_echo_result_free(&eres);
     }
+    if (has_single_lp) tripi_fanout_lp_destroy(&single_lp);
+    tripi_ctx_policy_result_free(&shift_res);
+    tripi_fim_prepared_free(&fim_prep);
     tripi_prompt_prepared_free(&prep);
+    tripi_json_free(ctx_mod_jmsgs);
+    tripi_fim_request_free(&fim_req);
     tripi_json_free(j);
     tripi_jb_putc(&jb, ',');
     tripi_format_usage(&jb, st.prompt_tokens, st.generated_tokens, cached);
@@ -3687,6 +5356,7 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         snprintf(extra_hdr, sizeof(extra_hdr), "X-TriPi-Recall-Sources: %s\r\n", rres.sources_csv);
     }
     tripi_mm_prepared_free(&mprep);
+    tripi_lora_registry_release(&lora_lease);
     (void)tripi_server_models_release_lease(srv->models, &mlease);
     if (mguard) tripi_metrics_guard_on_wire_chunk(mguard, jb.len);
     (void)send_http_json_ex(conn, 200, "OK", extra_hdr[0] ? extra_hdr : NULL, jb.buf, jb.len);
@@ -3927,6 +5597,7 @@ typedef struct {
 
 typedef struct {
     TriPiModelLease         lease;
+    TriPiLoraLease          lora_lease;
     TriPiModelRuntime      *rt;
     size_t                  entry_index;
     uint64_t                active_reg_id;
@@ -4339,6 +6010,21 @@ static int ollama_be_submit(void *user, const TriPiOllamaGenReq *oreq, TriPiOlla
     }
     bool recall_auto_trig = (!explicit_recall_pos && eff_should_recall);
 
+    /* S7: Extract base model ID when `base+adapter` syntax is used under --lora-registry */
+    const TriPiJson *oj = tripi_ollama_current_request_json();
+    const TriPiJson *jadapters = oj ? tripi_json_get(oj, "adapters") : NULL;
+    char base_model_buf[128];
+    const char *req_mod_raw = (oreq->requested_model && oreq->requested_model[0])
+                            ? oreq->requested_model : NULL;
+    const char *base_model_sel = server_lora_extract_base_model(srv, req_mod_raw, base_model_buf);
+    bool has_lora_req = (jadapters && jadapters->type != TRIPI_JSON_NULL) ||
+                        (req_mod_raw && strchr(req_mod_raw, '+') != NULL && srv->lora_registry != NULL);
+    if ((jadapters && jadapters->type != TRIPI_JSON_NULL) && !srv->lora_registry) {
+        if (err_status) *err_status = 400;
+        snprintf(err_msg, err_cap, "request-selected LoRA adapters require --lora-registry");
+        return -1;
+    }
+
     /* S6: Pre-check keep_alive policy permission in scoped/shared mode BEFORE loading or running inference! */
     TriPiModelManager *mgr = tripi_server_models_manager(srv->models);
     const TriPiAuthPrincipal *princ = (rctx && rctx->has_principal) ? &rctx->principal : NULL;
@@ -4350,7 +6036,7 @@ static int ollama_be_submit(void *user, const TriPiOllamaGenReq *oreq, TriPiOlla
         int pre_http = 500;
         if (tripi_server_models_resolve_index(
                 srv->models,
-                (oreq->requested_model && oreq->requested_model[0]) ? oreq->requested_model : NULL,
+                (base_model_sel && base_model_sel[0]) ? base_model_sel : NULL,
                 oreq->is_chat ? TRIPI_SRV_OP_CHAT : TRIPI_SRV_OP_COMPLETION,
                 true, &pre_idx, &pre_http, err_msg, err_cap) != TRIPI_SRV_MODELS_OK) {
             if (err_status) *err_status = pre_http;
@@ -4373,7 +6059,7 @@ static int ollama_be_submit(void *user, const TriPiOllamaGenReq *oreq, TriPiOlla
     memset(&mlease, 0, sizeof(mlease));
     int mhttp = 500;
     if (tripi_server_models_resolve_and_acquire(
-            srv->models, (oreq->requested_model && oreq->requested_model[0]) ? oreq->requested_model : NULL,
+            srv->models, (base_model_sel && base_model_sel[0]) ? base_model_sel : NULL,
             oreq->is_chat ? TRIPI_SRV_OP_CHAT : TRIPI_SRV_OP_COMPLETION,
             true, &mlease, &mhttp, err_msg, err_cap) != TRIPI_SRV_MODELS_OK) {
         if (err_status) *err_status = mhttp;
@@ -4389,8 +6075,31 @@ static int ollama_be_submit(void *user, const TriPiOllamaGenReq *oreq, TriPiOlla
     }
     if (mguard) tripi_metrics_guard_set_model(mguard, rt->model_id);
 
-    /* Apply model-scoped default_gp + Ollama request options (NEVER clobber rt->default_gp
-     * when "options" is omitted: in multi_model_mode oreq->gp is zero-initialized!) */
+    /* S7: Post-auth authorized LoRA resolution & refcounted lease acquisition */
+    TriPiLoraSelection lora_sel;
+    TriPiLoraLease lora_lease;
+    memset(&lora_sel, 0, sizeof(lora_sel));
+    memset(&lora_lease, 0, sizeof(lora_lease));
+    if (has_lora_req && srv->lora_registry) {
+        TriPiLoraBackendTarget ltarget;
+        tripi_lora_backend_target_from_info(&rt->info, rt->model_id, false, &ltarget);
+        int lhttp = 400;
+        if (tripi_lora_registry_resolve(
+                srv->lora_registry, tripi_auth_mode(&srv->auth), princ,
+                req_mod_raw, jadapters, &ltarget,
+                server_lora_known_model_cb, srv,
+                &lora_sel, &lhttp, err_msg, err_cap) != TRIPI_LORA_REG_OK ||
+            tripi_lora_registry_acquire(
+                srv->lora_registry, &lora_sel, &lora_lease,
+                &lhttp, err_msg, err_cap) != TRIPI_LORA_REG_OK) {
+            tripi_lora_registry_release(&lora_lease);
+            (void)tripi_server_models_release_lease(srv->models, &mlease);
+            if (err_status) *err_status = (lhttp >= 400) ? lhttp : 400;
+            return -1;
+        }
+    }
+
+    /* Apply model-scoped default_gp + Ollama request options + P2 unified compat parsing */
     TriPiGenParams gp = rt->default_gp;
     const char *custom_stops[16];
     int n_custom_stops = 0;
@@ -4398,6 +6107,7 @@ static int ollama_be_submit(void *user, const TriPiOllamaGenReq *oreq, TriPiOlla
         if (tripi_ollama_apply_options(oreq->joptions, rt->info.tmax, &gp,
                                        custom_stops, &n_custom_stops,
                                        err_msg, err_cap) != 0) {
+            tripi_lora_registry_release(&lora_lease);
             (void)tripi_server_models_release_lease(srv->models, &mlease);
             if (err_status) *err_status = 400;
             return -1;
@@ -4408,6 +6118,39 @@ static int ollama_be_submit(void *user, const TriPiOllamaGenReq *oreq, TriPiOlla
         }
     }
 
+    TriPiGenCompatResult compat_res;
+    TriPiGenCompatError  compat_err;
+    tripi_gen_compat_result_init(&compat_res);
+    memset(&compat_err, 0, sizeof(compat_err));
+    bool has_compat = false;
+    if (oj) {
+        if (tripi_gen_compat_parse_ollama(
+                oj, oreq->is_chat, &rt->info, &rt->default_gp,
+                (n_custom_stops > 0) ? custom_stops : NULL, n_custom_stops,
+                &compat_res, &compat_err) != 0) {
+            tripi_gen_compat_result_free(&compat_res);
+            tripi_lora_registry_release(&lora_lease);
+            (void)tripi_server_models_release_lease(srv->models, &mlease);
+            if (err_status) *err_status = (compat_err.http_status >= 400) ? compat_err.http_status : 400;
+            snprintf(err_msg, err_cap, "%s",
+                     compat_err.message[0] ? compat_err.message : "invalid Ollama generation options");
+            return -1;
+        }
+        has_compat = true;
+        gp = compat_res.gp;
+        if (compat_res.spec_bypassed ||
+            (compat_res.opts.constraint_strict && compat_res.opts.constraint_kind != TRIPI_CONSTRAINT_NONE)) {
+            TriPiGenCompatMetricObs cobs;
+            memset(&cobs, 0, sizeof(cobs));
+            cobs.spec_bypassed      = compat_res.spec_bypassed;
+            cobs.spec_bypass_reason = compat_res.spec_bypass_reason;
+            cobs.grammar_active     = (compat_res.opts.constraint_strict &&
+                                       compat_res.opts.constraint_kind != TRIPI_CONSTRAINT_NONE);
+            cobs.grammar_compile_ms = compat_res.grammar_compile_ms;
+            tripi_gen_compat_record_h3_metrics(srv->metrics, mguard, &cobs);
+        }
+    }
+
     TriPiMmPrepared mprep;
     memset(&mprep, 0, sizeof(mprep));
     char mm_err[256] = {0};
@@ -4415,6 +6158,8 @@ static int ollama_be_submit(void *user, const TriPiOllamaGenReq *oreq, TriPiOlla
     bool has_media = (!oreq->raw && oreq->jmsgs && tripi_mm_messages_have_media(oreq->jmsgs));
     if (has_media) {
         if (!rt->mm) {
+            tripi_gen_compat_result_free(&compat_res);
+            tripi_lora_registry_release(&lora_lease);
             (void)tripi_server_models_release_lease(srv->models, &mlease);
             if (err_status) *err_status = 400;
             snprintf(err_msg, err_cap, "vision input received, but selected model has no --mmproj projector");
@@ -4423,6 +6168,8 @@ static int ollama_be_submit(void *user, const TriPiOllamaGenReq *oreq, TriPiOlla
         MmPrepExclCtx mctx = { rt->mm, oreq->jmsgs, rt->info.H, &mprep, mm_err, sizeof(mm_err) };
         if (tripi_scheduler_run_exclusive(rt->sched, mm_prepare_excl_fn, &mctx) != 0) {
             tripi_mm_prepared_free(&mprep);
+            tripi_gen_compat_result_free(&compat_res);
+            tripi_lora_registry_release(&lora_lease);
             (void)tripi_server_models_release_lease(srv->models, &mlease);
             if (err_status) *err_status = 400;
             snprintf(err_msg, err_cap, "%s", mm_err[0] ? mm_err : "multimodal preprocessing failed");
@@ -4484,6 +6231,8 @@ static int ollama_be_submit(void *user, const TriPiOllamaGenReq *oreq, TriPiOlla
     if (prc_prep != 0) {
         tripi_prompt_prepared_free(&prep);
         tripi_mm_prepared_free(&mprep);
+        tripi_gen_compat_result_free(&compat_res);
+        tripi_lora_registry_release(&lora_lease);
         (void)tripi_server_models_release_lease(srv->models, &mlease);
         if (err_status) *err_status = 400;
         snprintf(err_msg, err_cap, "%s", perr[0] ? perr : "failed to prepare prompt");
@@ -4498,12 +6247,27 @@ static int ollama_be_submit(void *user, const TriPiOllamaGenReq *oreq, TriPiOlla
     tripi_prompt_apply_to_gen_params(&prep, &gp);
 
     TriPiReqOptions req_opts;
-    tripi_req_opts_init_default(&req_opts);
-    if (tripi_prompt_apply_to_req_opts(&prep, &req_opts) != 0 ||
-        (rt->adapter_digest[0] && tripi_req_opts_add_adapter(&req_opts, rt->adapter_digest, 1.0f) != 0)) {
+    if (has_compat) {
+        req_opts = compat_res.opts;
+        tripi_req_opts_init_default(&compat_res.opts);
+    } else {
+        tripi_req_opts_init_default(&req_opts);
+    }
+    tripi_gen_compat_result_free(&compat_res);
+
+    bool opts_ok = (tripi_prompt_apply_to_req_opts(&prep, &req_opts) == 0);
+    if (opts_ok) {
+        if (lora_sel.n_items > 0u) {
+            if (tripi_lora_selection_apply_req_opts(&lora_sel, &req_opts) != 0) opts_ok = false;
+        } else if (rt->adapter_digest[0]) {
+            if (tripi_req_opts_add_adapter(&req_opts, rt->adapter_digest, 1.0f) != 0) opts_ok = false;
+        }
+    }
+    if (!opts_ok) {
         tripi_req_opts_destroy(&req_opts);
         tripi_prompt_prepared_free(&prep);
         tripi_mm_prepared_free(&mprep);
+        tripi_lora_registry_release(&lora_lease);
         (void)tripi_server_models_release_lease(srv->models, &mlease);
         if (err_status) *err_status = 500;
         snprintf(err_msg, err_cap, "out of memory building request options");
@@ -4521,6 +6285,7 @@ static int ollama_be_submit(void *user, const TriPiOllamaGenReq *oreq, TriPiOlla
             tripi_req_opts_destroy(&req_opts);
             tripi_prompt_prepared_free(&prep);
             tripi_mm_prepared_free(&mprep);
+            tripi_lora_registry_release(&lora_lease);
             (void)tripi_server_models_release_lease(srv->models, &mlease);
             tripi_metrics_inc_queue_rejection(srv->metrics, TRIPI_METRICS_QREJECT_TENANT_LIMIT);
             tripi_server_models_note_queue_rejection(srv->models, mlease.entry_index, false);
@@ -4592,6 +6357,7 @@ static int ollama_be_submit(void *user, const TriPiOllamaGenReq *oreq, TriPiOlla
         }
         tripi_prompt_prepared_free(&prep);
         tripi_mm_prepared_free(&mprep);
+        tripi_lora_registry_release(&lora_lease);
         (void)tripi_server_models_release_lease(srv->models, &mlease);
         pthread_mutex_lock(&srv->stat_mu);
         srv->req_err++;
@@ -4613,12 +6379,14 @@ static int ollama_be_submit(void *user, const TriPiOllamaGenReq *oreq, TriPiOlla
         }
         tripi_prompt_prepared_free(&prep);
         tripi_mm_prepared_free(&mprep);
+        tripi_lora_registry_release(&lora_lease);
         (void)tripi_server_models_release_lease(srv->models, &mlease);
         if (err_status) *err_status = 500;
         snprintf(err_msg, err_cap, "out of memory");
         return -1;
     }
     h->lease               = mlease;
+    h->lora_lease          = lora_lease;
     h->rt                  = rt;
     h->entry_index         = mlease.entry_index;
     h->active_reg_id       = tripi_server_models_register_active_req(srv->models, sreq);
@@ -4890,8 +6658,10 @@ static void ollama_be_release(void *user, void *handle) {
                 h->model_id, h->lease.generation, h->keep_alive_ms,
                 &h->keep_alive_pol, NULL, NULL, 0u);
         }
-        /* Early client disconnect with active scheduler work: retain lease until done! */
-        if (tripi_server_models_detach_cancelled_op(
+        /* Early client disconnect with active scheduler work: retain lease until done!
+         * If S7 LoRA lease is active, wait synchronously before releasing lora_lease. */
+        if (!h->lora_lease.active &&
+            tripi_server_models_detach_cancelled_op(
                 srv->models, &h->lease, h->sreq, h->active_reg_id,
                 "client_disconnect", NULL, NULL) == 0) {
             free(h);
@@ -4904,6 +6674,7 @@ static void ollama_be_release(void *user, void *handle) {
         tripi_server_models_unregister_active_req(srv->models, h->active_reg_id);
     }
     if (h->sreq) tripi_sched_req_release(h->sreq);
+    tripi_lora_registry_release(&h->lora_lease);
     if (h->lease.active) {
         if (h->keep_alive_present) {
             if (h->rt) {
@@ -5354,6 +7125,1246 @@ static void route_recall_reindex(TriPiHttpConn *conn, const TriPiHttpReq *req, v
     handle_recall_reindex((ServerState *)ctx, conn, req);
 }
 
+/* ============================================================================
+ * P4 Standalone Endpoints: GET /props, GET /slots, POST /tokenize,
+ *                          POST /detokenize, POST /infill
+ * ============================================================================ */
+
+static void route_props(TriPiHttpConn *conn, const TriPiHttpReq *req, void *ctx) {
+    (void)req;
+    ServerState *srv = (ServerState *)ctx;
+    TriPiServerHealthSummary hs;
+    tripi_server_models_health_summary(srv->models, &hs);
+
+    TriPiPropsSnapshot snap;
+    tripi_fim_ctx_props_from_engine_info(
+        &hs.primary_info, NULL, &srv->factory_cfg.legacy_gp,
+        hs.has_primary ? hs.primary_model_id : "",
+        hs.has_primary ? hs.primary_model_id : "",
+        srv->factory_cfg.legacy_scfg.max_total_slots,
+        hs.primary_has_mm,
+        !hs.primary_is_image_gen,
+        false, false, &snap);
+
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, 1024u);
+    if (tripi_fim_ctx_format_props(&snap, &jb) != 0) {
+        tripi_jb_free(&jb);
+        (void)send_http_error(conn, 500, "Internal Server Error", "failed to format /props");
+        return;
+    }
+    (void)send_http_json(conn, 200, "OK", jb.buf, jb.len);
+    tripi_jb_free(&jb);
+}
+
+static void route_slots(TriPiHttpConn *conn, const TriPiHttpReq *req, void *ctx) {
+    (void)req;
+    ServerState *srv = (ServerState *)ctx;
+    ServerReqCtx *rctx = server_current_req_ctx(conn);
+    const TriPiAuthPrincipal *princ = (rctx && rctx->has_principal) ? &rctx->principal : NULL;
+
+    /* Non-forcing redacted operational slot snapshot (never leaks prompts/tenants/user data) */
+    TriPiServerHealthSummary hs;
+    tripi_server_models_health_summary(srv->models, &hs);
+
+    TriPiSlotSnapshot slots[16];
+    memset(slots, 0, sizeof(slots));
+    size_t n_slots = 0u;
+    int total_slots = srv->factory_cfg.legacy_scfg.max_total_slots;
+    if (total_slots < 1) total_slots = 1;
+    if (total_slots > 16) total_slots = 16;
+    if (hs.has_primary) {
+        int32_t eff_ctx = (hs.primary_info.effective_context_window > 0)
+                        ? hs.primary_info.effective_context_window : hs.primary_info.tmax;
+        TriPiSlotState st_val = tripi_lifecycle_is_draining(&srv->lifecycle)
+                              ? TRIPI_SLOT_STATE_DRAINING : TRIPI_SLOT_STATE_IDLE;
+        for (int i = 0; i < total_slots; i++) {
+            slots[i].slot_id = i;
+            slots[i].n_ctx   = eff_ctx;
+            slots[i].state   = (hs.total_active_leases > (uint32_t)i)
+                             ? TRIPI_SLOT_STATE_PROCESSING : st_val;
+            snprintf(slots[i].model_id, sizeof(slots[i].model_id), "%s", hs.primary_model_id);
+        }
+        n_slots = (size_t)total_slots;
+    }
+
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, 1024u);
+    int st = 200;
+    char err[256] = {0};
+    if (tripi_fim_ctx_handle_slots(tripi_auth_mode(&srv->auth), princ,
+                                   slots, n_slots, &jb, &st, err, sizeof(err)) != 0) {
+        tripi_jb_free(&jb);
+        (void)send_http_error(conn, st >= 400 ? st : 403, server_http_status_text(st),
+                              err[0] ? err : "slots access denied");
+        return;
+    }
+    (void)send_http_json(conn, 200, "OK", jb.buf, jb.len);
+    tripi_jb_free(&jb);
+}
+
+static void handle_tokenize_or_detokenize(ServerState *srv, TriPiHttpConn *conn,
+                                          const TriPiHttpReq *req, bool is_detokenize) {
+    const char *req_model = NULL;
+    char model_buf[128];
+    model_buf[0] = '\0';
+    if (req->body && req->body_len > 0u) {
+        TriPiJson *j = tripi_json_parse(req->body, req->body_len);
+        if (j && j->type == TRIPI_JSON_OBJECT) {
+            const TriPiJson *jm = tripi_json_get(j, "model");
+            const char *ms = NULL;
+            size_t mlen = 0u;
+            if (jm && jm->type != TRIPI_JSON_NULL && json_str_clean(jm, &ms, &mlen) &&
+                mlen > 0u && mlen < sizeof(model_buf)) {
+                memcpy(model_buf, ms, mlen + 1u);
+                req_model = model_buf;
+            }
+        }
+        tripi_json_free(j);
+    }
+
+    TriPiModelLease mlease;
+    memset(&mlease, 0, sizeof(mlease));
+    int mhttp = 500;
+    char merr[256] = {0};
+    if (tripi_server_models_resolve_and_acquire(
+            srv->models, req_model, TRIPI_SRV_OP_COMPLETION, false,
+            &mlease, &mhttp, merr, sizeof(merr)) != TRIPI_SRV_MODELS_OK) {
+        (void)send_http_error_ex(conn, mhttp, NULL, (mhttp == 503) ? 1 : 0, "model",
+                                 merr[0] ? merr : "model unavailable");
+        return;
+    }
+    TriPiModelRuntime *rt = tripi_server_models_lease_runtime(&mlease);
+    if (!rt || !rt->tok) {
+        (void)tripi_server_models_release_lease(srv->models, &mlease);
+        (void)send_http_error(conn, 503, "Service Unavailable", "model tokenizer unavailable");
+        return;
+    }
+
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, 512u);
+    int st = 200;
+    char err[256] = {0};
+    int rc = is_detokenize
+           ? tripi_fim_ctx_handle_detokenize(rt->tok, req->body, req->body_len, &jb, &st, err, sizeof(err))
+           : tripi_fim_ctx_handle_tokenize(rt->tok, req->body, req->body_len, &jb, &st, err, sizeof(err));
+    (void)tripi_server_models_release_lease(srv->models, &mlease);
+
+    if (rc != 0) {
+        tripi_jb_free(&jb);
+        (void)send_http_error(conn, st >= 400 ? st : 400, server_http_status_text(st),
+                              err[0] ? err : (is_detokenize ? "detokenize failed" : "tokenize failed"));
+        return;
+    }
+    (void)send_http_json(conn, 200, "OK", jb.buf, jb.len);
+    tripi_jb_free(&jb);
+}
+
+static void route_tokenize(TriPiHttpConn *conn, const TriPiHttpReq *req, void *ctx) {
+    handle_tokenize_or_detokenize((ServerState *)ctx, conn, req, false);
+}
+
+static void route_detokenize(TriPiHttpConn *conn, const TriPiHttpReq *req, void *ctx) {
+    handle_tokenize_or_detokenize((ServerState *)ctx, conn, req, true);
+}
+
+static void route_infill(TriPiHttpConn *conn, const TriPiHttpReq *req, void *ctx) {
+    ServerState *srv = (ServerState *)ctx;
+    ServerReqCtx *rctx = server_current_req_ctx(conn);
+    TriPiMetricsGuard *mguard = rctx ? &rctx->mguard : NULL;
+    if (mguard) tripi_metrics_guard_set_adapter(mguard, TRIPI_METRICS_API_OPENAI, "/infill");
+
+    TriPiJson *j = tripi_json_parse(req->body, req->body_len);
+    if (!j || j->type != TRIPI_JSON_OBJECT) {
+        tripi_json_free(j);
+        (void)send_http_error(conn, 400, "Bad Request", "invalid JSON request body");
+        return;
+    }
+
+    /* Validate stream explicitly: /infill is currently non-streaming only */
+    const TriPiJson *jstream = tripi_json_get(j, "stream");
+    if (jstream && jstream->type != TRIPI_JSON_NULL) {
+        if (jstream->type != TRIPI_JSON_BOOL) {
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "stream",
+                                        "stream must be a boolean");
+            return;
+        }
+        if (jstream->v.b) {
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "stream",
+                                        "streaming is not supported on /infill; omit stream or set stream=false");
+            return;
+        }
+    }
+
+    /* Strictly validate optional generation & sampler parameters BEFORE model/quota acquisition */
+    bool has_n_predict = false;
+    int32_t req_max_new = 0;
+    const TriPiJson *jnp = tripi_json_get(j, "n_predict");
+    if (jnp && jnp->type != TRIPI_JSON_NULL) {
+        if (jnp->type != TRIPI_JSON_NUMBER || !isfinite(jnp->v.num) ||
+            floor(jnp->v.num) != jnp->v.num || jnp->v.num < 1.0 || jnp->v.num > 1048576.0) {
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "n_predict",
+                                        "n_predict must be an integer in [1, 1048576]");
+            return;
+        }
+        has_n_predict = true;
+        req_max_new   = (int32_t)jnp->v.num;
+    }
+    const TriPiJson *jmt = tripi_json_get(j, "max_tokens");
+    if (jmt && jmt->type != TRIPI_JSON_NULL) {
+        if (jmt->type != TRIPI_JSON_NUMBER || !isfinite(jmt->v.num) ||
+            floor(jmt->v.num) != jmt->v.num || jmt->v.num < 1.0 || jmt->v.num > 1048576.0) {
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "max_tokens",
+                                        "max_tokens must be an integer in [1, 1048576]");
+            return;
+        }
+        if (!has_n_predict) {
+            has_n_predict = true;
+            req_max_new   = (int32_t)jmt->v.num;
+        }
+    }
+
+    bool has_temp = false;
+    float req_temp = 0.0f;
+    const TriPiJson *jtemp = tripi_json_get(j, "temperature");
+    if (jtemp && jtemp->type != TRIPI_JSON_NULL) {
+        if (jtemp->type != TRIPI_JSON_NUMBER || !isfinite(jtemp->v.num) || jtemp->v.num < 0.0 ||
+            !isfinite((float)jtemp->v.num)) {
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "temperature",
+                                        "temperature must be a finite number >= 0");
+            return;
+        }
+        has_temp = true;
+        req_temp = (float)jtemp->v.num;
+    }
+
+    bool has_topk = false;
+    int req_topk = 0;
+    const TriPiJson *jtk = tripi_json_get(j, "top_k");
+    if (jtk && jtk->type != TRIPI_JSON_NULL) {
+        if (jtk->type != TRIPI_JSON_NUMBER || !isfinite(jtk->v.num) ||
+            floor(jtk->v.num) != jtk->v.num || jtk->v.num < 0.0 || jtk->v.num > (double)INT32_MAX) {
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "top_k",
+                                        "top_k must be a non-negative integer");
+            return;
+        }
+        has_topk = true;
+        req_topk = (int)jtk->v.num;
+    }
+
+    bool has_topp = false;
+    float req_topp = 1.0f;
+    const TriPiJson *jtp = tripi_json_get(j, "top_p");
+    if (jtp && jtp->type != TRIPI_JSON_NULL) {
+        if (jtp->type != TRIPI_JSON_NUMBER || !isfinite(jtp->v.num) ||
+            jtp->v.num <= 0.0 || jtp->v.num > 1.0) {
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "top_p",
+                                        "top_p must be a finite number in (0.0, 1.0]");
+            return;
+        }
+        has_topp = true;
+        req_topp = (float)jtp->v.num;
+    }
+
+    bool has_rp = false;
+    float req_rp = 1.0f;
+    const TriPiJson *jrp = tripi_json_get(j, "repeat_penalty");
+    if (jrp && jrp->type != TRIPI_JSON_NULL) {
+        if (jrp->type != TRIPI_JSON_NUMBER || !isfinite(jrp->v.num) || jrp->v.num < 0.0 ||
+            !isfinite((float)jrp->v.num)) {
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "repeat_penalty",
+                                        "repeat_penalty must be a finite number >= 0");
+            return;
+        }
+        has_rp = true;
+        req_rp = (float)jrp->v.num;
+    }
+
+    bool has_seed = false;
+    uint64_t req_seed = 0ULL;
+    const TriPiJson *jseed = tripi_json_get(j, "seed");
+    if (jseed && jseed->type != TRIPI_JSON_NULL) {
+        if (jseed->type != TRIPI_JSON_NUMBER || !isfinite(jseed->v.num) ||
+            floor(jseed->v.num) != jseed->v.num || jseed->v.num < 0.0 ||
+            jseed->v.num > 9007199254740992.0) {
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "seed",
+                                        "seed must be a non-negative integer");
+            return;
+        }
+        has_seed = true;
+        req_seed = (uint64_t)jseed->v.num;
+    }
+
+    TriPiFimRequest fim_req;
+    tripi_fim_request_init(&fim_req);
+    int st = 400;
+    char err[256] = {0};
+    if (tripi_fim_from_infill_json(j, &fim_req, &st, err, sizeof(err)) != 0) {
+        tripi_fim_request_free(&fim_req);
+        tripi_json_free(j);
+        (void)send_http_error(conn, st >= 400 ? st : 400, server_http_status_text(st),
+                              err[0] ? err : "invalid /infill request");
+        return;
+    }
+
+    const char *req_model = NULL;
+    size_t req_model_len = 0u;
+    const TriPiJson *jm = tripi_json_get(j, "model");
+    if (jm && jm->type != TRIPI_JSON_NULL && !json_str_clean(jm, &req_model, &req_model_len)) {
+        tripi_fim_request_free(&fim_req);
+        tripi_json_free(j);
+        (void)send_http_error_param(conn, 400, "Bad Request", "model", "invalid model string");
+        return;
+    }
+
+    char eff_tenant[64];
+    int ten_status = 400;
+    char ten_err[192] = {0};
+    if (server_resolve_tenant_http(srv, conn, req, "", 0u, eff_tenant, sizeof(eff_tenant),
+                                   &ten_status, ten_err, sizeof(ten_err)) != 0) {
+        tripi_fim_request_free(&fim_req);
+        tripi_json_free(j);
+        (void)send_http_error(conn, ten_status, server_http_status_text(ten_status),
+                              ten_err[0] ? ten_err : "invalid tenant_id");
+        return;
+    }
+
+    TriPiModelLease mlease;
+    memset(&mlease, 0, sizeof(mlease));
+    int mhttp = 500;
+    if (tripi_server_models_resolve_and_acquire(
+            srv->models, (req_model && req_model[0]) ? req_model : NULL,
+            TRIPI_SRV_OP_COMPLETION, false, &mlease, &mhttp, err, sizeof(err)) != TRIPI_SRV_MODELS_OK) {
+        tripi_fim_request_free(&fim_req);
+        tripi_json_free(j);
+        (void)send_http_error_ex(conn, mhttp, NULL, (mhttp == 503) ? 1 : 0, "model",
+                                 err[0] ? err : "model unavailable");
+        return;
+    }
+    TriPiModelRuntime *rt = tripi_server_models_lease_runtime(&mlease);
+    if (!rt || !rt->eng || !rt->sched || !rt->tok) {
+        (void)tripi_server_models_release_lease(srv->models, &mlease);
+        tripi_fim_request_free(&fim_req);
+        tripi_json_free(j);
+        (void)send_http_error(conn, 503, "Service Unavailable", "model runtime not ready");
+        return;
+    }
+    if (mguard) tripi_metrics_guard_set_model(mguard, rt->model_id);
+
+    TriPiFimPolicy fpol;
+    if (tripi_fim_resolve_policy(rt->tok, rt->info.arch, tripi_engine_gguf(rt->eng),
+                                 &fpol, &st, err, sizeof(err)) != 0) {
+        (void)tripi_server_models_release_lease(srv->models, &mlease);
+        tripi_fim_request_free(&fim_req);
+        tripi_json_free(j);
+        (void)send_http_error(conn, st >= 400 ? st : 400, server_http_status_text(st),
+                              err[0] ? err : "model does not support FIM");
+        return;
+    }
+    fim_req.max_prompt_toks = (rt->info.tmax > 1) ? (rt->info.tmax - 1) : 0;
+    TriPiFimPrepared fim_prep;
+    memset(&fim_prep, 0, sizeof(fim_prep));
+    if (tripi_fim_build(rt->tok, &fpol, &fim_req, &fim_prep, &st, err, sizeof(err)) != 0) {
+        tripi_fim_prepared_free(&fim_prep);
+        (void)tripi_server_models_release_lease(srv->models, &mlease);
+        tripi_fim_request_free(&fim_req);
+        tripi_json_free(j);
+        (void)send_http_error(conn, st >= 400 ? st : 400, server_http_status_text(st),
+                              err[0] ? err : "failed to build FIM prompt");
+        return;
+    }
+
+    TriPiGenParams gp = rt->default_gp;
+    if (has_n_predict) {
+        int32_t cap = (rt->info.tmax > 0) ? rt->info.tmax : 4096;
+        gp.max_new = (req_max_new > cap) ? cap : req_max_new;
+    }
+    if (rt->info.tmax > 0 && fim_prep.n_prompt + gp.max_new > rt->info.tmax) {
+        int32_t avail = rt->info.tmax - fim_prep.n_prompt;
+        if (avail < 1) avail = 1;
+        gp.max_new = avail;
+    }
+    if (has_temp) gp.temperature    = req_temp;
+    if (has_topk) gp.top_k          = req_topk;
+    if (has_topp) gp.top_p          = req_topp;
+    if (has_rp)   gp.repeat_penalty = req_rp;
+    if (has_seed) gp.seed           = req_seed;
+
+    TriPiReqOptions req_opts;
+    tripi_req_opts_init_default(&req_opts);
+    for (size_t si = 0u; si < fim_prep.n_stops; si++) {
+        if (fim_prep.stop_ptrs[si] && fim_prep.stop_ptrs[si][0]) {
+            (void)tripi_req_opts_add_stop(&req_opts, fim_prep.stop_ptrs[si]);
+        }
+    }
+    if (rt->model_namespace[0]) (void)tripi_req_opts_set_model_namespace(&req_opts, rt->model_namespace);
+    if (rt->adapter_digest[0])  (void)tripi_req_opts_add_adapter(&req_opts, rt->adapter_digest, 1.0f);
+
+    if (rctx && rctx->has_principal) {
+        TriPiAuthQuotaResult qres;
+        uint64_t reserve = (uint64_t)fim_prep.n_prompt + (uint64_t)(gp.max_new > 0 ? gp.max_new : 0);
+        if (tripi_auth_quota_acquire_for_route(&srv->auth, TRIPI_AUTH_ROUTE_INFERENCE,
+                                               &rctx->principal, reserve,
+                                               &rctx->quota_lease, &qres) != TRIPI_AUTH_QUOTA_OK) {
+            tripi_req_opts_destroy(&req_opts);
+            tripi_fim_prepared_free(&fim_prep);
+            (void)tripi_server_models_release_lease(srv->models, &mlease);
+            tripi_fim_request_free(&fim_req);
+            tripi_json_free(j);
+            send_quota_denied_openai(conn, &qres);
+            return;
+        }
+    }
+
+    TriPiSchedSubmit sub;
+    memset(&sub, 0, sizeof(sub));
+    sub.prompt_ids = fim_prep.prompt_ids;
+    sub.n_prompt   = fim_prep.n_prompt;
+    sub.gp         = gp;
+    sub.opts       = &req_opts;
+    sub.tenant_id  = eff_tenant;
+
+    uint64_t t_enq_ns = tripi_metrics_now_mono_ns();
+    TriPiSchedSubmitStatus sub_st = TRIPI_SCHED_OK;
+    TriPiSchedReq *sreq = tripi_scheduler_submit_ex(rt->sched, &sub, &sub_st);
+    tripi_req_opts_destroy(&req_opts);
+    tripi_fim_prepared_free(&fim_prep);
+    tripi_fim_request_free(&fim_req);
+    tripi_json_free(j);
+
+    if (!sreq) {
+        int retry_after = 0;
+        TriPiMetricsQueueRejectReason qrej = TRIPI_METRICS_QREJECT_SHUTDOWN;
+        bool is_to = false;
+        const char *st_txt = NULL, *emsg = NULL;
+        int http_code = tripi_server_models_sched_submit_http_error(
+            sub_st, &retry_after, &qrej, &is_to, &st_txt, &emsg);
+        if (rctx && tripi_auth_quota_lease_is_active(&rctx->quota_lease)) {
+            (void)tripi_auth_quota_reconcile(&rctx->quota_lease, 0u, 0u);
+            (void)tripi_auth_quota_release(&rctx->quota_lease);
+        }
+        if (is_to) tripi_metrics_inc_queue_timeout(srv->metrics);
+        else       tripi_metrics_inc_queue_rejection(srv->metrics, qrej);
+        tripi_server_models_note_queue_rejection(srv->models, mlease.entry_index, is_to);
+        tripi_server_models_note_runtime_stats(srv->models, mlease.entry_index, rt, srv->metrics);
+        if (mguard) {
+            TriPiMetricsInferResult ir = {
+                .outcome = is_to ? TRIPI_METRICS_INFER_TIMEOUT : TRIPI_METRICS_INFER_REJECTED
+            };
+            (void)tripi_metrics_guard_on_infer_complete(mguard, &ir);
+        }
+        pthread_mutex_lock(&srv->stat_mu);
+        srv->req_err++;
+        pthread_mutex_unlock(&srv->stat_mu);
+        (void)tripi_server_models_release_lease(srv->models, &mlease);
+        (void)send_http_error_ex(conn, http_code, st_txt, retry_after, NULL,
+                                 emsg ? emsg : "scheduler unavailable for /infill");
+        return;
+    }
+
+    if (mguard) tripi_metrics_guard_on_enqueue_at_ns(mguard, t_enq_ns);
+
+    uint64_t active_reg_id = tripi_server_models_register_active_req(srv->models, sreq);
+    int32_t *gen_ids = NULL;
+    int n_gen = 0;
+    TriPiGenStats gst;
+    memset(&gst, 0, sizeof(gst));
+    int rc = tripi_sched_req_wait_done(sreq, &gen_ids, &n_gen, &gst);
+    bool was_to      = tripi_sched_req_was_timed_out(sreq);
+    bool was_canc    = tripi_sched_req_was_cancelled(sreq);
+    int cached_toks  = tripi_sched_req_cached_tokens(sreq);
+    tripi_server_models_unregister_active_req(srv->models, active_reg_id);
+    tripi_sched_req_release(sreq);
+
+    if (rctx && tripi_auth_quota_lease_is_active(&rctx->quota_lease)) {
+        (void)tripi_auth_quota_reconcile(&rctx->quota_lease,
+                                         gst.prompt_tokens > 0 ? (uint64_t)gst.prompt_tokens : 0u,
+                                         gst.generated_tokens > 0 ? (uint64_t)gst.generated_tokens : 0u);
+        (void)tripi_auth_quota_release(&rctx->quota_lease);
+    }
+
+    tripi_server_models_note_runtime_stats(srv->models, mlease.entry_index, rt, srv->metrics);
+    server_record_infer_complete_sync(mguard, t_enq_ns, rc == 0, was_canc, was_to, cached_toks, &gst);
+
+    if (rc != 0) {
+        free(gen_ids);
+        (void)tripi_server_models_release_lease(srv->models, &mlease);
+        pthread_mutex_lock(&srv->stat_mu);
+        srv->req_err++;
+        pthread_mutex_unlock(&srv->stat_mu);
+        if (was_to) {
+            (void)send_http_error(conn, 408, "Request Timeout", "infill request timed out");
+        } else if (was_canc) {
+            (void)send_http_error(conn, 503, "Service Unavailable", "infill request cancelled");
+        } else {
+            (void)send_http_error(conn, 500, "Internal Server Error", "infill generation failed");
+        }
+        return;
+    }
+
+    size_t text_len = 0u;
+    char *text = tripi_tok_decode(rt->tok, gen_ids, n_gen, true, &text_len);
+    free(gen_ids);
+    if (!text) { text = strdup(""); text_len = 0u; }
+
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, text_len + 256u);
+    const char *fr = gst.finish_reason[0] ? gst.finish_reason : "stop";
+    (void)tripi_fim_format_infill_response(
+        rt->model_id, text, text_len, gst.prompt_tokens, gst.generated_tokens,
+        strcmp(fr, "stop") == 0, strcmp(fr, "length") == 0, NULL, &jb);
+    free(text);
+    (void)tripi_server_models_release_lease(srv->models, &mlease);
+
+    pthread_mutex_lock(&srv->stat_mu);
+    srv->req_ok++;
+    if (gst.prompt_tokens > 0)    srv->prompt_toks_total += (uint64_t)gst.prompt_tokens;
+    if (gst.generated_tokens > 0) srv->gen_toks_total    += (uint64_t)gst.generated_tokens;
+    pthread_mutex_unlock(&srv->stat_mu);
+
+    if (mguard && jb.buf) tripi_metrics_guard_on_wire_chunk(mguard, jb.len);
+    (void)send_http_json(conn, 200, "OK", jb.buf ? jb.buf : "{}", jb.buf ? jb.len : 2u);
+    tripi_jb_free(&jb);
+}
+
+/* ============================================================================
+ * Shared P1 TriPiPromptExecOps Bridge + P5/P6 Responses + P7 Anthropic + P8 Gemini
+ * ============================================================================ */
+
+typedef struct {
+    ServerState        *srv;
+    TriPiModelLease     mlease;
+    TriPiModelRuntime  *rt;
+    TriPiLoraSelection  lora_sel;
+    TriPiLoraLease      lora_lease;
+    char                eff_tenant[64];
+    bool                acquire_quota; /* true for Responses; false for Anthropic/Gemini (own H2 auth) */
+} ServerProtocolLease;
+
+typedef struct {
+    ServerState        *srv;
+    TriPiModelRuntime  *rt;
+    size_t              entry_index;
+    TriPiSchedReq      *sreq;
+    uint64_t            active_reg_id;
+    ServerReqCtx       *rctx;
+    bool                owns_quota;
+    bool                done_reconciled;
+    uint64_t            t_enq_ns;
+} ServerPromptExecHandle;
+
+static int server_proto_acquire_model_lease(ServerState *srv,
+                                            const char *requested_model,
+                                            const char *tenant_opt,
+                                            bool acquire_quota,
+                                            TriPiPromptModelCtx *out_model,
+                                            TriPiGenParams *out_default_gp,
+                                            TriPiPromptPrefixCache **out_prefix_cache,
+                                            ServerProtocolLease **out_pl,
+                                            int *out_http_status,
+                                            char *err, size_t err_cap) {
+    if (out_pl) *out_pl = NULL;
+    if (!srv || !srv->models || !out_model) {
+        if (out_http_status) *out_http_status = 500;
+        snprintf(err, err_cap, "server model manager not initialized");
+        return -1;
+    }
+
+    ServerReqCtx *rctx = server_current_req_ctx(NULL);
+    const TriPiAuthPrincipal *princ = (rctx && rctx->has_principal) ? &rctx->principal : NULL;
+
+    char base_model_buf[128];
+    const char *base_sel = server_lora_extract_base_model(srv, requested_model, base_model_buf);
+    bool has_lora_req = (requested_model && strchr(requested_model, '+') != NULL &&
+                         srv->lora_registry != NULL);
+
+    ServerProtocolLease *pl = (ServerProtocolLease *)calloc(1u, sizeof(ServerProtocolLease));
+    if (!pl) {
+        if (out_http_status) *out_http_status = 500;
+        snprintf(err, err_cap, "out of memory");
+        return -1;
+    }
+    pl->srv           = srv;
+    pl->acquire_quota = acquire_quota;
+    snprintf(pl->eff_tenant, sizeof(pl->eff_tenant), "%s",
+             (tenant_opt && tenant_opt[0]) ? tenant_opt
+             : ((princ && princ->tenant_id[0]) ? princ->tenant_id : "default"));
+
+    int mhttp = 500;
+    if (tripi_server_models_resolve_and_acquire(
+            srv->models, (base_sel && base_sel[0]) ? base_sel : NULL,
+            TRIPI_SRV_OP_CHAT, false, &pl->mlease, &mhttp, err, err_cap) != TRIPI_SRV_MODELS_OK) {
+        free(pl);
+        if (out_http_status) *out_http_status = mhttp;
+        return -1;
+    }
+    pl->rt = tripi_server_models_lease_runtime(&pl->mlease);
+    if (!pl->rt || !pl->rt->eng || !pl->rt->sched || !pl->rt->tok) {
+        (void)tripi_server_models_release_lease(srv->models, &pl->mlease);
+        free(pl);
+        if (out_http_status) *out_http_status = 503;
+        snprintf(err, err_cap, "model runtime not ready");
+        return -1;
+    }
+
+    if (has_lora_req && srv->lora_registry) {
+        TriPiLoraBackendTarget ltarget;
+        tripi_lora_backend_target_from_info(&pl->rt->info, pl->rt->model_id, false, &ltarget);
+        int lhttp = 400;
+        if (tripi_lora_registry_resolve(
+                srv->lora_registry, tripi_auth_mode(&srv->auth), princ,
+                requested_model, NULL, &ltarget,
+                server_lora_known_model_cb, srv,
+                &pl->lora_sel, &lhttp, err, err_cap) != TRIPI_LORA_REG_OK ||
+            tripi_lora_registry_acquire(
+                srv->lora_registry, &pl->lora_sel, &pl->lora_lease,
+                &lhttp, err, err_cap) != TRIPI_LORA_REG_OK) {
+            tripi_lora_registry_release(&pl->lora_lease);
+            (void)tripi_server_models_release_lease(srv->models, &pl->mlease);
+            free(pl);
+            if (out_http_status) *out_http_status = (lhttp >= 400) ? lhttp : 400;
+            return -1;
+        }
+    }
+
+    server_fill_prompt_model_ctx(pl->rt, out_model);
+    out_model->lease_ctx = pl;
+    if (out_default_gp)   *out_default_gp   = pl->rt->default_gp;
+    if (out_prefix_cache) *out_prefix_cache = &pl->rt->prefix_cache;
+    if (rctx) tripi_metrics_guard_set_model(&rctx->mguard, pl->rt->model_id);
+    if (out_pl) *out_pl = pl;
+    return 0;
+}
+
+static void server_proto_release_model_lease(ServerProtocolLease *pl) {
+    if (!pl) return;
+    tripi_lora_registry_release(&pl->lora_lease);
+    if (pl->srv && pl->srv->models && pl->mlease.active) {
+        (void)tripi_server_models_release_lease(pl->srv->models, &pl->mlease);
+    }
+    free(pl);
+}
+
+static int server_pexec_submit(void *user, const TriPiPromptExecSubmitParams *params,
+                               void **out_backend_handle, char *err, size_t err_cap) {
+    ServerState *srv = (ServerState *)user;
+    if (!srv || !params || !params->model || !params->prep || !params->gp || !out_backend_handle) {
+        snprintf(err, err_cap, "invalid execution submit parameters");
+        return -1;
+    }
+    *out_backend_handle = NULL;
+    ServerProtocolLease *pl = (ServerProtocolLease *)params->model->lease_ctx;
+    if (!pl || !pl->rt || !pl->rt->sched) {
+        snprintf(err, err_cap, "missing active model lease for protocol execution");
+        return -1;
+    }
+
+    TriPiReqOptions eff_opts;
+    tripi_req_opts_init_default(&eff_opts);
+    if (params->opts && tripi_req_opts_clone(params->opts, &eff_opts) != 0) {
+        snprintf(err, err_cap, "out of memory cloning request options");
+        return -1;
+    }
+    if (pl->lora_sel.n_items > 0u) {
+        if (tripi_lora_selection_apply_req_opts(&pl->lora_sel, &eff_opts) != 0) {
+            tripi_req_opts_destroy(&eff_opts);
+            snprintf(err, err_cap, "out of memory applying LoRA options");
+            return -1;
+        }
+    } else if (pl->rt->adapter_digest[0] && eff_opts.n_adapters == 0u) {
+        (void)tripi_req_opts_add_adapter(&eff_opts, pl->rt->adapter_digest, 1.0f);
+    }
+
+    ServerReqCtx *rctx = server_current_req_ctx(NULL);
+    bool owns_quota = false;
+    if (pl->acquire_quota && rctx && rctx->has_principal &&
+        !tripi_auth_quota_lease_is_active(&rctx->quota_lease)) {
+        TriPiAuthQuotaResult qres;
+        uint64_t reserve = (uint64_t)(params->prep->n_prompt > 0 ? params->prep->n_prompt : 0) +
+                           (uint64_t)(params->gp->max_new > 0 ? params->gp->max_new : 0);
+        if (tripi_auth_quota_acquire_for_route(&srv->auth, TRIPI_AUTH_ROUTE_INFERENCE,
+                                               &rctx->principal, reserve,
+                                               &rctx->quota_lease, &qres) != TRIPI_AUTH_QUOTA_OK) {
+            tripi_req_opts_destroy(&eff_opts);
+            snprintf(err, err_cap, "%s", qres.message[0] ? qres.message : "tenant quota exceeded");
+            return -1;
+        }
+        owns_quota = true;
+    }
+
+    TriPiSchedSubmit sub;
+    memset(&sub, 0, sizeof(sub));
+    sub.prompt_ids           = params->prep->prompt_ids;
+    sub.prompt_embeds        = params->prep->prompt_embeds;
+    sub.n_prompt             = params->prep->n_prompt;
+    sub.prefix_len           = params->prep->prefix_len;
+    sub.save_turn_checkpoint = (!params->prep->has_media && params->prep->prefix_len >= 16);
+    sub.stream               = params->stream;
+    sub.gp                   = *params->gp;
+    sub.opts                 = &eff_opts;
+    sub.literal_hint_ids     = params->prep->literal_hint_ids;
+    sub.literal_hint_len     = params->prep->literal_hint_len;
+    sub.tenant_id            = pl->eff_tenant;
+    tripi_prompt_fill_prefix_identity(params->prep, &sub.prefix_id);
+    if (params->prep->has_media) {
+        snprintf(sub.prefix_id.media_digest, sizeof(sub.prefix_id.media_digest), "%s",
+                 params->prep->media_digest);
+    }
+
+    uint64_t t_enq_ns = tripi_metrics_now_mono_ns();
+    if (rctx) tripi_metrics_guard_on_enqueue_at_ns(&rctx->mguard, t_enq_ns);
+
+    TriPiSchedSubmitStatus sub_st = TRIPI_SCHED_OK;
+    TriPiSchedReq *sreq = tripi_scheduler_submit_ex(pl->rt->sched, &sub, &sub_st);
+    tripi_req_opts_destroy(&eff_opts);
+
+    if (!sreq) {
+        if (owns_quota && rctx && tripi_auth_quota_lease_is_active(&rctx->quota_lease)) {
+            (void)tripi_auth_quota_reconcile(&rctx->quota_lease, 0u, 0u);
+            (void)tripi_auth_quota_release(&rctx->quota_lease);
+        }
+        int retry_after = 0;
+        TriPiMetricsQueueRejectReason qrej = TRIPI_METRICS_QREJECT_SHUTDOWN;
+        bool is_to = false;
+        const char *st_txt = NULL, *emsg = NULL;
+        (void)tripi_server_models_sched_submit_http_error(sub_st, &retry_after, &qrej,
+                                                          &is_to, &st_txt, &emsg);
+        snprintf(err, err_cap, "%s", emsg ? emsg : "scheduler rejected request");
+        return -1;
+    }
+
+    ServerPromptExecHandle *eh = (ServerPromptExecHandle *)calloc(1u, sizeof(ServerPromptExecHandle));
+    if (!eh) {
+        tripi_sched_req_cancel(sreq, "oom");
+        (void)tripi_sched_req_wait_done(sreq, NULL, NULL, NULL);
+        tripi_sched_req_release(sreq);
+        if (owns_quota && rctx && tripi_auth_quota_lease_is_active(&rctx->quota_lease)) {
+            (void)tripi_auth_quota_reconcile(&rctx->quota_lease, 0u, 0u);
+            (void)tripi_auth_quota_release(&rctx->quota_lease);
+        }
+        snprintf(err, err_cap, "out of memory");
+        return -1;
+    }
+    eh->srv           = srv;
+    eh->rt            = pl->rt;
+    eh->entry_index   = pl->mlease.entry_index;
+    eh->sreq          = sreq;
+    eh->active_reg_id = tripi_server_models_register_active_req(srv->models, sreq);
+    eh->rctx          = rctx;
+    eh->owns_quota    = owns_quota;
+    eh->t_enq_ns      = t_enq_ns;
+    *out_backend_handle = eh;
+    return 0;
+}
+
+static int server_pexec_wake_fd(void *user, void *handle) {
+    (void)user;
+    ServerPromptExecHandle *eh = (ServerPromptExecHandle *)handle;
+    return (eh && eh->sreq) ? tripi_sched_req_wake_fd(eh->sreq) : -1;
+}
+
+static int server_pexec_drain_raw(void *user, void *handle, TriPiSseChunkCb cb, void *cb_user) {
+    (void)user;
+    ServerPromptExecHandle *eh = (ServerPromptExecHandle *)handle;
+    return (eh && eh->sreq) ? tripi_sched_req_drain_chunks(eh->sreq, cb, cb_user) : -1;
+}
+
+static bool server_pexec_is_done(void *user, void *handle) {
+    (void)user;
+    ServerPromptExecHandle *eh = (ServerPromptExecHandle *)handle;
+    return !eh || !eh->sreq || tripi_sched_req_is_done(eh->sreq);
+}
+
+static bool server_pexec_was_cancelled(void *user, void *handle) {
+    (void)user;
+    ServerPromptExecHandle *eh = (ServerPromptExecHandle *)handle;
+    return eh && eh->sreq && tripi_sched_req_was_cancelled(eh->sreq);
+}
+
+static void server_pexec_cancel(void *user, void *handle, const char *reason) {
+    (void)user;
+    ServerPromptExecHandle *eh = (ServerPromptExecHandle *)handle;
+    if (eh && eh->sreq) tripi_sched_req_cancel(eh->sreq, reason);
+}
+
+static int server_pexec_wait_done(void *user, void *handle, TriPiPromptExecWaitOut *out) {
+    (void)user;
+    ServerPromptExecHandle *eh = (ServerPromptExecHandle *)handle;
+    if (!eh || !eh->sreq || !out) return -1;
+    memset(out, 0, sizeof(*out));
+
+    int32_t *gids = NULL;
+    int n_gids = 0;
+    int rc = tripi_sched_req_wait_done(eh->sreq, &gids, &n_gids, &out->gen_stats);
+    bool was_canc = tripi_sched_req_was_cancelled(eh->sreq);
+    bool was_to   = tripi_sched_req_was_timed_out(eh->sreq);
+    int  cached   = tripi_sched_req_cached_tokens(eh->sreq);
+
+    out->prompt_tokens     = out->gen_stats.prompt_tokens;
+    out->cached_tokens     = cached;
+    out->completion_tokens = out->gen_stats.generated_tokens;
+    out->prefix_hit        = tripi_sched_req_was_prefix_hit(eh->sreq);
+    out->cancelled         = was_canc || rc == -ECANCELED;
+    snprintf(out->finish_reason, sizeof(out->finish_reason), "%s",
+             out->gen_stats.finish_reason[0] ? out->gen_stats.finish_reason
+             : (out->cancelled ? "cancelled" : "stop"));
+
+    if (rc == 0 && eh->rt && eh->rt->tok) {
+        size_t tlen = 0u;
+        char *txt = tripi_tok_decode(eh->rt->tok, gids, n_gids, true, &tlen);
+        out->raw_text     = txt ? txt : strdup("");
+        out->raw_text_len = txt ? tlen : 0u;
+    }
+    free(gids);
+
+    if (!eh->done_reconciled) {
+        eh->done_reconciled = true;
+        if (eh->owns_quota && eh->rctx && tripi_auth_quota_lease_is_active(&eh->rctx->quota_lease)) {
+            (void)tripi_auth_quota_reconcile(&eh->rctx->quota_lease,
+                                             out->prompt_tokens > 0 ? (uint64_t)out->prompt_tokens : 0u,
+                                             out->completion_tokens > 0 ? (uint64_t)out->completion_tokens : 0u);
+            (void)tripi_auth_quota_release(&eh->rctx->quota_lease);
+        }
+        if (eh->srv && eh->rt) {
+            tripi_server_models_note_runtime_stats(eh->srv->models, eh->entry_index, eh->rt, eh->srv->metrics);
+        }
+        server_record_infer_complete_sync(eh->rctx ? &eh->rctx->mguard : NULL,
+                                          eh->t_enq_ns, rc == 0, out->cancelled, was_to,
+                                          cached, &out->gen_stats);
+        if (eh->srv) {
+            pthread_mutex_lock(&eh->srv->stat_mu);
+            if (rc == 0) {
+                eh->srv->req_ok++;
+                eh->srv->prompt_toks_total += (uint64_t)(out->prompt_tokens > 0 ? out->prompt_tokens : 0);
+                eh->srv->gen_toks_total    += (uint64_t)(out->completion_tokens > 0 ? out->completion_tokens : 0);
+                eh->srv->sum_pp_tps        += out->gen_stats.pp_tps;
+                eh->srv->sum_dec_tps       += out->gen_stats.decode_tps;
+                eh->srv->infer_runs++;
+            } else {
+                eh->srv->req_err++;
+            }
+            pthread_mutex_unlock(&eh->srv->stat_mu);
+        }
+    }
+    return rc;
+}
+
+static void server_pexec_release(void *user, void *handle) {
+    (void)user;
+    ServerPromptExecHandle *eh = (ServerPromptExecHandle *)handle;
+    if (!eh) return;
+    if (eh->sreq && !tripi_sched_req_is_done(eh->sreq)) {
+        tripi_sched_req_cancel(eh->sreq, "release");
+        (void)tripi_sched_req_wait_done(eh->sreq, NULL, NULL, NULL);
+    }
+    if (!eh->done_reconciled && eh->owns_quota && eh->rctx &&
+        tripi_auth_quota_lease_is_active(&eh->rctx->quota_lease)) {
+        (void)tripi_auth_quota_reconcile(&eh->rctx->quota_lease, 0u, 0u);
+        (void)tripi_auth_quota_release(&eh->rctx->quota_lease);
+    }
+    if (eh->active_reg_id && eh->srv && eh->srv->models) {
+        tripi_server_models_unregister_active_req(eh->srv->models, eh->active_reg_id);
+    }
+    if (eh->sreq) tripi_sched_req_release(eh->sreq);
+    free(eh);
+}
+
+static const TriPiPromptExecOps k_server_prompt_exec_ops = {
+    .submit        = server_pexec_submit,
+    .wake_fd       = server_pexec_wake_fd,
+    .drain_raw     = server_pexec_drain_raw,
+    .is_done       = server_pexec_is_done,
+    .was_cancelled = server_pexec_was_cancelled,
+    .cancel        = server_pexec_cancel,
+    .wait_done     = server_pexec_wait_done,
+    .release       = server_pexec_release,
+};
+
+/* ---- P5 + P6 Responses Backend Hooks ---- */
+
+static int responses_be_resolve_model(void *user,
+                                      const char *requested_model,
+                                      const char *tenant_id,
+                                      TriPiPromptModelCtx *out_model,
+                                      char out_config_digest[TRIPI_SHA256_HEX],
+                                      TriPiGenParams *out_default_gp,
+                                      TriPiPromptPrefixCache **out_prefix_cache,
+                                      void **out_lease,
+                                      int *out_http_status,
+                                      char *err, size_t err_cap) {
+    ServerState *srv = (ServerState *)user;
+    ServerProtocolLease *pl = NULL;
+    if (server_proto_acquire_model_lease(srv, requested_model, tenant_id, true,
+                                         out_model, out_default_gp, out_prefix_cache,
+                                         &pl, out_http_status, err, err_cap) != 0) {
+        return -1;
+    }
+    if (out_config_digest) {
+        const char *extra = (pl->lora_sel.n_items > 0u)
+                          ? pl->lora_sel.adapter_scale_digest
+                          : (pl->rt->adapter_digest[0] ? pl->rt->adapter_digest : NULL);
+        (void)tripi_responses_compute_config_digest(out_model, extra, out_config_digest);
+    }
+    if (out_lease) *out_lease = pl;
+    return 0;
+}
+
+static void responses_be_release_model(void *user, void *lease) {
+    (void)user;
+    server_proto_release_model_lease((ServerProtocolLease *)lease);
+}
+
+static int responses_be_resolve_tenant(void *user,
+                                       TriPiHttpConn *conn,
+                                       const TriPiHttpReq *req,
+                                       char out_tenant[TRIPI_RESP_STORE_TENANT_MAX_LEN + 1u],
+                                       int *out_http_status,
+                                       char *err, size_t err_cap) {
+    ServerState *srv = (ServerState *)user;
+    return server_resolve_tenant_http(srv, conn, req, "", 0u,
+                                      out_tenant, TRIPI_RESP_STORE_TENANT_MAX_LEN + 1u,
+                                      out_http_status, err, err_cap);
+}
+
+/* ---- P7 Anthropic Messages Backend Hooks ---- */
+
+static int anthropic_be_resolve_model(void *user,
+                                      const char *requested_model,
+                                      TriPiPromptModelCtx *out_model,
+                                      TriPiGenParams *out_default_gp,
+                                      TriPiAnthropicError *out_err) {
+    ServerState *srv = (ServerState *)user;
+    int st = 404;
+    char err[256] = {0};
+    ServerProtocolLease *pl = NULL;
+    if (server_proto_acquire_model_lease(srv, requested_model, NULL, false,
+                                         out_model, out_default_gp, NULL,
+                                         &pl, &st, err, sizeof(err)) != 0) {
+        tripi_anthropic_set_error(out_err, st, tripi_anthropic_error_type_for_status(st),
+                                  "%s", err[0] ? err : "model unavailable");
+        return -1;
+    }
+    return 0;
+}
+
+static void anthropic_be_release_model(void *user, TriPiPromptModelCtx *model) {
+    (void)user;
+    if (model && model->lease_ctx) {
+        server_proto_release_model_lease((ServerProtocolLease *)model->lease_ctx);
+        model->lease_ctx = NULL;
+    }
+}
+
+static int anthropic_be_header_hook(const TriPiHttpReq *req,
+                                    TriPiAnthropicHeaders *out_hdrs,
+                                    void *user) {
+    (void)user;
+    TriPiAnthropicError err;
+    memset(&err, 0, sizeof(err));
+    return tripi_anthropic_headers_from_http_req(req, TRIPI_ANTHROPIC_VERSION_PINNED, NULL,
+                                                 out_hdrs, &err);
+}
+
+static uint64_t server_proto_next_req_seq(void *user) {
+    ServerState *srv = (ServerState *)user;
+    if (!srv) return 1u;
+    pthread_mutex_lock(&srv->stat_mu);
+    uint64_t s = ++srv->req_seq;
+    pthread_mutex_unlock(&srv->stat_mu);
+    return s;
+}
+
+/* ---- P8 Gemini v1beta Backend Hooks ---- */
+
+static int gemini_be_resolve_model(void *user,
+                                   const char *requested_model,
+                                   TriPiPromptModelCtx *out_model,
+                                   TriPiGenParams *out_default_gp,
+                                   TriPiGeminiError *out_err) {
+    ServerState *srv = (ServerState *)user;
+    int st = 404;
+    char err[256] = {0};
+    ServerProtocolLease *pl = NULL;
+    if (server_proto_acquire_model_lease(srv, requested_model, NULL, false,
+                                         out_model, out_default_gp, NULL,
+                                         &pl, &st, err, sizeof(err)) != 0) {
+        tripi_gemini_set_error(out_err, st, tripi_gemini_status_for_http(st),
+                               "%s", err[0] ? err : "model unavailable");
+        return -1;
+    }
+    return 0;
+}
+
+static void gemini_be_release_model(void *user, TriPiPromptModelCtx *model) {
+    (void)user;
+    if (model && model->lease_ctx) {
+        server_proto_release_model_lease((ServerProtocolLease *)model->lease_ctx);
+        model->lease_ctx = NULL;
+    }
+}
+
+/* ============================================================================
+ * H6 Opt-In Native TLS Accept & TriPiTransportOps Pump Loop
+ * (Invoked ONLY when --tls-cert + --tls-key are configured; plaintext default
+ *  continues to use tripi_lifecycle_serve_loop() untouched!)
+ * ============================================================================ */
+
+typedef struct {
+    ServerState             *srv;
+    int                      sp_fd;
+    TriPiLifecycleServeOpts  opts;
+} ServerTlsRouterThreadArgs;
+
+static void *server_tls_router_thread(void *arg) {
+    ServerTlsRouterThreadArgs *a = (ServerTlsRouterThreadArgs *)arg;
+    if (!a || !a->srv) return NULL;
+    if (a->opts.worker_pin_fn) a->opts.worker_pin_fn();
+
+    TriPiHttpConn conn;
+    if (tripi_http_conn_init(&conn, &a->srv->router.tp, &a->srv->router.limits, a->sp_fd) == 0) {
+        tripi_http_conn_set_idle_stop_fd(&conn, tripi_lifecycle_idle_wake_fd(&a->srv->lifecycle));
+        tripi_http_conn_set_allow_keep_alive(&conn, a->opts.allow_keep_alive);
+        if (a->srv->router.server_cfg_set) {
+            tripi_http_conn_set_server_config(&conn, &a->srv->router.server_cfg);
+        }
+        (void)tripi_http_conn_serve(&a->srv->router, &conn);
+        tripi_http_conn_destroy(&conn);
+    }
+    shutdown(a->sp_fd, SHUT_RDWR);
+    close(a->sp_fd);
+    return NULL;
+}
+
+typedef struct {
+    ServerState             *srv;
+    int                      cfd;
+    TriPiConnHandle          handle;
+    TriPiLifecycleServeOpts  opts;
+} ServerTlsWorkerArgs;
+
+static void *server_tls_worker_thread(void *arg) {
+    ServerTlsWorkerArgs *w = (ServerTlsWorkerArgs *)arg;
+    ServerState *srv = w->srv;
+    int cfd = w->cfd;
+    TriPiConnHandle handle = w->handle;
+    TriPiLifecycleServeOpts opts = w->opts;
+    free(w);
+
+    if (opts.worker_pin_fn) opts.worker_pin_fn();
+    (void)tripi_lifecycle_conn_set_active(&srv->lifecycle, handle, true);
+
+    TriPiTlsConn *tconn = NULL;
+    char terr[256] = {0};
+    if (tripi_tls_accept(srv->tls_ctx, cfd, /*owns_fd=*/false, 0u,
+                         &srv->lifecycle.forced_cancel_flag,
+                         tripi_lifecycle_cancel_wake_fd(&srv->lifecycle),
+                         &tconn, terr, sizeof(terr)) != TRIPI_TLS_OK || !tconn) {
+        tripi_lifecycle_conn_close_and_unregister(&srv->lifecycle, handle);
+        return NULL;
+    }
+
+    TriPiTransport tp;
+    memset(&tp, 0, sizeof(tp));
+    if (tripi_transport_init_tls(&tp, tconn, /*owns_conn=*/true) != 0) {
+        tripi_tls_conn_destroy(tconn);
+        tripi_lifecycle_conn_close_and_unregister(&srv->lifecycle, handle);
+        return NULL;
+    }
+
+    int sp[2] = { -1, -1 };
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) != 0) {
+        (void)tripi_transport_shutdown(&tp, 1000);
+        tripi_transport_destroy(&tp);
+        tripi_lifecycle_conn_close_and_unregister(&srv->lifecycle, handle);
+        return NULL;
+    }
+
+    ServerTlsRouterThreadArgs rargs;
+    rargs.srv   = srv;
+    rargs.sp_fd = sp[1];
+    rargs.opts  = opts;
+    pthread_t rthr;
+    if (pthread_create(&rthr, NULL, server_tls_router_thread, &rargs) != 0) {
+        close(sp[0]);
+        close(sp[1]);
+        (void)tripi_transport_shutdown(&tp, 1000);
+        tripi_transport_destroy(&tp);
+        tripi_lifecycle_conn_close_and_unregister(&srv->lifecycle, handle);
+        return NULL;
+    }
+
+    /* Non-buffering bidirectional byte pump via TriPiTransportOps (preserves SSE/NDJSON latency) */
+    uint8_t buf[16384];
+    bool tls_eof = false;
+    bool app_eof = false;
+    int tls_fd   = tripi_transport_fd(&tp);
+    int stop_efd = tripi_lifecycle_cancel_wake_fd(&srv->lifecycle);
+
+    while (!app_eof && !tripi_lifecycle_forced_cancel_triggered(&srv->lifecycle)) {
+        /* Drain any buffered TLS record bytes immediately (SSL_pending() aware!) */
+        if (!tls_eof && tripi_transport_pending(&tp) > 0u) {
+            TriPiTransportIoStatus st = TRIPI_TP_IO_OK;
+            ssize_t nr = tripi_transport_read(&tp, buf, sizeof(buf), 100, &st);
+            if (nr > 0) {
+                size_t off = 0u;
+                while (off < (size_t)nr) {
+                    ssize_t nw = send(sp[0], buf + off, (size_t)nr - off, MSG_NOSIGNAL);
+                    if (nw > 0) { off += (size_t)nw; }
+                    else if (nw < 0 && errno == EINTR) { continue; }
+                    else { app_eof = true; break; }
+                }
+                continue;
+            }
+            if (st == TRIPI_TP_IO_EOF || st == TRIPI_TP_IO_ERROR || st == TRIPI_TP_IO_SHUTDOWN) {
+                tls_eof = true;
+                shutdown(sp[0], SHUT_WR);
+            }
+        }
+
+        struct pollfd pfds[3];
+        int nfds = 0;
+        int idx_tls = -1, idx_app = -1, idx_stop = -1;
+        if (!tls_eof && tls_fd >= 0) {
+            idx_tls = nfds;
+            pfds[nfds].fd      = tls_fd;
+            pfds[nfds].events  = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        idx_app = nfds;
+        pfds[nfds].fd      = sp[0];
+        pfds[nfds].events  = POLLIN;
+        pfds[nfds].revents = 0;
+        nfds++;
+        if (stop_efd >= 0) {
+            idx_stop = nfds;
+            pfds[nfds].fd      = stop_efd;
+            pfds[nfds].events  = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+
+        int pr = poll(pfds, (nfds_t)nfds, 100);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (idx_stop >= 0 && (pfds[idx_stop].revents & POLLIN)) {
+            break;
+        }
+        if (idx_tls >= 0 && (pfds[idx_tls].revents & (POLLIN | POLLERR | POLLHUP))) {
+            TriPiTransportIoStatus st = TRIPI_TP_IO_OK;
+            ssize_t nr = tripi_transport_read(&tp, buf, sizeof(buf), 100, &st);
+            if (nr > 0) {
+                size_t off = 0u;
+                while (off < (size_t)nr) {
+                    ssize_t nw = send(sp[0], buf + off, (size_t)nr - off, MSG_NOSIGNAL);
+                    if (nw > 0) { off += (size_t)nw; }
+                    else if (nw < 0 && errno == EINTR) { continue; }
+                    else { app_eof = true; break; }
+                }
+            } else if (st == TRIPI_TP_IO_EOF || st == TRIPI_TP_IO_ERROR || st == TRIPI_TP_IO_SHUTDOWN) {
+                tls_eof = true;
+                shutdown(sp[0], SHUT_WR);
+            }
+        }
+        if (idx_app >= 0 && (pfds[idx_app].revents & (POLLIN | POLLERR | POLLHUP))) {
+            ssize_t nr = recv(sp[0], buf, sizeof(buf), 0);
+            if (nr > 0) {
+                TriPiTransportIoStatus st = TRIPI_TP_IO_OK;
+                if (tripi_transport_write_all(&tp, buf, (size_t)nr, 15000, &st) != 0) {
+                    app_eof = true;
+                    break;
+                }
+            } else if (nr == 0 || (nr < 0 && errno != EINTR && errno != EAGAIN)) {
+                app_eof = true;
+                break;
+            }
+        }
+    }
+
+    shutdown(sp[0], SHUT_RDWR);
+    close(sp[0]);
+    (void)pthread_join(rthr, NULL);
+    (void)tripi_transport_shutdown(&tp, 2000);
+    tripi_transport_destroy(&tp);
+    tripi_lifecycle_conn_close_and_unregister(&srv->lifecycle, handle);
+    return NULL;
+}
+
+static void server_tls_serve_loop(ServerState *srv, int listen_fd,
+                                  const TriPiLifecycleServeOpts *opts) {
+    if (!srv || !srv->tls_ctx || listen_fd < 0) return;
+    int poll_ms = (opts && opts->poll_interval_ms > 0) ? opts->poll_interval_ms : 200;
+    int sig_fd  = tripi_lifecycle_signal_wake_fd(&srv->lifecycle);
+
+    while (!tripi_lifecycle_shutdown_signaled(&srv->lifecycle) &&
+           !tripi_lifecycle_is_stopping(&srv->lifecycle)) {
+        (void)tripi_lifecycle_reap_workers(&srv->lifecycle);
+
+        struct pollfd pfds[2];
+        int nfds = 0;
+        pfds[nfds].fd      = listen_fd;
+        pfds[nfds].events  = POLLIN;
+        pfds[nfds].revents = 0;
+        nfds++;
+        if (sig_fd >= 0) {
+            pfds[nfds].fd      = sig_fd;
+            pfds[nfds].events  = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+
+        int pr = poll(pfds, (nfds_t)nfds, poll_ms);
+        if (pr <= 0) continue;
+        if (nfds > 1 && (pfds[1].revents & POLLIN)) {
+            tripi_lifecycle_drain_signal_pipe(&srv->lifecycle);
+            break;
+        }
+        if (!(pfds[0].revents & POLLIN)) continue;
+
+        int cfd = accept(listen_fd, NULL, NULL);
+        if (cfd < 0) continue;
+        int one = 1;
+        (void)setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+        TriPiConnHandle handle;
+        if (tripi_lifecycle_conn_register(&srv->lifecycle, cfd, true, &handle) != 0) {
+            close(cfd);
+            continue;
+        }
+        ServerTlsWorkerArgs *w = (ServerTlsWorkerArgs *)calloc(1u, sizeof(ServerTlsWorkerArgs));
+        if (!w) {
+            tripi_lifecycle_conn_abort_register(&srv->lifecycle, handle);
+            close(cfd);
+            continue;
+        }
+        w->srv    = srv;
+        w->cfd    = cfd;
+        w->handle = handle;
+        if (opts) w->opts = *opts;
+
+        pthread_t thr;
+        if (pthread_create(&thr, NULL, server_tls_worker_thread, w) != 0) {
+            free(w);
+            tripi_lifecycle_conn_abort_register(&srv->lifecycle, handle);
+            close(cfd);
+            continue;
+        }
+        tripi_lifecycle_conn_set_thread(&srv->lifecycle, handle, thr);
+    }
+    (void)tripi_lifecycle_reap_workers(&srv->lifecycle);
+}
+
 static int server_init_router(ServerState *srv) {
     /* Pass api_key=NULL to transport: H2 pre-body server_http_authz_cb owns auth
      * for all three modes (none, legacy --api-key, scoped --auth-config). */
@@ -5386,6 +8397,71 @@ static int server_init_router(ServerState *srv) {
     if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/mkkv/pages",         false, TRIPI_HTTP_ROUTE_INFERENCE,                          route_mkkv_page_put,          srv) != 0) return -1;
     if (tripi_http_router_add_conn(&srv->router, "DELETE", "/v1/mkkv/pages/",      true,  TRIPI_HTTP_ROUTE_INFERENCE,                          route_mkkv_page_delete,       srv) != 0) return -1;
     if (tripi_http_router_add_conn(&srv->router, "DELETE", "/v1/memory/session",   false, TRIPI_HTTP_ROUTE_NONE,                               route_memory_session_delete,  srv) != 0) return -1;
+
+    /* P4 llama-server convenience & FIM endpoints (/props, /slots, /tokenize, /detokenize, /infill) */
+    if (tripi_http_router_add_conn(&srv->router, "GET",    "/props",                 false, TRIPI_HTTP_ROUTE_CONTROL,                            route_props,                  srv) != 0) return -1;
+    if (tripi_http_router_add_conn(&srv->router, "GET",    "/slots",                 false, TRIPI_HTTP_ROUTE_METRICS | TRIPI_HTTP_ROUTE_CONTROL, route_slots,                  srv) != 0) return -1;
+    if (tripi_http_router_add_conn(&srv->router, "POST",   "/tokenize",              false, TRIPI_HTTP_ROUTE_INFERENCE,                          route_tokenize,               srv) != 0) return -1;
+    if (tripi_http_router_add_conn(&srv->router, "POST",   "/detokenize",            false, TRIPI_HTTP_ROUTE_INFERENCE,                          route_detokenize,             srv) != 0) return -1;
+    if (tripi_http_router_add_conn(&srv->router, "POST",   "/infill",                false, TRIPI_HTTP_ROUTE_INFERENCE,                          route_infill,                 srv) != 0) return -1;
+
+    /* P5 + P6 OpenAI Responses API (/v1/responses, GET/DELETE /v1/responses/{id}) */
+    {
+        TriPiResponsesBackend rbe;
+        memset(&rbe, 0, sizeof(rbe));
+        rbe.resolve_model  = responses_be_resolve_model;
+        rbe.release_model  = responses_be_release_model;
+        rbe.resolve_tenant = responses_be_resolve_tenant;
+        rbe.exec_ops       = k_server_prompt_exec_ops;
+        rbe.exec_ops_user  = srv;
+        tripi_responses_ctx_init(&srv->responses_ctx, &srv->router.tp, &rbe, srv, srv->response_store);
+        srv->responses_inited = true;
+        if (tripi_responses_register_routes(&srv->router, &srv->responses_ctx) != 0) {
+            tripi_responses_ctx_destroy(&srv->responses_ctx);
+            srv->responses_inited = false;
+            return -1;
+        }
+    }
+
+    /* P7 Anthropic Messages API (/v1/messages, /v1/messages/count_tokens) */
+    {
+        TriPiAnthropicBackend abe;
+        memset(&abe, 0, sizeof(abe));
+        abe.resolve_model    = anthropic_be_resolve_model;
+        abe.release_model    = anthropic_be_release_model;
+        abe.exec_ops         = &k_server_prompt_exec_ops;
+        abe.exec_ops_user    = srv;
+        abe.auth             = &srv->auth;
+        abe.next_req_seq     = server_proto_next_req_seq;
+        abe.header_hook      = anthropic_be_header_hook;
+        abe.header_hook_user = srv;
+        tripi_anthropic_ctx_init(&srv->anthropic_ctx, &srv->router.tp, &srv->router.limits, &abe, srv);
+        srv->anthropic_inited = true;
+        if (tripi_anthropic_register_routes(&srv->router, &srv->anthropic_ctx) != 0) {
+            tripi_anthropic_ctx_destroy(&srv->anthropic_ctx);
+            srv->anthropic_inited = false;
+            return -1;
+        }
+    }
+
+    /* P8 Gemini v1beta REST API (/v1beta/models/{model}:{generateContent,streamGenerateContent,countTokens}) */
+    {
+        TriPiGeminiBackend gbe;
+        memset(&gbe, 0, sizeof(gbe));
+        gbe.resolve_model = gemini_be_resolve_model;
+        gbe.release_model = gemini_be_release_model;
+        gbe.exec_ops      = &k_server_prompt_exec_ops;
+        gbe.exec_ops_user = srv;
+        gbe.auth          = &srv->auth;
+        gbe.next_req_seq  = server_proto_next_req_seq;
+        tripi_gemini_ctx_init(&srv->gemini_ctx, &srv->router.tp, &srv->router.limits, &gbe, srv);
+        srv->gemini_inited = true;
+        if (tripi_gemini_register_routes(&srv->router, &srv->gemini_ctx) != 0) {
+            tripi_gemini_ctx_destroy(&srv->gemini_ctx);
+            srv->gemini_inited = false;
+            return -1;
+        }
+    }
 
     /* S6 Scoped Admin Operations (/v1/admin/drain, /v1/admin/resume, /v1/admin/models/{id}/{unload,reload}) */
     tripi_admin_ctx_init(&srv->admin_ctx, &srv->lifecycle,
@@ -5757,9 +8833,35 @@ static void server_cleanup_resources(ServerState *srv, bool router_inited) {
     if (router_inited) {
         tripi_ollama_ctx_destroy(&srv->ollama_ctx);
     }
+    if (srv->gemini_inited) {
+        tripi_gemini_ctx_destroy(&srv->gemini_ctx);
+        srv->gemini_inited = false;
+    }
+    if (srv->anthropic_inited) {
+        tripi_anthropic_ctx_destroy(&srv->anthropic_ctx);
+        srv->anthropic_inited = false;
+    }
+    if (srv->responses_inited) {
+        tripi_responses_ctx_destroy(&srv->responses_ctx);
+        srv->responses_inited = false;
+    }
+    if (srv->response_store) {
+        tripi_response_store_close(srv->response_store);
+        srv->response_store = NULL;
+    }
     if (srv->models) {
         tripi_server_models_destroy(srv->models);
         srv->models = NULL;
+    }
+    if (srv->lora_registry) {
+        tripi_lora_registry_destroy(srv->lora_registry);
+        srv->lora_registry = NULL;
+    }
+    if (srv->tls_ctx) {
+        tripi_tls_ctx_begin_shutdown(srv->tls_ctx);
+        (void)tripi_tls_ctx_wait_drain(srv->tls_ctx, 5000u);
+        tripi_tls_ctx_destroy(srv->tls_ctx);
+        srv->tls_ctx = NULL;
     }
     /* R3: Drain and join episodic archive worker strictly BEFORE closing borrowed recall/archive! */
     if (srv->episodic) {
@@ -5867,6 +8969,19 @@ static void print_usage(const char *prog) {
         "  --max-slots <1..16>        Slot pool size across active + prefix cache (default: 16)\n"
         "  --max-prefix-slots <0..8>  Max split-prefix checkpoint slots (default: 8)\n"
         "  --checkpoint-dir <dir>     Optional persistent prefix checkpoint directory (0700/0600)\n"
+        "  --prefix-index-dir <dir>   Optional R7 cross-process persistent prefix index directory\n"
+        "  --ctx-overflow <mode>      P4 context overflow policy: reject|truncate|summarize|shift (default: reject)\n"
+        "  --response-store-dir <dir> Opt-in P6 durable /v1/responses continuation store directory\n"
+        "  --response-store-ttl-sec <n> P6 response store TTL in seconds (default: 86400)\n"
+        "  --tls-cert <path>          Opt-in H6 native TLS PEM certificate chain path\n"
+        "  --tls-key <path>           Opt-in H6 native TLS PEM private key path\n"
+        "  --tls-ca <path>            Optional H6 TLS CA bundle for mTLS verification\n"
+        "  --tls-min-version <1.2|1.3> Minimum TLS protocol version (default: 1.2)\n"
+        "  --tls-handshake-timeout-ms <ms> Bounded TLS handshake deadline (default: 5000)\n"
+        "  --tls-require-client-cert  Require client certificate verification (mTLS)\n"
+        "  --lora-registry <path>     Opt-in S7 authorized request-selected LoRA registry JSON\n"
+        "  --max-n <1..16>            X1 maximum multi-choice fan-out n (default: 16)\n"
+        "  --max-best-of <1..32>      X1 maximum best_of candidate cap (default: 16)\n"
         "  --sse-high-water <bytes>   Pause slow SSE client above queued bytes (default: 65536)\n"
         "  --sse-hard-water <bytes>   Cancel slow SSE client above queued bytes (default: 262144)\n"
         "  --sse-stall-ms <ms>        Cancel paused SSE client after deadline (default: 5000)\n"
@@ -5998,6 +9113,21 @@ int main(int argc, char **argv) {
     bool        max_q_tenant_set  = false;
     bool        q_timeout_set     = false;
     bool        cpu_only_cli      = false;
+
+    /* Wave 6 / R7 / X1 opt-in CLI/env configuration state */
+    const char *ctx_overflow_cli  = NULL;
+    const char *resp_store_dir    = NULL;
+    int64_t     resp_store_ttl    = 0;
+    const char *tls_cert_path     = NULL;
+    const char *tls_key_path      = NULL;
+    const char *tls_ca_path       = NULL;
+    const char *tls_min_ver_cli   = NULL;
+    const char *tls_hs_to_cli     = NULL;
+    bool        tls_req_client    = false;
+    const char *lora_registry_path = NULL;
+    const char *prefix_index_dir  = NULL;
+    int         max_n_cli         = 0;
+    int         max_best_of_cli   = 0;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -6229,6 +9359,110 @@ int main(int argc, char **argv) {
         else if (strcmp(a, "--max-slots") == 0 && i + 1 < argc) scfg.max_total_slots = atoi(argv[++i]);
         else if ((strcmp(a, "--max-prefix-slots") == 0 || strcmp(a, "--ctx-checkpoints") == 0) && i + 1 < argc) scfg.max_prefix_slots = atoi(argv[++i]);
         else if (strcmp(a, "--checkpoint-dir") == 0 && i + 1 < argc) scfg.checkpoint_dir = argv[++i];
+        else if (strcmp(a, "--prefix-index-dir") == 0) {
+            if (i + 1 >= argc || !argv[i + 1][0]) {
+                fprintf(stderr, "error: --prefix-index-dir requires a directory path\n");
+                return 2;
+            }
+            prefix_index_dir = argv[++i];
+        }
+        else if (strcmp(a, "--ctx-overflow") == 0) {
+            if (i + 1 >= argc || !argv[i + 1][0]) {
+                fprintf(stderr, "error: --ctx-overflow requires reject|truncate|summarize|shift\n");
+                return 2;
+            }
+            ctx_overflow_cli = argv[++i];
+        }
+        else if (strcmp(a, "--response-store-dir") == 0 || strcmp(a, "--responses-store-dir") == 0) {
+            if (i + 1 >= argc || !argv[i + 1][0]) {
+                fprintf(stderr, "error: %s requires a directory path\n", a);
+                return 2;
+            }
+            resp_store_dir = argv[++i];
+        }
+        else if (strcmp(a, "--response-store-ttl-sec") == 0 || strcmp(a, "--responses-store-ttl-sec") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: %s requires a positive integer\n", a);
+                return 2;
+            }
+            char *ep = NULL; long long v = strtoll(argv[++i], &ep, 10);
+            if (!ep || *ep != '\0' || v <= 0 || v > TRIPI_RESP_STORE_MAX_TTL_SEC) {
+                fprintf(stderr, "error: %s must be in [1, %lld]\n", a, (long long)TRIPI_RESP_STORE_MAX_TTL_SEC);
+                return 2;
+            }
+            resp_store_ttl = (int64_t)v;
+        }
+        else if (strcmp(a, "--tls-cert") == 0) {
+            if (i + 1 >= argc || !argv[i + 1][0]) {
+                fprintf(stderr, "error: --tls-cert requires a PEM file path\n");
+                return 2;
+            }
+            tls_cert_path = argv[++i];
+        }
+        else if (strcmp(a, "--tls-key") == 0) {
+            if (i + 1 >= argc || !argv[i + 1][0]) {
+                fprintf(stderr, "error: --tls-key requires a PEM private key path\n");
+                return 2;
+            }
+            tls_key_path = argv[++i];
+        }
+        else if (strcmp(a, "--tls-ca") == 0) {
+            if (i + 1 >= argc || !argv[i + 1][0]) {
+                fprintf(stderr, "error: --tls-ca requires a PEM CA bundle path\n");
+                return 2;
+            }
+            tls_ca_path = argv[++i];
+        }
+        else if (strcmp(a, "--tls-min-version") == 0) {
+            if (i + 1 >= argc || !argv[i + 1][0]) {
+                fprintf(stderr, "error: --tls-min-version requires 1.2 or 1.3\n");
+                return 2;
+            }
+            tls_min_ver_cli = argv[++i];
+        }
+        else if (strcmp(a, "--tls-handshake-timeout-ms") == 0) {
+            if (i + 1 >= argc || !argv[i + 1][0]) {
+                fprintf(stderr, "error: --tls-handshake-timeout-ms requires an integer in [%u, %u]\n",
+                        (unsigned)TRIPI_TLS_MIN_HANDSHAKE_TIMEOUT_MS,
+                        (unsigned)TRIPI_TLS_MAX_HANDSHAKE_TIMEOUT_MS);
+                return 2;
+            }
+            tls_hs_to_cli = argv[++i];
+        }
+        else if (strcmp(a, "--tls-require-client-cert") == 0) {
+            tls_req_client = true;
+        }
+        else if (strcmp(a, "--lora-registry") == 0) {
+            if (i + 1 >= argc || !argv[i + 1][0]) {
+                fprintf(stderr, "error: --lora-registry requires a JSON registry file path\n");
+                return 2;
+            }
+            lora_registry_path = argv[++i];
+        }
+        else if (strcmp(a, "--max-n") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --max-n requires an integer in [1, %d]\n", TRIPI_FANOUT_HARD_MAX_N);
+                return 2;
+            }
+            char *ep = NULL; long v = strtol(argv[++i], &ep, 10);
+            if (!ep || *ep != '\0' || v < 1 || v > TRIPI_FANOUT_HARD_MAX_N) {
+                fprintf(stderr, "error: --max-n must be in [1, %d]\n", TRIPI_FANOUT_HARD_MAX_N);
+                return 2;
+            }
+            max_n_cli = (int)v;
+        }
+        else if (strcmp(a, "--max-best-of") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --max-best-of requires an integer in [1, %d]\n", TRIPI_FANOUT_HARD_MAX_BEST_OF);
+                return 2;
+            }
+            char *ep = NULL; long v = strtol(argv[++i], &ep, 10);
+            if (!ep || *ep != '\0' || v < 1 || v > TRIPI_FANOUT_HARD_MAX_BEST_OF) {
+                fprintf(stderr, "error: --max-best-of must be in [1, %d]\n", TRIPI_FANOUT_HARD_MAX_BEST_OF);
+                return 2;
+            }
+            max_best_of_cli = (int)v;
+        }
         else if (strcmp(a, "--sse-high-water") == 0 && i + 1 < argc) scfg.sse_high_water_bytes = (size_t)strtoull(argv[++i], NULL, 10);
         else if (strcmp(a, "--sse-hard-water") == 0 && i + 1 < argc) scfg.sse_hard_water_bytes = (size_t)strtoull(argv[++i], NULL, 10);
         else if (strcmp(a, "--sse-stall-ms") == 0 && i + 1 < argc) scfg.sse_stall_deadline_ms = atoi(argv[++i]);
@@ -6526,8 +9760,132 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    /* P4: Resolve context overflow mode (CLI > TRIPI_CTX_OVERFLOW_POLICY env > default REJECT) */
+    TriPiContextOverflowMode ctx_overflow_mode = TRIPI_CTX_OVERFLOW_REJECT;
+    if (tripi_ctx_overflow_resolve_mode(ctx_overflow_cli, NULL,
+                                        getenv("TRIPI_CTX_OVERFLOW_POLICY"),
+                                        &ctx_overflow_mode) != 0) {
+        fprintf(stderr, "error: invalid --ctx-overflow / TRIPI_CTX_OVERFLOW_POLICY (expected reject|truncate|summarize|shift)\n");
+        return 2;
+    }
+
+    /* X1: Resolve bounded n / best_of fan-out policy (CLI > env > default 16/16) */
+    TriPiFanoutPolicy fanout_policy;
+    tripi_fanout_policy_default(&fanout_policy);
+    if (max_n_cli > 0) {
+        fanout_policy.max_n = max_n_cli;
+    } else {
+        const char *e = getenv("TRIPI_SERVER_MAX_N");
+        if (e && e[0]) {
+            char *ep = NULL; long v = strtol(e, &ep, 10);
+            if (!ep || *ep != '\0' || v < 1 || v > TRIPI_FANOUT_HARD_MAX_N) {
+                fprintf(stderr, "error: TRIPI_SERVER_MAX_N must be in [1, %d]\n", TRIPI_FANOUT_HARD_MAX_N);
+                return 2;
+            }
+            fanout_policy.max_n = (int)v;
+        }
+    }
+    if (max_best_of_cli > 0) {
+        fanout_policy.max_best_of = max_best_of_cli;
+    } else {
+        const char *e = getenv("TRIPI_SERVER_MAX_BEST_OF");
+        if (e && e[0]) {
+            char *ep = NULL; long v = strtol(e, &ep, 10);
+            if (!ep || *ep != '\0' || v < 1 || v > TRIPI_FANOUT_HARD_MAX_BEST_OF) {
+                fprintf(stderr, "error: TRIPI_SERVER_MAX_BEST_OF must be in [1, %d]\n", TRIPI_FANOUT_HARD_MAX_BEST_OF);
+                return 2;
+            }
+            fanout_policy.max_best_of = (int)v;
+        }
+    }
+    if (fanout_policy.max_best_of < fanout_policy.max_n) {
+        fanout_policy.max_best_of = fanout_policy.max_n;
+    }
+
+    /* H6: Resolve opt-in native TLS config (CLI > TRIPI_TLS_* env > OFF plaintext default) */
+    TriPiTlsConfig tls_cfg;
+    tripi_tls_config_default(&tls_cfg);
+    if (!tls_cert_path) { const char *e = getenv("TRIPI_TLS_CERT"); if (e && e[0]) tls_cert_path = e; }
+    if (!tls_key_path)  { const char *e = getenv("TRIPI_TLS_KEY");  if (e && e[0]) tls_key_path  = e; }
+    if (!tls_ca_path)   { const char *e = getenv("TRIPI_TLS_CA");   if (e && e[0]) tls_ca_path   = e; }
+    if (!tls_min_ver_cli) { const char *e = getenv("TRIPI_TLS_MIN_VERSION"); if (e && e[0]) tls_min_ver_cli = e; }
+    if (!tls_hs_to_cli)   { const char *e = getenv("TRIPI_TLS_HANDSHAKE_TIMEOUT_MS"); if (e && e[0]) tls_hs_to_cli = e; }
+    if (!tls_req_client) {
+        const char *e = getenv("TRIPI_TLS_REQUIRE_CLIENT_CERT");
+        if (e && (strcmp(e, "1") == 0 || strcmp(e, "true") == 0)) tls_req_client = true;
+    }
+    tls_cfg.cert_path           = tls_cert_path;
+    tls_cfg.key_path            = tls_key_path;
+    tls_cfg.ca_path             = tls_ca_path;
+    tls_cfg.require_client_cert = tls_req_client;
+    if (tls_min_ver_cli) {
+        if (tripi_tls_parse_min_version(tls_min_ver_cli, &tls_cfg.min_version) != 0) {
+            fprintf(stderr, "error: --tls-min-version / TRIPI_TLS_MIN_VERSION must be 1.2 or 1.3\n");
+            return 2;
+        }
+    }
+    if (tls_hs_to_cli) {
+        if (tripi_tls_parse_handshake_timeout_ms(tls_hs_to_cli, &tls_cfg.handshake_timeout_ms) != 0) {
+            fprintf(stderr, "error: --tls-handshake-timeout-ms must be in [%u, %u]\n",
+                    (unsigned)TRIPI_TLS_MIN_HANDSHAKE_TIMEOUT_MS,
+                    (unsigned)TRIPI_TLS_MAX_HANDSHAKE_TIMEOUT_MS);
+            return 2;
+        }
+    }
+    bool any_tls_flag = (tls_cert_path || tls_key_path || tls_ca_path ||
+                         tls_min_ver_cli || tls_hs_to_cli || tls_req_client);
+    if (any_tls_flag && (!tls_cert_path || !tls_key_path)) {
+        fprintf(stderr, "error: TLS requires both --tls-cert and --tls-key\n");
+        return 2;
+    }
+
+    /* S7: Resolve opt-in LoRA registry path (CLI > TRIPI_LORA_REGISTRY env > OFF) */
+    if (!lora_registry_path) {
+        const char *e = getenv("TRIPI_LORA_REGISTRY");
+        if (e && e[0]) lora_registry_path = e;
+    }
+
+    /* R7: Resolve opt-in cross-process prefix index dir (CLI > TRIPI_PREFIX_INDEX_DIR env > OFF) */
+    if (prefix_index_dir && prefix_index_dir[0]) {
+        setenv("TRIPI_PREFIX_INDEX_DIR", prefix_index_dir, 1);
+    } else {
+        const char *e = getenv("TRIPI_PREFIX_INDEX_DIR");
+        if (e && e[0]) prefix_index_dir = e;
+    }
+    if (prefix_index_dir && prefix_index_dir[0] &&
+        strlen(prefix_index_dir) >= sizeof(((ServerState *)0)->prefix_index_dir)) {
+        fprintf(stderr, "error: --prefix-index-dir path exceeds maximum length (%zu bytes)\n",
+                sizeof(((ServerState *)0)->prefix_index_dir) - 1u);
+        return 2;
+    }
+
+    /* P6: Resolve opt-in durable /v1/responses continuation store config (default OFF) */
+    TriPiResponseStoreConfig rscfg;
+    tripi_response_store_config_default(&rscfg);
+    tripi_response_store_config_from_env(&rscfg);
+    if (resp_store_dir && resp_store_dir[0]) {
+        rscfg.enabled = true;
+        snprintf(rscfg.dir, sizeof(rscfg.dir), "%s", resp_store_dir);
+    }
+    if (resp_store_ttl > 0) {
+        rscfg.ttl_sec = resp_store_ttl;
+    }
+    if (rscfg.enabled) {
+        char rs_err[256] = {0};
+        if (tripi_response_store_config_validate(&rscfg, rs_err, sizeof(rs_err)) != 0) {
+            fprintf(stderr, "error: invalid --response-store-dir config: %s\n",
+                    rs_err[0] ? rs_err : "validation failed");
+            return 2;
+        }
+    }
+
     ServerState srv;
     memset(&srv, 0, sizeof(srv));
+    srv.ctx_overflow_mode         = ctx_overflow_mode;
+    srv.fanout_policy             = fanout_policy;
+    if (prefix_index_dir && prefix_index_dir[0]) {
+        snprintf(srv.prefix_index_dir, sizeof(srv.prefix_index_dir), "%s", prefix_index_dir);
+    }
     srv.model_drain_timeout_ms    = model_drain_ms;
     srv.episodic_cfg              = ep_cfg;
     srv.mkkv_route_mode           = mkkv_route_mode;
@@ -6620,6 +9978,61 @@ int main(int argc, char **argv) {
         srv.recall_auto = eff_recall_auto;
     }
 
+    /* H6: Initialize opt-in native TLS fail-closed BEFORE model load (plaintext default untouched) */
+    if (tripi_tls_config_is_enabled(&tls_cfg)) {
+        TriPiTlsError terr = TRIPI_TLS_OK;
+        char tmsg[256] = {0};
+        srv.tls_ctx = tripi_tls_ctx_create(&tls_cfg, &terr, tmsg, sizeof(tmsg));
+        if (!srv.tls_ctx) {
+            fprintf(stderr, "error: TLS initialization failed (%s): %s\n",
+                    tripi_tls_error_str(terr), tmsg[0] ? tmsg : "invalid TLS configuration");
+            server_cleanup_resources(&srv, false);
+            return 2;
+        }
+    }
+
+    /* S7: Load opt-in authorized request-selected LoRA registry fail-closed BEFORE model load */
+    if (lora_registry_path && lora_registry_path[0]) {
+        char lerr[256] = {0};
+        srv.lora_registry = server_load_lora_registry_file(lora_registry_path, lerr, sizeof(lerr));
+        if (!srv.lora_registry) {
+            fprintf(stderr, "error: failed to load --lora-registry '%s': %s\n",
+                    lora_registry_path, lerr[0] ? lerr : "invalid LoRA registry");
+            server_cleanup_resources(&srv, false);
+            return 2;
+        }
+    }
+
+    /* P6: Open opt-in durable /v1/responses continuation store fail-closed when enabled */
+    if (rscfg.enabled) {
+        char rerr[256] = {0};
+        srv.response_store = tripi_response_store_open(&rscfg, rerr, sizeof(rerr));
+        if (!srv.response_store) {
+            fprintf(stderr, "error: failed to open --response-store-dir '%s': %s\n",
+                    rscfg.dir, rerr[0] ? rerr : "store open failed");
+            server_cleanup_resources(&srv, false);
+            return 2;
+        }
+    }
+
+    /* R7: Probe-open & close opt-in cross-process prefix index dir fail-closed BEFORE model load */
+    if (srv.prefix_index_dir[0]) {
+        TriPiPrefixIndexConfig pxcfg;
+        tripi_prefix_index_config_default(&pxcfg);
+        pxcfg.dir               = srv.prefix_index_dir;
+        pxcfg.min_prefix_tokens = 16;
+        pxcfg.min_tail_tokens   = 1;
+        TriPiPrefixIndex *px_probe = tripi_prefix_index_open(&pxcfg);
+        if (!px_probe) {
+            fprintf(stderr,
+                    "error: failed to open --prefix-index-dir '%s' (must be a valid writable directory)\n",
+                    srv.prefix_index_dir);
+            server_cleanup_resources(&srv, false);
+            return 2;
+        }
+        tripi_prefix_index_close(px_probe);
+    }
+
     /* R1: Initialize cost-aware recall arbiter (default mode=off preserves legacy behavior) */
     {
         TriPiRecallArbiterConfig arb_cfg;
@@ -6649,7 +10062,11 @@ int main(int argc, char **argv) {
         }
         static const char *const k_known_routes[] = {
             "/health", "/ready", "/metrics", "/metrics/prometheus",
+            "/props", "/slots", "/tokenize", "/detokenize", "/infill",
             "/v1/models", "/v1/models/*", "/v1/chat/completions", "/v1/completions",
+            "/v1/responses", "/v1/responses/*",
+            "/v1/messages", "/v1/messages/count_tokens",
+            "/v1beta/models/*",
             "/v1/embeddings", "/embedding",
             "/v1/images/generations", "/v1/detect",
             "/v1/recall/ingest", "/v1/recall/query", "/v1/recall/compress",
@@ -6941,9 +10358,10 @@ int main(int argc, char **argv) {
     const char *auth_mode_s = (tripi_auth_mode(&srv.auth) == TRIPI_AUTH_MODE_SCOPED) ? "scoped"
                             : ((tripi_auth_mode(&srv.auth) == TRIPI_AUTH_MODE_LEGACY_KEY) ? "api-key" : "none");
     fprintf(stderr,
-            "[tripi-server] Pure-C server listening on http://%s:%d (mode=%s models=%zu loaded=%u "
+            "[tripi-server] Pure-C server listening on %s://%s:%d (mode=%s models=%zu loaded=%u "
             "primary=%s arch=%s template=%s auth=%s tool_parser=%s recall_arbiter=%s otel=%d "
             "load=%.1fms eff_B=%d npu=%d gpu_head=%d mtp_policy=%s has_mtp=%d pld=%d recall=%d grace_ms=%u",
+            srv.tls_ctx ? "https" : "http",
             host, port,
             hs.is_legacy_single ? "legacy" : "catalog",
             hs.models_configured, (unsigned)hs.models_loaded,
@@ -6970,7 +10388,12 @@ int main(int argc, char **argv) {
     sopts.allow_keep_alive        = (http_cfg.keep_alive_ms > 0u);
     sopts.max_keep_alive_requests = (int)http_cfg.max_requests_per_conn;
     sopts.poll_interval_ms        = 200;
-    tripi_lifecycle_serve_loop(&srv.lifecycle, lfd, &srv.router, &sopts);
+    if (srv.tls_ctx) {
+        server_tls_serve_loop(&srv, lfd, &sopts);
+        tripi_tls_ctx_begin_shutdown(srv.tls_ctx);
+    } else {
+        tripi_lifecycle_serve_loop(&srv.lifecycle, lfd, &srv.router, &sopts);
+    }
 
     fprintf(stderr, "[tripi-server] draining (grace=%u ms) and shutting down cleanly...\n",
             (unsigned)shutdown_grace_ms);

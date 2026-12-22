@@ -20,13 +20,59 @@
 #include <unistd.h>
 
 #include "tripi_gemma4.h"
+#include "tripi_grammar.h"
 #include "tripi_head_select.h"
 #include "tripi_pixel.h"
 #include "tripi_pld.h"
+#include "tripi_prefix_index.h"
+#include "tripi_sampler_ext.h"
 #include "tripi_stop_match.h"
 #include "tripi_tokenizer.h"
 #include "tripi_tools.h"
 #include "tripi_v2.h"
+
+/* Weak linkage for optional R7 prefix index, E5 grammar, and X2 extended sampler symbols
+ * so partial-linkage host unit harnesses (test-sched-fairness-unit, test-server-models-unit,
+ * test-req-opts-unit, etc.) link cleanly without Makefile edits while full binaries link all. */
+#if defined(__GNUC__)
+extern __typeof__(tripi_prefix_index_config_default)     tripi_prefix_index_config_default     __attribute__((weak));
+extern __typeof__(tripi_prefix_index_open)               tripi_prefix_index_open               __attribute__((weak));
+extern __typeof__(tripi_prefix_index_close)              tripi_prefix_index_close              __attribute__((weak));
+extern __typeof__(tripi_prefix_index_publish)            tripi_prefix_index_publish            __attribute__((weak));
+extern __typeof__(tripi_prefix_index_find_longest)       tripi_prefix_index_find_longest       __attribute__((weak));
+extern __typeof__(tripi_prefix_index_lease_read_payload) tripi_prefix_index_lease_read_payload __attribute__((weak));
+extern __typeof__(tripi_prefix_index_lease_release)      tripi_prefix_index_lease_release      __attribute__((weak));
+
+extern __typeof__(tripi_grammar_limits_default)          tripi_grammar_limits_default          __attribute__((weak));
+extern __typeof__(tripi_grammar_compile)                 tripi_grammar_compile                 __attribute__((weak));
+extern __typeof__(tripi_grammar_destroy)                 tripi_grammar_destroy                 __attribute__((weak));
+extern __typeof__(tripi_grammar_validate_stops)          tripi_grammar_validate_stops          __attribute__((weak));
+extern __typeof__(tripi_grammar_vocab_create_fn)         tripi_grammar_vocab_create_fn         __attribute__((weak));
+extern __typeof__(tripi_grammar_vocab_destroy)           tripi_grammar_vocab_destroy           __attribute__((weak));
+extern __typeof__(tripi_grammar_state_create)            tripi_grammar_state_create            __attribute__((weak));
+extern __typeof__(tripi_grammar_state_destroy)           tripi_grammar_state_destroy           __attribute__((weak));
+extern __typeof__(tripi_grammar_state_advance_token)     tripi_grammar_state_advance_token     __attribute__((weak));
+extern __typeof__(tripi_grammar_can_accept_eos)          tripi_grammar_can_accept_eos          __attribute__((weak));
+extern __typeof__(tripi_grammar_state_finish)            tripi_grammar_state_finish            __attribute__((weak));
+extern __typeof__(tripi_grammar_allow_ctx_prepare)       tripi_grammar_allow_ctx_prepare       __attribute__((weak));
+extern __typeof__(tripi_grammar_allow_token)             tripi_grammar_allow_token             __attribute__((weak));
+
+extern __typeof__(tripi_penalty_window_init)             tripi_penalty_window_init             __attribute__((weak));
+extern __typeof__(tripi_penalty_window_destroy)          tripi_penalty_window_destroy          __attribute__((weak));
+extern __typeof__(tripi_penalty_window_push)             tripi_penalty_window_push             __attribute__((weak));
+extern __typeof__(tripi_engine_sample_ex)                tripi_engine_sample_ex                __attribute__((weak));
+extern __typeof__(tripi_engine_sample_ex_window)         tripi_engine_sample_ex_window         __attribute__((weak));
+extern __typeof__(tripi_advanced_sampler_params_default) tripi_advanced_sampler_params_default __attribute__((weak));
+extern __typeof__(tripi_mirostat_v2_state_init)          tripi_mirostat_v2_state_init          __attribute__((weak));
+extern __typeof__(tripi_engine_sample_advanced)          tripi_engine_sample_advanced          __attribute__((weak));
+
+extern __typeof__(tripi_tok_vocab_size)                  tripi_tok_vocab_size                  __attribute__((weak));
+extern __typeof__(tripi_tok_bos_id)                      tripi_tok_bos_id                      __attribute__((weak));
+extern __typeof__(tripi_tok_pad_id)                      tripi_tok_pad_id                      __attribute__((weak));
+extern __typeof__(tripi_tok_mask_id)                     tripi_tok_mask_id                     __attribute__((weak));
+extern __typeof__(tripi_tok_mode)                        tripi_tok_mode                        __attribute__((weak));
+extern __typeof__(tripi_sdec_push)                       tripi_sdec_push                       __attribute__((weak));
+#endif
 
 static double sched_mono_sec(void) {
     struct timespec ts;
@@ -196,6 +242,24 @@ struct TriPiSchedReq {
     int32_t            accepted;
     int32_t            pld_accepted;
 
+    /* Per-request E4 / E5 / X2 extended sampler & grammar state (zero-alloc on legacy fast path) */
+    bool                       has_ext_sampling;
+    bool                       ext_state_inited;
+    bool                       ext_state_failed;
+    bool                       has_penalty_win;
+    TriPiPenaltyWindow         penalty_win;
+    bool                       has_adv_sampler;
+    TriPiAdvancedSamplerParams adv_params;
+    TriPiMirostatV2State       mirostat_st;
+    bool                       has_grammar;
+    TriPiGrammar              *grammar;
+    TriPiGrammarVocab         *gvocab;
+    TriPiGrammarState         *gstate;
+    TriPiGrammarAllowCtx       gallow;
+    bool                       grammar_hit_eos;
+    bool                       has_last_sample_res;
+    TriPiSampleResult          last_sample_res;
+
     /* Bounded SSE output queue + completion state (protected by mu) */
     pthread_mutex_t    mu;
     pthread_cond_t     done_cv;
@@ -351,6 +415,10 @@ struct TriPiScheduler {
     uint64_t              cached_mem_avail_ms;
     int                   mixed_pf_chunk;
     char                  checkpoint_dir[512];
+
+    /* R7 opt-in cross-process longest-prefix checkpoint index (NULL when disabled) */
+    char                  prefix_index_dir[512];
+    TriPiPrefixIndex     *prefix_idx;
 
     /* P1-B: Byte-bounded background disk checkpoint worker + causal prefix index
      * Lock ordering: NEVER nest disk_mu with mu (always acquire independently). */
@@ -671,6 +739,22 @@ static void req_destroy(TriPiSchedReq *r) {
     for (int i = 0; i < r->n_stops; i++) free(r->stop_copies[i]);
     free(r->stop_copies);
     free(r->stop_ptrs);
+    if (r->gstate && tripi_grammar_state_destroy) {
+        tripi_grammar_state_destroy(r->gstate);
+        r->gstate = NULL;
+    }
+    if (r->gvocab && tripi_grammar_vocab_destroy) {
+        tripi_grammar_vocab_destroy(r->gvocab);
+        r->gvocab = NULL;
+    }
+    if (r->grammar && tripi_grammar_destroy) {
+        tripi_grammar_destroy(r->grammar);
+        r->grammar = NULL;
+    }
+    if (r->has_penalty_win && tripi_penalty_window_destroy) {
+        tripi_penalty_window_destroy(&r->penalty_win);
+        r->has_penalty_win = false;
+    }
     tripi_req_opts_destroy(&r->opts);
     free(r->gen_ids);
     if (r->pixel_state) {
@@ -868,6 +952,350 @@ static void sched_query_head_caps(const TriPiScheduler *s,
     out->spec_routes        = TRIPI_SPEC_ROUTE_ALL_MASK;
 }
 
+static bool sched_opts_has_ext_sampling(const TriPiReqOptions *opts) {
+    if (!opts) return false;
+    return opts->min_p > 0.0f ||
+           (opts->typical_p > 0.0f && opts->typical_p < 1.0f) ||
+           fabsf(opts->presence_penalty) > 1e-6f ||
+           fabsf(opts->frequency_penalty) > 1e-6f ||
+           opts->penalty_window > 0 ||
+           opts->dry_multiplier > 0.0f ||
+           opts->xtc_probability > 0.0f ||
+           opts->mirostat_mode != 0 ||
+           opts->n_logit_biases > 0u ||
+           opts->logprobs || opts->top_logprobs > 0 || opts->logprob_sink != NULL ||
+           (opts->constraint_kind != TRIPI_CONSTRAINT_NONE && opts->constraint_strict);
+}
+
+static uint32_t sched_canon_f32_bits(float v) {
+    if (v == 0.0f) v = 0.0f; /* normalize -0.0f to +0.0f */
+    uint32_t u = 0u;
+    memcpy(&u, &v, sizeof(u));
+    return u;
+}
+
+/* S7: Batching compatibility predicate — only requests with identical ordered adapter
+ * digests and canonical float32 scales may co-batch together. */
+static bool sched_req_adapters_match(const TriPiSchedReq *a, const TriPiSchedReq *b) {
+    if (!a || !b) return false;
+    if (a->opts.n_adapters != b->opts.n_adapters) return false;
+    for (size_t i = 0u; i < a->opts.n_adapters; i++) {
+        const char *da = a->opts.adapters[i].adapter_digest ? a->opts.adapters[i].adapter_digest : "";
+        const char *db = b->opts.adapters[i].adapter_digest ? b->opts.adapters[i].adapter_digest : "";
+        if (strcmp(da, db) != 0) return false;
+        if (sched_canon_f32_bits(a->opts.adapters[i].scale) !=
+            sched_canon_f32_bits(b->opts.adapters[i].scale)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+typedef struct {
+    const TriPiTokenizer *tok;
+    int32_t               tok_vocab;
+    int32_t               bos_id;
+    int32_t               pad_id;
+    int32_t               mask_id;
+    TriPiTokMode          mode;
+    char                  scratch[512];
+} SchedGrammarVocabFillCtx;
+
+static bool sched_grammar_vocab_fill_cb(int32_t token_id, TriPiGrammarTokenInfo *out, void *user) {
+    SchedGrammarVocabFillCtx *ctx = (SchedGrammarVocabFillCtx *)user;
+    if (!ctx || !ctx->tok || !out) return false;
+    memset(out, 0, sizeof(*out));
+    if (token_id < 0 || token_id >= ctx->tok_vocab) {
+        out->is_special = true;
+        return true;
+    }
+    if (tripi_tok_is_eos(ctx->tok, token_id)) {
+        out->is_eos     = true;
+        out->is_special = true;
+        return true;
+    }
+    if (ctx->mode == TRIPI_TOK_MODE_BYTES) {
+        if (token_id < 256) {
+            ctx->scratch[0] = (char)(uint8_t)token_id;
+            out->bytes      = ctx->scratch;
+            out->len        = 1u;
+            return true;
+        }
+        out->is_special = true;
+        return true;
+    }
+    if (token_id == ctx->bos_id || token_id == ctx->pad_id || token_id == ctx->mask_id) {
+        out->is_special = true;
+        return true;
+    }
+    if (!tripi_sdec_push) {
+        out->is_special = true;
+        return true;
+    }
+    TriPiStreamDecoder dec;
+    tripi_sdec_init(&dec, ctx->tok, true);
+    dec.first_emitted = true;
+    size_t n = tripi_sdec_push(&dec, token_id, ctx->scratch, sizeof(ctx->scratch) - 16u);
+    if (dec.pending_len > 0) {
+        size_t pl = (size_t)dec.pending_len;
+        if (pl > sizeof(dec.pending)) pl = sizeof(dec.pending);
+        if (n + pl <= sizeof(ctx->scratch)) {
+            memcpy(ctx->scratch + n, dec.pending, pl);
+            n += pl;
+        }
+    }
+    if (n == 0u) {
+        out->is_special = true;
+        return true;
+    }
+    out->bytes = ctx->scratch;
+    out->len   = (uint32_t)n;
+    return true;
+}
+
+static int sched_req_ensure_ext_state(TriPiScheduler *s, TriPiSchedReq *r) {
+    if (!r || !r->has_ext_sampling) return 0;
+    if (r->ext_state_inited) return r->ext_state_failed ? -1 : 0;
+    r->ext_state_inited = true;
+
+    const TriPiReqOptions *opts = &r->opts;
+    bool want_grammar = (opts->constraint_kind != TRIPI_CONSTRAINT_NONE && opts->constraint_strict);
+    bool want_adv     = (opts->dry_multiplier > 0.0f ||
+                         opts->xtc_probability > 0.0f ||
+                         opts->mirostat_mode != 0);
+    bool want_ext_win = (opts->penalty_window > 64) || (want_adv && opts->dry_multiplier > 0.0f);
+
+    if (want_adv) {
+        if (opts->mirostat_mode == 1 ||
+            (opts->xtc_probability > 0.0f && opts->mirostat_mode != 0) ||
+            !tripi_engine_sample_advanced || !tripi_advanced_sampler_params_default) {
+            r->ext_state_failed = true;
+            return -1;
+        }
+        tripi_advanced_sampler_params_default(&r->adv_params);
+        r->adv_params.dry.multiplier        = opts->dry_multiplier;
+        r->adv_params.dry.base              = (opts->dry_base > 0.0f) ? opts->dry_base : TRIPI_DRY_DEFAULT_BASE;
+        r->adv_params.dry.allowed_length    = (opts->dry_allowed_length > 0)
+                                            ? opts->dry_allowed_length : TRIPI_DRY_DEFAULT_ALLOWED_LENGTH;
+        r->adv_params.dry.penalty_last_n    = (opts->penalty_window > 0)
+                                            ? opts->penalty_window : TRIPI_DRY_DEFAULT_PENALTY_LAST_N;
+        r->adv_params.xtc.probability       = opts->xtc_probability;
+        r->adv_params.xtc.threshold         = (opts->xtc_probability > 0.0f)
+                                            ? ((opts->xtc_threshold > 0.0f) ? opts->xtc_threshold : 0.1f)
+                                            : 0.0f;
+        r->adv_params.mirostat_v2.enabled   = (opts->mirostat_mode == 2);
+        r->adv_params.mirostat_v2.tau       = (opts->mirostat_tau > 0.0f) ? opts->mirostat_tau : 5.0f;
+        r->adv_params.mirostat_v2.eta       = (opts->mirostat_eta > 0.0f) ? opts->mirostat_eta : 0.1f;
+        if (r->adv_params.mirostat_v2.enabled) {
+            if (!tripi_mirostat_v2_state_init ||
+                tripi_mirostat_v2_state_init(&r->mirostat_st, r->adv_params.mirostat_v2.tau) != 0) {
+                r->ext_state_failed = true;
+                return -1;
+            }
+        }
+        r->has_adv_sampler = true;
+    }
+
+    if (want_ext_win && tripi_penalty_window_init && tripi_penalty_window_destroy) {
+        int32_t wsz = (opts->penalty_window > 0) ? opts->penalty_window : TRIPI_DRY_DEFAULT_PENALTY_LAST_N;
+        if (tripi_penalty_window_init(&r->penalty_win, wsz, s->info.vocab) != 0) {
+            r->ext_state_failed = true;
+            return -1;
+        }
+        r->has_penalty_win = true;
+        for (int i = 0; i < r->n_gen; i++) {
+            if (tripi_penalty_window_push &&
+                tripi_penalty_window_push(&r->penalty_win, r->gen_ids[i]) != 0) {
+                r->ext_state_failed = true;
+                return -1;
+            }
+        }
+    }
+
+    if (want_grammar) {
+        const TriPiTokenizer *tok = s->eng ? tripi_engine_tokenizer(s->eng) : NULL;
+        if (!tok || !tripi_grammar_compile || !tripi_grammar_limits_default ||
+            !tripi_grammar_vocab_create_fn || !tripi_grammar_state_create ||
+            !tripi_grammar_allow_ctx_prepare || !tripi_grammar_allow_token ||
+            !tripi_grammar_state_advance_token || !tripi_grammar_state_finish) {
+            r->ext_state_failed = true;
+            return -1;
+        }
+        TriPiGrammarLimits glim;
+        tripi_grammar_limits_default(&glim);
+        glim.strict = true;
+        TriPiGrammarStatus gst = TRIPI_GRAMMAR_OK;
+        char gerr[256] = {0};
+        r->grammar = tripi_grammar_compile(opts->constraint_kind,
+                                           opts->constraint_spec,
+                                           opts->constraint_spec_len,
+                                           &glim, &gst, gerr, sizeof(gerr));
+        if (!r->grammar) {
+            if (s->eng && tripi_head_select_engine_set_error) {
+                tripi_head_select_engine_set_error(s->eng, gerr[0] ? gerr : "tripi-sched: grammar compile failed");
+            }
+            r->ext_state_failed = true;
+            return -1;
+        }
+        if (r->n_stops > 0 && r->stop_ptrs && tripi_grammar_validate_stops) {
+            const char *act_stops[TRIPI_REQ_OPTS_MAX_STOPS + 32u];
+            size_t n_act = 0u;
+            for (int si = 0; si < r->n_stops && n_act < sizeof(act_stops) / sizeof(act_stops[0]); si++) {
+                if (r->stop_ptrs[si] && r->stop_ptrs[si][0]) act_stops[n_act++] = r->stop_ptrs[si];
+            }
+            if (n_act > 0u &&
+                tripi_grammar_validate_stops(r->grammar, act_stops, n_act, gerr, sizeof(gerr)) != TRIPI_GRAMMAR_OK) {
+                if (s->eng && tripi_head_select_engine_set_error) {
+                    tripi_head_select_engine_set_error(s->eng, gerr[0] ? gerr : "tripi-sched: stop conflicts with grammar");
+                }
+                r->ext_state_failed = true;
+                return -1;
+            }
+        }
+        int32_t tok_v     = tripi_tok_vocab_size ? tripi_tok_vocab_size(tok) : s->info.vocab;
+        int32_t gvocab_sz = (s->info.vocab > 0) ? s->info.vocab : tok_v;
+        SchedGrammarVocabFillCtx fctx;
+        memset(&fctx, 0, sizeof(fctx));
+        fctx.tok       = tok;
+        fctx.tok_vocab = tok_v;
+        fctx.bos_id    = tripi_tok_bos_id ? tripi_tok_bos_id(tok) : -1;
+        fctx.pad_id    = tripi_tok_pad_id ? tripi_tok_pad_id(tok) : -1;
+        fctx.mask_id   = tripi_tok_mask_id ? tripi_tok_mask_id(tok) : -1;
+        fctx.mode      = tripi_tok_mode ? tripi_tok_mode(tok) : TRIPI_TOK_MODE_BPE;
+
+        r->gvocab = tripi_grammar_vocab_create_fn(
+            gvocab_sz, (uint64_t)(uintptr_t)tok, sched_grammar_vocab_fill_cb, &fctx);
+        if (!r->gvocab) {
+            r->ext_state_failed = true;
+            return -1;
+        }
+        r->gstate = tripi_grammar_state_create(r->grammar);
+        if (!r->gstate) {
+            r->ext_state_failed = true;
+            return -1;
+        }
+        r->has_grammar = true;
+        for (int i = 0; i < r->n_gen; i++) {
+            if (tripi_grammar_state_advance_token(r->gstate, r->gvocab, r->gen_ids[i]) != TRIPI_GRAMMAR_OK) {
+                r->ext_state_failed = true;
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
+static void sched_decode_raw_tok_bytes(const TriPiTokenizer *tok, int32_t tid,
+                                       char *out_buf, size_t out_cap, size_t *out_len) {
+    if (out_len) *out_len = 0u;
+    if (!out_buf || out_cap == 0u) return;
+    out_buf[0] = '\0';
+    if (!tok || !tripi_sdec_push) return;
+    TriPiStreamDecoder dec;
+    tripi_sdec_init(&dec, tok, true);
+    dec.first_emitted = true;
+    size_t n = tripi_sdec_push(&dec, tid, out_buf, out_cap - 1u);
+    if (dec.pending_len > 0) {
+        size_t pl = (size_t)dec.pending_len;
+        if (pl > sizeof(dec.pending)) pl = sizeof(dec.pending);
+        if (n + pl < out_cap) {
+            memcpy(out_buf + n, dec.pending, pl);
+            n += pl;
+        }
+    }
+    out_buf[n] = '\0';
+    if (out_len) *out_len = n;
+}
+
+static bool sched_deliver_token_logprob(const TriPiTokenizer *tok,
+                                        TriPiSchedReq *r,
+                                        int32_t tok_id,
+                                        const char *piece_opt,
+                                        size_t piece_len) {
+    if (!r || !r->opts.logprobs || !r->opts.logprob_sink ||
+        !r->has_last_sample_res || !r->last_sample_res.has_logprobs) {
+        return true;
+    }
+    const TriPiSampleResult *sres = &r->last_sample_res;
+    char tok_raw[256];
+    size_t tok_raw_len = 0u;
+    const char *bytes_ptr = piece_opt;
+    size_t bytes_len = piece_len;
+    if (!bytes_ptr || bytes_len == 0u) {
+        sched_decode_raw_tok_bytes(tok, tok_id, tok_raw, sizeof(tok_raw), &tok_raw_len);
+        bytes_ptr = tok_raw;
+        bytes_len = tok_raw_len;
+    }
+
+    TriPiLogprobAltInfo alt_info[TRIPI_REQ_OPTS_MAX_TOP_LOGPROBS];
+    char alt_bufs[TRIPI_REQ_OPTS_MAX_TOP_LOGPROBS][128];
+    int32_t n_alt = sres->n_top_logprobs;
+    if (n_alt < 0) n_alt = 0;
+    if (n_alt > TRIPI_REQ_OPTS_MAX_TOP_LOGPROBS) n_alt = TRIPI_REQ_OPTS_MAX_TOP_LOGPROBS;
+
+    for (int32_t k = 0; k < n_alt; k++) {
+        int32_t atid = sres->top_logprobs[k].token_id;
+        size_t alen = 0u;
+        sched_decode_raw_tok_bytes(tok, atid, alt_bufs[k], sizeof(alt_bufs[k]), &alen);
+        alt_info[k].token_id   = atid;
+        alt_info[k].utf8_bytes = alt_bufs[k];
+        alt_info[k].utf8_len   = alen;
+        alt_info[k].logprob    = sres->top_logprobs[k].logprob;
+    }
+
+    TriPiTokenLogprob entry;
+    memset(&entry, 0, sizeof(entry));
+    entry.token_id           = tok_id;
+    entry.utf8_bytes         = bytes_ptr ? bytes_ptr : "";
+    entry.utf8_len           = bytes_len;
+    entry.logprob            = sres->logprob;
+    entry.draw_prob          = sres->draw_prob;
+    entry.top_alternatives   = (n_alt > 0) ? alt_info : NULL;
+    entry.n_top_alternatives = n_alt;
+
+    r->has_last_sample_res = false;
+    return (r->opts.logprob_sink(&entry, r->opts.logprob_sink_user) == 0);
+}
+
+/* R7: Publish a serialized checkpoint slot atomically into cross-process TriPiPrefixIndex. */
+static size_t backend_slot_serialized_size(TriPiScheduler *s, int slot_id);
+static int    backend_slot_serialize(TriPiScheduler *s, int slot_id, void *buf, size_t cap, size_t *out_bytes);
+static int sched_prefix_index_publish_slot(TriPiScheduler *s,
+                                           int slot_id,
+                                           const TriPiPrefixIdentity *pid,
+                                           const TriPiReqOptions *opts,
+                                           const int32_t *toks,
+                                           int32_t n_toks) {
+    if (!s || !s->prefix_idx || !tripi_prefix_index_publish ||
+        slot_id < 0 || !toks || n_toks < 16) {
+        return 0;
+    }
+    size_t blob_sz = backend_slot_serialized_size(s, slot_id);
+    if (blob_sz < 16u || blob_sz > TRIPI_PREFIX_INDEX_MAX_PAYLOAD_BYTES) return -1;
+    uint8_t *blob = (uint8_t *)malloc(blob_sz);
+    if (!blob) return -1;
+    size_t written_sz = 0u;
+    if (backend_slot_serialize(s, slot_id, blob, blob_sz, &written_sz) != 0 ||
+        written_sz != blob_sz) {
+        free(blob);
+        return -1;
+    }
+    TriPiKeyIdentity kid;
+    sched_make_key_identity(pid, &kid);
+    TriPiPrefixPublishResult pres;
+    memset(&pres, 0, sizeof(pres));
+    int rc = tripi_prefix_index_publish(s->prefix_idx, &s->info, &kid, opts,
+                                        toks, n_toks, blob, blob_sz, &pres);
+    free(blob);
+    if (rc == TRIPI_PREFIX_INDEX_OK) {
+        pthread_mutex_lock(&s->mu);
+        s->stats.disk_ckpt_saves++;
+        s->stats.disk_ckpt_last_bytes = pres.file_bytes;
+        pthread_mutex_unlock(&s->mu);
+    }
+    return rc;
+}
+
 static TriPiHeadRoute sched_decide_head(const TriPiScheduler *s,
                                         TriPiHeadPhase phase,
                                         const TriPiGenParams *gp,
@@ -889,7 +1317,7 @@ static TriPiHeadRoute sched_decide_head(const TriPiScheduler *s,
     memset(out, 0, sizeof(*out));
     TriPiCanonSampler cs;
     tripi_canonicalize_sampler(gp, in.vocab, &cs);
-    bool has_ext = tripi_req_opts_has_sampling_extensions(opts);
+    bool has_ext = tripi_req_opts_has_sampling_extensions(opts) || sched_opts_has_ext_sampling(opts);
     if (caps.family == TRIPI_FAMILY_FLUNG) {
         out->route = TRIPI_HEAD_ROUTE_NATIVE_SPECIAL;
         return out->route;
@@ -2393,9 +2821,12 @@ static TriPiSchedReq *sched_q_select_next(
     TriPiSchedReq *winner = sched_q_peek_winner_locked(s, &was_boost);
     if (!winner) return NULL;
 
-    if (mode == SCHED_SEL_BATCH_COMPAT && !req_is_batch_eligible(s, winner)) {
-        if (out_need_drain) *out_need_drain = true;
-        return NULL;
+    if (mode == SCHED_SEL_BATCH_COMPAT) {
+        if (!req_is_batch_eligible(s, winner) ||
+            (s->n_active > 0 && s->active[0] && !sched_req_adapters_match(s->active[0], winner))) {
+            if (out_need_drain) *out_need_drain = true;
+            return NULL;
+        }
     }
     if (reject_single_when_idle && req_wants_single_stream(s, winner, s->n_waiting - 1)) {
         return NULL;
@@ -2576,6 +3007,10 @@ static void req_finish_ex(TriPiScheduler *s, TriPiSchedReq *r, int rc,
                 memcpy(turn_toks + n_pf, r->gen_ids, (size_t)n_gn * sizeof(int32_t));
             }
             compute_prefix_key(&s->info, &r->prefix_id, &r->opts, turn_toks, turn_pos, turn_key);
+            if (s->prefix_idx) {
+                (void)sched_prefix_index_publish_slot(s, r->slot_id, &r->prefix_id, &r->opts,
+                                                      turn_toks, turn_pos);
+            }
         }
     }
 
@@ -2625,6 +3060,11 @@ static bool req_record_token(TriPiScheduler *s, TriPiSchedReq *r, int32_t tok_id
     *out_stop = false;
     const TriPiTokenizer *tok = tripi_engine_tokenizer(s->eng);
     if (tripi_tok_is_eos(tok, tok_id)) {
+        if (r->has_grammar && r->gstate && r->gvocab && tripi_grammar_state_advance_token) {
+            (void)tripi_grammar_state_advance_token(r->gstate, r->gvocab, tok_id);
+            r->grammar_hit_eos = true;
+        }
+        r->has_last_sample_res = false;
         snprintf(r->stats.finish_reason, sizeof(r->stats.finish_reason), "stop");
         *out_stop = true;
         return true;
@@ -2637,6 +3077,17 @@ static bool req_record_token(TriPiScheduler *s, TriPiSchedReq *r, int32_t tok_id
         r->gen_cap = nc;
     }
     r->gen_ids[r->n_gen++] = tok_id;
+
+    if (r->has_penalty_win && tripi_penalty_window_push) {
+        (void)tripi_penalty_window_push(&r->penalty_win, tok_id);
+    }
+    if (r->has_grammar && r->gstate && r->gvocab && tripi_grammar_state_advance_token) {
+        if (tripi_grammar_state_advance_token(r->gstate, r->gvocab, tok_id) != TRIPI_GRAMMAR_OK) {
+            snprintf(r->stats.finish_reason, sizeof(r->stats.finish_reason), "error");
+            *out_stop = true;
+            return false;
+        }
+    }
 
     double now = sched_mono_sec();
     if (r->t_last_tok > 0.0) {
@@ -2654,14 +3105,21 @@ static bool req_record_token(TriPiScheduler *s, TriPiSchedReq *r, int32_t tok_id
     TriPiStopDecStatus ds = tripi_stop_decode_token(&r->sdec, &r->stop_matcher, tok_id,
                                                     piece, sizeof(piece), &plen);
     if (ds == TRIPI_STOP_DEC_ERR) {
+        r->has_last_sample_res = false;
         snprintf(r->stats.finish_reason, sizeof(r->stats.finish_reason), "error");
         *out_stop = true;
         return false;
     }
     if (ds == TRIPI_STOP_DEC_MATCH) {
+        r->has_last_sample_res = false;
         snprintf(r->stats.finish_reason, sizeof(r->stats.finish_reason), "stop");
         *out_stop = true;
         return true;
+    }
+    if (!sched_deliver_token_logprob(tok, r, tok_id, plen > 0 ? piece : NULL, plen)) {
+        snprintf(r->stats.finish_reason, sizeof(r->stats.finish_reason), "cancelled");
+        *out_stop = true;
+        return false;
     }
     if (plen > 0) {
         if (!req_push_piece(r, tok_id, piece, plen)) {
@@ -2678,7 +3136,12 @@ static bool req_record_token(TriPiScheduler *s, TriPiSchedReq *r, int32_t tok_id
         }
     }
     if (r->n_gen >= r->gp.max_new || r->pos + 1 >= s->info.tmax) {
-        snprintf(r->stats.finish_reason, sizeof(r->stats.finish_reason), "length");
+        if (r->has_grammar && r->gstate && !r->grammar_hit_eos && tripi_grammar_state_finish &&
+            tripi_grammar_state_finish(r->gstate, false) == TRIPI_GRAMMAR_INCOMPLETE) {
+            snprintf(r->stats.finish_reason, sizeof(r->stats.finish_reason), "incomplete");
+        } else {
+            snprintf(r->stats.finish_reason, sizeof(r->stats.finish_reason), "length");
+        }
         *out_stop = true;
     }
     return true;
@@ -3121,6 +3584,7 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
  * Path A: Multi-Slot Continuous Batching (B=1..8 on MoE & Qwen4) + Split-Prefix
  * ============================================================================ */
 static inline bool sched_req_is_sampled(const TriPiScheduler *s, const TriPiSchedReq *r) {
+    if (r && r->has_ext_sampling) return true;
     TriPiHeadSelectDecision dec;
     TriPiHeadRoute route = sched_decide_head(s, TRIPI_HEAD_PHASE_BATCH_DECODE,
                                              &r->gp, &r->opts, false, &dec);
@@ -3412,7 +3876,89 @@ static void sched_prepare_newly_admitted(TriPiScheduler *s) {
             }
         } else {
             bool restored_disk = false;
-            if (s->checkpoint_dir[0] &&
+            /* R7: Opt-in cross-process longest-prefix discovery (verifies full v2 identity,
+             * exact tokens, compatibility, and SHA-256 payload under flock LOCK_SH lease). */
+            if (s->prefix_idx && tripi_prefix_index_find_longest &&
+                tripi_prefix_index_lease_read_payload && tripi_prefix_index_lease_release &&
+                (r->opts.state_option_flags & TRIPI_STATE_OPT_NO_PREFIX_REUSE) == 0ULL &&
+                r->ctx_key[0] != '\0' && r->n_prompt > 16) {
+                TriPiKeyIdentity kid;
+                sched_make_key_identity(&r->prefix_id, &kid);
+                TriPiPrefixLease lease;
+                memset(&lease, 0, sizeof(lease));
+                int frc = tripi_prefix_index_find_longest(s->prefix_idx, &s->info, &kid, &r->opts,
+                                                          r->prompt_ids, r->n_prompt, &lease);
+                if (frc == TRIPI_PREFIX_INDEX_HIT && lease.valid &&
+                    lease.n_tokens >= 16 && lease.n_tokens < r->n_prompt &&
+                    lease.payload_bytes > 0u) {
+                    uint8_t *pblob = (uint8_t *)malloc((size_t)lease.payload_bytes);
+                    size_t plen_read = 0u;
+                    bool loaded_ok = false;
+                    if (pblob &&
+                        tripi_prefix_index_lease_read_payload(&lease, pblob, (size_t)lease.payload_bytes, &plen_read) == 0 &&
+                        plen_read == (size_t)lease.payload_bytes) {
+                        int restored_pos = 0;
+                        if (backend_slot_deserialize(s, r->slot_id, pblob, plen_read, &restored_pos) == 0 &&
+                            restored_pos == lease.n_tokens) {
+                            loaded_ok = true;
+                        }
+                    }
+                    free(pblob);
+                    int32_t loaded_len = lease.n_tokens;
+                    uint64_t fbytes    = lease.file_bytes;
+                    char loaded_key[TRIPI_SHA256_HEX];
+                    memcpy(loaded_key, lease.prefix_key_hex, TRIPI_SHA256_HEX);
+                    tripi_prefix_index_lease_release(s->prefix_idx, &lease);
+
+                    if (loaded_ok) {
+                        r->pf_done             = loaded_len;
+                        r->pos                 = loaded_len;
+                        r->prefix_hit          = true;
+                        r->restored_prefix_len = loaded_len;
+                        r->prefix_saved        = (loaded_len >= r->prefix_len);
+                        restored_disk          = true;
+
+                        int eidx = -1;
+                        pthread_mutex_lock(&s->mu);
+                        s->stats.disk_ckpt_hits++;
+                        s->stats.disk_ckpt_last_bytes = fbytes;
+                        s->stats.prefix_hits++;
+                        if (s->stats.prefix_misses > 0) s->stats.prefix_misses--;
+                        int dst_sid = sched_reserve_prefix_slot_locked(s, r->ctx_key, loaded_key, r->prompt_ids, loaded_len, &eidx);
+                        pthread_mutex_unlock(&s->mu);
+                        if (dst_sid >= 0 && eidx >= 0) {
+                            int crc = backend_slot_copy(s, dst_sid, r->slot_id);
+                            pthread_mutex_lock(&s->mu);
+                            if (crc == 0) {
+                                s->prefixes[eidx].complete = true;
+                                if (r->pin_checkpoint) {
+                                    if (r->pinned_entry_idx >= 0 && r->pinned_entry_idx < TRIPI_SCHED_MAX_SLOTS &&
+                                        r->pinned_entry_idx != eidx && s->prefixes[r->pinned_entry_idx].pin_count > 0) {
+                                        s->prefixes[r->pinned_entry_idx].pin_count--;
+                                    }
+                                    r->pinned_entry_idx = eidx;
+                                } else {
+                                    s->prefixes[eidx].pin_count--;
+                                }
+                            } else {
+                                free(s->prefixes[eidx].tokens);
+                                memset(&s->prefixes[eidx], 0, sizeof(PrefixEntry));
+                                s->slot_state[dst_sid] = 0;
+                            }
+                            (void)sched_compute_effective_B_locked(s);
+                            pthread_mutex_unlock(&s->mu);
+                        }
+                    } else {
+                        pthread_mutex_lock(&s->mu);
+                        s->stats.disk_ckpt_rejects++;
+                        pthread_mutex_unlock(&s->mu);
+                    }
+                } else if (lease.valid) {
+                    tripi_prefix_index_lease_release(s->prefix_idx, &lease);
+                }
+            }
+
+            if (!restored_disk && s->checkpoint_dir[0] &&
                 ((r->ctx_key[0] != '\0' && r->n_prompt > 16) ||
                  (r->prefix_len >= 16 && r->prefix_len < r->n_prompt && r->prefix_key[0]))) {
                 uint64_t fbytes = 0;
@@ -3505,20 +4051,89 @@ static int32_t sample_row_from_h(TriPiScheduler *s, TriPiSchedReq *r, const floa
     if (tripi_engine_logits(s->eng, h_row, s->logits_buf) != 0) return -1;
     double head_ms = (sched_mono_sec() - th0) * 1e3;
     double ts0 = sched_mono_sec();
-    bool applied_rep = false;
-    bool need_apply = tripi_head_opts_need_pre_rank_apply
-                    ? tripi_head_opts_need_pre_rank_apply(&r->gp, &r->opts, NULL)
-                    : false;
-    if (need_apply && tripi_head_apply_pre_rank_transforms) {
-        if (tripi_head_apply_pre_rank_transforms(s->logits_buf, s->info.vocab,
-                                                 &r->gp, &r->opts, r->gen_ids, r->n_gen,
-                                                 NULL, NULL, &applied_rep) != 0) {
+
+    int32_t tok = -1;
+    r->has_last_sample_res = false;
+
+    if (r->has_ext_sampling) {
+        /* E4 / E5 / X2 full exact sampler path (min_p, typical_p, presence/frequency penalties,
+         * extended penalty_window, logit_bias, strict grammar mask, DRY/XTC/Mirostat v2, logprobs). */
+        if (sched_req_ensure_ext_state(s, r) != 0) {
             return -1;
         }
+        TriPiSamplerAllowFn allow_fn = NULL;
+        void *allow_user             = NULL;
+        if (r->has_grammar && r->gstate && r->gvocab &&
+            tripi_grammar_allow_ctx_prepare && tripi_grammar_allow_token) {
+            TriPiGrammarStatus mst = tripi_grammar_allow_ctx_prepare(&r->gallow, r->gstate, r->gvocab);
+            if (mst != TRIPI_GRAMMAR_OK) {
+                if (s->eng && tripi_head_select_engine_set_error) {
+                    tripi_head_select_engine_set_error(s->eng, "tripi-sched: impossible grammar continuation");
+                }
+                return -1;
+            }
+            allow_fn   = tripi_grammar_allow_token;
+            allow_user = &r->gallow;
+        }
+
+        TriPiSampleResult sres;
+        memset(&sres, 0, sizeof(sres));
+        int src = -1;
+        if (r->has_adv_sampler && tripi_engine_sample_advanced) {
+            src = tripi_engine_sample_advanced(
+                s->logits_buf, s->info.vocab, &r->gp, &r->opts, &r->adv_params,
+                r->adv_params.mirostat_v2.enabled ? &r->mirostat_st : NULL,
+                r->has_penalty_win ? &r->penalty_win : NULL,
+                r->gen_ids, r->n_gen, &r->rng_state, allow_fn, allow_user, &sres);
+        } else if (r->has_penalty_win && tripi_engine_sample_ex_window) {
+            src = tripi_engine_sample_ex_window(
+                s->logits_buf, s->info.vocab, &r->gp, &r->opts, &r->penalty_win,
+                &r->rng_state, allow_fn, allow_user, &sres);
+        } else if (tripi_engine_sample_ex) {
+            src = tripi_engine_sample_ex(
+                s->logits_buf, s->info.vocab, &r->gp, &r->opts, &r->rng_state,
+                r->gen_ids, r->n_gen, allow_fn, allow_user, &sres);
+        } else {
+            bool applied_rep = false;
+            bool need_apply = tripi_head_opts_need_pre_rank_apply
+                            ? tripi_head_opts_need_pre_rank_apply(&r->gp, &r->opts, NULL)
+                            : false;
+            if (need_apply && tripi_head_apply_pre_rank_transforms) {
+                if (tripi_head_apply_pre_rank_transforms(s->logits_buf, s->info.vocab,
+                                                         &r->gp, &r->opts, r->gen_ids, r->n_gen,
+                                                         allow_fn, allow_user, &applied_rep) != 0) {
+                    return -1;
+                }
+            }
+            TriPiGenParams eff_gp = r->gp;
+            if (applied_rep) eff_gp.repeat_penalty = 1.0f;
+            sres.token_id = tripi_engine_sample(s->logits_buf, s->info.vocab, &eff_gp,
+                                                &r->rng_state, r->gen_ids, r->n_gen);
+            src = (sres.token_id >= 0 && sres.token_id < s->info.vocab) ? 0 : -1;
+        }
+        if (src == 0) {
+            tok = sres.token_id;
+            r->last_sample_res     = sres;
+            r->has_last_sample_res = sres.has_logprobs;
+        }
+    } else {
+        /* Legacy fast path: 100% preserved zero-overhead behavior when no extended options set */
+        bool applied_rep = false;
+        bool need_apply = tripi_head_opts_need_pre_rank_apply
+                        ? tripi_head_opts_need_pre_rank_apply(&r->gp, &r->opts, NULL)
+                        : false;
+        if (need_apply && tripi_head_apply_pre_rank_transforms) {
+            if (tripi_head_apply_pre_rank_transforms(s->logits_buf, s->info.vocab,
+                                                     &r->gp, &r->opts, r->gen_ids, r->n_gen,
+                                                     NULL, NULL, &applied_rep) != 0) {
+                return -1;
+            }
+        }
+        TriPiGenParams eff_gp = r->gp;
+        if (applied_rep) eff_gp.repeat_penalty = 1.0f;
+        tok = tripi_engine_sample(s->logits_buf, s->info.vocab, &eff_gp, &r->rng_state, r->gen_ids, r->n_gen);
     }
-    TriPiGenParams eff_gp = r->gp;
-    if (applied_rep) eff_gp.repeat_penalty = 1.0f;
-    int32_t tok = tripi_engine_sample(s->logits_buf, s->info.vocab, &eff_gp, &r->rng_state, r->gen_ids, r->n_gen);
+
     double samp_ms = (sched_mono_sec() - ts0) * 1e3;
     pthread_mutex_lock(&s->mu);
     s->stats.batch_head_ms += head_ms;
@@ -3562,7 +4177,8 @@ static void sched_sample_batch_from_h(
             row_failed[i] = true;
             continue;
         }
-        if (route == TRIPI_HEAD_ROUTE_TOPK && dec.eff_top_k >= 1 && dec.eff_top_k <= 256) {
+        if (!reqs[i]->has_ext_sampling &&
+            route == TRIPI_HEAD_ROUTE_TOPK && dec.eff_top_k >= 1 && dec.eff_top_k <= 256) {
             TriPiCanonSampler cs;
             tripi_canonicalize_sampler(&reqs[i]->gp, s->info.vocab, &cs);
             memcpy(s->h_sampled_buf + (size_t)n_tk * (size_t)s->info.H,
@@ -3841,6 +4457,10 @@ static void sched_step_active_batch(TriPiScheduler *s) {
                             (void)sched_compute_effective_B_locked(s);
                             pthread_mutex_unlock(&s->mu);
                         }
+                        if (s->prefix_idx) {
+                            (void)sched_prefix_index_publish_slot(s, r->slot_id, &r->prefix_id, &r->opts,
+                                                                  r->prompt_ids, r->prefix_len);
+                        }
                         if (s->checkpoint_dir[0]) {
                             (void)sched_disk_ckpt_enqueue_save(s, r->slot_id, r->req_gen,
                                                                r->ctx_key, r->prefix_key,
@@ -3914,7 +4534,7 @@ static void sched_step_active_batch(TriPiScheduler *s) {
         TriPiHeadSelectDecision rdec;
         TriPiHeadRoute rroute = sched_decide_head(s, TRIPI_HEAD_PHASE_BATCH_DECODE,
                                                   &r->gp, &r->opts, false, &rdec);
-        if (rroute != TRIPI_HEAD_ROUTE_ARGMAX) {
+        if (r->has_ext_sampling || rroute != TRIPI_HEAD_ROUTE_ARGMAX) {
             dec_sampled = true;
             all_pld_eligible = false;
         }
@@ -4708,7 +5328,33 @@ TriPiScheduler *tripi_scheduler_create(TriPiEngine *eng, const TriPiSchedulerCon
         (void)sched_disk_worker_start(s);
     }
 
+    /* R7: Opt-in cross-process longest-prefix index (default OFF unless TRIPI_PREFIX_INDEX_DIR
+     * is set or tripi_scheduler_attach_prefix_index() is called). Keeps --checkpoint-dir intact. */
+    {
+        const char *px_env = getenv("TRIPI_PREFIX_INDEX_DIR");
+        if (px_env && px_env[0] && tripi_prefix_index_config_default && tripi_prefix_index_open) {
+            TriPiPrefixIndexConfig pxcfg;
+            tripi_prefix_index_config_default(&pxcfg);
+            pxcfg.dir               = px_env;
+            pxcfg.min_prefix_tokens = 16;
+            pxcfg.min_tail_tokens   = 1;
+            s->prefix_idx = tripi_prefix_index_open(&pxcfg);
+            if (s->prefix_idx) {
+                snprintf(s->prefix_index_dir, sizeof(s->prefix_index_dir), "%s", px_env);
+            } else {
+                fprintf(stderr,
+                        "[tripi-sched] warning: failed to open TRIPI_PREFIX_INDEX_DIR '%s'; "
+                        "cross-process prefix index disabled for this scheduler\n",
+                        px_env);
+            }
+        }
+    }
+
     if (pthread_create(&s->timer_thread, NULL, sched_expiry_timer_main, s) != 0) {
+        if (s->prefix_idx && tripi_prefix_index_close) {
+            tripi_prefix_index_close(s->prefix_idx);
+            s->prefix_idx = NULL;
+        }
         sched_disk_worker_destroy(s);
         pthread_cond_destroy(&s->timer_cv);
         s->timer_cv_init = false;
@@ -4728,7 +5374,11 @@ TriPiScheduler *tripi_scheduler_create(TriPiEngine *eng, const TriPiSchedulerCon
         pthread_mutex_unlock(&s->mu);
         pthread_join(s->timer_thread, NULL);
         s->timer_thread_started = false;
-        sched_disk_worker_destroy(s);
+        if (s->prefix_idx && tripi_prefix_index_close) {
+        tripi_prefix_index_close(s->prefix_idx);
+        s->prefix_idx = NULL;
+    }
+    sched_disk_worker_destroy(s);
         pthread_cond_destroy(&s->timer_cv);
         s->timer_cv_init = false;
         pthread_cond_destroy(&s->excl_cv);
@@ -4797,6 +5447,10 @@ void tripi_scheduler_stop(TriPiScheduler *s) {
 void tripi_scheduler_destroy(TriPiScheduler *s) {
     if (!s) return;
     tripi_scheduler_stop(s);
+    if (s->prefix_idx && tripi_prefix_index_close) {
+        tripi_prefix_index_close(s->prefix_idx);
+        s->prefix_idx = NULL;
+    }
     sched_disk_worker_destroy(s);
     for (int i = 0; i < TRIPI_SCHED_MAX_SLOTS; i++) {
         free(s->prefixes[i].tokens);
@@ -5051,6 +5705,7 @@ TriPiSchedReq *tripi_scheduler_submit_ex(TriPiScheduler *s, const TriPiSchedSubm
             goto fail_oom;
         }
     }
+    r->has_ext_sampling = sched_opts_has_ext_sampling(&r->opts);
 
     size_t palloc = (sub->n_prompt > 0) ? (size_t)sub->n_prompt : 1u;
     r->prompt_ids = (int32_t *)malloc(palloc * sizeof(int32_t));
@@ -5493,4 +6148,41 @@ void tripi_scheduler_tenant_counts(TriPiScheduler *s, const char *tenant_id,
         if (out_active)  *out_active  = s->tenants[idx].active_count;
     }
     pthread_mutex_unlock(&s->mu);
+}
+
+/* R7: Programmatically attach (or detach when dir == NULL) a cross-process prefix index
+ * on a scheduler instance without touching the existing --checkpoint-dir .tckp path. */
+typedef struct {
+    TriPiScheduler *sched;
+    const char     *dir;
+} SchedAttachPrefixCtx;
+
+static int sched_attach_prefix_excl_cb(void *vctx) {
+    SchedAttachPrefixCtx *ctx = (SchedAttachPrefixCtx *)vctx;
+    TriPiScheduler *s = ctx->sched;
+    if (s->prefix_idx && tripi_prefix_index_close) {
+        tripi_prefix_index_close(s->prefix_idx);
+        s->prefix_idx = NULL;
+    }
+    s->prefix_index_dir[0] = '\0';
+    if (!ctx->dir || !ctx->dir[0]) return 0;
+    if (!tripi_prefix_index_config_default || !tripi_prefix_index_open) return -ENOSYS;
+    TriPiPrefixIndexConfig pxcfg;
+    tripi_prefix_index_config_default(&pxcfg);
+    pxcfg.dir               = ctx->dir;
+    pxcfg.min_prefix_tokens = 16;
+    pxcfg.min_tail_tokens   = 1;
+    s->prefix_idx = tripi_prefix_index_open(&pxcfg);
+    if (!s->prefix_idx) return -EIO;
+    snprintf(s->prefix_index_dir, sizeof(s->prefix_index_dir), "%s", ctx->dir);
+    return 0;
+}
+
+int tripi_scheduler_attach_prefix_index(TriPiScheduler *sched, const char *dir) {
+    if (!sched) return -EINVAL;
+    SchedAttachPrefixCtx ctx = { sched, dir };
+    if (sched->thread_started) {
+        return tripi_scheduler_run_exclusive(sched, sched_attach_prefix_excl_cb, &ctx);
+    }
+    return sched_attach_prefix_excl_cb(&ctx);
 }

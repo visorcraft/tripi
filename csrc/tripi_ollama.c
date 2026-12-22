@@ -16,8 +16,23 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "tripi_gen_compat.h"
 #include "tripi_time.h"
 #include "tripi_version.h"
+
+/* Weak linkage for P2 unified generation compat so standalone Ollama unit harnesses
+ * (test-ollama-unit, test-api-transcript-goldens) link cleanly without tripi_gen_compat.c. */
+#if defined(__GNUC__)
+extern __typeof__(tripi_gen_compat_parse_ollama)      tripi_gen_compat_parse_ollama      __attribute__((weak));
+extern __typeof__(tripi_gen_compat_result_free)       tripi_gen_compat_result_free       __attribute__((weak));
+extern __typeof__(tripi_gen_compat_finish_reason_str) tripi_gen_compat_finish_reason_str __attribute__((weak));
+#endif
+
+static _Thread_local const TriPiJson *g_ollama_tls_req_json = NULL;
+
+const TriPiJson *tripi_ollama_current_request_json(void) {
+    return g_ollama_tls_req_json;
+}
 
 /* ============================================================================
  * Pure Helpers
@@ -1535,6 +1550,23 @@ static void handle_ollama_infer(TriPiHttpConn *conn, const TriPiHttpReq *req, Tr
             (void)tripi_http_conn_send_ollama_error(conn, 400, "Bad Request", ferr);
             return;
         }
+        if (tripi_gen_compat_parse_ollama && tripi_gen_compat_result_free) {
+            TriPiGenCompatResult cres;
+            TriPiGenCompatError  cerr;
+            memset(&cerr, 0, sizeof(cerr));
+            if (tripi_gen_compat_parse_ollama(j, is_chat, NULL, &oreq.gp,
+                                              oreq.custom_stops, oreq.n_custom_stops,
+                                              &cres, &cerr) != 0) {
+                tripi_json_free(oreq.jmsgs);
+                tripi_json_free(j);
+                int cst = (cerr.http_status >= 400 && cerr.http_status <= 599) ? cerr.http_status : 400;
+                (void)tripi_http_conn_send_ollama_error(conn, cst, ollama_status_text(cst),
+                                                        cerr.message[0] ? cerr.message : "invalid generation parameters");
+                return;
+            }
+            oreq.gp = cres.gp;
+            tripi_gen_compat_result_free(&cres);
+        }
     } else if (jopts && jopts->type != TRIPI_JSON_NULL && jopts->type != TRIPI_JSON_OBJECT) {
         tripi_json_free(oreq.jmsgs);
         tripi_json_free(j);
@@ -1565,7 +1597,11 @@ static void handle_ollama_infer(TriPiHttpConn *conn, const TriPiHttpReq *req, Tr
     memset(&sout, 0, sizeof(sout));
     int err_status = 500;
     char err_msg[256] = {0};
-    if (ctx->backend.submit(ctx->backend_user, &oreq, &sout, &err_status, err_msg, sizeof(err_msg)) != 0) {
+    const TriPiJson *prev_tls_j = g_ollama_tls_req_json;
+    g_ollama_tls_req_json = j;
+    int sub_rc = ctx->backend.submit(ctx->backend_user, &oreq, &sout, &err_status, err_msg, sizeof(err_msg));
+    g_ollama_tls_req_json = prev_tls_j;
+    if (sub_rc != 0) {
         tripi_json_free(oreq.jresponse_format);
         tripi_json_free(oreq.jmsgs);
         tripi_json_free(j);
@@ -1664,7 +1700,10 @@ static void handle_ollama_infer(TriPiHttpConn *conn, const TriPiHttpReq *req, Tr
     if (total_ns < 0) total_ns = 0;
     int64_t pf_ns  = (int64_t)(st.prefill_s * 1e9);
     int64_t dec_ns = (int64_t)(st.decode_s * 1e9);
-    const char *done_reason = st.finish_reason[0] ? st.finish_reason : "stop";
+    const char *raw_done_reason = st.finish_reason[0] ? st.finish_reason : "stop";
+    const char *done_reason = tripi_gen_compat_finish_reason_str
+                            ? tripi_gen_compat_finish_reason_str(raw_done_reason, false)
+                            : raw_done_reason;
 
     TriPiJsonBuf jb;
     tripi_jb_init(&jb, text_len + 512u);
