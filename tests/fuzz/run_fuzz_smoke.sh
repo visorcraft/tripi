@@ -8,7 +8,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 FUZZ_DIR="$ROOT/tests/fuzz"
-TARGETS="${FUZZ_TARGETS:-json mkkv gguf safetensors http catalog auth grammar jinja upload}"
+TARGETS="${FUZZ_TARGETS:-json mkkv gguf safetensors http catalog auth grammar jinja upload manifest}"
 FUZZ_SECONDS="${FUZZ_SECONDS:-3}"
 FUZZ_MUTATE_ITERS="${FUZZ_MUTATE_ITERS:-500}"
 BUILD_ONLY_DIR=""
@@ -132,6 +132,22 @@ build_target() {
                 "$ROOT/csrc/tripi_strict_cfg.c" \
                 "$ROOT/csrc/tripi_json.c" \
                 "$ROOT/csrc/tripi_hash.c" \
+                -lm -pthread -o "$out"
+            ;;
+        manifest)
+            "$cc_bin" "${cflags[@]}" "${extra_src[@]}" \
+                "$FUZZ_DIR/fuzz_manifest.c" \
+                "$ROOT/csrc/tripi_ollama_hub.c" \
+                "$ROOT/csrc/tripi_upload.c" \
+                "$ROOT/csrc/tripi_model_manager.c" \
+                "$ROOT/csrc/tripi_lora_registry.c" \
+                "$ROOT/csrc/tripi_req_opts.c" \
+                "$ROOT/csrc/tripi_auth.c" \
+                "$ROOT/csrc/tripi_strict_cfg.c" \
+                "$ROOT/csrc/tripi_server_http.c" \
+                "$ROOT/csrc/tripi_json.c" \
+                "$ROOT/csrc/tripi_hash.c" \
+                "$ROOT/csrc/tripi_tools.c" \
                 -lm -pthread -o "$out"
             ;;
         *)

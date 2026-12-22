@@ -243,6 +243,7 @@ int tripi_v2_moe_slot_copy(int dst_slot, int src_slot) {
 int tripi_v2_moe_slot_save(int slot_id, int n_pos) {
     if (!M.active || M.loopres_active || slot_id < 0 || slot_id >= MOE_MAX_SLOTS || n_pos < 0 || n_pos > M.spec.tmax) return -1;
     if (M.kv_ring_cap > 0) return -2; /* Bounded-KV ring slots use single-stream ring layout */
+    if (v2_moe_kv_page_is_approx() != 0) return -4; /* Never publish approximate sparse KV-page state as an exact checkpoint */
     if (moe_slot_ensure_internal(slot_id, n_pos + 16, 0) != 0) return -3;
     V2MoeStateSlot *dst = &MOE_SLOTS[slot_id];
     const TriPiMoeSpec *s = &M.spec;
@@ -297,6 +298,7 @@ static size_t moe_slot_blob_size_for_pos(int n_pos) {
 
 size_t tripi_v2_moe_slot_serialized_size(int slot_id) {
     if (!M.active || slot_id < 0 || slot_id >= MOE_MAX_SLOTS || !MOE_SLOTS[slot_id].allocated) return 0;
+    if (v2_moe_kv_page_is_approx() != 0) return 0;
     return moe_slot_blob_size_for_pos(MOE_SLOTS[slot_id].n_pos);
 }
 
@@ -304,6 +306,7 @@ int tripi_v2_moe_slot_serialize(int slot_id, void *buf, size_t buf_cap, size_t *
     if (out_bytes) *out_bytes = 0;
     if (!M.active || M.loopres_active || !buf || slot_id < 0 || slot_id >= MOE_MAX_SLOTS || !MOE_SLOTS[slot_id].allocated) return -1;
     if (M.kv_ring_cap > 0) return -2;
+    if (v2_moe_kv_page_is_approx() != 0) return -4; /* Never serialize approximate sparse KV-page state into an exact checkpoint */
     const V2MoeStateSlot *src = &MOE_SLOTS[slot_id];
     const int n_pos = src->n_pos;
     size_t need = moe_slot_blob_size_for_pos(n_pos);

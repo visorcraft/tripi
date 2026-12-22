@@ -25,9 +25,9 @@ make ci-host
 bash scripts/ci_host_suites.sh
 ```
 
-`scripts/ci_host_suites.sh` verifies `VERSION` / `csrc/tripi_version.h` sync, explicit `csrc/exports/libtripi_engine.map` hygiene, bidirectional manifest completeness against `Makefile` and `tests/host/run_section9_models.sh`, and `TRIPI_MODELS_DIR=/nonexistent` locality (strictly local to `anima_dit_unit` in `Makefile`'s `sanitize` target, never exported globally). It runs and reports all **74 manifest entries** separately with sanitizer mode tracking and unexpected-skip detection:
+`scripts/ci_host_suites.sh` verifies `VERSION` / `csrc/tripi_version.h` sync, explicit `csrc/exports/libtripi_engine.map` hygiene, bidirectional manifest completeness against `Makefile` and `tests/host/run_section9_models.sh`, and `TRIPI_MODELS_DIR=/nonexistent` locality (strictly local to `anima_dit_unit` in `Makefile`'s `sanitize` target, never exported globally). It runs and reports all **80 manifest entries** separately with sanitizer mode tracking and unexpected-skip detection:
 
-### 2.1 Make Host Targets (63 Entries)
+### 2.1 Make Host Targets (69 Entries)
 
 | # | Make Target | Sanitizer / Verification Mode |
 |---:|---|---|
@@ -56,7 +56,7 @@ bash scripts/ci_host_suites.sh
 | 23 | `test-sampler-golden` | ASan + UBSan + LSan (137 pointer-free sampler goldens from unchanged `tripi_sampler.c`) |
 | 24 | `test-api-transcript-goldens` | ASan + UBSan + LSan (CLI/OpenAI/Ollama transcript goldens) |
 | 25 | `test-eval-harness-unit` | Shell / Python 3 (`scripts/eval/ref_eval.py` & `board_eval_driver.py`) |
-| 26 | `test-fuzz-corpus` | ASan + UBSan + LSan (10 parser corpora: json, mkkv, gguf, safetensors, http, catalog, auth, grammar, jinja, upload) |
+| 26 | `test-fuzz-corpus` | ASan + UBSan + LSan (11 parser corpora: json, mkkv, gguf, safetensors, http, catalog, auth, grammar, jinja, upload, manifest) |
 | 27 | `test-strict-cfg-unit` | ASan + UBSan + LSan (`tripi_strict_cfg` strict JSON config reader) |
 | 28 | `test-safetensors-portable-unit` | ASan + UBSan + LSan (portable IEEE-754 FP16 & st/lora/detect buffer opens) |
 | 29 | `test-req-opts-unit` | ASan + UBSan + LSan, TSan (`TriPiReqOptions`, v2 keys, MKKV transfer, disjoint batches) |
@@ -94,32 +94,38 @@ bash scripts/ci_host_suites.sh
 | 61 | `test-lora-registry-unit` | ASan + UBSan + LSan, TSan (S7 authorized request-selected LoRA registry, fail-closed SHA-256, E2 keys, deferred unload) |
 | 62 | `test-embed-contextual-unit` | ASan + UBSan + LSan, TSan (V2 contextual embeddings, `0x7FC0BEEF` hidden sentinel check, Matryoshka, `TriPiEmbedOwner`) |
 | 63 | `test-bert-encoder-unit` | ASan + UBSan + LSan, TSan (V7 true bidirectional BERT/XLM-R encoder, float64 parity, pad-mask invariance, causal GGUF reject) |
+| 64 | `test-container-unit` | Shell / container packaging (D3 ARM64 Dockerfile, PID 1 SIGTERM forwarder, GPU-free guards, zero-SIGKILL teardown) |
+| 65 | `test-kv-batch-unit` | ASan + UBSan + LSan, TSan (X3 request-selectable KV profiles, X4 per-backend batching & routing prefetch) |
+| 66 | `test-ollama-hub-unit` | ASan + UBSan + LSan, TSan (S8 Ollama content-addressed blobs, manifest GC, live-lease protection, opt-in remote hub) |
+| 67 | `test-kv-page-unit` | ASan + UBSan + LSan, TSan (Wave 7A KV-page min-max scorer/selector & Wave 7B opt-in M=1 paged/shadow CPU attention) |
+| 68 | `test-rerank-migrate-unit` | ASan + UBSan + LSan, TSan (V3 embed micro-batching/co-residency, V4 cross-encoder rerank, V5 recall vector migration) |
+| 69 | `test-artifacts-fetch-unit` | ASan + UBSan + LSan, TSan (D4 authenticated `/v1/files` & `/v1/batches`, D6 guarded media fetch & SSRF/pixel-bomb limits) |
 
 ### 2.2 Section 9 Model Host Programs (3 Separate Entries from `tests/host/run_section9_models.sh`)
 
 | # | Entry | Sanitizer Mode |
 |---:|---|---|
-| 64 | `section9:test_bonsai2_vision` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
-| 65 | `section9:test_nemotron_cascade3` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
-| 66 | `section9:test_ideogram4` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
+| 70 | `section9:test_bonsai2_vision` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
+| 71 | `section9:test_nemotron_cascade3` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
+| 72 | `section9:test_ideogram4` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
 
 ### 2.3 Standalone Decode-Acceleration Sanitizer Build (1 Entry)
 
 | # | Entry | Sanitizer Mode |
 |---:|---|---|
-| 67 | `standalone:test_decode_accel_unit` | ASan + UBSan + LSan (`tests/host/test_decode_accel_unit.c` + `csrc/tripi_sampler.c`) |
+| 73 | `standalone:test_decode_accel_unit` | ASan + UBSan + LSan (`tests/host/test_decode_accel_unit.c` + `csrc/tripi_sampler.c`) |
 
 ### 2.4 Script Dry Runs (7 Separate Entries)
 
 | # | Entry | Command |
 |---:|---|---|
-| 68 | `dry-run:agent-gauntlet` | `bash scripts/run_agent_gauntlet.sh --dry-run` |
-| 69 | `dry-run:agent-gauntlet-recall-eval` | `bash scripts/run_agent_gauntlet.sh --recall-eval --dry-run` |
-| 70 | `dry-run:agent-gauntlet-recall-eval-matrix` | `bash scripts/run_agent_gauntlet.sh --recall-eval-matrix --dry-run` |
-| 71 | `dry-run:panvk-splitk-probe` | `bash scripts/run_panvk_splitk_probe.sh --dry-run` |
-| 72 | `dry-run:gemma4-spec-prefill-probe` | `bash scripts/run_gemma4_spec_prefill_probe.sh --dry-run` |
-| 73 | `dry-run:mkkv-vs-text-probe` | `bash scripts/run_mkkv_vs_text_probe.sh --dry-run` |
-| 74 | `dry-run:embed-eval-probe` | `bash scripts/run_embed_eval_probe.sh --dry-run` |
+| 74 | `dry-run:agent-gauntlet` | `bash scripts/run_agent_gauntlet.sh --dry-run` |
+| 75 | `dry-run:agent-gauntlet-recall-eval` | `bash scripts/run_agent_gauntlet.sh --recall-eval --dry-run` |
+| 76 | `dry-run:agent-gauntlet-recall-eval-matrix` | `bash scripts/run_agent_gauntlet.sh --recall-eval-matrix --dry-run` |
+| 77 | `dry-run:panvk-splitk-probe` | `bash scripts/run_panvk_splitk_probe.sh --dry-run` |
+| 78 | `dry-run:gemma4-spec-prefill-probe` | `bash scripts/run_gemma4_spec_prefill_probe.sh --dry-run` |
+| 79 | `dry-run:mkkv-vs-text-probe` | `bash scripts/run_mkkv_vs_text_probe.sh --dry-run` |
+| 80 | `dry-run:embed-eval-probe` | `bash scripts/run_embed_eval_probe.sh --dry-run` |
 
 ### 2.5 CI Gate Negative & Safety Self-Tests
 

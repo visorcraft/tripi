@@ -159,6 +159,7 @@ TRIPI_ENGINE_1.0 {
         tripi_detect_open;
         tripi_detect_score_text;
         tripi_detect_validate_text;
+        tripi_dev_lease_snapshot_in;
         tripi_format_error;
         tripi_format_usage;
         tripi_g4_logits_cache_invalidate_eng;
@@ -256,6 +257,7 @@ TRIPI_ENGINE_1.0 {
         tripi_json_get_str;
         tripi_json_len;
         tripi_json_parse;
+        tripi_json_parse_ex;
         tripi_lora_parse_cli_arg;
         tripi_mm_close;
         tripi_mm_info;
@@ -285,6 +287,7 @@ TRIPI_ENGINE_1.0 {
         tripi_sdec_push;
         tripi_sha256_bytes_hex;
         tripi_sha256_file_fast;
+        tripi_sha256_file_full;
         tripi_sha256_final;
         tripi_sha256_hex;
         tripi_sha256_init;
