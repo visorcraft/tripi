@@ -155,6 +155,7 @@ typedef struct {
 /* Extracted & normalized credentials + tenant/CORS headers (holds digest, never raw secret). */
 typedef struct {
     TriPiAuthCredStatus cred_status;
+    bool                header_syntax_error; /* structural/framing error (NUL, bad name, bare CR/LF) */
     uint8_t             token_digest[TRIPI_SHA256_BYTES]; /* SHA-256(token) when cred_status == OK */
     char                bearer_sha256_hex[TRIPI_SHA256_HEX]; /* SHA-256("Bearer " + token) for legacy tenant parity */
     bool                has_tenant_hdr;

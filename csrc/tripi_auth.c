@@ -1304,7 +1304,11 @@ int tripi_auth_parse_raw_headers(const TriPiAuthRawHeader *hdrs, size_t n_hdrs,
     }
 
     bool    seen_auth   = false;
+    bool    auth_ok     = false;
     bool    seen_apikey = false;
+    bool    key_ok      = false;
+    TriPiAuthCredStatus cred_err = TRIPI_AUTH_CRED_NONE;
+    char    cred_err_msg[128] = {0};
     uint8_t auth_dig[TRIPI_SHA256_BYTES];
     uint8_t key_dig[TRIPI_SHA256_BYTES];
     char    auth_bhex[TRIPI_SHA256_HEX];
@@ -1325,15 +1329,24 @@ int tripi_auth_parse_raw_headers(const TriPiAuthRawHeader *hdrs, size_t n_hdrs,
         size_t      vlen = hdrs[i].value_len;
 
         if (!name || nlen == 0u || memchr(name, '\0', nlen) != NULL) {
-            auth_set_err(err_buf, err_cap, "invalid or NUL-containing header name");
+            out->header_syntax_error = true;
+            if (cred_err == TRIPI_AUTH_CRED_NONE) {
+                cred_err = TRIPI_AUTH_CRED_ERR_MALFORMED;
+                snprintf(cred_err_msg, sizeof(cred_err_msg),
+                         "invalid or NUL-containing header name");
+            }
             rc = -1;
-            goto cleanup;
+            continue;
         }
         if (vlen > 0u && (!val || memchr(val, '\0', vlen) != NULL)) {
-            out->cred_status = TRIPI_AUTH_CRED_ERR_MALFORMED;
-            auth_set_err(err_buf, err_cap, "embedded NUL byte in HTTP header value");
+            out->header_syntax_error = true;
+            if (cred_err == TRIPI_AUTH_CRED_NONE) {
+                cred_err = TRIPI_AUTH_CRED_ERR_MALFORMED;
+                snprintf(cred_err_msg, sizeof(cred_err_msg),
+                         "embedded NUL byte in HTTP header value");
+            }
             rc = -1;
-            goto cleanup;
+            continue;
         }
 
         const char *tv = "";
@@ -1342,40 +1355,49 @@ int tripi_auth_parse_raw_headers(const TriPiAuthRawHeader *hdrs, size_t n_hdrs,
 
         if (nlen == 13u && auth_strncaseeq(name, "Authorization", 13u)) {
             if (seen_auth) {
-                out->cred_status = TRIPI_AUTH_CRED_ERR_DUPLICATE;
-                auth_set_err(err_buf, err_cap, "duplicate Authorization header");
+                /* Duplicate Authorization header always upgrades to DUPLICATE (400) */
+                cred_err = TRIPI_AUTH_CRED_ERR_DUPLICATE;
+                snprintf(cred_err_msg, sizeof(cred_err_msg), "duplicate Authorization header");
+                auth_ok = false;
                 rc = -1;
-                goto cleanup;
+                continue;
             }
             seen_auth = true;
             TriPiAuthCredStatus cs = parse_bearer_token(tv, tlen, auth_dig, auth_bhex);
             if (cs != TRIPI_AUTH_CRED_OK) {
-                out->cred_status = cs;
-                auth_set_err(err_buf, err_cap,
+                if (cred_err == TRIPI_AUTH_CRED_NONE) {
+                    cred_err = cs;
+                    snprintf(cred_err_msg, sizeof(cred_err_msg), "%s",
                              cs == TRIPI_AUTH_CRED_ERR_EMPTY     ? "empty Authorization Bearer credential" :
                              cs == TRIPI_AUTH_CRED_ERR_OVERSIZED ? "oversized Authorization Bearer credential" :
                                                                    "malformed Authorization header (expected 'Bearer <token>')");
+                }
                 rc = -1;
-                goto cleanup;
+                continue;
             }
+            auth_ok = true;
         } else if (nlen == 9u && auth_strncaseeq(name, "X-API-Key", 9u)) {
             if (seen_apikey) {
-                out->cred_status = TRIPI_AUTH_CRED_ERR_DUPLICATE;
-                auth_set_err(err_buf, err_cap, "duplicate X-API-Key header");
+                cred_err = TRIPI_AUTH_CRED_ERR_DUPLICATE;
+                snprintf(cred_err_msg, sizeof(cred_err_msg), "duplicate X-API-Key header");
+                key_ok = false;
                 rc = -1;
-                goto cleanup;
+                continue;
             }
             seen_apikey = true;
             TriPiAuthCredStatus cs = parse_api_key_token(tv, tlen, key_dig, key_bhex);
             if (cs != TRIPI_AUTH_CRED_OK) {
-                out->cred_status = cs;
-                auth_set_err(err_buf, err_cap,
+                if (cred_err == TRIPI_AUTH_CRED_NONE) {
+                    cred_err = cs;
+                    snprintf(cred_err_msg, sizeof(cred_err_msg), "%s",
                              cs == TRIPI_AUTH_CRED_ERR_EMPTY     ? "empty X-API-Key header" :
                              cs == TRIPI_AUTH_CRED_ERR_OVERSIZED ? "oversized X-API-Key header" :
                                                                    "malformed X-API-Key header");
+                }
                 rc = -1;
-                goto cleanup;
+                continue;
             }
+            key_ok = true;
         } else if ((nlen == 11u && auth_strncaseeq(name, "X-Tenant-Id", 11u)) ||
                    (nlen == 14u && auth_strncaseeq(name, "X-TriPi-Tenant", 14u))) {
             bool is_tripi_hdr = (nlen == 14u);
@@ -1456,30 +1478,34 @@ int tripi_auth_parse_raw_headers(const TriPiAuthRawHeader *hdrs, size_t n_hdrs,
         }
     }
 
-    if (seen_auth && seen_apikey) {
+    if (cred_err != TRIPI_AUTH_CRED_NONE) {
+        out->cred_status = cred_err;
+        if (cred_err_msg[0]) auth_set_err(err_buf, err_cap, "%s", cred_err_msg);
+        rc = -1;
+    } else if (auth_ok && key_ok) {
         if (auth_ct_eq32(auth_dig, key_dig) != 1u) {
             out->cred_status = TRIPI_AUTH_CRED_ERR_CONFLICTING;
             auth_set_err(err_buf, err_cap,
                          "conflicting Authorization and X-API-Key credentials");
             rc = -1;
-            goto cleanup;
+        } else {
+            out->cred_status = TRIPI_AUTH_CRED_OK;
+            memcpy(out->token_digest, auth_dig, TRIPI_SHA256_BYTES);
+            memcpy(out->bearer_sha256_hex, auth_bhex, sizeof(out->bearer_sha256_hex));
         }
+    } else if (auth_ok) {
         out->cred_status = TRIPI_AUTH_CRED_OK;
         memcpy(out->token_digest, auth_dig, TRIPI_SHA256_BYTES);
         memcpy(out->bearer_sha256_hex, auth_bhex, sizeof(out->bearer_sha256_hex));
-    } else if (seen_auth) {
-        out->cred_status = TRIPI_AUTH_CRED_OK;
-        memcpy(out->token_digest, auth_dig, TRIPI_SHA256_BYTES);
-        memcpy(out->bearer_sha256_hex, auth_bhex, sizeof(out->bearer_sha256_hex));
-    } else if (seen_apikey) {
+    } else if (key_ok) {
         out->cred_status = TRIPI_AUTH_CRED_OK;
         memcpy(out->token_digest, key_dig, TRIPI_SHA256_BYTES);
         memcpy(out->bearer_sha256_hex, key_bhex, sizeof(out->bearer_sha256_hex));
     } else {
         out->cred_status = TRIPI_AUTH_CRED_NONE;
     }
+    if (out->header_syntax_error) rc = -1;
 
-cleanup:
     auth_secure_zero(auth_dig, sizeof(auth_dig));
     auth_secure_zero(key_dig, sizeof(key_dig));
     auth_secure_zero(auth_bhex, sizeof(auth_bhex));
@@ -1500,12 +1526,14 @@ int tripi_auth_parse_header_block(const char *block, size_t len,
 
     if (!block || len == 0u) return 0;
     if (len > TRIPI_HTTP_MAX_HEADER_BYTES) {
-        out->cred_status = TRIPI_AUTH_CRED_ERR_OVERSIZED;
+        out->header_syntax_error = true;
+        out->cred_status         = TRIPI_AUTH_CRED_ERR_OVERSIZED;
         auth_set_err(err_buf, err_cap, "header block exceeds 64 KiB limit");
         return -1;
     }
     if (memchr(block, '\0', len) != NULL) {
-        out->cred_status = TRIPI_AUTH_CRED_ERR_MALFORMED;
+        out->header_syntax_error = true;
+        out->cred_status         = TRIPI_AUTH_CRED_ERR_MALFORMED;
         auth_set_err(err_buf, err_cap, "embedded NUL byte in HTTP header block");
         return -1;
     }
@@ -1522,13 +1550,15 @@ int tripi_auth_parse_header_block(const char *block, size_t len,
         if (pos < len) {
             if (block[pos] == '\r') {
                 if (pos + 1u >= len || block[pos + 1u] != '\n') {
-                    out->cred_status = TRIPI_AUTH_CRED_ERR_MALFORMED;
+                    out->header_syntax_error = true;
+                    out->cred_status         = TRIPI_AUTH_CRED_ERR_MALFORMED;
                     auth_set_err(err_buf, err_cap, "bare CR in header block");
                     return -1;
                 }
                 pos += 2u;
             } else {
-                out->cred_status = TRIPI_AUTH_CRED_ERR_MALFORMED;
+                out->header_syntax_error = true;
+                out->cred_status         = TRIPI_AUTH_CRED_ERR_MALFORMED;
                 auth_set_err(err_buf, err_cap, "bare LF in header block");
                 return -1;
             }
@@ -1538,26 +1568,30 @@ int tripi_auth_parse_header_block(const char *block, size_t len,
 
         const char *line = block + line_start;
         if (line[0] == ' ' || line[0] == '\t') {
-            out->cred_status = TRIPI_AUTH_CRED_ERR_MALFORMED;
+            out->header_syntax_error = true;
+            out->cred_status         = TRIPI_AUTH_CRED_ERR_MALFORMED;
             auth_set_err(err_buf, err_cap, "obsolete header folding forbidden");
             return -1;
         }
         size_t colon = 0u;
         while (colon < line_len && line[colon] != ':') {
             if (!auth_is_tchar((unsigned char)line[colon])) {
-                out->cred_status = TRIPI_AUTH_CRED_ERR_MALFORMED;
+                out->header_syntax_error = true;
+                out->cred_status         = TRIPI_AUTH_CRED_ERR_MALFORMED;
                 auth_set_err(err_buf, err_cap, "invalid header field name");
                 return -1;
             }
             colon++;
         }
         if (colon == 0u || colon >= line_len) {
-            out->cred_status = TRIPI_AUTH_CRED_ERR_MALFORMED;
+            out->header_syntax_error = true;
+            out->cred_status         = TRIPI_AUTH_CRED_ERR_MALFORMED;
             auth_set_err(err_buf, err_cap, "missing ':' in header line");
             return -1;
         }
         if (n_hdrs >= TRIPI_HTTP_MAX_HEADERS) {
-            out->cred_status = TRIPI_AUTH_CRED_ERR_OVERSIZED;
+            out->header_syntax_error = true;
+            out->cred_status         = TRIPI_AUTH_CRED_ERR_OVERSIZED;
             auth_set_err(err_buf, err_cap, "too many HTTP headers");
             return -1;
         }
@@ -1646,8 +1680,9 @@ int tripi_auth_extract_http_req(const TriPiHttpReq *req,
 static bool path_has_dotdot(const char *path) {
     if (!path) return false;
     const char *p = path;
-    while (*p) {
-        if (p[0] == '/' && p[1] == '.' && p[2] == '.' && (p[3] == '/' || p[3] == '\0')) {
+    while (*p && *p != '?') {
+        if (p[0] == '/' && p[1] == '.' && p[2] == '.' &&
+            (p[3] == '/' || p[3] == '?' || p[3] == '\0')) {
             return true;
         }
         p++;
@@ -1655,10 +1690,16 @@ static bool path_has_dotdot(const char *path) {
     return false;
 }
 
+static bool path_exact_or_query(const char *path, const char *base) {
+    size_t blen = strlen(base);
+    if (strncmp(path, base, blen) != 0) return false;
+    return (path[blen] == '\0' || path[blen] == '?');
+}
+
 static bool path_exact_or_prefix(const char *path, const char *base) {
     size_t blen = strlen(base);
     if (strncmp(path, base, blen) != 0) return false;
-    return (path[blen] == '\0' || path[blen] == '/');
+    return (path[blen] == '\0' || path[blen] == '/' || path[blen] == '?');
 }
 
 TriPiAuthRouteClass tripi_auth_classify_route(const char *method, const char *path,
@@ -1690,7 +1731,7 @@ TriPiAuthRouteClass tripi_auth_classify_route(const char *method, const char *pa
             return TRIPI_AUTH_ROUTE_PUBLIC;
         }
         bool is_get_head = (!method || strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0);
-        if (is_get_head && (strcmp(p, "/health") == 0 || strcmp(p, "/ready") == 0)) {
+        if (is_get_head && (path_exact_or_query(p, "/health") || path_exact_or_query(p, "/ready"))) {
             return TRIPI_AUTH_ROUTE_PUBLIC;
         }
     }
@@ -2029,6 +2070,13 @@ int tripi_auth_authorize_extracted(const TriPiAuth *auth,
 
     const struct TriPiAuthImpl *impl = auth->impl;
     TriPiAuthRouteClass rclass = tripi_auth_classify_route(method, path, matched_route);
+
+    /* 0. Structural/framing header errors always fail closed with 400 (including OPTIONS & public) */
+    if (ext->header_syntax_error) {
+        set_decision(out_decision, TRIPI_HTTP_AUTHZ_DENY, 400, "Bad Request",
+                     "malformed HTTP headers", false);
+        return -1;
+    }
 
     /* 1. OPTIONS CORS preflight: narrowly validated without requiring bearer credentials */
     if (strcmp(method, "OPTIONS") == 0) {

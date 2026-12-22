@@ -1,0 +1,5 @@
+Authorization: invalid
+Origin: https://app.example.com
+Access-Control-Request-Method: DELETE
+Access-Control-Request-Headers: X-Evil
+

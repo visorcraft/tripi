@@ -597,6 +597,81 @@ static void test_cors_preflight(void) {
     CHECK_EQ_INT(tripi_auth_eval_cors_preflight_parts(&auth, "https://any.example", "POST", "Authorization", 0, &cd), 0);
     CHECK(cd.allowed && !cd.vary_origin && !cd.allow_credentials);
     CHECK_STREQ(cd.allow_origin, "*");
+
+    /* Regression #1: OPTIONS with invalid Authorization header must NEVER skip CORS checks
+     * (wildcard legacy mode AND wildcard scoped mode with narrow methods/headers) */
+    TriPiAuthPrincipal p;
+    TriPiHttpAuthzDecision dec;
+    TriPiHttpReq opt_bad_meth = make_req("OPTIONS", "/v1/chat/completions", NULL, NULL, NULL);
+    opt_bad_meth.has_auth_hdr = true;
+    snprintf(opt_bad_meth.auth, sizeof(opt_bad_meth.auth), "invalid");
+    snprintf(opt_bad_meth.origin, sizeof(opt_bad_meth.origin), "https://any.example");
+    snprintf(opt_bad_meth.cors_req_method, sizeof(opt_bad_meth.cors_req_method), "TRACE");
+    CHECK(tripi_auth_authorize_http(&auth, &opt_bad_meth, NULL, &p, &dec) != 0);
+    CHECK_EQ_INT(dec.status, 405);
+
+    TriPiHttpReq opt_bad_hdr = make_req("OPTIONS", "/v1/chat/completions", NULL, NULL, NULL);
+    opt_bad_hdr.has_auth_hdr = true;
+    snprintf(opt_bad_hdr.auth, sizeof(opt_bad_hdr.auth), "invalid");
+    snprintf(opt_bad_hdr.origin, sizeof(opt_bad_hdr.origin), "https://any.example");
+    snprintf(opt_bad_hdr.cors_req_method, sizeof(opt_bad_hdr.cors_req_method), "POST");
+    snprintf(opt_bad_hdr.cors_req_headers, sizeof(opt_bad_hdr.cors_req_headers), "X-Evil-Header");
+    CHECK(tripi_auth_authorize_http(&auth, &opt_bad_hdr, NULL, &p, &dec) != 0);
+    CHECK_EQ_INT(dec.status, 403);
+
+    /* Structural header framing error (bare LF / bad header) on OPTIONS must reject 400 */
+    TriPiAuthExtractedHeaders bad_ext;
+    const char *bad_lf_blk = "Authorization: bad\nOrigin: https://any.example\r\n\r\n";
+    CHECK(tripi_auth_parse_header_block(bad_lf_blk, strlen(bad_lf_blk), &bad_ext, err, sizeof(err)) != 0);
+    CHECK(bad_ext.header_syntax_error);
+    CHECK(tripi_auth_authorize_extracted(&auth, "OPTIONS", "/v1/chat/completions", 0, &bad_ext, NULL, &p, &dec) != 0);
+    CHECK_EQ_INT(dec.status, 400);
+    tripi_auth_destroy(&auth);
+
+    /* Wildcard-origin scoped mode with narrow methods/headers + invalid Authorization on OPTIONS */
+    snprintf(cfg, sizeof(cfg),
+        "{"
+        "  \"cors\": {"
+        "    \"allowed_origins\": [\"*\"],"
+        "    \"allowed_methods\": [\"GET\"],"
+        "    \"allowed_headers\": [\"Content-Type\"]"
+        "  },"
+        "  \"keys\":[{\"key_sha256\":\"%s\",\"tenant_id\":\"acme\","
+        "  \"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":1,\"tpm\":1000}]"
+        "}", h1);
+    CHECK_EQ_INT(tripi_auth_init_from_json(&auth, cfg, strlen(cfg), err, sizeof(err)), 0);
+
+    TriPiHttpReq sc_opt_del = make_req("OPTIONS", "/v1/chat/completions", NULL, NULL, NULL);
+    sc_opt_del.has_auth_hdr = true;
+    snprintf(sc_opt_del.auth, sizeof(sc_opt_del.auth), "invalid");
+    snprintf(sc_opt_del.origin, sizeof(sc_opt_del.origin), "https://app.example");
+    snprintf(sc_opt_del.cors_req_method, sizeof(sc_opt_del.cors_req_method), "DELETE");
+    CHECK(tripi_auth_authorize_http(&auth, &sc_opt_del, NULL, &p, &dec) != 0);
+    CHECK_EQ_INT(dec.status, 405);
+
+    TriPiHttpReq sc_opt_hdr = make_req("OPTIONS", "/v1/chat/completions", NULL, NULL, NULL);
+    sc_opt_hdr.has_auth_hdr = true;
+    snprintf(sc_opt_hdr.auth, sizeof(sc_opt_hdr.auth), "invalid");
+    snprintf(sc_opt_hdr.origin, sizeof(sc_opt_hdr.origin), "https://app.example");
+    snprintf(sc_opt_hdr.cors_req_method, sizeof(sc_opt_hdr.cors_req_method), "GET");
+    snprintf(sc_opt_hdr.cors_req_headers, sizeof(sc_opt_hdr.cors_req_headers), "X-Forbidden");
+    CHECK(tripi_auth_authorize_http(&auth, &sc_opt_hdr, NULL, &p, &dec) != 0);
+    CHECK_EQ_INT(dec.status, 403);
+
+    TriPiHttpReq sc_opt_orig = make_req("OPTIONS", "/v1/chat/completions", NULL, NULL, NULL);
+    sc_opt_orig.has_auth_hdr = true;
+    snprintf(sc_opt_orig.auth, sizeof(sc_opt_orig.auth), "invalid");
+    snprintf(sc_opt_orig.origin, sizeof(sc_opt_orig.origin), "not-a-valid-origin");
+    snprintf(sc_opt_orig.cors_req_method, sizeof(sc_opt_orig.cors_req_method), "GET");
+    CHECK(tripi_auth_authorize_http(&auth, &sc_opt_orig, NULL, &p, &dec) != 0);
+    CHECK_EQ_INT(dec.status, 400);
+
+    /* Malformed Authorization + valid X-API-Key must still fail (never silently accept X-API-Key) */
+    TriPiHttpReq mixed_bad = make_req("POST", "/v1/chat/completions", NULL, "cors-test-key-01", NULL);
+    mixed_bad.has_auth_hdr = true;
+    snprintf(mixed_bad.auth, sizeof(mixed_bad.auth), "Basic dXNlcjpwYXNz");
+    CHECK(tripi_auth_authorize_http(&auth, &mixed_bad, NULL, &p, &dec) != 0);
+    CHECK_EQ_INT(dec.status, 401);
     tripi_auth_destroy(&auth);
 
     g_tests_run++;
@@ -678,6 +753,31 @@ static void test_access_policy_matrix(void) {
 
     TriPiHttpReq r_del = make_req("DELETE", "/api/delete", "tok-infer-only", NULL, NULL);
     CHECK(tripi_auth_authorize_http(&auth, &r_del, NULL, &p, &dec) != 0);
+    CHECK_EQ_INT(dec.status, 403);
+
+    /* Regression #2: Query strings must NOT misclassify admin/recall/metrics/public routes */
+    CHECK_EQ_INT(tripi_auth_classify_route("DELETE", "/api/delete?force=1", NULL), TRIPI_AUTH_ROUTE_ADMIN);
+    CHECK_EQ_INT(tripi_auth_classify_route("POST",   "/v1/admin?op=drain", NULL),  TRIPI_AUTH_ROUTE_ADMIN);
+    CHECK_EQ_INT(tripi_auth_classify_route("POST",   "/v1/recall?q=x", NULL),      TRIPI_AUTH_ROUTE_RECALL);
+    CHECK_EQ_INT(tripi_auth_classify_route("GET",    "/metrics?format=prom", NULL), TRIPI_AUTH_ROUTE_METRICS);
+    CHECK_EQ_INT(tripi_auth_classify_route("GET",    "/health?probe=1", NULL),     TRIPI_AUTH_ROUTE_PUBLIC);
+    CHECK_EQ_INT(tripi_auth_classify_route("GET",    "/ready?probe=1", NULL),      TRIPI_AUTH_ROUTE_PUBLIC);
+    CHECK_EQ_INT(tripi_auth_classify_route("GET",    "/health/../v1/admin?x=1", NULL), TRIPI_AUTH_ROUTE_INFERENCE);
+
+    TriPiHttpReq r_del_q = make_req("DELETE", "/api/delete?force=1", "tok-infer-only", NULL, NULL);
+    CHECK(tripi_auth_authorize_http(&auth, &r_del_q, NULL, &p, &dec) != 0);
+    CHECK_EQ_INT(dec.status, 403);
+
+    TriPiHttpReq r_adm_q = make_req("POST", "/v1/admin?op=drain", "tok-infer-only", NULL, NULL);
+    CHECK(tripi_auth_authorize_http(&auth, &r_adm_q, NULL, &p, &dec) != 0);
+    CHECK_EQ_INT(dec.status, 403);
+
+    TriPiHttpReq r_rec_q = make_req("POST", "/v1/recall?q=x", "tok-infer-only", NULL, NULL);
+    CHECK(tripi_auth_authorize_http(&auth, &r_rec_q, NULL, &p, &dec) != 0);
+    CHECK_EQ_INT(dec.status, 403);
+
+    TriPiHttpReq r_met_q = make_req("GET", "/metrics?format=prom", "tok-infer-only", NULL, NULL);
+    CHECK(tripi_auth_authorize_http(&auth, &r_met_q, NULL, &p, &dec) != 0);
     CHECK_EQ_INT(dec.status, 403);
 
     /* Metrics-only key: metrics/prometheus OK; inference & admin 403 */
