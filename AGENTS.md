@@ -16,23 +16,26 @@ TriPi is a C11 and Vulkan SPIR-V heterogeneous 5-complex inference engine for CI
 ## Build & Verification Commands
 
 ### Host-Native Verification (ASan + UBSan + LSan + TSan)
-Run the full **28-entry portable host verification manifest** (`21` Make targets + `3` Section-9 programs from `tests/host/run_section9_models.sh` + `1` standalone decode-acceleration sanitizer build + `3` dry runs) via `make ci-host` (`bash scripts/ci_host_suites.sh`), plus CI gate negative/safety self-tests via `make test-ci-gates` (`bash tests/host/test_ci_gates.sh`). Note that `make strict-test` executes **only** the CIX P1 hardware binary (`tripi-test`) and does **not** run host suites.
+Run the full **36-entry portable host verification manifest** (`28` Make targets + `3` Section-9 programs from `tests/host/run_section9_models.sh` + `1` standalone decode-acceleration sanitizer build + `4` dry runs) via `make ci-host` (`bash scripts/ci_host_suites.sh`), plus CI gate negative/safety self-tests via `make test-ci-gates` (`bash tests/host/test_ci_gates.sh`). Note that `make strict-test` executes **only** the CIX P1 hardware binary (`tripi-test`) and does **not** run host suites.
 
 ```bash
-# Preferred manifest runner (reports all 28 entries separately, sanitizer modes, skips, and live tripi-test inventory):
+# Preferred manifest runner (reports all 36 entries separately, sanitizer modes, skips, and live tripi-test inventory):
 make ci-host
 make test-ci-gates
 
 # Equivalent explicit commands:
 make test-r8-unit test-wire-models test-stream-policy-unit test-spec-econ-unit \
      test-placement-unit test-ollama-unit test-registry-unit test-abi-smoke \
-     test-multi-instance test-npu-core-unit test-tnpu-small-m test-sched-unit \
-     test-spec-moe-mask-unit test-kv-hadamard-unit test-kv-compact-unit \
+     test-abi-compat test-multi-instance test-npu-core-unit test-tnpu-small-m \
+     test-sched-unit test-spec-moe-mask-unit test-kv-hadamard-unit test-kv-compact-unit \
      test-recall-pack-unit test-moe-prune-unit test-gauntlet-unit test-recall-mcp-unit \
-     test-lfm3-vl-unit test-mkkv-unit
+     test-lfm3-vl-unit test-mkkv-unit test-sampler-golden test-api-transcript-goldens \
+     test-eval-harness-unit test-fuzz-corpus test-strict-cfg-unit \
+     test-safetensors-portable-unit
 bash tests/host/run_section9_models.sh
 bash scripts/run_agent_gauntlet.sh --dry-run
 bash scripts/run_agent_gauntlet.sh --recall-eval --dry-run
+bash scripts/run_agent_gauntlet.sh --recall-eval-matrix --dry-run
 bash scripts/run_panvk_splitk_probe.sh --dry-run
 gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
     -fsanitize=address,undefined -fno-omit-frame-pointer \

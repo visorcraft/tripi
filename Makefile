@@ -139,13 +139,16 @@ PUB_HDRS := csrc/tripi_version.h csrc/tripi_engine_abi.h csrc/tripi_v2.h csrc/tr
             csrc/tripi_vpu.h
 
 .PHONY: all clean check-version test strict-test bench sanitize install uninstall \
-        ci-host ci-crosscheck test-ci-gates \
-        test-sched-unit test-registry-unit test-abi-smoke test-multi-instance \
-        test-npu-core-unit test-r8-unit test-tnpu-small-m test-ollama-unit \
-        test-stream-policy-unit test-spec-econ-unit test-placement-unit \
-        test-wire-models test-spec-moe-mask-unit test-kv-hadamard-unit \
-        test-kv-compact-unit test-recall-pack-unit test-moe-prune-unit \
-        test-gauntlet-unit test-recall-mcp-unit test-lfm3-vl-unit test-mkkv-unit
+        ci-host ci-crosscheck test-ci-gates fuzz fuzz-smoke \
+        test-sched-unit test-registry-unit test-abi-smoke test-abi-compat \
+        test-multi-instance test-npu-core-unit test-r8-unit test-tnpu-small-m \
+        test-ollama-unit test-stream-policy-unit test-spec-econ-unit \
+        test-placement-unit test-wire-models test-spec-moe-mask-unit \
+        test-kv-hadamard-unit test-kv-compact-unit test-recall-pack-unit \
+        test-moe-prune-unit test-gauntlet-unit test-recall-mcp-unit \
+        test-lfm3-vl-unit test-mkkv-unit test-sampler-golden \
+        test-api-transcript-goldens test-eval-harness-unit test-fuzz-corpus \
+        test-strict-cfg-unit test-safetensors-portable-unit
 
 all: check-version $(SPVS) $(LIBS) $(BINS) $(BENCHES)
 
@@ -393,6 +396,66 @@ test-lfm3-vl-unit:
 	   csrc/tripi_gguf.c csrc/tripi_json.c csrc/tripi_tokenizer.c csrc/tripi_png.c csrc/tripi_hash.c \
 	   -lm -ldl -lpthread -o /tmp/tripi_test_lfm3_vl_unit && \
 	   /tmp/tripi_test_lfm3_vl_unit && rm -f /tmp/tripi_test_lfm3_vl_unit
+
+test-abi-compat:
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+	  -fsanitize=address,undefined -fno-omit-frame-pointer -Icsrc \
+	  tests/host/test_abi_compat.c csrc/tripi_engine_abi.c csrc/tripi_config.c csrc/tripi_sampler.c \
+	  -lm -o /tmp/tripi_test_abi_compat && \
+	  ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
+	  /tmp/tripi_test_abi_compat && \
+	  rm -f /tmp/tripi_test_abi_compat
+
+test-sampler-golden:
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+	  -fsanitize=address,undefined -fno-omit-frame-pointer -Icsrc \
+	  tests/host/test_sampler_golden.c csrc/tripi_sampler.c -lm \
+	  -o /tmp/tripi_test_sampler_golden && \
+	  ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
+	  /tmp/tripi_test_sampler_golden tests/host/fixtures/sampler_goldens_v1.dat && \
+	  rm -f /tmp/tripi_test_sampler_golden
+
+test-api-transcript-goldens:
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+	  -fsanitize=address,undefined -fno-omit-frame-pointer -Icsrc \
+	  tests/host/test_api_transcript_goldens.c \
+	  csrc/tripi_json.c csrc/tripi_gguf.c csrc/tripi_hash.c csrc/tripi_tokenizer.c \
+	  csrc/tripi_stop_match.c csrc/tripi_tools.c csrc/tripi_server_http.c csrc/tripi_ollama.c \
+	  -pthread -lm -o /tmp/tripi_test_api_transcript_goldens && \
+	  ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
+	  /tmp/tripi_test_api_transcript_goldens tests/host/fixtures/api_transcripts && \
+	  rm -f /tmp/tripi_test_api_transcript_goldens
+
+test-eval-harness-unit:
+	bash tests/host/test_eval_harness_unit.sh
+
+fuzz:
+	bash tests/fuzz/run_fuzz_smoke.sh --build-only $(BUILD)/fuzz
+
+fuzz-smoke:
+	bash tests/fuzz/run_fuzz_smoke.sh
+
+test-fuzz-corpus:
+	bash tests/fuzz/run_fuzz_corpus.sh
+
+test-strict-cfg-unit:
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+	  -fno-omit-frame-pointer -fsanitize=address,undefined -Icsrc \
+	  tests/host/test_strict_cfg_unit.c csrc/tripi_strict_cfg.c csrc/tripi_json.c \
+	  -lm -o /tmp/tripi_test_strict_cfg_unit && \
+	  ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
+	  /tmp/tripi_test_strict_cfg_unit && \
+	  rm -f /tmp/tripi_test_strict_cfg_unit
+
+test-safetensors-portable-unit:
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+	  -fno-omit-frame-pointer -fsanitize=address,undefined -DTRIPI_DETECT_STANDALONE -Icsrc \
+	  tests/host/test_safetensors_portable_unit.c csrc/tripi_safetensors.c csrc/tripi_lora.c \
+	  csrc/tripi_detect.c csrc/tripi_gguf.c csrc/tripi_hash.c csrc/tripi_json.c \
+	  -lm -pthread -o /tmp/tripi_test_safetensors_portable_unit && \
+	  ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
+	  /tmp/tripi_test_safetensors_portable_unit && \
+	  rm -f /tmp/tripi_test_safetensors_portable_unit
 
 # ---- Sanitizer-instrumented build graph (ASan + UBSan) ----
 $(SAN_OBJ)/%.o: csrc/%.c $(SANFLAGS_STAMP) | $(SAN_OBJ)

@@ -15,8 +15,10 @@ tripi_packed/
 *.tnpu
 *.tstream
 
-# Logs, local env & OS metadata
+# Logs, local env, Python bytecode & OS metadata
 *.log
 .env
 .env.*
 .DS_Store
+__pycache__/
+*.py[cod]

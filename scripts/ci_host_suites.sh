@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # scripts/ci_host_suites.sh - Authoritative portable host verification manifest for TriPi.
 #
-# Executes and reports separately every entry from the AGENTS.md host verification block:
-#   - 21 Make host sanitizer/TSan/script targets
+# Executes and reports separately every entry from the AGENTS.md host verification manifest:
+#   - 28 Make host sanitizer/TSan/script/fuzz-corpus targets (21 baseline + 7 Wave 1)
 #   -  3 Section 9 model programs from tests/host/run_section9_models.sh (individually)
 #   -  1 standalone decode-acceleration ASan+UBSan+LSan build (test_decode_accel_unit)
-#   -  3 script dry runs (agent gauntlet, recall-eval, PanVK Split-K probe)
+#   -  4 script dry runs (agent gauntlet, recall-eval, recall-eval-matrix, PanVK Split-K probe)
 #
 # Also records host/toolchain/device provenance, verifies VERSION sync and explicit export map
 # hygiene, audits TRIPI_MODELS_DIR=/nonexistent locality (anima_dit_unit only), and inventories
@@ -89,29 +89,36 @@ CC_BIN = os.environ["CC_BIN"]
 # Meta/self-test targets in Makefile that are intentionally outside the 21 baseline host targets
 META_TEST_TARGETS = {"test-ci-gates"}
 
-# Authoritative 21 Make targets from AGENTS.md with documented sanitizer coverage
+# Authoritative Make targets from AGENTS.md with documented sanitizer coverage
 MAKE_MANIFEST = [
-    ("test-r8-unit",            "ASan+UBSan+LSan, TSan"),
-    ("test-wire-models",        "ASan+UBSan+LSan"),
-    ("test-stream-policy-unit", "ASan+UBSan+LSan, TSan (+liburing if header present)"),
-    ("test-spec-econ-unit",     "ASan+UBSan+LSan"),
-    ("test-placement-unit",     "ASan+UBSan+LSan"),
-    ("test-ollama-unit",        "ASan+UBSan+LSan, TSan"),
-    ("test-registry-unit",      "ASan+UBSan+LSan, TSan"),
-    ("test-abi-smoke",          "release, ASan+UBSan+LSan"),
-    ("test-multi-instance",     "ASan+UBSan+LSan, TSan"),
-    ("test-npu-core-unit",      "ASan+UBSan+LSan, TSan"),
-    ("test-tnpu-small-m",       "ASan+UBSan+LSan"),
-    ("test-sched-unit",         "ASan+UBSan+LSan (40-seed), TSan"),
-    ("test-spec-moe-mask-unit", "ASan+UBSan+LSan"),
-    ("test-kv-hadamard-unit",   "ASan+UBSan+LSan"),
-    ("test-kv-compact-unit",    "ASan+UBSan+LSan"),
-    ("test-recall-pack-unit",   "ASan+UBSan+LSan"),
-    ("test-moe-prune-unit",     "ASan+UBSan+LSan"),
-    ("test-gauntlet-unit",      "none (shell/python3)"),
-    ("test-recall-mcp-unit",    "none (shell/python3)"),
-    ("test-lfm3-vl-unit",       "ASan+UBSan+LSan"),
-    ("test-mkkv-unit",          "ASan+UBSan+LSan"),
+    ("test-r8-unit",                   "ASan+UBSan+LSan, TSan"),
+    ("test-wire-models",               "ASan+UBSan+LSan"),
+    ("test-stream-policy-unit",        "ASan+UBSan+LSan, TSan (+liburing if header present)"),
+    ("test-spec-econ-unit",            "ASan+UBSan+LSan"),
+    ("test-placement-unit",            "ASan+UBSan+LSan"),
+    ("test-ollama-unit",               "ASan+UBSan+LSan, TSan"),
+    ("test-registry-unit",             "ASan+UBSan+LSan, TSan"),
+    ("test-abi-smoke",                 "release, ASan+UBSan+LSan"),
+    ("test-abi-compat",                "ASan+UBSan+LSan"),
+    ("test-multi-instance",            "ASan+UBSan+LSan, TSan"),
+    ("test-npu-core-unit",             "ASan+UBSan+LSan, TSan"),
+    ("test-tnpu-small-m",              "ASan+UBSan+LSan"),
+    ("test-sched-unit",                "ASan+UBSan+LSan (40-seed), TSan"),
+    ("test-spec-moe-mask-unit",        "ASan+UBSan+LSan"),
+    ("test-kv-hadamard-unit",          "ASan+UBSan+LSan"),
+    ("test-kv-compact-unit",           "ASan+UBSan+LSan"),
+    ("test-recall-pack-unit",          "ASan+UBSan+LSan"),
+    ("test-moe-prune-unit",            "ASan+UBSan+LSan"),
+    ("test-gauntlet-unit",             "none (shell/python3)"),
+    ("test-recall-mcp-unit",           "none (shell/python3)"),
+    ("test-lfm3-vl-unit",              "ASan+UBSan+LSan"),
+    ("test-mkkv-unit",                 "ASan+UBSan+LSan"),
+    ("test-sampler-golden",            "ASan+UBSan+LSan"),
+    ("test-api-transcript-goldens",    "ASan+UBSan+LSan"),
+    ("test-eval-harness-unit",         "none (shell/python3)"),
+    ("test-fuzz-corpus",               "ASan+UBSan+LSan (4 parser corpora)"),
+    ("test-strict-cfg-unit",           "ASan+UBSan+LSan"),
+    ("test-safetensors-portable-unit", "ASan+UBSan+LSan"),
 ]
 
 # Authoritative 3 Section 9 model programs from tests/host/run_section9_models.sh (reported separately)
@@ -165,9 +172,10 @@ STANDALONE_MANIFEST = [
 ]
 
 DRY_RUN_MANIFEST = [
-    ("dry-run:agent-gauntlet",             "none (dry-run)", ["bash", "scripts/run_agent_gauntlet.sh", "--dry-run"]),
-    ("dry-run:agent-gauntlet-recall-eval", "none (dry-run)", ["bash", "scripts/run_agent_gauntlet.sh", "--recall-eval", "--dry-run"]),
-    ("dry-run:panvk-splitk-probe",         "none (dry-run)", ["bash", "scripts/run_panvk_splitk_probe.sh", "--dry-run"]),
+    ("dry-run:agent-gauntlet",                    "none (dry-run)", ["bash", "scripts/run_agent_gauntlet.sh", "--dry-run"]),
+    ("dry-run:agent-gauntlet-recall-eval",        "none (dry-run)", ["bash", "scripts/run_agent_gauntlet.sh", "--recall-eval", "--dry-run"]),
+    ("dry-run:agent-gauntlet-recall-eval-matrix", "none (dry-run)", ["bash", "scripts/run_agent_gauntlet.sh", "--recall-eval-matrix", "--dry-run"]),
+    ("dry-run:panvk-splitk-probe",                "none (dry-run)", ["bash", "scripts/run_panvk_splitk_probe.sh", "--dry-run"]),
 ]
 
 
@@ -455,7 +463,11 @@ if manifest_errors:
         print(f"  [FAIL] {e}", file=sys.stderr)
     sys.exit(1)
 
-print("Manifest : OK (21 Make targets + 3 Section-9 programs + 1 standalone + 3 dry runs = 28 entries; export map clean)")
+total_manifest = len(MAKE_MANIFEST) + len(SECTION9_MANIFEST) + len(STANDALONE_MANIFEST) + len(DRY_RUN_MANIFEST)
+print(
+    f"Manifest : OK ({len(MAKE_MANIFEST)} Make targets + {len(SECTION9_MANIFEST)} Section-9 programs + "
+    f"{len(STANDALONE_MANIFEST)} standalone + {len(DRY_RUN_MANIFEST)} dry runs = {total_manifest} entries; export map clean)"
+)
 
 if CHECK_MANIFEST_ONLY:
     sys.exit(0)
