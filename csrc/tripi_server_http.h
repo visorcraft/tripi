@@ -43,6 +43,8 @@ extern "C" {
 #define TRIPI_HTTP_ROUTE_PUBLIC          (1u << 0) /* unauthenticated liveness/readiness */
 #define TRIPI_HTTP_ROUTE_METRICS         (1u << 1)
 #define TRIPI_HTTP_ROUTE_ADMIN           (1u << 2)
+#define TRIPI_HTTP_ROUTE_CONTROL         (1u << 3) /* control/probe route allowed during DRAINING */
+#define TRIPI_HTTP_ROUTE_INFERENCE       (1u << 4) /* inference route rejected during DRAINING */
 
 typedef enum {
     TRIPI_HTTP_ERR_SHAPE_OPENAI = 0,
@@ -177,6 +179,18 @@ typedef void (*TriPiHttpAuthzFn)(TriPiHttpConn *conn,
                                  TriPiHttpAuthzDecision *decision,
                                  void *ctx);
 
+/* Pre-body admission hook invoked after authz passes and route matches, BEFORE reading body.
+ * Rechecked on every request including reused/keep-alive connections. */
+typedef void (*TriPiHttpAdmitFn)(TriPiHttpConn *conn,
+                                 const TriPiHttpReq *req,
+                                 const TriPiHttpRoute *matched_route,
+                                 TriPiHttpAuthzDecision *decision,
+                                 void *ctx);
+
+/* Connection activity callback invoked when a connection transitions between idle
+ * (waiting for first request byte) and active (receiving/serving a request). */
+typedef void (*TriPiHttpConnActivityFn)(TriPiHttpConn *conn, bool active, void *ctx);
+
 typedef struct {
     const char           *request_id;
     const char           *method;
@@ -245,6 +259,14 @@ struct TriPiHttpConn {
     /* Per-request cleanup hooks (LIFO, guaranteed exactly-once execution). */
     TriPiHttpCleanupHook  cleanup_hooks[TRIPI_HTTP_MAX_CLEANUP_HOOKS];
     int                   n_cleanup_hooks;
+
+    /* Optional H4 lifecycle idle-wake, activity, and keep-alive controls. */
+    int                     idle_stop_efd;    /* >=0: woken immediately when draining while idle */
+    bool                    allow_keep_alive; /* default false (preserves Connection: close) */
+    bool                    keep_alive_next;  /* true after dispatch if connection may be reused */
+    bool                    pre_body_phase;   /* internal: true before fixed-length body is consumed */
+    TriPiHttpConnActivityFn on_activity;
+    void                   *on_activity_ctx;
 };
 
 struct TriPiHttpRoute {
@@ -270,6 +292,8 @@ struct TriPiHttpRouter {
     TriPiHttpLogFn     log_fn;
     void              *log_ctx;
     bool               enable_stderr_log;
+    TriPiHttpAdmitFn   admit;
+    void              *admit_ctx;
 };
 
 /* ============================================================================
@@ -339,6 +363,9 @@ int    tripi_http_conn_init(TriPiHttpConn *conn, const TriPiHttpTransport *tp,
                             const TriPiHttpLimits *limits, int fd);
 void   tripi_http_conn_destroy(TriPiHttpConn *conn);
 size_t tripi_http_conn_unread_bytes(const TriPiHttpConn *conn);
+void   tripi_http_conn_set_idle_stop_fd(TriPiHttpConn *conn, int idle_stop_efd);
+void   tripi_http_conn_set_activity_hook(TriPiHttpConn *conn, TriPiHttpConnActivityFn fn, void *ctx);
+void   tripi_http_conn_set_allow_keep_alive(TriPiHttpConn *conn, bool allow);
 
 /* Register a per-request cleanup hook (LIFO, guaranteed exactly-once execution across
  * success, parse failure, early rejection, disconnect, timeout, or cancellation). */
@@ -400,6 +427,7 @@ int  tripi_http_conn_dispatch_one(const TriPiHttpRouter *r, TriPiHttpConn *conn)
 void tripi_http_router_init(TriPiHttpRouter *r, const TriPiHttpTransport *tp);
 void tripi_http_router_set_limits(TriPiHttpRouter *r, const TriPiHttpLimits *limits);
 void tripi_http_router_set_authz(TriPiHttpRouter *r, TriPiHttpAuthzFn authz, void *ctx);
+void tripi_http_router_set_admit(TriPiHttpRouter *r, TriPiHttpAdmitFn admit, void *ctx);
 void tripi_http_router_set_logger(TriPiHttpRouter *r, TriPiHttpLogFn log_fn, void *ctx,
                                     bool stderr_fallback);
 

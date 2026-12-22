@@ -42,7 +42,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -69,6 +68,7 @@
 #include "tripi_recall_plan.h"
 #include "tripi_scheduler.h"
 #include "tripi_server_http.h"
+#include "tripi_server_lifecycle.h"
 #include "tripi_time.h"
 #include "tripi_tokenizer.h"
 #include "tripi_tools.h"
@@ -77,26 +77,13 @@
 #include <limits.h>
 #include <math.h>
 
-static volatile sig_atomic_t g_shutdown = 0;
-static volatile int          g_stop_efd = -1;
-
-static void on_signal(int sig) {
-    (void)sig;
-    g_shutdown = 1;
-    int efd = g_stop_efd;
-    if (efd >= 0) {
-        uint64_t one = 1;
-        ssize_t r = write(efd, &one, sizeof(one));
-        (void)r;
-    }
-}
-
-static TriPiHttpTransport server_http_tp(size_t max_body_bytes, const char *api_key) {
+static TriPiHttpTransport server_http_tp(TriPiServerLifecycle *lc, size_t max_body_bytes, const char *api_key) {
     TriPiHttpTransport tp;
-    tp.shutdown_flag  = &g_shutdown;
-    tp.stop_efd       = g_stop_efd;
+    tp.shutdown_flag  = NULL;
+    tp.stop_efd       = -1;
     tp.max_body_bytes = max_body_bytes;
     tp.api_key        = api_key;
+    tripi_lifecycle_bind_transport(lc, &tp);
     return tp;
 }
 
@@ -162,9 +149,10 @@ typedef struct {
     size_t             max_body_bytes;
     double             start_time;
 
-    TriPiHttpRouter    router;
-    TriPiOllamaContext ollama_ctx;
-    TriPiMkkvCache    *mkkv_cache;
+    TriPiHttpRouter      router;
+    TriPiOllamaContext   ollama_ctx;
+    TriPiMkkvCache      *mkkv_cache;
+    TriPiServerLifecycle lifecycle;
 
     pthread_mutex_t    stat_mu;
     pthread_mutex_t    mm_mu;
@@ -188,101 +176,49 @@ typedef struct {
     uint64_t           ptok_lru_clock;
     uint64_t           ptok_hits;
     uint64_t           ptok_misses;
-
-    pthread_mutex_t    conn_mu;
-    pthread_cond_t     conn_cv;
-    bool               accepting;
-    int                active_conns;
-    int                conn_fds[256];
 } ServerState;
-
-static int server_conn_register(ServerState *srv, int fd) {
-    pthread_mutex_lock(&srv->conn_mu);
-    int slot = -1;
-    if (srv->accepting && srv->active_conns < 256) {
-        for (int i = 0; i < 256; i++) {
-            if (srv->conn_fds[i] < 0) {
-                srv->conn_fds[i] = fd;
-                srv->active_conns++;
-                slot = i;
-                break;
-            }
-        }
-    }
-    pthread_mutex_unlock(&srv->conn_mu);
-    return slot;
-}
-
-static void server_conn_unregister(ServerState *srv, int slot) {
-    pthread_mutex_lock(&srv->conn_mu);
-    if (slot >= 0 && slot < 256 && srv->conn_fds[slot] >= 0) {
-        srv->conn_fds[slot] = -1;
-        srv->active_conns--;
-        if (srv->active_conns == 0) pthread_cond_broadcast(&srv->conn_cv);
-    }
-    pthread_mutex_unlock(&srv->conn_mu);
-}
 
 /* HTTP request type now lives in csrc/tripi_server_http.h (TriPiHttpReq) */
 typedef TriPiHttpReq HttpReq;
 
 /* ============================================================================
- * Non-Blocking Backpressured SSE Stream Pump (Prebuilt Envelope + Coalesced Sends)
+ * Non-Blocking Backpressured SSE Stream Pump (delegates to tripi_server_pump_sse)
  * ============================================================================ */
-typedef struct {
-    TriPiJsonBuf          *tx;
-    const char            *hdr;
-    size_t                 hdr_len;
-    const char            *pfx;
-    size_t                 pfx_len;
-    const char            *sfx;
-    size_t                 sfx_len;
-    bool                   is_chat;
-    TriPiToolStreamParser *tsparser;
-    TriPiJsonBuf          *rf_content;
-} SseAppendCtx;
-
-static void sse_emit_delta_cb(const TriPiSseDelta *d, void *user) {
-    SseAppendCtx *c = (SseAppendCtx *)user;
-    if (d->kind == TRIPI_SSE_DELTA_CONTENT) {
-        if (c->rf_content && d->data && d->len > 0) {
-            tripi_jb_raw(c->rf_content, d->data, d->len);
-        }
-        tripi_jb_raw(c->tx, c->pfx, c->pfx_len);
-        tripi_jb_str(c->tx, d->data, d->len);
-        tripi_jb_raw(c->tx, c->sfx, c->sfx_len);
-    } else if (d->kind == TRIPI_SSE_DELTA_REASONING) {
-        tripi_jb_raw(c->tx, c->hdr, c->hdr_len);
-        tripi_jb_puts(c->tx, ",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":");
-        tripi_jb_str(c->tx, d->data, d->len);
-        tripi_jb_puts(c->tx, "},\"finish_reason\":null}]}\n\n");
-    } else if (d->kind == TRIPI_SSE_DELTA_TOOL_HEAD) {
-        tripi_jb_raw(c->tx, c->hdr, c->hdr_len);
-        tripi_jb_printf(c->tx, ",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":%d,\"id\":",
-                        d->tool_index);
-        tripi_jb_cstr(c->tx, d->id ? d->id : "");
-        tripi_jb_puts(c->tx, ",\"type\":\"function\",\"function\":{\"name\":");
-        tripi_jb_cstr(c->tx, d->name ? d->name : "");
-        tripi_jb_puts(c->tx, ",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n");
-    } else if (d->kind == TRIPI_SSE_DELTA_TOOL_ARGS) {
-        tripi_jb_raw(c->tx, c->hdr, c->hdr_len);
-        tripi_jb_printf(c->tx, ",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":%d,\"function\":{\"arguments\":",
-                        d->tool_index);
-        tripi_jb_str(c->tx, d->data ? d->data : "", d->len);
-        tripi_jb_puts(c->tx, "}}]},\"finish_reason\":null}]}\n\n");
-    }
+static int sse_src_wake_fd(void *h) {
+    return tripi_sched_req_wake_fd((const TriPiSchedReq *)h);
 }
-
-static void sse_append_chunk_cb(int32_t tok_id, const char *piece, size_t plen, void *user) {
-    (void)tok_id;
-    SseAppendCtx *c = (SseAppendCtx *)user;
-    if (c->is_chat && c->tsparser) {
-        tripi_tool_stream_feed(c->tsparser, piece, plen);
-        return;
-    }
-    tripi_jb_raw(c->tx, c->pfx, c->pfx_len);
-    tripi_jb_str(c->tx, piece, plen);
-    tripi_jb_raw(c->tx, c->sfx, c->sfx_len);
+static int sse_src_drain_chunks(void *h, TriPiSseChunkCb cb, void *cb_user) {
+    return tripi_sched_req_drain_chunks((TriPiSchedReq *)h, cb, cb_user);
+}
+static bool sse_src_is_done(void *h) {
+    return tripi_sched_req_is_done((const TriPiSchedReq *)h);
+}
+static bool sse_src_was_cancelled(void *h) {
+    return tripi_sched_req_was_cancelled((const TriPiSchedReq *)h);
+}
+static void sse_src_cancel(void *h, const char *reason) {
+    tripi_sched_req_cancel((TriPiSchedReq *)h, reason);
+}
+static int sse_src_wait_done(void *h, TriPiGenStats *out_stats) {
+    return tripi_sched_req_wait_done((TriPiSchedReq *)h, NULL, NULL, out_stats);
+}
+static bool sse_src_was_prefix_hit(void *h) {
+    return tripi_sched_req_was_prefix_hit((const TriPiSchedReq *)h);
+}
+static int sse_src_cached_tokens(void *h) {
+    return tripi_sched_req_cached_tokens((const TriPiSchedReq *)h);
+}
+static bool sse_src_was_mkkv_injected(void *h) {
+    return tripi_sched_req_was_mkkv_injected((const TriPiSchedReq *)h);
+}
+static int sse_src_mkkv_tokens(void *h) {
+    return tripi_sched_req_mkkv_tokens((const TriPiSchedReq *)h);
+}
+static double sse_src_mkkv_dequant_ms(void *h) {
+    return tripi_sched_req_mkkv_dequant_ms((const TriPiSchedReq *)h);
+}
+static double sse_src_mkkv_inject_ms(void *h) {
+    return tripi_sched_req_mkkv_inject_ms((const TriPiSchedReq *)h);
 }
 
 static const TriPiJson *rf_extract_schema(const TriPiJson *jrf, int *out_mode) {
@@ -416,266 +352,44 @@ static int pump_sse_nonblocking(TriPiHttpConn *conn, TriPiSchedReq *sreq, const 
                                 const TriPiMmPrepared *mprep,
                                 const ServerRecallInjectResult *rres,
                                 TriPiGenStats *out_stats) {
-    /* Put client socket in O_NONBLOCK so slow readers never stall shutdown or drop fragments */
-    (void)tripi_http_conn_set_nonblock(conn, true);
-
-    char extra_hdr[600];
-    extra_hdr[0] = '\0';
-    if (rres && rres->injected && rres->sources_csv[0]) {
-        snprintf(extra_hdr, sizeof(extra_hdr), "X-TriPi-Recall-Sources: %s\r\n", rres->sources_csv);
-    }
-    char hdr_buf[2048];
-    size_t hdr_len = 0u;
-    if (tripi_http_conn_begin_stream(conn, 200, "OK", "text/event-stream",
-                                     extra_hdr[0] ? extra_hdr : NULL,
-                                     hdr_buf, sizeof(hdr_buf), &hdr_len) != TRIPI_HTTP_SEND_OK) {
-        tripi_sched_req_cancel(sreq, "stream_header_error");
-        (void)tripi_sched_req_wait_done(sreq, NULL, NULL, out_stats);
-        return -1;
-    }
-
-    /* Prebuild constant JSON envelope prefix & suffix ONCE per SSE stream */
-    TriPiJsonBuf env_hdr;
-    tripi_jb_init(&env_hdr, 256u);
-    tripi_jb_puts(&env_hdr, "data: {\"id\":");
-    tripi_jb_cstr(&env_hdr, req_id);
-    tripi_jb_printf(&env_hdr, ",\"object\":\"%s\",\"created\":%ld,\"model\":",
-                    is_chat ? "chat.completion.chunk" : "text_completion", created);
-    tripi_jb_cstr(&env_hdr, model_name);
-
-    TriPiJsonBuf env_pfx;
-    tripi_jb_init(&env_pfx, env_hdr.len + 64u);
-    tripi_jb_raw(&env_pfx, env_hdr.buf, env_hdr.len);
-    tripi_jb_puts(&env_pfx, is_chat
-                  ? ",\"choices\":[{\"index\":0,\"delta\":{\"content\":"
-                  : ",\"choices\":[{\"index\":0,\"text\":");
-    const char *env_sfx = is_chat ? "},\"finish_reason\":null}]}\n\n"
-                                  : ",\"finish_reason\":null}]}\n\n";
-    const size_t env_sfx_len = strlen(env_sfx);
-
-    /* Single reusable send buffer across the entire SSE stream (zero per-token heap alloc) */
-    TriPiJsonBuf tx;
-    tripi_jb_init(&tx, 4096u);
-    size_t tx_sent = 0u;
-
-    /* Queue initial SSE HTTP headers (with X-Request-ID) + optional chat role chunk */
-    tripi_jb_raw(&tx, hdr_buf, hdr_len);
-    if (is_chat) {
-        tripi_jb_raw(&tx, env_hdr.buf, env_hdr.len);
-        tripi_jb_puts(&tx, ",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n");
-    }
-
-    TriPiToolStreamParser tsparser;
-    int rf_mode = 0;
-    const TriPiJson *rf_schema = is_chat ? rf_extract_schema(jresponse_format, &rf_mode) : NULL;
-    TriPiJsonBuf rf_content;
-    memset(&rf_content, 0, sizeof(rf_content));
-    if (is_chat && rf_mode != 0) tripi_jb_init(&rf_content, 256u);
-    SseAppendCtx sctx = {
-        .tx         = &tx,
-        .hdr        = env_hdr.buf,
-        .hdr_len    = env_hdr.len,
-        .pfx        = env_pfx.buf,
-        .pfx_len    = env_pfx.len,
-        .sfx        = env_sfx,
-        .sfx_len    = env_sfx_len,
-        .is_chat    = is_chat,
-        .tsparser   = NULL,
-        .rf_content = (is_chat && rf_mode != 0) ? &rf_content : NULL,
+    static const TriPiSsePumpSource k_sched_sse_src = {
+        .wake_fd           = sse_src_wake_fd,
+        .drain_chunks      = sse_src_drain_chunks,
+        .is_done           = sse_src_is_done,
+        .was_cancelled     = sse_src_was_cancelled,
+        .cancel            = sse_src_cancel,
+        .wait_done         = sse_src_wait_done,
+        .was_prefix_hit    = sse_src_was_prefix_hit,
+        .cached_tokens     = sse_src_cached_tokens,
+        .was_mkkv_injected = sse_src_was_mkkv_injected,
+        .mkkv_tokens       = sse_src_mkkv_tokens,
+        .mkkv_dequant_ms   = sse_src_mkkv_dequant_ms,
+        .mkkv_inject_ms    = sse_src_mkkv_inject_ms,
     };
-    if (is_chat) {
-        tripi_tool_stream_init(&tsparser, jtools, req_seq, max_tool_calls,
-                               parse_tools, starts_in_think, sse_emit_delta_cb, &sctx);
-        if (glimmer_mode) tripi_tool_stream_set_glimmer(&tsparser, true);
-        sctx.tsparser = &tsparser;
-    }
-    int wake_fd = tripi_sched_req_wake_fd(sreq);
-    bool stream_done = false;
-    bool sent_final  = false;
-    bool sock_err    = false;
-    double write_stall_since = 0.0;
-    double write_timeout_s = (conn->limits.write_timeout_ms > 0)
-                           ? ((double)conn->limits.write_timeout_ms * 1e-3) : 15.0;
-
-    while (!sock_err && !tripi_http_is_shutting_down(&conn->tp)) {
-        /* 1. Flush any unsent bytes in tx without dropping a single byte */
-        while (tx.buf && tx_sent < tx.len) {
-            size_t wrote = 0u;
-            int wrc = tripi_http_conn_write_nonblock(conn, tx.buf + tx_sent, tx.len - tx_sent, &wrote);
-            if (wrc > 0) {
-                tx_sent += wrote;
-                write_stall_since = 0.0;
-            } else if (wrc == 0) {
-                if (write_stall_since == 0.0) write_stall_since = tripi_mono_sec();
-                else if (tripi_mono_sec() - write_stall_since >= write_timeout_s) {
-                    conn->write_error = true;
-                    conn->close_reason = TRIPI_HTTP_CLOSE_WRITE_TIMEOUT;
-                    sock_err = true;
-                }
-                break; /* Socket send buffer full: wait for POLLOUT while scheduler backpressure governs queue */
-            } else {
-                sock_err = true;
-                break;
-            }
-        }
-        if (sock_err) break;
-        if (tx_sent >= tx.len) {
-            tx.len  = 0u;
-            tx_sent = 0u;
-            write_stall_since = 0.0;
-            if (sent_final) break;
-        }
-
-        /* 2. If socket has room (tx empty), coalesce ALL currently queued fragments into one buffer/send */
-        if (tx.len == 0u && !stream_done) {
-            int n_drained = tripi_sched_req_drain_chunks(sreq, sse_append_chunk_cb, &sctx);
-            if (n_drained > 0) {
-                continue;
-            } else if (n_drained < 0) {
-                stream_done = true;
-                (void)tripi_sched_req_wait_done(sreq, NULL, NULL, out_stats);
-                if (tripi_sched_req_was_cancelled(sreq)) {
-                    conn->close_reason = TRIPI_HTTP_CLOSE_CANCELLED;
-                    sock_err = true;
-                    break;
-                }
-                if (is_chat) {
-                    tripi_tool_stream_finish(&tsparser);
-                    const char *raw_reason = out_stats->finish_reason[0] ? out_stats->finish_reason : "stop";
-                    const char *fin_reason = (tsparser.n_tool_calls > 0 && strcmp(raw_reason, "length") != 0)
-                                           ? "tool_calls" : raw_reason;
-                    if (rf_mode != 0 && strcmp(raw_reason, "length") != 0 &&
-                        rf_content.buf && rf_content.len > 0 &&
-                        !rf_validate_content(rf_content.buf, rf_content.len, rf_mode, rf_schema)) {
-                        fin_reason = "content_filter";
-                    }
-                    tripi_jb_raw(&tx, env_hdr.buf, env_hdr.len);
-                    tripi_jb_puts(&tx, ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":");
-                    tripi_jb_cstr(&tx, fin_reason);
-                    tripi_jb_puts(&tx, "}]");
-                    if (include_usage) {
-                        tripi_jb_puts(&tx, ",\"usage\":null");
-                    }
-                    if (include_stats) {
-                        tripi_jb_printf(&tx,
-                            ",\"tripi_stats\":{\"pp_tps\":%.2f,\"decode_tps\":%.2f,\"ttft_ms\":%.2f"
-                            ",\"toks_per_pass\":%.3f,\"prefix_hit\":%s",
-                            out_stats->pp_tps, out_stats->decode_tps, out_stats->ttft_ms,
-                            out_stats->toks_per_pass, tripi_sched_req_was_prefix_hit(sreq) ? "true" : "false");
-                        if (mprep && mprep->has_media) {
-                            tripi_jb_printf(&tx, ",\"media_digest\":\"%s\",\"n_vis_tokens\":%d",
-                                            mprep->media_digest, mprep->n_vis_tokens);
-                        }
-                        if (tripi_sched_req_was_mkkv_injected(sreq)) {
-                            tripi_jb_printf(&tx,
-                                ",\"mongrel_kv_injected\":true,\"mkkv_tokens\":%d"
-                                ",\"mkkv_dequant_ms\":%.2f,\"mkkv_inject_ms\":%.2f",
-                                tripi_sched_req_mkkv_tokens(sreq),
-                                tripi_sched_req_mkkv_dequant_ms(sreq),
-                                tripi_sched_req_mkkv_inject_ms(sreq));
-                        }
-                        if (out_stats->pld_l2_accepted > 0) {
-                            tripi_jb_printf(&tx, ",\"pld_l2_accepted\":%d", out_stats->pld_l2_accepted);
-                        }
-                        jb_append_recall_stats(&tx, rres);
-                        tripi_jb_putc(&tx, '}');
-                    }
-                    if (tripi_sched_req_was_mkkv_injected(sreq)) {
-                        tripi_jb_puts(&tx, ",\"mongrel_kv_injected\":true");
-                    }
-                    if (include_usage) {
-                        tripi_jb_puts(&tx, "}\n\ndata: {\"id\":");
-                        tripi_jb_cstr(&tx, req_id);
-                        tripi_jb_printf(&tx, ",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":", created);
-                        tripi_jb_cstr(&tx, model_name);
-                        tripi_jb_puts(&tx, ",\"choices\":[],");
-                        tripi_format_usage(&tx, out_stats->prompt_tokens, out_stats->generated_tokens,
-                                           tripi_sched_req_cached_tokens(sreq));
-                        tripi_jb_puts(&tx, "}\n\ndata: [DONE]\n\n");
-                    } else {
-                        tripi_jb_puts(&tx, "}\n\ndata: [DONE]\n\n");
-                    }
-                } else {
-                    tripi_jb_raw(&tx, env_hdr.buf, env_hdr.len);
-                    tripi_jb_puts(&tx, ",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":");
-                    tripi_jb_cstr(&tx, out_stats->finish_reason[0] ? out_stats->finish_reason : "stop");
-                    tripi_jb_puts(&tx, "}]}\n\ndata: [DONE]\n\n");
-                }
-                sent_final = true;
-                continue;
-            }
-        }
-
-        /* 3. Event-driven poll on client socket, scheduler wakeup eventfd, and server stop_efd */
-        struct pollfd pfds[3];
-        int nfds = 0;
-        int sock_i = nfds;
-        bool has_pending = (tx_sent < tx.len);
-        pfds[nfds].fd     = conn->fd;
-        pfds[nfds].events = (has_pending ? POLLOUT : 0) | POLLRDHUP | POLLERR | POLLHUP;
-        pfds[nfds].revents = 0;
-        nfds++;
-
-        int wake_i = -1;
-        if (!has_pending && wake_fd >= 0) {
-            wake_i = nfds;
-            pfds[nfds].fd = wake_fd; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0;
-            nfds++;
-        }
-        int stop_i = -1;
-        if (conn->tp.stop_efd >= 0) {
-            stop_i = nfds;
-            pfds[nfds].fd = conn->tp.stop_efd; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0;
-            nfds++;
-        }
-
-        int pr = poll(pfds, (nfds_t)nfds, 100);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            conn->write_error = true;
-            conn->close_reason = TRIPI_HTTP_CLOSE_WRITE_ERROR;
-            sock_err = true;
-            break;
-        }
-        if (stop_i >= 0 && (pfds[stop_i].revents & POLLIN)) {
-            conn->close_reason = TRIPI_HTTP_CLOSE_SHUTDOWN;
-            break;
-        }
-        if (pfds[sock_i].revents & (POLLERR | POLLHUP | POLLRDHUP | POLLNVAL)) {
-            conn->write_error = true;
-            if (conn->close_reason == TRIPI_HTTP_CLOSE_NONE) {
-                conn->close_reason = TRIPI_HTTP_CLOSE_WRITE_ERROR;
-            }
-            sock_err = true;
-            break;
-        }
-        if (wake_i >= 0 && (pfds[wake_i].revents & POLLIN)) {
-            uint64_t tmp = 0;
-            ssize_t rr = read(wake_fd, &tmp, sizeof(tmp));
-            (void)rr;
-        }
-        /* Check if scheduler cancelled this client for backpressure while socket was blocked */
-        if (tripi_sched_req_was_cancelled(sreq) && tripi_sched_req_is_done(sreq)) {
-            conn->close_reason = TRIPI_HTTP_CLOSE_CANCELLED;
-            sock_err = true;
-            break;
-        }
-    }
-
-    if (is_chat) tripi_tool_stream_free(&tsparser);
-    tripi_jb_free(&rf_content);
-    tripi_jb_free(&tx);
-    tripi_jb_free(&env_pfx);
-    tripi_jb_free(&env_hdr);
-    if (sock_err || tripi_http_is_shutting_down(&conn->tp)) {
-        if (tripi_http_is_shutting_down(&conn->tp) && conn->close_reason == TRIPI_HTTP_CLOSE_NONE) {
-            conn->close_reason = TRIPI_HTTP_CLOSE_SHUTDOWN;
-        }
-        tripi_sched_req_cancel(sreq, tripi_http_is_shutting_down(&conn->tp) ? "shutdown" : "client_disconnect");
-        (void)tripi_sched_req_wait_done(sreq, NULL, NULL, out_stats);
-        return -1;
-    }
-    return 0;
+    TriPiSsePumpParams p;
+    memset(&p, 0, sizeof(p));
+    p.req_id             = req_id;
+    p.model_name         = model_name;
+    p.created            = created;
+    p.is_chat            = is_chat;
+    p.include_stats      = include_stats;
+    p.include_usage      = include_usage;
+    p.jtools             = jtools;
+    p.jresponse_format   = jresponse_format;
+    p.req_seq            = req_seq;
+    p.max_tool_calls     = max_tool_calls;
+    p.parse_tools        = parse_tools;
+    p.starts_in_think    = starts_in_think;
+    p.glimmer_mode       = glimmer_mode;
+    p.has_media          = (mprep && mprep->has_media);
+    p.media_digest       = (mprep && mprep->has_media) ? mprep->media_digest : NULL;
+    p.n_vis_tokens       = (mprep && mprep->has_media) ? mprep->n_vis_tokens : 0;
+    p.recall_attempted   = (rres && rres->attempted);
+    p.recall_injected    = (rres && rres->injected);
+    p.recall_top_score   = rres ? rres->top_score : 0.0;
+    p.recall_query_ms    = rres ? rres->query_ms : 0.0;
+    p.recall_sources_csv = (rres && rres->sources_csv[0]) ? rres->sources_csv : NULL;
+    return tripi_server_pump_sse(conn, &k_sched_sse_src, sreq, &p, out_stats);
 }
 
 /* Split optional <think>...</think> block into reasoning_content and final content */
@@ -783,10 +497,15 @@ static void handle_health(ServerState *srv, TriPiHttpConn *conn) {
     TriPiSchedStats sst;
     memset(&sst, 0, sizeof(sst));
     if (srv->sched) tripi_scheduler_stats(srv->sched, &sst);
+    TriPiLifecycleStats lst;
+    tripi_lifecycle_get_stats(&srv->lifecycle, &lst);
 
     TriPiJsonBuf jb;
     tripi_jb_init(&jb, 768);
-    tripi_jb_puts(&jb, "{\"status\":\"ok\",\"engine\":\"tripi-pure-c\",\"version\":\"" TRIPI_VERSION "\",\"model\":");
+    tripi_jb_puts(&jb, "{\"status\":\"ok\",\"lifecycle_state\":");
+    tripi_jb_cstr(&jb, tripi_lifecycle_state_str(lst.state));
+    tripi_jb_printf(&jb, ",\"ready\":%s,\"engine\":\"tripi-pure-c\",\"version\":\"" TRIPI_VERSION "\",\"model\":",
+                    lst.ready ? "true" : "false");
     tripi_jb_cstr(&jb, srv->model_name);
     tripi_jb_puts(&jb, ",\"arch\":");
     tripi_jb_cstr(&jb, srv->info.arch);
@@ -878,10 +597,14 @@ static void handle_metrics(ServerState *srv, TriPiHttpConn *conn) {
     char cfg_json[1024];
     tripi_config_format_json(srv->eng ? tripi_engine_resolved_config(srv->eng) : NULL,
                              cfg_json, sizeof(cfg_json));
+    TriPiLifecycleStats lst;
+    tripi_lifecycle_get_stats(&srv->lifecycle, &lst);
     TriPiJsonBuf jb;
-    tripi_jb_init(&jb, 2304);
+    tripi_jb_init(&jb, 2560);
     tripi_jb_printf(&jb,
-        "{\"engine\":\"tripi-pure-c\",\"uptime_s\":%.2f,\"load_ms\":%.2f"
+        "{\"engine\":\"tripi-pure-c\",\"lifecycle_state\":\"%s\",\"ready\":%s"
+        ",\"in_flight_requests\":%d,\"active_connections\":%d,\"shutdown_grace_ms\":%u,\"rejected_draining\":%llu"
+        ",\"uptime_s\":%.2f,\"load_ms\":%.2f"
         ",\"requests_total\":%llu,\"requests_ok\":%llu,\"requests_err\":%llu"
         ",\"prompt_tokens_total\":%llu,\"generated_tokens_total\":%llu"
         ",\"avg_pp_tps\":%.2f,\"avg_decode_tps\":%.2f"
@@ -901,6 +624,9 @@ static void handle_metrics(ServerState *srv, TriPiHttpConn *conn) {
         ",\"spec_passes\":%llu,\"spec_committed\":%llu,\"spec_tau\":%.3f"
         ",\"spec_skipped_steps\":%llu,\"spec_reprobes\":%llu,\"spec_off_events\":%llu,\"spec_gate_ratio_x1000\":%.1f"
         ",\"resolved_config\":%s}",
+        tripi_lifecycle_state_str(lst.state), lst.ready ? "true" : "false",
+        lst.in_flight_requests, lst.active_conns, (unsigned)lst.shutdown_grace_ms,
+        (unsigned long long)lst.total_rejected_drain,
         tripi_mono_sec() - srv->start_time, srv->info.load_s * 1e3,
         (unsigned long long)rtot, (unsigned long long)rok, (unsigned long long)rerr,
         (unsigned long long)ptot, (unsigned long long)gtot,
@@ -2667,7 +2393,11 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         pthread_mutex_lock(&srv->stat_mu);
         srv->req_err++;
         pthread_mutex_unlock(&srv->stat_mu);
-        (void)send_http_error(conn, 500, "Internal Server Error", "inference generation failed");
+        if (rc == -ECANCELED) {
+            (void)send_http_error(conn, 503, "Service Unavailable", "inference request cancelled");
+        } else {
+            (void)send_http_error(conn, 500, "Internal Server Error", "inference generation failed");
+        }
         free(gen_ids);
         return;
     }
@@ -2808,12 +2538,6 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
     tripi_mm_prepared_free(&mprep);
     free(gen_ids);
 }
-
-typedef struct {
-    ServerState *srv;
-    int          client_fd;
-    int          conn_slot;
-} ConnTask;
 
 typedef struct {
     ServerState        *srv;
@@ -3622,28 +3346,31 @@ static void route_recall_reindex(TriPiHttpConn *conn, const TriPiHttpReq *req, v
 }
 
 static int server_init_router(ServerState *srv) {
-    TriPiHttpTransport tp = server_http_tp(srv->max_body_bytes, srv->api_key[0] ? srv->api_key : NULL);
+    TriPiHttpTransport tp = server_http_tp(&srv->lifecycle, srv->max_body_bytes,
+                                           srv->api_key[0] ? srv->api_key : NULL);
     tripi_http_router_init(&srv->router, &tp);
+    tripi_http_router_set_admit(&srv->router, tripi_lifecycle_http_admit_cb, &srv->lifecycle);
     tripi_http_router_set_logger(&srv->router, NULL, NULL, true);
     srv->router.on_request     = route_on_request;
     srv->router.on_request_ctx = srv;
 
     /* OpenAI + TriPi endpoints (every registration checked; reject duplicate/shadow/overflow) */
-    if (tripi_http_router_add_conn(&srv->router, "GET",    "/health",                false, TRIPI_HTTP_ROUTE_PUBLIC,  route_health,             srv) != 0) return -1;
-    if (tripi_http_router_add_conn(&srv->router, "GET",    "/v1/models",             false, TRIPI_HTTP_ROUTE_NONE,    route_models,             srv) != 0) return -1;
-    if (tripi_http_router_add_conn(&srv->router, "GET",    "/v1/models/",            true,  TRIPI_HTTP_ROUTE_NONE,    route_model_by_id,        srv) != 0) return -1;
-    if (tripi_http_router_add_conn(&srv->router, "GET",    "/metrics",               false, TRIPI_HTTP_ROUTE_METRICS, route_metrics,            srv) != 0) return -1;
-    if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/chat/completions",   false, TRIPI_HTTP_ROUTE_NONE,    route_chat_completions,   srv) != 0) return -1;
-    if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/completions",        false, TRIPI_HTTP_ROUTE_NONE,    route_completions,        srv) != 0) return -1;
-    if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/images/generations", false, TRIPI_HTTP_ROUTE_NONE,    route_images_generations, srv) != 0) return -1;
-    if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/detect",             false, TRIPI_HTTP_ROUTE_NONE,    route_detect,             srv) != 0) return -1;
-    if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/recall/ingest",      false, TRIPI_HTTP_ROUTE_NONE,    route_recall_ingest,      srv) != 0) return -1;
-    if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/recall/query",       false, TRIPI_HTTP_ROUTE_NONE,    route_recall_query,       srv) != 0) return -1;
-    if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/recall/compress",    false, TRIPI_HTTP_ROUTE_NONE,    route_recall_compress,    srv) != 0) return -1;
-    if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/recall/range",       false, TRIPI_HTTP_ROUTE_NONE,    route_recall_range,       srv) != 0) return -1;
-    if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/recall/reindex",     false, TRIPI_HTTP_ROUTE_NONE,    route_recall_reindex,     srv) != 0) return -1;
-    if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/mkkv/pages",         false, TRIPI_HTTP_ROUTE_NONE,    route_mkkv_page_put,      srv) != 0) return -1;
-    if (tripi_http_router_add_conn(&srv->router, "DELETE", "/v1/mkkv/pages/",      true,  TRIPI_HTTP_ROUTE_NONE,    route_mkkv_page_delete,   srv) != 0) return -1;
+    if (tripi_http_router_add_conn(&srv->router, "GET",    "/health",                false, TRIPI_HTTP_ROUTE_PUBLIC | TRIPI_HTTP_ROUTE_CONTROL,  route_health,                 srv) != 0) return -1;
+    if (tripi_http_router_add_conn(&srv->router, "GET",    "/ready",                 false, TRIPI_HTTP_ROUTE_PUBLIC | TRIPI_HTTP_ROUTE_CONTROL,  tripi_lifecycle_handle_ready, &srv->lifecycle) != 0) return -1;
+    if (tripi_http_router_add_conn(&srv->router, "GET",    "/v1/models",             false, TRIPI_HTTP_ROUTE_NONE,                               route_models,                 srv) != 0) return -1;
+    if (tripi_http_router_add_conn(&srv->router, "GET",    "/v1/models/",            true,  TRIPI_HTTP_ROUTE_NONE,                               route_model_by_id,            srv) != 0) return -1;
+    if (tripi_http_router_add_conn(&srv->router, "GET",    "/metrics",               false, TRIPI_HTTP_ROUTE_METRICS | TRIPI_HTTP_ROUTE_CONTROL, route_metrics,                srv) != 0) return -1;
+    if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/chat/completions",   false, TRIPI_HTTP_ROUTE_INFERENCE,                          route_chat_completions,       srv) != 0) return -1;
+    if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/completions",        false, TRIPI_HTTP_ROUTE_INFERENCE,                          route_completions,            srv) != 0) return -1;
+    if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/images/generations", false, TRIPI_HTTP_ROUTE_INFERENCE,                          route_images_generations,     srv) != 0) return -1;
+    if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/detect",             false, TRIPI_HTTP_ROUTE_INFERENCE,                          route_detect,                 srv) != 0) return -1;
+    if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/recall/ingest",      false, TRIPI_HTTP_ROUTE_INFERENCE,                          route_recall_ingest,          srv) != 0) return -1;
+    if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/recall/query",       false, TRIPI_HTTP_ROUTE_INFERENCE,                          route_recall_query,           srv) != 0) return -1;
+    if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/recall/compress",    false, TRIPI_HTTP_ROUTE_INFERENCE,                          route_recall_compress,        srv) != 0) return -1;
+    if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/recall/range",       false, TRIPI_HTTP_ROUTE_INFERENCE,                          route_recall_range,           srv) != 0) return -1;
+    if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/recall/reindex",     false, TRIPI_HTTP_ROUTE_INFERENCE,                          route_recall_reindex,         srv) != 0) return -1;
+    if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/mkkv/pages",         false, TRIPI_HTTP_ROUTE_INFERENCE,                          route_mkkv_page_put,          srv) != 0) return -1;
+    if (tripi_http_router_add_conn(&srv->router, "DELETE", "/v1/mkkv/pages/",      true,  TRIPI_HTTP_ROUTE_INFERENCE,                          route_mkkv_page_delete,       srv) != 0) return -1;
 
     /* Ollama-compatible /api/... endpoints sharing the same port and scheduler */
     TriPiOllamaBackend obe;
@@ -3667,26 +3394,37 @@ static int server_init_router(ServerState *srv) {
     return 0;
 }
 
-static void *conn_worker(void *arg) {
-    tripi_pin_recall_a520();
-    ConnTask *ct = (ConnTask *)arg;
-    ServerState *srv = ct->srv;
-    int fd   = ct->client_fd;
-    int slot = ct->conn_slot;
-    free(ct);
-
-    int one = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-
-    TriPiHttpConn conn;
-    if (tripi_http_conn_init(&conn, &srv->router.tp, &srv->router.limits, fd) == 0) {
-        (void)tripi_http_conn_dispatch_one(&srv->router, &conn);
-        tripi_http_conn_destroy(&conn);
+static void server_force_cancel_cb(void *ctx) {
+    ServerState *srv = (ServerState *)ctx;
+    if (srv && srv->sched) {
+        tripi_scheduler_stop(srv->sched);
     }
+}
 
-    close(fd);
-    server_conn_unregister(srv, slot);
-    return NULL;
+static void server_cleanup_resources(ServerState *srv, bool router_inited) {
+    if (!srv) return;
+    if (srv->sched) tripi_scheduler_stop(srv->sched);
+    tripi_lifecycle_uninstall_signal_handlers(&srv->lifecycle);
+    if (router_inited) {
+        tripi_ollama_ctx_destroy(&srv->ollama_ctx);
+    }
+    tripi_detect_close(srv->det);
+    tripi_mm_close(srv->mm);
+    tripi_recall_store_close(srv->recall);
+    tripi_tool_archive_destroy(srv->archive);
+    tripi_mkkv_cache_destroy(srv->mkkv_cache);
+    srv->mkkv_cache = NULL;
+    if (srv->sched) { tripi_scheduler_destroy(srv->sched); srv->sched = NULL; }
+    if (srv->eng)   { tripi_engine_destroy(srv->eng);      srv->eng   = NULL; }
+    for (int i = 0; i < TRIPI_PTOK_CACHE_SLOTS; i++) {
+        free(srv->ptok_cache[i].ids);
+        srv->ptok_cache[i].ids = NULL;
+    }
+    tripi_lifecycle_destroy(&srv->lifecycle);
+    pthread_mutex_destroy(&srv->anima_mu);
+    pthread_mutex_destroy(&srv->ptok_mu);
+    pthread_mutex_destroy(&srv->mm_mu);
+    pthread_mutex_destroy(&srv->stat_mu);
 }
 
 static void print_usage(const char *prog) {
@@ -3699,6 +3437,7 @@ static void print_usage(const char *prog) {
         "  --jinja                    Accepted for llama-server drop-in compatibility\n"
         "  --api-key <secret>         Optional Bearer / X-API-Key auth secret\n"
         "  --max-body-mb <1..4096>    Maximum HTTP request body size in MiB (default: 32)\n"
+        "  --shutdown-grace-ms <ms>   Graceful drain wait before forced cancel (0..600000, default: 30000)\n"
         "  --template <name>          Override chat template (chatml, qwen35, qwen4, gemma4, gemma, llama3, ernie4_5, lfm3, flung, zaya1, harmony, muse-glimmer, pixellm, plain)\n"
         "  --lora <path[:scale]>      Optional runtime LoRA (.safetensors, .gguf, or dir; repeatable)\n"
         "  --lora-scale <f>           Scale multiplier for previous (or default) --lora (default: 1.0)\n"
@@ -3763,8 +3502,6 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-    signal(SIGINT,  on_signal);
-    signal(SIGTERM, on_signal);
     signal(SIGPIPE, SIG_IGN);
 
     TriPiEngineConfig cfg;
@@ -3807,7 +3544,9 @@ int main(int argc, char **argv) {
     int         vis_size   = 0;
     float       vis_gfrac  = 0.24f;
     int         vis_gmode  = 1;
-    size_t      max_body   = 32u * 1024u * 1024u;
+    size_t      max_body          = 32u * 1024u * 1024u;
+    uint32_t    shutdown_grace_ms = TRIPI_LIFECYCLE_DEFAULT_GRACE_MS;
+    bool        grace_cli_set     = false;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -3944,6 +3683,14 @@ int main(int argc, char **argv) {
                 return 2;
             }
         }
+        else if (strcmp(a, "--shutdown-grace-ms") == 0) {
+            if (i + 1 >= argc || tripi_lifecycle_parse_grace_ms(argv[++i], &shutdown_grace_ms) != 0) {
+                fprintf(stderr, "error: --shutdown-grace-ms must be an integer in [0, %u]\n",
+                        (unsigned)TRIPI_LIFECYCLE_MAX_GRACE_MS);
+                return 2;
+            }
+            grace_cli_set = true;
+        }
         else if (strcmp(a, "--image-backend") == 0 && i + 1 < argc) {
             image_backend = argv[++i];
             if (strcmp(image_backend, "auto") != 0 &&
@@ -3984,6 +3731,17 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    if (!grace_cli_set) {
+        const char *env_grace = getenv("TRIPI_SERVER_SHUTDOWN_GRACE_MS");
+        if (env_grace && env_grace[0]) {
+            if (tripi_lifecycle_parse_grace_ms(env_grace, &shutdown_grace_ms) != 0) {
+                fprintf(stderr, "error: TRIPI_SERVER_SHUTDOWN_GRACE_MS must be an integer in [0, %u]\n",
+                        (unsigned)TRIPI_LIFECYCLE_MAX_GRACE_MS);
+                return 2;
+            }
+        }
+    }
+
     ServerState srv;
     memset(&srv, 0, sizeof(srv));
     srv.default_gp                = gp;
@@ -3992,19 +3750,20 @@ int main(int argc, char **argv) {
     srv.recall_min_score          = recall_min_score;
     srv.recall_min_score_explicit = recall_min_score_explicit;
     srv.default_include_stats     = inc_stats;
-    srv.max_body_bytes        = max_body;
-    srv.start_time            = tripi_mono_sec();
-    srv.mkkv_cache            = tripi_mkkv_cache_create(TRIPI_MKKV_CACHE_DEFAULT_MAX_BYTES,
-                                                        TRIPI_MKKV_CACHE_DEFAULT_MAX_ENTRIES);
+    srv.max_body_bytes            = max_body;
+    srv.start_time                = tripi_mono_sec();
+    srv.mkkv_cache                = tripi_mkkv_cache_create(TRIPI_MKKV_CACHE_DEFAULT_MAX_BYTES,
+                                                            TRIPI_MKKV_CACHE_DEFAULT_MAX_ENTRIES);
     pthread_mutex_init(&srv.stat_mu, NULL);
     pthread_mutex_init(&srv.mm_mu, NULL);
     pthread_mutex_init(&srv.ptok_mu, NULL);
-    pthread_mutex_init(&srv.conn_mu, NULL);
     pthread_mutex_init(&srv.anima_mu, NULL);
-    pthread_cond_init(&srv.conn_cv, NULL);
-    srv.accepting = true;
-    for (int i = 0; i < 256; i++) srv.conn_fds[i] = -1;
-    g_stop_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (tripi_lifecycle_init(&srv.lifecycle, shutdown_grace_ms) != 0 ||
+        tripi_lifecycle_install_signal_handlers(&srv.lifecycle) != 0) {
+        fprintf(stderr, "[tripi-server] failed to initialize server lifecycle or signal handlers\n");
+        server_cleanup_resources(&srv, false);
+        return 1;
+    }
     if (api_key) snprintf(srv.api_key, sizeof(srv.api_key), "%s", api_key);
     if (tmpl)    snprintf(srv.tmpl_override, sizeof(srv.tmpl_override), "%s", tmpl);
 
@@ -4052,6 +3811,7 @@ int main(int argc, char **argv) {
         srv.eng = tripi_engine_create(&cfg);
         if (!srv.eng) {
             fprintf(stderr, "[tripi-server] failed to initialize model %s\n", cfg.gguf_path);
+            server_cleanup_resources(&srv, false);
             return 1;
         }
         tripi_engine_info(srv.eng, &srv.info);
@@ -4065,7 +3825,7 @@ int main(int argc, char **argv) {
         srv.sched = tripi_scheduler_create(srv.eng, &scfg);
         if (!srv.sched) {
             fprintf(stderr, "[tripi-server] failed to start scheduler\n");
-            tripi_engine_destroy(srv.eng);
+            server_cleanup_resources(&srv, false);
             return 1;
         }
     }
@@ -4123,10 +3883,7 @@ int main(int argc, char **argv) {
                                vis_gfrac, vis_gmode, vis_size, merr, sizeof(merr));
         if (!srv.mm) {
             fprintf(stderr, "[tripi-server] failed to initialize --mmproj %s: %s\n", mmproj_path, merr);
-            tripi_recall_store_close(srv.recall);
-            tripi_tool_archive_destroy(srv.archive);
-            tripi_scheduler_destroy(srv.sched);
-            tripi_engine_destroy(srv.eng);
+            server_cleanup_resources(&srv, false);
             return 1;
         }
         tripi_mm_info(srv.mm, &srv.mm_info);
@@ -4137,11 +3894,7 @@ int main(int argc, char **argv) {
         if (!srv.det) {
             fprintf(stderr, "[tripi-server] failed to load --detect-heads %s: %s\n",
                     detect_heads, derr[0] ? derr : "unknown error");
-            tripi_mm_close(srv.mm);
-            tripi_recall_store_close(srv.recall);
-            tripi_tool_archive_destroy(srv.archive);
-            tripi_scheduler_destroy(srv.sched);
-            tripi_engine_destroy(srv.eng);
+            server_cleanup_resources(&srv, false);
             return 1;
         }
     }
@@ -4154,26 +3907,14 @@ int main(int argc, char **argv) {
     }
     if (server_init_router(&srv) != 0) {
         fprintf(stderr, "[tripi-server] fatal: HTTP route registration failed (duplicate, shadowed, or table overflow)\n");
-        if (g_stop_efd >= 0) { close(g_stop_efd); g_stop_efd = -1; }
-        tripi_detect_close(srv.det);
-        tripi_mm_close(srv.mm);
-        tripi_recall_store_close(srv.recall);
-        tripi_tool_archive_destroy(srv.archive);
-        tripi_mkkv_cache_destroy(srv.mkkv_cache);
-        if (srv.sched) tripi_scheduler_destroy(srv.sched);
-        if (srv.eng) tripi_engine_destroy(srv.eng);
+        server_cleanup_resources(&srv, false);
         return 1;
     }
 
     int lfd = socket(AF_INET, SOCK_STREAM, 0);
     if (lfd < 0) {
         fprintf(stderr, "[tripi-server] socket() failed: %s\n", strerror(errno));
-        tripi_detect_close(srv.det);
-        tripi_mm_close(srv.mm);
-        tripi_recall_store_close(srv.recall);
-        tripi_tool_archive_destroy(srv.archive);
-        tripi_scheduler_destroy(srv.sched);
-        tripi_engine_destroy(srv.eng);
+        server_cleanup_resources(&srv, true);
         return 1;
     }
     int opt = 1;
@@ -4189,13 +3930,15 @@ int main(int argc, char **argv) {
     if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(lfd, 64) != 0) {
         fprintf(stderr, "[tripi-server] bind/listen on %s:%d failed: %s\n", host, port, strerror(errno));
         close(lfd);
-        tripi_detect_close(srv.det);
-        tripi_mm_close(srv.mm);
-        tripi_recall_store_close(srv.recall);
-        tripi_tool_archive_destroy(srv.archive);
-        tripi_scheduler_destroy(srv.sched);
-        tripi_engine_destroy(srv.eng);
+        server_cleanup_resources(&srv, true);
         return 1;
+    }
+
+    bool models_ready  = (srv.is_anima || srv.is_ideogram4 || srv.eng != NULL);
+    bool workers_ready = (srv.is_anima || srv.is_ideogram4 || srv.sched != NULL);
+    tripi_lifecycle_set_readiness_components(&srv.lifecycle, true, models_ready, workers_ready);
+    if (!tripi_lifecycle_shutdown_signaled(&srv.lifecycle)) {
+        (void)tripi_lifecycle_mark_ready(&srv.lifecycle);
     }
 
     TriPiSchedStats sst;
@@ -4211,12 +3954,12 @@ int main(int argc, char **argv) {
                             : (srv.info.default_template[0] ? srv.info.default_template : srv.info.arch);
     fprintf(stderr,
             "[tripi-server] Pure-C server listening on http://%s:%d (model=%s arch=%s template=%s "
-            "load=%.1fms eff_B=%d npu=%d gpu_head=%d mtp_policy=%s has_mtp=%d pld=%d recall=%d",
+            "load=%.1fms eff_B=%d npu=%d gpu_head=%d mtp_policy=%s has_mtp=%d pld=%d recall=%d grace_ms=%u",
             host, port, srv.model_name, srv.info.arch, active_tmpl, srv.info.load_s * 1e3,
             sst.effective_batch_cap,
             srv.info.has_npu ? 1 : 0, srv.info.has_gpu_head ? 1 : 0,
             mtp_pol_s, srv.info.has_mtp ? 1 : 0, gp.use_pld ? 1 : 0,
-            srv.recall ? 1 : 0);
+            srv.recall ? 1 : 0, (unsigned)shutdown_grace_ms);
     if (srv.info.has_loopres) {
         fprintf(stderr, " loopres=R%d(L%d..%d->%dL)",
                 srv.info.loopres_num_loops, srv.info.loopres_loop_start,
@@ -4224,76 +3967,19 @@ int main(int argc, char **argv) {
     }
     fprintf(stderr, " rss=%.1f MiB)\n", rss);
 
-    while (!g_shutdown) {
-        struct pollfd pfds[2];
-        pfds[0].fd = lfd;        pfds[0].events = POLLIN; pfds[0].revents = 0;
-        pfds[1].fd = g_stop_efd; pfds[1].events = POLLIN; pfds[1].revents = 0;
-        int nfds = (g_stop_efd >= 0) ? 2 : 1;
-        int pr = poll(pfds, (nfds_t)nfds, (g_stop_efd >= 0) ? -1 : 200);
-        if (pr <= 0 || g_shutdown) continue;
-        if (!(pfds[0].revents & POLLIN)) continue;
-        int cfd = accept(lfd, NULL, NULL);
-        if (cfd < 0) continue;
-        int slot = server_conn_register(&srv, cfd);
-        if (slot < 0) {
-            close(cfd);
-            continue;
-        }
-        ConnTask *ct = (ConnTask *)malloc(sizeof(ConnTask));
-        if (!ct) {
-            server_conn_unregister(&srv, slot);
-            close(cfd);
-            continue;
-        }
-        ct->srv       = &srv;
-        ct->client_fd = cfd;
-        ct->conn_slot = slot;
-        pthread_t th;
-        pthread_attr_t attr;
-        pthread_attr_init(&attr);
-        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-        if (pthread_create(&th, &attr, conn_worker, ct) != 0) {
-            free(ct);
-            server_conn_unregister(&srv, slot);
-            close(cfd);
-        }
-        pthread_attr_destroy(&attr);
-    }
+    TriPiLifecycleServeOpts sopts;
+    memset(&sopts, 0, sizeof(sopts));
+    sopts.worker_pin_fn    = tripi_pin_recall_a520;
+    sopts.poll_interval_ms = 200;
+    tripi_lifecycle_serve_loop(&srv.lifecycle, lfd, &srv.router, &sopts);
 
-    fprintf(stderr, "[tripi-server] shutting down cleanly...\n");
-    close(lfd);
-    /* Stop scheduler first so any active inference or waiting SSE worker unblocks immediately */
-    if (srv.sched) tripi_scheduler_stop(srv.sched);
-
-    pthread_mutex_lock(&srv.conn_mu);
-    srv.accepting = false;
-    for (int i = 0; i < 256; i++) {
-        if (srv.conn_fds[i] >= 0) shutdown(srv.conn_fds[i], SHUT_RDWR);
+    fprintf(stderr, "[tripi-server] draining (grace=%u ms) and shutting down cleanly...\n",
+            (unsigned)shutdown_grace_ms);
+    TriPiDrainOutcome dout = tripi_lifecycle_run_shutdown(&srv.lifecycle, &lfd,
+                                                          server_force_cancel_cb, &srv);
+    if (dout == TRIPI_DRAIN_TIMED_OUT) {
+        fprintf(stderr, "[tripi-server] shutdown grace expired; forced cancellation completed and all workers joined\n");
     }
-    while (srv.active_conns > 0) {
-        pthread_cond_wait(&srv.conn_cv, &srv.conn_mu);
-    }
-    pthread_mutex_unlock(&srv.conn_mu);
-
-    if (g_stop_efd >= 0) { close(g_stop_efd); g_stop_efd = -1; }
-    tripi_ollama_ctx_destroy(&srv.ollama_ctx);
-    tripi_detect_close(srv.det);
-    tripi_mm_close(srv.mm);
-    tripi_recall_store_close(srv.recall);
-    tripi_tool_archive_destroy(srv.archive);
-    tripi_mkkv_cache_destroy(srv.mkkv_cache);
-    srv.mkkv_cache = NULL;
-    if (srv.sched) tripi_scheduler_destroy(srv.sched);
-    if (srv.eng) tripi_engine_destroy(srv.eng);
-    for (int i = 0; i < TRIPI_PTOK_CACHE_SLOTS; i++) {
-        free(srv.ptok_cache[i].ids);
-        srv.ptok_cache[i].ids = NULL;
-    }
-    pthread_cond_destroy(&srv.conn_cv);
-    pthread_mutex_destroy(&srv.anima_mu);
-    pthread_mutex_destroy(&srv.conn_mu);
-    pthread_mutex_destroy(&srv.ptok_mu);
-    pthread_mutex_destroy(&srv.mm_mu);
-    pthread_mutex_destroy(&srv.stat_mu);
+    server_cleanup_resources(&srv, true);
     return 0;
 }

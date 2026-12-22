@@ -439,7 +439,8 @@ int tripi_http_format_log_line(const TriPiHttpLogEntry *entry, char *out, size_t
 }
 
 bool tripi_http_is_shutting_down(const TriPiHttpTransport *tp) {
-    return (tp && tp->shutdown_flag && *tp->shutdown_flag != 0);
+    if (!tp || !tp->shutdown_flag) return false;
+    return __atomic_load_n(tp->shutdown_flag, __ATOMIC_ACQUIRE) != 0;
 }
 
 /* ============================================================================
@@ -962,8 +963,9 @@ static void apply_socket_timeouts(int fd, const TriPiHttpLimits *lim) {
     (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
 }
 
-/* Returns: 1 = ready, 0 = timed out, -1 = shutdown/stop_efd, -2 = socket err/nval */
-static int poll_fd_until(const TriPiHttpTransport *tp, int fd, short events, double deadline_mono) {
+/* Returns: 1 = ready, 0 = timed out, -1 = shutdown/stop_efd/extra_stop_fd, -2 = socket err/nval */
+static int poll_fd_until_ex(const TriPiHttpTransport *tp, int fd, short events,
+                            double deadline_mono, int extra_stop_fd) {
     for (;;) {
         if (tripi_http_is_shutting_down(tp)) return -1;
         double rem_s = deadline_mono - tripi_mono_sec();
@@ -973,14 +975,29 @@ static int poll_fd_until(const TriPiHttpTransport *tp, int fd, short events, dou
         if (timeout_ms > 5000) timeout_ms = 5000; /* re-check shutdown_flag periodically */
 
         int stop_efd = tp ? tp->stop_efd : -1;
-        struct pollfd pfds[2];
-        pfds[0].fd      = fd;
-        pfds[0].events  = events;
-        pfds[0].revents = 0;
-        pfds[1].fd      = stop_efd;
-        pfds[1].events  = POLLIN;
-        pfds[1].revents = 0;
-        int nfds = (stop_efd >= 0) ? 2 : 1;
+        struct pollfd pfds[3];
+        int nfds = 0;
+        pfds[nfds].fd      = fd;
+        pfds[nfds].events  = events;
+        pfds[nfds].revents = 0;
+        nfds++;
+
+        int stop_i = -1;
+        if (stop_efd >= 0) {
+            stop_i = nfds;
+            pfds[nfds].fd      = stop_efd;
+            pfds[nfds].events  = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        int extra_i = -1;
+        if (extra_stop_fd >= 0 && extra_stop_fd != stop_efd) {
+            extra_i = nfds;
+            pfds[nfds].fd      = extra_stop_fd;
+            pfds[nfds].events  = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
 
         int pr = poll(pfds, (nfds_t)nfds, timeout_ms);
         if (pr < 0) {
@@ -992,7 +1009,8 @@ static int poll_fd_until(const TriPiHttpTransport *tp, int fd, short events, dou
             if (tripi_mono_sec() >= deadline_mono) return 0;
             continue;
         }
-        if (nfds == 2 && (pfds[1].revents & POLLIN)) return -1;
+        if (stop_i >= 0 && (pfds[stop_i].revents & POLLIN)) return -1;
+        if (extra_i >= 0 && (pfds[extra_i].revents & POLLIN)) return -1;
         if (pfds[0].revents & POLLNVAL) return -2;
         if (events == POLLIN) {
             /* Return 1 on POLLIN or POLLHUP so caller's recv() distinguishes buffered data vs EOF */
@@ -1005,6 +1023,10 @@ static int poll_fd_until(const TriPiHttpTransport *tp, int fd, short events, dou
     }
 }
 
+static int poll_fd_until(const TriPiHttpTransport *tp, int fd, short events, double deadline_mono) {
+    return poll_fd_until_ex(tp, fd, events, deadline_mono, -1);
+}
+
 /* ============================================================================
  * Connection Lifecycle & Cleanup Hooks
  * ============================================================================ */
@@ -1013,7 +1035,8 @@ int tripi_http_conn_init(TriPiHttpConn *conn, const TriPiHttpTransport *tp,
                          const TriPiHttpLimits *limits, int fd) {
     if (!conn || fd < 0) return -1;
     memset(conn, 0, sizeof(*conn));
-    conn->fd = fd;
+    conn->fd            = fd;
+    conn->idle_stop_efd = -1;
     if (tp) {
         conn->tp = *tp;
     } else {
@@ -1023,6 +1046,22 @@ int tripi_http_conn_init(TriPiHttpConn *conn, const TriPiHttpTransport *tp,
     conn->limits = sanitize_limits(limits, &conn->tp);
     apply_socket_timeouts(fd, &conn->limits);
     return 0;
+}
+
+void tripi_http_conn_set_idle_stop_fd(TriPiHttpConn *conn, int idle_stop_efd) {
+    if (!conn) return;
+    conn->idle_stop_efd = idle_stop_efd;
+}
+
+void tripi_http_conn_set_activity_hook(TriPiHttpConn *conn, TriPiHttpConnActivityFn fn, void *ctx) {
+    if (!conn) return;
+    conn->on_activity     = fn;
+    conn->on_activity_ctx = ctx;
+}
+
+void tripi_http_conn_set_allow_keep_alive(TriPiHttpConn *conn, bool allow) {
+    if (!conn) return;
+    conn->allow_keep_alive = allow;
 }
 
 void tripi_http_conn_run_cleanups(TriPiHttpConn *conn) {
@@ -1287,6 +1326,16 @@ int tripi_http_conn_send_text_ex(TriPiHttpConn *conn, int status, const char *st
         ? "Access-Control-Expose-Headers: X-TriPi-Recall-Sources, X-Request-ID\r\n"
         : "Access-Control-Expose-Headers: X-Request-ID\r\n";
 
+    bool want_ka = conn->allow_keep_alive &&
+                   !conn->stream_mode &&
+                   !conn->req.connection_close &&
+                   ((conn->req.http_major == 1u && conn->req.http_minor >= 1u) ||
+                    conn->req.connection_keep_alive) &&
+                   (!conn->pre_body_phase || conn->req.content_length == 0u) &&
+                   status != 400 && status != 408 && status != 413 &&
+                   status != 414 && status != 431 && status != 501 && status != 505;
+    const char *conn_hdr = want_ka ? "keep-alive" : "close";
+
     char hdr[2048];
     int hl = 0;
     if (status == 204) {
@@ -1298,8 +1347,8 @@ int tripi_http_conn_send_text_ex(TriPiHttpConn *conn, int status, const char *st
             "Access-Control-Allow-Methods: GET, POST, DELETE, HEAD, OPTIONS\r\n"
             "Access-Control-Allow-Headers: Authorization, Content-Type, X-Tenant-Id, X-API-Key, X-Request-ID\r\n"
             "%s%s%s"
-            "Connection: close\r\n\r\n",
-            status, st, conn->req.request_id, expose, eh, need_eh_crlf ? "\r\n" : "");
+            "Connection: %s\r\n\r\n",
+            status, st, conn->req.request_id, expose, eh, need_eh_crlf ? "\r\n" : "", conn_hdr);
         body     = NULL;
         body_len = 0u;
     } else {
@@ -1312,9 +1361,9 @@ int tripi_http_conn_send_text_ex(TriPiHttpConn *conn, int status, const char *st
             "Access-Control-Allow-Origin: *\r\n"
             "Access-Control-Allow-Headers: Authorization, Content-Type, X-Tenant-Id, X-API-Key, X-Request-ID\r\n"
             "%s%s%s"
-            "Connection: close\r\n\r\n",
+            "Connection: %s\r\n\r\n",
             status, st, ct, body_len, conn->req.request_id,
-            expose, eh, need_eh_crlf ? "\r\n" : "");
+            expose, eh, need_eh_crlf ? "\r\n" : "", conn_hdr);
     }
     /* Propagate header formatting truncation cleanly — never emit truncated HTTP headers */
     if (hl <= 0 || (size_t)hl >= sizeof(hdr)) {
@@ -1331,8 +1380,10 @@ int tripi_http_conn_send_text_ex(TriPiHttpConn *conn, int status, const char *st
     int rc = tripi_http_conn_write_all(conn, hdr, (size_t)hl);
     if (rc != TRIPI_HTTP_SEND_OK) return rc;
     if (body && body_len > 0u) {
-        return tripi_http_conn_write_all(conn, body, body_len);
+        rc = tripi_http_conn_write_all(conn, body, body_len);
+        if (rc != TRIPI_HTTP_SEND_OK) return rc;
     }
+    if (want_ka) conn->keep_alive_next = true;
     return TRIPI_HTTP_SEND_OK;
 }
 
@@ -1474,6 +1525,12 @@ void tripi_http_router_set_authz(TriPiHttpRouter *r, TriPiHttpAuthzFn authz, voi
     r->authz_ctx = ctx;
 }
 
+void tripi_http_router_set_admit(TriPiHttpRouter *r, TriPiHttpAdmitFn admit, void *ctx) {
+    if (!r) return;
+    r->admit     = admit;
+    r->admit_ctx = ctx;
+}
+
 void tripi_http_router_set_logger(TriPiHttpRouter *r, TriPiHttpLogFn log_fn, void *ctx,
                                   bool stderr_fallback) {
     if (!r) return;
@@ -1525,10 +1582,10 @@ static int router_add_internal(TriPiHttpRouter *r, const char *method, const cha
         }
     }
 
-    /* Legacy compatibility: GET /health registered without explicit flags defaults to PUBLIC */
-    if (flags == TRIPI_HTTP_ROUTE_NONE && !prefix &&
-        strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
-        flags = TRIPI_HTTP_ROUTE_PUBLIC;
+    /* Legacy compatibility: GET /health and GET /ready registered without explicit flags default to PUBLIC|CONTROL */
+    if (flags == TRIPI_HTTP_ROUTE_NONE && !prefix && strcmp(method, "GET") == 0 &&
+        (strcmp(path, "/health") == 0 || strcmp(path, "/ready") == 0)) {
+        flags = TRIPI_HTTP_ROUTE_PUBLIC | TRIPI_HTTP_ROUTE_CONTROL;
     }
 
     TriPiHttpRoute *rt = &r->routes[r->n_routes++];
@@ -1712,7 +1769,8 @@ static void conn_compact_rx(TriPiHttpConn *conn) {
     conn->rx_len = rem;
 }
 
-static int conn_read_more(TriPiHttpConn *conn, double deadline_mono, size_t max_read, int *out_poll_rc) {
+static int conn_read_more(TriPiHttpConn *conn, double deadline_mono, size_t max_read,
+                          int extra_stop_fd, int *out_poll_rc) {
     if (out_poll_rc) *out_poll_rc = 1;
     if (conn_ensure_rx_buf(conn) != 0) return -3; /* OOM */
     conn_compact_rx(conn);
@@ -1736,7 +1794,7 @@ static int conn_read_more(TriPiHttpConn *conn, double deadline_mono, size_t max_
         }
     }
 
-    int pr = poll_fd_until(&conn->tp, conn->fd, POLLIN, deadline_mono);
+    int pr = poll_fd_until_ex(&conn->tp, conn->fd, POLLIN, deadline_mono, extra_stop_fd);
     if (out_poll_rc) *out_poll_rc = pr;
     if (pr <= 0) return -2; /* timeout / shutdown / err */
 
@@ -1752,7 +1810,7 @@ static int conn_read_more(TriPiHttpConn *conn, double deadline_mono, size_t max_
         if (n == 0) return 0; /* EOF */
         if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            pr = poll_fd_until(&conn->tp, conn->fd, POLLIN, deadline_mono);
+            pr = poll_fd_until_ex(&conn->tp, conn->fd, POLLIN, deadline_mono, extra_stop_fd);
             if (out_poll_rc) *out_poll_rc = pr;
             if (pr == 1) continue;
             return -2;
@@ -1774,6 +1832,8 @@ int tripi_http_conn_dispatch_one(const TriPiHttpRouter *r, TriPiHttpConn *conn) 
     conn->stream_mode         = false;
     conn->write_error         = false;
     conn->authenticated       = false;
+    conn->keep_alive_next     = false;
+    conn->pre_body_phase      = true;
     conn->final_status        = 0;
     conn->last_interim_status = 0;
     conn->bytes_written       = 0u;
@@ -1797,6 +1857,9 @@ int tripi_http_conn_dispatch_one(const TriPiHttpRouter *r, TriPiHttpConn *conn) 
             if (!got_any_byte) {
                 got_any_byte = true;
                 hdr_deadline = tripi_mono_sec() + (double)conn->limits.header_timeout_ms * 1e-3;
+                if (conn->on_activity) {
+                    conn->on_activity(conn, true, conn->on_activity_ctx);
+                }
             }
             size_t cons = 0u;
             pr = tripi_http_parser_feed(&parser,
@@ -1808,8 +1871,9 @@ int tripi_http_conn_dispatch_one(const TriPiHttpRouter *r, TriPiHttpConn *conn) 
         }
 
         double dl = got_any_byte ? hdr_deadline : idle_deadline;
+        int extra_stop = got_any_byte ? -1 : conn->idle_stop_efd;
         int poll_rc = 1;
-        int rr = conn_read_more(conn, dl, 0u, &poll_rc);
+        int rr = conn_read_more(conn, dl, 0u, extra_stop, &poll_rc);
         if (rr == 1) continue;
         if (rr == 0) {
             if (!got_any_byte) {
@@ -1993,6 +2057,33 @@ int tripi_http_conn_dispatch_one(const TriPiHttpRouter *r, TriPiHttpConn *conn) 
         goto done;
     }
 
+    /* 2.45 Pre-body admission gating (rechecked on EVERY request, incl. keep-alive) */
+    if (r->admit) {
+        TriPiHttpAuthzDecision admit_dec;
+        memset(&admit_dec, 0, sizeof(admit_dec));
+        admit_dec.action = TRIPI_HTTP_AUTHZ_ALLOW;
+        r->admit(conn, &conn->req, rt, &admit_dec, r->admit_ctx);
+        if (admit_dec.action != TRIPI_HTTP_AUTHZ_ALLOW) {
+            int st = (admit_dec.status >= 400 && admit_dec.status <= 599) ? admit_dec.status : 503;
+            const char *st_text = (admit_dec.status_text && admit_dec.status_text[0])
+                                ? admit_dec.status_text : default_status_text(st);
+            const char *emsg = (admit_dec.message && admit_dec.message[0])
+                             ? admit_dec.message : "service unavailable";
+            char extra[64];
+            extra[0] = '\0';
+            if (admit_dec.retry_after_s > 0) {
+                snprintf(extra, sizeof(extra), "Retry-After: %d\r\n", admit_dec.retry_after_s);
+            }
+            int s_rc = conn_send_error_for_path_ex(conn, conn->req.path, st, st_text,
+                                                   extra[0] ? extra : NULL, emsg);
+            conn->requests_handled++;
+            conn->close_reason = (s_rc == TRIPI_HTTP_SEND_OK)
+                               ? TRIPI_HTTP_CLOSE_COMPLETE : TRIPI_HTTP_CLOSE_WRITE_ERROR;
+            ret = (s_rc == TRIPI_HTTP_SEND_OK) ? 0 : -1;
+            goto done;
+        }
+    }
+
     /* 2.5 Expect header validation */
     if (conn->req.has_expect && !conn->req.expect_100_continue) {
         int s_rc = tripi_http_conn_send_error_for_path(conn, conn->req.path, 417,
@@ -2045,7 +2136,7 @@ int tripi_http_conn_dispatch_one(const TriPiHttpRouter *r, TriPiHttpConn *conn) 
             }
             size_t need = parser.req.content_length - parser.body_received;
             int poll_rc = 1;
-            int rr = conn_read_more(conn, body_deadline, need, &poll_rc);
+            int rr = conn_read_more(conn, body_deadline, need, -1, &poll_rc);
             if (rr == 1) continue;
             if (rr == 0) {
                 (void)tripi_http_parser_eof(&parser);
@@ -2075,6 +2166,7 @@ int tripi_http_conn_dispatch_one(const TriPiHttpRouter *r, TriPiHttpConn *conn) 
 
     /* Transfer complete request (including body buffer) from parser to conn */
     tripi_http_parser_take_req(&parser, &conn->req);
+    conn->pre_body_phase = false;
 
     /* ---- PHASE 4: Dispatch Route Handler ---- */
     if (r->on_request) {
@@ -2100,6 +2192,9 @@ int tripi_http_conn_dispatch_one(const TriPiHttpRouter *r, TriPiHttpConn *conn) 
 done:
     /* Single cleanup path: run all per-request cleanup hooks in LIFO order, EXACTLY ONCE */
     tripi_http_conn_run_cleanups(conn);
+    if (got_any_byte && conn->on_activity) {
+        conn->on_activity(conn, false, conn->on_activity_ctx);
+    }
     if (emit_log) {
         conn_emit_log(r, conn);
     }
@@ -2225,7 +2320,7 @@ int tripi_http_read_request(const TriPiHttpTransport *tp, int fd, TriPiHttpReq *
             if (pr != TRIPI_HTTP_PARSE_NEED_DATA) break;
         }
         int poll_rc = 1;
-        int rr = conn_read_more(&conn, deadline, 0u, &poll_rc);
+        int rr = conn_read_more(&conn, deadline, 0u, -1, &poll_rc);
         if (rr != 1) {
             tripi_http_parser_free(&parser);
             tripi_http_conn_destroy(&conn);
@@ -2263,7 +2358,7 @@ int tripi_http_read_request(const TriPiHttpTransport *tp, int fd, TriPiHttpReq *
         }
         size_t need = parser.req.content_length - parser.body_received;
         int poll_rc = 1;
-        int rr = conn_read_more(&conn, body_dl, need, &poll_rc);
+        int rr = conn_read_more(&conn, body_dl, need, -1, &poll_rc);
         if (rr != 1) {
             tripi_http_parser_free(&parser);
             tripi_http_conn_destroy(&conn);
