@@ -197,7 +197,7 @@ EVAL_CORPUS = {
         "How are Matryoshka reduced-dimension embeddings normalized?",
     ],
     "documents": [
-        "Subprocess teardown sends SIGTERM then bounded grace wait then SIGINT and never issues SIGKILL to a PanVK GPU process.",
+        "Subprocess teardown sends SIGTERM then bounded grace wait then SIGINT and never issues force-kill to a PanVK GPU process.",
         "Before prefill or forward, TriPi fills the output hidden buffer with quiet-NaN sentinel 0x7FC0BEEF and verifies every element was overwritten and finite.",
         "A bidirectional encoder uses unmasked multi-head self-attention where every non-pad token attends to both past and future tokens while pad keys receive -inf.",
         "Matryoshka reduced dimensions slice the pooled vector prefix [0..D-1] and L2 re-normalize strictly when declared supported by model metadata.",
@@ -412,14 +412,14 @@ def stop_proc_graceful(proc, label):
         return True
     except subprocess.TimeoutExpired:
         pass
-    sys.stderr.write(f"[embed-eval-probe] escalating {label} pid={proc.pid} via SIGINT (no SIGKILL)\n")
+    sys.stderr.write(f"[embed-eval-probe] escalating {label} pid={proc.pid} via SIGINT (no force-kill)\n")
     proc.send_signal(signal.SIGINT)
     try:
         proc.wait(timeout=10.0)
         return True
     except subprocess.TimeoutExpired:
         sys.stderr.write(
-            f"[embed-eval-probe] ERR {label} pid={proc.pid} did not exit; refusing SIGKILL per PanVK safety rule\n"
+            f"[embed-eval-probe] ERR {label} pid={proc.pid} did not exit; refusing force-kill per PanVK safety rule\n"
         )
         return False
 

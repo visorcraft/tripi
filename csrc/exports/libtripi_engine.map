@@ -66,6 +66,7 @@ TRIPI_ENGINE_1.0 {
         tripi_engine_resolved_config;
         tripi_engine_descriptor;
         tripi_engine_info;
+        tripi_engine_has_kv_min_pos;
         tripi_engine_bind_context;
         tripi_engine_unbind_context;
         tripi_engine_free_family_slots;
@@ -179,7 +180,10 @@ TRIPI_ENGINE_1.0 {
         tripi_gguf_arch_i64;
         tripi_gguf_base_block_count;
         tripi_gguf_close;
+        tripi_gguf_find_kv;
         tripi_gguf_find_tensor;
+        tripi_gguf_get_i64;
+        tripi_gguf_get_str;
         tripi_gguf_num_shards;
         tripi_gguf_num_tensors;
         tripi_gguf_open;
@@ -278,6 +282,7 @@ TRIPI_ENGINE_1.0 {
         tripi_spec_gate_caps;
         tripi_sdec_finish;
         tripi_sdec_init;
+        tripi_sdec_push;
         tripi_sha256_bytes_hex;
         tripi_sha256_file_fast;
         tripi_sha256_final;
@@ -288,15 +293,18 @@ TRIPI_ENGINE_1.0 {
         tripi_stop_match_free;
         tripi_stop_match_init;
         tripi_tok_add_bos_default;
+        tripi_tok_arch;
         tripi_tok_bos_id;
         tripi_tok_decode;
         tripi_tok_default_template;
         tripi_tok_encode;
         tripi_tok_eos_id;
+        tripi_tok_eot_id;
         tripi_tok_free;
         tripi_tok_from_gguf;
         tripi_tok_is_eos;
         tripi_tok_mode;
+        tripi_tok_piece;
         tripi_tok_vocab_size;
         tripi_tool_choice_forced_name;
         tripi_tool_close_count;

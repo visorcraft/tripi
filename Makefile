@@ -162,7 +162,12 @@ PUB_HDRS := csrc/tripi_version.h csrc/tripi_engine_abi.h csrc/tripi_v2.h csrc/tr
         test-recall-isolation-unit test-prefix-index-unit \
         test-packaging-unit test-server-models-unit test-grammar-unit \
         test-sampler-ext-unit test-episodic-archive-unit \
-        test-mkkv-route-unit test-jinja-unit
+        test-mkkv-route-unit test-jinja-unit \
+        test-server-admin-unit test-gen-compat-unit \
+        test-upload-unit test-tls-unit test-responses-unit \
+        test-anthropic-gemini-unit test-fim-ctx-unit \
+        test-lora-registry-unit test-embed-contextual-unit \
+        test-bert-encoder-unit
 
 all: check-version $(SPVS) $(LIBS) $(BINS) $(BENCHES)
 
@@ -248,11 +253,11 @@ $(BUILD)/libtripi_engine.so.$(SOVERSION): $(ENGINE_PIC_OBJS) csrc/exports/libtri
 	$(call LINK_SHLIB,$(CFLAGS),csrc/exports/libtripi_engine.map,$(ENGINE_PIC_OBJS),-L$(BUILD) $(RPATH_FLAGS) -ltripi_v2 -ltripi_npu -ldl -lm -pthread)
 
 # ---- Standalone Pure-C binaries ----
-$(BUILD)/tripi-cli: $(OBJ)/tripi_cli.o $(OBJ)/tripi_prompt.o $(OBJ)/tripi_jinja.o $(OBJ)/tripi_recall_plan.o $(BUILD)/libtripi_engine.so $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_npu.so | $(BUILD)
-	$(CC) $(CFLAGS) $(OBJ)/tripi_cli.o $(OBJ)/tripi_prompt.o $(OBJ)/tripi_jinja.o $(OBJ)/tripi_recall_plan.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_engine -ltripi_v2 -ltripi_npu -ldl -lm -pthread -o $@
+$(BUILD)/tripi-cli: $(OBJ)/tripi_cli.o $(OBJ)/tripi_prompt.o $(OBJ)/tripi_gen_compat.o $(OBJ)/tripi_jinja.o $(OBJ)/tripi_recall_plan.o $(BUILD)/libtripi_engine.so $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_npu.so | $(BUILD)
+	$(CC) $(CFLAGS) $(OBJ)/tripi_cli.o $(OBJ)/tripi_prompt.o $(OBJ)/tripi_gen_compat.o $(OBJ)/tripi_jinja.o $(OBJ)/tripi_recall_plan.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_engine -ltripi_v2 -ltripi_npu -ldl -lm -pthread -o $@
 
-$(BUILD)/tripi-server: $(OBJ)/tripi_server.o $(OBJ)/tripi_server_http.o $(OBJ)/tripi_server_lifecycle.o $(OBJ)/tripi_ollama.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_prompt.o $(OBJ)/tripi_jinja.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_recall_arbiter.o $(OBJ)/tripi_episodic_archive.o $(OBJ)/tripi_embed_static.o $(OBJ)/tripi_prefix_index.o $(OBJ)/tripi_mkkv_cache.o $(OBJ)/tripi_mkkv_route.o $(OBJ)/tripi_auth.o $(OBJ)/tripi_metrics.o $(OBJ)/tripi_model_manager.o $(OBJ)/tripi_server_models.o $(OBJ)/tripi_strict_cfg.o $(BUILD)/libtripi_engine.so $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_npu.so | $(BUILD)
-	$(CC) $(CFLAGS) $(OBJ)/tripi_server.o $(OBJ)/tripi_server_http.o $(OBJ)/tripi_server_lifecycle.o $(OBJ)/tripi_ollama.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_prompt.o $(OBJ)/tripi_jinja.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_recall_arbiter.o $(OBJ)/tripi_episodic_archive.o $(OBJ)/tripi_embed_static.o $(OBJ)/tripi_prefix_index.o $(OBJ)/tripi_mkkv_cache.o $(OBJ)/tripi_mkkv_route.o $(OBJ)/tripi_auth.o $(OBJ)/tripi_metrics.o $(OBJ)/tripi_model_manager.o $(OBJ)/tripi_server_models.o $(OBJ)/tripi_strict_cfg.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_engine -ltripi_v2 -ltripi_npu -ldl -lm -pthread -o $@
+$(BUILD)/tripi-server: $(OBJ)/tripi_server.o $(OBJ)/tripi_server_http.o $(OBJ)/tripi_server_lifecycle.o $(OBJ)/tripi_server_admin.o $(OBJ)/tripi_ollama.o $(OBJ)/tripi_responses.o $(OBJ)/tripi_response_store.o $(OBJ)/tripi_anthropic.o $(OBJ)/tripi_gemini.o $(OBJ)/tripi_fim_ctx.o $(OBJ)/tripi_lora_registry.o $(OBJ)/tripi_upload.o $(OBJ)/tripi_tls.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_prompt.o $(OBJ)/tripi_gen_compat.o $(OBJ)/tripi_jinja.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_recall_arbiter.o $(OBJ)/tripi_episodic_archive.o $(OBJ)/tripi_embed_static.o $(OBJ)/tripi_embed.o $(OBJ)/tripi_bert_enc.o $(OBJ)/tripi_prefix_index.o $(OBJ)/tripi_mkkv_cache.o $(OBJ)/tripi_mkkv_route.o $(OBJ)/tripi_auth.o $(OBJ)/tripi_metrics.o $(OBJ)/tripi_model_manager.o $(OBJ)/tripi_server_models.o $(OBJ)/tripi_strict_cfg.o $(BUILD)/libtripi_engine.so $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_npu.so | $(BUILD)
+	$(CC) $(CFLAGS) $(OBJ)/tripi_server.o $(OBJ)/tripi_server_http.o $(OBJ)/tripi_server_lifecycle.o $(OBJ)/tripi_server_admin.o $(OBJ)/tripi_ollama.o $(OBJ)/tripi_responses.o $(OBJ)/tripi_response_store.o $(OBJ)/tripi_anthropic.o $(OBJ)/tripi_gemini.o $(OBJ)/tripi_fim_ctx.o $(OBJ)/tripi_lora_registry.o $(OBJ)/tripi_upload.o $(OBJ)/tripi_tls.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_prompt.o $(OBJ)/tripi_gen_compat.o $(OBJ)/tripi_jinja.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_recall_arbiter.o $(OBJ)/tripi_episodic_archive.o $(OBJ)/tripi_embed_static.o $(OBJ)/tripi_embed.o $(OBJ)/tripi_bert_enc.o $(OBJ)/tripi_prefix_index.o $(OBJ)/tripi_mkkv_cache.o $(OBJ)/tripi_mkkv_route.o $(OBJ)/tripi_auth.o $(OBJ)/tripi_metrics.o $(OBJ)/tripi_model_manager.o $(OBJ)/tripi_server_models.o $(OBJ)/tripi_strict_cfg.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_engine -ltripi_v2 -ltripi_npu -ldl -lm -pthread -o $@
 
 $(BUILD)/tripi-index: $(OBJ)/tripi_index.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_backend_bind.o $(OBJ)/tripi_gguf.o $(OBJ)/tripi_hash.o $(OBJ)/tripi_json.o $(OBJ)/tripi_tokenizer.o $(OBJ)/tripi_pld.o $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_recall.so | $(BUILD)
 	$(CC) $(CFLAGS) $(OBJ)/tripi_index.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_backend_bind.o $(OBJ)/tripi_gguf.o $(OBJ)/tripi_hash.o $(OBJ)/tripi_json.o $(OBJ)/tripi_tokenizer.o $(OBJ)/tripi_pld.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_v2 -ldl -lm -pthread -o $@
@@ -863,6 +868,218 @@ test-jinja-unit:
 	  ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
 	  /tmp/tripi_test_jinja_unit tests/host/fixtures/jinja && \
 	  rm -f /tmp/tripi_test_jinja_unit
+
+test-server-admin-unit:
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+	  -fno-omit-frame-pointer -fsanitize=address,undefined -Icsrc \
+	  tests/host/test_server_admin_unit.c \
+	  csrc/tripi_server_admin.c csrc/tripi_auth.c \
+	  csrc/tripi_server_models.c csrc/tripi_model_manager.c csrc/tripi_strict_cfg.c \
+	  csrc/tripi_embed_static.c csrc/tripi_mkkv_cache.c csrc/tripi_mkkv.c \
+	  csrc/tripi_server_http.c csrc/tripi_server_lifecycle.c csrc/tripi_ollama.c \
+	  csrc/tripi_metrics.c csrc/tripi_scheduler.c csrc/tripi_generate.c \
+	  csrc/tripi_head_select.c csrc/tripi_spec_prefill.c csrc/tripi_sampler.c \
+	  csrc/tripi_stop_match.c csrc/tripi_req_opts.c csrc/tripi_config.c \
+	  csrc/tripi_tokenizer.c csrc/tripi_gguf.c csrc/tripi_hash.c csrc/tripi_pld.c \
+	  csrc/tripi_json.c csrc/tripi_tools.c \
+	  -lm -pthread -o /tmp/tripi_test_server_admin_asan && \
+	  ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
+	  /tmp/tripi_test_server_admin_asan && rm -f /tmp/tripi_test_server_admin_asan && \
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+	  -fno-omit-frame-pointer -fsanitize=thread -Icsrc \
+	  tests/host/test_server_admin_unit.c \
+	  csrc/tripi_server_admin.c csrc/tripi_auth.c \
+	  csrc/tripi_server_models.c csrc/tripi_model_manager.c csrc/tripi_strict_cfg.c \
+	  csrc/tripi_embed_static.c csrc/tripi_mkkv_cache.c csrc/tripi_mkkv.c \
+	  csrc/tripi_server_http.c csrc/tripi_server_lifecycle.c csrc/tripi_ollama.c \
+	  csrc/tripi_metrics.c csrc/tripi_scheduler.c csrc/tripi_generate.c \
+	  csrc/tripi_head_select.c csrc/tripi_spec_prefill.c csrc/tripi_sampler.c \
+	  csrc/tripi_stop_match.c csrc/tripi_req_opts.c csrc/tripi_config.c \
+	  csrc/tripi_tokenizer.c csrc/tripi_gguf.c csrc/tripi_hash.c csrc/tripi_pld.c \
+	  csrc/tripi_json.c csrc/tripi_tools.c \
+	  -lm -pthread -o /tmp/tripi_test_server_admin_tsan && \
+	  TSAN_OPTIONS="halt_on_error=1" /tmp/tripi_test_server_admin_tsan && \
+	  rm -f /tmp/tripi_test_server_admin_tsan
+
+test-gen-compat-unit:
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function \
+	  -fno-omit-frame-pointer -fsanitize=address,undefined -Icsrc \
+	  tests/host/test_gen_compat_unit.c \
+	  csrc/tripi_gen_compat.c csrc/tripi_generate.c csrc/tripi_engine_c.c \
+	  csrc/tripi_scheduler.c csrc/tripi_sampler.c csrc/tripi_sampler_ext.c \
+	  csrc/tripi_grammar.c csrc/tripi_head_select.c csrc/tripi_spec_prefill.c \
+	  csrc/tripi_req_opts.c csrc/tripi_prompt.c csrc/tripi_jinja.c \
+	  csrc/tripi_tools.c csrc/tripi_tokenizer.c csrc/tripi_gguf.c \
+	  csrc/tripi_mm.c csrc/tripi_backend_bind.c csrc/tripi_recall_plan.c \
+	  csrc/tripi_strict_cfg.c csrc/tripi_metrics.c csrc/tripi_stop_match.c \
+	  csrc/tripi_config.c csrc/tripi_pld.c csrc/tripi_registry.c \
+	  csrc/tripi_json.c csrc/tripi_hash.c \
+	  -ldl -lm -pthread -o /tmp/tripi_test_gen_compat_asan && \
+	  ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
+	  /tmp/tripi_test_gen_compat_asan && rm -f /tmp/tripi_test_gen_compat_asan && \
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function \
+	  -fno-omit-frame-pointer -fsanitize=thread -Icsrc \
+	  tests/host/test_gen_compat_unit.c \
+	  csrc/tripi_gen_compat.c csrc/tripi_generate.c csrc/tripi_engine_c.c \
+	  csrc/tripi_scheduler.c csrc/tripi_sampler.c csrc/tripi_sampler_ext.c \
+	  csrc/tripi_grammar.c csrc/tripi_head_select.c csrc/tripi_spec_prefill.c \
+	  csrc/tripi_req_opts.c csrc/tripi_prompt.c csrc/tripi_jinja.c \
+	  csrc/tripi_tools.c csrc/tripi_tokenizer.c csrc/tripi_gguf.c \
+	  csrc/tripi_mm.c csrc/tripi_backend_bind.c csrc/tripi_recall_plan.c \
+	  csrc/tripi_strict_cfg.c csrc/tripi_metrics.c csrc/tripi_stop_match.c \
+	  csrc/tripi_config.c csrc/tripi_pld.c csrc/tripi_registry.c \
+	  csrc/tripi_json.c csrc/tripi_hash.c \
+	  -ldl -lm -pthread -o /tmp/tripi_test_gen_compat_tsan && \
+	  TSAN_OPTIONS="halt_on_error=1" /tmp/tripi_test_gen_compat_tsan && \
+	  rm -f /tmp/tripi_test_gen_compat_tsan
+
+test-upload-unit:
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+	  -fno-omit-frame-pointer -fsanitize=address,undefined -Icsrc \
+	  tests/host/test_upload_unit.c csrc/tripi_upload.c csrc/tripi_auth.c \
+	  csrc/tripi_strict_cfg.c csrc/tripi_json.c csrc/tripi_hash.c \
+	  -lm -pthread -o /tmp/tripi_test_upload_asan && \
+	  ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
+	  /tmp/tripi_test_upload_asan && rm -f /tmp/tripi_test_upload_asan && \
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+	  -fno-omit-frame-pointer -fsanitize=thread -Icsrc \
+	  tests/host/test_upload_unit.c csrc/tripi_upload.c csrc/tripi_auth.c \
+	  csrc/tripi_strict_cfg.c csrc/tripi_json.c csrc/tripi_hash.c \
+	  -lm -pthread -o /tmp/tripi_test_upload_tsan && \
+	  TSAN_OPTIONS="halt_on_error=1" /tmp/tripi_test_upload_tsan && \
+	  rm -f /tmp/tripi_test_upload_tsan
+
+test-tls-unit:
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+	  -fno-omit-frame-pointer -fsanitize=address,undefined -Icsrc \
+	  tests/host/test_tls_unit.c csrc/tripi_tls.c csrc/tripi_hash.c \
+	  -ldl -lm -pthread -o /tmp/tripi_test_tls_asan && \
+	  ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
+	  /tmp/tripi_test_tls_asan && rm -f /tmp/tripi_test_tls_asan && \
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+	  -fno-omit-frame-pointer -fsanitize=thread -Icsrc \
+	  tests/host/test_tls_unit.c csrc/tripi_tls.c csrc/tripi_hash.c \
+	  -ldl -lm -pthread -o /tmp/tripi_test_tls_tsan && \
+	  TSAN_OPTIONS="halt_on_error=1" /tmp/tripi_test_tls_tsan && \
+	  rm -f /tmp/tripi_test_tls_tsan
+
+test-responses-unit:
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+	  -fno-omit-frame-pointer -fsanitize=address,undefined -Icsrc \
+	  tests/host/test_responses_unit.c \
+	  csrc/tripi_responses.c csrc/tripi_response_store.c csrc/tripi_server_http.c \
+	  csrc/tripi_prompt.c csrc/tripi_tools.c csrc/tripi_tokenizer.c csrc/tripi_json.c \
+	  csrc/tripi_gguf.c csrc/tripi_hash.c csrc/tripi_mm.c csrc/tripi_backend_bind.c \
+	  csrc/tripi_recall_plan.c csrc/tripi_pld.c csrc/tripi_req_opts.c csrc/tripi_strict_cfg.c \
+	  -lm -ldl -pthread -o /tmp/tripi_test_responses_asan && \
+	  ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
+	  /tmp/tripi_test_responses_asan && rm -f /tmp/tripi_test_responses_asan && \
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+	  -fno-omit-frame-pointer -fsanitize=thread -Icsrc \
+	  tests/host/test_responses_unit.c \
+	  csrc/tripi_responses.c csrc/tripi_response_store.c csrc/tripi_server_http.c \
+	  csrc/tripi_prompt.c csrc/tripi_tools.c csrc/tripi_tokenizer.c csrc/tripi_json.c \
+	  csrc/tripi_gguf.c csrc/tripi_hash.c csrc/tripi_mm.c csrc/tripi_backend_bind.c \
+	  csrc/tripi_recall_plan.c csrc/tripi_pld.c csrc/tripi_req_opts.c csrc/tripi_strict_cfg.c \
+	  -lm -ldl -pthread -o /tmp/tripi_test_responses_tsan && \
+	  TSAN_OPTIONS="halt_on_error=1" /tmp/tripi_test_responses_tsan && \
+	  rm -f /tmp/tripi_test_responses_tsan
+
+test-anthropic-gemini-unit:
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+	  -fno-omit-frame-pointer -fsanitize=address,undefined -Icsrc \
+	  tests/host/test_anthropic_gemini_unit.c \
+	  csrc/tripi_anthropic.c csrc/tripi_gemini.c \
+	  csrc/tripi_prompt.c csrc/tripi_tools.c csrc/tripi_tokenizer.c \
+	  csrc/tripi_json.c csrc/tripi_gguf.c csrc/tripi_hash.c \
+	  csrc/tripi_mm.c csrc/tripi_backend_bind.c csrc/tripi_recall_plan.c \
+	  csrc/tripi_pld.c csrc/tripi_req_opts.c csrc/tripi_strict_cfg.c \
+	  csrc/tripi_auth.c csrc/tripi_server_http.c \
+	  -lm -ldl -pthread -o /tmp/tripi_test_anthropic_gemini_asan && \
+	  ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
+	  /tmp/tripi_test_anthropic_gemini_asan && rm -f /tmp/tripi_test_anthropic_gemini_asan && \
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+	  -fno-omit-frame-pointer -fsanitize=thread -Icsrc \
+	  tests/host/test_anthropic_gemini_unit.c \
+	  csrc/tripi_anthropic.c csrc/tripi_gemini.c \
+	  csrc/tripi_prompt.c csrc/tripi_tools.c csrc/tripi_tokenizer.c \
+	  csrc/tripi_json.c csrc/tripi_gguf.c csrc/tripi_hash.c \
+	  csrc/tripi_mm.c csrc/tripi_backend_bind.c csrc/tripi_recall_plan.c \
+	  csrc/tripi_pld.c csrc/tripi_req_opts.c csrc/tripi_strict_cfg.c \
+	  csrc/tripi_auth.c csrc/tripi_server_http.c \
+	  -lm -ldl -pthread -o /tmp/tripi_test_anthropic_gemini_tsan && \
+	  TSAN_OPTIONS="halt_on_error=1" /tmp/tripi_test_anthropic_gemini_tsan && \
+	  rm -f /tmp/tripi_test_anthropic_gemini_tsan
+
+test-fim-ctx-unit:
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+	  -fno-omit-frame-pointer -fsanitize=address,undefined -Icsrc \
+	  tests/host/test_fim_ctx_unit.c csrc/tripi_fim_ctx.c \
+	  csrc/tripi_tokenizer.c csrc/tripi_gguf.c csrc/tripi_json.c csrc/tripi_hash.c \
+	  -lm -pthread -o /tmp/tripi_test_fim_ctx_asan && \
+	  ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
+	  /tmp/tripi_test_fim_ctx_asan && rm -f /tmp/tripi_test_fim_ctx_asan && \
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+	  -fno-omit-frame-pointer -fsanitize=thread -Icsrc \
+	  tests/host/test_fim_ctx_unit.c csrc/tripi_fim_ctx.c \
+	  csrc/tripi_tokenizer.c csrc/tripi_gguf.c csrc/tripi_json.c csrc/tripi_hash.c \
+	  -lm -pthread -o /tmp/tripi_test_fim_ctx_tsan && \
+	  TSAN_OPTIONS="halt_on_error=1" /tmp/tripi_test_fim_ctx_tsan && \
+	  rm -f /tmp/tripi_test_fim_ctx_tsan
+
+test-lora-registry-unit:
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+	  -fno-omit-frame-pointer -fsanitize=address,undefined -Icsrc \
+	  tests/host/test_lora_registry_unit.c csrc/tripi_lora_registry.c \
+	  csrc/tripi_req_opts.c csrc/tripi_auth.c csrc/tripi_strict_cfg.c \
+	  csrc/tripi_server_http.c csrc/tripi_json.c csrc/tripi_hash.c csrc/tripi_tools.c \
+	  -lm -pthread -o /tmp/tripi_test_lora_reg_asan && \
+	  ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
+	  /tmp/tripi_test_lora_reg_asan && rm -f /tmp/tripi_test_lora_reg_asan && \
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+	  -fno-omit-frame-pointer -fsanitize=thread -Icsrc \
+	  tests/host/test_lora_registry_unit.c csrc/tripi_lora_registry.c \
+	  csrc/tripi_req_opts.c csrc/tripi_auth.c csrc/tripi_strict_cfg.c \
+	  csrc/tripi_server_http.c csrc/tripi_json.c csrc/tripi_hash.c csrc/tripi_tools.c \
+	  -lm -pthread -o /tmp/tripi_test_lora_reg_tsan && \
+	  TSAN_OPTIONS="halt_on_error=1" /tmp/tripi_test_lora_reg_tsan && \
+	  rm -f /tmp/tripi_test_lora_reg_tsan
+
+test-embed-contextual-unit:
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+	  -fno-omit-frame-pointer -fsanitize=address,undefined -Icsrc \
+	  tests/host/test_embed_contextual_unit.c \
+	  csrc/tripi_embed.c csrc/tripi_embed_static.c \
+	  csrc/tripi_gguf.c csrc/tripi_tokenizer.c csrc/tripi_json.c csrc/tripi_hash.c \
+	  -lm -pthread -o /tmp/tripi_test_embed_ctx_asan && \
+	  ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
+	  /tmp/tripi_test_embed_ctx_asan && rm -f /tmp/tripi_test_embed_ctx_asan && \
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+	  -fno-omit-frame-pointer -fsanitize=thread -Icsrc \
+	  tests/host/test_embed_contextual_unit.c \
+	  csrc/tripi_embed.c csrc/tripi_embed_static.c \
+	  csrc/tripi_gguf.c csrc/tripi_tokenizer.c csrc/tripi_json.c csrc/tripi_hash.c \
+	  -lm -pthread -o /tmp/tripi_test_embed_ctx_tsan && \
+	  TSAN_OPTIONS="halt_on_error=1" /tmp/tripi_test_embed_ctx_tsan && \
+	  rm -f /tmp/tripi_test_embed_ctx_tsan
+
+test-bert-encoder-unit:
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+	  -fno-omit-frame-pointer -fsanitize=address,undefined -Icsrc \
+	  tests/host/test_bert_encoder_unit.c \
+	  csrc/tripi_bert_enc.c csrc/tripi_embed.c csrc/tripi_embed_static.c \
+	  csrc/tripi_gguf.c csrc/tripi_tokenizer.c csrc/tripi_json.c csrc/tripi_hash.c \
+	  -lm -pthread -o /tmp/tripi_test_bert_enc_asan && \
+	  ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
+	  /tmp/tripi_test_bert_enc_asan && rm -f /tmp/tripi_test_bert_enc_asan && \
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+	  -fno-omit-frame-pointer -fsanitize=thread -Icsrc \
+	  tests/host/test_bert_encoder_unit.c \
+	  csrc/tripi_bert_enc.c csrc/tripi_embed.c csrc/tripi_embed_static.c \
+	  csrc/tripi_gguf.c csrc/tripi_tokenizer.c csrc/tripi_json.c csrc/tripi_hash.c \
+	  -lm -pthread -o /tmp/tripi_test_bert_enc_tsan && \
+	  TSAN_OPTIONS="halt_on_error=1" /tmp/tripi_test_bert_enc_tsan && \
+	  rm -f /tmp/tripi_test_bert_enc_tsan
 
 # ---- Sanitizer-instrumented build graph (ASan + UBSan) ----
 $(SAN_OBJ)/%.o: csrc/%.c $(SANFLAGS_STAMP) | $(SAN_OBJ)

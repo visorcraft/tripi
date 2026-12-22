@@ -149,6 +149,7 @@ void tripi_gen_params_default(TriPiGenParams *p) {
 void tripi_engine_info(const TriPiEngine *eng, TriPiEngineInfo *out) {
     if (eng && out) *out = eng->info;
 }
+bool tripi_engine_has_kv_min_pos(const TriPiEngine *eng) { (void)eng; return false; }
 const TriPiTokenizer *tripi_engine_tokenizer(const TriPiEngine *eng) { return eng ? eng->tok : NULL; }
 TriPiGemma4Runner *tripi_engine_gemma4_runner(TriPiEngine *eng) { return eng ? eng->gemma4_runner : NULL; }
 TriPiPixelModel *tripi_engine_pixel_model(TriPiEngine *eng) { return eng ? eng->pixel_model : NULL; }

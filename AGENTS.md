@@ -16,10 +16,10 @@ TriPi is a C11 and Vulkan SPIR-V heterogeneous 5-complex inference engine for CI
 ## Build & Verification Commands
 
 ### Host-Native Verification (ASan + UBSan + LSan + TSan)
-Run the full **63-entry portable host verification manifest** (`53` Make targets + `3` Section-9 programs from `tests/host/run_section9_models.sh` + `1` standalone decode-acceleration sanitizer build + `6` dry runs) via `make ci-host` (`bash scripts/ci_host_suites.sh`), plus CI gate negative/safety self-tests via `make test-ci-gates` (`bash tests/host/test_ci_gates.sh`). Note that `make strict-test` executes **only** the CIX P1 hardware binary (`tripi-test`) and does **not** run host suites.
+Run the full **74-entry portable host verification manifest** (`63` Make targets + `3` Section-9 programs from `tests/host/run_section9_models.sh` + `1` standalone decode-acceleration sanitizer build + `7` dry runs) via `make ci-host` (`bash scripts/ci_host_suites.sh`), plus CI gate negative/safety self-tests via `make test-ci-gates` (`bash tests/host/test_ci_gates.sh`). Note that `make strict-test` executes **only** the CIX P1 hardware binary (`tripi-test`) and does **not** run host suites.
 
 ```bash
-# Preferred manifest runner (reports all 63 entries separately, sanitizer modes, skips, and live tripi-test inventory):
+# Preferred manifest runner (reports all 74 entries separately, sanitizer modes, skips, and live tripi-test inventory):
 make ci-host
 make test-ci-gates
 
@@ -39,7 +39,10 @@ make test-r8-unit test-wire-models test-stream-policy-unit test-spec-econ-unit \
      test-embed-static-unit test-recall-isolation-unit test-prefix-index-unit \
      test-packaging-unit test-server-models-unit test-grammar-unit \
      test-sampler-ext-unit test-episodic-archive-unit test-mkkv-route-unit \
-     test-jinja-unit
+     test-jinja-unit test-server-admin-unit test-gen-compat-unit \
+     test-upload-unit test-tls-unit test-responses-unit \
+     test-anthropic-gemini-unit test-fim-ctx-unit test-lora-registry-unit \
+     test-embed-contextual-unit test-bert-encoder-unit
 bash tests/host/run_section9_models.sh
 bash scripts/run_agent_gauntlet.sh --dry-run
 bash scripts/run_agent_gauntlet.sh --recall-eval --dry-run
@@ -47,6 +50,7 @@ bash scripts/run_agent_gauntlet.sh --recall-eval-matrix --dry-run
 bash scripts/run_panvk_splitk_probe.sh --dry-run
 bash scripts/run_gemma4_spec_prefill_probe.sh --dry-run
 bash scripts/run_mkkv_vs_text_probe.sh --dry-run
+bash scripts/run_embed_eval_probe.sh --dry-run
 gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
     -fsanitize=address,undefined -fno-omit-frame-pointer \
     -Icsrc tests/host/test_decode_accel_unit.c csrc/tripi_sampler.c \
