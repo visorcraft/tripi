@@ -6,6 +6,7 @@
 #define _GNU_SOURCE
 
 #include "tripi_prompt.h"
+#include "tripi_jinja.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -16,6 +17,24 @@
 #include <string.h>
 #include <strings.h>
 #include <time.h>
+
+/* Weak linkage for tripi_jinja_* so legacy partial-linkage host harnesses that compile
+ * tripi_prompt.c without tripi_jinja.c (e.g. test-prompt-unit) link cleanly while
+ * tripi-cli, tripi-server, and test-gen-compat-unit resolve the strong P3 definitions. */
+#if defined(__GNUC__)
+extern __typeof__(tripi_jinja_source_init)                 tripi_jinja_source_init                 __attribute__((weak));
+extern __typeof__(tripi_jinja_source_free)                 tripi_jinja_source_free                 __attribute__((weak));
+extern __typeof__(tripi_jinja_source_set)                  tripi_jinja_source_set                  __attribute__((weak));
+extern __typeof__(tripi_jinja_resolve_template_mode)       tripi_jinja_resolve_template_mode       __attribute__((weak));
+extern __typeof__(tripi_jinja_compile)                     tripi_jinja_compile                     __attribute__((weak));
+extern __typeof__(tripi_jinja_template_free)               tripi_jinja_template_free               __attribute__((weak));
+extern __typeof__(tripi_jinja_context_init)                tripi_jinja_context_init                __attribute__((weak));
+extern __typeof__(tripi_jinja_render)                      tripi_jinja_render                      __attribute__((weak));
+extern __typeof__(tripi_jinja_render_result_free)          tripi_jinja_render_result_free          __attribute__((weak));
+extern __typeof__(tripi_jinja_digest_options_from_context) tripi_jinja_digest_options_from_context __attribute__((weak));
+extern __typeof__(tripi_jinja_compute_digest)              tripi_jinja_compute_digest              __attribute__((weak));
+extern __typeof__(tripi_jinja_status_name)                 tripi_jinja_status_name                 __attribute__((weak));
+#endif
 
 /* ============================================================================
  * Internal Utilities (No abort() / exit() anywhere)
@@ -166,6 +185,13 @@ void tripi_prompt_model_ctx_from_info(
     if (!out->default_template[0] && tok) {
         const char *dt = tripi_tok_default_template(tok);
         if (dt && dt[0]) snprintf(out->default_template, sizeof(out->default_template), "%s", dt);
+    }
+    if (gguf_opt) {
+        const char *raw_ct = tripi_gguf_get_str(gguf_opt, "tokenizer.chat_template", NULL);
+        if (raw_ct && raw_ct[0]) {
+            out->chat_template_source     = raw_ct;
+            out->chat_template_source_len = strlen(raw_ct);
+        }
     }
     if (!out->model_id[0] && out->arch[0]) {
         snprintf(out->model_id, sizeof(out->model_id), "%s", out->arch);
@@ -1200,12 +1226,19 @@ typedef struct {
     const char                *eff_tmpl;
     TriPiToolRoute             route;
     bool                       use_tool_prompt;
+    bool                       use_jinja;
+    const TriPiJinjaTemplate  *jinja_tmpl;
+    const char                *jinja_bos_tok;
+    const char                *jinja_eos_tok;
     bool                       enable_thinking;
     bool                       raw_mode;
     int                        eff_add_bos;
     const TriPiJson           *eff_jtool_choice;
     const TriPiJson           *jtools;
     const TriPiJson           *jresponse_format;
+    bool                       has_media;
+    int                        media_placeholder_count;
+    char                       last_render_err[256];
 } PromptRenderPlan;
 
 static void flatten_content_with_placeholders(const TriPiJson *jc, const char *arch,
@@ -1294,8 +1327,22 @@ static TriPiJson *materialize_media_placeholders_in_msgs(
     return res;
 }
 
+static bool prompt_jinja_output_has_media_marker(const char *s, size_t len) {
+    if (!s || len == 0u) return false;
+    static const char *const k_markers[] = {
+        "<|image_pad|>", "<|video_pad|>", "<|vision_start|>",
+        "<|image|>", "<|video|>", "<|patch|>", "<image>", "<video>",
+        "<start_of_image>", "<image_soft_token>"
+    };
+    for (size_t i = 0; i < sizeof(k_markers) / sizeof(k_markers[0]); i++) {
+        size_t ml = strlen(k_markers[i]);
+        if (ml <= len && memmem(s, len, k_markers[i], ml) != NULL) return true;
+    }
+    return false;
+}
+
 static char *render_plan_once(
-    const PromptRenderPlan *plan,
+    PromptRenderPlan *plan,
     const TriPiJson *msgs_arr,
     const TriPiMmPrepared *mm_opt,
     const char *raw_override,
@@ -1305,6 +1352,7 @@ static char *render_plan_once(
     size_t *out_len
 ) {
     if (out_len) *out_len = 0u;
+    if (plan) plan->last_render_err[0] = '\0';
     char *pbuf = NULL;
     size_t plen = 0u;
 
@@ -1319,6 +1367,57 @@ static char *render_plan_once(
         if (!pbuf) return NULL;
         plen = slen;
         if (plan->jresponse_format && plan->req->client == TRIPI_PROMPT_CLIENT_OLLAMA) {
+            pbuf = tripi_tools_apply_response_format(pbuf, &plen, plan->jresponse_format);
+        }
+    } else if (plan->use_jinja && plan->jinja_tmpl && msgs_arr) {
+        if (!tripi_jinja_context_init || !tripi_jinja_render || !tripi_jinja_render_result_free) {
+            snprintf(plan->last_render_err, sizeof(plan->last_render_err),
+                     "jinja template interpreter is not linked in this build");
+            return NULL;
+        }
+        TriPiJinjaContext jctx;
+        tripi_jinja_context_init(&jctx);
+        jctx.messages_json         = msgs_arr;
+        jctx.tools_json            = plan->jtools;
+        jctx.tool_choice_json      = plan->eff_jtool_choice;
+        jctx.add_generation_prompt = add_generation_prompt;
+        jctx.bos_token             = (plan->jinja_bos_tok && plan->jinja_bos_tok[0]) ? plan->jinja_bos_tok : NULL;
+        jctx.eos_token             = (plan->jinja_eos_tok && plan->jinja_eos_tok[0]) ? plan->jinja_eos_tok : NULL;
+        jctx.enable_thinking       = plan->req->enable_thinking_explicit ? (plan->enable_thinking ? 1 : 0) : -1;
+        jctx.has_timestamp         = plan->req->has_jinja_timestamp;
+        jctx.unix_timestamp_utc    = plan->req->jinja_unix_timestamp_utc;
+        jctx.extra_vars_json       = plan->req->jchat_template_kwargs;
+
+        TriPiJinjaRenderResult jres;
+        memset(&jres, 0, sizeof(jres));
+        TriPiJinjaError jerr;
+        memset(&jerr, 0, sizeof(jerr));
+        TriPiJinjaStatus jst = tripi_jinja_render(plan->jinja_tmpl, &jctx, NULL, &jres, &jerr);
+        if (jst != TRIPI_JINJA_OK) {
+            tripi_jinja_render_result_free(&jres);
+            snprintf(plan->last_render_err, sizeof(plan->last_render_err), "%s",
+                     jerr.message[0] ? jerr.message
+                                     : (tripi_jinja_status_name ? tripi_jinja_status_name(jst) : "jinja render failed"));
+            return NULL;
+        }
+        if (plan->has_media && add_generation_prompt && plan->media_placeholder_count > 0) {
+            bool saw_parts      = (jres.stats.multimodal_parts_seen > 0u);
+            bool rendered_parts = (jres.stats.multimodal_parts_rendered > 0u);
+            bool has_marker     = prompt_jinja_output_has_media_marker(jres.output, jres.output_len);
+            if (!rendered_parts || (mm_opt && mm_opt->has_media && !has_marker) ||
+                (!saw_parts && !has_marker)) {
+                tripi_jinja_render_result_free(&jres);
+                snprintf(plan->last_render_err, sizeof(plan->last_render_err),
+                         "jinja template does not emit multimodal splice placeholders for media inputs");
+                return NULL;
+            }
+        }
+        pbuf = jres.output;
+        plen = jres.output_len;
+        jres.output = NULL;
+        jres.output_len = 0u;
+        tripi_jinja_render_result_free(&jres);
+        if (plan->jresponse_format && pbuf) {
             pbuf = tripi_tools_apply_response_format(pbuf, &plen, plan->jresponse_format);
         }
     } else if (plan->req->custom_render_fn && msgs_arr) {
@@ -1423,7 +1522,7 @@ static char *render_plan_once(
 }
 
 typedef struct {
-    const PromptRenderPlan *plan;
+    PromptRenderPlan       *plan;
     const TriPiJson        *working_msgs;
     ssize_t                 last_user_idx;
 } PromptRecallBudgetCtx;
@@ -1871,15 +1970,111 @@ static int prompt_prepare_core(
         top_effort = req->reasoning_obj_effort;
     }
 
-    /* Effective template & BOS policy */
+    /* Effective template, P3 Jinja mode resolution & BOS policy */
     const char *tmpl_ov = (req->template_override && req->template_override[0])
                         ? req->template_override
                         : (model->template_override[0] ? model->template_override : NULL);
+    bool eff_legacy_jinja = req->legacy_jinja_flag || model->legacy_jinja_flag;
+    const char *builtin_detected = prompt_resolve_template_id(model->arch, model->default_template, NULL);
     const char *eff_tmpl = (tmpl_ov && tmpl_ov[0])
                          ? tmpl_ov
                          : (model->default_template[0] ? model->default_template : NULL);
     const char *resolved_tmpl = prompt_resolve_template_id(model->arch, model->default_template, tmpl_ov);
     snprintf(out->resolved_template, sizeof(out->resolved_template), "%s", resolved_tmpl);
+
+    /* P3: Resolve explicit `--template jinja` vs deprecated `--jinja` compatibility */
+    bool use_jinja = false;
+    TriPiJinjaTemplate *jinja_tmpl = NULL;
+    char *jinja_bos_tok = NULL;
+    char *jinja_eos_tok = NULL;
+    const char *jinja_raw_src = NULL;
+    size_t jinja_raw_len = 0u;
+    TriPiJinjaSourceOrigin jinja_src_origin = TRIPI_JINJA_SRC_NONE;
+    if (req->jinja_template_source && req->jinja_template_source[0]) {
+        jinja_raw_src    = req->jinja_template_source;
+        jinja_raw_len    = req->jinja_template_source_len ? req->jinja_template_source_len : strlen(req->jinja_template_source);
+        jinja_src_origin = TRIPI_JINJA_SRC_EXPLICIT_STRING;
+    } else if (model->chat_template_source && model->chat_template_source[0]) {
+        jinja_raw_src    = model->chat_template_source;
+        jinja_raw_len    = model->chat_template_source_len ? model->chat_template_source_len : strlen(model->chat_template_source);
+        jinja_src_origin = TRIPI_JINJA_SRC_GGUF_METADATA;
+    } else if (model->gguf) {
+        const char *gct = tripi_gguf_get_str(model->gguf, "tokenizer.chat_template", NULL);
+        if (gct && gct[0]) {
+            jinja_raw_src    = gct;
+            jinja_raw_len    = strlen(gct);
+            jinja_src_origin = TRIPI_JINJA_SRC_GGUF_METADATA;
+        }
+    }
+
+    bool wants_jinja_mode = (!out->raw_mode && tmpl_ov && strcmp(tmpl_ov, "jinja") == 0);
+    if (!out->raw_mode && (wants_jinja_mode || eff_legacy_jinja)) {
+        if (!tripi_jinja_source_init || !tripi_jinja_source_free || !tripi_jinja_source_set ||
+            !tripi_jinja_resolve_template_mode || !tripi_jinja_compile || !tripi_jinja_template_free) {
+            if (wants_jinja_mode) {
+                tripi_json_free(synth_jtool_choice);
+                prompt_set_err(err, err_cap,
+                               "template 'jinja' requested, but tripi_jinja interpreter is not linked");
+                return -1;
+            }
+            if (eff_legacy_jinja) {
+                out->jinja_deprecation_notice = true;
+                snprintf(out->jinja_notice, sizeof(out->jinja_notice),
+                         "warning: --jinja is deprecated and keeps built-in template '%s'; "
+                         "use --template jinja to opt into embedded Jinja2 rendering",
+                         builtin_detected);
+            }
+        } else {
+            TriPiJinjaTemplateSource tsrc;
+            tripi_jinja_source_init(&tsrc);
+            TriPiJinjaError jerr;
+            memset(&jerr, 0, sizeof(jerr));
+            if (jinja_raw_src && jinja_raw_len > 0u) {
+                TriPiJinjaStatus sst = tripi_jinja_source_set(
+                    &tsrc, jinja_src_origin, jinja_raw_src, jinja_raw_len,
+                    builtin_detected, NULL, &jerr);
+                if (sst != TRIPI_JINJA_OK) {
+                    tripi_jinja_source_free(&tsrc);
+                    tripi_json_free(synth_jtool_choice);
+                    prompt_set_err(err, err_cap, "%s",
+                                   jerr.message[0] ? jerr.message : "invalid tokenizer.chat_template source");
+                    return -1;
+                }
+            } else {
+                snprintf(tsrc.detected_name, sizeof(tsrc.detected_name), "%s", builtin_detected);
+            }
+            TriPiTemplateModeResolution mres;
+            memset(&mres, 0, sizeof(mres));
+            TriPiJinjaStatus mst = tripi_jinja_resolve_template_mode(
+                tmpl_ov, eff_legacy_jinja, &tsrc, &mres, &jerr);
+            if (mst != TRIPI_JINJA_OK) {
+                tripi_jinja_source_free(&tsrc);
+                tripi_json_free(synth_jtool_choice);
+                prompt_set_err(err, err_cap, "%s",
+                               jerr.message[0] ? jerr.message : "failed to resolve jinja template mode");
+                return -1;
+            }
+            if (mres.deprecation_notice_needed) {
+                out->jinja_deprecation_notice = true;
+                snprintf(out->jinja_notice, sizeof(out->jinja_notice), "%s", mres.notice);
+            }
+            if (mres.mode == TRIPI_TEMPLATE_MODE_JINJA) {
+                TriPiJinjaStatus cst = tripi_jinja_compile(
+                    tsrc.source, tsrc.source_len, NULL, &jinja_tmpl, &jerr);
+                if (cst != TRIPI_JINJA_OK || !jinja_tmpl) {
+                    tripi_jinja_source_free(&tsrc);
+                    tripi_json_free(synth_jtool_choice);
+                    prompt_set_err(err, err_cap, "%s",
+                                   jerr.message[0] ? jerr.message : "unsupported or invalid Jinja2 chat template");
+                    return -1;
+                }
+                use_jinja = true;
+                out->used_jinja_template = true;
+                snprintf(out->resolved_template, sizeof(out->resolved_template), "jinja");
+            }
+            tripi_jinja_source_free(&tsrc);
+        }
+    }
 
     int eff_add_bos = (req->add_bos >= -1) ? req->add_bos : model->default_add_bos;
 
@@ -1891,6 +2086,7 @@ static int prompt_prepare_core(
     if (!out->raw_mode) {
         working_msgs = build_private_working_msgs(req, err, err_cap);
         if (!working_msgs) {
+            if (jinja_tmpl && tripi_jinja_template_free) tripi_jinja_template_free(jinja_tmpl);
             tripi_json_free(synth_jtool_choice);
             return -1;
         }
@@ -1905,27 +2101,33 @@ static int prompt_prepare_core(
                 snprintf(out->media_digest, sizeof(out->media_digest), "%s", active_mm->media_digest);
             } else if (count_only || req->media_placeholder_only) {
                 /* Count-only & placeholder-only never touch media files, GPU, or VPU!
-                 * Materialize deterministic media placeholders into our private working copy
-                 * so ALL renderers (including tool-shell renderers) account for them identically. */
+                 * In built-in mode, materialize deterministic media placeholders into our private
+                 * working copy; in `--template jinja` mode, preserve structured content parts so
+                 * string-only templates explicitly fail with TRIPI_JINJA_ERR_MULTIMODAL_UNSUPPORTED! */
                 out->has_unencoded_media = true;
-                TriPiJson *ph_msgs = materialize_media_placeholders_in_msgs(
-                    working_msgs, model->arch, eff_tmpl);
-                if (!ph_msgs) {
+                if (!use_jinja) {
+                    TriPiJson *ph_msgs = materialize_media_placeholders_in_msgs(
+                        working_msgs, model->arch, eff_tmpl);
+                    if (!ph_msgs) {
+                        if (jinja_tmpl && tripi_jinja_template_free) tripi_jinja_template_free(jinja_tmpl);
+                        tripi_json_free(working_msgs);
+                        tripi_json_free(synth_jtool_choice);
+                        prompt_set_err(err, err_cap, "out of memory materializing media placeholders");
+                        return -1;
+                    }
                     tripi_json_free(working_msgs);
-                    tripi_json_free(synth_jtool_choice);
-                    prompt_set_err(err, err_cap, "out of memory materializing media placeholders");
-                    return -1;
+                    working_msgs = ph_msgs;
                 }
-                tripi_json_free(working_msgs);
-                working_msgs = ph_msgs;
             } else {
                 if (req->has_mkkv) {
+                    if (jinja_tmpl && tripi_jinja_template_free) tripi_jinja_template_free(jinja_tmpl);
                     tripi_json_free(working_msgs);
                     tripi_json_free(synth_jtool_choice);
                     prompt_set_err(err, err_cap, "mongrel_kv_v2 cannot be combined with multimodal media");
                     return -1;
                 }
                 if (!model->mm) {
+                    if (jinja_tmpl && tripi_jinja_template_free) tripi_jinja_template_free(jinja_tmpl);
                     tripi_json_free(working_msgs);
                     tripi_json_free(synth_jtool_choice);
                     prompt_set_err(err, err_cap,
@@ -1937,6 +2139,7 @@ static int prompt_prepare_core(
                 if (tripi_mm_prepare_messages(model->mm, working_msgs, model->H,
                                               &out->owned_mm, mm_err, sizeof(mm_err)) != 0) {
                     tripi_mm_prepared_free(&out->owned_mm);
+                    if (jinja_tmpl && tripi_jinja_template_free) tripi_jinja_template_free(jinja_tmpl);
                     tripi_json_free(working_msgs);
                     tripi_json_free(synth_jtool_choice);
                     prompt_set_err(err, err_cap, "%s",
@@ -1977,12 +2180,14 @@ static int prompt_prepare_core(
     bool eff_think_explicit = req->enable_thinking_explicit ||
                               (req->client == TRIPI_PROMPT_CLIENT_CLI && !cli_tool_features);
 
+    const char *route_tmpl = use_jinja ? (model->default_template[0] ? model->default_template : NULL) : eff_tmpl;
     if (!out->raw_mode && !active_mm) {
-        if (tripi_tools_route(model->arch, eff_tmpl, req->jchat_template_kwargs,
+        if (tripi_tools_route(model->arch, route_tmpl, req->jchat_template_kwargs,
                               enable_think, eff_think_explicit,
                               top_effort, &out->tool_route) != 0 ||
             out->tool_route.err != 0) {
             int rerr = out->tool_route.err;
+            if (jinja_tmpl && tripi_jinja_template_free) tripi_jinja_template_free(jinja_tmpl);
             tripi_json_free(working_msgs);
             tripi_json_free(synth_jtool_choice);
             tripi_prompt_prepared_free(out);
@@ -2004,7 +2209,7 @@ static int prompt_prepare_core(
                                  strcmp(out->tool_route.effort, "off") != 0 &&
                                  strcmp(out->tool_route.effort, "high") != 0);
 
-    if (out->raw_mode || active_mm || req->custom_render_fn) {
+    if (out->raw_mode || active_mm || req->custom_render_fn || use_jinja) {
         out->use_tool_prompt = false;
     } else if (req->client == TRIPI_PROMPT_CLIENT_CLI && !cli_tool_features) {
         out->use_tool_prompt = false;
@@ -2025,6 +2230,7 @@ static int prompt_prepare_core(
             : model->default_tool_parser;
     if ((int)requested_parser < (int)TRIPI_TOOL_PARSER_AUTO ||
         (int)requested_parser > (int)TRIPI_TOOL_PARSER_NONE) {
+        if (jinja_tmpl && tripi_jinja_template_free) tripi_jinja_template_free(jinja_tmpl);
         tripi_json_free(working_msgs);
         tripi_json_free(synth_jtool_choice);
         tripi_prompt_prepared_free(out);
@@ -2065,9 +2271,46 @@ static int prompt_prepare_core(
         out->max_tool_calls = req->parallel_tool_calls ? 0 : 1;
     }
 
-    /* Renderer digest (distinct from output parser; captures template + effort/format) */
+    /* Decode BOS/EOS strings for Jinja rendering & digest computation (uses exported tripi_tok_decode) */
+    if (use_jinja && model->tok) {
+        int32_t bid = tripi_tok_bos_id(model->tok);
+        int32_t eid = tripi_tok_eos_id(model->tok);
+        size_t bl = 0u, el = 0u;
+        if (bid >= 0) jinja_bos_tok = tripi_tok_decode(model->tok, &bid, 1, false, &bl);
+        if (eid >= 0) jinja_eos_tok = tripi_tok_decode(model->tok, &eid, 1, false, &el);
+    }
+
+    /* Renderer digest (distinct from output parser; captures template + options for E2 v2 keys) */
     if (out->raw_mode) {
         snprintf(out->renderer_digest, sizeof(out->renderer_digest), "raw");
+    } else if (use_jinja && tripi_jinja_compute_digest && tripi_jinja_context_init &&
+               tripi_jinja_digest_options_from_context) {
+        TriPiJinjaContext dctx;
+        tripi_jinja_context_init(&dctx);
+        dctx.tools_json            = req->jtools;
+        dctx.tool_choice_json      = eff_jtool_choice;
+        dctx.add_generation_prompt = true;
+        dctx.bos_token             = (jinja_bos_tok && jinja_bos_tok[0]) ? jinja_bos_tok : NULL;
+        dctx.eos_token             = (jinja_eos_tok && jinja_eos_tok[0]) ? jinja_eos_tok : NULL;
+        dctx.enable_thinking       = req->enable_thinking_explicit ? (out->enable_thinking ? 1 : 0) : -1;
+        dctx.has_timestamp         = req->has_jinja_timestamp;
+        dctx.unix_timestamp_utc    = req->jinja_unix_timestamp_utc;
+        dctx.extra_vars_json       = req->jchat_template_kwargs;
+        TriPiJinjaDigestOptions dopts;
+        tripi_jinja_digest_options_from_context(&dctx, &dopts);
+        if (tripi_jinja_compute_digest(jinja_raw_src, jinja_raw_len, &dopts,
+                                       out->jinja_digest_hex,
+                                       out->renderer_digest,
+                                       sizeof(out->renderer_digest)) != TRIPI_JINJA_OK) {
+            free(jinja_bos_tok);
+            free(jinja_eos_tok);
+            if (jinja_tmpl && tripi_jinja_template_free) tripi_jinja_template_free(jinja_tmpl);
+            tripi_json_free(working_msgs);
+            tripi_json_free(synth_jtool_choice);
+            tripi_prompt_prepared_free(out);
+            prompt_set_err(err, err_cap, "failed to compute Jinja template cache digest");
+            return -1;
+        }
     } else if (out->use_qwen4_prompt) {
         snprintf(out->renderer_digest, sizeof(out->renderer_digest), "qwen4:%s", out->tool_route.effort);
     } else if (out->use_tool_prompt && out->tool_route.shell == TRIPI_TOOL_SHELL_GLIMMER) {
@@ -2077,7 +2320,11 @@ static int prompt_prepare_core(
     }
 
     /* 4. Normalize stops and literal hints */
-    if (normalize_stops(model, req, eff_tmpl, out->raw_mode, out, err, err_cap) != 0) {
+    const char *stops_tmpl = use_jinja ? (model->default_template[0] ? model->default_template : NULL) : eff_tmpl;
+    if (normalize_stops(model, req, stops_tmpl, out->raw_mode, out, err, err_cap) != 0) {
+        free(jinja_bos_tok);
+        free(jinja_eos_tok);
+        if (jinja_tmpl && tripi_jinja_template_free) tripi_jinja_template_free(jinja_tmpl);
         tripi_json_free(working_msgs);
         tripi_json_free(synth_jtool_choice);
         tripi_prompt_prepared_free(out);
@@ -2085,6 +2332,9 @@ static int prompt_prepare_core(
     }
     if (!count_only) {
         if (encode_literal_hints(model->tok, req, out, err, err_cap) != 0) {
+            free(jinja_bos_tok);
+            free(jinja_eos_tok);
+            if (jinja_tmpl && tripi_jinja_template_free) tripi_jinja_template_free(jinja_tmpl);
             tripi_json_free(working_msgs);
             tripi_json_free(synth_jtool_choice);
             tripi_prompt_prepared_free(out);
@@ -2095,23 +2345,29 @@ static int prompt_prepare_core(
     /* 5. Build unified render plan */
     PromptRenderPlan plan;
     memset(&plan, 0, sizeof(plan));
-    plan.model            = model;
-    plan.req              = req;
-    plan.eff_tmpl         = eff_tmpl;
-    plan.route            = out->tool_route;
-    plan.use_tool_prompt  = out->use_tool_prompt;
-    plan.enable_thinking  = out->enable_thinking;
-    plan.raw_mode         = out->raw_mode;
-    plan.eff_add_bos      = eff_add_bos;
-    plan.eff_jtool_choice = eff_jtool_choice;
-    plan.jtools           = req->jtools;
-    plan.jresponse_format = req->jresponse_format;
+    plan.model                   = model;
+    plan.req                     = req;
+    plan.eff_tmpl                = eff_tmpl;
+    plan.route                   = out->tool_route;
+    plan.use_tool_prompt         = out->use_tool_prompt;
+    plan.use_jinja               = use_jinja;
+    plan.jinja_tmpl              = jinja_tmpl;
+    plan.jinja_bos_tok           = jinja_bos_tok;
+    plan.jinja_eos_tok           = jinja_eos_tok;
+    plan.enable_thinking         = out->enable_thinking;
+    plan.raw_mode                = out->raw_mode;
+    plan.eff_add_bos             = eff_add_bos;
+    plan.eff_jtool_choice        = eff_jtool_choice;
+    plan.jtools                  = req->jtools;
+    plan.jresponse_format        = req->jresponse_format;
+    plan.has_media               = has_media;
+    plan.media_placeholder_count = out->media_placeholder_count;
 
     /* 6. Determine private stable prefix boundary & render prefix strictly from private history
      *    (NO later messages, NO recall evidence, NO assistant prefill!) */
     size_t pmsgs = 0u;
     if (!out->raw_mode && working_msgs && !has_media && !req->has_mkkv && !req->disable_prefix_reuse) {
-        if (plan.use_tool_prompt || req->custom_render_fn) {
+        if (plan.use_tool_prompt || req->custom_render_fn || use_jinja) {
             pmsgs = tripi_tools_prefix_msg_count(working_msgs);
         } else {
             ssize_t last_u = find_last_user_string_msg_index(working_msgs);
@@ -2134,10 +2390,14 @@ static int prompt_prepare_core(
     char *base_rendered = render_plan_once(&plan, working_msgs, active_mm, NULL, 0u,
                                            true, true, &base_len);
     if (!base_rendered) {
+        free(jinja_bos_tok);
+        free(jinja_eos_tok);
+        if (jinja_tmpl && tripi_jinja_template_free) tripi_jinja_template_free(jinja_tmpl);
         tripi_json_free(working_msgs);
         tripi_json_free(synth_jtool_choice);
         tripi_prompt_prepared_free(out);
-        prompt_set_err(err, err_cap, "failed to render prompt");
+        prompt_set_err(err, err_cap, "%s",
+                       plan.last_render_err[0] ? plan.last_render_err : "failed to render prompt");
         return -1;
     }
 
@@ -2283,6 +2543,9 @@ static int prompt_prepare_core(
                     base_rendered, base_len, active_mm, model->H, model->tmax,
                     &out->prompt_ids, &out->prompt_embeds, &out->n_prompt,
                     serr, sizeof(serr)) != 0) {
+                free(jinja_bos_tok);
+                free(jinja_eos_tok);
+                if (jinja_tmpl && tripi_jinja_template_free) tripi_jinja_template_free(jinja_tmpl);
                 free(recall_merged_turn);
                 free(base_rendered);
                 tripi_json_free(working_msgs);
@@ -2297,6 +2560,9 @@ static int prompt_prepare_core(
             n_base = count_spliced_mm_tokens(model->tok, base_rendered, base_len,
                                              active_mm, eff_add_bos, err, err_cap);
             if (n_base < 0) {
+                free(jinja_bos_tok);
+                free(jinja_eos_tok);
+                if (jinja_tmpl && tripi_jinja_template_free) tripi_jinja_template_free(jinja_tmpl);
                 free(recall_merged_turn);
                 free(base_rendered);
                 tripi_json_free(working_msgs);
@@ -2312,6 +2578,9 @@ static int prompt_prepare_core(
     } else {
         n_base = tripi_tok_encode(model->tok, base_rendered, base_len, eff_add_bos, true, &base_ids);
         if (n_base < 0) {
+            free(jinja_bos_tok);
+            free(jinja_eos_tok);
+            if (jinja_tmpl && tripi_jinja_template_free) tripi_jinja_template_free(jinja_tmpl);
             free(base_ids);
             free(recall_merged_turn);
             free(base_rendered);
@@ -2345,17 +2614,24 @@ static int prompt_prepare_core(
             base_ids = NULL;
             base_rendered = NULL;
             if (!final_rendered) {
+                free(jinja_bos_tok);
+                free(jinja_eos_tok);
+                if (jinja_tmpl && tripi_jinja_template_free) tripi_jinja_template_free(jinja_tmpl);
                 free(recall_merged_turn);
                 tripi_json_free(working_msgs);
                 tripi_json_free(synth_jtool_choice);
                 tripi_prompt_prepared_free(out);
-                prompt_set_err(err, err_cap, "failed to render recall-augmented prompt");
+                prompt_set_err(err, err_cap, "%s",
+                               plan.last_render_err[0] ? plan.last_render_err : "failed to render recall-augmented prompt");
                 return -1;
             }
             int32_t *final_ids = NULL;
             int32_t n_final = tripi_tok_encode(model->tok, final_rendered, final_len,
                                                eff_add_bos, true, &final_ids);
             if (n_final < 0) {
+                free(jinja_bos_tok);
+                free(jinja_eos_tok);
+                if (jinja_tmpl && tripi_jinja_template_free) tripi_jinja_template_free(jinja_tmpl);
                 free(final_ids);
                 free(final_rendered);
                 free(recall_merged_turn);
@@ -2386,6 +2662,9 @@ static int prompt_prepare_core(
     if (req->enforce_context_limit) {
         if (model->family == TRIPI_FAMILY_PIXELLM) {
             if (out->n_prompt < 0 || (model->tmax > 0 && out->n_prompt >= model->tmax)) {
+                free(jinja_bos_tok);
+                free(jinja_eos_tok);
+                if (jinja_tmpl && tripi_jinja_template_free) tripi_jinja_template_free(jinja_tmpl);
                 tripi_json_free(working_msgs);
                 tripi_json_free(synth_jtool_choice);
                 tripi_prompt_prepared_free(out);
@@ -2398,6 +2677,9 @@ static int prompt_prepare_core(
             }
         } else {
             if (out->n_prompt <= 0 || (model->tmax > 0 && out->n_prompt >= model->tmax)) {
+                free(jinja_bos_tok);
+                free(jinja_eos_tok);
+                if (jinja_tmpl && tripi_jinja_template_free) tripi_jinja_template_free(jinja_tmpl);
                 tripi_json_free(working_msgs);
                 tripi_json_free(synth_jtool_choice);
                 tripi_prompt_prepared_free(out);
@@ -2454,7 +2736,7 @@ static int prompt_prepare_core(
     /* Populate TriPiPrefixIdentity (recall_digest ALWAYS empty at checkpoint boundary!) */
     snprintf(out->prefix_id.template_id, sizeof(out->prefix_id.template_id), "%.*s",
              (int)(sizeof(out->prefix_id.template_id) - 1u),
-             out->use_qwen4_prompt ? out->renderer_digest : out->resolved_template);
+             (out->use_qwen4_prompt || out->used_jinja_template) ? out->renderer_digest : out->resolved_template);
     out->prefix_id.enable_thinking = out->enable_thinking;
     if (out->media_digest[0]) {
         snprintf(out->prefix_id.media_digest, sizeof(out->prefix_id.media_digest), "%s", out->media_digest);
@@ -2474,6 +2756,9 @@ static int prompt_prepare_core(
         if (req->jresponse_format) out->jresponse_format_copy = prompt_json_clone(req->jresponse_format);
     }
 
+    free(jinja_bos_tok);
+    free(jinja_eos_tok);
+    if (jinja_tmpl && tripi_jinja_template_free) tripi_jinja_template_free(jinja_tmpl);
     tripi_json_free(working_msgs);
     tripi_json_free(synth_jtool_choice);
     out->prepare_ms = prompt_mono_ms() - t0;
@@ -2684,6 +2969,184 @@ bool tripi_prompt_validate_response_format(
     }
     tripi_json_free(parsed);
     return ok;
+}
+
+static void prompt_jb_append_tool_schema_entry(TriPiJsonBuf *jb,
+                                               const char *fn_name,
+                                               const TriPiJson *params_opt,
+                                               bool wrap_envelope) {
+    if (wrap_envelope) {
+        tripi_jb_puts(jb, "{\"type\":\"object\",\"properties\":{\"name\":{\"const\":");
+        tripi_jb_cstr(jb, fn_name ? fn_name : "");
+        tripi_jb_puts(jb, "},\"arguments\":");
+    }
+    if (params_opt && params_opt->type == TRIPI_JSON_OBJECT) {
+        tripi_jb_json(jb, params_opt);
+    } else {
+        tripi_jb_puts(jb, "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}");
+    }
+    if (wrap_envelope) {
+        tripi_jb_puts(jb, "},\"required\":[\"name\",\"arguments\"],\"additionalProperties\":false}");
+    }
+}
+
+int tripi_prompt_build_tool_grammar_schema(
+    const TriPiJson *jtools,
+    const TriPiJson *jtool_choice,
+    bool wrap_tool_call_envelope,
+    char **out_schema_json,
+    size_t *out_schema_len,
+    char *out_tool_name,
+    size_t out_tool_name_cap,
+    char *err,
+    size_t err_cap
+) {
+    if (out_schema_json) *out_schema_json = NULL;
+    if (out_schema_len)  *out_schema_len  = 0u;
+    if (out_tool_name && out_tool_name_cap > 0u) out_tool_name[0] = '\0';
+    if (err && err_cap > 0u) err[0] = '\0';
+    if (!out_schema_json) {
+        prompt_set_err(err, err_cap, "out_schema_json is required");
+        return -1;
+    }
+
+    TriPiPromptToolChoiceKind kind = TRIPI_TOOL_CHOICE_AUTO;
+    char forced_name[256] = {0};
+    if (jtool_choice && jtool_choice->type != TRIPI_JSON_NULL) {
+        if (tripi_prompt_parse_tool_choice(jtool_choice, &kind,
+                                           forced_name, sizeof(forced_name),
+                                           err, err_cap) != 0) {
+            return -1;
+        }
+    }
+
+    if (!jtools || jtools->type == TRIPI_JSON_NULL) {
+        if (kind == TRIPI_TOOL_CHOICE_FUNCTION || kind == TRIPI_TOOL_CHOICE_REQUIRED) {
+            prompt_set_err(err, err_cap, "tool_choice requires a non-empty tools array");
+            return -1;
+        }
+        return 0;
+    }
+    if (jtools->type != TRIPI_JSON_ARRAY) {
+        prompt_set_err(err, err_cap, "tools must be a JSON array");
+        return -1;
+    }
+    if (jtools->v.arr.len == 0u) {
+        if (kind == TRIPI_TOOL_CHOICE_FUNCTION || kind == TRIPI_TOOL_CHOICE_REQUIRED) {
+            prompt_set_err(err, err_cap, "tool_choice requires a non-empty tools array");
+            return -1;
+        }
+        return 0;
+    }
+
+    size_t n_tools = jtools->v.arr.len;
+    size_t n_strict = 0u;
+    const TriPiJson *forced_fn = NULL;
+    bool forced_strict = false;
+
+    for (size_t i = 0u; i < n_tools; i++) {
+        const TriPiJson *t = jtools->v.arr.items[i];
+        if (!t || t->type != TRIPI_JSON_OBJECT) {
+            prompt_set_err(err, err_cap, "tools[%zu] must be a JSON object", i);
+            return -1;
+        }
+        const TriPiJson *fn = tripi_json_get(t, "function");
+        if (!fn || fn->type != TRIPI_JSON_OBJECT) {
+            prompt_set_err(err, err_cap, "tools[%zu].function must be a JSON object", i);
+            return -1;
+        }
+        const char *fname = NULL;
+        size_t fname_len = 0u;
+        const TriPiJson *jname = tripi_json_get(fn, "name");
+        if (!jname || !prompt_json_str_clean(jname, &fname, &fname_len) || fname_len == 0u) {
+            prompt_set_err(err, err_cap, "tools[%zu].function.name must be a non-empty string", i);
+            return -1;
+        }
+        const TriPiJson *jstrict = tripi_json_get(fn, "strict");
+        if (!jstrict) jstrict = tripi_json_get(t, "strict");
+        bool is_strict = false;
+        if (jstrict && jstrict->type != TRIPI_JSON_NULL) {
+            if (jstrict->type != TRIPI_JSON_BOOL) {
+                prompt_set_err(err, err_cap, "tools[%zu].function.strict must be a boolean", i);
+                return -1;
+            }
+            is_strict = jstrict->v.b;
+        }
+        const TriPiJson *jparams = tripi_json_get(fn, "parameters");
+        if (jparams && jparams->type != TRIPI_JSON_NULL && jparams->type != TRIPI_JSON_OBJECT) {
+            prompt_set_err(err, err_cap, "tools[%zu].function.parameters must be a JSON object", i);
+            return -1;
+        }
+        if (is_strict) n_strict++;
+        if (kind == TRIPI_TOOL_CHOICE_FUNCTION && strcmp(fname, forced_name) == 0) {
+            forced_fn     = fn;
+            forced_strict = is_strict;
+        }
+    }
+
+    if (kind == TRIPI_TOOL_CHOICE_NONE || kind == TRIPI_TOOL_CHOICE_AUTO) {
+        return 0;
+    }
+
+    if (kind == TRIPI_TOOL_CHOICE_FUNCTION) {
+        if (!forced_fn) {
+            prompt_set_err(err, err_cap, "tool_choice references unknown function '%s'", forced_name);
+            return -1;
+        }
+        if (out_tool_name && out_tool_name_cap > 0u) {
+            snprintf(out_tool_name, out_tool_name_cap, "%s", forced_name);
+        }
+        if (!forced_strict) {
+            return 0; /* Prompt-only forced tool choice when strict is absent/false */
+        }
+        const TriPiJson *jparams = tripi_json_get(forced_fn, "parameters");
+        TriPiJsonBuf jb;
+        tripi_jb_init(&jb, 256u);
+        if (!jb.buf) {
+            prompt_set_err(err, err_cap, "out of memory synthesizing tool schema");
+            return -1;
+        }
+        prompt_jb_append_tool_schema_entry(&jb, forced_name, jparams, wrap_tool_call_envelope);
+        *out_schema_json = jb.buf;
+        if (out_schema_len) *out_schema_len = jb.len;
+        return 1;
+    }
+
+    /* kind == TRIPI_TOOL_CHOICE_REQUIRED */
+    if (n_strict == 0u || n_strict != n_tools) {
+        return 0;
+    }
+
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, 512u);
+    if (!jb.buf) {
+        prompt_set_err(err, err_cap, "out of memory synthesizing required tool schema");
+        return -1;
+    }
+
+    if (n_tools == 1u) {
+        const TriPiJson *fn = tripi_json_get(jtools->v.arr.items[0], "function");
+        const char *fname = tripi_json_get_str(fn, "name", "");
+        const TriPiJson *jparams = tripi_json_get(fn, "parameters");
+        if (out_tool_name && out_tool_name_cap > 0u) {
+            snprintf(out_tool_name, out_tool_name_cap, "%s", fname);
+        }
+        prompt_jb_append_tool_schema_entry(&jb, fname, jparams, wrap_tool_call_envelope);
+    } else {
+        tripi_jb_puts(&jb, "{\"anyOf\":[");
+        for (size_t i = 0u; i < n_tools; i++) {
+            if (i > 0u) tripi_jb_putc(&jb, ',');
+            const TriPiJson *fn = tripi_json_get(jtools->v.arr.items[i], "function");
+            const char *fname = tripi_json_get_str(fn, "name", "");
+            const TriPiJson *jparams = tripi_json_get(fn, "parameters");
+            prompt_jb_append_tool_schema_entry(&jb, fname, jparams, wrap_tool_call_envelope);
+        }
+        tripi_jb_puts(&jb, "]}");
+    }
+
+    *out_schema_json = jb.buf;
+    if (out_schema_len) *out_schema_len = jb.len;
+    return 1;
 }
 
 void tripi_prompt_parsed_blocks_free(TriPiPromptParsedBlocks *pb) {

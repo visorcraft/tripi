@@ -129,6 +129,10 @@ typedef struct TriPiPromptModelCtx {
     int                   n_default_stops;          /* Count for default_stops (0 = NULL-terminated) */
     int                   default_add_bos;          /* -1 = tokenizer default, 0 = off, 1 = on */
     void                 *lease_ctx;                /* Optional opaque S5 lease handle (never dereferenced) */
+    /* P3 embedded Jinja2 template source (append-only, safe to zero-init) */
+    const char           *chat_template_source;     /* Optional borrowed raw tokenizer.chat_template source */
+    size_t                chat_template_source_len; /* Length (0 -> strlen when chat_template_source != NULL) */
+    bool                  legacy_jinja_flag;        /* Deprecated --jinja flag (keeps built-in + deprecation notice) */
 } TriPiPromptModelCtx;
 
 void tripi_prompt_model_ctx_init(TriPiPromptModelCtx *ctx);
@@ -334,6 +338,13 @@ typedef struct TriPiPromptRequest {
     TriPiJson                *_owned_jresponse_format;
     TriPiJson                *_owned_jtool_choice;
     TriPiJson                *_owned_jstop;
+
+    /* P3 embedded Jinja2 template controls (append-only, safe to zero-init) */
+    const char               *jinja_template_source;     /* Optional explicit raw Jinja source override */
+    size_t                    jinja_template_source_len; /* Length (0 -> strlen when non-NULL) */
+    bool                      legacy_jinja_flag;         /* Deprecated --jinja flag (keeps built-in + notice) */
+    bool                      has_jinja_timestamp;       /* Deterministic UTC timestamp for strftime_now() */
+    int64_t                   jinja_unix_timestamp_utc;
 } TriPiPromptRequest;
 
 void tripi_prompt_req_init_default(TriPiPromptRequest *req, TriPiPromptClient client);
@@ -455,6 +466,12 @@ typedef struct TriPiPromptPrepared {
     /* Preparation timings */
     double                    prepare_ms;
     double                    media_prepare_ms;
+
+    /* P3 Jinja2 template resolution telemetry (append-only, safe to zero-init) */
+    bool                      used_jinja_template;
+    bool                      jinja_deprecation_notice;
+    char                      jinja_notice[256];
+    char                      jinja_digest_hex[TRIPI_SHA256_HEX];
 } TriPiPromptPrepared;
 
 typedef struct TriPiPromptCountResult {
@@ -577,6 +594,27 @@ bool tripi_prompt_validate_response_format(
     const char *content,
     size_t len,
     const TriPiJson *jresponse_format
+);
+
+/* P2: Synthesize a strict JSON Schema for constrained tool-argument generation from
+ * OpenAI/Ollama `tools[]` and `tool_choice`.
+ *   - wrap_tool_call_envelope == false: emits the forced tool's `parameters` JSON Schema directly.
+ *   - wrap_tool_call_envelope == true:  emits `{"name":{"const":"<fn>"},"arguments":<params>}`
+ *     (or `{"anyOf":[...]}` when `tool_choice == "required"` and all tools have `strict: true`).
+ * Returns:
+ *   1 if a strict tool grammar schema was synthesized (caller frees `*out_schema_json`),
+ *   0 if no strict tool constraint applies (prompt-only or tools disabled),
+ *  -1 on validation error or OOM (writes actionable reason to `err`). */
+int tripi_prompt_build_tool_grammar_schema(
+    const TriPiJson *jtools,
+    const TriPiJson *jtool_choice,
+    bool wrap_tool_call_envelope,
+    char **out_schema_json,
+    size_t *out_schema_len,
+    char *out_tool_name,
+    size_t out_tool_name_cap,
+    char *err,
+    size_t err_cap
 );
 
 /* Protocol-neutral incremental streaming parser using the EXACT resolved parser mode. */

@@ -4,8 +4,10 @@
  */
 #define _GNU_SOURCE
 #include "tripi_engine_priv.h"
+#include "tripi_grammar.h"
 #include "tripi_head_select.h"
 #include "tripi_req_opts.h"
+#include "tripi_sampler_ext.h"
 #include "tripi_spec_econ.h"
 #include "tripi_spec_moe_mask.h"
 #include "tripi_spec_prefill.h"
@@ -17,6 +19,47 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifndef TRIPI_FINISH_GRAMMAR_INCOMPLETE
+#define TRIPI_FINISH_GRAMMAR_INCOMPLETE "incomplete"
+#endif
+
+/* Weak linkage for E5 grammar & X2 extended sampler symbols so legacy partial-linkage
+ * host harnesses that omit tripi_grammar.c / tripi_sampler_ext.c link cleanly while
+ * libtripi_engine.so, tripi-test, and test-gen-compat-unit resolve the strong definitions. */
+#if defined(__GNUC__)
+extern __typeof__(tripi_grammar_limits_default)          tripi_grammar_limits_default          __attribute__((weak));
+extern __typeof__(tripi_grammar_compile)                 tripi_grammar_compile                 __attribute__((weak));
+extern __typeof__(tripi_grammar_destroy)                 tripi_grammar_destroy                 __attribute__((weak));
+extern __typeof__(tripi_grammar_validate_stops)          tripi_grammar_validate_stops          __attribute__((weak));
+extern __typeof__(tripi_grammar_vocab_create_fn)         tripi_grammar_vocab_create_fn         __attribute__((weak));
+extern __typeof__(tripi_grammar_vocab_destroy)           tripi_grammar_vocab_destroy           __attribute__((weak));
+extern __typeof__(tripi_grammar_state_create)            tripi_grammar_state_create            __attribute__((weak));
+extern __typeof__(tripi_grammar_state_clone)             tripi_grammar_state_clone             __attribute__((weak));
+extern __typeof__(tripi_grammar_state_destroy)           tripi_grammar_state_destroy           __attribute__((weak));
+extern __typeof__(tripi_grammar_state_advance_token)     tripi_grammar_state_advance_token     __attribute__((weak));
+extern __typeof__(tripi_grammar_state_allow_single_token) tripi_grammar_state_allow_single_token __attribute__((weak));
+extern __typeof__(tripi_grammar_can_accept_eos)          tripi_grammar_can_accept_eos          __attribute__((weak));
+extern __typeof__(tripi_grammar_state_finish)            tripi_grammar_state_finish            __attribute__((weak));
+extern __typeof__(tripi_grammar_allow_ctx_prepare)       tripi_grammar_allow_ctx_prepare       __attribute__((weak));
+extern __typeof__(tripi_grammar_allow_token)             tripi_grammar_allow_token             __attribute__((weak));
+
+extern __typeof__(tripi_penalty_window_init)             tripi_penalty_window_init             __attribute__((weak));
+extern __typeof__(tripi_penalty_window_destroy)          tripi_penalty_window_destroy          __attribute__((weak));
+extern __typeof__(tripi_penalty_window_push)             tripi_penalty_window_push             __attribute__((weak));
+extern __typeof__(tripi_engine_sample_ex_window)         tripi_engine_sample_ex_window         __attribute__((weak));
+extern __typeof__(tripi_advanced_sampler_params_default) tripi_advanced_sampler_params_default __attribute__((weak));
+extern __typeof__(tripi_mirostat_v2_state_init)          tripi_mirostat_v2_state_init          __attribute__((weak));
+extern __typeof__(tripi_engine_sample_advanced)          tripi_engine_sample_advanced          __attribute__((weak));
+extern __typeof__(tripi_sampler_sparse_topk_exact)       tripi_sampler_sparse_topk_exact       __attribute__((weak));
+extern __typeof__(tripi_spec_verify_ex)                  tripi_spec_verify_ex                  __attribute__((weak));
+
+extern __typeof__(tripi_tok_vocab_size)                  tripi_tok_vocab_size                  __attribute__((weak));
+extern __typeof__(tripi_tok_bos_id)                      tripi_tok_bos_id                      __attribute__((weak));
+extern __typeof__(tripi_tok_pad_id)                      tripi_tok_pad_id                      __attribute__((weak));
+extern __typeof__(tripi_tok_mask_id)                     tripi_tok_mask_id                     __attribute__((weak));
+extern __typeof__(tripi_tok_mode)                        tripi_tok_mode                        __attribute__((weak));
+#endif
 
 /* ============================================================================
  * High-Level Generation (Plain, Qwen4 Native MTP / Hybrid PLD+MTP, MoE PLD, Eagle3)
@@ -651,11 +694,356 @@ static TriPiHeadRoute gen_decide_head(const TriPiFamilyPhaseCaps *caps,
     return out->route;
 }
 
+/* ============================================================================
+ * E5 Constrained Grammar + X2 Extended Sampler Request-Local State
+ * (Strictly zero allocations / zero overhead when disabled!)
+ * ============================================================================ */
+
+typedef struct {
+    bool                       has_grammar;
+    TriPiGrammar              *grammar;
+    TriPiGrammarVocab         *gvocab;
+    TriPiGrammarState         *gstate;
+    TriPiGrammarAllowCtx       gallow;
+    bool                       grammar_hit_eos;
+    double                     grammar_compile_ms;
+    double                     grammar_mask_ms;
+    uint64_t                   grammar_mask_calls;
+
+    bool                       has_ext_win;
+    TriPiPenaltyWindow         pwin;
+
+    bool                       has_adv_sampler;
+    TriPiAdvancedSamplerParams adv_params;
+    TriPiMirostatV2State       mirostat_st;
+} GenExtState;
+
+typedef struct {
+    const TriPiTokenizer *tok;
+    int32_t               tok_vocab;
+    int32_t               bos_id;
+    int32_t               pad_id;
+    int32_t               mask_id;
+    TriPiTokMode          mode;
+    char                  scratch[512];
+} GenGrammarVocabFillCtx;
+
+static bool gen_grammar_vocab_fill_cb(int32_t token_id, TriPiGrammarTokenInfo *out, void *user) {
+    GenGrammarVocabFillCtx *ctx = (GenGrammarVocabFillCtx *)user;
+    if (!ctx || !ctx->tok || !out) return false;
+    memset(out, 0, sizeof(*out));
+
+    if (token_id < 0 || token_id >= ctx->tok_vocab) {
+        out->is_special = true;
+        return true;
+    }
+    if (tripi_tok_is_eos(ctx->tok, token_id)) {
+        out->is_eos     = true;
+        out->is_special = true;
+        return true;
+    }
+    if (ctx->mode == TRIPI_TOK_MODE_BYTES) {
+        if (token_id < 256) {
+            ctx->scratch[0] = (char)(uint8_t)token_id;
+            out->bytes      = ctx->scratch;
+            out->len        = 1u;
+            return true;
+        }
+        out->is_special = true;
+        return true;
+    }
+    if (token_id == ctx->bos_id || token_id == ctx->pad_id || token_id == ctx->mask_id) {
+        out->is_special = true;
+        return true;
+    }
+
+    TriPiStreamDecoder dec;
+    tripi_sdec_init(&dec, ctx->tok, true);
+    dec.first_emitted = true;
+    size_t n = tripi_sdec_push(&dec, token_id, ctx->scratch, sizeof(ctx->scratch) - 16u);
+    if (dec.pending_len > 0) {
+        size_t pl = (size_t)dec.pending_len;
+        if (pl > sizeof(dec.pending)) pl = sizeof(dec.pending);
+        if (n + pl <= sizeof(ctx->scratch)) {
+            memcpy(ctx->scratch + n, dec.pending, pl);
+            n += pl;
+        }
+    }
+    if (n == 0u) {
+        out->is_special = true;
+        return true;
+    }
+    out->bytes = ctx->scratch;
+    out->len   = (uint32_t)n;
+    return true;
+}
+
+static void gen_ext_destroy(GenExtState *ext) {
+    if (!ext) return;
+    if (ext->gstate && tripi_grammar_state_destroy) tripi_grammar_state_destroy(ext->gstate);
+    if (ext->gvocab && tripi_grammar_vocab_destroy) tripi_grammar_vocab_destroy(ext->gvocab);
+    if (ext->grammar && tripi_grammar_destroy)      tripi_grammar_destroy(ext->grammar);
+    if (ext->has_ext_win && tripi_penalty_window_destroy) {
+        tripi_penalty_window_destroy(&ext->pwin);
+    }
+    memset(ext, 0, sizeof(*ext));
+}
+
+static int gen_ext_init(GenExtState *ext,
+                        TriPiEngine *eng,
+                        const TriPiReqOptions *opts,
+                        const TriPiStopMatcher *stop_matcher_opt) {
+    if (!ext) return 0;
+    memset(ext, 0, sizeof(*ext));
+    if (!opts) return 0;
+
+    bool want_grammar = (opts->constraint_kind != TRIPI_CONSTRAINT_NONE && opts->constraint_strict);
+    bool want_adv     = (opts->dry_multiplier > 0.0f ||
+                         opts->xtc_probability > 0.0f ||
+                         opts->mirostat_mode != 0);
+    bool want_ext_win = (opts->penalty_window > 64) || (want_adv && opts->dry_multiplier > 0.0f);
+
+    /* Fast exit: zero heap allocations and zero overhead when disabled */
+    if (!want_grammar && !want_adv && !want_ext_win) {
+        return 0;
+    }
+
+    if (want_adv) {
+        if (opts->mirostat_mode == 1) {
+            if (tripi_head_select_engine_set_error) {
+                tripi_head_select_engine_set_error(eng, "tripi-gen: only mirostat_mode=0 or 2 is supported");
+            }
+            eng->last_error = TRIPI_OPS_ERR_INVAL;
+            return TRIPI_OPS_ERR_INVAL;
+        }
+        if (opts->xtc_probability > 0.0f && opts->mirostat_mode != 0) {
+            if (tripi_head_select_engine_set_error) {
+                tripi_head_select_engine_set_error(eng, "tripi-gen: xtc_probability and mirostat_mode are mutually exclusive");
+            }
+            eng->last_error = TRIPI_OPS_ERR_INVAL;
+            return TRIPI_OPS_ERR_INVAL;
+        }
+        if (!tripi_engine_sample_advanced || !tripi_advanced_sampler_params_default) {
+            if (tripi_head_select_engine_set_error) {
+                tripi_head_select_engine_set_error(eng, "tripi-gen: X2 advanced sampler module is not linked");
+            }
+            eng->last_error = TRIPI_OPS_ERR_UNSUPPORTED;
+            return TRIPI_OPS_ERR_UNSUPPORTED;
+        }
+        tripi_advanced_sampler_params_default(&ext->adv_params);
+        ext->adv_params.dry.multiplier     = opts->dry_multiplier;
+        ext->adv_params.dry.base           = (opts->dry_base > 0.0f) ? opts->dry_base : TRIPI_DRY_DEFAULT_BASE;
+        ext->adv_params.dry.allowed_length = (opts->dry_allowed_length > 0) ? opts->dry_allowed_length : TRIPI_DRY_DEFAULT_ALLOWED_LENGTH;
+        ext->adv_params.dry.penalty_last_n = (opts->penalty_window > 0) ? opts->penalty_window : TRIPI_DRY_DEFAULT_PENALTY_LAST_N;
+        ext->adv_params.xtc.probability    = opts->xtc_probability;
+        ext->adv_params.xtc.threshold      = (opts->xtc_probability > 0.0f)
+                                           ? ((opts->xtc_threshold > 0.0f) ? opts->xtc_threshold : 0.1f)
+                                           : 0.0f;
+        ext->adv_params.mirostat_v2.enabled = (opts->mirostat_mode == 2);
+        ext->adv_params.mirostat_v2.tau     = (opts->mirostat_tau > 0.0f) ? opts->mirostat_tau : 5.0f;
+        ext->adv_params.mirostat_v2.eta     = (opts->mirostat_eta > 0.0f) ? opts->mirostat_eta : 0.1f;
+        if (ext->adv_params.mirostat_v2.enabled) {
+            if (!tripi_mirostat_v2_state_init ||
+                tripi_mirostat_v2_state_init(&ext->mirostat_st, ext->adv_params.mirostat_v2.tau) != 0) {
+                eng->last_error = TRIPI_OPS_ERR_INVAL;
+                return TRIPI_OPS_ERR_INVAL;
+            }
+        }
+        ext->has_adv_sampler = true;
+    }
+
+    if (want_ext_win && tripi_penalty_window_init && tripi_penalty_window_destroy) {
+        int32_t wsz = (opts->penalty_window > 0) ? opts->penalty_window : TRIPI_DRY_DEFAULT_PENALTY_LAST_N;
+        if (tripi_penalty_window_init(&ext->pwin, wsz, eng->info.vocab) != 0) {
+            gen_ext_destroy(ext);
+            eng->last_error = TRIPI_OPS_ERR_BACKEND;
+            return TRIPI_OPS_ERR_BACKEND;
+        }
+        ext->has_ext_win = true;
+    }
+
+    if (want_grammar) {
+        if (!tripi_grammar_compile || !tripi_grammar_limits_default || !tripi_grammar_vocab_create_fn ||
+            !tripi_grammar_state_create || !tripi_grammar_allow_ctx_prepare || !tripi_grammar_allow_token ||
+            !tripi_grammar_state_advance_token || !tripi_grammar_state_finish || !eng->tok) {
+            gen_ext_destroy(ext);
+            if (tripi_head_select_engine_set_error) {
+                tripi_head_select_engine_set_error(
+                    eng, eng->tok ? "tripi-gen: E5 grammar engine is not linked"
+                                  : "tripi-gen: strict grammar requires an attached tokenizer");
+            }
+            eng->last_error = TRIPI_OPS_ERR_UNSUPPORTED;
+            return TRIPI_OPS_ERR_UNSUPPORTED;
+        }
+
+        TriPiGrammarLimits glim;
+        tripi_grammar_limits_default(&glim);
+        glim.strict = true;
+        TriPiGrammarStatus gst = TRIPI_GRAMMAR_OK;
+        char gerr[256] = {0};
+        double t0 = tripi_eng_now_sec();
+        ext->grammar = tripi_grammar_compile(opts->constraint_kind,
+                                             opts->constraint_spec,
+                                             opts->constraint_spec_len,
+                                             &glim, &gst, gerr, sizeof(gerr));
+        ext->grammar_compile_ms = (tripi_eng_now_sec() - t0) * 1e3;
+        if (!ext->grammar) {
+            gen_ext_destroy(ext);
+            if (tripi_head_select_engine_set_error) {
+                tripi_head_select_engine_set_error(eng, gerr[0] ? gerr : "tripi-gen: grammar compilation failed");
+            }
+            eng->last_error = TRIPI_OPS_ERR_INVAL;
+            return TRIPI_OPS_ERR_INVAL;
+        }
+
+        /* Validate active non-empty stop strings against compiled grammar before prefill */
+        if (stop_matcher_opt && stop_matcher_opt->n_active > 0 && stop_matcher_opt->stops &&
+            tripi_grammar_validate_stops) {
+            const char *active_stops[TRIPI_REQ_OPTS_MAX_STOPS + 32u];
+            size_t n_act = 0u;
+            for (int si = 0; si < stop_matcher_opt->n_stops &&
+                             n_act < sizeof(active_stops) / sizeof(active_stops[0]); si++) {
+                if (stop_matcher_opt->stops[si] && stop_matcher_opt->stops[si][0]) {
+                    active_stops[n_act++] = stop_matcher_opt->stops[si];
+                }
+            }
+            if (n_act > 0u) {
+                TriPiGrammarStatus sst = tripi_grammar_validate_stops(
+                    ext->grammar, active_stops, n_act, gerr, sizeof(gerr));
+                if (sst != TRIPI_GRAMMAR_OK) {
+                    gen_ext_destroy(ext);
+                    if (tripi_head_select_engine_set_error) {
+                        tripi_head_select_engine_set_error(
+                            eng, gerr[0] ? gerr : "tripi-gen: stop strings preclude valid constrained output");
+                    }
+                    eng->last_error = TRIPI_OPS_ERR_INVAL;
+                    return TRIPI_OPS_ERR_INVAL;
+                }
+            }
+        }
+
+        int32_t tok_v = tripi_tok_vocab_size ? tripi_tok_vocab_size(eng->tok) : eng->info.vocab;
+        int32_t gvocab_sz = (eng->info.vocab > 0) ? eng->info.vocab : tok_v;
+        GenGrammarVocabFillCtx fctx;
+        memset(&fctx, 0, sizeof(fctx));
+        fctx.tok       = eng->tok;
+        fctx.tok_vocab = tok_v;
+        fctx.bos_id    = tripi_tok_bos_id ? tripi_tok_bos_id(eng->tok) : -1;
+        fctx.pad_id    = tripi_tok_pad_id ? tripi_tok_pad_id(eng->tok) : -1;
+        fctx.mask_id   = tripi_tok_mask_id ? tripi_tok_mask_id(eng->tok) : -1;
+        fctx.mode      = tripi_tok_mode ? tripi_tok_mode(eng->tok) : TRIPI_TOK_MODE_BPE;
+
+        ext->gvocab = tripi_grammar_vocab_create_fn(
+            gvocab_sz, (uint64_t)(uintptr_t)eng->tok, gen_grammar_vocab_fill_cb, &fctx);
+        if (!ext->gvocab) {
+            gen_ext_destroy(ext);
+            eng->last_error = TRIPI_OPS_ERR_BACKEND;
+            return TRIPI_OPS_ERR_BACKEND;
+        }
+
+        ext->gstate = tripi_grammar_state_create(ext->grammar);
+        if (!ext->gstate) {
+            gen_ext_destroy(ext);
+            eng->last_error = TRIPI_OPS_ERR_BACKEND;
+            return TRIPI_OPS_ERR_BACKEND;
+        }
+        ext->has_grammar = true;
+    }
+
+    return 0;
+}
+
+/* Advance request-local penalty window and strict grammar state ONLY on committed tokens. */
+static int gen_ext_commit_token(GenExtState *ext, const TriPiTokenizer *tok, int32_t tid) {
+    if (!ext) return 0;
+    bool is_eos = tok ? tripi_tok_is_eos(tok, tid) : false;
+    if (ext->has_ext_win && !is_eos && tripi_penalty_window_push) {
+        if (tripi_penalty_window_push(&ext->pwin, tid) != 0) return -1;
+    }
+    if (ext->has_grammar && ext->gstate && ext->gvocab && tripi_grammar_state_advance_token) {
+        TriPiGrammarStatus ast = tripi_grammar_state_advance_token(ext->gstate, ext->gvocab, tid);
+        if (ast != TRIPI_GRAMMAR_OK) return -1;
+        if (is_eos) ext->grammar_hit_eos = true;
+    }
+    return 0;
+}
+
+typedef struct {
+    int                   pixel_utf8_state;
+    TriPiGrammarAllowCtx *gallow;
+} GenPixelGrammarAllowCtx;
+
+static bool gen_pixel_and_grammar_allow_fn(int32_t c, void *user) {
+    GenPixelGrammarAllowCtx *ctx = (GenPixelGrammarAllowCtx *)user;
+    if (!gen_pixel_utf8_allow_fn(c, &ctx->pixel_utf8_state)) return false;
+    return tripi_grammar_allow_token(c, ctx->gallow);
+}
+
+/* Check whether exact sparse top-k fast path is provably safe without a single-logit callback:
+ * all active transforms are non-positive (no unseen outsider can rise above raw top-M floor),
+ * no logprobs / strict grammar / typical_p / X2 advanced samplers, and bounded top_k or greedy. */
+static bool gen_sparse_topk_nonpos_eligible(const TriPiGenParams *p,
+                                            const TriPiReqOptions *opts,
+                                            const GenExtState *ext) {
+    if (!tripi_sampler_sparse_topk_exact || !p || !opts) return false;
+    if (opts->logprobs || opts->top_logprobs > 0 || opts->logprob_sink != NULL) return false;
+    if (ext && (ext->has_grammar || ext->has_adv_sampler)) return false;
+    if (opts->constraint_kind != TRIPI_CONSTRAINT_NONE && opts->constraint_strict) return false;
+    if (opts->typical_p > 0.0f && opts->typical_p < 1.0f) return false;
+    if (opts->min_p > 0.0f) return false;
+    if (opts->presence_penalty < 0.0f || opts->frequency_penalty < 0.0f) return false;
+    if (p->repeat_penalty < 1.0f) return false;
+    bool has_any_sparse = (opts->n_logit_biases > 0u ||
+                           opts->presence_penalty > 0.0f ||
+                           opts->frequency_penalty > 0.0f ||
+                           (opts->penalty_window > 0 && p->repeat_penalty > 1.0001f));
+    if (!has_any_sparse) return false;
+    for (size_t i = 0u; i < opts->n_logit_biases; i++) {
+        if (opts->logit_biases[i].bias > 0.0f) return false;
+    }
+    if (p->temperature > 1e-6f && (p->top_k <= 0 || p->top_k > 256)) return false;
+    return true;
+}
+
+/* Pluggable E5 TriPiGrammarState hooks for X2 tripi_spec_verify_ex() tentative snapshots. */
+static void *gen_spec_gram_clone(const void *state, void *user) {
+    (void)user;
+    if (!state || !tripi_grammar_state_clone) return NULL;
+    return (void *)tripi_grammar_state_clone((const TriPiGrammarState *)state);
+}
+
+static bool gen_spec_gram_allow(const void *state, int32_t token_id, void *user) {
+    const TriPiGrammarVocab *v = (const TriPiGrammarVocab *)user;
+    if (!state || !v || !tripi_grammar_state_allow_single_token) return false;
+    return tripi_grammar_state_allow_single_token((const TriPiGrammarState *)state, v, token_id);
+}
+
+static int gen_spec_gram_advance(void *state, int32_t token_id, void *user) {
+    const TriPiGrammarVocab *v = (const TriPiGrammarVocab *)user;
+    if (!state || !v || !tripi_grammar_state_advance_token) return -1;
+    return (tripi_grammar_state_advance_token((TriPiGrammarState *)state, v, token_id) == TRIPI_GRAMMAR_OK)
+         ? 0 : -1;
+}
+
+static void gen_spec_gram_destroy(void *state, void *user) {
+    (void)user;
+    if (state && tripi_grammar_state_destroy) {
+        tripi_grammar_state_destroy((TriPiGrammarState *)state);
+    }
+}
+
+static bool gen_spec_verify_ex_env_enabled(void) {
+    const char *v = getenv("TRIPI_SPEC_VERIFY_EX");
+    if (!v || !v[0]) return false;
+    return (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y');
+}
+
 static int gen_sample_logits_buf_checked(TriPiEngine *eng,
                                          float *logits_ptr,
                                          int vocab,
                                          const TriPiGenParams *p,
                                          const TriPiReqOptions *opts,
+                                         GenExtState *ext_opt,
                                          uint64_t *rng,
                                          const int32_t *out,
                                          int n_out,
@@ -667,11 +1055,70 @@ static int gen_sample_logits_buf_checked(TriPiEngine *eng,
     if (out_sres_opt) memset(out_sres_opt, 0, sizeof(*out_sres_opt));
     if (!eng || !logits_ptr || vocab <= 0 || !p || !out_tok) return TRIPI_OPS_ERR_INVAL;
 
-    if (gen_opts_use_sample_ex(opts)) {
+    TriPiSamplerAllowFn allow_fn = NULL;
+    void *allow_user             = NULL;
+    int ustate                   = pixel_utf8_state;
+    GenPixelGrammarAllowCtx px_g_ctx;
+
+    if (ext_opt && ext_opt->has_grammar && ext_opt->gstate && ext_opt->gvocab &&
+        tripi_grammar_allow_ctx_prepare && tripi_grammar_allow_token) {
+        double tm0 = tripi_eng_now_sec();
+        TriPiGrammarStatus mst = tripi_grammar_allow_ctx_prepare(
+            &ext_opt->gallow, ext_opt->gstate, ext_opt->gvocab);
+        ext_opt->grammar_mask_ms += (tripi_eng_now_sec() - tm0) * 1e3;
+        ext_opt->grammar_mask_calls++;
+        if (mst != TRIPI_GRAMMAR_OK) {
+            if (tripi_head_select_engine_set_error) {
+                tripi_head_select_engine_set_error(eng, "tripi-gen: impossible grammar continuation (0 allowed tokens)");
+            }
+            eng->last_error = TRIPI_OPS_ERR_BACKEND;
+            return TRIPI_OPS_ERR_BACKEND;
+        }
+        if (is_pixel_257) {
+            px_g_ctx.pixel_utf8_state = pixel_utf8_state;
+            px_g_ctx.gallow           = &ext_opt->gallow;
+            allow_fn                  = gen_pixel_and_grammar_allow_fn;
+            allow_user                = &px_g_ctx;
+        } else {
+            allow_fn   = tripi_grammar_allow_token;
+            allow_user = &ext_opt->gallow;
+        }
+    } else if (is_pixel_257) {
+        allow_fn   = gen_pixel_utf8_allow_fn;
+        allow_user = &ustate;
+    }
+
+    if (ext_opt && ext_opt->has_adv_sampler && tripi_engine_sample_advanced) {
         TriPiSampleResult sres;
-        int ustate = pixel_utf8_state;
-        TriPiSamplerAllowFn allow_fn = is_pixel_257 ? gen_pixel_utf8_allow_fn : NULL;
-        void *allow_user             = is_pixel_257 ? (void *)&ustate : NULL;
+        int src = tripi_engine_sample_advanced(
+            logits_ptr, vocab, p, opts, &ext_opt->adv_params,
+            ext_opt->adv_params.mirostat_v2.enabled ? &ext_opt->mirostat_st : NULL,
+            ext_opt->has_ext_win ? &ext_opt->pwin : NULL,
+            out, n_out, rng, allow_fn, allow_user, &sres);
+        if (src != 0 || sres.token_id < 0 || sres.token_id >= vocab) {
+            eng->last_error = TRIPI_OPS_ERR_BACKEND;
+            return TRIPI_OPS_ERR_BACKEND;
+        }
+        *out_tok = sres.token_id;
+        if (out_sres_opt) *out_sres_opt = sres;
+        return 0;
+    }
+
+    if (ext_opt && ext_opt->has_ext_win && tripi_engine_sample_ex_window) {
+        TriPiSampleResult sres;
+        int src = tripi_engine_sample_ex_window(
+            logits_ptr, vocab, p, opts, &ext_opt->pwin, rng, allow_fn, allow_user, &sres);
+        if (src != 0 || sres.token_id < 0 || sres.token_id >= vocab) {
+            eng->last_error = TRIPI_OPS_ERR_BACKEND;
+            return TRIPI_OPS_ERR_BACKEND;
+        }
+        *out_tok = sres.token_id;
+        if (out_sres_opt) *out_sres_opt = sres;
+        return 0;
+    }
+
+    if (gen_opts_use_sample_ex(opts) || allow_fn != NULL) {
+        TriPiSampleResult sres;
         int src = tripi_engine_sample_ex(logits_ptr, vocab, p, opts, rng,
                                          out, n_out, allow_fn, allow_user, &sres);
         if (src != 0 || sres.token_id < 0 || sres.token_id >= vocab) {
@@ -699,6 +1146,7 @@ static int sample_from_h_ex(TriPiEngine *eng,
                             const TriPiGenParams *p,
                             const TriPiReqOptions *opts,
                             const TriPiHeadSelectDecision *dec,
+                            GenExtState *ext_opt,
                             uint64_t *rng,
                             const int32_t *out,
                             int n_out,
@@ -719,6 +1167,46 @@ static int sample_from_h_ex(TriPiEngine *eng,
         *out_tok = greedy_tok;
         return 0;
     }
+
+    /* X2 exact sparse top-k fast path when provable non-positive dominance bound holds */
+    if (dec->route == TRIPI_HEAD_ROUTE_FULL_LOGITS && h != NULL &&
+        eng->info.family != TRIPI_FAMILY_GEMMA4 && eng->info.vocab > 0 &&
+        gen_sparse_topk_nonpos_eligible(p, opts, ext_opt)) {
+        int32_t eff_k = (p->temperature <= 1e-6f) ? 1 : p->top_k;
+        int32_t probe_m = eff_k + (int32_t)opts->n_logit_biases + 32;
+        if (probe_m < 64) probe_m = 64;
+        if (probe_m > 256) probe_m = 256;
+        if (probe_m > eng->info.vocab) probe_m = eng->info.vocab;
+        int32_t sp_ids[256];
+        float   sp_vals[256];
+        TriPiHeadTopkReq tk_req;
+        memset(&tk_req, 0, sizeof(tk_req));
+        tk_req.top_k          = probe_m;
+        tk_req.repeat_penalty = 1.0f; /* Raw unpenalized top-M */
+        tk_req.out_ids        = sp_ids;
+        tk_req.out_vals       = sp_vals;
+        if (tripi_engine_head_batch_topk(eng, h, 1, &tk_req) == 0 && tk_req.n_out > 0) {
+            TriPiSparseTopkInput spin;
+            memset(&spin, 0, sizeof(spin));
+            spin.raw_top_ids  = sp_ids;
+            spin.raw_top_vals = sp_vals;
+            spin.n_raw_top    = tk_req.n_out;
+            spin.penalty_win  = (ext_opt && ext_opt->has_ext_win) ? &ext_opt->pwin : NULL;
+            spin.recent_ids   = out;
+            spin.n_recent     = n_out;
+            TriPiSampleResult sp_res;
+            TriPiSparseTopkStatus sp_st = tripi_sampler_sparse_topk_exact(
+                eng->info.vocab, p, opts, &spin, rng, &sp_res, NULL);
+            if (sp_st == TRIPI_SPARSE_TOPK_OK &&
+                sp_res.token_id >= 0 && sp_res.token_id < eng->info.vocab) {
+                *out_tok = sp_res.token_id;
+                if (out_sres_opt) *out_sres_opt = sp_res;
+                return 0;
+            }
+            /* On TRIPI_SPARSE_TOPK_FALLBACK_FULL, rng is untouched; fall through to full logits */
+        }
+    }
+
     if (!eng->logits_buf || eng->info.vocab <= 0) {
         eng->last_error = TRIPI_OPS_ERR_BACKEND;
         return TRIPI_OPS_ERR_BACKEND;
@@ -729,7 +1217,7 @@ static int sample_from_h_ex(TriPiEngine *eng,
         return lrc;
     }
     return gen_sample_logits_buf_checked(eng, eng->logits_buf, eng->info.vocab,
-                                         p, opts, rng, out, n_out, false, 0,
+                                         p, opts, ext_opt, rng, out, n_out, false, 0,
                                          out_tok, out_sres_opt);
 }
 
@@ -1029,7 +1517,13 @@ static int generate_pixellm_request(
     memset(&pst, 0, sizeof(pst));
     int rc = 0;
 
-    if (!use_257_logits) {
+    GenExtState px_ext;
+    memset(&px_ext, 0, sizeof(px_ext));
+    if (use_257_logits) {
+        rc = gen_ext_init(&px_ext, eng, opts, ec.stop_matcher);
+    }
+
+    if (rc == 0 && !use_257_logits) {
         TriPiPixelGenParams pp;
         tripi_pixel_gen_params_default(&pp);
         pp.max_new_bytes = gp->max_new;
@@ -1049,8 +1543,8 @@ static int generate_pixellm_request(
                                          pbuf, (size_t)n_prompt, &pp,
                                          NULL, 0, pixel_on_byte_bridge, &br, &pst);
         rc = (gen_n < 0) ? -1 : 0;
-    } else {
-        /* Native 257-way logits path with exact RFC-3629 UTF-8 FSM + EOS=256 stop preservation */
+    } else if (rc == 0) {
+        /* Native 257-way logits path with exact RFC-3629 UTF-8 FSM + E5 grammar + EOS=256 */
         double t0 = tripi_eng_now_sec();
         pst.prompt_bytes = n_prompt;
         if (tripi_pixel_prefill(eng->pixel_model, eng->pixel_state, pbuf, (size_t)n_prompt) != 0) {
@@ -1092,7 +1586,7 @@ static int generate_pixellm_request(
             int32_t cid = -1;
             TriPiSampleResult px_sres;
             int src = gen_sample_logits_buf_checked(eng, lbuf, TRIPI_PIXEL_VOCAB_SIZE,
-                                                    gp, opts, &rng, br.out, br.n_out,
+                                                    gp, opts, &px_ext, &rng, br.out, br.n_out,
                                                     true, ustate, &cid, &px_sres);
             if (src != 0) {
                 rc = src;
@@ -1103,6 +1597,7 @@ static int generate_pixellm_request(
             plain_steps++;
 
             if (cid == TRIPI_PIXEL_EOS_ID) {
+                (void)gen_ext_commit_token(&px_ext, eng->tok, cid);
                 pst.stopped_by_eos = 1;
                 break;
             }
@@ -1117,7 +1612,15 @@ static int generate_pixellm_request(
                 eng->last_error = rc;
                 break;
             }
-            if (pixel_on_byte_bridge_ex((uint8_t)cid, &px_sres, &br) != 0) {
+            int brc = pixel_on_byte_bridge_ex((uint8_t)cid, &px_sres, &br);
+            if (!ec.stopped_by_str && !ec.stop_err) {
+                if (gen_ext_commit_token(&px_ext, eng->tok, cid) != 0) {
+                    rc = TRIPI_OPS_ERR_BACKEND;
+                    eng->last_error = rc;
+                    break;
+                }
+            }
+            if (brc != 0) {
                 break;
             }
         }
@@ -1130,6 +1633,19 @@ static int generate_pixellm_request(
             tripi_head_select_engine_record_fallback_cost(eng, plain_steps, pst.decode_s * 1e3);
         }
     }
+
+    bool px_grammar_incomplete = false;
+    if (rc == 0 && px_ext.has_grammar && px_ext.gstate && !ec.cancelled) {
+        if (!pst.stopped_by_eos && !px_ext.grammar_hit_eos) {
+            if (!ec.stopped_by_str ||
+                (tripi_grammar_can_accept_eos && !tripi_grammar_can_accept_eos(px_ext.gstate))) {
+                if (tripi_grammar_state_finish(px_ext.gstate, false) == TRIPI_GRAMMAR_INCOMPLETE) {
+                    px_grammar_incomplete = true;
+                }
+            }
+        }
+    }
+    gen_ext_destroy(&px_ext);
 
     free(pheap);
     if (ec.stop_err && rc == 0) rc = -1;
@@ -1167,6 +1683,7 @@ static int generate_pixellm_request(
         st.toks_per_pass      = (pst.global_passes > 0) ? ((double)br.n_out / (double)pst.global_passes) : 0.0;
         if (rc != 0) snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
         else if (ec.cancelled) snprintf(st.finish_reason, sizeof(st.finish_reason), "cancelled");
+        else if (px_grammar_incomplete) snprintf(st.finish_reason, sizeof(st.finish_reason), "%s", TRIPI_FINISH_GRAMMAR_INCOMPLETE);
         else if (pst.stopped_by_eos || ec.stopped_by_str || br.stopped) snprintf(st.finish_reason, sizeof(st.finish_reason), "stop");
         else snprintf(st.finish_reason, sizeof(st.finish_reason), "length");
         *out_stats = st;
@@ -1339,6 +1856,17 @@ static int generate_embeds_handoff_impl(
     ec.pass_cap  = need_cap;
     ec.pass_ms   = eng->gen_pass_ms_buf;
     ec.pass_toks = eng->gen_pass_toks_buf;
+
+    /* Initialize optional E5 strict grammar + X2 advanced sampler / penalty window
+     * (strictly zero allocations & zero overhead when disabled!) */
+    GenExtState ext;
+    int ext_rc = gen_ext_init(&ext, eng, opts, ec.stop_matcher);
+    if (ext_rc != 0) {
+        free_local_stop_matcher(&ec);
+        snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
+        if (out_stats) *out_stats = st;
+        return ext_rc;
+    }
 
     eng->run_npu_fallbacks       = 0;
     eng->run_gpu_head_dispatches = 0;
@@ -1525,8 +2053,18 @@ static int generate_embeds_handoff_impl(
         gen_g4_inval_cache(eng, TRIPI_G4_INVAL_SLOT_CHANGE);
     }
     tripi_eng_clear_backend_err(eng);
+    bool use_spec_verify_ex = (gen_spec_verify_ex_env_enabled() &&
+                               tripi_spec_verify_ex != NULL &&
+                               !opt_disable_spec && !ext.has_adv_sampler &&
+                               !(ext.has_grammar && ec.stop_matcher && ec.stop_matcher->n_active > 0) &&
+                               want_pld && gp.max_new > 1 &&
+                               eng->ops != NULL && eng->ops->verify_batch != NULL &&
+                               eng->ops->logits != NULL && eng->pld != NULL &&
+                               !use_drafter && !use_zaya_sf && !use_q4_mtp &&
+                               !use_moe_mtp && !use_eagle3 && !use_pld);
+
     bool pld_pinned = false;
-    if (use_pld && eng->pld) {
+    if ((use_pld || use_spec_verify_ex) && eng->pld) {
         tripi_pld_begin_request(eng->pld);
         pld_pinned = true;
         tripi_pld_prefill(eng->pld, prompt_ids, n_prompt, 0);
@@ -1840,7 +2378,7 @@ static int generate_embeds_handoff_impl(
                         eng->last_error = gen_rc;
                     } else {
                         gen_rc = gen_sample_logits_buf_checked(eng, eng->logits_buf, eng->info.vocab,
-                                                               &gp, opts, &rng, out, n_out, false, 0,
+                                                               &gp, opts, &ext, &rng, out, n_out, false, 0,
                                                                &cur, &pf_sres);
                     }
                 }
@@ -1851,7 +2389,7 @@ static int generate_embeds_handoff_impl(
             gen_rc = tripi_engine_prefill_embeds_ex(eng, prompt_ids + pf_start, prompt_embeds_opt,
                                                     pf_len, pf_pos0, pf_do_head, eng->h_buf, &nt);
             if (gen_rc == 0) {
-                gen_rc = sample_from_h_ex(eng, eng->h_buf, nt, &gp, opts, &pf_dec, &rng,
+                gen_rc = sample_from_h_ex(eng, eng->h_buf, nt, &gp, opts, &pf_dec, &ext, &rng,
                                           out, n_out, &cur, &pf_sres);
             }
         }
@@ -1867,6 +2405,7 @@ static int generate_embeds_handoff_impl(
         }
         if (pld_pinned) tripi_pld_end_request(eng->pld);
         free(e3_g_last);
+        gen_ext_destroy(&ext);
         gen_free_pending_lp(&ec);
         free_local_stop_matcher(&ec);
         snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
@@ -1878,12 +2417,20 @@ static int generate_embeds_handoff_impl(
 
     out[n_out++] = cur;
     bool stopped = emit_token_ex(&ec, eng->tok, cur, pf_sres.has_logprobs ? &pf_sres : NULL);
+    if (!ec.stopped_by_str && !ec.stop_err) {
+        if (gen_ext_commit_token(&ext, eng->tok, cur) != 0) {
+            gen_rc = TRIPI_OPS_ERR_BACKEND;
+            eng->last_error = gen_rc;
+            stopped = true;
+            snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
+        }
+    }
     if (spf_prof) {
         tripi_spec_prefill_mark_token_emitted(spf_prof, n_out, tripi_spec_prefill_now_ms());
     }
-    if (stopped) {
+    if (gen_rc == 0 && stopped) {
         snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
-    } else if (yield_fn && ec.sdec->pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
+    } else if (gen_rc == 0 && yield_fn && ec.sdec->pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
                yield_fn(yield_user)) {
         stopped = true;
         snprintf(st.finish_reason, sizeof(st.finish_reason), "yield");
@@ -3604,6 +4151,174 @@ static int generate_embeds_handoff_impl(
             }
         }
         free(h_all);
+    } else if (!stopped && use_spec_verify_ex) {
+        /* Opt-in X2 tentative-snapshot speculative verification (tripi_spec_verify_ex):
+         * verifies PLD drafts with exact per-position E5 grammar + penalty snapshots,
+         * atomic rollback on rejection, and bit-identical token/logprob/RNG parity. */
+        int max_k = (gp.pld_k > 0 && gp.pld_k <= 15) ? gp.pld_k : 4;
+        if (max_k > TRIPI_SPEC_VERIFY_MAX_K) max_k = TRIPI_SPEC_VERIFY_MAX_K;
+        size_t max_m = (size_t)max_k + 1u;
+        float *h_ver = (float *)tripi_eng_aligned64_alloc(max_m * (size_t)eng->info.H * sizeof(float));
+        float *l_ver = (float *)malloc(max_m * (size_t)eng->info.vocab * sizeof(float));
+        if (!h_ver || !l_ver) {
+            free(h_ver);
+            free(l_ver);
+            gen_rc = -1;
+            snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
+        } else {
+            TriPiSpecGrammarHooks ghooks;
+            memset(&ghooks, 0, sizeof(ghooks));
+            ghooks.clone   = gen_spec_gram_clone;
+            ghooks.allow   = gen_spec_gram_allow;
+            ghooks.advance = gen_spec_gram_advance;
+            ghooks.destroy = gen_spec_gram_destroy;
+            ghooks.user    = (void *)ext.gvocab;
+
+            while (n_out < gp.max_new && pos < eng->info.tmax) {
+                double t_pass0 = tripi_eng_now_sec();
+                int rem = gp.max_new - n_out;
+                int room = eng->info.tmax - pos;
+                int cap_k = max_k;
+                if (cap_k > rem - 1)  cap_k = rem - 1;
+                if (cap_k > room - 1) cap_k = room - 1;
+
+                int32_t drafts[TRIPI_SPEC_VERIFY_MAX_K];
+                int pld_src = 0;
+                int k = (cap_k > 0) ? tripi_pld_propose(eng->pld, cur, cap_k, drafts, &pld_src) : 0;
+                /* Never draft past an EOS token so tentative grammar/penalty state never runs post-EOS */
+                for (int j = 0; j < k; j++) {
+                    if (tripi_tok_is_eos(eng->tok, drafts[j])) {
+                        k = j;
+                        break;
+                    }
+                }
+
+                if (k <= 0) {
+                    /* Exact M=1 step when PLD has no candidate continuation */
+                    tripi_pld_commit(eng->pld, &cur, 1);
+                    int32_t next_tok = -1;
+                    TriPiSampleResult step_sres;
+                    memset(&step_sres, 0, sizeof(step_sres));
+                    gen_rc = tripi_engine_body_step_ex(eng, cur, pos, eng->h_buf);
+                    if (gen_rc == 0) {
+                        gen_rc = sample_from_h_ex(eng, eng->h_buf, -1, &gp, opts, &dec_dec, &ext, &rng,
+                                                  out, n_out, &next_tok, &step_sres);
+                    }
+                    if (gen_rc != 0) {
+                        snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
+                        break;
+                    }
+                    cur = next_tok;
+                    out[n_out++] = cur;
+                    pos++;
+                    st.passes++;
+                    double dt_ms = (tripi_eng_now_sec() - t_pass0) * 1e3;
+                    ph_verify_ms += dt_ms;
+                    record_pass(&ec, dt_ms, 1.0);
+                    bool term = emit_token_ex(&ec, eng->tok, cur, step_sres.has_logprobs ? &step_sres : NULL);
+                    if (!ec.stopped_by_str && !ec.stop_err) {
+                        if (gen_ext_commit_token(&ext, eng->tok, cur) != 0) {
+                            gen_rc = TRIPI_OPS_ERR_BACKEND;
+                            eng->last_error = gen_rc;
+                            snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
+                            break;
+                        }
+                    }
+                    if (term) {
+                        snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
+                        break;
+                    }
+                    if (yield_fn && ec.sdec->pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
+                        yield_fn(yield_user)) {
+                        snprintf(st.finish_reason, sizeof(st.finish_reason), "yield");
+                        break;
+                    }
+                    continue;
+                }
+
+                int m_ver = k + 1;
+                int32_t toks[TRIPI_SPEC_VERIFY_MAX_K + 1];
+                toks[0] = cur;
+                for (int j = 0; j < k; j++) toks[1 + j] = drafts[j];
+
+                gen_rc = eng->ops->verify_batch(eng->ops_ctx, toks, m_ver, pos, NULL, h_ver);
+                if (gen_rc == 0) {
+                    for (int j = 0; j < m_ver; j++) {
+                        gen_rc = tripi_engine_logits(eng, h_ver + (size_t)j * (size_t)eng->info.H,
+                                                     l_ver + (size_t)j * (size_t)eng->info.vocab);
+                        if (gen_rc != 0) break;
+                    }
+                }
+                if (gen_rc != 0) {
+                    eng->last_error = gen_rc;
+                    snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
+                    break;
+                }
+
+                TriPiSpecVerifyInput vin;
+                memset(&vin, 0, sizeof(vin));
+                vin.n_drafted          = k;
+                vin.draft_tokens       = drafts;
+                vin.target_logits      = l_ver;
+                vin.vocab              = eng->info.vocab;
+                vin.row_stride         = eng->info.vocab;
+                vin.mode               = TRIPI_SPEC_VERIFY_SEEDED_EXACT;
+                vin.commit_final_token = true;
+                vin.recent_ids         = out;
+                vin.n_recent           = n_out;
+
+                TriPiSampleResult committed[TRIPI_SPEC_VERIFY_MAX_K + 1];
+                TriPiSpecVerifySummary vsum;
+                memset(&vsum, 0, sizeof(vsum));
+                void *gstate_io = (void *)ext.gstate;
+                int vrc = tripi_spec_verify_ex(
+                    &vin, &gp, opts,
+                    ext.has_ext_win ? &ext.pwin : NULL,
+                    ext.has_grammar ? &ghooks : NULL,
+                    ext.has_grammar ? &gstate_io : NULL,
+                    &rng, committed, m_ver, &vsum);
+                if (vrc != 0) {
+                    gen_rc = TRIPI_OPS_ERR_BACKEND;
+                    eng->last_error = gen_rc;
+                    snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
+                    break;
+                }
+                if (ext.has_grammar) ext.gstate = (TriPiGrammarState *)gstate_io;
+
+                tripi_pld_commit(eng->pld, toks, vsum.n_committed);
+                st.drafted += k;
+                record_spec_accept(&st, vsum.n_accepted, pld_src, false);
+                st.passes++;
+
+                int n_before = n_out;
+                bool term = false;
+                for (int j = 0; j < vsum.n_committed && n_out < gp.max_new; j++) {
+                    int32_t ctok = committed[j].token_id;
+                    out[n_out++] = ctok;
+                    if (tripi_tok_is_eos(eng->tok, ctok)) ext.grammar_hit_eos = true;
+                    if (emit_token_ex(&ec, eng->tok, ctok, committed[j].has_logprobs ? &committed[j] : NULL)) {
+                        term = true;
+                        break;
+                    }
+                }
+                pos += vsum.n_committed;
+                cur = vsum.correction_token;
+                double dt_ms = (tripi_eng_now_sec() - t_pass0) * 1e3;
+                ph_verify_ms += dt_ms;
+                record_pass(&ec, dt_ms, (double)(n_out - n_before));
+                if (term) {
+                    snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
+                    break;
+                }
+                if (yield_fn && ec.sdec->pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
+                    yield_fn(yield_user)) {
+                    snprintf(st.finish_reason, sizeof(st.finish_reason), "yield");
+                    break;
+                }
+            }
+            free(h_ver);
+            free(l_ver);
+        }
     } else if (!stopped) {
         /* Standard M=1 autoregressive loop routed via E3 pre-candidate-discard head decision */
         TriPiCanonSampler cs_dec;
@@ -3622,7 +4337,7 @@ static int generate_embeds_handoff_impl(
             if (dec_dec.route == TRIPI_HEAD_ROUTE_ARGMAX) {
                 gen_rc = tripi_engine_step_ex(eng, cur, pos, eng->h_buf, &nt);
                 if (gen_rc == 0) {
-                    gen_rc = sample_from_h_ex(eng, eng->h_buf, nt, &gp, opts, &dec_dec, &rng,
+                    gen_rc = sample_from_h_ex(eng, eng->h_buf, nt, &gp, opts, &dec_dec, &ext, &rng,
                                               out, n_out, &next_tok, &step_sres);
                 }
             } else if (g4_fused_tk) {
@@ -3650,7 +4365,7 @@ static int generate_embeds_handoff_impl(
             } else {
                 gen_rc = tripi_engine_body_step_ex(eng, cur, pos, eng->h_buf);
                 if (gen_rc == 0) {
-                    gen_rc = sample_from_h_ex(eng, eng->h_buf, -1, &gp, opts, &dec_dec, &rng,
+                    gen_rc = sample_from_h_ex(eng, eng->h_buf, -1, &gp, opts, &dec_dec, &ext, &rng,
                                               out, n_out, &next_tok, &step_sres);
                 }
             }
@@ -3671,7 +4386,16 @@ static int generate_embeds_handoff_impl(
             plain_fb_steps++;
             plain_fb_ms += dt_plain_ms;
             record_pass(&ec, dt_plain_ms, 1.0);
-            if (emit_token_ex(&ec, eng->tok, cur, step_sres.has_logprobs ? &step_sres : NULL)) {
+            bool term = emit_token_ex(&ec, eng->tok, cur, step_sres.has_logprobs ? &step_sres : NULL);
+            if (!ec.stopped_by_str && !ec.stop_err) {
+                if (gen_ext_commit_token(&ext, eng->tok, cur) != 0) {
+                    gen_rc = TRIPI_OPS_ERR_BACKEND;
+                    eng->last_error = gen_rc;
+                    snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
+                    break;
+                }
+            }
+            if (term) {
                 snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
                 break;
             }
@@ -3685,6 +4409,21 @@ static int generate_embeds_handoff_impl(
             tripi_head_select_engine_record_fallback_cost(eng, plain_fb_steps, plain_fb_ms);
         }
     }
+
+    /* E5 Grammar finalization: distinguish TRIPI_FINISH_GRAMMAR_INCOMPLETE ("incomplete")
+     * on max_tokens/context exhaustion from completed accepting EOS ("stop"). */
+    if (gen_rc == 0 && ext.has_grammar && ext.gstate && !ec.cancelled) {
+        if (strcmp(st.finish_reason, "length") == 0) {
+            if (tripi_grammar_state_finish(ext.gstate, ext.grammar_hit_eos) == TRIPI_GRAMMAR_INCOMPLETE) {
+                snprintf(st.finish_reason, sizeof(st.finish_reason), "%s", TRIPI_FINISH_GRAMMAR_INCOMPLETE);
+            }
+        } else if (strcmp(st.finish_reason, "stop") == 0 && !ext.grammar_hit_eos) {
+            if (tripi_grammar_can_accept_eos && !tripi_grammar_can_accept_eos(ext.gstate)) {
+                snprintf(st.finish_reason, sizeof(st.finish_reason), "%s", TRIPI_FINISH_GRAMMAR_INCOMPLETE);
+            }
+        }
+    }
+    gen_ext_destroy(&ext);
 
     if (pld_pinned) tripi_pld_end_request(eng->pld);
     free(e3_g_last);

@@ -27,6 +27,7 @@
 #include "tripi_ideogram4.h"
 #include "tripi_detect.h"
 #include "tripi_engine_c.h"
+#include "tripi_gen_compat.h"
 #include "tripi_lora.h"
 #include "tripi_v2.h"
 #include "tripi_gguf.h"
@@ -284,7 +285,8 @@ static void print_usage(const char *prog) {
         "  --prompt-file <path>       Read prompt text from file\n"
         "  --chat                     Wrap prompt using model chat template\n"
         "  --system <text>            Optional system message (with --chat)\n"
-        "  --template <name>          Override chat template (chatml, qwen35, qwen4, gemma4, gemma, llama3, ernie4_5, lfm3, flung, zaya1, harmony, muse-glimmer, pixellm, plain)\n"
+        "  --template <name>          Override chat template (jinja, chatml, qwen35, qwen4, gemma4, gemma, llama3, ernie4_5, lfm3, flung, zaya1, harmony, muse-glimmer, pixellm, plain)\n"
+        "  --jinja                    [deprecated] Preserve built-in template with deprecation notice (use --template jinja)\n"
         "  --tool-parser <mode>       Output tool parser (auto, qwen35_xml, qwen4_json, qwen4_xml, chatml_json, glimmer_atem, none)\n"
         "  --thinking                 Enable thinking mode in chat template\n"
         "  --add-bos <auto|0|1>       BOS insertion override (default: auto)\n"
@@ -298,8 +300,20 @@ static void print_usage(const char *prog) {
         "  --presence-penalty <f>     Additive presence penalty in [-2.0, 2.0] (default: 0.0)\n"
         "  --frequency-penalty <f>    Additive frequency penalty in [-2.0, 2.0] (default: 0.0)\n"
         "  --penalty-window <n>       Recent token window for penalties (0 = default 64)\n"
+        "  --dry-multiplier <f>       DRY n-gram repetition multiplier >= 0.0 (default: 0.0 = off)\n"
+        "  --dry-base <f>             DRY exponential base (0 = default 1.75, or >= 1.0)\n"
+        "  --dry-allowed-length <n>   DRY allowed repeat length (0 = default 2)\n"
+        "  --xtc-threshold <f>        XTC probability threshold in (0.0, 0.5] (default: 0.1 when active)\n"
+        "  --xtc-probability <f>      XTC activation probability in [0.0, 1.0] (default: 0.0 = off)\n"
+        "  --mirostat <0|2>           Mirostat sampler mode (0 = off, 2 = Mirostat v2)\n"
+        "  --mirostat-tau <f>         Mirostat v2 target surprise tau (enables Mirostat v2 if > 0)\n"
+        "  --mirostat-eta <f>         Mirostat v2 learning rate eta (enables Mirostat v2 if > 0)\n"
         "  --logit-bias <id>:<val>    Additive logit bias in [-100, 100] (repeatable, up to 300 unique IDs)\n"
         "  --logprobs <n>             Enable exact log-probability reporting with n top alternatives (0..20)\n"
+        "  --json-schema <path|json>  Strict JSON Schema constrained decoding (file path or inline JSON object)\n"
+        "  --grammar <path|gbnf>      Strict GBNF grammar constrained decoding (file path or inline GBNF)\n"
+        "  --regex <pattern>          Strict anchored regular expression constrained decoding\n"
+        "  --spec-prefill-policy <m>  Speculative prefill policy: off | auto | adaptive (default: auto)\n"
         "  --seed <u64>               PRNG seed (default: 42)\n"
         "  --mtp                      Explicitly enable MTP (built-in MTP defaults to auto)\n"
         "  --mtp-k <n>                MTP draft length (default: 3)\n"
@@ -507,6 +521,16 @@ int main(int argc, char **argv) {
     int  vis_size       = 0;
     bool use_chat       = false;
     bool enable_think   = false;
+    bool legacy_jinja_flag = false;
+    bool xtc_threshold_set = false;
+    bool mirostat_mode_set = false;
+    bool mirostat_tau_set  = false;
+    bool mirostat_eta_set  = false;
+    bool explicit_mtp_on   = false;
+    bool explicit_pld_on   = false;
+    bool explicit_drafter_on = false;
+    bool explicit_eagle3_on  = false;
+    TriPiSpecPrefillPolicyMode spec_prefill_policy = TRIPI_SPEC_PREFILL_POLICY_AUTO;
     bool do_inspect     = false;
     bool do_bench       = false;
     bool do_ids_json    = false;
@@ -527,6 +551,7 @@ int main(int argc, char **argv) {
             cfg.drafter_path = argv[++i];
             gp.use_drafter = true;
             gp.drafter_policy = TRIPI_POLICY_ON;
+            explicit_drafter_on = true;
         } else if (strcmp(a, "--drafter-k") == 0 && i + 1 < argc) {
             gp.drafter_k = atoi(argv[++i]);
         } else if (strcmp(a, "--drafter-vocab") == 0 && i + 1 < argc) {
@@ -641,6 +666,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(a, "--no-spec") == 0) {
             gp.use_mtp = gp.use_pld = gp.use_eagle3 = gp.use_drafter = gp.use_zaya_sf = false;
             gp.mtp_policy = gp.pld_policy = gp.eagle3_policy = gp.drafter_policy = gp.zaya_sf_policy = TRIPI_POLICY_OFF;
+            explicit_mtp_on = explicit_pld_on = explicit_drafter_on = explicit_eagle3_on = false;
             req_opts.spec_disable_all = TRIPI_OPT_TRI_ON;
         } else if (strcmp(a, "--npu-force") == 0) {
             cfg.npu_policy = TRIPI_POLICY_ON;
@@ -676,6 +702,8 @@ int main(int argc, char **argv) {
             system_prompt = argv[++i];
         } else if (strcmp(a, "--template") == 0 && i + 1 < argc) {
             tmpl_override = argv[++i];
+        } else if (strcmp(a, "--jinja") == 0) {
+            legacy_jinja_flag = true;
         } else if (strcmp(a, "--tool-parser") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "error: --tool-parser requires a mode argument\n");
@@ -721,7 +749,8 @@ int main(int argc, char **argv) {
                 tripi_req_opts_destroy(&req_opts);
                 return 2;
             }
-            req_opts.typical_p = v;
+            /* Normalize 1.0 -> 0.0 (off) for canonical equality with OpenAI/Ollama */
+            req_opts.typical_p = (v < 1.0f) ? v : 0.0f;
         } else if (strcmp(a, "--repeat-penalty") == 0 && i + 1 < argc) {
             gp.repeat_penalty = strtof(argv[++i], NULL);
         } else if (strcmp(a, "--presence-penalty") == 0) {
@@ -750,6 +779,176 @@ int main(int argc, char **argv) {
                 return 2;
             }
             req_opts.penalty_window = w;
+        } else if (strcmp(a, "--dry-multiplier") == 0) {
+            float v = 0.0f;
+            if (i + 1 >= argc || !cli_parse_float_strict(argv[++i], &v) || v < 0.0f) {
+                fprintf(stderr, "error: --dry-multiplier requires a finite float >= 0.0\n");
+                tripi_req_opts_destroy(&req_opts);
+                return 2;
+            }
+            req_opts.dry_multiplier = v;
+        } else if (strcmp(a, "--dry-base") == 0) {
+            float v = 0.0f;
+            if (i + 1 >= argc || !cli_parse_float_strict(argv[++i], &v) ||
+                v < 0.0f || (v > 0.0f && v < 1.0f)) {
+                fprintf(stderr, "error: --dry-base requires 0 (default) or a finite float >= 1.0\n");
+                tripi_req_opts_destroy(&req_opts);
+                return 2;
+            }
+            req_opts.dry_base = v;
+        } else if (strcmp(a, "--dry-allowed-length") == 0) {
+            int32_t al = 0;
+            if (i + 1 >= argc || !cli_parse_i32_strict(argv[++i], &al) || al < 0 || al > 100000) {
+                fprintf(stderr, "error: --dry-allowed-length requires an integer in [0, 100000]\n");
+                tripi_req_opts_destroy(&req_opts);
+                return 2;
+            }
+            req_opts.dry_allowed_length = al;
+        } else if (strcmp(a, "--xtc-threshold") == 0) {
+            float v = 0.0f;
+            if (i + 1 >= argc || !cli_parse_float_strict(argv[++i], &v) || v < 0.0f || v > 0.5f) {
+                fprintf(stderr, "error: --xtc-threshold requires a finite float in [0.0, 0.5]\n");
+                tripi_req_opts_destroy(&req_opts);
+                return 2;
+            }
+            req_opts.xtc_threshold = v;
+            xtc_threshold_set = true;
+        } else if (strcmp(a, "--xtc-probability") == 0) {
+            float v = 0.0f;
+            if (i + 1 >= argc || !cli_parse_float_strict(argv[++i], &v) || v < 0.0f || v > 1.0f) {
+                fprintf(stderr, "error: --xtc-probability requires a finite float in [0.0, 1.0]\n");
+                tripi_req_opts_destroy(&req_opts);
+                return 2;
+            }
+            req_opts.xtc_probability = v;
+        } else if (strcmp(a, "--mirostat") == 0) {
+            int32_t mv = 0;
+            if (i + 1 >= argc || !cli_parse_i32_strict(argv[++i], &mv) || (mv != 0 && mv != 2)) {
+                fprintf(stderr, "error: --mirostat requires 0 (off) or 2 (Mirostat v2)\n");
+                tripi_req_opts_destroy(&req_opts);
+                return 2;
+            }
+            req_opts.mirostat_mode = mv;
+            mirostat_mode_set = true;
+        } else if (strcmp(a, "--mirostat-tau") == 0) {
+            float v = 0.0f;
+            if (i + 1 >= argc || !cli_parse_float_strict(argv[++i], &v) || v < 0.0f) {
+                fprintf(stderr, "error: --mirostat-tau requires a finite float >= 0.0\n");
+                tripi_req_opts_destroy(&req_opts);
+                return 2;
+            }
+            req_opts.mirostat_tau = v;
+            mirostat_tau_set = true;
+        } else if (strcmp(a, "--mirostat-eta") == 0) {
+            float v = 0.0f;
+            if (i + 1 >= argc || !cli_parse_float_strict(argv[++i], &v) || v < 0.0f) {
+                fprintf(stderr, "error: --mirostat-eta requires a finite float >= 0.0\n");
+                tripi_req_opts_destroy(&req_opts);
+                return 2;
+            }
+            req_opts.mirostat_eta = v;
+            mirostat_eta_set = true;
+        } else if (strcmp(a, "--json-schema") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --json-schema requires a file path or inline JSON schema\n");
+                tripi_req_opts_destroy(&req_opts);
+                return 2;
+            }
+            if (req_opts.constraint_kind != TRIPI_CONSTRAINT_NONE) {
+                fprintf(stderr, "error: --json-schema, --grammar, and --regex are mutually exclusive\n");
+                tripi_req_opts_destroy(&req_opts);
+                return 2;
+            }
+            const char *arg = argv[++i];
+            const char *p = arg;
+            while (*p && isspace((unsigned char)*p)) p++;
+            char *file_buf = NULL;
+            const char *spec = NULL;
+            size_t spec_len = 0u;
+            if (*p == '{') {
+                spec = arg;
+                spec_len = strlen(arg);
+            } else {
+                file_buf = read_entire_file(arg, &spec_len);
+                if (!file_buf || spec_len == 0u) {
+                    fprintf(stderr, "error: --json-schema: cannot read schema file '%s'\n", arg);
+                    free(file_buf);
+                    tripi_req_opts_destroy(&req_opts);
+                    return 2;
+                }
+                spec = file_buf;
+            }
+            if (tripi_req_opts_set_constraint(&req_opts, TRIPI_CONSTRAINT_JSON_SCHEMA,
+                                              spec, spec_len, true) != 0) {
+                fprintf(stderr, "error: failed to attach --json-schema constraint (empty or exceeds limit)\n");
+                free(file_buf);
+                tripi_req_opts_destroy(&req_opts);
+                return 2;
+            }
+            free(file_buf);
+        } else if (strcmp(a, "--grammar") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --grammar requires a file path or inline GBNF grammar\n");
+                tripi_req_opts_destroy(&req_opts);
+                return 2;
+            }
+            if (req_opts.constraint_kind != TRIPI_CONSTRAINT_NONE) {
+                fprintf(stderr, "error: --json-schema, --grammar, and --regex are mutually exclusive\n");
+                tripi_req_opts_destroy(&req_opts);
+                return 2;
+            }
+            const char *arg = argv[++i];
+            char *file_buf = NULL;
+            const char *spec = NULL;
+            size_t spec_len = 0u;
+            if (strstr(arg, "::=") != NULL) {
+                spec = arg;
+                spec_len = strlen(arg);
+            } else {
+                file_buf = read_entire_file(arg, &spec_len);
+                if (!file_buf || spec_len == 0u) {
+                    fprintf(stderr, "error: --grammar: cannot read grammar file '%s'\n", arg);
+                    free(file_buf);
+                    tripi_req_opts_destroy(&req_opts);
+                    return 2;
+                }
+                spec = file_buf;
+            }
+            if (tripi_req_opts_set_constraint(&req_opts, TRIPI_CONSTRAINT_GBNF,
+                                              spec, spec_len, true) != 0) {
+                fprintf(stderr, "error: failed to attach --grammar constraint (empty or exceeds limit)\n");
+                free(file_buf);
+                tripi_req_opts_destroy(&req_opts);
+                return 2;
+            }
+            free(file_buf);
+        } else if (strcmp(a, "--regex") == 0) {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                fprintf(stderr, "error: --regex requires a non-empty regular expression pattern\n");
+                tripi_req_opts_destroy(&req_opts);
+                return 2;
+            }
+            if (req_opts.constraint_kind != TRIPI_CONSTRAINT_NONE) {
+                fprintf(stderr, "error: --json-schema, --grammar, and --regex are mutually exclusive\n");
+                tripi_req_opts_destroy(&req_opts);
+                return 2;
+            }
+            const char *arg = argv[++i];
+            if (tripi_req_opts_set_constraint(&req_opts, TRIPI_CONSTRAINT_REGEX,
+                                              arg, strlen(arg), true) != 0) {
+                fprintf(stderr, "error: failed to attach --regex constraint (exceeds limit)\n");
+                tripi_req_opts_destroy(&req_opts);
+                return 2;
+            }
+        } else if (strcmp(a, "--spec-prefill-policy") == 0) {
+            if (i + 1 >= argc ||
+                tripi_gen_compat_parse_spec_prefill_policy(
+                    argv[++i], &spec_prefill_policy, &req_opts.spec_prefill_mode) != 0) {
+                fprintf(stderr, "error: --spec-prefill-policy requires off, auto, or adaptive\n");
+                tripi_req_opts_destroy(&req_opts);
+                return 2;
+            }
+            (void)spec_prefill_policy;
         } else if (strcmp(a, "--logit-bias") == 0) {
             int32_t tid = -1;
             float bias = 0.0f;
@@ -837,15 +1036,19 @@ int main(int argc, char **argv) {
         } else if (strcmp(a, "--mtp") == 0) {
             gp.use_mtp = true;
             gp.mtp_policy = TRIPI_POLICY_ON;
+            explicit_mtp_on = true;
         } else if (strcmp(a, "--mtp-k") == 0 && i + 1 < argc) {
             gp.mtp_k = atoi(argv[++i]);
         } else if (strcmp(a, "--pld") == 0) {
             gp.use_pld = true;
             gp.pld_policy = TRIPI_POLICY_ON;
+            explicit_pld_on = true;
         } else if (strcmp(a, "--pld-k") == 0 && i + 1 < argc) {
             gp.pld_k = atoi(argv[++i]);
         } else if (strcmp(a, "--eagle3-spec") == 0) {
             gp.use_eagle3 = true;
+            gp.eagle3_policy = TRIPI_POLICY_ON;
+            explicit_eagle3_on = true;
         } else if (strcmp(a, "--eagle3-k") == 0 && i + 1 < argc) {
             gp.eagle3_k = atoi(argv[++i]);
         } else if (strcmp(a, "--draft-vocab") == 0 && i + 1 < argc) {
@@ -876,6 +1079,30 @@ int main(int argc, char **argv) {
             tripi_req_opts_destroy(&req_opts);
             return 2;
         }
+    }
+
+    if (req_opts.xtc_probability > 0.0f) {
+        if (!xtc_threshold_set) {
+            req_opts.xtc_threshold = 0.1f;
+        } else if (req_opts.xtc_threshold <= 0.0f) {
+            fprintf(stderr, "error: --xtc-threshold must be in (0.0, 0.5] when --xtc-probability > 0\n");
+            tripi_req_opts_destroy(&req_opts);
+            return 2;
+        }
+    }
+    if (!mirostat_mode_set &&
+        ((mirostat_tau_set && req_opts.mirostat_tau > 0.0f) ||
+         (mirostat_eta_set && req_opts.mirostat_eta > 0.0f))) {
+        req_opts.mirostat_mode = 2;
+    }
+    if (req_opts.mirostat_mode == 2) {
+        if (req_opts.mirostat_tau <= 0.0f) req_opts.mirostat_tau = 5.0f;
+        if (req_opts.mirostat_eta <= 0.0f) req_opts.mirostat_eta = 0.1f;
+    }
+    if (req_opts.xtc_probability > 0.0f && req_opts.mirostat_mode != 0) {
+        fprintf(stderr, "error: --xtc-probability and --mirostat-* are mutually exclusive\n");
+        tripi_req_opts_destroy(&req_opts);
+        return 2;
     }
 
     if (!cfg.gguf_path) {
@@ -1223,7 +1450,8 @@ int main(int argc, char **argv) {
 
     TriPiPromptModelCtx mctx;
     tripi_prompt_model_ctx_from_engine(eng, mm, cfg.gguf_path, tmpl_override, tool_parser, &mctx);
-    mctx.default_add_bos = add_bos;
+    mctx.default_add_bos   = add_bos;
+    mctx.legacy_jinja_flag = legacy_jinja_flag;
 
     TriPiPromptRequest preq;
     tripi_prompt_req_init_default(&preq, TRIPI_PROMPT_CLIENT_CLI);
@@ -1235,6 +1463,7 @@ int main(int argc, char **argv) {
     preq.system_prompt        = jmsgs_mm ? NULL : system_prompt;
     preq.system_prompt_len    = (!jmsgs_mm && system_prompt) ? strlen(system_prompt) : 0u;
     preq.template_override    = tmpl_override;
+    preq.legacy_jinja_flag    = legacy_jinja_flag;
     preq.enable_thinking      = enable_think;
     preq.enable_thinking_explicit = true;
     preq.add_bos              = add_bos;
@@ -1270,6 +1499,12 @@ int main(int argc, char **argv) {
         free(prompt_owned);
         tripi_engine_destroy(eng);
         return 1;
+    }
+    if (prep.jinja_deprecation_notice && prep.jinja_notice[0]) {
+        fprintf(stderr, "[tripi-cli] %s\n", prep.jinja_notice);
+    } else if (legacy_jinja_flag && !preq.is_chat) {
+        fprintf(stderr,
+                "[tripi-cli] warning: --jinja is deprecated; use --chat --template jinja to opt into embedded Jinja2 rendering\n");
     }
     if (!quiet && prep.recall_injected && prep.recall_sources_csv[0]) {
         fprintf(stderr, "[tripi-cli] recall sources: %s\n", prep.recall_sources_csv);
@@ -1311,9 +1546,16 @@ int main(int argc, char **argv) {
         tripi_engine_destroy(eng);
         return 2;
     }
-    char opt_err[256] = {0};
-    if (tripi_req_opts_validate(&req_opts, info.vocab, opt_err, sizeof(opt_err)) != 0) {
-        fprintf(stderr, "error: invalid request options: %s\n", opt_err[0] ? opt_err : "validation failed");
+    TriPiGenCompatError cerr;
+    memset(&cerr, 0, sizeof(cerr));
+    if (tripi_gen_compat_validate_request(&info, &gp, &req_opts,
+                                          explicit_mtp_on, explicit_pld_on,
+                                          explicit_drafter_on, explicit_eagle3_on,
+                                          gp.stop_strings, gp.n_stop_strings,
+                                          NULL, &cerr) != 0) {
+        fprintf(stderr, "error: invalid request option (%s): %s\n",
+                cerr.param[0] ? cerr.param : "request",
+                cerr.message[0] ? cerr.message : "validation failed");
         tripi_req_opts_destroy(&req_opts);
         tripi_prompt_prepared_free(&prep);
         tripi_mm_close(mm);
