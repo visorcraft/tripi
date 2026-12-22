@@ -2,7 +2,7 @@
 # scripts/ci_host_suites.sh - Authoritative portable host verification manifest for TriPi.
 #
 # Executes and reports separately every entry from the AGENTS.md host verification manifest:
-#   - 40 Make host sanitizer/TSan/script/fuzz-corpus targets (21 baseline + 7 Wave 1 + 5 Wave 2 + 7 Wave 3)
+#   - 47 Make host sanitizer/TSan/script/fuzz-corpus/packaging targets (21 baseline + 7 W1 + 5 W2 + 7 W3 + 7 W4)
 #   -  3 Section 9 model programs from tests/host/run_section9_models.sh (individually)
 #   -  1 standalone decode-acceleration ASan+UBSan+LSan build (test_decode_accel_unit)
 #   -  5 script dry runs (agent gauntlet, recall-eval, recall-eval-matrix, PanVK Split-K probe, Gemma-4 spec prefill probe)
@@ -112,7 +112,7 @@ MAKE_MANIFEST = [
     ("test-gauntlet-unit",             "none (shell/python3)"),
     ("test-recall-mcp-unit",           "none (shell/python3)"),
     ("test-lfm3-vl-unit",              "ASan+UBSan+LSan"),
-    ("test-mkkv-unit",                 "ASan+UBSan+LSan"),
+    ("test-mkkv-unit",                 "ASan+UBSan+LSan, TSan"),
     ("test-sampler-golden",            "ASan+UBSan+LSan"),
     ("test-api-transcript-goldens",    "ASan+UBSan+LSan"),
     ("test-eval-harness-unit",         "none (shell/python3)"),
@@ -131,6 +131,13 @@ MAKE_MANIFEST = [
     ("test-head-select-unit",          "ASan+UBSan+LSan, TSan"),
     ("test-model-leases-unit",         "ASan+UBSan+LSan, TSan"),
     ("test-spec-prefill-unit",         "ASan+UBSan+LSan"),
+    ("test-recall-arbiter-unit",       "ASan+UBSan+LSan, TSan"),
+    ("test-sampler-controls-unit",     "ASan+UBSan+LSan"),
+    ("test-sched-fairness-unit",       "ASan+UBSan+LSan, TSan"),
+    ("test-embed-static-unit",         "ASan+UBSan+LSan, TSan"),
+    ("test-recall-isolation-unit",     "ASan+UBSan+LSan, TSan"),
+    ("test-prefix-index-unit",         "ASan+UBSan+LSan, TSan, multi-process fork()"),
+    ("test-packaging-unit",            "pkg-config + CMake dual-prefix, .deb/.tar.gz, systemd safety"),
 ]
 
 # Authoritative 3 Section 9 model programs from tests/host/run_section9_models.sh (reported separately)

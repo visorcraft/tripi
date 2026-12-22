@@ -25,9 +25,9 @@ make ci-host
 bash scripts/ci_host_suites.sh
 ```
 
-`scripts/ci_host_suites.sh` verifies `VERSION` / `csrc/tripi_version.h` sync, explicit `csrc/exports/libtripi_engine.map` hygiene, bidirectional manifest completeness against `Makefile` and `tests/host/run_section9_models.sh`, and `TRIPI_MODELS_DIR=/nonexistent` locality (strictly local to `anima_dit_unit` in `Makefile`'s `sanitize` target, never exported globally). It runs and reports all **49 manifest entries** separately with sanitizer mode tracking and unexpected-skip detection:
+`scripts/ci_host_suites.sh` verifies `VERSION` / `csrc/tripi_version.h` sync, explicit `csrc/exports/libtripi_engine.map` hygiene, bidirectional manifest completeness against `Makefile` and `tests/host/run_section9_models.sh`, and `TRIPI_MODELS_DIR=/nonexistent` locality (strictly local to `anima_dit_unit` in `Makefile`'s `sanitize` target, never exported globally). It runs and reports all **56 manifest entries** separately with sanitizer mode tracking and unexpected-skip detection:
 
-### 2.1 Make Host Targets (40 Entries)
+### 2.1 Make Host Targets (47 Entries)
 
 | # | Make Target | Sanitizer / Verification Mode |
 |---:|---|---|
@@ -52,7 +52,7 @@ bash scripts/ci_host_suites.sh
 | 19 | `test-gauntlet-unit` | Shell / Python 3 mock HTTP + CLI harness |
 | 20 | `test-recall-mcp-unit` | Shell / Python 3 stdio JSON-RPC MCP harness |
 | 21 | `test-lfm3-vl-unit` | ASan + UBSan + LSan |
-| 22 | `test-mkkv-unit` | ASan + UBSan + LSan |
+| 22 | `test-mkkv-unit` | ASan + UBSan + LSan, TSan (MKKV v1/v2 wire, trusted provenance, secondary index, ref-counted drain) |
 | 23 | `test-sampler-golden` | ASan + UBSan + LSan (137 pointer-free sampler goldens from unchanged `tripi_sampler.c`) |
 | 24 | `test-api-transcript-goldens` | ASan + UBSan + LSan (CLI/OpenAI/Ollama transcript goldens) |
 | 25 | `test-eval-harness-unit` | Shell / Python 3 (`scripts/eval/ref_eval.py` & `board_eval_driver.py`) |
@@ -71,30 +71,37 @@ bash scripts/ci_host_suites.sh
 | 38 | `test-head-select-unit` | ASan + UBSan + LSan, TSan (family-by-phase head routing, capability-first spec gate, Gemma-4 cache identity, PixelLM 257-way) |
 | 39 | `test-model-leases-unit` | ASan + UBSan + LSan, TSan (generation-checked leases, RAM/device admission, LRU/TTL eviction, reload/shutdown stress) |
 | 40 | `test-spec-prefill-unit` | ASan + UBSan + LSan (Gemma-4 speculative prefill cost attribution, break-even policy, drafter reuse safety) |
+| 41 | `test-recall-arbiter-unit` | ASan + UBSan + LSan, TSan (R1 cost-aware recall arbiter, visible-window overlap, 4-tier EWMA utility, H3 metrics) |
+| 42 | `test-sampler-controls-unit` | ASan + UBSan + LSan (E4 repeat/bias/presence/frequency/`min_p`/`typical_p`/`top_p` 10k float64 parity, exact logprobs) |
+| 43 | `test-sched-fairness-unit` | ASan + UBSan + LSan, TSan (S1 centralized admission, tenant fairness/aging, independent monotonic expiry timer) |
+| 44 | `test-embed-static-unit` | ASan + UBSan + LSan, TSan (V1 checked static embeddings across 13 GGML types, explicit role, zero silent hash fallback) |
+| 45 | `test-recall-isolation-unit` | ASan + UBSan + LSan, TSan (R2 partitioned tenant/conversation stores, `ep::` guard, PLD privacy scrub) |
+| 46 | `test-prefix-index-unit` | ASan + UBSan + LSan, TSan, multi-process `fork()` (R7 cross-process longest-prefix `.tpx2` index, leases & quotas) |
+| 47 | `test-packaging-unit` | Dual-prefix `pkg-config` + CMake consumer, install/uninstall symmetry, `.deb`/`.tar.gz`, systemd board safety |
 
 ### 2.2 Section 9 Model Host Programs (3 Separate Entries from `tests/host/run_section9_models.sh`)
 
 | # | Entry | Sanitizer Mode |
 |---:|---|---|
-| 41 | `section9:test_bonsai2_vision` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
-| 42 | `section9:test_nemotron_cascade3` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
-| 43 | `section9:test_ideogram4` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
+| 48 | `section9:test_bonsai2_vision` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
+| 49 | `section9:test_nemotron_cascade3` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
+| 50 | `section9:test_ideogram4` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
 
 ### 2.3 Standalone Decode-Acceleration Sanitizer Build (1 Entry)
 
 | # | Entry | Sanitizer Mode |
 |---:|---|---|
-| 44 | `standalone:test_decode_accel_unit` | ASan + UBSan + LSan (`tests/host/test_decode_accel_unit.c` + `csrc/tripi_sampler.c`) |
+| 51 | `standalone:test_decode_accel_unit` | ASan + UBSan + LSan (`tests/host/test_decode_accel_unit.c` + `csrc/tripi_sampler.c`) |
 
 ### 2.4 Script Dry Runs (5 Separate Entries)
 
 | # | Entry | Command |
 |---:|---|---|
-| 45 | `dry-run:agent-gauntlet` | `bash scripts/run_agent_gauntlet.sh --dry-run` |
-| 46 | `dry-run:agent-gauntlet-recall-eval` | `bash scripts/run_agent_gauntlet.sh --recall-eval --dry-run` |
-| 47 | `dry-run:agent-gauntlet-recall-eval-matrix` | `bash scripts/run_agent_gauntlet.sh --recall-eval-matrix --dry-run` |
-| 48 | `dry-run:panvk-splitk-probe` | `bash scripts/run_panvk_splitk_probe.sh --dry-run` |
-| 49 | `dry-run:gemma4-spec-prefill-probe` | `bash scripts/run_gemma4_spec_prefill_probe.sh --dry-run` |
+| 52 | `dry-run:agent-gauntlet` | `bash scripts/run_agent_gauntlet.sh --dry-run` |
+| 53 | `dry-run:agent-gauntlet-recall-eval` | `bash scripts/run_agent_gauntlet.sh --recall-eval --dry-run` |
+| 54 | `dry-run:agent-gauntlet-recall-eval-matrix` | `bash scripts/run_agent_gauntlet.sh --recall-eval-matrix --dry-run` |
+| 55 | `dry-run:panvk-splitk-probe` | `bash scripts/run_panvk_splitk_probe.sh --dry-run` |
+| 56 | `dry-run:gemma4-spec-prefill-probe` | `bash scripts/run_gemma4_spec_prefill_probe.sh --dry-run` |
 
 ### 2.5 CI Gate Negative & Safety Self-Tests
 
@@ -251,7 +258,7 @@ hardware_gate_record:
       command: "bash scripts/ci_host_suites.sh --require-uring"
       status: PENDING # PENDING | FAILED | MEASURED
       passed: null
-      total: 49
+      total: 56
   untested_paths:
     - "<explicitly enumerate any models/devices/features not exercised>"
   notes: "<link to logs or paired-ab artifacts; confirm ./scripts/perf_mode.sh off restored>"

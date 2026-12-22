@@ -11,8 +11,11 @@ PREFIX     ?= /usr/local
 DESTDIR    ?=
 BINDIR     := $(PREFIX)/bin
 LIBDIR     := $(PREFIX)/lib
-DATADIR    := $(PREFIX)/share/tripi
-INCLUDEDIR := $(PREFIX)/include/tripi
+DATADIR      := $(PREFIX)/share/tripi
+INCLUDEDIR   := $(PREFIX)/include/tripi
+PKGCONFIGDIR := $(LIBDIR)/pkgconfig
+CMAKEDIR     := $(LIBDIR)/cmake/TriPi
+PC_PREFIX    ?= $${pcfiledir}/../..
 
 HAS_URING     := $(shell test -f /usr/include/liburing.h && echo 1 || echo 0)
 URING_CFLAGS  := $(if $(filter 1,$(HAS_URING)),-DTRIPI_HAS_LIBURING,)
@@ -139,7 +142,7 @@ PUB_HDRS := csrc/tripi_version.h csrc/tripi_engine_abi.h csrc/tripi_v2.h csrc/tr
             csrc/tripi_vpu.h
 
 .PHONY: all clean check-version test strict-test bench sanitize install uninstall \
-        ci-host ci-crosscheck test-ci-gates fuzz fuzz-smoke wheel \
+        ci-host ci-crosscheck test-ci-gates fuzz fuzz-smoke wheel deb package \
         test-sched-unit test-registry-unit test-abi-smoke test-abi-compat \
         test-multi-instance test-npu-core-unit test-r8-unit test-tnpu-small-m \
         test-ollama-unit test-stream-policy-unit test-spec-econ-unit \
@@ -153,7 +156,11 @@ PUB_HDRS := csrc/tripi_version.h csrc/tripi_engine_abi.h csrc/tripi_v2.h csrc/tr
         test-model-catalog-unit test-hf-quantize-unit \
         test-prompt-unit test-auth-unit test-metrics-unit \
         test-server-lifecycle-unit test-head-select-unit \
-        test-model-leases-unit test-spec-prefill-unit
+        test-model-leases-unit test-spec-prefill-unit \
+        test-recall-arbiter-unit test-sampler-controls-unit \
+        test-sched-fairness-unit test-embed-static-unit \
+        test-recall-isolation-unit test-prefix-index-unit \
+        test-packaging-unit
 
 all: check-version $(SPVS) $(LIBS) $(BINS) $(BENCHES)
 
@@ -242,8 +249,8 @@ $(BUILD)/libtripi_engine.so.$(SOVERSION): $(ENGINE_PIC_OBJS) csrc/exports/libtri
 $(BUILD)/tripi-cli: $(OBJ)/tripi_cli.o $(OBJ)/tripi_prompt.o $(OBJ)/tripi_recall_plan.o $(BUILD)/libtripi_engine.so $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_npu.so | $(BUILD)
 	$(CC) $(CFLAGS) $(OBJ)/tripi_cli.o $(OBJ)/tripi_prompt.o $(OBJ)/tripi_recall_plan.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_engine -ltripi_v2 -ltripi_npu -ldl -lm -pthread -o $@
 
-$(BUILD)/tripi-server: $(OBJ)/tripi_server.o $(OBJ)/tripi_server_http.o $(OBJ)/tripi_server_lifecycle.o $(OBJ)/tripi_ollama.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_prompt.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_mkkv_cache.o $(OBJ)/tripi_auth.o $(OBJ)/tripi_metrics.o $(OBJ)/tripi_model_manager.o $(OBJ)/tripi_strict_cfg.o $(BUILD)/libtripi_engine.so $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_npu.so | $(BUILD)
-	$(CC) $(CFLAGS) $(OBJ)/tripi_server.o $(OBJ)/tripi_server_http.o $(OBJ)/tripi_server_lifecycle.o $(OBJ)/tripi_ollama.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_prompt.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_mkkv_cache.o $(OBJ)/tripi_auth.o $(OBJ)/tripi_metrics.o $(OBJ)/tripi_model_manager.o $(OBJ)/tripi_strict_cfg.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_engine -ltripi_v2 -ltripi_npu -ldl -lm -pthread -o $@
+$(BUILD)/tripi-server: $(OBJ)/tripi_server.o $(OBJ)/tripi_server_http.o $(OBJ)/tripi_server_lifecycle.o $(OBJ)/tripi_ollama.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_prompt.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_recall_arbiter.o $(OBJ)/tripi_embed_static.o $(OBJ)/tripi_prefix_index.o $(OBJ)/tripi_mkkv_cache.o $(OBJ)/tripi_auth.o $(OBJ)/tripi_metrics.o $(OBJ)/tripi_model_manager.o $(OBJ)/tripi_strict_cfg.o $(BUILD)/libtripi_engine.so $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_npu.so | $(BUILD)
+	$(CC) $(CFLAGS) $(OBJ)/tripi_server.o $(OBJ)/tripi_server_http.o $(OBJ)/tripi_server_lifecycle.o $(OBJ)/tripi_ollama.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_prompt.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_recall_arbiter.o $(OBJ)/tripi_embed_static.o $(OBJ)/tripi_prefix_index.o $(OBJ)/tripi_mkkv_cache.o $(OBJ)/tripi_auth.o $(OBJ)/tripi_metrics.o $(OBJ)/tripi_model_manager.o $(OBJ)/tripi_strict_cfg.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_engine -ltripi_v2 -ltripi_npu -ldl -lm -pthread -o $@
 
 $(BUILD)/tripi-index: $(OBJ)/tripi_index.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_backend_bind.o $(OBJ)/tripi_gguf.o $(OBJ)/tripi_hash.o $(OBJ)/tripi_json.o $(OBJ)/tripi_tokenizer.o $(OBJ)/tripi_pld.o $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_recall.so | $(BUILD)
 	$(CC) $(CFLAGS) $(OBJ)/tripi_index.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_backend_bind.o $(OBJ)/tripi_gguf.o $(OBJ)/tripi_hash.o $(OBJ)/tripi_json.o $(OBJ)/tripi_tokenizer.o $(OBJ)/tripi_pld.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_v2 -ldl -lm -pthread -o $@
@@ -260,11 +267,11 @@ $(BUILD)/tripi-build-tnpu: $(OBJ)/tripi_build_tnpu.o $(OBJ)/tripi_v3_asm.o $(OBJ
 $(BUILD)/tripi-quantize: $(OBJ)/tripi_quantize_tool.o $(OBJ)/tripi_hf_convert.o $(OBJ)/tripi_safetensors.o $(OBJ)/tripi_gguf.o $(OBJ)/tripi_hash.o $(OBJ)/tripi_json.o $(OBJ)/tripi_io.o | $(BUILD)
 	$(CC) $(CFLAGS) $(OBJ)/tripi_quantize_tool.o $(OBJ)/tripi_hf_convert.o $(OBJ)/tripi_safetensors.o $(OBJ)/tripi_gguf.o $(OBJ)/tripi_hash.o $(OBJ)/tripi_json.o $(OBJ)/tripi_io.o -lm -o $@
 
-$(BUILD)/tripi-bench: $(OBJ)/tripi_bench.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(BUILD)/libtripi_engine.so $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_npu.so | $(BUILD)
-	$(CC) $(CFLAGS) $(OBJ)/tripi_bench.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_engine -ltripi_v2 -ltripi_npu -ldl -lm -pthread -o $@
+$(BUILD)/tripi-bench: $(OBJ)/tripi_bench.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_prefix_index.o $(BUILD)/libtripi_engine.so $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_npu.so | $(BUILD)
+	$(CC) $(CFLAGS) $(OBJ)/tripi_bench.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_prefix_index.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_engine -ltripi_v2 -ltripi_npu -ldl -lm -pthread -o $@
 
-$(BUILD)/tripi-test: $(OBJ)/tripi_test.o $(TEST_OBJS) $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(PUREC_OBJS) $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_v4.so $(BUILD)/libtripi_npu.so $(BUILD)/libtripi_vpu.so | $(BUILD)
-	$(CC) $(CFLAGS) $(OBJ)/tripi_test.o $(TEST_OBJS) $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(PUREC_OBJS) -L$(BUILD) $(RPATH_FLAGS) -ltripi_v2 -ltripi_v4 -ltripi_npu -ltripi_vpu -ldl -lm -pthread -o $@
+$(BUILD)/tripi-test: $(OBJ)/tripi_test.o $(TEST_OBJS) $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_prefix_index.o $(PUREC_OBJS) $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_v4.so $(BUILD)/libtripi_npu.so $(BUILD)/libtripi_vpu.so | $(BUILD)
+	$(CC) $(CFLAGS) $(OBJ)/tripi_test.o $(TEST_OBJS) $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_prefix_index.o $(PUREC_OBJS) -L$(BUILD) $(RPATH_FLAGS) -ltripi_v2 -ltripi_v4 -ltripi_npu -ltripi_vpu -ldl -lm -pthread -o $@
 
 # ---- Microbenchmarks ----
 $(BUILD)/arch_bench: $(OBJ)/arch_bench.o $(SPVS) | $(BUILD)
@@ -322,7 +329,11 @@ test-mkkv-unit:
 	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -Icsrc \
 	  csrc/tripi_mkkv.c csrc/tripi_mkkv_cache.c csrc/tripi_hash.c csrc/tripi_pld.c tests/host/test_mkkv_unit.c -lm -pthread -o /tmp/tripi_test_mkkv_unit && \
 	  ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" UBSAN_OPTIONS="halt_on_error=1" /tmp/tripi_test_mkkv_unit && \
-	  rm -f /tmp/tripi_test_mkkv_unit
+	  rm -f /tmp/tripi_test_mkkv_unit && \
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=thread -Icsrc \
+	  csrc/tripi_mkkv.c csrc/tripi_mkkv_cache.c csrc/tripi_hash.c csrc/tripi_pld.c tests/host/test_mkkv_unit.c -lm -pthread -o /tmp/tripi_test_mkkv_tsan && \
+	  TSAN_OPTIONS="halt_on_error=1" /tmp/tripi_test_mkkv_tsan && \
+	  rm -f /tmp/tripi_test_mkkv_tsan
 
 test-sched-unit:
 	bash tests/host/run_sched_unit.sh
@@ -650,6 +661,109 @@ test-spec-prefill-unit:
 	  /tmp/tripi_test_spec_prefill_unit && \
 	  rm -f /tmp/tripi_test_spec_prefill_unit
 
+test-recall-arbiter-unit:
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+	  -fno-omit-frame-pointer -fsanitize=address,undefined -Icsrc \
+	  tests/host/test_recall_arbiter_unit.c csrc/tripi_recall_arbiter.c \
+	  csrc/tripi_recall_plan.c csrc/tripi_metrics.c csrc/tripi_json.c csrc/tripi_hash.c \
+	  -ldl -pthread -lm -o /tmp/tripi_test_recall_arbiter_asan && \
+	  ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
+	  /tmp/tripi_test_recall_arbiter_asan && rm -f /tmp/tripi_test_recall_arbiter_asan && \
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+	  -fno-omit-frame-pointer -fsanitize=thread -Icsrc \
+	  tests/host/test_recall_arbiter_unit.c csrc/tripi_recall_arbiter.c \
+	  csrc/tripi_recall_plan.c csrc/tripi_metrics.c csrc/tripi_json.c csrc/tripi_hash.c \
+	  -ldl -pthread -lm -o /tmp/tripi_test_recall_arbiter_tsan && \
+	  TSAN_OPTIONS="halt_on_error=1" /tmp/tripi_test_recall_arbiter_tsan && \
+	  rm -f /tmp/tripi_test_recall_arbiter_tsan
+
+test-sampler-controls-unit:
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function \
+	  -fno-omit-frame-pointer -fsanitize=address,undefined -Icsrc \
+	  tests/host/test_sampler_controls_unit.c csrc/tripi_sampler.c csrc/tripi_req_opts.c \
+	  csrc/tripi_head_select.c csrc/tripi_spec_prefill.c csrc/tripi_engine_c.c \
+	  csrc/tripi_generate.c csrc/tripi_stop_match.c csrc/tripi_config.c \
+	  csrc/tripi_hash.c csrc/tripi_pld.c csrc/tripi_registry.c \
+	  -ldl -lm -pthread -o /tmp/tripi_test_sampler_controls_unit && \
+	  ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
+	  /tmp/tripi_test_sampler_controls_unit tests/host/fixtures/sampler_goldens_v1.dat && \
+	  rm -f /tmp/tripi_test_sampler_controls_unit
+
+test-sched-fairness-unit:
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+	  -fno-omit-frame-pointer -fsanitize=address,undefined -Icsrc \
+	  tests/host/test_sched_fairness_unit.c csrc/tripi_scheduler.c \
+	  csrc/tripi_req_opts.c csrc/tripi_head_select.c csrc/tripi_spec_prefill.c \
+	  csrc/tripi_generate.c csrc/tripi_sampler.c csrc/tripi_stop_match.c \
+	  csrc/tripi_config.c csrc/tripi_hash.c csrc/tripi_pld.c \
+	  -lm -pthread -o /tmp/tripi_test_sched_fairness_asan && \
+	  ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
+	  /tmp/tripi_test_sched_fairness_asan && rm -f /tmp/tripi_test_sched_fairness_asan && \
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+	  -fno-omit-frame-pointer -fsanitize=thread -Icsrc \
+	  tests/host/test_sched_fairness_unit.c csrc/tripi_scheduler.c \
+	  csrc/tripi_req_opts.c csrc/tripi_head_select.c csrc/tripi_spec_prefill.c \
+	  csrc/tripi_generate.c csrc/tripi_sampler.c csrc/tripi_stop_match.c \
+	  csrc/tripi_config.c csrc/tripi_hash.c csrc/tripi_pld.c \
+	  -lm -pthread -o /tmp/tripi_test_sched_fairness_tsan && \
+	  TSAN_OPTIONS="halt_on_error=1" /tmp/tripi_test_sched_fairness_tsan && \
+	  rm -f /tmp/tripi_test_sched_fairness_tsan
+
+test-embed-static-unit:
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+	  -fno-omit-frame-pointer -fsanitize=address,undefined -Icsrc \
+	  tests/host/test_embed_static_unit.c \
+	  csrc/tripi_embed_static.c csrc/tripi_recall_plan.c \
+	  csrc/tripi_gguf.c csrc/tripi_tokenizer.c csrc/tripi_json.c csrc/tripi_hash.c \
+	  -ldl -lm -pthread -o /tmp/tripi_test_embed_static_asan && \
+	  ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
+	  /tmp/tripi_test_embed_static_asan && rm -f /tmp/tripi_test_embed_static_asan && \
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+	  -fno-omit-frame-pointer -fsanitize=thread -Icsrc \
+	  tests/host/test_embed_static_unit.c \
+	  csrc/tripi_embed_static.c csrc/tripi_recall_plan.c \
+	  csrc/tripi_gguf.c csrc/tripi_tokenizer.c csrc/tripi_json.c csrc/tripi_hash.c \
+	  -ldl -lm -pthread -o /tmp/tripi_test_embed_static_tsan && \
+	  TSAN_OPTIONS="halt_on_error=1" /tmp/tripi_test_embed_static_tsan && \
+	  rm -f /tmp/tripi_test_embed_static_tsan
+
+test-recall-isolation-unit:
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -rdynamic \
+	  -fno-omit-frame-pointer -fsanitize=address,undefined -Icsrc \
+	  tests/host/test_recall_isolation_unit.c \
+	  csrc/tripi_recall_plan.c csrc/tripi_recall.c csrc/tripi_pld.c \
+	  csrc/tripi_gguf.c csrc/tripi_tokenizer.c csrc/tripi_hash.c \
+	  -ldl -lm -pthread -o /tmp/tripi_test_recall_iso_asan && \
+	  ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
+	  /tmp/tripi_test_recall_iso_asan && rm -f /tmp/tripi_test_recall_iso_asan && \
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -rdynamic \
+	  -fno-omit-frame-pointer -fsanitize=thread -Icsrc \
+	  tests/host/test_recall_isolation_unit.c \
+	  csrc/tripi_recall_plan.c csrc/tripi_recall.c csrc/tripi_pld.c \
+	  csrc/tripi_gguf.c csrc/tripi_tokenizer.c csrc/tripi_hash.c \
+	  -ldl -lm -pthread -o /tmp/tripi_test_recall_iso_tsan && \
+	  TSAN_OPTIONS="halt_on_error=1" /tmp/tripi_test_recall_iso_tsan && \
+	  rm -f /tmp/tripi_test_recall_iso_tsan
+
+test-prefix-index-unit:
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+	  -fno-omit-frame-pointer -fsanitize=address,undefined -Icsrc \
+	  tests/host/test_prefix_index_unit.c csrc/tripi_prefix_index.c \
+	  csrc/tripi_req_opts.c csrc/tripi_hash.c \
+	  -lm -pthread -o /tmp/tripi_test_prefix_index_asan && \
+	  ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
+	  /tmp/tripi_test_prefix_index_asan && rm -f /tmp/tripi_test_prefix_index_asan && \
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+	  -fno-omit-frame-pointer -fsanitize=thread -Icsrc \
+	  tests/host/test_prefix_index_unit.c csrc/tripi_prefix_index.c \
+	  csrc/tripi_req_opts.c csrc/tripi_hash.c \
+	  -lm -pthread -o /tmp/tripi_test_prefix_index_tsan && \
+	  TSAN_OPTIONS="halt_on_error=1" /tmp/tripi_test_prefix_index_tsan && \
+	  rm -f /tmp/tripi_test_prefix_index_tsan
+
+test-packaging-unit:
+	bash tests/host/test_packaging_unit.sh
+
 # ---- Sanitizer-instrumented build graph (ASan + UBSan) ----
 $(SAN_OBJ)/%.o: csrc/%.c $(SANFLAGS_STAMP) | $(SAN_OBJ)
 	$(CC_CMD) $(SAN_FLAGS) -MMD -MP -MF $(@:.o=.d) -c $< -o $@
@@ -694,8 +808,8 @@ SAN_LIBS := $(BUILD_SAN)/libtripi_v2.so $(BUILD_SAN)/libtripi_v4.so $(BUILD_SAN)
             $(BUILD_SAN)/libtripi_vpu.so $(BUILD_SAN)/libtripi_recall.so $(BUILD_SAN)/libtripi_cix.so \
             $(BUILD_SAN)/libtripi_vision.so $(BUILD_SAN)/libtripi_engine.so
 
-$(BUILD_SAN)/tripi-test-san: $(SAN_OBJ)/tripi_test.o $(TEST_SAN_OBJS) $(SAN_OBJ)/tripi_scheduler.o $(SAN_OBJ)/tripi_recall_plan.o $(PUREC_SAN_OBJS) $(SAN_LIBS) | $(BUILD_SAN)
-	$(CC) $(SAN_FLAGS) $(SAN_OBJ)/tripi_test.o $(TEST_SAN_OBJS) $(SAN_OBJ)/tripi_scheduler.o $(SAN_OBJ)/tripi_recall_plan.o $(PUREC_SAN_OBJS) -L$(BUILD_SAN) $(RPATH_FLAGS) -ltripi_v2 -ltripi_v4 -ltripi_npu -ltripi_vpu -ldl -lm -pthread -o $@
+$(BUILD_SAN)/tripi-test-san: $(SAN_OBJ)/tripi_test.o $(TEST_SAN_OBJS) $(SAN_OBJ)/tripi_scheduler.o $(SAN_OBJ)/tripi_recall_plan.o $(SAN_OBJ)/tripi_prefix_index.o $(PUREC_SAN_OBJS) $(SAN_LIBS) | $(BUILD_SAN)
+	$(CC) $(SAN_FLAGS) $(SAN_OBJ)/tripi_test.o $(TEST_SAN_OBJS) $(SAN_OBJ)/tripi_scheduler.o $(SAN_OBJ)/tripi_recall_plan.o $(SAN_OBJ)/tripi_prefix_index.o $(PUREC_SAN_OBJS) -L$(BUILD_SAN) $(RPATH_FLAGS) -ltripi_v2 -ltripi_v4 -ltripi_npu -ltripi_vpu -ldl -lm -pthread -o $@
 
 $(BUILD_SAN)/tripi-pack-stream-san: $(SAN_OBJ)/tripi_pack_stream.o $(SAN_OBJ)/tripi_io.o $(SAN_OBJ)/tripi_gguf.o $(SAN_OBJ)/tripi_hash.o $(SAN_OBJ)/tripi_json.o $(BUILD_SAN)/libtripi_v2.so | $(BUILD_SAN)
 	$(CC) $(SAN_FLAGS) $(SAN_OBJ)/tripi_pack_stream.o $(SAN_OBJ)/tripi_io.o $(SAN_OBJ)/tripi_gguf.o $(SAN_OBJ)/tripi_hash.o $(SAN_OBJ)/tripi_json.o -L$(BUILD_SAN) $(RPATH_FLAGS) -ltripi_v2 -lm -pthread -o $@
@@ -767,10 +881,14 @@ sanitize: check-version $(SPVS) $(BUILD_SAN)/tripi-test-san $(BUILD_SAN)/tripi-p
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter lora_qwen35_runtime_parity
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter lora_universal_modular
 
-# ---- Install / Uninstall ----
+# ---- Install / Uninstall / Packaging ----
 install: check-version $(SPVS) $(LIBS_SO) $(LIBS) $(BINS)
 	set -e; \
-	install -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(LIBDIR)" "$(DESTDIR)$(DATADIR)/shaders" "$(DESTDIR)$(DATADIR)/recipes" "$(DESTDIR)$(INCLUDEDIR)"; \
+	ver=$$(tr -d ' \t\r\n' < VERSION); \
+	vmaj=$$(printf '%s' "$$ver" | cut -d. -f1); \
+	vmin=$$(printf '%s' "$$ver" | cut -d. -f2); \
+	vpat=$$(printf '%s' "$$ver" | cut -d. -f3 | sed 's/[^0-9].*//'); \
+	install -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(LIBDIR)" "$(DESTDIR)$(PKGCONFIGDIR)" "$(DESTDIR)$(CMAKEDIR)" "$(DESTDIR)$(DATADIR)/shaders" "$(DESTDIR)$(DATADIR)/recipes" "$(DESTDIR)$(INCLUDEDIR)"; \
 	install -m 0755 $(BINS) "$(DESTDIR)$(BINDIR)/"; \
 	for name in $(LIB_NAMES); do \
 	  install -m 0755 "$(BUILD)/libtripi_$$name.so.$(SOVERSION)" "$(DESTDIR)$(LIBDIR)/"; \
@@ -778,7 +896,11 @@ install: check-version $(SPVS) $(LIBS_SO) $(LIBS) $(BINS)
 	done; \
 	install -m 0644 $(SPVS) "$(DESTDIR)$(DATADIR)/shaders/"; \
 	install -m 0644 $(RECIPES) "$(DESTDIR)$(DATADIR)/recipes/"; \
-	install -m 0644 $(PUB_HDRS) "$(DESTDIR)$(INCLUDEDIR)/"
+	install -m 0644 $(PUB_HDRS) "$(DESTDIR)$(INCLUDEDIR)/"; \
+	sed -e 's|@PREFIX@|$(PC_PREFIX)|g' -e "s|@VERSION@|$$ver|g" -e "s|@SOVERSION@|$(SOVERSION)|g" packaging/tripi.pc.in > "$(DESTDIR)$(PKGCONFIGDIR)/tripi.pc"; \
+	sed -e "s|@VERSION@|$$ver|g" -e "s|@VERSION_MAJOR@|$$vmaj|g" -e "s|@VERSION_MINOR@|$$vmin|g" -e "s|@VERSION_PATCH@|$$vpat|g" -e "s|@SOVERSION@|$(SOVERSION)|g" packaging/TriPiConfig.cmake.in > "$(DESTDIR)$(CMAKEDIR)/TriPiConfig.cmake"; \
+	sed -e "s|@VERSION@|$$ver|g" -e "s|@VERSION_MAJOR@|$$vmaj|g" -e "s|@VERSION_MINOR@|$$vmin|g" -e "s|@VERSION_PATCH@|$$vpat|g" packaging/TriPiConfigVersion.cmake.in > "$(DESTDIR)$(CMAKEDIR)/TriPiConfigVersion.cmake"; \
+	chmod 0644 "$(DESTDIR)$(PKGCONFIGDIR)/tripi.pc" "$(DESTDIR)$(CMAKEDIR)/TriPiConfig.cmake" "$(DESTDIR)$(CMAKEDIR)/TriPiConfigVersion.cmake"
 
 uninstall:
 	set -e; \
@@ -787,10 +909,20 @@ uninstall:
 	for s in $(notdir $(SPVS)); do rm -f "$(DESTDIR)$(DATADIR)/shaders/$$s"; done; \
 	for r in $(notdir $(RECIPES)); do rm -f "$(DESTDIR)$(DATADIR)/recipes/$$r"; done; \
 	for h in $(notdir $(PUB_HDRS)); do rm -f "$(DESTDIR)$(INCLUDEDIR)/$$h"; done; \
+	rm -f "$(DESTDIR)$(PKGCONFIGDIR)/tripi.pc" "$(DESTDIR)$(CMAKEDIR)/TriPiConfig.cmake" "$(DESTDIR)$(CMAKEDIR)/TriPiConfigVersion.cmake"; \
+	rmdir "$(DESTDIR)$(PKGCONFIGDIR)" 2>/dev/null || true; \
+	rmdir "$(DESTDIR)$(CMAKEDIR)" 2>/dev/null || true; \
+	rmdir "$(DESTDIR)$(LIBDIR)/cmake" 2>/dev/null || true; \
 	rmdir "$(DESTDIR)$(DATADIR)/shaders" 2>/dev/null || true; \
 	rmdir "$(DESTDIR)$(DATADIR)/recipes" 2>/dev/null || true; \
 	rmdir "$(DESTDIR)$(DATADIR)" 2>/dev/null || true; \
 	rmdir "$(DESTDIR)$(INCLUDEDIR)" 2>/dev/null || true
+
+deb: check-version $(SPVS) $(LIBS_SO) $(LIBS) $(BINS)
+	bash packaging/build_deb.sh
+
+package: check-version $(SPVS) $(LIBS_SO) $(LIBS) $(BINS)
+	bash packaging/package_tarball.sh
 
 clean:
 	rm -rf $(BUILD) $(BUILD_SAN)
