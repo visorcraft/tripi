@@ -2720,7 +2720,7 @@ void tripi_tool_stream_set_glimmer(TriPiToolStreamParser *p, bool enable) {
 void tripi_tool_stream_set_mode(TriPiToolStreamParser *p, TriPiToolParserMode mode) {
     if (!p) return;
     if ((int)mode < (int)TRIPI_TOOL_PARSER_AUTO || (int)mode > (int)TRIPI_TOOL_PARSER_NONE) return;
-    p->parser_mode = mode;
+    p->parser_mode = (uint8_t)mode;
     if (mode == TRIPI_TOOL_PARSER_NONE) {
         p->parse_tools = false;
     } else if (mode == TRIPI_TOOL_PARSER_GLIMMER_ATEM) {
@@ -2905,8 +2905,9 @@ static void ts_pump(TriPiToolStreamParser *p) {
                 p->skip_leading_nl = false;
             }
 
-            bool allow_tc   = p->parse_tools && parser_mode_allows_tc_tag(p->parser_mode);
-            bool allow_atem = p->parse_tools && parser_mode_allows_atem(p->parser_mode);
+            TriPiToolParserMode pm = (TriPiToolParserMode)p->parser_mode;
+            bool allow_tc   = p->parse_tools && parser_mode_allows_tc_tag(pm);
+            bool allow_atem = p->parse_tools && parser_mode_allows_atem(pm);
             bool allow_think_tag = (!p->glimmer_mode || !p->glimmer_seen_hdr);
 
             const char *think_open = allow_think_tag ? mem_find(p->buf, p->buf_len, "<think>", 7u) : NULL;
@@ -3075,14 +3076,15 @@ static void ts_pump(TriPiToolStreamParser *p) {
                 size_t i = 0;
                 while (i < p->buf_len && is_ascii_ws(p->buf[i])) i++;
                 if (i >= p->buf_len) return;
+                TriPiToolParserMode pm = (TriPiToolParserMode)p->parser_mode;
                 if (p->buf[i] == '{') {
-                    p->body_kind = parser_mode_allows_json(p->parser_mode) ? 2 : -1;
+                    p->body_kind = parser_mode_allows_json(pm) ? 2 : -1;
                 } else if (p->buf[i] == '<') {
                     size_t remain = p->buf_len - i;
                     if (remain < 10u && memcmp(p->buf + i, "<function=", remain) == 0) return;
                     if (remain < 12u && memcmp(p->buf + i, "</tool_call>", remain) == 0) return;
                     if (remain >= 10u && memcmp(p->buf + i, "<function=", 10u) == 0) {
-                        p->body_kind = parser_mode_allows_xml(p->parser_mode) ? 1 : -1;
+                        p->body_kind = parser_mode_allows_xml(pm) ? 1 : -1;
                     } else {
                         p->body_kind = -1;
                     }

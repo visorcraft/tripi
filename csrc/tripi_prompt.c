@@ -707,7 +707,7 @@ int tripi_prompt_from_openai_json(
     const TriPiJson *jlim = (jmt && jmt->type != TRIPI_JSON_NULL) ? jmt
                           : ((jmct && jmct->type != TRIPI_JSON_NULL) ? jmct : NULL);
     if (jlim && jlim->type == TRIPI_JSON_NUMBER && isfinite(jlim->v.num) && jlim->v.num >= 1.0) {
-        out_req->max_new = (int32_t)jlim->v.num;
+        out_req->max_new = (jlim->v.num >= (double)INT32_MAX) ? INT32_MAX : (int32_t)jlim->v.num;
     }
 
     out_req->jchat_template_kwargs = tripi_json_get(j, "chat_template_kwargs");
@@ -852,7 +852,7 @@ int tripi_prompt_from_ollama_json(
         }
         if (tripi_json_get(jopts, "num_predict")) {
             int64_t np = tripi_json_get_i64(jopts, "num_predict", 0);
-            if (np > 0) out_req->max_new = (int32_t)np;
+            if (np > 0) out_req->max_new = (np > (int64_t)INT32_MAX) ? INT32_MAX : (int32_t)np;
         }
         const TriPiJson *jstop = tripi_json_get(jopts, "stop");
         if (jstop && jstop->type != TRIPI_JSON_NULL) {

@@ -8,6 +8,7 @@
 
 #include <math.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -617,6 +618,37 @@ static void test_a4_openai_and_ollama_replay(const TriPiTokenizer *tok) {
         tripi_prompt_prepared_free(&prep_raw);
         tripi_prompt_req_free_owned(&preq_raw);
         tripi_json_free(jol_raw);
+
+        /* UBSan overflow regression: huge max_tokens / max_completion_tokens / num_predict clamp to INT32_MAX */
+        const char *huge_oa_s =
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"max_tokens\":1e12}";
+        TriPiJson *jhuge_oa = tripi_json_parse(huge_oa_s, strlen(huge_oa_s));
+        TriPiPromptRequest preq_hoa;
+        CHECK(tripi_prompt_from_openai_json(jhuge_oa, true, &preq_hoa, err, sizeof(err)) == 0,
+              "openai huge max_tokens parse ok");
+        CHECK(preq_hoa.max_new == INT32_MAX, "openai huge max_tokens clamps cleanly to INT32_MAX");
+        tripi_prompt_req_free_owned(&preq_hoa);
+        tripi_json_free(jhuge_oa);
+
+        const char *huge_ol_s =
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"options\":{\"num_predict\":999999999999}}";
+        TriPiJson *jhuge_ol = tripi_json_parse(huge_ol_s, strlen(huge_ol_s));
+        TriPiPromptRequest preq_hol;
+        CHECK(tripi_prompt_from_ollama_json(jhuge_ol, true, &preq_hol, err, sizeof(err)) == 0,
+              "ollama huge num_predict parse ok");
+        CHECK(preq_hol.max_new == INT32_MAX, "ollama huge num_predict clamps cleanly to INT32_MAX");
+        tripi_prompt_req_free_owned(&preq_hol);
+        tripi_json_free(jhuge_ol);
+
+        /* ABI size & field-offset check for TriPiToolStreamParser on LP64 */
+#if defined(__LP64__)
+        CHECK(sizeof(TriPiToolStreamParser) == 408u &&
+              offsetof(TriPiToolStreamParser, glimmer_mode) == 400u &&
+              offsetof(TriPiToolStreamParser, glimmer_in_tool) == 401u &&
+              offsetof(TriPiToolStreamParser, parser_mode) == 402u &&
+              offsetof(TriPiToolStreamParser, glimmer_seen_hdr) == 403u,
+              "TriPiToolStreamParser LP64 ABI layout preserved at exactly 408 bytes");
+#endif
 
         tripi_prompt_prepared_free(&prep);
         tripi_prompt_req_free_owned(&preq);

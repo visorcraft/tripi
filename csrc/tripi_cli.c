@@ -528,7 +528,11 @@ int main(int argc, char **argv) {
             system_prompt = argv[++i];
         } else if (strcmp(a, "--template") == 0 && i + 1 < argc) {
             tmpl_override = argv[++i];
-        } else if (strcmp(a, "--tool-parser") == 0 && i + 1 < argc) {
+        } else if (strcmp(a, "--tool-parser") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --tool-parser requires a mode argument\n");
+                return 2;
+            }
             const char *tp = argv[++i];
             if (tripi_tool_parser_mode_parse(tp, &tool_parser) != 0) {
                 fprintf(stderr,

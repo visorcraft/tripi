@@ -217,9 +217,19 @@ typedef struct {
     void            *cb_user;
     bool             glimmer_mode;
     bool             glimmer_in_tool;
-    TriPiToolParserMode parser_mode;
-    bool             glimmer_seen_hdr;
+    uint8_t          parser_mode;      /* TriPiToolParserMode (0..6); fits in LP64 tail padding */
+    bool             glimmer_seen_hdr; /* fits in LP64 tail padding; preserves 408-byte ABI size */
 } TriPiToolStreamParser;
+
+#if defined(__LP64__)
+#if defined(__cplusplus)
+static_assert(sizeof(TriPiToolStreamParser) == 408u,
+              "TriPiToolStreamParser ABI size must remain 408 bytes on LP64");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(TriPiToolStreamParser) == 408u,
+               "TriPiToolStreamParser ABI size must remain 408 bytes on LP64");
+#endif
+#endif
 
 void tripi_tool_stream_init(
     TriPiToolStreamParser *p,
