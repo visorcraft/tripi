@@ -67,14 +67,21 @@ static void owner_init(TriPiScheduler *s) {
     pthread_mutex_init(&s->mu, NULL);
     pthread_cond_init(&s->wake_cv, NULL);
     pthread_cond_init(&s->excl_cv, NULL);
+    sched_cond_init_monotonic(&s->timer_cv);
+    s->timer_cv_init = true;
     atomic_init(&s->stop, false);
     atomic_init(&s->waiting_batch_atomic, 0);
     atomic_init(&s->eff_batch_atomic, 1);
-    s->adaptive_class = -1;
-    s->adaptive_cand  = -1;
+    s->adaptive_class   = -1;
+    s->adaptive_cand    = -1;
+    s->starvation_limit = TRIPI_SCHED_STARVATION_MAX_TURNS;
 }
 
 static void owner_destroy(TriPiScheduler *s) {
+    if (s->timer_cv_init) {
+        pthread_cond_destroy(&s->timer_cv);
+        s->timer_cv_init = false;
+    }
     pthread_cond_destroy(&s->excl_cv);
     pthread_cond_destroy(&s->wake_cv);
     pthread_mutex_destroy(&s->mu);
@@ -890,11 +897,12 @@ static void test_adaptive_cap_and_exploration(void) {
  * request is never queued while both refs are released. The fake scheduler has no thread, so the
  * test performs that unlink itself (single-element queue). */
 static void fake_dequeue(TriPiScheduler *s, TriPiSchedReq *r) {
+    pthread_mutex_lock(&s->mu);
     CHECK(s->wait_head == r && r->q_next == NULL, "r must be the only queued request");
-    s->wait_head = r->q_next;
-    s->wait_tail = NULL;
-    s->n_waiting--;
-    r->q_next = NULL;
+    sched_q_detach(s, r);
+    r->q_state = REQ_STATE_FINISHED;
+    r->terminal_claimed = true;
+    pthread_mutex_unlock(&s->mu);
 }
 
 static void test_submit_lifecycle(void) {
@@ -920,9 +928,13 @@ static void test_submit_lifecycle(void) {
     CHECK(req_push_piece(r, 1, "abc", 3) && r->sse_fcount == 1, "first push");
     tripi_sched_req_cancel(r, "client closed");
     CHECK(!req_push_piece(r, 2, "d", 1) && r->sse_fcount == 1, "no push after cancel");
-    fake_dequeue(&s, r);
-    tripi_sched_req_release(r);
-    tripi_sched_req_release(r); /* both refs released -> req_destroy() frees the ring storage */
+    /* S1: cancelling a queued request immediately detaches it, marks done, and drops scheduler's ref */
+    CHECK(s.n_waiting == 0 && s.wait_head == NULL && s.wait_tail == NULL, "cancel detached queued req");
+    CHECK(tripi_sched_req_is_done(r) && tripi_sched_req_was_cancelled(r) &&
+          !tripi_sched_req_was_timed_out(r) &&
+          tripi_sched_req_finish_reason(r) == TRIPI_FINISH_CANCELLED,
+          "queued cancel finished with TRIPI_FINISH_CANCELLED");
+    tripi_sched_req_release(r); /* caller's ref drops refcount 1 -> 0 -> req_destroy() frees storage */
 
     /* non-streaming: never allocates queue storage and never queues */
     sub.stream = false;
@@ -940,9 +952,12 @@ static void test_submit_lifecycle(void) {
     sub.stream = true;
     for (int fail_at = 1; fail_at <= (int)start_allocs; fail_at++) {
         t_allocs_until_fail = fail_at - 1;
-        CHECK(tripi_scheduler_submit(&s, &sub) == NULL, "OOM at allocation %d must fail submit", fail_at);
+        TriPiSchedSubmitStatus st = TRIPI_SCHED_OK;
+        CHECK(tripi_scheduler_submit_ex(&s, &sub, &st) == NULL && st == TRIPI_SCHED_ERR_OOM,
+              "OOM at allocation %d must fail submit with ERR_OOM (got %d)", fail_at, (int)st);
         CHECK(t_allocs_until_fail == -1, "request start: the %d-th allocation was never reached (start uses %lu)",
               fail_at, start_allocs);
+        CHECK(s.n_pending == 0 && s.n_waiting == 0, "OOM %d must unreserve pending slot", fail_at);
     }
     CHECK(s.stats.total_submitted == 2, "only the successful submits are counted");
     owner_destroy(&s);
@@ -1356,6 +1371,113 @@ static void test_req_opts_mkkv_and_v2_keys(void) {
            rich_allocs);
 }
 
+/* ================================================================= (11) S1 pending bounds & dequeue-time expiry before slot alloc */
+static void test_s1_pending_bounds_and_dequeue_expiry(void) {
+    TriPiScheduler s;
+    sched_fake(&s, 4);
+    s.cfg.max_queued            = 3;
+    s.cfg.max_queued_per_tenant = 2;
+
+    int32_t ids[2] = { 7, 8 };
+    uint8_t dummy_mkkv[16] = { 0x42 };
+    FakeMkkvCtx mctx = { 0 };
+    int fake_ref = 1;
+
+    TriPiSchedSubmit sub;
+    memset(&sub, 0, sizeof(sub));
+    sub.prompt_ids          = ids;
+    sub.n_prompt            = 2;
+    sub.stream              = false;
+    sub.tenant_id           = "t_pend";
+    sub.mkkv_v2_blob        = dummy_mkkv;
+    sub.mkkv_v2_len         = sizeof(dummy_mkkv);
+    sub.mkkv_v2_ref         = &fake_ref;
+    sub.mkkv_v2_ref_ctx     = &mctx;
+    sub.mkkv_v2_ref_release = fake_mkkv_release;
+
+    /* (a) Pending pre-publication reservation counts toward BOTH global and per-tenant caps! */
+    int pend_tidx = -1;
+    pthread_mutex_lock(&s.mu);
+    CHECK(sched_q_reserve_pending_locked(&s, "t_pend", &pend_tidx) == TRIPI_SCHED_OK && pend_tidx >= 0,
+          "reserve pending 1");
+    CHECK(s.n_pending == 1 && s.tenants[pend_tidx].pending_count == 1, "pending count == 1");
+    pthread_mutex_unlock(&s.mu);
+
+    /* One real submit for t_pend succeeds (pending=1 + queued=1 == 2 == per-tenant cap) */
+    TriPiSchedSubmitStatus st = TRIPI_SCHED_ERR_INVALID;
+    TriPiSchedReq *r1 = tripi_scheduler_submit_ex(&s, &sub, &st);
+    CHECK(r1 != NULL && st == TRIPI_SCHED_OK, "submit r1 ok while 1 pending");
+
+    /* Second real submit for t_pend hits ERR_FULL_TENANT because pending(1)+queued(1)==2! */
+    CHECK(tripi_scheduler_submit_ex(&s, &sub, &st) == NULL && st == TRIPI_SCHED_ERR_FULL_TENANT,
+          "pending+queued must enforce ERR_FULL_TENANT (got %d)", (int)st);
+    CHECK(mctx.release_calls == 0, "FULL_TENANT must not release MKKV ref");
+
+    /* Another tenant submits 1 -> global pending(1)+queued(2)==3 == max_queued! */
+    sub.tenant_id = "t_other";
+    TriPiSchedReq *r2 = tripi_scheduler_submit_ex(&s, &sub, &st);
+    CHECK(r2 != NULL && st == TRIPI_SCHED_OK, "submit r2 ok");
+
+    /* Third tenant hits ERR_FULL_GLOBAL because pending(1)+queued(2)==3 == max_queued! */
+    sub.tenant_id = "t_third";
+    CHECK(tripi_scheduler_submit_ex(&s, &sub, &st) == NULL && st == TRIPI_SCHED_ERR_FULL_GLOBAL,
+          "pending+queued must enforce ERR_FULL_GLOBAL (got %d)", (int)st);
+    CHECK(mctx.release_calls == 0, "FULL_GLOBAL must not release MKKV ref");
+
+    /* Release the pending reservation -> global drops to 2/3, t_third now succeeds! */
+    pthread_mutex_lock(&s.mu);
+    sched_q_unreserve_pending_locked(&s, pend_tidx);
+    pthread_mutex_unlock(&s.mu);
+    TriPiSchedReq *r3 = tripi_scheduler_submit_ex(&s, &sub, &st);
+    CHECK(r3 != NULL && st == TRIPI_SCHED_OK, "submit r3 succeeds after pending unreserve");
+
+    /* (b) Dequeue-time deadline sweep in sched_q_select_next BEFORE slot allocation!
+     *     Backdate r1 & r2 deadlines into the past while r3 remains live (no timer thread running). */
+    pthread_mutex_lock(&s.mu);
+    r1->has_deadline = true;
+    r1->deadline_ns  = 1ULL;
+    r2->has_deadline = true;
+    r2->deadline_ns  = 2ULL;
+    sched_recompute_earliest_deadline_locked(&s);
+    CHECK(s.has_earliest_deadline && s.earliest_deadline_ns == 1ULL, "earliest deadline recomputed");
+
+    TriPiSchedReq *expired[4];
+    int n_exp = 0;
+    int sid = -1;
+    TriPiSchedReq *picked = sched_q_select_next(
+        &s, SCHED_SEL_ANY, /*need_slot=*/true, /*reject_single_when_idle=*/false,
+        &sid, NULL, expired, 4, &n_exp);
+    CHECK(n_exp == 2, "expected 2 expired requests swept before slot alloc (got %d)", n_exp);
+    CHECK(picked == r3 && sid >= 0, "only live r3 allocated slot %d", sid);
+    /* Verify ONLY 1 slot was allocated (never for expired r1/r2!) */
+    int active_slots = 0;
+    for (int i = 0; i < TRIPI_SCHED_MAX_SLOTS; i++) {
+        if (s.slot_state[i] == 1) active_slots++;
+    }
+    CHECK(active_slots == 1 && s.slot_gen[sid] == r3->req_gen,
+          "exactly 1 active slot owned by r3 (active_slots=%d)", active_slots);
+    r3->slot_id = sid;
+    pthread_mutex_unlock(&s.mu);
+
+    /* Finish detached expired requests OUTSIDE s.mu and verify distinct TRIPI_FINISH_TIMEOUT */
+    for (int i = 0; i < n_exp; i++) {
+        req_finish_ex(&s, expired[i], -ETIMEDOUT, TRIPI_FINISH_TIMEOUT, "timeout", false);
+    }
+    CHECK(tripi_sched_req_was_timed_out(r1) && !tripi_sched_req_was_cancelled(r1) &&
+          tripi_sched_req_finish_reason(r1) == TRIPI_FINISH_TIMEOUT, "r1 TRIPI_FINISH_TIMEOUT");
+    CHECK(tripi_sched_req_was_timed_out(r2) && !tripi_sched_req_was_cancelled(r2) &&
+          tripi_sched_req_finish_reason(r2) == TRIPI_FINISH_TIMEOUT, "r2 TRIPI_FINISH_TIMEOUT");
+    req_finish(&s, r3, 0, "stop");
+
+    tripi_sched_req_release(r1);
+    tripi_sched_req_release(r2);
+    tripi_sched_req_release(r3);
+    CHECK(mctx.release_calls == 3, "exact-once MKKV release for all 3 accepted reqs (got %d)", mctx.release_calls);
+    CHECK(s.n_pending == 0 && s.n_waiting == 0, "all counters clean");
+    owner_destroy(&s);
+    printf("ok (11) S1 pending pre-publication bounds + dequeue-time expiry before slot alloc (zero wasted slots)\n");
+}
+
 typedef struct {
     const char *name;
     void      (*fn)(void);
@@ -1379,6 +1501,7 @@ static const TestGroup k_groups[] = {
     { "8",  test_capability_caps_and_pixellm_b64 },
     { "9",  test_async_disk_checkpoints_and_prefix_index },
     { "10", test_req_opts_mkkv_and_v2_keys },
+    { "11", test_s1_pending_bounds_and_dequeue_expiry },
 };
 
 int main(int argc, char **argv) {

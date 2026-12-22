@@ -17,11 +17,47 @@
 extern "C" {
 #endif
 
-#define TRIPI_SCHED_MAX_BATCH      8
-#define TRIPI_SCHED_MAX_CAP_BATCH  64   /* Max backend capability batch (e.g. PixelLM B=64) */
-#define TRIPI_SCHED_MAX_SLOTS      16
-#define TRIPI_SCHED_MAX_FLAT_ROWS  512
-#define TRIPI_SCHED_MAX_VERIFY_ROW 16   /* draft_k + 1 <= 16 */
+#define TRIPI_SCHED_MAX_BATCH               8
+#define TRIPI_SCHED_MAX_CAP_BATCH           64     /* Max backend capability batch (e.g. PixelLM B=64) */
+#define TRIPI_SCHED_MAX_SLOTS               16
+#define TRIPI_SCHED_MAX_FLAT_ROWS           512
+#define TRIPI_SCHED_MAX_VERIFY_ROW          16     /* draft_k + 1 <= 16 */
+
+/* S1 centralized admission, fairness, and queue-expiry bounds (aligned with the 256-slot table) */
+#define TRIPI_SCHED_MAX_QUEUED_CAP          256    /* Global wait+pending cap per scheduler (1..256) */
+#define TRIPI_SCHED_MAX_QUEUED_TENANT_CAP   64     /* Per-tenant wait+pending cap (1..64) */
+#define TRIPI_SCHED_MAX_QUEUE_TIMEOUT_MS    300000 /* Maximum queue timeout policy / request cap (5 min) */
+#define TRIPI_SCHED_STARVATION_MAX_TURNS    4      /* Max consecutive higher-priority admissions before promoting waiting lower-priority work */
+#define TRIPI_SCHED_TENANT_ID_MAX           64     /* Fits TriPiPrefixIdentity.tenant_id[64] / TRIPI_AUTH_TENANT_MAX_LEN+1 */
+
+typedef enum {
+    TRIPI_SCHED_OK              = 0, /* Accepted and published (200) */
+    TRIPI_SCHED_ERR_INVALID     = 1, /* Invalid arguments, options, priority, tenant, or timeout (400) */
+    TRIPI_SCHED_ERR_FULL_GLOBAL = 2, /* Global wait+pending queue cap reached (503) */
+    TRIPI_SCHED_ERR_FULL_TENANT = 3, /* Per-tenant wait+pending queue cap reached (429) */
+    TRIPI_SCHED_ERR_SHUTDOWN    = 4, /* Scheduler is stopping or stopped (503) */
+    TRIPI_SCHED_ERR_OOM         = 5, /* Allocation or OS resource failure (500) */
+    TRIPI_SCHED_ERR_EXPIRED     = 6, /* Monotonic deadline elapsed before publication (408) */
+} TriPiSchedSubmitStatus;
+
+/* Zero-init safe priority classes (0 == TRIPI_PRIO_NORMAL preserves legacy defaults). */
+typedef enum {
+    TRIPI_PRIO_BATCH       = -1,
+    TRIPI_PRIO_NORMAL      = 0,
+    TRIPI_PRIO_INTERACTIVE = 1,
+} TriPiSchedPriority;
+
+/* Typed terminal finish reason (explicitly distinguishes queue timeout from client disconnect). */
+typedef enum {
+    TRIPI_FINISH_NONE         = 0,
+    TRIPI_FINISH_STOP         = 1,
+    TRIPI_FINISH_LENGTH       = 2,
+    TRIPI_FINISH_CANCELLED    = 3,
+    TRIPI_FINISH_TIMEOUT      = 4,
+    TRIPI_FINISH_SHUTDOWN     = 5,
+    TRIPI_FINISH_BACKPRESSURE = 6,
+    TRIPI_FINISH_ERROR        = 7,
+} TriPiSchedFinishReason;
 
 typedef struct {
     int    max_batch;             /* Requested max batch B (1..8; clamped to backend cap) */
@@ -34,6 +70,10 @@ typedef struct {
     int    coalesce_us;           /* Adaptive coalescing cap in us (default 0 = zero idle stall) */
     bool   force_batch_path;      /* Always route batch-capable text requests through multi-slot batcher */
     const char *checkpoint_dir;   /* Optional persistent prefix checkpoint directory (NULL = RAM-only) */
+    /* S1 centralized queue admission, fairness & expiry policy (0 preserves legacy defaults) */
+    int    max_queued;            /* Global wait+pending cap per scheduler (0 = default 256, valid 1..256) */
+    int    max_queued_per_tenant; /* Per-tenant wait+pending cap (0 = disabled, valid 1..64) */
+    int    queue_timeout_ms;      /* Default wait-queue expiry timeout in ms (0 = disabled, valid 0..300000) */
 } TriPiSchedulerConfig;
 
 typedef struct {
@@ -66,10 +106,14 @@ typedef struct {
     const int32_t       *literal_hint_ids;
     int32_t              literal_hint_len;
     /* Optional zero-copy ref-counted MKKV page handle (borrowed when mkkv_v2_ref_release != NULL;
-     * ownership transfers to TriPiSchedReq only when tripi_scheduler_submit() returns non-NULL). */
+     * ownership transfers to TriPiSchedReq ONLY on TRIPI_SCHED_OK / non-NULL return). */
     void                *mkkv_v2_ref;
     void                *mkkv_v2_ref_ctx;
     void               (*mkkv_v2_ref_release)(void *ctx, void *ref);
+    /* S1 per-request fairness & queue-expiry controls (zero-init safe: 0/NULL inherits defaults/policy) */
+    TriPiSchedPriority   priority;         /* TRIPI_PRIO_BATCH (-1), TRIPI_PRIO_NORMAL (0), TRIPI_PRIO_INTERACTIVE (1) */
+    uint32_t             queue_timeout_ms; /* 0 = inherit server policy; >0 = capped by server policy when policy > 0 */
+    const char          *tenant_id;        /* Optional authenticated tenant ID (must not conflict with prefix_id/opts) */
     /* Optional custom stop strings copied internally by submit() */
 } TriPiSchedSubmit;
 
@@ -118,33 +162,60 @@ typedef struct {
     double   batch_sampler_ms;           /* Cumulative batched sampler time (ms) */
     uint64_t batch_head_calls;           /* Number of batched LM-head calls */
     uint64_t batch_sampler_calls;        /* Number of batched sampler calls */
+    /* S1 centralized queue admission, fairness & expiry telemetry (append-only tail). */
+    int      pending_requests;           /* Pre-publication in-flight submit reservations */
+    int      max_queued_cap;             /* Effective global wait+pending cap (1..256) */
+    int      max_queued_per_tenant_cap;  /* Effective per-tenant wait+pending cap (0 = disabled, 1..64) */
+    int      queue_timeout_policy_ms;    /* Effective default policy timeout in ms (0 = disabled) */
+    uint64_t total_expired;              /* Submitted requests expired in queue (TRIPI_FINISH_TIMEOUT) */
+    uint64_t queue_rejections_global;    /* Rejections due to TRIPI_SCHED_ERR_FULL_GLOBAL (503) */
+    uint64_t queue_rejections_tenant;    /* Rejections due to TRIPI_SCHED_ERR_FULL_TENANT (429) */
+    uint64_t queue_rejections_shutdown;  /* Rejections due to TRIPI_SCHED_ERR_SHUTDOWN (503) */
+    uint64_t queue_timeouts;             /* Total queue timeouts (pre-publish 408 + in-queue TRIPI_FINISH_TIMEOUT) */
+    uint64_t queue_starvation_boosts;    /* Anti-starvation promotions of waiting lower-priority work */
+    uint64_t queue_batch_drains;         /* Active batch admission pauses to drain for incompatible waiters */
 } TriPiSchedStats;
 
 typedef struct TriPiScheduler TriPiScheduler;
 typedef struct TriPiSchedReq  TriPiSchedReq;
 
-void tripi_scheduler_config_default(TriPiSchedulerConfig *cfg);
+void        tripi_scheduler_config_default(TriPiSchedulerConfig *cfg);
+int         tripi_scheduler_config_validate(const TriPiSchedulerConfig *cfg,
+                                            char *err_buf, size_t err_cap);
+int         tripi_sched_submit_status_http(TriPiSchedSubmitStatus status);
+const char *tripi_sched_submit_status_str(TriPiSchedSubmitStatus status);
+const char *tripi_sched_finish_reason_str(TriPiSchedFinishReason reason);
 
 /* Create scheduler that exclusively owns `eng` on its single inference thread. */
 TriPiScheduler *tripi_scheduler_create(TriPiEngine *eng, const TriPiSchedulerConfig *cfg);
 void            tripi_scheduler_destroy(TriPiScheduler *sched);
 
-/* Signal shutdown, cancel all queued/active requests cleanly, and join the inference thread. */
+/* Signal shutdown, cancel all queued/active requests cleanly, and join inference + timer threads. */
 void            tripi_scheduler_stop(TriPiScheduler *sched);
 
 /* Run an exclusive callback on the scheduler thread (e.g. Mali-G720 vision encode) so
  * GPU/NPU hardware never contends with language inference. */
 int             tripi_scheduler_run_exclusive(TriPiScheduler *sched, int (*fn)(void *ctx), void *ctx);
 
-/* Submit an inference request. Returns a refcounted handle (caller holds 1 ref and MUST
- * release it via tripi_sched_req_release()). Returns NULL on shutdown or OOM. */
+/* Submit an inference request with typed admission outcome (S1).
+ * Returns a refcounted handle on TRIPI_SCHED_OK (caller holds 1 ref and MUST release it via
+ * tripi_sched_req_release()). On any non-OK status returns NULL, sets *out_status if non-NULL,
+ * leaves caller's borrowed mkkv_v2_ref untouched, and releases any pending reservation. */
+TriPiSchedReq  *tripi_scheduler_submit_ex(TriPiScheduler *sched, const TriPiSchedSubmit *sub,
+                                          TriPiSchedSubmitStatus *out_status);
+
+/* Legacy wrapper around tripi_scheduler_submit_ex(). Returns NULL on any error. */
 TriPiSchedReq  *tripi_scheduler_submit(TriPiScheduler *sched, const TriPiSchedSubmit *sub);
 
 /* Request handle API (thread-safe, dual-refcounted between network worker and inference thread) */
-uint64_t        tripi_sched_req_gen(const TriPiSchedReq *req);
-int             tripi_sched_req_wake_fd(const TriPiSchedReq *req);
-bool            tripi_sched_req_is_done(const TriPiSchedReq *req);
-bool            tripi_sched_req_was_cancelled(const TriPiSchedReq *req);
+uint64_t               tripi_sched_req_gen(const TriPiSchedReq *req);
+int                    tripi_sched_req_wake_fd(const TriPiSchedReq *req);
+bool                   tripi_sched_req_is_done(const TriPiSchedReq *req);
+bool                   tripi_sched_req_was_cancelled(const TriPiSchedReq *req);
+bool                   tripi_sched_req_was_timed_out(const TriPiSchedReq *req);
+TriPiSchedFinishReason tripi_sched_req_finish_reason(const TriPiSchedReq *req);
+TriPiSchedPriority     tripi_sched_req_priority(const TriPiSchedReq *req);
+const char            *tripi_sched_req_tenant_id(const TriPiSchedReq *req);
 bool            tripi_sched_req_was_prefix_hit(const TriPiSchedReq *req);
 int             tripi_sched_req_cached_tokens(const TriPiSchedReq *req);
 const char     *tripi_sched_req_prefix_key(const TriPiSchedReq *req);
@@ -193,6 +264,8 @@ void            tripi_sched_req_release(TriPiSchedReq *req);
 int             tripi_scheduler_pin_prefix(TriPiScheduler *sched, const char *key_hex);
 int             tripi_scheduler_unpin_prefix(TriPiScheduler *sched, const char *key_hex);
 void            tripi_scheduler_stats(TriPiScheduler *sched, TriPiSchedStats *out);
+void            tripi_scheduler_tenant_counts(TriPiScheduler *sched, const char *tenant_id,
+                                              int *out_pending, int *out_queued, int *out_active);
 
 #ifdef __cplusplus
 }

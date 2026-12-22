@@ -34,10 +34,29 @@ static double sched_mono_sec(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
-static uint64_t sched_mono_ms(void) {
+static uint64_t sched_mono_ns(void) {
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0ULL;
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t sched_mono_ms(void) {
+    return sched_mono_ns() / 1000000ULL;
+}
+
+static struct timespec sched_ns_to_timespec(uint64_t ns) {
+    struct timespec ts;
+    ts.tv_sec  = (time_t)(ns / 1000000000ULL);
+    ts.tv_nsec = (long)(ns % 1000000000ULL);
+    return ts;
+}
+
+static void sched_cond_init_monotonic(pthread_cond_t *cv) {
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    (void)pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(cv, &attr);
+    pthread_condattr_destroy(&attr);
 }
 
 static int min_i(int a, int b) { return (a < b) ? a : b; }
@@ -80,6 +99,34 @@ typedef struct {
 #define SSE_FRAG_INIT_CAP    4096u        /* initial fragment-index entries (power of two) */
 #define SSE_DRAIN_SLICE_FRAGS 256u        /* fragments detached per lock acquisition by drain_chunks */
 #define SSE_DRAIN_SLICE_BYTES 8192u       /* byte budget of the drain scratch (incl. NUL per fragment) */
+
+/* Fixed inline tenant table: max 256 queued/pending + max 64 active = 320 simultaneous
+ * live tenants per scheduler. Zero per-submit heap allocations, no 256-slot table doubling. */
+#define TRIPI_SCHED_MAX_TENANTS      (TRIPI_SCHED_MAX_QUEUED_CAP + TRIPI_SCHED_MAX_CAP_BATCH)
+#define TRIPI_SCHED_TENANT_BITWORDS  ((TRIPI_SCHED_MAX_TENANTS + 63) / 64)
+
+typedef enum {
+    REQ_STATE_UNPUBLISHED = 0,
+    REQ_STATE_QUEUED      = 1,
+    REQ_STATE_ACTIVE      = 2,
+    REQ_STATE_FINISHED    = 3,
+} ReqQueueState;
+
+typedef enum {
+    SCHED_SEL_ANY          = 0, /* Idle scheduler: any request eligible */
+    SCHED_SEL_BATCH_COMPAT = 1, /* Active continuous batch: only batch-eligible heads; drain if winner incompatible */
+    SCHED_SEL_PIXELLM      = 2, /* PixelLM batcher: any PixelLM request */
+} SchedSelectMode;
+
+typedef struct {
+    bool     in_use;
+    char     tenant_id[TRIPI_SCHED_TENANT_ID_MAX];
+    int      pending_count;     /* Pre-publication in-flight submit() allocations */
+    int      queued_count;      /* Published entries currently linked in wait queue */
+    int      active_count;      /* Entries currently running (single_active or active[]) */
+    int      queued_by_prio[3]; /* [0]=BATCH, [1]=NORMAL, [2]=INTERACTIVE */
+    uint64_t last_served_seq;   /* Monotonic fairness cursor for equal-priority rotation */
+} SchedTenantSlot;
 
 struct TriPiSchedReq {
     atomic_int         refcount;
@@ -171,11 +218,26 @@ struct TriPiSchedReq {
     uint64_t           paused_since_ms;
     bool               client_closed;
     bool               cancelled;
+    bool               timed_out;
     bool               done;
     int                status_rc;
+    TriPiSchedFinishReason finish_reason;
+    char               cancel_reason[32];
     TriPiGenStats      stats;
 
-    struct TriPiSchedReq *q_next;
+    /* S1 fairness, tenant, deadline & single-terminal-owner state (protected by owner->mu;
+     * priority and tenant_id are immutable after creation). */
+    TriPiSchedPriority     priority;
+    char                   tenant_id[TRIPI_SCHED_TENANT_ID_MAX];
+    int                    tenant_idx;
+    uint64_t               enqueued_seq;
+    uint64_t               deadline_ns;
+    bool                   has_deadline;
+    ReqQueueState          q_state;
+    bool                   terminal_claimed;
+    bool                   in_wait_queue;
+    struct TriPiSchedReq  *q_prev;
+    struct TriPiSchedReq  *q_next;
 };
 
 typedef struct {
@@ -252,19 +314,34 @@ struct TriPiScheduler {
 
     pthread_t             thread;
     bool                  thread_started;
+    pthread_t             timer_thread;
+    bool                  timer_thread_started;
 
     pthread_mutex_t       mu;
     pthread_cond_t        wake_cv;
     pthread_cond_t        excl_cv;
+    pthread_cond_t        timer_cv;     /* CLOCK_MONOTONIC condvar for independent queue expiry */
+    bool                  timer_cv_init;
     atomic_bool           stop;
     uint64_t              next_gen;
     uint64_t              lru_clock;
 
-    /* Pending FIFO queue */
+    /* Centralized wait queue + S1 fairness, tenant & monotonic deadline state (protected by mu) */
     TriPiSchedReq        *wait_head;
     TriPiSchedReq        *wait_tail;
     int                   n_waiting;
+    int                   n_pending;
     int                   n_waiting_batch;
+    int                   n_waiting_prio[3]; /* [0]=BATCH, [1]=NORMAL, [2]=INTERACTIVE */
+    int                   in_flight_cancels; /* Detached queued cancels finishing outside s->mu */
+    uint64_t              next_enq_seq;
+    uint64_t              fair_service_tick;
+    int                   starvation_limit;
+    int                   consec_above_normal;
+    int                   consec_above_batch;
+    uint64_t              earliest_deadline_ns;
+    bool                  has_earliest_deadline;
+    SchedTenantSlot       tenants[TRIPI_SCHED_MAX_TENANTS];
     atomic_int            waiting_batch_atomic;
     atomic_int            eff_batch_atomic;
     TriPiSchedReq        *single_active;
@@ -363,6 +440,87 @@ void tripi_scheduler_config_default(TriPiSchedulerConfig *cfg) {
     cfg->sse_stall_deadline_ms = 5000;
     cfg->coalesce_us           = 0;
     cfg->force_batch_path      = false;
+    cfg->max_queued            = 0; /* 0 = default TRIPI_SCHED_MAX_QUEUED_CAP (256) */
+    cfg->max_queued_per_tenant = 0; /* 0 = per-tenant limit disabled (legacy default) */
+    cfg->queue_timeout_ms      = 0; /* 0 = default policy timeout disabled */
+}
+
+int tripi_scheduler_config_validate(const TriPiSchedulerConfig *cfg,
+                                    char *err_buf, size_t err_cap) {
+    if (!cfg) {
+        if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "NULL scheduler config");
+        return -1;
+    }
+    if (cfg->max_queued < 0 || cfg->max_queued > TRIPI_SCHED_MAX_QUEUED_CAP) {
+        if (err_buf && err_cap > 0u) {
+            snprintf(err_buf, err_cap, "max_queued %d out of range [0, %d]",
+                     cfg->max_queued, TRIPI_SCHED_MAX_QUEUED_CAP);
+        }
+        return -1;
+    }
+    if (cfg->max_queued_per_tenant < 0 || cfg->max_queued_per_tenant > TRIPI_SCHED_MAX_QUEUED_TENANT_CAP) {
+        if (err_buf && err_cap > 0u) {
+            snprintf(err_buf, err_cap, "max_queued_per_tenant %d out of range [0, %d]",
+                     cfg->max_queued_per_tenant, TRIPI_SCHED_MAX_QUEUED_TENANT_CAP);
+        }
+        return -1;
+    }
+    if (cfg->max_queued > 0 && cfg->max_queued_per_tenant > 0 &&
+        cfg->max_queued_per_tenant > cfg->max_queued) {
+        if (err_buf && err_cap > 0u) {
+            snprintf(err_buf, err_cap, "max_queued_per_tenant (%d) exceeds max_queued (%d)",
+                     cfg->max_queued_per_tenant, cfg->max_queued);
+        }
+        return -1;
+    }
+    if (cfg->queue_timeout_ms < 0 || cfg->queue_timeout_ms > TRIPI_SCHED_MAX_QUEUE_TIMEOUT_MS) {
+        if (err_buf && err_cap > 0u) {
+            snprintf(err_buf, err_cap, "queue_timeout_ms %d out of range [0, %d]",
+                     cfg->queue_timeout_ms, TRIPI_SCHED_MAX_QUEUE_TIMEOUT_MS);
+        }
+        return -1;
+    }
+    return 0;
+}
+
+int tripi_sched_submit_status_http(TriPiSchedSubmitStatus status) {
+    switch (status) {
+        case TRIPI_SCHED_OK:              return 200;
+        case TRIPI_SCHED_ERR_INVALID:     return 400;
+        case TRIPI_SCHED_ERR_FULL_GLOBAL: return 503;
+        case TRIPI_SCHED_ERR_FULL_TENANT: return 429;
+        case TRIPI_SCHED_ERR_SHUTDOWN:    return 503;
+        case TRIPI_SCHED_ERR_OOM:         return 500;
+        case TRIPI_SCHED_ERR_EXPIRED:     return 408;
+        default:                          return 500;
+    }
+}
+
+const char *tripi_sched_submit_status_str(TriPiSchedSubmitStatus status) {
+    switch (status) {
+        case TRIPI_SCHED_OK:              return "ok";
+        case TRIPI_SCHED_ERR_INVALID:     return "invalid_request";
+        case TRIPI_SCHED_ERR_FULL_GLOBAL: return "queue_full_global";
+        case TRIPI_SCHED_ERR_FULL_TENANT: return "queue_full_tenant";
+        case TRIPI_SCHED_ERR_SHUTDOWN:    return "scheduler_shutdown";
+        case TRIPI_SCHED_ERR_OOM:         return "out_of_memory";
+        case TRIPI_SCHED_ERR_EXPIRED:     return "queue_timeout";
+        default:                          return "unknown";
+    }
+}
+
+const char *tripi_sched_finish_reason_str(TriPiSchedFinishReason reason) {
+    switch (reason) {
+        case TRIPI_FINISH_NONE:         return "";
+        case TRIPI_FINISH_STOP:         return "stop";
+        case TRIPI_FINISH_LENGTH:       return "length";
+        case TRIPI_FINISH_CANCELLED:    return "cancelled";
+        case TRIPI_FINISH_TIMEOUT:      return "timeout";
+        case TRIPI_FINISH_SHUTDOWN:     return "shutdown";
+        case TRIPI_FINISH_BACKPRESSURE: return "backpressure";
+        case TRIPI_FINISH_ERROR:        return "error";
+        default:                        return "error";
+    }
 }
 
 /* ---- W9.3 SSE ring storage ---- */
@@ -1883,17 +2041,441 @@ static int cmp_dbl_asc(const void *a, const void *b) {
     return (da < db) ? -1 : ((da > db) ? 1 : 0);
 }
 
-static void req_finish(TriPiScheduler *s, TriPiSchedReq *r, int rc, const char *reason_if_empty) {
-    /* Flush any trailing UTF-8 bytes */
-    if (r->stream && rc == 0) {
-        char rem[64];
-        size_t rl = tripi_sdec_finish(&r->sdec, rem, sizeof(rem));
-        if (rl > 0) (void)req_push_piece(r, -1, rem, rl);
+static inline bool sched_is_stopped(const TriPiScheduler *s) {
+    return atomic_load_explicit(&s->stop, memory_order_acquire);
+}
+
+static bool req_is_batch_eligible(const TriPiScheduler *s, const TriPiSchedReq *r);
+static bool req_wants_single_stream(const TriPiScheduler *s, const TriPiSchedReq *r, int n_waiting);
+
+/* ============================================================================
+ * S1 Centralized Queue Admission, Tenant Accounting, Fairness & Expiry Helpers
+ *
+ * ALL wait-list manipulation across single-stream, continuous batch, PixelLM,
+ * shutdown, cancel, expiry timer, and prefetch publication goes exclusively
+ * through these helpers under s->mu so global & per-tenant pending/queued/active
+ * counters, deadlines, and terminal ownership stay strictly atomic.
+ * ============================================================================ */
+static int sched_effective_max_queued(const TriPiScheduler *s) {
+    if (s && s->cfg.max_queued > 0 && s->cfg.max_queued <= TRIPI_SCHED_MAX_QUEUED_CAP) {
+        return s->cfg.max_queued;
+    }
+    return TRIPI_SCHED_MAX_QUEUED_CAP;
+}
+
+static int sched_effective_max_queued_per_tenant(const TriPiScheduler *s) {
+    if (s && s->cfg.max_queued_per_tenant > 0 &&
+        s->cfg.max_queued_per_tenant <= TRIPI_SCHED_MAX_QUEUED_TENANT_CAP) {
+        return s->cfg.max_queued_per_tenant;
+    }
+    return 0; /* 0 = per-tenant limit disabled (legacy default) */
+}
+
+static int sched_prio_bucket(TriPiSchedPriority p) {
+    if (p == TRIPI_PRIO_INTERACTIVE) return 2;
+    if (p == TRIPI_PRIO_BATCH)       return 0;
+    return 1; /* TRIPI_PRIO_NORMAL */
+}
+
+static int sched_tenant_find_locked(const TriPiScheduler *s, const char *tenant_id) {
+    const char *key = tenant_id ? tenant_id : "";
+    for (int i = 0; i < TRIPI_SCHED_MAX_TENANTS; i++) {
+        if (s->tenants[i].in_use && strcmp(s->tenants[i].tenant_id, key) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* Always succeeds under the 256 queued/pending + 64 active = 320 slot bound:
+ * reuses an existing slot, takes an unused slot, or recycles the least-recently-served
+ * completely idle slot (pending == queued == active == 0). */
+static int sched_tenant_find_or_alloc_locked(TriPiScheduler *s, const char *tenant_id) {
+    const char *key = tenant_id ? tenant_id : "";
+    int free_idx = -1;
+    int idle_victim = -1;
+    uint64_t oldest_idle = UINT64_MAX;
+
+    for (int i = 0; i < TRIPI_SCHED_MAX_TENANTS; i++) {
+        SchedTenantSlot *t = &s->tenants[i];
+        if (!t->in_use) {
+            if (free_idx < 0) free_idx = i;
+            continue;
+        }
+        if (strcmp(t->tenant_id, key) == 0) {
+            return i;
+        }
+        if (t->pending_count == 0 && t->queued_count == 0 && t->active_count == 0) {
+            if (t->last_served_seq <= oldest_idle) {
+                oldest_idle = t->last_served_seq;
+                idle_victim = i;
+            }
+        }
+    }
+    int idx = (free_idx >= 0) ? free_idx : idle_victim;
+    if (idx < 0) return -1;
+    SchedTenantSlot *t = &s->tenants[idx];
+    memset(t, 0, sizeof(*t));
+    t->in_use = true;
+    snprintf(t->tenant_id, sizeof(t->tenant_id), "%s", key);
+    return idx;
+}
+
+static TriPiSchedSubmitStatus sched_q_reserve_pending_locked(
+    TriPiScheduler *s, const char *tenant_id, int *out_tidx
+) {
+    if (out_tidx) *out_tidx = -1;
+    if (sched_is_stopped(s)) {
+        s->stats.queue_rejections_shutdown++;
+        return TRIPI_SCHED_ERR_SHUTDOWN;
+    }
+    int max_q = sched_effective_max_queued(s);
+    if (s->n_waiting + s->n_pending >= max_q) {
+        s->stats.queue_rejections_global++;
+        return TRIPI_SCHED_ERR_FULL_GLOBAL;
+    }
+    int tidx = sched_tenant_find_or_alloc_locked(s, tenant_id);
+    if (tidx < 0) {
+        s->stats.queue_rejections_global++;
+        return TRIPI_SCHED_ERR_FULL_GLOBAL;
+    }
+    int max_tq = sched_effective_max_queued_per_tenant(s);
+    if (max_tq > 0 &&
+        (s->tenants[tidx].queued_count + s->tenants[tidx].pending_count) >= max_tq) {
+        s->stats.queue_rejections_tenant++;
+        return TRIPI_SCHED_ERR_FULL_TENANT;
+    }
+    s->n_pending++;
+    s->tenants[tidx].pending_count++;
+    s->stats.pending_requests = s->n_pending;
+    if (out_tidx) *out_tidx = tidx;
+    return TRIPI_SCHED_OK;
+}
+
+static void sched_q_unreserve_pending_locked(TriPiScheduler *s, int tidx) {
+    if (s->n_pending > 0) s->n_pending--;
+    if (tidx >= 0 && tidx < TRIPI_SCHED_MAX_TENANTS && s->tenants[tidx].pending_count > 0) {
+        s->tenants[tidx].pending_count--;
+    }
+    s->stats.pending_requests = s->n_pending;
+}
+
+static void sched_recompute_earliest_deadline_locked(TriPiScheduler *s) {
+    bool found = false;
+    uint64_t earliest = UINT64_MAX;
+    for (TriPiSchedReq *r = s->wait_head; r; r = r->q_next) {
+        if (r->in_wait_queue && !r->terminal_claimed && r->has_deadline) {
+            if (!found || r->deadline_ns < earliest) {
+                earliest = r->deadline_ns;
+                found = true;
+            }
+        }
+    }
+    s->has_earliest_deadline = found;
+    s->earliest_deadline_ns  = found ? earliest : 0ULL;
+}
+
+/* Detach any queued request (head, middle, or tail) in O(1) and maintain all counters atomically. */
+static void sched_q_detach(TriPiScheduler *s, TriPiSchedReq *r) {
+    if (!s || !r || !r->in_wait_queue) return;
+    if (r->q_prev) r->q_prev->q_next = r->q_next;
+    else           s->wait_head      = r->q_next;
+    if (r->q_next) r->q_next->q_prev = r->q_prev;
+    else           s->wait_tail      = r->q_prev;
+    r->q_prev        = NULL;
+    r->q_next        = NULL;
+    r->in_wait_queue = false;
+
+    if (s->n_waiting > 0) s->n_waiting--;
+    int pb = sched_prio_bucket(r->priority);
+    if (s->n_waiting_prio[pb] > 0) s->n_waiting_prio[pb]--;
+    int tidx = r->tenant_idx;
+    if (tidx >= 0 && tidx < TRIPI_SCHED_MAX_TENANTS) {
+        if (s->tenants[tidx].queued_count > 0) s->tenants[tidx].queued_count--;
+        if (s->tenants[tidx].queued_by_prio[pb] > 0) s->tenants[tidx].queued_by_prio[pb]--;
+    }
+    if (req_is_batch_eligible(s, r) && s->n_waiting_batch > 0) {
+        s->n_waiting_batch--;
+        atomic_store_explicit(&s->waiting_batch_atomic, s->n_waiting_batch, memory_order_release);
+    }
+    s->stats.queued_requests = s->n_waiting;
+
+    if (r->has_deadline && s->has_earliest_deadline && r->deadline_ns <= s->earliest_deadline_ns) {
+        sched_recompute_earliest_deadline_locked(s);
+    }
+}
+
+/* Single authoritative queue publication helper (called under s->mu after all fallible steps,
+ * shutdown checks, and deadline checks succeed). Atomically converts pending -> queued and
+ * transfers caller's borrowed MKKV ref ONLY upon publication (TRIPI_SCHED_OK). */
+static void sched_q_push(TriPiScheduler *s, TriPiSchedReq *r,
+                         const TriPiSchedSubmit *sub, bool borrow_mkkv_ref) {
+    if (borrow_mkkv_ref && sub) {
+        r->mkkv_v2_ref         = sub->mkkv_v2_ref;
+        r->mkkv_v2_ref_ctx     = sub->mkkv_v2_ref_ctx;
+        r->mkkv_v2_ref_release = sub->mkkv_v2_ref_release;
+    }
+    int tidx = r->tenant_idx;
+    if (s->n_pending > 0) s->n_pending--;
+    if (tidx >= 0 && tidx < TRIPI_SCHED_MAX_TENANTS && s->tenants[tidx].pending_count > 0) {
+        s->tenants[tidx].pending_count--;
+    }
+
+    r->enqueued_seq  = ++s->next_enq_seq;
+    r->q_state       = REQ_STATE_QUEUED;
+    r->in_wait_queue = true;
+    r->q_prev        = s->wait_tail;
+    r->q_next        = NULL;
+    if (s->wait_tail) s->wait_tail->q_next = r;
+    else              s->wait_head         = r;
+    s->wait_tail = r;
+
+    int pb = sched_prio_bucket(r->priority);
+    s->n_waiting++;
+    s->n_waiting_prio[pb]++;
+    if (tidx >= 0 && tidx < TRIPI_SCHED_MAX_TENANTS) {
+        s->tenants[tidx].queued_count++;
+        s->tenants[tidx].queued_by_prio[pb]++;
+    }
+    if (req_is_batch_eligible(s, r)) {
+        s->n_waiting_batch++;
+        atomic_store_explicit(&s->waiting_batch_atomic, s->n_waiting_batch, memory_order_release);
+    }
+    s->stats.total_submitted++;
+    s->stats.queued_requests  = s->n_waiting;
+    s->stats.pending_requests = s->n_pending;
+
+    if (r->has_deadline) {
+        if (!s->has_earliest_deadline || r->deadline_ns < s->earliest_deadline_ns) {
+            s->earliest_deadline_ns  = r->deadline_ns;
+            s->has_earliest_deadline = true;
+            if (s->timer_cv_init) pthread_cond_signal(&s->timer_cv);
+        }
+    }
+    pthread_cond_broadcast(&s->wake_cv);
+}
+
+/* Sweep & detach all expired waiting requests (including non-head entries!) under s->mu,
+ * claiming single terminal ownership for each. Caller MUST finish them OUTSIDE s->mu. */
+static int sched_q_sweep_expired_locked(TriPiScheduler *s, uint64_t now_ns,
+                                        TriPiSchedReq **out_expired, int max_expired,
+                                        int *io_n_expired) {
+    if (!s || !s->wait_head || !s->has_earliest_deadline || now_ns < s->earliest_deadline_ns) {
+        return 0;
+    }
+    if (!out_expired || !io_n_expired || *io_n_expired >= max_expired) {
+        return 0;
+    }
+    int detached = 0;
+    TriPiSchedReq *r = s->wait_head;
+    while (r && *io_n_expired < max_expired) {
+        TriPiSchedReq *next = r->q_next;
+        if (r->q_state == REQ_STATE_QUEUED && !r->terminal_claimed &&
+            r->has_deadline && now_ns >= r->deadline_ns) {
+            sched_q_detach(s, r);
+            r->terminal_claimed = true;
+            r->q_state          = REQ_STATE_FINISHED;
+            out_expired[(*io_n_expired)++] = r;
+            detached++;
+        }
+        r = next;
+    }
+    return detached;
+}
+
+/* Fairness & priority winner peek (read-only under s->mu):
+ *  - Strict FIFO within each (tenant, priority) class (only earliest enqueued_seq head per pair).
+ *  - Equal-priority rotation across tenants via monotonic last_served_seq cursor (ties by FIFO).
+ *  - Priority precedence: INTERACTIVE > NORMAL > BATCH.
+ *  - Bounded starvation prevention: after STARVATION_MAX_TURNS consecutive higher-priority
+ *    admissions while lower-priority work waits, promotes the waiting lower-priority class. */
+static TriPiSchedReq *sched_q_peek_winner_locked(TriPiScheduler *s, bool *out_was_boost) {
+    if (out_was_boost) *out_was_boost = false;
+    if (!s || !s->wait_head) return NULL;
+
+    uint64_t seen[3][TRIPI_SCHED_TENANT_BITWORDS];
+    memset(seen, 0, sizeof(seen));
+    TriPiSchedReq *best[3] = { NULL, NULL, NULL };
+    uint64_t best_served[3] = { UINT64_MAX, UINT64_MAX, UINT64_MAX };
+
+    for (TriPiSchedReq *r = s->wait_head; r; r = r->q_next) {
+        if (!r->in_wait_queue || r->terminal_claimed || r->q_state != REQ_STATE_QUEUED) continue;
+        int b = sched_prio_bucket(r->priority);
+        int tidx = r->tenant_idx;
+        if (tidx >= 0 && tidx < TRIPI_SCHED_MAX_TENANTS) {
+            int word = tidx >> 6;
+            uint64_t bit = 1ULL << (unsigned)(tidx & 63);
+            if (seen[b][word] & bit) {
+                continue; /* Preserve strict FIFO per (tenant, priority): only consider head */
+            }
+            seen[b][word] |= bit;
+        }
+        uint64_t served = (tidx >= 0 && tidx < TRIPI_SCHED_MAX_TENANTS)
+                        ? s->tenants[tidx].last_served_seq : 0ULL;
+        if (!best[b] || served < best_served[b] ||
+            (served == best_served[b] && r->enqueued_seq < best[b]->enqueued_seq)) {
+            best[b]        = r;
+            best_served[b] = served;
+        }
+    }
+
+    int lim = (s->starvation_limit > 0) ? s->starvation_limit : TRIPI_SCHED_STARVATION_MAX_TURNS;
+    if (best[0] && (best[1] || best[2]) && s->consec_above_batch >= lim) {
+        if (out_was_boost) *out_was_boost = true;
+        return best[0];
+    }
+    if (best[1] && best[2] && s->consec_above_normal >= lim) {
+        if (out_was_boost) *out_was_boost = true;
+        return best[1];
+    }
+    if (best[2]) return best[2];
+    if (best[1]) return best[1];
+    return best[0];
+}
+
+static void sched_q_commit_select_locked(TriPiScheduler *s, TriPiSchedReq *r, bool was_boost) {
+    int pb = sched_prio_bucket(r->priority);
+    if (pb == 0) {
+        s->consec_above_batch = 0;
+    } else {
+        if (s->n_waiting_prio[0] > 0) s->consec_above_batch++;
+        else                          s->consec_above_batch = 0;
+    }
+    if (pb == 1) {
+        s->consec_above_normal = 0;
+    } else if (pb == 2) {
+        if (s->n_waiting_prio[1] > 0) s->consec_above_normal++;
+        else                          s->consec_above_normal = 0;
+    }
+    if (was_boost) {
+        s->stats.queue_starvation_boosts++;
+    }
+
+    int tidx = r->tenant_idx;
+    if (tidx >= 0 && tidx < TRIPI_SCHED_MAX_TENANTS) {
+        s->tenants[tidx].last_served_seq = ++s->fair_service_tick;
+    }
+
+    sched_q_detach(s, r);
+    r->q_state = REQ_STATE_ACTIVE;
+    if (tidx >= 0 && tidx < TRIPI_SCHED_MAX_TENANTS) {
+        s->tenants[tidx].active_count++;
+    }
+}
+
+/* Centralized dequeue helper (called under s->mu):
+ *  1. Checks deadlines & detaches expired waiters BEFORE any slot allocation.
+ *  2. Selects the fairness/priority-winning eligible head.
+ *  3. Enforces active-batch mode compatibility (signals *out_need_drain so active batches drain
+ *     rather than starving incompatible waiting single-stream/MKKV/multimodal work).
+ *  4. Allocates active slot when need_slot==true BEFORE detaching (zero state mutation on failure).
+ *  5. Detaches winner, updates fairness/starvation cursors, and transitions it to ACTIVE. */
+static TriPiSchedReq *sched_q_select_next(
+    TriPiScheduler *s,
+    SchedSelectMode mode,
+    bool need_slot,
+    bool reject_single_when_idle,
+    int *out_slot_id,
+    bool *out_need_drain,
+    TriPiSchedReq **out_expired,
+    int max_expired,
+    int *io_n_expired
+) {
+    if (out_slot_id) *out_slot_id = -1;
+    if (out_need_drain) *out_need_drain = false;
+    if (!s || !s->wait_head) return NULL;
+
+    /* Check deadlines on EVERY dequeue BEFORE slot allocation */
+    (void)sched_q_sweep_expired_locked(s, sched_mono_ns(), out_expired, max_expired, io_n_expired);
+    if (!s->wait_head) return NULL;
+
+    bool was_boost = false;
+    TriPiSchedReq *winner = sched_q_peek_winner_locked(s, &was_boost);
+    if (!winner) return NULL;
+
+    if (mode == SCHED_SEL_BATCH_COMPAT && !req_is_batch_eligible(s, winner)) {
+        if (out_need_drain) *out_need_drain = true;
+        return NULL;
+    }
+    if (reject_single_when_idle && req_wants_single_stream(s, winner, s->n_waiting - 1)) {
+        return NULL;
+    }
+
+    if (need_slot) {
+        int sid = sched_alloc_active_slot_locked(s, winner->req_gen);
+        if (sid < 0) return NULL;
+        if (out_slot_id) *out_slot_id = sid;
+    }
+
+    sched_q_commit_select_locked(s, winner, was_boost);
+    return winner;
+}
+
+/* Centralized cancel-in-queue helper (called under s->mu).
+ * If `r` is currently queued and unclaimed, atomically detaches it, claims single terminal
+ * ownership, increments in_flight_cancels, and returns true (caller MUST finish `r` OUTSIDE
+ * s->mu via req_finish_ex). Otherwise wakes the scheduler and returns false. */
+static bool sched_q_cancel(TriPiScheduler *s, TriPiSchedReq *r) {
+    if (!s || !r) return false;
+    if (r->q_state == REQ_STATE_QUEUED && !r->terminal_claimed) {
+        sched_q_detach(s, r);
+        r->terminal_claimed = true;
+        r->q_state          = REQ_STATE_FINISHED;
+        s->in_flight_cancels++;
+        pthread_cond_broadcast(&s->wake_cv);
+        if (s->timer_cv_init) pthread_cond_signal(&s->timer_cv);
+        return true;
+    }
+    pthread_cond_broadcast(&s->wake_cv);
+    return false;
+}
+
+/* Idempotent active->finished state transition under s->mu. */
+static void sched_q_mark_finished_locked(TriPiScheduler *s, TriPiSchedReq *r) {
+    if (!s || !r) return;
+    if (r->q_state == REQ_STATE_ACTIVE) {
+        int tidx = r->tenant_idx;
+        if (tidx >= 0 && tidx < TRIPI_SCHED_MAX_TENANTS && s->tenants[tidx].active_count > 0) {
+            s->tenants[tidx].active_count--;
+        }
+    }
+    r->q_state          = REQ_STATE_FINISHED;
+    r->terminal_claimed = true;
+}
+
+static void req_finish_ex(TriPiScheduler *s, TriPiSchedReq *r, int rc,
+                          TriPiSchedFinishReason explicit_reason,
+                          const char *reason_if_empty,
+                          bool from_detached_cancel) {
+    bool is_non_normal = (rc != 0 ||
+                          explicit_reason == TRIPI_FINISH_TIMEOUT ||
+                          explicit_reason == TRIPI_FINISH_CANCELLED ||
+                          explicit_reason == TRIPI_FINISH_SHUTDOWN ||
+                          explicit_reason == TRIPI_FINISH_BACKPRESSURE ||
+                          explicit_reason == TRIPI_FINISH_ERROR);
+
+    /* Flush trailing UTF-8 bytes ONLY on normal non-cancelled completion with generated tokens */
+    if (r->stream && !is_non_normal && r->n_gen > 0) {
+        pthread_mutex_lock(&r->mu);
+        bool cflag = (r->cancelled || r->client_closed);
+        pthread_mutex_unlock(&r->mu);
+        if (!cflag) {
+            char rem[64];
+            size_t rl = tripi_sdec_finish(&r->sdec, rem, sizeof(rem));
+            if (rl > 0) (void)req_push_piece(r, -1, rem, rl);
+        }
     }
 
     double now = sched_mono_sec();
     double pf_s = (r->t_pf_end > r->t_pf_start) ? (r->t_pf_end - r->t_pf_start) : 0.0;
     double dec_s = (r->t_pf_end > 0.0 && now > r->t_pf_end) ? (now - r->t_pf_end) : 0.0;
+    if (r->n_itl > 0) {
+        qsort(r->itl_ms, (size_t)r->n_itl, sizeof(double), cmp_dbl_asc);
+    }
+
+    bool was_cancel = false;
+    bool was_timeout = false;
+    pthread_mutex_lock(&r->mu);
     if (r->stats.prompt_tokens == 0) {
         r->stats.prompt_tokens    = r->n_prompt;
         r->stats.generated_tokens = r->n_gen;
@@ -1908,27 +2490,71 @@ static void req_finish(TriPiScheduler *s, TriPiSchedReq *r, int rc, const char *
         r->stats.pld_l1_accepted  = r->pld_accepted;
         r->stats.toks_per_pass    = (r->passes > 0) ? ((double)r->n_gen / (double)r->passes) : 1.0;
         if (r->n_itl > 0) {
-            qsort(r->itl_ms, (size_t)r->n_itl, sizeof(double), cmp_dbl_asc);
             r->stats.itl_p50_ms = r->itl_ms[(int)(0.50 * (double)(r->n_itl - 1))];
             r->stats.itl_p95_ms = r->itl_ms[(int)(0.95 * (double)(r->n_itl - 1))];
             r->stats.itl_p99_ms = r->itl_ms[(int)(0.99 * (double)(r->n_itl - 1))];
         }
     }
 
-    bool was_cancel = false;
-    pthread_mutex_lock(&r->mu);
-    if (!r->stats.finish_reason[0]) {
+    /* Classify authoritative typed finish reason once (TIMEOUT distinct from CANCELLED) */
+    TriPiSchedFinishReason fin = explicit_reason;
+    if (fin == TRIPI_FINISH_TIMEOUT) {
+        r->timed_out = true;
         snprintf(r->stats.finish_reason, sizeof(r->stats.finish_reason), "%s",
-                 reason_if_empty ? reason_if_empty : "stop");
+                 (reason_if_empty && reason_if_empty[0]) ? reason_if_empty : "timeout");
+        was_timeout = true;
+    } else if (fin == TRIPI_FINISH_SHUTDOWN) {
+        snprintf(r->stats.finish_reason, sizeof(r->stats.finish_reason), "shutdown");
+        was_cancel = true;
+    } else if (fin == TRIPI_FINISH_CANCELLED) {
+        if (!r->stats.finish_reason[0]) {
+            const char *cr = r->cancel_reason[0] ? r->cancel_reason
+                           : ((reason_if_empty && reason_if_empty[0]) ? reason_if_empty : "cancelled");
+            snprintf(r->stats.finish_reason, sizeof(r->stats.finish_reason), "%s", cr);
+        }
+        was_cancel = true;
+    } else {
+        if (r->stats.finish_reason[0] && strcmp(r->stats.finish_reason, "backpressure") == 0) {
+            fin = TRIPI_FINISH_BACKPRESSURE;
+            was_cancel = true;
+        } else if (r->cancelled || r->client_closed) {
+            fin = TRIPI_FINISH_CANCELLED;
+            if (!r->stats.finish_reason[0]) {
+                const char *cr = r->cancel_reason[0] ? r->cancel_reason
+                               : ((reason_if_empty && reason_if_empty[0]) ? reason_if_empty : "cancelled");
+                snprintf(r->stats.finish_reason, sizeof(r->stats.finish_reason), "%s", cr);
+            }
+            was_cancel = true;
+        } else if (rc != 0 || fin == TRIPI_FINISH_ERROR ||
+                   (r->stats.finish_reason[0] && strcmp(r->stats.finish_reason, "error") == 0) ||
+                   (reason_if_empty && strcmp(reason_if_empty, "error") == 0)) {
+            fin = TRIPI_FINISH_ERROR;
+            if (!r->stats.finish_reason[0]) {
+                snprintf(r->stats.finish_reason, sizeof(r->stats.finish_reason), "error");
+            }
+        } else if ((r->stats.finish_reason[0] && strcmp(r->stats.finish_reason, "length") == 0) ||
+                   (reason_if_empty && strcmp(reason_if_empty, "length") == 0)) {
+            fin = TRIPI_FINISH_LENGTH;
+            if (!r->stats.finish_reason[0]) {
+                snprintf(r->stats.finish_reason, sizeof(r->stats.finish_reason), "length");
+            }
+        } else {
+            fin = TRIPI_FINISH_STOP;
+            if (!r->stats.finish_reason[0]) {
+                snprintf(r->stats.finish_reason, sizeof(r->stats.finish_reason), "%s",
+                         (reason_if_empty && reason_if_empty[0]) ? reason_if_empty : "stop");
+            }
+        }
     }
-    was_cancel = (r->cancelled || r->client_closed);
-    r->status_rc = rc;
-    r->done      = true;
+
+    r->finish_reason = fin;
+    r->status_rc     = rc;
+    r->done          = true;
     pthread_cond_broadcast(&r->done_cv);
     pthread_mutex_unlock(&r->mu);
     efd_signal(r->wake_efd);
 
-    /* Discard any unconsumed disk prefetch belonging to this request */
+    /* Discard any unconsumed disk prefetch strictly OUTSIDE s->mu */
     sched_disk_prefetch_discard(s, r->req_gen);
 
     /* Zero-copy turn-boundary checkpoint save for multi-turn agent conversations */
@@ -1936,7 +2562,7 @@ static void req_finish(TriPiScheduler *s, TriPiSchedReq *r, int rc, const char *
     char     turn_key[TRIPI_SHA256_HEX];
     turn_key[0] = '\0';
     int32_t turn_pos = 0;
-    if (rc == 0 && !was_cancel && r->slot_id >= 0 && r->save_turn_checkpoint &&
+    if (rc == 0 && !was_cancel && !was_timeout && r->slot_id >= 0 && r->save_turn_checkpoint &&
         (r->opts.state_option_flags & TRIPI_STATE_OPT_NO_PREFIX_REUSE) == 0ULL &&
         r->prefix_len >= 16 && r->pos > r->prefix_len && r->pos <= r->n_prompt + r->n_gen &&
         s->cfg.max_prefix_slots > 0 && r->ctx_key[0]) {
@@ -1954,6 +2580,7 @@ static void req_finish(TriPiScheduler *s, TriPiSchedReq *r, int rc, const char *
     }
 
     pthread_mutex_lock(&s->mu);
+    sched_q_mark_finished_locked(s, r);
     if (r->pinned_entry_idx >= 0 && r->pinned_entry_idx < TRIPI_SCHED_MAX_SLOTS &&
         s->prefixes[r->pinned_entry_idx].pin_count > 0) {
         s->prefixes[r->pinned_entry_idx].pin_count--;
@@ -1970,14 +2597,28 @@ static void req_finish(TriPiScheduler *s, TriPiSchedReq *r, int rc, const char *
         }
         r->slot_id = -1;
     }
-    if (was_cancel) s->stats.total_cancelled++;
-    else            s->stats.total_completed++;
+    if (was_timeout) {
+        s->stats.total_expired++;
+        s->stats.queue_timeouts++;
+    } else if (was_cancel) {
+        s->stats.total_cancelled++;
+    } else {
+        s->stats.total_completed++;
+    }
     (void)sched_compute_effective_B_locked(s);
+    if (from_detached_cancel) {
+        if (s->in_flight_cancels > 0) s->in_flight_cancels--;
+        if (s->in_flight_cancels == 0) pthread_cond_broadcast(&s->excl_cv);
+    }
     pthread_mutex_unlock(&s->mu);
     free(turn_toks);
 
-    /* Release inference thread's ref */
+    /* Release scheduler's ref (exact-once per request) */
     tripi_sched_req_release(r);
+}
+
+static void req_finish(TriPiScheduler *s, TriPiSchedReq *r, int rc, const char *reason_if_empty) {
+    req_finish_ex(s, r, rc, TRIPI_FINISH_NONE, reason_if_empty, false);
 }
 
 static bool req_record_token(TriPiScheduler *s, TriPiSchedReq *r, int32_t tok_id, bool *out_stop) {
@@ -2052,10 +2693,6 @@ typedef struct {
     TriPiSchedReq  *req;
     bool            can_migrate;
 } SingleCbCtx;
-
-static inline bool sched_is_stopped(const TriPiScheduler *s) {
-    return atomic_load_explicit(&s->stop, memory_order_acquire);
-}
 
 static bool single_yield_check(void *user) {
     SingleCbCtx *sc = (SingleCbCtx *)user;
@@ -2677,7 +3314,10 @@ static int sched_adaptive_admission_cap_locked(TriPiScheduler *s, int base_eff) 
     return cap;
 }
 
-static void sched_admit_batch_locked(TriPiScheduler *s) {
+static void sched_admit_batch_ex_locked(TriPiScheduler *s,
+                                        TriPiSchedReq **out_expired,
+                                        int max_expired,
+                                        int *io_n_expired) {
     /* W9.2: measure today's cap with no adaptive limit in force (the step cap is re-decided below,
      * still under s->mu), then apply this step's cap, which is never above it. */
     s->adaptive_cap_B = 0;
@@ -2688,22 +3328,16 @@ static void sched_admit_batch_locked(TriPiScheduler *s) {
         atomic_store_explicit(&s->eff_batch_atomic, eff_B, memory_order_release);
     }
     while (s->n_active < eff_B && s->wait_head) {
-        TriPiSchedReq *r = s->wait_head;
-        /* Don't mix B=1 single-stream-only requests (incl. MKKV/literal_hints) into an active batch (Codex R17 P1-01) */
-        if (s->n_active > 0 && !req_is_batch_eligible(s, r)) break;
-        if (s->n_active == 0 && req_wants_single_stream(s, r, s->n_waiting - 1)) break;
-
-        int sid = sched_alloc_active_slot_locked(s, r->req_gen);
-        if (sid < 0) break;
-
-        /* Pop from wait queue */
-        s->wait_head = r->q_next;
-        if (!s->wait_head) s->wait_tail = NULL;
-        r->q_next = NULL;
-        s->n_waiting--;
-        if (req_is_batch_eligible(s, r) && s->n_waiting_batch > 0) {
-            s->n_waiting_batch--;
-            atomic_store_explicit(&s->waiting_batch_atomic, s->n_waiting_batch, memory_order_release);
+        int sid = -1;
+        bool need_drain = false;
+        SchedSelectMode mode = (s->n_active > 0) ? SCHED_SEL_BATCH_COMPAT : SCHED_SEL_ANY;
+        TriPiSchedReq *r = sched_q_select_next(
+            s, mode, /*need_slot=*/true,
+            /*reject_single_when_idle=*/(s->n_active == 0),
+            &sid, &need_drain, out_expired, max_expired, io_n_expired);
+        if (!r) {
+            if (need_drain) s->stats.queue_batch_drains++;
+            break;
         }
 
         r->slot_id    = sid;
@@ -2737,6 +3371,10 @@ static void sched_admit_batch_locked(TriPiScheduler *s) {
         if (s->n_active > s->stats.max_observed_batch) s->stats.max_observed_batch = s->n_active;
     }
     (void)sched_compute_effective_B_locked(s);
+}
+
+static inline void sched_admit_batch_locked(TriPiScheduler *s) {
+    sched_admit_batch_ex_locked(s, NULL, 0, NULL);
 }
 
 static void sched_prepare_newly_admitted(TriPiScheduler *s) {
@@ -3500,20 +4138,27 @@ static void sched_step_active_batch(TriPiScheduler *s) {
     }
 }
 
-static void sched_admit_pixellm_locked(TriPiScheduler *s) {
+static void sched_admit_pixellm_ex_locked(TriPiScheduler *s,
+                                          TriPiSchedReq **out_expired,
+                                          int max_expired,
+                                          int *io_n_expired) {
     int cap_b = sched_backend_max_batch(&s->info);
     int max_b = min_i(max_i(1, s->cfg.max_batch), cap_b);
     while (s->n_active < max_b && s->wait_head) {
-        TriPiSchedReq *r = s->wait_head;
-        s->wait_head = r->q_next;
-        if (!s->wait_head) s->wait_tail = NULL;
-        r->q_next = NULL;
-        s->n_waiting--;
+        TriPiSchedReq *r = sched_q_select_next(
+            s, SCHED_SEL_PIXELLM, /*need_slot=*/false,
+            /*reject_single_when_idle=*/false,
+            NULL, NULL, out_expired, max_expired, io_n_expired);
+        if (!r) break;
         s->active[s->n_active++] = r;
     }
     s->stats.active_requests = s->n_active;
     s->stats.queued_requests = s->n_waiting;
     if (s->n_active > s->stats.max_observed_batch) s->stats.max_observed_batch = s->n_active;
+}
+
+static inline void sched_admit_pixellm_locked(TriPiScheduler *s) {
+    sched_admit_pixellm_ex_locked(s, NULL, 0, NULL);
 }
 
 static void sched_step_pixellm_batch(TriPiScheduler *s) {
@@ -3758,6 +4403,48 @@ static void sched_step_pixellm_batch(TriPiScheduler *s) {
 }
 
 /* ============================================================================
+ * Independent Monotonic Queue-Expiry Timer Thread (CLOCK_MONOTONIC)
+ *
+ * Wakes on earliest queued deadline EVEN WHILE scheduler_main is blocked in a
+ * long engine prefill/decode call. Detaches expired waiting requests (including
+ * non-head entries) under s->mu, then finishes them with TRIPI_FINISH_TIMEOUT
+ * and discards disk prefetches strictly OUTSIDE s->mu.
+ * ============================================================================ */
+static void *sched_expiry_timer_main(void *arg) {
+    TriPiScheduler *s = (TriPiScheduler *)arg;
+    TriPiSchedReq *expired[TRIPI_SCHED_MAX_QUEUED_CAP];
+
+    for (;;) {
+        int n_exp = 0;
+        pthread_mutex_lock(&s->mu);
+        for (;;) {
+            if (sched_is_stopped(s)) {
+                pthread_mutex_unlock(&s->mu);
+                return NULL;
+            }
+            uint64_t now_ns = sched_mono_ns();
+            (void)sched_q_sweep_expired_locked(s, now_ns, expired,
+                                               TRIPI_SCHED_MAX_QUEUED_CAP, &n_exp);
+            if (n_exp > 0) {
+                pthread_cond_broadcast(&s->wake_cv);
+                break;
+            }
+            if (!s->has_earliest_deadline) {
+                pthread_cond_wait(&s->timer_cv, &s->mu);
+            } else {
+                struct timespec ts = sched_ns_to_timespec(s->earliest_deadline_ns);
+                (void)pthread_cond_timedwait(&s->timer_cv, &s->mu, &ts);
+            }
+        }
+        pthread_mutex_unlock(&s->mu);
+
+        for (int i = 0; i < n_exp; i++) {
+            req_finish_ex(s, expired[i], -ETIMEDOUT, TRIPI_FINISH_TIMEOUT, "timeout", false);
+        }
+    }
+}
+
+/* ============================================================================
  * Single-Owner Scheduler Main Loop
  * ============================================================================ */
 static void *scheduler_main(void *arg) {
@@ -3769,51 +4456,51 @@ static void *scheduler_main(void *arg) {
     }
     /* Scheduler thread executes tid=0 of the A720 v2 pool; pin it directly to P.cpu_ids[0]. */
     tripi_v2_pin_caller();
+
+    TriPiSchedReq *expired[TRIPI_SCHED_MAX_QUEUED_CAP];
     for (;;) {
         TriPiSchedReq *single_req = NULL;
         ExclusiveJob  *excl = NULL;
+        int n_exp = 0;
 
         pthread_mutex_lock(&s->mu);
         while (!sched_is_stopped(s) && s->n_active == 0 && s->n_waiting == 0 && !s->excl_job) {
             pthread_cond_wait(&s->wake_cv, &s->mu);
         }
         if (sched_is_stopped(s)) {
-            /* Cancel all queued requests cleanly */
-            while (s->wait_head) {
+            /* Detach and claim all remaining queued & active requests via centralized helpers */
+            TriPiSchedReq *to_shutdown[TRIPI_SCHED_MAX_QUEUED_CAP + TRIPI_SCHED_MAX_CAP_BATCH];
+            int n_sd = 0;
+            while (s->wait_head && n_sd < (int)(sizeof(to_shutdown) / sizeof(to_shutdown[0]))) {
                 TriPiSchedReq *r = s->wait_head;
-                s->wait_head = r->q_next;
-                r->q_next = NULL;
-                s->n_waiting--;
-                if (req_is_batch_eligible(s, r) && s->n_waiting_batch > 0) {
-                    s->n_waiting_batch--;
-                    atomic_store_explicit(&s->waiting_batch_atomic, s->n_waiting_batch, memory_order_release);
+                sched_q_detach(s, r);
+                if (!r->terminal_claimed) {
+                    r->terminal_claimed = true;
+                    r->q_state          = REQ_STATE_FINISHED;
+                    to_shutdown[n_sd++] = r;
                 }
-                pthread_mutex_unlock(&s->mu);
-                req_finish(s, r, -ECANCELED, "shutdown");
-                pthread_mutex_lock(&s->mu);
             }
-            s->wait_tail = NULL;
-            s->n_waiting_batch = 0;
-            atomic_store_explicit(&s->waiting_batch_atomic, 0, memory_order_release);
             if (s->excl_job) {
                 s->excl_job->rc   = -ECANCELED;
                 s->excl_job->done = true;
                 s->excl_job       = NULL;
                 pthread_cond_broadcast(&s->excl_cv);
             }
-            TriPiSchedReq *to_cancel[TRIPI_SCHED_MAX_CAP_BATCH];
-            int n_cancel = 0;
             for (int i = 0; i < s->n_active; i++) {
                 if (s->active[i]) {
-                    to_cancel[n_cancel++] = s->active[i];
+                    TriPiSchedReq *r = s->active[i];
                     s->active[i] = NULL;
+                    sched_q_mark_finished_locked(s, r);
+                    if (n_sd < (int)(sizeof(to_shutdown) / sizeof(to_shutdown[0]))) {
+                        to_shutdown[n_sd++] = r;
+                    }
                 }
             }
             s->n_active = 0;
             s->stats.active_requests = 0;
             pthread_mutex_unlock(&s->mu);
-            for (int i = 0; i < n_cancel; i++) {
-                req_finish(s, to_cancel[i], -ECANCELED, "shutdown");
+            for (int i = 0; i < n_sd; i++) {
+                req_finish_ex(s, to_shutdown[i], -ECANCELED, TRIPI_FINISH_SHUTDOWN, "shutdown", false);
             }
             break;
         }
@@ -3832,6 +4519,17 @@ static void *scheduler_main(void *arg) {
             continue;
         }
 
+        /* Sweep any expired queued requests BEFORE admission or coalescing */
+        (void)sched_q_sweep_expired_locked(s, sched_mono_ns(), expired,
+                                           TRIPI_SCHED_MAX_QUEUED_CAP, &n_exp);
+        if (n_exp > 0 && s->n_active == 0 && s->n_waiting == 0) {
+            pthread_mutex_unlock(&s->mu);
+            for (int i = 0; i < n_exp; i++) {
+                req_finish_ex(s, expired[i], -ETIMEDOUT, TRIPI_FINISH_TIMEOUT, "timeout", false);
+            }
+            continue;
+        }
+
         /* Optional micro-coalescing ONLY when explicitly configured (>0) and batch starting */
         if (s->n_active == 0 && s->n_waiting == 1 && s->cfg.coalesce_us > 0 && s->info.can_batch) {
             struct timespec ts;
@@ -3841,54 +4539,65 @@ static void *scheduler_main(void *arg) {
             while (!sched_is_stopped(s) && s->n_waiting == 1 && !s->excl_job) {
                 if (pthread_cond_timedwait(&s->wake_cv, &s->mu, &ts) == ETIMEDOUT) break;
             }
+            (void)sched_q_sweep_expired_locked(s, sched_mono_ns(), expired,
+                                               TRIPI_SCHED_MAX_QUEUED_CAP, &n_exp);
         }
 
         if (s->info.family == TRIPI_FAMILY_PIXELLM) {
             if (s->n_active == 0 && s->n_waiting == 1 && !s->cfg.force_batch_path) {
-                single_req   = s->wait_head;
-                s->wait_head = single_req->q_next;
-                if (!s->wait_head) s->wait_tail = NULL;
-                single_req->q_next = NULL;
-                s->n_waiting--;
-                s->single_active = single_req;
-                s->stats.active_requests = 1;
-                s->stats.queued_requests = s->n_waiting;
-                if (1 > s->stats.max_observed_batch) s->stats.max_observed_batch = 1;
+                single_req = sched_q_select_next(
+                    s, SCHED_SEL_PIXELLM, false, false,
+                    NULL, NULL, expired, TRIPI_SCHED_MAX_QUEUED_CAP, &n_exp);
+                if (single_req) {
+                    s->single_active = single_req;
+                    s->stats.active_requests = 1;
+                    s->stats.queued_requests = s->n_waiting;
+                    if (1 > s->stats.max_observed_batch) s->stats.max_observed_batch = 1;
+                }
                 pthread_mutex_unlock(&s->mu);
-
-                (void)run_single_stream_request(s, single_req);
+                for (int i = 0; i < n_exp; i++) {
+                    req_finish_ex(s, expired[i], -ETIMEDOUT, TRIPI_FINISH_TIMEOUT, "timeout", false);
+                }
+                if (single_req) (void)run_single_stream_request(s, single_req);
                 continue;
             }
-            sched_admit_pixellm_locked(s);
+            sched_admit_pixellm_ex_locked(s, expired, TRIPI_SCHED_MAX_QUEUED_CAP, &n_exp);
             pthread_mutex_unlock(&s->mu);
+            for (int i = 0; i < n_exp; i++) {
+                req_finish_ex(s, expired[i], -ETIMEDOUT, TRIPI_FINISH_TIMEOUT, "timeout", false);
+            }
             if (s->n_active > 0) {
                 sched_step_pixellm_batch(s);
             }
             continue;
         }
 
-        if (s->n_active == 0 && s->wait_head && req_wants_single_stream(s, s->wait_head, s->n_waiting - 1)) {
-            single_req   = s->wait_head;
-            s->wait_head = single_req->q_next;
-            if (!s->wait_head) s->wait_tail = NULL;
-            single_req->q_next = NULL;
-            s->n_waiting--;
-            if (req_is_batch_eligible(s, single_req) && s->n_waiting_batch > 0) {
-                s->n_waiting_batch--;
-                atomic_store_explicit(&s->waiting_batch_atomic, s->n_waiting_batch, memory_order_release);
+        if (s->n_active == 0 && s->wait_head) {
+            TriPiSchedReq *peek = sched_q_peek_winner_locked(s, NULL);
+            if (peek && req_wants_single_stream(s, peek, s->n_waiting - 1)) {
+                single_req = sched_q_select_next(
+                    s, SCHED_SEL_ANY, false, false,
+                    NULL, NULL, expired, TRIPI_SCHED_MAX_QUEUED_CAP, &n_exp);
+                if (single_req) {
+                    s->single_active = single_req;
+                    s->stats.active_requests = 1;
+                    s->stats.queued_requests = s->n_waiting;
+                    if (1 > s->stats.max_observed_batch) s->stats.max_observed_batch = 1;
+                }
+                pthread_mutex_unlock(&s->mu);
+                for (int i = 0; i < n_exp; i++) {
+                    req_finish_ex(s, expired[i], -ETIMEDOUT, TRIPI_FINISH_TIMEOUT, "timeout", false);
+                }
+                if (single_req) (void)run_single_stream_request(s, single_req);
+                continue;
             }
-            s->single_active = single_req;
-            s->stats.active_requests = 1;
-            s->stats.queued_requests = s->n_waiting;
-            if (1 > s->stats.max_observed_batch) s->stats.max_observed_batch = 1;
-            pthread_mutex_unlock(&s->mu);
-
-            (void)run_single_stream_request(s, single_req);
-            continue;
         }
 
-        sched_admit_batch_locked(s);
+        sched_admit_batch_ex_locked(s, expired, TRIPI_SCHED_MAX_QUEUED_CAP, &n_exp);
         pthread_mutex_unlock(&s->mu);
+        for (int i = 0; i < n_exp; i++) {
+            req_finish_ex(s, expired[i], -ETIMEDOUT, TRIPI_FINISH_TIMEOUT, "timeout", false);
+        }
 
         if (s->n_active > 0) {
             sched_step_active_batch(s);
@@ -3902,6 +4611,9 @@ static void *scheduler_main(void *arg) {
  * ============================================================================ */
 TriPiScheduler *tripi_scheduler_create(TriPiEngine *eng, const TriPiSchedulerConfig *cfg_opt) {
     if (!eng) return NULL;
+    if (cfg_opt && tripi_scheduler_config_validate(cfg_opt, NULL, 0) != 0) {
+        return NULL;
+    }
     TriPiScheduler *s = (TriPiScheduler *)calloc(1, sizeof(TriPiScheduler));
     if (!s) return NULL;
     s->eng = eng;
@@ -3928,6 +4640,7 @@ TriPiScheduler *tripi_scheduler_create(TriPiEngine *eng, const TriPiSchedulerCon
         s->cfg.sse_hard_water_bytes = s->cfg.sse_high_water_bytes * 4u;
     }
     if (s->cfg.sse_stall_deadline_ms <= 0) s->cfg.sse_stall_deadline_ms = 5000;
+    s->starvation_limit = TRIPI_SCHED_STARVATION_MAX_TURNS;
 
     if (s->cfg.checkpoint_dir && s->cfg.checkpoint_dir[0]) {
         struct stat st;
@@ -3981,17 +4694,43 @@ TriPiScheduler *tripi_scheduler_create(TriPiEngine *eng, const TriPiSchedulerCon
     pthread_mutex_init(&s->mu, NULL);
     pthread_cond_init(&s->wake_cv, NULL);
     pthread_cond_init(&s->excl_cv, NULL);
+    sched_cond_init_monotonic(&s->timer_cv);
+    s->timer_cv_init = true;
 
     pthread_mutex_lock(&s->mu);
     (void)sched_compute_effective_B_locked(s);
+    s->stats.max_queued_cap            = sched_effective_max_queued(s);
+    s->stats.max_queued_per_tenant_cap = sched_effective_max_queued_per_tenant(s);
+    s->stats.queue_timeout_policy_ms   = s->cfg.queue_timeout_ms;
     pthread_mutex_unlock(&s->mu);
 
     if (s->checkpoint_dir[0]) {
         (void)sched_disk_worker_start(s);
     }
 
-    if (pthread_create(&s->thread, NULL, scheduler_main, s) != 0) {
+    if (pthread_create(&s->timer_thread, NULL, sched_expiry_timer_main, s) != 0) {
         sched_disk_worker_destroy(s);
+        pthread_cond_destroy(&s->timer_cv);
+        s->timer_cv_init = false;
+        pthread_cond_destroy(&s->excl_cv);
+        pthread_cond_destroy(&s->wake_cv);
+        pthread_mutex_destroy(&s->mu);
+        free(s->flat_ids); free(s->argmax_buf); free(s->h_batch_buf); free(s->h_greedy_buf); free(s->h_sampled_buf); free(s->logits_buf);
+        free(s);
+        return NULL;
+    }
+    s->timer_thread_started = true;
+
+    if (pthread_create(&s->thread, NULL, scheduler_main, s) != 0) {
+        pthread_mutex_lock(&s->mu);
+        atomic_store_explicit(&s->stop, true, memory_order_release);
+        pthread_cond_broadcast(&s->timer_cv);
+        pthread_mutex_unlock(&s->mu);
+        pthread_join(s->timer_thread, NULL);
+        s->timer_thread_started = false;
+        sched_disk_worker_destroy(s);
+        pthread_cond_destroy(&s->timer_cv);
+        s->timer_cv_init = false;
         pthread_cond_destroy(&s->excl_cv);
         pthread_cond_destroy(&s->wake_cv);
         pthread_mutex_destroy(&s->mu);
@@ -4013,6 +4752,9 @@ void tripi_scheduler_stop(TriPiScheduler *s) {
     if (s->single_active) {
         pthread_mutex_lock(&s->single_active->mu);
         s->single_active->cancelled = true;
+        if (!s->single_active->cancel_reason[0]) {
+            snprintf(s->single_active->cancel_reason, sizeof(s->single_active->cancel_reason), "shutdown");
+        }
         pthread_cond_broadcast(&s->single_active->drain_cv);
         pthread_mutex_unlock(&s->single_active->mu);
         efd_signal(s->single_active->wake_efd);
@@ -4021,6 +4763,9 @@ void tripi_scheduler_stop(TriPiScheduler *s) {
         if (s->active[i]) {
             pthread_mutex_lock(&s->active[i]->mu);
             s->active[i]->cancelled = true;
+            if (!s->active[i]->cancel_reason[0]) {
+                snprintf(s->active[i]->cancel_reason, sizeof(s->active[i]->cancel_reason), "shutdown");
+            }
             pthread_cond_broadcast(&s->active[i]->drain_cv);
             pthread_mutex_unlock(&s->active[i]->mu);
             efd_signal(s->active[i]->wake_efd);
@@ -4028,12 +4773,24 @@ void tripi_scheduler_stop(TriPiScheduler *s) {
     }
     pthread_cond_broadcast(&s->wake_cv);
     pthread_cond_broadcast(&s->excl_cv);
+    if (s->timer_cv_init) pthread_cond_broadcast(&s->timer_cv);
     pthread_mutex_unlock(&s->mu);
 
+    if (s->timer_thread_started) {
+        pthread_join(s->timer_thread, NULL);
+        s->timer_thread_started = false;
+    }
     if (s->thread_started) {
         pthread_join(s->thread, NULL);
         s->thread_started = false;
     }
+    /* Wait for any detached queued cancel currently finishing outside s->mu */
+    pthread_mutex_lock(&s->mu);
+    while (s->in_flight_cancels > 0) {
+        pthread_cond_wait(&s->excl_cv, &s->mu);
+    }
+    pthread_mutex_unlock(&s->mu);
+
     sched_disk_worker_stop(s);
 }
 
@@ -4049,6 +4806,10 @@ void tripi_scheduler_destroy(TriPiScheduler *s) {
     } else {
         if (s->info.family == TRIPI_FAMILY_MOE)   tripi_v2_moe_slot_free_all();
         if (s->info.family == TRIPI_FAMILY_QWEN4) tripi_v2_q4_slot_free_all();
+    }
+    if (s->timer_cv_init) {
+        pthread_cond_destroy(&s->timer_cv);
+        s->timer_cv_init = false;
     }
     pthread_cond_destroy(&s->excl_cv);
     pthread_cond_destroy(&s->wake_cv);
@@ -4101,29 +4862,84 @@ static bool sched_stop_already_present(const char *const *stops, int n_stops, co
     return false;
 }
 
-/* Single authoritative queue publication path (called under s->mu after all fallible steps
- * and shutdown checks succeed). Transfers caller's zero-copy MKKV ref ONLY upon publication. */
-static void sched_publish_req_locked(TriPiScheduler *s, TriPiSchedReq *r,
-                                     const TriPiSchedSubmit *sub, bool borrow_mkkv_ref) {
-    if (borrow_mkkv_ref) {
-        r->mkkv_v2_ref         = sub->mkkv_v2_ref;
-        r->mkkv_v2_ref_ctx     = sub->mkkv_v2_ref_ctx;
-        r->mkkv_v2_ref_release = sub->mkkv_v2_ref_release;
+static int sched_resolve_submit_policy(
+    const TriPiScheduler *s,
+    const TriPiSchedSubmit *sub,
+    char out_tenant[TRIPI_SCHED_TENANT_ID_MAX],
+    TriPiSchedPriority *out_prio,
+    uint32_t *out_eff_timeout_ms
+) {
+    out_tenant[0] = '\0';
+    *out_prio = TRIPI_PRIO_NORMAL;
+    *out_eff_timeout_ms = 0u;
+
+    /* 1. Validate and resolve authenticated tenant_id across sub->tenant_id, prefix_id, and opts */
+    const char *t_sub  = (sub->tenant_id && sub->tenant_id[0] != '\0') ? sub->tenant_id : NULL;
+    size_t pid_tlen    = strnlen(sub->prefix_id.tenant_id, sizeof(sub->prefix_id.tenant_id));
+    if (pid_tlen >= sizeof(sub->prefix_id.tenant_id)) return -1; /* unterminated */
+    const char *t_pid  = (pid_tlen > 0u) ? sub->prefix_id.tenant_id : NULL;
+    const char *t_opts = (sub->opts && sub->opts->tenant_id && sub->opts->tenant_id[0] != '\0')
+                       ? sub->opts->tenant_id : NULL;
+
+    if (t_sub && strlen(t_sub) >= TRIPI_SCHED_TENANT_ID_MAX) return -1;
+    if (t_opts && strlen(t_opts) >= TRIPI_SCHED_TENANT_ID_MAX) return -1;
+
+    const char *eff_t = NULL;
+    if (t_sub) eff_t = t_sub;
+    if (t_pid) {
+        if (eff_t && strcmp(eff_t, t_pid) != 0) return -1;
+        eff_t = t_pid;
     }
-    s->stats.total_submitted++;
-    if (s->wait_tail) s->wait_tail->q_next = r;
-    else              s->wait_head = r;
-    s->wait_tail = r;
-    s->n_waiting++;
-    if (req_is_batch_eligible(s, r)) {
-        s->n_waiting_batch++;
-        atomic_store_explicit(&s->waiting_batch_atomic, s->n_waiting_batch, memory_order_release);
+    if (t_opts) {
+        if (eff_t && strcmp(eff_t, t_opts) != 0) return -1;
+        eff_t = t_opts;
     }
-    s->stats.queued_requests = s->n_waiting;
-    pthread_cond_broadcast(&s->wake_cv);
+    if (eff_t) {
+        snprintf(out_tenant, TRIPI_SCHED_TENANT_ID_MAX, "%s", eff_t);
+    }
+
+    /* 2. Validate and resolve priority (BATCH=-1, NORMAL=0, INTERACTIVE=1) */
+    if (sub->priority != TRIPI_PRIO_BATCH &&
+        sub->priority != TRIPI_PRIO_NORMAL &&
+        sub->priority != TRIPI_PRIO_INTERACTIVE) {
+        return -1;
+    }
+    TriPiSchedPriority prio = sub->priority;
+    if (sub->opts && sub->opts->priority != 0) {
+        TriPiSchedPriority op = (sub->opts->priority > 0) ? TRIPI_PRIO_INTERACTIVE : TRIPI_PRIO_BATCH;
+        if (prio == TRIPI_PRIO_NORMAL) {
+            prio = op;
+        } else if (prio != op) {
+            return -1;
+        }
+    }
+    *out_prio = prio;
+
+    /* 3. Validate and resolve queue_timeout_ms (0 inherits policy; capped by server policy) */
+    if (sub->queue_timeout_ms > (uint32_t)TRIPI_SCHED_MAX_QUEUE_TIMEOUT_MS) return -1;
+    uint32_t req_to = sub->queue_timeout_ms;
+    if (sub->opts && sub->opts->timeout_ms > 0ULL) {
+        if (sub->opts->timeout_ms > (uint64_t)TRIPI_SCHED_MAX_QUEUE_TIMEOUT_MS) return -1;
+        uint32_t oto = (uint32_t)sub->opts->timeout_ms;
+        if (req_to == 0u) req_to = oto;
+        else if (req_to != oto) return -1;
+    }
+    uint32_t pol_to = (s->cfg.queue_timeout_ms > 0) ? (uint32_t)s->cfg.queue_timeout_ms : 0u;
+    uint32_t eff_to = 0u;
+    if (req_to == 0u) {
+        eff_to = pol_to;
+    } else if (pol_to > 0u && req_to > pol_to) {
+        eff_to = pol_to; /* Capped by server policy */
+    } else {
+        eff_to = req_to;
+    }
+    *out_eff_timeout_ms = eff_to;
+    return 0;
 }
 
-TriPiSchedReq *tripi_scheduler_submit(TriPiScheduler *s, const TriPiSchedSubmit *sub) {
+TriPiSchedReq *tripi_scheduler_submit_ex(TriPiScheduler *s, const TriPiSchedSubmit *sub,
+                                         TriPiSchedSubmitStatus *out_status) {
+    if (out_status) *out_status = TRIPI_SCHED_ERR_INVALID;
     if (!s || !sub) return NULL;
     if (s->info.family == TRIPI_FAMILY_PIXELLM) {
         if (sub->n_prompt < 0 || (sub->n_prompt > 0 && !sub->prompt_ids)) return NULL;
@@ -4141,18 +4957,20 @@ TriPiSchedReq *tripi_scheduler_submit(TriPiScheduler *s, const TriPiSchedSubmit 
         if (tripi_req_opts_validate(sub->opts, s->info.vocab, NULL, 0) != 0) {
             return NULL;
         }
-        /* Reject conflicting tenant / conversation identities between prefix_id and opts. */
-        if (sub->prefix_id.tenant_id[0] != '\0' &&
-            sub->opts->tenant_id && sub->opts->tenant_id[0] != '\0' &&
-            strcmp(sub->prefix_id.tenant_id, sub->opts->tenant_id) != 0) {
-            return NULL;
-        }
         if (sub->prefix_id.conversation_id[0] != '\0' &&
             sub->opts->conversation_id && sub->opts->conversation_id[0] != '\0' &&
             strcmp(sub->prefix_id.conversation_id, sub->opts->conversation_id) != 0) {
             return NULL;
         }
     }
+
+    char eff_tenant[TRIPI_SCHED_TENANT_ID_MAX];
+    TriPiSchedPriority eff_prio = TRIPI_PRIO_NORMAL;
+    uint32_t eff_timeout_ms = 0u;
+    if (sched_resolve_submit_policy(s, sub, eff_tenant, &eff_prio, &eff_timeout_ms) != 0) {
+        return NULL;
+    }
+
     /* E3: Reject unsupported family + parameter combinations BEFORE queuing/inference.
      * Guarded on s->eng != NULL so white-box unit tests without an engine (s->eng == NULL)
      * never touch engine-side capability helpers. */
@@ -4169,47 +4987,74 @@ TriPiSchedReq *tripi_scheduler_submit(TriPiScheduler *s, const TriPiSchedSubmit 
         }
     }
 
+    /* Capture monotonic submit time & deadline before reserving pending slot */
+    uint64_t now_ns = sched_mono_ns();
+    bool has_deadline = (eff_timeout_ms > 0u);
+    uint64_t deadline_ns = has_deadline ? (now_ns + (uint64_t)eff_timeout_ms * 1000000ULL) : 0ULL;
+
+    /* Reserve a bounded pending admission slot BEFORE any heap allocation (bounds both
+     * pre-publication allocations and published wait-queue entries under s->mu). */
+    int tidx = -1;
+    pthread_mutex_lock(&s->mu);
+    TriPiSchedSubmitStatus res_st = sched_q_reserve_pending_locked(s, eff_tenant, &tidx);
+    pthread_mutex_unlock(&s->mu);
+    if (res_st != TRIPI_SCHED_OK) {
+        if (out_status) *out_status = res_st;
+        return NULL;
+    }
+
     TriPiSchedReq *r = (TriPiSchedReq *)calloc(1, sizeof(TriPiSchedReq));
-    if (!r) return NULL;
+    if (!r) {
+        pthread_mutex_lock(&s->mu);
+        sched_q_unreserve_pending_locked(s, tidx);
+        pthread_mutex_unlock(&s->mu);
+        if (out_status) *out_status = TRIPI_SCHED_ERR_OOM;
+        return NULL;
+    }
 
     atomic_init(&r->refcount, 2); /* 1 for caller, 1 for scheduler */
-    r->owner            = s;
-    r->slot_id          = -1;
-    r->pinned_entry_idx = -1;
-    r->wake_efd         = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    r->t_submit         = sched_mono_sec();
+    r->owner                = s;
+    r->slot_id              = -1;
+    r->pinned_entry_idx     = -1;
+    r->tenant_idx           = tidx;
+    r->priority             = eff_prio;
+    snprintf(r->tenant_id, sizeof(r->tenant_id), "%s", eff_tenant);
+    r->has_deadline         = has_deadline;
+    r->deadline_ns          = deadline_ns;
+    r->q_state              = REQ_STATE_UNPUBLISHED;
+    r->wake_efd             = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    r->t_submit             = sched_mono_sec();
     r->stream               = sub->stream;
     r->pin_checkpoint       = sub->pin_checkpoint;
     r->save_turn_checkpoint = sub->save_turn_checkpoint;
-    r->gp               = sub->gp;
-    r->gp.stop_strings  = NULL;
-    r->gp.n_stop_strings = 0;
-    r->rng_state        = sub->gp.seed ? sub->gp.seed : 42ULL;
-    r->high_water_bytes = s->cfg.sse_high_water_bytes;
-    r->hard_water_bytes = s->cfg.sse_hard_water_bytes;
-    r->stall_deadline_ms = s->cfg.sse_stall_deadline_ms;
+    r->gp                   = sub->gp;
+    r->gp.stop_strings      = NULL;
+    r->gp.n_stop_strings    = 0;
+    r->rng_state            = sub->gp.seed ? sub->gp.seed : 42ULL;
+    r->high_water_bytes     = s->cfg.sse_high_water_bytes;
+    r->hard_water_bytes     = s->cfg.sse_hard_water_bytes;
+    r->stall_deadline_ms    = s->cfg.sse_stall_deadline_ms;
     pthread_mutex_init(&r->mu, NULL);
     pthread_cond_init(&r->done_cv, NULL);
     pthread_cond_init(&r->drain_cv, NULL);
     tripi_sdec_init(&r->sdec, tripi_engine_tokenizer(s->eng), true);
     tripi_req_opts_init_default(&r->opts);
+    if (r->wake_efd < 0) goto fail_oom;
 
     /* W9.3: streaming requests get their queue storage once, up front; non-streaming ones never use it */
     if (r->stream && sse_ring_init(r, r->hard_water_bytes) != 0) {
-        req_destroy(r);
-        return NULL;
+        goto fail_oom;
     }
 
     if (sub->opts) {
         if (tripi_req_opts_clone(sub->opts, &r->opts) != 0) {
-            req_destroy(r);
-            return NULL;
+            goto fail_oom;
         }
     }
 
     size_t palloc = (sub->n_prompt > 0) ? (size_t)sub->n_prompt : 1u;
     r->prompt_ids = (int32_t *)malloc(palloc * sizeof(int32_t));
-    if (!r->prompt_ids) { req_destroy(r); return NULL; }
+    if (!r->prompt_ids) goto fail_oom;
     if (sub->n_prompt > 0) {
         memcpy(r->prompt_ids, sub->prompt_ids, (size_t)sub->n_prompt * sizeof(int32_t));
     } else {
@@ -4220,7 +5065,7 @@ TriPiSchedReq *tripi_scheduler_submit(TriPiScheduler *s, const TriPiSchedSubmit 
     if (sub->prompt_embeds) {
         size_t nb = (size_t)sub->n_prompt * (size_t)s->info.H * sizeof(float);
         r->prompt_embeds = (float *)malloc(nb);
-        if (!r->prompt_embeds) { req_destroy(r); return NULL; }
+        if (!r->prompt_embeds) goto fail_oom;
         memcpy(r->prompt_embeds, sub->prompt_embeds, nb);
     }
 
@@ -4232,7 +5077,7 @@ TriPiSchedReq *tripi_scheduler_submit(TriPiScheduler *s, const TriPiSchedSubmit 
         r->mkkv_pos_offset  = sub->mkkv_pos_offset;
     } else if (sub->mkkv_v2_blob && sub->mkkv_v2_len > 0) {
         r->mkkv_v2_blob = (uint8_t *)malloc(sub->mkkv_v2_len);
-        if (!r->mkkv_v2_blob) { req_destroy(r); return NULL; }
+        if (!r->mkkv_v2_blob) goto fail_oom;
         memcpy(r->mkkv_v2_blob, sub->mkkv_v2_blob, sub->mkkv_v2_len);
         r->mkkv_v2_len     = sub->mkkv_v2_len;
         r->mkkv_pos_offset = sub->mkkv_pos_offset;
@@ -4241,7 +5086,7 @@ TriPiSchedReq *tripi_scheduler_submit(TriPiScheduler *s, const TriPiSchedSubmit 
     if (sub->literal_hint_ids && sub->literal_hint_len > 0) {
         size_t hbytes = (size_t)sub->literal_hint_len * sizeof(int32_t);
         r->literal_hint_ids = (int32_t *)malloc(hbytes);
-        if (!r->literal_hint_ids) { req_destroy(r); return NULL; }
+        if (!r->literal_hint_ids) goto fail_oom;
         memcpy(r->literal_hint_ids, sub->literal_hint_ids, hbytes);
         r->literal_hint_len = sub->literal_hint_len;
     }
@@ -4251,19 +5096,13 @@ TriPiSchedReq *tripi_scheduler_submit(TriPiScheduler *s, const TriPiSchedSubmit 
     if (max_stops > 0u) {
         r->stop_copies = (char **)calloc(max_stops, sizeof(char *));
         r->stop_ptrs   = (const char **)calloc(max_stops, sizeof(const char *));
-        if (!r->stop_copies || !r->stop_ptrs) {
-            req_destroy(r);
-            return NULL;
-        }
+        if (!r->stop_copies || !r->stop_ptrs) goto fail_oom;
         if (sub->gp.stop_strings && sub->gp.n_stop_strings > 0) {
             for (int i = 0; i < sub->gp.n_stop_strings; i++) {
                 if (sub->gp.stop_strings[i] &&
                     !sched_stop_already_present(r->stop_ptrs, r->n_stops, sub->gp.stop_strings[i])) {
                     r->stop_copies[r->n_stops] = sched_dup_str(sub->gp.stop_strings[i]);
-                    if (!r->stop_copies[r->n_stops]) {
-                        req_destroy(r);
-                        return NULL;
-                    }
+                    if (!r->stop_copies[r->n_stops]) goto fail_oom;
                     r->stop_ptrs[r->n_stops] = r->stop_copies[r->n_stops];
                     r->n_stops++;
                 }
@@ -4273,10 +5112,7 @@ TriPiSchedReq *tripi_scheduler_submit(TriPiScheduler *s, const TriPiSchedSubmit 
             if (r->opts.stop_strings[i] &&
                 !sched_stop_already_present(r->stop_ptrs, r->n_stops, r->opts.stop_strings[i])) {
                 r->stop_copies[r->n_stops] = sched_dup_str(r->opts.stop_strings[i]);
-                if (!r->stop_copies[r->n_stops]) {
-                    req_destroy(r);
-                    return NULL;
-                }
+                if (!r->stop_copies[r->n_stops]) goto fail_oom;
                 r->stop_ptrs[r->n_stops] = r->stop_copies[r->n_stops];
                 r->n_stops++;
             }
@@ -4284,8 +5120,7 @@ TriPiSchedReq *tripi_scheduler_submit(TriPiScheduler *s, const TriPiSchedSubmit 
         r->gp.stop_strings   = r->stop_ptrs;
         r->gp.n_stop_strings = r->n_stops;
         if (tripi_stop_match_init(&r->stop_matcher, r->stop_ptrs, r->n_stops) != 0) {
-            req_destroy(r);
-            return NULL;
+            goto fail_oom;
         }
     }
 
@@ -4293,6 +5128,9 @@ TriPiSchedReq *tripi_scheduler_submit(TriPiScheduler *s, const TriPiSchedSubmit 
     r->prefix_len = (!no_prefix_reuse && sub->prefix_len > 0 && sub->prefix_len < sub->n_prompt)
                   ? sub->prefix_len : 0;
     r->prefix_id  = sub->prefix_id;
+    if (eff_tenant[0] != '\0' && r->prefix_id.tenant_id[0] == '\0') {
+        snprintf(r->prefix_id.tenant_id, sizeof(r->prefix_id.tenant_id), "%s", eff_tenant);
+    }
     bool has_conv = (r->prefix_id.conversation_id[0] != '\0') ||
                     (r->opts.conversation_id && r->opts.conversation_id[0] != '\0');
     if (!no_prefix_reuse && !r->prompt_embeds && !r->mkkv_v2_blob && !r->mkkv_v2_ref_blob &&
@@ -4306,8 +5144,19 @@ TriPiSchedReq *tripi_scheduler_submit(TriPiScheduler *s, const TriPiSchedSubmit 
 
     pthread_mutex_lock(&s->mu);
     if (sched_is_stopped(s)) {
+        sched_q_unreserve_pending_locked(s, tidx);
+        s->stats.queue_rejections_shutdown++;
         pthread_mutex_unlock(&s->mu);
         req_destroy(r);
+        if (out_status) *out_status = TRIPI_SCHED_ERR_SHUTDOWN;
+        return NULL;
+    }
+    if (r->has_deadline && sched_mono_ns() >= r->deadline_ns) {
+        sched_q_unreserve_pending_locked(s, tidx);
+        s->stats.queue_timeouts++;
+        pthread_mutex_unlock(&s->mu);
+        req_destroy(r);
+        if (out_status) *out_status = TRIPI_SCHED_ERR_EXPIRED;
         return NULL;
     }
     r->req_gen = ++s->next_gen;
@@ -4318,8 +5167,9 @@ TriPiSchedReq *tripi_scheduler_submit(TriPiScheduler *s, const TriPiSchedSubmit 
                          ((r->ctx_key[0] != '\0' && r->n_prompt > 16) ||
                           (r->prefix_len >= 16 && r->prefix_len < r->n_prompt && r->prefix_key[0])));
     if (!want_disk_pf) {
-        sched_publish_req_locked(s, r, sub, borrow_mkkv_ref);
+        sched_q_push(s, r, sub, borrow_mkkv_ref);
         pthread_mutex_unlock(&s->mu);
+        if (out_status) *out_status = TRIPI_SCHED_OK;
         return r;
     }
     pthread_mutex_unlock(&s->mu);
@@ -4331,14 +5181,40 @@ TriPiSchedReq *tripi_scheduler_submit(TriPiScheduler *s, const TriPiSchedSubmit 
 
     pthread_mutex_lock(&s->mu);
     if (sched_is_stopped(s)) {
+        sched_q_unreserve_pending_locked(s, tidx);
+        s->stats.queue_rejections_shutdown++;
         pthread_mutex_unlock(&s->mu);
         sched_disk_prefetch_discard(s, assigned_gen);
         req_destroy(r);
+        if (out_status) *out_status = TRIPI_SCHED_ERR_SHUTDOWN;
         return NULL;
     }
-    sched_publish_req_locked(s, r, sub, borrow_mkkv_ref);
+    if (r->has_deadline && sched_mono_ns() >= r->deadline_ns) {
+        sched_q_unreserve_pending_locked(s, tidx);
+        s->stats.queue_timeouts++;
+        pthread_mutex_unlock(&s->mu);
+        sched_disk_prefetch_discard(s, assigned_gen);
+        req_destroy(r);
+        if (out_status) *out_status = TRIPI_SCHED_ERR_EXPIRED;
+        return NULL;
+    }
+    sched_q_push(s, r, sub, borrow_mkkv_ref);
     pthread_mutex_unlock(&s->mu);
+    if (out_status) *out_status = TRIPI_SCHED_OK;
     return r;
+
+fail_oom:
+    pthread_mutex_lock(&s->mu);
+    sched_q_unreserve_pending_locked(s, tidx);
+    pthread_mutex_unlock(&s->mu);
+    req_destroy(r);
+    if (out_status) *out_status = TRIPI_SCHED_ERR_OOM;
+    return NULL;
+}
+
+TriPiSchedReq *tripi_scheduler_submit(TriPiScheduler *s, const TriPiSchedSubmit *sub) {
+    TriPiSchedSubmitStatus st = TRIPI_SCHED_OK;
+    return tripi_scheduler_submit_ex(s, sub, &st);
 }
 
 uint64_t tripi_sched_req_gen(const TriPiSchedReq *r) { return r ? r->req_gen : 0; }
@@ -4372,6 +5248,32 @@ bool tripi_sched_req_was_cancelled(const TriPiSchedReq *r_const) {
     bool c = (r->cancelled || r->client_closed);
     pthread_mutex_unlock(&r->mu);
     return c;
+}
+
+bool tripi_sched_req_was_timed_out(const TriPiSchedReq *r_const) {
+    TriPiSchedReq *r = (TriPiSchedReq *)r_const;
+    if (!r) return false;
+    pthread_mutex_lock(&r->mu);
+    bool t = (r->timed_out || r->finish_reason == TRIPI_FINISH_TIMEOUT);
+    pthread_mutex_unlock(&r->mu);
+    return t;
+}
+
+TriPiSchedFinishReason tripi_sched_req_finish_reason(const TriPiSchedReq *r_const) {
+    TriPiSchedReq *r = (TriPiSchedReq *)r_const;
+    if (!r) return TRIPI_FINISH_NONE;
+    pthread_mutex_lock(&r->mu);
+    TriPiSchedFinishReason fr = r->finish_reason;
+    pthread_mutex_unlock(&r->mu);
+    return fr;
+}
+
+TriPiSchedPriority tripi_sched_req_priority(const TriPiSchedReq *r) {
+    return r ? r->priority : TRIPI_PRIO_NORMAL;
+}
+
+const char *tripi_sched_req_tenant_id(const TriPiSchedReq *r) {
+    return r ? r->tenant_id : "";
 }
 
 int tripi_sched_req_pop_chunk(TriPiSchedReq *r, int32_t *out_tok, char **out_data, size_t *out_len) {
@@ -4486,16 +5388,26 @@ void tripi_sched_req_cancel(TriPiSchedReq *r, const char *reason) {
     pthread_mutex_lock(&r->mu);
     r->client_closed = true;
     r->cancelled     = true;
-    if (reason && reason[0] && !r->stats.finish_reason[0]) {
-        snprintf(r->stats.finish_reason, sizeof(r->stats.finish_reason), "%s", reason);
+    if (reason && reason[0] && !r->cancel_reason[0]) {
+        snprintf(r->cancel_reason, sizeof(r->cancel_reason), "%s", reason);
     }
     pthread_cond_broadcast(&r->drain_cv);
     pthread_mutex_unlock(&r->mu);
     efd_signal(r->wake_efd);
-    pthread_mutex_lock(&r->owner->mu);
-    pthread_cond_broadcast(&r->owner->wake_cv);
-    pthread_mutex_unlock(&r->owner->mu);
-    sched_disk_prefetch_discard(r->owner, r->req_gen);
+
+    TriPiScheduler *s = r->owner;
+    if (!s) return;
+    pthread_mutex_lock(&s->mu);
+    bool detached = sched_q_cancel(s, r);
+    pthread_mutex_unlock(&s->mu);
+
+    if (detached) {
+        /* Single terminal owner for queued cancellation: finish & discard prefetch OUTSIDE s->mu */
+        req_finish_ex(s, r, 0, TRIPI_FINISH_CANCELLED,
+                      (reason && reason[0]) ? reason : "cancelled", true);
+    } else {
+        sched_disk_prefetch_discard(s, r->req_gen);
+    }
 }
 
 int tripi_sched_req_wait_done(TriPiSchedReq *r, int32_t **out_ids_opt, int *out_n_ids_opt,
@@ -4559,6 +5471,26 @@ void tripi_scheduler_stats(TriPiScheduler *s, TriPiSchedStats *out) {
     if (!s || !out) return;
     pthread_mutex_lock(&s->mu);
     (void)sched_compute_effective_B_locked(s);
+    s->stats.pending_requests          = s->n_pending;
+    s->stats.max_queued_cap            = sched_effective_max_queued(s);
+    s->stats.max_queued_per_tenant_cap = sched_effective_max_queued_per_tenant(s);
+    s->stats.queue_timeout_policy_ms   = s->cfg.queue_timeout_ms;
     *out = s->stats;
+    pthread_mutex_unlock(&s->mu);
+}
+
+void tripi_scheduler_tenant_counts(TriPiScheduler *s, const char *tenant_id,
+                                   int *out_pending, int *out_queued, int *out_active) {
+    if (out_pending) *out_pending = 0;
+    if (out_queued)  *out_queued  = 0;
+    if (out_active)  *out_active  = 0;
+    if (!s) return;
+    pthread_mutex_lock(&s->mu);
+    int idx = sched_tenant_find_locked(s, tenant_id);
+    if (idx >= 0) {
+        if (out_pending) *out_pending = s->tenants[idx].pending_count;
+        if (out_queued)  *out_queued  = s->tenants[idx].queued_count;
+        if (out_active)  *out_active  = s->tenants[idx].active_count;
+    }
     pthread_mutex_unlock(&s->mu);
 }
