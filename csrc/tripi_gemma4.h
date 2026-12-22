@@ -17,6 +17,7 @@ extern "C" {
 #endif
 
 typedef struct TriPiGemma4Runner TriPiGemma4Runner;
+struct TriPiSpecPrefillProfile;
 
 typedef struct {
     int32_t  nl;
@@ -133,6 +134,33 @@ int tripi_gemma4_prefill(
     int *out_aux_rows,
     float *out_logits_opt,
     int32_t *out_tok
+);
+
+/* Attach/detach optional non-overlapping speculative-prefill phase profiler (T1).
+ * Borrowed pointer owned by caller; NULL (default) incurs zero profiling overhead. */
+void tripi_gemma4_set_spec_prefill_profile(
+    TriPiGemma4Runner *r,
+    struct TriPiSpecPrefillProfile *prof
+);
+struct TriPiSpecPrefillProfile *tripi_gemma4_get_spec_prefill_profile(
+    const TriPiGemma4Runner *r
+);
+
+/* Prefill with optional explicit TriPiSpecPrefillProfile (saves/restores runner profile).
+ * Preserves TRIPI_G4_TAIL_AUX semantics (0 requests full prompt where legal) and records
+ * exact actual clamped auxiliary rows when prof_opt or attached profile is non-NULL. */
+int tripi_gemma4_prefill_profiled(
+    TriPiGemma4Runner *r,
+    const int32_t *ids,
+    int n,
+    bool do_head,
+    bool return_aux,
+    int tail_aux_keep,
+    float *out_aux,
+    int *out_aux_rows,
+    float *out_logits_opt,
+    int32_t *out_tok,
+    struct TriPiSpecPrefillProfile *prof_opt
 );
 
 /* Prefill with caller-provided float embeddings `[n, H]` and token IDs `[n]` (for multimodal vision splice). */

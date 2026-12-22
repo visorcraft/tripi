@@ -6,6 +6,7 @@
 
 #include "tripi_backend_bind.h"
 #include "tripi_gemma4.h"
+#include "tripi_spec_prefill.h"
 #include "tripi_cix.h"
 #include "tripi_json.h"
 #include "tripi_mkkv.h"
@@ -188,6 +189,9 @@ struct TriPiGemma4Runner {
     G4SlotState      slots[TRIPI_G4_MAX_SLOTS];
     int32_t          active_slot;    /* currently loaded slot in NPU DDR, or -1 */
     int32_t          last_h_row_idx; /* row index in va_h_out holding the most recent token's hidden state */
+
+    /* T1: Optional borrowed speculative-prefill phase profiler (NULL = zero overhead) */
+    TriPiSpecPrefillProfile *spec_profile;
 };
 
 static double mono_sec(void) {
@@ -973,7 +977,9 @@ static int g4_exec_graph(TriPiGemma4Runner *r, int kind, int real_m, uint32_t po
             return rc;
         }
         TriPiChainStats cst;
+        if (r->spec_profile) tripi_spec_prefill_phase_push_now(r->spec_profile, TRIPI_SPF_PHASE_SYNC);
         int wrc = r->fn_chain_wait(&cst);
+        if (r->spec_profile) tripi_spec_prefill_phase_pop_now(r->spec_profile, TRIPI_SPF_PHASE_SYNC);
         r->stats.gpu_chain_steps += (uint64_t)cst.gpu_steps;
         if (wrc != 0 || cst.err != 0) {
             r->quarantined = true;
@@ -1335,7 +1341,9 @@ static int g4_run_head(TriPiGemma4Runner *r, int m_geom, int n_real,
     for (int i = 0; i < 12; i++) { gpu_max[i] = -3.4e38f; cpu_max[i] = -3.4e38f; gpu_id[i] = -1; cpu_id[i] = -1; }
     if (use_cix) {
         double gms = 0.0, cms = 0.0;
+        if (r->spec_profile) tripi_spec_prefill_phase_push_now(r->spec_profile, TRIPI_SPF_PHASE_SYNC);
         r->fn_head_wait(m_geom, gpu_max, gpu_id, cpu_max, cpu_id, &gms, &cms);
+        if (r->spec_profile) tripi_spec_prefill_phase_pop_now(r->spec_profile, TRIPI_SPF_PHASE_SYNC);
     }
     if (rc != 0) return rc;
 
@@ -1599,6 +1607,8 @@ static int g4_pick_verify_geom(const TriPiGemma4Runner *r, int m_ver) {
 
 static void g4_gather_aux_rows(TriPiGemma4Runner *r, int n_rows, float *dst) {
     if (!dst || n_rows <= 0 || r->info.n_aux_layers <= 0) return;
+    TriPiSpecPrefillProfile *prof = r->spec_profile;
+    if (prof) tripi_spec_prefill_phase_push_now(prof, TRIPI_SPF_PHASE_AUX_CAPTURE);
     const int na = r->info.n_aux_layers;
     const int H  = r->H;
     if (r->fn_gather_aux) {
@@ -1615,6 +1625,7 @@ static void g4_gather_aux_rows(TriPiGemma4Runner *r, int n_rows, float *dst) {
             }
         }
     }
+    if (prof) tripi_spec_prefill_phase_pop_now(prof, TRIPI_SPF_PHASE_AUX_CAPTURE);
 }
 
 /* Execute one full or KV-only chunk (handles padding + PLE + graph execution + optional aux capture) */
@@ -2163,6 +2174,14 @@ static int g4_validate_topk_req(const TriPiGemma4Runner *r, TriPiG4Topk *tk) {
     return 0;
 }
 
+void tripi_gemma4_set_spec_prefill_profile(TriPiGemma4Runner *r, TriPiSpecPrefillProfile *prof) {
+    if (r) r->spec_profile = prof;
+}
+
+TriPiSpecPrefillProfile *tripi_gemma4_get_spec_prefill_profile(const TriPiGemma4Runner *r) {
+    return r ? r->spec_profile : NULL;
+}
+
 /* Core prefill implementation supporting both token IDs and custom vision embeddings */
 static int g4_prefill_impl(TriPiGemma4Runner *r, const int32_t *ids, const float *embeds_opt,
                            int n, bool do_head, bool return_aux, int tail_aux_keep,
@@ -2176,14 +2195,29 @@ static int g4_prefill_impl(TriPiGemma4Runner *r, const int32_t *ids, const float
     if (tripi_gemma4_is_quarantined(r)) return -2;
     if (out_aux_rows) *out_aux_rows = 0;
 
+    TriPiSpecPrefillProfile *prof = r->spec_profile;
+    if (prof) {
+        prof->uncached_prompt_tokens += n;
+        if (return_aux) {
+            prof->effective_tail_aux = (tail_aux_keep > 0 && n > tail_aux_keep) ? tail_aux_keep : 0;
+        }
+    }
+
     /* 1. Single-token shortcut (M=1 FULL + optional HEAD) */
     const int H = r->H;
     if (n == 1) {
+        if (prof) tripi_spec_prefill_phase_push_now(prof, TRIPI_SPF_PHASE_FULL_DEPTH_TAIL);
         int rc = g4_run_chunk(r, ids, embeds_opt, 1, 1, false, return_aux, out_aux);
+        if (prof) tripi_spec_prefill_phase_pop_now(prof, TRIPI_SPF_PHASE_FULL_DEPTH_TAIL);
         if (rc != 0) return rc;
         r->phys_pos += 1;
+        if (prof) {
+            prof->full_depth_tokens += 1;
+            if (return_aux) prof->actual_aux_rows += 1;
+        }
         if (return_aux && out_aux_rows) *out_aux_rows = 1;
         if (do_head) {
+            if (prof) tripi_spec_prefill_phase_push_now(prof, TRIPI_SPF_PHASE_TARGET_HEAD);
             if (topk_opt) {
                 double th0 = mono_sec();
                 const float *va_h = (const float *)r->npu_info.va_h_out;
@@ -2193,6 +2227,7 @@ static int g4_prefill_impl(TriPiGemma4Runner *r, const int32_t *ids, const float
             } else {
                 rc = g4_run_head(r, 1, 1, out_tok, out_logits_opt);
             }
+            if (prof) tripi_spec_prefill_phase_pop_now(prof, TRIPI_SPF_PHASE_TARGET_HEAD);
             if (rc != 0) return rc;
         }
         return 0;
@@ -2211,11 +2246,14 @@ static int g4_prefill_impl(TriPiGemma4Runner *r, const int32_t *ids, const float
             int gm = chunks[ci];
             if (gm <= 0) gm = 1;
             int a = (gm < kv_prefix - c0) ? gm : (kv_prefix - c0);
+            if (prof) tripi_spec_prefill_phase_push_now(prof, TRIPI_SPF_PHASE_KV_ONLY_PREFIX);
             int rc = g4_run_chunk(r, ids + c0, embeds_opt ? (embeds_opt + (size_t)c0 * (size_t)H) : NULL,
                                   a, gm, true, false, NULL);
+            if (prof) tripi_spec_prefill_phase_pop_now(prof, TRIPI_SPF_PHASE_KV_ONLY_PREFIX);
             if (rc != 0) { free(chunks); return rc; }
             r->phys_pos += a;
             c0 += a;
+            if (prof) prof->kv_only_tokens += a;
         }
         free(chunks);
     }
@@ -2242,12 +2280,15 @@ static int g4_prefill_impl(TriPiGemma4Runner *r, const int32_t *ids, const float
             int gm = chunks[ci];
             if (gm < 0) { standalone_last = true; break; }
             int a = (gm < n_plan - c0) ? gm : (n_plan - c0);
+            if (prof) tripi_spec_prefill_phase_push_now(prof, TRIPI_SPF_PHASE_KV_ONLY_PREFIX);
             int rc = g4_run_chunk(r, ids + c0, embeds_opt ? (embeds_opt + (size_t)c0 * (size_t)H) : NULL,
                                   a, gm, true, false, NULL);
+            if (prof) tripi_spec_prefill_phase_pop_now(prof, TRIPI_SPF_PHASE_KV_ONLY_PREFIX);
             if (rc != 0) { free(chunks); return rc; }
             r->phys_pos += a;
             c0 += a;
             last_a = a;
+            if (prof) prof->kv_only_tokens += a;
         }
         free(chunks);
 
@@ -2256,22 +2297,28 @@ static int g4_prefill_impl(TriPiGemma4Runner *r, const int32_t *ids, const float
              * (a) Run full NL PLE(M=1) for final token [ids[n-1]]
              * (b) Copy exact last real row (last_a - 1) from preserved va_x_l14 -> va_x_in[0]
              * (c) Execute CONT(M=1, pos = phys_pos - 1) with skip_kv_write=true on L(own_lim-1) */
+            if (prof) tripi_spec_prefill_phase_push_now(prof, TRIPI_SPF_PHASE_FULL_DEPTH_TAIL);
             int32_t last_id = ids[n - 1];
             const float *last_emb = embeds_opt ? (embeds_opt + (size_t)(n - 1) * (size_t)H) : NULL;
-            if (g4_stage_tokens(r, &last_id, last_emb, 1, 1, true) != 0) return -1;
-            int rc = g4_exec_graph(r, TRIPI_G4_GRAPH_PLE, 1, 0, NULL);
-            if (rc != 0) return rc;
+            int rc = (g4_stage_tokens(r, &last_id, last_emb, 1, 1, true) != 0) ? -1 : 0;
+            if (rc == 0) rc = g4_exec_graph(r, TRIPI_G4_GRAPH_PLE, 1, 0, NULL);
+            if (rc == 0) {
+                if (prof) tripi_spec_prefill_phase_push_now(prof, TRIPI_SPF_PHASE_SYNC);
+                const float *xl14 = (const float *)r->npu_info.va_x_l14 + (size_t)(last_a - 1) * (size_t)H;
+                if (r->fn_inval) r->fn_inval((void *)xl14, (size_t)H * sizeof(float));
+                memcpy(r->npu_info.va_x_in, xl14, (size_t)H * sizeof(float));
+                if (r->fn_clean) r->fn_clean(r->npu_info.va_x_in, (size_t)H * sizeof(float));
+                if (prof) tripi_spec_prefill_phase_pop_now(prof, TRIPI_SPF_PHASE_SYNC);
 
-            const float *xl14 = (const float *)r->npu_info.va_x_l14 + (size_t)(last_a - 1) * (size_t)H;
-            if (r->fn_inval) r->fn_inval((void *)xl14, (size_t)H * sizeof(float));
-            memcpy(r->npu_info.va_x_in, xl14, (size_t)H * sizeof(float));
-            if (r->fn_clean) r->fn_clean(r->npu_info.va_x_in, (size_t)H * sizeof(float));
-
-            rc = g4_exec_graph(r, TRIPI_G4_GRAPH_CONT_L14_34, 1, (uint32_t)(r->phys_pos - 1), NULL);
+                rc = g4_exec_graph(r, TRIPI_G4_GRAPH_CONT_L14_34, 1, (uint32_t)(r->phys_pos - 1), NULL);
+            }
+            if (prof) tripi_spec_prefill_phase_pop_now(prof, TRIPI_SPF_PHASE_FULL_DEPTH_TAIL);
             if (rc != 0) return rc;
             r->last_h_row_idx = 0;
             r->stats.l14_continuations++;
+            if (prof) prof->full_depth_tokens += 1;
             if (do_head) {
+                if (prof) tripi_spec_prefill_phase_push_now(prof, TRIPI_SPF_PHASE_TARGET_HEAD);
                 if (topk_opt) {
                     double th0 = mono_sec();
                     const float *va_h = (const float *)r->npu_info.va_h_out;
@@ -2281,6 +2328,7 @@ static int g4_prefill_impl(TriPiGemma4Runner *r, const int32_t *ids, const float
                 } else {
                     rc = g4_run_head(r, 1, 1, out_tok, out_logits_opt);
                 }
+                if (prof) tripi_spec_prefill_phase_pop_now(prof, TRIPI_SPF_PHASE_TARGET_HEAD);
                 if (rc != 0) return rc;
             }
             return 0;
@@ -2289,10 +2337,14 @@ static int g4_prefill_impl(TriPiGemma4Runner *r, const int32_t *ids, const float
         /* Fallback / DP-selected standalone M=1 full tail on last token */
         int32_t last_id = ids[n - 1];
         const float *last_emb = embeds_opt ? (embeds_opt + (size_t)(n - 1) * (size_t)H) : NULL;
+        if (prof) tripi_spec_prefill_phase_push_now(prof, TRIPI_SPF_PHASE_FULL_DEPTH_TAIL);
         int rc = g4_run_chunk(r, &last_id, last_emb, 1, 1, false, false, NULL);
+        if (prof) tripi_spec_prefill_phase_pop_now(prof, TRIPI_SPF_PHASE_FULL_DEPTH_TAIL);
         if (rc != 0) return rc;
         r->phys_pos += 1;
+        if (prof) prof->full_depth_tokens += 1;
         if (do_head) {
+            if (prof) tripi_spec_prefill_phase_push_now(prof, TRIPI_SPF_PHASE_TARGET_HEAD);
             if (topk_opt) {
                 double th0 = mono_sec();
                 const float *va_h = (const float *)r->npu_info.va_h_out;
@@ -2302,6 +2354,7 @@ static int g4_prefill_impl(TriPiGemma4Runner *r, const int32_t *ids, const float
             } else {
                 rc = g4_run_head(r, 1, 1, out_tok, out_logits_opt);
             }
+            if (prof) tripi_spec_prefill_phase_pop_now(prof, TRIPI_SPF_PHASE_TARGET_HEAD);
             if (rc != 0) return rc;
         }
         return 0;
@@ -2327,26 +2380,31 @@ static int g4_prefill_impl(TriPiGemma4Runner *r, const int32_t *ids, const float
             return -1;
         }
         float *aux_dst = (return_aux && out_aux) ? (out_aux + (size_t)aux_written * (size_t)na * (size_t)H) : NULL;
+        if (prof) tripi_spec_prefill_phase_push_now(prof, TRIPI_SPF_PHASE_FULL_DEPTH_TAIL);
         int rc = g4_run_chunk(r, ids + c0, embeds_opt ? (embeds_opt + (size_t)c0 * (size_t)H) : NULL,
                               a, gm, false, return_aux, aux_dst);
+        if (prof) tripi_spec_prefill_phase_pop_now(prof, TRIPI_SPF_PHASE_FULL_DEPTH_TAIL);
         if (rc != 0) return rc;
         r->phys_pos += a;
         c0 += a;
+        if (prof) prof->full_depth_tokens += a;
         if (return_aux) aux_written += a;
 
         if (is_last && do_head) {
+            if (prof) tripi_spec_prefill_phase_push_now(prof, TRIPI_SPF_PHASE_TARGET_HEAD);
+            int hrc = 0;
             if (topk_opt) {
                 double th0 = mono_sec();
                 const float *va_h = (const float *)r->npu_info.va_h_out;
                 if (r->fn_inval) r->fn_inval((void *)va_h, (size_t)gm * (size_t)H * sizeof(float));
-                if (g4_compute_topk_row(r, va_h + (size_t)(a - 1) * (size_t)H, topk_opt) != 0) return -1;
+                hrc = g4_compute_topk_row(r, va_h + (size_t)(a - 1) * (size_t)H, topk_opt);
                 r->stats.head_exec_s += (mono_sec() - th0);
             } else if (out_logits_opt) {
                 /* Compute full logits only for the final real row (a - 1) */
                 const float *va_h = (const float *)r->npu_info.va_h_out;
                 if (r->fn_inval) r->fn_inval((void *)va_h, (size_t)gm * (size_t)H * sizeof(float));
-                if (g4_compute_full_logits_row(r, va_h + (size_t)(a - 1) * (size_t)H, out_logits_opt) != 0) return -1;
-                if (out_tok) {
+                hrc = g4_compute_full_logits_row(r, va_h + (size_t)(a - 1) * (size_t)H, out_logits_opt);
+                if (hrc == 0 && out_tok) {
                     int best = 0; float bv = out_logits_opt[0];
                     for (int v = 1; v < r->info.vocab; v++) {
                         if (out_logits_opt[v] > bv) { bv = out_logits_opt[v]; best = v; }
@@ -2355,14 +2413,30 @@ static int g4_prefill_impl(TriPiGemma4Runner *r, const int32_t *ids, const float
                 }
             } else {
                 int32_t row_ids[12];
-                rc = g4_run_head(r, gm, a, row_ids, NULL);
-                if (rc != 0) return rc;
-                if (out_tok) *out_tok = row_ids[a - 1];
+                hrc = g4_run_head(r, gm, a, row_ids, NULL);
+                if (hrc == 0 && out_tok) *out_tok = row_ids[a - 1];
             }
+            if (prof) tripi_spec_prefill_phase_pop_now(prof, TRIPI_SPF_PHASE_TARGET_HEAD);
+            if (hrc != 0) return hrc;
         }
     }
     if (out_aux_rows) *out_aux_rows = aux_written;
+    if (prof && return_aux) prof->actual_aux_rows += aux_written;
     return 0;
+}
+
+int tripi_gemma4_prefill_profiled(TriPiGemma4Runner *r, const int32_t *ids, int n,
+                                  bool do_head, bool return_aux, int tail_aux_keep,
+                                  float *out_aux, int *out_aux_rows,
+                                  float *out_logits_opt, int32_t *out_tok,
+                                  TriPiSpecPrefillProfile *prof_opt) {
+    if (!r) return -1;
+    TriPiSpecPrefillProfile *prev = r->spec_profile;
+    if (prof_opt) r->spec_profile = prof_opt;
+    int rc = g4_prefill_impl(r, ids, NULL, n, do_head, return_aux, tail_aux_keep,
+                             out_aux, out_aux_rows, out_logits_opt, out_tok, NULL);
+    r->spec_profile = prev;
+    return rc;
 }
 
 int tripi_gemma4_prefill(TriPiGemma4Runner *r, const int32_t *ids, int n,
@@ -2412,12 +2486,15 @@ int tripi_gemma4_step_topk(TriPiGemma4Runner *r, int32_t tok, TriPiG4Topk *topk)
 int tripi_gemma4_head_last_topk(TriPiGemma4Runner *r, TriPiG4Topk *topk) {
     int vrc = g4_validate_topk_req(r, topk);
     if (vrc != 0) return vrc;
+    TriPiSpecPrefillProfile *prof = r->spec_profile;
+    if (prof) tripi_spec_prefill_phase_push_now(prof, TRIPI_SPF_PHASE_TARGET_HEAD);
     int32_t row = (r->last_h_row_idx >= 0) ? r->last_h_row_idx : 0;
     double th0 = mono_sec();
     const float *va_h = (const float *)r->npu_info.va_h_out;
     if (r->fn_inval) r->fn_inval((void *)va_h, (size_t)(row + 1) * (size_t)r->H * sizeof(float));
     int rc = g4_compute_topk_row(r, va_h + (size_t)row * (size_t)r->H, topk);
     r->stats.head_exec_s += (mono_sec() - th0);
+    if (prof) tripi_spec_prefill_phase_pop_now(prof, TRIPI_SPF_PHASE_TARGET_HEAD);
     return rc;
 }
 
@@ -2485,8 +2562,13 @@ int tripi_gemma4_verify_batch_penalized(
     if (!tripi_gemma4_has_fused_topk(r)) return -1;
     int gm = g4_pick_verify_geom(r, m_ver);
     if (gm < 0) return -1;
+    TriPiSpecPrefillProfile *prof = r->spec_profile;
+    if (prof) tripi_spec_prefill_phase_push_now(prof, TRIPI_SPF_PHASE_VERIFICATION);
     int rc = g4_run_chunk(r, toks, NULL, m_ver, gm, false, (out_aux_opt != NULL), out_aux_opt);
-    if (rc != 0) return rc;
+    if (rc != 0) {
+        if (prof) tripi_spec_prefill_phase_pop_now(prof, TRIPI_SPF_PHASE_VERIFICATION);
+        return rc;
+    }
 
     double th0 = mono_sec();
     const int H = r->H;
@@ -2520,11 +2602,13 @@ int tripi_gemma4_verify_batch_penalized(
         rc = g4_compute_topk_row(r, va_h + (size_t)j * (size_t)H, &tk);
         if (rc != 0 || tk.n_out <= 0) {
             r->stats.head_exec_s += (mono_sec() - th0);
+            if (prof) tripi_spec_prefill_phase_pop_now(prof, TRIPI_SPF_PHASE_VERIFICATION);
             return -1;
         }
         out_ids[j] = tid;
     }
     r->stats.head_exec_s += (mono_sec() - th0);
+    if (prof) tripi_spec_prefill_phase_pop_now(prof, TRIPI_SPF_PHASE_VERIFICATION);
     return 0;
 }
 
@@ -2534,9 +2618,14 @@ int tripi_gemma4_verify_batch(TriPiGemma4Runner *r, const int32_t *toks, int m_v
     if (tripi_gemma4_is_quarantined(r)) return -2;
     int gm = g4_pick_verify_geom(r, m_ver);
     if (gm < 0) return -1;
+    TriPiSpecPrefillProfile *prof = r->spec_profile;
+    if (prof) tripi_spec_prefill_phase_push_now(prof, TRIPI_SPF_PHASE_VERIFICATION);
     int rc = g4_run_chunk(r, toks, NULL, m_ver, gm, false, (out_aux_opt != NULL), out_aux_opt);
-    if (rc != 0) return rc;
-    return g4_run_head(r, gm, m_ver, out_ids, out_logits_opt);
+    if (rc == 0) {
+        rc = g4_run_head(r, gm, m_ver, out_ids, out_logits_opt);
+    }
+    if (prof) tripi_spec_prefill_phase_pop_now(prof, TRIPI_SPF_PHASE_VERIFICATION);
+    return rc;
 }
 
 void tripi_gemma4_commit_pos(TriPiGemma4Runner *r, int n_commit) {
