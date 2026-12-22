@@ -1,12 +1,14 @@
 /*
  * tripi_server_http.h - Pure-C HTTP/1.0 & HTTP/1.1 Transport, Strict Incremental
- *                       Framing Parser, Connection Lifetime, Pre-Body Auth/Authz,
- *                       and Checked Route Dispatch.
+ *                       Framing & Chunked Body Parser, Persistent Connections,
+ *                       Idle Eviction Pool, Pre-Body Auth/Authz, and Checked Dispatch.
  *
  * Separates pure incremental byte parsing (TriPiHttpParser) from socket I/O and
- * connection state (TriPiHttpConn), enforcing bounded deadlines, header/body byte
- * ceilings, RFC 9110/9112 framing checks, X-Request-ID echo, headers_sent guard,
- * exactly-once per-request cleanup hooks, and sanitized structured request logs.
+ * connection state (TriPiHttpConn), enforcing bounded deadlines, header/body/trailer
+ * byte ceilings, RFC 9110/9112 framing & chunked-transfer checks, 100-Continue gating,
+ * opt-in HTTP/1.1 keep-alive reuse, thread-safe capacity-pressure idle eviction,
+ * X-Request-ID echo, headers_sent guard, exactly-once per-request cleanup hooks,
+ * and sanitized structured request logs.
  */
 #ifndef TRIPI_SERVER_HTTP_H
 #define TRIPI_SERVER_HTTP_H
@@ -25,11 +27,25 @@ extern "C" {
 #define TRIPI_HTTP_MAX_LINE_BYTES        8192u   /* per-line framing ceiling */
 #define TRIPI_HTTP_MAX_TARGET_BYTES      2048u   /* raw request-target ceiling */
 #define TRIPI_HTTP_MAX_HEADERS           128u    /* max header fields per request */
+#define TRIPI_HTTP_MAX_CHUNK_LINE_BYTES  4096u   /* max chunk-size [+ chunk-ext] line */
+#define TRIPI_HTTP_MAX_CHUNK_HEX_DIGITS  16u     /* bounded uint64 hex chunk size */
+#define TRIPI_HTTP_MAX_TRAILER_BYTES     16384u  /* 16 KiB strict trailer section ceiling */
+#define TRIPI_HTTP_MAX_TRAILERS          32u     /* max trailer fields per chunked body */
 #define TRIPI_HTTP_MAX_REQ_ID_LEN        64u     /* [A-Za-z0-9._-]{1,64} */
 #define TRIPI_HTTP_MAX_CLEANUP_HOOKS     16
 #define TRIPI_HTTP_DEFAULT_MAX_BODY_BYTES (32u * 1024u * 1024u)
 #define TRIPI_HTTP_MAX_BODY_MB_MIN       1u
 #define TRIPI_HTTP_MAX_BODY_MB_MAX       4096u
+
+/* Opt-in persistent HTTP/1.1 keep-alive & connection-pool defaults (H5). */
+#define TRIPI_HTTP_DEFAULT_KEEP_ALIVE_MS          0u       /* OFF by default (Connection: close) */
+#define TRIPI_HTTP_MAX_KEEP_ALIVE_MS              300000u  /* 5 min max idle keep-alive */
+#define TRIPI_HTTP_DEFAULT_MAX_REQUESTS_PER_CONN  1000u
+#define TRIPI_HTTP_MIN_MAX_REQUESTS_PER_CONN      1u
+#define TRIPI_HTTP_MAX_REQUESTS_PER_CONN          100000u
+#define TRIPI_HTTP_DEFAULT_MAX_CONNS              256u
+#define TRIPI_HTTP_MAX_POOL_CONNS                 512u
+#define TRIPI_HTTP_DEFAULT_KEEP_ALIVE_HIGH_WATER  192u     /* 75% of 256, strictly below cap */
 
 /* Send return codes (0 = success, < 0 = error). */
 #define TRIPI_HTTP_SEND_OK                0
@@ -64,31 +80,36 @@ typedef enum {
     TRIPI_HTTP_ERR_BAD_VERSION,       /* 505 unsupported HTTP version (e.g. HTTP/2.0) */
     TRIPI_HTTP_ERR_METHOD_TOO_LONG,   /* 501 valid method token exceeding method buffer */
     TRIPI_HTTP_ERR_URI_TOO_LONG,      /* 414 request target or path exceeds limit */
-    TRIPI_HTTP_ERR_HEADERS_TOO_LARGE, /* 431 header block > 64 KiB or too many/long headers */
-    TRIPI_HTTP_ERR_PAYLOAD_TOO_LARGE, /* 413 Content-Length > max_body_bytes */
-    TRIPI_HTTP_ERR_UNSUPPORTED_TE,    /* 501 Transfer-Encoding unsupported until H5 */
-    TRIPI_HTTP_ERR_AMBIGUOUS_FRAMING, /* 400 CL+TE, duplicate/invalid/overflow CL, HTTP/1.0 TE */
+    TRIPI_HTTP_ERR_HEADERS_TOO_LARGE, /* 431 header block > 64 KiB, trailer limit, or too many headers */
+    TRIPI_HTTP_ERR_PAYLOAD_TOO_LARGE, /* 413 Content-Length or chunked body > max_body_bytes */
+    TRIPI_HTTP_ERR_UNSUPPORTED_TE,    /* 501 unknown/unsupported Transfer-Encoding coding */
+    TRIPI_HTTP_ERR_AMBIGUOUS_FRAMING, /* 400 CL+TE, duplicate/invalid/overflow CL, bad TE order, HTTP/1.0 TE */
     TRIPI_HTTP_ERR_MISSING_HOST,      /* 400 HTTP/1.1 missing Host, duplicate Host, or bad Host */
     TRIPI_HTTP_ERR_DUP_CREDENTIALS,   /* 400 duplicate/conflicting/oversized Authorization or X-API-Key */
     TRIPI_HTTP_ERR_DUP_TENANT,        /* 400 duplicate or oversized X-Tenant-Id */
-    TRIPI_HTTP_ERR_EMBEDDED_NUL,      /* 400 embedded NUL byte in request line or headers */
-    TRIPI_HTTP_ERR_INCOMPLETE,        /* 400 EOF mid-header or mid-body */
+    TRIPI_HTTP_ERR_EMBEDDED_NUL,      /* 400 embedded NUL byte in request line, headers, or trailers */
+    TRIPI_HTTP_ERR_INCOMPLETE,        /* 400 EOF mid-header, mid-body, or mid-chunk */
     TRIPI_HTTP_ERR_OOM,               /* 500 allocation failure */
+    TRIPI_HTTP_ERR_INVALID_CHUNK,     /* 400 malformed chunk size, overflow, chunk-ext, or CRLF */
+    TRIPI_HTTP_ERR_FORBIDDEN_TRAILER, /* 400 security or framing header in chunked trailer */
 } TriPiHttpParseError;
 
 typedef enum {
     TRIPI_HTTP_CLOSE_NONE = 0,
-    TRIPI_HTTP_CLOSE_COMPLETE,        /* Normal completion (Connection: close) */
-    TRIPI_HTTP_CLOSE_EOF_IDLE,        /* Peer closed cleanly before any request byte */
-    TRIPI_HTTP_CLOSE_EOF_INCOMPLETE,  /* Peer closed mid-headers or mid-body */
-    TRIPI_HTTP_CLOSE_IDLE_TIMEOUT,    /* Idle deadline exceeded before first byte */
-    TRIPI_HTTP_CLOSE_HEADER_TIMEOUT,  /* Header completion deadline exceeded */
-    TRIPI_HTTP_CLOSE_BODY_TIMEOUT,    /* Body completion deadline exceeded */
-    TRIPI_HTTP_CLOSE_WRITE_TIMEOUT,   /* Write flush deadline exceeded */
-    TRIPI_HTTP_CLOSE_WRITE_ERROR,     /* Socket send error or header truncation */
-    TRIPI_HTTP_CLOSE_PROTOCOL_ERROR,  /* Framing/syntax/limit violation */
-    TRIPI_HTTP_CLOSE_SHUTDOWN,        /* Server shutdown / stop_efd signaled */
-    TRIPI_HTTP_CLOSE_CANCELLED,       /* Application or backpressure cancellation */
+    TRIPI_HTTP_CLOSE_COMPLETE,          /* Normal completion (Connection: close) */
+    TRIPI_HTTP_CLOSE_EOF_IDLE,          /* Peer closed cleanly before any request byte */
+    TRIPI_HTTP_CLOSE_EOF_INCOMPLETE,    /* Peer closed mid-headers or mid-body */
+    TRIPI_HTTP_CLOSE_IDLE_TIMEOUT,      /* Idle deadline exceeded before first byte */
+    TRIPI_HTTP_CLOSE_HEADER_TIMEOUT,    /* Header completion deadline exceeded */
+    TRIPI_HTTP_CLOSE_BODY_TIMEOUT,      /* Body completion deadline exceeded */
+    TRIPI_HTTP_CLOSE_WRITE_TIMEOUT,     /* Write flush deadline exceeded */
+    TRIPI_HTTP_CLOSE_WRITE_ERROR,       /* Socket send error or header truncation */
+    TRIPI_HTTP_CLOSE_PROTOCOL_ERROR,    /* Framing/syntax/limit violation */
+    TRIPI_HTTP_CLOSE_SHUTDOWN,          /* Server shutdown / drain / stop_efd signaled */
+    TRIPI_HTTP_CLOSE_CANCELLED,         /* Application or backpressure cancellation */
+    TRIPI_HTTP_CLOSE_EVICTED,           /* Idle keep-alive connection evicted under capacity pressure */
+    TRIPI_HTTP_CLOSE_CAPACITY_PRESSURE, /* Reuse stopped because connections reached high-water mark */
+    TRIPI_HTTP_CLOSE_MAX_REQUESTS,      /* Persistent connection reached max_requests_per_conn */
 } TriPiHttpCloseReason;
 
 typedef struct {
@@ -124,7 +145,38 @@ typedef struct {
     size_t   content_length;
     size_t   header_bytes;
     uint32_t header_count;
+
+    /* H5 chunked request transfer-coding metadata. */
+    bool     transfer_encoding_chunked;
+    uint32_t trailer_count;
 } TriPiHttpReq;
+
+/* Opt-in persistent connection & capacity-pressure configuration (H5).
+ * Defaults preserve legacy Connection: close behavior (keep_alive_ms = 0). */
+typedef struct {
+    uint32_t keep_alive_ms;         /* 0 = OFF (default); >0 = idle timeout between reused requests */
+    uint32_t max_requests_per_conn; /* default 1000; hard cap on requests per persistent socket */
+    uint32_t max_conns;             /* connection cap (default 256) */
+    uint32_t keep_alive_high_water; /* strictly < max_conns; disables reuse & triggers idle eviction */
+} TriPiHttpServerConfig;
+
+typedef struct {
+    int      slot;
+    uint64_t conn_id;
+} TriPiHttpPoolHandle;
+
+typedef struct TriPiHttpConnPool TriPiHttpConnPool;
+
+typedef struct {
+    uint32_t max_conns;
+    uint32_t keep_alive_high_water;
+    uint32_t active_conns;
+    uint32_t idle_conns;
+    uint32_t keep_alive_idle_conns;
+    uint64_t total_evictions;
+    uint64_t total_evict_skips_active;
+    uint64_t total_evict_skips_stale;
+} TriPiHttpConnPoolStats;
 
 /* Legacy 4-field transport struct (kept exact for positional initializers). */
 typedef struct {
@@ -191,6 +243,9 @@ typedef void (*TriPiHttpAdmitFn)(TriPiHttpConn *conn,
  * (waiting for first request byte) and active (receiving/serving a request). */
 typedef void (*TriPiHttpConnActivityFn)(TriPiHttpConn *conn, bool active, void *ctx);
 
+/* Optional server-draining predicate polled before granting HTTP keep-alive reuse. */
+typedef bool (*TriPiHttpDrainingFn)(void *ctx);
+
 typedef struct {
     const char           *request_id;
     const char           *method;
@@ -212,10 +267,16 @@ typedef struct {
     bool                saw_cr;
     bool                seen_req_id;
     bool                dup_req_id;
+    bool                te_saw_chunked;
+    bool                te_saw_unknown;
     size_t              max_header_bytes;
     size_t              max_body_bytes;
     size_t              total_hdr_bytes;
     size_t              body_received;
+    size_t              body_cap;
+    size_t              chunk_rem;
+    size_t              trailer_bytes;
+    uint32_t            trailer_count;
     char               *line_buf;
     size_t              line_len;
     size_t              line_cap;
@@ -260,13 +321,27 @@ struct TriPiHttpConn {
     TriPiHttpCleanupHook  cleanup_hooks[TRIPI_HTTP_MAX_CLEANUP_HOOKS];
     int                   n_cleanup_hooks;
 
-    /* Optional H4 lifecycle idle-wake, activity, and keep-alive controls. */
-    int                     idle_stop_efd;    /* >=0: woken immediately when draining while idle */
-    bool                    allow_keep_alive; /* default false (preserves Connection: close) */
-    bool                    keep_alive_next;  /* true after dispatch if connection may be reused */
-    bool                    pre_body_phase;   /* internal: true before fixed-length body is consumed */
+    /* Optional H4/H5 lifecycle idle-wake, activity, keep-alive, principal & pool controls. */
+    int                     idle_stop_efd;          /* >=0: woken immediately when draining while idle */
+    bool                    allow_keep_alive;       /* default false (preserves Connection: close) */
+    bool                    keep_alive_next;        /* true after dispatch if connection may be reused */
+    bool                    pre_body_phase;         /* internal: true before body is completely consumed */
     TriPiHttpConnActivityFn on_activity;
     void                   *on_activity_ctx;
+
+    /* H5 persistent connection config, per-request isolation & capacity pressure state. */
+    uint32_t                keep_alive_ms;          /* 0 = off unless allow_keep_alive set */
+    uint32_t                max_requests_per_conn;  /* default 1000 */
+    uint32_t                keep_alive_high_water;  /* default 192 (< max_conns) */
+    bool                    server_cfg_set;         /* true if explicitly configured on conn */
+    bool                    body_complete;          /* true iff entire request body consumed */
+    bool                    response_self_delimited;/* true iff Content-Length or 204 response sent cleanly */
+    bool                    auth_failed;            /* true on auth/authz rejection (forces close) */
+    void                   *principal_ctx;          /* per-request auth principal; ALWAYS reset between reqs */
+    TriPiHttpDrainingFn     is_draining_cb;         /* optional server draining/stopping check */
+    void                   *is_draining_ctx;
+    TriPiHttpConnPool      *pool;                   /* optional thread-safe connection pool */
+    TriPiHttpPoolHandle     pool_handle;            /* slot + generation ID in pool (slot=-1 if none) */
 };
 
 struct TriPiHttpRoute {
@@ -281,19 +356,21 @@ struct TriPiHttpRoute {
 };
 
 struct TriPiHttpRouter {
-    TriPiHttpTransport tp;
-    TriPiHttpLimits    limits;
-    TriPiHttpRoute     routes[TRIPI_HTTP_MAX_ROUTES];
-    int                n_routes;
-    TriPiHttpHookFn    on_request;
-    void              *on_request_ctx;
-    TriPiHttpAuthzFn   authz;
-    void              *authz_ctx;
-    TriPiHttpLogFn     log_fn;
-    void              *log_ctx;
-    bool               enable_stderr_log;
-    TriPiHttpAdmitFn   admit;
-    void              *admit_ctx;
+    TriPiHttpTransport    tp;
+    TriPiHttpLimits       limits;
+    TriPiHttpServerConfig server_cfg;
+    bool                  server_cfg_set;
+    TriPiHttpRoute        routes[TRIPI_HTTP_MAX_ROUTES];
+    int                   n_routes;
+    TriPiHttpHookFn       on_request;
+    void                 *on_request_ctx;
+    TriPiHttpAuthzFn      authz;
+    void                 *authz_ctx;
+    TriPiHttpLogFn        log_fn;
+    void                 *log_ctx;
+    bool                  enable_stderr_log;
+    TriPiHttpAdmitFn      admit;
+    void                 *admit_ctx;
 };
 
 /* ============================================================================
@@ -302,10 +379,19 @@ struct TriPiHttpRouter {
 
 void tripi_http_req_free(TriPiHttpReq *req);
 void tripi_http_limits_default(TriPiHttpLimits *lim);
+void tripi_http_server_config_default(TriPiHttpServerConfig *cfg);
+void tripi_http_server_config_sanitize(TriPiHttpServerConfig *cfg);
 
 /* Strictly validate --max-body-mb: exact unsigned base-10 integer in [1, 4096].
  * Rejects empty, negative, leading/trailing whitespace, non-digits, zero, or overflow. */
 int  tripi_http_parse_max_body_mb(const char *s, size_t *out_bytes);
+
+/* Strictly validate --http-keep-alive-ms: exact unsigned base-10 integer in [0, 300000].
+ * 0 disables keep-alive (default). Rejects negative, whitespace, non-digits, or overflow. */
+int  tripi_http_parse_keep_alive_ms(const char *s, uint32_t *out_ms);
+
+/* Strictly validate --http-max-requests: exact unsigned base-10 integer in [1, 100000]. */
+int  tripi_http_parse_max_requests(const char *s, uint32_t *out_max);
 
 /* Validate X-Request-ID against [A-Za-z0-9._-]{1,64}. */
 bool tripi_http_request_id_valid(const char *s, size_t len);
@@ -366,6 +452,38 @@ size_t tripi_http_conn_unread_bytes(const TriPiHttpConn *conn);
 void   tripi_http_conn_set_idle_stop_fd(TriPiHttpConn *conn, int idle_stop_efd);
 void   tripi_http_conn_set_activity_hook(TriPiHttpConn *conn, TriPiHttpConnActivityFn fn, void *ctx);
 void   tripi_http_conn_set_allow_keep_alive(TriPiHttpConn *conn, bool allow);
+void   tripi_http_conn_set_server_config(TriPiHttpConn *conn, const TriPiHttpServerConfig *cfg);
+void   tripi_http_conn_set_draining_check(TriPiHttpConn *conn, TriPiHttpDrainingFn fn, void *ctx);
+void   tripi_http_conn_set_principal(TriPiHttpConn *conn, void *principal);
+void  *tripi_http_conn_get_principal(const TriPiHttpConn *conn);
+void   tripi_http_conn_attach_pool(TriPiHttpConn *conn, TriPiHttpConnPool *pool,
+                                   TriPiHttpPoolHandle handle);
+
+/* Thread-safe Connection Pool & Capacity-Pressure Idle Eviction (H5).
+ * Coordinates FD ownership, shutdown(SHUT_RDWR), and close(fd) under one mutex
+ * so idle eviction can NEVER race with close() + OS FD reuse. */
+TriPiHttpConnPool *tripi_http_conn_pool_create(const TriPiHttpServerConfig *cfg);
+void   tripi_http_conn_pool_destroy(TriPiHttpConnPool *pool);
+int    tripi_http_conn_pool_register(TriPiHttpConnPool *pool, int fd,
+                                     TriPiHttpPoolHandle *out_handle);
+bool   tripi_http_conn_pool_set_active(TriPiHttpConnPool *pool, TriPiHttpPoolHandle handle,
+                                       bool active, bool is_keep_alive);
+bool   tripi_http_conn_pool_was_evicted(TriPiHttpConnPool *pool, TriPiHttpPoolHandle handle);
+bool   tripi_http_conn_pool_at_high_water(TriPiHttpConnPool *pool);
+void   tripi_http_conn_pool_close_and_unregister(TriPiHttpConnPool *pool,
+                                                 TriPiHttpPoolHandle handle);
+void   tripi_http_conn_pool_unregister(TriPiHttpConnPool *pool, TriPiHttpPoolHandle handle);
+void   tripi_http_conn_pool_get_stats(TriPiHttpConnPool *pool, TriPiHttpConnPoolStats *out);
+
+/* Wake & evict up to max_evict oldest idle connections under capacity pressure.
+ * If max_evict == 0, automatically evicts idle connections until active_conns < high_water.
+ * Checks FD ownership + generation ID under pool mutex; never touches active connections
+ * or already-closed/reused FDs. Returns number of idle connections evicted. */
+int    tripi_http_conn_evict_idle(TriPiHttpConnPool *pool, uint32_t max_evict);
+
+/* Targeted single-connection idle eviction with explicit FD + generation ownership verification. */
+bool   tripi_http_conn_evict_one(TriPiHttpConnPool *pool, TriPiHttpPoolHandle handle,
+                                 int expected_fd);
 
 /* Register a per-request cleanup hook (LIFO, guaranteed exactly-once execution across
  * success, parse failure, early rejection, disconnect, timeout, or cancellation). */
@@ -420,12 +538,18 @@ int  tripi_http_conn_send_error_for_path(TriPiHttpConn *conn, const char *path,
  * Returns 0 if a final response was sent cleanly, -1 on transport/EOF/timeout/write failure. */
 int  tripi_http_conn_dispatch_one(const TriPiHttpRouter *r, TriPiHttpConn *conn);
 
+/* Serve a connection across 1 request (keep-alive off) or up to max_requests_per_conn
+ * sequential/pipelined requests (keep-alive on), closing immediately on streaming responses,
+ * unread bodies, shutdown/drain, capacity pressure, idle timeout, eviction, or any error. */
+int  tripi_http_conn_serve(const TriPiHttpRouter *r, TriPiHttpConn *conn);
+
 /* ============================================================================
  * Router Registration (Duplicate/Shadow/Overflow Checked) & Legacy Wrappers
  * ============================================================================ */
 
 void tripi_http_router_init(TriPiHttpRouter *r, const TriPiHttpTransport *tp);
 void tripi_http_router_set_limits(TriPiHttpRouter *r, const TriPiHttpLimits *limits);
+void tripi_http_router_set_server_config(TriPiHttpRouter *r, const TriPiHttpServerConfig *cfg);
 void tripi_http_router_set_authz(TriPiHttpRouter *r, TriPiHttpAuthzFn authz, void *ctx);
 void tripi_http_router_set_admit(TriPiHttpRouter *r, TriPiHttpAdmitFn admit, void *ctx);
 void tripi_http_router_set_logger(TriPiHttpRouter *r, TriPiHttpLogFn log_fn, void *ctx,

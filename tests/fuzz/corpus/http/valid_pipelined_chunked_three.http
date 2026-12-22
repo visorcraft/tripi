@@ -1,0 +1,17 @@
+POST /v1/a HTTP/1.1
+Host: localhost
+Transfer-Encoding: chunked
+
+3;k=1
+foo
+0
+X-Ok: 1
+
+POST /v1/b HTTP/1.1
+Host: localhost
+Content-Length: 4
+
+BODYGET /health HTTP/1.1
+Host: localhost
+Connection: close
+

@@ -1,0 +1,6 @@
+GET /health HTTP/1.0
+Connection: keep-alive
+
+GET /health HTTP/1.0
+Connection: close
+

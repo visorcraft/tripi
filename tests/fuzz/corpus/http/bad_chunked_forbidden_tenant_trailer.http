@@ -1,0 +1,9 @@
+POST /v1/chat/completions HTTP/1.1
+Host: localhost
+Transfer-Encoding: chunked
+
+2
+{}
+0
+X-TriPi-Tenant: admin
+

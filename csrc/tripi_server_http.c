@@ -1,7 +1,7 @@
 /*
  * tripi_server_http.c - Pure-C HTTP/1.0 & HTTP/1.1 Transport, Strict Incremental
- *                       Framing Parser, Connection Lifetime, Pre-Body Auth/Authz,
- *                       and Checked Route Dispatch.
+ *                       Framing & Chunked Body Parser, Persistent Connections,
+ *                       Idle Eviction Pool, Pre-Body Auth/Authz, and Checked Dispatch.
  */
 #define _GNU_SOURCE
 
@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,12 +27,17 @@
 
 /* Internal parser states */
 enum {
-    PSTATE_REQ_LINE     = 0,
-    PSTATE_HEADERS      = 1,
-    PSTATE_HEADERS_DONE = 2,
-    PSTATE_BODY         = 3,
-    PSTATE_DONE         = 4,
-    PSTATE_ERROR        = 5,
+    PSTATE_REQ_LINE       = 0,
+    PSTATE_HEADERS        = 1,
+    PSTATE_HEADERS_DONE   = 2,
+    PSTATE_BODY           = 3,
+    PSTATE_CHUNK_SIZE     = 4,
+    PSTATE_CHUNK_DATA     = 5,
+    PSTATE_CHUNK_DATA_CR  = 6,
+    PSTATE_CHUNK_DATA_LF  = 7,
+    PSTATE_CHUNK_TRAILERS = 8,
+    PSTATE_DONE           = 9,
+    PSTATE_ERROR          = 10,
 };
 
 static _Atomic uint64_t        g_req_id_seq      = 0;
@@ -142,20 +148,88 @@ static bool is_valid_host_value(const char *s, size_t len, bool allow_empty) {
     return port <= 65535u;
 }
 
-static bool is_valid_te_value(const char *s, size_t len) {
-    if (len == 0u) return false;
-    bool has_tok = false;
-    for (size_t i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)s[i];
-        if (is_tchar(c)) {
-            has_tok = true;
-        } else if (c == ',' || c == ' ' || c == '\t' || c == ';' || c == '=' || c == '"') {
+/* RFC 9110 §5.6.4 qdtext: HTAB / SP / 0x21 / 0x23-0x5B / 0x5D-0x7E / obs-text (0x80-0xFF) */
+static bool is_qdtext(unsigned char c) {
+    if (c == '\t' || c == ' ' || c == 0x21u) return true;
+    if (c >= 0x23u && c <= 0x5Bu) return true;
+    if (c >= 0x5Du && c <= 0x7Eu) return true;
+    if (c >= 0x80u) return true;
+    return false;
+}
+
+/* RFC 9110 §5.6.4 quoted-pair char after '\': HTAB / SP / VCHAR / obs-text */
+static bool is_quoted_pair_char(unsigned char c) {
+    return (c == '\t' || c == ' ' || (c >= 0x21u && c <= 0x7Eu) || c >= 0x80u);
+}
+
+/* Parse RFC 9110 quoted-string starting at s[*io_pos] == '"'. Advances *io_pos past closing '"'. */
+static bool parse_quoted_string(const char *s, size_t len, size_t *io_pos) {
+    size_t pos = *io_pos;
+    if (pos >= len || s[pos] != '"') return false;
+    pos++;
+    while (pos < len) {
+        unsigned char c = (unsigned char)s[pos];
+        if (c == '"') {
+            *io_pos = pos + 1u;
+            return true;
+        }
+        if (c == '\\') {
+            pos++;
+            if (pos >= len || !is_quoted_pair_char((unsigned char)s[pos])) return false;
+            pos++;
             continue;
-        } else {
-            return false;
+        }
+        if (!is_qdtext(c)) return false;
+        pos++;
+    }
+    return false; /* unterminated quoted-string */
+}
+
+/* RFC 9110 §6.5.1 + TriPi security/framing trailer denylist.
+ * Trailers MUST NEVER alter credentials, tenant identity, host, request ID, or framing. */
+static bool is_forbidden_trailer_name(const char *name, size_t len) {
+    static const struct {
+        const char *hdr;
+        size_t      len;
+    } k_forbidden[] = {
+        { "authorization",                 13u },
+        { "x-api-key",                      9u },
+        { "host",                           4u },
+        { "content-length",                14u },
+        { "transfer-encoding",             17u },
+        { "x-tripi-tenant",                14u },
+        { "x-tenant-id",                   11u },
+        { "connection",                    10u },
+        { "keep-alive",                    10u },
+        { "trailer",                        7u },
+        { "te",                             2u },
+        { "expect",                         6u },
+        { "upgrade",                        7u },
+        { "proxy-authenticate",            18u },
+        { "proxy-authorization",           19u },
+        { "www-authenticate",              16u },
+        { "x-request-id",                  12u },
+        { "content-type",                  12u },
+        { "content-encoding",              16u },
+        { "content-range",                 13u },
+        { "range",                          5u },
+        { "origin",                         6u },
+        { "access-control-request-method", 29u },
+        { "access-control-request-headers",30u },
+    };
+    for (size_t i = 0; i < sizeof(k_forbidden) / sizeof(k_forbidden[0]); i++) {
+        if (len == k_forbidden[i].len && strncaseeq(name, k_forbidden[i].hdr, len)) {
+            return true;
         }
     }
-    return has_tok;
+    return false;
+}
+
+static int hex_digit_val(unsigned char c) {
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+    return -1;
 }
 
 static void parse_connection_tokens(const char *s, size_t len, bool *out_close, bool *out_ka) {
@@ -238,6 +312,66 @@ void tripi_http_limits_default(TriPiHttpLimits *lim) {
     lim->max_header_bytes      = TRIPI_HTTP_MAX_HEADER_BYTES;
     lim->max_conn_buffer_bytes = TRIPI_HTTP_MAX_HEADER_BYTES;
     lim->max_body_bytes        = 0u; /* inherit tp.max_body_bytes or default 32 MiB */
+}
+
+void tripi_http_server_config_default(TriPiHttpServerConfig *cfg) {
+    if (!cfg) return;
+    cfg->keep_alive_ms         = TRIPI_HTTP_DEFAULT_KEEP_ALIVE_MS; /* 0 = OFF by default */
+    cfg->max_requests_per_conn = TRIPI_HTTP_DEFAULT_MAX_REQUESTS_PER_CONN;
+    cfg->max_conns             = TRIPI_HTTP_DEFAULT_MAX_CONNS;
+    cfg->keep_alive_high_water = TRIPI_HTTP_DEFAULT_KEEP_ALIVE_HIGH_WATER;
+}
+
+void tripi_http_server_config_sanitize(TriPiHttpServerConfig *cfg) {
+    if (!cfg) return;
+    if (cfg->keep_alive_ms > TRIPI_HTTP_MAX_KEEP_ALIVE_MS) {
+        cfg->keep_alive_ms = TRIPI_HTTP_MAX_KEEP_ALIVE_MS;
+    }
+    if (cfg->max_requests_per_conn == 0u) {
+        cfg->max_requests_per_conn = TRIPI_HTTP_DEFAULT_MAX_REQUESTS_PER_CONN;
+    }
+    if (cfg->max_requests_per_conn > TRIPI_HTTP_MAX_REQUESTS_PER_CONN) {
+        cfg->max_requests_per_conn = TRIPI_HTTP_MAX_REQUESTS_PER_CONN;
+    }
+    if (cfg->max_conns == 0u) {
+        cfg->max_conns = TRIPI_HTTP_DEFAULT_MAX_CONNS;
+    }
+    if (cfg->max_conns > TRIPI_HTTP_MAX_POOL_CONNS) {
+        cfg->max_conns = TRIPI_HTTP_MAX_POOL_CONNS;
+    }
+    if (cfg->keep_alive_high_water == 0u) {
+        uint32_t hw = (cfg->max_conns * 3u) / 4u;
+        if (hw == 0u && cfg->max_conns > 1u) hw = 1u;
+        cfg->keep_alive_high_water = hw;
+    }
+    /* High-water mark MUST stay strictly below the connection cap */
+    if (cfg->keep_alive_high_water >= cfg->max_conns) {
+        cfg->keep_alive_high_water = (cfg->max_conns > 0u) ? (cfg->max_conns - 1u) : 0u;
+    }
+}
+
+static int parse_strict_u32_range(const char *s, uint32_t min_v, uint32_t max_v, uint32_t *out) {
+    if (!s || !s[0] || !out) return -1;
+    uint64_t val = 0u;
+    for (size_t i = 0; s[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < '0' || c > '9') return -1;
+        uint64_t d = (uint64_t)(c - '0');
+        if (val > (UINT64_MAX - d) / 10u) return -1;
+        val = val * 10u + d;
+    }
+    if (val < (uint64_t)min_v || val > (uint64_t)max_v) return -1;
+    *out = (uint32_t)val;
+    return 0;
+}
+
+int tripi_http_parse_keep_alive_ms(const char *s, uint32_t *out_ms) {
+    return parse_strict_u32_range(s, 0u, TRIPI_HTTP_MAX_KEEP_ALIVE_MS, out_ms);
+}
+
+int tripi_http_parse_max_requests(const char *s, uint32_t *out_max) {
+    return parse_strict_u32_range(s, TRIPI_HTTP_MIN_MAX_REQUESTS_PER_CONN,
+                                  TRIPI_HTTP_MAX_REQUESTS_PER_CONN, out_max);
 }
 
 static TriPiHttpLimits sanitize_limits(const TriPiHttpLimits *in, const TriPiHttpTransport *tp) {
@@ -330,9 +464,12 @@ const char *tripi_http_close_reason_str(TriPiHttpCloseReason reason) {
         case TRIPI_HTTP_CLOSE_WRITE_TIMEOUT:  return "write_timeout";
         case TRIPI_HTTP_CLOSE_WRITE_ERROR:    return "write_error";
         case TRIPI_HTTP_CLOSE_PROTOCOL_ERROR: return "protocol_error";
-        case TRIPI_HTTP_CLOSE_SHUTDOWN:       return "shutdown";
-        case TRIPI_HTTP_CLOSE_CANCELLED:      return "cancelled";
-        default:                              return "unknown";
+        case TRIPI_HTTP_CLOSE_SHUTDOWN:          return "shutdown";
+        case TRIPI_HTTP_CLOSE_CANCELLED:         return "cancelled";
+        case TRIPI_HTTP_CLOSE_EVICTED:           return "evicted";
+        case TRIPI_HTTP_CLOSE_CAPACITY_PRESSURE: return "capacity_pressure";
+        case TRIPI_HTTP_CLOSE_MAX_REQUESTS:      return "max_requests";
+        default:                                 return "unknown";
     }
 }
 
@@ -353,6 +490,8 @@ const char *tripi_http_parse_error_str(TriPiHttpParseError err) {
         case TRIPI_HTTP_ERR_EMBEDDED_NUL:      return "embedded_nul";
         case TRIPI_HTTP_ERR_INCOMPLETE:        return "incomplete_frame";
         case TRIPI_HTTP_ERR_OOM:               return "oom";
+        case TRIPI_HTTP_ERR_INVALID_CHUNK:     return "invalid_chunk";
+        case TRIPI_HTTP_ERR_FORBIDDEN_TRAILER: return "forbidden_trailer";
         default:                               return "unknown";
     }
 }
@@ -449,6 +588,13 @@ bool tripi_http_is_shutting_down(const TriPiHttpTransport *tp) {
 
 static TriPiHttpParseResult parser_fail(TriPiHttpParser *p, TriPiHttpParseError code,
                                         int status, const char *msg) {
+    /* Ensure failed parses never retain or leak partial decoded body buffers. */
+    if (p->req.body) {
+        free(p->req.body);
+        p->req.body     = NULL;
+        p->req.body_len = 0u;
+    }
+    p->body_cap   = 0u;
     p->state      = PSTATE_ERROR;
     p->err_code   = code;
     p->err_status = status;
@@ -489,10 +635,8 @@ void tripi_http_parser_free(TriPiHttpParser *p) {
     tripi_http_req_free(&p->req);
 }
 
-static bool parser_line_push(TriPiHttpParser *p, uint8_t ch) {
+static bool parser_line_push_max(TriPiHttpParser *p, uint8_t ch, size_t max_line) {
     if (p->line_len + 1u >= p->line_cap) {
-        size_t max_line = TRIPI_HTTP_MAX_LINE_BYTES;
-        if (p->max_header_bytes < max_line) max_line = p->max_header_bytes;
         if (p->line_len >= max_line) return false;
         size_t ncap = p->line_cap ? (p->line_cap * 2u) : 512u;
         if (ncap > max_line + 1u) ncap = max_line + 1u;
@@ -504,6 +648,128 @@ static bool parser_line_push(TriPiHttpParser *p, uint8_t ch) {
     }
     p->line_buf[p->line_len++] = (char)ch;
     return true;
+}
+
+static bool parser_line_push(TriPiHttpParser *p, uint8_t ch) {
+    size_t max_line = TRIPI_HTTP_MAX_LINE_BYTES;
+    if (p->max_header_bytes < max_line) max_line = p->max_header_bytes;
+    return parser_line_push_max(p, ch, max_line);
+}
+
+/* Strictly parse Transfer-Encoding header field value per RFC 9112 §6.1 & §7.
+ * Rejects empty list elements, malformed parameters, parameters on 'chunked',
+ * duplicate 'chunked', and non-final 'chunked' with 400 (AMBIGUOUS_FRAMING).
+ * Marks unknown valid transfer-codings for 501 (UNSUPPORTED_TE) at end-of-headers. */
+static TriPiHttpParseResult parse_transfer_encoding_header(TriPiHttpParser *p,
+                                                           const char *val, size_t vlen) {
+    if (p->req.has_content_length) {
+        return parser_fail(p, TRIPI_HTTP_ERR_AMBIGUOUS_FRAMING, 400,
+                           "Transfer-Encoding cannot be combined with Content-Length");
+    }
+    if (p->req.http_major == 1u && p->req.http_minor == 0u) {
+        return parser_fail(p, TRIPI_HTTP_ERR_AMBIGUOUS_FRAMING, 400,
+                           "Transfer-Encoding is not permitted in HTTP/1.0");
+    }
+    if (vlen == 0u) {
+        return parser_fail(p, TRIPI_HTTP_ERR_AMBIGUOUS_FRAMING, 400,
+                           "empty Transfer-Encoding header");
+    }
+
+    size_t pos = 0u;
+    int count = 0;
+    for (;;) {
+        while (pos < vlen && (val[pos] == ' ' || val[pos] == '\t')) pos++;
+        if (pos >= vlen) {
+            return parser_fail(p, TRIPI_HTTP_ERR_AMBIGUOUS_FRAMING, 400,
+                               "malformed Transfer-Encoding header");
+        }
+
+        size_t tstart = pos;
+        while (pos < vlen && is_tchar((unsigned char)val[pos])) pos++;
+        size_t tlen = pos - tstart;
+        if (tlen == 0u) {
+            return parser_fail(p, TRIPI_HTTP_ERR_AMBIGUOUS_FRAMING, 400,
+                               "invalid coding token in Transfer-Encoding header");
+        }
+        const char *tok = val + tstart;
+
+        bool has_params = false;
+        while (pos < vlen) {
+            while (pos < vlen && (val[pos] == ' ' || val[pos] == '\t')) pos++;
+            if (pos >= vlen || val[pos] == ',') break;
+            if (val[pos] != ';') {
+                return parser_fail(p, TRIPI_HTTP_ERR_AMBIGUOUS_FRAMING, 400,
+                                   "malformed Transfer-Encoding parameter");
+            }
+            has_params = true;
+            pos++; /* consume ';' */
+            while (pos < vlen && (val[pos] == ' ' || val[pos] == '\t')) pos++;
+            size_t pstart = pos;
+            while (pos < vlen && is_tchar((unsigned char)val[pos])) pos++;
+            if (pos == pstart) {
+                return parser_fail(p, TRIPI_HTTP_ERR_AMBIGUOUS_FRAMING, 400,
+                                   "empty parameter name in Transfer-Encoding header");
+            }
+            while (pos < vlen && (val[pos] == ' ' || val[pos] == '\t')) pos++;
+            if (pos >= vlen || val[pos] != '=') {
+                return parser_fail(p, TRIPI_HTTP_ERR_AMBIGUOUS_FRAMING, 400,
+                                   "missing '=' in Transfer-Encoding parameter");
+            }
+            pos++; /* consume '=' */
+            while (pos < vlen && (val[pos] == ' ' || val[pos] == '\t')) pos++;
+            if (pos >= vlen) {
+                return parser_fail(p, TRIPI_HTTP_ERR_AMBIGUOUS_FRAMING, 400,
+                                   "missing parameter value in Transfer-Encoding header");
+            }
+            if (val[pos] == '"') {
+                if (!parse_quoted_string(val, vlen, &pos)) {
+                    return parser_fail(p, TRIPI_HTTP_ERR_AMBIGUOUS_FRAMING, 400,
+                                       "malformed quoted parameter in Transfer-Encoding header");
+                }
+            } else {
+                size_t pvstart = pos;
+                while (pos < vlen && is_tchar((unsigned char)val[pos])) pos++;
+                if (pos == pvstart) {
+                    return parser_fail(p, TRIPI_HTTP_ERR_AMBIGUOUS_FRAMING, 400,
+                                       "invalid parameter value in Transfer-Encoding header");
+                }
+            }
+        }
+
+        if (tlen == 7u && strncaseeq(tok, "chunked", 7u)) {
+            if (has_params) {
+                return parser_fail(p, TRIPI_HTTP_ERR_AMBIGUOUS_FRAMING, 400,
+                                   "chunked transfer-coding does not accept parameters");
+            }
+            if (p->te_saw_chunked) {
+                return parser_fail(p, TRIPI_HTTP_ERR_AMBIGUOUS_FRAMING, 400,
+                                   "duplicate chunked transfer-coding");
+            }
+            p->te_saw_chunked = true;
+        } else {
+            if (p->te_saw_chunked) {
+                return parser_fail(p, TRIPI_HTTP_ERR_AMBIGUOUS_FRAMING, 400,
+                                   "invalid Transfer-Encoding order: chunked must be final");
+            }
+            p->te_saw_unknown = true;
+        }
+        count++;
+
+        while (pos < vlen && (val[pos] == ' ' || val[pos] == '\t')) pos++;
+        if (pos == vlen) break;
+        if (val[pos] != ',') {
+            return parser_fail(p, TRIPI_HTTP_ERR_AMBIGUOUS_FRAMING, 400,
+                               "malformed Transfer-Encoding separator");
+        }
+        pos++; /* consume ',' and require another coding */
+    }
+
+    if (count == 0) {
+        return parser_fail(p, TRIPI_HTTP_ERR_AMBIGUOUS_FRAMING, 400,
+                           "empty Transfer-Encoding header");
+    }
+    p->req.has_transfer_encoding = true;
+    return TRIPI_HTTP_PARSE_NEED_DATA;
 }
 
 static TriPiHttpParseResult parse_request_line(TriPiHttpParser *p) {
@@ -627,10 +893,17 @@ static TriPiHttpParseResult parse_header_line(TriPiHttpParser *p) {
             return parser_fail(p, TRIPI_HTTP_ERR_AMBIGUOUS_FRAMING, 400,
                                "Transfer-Encoding is not permitted in HTTP/1.0");
         }
-        /* Fail closed on unsupported Transfer-Encoding until H5 */
-        if (p->req.has_transfer_encoding) {
+        /* Reject unsupported transfer-codings (e.g., gzip, deflate, br) with 501 */
+        if (p->req.has_transfer_encoding && p->te_saw_unknown) {
             return parser_fail(p, TRIPI_HTTP_ERR_UNSUPPORTED_TE, 501,
-                               "Transfer-Encoding is not supported");
+                               "unsupported Transfer-Encoding coding");
+        }
+        if (p->req.has_transfer_encoding) {
+            if (!p->te_saw_chunked) {
+                return parser_fail(p, TRIPI_HTTP_ERR_AMBIGUOUS_FRAMING, 400,
+                                   "Transfer-Encoding missing final chunked coding");
+            }
+            p->req.transfer_encoding_chunked = true;
         }
         p->state = PSTATE_HEADERS_DONE;
         return TRIPI_HTTP_PARSE_HEADERS_OK;
@@ -713,15 +986,8 @@ static TriPiHttpParseResult parse_header_line(TriPiHttpParser *p) {
         p->req.has_content_length = true;
         p->req.content_length     = (size_t)cl;
     } else if (colon == 17u && strncaseeq(s, "Transfer-Encoding", 17u)) {
-        if (p->req.has_content_length) {
-            return parser_fail(p, TRIPI_HTTP_ERR_AMBIGUOUS_FRAMING, 400,
-                               "Transfer-Encoding cannot be combined with Content-Length");
-        }
-        if (!is_valid_te_value(val, vlen)) {
-            return parser_fail(p, TRIPI_HTTP_ERR_AMBIGUOUS_FRAMING, 400,
-                               "malformed Transfer-Encoding header");
-        }
-        p->req.has_transfer_encoding = true;
+        TriPiHttpParseResult ter = parse_transfer_encoding_header(p, val, vlen);
+        if (ter == TRIPI_HTTP_PARSE_ERROR) return ter;
     } else if (colon == 13u && strncaseeq(s, "Authorization", 13u)) {
         if (p->req.has_auth_hdr || p->req.has_api_key_hdr || vlen == 0u || vlen >= sizeof(p->req.auth)) {
             return parser_fail(p, TRIPI_HTTP_ERR_DUP_CREDENTIALS, 400,
@@ -792,6 +1058,210 @@ static TriPiHttpParseResult parse_header_line(TriPiHttpParser *p) {
     return TRIPI_HTTP_PARSE_NEED_DATA;
 }
 
+/* Strictly parse RFC 9112 §7.1 chunk-size [ chunk-ext ] line.
+ * Rejects leading/trailing bare whitespace, non-hex digits, >16 hex digits or integer
+ * overflow with 400 (INVALID_CHUNK), malformed chunk-ext syntax with 400 (INVALID_CHUNK),
+ * and cumulative decoded body > max_body_bytes with 413 (PAYLOAD_TOO_LARGE) BEFORE alloc. */
+static TriPiHttpParseResult parse_chunk_size_line(TriPiHttpParser *p) {
+    const char *s   = p->line_buf;
+    size_t      len = p->line_len;
+    if (!s || len == 0u) {
+        return parser_fail(p, TRIPI_HTTP_ERR_INVALID_CHUNK, 400, "empty chunk size line");
+    }
+
+    size_t pos = 0u;
+    size_t digits = 0u;
+    uint64_t csz = 0u;
+    while (pos < len) {
+        int hv = hex_digit_val((unsigned char)s[pos]);
+        if (hv < 0) break;
+        digits++;
+        if (digits > TRIPI_HTTP_MAX_CHUNK_HEX_DIGITS) {
+            return parser_fail(p, TRIPI_HTTP_ERR_INVALID_CHUNK, 400,
+                               "chunk size hex length exceeds bound");
+        }
+        if (csz > (UINT64_MAX - (uint64_t)hv) / 16u) {
+            return parser_fail(p, TRIPI_HTTP_ERR_INVALID_CHUNK, 400,
+                               "chunk size integer overflow");
+        }
+        csz = (csz << 4u) | (uint64_t)hv;
+        pos++;
+    }
+    if (digits == 0u) {
+        return parser_fail(p, TRIPI_HTTP_ERR_INVALID_CHUNK, 400,
+                           "invalid hex digit in chunk size");
+    }
+
+    /* Optional chunk-ext = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] ) */
+    while (pos < len) {
+        size_t ws_start = pos;
+        while (pos < len && (s[pos] == ' ' || s[pos] == '\t')) pos++;
+        if (pos == len) {
+            /* Bare trailing whitespace after chunk-size or chunk-ext with no ';' is invalid */
+            if (pos > ws_start) {
+                return parser_fail(p, TRIPI_HTTP_ERR_INVALID_CHUNK, 400,
+                                   "trailing whitespace in chunk size line");
+            }
+            break;
+        }
+        if (s[pos] != ';') {
+            return parser_fail(p, TRIPI_HTTP_ERR_INVALID_CHUNK, 400,
+                               "unexpected character in chunk size line");
+        }
+        pos++; /* consume ';' */
+        while (pos < len && (s[pos] == ' ' || s[pos] == '\t')) pos++;
+        size_t nstart = pos;
+        while (pos < len && is_tchar((unsigned char)s[pos])) pos++;
+        if (pos == nstart) {
+            return parser_fail(p, TRIPI_HTTP_ERR_INVALID_CHUNK, 400,
+                               "empty or invalid chunk extension name");
+        }
+        size_t after_name = pos;
+        while (pos < len && (s[pos] == ' ' || s[pos] == '\t')) pos++;
+        if (pos < len && s[pos] == '=') {
+            pos++; /* consume '=' */
+            while (pos < len && (s[pos] == ' ' || s[pos] == '\t')) pos++;
+            if (pos >= len) {
+                return parser_fail(p, TRIPI_HTTP_ERR_INVALID_CHUNK, 400,
+                                   "missing chunk extension value");
+            }
+            if (s[pos] == '"') {
+                if (!parse_quoted_string(s, len, &pos)) {
+                    return parser_fail(p, TRIPI_HTTP_ERR_INVALID_CHUNK, 400,
+                                       "malformed quoted string in chunk extension");
+                }
+            } else {
+                size_t vstart = pos;
+                while (pos < len && is_tchar((unsigned char)s[pos])) pos++;
+                if (pos == vstart) {
+                    return parser_fail(p, TRIPI_HTTP_ERR_INVALID_CHUNK, 400,
+                                       "invalid token value in chunk extension");
+                }
+            }
+        } else if (pos == len && pos > after_name) {
+            return parser_fail(p, TRIPI_HTTP_ERR_INVALID_CHUNK, 400,
+                               "trailing whitespace in chunk extension");
+        } else {
+            /* No '='; next non-BWS char must be ';' or end of line (handled on next iteration) */
+            if (pos < len && s[pos] != ';') {
+                return parser_fail(p, TRIPI_HTTP_ERR_INVALID_CHUNK, 400,
+                                   "unexpected character in chunk extension");
+            }
+        }
+    }
+
+    uint64_t max_safe = ((uint64_t)SIZE_MAX - 1u < (uint64_t)INT64_MAX)
+                      ? ((uint64_t)SIZE_MAX - 1u) : (uint64_t)INT64_MAX;
+    if (csz > max_safe) {
+        return parser_fail(p, TRIPI_HTTP_ERR_INVALID_CHUNK, 400,
+                           "chunk size integer overflow");
+    }
+
+    if (csz == 0u) {
+        p->chunk_rem = 0u;
+        p->state     = PSTATE_CHUNK_TRAILERS;
+        return TRIPI_HTTP_PARSE_NEED_DATA;
+    }
+
+    size_t chunk_sz = (size_t)csz;
+    if (chunk_sz > p->max_body_bytes ||
+        chunk_sz > p->max_body_bytes - p->body_received) {
+        return parser_fail(p, TRIPI_HTTP_ERR_PAYLOAD_TOO_LARGE, 413,
+                           "chunked request body exceeds server limit");
+    }
+    size_t new_total = p->body_received + chunk_sz;
+    if (p->req.header_bytes > SIZE_MAX - new_total || new_total >= SIZE_MAX - 1u) {
+        return parser_fail(p, TRIPI_HTTP_ERR_PAYLOAD_TOO_LARGE, 413,
+                           "chunked request size overflows aggregate limit");
+    }
+
+    /* Grow decoded body buffer geometrically, strictly capped at max_body_bytes + 1 */
+    if (new_total + 1u > p->body_cap) {
+        size_t cap_ceiling = p->max_body_bytes + 1u;
+        size_t ncap = p->body_cap ? p->body_cap : 256u;
+        while (ncap < new_total + 1u) {
+            if (ncap > cap_ceiling / 2u) {
+                ncap = cap_ceiling;
+                break;
+            }
+            ncap *= 2u;
+        }
+        if (ncap < new_total + 1u) ncap = new_total + 1u;
+        if (ncap > cap_ceiling)    ncap = cap_ceiling;
+        char *nb = (char *)realloc(p->req.body, ncap);
+        if (!nb) {
+            return parser_fail(p, TRIPI_HTTP_ERR_OOM, 500,
+                               "out of memory decoding chunked request body");
+        }
+        p->req.body = nb;
+        p->body_cap = ncap;
+    }
+
+    p->chunk_rem = chunk_sz;
+    p->state     = PSTATE_CHUNK_DATA;
+    return TRIPI_HTTP_PARSE_NEED_DATA;
+}
+
+/* Strictly validate a trailer-section line after the terminating 0-size chunk.
+ * Enforces bounded trailer count/bytes, RFC 9110 field syntax, and rejects all
+ * forbidden security/framing trailers with 400 (never mutating req credentials/framing). */
+static TriPiHttpParseResult parse_trailer_line(TriPiHttpParser *p) {
+    const char *s   = p->line_buf;
+    size_t      len = p->line_len;
+
+    /* Empty CRLF terminates trailer section and completes the chunked body */
+    if (len == 0u) {
+        if (p->req.body) {
+            p->req.body[p->body_received] = '\0';
+        }
+        p->req.body_len = p->body_received;
+        p->state        = PSTATE_DONE;
+        return TRIPI_HTTP_PARSE_COMPLETE;
+    }
+
+    if (s[0] == ' ' || s[0] == '\t') {
+        return parser_fail(p, TRIPI_HTTP_ERR_BAD_REQUEST, 400,
+                           "obsolete line folding not allowed in chunked trailer");
+    }
+    if (p->trailer_count >= TRIPI_HTTP_MAX_TRAILERS) {
+        return parser_fail(p, TRIPI_HTTP_ERR_HEADERS_TOO_LARGE, 431,
+                           "too many chunked trailer fields");
+    }
+
+    size_t colon = 0u;
+    while (colon < len && s[colon] != ':') {
+        if (!is_tchar((unsigned char)s[colon])) {
+            return parser_fail(p, TRIPI_HTTP_ERR_BAD_REQUEST, 400,
+                               "invalid chunked trailer field name");
+        }
+        colon++;
+    }
+    if (colon == 0u || colon >= len) {
+        return parser_fail(p, TRIPI_HTTP_ERR_BAD_REQUEST, 400,
+                           "malformed chunked trailer line");
+    }
+
+    size_t vstart = colon + 1u;
+    while (vstart < len && (s[vstart] == ' ' || s[vstart] == '\t')) vstart++;
+    size_t vend = len;
+    while (vend > vstart && (s[vend - 1u] == ' ' || s[vend - 1u] == '\t')) vend--;
+    for (size_t i = vstart; i < vend; i++) {
+        if (!is_field_value_byte((unsigned char)s[i])) {
+            return parser_fail(p, TRIPI_HTTP_ERR_BAD_REQUEST, 400,
+                               "invalid control character in chunked trailer value");
+        }
+    }
+
+    if (is_forbidden_trailer_name(s, colon)) {
+        return parser_fail(p, TRIPI_HTTP_ERR_FORBIDDEN_TRAILER, 400,
+                           "forbidden security or framing header in chunked trailer");
+    }
+
+    p->trailer_count++;
+    p->req.trailer_count++;
+    return TRIPI_HTTP_PARSE_NEED_DATA;
+}
+
 TriPiHttpParseResult tripi_http_parser_feed(TriPiHttpParser *p,
                                             const uint8_t *data, size_t len,
                                             size_t *consumed) {
@@ -802,7 +1272,7 @@ TriPiHttpParseResult tripi_http_parser_feed(TriPiHttpParser *p,
     if (p->state == PSTATE_HEADERS_DONE) return TRIPI_HTTP_PARSE_HEADERS_OK;
     if (!data || len == 0u)              return TRIPI_HTTP_PARSE_NEED_DATA;
 
-    /* Body phase: copy exact Content-Length bytes, never consuming pipelined bytes past end */
+    /* Fixed-length body phase: copy exact Content-Length bytes, never consuming pipelined bytes */
     if (p->state == PSTATE_BODY) {
         size_t need = p->req.content_length - p->body_received;
         size_t take = (len < need) ? len : need;
@@ -817,6 +1287,120 @@ TriPiHttpParseResult tripi_http_parser_feed(TriPiHttpParser *p,
             p->state        = PSTATE_DONE;
             return TRIPI_HTTP_PARSE_COMPLETE;
         }
+        return TRIPI_HTTP_PARSE_NEED_DATA;
+    }
+
+    /* Incremental chunked body phase: handles arbitrary 1..N byte splits across chunk lines,
+     * binary chunk-data octets, strict CRLFs, and bounded trailers without over-consuming. */
+    if (p->state == PSTATE_CHUNK_SIZE ||
+        p->state == PSTATE_CHUNK_DATA ||
+        p->state == PSTATE_CHUNK_DATA_CR ||
+        p->state == PSTATE_CHUNK_DATA_LF ||
+        p->state == PSTATE_CHUNK_TRAILERS) {
+        size_t i = 0u;
+        size_t max_trailer_bytes = TRIPI_HTTP_MAX_TRAILER_BYTES;
+        if (p->max_header_bytes < max_trailer_bytes) max_trailer_bytes = p->max_header_bytes;
+
+        while (i < len) {
+            if (p->state == PSTATE_CHUNK_DATA) {
+                size_t avail = len - i;
+                size_t take  = (avail < p->chunk_rem) ? avail : p->chunk_rem;
+                if (take > 0u && p->req.body) {
+                    memcpy(p->req.body + p->body_received, data + i, take);
+                    p->body_received += take;
+                    p->chunk_rem     -= take;
+                    i                += take;
+                }
+                if (p->chunk_rem == 0u) {
+                    p->state = PSTATE_CHUNK_DATA_CR;
+                }
+                continue;
+            }
+
+            uint8_t ch = data[i];
+            i++;
+
+            if (p->state == PSTATE_CHUNK_DATA_CR) {
+                if (ch != '\r') {
+                    if (consumed) *consumed = i;
+                    return parser_fail(p, TRIPI_HTTP_ERR_INVALID_CHUNK, 400,
+                                       "missing CR delimiter after chunk data");
+                }
+                p->state = PSTATE_CHUNK_DATA_LF;
+                continue;
+            }
+
+            if (p->state == PSTATE_CHUNK_DATA_LF) {
+                if (ch != '\n') {
+                    if (consumed) *consumed = i;
+                    return parser_fail(p, TRIPI_HTTP_ERR_INVALID_CHUNK, 400,
+                                       "missing LF delimiter after chunk data");
+                }
+                p->line_len = 0u;
+                p->saw_cr   = false;
+                p->state    = PSTATE_CHUNK_SIZE;
+                continue;
+            }
+
+            /* Line-oriented chunked states: PSTATE_CHUNK_SIZE or PSTATE_CHUNK_TRAILERS */
+            if (p->state == PSTATE_CHUNK_TRAILERS) {
+                p->trailer_bytes++;
+                if (p->trailer_bytes > max_trailer_bytes) {
+                    if (consumed) *consumed = i;
+                    return parser_fail(p, TRIPI_HTTP_ERR_HEADERS_TOO_LARGE, 431,
+                                       "chunked trailer section exceeds server limit");
+                }
+            }
+
+            if (ch == 0u) {
+                if (consumed) *consumed = i;
+                return parser_fail(p, TRIPI_HTTP_ERR_EMBEDDED_NUL, 400,
+                                   "embedded NUL byte forbidden in chunked framing");
+            }
+
+            if (p->saw_cr) {
+                p->saw_cr = false;
+                if (ch != '\n') {
+                    if (consumed) *consumed = i;
+                    return parser_fail(p, TRIPI_HTTP_ERR_INVALID_CHUNK, 400,
+                                       "bare CR without LF in chunked framing");
+                }
+                TriPiHttpParseResult r = (p->state == PSTATE_CHUNK_SIZE)
+                                       ? parse_chunk_size_line(p)
+                                       : parse_trailer_line(p);
+                p->line_len = 0u;
+                if (r == TRIPI_HTTP_PARSE_ERROR || r == TRIPI_HTTP_PARSE_COMPLETE) {
+                    if (consumed) *consumed = i;
+                    return r;
+                }
+                continue;
+            }
+
+            if (ch == '\r') {
+                p->saw_cr = true;
+                continue;
+            }
+            if (ch == '\n') {
+                if (consumed) *consumed = i;
+                return parser_fail(p, TRIPI_HTTP_ERR_INVALID_CHUNK, 400,
+                                   "bare LF without CR in chunked framing");
+            }
+
+            size_t line_lim = (p->state == PSTATE_CHUNK_SIZE)
+                            ? TRIPI_HTTP_MAX_CHUNK_LINE_BYTES
+                            : max_trailer_bytes;
+            if (!parser_line_push_max(p, ch, line_lim)) {
+                if (consumed) *consumed = i;
+                if (p->state == PSTATE_CHUNK_SIZE) {
+                    return parser_fail(p, TRIPI_HTTP_ERR_INVALID_CHUNK, 400,
+                                       "chunk size line exceeds server limit");
+                }
+                return parser_fail(p, TRIPI_HTTP_ERR_HEADERS_TOO_LARGE, 431,
+                                   "chunked trailer line exceeds server limit");
+            }
+        }
+
+        if (consumed) *consumed = i;
         return TRIPI_HTTP_PARSE_NEED_DATA;
     }
 
@@ -898,6 +1482,20 @@ TriPiHttpParseResult tripi_http_parser_begin_body(TriPiHttpParser *p, size_t max
     }
 
     p->max_body_bytes = max_body_bytes;
+    if (p->req.transfer_encoding_chunked) {
+        p->req.body      = NULL;
+        p->req.body_len  = 0u;
+        p->body_received = 0u;
+        p->body_cap      = 0u;
+        p->chunk_rem     = 0u;
+        p->trailer_bytes = 0u;
+        p->trailer_count = 0u;
+        p->line_len      = 0u;
+        p->saw_cr        = false;
+        p->state         = PSTATE_CHUNK_SIZE;
+        return TRIPI_HTTP_PARSE_NEED_DATA;
+    }
+
     if (p->req.content_length == 0u) {
         p->state = PSTATE_DONE;
         return TRIPI_HTTP_PARSE_COMPLETE;
@@ -921,6 +1519,7 @@ TriPiHttpParseResult tripi_http_parser_begin_body(TriPiHttpParser *p, size_t max
     p->req.body[p->req.content_length] = '\0';
     p->req.body_len  = 0u;
     p->body_received = 0u;
+    p->body_cap      = p->req.content_length + 1u;
     p->state         = PSTATE_BODY;
     return TRIPI_HTTP_PARSE_NEED_DATA;
 }
@@ -939,6 +1538,7 @@ void tripi_http_parser_take_req(TriPiHttpParser *p, TriPiHttpReq *dst) {
     /* Detach owned body pointer and wipe credential copies on parser */
     p->req.body     = NULL;
     p->req.body_len = 0u;
+    p->body_cap     = 0u;
     http_secure_zero(p->req.auth, sizeof(p->req.auth));
     http_secure_zero(p->req.api_key_hdr, sizeof(p->req.api_key_hdr));
 }
@@ -1028,6 +1628,263 @@ static int poll_fd_until(const TriPiHttpTransport *tp, int fd, short events, dou
 }
 
 /* ============================================================================
+ * Thread-Safe Connection Pool & Capacity-Pressure Idle Eviction (H5)
+ * ============================================================================ */
+
+typedef struct {
+    bool     occupied;
+    int      fd;
+    uint64_t conn_id;
+    bool     active_req;
+    bool     is_keep_alive;
+    bool     evicted;
+    double   idle_since_mono;
+} HttpPoolSlot;
+
+struct TriPiHttpConnPool {
+    pthread_mutex_t mu;
+    uint32_t        max_conns;
+    uint32_t        keep_alive_high_water;
+    uint32_t        active_conns;
+    uint64_t        next_conn_id;
+    uint64_t        total_evictions;
+    uint64_t        total_evict_skips_active;
+    uint64_t        total_evict_skips_stale;
+    HttpPoolSlot    slots[TRIPI_HTTP_MAX_POOL_CONNS];
+};
+
+TriPiHttpConnPool *tripi_http_conn_pool_create(const TriPiHttpServerConfig *cfg_in) {
+    TriPiHttpServerConfig cfg;
+    if (cfg_in) {
+        cfg = *cfg_in;
+    } else {
+        tripi_http_server_config_default(&cfg);
+    }
+    tripi_http_server_config_sanitize(&cfg);
+
+    TriPiHttpConnPool *pool = (TriPiHttpConnPool *)calloc(1u, sizeof(TriPiHttpConnPool));
+    if (!pool) return NULL;
+    if (pthread_mutex_init(&pool->mu, NULL) != 0) {
+        free(pool);
+        return NULL;
+    }
+    pool->max_conns             = cfg.max_conns;
+    pool->keep_alive_high_water = cfg.keep_alive_high_water;
+    for (uint32_t i = 0u; i < TRIPI_HTTP_MAX_POOL_CONNS; i++) {
+        pool->slots[i].fd = -1;
+    }
+    return pool;
+}
+
+void tripi_http_conn_pool_destroy(TriPiHttpConnPool *pool) {
+    if (!pool) return;
+    pthread_mutex_destroy(&pool->mu);
+    free(pool);
+}
+
+int tripi_http_conn_pool_register(TriPiHttpConnPool *pool, int fd,
+                                  TriPiHttpPoolHandle *out_handle) {
+    if (!pool || fd < 0 || !out_handle) return -1;
+    out_handle->slot    = -1;
+    out_handle->conn_id = 0u;
+
+    pthread_mutex_lock(&pool->mu);
+    int slot = -1;
+    for (uint32_t i = 0u; i < pool->max_conns; i++) {
+        if (!pool->slots[i].occupied) {
+            slot = (int)i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        pthread_mutex_unlock(&pool->mu);
+        return -1;
+    }
+
+    HttpPoolSlot *s = &pool->slots[slot];
+    memset(s, 0, sizeof(*s));
+    s->occupied        = true;
+    s->fd              = fd;
+    s->conn_id         = ++pool->next_conn_id;
+    s->active_req      = false;
+    s->is_keep_alive   = false;
+    s->evicted         = false;
+    s->idle_since_mono = tripi_mono_sec();
+    pool->active_conns++;
+
+    out_handle->slot    = slot;
+    out_handle->conn_id = s->conn_id;
+    pthread_mutex_unlock(&pool->mu);
+    return 0;
+}
+
+bool tripi_http_conn_pool_set_active(TriPiHttpConnPool *pool, TriPiHttpPoolHandle handle,
+                                     bool active, bool is_keep_alive) {
+    if (!pool || handle.slot < 0 || (uint32_t)handle.slot >= pool->max_conns) return false;
+    bool ok = false;
+    pthread_mutex_lock(&pool->mu);
+    HttpPoolSlot *s = &pool->slots[handle.slot];
+    if (s->occupied && s->conn_id == handle.conn_id && s->fd >= 0) {
+        if (active && s->evicted) {
+            ok = false;
+        } else {
+            s->active_req    = active;
+            s->is_keep_alive = is_keep_alive;
+            if (!active) {
+                s->idle_since_mono = tripi_mono_sec();
+            }
+            ok = true;
+        }
+    }
+    pthread_mutex_unlock(&pool->mu);
+    return ok;
+}
+
+bool tripi_http_conn_pool_was_evicted(TriPiHttpConnPool *pool, TriPiHttpPoolHandle handle) {
+    if (!pool || handle.slot < 0 || (uint32_t)handle.slot >= pool->max_conns) return false;
+    bool ev = false;
+    pthread_mutex_lock(&pool->mu);
+    HttpPoolSlot *s = &pool->slots[handle.slot];
+    if (s->occupied && s->conn_id == handle.conn_id) {
+        ev = s->evicted;
+    }
+    pthread_mutex_unlock(&pool->mu);
+    return ev;
+}
+
+bool tripi_http_conn_pool_at_high_water(TriPiHttpConnPool *pool) {
+    if (!pool) return false;
+    pthread_mutex_lock(&pool->mu);
+    bool high = (pool->active_conns >= pool->keep_alive_high_water);
+    pthread_mutex_unlock(&pool->mu);
+    return high;
+}
+
+void tripi_http_conn_pool_close_and_unregister(TriPiHttpConnPool *pool,
+                                               TriPiHttpPoolHandle handle) {
+    if (!pool || handle.slot < 0 || (uint32_t)handle.slot >= pool->max_conns) return;
+    pthread_mutex_lock(&pool->mu);
+    HttpPoolSlot *s = &pool->slots[handle.slot];
+    if (s->occupied && s->conn_id == handle.conn_id) {
+        int fd = s->fd;
+        /* Clear slot ownership BEFORE closing fd while holding pool->mu so evict_idle
+         * can NEVER race shutdown(fd) against close(fd) + OS FD number reuse. */
+        memset(s, 0, sizeof(*s));
+        s->fd = -1;
+        if (pool->active_conns > 0u) pool->active_conns--;
+        if (fd >= 0) {
+            close(fd);
+        }
+    }
+    pthread_mutex_unlock(&pool->mu);
+}
+
+void tripi_http_conn_pool_unregister(TriPiHttpConnPool *pool, TriPiHttpPoolHandle handle) {
+    if (!pool || handle.slot < 0 || (uint32_t)handle.slot >= pool->max_conns) return;
+    pthread_mutex_lock(&pool->mu);
+    HttpPoolSlot *s = &pool->slots[handle.slot];
+    if (s->occupied && s->conn_id == handle.conn_id) {
+        memset(s, 0, sizeof(*s));
+        s->fd = -1;
+        if (pool->active_conns > 0u) pool->active_conns--;
+    }
+    pthread_mutex_unlock(&pool->mu);
+}
+
+void tripi_http_conn_pool_get_stats(TriPiHttpConnPool *pool, TriPiHttpConnPoolStats *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!pool) return;
+    pthread_mutex_lock(&pool->mu);
+    out->max_conns                = pool->max_conns;
+    out->keep_alive_high_water    = pool->keep_alive_high_water;
+    out->active_conns             = pool->active_conns;
+    out->total_evictions          = pool->total_evictions;
+    out->total_evict_skips_active = pool->total_evict_skips_active;
+    out->total_evict_skips_stale  = pool->total_evict_skips_stale;
+    for (uint32_t i = 0u; i < pool->max_conns; i++) {
+        const HttpPoolSlot *s = &pool->slots[i];
+        if (s->occupied && s->fd >= 0 && !s->active_req && !s->evicted) {
+            out->idle_conns++;
+            if (s->is_keep_alive) out->keep_alive_idle_conns++;
+        }
+    }
+    pthread_mutex_unlock(&pool->mu);
+}
+
+int tripi_http_conn_evict_idle(TriPiHttpConnPool *pool, uint32_t max_evict) {
+    if (!pool) return 0;
+    int evicted = 0;
+
+    pthread_mutex_lock(&pool->mu);
+    uint32_t target = max_evict;
+    if (target == 0u) {
+        /* Auto mode: evict just enough idle connections to drop strictly below high-water mark */
+        uint32_t non_evicted = 0u;
+        for (uint32_t i = 0u; i < pool->max_conns; i++) {
+            if (pool->slots[i].occupied && pool->slots[i].fd >= 0 && !pool->slots[i].evicted) {
+                non_evicted++;
+            }
+        }
+        if (non_evicted < pool->keep_alive_high_water) {
+            pthread_mutex_unlock(&pool->mu);
+            return 0;
+        }
+        target = (non_evicted - pool->keep_alive_high_water) + 1u;
+    }
+
+    while ((uint32_t)evicted < target) {
+        int    best_idx = -1;
+        bool   best_ka  = false;
+        double best_ts  = 0.0;
+
+        for (uint32_t i = 0u; i < pool->max_conns; i++) {
+            const HttpPoolSlot *s = &pool->slots[i];
+            if (!s->occupied || s->fd < 0 || s->active_req || s->evicted) continue;
+            if (best_idx < 0 ||
+                (s->is_keep_alive && !best_ka) ||
+                (s->is_keep_alive == best_ka && s->idle_since_mono < best_ts)) {
+                best_idx = (int)i;
+                best_ka  = s->is_keep_alive;
+                best_ts  = s->idle_since_mono;
+            }
+        }
+        if (best_idx < 0) break;
+
+        HttpPoolSlot *victim = &pool->slots[best_idx];
+        victim->evicted = true;
+        /* Safe under pool->mu: owner cannot close(fd) until acquiring pool->mu */
+        (void)shutdown(victim->fd, SHUT_RDWR);
+        pool->total_evictions++;
+        evicted++;
+    }
+    pthread_mutex_unlock(&pool->mu);
+    return evicted;
+}
+
+bool tripi_http_conn_evict_one(TriPiHttpConnPool *pool, TriPiHttpPoolHandle handle,
+                               int expected_fd) {
+    if (!pool || handle.slot < 0 || (uint32_t)handle.slot >= pool->max_conns || expected_fd < 0) {
+        return false;
+    }
+    bool ok = false;
+    pthread_mutex_lock(&pool->mu);
+    HttpPoolSlot *s = &pool->slots[handle.slot];
+    if (!s->occupied || s->conn_id != handle.conn_id || s->fd != expected_fd || s->evicted) {
+        pool->total_evict_skips_stale++;
+    } else if (s->active_req) {
+        pool->total_evict_skips_active++;
+    } else {
+        s->evicted = true;
+        (void)shutdown(s->fd, SHUT_RDWR);
+        pool->total_evictions++;
+        ok = true;
+    }
+    pthread_mutex_unlock(&pool->mu);
+    return ok;
+}
+
+/* ============================================================================
  * Connection Lifecycle & Cleanup Hooks
  * ============================================================================ */
 
@@ -1035,8 +1892,12 @@ int tripi_http_conn_init(TriPiHttpConn *conn, const TriPiHttpTransport *tp,
                          const TriPiHttpLimits *limits, int fd) {
     if (!conn || fd < 0) return -1;
     memset(conn, 0, sizeof(*conn));
-    conn->fd            = fd;
-    conn->idle_stop_efd = -1;
+    conn->fd                    = fd;
+    conn->idle_stop_efd         = -1;
+    conn->max_requests_per_conn = TRIPI_HTTP_DEFAULT_MAX_REQUESTS_PER_CONN;
+    conn->keep_alive_high_water = TRIPI_HTTP_DEFAULT_KEEP_ALIVE_HIGH_WATER;
+    conn->pool_handle.slot      = -1;
+    conn->pool_handle.conn_id   = 0u;
     if (tp) {
         conn->tp = *tp;
     } else {
@@ -1064,6 +1925,39 @@ void tripi_http_conn_set_allow_keep_alive(TriPiHttpConn *conn, bool allow) {
     conn->allow_keep_alive = allow;
 }
 
+void tripi_http_conn_set_server_config(TriPiHttpConn *conn, const TriPiHttpServerConfig *cfg_in) {
+    if (!conn || !cfg_in) return;
+    TriPiHttpServerConfig cfg = *cfg_in;
+    tripi_http_server_config_sanitize(&cfg);
+    conn->keep_alive_ms         = cfg.keep_alive_ms;
+    conn->allow_keep_alive      = (cfg.keep_alive_ms > 0u);
+    conn->max_requests_per_conn = cfg.max_requests_per_conn;
+    conn->keep_alive_high_water = cfg.keep_alive_high_water;
+    conn->server_cfg_set        = true;
+}
+
+void tripi_http_conn_set_draining_check(TriPiHttpConn *conn, TriPiHttpDrainingFn fn, void *ctx) {
+    if (!conn) return;
+    conn->is_draining_cb  = fn;
+    conn->is_draining_ctx = ctx;
+}
+
+void tripi_http_conn_set_principal(TriPiHttpConn *conn, void *principal) {
+    if (!conn) return;
+    conn->principal_ctx = principal;
+}
+
+void *tripi_http_conn_get_principal(const TriPiHttpConn *conn) {
+    return conn ? conn->principal_ctx : NULL;
+}
+
+void tripi_http_conn_attach_pool(TriPiHttpConn *conn, TriPiHttpConnPool *pool,
+                                 TriPiHttpPoolHandle handle) {
+    if (!conn) return;
+    conn->pool        = pool;
+    conn->pool_handle = handle;
+}
+
 void tripi_http_conn_run_cleanups(TriPiHttpConn *conn) {
     if (!conn) return;
     /* Pop hooks in LIFO order before invoking each so nested/repeated calls are strictly idempotent */
@@ -1089,6 +1983,7 @@ int tripi_http_conn_add_cleanup(TriPiHttpConn *conn, TriPiHttpCleanupFn fn, void
 void tripi_http_conn_destroy(TriPiHttpConn *conn) {
     if (!conn) return;
     tripi_http_conn_run_cleanups(conn);
+    conn->principal_ctx = NULL;
     tripi_http_req_free(&conn->req);
     if (conn->rx_buf) {
         http_secure_zero(conn->rx_buf, conn->rx_cap);
@@ -1286,15 +2181,83 @@ int tripi_http_conn_begin_stream(TriPiHttpConn *conn, int status, const char *st
         return TRIPI_HTTP_SEND_ERR_TRUNCATED;
     }
 
-    conn->headers_sent = true;
-    conn->stream_mode  = true;
-    conn->final_status = status;
+    conn->headers_sent            = true;
+    conn->stream_mode             = true;
+    conn->response_self_delimited = false;
+    conn->keep_alive_next         = false;
+    conn->final_status            = status;
 
     if (out_hdr) {
         if (out_hdr_len) *out_hdr_len = (size_t)hl;
         return TRIPI_HTTP_SEND_OK;
     }
     return tripi_http_conn_write_all(conn, local_hdr, (size_t)hl);
+}
+
+static bool fd_is_readable_now(int fd) {
+    if (fd < 0) return false;
+    struct pollfd pfd;
+    pfd.fd      = fd;
+    pfd.events  = POLLIN;
+    pfd.revents = 0;
+    return (poll(&pfd, 1u, 0) > 0 && (pfd.revents & POLLIN) != 0);
+}
+
+/* Strict H5 connection-reuse eligibility check.
+ * Allows keep-alive ONLY when ALL 5 invariants hold:
+ *   1. Opt-in enabled & protocol/Connection tokens allow persistence (HTTP/1.1 default unless
+ *      Connection: close; HTTP/1.0 only with explicit Connection: keep-alive).
+ *   2. Request body was completely consumed (zero unread body bytes left on wire).
+ *   3. Non-streaming response (Content-Length or 204 No Content).
+ *   4. Request count strictly below max_requests_per_conn, server not draining/stopping,
+ *      not evicted, and connection pool below keep_alive_high_water.
+ *   5. Zero send, framing, or auth failures. */
+static bool conn_can_keep_alive(const TriPiHttpConn *conn, int status, uint32_t *out_remaining) {
+    if (out_remaining) *out_remaining = 0u;
+    if (!conn || !conn->allow_keep_alive) return false;
+    if (conn->stream_mode || conn->write_error || conn->auth_failed) return false;
+    if (conn->req.connection_close) return false;
+
+    bool proto_ok = false;
+    if (conn->req.http_major == 1u && conn->req.http_minor >= 1u) {
+        proto_ok = true;
+    } else if (conn->req.http_major == 1u && conn->req.http_minor == 0u) {
+        proto_ok = conn->req.connection_keep_alive;
+    }
+    if (!proto_ok) return false;
+
+    /* Complete request body consumption check (covers both Content-Length and chunked) */
+    bool body_ok = conn->body_complete ||
+                   (!conn->pre_body_phase) ||
+                   (conn->req.content_length == 0u && !conn->req.transfer_encoding_chunked);
+    if (!body_ok) return false;
+
+    /* Never reuse after framing, protocol, timeout, or auth error statuses */
+    if (status == 400 || status == 401 || status == 403 || status == 408 ||
+        status == 413 || status == 414 || status == 417 || status == 431 ||
+        status == 501 || status == 505) {
+        return false;
+    }
+
+    /* Request count cap: current request is (requests_handled + 1) */
+    uint32_t max_reqs = (conn->max_requests_per_conn > 0u)
+                      ? conn->max_requests_per_conn
+                      : TRIPI_HTTP_DEFAULT_MAX_REQUESTS_PER_CONN;
+    if (conn->requests_handled + 1u >= (uint64_t)max_reqs) return false;
+
+    /* Shutdown / drain / eviction / capacity pressure checks */
+    if (tripi_http_is_shutting_down(&conn->tp)) return false;
+    if (fd_is_readable_now(conn->idle_stop_efd)) return false;
+    if (conn->is_draining_cb && conn->is_draining_cb(conn->is_draining_ctx)) return false;
+    if (conn->pool) {
+        if (tripi_http_conn_pool_was_evicted(conn->pool, conn->pool_handle)) return false;
+        if (tripi_http_conn_pool_at_high_water(conn->pool)) return false;
+    }
+
+    if (out_remaining) {
+        *out_remaining = (uint32_t)((uint64_t)max_reqs - (conn->requests_handled + 1u));
+    }
+    return true;
 }
 
 int tripi_http_conn_send_text_ex(TriPiHttpConn *conn, int status, const char *status_text,
@@ -1326,15 +2289,17 @@ int tripi_http_conn_send_text_ex(TriPiHttpConn *conn, int status, const char *st
         ? "Access-Control-Expose-Headers: X-TriPi-Recall-Sources, X-Request-ID\r\n"
         : "Access-Control-Expose-Headers: X-Request-ID\r\n";
 
-    bool want_ka = conn->allow_keep_alive &&
-                   !conn->stream_mode &&
-                   !conn->req.connection_close &&
-                   ((conn->req.http_major == 1u && conn->req.http_minor >= 1u) ||
-                    conn->req.connection_keep_alive) &&
-                   (!conn->pre_body_phase || conn->req.content_length == 0u) &&
-                   status != 400 && status != 408 && status != 413 &&
-                   status != 414 && status != 431 && status != 501 && status != 505;
+    uint32_t ka_rem = 0u;
+    bool want_ka = conn_can_keep_alive(conn, status, &ka_rem);
     const char *conn_hdr = want_ka ? "keep-alive" : "close";
+    char ka_hdr[64];
+    ka_hdr[0] = '\0';
+    if (want_ka && conn->keep_alive_ms > 0u) {
+        uint32_t timeout_s = (conn->keep_alive_ms + 999u) / 1000u;
+        if (timeout_s == 0u) timeout_s = 1u;
+        snprintf(ka_hdr, sizeof(ka_hdr), "Keep-Alive: timeout=%u, max=%u\r\n",
+                 (unsigned)timeout_s, (unsigned)ka_rem);
+    }
 
     char hdr[2048];
     int hl = 0;
@@ -1346,9 +2311,9 @@ int tripi_http_conn_send_text_ex(TriPiHttpConn *conn, int status, const char *st
             "Access-Control-Allow-Origin: *\r\n"
             "Access-Control-Allow-Methods: GET, POST, DELETE, HEAD, OPTIONS\r\n"
             "Access-Control-Allow-Headers: Authorization, Content-Type, X-Tenant-Id, X-API-Key, X-Request-ID\r\n"
-            "%s%s%s"
+            "%s%s%s%s"
             "Connection: %s\r\n\r\n",
-            status, st, conn->req.request_id, expose, eh, need_eh_crlf ? "\r\n" : "", conn_hdr);
+            status, st, conn->req.request_id, expose, eh, need_eh_crlf ? "\r\n" : "", ka_hdr, conn_hdr);
         body     = NULL;
         body_len = 0u;
     } else {
@@ -1360,10 +2325,10 @@ int tripi_http_conn_send_text_ex(TriPiHttpConn *conn, int status, const char *st
             "X-Request-ID: %s\r\n"
             "Access-Control-Allow-Origin: *\r\n"
             "Access-Control-Allow-Headers: Authorization, Content-Type, X-Tenant-Id, X-API-Key, X-Request-ID\r\n"
-            "%s%s%s"
+            "%s%s%s%s"
             "Connection: %s\r\n\r\n",
             status, st, ct, body_len, conn->req.request_id,
-            expose, eh, need_eh_crlf ? "\r\n" : "", conn_hdr);
+            expose, eh, need_eh_crlf ? "\r\n" : "", ka_hdr, conn_hdr);
     }
     /* Propagate header formatting truncation cleanly — never emit truncated HTTP headers */
     if (hl <= 0 || (size_t)hl >= sizeof(hdr)) {
@@ -1383,6 +2348,7 @@ int tripi_http_conn_send_text_ex(TriPiHttpConn *conn, int status, const char *st
         rc = tripi_http_conn_write_all(conn, body, body_len);
         if (rc != TRIPI_HTTP_SEND_OK) return rc;
     }
+    conn->response_self_delimited = true;
     if (want_ka) conn->keep_alive_next = true;
     return TRIPI_HTTP_SEND_OK;
 }
@@ -1512,11 +2478,20 @@ void tripi_http_router_init(TriPiHttpRouter *r, const TriPiHttpTransport *tp) {
         r->tp.max_body_bytes = TRIPI_HTTP_DEFAULT_MAX_BODY_BYTES;
     }
     r->limits = sanitize_limits(NULL, &r->tp);
+    tripi_http_server_config_default(&r->server_cfg);
+    r->server_cfg_set = false;
 }
 
 void tripi_http_router_set_limits(TriPiHttpRouter *r, const TriPiHttpLimits *limits) {
     if (!r) return;
     r->limits = sanitize_limits(limits, &r->tp);
+}
+
+void tripi_http_router_set_server_config(TriPiHttpRouter *r, const TriPiHttpServerConfig *cfg) {
+    if (!r || !cfg) return;
+    r->server_cfg = *cfg;
+    tripi_http_server_config_sanitize(&r->server_cfg);
+    r->server_cfg_set = true;
 }
 
 void tripi_http_router_set_authz(TriPiHttpRouter *r, TriPiHttpAuthzFn authz, void *ctx) {
@@ -1822,23 +2797,37 @@ static int conn_read_more(TriPiHttpConn *conn, double deadline_mono, size_t max_
 int tripi_http_conn_dispatch_one(const TriPiHttpRouter *r, TriPiHttpConn *conn) {
     if (!r || !conn || conn->fd < 0) return -1;
 
-    /* Reset per-request state while preserving unread rx_buf bytes & cumulative conn stats */
+    /* Inherit router-level keep-alive config if not explicitly overridden on conn */
+    if (r->server_cfg_set && !conn->server_cfg_set) {
+        conn->keep_alive_ms         = r->server_cfg.keep_alive_ms;
+        if (r->server_cfg.keep_alive_ms > 0u) conn->allow_keep_alive = true;
+        conn->max_requests_per_conn = r->server_cfg.max_requests_per_conn;
+        conn->keep_alive_high_water = r->server_cfg.keep_alive_high_water;
+        conn->server_cfg_set        = true;
+    }
+
+    /* Reset ALL per-request state cleanly while preserving unread pipelined rx_buf bytes
+     * and cumulative connection counters. Zero credential/principal/header carry-over. */
     tripi_http_conn_run_cleanups(conn);
+    conn->principal_ctx           = NULL;
     tripi_http_req_free(&conn->req);
     memset(&conn->req, 0, sizeof(conn->req));
-    conn->matched_route       = NULL;
-    conn->sanitized_route[0]  = '\0';
-    conn->headers_sent        = false;
-    conn->stream_mode         = false;
-    conn->write_error         = false;
-    conn->authenticated       = false;
-    conn->keep_alive_next     = false;
-    conn->pre_body_phase      = true;
-    conn->final_status        = 0;
-    conn->last_interim_status = 0;
-    conn->bytes_written       = 0u;
-    conn->close_reason        = TRIPI_HTTP_CLOSE_NONE;
-    conn->req_start_mono      = tripi_mono_sec();
+    conn->matched_route           = NULL;
+    conn->sanitized_route[0]      = '\0';
+    conn->headers_sent            = false;
+    conn->stream_mode             = false;
+    conn->write_error             = false;
+    conn->authenticated           = false;
+    conn->auth_failed             = false;
+    conn->keep_alive_next         = false;
+    conn->pre_body_phase          = true;
+    conn->body_complete           = false;
+    conn->response_self_delimited = false;
+    conn->final_status            = 0;
+    conn->last_interim_status     = 0;
+    conn->bytes_written           = 0u;
+    conn->close_reason            = TRIPI_HTTP_CLOSE_NONE;
+    conn->req_start_mono          = tripi_mono_sec();
 
     TriPiHttpParser parser;
     tripi_http_parser_init(&parser, conn->limits.max_header_bytes);
@@ -1847,14 +2836,24 @@ int tripi_http_conn_dispatch_one(const TriPiHttpRouter *r, TriPiHttpConn *conn) 
     bool got_any_byte = false;
     bool emit_log     = false;
 
-    /* ---- PHASE 1: Incremental Header Read & Strict Framing Validation ---- */
-    double idle_deadline = conn->req_start_mono + (double)conn->limits.idle_timeout_ms * 1e-3;
+    /* ---- PHASE 1: Incremental Header Read & Strict Framing Validation ----
+     * Processes already-buffered pipelined bytes BEFORE blocking on poll(). */
+    int idle_ms = (conn->requests_handled > 0u && conn->keep_alive_ms > 0u)
+                ? (int)conn->keep_alive_ms
+                : conn->limits.idle_timeout_ms;
+    double idle_deadline = conn->req_start_mono + (double)idle_ms * 1e-3;
     double hdr_deadline  = 0.0;
     TriPiHttpParseResult pr = TRIPI_HTTP_PARSE_NEED_DATA;
 
     while (pr == TRIPI_HTTP_PARSE_NEED_DATA) {
         if (conn->rx_pos < conn->rx_len) {
             if (!got_any_byte) {
+                if (conn->pool && conn->pool_handle.slot >= 0 &&
+                    !tripi_http_conn_pool_set_active(conn->pool, conn->pool_handle, true,
+                                                     conn->requests_handled > 0u)) {
+                    conn->close_reason = TRIPI_HTTP_CLOSE_EVICTED;
+                    goto done;
+                }
                 got_any_byte = true;
                 hdr_deadline = tripi_mono_sec() + (double)conn->limits.header_timeout_ms * 1e-3;
                 if (conn->on_activity) {
@@ -1867,6 +2866,10 @@ int tripi_http_conn_dispatch_one(const TriPiHttpRouter *r, TriPiHttpConn *conn) 
                                         conn->rx_len - conn->rx_pos,
                                         &cons);
             conn->rx_pos += cons;
+            if (conn->rx_pos == conn->rx_len) {
+                conn->rx_pos = 0u;
+                conn->rx_len = 0u;
+            }
             if (pr != TRIPI_HTTP_PARSE_NEED_DATA) break;
         }
 
@@ -1877,7 +2880,12 @@ int tripi_http_conn_dispatch_one(const TriPiHttpRouter *r, TriPiHttpConn *conn) 
         if (rr == 1) continue;
         if (rr == 0) {
             if (!got_any_byte) {
-                conn->close_reason = TRIPI_HTTP_CLOSE_EOF_IDLE;
+                if (conn->pool && conn->pool_handle.slot >= 0 &&
+                    tripi_http_conn_pool_was_evicted(conn->pool, conn->pool_handle)) {
+                    conn->close_reason = TRIPI_HTTP_CLOSE_EVICTED;
+                } else {
+                    conn->close_reason = TRIPI_HTTP_CLOSE_EOF_IDLE;
+                }
                 goto done;
             }
             (void)tripi_http_parser_eof(&parser);
@@ -1930,6 +2938,11 @@ int tripi_http_conn_dispatch_one(const TriPiHttpRouter *r, TriPiHttpConn *conn) 
             ret = -1;
             goto done;
         }
+        if (!got_any_byte && conn->pool && conn->pool_handle.slot >= 0 &&
+            tripi_http_conn_pool_was_evicted(conn->pool, conn->pool_handle)) {
+            conn->close_reason = TRIPI_HTTP_CLOSE_EVICTED;
+            goto done;
+        }
         conn->close_reason = TRIPI_HTTP_CLOSE_EOF_INCOMPLETE;
         goto done;
     }
@@ -1958,10 +2971,15 @@ int tripi_http_conn_dispatch_one(const TriPiHttpRouter *r, TriPiHttpConn *conn) 
     memcpy(parser.req.request_id, conn->req.request_id, sizeof(parser.req.request_id));
     parser.req.request_id_from_client = conn->req.request_id_from_client;
 
+    bool has_req_body = (conn->req.content_length > 0u || conn->req.transfer_encoding_chunked);
+    if (!has_req_body) {
+        conn->body_complete = true;
+    }
+
     /* 2.1 CORS preflight validation & response (before body read & before auth) */
     if (strcmp(conn->req.method, "OPTIONS") == 0) {
         tripi_http_sanitize_route(conn->req.path, conn->sanitized_route, sizeof(conn->sanitized_route));
-        if (conn->req.content_length > 0u) {
+        if (has_req_body) {
             conn->close_reason = TRIPI_HTTP_CLOSE_PROTOCOL_ERROR;
             int s_rc = tripi_http_conn_send_error_for_path(conn, conn->req.path, 400, "Bad Request",
                                                            "OPTIONS preflight must not carry a request body");
@@ -2019,6 +3037,7 @@ int tripi_http_conn_dispatch_one(const TriPiHttpRouter *r, TriPiHttpConn *conn) 
 
     if (auth_dec.action != TRIPI_HTTP_AUTHZ_ALLOW) {
         int st = (auth_dec.status >= 400 && auth_dec.status <= 599) ? auth_dec.status : 403;
+        conn->auth_failed = true; /* ALWAYS close on auth/authz/quota denial */
         const char *st_text = (auth_dec.status_text && auth_dec.status_text[0])
                             ? auth_dec.status_text : default_status_text(st);
         const char *emsg = (auth_dec.message && auth_dec.message[0])
@@ -2110,18 +3129,24 @@ int tripi_http_conn_dispatch_one(const TriPiHttpRouter *r, TriPiHttpConn *conn) 
         goto done;
     }
 
-    /* Send interim 100 Continue ONLY after route, auth, and size checks pass */
+    /* Send interim 100 Continue ONLY for eligible HTTP/1.1 requests with a body
+     * AFTER route matching, pre-body auth, quota/admission preflight, and header/size
+     * checks have all succeeded (NEVER for rejected, HTTP/1.0, or bodyless requests). */
     if (conn->req.expect_100_continue &&
         conn->req.http_major == 1u && conn->req.http_minor == 1u &&
-        conn->req.content_length > 0u &&
-        tripi_http_conn_unread_bytes(conn) < conn->req.content_length) {
-        if (tripi_http_conn_send_interim(conn, 100, "Continue") != TRIPI_HTTP_SEND_OK) {
-            ret = -1;
-            goto done;
+        has_req_body) {
+        bool need_continue = conn->req.transfer_encoding_chunked
+                           ? (tripi_http_conn_unread_bytes(conn) == 0u)
+                           : (tripi_http_conn_unread_bytes(conn) < conn->req.content_length);
+        if (need_continue) {
+            if (tripi_http_conn_send_interim(conn, 100, "Continue") != TRIPI_HTTP_SEND_OK) {
+                ret = -1;
+                goto done;
+            }
         }
     }
 
-    /* ---- PHASE 3: Bounded Body Read (Exact Content-Length, Preserving Pipelined Bytes) ---- */
+    /* ---- PHASE 3: Bounded Body Read (Fixed Content-Length OR Incremental Chunked) ---- */
     if (pr == TRIPI_HTTP_PARSE_NEED_DATA) {
         double body_deadline = tripi_mono_sec() + (double)conn->limits.body_timeout_ms * 1e-3;
         while (pr == TRIPI_HTTP_PARSE_NEED_DATA) {
@@ -2132,9 +3157,15 @@ int tripi_http_conn_dispatch_one(const TriPiHttpRouter *r, TriPiHttpConn *conn) 
                                             conn->rx_len - conn->rx_pos,
                                             &cons);
                 conn->rx_pos += cons;
+                if (conn->rx_pos == conn->rx_len) {
+                    conn->rx_pos = 0u;
+                    conn->rx_len = 0u;
+                }
                 if (pr != TRIPI_HTTP_PARSE_NEED_DATA) break;
             }
-            size_t need = parser.req.content_length - parser.body_received;
+            size_t need = parser.req.transfer_encoding_chunked
+                        ? 0u
+                        : (parser.req.content_length - parser.body_received);
             int poll_rc = 1;
             int rr = conn_read_more(conn, body_deadline, need, -1, &poll_rc);
             if (rr == 1) continue;
@@ -2143,6 +3174,13 @@ int tripi_http_conn_dispatch_one(const TriPiHttpRouter *r, TriPiHttpConn *conn) 
                 conn->close_reason = TRIPI_HTTP_CLOSE_EOF_INCOMPLETE;
                 (void)tripi_http_conn_send_error_for_path(conn, conn->req.path, 400, "Bad Request",
                                                           "incomplete HTTP request body");
+                ret = -1;
+                goto done;
+            }
+            if (rr == -3) {
+                conn->close_reason = TRIPI_HTTP_CLOSE_PROTOCOL_ERROR;
+                (void)tripi_http_conn_send_error_for_path(conn, conn->req.path, 500,
+                                                          "Internal Server Error", "out of memory");
                 ret = -1;
                 goto done;
             }
@@ -2164,9 +3202,21 @@ int tripi_http_conn_dispatch_one(const TriPiHttpRouter *r, TriPiHttpConn *conn) 
         }
     }
 
-    /* Transfer complete request (including body buffer) from parser to conn */
+    if (pr == TRIPI_HTTP_PARSE_ERROR) {
+        /* Chunked body/trailer framing or 413 size error: ALWAYS close (body_complete == false) */
+        conn->close_reason = TRIPI_HTTP_CLOSE_PROTOCOL_ERROR;
+        int st = parser.err_status > 0 ? parser.err_status : 400;
+        int s_rc = tripi_http_conn_send_error_for_path(conn, conn->req.path, st,
+                                                       default_status_text(st), parser.err_msg);
+        conn->requests_handled++;
+        ret = (s_rc == TRIPI_HTTP_SEND_OK) ? 0 : -1;
+        goto done;
+    }
+
+    /* Transfer complete request (including decoded body buffer) from parser to conn */
     tripi_http_parser_take_req(&parser, &conn->req);
     conn->pre_body_phase = false;
+    conn->body_complete  = true;
 
     /* ---- PHASE 4: Dispatch Route Handler ---- */
     if (r->on_request) {
@@ -2183,24 +3233,100 @@ int tripi_http_conn_dispatch_one(const TriPiHttpRouter *r, TriPiHttpConn *conn) 
     g_tls_active_conn = prev_tls;
 
     conn->requests_handled++;
-    if (conn->close_reason == TRIPI_HTTP_CLOSE_NONE) {
-        conn->close_reason = conn->write_error ? TRIPI_HTTP_CLOSE_WRITE_ERROR
-                                               : TRIPI_HTTP_CLOSE_COMPLETE;
+
+    /* Post-dispatch re-verification of all keep-alive safety invariants */
+    {
+        uint32_t max_reqs = (conn->max_requests_per_conn > 0u)
+                          ? conn->max_requests_per_conn
+                          : TRIPI_HTTP_DEFAULT_MAX_REQUESTS_PER_CONN;
+        if (conn->write_error || conn->stream_mode || !conn->body_complete ||
+            !conn->response_self_delimited || conn->auth_failed ||
+            conn->requests_handled >= (uint64_t)max_reqs ||
+            tripi_http_is_shutting_down(&conn->tp) ||
+            (conn->is_draining_cb && conn->is_draining_cb(conn->is_draining_ctx)) ||
+            (conn->pool && (tripi_http_conn_pool_was_evicted(conn->pool, conn->pool_handle) ||
+                            tripi_http_conn_pool_at_high_water(conn->pool)))) {
+            conn->keep_alive_next = false;
+        }
+        if (conn->close_reason == TRIPI_HTTP_CLOSE_NONE) {
+            if (conn->write_error) {
+                conn->close_reason = TRIPI_HTTP_CLOSE_WRITE_ERROR;
+            } else if (conn->allow_keep_alive && conn->requests_handled >= (uint64_t)max_reqs) {
+                conn->close_reason = TRIPI_HTTP_CLOSE_MAX_REQUESTS;
+            } else if (conn->allow_keep_alive && conn->pool &&
+                       tripi_http_conn_pool_at_high_water(conn->pool) && !conn->keep_alive_next) {
+                conn->close_reason = TRIPI_HTTP_CLOSE_CAPACITY_PRESSURE;
+            } else {
+                conn->close_reason = TRIPI_HTTP_CLOSE_COMPLETE;
+            }
+        }
     }
     ret = conn->write_error ? -1 : 0;
 
 done:
     /* Single cleanup path: run all per-request cleanup hooks in LIFO order, EXACTLY ONCE */
     tripi_http_conn_run_cleanups(conn);
+    conn->principal_ctx = NULL;
     if (got_any_byte && conn->on_activity) {
         conn->on_activity(conn, false, conn->on_activity_ctx);
+    }
+    if (conn->pool && conn->pool_handle.slot >= 0) {
+        (void)tripi_http_conn_pool_set_active(conn->pool, conn->pool_handle, false,
+                                              conn->keep_alive_next);
     }
     if (emit_log) {
         conn_emit_log(r, conn);
     }
     tripi_http_parser_free(&parser);
     tripi_http_req_free(&conn->req);
+    memset(&conn->req, 0, sizeof(conn->req));
     return ret;
+}
+
+int tripi_http_conn_serve(const TriPiHttpRouter *r, TriPiHttpConn *conn) {
+    if (!r || !conn || conn->fd < 0) return -1;
+
+    if (r->server_cfg_set && !conn->server_cfg_set) {
+        conn->keep_alive_ms         = r->server_cfg.keep_alive_ms;
+        if (r->server_cfg.keep_alive_ms > 0u) conn->allow_keep_alive = true;
+        conn->max_requests_per_conn = r->server_cfg.max_requests_per_conn;
+        conn->keep_alive_high_water = r->server_cfg.keep_alive_high_water;
+        conn->server_cfg_set        = true;
+    }
+
+    uint32_t max_reqs = conn->allow_keep_alive
+                      ? (conn->max_requests_per_conn > 0u
+                         ? conn->max_requests_per_conn
+                         : TRIPI_HTTP_DEFAULT_MAX_REQUESTS_PER_CONN)
+                      : 1u;
+    int last_rc = 0;
+    for (uint32_t i = 0u; i < max_reqs; i++) {
+        if (i > 0u) {
+            if (tripi_http_is_shutting_down(&conn->tp) ||
+                fd_is_readable_now(conn->idle_stop_efd) ||
+                (conn->is_draining_cb && conn->is_draining_cb(conn->is_draining_ctx))) {
+                conn->close_reason = TRIPI_HTTP_CLOSE_SHUTDOWN;
+                break;
+            }
+            if (conn->pool && conn->pool_handle.slot >= 0) {
+                if (tripi_http_conn_pool_was_evicted(conn->pool, conn->pool_handle)) {
+                    conn->close_reason = TRIPI_HTTP_CLOSE_EVICTED;
+                    break;
+                }
+                if (tripi_http_conn_pool_at_high_water(conn->pool)) {
+                    conn->close_reason = TRIPI_HTTP_CLOSE_CAPACITY_PRESSURE;
+                    break;
+                }
+            }
+        }
+        last_rc = tripi_http_conn_dispatch_one(r, conn);
+        if (last_rc != 0 || !conn->keep_alive_next) break;
+        if (conn->stream_mode || conn->write_error || !conn->body_complete ||
+            !conn->response_self_delimited || conn->auth_failed) {
+            break;
+        }
+    }
+    return last_rc;
 }
 
 /* ============================================================================
@@ -2354,9 +3480,15 @@ int tripi_http_read_request(const TriPiHttpTransport *tp, int fd, TriPiHttpReq *
             pr = tripi_http_parser_feed(&parser, conn.rx_buf + conn.rx_pos,
                                         conn.rx_len - conn.rx_pos, &cons);
             conn.rx_pos += cons;
+            if (conn.rx_pos == conn.rx_len) {
+                conn.rx_pos = 0u;
+                conn.rx_len = 0u;
+            }
             if (pr != TRIPI_HTTP_PARSE_NEED_DATA) break;
         }
-        size_t need = parser.req.content_length - parser.body_received;
+        size_t need = parser.req.transfer_encoding_chunked
+                    ? 0u
+                    : (parser.req.content_length - parser.body_received);
         int poll_rc = 1;
         int rr = conn_read_more(&conn, body_dl, need, -1, &poll_rc);
         if (rr != 1) {
@@ -2364,6 +3496,13 @@ int tripi_http_read_request(const TriPiHttpTransport *tp, int fd, TriPiHttpReq *
             tripi_http_conn_destroy(&conn);
             return -1;
         }
+    }
+
+    if (pr != TRIPI_HTTP_PARSE_COMPLETE) {
+        int rc = (parser.err_code == TRIPI_HTTP_ERR_PAYLOAD_TOO_LARGE) ? -3 : -1;
+        tripi_http_parser_free(&parser);
+        tripi_http_conn_destroy(&conn);
+        return rc;
     }
 
     tripi_http_parser_take_req(&parser, out);

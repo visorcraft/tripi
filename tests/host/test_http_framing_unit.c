@@ -1,17 +1,20 @@
 /*
- * test_http_framing_unit.c - Host-native ASan+UBSan+LSan unit & socketpair test suite
- *                            for Wave 2 Task H1 (strict HTTP/1.0 & HTTP/1.1 framing,
- *                            incremental parsing, explicit TriPiHttpConn lifetime,
- *                            pre-body auth/authz, bounded deadlines, headers_sent guard,
- *                            partial-write/error propagation, exactly-once cleanup hooks,
- *                            checked route registration, X-Request-ID, sanitized logs).
+ * test_http_framing_unit.c - Host-native ASan+UBSan+LSan & TSan unit & socketpair test suite
+ *                            for Wave 2 Task H1 + Wave 5 Task H5 (strict HTTP/1.0 & HTTP/1.1
+ *                            framing, incremental chunked bodies & trailers, 100-Continue
+ *                            gating, opt-in persistent keep-alive connections, per-request
+ *                            state/credential isolation, buffered pipelining, thread-safe
+ *                            capacity-pressure idle eviction, bounded deadlines, headers_sent
+ *                            guard, exactly-once cleanup hooks, and sanitized logs).
  */
 #define _GNU_SOURCE
 
+#include <dirent.h>
 #include <errno.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -215,6 +218,38 @@ static void test_pure_validators_and_logs(void) {
     CHECK(tripi_http_parse_max_body_mb("4097", &bytes) != 0, "above upper bound rejected");
     CHECK(tripi_http_parse_max_body_mb("9999999999999999999999999", &bytes) != 0, "overflow rejected");
 
+    /* Strict H5 --http-keep-alive-ms and --http-max-requests validators & defaults */
+    {
+        uint32_t ka_ms = 999u, max_req = 0u;
+        CHECK(tripi_http_parse_keep_alive_ms("0", &ka_ms) == 0 && ka_ms == 0u, "keep-alive-ms 0");
+        CHECK(tripi_http_parse_keep_alive_ms("15000", &ka_ms) == 0 && ka_ms == 15000u, "keep-alive-ms 15000");
+        CHECK(tripi_http_parse_keep_alive_ms("300000", &ka_ms) == 0 && ka_ms == 300000u, "keep-alive-ms max");
+        CHECK(tripi_http_parse_keep_alive_ms(NULL, &ka_ms) != 0, "keep-alive-ms NULL");
+        CHECK(tripi_http_parse_keep_alive_ms("", &ka_ms) != 0, "keep-alive-ms empty");
+        CHECK(tripi_http_parse_keep_alive_ms("-1", &ka_ms) != 0, "keep-alive-ms neg");
+        CHECK(tripi_http_parse_keep_alive_ms("300001", &ka_ms) != 0, "keep-alive-ms over max");
+        CHECK(tripi_http_parse_keep_alive_ms("100ms", &ka_ms) != 0, "keep-alive-ms junk");
+        CHECK(tripi_http_parse_keep_alive_ms(" 100", &ka_ms) != 0, "keep-alive-ms space");
+
+        CHECK(tripi_http_parse_max_requests("1", &max_req) == 0 && max_req == 1u, "max-requests 1");
+        CHECK(tripi_http_parse_max_requests("1000", &max_req) == 0 && max_req == 1000u, "max-requests 1000");
+        CHECK(tripi_http_parse_max_requests("100000", &max_req) == 0 && max_req == 100000u, "max-requests max");
+        CHECK(tripi_http_parse_max_requests(NULL, &max_req) != 0, "max-requests NULL");
+        CHECK(tripi_http_parse_max_requests("0", &max_req) != 0, "max-requests 0 rejected");
+        CHECK(tripi_http_parse_max_requests("-5", &max_req) != 0, "max-requests neg rejected");
+        CHECK(tripi_http_parse_max_requests("100001", &max_req) != 0, "max-requests over max");
+
+        TriPiHttpServerConfig scfg;
+        tripi_http_server_config_default(&scfg);
+        CHECK(scfg.keep_alive_ms == 0u, "keep-alive OFF by default");
+        CHECK(scfg.max_requests_per_conn == 1000u, "default max_requests_per_conn == 1000");
+        CHECK(scfg.keep_alive_high_water < scfg.max_conns, "high-water strictly below max_conns");
+        scfg.max_conns = 10u;
+        scfg.keep_alive_high_water = 99u;
+        tripi_http_server_config_sanitize(&scfg);
+        CHECK(scfg.keep_alive_high_water == 9u, "sanitize clamps high-water strictly below max_conns");
+    }
+
     /* X-Request-ID validation & uniqueness */
     CHECK(tripi_http_request_id_valid("a", 1), "1-char id valid");
     CHECK(tripi_http_request_id_valid("Trace_01.req-XYZ", 16), "mixed safe chars valid");
@@ -412,7 +447,14 @@ static void test_incremental_parser_and_malformed(void) {
         { "te_plus_cl",            "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n", 0, TRIPI_HTTP_ERR_AMBIGUOUS_FRAMING, 400 },
         { "cl_plus_te",            "POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", 0, TRIPI_HTTP_ERR_AMBIGUOUS_FRAMING, 400 },
         { "te_on_http_1_0",        "POST /x HTTP/1.0\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n", 0, TRIPI_HTTP_ERR_AMBIGUOUS_FRAMING, 400 },
-        { "te_unsupported_501",    "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n", 0, TRIPI_HTTP_ERR_UNSUPPORTED_TE, 501 },
+        { "te_unknown_gzip_501",   "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n\r\n", 0, TRIPI_HTTP_ERR_UNSUPPORTED_TE, 501 },
+        { "te_unknown_gzip_ch_501","POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n", 0, TRIPI_HTTP_ERR_UNSUPPORTED_TE, 501 },
+        { "te_chunked_not_final",  "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, gzip\r\n\r\n", 0, TRIPI_HTTP_ERR_AMBIGUOUS_FRAMING, 400 },
+        { "te_chunked_dup_same",   "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, chunked\r\n\r\n", 0, TRIPI_HTTP_ERR_AMBIGUOUS_FRAMING, 400 },
+        { "te_chunked_dup_two",    "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n", 0, TRIPI_HTTP_ERR_AMBIGUOUS_FRAMING, 400 },
+        { "te_chunked_then_def",   "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: deflate\r\n\r\n", 0, TRIPI_HTTP_ERR_AMBIGUOUS_FRAMING, 400 },
+        { "te_chunked_with_param", "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked;q=1\r\n\r\n", 0, TRIPI_HTTP_ERR_AMBIGUOUS_FRAMING, 400 },
+        { "te_trailing_comma",     "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked,\r\n\r\n", 0, TRIPI_HTTP_ERR_AMBIGUOUS_FRAMING, 400 },
         { "te_empty_400",          "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding:   \r\n\r\n", 0, TRIPI_HTTP_ERR_AMBIGUOUS_FRAMING, 400 },
         { "cl_exceeds_max_body",   "POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 99999\r\n\r\n", 0, TRIPI_HTTP_ERR_PAYLOAD_TOO_LARGE, 413 },
     };
@@ -816,7 +858,7 @@ static void test_prebody_auth_request_id_and_logs(void) {
     {
         const char *te_req =
             "POST /api/chat HTTP/1.1\r\nHost: localhost\r\n"
-            "X-Request-ID: te-501-id\r\nTransfer-Encoding: chunked\r\n\r\n";
+            "X-Request-ID: te-501-id\r\nTransfer-Encoding: gzip\r\n\r\n";
         RawHttpResp resp;
         exchange_raw(&r, te_req, strlen(te_req), 0u, &resp, NULL);
         CHECK(resp.status == 501, "unsupported TE -> 501");
@@ -1329,6 +1371,1247 @@ static void test_cleanup_hooks_exactly_once(void) {
     printf("ok (6) exactly-once LIFO cleanup hooks (success, 403 deny, EOF disconnect, repeated cleanup, overflow)\n");
 }
 
+/* ============================================================================
+ * Helpers for Persistent-Socket Framed Response Reading & Open-FD Counting (H5)
+ * ============================================================================ */
+
+static int count_open_fds(void) {
+    DIR *d = opendir("/proc/self/fd");
+    if (!d) return -1;
+    int count = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        count++;
+    }
+    closedir(d);
+    return count;
+}
+
+static bool send_exact(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0u;
+    while (sent < len) {
+        ssize_t n = send(fd, p + sent, len - sent, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        sent += (size_t)n;
+    }
+    return true;
+}
+
+/* Read exactly one HTTP/1.1 Content-Length (or 204) response from a persistent socket
+ * without over-reading into the next pipelined response. */
+static bool read_one_framed_resp(int fd, int timeout_ms, RawHttpResp *out) {
+    memset(out, 0, sizeof(*out));
+    char hdr[8192];
+    size_t hlen = 0u;
+    double dl = tripi_mono_sec() + (double)timeout_ms * 1e-3;
+
+    while (hlen + 1u < sizeof(hdr)) {
+        double rem = dl - tripi_mono_sec();
+        if (rem <= 0.0) return false;
+        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1u, (int)(rem * 1000.0) + 1);
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr <= 0) return false;
+        ssize_t n = recv(fd, hdr + hlen, 1u, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        hlen += (size_t)n;
+        hdr[hlen] = '\0';
+        if (hlen >= 4u && memcmp(hdr + hlen - 4u, "\r\n\r\n", 4u) == 0) break;
+    }
+    if (hlen < 4u || memcmp(hdr + hlen - 4u, "\r\n\r\n", 4u) != 0) return false;
+
+    out->headers = (char *)malloc(hlen - 3u);
+    CHECK(out->headers != NULL, "oom framed headers");
+    memcpy(out->headers, hdr, hlen - 4u);
+    out->headers[hlen - 4u] = '\0';
+    if (sscanf(out->headers, "HTTP/1.%*d %d", &out->status) != 1) {
+        raw_resp_free(out);
+        return false;
+    }
+
+    size_t cl = 0u;
+    char cl_str[32] = {0};
+    if (extract_header_value(out->headers, "Content-Length", cl_str, sizeof(cl_str))) {
+        cl = (size_t)strtoull(cl_str, NULL, 10);
+    }
+
+    out->body = (char *)malloc(cl + 1u);
+    CHECK(out->body != NULL, "oom framed body");
+    size_t got = 0u;
+    while (got < cl) {
+        double rem = dl - tripi_mono_sec();
+        if (rem <= 0.0) { raw_resp_free(out); return false; }
+        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1u, (int)(rem * 1000.0) + 1);
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr <= 0) { raw_resp_free(out); return false; }
+        ssize_t n = recv(fd, out->body + got, cl - got, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { raw_resp_free(out); return false; }
+        got += (size_t)n;
+    }
+    out->body[cl] = '\0';
+    out->body_len = cl;
+    return true;
+}
+
+/* ============================================================================
+ * Group 7: Incremental Chunked Request Bodies, Trailers & 100-Continue Gating
+ * ============================================================================ */
+
+static void test_chunked_bodies_and_100_continue(void) {
+    /* 1. Pure parser: fragmented multi-chunk with extensions, mixed hex case, leading zeros & benign trailers */
+    {
+        const char *chunked_req =
+            "POST /v1/chat/completions HTTP/1.1\r\n"
+            "Host: localhost:8080\r\n"
+            "Authorization: Bearer orig-secret\r\n"
+            "X-Tenant-Id: tenant-orig\r\n"
+            "X-Request-ID: rid-chunk-01\r\n"
+            "Transfer-Encoding: CHUNKED\r\n"
+            "\r\n"
+            "005;ext1=abc;flag\r\n"
+            "Hello\r\n"
+            "a ; q=\"quoted \\\"val\\\" \\\\\" ; k=v\r\n"
+            ", Chunked!\r\n"
+            "0000;last=yes\r\n"
+            "X-Checksum: sha256=deadbeef\r\n"
+            "Server-Timing: prep;dur=1.2\r\n"
+            "\r\n";
+        const size_t splits[] = { 1u, 2u, 3u, 5u, 11u, strlen(chunked_req) };
+        for (size_t s = 0; s < sizeof(splits) / sizeof(splits[0]); s++) {
+            TriPiHttpParser p;
+            size_t cons = 0u;
+            TriPiHttpParseResult r = parse_with_chunk_size(
+                (const uint8_t *)chunked_req, strlen(chunked_req), splits[s], 65536u, 4096u, &p, &cons);
+            CHECK(r == TRIPI_HTTP_PARSE_COMPLETE, "valid chunked body parsed");
+            CHECK(cons == strlen(chunked_req), "chunked exact consumed");
+            CHECK(p.req.transfer_encoding_chunked, "transfer_encoding_chunked set");
+            CHECK(p.req.trailer_count == 2u, "2 benign trailers counted");
+            CHECK(p.req.body_len == 15u && memcmp(p.req.body, "Hello, Chunked!", 15u) == 0,
+                  "decoded chunked body exact");
+            CHECK(strcmp(p.req.auth, "Bearer orig-secret") == 0, "trailers did not alter auth");
+            CHECK(strcmp(p.req.tenant_hdr, "tenant-orig") == 0, "trailers did not alter tenant");
+            CHECK(strcmp(p.req.request_id, "rid-chunk-01") == 0, "trailers did not alter request_id");
+            tripi_http_parser_free(&p);
+        }
+    }
+
+    /* 2. Empty chunked body (0\r\n\r\n) and binary chunk data with NUL/CRLF bytes */
+    {
+        const char *empty_ch =
+            "POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        TriPiHttpParser p;
+        size_t cons = 0u;
+        TriPiHttpParseResult r = parse_with_chunk_size(
+            (const uint8_t *)empty_ch, strlen(empty_ch), 1u, 65536u, 1024u, &p, &cons);
+        CHECK(r == TRIPI_HTTP_PARSE_COMPLETE && cons == strlen(empty_ch), "empty chunked complete");
+        CHECK(p.req.body_len == 0u && p.req.body == NULL, "empty chunked body is NULL/0");
+        tripi_http_parser_free(&p);
+
+        const uint8_t bin_ch[] =
+            "POST /bin HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
+            "6\r\nA\x00\r\n\nB\r\n0\r\n\r\n";
+        size_t blen = sizeof(bin_ch) - 1u;
+        r = parse_with_chunk_size(bin_ch, blen, 1u, 65536u, 1024u, &p, &cons);
+        CHECK(r == TRIPI_HTTP_PARSE_COMPLETE && cons == blen, "binary chunked complete");
+        CHECK(p.req.body_len == 6u && memcmp(p.req.body, "A\x00\r\n\nB", 6u) == 0,
+              "binary NUL/CRLF preserved inside chunk-data");
+        tripi_http_parser_free(&p);
+    }
+
+    /* 3. Forbidden security/framing trailers MUST ALL be rejected with 400 (never mutate req!) */
+    {
+        const char *forbidden_trailers[] = {
+            "Authorization: Bearer forged",
+            "x-api-key: forged-key",
+            "Host: evil.example",
+            "Content-Length: 999",
+            "Transfer-Encoding: chunked",
+            "X-TriPi-Tenant: admin-tenant",
+            "X-Tenant-Id: admin-tenant",
+            "Connection: keep-alive",
+            "X-Request-ID: forged-rid",
+            "Trailer: X-Foo",
+        };
+        for (size_t i = 0; i < sizeof(forbidden_trailers) / sizeof(forbidden_trailers[0]); i++) {
+            char raw[512];
+            snprintf(raw, sizeof(raw),
+                "POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
+                "3\r\nabc\r\n0\r\n%s\r\n\r\n", forbidden_trailers[i]);
+            for (int m = 0; m < 2; m++) {
+                TriPiHttpParser p;
+                TriPiHttpParseResult r = parse_with_chunk_size(
+                    (const uint8_t *)raw, strlen(raw), m == 0 ? 1u : strlen(raw), 65536u, 1024u, &p, NULL);
+                CHECK(r == TRIPI_HTTP_PARSE_ERROR &&
+                      p.err_code == TRIPI_HTTP_ERR_FORBIDDEN_TRAILER &&
+                      p.err_status == 400, "forbidden trailer rejected with 400");
+                CHECK(p.req.body == NULL, "forbidden trailer frees partial body (no leak)");
+                tripi_http_parser_free(&p);
+            }
+        }
+    }
+
+    /* 4. Exhaustive malformed chunk syntax, hex overflow, delimiters & oversized 413 */
+    {
+        struct {
+            const char         *label;
+            const char         *raw;
+            size_t              len;
+            size_t              max_body;
+            TriPiHttpParseError err;
+            int                 st;
+        } bad_chunks[] = {
+            { "empty_chunk_line",   "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n\r\n", 0, 1024u, TRIPI_HTTP_ERR_INVALID_CHUNK, 400 },
+            { "lead_space_size",    "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n 5\r\nhello\r\n0\r\n\r\n", 0, 1024u, TRIPI_HTTP_ERR_INVALID_CHUNK, 400 },
+            { "trail_space_size",   "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5  \r\nhello\r\n0\r\n\r\n", 0, 1024u, TRIPI_HTTP_ERR_INVALID_CHUNK, 400 },
+            { "0x_prefix",          "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0x5\r\nhello\r\n0\r\n\r\n", 0, 1024u, TRIPI_HTTP_ERR_INVALID_CHUNK, 400 },
+            { "neg_chunk_size",     "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n-5\r\nhello\r\n0\r\n\r\n", 0, 1024u, TRIPI_HTTP_ERR_INVALID_CHUNK, 400 },
+            { "hex_17_digits",      "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000000\r\n0\r\n\r\n", 0, 1024u, TRIPI_HTTP_ERR_INVALID_CHUNK, 400 },
+            { "hex_u64_max",        "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n0\r\n\r\n", 0, 1024u, TRIPI_HTTP_ERR_INVALID_CHUNK, 400 },
+            { "bad_ext_empty",      "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0;\r\n\r\n", 0, 1024u, TRIPI_HTTP_ERR_INVALID_CHUNK, 400 },
+            { "bad_ext_no_val",     "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0;a=\r\n\r\n", 0, 1024u, TRIPI_HTTP_ERR_INVALID_CHUNK, 400 },
+            { "bad_ext_unterm_q",   "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0;a=\"abc\r\n\r\n", 0, 1024u, TRIPI_HTTP_ERR_INVALID_CHUNK, 400 },
+            { "bad_ext_trail_ws",   "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0;a=1  \r\n\r\n", 0, 1024u, TRIPI_HTTP_ERR_INVALID_CHUNK, 400 },
+            { "bare_lf_size",       "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\nhello\r\n0\r\n\r\n", 0, 1024u, TRIPI_HTTP_ERR_INVALID_CHUNK, 400 },
+            { "bare_lf_data_end",   "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\n0\r\n\r\n", 0, 1024u, TRIPI_HTTP_ERR_INVALID_CHUNK, 400 },
+            { "extra_byte_data",    "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloX\r\n0\r\n\r\n", 0, 1024u, TRIPI_HTTP_ERR_INVALID_CHUNK, 400 },
+            { "bare_lf_trailer",    "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-A: 1\n\r\n", 0, 1024u, TRIPI_HTTP_ERR_INVALID_CHUNK, 400 },
+            { "obs_fold_trailer",   "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-A: 1\r\n fold\r\n\r\n", 0, 1024u, TRIPI_HTTP_ERR_BAD_REQUEST, 400 },
+            { "nul_in_size",        "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\0\r\nhello\r\n0\r\n\r\n", 75u, 1024u, TRIPI_HTTP_ERR_EMBEDDED_NUL, 400 },
+            { "single_chunk_413",   "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n11\r\n0123456789abcdefg\r\n0\r\n\r\n", 0, 16u, TRIPI_HTTP_ERR_PAYLOAD_TOO_LARGE, 413 },
+            { "cumul_chunks_413",   "POST /x HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\na\r\n0123456789\r\n7\r\n1234567\r\n0\r\n\r\n", 0, 16u, TRIPI_HTTP_ERR_PAYLOAD_TOO_LARGE, 413 },
+        };
+        for (size_t i = 0; i < sizeof(bad_chunks) / sizeof(bad_chunks[0]); i++) {
+            size_t rlen = bad_chunks[i].len ? bad_chunks[i].len : strlen(bad_chunks[i].raw);
+            for (int m = 0; m < 2; m++) {
+                TriPiHttpParser p;
+                TriPiHttpParseResult r = parse_with_chunk_size(
+                    (const uint8_t *)bad_chunks[i].raw, rlen, m == 0 ? 1u : rlen,
+                    65536u, bad_chunks[i].max_body, &p, NULL);
+                if (r != TRIPI_HTTP_PARSE_ERROR ||
+                    p.err_code != bad_chunks[i].err ||
+                    p.err_status != bad_chunks[i].st) {
+                    fprintf(stderr, "FAIL chunk case=%s mode=%d got r=%d err=%d(%s) st=%d expected err=%d st=%d\n",
+                            bad_chunks[i].label, m, (int)r, (int)p.err_code,
+                            tripi_http_parse_error_str(p.err_code), p.err_status,
+                            (int)bad_chunks[i].err, bad_chunks[i].st);
+                    exit(1);
+                }
+                CHECK(p.req.body == NULL, "failed chunked parse must free body");
+                tripi_http_parser_free(&p);
+            }
+        }
+    }
+
+    /* 5. Socketpair tests: fragmented chunked POST, oversized 413, unread body close,
+     *    and strict Expect: 100-continue gating (auth/quota/route/size/HTTP1.0/bodyless). */
+    AuthTestCtx ac;
+    memset(&ac, 0, sizeof(ac));
+    TriPiHttpTransport tp = { NULL, -1, 64u, "chunk-secret" };
+    TriPiHttpRouter r;
+    tripi_http_router_init(&r, &tp);
+    TriPiHttpServerConfig scfg;
+    tripi_http_server_config_default(&scfg);
+    scfg.keep_alive_ms = 5000u; /* enable keep-alive to prove unread/error paths still force close! */
+    tripi_http_router_set_server_config(&r, &scfg);
+    CHECK(tripi_http_router_add_conn(&r, "GET",  "/health", false, TRIPI_HTTP_ROUTE_PUBLIC, dummy_conn_handler, NULL) == 0, "reg /health");
+    CHECK(tripi_http_router_add_conn(&r, "POST", "/echo",   false, TRIPI_HTTP_ROUTE_NONE,   auth_echo_handler, &ac) == 0, "reg /echo");
+
+    /* 5a. 1-byte fragmented chunked POST -> 200 OK + Connection: keep-alive */
+    {
+        const char *req =
+            "POST /echo HTTP/1.1\r\nHost: localhost\r\n"
+            "Authorization: Bearer chunk-secret\r\n"
+            "Transfer-Encoding: chunked\r\n\r\n"
+            "6;p=1\r\n{\"a\":1\r\n"
+            "7\r\n,\"b\":2}\r\n"
+            "0\r\nX-Digest: ok\r\n\r\n";
+        RawHttpResp resp;
+        SingleDispatchCtx dctx;
+        exchange_raw(&r, req, strlen(req), 1u, &resp, &dctx);
+        CHECK(resp.status == 200 && strcmp(resp.body, "{\"a\":1,\"b\":2}") == 0, "1-byte chunked POST 200");
+        CHECK(strstr(resp.headers, "Connection: keep-alive") != NULL, "completed chunked POST allows keep-alive");
+        raw_resp_free(&resp);
+    }
+
+    /* 5b. Oversized chunked POST (>64B) -> 413 + Connection: close */
+    {
+        const char *req =
+            "POST /echo HTTP/1.1\r\nHost: localhost\r\n"
+            "Authorization: Bearer chunk-secret\r\n"
+            "Transfer-Encoding: chunked\r\n\r\n"
+            "41\r\n01234567890123456789012345678901234567890123456789012345678901234\r\n0\r\n\r\n";
+        RawHttpResp resp;
+        exchange_raw(&r, req, strlen(req), 1u, &resp, NULL);
+        CHECK(resp.status == 413, "oversized chunked -> 413");
+        CHECK(strstr(resp.headers, "Connection: close") != NULL, "413 forces Connection: close");
+        raw_resp_free(&resp);
+    }
+
+    /* 5c. Unread chunked body on early 401 rejection -> 401 + Connection: close (NO 100 Continue!) */
+    {
+        const char *req =
+            "POST /echo HTTP/1.1\r\nHost: localhost\r\n"
+            "Authorization: Bearer WRONG\r\n"
+            "Expect: 100-continue\r\n"
+            "Transfer-Encoding: chunked\r\n\r\n";
+        RawHttpResp resp;
+        SingleDispatchCtx dctx;
+        exchange_raw(&r, req, strlen(req), 0u, &resp, &dctx);
+        CHECK(resp.status == 401 && dctx.interim_status == 0, "401 MUST NOT send 100 Continue");
+        CHECK(strstr(resp.raw, "100 Continue") == NULL, "wire has zero 100 Continue on 401");
+        CHECK(strstr(resp.headers, "Connection: close") != NULL, "unread chunked body forces close");
+        raw_resp_free(&resp);
+    }
+
+    /* 5d. Expect: 100-continue on oversized Content-Length (413) -> NO 100 Continue! */
+    {
+        const char *req =
+            "POST /echo HTTP/1.1\r\nHost: localhost\r\n"
+            "Authorization: Bearer chunk-secret\r\n"
+            "Expect: 100-continue\r\n"
+            "Content-Length: 9999\r\n\r\n";
+        RawHttpResp resp;
+        SingleDispatchCtx dctx;
+        exchange_raw(&r, req, strlen(req), 0u, &resp, &dctx);
+        CHECK(resp.status == 413 && dctx.interim_status == 0, "413 MUST NOT send 100 Continue");
+        CHECK(strstr(resp.raw, "100 Continue") == NULL, "wire has zero 100 Continue on 413");
+        CHECK(strstr(resp.headers, "Connection: close") != NULL, "413 forces close");
+        raw_resp_free(&resp);
+    }
+
+    /* 5e. Expect: 100-continue on quota preflight 429 -> NO 100 Continue! */
+    {
+        ac.deny_403 = false;
+        ac.deny_429 = true;
+        tripi_http_router_set_authz(&r, custom_authz_fn, &ac);
+        const char *req =
+            "POST /echo HTTP/1.1\r\nHost: localhost\r\n"
+            "Expect: 100-continue\r\n"
+            "Transfer-Encoding: chunked\r\n\r\n";
+        RawHttpResp resp;
+        SingleDispatchCtx dctx;
+        exchange_raw(&r, req, strlen(req), 0u, &resp, &dctx);
+        CHECK(resp.status == 429 && dctx.interim_status == 0, "429 quota fail MUST NOT send 100 Continue");
+        CHECK(strstr(resp.raw, "100 Continue") == NULL, "wire has zero 100 Continue on 429");
+        CHECK(strstr(resp.headers, "Connection: close") != NULL, "429 forces close");
+        raw_resp_free(&resp);
+        tripi_http_router_set_authz(&r, NULL, NULL);
+    }
+
+    /* 5f. Expect: 100-continue on HTTP/1.0 AND bodyless HTTP/1.1 -> NO 100 Continue! */
+    {
+        const char *h10 =
+            "POST /echo HTTP/1.0\r\n"
+            "Authorization: Bearer chunk-secret\r\n"
+            "Expect: 100-continue\r\n"
+            "Content-Length: 4\r\n\r\nTEST";
+        RawHttpResp resp;
+        SingleDispatchCtx dctx;
+        exchange_raw(&r, h10, strlen(h10), 0u, &resp, &dctx);
+        CHECK(resp.status == 200 && strcmp(resp.body, "TEST") == 0 && dctx.interim_status == 0,
+              "HTTP/1.0 MUST NOT send 100 Continue");
+        CHECK(strstr(resp.raw, "100 Continue") == NULL, "no 100 Continue on HTTP/1.0");
+        raw_resp_free(&resp);
+
+        const char *bodyless =
+            "GET /health HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\n\r\n";
+        exchange_raw(&r, bodyless, strlen(bodyless), 0u, &resp, &dctx);
+        CHECK(resp.status == 200 && dctx.interim_status == 0, "bodyless GET MUST NOT send 100 Continue");
+        CHECK(strstr(resp.raw, "100 Continue") == NULL, "no 100 Continue on bodyless GET");
+        raw_resp_free(&resp);
+    }
+
+    /* 5g. Eligible HTTP/1.1 chunked POST with Expect: 100-continue -> receives 100 Continue, then 200! */
+    {
+        int sv[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair");
+        SingleDispatchCtx dctx;
+        memset(&dctx, 0, sizeof(dctx));
+        dctx.router = &r;
+        dctx.fd     = sv[1];
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, single_dispatch_thread, &dctx) == 0, "pthread");
+        const char *hdr =
+            "POST /echo HTTP/1.1\r\nHost: localhost\r\n"
+            "Authorization: Bearer chunk-secret\r\n"
+            "Expect: 100-continue\r\n"
+            "Transfer-Encoding: chunked\r\n\r\n";
+        CHECK(send_exact(sv[0], hdr, strlen(hdr)), "send chunked expect hdr");
+        char interim[64] = {0};
+        ssize_t n = recv(sv[0], interim, sizeof(interim) - 1u, 0);
+        CHECK(n > 0 && strstr(interim, "HTTP/1.1 100 Continue\r\n\r\n") != NULL,
+              "eligible chunked POST received 100 Continue");
+        const char *chunks = "4\r\nGOOD\r\n3\r\n_OK\r\n0\r\n\r\n";
+        CHECK(send_exact(sv[0], chunks, strlen(chunks)), "send chunks after 100");
+        RawHttpResp resp;
+        read_all_resp(sv[0], &resp);
+        close(sv[0]);
+        pthread_join(th, NULL);
+        CHECK(resp.status == 200 && strcmp(resp.body, "GOOD_OK") == 0, "chunked 200 after 100 Continue");
+        CHECK(dctx.interim_status == 100 && dctx.final_status == 200 && !dctx.write_error,
+              "interim 100 + final 200 cleanly tracked");
+        raw_resp_free(&resp);
+    }
+
+    printf("ok (7) incremental chunked decoding (1-byte splits, ext, trailers, forbidden-400, order/HTTP1.0, 413, 100-Continue gating)\n");
+}
+
+/* ============================================================================
+ * Group 8: 1,000 Sequential Requests on ONE Persistent Socket, Zero FD Growth,
+ *          Zero Credential/Principal/Header/Request-ID Carry-Over & Pipelining
+ * ============================================================================ */
+
+typedef struct {
+    char user[32];
+    char tenant[64];
+    int  req_num;
+} MockPrincipal;
+
+typedef struct {
+    _Atomic int principal_allocs;
+    _Atomic int principal_frees;
+    _Atomic int req_counter;
+} IsolationCtx;
+
+static void free_mock_principal(void *ctx) {
+    MockPrincipal *mp = (MockPrincipal *)ctx;
+    free(mp);
+}
+
+typedef struct {
+    IsolationCtx  *iso;
+    MockPrincipal *mp;
+} IsoCleanupArg;
+
+static void iso_cleanup_cb(void *ctx) {
+    IsoCleanupArg *a = (IsoCleanupArg *)ctx;
+    atomic_fetch_add(&a->iso->principal_frees, 1);
+    free_mock_principal(a->mp);
+    free(a);
+}
+
+static void iso_authz_cb(TriPiHttpConn *conn, const TriPiHttpReq *req,
+                         const TriPiHttpRoute *rt, TriPiHttpAuthzDecision *dec, void *ctx) {
+    (void)rt;
+    IsolationCtx *iso = (IsolationCtx *)ctx;
+    /* Verify zero principal carry-over from any previous request on this socket! */
+    CHECK(tripi_http_conn_get_principal(conn) == NULL, "principal MUST be NULL at start of each request");
+
+    const char *user = NULL;
+    if (req->has_auth_hdr && strcmp(req->auth, "Bearer tok-alice") == 0) user = "alice";
+    else if (req->has_auth_hdr && strcmp(req->auth, "Bearer tok-bob") == 0) user = "bob";
+    else if (req->has_api_key_hdr && strcmp(req->api_key_hdr, "key-carol") == 0) user = "carol";
+
+    if (!user) {
+        dec->action  = TRIPI_HTTP_AUTHZ_DENY;
+        dec->status  = 401;
+        dec->message = "invalid token";
+        return;
+    }
+
+    MockPrincipal *mp = (MockPrincipal *)calloc(1u, sizeof(MockPrincipal));
+    IsoCleanupArg *ca = (IsoCleanupArg *)calloc(1u, sizeof(IsoCleanupArg));
+    CHECK(mp != NULL && ca != NULL, "oom mock principal");
+    snprintf(mp->user, sizeof(mp->user), "%s", user);
+    snprintf(mp->tenant, sizeof(mp->tenant), "%s", req->has_tenant_hdr ? req->tenant_hdr : "none");
+    mp->req_num = atomic_fetch_add(&iso->req_counter, 1) + 1;
+    atomic_fetch_add(&iso->principal_allocs, 1);
+    ca->iso = iso;
+    ca->mp  = mp;
+
+    tripi_http_conn_set_principal(conn, mp);
+    CHECK(tripi_http_conn_add_cleanup(conn, iso_cleanup_cb, ca) == 0, "register principal cleanup");
+
+    dec->action        = TRIPI_HTTP_AUTHZ_ALLOW;
+    dec->authenticated = true;
+}
+
+static void iso_echo_handler(TriPiHttpConn *conn, const TriPiHttpReq *req, void *ctx) {
+    (void)ctx;
+    const MockPrincipal *mp = (const MockPrincipal *)tripi_http_conn_get_principal(conn);
+    CHECK(mp != NULL, "principal attached during handler");
+    char out[512];
+    int n = snprintf(out, sizeof(out),
+        "{\"user\":\"%s\",\"tenant\":\"%s\",\"rid\":\"%s\",\"has_tenant\":%s,\"body\":\"%.*s\"}",
+        mp->user,
+        req->has_tenant_hdr ? req->tenant_hdr : "none",
+        req->request_id,
+        req->has_tenant_hdr ? "true" : "false",
+        (int)(req->body_len < 128u ? req->body_len : 128u),
+        req->body ? req->body : "");
+    CHECK(n > 0 && (size_t)n < sizeof(out), "format iso resp");
+    (void)tripi_http_conn_send_json(conn, 200, "OK", out, (size_t)n);
+}
+
+typedef struct {
+    const TriPiHttpRouter       *router;
+    int                          fd;
+    TriPiHttpServerConfig        cfg;
+    bool                         use_cfg;
+    int                          idle_stop_efd;
+    TriPiHttpDrainingFn          drain_fn;
+    void                        *drain_ctx;
+    TriPiHttpConnPool           *pool;
+    TriPiHttpPoolHandle          pool_handle;
+    bool                         close_via_pool;
+    int                          serve_rc;
+    uint64_t                     requests_handled;
+    TriPiHttpCloseReason         close_reason;
+    bool                         stream_mode;
+} ServeThreadCtx;
+
+static void *serve_conn_thread(void *arg) {
+    ServeThreadCtx *sc = (ServeThreadCtx *)arg;
+    TriPiHttpConn conn;
+    CHECK(tripi_http_conn_init(&conn, &sc->router->tp, &sc->router->limits, sc->fd) == 0, "conn_init");
+    if (sc->use_cfg) {
+        tripi_http_conn_set_server_config(&conn, &sc->cfg);
+    }
+    if (sc->idle_stop_efd >= 0) {
+        tripi_http_conn_set_idle_stop_fd(&conn, sc->idle_stop_efd);
+    }
+    if (sc->drain_fn) {
+        tripi_http_conn_set_draining_check(&conn, sc->drain_fn, sc->drain_ctx);
+    }
+    if (sc->pool && sc->pool_handle.slot >= 0) {
+        tripi_http_conn_attach_pool(&conn, sc->pool, sc->pool_handle);
+    }
+    sc->serve_rc         = tripi_http_conn_serve(sc->router, &conn);
+    sc->requests_handled = conn.requests_handled;
+    sc->close_reason     = conn.close_reason;
+    sc->stream_mode      = conn.stream_mode;
+    tripi_http_conn_destroy(&conn);
+    if (sc->close_via_pool && sc->pool && sc->pool_handle.slot >= 0) {
+        tripi_http_conn_pool_close_and_unregister(sc->pool, sc->pool_handle);
+    } else {
+        close(sc->fd);
+    }
+    return NULL;
+}
+
+static void test_persistent_1000_isolation_and_pipelining(void) {
+    IsolationCtx iso;
+    memset(&iso, 0, sizeof(iso));
+
+    TriPiHttpTransport tp = { NULL, -1, 65536u, NULL };
+    TriPiHttpRouter r;
+    tripi_http_router_init(&r, &tp);
+    tripi_http_router_set_authz(&r, iso_authz_cb, &iso);
+    CHECK(tripi_http_router_add_conn(&r, "GET",  "/whoami", false, 0, iso_echo_handler, NULL) == 0, "reg GET /whoami");
+    CHECK(tripi_http_router_add_conn(&r, "POST", "/whoami", false, 0, iso_echo_handler, NULL) == 0, "reg POST /whoami");
+
+    /* 1. 1,000 sequential requests on ONE persistent socket with zero FD growth & full isolation */
+    {
+        int fds_before = count_open_fds();
+        int sv[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair 1000");
+
+        ServeThreadCtx sc;
+        memset(&sc, 0, sizeof(sc));
+        sc.router        = &r;
+        sc.fd            = sv[1];
+        sc.idle_stop_efd = -1;
+        sc.pool_handle.slot = -1;
+        sc.use_cfg       = true;
+        tripi_http_server_config_default(&sc.cfg);
+        sc.cfg.keep_alive_ms         = 5000u;
+        sc.cfg.max_requests_per_conn = 1000u;
+
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, serve_conn_thread, &sc) == 0, "pthread 1000");
+
+        char prev_rid[TRIPI_HTTP_MAX_REQ_ID_LEN + 1u] = {0};
+        for (int i = 0; i < 1000; i++) {
+            const char *auth_line = NULL;
+            const char *expect_user = NULL;
+            if (i % 3 == 0) { auth_line = "Authorization: Bearer tok-alice\r\n"; expect_user = "alice"; }
+            else if (i % 3 == 1) { auth_line = "Authorization: Bearer tok-bob\r\n"; expect_user = "bob"; }
+            else { auth_line = "X-API-Key: key-carol\r\n"; expect_user = "carol"; }
+
+            char tenant_line[64] = {0};
+            const char *expect_tenant = "none";
+            if (i % 2 == 0) {
+                snprintf(tenant_line, sizeof(tenant_line), "X-Tenant-Id: t-%d\r\n", i % 5);
+                static char tb[16];
+                snprintf(tb, sizeof(tb), "t-%d", i % 5);
+                expect_tenant = tb;
+            }
+
+            char rid_line[96] = {0};
+            char expect_rid[64] = {0};
+            if (i % 2 == 0) {
+                snprintf(expect_rid, sizeof(expect_rid), "seq-rid-%04d", i);
+                snprintf(rid_line, sizeof(rid_line), "X-Request-ID: %s\r\n", expect_rid);
+            }
+
+            char payload[32];
+            snprintf(payload, sizeof(payload), "p%04d", i);
+            char req[512];
+            int rlen = 0;
+            if (i % 3 == 0) {
+                /* GET bodyless */
+                rlen = snprintf(req, sizeof(req),
+                    "GET /whoami HTTP/1.1\r\nHost: localhost\r\n%s%s%s\r\n",
+                    auth_line, tenant_line, rid_line);
+                payload[0] = '\0';
+            } else if (i % 3 == 1) {
+                /* POST Content-Length */
+                rlen = snprintf(req, sizeof(req),
+                    "POST /whoami HTTP/1.1\r\nHost: localhost\r\n%s%s%sContent-Length: %zu\r\n\r\n%s",
+                    auth_line, tenant_line, rid_line, strlen(payload), payload);
+            } else {
+                /* POST Transfer-Encoding: chunked */
+                rlen = snprintf(req, sizeof(req),
+                    "POST /whoami HTTP/1.1\r\nHost: localhost\r\n%s%s%sTransfer-Encoding: chunked\r\n\r\n"
+                    "%zx\r\n%s\r\n0\r\n\r\n",
+                    auth_line, tenant_line, rid_line, strlen(payload), payload);
+            }
+            CHECK(send_exact(sv[0], req, (size_t)rlen), "send req i");
+
+            RawHttpResp resp;
+            CHECK(read_one_framed_resp(sv[0], 5000, &resp), "read framed resp i");
+            CHECK(resp.status == 200, "200 on sequential req");
+
+            /* Verify Connection header: keep-alive for 1..999, close on 1000! */
+            if (i < 999) {
+                CHECK(strstr(resp.headers, "Connection: keep-alive") != NULL, "keep-alive on req < 1000");
+                CHECK(strstr(resp.headers, "Keep-Alive: timeout=5, max=") != NULL, "Keep-Alive header present");
+            } else {
+                CHECK(strstr(resp.headers, "Connection: close") != NULL, "Connection: close on 1000th req");
+            }
+
+            /* Verify zero credential/tenant/body/request-ID carry-over! */
+            char rid[65] = {0};
+            CHECK(extract_header_value(resp.headers, "X-Request-ID", rid, sizeof(rid)), "resp has X-Request-ID");
+            if (expect_rid[0]) {
+                CHECK(strcmp(rid, expect_rid) == 0, "client X-Request-ID echoed");
+            } else {
+                CHECK(tripi_http_request_id_valid(rid, strlen(rid)) && strcmp(rid, prev_rid) != 0,
+                      "server generated fresh unique X-Request-ID (zero carry-over)");
+            }
+            snprintf(prev_rid, sizeof(prev_rid), "%s", rid);
+
+            TriPiJson *j = tripi_json_parse(resp.body, resp.body_len);
+            CHECK(j != NULL, "valid JSON body");
+            CHECK(strcmp(tripi_json_get_str(j, "user", ""), expect_user) == 0, "user matches current req");
+            CHECK(strcmp(tripi_json_get_str(j, "tenant", ""), expect_tenant) == 0, "tenant matches current req");
+            CHECK(strcmp(tripi_json_get_str(j, "rid", ""), rid) == 0, "body rid matches header rid");
+            CHECK(strcmp(tripi_json_get_str(j, "body", ""), payload) == 0, "body matches current req");
+            tripi_json_free(j);
+            raw_resp_free(&resp);
+        }
+
+        /* Server must close socket right after 1,000th response */
+        char eof_b = 0;
+        CHECK(recv(sv[0], &eof_b, 1u, 0) == 0, "server closed cleanly after 1000th request");
+        close(sv[0]);
+        pthread_join(th, NULL);
+
+        int fds_after = count_open_fds();
+        CHECK(sc.serve_rc == 0 && sc.requests_handled == 1000u &&
+              sc.close_reason == TRIPI_HTTP_CLOSE_MAX_REQUESTS,
+              "served exact 1000 requests and closed with MAX_REQUESTS");
+        CHECK(atomic_load(&iso.principal_allocs) == 1000 &&
+              atomic_load(&iso.principal_frees) == 1000,
+              "all 1000 principals allocated & cleaned up exactly once");
+        if (fds_before >= 0 && fds_after >= 0) {
+            CHECK(fds_after == fds_before, "ZERO FD growth across 1000 sequential requests");
+        }
+    }
+
+    /* 2. Buffered HTTP pipelining: 12 mixed requests (GET, fixed POST, chunked POST) in ONE send! */
+    {
+        int sv[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair pipeline");
+        ServeThreadCtx sc;
+        memset(&sc, 0, sizeof(sc));
+        sc.router = &r;
+        sc.fd     = sv[1];
+        sc.idle_stop_efd = -1;
+        sc.pool_handle.slot = -1;
+        sc.use_cfg = true;
+        tripi_http_server_config_default(&sc.cfg);
+        sc.cfg.keep_alive_ms = 5000u;
+
+        TriPiJsonBuf batch;
+        tripi_jb_init(&batch, 4096u);
+        for (int i = 0; i < 12; i++) {
+            const char *conn_hdr = (i == 11) ? "Connection: close\r\n" : "";
+            const char *auth_hdr = (i % 2 == 0)
+                                 ? "Authorization: Bearer tok-alice\r\n"
+                                 : "X-API-Key: key-carol\r\n";
+            if (i % 3 == 0) {
+                tripi_jb_printf(&batch,
+                    "GET /whoami HTTP/1.1\r\nHost: localhost\r\n%sX-Request-ID: pipe-%d\r\n%s\r\n",
+                    auth_hdr, i, conn_hdr);
+            } else if (i % 3 == 1) {
+                char p[16];
+                snprintf(p, sizeof(p), "FIX-%02d", i);
+                tripi_jb_printf(&batch,
+                    "POST /whoami HTTP/1.1\r\nHost: localhost\r\n%sX-Request-ID: pipe-%d\r\n"
+                    "%sContent-Length: %zu\r\n\r\n%s",
+                    auth_hdr, i, conn_hdr, strlen(p), p);
+            } else {
+                char p[16];
+                snprintf(p, sizeof(p), "CHK-%02d", i);
+                tripi_jb_printf(&batch,
+                    "POST /whoami HTTP/1.1\r\nHost: localhost\r\n%sX-Request-ID: pipe-%d\r\n"
+                    "%sTransfer-Encoding: chunked\r\n\r\n"
+                    "3;e=1\r\n%.3s\r\n3\r\n%s\r\n0\r\nX-Check: %d\r\n\r\n",
+                    auth_hdr, i, conn_hdr, p, p + 3, i);
+            }
+        }
+        /* Send ALL 12 pipelined requests BEFORE starting server thread so everything is buffered! */
+        CHECK(send_exact(sv[0], batch.buf, batch.len), "send 12 pipelined requests");
+        tripi_jb_free(&batch);
+
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, serve_conn_thread, &sc) == 0, "pthread pipeline");
+
+        for (int i = 0; i < 12; i++) {
+            RawHttpResp resp;
+            CHECK(read_one_framed_resp(sv[0], 5000, &resp), "read pipelined resp");
+            CHECK(resp.status == 200, "pipelined 200");
+            char rid[65] = {0}, erid[32];
+            snprintf(erid, sizeof(erid), "pipe-%d", i);
+            CHECK(extract_header_value(resp.headers, "X-Request-ID", rid, sizeof(rid)) &&
+                  strcmp(rid, erid) == 0, "pipelined order & rid exact");
+            TriPiJson *j = tripi_json_parse(resp.body, resp.body_len);
+            CHECK(j != NULL, "pipelined json");
+            const char *eu = (i % 2 == 0) ? "alice" : "carol";
+            CHECK(strcmp(tripi_json_get_str(j, "user", ""), eu) == 0, "pipelined user isolation");
+            if (i % 3 == 1) {
+                char p[16]; snprintf(p, sizeof(p), "FIX-%02d", i);
+                CHECK(strcmp(tripi_json_get_str(j, "body", ""), p) == 0, "pipelined fixed body exact");
+            } else if (i % 3 == 2) {
+                char p[16]; snprintf(p, sizeof(p), "CHK-%02d", i);
+                CHECK(strcmp(tripi_json_get_str(j, "body", ""), p) == 0, "pipelined chunked body exact");
+            }
+            if (i == 11) {
+                CHECK(strstr(resp.headers, "Connection: close") != NULL, "final pipelined req honored Connection: close");
+            } else {
+                CHECK(strstr(resp.headers, "Connection: keep-alive") != NULL, "intermediate pipelined keep-alive");
+            }
+            tripi_json_free(j);
+            raw_resp_free(&resp);
+        }
+
+        char eof_b = 0;
+        CHECK(recv(sv[0], &eof_b, 1u, 0) == 0, "socket closed after Connection: close");
+        close(sv[0]);
+        pthread_join(th, NULL);
+        CHECK(sc.serve_rc == 0 && sc.requests_handled == 12u, "all 12 pipelined requests served");
+    }
+
+    /* 3. HTTP/1.0 vs HTTP/1.1 Connection token matrix + auth failure immediate close */
+    {
+        /* 3a. HTTP/1.0 without Connection: keep-alive -> closes after 1 */
+        int sv[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "sp h10 close");
+        ServeThreadCtx sc;
+        memset(&sc, 0, sizeof(sc));
+        sc.router = &r; sc.fd = sv[1]; sc.idle_stop_efd = -1; sc.pool_handle.slot = -1;
+        sc.use_cfg = true; tripi_http_server_config_default(&sc.cfg); sc.cfg.keep_alive_ms = 5000u;
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, serve_conn_thread, &sc) == 0, "th h10 close");
+        const char *q10 = "GET /whoami HTTP/1.0\r\nAuthorization: Bearer tok-alice\r\n\r\n";
+        CHECK(send_exact(sv[0], q10, strlen(q10)), "send h10");
+        RawHttpResp resp;
+        CHECK(read_one_framed_resp(sv[0], 2000, &resp) && resp.status == 200 &&
+              strstr(resp.headers, "Connection: close") != NULL, "HTTP/1.0 defaults to close");
+        raw_resp_free(&resp);
+        char b;
+        CHECK(recv(sv[0], &b, 1u, 0) == 0, "HTTP/1.0 closed after 1");
+        close(sv[0]); pthread_join(th, NULL);
+
+        /* 3b. HTTP/1.0 WITH Connection: keep-alive -> reuses cleanly! */
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "sp h10 ka");
+        memset(&sc, 0, sizeof(sc));
+        sc.router = &r; sc.fd = sv[1]; sc.idle_stop_efd = -1; sc.pool_handle.slot = -1;
+        sc.use_cfg = true; tripi_http_server_config_default(&sc.cfg); sc.cfg.keep_alive_ms = 5000u;
+        CHECK(pthread_create(&th, NULL, serve_conn_thread, &sc) == 0, "th h10 ka");
+        const char *q10_ka = "GET /whoami HTTP/1.0\r\nAuthorization: Bearer tok-alice\r\nConnection: keep-alive\r\n\r\n";
+        const char *q10_cl = "GET /whoami HTTP/1.0\r\nAuthorization: Bearer tok-bob\r\nConnection: keep-alive, close\r\n\r\n";
+        CHECK(send_exact(sv[0], q10_ka, strlen(q10_ka)), "send h10 ka");
+        CHECK(read_one_framed_resp(sv[0], 2000, &resp) && resp.status == 200 &&
+              strstr(resp.headers, "Connection: keep-alive") != NULL, "HTTP/1.0 + keep-alive stays open");
+        raw_resp_free(&resp);
+        CHECK(send_exact(sv[0], q10_cl, strlen(q10_cl)), "send h10 close-wins");
+        CHECK(read_one_framed_resp(sv[0], 2000, &resp) && resp.status == 200 &&
+              strstr(resp.headers, "Connection: close") != NULL, "Connection: close overrides keep-alive");
+        raw_resp_free(&resp);
+        CHECK(recv(sv[0], &b, 1u, 0) == 0, "closed when close token present");
+        close(sv[0]); pthread_join(th, NULL);
+        CHECK(sc.requests_handled == 2u, "HTTP/1.0 reused twice");
+
+        /* 3c. Auth failure on request #2 of persistent socket -> immediate close */
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "sp auth close");
+        memset(&sc, 0, sizeof(sc));
+        sc.router = &r; sc.fd = sv[1]; sc.idle_stop_efd = -1; sc.pool_handle.slot = -1;
+        sc.use_cfg = true; tripi_http_server_config_default(&sc.cfg); sc.cfg.keep_alive_ms = 5000u;
+        CHECK(pthread_create(&th, NULL, serve_conn_thread, &sc) == 0, "th auth close");
+        const char *ok1 = "GET /whoami HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok-alice\r\n\r\n";
+        const char *bad2 = "GET /whoami HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer WRONG\r\n\r\n";
+        CHECK(send_exact(sv[0], ok1, strlen(ok1)), "send ok1");
+        CHECK(read_one_framed_resp(sv[0], 2000, &resp) && resp.status == 200 &&
+              strstr(resp.headers, "Connection: keep-alive") != NULL, "req1 keep-alive");
+        raw_resp_free(&resp);
+        CHECK(send_exact(sv[0], bad2, strlen(bad2)), "send bad2");
+        CHECK(read_one_framed_resp(sv[0], 2000, &resp) && resp.status == 401 &&
+              strstr(resp.headers, "Connection: close") != NULL, "auth failure forces Connection: close");
+        raw_resp_free(&resp);
+        CHECK(recv(sv[0], &b, 1u, 0) == 0, "closed immediately on auth failure");
+        close(sv[0]); pthread_join(th, NULL);
+        CHECK(sc.requests_handled == 2u, "closed after 2nd req auth failure");
+    }
+
+    printf("ok (8) 1000 sequential requests on 1 socket (0 FD growth, 0 cred/header/rid carry-over), 12-req mixed pipelining, HTTP/1.0+1.1 tokens\n");
+}
+
+/* ============================================================================
+ * Group 9: Keep-Alive OFF vs ON, Idle Timeout, Prompt Shutdown/Drain Close,
+ *          and Streamed SSE/NDJSON Immediate Closure
+ * ============================================================================ */
+
+static bool atomic_draining_cb(void *ctx) {
+    return atomic_load((_Atomic bool *)ctx);
+}
+
+static void test_keepalive_off_vs_on_drain_and_streams(void) {
+    StreamGuardCtx sc_guard;
+    memset(&sc_guard, 0, sizeof(sc_guard));
+
+    TriPiHttpTransport tp = { NULL, -1, 65536u, NULL };
+    TriPiHttpRouter r;
+    tripi_http_router_init(&r, &tp);
+    CHECK(tripi_http_router_add_conn(&r, "GET", "/health", false, TRIPI_HTTP_ROUTE_PUBLIC, dummy_conn_handler, NULL) == 0, "reg /health");
+    CHECK(tripi_http_router_add_conn(&r, "GET", "/stream", false, 0, stream_guard_handler, &sc_guard) == 0, "reg /stream");
+    CHECK(tripi_http_router_add_conn(&r, "GET", "/ndjson", false, 0, ndjson_stream_handler, NULL) == 0, "reg /ndjson");
+
+    const char *req_h = "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+    /* 1. Keep-alive OFF (0, default) vs ON (>0) */
+    {
+        /* OFF (default keep_alive_ms = 0) */
+        int sv[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "sp ka off");
+        ServeThreadCtx st;
+        memset(&st, 0, sizeof(st));
+        st.router = &r; st.fd = sv[1]; st.idle_stop_efd = -1; st.pool_handle.slot = -1;
+        st.use_cfg = true; tripi_http_server_config_default(&st.cfg); /* keep_alive_ms == 0 */
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, serve_conn_thread, &st) == 0, "th ka off");
+        CHECK(send_exact(sv[0], req_h, strlen(req_h)), "send off");
+        RawHttpResp resp;
+        CHECK(read_one_framed_resp(sv[0], 2000, &resp) && resp.status == 200 &&
+              strstr(resp.headers, "Connection: close") != NULL, "keep_alive_ms=0 emits Connection: close");
+        raw_resp_free(&resp);
+        char b;
+        CHECK(recv(sv[0], &b, 1u, 0) == 0, "keep_alive_ms=0 closes after 1 request");
+        close(sv[0]); pthread_join(th, NULL);
+        CHECK(st.requests_handled == 1u, "off handled 1");
+
+        /* ON (keep_alive_ms = 5000) */
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "sp ka on");
+        memset(&st, 0, sizeof(st));
+        st.router = &r; st.fd = sv[1]; st.idle_stop_efd = -1; st.pool_handle.slot = -1;
+        st.use_cfg = true; tripi_http_server_config_default(&st.cfg); st.cfg.keep_alive_ms = 5000u;
+        CHECK(pthread_create(&th, NULL, serve_conn_thread, &st) == 0, "th ka on");
+        CHECK(send_exact(sv[0], req_h, strlen(req_h)), "send on1");
+        CHECK(read_one_framed_resp(sv[0], 2000, &resp) && resp.status == 200 &&
+              strstr(resp.headers, "Connection: keep-alive") != NULL, "keep_alive_ms>0 emits keep-alive");
+        raw_resp_free(&resp);
+        const char *req_cl = "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        CHECK(send_exact(sv[0], req_cl, strlen(req_cl)), "send on2");
+        CHECK(read_one_framed_resp(sv[0], 2000, &resp) && resp.status == 200 &&
+              strstr(resp.headers, "Connection: close") != NULL, "req2 honors close");
+        raw_resp_free(&resp);
+        CHECK(recv(sv[0], &b, 1u, 0) == 0, "closed cleanly after req2");
+        close(sv[0]); pthread_join(th, NULL);
+        CHECK(st.requests_handled == 2u, "on handled 2 on one socket");
+    }
+
+    /* 2. Keep-alive inter-request idle timeout (80ms) */
+    {
+        int sv[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "sp ka idle");
+        ServeThreadCtx st;
+        memset(&st, 0, sizeof(st));
+        st.router = &r; st.fd = sv[1]; st.idle_stop_efd = -1; st.pool_handle.slot = -1;
+        st.use_cfg = true; tripi_http_server_config_default(&st.cfg); st.cfg.keep_alive_ms = 80u;
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, serve_conn_thread, &st) == 0, "th ka idle");
+        CHECK(send_exact(sv[0], req_h, strlen(req_h)), "send ka idle req1");
+        RawHttpResp resp;
+        CHECK(read_one_framed_resp(sv[0], 2000, &resp) && resp.status == 200 &&
+              strstr(resp.headers, "Connection: keep-alive") != NULL, "req1 keep-alive");
+        raw_resp_free(&resp);
+        double t0 = tripi_mono_sec();
+        char b;
+        CHECK(recv(sv[0], &b, 1u, 0) == 0, "idle keep-alive timed out and closed");
+        double dt = tripi_mono_sec() - t0;
+        close(sv[0]); pthread_join(th, NULL);
+        CHECK(dt >= 0.04 && dt < 2.0, "keep-alive idle timeout fired promptly (~80ms)");
+        CHECK(st.requests_handled == 1u && st.close_reason == TRIPI_HTTP_CLOSE_IDLE_TIMEOUT,
+              "close_reason == IDLE_TIMEOUT");
+    }
+
+    /* 3. Shutdown/drain closes idle keep-alive socket promptly (NOT waiting 10s!) + draining_cb closes active */
+    {
+        int idle_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        CHECK(idle_efd >= 0, "eventfd");
+        int sv[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "sp drain idle");
+        ServeThreadCtx st;
+        memset(&st, 0, sizeof(st));
+        st.router = &r; st.fd = sv[1]; st.idle_stop_efd = idle_efd; st.pool_handle.slot = -1;
+        st.use_cfg = true; tripi_http_server_config_default(&st.cfg); st.cfg.keep_alive_ms = 10000u;
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, serve_conn_thread, &st) == 0, "th drain idle");
+        CHECK(send_exact(sv[0], req_h, strlen(req_h)), "send req1 before drain");
+        RawHttpResp resp;
+        CHECK(read_one_framed_resp(sv[0], 2000, &resp) && resp.status == 200, "req1 ok");
+        raw_resp_free(&resp);
+        /* Give worker a moment to park in idle poll, then trigger drain wake! */
+        usleep(15000);
+        double t0 = tripi_mono_sec();
+        uint64_t one = 1u;
+        CHECK(write(idle_efd, &one, sizeof(one)) == (ssize_t)sizeof(one), "signal idle_stop_efd");
+        char b;
+        CHECK(recv(sv[0], &b, 1u, 0) == 0, "idle keep-alive closed on drain");
+        double dt = tripi_mono_sec() - t0;
+        close(sv[0]); pthread_join(th, NULL);
+        close(idle_efd);
+        CHECK(dt < 1.0 && st.close_reason == TRIPI_HTTP_CLOSE_SHUTDOWN,
+              "drain closed idle keep-alive socket promptly with SHUTDOWN");
+
+        /* Draining predicate set during request -> emits Connection: close and stops reuse */
+        _Atomic bool draining = true;
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "sp drain cb");
+        memset(&st, 0, sizeof(st));
+        st.router = &r; st.fd = sv[1]; st.idle_stop_efd = -1; st.pool_handle.slot = -1;
+        st.use_cfg = true; tripi_http_server_config_default(&st.cfg); st.cfg.keep_alive_ms = 10000u;
+        st.drain_fn = atomic_draining_cb; st.drain_ctx = &draining;
+        CHECK(pthread_create(&th, NULL, serve_conn_thread, &st) == 0, "th drain cb");
+        CHECK(send_exact(sv[0], req_h, strlen(req_h)), "send while draining");
+        CHECK(read_one_framed_resp(sv[0], 2000, &resp) && resp.status == 200 &&
+              strstr(resp.headers, "Connection: close") != NULL, "draining disables keep-alive");
+        raw_resp_free(&resp);
+        CHECK(recv(sv[0], &b, 1u, 0) == 0, "closed after response when draining");
+        close(sv[0]); pthread_join(th, NULL);
+    }
+
+    /* 4. Streamed SSE and NDJSON on persistent socket ALWAYS emit Connection: close & close cleanly */
+    {
+        const char *stream_paths[2] = { "/stream", "/ndjson" };
+        const char *expect_ct[2]    = { "text/event-stream", "application/x-ndjson" };
+        for (int s = 0; s < 2; s++) {
+            int sv[2];
+            CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "sp stream ka");
+            ServeThreadCtx st;
+            memset(&st, 0, sizeof(st));
+            st.router = &r; st.fd = sv[1]; st.idle_stop_efd = -1; st.pool_handle.slot = -1;
+            st.use_cfg = true; tripi_http_server_config_default(&st.cfg); st.cfg.keep_alive_ms = 5000u;
+            pthread_t th;
+            CHECK(pthread_create(&th, NULL, serve_conn_thread, &st) == 0, "th stream ka");
+
+            /* Req 1: non-streaming /health -> Connection: keep-alive */
+            CHECK(send_exact(sv[0], req_h, strlen(req_h)), "send req1 health");
+            RawHttpResp resp;
+            CHECK(read_one_framed_resp(sv[0], 2000, &resp) && resp.status == 200 &&
+                  strstr(resp.headers, "Connection: keep-alive") != NULL, "req1 keep-alive");
+            raw_resp_free(&resp);
+
+            /* Req 2 on SAME socket: SSE or NDJSON stream -> MUST emit Connection: close & close EOF! */
+            char sreq[128];
+            snprintf(sreq, sizeof(sreq), "GET %s HTTP/1.1\r\nHost: localhost\r\n\r\n", stream_paths[s]);
+            CHECK(send_exact(sv[0], sreq, strlen(sreq)), "send req2 stream");
+            read_all_resp(sv[0], &resp);
+            close(sv[0]); pthread_join(th, NULL);
+            CHECK(resp.status == 200 && strstr(resp.headers, expect_ct[s]) != NULL &&
+                  strstr(resp.headers, "Connection: close") != NULL,
+                  "stream response emits Connection: close and terminates cleanly with EOF");
+            CHECK(st.requests_handled == 2u && st.stream_mode, "served health + stream then closed");
+            raw_resp_free(&resp);
+        }
+    }
+
+    printf("ok (9) keep-alive OFF vs ON, idle timeout, prompt shutdown/drain closure, SSE+NDJSON immediate closure\n");
+}
+
+/* ============================================================================
+ * Group 10: Thread-Safe Capacity-Pressure Idle Eviction & FD-Ownership Races (TSan)
+ * ============================================================================ */
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    bool            entered;
+    bool            release;
+} HoldGate;
+
+static void hold_handler(TriPiHttpConn *conn, const TriPiHttpReq *req, void *ctx) {
+    (void)req;
+    HoldGate *g = (HoldGate *)ctx;
+    pthread_mutex_lock(&g->mu);
+    g->entered = true;
+    pthread_cond_broadcast(&g->cv);
+    while (!g->release) {
+        pthread_cond_wait(&g->cv, &g->mu);
+    }
+    pthread_mutex_unlock(&g->mu);
+    (void)tripi_http_conn_send_json(conn, 200, "OK", "{\"held\":true}", 13u);
+}
+
+typedef struct {
+    TriPiHttpConnPool     *pool;
+    const TriPiHttpRouter *router;
+    _Atomic bool          *stop;
+    int                    iters;
+} RaceWorkerArg;
+
+static void *evict_race_worker(void *arg) {
+    RaceWorkerArg *wa = (RaceWorkerArg *)arg;
+    const char *req = "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    for (int i = 0; i < wa->iters; i++) {
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) continue;
+        TriPiHttpPoolHandle h;
+        if (tripi_http_conn_pool_register(wa->pool, sv[1], &h) != 0) {
+            close(sv[0]); close(sv[1]);
+            continue;
+        }
+        TriPiHttpConn conn;
+        CHECK(tripi_http_conn_init(&conn, &wa->router->tp, &wa->router->limits, sv[1]) == 0, "race conn_init");
+        TriPiHttpServerConfig cfg;
+        tripi_http_server_config_default(&cfg);
+        cfg.keep_alive_ms = 200u;
+        tripi_http_conn_set_server_config(&conn, &cfg);
+        tripi_http_conn_attach_pool(&conn, wa->pool, h);
+
+        /* Pre-buffer 1 request on client side so worker completes 1 req then may be evicted while idle */
+        (void)send(sv[0], req, strlen(req), MSG_NOSIGNAL | MSG_DONTWAIT);
+        (void)tripi_http_conn_dispatch_one(wa->router, &conn);
+        tripi_http_conn_destroy(&conn);
+        /* Atomically closes sv[1] and unregisters under pool->mu */
+        tripi_http_conn_pool_close_and_unregister(wa->pool, h);
+        close(sv[0]);
+    }
+    return NULL;
+}
+
+static void *evict_race_spammer(void *arg) {
+    RaceWorkerArg *wa = (RaceWorkerArg *)arg;
+    while (!atomic_load(wa->stop)) {
+        (void)tripi_http_conn_evict_idle(wa->pool, 2u);
+        usleep(200);
+    }
+    return NULL;
+}
+
+static void test_idle_eviction_and_fd_ownership_races(void) {
+    HoldGate gate;
+    memset(&gate, 0, sizeof(gate));
+    pthread_mutex_init(&gate.mu, NULL);
+    pthread_cond_init(&gate.cv, NULL);
+
+    TriPiHttpTransport tp = { NULL, -1, 65536u, NULL };
+    TriPiHttpRouter r;
+    tripi_http_router_init(&r, &tp);
+    CHECK(tripi_http_router_add_conn(&r, "GET", "/health", false, TRIPI_HTTP_ROUTE_PUBLIC, dummy_conn_handler, NULL) == 0, "reg /health");
+    CHECK(tripi_http_router_add_conn(&r, "GET", "/hold",   false, TRIPI_HTTP_ROUTE_PUBLIC, hold_handler, &gate) == 0, "reg /hold");
+
+    /* 1. High-water capacity pressure + LRU idle eviction (oldest idle keep-alive evicted first; active spared) */
+    {
+        TriPiHttpServerConfig pcfg;
+        tripi_http_server_config_default(&pcfg);
+        pcfg.keep_alive_ms         = 10000u;
+        pcfg.max_conns             = 6u;
+        pcfg.keep_alive_high_water = 4u;
+
+        TriPiHttpConnPool *pool = tripi_http_conn_pool_create(&pcfg);
+        CHECK(pool != NULL, "pool_create");
+
+        int cli_fds[4] = { -1, -1, -1, -1 };
+        ServeThreadCtx st[4];
+        pthread_t th[4];
+        const char *req_h = "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+        /* Start 3 persistent idle keep-alive connections (staggered slightly so C0 is oldest idle) */
+        for (int i = 0; i < 3; i++) {
+            int sv[2];
+            CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "sp idle");
+            cli_fds[i] = sv[0];
+            memset(&st[i], 0, sizeof(st[i]));
+            st[i].router = &r; st[i].fd = sv[1]; st[i].idle_stop_efd = -1;
+            st[i].use_cfg = true; st[i].cfg = pcfg;
+            st[i].pool = pool; st[i].close_via_pool = true;
+            CHECK(tripi_http_conn_pool_register(pool, sv[1], &st[i].pool_handle) == 0, "reg pool idle");
+            CHECK(pthread_create(&th[i], NULL, serve_conn_thread, &st[i]) == 0, "th pool idle");
+
+            CHECK(send_exact(cli_fds[i], req_h, strlen(req_h)), "send idle req1");
+            RawHttpResp resp;
+            CHECK(read_one_framed_resp(cli_fds[i], 2000, &resp) && resp.status == 200 &&
+                  strstr(resp.headers, "Connection: keep-alive") != NULL, "idle conn req1 keep-alive");
+            raw_resp_free(&resp);
+            usleep(10000); /* establish deterministic idle ordering: C0 < C1 < C2 */
+        }
+
+        /* Start 4th connection executing /hold -> active_conns == 4 >= high_water (4)! */
+        {
+            int sv[2];
+            CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "sp active");
+            cli_fds[3] = sv[0];
+            memset(&st[3], 0, sizeof(st[3]));
+            st[3].router = &r; st[3].fd = sv[1]; st[3].idle_stop_efd = -1;
+            st[3].use_cfg = true; st[3].cfg = pcfg;
+            st[3].pool = pool; st[3].close_via_pool = true;
+            CHECK(tripi_http_conn_pool_register(pool, sv[1], &st[3].pool_handle) == 0, "reg pool active");
+            CHECK(pthread_create(&th[3], NULL, serve_conn_thread, &st[3]) == 0, "th pool active");
+            const char *req_hold = "GET /hold HTTP/1.1\r\nHost: localhost\r\n\r\n";
+            CHECK(send_exact(cli_fds[3], req_hold, strlen(req_hold)), "send hold");
+            pthread_mutex_lock(&gate.mu);
+            while (!gate.entered) pthread_cond_wait(&gate.cv, &gate.mu);
+            pthread_mutex_unlock(&gate.mu);
+        }
+
+        CHECK(tripi_http_conn_pool_at_high_water(pool), "pool at high_water (4 >= 4)");
+
+        /* Targeted FD-ownership checks: wrong FD skipped, active conn skipped! */
+        CHECK(!tripi_http_conn_evict_one(pool, st[0].pool_handle, st[0].fd + 999),
+              "evict_one rejects mismatched expected_fd");
+        CHECK(!tripi_http_conn_evict_one(pool, st[3].pool_handle, st[3].fd),
+              "evict_one refuses to evict active connection");
+
+        /* While at high-water (4 >= 4), a 5th connection MUST receive Connection: close (no reuse) */
+        {
+            int sv5[2];
+            CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv5) == 0, "sp highwater 5th");
+            ServeThreadCtx st5;
+            memset(&st5, 0, sizeof(st5));
+            st5.router = &r; st5.fd = sv5[1]; st5.idle_stop_efd = -1;
+            st5.use_cfg = true; st5.cfg = pcfg;
+            st5.pool = pool; st5.close_via_pool = true;
+            CHECK(tripi_http_conn_pool_register(pool, sv5[1], &st5.pool_handle) == 0, "reg pool 5th");
+            pthread_t th5;
+            CHECK(pthread_create(&th5, NULL, serve_conn_thread, &st5) == 0, "th pool 5th");
+            CHECK(send_exact(sv5[0], req_h, strlen(req_h)), "send 5th at high-water");
+            RawHttpResp resp5;
+            CHECK(read_one_framed_resp(sv5[0], 2000, &resp5) && resp5.status == 200 &&
+                  strstr(resp5.headers, "Connection: close") != NULL,
+                  "high-water pressure forces Connection: close");
+            raw_resp_free(&resp5);
+            char b5;
+            CHECK(recv(sv5[0], &b5, 1u, 0) == 0, "5th closed immediately under capacity pressure");
+            close(sv5[0]);
+            pthread_join(th5, NULL);
+            CHECK(st5.requests_handled == 1u &&
+                  st5.close_reason == TRIPI_HTTP_CLOSE_CAPACITY_PRESSURE,
+                  "5th closed with CAPACITY_PRESSURE");
+        }
+
+        /* Auto capacity-pressure eviction (max_evict=0): evicts oldest idle C0 to drop below 4 */
+        double t0 = tripi_mono_sec();
+        int nev = tripi_http_conn_evict_idle(pool, 0u);
+        CHECK(nev == 1, "auto evict_idle evicted exact 1 oldest idle connection");
+
+        /* C0 must close immediately with EVICTED */
+        char b;
+        CHECK(recv(cli_fds[0], &b, 1u, 0) == 0, "evicted C0 closed immediately");
+        double ev_dt = tripi_mono_sec() - t0;
+        close(cli_fds[0]);
+        pthread_join(th[0], NULL);
+        CHECK(ev_dt < 1.0 && st[0].close_reason == TRIPI_HTTP_CLOSE_EVICTED,
+              "C0 evicted promptly with TRIPI_HTTP_CLOSE_EVICTED");
+
+        /* Verify stale handle on evicted slot is safely skipped */
+        CHECK(!tripi_http_conn_evict_one(pool, st[0].pool_handle, st[0].fd),
+              "stale handle after close safely skipped");
+
+        /* C1 and C2 MUST still be alive and serve another request! */
+        for (int i = 1; i <= 2; i++) {
+            const char *req_cl = "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+            CHECK(send_exact(cli_fds[i], req_cl, strlen(req_cl)), "send survivor req2");
+            RawHttpResp resp;
+            CHECK(read_one_framed_resp(cli_fds[i], 2000, &resp) && resp.status == 200, "survivor served req2");
+            raw_resp_free(&resp);
+            close(cli_fds[i]);
+            pthread_join(th[i], NULL);
+            CHECK(st[i].requests_handled == 2u, "survivor handled 2 requests");
+        }
+
+        /* Release active C3 and verify it completes cleanly */
+        pthread_mutex_lock(&gate.mu);
+        gate.release = true;
+        pthread_cond_broadcast(&gate.cv);
+        pthread_mutex_unlock(&gate.mu);
+        {
+            RawHttpResp resp;
+            CHECK(read_one_framed_resp(cli_fds[3], 2000, &resp) && resp.status == 200 &&
+                  strstr(resp.body, "\"held\":true") != NULL, "active C3 completed unharmed");
+            raw_resp_free(&resp);
+            close(cli_fds[3]);
+            pthread_join(th[3], NULL);
+        }
+
+        TriPiHttpConnPoolStats pstats;
+        tripi_http_conn_pool_get_stats(pool, &pstats);
+        CHECK(pstats.active_conns == 0u && pstats.total_evictions == 1u &&
+              pstats.total_evict_skips_active >= 1u && pstats.total_evict_skips_stale >= 2u,
+              "pool stats exact after clean drain");
+        tripi_http_conn_pool_destroy(pool);
+    }
+
+    /* 2. Concurrent FD-reuse race stress test under TSan (4 workers + 2 evictors + live canaries) */
+    {
+        TriPiHttpServerConfig rcfg;
+        tripi_http_server_config_default(&rcfg);
+        rcfg.keep_alive_ms         = 500u;
+        rcfg.max_conns             = 32u;
+        rcfg.keep_alive_high_water = 16u;
+        TriPiHttpConnPool *pool = tripi_http_conn_pool_create(&rcfg);
+        CHECK(pool != NULL, "race pool_create");
+
+        _Atomic bool stop = false;
+        RaceWorkerArg wa = { .pool = pool, .router = &r, .stop = &stop, .iters = 60 };
+        pthread_t workers[4], evictors[2];
+        for (int i = 0; i < 4; i++) CHECK(pthread_create(&workers[i], NULL, evict_race_worker, &wa) == 0, "create race worker");
+        for (int i = 0; i < 2; i++) CHECK(pthread_create(&evictors[i], NULL, evict_race_spammer, &wa) == 0, "create race evictor");
+
+        /* Canary socketpairs created/used concurrently MUST NEVER be shutdown by evictors! */
+        for (int c = 0; c < 40; c++) {
+            int sp[2];
+            CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0, "canary sp");
+            const char *msg = "CANARY_OK";
+            CHECK(send_exact(sp[0], msg, 9u), "canary send");
+            usleep(500);
+            char buf[16] = {0};
+            ssize_t got = recv(sp[1], buf, 9u, 0);
+            CHECK(got == 9 && memcmp(buf, "CANARY_OK", 9u) == 0, "canary untouched by concurrent eviction");
+            close(sp[0]); close(sp[1]);
+        }
+
+        for (int i = 0; i < 4; i++) pthread_join(workers[i], NULL);
+        atomic_store(&stop, true);
+        for (int i = 0; i < 2; i++) pthread_join(evictors[i], NULL);
+
+        TriPiHttpConnPoolStats ps;
+        tripi_http_conn_pool_get_stats(pool, &ps);
+        CHECK(ps.active_conns == 0u, "all race connections unregistered");
+        tripi_http_conn_pool_destroy(pool);
+    }
+
+    pthread_cond_destroy(&gate.cv);
+    pthread_mutex_destroy(&gate.mu);
+    printf("ok (10) capacity-pressure idle eviction, FD-ownership verification & TSan FD-reuse race stress\n");
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     test_pure_validators_and_logs();
@@ -1337,6 +2620,10 @@ int main(void) {
     test_prebody_auth_request_id_and_logs();
     test_conn_streams_guard_writes_and_deadlines();
     test_cleanup_hooks_exactly_once();
-    printf("ALL PASS (test_http_framing_unit: 6 groups)\n");
+    test_chunked_bodies_and_100_continue();
+    test_persistent_1000_isolation_and_pipelining();
+    test_keepalive_off_vs_on_drain_and_streams();
+    test_idle_eviction_and_fd_ownership_races();
+    printf("ALL PASS (test_http_framing_unit: 10 groups)\n");
     return 0;
 }
