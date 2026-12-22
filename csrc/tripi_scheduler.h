@@ -11,6 +11,7 @@
 
 #include "tripi_engine_c.h"
 #include "tripi_hash.h"
+#include "tripi_req_opts.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -54,6 +55,9 @@ typedef struct {
     bool                 save_turn_checkpoint; /* Zero-copy save active slot at turn end for multi-turn reuse */
     bool                 stream;
     TriPiGenParams       gp;
+    /* Optional immutable request options (deep-copied into owned request state on publication;
+     * NULL preserves exact zero-initialized legacy behavior with empty default options). */
+    const TriPiReqOptions *opts;
     /* Optional Tier 2 #8 MKKV v1/v2 page payload (deep-copied by submit(), single-stream only) */
     const uint8_t       *mkkv_v2_blob;
     size_t               mkkv_v2_len;
@@ -144,6 +148,8 @@ bool            tripi_sched_req_was_cancelled(const TriPiSchedReq *req);
 bool            tripi_sched_req_was_prefix_hit(const TriPiSchedReq *req);
 int             tripi_sched_req_cached_tokens(const TriPiSchedReq *req);
 const char     *tripi_sched_req_prefix_key(const TriPiSchedReq *req);
+const char     *tripi_sched_req_ctx_key(const TriPiSchedReq *req);
+const TriPiReqOptions *tripi_sched_req_options(const TriPiSchedReq *req);
 bool            tripi_sched_req_was_mkkv_injected(const TriPiSchedReq *req);
 int             tripi_sched_req_mkkv_tokens(const TriPiSchedReq *req);
 double          tripi_sched_req_mkkv_dequant_ms(const TriPiSchedReq *req);

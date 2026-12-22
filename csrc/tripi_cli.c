@@ -32,6 +32,7 @@
 #include "tripi_mm.h"
 #include "tripi_png.h"
 #include "tripi_recall_plan.h"
+#include "tripi_req_opts.h"
 #include "tripi_tokenizer.h"
 #include "tripi_version.h"
 
@@ -323,8 +324,10 @@ int main(int argc, char **argv) {
 
     TriPiEngineConfig cfg;
     TriPiGenParams gp;
+    TriPiReqOptions req_opts;
     tripi_engine_config_default(&cfg);
     tripi_gen_params_default(&gp);
+    tripi_req_opts_init_default(&req_opts);
     gp.mtp_policy = TRIPI_POLICY_AUTO;
 
     const char *prompt        = NULL;
@@ -485,6 +488,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(a, "--no-spec") == 0) {
             gp.use_mtp = gp.use_pld = gp.use_eagle3 = gp.use_drafter = gp.use_zaya_sf = false;
             gp.mtp_policy = gp.pld_policy = gp.eagle3_policy = gp.drafter_policy = gp.zaya_sf_policy = TRIPI_POLICY_OFF;
+            req_opts.spec_disable_all = TRIPI_OPT_TRI_ON;
         } else if (strcmp(a, "--npu-force") == 0) {
             cfg.npu_policy = TRIPI_POLICY_ON;
         } else if (strcmp(a, "--eager-npu") == 0) {
@@ -1032,6 +1036,70 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (cfg.n_loras > 0) {
+        for (int i = 0; i < cfg.n_loras; i++) {
+            if (cfg.lora_paths[i] && cfg.lora_paths[i][0]) {
+                if (tripi_req_opts_add_adapter(&req_opts, cfg.lora_paths[i], cfg.lora_scales[i]) != 0) {
+                    fprintf(stderr, "error: failed to lower --lora adapter into request options\n");
+                    tripi_req_opts_destroy(&req_opts);
+                    free(prompt_ids);
+                    free(prompt_embeds);
+                    tripi_mm_prepared_free(&mprep);
+                    tripi_mm_close(mm);
+                    free(rendered);
+                    free(prompt_owned);
+                    tripi_engine_destroy(eng);
+                    return 1;
+                }
+            }
+        }
+    } else if (cfg.lora_path && cfg.lora_path[0]) {
+        if (tripi_req_opts_add_adapter(&req_opts, cfg.lora_path, cfg.lora_scale) != 0) {
+            fprintf(stderr, "error: failed to lower --lora adapter into request options\n");
+            tripi_req_opts_destroy(&req_opts);
+            free(prompt_ids);
+            free(prompt_embeds);
+            tripi_mm_prepared_free(&mprep);
+            tripi_mm_close(mm);
+            free(rendered);
+            free(prompt_owned);
+            tripi_engine_destroy(eng);
+            return 1;
+        }
+    }
+    if (use_chat || image_path || video_path) {
+        const char *eff_tmpl = (tmpl_override && tmpl_override[0])
+                             ? tmpl_override
+                             : (info.default_template[0] ? info.default_template : NULL);
+        if (eff_tmpl && eff_tmpl[0]) {
+            if (tripi_req_opts_set_renderer_digest(&req_opts, eff_tmpl) != 0) {
+                fprintf(stderr, "error: invalid --template renderer identifier\n");
+                tripi_req_opts_destroy(&req_opts);
+                free(prompt_ids);
+                free(prompt_embeds);
+                tripi_mm_prepared_free(&mprep);
+                tripi_mm_close(mm);
+                free(rendered);
+                free(prompt_owned);
+                tripi_engine_destroy(eng);
+                return 2;
+            }
+        }
+    }
+    char opt_err[256] = {0};
+    if (tripi_req_opts_validate(&req_opts, info.vocab, opt_err, sizeof(opt_err)) != 0) {
+        fprintf(stderr, "error: invalid request options: %s\n", opt_err[0] ? opt_err : "validation failed");
+        tripi_req_opts_destroy(&req_opts);
+        free(prompt_ids);
+        free(prompt_embeds);
+        tripi_mm_prepared_free(&mprep);
+        tripi_mm_close(mm);
+        free(rendered);
+        free(prompt_owned);
+        tripi_engine_destroy(eng);
+        return 2;
+    }
+
     CliStreamCtx sctx;
     sctx.quiet  = quiet || do_bench;
     sctx.stream = stdout;
@@ -1039,8 +1107,14 @@ int main(int argc, char **argv) {
     int32_t *gen_ids = NULL;
     int n_gen = 0;
     TriPiGenStats st;
-    int rc = tripi_engine_generate_embeds(eng, prompt_ids, prompt_embeds, n_prompt, &gp, cli_token_cb, &sctx,
-                                          &gen_ids, &n_gen, &st);
+    int rc = prompt_embeds
+        ? tripi_engine_generate_embeds_opts(eng, prompt_ids, prompt_embeds, n_prompt,
+                                            &gp, &req_opts, cli_token_cb, &sctx,
+                                            &gen_ids, &n_gen, &st)
+        : tripi_engine_generate_ids_opts(eng, prompt_ids, n_prompt,
+                                         &gp, &req_opts, cli_token_cb, &sctx,
+                                         &gen_ids, &n_gen, &st);
+    tripi_req_opts_destroy(&req_opts);
     tripi_engine_info(eng, &info);
     double total_s = mono_sec() - t_total0;
     double rss_mib = 0.0, hwm_mib = 0.0;

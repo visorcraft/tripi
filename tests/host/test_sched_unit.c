@@ -14,6 +14,7 @@
  *   tests/host/mutate.sh                       (the suite must fail on 12 seeded scheduler defects)
  */
 #define _GNU_SOURCE
+#include "tripi_req_opts.c"
 #include "tripi_scheduler.c"
 
 #include <inttypes.h>
@@ -1031,12 +1032,12 @@ static void test_async_disk_checkpoints_and_prefix_index(void) {
     memset(&pid, 0, sizeof(pid));
     snprintf(pid.conversation_id, sizeof(pid.conversation_id), "conv-p1b");
     char ctx_key[TRIPI_SHA256_HEX], key20[TRIPI_SHA256_HEX], key32[TRIPI_SHA256_HEX];
-    compute_ctx_key(&s.info, &pid, ctx_key);
+    compute_ctx_key(&s.info, &pid, NULL, ctx_key);
 
     int32_t prompt[48];
     for (int i = 0; i < 48; i++) prompt[i] = 100 + i;
-    compute_prefix_key(&s.info, &pid, prompt, 20, key20);
-    compute_prefix_key(&s.info, &pid, prompt, 32, key32);
+    compute_prefix_key(&s.info, &pid, NULL, prompt, 20, key20);
+    compute_prefix_key(&s.info, &pid, NULL, prompt, 32, key32);
 
     /* (a) Async save of 20-token prefix (4096 bytes) + immediate save-in-flight coherent acquire */
     const size_t BLOB_SZ = 4096u;
@@ -1136,6 +1137,225 @@ static void test_async_disk_checkpoints_and_prefix_index(void) {
     printf("ok (9) P1-B async disk checkpoints: off-thread save, causal prefix index, stale prefetch discard, byte cap\n");
 }
 
+/* ================================================================= (10) E2 TriPiReqOptions, MKKV ownership, v2 keys & legacy disk reject */
+typedef struct {
+    int release_calls;
+} FakeMkkvCtx;
+
+static void fake_mkkv_release(void *ctx, void *ref) {
+    (void)ref;
+    FakeMkkvCtx *mc = (FakeMkkvCtx *)ctx;
+    if (mc) mc->release_calls++;
+}
+
+static void test_req_opts_mkkv_and_v2_keys(void) {
+    TriPiScheduler s;
+    sched_fake(&s, 4);
+    s.info.family  = TRIPI_FAMILY_QWEN4;
+    s.info.nl      = 12;
+    s.info.H       = 64;
+    s.info.NH      = 4;
+    s.info.NKV     = 2;
+    s.info.HD      = 16;
+    s.info.vocab   = 1024;
+    s.info.tmax    = 256;
+    snprintf(s.info.model_fp, sizeof(s.info.model_fp), "model_fp_v2_sched_unit");
+    snprintf(s.info.tok_fp,   sizeof(s.info.tok_fp),   "tok_fp_v2_sched_unit");
+
+    /* Build rich TriPiReqOptions (no stop_strings here since test_sched_unit stubs tripi_stop_match_init) */
+    TriPiReqOptions opts;
+    tripi_req_opts_init_default(&opts);
+    opts.min_p             = 0.05f;
+    opts.presence_penalty  = 0.5f;
+    opts.frequency_penalty = 0.25f;
+    opts.logprobs          = true;
+    opts.top_logprobs      = 5;
+    opts.priority          = 10;
+    opts.timeout_ms        = 2500ULL;
+    opts.state_option_flags = TRIPI_STATE_OPT_EXACT_KV;
+    CHECK(tripi_req_opts_add_logit_bias(&opts, 42, 1.5f) == 0, "add bias 42");
+    CHECK(tripi_req_opts_add_logit_bias(&opts, 7, -2.5f) == 0, "add bias 7");
+    CHECK(tripi_req_opts_add_adapter(&opts, "lora_sha_alpha", 0.75f) == 0, "add adapter");
+    CHECK(tripi_req_opts_set_model_namespace(&opts, "ns/prod") == 0, "set ns");
+    CHECK(tripi_req_opts_set_renderer_digest(&opts, "ren_digest_v1") == 0, "set renderer");
+    CHECK(tripi_req_opts_set_state_options_digest(&opts, "state_kv_q8") == 0, "set state dig");
+    CHECK(tripi_req_opts_set_tenant_id(&opts, "tenant_a") == 0, "set tenant");
+    CHECK(tripi_req_opts_set_conversation_id(&opts, "conv_1") == 0, "set conv");
+    CHECK(tripi_req_opts_set_request_id(&opts, "req_001") == 0, "set req_id");
+    CHECK(tripi_req_opts_set_constraint(&opts, TRIPI_CONSTRAINT_REGEX, "[a-z]+", 6u, true) == 0, "set regex");
+
+    int32_t prompt[24];
+    for (int i = 0; i < 24; i++) prompt[i] = 10 + i;
+    uint8_t dummy_mkkv[32];
+    memset(dummy_mkkv, 0x5A, sizeof(dummy_mkkv));
+    FakeMkkvCtx mctx = { 0 };
+    int fake_ref_obj = 1;
+
+    TriPiSchedSubmit sub;
+    memset(&sub, 0, sizeof(sub));
+    sub.prompt_ids          = prompt;
+    sub.n_prompt            = 24;
+    sub.prefix_len          = 16;
+    sub.stream              = true;
+    sub.opts                = &opts;
+    sub.mkkv_v2_blob        = dummy_mkkv;
+    sub.mkkv_v2_len         = sizeof(dummy_mkkv);
+    sub.mkkv_v2_ref         = &fake_ref_obj;
+    sub.mkkv_v2_ref_ctx     = &mctx;
+    sub.mkkv_v2_ref_release = fake_mkkv_release;
+
+    /* (a) Rejection on conflicting tenant_id must NOT release caller's borrowed MKKV ref */
+    snprintf(sub.prefix_id.tenant_id, sizeof(sub.prefix_id.tenant_id), "tenant_other");
+    CHECK(tripi_scheduler_submit(&s, &sub) == NULL, "conflicting tenant must fail");
+    CHECK(mctx.release_calls == 0, "rejected submit must not release borrowed MKKV ref");
+    snprintf(sub.prefix_id.tenant_id, sizeof(sub.prefix_id.tenant_id), "tenant_a");
+
+    /* (b) Rejection on invalid opts (out-of-vocab logit bias) must NOT release borrowed MKKV ref */
+    TriPiReqOptions bad_opts;
+    CHECK(tripi_req_opts_clone(&opts, &bad_opts) == 0, "clone opts");
+    CHECK(tripi_req_opts_add_logit_bias(&bad_opts, 2000, 1.0f) == 0, "add oov bias");
+    sub.opts = &bad_opts;
+    CHECK(tripi_scheduler_submit(&s, &sub) == NULL, "oov logit_bias must be rejected");
+    CHECK(mctx.release_calls == 0, "invalid opts submit must not release borrowed MKKV ref");
+    tripi_req_opts_destroy(&bad_opts);
+    sub.opts = &opts;
+
+    /* (c) Rejection on stopped scheduler must NOT release borrowed MKKV ref */
+    atomic_store_explicit(&s.stop, true, memory_order_release);
+    CHECK(tripi_scheduler_submit(&s, &sub) == NULL, "stopped submit must fail");
+    CHECK(mctx.release_calls == 0, "stopped submit must not release borrowed MKKV ref");
+    atomic_store_explicit(&s.stop, false, memory_order_release);
+
+    /* (d) Successful submit: measure allocations, deep-copy isolation, and exact-once MKKV release */
+    unsigned long a0 = t_allocs;
+    TriPiSchedReq *r = tripi_scheduler_submit(&s, &sub);
+    unsigned long rich_allocs = t_allocs - a0;
+    CHECK(r != NULL && rich_allocs >= 10, "rich submit succeeded (%lu allocs)", rich_allocs);
+    CHECK(mctx.release_calls == 0, "MKKV ref still alive while request active");
+
+    /* Mutate & destroy caller's opts; scheduler's cloned copy must remain intact */
+    TriPiReqOptions snapshot;
+    CHECK(tripi_req_opts_clone(&opts, &snapshot) == 0, "snapshot opts");
+    tripi_req_opts_destroy(&opts);
+    const TriPiReqOptions *owned = tripi_sched_req_options(r);
+    CHECK(owned != NULL && tripi_req_opts_equal(owned, &snapshot), "scheduler deep-copied opts intact");
+    CHECK(owned->n_logit_biases == 2u && owned->logit_biases[0].token_id == 7 &&
+          owned->logit_biases[1].token_id == 42, "logit_biases canonicalized ascending");
+
+    fake_dequeue(&s, r);
+    tripi_sched_req_release(r);
+    CHECK(mctx.release_calls == 0, "MKKV ref alive until last ref drops");
+    tripi_sched_req_release(r);
+    CHECK(mctx.release_calls == 1, "MKKV ref released exactly once on destroy");
+
+    /* (e) Partial allocation OOM sweep across ALL allocations of rich submit + borrowed MKKV ref */
+    sub.opts = &snapshot;
+    mctx.release_calls = 0;
+    for (unsigned long fail_at = 1; fail_at <= rich_allocs; fail_at++) {
+        t_allocs_until_fail = (int)(fail_at - 1u);
+        CHECK(tripi_scheduler_submit(&s, &sub) == NULL, "rich OOM at alloc %lu must fail", fail_at);
+        CHECK(t_allocs_until_fail == -1, "rich OOM alloc %lu not hit", fail_at);
+        CHECK(mctx.release_calls == 0, "OOM at alloc %lu must NOT release borrowed MKKV ref", fail_at);
+    }
+
+    /* (f) Versioned v2 ctx/prefix keys: state-changing fields partition, sampling-only fields do not */
+    TriPiPrefixIdentity pid;
+    memset(&pid, 0, sizeof(pid));
+    snprintf(pid.template_id, sizeof(pid.template_id), "qwen4");
+    char k_base[TRIPI_SHA256_HEX], k_samp[TRIPI_SHA256_HEX], k_ad[TRIPI_SHA256_HEX],
+         k_ren[TRIPI_SHA256_HEX], k_ns[TRIPI_SHA256_HEX], k_st[TRIPI_SHA256_HEX];
+    compute_prefix_key(&s.info, &pid, &snapshot, prompt, 16, k_base);
+
+    TriPiReqOptions opt_samp;
+    CHECK(tripi_req_opts_clone(&snapshot, &opt_samp) == 0, "clone samp");
+    opt_samp.min_p = 0.2f;
+    opt_samp.typical_p = 0.8f;
+    opt_samp.presence_penalty = -1.0f;
+    opt_samp.frequency_penalty = 1.5f;
+    opt_samp.logprobs = false;
+    opt_samp.top_logprobs = 0;
+    opt_samp.priority = -50;
+    opt_samp.timeout_ms = 99999ULL;
+    CHECK(tripi_req_opts_set_request_id(&opt_samp, "req_different") == 0, "req_id diff");
+    compute_prefix_key(&s.info, &pid, &opt_samp, prompt, 16, k_samp);
+    CHECK(strcmp(k_base, k_samp) == 0, "sampling-only & tracing options must NOT alter v2 prefix key");
+
+    TriPiReqOptions opt_ad;
+    CHECK(tripi_req_opts_clone(&snapshot, &opt_ad) == 0, "clone ad");
+    opt_ad.adapters[0].scale = 0.5f;
+    compute_prefix_key(&s.info, &pid, &opt_ad, prompt, 16, k_ad);
+    CHECK(strcmp(k_base, k_ad) != 0, "adapter scale must partition v2 prefix key");
+
+    TriPiReqOptions opt_ren;
+    CHECK(tripi_req_opts_clone(&snapshot, &opt_ren) == 0, "clone ren");
+    CHECK(tripi_req_opts_set_renderer_digest(&opt_ren, "ren_digest_v2") == 0, "ren v2");
+    compute_prefix_key(&s.info, &pid, &opt_ren, prompt, 16, k_ren);
+    CHECK(strcmp(k_base, k_ren) != 0, "renderer_digest must partition v2 prefix key");
+
+    TriPiReqOptions opt_ns;
+    CHECK(tripi_req_opts_clone(&snapshot, &opt_ns) == 0, "clone ns");
+    CHECK(tripi_req_opts_set_model_namespace(&opt_ns, "ns/staging") == 0, "ns staging");
+    compute_prefix_key(&s.info, &pid, &opt_ns, prompt, 16, k_ns);
+    CHECK(strcmp(k_base, k_ns) != 0, "model_namespace must partition v2 prefix key");
+
+    TriPiReqOptions opt_st;
+    CHECK(tripi_req_opts_clone(&snapshot, &opt_st) == 0, "clone st");
+    opt_st.state_option_flags = TRIPI_STATE_OPT_BOUNDED_KV;
+    compute_prefix_key(&s.info, &pid, &opt_st, prompt, 16, k_st);
+    CHECK(strcmp(k_base, k_st) != 0, "state_option_flags must partition v2 prefix key");
+
+    /* (g) Incompatible legacy v1 TCKP0001 disk checkpoint file is cleanly rejected */
+    char dir_tmpl[] = "/tmp/tripi_sched_v1rej_XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    CHECK(dir != NULL, "mkdtemp v1rej");
+    uint8_t pay[64];
+    memset(pay, 0xCC, sizeof(pay));
+    TriPiDiskCkptHeader v1hdr;
+    memset(&v1hdr, 0, sizeof(v1hdr));
+    memcpy(v1hdr.magic, "TCKP0001", 8u);
+    v1hdr.version       = 1u; /* Legacy incompatible v1 header */
+    v1hdr.family        = (uint32_t)s.info.family;
+    v1hdr.nl            = (uint32_t)s.info.nl;
+    v1hdr.H             = (uint32_t)s.info.H;
+    v1hdr.NH            = (uint32_t)s.info.NH;
+    v1hdr.NKV           = (uint32_t)s.info.NKV;
+    v1hdr.HD            = (uint32_t)s.info.HD;
+    v1hdr.kv_type       = (uint32_t)s.info.kv_type;
+    v1hdr.n_pos         = 16;
+    v1hdr.flags         = 0u;
+    v1hdr.payload_bytes = sizeof(pay);
+    sched_sha256_raw(k_base, 64u, v1hdr.key_sha256);
+    sched_sha256_raw(prompt, 16u * sizeof(int32_t), v1hdr.tokens_sha256);
+    sched_sha256_raw(pay, sizeof(pay), v1hdr.payload_sha256);
+    sched_sha256_raw(&v1hdr, offsetof(TriPiDiskCkptHeader, header_sha256), v1hdr.header_sha256);
+
+    char v1path[640];
+    snprintf(v1path, sizeof(v1path), "%s/%s.tckp", dir, k_base);
+    int fd = open(v1path, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0600);
+    CHECK(fd >= 0, "open v1path");
+    CHECK(write_all_fd(fd, &v1hdr, sizeof(v1hdr)) == 0 && write_all_fd(fd, pay, sizeof(pay)) == 0,
+          "write legacy v1 ckpt");
+    close(fd);
+
+    uint8_t *got_blob = NULL;
+    size_t got_sz = 0;
+    uint64_t got_bytes = 0;
+    int lrc = sched_disk_ckpt_read_blob(dir, &s.info, k_base, prompt, 16, &got_blob, &got_sz, &got_bytes);
+    CHECK(lrc == -1 && got_blob == NULL, "legacy v1 disk ckpt must be rejected (lrc=%d)", lrc);
+    unlink(v1path);
+    rmdir(dir);
+
+    tripi_req_opts_destroy(&opt_samp);
+    tripi_req_opts_destroy(&opt_ad);
+    tripi_req_opts_destroy(&opt_ren);
+    tripi_req_opts_destroy(&opt_ns);
+    tripi_req_opts_destroy(&opt_st);
+    tripi_req_opts_destroy(&snapshot);
+    owner_destroy(&s);
+    printf("ok (10) E2 TriPiReqOptions deep-copy, %lu OOM paths, MKKV transfer, v2 keys, legacy v1 disk reject\n",
+           rich_allocs);
+}
+
 typedef struct {
     const char *name;
     void      (*fn)(void);
@@ -1158,6 +1378,7 @@ static const TestGroup k_groups[] = {
     { "7",  test_submit_lifecycle },
     { "8",  test_capability_caps_and_pixellm_b64 },
     { "9",  test_async_disk_checkpoints_and_prefix_index },
+    { "10", test_req_opts_mkkv_and_v2_keys },
 };
 
 int main(int argc, char **argv) {
