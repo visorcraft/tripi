@@ -3524,7 +3524,12 @@ static void sched_step_pixellm_batch(TriPiScheduler *s) {
     TriPiPixelState    *run_states[TRIPI_SCHED_MAX_CAP_BATCH];
     TriPiPixelGenParams run_params[TRIPI_SCHED_MAX_CAP_BATCH];
     int                 out_ids[TRIPI_SCHED_MAX_CAP_BATCH];
+    TriPiSchedReq      *fin257_reqs[TRIPI_SCHED_MAX_CAP_BATCH];
+    int                 fin257_rc[TRIPI_SCHED_MAX_CAP_BATCH];
+    const char         *fin257_reason[TRIPI_SCHED_MAX_CAP_BATCH];
     int n_run = 0;
+    int n_257_progressed = 0;
+    int n_fin257 = 0;
 
     for (int i = 0; i < s->n_active; i++) {
         TriPiSchedReq *r = s->active[i];
@@ -3623,15 +3628,22 @@ static void sched_step_pixellm_batch(TriPiScheduler *s) {
             int32_t cid = tripi_engine_sample(px_logits, TRIPI_PIXEL_VOCAB_SIZE,
                                               &eff_gp, &r->rng_state, r->gen_ids, r->n_gen);
             r->passes++;
+            n_257_progressed++;
             if (cid == TRIPI_PIXEL_EOS_ID) {
                 s->active[i] = NULL;
-                req_finish(s, r, 0, "stop");
+                fin257_reqs[n_fin257]   = r;
+                fin257_rc[n_fin257]     = 0;
+                fin257_reason[n_fin257] = "stop";
+                n_fin257++;
                 continue;
             }
             if (cid < 0 || cid > 255 || !tripi_pixel_advance_byte_257 ||
                 tripi_pixel_advance_byte_257(pm, r->pixel_state, (uint8_t)cid, NULL, NULL) != 0) {
                 s->active[i] = NULL;
-                req_finish(s, r, -1, "error");
+                fin257_reqs[n_fin257]   = r;
+                fin257_rc[n_fin257]     = -1;
+                fin257_reason[n_fin257] = "error";
+                n_fin257++;
                 continue;
             }
             bool stop = false;
@@ -3639,8 +3651,12 @@ static void sched_step_pixellm_batch(TriPiScheduler *s) {
             r->pos++;
             if (!ok || stop) {
                 s->active[i] = NULL;
-                req_finish(s, r, ok ? 0 : -1,
-                           r->stats.finish_reason[0] ? r->stats.finish_reason : (ok ? "length" : "error"));
+                fin257_reqs[n_fin257]   = r;
+                fin257_rc[n_fin257]     = ok ? 0 : -1;
+                fin257_reason[n_fin257] = r->stats.finish_reason[0]
+                                        ? r->stats.finish_reason
+                                        : (ok ? "length" : "error");
+                n_fin257++;
             }
             continue;
         }
@@ -3661,13 +3677,31 @@ static void sched_step_pixellm_batch(TriPiScheduler *s) {
     }
 
     if (n_run == 0) {
+        if (n_257_progressed > 0) {
+            pthread_mutex_lock(&s->mu);
+            s->stats.batched_steps++;
+            s->stats.batched_tokens += (uint64_t)n_257_progressed;
+            pthread_mutex_unlock(&s->mu);
+        }
+        for (int k = 0; k < n_fin257; k++) {
+            req_finish(s, fin257_reqs[k], fin257_rc[k], fin257_reason[k]);
+        }
         sched_compact_active(s);
-        usleep(1000);
+        if (n_257_progressed == 0) usleep(1000);
         return;
     }
 
     int rc = tripi_pixel_step_batch(pm, run_states, run_params, n_run, out_ids);
     if (rc != 0) {
+        if (n_257_progressed > 0) {
+            pthread_mutex_lock(&s->mu);
+            s->stats.batched_steps++;
+            s->stats.batched_tokens += (uint64_t)n_257_progressed;
+            pthread_mutex_unlock(&s->mu);
+        }
+        for (int k = 0; k < n_fin257; k++) {
+            req_finish(s, fin257_reqs[k], fin257_rc[k], fin257_reason[k]);
+        }
         for (int i = 0; i < n_run; i++) {
             TriPiSchedReq *r = run_reqs[i];
             for (int j = 0; j < s->n_active; j++) {
@@ -3677,6 +3711,17 @@ static void sched_step_pixellm_batch(TriPiScheduler *s) {
         }
         sched_compact_active(s);
         return;
+    }
+
+    /* Publish batch step counters BEFORE waking any completing requests via req_finish()
+     * so callers inspecting tripi_scheduler_stats() right after wait_done see exact totals. */
+    pthread_mutex_lock(&s->mu);
+    s->stats.batched_steps++;
+    s->stats.batched_tokens += (uint64_t)(n_run + n_257_progressed);
+    pthread_mutex_unlock(&s->mu);
+
+    for (int k = 0; k < n_fin257; k++) {
+        req_finish(s, fin257_reqs[k], fin257_rc[k], fin257_reason[k]);
     }
 
     for (int i = 0; i < n_run; i++) {
@@ -3709,10 +3754,6 @@ static void sched_step_pixellm_batch(TriPiScheduler *s) {
         }
     }
 
-    pthread_mutex_lock(&s->mu);
-    s->stats.batched_steps++;
-    s->stats.batched_tokens += (uint64_t)n_run;
-    pthread_mutex_unlock(&s->mu);
     sched_compact_active(s);
 }
 

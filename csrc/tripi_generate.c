@@ -1077,11 +1077,13 @@ static int generate_embeds_handoff_impl(
                  : (gp.seed ? gp.seed : 42ULL);
     bool greedy = (pf_dec.route == TRIPI_HEAD_ROUTE_ARGMAX && dec_dec.route == TRIPI_HEAD_ROUTE_ARGMAX);
     bool det_penalized = (gp.temperature <= 1e-6f && gp.repeat_penalty > 1.0001f);
-    bool want_mtp    = tripi_engine_mtp_enabled(eng, &gp) &&
-                       !(gp.mtp_policy == TRIPI_POLICY_AUTO && prompt_embeds_opt != NULL);
-    bool mtp_raw_req = (gp.mtp_policy == TRIPI_POLICY_ON) ||
-                       (gp.mtp_policy == TRIPI_POLICY_OFF && gp.use_mtp) ||
-                       want_mtp;
+    bool mtp_auto_want = (gp.mtp_policy == TRIPI_POLICY_AUTO && eng->info.has_mtp &&
+                          eng->mtp_gguf == NULL && !eng->info.has_stream &&
+                          (eng->info.family == TRIPI_FAMILY_QWEN4 ||
+                           eng->info.family == TRIPI_FAMILY_MOE));
+    bool mtp_raw_req   = (gp.mtp_policy == TRIPI_POLICY_ON) ||
+                         (gp.mtp_policy == TRIPI_POLICY_OFF && gp.use_mtp) ||
+                         mtp_auto_want;
     bool want_pld    = (gp.pld_policy == TRIPI_POLICY_ON)    || (gp.pld_policy == TRIPI_POLICY_OFF && gp.use_pld);
     bool want_eagle3 = (gp.eagle3_policy == TRIPI_POLICY_ON) || (gp.eagle3_policy == TRIPI_POLICY_OFF && gp.use_eagle3);
     bool want_draft  = (gp.drafter_policy == TRIPI_POLICY_ON)|| (gp.drafter_policy == TRIPI_POLICY_OFF && gp.use_drafter);
@@ -1189,8 +1191,14 @@ static int generate_embeds_handoff_impl(
                             !gen_opts_has_ext_inline(opts) &&
                             eng->info.family == TRIPI_FAMILY_GEMMA4 && eng->drafter != NULL &&
                             tripi_gemma4_has_fused_topk(eng->gemma4_runner));
-            if (can_spec) sg_dec.allowed_routes = spec_req_mask & ~TRIPI_SPEC_ROUTE_PENALIZED_VERIFY;
-            else if (can_g4p) sg_dec.allowed_routes = TRIPI_SPEC_ROUTE_EXT_DRAFTER | TRIPI_SPEC_ROUTE_DFLASH | TRIPI_SPEC_ROUTE_PENALIZED_VERIFY;
+            if (can_spec) {
+                sg_dec.allowed_routes = spec_req_mask & ~TRIPI_SPEC_ROUTE_PENALIZED_VERIFY;
+                if (gp.mtp_policy == TRIPI_POLICY_AUTO && prompt_embeds_opt != NULL) {
+                    sg_dec.allowed_routes &= ~TRIPI_SPEC_ROUTE_MTP;
+                }
+            } else if (can_g4p) {
+                sg_dec.allowed_routes = TRIPI_SPEC_ROUTE_EXT_DRAFTER | TRIPI_SPEC_ROUTE_DFLASH | TRIPI_SPEC_ROUTE_PENALIZED_VERIFY;
+            }
         }
     }
 
@@ -1205,10 +1213,10 @@ static int generate_embeds_handoff_impl(
                         strcmp(eng->info.arch, "zaya1") == 0 &&
                         ((sg_dec.allowed_routes & TRIPI_SPEC_ROUTE_ZAYA) != 0u));
     bool use_q4_mtp  = (!opt_disable_spec && !use_drafter && !use_zaya_sf &&
-                        eng->info.family == TRIPI_FAMILY_QWEN4 && want_mtp &&
+                        eng->info.family == TRIPI_FAMILY_QWEN4 && eng->info.has_mtp &&
                         ((sg_dec.allowed_routes & TRIPI_SPEC_ROUTE_MTP) != 0u));
     bool use_moe_mtp = (!opt_disable_spec && !use_drafter && !use_zaya_sf &&
-                        eng->info.family == TRIPI_FAMILY_MOE && want_mtp &&
+                        eng->info.family == TRIPI_FAMILY_MOE && eng->info.has_mtp &&
                         ((sg_dec.allowed_routes & TRIPI_SPEC_ROUTE_MTP) != 0u));
     bool use_eagle3  = (!opt_disable_spec && !use_drafter && !use_zaya_sf &&
                         eng->info.family == TRIPI_FAMILY_GPTOSS && eng->info.has_eagle3 &&
@@ -3152,6 +3160,10 @@ static int generate_embeds_handoff_impl(
                 if (gen_rc == 0) {
                     gen_rc = sample_from_h_ex(eng, eng->h_buf, -1, &gp, opts, &dec_dec, &rng, out, n_out, &next_tok);
                 }
+            }
+            if (gen_rc == 0 && (next_tok < 0 || (eng->info.vocab > 0 && next_tok >= eng->info.vocab))) {
+                gen_rc = TRIPI_OPS_ERR_BACKEND;
+                eng->last_error = gen_rc;
             }
             if (gen_rc != 0) {
                 snprintf(st.finish_reason, sizeof(st.finish_reason), "error");

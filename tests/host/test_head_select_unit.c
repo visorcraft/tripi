@@ -2180,6 +2180,69 @@ static void test_spec_capability_gate_forced_on_and_counters(void) {
         free_test_engine(moe);
     }
 
+    /* (g) TRIPI_POLICY_AUTO MTP bypasses (stochastic, repeat_penalty, multimodal PHASE_CONFLICT)
+     *     MUST reach tripi_spec_gate_caps() and record exact per-reason counters! */
+    {
+        TriPiEngine *moe = mk_test_engine(TRIPI_FAMILY_MOE, false, false);
+        moe->info.has_mtp = true;
+        int32_t prompt[6] = { 2, 3, 4, 5, 6, 7 };
+
+        /* (g1) AUTO MTP + temp > 0 -> STOCHASTIC_SAMPLING */
+        tripi_head_select_engine_reset_stats(moe);
+        TriPiGenParams gp;
+        tripi_gen_params_default(&gp);
+        gp.max_new = 4; gp.temperature = 0.7f; gp.top_k = 16; gp.mtp_policy = TRIPI_POLICY_AUTO;
+        int32_t *ids = NULL; int n_ids = 0;
+        CHECK(tripi_engine_generate_ids_opts(moe, prompt, 6, &gp, NULL, NULL, NULL,
+                                             &ids, &n_ids, NULL) == 0 && n_ids == 4,
+              "AUTO MTP stoch gen");
+        TriPiSpecBypassStats es;
+        tripi_head_select_engine_bypass_stats(moe, &es);
+        CHECK(es.total_bypassed >= 1u &&
+              es.by_reason[TRIPI_SPEC_BYPASS_STOCHASTIC_SAMPLING] >= 1u &&
+              es.forced_on_bypassed == 0u,
+              "AUTO MTP + temp>0 recorded STOCHASTIC bypass (byp=%llu stoch=%llu)",
+              (unsigned long long)es.total_bypassed,
+              (unsigned long long)es.by_reason[TRIPI_SPEC_BYPASS_STOCHASTIC_SAMPLING]);
+        free(ids);
+
+        /* (g2) AUTO MTP + repeat_penalty > 1 -> REPEAT_PENALTY */
+        tripi_head_select_engine_reset_stats(moe);
+        tripi_gen_params_default(&gp);
+        gp.max_new = 4; gp.temperature = 0.0f; gp.repeat_penalty = 1.2f; gp.mtp_policy = TRIPI_POLICY_AUTO;
+        ids = NULL; n_ids = 0;
+        CHECK(tripi_engine_generate_ids_opts(moe, prompt, 6, &gp, NULL, NULL, NULL,
+                                             &ids, &n_ids, NULL) == 0 && n_ids == 4,
+              "AUTO MTP rep gen");
+        tripi_head_select_engine_bypass_stats(moe, &es);
+        CHECK(es.total_bypassed >= 1u &&
+              es.by_reason[TRIPI_SPEC_BYPASS_REPEAT_PENALTY] >= 1u,
+              "AUTO MTP + repeat_penalty recorded REPEAT_PENALTY bypass (byp=%llu rp=%llu)",
+              (unsigned long long)es.total_bypassed,
+              (unsigned long long)es.by_reason[TRIPI_SPEC_BYPASS_REPEAT_PENALTY]);
+        free(ids);
+
+        /* (g3) AUTO MTP + multimodal prompt_embeds_opt != NULL -> PHASE_CONFLICT */
+        tripi_head_select_engine_reset_stats(moe);
+        tripi_gen_params_default(&gp);
+        gp.max_new = 4; gp.temperature = 0.0f; gp.mtp_policy = TRIPI_POLICY_AUTO;
+        float embeds[6 * E3_H];
+        memset(embeds, 0, sizeof(embeds));
+        ids = NULL; n_ids = 0;
+        CHECK(tripi_engine_generate_embeds_opts(moe, prompt, embeds, 6, &gp, NULL, NULL, NULL,
+                                                &ids, &n_ids, NULL) == 0 && n_ids == 4,
+              "AUTO MTP multimodal gen");
+        tripi_head_select_engine_bypass_stats(moe, &es);
+        CHECK(es.total_bypassed >= 1u &&
+              es.by_reason[TRIPI_SPEC_BYPASS_PHASE_CONFLICT] >= 1u,
+              "AUTO MTP + multimodal recorded PHASE_CONFLICT bypass (byp=%llu ph=%llu)",
+              (unsigned long long)es.total_bypassed,
+              (unsigned long long)es.by_reason[TRIPI_SPEC_BYPASS_PHASE_CONFLICT]);
+        free(ids);
+
+        free_test_engine(moe);
+    }
+
     printf("ok (6) speculation capability gate blocks all incompatible modes even forced ON + exact stats\n");
 }
 
@@ -2256,6 +2319,108 @@ static void test_pixellm_257_and_flung_rejection(void) {
                                              &nat_ids, &n_nat, NULL) == 0, "px native");
         CHECK(px->pixel_model->generate_calls == 1 && n_nat == 4, "native path preserved");
 
+        /* Standard stochastic top_k==0 (temp=0.7, top_p=0.9, opts=NULL) MUST stay on NATIVE_SPECIAL
+         * for PixelLM (native 257-class normalization & 64-way batching), while standard autoregressive
+         * families (e.g. MoE) MUST route temp=0.7, top_k==0 to FULL_LOGITS! */
+        {
+            TriPiGenParams gp_stoch0;
+            tripi_gen_params_default(&gp_stoch0);
+            gp_stoch0.max_new = 4; gp_stoch0.temperature = 0.7f; gp_stoch0.top_k = 0; gp_stoch0.top_p = 0.9f;
+
+            TriPiFamilyPhaseCaps px_caps;
+            tripi_head_select_caps_from_engine(px, false, false, false, &px_caps);
+            TriPiHeadSelectInput px_hin = { TRIPI_HEAD_PHASE_STEP, TRIPI_PIXEL_VOCAB_SIZE, &gp_stoch0, NULL, false, false, true };
+            TriPiHeadSelectDecision px_hdec;
+            CHECK(tripi_head_select_route(&px_caps, &px_hin, &px_hdec) == TRIPI_HEAD_ROUTE_NATIVE_SPECIAL,
+                  "PixelLM temp=0.7 top_k=0 top_p=0.9 opts=NULL MUST stay NATIVE_SPECIAL (got %d)",
+                  (int)px_hdec.route);
+
+            px->pixel_model->generate_calls = 0;
+            int32_t *st_ids = NULL; int n_st = 0;
+            CHECK(tripi_engine_generate_ids_opts(px, asc_prompt, 2, &gp_stoch0, NULL, NULL, NULL,
+                                                 &st_ids, &n_st, NULL) == 0 &&
+                  px->pixel_model->generate_calls == 1,
+                  "PixelLM stochastic top_k=0 executes native path");
+            free(st_ids);
+
+            TriPiFamilyPhaseCaps moe_caps;
+            tripi_head_select_family_caps(TRIPI_FAMILY_MOE, "qwen3moe", &moe_caps);
+            TriPiHeadSelectInput moe_hin = { TRIPI_HEAD_PHASE_STEP, E3_VOCAB, &gp_stoch0, NULL, false, false, true };
+            TriPiHeadSelectDecision moe_hdec;
+            CHECK(tripi_head_select_route(&moe_caps, &moe_hin, &moe_hdec) == TRIPI_HEAD_ROUTE_FULL_LOGITS,
+                  "Standard autoregressive family temp=0.7 top_k=0 MUST route FULL_LOGITS");
+        }
+
+        /* TriPiScheduler PixelLM batching: pure 257-way logit_bias request (no 1ms stall, publishes
+         * batched_steps/batched_tokens) AND mixed native (temp=0.7, top_k=0) + 257-way batch! */
+        {
+            TriPiSchedulerConfig scfg;
+            tripi_scheduler_config_default(&scfg);
+            scfg.force_batch_path = true;
+            scfg.max_batch        = 4;
+            TriPiScheduler *psched = tripi_scheduler_create(px, &scfg);
+            CHECK(psched != NULL, "px sched");
+
+            /* Pure 257-way logit_bias request in sched_step_pixellm_batch (n_run == 0, n_257_progressed > 0) */
+            TriPiGenParams gp_b;
+            tripi_gen_params_default(&gp_b);
+            gp_b.max_new = 6; gp_b.temperature = 0.0f;
+            TriPiReqOptions opts_b;
+            tripi_req_opts_init_default(&opts_b);
+            CHECK(tripi_req_opts_add_logit_bias(&opts_b, 'Q', 35.0f) == 0, "px sched bias Q");
+
+            px->pixel_model->step_batch_calls = 0;
+            TriPiSchedSubmit sub;
+            memset(&sub, 0, sizeof(sub));
+            sub.prompt_ids = asc_prompt; sub.n_prompt = 2; sub.gp = gp_b; sub.opts = &opts_b;
+            TriPiSchedReq *hb = tripi_scheduler_submit(psched, &sub);
+            CHECK(hb != NULL, "submit px bias req");
+            int32_t *out_b = NULL; int n_ob = 0; TriPiGenStats st_b;
+            CHECK(tripi_sched_req_wait_done(hb, &out_b, &n_ob, &st_b) == 0, "wait px bias req");
+            CHECK(n_ob == 6 && out_b[0] == 'Q' && out_b[5] == 'Q',
+                  "scheduler PixelLM 257-way bias produced 6x 'Q' (got n=%d first=%d)",
+                  n_ob, n_ob > 0 ? out_b[0] : -1);
+            CHECK(px->pixel_model->step_batch_calls == 0, "pure 257-way bypassed native step_batch");
+            TriPiSchedStats sstats1;
+            tripi_scheduler_stats(psched, &sstats1);
+            CHECK(sstats1.batched_steps >= 6u && sstats1.batched_tokens >= 6u,
+                  "257-way batch stats published (steps=%llu toks=%llu)",
+                  (unsigned long long)sstats1.batched_steps,
+                  (unsigned long long)sstats1.batched_tokens);
+            tripi_sched_req_release(hb);
+            free(out_b);
+
+            /* Mixed batch: native stochastic top_k=0 request + 257-way logit_bias request */
+            TriPiGenParams gp_nat;
+            tripi_gen_params_default(&gp_nat);
+            gp_nat.max_new = 4; gp_nat.temperature = 0.7f; gp_nat.top_k = 0; gp_nat.top_p = 0.9f;
+            TriPiSchedSubmit sub_nat;
+            memset(&sub_nat, 0, sizeof(sub_nat));
+            sub_nat.prompt_ids = asc_prompt; sub_nat.n_prompt = 2; sub_nat.gp = gp_nat; sub_nat.opts = NULL;
+
+            TriPiSchedReq *h1 = tripi_scheduler_submit(psched, &sub_nat);
+            TriPiSchedReq *h2 = tripi_scheduler_submit(psched, &sub);
+            CHECK(h1 != NULL && h2 != NULL, "submit mixed px batch");
+            int32_t *o1 = NULL, *o2 = NULL; int n1 = 0, n2 = 0;
+            CHECK(tripi_sched_req_wait_done(h1, &o1, &n1, NULL) == 0 && n1 == 4, "mixed native req ok");
+            CHECK(tripi_sched_req_wait_done(h2, &o2, &n2, NULL) == 0 && n2 == 6 && o2[0] == 'Q', "mixed 257 req ok");
+            CHECK(px->pixel_model->step_batch_calls >= 1,
+                  "native stochastic top_k=0 request stayed on tripi_pixel_step_batch (calls=%d)",
+                  px->pixel_model->step_batch_calls);
+            TriPiSchedStats sstats2;
+            tripi_scheduler_stats(psched, &sstats2);
+            CHECK(sstats2.batched_tokens >= sstats1.batched_tokens + 10u,
+                  "mixed batch accounted both native & 257-way tokens (%llu -> %llu)",
+                  (unsigned long long)sstats1.batched_tokens,
+                  (unsigned long long)sstats2.batched_tokens);
+            tripi_sched_req_release(h1);
+            tripi_sched_req_release(h2);
+            free(o1);
+            free(o2);
+            tripi_req_opts_destroy(&opts_b);
+            tripi_scheduler_destroy(psched);
+        }
+
         /* Compare against logprobs=true (forces 257-way logits path with zero transforms) -> exact byte parity! */
         TriPiReqOptions lp_opts;
         tripi_req_opts_init_default(&lp_opts);
@@ -2276,7 +2441,8 @@ static void test_pixellm_257_and_flung_rejection(void) {
         TriPiEngine *fl = mk_test_engine(TRIPI_FAMILY_FLUNG, false, false);
         int32_t prompt[4] = { 1, 2, 3, 4 };
 
-        /* Default FLUNG request (empty opts, repeat_penalty=1.0) MUST succeed */
+        /* Default FLUNG request (empty opts, repeat_penalty=1.0) AND standard stochastic
+         * temp=0.3/0.7, top_k=0, top_p=0.9 (OpenAI/FLUNG native defaults) MUST succeed! */
         TriPiGenParams gp_def;
         tripi_gen_params_default(&gp_def);
         gp_def.max_new = 4;
@@ -2284,6 +2450,22 @@ static void test_pixellm_257_and_flung_rejection(void) {
         CHECK(tripi_engine_generate_ids_opts(fl, prompt, 4, &gp_def, NULL, NULL, NULL,
                                              &ok_ids, &n_ok, NULL) == 0 && fl->flung->generate_calls == 1,
               "default FLUNG request still works");
+        free(ok_ids);
+        fl->flung->generate_calls = 0;
+
+        TriPiGenParams gp_fl_stoch = gp_def;
+        gp_fl_stoch.temperature = 0.7f; gp_fl_stoch.top_k = 0; gp_fl_stoch.top_p = 0.9f;
+        TriPiFamilyPhaseCaps fl_caps;
+        tripi_head_select_caps_from_engine(fl, false, false, false, &fl_caps);
+        TriPiHeadSelectInput fl_hin = { TRIPI_HEAD_PHASE_PREFILL, E3_VOCAB, &gp_fl_stoch, NULL, false, false, true };
+        TriPiHeadSelectDecision fl_hdec;
+        CHECK(tripi_head_select_route(&fl_caps, &fl_hin, &fl_hdec) == TRIPI_HEAD_ROUTE_NATIVE_SPECIAL,
+              "FLUNG temp=0.7 top_k=0 top_p=0.9 opts=NULL MUST stay NATIVE_SPECIAL (got %d err='%s')",
+              (int)fl_hdec.route, fl_hdec.error_msg);
+        ok_ids = NULL; n_ok = 0;
+        CHECK(tripi_engine_generate_ids_opts(fl, prompt, 4, &gp_fl_stoch, NULL, NULL, NULL,
+                                             &ok_ids, &n_ok, NULL) == 0 && fl->flung->generate_calls == 1,
+              "FLUNG stochastic temp=0.7 top_k=0 top_p=0.9 succeeds via native denoiser");
         free(ok_ids);
         fl->flung->generate_calls = 0;
 

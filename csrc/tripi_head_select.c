@@ -515,16 +515,17 @@ TriPiHeadRoute tripi_head_select_route(const TriPiFamilyPhaseCaps *caps,
     if (in->unproven_candidate_bound) reasons |= TRIPI_HEAD_REASON_UNPROVEN_BOUND;
     dec->reason_mask = reasons;
 
-    const bool needs_full_transform =
+    const bool needs_transform_or_ext =
         has_bias || has_pres || has_freq || has_custom_win ||
-        has_strict_msk || has_logprobs || has_full_norm ||
+        has_strict_msk || has_logprobs ||
         has_ext_samp || in->unproven_candidate_bound;
+    const bool needs_full_transform = needs_transform_or_ext || has_full_norm;
 
     /* ---- FLUNG (continuous-latent block diffusion: no per-token logits/selection point) ---- */
     if (caps->family == TRIPI_FAMILY_FLUNG) {
         bool has_any_constraint = (opts && opts->constraint_kind != TRIPI_CONSTRAINT_NONE);
         bool has_any_pen_win    = (opts && opts->penalty_window > 0);
-        if (needs_full_transform || has_rep || has_any_constraint || has_any_pen_win ||
+        if (needs_transform_or_ext || has_rep || has_any_constraint || has_any_pen_win ||
             !in->allow_native_special) {
             const char *pname = first_unsupported_param(gp, &cs, opts,
                                                         in->has_external_mask,
@@ -544,7 +545,10 @@ TriPiHeadRoute tripi_head_select_route(const TriPiFamilyPhaseCaps *caps,
 
     /* ---- PixelLM (native 257-way byte + EOS logits with RFC-3629 UTF-8 FSM) ---- */
     if (caps->family == TRIPI_FAMILY_PIXELLM) {
-        if (!needs_full_transform && !has_rep && in->allow_native_special) {
+        /* PixelLM native generate & 64-way batch step already normalize over all 257 classes
+         * (default top_k == 0, top_p > 0); only transforms/masks/logprobs/ext/repeat_penalty
+         * require exiting the native batch fast path to explicit 257-way logits. */
+        if (!needs_transform_or_ext && !has_rep && in->allow_native_special) {
             dec->route = TRIPI_HEAD_ROUTE_NATIVE_SPECIAL;
             return dec->route;
         }
