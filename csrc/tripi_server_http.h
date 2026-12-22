@@ -157,6 +157,16 @@ typedef struct {
     bool     has_model_hdr;
     bool     model_hdr_dup;
     bool     model_hdr_truncated;
+
+    /* Binary MKKV upload & Content-Type metadata (internal non-ABI, cleared in tripi_http_req_free). */
+    char     content_type[128];
+    bool     has_content_type;
+    bool     content_type_dup;
+    bool     content_type_truncated;
+    char     mkkv_handle_hdr[65];
+    bool     has_mkkv_handle_hdr;
+    bool     mkkv_handle_hdr_dup;
+    bool     mkkv_handle_hdr_truncated;
 } TriPiHttpReq;
 
 #define TRIPI_HTTP_REQ_HAS_MODEL_SELECTOR 1

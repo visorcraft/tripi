@@ -330,6 +330,9 @@ int tripi_base64_decode(
     int c = pad_c ? 0 : k_b64_lut[(unsigned char)b64[body_end + 2]];
     int d = pad_d ? 0 : k_b64_lut[(unsigned char)b64[body_end + 3]];
     if ((!pad_c && c < 0) || (!pad_d && d < 0)) { free(out); return -1; }
+    /* RFC 4648 §3.5: reject nonzero canonical padding bits. */
+    if (pad_c && (b & 0x0Fu) != 0) { free(out); return -1; }
+    if (!pad_c && pad_d && (c & 0x03u) != 0) { free(out); return -1; }
     uint32_t v = ((uint32_t)a << 18) | ((uint32_t)b << 12) | ((uint32_t)c << 6) | (uint32_t)d;
     out[o++] = (uint8_t)((v >> 16) & 0xFFu);
     if (!pad_c) out[o++] = (uint8_t)((v >> 8) & 0xFFu);

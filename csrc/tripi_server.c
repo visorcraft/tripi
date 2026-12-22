@@ -1138,6 +1138,7 @@ static void handle_health(ServerState *srv, TriPiHttpConn *conn) {
         ",\"effective_context_window\":%d,\"has_fused_topk\":%s,\"supports_assistant_prefill\":true"
         ",\"supports_mongrel_kv_v2\":%s"
         ",\"supports_mongrel_kv_page_cache\":%s"
+        ",\"supports_mkkv_binary_put\":%s"
         ",\"supports_mkkv_kv_min_pos\":%s"
         ",\"supports_mkkv_partial_inject\":%s"
         ",\"supports_mkkv_nonzero_offset\":%s"
@@ -1159,6 +1160,7 @@ static void handle_health(ServerState *srv, TriPiHttpConn *conn) {
         hs.primary_info.effective_context_window > 0 ? hs.primary_info.effective_context_window : hs.primary_info.tmax,
         hs.primary_info.has_fused_topk ? "true" : "false",
         (hs.primary_info.family == TRIPI_FAMILY_GEMMA4 && hs.primary_info.global_kv_ring > 0) ? "true" : "false",
+        hs.primary_supports_mkkv ? "true" : "false",
         hs.primary_supports_mkkv ? "true" : "false",
         hs.primary_supports_mkkv_kv_min_pos ? "true" : "false",
         hs.primary_supports_mkkv_kv_min_pos ? "true" : "false",
@@ -4978,66 +4980,112 @@ static void route_images_generations(TriPiHttpConn *conn, const TriPiHttpReq *re
 static void route_detect(TriPiHttpConn *conn, const TriPiHttpReq *req, void *ctx) {
     handle_detect((ServerState *)ctx, conn, req);
 }
+static bool content_type_is_octet_stream(const char *ct) {
+    static const char k_oct[] = "application/octet-stream";
+    const size_t n = sizeof(k_oct) - 1u;
+    if (!ct) return false;
+    while (*ct == ' ' || *ct == '\t') ct++;
+    if (strncasecmp(ct, k_oct, n) != 0) return false;
+    char end = ct[n];
+    return end == '\0' || end == ';' || end == ' ' || end == '\t';
+}
+
 static void handle_mkkv_page_put(ServerState *srv, TriPiHttpConn *conn, const TriPiHttpReq *req) {
-    TriPiJson *j = tripi_json_parse(req->body, req->body_len);
-    if (!j || j->type != TRIPI_JSON_OBJECT) {
-        tripi_json_free(j);
-        (void)send_http_error(conn, 400, "Bad Request", "invalid JSON body");
+    if (req->has_content_type && (req->content_type_dup || req->content_type_truncated)) {
+        (void)send_http_error(conn, 400, "Bad Request",
+                              "invalid, duplicate, or oversized Content-Type header");
         return;
     }
+    bool is_binary = req->has_content_type && content_type_is_octet_stream(req->content_type);
+    TriPiJson *j = NULL;
     const char *req_model = NULL;
     size_t req_model_len = 0u;
-    const TriPiJson *jm = tripi_json_get(j, "model");
-    if (jm && jm->type != TRIPI_JSON_NULL) {
-        if (!json_str_clean(jm, &req_model, &req_model_len)) {
-            tripi_json_free(j);
-            (void)send_http_error_param(conn, 400, "Bad Request", "model",
-                                        "model must be a string without embedded NUL bytes");
-            return;
-        }
-    }
     const char *handle = "";
-    size_t handle_len = 0;
-    const TriPiJson *jph = tripi_json_get(j, "page_handle");
-    if (jph && jph->type != TRIPI_JSON_NULL && !json_str_clean(jph, &handle, &handle_len)) {
-        tripi_json_free(j);
-        (void)send_http_error_param(conn, 400, "Bad Request", "page_handle",
-                                    "page_handle must be a string without embedded NUL bytes");
-        return;
-    }
+    size_t handle_len = 0u;
     const char *tenant_js = "";
-    size_t tenant_js_len = 0;
-    const TriPiJson *jten = tripi_json_get(j, "tenant_id");
-    if (jten && jten->type != TRIPI_JSON_NULL && !json_str_clean(jten, &tenant_js, &tenant_js_len)) {
-        tripi_json_free(j);
-        (void)send_http_error_param(conn, 400, "Bad Request", "tenant_id",
-                                    "tenant_id must be a string without embedded NUL bytes");
-        return;
-    }
-    const TriPiJson *jmkkv = tripi_json_get(j, "mongrel_kv_v2_b64");
-    if (handle_len > 0 && !tripi_mkkv_cache_handle_valid(handle)) {
-        tripi_json_free(j);
-        (void)send_http_error_param(conn, 400, "Bad Request", "page_handle",
-                                    "page_handle must be 1..64 ASCII [A-Za-z0-9._:-]");
-        return;
-    }
-    if (!jmkkv || jmkkv->type != TRIPI_JSON_STRING || !jmkkv->v.str.s || jmkkv->v.str.len == 0) {
-        tripi_json_free(j);
-        (void)send_http_error_param(conn, 400, "Bad Request", "mongrel_kv_v2_b64",
-                                    "mongrel_kv_v2_b64 must be a non-empty base64 string");
-        return;
-    }
-
-    /* R4: Parse optional client metadata (doc_id, doc_rev, compatible_prefix_sha256);
-     * strictly rejects client attempts to forge provenance_trust or ctx_compat_sha256. */
+    size_t tenant_js_len = 0u;
     TriPiMkkvPutMeta put_meta;
     tripi_mkkv_put_meta_init(&put_meta);
-    char meta_err[256] = {0};
-    if (tripi_mkkv_cache_parse_put_meta_jobj(j, &put_meta, meta_err, sizeof(meta_err)) != 0) {
-        tripi_json_free(j);
-        (void)send_http_error(conn, 400, "Bad Request",
-                              meta_err[0] ? meta_err : "invalid MKKV provenance metadata");
-        return;
+    uint8_t *owned_blob = NULL;
+    const uint8_t *blob = NULL;
+    size_t blen = 0u;
+
+    if (is_binary) {
+        if (req->model_hdr_dup || req->model_hdr_truncated) {
+            (void)send_http_error_param(conn, 400, "Bad Request", "model",
+                                        "invalid, duplicate, or oversized X-TriPi-Model header");
+            return;
+        }
+        if (req->mkkv_handle_hdr_dup || req->mkkv_handle_hdr_truncated) {
+            (void)send_http_error_param(conn, 400, "Bad Request", "page_handle",
+                                        "invalid, duplicate, or oversized X-TriPi-Mkkv-Handle header");
+            return;
+        }
+        if (!req->body || req->body_len == 0u) {
+            (void)send_http_error(conn, 400, "Bad Request", "empty binary MKKV payload");
+            return;
+        }
+        req_model = req->has_model_hdr ? req->model_hdr : NULL;
+        handle = req->has_mkkv_handle_hdr ? req->mkkv_handle_hdr : "";
+        handle_len = strlen(handle);
+        if (handle_len > 0 && !tripi_mkkv_cache_handle_valid(handle)) {
+            (void)send_http_error_param(conn, 400, "Bad Request", "page_handle",
+                                        "page_handle must be 1..64 ASCII [A-Za-z0-9._:-]");
+            return;
+        }
+    } else {
+        j = tripi_json_parse(req->body, req->body_len);
+        if (!j || j->type != TRIPI_JSON_OBJECT) {
+            tripi_json_free(j);
+            (void)send_http_error(conn, 400, "Bad Request", "invalid JSON body");
+            return;
+        }
+        const TriPiJson *jm = tripi_json_get(j, "model");
+        if (jm && jm->type != TRIPI_JSON_NULL) {
+            if (!json_str_clean(jm, &req_model, &req_model_len)) {
+                tripi_json_free(j);
+                (void)send_http_error_param(conn, 400, "Bad Request", "model",
+                                            "model must be a string without embedded NUL bytes");
+                return;
+            }
+        }
+        const TriPiJson *jph = tripi_json_get(j, "page_handle");
+        if (jph && jph->type != TRIPI_JSON_NULL && !json_str_clean(jph, &handle, &handle_len)) {
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "page_handle",
+                                        "page_handle must be a string without embedded NUL bytes");
+            return;
+        }
+        const TriPiJson *jten = tripi_json_get(j, "tenant_id");
+        if (jten && jten->type != TRIPI_JSON_NULL && !json_str_clean(jten, &tenant_js, &tenant_js_len)) {
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "tenant_id",
+                                        "tenant_id must be a string without embedded NUL bytes");
+            return;
+        }
+        const TriPiJson *jmkkv = tripi_json_get(j, "mongrel_kv_v2_b64");
+        if (handle_len > 0 && !tripi_mkkv_cache_handle_valid(handle)) {
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "page_handle",
+                                        "page_handle must be 1..64 ASCII [A-Za-z0-9._:-]");
+            return;
+        }
+        if (!jmkkv || jmkkv->type != TRIPI_JSON_STRING || !jmkkv->v.str.s || jmkkv->v.str.len == 0) {
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "mongrel_kv_v2_b64",
+                                        "mongrel_kv_v2_b64 must be a non-empty base64 string");
+            return;
+        }
+
+        /* R4: Parse optional client metadata (doc_id, doc_rev, compatible_prefix_sha256);
+         * strictly rejects client attempts to forge provenance_trust or ctx_compat_sha256. */
+        char meta_err[256] = {0};
+        if (tripi_mkkv_cache_parse_put_meta_jobj(j, &put_meta, meta_err, sizeof(meta_err)) != 0) {
+            tripi_json_free(j);
+            (void)send_http_error(conn, 400, "Bad Request",
+                                  meta_err[0] ? meta_err : "invalid MKKV provenance metadata");
+            return;
+        }
     }
 
     char eff_tenant[64];
@@ -5077,24 +5125,30 @@ static void handle_mkkv_page_put(ServerState *srv, TriPiHttpConn *conn, const Tr
         return;
     }
 
-    uint8_t *blob = NULL;
-    size_t blen = 0;
-    if (tripi_base64_decode(jmkkv->v.str.s, jmkkv->v.str.len, &blob, &blen) != 0) {
-        free(blob);
-        (void)tripi_server_models_release_lease(srv->models, &mlease);
-        tripi_json_free(j);
-        (void)send_http_error_param(conn, 400, "Bad Request", "mongrel_kv_v2_b64",
-                                    "invalid base64 payload");
-        return;
+    if (is_binary) {
+        blob = (const uint8_t *)req->body;
+        blen = req->body_len;
+    } else {
+        const TriPiJson *jmkkv = tripi_json_get(j, "mongrel_kv_v2_b64");
+        if (tripi_base64_decode(jmkkv->v.str.s, jmkkv->v.str.len, &owned_blob, &blen) != 0) {
+            free(owned_blob);
+            (void)tripi_server_models_release_lease(srv->models, &mlease);
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "mongrel_kv_v2_b64",
+                                        "invalid base64 payload");
+            return;
+        }
+        blob = owned_blob;
     }
     TriPiMkkvParsed mp;
     char merr[256] = {0};
     if (tripi_mkkv_parse(blob, blen, &mp, merr, sizeof(merr)) != 0 ||
         tripi_mkkv_validate_numeric(&mp, merr, sizeof(merr)) != 0) {
-        free(blob);
+        free(owned_blob);
         (void)tripi_server_models_release_lease(srv->models, &mlease);
         tripi_json_free(j);
-        (void)send_http_error_param(conn, 400, "Bad Request", "mongrel_kv_v2_b64",
+        (void)send_http_error_param(conn, 400, "Bad Request",
+                                    is_binary ? "body" : "mongrel_kv_v2_b64",
                                     merr[0] ? merr : "invalid MKKV v1/v2 payload");
         return;
     }
@@ -5108,7 +5162,7 @@ static void handle_mkkv_page_put(ServerState *srv, TriPiHttpConn *conn, const Tr
     }
     bool has_local = tripi_mkkv_scope_has_local(mp.scope_id);
     int prc = tripi_mkkv_cache_put_ex(rt->mkkv_cache, eff_tenant, eff_handle, blob, blen, &put_meta);
-    free(blob);
+    free(owned_blob);
     if (prc == TRIPI_MKKV_CACHE_ERR_CONFLICT) {
         (void)tripi_server_models_release_lease(srv->models, &mlease);
         tripi_json_free(j);

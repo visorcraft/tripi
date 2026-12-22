@@ -2612,6 +2612,88 @@ static void test_idle_eviction_and_fd_ownership_races(void) {
     printf("ok (10) capacity-pressure idle eviction, FD-ownership verification & TSan FD-reuse race stress\n");
 }
 
+static void test_binary_mkkv_headers_and_body(void) {
+    /* (a) Valid binary octet-stream POST with embedded NUL bytes + X-TriPi-Mkkv-Handle */
+    {
+        const uint8_t bin[] = { 'M', 'K', 'K', 'V', 0x02, 0x00, 0x00, 0xFF, 0x42, 0x00 };
+        char hdr[256];
+        int hl = snprintf(
+            hdr, sizeof(hdr),
+            "POST /v1/mkkv/pages HTTP/1.1\r\n"
+            "Host: 127.0.0.1:8080\r\n"
+            "Content-Type: application/octet-stream\r\n"
+            "X-TriPi-Mkkv-Handle: mkkv_0123456789abcdef0123456789abcdef\r\n"
+            "Content-Length: %zu\r\n\r\n",
+            sizeof(bin));
+        CHECK(hl > 0, "hdr snprintf");
+        uint8_t raw[512];
+        memcpy(raw, hdr, (size_t)hl);
+        memcpy(raw + hl, bin, sizeof(bin));
+        TriPiHttpParser p;
+        size_t cons = 0;
+        TriPiHttpParseResult pr = parse_with_chunk_size(raw, (size_t)hl + sizeof(bin), 7u, 8192u, 1024u, &p, &cons);
+        CHECK(pr == TRIPI_HTTP_PARSE_COMPLETE, "binary mkkv parse complete");
+        CHECK(p.req.has_content_type && !p.req.content_type_dup && !p.req.content_type_truncated, "ct valid");
+        CHECK(strcmp(p.req.content_type, "application/octet-stream") == 0, "ct exact");
+        CHECK(p.req.has_mkkv_handle_hdr && !p.req.mkkv_handle_hdr_dup && !p.req.mkkv_handle_hdr_truncated, "handle valid");
+        CHECK(strcmp(p.req.mkkv_handle_hdr, "mkkv_0123456789abcdef0123456789abcdef") == 0, "handle exact");
+        CHECK(p.req.body_len == sizeof(bin) && memcmp(p.req.body, bin, sizeof(bin)) == 0, "binary body exact with NULs");
+        tripi_http_req_free(&p.req);
+        CHECK(!p.req.has_content_type && p.req.content_type[0] == '\0', "ct cleared on free");
+        CHECK(!p.req.has_mkkv_handle_hdr && p.req.mkkv_handle_hdr[0] == '\0', "handle cleared on free");
+        tripi_http_parser_free(&p);
+    }
+
+    /* (b) Duplicate Content-Type / X-TriPi-Mkkv-Handle flagged */
+    {
+        const char *dup_req =
+            "POST /v1/mkkv/pages HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "Content-Type: application/octet-stream\r\n"
+            "Content-Type: application/json\r\n"
+            "X-TriPi-Mkkv-Handle: h1\r\n"
+            "X-TriPi-Mkkv-Handle: h2\r\n"
+            "Content-Length: 1\r\n\r\nX";
+        TriPiHttpParser p;
+        size_t cons = 0;
+        CHECK(parse_with_chunk_size((const uint8_t *)dup_req, strlen(dup_req), 64u, 8192u, 1024u, &p, &cons) == TRIPI_HTTP_PARSE_COMPLETE, "dup req parsed");
+        CHECK(p.req.content_type_dup && p.req.mkkv_handle_hdr_dup, "dup flags set");
+        tripi_http_parser_free(&p);
+    }
+
+    /* (c) Oversized handle header flagged truncated */
+    {
+        char big_h[96];
+        memset(big_h, 'a', 80);
+        big_h[80] = '\0';
+        char req_buf[256];
+        snprintf(req_buf, sizeof(req_buf),
+                 "POST /v1/mkkv/pages HTTP/1.1\r\nHost: 127.0.0.1\r\nX-TriPi-Mkkv-Handle: %s\r\nContent-Length: 1\r\n\r\nX",
+                 big_h);
+        TriPiHttpParser p;
+        size_t cons = 0;
+        CHECK(parse_with_chunk_size((const uint8_t *)req_buf, strlen(req_buf), 64u, 8192u, 1024u, &p, &cons) == TRIPI_HTTP_PARSE_COMPLETE, "trunc req parsed");
+        CHECK(p.req.mkkv_handle_hdr_truncated, "handle truncated flag set");
+        tripi_http_parser_free(&p);
+    }
+
+    /* (d) Forbidden trailer X-TriPi-Mkkv-Handle rejected */
+    {
+        const char *bad_tr =
+            "POST /v1/mkkv/pages HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "Transfer-Encoding: chunked\r\n\r\n"
+            "1\r\nX\r\n0\r\n"
+            "X-TriPi-Mkkv-Handle: smuggle\r\n\r\n";
+        TriPiHttpParser p;
+        size_t cons = 0;
+        CHECK(parse_with_chunk_size((const uint8_t *)bad_tr, strlen(bad_tr), 64u, 8192u, 1024u, &p, &cons) == TRIPI_HTTP_PARSE_ERROR, "trailer handle rejected");
+        tripi_http_parser_free(&p);
+    }
+
+    printf("ok (11) binary MKKV Content-Type, X-TriPi-Mkkv-Handle, dup/trunc & forbidden trailer\n");
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     test_pure_validators_and_logs();
@@ -2624,6 +2706,7 @@ int main(void) {
     test_persistent_1000_isolation_and_pipelining();
     test_keepalive_off_vs_on_drain_and_streams();
     test_idle_eviction_and_fd_ownership_races();
-    printf("ALL PASS (test_http_framing_unit: 10 groups)\n");
+    test_binary_mkkv_headers_and_body();
+    printf("ALL PASS (test_http_framing_unit: 11 groups)\n");
     return 0;
 }

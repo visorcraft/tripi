@@ -199,6 +199,7 @@ static bool is_forbidden_trailer_name(const char *name, size_t len) {
         { "transfer-encoding",             17u },
         { "x-tripi-tenant",                14u },
         { "x-tripi-model",                 13u },
+        { "x-tripi-mkkv-handle",           19u },
         { "x-tenant-id",                   11u },
         { "connection",                    10u },
         { "keep-alive",                    10u },
@@ -308,6 +309,14 @@ void tripi_http_req_free(TriPiHttpReq *req) {
     req->has_model_hdr       = false;
     req->model_hdr_dup       = false;
     req->model_hdr_truncated = false;
+    req->content_type[0]          = '\0';
+    req->has_content_type         = false;
+    req->content_type_dup         = false;
+    req->content_type_truncated   = false;
+    req->mkkv_handle_hdr[0]       = '\0';
+    req->has_mkkv_handle_hdr      = false;
+    req->mkkv_handle_hdr_dup      = false;
+    req->mkkv_handle_hdr_truncated = false;
 }
 
 void tripi_http_limits_default(TriPiHttpLimits *lim) {
@@ -1039,6 +1048,30 @@ static TriPiHttpParseResult parse_header_line(TriPiHttpParser *p) {
             } else {
                 memcpy(p->req.model_hdr, val, vlen);
                 p->req.model_hdr[vlen] = '\0';
+            }
+        }
+    } else if (colon == 12u && strncaseeq(s, "Content-Type", 12u)) {
+        if (p->req.has_content_type) {
+            p->req.content_type_dup = true;
+        } else {
+            p->req.has_content_type = true;
+            if (vlen == 0u || vlen >= sizeof(p->req.content_type)) {
+                p->req.content_type_truncated = true;
+            } else {
+                memcpy(p->req.content_type, val, vlen);
+                p->req.content_type[vlen] = '\0';
+            }
+        }
+    } else if (colon == 19u && strncaseeq(s, "X-TriPi-Mkkv-Handle", 19u)) {
+        if (p->req.has_mkkv_handle_hdr) {
+            p->req.mkkv_handle_hdr_dup = true;
+        } else {
+            p->req.has_mkkv_handle_hdr = true;
+            if (vlen == 0u || vlen >= sizeof(p->req.mkkv_handle_hdr)) {
+                p->req.mkkv_handle_hdr_truncated = true;
+            } else {
+                memcpy(p->req.mkkv_handle_hdr, val, vlen);
+                p->req.mkkv_handle_hdr[vlen] = '\0';
             }
         }
     } else if (colon == 12u && strncaseeq(s, "X-Request-ID", 12u)) {
