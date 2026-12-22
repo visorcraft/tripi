@@ -817,7 +817,10 @@ void tripi_fanout_cancel_all(TriPiFanoutManager *mgr, const char *reason) {
     if (first && !mgr->cancel_reason[0]) {
         snprintf(mgr->cancel_reason, sizeof(mgr->cancel_reason), "%s", r);
     }
-    for (int i = 0; i < mgr->n_slots; i++) {
+    int n_slots = mgr->n_slots;
+    if (n_slots < 0) n_slots = 0;
+    if (n_slots > TRIPI_FANOUT_HARD_MAX_BEST_OF) n_slots = TRIPI_FANOUT_HARD_MAX_BEST_OF;
+    for (int i = 0; i < n_slots; i++) {
         if (mgr->slots[i].admitted && mgr->slots[i].exec_handle) {
             handles[n_h++] = mgr->slots[i].exec_handle;
         }
@@ -886,6 +889,11 @@ int tripi_fanout_run_stream(TriPiFanoutManager *mgr,
                             TriPiFanoutUsage *out_usage) {
     if (out_usage) memset(out_usage, 0, sizeof(*out_usage));
     if (!mgr || !mgr->spec.stream || mgr->spec.best_of != mgr->spec.n) {
+        return -1;
+    }
+    if (mgr->spec.n <= 0 || mgr->spec.n > TRIPI_FANOUT_HARD_MAX_N ||
+        mgr->n_slots <= 0 || mgr->n_slots > TRIPI_FANOUT_HARD_MAX_BEST_OF ||
+        mgr->spec.n > mgr->n_slots) {
         return -1;
     }
 
@@ -1119,6 +1127,11 @@ int tripi_fanout_run_buffered(TriPiFanoutManager *mgr,
                               TriPiFanoutResult *out_result) {
     if (out_result) memset(out_result, 0, sizeof(*out_result));
     if (!mgr || !out_result || mgr->spec.stream) return -1;
+    if (mgr->spec.n <= 0 || mgr->spec.n > TRIPI_FANOUT_HARD_MAX_N ||
+        mgr->n_slots <= 0 || mgr->n_slots > TRIPI_FANOUT_HARD_MAX_BEST_OF ||
+        mgr->spec.n > mgr->n_slots) {
+        return -1;
+    }
 
     /* Monitor disconnect/shutdown while all K = best_of candidates run to completion */
     if (client_fd >= 0 || stop_efd >= 0) {
@@ -1280,22 +1293,33 @@ int tripi_fanout_run_buffered(TriPiFanoutManager *mgr,
                               prompt_toks > 0 ? (uint64_t)prompt_toks : 0ULL,
                               billed_comp > 0 ? (uint64_t)billed_comp : 0ULL);
 
+    const int n_winners = mgr->spec.n;
+    const int n_slots   = mgr->n_slots;
+    if (n_winners <= 0 || n_winners > TRIPI_FANOUT_HARD_MAX_N ||
+        n_slots <= 0 || n_slots > TRIPI_FANOUT_HARD_MAX_BEST_OF ||
+        n_winners > n_slots) {
+        for (int i = 0; i < TRIPI_FANOUT_HARD_MAX_BEST_OF; i++) {
+            fanout_choice_result_free_fields(&all_cands[i]);
+        }
+        return -1;
+    }
+
     /* Determine winning indices: rank iff best_of > n, else preserve stable 0..n-1 */
     uint32_t winners_idx[TRIPI_FANOUT_HARD_MAX_N];
-    if (mgr->spec.best_of > mgr->spec.n) {
-        if (tripi_fanout_rank_candidates(rank_in, mgr->n_slots, mgr->spec.n,
+    if (mgr->spec.best_of > n_winners) {
+        if (tripi_fanout_rank_candidates(rank_in, n_slots, n_winners,
                                          winners_idx, NULL) != 0) {
-            for (int i = 0; i < mgr->n_slots; i++) fanout_choice_result_free_fields(&all_cands[i]);
+            for (int i = 0; i < n_slots; i++) fanout_choice_result_free_fields(&all_cands[i]);
             return -1;
         }
     } else {
-        for (int i = 0; i < mgr->spec.n; i++) winners_idx[i] = (uint32_t)i;
+        for (int i = 0; i < n_winners; i++) winners_idx[i] = (uint32_t)i;
     }
 
     TriPiFanoutChoiceResult *winners = (TriPiFanoutChoiceResult *)calloc(
-        (size_t)mgr->spec.n, sizeof(TriPiFanoutChoiceResult));
+        (size_t)n_winners, sizeof(TriPiFanoutChoiceResult));
     if (!winners) {
-        for (int i = 0; i < mgr->n_slots; i++) fanout_choice_result_free_fields(&all_cands[i]);
+        for (int i = 0; i < n_slots; i++) fanout_choice_result_free_fields(&all_cands[i]);
         return -1;
     }
 
@@ -1303,8 +1327,16 @@ int tripi_fanout_run_buffered(TriPiFanoutManager *mgr,
     memset(chosen, 0, sizeof(chosen));
     int64_t winner_comp_sum = 0;
     bool winners_ok = true;
-    for (int w = 0; w < mgr->spec.n; w++) {
+    for (int w = 0; w < n_winners; w++) {
         uint32_t oi = winners_idx[w];
+        if (oi >= (uint32_t)n_slots || chosen[oi]) {
+            for (int k = 0; k < w; k++) fanout_choice_result_free_fields(&winners[k]);
+            free(winners);
+            for (int i = 0; i < n_slots; i++) {
+                if (!chosen[i]) fanout_choice_result_free_fields(&all_cands[i]);
+            }
+            return -1;
+        }
         chosen[oi]              = true;
         winners[w]              = all_cands[oi];
         winners[w].output_index = (uint32_t)w;
@@ -1314,22 +1346,22 @@ int tripi_fanout_run_buffered(TriPiFanoutManager *mgr,
         if (wt > 0) winner_comp_sum += (int64_t)wt;
     }
     /* Free non-winning candidate buffers cleanly */
-    for (int i = 0; i < mgr->n_slots; i++) {
+    for (int i = 0; i < n_slots; i++) {
         if (!chosen[i]) {
             fanout_choice_result_free_fields(&all_cands[i]);
         }
     }
 
-    out_result->n_winners                      = mgr->spec.n;
-    out_result->n_candidates                   = mgr->n_slots;
+    out_result->n_winners                      = n_winners;
+    out_result->n_candidates                   = n_slots;
     out_result->winners                        = winners;
     out_result->usage.prompt_tokens            = prompt_toks;
     out_result->usage.cached_tokens            = max_cached;
     out_result->usage.completion_tokens        = billed_comp;
     out_result->usage.total_tokens             = prompt_toks + billed_comp;
     out_result->usage.winner_completion_tokens = (winner_comp_sum > INT32_MAX) ? INT32_MAX : (int32_t)winner_comp_sum;
-    out_result->usage.candidates_generated     = mgr->n_slots;
-    out_result->usage.winners_returned         = mgr->spec.n;
+    out_result->usage.candidates_generated     = n_slots;
+    out_result->usage.winners_returned         = n_winners;
     out_result->any_cancelled                  = any_canc;
     out_result->any_timed_out                  = any_to;
     out_result->all_ok                         = all_ok;
@@ -1341,8 +1373,12 @@ void tripi_fanout_destroy(TriPiFanoutManager *mgr) {
     if (!mgr) return;
 
     /* Cancel any still-running children before waiting & releasing */
+    int n_slots = mgr->n_slots;
+    if (n_slots < 0) n_slots = 0;
+    if (n_slots > TRIPI_FANOUT_HARD_MAX_BEST_OF) n_slots = TRIPI_FANOUT_HARD_MAX_BEST_OF;
+
     bool any_live = false;
-    for (int i = 0; i < mgr->n_slots; i++) {
+    for (int i = 0; i < n_slots; i++) {
         FanoutSlot *sl = &mgr->slots[i];
         if (sl->admitted && sl->exec_handle && !sl->finished) {
             any_live = true;
@@ -1353,7 +1389,7 @@ void tripi_fanout_destroy(TriPiFanoutManager *mgr) {
         tripi_fanout_cancel_all(mgr, "destroy");
     }
 
-    for (int i = 0; i < mgr->n_slots; i++) {
+    for (int i = 0; i < n_slots; i++) {
         FanoutSlot *sl = &mgr->slots[i];
         if (sl->admitted && sl->exec_handle) {
             if (!sl->finished && mgr->exec_ops.wait_done) {

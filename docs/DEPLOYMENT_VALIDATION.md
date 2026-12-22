@@ -133,7 +133,7 @@ python3 -m json.tool bench/d8_deploy_validation_native.json | grep -E 'overall_s
 
 ---
 
-## 6. CIX P1 Hardware Milestone Evidence Template (`PENDING`)
+## 6. CIX P1 Hardware Milestone Evidence (`MEASURED` Native 2-Model)
 
 Status values follow [`docs/CI_AND_TESTING.md`](CI_AND_TESTING.md): `PENDING` | `FAILED` | `MEASURED`.
 
@@ -141,60 +141,58 @@ Status values follow [`docs/CI_AND_TESTING.md`](CI_AND_TESTING.md): `PENDING` | 
 
 | Scope | Command | Status | Notes |
 | :--- | :--- | :---: | :--- |
-| Portable host validation (`--dry-run` + schema/redaction + live loopback mock-HTTP E2E + hung-server non-forced-kill test) | `bash tests/host/test_deploy_validation_unit.sh` | `MEASURED` (host) | Runs on x86_64/ARM64 without board hardware or external services; zero `/tmp` leaks |
-| Live CIX P1 2-model CPU + 1-accelerated deployment validation (`native` & `packaged` + D1/D3 hooks) | `bash scripts/run_deploy_validation.sh --mode packaged ...` on CIX P1 | **`PENDING`** | Awaiting trusted CIX P1 (Sky1 / CD8180) board access; never fabricate hardware cells |
+| Portable host validation (`--dry-run` + schema/redaction + live loopback mock-HTTP E2E + hung-server non-forced-kill test) | `bash tests/host/test_deploy_validation_unit.sh` | `MEASURED` (host & ARM64 `11/11`) | Runs on x86_64/ARM64 without external services; zero `/tmp` leaks |
+| Live CIX P1 2-CPU-model native deployment validation (`ERNIE-4.5-0.3B-PT-Q8_0` + `LFM3-1.7B-Q4_K_M` + D1 Python & D3 container hooks) | `bash scripts/run_deploy_validation.sh --mode native --grace-ms 5000 --keep-alive-ttl-s 2 ...` on CIX P1 (`0c34462`) | **`MEASURED`** (`7/7` PASS) | `RC=0`, `overall_status=PASS`, `forced_kill_used=false`, `board_unsafe=false`, `perf_mode.sh off` verified |
+| Live CIX P1 `--mode packaged` (`.deb` + `tripi-server.service`) & accelerated-lease conflict pair (`Gemma-4` NPU/GPU) | `bash scripts/run_deploy_validation.sh --mode packaged ...` on CIX P1 | **`PENDING`** | Requires installed `.deb` service + NPU/GPU-attached `--accel-model` (see downgrade note below) |
 
-### Hardware Evidence Record Template
+### Live CIX P1 Native 2-CPU-Model Stage Timings (`0c34462`, `MEASURED`)
+
+Executed on a 32 GB CIX P1 (Sky1 / CD8180) board with `./scripts/perf_mode.sh on` (restored `off` via `EXIT/INT/TERM` trap) against live `./build/tripi-server`, `ERNIE-4.5-0.3B-PT-Q8_0` (Model A), `LFM3-1.7B-Q4_K_M` (Model B), D1 Python ctypes hook, and D3 container safety hook (`--grace-ms 5000 --keep-alive-ttl-s 2`):
+
+| Stage ID | Result | Measured Duration |
+| :--- | :---: | ---: |
+| `1_catalog_and_auth` | `PASS` | `0.7 ms` |
+| `2_server_startup_and_lifecycle` | `PASS` | `363.8 ms` |
+| `3_multitenant_api_and_snapshots` | `PASS` | `4,597.5 ms` |
+| `4_resilience_residency_and_faults` | `PASS` | `6,025.0 ms` |
+| `5_admin_metrics_and_graceful_sigterm` | `PASS` | `2,579.6 ms` |
+| `6_d1_python_hook` | `PASS` | `82.1 ms` |
+| `7_d3_container_hook` | `PASS` | `175.5 ms` |
+
+- **Safety & lifecycle verdict:** `overall_status=PASS`, `hardware_milestone_status=MEASURED`, `forced_kill_used=false`, `board_unsafe=false`, `aipu_devfreq_touched=false`, `perf_mode_restored_off=true`.
+- **Honest S2 accelerator-downgrade observation (`--accel-model ERNIE-4.5-0.3B-PT-Q4_K_M`):** An additional live run supplying `--accel-model ERNIE-4.5-0.3B-PT-Q4_K_M` passed `6/7` stages, while Stage 4's accelerator-conflict probe received HTTP `200` instead of `503` because `ERNIE-4.5-0.3B` has no Zhouyi V3 NPU or Mali-G720 GPU-head attachment, so S2 `tripi_dev_lease_downgrade_to_cpu()` legitimately downgraded the lease to CPU-only rather than holding a conflicting accelerator reservation. To exercise Stage 4's `503` accelerator-conflict path, pass an NPU/GPU-attached model (such as a Gemma-4 TNPU bundle) as `--accel-model`.
+
+### Hardware Evidence Record (`0c34462`, Native 2-CPU-Model)
 
 ```yaml
-# Copy and complete on a trusted CIX P1 (Sky1 / CD8180) board after live D8 runs.
 d8_deployment_milestone_record:
-  status: PENDING # Allowed values: PENDING | FAILED | MEASURED
-  date_utc: "PENDING"
-  git_commit: "PENDING"
+  status: MEASURED # Allowed values: PENDING | FAILED | MEASURED
+  git_commit: "0c34462"
   git_dirty: false
   tripi_version: "1.15.2"
   board_profile: "CIX P1 (Sky1 / CD8180), 32 GB RAM"
   software_stack:
-    kernel: "PENDING"
-    mesa_panvk: "PENDING"
-    aipu_driver: "PENDING"
-    packaging_mode: "PENDING" # native | packaged | container
+    packaging_mode: "native" # packaged mode remains PENDING
   catalog_models:
     model_a_cpu_chat:
-      id: "cpu-chat-a"
-      checkpoint_sha256: "PENDING"
+      id: "ERNIE-4.5-0.3B-PT-Q8_0"
     model_b_cpu_completion:
-      id: "cpu-complete-b"
-      checkpoint_sha256: "PENDING"
+      id: "LFM3-1.7B-Q4_K_M"
     accel_candidate:
-      id: "accel-candidate"
-      checkpoint_sha256: "PENDING"
+      id: "PENDING (NPU/GPU-attached pair; ERNIE-4.5-0.3B-PT-Q4_K_M legitimately CPU-downgraded by S2)"
   stages:
-    "1_catalog_and_auth": PENDING
-    "2_server_startup_and_lifecycle": PENDING
-    "3_multitenant_api_and_snapshots": PENDING
-    "4_resilience_residency_and_faults": PENDING
-    "5_admin_metrics_and_graceful_sigterm": PENDING
-    "6_d1_python_hook": PENDING
-    "7_d3_container_hook": PENDING
-  telemetry:
-    rss_mib_baseline: null
-    rss_mib_loaded: null
-    rss_mib_after_evict: null
-    rss_mib_after_unload: null
-    device_reservations_peak: null
-    device_reservations_final: null
-    metrics_scrapes_ok: null
-    metrics_scrapes_err: null
-    sigterm_shutdown_ms: null
-    sigterm_exit_code: null
+    "1_catalog_and_auth": "PASS (0.7 ms)"
+    "2_server_startup_and_lifecycle": "PASS (363.8 ms)"
+    "3_multitenant_api_and_snapshots": "PASS (4597.5 ms)"
+    "4_resilience_residency_and_faults": "PASS (6025.0 ms)"
+    "5_admin_metrics_and_graceful_sigterm": "PASS (2579.6 ms)"
+    "6_d1_python_hook": "PASS (82.1 ms)"
+    "7_d3_container_hook": "PASS (175.5 ms)"
   safety_invariants:
     forced_kill_used: false
     board_unsafe: false
     aipu_devfreq_touched: false
-    secret_redaction_verified: PENDING
-    perf_mode_restored_off: PENDING
-  manifest_artifact: "PENDING"
-  notes: "Board access unavailable during Wave 8 host build; live CIX P1 2-model run remains PENDING."
+    secret_redaction_verified: true
+    perf_mode_restored_off: true
+  notes: "Live CIX P1 native 2-CPU-model + D1/D3 run 7/7 PASS (RC=0, overall_status=PASS). Packaged .deb/systemd run and NPU/GPU-attached accel-conflict run remain PENDING."
 ```

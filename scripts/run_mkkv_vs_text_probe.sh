@@ -777,6 +777,7 @@ if dry_run:
             "sigkill_forbidden": True,
             "perf_mode_trap": "EXIT INT TERM -> ./scripts/perf_mode.sh off",
             "aipu_devfreq_writes": False,
+            "npu_capture_before_server_launch": True,
         },
         "pass": bool(gate_logic_ok and all_approx_separated and all_exact_valid and len(skipped_plan) > 0),
     }
@@ -977,14 +978,22 @@ def summarize_samples(vals):
 
 
 srv_proc = None
+srv_stderr_file = None
+srv_stderr_path = None
 tmp_dir = tempfile.mkdtemp(prefix="tripi_r5_probe_")
 live_errors = []
 exact_results = []
 approx_results = []
 control_runs = []
 live_skipped = list(skipped_plan)
+precaptured = {}
+precaptured_errors = {}
 
 try:
+    workload = build_predeclared_workload_strata(qa_samples)
+    strata = workload["strata"]
+    st0 = strata[0]
+
     base_url = server_url.rstrip("/")
     if not base_url:
         if not (os.path.isfile(server_bin) and os.access(server_bin, os.X_OK)):
@@ -993,6 +1002,47 @@ try:
             raise RuntimeError("live mode requires --model <gemma4.gguf> or --server-url <url>")
         if not npu_cache or not os.path.isdir(npu_cache):
             raise RuntimeError("live mode requires --npu-cache <tnpu_dir> for Gemma-4")
+
+        # Phase 1 (before tripi-server launch): pre-capture all planned MKKV blobs while
+        # /dev/aipu CMA is completely free so tripi-capture-mkkv and tripi-server never
+        # contend for Zhouyi V3 NPU SLOT_ALLOC simultaneously.
+        pre_exact_plan, pre_approx_plan, _ = build_sweep_plan(active_geom)
+        pre_cells = pre_exact_plan + pre_approx_plan
+        if pre_cells:
+            sys.stderr.write(
+                f"[r5-probe] pre-capturing {len(pre_cells)} planned cell(s) before launching "
+                f"tripi-server so /dev/aipu CMA stays uncontended\n"
+            )
+            for cell in pre_cells:
+                if board_unsafe:
+                    break
+                cap_key = (cell["scope_id"], cell["quant_v2_id"], cell["n_tokens"])
+                if cap_key in precaptured or cap_key in precaptured_errors:
+                    continue
+                blob_path = os.path.join(
+                    tmp_dir,
+                    f"precapture_s{cell['scope_id']}_q{cell['quant_v2_id']}_n{cell['n_tokens']}.mkkv",
+                )
+                try:
+                    blob, cap_toks, rendered_toks, capture_ms = capture_mkkv_page(
+                        cell["scope_id"], cell["quant_v2_id"], cell["n_tokens"],
+                        st0["evidence_fact"], blob_path,
+                    )
+                    precaptured[cap_key] = {
+                        "blob_path": blob_path,
+                        "blob_bytes": len(blob),
+                        "cap_toks": cap_toks,
+                        "rendered_toks": rendered_toks,
+                        "capture_ms": capture_ms,
+                    }
+                    del blob
+                except Exception as cap_exc:
+                    precaptured_errors[cap_key] = str(cap_exc)
+
+        if board_unsafe:
+            raise RuntimeError("board_unsafe set during MKKV pre-capture; refusing to launch tripi-server")
+
+        # Phase 2: all capture helpers have exited and released /dev/aipu; now launch tripi-server.
         eff_recall = recall_dir or os.path.join(tmp_dir, "recall_db")
         srv_cmd = [
             server_bin, "-m", model_path, "--npu-cache", npu_cache,
@@ -1002,13 +1052,23 @@ try:
         ]
         if drafter_path and os.path.isfile(drafter_path):
             srv_cmd += ["--drafter", drafter_path]
-        srv_proc = subprocess.Popen(srv_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        srv_stderr_path = os.path.join(tmp_dir, "tripi_server.stderr.log")
+        srv_stderr_file = open(srv_stderr_path, "w", encoding="utf-8")
+        srv_proc = subprocess.Popen(srv_cmd, stdout=subprocess.DEVNULL, stderr=srv_stderr_file, text=True)
         base_url = f"http://127.0.0.1:{port}"
         deadline = time.monotonic() + min(120.0, timeout_sec)
         ready = False
         while time.monotonic() < deadline:
             if srv_proc.poll() is not None:
-                raise RuntimeError(f"tripi-server exited early rc={srv_proc.returncode}")
+                err_tail = ""
+                try:
+                    srv_stderr_file.flush()
+                    with open(srv_stderr_path, "r", encoding="utf-8", errors="replace") as ef:
+                        err_tail = ef.read().strip()[-240:]
+                except Exception:
+                    pass
+                detail = f": {err_tail}" if err_tail else ""
+                raise RuntimeError(f"tripi-server exited early rc={srv_proc.returncode}{detail}")
             try:
                 st, hdoc, _ = http_json(f"{base_url}/health")
                 if st == 200 and hdoc.get("status") == "ok":
@@ -1030,8 +1090,6 @@ try:
         live_geom["tmax"] = int(health_doc["tmax"])
 
     live_exact_plan, live_approx_plan, live_skipped = build_sweep_plan(live_geom)
-    workload = build_predeclared_workload_strata(qa_samples)
-    strata = workload["strata"]
 
     # Ingest all strata docs into server recall store once
     for st_item in strata:
@@ -1066,17 +1124,42 @@ try:
     for cell in live_exact_plan + live_approx_plan:
         if board_unsafe:
             break
-        st0 = strata[0]
-        blob_path = os.path.join(tmp_dir, f"{cell['cell_id']}.mkkv")
-        try:
-            blob, cap_toks, rendered_toks, capture_ms = capture_mkkv_page(
-                cell["scope_id"], cell["quant_v2_id"], cell["n_tokens"],
-                st0["evidence_fact"], blob_path,
-            )
-        except Exception as cap_exc:
+        cap_key = (cell["scope_id"], cell["quant_v2_id"], cell["n_tokens"])
+        if cap_key in precaptured:
+            entry = precaptured[cap_key]
+            with open(entry["blob_path"], "rb") as bf:
+                blob = bf.read()
+            cap_toks = entry["cap_toks"]
+            rendered_toks = entry["rendered_toks"]
+            capture_ms = entry["capture_ms"]
+        elif cap_key in precaptured_errors:
             skipped_c = dict(cell)
             skipped_c["runnable"] = False
-            skipped_c["skip_reasons"] = list(cell["skip_reasons"]) + [f"capture_failed: {cap_exc}"]
+            skipped_c["skip_reasons"] = list(cell["skip_reasons"]) + [
+                f"capture_failed: {precaptured_errors[cap_key]}"
+            ]
+            live_skipped.append(skipped_c)
+            continue
+        elif srv_proc is None:
+            # External --server-url mode: capture on demand when harness does not own tripi-server.
+            blob_path = os.path.join(tmp_dir, f"{cell['cell_id']}.mkkv")
+            try:
+                blob, cap_toks, rendered_toks, capture_ms = capture_mkkv_page(
+                    cell["scope_id"], cell["quant_v2_id"], cell["n_tokens"],
+                    st0["evidence_fact"], blob_path,
+                )
+            except Exception as cap_exc:
+                skipped_c = dict(cell)
+                skipped_c["runnable"] = False
+                skipped_c["skip_reasons"] = list(cell["skip_reasons"]) + [f"capture_failed: {cap_exc}"]
+                live_skipped.append(skipped_c)
+                continue
+        else:
+            skipped_c = dict(cell)
+            skipped_c["runnable"] = False
+            skipped_c["skip_reasons"] = list(cell["skip_reasons"]) + [
+                "capture_skipped_server_active_npu_guard: cell not in initial pre-capture plan before server launch"
+            ]
             live_skipped.append(skipped_c)
             continue
 
@@ -1316,6 +1399,11 @@ except Exception as exc:
 finally:
     if srv_proc is not None:
         stop_proc_graceful(srv_proc, "tripi-server")
+    if srv_stderr_file is not None:
+        try:
+            srv_stderr_file.close()
+        except Exception:
+            pass
     shutil.rmtree(tmp_dir, ignore_errors=True)
 
 winning_exact = [r["cell_id"] for r in exact_results if r["measurements"]["go_no_go"].get("go")]

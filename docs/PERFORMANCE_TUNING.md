@@ -3,7 +3,7 @@
 This guide documents TriPi's board-agnostic methodology for **single-stream bottleneck profiling (T2)**, **speculative decoding economics & confidence-based tree pruning (X6)**, **offline frozen-backbone LoRA adaptation (X6)**, **bounded post-commit recall utility prediction (X6)**, and **live MKKV v2 page capture (R5)** on **CIX P1 (Sky1 / CD8180)** systems (`8x Cortex-A720 + 4x Cortex-A520 + Zhouyi V3 NPU + Mali-G720 GPU + Linlon VPU`, 32 GB LPDDR5).
 
 > [!IMPORTANT]
-> Portable x86_64 host tests validate mathematical parity, memory bounds, thread safety, and AArch64 cross-compilation only. Hardware throughput tables below remain strictly **`PENDING`** until executed on a trusted CIX P1 board with `./scripts/perf_mode.sh on` (and restored via `off`). Never fabricate or extrapolate board measurements.
+> Portable x86_64 host tests validate mathematical parity, memory bounds, thread safety, and AArch64 cross-compilation only. Live CIX P1 board measurements below (marked `MEASURED`) were captured on a 32 GB CIX P1 (Sky1 / CD8180) system with `./scripts/perf_mode.sh on` (and restored via `off`); unexecuted classes remain strictly `PENDING`. Never fabricate or extrapolate board measurements.
 
 ---
 
@@ -52,13 +52,15 @@ Before proposing a new T2 kernel or placement trial, verify what has changed rel
 | 48 | PTQ `2.125 bpw` ternary on bottom-5 Gemma-4 `gu` layers | KL degraded `0.151 -> 0.233`, cutting prose acceptance (`43.77 -> 36.01 tok/s`) | Calibrated QAT/V6 ternary weights passing KL/Top-1 gates |
 | 50 | Dual even/odd int32 accumulators in `Q4_g128` NEON kernel | Increased register spills (`24 -> 32`), regressing M=4 and M=8 | Already superseded by single-nibble `sb=0..3` kernel (iter 51) |
 
-### 1.4 T2 Hardware Measurement Record (CIX P1)
+### 1.4 T2 Hardware Measurement Record (CIX P1, `0c34462`)
 
-| Model Class | Plain Target (`B=1`) | Spec Target (`B=1`) | Plain `tg` (tok/s) | Spec `tg` (tok/s) | Bytes / Committed Tok | NPU Exposed Wait Share | Dominant Bottleneck | Status |
+Measured with `scripts/run_t2_bottleneck_probe.sh` (`blocks=1, aa_blocks=1, runs=2`, `PP512/TG128`, `RC=0`, `./scripts/perf_mode.sh on` restored `off`):
+
+| Model Class | Plain Target (`B=1`) | Spec Target (`B=1`) | Plain `pp` / `tg` (tok/s) | Spec `pp` / `tg` (tok/s) | Effective LPDDR5 (Plain / Spec) | NPU Exposed Wait | Dominant Bottleneck | Status |
 |---|---|---|---:|---:|---:|---:|---|---|
-| Dense | `smolswarm-9b-cpu-plain` | `smolswarm-9b-cpu-spec` | `PENDING` | `PENDING` | `PENDING` | `PENDING` | `PENDING` | `PENDING` |
+| Dense (`aa_noise=0.131%`) | `smolswarm-9b-cpu-plain` | `smolswarm-9b-cpu-spec` | `30.97` / `7.63` (`4,861.28 MB/tok`) | `31.14` / `8.50` (`tau=1.187`, `4,095.73 MB/tok`) | `36.22 GB/s (47.7%)` / `34.00 GB/s (44.7%)` | `0.0 ms` (CPU) | CPU matvec + DRAM bandwidth (`itl_p50=130.54 / p95=135.22 ms` plain; `p95=199.23 ms` spec) | **`MEASURED`** |
 | Resident MoE | `qwen4-35b-rco-cpu-plain` | `qwen4-35b-rco-cpu-spec` | `PENDING` | `PENDING` | `PENDING` | `PENDING` | `PENDING` | `PENDING` |
-| Accelerated (4-complex) | `gemma4-fast-accel-plain` | `gemma4-fast-accel-spec` | `PENDING` | `PENDING` | `PENDING` | `PENDING` | `PENDING` | `PENDING` |
+| Accelerated (4-complex, `aa_noise=0.107%`) | `gemma4-fast-accel-plain` | `gemma4-fast-accel-spec` | `664.54` / `28.04` (`2,051.06 MB/tok`) | `429.77` / **`42.60`** (`tau=2.117`, `1,241.70 MB/tok`, `-39.5%` traffic/tok) | **`56.16 GB/s (73.9%)`** / **`51.66 GB/s (68.0%)`** | `0.0 ms` (`408` / `205` NPU jobs) | Plain decode saturates LPDDR5 (`73.9%` of 76 GB/s ceiling, `itl_p50=35.52 / p95=35.72 ms`); DSpark cuts traffic `-39.5%` (`+51.9%` `tg`, `itl_p95=50.43 ms`) | **`MEASURED`** |
 
 ---
 
@@ -120,6 +122,7 @@ Implemented in `csrc/tripi_capture_mkkv_tool.c`:
 
 - Wraps `tripi_gemma4_open()`, `tripi_gemma4_prefill()`, and `tripi_gemma4_capture_mkkv_v2()` to capture real live DMA KV ring blobs into validated MKKV v2 files (self-checked with `tripi_mkkv_parse()` + `tripi_mkkv_validate_numeric()`, written atomically via temp+fsync+rename).
 - Matches the exact `--capture-helper` contract of `scripts/run_mkkv_vs_text_probe.sh` (`--model`, `--npu-cache`, `--scope-id`, `--quant-v2`, `--n-tokens`, `--prefix-text`, `--out`), emitting `prefix_tokens`, `rendered_prefix_tokens`, and `capture_ms` JSON on stdout.
+- **CIX P1 Live Verification (`0c34462`, `MEASURED`):** Standalone `./build/tripi-capture-mkkv` on `Nemotron-3.5-Bolt-E4B` (`own_lim=24`, live Zhouyi V3 NPU) succeeded (`RC=0`) capturing `scope_id=0 (FULL_0_23)`, `quant_v2=2 (INT8_G32)`, `128` tokens across `24` layers into a self-validated `3,899,988`-byte (`3.8 MiB`) blob in `1,446.58 ms` (`prefill=634.35 ms`, `encode=812.22 ms`). `scripts/run_mkkv_vs_text_probe.sh` pre-captures all planned blobs before launching `tripi-server` so `/dev/aipu` CMA allocations never overlap.
 
 ```bash
 # Example CIX P1 board invocation paired with R5 probe:
