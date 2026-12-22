@@ -1,0 +1,1432 @@
+/*
+ * test_auth_unit.c - Comprehensive Host ASan+UBSan+LSan + TSan Unit & Integration
+ *                    Suite for H2 (tripi_auth.{h,c} + H1 pre-body hook).
+ *
+ * Covers:
+ *   1. Strict JSON config validation (plaintext rejection, duplicate/malformed/low-entropy
+ *      digests, inconsistent limits per tenant, >64 and 0 keys, unknown/duplicate/NUL/trailing
+ *      fields, file loading, mutually exclusive --auth-config vs --api-key & env precedence).
+ *   2. Constant-time 64-slot digest matching & credential redaction (no raw secret leakage).
+ *   3. Canonical Authorization: Bearer and x-api-key header parsing, normalization, and
+ *      rejection of empty/malformed/conflicting/oversized/duplicated credentials.
+ *   4. Configurable CORS preflight allow/deny (origins, methods, headers, credentials, max-age).
+ *   5. Complete 401/403/503 access policy matrix (including legacy key denied admin!).
+ *   6. Live H1 TriPiHttpRouter + TriPiHttpConn socketpair pre-body authz integration.
+ *   7. Tenant spoof rejection (X-Tenant-Id, X-TriPi-Tenant, JSON body) & legacy parity.
+ *   8. Scoped-mode recall/tool-archive/MCP denial (403) & startup --recall-auto check.
+ *   9. Shared per-tenant quotas across multiple keys, monotonic 60s window reset,
+ *      partial generation reconciliation, window-rollover safety, control-op usability
+ *      during saturation, zero-release-before-acquire, exact-once release, and
+ *      multi-threaded TSan race stress tests.
+ */
+#define _GNU_SOURCE
+
+#include <assert.h>
+#include <errno.h>
+#include <inttypes.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "tripi_auth.h"
+#include "tripi_hash.h"
+#include "tripi_server_http.h"
+
+static int g_tests_run = 0;
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+#define CHECK_EQ_INT(a, b) do { \
+    int _a = (int)(a), _b = (int)(b); \
+    if (_a != _b) { \
+        fprintf(stderr, "FAIL %s:%d: %s == %d, expected %d\n", __FILE__, __LINE__, #a, _a, _b); \
+        exit(1); \
+    } \
+} while (0)
+
+#define CHECK_EQ_U64(a, b) do { \
+    uint64_t _a = (uint64_t)(a), _b = (uint64_t)(b); \
+    if (_a != _b) { \
+        fprintf(stderr, "FAIL %s:%d: %s == %" PRIu64 ", expected %" PRIu64 "\n", \
+                __FILE__, __LINE__, #a, _a, _b); \
+        exit(1); \
+    } \
+} while (0)
+
+#define CHECK_STREQ(a, b) do { \
+    const char *_a = (a), *_b = (b); \
+    if (!_a || !_b || strcmp(_a, _b) != 0) { \
+        fprintf(stderr, "FAIL %s:%d: '%s' != '%s'\n", __FILE__, __LINE__, \
+                _a ? _a : "(null)", _b ? _b : "(null)"); \
+        exit(1); \
+    } \
+} while (0)
+
+static void sha256_str_hex(const char *s, char out[TRIPI_SHA256_HEX]) {
+    tripi_sha256_bytes_hex(s, strlen(s), out);
+}
+
+/* Thread-safe deterministic fake monotonic clock for window-reset & Retry-After tests */
+typedef struct {
+    pthread_mutex_t mu;
+    double          now_sec;
+} FakeClock;
+
+static double fake_clock_fn(void *ctx) {
+    FakeClock *fc = (FakeClock *)ctx;
+    pthread_mutex_lock(&fc->mu);
+    double v = fc->now_sec;
+    pthread_mutex_unlock(&fc->mu);
+    return v;
+}
+
+static void fake_clock_set(FakeClock *fc, double v) {
+    pthread_mutex_lock(&fc->mu);
+    fc->now_sec = v;
+    pthread_mutex_unlock(&fc->mu);
+}
+
+static void fake_clock_advance(FakeClock *fc, double delta) {
+    pthread_mutex_lock(&fc->mu);
+    fc->now_sec += delta;
+    pthread_mutex_unlock(&fc->mu);
+}
+
+static TriPiHttpReq make_req(const char *method, const char *path,
+                             const char *bearer_tok, const char *api_key_tok,
+                             const char *tenant_hdr) {
+    TriPiHttpReq req;
+    memset(&req, 0, sizeof(req));
+    snprintf(req.method, sizeof(req.method), "%s", method ? method : "GET");
+    snprintf(req.path, sizeof(req.path), "%s", path ? path : "/");
+    req.http_major = 1;
+    req.http_minor = 1;
+    if (bearer_tok) {
+        req.has_auth_hdr = true;
+        snprintf(req.auth, sizeof(req.auth), "Bearer %s", bearer_tok);
+    }
+    if (api_key_tok) {
+        req.has_api_key_hdr = true;
+        snprintf(req.api_key_hdr, sizeof(req.api_key_hdr), "%s", api_key_tok);
+    }
+    if (tenant_hdr) {
+        req.has_tenant_hdr = true;
+        snprintf(req.tenant_hdr, sizeof(req.tenant_hdr), "%s", tenant_hdr);
+    }
+    return req;
+}
+
+/* ============================================================================
+ * 1. Strict Configuration Validation
+ * ============================================================================ */
+static void test_strict_config_validation(void) {
+    char h1[TRIPI_SHA256_HEX], h2[TRIPI_SHA256_HEX], h3[TRIPI_SHA256_HEX];
+    sha256_str_hex("tok-acme-primary-high-entropy-9f8e7d", h1);
+    sha256_str_hex("tok-acme-secondary-high-entropy-1a2b3c", h2);
+    sha256_str_hex("tok-beta-admin-high-entropy-55aa99", h3);
+
+    char cfg[4096];
+    char err[256];
+    TriPiAuth auth = {0};
+
+    /* Valid 2-key shared-tenant + 1 admin-tenant config */
+    snprintf(cfg, sizeof(cfg),
+        "{"
+        "  \"version\": 1,"
+        "  \"admin_enabled\": true,"
+        "  \"cors\": {"
+        "    \"allowed_origins\": [\"https://app.example.com\", \"http://127.0.0.1:3000\"],"
+        "    \"allowed_methods\": [\"GET\", \"POST\", \"OPTIONS\"],"
+        "    \"allowed_headers\": [\"Authorization\", \"Content-Type\", \"X-TriPi-Tenant\"],"
+        "    \"allow_credentials\": true,"
+        "    \"max_age_seconds\": 300"
+        "  },"
+        "  \"keys\": ["
+        "    {\"key_id\":\"acme-1\",\"key_sha256\":\"%s\",\"tenant_id\":\"acme\","
+        "     \"scopes\":[\"inference\"],\"rpm\":60,\"max_concurrent\":2,\"tpm\":10000},"
+        "    {\"key_id\":\"acme-2\",\"key_sha256\":\"%s\",\"tenant_id\":\"acme\","
+        "     \"scopes\":[\"inference\",\"metrics\"],\"rpm\":60,\"max_concurrent\":2,\"tpm\":10000},"
+        "    {\"key_sha256\":\"%s\",\"tenant_id\":\"ops.admin-1\","
+        "     \"scopes\":[\"admin\",\"metrics\"],\"rpm\":30,\"max_concurrent\":4,\"tpm\":5000}"
+        "  ]"
+        "}", h1, h2, h3);
+
+    CHECK_EQ_INT(tripi_auth_init_from_json(&auth, cfg, strlen(cfg), err, sizeof(err)), 0);
+    CHECK_EQ_INT(tripi_auth_mode(&auth), TRIPI_AUTH_MODE_SCOPED);
+    CHECK(tripi_auth_admin_enabled(&auth));
+    CHECK_EQ_U64(tripi_auth_key_count(&auth), 3);
+    CHECK_EQ_U64(tripi_auth_tenant_count(&auth), 2);
+    tripi_auth_destroy(&auth);
+    /* Repeated destroy is safe */
+    tripi_auth_destroy(&auth);
+
+    /* Reject plaintext credential fields at key level and root level */
+    const char *plaintext_fields[] = { "key", "api_key", "secret", "token", "password", "bearer" };
+    for (size_t i = 0; i < sizeof(plaintext_fields) / sizeof(plaintext_fields[0]); i++) {
+        snprintf(cfg, sizeof(cfg),
+            "{\"keys\":[{\"%s\":\"raw-secret\",\"key_sha256\":\"%s\",\"tenant_id\":\"acme\","
+            "\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":1,\"tpm\":1000}]}",
+            plaintext_fields[i], h1);
+        CHECK(tripi_auth_init_from_json(&auth, cfg, strlen(cfg), err, sizeof(err)) != 0);
+        CHECK(strstr(err, "plaintext") != NULL);
+
+        snprintf(cfg, sizeof(cfg),
+            "{\"%s\":\"raw-secret\",\"keys\":[{\"key_sha256\":\"%s\",\"tenant_id\":\"acme\","
+            "\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":1,\"tpm\":1000}]}",
+            plaintext_fields[i], h1);
+        CHECK(tripi_auth_init_from_json(&auth, cfg, strlen(cfg), err, sizeof(err)) != 0);
+        CHECK(strstr(err, "plaintext") != NULL);
+    }
+
+    /* Reject malformed, short, long, non-hex, all-zero, low-entropy, and SHA256("") digests */
+    const char *bad_digests[] = {
+        "",
+        "abcd",
+        "0000000000000000000000000000000000000000000000000000000000000000", /* all zero */
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", /* repeating 8-byte pattern */
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", /* SHA-256("") */
+        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", /* non-hex */
+        "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd", /* 0x prefix */
+    };
+    for (size_t i = 0; i < sizeof(bad_digests) / sizeof(bad_digests[0]); i++) {
+        snprintf(cfg, sizeof(cfg),
+            "{\"keys\":[{\"key_sha256\":\"%s\",\"tenant_id\":\"acme\","
+            "\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":1,\"tpm\":1000}]}",
+            bad_digests[i]);
+        CHECK(tripi_auth_init_from_json(&auth, cfg, strlen(cfg), err, sizeof(err)) != 0);
+    }
+
+    /* Reject duplicate key_sha256 (including case variant) */
+    char h1_upper[TRIPI_SHA256_HEX];
+    for (size_t i = 0; i < 64; i++) {
+        h1_upper[i] = (h1[i] >= 'a' && h1[i] <= 'f') ? (char)(h1[i] - 'a' + 'A') : h1[i];
+    }
+    h1_upper[64] = '\0';
+    snprintf(cfg, sizeof(cfg),
+        "{\"keys\":["
+        "  {\"key_sha256\":\"%s\",\"tenant_id\":\"acme\",\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":1,\"tpm\":1000},"
+        "  {\"key_sha256\":\"%s\",\"tenant_id\":\"beta\",\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":1,\"tpm\":1000}"
+        "]}", h1, h1_upper);
+    CHECK(tripi_auth_init_from_json(&auth, cfg, strlen(cfg), err, sizeof(err)) != 0);
+    CHECK(strstr(err, "duplicate") != NULL);
+
+    /* Reject duplicate key_id */
+    snprintf(cfg, sizeof(cfg),
+        "{\"keys\":["
+        "  {\"key_id\":\"same-id\",\"key_sha256\":\"%s\",\"tenant_id\":\"acme\",\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":1,\"tpm\":1000},"
+        "  {\"key_id\":\"same-id\",\"key_sha256\":\"%s\",\"tenant_id\":\"acme\",\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":1,\"tpm\":1000}"
+        "]}", h1, h2);
+    CHECK(tripi_auth_init_from_json(&auth, cfg, strlen(cfg), err, sizeof(err)) != 0);
+
+    /* Reject inconsistent limits for two keys belonging to the same tenant (rpm, max_concurrent, tpm) */
+    snprintf(cfg, sizeof(cfg),
+        "{\"keys\":["
+        "  {\"key_sha256\":\"%s\",\"tenant_id\":\"acme\",\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":2,\"tpm\":1000},"
+        "  {\"key_sha256\":\"%s\",\"tenant_id\":\"acme\",\"scopes\":[\"inference\"],\"rpm\":20,\"max_concurrent\":2,\"tpm\":1000}"
+        "]}", h1, h2);
+    CHECK(tripi_auth_init_from_json(&auth, cfg, strlen(cfg), err, sizeof(err)) != 0);
+    CHECK(strstr(err, "inconsistent") != NULL);
+
+    snprintf(cfg, sizeof(cfg),
+        "{\"keys\":["
+        "  {\"key_sha256\":\"%s\",\"tenant_id\":\"acme\",\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":2,\"tpm\":1000},"
+        "  {\"key_sha256\":\"%s\",\"tenant_id\":\"acme\",\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":3,\"tpm\":1000}"
+        "]}", h1, h2);
+    CHECK(tripi_auth_init_from_json(&auth, cfg, strlen(cfg), err, sizeof(err)) != 0);
+
+    snprintf(cfg, sizeof(cfg),
+        "{\"keys\":["
+        "  {\"key_sha256\":\"%s\",\"tenant_id\":\"acme\",\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":2,\"tpm\":1000},"
+        "  {\"key_sha256\":\"%s\",\"tenant_id\":\"acme\",\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":2,\"tpm\":2000}"
+        "]}", h1, h2);
+    CHECK(tripi_auth_init_from_json(&auth, cfg, strlen(cfg), err, sizeof(err)) != 0);
+
+    /* Reject unknown fields, duplicate JSON keys, embedded NUL, trailing data, bad version, bad limits */
+    snprintf(cfg, sizeof(cfg),
+        "{\"extra_unknown\":true,\"keys\":[{\"key_sha256\":\"%s\",\"tenant_id\":\"acme\","
+        "\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":1,\"tpm\":1000}]}", h1);
+    CHECK(tripi_auth_init_from_json(&auth, cfg, strlen(cfg), err, sizeof(err)) != 0);
+
+    snprintf(cfg, sizeof(cfg),
+        "{\"keys\":[{\"key_sha256\":\"%s\",\"tenant_id\":\"acme\",\"tenant_id\":\"acme\","
+        "\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":1,\"tpm\":1000}]}", h1);
+    CHECK(tripi_auth_init_from_json(&auth, cfg, strlen(cfg), err, sizeof(err)) != 0);
+
+    snprintf(cfg, sizeof(cfg),
+        "{\"keys\":[{\"key_sha256\":\"%s\",\"tenant_id\":\"acme\","
+        "\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":1,\"tpm\":1000}]} trailing", h1);
+    CHECK(tripi_auth_init_from_json(&auth, cfg, strlen(cfg), err, sizeof(err)) != 0);
+
+    /* Embedded NUL in raw buffer and \u0000 escape in string */
+    snprintf(cfg, sizeof(cfg),
+        "{\"keys\":[{\"key_sha256\":\"%s\",\"tenant_id\":\"ac\\u0000me\","
+        "\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":1,\"tpm\":1000}]}", h1);
+    CHECK(tripi_auth_init_from_json(&auth, cfg, strlen(cfg), err, sizeof(err)) != 0);
+
+    size_t clen = (size_t)snprintf(cfg, sizeof(cfg),
+        "{\"keys\":[{\"key_sha256\":\"%s\",\"tenant_id\":\"acme\","
+        "\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":1,\"tpm\":1000}]} ", h1);
+    cfg[clen - 1] = '\0';
+    CHECK(tripi_auth_init_from_json(&auth, cfg, clen, err, sizeof(err)) != 0);
+
+    /* Invalid version, zero/negative/float/leading-zero/overflowing limits, empty keys, bad scopes, bad tenant */
+    const char *bad_snippets[] = {
+        "{\"keys\":[]}",
+        "{\"version\":2,\"keys\":[{\"key_sha256\":\"%s\",\"tenant_id\":\"acme\",\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":1,\"tpm\":1000}]}",
+        "{\"keys\":[{\"key_sha256\":\"%s\",\"tenant_id\":\"acme\",\"scopes\":[\"inference\"],\"rpm\":0,\"max_concurrent\":1,\"tpm\":1000}]}",
+        "{\"keys\":[{\"key_sha256\":\"%s\",\"tenant_id\":\"acme\",\"scopes\":[\"inference\"],\"rpm\":10.0,\"max_concurrent\":1,\"tpm\":1000}]}",
+        "{\"keys\":[{\"key_sha256\":\"%s\",\"tenant_id\":\"acme\",\"scopes\":[\"inference\"],\"rpm\":010,\"max_concurrent\":1,\"tpm\":1000}]}",
+        "{\"keys\":[{\"key_sha256\":\"%s\",\"tenant_id\":\"acme\",\"scopes\":[\"inference\"],\"rpm\":1000001,\"max_concurrent\":1,\"tpm\":1000}]}",
+        "{\"keys\":[{\"key_sha256\":\"%s\",\"tenant_id\":\"acme\",\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":0,\"tpm\":1000}]}",
+        "{\"keys\":[{\"key_sha256\":\"%s\",\"tenant_id\":\"acme\",\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":4097,\"tpm\":1000}]}",
+        "{\"keys\":[{\"key_sha256\":\"%s\",\"tenant_id\":\"acme\",\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":1,\"tpm\":0}]}",
+        "{\"keys\":[{\"key_sha256\":\"%s\",\"tenant_id\":\"acme\",\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":1,\"tpm\":1000000001}]}",
+        "{\"keys\":[{\"key_sha256\":\"%s\",\"tenant_id\":\"acme\",\"scopes\":[],\"rpm\":10,\"max_concurrent\":1,\"tpm\":1000}]}",
+        "{\"keys\":[{\"key_sha256\":\"%s\",\"tenant_id\":\"acme\",\"scopes\":[\"root\"],\"rpm\":10,\"max_concurrent\":1,\"tpm\":1000}]}",
+        "{\"keys\":[{\"key_sha256\":\"%s\",\"tenant_id\":\"acme\",\"scopes\":[\"inference\",\"inference\"],\"rpm\":10,\"max_concurrent\":1,\"tpm\":1000}]}",
+        "{\"keys\":[{\"key_sha256\":\"%s\",\"tenant_id\":\"../etc\",\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":1,\"tpm\":1000}]}",
+        "{\"keys\":[{\"key_sha256\":\"%s\",\"tenant_id\":\"a..b\",\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":1,\"tpm\":1000}]}",
+        "{\"keys\":[{\"key_sha256\":\"%s\",\"tenant_id\":\"-bad\",\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":1,\"tpm\":1000}]}",
+        "{\"keys\":[{\"key_sha256\":\"%s\",\"tenant_id\":\"ep::forged\",\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":1,\"tpm\":1000}]}",
+        "{\"cors\":{\"allowed_origins\":[\"*\"],\"allow_credentials\":true},\"keys\":[{\"key_sha256\":\"%s\",\"tenant_id\":\"acme\",\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":1,\"tpm\":1000}]}",
+        "{\"cors\":{\"allowed_origins\":[\"*\",\"https://a.com\"]},\"keys\":[{\"key_sha256\":\"%s\",\"tenant_id\":\"acme\",\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":1,\"tpm\":1000}]}",
+        "{\"cors\":{\"allowed_origins\":[\"https://a.com/path\"]},\"keys\":[{\"key_sha256\":\"%s\",\"tenant_id\":\"acme\",\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":1,\"tpm\":1000}]}",
+        "{\"cors\":{\"allowed_methods\":[\"TRACE\"]},\"keys\":[{\"key_sha256\":\"%s\",\"tenant_id\":\"acme\",\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":1,\"tpm\":1000}]}",
+    };
+    for (size_t i = 0; i < sizeof(bad_snippets) / sizeof(bad_snippets[0]); i++) {
+        if (strstr(bad_snippets[i], "%s")) {
+            snprintf(cfg, sizeof(cfg), bad_snippets[i], h1);
+        } else {
+            snprintf(cfg, sizeof(cfg), "%s", bad_snippets[i]);
+        }
+        CHECK(tripi_auth_init_from_json(&auth, cfg, strlen(cfg), err, sizeof(err)) != 0);
+    }
+
+    /* Boundary: exact 64 keys succeeds; 65 keys fails */
+    for (int n = 64; n <= 65; n++) {
+        size_t cap = 32768u;
+        char *big = (char *)malloc(cap);
+        CHECK(big != NULL);
+        size_t w = (size_t)snprintf(big, cap, "{\"keys\":[");
+        for (int i = 0; i < n; i++) {
+            char tok[64], hex[TRIPI_SHA256_HEX];
+            snprintf(tok, sizeof(tok), "secret-token-for-slot-%d-unique-entropy", i);
+            sha256_str_hex(tok, hex);
+            w += (size_t)snprintf(big + w, cap - w,
+                "%s{\"key_id\":\"k%d\",\"key_sha256\":\"%s\",\"tenant_id\":\"t%d\","
+                "\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":1,\"tpm\":1000}",
+                i > 0 ? "," : "", i, hex, i);
+        }
+        w += (size_t)snprintf(big + w, cap - w, "]}");
+        int rc = tripi_auth_init_from_json(&auth, big, w, err, sizeof(err));
+        if (n == 64) {
+            CHECK_EQ_INT(rc, 0);
+            CHECK_EQ_U64(tripi_auth_key_count(&auth), 64);
+            CHECK_EQ_U64(tripi_auth_tenant_count(&auth), 64);
+
+            /* Verify constant-time matching at slot 0, 31, and 63 */
+            int slots[3] = { 0, 31, 63 };
+            for (int s = 0; s < 3; s++) {
+                char tok[64], exp_ten[16];
+                snprintf(tok, sizeof(tok), "secret-token-for-slot-%d-unique-entropy", slots[s]);
+                snprintf(exp_ten, sizeof(exp_ten), "t%d", slots[s]);
+                TriPiHttpReq req = make_req("POST", "/v1/chat/completions", tok, NULL, NULL);
+                TriPiAuthPrincipal p;
+                TriPiHttpAuthzDecision dec;
+                CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &req, NULL, &p, &dec), 0);
+                CHECK_EQ_INT(dec.action, TRIPI_HTTP_AUTHZ_ALLOW);
+                CHECK(p.authenticated);
+                CHECK_EQ_U64(p.key_index, (uint64_t)slots[s]);
+                CHECK_STREQ(p.tenant_id, exp_ten);
+
+                /* Ensure raw secret is NEVER in principal log ID or redacted output */
+                char log_id[256], red[64];
+                CHECK(tripi_auth_principal_log_id(&p, log_id, sizeof(log_id)) > 0);
+                CHECK(strstr(log_id, tok) == NULL);
+                tripi_auth_redact_credential(tok, red, sizeof(red));
+                CHECK_STREQ(red, "[REDACTED]");
+                CHECK(strstr(red, tok) == NULL);
+            }
+            tripi_auth_destroy(&auth);
+        } else {
+            CHECK(rc != 0);
+        }
+        free(big);
+    }
+
+    /* File loading & mutually exclusive CLI/env flags */
+    char tmpl[] = "/tmp/tripi_auth_test_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0);
+    snprintf(cfg, sizeof(cfg),
+        "{\"keys\":[{\"key_sha256\":\"%s\",\"tenant_id\":\"file-ten\","
+        "\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":1,\"tpm\":1000}]}", h1);
+    ssize_t wr = write(fd, cfg, strlen(cfg));
+    CHECK(wr == (ssize_t)strlen(cfg));
+    close(fd);
+
+    /* Mutually exclusive --auth-config and --api-key rejected */
+    CHECK(tripi_auth_init_from_cli(&auth, tmpl, "legacy-secret", err, sizeof(err)) != 0);
+    CHECK(strstr(err, "mutually exclusive") != NULL);
+
+    /* Valid --auth-config file */
+    CHECK_EQ_INT(tripi_auth_init_from_cli(&auth, tmpl, NULL, err, sizeof(err)), 0);
+    CHECK_EQ_INT(tripi_auth_mode(&auth), TRIPI_AUTH_MODE_SCOPED);
+    tripi_auth_destroy(&auth);
+
+    /* Valid --api-key legacy */
+    CHECK_EQ_INT(tripi_auth_init_from_cli(&auth, NULL, "legacy-secret-123", err, sizeof(err)), 0);
+    CHECK_EQ_INT(tripi_auth_mode(&auth), TRIPI_AUTH_MODE_LEGACY_KEY);
+    tripi_auth_destroy(&auth);
+
+    /* Reject empty/whitespace legacy --api-key */
+    CHECK(tripi_auth_init_legacy_key(&auth, "", err, sizeof(err)) != 0);
+    CHECK(tripi_auth_init_legacy_key(&auth, "bad key with space", err, sizeof(err)) != 0);
+
+    /* Valid no-auth legacy */
+    CHECK_EQ_INT(tripi_auth_init_from_cli(&auth, NULL, NULL, err, sizeof(err)), 0);
+    CHECK_EQ_INT(tripi_auth_mode(&auth), TRIPI_AUTH_MODE_NONE);
+    tripi_auth_destroy(&auth);
+
+    /* Env precedence & mutual exclusion */
+    setenv("TRIPI_AUTH_CONFIG", tmpl, 1);
+    setenv("TRIPI_AUTH_API_KEY", "env-key", 1);
+    CHECK(tripi_auth_init_from_cli_or_env(&auth, NULL, NULL, err, sizeof(err)) != 0);
+    /* Explicit CLI overrides conflicting env vars */
+    CHECK_EQ_INT(tripi_auth_init_from_cli_or_env(&auth, NULL, "cli-key", err, sizeof(err)), 0);
+    CHECK_EQ_INT(tripi_auth_mode(&auth), TRIPI_AUTH_MODE_LEGACY_KEY);
+    tripi_auth_destroy(&auth);
+    unsetenv("TRIPI_AUTH_API_KEY");
+    CHECK_EQ_INT(tripi_auth_init_from_cli_or_env(&auth, NULL, NULL, err, sizeof(err)), 0);
+    CHECK_EQ_INT(tripi_auth_mode(&auth), TRIPI_AUTH_MODE_SCOPED);
+    tripi_auth_destroy(&auth);
+    unsetenv("TRIPI_AUTH_CONFIG");
+
+    /* Reject non-regular path (directory) and nonexistent file */
+    CHECK(tripi_auth_init_from_file(&auth, "/tmp", err, sizeof(err)) != 0);
+    CHECK(tripi_auth_init_from_file(&auth, "/tmp/tripi_does_not_exist_99999.json", err, sizeof(err)) != 0);
+    unlink(tmpl);
+
+    g_tests_run++;
+}
+
+/* ============================================================================
+ * 2. Constant-Time Digest Comparison & Credential Header Parsing
+ * ============================================================================ */
+static void test_constant_time_and_header_parsing(void) {
+    /* Single-bit flips at first and last byte */
+    uint8_t d1[TRIPI_SHA256_BYTES], d2[TRIPI_SHA256_BYTES];
+    TriPiSha256 s;
+    tripi_sha256_init(&s);
+    tripi_sha256_update(&s, "constant-time-secret", 20);
+    tripi_sha256_final(&s, d1);
+    memcpy(d2, d1, sizeof(d1));
+    CHECK(tripi_auth_ct_digest_eq(d1, d2));
+    d2[0] ^= 0x01u;
+    CHECK(!tripi_auth_ct_digest_eq(d1, d2));
+    d2[0] ^= 0x01u;
+    d2[31] ^= 0x80u;
+    CHECK(!tripi_auth_ct_digest_eq(d1, d2));
+
+    /* Bearer vs x-api-key normalization produces identical digests */
+    TriPiAuthExtractedHeaders e1, e2, e3;
+    char err[128];
+    const char *b1 = "Authorization: Bearer my-canonical-token-42\r\nHost: localhost\r\n\r\n";
+    const char *b2 = "x-api-key: my-canonical-token-42\r\nHost: localhost\r\n\r\n";
+    const char *b3 = "Authorization: Bearer my-canonical-token-42\r\nX-API-Key: my-canonical-token-42\r\n\r\n";
+
+    CHECK_EQ_INT(tripi_auth_parse_header_block(b1, strlen(b1), &e1, err, sizeof(err)), 0);
+    CHECK_EQ_INT(tripi_auth_parse_header_block(b2, strlen(b2), &e2, err, sizeof(err)), 0);
+    CHECK_EQ_INT(tripi_auth_parse_header_block(b3, strlen(b3), &e3, err, sizeof(err)), 0);
+    CHECK_EQ_INT(e1.cred_status, TRIPI_AUTH_CRED_OK);
+    CHECK_EQ_INT(e2.cred_status, TRIPI_AUTH_CRED_OK);
+    CHECK_EQ_INT(e3.cred_status, TRIPI_AUTH_CRED_OK);
+    CHECK(tripi_auth_ct_digest_eq(e1.token_digest, e2.token_digest));
+    CHECK(tripi_auth_ct_digest_eq(e1.token_digest, e3.token_digest));
+    CHECK_STREQ(e1.bearer_sha256_hex, e2.bearer_sha256_hex);
+
+    /* Conflicting Authorization + x-api-key rejected */
+    const char *conflict = "Authorization: Bearer token-A\r\nx-api-key: token-B\r\n\r\n";
+    CHECK(tripi_auth_parse_header_block(conflict, strlen(conflict), &e1, err, sizeof(err)) != 0);
+    CHECK_EQ_INT(e1.cred_status, TRIPI_AUTH_CRED_ERR_CONFLICTING);
+
+    /* Duplicate Authorization (even with identical token!) rejected */
+    const char *dup_auth = "Authorization: Bearer same-tok\r\nAuthorization: Bearer same-tok\r\n\r\n";
+    CHECK(tripi_auth_parse_header_block(dup_auth, strlen(dup_auth), &e1, err, sizeof(err)) != 0);
+    CHECK_EQ_INT(e1.cred_status, TRIPI_AUTH_CRED_ERR_DUPLICATE);
+
+    /* Duplicate X-API-Key rejected */
+    const char *dup_key = "X-API-Key: same-tok\r\nx-api-key: same-tok\r\n\r\n";
+    CHECK(tripi_auth_parse_header_block(dup_key, strlen(dup_key), &e1, err, sizeof(err)) != 0);
+    CHECK_EQ_INT(e1.cred_status, TRIPI_AUTH_CRED_ERR_DUPLICATE);
+
+    /* Empty, malformed, non-canonical scheme, internal whitespace */
+    const char *bad_hdrs[] = {
+        "Authorization: \r\n\r\n",
+        "Authorization: Bearer\r\n\r\n",
+        "Authorization: Bearer \r\n\r\n",
+        "Authorization: bearer lowercase-scheme\r\n\r\n",
+        "Authorization: Basic dXNlcjpwYXNz\r\n\r\n",
+        "Authorization: Bearer two words\r\n\r\n",
+        "Authorization: Bearer  extra-space\r\n\r\n",
+        "X-API-Key: \r\n\r\n",
+        "X-API-Key: Bearer spaces-not-allowed\r\n\r\n",
+        "Authorization: Bearer bare-lf\n",
+    };
+    for (size_t i = 0; i < sizeof(bad_hdrs) / sizeof(bad_hdrs[0]); i++) {
+        CHECK(tripi_auth_parse_header_block(bad_hdrs[i], strlen(bad_hdrs[i]), &e1, err, sizeof(err)) != 0);
+    }
+
+    /* Oversized token (256 chars) rejected */
+    char over_tok[300];
+    memset(over_tok, 'a', 256);
+    over_tok[256] = '\0';
+    TriPiAuthRawHeader rh = { "X-API-Key", 9, over_tok, 256 };
+    CHECK(tripi_auth_parse_raw_headers(&rh, 1, &e1, err, sizeof(err)) != 0);
+    CHECK_EQ_INT(e1.cred_status, TRIPI_AUTH_CRED_ERR_OVERSIZED);
+
+    /* Tenant header parsing: X-TriPi-Tenant & X-Tenant-Id matching vs conflicting */
+    const char *th_ok = "X-Tenant-Id: acme\r\nX-TriPi-Tenant: acme\r\n\r\n";
+    CHECK_EQ_INT(tripi_auth_parse_header_block(th_ok, strlen(th_ok), &e1, err, sizeof(err)), 0);
+    CHECK(e1.has_tenant_hdr && !e1.tenant_hdr_invalid && !e1.tenant_hdr_conflicting);
+    CHECK_STREQ(e1.tenant_hdr, "acme");
+
+    const char *th_bad = "X-Tenant-Id: acme\r\nX-TriPi-Tenant: other\r\n\r\n";
+    CHECK_EQ_INT(tripi_auth_parse_header_block(th_bad, strlen(th_bad), &e1, err, sizeof(err)), 0);
+    CHECK(e1.has_tenant_hdr && e1.tenant_hdr_invalid && e1.tenant_hdr_conflicting);
+
+    g_tests_run++;
+}
+
+/* ============================================================================
+ * 3. CORS Preflight Allow/Deny Matrix
+ * ============================================================================ */
+static void test_cors_preflight(void) {
+    char h1[TRIPI_SHA256_HEX];
+    sha256_str_hex("cors-test-key-01", h1);
+    char cfg[1024], err[256];
+    TriPiAuth auth = {0};
+
+    /* Scoped mode without cors config: cross-origin preflight denied (403) */
+    snprintf(cfg, sizeof(cfg),
+        "{\"keys\":[{\"key_sha256\":\"%s\",\"tenant_id\":\"acme\","
+        "\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":1,\"tpm\":1000}]}", h1);
+    CHECK_EQ_INT(tripi_auth_init_from_json(&auth, cfg, strlen(cfg), err, sizeof(err)), 0);
+
+    TriPiAuthCorsDecision cd;
+    CHECK(tripi_auth_eval_cors_preflight_parts(&auth, "https://evil.example", "POST", "Authorization", 0, &cd) != 0);
+    CHECK(!cd.allowed);
+    CHECK_EQ_INT(cd.http_status, 403);
+    tripi_auth_destroy(&auth);
+
+    /* Scoped mode with explicit narrow CORS allowlist */
+    snprintf(cfg, sizeof(cfg),
+        "{"
+        "  \"cors\": {"
+        "    \"allowed_origins\": [\"https://ui.example.com\"],"
+        "    \"allowed_methods\": [\"GET\", \"POST\", \"OPTIONS\"],"
+        "    \"allowed_headers\": [\"Authorization\", \"Content-Type\", \"X-TriPi-Tenant\"],"
+        "    \"allow_credentials\": true,"
+        "    \"max_age_seconds\": 120"
+        "  },"
+        "  \"keys\":[{\"key_sha256\":\"%s\",\"tenant_id\":\"acme\","
+        "  \"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":1,\"tpm\":1000}]"
+        "}", h1);
+    CHECK_EQ_INT(tripi_auth_init_from_json(&auth, cfg, strlen(cfg), err, sizeof(err)), 0);
+
+    /* Allowed origin + method + headers (case-insensitive header matching) */
+    CHECK_EQ_INT(tripi_auth_eval_cors_preflight_parts(
+        &auth, "https://ui.example.com", "POST", "authorization, content-type, x-tripi-tenant", 0, &cd), 0);
+    CHECK(cd.allowed);
+    CHECK_EQ_INT(cd.http_status, 204);
+    CHECK(cd.vary_origin);
+    CHECK(cd.allow_credentials);
+    CHECK_STREQ(cd.allow_origin, "https://ui.example.com");
+
+    char hdr_buf[512];
+    CHECK(tripi_auth_format_cors_headers(&cd, hdr_buf, sizeof(hdr_buf)) > 0);
+    CHECK(strstr(hdr_buf, "Access-Control-Allow-Origin: https://ui.example.com\r\n") != NULL);
+    CHECK(strstr(hdr_buf, "Vary: Origin\r\n") != NULL);
+    CHECK(strstr(hdr_buf, "Access-Control-Allow-Credentials: true\r\n") != NULL);
+    CHECK(strstr(hdr_buf, "Access-Control-Max-Age: 120\r\n") != NULL);
+
+    /* Non-OPTIONS origin helper */
+    char allow_orig[256];
+    bool vary = false, creds = false;
+    CHECK(tripi_auth_eval_cors_origin(&auth, "https://ui.example.com", allow_orig, sizeof(allow_orig), &vary, &creds));
+    CHECK_STREQ(allow_orig, "https://ui.example.com");
+    CHECK(vary && creds);
+    CHECK(!tripi_auth_eval_cors_origin(&auth, "https://other.example.com", allow_orig, sizeof(allow_orig), &vary, &creds));
+
+    /* Denied origin -> 403 */
+    CHECK(tripi_auth_eval_cors_preflight_parts(&auth, "https://other.example.com", "POST", "Authorization", 0, &cd) != 0);
+    CHECK_EQ_INT(cd.http_status, 403);
+
+    /* Disallowed method -> 405 */
+    CHECK(tripi_auth_eval_cors_preflight_parts(&auth, "https://ui.example.com", "DELETE", "Authorization", 0, &cd) != 0);
+    CHECK_EQ_INT(cd.http_status, 405);
+
+    /* Disallowed requested header -> 403 */
+    CHECK(tripi_auth_eval_cors_preflight_parts(&auth, "https://ui.example.com", "POST", "Authorization, X-Forbidden", 0, &cd) != 0);
+    CHECK_EQ_INT(cd.http_status, 403);
+
+    /* Malformed header list / trailing comma / body on OPTIONS / missing method -> 400 */
+    CHECK(tripi_auth_eval_cors_preflight_parts(&auth, "https://ui.example.com", "POST", "Authorization,,Content-Type", 0, &cd) != 0);
+    CHECK_EQ_INT(cd.http_status, 400);
+    CHECK(tripi_auth_eval_cors_preflight_parts(&auth, "https://ui.example.com", "POST", "Authorization,", 0, &cd) != 0);
+    CHECK_EQ_INT(cd.http_status, 400);
+    CHECK(tripi_auth_eval_cors_preflight_parts(&auth, "https://ui.example.com", "POST", "Authorization", 12, &cd) != 0);
+    CHECK_EQ_INT(cd.http_status, 400);
+    CHECK(tripi_auth_eval_cors_preflight_parts(&auth, "https://ui.example.com", NULL, NULL, 0, &cd) != 0);
+    CHECK_EQ_INT(cd.http_status, 400);
+    tripi_auth_destroy(&auth);
+
+    /* Legacy mode default wildcard CORS works */
+    CHECK_EQ_INT(tripi_auth_init_none(&auth, err, sizeof(err)), 0);
+    CHECK_EQ_INT(tripi_auth_eval_cors_preflight_parts(&auth, "https://any.example", "POST", "Authorization", 0, &cd), 0);
+    CHECK(cd.allowed && !cd.vary_origin && !cd.allow_credentials);
+    CHECK_STREQ(cd.allow_origin, "*");
+    tripi_auth_destroy(&auth);
+
+    g_tests_run++;
+}
+
+/* ============================================================================
+ * 4. Complete 401/403/503 Access Policy Matrix (Scoped, Legacy Key, No-Auth)
+ * ============================================================================ */
+static void test_access_policy_matrix(void) {
+    char hi[TRIPI_SHA256_HEX], hm[TRIPI_SHA256_HEX], ha[TRIPI_SHA256_HEX];
+    sha256_str_hex("tok-infer-only", hi);
+    sha256_str_hex("tok-metrics-only", hm);
+    sha256_str_hex("tok-admin-only", ha);
+
+    char cfg[2048], err[256];
+    TriPiAuth auth = {0};
+    TriPiAuthPrincipal p;
+    TriPiHttpAuthzDecision dec;
+
+    /* ---- A. Scoped mode with admin_enabled=false (default) ---- */
+    snprintf(cfg, sizeof(cfg),
+        "{\"keys\":["
+        "  {\"key_id\":\"inf\",\"key_sha256\":\"%s\",\"tenant_id\":\"t-inf\",\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":2,\"tpm\":1000},"
+        "  {\"key_id\":\"met\",\"key_sha256\":\"%s\",\"tenant_id\":\"t-met\",\"scopes\":[\"metrics\"],\"rpm\":10,\"max_concurrent\":2,\"tpm\":1000},"
+        "  {\"key_id\":\"adm\",\"key_sha256\":\"%s\",\"tenant_id\":\"t-adm\",\"scopes\":[\"admin\"],\"rpm\":10,\"max_concurrent\":2,\"tpm\":1000}"
+        "]}", hi, hm, ha);
+    CHECK_EQ_INT(tripi_auth_init_from_json(&auth, cfg, strlen(cfg), err, sizeof(err)), 0);
+    CHECK(!tripi_auth_admin_enabled(&auth));
+
+    /* Public /health and /ready require NO credentials */
+    TriPiHttpReq r_health = make_req("GET", "/health", NULL, NULL, NULL);
+    TriPiHttpReq r_ready  = make_req("GET", "/ready", NULL, NULL, NULL);
+    TriPiHttpReq r_post_h = make_req("POST", "/health", NULL, NULL, NULL);
+    TriPiHttpReq r_trav   = make_req("GET", "/v1/admin/../health", "tok-infer-only", NULL, NULL);
+    CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r_health, NULL, &p, &dec), 0);
+    CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r_ready, NULL, &p, &dec), 0);
+    /* POST /health and traversal /v1/admin/../health MUST NOT bypass auth */
+    CHECK(tripi_auth_authorize_http(&auth, &r_post_h, NULL, &p, &dec) != 0);
+    CHECK_EQ_INT(dec.status, 401);
+    CHECK(tripi_auth_authorize_http(&auth, &r_trav, NULL, &p, &dec) != 0);
+    CHECK_EQ_INT(dec.status, 403);
+
+    /* Missing/wrong credentials -> 401 across inference, metrics, admin, recall, unknown */
+    const char *protected_paths[] = {
+        "/v1/chat/completions", "/api/chat", "/metrics", "/metrics/prometheus",
+        "/v1/admin/drain", "/api/delete", "/v1/recall/query", "/v1/nonexistent"
+    };
+    for (size_t i = 0; i < sizeof(protected_paths) / sizeof(protected_paths[0]); i++) {
+        TriPiHttpReq r0 = make_req("POST", protected_paths[i], NULL, NULL, NULL);
+        CHECK(tripi_auth_authorize_http(&auth, &r0, NULL, &p, &dec) != 0);
+        CHECK_EQ_INT(dec.status, 401);
+
+        TriPiHttpReq rbad = make_req("POST", protected_paths[i], "wrong-token", NULL, NULL);
+        CHECK(tripi_auth_authorize_http(&auth, &rbad, NULL, &p, &dec) != 0);
+        CHECK_EQ_INT(dec.status, 401);
+    }
+
+    /* Inference-only key (via Bearer AND x-api-key): inference/MKKV OK; metrics/admin/recall 403 */
+    TriPiHttpReq r_chat = make_req("POST", "/v1/chat/completions", "tok-infer-only", NULL, NULL);
+    CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r_chat, NULL, &p, &dec), 0);
+    CHECK_STREQ(p.tenant_id, "t-inf");
+
+    TriPiHttpReq r_mkkv = make_req("POST", "/v1/mkkv/pages", NULL, "tok-infer-only", NULL);
+    CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r_mkkv, NULL, &p, &dec), 0);
+    CHECK_STREQ(p.tenant_id, "t-inf");
+
+    TriPiHttpReq r_met = make_req("GET", "/metrics", "tok-infer-only", NULL, NULL);
+    CHECK(tripi_auth_authorize_http(&auth, &r_met, NULL, &p, &dec) != 0);
+    CHECK_EQ_INT(dec.status, 403);
+
+    TriPiHttpReq r_prom = make_req("GET", "/metrics/prometheus", "tok-infer-only", NULL, NULL);
+    CHECK(tripi_auth_authorize_http(&auth, &r_prom, NULL, &p, &dec) != 0);
+    CHECK_EQ_INT(dec.status, 403);
+
+    TriPiHttpReq r_adm = make_req("POST", "/v1/admin/drain", "tok-infer-only", NULL, NULL);
+    CHECK(tripi_auth_authorize_http(&auth, &r_adm, NULL, &p, &dec) != 0);
+    CHECK_EQ_INT(dec.status, 403);
+    CHECK(!tripi_auth_can_mutate_model(&auth, &p));
+
+    TriPiHttpReq r_del = make_req("DELETE", "/api/delete", "tok-infer-only", NULL, NULL);
+    CHECK(tripi_auth_authorize_http(&auth, &r_del, NULL, &p, &dec) != 0);
+    CHECK_EQ_INT(dec.status, 403);
+
+    /* Metrics-only key: metrics/prometheus OK; inference & admin 403 */
+    r_met = make_req("GET", "/metrics", "tok-metrics-only", NULL, NULL);
+    CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r_met, NULL, &p, &dec), 0);
+    r_prom = make_req("GET", "/metrics/prometheus", NULL, "tok-metrics-only", NULL);
+    CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r_prom, NULL, &p, &dec), 0);
+    r_chat = make_req("POST", "/v1/chat/completions", "tok-metrics-only", NULL, NULL);
+    CHECK(tripi_auth_authorize_http(&auth, &r_chat, NULL, &p, &dec) != 0);
+    CHECK_EQ_INT(dec.status, 403);
+
+    /* Admin-only key with admin_enabled=false -> 503 Service Unavailable! */
+    r_adm = make_req("POST", "/v1/admin/drain", "tok-admin-only", NULL, NULL);
+    CHECK(tripi_auth_authorize_http(&auth, &r_adm, NULL, &p, &dec) != 0);
+    CHECK_EQ_INT(dec.status, 503);
+    CHECK(!tripi_auth_can_mutate_model(&auth, &p));
+
+    /* Enable admin -> admin-only key now ALLOWED on /v1/admin/... and model mutation! */
+    CHECK_EQ_INT(tripi_auth_set_admin_enabled(&auth, true), 0);
+    CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r_adm, NULL, &p, &dec), 0);
+    CHECK(tripi_auth_can_mutate_model(&auth, &p));
+
+    TriPiHttpReq r_blob = make_req("POST", "/api/blobs/sha256:abcd", "tok-admin-only", NULL, NULL);
+    CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r_blob, NULL, &p, &dec), 0);
+    /* Still denied on inference and metrics */
+    r_chat = make_req("POST", "/v1/chat/completions", "tok-admin-only", NULL, NULL);
+    CHECK(tripi_auth_authorize_http(&auth, &r_chat, NULL, &p, &dec) != 0);
+    CHECK_EQ_INT(dec.status, 403);
+    tripi_auth_destroy(&auth);
+
+    /* ---- B. Legacy --api-key mode: NO implicit elevation to admin! ---- */
+    CHECK_EQ_INT(tripi_auth_init_legacy_key(&auth, "legacy-master-key", err, sizeof(err)), 0);
+    /* Cannot enable admin in legacy mode */
+    CHECK(tripi_auth_set_admin_enabled(&auth, true) != 0);
+
+    CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r_health, NULL, &p, &dec), 0);
+    CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r_ready, NULL, &p, &dec), 0);
+
+    /* Missing/wrong key -> 401 */
+    TriPiHttpReq r_leg_miss = make_req("POST", "/v1/chat/completions", NULL, NULL, NULL);
+    CHECK(tripi_auth_authorize_http(&auth, &r_leg_miss, NULL, &p, &dec) != 0);
+    CHECK_EQ_INT(dec.status, 401);
+
+    TriPiHttpReq r_leg_bad = make_req("POST", "/v1/chat/completions", "wrong-key", NULL, NULL);
+    CHECK(tripi_auth_authorize_http(&auth, &r_leg_bad, NULL, &p, &dec) != 0);
+    CHECK_EQ_INT(dec.status, 401);
+
+    /* Valid legacy key: inference & metrics & recall allowed */
+    TriPiHttpReq r_leg_inf = make_req("POST", "/v1/chat/completions", "legacy-master-key", NULL, NULL);
+    CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r_leg_inf, NULL, &p, &dec), 0);
+    CHECK(p.authenticated);
+
+    TriPiHttpReq r_leg_met = make_req("GET", "/metrics/prometheus", NULL, "legacy-master-key", NULL);
+    CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r_leg_met, NULL, &p, &dec), 0);
+
+    TriPiHttpReq r_leg_rec = make_req("POST", "/v1/recall/query", "legacy-master-key", NULL, NULL);
+    CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r_leg_rec, NULL, &p, &dec), 0);
+
+    /* Valid legacy key DENIED (403) on /v1/admin/... and model mutation — even with X-Tenant-Id: admin! */
+    const char *admin_paths[] = {
+        "/v1/admin/drain", "/v1/admin/models/m1/unload", "/api/create", "/api/delete", "/api/pull", "/api/blobs/x"
+    };
+    for (size_t i = 0; i < sizeof(admin_paths) / sizeof(admin_paths[0]); i++) {
+        TriPiHttpReq r_leg_adm = make_req("POST", admin_paths[i], "legacy-master-key", NULL, "admin");
+        CHECK(tripi_auth_authorize_http(&auth, &r_leg_adm, NULL, &p, &dec) != 0);
+        CHECK_EQ_INT(dec.status, 403);
+        CHECK(!tripi_auth_can_mutate_model(&auth, &p));
+    }
+    tripi_auth_destroy(&auth);
+
+    /* ---- C. Legacy no-auth mode: inference & metrics allowed; admin disabled (503) ---- */
+    CHECK_EQ_INT(tripi_auth_init_none(&auth, err, sizeof(err)), 0);
+    TriPiHttpReq r_noauth_inf = make_req("POST", "/v1/chat/completions", NULL, NULL, "admin");
+    CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r_noauth_inf, NULL, &p, &dec), 0);
+    CHECK(!tripi_auth_can_mutate_model(&auth, &p));
+
+    TriPiHttpReq r_noauth_met = make_req("GET", "/metrics", NULL, NULL, NULL);
+    CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r_noauth_met, NULL, &p, &dec), 0);
+
+    TriPiHttpReq r_noauth_adm = make_req("POST", "/v1/admin/drain", NULL, NULL, "admin");
+    CHECK(tripi_auth_authorize_http(&auth, &r_noauth_adm, NULL, &p, &dec) != 0);
+    CHECK_EQ_INT(dec.status, 503);
+    tripi_auth_destroy(&auth);
+
+    g_tests_run++;
+}
+
+/* ============================================================================
+ * 5. Tenant Spoof Rejection & Legacy Tenant Namespace Parity
+ * ============================================================================ */
+static void test_tenant_spoof_and_legacy_parity(void) {
+    char h1[TRIPI_SHA256_HEX];
+    sha256_str_hex("scoped-acme-tok", h1);
+    char cfg[512], err[256], eff[64];
+    int st = 0;
+    TriPiAuth auth = {0};
+    TriPiAuthPrincipal p;
+    TriPiHttpAuthzDecision dec;
+
+    /* Scoped mode */
+    snprintf(cfg, sizeof(cfg),
+        "{\"keys\":[{\"key_sha256\":\"%s\",\"tenant_id\":\"acme\","
+        "\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":1,\"tpm\":1000}]}", h1);
+    CHECK_EQ_INT(tripi_auth_init_from_json(&auth, cfg, strlen(cfg), err, sizeof(err)), 0);
+
+    /* Matching header & body -> OK */
+    TriPiHttpReq r_ok = make_req("POST", "/v1/chat/completions", "scoped-acme-tok", NULL, "acme");
+    CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r_ok, NULL, &p, &dec), 0);
+    CHECK_EQ_INT(tripi_auth_resolve_tenant(&auth, &p, &r_ok, "acme", 4, eff, sizeof(eff), &st, err, sizeof(err)), 0);
+    CHECK_STREQ(eff, "acme");
+
+    /* Omitted header & body -> resolves to authenticated principal's tenant */
+    TriPiHttpReq r_omit = make_req("POST", "/v1/chat/completions", "scoped-acme-tok", NULL, NULL);
+    CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r_omit, NULL, &p, &dec), 0);
+    CHECK_EQ_INT(tripi_auth_resolve_tenant(&auth, &p, &r_omit, NULL, 0, eff, sizeof(eff), &st, err, sizeof(err)), 0);
+    CHECK_STREQ(eff, "acme");
+
+    /* Header spoof via X-Tenant-Id -> rejected at pre-body authz with 403! */
+    TriPiHttpReq r_spoof_hdr = make_req("POST", "/v1/chat/completions", "scoped-acme-tok", NULL, "victim");
+    CHECK(tripi_auth_authorize_http(&auth, &r_spoof_hdr, NULL, &p, &dec) != 0);
+    CHECK_EQ_INT(dec.status, 403);
+
+    /* Header spoof via X-TriPi-Tenant -> rejected at pre-body authz with 403! */
+    const char *raw_tripi_spoof =
+        "Authorization: Bearer scoped-acme-tok\r\n"
+        "X-TriPi-Tenant: victim\r\n\r\n";
+    TriPiAuthExtractedHeaders ext;
+    CHECK_EQ_INT(tripi_auth_parse_header_block(raw_tripi_spoof, strlen(raw_tripi_spoof), &ext, err, sizeof(err)), 0);
+    CHECK(tripi_auth_authorize_extracted(&auth, "POST", "/v1/chat/completions", 0, &ext, NULL, &p, &dec) != 0);
+    CHECK_EQ_INT(dec.status, 403);
+
+    /* JSON body tenant spoof -> rejected with 403! */
+    CHECK(tripi_auth_resolve_tenant(&auth, &p, &r_omit, "victim", 6, eff, sizeof(eff), &st, err, sizeof(err)) != 0);
+    CHECK_EQ_INT(st, 403);
+
+    /* Invalid/NUL/truncated tenant -> rejected with 400! */
+    const char nul_ten[5] = { 'a', 'c', '\0', 'm', 'e' };
+    CHECK(tripi_auth_resolve_tenant(&auth, &p, &r_omit, nul_ten, sizeof(nul_ten), eff, sizeof(eff), &st, err, sizeof(err)) != 0);
+    CHECK_EQ_INT(st, 400);
+
+    CHECK(tripi_auth_resolve_tenant(&auth, &p, &r_omit, "../etc", 6, eff, sizeof(eff), &st, err, sizeof(err)) != 0);
+    CHECK_EQ_INT(st, 400);
+
+    TriPiHttpReq r_trunc = r_omit;
+    r_trunc.tenant_hdr_truncated = true;
+    CHECK(tripi_auth_resolve_tenant(&auth, &p, &r_trunc, NULL, 0, eff, sizeof(eff), &st, err, sizeof(err)) != 0);
+    CHECK_EQ_INT(st, 400);
+    tripi_auth_destroy(&auth);
+
+    /* Legacy --api-key tenant parity with resolve_http_tenant_id_parts() */
+    CHECK_EQ_INT(tripi_auth_init_legacy_key(&auth, "secret-xyz", err, sizeof(err)), 0);
+    TriPiHttpReq r_leg = make_req("POST", "/v1/chat/completions", "secret-xyz", NULL, NULL);
+    CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r_leg, NULL, &p, &dec), 0);
+
+    char exp_ahash[TRIPI_SHA256_HEX], exp_thash[TRIPI_SHA256_HEX], exp_out[64];
+    sha256_str_hex("Bearer secret-xyz", exp_ahash);
+    snprintf(exp_out, sizeof(exp_out), "auth_%.16s", exp_ahash);
+    CHECK_EQ_INT(tripi_auth_resolve_tenant(&auth, &p, &r_leg, NULL, 0, eff, sizeof(eff), &st, err, sizeof(err)), 0);
+    CHECK_STREQ(eff, exp_out);
+
+    sha256_str_hex("sub-tenant", exp_thash);
+    snprintf(exp_out, sizeof(exp_out), "auth_%.16s_%.16s", exp_ahash, exp_thash);
+    CHECK_EQ_INT(tripi_auth_resolve_tenant(&auth, &p, &r_leg, "sub-tenant", 10, eff, sizeof(eff), &st, err, sizeof(err)), 0);
+    CHECK_STREQ(eff, exp_out);
+
+    /* Legacy oversized (>63) rejected with 400 */
+    char long64[65];
+    memset(long64, 'x', 64);
+    long64[64] = '\0';
+    CHECK(tripi_auth_resolve_tenant(&auth, &p, &r_leg, long64, 64, eff, sizeof(eff), &st, err, sizeof(err)) != 0);
+    CHECK_EQ_INT(st, 400);
+    tripi_auth_destroy(&auth);
+
+    /* Legacy no-auth tenant parity */
+    CHECK_EQ_INT(tripi_auth_init_none(&auth, err, sizeof(err)), 0);
+    TriPiHttpReq r_anon = make_req("POST", "/v1/chat/completions", NULL, NULL, NULL);
+    CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r_anon, NULL, &p, &dec), 0);
+    CHECK_EQ_INT(tripi_auth_resolve_tenant(&auth, &p, &r_anon, NULL, 0, eff, sizeof(eff), &st, err, sizeof(err)), 0);
+    CHECK_STREQ(eff, "default");
+    CHECK_EQ_INT(tripi_auth_resolve_tenant(&auth, &p, &r_anon, "team-a", 6, eff, sizeof(eff), &st, err, sizeof(err)), 0);
+    CHECK_STREQ(eff, "team-a");
+    tripi_auth_destroy(&auth);
+
+    g_tests_run++;
+}
+
+/* ============================================================================
+ * 6. Scoped-Mode Recall / Tool-Archive / MCP Isolation Guard
+ * ============================================================================ */
+static void test_recall_isolation_guard(void) {
+    char h1[TRIPI_SHA256_HEX];
+    sha256_str_hex("recall-guard-key", h1);
+    char cfg[512], err[256], diag[256];
+    int st = 0;
+    bool inject = true, eff_auto = true;
+    TriPiAuth auth = {0};
+
+    /* Scoped mode: deny recall store, tool archive, MCP endpoints, explicit requests, & auto-recall */
+    snprintf(cfg, sizeof(cfg),
+        "{\"keys\":[{\"key_sha256\":\"%s\",\"tenant_id\":\"acme\","
+        "\"scopes\":[\"inference\",\"metrics\",\"admin\"],\"rpm\":10,\"max_concurrent\":2,\"tpm\":1000}]}", h1);
+    CHECK_EQ_INT(tripi_auth_init_from_json(&auth, cfg, strlen(cfg), err, sizeof(err)), 0);
+
+    CHECK(!tripi_auth_recall_allowed(&auth, &st, err, sizeof(err)));
+    CHECK_EQ_INT(st, 403);
+
+    /* All 5 MCP / recall endpoints return 403 in scoped mode even with full scopes */
+    const char *recall_eps[] = {
+        "/v1/recall/query", "/v1/recall/ingest", "/v1/recall/compress",
+        "/v1/recall/range", "/v1/recall/reindex"
+    };
+    for (size_t i = 0; i < sizeof(recall_eps) / sizeof(recall_eps[0]); i++) {
+        TriPiHttpReq r = make_req("POST", recall_eps[i], "recall-guard-key", NULL, NULL);
+        TriPiAuthPrincipal p;
+        TriPiHttpAuthzDecision dec;
+        CHECK(tripi_auth_authorize_http(&auth, &r, NULL, &p, &dec) != 0);
+        CHECK_EQ_INT(dec.status, 403);
+    }
+
+    /* Per-request check (OpenAI & Ollama): auto-recall suppressed; explicit recall -> 403 */
+    CHECK_EQ_INT(tripi_auth_check_recall_request(&auth, NULL, false, true, &inject, &st, err, sizeof(err)), 0);
+    CHECK(!inject);
+    CHECK(tripi_auth_check_recall_request(&auth, NULL, true, false, &inject, &st, err, sizeof(err)) != 0);
+    CHECK_EQ_INT(st, 403);
+    CHECK(!inject);
+
+    /* Startup config check: strict_reject=true rejects --recall-auto; strict_reject=false disables it */
+    CHECK_EQ_INT(tripi_auth_validate_startup_recall_config(
+        &auth, true, false, true, true, &eff_auto, diag, sizeof(diag)), -1);
+    CHECK(!eff_auto);
+    CHECK(strstr(diag, "--recall-auto") != NULL);
+
+    CHECK_EQ_INT(tripi_auth_validate_startup_recall_config(
+        &auth, true, false, true, false, &eff_auto, diag, sizeof(diag)), 1);
+    CHECK(!eff_auto);
+    CHECK(strstr(diag, "disabling") != NULL);
+
+    CHECK_EQ_INT(tripi_auth_validate_startup_recall_config(
+        &auth, true, false, false, true, &eff_auto, diag, sizeof(diag)), 1);
+    CHECK(!eff_auto);
+    tripi_auth_destroy(&auth);
+
+    /* Legacy modes: recall allowed */
+    CHECK_EQ_INT(tripi_auth_init_legacy_key(&auth, "leg-key", err, sizeof(err)), 0);
+    CHECK(tripi_auth_recall_allowed(&auth, &st, err, sizeof(err)));
+    CHECK_EQ_INT(st, 200);
+    CHECK_EQ_INT(tripi_auth_check_recall_request(&auth, NULL, false, true, &inject, &st, err, sizeof(err)), 0);
+    CHECK(inject);
+    CHECK_EQ_INT(tripi_auth_validate_startup_recall_config(
+        &auth, true, false, true, true, &eff_auto, diag, sizeof(diag)), 0);
+    CHECK(eff_auto);
+    tripi_auth_destroy(&auth);
+
+    g_tests_run++;
+}
+
+/* ============================================================================
+ * 7. Shared Per-Tenant Quotas, Window Reset, Partial Reconcile & Lease Safety
+ * ============================================================================ */
+static void test_shared_quotas_and_lease_invariants(void) {
+    char ha1[TRIPI_SHA256_HEX], ha2[TRIPI_SHA256_HEX], hb1[TRIPI_SHA256_HEX];
+    sha256_str_hex("acme-key-1", ha1);
+    sha256_str_hex("acme-key-2", ha2);
+    sha256_str_hex("beta-key-1", hb1);
+
+    char cfg[2048], err[256];
+    snprintf(cfg, sizeof(cfg),
+        "{\"admin_enabled\":true,\"keys\":["
+        "  {\"key_id\":\"a1\",\"key_sha256\":\"%s\",\"tenant_id\":\"acme\","
+        "   \"scopes\":[\"inference\",\"admin\"],\"rpm\":3,\"max_concurrent\":2,\"tpm\":1000},"
+        "  {\"key_id\":\"a2\",\"key_sha256\":\"%s\",\"tenant_id\":\"acme\","
+        "   \"scopes\":[\"inference\",\"metrics\"],\"rpm\":3,\"max_concurrent\":2,\"tpm\":1000},"
+        "  {\"key_id\":\"b1\",\"key_sha256\":\"%s\",\"tenant_id\":\"beta\","
+        "   \"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":2,\"tpm\":5000}"
+        "]}", ha1, ha2, hb1);
+
+    TriPiAuth auth = {0};
+    CHECK_EQ_INT(tripi_auth_init_from_json(&auth, cfg, strlen(cfg), err, sizeof(err)), 0);
+
+    FakeClock fc = { PTHREAD_MUTEX_INITIALIZER, 100.0 };
+    tripi_auth_set_clock(&auth, fake_clock_fn, &fc);
+
+    TriPiHttpReq r_a1 = make_req("POST", "/v1/chat/completions", "acme-key-1", NULL, NULL);
+    TriPiHttpReq r_a2 = make_req("POST", "/v1/chat/completions", NULL, "acme-key-2", NULL);
+    TriPiHttpReq r_b1 = make_req("POST", "/v1/chat/completions", "beta-key-1", NULL, NULL);
+    TriPiAuthPrincipal pa1, pa2, pb1;
+    TriPiHttpAuthzDecision dec;
+    CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r_a1, NULL, &pa1, &dec), 0);
+    CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r_a2, NULL, &pa2, &dec), 0);
+    CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r_b1, NULL, &pb1, &dec), 0);
+    CHECK_EQ_U64(pa1.tenant_index, pa2.tenant_index); /* both keys share tenant bucket */
+
+    /* Zero-release-before-acquire & reconcile-before-acquire assertions */
+    TriPiAuthQuotaLease unacq;
+    tripi_auth_quota_lease_init(&unacq);
+    CHECK(!tripi_auth_quota_lease_is_active(&unacq));
+    CHECK_EQ_INT(tripi_auth_quota_release(&unacq), TRIPI_AUTH_LEASE_ERR_NOT_ACQUIRED);
+    CHECK_EQ_INT(tripi_auth_quota_reconcile(&unacq, 10, 10), TRIPI_AUTH_LEASE_ERR_NOT_ACQUIRED);
+
+    TriPiAuthQuotaSnapshot snap;
+    CHECK_EQ_INT(tripi_auth_tenant_quota_snapshot(&auth, "acme", &snap), 0);
+    CHECK_EQ_U64(snap.in_flight, 0);
+    CHECK_EQ_U64(snap.total_releases, 0);
+
+    /* Acquire 1 via key a1 (600 tokens) + Acquire 2 via key a2 (300 tokens) */
+    TriPiAuthQuotaLease l1, l2, l3, lctrl, lb;
+    tripi_auth_quota_lease_init(&l1);
+    tripi_auth_quota_lease_init(&l2);
+    tripi_auth_quota_lease_init(&l3);
+    tripi_auth_quota_lease_init(&lctrl);
+    tripi_auth_quota_lease_init(&lb);
+    TriPiAuthQuotaResult qr;
+
+    CHECK_EQ_INT(tripi_auth_quota_acquire(&auth, &pa1, 600, &l1, &qr), TRIPI_AUTH_QUOTA_OK);
+    CHECK(qr.allowed && tripi_auth_quota_lease_is_active(&l1));
+
+    /* Re-acquiring on an already-active lease handle is rejected cleanly */
+    CHECK_EQ_INT(tripi_auth_quota_acquire(&auth, &pa1, 10, &l1, &qr), TRIPI_AUTH_QUOTA_ERR_INVALID);
+
+    CHECK_EQ_INT(tripi_auth_quota_acquire(&auth, &pa2, 300, &l2, &qr), TRIPI_AUTH_QUOTA_OK);
+    CHECK(qr.allowed && tripi_auth_quota_lease_is_active(&l2));
+
+    /* 3rd concurrent acquire on acme (via either key) -> 429 concurrency + Retry-After: 1 */
+    CHECK_EQ_INT(tripi_auth_quota_acquire(&auth, &pa1, 50, &l3, &qr), TRIPI_AUTH_QUOTA_DENY_CONCURRENT);
+    CHECK(!qr.allowed);
+    CHECK_EQ_INT(qr.http_status, 429);
+    CHECK_EQ_INT(qr.retry_after_s, 1);
+    CHECK(!tripi_auth_quota_lease_is_active(&l3));
+    /* Failed acquire MUST NOT permit release! */
+    CHECK_EQ_INT(tripi_auth_quota_release(&l3), TRIPI_AUTH_LEASE_ERR_NOT_ACQUIRED);
+
+    /* Control / health / metrics / admin ops stay usable during inference saturation! */
+    CHECK_EQ_INT(tripi_auth_quota_acquire_for_route(&auth, TRIPI_AUTH_ROUTE_ADMIN, &pa1, 0, &lctrl, &qr),
+                 TRIPI_AUTH_QUOTA_OK);
+    CHECK_EQ_INT(tripi_auth_quota_release(&lctrl), TRIPI_AUTH_LEASE_OK);
+    CHECK_EQ_INT(tripi_auth_quota_release(&lctrl), TRIPI_AUTH_LEASE_ERR_ALREADY_RELEASED);
+
+    /* Independent tenant beta is unaffected by acme's saturation */
+    CHECK_EQ_INT(tripi_auth_quota_acquire(&auth, &pb1, 500, &lb, &qr), TRIPI_AUTH_QUOTA_OK);
+    CHECK_EQ_INT(tripi_auth_quota_release(&lb), TRIPI_AUTH_LEASE_OK);
+
+    /* Partial generation reconcile on l1: reserved 600, actual 100 prompt + 50 gen = 150 (refunds 450) */
+    CHECK_EQ_INT(tripi_auth_quota_reconcile(&l1, 100, 50), TRIPI_AUTH_LEASE_OK);
+    /* Second reconcile on l1 is rejected cleanly (once-only!) */
+    CHECK_EQ_INT(tripi_auth_quota_reconcile(&l1, 0, 0), TRIPI_AUTH_LEASE_ERR_ALREADY_RECONCILED);
+
+    CHECK_EQ_INT(tripi_auth_tenant_quota_snapshot(&auth, "acme", &snap), 0);
+    CHECK_EQ_U64(snap.in_flight, 2);
+    CHECK_EQ_U64(snap.requests_in_window, 2);
+    CHECK_EQ_U64(snap.tokens_in_window, 450); /* 150 + 300 */
+
+    /* Release l1 EXACTLY ONCE (second release rejected without decrementing in_flight) */
+    CHECK_EQ_INT(tripi_auth_quota_release(&l1), TRIPI_AUTH_LEASE_OK);
+    CHECK(!tripi_auth_quota_lease_is_active(&l1));
+    CHECK_EQ_INT(tripi_auth_quota_release(&l1), TRIPI_AUTH_LEASE_ERR_ALREADY_RELEASED);
+    CHECK_EQ_INT(tripi_auth_quota_reconcile(&l1, 1, 1), TRIPI_AUTH_LEASE_ERR_ALREADY_RELEASED);
+
+    /* TPM saturation check: 450 used out of 1000 -> requesting 600 denied (429 + Retry-After) */
+    fake_clock_set(&fc, 145.2); /* 14.8s left -> Retry-After = 15 */
+    CHECK_EQ_INT(tripi_auth_quota_acquire(&auth, &pa2, 600, &l3, &qr), TRIPI_AUTH_QUOTA_DENY_TPM);
+    CHECK_EQ_INT(qr.http_status, 429);
+    CHECK_EQ_INT(qr.retry_after_s, 15);
+
+    /* Requesting 550 succeeds (450 + 550 == 1000, RPM now 3/3) */
+    CHECK_EQ_INT(tripi_auth_quota_acquire(&auth, &pa2, 550, &l3, &qr), TRIPI_AUTH_QUOTA_OK);
+    /* Release l2 so concurrency is 1/2, leaving RPM 3/3 saturated */
+    CHECK_EQ_INT(tripi_auth_quota_reconcile(&l2, 200, 150), TRIPI_AUTH_LEASE_OK); /* overrun +50 -> 1050 */
+    CHECK_EQ_INT(tripi_auth_quota_release(&l2), TRIPI_AUTH_LEASE_OK);
+
+    fake_clock_set(&fc, 159.9); /* 0.1s left -> Retry-After = 1 */
+    TriPiAuthQuotaLease l4;
+    tripi_auth_quota_lease_init(&l4);
+    CHECK_EQ_INT(tripi_auth_quota_acquire(&auth, &pa1, 1, &l4, &qr), TRIPI_AUTH_QUOTA_DENY_RPM);
+    CHECK_EQ_INT(qr.http_status, 429);
+    CHECK_EQ_INT(qr.retry_after_s, 1);
+
+    /* Window rollover at t=160.0s: RPM & TPM reset, while l3 STILL occupies 1 in-flight slot! */
+    fake_clock_advance(&fc, 0.2); /* t = 160.1s */
+    /* Reconcile l3 AFTER window rollover (reserved 550, actual 100): must NOT underflow new window! */
+    CHECK_EQ_INT(tripi_auth_quota_reconcile(&l3, 60, 40), TRIPI_AUTH_LEASE_OK);
+    CHECK_EQ_INT(tripi_auth_tenant_quota_snapshot(&auth, "acme", &snap), 0);
+    CHECK_EQ_U64(snap.tokens_in_window, 0);
+    CHECK_EQ_U64(snap.requests_in_window, 0);
+    CHECK_EQ_U64(snap.in_flight, 1); /* l3 still active */
+
+    /* New window accepts fresh acquires immediately */
+    CHECK_EQ_INT(tripi_auth_quota_acquire(&auth, &pa1, 400, &l4, &qr), TRIPI_AUTH_QUOTA_OK);
+    CHECK_EQ_INT(tripi_auth_quota_release(&l3), TRIPI_AUTH_LEASE_OK);
+    CHECK_EQ_INT(tripi_auth_quota_reconcile(&l4, 100, 100), TRIPI_AUTH_LEASE_OK);
+    CHECK_EQ_INT(tripi_auth_quota_release(&l4), TRIPI_AUTH_LEASE_OK);
+
+    CHECK_EQ_INT(tripi_auth_tenant_quota_snapshot(&auth, "acme", &snap), 0);
+    CHECK_EQ_U64(snap.in_flight, 0);
+    CHECK_EQ_U64(snap.total_acquires, 4);
+    CHECK_EQ_U64(snap.total_releases, 4);
+    CHECK_EQ_U64(snap.total_reconciles, 4);
+    CHECK_EQ_U64(snap.tokens_in_window, 200);
+
+    tripi_auth_destroy(&auth);
+    pthread_mutex_destroy(&fc.mu);
+    g_tests_run++;
+}
+
+/* ============================================================================
+ * 8. Multi-Threaded TSan Stress: Shared Tenant Quotas & Concurrent Lease Races
+ * ============================================================================ */
+typedef struct {
+    TriPiAuth          *auth;
+    TriPiAuthPrincipal  principal;
+    int                 iters;
+    uint64_t            acquired_ok;
+    uint64_t            tokens_expected;
+} QuotaStressWorker;
+
+static void *quota_stress_thread(void *arg) {
+    QuotaStressWorker *w = (QuotaStressWorker *)arg;
+    for (int i = 0; i < w->iters; i++) {
+        TriPiAuthQuotaLease lease;
+        tripi_auth_quota_lease_init(&lease);
+        TriPiAuthQuotaResult qr;
+        uint64_t reserve = 20u + (uint64_t)(i % 15);
+        TriPiAuthQuotaStatus st = tripi_auth_quota_acquire(w->auth, &w->principal, reserve, &lease, &qr);
+        if (st == TRIPI_AUTH_QUOTA_OK) {
+            w->acquired_ok++;
+            TriPiAuthQuotaSnapshot snap;
+            CHECK_EQ_INT(tripi_auth_tenant_quota_snapshot(w->auth, "shared-ten", &snap), 0);
+            CHECK(snap.in_flight <= 4u); /* max_concurrent == 4 strictly enforced */
+
+            uint64_t pt = 5u + (uint64_t)(i % 7);
+            uint64_t gt = 3u + (uint64_t)(i % 9);
+            CHECK_EQ_INT(tripi_auth_quota_reconcile(&lease, pt, gt), TRIPI_AUTH_LEASE_OK);
+            CHECK_EQ_INT(tripi_auth_quota_reconcile(&lease, 999, 999), TRIPI_AUTH_LEASE_ERR_ALREADY_RECONCILED);
+            w->tokens_expected += (pt + gt);
+
+            CHECK_EQ_INT(tripi_auth_quota_release(&lease), TRIPI_AUTH_LEASE_OK);
+            CHECK_EQ_INT(tripi_auth_quota_release(&lease), TRIPI_AUTH_LEASE_ERR_ALREADY_RELEASED);
+        } else {
+            CHECK_EQ_INT(qr.http_status, 429);
+            CHECK(qr.retry_after_s >= 1);
+            CHECK_EQ_INT(tripi_auth_quota_release(&lease), TRIPI_AUTH_LEASE_ERR_NOT_ACQUIRED);
+            sched_yield();
+        }
+    }
+    return NULL;
+}
+
+typedef struct {
+    TriPiAuthQuotaLease *shared_lease;
+    pthread_barrier_t   *barrier;
+    bool                 also_reconcile;
+    int                  release_ok;
+    int                  reconcile_ok;
+} RaceLeaseWorker;
+
+static void *race_lease_thread(void *arg) {
+    RaceLeaseWorker *w = (RaceLeaseWorker *)arg;
+    pthread_barrier_wait(w->barrier);
+    if (w->also_reconcile) {
+        if (tripi_auth_quota_reconcile(w->shared_lease, 12, 34) == TRIPI_AUTH_LEASE_OK) {
+            w->reconcile_ok = 1;
+        }
+    }
+    if (tripi_auth_quota_release(w->shared_lease) == TRIPI_AUTH_LEASE_OK) {
+        w->release_ok = 1;
+    }
+    return NULL;
+}
+
+static void test_multithreaded_quota_and_lease_races(void) {
+    char h1[TRIPI_SHA256_HEX], h2[TRIPI_SHA256_HEX];
+    sha256_str_hex("stress-key-1", h1);
+    sha256_str_hex("stress-key-2", h2);
+
+    char cfg[1024], err[256];
+    snprintf(cfg, sizeof(cfg),
+        "{\"keys\":["
+        "  {\"key_sha256\":\"%s\",\"tenant_id\":\"shared-ten\",\"scopes\":[\"inference\"],\"rpm\":100000,\"max_concurrent\":4,\"tpm\":10000000},"
+        "  {\"key_sha256\":\"%s\",\"tenant_id\":\"shared-ten\",\"scopes\":[\"inference\"],\"rpm\":100000,\"max_concurrent\":4,\"tpm\":10000000}"
+        "]}", h1, h2);
+
+    TriPiAuth auth = {0};
+    CHECK_EQ_INT(tripi_auth_init_from_json(&auth, cfg, strlen(cfg), err, sizeof(err)), 0);
+
+    FakeClock fc = { PTHREAD_MUTEX_INITIALIZER, 1000.0 };
+    tripi_auth_set_clock(&auth, fake_clock_fn, &fc);
+
+    TriPiHttpReq r1 = make_req("POST", "/v1/chat/completions", "stress-key-1", NULL, NULL);
+    TriPiHttpReq r2 = make_req("POST", "/v1/chat/completions", NULL, "stress-key-2", NULL);
+    TriPiAuthPrincipal p1, p2;
+    TriPiHttpAuthzDecision dec;
+    CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r1, NULL, &p1, &dec), 0);
+    CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r2, NULL, &p2, &dec), 0);
+
+    /* Part 1: 8 threads x 300 iterations across 2 keys of 1 tenant */
+    enum { N_THREADS = 8 };
+    pthread_t tids[N_THREADS];
+    QuotaStressWorker workers[N_THREADS];
+    for (int i = 0; i < N_THREADS; i++) {
+        memset(&workers[i], 0, sizeof(workers[i]));
+        workers[i].auth      = &auth;
+        workers[i].principal = (i % 2 == 0) ? p1 : p2;
+        workers[i].iters     = 300;
+        CHECK_EQ_INT(pthread_create(&tids[i], NULL, quota_stress_thread, &workers[i]), 0);
+    }
+    uint64_t sum_acq = 0, sum_tok = 0;
+    for (int i = 0; i < N_THREADS; i++) {
+        CHECK_EQ_INT(pthread_join(tids[i], NULL), 0);
+        sum_acq += workers[i].acquired_ok;
+        sum_tok += workers[i].tokens_expected;
+    }
+
+    TriPiAuthQuotaSnapshot snap;
+    CHECK_EQ_INT(tripi_auth_tenant_quota_snapshot(&auth, "shared-ten", &snap), 0);
+    CHECK(sum_acq > 0u);
+    CHECK_EQ_U64(snap.in_flight, 0u);
+    CHECK_EQ_U64(snap.total_acquires, sum_acq);
+    CHECK_EQ_U64(snap.total_releases, sum_acq);
+    CHECK_EQ_U64(snap.total_reconciles, sum_acq);
+    CHECK_EQ_U64(snap.tokens_in_window, sum_tok);
+
+    /* Part 2 & 3: 8 threads racing simultaneous release (+ concurrent reconcile) on ONE lease */
+    for (int mode = 0; mode < 2; mode++) {
+        TriPiAuthQuotaLease shared_lease;
+        tripi_auth_quota_lease_init(&shared_lease);
+        TriPiAuthQuotaResult qr;
+        CHECK_EQ_INT(tripi_auth_quota_acquire(&auth, &p1, 100, &shared_lease, &qr), TRIPI_AUTH_QUOTA_OK);
+
+        pthread_barrier_t bar;
+        CHECK_EQ_INT(pthread_barrier_init(&bar, NULL, N_THREADS), 0);
+        RaceLeaseWorker rw[N_THREADS];
+        for (int i = 0; i < N_THREADS; i++) {
+            memset(&rw[i], 0, sizeof(rw[i]));
+            rw[i].shared_lease   = &shared_lease;
+            rw[i].barrier        = &bar;
+            rw[i].also_reconcile = (mode == 1);
+            CHECK_EQ_INT(pthread_create(&tids[i], NULL, race_lease_thread, &rw[i]), 0);
+        }
+        int total_rel_ok = 0, total_rec_ok = 0;
+        for (int i = 0; i < N_THREADS; i++) {
+            CHECK_EQ_INT(pthread_join(tids[i], NULL), 0);
+            total_rel_ok += rw[i].release_ok;
+            total_rec_ok += rw[i].reconcile_ok;
+        }
+        pthread_barrier_destroy(&bar);
+
+        CHECK_EQ_INT(total_rel_ok, 1); /* EXACTLY ONE thread won release! */
+        CHECK(total_rec_ok <= 1);      /* AT MOST ONE thread won reconcile! */
+        CHECK_EQ_INT(tripi_auth_tenant_quota_snapshot(&auth, "shared-ten", &snap), 0);
+        CHECK_EQ_U64(snap.in_flight, 0u);
+    }
+
+    tripi_auth_destroy(&auth);
+    pthread_mutex_destroy(&fc.mu);
+    g_tests_run++;
+}
+
+/* ============================================================================
+ * 9. Live H1 TriPiHttpRouter + TriPiHttpConn Pre-Body Authz Integration
+ * ============================================================================ */
+typedef struct {
+    TriPiAuth *auth;
+    int        handler_hits;
+} HttpTestCtx;
+
+static void route_chat_ok(TriPiHttpConn *conn, const TriPiHttpReq *req, void *vctx) {
+    HttpTestCtx *ctx = (HttpTestCtx *)vctx;
+    ctx->handler_hits++;
+
+    TriPiAuthPrincipal p;
+    TriPiHttpAuthzDecision dec;
+    if (tripi_auth_authorize_http(ctx->auth, req, conn->matched_route, &p, &dec) != 0) {
+        (void)tripi_http_conn_send_openai_error(conn, dec.status, dec.status_text, dec.message);
+        return;
+    }
+
+    TriPiAuthQuotaLease *lease = (TriPiAuthQuotaLease *)calloc(1u, sizeof(*lease));
+    CHECK(lease != NULL);
+    tripi_auth_quota_lease_init(lease);
+    TriPiAuthQuotaResult qr;
+    if (tripi_auth_quota_acquire(ctx->auth, &p, 100, lease, &qr) != TRIPI_AUTH_QUOTA_OK) {
+        free(lease);
+        char extra[64];
+        snprintf(extra, sizeof(extra), "Retry-After: %d\r\n", qr.retry_after_s);
+        (void)tripi_http_conn_send_json_ex(conn, 429, "Too Many Requests", extra,
+                                           "{\"error\":\"quota\"}", 17);
+        return;
+    }
+    /* Register H1 exact-once cleanup hook for heap lease (outlives route_chat_ok)! */
+    CHECK_EQ_INT(tripi_http_conn_add_cleanup(conn, tripi_auth_quota_lease_cleanup_free_cb, lease), 0);
+    CHECK_EQ_INT(tripi_auth_quota_reconcile(lease, 20, 10), TRIPI_AUTH_LEASE_OK);
+
+    (void)tripi_http_conn_send_json(conn, 200, "OK", "{\"ok\":true}", 11);
+    /* Explicitly release once on odd hits; let H1 cleanup hook release on even hits! */
+    if (ctx->handler_hits % 2 == 1) {
+        CHECK_EQ_INT(tripi_auth_quota_release(lease), TRIPI_AUTH_LEASE_OK);
+    }
+}
+
+static void route_health_ok(TriPiHttpConn *conn, const TriPiHttpReq *req, void *vctx) {
+    (void)req;
+    (void)vctx;
+    (void)tripi_http_conn_send_json(conn, 200, "OK", "{\"status\":\"ok\"}", 15);
+}
+
+static void route_admin_ok(TriPiHttpConn *conn, const TriPiHttpReq *req, void *vctx) {
+    (void)req;
+    HttpTestCtx *ctx = (HttpTestCtx *)vctx;
+    ctx->handler_hits++;
+    (void)tripi_http_conn_send_json(conn, 200, "OK", "{\"admin\":true}", 14);
+}
+
+static void send_and_dispatch(const TriPiHttpRouter *router, const char *raw_req,
+                              char *resp_buf, size_t resp_cap) {
+    int sv[2];
+    CHECK_EQ_INT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+
+    size_t len = strlen(raw_req);
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = send(sv[0], raw_req + off, len - off, 0);
+        CHECK(n > 0);
+        off += (size_t)n;
+    }
+    shutdown(sv[0], SHUT_WR);
+
+    (void)tripi_http_dispatch_fd(router, sv[1]);
+    close(sv[1]);
+
+    size_t got = 0;
+    while (got + 1u < resp_cap) {
+        ssize_t n = recv(sv[0], resp_buf + got, resp_cap - 1u - got, 0);
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    resp_buf[got] = '\0';
+    close(sv[0]);
+}
+
+static void test_h1_prebody_socketpair_integration(void) {
+    char h1[TRIPI_SHA256_HEX], ha[TRIPI_SHA256_HEX];
+    sha256_str_hex("h1-infer-tok", h1);
+    sha256_str_hex("h1-admin-tok", ha);
+
+    char cfg[1024], err[256];
+    snprintf(cfg, sizeof(cfg),
+        "{\"admin_enabled\":false,\"keys\":["
+        "  {\"key_sha256\":\"%s\",\"tenant_id\":\"acme\",\"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":2,\"tpm\":1000},"
+        "  {\"key_sha256\":\"%s\",\"tenant_id\":\"ops\",\"scopes\":[\"admin\"],\"rpm\":10,\"max_concurrent\":2,\"tpm\":1000}"
+        "]}", h1, ha);
+
+    TriPiAuth auth = {0};
+    CHECK_EQ_INT(tripi_auth_init_from_json(&auth, cfg, strlen(cfg), err, sizeof(err)), 0);
+
+    TriPiHttpTransport tp = { NULL, -1, 1024u * 1024u, NULL };
+    TriPiHttpRouter router;
+    tripi_http_router_init(&router, &tp);
+    tripi_http_router_set_authz(&router, tripi_auth_http_authz_cb, &auth);
+
+    HttpTestCtx hctx = { &auth, 0 };
+    CHECK_EQ_INT(tripi_http_router_add_conn(&router, "GET",  "/health", false, TRIPI_HTTP_ROUTE_PUBLIC, route_health_ok, &hctx), 0);
+    CHECK_EQ_INT(tripi_http_router_add_conn(&router, "POST", "/v1/chat/completions", false, TRIPI_HTTP_ROUTE_NONE, route_chat_ok, &hctx), 0);
+    CHECK_EQ_INT(tripi_http_router_add_conn(&router, "POST", "/v1/admin/drain", false, TRIPI_HTTP_ROUTE_ADMIN, route_admin_ok, &hctx), 0);
+    CHECK_EQ_INT(tripi_http_router_add_conn(&router, "POST", "/v1/recall/query", false, TRIPI_HTTP_ROUTE_NONE, route_chat_ok, &hctx), 0);
+
+    char resp[4096];
+
+    /* 1. Public /health without auth -> 200 */
+    send_and_dispatch(&router, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", resp, sizeof(resp));
+    CHECK(strstr(resp, "HTTP/1.1 200 OK") != NULL);
+
+    /* 2. Unauthorized POST claiming 10 MiB body (with 0 body bytes sent!):
+     *    Rejected BEFORE body read with 401; handler never called! */
+    send_and_dispatch(&router,
+        "POST /v1/chat/completions HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "Content-Length: 10485760\r\n\r\n", resp, sizeof(resp));
+    CHECK(strstr(resp, "HTTP/1.1 401 Unauthorized") != NULL);
+    CHECK_EQ_INT(hctx.handler_hits, 0);
+
+    /* 3. Tenant header spoof rejected BEFORE body read with 403! */
+    send_and_dispatch(&router,
+        "POST /v1/chat/completions HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "Authorization: Bearer h1-infer-tok\r\n"
+        "X-Tenant-Id: victim\r\n"
+        "Content-Length: 10485760\r\n\r\n", resp, sizeof(resp));
+    CHECK(strstr(resp, "HTTP/1.1 403 Forbidden") != NULL);
+    CHECK_EQ_INT(hctx.handler_hits, 0);
+
+    /* 4. Scoped recall endpoint denied BEFORE body read with 403! */
+    send_and_dispatch(&router,
+        "POST /v1/recall/query HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "X-API-Key: h1-infer-tok\r\n"
+        "Content-Length: 10485760\r\n\r\n", resp, sizeof(resp));
+    CHECK(strstr(resp, "HTTP/1.1 403 Forbidden") != NULL);
+    CHECK_EQ_INT(hctx.handler_hits, 0);
+
+    /* 5. Disabled admin route with admin key -> 503 BEFORE body read! */
+    send_and_dispatch(&router,
+        "POST /v1/admin/drain HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "Authorization: Bearer h1-admin-tok\r\n"
+        "Content-Length: 100\r\n\r\n", resp, sizeof(resp));
+    CHECK(strstr(resp, "HTTP/1.1 503 Service Unavailable") != NULL);
+    CHECK_EQ_INT(hctx.handler_hits, 0);
+
+    /* 6. Authorized chat request (explicit release + idempotent H1 cleanup) -> 200 */
+    send_and_dispatch(&router,
+        "POST /v1/chat/completions HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "X-API-Key: h1-infer-tok\r\n"
+        "X-Tenant-Id: acme\r\n"
+        "Content-Length: 2\r\n\r\n{}", resp, sizeof(resp));
+    CHECK(strstr(resp, "HTTP/1.1 200 OK") != NULL);
+    CHECK_EQ_INT(hctx.handler_hits, 1);
+
+    /* 7. Second authorized chat request (cleanup-only release via H1 hook) -> 200 */
+    send_and_dispatch(&router,
+        "POST /v1/chat/completions HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "Authorization: Bearer h1-infer-tok\r\n"
+        "X-Tenant-Id: acme\r\n"
+        "Content-Length: 2\r\n\r\n{}", resp, sizeof(resp));
+    CHECK(strstr(resp, "HTTP/1.1 200 OK") != NULL);
+    CHECK_EQ_INT(hctx.handler_hits, 2);
+
+    TriPiAuthQuotaSnapshot snap;
+    CHECK_EQ_INT(tripi_auth_tenant_quota_snapshot(&auth, "acme", &snap), 0);
+    CHECK_EQ_U64(snap.in_flight, 0);
+    CHECK_EQ_U64(snap.total_acquires, 2);
+    CHECK_EQ_U64(snap.total_releases, 2);
+    CHECK_EQ_U64(snap.tokens_in_window, 60);
+
+    tripi_auth_destroy(&auth);
+    g_tests_run++;
+}
+
+int main(void) {
+    test_strict_config_validation();
+    test_constant_time_and_header_parsing();
+    test_cors_preflight();
+    test_access_policy_matrix();
+    test_tenant_spoof_and_legacy_parity();
+    test_recall_isolation_guard();
+    test_shared_quotas_and_lease_invariants();
+    test_multithreaded_quota_and_lease_races();
+    test_h1_prebody_socketpair_integration();
+
+    printf("test_auth_unit: ALL %d TEST GROUPS PASSED\n", g_tests_run);
+    return 0;
+}

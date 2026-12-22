@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "admin_enabled": false,
+  "cors": {
+    "allowed_origins": ["https://app.example.com"],
+    "allowed_methods": ["GET", "POST", "OPTIONS"],
+    "allowed_headers": ["Authorization", "Content-Type", "X-API-Key", "X-TriPi-Tenant"],
+    "allow_credentials": true,
+    "max_age_seconds": 300
+  },
+  "keys": [
+    {
+      "key_id": "acme-primary",
+      "key_sha256": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+      "tenant_id": "acme",
+      "scopes": ["inference", "metrics"],
+      "rpm": 60,
+      "max_concurrent": 4,
+      "tpm": 100000
+    },
+    {
+      "key_id": "acme-secondary",
+      "key_sha256": "fcde2b2edba56bf408601fb721fe9b5c338d10ee429ea04fae5511b68fbf8fb9",
+      "tenant_id": "acme",
+      "scopes": ["inference"],
+      "rpm": 60,
+      "max_concurrent": 4,
+      "tpm": 100000
+    }
+  ]
+}

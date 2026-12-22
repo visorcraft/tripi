@@ -1,0 +1,3 @@
+Authorization: Bearer foo
+X-TriPi-Tenant: acme
+
