@@ -16,10 +16,10 @@ TriPi is a C11 and Vulkan SPIR-V heterogeneous 5-complex inference engine for CI
 ## Build & Verification Commands
 
 ### Host-Native Verification (ASan + UBSan + LSan + TSan)
-Run the full **80-entry portable host verification manifest** (`69` Make targets + `3` Section-9 programs from `tests/host/run_section9_models.sh` + `1` standalone decode-acceleration sanitizer build + `7` dry runs) via `make ci-host` (`bash scripts/ci_host_suites.sh`), plus CI gate negative/safety self-tests via `make test-ci-gates` (`bash tests/host/test_ci_gates.sh`). Note that `make strict-test` executes **only** the CIX P1 hardware binary (`tripi-test`) and does **not** run host suites.
+Run the full **90-entry portable host verification manifest** (`76` Make targets + `3` Section-9 programs from `tests/host/run_section9_models.sh` + `1` standalone decode-acceleration sanitizer build + `10` dry runs) via `make ci-host` (`bash scripts/ci_host_suites.sh`), plus CI gate negative/safety self-tests via `make test-ci-gates` (`bash tests/host/test_ci_gates.sh`). Note that `make strict-test` executes **only** the CIX P1 hardware binary (`tripi-test`) and does **not** run host suites.
 
 ```bash
-# Preferred manifest runner (reports all 80 entries separately, sanitizer modes, skips, and live tripi-test inventory):
+# Preferred manifest runner (reports all 90 entries separately, sanitizer modes, skips, and live tripi-test inventory):
 make ci-host
 make test-ci-gates
 
@@ -44,7 +44,9 @@ make test-r8-unit test-wire-models test-stream-policy-unit test-spec-econ-unit \
      test-anthropic-gemini-unit test-fim-ctx-unit test-lora-registry-unit \
      test-embed-contextual-unit test-bert-encoder-unit test-container-unit \
      test-kv-batch-unit test-ollama-hub-unit test-kv-page-unit \
-     test-rerank-migrate-unit test-artifacts-fetch-unit
+     test-rerank-migrate-unit test-artifacts-fetch-unit test-fanout-unit \
+     test-image-edits-unit test-pdf-webui-unit test-deploy-validation-unit \
+     test-perf-spec-train-unit test-distributed-unit test-audio-video-unit
 bash tests/host/run_section9_models.sh
 bash scripts/run_agent_gauntlet.sh --dry-run
 bash scripts/run_agent_gauntlet.sh --recall-eval --dry-run
@@ -53,6 +55,9 @@ bash scripts/run_panvk_splitk_probe.sh --dry-run
 bash scripts/run_gemma4_spec_prefill_probe.sh --dry-run
 bash scripts/run_mkkv_vs_text_probe.sh --dry-run
 bash scripts/run_embed_eval_probe.sh --dry-run
+bash scripts/run_deploy_validation.sh --dry-run
+bash scripts/run_t2_bottleneck_probe.sh --dry-run
+PYTHONDONTWRITEBYTECODE=1 python3 tools/replica_router/router.py --probe-economics --json
 gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
     -fsanitize=address,undefined -fno-omit-frame-pointer \
     -Icsrc tests/host/test_decode_accel_unit.c csrc/tripi_sampler.c \

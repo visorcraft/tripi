@@ -6,7 +6,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 FUZZ_DIR="$ROOT/tests/fuzz"
 CC="${CC:-gcc}"
-TARGETS="${FUZZ_TARGETS:-json mkkv gguf safetensors http catalog auth grammar jinja upload manifest}"
+TARGETS="${FUZZ_TARGETS:-json mkkv gguf safetensors http catalog auth grammar jinja upload manifest pdf}"
 
 TMP="$(mktemp -d /tmp/tripi_fuzz_corpus.XXXXXX)"
 trap 'rm -rf "$TMP"' EXIT
@@ -131,6 +131,15 @@ build_target() {
                 "$ROOT/csrc/tripi_hash.c" \
                 "$ROOT/csrc/tripi_tools.c" \
                 -lm -pthread -o "$out"
+            ;;
+        pdf)
+            "$CC" "${COMMON_CFLAGS[@]}" \
+                "$FUZZ_DIR/fuzz_replay_main.c" \
+                "$FUZZ_DIR/fuzz_pdf.c" \
+                "$ROOT/csrc/tripi_pdf.c" \
+                "$ROOT/csrc/tripi_json.c" \
+                "$ROOT/csrc/tripi_hash.c" \
+                -lm -o "$out"
             ;;
         *)
             echo "error: unknown fuzz target '$tgt'" >&2

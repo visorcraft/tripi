@@ -2,10 +2,10 @@
 # scripts/ci_host_suites.sh - Authoritative portable host verification manifest for TriPi.
 #
 # Executes and reports separately every entry from the AGENTS.md host verification manifest:
-#   - 69 Make host sanitizer/TSan/script/fuzz-corpus/packaging targets (21 baseline + 7 W1 + 5 W2 + 7 W3 + 7 W4 + 6 W5 + 10 W6 + 6 W7A)
+#   - 76 Make host sanitizer/TSan/script/fuzz-corpus/packaging targets (21 baseline + 7 W1 + 5 W2 + 7 W3 + 7 W4 + 6 W5 + 10 W6 + 6 W7A + 7 W7B/8)
 #   -  3 Section 9 model programs from tests/host/run_section9_models.sh (individually)
 #   -  1 standalone decode-acceleration ASan+UBSan+LSan build (test_decode_accel_unit)
-#   -  7 script dry runs (agent gauntlet, recall-eval, recall-eval-matrix, PanVK Split-K probe, Gemma-4 spec prefill probe, MKKV vs text probe, embed eval probe)
+#   - 10 script dry runs (agent gauntlet, recall-eval, recall-eval-matrix, PanVK Split-K probe, Gemma-4 spec prefill probe, MKKV vs text probe, embed eval probe, D8 deploy validation, T2 bottleneck probe, X5 replica router economics)
 #
 # Also records host/toolchain/device provenance, verifies VERSION sync and explicit export map
 # hygiene, audits TRIPI_MODELS_DIR=/nonexistent locality (anima_dit_unit only), and inventories
@@ -116,7 +116,7 @@ MAKE_MANIFEST = [
     ("test-sampler-golden",            "ASan+UBSan+LSan"),
     ("test-api-transcript-goldens",    "ASan+UBSan+LSan"),
     ("test-eval-harness-unit",         "none (shell/python3)"),
-    ("test-fuzz-corpus",               "ASan+UBSan+LSan (11 parser corpora)"),
+    ("test-fuzz-corpus",               "ASan+UBSan+LSan (12 parser corpora)"),
     ("test-strict-cfg-unit",           "ASan+UBSan+LSan"),
     ("test-safetensors-portable-unit", "ASan+UBSan+LSan"),
     ("test-req-opts-unit",             "ASan+UBSan+LSan, TSan"),
@@ -160,6 +160,13 @@ MAKE_MANIFEST = [
     ("test-kv-page-unit",              "ASan+UBSan+LSan, TSan"),
     ("test-rerank-migrate-unit",       "ASan+UBSan+LSan, TSan"),
     ("test-artifacts-fetch-unit",      "ASan+UBSan+LSan, TSan"),
+    ("test-fanout-unit",               "ASan+UBSan+LSan, TSan"),
+    ("test-image-edits-unit",          "ASan+UBSan+LSan, TSan"),
+    ("test-pdf-webui-unit",            "ASan+UBSan+LSan, TSan"),
+    ("test-deploy-validation-unit",    "bash + C S3/H2 ASan+UBSan+LSan + loopback E2E"),
+    ("test-perf-spec-train-unit",      "ASan+UBSan+LSan, TSan"),
+    ("test-distributed-unit",          "ASan+UBSan+LSan, TSan, Python3"),
+    ("test-audio-video-unit",          "ASan+UBSan+LSan, TSan"),
 ]
 
 # Authoritative 3 Section 9 model programs from tests/host/run_section9_models.sh (reported separately)
@@ -220,6 +227,9 @@ DRY_RUN_MANIFEST = [
     ("dry-run:gemma4-spec-prefill-probe",         "none (dry-run)", ["bash", "scripts/run_gemma4_spec_prefill_probe.sh", "--dry-run"]),
     ("dry-run:mkkv-vs-text-probe",                "none (dry-run)", ["bash", "scripts/run_mkkv_vs_text_probe.sh", "--dry-run"]),
     ("dry-run:embed-eval-probe",                  "none (dry-run)", ["bash", "scripts/run_embed_eval_probe.sh", "--dry-run"]),
+    ("dry-run:deploy-validation",                 "none (dry-run)", ["bash", "scripts/run_deploy_validation.sh", "--dry-run"]),
+    ("dry-run:t2-bottleneck-probe",               "none (dry-run)", ["bash", "scripts/run_t2_bottleneck_probe.sh", "--dry-run"]),
+    ("dry-run:replica-router-economics",          "none (dry-run)", ["python3", "tools/replica_router/router.py", "--probe-economics", "--json"]),
 ]
 
 
@@ -456,6 +466,14 @@ def detect_skips(entry_id, output, has_uring_hdr):
             else:
                 expected.append("liburing_header_unavailable")
             continue
+        if entry_id == "dry-run:deploy-validation" and (
+            "[SKIPPED] 6_d1_python_hook:" in line
+            or "[SKIPPED] 7_d3_container_hook:" in line
+            or '"status": "SKIPPED"' in line
+        ):
+            if "optional_hooks_not_requested" not in expected:
+                expected.append("optional_hooks_not_requested")
+            continue
         for pat in skip_patterns:
             if pat.search(line):
                 unexpected.append(line.strip())
@@ -542,6 +560,7 @@ n_unexp_skip = 0
 tmpdir = tempfile.mkdtemp(prefix="tripi_ci_host_")
 try:
     base_env = os.environ.copy()
+    base_env["PYTHONDONTWRITEBYTECODE"] = "1"
     base_env.setdefault("ASAN_OPTIONS", "detect_leaks=1:abort_on_error=1")
     base_env.setdefault("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
     base_env.setdefault("TSAN_OPTIONS", "halt_on_error=1")
@@ -588,10 +607,37 @@ try:
             out = p.stdout
             if rc == 0:
                 try:
-                    parsed = json.loads(out)
-                    if parsed.get("pass") is not True:
-                        rc = 1
-                        err_note = "dry-run JSON pass != true"
+                    if eid == "dry-run:deploy-validation":
+                        j_start = out.find("\n{")
+                        j_end = out.rfind("\n}")
+                        if j_start < 0 or j_end <= j_start:
+                            raise ValueError("missing JSON manifest block")
+                        parsed = json.loads(out[j_start + 1 : j_end + 2])
+                        safety = parsed.get("safety_invariants") or {}
+                        if (
+                            parsed.get("overall_status") != "DRY_RUN_PASS"
+                            or parsed.get("dry_run") is not True
+                            or safety.get("forced_kill_used") is not False
+                            or safety.get("board_unsafe") is not False
+                            or safety.get("aipu_devfreq_touched") is not False
+                            or safety.get("secret_redaction_verified") is not True
+                        ):
+                            rc = 1
+                            err_note = "deploy-validation dry-run manifest contract failed"
+                    elif eid == "dry-run:replica-router-economics":
+                        parsed = json.loads(out)
+                        if (
+                            parsed.get("schema") != "tripi.x5.economics_probe.v1"
+                            or not isinstance(parsed.get("curves"), list)
+                            or len(parsed["curves"]) == 0
+                        ):
+                            rc = 1
+                            err_note = "replica-router economics probe JSON contract failed"
+                    else:
+                        parsed = json.loads(out)
+                        if parsed.get("pass") is not True:
+                            rc = 1
+                            err_note = "dry-run JSON pass != true"
                 except Exception as ex:
                     rc = 1
                     err_note = f"invalid dry-run JSON: {ex}"

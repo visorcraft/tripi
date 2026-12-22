@@ -25,9 +25,9 @@ make ci-host
 bash scripts/ci_host_suites.sh
 ```
 
-`scripts/ci_host_suites.sh` verifies `VERSION` / `csrc/tripi_version.h` sync, explicit `csrc/exports/libtripi_engine.map` hygiene, bidirectional manifest completeness against `Makefile` and `tests/host/run_section9_models.sh`, and `TRIPI_MODELS_DIR=/nonexistent` locality (strictly local to `anima_dit_unit` in `Makefile`'s `sanitize` target, never exported globally). It runs and reports all **80 manifest entries** separately with sanitizer mode tracking and unexpected-skip detection:
+`scripts/ci_host_suites.sh` verifies `VERSION` / `csrc/tripi_version.h` sync, explicit `csrc/exports/libtripi_engine.map` hygiene, bidirectional manifest completeness against `Makefile` and `tests/host/run_section9_models.sh`, and `TRIPI_MODELS_DIR=/nonexistent` locality (strictly local to `anima_dit_unit` in `Makefile`'s `sanitize` target, never exported globally). It runs and reports all **90 manifest entries** separately with sanitizer mode tracking and unexpected-skip detection:
 
-### 2.1 Make Host Targets (69 Entries)
+### 2.1 Make Host Targets (76 Entries)
 
 | # | Make Target | Sanitizer / Verification Mode |
 |---:|---|---|
@@ -56,7 +56,7 @@ bash scripts/ci_host_suites.sh
 | 23 | `test-sampler-golden` | ASan + UBSan + LSan (137 pointer-free sampler goldens from unchanged `tripi_sampler.c`) |
 | 24 | `test-api-transcript-goldens` | ASan + UBSan + LSan (CLI/OpenAI/Ollama transcript goldens) |
 | 25 | `test-eval-harness-unit` | Shell / Python 3 (`scripts/eval/ref_eval.py` & `board_eval_driver.py`) |
-| 26 | `test-fuzz-corpus` | ASan + UBSan + LSan (11 parser corpora: json, mkkv, gguf, safetensors, http, catalog, auth, grammar, jinja, upload, manifest) |
+| 26 | `test-fuzz-corpus` | ASan + UBSan + LSan (12 parser corpora: json, mkkv, gguf, safetensors, http, catalog, auth, grammar, jinja, upload, manifest, pdf) |
 | 27 | `test-strict-cfg-unit` | ASan + UBSan + LSan (`tripi_strict_cfg` strict JSON config reader) |
 | 28 | `test-safetensors-portable-unit` | ASan + UBSan + LSan (portable IEEE-754 FP16 & st/lora/detect buffer opens) |
 | 29 | `test-req-opts-unit` | ASan + UBSan + LSan, TSan (`TriPiReqOptions`, v2 keys, MKKV transfer, disjoint batches) |
@@ -100,32 +100,42 @@ bash scripts/ci_host_suites.sh
 | 67 | `test-kv-page-unit` | ASan + UBSan + LSan, TSan (Wave 7A KV-page min-max scorer/selector & Wave 7B opt-in M=1 paged/shadow CPU attention) |
 | 68 | `test-rerank-migrate-unit` | ASan + UBSan + LSan, TSan (V3 embed micro-batching/co-residency, V4 cross-encoder rerank, V5 recall vector migration) |
 | 69 | `test-artifacts-fetch-unit` | ASan + UBSan + LSan, TSan (D4 authenticated `/v1/files` & `/v1/batches`, D6 guarded media fetch & SSRF/pixel-bomb limits) |
+| 70 | `test-fanout-unit` | ASan + UBSan + LSan, TSan (X1 bounded `n>1`/`best_of` fan-out, H2 aggregate ceilings, Wave 6/R7 server & scheduler wiring) |
+| 71 | `test-image-edits-unit` | ASan + UBSan + LSan, TSan (D5 image conditioning, masked latent edits/variations, streaming multipart, D4 artifact URLs) |
+| 72 | `test-pdf-webui-unit` | ASan + UBSan + LSan, TSan (D7 bounded opt-in PDF extraction, R2 scoped chunks, zero-XSS static Web UI security audit) |
+| 73 | `test-deploy-validation-unit` | Bash + C S3/H2 ASan+UBSan+LSan + loopback E2E (D8 deployment validation harness, secret redaction, zero-SIGKILL teardown) |
+| 74 | `test-perf-spec-train-unit` | ASan + UBSan + LSan, TSan (X6 offline frozen-backbone LoRA trainer, 7-method spec study, tenant-scoped recall utility) |
+| 75 | `test-distributed-unit` | ASan + UBSan + LSan, TSan, Python 3 (X5 `TCXT0001` HMAC checkpoint transfer manifest, loopback multi-replica HTTP/SSE router) |
+| 76 | `test-audio-video-unit` | ASan + UBSan + LSan, TSan (X7 separate ASR/TTS prototypes, X8 video LPDDR5 memory budgeter & Linlon input-only guard) |
 
 ### 2.2 Section 9 Model Host Programs (3 Separate Entries from `tests/host/run_section9_models.sh`)
 
 | # | Entry | Sanitizer Mode |
 |---:|---|---|
-| 70 | `section9:test_bonsai2_vision` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
-| 71 | `section9:test_nemotron_cascade3` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
-| 72 | `section9:test_ideogram4` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
+| 77 | `section9:test_bonsai2_vision` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
+| 78 | `section9:test_nemotron_cascade3` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
+| 79 | `section9:test_ideogram4` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
 
 ### 2.3 Standalone Decode-Acceleration Sanitizer Build (1 Entry)
 
 | # | Entry | Sanitizer Mode |
 |---:|---|---|
-| 73 | `standalone:test_decode_accel_unit` | ASan + UBSan + LSan (`tests/host/test_decode_accel_unit.c` + `csrc/tripi_sampler.c`) |
+| 80 | `standalone:test_decode_accel_unit` | ASan + UBSan + LSan (`tests/host/test_decode_accel_unit.c` + `csrc/tripi_sampler.c`) |
 
-### 2.4 Script Dry Runs (7 Separate Entries)
+### 2.4 Script Dry Runs (10 Separate Entries)
 
 | # | Entry | Command |
 |---:|---|---|
-| 74 | `dry-run:agent-gauntlet` | `bash scripts/run_agent_gauntlet.sh --dry-run` |
-| 75 | `dry-run:agent-gauntlet-recall-eval` | `bash scripts/run_agent_gauntlet.sh --recall-eval --dry-run` |
-| 76 | `dry-run:agent-gauntlet-recall-eval-matrix` | `bash scripts/run_agent_gauntlet.sh --recall-eval-matrix --dry-run` |
-| 77 | `dry-run:panvk-splitk-probe` | `bash scripts/run_panvk_splitk_probe.sh --dry-run` |
-| 78 | `dry-run:gemma4-spec-prefill-probe` | `bash scripts/run_gemma4_spec_prefill_probe.sh --dry-run` |
-| 79 | `dry-run:mkkv-vs-text-probe` | `bash scripts/run_mkkv_vs_text_probe.sh --dry-run` |
-| 80 | `dry-run:embed-eval-probe` | `bash scripts/run_embed_eval_probe.sh --dry-run` |
+| 81 | `dry-run:agent-gauntlet` | `bash scripts/run_agent_gauntlet.sh --dry-run` |
+| 82 | `dry-run:agent-gauntlet-recall-eval` | `bash scripts/run_agent_gauntlet.sh --recall-eval --dry-run` |
+| 83 | `dry-run:agent-gauntlet-recall-eval-matrix` | `bash scripts/run_agent_gauntlet.sh --recall-eval-matrix --dry-run` |
+| 84 | `dry-run:panvk-splitk-probe` | `bash scripts/run_panvk_splitk_probe.sh --dry-run` |
+| 85 | `dry-run:gemma4-spec-prefill-probe` | `bash scripts/run_gemma4_spec_prefill_probe.sh --dry-run` |
+| 86 | `dry-run:mkkv-vs-text-probe` | `bash scripts/run_mkkv_vs_text_probe.sh --dry-run` |
+| 87 | `dry-run:embed-eval-probe` | `bash scripts/run_embed_eval_probe.sh --dry-run` |
+| 88 | `dry-run:deploy-validation` | `bash scripts/run_deploy_validation.sh --dry-run` |
+| 89 | `dry-run:t2-bottleneck-probe` | `bash scripts/run_t2_bottleneck_probe.sh --dry-run` |
+| 90 | `dry-run:replica-router-economics` | `PYTHONDONTWRITEBYTECODE=1 python3 tools/replica_router/router.py --probe-economics --json` |
 
 ### 2.5 CI Gate Negative & Safety Self-Tests
 

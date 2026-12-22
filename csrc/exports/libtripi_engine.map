@@ -97,7 +97,9 @@ TRIPI_ENGINE_1.0 {
         tripi_engine_checkpoint_load;
         tripi_canonicalize_sampler;
         tripi_engine_sample;
+        tripi_engine_sample_advanced;
         tripi_engine_sample_ex;
+        tripi_engine_sample_ex_window;
         tripi_engine_sample_topk;
         tripi_engine_sample_topk_ex;
         tripi_engine_generate_embeds_ex;
@@ -134,6 +136,7 @@ TRIPI_ENGINE_1.0 {
         tripi_proc_mem_mib;
 
         /* Runtime support symbols required by tripi-cli, tripi-server, tripi-bench */
+        tripi_advanced_sampler_params_default;
         tripi_anima_config_default;
         tripi_anima_dit_denoise_ex;
         tripi_anima_dit_free;
@@ -259,6 +262,7 @@ TRIPI_ENGINE_1.0 {
         tripi_json_parse;
         tripi_json_parse_ex;
         tripi_lora_parse_cli_arg;
+        tripi_mirostat_v2_state_init;
         tripi_mm_close;
         tripi_mm_info;
         tripi_mm_messages_have_media;
@@ -269,6 +273,9 @@ TRIPI_ENGINE_1.0 {
         tripi_nh_format_chat;
         tripi_nh_parse_response;
         tripi_nh_parsed_response_free;
+        tripi_penalty_window_destroy;
+        tripi_penalty_window_init;
+        tripi_penalty_window_push;
         tripi_pixel_advance_byte_257;
         tripi_pixel_apply_utf8_mask_257;
         tripi_pixel_extract_logits_257;
@@ -280,8 +287,10 @@ TRIPI_ENGINE_1.0 {
         tripi_pixel_state_query_257;
         tripi_pixel_step_batch;
         tripi_pld_add_corpus_block;
+        tripi_png_encode_mem;
         tripi_schema_validate;
         tripi_spec_gate_caps;
+        tripi_spec_prefill_breakeven_tokens;
         tripi_sdec_finish;
         tripi_sdec_init;
         tripi_sdec_push;
@@ -306,7 +315,9 @@ TRIPI_ENGINE_1.0 {
         tripi_tok_free;
         tripi_tok_from_gguf;
         tripi_tok_is_eos;
+        tripi_tok_mask_id;
         tripi_tok_mode;
+        tripi_tok_pad_id;
         tripi_tok_piece;
         tripi_tok_vocab_size;
         tripi_tool_choice_forced_name;
