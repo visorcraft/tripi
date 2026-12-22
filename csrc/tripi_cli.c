@@ -31,9 +31,11 @@
 #include "tripi_json.h"
 #include "tripi_mm.h"
 #include "tripi_png.h"
+#include "tripi_prompt.h"
 #include "tripi_recall_plan.h"
 #include "tripi_req_opts.h"
 #include "tripi_tokenizer.h"
+#include "tripi_tools.h"
 #include "tripi_version.h"
 
 static volatile sig_atomic_t g_interrupted = 0;
@@ -144,6 +146,7 @@ static void print_usage(const char *prog) {
         "  --chat                     Wrap prompt using model chat template\n"
         "  --system <text>            Optional system message (with --chat)\n"
         "  --template <name>          Override chat template (chatml, qwen35, qwen4, gemma4, gemma, llama3, ernie4_5, lfm3, flung, zaya1, harmony, muse-glimmer, pixellm, plain)\n"
+        "  --tool-parser <mode>       Output tool parser (auto, qwen35_xml, qwen4_json, qwen4_xml, chatml_json, glimmer_atem, none)\n"
         "  --thinking                 Enable thinking mode in chat template\n"
         "  --add-bos <auto|0|1>       BOS insertion override (default: auto)\n"
         "  -n, --n-new <n>            Max tokens to generate (default: 128)\n"
@@ -363,6 +366,8 @@ int main(int argc, char **argv) {
     bool do_ids_json    = false;
     bool quiet          = false;
     int  add_bos        = -1;
+    TriPiToolParserMode tool_parser = TRIPI_TOOL_PARSER_AUTO;
+    bool tool_parser_explicit = false;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -523,6 +528,15 @@ int main(int argc, char **argv) {
             system_prompt = argv[++i];
         } else if (strcmp(a, "--template") == 0 && i + 1 < argc) {
             tmpl_override = argv[++i];
+        } else if (strcmp(a, "--tool-parser") == 0 && i + 1 < argc) {
+            const char *tp = argv[++i];
+            if (tripi_tool_parser_mode_parse(tp, &tool_parser) != 0) {
+                fprintf(stderr,
+                        "error: invalid --tool-parser '%s' (expected auto, qwen35_xml, qwen4_json, "
+                        "qwen4_xml, chatml_json, glimmer_atem, or none)\n", tp);
+                return 2;
+            }
+            tool_parser_explicit = true;
         } else if (strcmp(a, "--thinking") == 0) {
             enable_think = true;
         } else if (strcmp(a, "--add-bos") == 0 && i + 1 < argc) {
@@ -847,9 +861,8 @@ int main(int argc, char **argv) {
 
     const TriPiTokenizer *tok = tripi_engine_tokenizer(eng);
 
-    char *recall_merged = NULL;
-    char  recall_sources[512];
-    recall_sources[0] = '\0';
+    TriPiRecallStore *rs = NULL;
+    char *mm_recall_merged = NULL;
     if ((recall_dir && recall_dir[0]) || (index_dir && index_dir[0])) {
         char auto_rdb[1100];
         const char *eff_rdb = recall_dir;
@@ -863,64 +876,61 @@ int main(int argc, char **argv) {
             eff_rdb = auto_rdb;
             init_edim = 128;
         }
-        TriPiRecallStore *rs = tripi_recall_store_open_ex(eff_rdb, NULL, NULL, false, init_edim, NULL);
+        rs = tripi_recall_store_open_ex(eff_rdb, NULL, NULL, false, init_edim, NULL);
         if (rs) {
             if (index_dir && index_dir[0]) {
                 TriPiRecallIndexStats ist;
                 (void)tripi_recall_store_index_path(rs, index_dir, tok, tripi_engine_pld(eng),
                                                     1200, 200, 1024u * 1024u, true, true, false, &ist);
             }
-            int32_t *base_ids = NULL;
-            int32_t base_toks = tripi_tok_encode(tok, prompt, prompt_len, add_bos, true, &base_ids);
-            free(base_ids);
-            if (base_toks < 1) base_toks = (int32_t)(prompt_len / 4u + 1u);
-            int32_t max_prompt_toks = 0;
-            size_t  dyn_max_chars = 0;
-            int32_t avail_toks = tripi_recall_compute_budget(
-                info.tmax, info.effective_context_window, base_toks, gp.max_new,
-                &max_prompt_toks, &dyn_max_chars);
-            if (avail_toks > 0 && dyn_max_chars > 0u) {
-                TriPiRecallHit *hits = NULL;
-                int nh = 0;
-                if (tripi_recall_store_query(rs, prompt, prompt_len, recall_top_k, true, &hits, &nh) == 0 && nh > 0) {
-                    if (recall_min_sc <= 0.0 || hits[0].relevance_score >= recall_min_sc) {
-                        size_t mlen = 0;
-                        if (tripi_recall_pack_user_turn_ex(rs, prompt, prompt_len, hits, nh,
-                                                           dyn_max_chars, max_prompt_toks,
-                                                           NULL, NULL, false,
-                                                           &recall_merged, &mlen,
-                                                           recall_sources, sizeof(recall_sources)) == 0 &&
-                            recall_merged) {
-                            prompt = recall_merged;
-                            prompt_len = mlen;
-                            if (!quiet && recall_sources[0]) {
-                                fprintf(stderr, "[tripi-cli] recall sources: %s\n", recall_sources);
+            if (image_path || video_path) {
+                /* Multimodal CLI queries recall against the text prompt before constructing media parts */
+                int32_t *base_ids = NULL;
+                int32_t base_toks = tripi_tok_encode(tok, prompt, prompt_len, add_bos, true, &base_ids);
+                free(base_ids);
+                if (base_toks < 1) base_toks = (int32_t)(prompt_len / 4u + 1u);
+                int32_t max_prompt_toks = 0;
+                size_t dyn_max_chars = 0u;
+                int32_t avail_toks = tripi_recall_compute_budget(
+                    info.tmax, info.effective_context_window, base_toks, gp.max_new,
+                    &max_prompt_toks, &dyn_max_chars);
+                if (avail_toks > 0 && dyn_max_chars > 0u) {
+                    TriPiRecallHit *hits = NULL;
+                    int nh = 0;
+                    char rs_csv[512] = {0};
+                    if (tripi_recall_store_query(rs, prompt, prompt_len, recall_top_k, true, &hits, &nh) == 0 && nh > 0) {
+                        if (recall_min_sc <= 0.0 || hits[0].relevance_score >= recall_min_sc) {
+                            size_t mlen = 0u;
+                            if (tripi_recall_pack_user_turn_ex(rs, prompt, prompt_len, hits, nh,
+                                                               dyn_max_chars, max_prompt_toks,
+                                                               NULL, NULL, false,
+                                                               &mm_recall_merged, &mlen,
+                                                               rs_csv, sizeof(rs_csv)) == 0 &&
+                                mm_recall_merged) {
+                                prompt = mm_recall_merged;
+                                prompt_len = mlen;
+                                if (!quiet && rs_csv[0]) {
+                                    fprintf(stderr, "[tripi-cli] recall sources: %s\n", rs_csv);
+                                }
                             }
                         }
+                        tripi_recall_hits_free(hits, nh);
                     }
-                    tripi_recall_hits_free(hits, nh);
                 }
+                tripi_recall_store_close(rs);
+                rs = NULL;
             }
-            tripi_recall_store_close(rs);
         } else {
             fprintf(stderr, "[tripi-cli] warning: failed to open recall store at %s\n", eff_rdb ? eff_rdb : "");
         }
     }
 
-    char *rendered = NULL;
-    const char *final_prompt = prompt;
-    size_t final_len = prompt_len;
     TriPiMmContext *mm = NULL;
-    TriPiMmPrepared mprep;
-    memset(&mprep, 0, sizeof(mprep));
-    float *prompt_embeds = NULL;
-    int32_t *prompt_ids = NULL;
-    int32_t n_prompt = 0;
-    double t_tok0 = mono_sec();
-
+    TriPiJson *jmsgs_mm = NULL;
     if (image_path || video_path) {
         if (!mmproj_path) {
             fprintf(stderr, "error: --image/--video requires --mmproj <path>\n");
+            free(mm_recall_merged);
             free(prompt_owned);
             tripi_engine_destroy(eng);
             return 2;
@@ -931,6 +941,7 @@ int main(int argc, char **argv) {
                            0.24f, 1, vis_size, merr, sizeof(merr));
         if (!mm) {
             fprintf(stderr, "error: tripi_mm_open failed: %s\n", merr);
+            free(mm_recall_merged);
             free(prompt_owned);
             tripi_engine_destroy(eng);
             return 1;
@@ -957,84 +968,72 @@ int main(int argc, char **argv) {
         tripi_jb_puts(&mb, "{\"type\":\"text\",\"text\":");
         tripi_jb_str(&mb, prompt, prompt_len);
         tripi_jb_puts(&mb, "}]}]");
-        TriPiJson *jmsgs = tripi_json_parse(mb.buf, mb.len);
+        jmsgs_mm = tripi_json_parse(mb.buf, mb.len);
         tripi_jb_free(&mb);
-        int mrc = jmsgs ? tripi_mm_prepare_messages(mm, jmsgs, info.H, &mprep, merr, sizeof(merr)) : -1;
-        tripi_json_free(jmsgs);
-        if (mrc != 0) {
-            fprintf(stderr, "error: multimodal prepare failed: %s\n", merr);
-            tripi_mm_prepared_free(&mprep);
+        if (!jmsgs_mm) {
+            fprintf(stderr, "error: failed to construct multimodal messages\n");
             tripi_mm_close(mm);
+            free(mm_recall_merged);
             free(prompt_owned);
             tripi_engine_destroy(eng);
             return 1;
         }
-        const char *eff_tmpl = (tmpl_override && tmpl_override[0])
-                             ? tmpl_override
-                             : (info.default_template[0] ? info.default_template : NULL);
-        rendered = tripi_chat_render(info.arch, eff_tmpl, mprep.text_msgs, mprep.n_messages,
-                                     enable_think, &final_len);
-        if (rendered) final_prompt = rendered;
-        const char *const *stops = tripi_chat_stop_strings(info.arch, eff_tmpl);
-        if (stops) {
-            int ns = 0;
-            while (stops[ns]) ns++;
-            gp.stop_strings   = stops;
-            gp.n_stop_strings = ns;
-        }
-        if (tripi_mm_splice_prompt(info.arch, tripi_engine_gguf(eng), tok,
-                                   final_prompt, final_len, &mprep, info.H, info.tmax,
-                                   &prompt_ids, &prompt_embeds, &n_prompt, merr, sizeof(merr)) != 0) {
-            fprintf(stderr, "error: multimodal splice failed: %s\n", merr);
-            tripi_mm_prepared_free(&mprep);
-            tripi_mm_close(mm);
-            free(rendered);
-            free(prompt_owned);
-            tripi_engine_destroy(eng);
-            return 1;
-        }
-    } else {
-        if (use_chat) {
-            TriPiChatMessage msgs[2];
-            int n_msgs = 0;
-            if (system_prompt && system_prompt[0]) {
-                msgs[n_msgs].role    = "system";
-                msgs[n_msgs].content = system_prompt;
-                n_msgs++;
-            }
-            msgs[n_msgs].role    = "user";
-            msgs[n_msgs].content = prompt;
-            n_msgs++;
-            const char *eff_tmpl = (tmpl_override && tmpl_override[0])
-                                 ? tmpl_override
-                                 : (info.default_template[0] ? info.default_template : NULL);
-            rendered = tripi_chat_render(info.arch, eff_tmpl, msgs, n_msgs, enable_think, &final_len);
-            if (rendered) final_prompt = rendered;
-            const char *const *stops = tripi_chat_stop_strings(info.arch, eff_tmpl);
-            if (stops) {
-                int ns = 0;
-                while (stops[ns]) ns++;
-                gp.stop_strings   = stops;
-                gp.n_stop_strings = ns;
-            }
-        }
-        n_prompt = tripi_tok_encode(tok, final_prompt, final_len, add_bos, true, &prompt_ids);
     }
-    free(recall_merged);
-    recall_merged = NULL;
+
+    TriPiPromptModelCtx mctx;
+    tripi_prompt_model_ctx_from_engine(eng, mm, cfg.gguf_path, tmpl_override, tool_parser, &mctx);
+    mctx.default_add_bos = add_bos;
+
+    TriPiPromptRequest preq;
+    tripi_prompt_req_init_default(&preq, TRIPI_PROMPT_CLIENT_CLI);
+    preq.is_chat              = use_chat || (jmsgs_mm != NULL);
+    preq.raw                  = !preq.is_chat;
+    preq.jmsgs                = jmsgs_mm;
+    preq.raw_prompt           = prompt;
+    preq.raw_prompt_len       = prompt_len;
+    preq.system_prompt        = jmsgs_mm ? NULL : system_prompt;
+    preq.system_prompt_len    = (!jmsgs_mm && system_prompt) ? strlen(system_prompt) : 0u;
+    preq.template_override    = tmpl_override;
+    preq.enable_thinking      = enable_think;
+    preq.enable_thinking_explicit = true;
+    preq.add_bos              = add_bos;
+    preq.max_new              = gp.max_new;
+    preq.tool_parser          = tool_parser;
+    preq.tool_parser_explicit = tool_parser_explicit;
+    preq.recall_store         = rs;
+    preq.use_recall           = (rs != NULL);
+    preq.use_recall_explicit  = (rs != NULL);
+    preq.recall_top_k         = recall_top_k;
+    preq.recall_min_score     = recall_min_sc;
+    preq.recall_min_score_explicit = (recall_min_sc > 0.0);
+
+    TriPiPromptPrepared prep;
+    memset(&prep, 0, sizeof(prep));
+    char prep_err[256] = {0};
+    double t_tok0 = mono_sec();
+    int prep_rc = tripi_prompt_prepare(&mctx, &preq, &prep, prep_err, sizeof(prep_err));
     double tok_us = (mono_sec() - t_tok0) * 1e6;
-    if ((info.family == TRIPI_FAMILY_PIXELLM) ? (n_prompt < 0 || n_prompt >= info.tmax) : (n_prompt <= 0)) {
-        fprintf(stderr, "error: prompt tokenization produced %d %s (max %d)\n",
-                n_prompt, (info.family == TRIPI_FAMILY_PIXELLM) ? "bytes" : "tokens", info.tmax);
-        free(prompt_ids);
-        free(prompt_embeds);
-        tripi_mm_prepared_free(&mprep);
+
+    if (rs) { tripi_recall_store_close(rs); rs = NULL; }
+    tripi_json_free(jmsgs_mm);
+    jmsgs_mm = NULL;
+    free(mm_recall_merged);
+    mm_recall_merged = NULL;
+
+    if (prep_rc != 0) {
+        fprintf(stderr, "error: prompt preparation failed: %s\n",
+                prep_err[0] ? prep_err : "unknown error");
+        tripi_prompt_prepared_free(&prep);
         tripi_mm_close(mm);
-        free(rendered);
         free(prompt_owned);
         tripi_engine_destroy(eng);
         return 1;
     }
+    if (!quiet && prep.recall_injected && prep.recall_sources_csv[0]) {
+        fprintf(stderr, "[tripi-cli] recall sources: %s\n", prep.recall_sources_csv);
+    }
+
+    tripi_prompt_apply_to_gen_params(&prep, &gp);
 
     if (cfg.n_loras > 0) {
         for (int i = 0; i < cfg.n_loras; i++) {
@@ -1042,11 +1041,8 @@ int main(int argc, char **argv) {
                 if (tripi_req_opts_add_adapter(&req_opts, cfg.lora_paths[i], cfg.lora_scales[i]) != 0) {
                     fprintf(stderr, "error: failed to lower --lora adapter into request options\n");
                     tripi_req_opts_destroy(&req_opts);
-                    free(prompt_ids);
-                    free(prompt_embeds);
-                    tripi_mm_prepared_free(&mprep);
+                    tripi_prompt_prepared_free(&prep);
                     tripi_mm_close(mm);
-                    free(rendered);
                     free(prompt_owned);
                     tripi_engine_destroy(eng);
                     return 1;
@@ -1057,44 +1053,28 @@ int main(int argc, char **argv) {
         if (tripi_req_opts_add_adapter(&req_opts, cfg.lora_path, cfg.lora_scale) != 0) {
             fprintf(stderr, "error: failed to lower --lora adapter into request options\n");
             tripi_req_opts_destroy(&req_opts);
-            free(prompt_ids);
-            free(prompt_embeds);
-            tripi_mm_prepared_free(&mprep);
+            tripi_prompt_prepared_free(&prep);
             tripi_mm_close(mm);
-            free(rendered);
             free(prompt_owned);
             tripi_engine_destroy(eng);
             return 1;
         }
     }
-    if (use_chat || image_path || video_path) {
-        const char *eff_tmpl = (tmpl_override && tmpl_override[0])
-                             ? tmpl_override
-                             : (info.default_template[0] ? info.default_template : NULL);
-        if (eff_tmpl && eff_tmpl[0]) {
-            if (tripi_req_opts_set_renderer_digest(&req_opts, eff_tmpl) != 0) {
-                fprintf(stderr, "error: invalid --template renderer identifier\n");
-                tripi_req_opts_destroy(&req_opts);
-                free(prompt_ids);
-                free(prompt_embeds);
-                tripi_mm_prepared_free(&mprep);
-                tripi_mm_close(mm);
-                free(rendered);
-                free(prompt_owned);
-                tripi_engine_destroy(eng);
-                return 2;
-            }
-        }
+    if (tripi_prompt_apply_to_req_opts(&prep, &req_opts) != 0) {
+        fprintf(stderr, "error: invalid --template renderer identifier\n");
+        tripi_req_opts_destroy(&req_opts);
+        tripi_prompt_prepared_free(&prep);
+        tripi_mm_close(mm);
+        free(prompt_owned);
+        tripi_engine_destroy(eng);
+        return 2;
     }
     char opt_err[256] = {0};
     if (tripi_req_opts_validate(&req_opts, info.vocab, opt_err, sizeof(opt_err)) != 0) {
         fprintf(stderr, "error: invalid request options: %s\n", opt_err[0] ? opt_err : "validation failed");
         tripi_req_opts_destroy(&req_opts);
-        free(prompt_ids);
-        free(prompt_embeds);
-        tripi_mm_prepared_free(&mprep);
+        tripi_prompt_prepared_free(&prep);
         tripi_mm_close(mm);
-        free(rendered);
         free(prompt_owned);
         tripi_engine_destroy(eng);
         return 2;
@@ -1107,11 +1087,11 @@ int main(int argc, char **argv) {
     int32_t *gen_ids = NULL;
     int n_gen = 0;
     TriPiGenStats st;
-    int rc = prompt_embeds
-        ? tripi_engine_generate_embeds_opts(eng, prompt_ids, prompt_embeds, n_prompt,
+    int rc = prep.prompt_embeds
+        ? tripi_engine_generate_embeds_opts(eng, prep.prompt_ids, prep.prompt_embeds, prep.n_prompt,
                                             &gp, &req_opts, cli_token_cb, &sctx,
                                             &gen_ids, &n_gen, &st)
-        : tripi_engine_generate_ids_opts(eng, prompt_ids, n_prompt,
+        : tripi_engine_generate_ids_opts(eng, prep.prompt_ids, prep.n_prompt,
                                          &gp, &req_opts, cli_token_cb, &sctx,
                                          &gen_ids, &n_gen, &st);
     tripi_req_opts_destroy(&req_opts);
@@ -1207,10 +1187,32 @@ int main(int argc, char **argv) {
         }
         tripi_jb_puts(&jb, ",\"text\":");
         tripi_jb_str(&jb, out_text ? out_text : "", out_text_len);
+        if (tool_parser_explicit) {
+            TriPiPromptParsedBlocks pb;
+            memset(&pb, 0, sizeof(pb));
+            (void)tripi_prompt_parse_output(&prep, out_text ? out_text : "", out_text_len, 1u, &pb);
+            tripi_jb_puts(&jb, ",\"tool_parser\":");
+            tripi_jb_cstr(&jb, tripi_tool_parser_mode_name(prep.resolved_tool_parser));
+            if (pb.n_tool_calls > 0) {
+                tripi_jb_puts(&jb, ",\"tool_calls\":[");
+                for (int tc = 0; tc < pb.n_tool_calls; tc++) {
+                    if (tc > 0) tripi_jb_putc(&jb, ',');
+                    tripi_jb_puts(&jb, "{\"id\":");
+                    tripi_jb_cstr(&jb, pb.tool_calls[tc].id ? pb.tool_calls[tc].id : "");
+                    tripi_jb_puts(&jb, ",\"type\":\"function\",\"function\":{\"name\":");
+                    tripi_jb_cstr(&jb, pb.tool_calls[tc].name ? pb.tool_calls[tc].name : "");
+                    tripi_jb_puts(&jb, ",\"arguments\":");
+                    tripi_jb_cstr(&jb, pb.tool_calls[tc].arguments ? pb.tool_calls[tc].arguments : "{}");
+                    tripi_jb_puts(&jb, "}}");
+                }
+                tripi_jb_putc(&jb, ']');
+            }
+            tripi_prompt_parsed_blocks_free(&pb);
+        }
         if (do_ids_json) {
             tripi_jb_puts(&jb, ",\"prompt_ids\":[");
-            for (int i = 0; i < n_prompt; i++) {
-                tripi_jb_printf(&jb, "%s%d", (i > 0) ? "," : "", prompt_ids[i]);
+            for (int i = 0; i < prep.n_prompt; i++) {
+                tripi_jb_printf(&jb, "%s%d", (i > 0) ? "," : "", prep.prompt_ids[i]);
             }
             tripi_jb_puts(&jb, "],\"token_ids\":[");
             for (int i = 0; i < n_gen; i++) {
@@ -1233,11 +1235,8 @@ int main(int argc, char **argv) {
     }
 
     free(gen_ids);
-    free(prompt_ids);
-    free(prompt_embeds);
-    tripi_mm_prepared_free(&mprep);
+    tripi_prompt_prepared_free(&prep);
     tripi_mm_close(mm);
-    free(rendered);
     free(prompt_owned);
     tripi_engine_destroy(eng);
     return (rc == 0) ? 0 : 1;

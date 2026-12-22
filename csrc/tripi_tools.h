@@ -41,6 +41,22 @@ typedef enum {
     TRIPI_TOOL_FMT_ATEM = 2,
 } TriPiToolFormat;
 
+/* Explicit output tool-call parser mode (--tool-parser), decoupled from prompt renderer. */
+typedef enum {
+    TRIPI_TOOL_PARSER_AUTO         = 0,
+    TRIPI_TOOL_PARSER_QWEN35_XML   = 1,
+    TRIPI_TOOL_PARSER_QWEN4_JSON   = 2,
+    TRIPI_TOOL_PARSER_QWEN4_XML    = 3,
+    TRIPI_TOOL_PARSER_CHATML_JSON  = 4,
+    TRIPI_TOOL_PARSER_GLIMMER_ATEM = 5,
+    TRIPI_TOOL_PARSER_NONE         = 6,
+} TriPiToolParserMode;
+
+/* Parse "--tool-parser" string into TriPiToolParserMode (0 on success, -1 on unknown). */
+int         tripi_tool_parser_mode_parse(const char *s, TriPiToolParserMode *out);
+/* Return canonical string name for TriPiToolParserMode. */
+const char *tripi_tool_parser_mode_name(TriPiToolParserMode mode);
+
 char *tripi_tools_render_qwen4(
     const TriPiJson *jmsgs,
     const TriPiJson *jtools,
@@ -140,6 +156,21 @@ int tripi_tools_parse_output(
     TriPiToolParseResult *out
 );
 
+/* Explicit-format variant of tripi_tools_parse_output().
+ * TRIPI_TOOL_PARSER_AUTO matches tripi_tools_parse_output() identically;
+ * TRIPI_TOOL_PARSER_NONE disables tool-call extraction while preserving text/thinking;
+ * explicit modes parse ONLY their corresponding wire format.
+ */
+int tripi_tools_parse_output_mode(
+    const char *text,
+    size_t len,
+    const TriPiJson *jtools,
+    uint64_t req_seq,
+    int max_calls,
+    TriPiToolParserMode mode,
+    TriPiToolParseResult *out
+);
+
 const char *tripi_tool_choice_forced_name(const TriPiJson *jtool_choice);
 void tripi_tools_keep_named_calls(TriPiToolParseResult *res, const char *forced_name);
 int tripi_tool_close_count(char carry[16], size_t *carry_len, const char *piece, size_t n);
@@ -186,6 +217,8 @@ typedef struct {
     void            *cb_user;
     bool             glimmer_mode;
     bool             glimmer_in_tool;
+    TriPiToolParserMode parser_mode;
+    bool             glimmer_seen_hdr;
 } TriPiToolStreamParser;
 
 void tripi_tool_stream_init(
@@ -199,6 +232,7 @@ void tripi_tool_stream_init(
     void *cb_user
 );
 void tripi_tool_stream_set_glimmer(TriPiToolStreamParser *p, bool enable);
+void tripi_tool_stream_set_mode(TriPiToolStreamParser *p, TriPiToolParserMode mode);
 void tripi_tool_stream_feed(TriPiToolStreamParser *p, const char *piece, size_t len);
 void tripi_tool_stream_finish(TriPiToolStreamParser *p);
 void tripi_tool_stream_free(TriPiToolStreamParser *p);
