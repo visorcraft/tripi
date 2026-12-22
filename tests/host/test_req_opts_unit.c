@@ -617,6 +617,7 @@ int     tripi_gemma4_slot_load_live(TriPiGemma4Runner *r, int sid) {
 }
 
 /* ---- Minimal stubs for other unused model families referenced by tripi_generate.c/tripi_scheduler.c ---- */
+void tripi_gemma4_set_spec_prefill_profile(TriPiGemma4Runner *r, struct TriPiSpecPrefillProfile *p) { (void)r; (void)p; }
 void tripi_stream_get_stats(const TriPiStreamStore *s, TriPiStreamStats *out) { (void)s; if (out) memset(out, 0, sizeof(*out)); }
 void tripi_npu_moe_info(const TriPiNpuMoe *n, TriPiNpuMoeInfo *out) { (void)n; if (out) memset(out, 0, sizeof(*out)); }
 void tripi_npu_moe_stats(const TriPiNpuMoe *n, TriPiNpuMoeStats *out) { (void)n; if (out) memset(out, 0, sizeof(*out)); }

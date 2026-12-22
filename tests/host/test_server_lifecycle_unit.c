@@ -390,6 +390,7 @@ int tripi_v2_moe_slot_deserialize(int slot_id, const void *buf, size_t len, int 
     return 0;
 }
 void tripi_v2_moe_slot_free_all(void) {}
+void tripi_gemma4_set_spec_prefill_profile(TriPiGemma4Runner *r, struct TriPiSpecPrefillProfile *p) { (void)r; (void)p; }
 int  tripi_engine_bind_context(const TriPiEngine *eng) { (void)eng; return 0; }
 void tripi_engine_unbind_context(const TriPiEngine *eng) { (void)eng; }
 void tripi_engine_free_family_slots(TriPiEngine *eng) { (void)eng; }

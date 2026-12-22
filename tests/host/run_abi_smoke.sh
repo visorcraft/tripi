@@ -51,6 +51,8 @@ ENGINE_SRCS=(
     "$ROOT/csrc/tripi_config.c"
     "$ROOT/csrc/tripi_registry.c"
     "$ROOT/csrc/tripi_req_opts.c"
+    "$ROOT/csrc/tripi_head_select.c"
+    "$ROOT/csrc/tripi_spec_prefill.c"
     "$ROOT/csrc/tripi_engine_c.c"
     "$ROOT/csrc/tripi_engine_abi.c"
     "$ROOT/csrc/tripi_sampler.c"

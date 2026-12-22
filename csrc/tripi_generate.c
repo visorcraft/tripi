@@ -8,6 +8,7 @@
 #include "tripi_req_opts.h"
 #include "tripi_spec_econ.h"
 #include "tripi_spec_moe_mask.h"
+#include "tripi_spec_prefill.h"
 #include "tripi_stop_match.h"
 #include "tripi_tools.h"
 
@@ -1258,6 +1259,20 @@ static int generate_embeds_handoff_impl(
     int dr_pos_off = 0;
     float *e3_g_last = NULL;
 
+    /* T1: Optional per-request Gemma-4 speculative prefill phase profiler
+     * (strictly NULL when !req_cfg.spec_profile -> zero overhead on default paths). */
+    TriPiSpecPrefillProfile spf_storage;
+    TriPiSpecPrefillProfile *spf_prof = NULL;
+    if (req_cfg.spec_profile && eng->info.family == TRIPI_FAMILY_GEMMA4 && eng->gemma4_runner) {
+        tripi_spec_prefill_profile_reset(&spf_storage);
+        spf_storage.logical_prompt_tokens = n_prompt;
+        spf_storage.cached_prefix_tokens  = pf_start;
+        spf_storage.requested_tail_aux    = req_cfg.g4_tail_aux;
+        tripi_spec_prefill_mark_request_start(&spf_storage, tripi_spec_prefill_now_ms());
+        spf_prof = &spf_storage;
+        tripi_gemma4_set_spec_prefill_profile(eng->gemma4_runner, spf_prof);
+    }
+
     if (use_drafter) {
         /* Chunked prefill + aux hidden capture priming into Pure-C DSpark / DFlash2 KV cache */
         TriPiDrafterInfo di = {0};
@@ -1309,7 +1324,10 @@ static int generate_embeds_handoff_impl(
                     /* Keep drafter context & anchor in local 0..aux_rows coordinates even when
                      * g4_kv_active resumes target pos at resume_pos + n_prompt (Codex R17 P0-01). */
                     dr_pos_off = pos - aux_rows;
-                    if (tripi_drafter_step_linear(eng->drafter, aux_pf, aux_rows, 0, 0, aux_rows, 0, 0, NULL) < 0) {
+                    tripi_spec_prefill_phase_push_now(spf_prof, TRIPI_SPF_PHASE_DRAFTER_PRIMING);
+                    int dr_prime_rc = tripi_drafter_step_linear(eng->drafter, aux_pf, aux_rows, 0, 0, aux_rows, 0, 0, NULL);
+                    tripi_spec_prefill_phase_pop_now(spf_prof, TRIPI_SPF_PHASE_DRAFTER_PRIMING);
+                    if (dr_prime_rc < 0) {
                         gen_rc = -1;
                     }
                 } else if (gen_rc == 0) {
@@ -1352,7 +1370,9 @@ static int generate_embeds_handoff_impl(
                     }
                 }
                 if (gen_rc != 0) break;
+                tripi_spec_prefill_phase_push_now(spf_prof, TRIPI_SPF_PHASE_DRAFTER_PRIMING);
                 tripi_drafter_step_linear(eng->drafter, aux_pf, cur_n, done, 0, done + cur_n, 0, 0, NULL);
+                tripi_spec_prefill_phase_pop_now(spf_prof, TRIPI_SPF_PHASE_DRAFTER_PRIMING);
                 if (is_last) cur = nt;
                 done += cur_n;
             }
@@ -1549,6 +1569,10 @@ static int generate_embeds_handoff_impl(
         eng->last_error = gen_rc;
     }
     if (gen_rc != 0) {
+        if (spf_prof) {
+            tripi_spec_prefill_mark_complete(spf_prof, tripi_spec_prefill_now_ms());
+            tripi_gemma4_set_spec_prefill_profile(eng->gemma4_runner, NULL);
+        }
         if (pld_pinned) tripi_pld_end_request(eng->pld);
         free(e3_g_last);
         free_local_stop_matcher(&ec);
@@ -1561,6 +1585,9 @@ static int generate_embeds_handoff_impl(
 
     out[n_out++] = cur;
     bool stopped = emit_token(&ec, eng->tok, cur);
+    if (spf_prof) {
+        tripi_spec_prefill_mark_token_emitted(spf_prof, n_out, tripi_spec_prefill_now_ms());
+    }
     if (stopped) {
         snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
     } else if (yield_fn && ec.sdec->pending_len == 0 && n_out < gp.max_new && pos < eng->info.tmax &&
@@ -1734,8 +1761,10 @@ static int generate_embeds_handoff_impl(
                 /* Drafter catch-up: ingest the pending verify rows plus this step's aux row without drafting,
                  * i.e. exactly the context the next speculative pass would ingest at its start. */
                 if (gen_rc == 0) {
+                    tripi_spec_prefill_phase_push_now(spf_prof, TRIPI_SPF_PHASE_DRAFTER_PRIMING);
                     gen_rc = tripi_drafter_step_linear(eng->drafter, aux_ver, n_pend_aux + 1, ctx_pos0,
                                                        cur, pos - dr_pos_off, 0, 0, NULL);
+                    tripi_spec_prefill_phase_pop_now(spf_prof, TRIPI_SPF_PHASE_DRAFTER_PRIMING);
                     ctx_pos0 += n_pend_aux + 1;
                     n_pend_aux = 0;
                 }
@@ -1743,8 +1772,13 @@ static int generate_embeds_handoff_impl(
                 prev_was_plain = true;
                 if (hint_pld) tripi_pld_commit(hint_pld, &cur, 1);
                 TriPiSpecPassKind plain_kind = (pend_aux_before > 0) ? TRIPI_SPEC_PASS_TRANSITION : sel_kind;
-                if (spec_gate_plain_tail(&ec, eng, &st, &gp, yield_fn, yield_user, out, &n_out, &cur, &pos, nt,
-                                         (tripi_eng_now_sec() - t_pass0) * 1e3, &spec_econ, plain_kind)) {
+                int n_before_plain = n_out;
+                bool plain_stop = spec_gate_plain_tail(&ec, eng, &st, &gp, yield_fn, yield_user, out, &n_out, &cur, &pos, nt,
+                                                       (tripi_eng_now_sec() - t_pass0) * 1e3, &spec_econ, plain_kind);
+                if (spf_prof && n_before_plain < 2 && n_out >= 2) {
+                    tripi_spec_prefill_mark_token_emitted(spf_prof, 2, tripi_spec_prefill_now_ms());
+                }
+                if (plain_stop) {
                     break;
                 }
                 continue;
@@ -1761,9 +1795,12 @@ static int generate_embeds_handoff_impl(
                 int got_p = tripi_pld_propose_l2_only(hint_pld, cur, max_vd, d_toks);
                 if (got_p >= 2) {
                     if (n_pend_aux > 0) {
-                        if (tripi_drafter_step_linear(eng->drafter, aux_ver, n_pend_aux,
-                                                      ctx_pos0, cur, pos - dr_pos_off,
-                                                      0, 0, NULL) < 0) {
+                        tripi_spec_prefill_phase_push_now(spf_prof, TRIPI_SPF_PHASE_DRAFTER_PRIMING);
+                        int dr_catch_rc = tripi_drafter_step_linear(eng->drafter, aux_ver, n_pend_aux,
+                                                                    ctx_pos0, cur, pos - dr_pos_off,
+                                                                    0, 0, NULL);
+                        tripi_spec_prefill_phase_pop_now(spf_prof, TRIPI_SPF_PHASE_DRAFTER_PRIMING);
+                        if (dr_catch_rc < 0) {
                             gen_rc = -1;
                             snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
                             break;
@@ -1960,7 +1997,9 @@ static int generate_embeds_handoff_impl(
             }
             if (eng->info.family == TRIPI_FAMILY_GEMMA4) {
                 t_c0 = tripi_eng_now_sec();
+                tripi_spec_prefill_phase_push_now(spf_prof, TRIPI_SPF_PHASE_ROLLBACK);
                 tripi_gemma4_commit_pos(eng->gemma4_runner, g4_commit);
+                tripi_spec_prefill_phase_pop_now(spf_prof, TRIPI_SPF_PHASE_ROLLBACK);
                 gen_g4_inval_cache(eng, TRIPI_G4_INVAL_ROLLBACK);
                 double dt_cm = (tripi_eng_now_sec() - t_c0) * 1e3;
                 ph_rollback_ms += dt_cm;
@@ -1975,6 +2014,9 @@ static int generate_embeds_handoff_impl(
             } else {
                 cur = (n_acc_emitted > 0) ? toks[n_acc_emitted] : toks[0];
                 if (hit_stop) term = true;
+            }
+            if (spf_prof && n_before < 2 && n_out >= 2) {
+                tripi_spec_prefill_mark_token_emitted(spf_prof, 2, tripi_spec_prefill_now_ms());
             }
             if (spec_prof) p_emit_ms += (tripi_eng_now_sec() - t_e0) * 1e3;
             int tokens_emitted = n_out - n_before;
@@ -3337,6 +3379,10 @@ static int generate_embeds_handoff_impl(
         ph.stream_bytes_per_tok = (double)d_bytes * inv_tok;
         ph.valid                = true;
         eng->last_phase_stats   = ph;
+    }
+    if (spf_prof) {
+        tripi_spec_prefill_mark_complete(spf_prof, tripi_spec_prefill_now_ms());
+        tripi_gemma4_set_spec_prefill_profile(eng->gemma4_runner, NULL);
     }
     if (out_stats) *out_stats = st;
     if (gen_rc != 0) {

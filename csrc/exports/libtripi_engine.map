@@ -158,6 +158,7 @@ TRIPI_ENGINE_1.0 {
         tripi_detect_validate_text;
         tripi_format_error;
         tripi_format_usage;
+        tripi_g4_logits_cache_invalidate_eng;
         tripi_gemma4_capture_mkkv_v2;
         tripi_gemma4_rope_theta_global;
         tripi_gemma4_global_rope_dim;
@@ -180,6 +181,13 @@ TRIPI_ENGINE_1.0 {
         tripi_gguf_num_shards;
         tripi_gguf_num_tensors;
         tripi_gguf_open;
+        tripi_head_apply_pre_rank_transforms;
+        tripi_head_opts_need_pre_rank_apply;
+        tripi_head_select_engine_record_fallback_cost;
+        tripi_head_select_engine_record_gate;
+        tripi_head_select_engine_set_error;
+        tripi_head_select_query_caps;
+        tripi_head_select_route;
         tripi_i4_config_default;
         tripi_i4_config_from_dir;
         tripi_i4_gen_config_preset;
@@ -220,14 +228,19 @@ TRIPI_ENGINE_1.0 {
         tripi_nh_format_chat;
         tripi_nh_parse_response;
         tripi_nh_parsed_response_free;
+        tripi_pixel_advance_byte_257;
+        tripi_pixel_apply_utf8_mask_257;
+        tripi_pixel_extract_logits_257;
         tripi_pixel_gen_params_default;
         tripi_pixel_prefill;
         tripi_pixel_state_create;
         tripi_pixel_state_destroy;
         tripi_pixel_state_len;
+        tripi_pixel_state_query_257;
         tripi_pixel_step_batch;
         tripi_pld_add_corpus_block;
         tripi_schema_validate;
+        tripi_spec_gate_caps;
         tripi_sdec_finish;
         tripi_sdec_init;
         tripi_sha256_bytes_hex;
@@ -253,9 +266,12 @@ TRIPI_ENGINE_1.0 {
         tripi_tool_choice_forced_name;
         tripi_tool_close_count;
         tripi_tool_parse_result_free;
+        tripi_tool_parser_mode_name;
+        tripi_tool_parser_mode_parse;
         tripi_tools_apply_response_format;
         tripi_tools_keep_named_calls;
         tripi_tools_parse_output;
+        tripi_tools_parse_output_mode;
         tripi_tools_prefix_msg_count;
         tripi_tools_render_glimmer;
         tripi_tools_render_json_chatml;
@@ -267,6 +283,7 @@ TRIPI_ENGINE_1.0 {
         tripi_tool_stream_free;
         tripi_tool_stream_init;
         tripi_tool_stream_set_glimmer;
+        tripi_tool_stream_set_mode;
     local:
         *;
 };

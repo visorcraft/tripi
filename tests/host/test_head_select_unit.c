@@ -555,6 +555,7 @@ TriPiGemma4Runner *tripi_gemma4_open(const char *d, const TriPiGguf *g, const ch
     (void)d;(void)g;(void)s;(void)a;(void)e;(void)c; return NULL;
 }
 void tripi_gemma4_close(TriPiGemma4Runner *r) { free(r); }
+void tripi_gemma4_set_spec_prefill_profile(TriPiGemma4Runner *r, struct TriPiSpecPrefillProfile *p) { (void)r; (void)p; }
 void tripi_gemma4_info(const TriPiGemma4Runner *r, TriPiGemma4Info *o) { (void)r; if (o) memset(o, 0, sizeof(*o)); }
 void tripi_gemma4_stats(const TriPiGemma4Runner *r, TriPiGemma4Stats *o) { (void)r; if (o) memset(o, 0, sizeof(*o)); }
 void tripi_gemma4_reset(TriPiGemma4Runner *r) {

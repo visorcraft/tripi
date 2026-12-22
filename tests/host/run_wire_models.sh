@@ -10,6 +10,9 @@ trap 'rm -rf "$TMP"' EXIT
 CC="${CC:-gcc}"
 SRCS=(
     "$ROOT/csrc/tripi_config.c"
+    "$ROOT/csrc/tripi_req_opts.c"
+    "$ROOT/csrc/tripi_head_select.c"
+    "$ROOT/csrc/tripi_spec_prefill.c"
     "$ROOT/csrc/tripi_registry.c"
     "$ROOT/csrc/tripi_gguf.c"
     "$ROOT/csrc/tripi_hash.c"
