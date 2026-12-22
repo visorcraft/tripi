@@ -26,6 +26,7 @@
 #include "tripi_time.h"
 #include "tripi_tokenizer.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -38,6 +39,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static _Atomic int g_pass = 0;
@@ -113,11 +115,11 @@ static void syn_encode_h(uint64_t st, int32_t forced_tok, float h[SYN_H]) {
 }
 
 static void syn_logits_for_tok(int32_t forced_tok, float out[SYN_VOCAB]) {
-    for (int v = 0; v < SYN_VOCAB; v++) out[v] = -4.0f;
+    for (int v = 0; v < SYN_VOCAB; v++) out[v] = -50.0f;
     if (forced_tok > 0 && forced_tok < SYN_VOCAB) {
-        out[forced_tok] = 10.0f;
+        out[forced_tok] = 50.0f;
     } else {
-        out[(int)'X'] = 10.0f;
+        out[(int)'X'] = 50.0f;
     }
 }
 
@@ -625,6 +627,8 @@ static int mock_load_backend(const TriPiCatalogModelSpec *spec, void *dev_handle
 
     eng->tok     = tok;
     eng->ops_ctx = sb;
+    eng->h_buf      = (float *)calloc(SYN_H, sizeof(float));
+    eng->logits_buf = (float *)calloc(SYN_VOCAB, sizeof(float));
     pthread_mutex_init(&eng->spec_prior_mu, NULL);
     snprintf(eng->info.arch, sizeof(eng->info.arch), "synthetic-cpu");
     snprintf(eng->info.default_template, sizeof(eng->info.default_template), "plain");
@@ -783,9 +787,35 @@ static int run_leased_gen(TriPiModelRuntime *rt, const char *prompt_txt, int max
  *              Omission Ambiguity (400) vs Sole Default (200), 404, V1 Embeds
  * ============================================================================ */
 
+static void rm_rf_tmp_dir(const char *path) {
+    if (!path || strncmp(path, "/tmp/tripi_s5_", 14u) != 0) return;
+    DIR *d = opendir(path);
+    if (d) {
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL) {
+            if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+            char sub[1024];
+            int n = snprintf(sub, sizeof(sub), "%s/%s", path, ent->d_name);
+            if (n <= 0 || (size_t)n >= sizeof(sub)) continue;
+            struct stat st;
+            if (lstat(sub, &st) == 0 && S_ISDIR(st.st_mode)) {
+                rm_rf_tmp_dir(sub);
+            } else {
+                (void)unlink(sub);
+            }
+        }
+        closedir(d);
+    }
+    (void)rmdir(path);
+}
+
 static void test_group1_2_routing_aliases_snapshots_and_embeds(void) {
     fprintf(stderr, "[test_server_models_unit] Group 1 & 2: routing, aliases, snapshots, V1 embeds...\n");
-    const char *cat_json =
+    char ckpt_root[] = "/tmp/tripi_s5_ckpts.XXXXXX";
+    REQUIRE(mkdtemp(ckpt_root) != NULL, "mkdtemp ckpt_root failed");
+
+    char cat_json[2048];
+    snprintf(cat_json, sizeof(cat_json),
         "{"
         "  \"ram_budget_bytes\": 1073741824,"
         "  \"models\": ["
@@ -793,7 +823,7 @@ static void test_group1_2_routing_aliases_snapshots_and_embeds(void) {
         "      \"id\": \"model-a\","
         "      \"aliases\": [\"alias-a\"],"
         "      \"model_path\": \"/tmp/tripi_s5_shared_weights.gguf\","
-        "      \"checkpoint_dir\": \"/tmp/tripi_s5_ckpts\","
+        "      \"checkpoint_dir\": \"%s\","
         "      \"role\": \"chat\","
         "      \"device_policy\": \"cpu\","
         "      \"resident_bytes\": 67108864,"
@@ -804,7 +834,7 @@ static void test_group1_2_routing_aliases_snapshots_and_embeds(void) {
         "      \"id\": \"model-b\","
         "      \"aliases\": [\"alias-b\"],"
         "      \"model_path\": \"/tmp/tripi_s5_shared_weights.gguf\","
-        "      \"checkpoint_dir\": \"/tmp/tripi_s5_ckpts\","
+        "      \"checkpoint_dir\": \"%s\","
         "      \"role\": \"chat\","
         "      \"device_policy\": \"cpu\","
         "      \"resident_bytes\": 67108864,"
@@ -821,7 +851,7 @@ static void test_group1_2_routing_aliases_snapshots_and_embeds(void) {
         "      \"preload\": false"
         "    }"
         "  ]"
-        "}";
+        "}", ckpt_root, ckpt_root);
 
     TriPiModelCatalog cat;
     tripi_model_catalog_init(&cat);
@@ -1001,6 +1031,7 @@ static void test_group1_2_routing_aliases_snapshots_and_embeds(void) {
 
     tripi_server_models_destroy(sm);
     mock_factory_destroy(&fc);
+    rm_rf_tmp_dir(ckpt_root);
 }
 
 /* ============================================================================
@@ -1953,6 +1984,12 @@ typedef struct {
     TriPiSchedReq     *sreq;
 } TestOllamaHandle;
 
+typedef struct {
+    TriPiServerModels *sm;
+    TriPiGenParams     last_submitted_gp;
+    bool               last_had_joptions;
+} TestOllamaUser;
+
 static void t_obe_get_info(void *user, TriPiOllamaModelInfo *out) {
     (void)user;
     memset(out, 0, sizeof(*out));
@@ -1961,18 +1998,18 @@ static void t_obe_get_info(void *user, TriPiOllamaModelInfo *out) {
     tripi_gen_params_default(&out->default_gp);
 }
 static int t_obe_format_tags(void *user, TriPiJsonBuf *jb) {
-    return tripi_server_models_format_ollama_tags((TriPiServerModels *)user, jb);
+    return tripi_server_models_format_ollama_tags(((TestOllamaUser *)user)->sm, jb);
 }
 static int t_obe_format_ps(void *user, TriPiJsonBuf *jb) {
-    return tripi_server_models_format_ollama_ps((TriPiServerModels *)user, jb);
+    return tripi_server_models_format_ollama_ps(((TestOllamaUser *)user)->sm, jb);
 }
 static int t_obe_format_show(void *user, const char *req_m, TriPiJsonBuf *jb,
                              int *st, char *err, size_t cap) {
-    return tripi_server_models_format_ollama_show((TriPiServerModels *)user, req_m, jb, st, err, cap);
+    return tripi_server_models_format_ollama_show(((TestOllamaUser *)user)->sm, req_m, jb, st, err, cap);
 }
 static int t_obe_handle_embed(void *user, bool legacy_single, const char *body, size_t body_len,
                               int *out_http, TriPiJsonBuf *out_jb) {
-    TriPiServerModels *sm = (TriPiServerModels *)user;
+    TriPiServerModels *sm = ((TestOllamaUser *)user)->sm;
     TriPiJson *j = tripi_json_parse(body, body_len);
     const char *req_m = (j && j->type == TRIPI_JSON_OBJECT) ? tripi_json_get_str(j, "model", NULL) : NULL;
     TriPiModelLease lease;
@@ -1996,7 +2033,8 @@ static int t_obe_handle_embed(void *user, bool legacy_single, const char *body, 
 }
 static int t_obe_submit(void *user, const TriPiOllamaGenReq *oreq, TriPiOllamaSubmitOut *out,
                         int *err_status, char *err_msg, size_t err_cap) {
-    TriPiServerModels *sm = (TriPiServerModels *)user;
+    TestOllamaUser *tu = (TestOllamaUser *)user;
+    TriPiServerModels *sm = tu->sm;
     memset(out, 0, sizeof(*out));
     TriPiModelLease lease;
     memset(&lease, 0, sizeof(lease));
@@ -2008,13 +2046,32 @@ static int t_obe_submit(void *user, const TriPiOllamaGenReq *oreq, TriPiOllamaSu
         return -1;
     }
     TriPiModelRuntime *rt = tripi_server_models_lease_runtime(&lease);
+    /* Mirror exact production ollama_be_submit default_gp preservation logic! */
+    TriPiGenParams gp = rt->default_gp;
+    const char *custom_stops[16];
+    int n_custom_stops = 0;
+    tu->last_had_joptions = (oreq->joptions != NULL);
+    if (oreq->joptions) {
+        if (tripi_ollama_apply_options(oreq->joptions, rt->info.tmax, &gp,
+                                       custom_stops, &n_custom_stops,
+                                       err_msg, err_cap) != 0) {
+            (void)tripi_server_models_release_lease(sm, &lease);
+            if (err_status) *err_status = 400;
+            return -1;
+        }
+    } else {
+        for (int i = 0; i < oreq->n_custom_stops && i < 16; i++) {
+            custom_stops[n_custom_stops++] = oreq->custom_stops[i];
+        }
+    }
+    tu->last_submitted_gp = gp;
     int32_t ids[2] = { 'h', 'i' };
     TriPiSchedSubmit sub;
     memset(&sub, 0, sizeof(sub));
     sub.prompt_ids       = ids;
     sub.n_prompt         = 2;
     sub.stream           = oreq->stream;
-    sub.gp               = rt->default_gp;
+    sub.gp               = gp;
     sub.priority         = oreq->priority;
     sub.queue_timeout_ms = oreq->queue_timeout_ms;
     sub.tenant_id        = "ollama-t";
@@ -2059,7 +2116,7 @@ static int  t_obe_wait(void *u, void *h, char **out_text, size_t *out_len, TriPi
     return 0;
 }
 static void t_obe_release(void *u, void *h) {
-    TriPiServerModels *sm = (TriPiServerModels *)u;
+    TriPiServerModels *sm = ((TestOllamaUser *)u)->sm;
     TestOllamaHandle *th = (TestOllamaHandle *)h;
     if (!th) return;
     if (th->sreq) tripi_sched_req_release(th->sreq);
@@ -2098,7 +2155,7 @@ static void test_group11_ollama_http_multimodel_and_embed(void) {
         "  \"ram_budget_bytes\": 1073741824,"
         "  \"models\": ["
         "    {\"id\":\"model-a\",\"model_path\":\"/tmp/oa.gguf\",\"role\":\"chat\",\"device_policy\":\"cpu\",\"resident_bytes\":67108864,\"preload\":true,\"default_max_tokens\":4},"
-        "    {\"id\":\"model-b\",\"aliases\":[\"alias-b\"],\"model_path\":\"/tmp/ob.gguf\",\"role\":\"chat\",\"device_policy\":\"cpu\",\"resident_bytes\":67108864,\"preload\":false,\"default_max_tokens\":5},"
+        "    {\"id\":\"model-b\",\"aliases\":[\"alias-b\"],\"model_path\":\"/tmp/ob.gguf\",\"role\":\"chat\",\"device_policy\":\"cpu\",\"resident_bytes\":67108864,\"preload\":false,\"default_max_tokens\":5,\"default_temperature\":0.6,\"default_top_k\":24,\"default_top_p\":0.85,\"default_repeat_penalty\":1.15},"
         "    {\"id\":\"embed-v1\",\"model_path\":\"/tmp/oe.gguf\",\"role\":\"embed_static\",\"device_policy\":\"cpu\",\"resident_bytes\":16777216,\"preload\":false}"
         "  ]"
         "}";
@@ -2145,8 +2202,11 @@ static void test_group11_ollama_http_multimodel_and_embed(void) {
     obe.format_show      = t_obe_format_show;
     obe.handle_embed     = t_obe_handle_embed;
 
+    TestOllamaUser tu;
+    memset(&tu, 0, sizeof(tu));
+    tu.sm = sm;
     TriPiOllamaContext octx;
-    tripi_ollama_ctx_init(&octx, &tp, &obe, sm);
+    tripi_ollama_ctx_init(&octx, &tp, &obe, &tu);
     REQUIRE(tripi_ollama_register_routes(&router, &octx) == 0, "register ollama routes");
 
     char resp[4096];
@@ -2176,7 +2236,7 @@ static void test_group11_ollama_http_multimodel_and_embed(void) {
     CHECK(strstr(resp, "200 OK") != NULL && strstr(resp, "\"embedding_role\":\"static\"") != NULL,
           "/api/embed on embed-v1 must return 200 static: %s", resp);
 
-    /* 4. /api/chat routed to alias-b (streaming NDJSON!) returns 'B' tokens */
+    /* 4. /api/chat routed to alias-b (streaming NDJSON, omitting "options") preserves rt->default_gp! */
     const char *cbody = "{\"model\":\"alias-b\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
     snprintf(req_buf, sizeof(req_buf),
              "POST /api/chat HTTP/1.1\r\nHost: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
@@ -2185,6 +2245,17 @@ static void test_group11_ollama_http_multimodel_and_embed(void) {
     CHECK(strstr(resp, "200 OK") != NULL && strstr(resp, "\"model\":\"model-b\"") != NULL &&
           strstr(resp, "\"content\":\"B\"") != NULL && strstr(resp, "\"done\":true") != NULL,
           "/api/chat NDJSON routing to alias-b failed: %s", resp);
+    CHECK(!tu.last_had_joptions &&
+          tu.last_submitted_gp.max_new == 5 &&
+          fabsf(tu.last_submitted_gp.temperature - 0.6f) < 1e-4f &&
+          tu.last_submitted_gp.top_k == 24 &&
+          fabsf(tu.last_submitted_gp.top_p - 0.85f) < 1e-4f &&
+          fabsf(tu.last_submitted_gp.repeat_penalty - 1.15f) < 1e-4f,
+          "omitting 'options' on Ollama /api/chat MUST preserve rt->default_gp "
+          "(got max_new=%d temp=%.2f top_k=%d top_p=%.2f rep=%.2f)",
+          tu.last_submitted_gp.max_new, (double)tu.last_submitted_gp.temperature,
+          tu.last_submitted_gp.top_k, (double)tu.last_submitted_gp.top_p,
+          (double)tu.last_submitted_gp.repeat_penalty);
 
     tripi_ollama_ctx_destroy(&octx);
     tripi_server_models_destroy(sm);

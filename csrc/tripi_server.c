@@ -1912,6 +1912,10 @@ static void handle_images_generations(ServerState *srv, TriPiHttpConn *conn, con
             tripi_json_free(body);
             tripi_metrics_inc_queue_rejection(srv->metrics, TRIPI_METRICS_QREJECT_TENANT_LIMIT);
             tripi_server_models_note_queue_rejection(srv->models, mlease.entry_index, false);
+            if (mguard) {
+                TriPiMetricsInferResult rej = { .outcome = TRIPI_METRICS_INFER_REJECTED };
+                (void)tripi_metrics_guard_on_infer_complete(mguard, &rej);
+            }
             send_quota_denied_openai(conn, &qres);
             return;
         }
@@ -3955,7 +3959,8 @@ static int ollama_be_submit(void *user, const TriPiOllamaGenReq *oreq, TriPiOlla
     }
     if (mguard) tripi_metrics_guard_set_model(mguard, rt->model_id);
 
-    /* Apply model-scoped default_gp + Ollama request options */
+    /* Apply model-scoped default_gp + Ollama request options (NEVER clobber rt->default_gp
+     * when "options" is omitted: in multi_model_mode oreq->gp is zero-initialized!) */
     TriPiGenParams gp = rt->default_gp;
     const char *custom_stops[16];
     int n_custom_stops = 0;
@@ -3968,7 +3973,6 @@ static int ollama_be_submit(void *user, const TriPiOllamaGenReq *oreq, TriPiOlla
             return -1;
         }
     } else {
-        gp = oreq->gp;
         for (int i = 0; i < oreq->n_custom_stops && i < 16; i++) {
             custom_stops[n_custom_stops++] = oreq->custom_stops[i];
         }

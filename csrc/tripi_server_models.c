@@ -1693,12 +1693,14 @@ int tripi_server_models_parse_mkkv_delete_target(
     return 0;
 }
 
+#ifndef TRIPI_HTTP_REQ_HAS_MODEL_SELECTOR
 static bool sm_strncaseeq(const char *a, const char *b, size_t n) {
     for (size_t i = 0u; i < n; i++) {
         if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) return false;
     }
     return true;
 }
+#endif
 
 int tripi_server_models_extract_http_mkkv_delete(
     const TriPiHttpConn *conn,
@@ -1712,13 +1714,36 @@ int tripi_server_models_extract_http_mkkv_delete(
         return -1;
     }
 
+#ifdef TRIPI_HTTP_REQ_HAS_MODEL_SELECTOR
+    (void)conn;
+    if (req->query_truncated) {
+        sm_set_err(err_buf, err_cap, "query string too long");
+        return -1;
+    }
+    if (req->model_hdr_dup) {
+        sm_set_err(err_buf, err_cap, "duplicate X-TriPi-Model header");
+        return -1;
+    }
+    if (req->model_hdr_truncated) {
+        sm_set_err(err_buf, err_cap, "invalid or oversized X-TriPi-Model header");
+        return -1;
+    }
+    return tripi_server_models_parse_mkkv_delete_target(
+        req->path,
+        req->query[0] ? req->query : NULL,
+        req->model_hdr[0] ? req->model_hdr : NULL,
+        req->body, req->body_len,
+        out_handle, handle_cap,
+        out_model, model_cap,
+        err_buf, err_cap);
+#else
     char query_buf[512];
     char hdr_model_buf[TRIPI_CATALOG_ID_MAX_LEN + 1u];
     query_buf[0]     = '\0';
     hdr_model_buf[0] = '\0';
 
-    /* Recover ?model= query and X-TriPi-Model header from the exact verified raw header
-     * span in conn->rx_buf when tripi_server_http parsed headers without compaction. */
+    /* Pre-H5 standalone fallback: recover ?model= query and X-TriPi-Model header from
+     * the exact verified raw header span in conn->rx_buf when parsed without compaction. */
     if (conn && conn->rx_buf && req->header_bytes > 0u &&
         conn->rx_pos <= conn->rx_len && conn->rx_len <= conn->rx_cap &&
         req->body_len <= conn->rx_pos &&
@@ -1800,6 +1825,7 @@ int tripi_server_models_extract_http_mkkv_delete(
         out_handle, handle_cap,
         out_model, model_cap,
         err_buf, err_cap);
+#endif
 }
 
 TriPiServerModelsStatus tripi_server_models_delete_mkkv_page(
