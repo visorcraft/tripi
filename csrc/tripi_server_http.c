@@ -198,6 +198,7 @@ static bool is_forbidden_trailer_name(const char *name, size_t len) {
         { "content-length",                14u },
         { "transfer-encoding",             17u },
         { "x-tripi-tenant",                14u },
+        { "x-tripi-model",                 13u },
         { "x-tenant-id",                   11u },
         { "connection",                    10u },
         { "keep-alive",                    10u },
@@ -301,6 +302,12 @@ void tripi_http_req_free(TriPiHttpReq *req) {
     req->body_len = 0u;
     http_secure_zero(req->auth, sizeof(req->auth));
     http_secure_zero(req->api_key_hdr, sizeof(req->api_key_hdr));
+    req->query[0]            = '\0';
+    req->query_truncated     = false;
+    req->model_hdr[0]        = '\0';
+    req->has_model_hdr       = false;
+    req->model_hdr_dup       = false;
+    req->model_hdr_truncated = false;
 }
 
 void tripi_http_limits_default(TriPiHttpLimits *lim) {
@@ -845,6 +852,15 @@ static TriPiHttpParseResult parse_request_line(TriPiHttpParser *p) {
     }
     memcpy(p->req.path, tgt, path_len);
     p->req.path[path_len] = '\0';
+    if (path_len < tlen) {
+        size_t qlen = tlen - path_len - 1u;
+        if (qlen >= sizeof(p->req.query)) {
+            p->req.query_truncated = true;
+        } else if (qlen > 0u) {
+            memcpy(p->req.query, tgt + path_len + 1u, qlen);
+            p->req.query[qlen] = '\0';
+        }
+    }
 
     /* 3. HTTP-version: exact "HTTP/<DIGIT>.<DIGIT>" with no trailing bytes */
     size_t vstart = sp2 + 1u;
@@ -1013,6 +1029,18 @@ static TriPiHttpParseResult parse_header_line(TriPiHttpParser *p) {
         p->req.tenant_hdr_truncated = false;
         memcpy(p->req.tenant_hdr, val, vlen);
         p->req.tenant_hdr[vlen] = '\0';
+    } else if (colon == 13u && strncaseeq(s, "X-TriPi-Model", 13u)) {
+        if (p->req.has_model_hdr) {
+            p->req.model_hdr_dup = true;
+        } else {
+            p->req.has_model_hdr = true;
+            if (vlen == 0u || vlen >= sizeof(p->req.model_hdr)) {
+                p->req.model_hdr_truncated = true;
+            } else {
+                memcpy(p->req.model_hdr, val, vlen);
+                p->req.model_hdr[vlen] = '\0';
+            }
+        }
     } else if (colon == 12u && strncaseeq(s, "X-Request-ID", 12u)) {
         if (p->seen_req_id) {
             p->dup_req_id                 = true;

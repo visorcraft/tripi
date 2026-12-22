@@ -8,7 +8,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 FUZZ_DIR="$ROOT/tests/fuzz"
-TARGETS="${FUZZ_TARGETS:-json mkkv gguf safetensors http catalog auth}"
+TARGETS="${FUZZ_TARGETS:-json mkkv gguf safetensors http catalog auth grammar jinja}"
 FUZZ_SECONDS="${FUZZ_SECONDS:-3}"
 FUZZ_MUTATE_ITERS="${FUZZ_MUTATE_ITERS:-500}"
 BUILD_ONLY_DIR=""
@@ -90,7 +90,7 @@ build_target() {
                 "$ROOT/csrc/tripi_server_http.c" \
                 "$ROOT/csrc/tripi_json.c" \
                 "$ROOT/csrc/tripi_tools.c" \
-                -lm -o "$out"
+                -lm -pthread -o "$out"
             ;;
         catalog)
             "$cc_bin" "${cflags[@]}" "${extra_src[@]}" \
@@ -108,6 +108,21 @@ build_target() {
                 "$ROOT/csrc/tripi_json.c" \
                 "$ROOT/csrc/tripi_hash.c" \
                 -lm -pthread -o "$out"
+            ;;
+        grammar)
+            "$cc_bin" "${cflags[@]}" "${extra_src[@]}" \
+                "$FUZZ_DIR/fuzz_grammar.c" \
+                "$ROOT/csrc/tripi_grammar.c" \
+                "$ROOT/csrc/tripi_json.c" \
+                -lm -o "$out"
+            ;;
+        jinja)
+            "$cc_bin" "${cflags[@]}" "${extra_src[@]}" \
+                "$FUZZ_DIR/fuzz_jinja.c" \
+                "$ROOT/csrc/tripi_jinja.c" \
+                "$ROOT/csrc/tripi_json.c" \
+                "$ROOT/csrc/tripi_hash.c" \
+                -lm -o "$out"
             ;;
         *)
             echo "error: unknown fuzz target '$tgt'" >&2

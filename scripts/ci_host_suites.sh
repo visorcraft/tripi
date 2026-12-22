@@ -2,10 +2,10 @@
 # scripts/ci_host_suites.sh - Authoritative portable host verification manifest for TriPi.
 #
 # Executes and reports separately every entry from the AGENTS.md host verification manifest:
-#   - 47 Make host sanitizer/TSan/script/fuzz-corpus/packaging targets (21 baseline + 7 W1 + 5 W2 + 7 W3 + 7 W4)
+#   - 53 Make host sanitizer/TSan/script/fuzz-corpus/packaging targets (21 baseline + 7 W1 + 5 W2 + 7 W3 + 7 W4 + 6 W5)
 #   -  3 Section 9 model programs from tests/host/run_section9_models.sh (individually)
 #   -  1 standalone decode-acceleration ASan+UBSan+LSan build (test_decode_accel_unit)
-#   -  5 script dry runs (agent gauntlet, recall-eval, recall-eval-matrix, PanVK Split-K probe, Gemma-4 spec prefill probe)
+#   -  6 script dry runs (agent gauntlet, recall-eval, recall-eval-matrix, PanVK Split-K probe, Gemma-4 spec prefill probe, MKKV vs text probe)
 #
 # Also records host/toolchain/device provenance, verifies VERSION sync and explicit export map
 # hygiene, audits TRIPI_MODELS_DIR=/nonexistent locality (anima_dit_unit only), and inventories
@@ -116,7 +116,7 @@ MAKE_MANIFEST = [
     ("test-sampler-golden",            "ASan+UBSan+LSan"),
     ("test-api-transcript-goldens",    "ASan+UBSan+LSan"),
     ("test-eval-harness-unit",         "none (shell/python3)"),
-    ("test-fuzz-corpus",               "ASan+UBSan+LSan (7 parser corpora)"),
+    ("test-fuzz-corpus",               "ASan+UBSan+LSan (9 parser corpora)"),
     ("test-strict-cfg-unit",           "ASan+UBSan+LSan"),
     ("test-safetensors-portable-unit", "ASan+UBSan+LSan"),
     ("test-req-opts-unit",             "ASan+UBSan+LSan, TSan"),
@@ -138,6 +138,12 @@ MAKE_MANIFEST = [
     ("test-recall-isolation-unit",     "ASan+UBSan+LSan, TSan"),
     ("test-prefix-index-unit",         "ASan+UBSan+LSan, TSan, multi-process fork()"),
     ("test-packaging-unit",            "pkg-config + CMake dual-prefix, .deb/.tar.gz, systemd safety"),
+    ("test-server-models-unit",        "ASan+UBSan+LSan, TSan"),
+    ("test-grammar-unit",              "ASan+UBSan+LSan, TSan"),
+    ("test-sampler-ext-unit",          "ASan+UBSan+LSan"),
+    ("test-episodic-archive-unit",     "ASan+UBSan+LSan, TSan"),
+    ("test-mkkv-route-unit",           "ASan+UBSan+LSan, TSan"),
+    ("test-jinja-unit",                "ASan+UBSan+LSan"),
 ]
 
 # Authoritative 3 Section 9 model programs from tests/host/run_section9_models.sh (reported separately)
@@ -196,6 +202,7 @@ DRY_RUN_MANIFEST = [
     ("dry-run:agent-gauntlet-recall-eval-matrix", "none (dry-run)", ["bash", "scripts/run_agent_gauntlet.sh", "--recall-eval-matrix", "--dry-run"]),
     ("dry-run:panvk-splitk-probe",                "none (dry-run)", ["bash", "scripts/run_panvk_splitk_probe.sh", "--dry-run"]),
     ("dry-run:gemma4-spec-prefill-probe",         "none (dry-run)", ["bash", "scripts/run_gemma4_spec_prefill_probe.sh", "--dry-run"]),
+    ("dry-run:mkkv-vs-text-probe",                "none (dry-run)", ["bash", "scripts/run_mkkv_vs_text_probe.sh", "--dry-run"]),
 ]
 
 

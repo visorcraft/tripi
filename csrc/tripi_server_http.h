@@ -149,7 +149,17 @@ typedef struct {
     /* H5 chunked request transfer-coding metadata. */
     bool     transfer_encoding_chunked;
     uint32_t trailer_count;
+
+    /* S5 explicit model selector fields (internal non-ABI, cleared in tripi_http_req_free). */
+    char     query[512];
+    bool     query_truncated;
+    char     model_hdr[129];
+    bool     has_model_hdr;
+    bool     model_hdr_dup;
+    bool     model_hdr_truncated;
 } TriPiHttpReq;
+
+#define TRIPI_HTTP_REQ_HAS_MODEL_SELECTOR 1
 
 /* Opt-in persistent connection & capacity-pressure configuration (H5).
  * Defaults preserve legacy Connection: close behavior (keep_alive_ms = 0). */

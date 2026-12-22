@@ -5160,6 +5160,8 @@ static void print_usage(const char *prog) {
         "  --recall-arbiter <mode>    Cost-aware recall arbiter: off|balanced|strict (default: off)\n"
         "  --max-body-mb <1..4096>    Maximum HTTP request body size in MiB (default: 32)\n"
         "  --shutdown-grace-ms <ms>   Graceful drain wait before forced cancel (0..600000, default: 30000)\n"
+        "  --http-keep-alive-ms <ms>  Opt-in HTTP/1.1 keep-alive idle timeout (0=off..300000, default: 0)\n"
+        "  --http-max-requests <n>    Max requests per persistent HTTP connection (1..100000, default: 1000)\n"
         "  --model-drain-timeout-ms <ms> Per-model unload/shutdown drain timeout (0..600000, default: 30000)\n"
         "  --server-headroom-mb <mb>  Permanent RAM headroom reserved for server overhead (0..65536, default: 0)\n"
         "  --max-queued <1..256>      Max queued inference requests per model (default: 64)\n"
@@ -5291,6 +5293,10 @@ int main(int argc, char **argv) {
     size_t      max_body          = 32u * 1024u * 1024u;
     uint32_t    shutdown_grace_ms = TRIPI_LIFECYCLE_DEFAULT_GRACE_MS;
     bool        grace_cli_set     = false;
+    TriPiHttpServerConfig http_cfg;
+    tripi_http_server_config_default(&http_cfg);
+    bool        ka_cli_set        = false;
+    bool        max_req_cli_set   = false;
     const char *models_catalog_path = NULL;
     TriPiModelRole legacy_role    = TRIPI_MODEL_ROLE_CHAT;
     bool        legacy_role_set   = false;
@@ -5560,6 +5566,23 @@ int main(int argc, char **argv) {
             }
             grace_cli_set = true;
         }
+        else if (strcmp(a, "--http-keep-alive-ms") == 0) {
+            if (i + 1 >= argc || tripi_http_parse_keep_alive_ms(argv[++i], &http_cfg.keep_alive_ms) != 0) {
+                fprintf(stderr, "error: --http-keep-alive-ms must be an integer in [0, %u]\n",
+                        (unsigned)TRIPI_HTTP_MAX_KEEP_ALIVE_MS);
+                return 2;
+            }
+            ka_cli_set = true;
+        }
+        else if (strcmp(a, "--http-max-requests") == 0) {
+            if (i + 1 >= argc || tripi_http_parse_max_requests(argv[++i], &http_cfg.max_requests_per_conn) != 0) {
+                fprintf(stderr, "error: --http-max-requests must be an integer in [%u, %u]\n",
+                        (unsigned)TRIPI_HTTP_MIN_MAX_REQUESTS_PER_CONN,
+                        (unsigned)TRIPI_HTTP_MAX_REQUESTS_PER_CONN);
+                return 2;
+            }
+            max_req_cli_set = true;
+        }
         else if (strcmp(a, "--image-backend") == 0 && i + 1 < argc) {
             image_backend = argv[++i];
             if (strcmp(image_backend, "auto") != 0 &&
@@ -5674,6 +5697,23 @@ int main(int argc, char **argv) {
                         (unsigned)TRIPI_LIFECYCLE_MAX_GRACE_MS);
                 return 2;
             }
+        }
+    }
+    if (!ka_cli_set) {
+        const char *env_ka = getenv("TRIPI_HTTP_KEEP_ALIVE_MS");
+        if (env_ka && env_ka[0] && tripi_http_parse_keep_alive_ms(env_ka, &http_cfg.keep_alive_ms) != 0) {
+            fprintf(stderr, "error: TRIPI_HTTP_KEEP_ALIVE_MS must be an integer in [0, %u]\n",
+                    (unsigned)TRIPI_HTTP_MAX_KEEP_ALIVE_MS);
+            return 2;
+        }
+    }
+    if (!max_req_cli_set) {
+        const char *env_mr = getenv("TRIPI_HTTP_MAX_REQUESTS");
+        if (env_mr && env_mr[0] && tripi_http_parse_max_requests(env_mr, &http_cfg.max_requests_per_conn) != 0) {
+            fprintf(stderr, "error: TRIPI_HTTP_MAX_REQUESTS must be an integer in [%u, %u]\n",
+                    (unsigned)TRIPI_HTTP_MIN_MAX_REQUESTS_PER_CONN,
+                    (unsigned)TRIPI_HTTP_MAX_REQUESTS_PER_CONN);
+            return 2;
         }
     }
     if (!tool_parser_cli_set) {
@@ -6053,6 +6093,7 @@ int main(int argc, char **argv) {
         server_cleanup_resources(&srv, false);
         return 1;
     }
+    tripi_http_router_set_server_config(&srv.router, &http_cfg);
 
     int lfd = socket(AF_INET, SOCK_STREAM, 0);
     if (lfd < 0) {
@@ -6122,8 +6163,10 @@ int main(int argc, char **argv) {
 
     TriPiLifecycleServeOpts sopts;
     memset(&sopts, 0, sizeof(sopts));
-    sopts.worker_pin_fn    = tripi_pin_recall_a520;
-    sopts.poll_interval_ms = 200;
+    sopts.worker_pin_fn           = tripi_pin_recall_a520;
+    sopts.allow_keep_alive        = (http_cfg.keep_alive_ms > 0u);
+    sopts.max_keep_alive_requests = (int)http_cfg.max_requests_per_conn;
+    sopts.poll_interval_ms        = 200;
     tripi_lifecycle_serve_loop(&srv.lifecycle, lfd, &srv.router, &sopts);
 
     fprintf(stderr, "[tripi-server] draining (grace=%u ms) and shutting down cleanly...\n",

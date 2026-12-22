@@ -25,9 +25,9 @@ make ci-host
 bash scripts/ci_host_suites.sh
 ```
 
-`scripts/ci_host_suites.sh` verifies `VERSION` / `csrc/tripi_version.h` sync, explicit `csrc/exports/libtripi_engine.map` hygiene, bidirectional manifest completeness against `Makefile` and `tests/host/run_section9_models.sh`, and `TRIPI_MODELS_DIR=/nonexistent` locality (strictly local to `anima_dit_unit` in `Makefile`'s `sanitize` target, never exported globally). It runs and reports all **56 manifest entries** separately with sanitizer mode tracking and unexpected-skip detection:
+`scripts/ci_host_suites.sh` verifies `VERSION` / `csrc/tripi_version.h` sync, explicit `csrc/exports/libtripi_engine.map` hygiene, bidirectional manifest completeness against `Makefile` and `tests/host/run_section9_models.sh`, and `TRIPI_MODELS_DIR=/nonexistent` locality (strictly local to `anima_dit_unit` in `Makefile`'s `sanitize` target, never exported globally). It runs and reports all **63 manifest entries** separately with sanitizer mode tracking and unexpected-skip detection:
 
-### 2.1 Make Host Targets (47 Entries)
+### 2.1 Make Host Targets (53 Entries)
 
 | # | Make Target | Sanitizer / Verification Mode |
 |---:|---|---|
@@ -56,11 +56,11 @@ bash scripts/ci_host_suites.sh
 | 23 | `test-sampler-golden` | ASan + UBSan + LSan (137 pointer-free sampler goldens from unchanged `tripi_sampler.c`) |
 | 24 | `test-api-transcript-goldens` | ASan + UBSan + LSan (CLI/OpenAI/Ollama transcript goldens) |
 | 25 | `test-eval-harness-unit` | Shell / Python 3 (`scripts/eval/ref_eval.py` & `board_eval_driver.py`) |
-| 26 | `test-fuzz-corpus` | ASan + UBSan + LSan (7 parser corpora: json, mkkv, gguf, safetensors, http, catalog, auth) |
+| 26 | `test-fuzz-corpus` | ASan + UBSan + LSan (9 parser corpora: json, mkkv, gguf, safetensors, http, catalog, auth, grammar, jinja) |
 | 27 | `test-strict-cfg-unit` | ASan + UBSan + LSan (`tripi_strict_cfg` strict JSON config reader) |
 | 28 | `test-safetensors-portable-unit` | ASan + UBSan + LSan (portable IEEE-754 FP16 & st/lora/detect buffer opens) |
 | 29 | `test-req-opts-unit` | ASan + UBSan + LSan, TSan (`TriPiReqOptions`, v2 keys, MKKV transfer, disjoint batches) |
-| 30 | `test-http-framing-unit` | ASan + UBSan + LSan, TSan (`TriPiHttpParser`, `TriPiHttpConn`, pre-body authz, deadlines) |
+| 30 | `test-http-framing-unit` | ASan + UBSan + LSan, TSan (`TriPiHttpParser`, chunked bodies, `100-Continue`, opt-in keep-alive, idle eviction, pre-body authz) |
 | 31 | `test-python-abi-unit` | Host + AArch64 layout probe, PEP 427 wheel outside-tree install, ctypes ABI v1.0/v1.2 |
 | 32 | `test-model-catalog-unit` | ASan + UBSan + LSan (strict owned 32-model catalog parser & legacy synthesis) |
 | 33 | `test-hf-quantize-unit` | ASan + UBSan + LSan (HF SafeTensors validator, GGUF v3 converter, Q8_0/Q4_K/imatrix/recipes) |
@@ -78,30 +78,37 @@ bash scripts/ci_host_suites.sh
 | 45 | `test-recall-isolation-unit` | ASan + UBSan + LSan, TSan (R2 partitioned tenant/conversation stores, `ep::` guard, PLD privacy scrub) |
 | 46 | `test-prefix-index-unit` | ASan + UBSan + LSan, TSan, multi-process `fork()` (R7 cross-process longest-prefix `.tpx2` index, leases & quotas) |
 | 47 | `test-packaging-unit` | Dual-prefix `pkg-config` + CMake consumer, install/uninstall symmetry, `.deb`/`.tar.gz`, systemd board safety |
+| 48 | `test-server-models-unit` | ASan + UBSan + LSan, TSan (S5 model-scoped runtime routing, lease drain, MKKV/Ollama isolation, 32-model metrics) |
+| 49 | `test-grammar-unit` | ASan + UBSan + LSan, TSan (E5 JSON Schema/GBNF/Regex constrained decoding, 200-prompt x 3-family corpus, rollback) |
+| 50 | `test-sampler-ext-unit` | ASan + UBSan + LSan (X2 extended penalty window, DRY/XTC/Mirostat v2, exact sparse top-k, speculative verify) |
+| 51 | `test-episodic-archive-unit` | ASan + UBSan + LSan, TSan (R3 off-path episodic archive, provenance filter, wipe-vs-write race, 12-turn recovery) |
+| 52 | `test-mkkv-route-unit` | ASan + UBSan + LSan, TSan (R5/R6 proven-page MKKV auto-route, provenance/overflow guards, shadow mode, dry-run probe) |
+| 53 | `test-jinja-unit` | ASan + UBSan + LSan (P3 bounded HuggingFace Jinja2 chat-template interpreter, 6-dialect parity fixtures, cache digest) |
 
 ### 2.2 Section 9 Model Host Programs (3 Separate Entries from `tests/host/run_section9_models.sh`)
 
 | # | Entry | Sanitizer Mode |
 |---:|---|---|
-| 48 | `section9:test_bonsai2_vision` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
-| 49 | `section9:test_nemotron_cascade3` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
-| 50 | `section9:test_ideogram4` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
+| 54 | `section9:test_bonsai2_vision` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
+| 55 | `section9:test_nemotron_cascade3` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
+| 56 | `section9:test_ideogram4` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
 
 ### 2.3 Standalone Decode-Acceleration Sanitizer Build (1 Entry)
 
 | # | Entry | Sanitizer Mode |
 |---:|---|---|
-| 51 | `standalone:test_decode_accel_unit` | ASan + UBSan + LSan (`tests/host/test_decode_accel_unit.c` + `csrc/tripi_sampler.c`) |
+| 57 | `standalone:test_decode_accel_unit` | ASan + UBSan + LSan (`tests/host/test_decode_accel_unit.c` + `csrc/tripi_sampler.c`) |
 
-### 2.4 Script Dry Runs (5 Separate Entries)
+### 2.4 Script Dry Runs (6 Separate Entries)
 
 | # | Entry | Command |
 |---:|---|---|
-| 52 | `dry-run:agent-gauntlet` | `bash scripts/run_agent_gauntlet.sh --dry-run` |
-| 53 | `dry-run:agent-gauntlet-recall-eval` | `bash scripts/run_agent_gauntlet.sh --recall-eval --dry-run` |
-| 54 | `dry-run:agent-gauntlet-recall-eval-matrix` | `bash scripts/run_agent_gauntlet.sh --recall-eval-matrix --dry-run` |
-| 55 | `dry-run:panvk-splitk-probe` | `bash scripts/run_panvk_splitk_probe.sh --dry-run` |
-| 56 | `dry-run:gemma4-spec-prefill-probe` | `bash scripts/run_gemma4_spec_prefill_probe.sh --dry-run` |
+| 58 | `dry-run:agent-gauntlet` | `bash scripts/run_agent_gauntlet.sh --dry-run` |
+| 59 | `dry-run:agent-gauntlet-recall-eval` | `bash scripts/run_agent_gauntlet.sh --recall-eval --dry-run` |
+| 60 | `dry-run:agent-gauntlet-recall-eval-matrix` | `bash scripts/run_agent_gauntlet.sh --recall-eval-matrix --dry-run` |
+| 61 | `dry-run:panvk-splitk-probe` | `bash scripts/run_panvk_splitk_probe.sh --dry-run` |
+| 62 | `dry-run:gemma4-spec-prefill-probe` | `bash scripts/run_gemma4_spec_prefill_probe.sh --dry-run` |
+| 63 | `dry-run:mkkv-vs-text-probe` | `bash scripts/run_mkkv_vs_text_probe.sh --dry-run` |
 
 ### 2.5 CI Gate Negative & Safety Self-Tests
 
@@ -258,7 +265,7 @@ hardware_gate_record:
       command: "bash scripts/ci_host_suites.sh --require-uring"
       status: PENDING # PENDING | FAILED | MEASURED
       passed: null
-      total: 56
+      total: 63
   untested_paths:
     - "<explicitly enumerate any models/devices/features not exercised>"
   notes: "<link to logs or paired-ab artifacts; confirm ./scripts/perf_mode.sh off restored>"
