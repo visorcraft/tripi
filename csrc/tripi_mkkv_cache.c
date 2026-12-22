@@ -139,11 +139,11 @@ int tripi_mkkv_cache_put(TriPiMkkvCache *cache,
     }
 
     TriPiMkkvCacheEntry *ne = (TriPiMkkvCacheEntry *)calloc(1, sizeof(TriPiMkkvCacheEntry));
-    if (!ne) return TRIPI_MKKV_CACHE_ERR_INVALID;
+    if (!ne) return TRIPI_MKKV_CACHE_ERR_OOM;
     ne->blob = (uint8_t *)malloc(len);
     if (!ne->blob) {
         free(ne);
-        return TRIPI_MKKV_CACHE_ERR_INVALID;
+        return TRIPI_MKKV_CACHE_ERR_OOM;
     }
     memcpy(ne->blob, blob, len);
     strncpy(ne->tenant_id, tenant_id, sizeof(ne->tenant_id) - 1);

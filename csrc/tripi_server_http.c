@@ -215,7 +215,7 @@ int tripi_http_read_request(const TriPiHttpTransport *tp, int fd, TriPiHttpReq *
             while (*v == ' ' || *v == '\t') v++;
             long cl = strtol(v, NULL, 10);
             if (cl > 0) content_len = (size_t)cl;
-        } else if (llen > 14 && strncaseeq(cur, "Authorization:", 14)) {
+        } else if (llen >= 14 && strncaseeq(cur, "Authorization:", 14)) {
             const char *v = cur + 14;
             while (*v == ' ' || *v == '\t') v++;
             size_t vl = (size_t)(eol - v);
@@ -227,7 +227,7 @@ int tripi_http_read_request(const TriPiHttpTransport *tp, int fd, TriPiHttpReq *
             seen_auth = true;
             memcpy(out->auth, v, vl);
             out->auth[vl] = '\0';
-        } else if (llen > 12 && strncaseeq(cur, "X-Tenant-Id:", 12)) {
+        } else if (llen >= 12 && strncaseeq(cur, "X-Tenant-Id:", 12)) {
             const char *v = cur + 12;
             while (*v == ' ' || *v == '\t') v++;
             size_t vl = (size_t)(eol - v);

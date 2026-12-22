@@ -2,6 +2,14 @@
 
 All notable changes to TriPi are documented in this file.
 
+## v1.15.2
+
+### Fixed
+- **Distinct MKKV Cache OOM vs. Capacity/Validation HTTP Status Codes (`csrc/tripi_mkkv_cache.{h,c}`, `csrc/tripi_server.c`):** Added `TRIPI_MKKV_CACHE_ERR_OOM` (`-4`) on allocation failure in `tripi_mkkv_cache_put()` and mapped `handle_mkkv_page_put()` explicitly to HTTP `507 Insufficient Storage` (`ERR_FULL`), `500 Internal Server Error` (`ERR_OOM`), and `400 Bad Request` (`ERR_INVALID`).
+- **Empty-Value `Authorization:` / `X-Tenant-Id:` Header Boundary Handling (`csrc/tripi_server_http.c`):** Changed `llen > 14` / `llen > 12` to `llen >= 14` / `llen >= 12` in `tripi_http_read_request()` so empty-value `Authorization:` and `X-Tenant-Id:` headers are parsed and enforced consistently instead of being skipped.
+
+---
+
 ## v1.15.1
 
 ### Fixed

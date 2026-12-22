@@ -22,6 +22,7 @@ extern "C" {
 #define TRIPI_MKKV_CACHE_ERR_INVALID -1
 #define TRIPI_MKKV_CACHE_ERR_CONFLICT -2
 #define TRIPI_MKKV_CACHE_ERR_FULL    -3
+#define TRIPI_MKKV_CACHE_ERR_OOM     -4
 
 typedef struct TriPiMkkvCache TriPiMkkvCache;
 

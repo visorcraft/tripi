@@ -3433,9 +3433,19 @@ static void handle_mkkv_page_put(ServerState *srv, int fd, const TriPiHttpReq *r
                               "immutable page_handle already bound to different MKKV content");
         return;
     }
-    if (prc != TRIPI_MKKV_CACHE_OK) {
+    if (prc == TRIPI_MKKV_CACHE_ERR_FULL) {
         tripi_json_free(j);
         send_http_error(fd, 507, "Insufficient Storage", "MKKV page cache full or page exceeds cache cap");
+        return;
+    }
+    if (prc == TRIPI_MKKV_CACHE_ERR_OOM) {
+        tripi_json_free(j);
+        send_http_error(fd, 500, "Internal Server Error", "out of memory allocating MKKV page cache entry");
+        return;
+    }
+    if (prc != TRIPI_MKKV_CACHE_OK) {
+        tripi_json_free(j);
+        send_http_error(fd, 400, "Bad Request", "invalid MKKV page cache registration parameters");
         return;
     }
     TriPiJsonBuf jb;
