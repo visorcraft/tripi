@@ -45,6 +45,9 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
                 "has_gpu_head": True,
                 "has_mtp": False,
                 "has_recall": True,
+                "recall_auto": True,
+                "recall_min_score": 2.5,
+                "effective_context_window": 4096,
             })
         else:
             self._send_json(404, {"error": "not found"})
@@ -65,7 +68,7 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
                     "hit_count": 2,
                     "text": "cmp_span_rank sorts stitched spans by best_rank ASC, idf_score DESC, hit_count DESC.",
                 }
-            elif "tripi_utf8_snap_boundary" in q:
+            elif "tripi_utf8_snap_boundary" in q or "utf8" in q.lower():
                 span = {
                     "doc_id": "csrc/tripi_recall_plan.c",
                     "src_line_start": 195,
@@ -98,6 +101,98 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
             return
         msgs = req.get("messages", [])
         user_text = "\n".join(m.get("content", "") for m in msgs if m.get("role") == "user")
+        last_user = ""
+        for m in msgs:
+            if m.get("role") == "user":
+                last_user = str(m.get("content", ""))
+
+        # Handle R0 matrix requests (identified by conversation_id starting with "r0-")
+        conv_id = str(req.get("conversation_id", ""))
+        if conv_id.startswith("r0-"):
+            is_warm = (len(msgs) > 2)
+            base_pt = 90 if is_warm else 60
+            cached_toks = 48 if is_warm else 0
+            use_rec_val = req.get("use_recall")
+            recall_active = (use_rec_val is True) or (use_rec_val is None)
+            injected_extra = 45 if recall_active else 0
+            pt = base_pt + injected_extra
+
+            if "binary search" in last_user and "O(log n)" in last_user:
+                ans = "Binary search halves the remaining search space each step."
+            elif "auxiliary space complexity" in last_user:
+                ans = "O(1) constant auxiliary space."
+            elif "alpha, beta, gamma" in last_user:
+                ans = "ALPHA, BETA, GAMMA"
+            elif "reverse the order" in last_user:
+                ans = "GAMMA, BETA, ALPHA"
+            elif "TRIPI_LOCAL_MAGIC_CONST" in last_user:
+                ans = "0x5A3C"
+            elif "calc_ring_stride" in last_user:
+                ans = "64"
+            elif "sizeof(uint32_t)" in last_user:
+                ans = "4 bytes."
+            elif "header defines uint32_t" in last_user:
+                ans = "<stdint.h>"
+            elif "tripi_recall_stitch_and_distill" in last_user:
+                ans = "best_rank ASC, idf_score DESC, hit_count DESC" if recall_active else "unknown without source"
+            elif "cmp_span_rank" in last_user:
+                ans = "idf_score breaks ties." if recall_active else "unknown"
+            elif "UTF-8 codepoint boundary" in last_user or "cutting a multibyte UTF-8" in last_user:
+                ans = "tripi_utf8_snap_boundary" if recall_active else "unknown"
+            elif "return type does tripi_utf8_snap_boundary" in last_user:
+                ans = "size_t" if recall_active else "unknown"
+            elif "tripi_recall_compute_budget" in last_user or "overflowing the active model window" in last_user:
+                ans = "tripi_recall_compute_budget reserves gen_headroom against effective_context_window." if recall_active else "unknown"
+            elif "bounds ctx_lim" in last_user:
+                ans = "effective_context_window" if recall_active else "unknown"
+            else:
+                ans = "ok"
+
+            usage_obj = {
+                "prompt_tokens": pt,
+                "completion_tokens": 8,
+                "total_tokens": pt + 8,
+                "prompt_tokens_details": {"cached_tokens": cached_toks},
+            }
+            tstats_obj = {
+                "pp_tps": 500.0,
+                "decode_tps": 40.0,
+                "ttft_ms": 12.5 if not is_warm else 4.2,
+                "toks_per_pass": 1.0,
+                "prefix_hit": is_warm,
+            }
+            if recall_active:
+                tstats_obj["recall"] = {
+                    "injected": True,
+                    "top_score": 4.1,
+                    "query_ms": 0.65,
+                    "sources": ["csrc/tripi_recall_plan.c"],
+                }
+
+            if req.get("stream"):
+                chunks = [
+                    {"id": "chatcmpl-r0", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]},
+                    {"id": "chatcmpl-r0", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"content": ans}, "finish_reason": None}]},
+                    {"id": "chatcmpl-r0", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": None, "tripi_stats": tstats_obj},
+                    {"id": "chatcmpl-r0", "object": "chat.completion.chunk", "choices": [], "usage": usage_obj},
+                ]
+                raw = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
+                raw_b = raw.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(raw_b)))
+                self.end_headers()
+                self.wfile.write(raw_b)
+                return
+
+            self._send_json(200, {
+                "id": "chatcmpl-r0-sync",
+                "object": "chat.completion",
+                "usage": usage_obj,
+                "tripi_stats": tstats_obj,
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": ans}, "finish_reason": "stop"}],
+            })
+            return
 
         if req.get("use_recall"):
             if self.mode == "recall_tight_400" and "tripi_recall_budget_probe" in user_text:
@@ -279,9 +374,75 @@ try:
         doc_r400 = json.loads(p_r400.stdout)
         assert doc_r400["pass"] is False, doc_r400
         assert doc_r400["metrics"]["http_200_rate"] < 1.0, doc_r400
+
+        # (h) --recall-eval-matrix --dry-run (validates 5 query classes, 3 preserved tasks, null unmeasured metrics)
+        dry_jsonl = os.path.join(td, "matrix_dry.jsonl")
+        p_mdry = run_gauntlet("--recall-eval-matrix", "--dry-run", "--out-jsonl", dry_jsonl)
+        assert p_mdry.returncode == 0, f"matrix dry-run failed: rc={p_mdry.returncode} stderr={p_mdry.stderr}"
+        doc_mdry = json.loads(p_mdry.stdout)
+        assert doc_mdry["mode"] == "recall_eval_matrix_dry_run" and doc_mdry["pass"] is True, doc_mdry
+        assert len(doc_mdry["query_classes"]) == 5, doc_mdry
+        assert len(doc_mdry["preserved_existing_tasks"]) == 3, doc_mdry
+        assert doc_mdry["modes"] == ["disabled", "auto", "explicit"], doc_mdry
+        assert doc_mdry["n_turns_planned"] == doc_mdry["n_tasks"] * 2 * 3, doc_mdry
+        with open(dry_jsonl, "r", encoding="utf-8") as jf:
+            dry_lines = [json.loads(line) for line in jf if line.strip()]
+        assert len(dry_lines) == doc_mdry["n_turns_planned"]
+        # Verify dry-run NEVER fabricates scores or timings
+        for rec in dry_lines:
+            assert rec["task_success"] is None
+            assert rec["query_ms"] is None and rec["client_ttft_ms"] is None and rec["completion_ms"] is None
+            assert rec["injected_tokens"] is None and rec["cached_prefix"] is None and rec["uncached_prompt_len"] is None
+
+        # (i) --recall-eval-matrix live SSE run against mock server + JSONL verification
+        MockHandler.mode = "all_pass"
+        live_jsonl = os.path.join(td, "matrix_live.jsonl")
+        live_json = os.path.join(td, "matrix_live.json")
+        p_mlive = run_gauntlet("--recall-eval-matrix", "--server-url", base_url, "--timeout", "10",
+                               "--out", live_json, "--out-jsonl", live_jsonl)
+        assert p_mlive.returncode == 0, f"matrix live failed: rc={p_mlive.returncode}\nstdout={p_mlive.stdout}\nstderr={p_mlive.stderr}"
+        doc_mlive = json.loads(p_mlive.stdout)
+        assert doc_mlive["mode"] == "recall_eval_matrix_server" and doc_mlive["pass"] is True
+        assert doc_mlive["all_http_200"] is True
+        with open(live_jsonl, "r", encoding="utf-8") as jf:
+            live_lines = [json.loads(line) for line in jf if line.strip()]
+        assert len(live_lines) == doc_mlive["n_records"] and len(live_lines) == doc_mlive["n_tasks"] * 2 * 3
+        # Verify cold vs warm cached_prefix & uncached_prompt_len, exact injected_tokens delta, SSE TTFT
+        for rec in live_lines:
+            assert rec["http_status"] == 200
+            assert isinstance(rec["client_ttft_ms"], (int, float)) and rec["client_ttft_ms"] >= 0.0
+            assert isinstance(rec["completion_ms"], (int, float)) and rec["completion_ms"] >= rec["client_ttft_ms"]
+            assert rec["timing_availability"]["client_ttft_ms"] == "measured_sse"
+            if rec["turn_kind"] == "cold":
+                assert rec["cached_prefix"] == 0 and rec["prefix_hit"] is False
+            else:
+                assert rec["cached_prefix"] == 48 and rec["prefix_hit"] is True
+            assert rec["uncached_prompt_len"] == rec["prompt_tokens"] - rec["cached_prefix"]
+            if rec["mode"] == "disabled":
+                assert rec["injected_tokens"] == 0
+                assert rec["query_ms"] is None
+            else:
+                assert rec["injected_tokens"] == 45 and rec["injected_tokens_source"] == "delta_vs_disabled"
+                assert isinstance(rec["query_ms"], (int, float)) and rec["query_ms"] > 0.0
+        # Disabled fails external-evidence positives while auto/explicit pass them
+        assert doc_mlive["summary_by_mode"]["disabled"]["positive_task_success_rate"] == 0.0
+        assert doc_mlive["summary_by_mode"]["auto"]["positive_task_success_rate"] == 1.0
+        assert doc_mlive["summary_by_mode"]["explicit"]["positive_task_success_rate"] == 1.0
+        assert doc_mlive["summary_by_mode"]["explicit"]["mean_positive_retrieval_coverage"] == 1.0
+
+        # (j) --recall-eval-matrix --no-stream explicitly marks client_ttft_ms as null/unavailable
+        p_mns = run_gauntlet("--recall-eval-matrix", "--server-url", base_url, "--timeout", "10",
+                             "--modes", "disabled,explicit", "--no-stream")
+        assert p_mns.returncode == 0, f"matrix no-stream failed: {p_mns.stderr}"
+        doc_mns = json.loads(p_mns.stdout)
+        assert doc_mns["streaming_enabled"] is False
+        for rec in doc_mns["records"]:
+            assert rec["client_ttft_ms"] is None
+            assert rec["timing_availability"]["client_ttft_ms"] == "unavailable_non_streaming"
+            assert isinstance(rec["completion_ms"], (int, float))
 finally:
     server.shutdown()
     server.server_close()
 
-print("PASS: test_gauntlet_unit (dry_run, all_pass+health, wrong_tool, bad_c_syntax, recall_eval)")
+print("PASS: test_gauntlet_unit (dry_run, all_pass+health, wrong_tool, bad_c_syntax, recall_eval, recall_eval_matrix)")
 PYEOF
