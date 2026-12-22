@@ -265,14 +265,24 @@ char *tripi_base64_encode(const uint8_t *data, size_t len, size_t *out_len) {
     return out;
 }
 
-static int b64_val(unsigned char c) {
-    if (c >= 'A' && c <= 'Z') return c - 'A';
-    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-    if (c >= '0' && c <= '9') return c - '0' + 52;
-    if (c == '+') return 62;
-    if (c == '/') return 63;
-    return -1;
-}
+static const int8_t k_b64_lut[256] = {
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+    52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+    -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+    15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+    -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+    41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+};
 
 int tripi_base64_decode(
     const char *b64,
@@ -298,24 +308,32 @@ int tripi_base64_decode(
     if (!out) return -1;
 
     size_t o = 0;
-    for (size_t i = 0; i < b64_len; i += 4u) {
-        int a = b64_val((unsigned char)b64[i]);
-        int b = b64_val((unsigned char)b64[i + 1]);
-        int pad_c = (b64[i + 2] == '=');
-        int pad_d = (b64[i + 3] == '=');
-        if (a < 0 || b < 0) { free(out); return -1; }
-        if (pad_c && !pad_d) { free(out); return -1; }
-        if ((pad_c || pad_d) && (i + 4u != b64_len)) { free(out); return -1; }
-
-        int c = pad_c ? 0 : b64_val((unsigned char)b64[i + 2]);
-        int d = pad_d ? 0 : b64_val((unsigned char)b64[i + 3]);
-        if ((!pad_c && c < 0) || (!pad_d && d < 0)) { free(out); return -1; }
-
+    size_t body_end = b64_len - 4u;
+    for (size_t i = 0; i < body_end; i += 4u) {
+        int a = k_b64_lut[(unsigned char)b64[i]];
+        int b = k_b64_lut[(unsigned char)b64[i + 1]];
+        int c = k_b64_lut[(unsigned char)b64[i + 2]];
+        int d = k_b64_lut[(unsigned char)b64[i + 3]];
+        if ((a | b | c | d) < 0) { free(out); return -1; }
         uint32_t v = ((uint32_t)a << 18) | ((uint32_t)b << 12) | ((uint32_t)c << 6) | (uint32_t)d;
         out[o++] = (uint8_t)((v >> 16) & 0xFFu);
-        if (!pad_c) out[o++] = (uint8_t)((v >> 8) & 0xFFu);
-        if (!pad_d) out[o++] = (uint8_t)(v & 0xFFu);
+        out[o++] = (uint8_t)((v >> 8) & 0xFFu);
+        out[o++] = (uint8_t)(v & 0xFFu);
     }
+
+    int a = k_b64_lut[(unsigned char)b64[body_end]];
+    int b = k_b64_lut[(unsigned char)b64[body_end + 1]];
+    int pad_c = (b64[body_end + 2] == '=');
+    int pad_d = (b64[body_end + 3] == '=');
+    if (a < 0 || b < 0) { free(out); return -1; }
+    if (pad_c && !pad_d) { free(out); return -1; }
+    int c = pad_c ? 0 : k_b64_lut[(unsigned char)b64[body_end + 2]];
+    int d = pad_d ? 0 : k_b64_lut[(unsigned char)b64[body_end + 3]];
+    if ((!pad_c && c < 0) || (!pad_d && d < 0)) { free(out); return -1; }
+    uint32_t v = ((uint32_t)a << 18) | ((uint32_t)b << 12) | ((uint32_t)c << 6) | (uint32_t)d;
+    out[o++] = (uint8_t)((v >> 16) & 0xFFu);
+    if (!pad_c) out[o++] = (uint8_t)((v >> 8) & 0xFFu);
+    if (!pad_d) out[o++] = (uint8_t)(v & 0xFFu);
 
     *out_data = out;
     *out_len = o;

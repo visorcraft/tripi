@@ -143,6 +143,27 @@ static int parse_raw_string(Parser *p, char **out_s, size_t *out_len, bool rejec
         return -1;
     }
     p->pos++;
+    size_t start = p->pos;
+    size_t scan = start;
+    while (scan < p->len) {
+        unsigned char uc = (unsigned char)p->s[scan];
+        if (uc == '"') {
+            size_t slen = scan - start;
+            char *buf = (char *)malloc(slen + 1u);
+            if (!buf) {
+                parser_set_err(p, "OOM allocating JSON string buffer");
+                return -1;
+            }
+            if (slen > 0u) memcpy(buf, p->s + start, slen);
+            buf[slen] = '\0';
+            p->pos = scan + 1u;
+            *out_s = buf;
+            if (out_len) *out_len = slen;
+            return 0;
+        }
+        if (uc == '\\' || uc < 0x20u || uc >= 0x80u) break;
+        scan++;
+    }
     TriPiJsonBuf jb;
     tripi_jb_init(&jb, 64);
     if (!jb.buf) {

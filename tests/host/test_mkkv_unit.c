@@ -1632,8 +1632,78 @@ static void test_mkkv_cache_concurrency_tsan(void) {
            (unsigned long)atomic_load(&sc.manual_hits));
 }
 
+static int validate_single_token_blob(TriPiMkkvQuant q, uint16_t bf16_val,
+                                      uint16_t scale_f16, int8_t qval) {
+    static const uint16_t lids[4] = { 5, 11, 17, 23 };
+    TriPiMkkvQuant quants[4] = { q, q, q, q };
+    size_t blen = 0;
+    uint8_t *blob = build_fa4_v2_blob(1u, quants, &blen, false);
+    assert(blob != NULL);
+
+    TriPiMkkvParsed mp;
+    char err[128] = {0};
+    assert(tripi_mkkv_parse(blob, blen, &mp, err, sizeof(err)) == 0);
+    const TriPiMkkvLayerView *lv = &mp.layers[0];
+    size_t elems = (size_t)mp.n_tokens * (size_t)mp.n_kv_heads * (size_t)lv->head_dim;
+    uint8_t *kd = (uint8_t *)lv->k_data;
+    if (q == TRIPI_MKKV_QUANT_BF16) {
+        put_u16_le(kd, bf16_val);
+    } else if (q == TRIPI_MKKV_QUANT_INT8_G32) {
+        uint8_t *ks = (uint8_t *)lv->k_scales_f16;
+        put_u16_le(ks, scale_f16);
+        ((int8_t *)kd)[0] = qval;
+    } else {
+        uint8_t *ks = (uint8_t *)lv->k_scales_f16;
+        put_u16_le(ks, scale_f16);
+        uint8_t nib = (uint8_t)(qval & 0x0Fu);
+        kd[0] = (uint8_t)(nib | (nib << 4));
+    }
+    (void)lids;
+    (void)elems;
+    err[0] = '\0';
+    int rc = tripi_mkkv_validate_numeric(&mp, err, sizeof(err));
+    free(blob);
+    return rc;
+}
+
+static void test_mkkv_validate_numeric_bit_exact_fast_bounds(void) {
+    /* Exhaustively prove BF16 threshold 0x477F matches exact bf16->f32->f16 finiteness. */
+    for (uint32_t u = 0; u <= 0xFFFFu; u++) {
+        uint16_t bits = (uint16_t)u;
+        bool fast_ok = ((bits & 0x7FFFu) <= 0x477Fu);
+        bool ref_ok = ((bits & 0x7F80u) != 0x7F80u) &&
+                      ((tripi_mkkv_f32_to_f16_bits(tripi_mkkv_bf16_to_f32(bits)) & 0x7C00u) != 0x7C00u);
+        assert(fast_ok == ref_ok);
+    }
+
+    /* Real MKKV blob BF16 boundary tests. */
+    assert(validate_single_token_blob(TRIPI_MKKV_QUANT_BF16, 0x477Fu, 0u, 0) == 0);
+    assert(validate_single_token_blob(TRIPI_MKKV_QUANT_BF16, 0x4780u, 0u, 0) != 0);
+    assert(validate_single_token_blob(TRIPI_MKKV_QUANT_BF16, 0xC77Fu, 0u, 0) == 0);
+    assert(validate_single_token_blob(TRIPI_MKKV_QUANT_BF16, 0xC780u, 0u, 0) != 0);
+    assert(validate_single_token_blob(TRIPI_MKKV_QUANT_BF16, 0x7F80u, 0u, 0) != 0);
+    assert(validate_single_token_blob(TRIPI_MKKV_QUANT_BF16, 0x7FC0u, 0u, 0) != 0);
+
+    /* Real MKKV blob INT8_G32 boundary scale tests (0x5FFF = 511.75, 0x6000 = 512.0). */
+    assert(validate_single_token_blob(TRIPI_MKKV_QUANT_INT8_G32, 0u, 0x5FFFu, -128) == 0);
+    assert(validate_single_token_blob(TRIPI_MKKV_QUANT_INT8_G32, 0u, 0xDFFFu, -128) == 0);
+    assert(validate_single_token_blob(TRIPI_MKKV_QUANT_INT8_G32, 0u, 0x6000u, 127) == 0);
+    assert(validate_single_token_blob(TRIPI_MKKV_QUANT_INT8_G32, 0u, 0x6000u, -128) != 0);
+    assert(validate_single_token_blob(TRIPI_MKKV_QUANT_INT8_G32, 0u, 0x7C00u, 0) != 0);
+
+    /* Real MKKV blob INT4_G32 boundary scale tests (0x6FFF = 8188.0, 0x7000 = 8192.0). */
+    assert(validate_single_token_blob(TRIPI_MKKV_QUANT_INT4_G32, 0u, 0x6FFFu, -8) == 0);
+    assert(validate_single_token_blob(TRIPI_MKKV_QUANT_INT4_G32, 0u, 0xEFFFu, -8) == 0);
+    assert(validate_single_token_blob(TRIPI_MKKV_QUANT_INT4_G32, 0u, 0x7000u, 7) == 0);
+    assert(validate_single_token_blob(TRIPI_MKKV_QUANT_INT4_G32, 0u, 0x7000u, -8) != 0);
+    assert(validate_single_token_blob(TRIPI_MKKV_QUANT_INT4_G32, 0u, 0x7E00u, 0) != 0);
+
+    printf("ok validate_numeric bit-exact fast bounds (65536 BF16 + INT8/INT4 scale edges)\n");
+}
+
 int main(void) {
     test_f16_bf16_roundtrip();
+    test_mkkv_validate_numeric_bit_exact_fast_bounds();
     test_v2_mixed_parse_dequant_and_reject();
     test_proportional_rope_rebase();
     test_encode_decode_roundtrip();

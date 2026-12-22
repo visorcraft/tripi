@@ -708,12 +708,12 @@ static int validate_tensor_numeric(const uint8_t *data, const uint8_t *scales_f1
     if (q == TRIPI_MKKV_QUANT_BF16) {
         for (size_t i = 0; i < n_elems; i++) {
             uint16_t bits = read_u16_le(data + i * 2u);
-            if ((bits & 0x7F80u) == 0x7F80u) {
-                mkkv_set_err(err, err_cap, "MKKV layer %u contains non-finite BF16 value", (unsigned)layer_id);
-                return -1;
-            }
-            uint16_t hb = tripi_mkkv_f32_to_f16_bits(tripi_mkkv_bf16_to_f32(bits));
-            if ((hb & 0x7C00u) == 0x7C00u) {
+            uint16_t abs_bits = bits & 0x7FFFu;
+            if (abs_bits > 0x477Fu) {
+                if ((bits & 0x7F80u) == 0x7F80u) {
+                    mkkv_set_err(err, err_cap, "MKKV layer %u contains non-finite BF16 value", (unsigned)layer_id);
+                    return -1;
+                }
                 mkkv_set_err(err, err_cap, "MKKV layer %u BF16 value overflows FP16", (unsigned)layer_id);
                 return -1;
             }
@@ -725,9 +725,13 @@ static int validate_tensor_numeric(const uint8_t *data, const uint8_t *scales_f1
         const int8_t *src = (const int8_t *)data;
         for (size_t g = 0; g < n_groups; g++) {
             uint16_t sb = read_u16_le(scales_f16 + g * 2u);
-            if ((sb & 0x7C00u) == 0x7C00u) {
+            uint16_t abs_sb = sb & 0x7FFFu;
+            if (abs_sb >= 0x7C00u) {
                 mkkv_set_err(err, err_cap, "MKKV layer %u contains non-finite F16 scale", (unsigned)layer_id);
                 return -1;
+            }
+            if (abs_sb <= 0x5FFFu) {
+                continue;
             }
             float sc = tripi_mkkv_f16_to_f32(sb);
             size_t base = g * 32u;
@@ -745,9 +749,13 @@ static int validate_tensor_numeric(const uint8_t *data, const uint8_t *scales_f1
     if (q == TRIPI_MKKV_QUANT_INT4_G32) {
         for (size_t g = 0; g < n_groups; g++) {
             uint16_t sb = read_u16_le(scales_f16 + g * 2u);
-            if ((sb & 0x7C00u) == 0x7C00u) {
+            uint16_t abs_sb = sb & 0x7FFFu;
+            if (abs_sb >= 0x7C00u) {
                 mkkv_set_err(err, err_cap, "MKKV layer %u contains non-finite F16 scale", (unsigned)layer_id);
                 return -1;
+            }
+            if (abs_sb <= 0x6FFFu) {
+                continue;
             }
             float sc = tripi_mkkv_f16_to_f32(sb);
             const uint8_t *src = data + g * 16u;
