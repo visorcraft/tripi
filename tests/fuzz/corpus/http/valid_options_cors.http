@@ -1,0 +1,6 @@
+OPTIONS * HTTP/1.1
+Host: localhost
+Origin: https://app.local
+Access-Control-Request-Method: POST
+Access-Control-Request-Headers: Authorization, Content-Type
+

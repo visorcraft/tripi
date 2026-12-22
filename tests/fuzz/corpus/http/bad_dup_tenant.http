@@ -1,0 +1,5 @@
+GET /v1/models HTTP/1.1
+Host: a
+X-Tenant-Id: t1
+X-Tenant-Id: t2
+

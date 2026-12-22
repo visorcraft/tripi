@@ -604,17 +604,17 @@ static void jb_ollama_details(TriPiJsonBuf *jb, const TriPiOllamaModelInfo *mi) 
     tripi_jb_puts(jb, "],\"parameter_size\":\"\",\"quantization_level\":\"\"}");
 }
 
-static void handle_ollama_version(int fd, const TriPiHttpReq *req, void *user) {
+static void handle_ollama_version(TriPiHttpConn *conn, const TriPiHttpReq *req, void *user) {
     (void)req;
-    TriPiOllamaContext *ctx = (TriPiOllamaContext *)user;
+    (void)user;
     TriPiJsonBuf jb;
     tripi_jb_init(&jb, 64);
     tripi_jb_puts(&jb, "{\"version\":\"" TRIPI_VERSION "\"}");
-    tripi_http_send_json(ctx->tp, fd, 200, "OK", jb.buf, jb.len);
+    (void)tripi_http_conn_send_json(conn, 200, "OK", jb.buf, jb.len);
     tripi_jb_free(&jb);
 }
 
-static void handle_ollama_tags(int fd, const TriPiHttpReq *req, void *user) {
+static void handle_ollama_tags(TriPiHttpConn *conn, const TriPiHttpReq *req, void *user) {
     (void)req;
     TriPiOllamaContext *ctx = (TriPiOllamaContext *)user;
     TriPiOllamaModelInfo mi;
@@ -637,11 +637,11 @@ static void handle_ollama_tags(int fd, const TriPiHttpReq *req, void *user) {
     tripi_jb_puts(&jb, ",\"details\":");
     jb_ollama_details(&jb, &mi);
     tripi_jb_puts(&jb, "}]}");
-    tripi_http_send_json(ctx->tp, fd, 200, "OK", jb.buf, jb.len);
+    (void)tripi_http_conn_send_json(conn, 200, "OK", jb.buf, jb.len);
     tripi_jb_free(&jb);
 }
 
-static void handle_ollama_ps(int fd, const TriPiHttpReq *req, void *user) {
+static void handle_ollama_ps(TriPiHttpConn *conn, const TriPiHttpReq *req, void *user) {
     (void)req;
     TriPiOllamaContext *ctx = (TriPiOllamaContext *)user;
     TriPiOllamaModelInfo mi;
@@ -673,11 +673,11 @@ static void handle_ollama_ps(int fd, const TriPiHttpReq *req, void *user) {
     tripi_jb_puts(&jb, ",\"expires_at\":");
     tripi_jb_cstr(&jb, exp_ts);
     tripi_jb_printf(&jb, ",\"size_vram\":%llu}]}", (unsigned long long)mi.size_vram);
-    tripi_http_send_json(ctx->tp, fd, 200, "OK", jb.buf, jb.len);
+    (void)tripi_http_conn_send_json(conn, 200, "OK", jb.buf, jb.len);
     tripi_jb_free(&jb);
 }
 
-static void handle_ollama_show(int fd, const TriPiHttpReq *req, void *user) {
+static void handle_ollama_show(TriPiHttpConn *conn, const TriPiHttpReq *req, void *user) {
     TriPiOllamaContext *ctx = (TriPiOllamaContext *)user;
     TriPiOllamaModelInfo mi;
     memset(&mi, 0, sizeof(mi));
@@ -688,7 +688,7 @@ static void handle_ollama_show(int fd, const TriPiHttpReq *req, void *user) {
         j = tripi_json_parse(req->body, req->body_len);
         if (!j || j->type != TRIPI_JSON_OBJECT) {
             tripi_json_free(j);
-            tripi_http_send_ollama_error(ctx->tp, fd, 400, "Bad Request", "invalid JSON request body");
+            (void)tripi_http_conn_send_ollama_error(conn, 400, "Bad Request", "invalid JSON request body");
             return;
         }
         const char *mname = tripi_json_get_str(j, "model", NULL);
@@ -697,7 +697,7 @@ static void handle_ollama_show(int fd, const TriPiHttpReq *req, void *user) {
             char emsg[256];
             snprintf(emsg, sizeof(emsg), "model \"%s\" not found", mname);
             tripi_json_free(j);
-            tripi_http_send_ollama_error(ctx->tp, fd, 404, "Not Found", emsg);
+            (void)tripi_http_conn_send_ollama_error(conn, 404, "Not Found", emsg);
             return;
         }
     }
@@ -725,7 +725,7 @@ static void handle_ollama_show(int fd, const TriPiHttpReq *req, void *user) {
     if (mi.has_tools)  tripi_jb_puts(&jb, ",\"tools\"");
     tripi_jb_puts(&jb, "]}");
 
-    tripi_http_send_json(ctx->tp, fd, 200, "OK", jb.buf, jb.len);
+    (void)tripi_http_conn_send_json(conn, 200, "OK", jb.buf, jb.len);
     tripi_jb_free(&jb);
 }
 
@@ -801,7 +801,7 @@ static bool ollama_arch_is_nemotron_h(const char *arch) {
     return arch && (strcmp(arch, "nemotron_h_moe") == 0 || strcmp(arch, "nemotron_h") == 0);
 }
 
-static int pump_ndjson_nonblocking(TriPiOllamaContext *ctx, int fd, void *handle,
+static int pump_ndjson_nonblocking(TriPiOllamaContext *ctx, TriPiHttpConn *conn, void *handle,
                                    const char *model_name, bool is_chat,
                                    const TriPiJson *jtools, uint64_t req_seq,
                                    bool parse_tools, bool starts_in_think, bool glimmer_mode,
@@ -809,25 +809,31 @@ static int pump_ndjson_nonblocking(TriPiOllamaContext *ctx, int fd, void *handle
                                    const char *recall_sources,
                                    double t0_sec, int64_t load_ns,
                                    TriPiGenStats *out_stats) {
-    int fl = fcntl(fd, F_GETFL, 0);
-    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    (void)tripi_http_conn_set_nonblock(conn, true);
+
+    char extra_hdr[600];
+    extra_hdr[0] = '\0';
+    if (recall_sources && recall_sources[0]) {
+        snprintf(extra_hdr, sizeof(extra_hdr), "X-TriPi-Recall-Sources: %s\r\n", recall_sources);
+    }
+    char hdr_buf[2048];
+    size_t hdr_len = 0u;
+    if (tripi_http_conn_begin_stream(conn, 200, "OK", "application/x-ndjson",
+                                     extra_hdr[0] ? extra_hdr : NULL,
+                                     hdr_buf, sizeof(hdr_buf), &hdr_len) != TRIPI_HTTP_SEND_OK) {
+        if (ctx->backend.cancel) {
+            ctx->backend.cancel(ctx->backend_user, handle, "stream_header_error");
+        }
+        if (ctx->backend.wait_done) {
+            (void)ctx->backend.wait_done(ctx->backend_user, handle, NULL, NULL, out_stats);
+        }
+        return -1;
+    }
 
     TriPiJsonBuf tx;
     tripi_jb_init(&tx, 4096u);
-    size_t tx_sent = 0;
-
-    tripi_jb_puts(&tx,
-        "HTTP/1.1 200 OK\r\n"
-        "Content-Type: application/x-ndjson\r\n"
-        "Cache-Control: no-cache\r\n"
-        "Access-Control-Allow-Origin: *\r\n");
-    if (recall_sources && recall_sources[0]) {
-        tripi_jb_puts(&tx, "Access-Control-Expose-Headers: X-TriPi-Recall-Sources\r\n");
-        tripi_jb_puts(&tx, "X-TriPi-Recall-Sources: ");
-        tripi_jb_puts(&tx, recall_sources);
-        tripi_jb_puts(&tx, "\r\n");
-    }
-    tripi_jb_puts(&tx, "Connection: close\r\n\r\n");
+    size_t tx_sent = 0u;
+    tripi_jb_raw(&tx, hdr_buf, hdr_len);
 
     TriPiToolStreamParser tsparser;
     bool eff_parse_tools = is_chat && (parse_tools || force_xml_parse);
@@ -848,20 +854,29 @@ static int pump_ndjson_nonblocking(TriPiOllamaContext *ctx, int fd, void *handle
     }
 
     int wake_fd = ctx->backend.wake_fd ? ctx->backend.wake_fd(ctx->backend_user, handle) : -1;
-    int stop_efd = ctx->tp ? ctx->tp->stop_efd : -1;
+    int stop_efd = conn->tp.stop_efd;
     bool stream_done = false;
     bool stream_err  = false;
     bool sent_final  = false;
     bool sock_err    = false;
+    double write_stall_since = 0.0;
+    double write_timeout_s = (conn->limits.write_timeout_ms > 0)
+                           ? ((double)conn->limits.write_timeout_ms * 1e-3) : 15.0;
 
-    while (!sock_err && !tripi_http_is_shutting_down(ctx->tp)) {
+    while (!sock_err && !tripi_http_is_shutting_down(&conn->tp)) {
         while (tx.buf && tx_sent < tx.len) {
-            ssize_t n = send(fd, tx.buf + tx_sent, tx.len - tx_sent, MSG_NOSIGNAL | MSG_DONTWAIT);
-            if (n > 0) {
-                tx_sent += (size_t)n;
-            } else if (n < 0 && errno == EINTR) {
-                continue;
-            } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            size_t wrote = 0u;
+            int wrc = tripi_http_conn_write_nonblock(conn, tx.buf + tx_sent, tx.len - tx_sent, &wrote);
+            if (wrc > 0) {
+                tx_sent += wrote;
+                write_stall_since = 0.0;
+            } else if (wrc == 0) {
+                if (write_stall_since == 0.0) write_stall_since = tripi_mono_sec();
+                else if (tripi_mono_sec() - write_stall_since >= write_timeout_s) {
+                    conn->write_error = true;
+                    conn->close_reason = TRIPI_HTTP_CLOSE_WRITE_TIMEOUT;
+                    sock_err = true;
+                }
                 break;
             } else {
                 sock_err = true;
@@ -870,12 +885,13 @@ static int pump_ndjson_nonblocking(TriPiOllamaContext *ctx, int fd, void *handle
         }
         if (sock_err) break;
         if (tx_sent >= tx.len) {
-            tx.len  = 0;
-            tx_sent = 0;
+            tx.len  = 0u;
+            tx_sent = 0u;
+            write_stall_since = 0.0;
             if (sent_final) break;
         }
 
-        if (tx.len == 0 && !stream_done) {
+        if (tx.len == 0u && !stream_done) {
             int n_drained = ctx->backend.drain_chunks
                 ? ctx->backend.drain_chunks(ctx->backend_user, handle, ndjson_append_chunk_cb, &nctx)
                 : -1;
@@ -888,6 +904,7 @@ static int pump_ndjson_nonblocking(TriPiOllamaContext *ctx, int fd, void *handle
                     wrc = ctx->backend.wait_done(ctx->backend_user, handle, NULL, NULL, out_stats);
                 }
                 if (ctx->backend.was_cancelled && ctx->backend.was_cancelled(ctx->backend_user, handle)) {
+                    conn->close_reason = TRIPI_HTTP_CLOSE_CANCELLED;
                     sock_err = true;
                     break;
                 }
@@ -924,7 +941,7 @@ static int pump_ndjson_nonblocking(TriPiOllamaContext *ctx, int fd, void *handle
         int nfds = 0;
         int sock_i = nfds;
         bool has_pending = (tx_sent < tx.len);
-        pfds[nfds].fd     = fd;
+        pfds[nfds].fd     = conn->fd;
         pfds[nfds].events = (has_pending ? POLLOUT : 0) | POLLRDHUP | POLLERR | POLLHUP;
         pfds[nfds].revents = 0;
         nfds++;
@@ -945,11 +962,20 @@ static int pump_ndjson_nonblocking(TriPiOllamaContext *ctx, int fd, void *handle
         int pr = poll(pfds, (nfds_t)nfds, 100);
         if (pr < 0) {
             if (errno == EINTR) continue;
+            conn->write_error = true;
+            conn->close_reason = TRIPI_HTTP_CLOSE_WRITE_ERROR;
             sock_err = true;
             break;
         }
-        if (stop_i >= 0 && (pfds[stop_i].revents & POLLIN)) break;
+        if (stop_i >= 0 && (pfds[stop_i].revents & POLLIN)) {
+            conn->close_reason = TRIPI_HTTP_CLOSE_SHUTDOWN;
+            break;
+        }
         if (pfds[sock_i].revents & (POLLERR | POLLHUP | POLLRDHUP | POLLNVAL)) {
+            conn->write_error = true;
+            if (conn->close_reason == TRIPI_HTTP_CLOSE_NONE) {
+                conn->close_reason = TRIPI_HTTP_CLOSE_WRITE_ERROR;
+            }
             sock_err = true;
             break;
         }
@@ -961,6 +987,7 @@ static int pump_ndjson_nonblocking(TriPiOllamaContext *ctx, int fd, void *handle
         if (ctx->backend.was_cancelled && ctx->backend.is_done &&
             ctx->backend.was_cancelled(ctx->backend_user, handle) &&
             ctx->backend.is_done(ctx->backend_user, handle)) {
+            conn->close_reason = TRIPI_HTTP_CLOSE_CANCELLED;
             sock_err = true;
             break;
         }
@@ -970,10 +997,13 @@ static int pump_ndjson_nonblocking(TriPiOllamaContext *ctx, int fd, void *handle
     tripi_jb_free(&nctx.pending_tool_args);
     tripi_jb_free(&tx);
 
-    if (sock_err || tripi_http_is_shutting_down(ctx->tp)) {
+    if (sock_err || tripi_http_is_shutting_down(&conn->tp)) {
+        if (tripi_http_is_shutting_down(&conn->tp) && conn->close_reason == TRIPI_HTTP_CLOSE_NONE) {
+            conn->close_reason = TRIPI_HTTP_CLOSE_SHUTDOWN;
+        }
         if (ctx->backend.cancel) {
             ctx->backend.cancel(ctx->backend_user, handle,
-                                tripi_http_is_shutting_down(ctx->tp) ? "shutdown" : "client_disconnect");
+                                tripi_http_is_shutting_down(&conn->tp) ? "shutdown" : "client_disconnect");
         }
         if (ctx->backend.wait_done) {
             (void)ctx->backend.wait_done(ctx->backend_user, handle, NULL, NULL, out_stats);
@@ -1018,22 +1048,22 @@ static void ollama_split_thinking(const char *text, size_t len, bool starts_in_t
  * /api/generate & /api/chat Handler
  * ============================================================================ */
 
-static void handle_ollama_infer(int fd, const TriPiHttpReq *req, TriPiOllamaContext *ctx, bool is_chat) {
+static void handle_ollama_infer(TriPiHttpConn *conn, const TriPiHttpReq *req, TriPiOllamaContext *ctx, bool is_chat) {
     double t0 = tripi_mono_sec();
     TriPiOllamaModelInfo mi;
     memset(&mi, 0, sizeof(mi));
     if (ctx->backend.get_model_info) ctx->backend.get_model_info(ctx->backend_user, &mi);
 
     if (mi.is_image_gen) {
-        tripi_http_send_ollama_error(ctx->tp, fd, 400, "Bad Request",
-                                     "loaded model is text-to-image and does not support text generation");
+        (void)tripi_http_conn_send_ollama_error(conn, 400, "Bad Request",
+                                                "loaded model is text-to-image and does not support text generation");
         return;
     }
 
     TriPiJson *j = tripi_json_parse(req->body, req->body_len);
     if (!j || j->type != TRIPI_JSON_OBJECT) {
         tripi_json_free(j);
-        tripi_http_send_ollama_error(ctx->tp, fd, 400, "Bad Request", "invalid JSON request body");
+        (void)tripi_http_conn_send_ollama_error(conn, 400, "Bad Request", "invalid JSON request body");
         return;
     }
 
@@ -1042,7 +1072,7 @@ static void handle_ollama_infer(int fd, const TriPiHttpReq *req, TriPiOllamaCont
         char emsg[256];
         snprintf(emsg, sizeof(emsg), "model \"%s\" not found", req_model);
         tripi_json_free(j);
-        tripi_http_send_ollama_error(ctx->tp, fd, 404, "Not Found", emsg);
+        (void)tripi_http_conn_send_ollama_error(conn, 404, "Not Found", emsg);
         return;
     }
 
@@ -1057,6 +1087,8 @@ static void handle_ollama_infer(int fd, const TriPiHttpReq *req, TriPiOllamaCont
     snprintf(oreq.tenant_hdr, sizeof(oreq.tenant_hdr), "%s", req->tenant_hdr);
     oreq.tenant_hdr_truncated = req->tenant_hdr_truncated;
     snprintf(oreq.auth, sizeof(oreq.auth), "%s", req->auth);
+    snprintf(oreq.api_key_hdr, sizeof(oreq.api_key_hdr), "%s", req->api_key_hdr);
+    snprintf(oreq.request_id, sizeof(oreq.request_id), "%s", req->request_id);
 
     const TriPiJson *jthink = tripi_json_get(j, "think");
     if (jthink && jthink->type == TRIPI_JSON_BOOL) {
@@ -1073,7 +1105,7 @@ static void handle_ollama_infer(int fd, const TriPiHttpReq *req, TriPiOllamaCont
     if (jka && jka->type != TRIPI_JSON_NULL) {
         if (tripi_ollama_parse_keep_alive(jka, &oreq.keep_alive_s) != 0) {
             tripi_json_free(j);
-            tripi_http_send_ollama_error(ctx->tp, fd, 400, "Bad Request", "invalid keep_alive duration");
+            (void)tripi_http_conn_send_ollama_error(conn, 400, "Bad Request", "invalid keep_alive duration");
             return;
         }
         oreq.keep_alive_present = true;
@@ -1095,7 +1127,7 @@ static void handle_ollama_infer(int fd, const TriPiHttpReq *req, TriPiOllamaCont
             tripi_ollama_format_done_object(&jb, false, false, resp_model, ts,
                                             "", 0, NULL, 0, NULL, 0, reason,
                                             0, mi.load_duration_ns, 0, 0, 0, 0);
-            tripi_http_send_json(ctx->tp, fd, 200, "OK", jb.buf, jb.len);
+            (void)tripi_http_conn_send_json(conn, 200, "OK", jb.buf, jb.len);
             tripi_jb_free(&jb);
             tripi_json_free(j);
             return;
@@ -1103,7 +1135,7 @@ static void handle_ollama_infer(int fd, const TriPiHttpReq *req, TriPiOllamaCont
         const TriPiJson *jsfx = tripi_json_get(j, "suffix");
         if (jsfx && jsfx->type == TRIPI_JSON_STRING && jsfx->v.str.len > 0) {
             tripi_json_free(j);
-            tripi_http_send_ollama_error(ctx->tp, fd, 400, "Bad Request", "suffix is not supported");
+            (void)tripi_http_conn_send_ollama_error(conn, 400, "Bad Request", "suffix is not supported");
             return;
         }
         oreq.prompt     = (jp && jp->type == TRIPI_JSON_STRING) ? jp->v.str.s : "";
@@ -1115,7 +1147,7 @@ static void handle_ollama_infer(int fd, const TriPiHttpReq *req, TriPiOllamaCont
                                                               &oreq.has_images, merr, sizeof(merr));
             if (!oreq.jmsgs) {
                 tripi_json_free(j);
-                tripi_http_send_ollama_error(ctx->tp, fd, 400, "Bad Request", merr);
+                (void)tripi_http_conn_send_ollama_error(conn, 400, "Bad Request", merr);
                 return;
             }
             if (oreq.has_images) oreq.raw = false;
@@ -1132,20 +1164,20 @@ static void handle_ollama_infer(int fd, const TriPiHttpReq *req, TriPiOllamaCont
                 tripi_ollama_format_done_object(&jb, true, false, resp_model, ts,
                                                 "", 0, NULL, 0, NULL, 0, reason,
                                                 0, mi.load_duration_ns, 0, 0, 0, 0);
-                tripi_http_send_json(ctx->tp, fd, 200, "OK", jb.buf, jb.len);
+                (void)tripi_http_conn_send_json(conn, 200, "OK", jb.buf, jb.len);
                 tripi_jb_free(&jb);
                 tripi_json_free(j);
                 return;
             }
             tripi_json_free(j);
-            tripi_http_send_ollama_error(ctx->tp, fd, 400, "Bad Request", "missing non-empty 'messages' array");
+            (void)tripi_http_conn_send_ollama_error(conn, 400, "Bad Request", "missing non-empty 'messages' array");
             return;
         }
         char merr[256] = {0};
         oreq.jmsgs = tripi_ollama_normalize_messages(jmsgs, &oreq.has_images, merr, sizeof(merr));
         if (!oreq.jmsgs) {
             tripi_json_free(j);
-            tripi_http_send_ollama_error(ctx->tp, fd, 400, "Bad Request", merr);
+            (void)tripi_http_conn_send_ollama_error(conn, 400, "Bad Request", merr);
             return;
         }
         oreq.jtools = tripi_json_get(j, "tools");
@@ -1158,7 +1190,7 @@ static void handle_ollama_infer(int fd, const TriPiHttpReq *req, TriPiOllamaCont
                                    ferr, sizeof(ferr)) != 0) {
         tripi_json_free(oreq.jmsgs);
         tripi_json_free(j);
-        tripi_http_send_ollama_error(ctx->tp, fd, 400, "Bad Request", ferr);
+        (void)tripi_http_conn_send_ollama_error(conn, 400, "Bad Request", ferr);
         return;
     }
 
@@ -1168,7 +1200,7 @@ static void handle_ollama_infer(int fd, const TriPiHttpReq *req, TriPiOllamaCont
         if (!oreq.jresponse_format && ferr[0]) {
             tripi_json_free(oreq.jmsgs);
             tripi_json_free(j);
-            tripi_http_send_ollama_error(ctx->tp, fd, 400, "Bad Request", ferr);
+            (void)tripi_http_conn_send_ollama_error(conn, 400, "Bad Request", ferr);
             return;
         }
     }
@@ -1177,7 +1209,7 @@ static void handle_ollama_infer(int fd, const TriPiHttpReq *req, TriPiOllamaCont
         tripi_json_free(oreq.jresponse_format);
         tripi_json_free(oreq.jmsgs);
         tripi_json_free(j);
-        tripi_http_send_ollama_error(ctx->tp, fd, 503, "Service Unavailable", "inference backend unavailable");
+        (void)tripi_http_conn_send_ollama_error(conn, 503, "Service Unavailable", "inference backend unavailable");
         return;
     }
 
@@ -1193,8 +1225,8 @@ static void handle_ollama_infer(int fd, const TriPiHttpReq *req, TriPiOllamaCont
                             : (err_status == 404) ? "Not Found"
                             : (err_status == 503) ? "Service Unavailable"
                             : "Internal Server Error";
-        tripi_http_send_ollama_error(ctx->tp, fd, err_status, st_text,
-                                     err_msg[0] ? err_msg : "inference submission failed");
+        (void)tripi_http_conn_send_ollama_error(conn, err_status, st_text,
+                                                err_msg[0] ? err_msg : "inference submission failed");
         return;
     }
 
@@ -1203,7 +1235,7 @@ static void handle_ollama_infer(int fd, const TriPiHttpReq *req, TriPiOllamaCont
     bool is_nh = ollama_arch_is_nemotron_h(mi.arch);
 
     if (oreq.stream) {
-        int prc = pump_ndjson_nonblocking(ctx, fd, sout.handle, resp_model, is_chat,
+        int prc = pump_ndjson_nonblocking(ctx, conn, sout.handle, resp_model, is_chat,
                                           oreq.jtools, sout.req_seq,
                                           sout.parse_tools, sout.starts_in_think, sout.glimmer_mode,
                                           is_nh, sout.recall_sources,
@@ -1230,7 +1262,7 @@ static void handle_ollama_infer(int fd, const TriPiHttpReq *req, TriPiOllamaCont
         tripi_json_free(oreq.jresponse_format);
         tripi_json_free(oreq.jmsgs);
         tripi_json_free(j);
-        tripi_http_send_ollama_error(ctx->tp, fd, 500, "Internal Server Error", "inference generation failed");
+        (void)tripi_http_conn_send_ollama_error(conn, 500, "Internal Server Error", "inference generation failed");
         return;
     }
     if (!text) { text = strdup(""); text_len = 0; }
@@ -1279,7 +1311,7 @@ static void handle_ollama_infer(int fd, const TriPiHttpReq *req, TriPiOllamaCont
     if (sout.recall_sources[0]) {
         snprintf(extra_hdr, sizeof(extra_hdr), "X-TriPi-Recall-Sources: %s\r\n", sout.recall_sources);
     }
-    tripi_http_send_json_ex(ctx->tp, fd, 200, "OK", extra_hdr[0] ? extra_hdr : NULL, jb.buf, jb.len);
+    (void)tripi_http_conn_send_json_ex(conn, 200, "OK", extra_hdr[0] ? extra_hdr : NULL, jb.buf, jb.len);
     tripi_jb_free(&jb);
     free(text);
     tripi_json_free(oreq.jresponse_format);
@@ -1287,19 +1319,19 @@ static void handle_ollama_infer(int fd, const TriPiHttpReq *req, TriPiOllamaCont
     tripi_json_free(j);
 }
 
-static void handle_ollama_generate(int fd, const TriPiHttpReq *req, void *user) {
-    handle_ollama_infer(fd, req, (TriPiOllamaContext *)user, false);
+static void handle_ollama_generate(TriPiHttpConn *conn, const TriPiHttpReq *req, void *user) {
+    handle_ollama_infer(conn, req, (TriPiOllamaContext *)user, false);
 }
 
-static void handle_ollama_chat(int fd, const TriPiHttpReq *req, void *user) {
-    handle_ollama_infer(fd, req, (TriPiOllamaContext *)user, true);
+static void handle_ollama_chat(TriPiHttpConn *conn, const TriPiHttpReq *req, void *user) {
+    handle_ollama_infer(conn, req, (TriPiOllamaContext *)user, true);
 }
 
 /* ============================================================================
  * /api/embed & /api/embeddings
  * ============================================================================ */
 
-static void handle_ollama_embed_common(int fd, const TriPiHttpReq *req,
+static void handle_ollama_embed_common(TriPiHttpConn *conn, const TriPiHttpReq *req,
                                        TriPiOllamaContext *ctx, bool legacy_single) {
     double t0 = tripi_mono_sec();
     TriPiOllamaModelInfo mi;
@@ -1309,7 +1341,7 @@ static void handle_ollama_embed_common(int fd, const TriPiHttpReq *req,
     TriPiJson *j = tripi_json_parse(req->body, req->body_len);
     if (!j || j->type != TRIPI_JSON_OBJECT) {
         tripi_json_free(j);
-        tripi_http_send_ollama_error(ctx->tp, fd, 400, "Bad Request", "invalid JSON request body");
+        (void)tripi_http_conn_send_ollama_error(conn, 400, "Bad Request", "invalid JSON request body");
         return;
     }
 
@@ -1318,14 +1350,14 @@ static void handle_ollama_embed_common(int fd, const TriPiHttpReq *req,
         char emsg[256];
         snprintf(emsg, sizeof(emsg), "model \"%s\" not found", req_model);
         tripi_json_free(j);
-        tripi_http_send_ollama_error(ctx->tp, fd, 404, "Not Found", emsg);
+        (void)tripi_http_conn_send_ollama_error(conn, 404, "Not Found", emsg);
         return;
     }
 
     if (!mi.supports_embeddings || !ctx->backend.embed) {
         tripi_json_free(j);
-        tripi_http_send_ollama_error(ctx->tp, fd, 400, "Bad Request",
-                                     "this model does not support embeddings");
+        (void)tripi_http_conn_send_ollama_error(conn, 400, "Bad Request",
+                                                "this model does not support embeddings");
         return;
     }
 
@@ -1335,13 +1367,13 @@ static void handle_ollama_embed_common(int fd, const TriPiHttpReq *req,
         const TriPiJson *jp = tripi_json_get(j, "prompt");
         if (!jp || jp->type != TRIPI_JSON_STRING) {
             tripi_json_free(j);
-            tripi_http_send_ollama_error(ctx->tp, fd, 400, "Bad Request", "missing 'prompt' string");
+            (void)tripi_http_conn_send_ollama_error(conn, 400, "Bad Request", "missing 'prompt' string");
             return;
         }
         inputs = (const char **)malloc(sizeof(char *));
         if (!inputs) {
             tripi_json_free(j);
-            tripi_http_send_ollama_error(ctx->tp, fd, 500, "Internal Server Error", "out of memory");
+            (void)tripi_http_conn_send_ollama_error(conn, 500, "Internal Server Error", "out of memory");
             return;
         }
         inputs[0] = jp->v.str.s;
@@ -1352,7 +1384,7 @@ static void handle_ollama_embed_common(int fd, const TriPiHttpReq *req,
             inputs = (const char **)malloc(sizeof(char *));
             if (!inputs) {
                 tripi_json_free(j);
-                tripi_http_send_ollama_error(ctx->tp, fd, 500, "Internal Server Error", "out of memory");
+                (void)tripi_http_conn_send_ollama_error(conn, 500, "Internal Server Error", "out of memory");
                 return;
             }
             inputs[0] = jin->v.str.s;
@@ -1362,7 +1394,7 @@ static void handle_ollama_embed_common(int fd, const TriPiHttpReq *req,
             inputs = (const char **)malloc(n_inputs * sizeof(char *));
             if (!inputs) {
                 tripi_json_free(j);
-                tripi_http_send_ollama_error(ctx->tp, fd, 500, "Internal Server Error", "out of memory");
+                (void)tripi_http_conn_send_ollama_error(conn, 500, "Internal Server Error", "out of memory");
                 return;
             }
             for (size_t i = 0; i < n_inputs; i++) {
@@ -1370,16 +1402,16 @@ static void handle_ollama_embed_common(int fd, const TriPiHttpReq *req,
                 if (!it || it->type != TRIPI_JSON_STRING) {
                     free(inputs);
                     tripi_json_free(j);
-                    tripi_http_send_ollama_error(ctx->tp, fd, 400, "Bad Request",
-                                                 "'input' array elements must be strings");
+                    (void)tripi_http_conn_send_ollama_error(conn, 400, "Bad Request",
+                                                            "'input' array elements must be strings");
                     return;
                 }
                 inputs[i] = it->v.str.s;
             }
         } else {
             tripi_json_free(j);
-            tripi_http_send_ollama_error(ctx->tp, fd, 400, "Bad Request",
-                                         "missing 'input' string or array of strings");
+            (void)tripi_http_conn_send_ollama_error(conn, 400, "Bad Request",
+                                                    "missing 'input' string or array of strings");
             return;
         }
     }
@@ -1395,8 +1427,8 @@ static void handle_ollama_embed_common(int fd, const TriPiHttpReq *req,
     if (rc != 0 || !vecs || dim <= 0) {
         free(vecs);
         tripi_json_free(j);
-        tripi_http_send_ollama_error(ctx->tp, fd, 500, "Internal Server Error",
-                                     emsg[0] ? emsg : "embedding generation failed");
+        (void)tripi_http_conn_send_ollama_error(conn, 500, "Internal Server Error",
+                                                emsg[0] ? emsg : "embedding generation failed");
         return;
     }
 
@@ -1430,29 +1462,29 @@ static void handle_ollama_embed_common(int fd, const TriPiHttpReq *req,
                         (long long)total_ns, (long long)mi.load_duration_ns, prompt_toks);
     }
 
-    tripi_http_send_json(ctx->tp, fd, 200, "OK", jb.buf, jb.len);
+    (void)tripi_http_conn_send_json(conn, 200, "OK", jb.buf, jb.len);
     tripi_jb_free(&jb);
     free(vecs);
     tripi_json_free(j);
 }
 
-static void handle_ollama_embed(int fd, const TriPiHttpReq *req, void *user) {
-    handle_ollama_embed_common(fd, req, (TriPiOllamaContext *)user, false);
+static void handle_ollama_embed(TriPiHttpConn *conn, const TriPiHttpReq *req, void *user) {
+    handle_ollama_embed_common(conn, req, (TriPiOllamaContext *)user, false);
 }
 
-static void handle_ollama_embeddings(int fd, const TriPiHttpReq *req, void *user) {
-    handle_ollama_embed_common(fd, req, (TriPiOllamaContext *)user, true);
+static void handle_ollama_embeddings(TriPiHttpConn *conn, const TriPiHttpReq *req, void *user) {
+    handle_ollama_embed_common(conn, req, (TriPiOllamaContext *)user, true);
 }
 
 int tripi_ollama_register_routes(TriPiHttpRouter *router, TriPiOllamaContext *ctx) {
     if (!router || !ctx) return -1;
-    if (tripi_http_router_add(router, "GET",  "/api/version",    false, handle_ollama_version,    ctx) != 0) return -1;
-    if (tripi_http_router_add(router, "GET",  "/api/tags",       false, handle_ollama_tags,       ctx) != 0) return -1;
-    if (tripi_http_router_add(router, "GET",  "/api/ps",         false, handle_ollama_ps,         ctx) != 0) return -1;
-    if (tripi_http_router_add(router, "POST", "/api/show",       false, handle_ollama_show,       ctx) != 0) return -1;
-    if (tripi_http_router_add(router, "POST", "/api/generate",   false, handle_ollama_generate,   ctx) != 0) return -1;
-    if (tripi_http_router_add(router, "POST", "/api/chat",       false, handle_ollama_chat,       ctx) != 0) return -1;
-    if (tripi_http_router_add(router, "POST", "/api/embed",      false, handle_ollama_embed,      ctx) != 0) return -1;
-    if (tripi_http_router_add(router, "POST", "/api/embeddings", false, handle_ollama_embeddings, ctx) != 0) return -1;
+    if (tripi_http_router_add_conn(router, "GET",  "/api/version",    false, TRIPI_HTTP_ROUTE_NONE, handle_ollama_version,    ctx) != 0) return -1;
+    if (tripi_http_router_add_conn(router, "GET",  "/api/tags",       false, TRIPI_HTTP_ROUTE_NONE, handle_ollama_tags,       ctx) != 0) return -1;
+    if (tripi_http_router_add_conn(router, "GET",  "/api/ps",         false, TRIPI_HTTP_ROUTE_NONE, handle_ollama_ps,         ctx) != 0) return -1;
+    if (tripi_http_router_add_conn(router, "POST", "/api/show",       false, TRIPI_HTTP_ROUTE_NONE, handle_ollama_show,       ctx) != 0) return -1;
+    if (tripi_http_router_add_conn(router, "POST", "/api/generate",   false, TRIPI_HTTP_ROUTE_NONE, handle_ollama_generate,   ctx) != 0) return -1;
+    if (tripi_http_router_add_conn(router, "POST", "/api/chat",       false, TRIPI_HTTP_ROUTE_NONE, handle_ollama_chat,       ctx) != 0) return -1;
+    if (tripi_http_router_add_conn(router, "POST", "/api/embed",      false, TRIPI_HTTP_ROUTE_NONE, handle_ollama_embed,      ctx) != 0) return -1;
+    if (tripi_http_router_add_conn(router, "POST", "/api/embeddings", false, TRIPI_HTTP_ROUTE_NONE, handle_ollama_embeddings, ctx) != 0) return -1;
     return 0;
 }

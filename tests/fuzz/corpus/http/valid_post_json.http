@@ -1,0 +1,9 @@
+POST /v1/chat/completions HTTP/1.1
+Host: localhost
+Authorization: Bearer secret
+X-Tenant-Id: tenant-a
+X-Request-ID: req_01.a-b
+Content-Type: application/json
+Content-Length: 15
+
+{"model":"foo"}

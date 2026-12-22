@@ -66,6 +66,8 @@ typedef struct {
     char             tenant_hdr[64];
     bool             tenant_hdr_truncated;
     char             auth[320];
+    char             api_key_hdr[256];
+    char             request_id[TRIPI_HTTP_MAX_REQ_ID_LEN + 1u];
     bool             use_recall_explicit;
     bool             use_recall;
 } TriPiOllamaGenReq;
