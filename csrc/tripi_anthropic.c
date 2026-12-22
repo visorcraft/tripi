@@ -932,8 +932,10 @@ static int anth_translate_tool_choice(const TriPiJson *jtc,
 static int anth_format_tool_result_content(const TriPiJson *jcontent,
                                            bool is_error,
                                            TriPiJsonBuf *out_text,
-                                           bool *io_has_images,
+                                           TriPiJsonBuf *out_parts_json,
+                                           bool *out_has_images,
                                            TriPiAnthropicError *out_err) {
+    if (out_has_images) *out_has_images = false;
     if (is_error) tripi_jb_puts(out_text, "[Error] ");
 
     if (!jcontent || jcontent->type == TRIPI_JSON_NULL) {
@@ -957,7 +959,11 @@ static int anth_format_tool_result_content(const TriPiJson *jcontent,
         return -1;
     }
 
+    tripi_jb_putc(out_parts_json, '[');
+    int n_parts = 0;
     bool first_txt = true;
+    bool err_prefix_pending = is_error;
+
     for (size_t i = 0; i < jcontent->v.arr.len; i++) {
         const TriPiJson *blk = jcontent->v.arr.items[i];
         if (!blk || blk->type != TRIPI_JSON_OBJECT) {
@@ -978,6 +984,9 @@ static int anth_format_tool_result_content(const TriPiJson *jcontent,
             return -1;
         }
         if (strcmp(btype, "text") == 0) {
+            if (anth_validate_cache_control(tripi_json_get(blk, "cache_control"), out_err) != 0) {
+                return -1;
+            }
             const char *txt = NULL;
             size_t tlen = 0u;
             if (!anth_json_clean_str(tripi_json_get(blk, "text"), &txt, &tlen)) {
@@ -988,23 +997,46 @@ static int anth_format_tool_result_content(const TriPiJson *jcontent,
             if (!first_txt && tlen > 0u) tripi_jb_putc(out_text, '\n');
             tripi_jb_raw(out_text, txt, tlen);
             first_txt = false;
+
+            if (n_parts > 0) tripi_jb_putc(out_parts_json, ',');
+            tripi_jb_puts(out_parts_json, "{\"type\":\"text\",\"text\":");
+            if (err_prefix_pending) {
+                TriPiJsonBuf prefixed;
+                tripi_jb_init(&prefixed, tlen + 16u);
+                if (!prefixed.buf) {
+                    tripi_anthropic_set_error(out_err, 500, TRIPI_ANTHROPIC_ERR_API, "out of memory");
+                    return -1;
+                }
+                tripi_jb_puts(&prefixed, "[Error] ");
+                tripi_jb_raw(&prefixed, txt, tlen);
+                tripi_jb_str(out_parts_json, prefixed.buf, prefixed.len);
+                tripi_jb_free(&prefixed);
+                err_prefix_pending = false;
+            } else {
+                tripi_jb_str(out_parts_json, txt, tlen);
+            }
+            tripi_jb_putc(out_parts_json, '}');
+            n_parts++;
         } else if (strcmp(btype, "image") == 0) {
-            /* Validate image block strictly (rejects remote URLs and unsupported MIME types) */
-            TriPiJsonBuf dummy;
-            tripi_jb_init(&dummy, 64u);
-            int irc = anth_append_data_uri_image(&dummy, blk, out_err);
-            tripi_jb_free(&dummy);
-            if (irc != 0) return -1;
-            if (io_has_images) *io_has_images = true;
-            if (!first_txt) tripi_jb_putc(out_text, '\n');
-            tripi_jb_puts(out_text, "[image]");
-            first_txt = false;
+            if (err_prefix_pending) {
+                if (n_parts > 0) tripi_jb_putc(out_parts_json, ',');
+                tripi_jb_puts(out_parts_json, "{\"type\":\"text\",\"text\":\"[Error] \"}");
+                n_parts++;
+                err_prefix_pending = false;
+            }
+            if (n_parts > 0) tripi_jb_putc(out_parts_json, ',');
+            if (anth_append_data_uri_image(out_parts_json, blk, out_err) != 0) {
+                return -1;
+            }
+            n_parts++;
+            if (out_has_images) *out_has_images = true;
         } else {
             tripi_anthropic_set_error(out_err, 400, TRIPI_ANTHROPIC_ERR_INVALID_REQUEST,
                                       "unsupported block type '%s' inside tool_result", btype);
             return -1;
         }
     }
+    tripi_jb_putc(out_parts_json, ']');
     return 0;
 }
 
@@ -1289,19 +1321,26 @@ static int anth_translate_messages(const TriPiJson *jmsgs,
                 bool is_err_flag = (jerr && jerr->type == TRIPI_JSON_BOOL && jerr->v.b);
 
                 TriPiJsonBuf tr_text;
+                TriPiJsonBuf tr_parts_json;
                 tripi_jb_init(&tr_text, 128u);
-                if (!tr_text.buf) {
+                tripi_jb_init(&tr_parts_json, 128u);
+                if (!tr_text.buf || !tr_parts_json.buf) {
+                    tripi_jb_free(&tr_text);
+                    tripi_jb_free(&tr_parts_json);
                     tripi_anthropic_set_error(out_err, 500, TRIPI_ANTHROPIC_ERR_API, "out of memory");
                     block_ok = false;
                     break;
                 }
+                bool tr_has_img = false;
                 if (anth_format_tool_result_content(tripi_json_get(blk, "content"),
-                                                    is_err_flag, &tr_text,
-                                                    &out_req->has_images, out_err) != 0) {
+                                                    is_err_flag, &tr_text, &tr_parts_json,
+                                                    &tr_has_img, out_err) != 0) {
                     tripi_jb_free(&tr_text);
+                    tripi_jb_free(&tr_parts_json);
                     block_ok = false;
                     break;
                 }
+                if (tr_has_img) out_req->has_images = true;
                 const char *resolved_name = anth_find_tool_name(refs, n_refs, tuid);
                 if (!first_out_msg) tripi_jb_putc(&out_arr, ',');
                 tripi_jb_puts(&out_arr, "{\"role\":\"tool\",\"tool_call_id\":");
@@ -1311,10 +1350,15 @@ static int anth_translate_messages(const TriPiJson *jmsgs,
                     tripi_jb_cstr(&out_arr, resolved_name);
                 }
                 tripi_jb_puts(&out_arr, ",\"content\":");
-                tripi_jb_str(&out_arr, tr_text.buf, tr_text.len);
+                if (tr_has_img) {
+                    tripi_jb_raw(&out_arr, tr_parts_json.buf, tr_parts_json.len);
+                } else {
+                    tripi_jb_str(&out_arr, tr_text.buf, tr_text.len);
+                }
                 tripi_jb_putc(&out_arr, '}');
                 first_out_msg = false;
                 tripi_jb_free(&tr_text);
+                tripi_jb_free(&tr_parts_json);
                 n_tresults++;
             } else {
                 tripi_anthropic_set_error(out_err, 400, TRIPI_ANTHROPIC_ERR_INVALID_REQUEST,
@@ -2366,7 +2410,8 @@ int tripi_anthropic_handle_request(TriPiAnthropicContext *ctx,
     if (areq.has_temperature) eff_gp.temperature = areq.gp.temperature;
     if (areq.has_top_p)       eff_gp.top_p       = areq.gp.top_p;
     if (areq.has_top_k)       eff_gp.top_k       = areq.gp.top_k;
-    areq.gp = eff_gp;
+    areq.gp                 = eff_gp;
+    areq.prompt_req.max_new = eff_gp.max_new;
 
     /* Bind tenant & prefix cache onto P1 request */
     if (principal.tenant_id[0]) {
@@ -2380,7 +2425,7 @@ int tripi_anthropic_handle_request(TriPiAnthropicContext *ctx,
         areq.prompt_req.prefix_cache = ctx->backend.prefix_cache;
     }
 
-    /* 5A. POST /v1/messages/count_tokens -> P1 tripi_prompt_count_only (ZERO generation/mutation!) */
+    /* 5A. POST /v1/messages/count_tokens -> P1 tripi_prompt_count_only (ZERO generation/mutation/quota!) */
     if (is_count) {
         TriPiPromptCountResult cres;
         char perr[256] = {0};
@@ -2410,7 +2455,7 @@ int tripi_anthropic_handle_request(TriPiAnthropicContext *ctx,
         return (s_rc == TRIPI_HTTP_SEND_OK) ? 0 : -1;
     }
 
-    /* 5B. POST /v1/messages -> P1 tripi_prompt_prepare + protocol-neutral execution */
+    /* 5B. POST /v1/messages -> P1 tripi_prompt_prepare + H2 quota lease + protocol-neutral execution */
     if (!ctx->backend.exec_ops) {
         if (ctx->backend.release_model) ctx->backend.release_model(ctx->backend_user, &model_ctx);
         tripi_anthropic_request_free(&areq);
@@ -2429,6 +2474,41 @@ int tripi_anthropic_handle_request(TriPiAnthropicContext *ctx,
         return 0;
     }
 
+    /* Acquire shared H2 per-tenant quota lease before execution (generation paths only) */
+    TriPiAuthQuotaLease quota_lease;
+    tripi_auth_quota_lease_init(&quota_lease);
+    bool quota_acquired = false;
+    if (ctx->backend.auth) {
+        int32_t res_max = eff_gp.max_new;
+        if (prep.clamped_max_new > 0 && (res_max <= 0 || prep.clamped_max_new < res_max)) {
+            res_max = prep.clamped_max_new;
+        }
+        uint64_t pt_u  = (prep.n_prompt > 0) ? (uint64_t)prep.n_prompt : 0ULL;
+        uint64_t max_u = (res_max > 0) ? (uint64_t)res_max : 0ULL;
+        uint64_t reserve_toks = (pt_u <= UINT64_MAX - max_u) ? (pt_u + max_u) : UINT64_MAX;
+        TriPiAuthQuotaResult qres;
+        memset(&qres, 0, sizeof(qres));
+        if (tripi_auth_quota_acquire_for_route(ctx->backend.auth,
+                                               TRIPI_AUTH_ROUTE_INFERENCE,
+                                               &principal,
+                                               reserve_toks,
+                                               &quota_lease,
+                                               &qres) != TRIPI_AUTH_QUOTA_OK) {
+            int qst = (qres.http_status > 0) ? qres.http_status : 429;
+            TriPiAnthropicErrorType qet = (qst == 429)
+                                        ? TRIPI_ANTHROPIC_ERR_RATE_LIMIT
+                                        : tripi_anthropic_error_type_for_status(qst);
+            tripi_prompt_prepared_free(&prep);
+            if (ctx->backend.release_model) ctx->backend.release_model(ctx->backend_user, &model_ctx);
+            tripi_anthropic_request_free(&areq);
+            (void)tripi_anthropic_send_error(conn, qst, qet,
+                                             qres.message[0] ? qres.message : "rate limit exceeded",
+                                             qres.retry_after_s);
+            return 0;
+        }
+        quota_acquired = true;
+    }
+
     (void)tripi_prompt_apply_to_req_opts(&prep, &areq.req_opts);
 
     uint64_t req_seq = anth_next_seq(ctx);
@@ -2440,6 +2520,10 @@ int tripi_anthropic_handle_request(TriPiAnthropicContext *ctx,
     if (tripi_prompt_exec_submit(ctx->backend.exec_ops, ctx->backend.exec_ops_user,
                                  &model_ctx, &prep, &areq.gp, &areq.req_opts,
                                  areq.stream, req_seq, &eh, serr, sizeof(serr)) != 0) {
+        if (quota_acquired) {
+            (void)tripi_auth_quota_reconcile(&quota_lease, 0ULL, 0ULL);
+            (void)tripi_auth_quota_release(&quota_lease);
+        }
         tripi_prompt_prepared_free(&prep);
         if (ctx->backend.release_model) ctx->backend.release_model(ctx->backend_user, &model_ctx);
         tripi_anthropic_request_free(&areq);
@@ -2488,6 +2572,13 @@ int tripi_anthropic_handle_request(TriPiAnthropicContext *ctx,
                 }
             }
         }
+    }
+
+    if (quota_acquired) {
+        uint64_t act_in  = (comp.prompt_tokens > 0) ? (uint64_t)comp.prompt_tokens : 0ULL;
+        uint64_t act_out = (comp.completion_tokens > 0) ? (uint64_t)comp.completion_tokens : 0ULL;
+        (void)tripi_auth_quota_reconcile(&quota_lease, act_in, act_out);
+        (void)tripi_auth_quota_release(&quota_lease);
     }
 
     tripi_prompt_completion_free(&comp);

@@ -2567,7 +2567,8 @@ int tripi_gemini_handle_request(TriPiGeminiContext *ctx,
     if (greq.has_top_p)             eff_gp.top_p       = greq.gp.top_p;
     if (greq.has_top_k)             eff_gp.top_k       = greq.gp.top_k;
     if (greq.has_seed)              eff_gp.seed        = greq.gp.seed;
-    greq.gp = eff_gp;
+    greq.gp                 = eff_gp;
+    greq.prompt_req.max_new = eff_gp.max_new;
 
     if (principal.tenant_id[0]) {
         greq.prompt_req.tenant_id = principal.tenant_id;
@@ -2580,7 +2581,7 @@ int tripi_gemini_handle_request(TriPiGeminiContext *ctx,
         greq.prompt_req.prefix_cache = ctx->backend.prefix_cache;
     }
 
-    /* 7A. :countTokens -> P1 tripi_prompt_count_only (ZERO generation/mutation!) */
+    /* 7A. :countTokens -> P1 tripi_prompt_count_only (ZERO generation/mutation/quota!) */
     if (route.action == TRIPI_GEMINI_ACTION_COUNT_TOKENS) {
         TriPiPromptCountResult cres;
         char perr[256] = {0};
@@ -2610,7 +2611,7 @@ int tripi_gemini_handle_request(TriPiGeminiContext *ctx,
         return (s_rc == TRIPI_HTTP_SEND_OK) ? 0 : -1;
     }
 
-    /* 7B. :generateContent or :streamGenerateContent -> P1 prepare + execute */
+    /* 7B. :generateContent or :streamGenerateContent -> P1 prepare + H2 quota lease + execute */
     if (!ctx->backend.exec_ops) {
         if (ctx->backend.release_model) ctx->backend.release_model(ctx->backend_user, &model_ctx);
         tripi_gemini_request_free(&greq);
@@ -2629,6 +2630,41 @@ int tripi_gemini_handle_request(TriPiGeminiContext *ctx,
         return 0;
     }
 
+    /* Acquire shared H2 per-tenant quota lease before execution (generation paths only) */
+    TriPiAuthQuotaLease quota_lease;
+    tripi_auth_quota_lease_init(&quota_lease);
+    bool quota_acquired = false;
+    if (ctx->backend.auth) {
+        int32_t res_max = eff_gp.max_new;
+        if (prep.clamped_max_new > 0 && (res_max <= 0 || prep.clamped_max_new < res_max)) {
+            res_max = prep.clamped_max_new;
+        }
+        uint64_t pt_u  = (prep.n_prompt > 0) ? (uint64_t)prep.n_prompt : 0ULL;
+        uint64_t max_u = (res_max > 0) ? (uint64_t)res_max : 0ULL;
+        uint64_t reserve_toks = (pt_u <= UINT64_MAX - max_u) ? (pt_u + max_u) : UINT64_MAX;
+        TriPiAuthQuotaResult qres;
+        memset(&qres, 0, sizeof(qres));
+        if (tripi_auth_quota_acquire_for_route(ctx->backend.auth,
+                                               TRIPI_AUTH_ROUTE_INFERENCE,
+                                               &principal,
+                                               reserve_toks,
+                                               &quota_lease,
+                                               &qres) != TRIPI_AUTH_QUOTA_OK) {
+            int qst = (qres.http_status > 0) ? qres.http_status : 429;
+            TriPiGeminiStatus qgs = (qst == 429)
+                                  ? TRIPI_GEMINI_STATUS_RESOURCE_EXHAUSTED
+                                  : tripi_gemini_status_for_http(qst);
+            tripi_prompt_prepared_free(&prep);
+            if (ctx->backend.release_model) ctx->backend.release_model(ctx->backend_user, &model_ctx);
+            tripi_gemini_request_free(&greq);
+            (void)tripi_gemini_send_error(conn, qst, qgs,
+                                          qres.message[0] ? qres.message : "rate limit exceeded",
+                                          qres.retry_after_s);
+            return 0;
+        }
+        quota_acquired = true;
+    }
+
     (void)tripi_prompt_apply_to_req_opts(&prep, &greq.req_opts);
 
     bool is_stream = (route.action == TRIPI_GEMINI_ACTION_STREAM_GENERATE);
@@ -2639,6 +2675,10 @@ int tripi_gemini_handle_request(TriPiGeminiContext *ctx,
     if (tripi_prompt_exec_submit(ctx->backend.exec_ops, ctx->backend.exec_ops_user,
                                  &model_ctx, &prep, &greq.gp, &greq.req_opts,
                                  is_stream, req_seq, &eh, serr, sizeof(serr)) != 0) {
+        if (quota_acquired) {
+            (void)tripi_auth_quota_reconcile(&quota_lease, 0ULL, 0ULL);
+            (void)tripi_auth_quota_release(&quota_lease);
+        }
         tripi_prompt_prepared_free(&prep);
         if (ctx->backend.release_model) ctx->backend.release_model(ctx->backend_user, &model_ctx);
         tripi_gemini_request_free(&greq);
@@ -2685,6 +2725,13 @@ int tripi_gemini_handle_request(TriPiGeminiContext *ctx,
                 }
             }
         }
+    }
+
+    if (quota_acquired) {
+        uint64_t act_in  = (comp.prompt_tokens > 0) ? (uint64_t)comp.prompt_tokens : 0ULL;
+        uint64_t act_out = (comp.completion_tokens > 0) ? (uint64_t)comp.completion_tokens : 0ULL;
+        (void)tripi_auth_quota_reconcile(&quota_lease, act_in, act_out);
+        (void)tripi_auth_quota_release(&quota_lease);
     }
 
     tripi_prompt_completion_free(&comp);

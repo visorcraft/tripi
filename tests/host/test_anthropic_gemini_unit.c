@@ -196,7 +196,9 @@ typedef struct {
     const TriPiTokenizer *tok;
     char            model_id[128];
     char            arch[64];
+    TriPiModelFamily model_family;
     int32_t         tmax;
+    int32_t         default_max_new;
 
     /* Scripted response knobs (read under mu at submit time) */
     char            scripted_output[8192];
@@ -206,6 +208,7 @@ typedef struct {
     int32_t         completion_tokens;
     char            finish_reason[32];
     char            matched_stop[128];
+    bool            fail_next_submit;
     bool            fail_after_first_chunk;
     bool            hold_until_cancelled;
 
@@ -213,6 +216,8 @@ typedef struct {
     int             submit_count;
     int             count_only_calls;
     int             cancel_count;
+    bool            last_count_has_media;
+    int             last_count_media_placeholders;
     int             last_prompt_tokens;
     int             last_max_new;
     float           last_temperature;
@@ -329,16 +334,24 @@ static void *mock_worker_fn(void *arg) {
 
 static int mock_exec_submit(void *user, const TriPiPromptExecSubmitParams *params,
                             void **out_handle, char *err, size_t err_cap) {
-    (void)err; (void)err_cap;
     MockEngine *eng = (MockEngine *)user;
+    pthread_mutex_lock(&eng->mu);
+    if (eng->fail_next_submit) {
+        eng->fail_next_submit = false;
+        pthread_mutex_unlock(&eng->mu);
+        if (err && err_cap > 0u) snprintf(err, err_cap, "queue saturated");
+        return -1;
+    }
     MockJob *job = (MockJob *)calloc(1u, sizeof(MockJob));
-    if (!job) return -1;
+    if (!job) {
+        pthread_mutex_unlock(&eng->mu);
+        return -1;
+    }
     job->eng = eng;
     pthread_mutex_init(&job->mu, NULL);
     pthread_cond_init(&job->cv, NULL);
     job->efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 
-    pthread_mutex_lock(&eng->mu);
     eng->submit_count++;
     eng->last_prompt_tokens = params->prep->n_prompt;
     eng->last_max_new       = params->gp ? params->gp->max_new : 0;
@@ -535,6 +548,7 @@ static int mock_anth_resolve_model(void *user, const char *requested_model,
     }
     tripi_prompt_model_ctx_init(out_model);
     out_model->tok            = eng->tok;
+    out_model->family         = eng->model_family;
     out_model->tmax           = eng->tmax;
     out_model->supports_tools = true;
     out_model->has_vision     = true;
@@ -543,7 +557,7 @@ static int mock_anth_resolve_model(void *user, const char *requested_model,
     snprintf(out_model->default_template, sizeof(out_model->default_template), "qwen35");
     if (out_default_gp) {
         memset(out_default_gp, 0, sizeof(*out_default_gp));
-        out_default_gp->max_new        = 256;
+        out_default_gp->max_new        = (eng->default_max_new > 0) ? eng->default_max_new : 256;
         out_default_gp->temperature    = 0.7f;
         out_default_gp->top_k          = 40;
         out_default_gp->top_p          = 0.9f;
@@ -559,6 +573,8 @@ static void mock_anth_on_count_only(void *user, const TriPiPromptCountResult *re
           "count_only invariants violated");
     pthread_mutex_lock(&eng->mu);
     eng->count_only_calls++;
+    eng->last_count_has_media          = res->has_media;
+    eng->last_count_media_placeholders = res->media_placeholder_count;
     pthread_mutex_unlock(&eng->mu);
 }
 
@@ -578,6 +594,7 @@ static int mock_gem_resolve_model(void *user, const char *requested_model,
     }
     tripi_prompt_model_ctx_init(out_model);
     out_model->tok            = eng->tok;
+    out_model->family         = eng->model_family;
     out_model->tmax           = eng->tmax;
     out_model->supports_tools = true;
     out_model->has_vision     = true;
@@ -586,7 +603,7 @@ static int mock_gem_resolve_model(void *user, const char *requested_model,
     snprintf(out_model->default_template, sizeof(out_model->default_template), "qwen35");
     if (out_default_gp) {
         memset(out_default_gp, 0, sizeof(*out_default_gp));
-        out_default_gp->max_new        = 256;
+        out_default_gp->max_new        = (eng->default_max_new > 0) ? eng->default_max_new : 256;
         out_default_gp->temperature    = 0.6f;
         out_default_gp->top_k          = 32;
         out_default_gp->top_p          = 0.95f;
@@ -602,6 +619,8 @@ static void mock_gem_on_count_only(void *user, const TriPiPromptCountResult *res
           "gemini count_only invariants violated");
     pthread_mutex_lock(&eng->mu);
     eng->count_only_calls++;
+    eng->last_count_has_media          = res->has_media;
+    eng->last_count_media_placeholders = res->media_placeholder_count;
     pthread_mutex_unlock(&eng->mu);
 }
 
@@ -611,7 +630,9 @@ static void mock_engine_init(MockEngine *eng, const TriPiTokenizer *tok) {
     eng->tok = tok;
     snprintf(eng->model_id, sizeof(eng->model_id), "qwen35-9b");
     snprintf(eng->arch, sizeof(eng->arch), "qwen35moe");
-    eng->tmax = 4096;
+    eng->model_family      = TRIPI_FAMILY_DENSE;
+    eng->tmax              = 4096;
+    eng->default_max_new   = 256;
     eng->stream_chunk_size = 5u;
     snprintf(eng->scripted_output, sizeof(eng->scripted_output), "Hello from TriPi.");
 }
@@ -2332,6 +2353,506 @@ static void test_concurrent_tsan_stress(const TriPiTokenizer *tok) {
     mock_engine_destroy(&eng);
 }
 
+/* ============================================================================
+ * Regression Suites: Multimodal tool_result, H2 Quotas, and Default max_new Sync
+ * ============================================================================ */
+
+static void test_anth_tool_result_multimodal_image(const TriPiTokenizer *tok) {
+    printf("[P7] test_anth_tool_result_multimodal_image...\n");
+
+    /* 1. Translation preserves base64 PNG image as multimodal content array on role:"tool" */
+    char req_ok[2048];
+    snprintf(req_ok, sizeof(req_ok),
+             "{"
+             "\"model\":\"qwen35-9b\",\"max_tokens\":64,"
+             "\"tools\":[{\"name\":\"capture_screen\",\"description\":\"Screenshot\",\"input_schema\":{\"type\":\"object\"}}],"
+             "\"messages\":["
+             "{\"role\":\"user\",\"content\":\"Capture screenshot\"},"
+             "{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_img1\",\"name\":\"capture_screen\",\"input\":{}}]},"
+             "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_img1\",\"content\":["
+             "{\"type\":\"text\",\"text\":\"Captured 1x1 pixel:\"},"
+             "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"%s\"}}"
+             "]}]}"
+             "]}", VALID_1X1_PNG_B64);
+
+    TriPiAnthropicRequest areq;
+    TriPiAnthropicError aerr;
+    CHECKF(tripi_anthropic_translate_request(req_ok, strlen(req_ok), false, NULL, &areq, &aerr) == 0,
+           "multimodal tool_result translate failed: %s", aerr.message);
+    CHECK(areq.has_images, "has_images true for tool_result image");
+
+    const TriPiJson *jmsgs = areq.prompt_req.jmsgs;
+    CHECK(jmsgs && jmsgs->type == TRIPI_JSON_ARRAY && jmsgs->v.arr.len == 3u, "3 canonical messages");
+    const TriPiJson *tool_msg = tripi_json_at(jmsgs, 2u);
+    CHECK(strcmp(tripi_json_get_str(tool_msg, "role", ""), "tool") == 0, "msg[2] role == tool");
+    const TriPiJson *tcontent = tripi_json_get(tool_msg, "content");
+    CHECK(tcontent && tcontent->type == TRIPI_JSON_ARRAY && tcontent->v.arr.len == 2u,
+          "tool_result with image produces multimodal content array (NOT flattened [image] string)");
+    const TriPiJson *p0 = tripi_json_at(tcontent, 0u);
+    const TriPiJson *p1 = tripi_json_at(tcontent, 1u);
+    CHECK(strcmp(tripi_json_get_str(p0, "type", ""), "text") == 0 &&
+          strcmp(tripi_json_get_str(p0, "text", ""), "Captured 1x1 pixel:") == 0,
+          "part[0] text preserved");
+    CHECK(strcmp(tripi_json_get_str(p1, "type", ""), "image_url") == 0, "part[1] is image_url");
+    const char *url1 = tripi_json_get_str(tripi_json_get(p1, "image_url"), "url", "");
+    CHECK(strncmp(url1, "data:image/png;base64,", 22u) == 0 &&
+          strstr(url1, VALID_1X1_PNG_B64) != NULL,
+          "part[1] carries full data:image/png;base64 URI");
+    tripi_anthropic_request_free(&areq);
+
+    /* 2. is_error:true with image FIRST still preserves [Error] prefix + real image_url part */
+    char req_err_img_first[2048];
+    snprintf(req_err_img_first, sizeof(req_err_img_first),
+             "{"
+             "\"model\":\"qwen35-9b\",\"max_tokens\":64,"
+             "\"messages\":["
+             "{\"role\":\"user\",\"content\":\"Capture\"},"
+             "{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_img2\",\"name\":\"capture\",\"input\":{}}]},"
+             "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_img2\",\"is_error\":true,\"content\":["
+             "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"%s\"}},"
+             "{\"type\":\"text\",\"text\":\"UI render crash\"}"
+             "]}]}"
+             "]}", VALID_1X1_PNG_B64);
+
+    CHECKF(tripi_anthropic_translate_request(req_err_img_first, strlen(req_err_img_first),
+                                             false, NULL, &areq, &aerr) == 0,
+           "is_error multimodal tool_result translate failed: %s", aerr.message);
+    CHECK(areq.has_images, "has_images true for error tool_result image");
+    const TriPiJson *econtent = tripi_json_get(tripi_json_at(areq.prompt_req.jmsgs, 2u), "content");
+    CHECK(econtent && econtent->type == TRIPI_JSON_ARRAY && econtent->v.arr.len == 3u,
+          "is_error with image-first emits [Error] text + image_url + text");
+    CHECK(strcmp(tripi_json_get_str(tripi_json_at(econtent, 0u), "text", ""), "[Error] ") == 0,
+          "leading [Error] text block preserved");
+    CHECK(strcmp(tripi_json_get_str(tripi_json_at(econtent, 1u), "type", ""), "image_url") == 0,
+          "image_url preserved at index 1");
+    CHECK(strcmp(tripi_json_get_str(tripi_json_at(econtent, 2u), "text", ""), "UI render crash") == 0,
+          "subsequent text preserved at index 2");
+    tripi_anthropic_request_free(&areq);
+
+    /* 3. End-to-end socketpair /v1/messages/count_tokens verifies P1 media pipeline sees the image! */
+    MockEngine eng;
+    mock_engine_init(&eng, tok);
+    TriPiAnthropicBackend be;
+    memset(&be, 0, sizeof(be));
+    be.resolve_model = mock_anth_resolve_model;
+    be.exec_ops      = &k_mock_exec_ops;
+    be.exec_ops_user = &eng;
+    be.on_count_only = mock_anth_on_count_only;
+
+    TriPiAnthropicContext ctx;
+    tripi_anthropic_ctx_init(&ctx, NULL, NULL, &be, &eng);
+
+    char *http_img = build_http_post("/v1/messages/count_tokens", "anthropic-version: 2023-06-01\r\n", req_ok);
+    HttpTestResp r_img;
+    send_anth_http(&ctx, http_img, &r_img);
+    CHECK(r_img.status == 200 && eng.submit_count == 0, "multimodal tool_result count_tokens 200");
+    CHECK(eng.last_count_has_media && eng.last_count_media_placeholders == 1,
+          "P1 count_only detected real media placeholder inside tool_result");
+    TriPiJson *j_img = tripi_json_parse(r_img.body, r_img.body_len);
+    int64_t img_toks = tripi_json_get_i64(j_img, "input_tokens", 0);
+    tripi_json_free(j_img);
+    http_test_resp_free(&r_img);
+    free(http_img);
+
+    /* Compare against plain text "[image]" tool_result -> must NOT set has_media */
+    const char *req_txt =
+        "{"
+        "\"model\":\"qwen35-9b\","
+        "\"tools\":[{\"name\":\"capture_screen\",\"description\":\"Screenshot\",\"input_schema\":{\"type\":\"object\"}}],"
+        "\"messages\":["
+        "{\"role\":\"user\",\"content\":\"Capture screenshot\"},"
+        "{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_img1\",\"name\":\"capture_screen\",\"input\":{}}]},"
+        "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_img1\",\"content\":["
+        "{\"type\":\"text\",\"text\":\"Captured 1x1 pixel:\"},"
+        "{\"type\":\"text\",\"text\":\"[image]\"}"
+        "]}]}"
+        "]}";
+    char *http_txt = build_http_post("/v1/messages/count_tokens", "anthropic-version: 2023-06-01\r\n", req_txt);
+    HttpTestResp r_txt;
+    send_anth_http(&ctx, http_txt, &r_txt);
+    CHECK(r_txt.status == 200 && !eng.last_count_has_media && eng.last_count_media_placeholders == 0,
+          "plain text [image] has zero media placeholders");
+    TriPiJson *j_txt = tripi_json_parse(r_txt.body, r_txt.body_len);
+    int64_t txt_toks = tripi_json_get_i64(j_txt, "input_tokens", 0);
+    CHECK(img_toks != txt_toks, "multimodal tool_result token count reflects real media placeholder");
+    tripi_json_free(j_txt);
+    http_test_resp_free(&r_txt);
+    free(http_txt);
+
+    tripi_anthropic_ctx_destroy(&ctx);
+    mock_engine_destroy(&eng);
+}
+
+static void test_h2_quotas_anthropic_and_gemini(const TriPiTokenizer *tok) {
+    printf("[P7+P8] test_h2_quotas_anthropic_and_gemini...\n");
+    MockEngine eng;
+    mock_engine_init(&eng, tok);
+    snprintf(eng.scripted_output, sizeof(eng.scripted_output), "Quota ok.");
+
+    const char *KEY_TPM  = "sk-tripi-quota-tpm-key-0001";
+    const char *KEY_CONC = "sk-tripi-quota-conc-key-0002";
+    const char *KEY_RPM  = "sk-tripi-quota-rpm-key-0003";
+    char h_tpm[TRIPI_SHA256_HEX], h_conc[TRIPI_SHA256_HEX], h_rpm[TRIPI_SHA256_HEX];
+    tripi_sha256_bytes_hex(KEY_TPM,  strlen(KEY_TPM),  h_tpm);
+    tripi_sha256_bytes_hex(KEY_CONC, strlen(KEY_CONC), h_conc);
+    tripi_sha256_bytes_hex(KEY_RPM,  strlen(KEY_RPM),  h_rpm);
+
+    char cfg[1536];
+    snprintf(cfg, sizeof(cfg),
+             "{\"version\":1,\"keys\":["
+             "{\"key_sha256\":\"%s\",\"tenant_id\":\"tenant-tpm\",\"key_id\":\"k-tpm\","
+             "\"scopes\":[\"inference\"],\"rpm\":20,\"max_concurrent\":2,\"tpm\":300},"
+             "{\"key_sha256\":\"%s\",\"tenant_id\":\"tenant-conc\",\"key_id\":\"k-conc\","
+             "\"scopes\":[\"inference\"],\"rpm\":20,\"max_concurrent\":1,\"tpm\":10000},"
+             "{\"key_sha256\":\"%s\",\"tenant_id\":\"tenant-rpm\",\"key_id\":\"k-rpm\","
+             "\"scopes\":[\"inference\"],\"rpm\":1,\"max_concurrent\":2,\"tpm\":10000}"
+             "]}", h_tpm, h_conc, h_rpm);
+
+    TriPiAuth auth;
+    char aerr[256] = {0};
+    CHECKF(tripi_auth_init_from_json(&auth, cfg, strlen(cfg), aerr, sizeof(aerr)) == 0,
+           "init quota auth: %s", aerr);
+
+    TriPiAnthropicBackend abe;
+    memset(&abe, 0, sizeof(abe));
+    abe.resolve_model = mock_anth_resolve_model;
+    abe.exec_ops      = &k_mock_exec_ops;
+    abe.exec_ops_user = &eng;
+    abe.auth          = &auth;
+    abe.on_count_only = mock_anth_on_count_only;
+
+    TriPiGeminiBackend gbe;
+    memset(&gbe, 0, sizeof(gbe));
+    gbe.resolve_model = mock_gem_resolve_model;
+    gbe.exec_ops      = &k_mock_exec_ops;
+    gbe.exec_ops_user = &eng;
+    gbe.auth          = &auth;
+    gbe.on_count_only = mock_gem_on_count_only;
+
+    TriPiAnthropicContext actx;
+    TriPiGeminiContext    gctx;
+    tripi_anthropic_ctx_init(&actx, NULL, NULL, &abe, &eng);
+    tripi_gemini_ctx_init(&gctx, NULL, NULL, &gbe, &eng);
+
+    char ahdr_tpm[256], ghdr_tpm[256];
+    snprintf(ahdr_tpm, sizeof(ahdr_tpm), "anthropic-version: 2023-06-01\r\nx-api-key: %s\r\n", KEY_TPM);
+    snprintf(ghdr_tpm, sizeof(ghdr_tpm), "x-goog-api-key: %s\r\n", KEY_TPM);
+
+    /* 1. count_tokens / :countTokens NEVER consume H2 generation quotas */
+    {
+        const char *ab = "{\"model\":\"qwen35-9b\",\"messages\":[{\"role\":\"user\",\"content\":\"count only\"}]}";
+        const char *gb = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"count only\"}]}]}";
+        char *ra = build_http_post("/v1/messages/count_tokens", ahdr_tpm, ab);
+        char *rg = build_http_post("/v1beta/models/gemma-4-e2b:countTokens", ghdr_tpm, gb);
+        HttpTestResp r1, r2;
+        send_anth_http(&actx, ra, &r1);
+        send_gem_http(&gctx, rg, &r2);
+        CHECK(r1.status == 200 && r2.status == 200, "count endpoints succeed");
+        TriPiAuthQuotaSnapshot snap;
+        CHECK(tripi_auth_tenant_quota_snapshot(&auth, "tenant-tpm", &snap) == 0, "snapshot tenant-tpm");
+        CHECK(snap.in_flight == 0u && snap.requests_in_window == 0u && snap.tokens_in_window == 0u,
+              "count_tokens & :countTokens do not consume quota");
+        http_test_resp_free(&r1); http_test_resp_free(&r2);
+        free(ra); free(rg);
+    }
+
+    /* 2. Anthropic /v1/messages acquires, reconciles actual tokens (refunding unused max_tokens), and releases */
+    uint64_t expected_toks = 0u;
+    {
+        eng.completion_tokens = 10;
+        const char *ab = "{\"model\":\"qwen35-9b\",\"max_tokens\":150,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        char *ra = build_http_post("/v1/messages", ahdr_tpm, ab);
+        HttpTestResp r;
+        send_anth_http(&actx, ra, &r);
+        CHECK(r.status == 200, "Anthropic within TPM -> 200");
+        expected_toks += (uint64_t)eng.last_prompt_tokens + 10ULL;
+        TriPiAuthQuotaSnapshot snap;
+        CHECK(tripi_auth_tenant_quota_snapshot(&auth, "tenant-tpm", &snap) == 0, "snapshot");
+        CHECK(snap.in_flight == 0u && snap.requests_in_window == 1u &&
+              snap.total_reconciles == 1u && snap.tokens_in_window == expected_toks,
+              "Anthropic reconciled exact actual tokens & released lease");
+        http_test_resp_free(&r);
+        free(ra);
+    }
+
+    /* 3. Gemini :generateContent shares the SAME tenant quota bucket & reconciles accurately */
+    {
+        eng.completion_tokens = 8;
+        const char *gb =
+            "{\"generationConfig\":{\"maxOutputTokens\":120},"
+            "\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}";
+        char *rg = build_http_post("/v1beta/models/gemma-4-e2b:generateContent", ghdr_tpm, gb);
+        HttpTestResp r;
+        send_gem_http(&gctx, rg, &r);
+        CHECK(r.status == 200, "Gemini within shared TPM -> 200");
+        expected_toks += (uint64_t)eng.last_prompt_tokens + 8ULL;
+        TriPiAuthQuotaSnapshot snap;
+        CHECK(tripi_auth_tenant_quota_snapshot(&auth, "tenant-tpm", &snap) == 0, "snapshot");
+        CHECK(snap.in_flight == 0u && snap.requests_in_window == 2u &&
+              snap.total_reconciles == 2u && snap.tokens_in_window == expected_toks,
+              "Gemini reconciled onto shared tenant bucket & released lease");
+        http_test_resp_free(&r);
+        free(rg);
+    }
+
+    /* 4. TPM 429 on BOTH Anthropic (rate_limit_error) and Gemini (RESOURCE_EXHAUSTED) + Retry-After */
+    {
+        int submits_before = eng.submit_count;
+        const char *ab = "{\"model\":\"qwen35-9b\",\"max_tokens\":500,\"messages\":[{\"role\":\"user\",\"content\":\"big\"}]}";
+        char *ra = build_http_post("/v1/messages", ahdr_tpm, ab);
+        HttpTestResp r1;
+        send_anth_http(&actx, ra, &r1);
+        CHECK(r1.status == 429, "Anthropic TPM exceeded -> 429");
+        CHECK(strstr(r1.headers, "Retry-After:") != NULL, "Anthropic 429 includes Retry-After");
+        TriPiJson *j1 = tripi_json_parse(r1.body, r1.body_len);
+        CHECK(j1 && strcmp(tripi_json_get_str(tripi_json_get(j1, "error"), "type", ""), "rate_limit_error") == 0,
+              "Anthropic 429 -> rate_limit_error");
+        tripi_json_free(j1);
+        http_test_resp_free(&r1);
+        free(ra);
+
+        const char *gb =
+            "{\"generationConfig\":{\"maxOutputTokens\":500},"
+            "\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"big\"}]}]}";
+        char *rg = build_http_post("/v1beta/models/gemma-4-e2b:generateContent", ghdr_tpm, gb);
+        HttpTestResp r2;
+        send_gem_http(&gctx, rg, &r2);
+        CHECK(r2.status == 429, "Gemini TPM exceeded -> 429");
+        CHECK(strstr(r2.headers, "Retry-After:") != NULL, "Gemini 429 includes Retry-After");
+        TriPiJson *j2 = tripi_json_parse(r2.body, r2.body_len);
+        const TriPiJson *je2 = tripi_json_get(j2, "error");
+        CHECK(je2 && tripi_json_get_i64(je2, "code", 0) == 429 &&
+              strcmp(tripi_json_get_str(je2, "status", ""), "RESOURCE_EXHAUSTED") == 0,
+              "Gemini 429 -> RESOURCE_EXHAUSTED");
+        tripi_json_free(j2);
+        http_test_resp_free(&r2);
+        free(rg);
+
+        CHECK(eng.submit_count == submits_before, "429 denied BEFORE execution submit");
+        TriPiAuthQuotaSnapshot snap;
+        CHECK(tripi_auth_tenant_quota_snapshot(&auth, "tenant-tpm", &snap) == 0, "snapshot");
+        CHECK(snap.in_flight == 0u && snap.denied_tpm == 2u, "denied_tpm == 2 and zero leaked slots");
+    }
+
+    /* 5. Submit failure refunds full reserved tokens via (0,0) reconcile and releases slot */
+    {
+        TriPiAuthQuotaSnapshot before, after;
+        CHECK(tripi_auth_tenant_quota_snapshot(&auth, "tenant-tpm", &before) == 0, "before snapshot");
+
+        eng.fail_next_submit = true;
+        const char *ab = "{\"model\":\"qwen35-9b\",\"max_tokens\":40,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        char *ra = build_http_post("/v1/messages", ahdr_tpm, ab);
+        HttpTestResp r1;
+        send_anth_http(&actx, ra, &r1);
+        CHECK(r1.status == 503, "Anthropic submit failure -> 503");
+        http_test_resp_free(&r1);
+        free(ra);
+
+        eng.fail_next_submit = true;
+        const char *gb =
+            "{\"generationConfig\":{\"maxOutputTokens\":40},"
+            "\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}";
+        char *rg = build_http_post("/v1beta/models/gemma-4-e2b:generateContent", ghdr_tpm, gb);
+        HttpTestResp r2;
+        send_gem_http(&gctx, rg, &r2);
+        CHECK(r2.status == 503, "Gemini submit failure -> 503");
+        http_test_resp_free(&r2);
+        free(rg);
+
+        CHECK(tripi_auth_tenant_quota_snapshot(&auth, "tenant-tpm", &after) == 0, "after snapshot");
+        CHECK(after.in_flight == 0u && after.tokens_in_window == before.tokens_in_window,
+              "submit failure refunded reserved tokens cleanly and released in_flight");
+    }
+
+    /* 6. Concurrency saturation (max_concurrent=1) across Anthropic + Gemini, plus cancel release */
+    {
+        eng.hold_until_cancelled = true;
+        eng.cancel_count         = 0;
+
+        char ahdr_c[256], ghdr_c[256];
+        snprintf(ahdr_c, sizeof(ahdr_c), "anthropic-version: 2023-06-01\r\nx-api-key: %s\r\n", KEY_CONC);
+        snprintf(ghdr_c, sizeof(ghdr_c), "x-goog-api-key: %s\r\n", KEY_CONC);
+
+        int fds[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair conc");
+        DispatchArg darg = { .anth_ctx = &actx, .gem_ctx = NULL, .server_fd = fds[1], .rc = 0 };
+        pthread_t thr;
+        CHECK(pthread_create(&thr, NULL, dispatch_thread_fn, &darg) == 0, "pthread_create conc");
+
+        const char *sbody =
+            "{\"model\":\"qwen35-9b\",\"max_tokens\":64,\"stream\":true,"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"hold slot\"}]}";
+        char *sreq = build_http_post("/v1/messages", ahdr_c, sbody);
+        write_all_fd(fds[0], sreq, strlen(sreq));
+        free(sreq);
+
+        /* Wait until thread 1 holds the concurrency lease */
+        TriPiAuthQuotaSnapshot snap;
+        bool held = false;
+        for (int tries = 0; tries < 200; tries++) {
+            if (tripi_auth_tenant_quota_snapshot(&auth, "tenant-conc", &snap) == 0 && snap.in_flight == 1u) {
+                held = true;
+                break;
+            }
+            usleep(5000);
+        }
+        CHECK(held, "streaming Anthropic request acquired in_flight==1");
+
+        /* Concurrent Gemini AND Anthropic requests on same tenant MUST get 429 + Retry-After */
+        const char *gb = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"blocked\"}]}]}";
+        char *rg = build_http_post("/v1beta/models/gemma-4-e2b:generateContent", ghdr_c, gb);
+        HttpTestResp r_gem_429;
+        send_gem_http(&gctx, rg, &r_gem_429);
+        CHECK(r_gem_429.status == 429 && strstr(r_gem_429.headers, "Retry-After:") != NULL,
+              "concurrent Gemini denied 429 while Anthropic holds slot");
+        http_test_resp_free(&r_gem_429);
+        free(rg);
+
+        const char *ab2 = "{\"model\":\"qwen35-9b\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"blocked\"}]}";
+        char *ra2 = build_http_post("/v1/messages", ahdr_c, ab2);
+        HttpTestResp r_anth_429;
+        send_anth_http(&actx, ra2, &r_anth_429);
+        CHECK(r_anth_429.status == 429 && strstr(r_anth_429.headers, "Retry-After:") != NULL,
+              "concurrent Anthropic denied 429 while slot held");
+        http_test_resp_free(&r_anth_429);
+        free(ra2);
+
+        /* Disconnect streaming client -> cancels execution and releases quota lease! */
+        close(fds[0]);
+        pthread_join(thr, NULL);
+        eng.hold_until_cancelled = false;
+
+        CHECK(tripi_auth_tenant_quota_snapshot(&auth, "tenant-conc", &snap) == 0, "post-cancel snapshot");
+        CHECK(snap.in_flight == 0u && snap.denied_concurrent == 2u,
+              "disconnect released concurrency slot cleanly");
+
+        /* Follow-up request now succeeds with 200 */
+        char *rg_ok = build_http_post("/v1beta/models/gemma-4-e2b:generateContent", ghdr_c, gb);
+        HttpTestResp r_ok;
+        send_gem_http(&gctx, rg_ok, &r_ok);
+        CHECK(r_ok.status == 200, "follow-up request succeeds after cancel released slot");
+        http_test_resp_free(&r_ok);
+        free(rg_ok);
+    }
+
+    /* 7. RPM saturation (rpm=1) shared across Anthropic and Gemini */
+    {
+        char ahdr_r[256], ghdr_r[256];
+        snprintf(ahdr_r, sizeof(ahdr_r), "anthropic-version: 2023-06-01\r\nx-api-key: %s\r\n", KEY_RPM);
+        snprintf(ghdr_r, sizeof(ghdr_r), "x-goog-api-key: %s\r\n", KEY_RPM);
+
+        const char *ab = "{\"model\":\"qwen35-9b\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"first\"}]}";
+        char *ra = build_http_post("/v1/messages", ahdr_r, ab);
+        HttpTestResp r1;
+        send_anth_http(&actx, ra, &r1);
+        CHECK(r1.status == 200, "first RPM request -> 200");
+        http_test_resp_free(&r1);
+        free(ra);
+
+        const char *gb = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"second\"}]}]}";
+        char *rg = build_http_post("/v1beta/models/gemma-4-e2b:generateContent", ghdr_r, gb);
+        HttpTestResp r2;
+        send_gem_http(&gctx, rg, &r2);
+        CHECK(r2.status == 429 && strstr(r2.headers, "Retry-After:") != NULL,
+              "second RPM request across adapters -> 429 + Retry-After");
+        http_test_resp_free(&r2);
+        free(rg);
+
+        TriPiAuthQuotaSnapshot snap;
+        CHECK(tripi_auth_tenant_quota_snapshot(&auth, "tenant-rpm", &snap) == 0, "rpm snapshot");
+        CHECK(snap.in_flight == 0u && snap.denied_rpm == 1u, "denied_rpm == 1");
+    }
+
+    tripi_anthropic_ctx_destroy(&actx);
+    tripi_gemini_ctx_destroy(&gctx);
+    tripi_auth_destroy(&auth);
+    mock_engine_destroy(&eng);
+}
+
+static void test_default_max_new_sync(const TriPiTokenizer *tok) {
+    printf("[P7+P8] test_default_max_new_sync...\n");
+    MockEngine eng;
+    mock_engine_init(&eng, tok);
+    eng.model_family    = TRIPI_FAMILY_PIXELLM;
+    eng.tmax            = 80;
+    eng.default_max_new = 256;
+    eng.completion_tokens = 6;
+    snprintf(eng.scripted_output, sizeof(eng.scripted_output), "Clamped ok");
+
+    /* Also wire a tight TPM=80 quota so we prove clamped_max_new prevents over-reservation! */
+    const char *KEY_CLAMP = "sk-tripi-clamp-test-key-0001";
+    char hex_c[TRIPI_SHA256_HEX];
+    tripi_sha256_bytes_hex(KEY_CLAMP, strlen(KEY_CLAMP), hex_c);
+    char cfg[512];
+    snprintf(cfg, sizeof(cfg),
+             "{\"version\":1,\"keys\":["
+             "{\"key_sha256\":\"%s\",\"tenant_id\":\"tenant-clamp\",\"key_id\":\"k-clamp\","
+             "\"scopes\":[\"inference\"],\"rpm\":20,\"max_concurrent\":2,\"tpm\":200}"
+             "]}", hex_c);
+    TriPiAuth auth;
+    char aerr[256] = {0};
+    CHECKF(tripi_auth_init_from_json(&auth, cfg, strlen(cfg), aerr, sizeof(aerr)) == 0,
+           "init clamp auth: %s", aerr);
+
+    TriPiAnthropicBackend abe;
+    memset(&abe, 0, sizeof(abe));
+    abe.resolve_model = mock_anth_resolve_model;
+    abe.exec_ops      = &k_mock_exec_ops;
+    abe.exec_ops_user = &eng;
+    abe.auth          = &auth;
+
+    TriPiGeminiBackend gbe;
+    memset(&gbe, 0, sizeof(gbe));
+    gbe.resolve_model = mock_gem_resolve_model;
+    gbe.exec_ops      = &k_mock_exec_ops;
+    gbe.exec_ops_user = &eng;
+    gbe.auth          = &auth;
+
+    TriPiAnthropicContext actx;
+    TriPiGeminiContext    gctx;
+    tripi_anthropic_ctx_init(&actx, NULL, NULL, &abe, &eng);
+    tripi_gemini_ctx_init(&gctx, NULL, NULL, &gbe, &eng);
+
+    char ahdr[256], ghdr[256];
+    snprintf(ahdr, sizeof(ahdr), "anthropic-version: 2023-06-01\r\nx-api-key: %s\r\n", KEY_CLAMP);
+    snprintf(ghdr, sizeof(ghdr), "x-goog-api-key: %s\r\n", KEY_CLAMP);
+
+    /* 1. Gemini WITHOUT maxOutputTokens -> default_gp.max_new (256) synced into prompt_req.max_new
+     *    BEFORE tripi_prompt_prepare() -> P1 clamps to (tmax - n_prompt) AND quota reserves <= 80 (< 200)! */
+    {
+        const char *gb = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}";
+        char *rg = build_http_post("/v1beta/models/gemma-4-e2b:generateContent", ghdr, gb);
+        HttpTestResp r;
+        send_gem_http(&gctx, rg, &r);
+        CHECKF(r.status == 200, "Gemini omitted maxOutputTokens clamped cleanly -> 200 (got %d)", r.status);
+        CHECK(eng.last_prompt_tokens > 0 && eng.last_prompt_tokens < 80, "prompt fits within tmax=80");
+        CHECKF(eng.last_max_new == 80 - eng.last_prompt_tokens,
+               "default max_new synced & clamped by P1: expected %d, got %d",
+               80 - eng.last_prompt_tokens, eng.last_max_new);
+        http_test_resp_free(&r);
+        free(rg);
+    }
+
+    /* 2. Anthropic WITH max_tokens=256 on same tight tmax=80 model -> clamped to (80 - n_prompt) */
+    {
+        const char *ab = "{\"model\":\"qwen35-9b\",\"max_tokens\":256,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        char *ra = build_http_post("/v1/messages", ahdr, ab);
+        HttpTestResp r;
+        send_anth_http(&actx, ra, &r);
+        CHECKF(r.status == 200, "Anthropic clamped max_tokens -> 200 (got %d)", r.status);
+        CHECKF(eng.last_max_new == 80 - eng.last_prompt_tokens,
+               "Anthropic max_new clamped by P1: expected %d, got %d",
+               80 - eng.last_prompt_tokens, eng.last_max_new);
+        http_test_resp_free(&r);
+        free(ra);
+    }
+
+    tripi_anthropic_ctx_destroy(&actx);
+    tripi_gemini_ctx_destroy(&gctx);
+    tripi_auth_destroy(&auth);
+    mock_engine_destroy(&eng);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
 
@@ -2345,6 +2866,7 @@ int main(void) {
     test_anth_streaming_multi_tool_fragmented_sse(tok);
     test_anth_stream_error_and_cancellation(tok);
     test_anth_recorded_traces_claude_code_and_opencode(tok);
+    test_anth_tool_result_multimodal_image(tok);
 
     /* P8 Gemini v1beta REST Adapter */
     test_gem_path_query_and_credential_security(tok);
@@ -2353,11 +2875,13 @@ int main(void) {
     test_gem_multi_tool_roundtrip_and_streaming(tok);
     test_gem_stream_error_and_cancellation(tok);
 
-    /* Shared Router + Concurrent TSan Stress */
+    /* Shared Router, H2 Quotas, Default max_new Sync + Concurrent TSan Stress */
     test_shared_router_registration(tok);
+    test_h2_quotas_anthropic_and_gemini(tok);
+    test_default_max_new_sync(tok);
     test_concurrent_tsan_stress(tok);
 
     tripi_tok_free(tok);
-    printf("PASS: test_anthropic_gemini_unit (all 14 P7+P8 host, socketpair, trace, and TSan suites passed)\n");
+    printf("PASS: test_anthropic_gemini_unit (all 17 P7+P8 host, socketpair, quota, multimodal, trace, and TSan suites passed)\n");
     return 0;
 }
