@@ -35,7 +35,10 @@ _Static_assert(sizeof(TriPiAbiGenParams) == 56u && _Alignof(TriPiAbiGenParams) =
 _Static_assert(offsetof(TriPiAbiGenParams, n_stop_strings) == 48u, "gp tail pad [52..55]");
 _Static_assert(sizeof(TriPiAbiEngineInfo) == 144u && _Alignof(TriPiAbiEngineInfo) == 8u, "info");
 _Static_assert(sizeof(TriPiAbiGenStats) == 88u && _Alignof(TriPiAbiGenStats) == 8u, "stats");
-_Static_assert(sizeof(TriPiAbiGenOptions) == 64u && _Alignof(TriPiAbiGenOptions) == 8u, "opts");
+_Static_assert(sizeof(TriPiAbiLogitBias) == 8u && _Alignof(TriPiAbiLogitBias) == 4u, "bias");
+_Static_assert(sizeof(TriPiAbiLogprobAlt) == 24u && _Alignof(TriPiAbiLogprobAlt) == 8u, "lp_alt");
+_Static_assert(sizeof(TriPiAbiTokenLogprob) == 48u && _Alignof(TriPiAbiTokenLogprob) == 8u, "lp_tok");
+_Static_assert(sizeof(TriPiAbiGenOptions) == 128u && _Alignof(TriPiAbiGenOptions) == 8u, "opts");
 #endif
 
 #define PF(T, f, comma) \
@@ -116,12 +119,51 @@ int main(void) {
     PF(TriPiAbiGenStats, finish_reason, "");
     printf("    }\n  },\n");
 
+    printf("  \"TriPiAbiLogitBias\": {\n    \"size\": %zu, \"align\": %zu, \"fields\": {\n",
+           sizeof(TriPiAbiLogitBias), _Alignof(TriPiAbiLogitBias));
+    PF(TriPiAbiLogitBias, token_id, ",");
+    PF(TriPiAbiLogitBias, bias, "");
+    printf("    }\n  },\n");
+
+    printf("  \"TriPiAbiLogprobAlt\": {\n    \"size\": %zu, \"align\": %zu, \"fields\": {\n",
+           sizeof(TriPiAbiLogprobAlt), _Alignof(TriPiAbiLogprobAlt));
+    PF(TriPiAbiLogprobAlt, token_id, ",");
+    PF(TriPiAbiLogprobAlt, logprob, ",");
+    PF(TriPiAbiLogprobAlt, utf8_bytes, ",");
+    PF(TriPiAbiLogprobAlt, utf8_len, "");
+    printf("    }\n  },\n");
+
+    printf("  \"TriPiAbiTokenLogprob\": {\n    \"size\": %zu, \"align\": %zu, \"fields\": {\n",
+           sizeof(TriPiAbiTokenLogprob), _Alignof(TriPiAbiTokenLogprob));
+    PF(TriPiAbiTokenLogprob, struct_size, ",");
+    PF(TriPiAbiTokenLogprob, token_id, ",");
+    PF(TriPiAbiTokenLogprob, utf8_bytes, ",");
+    PF(TriPiAbiTokenLogprob, utf8_len, ",");
+    PF(TriPiAbiTokenLogprob, logprob, ",");
+    PF(TriPiAbiTokenLogprob, draw_prob, ",");
+    PF(TriPiAbiTokenLogprob, top_alternatives, ",");
+    PF(TriPiAbiTokenLogprob, n_top_alternatives, ",");
+    PF(TriPiAbiTokenLogprob, reserved, "");
+    printf("    }\n  },\n");
+
     printf("  \"TriPiAbiGenOptions\": {\n    \"size\": %zu, \"align\": %zu, \"fields\": {\n",
            sizeof(TriPiAbiGenOptions), _Alignof(TriPiAbiGenOptions));
     PF(TriPiAbiGenOptions, struct_size, ",");
     PF(TriPiAbiGenOptions, abi_version, ",");
     PF(TriPiAbiGenOptions, flags, ",");
-    PF(TriPiAbiGenOptions, reserved, "");
+    PF(TriPiAbiGenOptions, reserved, ",");
+    PF(TriPiAbiGenOptions, min_p, ",");
+    PF(TriPiAbiGenOptions, typical_p, ",");
+    PF(TriPiAbiGenOptions, presence_penalty, ",");
+    PF(TriPiAbiGenOptions, frequency_penalty, ",");
+    PF(TriPiAbiGenOptions, penalty_window, ",");
+    PF(TriPiAbiGenOptions, top_logprobs, ",");
+    PF(TriPiAbiGenOptions, logprobs, ",");
+    PF(TriPiAbiGenOptions, n_logit_biases, ",");
+    PF(TriPiAbiGenOptions, logit_biases, ",");
+    PF(TriPiAbiGenOptions, logprob_cb, ",");
+    PF(TriPiAbiGenOptions, logprob_user, ",");
+    PF(TriPiAbiGenOptions, reserved_v1_3, "");
     printf("    }\n  }\n");
 
     printf("}\n");
@@ -756,7 +798,7 @@ import tripi
 lib = tripi.load_library()
 expected = str(Path('$TMP/site-packages/tripi/lib/libtripi_engine.so.1').resolve())
 assert Path(lib.path).resolve() == Path(expected), f'expected {expected}, got {lib.path}'
-assert lib.abi_version == tripi.TRIPI_ENGINE_ABI_V1_2
+assert lib.abi_version == tripi.TRIPI_ENGINE_ABI_V1_3
 print('  Package-relative discovery PASS:', lib.path)
 "
 )

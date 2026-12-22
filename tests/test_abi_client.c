@@ -30,16 +30,18 @@ static int guard_eq(const uint8_t *p, size_t n, uint8_t v) {
 }
 
 int main(void) {
-    /* 1. ABI version check + v1.0/v1.1/v1.2 negotiation + mismatch rejection */
+    /* 1. ABI version check + v1.0/v1.1/v1.2/v1.3 negotiation + mismatch rejection */
     uint32_t actual = 0;
     CHECK(tripi_engine_abi_version() == TRIPI_ENGINE_ABI_VERSION, "abi version constant");
-    CHECK(TRIPI_ENGINE_ABI_VERSION == TRIPI_ENGINE_ABI_V1_2, "abi version is v1.2");
+    CHECK(TRIPI_ENGINE_ABI_VERSION == TRIPI_ENGINE_ABI_V1_3, "abi version is v1.3");
     CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_V1_0, &actual) == 0 &&
           actual == TRIPI_ENGINE_ABI_VERSION, "abi check v1.0 compat must pass");
     CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_V1_1, &actual) == 0 &&
           actual == TRIPI_ENGINE_ABI_VERSION, "abi check v1.1 compat must pass");
+    CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_V1_2, &actual) == 0 &&
+          actual == TRIPI_ENGINE_ABI_VERSION, "abi check v1.2 compat must pass");
     CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_VERSION, &actual) == 0 &&
-          actual == TRIPI_ENGINE_ABI_VERSION, "abi check exact v1.2 match");
+          actual == TRIPI_ENGINE_ABI_VERSION, "abi check exact v1.3 match");
     CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_VERSION + (1u << 16), &actual) != 0 &&
           actual == TRIPI_ENGINE_ABI_VERSION, "abi check major mismatch must fail");
     CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_VERSION + 1u, &actual) != 0 &&
@@ -60,7 +62,7 @@ int main(void) {
     CHECK(gp.max_new == 128 && gp.top_k == 40, "gen_params defaults");
 
     {
-        uint8_t buf[128];
+        uint8_t buf[192];
         memset(buf, 0xA5, sizeof(buf));
         CHECK(tripi_abi_config_default_sized((TriPiAbiEngineConfig *)buf, sizeof(cfg) - 1u) != 0,
               "short config capacity rejected");
@@ -83,7 +85,8 @@ int main(void) {
 
         memset(buf, 0xA5, sizeof(buf));
         CHECK(tripi_abi_gen_options_default_sized((TriPiAbiGenOptions *)buf, 15u) != 0 &&
-              tripi_abi_gen_options_default_sized((TriPiAbiGenOptions *)buf, 24u) != 0,
+              tripi_abi_gen_options_default_sized((TriPiAbiGenOptions *)buf, 24u) != 0 &&
+              tripi_abi_gen_options_default_sized((TriPiAbiGenOptions *)buf, 96u) != 0,
               "bad gen_options capacities rejected");
         CHECK(guard_eq(buf, sizeof(buf), 0xA5), "bad gen_options capacity wrote 0 bytes");
         CHECK(tripi_abi_gen_options_default_sized((TriPiAbiGenOptions *)buf,
@@ -93,12 +96,30 @@ int main(void) {
                        sizeof(buf) - TRIPI_ABI_GEN_OPTIONS_HEADER_SIZE, 0xA5),
               "16B header gen_options preserved trailing guard bytes");
 
+        memset(buf, 0xA5, sizeof(buf));
+        CHECK(tripi_abi_gen_options_default_sized((TriPiAbiGenOptions *)buf,
+                                                  TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE) == 0,
+              "64B v1.1 gen_options capacity accepted");
+        CHECK(guard_eq(buf + TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE,
+                       sizeof(buf) - TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE, 0xA5),
+              "64B v1.1 gen_options preserved trailing guard bytes");
+
+        memset(buf, 0xA5, sizeof(buf));
+        CHECK(tripi_abi_gen_options_default_sized((TriPiAbiGenOptions *)buf, sizeof(buf)) == 0,
+              "oversized 192B gen_options capacity accepted");
+        CHECK(guard_eq(buf + TRIPI_ABI_GEN_OPTIONS_V1_3_SIZE,
+                       sizeof(buf) - TRIPI_ABI_GEN_OPTIONS_V1_3_SIZE, 0xA5),
+              "128B v1.3 gen_options preserved trailing guard bytes");
+
         TriPiAbiGenOptions opts;
         CHECK(tripi_abi_gen_options_default_sized(&opts, sizeof(opts)) == 0,
-              "full 64B gen_options initialized");
-        CHECK(opts.struct_size == TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE &&
+              "full 128B gen_options initialized");
+        CHECK(opts.struct_size == TRIPI_ABI_GEN_OPTIONS_V1_3_SIZE &&
               opts.abi_version == TRIPI_ENGINE_ABI_VERSION &&
-              opts.flags == TRIPI_ABI_GEN_OPT_FLAG_NONE, "full gen_options defaults");
+              opts.flags == TRIPI_ABI_GEN_OPT_FLAG_NONE &&
+              opts.min_p == 0.0f && opts.typical_p == 1.0f &&
+              opts.logprobs == 0u && opts.reserved_v1_3 == 0ULL,
+              "full v1.3 gen_options defaults");
     }
 
     /* 3. Invalid create/info/generate_ids_ex inputs fail cleanly */

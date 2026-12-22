@@ -6,6 +6,7 @@
 #ifndef TRIPI_REQ_OPTS_H
 #define TRIPI_REQ_OPTS_H
 
+#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -76,6 +77,58 @@ typedef struct {
     float   bias;
 } TriPiLogitBias;
 
+/* ---- E4 Extended Sampler & Exact Logprob Reporting Types ---- */
+
+/* Canonical strict total order shared by tripi_sampler.c and eng_extract_topk_from_logits():
+ * returns non-zero iff candidate (va, ia) ranks strictly WORSE than (vb, ib).
+ * Order: +Inf (id asc) > finite desc (id asc on ties, +0.0 == -0.0) > -Inf (id asc) > NaN (id asc). */
+static inline int tripi_sampler_cand_worse(float va, int32_t ia, float vb, int32_t ib) {
+    int na = isnan(va), nb = isnan(vb);
+    if (na != nb) return na;
+    if (na) return ia > ib;
+    return (va < vb) || (va == vb && ia > ib);
+}
+
+/* Optional allowed-token mask callback for E4/E5 constrained decoding.
+ * Return true iff token_id is permitted at the current step. */
+typedef bool (*TriPiSamplerAllowFn)(int32_t token_id, void *user);
+
+typedef struct {
+    int32_t token_id;
+    float   logprob;
+} TriPiLogprobAlt;
+
+/* Output of tripi_engine_sample_ex() and tripi_engine_sample_topk_ex(). */
+typedef struct {
+    int32_t         token_id;
+    float           logprob;      /* chosen-token log-softmax (unit-temp, post-mask/transform, pre-truncation) */
+    float           draw_prob;    /* actual post-truncation sampling draw probability (distinct from exp(logprob)) */
+    int32_t         n_top_logprobs;
+    TriPiLogprobAlt top_logprobs[TRIPI_REQ_OPTS_MAX_TOP_LOGPROBS];
+    bool            has_logprobs; /* true iff logprob & top_logprobs were computed */
+} TriPiSampleResult;
+
+typedef struct {
+    int32_t     token_id;
+    const char *utf8_bytes;       /* borrowed bytes valid during TriPiLogprobSink call */
+    size_t      utf8_len;
+    float       logprob;
+} TriPiLogprobAltInfo;
+
+typedef struct {
+    int32_t                    token_id;
+    const char                *utf8_bytes; /* borrowed bytes aligned with emitted UTF-8 stream */
+    size_t                     utf8_len;
+    float                      logprob;    /* unit-temp post-mask/transform pre-truncation log-softmax */
+    float                      draw_prob;  /* actual sampling draw probability (distinct from exp(logprob)) */
+    const TriPiLogprobAltInfo *top_alternatives;
+    int32_t                    n_top_alternatives;
+} TriPiTokenLogprob;
+
+/* Optional per-token logprob sink callback. Return non-zero to cancel generation.
+ * Legacy TriPiTokenCallback remains completely unchanged. */
+typedef int (*TriPiLogprobSink)(const TriPiTokenLogprob *entry, void *user);
+
 typedef struct {
     char  *adapter_digest; /* owned NUL-terminated adapter digest / canonical ID */
     float  scale;          /* finite adapter scale multiplier */
@@ -110,7 +163,7 @@ typedef struct TriPiReqOptions {
     TriPiLogitBias      *logit_biases;     /* owned [n_logit_biases], canonical sorted by token_id */
     size_t               n_logit_biases;
 
-    /* Logprobs controls (reserved for E4/P2; EXCLUDED from v2 ctx/prefix keys) */
+    /* Logprobs controls (E4/P2; EXCLUDED from v2 ctx/prefix keys) */
     bool                 logprobs;
     int32_t              top_logprobs;     /* 0..TRIPI_REQ_OPTS_MAX_TOP_LOGPROBS (requires logprobs) */
 
@@ -147,6 +200,10 @@ typedef struct TriPiReqOptions {
     int32_t              priority;             /* [-100, 100]; EXCLUDED from v2 keys */
     uint64_t             timeout_ms;           /* 0 = unset; EXCLUDED from v2 keys */
     uint32_t             choice_index;         /* X1 choice index; EXCLUDED from v2 keys */
+
+    /* Logprob delivery callback (E4 append-only; EXCLUDED from v2 ctx/prefix keys) */
+    TriPiLogprobSink     logprob_sink;         /* optional borrowed sink callback (requires logprobs) */
+    void                *logprob_sink_user;    /* optional opaque user context for logprob_sink */
 } TriPiReqOptions;
 
 /* Context/prefix identity inputs (decoupled from TriPiPrefixIdentity). */
@@ -214,6 +271,55 @@ int  tripi_req_opts_hash_prefix_key_v2(const TriPiEngineInfo *info,
                                        const int32_t *tokens,
                                        int32_t n_tokens,
                                        char out_hex[TRIPI_SHA256_HEX]);
+
+/* ---- E4 Extended Sampler API (implemented in csrc/tripi_sampler.c) ---- */
+
+/*
+ * Extended full-vocabulary sampler applying pre-ranking transforms in canonical order:
+ *   1. allowed-token mask (`allow_fn` if non-NULL; disallowed tokens forced to -INF)
+ *   2. repeat penalty over recent window (`penalty_window`, default 64 when 0)
+ *   3. logit bias (validated finite [-100, 100], <= 300 unique in-vocab IDs, canonical sorted)
+ *   4. presence penalty ([-2, 2]) and frequency penalty ([-2, 2]) over penalty window
+ *
+ * Logprob scoring policy (when `opts->logprobs == true`):
+ *   - Computes unit-temperature log-softmax AFTER allowed-token masking and logit transforms,
+ *     BEFORE stochastic truncation (top_k / min_p / typical_p / top_p), including for greedy.
+ *   - Keeps actual post-truncation draw probability distinct in `out_res->draw_prob`.
+ *
+ * Stochastic truncation order (when temperature > 1e-6f):
+ *   top_k (exact for any k including k > 256) -> min_p -> typical_p -> top_p -> SplitMix64 draw,
+ *   with exact renormalization between stages and exact nuclei beyond 256.
+ *
+ * Returns 0 on success, -1 on validation error, all-tokens-masked, or OOM (without mutating *rng_state).
+ */
+int tripi_engine_sample_ex(
+    const float *logits,
+    int vocab,
+    const TriPiGenParams *p,
+    const TriPiReqOptions *opts,
+    uint64_t *rng_state,
+    const int32_t *recent_ids,
+    int n_recent,
+    TriPiSamplerAllowFn allow_fn,
+    void *allow_user,
+    TriPiSampleResult *out_res
+);
+
+/*
+ * Extended pre-ranked descending top-k sampler supporting arbitrary n_top (including > 256),
+ * min_p, typical_p, top_p, and optional unit-temp log-softmax over the supplied candidate row.
+ * Returns 0 on success, -1 on validation error or OOM (without mutating *rng_state).
+ */
+int tripi_engine_sample_topk_ex(
+    const int32_t *top_ids,
+    const float *top_vals,
+    int n_top,
+    int vocab,
+    const TriPiGenParams *p,
+    const TriPiReqOptions *opts,
+    uint64_t *rng_state,
+    TriPiSampleResult *out_res
+);
 
 /* ---- Options-carrying generation entry points (implemented in tripi_generate.c) ---- */
 

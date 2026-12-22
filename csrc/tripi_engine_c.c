@@ -3980,19 +3980,14 @@ int tripi_engine_head_batch_argmax(TriPiEngine *eng, const float *h_rows, int M_
     return -1;
 }
 
-static inline int eng_cand_worse(float va, int32_t ia, float vb, int32_t ib) {
-    int na = isnan(va), nb = isnan(vb);
-    if (na != nb) return na;
-    if (na) return ia > ib;
-    return (va < vb) || (va == vb && ia > ib);
-}
-
+/* Reconciled strict total order shared with csrc/tripi_sampler.c via tripi_sampler_cand_worse():
+ * +Inf (id asc) > finite descending (id asc on exact tie, +0.0 == -0.0) > -Inf (id asc) > NaN (id asc). */
 static void eng_topk_sort_desc(int32_t *ids, float *vals, int n) {
     for (int i = 1; i < n; i++) {
         int32_t id = ids[i];
         float   v  = vals[i];
         int j = i - 1;
-        while (j >= 0 && eng_cand_worse(vals[j], ids[j], v, id)) {
+        while (j >= 0 && tripi_sampler_cand_worse(vals[j], ids[j], v, id)) {
             vals[j + 1] = vals[j];
             ids[j + 1]  = ids[j];
             j--;
@@ -4002,10 +3997,15 @@ static void eng_topk_sort_desc(int32_t *ids, float *vals, int n) {
     }
 }
 
-/* Extract exact top-k (sorted desc by (val, -id), NaN last) from a full FP32 logits row after
+/* Extract exact top-k (sorted desc by tripi_sampler_cand_worse) from a full FP32 logits row after
  * applying repeat_penalty on up to 64 unique recent_ids, matching tripi_engine_sample() bit-for-bit. */
 static void eng_extract_topk_from_logits(float *logits, int V, TriPiHeadTopkReq *req) {
-    if (req->repeat_penalty > 1.0001f && req->recent_ids && req->n_recent > 0) {
+    if (!req) return;
+    req->n_out = 0;
+    if (!logits || V <= 0 || !req->out_ids || !req->out_vals || req->top_k <= 0) return;
+
+    if (isfinite(req->repeat_penalty) && req->repeat_penalty > 1.0001f &&
+        req->recent_ids && req->n_recent > 0) {
         int start = (req->n_recent > 64) ? (req->n_recent - 64) : 0;
         int32_t seen[64];
         int n_seen = 0;
@@ -4016,8 +4016,11 @@ static void eng_extract_topk_from_logits(float *logits, int V, TriPiHeadTopkReq 
             for (int j = 0; j < n_seen; j++) { if (seen[j] == tid) { dup = true; break; } }
             if (dup) continue;
             seen[n_seen++] = tid;
-            logits[tid] = (logits[tid] > 0.0f) ? (logits[tid] / req->repeat_penalty)
-                                               : (logits[tid] * req->repeat_penalty);
+            float v = logits[tid];
+            if (!isnan(v)) {
+                logits[tid] = (v > 0.0f) ? (v / req->repeat_penalty)
+                                         : (v * req->repeat_penalty);
+            }
         }
     }
     int k_want = (req->top_k < V) ? req->top_k : V;
@@ -4029,9 +4032,9 @@ static void eng_extract_topk_from_logits(float *logits, int V, TriPiHeadTopkReq 
             req->out_vals[n_out] = val;
             n_out++;
             if (n_out == k_want) eng_topk_sort_desc(req->out_ids, req->out_vals, n_out);
-        } else if (eng_cand_worse(req->out_vals[k_want - 1], req->out_ids[k_want - 1], val, v)) {
+        } else if (tripi_sampler_cand_worse(req->out_vals[k_want - 1], req->out_ids[k_want - 1], val, v)) {
             int j = k_want - 1;
-            while (j > 0 && eng_cand_worse(req->out_vals[j - 1], req->out_ids[j - 1], val, v)) {
+            while (j > 0 && tripi_sampler_cand_worse(req->out_vals[j - 1], req->out_ids[j - 1], val, v)) {
                 req->out_vals[j] = req->out_vals[j - 1];
                 req->out_ids[j]  = req->out_ids[j - 1];
                 j--;

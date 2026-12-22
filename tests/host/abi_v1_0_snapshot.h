@@ -308,12 +308,46 @@ TRIPI_ABI_ASSERT_FIELD_MATCH(TriPiAbiGenStats, TriPiAbiV1_0_GenStats, decode_tps
 TRIPI_ABI_ASSERT_FIELD_MATCH(TriPiAbiGenStats, TriPiAbiV1_0_GenStats, ttft_ms);
 TRIPI_ABI_ASSERT_FIELD_MATCH(TriPiAbiGenStats, TriPiAbiV1_0_GenStats, finish_reason);
 
-/* v1.1 TriPiAbiGenOptions layout (zero padding on LP64 x86_64 and AArch64) */
-TRIPI_ABI_ASSERT_STRUCT(TriPiAbiGenOptions, 64u, 8u);
-TRIPI_ABI_ASSERT_FIELD(TriPiAbiGenOptions, struct_size,  0u,  4u);
-TRIPI_ABI_ASSERT_FIELD(TriPiAbiGenOptions, abi_version,  4u,  4u);
-TRIPI_ABI_ASSERT_FIELD(TriPiAbiGenOptions, flags,        8u,  8u);
-TRIPI_ABI_ASSERT_FIELD(TriPiAbiGenOptions, reserved,    16u, 48u);
+/* v1.1..v1.3 TriPiAbiGenOptions layout (zero padding on LP64 x86_64 and AArch64;
+ * frozen 16B header + 64B v1.1/v1.2 prefix preserved verbatim, v1.3 fields at 64..127) */
+TRIPI_ABI_ASSERT_STRUCT(TriPiAbiLogitBias, 8u, 4u);
+TRIPI_ABI_ASSERT_FIELD(TriPiAbiLogitBias, token_id,  0u, 4u);
+TRIPI_ABI_ASSERT_FIELD(TriPiAbiLogitBias, bias,      4u, 4u);
+
+TRIPI_ABI_ASSERT_STRUCT(TriPiAbiLogprobAlt, 24u, 8u);
+TRIPI_ABI_ASSERT_FIELD(TriPiAbiLogprobAlt, token_id,    0u, 4u);
+TRIPI_ABI_ASSERT_FIELD(TriPiAbiLogprobAlt, logprob,     4u, 4u);
+TRIPI_ABI_ASSERT_FIELD(TriPiAbiLogprobAlt, utf8_bytes,  8u, 8u);
+TRIPI_ABI_ASSERT_FIELD(TriPiAbiLogprobAlt, utf8_len,   16u, 8u);
+
+TRIPI_ABI_ASSERT_STRUCT(TriPiAbiTokenLogprob, 48u, 8u);
+TRIPI_ABI_ASSERT_FIELD(TriPiAbiTokenLogprob, struct_size,        0u, 4u);
+TRIPI_ABI_ASSERT_FIELD(TriPiAbiTokenLogprob, token_id,           4u, 4u);
+TRIPI_ABI_ASSERT_FIELD(TriPiAbiTokenLogprob, utf8_bytes,         8u, 8u);
+TRIPI_ABI_ASSERT_FIELD(TriPiAbiTokenLogprob, utf8_len,          16u, 8u);
+TRIPI_ABI_ASSERT_FIELD(TriPiAbiTokenLogprob, logprob,           24u, 4u);
+TRIPI_ABI_ASSERT_FIELD(TriPiAbiTokenLogprob, draw_prob,         28u, 4u);
+TRIPI_ABI_ASSERT_FIELD(TriPiAbiTokenLogprob, top_alternatives,  32u, 8u);
+TRIPI_ABI_ASSERT_FIELD(TriPiAbiTokenLogprob, n_top_alternatives, 40u, 4u);
+TRIPI_ABI_ASSERT_FIELD(TriPiAbiTokenLogprob, reserved,          44u, 4u);
+
+TRIPI_ABI_ASSERT_STRUCT(TriPiAbiGenOptions, 128u, 8u);
+TRIPI_ABI_ASSERT_FIELD(TriPiAbiGenOptions, struct_size,        0u,  4u);
+TRIPI_ABI_ASSERT_FIELD(TriPiAbiGenOptions, abi_version,        4u,  4u);
+TRIPI_ABI_ASSERT_FIELD(TriPiAbiGenOptions, flags,              8u,  8u);
+TRIPI_ABI_ASSERT_FIELD(TriPiAbiGenOptions, reserved,          16u, 48u);
+TRIPI_ABI_ASSERT_FIELD(TriPiAbiGenOptions, min_p,             64u,  4u);
+TRIPI_ABI_ASSERT_FIELD(TriPiAbiGenOptions, typical_p,         68u,  4u);
+TRIPI_ABI_ASSERT_FIELD(TriPiAbiGenOptions, presence_penalty,  72u,  4u);
+TRIPI_ABI_ASSERT_FIELD(TriPiAbiGenOptions, frequency_penalty, 76u,  4u);
+TRIPI_ABI_ASSERT_FIELD(TriPiAbiGenOptions, penalty_window,    80u,  4u);
+TRIPI_ABI_ASSERT_FIELD(TriPiAbiGenOptions, top_logprobs,      84u,  4u);
+TRIPI_ABI_ASSERT_FIELD(TriPiAbiGenOptions, logprobs,          88u,  4u);
+TRIPI_ABI_ASSERT_FIELD(TriPiAbiGenOptions, n_logit_biases,    92u,  4u);
+TRIPI_ABI_ASSERT_FIELD(TriPiAbiGenOptions, logit_biases,      96u,  8u);
+TRIPI_ABI_ASSERT_FIELD(TriPiAbiGenOptions, logprob_cb,       104u,  8u);
+TRIPI_ABI_ASSERT_FIELD(TriPiAbiGenOptions, logprob_user,     112u,  8u);
+TRIPI_ABI_ASSERT_FIELD(TriPiAbiGenOptions, reserved_v1_3,    120u,  8u);
 #endif /* TRIPI_ENGINE_ABI_H */
 
 /* ---- Frozen legacy engine structs (tripi_engine_c.h) ---- */

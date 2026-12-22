@@ -23,12 +23,13 @@ extern "C" {
 #endif
 
 #define TRIPI_ENGINE_ABI_MAJOR   1u
-#define TRIPI_ENGINE_ABI_MINOR   2u
+#define TRIPI_ENGINE_ABI_MINOR   3u
 #define TRIPI_ENGINE_ABI_MAKE_VERSION(maj, min) ((((uint32_t)(maj)) << 16) | ((uint32_t)(min)))
 #define TRIPI_ENGINE_ABI_VERSION TRIPI_ENGINE_ABI_MAKE_VERSION(TRIPI_ENGINE_ABI_MAJOR, TRIPI_ENGINE_ABI_MINOR)
 #define TRIPI_ENGINE_ABI_V1_0    TRIPI_ENGINE_ABI_MAKE_VERSION(1u, 0u)
 #define TRIPI_ENGINE_ABI_V1_1    TRIPI_ENGINE_ABI_MAKE_VERSION(1u, 1u)
 #define TRIPI_ENGINE_ABI_V1_2    TRIPI_ENGINE_ABI_MAKE_VERSION(1u, 2u)
+#define TRIPI_ENGINE_ABI_V1_3    TRIPI_ENGINE_ABI_MAKE_VERSION(1u, 3u)
 
 /* Signed policy values matching TriPiPolicy (-1=auto, 0=off, 1=on). */
 enum {
@@ -117,11 +118,15 @@ typedef struct {
 /*
  * Versioned, size-stamped request options for tripi_abi_engine_generate_ids_ex() (ABI v1.1+).
  *
- * Recognized struct_size milestones in ABI v1.1:
+ * Recognized struct_size milestones:
  *   - TRIPI_ABI_GEN_OPTIONS_HEADER_SIZE (16 bytes): header-only prefix
  *     { struct_size, abi_version, flags }; omitted trailing fields take defaults.
- *   - TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE (64 bytes, == sizeof(TriPiAbiGenOptions)):
- *     full ABI v1.1 layout including zero-checked reserved fields.
+ *   - TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE (64 bytes): ABI v1.1/v1.2 layout including
+ *     zero-checked reserved[6]; v1.3 trailing fields take defaults.
+ *   - TRIPI_ABI_GEN_OPTIONS_V1_3_SIZE (128 bytes, == sizeof(TriPiAbiGenOptions)):
+ *     full ABI v1.3 layout adding E4 sampler controls (min_p, typical_p,
+ *     presence_penalty, frequency_penalty, penalty_window, logit_biases) and
+ *     exact log-probability reporting (logprobs, top_logprobs, logprob_cb).
  *
  * Unknown sizes, unsupported abi_version values, unknown flag bits, or non-zero
  * reserved entries are rejected cleanly with an error. Passing opts == NULL
@@ -129,16 +134,62 @@ typedef struct {
  */
 #define TRIPI_ABI_GEN_OPTIONS_HEADER_SIZE  16u
 #define TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE    64u
+#define TRIPI_ABI_GEN_OPTIONS_V1_3_SIZE    128u
 
 enum {
     TRIPI_ABI_GEN_OPT_FLAG_NONE = 0ULL,
 };
 
+/* ABI v1.3 logit bias entry (8 bytes, align 4, zero padding). */
 typedef struct {
-    uint32_t struct_size;          /* TRIPI_ABI_GEN_OPTIONS_HEADER_SIZE or sizeof(TriPiAbiGenOptions) */
-    uint32_t abi_version;          /* caller ABI version (TRIPI_ENGINE_ABI_VERSION) */
-    uint64_t flags;                /* bitmask of TRIPI_ABI_GEN_OPT_FLAG_* (must be 0 in v1.1) */
-    uint64_t reserved[6];          /* must be zero in v1.1; reserved for E2/E4/E5 extensions */
+    int32_t token_id;              /* in-vocabulary token ID [0, vocab) */
+    float   bias;                  /* finite additive bias in [-100.0, 100.0] */
+} TriPiAbiLogitBias;
+
+/* ABI v1.3 top-alternative logprob entry (24 bytes on LP64, align 8, zero padding). */
+typedef struct {
+    int32_t     token_id;
+    float       logprob;           /* unit-temp post-mask/transform pre-truncation log-softmax */
+    const char *utf8_bytes;        /* borrowed piece bytes valid during callback invocation */
+    size_t      utf8_len;
+} TriPiAbiLogprobAlt;
+
+/* ABI v1.3 per-token logprob event delivered to TriPiAbiLogprobCallback (48 bytes on LP64). */
+typedef struct {
+    uint32_t                  struct_size;        /* sizeof(TriPiAbiTokenLogprob) */
+    int32_t                   token_id;
+    const char               *utf8_bytes;         /* borrowed piece bytes valid during callback */
+    size_t                    utf8_len;
+    float                     logprob;            /* chosen-token logprob (unit-temp, pre-truncation) */
+    float                     draw_prob;          /* actual sampling draw prob (distinct from exp(logprob)) */
+    const TriPiAbiLogprobAlt *top_alternatives;   /* [n_top_alternatives], desc by (logprob, -token_id) */
+    int32_t                   n_top_alternatives;
+    uint32_t                  reserved;           /* always 0 in v1.3 */
+} TriPiAbiTokenLogprob;
+
+/* Optional per-token logprob callback (ABI v1.3+). Return non-zero to cancel generation. */
+typedef int (*TriPiAbiLogprobCallback)(const TriPiAbiTokenLogprob *entry, void *user);
+
+typedef struct {
+    /* Header milestone (16 bytes, offsets 0..15) */
+    uint32_t                 struct_size;       /* 16, 64, or 128 (sizeof(TriPiAbiGenOptions)) */
+    uint32_t                 abi_version;       /* caller ABI version (TRIPI_ENGINE_ABI_VERSION) */
+    uint64_t                 flags;             /* bitmask of TRIPI_ABI_GEN_OPT_FLAG_* (must be 0) */
+    /* ABI v1.1/v1.2 frozen prefix (48 bytes, offsets 16..63; total 64 bytes) */
+    uint64_t                 reserved[6];       /* must be zero in v1.1..v1.3 */
+    /* ABI v1.3 E4 sampler & logprob extensions (64 bytes, offsets 64..127; total 128 bytes) */
+    float                    min_p;             /* 0.0 = off, valid [0.0, 1.0] */
+    float                    typical_p;         /* 0.0 or 1.0 = off, valid [0.0, 1.0] */
+    float                    presence_penalty;  /* 0.0 = off, valid [-2.0, 2.0] */
+    float                    frequency_penalty; /* 0.0 = off, valid [-2.0, 2.0] */
+    int32_t                  penalty_window;    /* 0 = default (64), valid [0, 131072] */
+    int32_t                  top_logprobs;      /* 0..20 (requires logprobs == 1) */
+    uint32_t                 logprobs;          /* 0 = off, 1 = on */
+    uint32_t                 n_logit_biases;    /* 0..300 unique in-vocab entries */
+    const TriPiAbiLogitBias *logit_biases;      /* borrowed array [n_logit_biases] */
+    TriPiAbiLogprobCallback  logprob_cb;        /* optional per-token logprob callback */
+    void                    *logprob_user;      /* optional opaque user pointer for logprob_cb */
+    uint64_t                 reserved_v1_3;     /* must be zero in v1.3 */
 } TriPiAbiGenOptions;
 
 /* ABI version & library identity */

@@ -22,6 +22,14 @@
  * High-Level Generation (Plain, Qwen4 Native MTP / Hybrid PLD+MTP, MoE PLD, Eagle3)
  * ============================================================================ */
 typedef struct {
+    int32_t            token_id;
+    char               raw_bytes[64];
+    size_t             raw_len;
+    TriPiSampleResult  sres;
+    TriPiStreamDecoder sdec_before;
+} PendingLpToken;
+
+typedef struct {
     TriPiStreamDecoder  local_sdec;
     TriPiStreamDecoder *sdec;
     TriPiStopMatcher    local_stop_matcher;
@@ -38,6 +46,10 @@ typedef struct {
     int                 tool_closes;
     char                tool_carry[16];
     size_t              tool_carry_len;
+    /* Deferred logprob queue for exact alignment across multi-token UTF-8 buffering & stop stripping */
+    PendingLpToken     *pending_lp;
+    int                 pending_lp_cnt;
+    int                 pending_lp_cap;
     /* Per-token inter-token latency capture (ms) */
     double              last_tok_t;
     double             *itl_ms;
@@ -63,38 +75,264 @@ static int cmp_double_asc(const void *a, const void *b) {
     return (da < db) ? -1 : ((da > db) ? 1 : 0);
 }
 
-static bool emit_token(EmitCtx *ec, const TriPiTokenizer *tok, int32_t tid) {
+/* Extract exact raw byte delta contributed by a single token across streaming UTF-8 buffering. */
+static void gen_decode_piece_delta(
+    const TriPiStreamDecoder *sdec_before,
+    const TriPiStreamDecoder *sdec_after,
+    const char *emitted_piece,
+    size_t emitted_len,
+    int32_t tid,
+    char *out_buf,
+    size_t out_cap,
+    size_t *out_len
+) {
+    if (out_len) *out_len = 0u;
+    if (!out_buf || out_cap == 0u) return;
+    out_buf[0] = '\0';
+
+    char combined[1056];
+    size_t comb_len = 0u;
+    if (emitted_piece && emitted_len > 0u) {
+        size_t cp = (emitted_len < sizeof(combined) - 1u) ? emitted_len : (sizeof(combined) - 1u);
+        memcpy(combined, emitted_piece, cp);
+        comb_len = cp;
+    }
+    if (sdec_after && sdec_after->pending_len > 0) {
+        size_t plen = (size_t)sdec_after->pending_len;
+        if (plen > sizeof(sdec_after->pending)) plen = sizeof(sdec_after->pending);
+        if (comb_len + plen < sizeof(combined)) {
+            memcpy(combined + comb_len, sdec_after->pending, plen);
+            comb_len += plen;
+        }
+    }
+
+    size_t before_len = (sdec_before && sdec_before->pending_len > 0)
+                      ? (size_t)sdec_before->pending_len : 0u;
+    if (before_len > sizeof(sdec_before->pending)) before_len = sizeof(sdec_before->pending);
+
+    const char *src = combined;
+    size_t slen = comb_len;
+    char fallback[256];
+
+    if (before_len > 0u) {
+        if (comb_len >= before_len && memcmp(combined, sdec_before->pending, before_len) == 0) {
+            src  = combined + before_len;
+            slen = comb_len - before_len;
+        } else if (sdec_before->tok) {
+            /* Invalid continuation flushed old pending bytes as U+FFFD: decode tid standalone */
+            TriPiStreamDecoder tmp;
+            tripi_sdec_init(&tmp, sdec_before->tok, false);
+            tmp.first_emitted = true;
+            size_t fn = tripi_sdec_push(&tmp, tid, fallback, sizeof(fallback));
+            if (tmp.pending_len > 0 && fn + (size_t)tmp.pending_len < sizeof(fallback)) {
+                memcpy(fallback + fn, tmp.pending, (size_t)tmp.pending_len);
+                fn += (size_t)tmp.pending_len;
+            }
+            src  = fallback;
+            slen = fn;
+        }
+    }
+
+    size_t copy_n = (slen < out_cap - 1u) ? slen : (out_cap - 1u);
+    if (copy_n > 0u) memcpy(out_buf, src, copy_n);
+    out_buf[copy_n] = '\0';
+    if (out_len) *out_len = copy_n;
+}
+
+static bool gen_deliver_one_logprob(
+    EmitCtx *ec,
+    const TriPiStreamDecoder *sdec_before,
+    int32_t tid,
+    const char *raw_bytes,
+    size_t raw_len,
+    const TriPiSampleResult *sres
+) {
+    if (!ec || !ec->opts || !ec->opts->logprobs || !ec->opts->logprob_sink ||
+        !sres || !sres->has_logprobs) {
+        return false;
+    }
+
+    TriPiLogprobAltInfo alt_info[TRIPI_REQ_OPTS_MAX_TOP_LOGPROBS];
+    char alt_bufs[TRIPI_REQ_OPTS_MAX_TOP_LOGPROBS][128];
+    int32_t n_alt = sres->n_top_logprobs;
+    if (n_alt < 0) n_alt = 0;
+    if (n_alt > TRIPI_REQ_OPTS_MAX_TOP_LOGPROBS) n_alt = TRIPI_REQ_OPTS_MAX_TOP_LOGPROBS;
+
+    for (int32_t k = 0; k < n_alt; k++) {
+        int32_t atid = sres->top_logprobs[k].token_id;
+        alt_info[k].token_id = atid;
+        alt_info[k].logprob  = sres->top_logprobs[k].logprob;
+        alt_bufs[k][0]       = '\0';
+        size_t alen          = 0u;
+        if (atid == tid && raw_bytes) {
+            size_t cn = (raw_len < sizeof(alt_bufs[k]) - 1u) ? raw_len : (sizeof(alt_bufs[k]) - 1u);
+            if (cn > 0u) memcpy(alt_bufs[k], raw_bytes, cn);
+            alt_bufs[k][cn] = '\0';
+            alen = cn;
+        } else if (sdec_before && sdec_before->tok) {
+            TriPiStreamDecoder alt_sdec = *sdec_before;
+            alt_sdec.skip_special = false;
+            char apiece[256];
+            size_t aplen = tripi_sdec_push(&alt_sdec, atid, apiece, sizeof(apiece));
+            gen_decode_piece_delta(sdec_before, &alt_sdec, apiece, aplen, atid,
+                                   alt_bufs[k], sizeof(alt_bufs[k]), &alen);
+        }
+        alt_info[k].utf8_bytes = alt_bufs[k];
+        alt_info[k].utf8_len   = alen;
+    }
+
+    TriPiTokenLogprob entry;
+    memset(&entry, 0, sizeof(entry));
+    entry.token_id           = tid;
+    entry.utf8_bytes         = raw_bytes ? raw_bytes : "";
+    entry.utf8_len           = raw_len;
+    entry.logprob            = sres->logprob;
+    entry.draw_prob          = sres->draw_prob;
+    entry.top_alternatives   = (n_alt > 0) ? alt_info : NULL;
+    entry.n_top_alternatives = n_alt;
+
+    if (ec->opts->logprob_sink(&entry, ec->opts->logprob_sink_user) != 0) {
+        ec->cancelled = true;
+        return true;
+    }
+    return false;
+}
+
+static int gen_push_pending_lp(
+    EmitCtx *ec,
+    const TriPiStreamDecoder *sdec_before,
+    int32_t tid,
+    const char *raw_bytes,
+    size_t raw_len,
+    const TriPiSampleResult *sres
+) {
+    if (ec->pending_lp_cnt >= ec->pending_lp_cap) {
+        int ncap = (ec->pending_lp_cap > 0) ? (ec->pending_lp_cap * 2) : 8;
+        PendingLpToken *nb = (PendingLpToken *)realloc(
+            ec->pending_lp, (size_t)ncap * sizeof(PendingLpToken));
+        if (!nb) return -1;
+        ec->pending_lp     = nb;
+        ec->pending_lp_cap = ncap;
+    }
+    PendingLpToken *slot = &ec->pending_lp[ec->pending_lp_cnt++];
+    memset(slot, 0, sizeof(*slot));
+    slot->token_id = tid;
+    size_t cn = (raw_len < sizeof(slot->raw_bytes) - 1u) ? raw_len : (sizeof(slot->raw_bytes) - 1u);
+    if (cn > 0u && raw_bytes) memcpy(slot->raw_bytes, raw_bytes, cn);
+    slot->raw_bytes[cn] = '\0';
+    slot->raw_len       = cn;
+    slot->sres          = *sres;
+    if (sdec_before) slot->sdec_before = *sdec_before;
+    return 0;
+}
+
+static bool gen_flush_pending_lp(EmitCtx *ec) {
+    if (!ec || ec->pending_lp_cnt <= 0) return false;
+    bool cancelled = false;
+    for (int i = 0; i < ec->pending_lp_cnt; i++) {
+        PendingLpToken *p = &ec->pending_lp[i];
+        if (gen_deliver_one_logprob(ec, &p->sdec_before, p->token_id,
+                                    p->raw_bytes, p->raw_len, &p->sres)) {
+            cancelled = true;
+            break;
+        }
+    }
+    ec->pending_lp_cnt = 0;
+    return cancelled;
+}
+
+static void gen_clear_pending_lp(EmitCtx *ec) {
+    if (ec) ec->pending_lp_cnt = 0;
+}
+
+static void gen_free_pending_lp(EmitCtx *ec) {
+    if (!ec) return;
+    free(ec->pending_lp);
+    ec->pending_lp     = NULL;
+    ec->pending_lp_cnt = 0;
+    ec->pending_lp_cap = 0;
+}
+
+static bool emit_token_ex(EmitCtx *ec, const TriPiTokenizer *tok, int32_t tid,
+                          const TriPiSampleResult *sres_opt) {
     double now_t = tripi_eng_now_sec();
     if (ec->last_tok_t > 0.0 && ec->itl_ms && ec->itl_cnt < ec->itl_cap) {
         ec->itl_ms[ec->itl_cnt++] = (now_t - ec->last_tok_t) * 1e3;
     }
     ec->last_tok_t = now_t;
     if (tripi_tok_is_eos(tok, tid)) return true;
+
+    const bool want_sink = (ec->opts && ec->opts->logprobs && ec->opts->logprob_sink &&
+                            sres_opt && sres_opt->has_logprobs);
+    TriPiStreamDecoder sdec_before;
+    if (want_sink && ec->sdec) {
+        sdec_before = *ec->sdec;
+    } else {
+        memset(&sdec_before, 0, sizeof(sdec_before));
+    }
+
     char piece[1024];
     size_t plen = 0;
     TriPiStopDecStatus ds = tripi_stop_decode_token(ec->sdec, ec->stop_matcher, tid,
                                                     piece, sizeof(piece), &plen);
     if (ds == TRIPI_STOP_DEC_ERR) {
+        gen_clear_pending_lp(ec);
         ec->stop_err = true;
         return true;
     }
     if (ds == TRIPI_STOP_DEC_MATCH) {
+        /* Stop stripping: discard this token AND any buffered partial UTF-8 tokens that completed into it. */
+        gen_clear_pending_lp(ec);
         ec->stopped_by_str = true;
         return true;
     }
-    if (plen > 0) {
-        if (ec->cb && ec->cb(tid, piece, plen, ec->cb_user) != 0) {
-            ec->cancelled = true;
+
+    char raw_bytes[1024];
+    size_t raw_len = 0u;
+    if (want_sink) {
+        gen_decode_piece_delta(&sdec_before, ec->sdec, piece, plen, tid,
+                               raw_bytes, sizeof(raw_bytes), &raw_len);
+    }
+
+    if (plen == 0) {
+        if (want_sink) {
+            if (ec->sdec && ec->sdec->pending_len > 0) {
+                if (gen_push_pending_lp(ec, &sdec_before, tid, raw_bytes, raw_len, sres_opt) != 0) {
+                    ec->stop_err = true;
+                    return true;
+                }
+            } else {
+                if (gen_flush_pending_lp(ec)) return true;
+                if (gen_deliver_one_logprob(ec, &sdec_before, tid, raw_bytes, raw_len, sres_opt)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    if (ec->cb && ec->cb(tid, piece, plen, ec->cb_user) != 0) {
+        gen_clear_pending_lp(ec);
+        ec->cancelled = true;
+        return true;
+    }
+    if (want_sink) {
+        if (gen_flush_pending_lp(ec)) return true;
+        if (gen_deliver_one_logprob(ec, &sdec_before, tid, raw_bytes, raw_len, sres_opt)) {
             return true;
         }
-        if (ec->params && ec->params->stop_after_tool_calls > 0) {
-            ec->tool_closes += tripi_tool_close_count(ec->tool_carry, &ec->tool_carry_len, piece, plen);
-            if (ec->tool_closes >= ec->params->stop_after_tool_calls) {
-                return true;
-            }
+    }
+    if (ec->params && ec->params->stop_after_tool_calls > 0) {
+        ec->tool_closes += tripi_tool_close_count(ec->tool_carry, &ec->tool_carry_len, piece, plen);
+        if (ec->tool_closes >= ec->params->stop_after_tool_calls) {
+            return true;
         }
     }
     return false;
+}
+
+static bool emit_token(EmitCtx *ec, const TriPiTokenizer *tok, int32_t tid) {
+    return emit_token_ex(ec, tok, tid, NULL);
 }
 
 static bool emit_spec_accepted(
@@ -339,8 +577,36 @@ static bool gen_opts_has_ext_inline(const TriPiReqOptions *opts) {
            opts->xtc_probability > 0.0f ||
            opts->mirostat_mode != 0 ||
            opts->n_logit_biases > 0u ||
-           opts->logprobs || opts->top_logprobs > 0 ||
+           opts->logprobs || opts->top_logprobs > 0 || opts->logprob_sink != NULL ||
            opts->constraint_kind != TRIPI_CONSTRAINT_NONE;
+}
+
+static bool gen_opts_use_sample_ex(const TriPiReqOptions *opts) {
+    if (!opts) return false;
+    return opts->min_p > 0.0f ||
+           (opts->typical_p > 0.0f && opts->typical_p < 1.0f) ||
+           opts->presence_penalty != 0.0f ||
+           opts->frequency_penalty != 0.0f ||
+           opts->penalty_window > 0 ||
+           opts->n_logit_biases > 0u ||
+           opts->logprobs || opts->top_logprobs > 0 ||
+           opts->logprob_sink != NULL;
+}
+
+/* Exact RFC-3629 UTF-8 8-state FSM allow-mask hook for PixelLM 257-way logits (E4/E5 hook). */
+static bool gen_pixel_utf8_allow_fn(int32_t c, void *user) {
+    int state = *(const int *)user;
+    if (state < 0 || state >= 8 || c < 0 || c >= 257) return false;
+    if (state == 0) {
+        if (c < 0x80 || c == TRIPI_PIXEL_EOS_ID) return true;
+        return (c >= 0xC2 && c < 0xF5);
+    }
+    if (state == 1 || state == 2 || state == 3) return (c >= 0x80 && c < 0xC0);
+    if (state == 4) return (c >= 0xA0 && c < 0xC0);
+    if (state == 5) return (c >= 0x80 && c < 0xA0);
+    if (state == 6) return (c >= 0x90 && c < 0xC0);
+    if (state == 7) return (c >= 0x80 && c < 0x90);
+    return false;
 }
 
 static TriPiHeadRoute gen_decide_head(const TriPiFamilyPhaseCaps *caps,
@@ -395,32 +661,30 @@ static int gen_sample_logits_buf_checked(TriPiEngine *eng,
                                          int n_out,
                                          bool is_pixel_257,
                                          int pixel_utf8_state,
-                                         int32_t *out_tok) {
+                                         int32_t *out_tok,
+                                         TriPiSampleResult *out_sres_opt) {
     if (out_tok) *out_tok = -1;
+    if (out_sres_opt) memset(out_sres_opt, 0, sizeof(*out_sres_opt));
     if (!eng || !logits_ptr || vocab <= 0 || !p || !out_tok) return TRIPI_OPS_ERR_INVAL;
 
-    bool applied_repeat = false;
-    bool need_apply = tripi_head_opts_need_pre_rank_apply
-                    ? tripi_head_opts_need_pre_rank_apply(p, opts, NULL)
-                    : false;
-    if (need_apply && tripi_head_apply_pre_rank_transforms) {
-        if (eng->info.family == TRIPI_FAMILY_GEMMA4 && logits_ptr == eng->logits_buf) {
-            gen_g4_inval_cache(eng, TRIPI_G4_INVAL_MUTATED);
-        }
-        int trc = tripi_head_apply_pre_rank_transforms(logits_ptr, vocab, p, opts,
-                                                       out, n_out, NULL, NULL, &applied_repeat);
-        if (trc != 0) {
+    if (gen_opts_use_sample_ex(opts)) {
+        TriPiSampleResult sres;
+        int ustate = pixel_utf8_state;
+        TriPiSamplerAllowFn allow_fn = is_pixel_257 ? gen_pixel_utf8_allow_fn : NULL;
+        void *allow_user             = is_pixel_257 ? (void *)&ustate : NULL;
+        int src = tripi_engine_sample_ex(logits_ptr, vocab, p, opts, rng,
+                                         out, n_out, allow_fn, allow_user, &sres);
+        if (src != 0 || sres.token_id < 0 || sres.token_id >= vocab) {
             eng->last_error = TRIPI_OPS_ERR_BACKEND;
             return TRIPI_OPS_ERR_BACKEND;
         }
-        if (is_pixel_257 && tripi_pixel_apply_utf8_mask_257) {
-            tripi_pixel_apply_utf8_mask_257(logits_ptr, pixel_utf8_state);
-        }
+        *out_tok = sres.token_id;
+        if (out_sres_opt) *out_sres_opt = sres;
+        return 0;
     }
 
-    TriPiGenParams eff_p = *p;
-    if (applied_repeat) eff_p.repeat_penalty = 1.0f;
-    int32_t tok = tripi_engine_sample(logits_ptr, vocab, &eff_p, rng, out, n_out);
+    /* NULL / empty sampling options: preserve 100% A4-identical legacy tripi_engine_sample() path */
+    int32_t tok = tripi_engine_sample(logits_ptr, vocab, p, rng, out, n_out);
     if (tok < 0 || tok >= vocab) {
         eng->last_error = TRIPI_OPS_ERR_BACKEND;
         return TRIPI_OPS_ERR_BACKEND;
@@ -438,8 +702,10 @@ static int sample_from_h_ex(TriPiEngine *eng,
                             uint64_t *rng,
                             const int32_t *out,
                             int n_out,
-                            int32_t *out_tok) {
+                            int32_t *out_tok,
+                            TriPiSampleResult *out_sres_opt) {
     if (out_tok) *out_tok = -1;
+    if (out_sres_opt) memset(out_sres_opt, 0, sizeof(*out_sres_opt));
     if (!eng || !p || !dec || !out_tok) return TRIPI_OPS_ERR_INVAL;
     if (dec->route == TRIPI_HEAD_ROUTE_REJECT) {
         eng->last_error = TRIPI_OPS_ERR_UNSUPPORTED;
@@ -463,7 +729,8 @@ static int sample_from_h_ex(TriPiEngine *eng,
         return lrc;
     }
     return gen_sample_logits_buf_checked(eng, eng->logits_buf, eng->info.vocab,
-                                         p, opts, rng, out, n_out, false, 0, out_tok);
+                                         p, opts, rng, out, n_out, false, 0,
+                                         out_tok, out_sres_opt);
 }
 
 typedef struct {
@@ -598,6 +865,10 @@ static int generate_flung_request(
     char tail_buf[64];
     size_t fl = tripi_sdec_finish(ec.sdec, tail_buf, sizeof(tail_buf));
     if (fl > 0 && cb && !ec.cancelled && rc == 0) cb(-1, tail_buf, fl, cb_user);
+    if (fl > 0 && !ec.stopped_by_str && !ec.cancelled && !ec.stop_err && rc == 0) {
+        (void)gen_flush_pending_lp(&ec);
+    }
+    gen_free_pending_lp(&ec);
 
     if (out_ids_opt) {
         int32_t *copy = (int32_t *)malloc((size_t)(br.n_out > 0 ? br.n_out : 1) * sizeof(int32_t));
@@ -638,16 +909,20 @@ typedef struct {
     bool                  stopped;
 } PixelEmitBridge;
 
-static int pixel_on_byte_bridge(uint8_t byte_val, void *user) {
+static int pixel_on_byte_bridge_ex(uint8_t byte_val, const TriPiSampleResult *sres_opt, void *user) {
     PixelEmitBridge *br = (PixelEmitBridge *)user;
     if (!br || br->stopped || br->n_out >= br->max_out) return 1;
     int32_t tok_id = (int32_t)byte_val;
     br->out[br->n_out++] = tok_id;
-    if (emit_token(br->ec, br->tok, tok_id)) {
+    if (emit_token_ex(br->ec, br->tok, tok_id, sres_opt)) {
         br->stopped = true;
         return 1;
     }
     return 0;
+}
+
+static int pixel_on_byte_bridge(uint8_t byte_val, void *user) {
+    return pixel_on_byte_bridge_ex(byte_val, NULL, user);
 }
 
 static int generate_pixellm_request(
@@ -815,9 +1090,10 @@ static int generate_pixellm_request(
                 (void)tripi_pixel_state_query_257(eng->pixel_state, NULL, &ustate);
             }
             int32_t cid = -1;
+            TriPiSampleResult px_sres;
             int src = gen_sample_logits_buf_checked(eng, lbuf, TRIPI_PIXEL_VOCAB_SIZE,
                                                     gp, opts, &rng, br.out, br.n_out,
-                                                    true, ustate, &cid);
+                                                    true, ustate, &cid, &px_sres);
             if (src != 0) {
                 rc = src;
                 break;
@@ -841,7 +1117,7 @@ static int generate_pixellm_request(
                 eng->last_error = rc;
                 break;
             }
-            if (pixel_on_byte_bridge((uint8_t)cid, &br) != 0) {
+            if (pixel_on_byte_bridge_ex((uint8_t)cid, &px_sres, &br) != 0) {
                 break;
             }
         }
@@ -863,6 +1139,10 @@ static int generate_pixellm_request(
     char tail_buf[64];
     size_t fl = tripi_sdec_finish(ec.sdec, tail_buf, sizeof(tail_buf));
     if (fl > 0 && cb && !ec.cancelled && rc == 0) cb(-1, tail_buf, fl, cb_user);
+    if (fl > 0 && !ec.stopped_by_str && !ec.cancelled && !ec.stop_err && rc == 0) {
+        (void)gen_flush_pending_lp(&ec);
+    }
+    gen_free_pending_lp(&ec);
 
     if (out_ids_opt && rc == 0) {
         int32_t *copy = (int32_t *)malloc((size_t)(br.n_out > 0 ? br.n_out : 1) * sizeof(int32_t));
@@ -1254,6 +1534,8 @@ static int generate_embeds_handoff_impl(
 
     double t_pf0 = tripi_eng_now_sec();
     int32_t cur = -1;
+    TriPiSampleResult pf_sres;
+    memset(&pf_sres, 0, sizeof(pf_sres));
     int pos = g4_kv_active ? (resume_pos + n_prompt) : n_prompt;
     int gen_rc = 0;
     int dr_pos_off = 0;
@@ -1516,7 +1798,15 @@ static int generate_embeds_handoff_impl(
                     eng->last_error = gen_rc;
                 }
                 if (gen_rc == 0) {
-                    cur = tripi_engine_sample_topk(tk.out_ids, tk.out_vals, tk.n_out, eng->info.vocab, &gp, &rng);
+                    if (gen_opts_use_sample_ex(opts)) {
+                        gen_rc = tripi_engine_sample_topk_ex(tk.out_ids, tk.out_vals, tk.n_out,
+                                                             eng->info.vocab, &gp, opts, &rng, &pf_sres);
+                        if (gen_rc == 0) cur = pf_sres.token_id;
+                        else eng->last_error = TRIPI_OPS_ERR_BACKEND;
+                    } else {
+                        cur = tripi_engine_sample_topk(tk.out_ids, tk.out_vals, tk.n_out,
+                                                       eng->info.vocab, &gp, &rng);
+                    }
                 }
             } else {
                 /* Direct full-logits Gemma-4 prefill: NEVER reads unwritten eng->h_buf */
@@ -1550,7 +1840,8 @@ static int generate_embeds_handoff_impl(
                         eng->last_error = gen_rc;
                     } else {
                         gen_rc = gen_sample_logits_buf_checked(eng, eng->logits_buf, eng->info.vocab,
-                                                               &gp, opts, &rng, out, n_out, false, 0, &cur);
+                                                               &gp, opts, &rng, out, n_out, false, 0,
+                                                               &cur, &pf_sres);
                     }
                 }
             }
@@ -1560,7 +1851,8 @@ static int generate_embeds_handoff_impl(
             gen_rc = tripi_engine_prefill_embeds_ex(eng, prompt_ids + pf_start, prompt_embeds_opt,
                                                     pf_len, pf_pos0, pf_do_head, eng->h_buf, &nt);
             if (gen_rc == 0) {
-                gen_rc = sample_from_h_ex(eng, eng->h_buf, nt, &gp, opts, &pf_dec, &rng, out, n_out, &cur);
+                gen_rc = sample_from_h_ex(eng, eng->h_buf, nt, &gp, opts, &pf_dec, &rng,
+                                          out, n_out, &cur, &pf_sres);
             }
         }
     }
@@ -1575,6 +1867,7 @@ static int generate_embeds_handoff_impl(
         }
         if (pld_pinned) tripi_pld_end_request(eng->pld);
         free(e3_g_last);
+        gen_free_pending_lp(&ec);
         free_local_stop_matcher(&ec);
         snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
         if (out_stats) *out_stats = st;
@@ -1584,7 +1877,7 @@ static int generate_embeds_handoff_impl(
     st.ttft_ms   = st.prefill_s * 1e3;
 
     out[n_out++] = cur;
-    bool stopped = emit_token(&ec, eng->tok, cur);
+    bool stopped = emit_token_ex(&ec, eng->tok, cur, pf_sres.has_logprobs ? &pf_sres : NULL);
     if (spf_prof) {
         tripi_spec_prefill_mark_token_emitted(spf_prof, n_out, tripi_spec_prefill_now_ms());
     }
@@ -3178,10 +3471,13 @@ static int generate_embeds_handoff_impl(
             double t_pass0 = tripi_eng_now_sec();
             int32_t nt = -1;
             int32_t next_tok = -1;
+            TriPiSampleResult step_sres;
+            memset(&step_sres, 0, sizeof(step_sres));
             if (dec_dec.route == TRIPI_HEAD_ROUTE_ARGMAX) {
                 gen_rc = tripi_engine_step_ex(eng, cur, pos, eng->h_buf, &nt);
                 if (gen_rc == 0) {
-                    gen_rc = sample_from_h_ex(eng, eng->h_buf, nt, &gp, opts, &dec_dec, &rng, out, n_out, &next_tok);
+                    gen_rc = sample_from_h_ex(eng, eng->h_buf, nt, &gp, opts, &dec_dec, &rng,
+                                              out, n_out, &next_tok, &step_sres);
                 }
             } else if (g4_fused_tk) {
                 int32_t tk_ids[256];
@@ -3195,12 +3491,21 @@ static int generate_embeds_handoff_impl(
                     eng->last_error = gen_rc;
                 }
                 if (gen_rc == 0) {
-                    next_tok = tripi_engine_sample_topk(tk.out_ids, tk.out_vals, tk.n_out, eng->info.vocab, &gp, &rng);
+                    if (gen_opts_use_sample_ex(opts)) {
+                        gen_rc = tripi_engine_sample_topk_ex(tk.out_ids, tk.out_vals, tk.n_out,
+                                                             eng->info.vocab, &gp, opts, &rng, &step_sres);
+                        if (gen_rc == 0) next_tok = step_sres.token_id;
+                        else eng->last_error = TRIPI_OPS_ERR_BACKEND;
+                    } else {
+                        next_tok = tripi_engine_sample_topk(tk.out_ids, tk.out_vals, tk.n_out,
+                                                            eng->info.vocab, &gp, &rng);
+                    }
                 }
             } else {
                 gen_rc = tripi_engine_body_step_ex(eng, cur, pos, eng->h_buf);
                 if (gen_rc == 0) {
-                    gen_rc = sample_from_h_ex(eng, eng->h_buf, -1, &gp, opts, &dec_dec, &rng, out, n_out, &next_tok);
+                    gen_rc = sample_from_h_ex(eng, eng->h_buf, -1, &gp, opts, &dec_dec, &rng,
+                                              out, n_out, &next_tok, &step_sres);
                 }
             }
             if (gen_rc == 0 && (next_tok < 0 || (eng->info.vocab > 0 && next_tok >= eng->info.vocab))) {
@@ -3220,7 +3525,7 @@ static int generate_embeds_handoff_impl(
             plain_fb_steps++;
             plain_fb_ms += dt_plain_ms;
             record_pass(&ec, dt_plain_ms, 1.0);
-            if (emit_token(&ec, eng->tok, cur)) {
+            if (emit_token_ex(&ec, eng->tok, cur, step_sres.has_logprobs ? &step_sres : NULL)) {
                 snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
                 break;
             }
@@ -3261,6 +3566,11 @@ static int generate_embeds_handoff_impl(
     char tail_buf[64];
     size_t fl = (strcmp(st.finish_reason, "yield") == 0) ? 0u : tripi_sdec_finish(ec.sdec, tail_buf, sizeof(tail_buf));
     if (fl > 0 && cb && !ec.cancelled && gen_rc == 0) cb(-1, tail_buf, fl, cb_user);
+    if (fl > 0 && !ec.stopped_by_str && !ec.cancelled && !ec.stop_err && gen_rc == 0 &&
+        strcmp(st.finish_reason, "yield") != 0) {
+        (void)gen_flush_pending_lp(&ec);
+    }
+    gen_free_pending_lp(&ec);
 
     st.decode_s         = tripi_eng_now_sec() - t_dec0;
     st.generated_tokens = n_out;

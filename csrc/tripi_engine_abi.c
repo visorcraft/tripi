@@ -12,9 +12,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Compile-time layout invariants for frozen ABI v1.0 structs and v1.1 options. */
-_Static_assert(sizeof(TriPiAbiGenOptions) == TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE,
-               "TriPiAbiGenOptions v1.1 size must be 64 bytes");
+/* Compile-time layout invariants for frozen ABI v1.0 structs and v1.1..v1.3 options. */
+_Static_assert(sizeof(TriPiAbiGenOptions) == TRIPI_ABI_GEN_OPTIONS_V1_3_SIZE,
+               "TriPiAbiGenOptions v1.3 size must be 128 bytes");
 _Static_assert(offsetof(TriPiAbiGenOptions, struct_size) == 0u,
                "TriPiAbiGenOptions.struct_size must be at offset 0");
 _Static_assert(offsetof(TriPiAbiGenOptions, abi_version) == 4u,
@@ -23,6 +23,10 @@ _Static_assert(offsetof(TriPiAbiGenOptions, flags) == 8u,
                "TriPiAbiGenOptions.flags must be at offset 8");
 _Static_assert(offsetof(TriPiAbiGenOptions, reserved) == TRIPI_ABI_GEN_OPTIONS_HEADER_SIZE,
                "TriPiAbiGenOptions.reserved must start at offset 16");
+_Static_assert(offsetof(TriPiAbiGenOptions, min_p) == TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE,
+               "TriPiAbiGenOptions v1.3 extension must start at offset 64");
+_Static_assert(sizeof(TriPiAbiLogitBias) == 8u,
+               "TriPiAbiLogitBias size must be 8 bytes");
 #if defined(__LP64__)
 _Static_assert(sizeof(TriPiAbiEngineConfig) == 64u,
                "TriPiAbiEngineConfig LP64 size is frozen at 64 bytes");
@@ -34,6 +38,18 @@ _Static_assert(sizeof(TriPiAbiEngineInfo) == 144u,
                "TriPiAbiEngineInfo LP64 size is frozen at 144 bytes");
 _Static_assert(sizeof(TriPiAbiGenStats) == 88u,
                "TriPiAbiGenStats LP64 size is frozen at 88 bytes");
+_Static_assert(sizeof(TriPiAbiLogprobAlt) == 24u,
+               "TriPiAbiLogprobAlt LP64 size must be 24 bytes");
+_Static_assert(sizeof(TriPiAbiTokenLogprob) == 48u,
+               "TriPiAbiTokenLogprob LP64 size must be 48 bytes");
+_Static_assert(offsetof(TriPiAbiGenOptions, logit_biases) == 96u,
+               "TriPiAbiGenOptions.logit_biases LP64 offset must be 96");
+_Static_assert(offsetof(TriPiAbiGenOptions, logprob_cb) == 104u,
+               "TriPiAbiGenOptions.logprob_cb LP64 offset must be 104");
+_Static_assert(offsetof(TriPiAbiGenOptions, logprob_user) == 112u,
+               "TriPiAbiGenOptions.logprob_user LP64 offset must be 112");
+_Static_assert(offsetof(TriPiAbiGenOptions, reserved_v1_3) == 120u,
+               "TriPiAbiGenOptions.reserved_v1_3 LP64 offset must be 120");
 #endif
 
 static inline uint32_t abi_read_struct_size(const void *p) {
@@ -113,15 +129,21 @@ int tripi_abi_gen_options_default_sized(TriPiAbiGenOptions *opts, size_t capacit
     memset(&tmp, 0, sizeof(tmp));
     tmp.abi_version = TRIPI_ENGINE_ABI_VERSION;
     tmp.flags       = TRIPI_ABI_GEN_OPT_FLAG_NONE;
+    tmp.typical_p   = 1.0f;
 
     if (capacity == TRIPI_ABI_GEN_OPTIONS_HEADER_SIZE) {
         tmp.struct_size = TRIPI_ABI_GEN_OPTIONS_HEADER_SIZE;
         memcpy((void *)opts, &tmp, TRIPI_ABI_GEN_OPTIONS_HEADER_SIZE);
         return 0;
     }
-    if (capacity >= TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE) {
+    if (capacity == TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE) {
         tmp.struct_size = TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE;
         memcpy((void *)opts, &tmp, TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE);
+        return 0;
+    }
+    if (capacity >= TRIPI_ABI_GEN_OPTIONS_V1_3_SIZE) {
+        tmp.struct_size = TRIPI_ABI_GEN_OPTIONS_V1_3_SIZE;
+        memcpy((void *)opts, &tmp, TRIPI_ABI_GEN_OPTIONS_V1_3_SIZE);
         return 0;
     }
     return -1;
@@ -131,15 +153,17 @@ static int tripi_abi_validate_gen_options(const TriPiAbiGenOptions *opts,
                                           TriPiAbiGenOptions *out_resolved) {
     if (!out_resolved) return -1;
     memset(out_resolved, 0, sizeof(*out_resolved));
-    out_resolved->struct_size = TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE;
+    out_resolved->struct_size = TRIPI_ABI_GEN_OPTIONS_V1_3_SIZE;
     out_resolved->abi_version = TRIPI_ENGINE_ABI_VERSION;
     out_resolved->flags       = TRIPI_ABI_GEN_OPT_FLAG_NONE;
+    out_resolved->typical_p   = 1.0f;
 
     if (!opts) return 0;
 
     uint32_t opts_size = abi_read_struct_size(opts);
     if (opts_size != TRIPI_ABI_GEN_OPTIONS_HEADER_SIZE &&
-        opts_size != TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE) {
+        opts_size != TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE &&
+        opts_size != TRIPI_ABI_GEN_OPTIONS_V1_3_SIZE) {
         return -1;
     }
 
@@ -153,6 +177,9 @@ static int tripi_abi_validate_gen_options(const TriPiAbiGenOptions *opts,
         opt_min > TRIPI_ENGINE_ABI_MINOR) {
         return -1;
     }
+    if (opts_size == TRIPI_ABI_GEN_OPTIONS_V1_3_SIZE && opt_min < 3u) {
+        return -1;
+    }
 
     /* Reject any unknown option flags cleanly. */
     const uint64_t known_flags = TRIPI_ABI_GEN_OPT_FLAG_NONE;
@@ -160,13 +187,52 @@ static int tripi_abi_validate_gen_options(const TriPiAbiGenOptions *opts,
         return -1;
     }
 
-    /* Reserved slots must be zero in ABI v1.1 so future minor versions can adopt them safely. */
+    /* Reserved slots must be zero so future minor versions can adopt them safely. */
     for (size_t i = 0; i < sizeof(out_resolved->reserved) / sizeof(out_resolved->reserved[0]); i++) {
         if (out_resolved->reserved[i] != 0ULL) {
             return -1;
         }
     }
+    if (out_resolved->reserved_v1_3 != 0ULL) {
+        return -1;
+    }
+    if (opts_size == TRIPI_ABI_GEN_OPTIONS_V1_3_SIZE) {
+        if (out_resolved->logprobs > 1u) return -1;
+        if (out_resolved->logprob_cb != NULL && out_resolved->logprobs == 0u) return -1;
+    }
     return 0;
+}
+
+typedef struct {
+    TriPiAbiLogprobCallback cb;
+    void                   *user;
+} AbiLogprobBridge;
+
+static int abi_logprob_sink_bridge(const TriPiTokenLogprob *entry, void *user) {
+    AbiLogprobBridge *br = (AbiLogprobBridge *)user;
+    if (!br || !br->cb || !entry) return 0;
+    TriPiAbiLogprobAlt alts[TRIPI_REQ_OPTS_MAX_TOP_LOGPROBS];
+    int32_t n_alt = entry->n_top_alternatives;
+    if (n_alt < 0) n_alt = 0;
+    if (n_alt > TRIPI_REQ_OPTS_MAX_TOP_LOGPROBS) n_alt = TRIPI_REQ_OPTS_MAX_TOP_LOGPROBS;
+    for (int32_t i = 0; i < n_alt; i++) {
+        alts[i].token_id   = entry->top_alternatives[i].token_id;
+        alts[i].logprob    = entry->top_alternatives[i].logprob;
+        alts[i].utf8_bytes = entry->top_alternatives[i].utf8_bytes;
+        alts[i].utf8_len   = entry->top_alternatives[i].utf8_len;
+    }
+    TriPiAbiTokenLogprob aent;
+    memset(&aent, 0, sizeof(aent));
+    aent.struct_size        = (uint32_t)sizeof(aent);
+    aent.token_id           = entry->token_id;
+    aent.utf8_bytes         = entry->utf8_bytes;
+    aent.utf8_len           = entry->utf8_len;
+    aent.logprob            = entry->logprob;
+    aent.draw_prob          = entry->draw_prob;
+    aent.top_alternatives   = (n_alt > 0) ? alts : NULL;
+    aent.n_top_alternatives = n_alt;
+    aent.reserved           = 0u;
+    return br->cb(&aent, br->user);
 }
 
 TriPiEngine *tripi_abi_engine_create(const TriPiAbiEngineConfig *cfg) {
@@ -328,11 +394,27 @@ int tripi_abi_engine_generate_ids_ex(TriPiEngine *eng,
     if (tripi_abi_validate_gen_options(opts, &resolved_opts) != 0) {
         return -1;
     }
-    (void)resolved_opts;
 
     TriPiReqOptions req_opts;
     if (tripi_req_opts_from_abi(opts, NULL, &req_opts) != 0) {
         return -1;
+    }
+    if (req_opts.n_logit_biases > 0u) {
+        TriPiEngineInfo einfo;
+        memset(&einfo, 0, sizeof(einfo));
+        tripi_engine_info(eng, &einfo);
+        if (tripi_req_opts_validate(&req_opts, einfo.vocab, NULL, 0) != 0) {
+            tripi_req_opts_destroy(&req_opts);
+            return -1;
+        }
+    }
+
+    AbiLogprobBridge lp_bridge;
+    if (resolved_opts.logprob_cb != NULL) {
+        lp_bridge.cb               = resolved_opts.logprob_cb;
+        lp_bridge.user             = resolved_opts.logprob_user;
+        req_opts.logprob_sink      = abi_logprob_sink_bridge;
+        req_opts.logprob_sink_user = &lp_bridge;
     }
 
     TriPiGenParams gp;

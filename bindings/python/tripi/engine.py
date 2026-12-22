@@ -16,10 +16,12 @@ from ._abi import (
     TRIPI_ABI_ERR_NO_TOKENIZER,
     TRIPI_ABI_ERR_OVERFLOW,
     TRIPI_ABI_GEN_OPT_FLAG_NONE,
+    TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE,
     TRIPI_ABI_OK,
     TRIPI_ABI_POLICY_AUTO,
     TRIPI_ABI_POLICY_OFF,
     TRIPI_ABI_POLICY_ON,
+    TRIPI_ENGINE_ABI_V1_3,
     TriPiAbiEngineConfig,
     TriPiAbiEngineInfo,
     TriPiAbiGenOptions,
@@ -727,8 +729,13 @@ class Engine:
             c_opts_ptr = None
             if use_ex and options is not None:
                 c_opts = TriPiAbiGenOptions()
+                target_cap = ctypes.sizeof(c_opts)
+                if options.abi_version is not None:
+                    req_ver = _check_uint32(options.abi_version, "options.abi_version")
+                    if req_ver < TRIPI_ENGINE_ABI_V1_3:
+                        target_cap = TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE
                 rc_opt = int(
-                    lib.tripi_abi_gen_options_default_sized(ctypes.byref(c_opts), ctypes.sizeof(c_opts))
+                    lib.tripi_abi_gen_options_default_sized(ctypes.byref(c_opts), target_cap)
                 )
                 if rc_opt != TRIPI_ABI_OK:
                     _raise_abi_error("tripi_abi_gen_options_default_sized", rc_opt)

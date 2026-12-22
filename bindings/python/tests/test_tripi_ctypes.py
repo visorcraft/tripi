@@ -18,6 +18,7 @@ from tripi import (
     TRIPI_ENGINE_ABI_V1_0,
     TRIPI_ENGINE_ABI_V1_1,
     TRIPI_ENGINE_ABI_V1_2,
+    TRIPI_ENGINE_ABI_V1_3,
     Engine,
     EngineConfig,
     GenOptions,
@@ -78,8 +79,9 @@ class TestStructLayoutParity(unittest.TestCase):
             self.assertEqual(py_info["align"], c_info["align"], f"{struct_name} C vs Python alignof")
             c_fields = {k: tuple(v) for k, v in c_info["fields"].items()}
             self.assertEqual(py_info["fields"], c_fields, f"{struct_name} C vs Python field layout")
-            # Double-check ctypes struct_size field starts at offset 0 and is 4 bytes
-            self.assertEqual(c_fields["struct_size"], (0, 4))
+            # Double-check ctypes struct_size field starts at offset 0 and is 4 bytes when present
+            if "struct_size" in c_fields:
+                self.assertEqual(c_fields["struct_size"], (0, 4))
             self.assertEqual(ctypes.sizeof(ABI_STRUCTS[struct_name]), c_info["size"])
 
 
@@ -176,7 +178,7 @@ class TestV12EngineConformance(unittest.TestCase):
         cls.lib = load_library(lib_dir=v12_dir, min_abi_version=TRIPI_ENGINE_ABI_V1_2)
 
     def test_abi_version_and_env_discovery(self) -> None:
-        self.assertEqual(self.lib.abi_version, TRIPI_ENGINE_ABI_V1_2)
+        self.assertEqual(self.lib.abi_version, TRIPI_ENGINE_ABI_V1_3)
         self.assertTrue(self.lib.has_abi_v1_1)
         self.assertTrue(self.lib.has_abi_v1_2)
         self.assertEqual(self.lib.version_string, tripi.__version__)
@@ -186,7 +188,7 @@ class TestV12EngineConformance(unittest.TestCase):
         os.environ["TRIPI_LIB_DIR"] = self.v12_dir
         try:
             env_lib = load_library()
-            self.assertEqual(env_lib.abi_version, TRIPI_ENGINE_ABI_V1_2)
+            self.assertEqual(env_lib.abi_version, TRIPI_ENGINE_ABI_V1_3)
         finally:
             if old is None:
                 os.environ.pop("TRIPI_LIB_DIR", None)
@@ -376,12 +378,17 @@ class TestV12EngineConformance(unittest.TestCase):
                 self.assertEqual(res_b.ids, res_a.ids)
                 self.assertEqual(freed_addrs, returned_addrs)
 
-                # Preserved v1.1 caller options accepted on v1.2 runtime
+                # Preserved v1.1 and v1.2 caller options accepted on v1.3 runtime
                 eng.reset()
                 res_v11 = eng.generate_ids_ex(
                     prompt, params, GenOptions(abi_version=TRIPI_ENGINE_ABI_V1_1)
                 )
                 self.assertEqual(res_v11.ids, res_a.ids)
+                eng.reset()
+                res_v12 = eng.generate_ids_ex(
+                    prompt, params, GenOptions(abi_version=TRIPI_ENGINE_ABI_V1_2)
+                )
+                self.assertEqual(res_v12.ids, res_a.ids)
 
                 # Unknown option flags fail cleanly without leaking
                 with self.assertRaises(TriPiEngineError):

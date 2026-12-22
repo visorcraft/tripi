@@ -304,11 +304,11 @@ EOF
 
 int main(void) {
     /* Compiled against frozen v1.0 header (TRIPI_ENGINE_ABI_VERSION == 0x00010000),
-     * running unmodified against the new v1.2 libtripi_engine.so.1! */
+     * running unmodified against the new v1.3 libtripi_engine.so.1! */
     CHECK(TRIPI_ENGINE_ABI_VERSION == 0x00010000u, "compiled as v1.0 client");
     uint32_t actual = 0;
-    CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_VERSION, &actual) == 0, "v1.0 client accepted by v1.2 DSO");
-    CHECK(actual == 0x00010002u && tripi_engine_abi_version() == 0x00010002u, "runtime DSO is v1.2");
+    CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_VERSION, &actual) == 0, "v1.0 client accepted by v1.3 DSO");
+    CHECK(actual == 0x00010003u && tripi_engine_abi_version() == 0x00010003u, "runtime DSO is v1.3");
 
     struct { uint8_t pre[16]; TriPiAbiEngineConfig cfg; uint8_t post[16]; } gc;
     memset(&gc, 0xA5, sizeof(gc));
@@ -351,16 +351,16 @@ EOF
         -L"$work/v10" -Wl,-rpath,'$ORIGIN/../lib' -ltripi_engine \
         -o "$stage/usr/local/bin/test_abi_v1_0_legacy"
 
-    # Verify the legacy binary binds ONLY to TRIPI_ENGINE_1.0 (never TRIPI_ENGINE_1.1 or 1.2)
+    # Verify the legacy binary binds ONLY to TRIPI_ENGINE_1.0 (never TRIPI_ENGINE_1.1/1.2/1.3)
     local leg_ver_out
     leg_ver_out="$(readelf -V "$stage/usr/local/bin/test_abi_v1_0_legacy")"
     grep -q 'TRIPI_ENGINE_1\.0' <<< "$leg_ver_out"
-    if grep -qE 'TRIPI_ENGINE_1\.(1|2)' <<< "$leg_ver_out"; then
-        echo "FAIL ($label): v1.0 legacy binary unexpectedly depends on TRIPI_ENGINE_1.1/1.2" >&2
+    if grep -qE 'TRIPI_ENGINE_1\.(1|2|3)' <<< "$leg_ver_out"; then
+        echo "FAIL ($label): v1.0 legacy binary unexpectedly depends on TRIPI_ENGINE_1.1/1.2/1.3" >&2
         exit 1
     fi
 
-    echo "== [$label] running unmodified v1.0 legacy binary against NEW v1.2 libtripi_engine.so.1"
+    echo "== [$label] running unmodified v1.0 legacy binary against NEW v1.3 libtripi_engine.so.1"
     (cd /tmp && env -u LD_LIBRARY_PATH ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
         "$stage/usr/local/bin/test_abi_v1_0_legacy")
 
@@ -469,22 +469,50 @@ int main(void) {
     free(hdr16);
     tripi_abi_engine_reset(eng);
 
-    TriPiAbiGenOptions opts64;
-    CHECK(tripi_abi_gen_options_default_sized(&opts64, sizeof(opts64)) == 0, "DSO opts64");
-    CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 3, &agp, &opts64,
+    uint8_t *opts64_heap = (uint8_t *)malloc(TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE);
+    CHECK(opts64_heap != NULL, "malloc opts64_heap");
+    CHECK(tripi_abi_gen_options_default_sized((TriPiAbiGenOptions *)opts64_heap,
+                                              TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE) == 0, "DSO opts64");
+    CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 3, &agp, (const TriPiAbiGenOptions *)opts64_heap,
                                            NULL, NULL, &ids2, &n2, &st2) == 0,
           "DSO generate_ids_ex 64B");
-    CHECK(n0 == 5 && n1 == 5 && n2 == 5 &&
+    free(opts64_heap);
+    tripi_abi_engine_reset(eng);
+
+    TriPiAbiGenOptions opts128;
+    CHECK(tripi_abi_gen_options_default_sized(&opts128, sizeof(opts128)) == 0, "DSO opts128");
+    opts128.min_p = 0.05f;
+    opts128.typical_p = 0.9f;
+    opts128.presence_penalty = 0.2f;
+    opts128.frequency_penalty = 0.1f;
+    opts128.penalty_window = 16;
+    TriPiAbiLogitBias dso_bias[1] = { { 10, 1.5f } };
+    opts128.n_logit_biases = 1u;
+    opts128.logit_biases = dso_bias;
+    int32_t *ids3 = NULL;
+    int n3 = 0;
+    CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 3, &agp, &opts128,
+                                           NULL, NULL, &ids3, &n3, NULL) == 0,
+          "DSO generate_ids_ex 128B v1.3");
+    CHECK(n0 == 5 && n1 == 5 && n2 == 5 && n3 == 5 &&
           memcmp(ids0, ids1, 5 * sizeof(int32_t)) == 0 &&
           memcmp(ids0, ids2, 5 * sizeof(int32_t)) == 0 &&
+          memcmp(ids0, ids3, 5 * sizeof(int32_t)) == 0 &&
           st0.generated_tokens == 5 && st2.generated_tokens == 5,
           "DSO generate_ids / generate_ids_ex parity");
+    tripi_abi_free(ids3);
 
-    /* Unknown flags rejected through real DSO */
-    opts64.flags = 1ULL << 4;
-    CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 3, &agp, &opts64,
+    /* Unknown flags and invalid v1.3 bias rejected through real DSO */
+    opts128.flags = 1ULL << 4;
+    CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 3, &agp, &opts128,
                                            NULL, NULL, NULL, NULL, NULL) != 0,
           "DSO unknown flags rejected");
+    opts128.flags = 0ULL;
+    TriPiAbiLogitBias oob_bias[1] = { { 64, 1.0f } }; /* synth vocab == 64 */
+    opts128.logit_biases = oob_bias;
+    CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 3, &agp, &opts128,
+                                           NULL, NULL, NULL, NULL, NULL) != 0,
+          "DSO OOB logit_bias rejected");
 
     /* Synthetic engine has no tokenizer: vocab_size falls back to info.vocab, tok ops return NO_TOKENIZER */
     CHECK(tripi_abi_engine_vocab_size(eng) == 64, "synthetic vocab_size fallback");

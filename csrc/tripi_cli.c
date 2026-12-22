@@ -13,6 +13,8 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
+#include <math.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -71,6 +73,143 @@ typedef struct {
     bool   quiet;
     FILE  *stream;
 } CliStreamCtx;
+
+typedef struct {
+    int32_t token_id;
+    char   *bytes;
+    size_t  len;
+    float   logprob;
+} CliLogprobAltRec;
+
+typedef struct {
+    int32_t           token_id;
+    char             *bytes;
+    size_t            len;
+    float             logprob;
+    float             draw_prob;
+    CliLogprobAltRec *alts;
+    int32_t           n_alts;
+} CliLogprobRec;
+
+typedef struct {
+    CliLogprobRec *items;
+    size_t         count;
+    size_t         cap;
+    bool           oom;
+} CliLogprobCollector;
+
+static void cli_lp_collector_free(CliLogprobCollector *c) {
+    if (!c) return;
+    for (size_t i = 0; i < c->count; i++) {
+        free(c->items[i].bytes);
+        for (int32_t k = 0; k < c->items[i].n_alts; k++) {
+            free(c->items[i].alts[k].bytes);
+        }
+        free(c->items[i].alts);
+    }
+    free(c->items);
+    memset(c, 0, sizeof(*c));
+}
+
+static char *cli_dup_bytes(const char *s, size_t n) {
+    char *p = (char *)malloc(n + 1u);
+    if (!p) return NULL;
+    if (n > 0u && s) memcpy(p, s, n);
+    p[n] = '\0';
+    return p;
+}
+
+static int cli_logprob_sink(const TriPiTokenLogprob *entry, void *user) {
+    if (g_interrupted) return 1;
+    CliLogprobCollector *c = (CliLogprobCollector *)user;
+    if (!c || !entry || c->oom) return 0;
+    if (c->count >= c->cap) {
+        size_t ncap = (c->cap > 0u) ? (c->cap * 2u) : 64u;
+        CliLogprobRec *nb = (CliLogprobRec *)realloc(c->items, ncap * sizeof(CliLogprobRec));
+        if (!nb) { c->oom = true; return 1; }
+        c->items = nb;
+        c->cap   = ncap;
+    }
+    CliLogprobRec *rec = &c->items[c->count];
+    memset(rec, 0, sizeof(*rec));
+    rec->token_id  = entry->token_id;
+    rec->bytes     = cli_dup_bytes(entry->utf8_bytes, entry->utf8_len);
+    if (!rec->bytes) { c->oom = true; return 1; }
+    rec->len       = entry->utf8_len;
+    rec->logprob   = entry->logprob;
+    rec->draw_prob = entry->draw_prob;
+    if (entry->n_top_alternatives > 0 && entry->top_alternatives) {
+        rec->alts = (CliLogprobAltRec *)calloc((size_t)entry->n_top_alternatives,
+                                               sizeof(CliLogprobAltRec));
+        if (!rec->alts) {
+            free(rec->bytes);
+            rec->bytes = NULL;
+            c->oom = true;
+            return 1;
+        }
+        rec->n_alts = entry->n_top_alternatives;
+        for (int32_t k = 0; k < entry->n_top_alternatives; k++) {
+            rec->alts[k].token_id = entry->top_alternatives[k].token_id;
+            rec->alts[k].logprob  = entry->top_alternatives[k].logprob;
+            rec->alts[k].len      = entry->top_alternatives[k].utf8_len;
+            rec->alts[k].bytes    = cli_dup_bytes(entry->top_alternatives[k].utf8_bytes,
+                                                  entry->top_alternatives[k].utf8_len);
+            if (!rec->alts[k].bytes) {
+                for (int32_t j = 0; j < k; j++) free(rec->alts[j].bytes);
+                free(rec->alts);
+                free(rec->bytes);
+                memset(rec, 0, sizeof(*rec));
+                c->oom = true;
+                return 1;
+            }
+        }
+    }
+    c->count++;
+    return 0;
+}
+
+static bool cli_parse_float_strict(const char *s, float *out) {
+    if (!s || !s[0] || !out) return false;
+    errno = 0;
+    char *end = NULL;
+    float v = strtof(s, &end);
+    if (end == s || *end != '\0' || errno == ERANGE || !isfinite(v)) return false;
+    *out = v;
+    return true;
+}
+
+static bool cli_parse_i32_strict(const char *s, int32_t *out) {
+    if (!s || !s[0] || !out) return false;
+    errno = 0;
+    char *end = NULL;
+    long long v = strtoll(s, &end, 10);
+    if (end == s || *end != '\0' || errno == ERANGE || v < INT32_MIN || v > INT32_MAX) return false;
+    *out = (int32_t)v;
+    return true;
+}
+
+static bool cli_parse_logit_bias_arg(const char *arg, int32_t *out_id, float *out_bias) {
+    if (!arg || !out_id || !out_bias) return false;
+    const char *colon = strchr(arg, ':');
+    if (!colon || colon == arg || colon[1] == '\0' || strchr(colon + 1, ':') != NULL) return false;
+    char id_buf[32];
+    size_t id_len = (size_t)(colon - arg);
+    if (id_len >= sizeof(id_buf)) return false;
+    memcpy(id_buf, arg, id_len);
+    id_buf[id_len] = '\0';
+    int32_t tid = -1;
+    float bias = 0.0f;
+    if (!cli_parse_i32_strict(id_buf, &tid) || tid < 0) return false;
+    if (!cli_parse_float_strict(colon + 1, &bias) || bias < -100.0f || bias > 100.0f) return false;
+    *out_id   = tid;
+    *out_bias = bias;
+    return true;
+}
+
+static void cli_jb_f32_or_null(TriPiJsonBuf *jb, float v) {
+    if (isfinite(v)) tripi_jb_printf(jb, "%.6f", (double)v);
+    else             tripi_jb_puts(jb, "null");
+}
 
 static int cli_token_cb(int32_t token_id, const char *piece, size_t len, void *user) {
     (void)token_id;
@@ -153,7 +292,14 @@ static void print_usage(const char *prog) {
         "  --temp <f>                 Sampling temperature (0.0 = greedy, default: 0.0)\n"
         "  --top-k <n>                Top-K sampling (default: 40)\n"
         "  --top-p <f>                Top-P nucleus sampling (default: 0.95)\n"
+        "  --min-p <f>                Min-P relative probability threshold in [0.0, 1.0] (default: 0.0 = off)\n"
+        "  --typical-p <f>            Locally typical sampling in (0.0, 1.0] (default: 1.0 = off)\n"
         "  --repeat-penalty <f>       Repetition penalty (default: 1.0)\n"
+        "  --presence-penalty <f>     Additive presence penalty in [-2.0, 2.0] (default: 0.0)\n"
+        "  --frequency-penalty <f>    Additive frequency penalty in [-2.0, 2.0] (default: 0.0)\n"
+        "  --penalty-window <n>       Recent token window for penalties (0 = default 64)\n"
+        "  --logit-bias <id>:<val>    Additive logit bias in [-100, 100] (repeatable, up to 300 unique IDs)\n"
+        "  --logprobs <n>             Enable exact log-probability reporting with n top alternatives (0..20)\n"
         "  --seed <u64>               PRNG seed (default: 42)\n"
         "  --mtp                      Explicitly enable MTP (built-in MTP defaults to auto)\n"
         "  --mtp-k <n>                MTP draft length (default: 3)\n"
@@ -390,6 +536,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(a, "--lora") == 0 && i + 1 < argc) {
             if (cfg.n_loras >= TRIPI_MAX_LORAS) {
                 fprintf(stderr, "error: at most %d --lora adapters may be stacked\n", TRIPI_MAX_LORAS);
+                tripi_req_opts_destroy(&req_opts);
                 return 2;
             }
             float lsc = cfg.lora_scale;
@@ -397,6 +544,7 @@ int main(int argc, char **argv) {
             if (tripi_lora_parse_cli_arg(argv[++i], lora_path_bufs[cfg.n_loras],
                                          sizeof(lora_path_bufs[0]), &lsc, &has_sc) != 0) {
                 fprintf(stderr, "error: invalid --lora argument\n");
+                tripi_req_opts_destroy(&req_opts);
                 return 2;
             }
             cfg.lora_paths[cfg.n_loras]  = lora_path_bufs[cfg.n_loras];
@@ -531,6 +679,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(a, "--tool-parser") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "error: --tool-parser requires a mode argument\n");
+                tripi_req_opts_destroy(&req_opts);
                 return 2;
             }
             const char *tp = argv[++i];
@@ -538,6 +687,7 @@ int main(int argc, char **argv) {
                 fprintf(stderr,
                         "error: invalid --tool-parser '%s' (expected auto, qwen35_xml, qwen4_json, "
                         "qwen4_xml, chatml_json, glimmer_atem, or none)\n", tp);
+                tripi_req_opts_destroy(&req_opts);
                 return 2;
             }
             tool_parser_explicit = true;
@@ -556,8 +706,75 @@ int main(int argc, char **argv) {
             gp.top_k = atoi(argv[++i]);
         } else if (strcmp(a, "--top-p") == 0 && i + 1 < argc) {
             gp.top_p = strtof(argv[++i], NULL);
+        } else if (strcmp(a, "--min-p") == 0) {
+            float v = 0.0f;
+            if (i + 1 >= argc || !cli_parse_float_strict(argv[++i], &v) || v < 0.0f || v > 1.0f) {
+                fprintf(stderr, "error: --min-p requires a finite float in [0.0, 1.0]\n");
+                tripi_req_opts_destroy(&req_opts);
+                return 2;
+            }
+            req_opts.min_p = v;
+        } else if (strcmp(a, "--typical-p") == 0) {
+            float v = 0.0f;
+            if (i + 1 >= argc || !cli_parse_float_strict(argv[++i], &v) || v <= 0.0f || v > 1.0f) {
+                fprintf(stderr, "error: --typical-p requires a finite float in (0.0, 1.0]\n");
+                tripi_req_opts_destroy(&req_opts);
+                return 2;
+            }
+            req_opts.typical_p = v;
         } else if (strcmp(a, "--repeat-penalty") == 0 && i + 1 < argc) {
             gp.repeat_penalty = strtof(argv[++i], NULL);
+        } else if (strcmp(a, "--presence-penalty") == 0) {
+            float v = 0.0f;
+            if (i + 1 >= argc || !cli_parse_float_strict(argv[++i], &v) || v < -2.0f || v > 2.0f) {
+                fprintf(stderr, "error: --presence-penalty requires a finite float in [-2.0, 2.0]\n");
+                tripi_req_opts_destroy(&req_opts);
+                return 2;
+            }
+            req_opts.presence_penalty = v;
+        } else if (strcmp(a, "--frequency-penalty") == 0) {
+            float v = 0.0f;
+            if (i + 1 >= argc || !cli_parse_float_strict(argv[++i], &v) || v < -2.0f || v > 2.0f) {
+                fprintf(stderr, "error: --frequency-penalty requires a finite float in [-2.0, 2.0]\n");
+                tripi_req_opts_destroy(&req_opts);
+                return 2;
+            }
+            req_opts.frequency_penalty = v;
+        } else if (strcmp(a, "--penalty-window") == 0) {
+            int32_t w = 0;
+            if (i + 1 >= argc || !cli_parse_i32_strict(argv[++i], &w) ||
+                w < 0 || w > TRIPI_REQ_OPTS_MAX_PENALTY_WINDOW) {
+                fprintf(stderr, "error: --penalty-window requires an integer in [0, %d]\n",
+                        TRIPI_REQ_OPTS_MAX_PENALTY_WINDOW);
+                tripi_req_opts_destroy(&req_opts);
+                return 2;
+            }
+            req_opts.penalty_window = w;
+        } else if (strcmp(a, "--logit-bias") == 0) {
+            int32_t tid = -1;
+            float bias = 0.0f;
+            if (i + 1 >= argc || !cli_parse_logit_bias_arg(argv[++i], &tid, &bias)) {
+                fprintf(stderr, "error: --logit-bias requires <token_id>:<value> with id >= 0 and finite value in [-100, 100]\n");
+                tripi_req_opts_destroy(&req_opts);
+                return 2;
+            }
+            if (tripi_req_opts_add_logit_bias(&req_opts, tid, bias) != 0) {
+                fprintf(stderr, "error: failed to add --logit-bias %d:%.4f (duplicate ID or max %u exceeded)\n",
+                        tid, (double)bias, TRIPI_REQ_OPTS_MAX_LOGIT_BIAS);
+                tripi_req_opts_destroy(&req_opts);
+                return 2;
+            }
+        } else if (strcmp(a, "--logprobs") == 0) {
+            int32_t n_lp = 0;
+            if (i + 1 >= argc || !cli_parse_i32_strict(argv[++i], &n_lp) ||
+                n_lp < 0 || n_lp > TRIPI_REQ_OPTS_MAX_TOP_LOGPROBS) {
+                fprintf(stderr, "error: --logprobs requires an integer in [0, %d]\n",
+                        TRIPI_REQ_OPTS_MAX_TOP_LOGPROBS);
+                tripi_req_opts_destroy(&req_opts);
+                return 2;
+            }
+            req_opts.logprobs     = true;
+            req_opts.top_logprobs = n_lp;
         } else if (strcmp(a, "--seed") == 0 && i + 1 < argc) {
             gp.seed = strtoull(argv[++i], NULL, 10);
             acfg.seed = gp.seed;
@@ -570,6 +787,7 @@ int main(int argc, char **argv) {
                 strcmp(image_backend, "ideogram4") != 0) {
                 fprintf(stderr, "error: invalid --image-backend '%s' (expected auto, anima, or ideogram4)\n",
                         image_backend);
+                tripi_req_opts_destroy(&req_opts);
                 return 2;
             }
         } else if (strcmp(a, "--image-out") == 0 && i + 1 < argc) {
@@ -596,6 +814,7 @@ int main(int argc, char **argv) {
             else if (strcmp(sm, "euler") == 0) acfg.sampler = TRIPI_ANIMA_SAMPLER_EULER;
             else {
                 fprintf(stderr, "error: invalid --sampler '%s' (expected euler or dpmpp2m)\n", sm);
+                tripi_req_opts_destroy(&req_opts);
                 return 2;
             }
         } else if (strcmp(a, "--anima-quant") == 0 && i + 1 < argc) {
@@ -605,6 +824,7 @@ int main(int argc, char **argv) {
             else if (strcmp(aq, "q8") == 0 || strcmp(aq, "q8_0") == 0) acfg.quant = TRIPI_ANIMA_QUANT_Q8;
             else {
                 fprintf(stderr, "error: invalid --anima-quant '%s' (expected q8, q4, or bf16)\n", aq);
+                tripi_req_opts_destroy(&req_opts);
                 return 2;
             }
         } else if (strcmp(a, "--teacache") == 0 && i + 1 < argc) {
@@ -644,13 +864,16 @@ int main(int argc, char **argv) {
             quiet = true;
         } else if (strcmp(a, "-V") == 0 || strcmp(a, "--version") == 0) {
             printf("tripi-cli %s (Pure-C11, MongrelDB %s ABI)\n", TRIPI_VERSION, TRIPI_MONGRELDB_VERSION);
+            tripi_req_opts_destroy(&req_opts);
             return 0;
         } else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
             print_usage(argv[0]);
+            tripi_req_opts_destroy(&req_opts);
             return 0;
         } else {
             fprintf(stderr, "error: unknown argument: %s\n", a);
             print_usage(argv[0]);
+            tripi_req_opts_destroy(&req_opts);
             return 2;
         }
     }
@@ -658,10 +881,14 @@ int main(int argc, char **argv) {
     if (!cfg.gguf_path) {
         fprintf(stderr, "error: -m/--model is required\n");
         print_usage(argv[0]);
+        tripi_req_opts_destroy(&req_opts);
         return 2;
     }
 
-    if (do_inspect) return run_inspect(cfg.gguf_path);
+    if (do_inspect) {
+        tripi_req_opts_destroy(&req_opts);
+        return run_inspect(cfg.gguf_path);
+    }
 
     if (tok_text || tok_file) {
         char *owned = NULL;
@@ -671,6 +898,7 @@ int main(int argc, char **argv) {
             owned = read_entire_file(tok_file, &tlen);
             if (!owned) {
                 fprintf(stderr, "error: cannot read %s: %s\n", tok_file, strerror(errno));
+                tripi_req_opts_destroy(&req_opts);
                 return 1;
             }
             txt = owned;
@@ -679,6 +907,7 @@ int main(int argc, char **argv) {
         }
         int rc = run_tokenize(cfg.gguf_path, txt, tlen, add_bos);
         free(owned);
+        tripi_req_opts_destroy(&req_opts);
         return rc;
     }
 
@@ -688,6 +917,7 @@ int main(int argc, char **argv) {
         prompt_owned = read_entire_file(prompt_file, &prompt_len);
         if (!prompt_owned) {
             fprintf(stderr, "error: cannot read prompt file %s: %s\n", prompt_file, strerror(errno));
+            tripi_req_opts_destroy(&req_opts);
             return 1;
         }
         prompt = prompt_owned;
@@ -706,6 +936,7 @@ int main(int argc, char **argv) {
                          (strcmp(image_backend, "auto") == 0 && (is_anima_dir || (!is_i4_dir && image_out != NULL)));
 
     if (use_ideogram4) {
+        tripi_req_opts_destroy(&req_opts);
         i4cfg.n_threads = cfg.n_threads;
         const char *out_path = (image_out && image_out[0]) ? image_out : "ideogram4_out.png";
 
@@ -757,6 +988,7 @@ int main(int argc, char **argv) {
     }
 
     if (use_anima) {
+        tripi_req_opts_destroy(&req_opts);
         (void)anima_seed_set;
         acfg.prompt       = prompt;
         acfg.n_threads    = cfg.n_threads;
@@ -819,6 +1051,7 @@ int main(int argc, char **argv) {
     TriPiEngine *eng = tripi_engine_create(&cfg);
     if (!eng) {
         fprintf(stderr, "error: tripi_engine_create failed for %s\n", cfg.gguf_path);
+        tripi_req_opts_destroy(&req_opts);
         free(prompt_owned);
         return 1;
     }
@@ -827,6 +1060,7 @@ int main(int argc, char **argv) {
     tripi_engine_info(eng, &info);
 
     if (detect_heads && detect_heads[0]) {
+        tripi_req_opts_destroy(&req_opts);
         char derr[256] = {0};
         TriPiDetector *det = tripi_detect_open(detect_heads, detect_meta, info.H, derr, sizeof(derr));
         if (!det) {
@@ -934,6 +1168,7 @@ int main(int argc, char **argv) {
     if (image_path || video_path) {
         if (!mmproj_path) {
             fprintf(stderr, "error: --image/--video requires --mmproj <path>\n");
+            tripi_req_opts_destroy(&req_opts);
             free(mm_recall_merged);
             free(prompt_owned);
             tripi_engine_destroy(eng);
@@ -945,6 +1180,7 @@ int main(int argc, char **argv) {
                            0.24f, 1, vis_size, merr, sizeof(merr));
         if (!mm) {
             fprintf(stderr, "error: tripi_mm_open failed: %s\n", merr);
+            tripi_req_opts_destroy(&req_opts);
             free(mm_recall_merged);
             free(prompt_owned);
             tripi_engine_destroy(eng);
@@ -976,6 +1212,7 @@ int main(int argc, char **argv) {
         tripi_jb_free(&mb);
         if (!jmsgs_mm) {
             fprintf(stderr, "error: failed to construct multimodal messages\n");
+            tripi_req_opts_destroy(&req_opts);
             tripi_mm_close(mm);
             free(mm_recall_merged);
             free(prompt_owned);
@@ -1027,6 +1264,7 @@ int main(int argc, char **argv) {
     if (prep_rc != 0) {
         fprintf(stderr, "error: prompt preparation failed: %s\n",
                 prep_err[0] ? prep_err : "unknown error");
+        tripi_req_opts_destroy(&req_opts);
         tripi_prompt_prepared_free(&prep);
         tripi_mm_close(mm);
         free(prompt_owned);
@@ -1088,6 +1326,14 @@ int main(int argc, char **argv) {
     sctx.quiet  = quiet || do_bench;
     sctx.stream = stdout;
 
+    CliLogprobCollector lp_col;
+    memset(&lp_col, 0, sizeof(lp_col));
+    bool want_logprobs = req_opts.logprobs;
+    if (want_logprobs) {
+        req_opts.logprob_sink      = cli_logprob_sink;
+        req_opts.logprob_sink_user = &lp_col;
+    }
+
     int32_t *gen_ids = NULL;
     int n_gen = 0;
     TriPiGenStats st;
@@ -1099,6 +1345,7 @@ int main(int argc, char **argv) {
                                          &gp, &req_opts, cli_token_cb, &sctx,
                                          &gen_ids, &n_gen, &st);
     tripi_req_opts_destroy(&req_opts);
+    if (lp_col.oom && rc == 0) rc = -1;
     tripi_engine_info(eng, &info);
     double total_s = mono_sec() - t_total0;
     double rss_mib = 0.0, hwm_mib = 0.0;
@@ -1224,12 +1471,53 @@ int main(int argc, char **argv) {
             }
             tripi_jb_puts(&jb, "]");
         }
+        if (want_logprobs) {
+            tripi_jb_puts(&jb, ",\"logprobs\":[");
+            for (size_t li = 0; li < lp_col.count; li++) {
+                const CliLogprobRec *r = &lp_col.items[li];
+                if (li > 0u) tripi_jb_putc(&jb, ',');
+                tripi_jb_printf(&jb, "{\"token_id\":%d,\"token\":", r->token_id);
+                tripi_jb_str(&jb, r->bytes ? r->bytes : "", r->len);
+                tripi_jb_puts(&jb, ",\"logprob\":");
+                cli_jb_f32_or_null(&jb, r->logprob);
+                tripi_jb_puts(&jb, ",\"draw_prob\":");
+                cli_jb_f32_or_null(&jb, r->draw_prob);
+                tripi_jb_puts(&jb, ",\"top_logprobs\":[");
+                for (int32_t ak = 0; ak < r->n_alts; ak++) {
+                    if (ak > 0) tripi_jb_putc(&jb, ',');
+                    tripi_jb_printf(&jb, "{\"token_id\":%d,\"token\":", r->alts[ak].token_id);
+                    tripi_jb_str(&jb, r->alts[ak].bytes ? r->alts[ak].bytes : "", r->alts[ak].len);
+                    tripi_jb_puts(&jb, ",\"logprob\":");
+                    cli_jb_f32_or_null(&jb, r->alts[ak].logprob);
+                    tripi_jb_putc(&jb, '}');
+                }
+                tripi_jb_puts(&jb, "]}");
+            }
+            tripi_jb_putc(&jb, ']');
+        }
         tripi_jb_puts(&jb, "}\n");
         fwrite(jb.buf, 1, jb.len, stdout);
         tripi_jb_free(&jb);
         free(out_text);
     } else if (!quiet) {
         fprintf(stdout, "\n");
+        if (want_logprobs && lp_col.count > 0u) {
+            fprintf(stderr, "[tripi-cli] logprobs (%zu tokens):\n", lp_col.count);
+            for (size_t li = 0; li < lp_col.count; li++) {
+                const CliLogprobRec *r = &lp_col.items[li];
+                fprintf(stderr, "  [%zu] id=%d lp=%.4f draw_p=%.4f",
+                        li, r->token_id, (double)r->logprob, (double)r->draw_prob);
+                if (r->n_alts > 0) {
+                    fprintf(stderr, " top=[");
+                    for (int32_t ak = 0; ak < r->n_alts; ak++) {
+                        fprintf(stderr, "%s%d:%.4f", (ak > 0) ? "," : "",
+                                r->alts[ak].token_id, (double)r->alts[ak].logprob);
+                    }
+                    fprintf(stderr, "]");
+                }
+                fprintf(stderr, "\n");
+            }
+        }
         fprintf(stderr,
                 "[tripi-cli] arch=%s load=%.1fms tok=%.0fus pp=%.2f tok/s (n=%d, ttft=%.1fms) "
                 "dec=%.2f tok/s (n=%d, tau=%.2f) kv=%.1f MiB rss=%.1f MiB\n",
@@ -1238,6 +1526,7 @@ int main(int argc, char **argv) {
                 (double)info.kv_bytes / (1024.0 * 1024.0), rss_mib);
     }
 
+    cli_lp_collector_free(&lp_col);
     free(gen_ids);
     tripi_prompt_prepared_free(&prep);
     tripi_mm_close(mm);

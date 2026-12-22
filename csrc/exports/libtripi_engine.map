@@ -96,7 +96,9 @@ TRIPI_ENGINE_1.0 {
         tripi_engine_checkpoint_load;
         tripi_canonicalize_sampler;
         tripi_engine_sample;
+        tripi_engine_sample_ex;
         tripi_engine_sample_topk;
+        tripi_engine_sample_topk_ex;
         tripi_engine_generate_embeds_ex;
         tripi_engine_generate_embeds_handoff;
         tripi_engine_generate_gemma4_resume;

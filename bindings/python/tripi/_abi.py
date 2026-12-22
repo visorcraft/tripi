@@ -11,7 +11,7 @@ from typing import Dict, Tuple
 # ---- ABI version constants (packed as (MAJOR << 16) | MINOR) ----
 
 TRIPI_ENGINE_ABI_MAJOR: int = 1
-TRIPI_ENGINE_ABI_MINOR: int = 2
+TRIPI_ENGINE_ABI_MINOR: int = 3
 
 
 def tripi_engine_abi_make_version(major: int, minor: int) -> int:
@@ -21,6 +21,7 @@ def tripi_engine_abi_make_version(major: int, minor: int) -> int:
 TRIPI_ENGINE_ABI_V1_0: int = tripi_engine_abi_make_version(1, 0)
 TRIPI_ENGINE_ABI_V1_1: int = tripi_engine_abi_make_version(1, 1)
 TRIPI_ENGINE_ABI_V1_2: int = tripi_engine_abi_make_version(1, 2)
+TRIPI_ENGINE_ABI_V1_3: int = tripi_engine_abi_make_version(1, 3)
 TRIPI_ENGINE_ABI_VERSION: int = tripi_engine_abi_make_version(
     TRIPI_ENGINE_ABI_MAJOR, TRIPI_ENGINE_ABI_MINOR
 )
@@ -45,6 +46,7 @@ TRIPI_ABI_ERR_INTERNAL: int = -6
 
 TRIPI_ABI_GEN_OPTIONS_HEADER_SIZE: int = 16
 TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE: int = 64
+TRIPI_ABI_GEN_OPTIONS_V1_3_SIZE: int = 128
 TRIPI_ABI_GEN_OPT_FLAG_NONE: int = 0
 
 # ---- Streaming token callback prototype ----
@@ -149,14 +151,72 @@ class TriPiAbiGenStats(ctypes.Structure):
     ]
 
 
+class TriPiAbiLogitBias(ctypes.Structure):
+    """ABI v1.3 8-byte logit bias entry (align 4, zero padding)."""
+
+    _fields_ = [
+        ("token_id", ctypes.c_int32),
+        ("bias", ctypes.c_float),
+    ]
+
+
+class TriPiAbiLogprobAlt(ctypes.Structure):
+    """ABI v1.3 LP64 24-byte top-alternative logprob entry (align 8, zero padding)."""
+
+    _fields_ = [
+        ("token_id", ctypes.c_int32),
+        ("logprob", ctypes.c_float),
+        ("utf8_bytes", ctypes.c_void_p),
+        ("utf8_len", ctypes.c_size_t),
+    ]
+
+
+class TriPiAbiTokenLogprob(ctypes.Structure):
+    """ABI v1.3 LP64 48-byte per-token logprob event (align 8, zero padding)."""
+
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("token_id", ctypes.c_int32),
+        ("utf8_bytes", ctypes.c_void_p),
+        ("utf8_len", ctypes.c_size_t),
+        ("logprob", ctypes.c_float),
+        ("draw_prob", ctypes.c_float),
+        ("top_alternatives", ctypes.POINTER(TriPiAbiLogprobAlt)),
+        ("n_top_alternatives", ctypes.c_int32),
+        ("reserved", ctypes.c_uint32),
+    ]
+
+
+TriPiAbiLogprobCallback = ctypes.CFUNCTYPE(
+    ctypes.c_int,
+    ctypes.POINTER(TriPiAbiTokenLogprob),
+    ctypes.c_void_p,
+)
+
+
 class TriPiAbiGenOptions(ctypes.Structure):
-    """ABI v1.1+ versioned 64-byte request options struct (align 8, zero padding)."""
+    """ABI v1.3 versioned 128-byte request options struct (align 8, zero padding).
+
+    Preserves the frozen 16-byte header and 64-byte v1.1/v1.2 prefix verbatim.
+    """
 
     _fields_ = [
         ("struct_size", ctypes.c_uint32),
         ("abi_version", ctypes.c_uint32),
         ("flags", ctypes.c_uint64),
         ("reserved", ctypes.c_uint64 * 6),
+        ("min_p", ctypes.c_float),
+        ("typical_p", ctypes.c_float),
+        ("presence_penalty", ctypes.c_float),
+        ("frequency_penalty", ctypes.c_float),
+        ("penalty_window", ctypes.c_int32),
+        ("top_logprobs", ctypes.c_int32),
+        ("logprobs", ctypes.c_uint32),
+        ("n_logit_biases", ctypes.c_uint32),
+        ("logit_biases", ctypes.POINTER(TriPiAbiLogitBias)),
+        ("logprob_cb", TriPiAbiLogprobCallback),
+        ("logprob_user", ctypes.c_void_p),
+        ("reserved_v1_3", ctypes.c_uint64),
     ]
 
 
@@ -165,6 +225,9 @@ ABI_STRUCTS = {
     "TriPiAbiGenParams": TriPiAbiGenParams,
     "TriPiAbiEngineInfo": TriPiAbiEngineInfo,
     "TriPiAbiGenStats": TriPiAbiGenStats,
+    "TriPiAbiLogitBias": TriPiAbiLogitBias,
+    "TriPiAbiLogprobAlt": TriPiAbiLogprobAlt,
+    "TriPiAbiTokenLogprob": TriPiAbiTokenLogprob,
     "TriPiAbiGenOptions": TriPiAbiGenOptions,
 }
 
@@ -250,14 +313,59 @@ EXPECTED_LP64_LAYOUT: Dict[str, Tuple[int, int, Dict[str, Tuple[int, int]]]] = {
             "finish_reason": (56, 32),
         },
     ),
+    "TriPiAbiLogitBias": (
+        8,
+        4,
+        {
+            "token_id": (0, 4),
+            "bias": (4, 4),
+        },
+    ),
+    "TriPiAbiLogprobAlt": (
+        24,
+        8,
+        {
+            "token_id": (0, 4),
+            "logprob": (4, 4),
+            "utf8_bytes": (8, 8),
+            "utf8_len": (16, 8),
+        },
+    ),
+    "TriPiAbiTokenLogprob": (
+        48,
+        8,
+        {
+            "struct_size": (0, 4),
+            "token_id": (4, 4),
+            "utf8_bytes": (8, 8),
+            "utf8_len": (16, 8),
+            "logprob": (24, 4),
+            "draw_prob": (28, 4),
+            "top_alternatives": (32, 8),
+            "n_top_alternatives": (40, 4),
+            "reserved": (44, 4),
+        },
+    ),
     "TriPiAbiGenOptions": (
-        64,
+        128,
         8,
         {
             "struct_size": (0, 4),
             "abi_version": (4, 4),
             "flags": (8, 8),
             "reserved": (16, 48),
+            "min_p": (64, 4),
+            "typical_p": (68, 4),
+            "presence_penalty": (72, 4),
+            "frequency_penalty": (76, 4),
+            "penalty_window": (80, 4),
+            "top_logprobs": (84, 4),
+            "logprobs": (88, 4),
+            "n_logit_biases": (92, 4),
+            "logit_biases": (96, 8),
+            "logprob_cb": (104, 8),
+            "logprob_user": (112, 8),
+            "reserved_v1_3": (120, 8),
         },
     ),
 }

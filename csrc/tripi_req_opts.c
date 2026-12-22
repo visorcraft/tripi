@@ -235,6 +235,10 @@ int tripi_req_opts_validate(const TriPiReqOptions *opts, int vocab_opt,
         set_err(err_buf, err_cap, "top_logprobs > 0 requires logprobs=true");
         return -1;
     }
+    if (opts->logprob_sink != NULL && !opts->logprobs) {
+        set_err(err_buf, err_cap, "logprob_sink requires logprobs=true");
+        return -1;
+    }
 
     /* Grammar / schema / regex constraint */
     if (opts->constraint_kind == TRIPI_CONSTRAINT_NONE) {
@@ -405,6 +409,8 @@ int tripi_req_opts_clone(const TriPiReqOptions *src, TriPiReqOptions *dst) {
     tmp.mirostat_eta         = src->mirostat_eta;
     tmp.logprobs             = src->logprobs;
     tmp.top_logprobs         = src->top_logprobs;
+    tmp.logprob_sink         = src->logprob_sink;
+    tmp.logprob_sink_user    = src->logprob_sink_user;
     tmp.constraint_kind      = src->constraint_kind;
     tmp.constraint_strict    = src->constraint_strict;
     tmp.spec_prefill_mode    = src->spec_prefill_mode;
@@ -495,12 +501,13 @@ int tripi_req_opts_from_abi(const TriPiAbiGenOptions *abi_opts,
     if (abi_opts) {
         uint32_t opts_size = read_u32_unaligned(abi_opts);
         if (opts_size != TRIPI_ABI_GEN_OPTIONS_HEADER_SIZE &&
-            opts_size != TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE) {
+            opts_size != TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE &&
+            opts_size != TRIPI_ABI_GEN_OPTIONS_V1_3_SIZE) {
             goto fail;
         }
         TriPiAbiGenOptions resolved;
         memset(&resolved, 0, sizeof(resolved));
-        resolved.struct_size = TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE;
+        resolved.struct_size = TRIPI_ABI_GEN_OPTIONS_V1_3_SIZE;
         resolved.abi_version = TRIPI_ENGINE_ABI_VERSION;
         resolved.flags       = TRIPI_ABI_GEN_OPT_FLAG_NONE;
         /* Copy only caller-defined bytes so omitted trailing fields keep defaults. */
@@ -513,6 +520,9 @@ int tripi_req_opts_from_abi(const TriPiAbiGenOptions *abi_opts,
             opt_min > TRIPI_ENGINE_ABI_MINOR) {
             goto fail;
         }
+        if (opts_size == TRIPI_ABI_GEN_OPTIONS_V1_3_SIZE && opt_min < 3u) {
+            goto fail;
+        }
         const uint64_t known_abi_flags = TRIPI_ABI_GEN_OPT_FLAG_NONE;
         if ((resolved.flags & ~known_abi_flags) != 0ULL) {
             goto fail;
@@ -520,6 +530,38 @@ int tripi_req_opts_from_abi(const TriPiAbiGenOptions *abi_opts,
         for (size_t i = 0; i < sizeof(resolved.reserved) / sizeof(resolved.reserved[0]); i++) {
             if (resolved.reserved[i] != 0ULL) {
                 goto fail;
+            }
+        }
+        if (resolved.reserved_v1_3 != 0ULL) {
+            goto fail;
+        }
+        if (opts_size == TRIPI_ABI_GEN_OPTIONS_V1_3_SIZE) {
+            if (resolved.logprobs > 1u) {
+                goto fail;
+            }
+            if (resolved.logprob_cb != NULL && resolved.logprobs == 0u) {
+                goto fail;
+            }
+            if (resolved.n_logit_biases > TRIPI_REQ_OPTS_MAX_LOGIT_BIAS) {
+                goto fail;
+            }
+            if ((resolved.n_logit_biases > 0u && !resolved.logit_biases) ||
+                (resolved.n_logit_biases == 0u && resolved.logit_biases != NULL)) {
+                goto fail;
+            }
+            out_opts->min_p             = resolved.min_p;
+            out_opts->typical_p         = resolved.typical_p;
+            out_opts->presence_penalty  = resolved.presence_penalty;
+            out_opts->frequency_penalty = resolved.frequency_penalty;
+            out_opts->penalty_window    = resolved.penalty_window;
+            out_opts->logprobs          = (resolved.logprobs != 0u);
+            out_opts->top_logprobs      = resolved.top_logprobs;
+            for (uint32_t i = 0; i < resolved.n_logit_biases; i++) {
+                if (tripi_req_opts_add_logit_bias(out_opts,
+                                                  resolved.logit_biases[i].token_id,
+                                                  resolved.logit_biases[i].bias) != 0) {
+                    goto fail;
+                }
             }
         }
     }
@@ -568,7 +610,7 @@ bool tripi_req_opts_has_sampling_extensions(const TriPiReqOptions *opts) {
     if (opts->xtc_probability > 0.0f) return true;
     if (opts->mirostat_mode != 0) return true;
     if (opts->n_logit_biases > 0u) return true;
-    if (opts->logprobs || opts->top_logprobs > 0) return true;
+    if (opts->logprobs || opts->top_logprobs > 0 || opts->logprob_sink != NULL) return true;
     if (opts->constraint_kind != TRIPI_CONSTRAINT_NONE) return true;
     return false;
 }
@@ -638,7 +680,9 @@ bool tripi_req_opts_equal(const TriPiReqOptions *a, const TriPiReqOptions *b) {
             return false;
         }
     }
-    if (a->logprobs != b->logprobs || a->top_logprobs != b->top_logprobs) return false;
+    if (a->logprobs != b->logprobs || a->top_logprobs != b->top_logprobs ||
+        a->logprob_sink != b->logprob_sink ||
+        a->logprob_sink_user != b->logprob_sink_user) return false;
     if (a->constraint_kind != b->constraint_kind ||
         a->constraint_strict != b->constraint_strict ||
         a->constraint_spec_len != b->constraint_spec_len) {

@@ -337,6 +337,18 @@ static int               g_gen_calls     = 0;
 static TriPiEngineConfig g_last_create_cfg;
 static char              g_last_gguf_path[256];
 
+/* Recorded lowered TriPiReqOptions from the most recent generate_ids_opts call */
+static bool              g_last_opts_seen        = false;
+static float             g_last_min_p            = 0.0f;
+static float             g_last_typical_p        = 1.0f;
+static float             g_last_presence_penalty = 0.0f;
+static float             g_last_frequency_penalty = 0.0f;
+static int32_t           g_last_penalty_window   = 0;
+static bool              g_last_logprobs         = false;
+static int32_t           g_last_top_logprobs     = 0;
+static uint32_t          g_last_n_biases         = 0u;
+static TriPiLogitBias    g_last_biases[8];
+
 static const TriPiArchDescriptor g_harness_descs[3] = {
     { .name = "dense",    .family = TRIPI_FAMILY_DENSE },
     { .name = "moe",      .family = TRIPI_FAMILY_MOE   },
@@ -572,10 +584,68 @@ int tripi_engine_generate_ids_opts(TriPiEngine *eng,
                                    TriPiTokenCallback cb, void *cb_user,
                                    int32_t **out_ids_opt, int *out_n_ids_opt,
                                    TriPiGenStats *out_stats) {
-    (void)opts;
-    return tripi_engine_generate_ids(eng, prompt_ids, n_prompt, params,
-                                     cb, cb_user,
-                                     out_ids_opt, out_n_ids_opt, out_stats);
+    g_last_opts_seen = (opts != NULL);
+    if (opts) {
+        g_last_min_p             = opts->min_p;
+        g_last_typical_p         = opts->typical_p;
+        g_last_presence_penalty  = opts->presence_penalty;
+        g_last_frequency_penalty = opts->frequency_penalty;
+        g_last_penalty_window    = opts->penalty_window;
+        g_last_logprobs          = opts->logprobs;
+        g_last_top_logprobs      = opts->top_logprobs;
+        g_last_n_biases          = opts->n_logit_biases;
+        for (uint32_t i = 0u; i < opts->n_logit_biases && i < 8u; i++) {
+            g_last_biases[i] = opts->logit_biases[i];
+        }
+    }
+
+    int32_t *local_ids = NULL;
+    int local_n = 0;
+    int rc = tripi_engine_generate_ids(eng, prompt_ids, n_prompt, params,
+                                       cb, cb_user,
+                                       &local_ids, &local_n, out_stats);
+    if (rc == 0 && opts && opts->logprobs && opts->logprob_sink && local_ids) {
+        for (int i = 0; i < local_n; i++) {
+            char piece[16];
+            int plen = snprintf(piece, sizeof(piece), "t%d", (int)local_ids[i]);
+            TriPiLogprobAltInfo alts[2];
+            char a0[16], a1[16];
+            int l0 = snprintf(a0, sizeof(a0), "a%d", (int)local_ids[i]);
+            int l1 = snprintf(a1, sizeof(a1), "b%d", (int)((local_ids[i] + 1) % 997));
+            alts[0].token_id   = local_ids[i];
+            alts[0].utf8_bytes = a0;
+            alts[0].utf8_len   = (size_t)l0;
+            alts[0].logprob    = -0.25f;
+            alts[1].token_id   = (local_ids[i] + 1) % 997;
+            alts[1].utf8_bytes = a1;
+            alts[1].utf8_len   = (size_t)l1;
+            alts[1].logprob    = -1.50f;
+            int32_t n_alts = (opts->top_logprobs > 2) ? 2 : opts->top_logprobs;
+            TriPiTokenLogprob ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.token_id           = local_ids[i];
+            ev.utf8_bytes         = piece;
+            ev.utf8_len           = (size_t)plen;
+            ev.logprob            = -0.25f;
+            ev.draw_prob          = 0.80f;
+            ev.top_alternatives   = (n_alts > 0) ? alts : NULL;
+            ev.n_top_alternatives = n_alts;
+            if (opts->logprob_sink(&ev, opts->logprob_sink_user) != 0) {
+                if (out_stats) {
+                    snprintf(out_stats->finish_reason, sizeof(out_stats->finish_reason), "cancelled");
+                }
+                break;
+            }
+        }
+    }
+    if (out_ids_opt) {
+        *out_ids_opt = local_ids;
+        if (out_n_ids_opt) *out_n_ids_opt = local_n;
+    } else {
+        if (out_n_ids_opt) *out_n_ids_opt = local_n;
+        free(local_ids);
+    }
+    return rc;
 }
 
 /* ============================================================================
@@ -623,42 +693,45 @@ static NOINLINE TriPiAbiGenOptions pass_abi_opts_byval(TriPiAbiGenOptions o) {
  * ============================================================================ */
 static int test_version_negotiation(void) {
     uint32_t actual = 0xDEADBEEFu;
-    CHECK(tripi_engine_abi_version() == TRIPI_ENGINE_ABI_V1_2,
-          "runtime ABI version must be 0x00010002 (got 0x%08x)", tripi_engine_abi_version());
-    CHECK(TRIPI_ENGINE_ABI_MAJOR == 1u && TRIPI_ENGINE_ABI_MINOR == 2u,
-          "header ABI major/minor constants must be 1.2");
+    CHECK(tripi_engine_abi_version() == TRIPI_ENGINE_ABI_V1_3,
+          "runtime ABI version must be 0x00010003 (got 0x%08x)", tripi_engine_abi_version());
+    CHECK(TRIPI_ENGINE_ABI_MAJOR == 1u && TRIPI_ENGINE_ABI_MINOR == 3u,
+          "header ABI major/minor constants must be 1.3");
 
-    /* v1.0, v1.1, and v1.2 callers accepted on v1.2 runtime */
+    /* v1.0, v1.1, v1.2, and v1.3 callers accepted on v1.3 runtime */
     CHECK(tripi_engine_check_abi(TRIPI_ABI_V1_0_VERSION, &actual) == 0 &&
-          actual == TRIPI_ENGINE_ABI_V1_2, "v1.0 caller must be accepted by v1.2 runtime");
+          actual == TRIPI_ENGINE_ABI_V1_3, "v1.0 caller must be accepted by v1.3 runtime");
     actual = 0;
     CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_V1_1, &actual) == 0 &&
-          actual == TRIPI_ENGINE_ABI_V1_2, "v1.1 caller must be accepted by v1.2 runtime");
+          actual == TRIPI_ENGINE_ABI_V1_3, "v1.1 caller must be accepted by v1.3 runtime");
     actual = 0;
     CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_V1_2, &actual) == 0 &&
-          actual == TRIPI_ENGINE_ABI_V1_2, "v1.2 caller must be accepted by v1.2 runtime");
+          actual == TRIPI_ENGINE_ABI_V1_3, "v1.2 caller must be accepted by v1.3 runtime");
+    actual = 0;
+    CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_V1_3, &actual) == 0 &&
+          actual == TRIPI_ENGINE_ABI_V1_3, "v1.3 caller must be accepted by v1.3 runtime");
 
     /* NULL out_actual safe on both pass and fail */
     CHECK(tripi_engine_check_abi(TRIPI_ABI_V1_0_VERSION, NULL) == 0, "NULL out_actual pass");
-    CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_MAKE_VERSION(1u, 3u), NULL) != 0,
+    CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_MAKE_VERSION(1u, 4u), NULL) != 0,
           "NULL out_actual fail");
 
     /* Newer minor rejected, actual still populated */
     actual = 0;
-    CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_MAKE_VERSION(1u, 3u), &actual) != 0 &&
-          actual == TRIPI_ENGINE_ABI_V1_2, "v1.3 caller must fail on v1.2 runtime");
+    CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_MAKE_VERSION(1u, 4u), &actual) != 0 &&
+          actual == TRIPI_ENGINE_ABI_V1_3, "v1.4 caller must fail on v1.3 runtime");
     CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_MAKE_VERSION(1u, 0xFFFFu), &actual) != 0 &&
-          actual == TRIPI_ENGINE_ABI_V1_2, "v1.65535 caller must fail");
+          actual == TRIPI_ENGINE_ABI_V1_3, "v1.65535 caller must fail");
 
     /* Mismatched major (older and newer) rejected */
     CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_MAKE_VERSION(0u, 0u), &actual) != 0 &&
-          actual == TRIPI_ENGINE_ABI_V1_2, "v0.0 caller must fail");
+          actual == TRIPI_ENGINE_ABI_V1_3, "v0.0 caller must fail");
     CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_MAKE_VERSION(0u, 1u), &actual) != 0 &&
-          actual == TRIPI_ENGINE_ABI_V1_2, "v0.1 caller must fail");
+          actual == TRIPI_ENGINE_ABI_V1_3, "v0.1 caller must fail");
     CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_MAKE_VERSION(2u, 0u), &actual) != 0 &&
-          actual == TRIPI_ENGINE_ABI_V1_2, "v2.0 caller must fail");
+          actual == TRIPI_ENGINE_ABI_V1_3, "v2.0 caller must fail");
     CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_MAKE_VERSION(2u, 1u), &actual) != 0 &&
-          actual == TRIPI_ENGINE_ABI_V1_2, "v2.1 caller must fail");
+          actual == TRIPI_ENGINE_ABI_V1_3, "v2.1 caller must fail");
 
     const char *vstr = tripi_engine_version_string();
     CHECK(vstr != NULL && strcmp(vstr, TRIPI_VERSION) == 0, "version string matches header");
@@ -819,15 +892,17 @@ static int test_sized_default_initializers(void) {
               "gen_params_default_sized must not write beyond sizeof(TriPiAbiGenParams)");
     }
 
-    /* 3c. tripi_abi_gen_options_default_sized */
+    /* 3c. tripi_abi_gen_options_default_sized (16B header, 64B v1.1/v1.2, 128B v1.3) */
     {
         CHECK(tripi_abi_gen_options_default_sized(NULL, sizeof(TriPiAbiGenOptions)) != 0,
               "gen_options_default_sized NULL rejected");
 
         /* Undersized & unrecognized intermediate sizes must fail with zero bytes written */
-        const size_t bad_caps[] = { 0u, 1u, 4u, 8u, 12u, 15u, 17u, 24u, 32u, 48u, 63u };
+        const size_t bad_caps[] = {
+            0u, 1u, 4u, 8u, 12u, 15u, 17u, 24u, 32u, 48u, 63u, 65u, 72u, 96u, 127u
+        };
         for (size_t i = 0; i < sizeof(bad_caps) / sizeof(bad_caps[0]); i++) {
-            uint8_t buf[128];
+            uint8_t buf[192];
             memset(buf, GUARD_BYTE, sizeof(buf));
             CHECK(tripi_abi_gen_options_default_sized((TriPiAbiGenOptions *)buf, bad_caps[i]) != 0,
                   "gen_options_default_sized cap %zu must fail", bad_caps[i]);
@@ -847,11 +922,11 @@ static int test_sized_default_initializers(void) {
         memcpy(&sz,  hdr_heap + 0, 4);
         memcpy(&ver, hdr_heap + 4, 4);
         memcpy(&fl,  hdr_heap + 8, 8);
-        CHECK(sz == TRIPI_ABI_GEN_OPTIONS_HEADER_SIZE && ver == TRIPI_ENGINE_ABI_V1_2 && fl == 0ULL,
+        CHECK(sz == TRIPI_ABI_GEN_OPTIONS_HEADER_SIZE && ver == TRIPI_ENGINE_ABI_V1_3 && fl == 0ULL,
               "16B header opts fields incorrect");
         free(hdr_heap);
 
-        struct { uint8_t pre[GUARD_LEN]; uint8_t payload[128]; uint8_t post[GUARD_LEN]; } g;
+        struct { uint8_t pre[GUARD_LEN]; uint8_t payload[192]; uint8_t post[GUARD_LEN]; } g;
         memset(&g, GUARD_BYTE, sizeof(g));
         CHECK(tripi_abi_gen_options_default_sized((TriPiAbiGenOptions *)g.payload,
                                                   TRIPI_ABI_GEN_OPTIONS_HEADER_SIZE) == 0,
@@ -861,31 +936,70 @@ static int test_sized_default_initializers(void) {
               "16B opts must not write past byte 16");
         CHECK(guard_intact(g.post, GUARD_LEN, GUARD_BYTE), "16B opts post-guard");
 
-        /* Full v1.1/v1.2 size (64 bytes) on tight heap buffer */
+        /* Frozen v1.1/v1.2 milestone (64 bytes): tight heap allocation + stack guard test */
+        uint8_t *v11_heap = (uint8_t *)malloc(TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE);
+        CHECK(v11_heap != NULL, "malloc 64B v1.1 opts");
+        memset(v11_heap, GUARD_BYTE, TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE);
+        CHECK(tripi_abi_gen_options_default_sized((TriPiAbiGenOptions *)v11_heap,
+                                                  TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE) == 0,
+              "gen_options_default_sized 64B must succeed");
+        memcpy(&sz,  v11_heap + 0, 4);
+        memcpy(&ver, v11_heap + 4, 4);
+        memcpy(&fl,  v11_heap + 8, 8);
+        CHECK(sz == TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE && ver == TRIPI_ENGINE_ABI_V1_3 && fl == 0ULL,
+              "64B v1.1 opts header fields");
+        for (size_t off = 16u; off < 64u; off++) {
+            CHECK(v11_heap[off] == 0u, "64B v1.1 opts reserved zeroed at %zu", off);
+        }
+        free(v11_heap);
+
+        memset(&g, GUARD_BYTE, sizeof(g));
+        CHECK(tripi_abi_gen_options_default_sized((TriPiAbiGenOptions *)g.payload,
+                                                  TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE) == 0,
+              "gen_options_default_sized 64B stack");
+        CHECK(guard_intact(g.pre, GUARD_LEN, GUARD_BYTE), "64B opts pre-guard");
+        CHECK(guard_intact(g.payload + 64, sizeof(g.payload) - 64, GUARD_BYTE),
+              "64B opts must not write past byte 64");
+        CHECK(guard_intact(g.post, GUARD_LEN, GUARD_BYTE), "64B opts post-guard");
+
+        /* Full v1.3 size (128 bytes) on tight heap buffer */
         TriPiAbiGenOptions *full_heap = (TriPiAbiGenOptions *)malloc(sizeof(*full_heap));
-        CHECK(full_heap != NULL, "malloc 64B full opts");
+        CHECK(full_heap != NULL, "malloc 128B full opts");
         memset(full_heap, GUARD_BYTE, sizeof(*full_heap));
         CHECK(tripi_abi_gen_options_default_sized(full_heap, sizeof(*full_heap)) == 0,
-              "gen_options_default_sized 64B must succeed");
-        CHECK(full_heap->struct_size == TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE &&
-              full_heap->abi_version == TRIPI_ENGINE_ABI_V1_2 &&
-              full_heap->flags == 0ULL, "64B full opts header fields");
+              "gen_options_default_sized 128B must succeed");
+        CHECK(full_heap->struct_size == TRIPI_ABI_GEN_OPTIONS_V1_3_SIZE &&
+              full_heap->abi_version == TRIPI_ENGINE_ABI_V1_3 &&
+              full_heap->flags == 0ULL &&
+              full_heap->min_p == 0.0f &&
+              full_heap->typical_p == 1.0f &&
+              full_heap->presence_penalty == 0.0f &&
+              full_heap->frequency_penalty == 0.0f &&
+              full_heap->penalty_window == 0 &&
+              full_heap->top_logprobs == 0 &&
+              full_heap->logprobs == 0u &&
+              full_heap->n_logit_biases == 0u &&
+              full_heap->logit_biases == NULL &&
+              full_heap->logprob_cb == NULL &&
+              full_heap->logprob_user == NULL &&
+              full_heap->reserved_v1_3 == 0ULL,
+              "128B full v1.3 opts fields");
         for (size_t i = 0; i < 6; i++) {
-            CHECK(full_heap->reserved[i] == 0ULL, "64B full opts reserved[%zu] zeroed", i);
+            CHECK(full_heap->reserved[i] == 0ULL, "128B full opts reserved[%zu] zeroed", i);
         }
         free(full_heap);
 
-        /* Oversized future capacity (128 bytes): writes ONLY 64 bytes, leaves [64..128) intact */
+        /* Oversized future capacity (192 bytes): writes ONLY 128 bytes, leaves [128..192) intact */
         memset(&g, GUARD_BYTE, sizeof(g));
         CHECK(tripi_abi_gen_options_default_sized((TriPiAbiGenOptions *)g.payload, sizeof(g.payload)) == 0,
-              "gen_options_default_sized 128B oversized cap must succeed");
-        CHECK(guard_intact(g.pre, GUARD_LEN, GUARD_BYTE), "128B opts pre-guard");
-        CHECK(guard_intact(g.post, GUARD_LEN, GUARD_BYTE), "128B opts post-guard");
+              "gen_options_default_sized 192B oversized cap must succeed");
+        CHECK(guard_intact(g.pre, GUARD_LEN, GUARD_BYTE), "192B opts pre-guard");
+        CHECK(guard_intact(g.post, GUARD_LEN, GUARD_BYTE), "192B opts post-guard");
         memcpy(&sz, g.payload, 4);
-        CHECK(sz == TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE, "128B oversized stamps 64B supported size");
-        CHECK(guard_intact(g.payload + TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE,
-                           sizeof(g.payload) - TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE, GUARD_BYTE),
-              "128B oversized must not write past 64B supported size");
+        CHECK(sz == TRIPI_ABI_GEN_OPTIONS_V1_3_SIZE, "192B oversized stamps 128B supported size");
+        CHECK(guard_intact(g.payload + TRIPI_ABI_GEN_OPTIONS_V1_3_SIZE,
+                           sizeof(g.payload) - TRIPI_ABI_GEN_OPTIONS_V1_3_SIZE, GUARD_BYTE),
+              "192B oversized must not write past 128B supported size");
     }
 
     return 0;
@@ -899,6 +1013,29 @@ typedef struct {
     int32_t ids[32];
     int     cancel_after;
 } CbLog;
+
+typedef struct {
+    int     calls;
+    int32_t ids[32];
+    float   logprobs[32];
+    float   draw_probs[32];
+    int32_t n_alts[32];
+    int     cancel_after;
+} LpCbLog;
+
+static int test_lp_cb(const TriPiAbiTokenLogprob *ev, void *user) {
+    LpCbLog *log = (LpCbLog *)user;
+    if (!ev || ev->struct_size != sizeof(TriPiAbiTokenLogprob) || ev->reserved != 0u) return 1;
+    if (log->calls < 32) {
+        log->ids[log->calls]        = ev->token_id;
+        log->logprobs[log->calls]   = ev->logprob;
+        log->draw_probs[log->calls] = ev->draw_prob;
+        log->n_alts[log->calls]     = ev->n_top_alternatives;
+    }
+    log->calls++;
+    if (log->cancel_after > 0 && log->calls >= log->cancel_after) return 1;
+    return 0;
+}
 
 static int test_tok_cb(int32_t token_id, const char *utf8_piece, size_t piece_len, void *user) {
     CbLog *log = (CbLog *)user;
@@ -1115,39 +1252,132 @@ static int test_padding_sizes_and_generate_ex(void) {
         tripi_abi_free(ex_ids);
     }
 
-    /* 4h. tripi_abi_engine_generate_ids_ex: full 64-byte v1.1 opts + callback cancellation */
+    /* 4h. tripi_abi_engine_generate_ids_ex: frozen 64-byte v1.1/v1.2 opts + 128-byte v1.3 opts */
     {
-        TriPiAbiGenOptions opts;
-        CHECK(tripi_abi_gen_options_default_sized(&opts, sizeof(opts)) == 0, "init 64B opts");
+        /* Tight 64-byte heap allocation for preserved v1.1 & v1.2 callers (no OOB read under ASan!) */
+        uint8_t *v11_opts = (uint8_t *)malloc(TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE);
+        CHECK(v11_opts != NULL, "malloc 64B v11_opts");
+        CHECK(tripi_abi_gen_options_default_sized((TriPiAbiGenOptions *)v11_opts,
+                                                  TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE) == 0,
+              "init 64B v11_opts");
+        uint32_t v11_ver = TRIPI_ENGINE_ABI_V1_1;
+        memcpy(v11_opts + 4, &v11_ver, 4);
         int32_t *ex_ids = NULL;
         int ex_n = 0;
         TriPiAbiGenStats ex_st;
         memset(&ex_st, 0, sizeof(ex_st));
         ex_st.struct_size = (uint32_t)sizeof(ex_st);
+        CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 4, &gp_clean,
+                                               (const TriPiAbiGenOptions *)v11_opts,
+                                               NULL, NULL, &ex_ids, &ex_n, &ex_st) == 0,
+              "64B v1.1 caller opts must stay accepted on v1.3 runtime");
+        CHECK(ex_n == ref_n && memcmp(ex_ids, ref_ids, (size_t)ref_n * sizeof(int32_t)) == 0,
+              "64B v1.1 opts parity on v1.3 runtime");
+        tripi_abi_free(ex_ids);
+
+        uint32_t v12_ver = TRIPI_ENGINE_ABI_V1_2;
+        memcpy(v11_opts + 4, &v12_ver, 4);
+        ex_ids = NULL;
+        ex_n = 0;
+        memset(&ex_st, 0, sizeof(ex_st));
+        ex_st.struct_size = (uint32_t)sizeof(ex_st);
+        CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 4, &gp_clean,
+                                               (const TriPiAbiGenOptions *)v11_opts,
+                                               NULL, NULL, &ex_ids, &ex_n, &ex_st) == 0,
+              "64B v1.2 caller opts must stay accepted on v1.3 runtime");
+        CHECK(ex_n == ref_n && memcmp(ex_ids, ref_ids, (size_t)ref_n * sizeof(int32_t)) == 0,
+              "64B v1.2 opts parity on v1.3 runtime");
+        tripi_abi_free(ex_ids);
+        free(v11_opts);
+
+        /* 64B opts in a 128B buffer whose omitted bytes [64..127] are poisoned with 0xFF */
+        uint8_t v11_poison[TRIPI_ABI_GEN_OPTIONS_V1_3_SIZE];
+        memset(v11_poison, 0xFF, sizeof(v11_poison));
+        CHECK(tripi_abi_gen_options_default_sized((TriPiAbiGenOptions *)v11_poison,
+                                                  TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE) == 0,
+              "init 64B inside poisoned 128B");
+        CHECK(guard_intact(v11_poison + 64, 64u, 0xFFu), "64B init left [64..127] untouched");
+        ex_ids = NULL;
+        ex_n = 0;
+        CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 4, &gp_clean,
+                                               (const TriPiAbiGenOptions *)v11_poison,
+                                               NULL, NULL, &ex_ids, &ex_n, NULL) == 0,
+              "64B opts must ignore poisoned omitted bytes [64..127]");
+        CHECK(ex_n == ref_n && memcmp(ex_ids, ref_ids, (size_t)ref_n * sizeof(int32_t)) == 0,
+              "64B poisoned-tail opts parity");
+        tripi_abi_free(ex_ids);
+
+        /* Full 128B v1.3 default opts match legacy generate_ids */
+        TriPiAbiGenOptions opts;
+        CHECK(tripi_abi_gen_options_default_sized(&opts, sizeof(opts)) == 0, "init 128B opts");
+        ex_ids = NULL;
+        ex_n = 0;
+        memset(&ex_st, 0, sizeof(ex_st));
+        ex_st.struct_size = (uint32_t)sizeof(ex_st);
         CbLog ex_cb = {0};
         CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 4, &gp_clean, &opts,
                                                test_tok_cb, &ex_cb, &ex_ids, &ex_n, &ex_st) == 0,
-              "generate_ids_ex with 64B opts must succeed");
+              "generate_ids_ex with 128B default opts must succeed");
         CHECK(ex_n == ref_n && memcmp(ex_ids, ref_ids, (size_t)ref_n * sizeof(int32_t)) == 0 &&
               memcmp(&ex_st, &ref_st.st, sizeof(ex_st)) == 0,
-              "64B default opts must match legacy generate_ids");
+              "128B default opts must match legacy generate_ids");
         tripi_abi_free(ex_ids);
 
-        /* Preserved v1.1 caller abi_version must ALSO be accepted on v1.2 runtime */
-        opts.abi_version = TRIPI_ENGINE_ABI_V1_1;
+        /* Full 128B v1.3 sampler controls + canonicalized logit_biases + logprob_cb bridge */
+        TriPiAbiLogitBias biases[2] = { { 20, -1.5f }, { 5, 2.5f } };
+        LpCbLog lp_log = {0};
+        opts.min_p             = 0.10f;
+        opts.typical_p         = 0.85f;
+        opts.presence_penalty  = 0.50f;
+        opts.frequency_penalty = -0.25f;
+        opts.penalty_window    = 32;
+        opts.logprobs          = 1u;
+        opts.top_logprobs      = 2;
+        opts.n_logit_biases    = 2u;
+        opts.logit_biases      = biases;
+        opts.logprob_cb        = test_lp_cb;
+        opts.logprob_user      = &lp_log;
         ex_ids = NULL;
         ex_n = 0;
         memset(&ex_st, 0, sizeof(ex_st));
         ex_st.struct_size = (uint32_t)sizeof(ex_st);
         CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 4, &gp_clean, &opts,
                                                NULL, NULL, &ex_ids, &ex_n, &ex_st) == 0,
-              "v1.1 caller opts.abi_version must stay accepted on v1.2 runtime");
-        CHECK(ex_n == ref_n && memcmp(ex_ids, ref_ids, (size_t)ref_n * sizeof(int32_t)) == 0,
-              "v1.1 opts parity on v1.2 runtime");
+              "128B v1.3 sampler + logprobs opts must succeed");
+        CHECK(g_last_opts_seen &&
+              fabsf(g_last_min_p - 0.10f) < 1e-6f &&
+              fabsf(g_last_typical_p - 0.85f) < 1e-6f &&
+              fabsf(g_last_presence_penalty - 0.50f) < 1e-6f &&
+              fabsf(g_last_frequency_penalty - (-0.25f)) < 1e-6f &&
+              g_last_penalty_window == 32 &&
+              g_last_logprobs && g_last_top_logprobs == 2 &&
+              g_last_n_biases == 2u &&
+              g_last_biases[0].token_id == 5 && fabsf(g_last_biases[0].bias - 2.5f) < 1e-6f &&
+              g_last_biases[1].token_id == 20 && fabsf(g_last_biases[1].bias - (-1.5f)) < 1e-6f,
+              "v1.3 sampler options and sorted logit_biases lowered accurately");
+        CHECK(lp_log.calls == ref_n && lp_log.ids[0] == ref_ids[0] &&
+              fabsf(lp_log.logprobs[0] - (-0.25f)) < 1e-6f &&
+              fabsf(lp_log.draw_probs[0] - 0.80f) < 1e-6f &&
+              lp_log.n_alts[0] == 2,
+              "v1.3 logprob_cb bridge delivered aligned token + alternatives");
         tripi_abi_free(ex_ids);
-        opts.abi_version = TRIPI_ENGINE_ABI_V1_2;
+
+        /* Callback cancellation via logprob_cb */
+        LpCbLog lp_cancel = { .cancel_after = 2 };
+        opts.logprob_user = &lp_cancel;
+        ex_ids = NULL;
+        ex_n = 0;
+        memset(&ex_st, 0, sizeof(ex_st));
+        ex_st.struct_size = (uint32_t)sizeof(ex_st);
+        CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 4, &gp_clean, &opts,
+                                               NULL, NULL, &ex_ids, &ex_n, &ex_st) == 0,
+              "v1.3 logprob_cb cancellation");
+        CHECK(lp_cancel.calls == 2 && strcmp(ex_st.finish_reason, "cancelled") == 0,
+              "v1.3 logprob_cb cancel propagated");
+        tripi_abi_free(ex_ids);
 
         /* Callback cancellation & NULL params (default params) */
+        CHECK(tripi_abi_gen_options_default_sized(&opts, sizeof(opts)) == 0, "reinit 128B opts");
         CbLog cancel_cb = { .cancel_after = 2 };
         ex_ids = NULL;
         ex_n = 0;
@@ -1162,7 +1392,7 @@ static int test_padding_sizes_and_generate_ex(void) {
         tripi_abi_free(ex_ids);
     }
 
-    /* 4i. Strict rejection matrix for generate_ids_ex (bad sizes, versions, flags, reserved) */
+    /* 4i. Strict rejection matrix for generate_ids_ex (bad sizes, versions, flags, reserved, v1.3 fields) */
     {
         int gen_before = g_gen_calls;
         struct { uint8_t pre[GUARD_LEN]; TriPiAbiGenStats st; uint8_t post[GUARD_LEN]; } guard_st;
@@ -1173,7 +1403,7 @@ static int test_padding_sizes_and_generate_ex(void) {
         uint32_t *tiny_opts = (uint32_t *)malloc(sizeof(uint32_t));
         CHECK(tiny_opts != NULL, "malloc tiny_opts");
         const uint32_t bad_opt_sizes[] = {
-            0u, 1u, 4u, 8u, 12u, 15u, 17u, 20u, 24u, 32u, 48u, 63u, 65u, 72u, 96u, 128u, UINT32_MAX
+            0u, 1u, 4u, 8u, 12u, 15u, 17u, 20u, 24u, 32u, 48u, 63u, 65u, 72u, 96u, 127u, 129u, 192u, UINT32_MAX
         };
         for (size_t i = 0; i < sizeof(bad_opt_sizes) / sizeof(bad_opt_sizes[0]); i++) {
             *tiny_opts = bad_opt_sizes[i];
@@ -1194,22 +1424,22 @@ static int test_padding_sizes_and_generate_ex(void) {
         }
         free(tiny_opts);
 
-        /* Bad opts->abi_version on both 16-byte header and 64-byte full opts */
+        /* Bad opts->abi_version on 16-byte header, 64-byte v1.1, and 128-byte v1.3 opts */
         const uint32_t bad_vers[] = {
             0u,
             TRIPI_ABI_V1_0_VERSION, /* options struct did not exist in v1.0 */
-            TRIPI_ENGINE_ABI_MAKE_VERSION(1u, 3u),
+            TRIPI_ENGINE_ABI_MAKE_VERSION(1u, 4u),
             TRIPI_ENGINE_ABI_MAKE_VERSION(2u, 0u),
             TRIPI_ENGINE_ABI_MAKE_VERSION(2u, 1u),
             0xFFFFFFFFu,
         };
         for (size_t i = 0; i < sizeof(bad_vers) / sizeof(bad_vers[0]); i++) {
-            TriPiAbiGenOptions o64;
-            CHECK(tripi_abi_gen_options_default_sized(&o64, sizeof(o64)) == 0, "init o64");
-            o64.abi_version = bad_vers[i];
-            CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 4, &gp_clean, &o64,
+            TriPiAbiGenOptions o128;
+            CHECK(tripi_abi_gen_options_default_sized(&o128, sizeof(o128)) == 0, "init o128");
+            o128.abi_version = bad_vers[i];
+            CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 4, &gp_clean, &o128,
                                                    NULL, NULL, NULL, NULL, NULL) != 0,
-                  "64B opts bad abi_version 0x%08x must fail", bad_vers[i]);
+                  "128B opts bad abi_version 0x%08x must fail", bad_vers[i]);
 
             uint8_t *o16 = (uint8_t *)malloc(TRIPI_ABI_GEN_OPTIONS_HEADER_SIZE);
             CHECK(o16 != NULL, "malloc o16");
@@ -1222,15 +1452,29 @@ static int test_padding_sizes_and_generate_ex(void) {
             free(o16);
         }
 
-        /* Unknown opts->flags on both 16-byte header and 64-byte full opts */
+        /* 128B struct requires abi_version >= v1.3 (reject v1.1 / v1.2 with struct_size == 128) */
+        {
+            TriPiAbiGenOptions o_old;
+            CHECK(tripi_abi_gen_options_default_sized(&o_old, sizeof(o_old)) == 0, "init o_old");
+            o_old.abi_version = TRIPI_ENGINE_ABI_V1_1;
+            CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 4, &gp_clean, &o_old,
+                                                   NULL, NULL, NULL, NULL, NULL) != 0,
+                  "128B opts with v1.1 abi_version rejected");
+            o_old.abi_version = TRIPI_ENGINE_ABI_V1_2;
+            CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 4, &gp_clean, &o_old,
+                                                   NULL, NULL, NULL, NULL, NULL) != 0,
+                  "128B opts with v1.2 abi_version rejected");
+        }
+
+        /* Unknown opts->flags on 16-byte header and 128-byte full opts */
         const uint64_t bad_flags[] = { 1ULL, 1ULL << 1, 1ULL << 31, 1ULL << 63, ~0ULL };
         for (size_t i = 0; i < sizeof(bad_flags) / sizeof(bad_flags[0]); i++) {
-            TriPiAbiGenOptions o64;
-            CHECK(tripi_abi_gen_options_default_sized(&o64, sizeof(o64)) == 0, "init o64");
-            o64.flags = bad_flags[i];
-            CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 4, &gp_clean, &o64,
+            TriPiAbiGenOptions o128;
+            CHECK(tripi_abi_gen_options_default_sized(&o128, sizeof(o128)) == 0, "init o128");
+            o128.flags = bad_flags[i];
+            CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 4, &gp_clean, &o128,
                                                    NULL, NULL, NULL, NULL, NULL) != 0,
-                  "64B opts unknown flags 0x%llx must fail", (unsigned long long)bad_flags[i]);
+                  "128B opts unknown flags 0x%llx must fail", (unsigned long long)bad_flags[i]);
 
             uint8_t *o16 = (uint8_t *)malloc(TRIPI_ABI_GEN_OPTIONS_HEADER_SIZE);
             CHECK(o16 != NULL, "malloc o16 flags");
@@ -1243,14 +1487,103 @@ static int test_padding_sizes_and_generate_ex(void) {
             free(o16);
         }
 
-        /* Non-zero reserved[0..5] entries must be rejected */
+        /* Non-zero reserved[0..5] and reserved_v1_3 must be rejected */
         for (size_t r = 0; r < 6; r++) {
-            TriPiAbiGenOptions o64;
-            CHECK(tripi_abi_gen_options_default_sized(&o64, sizeof(o64)) == 0, "init o64 res");
-            o64.reserved[r] = 1ULL;
-            CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 4, &gp_clean, &o64,
+            TriPiAbiGenOptions o128;
+            CHECK(tripi_abi_gen_options_default_sized(&o128, sizeof(o128)) == 0, "init o128 res");
+            o128.reserved[r] = 1ULL;
+            CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 4, &gp_clean, &o128,
                                                    NULL, NULL, NULL, NULL, NULL) != 0,
                   "non-zero reserved[%zu] must fail", r);
+        }
+        {
+            TriPiAbiGenOptions bad;
+            CHECK(tripi_abi_gen_options_default_sized(&bad, sizeof(bad)) == 0, "init bad v1.3");
+            bad.reserved_v1_3 = 1ULL;
+            CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 4, &gp_clean, &bad,
+                                                   NULL, NULL, NULL, NULL, NULL) != 0,
+                  "non-zero reserved_v1_3 must fail");
+
+            CHECK(tripi_abi_gen_options_default_sized(&bad, sizeof(bad)) == 0, "reinit");
+            bad.logprobs = 2u;
+            CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 4, &gp_clean, &bad,
+                                                   NULL, NULL, NULL, NULL, NULL) != 0,
+                  "logprobs > 1 must fail");
+
+            CHECK(tripi_abi_gen_options_default_sized(&bad, sizeof(bad)) == 0, "reinit");
+            bad.logprob_cb = test_lp_cb;
+            CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 4, &gp_clean, &bad,
+                                                   NULL, NULL, NULL, NULL, NULL) != 0,
+                  "logprob_cb without logprobs == 1 must fail");
+
+            CHECK(tripi_abi_gen_options_default_sized(&bad, sizeof(bad)) == 0, "reinit");
+            bad.top_logprobs = 1;
+            CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 4, &gp_clean, &bad,
+                                                   NULL, NULL, NULL, NULL, NULL) != 0,
+                  "top_logprobs > 0 without logprobs == 1 must fail");
+
+            CHECK(tripi_abi_gen_options_default_sized(&bad, sizeof(bad)) == 0, "reinit");
+            bad.logprobs = 1u;
+            bad.top_logprobs = 21;
+            CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 4, &gp_clean, &bad,
+                                                   NULL, NULL, NULL, NULL, NULL) != 0,
+                  "top_logprobs > 20 must fail");
+
+            CHECK(tripi_abi_gen_options_default_sized(&bad, sizeof(bad)) == 0, "reinit");
+            bad.n_logit_biases = 1u;
+            bad.logit_biases = NULL;
+            CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 4, &gp_clean, &bad,
+                                                   NULL, NULL, NULL, NULL, NULL) != 0,
+                  "n_logit_biases > 0 with NULL pointer must fail");
+
+            TriPiAbiLogitBias dup[2] = { { 5, 1.0f }, { 5, -1.0f } };
+            CHECK(tripi_abi_gen_options_default_sized(&bad, sizeof(bad)) == 0, "reinit");
+            bad.n_logit_biases = 0u;
+            bad.logit_biases = dup;
+            CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 4, &gp_clean, &bad,
+                                                   NULL, NULL, NULL, NULL, NULL) != 0,
+                  "n_logit_biases == 0 with non-NULL pointer must fail");
+
+            CHECK(tripi_abi_gen_options_default_sized(&bad, sizeof(bad)) == 0, "reinit");
+            bad.n_logit_biases = 2u;
+            bad.logit_biases = dup;
+            CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 4, &gp_clean, &bad,
+                                                   NULL, NULL, NULL, NULL, NULL) != 0,
+                  "duplicate logit_bias ID must fail");
+
+            TriPiAbiLogitBias oob[1] = { { 1024, 1.0f } }; /* harness vocab == 1024 */
+            CHECK(tripi_abi_gen_options_default_sized(&bad, sizeof(bad)) == 0, "reinit");
+            bad.n_logit_biases = 1u;
+            bad.logit_biases = oob;
+            CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 4, &gp_clean, &bad,
+                                                   NULL, NULL, NULL, NULL, NULL) != 0,
+                  "OOB logit_bias token_id >= vocab must fail");
+
+            TriPiAbiLogitBias bigb[1] = { { 1, 100.5f } };
+            CHECK(tripi_abi_gen_options_default_sized(&bad, sizeof(bad)) == 0, "reinit");
+            bad.n_logit_biases = 1u;
+            bad.logit_biases = bigb;
+            CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 4, &gp_clean, &bad,
+                                                   NULL, NULL, NULL, NULL, NULL) != 0,
+                  "logit_bias outside [-100, 100] must fail");
+
+            CHECK(tripi_abi_gen_options_default_sized(&bad, sizeof(bad)) == 0, "reinit");
+            bad.min_p = NAN;
+            CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 4, &gp_clean, &bad,
+                                                   NULL, NULL, NULL, NULL, NULL) != 0,
+                  "NaN min_p must fail");
+
+            CHECK(tripi_abi_gen_options_default_sized(&bad, sizeof(bad)) == 0, "reinit");
+            bad.presence_penalty = 2.5f;
+            CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 4, &gp_clean, &bad,
+                                                   NULL, NULL, NULL, NULL, NULL) != 0,
+                  "presence_penalty > 2 must fail");
+
+            CHECK(tripi_abi_gen_options_default_sized(&bad, sizeof(bad)) == 0, "reinit");
+            bad.penalty_window = -1;
+            CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 4, &gp_clean, &bad,
+                                                   NULL, NULL, NULL, NULL, NULL) != 0,
+                  "negative penalty_window must fail");
         }
 
         /* Bad params->struct_size and bad out_stats->struct_size in tight 4-byte allocations */
