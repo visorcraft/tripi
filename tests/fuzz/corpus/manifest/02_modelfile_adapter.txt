@@ -1,0 +1,4 @@
+FROM qwen3:latest
+ADAPTER sql_v1 sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0.85
+ADAPTER sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb 1.0
+PARAMETER temperature 0

@@ -1,0 +1,3 @@
+FROM sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+TEMPLATE """unterminated block
+line 2

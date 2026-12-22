@@ -1,0 +1,1 @@
+https://registry.trusted.example/v2/org/model/blobs/sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
