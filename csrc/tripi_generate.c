@@ -2946,13 +2946,16 @@ static int generate_embeds_handoff_impl(
                 while (hi < handoff_opt->literal_hint_len && handoff_opt->literal_hint_ids[hi] >= 0) hi++;
                 int32_t hlen = hi - hstart;
                 if (hlen >= 2) {
-                    (void)tripi_pld_add_corpus_block_ex(hint_pld, handoff_opt->literal_hint_ids + hstart, hlen, true);
+                    /* Request-local hint_pld is never shared across requests and is destroyed on exit;
+                     * pass is_private=false so blocks index into this request's snapshot while
+                     * tripi_pld_begin_request_ex(..., true) scrubs L1 history on end_request. */
+                    (void)tripi_pld_add_corpus_block(hint_pld, handoff_opt->literal_hint_ids + hstart, hlen);
                 }
             }
             tripi_pld_begin_request_ex(hint_pld, true);
             tripi_pld_prefill(hint_pld, prompt_ids, n_prompt, 0);
         }
-        int base_k = (gp.pld_k > 0 && gp.pld_k <= 8) ? gp.pld_k : 6;
+        int base_k = (gp.pld_k > 0 && gp.pld_k <= 8) ? gp.pld_k : 3;
         TriPiSpecEcon *econ = &spec_econ;
         while (gen_rc == 0 && n_out < gp.max_new && pos < eng->info.tmax) {
             double t_pass0 = tripi_eng_now_sec();
@@ -3058,8 +3061,8 @@ static int generate_embeds_handoff_impl(
             bool truncated = hit_stop || term || (tokens_emitted < a_commit);
             if (!truncated && tokens_emitted > 0) {
                 TriPiSpecEconVerdict verdict = tripi_spec_econ_note_pass(econ, pass_ms, tokens_emitted);
-                if (tokens_emitted == 1 || verdict == TRIPI_SPEC_ECON_LOSS) {
-                    tripi_spec_econ_open_window(econ, 12);
+                if (econ->zero_streak >= 2 || verdict == TRIPI_SPEC_ECON_LOSS) {
+                    tripi_spec_econ_open_window(econ, 8);
                 }
             }
             record_pass(&ec, pass_ms, (double)tokens_emitted);

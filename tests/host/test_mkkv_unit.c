@@ -492,6 +492,44 @@ static void test_pld_l2_only(void) {
     printf("ok tripi_pld_propose_l2_only (ignores L1, 2/3-gram L2 hits, sentinel safe)\n");
 }
 
+static void test_pld_hint_local_vs_private_guard(void) {
+    const int32_t hint_toks[6] = { 41, 42, 43, 44, 45, 46 };
+    const int32_t prompt[2]    = { 41, 99 };
+    int32_t out[8] = {0};
+
+    /* Shared-cache privacy guard: is_private=true must block corpus indexing. */
+    TriPiPld *guarded = tripi_pld_create(2, 12, 2);
+    assert(guarded != NULL);
+    assert(tripi_pld_add_corpus_block_ex(guarded, hint_toks, 6, true) == 0);
+    tripi_pld_begin_request_ex(guarded, true);
+    tripi_pld_prefill(guarded, prompt, 2, 0);
+    tripi_pld_commit(guarded, (const int32_t[]){ 41 }, 1);
+    assert(tripi_pld_propose_l2_only(guarded, 42, 3, out) == 0);
+    TriPiPldStats gs;
+    tripi_pld_get_stats(guarded, &gs);
+    assert(gs.private_corpus_blocked == 1 && gs.corpus_tokens == 0);
+    tripi_pld_end_request(guarded);
+    tripi_pld_destroy(guarded);
+
+    /* Request-local hint_pld: add_corpus_block indexes hints; begin_request_ex(true) scrubs L1 on end. */
+    TriPiPld *local = tripi_pld_create(2, 12, 2);
+    assert(local != NULL);
+    assert(tripi_pld_add_corpus_block(local, hint_toks, 6) == 6);
+    tripi_pld_begin_request_ex(local, true);
+    tripi_pld_prefill(local, prompt, 2, 0);
+    tripi_pld_commit(local, (const int32_t[]){ 41 }, 1);
+    int kd = tripi_pld_propose_l2_only(local, 42, 3, out);
+    assert(kd >= 2 && kd == 3);
+    assert(out[0] == 43 && out[1] == 44 && out[2] == 45);
+    tripi_pld_end_request(local);
+    /* After end_request, L1 history is scrubbed so a follow-up request cannot match prior L1 tokens. */
+    tripi_pld_begin_request_ex(local, false);
+    assert(tripi_pld_propose(local, 42, 3, out, NULL) == 0);
+    tripi_pld_end_request(local);
+    tripi_pld_destroy(local);
+    printf("ok tripi_pld hint local indexing + shared privacy guard + L1 scrub\n");
+}
+
 /* Helper: build a valid MKKV v2 blob for any scope/tokens/uniform-or-mixed quant with a
  * deterministic salt byte so distinct blobs produce distinct SHA-256 digests. */
 static uint8_t *build_scoped_v2_blob(uint8_t scope_id, uint32_t n_tokens,
@@ -1601,6 +1639,7 @@ int main(void) {
     test_encode_decode_roundtrip();
     test_dequant_rope_rebase_all_quants();
     test_pld_l2_only();
+    test_pld_hint_local_vs_private_guard();
     test_mkkv_cache();
     test_mkkv_provenance_and_auto_routing();
     test_mkkv_wipes_eviction_and_secondary_index();
