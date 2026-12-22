@@ -2273,7 +2273,7 @@ int tripi_engine_prefill_embeds_ex(TriPiEngine *eng, const int32_t *ids, const f
             if (pos0 == 0 && eng->gemma4_runner) tripi_gemma4_reset(eng->gemma4_runner);
             eng->gemma4_logits_ready = false;
             if (embeds_opt) {
-                rc = tripi_gemma4_prefill_embeds(eng->gemma4_runner, embeds_opt, ids, n, do_head, false,
+                rc = tripi_gemma4_prefill_embeds(eng->gemma4_runner, embeds_opt, ids, n, do_head, false, 0,
                                                  NULL, NULL, NULL, &tok);
             } else {
                 rc = tripi_gemma4_prefill(eng->gemma4_runner, ids, n, do_head, false, 0,

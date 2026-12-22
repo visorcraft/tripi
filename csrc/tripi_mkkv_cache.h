@@ -18,11 +18,17 @@ extern "C" {
 #define TRIPI_MKKV_CACHE_HANDLE_MAX_LEN      64u
 #define TRIPI_MKKV_CACHE_TENANT_MAX_LEN      63u
 
+#define TRIPI_MKKV_CACHE_OK           0
+#define TRIPI_MKKV_CACHE_ERR_INVALID -1
+#define TRIPI_MKKV_CACHE_ERR_CONFLICT -2
+#define TRIPI_MKKV_CACHE_ERR_FULL    -3
+
 typedef struct TriPiMkkvCache TriPiMkkvCache;
 
 typedef struct TriPiMkkvCacheEntry {
     char      tenant_id[64];
     char      handle[68];
+    char      content_sha256[65];
     uint8_t  *blob;
     size_t    len;
     uint32_t  n_tokens;
@@ -39,9 +45,13 @@ bool tripi_mkkv_cache_handle_valid(const char *handle);
 TriPiMkkvCache *tripi_mkkv_cache_create(size_t max_bytes, size_t max_entries);
 void            tripi_mkkv_cache_destroy(TriPiMkkvCache *cache);
 
-/* Store (or overwrite) a verified compressed MKKV blob under (tenant_id, handle).
+/* Store a verified compressed MKKV blob under immutable (tenant_id, handle).
+ * If (tenant_id, handle) already exists with identical content, refreshes LRU and returns
+ * TRIPI_MKKV_CACHE_OK (idempotent). If bound to different content, preserves the existing
+ * entry untouched and returns TRIPI_MKKV_CACHE_ERR_CONFLICT.
  * Deep-copies blob[0..len). Evicts unlocked LRU entries when over byte/entry caps.
- * Returns 0 on success, -1 on invalid args / blob > max_bytes / OOM. */
+ * Returns TRIPI_MKKV_CACHE_OK (0), TRIPI_MKKV_CACHE_ERR_INVALID (-1),
+ * TRIPI_MKKV_CACHE_ERR_CONFLICT (-2), or TRIPI_MKKV_CACHE_ERR_FULL (-3). */
 int tripi_mkkv_cache_put(TriPiMkkvCache *cache,
                          const char *tenant_id,
                          const char *handle,

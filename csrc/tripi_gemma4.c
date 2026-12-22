@@ -1900,6 +1900,20 @@ void tripi_gemma4_reset(TriPiGemma4Runner *r) {
 
 static size_t g4_layer_kv_bytes(const TriPiGemma4Runner *r, int l);
 
+double tripi_gemma4_rope_theta_global(const TriPiGemma4Runner *r) {
+    if (r && r->npu_info.rope_theta_global > 1.0f) {
+        return (double)r->npu_info.rope_theta_global;
+    }
+    return 1000000.0;
+}
+
+int tripi_gemma4_global_rope_dim(const TriPiGemma4Runner *r) {
+    if (r && r->hd_glob > 0) {
+        return r->hd_glob / 4;
+    }
+    return 128;
+}
+
 int tripi_gemma4_inject_mkkv_v2(
     TriPiGemma4Runner *r,
     const uint8_t *blob,
@@ -2295,6 +2309,7 @@ static int g4_prefill_impl(TriPiGemma4Runner *r, const int32_t *ids, const float
 
     /* 4. Full-NL chunked prefill (used when return_aux == true for DFlash/DSpark or kv_only disabled) */
     int aux_written = 0;
+    int aux_cap_check = (return_aux && tail_aux_keep > 0 && n > tail_aux_keep) ? tail_aux_keep : n;
     int na = r->info.n_aux_layers;
     while (c0 < n) {
         int rem = n - c0;
@@ -2308,6 +2323,9 @@ static int g4_prefill_impl(TriPiGemma4Runner *r, const int32_t *ids, const float
             else               { gm = g4_pick_full_geom(r, rem, true);     a = rem; }
         }
         bool is_last = (c0 + a == n);
+        if (return_aux && out_aux && aux_written + a > aux_cap_check) {
+            return -1;
+        }
         float *aux_dst = (return_aux && out_aux) ? (out_aux + (size_t)aux_written * (size_t)na * (size_t)H) : NULL;
         int rc = g4_run_chunk(r, ids + c0, embeds_opt ? (embeds_opt + (size_t)c0 * (size_t)H) : NULL,
                               a, gm, false, return_aux, aux_dst);
@@ -2357,10 +2375,10 @@ int tripi_gemma4_prefill(TriPiGemma4Runner *r, const int32_t *ids, int n,
 
 int tripi_gemma4_prefill_embeds(TriPiGemma4Runner *r, const float *embeds_f32,
                                 const int32_t *ids_for_ple, int n,
-                                bool do_head, bool return_aux,
+                                bool do_head, bool return_aux, int tail_aux_keep,
                                 float *out_aux, int *out_aux_rows,
                                 float *out_logits_opt, int32_t *out_tok) {
-    return g4_prefill_impl(r, ids_for_ple, embeds_f32, n, do_head, return_aux, 0,
+    return g4_prefill_impl(r, ids_for_ple, embeds_f32, n, do_head, return_aux, tail_aux_keep,
                            out_aux, out_aux_rows, out_logits_opt, out_tok, NULL);
 }
 

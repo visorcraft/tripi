@@ -57,6 +57,11 @@ static int run_case(TriPiEngine *eng, TriPiGemma4Runner *g4, const TriPiTokenize
     free(out_ids);
     fflush(stdout);
     if (require_hit && (rc != 0 || !hit_port || !hit_tok)) return 1;
+    if (!require_hit && strcmp(label, "arm0_mem_off") == 0 && (rc != 0 || hit_port || hit_tok)) {
+        fprintf(stderr, "negative control %s failed (rc=%d hit_port=%d hit_tok=%d)\n",
+                label, rc, hit_port ? 1 : 0, hit_tok ? 1 : 0);
+        return 1;
+    }
     return 0;
 }
 

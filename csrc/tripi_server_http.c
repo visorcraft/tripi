@@ -203,6 +203,8 @@ int tripi_http_read_request(const TriPiHttpTransport *tp, int fd, TriPiHttpReq *
     snprintf(out->path, sizeof(out->path), "%s", pstart);
 
     size_t content_len = 0;
+    bool seen_auth = false;
+    bool seen_tenant = false;
     char *cur = line_end + 2;
     while (cur < hdr_end) {
         char *eol = strstr(cur, "\r\n");
@@ -217,14 +219,25 @@ int tripi_http_read_request(const TriPiHttpTransport *tp, int fd, TriPiHttpReq *
             const char *v = cur + 14;
             while (*v == ' ' || *v == '\t') v++;
             size_t vl = (size_t)(eol - v);
-            if (vl >= sizeof(out->auth)) vl = sizeof(out->auth) - 1;
+            if (seen_auth || vl >= sizeof(out->auth)) {
+                free(buf);
+                tripi_http_req_free(out);
+                return -4;
+            }
+            seen_auth = true;
             memcpy(out->auth, v, vl);
             out->auth[vl] = '\0';
         } else if (llen > 12 && strncaseeq(cur, "X-Tenant-Id:", 12)) {
             const char *v = cur + 12;
             while (*v == ' ' || *v == '\t') v++;
             size_t vl = (size_t)(eol - v);
-            if (vl >= sizeof(out->tenant_hdr)) vl = sizeof(out->tenant_hdr) - 1;
+            if (seen_tenant || vl >= sizeof(out->tenant_hdr)) {
+                free(buf);
+                tripi_http_req_free(out);
+                return -4;
+            }
+            seen_tenant = true;
+            out->tenant_hdr_truncated = false;
             memcpy(out->tenant_hdr, v, vl);
             out->tenant_hdr[vl] = '\0';
         }
@@ -297,6 +310,17 @@ int tripi_http_dispatch_fd(const TriPiHttpRouter *r, int fd) {
     TriPiHttpReq req;
     memset(&req, 0, sizeof(req));
     int rrc = tripi_http_read_request(&r->tp, fd, &req);
+    if (rrc == -4) {
+        if (path_is_ollama_api(req.path)) {
+            tripi_http_send_ollama_error(&r->tp, fd, 400, "Bad Request",
+                                         "invalid, oversized, or duplicate Authorization / X-Tenant-Id header");
+        } else {
+            tripi_http_send_openai_error(&r->tp, fd, 400, "Bad Request",
+                                         "invalid, oversized, or duplicate Authorization / X-Tenant-Id header");
+        }
+        tripi_http_req_free(&req);
+        return 0;
+    }
     if (rrc == -3) {
         tripi_http_send_openai_error(&r->tp, fd, 413, "Payload Too Large",
                                      "request body exceeds server limit");

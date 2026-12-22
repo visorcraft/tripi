@@ -265,6 +265,18 @@ static void test_v2_mixed_parse_dequant_and_reject(void) {
         assert(tripi_mkkv_dequant_layer_to_f16(&p.layers[0], 1, 2, k_ring, v_ring, ring, 0, 0, 128, 1e6,
                                                err, sizeof(err)) != 0);
         free(ov_i8);
+
+        /* Reject offset-dependent RoPE FP16 overflow: pair (50000, 50000) fits unrotated in FP16
+         * (max 65504) but overflows FP16 after rotation by +1 radian (50000*(cos1+sin1) ~= 69089). */
+        uint8_t *ov_rot = build_fa4_v2_blob(1, qbf, &olen, false);
+        assert(tripi_mkkv_parse(ov_rot, olen, &p, err, sizeof(err)) == 0);
+        uint16_t bf_50k = 0x4743u; /* BF16 ~49920.0 */
+        /* head_dim=512, half=256 */
+        put_u16_le((uint8_t *)p.layers[0].k_data + 0u * 2u, bf_50k);
+        put_u16_le((uint8_t *)p.layers[0].k_data + 256u * 2u, bf_50k);
+        assert(tripi_mkkv_validate_numeric(&p, err, sizeof(err)) == 0);
+        assert(tripi_mkkv_validate_numeric_at_offset(&p, 1, 128, 1000000.0, err, sizeof(err)) != 0);
+        free(ov_rot);
     }
 
     free(k_ring);
@@ -488,17 +500,26 @@ static void test_mkkv_cache(void) {
     const uint8_t b2[64] = { 5, 6, 7, 8 };
     const uint8_t b3[64] = { 9, 10, 11, 12 };
 
-    assert(tripi_mkkv_cache_put(c, "tenant_a", "p1", b1, sizeof(b1), 16, false) == 0);
+    assert(tripi_mkkv_cache_put(c, "tenant_a", "p1", b1, sizeof(b1), 16, false) == TRIPI_MKKV_CACHE_OK);
+    /* Idempotent re-PUT with identical content refreshes LRU and returns OK */
+    assert(tripi_mkkv_cache_put(c, "tenant_a", "p1", b1, sizeof(b1), 16, false) == TRIPI_MKKV_CACHE_OK);
+    /* Immutable conflict: different content under existing handle returns CONFLICT and preserves original */
+    assert(tripi_mkkv_cache_put(c, "tenant_a", "p1", b2, sizeof(b2), 32, true) == TRIPI_MKKV_CACHE_ERR_CONFLICT);
     /* Cross-tenant isolation */
     assert(tripi_mkkv_cache_get_ref(c, "tenant_b", "p1") == NULL);
     assert(!tripi_mkkv_cache_del(c, "tenant_b", "p1"));
 
     /* Ref-counted delete stays valid until release */
     TriPiMkkvCacheEntry *e1 = tripi_mkkv_cache_get_ref(c, "tenant_a", "p1");
-    assert(e1 != NULL && e1->blob[0] == 1 && e1->n_tokens == 16);
-    assert(tripi_mkkv_cache_put(c, "tenant_a", "p2", b2, sizeof(b2), 32, true) == 0);
-    /* p1 is pinned -> p2 is evicted? No, cap=128 bytes and p1+p2=128, so inserting p3 must evict unlocked p2, NOT pinned p1! */
-    assert(tripi_mkkv_cache_put(c, "tenant_a", "p3", b3, sizeof(b3), 48, false) == 0);
+    assert(e1 != NULL && e1->blob[0] == 1 && e1->n_tokens == 16 && strlen(e1->content_sha256) == 64);
+    assert(tripi_mkkv_cache_put(c, "tenant_a", "p2", b2, sizeof(b2), 32, true) == TRIPI_MKKV_CACHE_OK);
+    /* When ALL entries are pinned and cache is full, put fails with FULL and preserves existing entries */
+    TriPiMkkvCacheEntry *e2 = tripi_mkkv_cache_get_ref(c, "tenant_a", "p2");
+    assert(e2 != NULL && e2->blob[0] == 5);
+    assert(tripi_mkkv_cache_put(c, "tenant_a", "p3", b3, sizeof(b3), 48, false) == TRIPI_MKKV_CACHE_ERR_FULL);
+    tripi_mkkv_cache_release(c, e2);
+    /* Now p2 is unpinned -> inserting p3 evicts unlocked p2, NOT pinned p1! */
+    assert(tripi_mkkv_cache_put(c, "tenant_a", "p3", b3, sizeof(b3), 48, false) == TRIPI_MKKV_CACHE_OK);
     assert(tripi_mkkv_cache_get_ref(c, "tenant_a", "p2") == NULL);
     assert(tripi_mkkv_cache_del(c, "tenant_a", "p1"));
     assert(e1->blob[0] == 1); /* still alive until release */
@@ -506,14 +527,45 @@ static void test_mkkv_cache(void) {
 
     TriPiMkkvCacheEntry *e3 = tripi_mkkv_cache_get_ref(c, "tenant_a", "p3");
     assert(e3 != NULL && e3->blob[0] == 9 && e3->n_tokens == 48);
+    char e3_sha[65];
+    memcpy(e3_sha, e3->content_sha256, sizeof(e3_sha));
     tripi_mkkv_cache_release(c, e3);
 
     /* Reject blob > max_bytes */
     uint8_t big[129] = {0};
-    assert(tripi_mkkv_cache_put(c, "tenant_a", "big", big, sizeof(big), 1, false) != 0);
+    assert(tripi_mkkv_cache_put(c, "tenant_a", "big", big, sizeof(big), 1, false) == TRIPI_MKKV_CACHE_ERR_FULL);
+
+    /* Reserved mkkv_ content-addressed namespace: mismatched digest returns CONFLICT; matching succeeds */
+    assert(tripi_mkkv_cache_put(c, "tenant_a", "mkkv_00000000000000000000000000000000",
+                                b1, sizeof(b1), 16, false) == TRIPI_MKKV_CACHE_ERR_CONFLICT);
+    assert(tripi_mkkv_cache_put(c, "tenant_a", "mkkv_short",
+                                b1, sizeof(b1), 16, false) == TRIPI_MKKV_CACHE_ERR_CONFLICT);
+    char valid_ca[48];
+    snprintf(valid_ca, sizeof(valid_ca), "mkkv_%.32s", e3_sha);
+    assert(tripi_mkkv_cache_del(c, "tenant_a", "p3"));
+    assert(tripi_mkkv_cache_put(c, "tenant_a", valid_ca, b3, sizeof(b3), 48, false) == TRIPI_MKKV_CACHE_OK);
+
+    /* Mixed pinned + unpinned capacity failure (Codex R19-P2-01):
+     * 128-byte cache holding 80B pinned + 40B unpinned rejects 64B admission with FULL
+     * WITHOUT evicting the 40B unpinned entry. */
+    TriPiMkkvCache *mc = tripi_mkkv_cache_create(128, 4);
+    assert(mc != NULL);
+    uint8_t b80[80] = { 10 };
+    uint8_t b40[40] = { 20 };
+    uint8_t b64[64] = { 30 };
+    assert(tripi_mkkv_cache_put(mc, "t1", "pin80", b80, sizeof(b80), 8, false) == TRIPI_MKKV_CACHE_OK);
+    assert(tripi_mkkv_cache_put(mc, "t1", "free40", b40, sizeof(b40), 4, false) == TRIPI_MKKV_CACHE_OK);
+    TriPiMkkvCacheEntry *ep80 = tripi_mkkv_cache_get_ref(mc, "t1", "pin80");
+    assert(ep80 != NULL);
+    assert(tripi_mkkv_cache_put(mc, "t1", "new64", b64, sizeof(b64), 6, false) == TRIPI_MKKV_CACHE_ERR_FULL);
+    TriPiMkkvCacheEntry *ef40 = tripi_mkkv_cache_get_ref(mc, "t1", "free40");
+    assert(ef40 != NULL && ef40->blob[0] == 20); /* MUST NOT have been evicted! */
+    tripi_mkkv_cache_release(mc, ef40);
+    tripi_mkkv_cache_release(mc, ep80);
+    tripi_mkkv_cache_destroy(mc);
 
     tripi_mkkv_cache_destroy(c);
-    printf("ok tripi_mkkv_cache (LRU, refcount pin/delete, cross-tenant isolation)\n");
+    printf("ok tripi_mkkv_cache (immutable conflict, reserved mkkv_, mixed-pin 507 preserve, LRU, cross-tenant)\n");
 }
 
 int main(void) {

@@ -64,6 +64,7 @@ typedef struct {
     const char      *custom_stops[16];
     int              n_custom_stops;
     char             tenant_hdr[64];
+    bool             tenant_hdr_truncated;
     char             auth[320];
     bool             use_recall_explicit;
     bool             use_recall;

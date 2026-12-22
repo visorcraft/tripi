@@ -112,6 +112,10 @@ struct TriPiSchedReq {
     bool               prefix_saved;
     bool               checked_prefix;
     uint8_t           *mkkv_v2_blob;
+    const uint8_t     *mkkv_v2_ref_blob;
+    void              *mkkv_v2_ref;
+    void              *mkkv_v2_ref_ctx;
+    void             (*mkkv_v2_ref_release)(void *ctx, void *ref);
     size_t             mkkv_v2_len;
     int32_t            mkkv_pos_offset;
     int32_t           *literal_hint_ids;
@@ -499,6 +503,10 @@ static void req_destroy(TriPiSchedReq *r) {
     free(r->prompt_ids);
     free(r->prompt_embeds);
     free(r->mkkv_v2_blob);
+    if (r->mkkv_v2_ref && r->mkkv_v2_ref_release) {
+        r->mkkv_v2_ref_release(r->mkkv_v2_ref_ctx, r->mkkv_v2_ref);
+        r->mkkv_v2_ref = NULL;
+    }
     free(r->literal_hint_ids);
     for (int i = 0; i < r->n_stops; i++) free(r->stop_copies[i]);
     free(r->stop_copies);
@@ -2011,7 +2019,9 @@ static int single_token_cb(int32_t tok_id, const char *piece, size_t len, void *
 }
 
 static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
-    bool is_mkkv = (r->mkkv_v2_blob != NULL && r->mkkv_v2_len > 0);
+    double t_req_pf_wall0 = sched_mono_sec();
+    const uint8_t *mkkv_ptr = r->mkkv_v2_blob ? r->mkkv_v2_blob : r->mkkv_v2_ref_blob;
+    bool is_mkkv = (mkkv_ptr != NULL && r->mkkv_v2_len > 0);
     bool has_hints = (r->literal_hint_ids != NULL && r->literal_hint_len > 0);
     bool can_migrate = (!is_mkkv && !has_hints && s->info.can_batch && !s->info.has_stream &&
                         s->info.kv_window == 0 && r->prompt_embeds == NULL);
@@ -2037,7 +2047,7 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
         TriPiMkkvInjectStats mst;
         memset(&mst, 0, sizeof(mst));
         char merr[256] = {0};
-        if (tripi_gemma4_inject_mkkv_v2(g4, r->mkkv_v2_blob, r->mkkv_v2_len,
+        if (tripi_gemma4_inject_mkkv_v2(g4, mkkv_ptr, r->mkkv_v2_len,
                                         r->mkkv_pos_offset, &mst, merr, sizeof(merr)) != 0) {
             fprintf(stderr, "tripi-sched: MKKV injection failed: %s\n", merr[0] ? merr : "unknown error");
             tripi_gemma4_slot_detach_active(g4);
@@ -2112,7 +2122,6 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
      * bounded-KV Gemma-4 single-stream misses (and longer extensions of shorter hits)
      * so repeated prompts and same-prefix follow-ups get immediate prefix_hit: true
      * without overwriting the 512-tok SWA ring during decode. */
-    double t_req_pf_wall0 = sched_mono_sec();
     double pre_pf_s = 0.0;
     int pre_pin_eidx = -1;
     int32_t pre_len = r->n_prompt - 1;
@@ -2353,7 +2362,7 @@ static inline bool sched_req_is_sampled(const TriPiScheduler *s, const TriPiSche
 }
 
 static bool req_wants_single_stream(const TriPiScheduler *s, const TriPiSchedReq *r, int n_waiting) {
-    if (r->mkkv_v2_blob != NULL || r->literal_hint_ids != NULL) return true;
+    if (r->mkkv_v2_blob != NULL || r->mkkv_v2_ref_blob != NULL || r->literal_hint_ids != NULL) return true;
     if (!s->info.can_batch || s->info.has_stream || r->prompt_embeds != NULL) return true;
     if (s->cfg.force_batch_path) return false;
     /* Preserve Gemma-4 single-stream NPU + Mali GPU head + DFlash path even when prefix_len >= 16
@@ -2396,7 +2405,8 @@ static int batch_commit_dispatch(TriPiScheduler *s, int B, const int32_t *sids,
 
 static bool req_is_batch_eligible(const TriPiScheduler *s, const TriPiSchedReq *r) {
     return s->info.can_batch && !s->info.has_stream && r &&
-           r->prompt_embeds == NULL && r->mkkv_v2_blob == NULL && r->literal_hint_ids == NULL;
+           r->prompt_embeds == NULL && r->mkkv_v2_blob == NULL &&
+           r->mkkv_v2_ref_blob == NULL && r->literal_hint_ids == NULL;
 }
 
 static int batch_head_argmax_dispatch(TriPiScheduler *s, int M_tok, const float *h_rows, int32_t *out_ids) {
@@ -3793,7 +3803,13 @@ TriPiSchedReq *tripi_scheduler_submit(TriPiScheduler *s, const TriPiSchedSubmit 
         memcpy(r->prompt_embeds, sub->prompt_embeds, nb);
     }
 
-    if (sub->mkkv_v2_blob && sub->mkkv_v2_len > 0) {
+    bool borrow_mkkv_ref = (sub->mkkv_v2_ref != NULL && sub->mkkv_v2_ref_release != NULL &&
+                            sub->mkkv_v2_blob != NULL && sub->mkkv_v2_len > 0);
+    if (borrow_mkkv_ref) {
+        r->mkkv_v2_ref_blob = sub->mkkv_v2_blob;
+        r->mkkv_v2_len      = sub->mkkv_v2_len;
+        r->mkkv_pos_offset  = sub->mkkv_pos_offset;
+    } else if (sub->mkkv_v2_blob && sub->mkkv_v2_len > 0) {
         r->mkkv_v2_blob = (uint8_t *)malloc(sub->mkkv_v2_len);
         if (!r->mkkv_v2_blob) { req_destroy(r); return NULL; }
         memcpy(r->mkkv_v2_blob, sub->mkkv_v2_blob, sub->mkkv_v2_len);
@@ -3837,7 +3853,7 @@ TriPiSchedReq *tripi_scheduler_submit(TriPiScheduler *s, const TriPiSchedSubmit 
 
     r->prefix_len = (sub->prefix_len > 0 && sub->prefix_len < sub->n_prompt) ? sub->prefix_len : 0;
     r->prefix_id  = sub->prefix_id;
-    if (!r->prompt_embeds && !r->mkkv_v2_blob &&
+    if (!r->prompt_embeds && !r->mkkv_v2_blob && !r->mkkv_v2_ref_blob &&
         (r->prefix_len >= 16 || r->prefix_id.conversation_id[0] != '\0' ||
          (s->info.family == TRIPI_FAMILY_GEMMA4 && r->n_prompt >= 32))) {
         compute_ctx_key(&s->info, &r->prefix_id, r->ctx_key);
@@ -3855,10 +3871,18 @@ TriPiSchedReq *tripi_scheduler_submit(TriPiScheduler *s, const TriPiSchedSubmit 
     r->req_gen = ++s->next_gen;
     s->stats.req_gen_last = r->req_gen;
     uint64_t assigned_gen = r->req_gen;
-    bool want_disk_pf = (s->disk_mu_init && s->checkpoint_dir[0] != '\0' && !r->prompt_embeds &&
+    bool want_disk_pf = (s->disk_mu_init && s->checkpoint_dir[0] != '\0' &&
+                         !r->prompt_embeds && !r->mkkv_v2_blob && !r->mkkv_v2_ref_blob &&
                          ((r->ctx_key[0] != '\0' && r->n_prompt > 16) ||
                           (r->prefix_len >= 16 && r->prefix_len < r->n_prompt && r->prefix_key[0])));
     if (!want_disk_pf) {
+        /* All fallible checks and shutdown checks passed: transfer caller's zero-copy MKKV ref
+         * only at the point of guaranteed queue publication (Codex R19-P1-01). */
+        if (borrow_mkkv_ref) {
+            r->mkkv_v2_ref         = sub->mkkv_v2_ref;
+            r->mkkv_v2_ref_ctx     = sub->mkkv_v2_ref_ctx;
+            r->mkkv_v2_ref_release = sub->mkkv_v2_ref_release;
+        }
         s->stats.total_submitted++;
         if (s->wait_tail) s->wait_tail->q_next = r;
         else              s->wait_head = r;

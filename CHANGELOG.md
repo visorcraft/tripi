@@ -2,6 +2,15 @@
 
 All notable changes to TriPi are documented in this file.
 
+## v1.15.1
+
+### Fixed
+- **Gemma-4 Auxiliary Prefill Bounds & Context Clamping (`csrc/tripi_gemma4.{h,c}`, `csrc/tripi_engine_c.c`, `csrc/tripi_generate.c`):** Added `tail_aux_keep` to `tripi_gemma4_prefill_embeds()` with strict `aux_written + a <= aux_cap_check` enforcement in `g4_prefill_impl()`, guarded `gp.max_new` and `resume_pos + n_prompt` against integer overflow while clamping `max_new` to remaining context, validated `aux_rows` bounds and `tripi_drafter_step_linear()` errors, and disabled drafting gracefully when `aux_rows == 0`.
+- **Offset-Aware MKKV Validation & Zero-Copy Resident Page Cache (`csrc/tripi_mkkv.{h,c}`, `csrc/tripi_mkkv_cache.{h,c}`, `csrc/tripi_gemma4.{h,c}`, `csrc/tripi_scheduler.{h,c}`, `csrc/exports/libtripi_engine.map`, `Makefile`, `tests/host/test_mkkv_unit.c`, `tests/test_mkkv_npu_semantic.c`):** Added and exported `tripi_mkkv_validate_numeric_at_offset()`, `tripi_gemma4_global_rope_dim()`, and `tripi_gemma4_rope_theta_global()` to validate post-RoPE FP16 bounds at `pos_offset` using the active model's global RoPE parameters prior to scheduling; hardened `TriPiMkkvCache` with SHA-256 content-digest immutable conflict detection, idempotent puts, distinct error codes (`INVALID`/`FULL`/`CONFLICT`), and pinned-entry preservation under eviction; and added zero-copy borrowed reference handoff (`mkkv_v2_ref` / `mkkv_v2_ref_release`) in `TriPiScheduler`.
+- **Fail-Closed HTTP Tenant/Header Validation & Leak-Free MKKV Ref Lifecycle (`csrc/tripi_server.c`, `csrc/tripi_server_http.{h,c}`, `csrc/tripi_ollama.{h,c}`):** Rejected truncated `X-TriPi-Tenant-Id` headers (`tenant_hdr_truncated`) and embedded-NUL JSON strings across `tenant_id`, `conversation_id`, and `mongrel_kv_page_handle`, and deferred resident MKKV cache ref acquisition until after prompt rendering and multimodal/capacity checks so early error exits cannot leak pinned cache entries.
+
+---
+
 ## v1.15.0
 
 ### Added

@@ -1055,6 +1055,7 @@ static void handle_ollama_infer(int fd, const TriPiHttpReq *req, TriPiOllamaCont
     oreq.raw     = tripi_json_get_bool(j, "raw", false);
     oreq.gp      = mi.default_gp;
     snprintf(oreq.tenant_hdr, sizeof(oreq.tenant_hdr), "%s", req->tenant_hdr);
+    oreq.tenant_hdr_truncated = req->tenant_hdr_truncated;
     snprintf(oreq.auth, sizeof(oreq.auth), "%s", req->auth);
 
     const TriPiJson *jthink = tripi_json_get(j, "think");

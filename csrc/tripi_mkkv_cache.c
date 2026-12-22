@@ -3,6 +3,7 @@
  *                      strictly scoped by (tenant_id, page_handle) with ref-counted entries.
  */
 #include "tripi_mkkv_cache.h"
+#include "tripi_hash.h"
 
 #include <pthread.h>
 #include <stdlib.h>
@@ -120,20 +121,34 @@ int tripi_mkkv_cache_put(TriPiMkkvCache *cache,
                          size_t len,
                          uint32_t n_tokens,
                          bool has_local) {
-    if (!cache || !blob || len == 0 || n_tokens == 0) return -1;
-    if (!tenant_valid(tenant_id) || !tripi_mkkv_cache_handle_valid(handle)) return -1;
-    if (len > cache->max_bytes) return -1;
+    if (!cache || !blob || len == 0 || n_tokens == 0) return TRIPI_MKKV_CACHE_ERR_INVALID;
+    if (!tenant_valid(tenant_id) || !tripi_mkkv_cache_handle_valid(handle)) {
+        return TRIPI_MKKV_CACHE_ERR_INVALID;
+    }
+    if (len > cache->max_bytes) return TRIPI_MKKV_CACHE_ERR_FULL;
+
+    char digest[TRIPI_SHA256_HEX];
+    tripi_sha256_bytes_hex(blob, len, digest);
+
+    /* Reserve the content-addressed mkkv_ namespace (Codex R19-P1-02): any handle starting
+     * with "mkkv_" must be exactly mkkv_<32 lowercase hex prefix of blob SHA-256>. */
+    if (strncmp(handle, "mkkv_", 5) == 0) {
+        if (strlen(handle) != 37u || memcmp(handle + 5, digest, 32u) != 0) {
+            return TRIPI_MKKV_CACHE_ERR_CONFLICT;
+        }
+    }
 
     TriPiMkkvCacheEntry *ne = (TriPiMkkvCacheEntry *)calloc(1, sizeof(TriPiMkkvCacheEntry));
-    if (!ne) return -1;
+    if (!ne) return TRIPI_MKKV_CACHE_ERR_INVALID;
     ne->blob = (uint8_t *)malloc(len);
     if (!ne->blob) {
         free(ne);
-        return -1;
+        return TRIPI_MKKV_CACHE_ERR_INVALID;
     }
     memcpy(ne->blob, blob, len);
     strncpy(ne->tenant_id, tenant_id, sizeof(ne->tenant_id) - 1);
     strncpy(ne->handle, handle, sizeof(ne->handle) - 1);
+    memcpy(ne->content_sha256, digest, sizeof(ne->content_sha256));
     ne->len       = len;
     ne->n_tokens  = n_tokens;
     ne->has_local = has_local;
@@ -144,13 +159,37 @@ int tripi_mkkv_cache_put(TriPiMkkvCache *cache,
     int existing = find_slot_locked(cache, tenant_id, handle);
     if (existing >= 0) {
         TriPiMkkvCacheEntry *old = cache->slots[existing];
-        cache->slots[existing] = NULL;
-        old->in_cache = false;
-        cache->used_bytes -= old->len;
-        cache->n_entries--;
-        if (old->refcount == 0) {
-            entry_free(old);
+        if (old->len == len &&
+            strcmp(old->content_sha256, digest) == 0 &&
+            memcmp(old->blob, blob, len) == 0) {
+            /* Idempotent re-PUT of identical immutable content */
+            old->lru_seq = ++cache->lru_clock;
+            pthread_mutex_unlock(&cache->mu);
+            entry_free(ne);
+            return TRIPI_MKKV_CACHE_OK;
         }
+        /* Immutable handle conflict: preserve existing entry untouched */
+        pthread_mutex_unlock(&cache->mu);
+        entry_free(ne);
+        return TRIPI_MKKV_CACHE_ERR_CONFLICT;
+    }
+
+    /* Check reclaimable unlocked capacity BEFORE committing any eviction (Codex R19-P2-01). */
+    size_t pinned_entries = 0;
+    size_t pinned_bytes = 0;
+    for (size_t i = 0; i < cache->slot_cap; i++) {
+        TriPiMkkvCacheEntry *e = cache->slots[i];
+        if (e && e->refcount > 0) {
+            pinned_entries++;
+            pinned_bytes += e->len;
+        }
+    }
+    if (pinned_entries + 1u > cache->max_entries ||
+        pinned_bytes > cache->max_bytes ||
+        len > cache->max_bytes - pinned_bytes) {
+        pthread_mutex_unlock(&cache->mu);
+        entry_free(ne);
+        return TRIPI_MKKV_CACHE_ERR_FULL;
     }
 
     while (cache->n_entries >= cache->max_entries ||
@@ -158,10 +197,9 @@ int tripi_mkkv_cache_put(TriPiMkkvCache *cache,
         size_t before = cache->n_entries;
         evict_one_lru_locked(cache);
         if (cache->n_entries == before) {
-            /* All resident entries are actively pinned by in-flight requests */
             pthread_mutex_unlock(&cache->mu);
             entry_free(ne);
-            return -1;
+            return TRIPI_MKKV_CACHE_ERR_FULL;
         }
     }
 
@@ -175,14 +213,14 @@ int tripi_mkkv_cache_put(TriPiMkkvCache *cache,
     if (free_idx < 0) {
         pthread_mutex_unlock(&cache->mu);
         entry_free(ne);
-        return -1;
+        return TRIPI_MKKV_CACHE_ERR_FULL;
     }
     ne->lru_seq = ++cache->lru_clock;
     cache->slots[free_idx] = ne;
     cache->used_bytes += len;
     cache->n_entries++;
     pthread_mutex_unlock(&cache->mu);
-    return 0;
+    return TRIPI_MKKV_CACHE_OK;
 }
 
 TriPiMkkvCacheEntry *tripi_mkkv_cache_get_ref(TriPiMkkvCache *cache,

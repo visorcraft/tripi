@@ -9,6 +9,7 @@
 #include "tripi_stop_match.h"
 #include "tripi_tools.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -546,11 +547,21 @@ static int generate_embeds_handoff_impl(
         return -1;
     }
     if (gp.max_new <= 0) gp.max_new = 1;
+    if (gp.max_new > INT_MAX - 64) {
+        eng->last_error = -1;
+        return -1;
+    }
+    int start_pos = 0;
     if (g4_from_kv) {
-        if (resume_pos < 0 || resume_pos + n_prompt >= eng->info.tmax) return -2;
+        if (resume_pos < 0 || resume_pos >= eng->info.tmax || n_prompt >= eng->info.tmax - resume_pos) return -2;
+        start_pos = resume_pos + n_prompt;
     } else {
         if (n_prompt >= eng->info.tmax) return -2;
+        start_pos = n_prompt;
     }
+    int rem_ctx = eng->info.tmax - start_pos;
+    if (rem_ctx <= 0) return -2;
+    if (gp.max_new > rem_ctx) gp.max_new = rem_ctx;
 
     if (eng->info.family == TRIPI_FAMILY_FLUNG) {
         return generate_flung_request(eng, prompt_ids, n_prompt, &gp, cb, cb_user,
@@ -726,12 +737,12 @@ static int generate_embeds_handoff_impl(
         if (eng->info.family == TRIPI_FAMILY_GEMMA4) {
             int dr_tmax = (eng->cfg.tmax > 4096) ? eng->cfg.tmax : 4096;
             int eff_tail = req_cfg.g4_tail_aux;
+            int dr_cap_t = (dr_tmax > 64 && gp.max_new < dr_tmax - 32) ? (dr_tmax - gp.max_new - 32) : 32;
+            if (dr_cap_t < 32) dr_cap_t = 32;
             if (eff_tail > 0 && pf_len > eff_tail) {
-                int cap_t = dr_tmax - gp.max_new - 32;
-                if (cap_t < 32) cap_t = 32;
-                if (eff_tail > cap_t) eff_tail = cap_t;
-            } else if (pf_len + gp.max_new + 32 > dr_tmax) {
-                eff_tail = dr_tmax - gp.max_new - 32;
+                if (eff_tail > dr_cap_t) eff_tail = dr_cap_t;
+            } else if (dr_tmax <= 64 || gp.max_new > dr_tmax - 32 || pf_len > dr_tmax - gp.max_new - 32) {
+                eff_tail = dr_cap_t;
                 if (eff_tail > 256) eff_tail = 256;
                 if (eff_tail < 32)  eff_tail = 32;
             } else {
@@ -747,10 +758,14 @@ static int generate_embeds_handoff_impl(
                 bool need_std_head = !det_penalized;
                 if (prompt_embeds_opt) {
                     gen_rc = tripi_gemma4_prefill_embeds(eng->gemma4_runner, prompt_embeds_opt, prompt_ids, n_prompt,
-                                                         need_std_head, true, aux_pf, &aux_rows, NULL, need_std_head ? &cur : NULL);
+                                                         need_std_head, true, eff_tail, aux_pf, &aux_rows, NULL, need_std_head ? &cur : NULL);
                 } else {
                     gen_rc = tripi_gemma4_prefill(eng->gemma4_runner, prompt_ids + pf_start, pf_len, need_std_head, true,
                                                   eff_tail, aux_pf, &aux_rows, NULL, need_std_head ? &cur : NULL);
+                }
+                if (gen_rc == 0 && (aux_rows < 0 || aux_rows > aux_cap)) {
+                    fprintf(stderr, "tripi-gen: gemma4 aux_rows=%d out of bounds [0,%d]\n", aux_rows, aux_cap);
+                    gen_rc = -1;
                 }
                 if (gen_rc == 0 && det_penalized) {
                     int32_t tk_ids[4];
@@ -764,8 +779,14 @@ static int generate_embeds_handoff_impl(
                     /* Keep drafter context & anchor in local 0..aux_rows coordinates even when
                      * g4_kv_active resumes target pos at resume_pos + n_prompt (Codex R17 P0-01). */
                     dr_pos_off = pos - aux_rows;
-                    tripi_drafter_step_linear(eng->drafter, aux_pf, aux_rows, 0, 0, aux_rows, 0, 0, NULL);
+                    if (tripi_drafter_step_linear(eng->drafter, aux_pf, aux_rows, 0, 0, aux_rows, 0, 0, NULL) < 0) {
+                        gen_rc = -1;
+                    }
                 } else if (gen_rc == 0) {
+                    if (pf_len > 0) {
+                        fprintf(stderr, "tripi-gen: gemma4 aux prefill returned 0 rows for pf_len=%d; disabling drafter for request\n", pf_len);
+                        use_drafter = false;
+                    }
                     dr_pos_off = pos;
                 }
             }
@@ -947,7 +968,7 @@ static int generate_embeds_handoff_impl(
             } else {
                 if (prompt_embeds_opt) {
                     gen_rc = tripi_gemma4_prefill_embeds(eng->gemma4_runner, prompt_embeds_opt, prompt_ids, n_prompt,
-                                                         true, false, NULL, NULL, eng->logits_buf, &nt);
+                                                         true, false, 0, NULL, NULL, eng->logits_buf, &nt);
                 } else {
                     gen_rc = tripi_gemma4_prefill(eng->gemma4_runner, prompt_ids + pf_start, pf_len, true, false, 0,
                                                   NULL, NULL, eng->logits_buf, &nt);

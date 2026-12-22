@@ -2,7 +2,7 @@
 
 [TriPi Documentation](../README.md)
 
-Complete guide index for **TriPi** (`v1.15.0`), a C11 and Vulkan SPIR-V 5-complex inference engine for **CIX P1 (Sky1 / CD8180)** systems.
+Complete guide index for **TriPi** (`v1.15.1`), a C11 and Vulkan SPIR-V 5-complex inference engine for **CIX P1 (Sky1 / CD8180)** systems.
 
 ## Getting Started & Hardware Setup
 
@@ -28,7 +28,7 @@ Complete guide index for **TriPi** (`v1.15.0`), a C11 and Vulkan SPIR-V 5-comple
 | :--- | :--- |
 | [Architecture & Silicon Characterization](ARCHITECTURE.md) | CIX P1 5-complex hardware topology, Zhouyi V3 NPU / Mali-G720 / Cortex-A720 / Cortex-A520 / Linlon VPU execution, shared-library ABI/packaging, and multi-instance serving rules. |
 | [Benchmarks](BENCHMARKS.md) | Verified 32-model / 101-target CIX P1 scoreboards, paired ABBA/BAAB comparisons, live `--recall-eval`, and `llama.cpp` / LiteRT-LM reference comparisons. |
-| [Release History & Roadmap](ROADMAP.md) | Complete `v1.0.0`–`v1.15.0` engineering record and future hardware-dependent roadmap. |
+| [Release History & Roadmap](ROADMAP.md) | Complete `v1.0.0`–`v1.15.1` engineering record and future hardware-dependent roadmap. |
 | [Changelog](../CHANGELOG.md) | Version-by-version release notes. |
 | [Contributing](../CONTRIBUTING.md) · [Agent Guide](../AGENTS.md) · [Security](../SECURITY.md) | Contributor standards, 24 host sanitizer/TSan suites, CIX P1 hardware gate, ABI invariants, and security/hardware safety policy. |
 

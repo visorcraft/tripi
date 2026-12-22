@@ -61,6 +61,11 @@ typedef struct {
     /* Optional Tier 2 #10 flat -1-delimited literal-hint token blocks (deep-copied by submit()) */
     const int32_t       *literal_hint_ids;
     int32_t              literal_hint_len;
+    /* Optional zero-copy ref-counted MKKV page handle (borrowed when mkkv_v2_ref_release != NULL;
+     * ownership transfers to TriPiSchedReq only when tripi_scheduler_submit() returns non-NULL). */
+    void                *mkkv_v2_ref;
+    void                *mkkv_v2_ref_ctx;
+    void               (*mkkv_v2_ref_release)(void *ctx, void *ref);
     /* Optional custom stop strings copied internally by submit() */
 } TriPiSchedSubmit;
 

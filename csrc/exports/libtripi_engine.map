@@ -131,6 +131,8 @@ TRIPI_ENGINE_1.0 {
         tripi_format_error;
         tripi_format_usage;
         tripi_gemma4_capture_mkkv_v2;
+        tripi_gemma4_rope_theta_global;
+        tripi_gemma4_global_rope_dim;
         tripi_gemma4_inject_mkkv_v2;
         tripi_gemma4_phys_offset;
         tripi_gemma4_phys_pos;
@@ -160,6 +162,7 @@ TRIPI_ENGINE_1.0 {
         tripi_jb_cstr;
         tripi_mkkv_parse;
         tripi_mkkv_validate_numeric;
+        tripi_mkkv_validate_numeric_at_offset;
         tripi_mkkv_scope_has_local;
         tripi_jb_free;
         tripi_jb_init;

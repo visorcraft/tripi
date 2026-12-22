@@ -290,7 +290,7 @@ bench: check-version $(BUILD)/tripi-bench $(LIBS) $(SPVS)
 # seeded scheduler defects.
 test-mkkv-unit:
 	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -Icsrc \
-	  csrc/tripi_mkkv.c csrc/tripi_mkkv_cache.c csrc/tripi_pld.c tests/host/test_mkkv_unit.c -lm -pthread -o /tmp/tripi_test_mkkv_unit && \
+	  csrc/tripi_mkkv.c csrc/tripi_mkkv_cache.c csrc/tripi_hash.c csrc/tripi_pld.c tests/host/test_mkkv_unit.c -lm -pthread -o /tmp/tripi_test_mkkv_unit && \
 	  ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" UBSAN_OPTIONS="halt_on_error=1" /tmp/tripi_test_mkkv_unit && \
 	  rm -f /tmp/tripi_test_mkkv_unit
 

@@ -88,6 +88,13 @@ int tripi_mkkv_parse(const uint8_t *buf, size_t len, TriPiMkkvParsed *out,
  * before scheduling injection (enables HTTP 400 before streaming begins). */
 int tripi_mkkv_validate_numeric(const TriPiMkkvParsed *p, char *err, size_t err_cap);
 
+/* Same as tripi_mkkv_validate_numeric, plus checks global rotary K pairs after applying
+ * proportional RoPE rotation at `pos_offset` so position-dependent FP16 overflows fail
+ * closed during HTTP preflight. */
+int tripi_mkkv_validate_numeric_at_offset(const TriPiMkkvParsed *p, int32_t pos_offset,
+                                          int rope_dim, double rope_base,
+                                          char *err, size_t err_cap);
+
 /* In-place Gemma4 proportional split-half RoPE rebase on [n_vecs, head_dim] FP32 keys.
  * Pairs (j, j + head_dim/2) for j in 0..(rope_dim/2) with denominator head_dim.
  * Returns 0 on success, -1 on invalid arguments. */

@@ -782,6 +782,75 @@ int tripi_mkkv_validate_numeric(const TriPiMkkvParsed *p, char *err, size_t err_
     return 0;
 }
 
+int tripi_mkkv_validate_numeric_at_offset(const TriPiMkkvParsed *p, int32_t pos_offset,
+                                          int rope_dim, double rope_base,
+                                          char *err, size_t err_cap) {
+    if (tripi_mkkv_validate_numeric(p, err, err_cap) != 0) return -1;
+    if (pos_offset == 0) return 0;
+    if (pos_offset < 0) {
+        mkkv_set_err(err, err_cap, "MKKV negative pos_offset %d", pos_offset);
+        return -1;
+    }
+    if (tripi_mkkv_scope_has_local(p->scope_id)) {
+        mkkv_set_err(err, err_cap, "MKKV nonzero pos_offset unsupported on scope with local SWA layers");
+        return -1;
+    }
+    if (rope_dim < 0 || (rope_dim % 2) != 0 || !isfinite(rope_base) || rope_base <= 1.0) {
+        mkkv_set_err(err, err_cap, "MKKV invalid RoPE params (rope_dim=%d)", rope_dim);
+        return -1;
+    }
+    if (rope_dim == 0) return 0;
+
+    for (uint16_t li = 0; li < p->n_layers; li++) {
+        const TriPiMkkvLayerView *lv = &p->layers[li];
+        if (!lv->is_global) continue;
+        int hd = (int)lv->head_dim;
+        if (rope_dim > hd || hd > (int)TRIPI_MKKV_MAX_HEAD_DIM) {
+            mkkv_set_err(err, err_cap, "MKKV invalid RoPE dim %d for head_dim %d", rope_dim, hd);
+            return -1;
+        }
+        int half = hd / 2;
+        int pairs = rope_dim / 2;
+        double cos_t[TRIPI_MKKV_MAX_HEAD_DIM / 2];
+        double sin_t[TRIPI_MKKV_MAX_HEAD_DIM / 2];
+        double dp = (double)pos_offset;
+        for (int j = 0; j < pairs; j++) {
+            double theta = dp * pow(rope_base, -(2.0 * (double)j) / (double)hd);
+            cos_t[j] = cos(theta);
+            sin_t[j] = sin(theta);
+        }
+        float vec[TRIPI_MKKV_MAX_HEAD_DIM];
+        for (uint32_t t = 0; t < p->n_tokens; t++) {
+            for (uint16_t h = 0; h < p->n_kv_heads; h++) {
+                size_t elem_off = ((size_t)t * (size_t)p->n_kv_heads + (size_t)h) * (size_t)hd;
+                if (dequant_vec_to_f32(lv->k_data, lv->k_scales_f16, lv->quant,
+                                       elem_off, hd, vec, err, err_cap, lv->layer_id) != 0) {
+                    return -1;
+                }
+                for (int j = 0; j < pairs; j++) {
+                    double x0 = (double)vec[j];
+                    double x1 = (double)vec[j + half];
+                    double r0 = x0 * cos_t[j] - x1 * sin_t[j];
+                    double r1 = x0 * sin_t[j] + x1 * cos_t[j];
+                    if (!isfinite(r0) || !isfinite(r1)) {
+                        mkkv_set_err(err, err_cap, "MKKV layer %u non-finite K after RoPE at offset %d",
+                                     (unsigned)lv->layer_id, pos_offset);
+                        return -1;
+                    }
+                    uint16_t b0 = tripi_mkkv_f32_to_f16_bits((float)r0);
+                    uint16_t b1 = tripi_mkkv_f32_to_f16_bits((float)r1);
+                    if ((b0 & 0x7C00u) == 0x7C00u || (b1 & 0x7C00u) == 0x7C00u) {
+                        mkkv_set_err(err, err_cap, "MKKV layer %u K overflows FP16 after RoPE at offset %d",
+                                     (unsigned)lv->layer_id, pos_offset);
+                        return -1;
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 static inline void write_u16_le(uint8_t *p, uint16_t v) {
     p[0] = (uint8_t)(v & 0xFFu);
     p[1] = (uint8_t)((v >> 8) & 0xFFu);

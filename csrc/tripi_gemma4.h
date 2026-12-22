@@ -143,6 +143,7 @@ int tripi_gemma4_prefill_embeds(
     int n,
     bool do_head,
     bool return_aux,
+    int tail_aux_keep,
     float *out_aux,
     int *out_aux_rows,
     float *out_logits_opt,
@@ -235,6 +236,10 @@ typedef struct {
     double  dequant_ms;
     double  inject_ms;
 } TriPiMkkvInjectStats;
+
+/* Effective global RoPE parameters matching tripi_gemma4_inject_mkkv_v2(). */
+double tripi_gemma4_rope_theta_global(const TriPiGemma4Runner *r);
+int    tripi_gemma4_global_rope_dim(const TriPiGemma4Runner *r);
 
 int tripi_gemma4_inject_mkkv_v2(
     TriPiGemma4Runner *r,

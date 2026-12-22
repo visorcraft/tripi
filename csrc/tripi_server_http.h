@@ -23,6 +23,7 @@ typedef struct {
     char   path[512];
     char   auth[320];
     char   tenant_hdr[64];
+    bool   tenant_hdr_truncated;
     char  *body;
     size_t body_len;
 } TriPiHttpReq;
