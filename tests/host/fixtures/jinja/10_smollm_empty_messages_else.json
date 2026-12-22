@@ -1,0 +1,6 @@
+{
+  "messages": [],
+  "add_generation_prompt": true,
+  "expected": "<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n\n<|im_start|>assistant\n\n",
+  "expected_sha256": "7bfbca26b8de255252e149c117396349280b48c1a982804ceb1cbfc501fcc647"
+}

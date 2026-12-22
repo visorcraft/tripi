@@ -1,0 +1,98 @@
+{
+  "messages": [
+    {
+      "role": "system",
+      "content": "  You are Mistral with tools.  "
+    },
+    {
+      "role": "user",
+      "content": "Find weather in Berlin and compute 9*9."
+    },
+    {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_a1b2c3",
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "arguments": "{\"location\": \"Berlin\"}"
+          }
+        },
+        {
+          "id": "call_d4e5f6",
+          "type": "function",
+          "function": {
+            "name": "calc",
+            "arguments": "{\"expr\": \"9*9\", \"precision\": 0}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_a1b2c3",
+      "content": "15C cloudy"
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_d4e5f6",
+      "content": "81"
+    }
+  ],
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "get_weather",
+        "description": "Get current weather for a city.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "location": {
+              "type": "string",
+              "description": "City name"
+            },
+            "unit": {
+              "type": "string",
+              "enum": [
+                "celsius",
+                "fahrenheit"
+              ]
+            }
+          },
+          "required": [
+            "location"
+          ]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "calc",
+        "description": "Evaluate arithmetic expression.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "expr": {
+              "type": "string"
+            },
+            "precision": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "expr"
+          ]
+        }
+      }
+    }
+  ],
+  "bos_token": "<s>",
+  "eos_token": "</s>",
+  "add_generation_prompt": true,
+  "expected": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"location\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"]}}, \"required\": [\"location\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"calc\", \"description\": \"Evaluate arithmetic expression.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"expr\": {\"type\": \"string\"}, \"precision\": {\"type\": \"integer\"}}, \"required\": [\"expr\"]}}}][/AVAILABLE_TOOLS][INST]You are Mistral with tools.\n\nFind weather in Berlin and compute 9*9.[/INST][TOOL_CALLS][{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Berlin\"}, \"id\": \"call_a1b2c3\"}, {\"name\": \"calc\", \"arguments\": {\"expr\": \"9*9\", \"precision\": 0}, \"id\": \"call_d4e5f6\"}]</s>[TOOL_RESULTS][{\"call_id\": \"call_a1b2c3\", \"content\": \"15C cloudy\"}, {\"call_id\": \"call_d4e5f6\", \"content\": \"81\"}][/TOOL_RESULTS]",
+  "expected_sha256": "2b9802f750a0f65363c0ba260a732570d7017ef52103c0a5dc6f1b0281998e85"
+}

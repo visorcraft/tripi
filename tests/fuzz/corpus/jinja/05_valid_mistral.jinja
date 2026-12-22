@@ -1,0 +1,46 @@
+{%- macro fmt_tool_call(tc) -%}
+{%- set fn = tc.function if tc.function is defined else tc -%}
+{"name": {{ fn.name | tojson }}, "arguments": {{ fn.arguments | tojson }}{%- if tc.id is defined -%}, "id": {{ tc.id | tojson }}{%- endif -%}}
+{%- endmacro -%}
+{{- bos_token -}}
+{%- set sys_msgs = messages | selectattr('role', 'equalto', 'system') | list -%}
+{%- set chat_msgs = messages | rejectattr('role', 'equalto', 'system') | list -%}
+{%- set ns = namespace(sys='') -%}
+{%- if sys_msgs | length > 0 -%}
+    {%- set ns.sys = sys_msgs[0]['content'] | trim -%}
+{%- endif -%}
+{%- if tools is defined and tools | length > 0 -%}
+    {{- '[AVAILABLE_TOOLS]' + (tools | tojson) + '[/AVAILABLE_TOOLS]' -}}
+{%- endif -%}
+{%- for message in chat_msgs -%}
+    {%- if message.role == 'user' -%}
+        {{- '[INST]' -}}
+        {%- if loop.first and ns.sys -%}
+            {{- ns.sys + '\n\n' -}}
+        {%- endif -%}
+        {{- message.content | trim + '[/INST]' -}}
+    {%- elif message.role == 'assistant' -%}
+        {%- if message.content -%}
+            {{- message.content | trim -}}
+        {%- endif -%}
+        {%- if message.tool_calls is defined and message.tool_calls | length > 0 -%}
+            {{- '[TOOL_CALLS][' -}}
+            {%- for tc in message.tool_calls -%}
+                {{- fmt_tool_call(tc) -}}
+                {%- if not loop.last %}, {% endif -%}
+            {%- endfor -%}
+            {{- ']' -}}
+        {%- endif -%}
+        {{- eos_token -}}
+    {%- elif message.role == 'tool' -%}
+        {%- if loop.first or (loop.previtem is defined and loop.previtem.role != 'tool') -%}
+            {{- '[TOOL_RESULTS][' -}}
+        {%- endif -%}
+        {{- '{"call_id": ' + (message.tool_call_id | default('') | tojson) + ', "content": ' + (message.content | tojson) + '}' -}}
+        {%- if loop.last or (loop.nextitem is defined and loop.nextitem.role != 'tool') -%}
+            {{- '][/TOOL_RESULTS]' -}}
+        {%- else -%}
+            {{- ', ' -}}
+        {%- endif -%}
+    {%- endif -%}
+{%- endfor -%}

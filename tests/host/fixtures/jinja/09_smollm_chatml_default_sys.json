@@ -1,0 +1,19 @@
+{
+  "messages": [
+    {
+      "role": "user",
+      "content": "  Hi SmolLM!  "
+    },
+    {
+      "role": "assistant",
+      "content": "Hello! How can I help?"
+    },
+    {
+      "role": "user",
+      "content": "Write C11."
+    }
+  ],
+  "add_generation_prompt": true,
+  "expected": "<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n\n<|im_start|>user\nHi SmolLM!<|im_end|>\n\n<|im_start|>assistant\nHello! How can I help?<|im_end|>\n\n<|im_start|>user\nWrite C11.<|im_end|>\n\n<|im_start|>assistant\n\n",
+  "expected_sha256": "09745756452b46d11709ef67520997a2698e654ec638e0956576be04ce1db250"
+}

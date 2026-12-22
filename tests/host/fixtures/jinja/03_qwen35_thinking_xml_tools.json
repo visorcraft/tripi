@@ -1,0 +1,108 @@
+{
+  "messages": [
+    {
+      "role": "system",
+      "content": "  You are a careful coding agent.  "
+    },
+    {
+      "role": "user",
+      "content": "Check Paris weather."
+    },
+    {
+      "role": "assistant",
+      "content": "<think>\nOld thought should be dropped.\n</think>\nCalling weather.",
+      "tool_calls": [
+        {
+          "id": "tc1",
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "arguments": "{\"location\": \"Paris\", \"unit\": \"celsius\"}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "tc1",
+      "content": "18C sunny"
+    },
+    {
+      "role": "user",
+      "content": "Now compute 6*7."
+    },
+    {
+      "role": "assistant",
+      "reasoning_content": "Need calc tool with precision 2.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "tc2",
+          "type": "function",
+          "function": {
+            "name": "calc",
+            "arguments": "{\"expr\": \"6*7\", \"precision\": 2}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "tc2",
+      "content": "42"
+    }
+  ],
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "get_weather",
+        "description": "Get current weather for a city.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "location": {
+              "type": "string",
+              "description": "City name"
+            },
+            "unit": {
+              "type": "string",
+              "enum": [
+                "celsius",
+                "fahrenheit"
+              ]
+            }
+          },
+          "required": [
+            "location"
+          ]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "calc",
+        "description": "Evaluate arithmetic expression.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "expr": {
+              "type": "string"
+            },
+            "precision": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "expr"
+          ]
+        }
+      }
+    }
+  ],
+  "add_generation_prompt": true,
+  "enable_thinking": true,
+  "expected": "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"location\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"]}}, \"required\": [\"location\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"calc\", \"description\": \"Evaluate arithmetic expression.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"expr\": {\"type\": \"string\"}, \"precision\": {\"type\": \"integer\"}}, \"required\": [\"expr\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format:\n<tool_call>\n<function=name>\n<parameter=key>\nvalue\n</parameter>\n</function>\n</tool_call>\n\nYou are a careful coding agent.<|im_end|>\n<|im_start|>user\nCheck Paris weather.<|im_end|>\n<|im_start|>assistant\nCalling weather.\n<tool_call>\n<function=get_weather>\n<parameter=location>\nParis\n</parameter>\n<parameter=unit>\ncelsius\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n18C sunny\n</tool_response><|im_end|>\n<|im_start|>user\nNow compute 6*7.<|im_end|>\n<|im_start|>assistant\n<think>\nNeed calc tool with precision 2.\n</think>\n\n\n<tool_call>\n<function=calc>\n<parameter=expr>\n6*7\n</parameter>\n<parameter=precision>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n42\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n",
+  "expected_sha256": "1b3a6ed8b5ad4af1269be7001857f5c24aea510883819b6ff88653fa8444f96a"
+}

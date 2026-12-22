@@ -1,0 +1,22 @@
+{
+  "messages": [
+    {
+      "role": "user",
+      "content": "  Hello Llama!  "
+    },
+    {
+      "role": "assistant",
+      "content": "Hi there!"
+    },
+    {
+      "role": "user",
+      "content": "Summarize TriPi."
+    }
+  ],
+  "bos_token": "<|begin_of_text|>",
+  "eos_token": "<|eot_id|>",
+  "add_generation_prompt": true,
+  "unix_timestamp_utc": 1767225600,
+  "expected": "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nCutting Knowledge Date: December 2023\nToday Date: 01 Jan 2026\n\n<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nHello Llama!<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\nHi there!<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nSummarize TriPi.<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n",
+  "expected_sha256": "929c0584078c56f21c3faab5129ffc0d4b023eedca1040db263a6718cbccf097"
+}

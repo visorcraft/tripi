@@ -1,0 +1,21 @@
+{
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "image",
+          "image": "board.png"
+        },
+        {
+          "type": "text",
+          "text": "Identify the SoC on this board."
+        }
+      ]
+    }
+  ],
+  "add_generation_prompt": true,
+  "enable_thinking": false,
+  "expected": "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>Identify the SoC on this board.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+  "expected_sha256": "68c025d7b60ce9220646a80d229b4c4d860d68a247c12c78b04ec98f96727d45"
+}

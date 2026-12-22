@@ -1,0 +1,1 @@
+{{ messages[::-1] | selectattr("role", "ne", "system") | map(attribute="content") | list | reverse | join("|") }}{{ 1 // 0 }}

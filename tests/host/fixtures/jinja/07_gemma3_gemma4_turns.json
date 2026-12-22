@@ -1,0 +1,34 @@
+{
+  "messages": [
+    {
+      "role": "system",
+      "content": "Answer concisely in technical prose."
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "image"
+        },
+        {
+          "type": "text",
+          "text": "  Describe this diagram.  "
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": "  It shows a 5-complex SoC.  "
+    },
+    {
+      "role": "user",
+      "content": "List the complexes."
+    }
+  ],
+  "bos_token": "<bos>",
+  "eos_token": "<eos>",
+  "add_generation_prompt": true,
+  "enable_thinking": true,
+  "expected": "<bos><start_of_turn>user\nAnswer concisely in technical prose.\n\n<start_of_image>Describe this diagram.<end_of_turn>\n<start_of_turn>model\nIt shows a 5-complex SoC.<end_of_turn>\n<start_of_turn>user\nList the complexes.<end_of_turn>\n<start_of_turn>model\n<|thought|>\n",
+  "expected_sha256": "d68fc0745bfb0b9a95b6e221b4ee66119dd2a98f2c2ff62d06ef6bbd2642a12f"
+}

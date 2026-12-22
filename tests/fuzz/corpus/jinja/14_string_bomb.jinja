@@ -1,0 +1,1 @@
+{% set ns = namespace(s="abcdefgh") %}{% for i in range(30) %}{% set ns.s = ns.s ~ ns.s %}{% endfor %}{{ ns.s }}

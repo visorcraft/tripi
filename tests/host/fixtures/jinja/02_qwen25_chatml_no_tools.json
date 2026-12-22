@@ -1,0 +1,19 @@
+{
+  "messages": [
+    {
+      "role": "user",
+      "content": "Bonjour café 日本語!"
+    },
+    {
+      "role": "assistant",
+      "content": "Salut!"
+    },
+    {
+      "role": "user",
+      "content": "Tell me a fact."
+    }
+  ],
+  "add_generation_prompt": true,
+  "expected": "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\nBonjour café 日本語!<|im_end|>\n<|im_start|>assistant\nSalut!<|im_end|>\n<|im_start|>user\nTell me a fact.<|im_end|>\n<|im_start|>assistant\n",
+  "expected_sha256": "2ebd49e317765b00f3850d8408ef9b664cd2f7f866d8e6ec892f96eb29976b88"
+}
