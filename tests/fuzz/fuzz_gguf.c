@@ -18,9 +18,7 @@
 
 #include "tripi_gguf.h"
 
-#define FUZZ_GGUF_MAX_BYTES   (256u * 1024u)
-#define FUZZ_GGUF_MAX_KVS     4096ULL
-#define FUZZ_GGUF_MAX_TENSORS 4096ULL
+#define FUZZ_GGUF_MAX_BYTES (256u * 1024u)
 
 static int write_all_fd(int fd, const uint8_t *buf, size_t len) {
     size_t off = 0;
@@ -70,17 +68,6 @@ static int create_bounded_backing(const uint8_t *data, size_t size,
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (!data || size == 0 || size > FUZZ_GGUF_MAX_BYTES) return 0;
 
-    /* Enforce strict pre-open header count bounds so fuzzed GGUF headers with
-     * nonsensical 64-bit counts cannot exhaust allocator memory during fuzzing. */
-    if (size >= 24 && memcmp(data, "GGUF", 4) == 0) {
-        uint64_t n_tensors = 0, n_kv = 0;
-        memcpy(&n_tensors, data + 8, 8);
-        memcpy(&n_kv, data + 16, 8);
-        if (n_tensors > FUZZ_GGUF_MAX_TENSORS || n_kv > FUZZ_GGUF_MAX_KVS) {
-            return 0;
-        }
-    }
-
     int fd = -1;
     int do_unlink = 0;
     char path[128] = {0};
@@ -94,9 +81,18 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         (void)tripi_gguf_num_shards(g);
         (void)tripi_gguf_get_str(g, "general.name", "");
         (void)tripi_gguf_get_i64(g, "general.alignment", 32);
+        (void)tripi_gguf_get_u64(g, "general.alignment", 32);
+        (void)tripi_gguf_get_f64(g, "general.alignment", 32.0);
         (void)tripi_gguf_arch_i64(g, "block_count", 0);
         (void)tripi_gguf_arch_f64(g, "rope.freq_base", 10000.0);
         (void)tripi_gguf_arch_bool(g, "use_parallel_residual", false);
+        const TriPiGgufKv *arr_kv = tripi_gguf_arch_kv(g, "layer_scales");
+        if (arr_kv && arr_kv->vtype == TRIPI_GGUF_TYPE_ARRAY) {
+            for (uint64_t k = 0; k < arr_kv->v.arr.count && k < 16ULL; k++) {
+                (void)tripi_gguf_arr_i64(&arr_kv->v.arr, k);
+                (void)tripi_gguf_arr_f64(&arr_kv->v.arr, k);
+            }
+        }
         int n_mtp = 0;
         (void)tripi_gguf_base_block_count(g, &n_mtp);
 

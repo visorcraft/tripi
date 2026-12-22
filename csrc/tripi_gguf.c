@@ -8,6 +8,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -67,13 +68,13 @@ static inline float fp16_to_f32_scalar(uint16_t h) {
         if (mant == 0) {
             bits = sign;
         } else {
-            exp = 1;
-            while ((mant & 0x0400u) == 0) {
+            uint32_t e = 127u - 14u;
+            while ((mant & 0x0400u) == 0u) {
                 mant <<= 1;
-                exp--;
+                e--;
             }
             mant &= 0x03FFu;
-            bits = sign | ((exp + 127 - 15) << 23) | (mant << 13);
+            bits = sign | (e << 23) | (mant << 13);
         }
     } else if (exp == 31) {
         bits = sign | 0x7F800000u | (mant << 13);
@@ -157,7 +158,7 @@ typedef struct {
 } BufReader;
 
 static int br_read(BufReader *r, void *dst, size_t n) {
-    if (r->off + n > r->size || r->off + n < r->off) return -1;
+    if (r->off > r->size || n > r->size - r->off) return -1;
     memcpy(dst, r->base + r->off, n);
     r->off += n;
     return 0;
@@ -169,7 +170,7 @@ static int br_u64(BufReader *r, uint64_t *out) { return br_read(r, out, 8); }
 static int br_str(BufReader *r, char **out_s, uint32_t *out_len, int alloc_str) {
     uint64_t n = 0;
     if (br_u64(r, &n) != 0) return -1;
-    if (n > (1ULL << 30) || r->off + n > r->size) return -1;
+    if (n > (1ULL << 30) || r->off > r->size || n > r->size - r->off) return -1;
     if (alloc_str) {
         char *s = (char *)malloc((size_t)n + 1);
         if (!s) return -1;
@@ -213,7 +214,13 @@ static int br_val(BufReader *r, uint32_t vtype, TriPiGgufKv *kv, int store) {
         uint32_t et = 0;
         uint64_t cnt = 0;
         if (br_u32(r, &et) != 0 || br_u64(r, &cnt) != 0) return -1;
+        uint64_t rem = (r->off <= r->size) ? (r->size - r->off) : 0ULL;
         if (et == TRIPI_GGUF_TYPE_STRING) {
+            /* Each serialized GGUF string consumes at least 8 bytes for its uint64 length. */
+            if (cnt > (1ULL << 26) || cnt > rem / 8ULL ||
+                cnt > (uint64_t)(SIZE_MAX / sizeof(TriPiGgufStr))) {
+                return -1;
+            }
             TriPiGgufStr *arr = NULL;
             if (store && cnt > 0) {
                 arr = (TriPiGgufStr *)calloc((size_t)cnt, sizeof(TriPiGgufStr));
@@ -243,7 +250,10 @@ static int br_val(BufReader *r, uint32_t vtype, TriPiGgufKv *kv, int store) {
         }
         size_t esz = gguf_scalar_size(et);
         if (esz == 0) return -1;
-        if (cnt > (1ULL << 30) || cnt * esz > r->size - r->off) return -1;
+        if (cnt > (1ULL << 30) || cnt > rem / (uint64_t)esz ||
+            cnt > (uint64_t)(SIZE_MAX / esz)) {
+            return -1;
+        }
         if (store) {
             void *buf = NULL;
             if (cnt > 0) {
@@ -298,8 +308,16 @@ static int parse_shard(TriPiGguf *g, int sidx, int parse_meta) {
         return -1;
     }
 
+    /* Bound header counts against remaining file size (min 13B/KV, 24B/tensor) and safe caps */
+    uint64_t rem = (r.off <= sh->size) ? (sh->size - r.off) : 0ULL;
+    if (n_kv > (1ULL << 22) || n_kv > rem / 13ULL ||
+        n_tensors > (1ULL << 22) || n_tensors > rem / 24ULL) {
+        return -1;
+    }
+
     uint64_t align = 32;
     if (parse_meta && n_kv > 0) {
+        if (n_kv > (uint64_t)(SIZE_MAX / sizeof(TriPiGgufKv))) return -1;
         g->kvs = (TriPiGgufKv *)calloc((size_t)n_kv, sizeof(TriPiGgufKv));
         if (!g->kvs) return -1;
     }
@@ -331,7 +349,7 @@ static int parse_shard(TriPiGguf *g, int sidx, int parse_meta) {
             } else if (vt == TRIPI_GGUF_TYPE_INT32 || vt == TRIPI_GGUF_TYPE_INT64) {
                 a = (dst->v.i64 > 0) ? (uint64_t)dst->v.i64 : 32;
             }
-            if (a > 0) align = a;
+            if (a > 0 && a <= (64ULL * 1024ULL * 1024ULL)) align = a;
         }
         if (parse_meta) {
             g->n_kvs++;
@@ -340,9 +358,12 @@ static int parse_shard(TriPiGguf *g, int sidx, int parse_meta) {
         }
     }
 
-    /* Ensure tensor array capacity */
+    /* Ensure tensor array capacity with overflow & remaining-bytes checks */
+    uint64_t rem_t = (r.off <= sh->size) ? (sh->size - r.off) : 0ULL;
+    if (n_tensors > rem_t / 24ULL || n_tensors > UINT64_MAX - g->n_tensors) return -1;
     if (g->n_tensors + n_tensors > g->cap_tensors) {
         uint64_t ncap = g->n_tensors + n_tensors;
+        if (ncap > (1ULL << 22) || ncap > (uint64_t)(SIZE_MAX / sizeof(TriPiGgufTensor))) return -1;
         TriPiGgufTensor *nt = (TriPiGgufTensor *)realloc(g->tensors, (size_t)ncap * sizeof(TriPiGgufTensor));
         if (!nt) return -1;
         g->tensors = nt;
@@ -377,7 +398,8 @@ static int parse_shard(TriPiGguf *g, int sidx, int parse_meta) {
         g->n_tensors++;
     }
 
-    uint64_t data_off = ((r.off + align - 1) / align) * align;
+    if (align == 0ULL || align - 1ULL > UINT64_MAX - r.off) return -1;
+    uint64_t data_off = ((r.off + align - 1ULL) / align) * align;
     if (g->n_tensors > t_start && data_off > sh->size) return -1;
     for (uint64_t i = t_start; i < g->n_tensors; i++) {
         TriPiGgufTensor *t = &g->tensors[i];
@@ -575,6 +597,15 @@ const char *tripi_gguf_get_str(const TriPiGguf *g, const char *key, const char *
     return kv->v.str.data;
 }
 
+static int64_t gguf_f64_to_i64_safe(double v, int64_t def) {
+    /* -2^63 (-9223372036854775808.0) and +2^63 (9223372036854775808.0) are exact in IEEE-754 double.
+     * Any finite value strictly below +2^63 and >= -2^63 converts to int64_t without UB. */
+    if (!isfinite(v) || v < -9223372036854775808.0 || v >= 9223372036854775808.0) {
+        return def;
+    }
+    return (int64_t)v;
+}
+
 int64_t tripi_gguf_get_i64(const TriPiGguf *g, const char *key, int64_t def) {
     const TriPiGgufKv *kv = tripi_gguf_find_kv(g, key);
     if (!kv) return def;
@@ -589,7 +620,7 @@ int64_t tripi_gguf_get_i64(const TriPiGguf *g, const char *key, int64_t def) {
         case TRIPI_GGUF_TYPE_INT64:  return kv->v.i64;
         case TRIPI_GGUF_TYPE_BOOL:   return kv->v.b ? 1 : 0;
         case TRIPI_GGUF_TYPE_FLOAT32:
-        case TRIPI_GGUF_TYPE_FLOAT64: return (int64_t)kv->v.f64;
+        case TRIPI_GGUF_TYPE_FLOAT64: return gguf_f64_to_i64_safe(kv->v.f64, def);
         default: return def;
     }
 }
@@ -674,8 +705,8 @@ int64_t tripi_gguf_arr_i64(const TriPiGgufArray *arr, uint64_t idx) {
         case TRIPI_GGUF_TYPE_INT32:   return (int64_t)arr->data.i32[idx];
         case TRIPI_GGUF_TYPE_UINT64:  return (int64_t)arr->data.u64[idx];
         case TRIPI_GGUF_TYPE_INT64:   return arr->data.i64[idx];
-        case TRIPI_GGUF_TYPE_FLOAT32: return (int64_t)arr->data.f32[idx];
-        case TRIPI_GGUF_TYPE_FLOAT64: return (int64_t)arr->data.f64[idx];
+        case TRIPI_GGUF_TYPE_FLOAT32: return gguf_f64_to_i64_safe((double)arr->data.f32[idx], 0);
+        case TRIPI_GGUF_TYPE_FLOAT64: return gguf_f64_to_i64_safe(arr->data.f64[idx], 0);
         default: return 0;
     }
 }
@@ -970,8 +1001,10 @@ int tripi_gguf_dequant_f32(const TriPiGgufTensor *t, float *out) {
 int tripi_gguf_base_block_count(const TriPiGguf *g, int *out_n_mtp) {
     if (out_n_mtp) *out_n_mtp = 0;
     if (!g) return 0;
-    int raw_nl = (int)tripi_gguf_arch_i64(g, "block_count", 0);
-    int n_mtp  = (int)tripi_gguf_arch_i64(g, "nextn_predict_layers", 0);
+    int64_t raw_nl64 = tripi_gguf_arch_i64(g, "block_count", 0);
+    int64_t n_mtp64  = tripi_gguf_arch_i64(g, "nextn_predict_layers", 0);
+    int raw_nl = (raw_nl64 >= 0 && raw_nl64 <= INT_MAX) ? (int)raw_nl64 : 0;
+    int n_mtp  = (n_mtp64  >= 0 && n_mtp64  <= INT_MAX) ? (int)n_mtp64  : 0;
     if (n_mtp <= 0 && raw_nl > 1 &&
         tripi_gguf_find_tensor_fmt(g, "blk.%d.nextn.eh_proj.weight", raw_nl - 1) != NULL) {
         n_mtp = 1;
