@@ -1,0 +1,172 @@
+# packaging/compose.arm64.yml - Board-agnostic CIX P1 (Sky1 / CD8180) ARM64
+# reference Compose profiles for TriPi.
+#
+# Two explicit profiles are provided:
+#   1. `tripi-gpu-free` (--profile gpu-free):
+#      Safe under default Docker, Podman, and Kubernetes orchestrators.
+#      Runs strictly CPU-only (TRIPI_GPU=0, TRIPI_NPU=0, --cpu-only) with zero
+#      GPU/NPU device mounts.
+#   2. `tripi-accel` (--profile accel):
+#      Opt-in CIX P1 heterogeneous accelerator profile (Mali-G720 PanVK +
+#      Zhouyi V3 NPU + DMA-BUF heap).
+#
+# CRITICAL CIX P1 BOARD SAFETY WARNING FOR `tripi-accel`:
+#   Default container runtimes (Docker, Podman, containerd/Kubernetes) escalate
+#   to forced termination (SIGKILL) once `stop_grace_period` expires. Sending
+#   SIGKILL to a PanVK/Panthor Mali-G720 GPU-active container can wedge the
+#   GPU MCU until board reboot.
+#   You MUST disable SIGKILL escalation in your container runtime/stop wrapper
+#   (e.g., stop via `packaging/container-run.sh --stop` or Podman Quadlet +
+#   systemd `SendSIGKILL=no`) and explicitly export
+#   `TRIPI_CONTAINER_SAFE_STOP_VERIFIED=1` before deploying `tripi-accel`.
+#   Whenever forced termination cannot be excluded, deploy `tripi-gpu-free` ONLY.
+#
+#   NEVER set `privileged: true` or mount `/sys` writable (protects
+#   `/sys/class/devfreq/*aipu*` on CIX P1).
+
+name: tripi-cix-p1
+
+services:
+  # ---------------------------------------------------------------------------
+  # Safe default profile: CPU-only / GPU-free (safe under default orchestrators)
+  # Launch:
+  #   docker compose -f packaging/compose.arm64.yml --profile gpu-free up -d
+  # ---------------------------------------------------------------------------
+  tripi-gpu-free:
+    platform: linux/arm64
+    image: ${TRIPI_IMAGE:-tripi:1.15.2-arm64}
+    build:
+      context: ..
+      dockerfile: packaging/Dockerfile.arm64
+    profiles:
+      - gpu-free
+    container_name: ${TRIPI_CONTAINER_NAME:-tripi-server-gpu-free}
+    user: "${TRIPI_UID:-10001}:${TRIPI_GID:-10001}"
+    init: false
+    read_only: true
+    privileged: false
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256m
+    stop_signal: SIGTERM
+    stop_grace_period: 45s
+    restart: unless-stopped
+    mem_limit: ${TRIPI_MEM_LIMIT:-24g}
+    pids_limit: ${TRIPI_PIDS_LIMIT:-256}
+    ports:
+      - "127.0.0.1:${TRIPI_PORT:-8000}:8000"
+    environment:
+      TRIPI_HOST: "0.0.0.0"
+      TRIPI_PORT: "8000"
+      TRIPI_SHUTDOWN_GRACE_MS: "30000"
+      TRIPI_CONTAINER_SAFE_STOP_VERIFIED: "0"
+      TRIPI_GPU: "0"
+      TRIPI_NPU: "0"
+      TRIPI_MODELS_DIR: "/models"
+      TRIPI_STATE_DIR: "/var/lib/tripi"
+    volumes:
+      - "${TRIPI_MODELS_DIR:-/srv/tripi/models}:/models:ro"
+      - "${TRIPI_STATE_DIR:-/var/lib/tripi}:/var/lib/tripi:rw"
+    command:
+      - "--gpu-free"
+      - "tripi-server"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8000"
+      - "--shutdown-grace-ms"
+      - "30000"
+      - "--cpu-only"
+      - "--model"
+      - "${TRIPI_MODEL_PATH:-/models/model.gguf}"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+
+  # ---------------------------------------------------------------------------
+  # Opt-in CIX P1 accelerated profile: Mali-G720 PanVK + Zhouyi V3 NPU + DMA-BUF
+  #
+  # WARNING: Container runtime MUST disable SIGKILL escalation for GPU-active
+  # deployments. `stop_grace_period: 60s` provides a generous 30 s margin above
+  # `TRIPI_SHUTDOWN_GRACE_MS=30000`, but standard `compose down`/`stop` STILL
+  # escalates to SIGKILL after 60 s. Use `packaging/container-run.sh --stop` or
+  # a systemd unit with `SendSIGKILL=no`, and export
+  # `TRIPI_CONTAINER_SAFE_STOP_VERIFIED=1` only after verifying stop behavior.
+  #
+  # Launch (after non-SIGKILL orchestrator verification):
+  #   TRIPI_CONTAINER_SAFE_STOP_VERIFIED=1 \
+  #     podman compose -f packaging/compose.arm64.yml --profile accel up -d
+  # ---------------------------------------------------------------------------
+  tripi-accel:
+    platform: linux/arm64
+    image: ${TRIPI_IMAGE:-tripi:1.15.2-arm64}
+    build:
+      context: ..
+      dockerfile: packaging/Dockerfile.arm64
+    profiles:
+      - accel
+    container_name: ${TRIPI_CONTAINER_NAME:-tripi-server-accel}
+    user: "${TRIPI_UID:-10001}:${TRIPI_GID:-10001}"
+    group_add:
+      - "${TRIPI_RENDER_GID:-render}"
+      - "${TRIPI_VIDEO_GID:-video}"
+    init: false
+    read_only: true
+    privileged: false
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256m
+    # Explicit least-privilege CIX P1 accelerator device grants (single-owner /dev/aipu):
+    devices:
+      - /dev/dri:/dev/dri
+      - /dev/aipu:/dev/aipu
+      - /dev/dma_heap:/dev/dma_heap
+      # Optional opt-in devices on CIX P1 hosts with udev permissions configured:
+      # - /dev/video0:/dev/video0
+      # - /dev/cpu_dma_latency:/dev/cpu_dma_latency
+    stop_signal: SIGTERM
+    stop_grace_period: 60s
+    # Never auto-restart an accelerated container blindly while an old GPU/NPU owner
+    # may still be draining or require operator inspection.
+    restart: "no"
+    mem_limit: ${TRIPI_MEM_LIMIT:-28g}
+    pids_limit: ${TRIPI_PIDS_LIMIT:-256}
+    ports:
+      - "127.0.0.1:${TRIPI_PORT:-8000}:8000"
+    environment:
+      TRIPI_HOST: "0.0.0.0"
+      TRIPI_PORT: "8000"
+      TRIPI_SHUTDOWN_GRACE_MS: "30000"
+      # Fails safe to GPU-free unless operator explicitly exports =1 after
+      # verifying that the orchestrator will NOT escalate to SIGKILL.
+      TRIPI_CONTAINER_SAFE_STOP_VERIFIED: "${TRIPI_CONTAINER_SAFE_STOP_VERIFIED:-0}"
+      TRIPI_MODELS_DIR: "/models"
+      TRIPI_STATE_DIR: "/var/lib/tripi"
+    volumes:
+      - "${TRIPI_MODELS_DIR:-/srv/tripi/models}:/models:ro"
+      - "${TRIPI_STATE_DIR:-/var/lib/tripi}:/var/lib/tripi:rw"
+    command:
+      - "tripi-server"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8000"
+      - "--shutdown-grace-ms"
+      - "30000"
+      - "--model"
+      - "${TRIPI_MODEL_PATH:-/models/model.gguf}"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 60s

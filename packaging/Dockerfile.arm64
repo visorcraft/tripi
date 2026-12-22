@@ -1,0 +1,212 @@
+# syntax=docker/dockerfile:1
+#
+# packaging/Dockerfile.arm64 - Multi-stage ARM64 container image for TriPi
+# targeting CIX P1 (Sky1 / CD8180: Cortex-A720/A520 + Mali-G720 PanVK + Zhouyi V3 NPU).
+#
+# CRITICAL CIX P1 (Sky1 / CD8180) SAFETY NOTES:
+# 1. Production images MUST be built for linux/arm64 (unconditional ARMv9.2 NEON + FP16).
+# 2. Container defaults to GPU-free mode (TRIPI_CONTAINER_SAFE_STOP_VERIFIED=0,
+#    TRIPI_GPU=0, TRIPI_NPU=0) so default orchestrators that escalate to forced
+#    termination (SIGKILL) after stop grace cannot wedge the Mali-G720 Panthor MCU.
+# 3. Never run this image with --privileged or writable /sys mounts (protects
+#    /sys/class/devfreq/*aipu* from accidental writes).
+# 4. Mount model weights strictly read-only at /models (:ro); writable runtime state
+#    lives exclusively under /var/lib/tripi owned by non-root user `tripi`.
+
+ARG BASE_IMAGE=debian:trixie-slim
+ARG TRIPI_VERSION=1.15.2
+ARG TRIPI_PREFIX=/usr/local
+ARG TRIPI_LTO=1
+ARG TRIPI_WERROR=1
+ARG MESA_MIN_VERSION=26.2.7
+ARG MESA_REQUIRE_MIN_VERSION=0
+ARG TRIPI_UID=10001
+ARG TRIPI_GID=10001
+
+# =============================================================================
+# Stage 1: ARM64 native builder (compiles C11 binaries, 8 DSOs, and SPIR-V shaders)
+# =============================================================================
+FROM --platform=linux/arm64 ${BASE_IMAGE} AS builder
+
+ARG TRIPI_PREFIX
+ARG TRIPI_LTO
+ARG TRIPI_WERROR
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN set -eux; \
+    arch="$(uname -m)"; \
+    if [ "$arch" != "aarch64" ] && [ "$arch" != "arm64" ]; then \
+        echo "error: Dockerfile.arm64 requires linux/arm64 (got uname -m=${arch})" >&2; \
+        exit 1; \
+    fi; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        glslc \
+        liburing-dev \
+        libvulkan-dev \
+        pkg-config; \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+
+COPY VERSION Makefile ./
+COPY csrc/ ./csrc/
+COPY shaders/ ./shaders/
+COPY recipes/ ./recipes/
+COPY packaging/ ./packaging/
+COPY tests/ ./tests/
+
+RUN set -eux; \
+    make check-version; \
+    make -j"$(nproc)" \
+        USE_CCACHE=0 \
+        LTO="${TRIPI_LTO}" \
+        WERROR="${TRIPI_WERROR}" \
+        PREFIX="${TRIPI_PREFIX}" \
+        all; \
+    make -j"$(nproc)" \
+        USE_CCACHE=0 \
+        LTO="${TRIPI_LTO}" \
+        WERROR="${TRIPI_WERROR}" \
+        DESTDIR=/stage \
+        PREFIX="${TRIPI_PREFIX}" \
+        install; \
+    test -x "/stage${TRIPI_PREFIX}/bin/tripi-server"; \
+    test -x "/stage${TRIPI_PREFIX}/bin/tripi-cli"; \
+    test -f "/stage${TRIPI_PREFIX}/lib/libtripi_engine.so.1"; \
+    test -f "/stage${TRIPI_PREFIX}/share/tripi/shaders/valhall_head_reduce.spv"; \
+    ldd "/stage${TRIPI_PREFIX}/bin/tripi-server"
+
+# =============================================================================
+# Stage 2: Minimal least-privileged CIX P1 ARM64 runtime image
+# =============================================================================
+FROM --platform=linux/arm64 ${BASE_IMAGE} AS runtime
+
+ARG TRIPI_VERSION
+ARG TRIPI_PREFIX
+ARG MESA_MIN_VERSION
+ARG MESA_REQUIRE_MIN_VERSION
+ARG TRIPI_UID
+ARG TRIPI_GID
+
+LABEL org.opencontainers.image.title="TriPi CIX P1 ARM64 Inference Server" \
+      org.opencontainers.image.description="C11 + Vulkan SPIR-V 5-complex inference runtime for CIX P1 (Sky1 / CD8180) with safe PID 1 SIGTERM forwarding" \
+      org.opencontainers.image.version="${TRIPI_VERSION}" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      com.tripi.target.arch="linux/arm64" \
+      com.tripi.target.soc="CIX P1 (Sky1 / CD8180)" \
+      com.tripi.mesa.min-version="${MESA_MIN_VERSION}" \
+      com.tripi.safety.stop-signal="SIGTERM" \
+      com.tripi.safety.default-mode="gpu-free"
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Install minimal runtime dependencies:
+#   - liburing2: io_uring O_DIRECT NVMe expert streaming
+#   - libvulkan1 + mesa-vulkan-drivers + vulkan-tools: Vulkan 1.3/1.4 ICD loader & PanVK Mali-G720 compute driver
+#   - curl: lightweight /ready HEALTHCHECK probe
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        liburing2 \
+        libvulkan1 \
+        mesa-vulkan-drivers \
+        vulkan-tools; \
+    rm -rf /var/lib/apt/lists/*
+
+# Explicit Mesa / PanVK Vulkan ICD loader & driver version qualification check.
+# Rejects proprietary libmali blobs and records exact loader/Mesa versions for audit.
+RUN set -eux; \
+    ldconfig; \
+    ldconfig -p | grep -q 'libvulkan\.so\.1'; \
+    test -d /usr/share/vulkan/icd.d; \
+    if ldconfig -p | grep -qi 'libmali'; then \
+        echo "error: proprietary libmali detected; TriPi CIX P1 requires mainline panthor + Mesa PanVK" >&2; \
+        exit 1; \
+    fi; \
+    vk_loader_ver="$(dpkg-query -W -f='${Version}' libvulkan1 2>/dev/null || echo unknown)"; \
+    mesa_ver="$(dpkg-query -W -f='${Version}' mesa-vulkan-drivers 2>/dev/null || echo unknown)"; \
+    icd_list="$(find /usr/share/vulkan/icd.d -maxdepth 1 -type f -name '*.json' -printf '%f ' 2>/dev/null || true)"; \
+    panvk_icd="$(find /usr/share/vulkan/icd.d -maxdepth 1 -type f \( -iname '*panfrost*.json' -o -iname '*panvk*.json' \) -printf '%p ' 2>/dev/null || true)"; \
+    mkdir -p "${TRIPI_PREFIX}/share/tripi"; \
+    { \
+        echo "tripi_version=${TRIPI_VERSION}"; \
+        echo "target_arch=$(uname -m)"; \
+        echo "libvulkan1_version=${vk_loader_ver}"; \
+        echo "mesa_vulkan_drivers_version=${mesa_ver}"; \
+        echo "mesa_min_recommended=${MESA_MIN_VERSION}"; \
+        echo "vulkan_icds=${icd_list}"; \
+        echo "panvk_icds=${panvk_icd:-none}"; \
+    } > "${TRIPI_PREFIX}/share/tripi/container-driver-manifest.txt"; \
+    cat "${TRIPI_PREFIX}/share/tripi/container-driver-manifest.txt"; \
+    if [ -z "${panvk_icd}" ]; then \
+        echo "warning: no PanVK/Panfrost ICD JSON found under /usr/share/vulkan/icd.d (GPU-free mode only)" >&2; \
+        if [ "${MESA_REQUIRE_MIN_VERSION}" = "1" ]; then \
+            echo "error: MESA_REQUIRE_MIN_VERSION=1 requires PanVK Vulkan ICD manifest" >&2; \
+            exit 1; \
+        fi; \
+    fi; \
+    if [ "${mesa_ver}" != "unknown" ] && ! dpkg --compare-versions "${mesa_ver}" ge "${MESA_MIN_VERSION}"; then \
+        echo "warning: mesa-vulkan-drivers=${mesa_ver} is older than recommended CIX P1 PanVK minimum ${MESA_MIN_VERSION}; supply a Mesa ${MESA_MIN_VERSION}+ BASE_IMAGE for accelerated qualification" >&2; \
+        if [ "${MESA_REQUIRE_MIN_VERSION}" = "1" ]; then \
+            echo "error: MESA_REQUIRE_MIN_VERSION=1 failed (installed ${mesa_ver} < ${MESA_MIN_VERSION})" >&2; \
+            exit 1; \
+        fi; \
+    fi
+
+# Copy staged TriPi binaries, shared libraries, headers, SPIR-V shaders, and recipes
+COPY --from=builder /stage/ /
+COPY packaging/container-entrypoint.sh /usr/local/bin/container-entrypoint.sh
+
+RUN set -eux; \
+    chmod 0755 /usr/local/bin/container-entrypoint.sh; \
+    ldconfig; \
+    groupadd --system --gid "${TRIPI_GID}" tripi; \
+    useradd --system --uid "${TRIPI_UID}" --gid "${TRIPI_GID}" \
+        --home-dir /var/lib/tripi --shell /usr/sbin/nologin \
+        --comment "TriPi least-privileged runtime user" tripi; \
+    getent group render >/dev/null 2>&1 || groupadd --system render; \
+    getent group video  >/dev/null 2>&1 || groupadd --system video; \
+    usermod -a -G render,video tripi; \
+    install -d -m 0555 -o root -g tripi /models; \
+    install -d -m 0750 -o root -g tripi /etc/tripi; \
+    install -d -m 0750 -o tripi -g tripi \
+        /var/lib/tripi \
+        /var/lib/tripi/checkpoints \
+        /var/lib/tripi/recall \
+        /var/lib/tripi/npu-cache \
+        /var/lib/tripi/tmp
+
+# Safe defaults: read-only weights at /models, writable state at /var/lib/tripi,
+# GPU-free enforcement until non-SIGKILL orchestrator stop is explicitly verified.
+ENV TRIPI_MODELS_DIR=/models \
+    TRIPI_STATE_DIR=/var/lib/tripi \
+    TRIPI_SPV_DIR=/usr/local/share/tripi/shaders \
+    TRIPI_LIB_DIR=/usr/local/lib \
+    TRIPI_HOST=0.0.0.0 \
+    TRIPI_PORT=8000 \
+    TRIPI_SHUTDOWN_GRACE_MS=30000 \
+    TRIPI_CONTAINER_SAFE_STOP_VERIFIED=0 \
+    TRIPI_GPU=0 \
+    TRIPI_NPU=0
+
+VOLUME ["/models", "/var/lib/tripi"]
+
+EXPOSE 8000
+
+WORKDIR /var/lib/tripi
+
+USER tripi
+
+STOPSIGNAL SIGTERM
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=60s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${TRIPI_PORT:-8000}/ready" >/dev/null || exit 1
+
+ENTRYPOINT ["/usr/local/bin/container-entrypoint.sh"]
+CMD ["tripi-server"]
