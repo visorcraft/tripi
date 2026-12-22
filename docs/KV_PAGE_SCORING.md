@@ -2,8 +2,8 @@
 
 [TriPi documentation](../README.md) · [Docs Index](README.md)
 
-> **Status:** Design & Architecture Review (Post-Audit Spec) — **Wave 7 Ready (Narrow Scope)**.
-> **Scope:** Hardware-physics audit, mathematical analysis, risk ledger, and minimal C11 API (`csrc/tripi_kv_page.{h,c}`) for TriPi's **min-max KV-page scoring and paged CPU decode selection** stack (`8× Cortex-A720 + 4× Cortex-A520 + Zhouyi V3 NPU + Mali-G720 MC10 + 32 GiB LPDDR5-6400 + local PCIe Gen4 ×4 NVMe`).
+> **Status:** Wave 7A/7B Implemented & Measured on CIX P1 (`bf3d553`, Post-Audit Spec) — **Strictly Opt-In (`default OFF`)**.
+> **Scope:** Hardware-physics audit, mathematical analysis, risk ledger, minimal C11 API (`csrc/tripi_kv_page.{h,c}`), and live CIX P1 (Sky1 / CD8180) silicon results for TriPi's **min-max KV-page scoring and paged CPU decode selection** stack (`8× Cortex-A720 + 4× Cortex-A520 + Zhouyi V3 NPU + Mali-G720 MC10 + 32 GiB LPDDR5-6400 + local PCIe Gen4 ×4 NVMe`).
 
 ---
 
@@ -460,3 +460,26 @@ An independent read-only adversarial review was executed against this design spe
 | **P1.13** | **P1** | Single Wave 7B→8 gate bundled 3 independent hypotheses, ignored Amdahl's law, and lacked statistical power. | Split Wave 8 into 3 independent evidence-gated expansions (8A/8B/8C), mandated E2E decode + Amdahl accounting and statistically powered eval (§7.2, §7.3). |
 | **P2.1–P2.8** | **P2** | Tightened Gemma-4 DMA/tree-RoPE wording, Qwen4 QSA `>= 2052` threshold, premature NEON latency/determinism claims, pin/budget union math, checked 36/16/12 extent bounds, conservative opt-in budget floors, and minimal API surface. | Corrected every technical detail, trimmed Wave 7A/7B API to minimal stateless `tripi_kv_page.h`, and clearly separated TriPi measurements from Wave 8 hypotheses throughout (§3–§7). |
 
+---
+
+## 9. Wave 7B Live CIX P1 Silicon Results (`bf3d553`, `MEASURED`)
+
+Executed on a 32 GB CIX P1 (Sky1 / CD8180) system under `./scripts/perf_mode.sh on` (with `EXIT`/`INT`/`TERM` trap restoring `perf_mode.sh off`, verified `schedutil` / `72 MHz` idle GPU, zero AIPU devfreq writes, zero `SIGKILL`):
+
+- **Native ARM64 Cortex-A720 Verification (`bf3d553`, GCC 16.2.0 `-mcpu=cortex-a720+fp16+bf16+i8mm+dotprod -Werror`):**
+  - `make test-kv-page-unit`: **`951` passed, `0` failed** under both ASan+UBSan+LSan and TSan.
+  - Native NEON `tests/host/test_kv_page_unit.c -DTRIPI_KV_PAGE_TEST_V2_ATTN` (ASan+UBSan+LSan): **`1,142` passed, `0` failed** verifying the real Cortex-A720 NEON box scorer and `v2_run_attn_m1_paged` vs. dense `v2_run_attn`.
+- **Live `Qwen3-30B-A3B-Q4_K_M` CPU `M=1` Linear Full `Q8_0` KV Trial (`--cpu-only --kv-type q8_0 --kv-window 0 --no-spec --threads 8 --tmax 6144 --temp 0.0`, `n_prompt=5,600`, `n_gen=58`, `kv=306.0 MiB`, 2 planted needles at positions ~30 & ~2,800):**
+
+| Mode (`TRIPI_KV_PAGE_*`) | Prefill (`tok/s`) | Decode (`tok/s`) | Speedup vs. Dense | Output Parity (`58/58` tokens) |
+| :--- | ---: | ---: | ---: | :--- |
+| `MODE=off` (dense baseline) | `24.65` | `9.76` | `1.000×` | Reference (both start & mid needles exact) |
+| `MODE=shadow BUDGET=0.20 STRIDE=6` | `25.35` | `0.34` *(diagnostic scan)* | N/A | **Byte-exact match** |
+| `MODE=sparse BUDGET=1.00 STRIDE=6` | `25.35` | `9.90` | `1.014×` | **Byte-exact match** (zero overhead) |
+| `MODE=sparse BUDGET=0.20 STRIDE=6` | `25.35` | **`15.38`** | **`+57.6%` (`1.576×`)** | **Byte-exact match** (both needles exact) |
+
+- **Shadow-Mode Diagnostics (`evals=2,736`, `steps=57`, `pins=4/8`, `stride=6`):**
+  - Retained softmax probability mass across heads: `avg_med=0.9606`, `avg_p5=0.8034`, `avg_min=0.6962`, `worst_min=0.0006`.
+  - Cross-layer selection overlap (`n=2,280`): `jac_avg=0.4850`, `jac_min=0.1667`, `rec_avg=0.6445`.
+  - Cortex-A720 NEON page-scoring latency (`n=456`): **`avg=127.6 µs`**, **`max=183.0 µs`** (`~1.02 ms/token` across `8` anchor layers).
+- **Status & Policy:** `TRIPI_KV_PAGE_MODE` remains strictly opt-in (`default off`). Longer-context (`12K–16K`) CIX P1 scaling measurements on `0c34462` remain `PENDING`.

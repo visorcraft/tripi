@@ -49,12 +49,19 @@ Run the idempotent build script (compiles all SPIR-V shaders, shared C libraries
 Or drive `make` directly:
 
 ```bash
-make clean && make -j8     # Compile all libraries, SPIR-V shaders, and native binaries (LTO=1 default, 0 warnings; use LTO=0 for faster dev builds)
-make test                  # Run the full test suite (build/tripi-test)
-make strict-test           # Run all 77 board-verified tests with zero skips allowed
-make sanitize              # Build and run all 53 ASan + UBSan checks (see AGENTS.md for the 22 host sanitizer/TSan suites)
-make bench                 # Run the 31-model ARM64 benchmark suite (build/tripi-bench)
+make clean && make -j8     # Compile all libraries, 33 SPIR-V shaders, and native binaries (LTO=1 default, 0 warnings; use LTO=0 for faster dev builds)
+make test                  # Run the CIX P1 hardware verification binary (build/tripi-test; does NOT run host suites)
+make strict-test           # Run all 79 registered CIX P1 board cases with zero skips allowed
+make sanitize WERROR=1     # Build and run all 55 filtered ARM64 ASan + UBSan board checks
+make bench                 # Run the 32-model / 101-target ARM64 benchmark suite (build/tripi-bench)
+
+# Portable host verification (x86_64 or ARM64 Linux host — runs separately from make strict-test):
+make ci-host               # Full 90-entry portable host manifest (76 Make targets + 3 Section-9 + 1 standalone + 10 dry runs; 12 fuzz corpora)
+make ci-crosscheck         # AArch64 Cortex-A720 cross-compilation check (150 Makefile-derived TUs + 33 SPIR-V shaders)
+make test-ci-gates         # Negative & safety self-tests (export hygiene, WERROR=1, empty filter fail, zero-SIGKILL teardown)
 ```
+
+For C consumer installation (`pkg-config` / CMake), `.deb`/`.tar.gz` native packages (`make deb`, `make package`), non-`SIGKILL` `systemd` service setup, optional ARM64 containers, and the `bindings/python` wheel (`make wheel`), see [Installation](INSTALLATION.md), [Containers](CONTAINERS.md), [Python Binding](PYTHON.md), and [CI & Testing](CI_AND_TESTING.md).
 
 Useful installer flags:
 
@@ -81,7 +88,7 @@ Restore power-saving defaults when finished:
 
 ## 3. Running Models with `build/tripi-cli`
 
-For model-specific optimal setup, NPU/NVMe prep, verified speed trade-offs, and gotchas across all 31 supported models, see the [Model guides](models/README.md).
+For model-specific optimal setup, NPU/NVMe prep, verified speed trade-offs, and gotchas across all 32 supported models, see the [Model guides](models/README.md).
 
 All GGUF and SafeTensors loading, single/multi-shard mmap, BPE/SPM tokenization, chat templating, inference, speculative decoding, and Direct-C `/dev/aipu` NPU replay run inside native binaries in `build/`:
 
@@ -209,6 +216,19 @@ All GGUF and SafeTensors loading, single/multi-shard mmap, BPE/SPM tokenization,
   --npu-cache /path/to/smolswarm-9b/npu-q4t \
   --index-dir /path/to/repo --chat -n 64 --temp 0 \
   -p "Which helper snaps a byte offset to a valid UTF-8 codepoint boundary?"
+
+# 18. Advanced sampling, exact logprobs, constrained decoding (JSON Schema/GBNF/Regex),
+#     explicit embedded Jinja2 templates, and tool-parser selection (see docs/COMPATIBILITY_MATRIX.md)
+./build/tripi-cli -m /path/to/model.gguf --chat --template jinja --tool-parser auto \
+  --min-p 0.05 --presence-penalty 0.2 --frequency-penalty 0.1 --logit-bias 128:1.5 \
+  --logprobs 5 --json-schema '{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}' \
+  -p "Return JSON status." -n 64
+
+# 19. Offline HF SafeTensors conversion/quantization, frozen-backbone LoRA training & MKKV capture
+./build/tripi-quantize inspect /path/to/hf-model-dir --json
+./build/tripi-quantize convert /path/to/hf-model-dir -o /path/to/model-q8_0.gguf --type q8_0
+./build/tripi-lora-train --help
+./build/tripi-capture-mkkv --help
 ```
 
 ---
@@ -346,7 +366,7 @@ Pre-index a code repository or document tree into a `MongrelDB v0.70.4` store (w
 
 ## 5. Serving Over HTTP/1.1 + SSE with `build/tripi-server`
 
-Start the standalone OpenAI- and Ollama-compatible HTTP/1.1 + SSE/NDJSON server (see [Ollama API](OLLAMA_API.md)) with optional Bearer auth, Direct-C NPU offload, Hybrid PLD+MTP speculation, and Cortex-A520 `MongrelDB v0.70.4` auto-recall (`--index-dir <repo> --recall-auto` auto-indexes on startup, skips casual chat below `--recall-min-score 2.5`, works alongside tool calling and Ollama `/api/chat`, emits `X-TriPi-Recall-Sources` + `tripi_stats.recall`, and prevents recall-induced HTTP 400 overflows; benchmark retrieval quality with `bash scripts/run_agent_gauntlet.sh --recall-eval`):
+Start the standalone multi-protocol HTTP/1.1 + SSE/NDJSON server serving OpenAI (`/v1/*`, `/v1/responses`), Anthropic (`/v1/messages`), Gemini (`/v1beta/models/*`), llama-server conveniences (`/props`, `/slots`, `/tokenize`, `/detokenize`, `/infill`), and Ollama (`/api/*`, see [Ollama API](OLLAMA_API.md)) concurrently on one port. Supports scoped authentication & shared tenant quotas (`--auth-config`, [Auth & Security](AUTH_AND_SECURITY.md)), multi-model catalog leases (`--models <catalog.json>`), lifecycle readiness & draining (`/ready`, `--shutdown-grace-ms`, `--enable-admin`), centralized queue fairness (`--max-queued`, `--max-queued-per-tenant`, `--queue-timeout-ms`), opt-in persistent HTTP keep-alive (`--http-keep-alive-ms`), runtime-loaded native TLS (`--tls-cert`/`--tls-key`), Prometheus `/metrics/prometheus` + opt-in OTLP tracing (`--otel-endpoint`), cross-process prefix checkpoints (`--prefix-index-dir`), request-selected LoRA (`--lora-registry`), and Cortex-A520 `MongrelDB v0.70.4` auto-recall (`--index-dir <repo> --recall-auto`, opt-in `--recall-arbiter balanced|strict`, opt-in `--episodic-archive`, opt-in `--mkkv-auto-route`):
 
 ```bash
 ./build/tripi-server \
@@ -361,6 +381,8 @@ Smoke-test the running server:
 
 ```bash
 curl -s http://127.0.0.1:8000/health
+curl -s http://127.0.0.1:8000/ready
+curl -s http://127.0.0.1:8000/metrics/prometheus | head -n 20
 
 curl -s http://127.0.0.1:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
@@ -371,6 +393,15 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
     "temperature": 0.0,
     "stream": false
   }'
+
+# OpenAI Responses API (/v1/responses) and Anthropic Messages (/v1/messages):
+curl -s http://127.0.0.1:8000/v1/responses \
+  -H "Content-Type: application/json" \
+  -d '{"model":"default","input":"What is 2 + 2?","max_output_tokens":32,"temperature":0}'
+
+curl -s http://127.0.0.1:8000/v1/messages \
+  -H "Content-Type: application/json" -H "anthropic-version: 2023-06-01" \
+  -d '{"model":"default","max_tokens":32,"messages":[{"role":"user","content":"Hello!"}]}'
 
 # Ingest and query local Cortex-A520 MongrelDB recall:
 curl -s http://127.0.0.1:8000/v1/recall/ingest \
@@ -466,7 +497,9 @@ Measured on 32 GB CIX P1 (`SmolSwarm-9B-Q4_K_M`, Zhouyi V3 NPU + Mali-G720 GPU h
 
 ---
 
-## 6. Environment Variables
+## 6. Environment Variables & Precedence
+
+Configuration follows one authoritative precedence order: **explicit CLI/API argument > configuration file > `TRIPI_<AREA>_<NAME>` environment variable > architecture/library default** ([CI & Testing](CI_AND_TESTING.md#6-authoritative-configuration--feature-gating-policy)). New features that alter outputs, memory/accelerator usage, or network/storage exposure default **OFF** and can be rolled back immediately by omitting or unsetting their opt-in control.
 
 | Environment Variable | Default | Description |
 | :--- | :--- | :--- |
@@ -476,7 +509,13 @@ Measured on 32 GB CIX P1 (`SmolSwarm-9B-Q4_K_M`, Zhouyi V3 NPU + Mali-G720 GPU h
 | `TRIPI_ANIMA_GPU_ATTN` | `0` | Set to `1` to enable opt-in Mali-G720 FP16 Flash-Attention for Anima-Gem-2.9B (defaults off; `8x A720` NEON Flash-Attention is faster at `512x512`) |
 | `TRIPI_LORA_F32` | unset | Set to `1` to keep runtime LoRA matrices in `FP32` instead of the default ARMv9.2 `BF16` `BFMMLA` fast path |
 | `TRIPI_SPEC_GATE` / `TRIPI_SPEC_ADAPTIVE_K` | `1` / `0` | Measured speculation auto-gate (default ON) and opt-in multi-width adaptive draft (`k=0..4`) with engine-local `TriPiSpecEconPrior` |
+| `TRIPI_SPEC_VERIFY_EX` | `0` | Opt-in tentative-snapshot speculative verify with per-position grammar/penalty rollback (X2) |
 | `TRIPI_SPEC_MOE_MASK` / `TRIPI_MOE_PRUNE` | `0` / `0` | Opt-in lossless tail-skipping MoE mask (`1`/`force`) and opt-in lossy streaming MoE verify pruning (`singleton`/`safehighk`, mutually exclusive) |
 | `TRIPI_PLE_PREWARM_MODE` | `1` | Chunked `MADV_POPULATE_READ` PLE prewarm mode (`0` off, `1` chunked default, `2` direct `madvise`) |
 | `TRIPI_NH_QUANT_ACT` | `1` (ARMv9.2) / `0` | Cascade-3 SDOT quantized-activation matvecs (`0` restores strict FP32 activation reference) |
 | `TRIPI_PLACEMENT_AUTOTUNE` | `0` | Enable W2 real runtime phase placement probing and v2 cache persistence (`1` / `--placement-autotune`) |
+| `TRIPI_RECALL_ARBITER` | `off` | Opt-in R1 cost-aware recall arbiter (`off \| balanced \| strict`; default `off`) |
+| `TRIPI_MKKV_AUTO_ROUTE` | `off` | Opt-in R6 proven-page MKKV auto-routing (`off \| shadow \| on`; default `off`) |
+| `TRIPI_KV_PAGE_MODE` | `off` | Opt-in Wave 7B `M=1` CPU paged KV-selection experiment (`off \| shadow \| sparse`; default `off`) |
+| `TRIPI_RESPONSES_STORE_DIR` | unset (OFF) | Opt-in P6 durable tenant-owned `/v1/responses` continuation store directory |
+| `TRIPI_PDF_ENABLED` / `TRIPI_MEDIA_FETCH_ENABLED` | `0` / `0` | Opt-in bounded PDF ingestion (D7) and guarded SSRF/pixel-bomb remote media fetch (D6); both strictly OFF by default |

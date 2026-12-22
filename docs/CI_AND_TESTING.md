@@ -97,7 +97,7 @@ bash scripts/ci_host_suites.sh
 | 64 | `test-container-unit` | Shell / container packaging (D3 ARM64 Dockerfile, PID 1 SIGTERM forwarder, GPU-free guards, zero-SIGKILL teardown) |
 | 65 | `test-kv-batch-unit` | ASan + UBSan + LSan, TSan (X3 request-selectable KV profiles, X4 per-backend batching & routing prefetch) |
 | 66 | `test-ollama-hub-unit` | ASan + UBSan + LSan, TSan (S8 Ollama content-addressed blobs, manifest GC, live-lease protection, opt-in remote hub) |
-| 67 | `test-kv-page-unit` | ASan + UBSan + LSan, TSan (Wave 7A KV-page min-max scorer/selector & Wave 7B opt-in M=1 paged/shadow CPU attention) |
+| 67 | `test-kv-page-unit` | ASan + UBSan + LSan, TSan (Wave 7A min-max KV-page scorer/selector & Wave 7B opt-in M=1 paged/shadow CPU attention) |
 | 68 | `test-rerank-migrate-unit` | ASan + UBSan + LSan, TSan (V3 embed micro-batching/co-residency, V4 cross-encoder rerank, V5 recall vector migration) |
 | 69 | `test-artifacts-fetch-unit` | ASan + UBSan + LSan, TSan (D4 authenticated `/v1/files` & `/v1/batches`, D6 guarded media fetch & SSRF/pixel-bomb limits) |
 | 70 | `test-fanout-unit` | ASan + UBSan + LSan, TSan (X1 bounded `n>1`/`best_of` fan-out, H2 aggregate ceilings, Wave 6/R7 server & scheduler wiring) |
@@ -186,7 +186,7 @@ make sanitize WERROR=1         # Warning-free native ARM64 ASan+UBSan build & su
 - Jobs:
   1. `hygiene-and-abi`: `git diff --check`, `make check-version`, explicit export-map contract check, manifest completeness check, `make test-abi-smoke`.
   2. `host-manifest`: `bash scripts/ci_host_suites.sh --require-uring` on `ubuntu-24.04`.
-  3. `fuzz-corpus-replay`: placeholder hook that runs `bash tests/fuzz/run_fuzz_corpus.sh` automatically once A5 lands (reports `PENDING (A5)` explicitly beforehand without fabricating a pass).
+  3. `fuzz-corpus-replay`: runs `bash tests/fuzz/run_fuzz_corpus.sh` across all **12** deterministic parser corpora (`json`, `mkkv`, `gguf`, `safetensors`, `http`, `catalog`, `auth`, `grammar`, `jinja`, `upload`, `manifest`, `pdf`) under ASan + UBSan + LSan.
   4. `aarch64-crosscheck`: installs `libvulkan-dev` + `liburing-dev`, runs `bash scripts/ci_crosscheck.sh --require-vulkan --require-uring`, and runs `bash tests/host/test_ci_gates.sh`.
 
 Where native ARM64 cloud runners (such as `ubuntu-24.04-arm`) are available, run the same portable `scripts/ci_host_suites.sh` manifest natively on ARM64 for host-side ARM64 coverage while keeping untrusted PRs strictly off CIX P1 hardware runners.
@@ -292,14 +292,16 @@ hardware_gate_record:
       command: "bash scripts/ci_host_suites.sh --require-uring"
       status: PENDING # PENDING | FAILED | MEASURED
       passed: null
-      total: 74
+      total: 90
   untested_paths:
     - "<explicitly enumerate any models/devices/features not exercised>"
   notes: "<link to logs or paired-ab artifacts; confirm ./scripts/perf_mode.sh off restored>"
 ```
 
-### Current Gate Status (Baseline Foundations)
+### Current Gate Status (Waves 1–8 & KV-Page Scoring Wave 7A/7B)
 
 | Revision | Scope | Portable x86_64 Gate (`ci-host` + `ci-crosscheck` + `test-ci-gates`) | CIX P1 Hardware Gate (`make -j8 WERROR=1`, `strict-test`, `sanitize`) | Notes |
 |---|---|---|---|---|
-| `v1.15.2` (Phase 1 A1+A2) | CI manifest, safe teardown, AArch64 cross-check, `WERROR=1` | `MEASURED` (see PR/commit log) | `PENDING` (awaiting trusted CIX P1 board run) | Live `csrc/tripi_test.c` has `79` registrations (`32` model-dependent); registration count does not establish a passing board run. |
+| `v1.15.2` (Baseline) | Verified `32`-model / `101`-target scoreboard (`bench/scoreboard.json`) | `MEASURED` | `MEASURED` (`v1.15.2` release) | `0` skipped, `0` failed, `0` NPU fallbacks across 32 models / 101 targets. |
+| `bf3d553` (Waves 1–7A + KV-Page Scoring Wave 7A/7B) | Full ARM64 GCC 16.2.0 `WERROR=1`, `strict-test`, `sanitize`, native ARM64 NEON/ABI/packaging/container suites, live KV-Page Scoring Wave 7B & R0/R1 probes | `MEASURED` | `MEASURED` (**`0` warnings** across 33 shaders / 8 libs / 15 binaries; **`79/79`** `strict-test`; **`55/55`** `sanitize`; `0` `[BOARD-UNSAFE]`) | Native ARM64 `test-kv-page-unit` (`951` ASan/TSan + `1142` NEON `v2_run_attn_m1_paged`), `test-abi-smoke`, `test-abi-compat`, `test-python-abi-unit` (`13/13`), `test-packaging-unit` (`20/20`), `test-container-unit` (`18/18`) PASS; live KV-Page Scoring Wave 7B `+57.6%` byte-exact decode (`9.76 -> 15.38 tok/s`); R1 gate keeps `--recall-arbiter off` default. |
+| `0c34462` (Waves 1–8 + KV-Page Scoring Wave 7A/7B, `Unreleased`) | All 68 roadmap tasks + Wave 7B+8 binaries (`90`-entry `ci-host`, `12` fuzz corpora, `150`-TU `ci-crosscheck`, `33` SPIR-V shaders, `22/22` `test-ci-gates`) | `MEASURED` (host sanitizer/TSan & AArch64 cross-check PASS) | `PENDING` (final `0c34462` board gate + live R5/D8/T2 probes queued) | Live `csrc/tripi_test.c` has `79` registrations (`32` model-dependent) and `55` filtered `sanitize` cases; registration count does not establish a passing board run. |

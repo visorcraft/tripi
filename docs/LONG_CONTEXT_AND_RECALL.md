@@ -186,7 +186,7 @@ Configuration follows `explicit per-request override > CLI > env > default`, pre
 | Request `recall_budget_mode` | `auto \| skip \| compact \| medium \| full` | `auto` | Explicit `full` forces full `tripi_recall_compute_budget` within auth & hard context limits; `compact` caps at `<= 256` extra tokens; `medium` caps at `<= 512` extra tokens |
 
 > [!NOTE]
-> In scoped multi-tenant authentication mode (`--auth-config`), shared recall, tool archives, and auto-injection remain disabled (`HTTP 403` on explicit recall requests, startup warning disabling global `--recall-auto`) until R2 tenant isolation lands.
+> In scoped multi-tenant authentication mode (`--auth-config`), shared/unscoped repository writes and legacy shared recall remain fail-closed (`HTTP 403`), while private retrieval and episodic archival operate strictly inside R2 server-derived `(tenant_id, conversation_id)` partitions (see [R2 Tenant & Conversation Isolation](#tenant--conversation-isolation-r2) below).
 
 ```bash
 # Opt-in balanced cost-aware recall arbitration alongside incremental repo indexing
@@ -210,14 +210,13 @@ Configuration follows `explicit per-request override > CLI > env > default`, pre
 
 Promoting `--recall-arbiter balanced` beyond opt-in requires paired CIX P1 board measurements on both **`SmolSwarm-9B`** and **`Gemma-4 E2B`** comparing `off`, `balanced`, `strict`, and disabled-retrieval controls:
 
-| Gate Criterion | Target | Status |
+| Gate Criterion | Target | Status (`bf3d553` CIX P1 Probe) |
 | :--- | :--- | :--- |
 | Host unit verification (`test-recall-arbiter-unit`, ASan+UBSan+LSan + TSan) | 100% pass (overrides, fast-skip protection, floors/margins/overlap, all 4 tiers, sunk-search, bad timings, UTF-8/token caps, metrics, TSan stress) | **PASS** (host-verified) |
-| False-positive & redundant injection reduction (control strata) | `>= 95%` reduction (reporting absolute counts & zero-baseline cases) | **PENDING** (CIX P1 board run required) |
-| Mixed-turn median TTFT improvement | `>= 15%` lower median TTFT | **PENDING** (CIX P1 board run required) |
-| Quality & retrieval preservation (`task_pass_rate`, positive `Recall@K`, `span_coverage`) | Zero regression (`0.0 pts` loss) on `SmolSwarm-9B` & `Gemma-4 E2B` | **PENDING** (CIX P1 board run required) |
+| `Gemma-4 E2B` (`Q8_0` + NPU + DSpark, `csrc/` `259` files / `14,136` chunks, `embed_dim=0`, `--recall-eval-matrix --max-tokens 96`, all HTTP 200) | `>= 95%` fewer false-positive/redundant injections, `>= 15%` lower median TTFT, `0.0 pts` quality/Recall@K loss | **MEASURED (`bf3d553`) — KEEP `off` DEFAULT:** `arbiter=off` `auto` `14/16` (`pos=6/8=75.0%`, `cov=1.00`, `avg_inj=876.0 tok`, `ttft=2,331.8 ms`); `balanced` `auto` skipped `16/16` (`neg_inj=0/8`, `ttft=706.8 ms` `-69.7%`, but `pos=3/8=37.5%` regressed); `explicit` `balanced`/`strict` `13/16` (`pos=5/8=62.5%`, `cov=0.9375`, `ttft=1,009.1`/`832.9 ms` `-56.0%`/`-63.7%`, `-83.9%`/`-88.4%` injected tokens). |
+| `SmolSwarm-9B` paired R0/R1 matrix & recalibrated `embed_dim=128` threshold sweep | Zero quality regression across both target models | **PENDING** (CIX P1 board follow-up required) |
 
-Until the live CIX P1 board promotion gate is measured and recorded, `--recall-arbiter` remains strictly opt-in with default `off`.
+**R1 Gate Verdict (`bf3d553`):** **Keep `--recall-arbiter off` as the default.** On the `14,136`-chunk sparse+FM (`embed_dim=0`) index, post-search relevance scores fall below the initial `balanced`/`strict` thresholds (causing `16/16` post-search skips in `auto` mode), while explicit-mode compact/medium tiers cut TTFT by `56%–64%` at `0.9375` coverage. Keep opt-in until score calibration and `SmolSwarm-9B` paired checks pass the zero-regression gate.
 
 ## Hadamard-Rotated Compressed KV Codec (`tripi_kv_hadamard`)
 
@@ -285,3 +284,41 @@ Automatic routing is strictly additive and can be rolled back immediately with z
 
 - **Disable active routing:** Remove `--mkkv-auto-route` or set `TRIPI_MKKV_AUTO_ROUTE=off` (or switch to `--mkkv-auto-route-shadow` to keep collecting shadow diagnostics without affecting serving latency).
 - **Manual MKKV API remains intact:** Explicit `POST /v1/mkkv/pages`, `DELETE /v1/mkkv/pages/{handle}`, `mongrel_kv_page_handle`, and inline `mongrel_kv_v2_b64` continue to work identically regardless of R5/R6 state, and explicit manual handles always take precedence over automatic routing.
+
+## Tenant & Conversation Isolation (R2)
+
+[`csrc/tripi_recall_plan.h`](../csrc/tripi_recall_plan.h) / [`csrc/tripi_recall_plan.c`](../csrc/tripi_recall_plan.c) and [`csrc/tripi_recall.c`](../csrc/tripi_recall.c) enforce hard partition isolation before any candidate selection across sparse BM25, FM-Index, HNSW, reranking, neighbor stitching, range reads, metadata, compression, indexing, and deletion:
+
+- **Server-derived partitions:** Private stores bind strictly to authenticated `TriPiRecallScope` (`TRIPI_RECALL_SCOPE_TENANT` or `TRIPI_RECALL_SCOPE_CONVERSATION`, `tenant_id <= 63` B, `conv_id <= 127` B) with server-derived SHA-256 `scope_key` (never client-chosen paths). Legacy callers (`TRIPI_RECALL_SCOPE_REPO`) exclude private entries unconditionally.
+- **Reserved `ep::` anti-forgery & PLD privacy:** Ordinary ingest, imported filenames, and D7 PDF labels attempting to forge `ep::` are rejected (`403`). Private chunks and compressed tool outputs are never added to shared L2 PLD (`pld_opt = NULL`).
+- **Verification:** Verified under ASan+UBSan+LSan and TSan via `make test-recall-isolation-unit` (4 concurrent tenants with overlapping identifiers and 2 conversations per tenant across reload).
+
+## Off-Path Episodic Archival & Erasure (R3)
+
+[`csrc/tripi_episodic_archive.h`](../csrc/tripi_episodic_archive.h) / [`csrc/tripi_episodic_archive.c`](../csrc/tripi_episodic_archive.c) archive committed turns and oversized tool outputs off the inference critical path into R2 per-conversation partitions (`ep::<scope_key[:16]>::<turn_key>`):
+
+- **Controls & Triggers:** Strictly **OFF by default** (`--episodic-archive`), with per-request opt-out (`archive_opt_out`) and explicit authenticated `conversation_id` across OpenAI and Ollama. Triggers on logical history pressure (`--episodic-pressure-ratio`, default `0.70` of the positive effective context limit — **never** inferred from physical KV ring wrap) and oversized tool outputs (`--episodic-tool-chars`, default `2,048` UTF-8 codepoints).
+- **Provenance & Content Filtering:** Captures immutable original spans prior to augmentation, strips only known provenance-tagged recall blocks, deduplicates resent multi-turn histories by `(scope_key, turn_or_tool_id, content_sha256)`, and strictly refuses to archive rejected drafts, incomplete tool calls, failed/cancelled turns, repeated injected evidence, or hidden reasoning (`<think>`, `<thought>`, `<reasoning>`). A bounded recent journal (`32` turns / `2 MiB` per session) preserves turns dropped before pressure triggers; turns evicted from the journal require resent history.
+- **Background Worker & Quotas:** Dedicated Cortex-A520 worker (`tripi_pin_recall_a520`) with bounded async queue (`64` jobs / `8 MiB`, drop-oldest with exact loss counters), batch sync after `8` writes or `2 s` idle, per-session FIFO caps (`256` docs / `64 MiB`), and global FIFO caps (`4,096` docs / `512 MiB`) with atomic FNV-64 metadata persistence.
+- **Immediate Logical Erasure vs. Compaction (`DELETE /v1/memory/session`):** Atomically increments the session's `deletion_epoch` (invalidating queued and in-flight writes with zero resurrection), tombstones indexed documents, clears the recent journal, scoped tool-archive refs, and dependent search caches. Physical disk reclamation runs via `tripi_episodic_compact_session()`. **Unaffected separate stores:** R7 KV prefix checkpoints, R4 resident MKKV pages, P6 `/v1/responses` continuation store, and trusted repository recall.
+- **Rollback & Verification:** Omit `--episodic-archive` to disable completely. Host-verified via `make test-episodic-archive-unit` (ASan+UBSan+LSan + TSan, 12-turn recovery, wipe-vs-write race); CIX P1 board live decode-overhead gate is `PENDING`.
+
+## Trusted MKKV Provenance (R4) & Cross-Process Prefix Index (R7)
+
+- **R4 Trusted Provenance (`csrc/tripi_mkkv_cache.{h,c}`):** Extends `POST /v1/mkkv/pages` with immutable `doc_id` and `compatible_prefix_sha256` metadata bound to model, tokenizer, adapter, template, tenant, revision, prefix digest, and position policy. Only server-captured provenance qualifies for R6 automatic lookup; client-supplied digests remain manual-only and are rejected for auto-route (`make test-mkkv-unit` ASan+TSan).
+- **R7 Cross-Process Prefix Index (`--prefix-index-dir`, `csrc/tripi_prefix_index.{h,c}`):** Coordinates restartable, self-contained `.tpx2` checkpoints (`384`-byte checksummed header + exact token sequence + SHA-256 payload) over full E2 v2 context identity across processes using `flock` reader leases, atomic rename publication, orphan `.tmp.*` sweeping, and bounded quotas (`256` entries / `2 GiB` default), falling back cleanly to ordinary recompute on miss or corruption (`make test-prefix-index-unit` ASan+TSan+multi-process `fork()`).
+
+## Recall Vector Migration (V5) & KV-Page Scoring Wave 7A/7B Experiment
+
+- **V5 Recall Vector Migration (`csrc/tripi_recall_migrate.{h,c}`):** Persists embedding provider, weights, tokenizer, dimension, pooling, instruction, and normalization identity per recall index, detects legacy static/hash stores, and performs side-by-side rebuilds with atomic swap and rollback ([Rerank & Recall Migration](RERANK_AND_RECALL_MIGRATION.md)).
+- **KV-Page Scoring Wave 7A/7B (`csrc/tripi_kv_page.{h,c}`, `csrc/tripi_v2_attn.c`, [KV-Page Scoring Design](KV_PAGE_SCORING.md)):** Strictly opt-in (`TRIPI_KV_PAGE_MODE=off|shadow|sparse`, default **`off`**) stateless FP32 min-max KV-page heuristic scorer (`16`-token pages, `kmin`/`kmax`, deterministic sink + recent + partial-tail pinning, branchless ARM64 NEON fast path) and shadow-mode per-head retained softmax mass measurement scoped strictly to `M == 1` linear full KV (`F16`/`Q8_0`, single-stream, non-speculative, non-bounded/non-rebased). Verified on host & native ARM64 (`make test-kv-page-unit` `951` ASan/TSan + `1,142` NEON checks) and live CIX P1 silicon at `bf3d553` on `Qwen3-30B-A3B-Q4_K_M` (`n_prompt=5,600, n_gen=58`, `Q8_0` KV): `sparse BUDGET=0.20 STRIDE=6` accelerated decode **`+57.6%`** (`9.76 -> 15.38 tok/s`) with **`58/58` byte-exact parity** (both start & mid needles exact; `BUDGET=1.00` `9.90 tok/s` byte-exact; `shadow` `avg_med_mass=0.9606`, `avg=127.6 us` scoring). Longer `12K–16K` scaling checks on `0c34462` remain `PENDING`. Roll back immediately by unsetting `TRIPI_KV_PAGE_MODE` or setting `TRIPI_KV_PAGE_MODE=off`.
+
+## Privacy, Retention & Rollback Summary
+
+| Mechanism | Scope & Privacy Boundary | Retention / Erasure Control | Safe Rollback |
+| :--- | :--- | :--- | :--- |
+| **R2 Scoped Recall** | Server-derived `(tenant_id, conv_id)` partition; `ep::` reserved; zero shared PLD | Scoped document delete / tombstones | Disable `--recall-auto` / `--recall-dir` |
+| **R3 Episodic Archive** | Private `ep::` partition; zero drafts / cancelled turns / hidden reasoning | `DELETE /v1/memory/session` (immediate logical) + compaction (physical) | Omit `--episodic-archive` (default OFF) |
+| **R4 / R6 MKKV Pages** | Tenant-scoped immutable pages; R6 requires server provenance + `FULL_0_23@0` | `DELETE /v1/mkkv/pages/{handle}` / cache drain | Set `TRIPI_MKKV_AUTO_ROUTE=off` (default) |
+| **R7 Prefix Index** | Full E2 v2 context + tenant/adapter/template identity + exact token check | Quota eviction respecting `flock` leases | Omit `--prefix-index-dir` (uses recompute) |
+| **KV-Page Scoring Wave 7A/7B** | In-RAM decode visibility only (`M=1` linear `F16`/`Q8_0`); zero cross-request sharing | Ephemeral per-sequence page summaries | Set `TRIPI_KV_PAGE_MODE=off` (default) |
