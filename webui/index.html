@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self' http://127.0.0.1:* http://localhost:* https:; object-src 'none'; base-uri 'none'; form-action 'self';">
+  <meta name="referrer" content="no-referrer">
+  <title>TriPi Chat &amp; Document Console</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="Connection and Session Controls">
+      <div class="brand">
+        <h1>TriPi Web UI</h1>
+        <p class="subtitle">Zero-dependency static client</p>
+      </div>
+
+      <section class="panel" aria-labelledby="conn-heading">
+        <h2 id="conn-heading">Endpoint &amp; Health</h2>
+        <label class="field-label" for="base-url-input">Server Base URL</label>
+        <input id="base-url-input" class="text-input" type="url"
+               placeholder="http://127.0.0.1:8080" autocomplete="off" spellcheck="false">
+
+        <div class="status-row">
+          <span id="health-badge" class="badge badge-neutral" role="status">Health: unknown</span>
+          <span id="ready-badge" class="badge badge-neutral" role="status">Ready: unknown</span>
+        </div>
+        <button id="check-status-btn" class="btn btn-secondary" type="button">Check /health &amp; /ready</button>
+      </section>
+
+      <section class="panel" aria-labelledby="auth-heading">
+        <h2 id="auth-heading">Authentication (In-Memory Only)</h2>
+        <p class="hint">Credentials stay strictly in volatile tab memory and clear on logout, key switch, or page unload.</p>
+
+        <label class="field-label" for="api-key-input">API Key / Bearer Token</label>
+        <input id="api-key-input" class="text-input" type="password"
+               placeholder="Enter Bearer token" autocomplete="off" spellcheck="false" data-lpignore="true">
+
+        <label class="field-label" for="tenant-input">Tenant ID (optional header)</label>
+        <input id="tenant-input" class="text-input" type="text"
+               placeholder="e.g. tenant-alpha" autocomplete="off" spellcheck="false" maxlength="63">
+
+        <div class="btn-row">
+          <button id="apply-auth-btn" class="btn btn-primary" type="button">Apply &amp; Isolate</button>
+          <button id="logout-btn" class="btn btn-danger" type="button">Logout</button>
+        </div>
+        <p id="auth-state-text" class="meta-line">Auth: anonymous</p>
+      </section>
+
+      <section class="panel" aria-labelledby="model-heading">
+        <h2 id="model-heading">Model &amp; Parameters</h2>
+        <label class="field-label" for="model-select">Active Model</label>
+        <div class="inline-row">
+          <select id="model-select" class="select-input" aria-label="Model selector">
+            <option value="">-- Refresh /v1/models --</option>
+          </select>
+          <button id="refresh-models-btn" class="btn btn-secondary" type="button">Refresh</button>
+        </div>
+
+        <div class="param-grid">
+          <div>
+            <label class="field-label" for="temp-input">Temperature</label>
+            <input id="temp-input" class="text-input" type="number" min="0" max="2" step="0.1" value="0.7">
+          </div>
+          <div>
+            <label class="field-label" for="max-tokens-input">Max Tokens</label>
+            <input id="max-tokens-input" class="text-input" type="number" min="1" max="32768" step="64" value="512">
+          </div>
+        </div>
+
+        <label class="field-label" for="system-prompt-input">System Prompt (optional)</label>
+        <textarea id="system-prompt-input" class="textarea-small" rows="3"
+                  placeholder="Optional system instruction"></textarea>
+      </section>
+
+      <section class="panel" aria-labelledby="session-heading">
+        <h2 id="session-heading">Session Isolation</h2>
+        <p id="session-id-text" class="meta-line">Session: --</p>
+        <button id="new-session-btn" class="btn btn-secondary" type="button">New Isolated Session</button>
+      </section>
+    </aside>
+
+    <main class="chat-main">
+      <header class="chat-header">
+        <div>
+          <h2 id="active-model-label">No model selected</h2>
+          <span id="stream-state-label" class="meta-line">Idle</span>
+        </div>
+        <div class="header-actions">
+          <button id="stop-btn" class="btn btn-danger" type="button" disabled>Stop</button>
+          <button id="retry-btn" class="btn btn-secondary" type="button" disabled>Retry</button>
+        </div>
+      </header>
+
+      <div id="error-banner" class="error-banner hidden" role="alert" aria-live="assertive">
+        <div class="error-banner-body">
+          <strong id="error-title">Request Error</strong>
+          <p id="error-detail"></p>
+        </div>
+        <button id="dismiss-error-btn" class="btn btn-ghost" type="button" aria-label="Dismiss error">Dismiss</button>
+      </div>
+
+      <section id="chat-log" class="chat-log" aria-label="Conversation transcript" aria-live="polite"></section>
+
+      <footer class="composer-wrap">
+        <div id="attachments-bar" class="attachments-bar hidden" aria-label="Uploaded file attachments"></div>
+
+        <form id="chat-form" class="composer-form">
+          <div class="upload-row">
+            <label class="file-picker-label" for="file-input">Attach PDF / File (/v1/files)</label>
+            <input id="file-input" class="file-input" type="file"
+                   accept=".pdf,application/pdf,.txt,.md,.json,.jsonl,text/plain">
+            <span id="upload-status-text" class="meta-line"></span>
+          </div>
+
+          <div class="prompt-row">
+            <textarea id="prompt-input" class="prompt-input" rows="3"
+                      placeholder="Send a message (Ctrl+Enter or Cmd+Enter to send)..."></textarea>
+            <button id="send-btn" class="btn btn-primary send-btn" type="submit">Send</button>
+          </div>
+        </form>
+      </footer>
+    </main>
+  </div>
+
+  <script src="app.js" defer></script>
+</body>
+</html>
