@@ -1,0 +1,156 @@
+# Relocatable CMake package configuration for TriPi.
+# Installed to: <prefix>/lib/cmake/TriPi/TriPiConfig.cmake
+#
+# All paths are computed relative to CMAKE_CURRENT_LIST_DIR so the installation
+# can be staged, archived, or relocated without embedding build-tree or host
+# prefix paths.
+
+get_filename_component(_tripi_prefix "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
+
+set(TriPi_VERSION "@VERSION@")
+set(TriPi_VERSION_MAJOR @VERSION_MAJOR@)
+set(TriPi_VERSION_MINOR @VERSION_MINOR@)
+set(TriPi_VERSION_PATCH @VERSION_PATCH@)
+set(TriPi_SOVERSION "@SOVERSION@")
+
+set(TriPi_PREFIX      "${_tripi_prefix}")
+set(TriPi_INCLUDE_DIR "${_tripi_prefix}/include/tripi")
+set(TriPi_INCLUDE_DIRS "${TriPi_INCLUDE_DIR}")
+set(TriPi_LIBRARY_DIR "${_tripi_prefix}/lib")
+set(TriPi_DATA_DIR    "${_tripi_prefix}/share/tripi")
+set(TriPi_SHADER_DIR  "${_tripi_prefix}/share/tripi/shaders")
+set(TriPi_RECIPE_DIR  "${_tripi_prefix}/share/tripi/recipes")
+
+# Validate core installed include, library, shader, and recipe directories.
+if(NOT EXISTS "${TriPi_INCLUDE_DIR}/tripi_engine_abi.h" OR NOT EXISTS "${TriPi_INCLUDE_DIR}/tripi_version.h")
+    set(TriPi_FOUND FALSE)
+    set(TriPi_NOT_FOUND_MESSAGE "TriPi headers not found in ${TriPi_INCLUDE_DIR}")
+    unset(_tripi_prefix)
+    return()
+endif()
+
+if(NOT IS_DIRECTORY "${TriPi_LIBRARY_DIR}")
+    set(TriPi_FOUND FALSE)
+    set(TriPi_NOT_FOUND_MESSAGE "TriPi library directory not found: ${TriPi_LIBRARY_DIR}")
+    unset(_tripi_prefix)
+    return()
+endif()
+
+if(IS_DIRECTORY "${TriPi_SHADER_DIR}")
+    set(TriPi_SHADERS_FOUND TRUE)
+    set(TriPi_shaders_FOUND TRUE)
+else()
+    set(TriPi_SHADERS_FOUND FALSE)
+    set(TriPi_shaders_FOUND FALSE)
+endif()
+
+if(IS_DIRECTORY "${TriPi_RECIPE_DIR}")
+    set(TriPi_RECIPES_FOUND TRUE)
+    set(TriPi_recipes_FOUND TRUE)
+else()
+    set(TriPi_RECIPES_FOUND FALSE)
+    set(TriPi_recipes_FOUND FALSE)
+endif()
+
+if(NOT TriPi_SHADERS_FOUND)
+    set(TriPi_FOUND FALSE)
+    set(TriPi_NOT_FOUND_MESSAGE "TriPi shader directory not found: ${TriPi_SHADER_DIR}")
+    unset(_tripi_prefix)
+    return()
+endif()
+
+if(NOT TriPi_RECIPES_FOUND)
+    set(TriPi_FOUND FALSE)
+    set(TriPi_NOT_FOUND_MESSAGE "TriPi recipe directory not found: ${TriPi_RECIPE_DIR}")
+    unset(_tripi_prefix)
+    return()
+endif()
+
+set(_tripi_known_lib_components engine v2 v4 npu cix vision vpu recall)
+set(_tripi_known_all_components engine v2 v4 npu cix vision vpu recall shaders recipes)
+
+function(_tripi_register_imported_lib _comp _hdr)
+    set(_soname "libtripi_${_comp}.so.${TriPi_SOVERSION}")
+    set(_lib_ver "${TriPi_LIBRARY_DIR}/${_soname}")
+    set(_hdr_path "${TriPi_INCLUDE_DIR}/${_hdr}")
+
+    if(EXISTS "${_lib_ver}" AND EXISTS "${_hdr_path}")
+        if(NOT TARGET "TriPi::${_comp}")
+            add_library("TriPi::${_comp}" SHARED IMPORTED)
+            set_target_properties("TriPi::${_comp}" PROPERTIES
+                IMPORTED_LOCATION "${_lib_ver}"
+                IMPORTED_SONAME "${_soname}"
+                INTERFACE_INCLUDE_DIRECTORIES "${TriPi_INCLUDE_DIR}"
+            )
+        endif()
+        set("TriPi_${_comp}_FOUND" TRUE PARENT_SCOPE)
+        set("TriPi_${_comp}_LIBRARY" "${_lib_ver}" PARENT_SCOPE)
+    else()
+        set("TriPi_${_comp}_FOUND" FALSE PARENT_SCOPE)
+    endif()
+endfunction()
+
+_tripi_register_imported_lib(engine tripi_engine_abi.h)
+_tripi_register_imported_lib(v2     tripi_v2.h)
+_tripi_register_imported_lib(v4     tripi_v4.h)
+_tripi_register_imported_lib(npu    tripi_npu.h)
+_tripi_register_imported_lib(cix    tripi_cix.h)
+_tripi_register_imported_lib(vision tripi_vision.h)
+_tripi_register_imported_lib(vpu    tripi_vpu.h)
+_tripi_register_imported_lib(recall tripi_version.h)
+
+# Declare transitive shared-library dependencies for TriPi::engine when present
+# so linkers can resolve DT_NEEDED sibling libraries in non-system staged prefixes.
+if(TARGET TriPi::engine)
+    set(_tripi_engine_deps "")
+    if(TARGET TriPi::v2)
+        list(APPEND _tripi_engine_deps TriPi::v2)
+    endif()
+    if(TARGET TriPi::npu)
+        list(APPEND _tripi_engine_deps TriPi::npu)
+    endif()
+    if(_tripi_engine_deps)
+        set_target_properties(TriPi::engine PROPERTIES
+            IMPORTED_LINK_DEPENDENT_LIBRARIES "${_tripi_engine_deps}"
+        )
+    endif()
+    unset(_tripi_engine_deps)
+endif()
+
+# Validate requested components (defaulting to requiring TriPi::engine).
+set(_tripi_missing_required "")
+if(NOT TriPi_FIND_COMPONENTS)
+    if(NOT TriPi_engine_FOUND)
+        list(APPEND _tripi_missing_required "engine")
+    endif()
+else()
+    foreach(_tripi_comp IN LISTS TriPi_FIND_COMPONENTS)
+        list(FIND _tripi_known_all_components "${_tripi_comp}" _tripi_idx)
+        if(_tripi_idx EQUAL -1)
+            set("TriPi_${_tripi_comp}_FOUND" FALSE)
+            if(TriPi_FIND_REQUIRED_${_tripi_comp})
+                list(APPEND _tripi_missing_required "${_tripi_comp} (unknown component)")
+            endif()
+        elseif(NOT TriPi_${_tripi_comp}_FOUND)
+            if(TriPi_FIND_REQUIRED_${_tripi_comp})
+                list(APPEND _tripi_missing_required "${_tripi_comp}")
+            endif()
+        endif()
+    endforeach()
+    unset(_tripi_comp)
+    unset(_tripi_idx)
+endif()
+
+if(_tripi_missing_required)
+    string(JOIN ", " _tripi_missing_str ${_tripi_missing_required})
+    set(TriPi_FOUND FALSE)
+    set(TriPi_NOT_FOUND_MESSAGE "Missing required TriPi component(s) in ${_tripi_prefix}: ${_tripi_missing_str}")
+    unset(_tripi_missing_str)
+else()
+    set(TriPi_FOUND TRUE)
+endif()
+
+unset(_tripi_missing_required)
+unset(_tripi_known_lib_components)
+unset(_tripi_known_all_components)
+unset(_tripi_prefix)

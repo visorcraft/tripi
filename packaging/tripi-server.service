@@ -1,0 +1,82 @@
+[Unit]
+Description=TriPi Inference Server (CIX P1 / Sky1 Heterogeneous Runtime)
+Documentation=file:///usr/share/doc/tripi/INSTALLATION.md
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+
+# Least-privileged dedicated service account and managed directories.
+User=tripi
+Group=tripi
+StateDirectory=tripi
+StateDirectoryMode=0750
+ConfigurationDirectory=tripi
+ConfigurationDirectoryMode=0750
+RuntimeDirectory=tripi
+RuntimeDirectoryMode=0750
+WorkingDirectory=/var/lib/tripi
+
+# Safe defaults (loopback-only bind, 30 s graceful drain); overridden via /etc/tripi/server.env.
+Environment=TRIPI_HOST=127.0.0.1
+Environment=TRIPI_PORT=8000
+Environment=TRIPI_SHUTDOWN_GRACE_MS=30000
+Environment=TRIPI_MODEL_ARGS=
+Environment=TRIPI_EXTRA_ARGS=
+EnvironmentFile=/etc/tripi/server.env
+
+ExecStart=/usr/bin/tripi-server --host ${TRIPI_HOST} --port ${TRIPI_PORT} --shutdown-grace-ms ${TRIPI_SHUTDOWN_GRACE_MS} $TRIPI_MODEL_ARGS $TRIPI_EXTRA_ARGS
+
+# CRITICAL CIX P1 (Sky1 / CD8180) BOARD SAFETY:
+# 1. Never force-kill a process that may hold an active Mali-G720 (PanVK/Panthor) GPU context.
+# 2. TimeoutStopSec (45 s) MUST remain strictly greater than --shutdown-grace-ms (30000 ms = 30 s)
+#    so tripi-server finishes graceful drain and ordered accelerator teardown on SIGTERM.
+# 3. With KillMode=control-group and SendSIGKILL=no, if a prior process remains alive in the
+#    cgroup after TimeoutStopSec, systemd neither escalates to forced termination nor spawns a
+#    duplicate service owner while the old owner still lives.
+# 4. RestartPreventExitStatus prevents crash-loops on invalid CLI/config (exit 2) or external
+#    forced kills (SIGKILL) where GPU hardware state may require operator inspection or reboot.
+KillMode=control-group
+KillSignal=SIGTERM
+FinalKillSignal=SIGTERM
+SendSIGHUP=no
+SendSIGKILL=no
+TimeoutStopSec=45
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=2 SIGKILL
+
+# Defense-in-depth least-privilege sandboxing (never grant root capabilities).
+# ProtectKernelTunables=yes mounts /sys read-only, preventing any writes to
+# /sys/class/devfreq/*aipu* or other kernel sysfs knobs.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+UMask=0027
+
+# Opt-in hardware accelerator device grants (CPU-only by default via DevicePolicy=closed).
+# SupplementaryGroups=render video prepares non-root group membership, while DevicePolicy=closed
+# denies device access until an operator explicitly enables DeviceAllow= in a drop-in override
+# (`systemctl edit tripi-server.service`) on a CIX P1 board with udev rules configured:
+#   DeviceAllow=/dev/aipu rw
+#   DeviceAllow=/dev/dri/renderD128 rw
+#   DeviceAllow=/dev/video0 rw
+#   DeviceAllow=/dev/cpu_dma_latency rw
+SupplementaryGroups=render video
+DevicePolicy=closed
+
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
