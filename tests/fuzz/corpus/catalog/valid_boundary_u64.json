@@ -1,0 +1,1 @@
+{"ram_budget_bytes":18446744073709551615,"models":[{"id":"exact-u64","model_path":"/m/a.gguf","resident_bytes":9007199254740993,"ttl_seconds":-1,"role":"embed_static","device_policy":"cpu","drafter_path":null,"template":null,"aliases":[]}]}

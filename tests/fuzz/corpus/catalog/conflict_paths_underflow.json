@@ -1,0 +1,1 @@
+{"ram_budget_bytes":1024,"models":[{"id":"a","model_path":"/a","gguf_path":"/b","resident_bytes":1,"default_top_p":1e-300}]}

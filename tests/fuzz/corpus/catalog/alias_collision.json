@@ -1,0 +1,1 @@
+{"ram_budget_bytes":1024,"models":[{"id":"m1","aliases":["shared"],"model_path":"/a","resident_bytes":1},{"id":"m2","aliases":["shared"],"model_path":"/b","resident_bytes":1}]}
