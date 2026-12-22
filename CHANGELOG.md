@@ -2,6 +2,20 @@
 
 All notable changes to TriPi are documented in this file.
 
+## v1.14.0
+
+### Added
+- **DFlash2 Block-Size-16 (`B=16`) Speculative Decoding (`csrc/tripi_dflash2.inc`, `csrc/tripi_drafter.c`, `csrc/tripi_generate.c`):** Upgraded TriPi's native ARMv9.2 USMMLA DFlash2 engine from `DF_MAX_B=8` to `DF_MAX_B=16` (2× 8-row tiles across quantization, GEMM, KV cache, RoPE tables, and top-K head scan) while preserving full 16-token noncausal block-diffusion attention by default (opt-in `TRIPI_DFLASH_TRUNC_BLOCK=1`). On CIX P1 (`./scripts/perf_mode.sh on`, `k=3`), `LFM3-1.7B-QAD-Q4_0` accelerates from `35.65` → **`67.86* tok/s`** (**`+90.4%`**, `1.90×`, `tau=3.63`) and `LFM3-1.7B-Q4_K_M` from `33.14` → **`55.57* tok/s`** (**`+67.7%`**, `tau=3.02`) with **`36/36` bit-exact greedy parity** across prose, code, math, and raw prompts (`k=3, 7, 9, 15`).
+- **LFM3-VL-2B Native C11 Hybrid Vision Encoder & Multimodal DFlash2 (`csrc/tripi_vision.{h,c}`, `csrc/tripi_mm.{h,c}`, `csrc/tripi_bench.c`):** Added `TRIPI_VIS_ARCH_LFM3VL` implementing LFM3-VL's 14-layer hybrid vision encoder (`8×` gated 3×3 depthwise Conv2d with L1-resident `[9, H]` NEON kernels + `6×` 2:1 GQA 2D RoPE attention + SwiGLU SiLU FFN + per-patch `LayerNorm(1e-6)` before 2×2 merge -> `GELU_ERF` MLP), dynamic aspect-ratio grid sizing (`tripi_mm_lfm3vl_grid_size`), `lfm3` vision token resolution (`125009`/`125030`/`125010`), and Mali-G720 GPU offload (`--vision-gpu 0.24`). Verified on CIX P1: **`567.3 ms`** Mali-G720 ViT (`-17.0%` vs `683.9 ms` CPU @ `384×384`), **`229.20 tok/s`** `pp`, **`51.48* tok/s`** `tg128` (`+44.0%`, `tau=2.57`), accurate VQA, and live OpenAI `/v1/chat/completions` + Ollama `/api/chat` HTTP 200.
+- **Production-Kernel & Host Regression Tests (`tests/test_glimmer.c`, `tests/host/test_lfm3_vl_unit.c`, `csrc/tripi_test.c`, `Makefile`):** Added `test-lfm3-vl-unit` (23rd host suite) plus ARM64 production-kernel tests `lfm3vl_vision_parity` and `v2_attn_parity` (wired into `make strict-test` and `make sanitize`).
+
+### Fixed
+- **Full `M=1` vs `M>=4` Attention Parity Across All Models (`csrc/tripi_v2_attn.{h,c}`, `csrc/tripi_qwen4.inc`):** Aligned `V2_ATTN_TILE` with `V2_F22_TILE` (`128`), matched 2-accumulator FP16 dot reduction, per-query causal `q_tlen` vector/scalar exp split, and per-query `w >= 1e-12f` V-accumulation gates; switched `M>=4` Q8_0 KV attention to exact blockwise `v2_dot4_f32_q8_0` / `v2_axpyG_f32_q8_0`; added divergent-SWA left-boundary single-query fallback; and aligned sparse FP16 `w < 1e-12f` gating in `q4_sparse_attn_task()`.
+- **DSO ABI v2 & Capability Handshakes (`csrc/tripi_vision.{h,c}`, `csrc/tripi_cix.h`, `csrc/tripi_dflash2.inc`, `csrc/tripi_vpu.{h,c}`, `csrc/tripi_recall.c`, `csrc/tripi_backend_bind.{h,c}`, `csrc/tripi_drafter.c`):** Added mandatory `TRIPI_VISION_ABI_VERSION` (`0x00020000u`) handshake for `libtripi_vision.so`, `tripi_cix_abi_version()` + `tripi_dflash2_max_block_size()` capability negotiation preventing `B=16` dispatch to older `B=8` CIX DSOs, and `tripi_vpu_abi_version()` / `tripi_recall_abi_version()` exports across all 4 optional DSOs.
+- **Global Vulkan Fault Quarantine, Input Validation & Transactional OOM Safety (`csrc/tripi_vision.c`, `csrc/tripi_mm.c`, `csrc/tripi_cix.c`, `csrc/tripi_gpu_v4.inc`, `csrc/tripi_dflash2.inc`, `csrc/tripi_bench.c`):** Added uniform `.faulted` quarantine on Vulkan command-buffer/submit/fence failures across vision, GPU head, `G_ATTN`, `G_SH`, `G_SHB`, and `G_ANIMA_ATTN`; validated vision GQA/head-dim/Conv2d/projector tensors and fused compact GQA QKV (`H + 2*kv_dim`); moved `w9_buf` out of stack into lazy `VisScratch`; hardened dimension validation and transactional OOM cleanup in `tripi_dflash2_init_ex()`, `tripi_dspark_init()`, `tripi_zaya_draft_init()`, `tripi_mtp_full_init()`, and `alloc_copy64()`; added strict benchmark attachment checks in `tripi-bench`; and fixed `65K -> 128K` LFM3 vocab typos in docs.
+
+---
+
 ## v1.13.0
 
 ### Added

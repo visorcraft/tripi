@@ -1305,7 +1305,9 @@ static void q4_sparse_attn_task(int tid, int nt, void *p) {
         float inv = (sm > 0.0f) ? (1.0f / sm) : 0.0f;
         if (kv_type == 0) {
             for (int i = 0; i < cnt; i++) {
-                float32x4_t vw = vdupq_n_f32(sc[i] * inv);
+                const float w = sc[i] * inv;
+                if (w < 1e-12f) continue;
+                float32x4_t vw = vdupq_n_f32(w);
                 const __fp16 *vh = (const __fp16 *)(v_base + (size_t)cells[i] * kv_rb + (size_t)kvh * kv_hb);
                 for (int d = 0; d < HD; d += 8) {
                     float16x8_t v8 = vld1q_f16(vh + d);

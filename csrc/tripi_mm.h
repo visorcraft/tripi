@@ -24,7 +24,7 @@ extern "C" {
 typedef struct TriPiMmContext TriPiMmContext;
 
 typedef struct {
-    int   arch;            /* 1=GEMMA4V, 2=QWEN3VL, 3=SIGLIP */
+    int   arch;            /* 1=GEMMA4V, 2=QWEN3VL, 3=SIGLIP, 4=MUSE_GLIMMER, 5=LFM3VL */
     int   n_layers;
     int   H;
     int   FF;
@@ -114,6 +114,9 @@ void tripi_mm_align_resolution(const TriPiMmContext *mm, int req_w, int req_h, i
 
 /* Aspect-ratio-preserving smart grid sizing for Qwen3.5 / Bonsai-2 (2B/4B/9B) ViT. */
 void tripi_mm_qwen3vl_grid_size(int src_w, int src_h, int step, int max_tokens, int *out_w, int *out_h);
+
+/* Aspect-ratio-preserving smart grid sizing for LFM3-VL (min_tokens=64, max_tokens=256 default). */
+void tripi_mm_lfm3vl_grid_size(int src_w, int src_h, int step, int min_tokens, int max_tokens, int *out_w, int *out_h);
 
 /* Apply PrismML inverse Hadamard (+ explicit sign vector) to dequantized token_embd rows.
  * Supports Bonsai-2 2B/4B (block_size=512), 9B (block_size=4096), and 27B (block_size=1024).

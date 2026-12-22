@@ -527,11 +527,30 @@ static const BenchTarget TARGETS[] = {
       "nanbeige4.3-3b-npu-ffn", NULL, NULL, 7, 2048, 0, 0.40f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
     { "nanbeige-3b-accel-spec",       "accel-spec",  "nanbeige4.3-3b/Nanbeige4.3-3B-Q4_K_M.gguf",
       "nanbeige4.3-3b-npu-ffn", NULL, "nanbeige4.3-3b/Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf", 7, 2048, 0, 0.40f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
-    /* 17. LFM3-1.7B (24L 7-tap ShortConv + SWA/Full GQA + scalar attn_gate) */
+    /* 17. LFM3-1.7B (24L 7-tap ShortConv + SWA/Full GQA + scalar attn_gate + DFlash2 B=16) */
     { "lfm3-1.7b-qad-cpu-plain",      "cpu-plain",   "lfm3-1.7b/LFM3-1.7B-QAD-Q4_0.gguf",
       NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
+    { "lfm3-1.7b-qad-cpu-spec",       "cpu-spec",    "lfm3-1.7b/LFM3-1.7B-QAD-Q4_0.gguf",
+      NULL, NULL, "lfm3-1.7b/LFM3-1.7B-DFlash2-Q4_K_M.gguf", 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 3, 0, NULL },
     { "lfm3-1.7b-q4km-cpu-plain",     "cpu-plain",   "lfm3-1.7b/LFM3-1.7B-Q4_K_M.gguf",
       NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
+    { "lfm3-1.7b-q4km-cpu-spec",      "cpu-spec",    "lfm3-1.7b/LFM3-1.7B-Q4_K_M.gguf",
+      NULL, NULL, "lfm3-1.7b/LFM3-1.7B-DFlash2-Q4_K_M.gguf", 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 3, 0, NULL },
+    /* 17b. LFM3-VL-2B Vision (Hybrid 8x Conv2d + 6x 2:1 GQA 2D-RoPE ViT + 24L LFM3 + DFlash2 B=16) */
+    { .id = "lfm3-vl-2b-vision-cpu",         .config_class = "cpu-plain",
+      .rel_gguf = "lfm3-vl-2b/LFM3-VL-2B-QAD-Q4_0.gguf",
+      .rel_mmproj = "lfm3-vl-2b/mmproj-LFM3-VL-2B-Q8_0.gguf",
+      .n_threads = 8, .tmax = 4096, .kv_type = 0, .n_decode = 128, .vis_gpu_frac = 0.0f },
+    { .id = "lfm3-vl-2b-vision-cpu-spec",    .config_class = "cpu-spec",
+      .rel_gguf = "lfm3-vl-2b/LFM3-VL-2B-QAD-Q4_0.gguf",
+      .rel_mmproj = "lfm3-vl-2b/mmproj-LFM3-VL-2B-Q8_0.gguf",
+      .rel_drafter = "lfm3-vl-2b/LFM3-VL-2B-DFlash2-Q4_K_M.gguf", .drafter_k = 3,
+      .n_threads = 8, .tmax = 4096, .kv_type = 0, .n_decode = 128, .vis_gpu_frac = 0.0f },
+    { .id = "lfm3-vl-2b-vision-accel-spec",  .config_class = "accel-spec",
+      .rel_gguf = "lfm3-vl-2b/LFM3-VL-2B-QAD-Q4_0.gguf",
+      .rel_mmproj = "lfm3-vl-2b/mmproj-LFM3-VL-2B-Q8_0.gguf",
+      .rel_drafter = "lfm3-vl-2b/LFM3-VL-2B-DFlash2-Q4_K_M.gguf", .drafter_k = 3,
+      .n_threads = 8, .tmax = 4096, .kv_type = 0, .n_decode = 128, .vis_gpu_frac = 0.24f },
     /* 18. NVIDIA Nemotron-3.5-Bolt-E4B-4GB (Gemma-4 E4B TNPU0004 42L + DFlash K=3) */
     { "nemotron-bolt-e4b-accel-plain","accel-plain", "nemotron-3.5-bolt-e4b/Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf",
       "nemotron-3.5-bolt-e4b-npu-q4t", NULL, NULL, 7, 4096, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
@@ -1422,17 +1441,26 @@ static uint8_t *build_shapes_ppm_384(int run_idx, size_t *out_len) {
 }
 
 static int run_vision_target_json(const BenchTarget *bt, const char *root, int runs, TriPiJsonBuf *jb) {
-    char gguf_path[1024], mmproj_path[1024];
+    char gguf_path[1024], mmproj_path[1024], drafter_path[1024];
     snprintf(gguf_path, sizeof(gguf_path), "%s/%s", root, bt->rel_gguf);
     snprintf(mmproj_path, sizeof(mmproj_path), "%s/%s", root, bt->rel_mmproj);
+    drafter_path[0] = '\0';
     if (!file_exists(gguf_path) || !file_exists(mmproj_path)) {
         fprintf(stderr, "[bench] SKIP %-28s (model or mmproj not found)\n", bt->id);
         return 2;
+    }
+    if (bt->rel_drafter && bt->rel_drafter[0]) {
+        snprintf(drafter_path, sizeof(drafter_path), "%s/%s", root, bt->rel_drafter);
+        if (!file_exists(drafter_path)) {
+            fprintf(stderr, "[bench] SKIP %-28s (drafter not found)\n", bt->id);
+            return 2;
+        }
     }
 
     TriPiEngineConfig cfg;
     tripi_engine_config_default(&cfg);
     cfg.gguf_path         = gguf_path;
+    cfg.drafter_path      = drafter_path[0] ? drafter_path : NULL;
     cfg.n_threads         = bt->n_threads;
     cfg.tmax              = bt->tmax;
     cfg.kv_type           = bt->kv_type;
@@ -1449,6 +1477,12 @@ static int run_vision_target_json(const BenchTarget *bt, const char *root, int r
     }
     TriPiEngineInfo info;
     tripi_engine_info(eng, &info);
+    if (drafter_path[0] && !info.has_drafter) {
+        fprintf(stderr, "[bench] ERR  %-28s drafter requested (%s) but engine failed to attach drafter\n",
+                bt->id, bt->rel_drafter);
+        tripi_engine_destroy(eng);
+        return -1;
+    }
 
     double t_mm0 = mono_sec();
     char merr[256] = {0};
@@ -1465,6 +1499,13 @@ static int run_vision_target_json(const BenchTarget *bt, const char *root, int r
     TriPiMmInfo mminfo;
     memset(&mminfo, 0, sizeof(mminfo));
     tripi_mm_info(mm, &mminfo);
+    if (bt->vis_gpu_frac > 0.0f && !mminfo.gpu_active) {
+        fprintf(stderr, "[bench] ERR  %-28s vis_gpu_frac=%.2f requested but vision GPU did not attach\n",
+                bt->id, bt->vis_gpu_frac);
+        tripi_mm_close(mm);
+        tripi_engine_destroy(eng);
+        return -1;
+    }
 
     const TriPiTokenizer *tok = tripi_engine_tokenizer(eng);
     const char *eff_tmpl = info.default_template[0] ? info.default_template : NULL;
@@ -1480,7 +1521,9 @@ static int run_vision_target_json(const BenchTarget *bt, const char *root, int r
     gp.mtp_policy     = bt->use_mtp ? TRIPI_POLICY_ON : TRIPI_POLICY_OFF;
     gp.pld_policy     = TRIPI_POLICY_OFF;
     gp.eagle3_policy  = TRIPI_POLICY_OFF;
-    gp.drafter_policy = TRIPI_POLICY_OFF;
+    gp.use_drafter    = drafter_path[0] ? true : false;
+    gp.drafter_policy = drafter_path[0] ? TRIPI_POLICY_ON : TRIPI_POLICY_OFF;
+    gp.drafter_k      = bt->drafter_k;
     gp.stop_strings   = stops;
     gp.n_stop_strings = n_stops;
 
@@ -1585,11 +1628,13 @@ static int run_vision_target_json(const BenchTarget *bt, const char *root, int r
         tripi_mm_prepared_free(&mprep);
     }
 
-    uint64_t model_bytes = 0, mmproj_bytes = 0;
-    char model_fhash[TRIPI_SHA256_HEX];
+    uint64_t model_bytes = 0, mmproj_bytes = 0, drafter_bytes = 0;
+    char model_fhash[TRIPI_SHA256_HEX], drafter_fhash[TRIPI_SHA256_HEX];
+    drafter_fhash[0] = '\0';
     hash_path_and_size(gguf_path, &model_bytes, model_fhash);
     struct stat mst;
     if (stat(mmproj_path, &mst) == 0) mmproj_bytes = (uint64_t)mst.st_size;
+    if (drafter_path[0]) hash_path_and_size(drafter_path, &drafter_bytes, drafter_fhash);
 
     double rss_mib = 0.0, hwm_mib = 0.0;
     tripi_proc_mem_mib(&rss_mib, &hwm_mib);
@@ -1624,6 +1669,12 @@ static int run_vision_target_json(const BenchTarget *bt, const char *root, int r
     tripi_jb_cstr(jb, info.model_fp[0] ? info.model_fp : model_fhash);
     tripi_jb_puts(jb, ",\"mmproj_rel_path\":");
     tripi_jb_cstr(jb, bt->rel_mmproj);
+    if (drafter_path[0]) {
+        tripi_jb_puts(jb, ",\"drafter_rel_path\":");
+        tripi_jb_cstr(jb, bt->rel_drafter);
+        tripi_jb_printf(jb, ",\"drafter_size_bytes\":%llu,\"drafter_hash\":", (unsigned long long)drafter_bytes);
+        tripi_jb_cstr(jb, drafter_fhash);
+    }
     tripi_jb_printf(jb,
         ",\"mmproj_size_bytes\":%llu,\"runs\":%d,\"batch\":1,\"kv_type\":%d,\"threads\":%d"
         ",\"load_ms\":%.2f,\"mmproj_open_ms\":%.2f"
@@ -1632,7 +1683,7 @@ static int run_vision_target_json(const BenchTarget *bt, const char *root, int r
         ",\"pp_med_tps\":%.2f,\"pp_avg_tps\":%.2f,\"pp_best_tps\":%.2f,\"ttft_med_ms\":%.2f"
         ",\"tg_tokens\":%d,\"tg_med_tps\":%.2f,\"tg_avg_tps\":%.2f,\"tg_best_tps\":%.2f,\"tau_med\":%.3f"
         ",\"itl_p50_ms\":%.2f,\"pass_p50_ms\":%.2f,\"e2e_med_ms\":%.2f"
-        ",\"has_mtp\":%s,\"has_vis_gpu\":%s"
+        ",\"has_mtp\":%s,\"has_drafter\":%s,\"drafter_k\":%d,\"has_vis_gpu\":%s"
         ",\"kv_mib\":%.2f,\"rss_mib\":%.1f,\"hwm_mib\":%.1f"
         ",\"cpu0_mhz\":%d,\"gpu_mhz\":%d,\"soc_temp_c\":%.1f}",
         (unsigned long long)mmproj_bytes, n_runs, info.kv_type, bt->n_threads,
@@ -1643,6 +1694,8 @@ static int run_vision_target_json(const BenchTarget *bt, const char *root, int r
         last_gen_toks, med_dec, sum_dec / (double)n_runs, best_dec, med_tau,
         med_itl50, med_pass50, med_e2e,
         (info.has_mtp && bt->use_mtp) ? "true" : "false",
+        (info.has_drafter && drafter_path[0]) ? "true" : "false",
+        bt->drafter_k,
         mminfo.gpu_active ? "true" : "false",
         (double)info.kv_bytes / (1024.0 * 1024.0), rss_mib, hwm_mib,
         cpu0_mhz, gpu_mhz, temp_c);
@@ -1717,19 +1770,34 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
         snprintf(npu_g4s,    sizeof(npu_g4s),    "%s/tripi_gemma4_split.tnpu", npu_dir);
         if (file_exists(npu_bundle) || file_exists(npu_d27) || file_exists(npu_g4) || file_exists(npu_g4s)) {
             cfg.npu_cache_dir = npu_dir;
+        } else {
+            fprintf(stderr, "[bench] SKIP %-28s (npu bundle not found: %s)\n", bt->id, bt->rel_npu);
+            return 2;
         }
     }
     if (bt->rel_eagle3 && bt->rel_eagle3[0]) {
         snprintf(e3_path, sizeof(e3_path), "%s/%s", root, bt->rel_eagle3);
         if (file_exists(e3_path)) cfg.eagle3_path = e3_path;
+        else {
+            fprintf(stderr, "[bench] SKIP %-28s (eagle3 not found: %s)\n", bt->id, bt->rel_eagle3);
+            return 2;
+        }
     }
     if (bt->rel_drafter && bt->rel_drafter[0]) {
         snprintf(dr_path, sizeof(dr_path), "%s/%s", root, bt->rel_drafter);
         if (path_exists(dr_path)) cfg.drafter_path = dr_path;
+        else {
+            fprintf(stderr, "[bench] SKIP %-28s (drafter not found: %s)\n", bt->id, bt->rel_drafter);
+            return 2;
+        }
     }
     if (bt->rel_draft_heads && bt->rel_draft_heads[0]) {
         snprintf(dh_path, sizeof(dh_path), "%s/%s", root, bt->rel_draft_heads);
         if (file_exists(dh_path)) cfg.draft_heads_path = dh_path;
+        else {
+            fprintf(stderr, "[bench] SKIP %-28s (draft heads not found: %s)\n", bt->id, bt->rel_draft_heads);
+            return 2;
+        }
     }
 
     double t_launch = mono_sec();
@@ -1740,6 +1808,29 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
     }
     TriPiEngineInfo info;
     tripi_engine_info(eng, &info);
+    if (cfg.npu_cache_dir && !info.has_npu) {
+        fprintf(stderr, "[bench] ERR  %-28s NPU requested (%s) but engine failed to attach NPU\n",
+                bt->id, bt->rel_npu);
+        tripi_engine_destroy(eng);
+        return -1;
+    }
+    if (cfg.drafter_path && !info.has_drafter) {
+        fprintf(stderr, "[bench] ERR  %-28s drafter requested (%s) but engine failed to attach drafter\n",
+                bt->id, bt->rel_drafter);
+        tripi_engine_destroy(eng);
+        return -1;
+    }
+    if (bt->use_mtp && !info.has_mtp) {
+        fprintf(stderr, "[bench] ERR  %-28s MTP requested but engine failed to attach MTP\n", bt->id);
+        tripi_engine_destroy(eng);
+        return -1;
+    }
+    if (bt->gpu_head_frac > 0.0f && !info.has_gpu_head) {
+        fprintf(stderr, "[bench] ERR  %-28s gpu_head_frac=%.2f requested but GPU head did not attach\n",
+                bt->id, bt->gpu_head_frac);
+        tripi_engine_destroy(eng);
+        return -1;
+    }
 
     /* Non-pixellm targets with bt->batch > 1 take the generic TriPiScheduler batch path. The
      * scheduler silently clamps such a model to B=1 (tripi_scheduler_create), so refuse it here. */
@@ -2096,7 +2187,7 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
         ",\"dsu_bus_access\":%llu,\"dsu_bus_est_mb_total\":%.2f,\"elapsed_s\":%.4f,\"prompt_tokens_total\":%llu,\"emitted_tokens_total\":%llu}"
         ",\"npu_jobs\":%llu,\"npu_fallbacks\":%llu,\"npu_exec_ms\":%.2f,\"npu_map_ms\":%.2f,\"npu_exposed_wait_ms\":%.2f"
         ",\"gpu_head_dispatches\":%llu"
-        ",\"has_npu\":%s,\"has_gpu_head\":%s,\"has_mtp\":%s,\"use_pld\":%s,\"stream\":%s"
+        ",\"has_npu\":%s,\"has_gpu_head\":%s,\"has_mtp\":%s,\"has_drafter\":%s,\"drafter_k\":%d,\"use_pld\":%s,\"stream\":%s"
         ",\"kv_mib\":%.2f,\"rss_mib\":%.1f,\"hwm_mib\":%.1f,\"npu_wbuf_mib\":%.1f,\"npu_dma_mib\":%.1f"
         ",\"cpu0_mhz\":%d,\"gpu_mhz\":%d,\"soc_temp_c\":%.1f"
         ",\"cold_pp_tps\":%.2f,\"cold_tg_tps\":%.2f"
@@ -2115,6 +2206,8 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
         info.has_npu ? "true" : "false",
         info.has_gpu_head ? "true" : "false",
         (info.has_mtp && bt->use_mtp) ? "true" : "false",
+        (info.has_drafter && cfg.drafter_path != NULL) ? "true" : "false",
+        bt->drafter_k,
         bt->use_pld ? "true" : "false",
         bt->stream_mode ? "true" : "false",
         (double)info.kv_bytes / (1024.0 * 1024.0), rss_mib, hwm_mib,

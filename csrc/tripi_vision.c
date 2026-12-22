@@ -299,12 +299,52 @@ static void vis_gpu_pack_lin(const TriPiVisLinear *lin, int N, int K, int mode,
     }
 }
 
+uint32_t tripi_vision_abi_version(void) {
+    return TRIPI_VISION_ABI_VERSION;
+}
+
+static int vis_validate_spec(const TriPiVisSpec *spec) {
+    if (!spec || !spec->layers || spec->n_layers <= 0 ||
+        spec->H <= 0 || spec->FF <= 0 || spec->n_heads <= 0 ||
+        spec->patch_size <= 0 || spec->proj_dim <= 0) {
+        return -EINVAL;
+    }
+    const int nh = spec->n_heads;
+    const int nkv = (spec->n_kv_heads > 0) ? spec->n_kv_heads : nh;
+    if (nkv <= 0 || nkv > nh || (spec->H % nh) != 0 || (nh % nkv) != 0) {
+        return -EINVAL;
+    }
+    const int dh = spec->H / nh;
+    if ((spec->arch == TRIPI_VIS_ARCH_GEMMA4V || spec->arch == TRIPI_VIS_ARCH_QWEN3VL ||
+         spec->arch == TRIPI_VIS_ARCH_MUSE_GLIMMER || spec->arch == TRIPI_VIS_ARCH_LFM3VL) &&
+        ((dh % 4) != 0 || dh > 256)) {
+        return -EINVAL;
+    }
+    for (int l = 0; l < spec->n_layers; l++) {
+        const TriPiVisLayer *L = &spec->layers[l];
+        if (L->conv2d_in_proj.w || L->conv2d_out_proj.w || L->conv2d_spatial_w) {
+            if (!L->conv2d_in_proj.w || !L->conv2d_out_proj.w || !L->conv2d_spatial_w) return -EINVAL;
+        } else {
+            if ((!L->qkv.w && (!L->q.w || !L->k.w || !L->v.w)) || !L->o.w) return -EINVAL;
+        }
+        if (!L->ff_up.w || !L->ff_down.w) return -EINVAL;
+    }
+    if (!spec->mm0.w) return -EINVAL;
+    if (spec->arch == TRIPI_VIS_ARCH_MUSE_GLIMMER && (!spec->mm1.w || !spec->mm2.w)) return -EINVAL;
+    return 0;
+}
+
 int tripi_vision_gpu_attach_ex(TriPiVisSpec *spec, const char *spv_path, float gpu_frac, int max_tokens, int gpu_mode) {
     if (!spec || !spv_path || !spec->layers || gpu_frac <= 0.01f) return -EINVAL;
     if (gpu_mode != 1 && gpu_mode != 2) return -EINVAL;
+    if (vis_validate_spec(spec) != 0) return -EINVAL;
     if (spec->gpu_ctx) tripi_vision_gpu_detach(spec);
 
     const int H = spec->H, FF = spec->FF, nm = spec->n_merge > 0 ? spec->n_merge : 1;
+    const int nh = spec->n_heads;
+    const int nkv = (spec->n_kv_heads > 0) ? spec->n_kv_heads : nh;
+    const int kv_dim = nkv * (H / nh);
+    const int qkv_dim = H + 2 * kv_dim;
     TriPiVisLayer *layers = (TriPiVisLayer *)spec->layers;
 
     // 1. Plan total GPU weight/bias footprint for trailing `gpu_frac` columns of all eligible BF16 linears
@@ -312,21 +352,26 @@ int tripi_vision_gpu_attach_ex(TriPiVisSpec *spec, const char *spv_path, float g
     int max_K = H, max_N_gpu = 0, n_attached = 0;
     for (int l = 0; l < spec->n_layers; l++) {
         TriPiVisLayer *L = &layers[l];
-        if (L->qkv.w) {
-            n_attached += vis_gpu_plan_lin(&L->qkv, 3 * H, H, gpu_frac, gpu_mode, &w_v4_tot, &b_f_tot, &max_K, &max_N_gpu);
+        if (L->conv2d_in_proj.w) {
+            n_attached += vis_gpu_plan_lin(&L->conv2d_in_proj,  3 * H, H, gpu_frac, gpu_mode, &w_v4_tot, &b_f_tot, &max_K, &max_N_gpu);
+            n_attached += vis_gpu_plan_lin(&L->conv2d_out_proj, H,     H, gpu_frac, gpu_mode, &w_v4_tot, &b_f_tot, &max_K, &max_N_gpu);
         } else {
-            n_attached += vis_gpu_plan_lin(&L->q, H, H, gpu_frac, gpu_mode, &w_v4_tot, &b_f_tot, &max_K, &max_N_gpu);
-            n_attached += vis_gpu_plan_lin(&L->k, H, H, gpu_frac, gpu_mode, &w_v4_tot, &b_f_tot, &max_K, &max_N_gpu);
-            n_attached += vis_gpu_plan_lin(&L->v, H, H, gpu_frac, gpu_mode, &w_v4_tot, &b_f_tot, &max_K, &max_N_gpu);
+            if (L->qkv.w) {
+                n_attached += vis_gpu_plan_lin(&L->qkv, qkv_dim, H, gpu_frac, gpu_mode, &w_v4_tot, &b_f_tot, &max_K, &max_N_gpu);
+            } else {
+                n_attached += vis_gpu_plan_lin(&L->q, H,      H, gpu_frac, gpu_mode, &w_v4_tot, &b_f_tot, &max_K, &max_N_gpu);
+                n_attached += vis_gpu_plan_lin(&L->k, kv_dim, H, gpu_frac, gpu_mode, &w_v4_tot, &b_f_tot, &max_K, &max_N_gpu);
+                n_attached += vis_gpu_plan_lin(&L->v, kv_dim, H, gpu_frac, gpu_mode, &w_v4_tot, &b_f_tot, &max_K, &max_N_gpu);
+            }
+            n_attached += vis_gpu_plan_lin(&L->o, H, H, gpu_frac, gpu_mode, &w_v4_tot, &b_f_tot, &max_K, &max_N_gpu);
         }
-        n_attached += vis_gpu_plan_lin(&L->o, H, H, gpu_frac, gpu_mode, &w_v4_tot, &b_f_tot, &max_K, &max_N_gpu);
         if (L->ff_gate.w) {
             n_attached += vis_gpu_plan_lin(&L->ff_gate, FF, H, gpu_frac, gpu_mode, &w_v4_tot, &b_f_tot, &max_K, &max_N_gpu);
         }
         n_attached += vis_gpu_plan_lin(&L->ff_up,   FF, H,  gpu_frac, gpu_mode, &w_v4_tot, &b_f_tot, &max_K, &max_N_gpu);
         n_attached += vis_gpu_plan_lin(&L->ff_down, H,  FF, gpu_frac, gpu_mode, &w_v4_tot, &b_f_tot, &max_K, &max_N_gpu);
     }
-    if (spec->arch == TRIPI_VIS_ARCH_QWEN3VL) {
+    if (spec->arch == TRIPI_VIS_ARCH_QWEN3VL || spec->arch == TRIPI_VIS_ARCH_LFM3VL) {
         int mdim = nm * nm * H;
         int mid  = spec->mm0_out_dim > 0 ? spec->mm0_out_dim : mdim;
         n_attached += vis_gpu_plan_lin(&spec->mm0, mid, mdim, gpu_frac, gpu_mode, &w_v4_tot, &b_f_tot, &max_K, &max_N_gpu);
@@ -537,19 +582,24 @@ int tripi_vision_gpu_attach_ex(TriPiVisSpec *spec, const char *spv_path, float g
     float *b_base = (float *)g->bb.map;
     for (int l = 0; l < spec->n_layers; l++) {
         const TriPiVisLayer *L = &layers[l];
-        if (L->qkv.w) {
-            vis_gpu_pack_lin(&L->qkv, 3 * H, H, gpu_mode, w_base, b_base);
+        if (L->conv2d_in_proj.w) {
+            vis_gpu_pack_lin(&L->conv2d_in_proj,  3 * H, H, gpu_mode, w_base, b_base);
+            vis_gpu_pack_lin(&L->conv2d_out_proj, H,     H, gpu_mode, w_base, b_base);
         } else {
-            vis_gpu_pack_lin(&L->q, H, H, gpu_mode, w_base, b_base);
-            vis_gpu_pack_lin(&L->k, H, H, gpu_mode, w_base, b_base);
-            vis_gpu_pack_lin(&L->v, H, H, gpu_mode, w_base, b_base);
+            if (L->qkv.w) {
+                vis_gpu_pack_lin(&L->qkv, qkv_dim, H, gpu_mode, w_base, b_base);
+            } else {
+                vis_gpu_pack_lin(&L->q, H,      H, gpu_mode, w_base, b_base);
+                vis_gpu_pack_lin(&L->k, kv_dim, H, gpu_mode, w_base, b_base);
+                vis_gpu_pack_lin(&L->v, kv_dim, H, gpu_mode, w_base, b_base);
+            }
+            vis_gpu_pack_lin(&L->o, H, H, gpu_mode, w_base, b_base);
         }
-        vis_gpu_pack_lin(&L->o, H, H, gpu_mode, w_base, b_base);
         if (L->ff_gate.w) vis_gpu_pack_lin(&L->ff_gate, FF, H, gpu_mode, w_base, b_base);
         vis_gpu_pack_lin(&L->ff_up,   FF, H,  gpu_mode, w_base, b_base);
         vis_gpu_pack_lin(&L->ff_down, H,  FF, gpu_mode, w_base, b_base);
     }
-    if (spec->arch == TRIPI_VIS_ARCH_QWEN3VL) {
+    if (spec->arch == TRIPI_VIS_ARCH_QWEN3VL || spec->arch == TRIPI_VIS_ARCH_LFM3VL) {
         int mdim = nm * nm * H;
         int mid  = spec->mm0_out_dim > 0 ? spec->mm0_out_dim : mdim;
         vis_gpu_pack_lin(&spec->mm0, mid, mdim, gpu_mode, w_base, b_base);
@@ -588,6 +638,8 @@ void tripi_vision_gpu_detach(TriPiVisSpec *spec) {
             layers[l].ff_gate.gpu_n_slice = 0;
             layers[l].ff_up.gpu_n_slice   = 0;
             layers[l].ff_down.gpu_n_slice = 0;
+            layers[l].conv2d_in_proj.gpu_n_slice  = 0;
+            layers[l].conv2d_out_proj.gpu_n_slice = 0;
         }
     }
     spec->mm0.gpu_n_slice = 0;
@@ -741,6 +793,11 @@ static inline float vis_gelu_erf(float x) {
     return 0.5f * x * (1.0f + erff(x * 0.7071067811865475f));
 }
 
+static inline float32x4_t vis_silu_f32x4(float32x4_t x) {
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    return vdivq_f32(x, vaddq_f32(one, vis_fast_exp_f32x4(vnegq_f32(x))));
+}
+
 static inline float vis_silu(float x) {
     return x / (1.0f + expf(-x));
 }
@@ -785,6 +842,17 @@ static void vis_act_task(int tid, int nt, void *p) {
         } else {
             for (; i + 4 <= i1; i += 4) {
                 vst1q_f32(c->a + i, vis_gelu_erf_f32x4(vld1q_f32(c->a + i)));
+            }
+        }
+    } else if (c->act_id == 2) {
+        if (c->gated) {
+            for (; i + 4 <= i1; i += 4) {
+                float32x4_t g = vis_silu_f32x4(vld1q_f32(c->a + i));
+                vst1q_f32(c->a + i, vmulq_f32(g, vld1q_f32(c->b + i)));
+            }
+        } else {
+            for (; i + 4 <= i1; i += 4) {
+                vst1q_f32(c->a + i, vis_silu_f32x4(vld1q_f32(c->a + i)));
             }
         }
     }
@@ -1535,12 +1603,12 @@ static void vis_linear_ex(
         const int ng = lin->gpu_n_slice;
         N_cpu = N - ng;
         // Launch Mali-G720 GPU asynchronously on trailing [N_cpu .. N) columns!
-        vkResetCommandBuffer(gpu->cb, 0);
         VkCommandBufferBeginInfo bi = {
             .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
             .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
         };
-        if (vkBeginCommandBuffer(gpu->cb, &bi) == VK_SUCCESS) {
+        if (vkResetCommandBuffer(gpu->cb, 0) == VK_SUCCESS &&
+            vkBeginCommandBuffer(gpu->cb, &bi) == VK_SUCCESS) {
             vkCmdBindPipeline(gpu->cb, VK_PIPELINE_BIND_POINT_COMPUTE, gpu->pipe);
             vkCmdBindDescriptorSets(gpu->cb, VK_PIPELINE_BIND_POINT_COMPUTE, gpu->pl, 0, 1, &gpu->ds, 0, NULL);
             if (gpu->mode == 2) {
@@ -1587,7 +1655,11 @@ static void vis_linear_ex(
                 }
             }
         }
-        if (!gpu_launched) N_cpu = N;
+        if (!gpu_launched) {
+            /* Command reset/record/submit failed: quarantine GPU context and fall back to full CPU. */
+            gpu->faulted = 1;
+            N_cpu = N;
+        }
     }
 
     // Run all 8 Cortex-A720 BFMMLA cores on [0 .. N_cpu) CONCURRENTLY with Mali-G720 GPU!
@@ -1667,19 +1739,21 @@ static inline void vis_add_inplace(float *dst, const float *src, size_t n) {
 typedef struct {
     const float *qkv;
     float       *q, *k, *v;
-    int          n_pos, H;
+    int          n_pos, H, kv_dim;
 } VisQkvSplitCtx;
 
 static void vis_qkv_split_task(int tid, int nt, void *p) {
     VisQkvSplitCtx *c = (VisQkvSplitCtx *)p;
     int p0 = (c->n_pos * tid) / nt;
     int p1 = (c->n_pos * (tid + 1)) / nt;
-    const size_t hb = (size_t)c->H * sizeof(float);
+    const int qkv_stride = c->H + 2 * c->kv_dim;
+    const size_t hb  = (size_t)c->H * sizeof(float);
+    const size_t kvb = (size_t)c->kv_dim * sizeof(float);
     for (int pos = p0; pos < p1; pos++) {
-        const float *src = c->qkv + (size_t)pos * 3 * c->H;
-        memcpy(c->q + (size_t)pos * c->H, src + 0 * c->H, hb);
-        memcpy(c->k + (size_t)pos * c->H, src + 1 * c->H, hb);
-        memcpy(c->v + (size_t)pos * c->H, src + 2 * c->H, hb);
+        const float *src = c->qkv + (size_t)pos * qkv_stride;
+        memcpy(c->q + (size_t)pos * c->H,      src,                     hb);
+        memcpy(c->k + (size_t)pos * c->kv_dim, src + c->H,              kvb);
+        memcpy(c->v + (size_t)pos * c->kv_dim, src + c->H + c->kv_dim,  kvb);
     }
 }
 
@@ -1689,9 +1763,9 @@ static void vis_qkv_split_task(int tid, int nt, void *p) {
 typedef struct {
     const float *Q, *K, *V;
     float       *O;
-    float       *kh_all, *vh_all;  // [nh * n_pos * dh] pre-packed contiguous per head
+    float       *kh_all, *vh_all;  // [n_kv_heads * n_pos * dh] pre-packed contiguous per KV head
     float       *scores_all;       // [VIS_MAX_THREADS * (n_pos + 8)]
-    int          n_pos, n_heads, d_head, H, q_blk, n_qblks;
+    int          n_pos, n_heads, n_kv_heads, d_head, H, kv_dim, q_blk, n_qblks;
     float        kq_scale;
     const int   *win_lo;           // Optional per-query inclusive window start (NULL = global [0..n_pos))
     const int   *win_hi;           // Optional per-query exclusive window end
@@ -1699,13 +1773,14 @@ typedef struct {
 
 static void vis_kv_pack_task(int tid, int nt, void *p) {
     VisAttnCtx *c = (VisAttnCtx *)p;
-    const int n_pos = c->n_pos, nh = c->n_heads, dh = c->d_head, H = c->H;
-    for (int h = tid; h < nh; h += nt) {
+    const int n_pos = c->n_pos, nkv = (c->n_kv_heads > 0 ? c->n_kv_heads : c->n_heads);
+    const int dh = c->d_head, kv_dim = (c->kv_dim > 0 ? c->kv_dim : c->H);
+    for (int h = tid; h < nkv; h += nt) {
         float *kh = c->kh_all + (size_t)h * n_pos * dh;
         float *vh = c->vh_all + (size_t)h * n_pos * dh;
         for (int j = 0; j < n_pos; j++) {
-            memcpy(kh + (size_t)j * dh, c->K + (size_t)j * H + (size_t)h * dh, (size_t)dh * sizeof(float));
-            memcpy(vh + (size_t)j * dh, c->V + (size_t)j * H + (size_t)h * dh, (size_t)dh * sizeof(float));
+            memcpy(kh + (size_t)j * dh, c->K + (size_t)j * kv_dim + (size_t)h * dh, (size_t)dh * sizeof(float));
+            memcpy(vh + (size_t)j * dh, c->V + (size_t)j * kv_dim + (size_t)h * dh, (size_t)dh * sizeof(float));
         }
     }
 }
@@ -1713,6 +1788,8 @@ static void vis_kv_pack_task(int tid, int nt, void *p) {
 static void vis_attn_task(int tid, int nt, void *p) {
     VisAttnCtx *c = (VisAttnCtx *)p;
     const int n_pos = c->n_pos, nh = c->n_heads, dh = c->d_head, H = c->H;
+    const int nkv = (c->n_kv_heads > 0 && c->n_kv_heads <= nh) ? c->n_kv_heads : nh;
+    const int n_rep = (nh / nkv > 0) ? (nh / nkv) : 1;
     const int qb = c->q_blk, nqb = c->n_qblks;
     const int total_tasks = nh * nqb;
     int t0, t1;
@@ -1727,10 +1804,11 @@ static void vis_attn_task(int tid, int nt, void *p) {
 
     for (int task = t0; task < t1; task++) {
         const int h = task / nqb;
+        const int kh_idx = h / n_rep;
         const int qi0 = (task % nqb) * qb;
         const int qi1 = (qi0 + qb < n_pos) ? (qi0 + qb) : n_pos;
-        const float *kh = c->kh_all + (size_t)h * n_pos * dh;
-        const float *vh = c->vh_all + (size_t)h * n_pos * dh;
+        const float *kh = c->kh_all + (size_t)kh_idx * n_pos * dh;
+        const float *vh = c->vh_all + (size_t)kh_idx * n_pos * dh;
 
         int i = qi0;
         // 2-Query NEON Tiled ViT Attention (supports contiguous sparse windows [w0..w1) or global [0..n_pos))
@@ -1980,12 +2058,12 @@ static void vis_attn_task(int tid, int nt, void *p) {
 typedef struct {
     const float *qkv_src;   // non-NULL to read fused [n_pos, 3*H] directly (eliminating vis_qkv_split_task)
     float       *Q;         // [n_pos, H] (in/out if !qkv_src, output if qkv_src)
-    const float *K_src;     // [n_pos, H] (used if !qkv_src)
-    const float *V_src;     // [n_pos, H] (used if !qkv_src)
-    float       *kh_all;    // [nh, n_pos, dh] head-major K output (Phase 7 F27)
-    float       *vh_all;    // [nh, n_pos, dh] head-major V output (Phase 7 F27)
+    const float *K_src;     // [n_pos, nkv*dh] (used if !qkv_src)
+    const float *V_src;     // [n_pos, nkv*dh] (used if !qkv_src)
+    float       *kh_all;    // [nkv, n_pos, dh] head-major K output (Phase 7 F27)
+    float       *vh_all;    // [nkv, n_pos, dh] head-major V output (Phase 7 F27)
     const float *cos_a, *sin_a, *cos_b, *sin_b; // [n_pos * qtr]
-    int          n_pos, nh, dh, arch;
+    int          n_pos, nh, nkv, dh, arch;
     int          v_rmsnorm; // 1 = weightless per-head RMSNorm on V (Gemma4V)
     float        eps;
 } VisRopeCtx;
@@ -1996,6 +2074,7 @@ static void vis_rope_precompute(
 ) {
     const int half = dh / 2;
     const int qtr  = dh / 4;
+    if (qtr <= 0 || qtr > 64) return;
     float inv_freq[64];
     for (int i = 0; i < qtr; i++) {
         inv_freq[i] = 1.0f / powf(theta, (2.0f * (float)i) / (float)half);
@@ -2026,6 +2105,8 @@ static void vis_rope_precompute(
 static void vis_rope_kv_pack_task(int tid, int nt, void *p) {
     VisRopeCtx *c = (VisRopeCtx *)p;
     const int n_pos = c->n_pos, nh = c->nh, dh = c->dh, H = nh * dh;
+    const int nkv = (c->nkv > 0 && c->nkv <= nh) ? c->nkv : nh;
+    const int kv_dim = nkv * dh;
     const int half = dh / 2, qtr = dh / 4;
     const int p0 = (n_pos * tid) / nt;
     const int p1 = (n_pos * (tid + 1)) / nt;
@@ -2037,9 +2118,10 @@ static void vis_rope_kv_pack_task(int tid, int nt, void *p) {
         const float *cb = c->cos_b + (size_t)pos * qtr;
         const float *sb = c->sin_b + (size_t)pos * qtr;
 
-        const float *q_in = c->qkv_src ? (c->qkv_src + (size_t)pos * 3 * H + 0 * H) : (c->Q + (size_t)pos * H);
-        const float *k_in = c->qkv_src ? (c->qkv_src + (size_t)pos * 3 * H + 1 * H) : (c->K_src + (size_t)pos * H);
-        const float *v_in = c->qkv_src ? (c->qkv_src + (size_t)pos * 3 * H + 2 * H) : (c->V_src + (size_t)pos * H);
+        const int qkv_stride = H + 2 * kv_dim;
+        const float *q_in = c->qkv_src ? (c->qkv_src + (size_t)pos * qkv_stride) : (c->Q + (size_t)pos * H);
+        const float *k_in = c->qkv_src ? (q_in + H) : (c->K_src + (size_t)pos * kv_dim);
+        const float *v_in = c->qkv_src ? (k_in + kv_dim) : (c->V_src + (size_t)pos * kv_dim);
         float       *q_out = c->Q + (size_t)pos * H;
 
         if (c->arch == TRIPI_VIS_ARCH_GEMMA4V) {
@@ -2177,10 +2259,6 @@ static void vis_rope_kv_pack_task(int tid, int nt, void *p) {
             for (int h = 0; h < nh; h++) {
                 const float *qs = q_in + (size_t)h * dh;
                 float       *qd = q_out + (size_t)h * dh;
-                const float *ks = k_in + (size_t)h * dh;
-                float       *kd = c->kh_all + ((size_t)h * n_pos + (size_t)pos) * dh;
-                const float *vs = v_in + (size_t)h * dh;
-                float       *vd = c->vh_all + ((size_t)h * n_pos + (size_t)pos) * dh;
 
                 int i = 0;
                 for (; i + 4 <= qtr; i += 4) {
@@ -2193,6 +2271,27 @@ static void vis_rope_kv_pack_task(int tid, int nt, void *p) {
                     vst1q_f32(qd + i + half,       vfmaq_f32(vmulq_f32(qa0, s0), qa1, c0));
                     vst1q_f32(qd + qtr + i,        vfmsq_f32(vmulq_f32(qb0, c1), qb1, s1));
                     vst1q_f32(qd + qtr + i + half, vfmaq_f32(vmulq_f32(qb0, s1), qb1, c1));
+                }
+                for (; i < qtr; i++) {
+                    float qa0 = qs[i], qa1 = qs[i + half];
+                    qd[i]              = qa0 * ca[i] - qa1 * sa[i];
+                    qd[i + half]       = qa0 * sa[i] + qa1 * ca[i];
+                    float qb0 = qs[qtr + i], qb1 = qs[qtr + i + half];
+                    qd[qtr + i]        = qb0 * cb[i] - qb1 * sb[i];
+                    qd[qtr + i + half] = qb0 * sb[i] + qb1 * cb[i];
+                }
+                for (int i2 = 4 * qtr; i2 < dh; i2++) qd[i2] = qs[i2];
+            }
+            for (int h = 0; h < nkv; h++) {
+                const float *ks = k_in + (size_t)h * dh;
+                float       *kd = c->kh_all + ((size_t)h * n_pos + (size_t)pos) * dh;
+                const float *vs = v_in + (size_t)h * dh;
+                float       *vd = c->vh_all + ((size_t)h * n_pos + (size_t)pos) * dh;
+
+                int i = 0;
+                for (; i + 4 <= qtr; i += 4) {
+                    float32x4_t c0 = vld1q_f32(ca + i), s0 = vld1q_f32(sa + i);
+                    float32x4_t c1 = vld1q_f32(cb + i), s1 = vld1q_f32(sb + i);
 
                     float32x4_t ka0 = vld1q_f32(ks + i),       ka1 = vld1q_f32(ks + i + half);
                     float32x4_t kb0 = vld1q_f32(ks + qtr + i), kb1 = vld1q_f32(ks + qtr + i + half);
@@ -2202,13 +2301,6 @@ static void vis_rope_kv_pack_task(int tid, int nt, void *p) {
                     vst1q_f32(kd + qtr + i + half, vfmaq_f32(vmulq_f32(kb0, s1), kb1, c1));
                 }
                 for (; i < qtr; i++) {
-                    float qa0 = qs[i], qa1 = qs[i + half];
-                    qd[i]              = qa0 * ca[i] - qa1 * sa[i];
-                    qd[i + half]       = qa0 * sa[i] + qa1 * ca[i];
-                    float qb0 = qs[qtr + i], qb1 = qs[qtr + i + half];
-                    qd[qtr + i]        = qb0 * cb[i] - qb1 * sb[i];
-                    qd[qtr + i + half] = qb0 * sb[i] + qb1 * cb[i];
-
                     float ka0 = ks[i], ka1 = ks[i + half];
                     kd[i]              = ka0 * ca[i] - ka1 * sa[i];
                     kd[i + half]       = ka0 * sa[i] + ka1 * ca[i];
@@ -2216,14 +2308,108 @@ static void vis_rope_kv_pack_task(int tid, int nt, void *p) {
                     kd[qtr + i]        = kb0 * cb[i] - kb1 * sb[i];
                     kd[qtr + i + half] = kb0 * sb[i] + kb1 * cb[i];
                 }
-
-                for (int i2 = 4 * qtr; i2 < dh; i2++) {
-                    qd[i2] = qs[i2];
-                    kd[i2] = ks[i2];
-                }
-
+                for (int i2 = 4 * qtr; i2 < dh; i2++) kd[i2] = ks[i2];
                 memcpy(vd, vs, dh_bytes);
             }
+        }
+    }
+}
+
+// ============================================================================
+// LFM3-VL Hybrid Gated 3x3 Depthwise Conv2d (NEON Contiguous Channel-FMA)
+// ============================================================================
+typedef struct {
+    const float *in_proj;  // [n_pos, 3*H]: [first | middle | third]
+    float       *gated;    // [n_pos, H]:   first * third
+    int          n_pos, H;
+} VisLfm3GateCtx;
+
+static void vis_lfm3vl_gate_task(int tid, int nt, void *p) {
+    VisLfm3GateCtx *c = (VisLfm3GateCtx *)p;
+    const int p0 = (c->n_pos * tid) / nt;
+    const int p1 = (c->n_pos * (tid + 1)) / nt;
+    const int H = c->H;
+    for (int pos = p0; pos < p1; pos++) {
+        const float *first = c->in_proj + (size_t)pos * 3 * H;
+        const float *third = first + 2 * H;
+        float       *dst   = c->gated + (size_t)pos * H;
+        int ch = 0;
+        for (; ch + 16 <= H; ch += 16) {
+            vst1q_f32(dst + ch + 0,  vmulq_f32(vld1q_f32(first + ch + 0),  vld1q_f32(third + ch + 0)));
+            vst1q_f32(dst + ch + 4,  vmulq_f32(vld1q_f32(first + ch + 4),  vld1q_f32(third + ch + 4)));
+            vst1q_f32(dst + ch + 8,  vmulq_f32(vld1q_f32(first + ch + 8),  vld1q_f32(third + ch + 8)));
+            vst1q_f32(dst + ch + 12, vmulq_f32(vld1q_f32(first + ch + 12), vld1q_f32(third + ch + 12)));
+        }
+        for (; ch + 4 <= H; ch += 4) {
+            vst1q_f32(dst + ch, vmulq_f32(vld1q_f32(first + ch), vld1q_f32(third + ch)));
+        }
+        for (; ch < H; ch++) dst[ch] = first[ch] * third[ch];
+    }
+}
+
+typedef struct {
+    const float *in_proj;  // [n_pos, 3*H]: middle at +H
+    const float *gated;    // [ny, nx, H]
+    const float *w9;       // [9, H] transposed 3x3 depthwise weights
+    float       *out;      // [ny, nx, H]: middle * dwconv3x3(gated)
+    int          nx, ny, H;
+} VisLfm3DwConvCtx;
+
+static void vis_lfm3vl_dwconv_task(int tid, int nt, void *p) {
+    VisLfm3DwConvCtx *c = (VisLfm3DwConvCtx *)p;
+    const int nx = c->nx, ny = c->ny, H = c->H;
+    const int n_pos = nx * ny;
+    const int p0 = (n_pos * tid) / nt;
+    const int p1 = (n_pos * (tid + 1)) / nt;
+
+    for (int pos = p0; pos < p1; pos++) {
+        const int py = pos / nx;
+        const int px = pos % nx;
+        const float *nbr_g[9];
+        const float *nbr_w[9];
+        int nn = 0;
+        for (int ky = 0; ky < 3; ky++) {
+            const int sy = py + ky - 1;
+            if (sy < 0 || sy >= ny) continue;
+            for (int kx = 0; kx < 3; kx++) {
+                const int sx = px + kx - 1;
+                if (sx < 0 || sx >= nx) continue;
+                nbr_g[nn] = c->gated + ((size_t)sy * nx + (size_t)sx) * H;
+                nbr_w[nn] = c->w9 + (size_t)(ky * 3 + kx) * H;
+                nn++;
+            }
+        }
+        const float *mid = c->in_proj + (size_t)pos * 3 * H + H;
+        float       *dst = c->out + (size_t)pos * H;
+
+        int ch = 0;
+        for (; ch + 16 <= H; ch += 16) {
+            float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+            float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
+            for (int k = 0; k < nn; k++) {
+                const float *gp = nbr_g[k] + ch;
+                const float *wp = nbr_w[k] + ch;
+                a0 = vfmaq_f32(a0, vld1q_f32(gp + 0),  vld1q_f32(wp + 0));
+                a1 = vfmaq_f32(a1, vld1q_f32(gp + 4),  vld1q_f32(wp + 4));
+                a2 = vfmaq_f32(a2, vld1q_f32(gp + 8),  vld1q_f32(wp + 8));
+                a3 = vfmaq_f32(a3, vld1q_f32(gp + 12), vld1q_f32(wp + 12));
+            }
+            vst1q_f32(dst + ch + 0,  vmulq_f32(a0, vld1q_f32(mid + ch + 0)));
+            vst1q_f32(dst + ch + 4,  vmulq_f32(a1, vld1q_f32(mid + ch + 4)));
+            vst1q_f32(dst + ch + 8,  vmulq_f32(a2, vld1q_f32(mid + ch + 8)));
+            vst1q_f32(dst + ch + 12, vmulq_f32(a3, vld1q_f32(mid + ch + 12)));
+        }
+        for (; ch + 4 <= H; ch += 4) {
+            float32x4_t a0 = vdupq_n_f32(0.0f);
+            for (int k = 0; k < nn; k++) {
+                a0 = vfmaq_f32(a0, vld1q_f32(nbr_g[k] + ch), vld1q_f32(nbr_w[k] + ch));
+            }
+            vst1q_f32(dst + ch, vmulq_f32(a0, vld1q_f32(mid + ch)));
+        }
+        for (; ch < H; ch++) {
+            float acc = 0.0f;
+            for (int k = 0; k < nn; k++) acc += nbr_g[k][ch] * nbr_w[k][ch];
+            dst[ch] = acc * mid[ch];
         }
     }
 }
@@ -2307,7 +2493,7 @@ static void resize_pos_embd_bilinear_halfpixel(
 // Persistent Scratch Arena (eliminates 12,000+ page faults per frame!)
 // ============================================================================
 typedef struct {
-    size_t         cap_patches, cap_pos, cap_nh, cap_nmax, cap_bf, cap_q80, cap_q8k, cap_rope, cap_scores;
+    size_t         cap_patches, cap_pos, cap_nh, cap_nmax, cap_bf, cap_q80, cap_q8k, cap_rope, cap_scores, cap_w9;
     float         *patches;
     int           *pos_x, *pos_y;
     int           *sp_perm, *inv_perm, *win_lo, *win_hi;
@@ -2318,6 +2504,7 @@ typedef struct {
     TriPiQ8KBlock *q8k_s;
     float         *rope_ca, *rope_sa, *rope_cb, *rope_sb;
     float         *scores_all;
+    float         *w9_buf;
 } VisScratch;
 
 static VisScratch g_default_vscratch;
@@ -2345,6 +2532,7 @@ void tripi_vis_ctx_destroy(void *ctx) {
     free(s->bf_s); free(s->q80_s); free(s->q8k_s);
     free(s->rope_ca); free(s->rope_sa); free(s->rope_cb); free(s->rope_sb);
     free(s->scores_all);
+    free(s->w9_buf);
     free(s);
 }
 
@@ -2437,6 +2625,7 @@ int tripi_vision_encode(
     int max_out_tokens
 ) {
     if (!spec || !img_chw || !out_embeds || !spec->patch_w0 || !spec->layers) return -EINVAL;
+    if (vis_validate_spec(spec) != 0) return -EINVAL;
     const int ps = spec->patch_size;
     const int nm = spec->n_merge > 0 ? spec->n_merge : 1;
     if (ps <= 0 || img_w <= 0 || img_h <= 0 || (img_w % (ps * nm)) != 0 || (img_h % (ps * nm)) != 0) {
@@ -2454,7 +2643,9 @@ int tripi_vision_encode(
     const int H  = spec->H;
     const int FF = spec->FF;
     const int nh = spec->n_heads;
+    const int nkv = (spec->n_kv_heads > 0 && spec->n_kv_heads <= nh) ? spec->n_kv_heads : nh;
     const int dh = H / nh;
+    const int kv_dim = nkv * dh;
     const int patch_dim = 3 * ps * ps;
 
     int max_dim = FF > (3 * H) ? FF : (3 * H);
@@ -2576,7 +2767,7 @@ int tripi_vision_encode(
 
     // Precompute 2D RoPE cos/sin tables ONCE per image!
     if (spec->arch == TRIPI_VIS_ARCH_GEMMA4V || spec->arch == TRIPI_VIS_ARCH_QWEN3VL ||
-        spec->arch == TRIPI_VIS_ARCH_MUSE_GLIMMER) {
+        spec->arch == TRIPI_VIS_ARCH_MUSE_GLIMMER || spec->arch == TRIPI_VIS_ARCH_LFM3VL) {
         vis_rope_precompute(n_pos, dh, pos_x, pos_y, spec->rope_theta, spec->arch,
                             VSCRATCH.rope_ca, VSCRATCH.rope_sa, VSCRATCH.rope_cb, VSCRATCH.rope_sb);
     }
@@ -2629,91 +2820,123 @@ int tripi_vision_encode(
     const int n_qblks = (n_pos + q_blk - 1) / q_blk;
     const size_t tot_h = (size_t)n_pos * H;
 
-    // 4. ViT Transformer Blocks
+    // 4. ViT / Hybrid Conv2d Transformer Blocks
+    const int qkv_dim = H + 2 * kv_dim;
     for (int il = 0; il < spec->n_layers; il++) {
         const TriPiVisLayer *L = &spec->layers[il];
 
         // LN1 / RMSNorm1
         vis_norm_rows(hid, norm, n_pos, H, L->ln1_w, L->ln1_b, spec->norm_type, spec->eps);
 
-        // Q, K, V projections + Per-head norms + Fused 2D RoPE & direct head-major K/V pack (Phase 7 F27)
-        const int is_rope_arch = ((spec->arch == TRIPI_VIS_ARCH_GEMMA4V ||
-                                   spec->arch == TRIPI_VIS_ARCH_QWEN3VL ||
-                                   spec->arch == TRIPI_VIS_ARCH_MUSE_GLIMMER) &&
-                                  (dh % 4 == 0) && dh <= 256);
-        int kv_packed = 0;
-        if (L->qkv.w) {
-            vis_linear(&L->qkv, norm, buf_a, n_pos, 3 * H, H, clamp_s, bf_s, q80_s, q8k_s, gpu);
-            if (is_rope_arch && !L->q_norm_w && !L->k_norm_w) {
-                /* Direct fused QKV-split + 2D RoPE + head-major K/V pack in ONE parallel pass! */
-                VisRopeCtx rc = {
-                    buf_a, q_buf, NULL, NULL, VSCRATCH.kh_all, VSCRATCH.vh_all,
-                    VSCRATCH.rope_ca, VSCRATCH.rope_sa, VSCRATCH.rope_cb, VSCRATCH.rope_sb,
-                    n_pos, nh, dh, spec->arch,
-                    (spec->arch == TRIPI_VIS_ARCH_GEMMA4V) ? 1 : 0, spec->eps
-                };
-                vis_parallel(vis_rope_kv_pack_task, &rc);
-                kv_packed = 1;
-            } else {
-                VisQkvSplitCtx sc = { buf_a, q_buf, k_buf, v_buf, n_pos, H };
-                vis_parallel(vis_qkv_split_task, &sc);
+        if (L->conv2d_in_proj.w && L->conv2d_spatial_w) {
+            // LFM3-VL Hybrid Gated 3x3 Depthwise Conv2d block
+            const size_t need_w9 = (size_t)9 * (size_t)H;
+            if (need_w9 > VSCRATCH.cap_w9) {
+                float *nw = (float *)realloc(VSCRATCH.w9_buf, need_w9 * sizeof(float));
+                if (!nw) {
+                    if (locked_default_scratch) pthread_mutex_unlock(&g_vscratch_default_mu);
+                    return -ENOMEM;
+                }
+                VSCRATCH.w9_buf = nw;
+                VSCRATCH.cap_w9 = need_w9;
             }
-        } else if (gpu != NULL && n_pos > gpu->max_tokens && L->q.gpu_n_slice > 0) {
-            /* Chunk Q, K, V together per <= gpu->max_tokens slice so packed BF16 + GPU X mirror are reused across Q/K/V! */
-            const int step = gpu->max_tokens;
-            const int reuse_k = vis_same_in_clamp(&L->q, &L->k);
-            const int reuse_v = vis_same_in_clamp(&L->k, &L->v);
-            for (int m0 = 0; m0 < n_pos; m0 += step) {
-                int mc = (n_pos - m0 < step) ? (n_pos - m0) : step;
-                const float *nm_s = norm + (size_t)m0 * H;
-                vis_linear_ex(&L->q, nm_s, q_buf + (size_t)m0 * H, mc, H, H, clamp_s, bf_s, q80_s, q8k_s, 0,       gpu);
-                vis_linear_ex(&L->k, nm_s, k_buf + (size_t)m0 * H, mc, H, H, clamp_s, bf_s, q80_s, q8k_s, reuse_k, gpu);
-                vis_linear_ex(&L->v, nm_s, v_buf + (size_t)m0 * H, mc, H, H, clamp_s, bf_s, q80_s, q8k_s, reuse_v, gpu);
+            float *w9_buf = VSCRATCH.w9_buf;
+            vis_linear(&L->conv2d_in_proj, norm, buf_a, n_pos, 3 * H, H, clamp_s, bf_s, q80_s, q8k_s, gpu);
+            VisLfm3GateCtx gc = { buf_a, buf_b, n_pos, H };
+            vis_parallel(vis_lfm3vl_gate_task, &gc);
+            // Transpose [H, 9] -> [9, H] into L1-resident w9_buf for contiguous NEON FMA
+            for (int ch = 0; ch < H; ch++) {
+                const float *sw = L->conv2d_spatial_w + (size_t)ch * 9;
+                for (int k = 0; k < 9; k++) w9_buf[(size_t)k * H + ch] = sw[k];
             }
+            VisLfm3DwConvCtx dc = { buf_a, buf_b, w9_buf, o_buf, nx, ny, H };
+            vis_parallel(vis_lfm3vl_dwconv_task, &dc);
+            vis_linear(&L->conv2d_out_proj, o_buf, buf_a, n_pos, H, H, clamp_s, bf_s, q80_s, q8k_s, gpu);
+            if (L->attn_post_norm_w) {
+                vis_norm_rows(buf_a, buf_a, n_pos, H, L->attn_post_norm_w, NULL, spec->norm_type, spec->eps);
+            }
+            vis_add_inplace(hid, buf_a, tot_h);
         } else {
-            vis_linear(&L->q, norm, q_buf, n_pos, H, H, clamp_s, bf_s, q80_s, q8k_s, gpu);
-            int reuse_k = vis_same_in_clamp(&L->q, &L->k);
-            vis_linear_ex(&L->k, norm, k_buf, n_pos, H, H, clamp_s, bf_s, q80_s, q8k_s, reuse_k, gpu);
-            int reuse_v = vis_same_in_clamp(&L->k, &L->v);
-            vis_linear_ex(&L->v, norm, v_buf, n_pos, H, H, clamp_s, bf_s, q80_s, q8k_s, reuse_v, gpu);
-        }
-
-        if (!kv_packed) {
-            // Per-head Q/K norms
-            if (L->q_norm_w) vis_norm_rows(q_buf, q_buf, n_pos * nh, dh, L->q_norm_w, NULL, spec->norm_type, spec->eps);
-            if (L->k_norm_w) vis_norm_rows(k_buf, k_buf, n_pos * nh, dh, L->k_norm_w, NULL, spec->norm_type, spec->eps);
-
-            if (is_rope_arch) {
-                /* Fused 2D RoPE + Gemma4V V-RMSNorm + direct head-major K/V pack (eliminates vis_kv_pack_task) */
-                VisRopeCtx rc = {
-                    NULL, q_buf, k_buf, v_buf, VSCRATCH.kh_all, VSCRATCH.vh_all,
-                    VSCRATCH.rope_ca, VSCRATCH.rope_sa, VSCRATCH.rope_cb, VSCRATCH.rope_sb,
-                    n_pos, nh, dh, spec->arch,
-                    (spec->arch == TRIPI_VIS_ARCH_GEMMA4V) ? 1 : 0, spec->eps
-                };
-                vis_parallel(vis_rope_kv_pack_task, &rc);
-                kv_packed = 1;
+            // Q, K, V projections + Per-head norms + Fused 2D RoPE & direct head-major K/V pack (Phase 7 F27)
+            const int is_rope_arch = ((spec->arch == TRIPI_VIS_ARCH_GEMMA4V ||
+                                       spec->arch == TRIPI_VIS_ARCH_QWEN3VL ||
+                                       spec->arch == TRIPI_VIS_ARCH_MUSE_GLIMMER ||
+                                       spec->arch == TRIPI_VIS_ARCH_LFM3VL) &&
+                                      (dh % 4 == 0) && dh <= 256);
+            int kv_packed = 0;
+            if (L->qkv.w) {
+                vis_linear(&L->qkv, norm, buf_a, n_pos, qkv_dim, H, clamp_s, bf_s, q80_s, q8k_s, gpu);
+                if (is_rope_arch && !L->q_norm_w && !L->k_norm_w) {
+                    /* Direct fused QKV-split + 2D RoPE + head-major K/V pack in ONE parallel pass! */
+                    VisRopeCtx rc = {
+                        buf_a, q_buf, NULL, NULL, VSCRATCH.kh_all, VSCRATCH.vh_all,
+                        VSCRATCH.rope_ca, VSCRATCH.rope_sa, VSCRATCH.rope_cb, VSCRATCH.rope_sb,
+                        n_pos, nh, nkv, dh, spec->arch,
+                        (spec->arch == TRIPI_VIS_ARCH_GEMMA4V) ? 1 : 0, spec->eps
+                    };
+                    vis_parallel(vis_rope_kv_pack_task, &rc);
+                    kv_packed = 1;
+                } else {
+                    VisQkvSplitCtx sc = { buf_a, q_buf, k_buf, v_buf, n_pos, H, kv_dim };
+                    vis_parallel(vis_qkv_split_task, &sc);
+                }
+            } else if (gpu != NULL && n_pos > gpu->max_tokens && L->q.gpu_n_slice > 0) {
+                /* Chunk Q, K, V together per <= gpu->max_tokens slice so packed BF16 + GPU X mirror are reused across Q/K/V! */
+                const int step = gpu->max_tokens;
+                const int reuse_k = vis_same_in_clamp(&L->q, &L->k);
+                const int reuse_v = vis_same_in_clamp(&L->k, &L->v);
+                for (int m0 = 0; m0 < n_pos; m0 += step) {
+                    int mc = (n_pos - m0 < step) ? (n_pos - m0) : step;
+                    const float *nm_s = norm + (size_t)m0 * H;
+                    vis_linear_ex(&L->q, nm_s, q_buf + (size_t)m0 * H,      mc, H,      H, clamp_s, bf_s, q80_s, q8k_s, 0,       gpu);
+                    vis_linear_ex(&L->k, nm_s, k_buf + (size_t)m0 * kv_dim, mc, kv_dim, H, clamp_s, bf_s, q80_s, q8k_s, reuse_k, gpu);
+                    vis_linear_ex(&L->v, nm_s, v_buf + (size_t)m0 * kv_dim, mc, kv_dim, H, clamp_s, bf_s, q80_s, q8k_s, reuse_v, gpu);
+                }
+            } else {
+                vis_linear(&L->q, norm, q_buf, n_pos, H, H, clamp_s, bf_s, q80_s, q8k_s, gpu);
+                int reuse_k = vis_same_in_clamp(&L->q, &L->k);
+                vis_linear_ex(&L->k, norm, k_buf, n_pos, kv_dim, H, clamp_s, bf_s, q80_s, q8k_s, reuse_k, gpu);
+                int reuse_v = vis_same_in_clamp(&L->k, &L->v);
+                vis_linear_ex(&L->v, norm, v_buf, n_pos, kv_dim, H, clamp_s, bf_s, q80_s, q8k_s, reuse_v, gpu);
             }
-        }
 
-        // Bidirectional self-attention (balanced (head, q-block) reg-tiled P@V; sparse windows on Muse-Glimmer)
-        int use_sparse = 0;
-        if (spec->arch == TRIPI_VIS_ARCH_MUSE_GLIMMER) {
-            const int sf = (spec->sparse_factor > 0) ? spec->sparse_factor : 4;
-            use_sparse = (il != spec->n_layers - 1) && (((il + 1) % sf) != 0);
-        }
-        VisAttnCtx ac = { q_buf, k_buf, v_buf, o_buf, VSCRATCH.kh_all, VSCRATCH.vh_all,
-                          VSCRATCH.scores_all, n_pos, nh, dh, H, q_blk, n_qblks, spec->kq_scale,
-                          use_sparse ? VSCRATCH.win_lo : NULL, use_sparse ? VSCRATCH.win_hi : NULL };
-        if (!kv_packed) vis_parallel(vis_kv_pack_task, &ac);
-        vis_parallel(vis_attn_task, &ac);
+            if (!kv_packed) {
+                // Per-head Q/K norms
+                if (L->q_norm_w) vis_norm_rows(q_buf, q_buf, n_pos * nh,  dh, L->q_norm_w, NULL, spec->norm_type, spec->eps);
+                if (L->k_norm_w) vis_norm_rows(k_buf, k_buf, n_pos * nkv, dh, L->k_norm_w, NULL, spec->norm_type, spec->eps);
 
-        // Attention output projection + optional post-norm + parallel NEON residual
-        vis_linear(&L->o, o_buf, buf_a, n_pos, H, H, clamp_s, bf_s, q80_s, q8k_s, gpu);
-        if (L->attn_post_norm_w) {
-            vis_norm_rows(buf_a, buf_a, n_pos, H, L->attn_post_norm_w, NULL, spec->norm_type, spec->eps);
+                if (is_rope_arch) {
+                    /* Fused 2D RoPE + Gemma4V V-RMSNorm + direct head-major K/V pack (eliminates vis_kv_pack_task) */
+                    VisRopeCtx rc = {
+                        NULL, q_buf, k_buf, v_buf, VSCRATCH.kh_all, VSCRATCH.vh_all,
+                        VSCRATCH.rope_ca, VSCRATCH.rope_sa, VSCRATCH.rope_cb, VSCRATCH.rope_sb,
+                        n_pos, nh, nkv, dh, spec->arch,
+                        (spec->arch == TRIPI_VIS_ARCH_GEMMA4V) ? 1 : 0, spec->eps
+                    };
+                    vis_parallel(vis_rope_kv_pack_task, &rc);
+                    kv_packed = 1;
+                }
+            }
+
+            // Bidirectional self-attention (balanced (head, q-block) reg-tiled P@V; sparse windows on Muse-Glimmer)
+            int use_sparse = 0;
+            if (spec->arch == TRIPI_VIS_ARCH_MUSE_GLIMMER) {
+                const int sf = (spec->sparse_factor > 0) ? spec->sparse_factor : 4;
+                use_sparse = (il != spec->n_layers - 1) && (((il + 1) % sf) != 0);
+            }
+            VisAttnCtx ac = { q_buf, k_buf, v_buf, o_buf, VSCRATCH.kh_all, VSCRATCH.vh_all,
+                              VSCRATCH.scores_all, n_pos, nh, nkv, dh, H, kv_dim, q_blk, n_qblks, spec->kq_scale,
+                              use_sparse ? VSCRATCH.win_lo : NULL, use_sparse ? VSCRATCH.win_hi : NULL };
+            if (!kv_packed) vis_parallel(vis_kv_pack_task, &ac);
+            vis_parallel(vis_attn_task, &ac);
+
+            // Attention output projection + optional post-norm + parallel NEON residual
+            vis_linear(&L->o, o_buf, buf_a, n_pos, H, H, clamp_s, bf_s, q80_s, q8k_s, gpu);
+            if (L->attn_post_norm_w) {
+                vis_norm_rows(buf_a, buf_a, n_pos, H, L->attn_post_norm_w, NULL, spec->norm_type, spec->eps);
+            }
+            vis_add_inplace(hid, buf_a, tot_h);
         }
-        vis_add_inplace(hid, buf_a, tot_h);
 
         // LN2 / RMSNorm2 + FFN (reuse packed BF16 input between gate and up when clamp matches!)
         vis_norm_rows(hid, norm, n_pos, H, L->ln2_w, L->ln2_b, spec->norm_type, spec->eps);
@@ -2825,6 +3048,33 @@ int tripi_vision_encode(
             vis_linear(&spec->mm0, buf_a, buf_b,      n_out, mid0,           merged_dim, clamp_s, bf_s, q80_s, q8k_s, gpu);
             vis_apply_act_parallel(buf_b, NULL, (size_t)n_out * mid0, 1, 0);
             vis_linear(&spec->mm2, buf_b, out_embeds, n_out, spec->proj_dim, mid0,       clamp_s, bf_s, q80_s, q8k_s, gpu);
+        } else {
+            vis_linear(&spec->mm0, buf_a, out_embeds, n_out, spec->proj_dim, merged_dim, clamp_s, bf_s, q80_s, q8k_s, gpu);
+        }
+    } else if (spec->arch == TRIPI_VIS_ARCH_LFM3VL) {
+        // LFM3-VL: Per-patch LayerNorm(eps=1e-6) BEFORE 2x2 spatial merge -> mm0 -> GELU_ERF -> mm2
+        if (spec->mm_in_norm_w) {
+            vis_norm_rows(hid, hid, n_pos, H, spec->mm_in_norm_w, spec->mm_in_norm_b, 0, 1e-6f);
+        }
+        const int merged_dim = nm * nm * H;
+        for (int oy = 0; oy < out_y; oy++) {
+            for (int ox = 0; ox < out_x; ox++) {
+                float *dst = buf_a + ((size_t)oy * out_x + ox) * merged_dim;
+                int k = 0;
+                for (int dy = 0; dy < nm; dy++) {
+                    for (int dx = 0; dx < nm; dx++) {
+                        const float *src = hid + ((size_t)(oy * nm + dy) * nx + (ox * nm + dx)) * H;
+                        memcpy(dst + (size_t)k * H, src, (size_t)H * sizeof(float));
+                        k++;
+                    }
+                }
+            }
+        }
+        if (spec->mm2.w) {
+            const int mid_dim = spec->mm0_out_dim > 0 ? spec->mm0_out_dim : merged_dim;
+            vis_linear(&spec->mm0, buf_a, buf_b, n_out, mid_dim, merged_dim, clamp_s, bf_s, q80_s, q8k_s, gpu);
+            vis_apply_act_parallel(buf_b, NULL, (size_t)n_out * mid_dim, 1, 0); // GELU_ERF
+            vis_linear(&spec->mm2, buf_b, out_embeds, n_out, spec->proj_dim, mid_dim, clamp_s, bf_s, q80_s, q8k_s, gpu);
         } else {
             vis_linear(&spec->mm0, buf_a, out_embeds, n_out, spec->proj_dim, merged_dim, clamp_s, bf_s, q80_s, q8k_s, gpu);
         }

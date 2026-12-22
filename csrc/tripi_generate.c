@@ -1018,6 +1018,7 @@ static int generate_embeds_handoff_impl(
             } else if (strcmp(eng->info.arch, "nanbeige") == 0) {
                 /* Nanbeige4.3-3B (3B dense + 2-loop + DFlash2 selector): full block width k=7 wins */
             } else {
+                /* Dense models (incl. LFM3-1.7B / LFM3-VL-2B DFlash2 B=16): k=3 (M=4) maximizes tok/s */
                 if (eff_k > 3) eff_k = 3;
             }
             if (spec_adaptive_k && strcmp(eng->info.arch, "nanbeige") != 0) {

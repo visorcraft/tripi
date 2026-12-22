@@ -545,7 +545,7 @@ static inline void v2_kv_store_row(
     }
 }
 
-#define V2_ATTN_TILE 256
+#define V2_ATTN_TILE 128
 
 static inline void v2_scale_f32_vec(float *dst, float s, int n) {
     float32x4_t vs = vdupq_n_f32(s);

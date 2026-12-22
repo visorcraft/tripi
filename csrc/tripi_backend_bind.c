@@ -18,28 +18,43 @@ uint32_t tripi_backend_bind_abi_version(void) {
     return TRIPI_BACKEND_BIND_ABI_VERSION;
 }
 
-/* Optional runtime ABI version handshake: if the DSO exports <abi_sym>,
- * require major version match with TRIPI_BACKEND_BIND_ABI_VERSION. */
-static int bind_check_dso_abi(void *dl, const char *dso_name, const char *abi_sym,
-                              uint32_t *out_ver, char *err, size_t err_cap) {
+/* Runtime ABI version handshake: if require_sym is true, the DSO MUST export
+ * <abi_sym> and its major version must match expected_ver >> 16. */
+static int bind_check_dso_abi_ex(void *dl, const char *dso_name, const char *abi_sym,
+                                 uint32_t expected_ver, bool require_sym,
+                                 uint32_t *out_ver, char *err, size_t err_cap) {
     typedef uint32_t (*fn_abi_ver_t)(void);
     fn_abi_ver_t fn = NULL;
     void *raw = dlsym(dl, abi_sym);
     memcpy(&fn, &raw, sizeof(fn));
     if (!fn) {
-        if (out_ver) *out_ver = TRIPI_BACKEND_BIND_ABI_VERSION;
+        if (require_sym) {
+            if (err && err_cap > 0) {
+                snprintf(err, err_cap, "%s missing required %s (expected ABI 0x%08x)",
+                         dso_name, abi_sym, expected_ver);
+            }
+            return -1;
+        }
+        if (out_ver) *out_ver = expected_ver;
         return 0;
     }
     uint32_t got = fn();
     if (out_ver) *out_ver = got;
-    if ((got >> 16) != (TRIPI_BACKEND_BIND_ABI_VERSION >> 16)) {
+    if ((got >> 16) != (expected_ver >> 16)) {
         if (err && err_cap > 0) {
             snprintf(err, err_cap, "%s ABI mismatch (got=0x%08x expected=0x%08x)",
-                     dso_name, got, TRIPI_BACKEND_BIND_ABI_VERSION);
+                     dso_name, got, expected_ver);
         }
         return -1;
     }
     return 0;
+}
+
+static int bind_check_dso_abi(void *dl, const char *dso_name, const char *abi_sym,
+                              uint32_t *out_ver, char *err, size_t err_cap) {
+    return bind_check_dso_abi_ex(dl, dso_name, abi_sym,
+                                 TRIPI_BACKEND_BIND_ABI_VERSION, false,
+                                 out_ver, err, err_cap);
 }
 
 /* Compile-time signature check: verifies (dst) has the exact type of &(sym)
@@ -99,6 +114,7 @@ int tripi_bind_cix_ops(const char *lib_dir_opt, TriPiCixOps *out, char *err, siz
     TRIPI_BIND_SYM(out->dflash2_get_ctx_len,     dl, tripi_dflash2_get_ctx_len);
     TRIPI_BIND_SYM(out->dflash2_set_tier2,       dl, tripi_dflash2_set_tier2);
     TRIPI_BIND_SYM(out->dflash2_step,            dl, tripi_dflash2_step);
+    TRIPI_BIND_SYM(out->dflash2_max_block_size,  dl, tripi_dflash2_max_block_size);
     TRIPI_BIND_SYM(out->zaya_draft_init,         dl, tripi_zaya_draft_init);
     TRIPI_BIND_SYM(out->zaya_draft_step,         dl, tripi_zaya_draft_step);
     TRIPI_BIND_SYM(out->zaya_draft_free,         dl, tripi_zaya_draft_free);
@@ -139,8 +155,9 @@ int tripi_bind_vision_ops(const char *lib_dir_opt, TriPiVisionOps *out, char *er
         return -1;
     }
     out->dl = dl;
-    if (bind_check_dso_abi(dl, "libtripi_vision.so", "tripi_vision_abi_version",
-                           &out->abi_version, err, err_cap) != 0) {
+    if (bind_check_dso_abi_ex(dl, "libtripi_vision.so", "tripi_vision_abi_version",
+                              TRIPI_VISION_ABI_VERSION, true,
+                              &out->abi_version, err, err_cap) != 0) {
         memset(out, 0, sizeof(*out));
         return -1;
     }

@@ -81,6 +81,9 @@ typedef struct {
     uint32_t in_use_cap_bufs;
 } TriPiVpuStats;
 
+/* DSO ABI version handshake (checked by tripi_bind_vpu_ops). */
+uint32_t tripi_vpu_abi_version(void);
+
 /* Open and configure a Linlon VPU V4L2 M2M hardware decoder (default dev_path="/dev/video0").
  * preferred_out_fmt: TRIPI_VPU_FMT_RGBM (recommended), RGB3, or NM12.
  */

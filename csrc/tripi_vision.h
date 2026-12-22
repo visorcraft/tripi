@@ -11,10 +11,13 @@ extern "C" {
 #pragma GCC visibility push(default)
 #endif
 
+#define TRIPI_VISION_ABI_VERSION    0x00020000u /* v2: TriPiVisLayer Conv2d + TriPiVisSpec n_kv_heads */
+
 #define TRIPI_VIS_ARCH_GEMMA4V      1  // Gemma 4 E2B / E4B Vision (RMSNorm + Q/K/V norm + 2D NeoX RoPE + QAT clamp + AvgPool)
 #define TRIPI_VIS_ARCH_QWEN3VL      2  // Qwen4-35B-A3B / Qwen3.5-VL (LayerNorm + 2D M-RoPE + 2x2 spatial merger MLP)
 #define TRIPI_VIS_ARCH_SIGLIP       3  // SigLIP / LFM2-VL / Gemma3 / ERNIE-VL (LayerNorm + pixel-unshuffle / avgpool / MLP)
 #define TRIPI_VIS_ARCH_MUSE_GLIMMER 4  // Muse Glimmer 1.5 / SuperMuse (LayerNorm + 1-idx NORM 2D RoPE + sparse windows + 3-layer GELU_ERF MLP)
+#define TRIPI_VIS_ARCH_LFM3VL       5  // LFM3-VL-2B (Hybrid 3x3 gated Conv2d + 2:1 GQA 2D RoPE Attention + RMSNorm + SwiGLU + 2x2 LN->GELU_ERF MLP)
 
 typedef struct {
     const void *w;        // Raw GGUF tensor pointer (BF16 / F16 / F32 / Q8_0 / Q4_K / etc.)
@@ -47,6 +50,11 @@ typedef struct {
     TriPiVisLinear ff_gate;
     TriPiVisLinear ff_up;
     TriPiVisLinear ff_down;
+
+    // v2 fields (TRIPI_VISION_ABI_VERSION 0x00020000u): LFM3-VL hybrid gated 3x3 depthwise Conv2d block
+    TriPiVisLinear conv2d_in_proj;   // [3*H, H] (first, middle, third)
+    TriPiVisLinear conv2d_out_proj;  // [H, H]
+    const float   *conv2d_spatial_w; // F32 [H, 9] (GGML [3, 3, 1, H])
 } TriPiVisLayer;
 
 typedef struct {
@@ -86,11 +94,15 @@ typedef struct {
     const TriPiVisLayer *layers;                // Array of length n_layers
     void                *gpu_ctx;               // Optional Mali-G720 GPU context from tripi_vision_gpu_attach()
 
-    // Appended fields (ABI-safe): 3-layer projector middle layer & sparse window cadence (Muse Glimmer 1.5)
+    // v2 fields (TRIPI_VISION_ABI_VERSION 0x00020000u): 3-layer projector, sparse window cadence & GQA
     TriPiVisLinear       mm1;                   // Optional middle MLP layer [mm1_out_dim, mm0_out_dim]
     int                  mm1_out_dim;
     int                  sparse_factor;         // Global attention cadence (e.g., 4: every 4th + last layer global)
+    int                  n_kv_heads;            // Optional GQA KV heads (0 -> defaults to n_heads; 8 for LFM3-VL)
 } TriPiVisSpec;
+
+// DSO ABI version handshake (checked by tripi_bind_vision_ops).
+uint32_t tripi_vision_abi_version(void);
 
 // Attach a Mali-G720 Valhall GPU co-execution context to `spec` (mutates spec->layers[*].*.gpu_* and spec->gpu_ctx).
 // gpu_mode: 1 = bit-exact BF16->FP32 (valhall_vis_bf16.spv), 2 = W8A8 INT8 dotPacked4x8EXT (valhall_vis_i8.spv).

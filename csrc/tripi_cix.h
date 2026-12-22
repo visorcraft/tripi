@@ -238,7 +238,10 @@ int  tripi_dspark_init(
     const float *conf_w, float conf_b,
     const TriPiDFlash2Layer *layers
 );
-void tripi_dflash2_select_slot(int slot_id);
+uint32_t tripi_cix_abi_version(void);
+int      tripi_dflash2_max_block_size(void);
+int      tripi_dflash2_select_slot_checked(int slot_id);
+void     tripi_dflash2_select_slot(int slot_id);
 void tripi_dflash2_reset(void);
 void tripi_dflash2_set_ctx_len(int n);
 int  tripi_dflash2_get_ctx_len(void);

@@ -12,7 +12,8 @@
 #define DF_MAX_NL   8
 #define DF_MAX_H    8192
 #define DF_MAX_FF   20480
-#define DF_MAX_B    8
+#define DF_MAX_K    32768
+#define DF_MAX_B    16
 #define DF_MAX_TOPK 32
 #define DF_MAX_RANK 512
 
@@ -170,6 +171,7 @@ typedef struct {
     int32_t      in_anchor_tok;
     int          in_anchor_pos;
     int          in_n_draft;
+    int          in_B_run;
     int          in_use_selector;
     int32_t     *out_toks;      // [n_draft]
     int32_t     *out_unary;     // [n_draft]
@@ -368,44 +370,42 @@ static void df_quant_x_parallel(const float *x_f32, int M, int K, int fmt, int t
         return;
     }
 
-    if (tid >= mpairs) return;
-    int mp = tid;
-    int m0 = mp * 2, m1 = m0 + 1;
+    // fmt == 0 (Q8_i8mm4) or fmt == 2 (Q4_g32 affine): per-32 Q8 activations (supports K up to DF_MAX_K!)
+    int8_t row0[DF_MAX_K] __attribute__((aligned(16)));
+    int8_t row1[DF_MAX_K] __attribute__((aligned(16)));
+    float sc0[DF_MAX_K / 32], sc1[DF_MAX_K / 32];
+    for (int mp = tid; mp < mpairs; mp += nt) {
+        int m0 = mp * 2, m1 = m0 + 1;
+        mf_quant_q8(x_f32 + (size_t)m0 * K, K, row0, sc0);
+        if (m1 < M) mf_quant_q8(x_f32 + (size_t)m1 * K, K, row1, sc1);
+        else { memset(row1, 0, (size_t)K); memset(sc1, 0, (size_t)nb * 4); }
 
-    // fmt == 0 (Q8_i8mm4) or fmt == 2 (Q4_g32 affine): per-32 Q8 activations (supports K up to 32768 for 5-aux 27B!)
-    int8_t row0[32768] __attribute__((aligned(16)));
-    int8_t row1[32768] __attribute__((aligned(16)));
-    float sc0[1024], sc1[1024];
-    mf_quant_q8(x_f32 + (size_t)m0 * K, K, row0, sc0);
-    if (m1 < M) mf_quant_q8(x_f32 + (size_t)m1 * K, K, row1, sc1);
-    else { memset(row1, 0, (size_t)K); memset(sc1, 0, (size_t)nb * 4); }
-
-    for (int b = 0; b < nb; b++) {
-        int8_t *dst = DF.xq_i8mm + ((size_t)mp * nb + b) * 64;
-        for (int c = 0; c < 4; c++) {
-            vst1_s8(dst + c * 16 + 0, vld1_s8(row0 + b * 32 + c * 8));
-            vst1_s8(dst + c * 16 + 8, vld1_s8(row1 + b * 32 + c * 8));
-        }
-        float *xv = DF.xs_vec + ((size_t)mp * nb + b) * 4;
-        xv[0] = sc0[b]; xv[1] = sc0[b]; xv[2] = sc1[b]; xv[3] = sc1[b];
-        if (fmt == 2) {
-            float *xu = DF.xs_us + ((size_t)mp * nb + b) * 4;
-            xu[0] = sc0[b]; xu[1] = sc1[b]; xu[2] = sc0[b]; xu[3] = sc1[b];
-            int32_t s0 = vaddlvq_s8(vld1q_s8(row0 + b * 32)) + vaddlvq_s8(vld1q_s8(row0 + b * 32 + 16));
-            int32_t s1 = vaddlvq_s8(vld1q_s8(row1 + b * 32)) + vaddlvq_s8(vld1q_s8(row1 + b * 32 + 16));
-            float *xsm = DF.xsum_us + ((size_t)mp * nb + b) * 4;
-            xsm[0] = (float)s0 * sc0[b]; xsm[1] = (float)s1 * sc1[b];
-            xsm[2] = xsm[0];             xsm[3] = xsm[1];
+        for (int b = 0; b < nb; b++) {
+            int8_t *dst = DF.xq_i8mm + ((size_t)mp * nb + b) * 64;
+            for (int c = 0; c < 4; c++) {
+                vst1_s8(dst + c * 16 + 0, vld1_s8(row0 + b * 32 + c * 8));
+                vst1_s8(dst + c * 16 + 8, vld1_s8(row1 + b * 32 + c * 8));
+            }
+            float *xv = DF.xs_vec + ((size_t)mp * nb + b) * 4;
+            xv[0] = sc0[b]; xv[1] = sc0[b]; xv[2] = sc1[b]; xv[3] = sc1[b];
+            if (fmt == 2) {
+                float *xu = DF.xs_us + ((size_t)mp * nb + b) * 4;
+                xu[0] = sc0[b]; xu[1] = sc1[b]; xu[2] = sc0[b]; xu[3] = sc1[b];
+                int32_t s0 = vaddlvq_s8(vld1q_s8(row0 + b * 32)) + vaddlvq_s8(vld1q_s8(row0 + b * 32 + 16));
+                int32_t s1 = vaddlvq_s8(vld1q_s8(row1 + b * 32)) + vaddlvq_s8(vld1q_s8(row1 + b * 32 + 16));
+                float *xsm = DF.xsum_us + ((size_t)mp * nb + b) * 4;
+                xsm[0] = (float)s0 * sc0[b]; xsm[1] = (float)s1 * sc1[b];
+                xsm[2] = xsm[0];             xsm[3] = xsm[1];
+            }
         }
     }
-    (void)nt;
 }
 
 // =========================================================================
 // Generic Row-Major ARMv9.2 GEMM kernels (y[M][N], M <= 8) for Q8_i8mm4 / Q4_g128 / Q4_g32
 // =========================================================================
 static inline __attribute__((always_inline)) void df_gemm_q4_g128_T(
-    const uint8_t *w_base, int N, int K, int M, float *y, int q0, int q1, const int MPAIRS
+    const uint8_t *w_base, int N, int K, int M, float *y, int q0, int q1, int mp_off, const int MPAIRS
 ) {
     int nb = K / 32, n_g128 = K / 128, n_g256 = K / 256;
     const uint8x16_t vmask = vdupq_n_u8(0x0F);
@@ -441,10 +441,10 @@ static inline __attribute__((always_inline)) void df_gemm_q4_g128_T(
                     const uint8_t *pb0 = ph + sub * 128;
                     const uint8_t *pb1 = pb0 + 64;
                     int be = b_base + sub * 2;
-                    const int8_t *xe0 = DF.xq_i8mm + ((size_t)0 * nb + be) * 64;
-                    const int8_t *xe1 = DF.xq_i8mm + ((size_t)1 * nb + be) * 64;
-                    const int8_t *xe2 = DF.xq_i8mm + ((size_t)2 * nb + be) * 64;
-                    const int8_t *xe3 = DF.xq_i8mm + ((size_t)3 * nb + be) * 64;
+                    const int8_t *xe0 = DF.xq_i8mm + ((size_t)(mp_off + 0) * nb + be) * 64;
+                    const int8_t *xe1 = DF.xq_i8mm + ((size_t)(mp_off + 1) * nb + be) * 64;
+                    const int8_t *xe2 = DF.xq_i8mm + ((size_t)(mp_off + 2) * nb + be) * 64;
+                    const int8_t *xe3 = DF.xq_i8mm + ((size_t)(mp_off + 3) * nb + be) * 64;
                     for (int c = 0; c < 4; c++) {
                         uint8x16_t rv0 = vld1q_u8(pb0 + c * 16);
                         uint8x16_t rv1 = vld1q_u8(pb1 + c * 16);
@@ -465,8 +465,8 @@ static inline __attribute__((always_inline)) void df_gemm_q4_g128_T(
                     }
                 }
                 #define DF_FUSED_SC(I, A, B, VF0, VF1) do { \
-                    float32x4_t xsm = vld1q_f32(DF.xsum_us + ((size_t)(I) * n_g128 + g) * 4); \
-                    float32x4_t xsc = vld1q_f32(DF.xs_us   + ((size_t)(I) * n_g128 + g) * 4); \
+                    float32x4_t xsm = vld1q_f32(DF.xsum_us + ((size_t)(mp_off + (I)) * n_g128 + g) * 4); \
+                    float32x4_t xsc = vld1q_f32(DF.xs_us   + ((size_t)(mp_off + (I)) * n_g128 + g) * 4); \
                     (VF0) = vfmaq_f32((VF0), vfmaq_f32(xsm, vcvtq_f32_s32((A)), xsc), vw0); \
                     (VF1) = vfmaq_f32((VF1), vfmaq_f32(xsm, vcvtq_f32_s32((B)), xsc), vw1); \
                 } while (0)
@@ -496,7 +496,7 @@ static inline __attribute__((always_inline)) void df_gemm_q4_g128_T(
 }
 
 static inline __attribute__((always_inline)) void df_gemm_q4_g32_T(
-    const uint8_t *w_base, int N, int K, int M, float *y, int q0, int q1, const int MPAIRS
+    const uint8_t *w_base, int N, int K, int M, float *y, int q0, int q1, int mp_off, const int MPAIRS
 ) {
     int nb = K / 32, n_b2 = K / 64;
     const uint8x16_t vmask = vdupq_n_u8(0x0F);
@@ -520,10 +520,10 @@ static inline __attribute__((always_inline)) void df_gemm_q4_g32_T(
                 int blk = b2 * 2 + hi;
                 int32x4_t a0 = vdupq_n_s32(0), a1 = vdupq_n_s32(0), a2 = vdupq_n_s32(0), a3 = vdupq_n_s32(0);
                 int32x4_t b0 = vdupq_n_s32(0), b1 = vdupq_n_s32(0), b2v = vdupq_n_s32(0), b3 = vdupq_n_s32(0);
-                const int8_t *x0 = DF.xq_i8mm + ((size_t)0 * nb + blk) * 64;
-                const int8_t *x1 = DF.xq_i8mm + ((size_t)1 * nb + blk) * 64;
-                const int8_t *x2 = DF.xq_i8mm + ((size_t)2 * nb + blk) * 64;
-                const int8_t *x3 = DF.xq_i8mm + ((size_t)3 * nb + blk) * 64;
+                const int8_t *x0 = DF.xq_i8mm + ((size_t)(mp_off + 0) * nb + blk) * 64;
+                const int8_t *x1 = DF.xq_i8mm + ((size_t)(mp_off + 1) * nb + blk) * 64;
+                const int8_t *x2 = DF.xq_i8mm + ((size_t)(mp_off + 2) * nb + blk) * 64;
+                const int8_t *x3 = DF.xq_i8mm + ((size_t)(mp_off + 3) * nb + blk) * 64;
                 for (int c = 0; c < 4; c++) {
                     uint8x16_t rv0 = vld1q_u8(p +  0 + c * 16);
                     uint8x16_t rv1 = vld1q_u8(p + 64 + c * 16);
@@ -540,8 +540,8 @@ static inline __attribute__((always_inline)) void df_gemm_q4_g32_T(
                 float32x4_t va0 = vzip1q_f32(av, av), vb0 = vzip1q_f32(bv, bv);
                 float32x4_t va1 = vzip2q_f32(av, av), vb1 = vzip2q_f32(bv, bv);
                 #define DF_G32_SC(I, A, B, VF0, VF1) do { \
-                    float32x4_t xsc = vld1q_f32(DF.xs_us   + ((size_t)(I) * nb + blk) * 4); \
-                    float32x4_t xsm = vld1q_f32(DF.xsum_us + ((size_t)(I) * nb + blk) * 4); \
+                    float32x4_t xsc = vld1q_f32(DF.xs_us   + ((size_t)(mp_off + (I)) * nb + blk) * 4); \
+                    float32x4_t xsm = vld1q_f32(DF.xsum_us + ((size_t)(mp_off + (I)) * nb + blk) * 4); \
                     (VF0) = vfmaq_f32((VF0), vcvtq_f32_s32((A)), vmulq_f32(va0, xsc)); \
                     (VF0) = vfmaq_f32((VF0), vb0, xsm); \
                     (VF1) = vfmaq_f32((VF1), vcvtq_f32_s32((B)), vmulq_f32(va1, xsc)); \
@@ -572,7 +572,7 @@ static inline __attribute__((always_inline)) void df_gemm_q4_g32_T(
 }
 
 static inline __attribute__((always_inline)) void df_gemm_q8_T(
-    const uint8_t *w_base, int N, int K, int M, float *y, int q0, int q1, const int MPAIRS
+    const uint8_t *w_base, int N, int K, int M, float *y, int q0, int q1, int mp_off, const int MPAIRS
 ) {
     int nb = K / 32, n_b2 = nb / 2;
     for (int q = q0; q < q1; q++) {
@@ -598,11 +598,11 @@ static inline __attribute__((always_inline)) void df_gemm_q8_T(
                 int8x16_t u0=vld1q_s8(w0+0), u1=vld1q_s8(w0+16), u2=vld1q_s8(w0+32), u3=vld1q_s8(w0+48); \
                 int8x16_t v0=vld1q_s8(w1+0), v1=vld1q_s8(w1+16), v2=vld1q_s8(w1+32), v3=vld1q_s8(w1+48); \
                 for (int mp = 0; mp < MPAIRS; mp++) { \
-                    const int8_t *x = DF.xq_i8mm + ((size_t)mp * nb + (BI)) * 64; \
+                    const int8_t *x = DF.xq_i8mm + ((size_t)(mp_off + mp) * nb + (BI)) * 64; \
                     int8x16_t x0=vld1q_s8(x+0), x1=vld1q_s8(x+16), x2=vld1q_s8(x+32), x3=vld1q_s8(x+48); \
                     int32x4_t a0 = vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vdupq_n_s32(0), x0, u0), x1, u1), x2, u2), x3, u3); \
                     int32x4_t a1 = vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vdupq_n_s32(0), x0, v0), x1, v1), x2, v2), x3, v3); \
-                    float32x4_t xs = vld1q_f32(DF.xs_vec + ((size_t)mp * nb + (BI)) * 4); \
+                    float32x4_t xs = vld1q_f32(DF.xs_vec + ((size_t)(mp_off + mp) * nb + (BI)) * 4); \
                     if (mp == 0) { vf0_0 = vfmaq_f32(vf0_0, vcvtq_f32_s32(a0), vmulq_f32(xs, (S0))); vf1_0 = vfmaq_f32(vf1_0, vcvtq_f32_s32(a1), vmulq_f32(xs, (S1))); } \
                     else if (mp == 1) { vf0_1 = vfmaq_f32(vf0_1, vcvtq_f32_s32(a0), vmulq_f32(xs, (S0))); vf1_1 = vfmaq_f32(vf1_1, vcvtq_f32_s32(a1), vmulq_f32(xs, (S1))); } \
                     else if (mp == 2) { vf0_2 = vfmaq_f32(vf0_2, vcvtq_f32_s32(a0), vmulq_f32(xs, (S0))); vf1_2 = vfmaq_f32(vf1_2, vcvtq_f32_s32(a1), vmulq_f32(xs, (S1))); } \
@@ -631,37 +631,42 @@ static inline __attribute__((always_inline)) void df_gemm_q8_T(
     }
 }
 
-static __attribute__((noinline)) void df_q4_m1(const uint8_t *w, int N, int K, int M, float *y, int q0, int q1) { df_gemm_q4_g128_T(w, N, K, M, y, q0, q1, 1); }
-static __attribute__((noinline)) void df_q4_m2(const uint8_t *w, int N, int K, int M, float *y, int q0, int q1) { df_gemm_q4_g128_T(w, N, K, M, y, q0, q1, 2); }
-static __attribute__((noinline)) void df_q4_m3(const uint8_t *w, int N, int K, int M, float *y, int q0, int q1) { df_gemm_q4_g128_T(w, N, K, M, y, q0, q1, 3); }
-static __attribute__((noinline)) void df_q4_m4(const uint8_t *w, int N, int K, int M, float *y, int q0, int q1) { df_gemm_q4_g128_T(w, N, K, M, y, q0, q1, 4); }
-static __attribute__((noinline)) void df_g32_m1(const uint8_t *w, int N, int K, int M, float *y, int q0, int q1) { df_gemm_q4_g32_T(w, N, K, M, y, q0, q1, 1); }
-static __attribute__((noinline)) void df_g32_m2(const uint8_t *w, int N, int K, int M, float *y, int q0, int q1) { df_gemm_q4_g32_T(w, N, K, M, y, q0, q1, 2); }
-static __attribute__((noinline)) void df_g32_m3(const uint8_t *w, int N, int K, int M, float *y, int q0, int q1) { df_gemm_q4_g32_T(w, N, K, M, y, q0, q1, 3); }
-static __attribute__((noinline)) void df_g32_m4(const uint8_t *w, int N, int K, int M, float *y, int q0, int q1) { df_gemm_q4_g32_T(w, N, K, M, y, q0, q1, 4); }
-static __attribute__((noinline)) void df_q8_m1(const uint8_t *w, int N, int K, int M, float *y, int q0, int q1) { df_gemm_q8_T(w, N, K, M, y, q0, q1, 1); }
-static __attribute__((noinline)) void df_q8_m2(const uint8_t *w, int N, int K, int M, float *y, int q0, int q1) { df_gemm_q8_T(w, N, K, M, y, q0, q1, 2); }
-static __attribute__((noinline)) void df_q8_m3(const uint8_t *w, int N, int K, int M, float *y, int q0, int q1) { df_gemm_q8_T(w, N, K, M, y, q0, q1, 3); }
-static __attribute__((noinline)) void df_q8_m4(const uint8_t *w, int N, int K, int M, float *y, int q0, int q1) { df_gemm_q8_T(w, N, K, M, y, q0, q1, 4); }
+static __attribute__((noinline)) void df_q4_m1(const uint8_t *w, int N, int K, int M, float *y, int q0, int q1, int mp_off) { df_gemm_q4_g128_T(w, N, K, M, y, q0, q1, mp_off, 1); }
+static __attribute__((noinline)) void df_q4_m2(const uint8_t *w, int N, int K, int M, float *y, int q0, int q1, int mp_off) { df_gemm_q4_g128_T(w, N, K, M, y, q0, q1, mp_off, 2); }
+static __attribute__((noinline)) void df_q4_m3(const uint8_t *w, int N, int K, int M, float *y, int q0, int q1, int mp_off) { df_gemm_q4_g128_T(w, N, K, M, y, q0, q1, mp_off, 3); }
+static __attribute__((noinline)) void df_q4_m4(const uint8_t *w, int N, int K, int M, float *y, int q0, int q1, int mp_off) { df_gemm_q4_g128_T(w, N, K, M, y, q0, q1, mp_off, 4); }
+static __attribute__((noinline)) void df_g32_m1(const uint8_t *w, int N, int K, int M, float *y, int q0, int q1, int mp_off) { df_gemm_q4_g32_T(w, N, K, M, y, q0, q1, mp_off, 1); }
+static __attribute__((noinline)) void df_g32_m2(const uint8_t *w, int N, int K, int M, float *y, int q0, int q1, int mp_off) { df_gemm_q4_g32_T(w, N, K, M, y, q0, q1, mp_off, 2); }
+static __attribute__((noinline)) void df_g32_m3(const uint8_t *w, int N, int K, int M, float *y, int q0, int q1, int mp_off) { df_gemm_q4_g32_T(w, N, K, M, y, q0, q1, mp_off, 3); }
+static __attribute__((noinline)) void df_g32_m4(const uint8_t *w, int N, int K, int M, float *y, int q0, int q1, int mp_off) { df_gemm_q4_g32_T(w, N, K, M, y, q0, q1, mp_off, 4); }
+static __attribute__((noinline)) void df_q8_m1(const uint8_t *w, int N, int K, int M, float *y, int q0, int q1, int mp_off) { df_gemm_q8_T(w, N, K, M, y, q0, q1, mp_off, 1); }
+static __attribute__((noinline)) void df_q8_m2(const uint8_t *w, int N, int K, int M, float *y, int q0, int q1, int mp_off) { df_gemm_q8_T(w, N, K, M, y, q0, q1, mp_off, 2); }
+static __attribute__((noinline)) void df_q8_m3(const uint8_t *w, int N, int K, int M, float *y, int q0, int q1, int mp_off) { df_gemm_q8_T(w, N, K, M, y, q0, q1, mp_off, 3); }
+static __attribute__((noinline)) void df_q8_m4(const uint8_t *w, int N, int K, int M, float *y, int q0, int q1, int mp_off) { df_gemm_q8_T(w, N, K, M, y, q0, q1, mp_off, 4); }
 
 static inline void df_gemm_range(const uint8_t *w, int fmt, int N, int K, int M, float *y, int q0, int q1) {
     if (q0 >= q1) return;
-    int mp = (M + 1) / 2;
-    if (fmt == 1) {
-        if (mp == 4)      df_q4_m4(w, N, K, M, y, q0, q1);
-        else if (mp == 2) df_q4_m2(w, N, K, M, y, q0, q1);
-        else if (mp == 1) df_q4_m1(w, N, K, M, y, q0, q1);
-        else              df_q4_m3(w, N, K, M, y, q0, q1);
-    } else if (fmt == 2) {
-        if (mp == 4)      df_g32_m4(w, N, K, M, y, q0, q1);
-        else if (mp == 2) df_g32_m2(w, N, K, M, y, q0, q1);
-        else if (mp == 1) df_g32_m1(w, N, K, M, y, q0, q1);
-        else              df_g32_m3(w, N, K, M, y, q0, q1);
-    } else {
-        if (mp == 4)      df_q8_m4(w, N, K, M, y, q0, q1);
-        else if (mp == 2) df_q8_m2(w, N, K, M, y, q0, q1);
-        else if (mp == 1) df_q8_m1(w, N, K, M, y, q0, q1);
-        else              df_q8_m3(w, N, K, M, y, q0, q1);
+    for (int m_off = 0; m_off < M; m_off += 8) {
+        int mc = (M - m_off < 8) ? (M - m_off) : 8;
+        int mp_off = m_off >> 1;
+        float *ym = y + (size_t)m_off * N;
+        int mp = (mc + 1) / 2;
+        if (fmt == 1) {
+            if (mp == 4)      df_q4_m4(w, N, K, mc, ym, q0, q1, mp_off);
+            else if (mp == 2) df_q4_m2(w, N, K, mc, ym, q0, q1, mp_off);
+            else if (mp == 1) df_q4_m1(w, N, K, mc, ym, q0, q1, mp_off);
+            else              df_q4_m3(w, N, K, mc, ym, q0, q1, mp_off);
+        } else if (fmt == 2) {
+            if (mp == 4)      df_g32_m4(w, N, K, mc, ym, q0, q1, mp_off);
+            else if (mp == 2) df_g32_m2(w, N, K, mc, ym, q0, q1, mp_off);
+            else if (mp == 1) df_g32_m1(w, N, K, mc, ym, q0, q1, mp_off);
+            else              df_g32_m3(w, N, K, mc, ym, q0, q1, mp_off);
+        } else {
+            if (mp == 4)      df_q8_m4(w, N, K, mc, ym, q0, q1, mp_off);
+            else if (mp == 2) df_q8_m2(w, N, K, mc, ym, q0, q1, mp_off);
+            else if (mp == 1) df_q8_m1(w, N, K, mc, ym, q0, q1, mp_off);
+            else              df_q8_m3(w, N, K, mc, ym, q0, q1, mp_off);
+        }
     }
 }
 
@@ -685,11 +690,12 @@ static inline void topk_maybe_insert(float *tv, int32_t *ti, int K, float val, i
     ti[pos] = id;
 }
 
-// Fast Top-K LM Head for DFlash2 over quad range [q_lo, q_hi) (templated MPAIRS = 1, 2, 3, 4!)
+// Fast Top-K LM Head for DFlash2 over quad range [q_lo, q_hi) (templated MPAIRS = 1, 2, 3, 4; tiled for M <= 16!)
 static inline __attribute__((always_inline)) void df_head_topk_q4_g128_range_T(
-    int tid, int q_lo, int q_hi, int M, int K, int topk, const int MPAIRS
+    int tid, int q_lo, int q_hi, int M, int K, int topk, int m_off, const int MPAIRS
 ) {
     int nb = K / 32, n_g128 = K / 128, n_g256 = K / 256;
+    int mp_off = m_off >> 1;
     int n_q = q_hi - q_lo;
     int q0 = q_lo + (int)(n_q * S.w_pref[tid] + 0.5);
     int q1 = q_lo + (int)(n_q * S.w_pref[tid + 1] + 0.5);
@@ -697,7 +703,7 @@ static inline __attribute__((always_inline)) void df_head_topk_q4_g128_range_T(
     const int32_t *hids = DF.head_ids;
 
     for (int m = 0; m < M; m++) {
-        for (int k = 0; k < topk; k++) { DF.w_topv[tid][m][k] = -3.4e38f; DF.w_topi[tid][m][k] = -1; }
+        for (int k = 0; k < topk; k++) { DF.w_topv[tid][m_off + m][k] = -3.4e38f; DF.w_topi[tid][m_off + m][k] = -1; }
     }
     for (int q = q0; q < q1; q++) {
         int r = q * 4;
@@ -724,10 +730,10 @@ static inline __attribute__((always_inline)) void df_head_topk_q4_g128_range_T(
                         __asm__ volatile("" : "+r"(sub)); \
                         const uint8_t *pb = ph + sub * 128 + (POFF); \
                         int be = b_base + sub * 2; \
-                        const int8_t *xe0 = DF.xq_i8mm + ((size_t)0 * nb + be) * 64; \
-                        const int8_t *xe1 = DF.xq_i8mm + ((size_t)1 * nb + be) * 64; \
-                        const int8_t *xe2 = DF.xq_i8mm + ((size_t)2 * nb + be) * 64; \
-                        const int8_t *xe3 = DF.xq_i8mm + ((size_t)3 * nb + be) * 64; \
+                        const int8_t *xe0 = DF.xq_i8mm + ((size_t)(mp_off + 0) * nb + be) * 64; \
+                        const int8_t *xe1 = DF.xq_i8mm + ((size_t)(mp_off + 1) * nb + be) * 64; \
+                        const int8_t *xe2 = DF.xq_i8mm + ((size_t)(mp_off + 2) * nb + be) * 64; \
+                        const int8_t *xe3 = DF.xq_i8mm + ((size_t)(mp_off + 3) * nb + be) * 64; \
                         for (int c = 0; c < 4; c++) { \
                             uint8x16_t rv = vld1q_u8(pb + c * 16); \
                             uint8x16_t ulo = vandq_u8(rv, vmask); \
@@ -748,10 +754,10 @@ static inline __attribute__((always_inline)) void df_head_topk_q4_g128_range_T(
                             } \
                         } \
                     } \
-                    VF0 = vfmaq_f32(VF0, vfmaq_f32(vld1q_f32(DF.xsum_us + ((size_t)0 * n_g128 + g) * 4), vcvtq_f32_s32(a0), vld1q_f32(DF.xs_us + ((size_t)0 * n_g128 + g) * 4)), (VW)); \
-                    if (MPAIRS >= 2) VF1 = vfmaq_f32(VF1, vfmaq_f32(vld1q_f32(DF.xsum_us + ((size_t)1 * n_g128 + g) * 4), vcvtq_f32_s32(a1), vld1q_f32(DF.xs_us + ((size_t)1 * n_g128 + g) * 4)), (VW)); \
-                    if (MPAIRS >= 3) VF2 = vfmaq_f32(VF2, vfmaq_f32(vld1q_f32(DF.xsum_us + ((size_t)2 * n_g128 + g) * 4), vcvtq_f32_s32(a2), vld1q_f32(DF.xs_us + ((size_t)2 * n_g128 + g) * 4)), (VW)); \
-                    if (MPAIRS >= 4) VF3 = vfmaq_f32(VF3, vfmaq_f32(vld1q_f32(DF.xsum_us + ((size_t)3 * n_g128 + g) * 4), vcvtq_f32_s32(a3), vld1q_f32(DF.xs_us + ((size_t)3 * n_g128 + g) * 4)), (VW)); \
+                    VF0 = vfmaq_f32(VF0, vfmaq_f32(vld1q_f32(DF.xsum_us + ((size_t)(mp_off + 0) * n_g128 + g) * 4), vcvtq_f32_s32(a0), vld1q_f32(DF.xs_us + ((size_t)(mp_off + 0) * n_g128 + g) * 4)), (VW)); \
+                    if (MPAIRS >= 2) VF1 = vfmaq_f32(VF1, vfmaq_f32(vld1q_f32(DF.xsum_us + ((size_t)(mp_off + 1) * n_g128 + g) * 4), vcvtq_f32_s32(a1), vld1q_f32(DF.xs_us + ((size_t)(mp_off + 1) * n_g128 + g) * 4)), (VW)); \
+                    if (MPAIRS >= 3) VF2 = vfmaq_f32(VF2, vfmaq_f32(vld1q_f32(DF.xsum_us + ((size_t)(mp_off + 2) * n_g128 + g) * 4), vcvtq_f32_s32(a2), vld1q_f32(DF.xs_us + ((size_t)(mp_off + 2) * n_g128 + g) * 4)), (VW)); \
+                    if (MPAIRS >= 4) VF3 = vfmaq_f32(VF3, vfmaq_f32(vld1q_f32(DF.xsum_us + ((size_t)(mp_off + 3) * n_g128 + g) * 4), vcvtq_f32_s32(a3), vld1q_f32(DF.xs_us + ((size_t)(mp_off + 3) * n_g128 + g) * 4)), (VW)); \
                 } while (0)
                 DFH_PAIR(vf0_0, vf0_1, vf0_2, vf0_3,  0, vw0);
                 DFH_PAIR(vf1_0, vf1_1, vf1_2, vf1_3, 64, vw1);
@@ -766,16 +772,18 @@ static inline __attribute__((always_inline)) void df_head_topk_q4_g128_range_T(
             float v0[4], v1[4]; vst1q_f32(v0, (VF0)); vst1q_f32(v1, (VF1)); \
             int m0 = (MP) * 2, m1 = m0 + 1; \
             if (m0 < M) { \
-                topk_maybe_insert(DF.w_topv[tid][m0], DF.w_topi[tid][m0], topk, v0[0], id0); \
-                topk_maybe_insert(DF.w_topv[tid][m0], DF.w_topi[tid][m0], topk, v0[2], id1); \
-                topk_maybe_insert(DF.w_topv[tid][m0], DF.w_topi[tid][m0], topk, v1[0], id2); \
-                topk_maybe_insert(DF.w_topv[tid][m0], DF.w_topi[tid][m0], topk, v1[2], id3); \
+                int gm0 = m_off + m0; \
+                topk_maybe_insert(DF.w_topv[tid][gm0], DF.w_topi[tid][gm0], topk, v0[0], id0); \
+                topk_maybe_insert(DF.w_topv[tid][gm0], DF.w_topi[tid][gm0], topk, v0[2], id1); \
+                topk_maybe_insert(DF.w_topv[tid][gm0], DF.w_topi[tid][gm0], topk, v1[0], id2); \
+                topk_maybe_insert(DF.w_topv[tid][gm0], DF.w_topi[tid][gm0], topk, v1[2], id3); \
             } \
             if (m1 < M) { \
-                topk_maybe_insert(DF.w_topv[tid][m1], DF.w_topi[tid][m1], topk, v0[1], id0); \
-                topk_maybe_insert(DF.w_topv[tid][m1], DF.w_topi[tid][m1], topk, v0[3], id1); \
-                topk_maybe_insert(DF.w_topv[tid][m1], DF.w_topi[tid][m1], topk, v1[1], id2); \
-                topk_maybe_insert(DF.w_topv[tid][m1], DF.w_topi[tid][m1], topk, v1[3], id3); \
+                int gm1 = m_off + m1; \
+                topk_maybe_insert(DF.w_topv[tid][gm1], DF.w_topi[tid][gm1], topk, v0[1], id0); \
+                topk_maybe_insert(DF.w_topv[tid][gm1], DF.w_topi[tid][gm1], topk, v0[3], id1); \
+                topk_maybe_insert(DF.w_topv[tid][gm1], DF.w_topi[tid][gm1], topk, v1[1], id2); \
+                topk_maybe_insert(DF.w_topv[tid][gm1], DF.w_topi[tid][gm1], topk, v1[3], id3); \
             } \
         } while (0)
         UPD_TK(vf0_0, vf1_0, 0);
@@ -786,17 +794,20 @@ static inline __attribute__((always_inline)) void df_head_topk_q4_g128_range_T(
     }
 }
 
-static __attribute__((noinline)) void df_head_topk_q4_g128_m1(int tid, int q0, int q1, int M, int K, int topk) { df_head_topk_q4_g128_range_T(tid, q0, q1, M, K, topk, 1); }
-static __attribute__((noinline)) void df_head_topk_q4_g128_m2(int tid, int q0, int q1, int M, int K, int topk) { df_head_topk_q4_g128_range_T(tid, q0, q1, M, K, topk, 2); }
-static __attribute__((noinline)) void df_head_topk_q4_g128_m3(int tid, int q0, int q1, int M, int K, int topk) { df_head_topk_q4_g128_range_T(tid, q0, q1, M, K, topk, 3); }
-static __attribute__((noinline)) void df_head_topk_q4_g128_m4(int tid, int q0, int q1, int M, int K, int topk) { df_head_topk_q4_g128_range_T(tid, q0, q1, M, K, topk, 4); }
+static __attribute__((noinline)) void df_head_topk_q4_g128_m1(int tid, int q0, int q1, int M, int K, int topk, int m_off) { df_head_topk_q4_g128_range_T(tid, q0, q1, M, K, topk, m_off, 1); }
+static __attribute__((noinline)) void df_head_topk_q4_g128_m2(int tid, int q0, int q1, int M, int K, int topk, int m_off) { df_head_topk_q4_g128_range_T(tid, q0, q1, M, K, topk, m_off, 2); }
+static __attribute__((noinline)) void df_head_topk_q4_g128_m3(int tid, int q0, int q1, int M, int K, int topk, int m_off) { df_head_topk_q4_g128_range_T(tid, q0, q1, M, K, topk, m_off, 3); }
+static __attribute__((noinline)) void df_head_topk_q4_g128_m4(int tid, int q0, int q1, int M, int K, int topk, int m_off) { df_head_topk_q4_g128_range_T(tid, q0, q1, M, K, topk, m_off, 4); }
 
 static void df_head_topk_q4_g128_range(int tid, int q0, int q1, int M, int K, int topk) {
-    int mp = (M + 1) / 2;
-    if (mp == 1)      df_head_topk_q4_g128_m1(tid, q0, q1, M, K, topk);
-    else if (mp == 2) df_head_topk_q4_g128_m2(tid, q0, q1, M, K, topk);
-    else if (mp == 3) df_head_topk_q4_g128_m3(tid, q0, q1, M, K, topk);
-    else              df_head_topk_q4_g128_m4(tid, q0, q1, M, K, topk);
+    for (int m_off = 0; m_off < M; m_off += 8) {
+        int mc = (M - m_off < 8) ? (M - m_off) : 8;
+        int mp = (mc + 1) / 2;
+        if (mp == 1)      df_head_topk_q4_g128_m1(tid, q0, q1, mc, K, topk, m_off);
+        else if (mp == 2) df_head_topk_q4_g128_m2(tid, q0, q1, mc, K, topk, m_off);
+        else if (mp == 3) df_head_topk_q4_g128_m3(tid, q0, q1, mc, K, topk, m_off);
+        else              df_head_topk_q4_g128_m4(tid, q0, q1, mc, K, topk, m_off);
+    }
 }
 
 static void df_head_topk_q4_g32(int tid, int M, int K, int topk) {
@@ -807,78 +818,91 @@ static void df_head_topk_q4_g32(int tid, int M, int K, int topk) {
     const uint8x16_t vmask = vdupq_n_u8(0x0F);
     const int32_t *hids = DF.head_ids;
 
-    for (int m = 0; m < M; m++) {
-        for (int k = 0; k < topk; k++) { DF.w_topv[tid][m][k] = -3.4e38f; DF.w_topi[tid][m][k] = -1; }
-    }
-    for (int q = q0; q < q1; q++) {
-        int r = q * 4;
-        const uint8_t *wp = DF.head_w + (size_t)q * n_b2 * 160;
-        float32x4_t vf0_0 = vdupq_n_f32(0), vf0_1 = vdupq_n_f32(0), vf0_2 = vdupq_n_f32(0), vf0_3 = vdupq_n_f32(0);
-        float32x4_t vf1_0 = vdupq_n_f32(0), vf1_1 = vdupq_n_f32(0), vf1_2 = vdupq_n_f32(0), vf1_3 = vdupq_n_f32(0);
-        for (int b2 = 0; b2 < n_b2; b2++) {
-            const uint8_t *p = wp + (size_t)b2 * 160;
-            __builtin_prefetch(p + 320, 0, 0);
-            __builtin_prefetch(p + 448, 0, 0);
-            for (int hi = 0; hi < 2; hi++) {
-                __asm__ volatile("" : "+r"(hi));
-                int blk = b2 * 2 + hi;
-                float32x4_t av = vcvt_f32_f16(vld1_f16((const __fp16 *)(p + 128 + hi * 8)));
-                float32x4_t bv = vcvt_f32_f16(vld1_f16((const __fp16 *)(p + 144 + hi * 8)));
-                float32x4_t va0 = vzip1q_f32(av, av), vb0 = vzip1q_f32(bv, bv);
-                float32x4_t va1 = vzip2q_f32(av, av), vb1 = vzip2q_f32(bv, bv);
-                #define DFH32_PAIR(VF0, VF1, VF2, VF3, PB, VA, VB) do { \
-                    int32x4_t a0=vdupq_n_s32(0), a1=vdupq_n_s32(0), a2=vdupq_n_s32(0), a3=vdupq_n_s32(0); \
-                    const int8_t *x0 = DF.xq_i8mm + ((size_t)0 * nb + blk) * 64; \
-                    const int8_t *x1 = DF.xq_i8mm + ((size_t)1 * nb + blk) * 64; \
-                    const int8_t *x2 = DF.xq_i8mm + ((size_t)2 * nb + blk) * 64; \
-                    const int8_t *x3 = DF.xq_i8mm + ((size_t)3 * nb + blk) * 64; \
-                    for (int c = 0; c < 4; c++) { \
-                        uint8x16_t rv = vld1q_u8((PB) + c * 16); \
-                        uint8x16_t uv = hi ? vshrq_n_u8(rv, 4) : vandq_u8(rv, vmask); \
-                        a0 = vusmmlaq_s32(a0, uv, vld1q_s8(x0 + c * 16)); \
-                        a1 = vusmmlaq_s32(a1, uv, vld1q_s8(x1 + c * 16)); \
-                        a2 = vusmmlaq_s32(a2, uv, vld1q_s8(x2 + c * 16)); \
-                        a3 = vusmmlaq_s32(a3, uv, vld1q_s8(x3 + c * 16)); \
-                    } \
-                    VF0 = vfmaq_f32(VF0, vcvtq_f32_s32(a0), vmulq_f32((VA), vld1q_f32(DF.xs_us + ((size_t)0 * nb + blk) * 4))); \
-                    VF0 = vfmaq_f32(VF0, (VB), vld1q_f32(DF.xsum_us + ((size_t)0 * nb + blk) * 4)); \
-                    VF1 = vfmaq_f32(VF1, vcvtq_f32_s32(a1), vmulq_f32((VA), vld1q_f32(DF.xs_us + ((size_t)1 * nb + blk) * 4))); \
-                    VF1 = vfmaq_f32(VF1, (VB), vld1q_f32(DF.xsum_us + ((size_t)1 * nb + blk) * 4)); \
-                    VF2 = vfmaq_f32(VF2, vcvtq_f32_s32(a2), vmulq_f32((VA), vld1q_f32(DF.xs_us + ((size_t)2 * nb + blk) * 4))); \
-                    VF2 = vfmaq_f32(VF2, (VB), vld1q_f32(DF.xsum_us + ((size_t)2 * nb + blk) * 4)); \
-                    VF3 = vfmaq_f32(VF3, vcvtq_f32_s32(a3), vmulq_f32((VA), vld1q_f32(DF.xs_us + ((size_t)3 * nb + blk) * 4))); \
-                    VF3 = vfmaq_f32(VF3, (VB), vld1q_f32(DF.xsum_us + ((size_t)3 * nb + blk) * 4)); \
-                } while (0)
-                DFH32_PAIR(vf0_0, vf0_1, vf0_2, vf0_3, p +  0, va0, vb0);
-                DFH32_PAIR(vf1_0, vf1_1, vf1_2, vf1_3, p + 64, va1, vb1);
-                #undef DFH32_PAIR
-            }
+    for (int m_off = 0; m_off < M; m_off += 8) {
+        int mc = (M - m_off < 8) ? (M - m_off) : 8;
+        int mp_cnt = (mc + 1) / 2;
+        int mp_off = m_off >> 1;
+        for (int m = 0; m < mc; m++) {
+            for (int k = 0; k < topk; k++) { DF.w_topv[tid][m_off + m][k] = -3.4e38f; DF.w_topi[tid][m_off + m][k] = -1; }
         }
-        int32_t id0 = hids ? hids[r + 0] : (r + 0);
-        int32_t id1 = hids ? hids[r + 1] : (r + 1);
-        int32_t id2 = hids ? hids[r + 2] : (r + 2);
-        int32_t id3 = hids ? hids[r + 3] : (r + 3);
-        #define UPD_TK32(VF0, VF1, MP) do { \
-            float v0[4], v1[4]; vst1q_f32(v0, (VF0)); vst1q_f32(v1, (VF1)); \
-            int m0 = (MP) * 2, m1 = m0 + 1; \
-            if (m0 < M) { \
-                topk_maybe_insert(DF.w_topv[tid][m0], DF.w_topi[tid][m0], topk, v0[0], id0); \
-                topk_maybe_insert(DF.w_topv[tid][m0], DF.w_topi[tid][m0], topk, v0[2], id1); \
-                topk_maybe_insert(DF.w_topv[tid][m0], DF.w_topi[tid][m0], topk, v1[0], id2); \
-                topk_maybe_insert(DF.w_topv[tid][m0], DF.w_topi[tid][m0], topk, v1[2], id3); \
-            } \
-            if (m1 < M) { \
-                topk_maybe_insert(DF.w_topv[tid][m1], DF.w_topi[tid][m1], topk, v0[1], id0); \
-                topk_maybe_insert(DF.w_topv[tid][m1], DF.w_topi[tid][m1], topk, v0[3], id1); \
-                topk_maybe_insert(DF.w_topv[tid][m1], DF.w_topi[tid][m1], topk, v1[1], id2); \
-                topk_maybe_insert(DF.w_topv[tid][m1], DF.w_topi[tid][m1], topk, v1[3], id3); \
-            } \
-        } while (0)
-        UPD_TK32(vf0_0, vf1_0, 0);
-        UPD_TK32(vf0_1, vf1_1, 1);
-        UPD_TK32(vf0_2, vf1_2, 2);
-        UPD_TK32(vf0_3, vf1_3, 3);
-        #undef UPD_TK32
+        for (int q = q0; q < q1; q++) {
+            int r = q * 4;
+            const uint8_t *wp = DF.head_w + (size_t)q * n_b2 * 160;
+            float32x4_t vf0_0 = vdupq_n_f32(0), vf0_1 = vdupq_n_f32(0), vf0_2 = vdupq_n_f32(0), vf0_3 = vdupq_n_f32(0);
+            float32x4_t vf1_0 = vdupq_n_f32(0), vf1_1 = vdupq_n_f32(0), vf1_2 = vdupq_n_f32(0), vf1_3 = vdupq_n_f32(0);
+            for (int b2 = 0; b2 < n_b2; b2++) {
+                const uint8_t *p = wp + (size_t)b2 * 160;
+                __builtin_prefetch(p + 320, 0, 0);
+                __builtin_prefetch(p + 448, 0, 0);
+                for (int hi = 0; hi < 2; hi++) {
+                    __asm__ volatile("" : "+r"(hi));
+                    int blk = b2 * 2 + hi;
+                    float32x4_t av = vcvt_f32_f16(vld1_f16((const __fp16 *)(p + 128 + hi * 8)));
+                    float32x4_t bv = vcvt_f32_f16(vld1_f16((const __fp16 *)(p + 144 + hi * 8)));
+                    float32x4_t va0 = vzip1q_f32(av, av), vb0 = vzip1q_f32(bv, bv);
+                    float32x4_t va1 = vzip2q_f32(av, av), vb1 = vzip2q_f32(bv, bv);
+                    #define DFH32_PAIR(VF0, VF1, VF2, VF3, PB, VA, VB) do { \
+                        int32x4_t a0=vdupq_n_s32(0), a1=vdupq_n_s32(0), a2=vdupq_n_s32(0), a3=vdupq_n_s32(0); \
+                        const int8_t *x0 = DF.xq_i8mm + ((size_t)(mp_off + 0) * nb + blk) * 64; \
+                        const int8_t *x1 = (mp_cnt >= 2) ? (DF.xq_i8mm + ((size_t)(mp_off + 1) * nb + blk) * 64) : x0; \
+                        const int8_t *x2 = (mp_cnt >= 3) ? (DF.xq_i8mm + ((size_t)(mp_off + 2) * nb + blk) * 64) : x0; \
+                        const int8_t *x3 = (mp_cnt >= 4) ? (DF.xq_i8mm + ((size_t)(mp_off + 3) * nb + blk) * 64) : x0; \
+                        for (int c = 0; c < 4; c++) { \
+                            uint8x16_t rv = vld1q_u8((PB) + c * 16); \
+                            uint8x16_t uv = hi ? vshrq_n_u8(rv, 4) : vandq_u8(rv, vmask); \
+                            a0 = vusmmlaq_s32(a0, uv, vld1q_s8(x0 + c * 16)); \
+                            if (mp_cnt >= 2) a1 = vusmmlaq_s32(a1, uv, vld1q_s8(x1 + c * 16)); \
+                            if (mp_cnt >= 3) a2 = vusmmlaq_s32(a2, uv, vld1q_s8(x2 + c * 16)); \
+                            if (mp_cnt >= 4) a3 = vusmmlaq_s32(a3, uv, vld1q_s8(x3 + c * 16)); \
+                        } \
+                        VF0 = vfmaq_f32(VF0, vcvtq_f32_s32(a0), vmulq_f32((VA), vld1q_f32(DF.xs_us + ((size_t)(mp_off + 0) * nb + blk) * 4))); \
+                        VF0 = vfmaq_f32(VF0, (VB), vld1q_f32(DF.xsum_us + ((size_t)(mp_off + 0) * nb + blk) * 4)); \
+                        if (mp_cnt >= 2) { \
+                            VF1 = vfmaq_f32(VF1, vcvtq_f32_s32(a1), vmulq_f32((VA), vld1q_f32(DF.xs_us + ((size_t)(mp_off + 1) * nb + blk) * 4))); \
+                            VF1 = vfmaq_f32(VF1, (VB), vld1q_f32(DF.xsum_us + ((size_t)(mp_off + 1) * nb + blk) * 4)); \
+                        } \
+                        if (mp_cnt >= 3) { \
+                            VF2 = vfmaq_f32(VF2, vcvtq_f32_s32(a2), vmulq_f32((VA), vld1q_f32(DF.xs_us + ((size_t)(mp_off + 2) * nb + blk) * 4))); \
+                            VF2 = vfmaq_f32(VF2, (VB), vld1q_f32(DF.xsum_us + ((size_t)(mp_off + 2) * nb + blk) * 4)); \
+                        } \
+                        if (mp_cnt >= 4) { \
+                            VF3 = vfmaq_f32(VF3, vcvtq_f32_s32(a3), vmulq_f32((VA), vld1q_f32(DF.xs_us + ((size_t)(mp_off + 3) * nb + blk) * 4))); \
+                            VF3 = vfmaq_f32(VF3, (VB), vld1q_f32(DF.xsum_us + ((size_t)(mp_off + 3) * nb + blk) * 4)); \
+                        } \
+                    } while (0)
+                    DFH32_PAIR(vf0_0, vf0_1, vf0_2, vf0_3, p +  0, va0, vb0);
+                    DFH32_PAIR(vf1_0, vf1_1, vf1_2, vf1_3, p + 64, va1, vb1);
+                    #undef DFH32_PAIR
+                }
+            }
+            int32_t id0 = hids ? hids[r + 0] : (r + 0);
+            int32_t id1 = hids ? hids[r + 1] : (r + 1);
+            int32_t id2 = hids ? hids[r + 2] : (r + 2);
+            int32_t id3 = hids ? hids[r + 3] : (r + 3);
+            #define UPD_TK32(VF0, VF1, MP) do { \
+                float v0[4], v1[4]; vst1q_f32(v0, (VF0)); vst1q_f32(v1, (VF1)); \
+                int m0 = (MP) * 2, m1 = m0 + 1; \
+                if (m0 < mc) { \
+                    int gm0 = m_off + m0; \
+                    topk_maybe_insert(DF.w_topv[tid][gm0], DF.w_topi[tid][gm0], topk, v0[0], id0); \
+                    topk_maybe_insert(DF.w_topv[tid][gm0], DF.w_topi[tid][gm0], topk, v0[2], id1); \
+                    topk_maybe_insert(DF.w_topv[tid][gm0], DF.w_topi[tid][gm0], topk, v1[0], id2); \
+                    topk_maybe_insert(DF.w_topv[tid][gm0], DF.w_topi[tid][gm0], topk, v1[2], id3); \
+                } \
+                if (m1 < mc) { \
+                    int gm1 = m_off + m1; \
+                    topk_maybe_insert(DF.w_topv[tid][gm1], DF.w_topi[tid][gm1], topk, v0[1], id0); \
+                    topk_maybe_insert(DF.w_topv[tid][gm1], DF.w_topi[tid][gm1], topk, v0[3], id1); \
+                    topk_maybe_insert(DF.w_topv[tid][gm1], DF.w_topi[tid][gm1], topk, v1[1], id2); \
+                    topk_maybe_insert(DF.w_topv[tid][gm1], DF.w_topi[tid][gm1], topk, v1[3], id3); \
+                } \
+            } while (0)
+            UPD_TK32(vf0_0, vf1_0, 0);
+            if (mp_cnt >= 2) UPD_TK32(vf0_1, vf1_1, 1);
+            if (mp_cnt >= 3) UPD_TK32(vf0_2, vf1_2, 2);
+            if (mp_cnt >= 4) UPD_TK32(vf0_3, vf1_3, 3);
+            #undef UPD_TK32
+        }
     }
 }
 
@@ -889,70 +913,77 @@ static void df_head_topk_q8(int tid, int M, int K, int topk) {
     int q1 = (int)(n_q * S.w_pref[tid + 1] + 0.5);
     const int32_t *hids = DF.head_ids;
 
-    for (int m = 0; m < M; m++) {
-        for (int k = 0; k < topk; k++) { DF.w_topv[tid][m][k] = -3.4e38f; DF.w_topi[tid][m][k] = -1; }
-    }
-    for (int q = q0; q < q1; q++) {
-        int r = q * 4;
-        const uint8_t *wp = DF.head_w + (size_t)q * n_b2 * 272;
-        float32x4_t vf0_0 = vdupq_n_f32(0), vf0_1 = vdupq_n_f32(0), vf0_2 = vdupq_n_f32(0), vf0_3 = vdupq_n_f32(0);
-        float32x4_t vf1_0 = vdupq_n_f32(0), vf1_1 = vdupq_n_f32(0), vf1_2 = vdupq_n_f32(0), vf1_3 = vdupq_n_f32(0);
-        for (int b2 = 0; b2 < n_b2; b2++) {
-            const uint8_t *p = wp + (size_t)b2 * 272;
-            __builtin_prefetch(p + 544, 0, 0);
-            int ba = b2 * 2, bb = ba + 1;
-            float16x8_t vs16 = vld1q_f16((const __fp16 *)(p + 256));
-            float32x4_t sa = vcvt_f32_f16(vget_low_f16(vs16));
-            float32x4_t sb = vcvt_f32_f16(vget_high_f16(vs16));
-            float32x4_t sa0 = vcombine_f32(vget_low_f32(sa),  vget_low_f32(sa));
-            float32x4_t sa1 = vcombine_f32(vget_high_f32(sa), vget_high_f32(sa));
-            float32x4_t sb0 = vcombine_f32(vget_low_f32(sb),  vget_low_f32(sb));
-            float32x4_t sb1 = vcombine_f32(vget_high_f32(sb), vget_high_f32(sb));
-            #define DFHQ8_BLK(BI, PW0, PW1, S0, S1) do { \
-                const int8_t *w0 = (const int8_t *)(PW0), *w1 = (const int8_t *)(PW1); \
-                int8x16_t u0=vld1q_s8(w0+0), u1=vld1q_s8(w0+16), u2=vld1q_s8(w0+32), u3=vld1q_s8(w0+48); \
-                int8x16_t v0=vld1q_s8(w1+0), v1=vld1q_s8(w1+16), v2=vld1q_s8(w1+32), v3=vld1q_s8(w1+48); \
-                for (int mp = 0; mp < 4; mp++) { \
-                    const int8_t *x = DF.xq_i8mm + ((size_t)mp * nb + (BI)) * 64; \
-                    int8x16_t x0=vld1q_s8(x+0), x1=vld1q_s8(x+16), x2=vld1q_s8(x+32), x3=vld1q_s8(x+48); \
-                    int32x4_t a0 = vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vdupq_n_s32(0), x0, u0), x1, u1), x2, u2), x3, u3); \
-                    int32x4_t a1 = vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vdupq_n_s32(0), x0, v0), x1, v1), x2, v2), x3, v3); \
-                    float32x4_t xs = vld1q_f32(DF.xs_vec + ((size_t)mp * nb + (BI)) * 4); \
-                    if (mp == 0) { vf0_0 = vfmaq_f32(vf0_0, vcvtq_f32_s32(a0), vmulq_f32(xs, (S0))); vf1_0 = vfmaq_f32(vf1_0, vcvtq_f32_s32(a1), vmulq_f32(xs, (S1))); } \
-                    else if (mp == 1) { vf0_1 = vfmaq_f32(vf0_1, vcvtq_f32_s32(a0), vmulq_f32(xs, (S0))); vf1_1 = vfmaq_f32(vf1_1, vcvtq_f32_s32(a1), vmulq_f32(xs, (S1))); } \
-                    else if (mp == 2) { vf0_2 = vfmaq_f32(vf0_2, vcvtq_f32_s32(a0), vmulq_f32(xs, (S0))); vf1_2 = vfmaq_f32(vf1_2, vcvtq_f32_s32(a1), vmulq_f32(xs, (S1))); } \
-                    else              { vf0_3 = vfmaq_f32(vf0_3, vcvtq_f32_s32(a0), vmulq_f32(xs, (S0))); vf1_3 = vfmaq_f32(vf1_3, vcvtq_f32_s32(a1), vmulq_f32(xs, (S1))); } \
+    for (int m_off = 0; m_off < M; m_off += 8) {
+        int mc = (M - m_off < 8) ? (M - m_off) : 8;
+        int mp_cnt = (mc + 1) / 2;
+        int mp_off = m_off >> 1;
+        for (int m = 0; m < mc; m++) {
+            for (int k = 0; k < topk; k++) { DF.w_topv[tid][m_off + m][k] = -3.4e38f; DF.w_topi[tid][m_off + m][k] = -1; }
+        }
+        for (int q = q0; q < q1; q++) {
+            int r = q * 4;
+            const uint8_t *wp = DF.head_w + (size_t)q * n_b2 * 272;
+            float32x4_t vf0_0 = vdupq_n_f32(0), vf0_1 = vdupq_n_f32(0), vf0_2 = vdupq_n_f32(0), vf0_3 = vdupq_n_f32(0);
+            float32x4_t vf1_0 = vdupq_n_f32(0), vf1_1 = vdupq_n_f32(0), vf1_2 = vdupq_n_f32(0), vf1_3 = vdupq_n_f32(0);
+            for (int b2 = 0; b2 < n_b2; b2++) {
+                const uint8_t *p = wp + (size_t)b2 * 272;
+                __builtin_prefetch(p + 544, 0, 0);
+                int ba = b2 * 2, bb = ba + 1;
+                float16x8_t vs16 = vld1q_f16((const __fp16 *)(p + 256));
+                float32x4_t sa = vcvt_f32_f16(vget_low_f16(vs16));
+                float32x4_t sb = vcvt_f32_f16(vget_high_f16(vs16));
+                float32x4_t sa0 = vcombine_f32(vget_low_f32(sa),  vget_low_f32(sa));
+                float32x4_t sa1 = vcombine_f32(vget_high_f32(sa), vget_high_f32(sa));
+                float32x4_t sb0 = vcombine_f32(vget_low_f32(sb),  vget_low_f32(sb));
+                float32x4_t sb1 = vcombine_f32(vget_high_f32(sb), vget_high_f32(sb));
+                #define DFHQ8_BLK(BI, PW0, PW1, S0, S1) do { \
+                    const int8_t *w0 = (const int8_t *)(PW0), *w1 = (const int8_t *)(PW1); \
+                    int8x16_t u0=vld1q_s8(w0+0), u1=vld1q_s8(w0+16), u2=vld1q_s8(w0+32), u3=vld1q_s8(w0+48); \
+                    int8x16_t v0=vld1q_s8(w1+0), v1=vld1q_s8(w1+16), v2=vld1q_s8(w1+32), v3=vld1q_s8(w1+48); \
+                    for (int mp = 0; mp < mp_cnt; mp++) { \
+                        const int8_t *x = DF.xq_i8mm + ((size_t)(mp_off + mp) * nb + (BI)) * 64; \
+                        int8x16_t x0=vld1q_s8(x+0), x1=vld1q_s8(x+16), x2=vld1q_s8(x+32), x3=vld1q_s8(x+48); \
+                        int32x4_t a0 = vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vdupq_n_s32(0), x0, u0), x1, u1), x2, u2), x3, u3); \
+                        int32x4_t a1 = vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vmmlaq_s32(vdupq_n_s32(0), x0, v0), x1, v1), x2, v2), x3, v3); \
+                        float32x4_t xs = vld1q_f32(DF.xs_vec + ((size_t)(mp_off + mp) * nb + (BI)) * 4); \
+                        if (mp == 0) { vf0_0 = vfmaq_f32(vf0_0, vcvtq_f32_s32(a0), vmulq_f32(xs, (S0))); vf1_0 = vfmaq_f32(vf1_0, vcvtq_f32_s32(a1), vmulq_f32(xs, (S1))); } \
+                        else if (mp == 1) { vf0_1 = vfmaq_f32(vf0_1, vcvtq_f32_s32(a0), vmulq_f32(xs, (S0))); vf1_1 = vfmaq_f32(vf1_1, vcvtq_f32_s32(a1), vmulq_f32(xs, (S1))); } \
+                        else if (mp == 2) { vf0_2 = vfmaq_f32(vf0_2, vcvtq_f32_s32(a0), vmulq_f32(xs, (S0))); vf1_2 = vfmaq_f32(vf1_2, vcvtq_f32_s32(a1), vmulq_f32(xs, (S1))); } \
+                        else              { vf0_3 = vfmaq_f32(vf0_3, vcvtq_f32_s32(a0), vmulq_f32(xs, (S0))); vf1_3 = vfmaq_f32(vf1_3, vcvtq_f32_s32(a1), vmulq_f32(xs, (S1))); } \
+                    } \
+                } while (0)
+                DFHQ8_BLK(ba, p +   0, p +  64, sa0, sa1);
+                DFHQ8_BLK(bb, p + 128, p + 192, sb0, sb1);
+                #undef DFHQ8_BLK
+            }
+            int32_t id0 = hids ? hids[r + 0] : (r + 0);
+            int32_t id1 = hids ? hids[r + 1] : (r + 1);
+            int32_t id2 = hids ? hids[r + 2] : (r + 2);
+            int32_t id3 = hids ? hids[r + 3] : (r + 3);
+            #define UPD_TK8(VF0, VF1, MP) do { \
+                float v0[4], v1[4]; vst1q_f32(v0, (VF0)); vst1q_f32(v1, (VF1)); \
+                int m0 = (MP) * 2, m1 = m0 + 1; \
+                if (m0 < mc) { \
+                    int gm0 = m_off + m0; \
+                    topk_maybe_insert(DF.w_topv[tid][gm0], DF.w_topi[tid][gm0], topk, v0[0], id0); \
+                    topk_maybe_insert(DF.w_topv[tid][gm0], DF.w_topi[tid][gm0], topk, v0[1], id1); \
+                    topk_maybe_insert(DF.w_topv[tid][gm0], DF.w_topi[tid][gm0], topk, v1[0], id2); \
+                    topk_maybe_insert(DF.w_topv[tid][gm0], DF.w_topi[tid][gm0], topk, v1[1], id3); \
+                } \
+                if (m1 < mc) { \
+                    int gm1 = m_off + m1; \
+                    topk_maybe_insert(DF.w_topv[tid][gm1], DF.w_topi[tid][gm1], topk, v0[2], id0); \
+                    topk_maybe_insert(DF.w_topv[tid][gm1], DF.w_topi[tid][gm1], topk, v0[3], id1); \
+                    topk_maybe_insert(DF.w_topv[tid][gm1], DF.w_topi[tid][gm1], topk, v1[2], id2); \
+                    topk_maybe_insert(DF.w_topv[tid][gm1], DF.w_topi[tid][gm1], topk, v1[3], id3); \
                 } \
             } while (0)
-            DFHQ8_BLK(ba, p +   0, p +  64, sa0, sa1);
-            DFHQ8_BLK(bb, p + 128, p + 192, sb0, sb1);
-            #undef DFHQ8_BLK
+            UPD_TK8(vf0_0, vf1_0, 0);
+            if (mp_cnt >= 2) UPD_TK8(vf0_1, vf1_1, 1);
+            if (mp_cnt >= 3) UPD_TK8(vf0_2, vf1_2, 2);
+            if (mp_cnt >= 4) UPD_TK8(vf0_3, vf1_3, 3);
+            #undef UPD_TK8
         }
-        int32_t id0 = hids ? hids[r + 0] : (r + 0);
-        int32_t id1 = hids ? hids[r + 1] : (r + 1);
-        int32_t id2 = hids ? hids[r + 2] : (r + 2);
-        int32_t id3 = hids ? hids[r + 3] : (r + 3);
-        #define UPD_TK8(VF0, VF1, MP) do { \
-            float v0[4], v1[4]; vst1q_f32(v0, (VF0)); vst1q_f32(v1, (VF1)); \
-            int m0 = (MP) * 2, m1 = m0 + 1; \
-            if (m0 < M) { \
-                topk_maybe_insert(DF.w_topv[tid][m0], DF.w_topi[tid][m0], topk, v0[0], id0); \
-                topk_maybe_insert(DF.w_topv[tid][m0], DF.w_topi[tid][m0], topk, v0[1], id1); \
-                topk_maybe_insert(DF.w_topv[tid][m0], DF.w_topi[tid][m0], topk, v1[0], id2); \
-                topk_maybe_insert(DF.w_topv[tid][m0], DF.w_topi[tid][m0], topk, v1[1], id3); \
-            } \
-            if (m1 < M) { \
-                topk_maybe_insert(DF.w_topv[tid][m1], DF.w_topi[tid][m1], topk, v0[2], id0); \
-                topk_maybe_insert(DF.w_topv[tid][m1], DF.w_topi[tid][m1], topk, v0[3], id1); \
-                topk_maybe_insert(DF.w_topv[tid][m1], DF.w_topi[tid][m1], topk, v1[2], id2); \
-                topk_maybe_insert(DF.w_topv[tid][m1], DF.w_topi[tid][m1], topk, v1[3], id3); \
-            } \
-        } while (0)
-        UPD_TK8(vf0_0, vf1_0, 0);
-        UPD_TK8(vf0_1, vf1_1, 1);
-        UPD_TK8(vf0_2, vf1_2, 2);
-        UPD_TK8(vf0_3, vf1_3, 3);
-        #undef UPD_TK8
     }
 }
 
@@ -1466,11 +1497,12 @@ static void worker_run_dflash2(WorkerState *w) {
     if (DF.job_mode == 0) return;
 
     // -----------------------------------------------------------------
-    // STAGE 2: 5-Layer Parallel Block-Diffusion Forward Pass (M = B = 8)
+    // STAGE 2: 5-Layer Parallel Block-Diffusion Forward Pass (M = B_run <= 16)
     // -----------------------------------------------------------------
+    int B_run = (DF.in_B_run > 0 && DF.in_B_run <= B) ? DF.in_B_run : B;
     if (DF.is_dspark) {
         // S5: Parallel Stage-2 embed dequant + L0 input_layernorm in ONE pass (deletes 1 barrier!)
-        for (int b = tid; b < B; b += nt) {
+        for (int b = tid; b < B_run; b += nt) {
             float *xb = DF.x_buf + (size_t)b * H;
             if (b == 0) {
                 df_dequant_q8_row(DF.emb_wq, DF.emb_ws, DF.in_anchor_tok, H, DF.emb_scale, xb);
@@ -1490,7 +1522,7 @@ static void worker_run_dflash2(WorkerState *w) {
     } else {
         if (tid == 0) {
             df_dequant_q8_row(DF.emb_wq, DF.emb_ws, DF.in_anchor_tok, H, DF.emb_scale, DF.x_buf);
-            for (int b = 1; b < B; b++) {
+            for (int b = 1; b < B_run; b++) {
                 int32_t ctok = DF.carry_toks[b - 1];
                 if (DF.carry_alpha > 1e-4f && ctok >= 0 && ctok < 262144) {
                     df_dequant_q8_row(DF.emb_wq, DF.emb_ws, ctok, H, DF.emb_scale, DF.x_buf + (size_t)b * H);
@@ -1513,38 +1545,38 @@ static void worker_run_dflash2(WorkerState *w) {
     for (int l = 0; l < DF.nl; l++) {
         // 1. input_layernorm (already fused into previous layer's residual add / Stage-2 entry when DF.is_dspark!)
         if (!DF.is_dspark) {
-            for (int b = tid; b < B; b += nt) {
+            for (int b = tid; b < B_run; b += nt) {
                 df_rms_norm_row(DF.x_buf + (size_t)b * H, DF.L[l].attn_norm, H, DF.eps, DF.h_buf + (size_t)b * H);
             }
             df_barrier(&ls);
         }
 
-        // 2. attn_conv.prepare (DFlash2 only) + 3. Fused QKV [B, 1536] -> [B, 2560]
+        // 2. attn_conv.prepare (DFlash2 only) + 3. Fused QKV [B_run, H] -> [B_run, qkv_dim]
         if (DF.is_dspark) {
-            df_quant_x_parallel(DF.h_buf, B, H, bfmt, tid, nt);
+            df_quant_x_parallel(DF.h_buf, B_run, H, bfmt, tid, nt);
             df_barrier(&ls);
         } else {
-            df_quant_x_parallel(DF.h_buf, B, H, bfmt, tid, nt);
+            df_quant_x_parallel(DF.h_buf, B_run, H, bfmt, tid, nt);
             df_barrier(&ls);
-            df_gemm_run(DF.L[l].attn_conv_w, bfmt, 4 * (H / G), H, B, DF.conv_k, tid);
+            df_gemm_run(DF.L[l].attn_conv_w, bfmt, 4 * (H / G), H, B_run, DF.conv_k, tid);
             df_barrier(&ls);
             if (bfmt == 1) {
-                df_conv_prep_quant_q4_g128(DF.h_buf, DF.conv_k, DF.L[l].attn_conv_base, B, H, G, tid, nt);
+                df_conv_prep_quant_q4_g128(DF.h_buf, DF.conv_k, DF.L[l].attn_conv_base, B_run, H, G, tid, nt);
                 df_barrier(&ls);
             } else {
-                df_grouped_conv(DF.h_buf, DF.conv_k, DF.L[l].attn_conv_base, 0, B, H, G, DF.h2_buf, tid, nt);
+                df_grouped_conv(DF.h_buf, DF.conv_k, DF.L[l].attn_conv_base, 0, B_run, H, G, DF.h2_buf, tid, nt);
                 df_barrier(&ls);
-                df_quant_x_parallel(DF.h2_buf, B, H, bfmt, tid, nt);
+                df_quant_x_parallel(DF.h2_buf, B_run, H, bfmt, tid, nt);
                 df_barrier(&ls);
             }
         }
-        df_gemm_run(DF.L[l].qkv_w, bfmt, qkv_dim, H, B, DF.qkv_buf, tid);
+        df_gemm_run(DF.L[l].qkv_w, bfmt, qkv_dim, H, B_run, DF.qkv_buf, tid);
         df_barrier(&ls);
 
-        // 4. Q norm+RoPE in-place + K norm+RoPE + V store into FP16 cache tail [ctx_len .. ctx_len + B)
+        // 4. Q norm+RoPE in-place + K norm+RoPE + V store into FP16 cache tail [ctx_len .. ctx_len + B_run)
         {
             float k_tmp[DF_MAX_H] __attribute__((aligned(16)));
-            for (int b = tid; b < B; b += nt) {
+            for (int b = tid; b < B_run; b += nt) {
                 int p = anchor_pos + b;
                 float *row = DF.qkv_buf + (size_t)b * qkv_dim;
                 float *qr = row;
@@ -1573,9 +1605,9 @@ static void worker_run_dflash2(WorkerState *w) {
         df_barrier(&ls);
 
         // 5. GQA-Grouped Attention over [lo .. t_end): 3 query heads per KV head share ONE K[t] and V[t] load (3x less KV BW!)
-        int T_tot = ctx_len + B;
+        int T_tot = ctx_len + B_run;
         int swa_w = DF.is_swa[l] ? DF.W_swa : 0;
-        int n_jobs = NKV * B;
+        int n_jobs = NKV * B_run;
         for (int idx = tid; idx < n_jobs; idx += nt) {
             int b = idx / NKV;
             int kh = idx % NKV;
@@ -1708,52 +1740,52 @@ static void worker_run_dflash2(WorkerState *w) {
         df_barrier(&ls);
 
         // 6. o_proj -> h_buf -> residual add (+ attn_conv.finish for DFlash2)
-        df_quant_x_parallel(DF.attn_buf, B, q_dim, bfmt, tid, nt);
+        df_quant_x_parallel(DF.attn_buf, B_run, q_dim, bfmt, tid, nt);
         df_barrier(&ls);
-        df_gemm_run(DF.L[l].o_w, bfmt, H, q_dim, B, DF.h_buf, tid);
+        df_gemm_run(DF.L[l].o_w, bfmt, H, q_dim, B_run, DF.h_buf, tid);
         df_barrier(&ls);
         if (DF.is_dspark) {
             // S5: Fused residual add + post_attention_layernorm in ONE pass (deletes 1 barrier + 1 full L2 scan per layer!)
-            for (int b = tid; b < B; b += nt) {
+            for (int b = tid; b < B_run; b += nt) {
                 df_res_add_rms_norm_row(DF.x_buf + (size_t)b * H, DF.h_buf + (size_t)b * H, DF.L[l].ffn_norm, H, DF.eps, DF.h_buf + (size_t)b * H);
             }
             df_barrier(&ls);
-            df_quant_x_parallel(DF.h_buf, B, H, bfmt, tid, nt);
+            df_quant_x_parallel(DF.h_buf, B_run, H, bfmt, tid, nt);
             df_barrier(&ls);
         } else {
-            df_grouped_conv_add(DF.h_buf, DF.conv_k, DF.L[l].attn_conv_base, 1, B, H, G, DF.x_buf, tid, nt);
+            df_grouped_conv_add(DF.h_buf, DF.conv_k, DF.L[l].attn_conv_base, 1, B_run, H, G, DF.x_buf, tid, nt);
             df_barrier(&ls);
 
             // 7. post_attention_layernorm -> ffn_conv.prepare
-            for (int b = tid; b < B; b += nt) {
+            for (int b = tid; b < B_run; b += nt) {
                 df_rms_norm_row(DF.x_buf + (size_t)b * H, DF.L[l].ffn_norm, H, DF.eps, DF.h_buf + (size_t)b * H);
             }
             df_barrier(&ls);
-            df_quant_x_parallel(DF.h_buf, B, H, bfmt, tid, nt);
+            df_quant_x_parallel(DF.h_buf, B_run, H, bfmt, tid, nt);
             df_barrier(&ls);
-            df_gemm_run(DF.L[l].ffn_conv_w, bfmt, 4 * (H / G), H, B, DF.conv_k, tid);
+            df_gemm_run(DF.L[l].ffn_conv_w, bfmt, 4 * (H / G), H, B_run, DF.conv_k, tid);
             df_barrier(&ls);
             if (bfmt == 1) {
-                df_conv_prep_quant_q4_g128(DF.h_buf, DF.conv_k, DF.L[l].ffn_conv_base, B, H, G, tid, nt);
+                df_conv_prep_quant_q4_g128(DF.h_buf, DF.conv_k, DF.L[l].ffn_conv_base, B_run, H, G, tid, nt);
                 df_barrier(&ls);
             } else {
-                df_grouped_conv(DF.h_buf, DF.conv_k, DF.L[l].ffn_conv_base, 0, B, H, G, DF.h2_buf, tid, nt);
+                df_grouped_conv(DF.h_buf, DF.conv_k, DF.L[l].ffn_conv_base, 0, B_run, H, G, DF.h2_buf, tid, nt);
                 df_barrier(&ls);
-                df_quant_x_parallel(DF.h2_buf, B, H, bfmt, tid, nt);
+                df_quant_x_parallel(DF.h2_buf, B_run, H, bfmt, tid, nt);
                 df_barrier(&ls);
             }
         }
 
         // 8. Fused Gate+Up -> Fused NEON SiLU(gate)*up + quant -> Down -> residual
-        df_gemm_run(DF.L[l].gu_w, bfmt, 2 * FF, H, B, DF.gu_buf, tid);
+        df_gemm_run(DF.L[l].gu_w, bfmt, 2 * FF, H, B_run, DF.gu_buf, tid);
         df_barrier(&ls);
 
         if (bfmt == 1) {
-            df_silu_quant_q4_g128(DF.gu_buf, B, FF, tid, nt);
+            df_silu_quant_q4_g128(DF.gu_buf, B_run, FF, tid, nt);
             df_barrier(&ls);
         } else {
             const float32x4_t vone = vdupq_n_f32(1.0f);
-            for (int b = tid; b < B; b += nt) {
+            for (int b = tid; b < B_run; b += nt) {
                 const float *g = DF.gu_buf + (size_t)b * (2 * FF);
                 const float *u = g + FF;
                 float *a = DF.act_buf + (size_t)b * FF;
@@ -1763,21 +1795,21 @@ static void worker_run_dflash2(WorkerState *w) {
                 }
             }
             df_barrier(&ls);
-            df_quant_x_parallel(DF.act_buf, B, FF, bfmt, tid, nt);
+            df_quant_x_parallel(DF.act_buf, B_run, FF, bfmt, tid, nt);
             df_barrier(&ls);
         }
-        df_gemm_run(DF.L[l].dn_w, bfmt, H, FF, B, DF.h_buf, tid);
+        df_gemm_run(DF.L[l].dn_w, bfmt, H, FF, B_run, DF.h_buf, tid);
         df_barrier(&ls);
 
         if (DF.is_dspark) {
             // S5: Fused FFN residual add + next layer's input_layernorm (or final output_norm on last layer!)
             if (l + 1 < DF.nl) {
-                for (int b = tid; b < B; b += nt) {
+                for (int b = tid; b < B_run; b += nt) {
                     df_res_add_rms_norm_row(DF.x_buf + (size_t)b * H, DF.h_buf + (size_t)b * H, DF.L[l + 1].attn_norm, H, DF.eps, DF.h_buf + (size_t)b * H);
                 }
             } else {
                 int row_off_f = DF.sample_from_anchor ? 0 : 1;
-                int max_d_f = B - row_off_f;
+                int max_d_f = B_run - row_off_f;
                 int n_draft_f = (DF.in_n_draft > 0 && DF.in_n_draft <= max_d_f) ? DF.in_n_draft : max_d_f;
                 for (int b = tid; b < n_draft_f; b += nt) {
                     int sr = b + row_off_f;
@@ -1785,14 +1817,14 @@ static void worker_run_dflash2(WorkerState *w) {
                 }
             }
         } else {
-            df_grouped_conv_add(DF.h_buf, DF.conv_k, DF.L[l].ffn_conv_base, 1, B, H, G, DF.x_buf, tid, nt);
+            df_grouped_conv_add(DF.h_buf, DF.conv_k, DF.L[l].ffn_conv_base, 1, B_run, H, G, DF.x_buf, tid, nt);
         }
         df_barrier(&ls);
     }
 
     // Final output_norm: already fused into final layer residual when DF.is_dspark!
     int row_off = DF.sample_from_anchor ? 0 : 1;
-    int max_d = B - row_off;
+    int max_d = B_run - row_off;
     int n_draft = (DF.in_n_draft > 0 && DF.in_n_draft <= max_d) ? DF.in_n_draft : max_d;
     if (!DF.is_dspark) {
         for (int b = tid; b < n_draft; b += nt) {
@@ -2398,6 +2430,38 @@ static void worker_run_dflash2(WorkerState *w) {
 // =========================================================================
 // Public C API for DFlash2
 // =========================================================================
+uint32_t tripi_cix_abi_version(void) {
+    return 0x00010001u; /* Major 1 (compatible with TRIPI_BACKEND_BIND_ABI_VERSION), Minor 1 (DFlash2 B=16) */
+}
+
+int tripi_dflash2_max_block_size(void) {
+    return DF_MAX_B;
+}
+
+static int df_validate_common_dims(
+    int nl, int H, int FF, int NH, int NKV, int HD, int B, int eff_n_aux,
+    int tmax, int mask_id, int body_fmt, int head_fmt, int head_N,
+    const int32_t *is_swa, const uint8_t *fc_w, const float *enc_norm,
+    const float *out_norm, const uint8_t *head_w,
+    const int8_t *emb_wq, const uint16_t *emb_ws, const TriPiDFlash2Layer *layers
+) {
+    if (!is_swa || !fc_w || !enc_norm || !out_norm || !head_w || !emb_wq || !emb_ws || !layers) return -1;
+    if (nl <= 0 || nl > DF_MAX_NL || B <= 0 || B > DF_MAX_B || tmax <= 0 || mask_id < 0) return -1;
+    if (body_fmt < 0 || body_fmt > 2 || head_fmt < 0 || head_fmt > 2) return -1;
+    if (H <= 0 || H > DF_MAX_H || FF <= 0 || FF > DF_MAX_FF) return -1;
+    if (NH <= 0 || NKV <= 0 || (NH % NKV) != 0 || HD <= 0 || (HD % 8) != 0 || HD > DF_MAX_H) return -1;
+    if (eff_n_aux <= 0 || eff_n_aux > 16) return -1;
+    if ((size_t)eff_n_aux * (size_t)H > (size_t)DF_MAX_K) return -1;
+    if ((size_t)NH * (size_t)HD > (size_t)DF_MAX_K || FF > DF_MAX_K) return -1;
+    const int b_align = (body_fmt == 1) ? 256 : 64;
+    const int h_align = (head_fmt == 1) ? 256 : 64;
+    if ((H % b_align) != 0 || (((size_t)eff_n_aux * (size_t)H) % (size_t)b_align) != 0 ||
+        (FF % b_align) != 0 || (((size_t)NH * (size_t)HD) % (size_t)b_align) != 0) return -1;
+    if ((H % h_align) != 0 || head_N <= 0 || (head_N % 4) != 0) return -1;
+    if (((NH * HD + 2 * NKV * HD) % 4) != 0) return -1;
+    return 0;
+}
+
 int tripi_dflash2_init_ex(
     int nl, int H, int FF, int NH, int NKV, int HD, int B, int conv_g,
     int n_aux, int swa_causal,
@@ -2411,18 +2475,33 @@ int tripi_dflash2_init_ex(
     const int8_t *sel_succ_wq, const uint16_t *sel_succ_ws,
     const TriPiDFlash2Layer *layers
 ) {
+    const int eff_n_aux = (n_aux > 0 ? n_aux : 4);
+    const int has_sel = (sel_hid_w && sel_pred_wq && sel_pred_ws && sel_succ_wq && sel_succ_ws) ? 1 : 0;
+    if (df_validate_common_dims(nl, H, FF, NH, NKV, HD, B, eff_n_aux, tmax, mask_id,
+                                body_fmt, head_fmt, head_N, is_swa, fc_w, enc_norm,
+                                out_norm, head_w, emb_wq, emb_ws, layers) != 0) return -1;
+    if (conv_g <= 0 || (H % conv_g) != 0) return -1;
+    if (topk <= 0 || topk > DF_MAX_TOPK) return -1;
+    if (has_sel && (rank <= 0 || rank > DF_MAX_RANK || (rank % 4) != 0)) return -1;
+    if (!has_sel && (rank < 0 || rank > DF_MAX_RANK)) return -1;
     if (!S.pool_ready) tripi_init_pool(7, NULL);
     if (DF.active) tripi_dflash2_free();
     memset(&DF, 0, sizeof(DF));
     DF.active = 1;
-    DF.is_dspark = 0; DF.n_aux = (n_aux > 0 ? n_aux : 4); DF.swa_causal = swa_causal; DF.sample_from_anchor = 0;
+    DF.is_dspark = 0; DF.n_aux = eff_n_aux; DF.swa_causal = swa_causal; DF.sample_from_anchor = 0;
     DF.nl = nl; DF.H = H; DF.FF = FF; DF.NH = NH; DF.NKV = NKV; DF.HD = HD;
     DF.B = B; DF.conv_g = conv_g; DF.rank = rank; DF.topk = topk;
     DF.W_swa = W_swa; DF.tmax = tmax; DF.mask_id = mask_id;
     DF.eps = eps; DF.emb_scale = emb_scale;
     DF.body_fmt = body_fmt; DF.head_fmt = head_fmt; DF.head_N = head_N;
+    DF.cur_slot = 0;
+    DF.slot_alloc[0] = 1;
+    DF.slot_ctx_len[0] = 0;
+
+    int oom = 0;
     if (head_ids) {
         DF.head_ids = alloc_copy64(head_ids, (size_t)head_N * 4);
+        if (!DF.head_ids) oom = 1;
     }
 
     size_t r4_H  = df_row_bytes_for_4(H,  body_fmt);
@@ -2434,18 +2513,22 @@ int tripi_dflash2_init_ex(
     DF.enc_norm  = alloc_copy64(enc_norm, (size_t)H * 4);
     DF.out_norm  = alloc_copy64(out_norm, (size_t)H * 4);
     DF.head_w    = alloc_copy64(head_w, (size_t)(head_N / 4) * r4_hH);
-    if (sel_hid_w) DF.sel_hid_w = alloc_copy64(sel_hid_w, (size_t)(rank / 4) * df_row_bytes_for_4(H, 0));
+    if (!DF.fc_w || !DF.enc_norm || !DF.out_norm || !DF.head_w) oom = 1;
+    if (has_sel) {
+        DF.sel_hid_w = alloc_copy64(sel_hid_w, (size_t)(rank / 4) * df_row_bytes_for_4(H, 0));
+        if (!DF.sel_hid_w) oom = 1;
+    }
 
     DF.emb_wq = emb_wq; DF.emb_ws = emb_ws;
     df_dequant_q8_row(emb_wq, emb_ws, mask_id, H, emb_scale, DF.emb_mask);
 
-    DF.has_selector = (sel_hid_w && sel_pred_wq && sel_succ_wq) ? 1 : 0;
+    DF.has_selector = has_sel;
     DF.sel_pred_wq = sel_pred_wq; DF.sel_pred_ws = sel_pred_ws;
     DF.sel_succ_wq = sel_succ_wq; DF.sel_succ_ws = sel_succ_ws;
 
     int qkv_dim = NH * HD + 2 * NKV * HD;
     int conv_out = 4 * (H / conv_g);
-    for (int l = 0; l < nl; l++) {
+    for (int l = 0; l < nl && !oom; l++) {
         DF.is_swa[l] = is_swa[l];
         DF.L[l].attn_norm      = alloc_copy64(layers[l].attn_norm,      (size_t)H * 4);
         DF.L[l].ffn_norm       = alloc_copy64(layers[l].ffn_norm,       (size_t)H * 4);
@@ -2460,54 +2543,81 @@ int tripi_dflash2_init_ex(
         DF.L[l].gu_w           = alloc_copy64(layers[l].gu_w,           (size_t)((2 * FF) / 4) * r4_H);
         DF.L[l].dn_w           = alloc_copy64(layers[l].dn_w,           (size_t)(H / 4) * r4_FF);
 
-        DF.k_cache[l] = aligned_alloc(64, ((size_t)(tmax + 16) * NKV * HD * 2 + 63) & ~63ULL);
-        DF.v_cache[l] = aligned_alloc(64, ((size_t)(tmax + 16) * NKV * HD * 2 + 63) & ~63ULL);
+        DF.k_cache[l] = aligned_alloc(64, ((size_t)(tmax + B + 16) * NKV * HD * 2 + 63) & ~63ULL);
+        DF.v_cache[l] = aligned_alloc(64, ((size_t)(tmax + B + 16) * NKV * HD * 2 + 63) & ~63ULL);
         DF.slot_k_cache[0][l] = DF.k_cache[l];
         DF.slot_v_cache[0][l] = DF.v_cache[l];
-    }
-    DF.cur_slot = 0;
-    DF.slot_alloc[0] = 1;
-    DF.slot_ctx_len[0] = 0;
-
-    // Precompute RoPE cos/sin [tmax + 16, HD]
-    int n_pos = tmax + 16;
-    DF.rope_cos = aligned_alloc(64, ((size_t)n_pos * HD * 4 + 63) & ~63ULL);
-    DF.rope_sin = aligned_alloc(64, ((size_t)n_pos * HD * 4 + 63) & ~63ULL);
-    int half = HD / 2;
-    for (int p = 0; p < n_pos; p++) {
-        for (int j = 0; j < half; j++) {
-            double inv = 1.0 / pow((double)rope_theta, (double)(2 * j) / (double)HD);
-            double ang = (double)p * inv;
-            float c = (float)cos(ang), s = (float)sin(ang);
-            DF.rope_cos[(size_t)p * HD + j] = c;
-            DF.rope_cos[(size_t)p * HD + half + j] = c;
-            DF.rope_sin[(size_t)p * HD + j] = s;
-            DF.rope_sin[(size_t)p * HD + half + j] = s;
+        if (!DF.L[l].attn_norm || !DF.L[l].ffn_norm || !DF.L[l].q_norm || !DF.L[l].k_norm ||
+            !DF.L[l].attn_conv_base || !DF.L[l].ffn_conv_base ||
+            !DF.L[l].attn_conv_w || !DF.L[l].ffn_conv_w ||
+            !DF.L[l].qkv_w || !DF.L[l].o_w || !DF.L[l].gu_w || !DF.L[l].dn_w ||
+            !DF.k_cache[l] || !DF.v_cache[l]) {
+            oom = 1;
         }
     }
 
-    DF.x_buf    = aligned_alloc(64, ((size_t)B * H * 4 + 63) & ~63ULL);
-    DF.h_buf    = aligned_alloc(64, ((size_t)B * H * 4 + 63) & ~63ULL);
-    DF.h2_buf   = aligned_alloc(64, ((size_t)B * H * 4 + 63) & ~63ULL);
-    DF.conv_k   = aligned_alloc(64, ((size_t)B * conv_out * 4 + 63) & ~63ULL);
-    DF.qkv_buf  = aligned_alloc(64, ((size_t)B * qkv_dim * 4 + 63) & ~63ULL);
-    DF.attn_buf = aligned_alloc(64, ((size_t)B * NH * HD * 4 + 63) & ~63ULL);
-    DF.gu_buf   = aligned_alloc(64, ((size_t)B * 2 * FF * 4 + 63) & ~63ULL);
-    DF.act_buf  = aligned_alloc(64, ((size_t)B * FF * 4 + 63) & ~63ULL);
-    DF.fc_buf   = aligned_alloc(64, ((size_t)B * H * 4 + 63) & ~63ULL);
-    DF.kv_tmp   = aligned_alloc(64, ((size_t)B * 2 * NKV * HD * 4 + 63) & ~63ULL);
-    DF.proj_h   = aligned_alloc(64, ((size_t)B * rank * 4 + 63) & ~63ULL);
-    DF.attn_scores_stride = tmax + B + 32;
-    DF.attn_scores = aligned_alloc(64, ((size_t)MAX_THREADS * 3 * DF.attn_scores_stride * 4 + 63) & ~63ULL);
+    // Precompute RoPE cos/sin [tmax + B + 16, HD]
+    int n_pos = tmax + B + 16;
+    DF.rope_cos = oom ? NULL : aligned_alloc(64, ((size_t)n_pos * HD * 4 + 63) & ~63ULL);
+    DF.rope_sin = oom ? NULL : aligned_alloc(64, ((size_t)n_pos * HD * 4 + 63) & ~63ULL);
+    if (!DF.rope_cos || !DF.rope_sin) {
+        oom = 1;
+    } else {
+        int half = HD / 2;
+        for (int p = 0; p < n_pos; p++) {
+            for (int j = 0; j < half; j++) {
+                double inv = 1.0 / pow((double)rope_theta, (double)(2 * j) / (double)HD);
+                double ang = (double)p * inv;
+                float c = (float)cos(ang), s = (float)sin(ang);
+                DF.rope_cos[(size_t)p * HD + j] = c;
+                DF.rope_cos[(size_t)p * HD + half + j] = c;
+                DF.rope_sin[(size_t)p * HD + j] = s;
+                DF.rope_sin[(size_t)p * HD + half + j] = s;
+            }
+        }
+    }
 
-    int max_k = DF.n_aux * H;
-    if (FF > max_k) max_k = FF;
-    if (NH * HD > max_k) max_k = NH * HD;
-    int max_nb = max_k / 32;
-    DF.xq_i8mm  = aligned_alloc(64, (size_t)4 * max_nb * 64);
-    DF.xs_vec   = aligned_alloc(64, (size_t)4 * max_nb * 16);
-    DF.xs_us    = aligned_alloc(64, (size_t)4 * max_nb * 16);
-    DF.xsum_us  = aligned_alloc(64, (size_t)4 * max_nb * 16);
+    if (!oom) {
+        DF.x_buf    = aligned_alloc(64, ((size_t)B * H * 4 + 63) & ~63ULL);
+        DF.h_buf    = aligned_alloc(64, ((size_t)B * H * 4 + 63) & ~63ULL);
+        DF.h2_buf   = aligned_alloc(64, ((size_t)B * H * 4 + 63) & ~63ULL);
+        DF.conv_k   = aligned_alloc(64, ((size_t)B * conv_out * 4 + 63) & ~63ULL);
+        DF.qkv_buf  = aligned_alloc(64, ((size_t)B * qkv_dim * 4 + 63) & ~63ULL);
+        DF.attn_buf = aligned_alloc(64, ((size_t)B * NH * HD * 4 + 63) & ~63ULL);
+        DF.gu_buf   = aligned_alloc(64, ((size_t)B * 2 * FF * 4 + 63) & ~63ULL);
+        DF.act_buf  = aligned_alloc(64, ((size_t)B * FF * 4 + 63) & ~63ULL);
+        DF.fc_buf   = aligned_alloc(64, ((size_t)B * H * 4 + 63) & ~63ULL);
+        DF.kv_tmp   = aligned_alloc(64, ((size_t)B * 2 * NKV * HD * 4 + 63) & ~63ULL);
+        DF.proj_h   = aligned_alloc(64, ((size_t)B * (rank > 0 ? rank : 1) * 4 + 63) & ~63ULL);
+        DF.attn_scores_stride = tmax + B + 32;
+        DF.attn_scores = aligned_alloc(64, ((size_t)MAX_THREADS * 3 * DF.attn_scores_stride * 4 + 63) & ~63ULL);
+
+        int max_k = DF.n_aux * H;
+        if (FF > max_k) max_k = FF;
+        if (NH * HD > max_k) max_k = NH * HD;
+        int max_nb = max_k / 32;
+        int max_mpairs = ((B + 7) / 8) * 4;
+        if (max_mpairs < 4) max_mpairs = 4;
+        DF.xq_i8mm  = aligned_alloc(64, (size_t)max_mpairs * max_nb * 64);
+        DF.xs_vec   = aligned_alloc(64, (size_t)max_mpairs * max_nb * 16);
+        DF.xs_us    = aligned_alloc(64, (size_t)max_mpairs * max_nb * 16);
+        DF.xsum_us  = aligned_alloc(64, (size_t)max_mpairs * max_nb * 16);
+        if (!DF.x_buf || !DF.h_buf || !DF.h2_buf || !DF.conv_k || !DF.qkv_buf ||
+            !DF.attn_buf || !DF.gu_buf || !DF.act_buf || !DF.fc_buf || !DF.kv_tmp ||
+            !DF.proj_h || !DF.attn_scores ||
+            !DF.xq_i8mm || !DF.xs_vec || !DF.xs_us || !DF.xsum_us) {
+            oom = 1;
+        } else {
+            memset(DF.xq_i8mm, 0, (size_t)max_mpairs * max_nb * 64);
+            memset(DF.xs_vec,  0, (size_t)max_mpairs * max_nb * 16);
+            memset(DF.xs_us,   0, (size_t)max_mpairs * max_nb * 16);
+            memset(DF.xsum_us, 0, (size_t)max_mpairs * max_nb * 16);
+        }
+    }
+    if (oom) {
+        tripi_dflash2_free();
+        return -1;
+    }
     return 0;
 }
 
@@ -2547,6 +2657,10 @@ int tripi_dspark_init(
     const float *conf_w, float conf_b,
     const TriPiDFlash2Layer *layers
 ) {
+    if (df_validate_common_dims(nl, H, FF, NH, NKV, HD, B, n_aux, tmax, mask_id,
+                                body_fmt, head_fmt, head_N, is_swa, fc_w, enc_norm,
+                                out_norm, head_w, emb_wq, emb_ws, layers) != 0) return -1;
+    if (rank < 0 || rank > DF_MAX_RANK || (rank > 0 && (rank % 4) != 0)) return -1;
     if (!S.pool_ready) tripi_init_pool(7, NULL);
     if (DF.active) tripi_dflash2_free();
     memset(&DF, 0, sizeof(DF));
@@ -2557,6 +2671,9 @@ int tripi_dspark_init(
     DF.W_swa = W_swa; DF.tmax = tmax; DF.mask_id = mask_id;
     DF.eps = eps; DF.emb_scale = emb_scale;
     DF.body_fmt = body_fmt; DF.head_fmt = head_fmt; DF.mk_fmt = mk_fmt; DF.head_N = head_N;
+    DF.cur_slot = 0;
+    DF.slot_alloc[0] = 1;
+    DF.slot_ctx_len[0] = 0;
     {
         const char *tc_env = getenv("TRIPI_TREE_CAL");
         DF.tree_cal_on = tc_env ? atoi(tc_env) : 4;
@@ -2569,7 +2686,11 @@ int tripi_dspark_init(
         const char *ca_env = getenv("TRIPI_CARRY_ALPHA");
         DF.carry_alpha = ca_env ? (float)atof(ca_env) : 0.30f;
     }
-    if (d2t) DF.head_ids = alloc_copy64(d2t, (size_t)head_N * 4);
+    int oom = 0;
+    if (d2t) {
+        DF.head_ids = alloc_copy64(d2t, (size_t)head_N * 4);
+        if (!DF.head_ids) oom = 1;
+    }
 
     size_t r4_H    = df_row_bytes_for_4(H, body_fmt);
     size_t r4_aux  = df_row_bytes_for_4(n_aux * H, body_fmt);
@@ -2580,42 +2701,49 @@ int tripi_dspark_init(
     DF.enc_norm = alloc_copy64(enc_norm, (size_t)H * 4);
     DF.out_norm = alloc_copy64(out_norm, (size_t)H * 4);
     DF.head_w   = alloc_copy64(head_w, (size_t)(head_N / 4) * r4_hH);
+    if (!DF.fc_w || !DF.enc_norm || !DF.out_norm || !DF.head_w) oom = 1;
 
     DF.emb_wq = emb_wq; DF.emb_ws = emb_ws;
     df_dequant_q8_row(emb_wq, emb_ws, mask_id, H, emb_scale, DF.emb_mask);
 
     DF.mk_w1_wq = mk_w1_wq; DF.mk_w1_ws = mk_w1_ws;
-    if (mk_w2_w && rank > 0) {
+    if (!oom && mk_w2_w && rank > 0) {
         DF.mk_w2_w = alloc_copy64(mk_w2_w, (size_t)(head_N / 4) * df_row_bytes_for_4(rank, mk_fmt));
+        if (!DF.mk_w2_w) oom = 1;
     }
-    if (mk_w2_wq && mk_w2_ws && rank > 0) {
+    if (!oom && mk_w2_wq && mk_w2_ws && rank > 0) {
         DF.mk_w2_wq = mk_w2_wq; DF.mk_w2_ws = mk_w2_ws;
         DF.mk_w2_norm = aligned_alloc(64, ((size_t)head_N * 4 + 63) & ~63ULL);
         DF.mk_n_blk = head_N / 64;
         DF.mk_w2_blk_max_norm = aligned_alloc(64, ((size_t)(DF.mk_n_blk > 0 ? DF.mk_n_blk : 1) * 4 + 63) & ~63ULL);
-        float tmp[DF_MAX_RANK] __attribute__((aligned(16)));
-        for (int r = 0; r < head_N; r++) {
-            df_dequant_q8_row(mk_w2_wq, mk_w2_ws, r, rank, 1.0f, tmp);
-            float32x4_t n2 = vdupq_n_f32(0.0f);
-            for (int j = 0; j < rank; j += 4) { float32x4_t v = vld1q_f32(tmp + j); n2 = vfmaq_f32(n2, v, v); }
-            DF.mk_w2_norm[r] = sqrtf(vaddvq_f32(n2));
-        }
-        for (int blk = 0; blk < DF.mk_n_blk; blk++) {
-            float bmax = 0.0f;
-            for (int k = 0; k < 64; k++) {
-                float v = DF.mk_w2_norm[blk * 64 + k];
-                if (v > bmax) bmax = v;
+        if (!DF.mk_w2_norm || !DF.mk_w2_blk_max_norm) {
+            oom = 1;
+        } else {
+            float tmp[DF_MAX_RANK] __attribute__((aligned(16)));
+            for (int r = 0; r < head_N; r++) {
+                df_dequant_q8_row(mk_w2_wq, mk_w2_ws, r, rank, 1.0f, tmp);
+                float32x4_t n2 = vdupq_n_f32(0.0f);
+                for (int j = 0; j < rank; j += 4) { float32x4_t v = vld1q_f32(tmp + j); n2 = vfmaq_f32(n2, v, v); }
+                DF.mk_w2_norm[r] = sqrtf(vaddvq_f32(n2));
             }
-            DF.mk_w2_blk_max_norm[blk] = bmax;
+            for (int blk = 0; blk < DF.mk_n_blk; blk++) {
+                float bmax = 0.0f;
+                for (int k = 0; k < 64; k++) {
+                    float v = DF.mk_w2_norm[blk * 64 + k];
+                    if (v > bmax) bmax = v;
+                }
+                DF.mk_w2_blk_max_norm[blk] = bmax;
+            }
         }
     }
-    if (conf_w) {
+    if (!oom && conf_w) {
         DF.conf_w = alloc_copy64(conf_w, (size_t)(H + rank) * 4);
         DF.conf_b = conf_b;
+        if (!DF.conf_w) oom = 1;
     }
 
     int qkv_dim = NH * HD + 2 * NKV * HD;
-    for (int l = 0; l < nl; l++) {
+    for (int l = 0; l < nl && !oom; l++) {
         DF.is_swa[l] = is_swa[l];
         DF.L[l].attn_norm = alloc_copy64(layers[l].attn_norm, (size_t)H * 4);
         DF.L[l].ffn_norm  = alloc_copy64(layers[l].ffn_norm,  (size_t)H * 4);
@@ -2626,64 +2754,89 @@ int tripi_dspark_init(
         DF.L[l].gu_w      = alloc_copy64(layers[l].gu_w,      (size_t)((2 * FF) / 4) * r4_H);
         DF.L[l].dn_w      = alloc_copy64(layers[l].dn_w,      (size_t)(H / 4) * r4_FF);
 
-        DF.k_cache[l] = aligned_alloc(64, ((size_t)(tmax + 16) * NKV * HD * 2 + 63) & ~63ULL);
-        DF.v_cache[l] = aligned_alloc(64, ((size_t)(tmax + 16) * NKV * HD * 2 + 63) & ~63ULL);
+        DF.k_cache[l] = aligned_alloc(64, ((size_t)(tmax + B + 16) * NKV * HD * 2 + 63) & ~63ULL);
+        DF.v_cache[l] = aligned_alloc(64, ((size_t)(tmax + B + 16) * NKV * HD * 2 + 63) & ~63ULL);
         DF.slot_k_cache[0][l] = DF.k_cache[l];
         DF.slot_v_cache[0][l] = DF.v_cache[l];
-    }
-    DF.cur_slot = 0;
-    DF.slot_alloc[0] = 1;
-    DF.slot_ctx_len[0] = 0;
-
-    int n_pos = tmax + 16;
-    DF.rope_cos = aligned_alloc(64, ((size_t)n_pos * HD * 4 + 63) & ~63ULL);
-    DF.rope_sin = aligned_alloc(64, ((size_t)n_pos * HD * 4 + 63) & ~63ULL);
-    int half = HD / 2;
-    for (int p = 0; p < n_pos; p++) {
-        for (int j = 0; j < half; j++) {
-            double inv = 1.0 / pow((double)rope_theta, (double)(2 * j) / (double)HD);
-            double ang = (double)p * inv;
-            float c = (float)cos(ang), s = (float)sin(ang);
-            DF.rope_cos[(size_t)p * HD + j] = c;
-            DF.rope_cos[(size_t)p * HD + half + j] = c;
-            DF.rope_sin[(size_t)p * HD + j] = s;
-            DF.rope_sin[(size_t)p * HD + half + j] = s;
+        if (!DF.L[l].attn_norm || !DF.L[l].ffn_norm || !DF.L[l].q_norm || !DF.L[l].k_norm ||
+            !DF.L[l].qkv_w || !DF.L[l].o_w || !DF.L[l].gu_w || !DF.L[l].dn_w ||
+            !DF.k_cache[l] || !DF.v_cache[l]) {
+            oom = 1;
         }
     }
 
-    DF.x_buf         = aligned_alloc(64, ((size_t)B * H * 4 + 63) & ~63ULL);
-    DF.h_buf         = aligned_alloc(64, ((size_t)B * H * 4 + 63) & ~63ULL);
-    DF.h2_buf        = aligned_alloc(64, ((size_t)B * H * 4 + 63) & ~63ULL);
-    DF.qkv_buf       = aligned_alloc(64, ((size_t)B * qkv_dim * 4 + 63) & ~63ULL);
-    DF.attn_buf      = aligned_alloc(64, ((size_t)B * NH * HD * 4 + 63) & ~63ULL);
-    DF.gu_buf        = aligned_alloc(64, ((size_t)B * 2 * FF * 4 + 63) & ~63ULL);
-    DF.act_buf       = aligned_alloc(64, ((size_t)B * FF * 4 + 63) & ~63ULL);
-    DF.fc_buf        = aligned_alloc(64, ((size_t)B * H * 4 + 63) & ~63ULL);
-    DF.kv_tmp        = aligned_alloc(64, ((size_t)B * 2 * NKV * HD * 4 + 63) & ~63ULL);
-    DF.dspark_logits = aligned_alloc(64, ((size_t)B * head_N * 4 + 63) & ~63ULL);
-    DF.dspark_blk_max_bl = aligned_alloc(64, ((size_t)B * (DF.mk_n_blk > 0 ? DF.mk_n_blk : 1) * 4 + 63) & ~63ULL);
-    DF.attn_scores_stride = tmax + B + 32;
-    DF.attn_scores = aligned_alloc(64, ((size_t)MAX_THREADS * 3 * DF.attn_scores_stride * 4 + 63) & ~63ULL);
+    int n_pos = tmax + B + 16;
+    DF.rope_cos = oom ? NULL : aligned_alloc(64, ((size_t)n_pos * HD * 4 + 63) & ~63ULL);
+    DF.rope_sin = oom ? NULL : aligned_alloc(64, ((size_t)n_pos * HD * 4 + 63) & ~63ULL);
+    if (!DF.rope_cos || !DF.rope_sin) {
+        oom = 1;
+    } else {
+        int half = HD / 2;
+        for (int p = 0; p < n_pos; p++) {
+            for (int j = 0; j < half; j++) {
+                double inv = 1.0 / pow((double)rope_theta, (double)(2 * j) / (double)HD);
+                double ang = (double)p * inv;
+                float c = (float)cos(ang), s = (float)sin(ang);
+                DF.rope_cos[(size_t)p * HD + j] = c;
+                DF.rope_cos[(size_t)p * HD + half + j] = c;
+                DF.rope_sin[(size_t)p * HD + j] = s;
+                DF.rope_sin[(size_t)p * HD + half + j] = s;
+            }
+        }
+    }
 
-    int max_k = n_aux * H;
-    if (FF > max_k) max_k = FF;
-    if (NH * HD > max_k) max_k = NH * HD;
-    int max_nb = max_k / 32;
-    DF.xq_i8mm  = aligned_alloc(64, (size_t)4 * max_nb * 64);
-    DF.xs_vec   = aligned_alloc(64, (size_t)4 * max_nb * 16);
-    DF.xs_us    = aligned_alloc(64, (size_t)4 * max_nb * 16);
-    DF.xsum_us  = aligned_alloc(64, (size_t)4 * max_nb * 16);
+    if (!oom) {
+        DF.x_buf         = aligned_alloc(64, ((size_t)B * H * 4 + 63) & ~63ULL);
+        DF.h_buf         = aligned_alloc(64, ((size_t)B * H * 4 + 63) & ~63ULL);
+        DF.h2_buf        = aligned_alloc(64, ((size_t)B * H * 4 + 63) & ~63ULL);
+        DF.qkv_buf       = aligned_alloc(64, ((size_t)B * qkv_dim * 4 + 63) & ~63ULL);
+        DF.attn_buf      = aligned_alloc(64, ((size_t)B * NH * HD * 4 + 63) & ~63ULL);
+        DF.gu_buf        = aligned_alloc(64, ((size_t)B * 2 * FF * 4 + 63) & ~63ULL);
+        DF.act_buf       = aligned_alloc(64, ((size_t)B * FF * 4 + 63) & ~63ULL);
+        DF.fc_buf        = aligned_alloc(64, ((size_t)B * H * 4 + 63) & ~63ULL);
+        DF.kv_tmp        = aligned_alloc(64, ((size_t)B * 2 * NKV * HD * 4 + 63) & ~63ULL);
+        DF.dspark_logits = aligned_alloc(64, ((size_t)B * head_N * 4 + 63) & ~63ULL);
+        DF.dspark_blk_max_bl = aligned_alloc(64, ((size_t)B * (DF.mk_n_blk > 0 ? DF.mk_n_blk : 1) * 4 + 63) & ~63ULL);
+        DF.attn_scores_stride = tmax + B + 32;
+        DF.attn_scores = aligned_alloc(64, ((size_t)MAX_THREADS * 3 * DF.attn_scores_stride * 4 + 63) & ~63ULL);
+
+        int max_k = n_aux * H;
+        if (FF > max_k) max_k = FF;
+        if (NH * HD > max_k) max_k = NH * HD;
+        int max_nb = max_k / 32;
+        int max_mpairs = ((B + 7) / 8) * 4;
+        if (max_mpairs < 4) max_mpairs = 4;
+        DF.xq_i8mm  = aligned_alloc(64, (size_t)max_mpairs * max_nb * 64);
+        DF.xs_vec   = aligned_alloc(64, (size_t)max_mpairs * max_nb * 16);
+        DF.xs_us    = aligned_alloc(64, (size_t)max_mpairs * max_nb * 16);
+        DF.xsum_us  = aligned_alloc(64, (size_t)max_mpairs * max_nb * 16);
+        if (!DF.x_buf || !DF.h_buf || !DF.h2_buf || !DF.qkv_buf || !DF.attn_buf ||
+            !DF.gu_buf || !DF.act_buf || !DF.fc_buf || !DF.kv_tmp ||
+            !DF.dspark_logits || !DF.dspark_blk_max_bl || !DF.attn_scores ||
+            !DF.xq_i8mm || !DF.xs_vec || !DF.xs_us || !DF.xsum_us) {
+            oom = 1;
+        } else {
+            memset(DF.xq_i8mm, 0, (size_t)max_mpairs * max_nb * 64);
+            memset(DF.xs_vec,  0, (size_t)max_mpairs * max_nb * 16);
+            memset(DF.xs_us,   0, (size_t)max_mpairs * max_nb * 16);
+            memset(DF.xsum_us, 0, (size_t)max_mpairs * max_nb * 16);
+        }
+    }
+    if (oom) {
+        tripi_dflash2_free();
+        return -1;
+    }
     return 0;
 }
 
-void tripi_dflash2_select_slot(int slot_id) {
-    if (!DF.active || slot_id < 0 || slot_id >= DF_MAX_SLOTS) return;
-    if (slot_id == DF.cur_slot) return;
+int tripi_dflash2_select_slot_checked(int slot_id) {
+    if (!DF.active || slot_id < 0 || slot_id >= DF_MAX_SLOTS) return -1;
+    if (slot_id == DF.cur_slot) return 0;
     DF.slot_ctx_len[DF.cur_slot] = DF.ctx_len;
     for (int i = 0; i < DF_MAX_B; i++) DF.slot_carry_toks[DF.cur_slot][i] = DF.carry_toks[i];
     DF.slot_carry_alpha[DF.cur_slot] = DF.carry_alpha;
     if (!DF.slot_alloc[slot_id]) {
-        const size_t sz = ((size_t)(DF.tmax + 16) * (size_t)DF.NKV * (size_t)DF.HD * 2 + 63) & ~63ULL;
+        const size_t sz = ((size_t)(DF.tmax + DF.B + 16) * (size_t)DF.NKV * (size_t)DF.HD * 2 + 63) & ~63ULL;
         int ok = 1;
         for (int l = 0; l < DF.nl; l++) {
             DF.slot_k_cache[slot_id][l] = aligned_alloc(64, sz);
@@ -2695,7 +2848,7 @@ void tripi_dflash2_select_slot(int slot_id) {
                 free(DF.slot_k_cache[slot_id][l]); DF.slot_k_cache[slot_id][l] = NULL;
                 free(DF.slot_v_cache[slot_id][l]); DF.slot_v_cache[slot_id][l] = NULL;
             }
-            return;
+            return -1;
         }
         DF.slot_alloc[slot_id] = 1;
         DF.slot_ctx_len[slot_id] = 0;
@@ -2710,6 +2863,11 @@ void tripi_dflash2_select_slot(int slot_id) {
     for (int i = 0; i < DF_MAX_B; i++) DF.carry_toks[i] = DF.slot_carry_toks[slot_id][i];
     DF.carry_alpha = DF.slot_carry_alpha[slot_id];
     DF.cur_slot = slot_id;
+    return 0;
+}
+
+void tripi_dflash2_select_slot(int slot_id) {
+    (void)tripi_dflash2_select_slot_checked(slot_id);
 }
 
 void tripi_dflash2_reset(void) {
@@ -2751,6 +2909,14 @@ void tripi_dflash2_step(
     DF.in_anchor_tok   = anchor_tok;
     DF.in_anchor_pos   = anchor_pos;
     DF.in_n_draft      = n_draft;
+    {
+        int b_run = DF.B;
+        const char *tb_env = getenv("TRIPI_DFLASH_TRUNC_BLOCK");
+        if (!DF.is_dspark && tb_env && atoi(tb_env) > 0 && n_draft > 0 && n_draft + 1 < b_run) {
+            b_run = n_draft + 1;
+        }
+        DF.in_B_run = b_run;
+    }
     DF.job_mode        = do_draft ? 1 : 0;
     DF.in_use_selector = use_selector;
     DF.out_toks        = out_toks;
@@ -2785,6 +2951,7 @@ void tripi_dspark_step_tree(
     DF.in_anchor_tok   = anchor_tok;
     DF.in_anchor_pos   = anchor_pos;
     DF.in_n_draft      = (max_nodes > 1 && max_nodes - 1 < DF.B) ? (max_nodes - 1) : DF.B;
+    DF.in_B_run        = DF.B;
     DF.job_mode        = 2;
     DF.in_use_selector = 1;
     DF.tree_max_nodes  = max_nodes;
@@ -3144,7 +3311,11 @@ int tripi_zaya_draft_init(
     if (!S.pool_ready) tripi_init_pool(7, NULL);
     if (ZD.active) tripi_zaya_draft_free();
     memset(&ZD, 0, sizeof(ZD));
-    if (H <= 0 || head_N <= 0 || (head_N & 3) != 0 || !head_w || rank < 0 || rank > DF_MAX_RANK) return -1;
+    if (H <= 0 || H > DF_MAX_H || head_N <= 0 || (head_N & 3) != 0 || !head_w ||
+        head_fmt < 0 || head_fmt > 2 || rank < 0 || rank > DF_MAX_RANK ||
+        (rank > 0 && (rank & 3) != 0)) return -1;
+    const int h_align = (head_fmt == 1) ? 256 : 64;
+    if ((H % h_align) != 0) return -1;
 
     ZD.active   = 1;
     ZD.H        = H;
@@ -3152,7 +3323,10 @@ int tripi_zaya_draft_init(
     ZD.w1_vocab = w1_vocab;
     ZD.head_fmt = head_fmt;
     ZD.head_N   = head_N;
-    if (head_ids) ZD.head_ids = alloc_copy64(head_ids, (size_t)head_N * sizeof(int32_t));
+    if (head_ids) {
+        ZD.head_ids = alloc_copy64(head_ids, (size_t)head_N * sizeof(int32_t));
+        if (!ZD.head_ids) { tripi_zaya_draft_free(); return -1; }
+    }
     size_t r4_hH = df_row_bytes_for_4(H, head_fmt);
     ZD.head_w = alloc_copy64(head_w, (size_t)(head_N / 4) * r4_hH);
     ZD.mk_w1_wq = mk_w1_wq;
@@ -3162,6 +3336,7 @@ int tripi_zaya_draft_init(
 
     if (mk_w2_wq && mk_w2_ws && rank > 0) {
         ZD.mk_w2_norm = aligned_alloc(64, ((size_t)head_N * 4u + 63u) & ~63ULL);
+        if (!ZD.mk_w2_norm) { tripi_zaya_draft_free(); return -1; }
         float tmp[DF_MAX_RANK] __attribute__((aligned(16)));
         for (int r = 0; r < head_N; r++) {
             df_dequant_q8_row(mk_w2_wq, mk_w2_ws, r, rank, 1.0f, tmp);

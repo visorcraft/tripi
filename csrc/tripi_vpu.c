@@ -969,3 +969,7 @@ int tripi_vpu_frame_to_chw_f32(
     }
     return (rc != 0) ? rc : end_err;
 }
+
+uint32_t tripi_vpu_abi_version(void) {
+    return 0x00010000u;
+}

@@ -6,23 +6,24 @@
 
 | Property | Value |
 | :--- | :--- |
-| **Quant / Format** | GGUF `QAD-Q4_0` (`1.05 GB`, recommended) or `Q4_K_M` (`1.10 GB`) |
-| **Architecture / Params** | `lfm3` (1.7B, 24 layers: 7-tap ShortConv + SWA/Full GQA + scalar `attn_gate`, `65K` vocab) |
-| **RAM + NPU WBUF Footprint** | `QAD-Q4_0`: `1,154.0 MiB` (`1.13 GiB`) RSS; `Q4_K_M`: `2,156.7 MiB` (`2.11 GiB`) RSS (`31.5 MiB` FP16 KV @ `tmax=2048`), `0 MiB` NPU WBUF |
-| **NPU / Stream Prep** | None (CPU-only `8x Cortex-A720` is optimal) |
-| **Drafter / Vision / Tools / Streaming** | Optional `--pld`, no NPU/GPU offload needed, no vision/NVMe streaming |
-| **Best Verified `pp512` / Warm TTFT / `tg`** | **`239.15 tok/s`** (`QAD-Q4_0`) / **`2.14 s`** (`2,140.94 ms`) / **`36.39 tok/s`** GeoMean (`33.50` `Q4_K_M`) |
+| **Quant / Format** | GGUF `QAD-Q4_0` (`1.05 GB`, recommended) or `Q4_K_M` (`1.10 GB`) + optional `LFM3-1.7B-DFlash2-Q4_K_M.gguf` (`206 MB`) |
+| **Architecture / Params** | `lfm3` (1.7B, 24 layers: 7-tap ShortConv + SWA/Full GQA + scalar `attn_gate`, `128K` vocab) |
+| **RAM + NPU WBUF Footprint** | `QAD-Q4_0`: `1,167.0 MiB` plain / `2,111.0 MiB` + DFlash2; `Q4_K_M`: `2,169.0 MiB` plain / `3,110.0 MiB` + DFlash2 (`31.5 MiB` FP16 KV @ `tmax=2048`), `0 MiB` NPU WBUF |
+| **NPU / Stream Prep** | None (CPU-only `8x Cortex-A720` + DFlash2 `B=16` is optimal) |
+| **Drafter / Vision / Tools / Streaming** | Official `LFM3-1.7B-DFlash2` (`B=16`, optimal `k=3`, 100% bit-exact greedy parity) + optional `--pld`; see [LFM3-VL-2B](lfm3-vl-2b.md) for vision |
+| **Best Verified `pp512` / Warm TTFT / `tg`** | **`236.67 tok/s`** (`QAD-Q4_0`) / **`2.16 s`** / **`67.86* tok/s`** (`+90.4%` w/ DFlash2 `k=3`, `tau=3.63`; **`55.57*`** on `Q4_K_M`) |
 
 ## Optimal Setup & Commands
 
 ### Preparation
 
-Download `LFM3-1.7B-QAD-Q4_0.gguf` (preferred over `Q4_K_M` for higher speed and half the RSS) or `LFM3-1.7B-Q4_K_M.gguf`. No NPU pack is required.
+Download `LFM3-1.7B-QAD-Q4_0.gguf` (preferred over `Q4_K_M` for higher speed and half the RSS) or `LFM3-1.7B-Q4_K_M.gguf`, plus the official `LFM3-1.7B-DFlash2-Q4_K_M.gguf` (`B=16` block-diffusion drafter) for nearly `2×` lossless speculative decode speed. No NPU pack is required.
 
 ### Recommended `tripi-cli`
 
 ```bash
 ./build/tripi-cli -m /path/to/LFM3-1.7B-QAD-Q4_0.gguf \
+  --drafter /path/to/LFM3-1.7B-DFlash2-Q4_K_M.gguf \
   --threads 8 --tmax 2048 --chat \
   -p "Explain ShortConv layers in hybrid language models." -n 128
 ```
@@ -31,20 +32,24 @@ Download `LFM3-1.7B-QAD-Q4_0.gguf` (preferred over `Q4_K_M` for higher speed and
 
 ```bash
 ./build/tripi-server -m /path/to/LFM3-1.7B-QAD-Q4_0.gguf \
+  --drafter /path/to/LFM3-1.7B-DFlash2-Q4_K_M.gguf \
   --threads 8 --tmax 8192 --host 127.0.0.1 --port 8000
 ```
 
 ## Mode & Speed Trade-Offs
 
-Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `8x A720`, `tmax=2048`, `f16` KV `31.5 MiB`, `tg128`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
+Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `8x A720`, `tmax=2048`, `f16` KV `31.5 MiB`, `tg128`, `diverse_512`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
 
-| Target | Quant | `pp512` (tok/s) | Warm TTFT | `tg128` (`diverse_512`) | `tg128` GeoMean | Prose / Code / Math | Load | RSS + WBUF (MiB) |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `lfm3-1.7b-qad-cpu-plain` | `QAD-Q4_0` | **`239.15`** | **`2.14 s`** | **`35.93`** | **`36.39`** | `36.38 / 36.43 / 36.35` | `109 ms` | `1,154.0 + 0` |
-| `lfm3-1.7b-q4km-cpu-plain` | `Q4_K_M` | `209.77` | `2.44 s` | `33.09` | `33.50` | `33.56 / 33.47 / 33.46` | `123 ms` | `2,156.7 + 0` |
+| Target | Quant / Mode | `pp512` (tok/s) | Warm TTFT | `tg128` (`diverse_512`) | `tau` | RSS + WBUF (MiB) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| `lfm3-1.7b-qad-cpu-plain` | `QAD-Q4_0` plain | **`236.67`** | **`2.16 s`** | `35.65` | `1.00` | `1,167.0 + 0` |
+| `lfm3-1.7b-qad-cpu-spec` | `QAD-Q4_0` + DFlash2 (`k=3`) | `233.14` | `2.20 s` | **`67.86*`** (**`+90.4%`**) | **`3.63`** | `2,111.0 + 0` |
+| `lfm3-1.7b-q4km-cpu-plain` | `Q4_K_M` plain | `207.03` | `2.47 s` | `33.14` | `1.00` | `2,169.0 + 0` |
+| `lfm3-1.7b-q4km-cpu-spec` | `Q4_K_M` + DFlash2 (`k=3`) | `204.61` | `2.50 s` | **`55.57*`** (**`+67.7%`**) | **`3.02`** | `3,110.0 + 0` |
 
 ## Model-Specific Notes & Gotchas
 
-- **Prefer `QAD-Q4_0` over `Q4_K_M`:** `QAD-Q4_0` is `+14.0%` faster on `pp512` (`239.15` vs `209.77 tok/s`), `+8.6%` faster on `tg128` GeoMean (`36.39` vs `33.50 tok/s`), and uses nearly `1 GiB` less RSS (`1,154 MiB` vs `2,157 MiB`) because `Q4_0` maps directly to compact ARMv9.2 dot-product layouts.
-- **Why CPU-only wins:** With a compact `65K` vocabulary and 1.7B parameters, `8x Cortex-A720` saturates memory bandwidth cleanly with `0.11 s` cold load time, avoiding GPU head and NPU setup overhead.
+- **DFlash2 `B=16` Full-Block Speculative Decoding:** TriPi's native ARMv9.2 USMMLA DFlash2 engine supports full `B=16` block-diffusion drafting (2× 8-row tiles) while auto-selecting `k=3` (`M=4` verification) on dense models. Preserving full 16-token noncausal block attention inside the drafter yields `tau=3.63` and **`67.86* tok/s`** (`+90.4%`, `1.90×` speedup) on `QAD-Q4_0` with **36/36 bit-exact greedy parity** across prose, code, math, and raw prompts (`k=3, 7, 9, 15`).
+- **Prefer `QAD-Q4_0` over `Q4_K_M`:** `QAD-Q4_0` is `+14.3%` faster on `pp512`, `+22.1%` faster on speculative `tg128` (`67.86*` vs `55.57* tok/s`), and uses ~`1 GiB` less RSS (`1,167` vs `2,169 MiB` plain) because `Q4_0` maps directly to compact ARMv9.2 dot-product layouts.
+- **Why CPU-only wins:** With a `128K` vocabulary and 1.7B parameters, `8x Cortex-A720` saturates memory bandwidth cleanly with `0.11 s` cold load time, avoiding GPU head and NPU setup overhead.
 - **Tiny KV footprint:** Hybrid 7-tap ShortConv + SWA/Full GQA keeps KV at `31.5 MiB` (`f16`) at `tmax=2048`.

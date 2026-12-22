@@ -1989,3 +1989,7 @@ TRIPI_RECALL_API tripi_term_result_t *tripi_stats_top_terms(
     free(items);
     return out;
 }
+
+uint32_t tripi_recall_abi_version(void) {
+    return 0x00010000u;
+}

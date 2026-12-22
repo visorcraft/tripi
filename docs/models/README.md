@@ -2,7 +2,7 @@
 
 [TriPi Documentation](../../README.md) | [Docs Index](../README.md) | [Quick Start](../QUICKSTART.md) | [Benchmarks](../BENCHMARKS.md)
 
-Per-model setup, NPU/NVMe preparation, verified 32 GB CIX P1 (`Sky1 / CD8180`, LPDDR5, `./scripts/perf_mode.sh on`) speed trade-offs from [`bench/scoreboard.json`](../../bench/scoreboard.json), and model-specific gotchas for all 31 supported models.
+Per-model setup, NPU/NVMe preparation, verified 32 GB CIX P1 (`Sky1 / CD8180`, LPDDR5, `./scripts/perf_mode.sh on`) speed trade-offs from [`bench/scoreboard.json`](../../bench/scoreboard.json), and model-specific gotchas for all 32 supported models.
 
 Rates are in tokens per second (`*` = lossless speculative verification, `GeoMean` = 3-prompt chat `tg128` across prose, code, and math; `pixelLM-10M` reports generated UTF-8 bytes per second; `Anima-Gem-2.9B` reports diffusion step and 28-step image latency; `EcoSlop-9B` reports classification prefill and docs/min throughput; `Bonsai 2 Vision` reports Mali/CPU ViT encode plus multimodal prefill/decode; `Ideogram 4` reports `256px` DiT step, VAE, and 1-step E2E latency).
 
@@ -12,7 +12,8 @@ Rates are in tokens per second (`*` = lossless speculative verification, `GeoMea
 | [ERNIE-4.5-0.3B-PT](ernie-4.5-0.3b.md) | GGUF `Q8_0` | **`921.88`** | `0.56 s` | **`90.63`** (`tg128`) | `0.84 GiB` | `6x A720` CPU plain (`--threads 6`) |
 | [Gemma 4 E2B-it](gemma-4-e2b.md) | GGUF `Q8_0` -> `TNPU0003` (`fast`/`bal`/`loss`) | **`656.45`** | `0.78 s` | **`42.47*`** (`tg128`) | `1.01 + 1.23 GiB` | 4-Complex `TNPU0003` `fast` + DSpark (`k=3`) |
 | [NVIDIA Nemotron-3.5-Bolt-E4B-4GB](nemotron-3.5-bolt-e4b.md) | GGUF `Q4_K_M` -> `TNPU0004` | **`243.24`** | `2.10 s` | **`20.77*`** GeoMean | `3.84 + 2.38 GiB` | 4-Complex `TNPU0004` + GPU Head + DFlash (`k=3`) |
-| [LFM3-1.7B](lfm3-1.7b.md) | GGUF `QAD-Q4_0` (`Q4_K_M`) | **`239.15`** | `2.14 s` | **`36.39`** GeoMean | `1.13 GiB` | `8x A720` CPU plain (`QAD-Q4_0`) |
+| [LFM3-1.7B](lfm3-1.7b.md) | GGUF `QAD-Q4_0` (`Q4_K_M`) + DFlash2 (`B=16`) | **`236.67`** | `2.16 s` | **`67.86*`** (`+90.4%`, `tau=3.63`) | `1.14 / 2.06 GiB` | `8x A720` CPU + DFlash2 (`k=3`) |
+| [LFM3-VL-2B](lfm3-vl-2b.md) | GGUF `QAD-Q4_0` + `mmproj-Q8_0` + DFlash2 | **`238.66`** (`567.3 ms` Mali ViT) | `0.83 s` (`384px`) | **`51.48*`** (`+44.0%`, `tau=2.57`) | `2.36 GiB` | `8x A720` + Mali ViT (`0.24`) + DFlash2 (`k=3`) |
 | [ZAYA1.5-8B-Diffusion](zaya1.5-8b-diffusion.md) | GGUF `Q4_K_M` | **`169.70`** | `3.02 s` | **`29.38`** GeoMean | `5.73 GiB` | `8x A720` CPU AR plain |
 | [LFM2-8B-A1B](lfm2-8b-a1b.md) | GGUF `Q4_K_M` | `152.82` warm (`141.49` med) | `3.35 s` | **`35.93`** warm (`30.88` med) | `9.59 GiB` | `8x A720` CPU (+ optional `--pld`) |
 | [MiniCPM5-15B-A2.5B](minicpm5-15b-a2.5b.md) | GGUF `Q4_K_M` | **`123.76`** | `4.14 s` | **`21.83`** (`tg128`) | `8.59 + 5.80 GiB` | Direct-C `TNPU0001` (`split112`, `--split-e 64`) |

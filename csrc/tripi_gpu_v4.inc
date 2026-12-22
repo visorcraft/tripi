@@ -196,6 +196,7 @@ int tripi_gpu_query_caps(TriPiGpuCaps *out) {
 // =========================================================================
 static struct {
     int      ready;
+    int      faulted;
     uint32_t NH, NKV, HD, max_ctx, max_M, kv_fmt, tile_len, max_tiles;
     VBuf     b_q, b_k, b_v, b_ks, b_vs, b_pm, b_pl, b_po, b_out;
     VPipe    p_part, p_merge;
@@ -385,7 +386,7 @@ int tripi_gpu_attn_run(
     uint32_t first_head, uint32_t head_count,
     float scale, float *out_all, double *out_ms
 ) {
-    if (!G_ATTN.ready || !q_all || !out_all || M == 0 || M > G_ATTN.max_M) return -1;
+    if (!G_ATTN.ready || G_ATTN.faulted || !q_all || !out_all || M == 0 || M > G_ATTN.max_M) return -1;
     if (first_head + head_count > G_ATTN.NH || pos0 + M > G_ATTN.max_ctx) return -1;
     const uint32_t qpos_max = pos0 + M - 1u;
     const uint32_t n_tiles = (qpos_max + 1u + G_ATTN.tile_len - 1u) / G_ATTN.tile_len;
@@ -396,8 +397,11 @@ int tripi_gpu_attn_run(
     memcpy(G_ATTN.b_q.map, q_all, q_bytes);
 
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-    VK_CHECK_RET(vkResetCommandBuffer(G_ATTN.cb, 0));
-    VK_CHECK_RET(vkBeginCommandBuffer(G_ATTN.cb, &bi));
+    if (vkResetCommandBuffer(G_ATTN.cb, 0) != VK_SUCCESS ||
+        vkBeginCommandBuffer(G_ATTN.cb, &bi) != VK_SUCCESS) {
+        G_ATTN.faulted = 1;
+        return -2;
+    }
 
     GAttnPartPC ppc = { G_ATTN.NH, G_ATTN.NKV, G_ATTN.HD, M, pos0, G_ATTN.tile_len, n_tiles, first_head, scale };
     vkCmdBindPipeline(G_ATTN.cb, VK_PIPELINE_BIND_POINT_COMPUTE, G_ATTN.p_part.pipe);
@@ -419,11 +423,14 @@ int tripi_gpu_attn_run(
     vkCmdPushConstants(G_ATTN.cb, G_ATTN.p_merge.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(mpc), &mpc);
     vkCmdDispatch(G_ATTN.cb, head_count, M, 1);
 
-    VK_CHECK_RET(vkEndCommandBuffer(G_ATTN.cb));
-    VK_CHECK_RET(vkResetFences(S.dev, 1, &G_ATTN.fence));
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &G_ATTN.cb };
-    VK_CHECK_RET(vkQueueSubmit(S.q, 1, &si, G_ATTN.fence));
-    VK_CHECK_RET(vkWaitForFences(S.dev, 1, &G_ATTN.fence, VK_TRUE, 5000000000ULL));
+    if (vkEndCommandBuffer(G_ATTN.cb) != VK_SUCCESS ||
+        vkResetFences(S.dev, 1, &G_ATTN.fence) != VK_SUCCESS ||
+        vkQueueSubmit(S.q, 1, &si, G_ATTN.fence) != VK_SUCCESS ||
+        vkWaitForFences(S.dev, 1, &G_ATTN.fence, VK_TRUE, 5000000000ULL) != VK_SUCCESS) {
+        G_ATTN.faulted = 1;
+        return -2;
+    }
 
     // Copy only the computed head slice [first_head .. first_head + head_count) so CPU heads stay intact!
     const float *src_all = (const float *)G_ATTN.b_out.map;
@@ -440,6 +447,7 @@ int tripi_gpu_attn_run(
 // =========================================================================
 static struct {
     int      ready;
+    int      faulted;
     uint32_t H, FF, max_M;
     VBuf     b_wgq, b_wgs, b_wuq, b_wus, b_wdq, b_wds;
     VBuf     b_xq, b_xs, b_og, b_ou, b_mq, b_ms, b_rscale, b_out;
@@ -663,9 +671,13 @@ int tripi_gpu_shared_run(
     }
     if (row_scale_opt) memcpy(G_SH.b_rscale.map, row_scale_opt, (size_t)M * sizeof(float));
 
+    if (G_SH.faulted) return -2;
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-    VK_CHECK_RET(vkResetCommandBuffer(G_SH.cb, 0));
-    VK_CHECK_RET(vkBeginCommandBuffer(G_SH.cb, &bi));
+    if (vkResetCommandBuffer(G_SH.cb, 0) != VK_SUCCESS ||
+        vkBeginCommandBuffer(G_SH.cb, &bi) != VK_SUCCESS) {
+        G_SH.faulted = 1;
+        return -2;
+    }
 
     VkMemoryBarrier mb = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -697,11 +709,14 @@ int tripi_gpu_shared_run(
     vkCmdPushConstants(G_SH.cb, G_SH.p_dn.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dpc), &dpc);
     vkCmdDispatch(G_SH.cb, (H + 15u) / 16u, (M + 7u) / 8u, 1);
 
-    VK_CHECK_RET(vkEndCommandBuffer(G_SH.cb));
-    VK_CHECK_RET(vkResetFences(S.dev, 1, &G_SH.fence));
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &G_SH.cb };
-    VK_CHECK_RET(vkQueueSubmit(S.q, 1, &si, G_SH.fence));
-    VK_CHECK_RET(vkWaitForFences(S.dev, 1, &G_SH.fence, VK_TRUE, 5000000000ULL));
+    if (vkEndCommandBuffer(G_SH.cb) != VK_SUCCESS ||
+        vkResetFences(S.dev, 1, &G_SH.fence) != VK_SUCCESS ||
+        vkQueueSubmit(S.q, 1, &si, G_SH.fence) != VK_SUCCESS ||
+        vkWaitForFences(S.dev, 1, &G_SH.fence, VK_TRUE, 5000000000ULL) != VK_SUCCESS) {
+        G_SH.faulted = 1;
+        return -2;
+    }
 
     memcpy(out_y, G_SH.b_out.map, (size_t)M * H * sizeof(float));
     if (out_ms) *out_ms = now_s() * 1e3 - t0;
@@ -1263,8 +1278,11 @@ int tripi_gpu_shared_bank_submit(int layer, const float *h_in, int M_in) {
     }
 
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-    VK_CHECK_RET(vkResetCommandBuffer(G_SHB.cb, 0));
-    VK_CHECK_RET(vkBeginCommandBuffer(G_SHB.cb, &bi));
+    if (vkResetCommandBuffer(G_SHB.cb, 0) != VK_SUCCESS ||
+        vkBeginCommandBuffer(G_SHB.cb, &bi) != VK_SUCCESS) {
+        G_SHB.faulted = 1;
+        return -2;
+    }
 
     VkMemoryBarrier mb = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -1310,10 +1328,13 @@ int tripi_gpu_shared_bank_submit(int layer, const float *h_in, int M_in) {
     vkCmdPipelineBarrier(G_SHB.cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                          0, 0, NULL, 1, &bmb_host, 0, NULL);
 
-    VK_CHECK_RET(vkEndCommandBuffer(G_SHB.cb));
-    VK_CHECK_RET(vkResetFences(S.dev, 1, &G_SHB.fence));
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &G_SHB.cb };
-    VK_CHECK_RET(vkQueueSubmit(S.q, 1, &si, G_SHB.fence));
+    if (vkEndCommandBuffer(G_SHB.cb) != VK_SUCCESS ||
+        vkResetFences(S.dev, 1, &G_SHB.fence) != VK_SUCCESS ||
+        vkQueueSubmit(S.q, 1, &si, G_SHB.fence) != VK_SUCCESS) {
+        G_SHB.faulted = 1;
+        return -2;
+    }
     G_SHB.in_flight = 1;
     return 0;
 }
@@ -1344,6 +1365,8 @@ int tripi_gpu_shared_bank_wait_add(int M_in, float *out_accum) {
 // =========================================================================
 static struct {
     int      ready;
+    int      faulted;
+    int      in_flight;
     uint32_t NH, HD, max_M;
     VBuf     b_q, b_k, b_v, b_out;
     VPipe    p_attn;
@@ -1359,6 +1382,11 @@ typedef struct {
 } GAnimaAttnPC;
 
 void tripi_gpu_anima_attn_free(void) {
+    if (G_ANIMA_ATTN.faulted || G_ANIMA_ATTN.in_flight) {
+        /* Quarantine permanently if a fence/submit faulted so in-flight GPU buffers are never freed. */
+        G_ANIMA_ATTN.ready = 0;
+        return;
+    }
     if (S.vk_ready && S.dev) {
         if (G_ANIMA_ATTN.ready) vkDeviceWaitIdle(S.dev);
         if (G_ANIMA_ATTN.cb && S.pool) vkFreeCommandBuffers(S.dev, S.pool, 1, &G_ANIMA_ATTN.cb);
@@ -1434,7 +1462,8 @@ int tripi_gpu_anima_attn_submit(
     const float *q_f32, const float *k_f32, const float *v_f32,
     uint32_t M, uint32_t first_head, uint32_t head_count, float scale
 ) {
-    if (!G_ANIMA_ATTN.ready || !q_f32 || !k_f32 || !v_f32 ||
+    if (!G_ANIMA_ATTN.ready || G_ANIMA_ATTN.faulted || G_ANIMA_ATTN.in_flight ||
+        !q_f32 || !k_f32 || !v_f32 ||
         M == 0 || M > G_ANIMA_ATTN.max_M || head_count == 0 ||
         first_head + head_count > G_ANIMA_ATTN.NH) return -1;
 
@@ -1467,31 +1496,42 @@ int tripi_gpu_anima_attn_submit(
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
-    VK_CHECK_RET(vkBeginCommandBuffer(G_ANIMA_ATTN.cb, &bi));
+    if (vkResetCommandBuffer(G_ANIMA_ATTN.cb, 0) != VK_SUCCESS ||
+        vkBeginCommandBuffer(G_ANIMA_ATTN.cb, &bi) != VK_SUCCESS) {
+        G_ANIMA_ATTN.faulted = 1;
+        return -2;
+    }
     GAnimaAttnPC pc = { NH, HD, M, scale_log2e, 0u, first_head };
     vkCmdBindPipeline(G_ANIMA_ATTN.cb, VK_PIPELINE_BIND_POINT_COMPUTE, G_ANIMA_ATTN.p_attn.pipe);
     vkCmdBindDescriptorSets(G_ANIMA_ATTN.cb, VK_PIPELINE_BIND_POINT_COMPUTE, G_ANIMA_ATTN.p_attn.pl,
                             0, 1, &G_ANIMA_ATTN.p_attn.ds, 0, NULL);
     vkCmdPushConstants(G_ANIMA_ATTN.cb, G_ANIMA_ATTN.p_attn.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
     vkCmdDispatch(G_ANIMA_ATTN.cb, (M + 3u) / 4u, head_count, 1);
-    VK_CHECK_RET(vkEndCommandBuffer(G_ANIMA_ATTN.cb));
-
-    VK_CHECK_RET(vkResetFences(S.dev, 1, &G_ANIMA_ATTN.fence));
     VkSubmitInfo si = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .commandBufferCount = 1,
         .pCommandBuffers = &G_ANIMA_ATTN.cb,
     };
-    VK_CHECK_RET(vkQueueSubmit(S.q, 1, &si, G_ANIMA_ATTN.fence));
+    if (vkEndCommandBuffer(G_ANIMA_ATTN.cb) != VK_SUCCESS ||
+        vkResetFences(S.dev, 1, &G_ANIMA_ATTN.fence) != VK_SUCCESS ||
+        vkQueueSubmit(S.q, 1, &si, G_ANIMA_ATTN.fence) != VK_SUCCESS) {
+        G_ANIMA_ATTN.faulted = 1;
+        return -2;
+    }
+    G_ANIMA_ATTN.in_flight = 1;
     return 0;
 }
 
 int tripi_gpu_anima_attn_wait(
     float *out_f32, uint32_t M, uint32_t first_head, uint32_t head_count
 ) {
-    if (!G_ANIMA_ATTN.ready || !out_f32) return -1;
-    VkResult wr = vkWaitForFences(S.dev, 1, &G_ANIMA_ATTN.fence, VK_TRUE, 10000000000ULL);
-    if (wr != VK_SUCCESS) return -2;
+    if (!G_ANIMA_ATTN.ready || G_ANIMA_ATTN.faulted || !G_ANIMA_ATTN.in_flight || !out_f32) return -1;
+    VkResult wr = vkWaitForFences(S.dev, 1, &G_ANIMA_ATTN.fence, VK_TRUE, 5000000000ULL);
+    if (wr != VK_SUCCESS) {
+        G_ANIMA_ATTN.faulted = 1;
+        return -2;
+    }
+    G_ANIMA_ATTN.in_flight = 0;
 
     const uint32_t NH = G_ANIMA_ATTN.NH;
     const uint32_t HD = G_ANIMA_ATTN.HD;

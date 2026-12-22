@@ -5652,6 +5652,7 @@ void tripi_head_launch(const float *h_raw, const float *w_out, float eps, int M)
             VkResult svr = vkQueueSubmit(S.q, 1, &si, VK_NULL_HANDLE);
             if (svr != VK_SUCCESS) {
                 cix_vk_log(TRIPI_VK_ERR_VK_CALL, svr, "vkQueueSubmit(head_q4)", __LINE__);
+                __atomic_store_n(&S.gpu_head_faulted, 1, __ATOMIC_RELEASE);
                 run_gpu = 0;
                 run_cpu = 0;
                 gpu_submit_err = 1;
@@ -5660,6 +5661,7 @@ void tripi_head_launch(const float *h_raw, const float *w_out, float eps, int M)
             VkResult svr = vkQueueSubmit(S.q, 1, &si, S.fence);
             if (svr != VK_SUCCESS) {
                 cix_vk_log(TRIPI_VK_ERR_VK_CALL, svr, "vkQueueSubmit(head)", __LINE__);
+                __atomic_store_n(&S.gpu_head_faulted, 1, __ATOMIC_RELEASE);
                 run_gpu = 0;
                 run_cpu = 0;
                 gpu_submit_err = 1;
@@ -6359,7 +6361,9 @@ void tripi_mtp_head_run(const float *x_raw, const float *w_out, float eps,
 }
 
 static void *alloc_copy64(const void *src, size_t nbytes) {
-    void *p = aligned_alloc(64, (nbytes + 63) & ~63ULL);
+    if (!src || nbytes == 0) return NULL;
+    void *p = aligned_alloc(64, (nbytes + 63u) & ~63ULL);
+    if (!p) return NULL;
     memcpy(p, src, nbytes);
     return p;
 }
@@ -6375,12 +6379,13 @@ int tripi_mtp_full_init(int vocab, int H, int H_out, int NH, int FF, int W_swa, 
     if (!S.pool_ready) tripi_init_pool(7, NULL);
     tripi_mtp_head_init(vocab, H, head_wq, head_ws);
 
-    S.use_mtp_full = 1;
+    S.use_mtp_full = 0;
     S.mf_vocab = vocab; S.mf_H = H; S.mf_H_out = H_out; S.mf_NH = NH;
     S.mf_FF = FF; S.mf_W_swa = W_swa; S.mf_eps = eps; S.mf_tmax = tmax;
     S.mf_emb_wq = emb_wq;
     S.mf_emb_ws = emb_ws;
 
+    int oom = 0;
     S.mf_pre_wq  = alloc_copy64(pre_wq,  (size_t)H * (2 * H_out));
     S.mf_pre_ws  = alloc_copy64(pre_ws,  (size_t)H * (2 * H_out / 32) * 2);
     S.mf_post_wq = alloc_copy64(post_wq, (size_t)H_out * H);
@@ -6388,8 +6393,11 @@ int tripi_mtp_full_init(int vocab, int H, int H_out, int NH, int FF, int W_swa, 
     S.mf_w_out   = alloc_copy64(w_out,   (size_t)H * 4);
     S.mf_cs_loc  = alloc_copy64(cs_loc,  (size_t)tmax * 256 * 4);
     S.mf_cs_glo  = alloc_copy64(cs_glo,  (size_t)tmax * 512 * 4);
+    if (!S.mf_pre_wq || !S.mf_pre_ws || !S.mf_post_wq || !S.mf_post_ws ||
+        !S.mf_w_out || !S.mf_cs_loc || !S.mf_cs_glo) oom = 1;
 
-    for (int l = 0; l < 4; l++) {
+    memset(S.mf_L, 0, sizeof(S.mf_L));
+    for (int l = 0; l < 4 && !oom; l++) {
         int hd = layers[l].hd, qn = NH * hd;
         S.mf_L[l].hd = hd; S.mf_L[l].is_swa = layers[l].is_swa;
         S.mf_L[l].q_wq  = alloc_copy64(layers[l].q_wq,  (size_t)qn * H);
@@ -6405,12 +6413,38 @@ int tripi_mtp_full_init(int vocab, int H, int H_out, int NH, int FF, int W_swa, 
         S.mf_L[l].w_ffn   = alloc_copy64(layers[l].w_ffn,   (size_t)H * 4);
         S.mf_L[l].wv_attn = alloc_copy64(layers[l].wv_attn, (size_t)(H + 1) * 4);
         S.mf_L[l].wv_ffw  = alloc_copy64(layers[l].wv_ffw,  (size_t)(H + 1) * 4);
+        if (!S.mf_L[l].q_wq || !S.mf_L[l].q_ws || !S.mf_L[l].o_wq || !S.mf_L[l].o_ws ||
+            !S.mf_L[l].gu_wq || !S.mf_L[l].gu_ws || !S.mf_L[l].dn_wq || !S.mf_L[l].dn_ws ||
+            !S.mf_L[l].w_in || !S.mf_L[l].qnw || !S.mf_L[l].w_ffn ||
+            !S.mf_L[l].wv_attn || !S.mf_L[l].wv_ffw) {
+            oom = 1;
+        }
     }
 
-    S.mf_k_loc = aligned_alloc(64, (size_t)(W_swa + 32) * 256 * 4);
-    S.mf_v_loc = aligned_alloc(64, (size_t)(W_swa + 32) * 256 * 4);
-    S.mf_k_glo = aligned_alloc(64, (size_t)tmax * 512 * 4);
-    S.mf_v_glo = aligned_alloc(64, (size_t)tmax * 512 * 4);
+    S.mf_k_loc = oom ? NULL : aligned_alloc(64, (size_t)(W_swa + 32) * 256 * 4);
+    S.mf_v_loc = oom ? NULL : aligned_alloc(64, (size_t)(W_swa + 32) * 256 * 4);
+    S.mf_k_glo = oom ? NULL : aligned_alloc(64, (size_t)tmax * 512 * 4);
+    S.mf_v_glo = oom ? NULL : aligned_alloc(64, (size_t)tmax * 512 * 4);
+    if (!S.mf_k_loc || !S.mf_v_loc || !S.mf_k_glo || !S.mf_v_glo) oom = 1;
+
+    if (oom) {
+        free(S.mf_pre_wq); free(S.mf_pre_ws); free(S.mf_post_wq); free(S.mf_post_ws);
+        free(S.mf_w_out); free(S.mf_cs_loc); free(S.mf_cs_glo);
+        S.mf_pre_wq = NULL; S.mf_pre_ws = NULL; S.mf_post_wq = NULL; S.mf_post_ws = NULL;
+        S.mf_w_out = NULL; S.mf_cs_loc = NULL; S.mf_cs_glo = NULL;
+        for (int l = 0; l < 4; l++) {
+            free(S.mf_L[l].q_wq); free(S.mf_L[l].q_ws); free(S.mf_L[l].o_wq); free(S.mf_L[l].o_ws);
+            free(S.mf_L[l].gu_wq); free(S.mf_L[l].gu_ws); free(S.mf_L[l].dn_wq); free(S.mf_L[l].dn_ws);
+            free(S.mf_L[l].w_in); free(S.mf_L[l].qnw); free(S.mf_L[l].w_ffn);
+            free(S.mf_L[l].wv_attn); free(S.mf_L[l].wv_ffw);
+        }
+        memset(S.mf_L, 0, sizeof(S.mf_L));
+        free(S.mf_k_loc); free(S.mf_v_loc); free(S.mf_k_glo); free(S.mf_v_glo);
+        S.mf_k_loc = NULL; S.mf_v_loc = NULL; S.mf_k_glo = NULL; S.mf_v_glo = NULL;
+        S.use_mtp_full = 0;
+        return -1;
+    }
+    S.use_mtp_full = 1;
     return 0;
 }
 

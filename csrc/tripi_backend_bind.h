@@ -76,6 +76,7 @@ typedef struct {
     __typeof__(tripi_dflash2_get_ctx_len)       *dflash2_get_ctx_len;
     __typeof__(tripi_dflash2_set_tier2)         *dflash2_set_tier2;
     __typeof__(tripi_dflash2_step)              *dflash2_step;
+    __typeof__(tripi_dflash2_max_block_size)    *dflash2_max_block_size;
     __typeof__(tripi_zaya_draft_init)           *zaya_draft_init;
     __typeof__(tripi_zaya_draft_step)           *zaya_draft_step;
     __typeof__(tripi_zaya_draft_free)           *zaya_draft_free;

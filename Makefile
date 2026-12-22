@@ -362,6 +362,13 @@ test-gauntlet-unit:
 test-recall-mcp-unit:
 	bash tests/host/test_recall_mcp_unit.sh
 
+test-lfm3-vl-unit:
+	cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -Icsrc \
+	   tests/host/test_lfm3_vl_unit.c csrc/tripi_mm.c csrc/tripi_backend_bind.c \
+	   csrc/tripi_gguf.c csrc/tripi_json.c csrc/tripi_tokenizer.c csrc/tripi_png.c csrc/tripi_hash.c \
+	   -lm -ldl -lpthread -o /tmp/tripi_test_lfm3_vl_unit && \
+	   /tmp/tripi_test_lfm3_vl_unit && rm -f /tmp/tripi_test_lfm3_vl_unit
+
 # ---- Sanitizer-instrumented build graph (ASan + UBSan) ----
 $(SAN_OBJ)/%.o: csrc/%.c $(SANFLAGS_STAMP) | $(SAN_OBJ)
 	$(CC_CMD) $(SAN_FLAGS) -MMD -MP -MF $(@:.o=.d) -c $< -o $@
@@ -468,6 +475,8 @@ sanitize: check-version $(SPVS) $(BUILD_SAN)/tripi-test-san $(BUILD_SAN)/tripi-p
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter glimmer_atem_parse_stream
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter glimmer_math_parity
 	$(SAN_ENV) TRIPI_TEST_VISION_LIB=./$(BUILD_SAN)/libtripi_vision.so ./$(BUILD_SAN)/tripi-test-san --filter glimmer_vision_parity
+	$(SAN_ENV) TRIPI_TEST_VISION_LIB=./$(BUILD_SAN)/libtripi_vision.so ./$(BUILD_SAN)/tripi-test-san --filter lfm3vl_vision_parity
+	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter v2_attn_parity
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter anima_png_and_base64
 	$(SAN_ENV) TRIPI_MODELS_DIR=/nonexistent ./$(BUILD_SAN)/tripi-test-san --filter anima_dit_unit
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter detect_pool_heads_unit

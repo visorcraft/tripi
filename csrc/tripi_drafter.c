@@ -150,6 +150,7 @@ struct TriPiDrafter {
     fn_cix_df_get_int        df_get_ctx;
     fn_cix_df_set_tier2      df_set_tier2;
     fn_cix_df_step           df_step;
+    int                      cix_max_B;
 
     /* Owned zero-copy mmap for prepacked tripi_packed .bin OR TriPiPackCache */
     uint8_t                 *mm_base;
@@ -177,6 +178,7 @@ static int dr_bind_cix(TriPiDrafter *dr, const char *spv_dir, char *err, size_t 
     dr->df_get_ctx      = cix.dflash2_get_ctx_len;
     dr->df_set_tier2    = cix.dflash2_set_tier2;
     dr->df_step         = cix.dflash2_step;
+    dr->cix_max_B       = cix.dflash2_max_block_size ? cix.dflash2_max_block_size() : 8;
     if (!dr->init_pool || !dr->pack_i8mm4 || !dr->pack_q4_gsq ||
         !dr->dflash2_init_ex || !dr->dspark_init || !dr->df_step) {
         dr_set_err(err, err_cap, "libtripi_cix.so missing required DSpark/DFlash2 symbols");
@@ -651,7 +653,7 @@ static int dr_init_from_gguf(TriPiDrafter *dr, const char *gguf_path, const TriP
     int NKV = (int)tripi_gguf_arch_i64(dg, "attention.head_count_kv", NH);
     int HD  = (int)tripi_gguf_arch_i64(dg, "attention.key_length", NH > 0 ? H / NH : 128);
     int B   = (int)tripi_gguf_arch_i64(dg, "block_size", 8);
-    if (B > 8) B = 8; /* DFlash2 NEON USMMLA microkernels run up to M=8 in a single weight pass */
+    if (B > 16) B = 16; /* DFlash2 NEON USMMLA microkernels support up to M=16 (1..2 tiles of 8) */
     float eps   = (float)tripi_gguf_arch_f64(dg, "attention.layer_norm_rms_epsilon", 1e-6);
     float theta = (float)tripi_gguf_arch_f64(dg, "rope.freq_base", 10000000.0);
     float emb_scale = (float)tripi_gguf_arch_f64(dg, "embedding_scale", 1.0);
@@ -668,9 +670,20 @@ static int dr_init_from_gguf(TriPiDrafter *dr, const char *gguf_path, const TriP
                    ? 1 : (int)tripi_gguf_arch_i64(dg, "attention.causal", 0);
     (void)arch;
 
-    if (nl <= 0 || nl > 32 || H <= 0 || FF <= 0 || NH <= 0) {
+    if (nl <= 0 || nl > 8 || H <= 0 || H > 8192 || FF <= 0 || FF > 20480 ||
+        NH <= 0 || NKV <= 0 || (NH % NKV) != 0 || HD <= 0 || (HD % 8) != 0 ||
+        B <= 0 || B > 16 || mask_id < 0 ||
+        (has_conv && (conv_g <= 0 || (H % conv_g) != 0 || topk <= 0 || topk > 32)) ||
+        (has_conv && has_sel && (rank <= 0 || rank > 512 || (rank % 4) != 0))) {
         tripi_gguf_close(dg);
-        dr_set_err(err, err_cap, "invalid drafter GGUF dimensions");
+        dr_set_err(err, err_cap, "invalid drafter GGUF dimensions (nl=%d H=%d FF=%d NH=%d NKV=%d HD=%d B=%d conv_g=%d topk=%d rank=%d)",
+                   nl, H, FF, NH, NKV, HD, B, conv_g, topk, rank);
+        return -1;
+    }
+    if (B > dr->cix_max_B) {
+        tripi_gguf_close(dg);
+        dr_set_err(err, err_cap, "libtripi_cix.so supports max block_size=%d (drafter requires B=%d)",
+                   dr->cix_max_B, B);
         return -1;
     }
 
@@ -681,6 +694,11 @@ static int dr_init_from_gguf(TriPiDrafter *dr, const char *gguf_path, const TriP
         return -1;
     }
     int n_aux = (int)tl_kv->v.arr.count;
+    if ((size_t)n_aux * (size_t)H > 32768u || (size_t)NH * (size_t)HD > 32768u) {
+        tripi_gguf_close(dg);
+        dr_set_err(err, err_cap, "drafter concatenated aux/attn dimension exceeds kernel limit (32768)");
+        return -1;
+    }
     bool target_is_gemma4 = (target_gguf && strcmp(tripi_gguf_arch(target_gguf), "gemma4") == 0);
     dr->info.nl = nl; dr->info.H = H; dr->info.FF = FF; dr->info.NH = NH;
     dr->info.NKV = NKV; dr->info.HD = HD; dr->info.B = B; dr->info.n_aux = n_aux;
