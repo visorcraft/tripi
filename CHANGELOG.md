@@ -2,7 +2,7 @@
 
 All notable changes to TriPi are documented in this file.
 
-## [Unreleased] (targeting post-`v1.15.2`, `VERSION` unchanged at `1.15.2`)
+## v1.16.0
 
 ### Added
 - **Foundations, Portable CI, Frozen C ABI & Fuzzing (Waves 1–2: `A1`–`A7`, `E1`, `E2`, `S2`, `D1`):**
@@ -25,9 +25,8 @@ All notable changes to TriPi are documented in this file.
 - **Gemma-4 MKKV Visibility, Literal-Hint Speculation, RFC 4648 Base64 & Board Hardening:** Enforced per-layer `kv_min_pos` visibility masking, rebase/tree-mask clamping, full-depth MKKV prefill, request-local `hint_pld` indexing, IEEE-754 bounds & canonical RFC 4648 base64 padding, binary `application/octet-stream` MKKV PUT, and ARM64 build/TLS/shutdown/metrics fixes; fixed `recall_compute_embed` double-free (`V1`).
 
 ### Verification
-- **Portable Host & AArch64 Cross-Check (`MEASURED` on `0c34462`):** `make ci-host` (**`90/90`** entries: `76` Make sanitizer/TSan targets + `3` Section-9 + `1` standalone + `10` dry runs), `12` fuzz corpora, `make ci-crosscheck` (`150` AArch64 TUs + `33` SPIR-V shaders), `make test-ci-gates` (**`22/22`**), `make check-version`, `git diff --check`, and `0` broken local Markdown links across all docs.
-- **CIX P1 Hardware Gate (`MEASURED` on `bf3d553` — Waves 1–7A + KV-Page Scoring Wave 7A/7B):** Native ARM64 GCC 16.2.0 `make -j8 WERROR=1` (`0` warnings across 33 shaders / 8 libs / 15 binaries), `make strict-test` (**`79/79`**, `0` skipped/failed, `0` `[BOARD-UNSAFE]`), `make sanitize WERROR=1` (**`55/55`**, `0` warnings), native ARM64 NEON/ABI/Python/packaging/container suites PASS, live **KV-Page Scoring Wave 7B** `Qwen3-30B-A3B` (`n_prompt=5,600`) **`+57.6%`** decode speedup (`9.76 -> 15.38 tok/s`, `58/58` byte-exact, `127.6 us` avg scoring), and live **R0/R1** `Gemma-4 E2B` matrix confirming `--recall-arbiter off` default.
-- **CIX P1 Final Wave 7B+8 Gate & Probes (`PENDING` on `0c34462`):** Live ARM64 `0c34462` build + `strict-test` (`79`) + `sanitize` (`55`) + live `R5`/`D8`/`T2`/`KV-Page 12K–16K`/`V2`/`X5`/`X7`/`X8` probes remain `PENDING` (verified `v1.15.2` `32`-model / `101`-target `bench/scoreboard.json` remains intact).
+- **Portable Host & AArch64 Cross-Check (`MEASURED` on `c2bb782` / `6c408bf`):** `make ci-host` (**`90/90`** entries: `76` Make sanitizer/TSan targets + `3` Section-9 + `1` standalone + `10` dry runs), `12` fuzz corpora (`202` seeds + `1,320,640` libFuzzer runs), `make ci-crosscheck` (`142/142` compiled AArch64 TUs + `33` SPIR-V shaders, `0` orphans), `make test-ci-gates` (**`22/22`**), `make check-version`, `git diff --check`, and `0` broken local Markdown links across all docs.
+- **CIX P1 Hardware Gate (`MEASURED` on `6c408bf` — Waves 1–8 + KV-Page Scoring Wave 7A/7B):** Native ARM64 GCC 16.2.0 `make -j8 WERROR=1` (**`0` warnings** across `33/33` shaders, `8/8` DSOs, and `17/17` binaries including `build/tripi-server`, `build/tripi-test`, `build/tripi-lora-train`, and `build/tripi-capture-mkkv`), `make strict-test` (**`79/79`**, `0` skipped/failed, `0` `[BOARD-UNSAFE]`), `make sanitize WERROR=1` (**`55/55`**, `0` warnings), native ARM64 NEON/ABI/Python/packaging/container & Wave 7B+8 suites PASS (`test-fanout-unit` `6/6` ARM64 ASan+UBSan+LSan PASS; ARM64 TSan `SIGILL` caveat documented in `docs/CI_AND_TESTING.md`), live **KV-Page Scoring Wave 7B** `Qwen3-30B-A3B` (`n_prompt=5,600`) **`+57.6%`** decode speedup (`9.76 -> 15.38 tok/s`, `58/58` byte-exact, `127.6 us` avg scoring), live **D8** 2-CPU-model validation (**`7/7`** PASS, `forced_kill_used=false`, `board_unsafe=false`), live **T2** bottleneck probes (`Gemma-4 E2B` & `SmolSwarm-9B`), live **Bolt-E4B R5** pre-capture probe (`RC=0`, `0` CMA `SLOT_ALLOC` errors, `4/4` QA parity, warm TTFT `-22.22%`, warm E2E `-8.87%`, `NO_GO_RETAIN_MANUAL_ONLY` at 128t), and live **R0/R1** `Gemma-4 E2B` matrix confirming `--recall-arbiter off` default. The verified `v1.15.2` `32`-model / `101`-target `bench/scoreboard.json` remains intact.
 
 ---
 
