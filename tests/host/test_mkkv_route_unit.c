@@ -1,0 +1,1080 @@
+/*
+ * test_mkkv_route_unit.c - Host ASan+UBSan+LSan and TSan unit suite for R5+R6:
+ *                          csrc/tripi_mkkv_route.{h,c} + scripts/run_mkkv_vs_text_probe.sh.
+ */
+#include <assert.h>
+#include <limits.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#include "tripi_mkkv.h"
+#include "tripi_mkkv_cache.h"
+#include "tripi_mkkv_route.h"
+
+/* ============================================================================
+ * Minimal MKKV v2 Valid Blob Builders (using real tripi_mkkv_encode_v2_from_f16_layers)
+ * ============================================================================ */
+
+static uint8_t *build_valid_mkkv_v2_blob(uint8_t scope_id, uint8_t quant_v2_id,
+                                         uint16_t n_kv_heads, uint32_t n_tokens,
+                                         size_t *out_len) {
+    const uint16_t *lids = NULL;
+    size_t n_layers = 0u;
+    assert(tripi_mkkv_scope_layers(scope_id, &lids, &n_layers) == 0);
+    assert(n_layers > 0u && n_layers <= TRIPI_MKKV_MAX_LAYERS);
+
+    uint8_t qv2[TRIPI_MKKV_MAX_LAYERS];
+    uint16_t *kbufs[TRIPI_MKKV_MAX_LAYERS];
+    uint16_t *vbufs[TRIPI_MKKV_MAX_LAYERS];
+    const uint16_t *kptrs[TRIPI_MKKV_MAX_LAYERS];
+    const uint16_t *vptrs[TRIPI_MKKV_MAX_LAYERS];
+
+    for (size_t i = 0u; i < n_layers; i++) {
+        qv2[i] = quant_v2_id;
+        bool is_glob = tripi_mkkv_is_global_layer(lids[i]);
+        size_t hd = is_glob ? 512u : 256u;
+        size_t elems = (size_t)n_tokens * (size_t)n_kv_heads * hd;
+        kbufs[i] = (uint16_t *)malloc(elems * sizeof(uint16_t));
+        vbufs[i] = (uint16_t *)malloc(elems * sizeof(uint16_t));
+        assert(kbufs[i] != NULL && vbufs[i] != NULL);
+        for (size_t e = 0u; e < elems; e++) {
+            float fk = (float)((int)((e + i * 7u) % 13u) - 6) * 0.125f;
+            float fv = -fk * 0.5f;
+            kbufs[i][e] = tripi_mkkv_f32_to_f16_bits(fk);
+            vbufs[i][e] = tripi_mkkv_f32_to_f16_bits(fv);
+        }
+        kptrs[i] = kbufs[i];
+        vptrs[i] = vbufs[i];
+    }
+
+    uint8_t *blob = NULL;
+    size_t blen = 0u;
+    char err[256] = {0};
+    int rc = tripi_mkkv_encode_v2_from_f16_layers(
+        scope_id, qv2, n_kv_heads, n_tokens, kptrs, vptrs, &blob, &blen, err, sizeof(err));
+    for (size_t i = 0u; i < n_layers; i++) {
+        free(kbufs[i]);
+        free(vbufs[i]);
+    }
+    if (rc != 0) {
+        fprintf(stderr, "encode_v2 failed: %s\n", err);
+        assert(rc == 0);
+    }
+    assert(blob != NULL && blen > 0u);
+    *out_len = blen;
+    return blob;
+}
+
+static void fill_default_backend(TriPiMkkvRouteBackendCtx *b) {
+    memset(b, 0, sizeof(*b));
+    b->family         = TRIPI_FAMILY_GEMMA4;
+    b->model_fp       = "gemma4-e4b-q4t-fp-v1";
+    b->tokenizer_fp   = "gemma4-sp-tok-fp-v1";
+    b->adapter_digest = NULL;
+    b->own_lim        = 24;
+    b->n_kv_heads     = 2;
+    b->hd_swa         = 256;
+    b->hd_glob        = 512;
+    b->local_kv_ring  = 576;
+    b->global_kv_ring = 2112;
+    b->kv_window      = 2048;
+    b->tmax           = 4096;
+    b->rope_dim       = 128;
+    b->rope_base      = 1000000.0;
+    b->can_batch      = true;
+}
+
+static void make_tokens(int32_t *dst, size_t n, int32_t seed) {
+    for (size_t i = 0u; i < n; i++) {
+        dst[i] = 100 + seed * 31 + (int32_t)(i % 997u);
+    }
+}
+
+static int put_verified_page(TriPiMkkvCache *cache,
+                             const TriPiMkkvRouteBackendCtx *b,
+                             const char *tenant_id,
+                             const char *handle,
+                             const char *doc_id,
+                             const char *doc_rev,
+                             uint8_t scope_id,
+                             uint8_t quant_v2_id,
+                             TriPiMkkvPosPolicy pos_policy,
+                             int32_t pos_offset,
+                             const int32_t *prefix_toks,
+                             size_t n_prefix_toks) {
+    size_t blen = 0u;
+    uint8_t *blob = build_valid_mkkv_v2_blob(scope_id, quant_v2_id, (uint16_t)b->n_kv_heads,
+                                             (uint32_t)n_prefix_toks, &blen);
+    TriPiMkkvParsed mp;
+    char err[192] = {0};
+    assert(tripi_mkkv_parse(blob, blen, &mp, err, sizeof(err)) == 0);
+
+    char psha[65];
+    assert(tripi_mkkv_compute_token_prefix_sha256(prefix_toks, n_prefix_toks, psha) == 0);
+
+    TriPiMkkvCtxCompatInput cci;
+    memset(&cci, 0, sizeof(cci));
+    cci.model_fp                 = b->model_fp;
+    cci.tokenizer_fp             = b->tokenizer_fp;
+    cci.adapter_digest           = b->adapter_digest;
+    cci.template_id              = "gemma";
+    cci.renderer_digest          = "rdr-v1";
+    cci.enable_thinking          = false;
+    cci.tenant_id                = tenant_id;
+    cci.doc_id                   = doc_id;
+    cci.doc_rev                  = doc_rev;
+    cci.compatible_prefix_sha256 = psha;
+    cci.pos_policy               = pos_policy;
+    cci.pos_offset               = pos_offset;
+    cci.kv_window                = b->kv_window;
+    cci.global_kv_ring           = b->global_kv_ring;
+    cci.rope_dim                 = b->rope_dim;
+    cci.rope_base                = b->rope_base;
+    tripi_mkkv_ctx_compat_bind_parsed(&cci, &mp);
+
+    TriPiMkkvPutMeta meta;
+    assert(tripi_mkkv_put_meta_set_server_verified(&meta, &cci) == 0);
+    int rc = tripi_mkkv_cache_put_ex(cache, tenant_id, handle, blob, blen, &meta);
+    free(blob);
+    return rc;
+}
+
+static void fill_good_input(TriPiMkkvRouteInput *in,
+                            TriPiMkkvCache *cache,
+                            const TriPiMkkvRouteBackendCtx *b,
+                            const TriPiMkkvRouteDocCandidate *cands,
+                            size_t n_cands,
+                            const int32_t *full_toks,
+                            size_t n_prefix,
+                            uint64_t tail_toks) {
+    memset(in, 0, sizeof(*in));
+    in->cache                  = cache;
+    in->backend                = b;
+    in->tenant_id              = "tenant-alpha";
+    in->template_id            = "gemma";
+    in->renderer_digest        = "rdr-v1";
+    in->enable_thinking        = false;
+    in->candidates             = cands;
+    in->n_candidates           = n_cands;
+    in->requested_pos_policy   = TRIPI_MKKV_POS_ZERO_OFFSET_EXACT;
+    in->requested_pos_offset   = 0;
+    in->rendered_prefix_tokens = full_toks;
+    in->n_prefix_tokens        = n_prefix;
+    in->full_prompt_tokens     = full_toks;
+    in->n_full_prompt_tokens   = n_prefix + (size_t)tail_toks;
+    in->tail_tokens            = tail_toks;
+    in->max_new                = 128;
+}
+
+/* ============================================================================
+ * Test 1: Opt-In Default OFF & CLI/Env Mode Precedence
+ * ============================================================================ */
+
+static void test_opt_in_off_default(void) {
+    TriPiMkkvRouteConfig cfg;
+    tripi_mkkv_route_config_default(&cfg);
+    assert(cfg.mode == TRIPI_MKKV_ROUTE_MODE_OFF);
+    assert(cfg.allowed_modes == TRIPI_MKKV_ROUTE_ALLOWED_FULL_ZERO_OFFSET);
+
+    /* Mode precedence: CLI > env > default OFF; conflicting CLI flags rejected. */
+    TriPiMkkvRouteMode m = TRIPI_MKKV_ROUTE_MODE_ON;
+    assert(tripi_mkkv_route_resolve_mode(false, false, NULL, &m) == 0 && m == TRIPI_MKKV_ROUTE_MODE_OFF);
+    assert(tripi_mkkv_route_resolve_mode(false, false, "shadow", &m) == 0 && m == TRIPI_MKKV_ROUTE_MODE_SHADOW);
+    assert(tripi_mkkv_route_resolve_mode(false, false, "on", &m) == 0 && m == TRIPI_MKKV_ROUTE_MODE_ON);
+    assert(tripi_mkkv_route_resolve_mode(true, false, "off", &m) == 0 && m == TRIPI_MKKV_ROUTE_MODE_ON);
+    assert(tripi_mkkv_route_resolve_mode(false, true, "on", &m) == 0 && m == TRIPI_MKKV_ROUTE_MODE_SHADOW);
+    assert(tripi_mkkv_route_resolve_mode(true, true, NULL, &m) == -1);
+    assert(tripi_mkkv_route_resolve_mode(false, false, "bogus", &m) == -1);
+
+    TriPiMkkvRouter *router = tripi_mkkv_router_create(&cfg);
+    assert(router != NULL);
+    assert(tripi_mkkv_router_mode(router) == TRIPI_MKKV_ROUTE_MODE_OFF);
+
+    TriPiMkkvCache *cache = tripi_mkkv_cache_create(64u * 1024u * 1024u, 16u);
+    assert(cache != NULL);
+    TriPiMkkvRouteBackendCtx b;
+    fill_default_backend(&b);
+
+    int32_t full_toks[256 + 64];
+    make_tokens(full_toks, 256 + 64, 1);
+    assert(put_verified_page(cache, &b, "tenant-alpha", "pg_off_1",
+                             "docs/spec.md", "rev1",
+                             TRIPI_MKKV_SCOPE_FULL_0_23, 3u,
+                             TRIPI_MKKV_POS_ZERO_OFFSET_EXACT, 0,
+                             full_toks, 256u) == TRIPI_MKKV_CACHE_OK);
+
+    TriPiMkkvRouteDocCandidate cand = { "docs/spec.md", "rev1", 8.5, true };
+    TriPiMkkvRouteInput in;
+    fill_good_input(&in, cache, &b, &cand, 1u, full_toks, 256u, 64u);
+
+    TriPiMkkvRouteDecision dec;
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0);
+    assert(dec.use_mkkv == false);
+    assert(dec.fallback_to_text == true);
+    assert(dec.reason == TRIPI_MKKV_ROUTE_REASON_DISABLED);
+    assert(dec.page_ref == NULL);
+    assert(tripi_mkkv_cache_active_refs(cache) == 0u);
+
+    tripi_mkkv_router_destroy(router);
+    tripi_mkkv_cache_destroy(cache);
+    printf("[PASS] test_opt_in_off_default\n");
+}
+
+/* ============================================================================
+ * Test 2: Shadow Mode Comparison Against R5 Cases (Zero Ref Leak / Zero Mutation)
+ * ============================================================================ */
+
+static void test_shadow_mode_vs_r5(void) {
+    TriPiMkkvRouteConfig cfg;
+    tripi_mkkv_route_config_default(&cfg);
+    cfg.mode = TRIPI_MKKV_ROUTE_MODE_SHADOW;
+    TriPiMkkvRouter *router = tripi_mkkv_router_create(&cfg);
+    assert(router != NULL);
+
+    TriPiMkkvCache *cache = tripi_mkkv_cache_create(64u * 1024u * 1024u, 16u);
+    TriPiMkkvRouteBackendCtx b;
+    fill_default_backend(&b);
+
+    int32_t full_toks[256 + 64];
+    make_tokens(full_toks, 256 + 64, 2);
+    assert(put_verified_page(cache, &b, "tenant-alpha", "pg_sh_1",
+                             "docs/r5_alpha.md", "v1",
+                             TRIPI_MKKV_SCOPE_FULL_0_23, 3u,
+                             TRIPI_MKKV_POS_ZERO_OFFSET_EXACT, 0,
+                             full_toks, 256u) == TRIPI_MKKV_CACHE_OK);
+
+    TriPiMkkvRouteDocCandidate cand = { "docs/r5_alpha.md", "v1", 9.0, true };
+    TriPiMkkvRouteInput in;
+    fill_good_input(&in, cache, &b, &cand, 1u, full_toks, 256u, 64u);
+
+    /* Case A: Cold turn -> R5 winner -> shadow_would_route == true, use_mkkv == false! */
+    TriPiMkkvRouteDecision dec;
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0);
+    assert(dec.mode == TRIPI_MKKV_ROUTE_MODE_SHADOW);
+    assert(dec.use_mkkv == false);
+    assert(dec.shadow_would_route == true);
+    assert(dec.fallback_to_text == true);
+    assert(dec.skip_recall_text_merge == false);
+    assert(dec.page_ref == NULL);
+    assert(dec.reason == TRIPI_MKKV_ROUTE_REASON_SHADOW_WOULD_ROUTE);
+    assert(tripi_mkkv_cache_active_refs(cache) == 0u);
+    tripi_mkkv_route_record_shadow_r5_compare(router, &dec, true);
+
+    /* Case B: Warm repeated turn with high split-prefix hit -> warm text wins! */
+    in.expected_warm_prefix_hit_tokens = 240u;
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0);
+    assert(dec.use_mkkv == false);
+    assert(dec.shadow_would_route == false);
+    assert(dec.fallback_to_text == true);
+    assert(dec.reason == TRIPI_MKKV_ROUTE_REASON_OPPORTUNITY_COST);
+    assert(tripi_mkkv_cache_active_refs(cache) == 0u);
+    tripi_mkkv_route_record_shadow_r5_compare(router, &dec, false);
+
+    TriPiMkkvRouteStats st;
+    tripi_mkkv_router_snapshot(router, &st);
+    assert(st.decisions_total == 2u);
+    assert(st.routed_total == 0u);
+    assert(st.shadow_would_route_total == 1u);
+    assert(st.shadow_fallback_total == 1u);
+    assert(st.shadow_r5_agreements == 2u);
+    assert(st.shadow_r5_disagreements == 0u);
+
+    char prom[4096];
+    size_t req = tripi_mkkv_route_format_prometheus(&st, prom, sizeof(prom));
+    assert(req > 0u && req < sizeof(prom));
+    assert(strstr(prom, "tripi_mkkv_auto_route_shadow_r5_total{match=\"agree\"} 2") != NULL);
+
+    tripi_mkkv_router_destroy(router);
+    tripi_mkkv_cache_destroy(cache);
+    printf("[PASS] test_shadow_mode_vs_r5\n");
+}
+
+/* ============================================================================
+ * Test 3: Verified vs Forged Client Provenance & Tenant / Auth Isolation
+ * ============================================================================ */
+
+static void test_provenance_and_auth_isolation(void) {
+    TriPiMkkvRouteConfig cfg;
+    tripi_mkkv_route_config_default(&cfg);
+    cfg.mode = TRIPI_MKKV_ROUTE_MODE_ON;
+    TriPiMkkvRouter *router = tripi_mkkv_router_create(&cfg);
+    TriPiMkkvCache *cache = tripi_mkkv_cache_create(64u * 1024u * 1024u, 16u);
+    TriPiMkkvRouteBackendCtx b;
+    fill_default_backend(&b);
+
+    int32_t full_toks[256 + 64];
+    make_tokens(full_toks, 256 + 64, 3);
+    char psha[65];
+    assert(tripi_mkkv_compute_token_prefix_sha256(full_toks, 256u, psha) == 0);
+
+    /* 1. Client attempts to forge SERVER_VERIFIED in JSON -> rejected by R4 parser. */
+    char forged_json[512];
+    snprintf(forged_json, sizeof(forged_json),
+             "{\"doc_id\":\"docs/forged.md\",\"compatible_prefix_sha256\":\"%s\","
+             "\"provenance_trust\":\"server_verified\"}", psha);
+    TriPiMkkvPutMeta forged_meta;
+    char jerr[128] = {0};
+    assert(tripi_mkkv_cache_parse_put_meta_json(forged_json, strlen(forged_json),
+                                                &forged_meta, jerr, sizeof(jerr)) == -1);
+
+    /* 2. Client-uploaded untrusted page with valid doc_id + prefix_sha256 MUST NOT route! */
+    size_t blen = 0u;
+    uint8_t *blob = build_valid_mkkv_v2_blob(TRIPI_MKKV_SCOPE_FULL_0_23, 3u, 2u, 256u, &blen);
+    TriPiMkkvPutMeta client_meta;
+    assert(tripi_mkkv_put_meta_set_client(&client_meta, "docs/forged.md", "v1", psha) == 0);
+    assert(client_meta.provenance_trust == TRIPI_MKKV_PROV_CLIENT_UNTRUSTED);
+    assert(tripi_mkkv_cache_put_ex(cache, "tenant-alpha", "pg_client", blob, blen, &client_meta)
+           == TRIPI_MKKV_CACHE_OK);
+    free(blob);
+
+    TriPiMkkvRouteDocCandidate c_forged = { "docs/forged.md", "v1", 9.5, true };
+    TriPiMkkvRouteInput in;
+    fill_good_input(&in, cache, &b, &c_forged, 1u, full_toks, 256u, 64u);
+
+    TriPiMkkvRouteDecision dec;
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0);
+    assert(dec.use_mkkv == false);
+    assert(dec.fallback_to_text == true);
+    assert(dec.reason == TRIPI_MKKV_ROUTE_REASON_CACHE_MISS);
+    assert(dec.page_ref == NULL);
+
+    /* 3. Now insert a genuinely SERVER_VERIFIED page for tenant-alpha. */
+    assert(put_verified_page(cache, &b, "tenant-alpha", "pg_srv",
+                             "docs/trusted.md", "v1",
+                             TRIPI_MKKV_SCOPE_FULL_0_23, 3u,
+                             TRIPI_MKKV_POS_ZERO_OFFSET_EXACT, 0,
+                             full_toks, 256u) == TRIPI_MKKV_CACHE_OK);
+
+    /* Cross-tenant access by tenant-beta MUST miss. */
+    TriPiMkkvRouteDocCandidate c_trusted = { "docs/trusted.md", "v1", 9.5, true };
+    fill_good_input(&in, cache, &b, &c_trusted, 1u, full_toks, 256u, 64u);
+    in.tenant_id = "tenant-beta";
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0);
+    assert(dec.use_mkkv == false);
+    assert(dec.reason == TRIPI_MKKV_ROUTE_REASON_CACHE_MISS);
+
+    /* Unauthorized document candidate for tenant-alpha MUST fail closed. */
+    TriPiMkkvRouteDocCandidate c_unauth = { "docs/trusted.md", "v1", 9.5, false };
+    fill_good_input(&in, cache, &b, &c_unauth, 1u, full_toks, 256u, 64u);
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0);
+    assert(dec.use_mkkv == false);
+    assert(dec.reason == TRIPI_MKKV_ROUTE_REASON_UNAUTHORIZED);
+
+    /* Authorized tenant-alpha with exact verified prefix routes cleanly! */
+    fill_good_input(&in, cache, &b, &c_trusted, 1u, full_toks, 256u, 64u);
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0);
+    assert(dec.use_mkkv == true);
+    assert(dec.fallback_to_text == false);
+    assert(dec.skip_recall_text_merge == true);
+    assert(dec.disable_prefix_reuse == true);
+    assert(dec.disable_checkpoint_save == true);
+    assert(dec.page_ref != NULL);
+    assert(dec.pos_offset == 0);
+    assert(dec.replaced_prefix_tokens == 256u);
+    assert(dec.tail_tokens == 64u);
+    assert(tripi_mkkv_cache_active_refs(cache) == 1u);
+    tripi_mkkv_cache_release(cache, dec.page_ref);
+    assert(tripi_mkkv_cache_active_refs(cache) == 0u);
+
+    tripi_mkkv_router_destroy(router);
+    tripi_mkkv_cache_destroy(cache);
+    printf("[PASS] test_provenance_and_auth_isolation\n");
+}
+
+/* ============================================================================
+ * Test 4: Strict Exclusion of Approximate Modes (TOP_17_23 & FA_5_11_17_23@offset)
+ * ============================================================================ */
+
+static void test_approximate_mode_exclusion(void) {
+    TriPiMkkvRouteConfig cfg;
+    tripi_mkkv_route_config_default(&cfg);
+    cfg.mode = TRIPI_MKKV_ROUTE_MODE_ON;
+    /* Attempt to pass unknown/extra bits in allowed_modes -> must be masked out! */
+    cfg.allowed_modes = 0xFFFFFFFFu;
+    TriPiMkkvRouter *router = tripi_mkkv_router_create(&cfg);
+    TriPiMkkvCache *cache = tripi_mkkv_cache_create(64u * 1024u * 1024u, 16u);
+    TriPiMkkvRouteBackendCtx b;
+    fill_default_backend(&b);
+
+    int32_t full_toks[256 + 64];
+    make_tokens(full_toks, 256 + 64, 4);
+
+    /* Put server-verified TOP_17_23 @ 0 (partial layers) and FA_5_11_17_23 @ 64 (nonzero offset). */
+    assert(put_verified_page(cache, &b, "tenant-alpha", "pg_top17",
+                             "docs/partial.md", "v1",
+                             TRIPI_MKKV_SCOPE_TOP_17_23, 3u,
+                             TRIPI_MKKV_POS_ZERO_OFFSET_EXACT, 0,
+                             full_toks, 256u) == TRIPI_MKKV_CACHE_OK);
+    assert(put_verified_page(cache, &b, "tenant-alpha", "pg_fa4",
+                             "docs/rebased.md", "v1",
+                             TRIPI_MKKV_SCOPE_FA_5_11_17_23, 3u,
+                             TRIPI_MKKV_POS_GLOBAL_ROPE_REBASED, 64,
+                             full_toks, 256u) == TRIPI_MKKV_CACHE_OK);
+
+    /* 1. Partial layers TOP_17_23 @ 0 MUST NOT route! */
+    TriPiMkkvRouteDocCandidate c_part = { "docs/partial.md", "v1", 9.0, true };
+    TriPiMkkvRouteInput in;
+    fill_good_input(&in, cache, &b, &c_part, 1u, full_toks, 256u, 64u);
+    TriPiMkkvRouteDecision dec;
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0);
+    assert(dec.use_mkkv == false);
+    assert(dec.fallback_to_text == true);
+    assert(dec.page_ref == NULL);
+
+    /* 2. Nonzero offset FA_5_11_17_23 @ 64 MUST NOT route (explicit APPROX_MODE_EXCLUDED)! */
+    TriPiMkkvRouteDocCandidate c_fa = { "docs/rebased.md", "v1", 9.0, true };
+    fill_good_input(&in, cache, &b, &c_fa, 1u, full_toks, 256u, 64u);
+    in.requested_pos_policy = TRIPI_MKKV_POS_GLOBAL_ROPE_REBASED;
+    in.requested_pos_offset = 64;
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0);
+    assert(dec.use_mkkv == false);
+    assert(dec.reason == TRIPI_MKKV_ROUTE_REASON_APPROX_MODE_EXCLUDED);
+    assert(dec.page_ref == NULL);
+
+    /* 3. Nonzero offset even with ZERO_OFFSET_EXACT enum MUST be rejected! */
+    in.requested_pos_policy = TRIPI_MKKV_POS_ZERO_OFFSET_EXACT;
+    in.requested_pos_offset = 1;
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0);
+    assert(dec.use_mkkv == false);
+    assert(dec.reason == TRIPI_MKKV_ROUTE_REASON_APPROX_MODE_EXCLUDED);
+
+    assert(tripi_mkkv_cache_active_refs(cache) == 0u);
+    tripi_mkkv_router_destroy(router);
+    tripi_mkkv_cache_destroy(cache);
+    printf("[PASS] test_approximate_mode_exclusion\n");
+}
+
+/* ============================================================================
+ * Test 5: Checked Integer Overflow & Exact Ring / Window / Tmax Boundaries
+ * ============================================================================ */
+
+static void test_checked_overflow_and_capacity_bounds(void) {
+    char d[192];
+
+    /* Checked add overflow detection */
+    uint64_t sum = 0u;
+    assert(tripi_mkkv_route_checked_add_u64(UINT64_MAX, 1u, &sum) == true);
+    assert(tripi_mkkv_route_checked_add_u64(UINT64_MAX - 10u, 11u, &sum) == true);
+    assert(tripi_mkkv_route_checked_add_u64(100u, 200u, &sum) == false && sum == 300u);
+
+    /* Overflow inputs into capacity checker (zero UB under UBSan!) */
+    assert(tripi_mkkv_route_check_capacity(0, UINT64_MAX, 1u, 128, true, 576, 2112, 2048, 4096, d, sizeof(d))
+           == TRIPI_MKKV_ROUTE_REASON_CAPACITY_OVERFLOW);
+    assert(tripi_mkkv_route_check_capacity(0, 256u, UINT64_MAX - 100u, 128, true, 576, 2112, 2048, 4096, d, sizeof(d))
+           == TRIPI_MKKV_ROUTE_REASON_CAPACITY_OVERFLOW);
+    assert(tripi_mkkv_route_check_capacity(0, 256u, 64u, INT64_MAX, true, 576, 2112, 2048, 4096, d, sizeof(d))
+           == TRIPI_MKKV_ROUTE_REASON_CAPACITY_OVERFLOW);
+    assert(tripi_mkkv_route_check_capacity(-1, 256u, 64u, 128, true, 576, 2112, 2048, 4096, d, sizeof(d))
+           == TRIPI_MKKV_ROUTE_REASON_CAPACITY_OVERFLOW);
+    assert(tripi_mkkv_route_check_capacity(0, (uint64_t)INT32_MAX, 1u, 1, false, 576, INT32_MAX, 0, INT32_MAX, d, sizeof(d))
+           == TRIPI_MKKV_ROUTE_REASON_CAPACITY_OVERFLOW);
+
+    /* Exact kv_window boundary: <= kv_window passes, kv_window + 1 fails! */
+    assert(tripi_mkkv_route_check_capacity(0, 512u, 1536u, 128, true, 576, 2112, 2048, 4096, d, sizeof(d))
+           == TRIPI_MKKV_ROUTE_REASON_NONE);
+    assert(tripi_mkkv_route_check_capacity(0, 512u, 1537u, 128, true, 576, 2112, 2048, 4096, d, sizeof(d))
+           == TRIPI_MKKV_ROUTE_REASON_CAPACITY_WINDOW);
+
+    /* Strict < global_kv_ring boundary (with kv_window == 0 unbounded up to ring):
+     * 2111 passes; 2112 == global_kv_ring REJECTED! */
+    assert(tripi_mkkv_route_check_capacity(0, 512u, 1599u, 128, true, 576, 2112, 0, 4096, d, sizeof(d))
+           == TRIPI_MKKV_ROUTE_REASON_NONE);
+    assert(tripi_mkkv_route_check_capacity(0, 512u, 1600u, 128, true, 576, 2112, 0, 4096, d, sizeof(d))
+           == TRIPI_MKKV_ROUTE_REASON_CAPACITY_RING);
+
+    /* Local SWA ring boundary: 576 passes; 577 rejected! */
+    assert(tripi_mkkv_route_check_capacity(0, 576u, 64u, 128, true, 576, 2112, 2048, 4096, d, sizeof(d))
+           == TRIPI_MKKV_ROUTE_REASON_NONE);
+    assert(tripi_mkkv_route_check_capacity(0, 577u, 64u, 128, true, 576, 2112, 2048, 4096, d, sizeof(d))
+           == TRIPI_MKKV_ROUTE_REASON_CAPACITY_LOCAL_RING);
+
+    /* Strict < tmax with positive generation room (`max_new >= 1` and `prompt + max_new <= tmax`): */
+    assert(tripi_mkkv_route_check_capacity(0, 256u, 64u, 0, true, 576, 2112, 2048, 4096, d, sizeof(d))
+           == TRIPI_MKKV_ROUTE_REASON_NO_GEN_ROOM);
+    assert(tripi_mkkv_route_check_capacity(0, 256u, 64u, -5, true, 576, 2112, 2048, 4096, d, sizeof(d))
+           == TRIPI_MKKV_ROUTE_REASON_NO_GEN_ROOM);
+    assert(tripi_mkkv_route_check_capacity(0, 256u, 64u, 5000, true, 576, 2112, 2048, 4096, d, sizeof(d))
+           == TRIPI_MKKV_ROUTE_REASON_CAPACITY_TMAX);
+    assert(tripi_mkkv_route_check_capacity(0, 256u, 743u, 1, true, 576, 2112, 2048, 1000, d, sizeof(d))
+           == TRIPI_MKKV_ROUTE_REASON_NONE);
+    assert(tripi_mkkv_route_check_capacity(0, 256u, 743u, 2, true, 576, 2112, 2048, 1000, d, sizeof(d))
+           == TRIPI_MKKV_ROUTE_REASON_CAPACITY_TMAX);
+    assert(tripi_mkkv_route_check_capacity(0, 256u, 744u, 1, true, 576, 2112, 2048, 1000, d, sizeof(d))
+           == TRIPI_MKKV_ROUTE_REASON_CAPACITY_TMAX);
+
+    /* End-to-end tripi_mkkv_route_decide() rejections on boundary & overflow inputs */
+    TriPiMkkvRouteConfig cfg;
+    tripi_mkkv_route_config_default(&cfg);
+    cfg.mode = TRIPI_MKKV_ROUTE_MODE_ON;
+    TriPiMkkvRouter *router = tripi_mkkv_router_create(&cfg);
+    TriPiMkkvCache *cache = tripi_mkkv_cache_create(64u * 1024u * 1024u, 16u);
+    TriPiMkkvRouteBackendCtx b;
+    fill_default_backend(&b);
+    int32_t prefix[256];
+    make_tokens(prefix, 256u, 5);
+    TriPiMkkvRouteDocCandidate cand = { "docs/cap.md", "v1", 9.0, true };
+    TriPiMkkvRouteInput in;
+    memset(&in, 0, sizeof(in));
+    in.cache                  = cache;
+    in.backend                = &b;
+    in.tenant_id              = "tenant-alpha";
+    in.template_id            = "gemma";
+    in.candidates             = &cand;
+    in.n_candidates           = 1u;
+    in.requested_pos_policy   = TRIPI_MKKV_POS_ZERO_OFFSET_EXACT;
+    in.requested_pos_offset   = 0;
+    in.rendered_prefix_tokens = prefix;
+    in.n_prefix_tokens        = 256u;
+
+    TriPiMkkvRouteDecision dec;
+    in.tail_tokens = UINT64_MAX;
+    in.max_new     = 128;
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0 && dec.reason == TRIPI_MKKV_ROUTE_REASON_CAPACITY_OVERFLOW);
+
+    in.tail_tokens = 2048u - 256u + 1u;
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0 && dec.reason == TRIPI_MKKV_ROUTE_REASON_CAPACITY_WINDOW);
+
+    b.kv_window = 0;
+    in.tail_tokens = 2112u - 256u;
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0 && dec.reason == TRIPI_MKKV_ROUTE_REASON_CAPACITY_RING);
+
+    in.tail_tokens = 64u;
+    in.max_new = 0;
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0 && dec.reason == TRIPI_MKKV_ROUTE_REASON_NO_GEN_ROOM);
+
+    tripi_mkkv_router_destroy(router);
+    tripi_mkkv_cache_destroy(cache);
+
+    printf("[PASS] test_checked_overflow_and_capacity_bounds\n");
+}
+
+/* ============================================================================
+ * Test 6: Exclusions (Media, Manual Handle, Incompatible Options, Multi-Doc) &
+ *         Zero Duplicated/Missing History Verification
+ * ============================================================================ */
+
+static void test_exclusions_and_exact_history(void) {
+    TriPiMkkvRouteConfig cfg;
+    tripi_mkkv_route_config_default(&cfg);
+    cfg.mode = TRIPI_MKKV_ROUTE_MODE_ON;
+    TriPiMkkvRouter *router = tripi_mkkv_router_create(&cfg);
+    TriPiMkkvCache *cache = tripi_mkkv_cache_create(64u * 1024u * 1024u, 16u);
+    TriPiMkkvRouteBackendCtx b;
+    fill_default_backend(&b);
+
+    int32_t full_toks[256 + 64];
+    make_tokens(full_toks, 256 + 64, 6);
+    assert(put_verified_page(cache, &b, "tenant-alpha", "pg_excl",
+                             "docs/main.md", "v1",
+                             TRIPI_MKKV_SCOPE_FULL_0_23, 2u, /* INT8_G32 */
+                             TRIPI_MKKV_POS_ZERO_OFFSET_EXACT, 0,
+                             full_toks, 256u) == TRIPI_MKKV_CACHE_OK);
+
+    TriPiMkkvRouteDocCandidate cand = { "docs/main.md", "v1", 8.0, true };
+    TriPiMkkvRouteInput in;
+    TriPiMkkvRouteDecision dec;
+
+    /* Media present -> fallback */
+    fill_good_input(&in, cache, &b, &cand, 1u, full_toks, 256u, 64u);
+    in.has_media = true;
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0 && dec.reason == TRIPI_MKKV_ROUTE_REASON_HAS_MEDIA);
+
+    /* Explicit manual handle -> fallback */
+    fill_good_input(&in, cache, &b, &cand, 1u, full_toks, 256u, 64u);
+    in.has_manual_mkkv = true;
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0 && dec.reason == TRIPI_MKKV_ROUTE_REASON_EXPLICIT_MANUAL_MKKV);
+
+    /* Grammar / JSON schema constraint -> fallback */
+    TriPiReqOptions opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.constraint_kind = TRIPI_CONSTRAINT_JSON_SCHEMA;
+    fill_good_input(&in, cache, &b, &cand, 1u, full_toks, 256u, 64u);
+    in.req_opts = &opts;
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0 && dec.reason == TRIPI_MKKV_ROUTE_REASON_INCOMPATIBLE_OPTIONS);
+
+    /* Active LoRA adapter -> fallback */
+    TriPiAdapterSpec ad = { (char *)"lora-abc", 1.0f };
+    memset(&opts, 0, sizeof(opts));
+    opts.adapters = &ad;
+    opts.n_adapters = 1u;
+    fill_good_input(&in, cache, &b, &cand, 1u, full_toks, 256u, 64u);
+    in.req_opts = &opts;
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0 && dec.reason == TRIPI_MKKV_ROUTE_REASON_INCOMPATIBLE_OPTIONS);
+
+    /* Beam search / multi-choice -> fallback */
+    fill_good_input(&in, cache, &b, &cand, 1u, full_toks, 256u, 64u);
+    in.has_beam_search = true;
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0 && dec.reason == TRIPI_MKKV_ROUTE_REASON_INCOMPATIBLE_OPTIONS);
+    fill_good_input(&in, cache, &b, &cand, 1u, full_toks, 256u, 64u);
+    in.n_choices = 2;
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0 && dec.reason == TRIPI_MKKV_ROUTE_REASON_INCOMPATIBLE_OPTIONS);
+
+    /* Multi-document close scores (margin < 0.50) -> no dominant doc -> fallback */
+    TriPiMkkvRouteDocCandidate multi[2] = {
+        { "docs/main.md", "v1", 8.0, true },
+        { "docs/peer.md", "v1", 7.8, true },
+    };
+    fill_good_input(&in, cache, &b, multi, 2u, full_toks, 256u, 64u);
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0 && dec.reason == TRIPI_MKKV_ROUTE_REASON_NO_DOMINANT_DOC);
+
+    /* Multiple chunks from SAME doc_id MUST aggregate rather than compete with themselves! */
+    TriPiMkkvRouteDocCandidate same_doc[2] = {
+        { "docs/main.md", "v1", 8.0, true },
+        { "docs/main.md", "v1", 7.9, true },
+    };
+    fill_good_input(&in, cache, &b, same_doc, 2u, full_toks, 256u, 64u);
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0 && dec.use_mkkv == true);
+    tripi_mkkv_cache_release(cache, dec.page_ref);
+
+    /* Divergent rendered prefix token (1 token mutated -> missing/corrupted history!) -> REJECTED! */
+    int32_t bad_full[256 + 64];
+    memcpy(bad_full, full_toks, sizeof(bad_full));
+    bad_full[120] ^= 1;
+    fill_good_input(&in, cache, &b, &cand, 1u, full_toks, 256u, 64u);
+    in.full_prompt_tokens = bad_full;
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0 && dec.reason == TRIPI_MKKV_ROUTE_REASON_PREFIX_MISMATCH);
+
+    /* Duplicated or truncated prompt length mismatch -> REJECTED! */
+    fill_good_input(&in, cache, &b, &cand, 1u, full_toks, 256u, 64u);
+    in.n_full_prompt_tokens = 256u + 65u; /* does not equal prefix + tail */
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0 && dec.reason == TRIPI_MKKV_ROUTE_REASON_PREFIX_MISMATCH);
+
+    /* Empty tail -> REJECTED! */
+    fill_good_input(&in, cache, &b, &cand, 1u, full_toks, 256u, 0u);
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0 && dec.reason == TRIPI_MKKV_ROUTE_REASON_EMPTY_TAIL);
+
+    /* Non-Gemma-4 family -> REJECTED! */
+    TriPiMkkvRouteBackendCtx b_dense = b;
+    b_dense.family = TRIPI_FAMILY_DENSE;
+    fill_good_input(&in, cache, &b_dense, &cand, 1u, full_toks, 256u, 64u);
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0 && dec.reason == TRIPI_MKKV_ROUTE_REASON_UNSUPPORTED_MODEL);
+
+    /* Gemma-4 E2B (own_lim=15 < 24) -> REJECTED! */
+    TriPiMkkvRouteBackendCtx b_e2b = b;
+    b_e2b.own_lim = 15;
+    b_e2b.n_kv_heads = 1;
+    fill_good_input(&in, cache, &b_e2b, &cand, 1u, full_toks, 256u, 64u);
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0 && dec.reason == TRIPI_MKKV_ROUTE_REASON_UNSUPPORTED_MODEL);
+
+    /* Winning-quant allowlist gating: INT4-only router skips INT8_G32 page, routes INT4_G32 page. */
+    TriPiMkkvRouteConfig cfg_i4;
+    tripi_mkkv_route_config_default(&cfg_i4);
+    cfg_i4.mode = TRIPI_MKKV_ROUTE_MODE_ON;
+    cfg_i4.allowed_quant_mask = TRIPI_MKKV_QUANT_MASK_INT4_G32;
+    TriPiMkkvRouter *r_i4 = tripi_mkkv_router_create(&cfg_i4);
+    fill_good_input(&in, cache, &b, &cand, 1u, full_toks, 256u, 64u);
+    assert(tripi_mkkv_route_decide(r_i4, &in, &dec) == 0 && dec.use_mkkv == false &&
+           dec.reason == TRIPI_MKKV_ROUTE_REASON_CACHE_MISS);
+    assert(put_verified_page(cache, &b, "tenant-alpha", "pg_excl_i4",
+                             "docs/main.md", "v1",
+                             TRIPI_MKKV_SCOPE_FULL_0_23, 3u, /* INT4_G32 */
+                             TRIPI_MKKV_POS_ZERO_OFFSET_EXACT, 0,
+                             full_toks, 256u) == TRIPI_MKKV_CACHE_OK);
+    assert(tripi_mkkv_route_decide(r_i4, &in, &dec) == 0 && dec.use_mkkv == true &&
+           dec.quant_mask == TRIPI_MKKV_QUANT_MASK_INT4_G32);
+    tripi_mkkv_cache_release(cache, dec.page_ref);
+    tripi_mkkv_router_destroy(r_i4);
+
+    assert(tripi_mkkv_cache_active_refs(cache) == 0u);
+    tripi_mkkv_router_destroy(router);
+    tripi_mkkv_cache_destroy(cache);
+    printf("[PASS] test_exclusions_and_exact_history\n");
+}
+
+/* ============================================================================
+ * Test 7: Opportunity-Cost Fallback (Warm Text Wins / Batching / Queue Delay)
+ * ============================================================================ */
+
+static void test_opportunity_cost_fallback(void) {
+    TriPiMkkvRouteConfig cfg;
+    tripi_mkkv_route_config_default(&cfg);
+    cfg.mode = TRIPI_MKKV_ROUTE_MODE_ON;
+    TriPiMkkvRouter *router = tripi_mkkv_router_create(&cfg);
+    TriPiMkkvCache *cache = tripi_mkkv_cache_create(64u * 1024u * 1024u, 16u);
+    TriPiMkkvRouteBackendCtx b;
+    fill_default_backend(&b);
+
+    int32_t full_toks[256 + 64];
+    make_tokens(full_toks, 256 + 64, 7);
+    assert(put_verified_page(cache, &b, "tenant-alpha", "pg_opp",
+                             "docs/opp.md", "v1",
+                             TRIPI_MKKV_SCOPE_FULL_0_23, 3u,
+                             TRIPI_MKKV_POS_ZERO_OFFSET_EXACT, 0,
+                             full_toks, 256u) == TRIPI_MKKV_CACHE_OK);
+
+    TriPiMkkvRouteDocCandidate cand = { "docs/opp.md", "v1", 9.0, true };
+    TriPiMkkvRouteInput in;
+    TriPiMkkvRouteDecision dec;
+
+    /* 1. Warm text recall with 230/256 split-prefix hit -> warm text wins! */
+    fill_good_input(&in, cache, &b, &cand, 1u, full_toks, 256u, 64u);
+    in.expected_warm_prefix_hit_tokens = 230u;
+    in.would_save_turn_checkpoint = true;
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0);
+    assert(dec.use_mkkv == false);
+    assert(dec.reason == TRIPI_MKKV_ROUTE_REASON_OPPORTUNITY_COST);
+    assert(dec.lost_prefix_reuse_ms > 300.0);
+
+    /* 2. High continuous-batching contention -> fallback to keep batching active! */
+    TriPiMkkvRouteBackendCtx b_busy = b;
+    b_busy.can_batch = true;
+    b_busy.active_batch_requests = 6;
+    b_busy.queued_requests = 5;
+    fill_good_input(&in, cache, &b_busy, &cand, 1u, full_toks, 256u, 64u);
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0);
+    assert(dec.use_mkkv == false);
+    assert(dec.reason == TRIPI_MKKV_ROUTE_REASON_OPPORTUNITY_COST);
+    assert(dec.batching_opportunity_cost_ms >= 350.0);
+
+    /* 3. High queue delay -> fallback */
+    fill_good_input(&in, cache, &b, &cand, 1u, full_toks, 256u, 64u);
+    in.expected_queue_delay_ms = 400.0;
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0);
+    assert(dec.use_mkkv == false);
+    assert(dec.reason == TRIPI_MKKV_ROUTE_REASON_OPPORTUNITY_COST);
+
+    /* 4. Poisoned NaN queue delay -> fail closed */
+    fill_good_input(&in, cache, &b, &cand, 1u, full_toks, 256u, 64u);
+    in.expected_queue_delay_ms = NAN;
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0);
+    assert(dec.use_mkkv == false);
+    assert(dec.reason == TRIPI_MKKV_ROUTE_REASON_OPPORTUNITY_COST);
+
+    assert(tripi_mkkv_cache_active_refs(cache) == 0u);
+    tripi_mkkv_router_destroy(router);
+    tripi_mkkv_cache_destroy(cache);
+    printf("[PASS] test_opportunity_cost_fallback\n");
+}
+
+/* ============================================================================
+ * Test 8: Stale Handle, Rejected Submit / Deadline / Disconnect Ref Release &
+ *         Post-Mutation Clean-State Reset Guard (Only Before First Output Token!)
+ * ============================================================================ */
+
+typedef struct {
+    int calls;
+    int fail_rc;
+} MockResetCtx;
+
+static int mock_reset_fn(void *ctx) {
+    MockResetCtx *m = (MockResetCtx *)ctx;
+    m->calls++;
+    return m->fail_rc;
+}
+
+static void test_lifecycle_release_and_reset_guard(void) {
+    TriPiMkkvRouteConfig cfg;
+    tripi_mkkv_route_config_default(&cfg);
+    cfg.mode = TRIPI_MKKV_ROUTE_MODE_ON;
+    TriPiMkkvRouter *router = tripi_mkkv_router_create(&cfg);
+    TriPiMkkvCache *cache = tripi_mkkv_cache_create(64u * 1024u * 1024u, 16u);
+    TriPiMkkvRouteBackendCtx b;
+    fill_default_backend(&b);
+
+    int32_t full_toks[256 + 64];
+    make_tokens(full_toks, 256 + 64, 8);
+    assert(put_verified_page(cache, &b, "tenant-alpha", "pg_lc",
+                             "docs/lc.md", "v1",
+                             TRIPI_MKKV_SCOPE_FULL_0_23, 3u,
+                             TRIPI_MKKV_POS_ZERO_OFFSET_EXACT, 0,
+                             full_toks, 256u) == TRIPI_MKKV_CACHE_OK);
+
+    TriPiMkkvRouteDocCandidate cand = { "docs/lc.md", "v1", 9.0, true };
+    TriPiMkkvRouteInput in;
+    fill_good_input(&in, cache, &b, &cand, 1u, full_toks, 256u, 64u);
+
+    /* Case 1: Rejected submit -> binding_on_submit_result(false) releases ref cleanly. */
+    TriPiMkkvRouteDecision dec;
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0 && dec.use_mkkv);
+    assert(tripi_mkkv_cache_active_refs(cache) == 1u);
+    TriPiMkkvRouteBinding bind;
+    tripi_mkkv_route_binding_init(&bind, cache, &dec);
+    assert(dec.page_ref == NULL); /* moved */
+
+    TriPiSchedSubmit sub;
+    memset(&sub, 0, sizeof(sub));
+    sub.prefix_len = 128;
+    sub.pin_checkpoint = true;
+    sub.save_turn_checkpoint = true;
+    TriPiReqOptions opts;
+    memset(&opts, 0, sizeof(opts));
+    assert(tripi_mkkv_route_binding_apply_submit(&bind, &sub, &opts) == 0);
+    assert(sub.prefix_len == 0);
+    assert(sub.pin_checkpoint == false);
+    assert(sub.save_turn_checkpoint == false);
+    assert(sub.mkkv_pos_offset == 0);
+    assert(sub.mkkv_v2_ref != NULL && sub.mkkv_v2_ref_release == tripi_mkkv_route_cache_release_cb);
+    assert((opts.state_option_flags & TRIPI_STATE_OPT_NO_PREFIX_REUSE) != 0ULL);
+
+    /* Simulate rejected submit (503 / 429 / 408) -> zero leak, idempotent release. */
+    tripi_mkkv_route_binding_on_submit_result(&bind, false);
+    assert(tripi_mkkv_cache_active_refs(cache) == 0u);
+    tripi_mkkv_route_binding_release(&bind); /* idempotent */
+    assert(tripi_mkkv_cache_active_refs(cache) == 0u);
+
+    /* Case 2: Successful submit + concurrent cache deletion (stale handle) + disconnect release. */
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0 && dec.use_mkkv);
+    tripi_mkkv_route_binding_init(&bind, cache, &dec);
+    memset(&sub, 0, sizeof(sub));
+    assert(tripi_mkkv_route_binding_apply_submit(&bind, &sub, NULL) == 0);
+    tripi_mkkv_route_binding_on_submit_result(&bind, true);
+    /* Delete from cache while scheduler holds retained ref -> blob remains valid under ASan! */
+    assert(tripi_mkkv_cache_del(cache, "tenant-alpha", "pg_lc") == true);
+    assert(sub.mkkv_v2_blob[0] == 'M' && sub.mkkv_v2_blob[1] == 'K');
+    /* Caller disconnect / binding_release must NOT double-release transferred ref! */
+    tripi_mkkv_route_binding_release(&bind);
+    assert(tripi_mkkv_cache_active_refs(cache) == 1u);
+    /* Scheduler finishes cancelled/disconnected request and invokes release cb once. */
+    sub.mkkv_v2_ref_release(sub.mkkv_v2_ref_ctx, sub.mkkv_v2_ref);
+    assert(tripi_mkkv_cache_active_refs(cache) == 0u);
+
+    /* Next lookup sees stale handle gone -> clean text fallback! */
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0 && !dec.use_mkkv &&
+           dec.reason == TRIPI_MKKV_ROUTE_REASON_CACHE_MISS);
+
+    /* Case 3: Post-mutation clean-state reset guard (pre-output vs post-output). */
+    assert(put_verified_page(cache, &b, "tenant-alpha", "pg_lc2",
+                             "docs/lc.md", "v1",
+                             TRIPI_MKKV_SCOPE_FULL_0_23, 3u,
+                             TRIPI_MKKV_POS_ZERO_OFFSET_EXACT, 0,
+                             full_toks, 256u) == TRIPI_MKKV_CACHE_OK);
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0 && dec.use_mkkv);
+    tripi_mkkv_route_binding_init(&bind, cache, &dec);
+    tripi_mkkv_route_binding_on_kv_mutated(&bind);
+
+    /* Missing reset callback after mutation -> fail closed */
+    char rerr[128] = {0};
+    assert(tripi_mkkv_route_binding_prepare_fallback_retry(&bind, router, NULL, NULL, rerr, sizeof(rerr)) == -1);
+    /* Failing reset callback -> fail closed */
+    MockResetCtx mfail = { 0, -1 };
+    assert(tripi_mkkv_route_binding_prepare_fallback_retry(&bind, router, mock_reset_fn, &mfail, rerr, sizeof(rerr)) == -1);
+    assert(mfail.calls == 1);
+    /* Succeeding reset callback BEFORE first output token -> clean reset + ref released! */
+    MockResetCtx mok = { 0, 0 };
+    assert(tripi_mkkv_route_binding_prepare_fallback_retry(&bind, router, mock_reset_fn, &mok, rerr, sizeof(rerr)) == 0);
+    assert(mok.calls == 1);
+    assert(bind.phase == TRIPI_MKKV_EXEC_RESET_CLEAN);
+    assert(tripi_mkkv_cache_active_refs(cache) == 0u);
+
+    /* Post-output failure: once >= 1 output token emitted, retry MUST be refused without reset! */
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0 && dec.use_mkkv);
+    tripi_mkkv_route_binding_init(&bind, cache, &dec);
+    tripi_mkkv_route_binding_on_kv_mutated(&bind);
+    tripi_mkkv_route_binding_on_output_token(&bind);
+    MockResetCtx mpost = { 0, 0 };
+    assert(tripi_mkkv_route_binding_prepare_fallback_retry(&bind, router, mock_reset_fn, &mpost, rerr, sizeof(rerr)) == -1);
+    assert(mpost.calls == 0);
+    tripi_mkkv_route_binding_release(&bind);
+    assert(tripi_mkkv_cache_active_refs(cache) == 0u);
+
+    TriPiMkkvRouteStats st;
+    tripi_mkkv_router_snapshot(router, &st);
+    assert(st.retry_resets_ok == 1u);
+    assert(st.retry_reset_failures == 2u);
+    assert(st.retry_blocked_after_output == 1u);
+
+    tripi_mkkv_router_destroy(router);
+    tripi_mkkv_cache_destroy(cache);
+    printf("[PASS] test_lifecycle_release_and_reset_guard\n");
+}
+
+/* ============================================================================
+ * Test 9: Multi-Threaded Concurrent Eviction / Routing / Snapshot TSan Stress
+ * ============================================================================ */
+
+typedef struct {
+    TriPiMkkvRouter          *router;
+    TriPiMkkvCache           *cache;
+    TriPiMkkvRouteBackendCtx  backend;
+    int32_t                   tokens[128 + 32];
+    atomic_int                routed_cnt;
+    atomic_int                miss_cnt;
+    int                       tid;
+} StressCtx;
+
+static void *stress_worker(void *arg) {
+    StressCtx *s = (StressCtx *)arg;
+    TriPiMkkvRouteDocCandidate cand = { "docs/hot.md", "v1", 9.0, true };
+    TriPiMkkvRouteInput in;
+    fill_good_input(&in, s->cache, &s->backend, &cand, 1u, s->tokens, 128u, 32u);
+
+    for (int iter = 0; iter < 150; iter++) {
+        if ((s->tid & 3) == 0 && (iter % 15) == 0) {
+            /* Concurrent eviction / re-insertion churn */
+            (void)tripi_mkkv_cache_del(s->cache, "tenant-alpha", "pg_hot");
+            (void)put_verified_page(s->cache, &s->backend, "tenant-alpha", "pg_hot",
+                                    "docs/hot.md", "v1",
+                                    TRIPI_MKKV_SCOPE_FULL_0_23, 3u,
+                                    TRIPI_MKKV_POS_ZERO_OFFSET_EXACT, 0,
+                                    s->tokens, 128u);
+        }
+        TriPiMkkvRouteDecision dec;
+        assert(tripi_mkkv_route_decide(s->router, &in, &dec) == 0);
+        if (dec.use_mkkv) {
+            TriPiMkkvRouteBinding bind;
+            tripi_mkkv_route_binding_init(&bind, s->cache, &dec);
+            TriPiSchedSubmit sub;
+            memset(&sub, 0, sizeof(sub));
+            assert(tripi_mkkv_route_binding_apply_submit(&bind, &sub, NULL) == 0);
+            /* Read retained blob concurrently while peers may delete/reinsert */
+            assert(sub.mkkv_v2_blob[0] == 'M' && sub.mkkv_v2_blob[3] == 'V');
+            if ((iter & 1) == 0) {
+                tripi_mkkv_route_binding_on_submit_result(&bind, true);
+                sub.mkkv_v2_ref_release(sub.mkkv_v2_ref_ctx, sub.mkkv_v2_ref);
+            } else {
+                tripi_mkkv_route_binding_on_submit_result(&bind, false);
+            }
+            atomic_fetch_add(&s->routed_cnt, 1);
+        } else {
+            assert(dec.page_ref == NULL);
+            atomic_fetch_add(&s->miss_cnt, 1);
+        }
+        if ((iter % 25) == 0) {
+            TriPiMkkvRouteStats snap;
+            tripi_mkkv_router_snapshot(s->router, &snap);
+            char buf[2048];
+            (void)tripi_mkkv_route_format_prometheus(&snap, buf, sizeof(buf));
+        }
+    }
+    return NULL;
+}
+
+static void test_tsan_concurrent_stress(void) {
+    TriPiMkkvRouteConfig cfg;
+    tripi_mkkv_route_config_default(&cfg);
+    cfg.mode = TRIPI_MKKV_ROUTE_MODE_ON;
+    cfg.min_net_savings_ms = 20.0;
+    TriPiMkkvRouter *router = tripi_mkkv_router_create(&cfg);
+    TriPiMkkvCache *cache = tripi_mkkv_cache_create(64u * 1024u * 1024u, 16u);
+    TriPiMkkvRouteBackendCtx b;
+    fill_default_backend(&b);
+
+    int32_t toks[128 + 32];
+    make_tokens(toks, 128 + 32, 9);
+    assert(put_verified_page(cache, &b, "tenant-alpha", "pg_hot",
+                             "docs/hot.md", "v1",
+                             TRIPI_MKKV_SCOPE_FULL_0_23, 3u,
+                             TRIPI_MKKV_POS_ZERO_OFFSET_EXACT, 0,
+                             toks, 128u) == TRIPI_MKKV_CACHE_OK);
+
+    enum { N_THREADS = 8 };
+    pthread_t th[N_THREADS];
+    StressCtx ctx[N_THREADS];
+    for (int i = 0; i < N_THREADS; i++) {
+        memset(&ctx[i], 0, sizeof(ctx[i]));
+        ctx[i].router  = router;
+        ctx[i].cache   = cache;
+        ctx[i].backend = b;
+        memcpy(ctx[i].tokens, toks, sizeof(toks));
+        ctx[i].tid     = i;
+        assert(pthread_create(&th[i], NULL, stress_worker, &ctx[i]) == 0);
+    }
+    int total_routed = 0, total_miss = 0;
+    for (int i = 0; i < N_THREADS; i++) {
+        assert(pthread_join(th[i], NULL) == 0);
+        total_routed += atomic_load(&ctx[i].routed_cnt);
+        total_miss   += atomic_load(&ctx[i].miss_cnt);
+    }
+    assert(total_routed > 0);
+    assert(total_routed + total_miss == N_THREADS * 150);
+    assert(tripi_mkkv_cache_active_refs(cache) == 0u);
+
+    tripi_mkkv_router_destroy(router);
+    tripi_mkkv_cache_destroy(cache);
+    printf("[PASS] test_tsan_concurrent_stress (routed=%d miss=%d)\n", total_routed, total_miss);
+}
+
+/* ============================================================================
+ * Test 10: Run scripts/run_mkkv_vs_text_probe.sh --dry-run & Verify No Fake JSON
+ * ============================================================================ */
+
+static void test_r5_probe_dry_run(void) {
+    struct stat st_before;
+    bool existed_before = (stat("bench/mkkv_vs_text_probe.json", &st_before) == 0);
+
+    FILE *fp = popen("bash scripts/run_mkkv_vs_text_probe.sh --dry-run", "r");
+    assert(fp != NULL);
+    size_t cap = 65536u, len = 0u;
+    char *buf = (char *)malloc(cap);
+    assert(buf != NULL);
+    for (;;) {
+        if (len + 4096u > cap) {
+            cap *= 2u;
+            buf = (char *)realloc(buf, cap);
+            assert(buf != NULL);
+        }
+        size_t n = fread(buf + len, 1u, cap - len - 1u, fp);
+        len += n;
+        if (n == 0u) break;
+    }
+    buf[len] = '\0';
+    int rc = pclose(fp);
+    assert(rc == 0);
+
+    assert(strstr(buf, "\"mode\": \"dry_run\"") != NULL);
+    assert(strstr(buf, "\"measured\": false") != NULL);
+    assert(strstr(buf, "\"wrote_output_file\": false") != NULL);
+    assert(strstr(buf, "\"pass\": true") != NULL);
+    assert(strstr(buf, "\"exact_replacement_plan\"") != NULL);
+    assert(strstr(buf, "\"approximate_retrieval_plan\"") != NULL);
+    assert(strstr(buf, "\"skipped_impossible_plan\"") != NULL);
+    assert(strstr(buf, "exceeds_local_kv_ring") != NULL);
+    assert(strstr(buf, "exceeds_upload_max_body") != NULL);
+    assert(strstr(buf, "missing_history_not_restored\": true") != NULL);
+    free(buf);
+
+    /* Ensure dry-run NEVER creates bench/mkkv_vs_text_probe.json! */
+    if (!existed_before) {
+        struct stat st_after;
+        assert(stat("bench/mkkv_vs_text_probe.json", &st_after) != 0);
+    }
+
+    /* Also verify gemma4-e2b dry-run profile cleanly logs all 36 layer/layout skips. */
+    FILE *fp2 = popen("bash scripts/run_mkkv_vs_text_probe.sh --model-profile gemma4-e2b --dry-run", "r");
+    assert(fp2 != NULL);
+    cap = 65536u;
+    len = 0u;
+    buf = (char *)malloc(cap);
+    assert(buf != NULL);
+    for (;;) {
+        if (len + 4096u > cap) {
+            cap *= 2u;
+            buf = (char *)realloc(buf, cap);
+            assert(buf != NULL);
+        }
+        size_t n = fread(buf + len, 1u, cap - len - 1u, fp2);
+        len += n;
+        if (n == 0u) break;
+    }
+    buf[len] = '\0';
+    rc = pclose(fp2);
+    assert(rc == 0);
+    assert(strstr(buf, "layer_out_of_range_for_own_lim") != NULL);
+    assert(strstr(buf, "global_layer_layout_mismatch") != NULL);
+    assert(strstr(buf, "\"pass\": true") != NULL);
+    free(buf);
+
+    printf("[PASS] test_r5_probe_dry_run\n");
+}
+
+int main(void) {
+    test_opt_in_off_default();
+    test_shadow_mode_vs_r5();
+    test_provenance_and_auth_isolation();
+    test_approximate_mode_exclusion();
+    test_checked_overflow_and_capacity_bounds();
+    test_exclusions_and_exact_history();
+    test_opportunity_cost_fallback();
+    test_lifecycle_release_and_reset_guard();
+    test_tsan_concurrent_stress();
+    test_r5_probe_dry_run();
+    printf("ALL test_mkkv_route_unit tests PASSED!\n");
+    return 0;
+}

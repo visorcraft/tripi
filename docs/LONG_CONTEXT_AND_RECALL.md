@@ -226,3 +226,62 @@ For ultra-long-context sessions where uncompressed FP16 KV memory becomes the bo
 - **Orthogonal FWHT (`tripi_fwht_inplace`):** Power-of-two normalized Fast Walsh-Hadamard Transform spreads channel outliers uniformly before quantization (`+12.37 dB` SQNR over plain `Q4_0` on 50× outlier channels).
 - **3-bit Gaussian Lloyd-Max (`TRIPI_KV_HAD3`):** Optimal 8-level scalar quantizer (`50 B/head` at `D=128`, `5.12x` vs FP16, `14.73 dB` Gaussian SQNR) alongside 4-bit `TRIPI_KV_HAD4` (`72 B/head`, `3.56x`) and `TRIPI_KV_K8V4_HAD`.
 - **Hybrid BF16 Recent-Token Ring (`TriPiKvHybridCache`):** Keeps the newest window (e.g., `2,048` tokens) exact in BF16 while older tokens spill into rotated quantized storage, supporting single-query / single-output rotated-domain attention, speculative rollback, and tree KV compaction (host-verified `219/219` ASan+UBSan+LSan via `make test-kv-hadamard-unit`).
+
+## Resident MKKV Pages vs. Warm Text Recall Experiment (R5)
+
+Because `tripi_gemma4_inject_mkkv_v2()` detaches, resets, and clears active KV rows before writing an injected page—and [`csrc/tripi_scheduler.c`](../csrc/tripi_scheduler.c) excludes MKKV-injected requests from normal split-prefix reuse and continuous batching—a resident compressed KV page is only worth routing automatically when it measurably beats **warm text recall with real split-prefix caching** on real CIX P1 hardware without degrading answer quality.
+
+[`scripts/run_mkkv_vs_text_probe.sh`](../scripts/run_mkkv_vs_text_probe.sh) implements the reproducible R5 controlled experiment with both a portable host `--dry-run` validator (verifiable on x86_64 without model weights; never fabricates numbers or writes `bench/mkkv_vs_text_probe.json`) and live CIX P1 hardware mode (`./scripts/perf_mode.sh on` with an `EXIT/INT/TERM` trap restoring `off`, graceful `SIGTERM -> SIGINT` timeout teardown only, zero AIPU devfreq writes, real page capture via `tripi_gemma4_capture_mkkv_v2` / validated board helper).
+
+### Experimental Design & Sweep Matrix
+
+- **Arms & controls:**
+  1. **No-recall control:** Verifies that the target facts are not answerable without external memory.
+  2. **Arm A (warm text recall):** Real split-prefix hits on the stable system/history boundary with retrieved text attached to the latest user turn, using identical evidence, answer budget (`max_tokens=128`), and deterministic greedy decoding (`temperature=0`).
+  3. **Arm B (resident MKKV + verified remaining tail):** Pre-uploaded resident `mongrel_kv_page_handle` plus only the exact verified remaining tail tokens (zero duplicated prefix text). Equivalent replacement cells verify bit-exact SHA-256 equality between captured page prefix tokens and rendered prompt prefix tokens.
+- **Cold & warm turns with ABBA/BAAB interleaving:** Alternates `ABBA`/`BAAB` blocks after `AA` noise calibration blocks, measuring **cold Turn 1** and **warm repeated follow-up turns** separately.
+- **Sweep space (`36` cells) & explicit impossible-size skips:**
+  - Token lengths: `{128, 256, 512, 1024}`
+  - Quantizations: `{BF16, INT8_G32, INT4_G32}`
+  - Scopes & offsets: `FULL_0_23@0`, `TOP_17_23@0`, and `FA_5_11_17_23@64`
+  - Impossible ring, layer, capture, or upload cells are skipped with explicit logged reasons—including `n_tokens > local_kv_ring` (`1024 > 576` for local-layer scopes), `FULL_0_23` `512`-token `BF16` base64 JSON upload (`~39.15 MiB`) exceeding the default `32 MiB` `--max-body-mb` cap, and `own_lim`/global-layer layout mismatches (e.g., Gemma-4 E2B `own_lim=15, swa_stride=5` vs Bolt-42L `own_lim=24, swa_stride=6` scopes).
+- **Strict separation of approximate retrieval:** Partial-layer (`TOP_17_23@0`) and nonzero-offset global-only (`FA_5_11_17_23@64`) results are reported strictly separately as **approximate retrieval** (`missing_history_not_restored=true`, `eligible_for_r6_auto_route=false`). Current injection clears rows `[0..pos_offset)` and all local SWA rings, so earlier attention history is **never** credited as restored even with valid proportional RoPE rebasing.
+- **Non-double-counted telemetry:** Records `query_ms`, `capture_ms`, `upload_ms`, `amortized_setup_ms_per_turn`, `residency_hit_rate`, `dequant_ms` (nested inside `inject_total_ms`, paired with `inject_other_ms = max(0, inject_total_ms - dequant_ms)`), `tail_prefill_ms`, `queue_wait_ms`, `ttft_ms`, `decode_ms`, `tg128_tps`, `e2e_ms`, `lost_checkpoint_benefit_ms`, `lost_batching_benefit_ms`, `rss_mib`/`hwm_mib`, concurrency, A/A noise, IQR spread, and exact-match QA.
+
+### Pre-Declared R5 Go/No-Go Gate & Status
+
+| Gate Criterion | Requirement | Status |
+| :--- | :--- | :--- |
+| Portable `--dry-run` harness validation | Exit 0, valid JSON, zero fabricated metrics, exact/approx separation, explicit skips | **PASS** (host-verified) |
+| Exact-replacement latency gain vs. Arm A (cold Turn 1 **and** warm repeated turns) | `>= 15%` lower median E2E **OR** `>= 25%` lower median TTFT on verified `FULL_0_23@0` | **PENDING** (`bench/mkkv_vs_text_probe.json` requires live CIX P1 board run) |
+| Exact-match QA preservation (pre-declared strata, `n >= 24`) | `<= 1.0 pp` exact-match QA loss vs. Arm A | **PENDING** (CIX P1 board run required) |
+| Approximate modes (`TOP_17_23`, nonzero-offset `FA_5_11_17_23`) | Strictly excluded from R6 promotion gate pending independent semantic proof | **ENFORCED** |
+
+```bash
+# Host dry-run validation (no weights required; never writes bench/mkkv_vs_text_probe.json)
+bash scripts/run_mkkv_vs_text_probe.sh --dry-run
+
+# Live CIX P1 board experiment (writes bench/mkkv_vs_text_probe.json upon completion)
+bash scripts/run_mkkv_vs_text_probe.sh \
+  --model /path/to/gemma4.gguf --npu-cache /path/to/gemma4-npu \
+  --capture-helper /path/to/capture_mkkv_helper --out bench/mkkv_vs_text_probe.json
+```
+
+## Automatic Resident-Page Routing (R6, Opt-In)
+
+[`csrc/tripi_mkkv_route.h`](../csrc/tripi_mkkv_route.h) and [`csrc/tripi_mkkv_route.c`](../csrc/tripi_mkkv_route.c) implement the server-only opt-in automatic resident-page router (`--mkkv-auto-route` / `--mkkv-auto-route-shadow`, `TRIPI_MKKV_AUTO_ROUTE=off|shadow|on`, default **`off`**; never exported in `libtripi_engine.map`).
+
+### Safety, Provenance & Capacity Guarantees
+
+1. **Opt-in default `off` + shadow comparison:** Default execution never auto-routes resident pages. `--mkkv-auto-route-shadow` evaluates every gate and logs shadow comparisons against R5 outcomes (`tripi_mkkv_auto_route_shadow_r5_total`) without retaining page references or mutating request execution.
+2. **Server-verified provenance only (R4 invariant):** Automatic lookup uses `tripi_mkkv_cache_lookup_auto_by_doc()` keyed on authenticated `(tenant_id, doc_id, ctx_compat_sha256, compatible_prefix_sha256)`. Client-uploaded pages (`TRIPI_MKKV_PROV_CLIENT_UNTRUSTED`) and forged metadata claims are rejected and never auto-routed.
+3. **Proven exact replacement only:** Restricted strictly to `TRIPI_MKKV_ROUTE_ALLOWED_FULL_ZERO_OFFSET` (`FULL_0_23` complete 24-layer prefix at `pos_offset == 0`) with bit-exact rendered prefix token verification and non-empty remaining tail (`tail_tokens >= 1`). Approximate partial-layer (`TOP_17_23`) and nonzero-offset (`FA_5_11_17_23`) pages are unconditionally excluded from automatic selection.
+4. **Pre-merge exclusion & checked capacity arithmetic:** Executed **before** merging recall text, falling back cleanly to text recall on explicit manual MKKV handles/blobs, multimodal media, count-only requests, unauthorized/non-dominant multi-doc candidates, or incompatible options (active LoRA adapters, grammar/JSON schema/regex constraints, beam search / multi-choice, literal hints). All capacity checks use overflow-safe `uint64_t` arithmetic verifying `offset + page <= local_kv_ring`, `offset + page + tail <= kv_window` (when bounded), strict `offset + page + tail < global_kv_ring`, and strict `< tmax` with positive generation room (`max_new >= 1`, `offset + page + tail + max_new <= tmax`).
+5. **Opportunity-cost gate & single-owner lifecycle:** Compares gross prefill savings against dequant/inject overhead, lost split-prefix checkpoint reuse, lost checkpoint-save value, continuous-batching drain cost, and queue delay; falls back to warm text recall whenever warm text wins. When routed, binds one retained `TriPiMkkvPageRef *` via `TriPiMkkvRouteBinding` with `disable_prefix_reuse=true`, `disable_checkpoint_save=true`, and `skip_recall_text_merge=true` (zero duplicated text, zero missing history), guarantees idempotent leak-free release on rejected submit / queue deadline / client disconnect, and enforces a post-mutation clean-state reset guard (`tripi_mkkv_route_binding_prepare_fallback_retry()`) permitting retry **only before the first output token is emitted**.
+
+### Rollback to Manual Handles
+
+Automatic routing is strictly additive and can be rolled back immediately with zero data migration:
+
+- **Disable active routing:** Remove `--mkkv-auto-route` or set `TRIPI_MKKV_AUTO_ROUTE=off` (or switch to `--mkkv-auto-route-shadow` to keep collecting shadow diagnostics without affecting serving latency).
+- **Manual MKKV API remains intact:** Explicit `POST /v1/mkkv/pages`, `DELETE /v1/mkkv/pages/{handle}`, `mongrel_kv_page_handle`, and inline `mongrel_kv_v2_b64` continue to work identically regardless of R5/R6 state, and explicit manual handles always take precedence over automatic routing.
