@@ -27,6 +27,7 @@
 #include "tripi_stream.h"
 #include "abi_v1_0_snapshot.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -55,10 +56,23 @@ static int guard_intact(const uint8_t *buf, size_t n, uint8_t pat) {
  * (links directly against real csrc/tripi_engine_abi.c, csrc/tripi_config.c,
  * and csrc/tripi_sampler.c with zero private tripi_eng_* symbol coupling).
  * ============================================================================ */
+/* Deterministic in-process tokenizer stub for standalone host compilation
+ * (covers BPE GPT-2 byte-to-unicode, SPM <0xXX> + ▁, and BYTES modes). */
+struct TriPiTokenizer {
+    TriPiTokMode mode;
+    int32_t      vocab_size;
+    int32_t      bos_id;
+    const char  *pieces[300];
+    uint32_t     lens[300];
+    uint8_t      is_special[300];
+    uint8_t      skip_decode[300];
+};
+
 struct TriPiEngine {
     TriPiEngineConfig   cfg;
     TriPiEngineInfo     info;
     TriPiResolvedConfig resolved_cfg;
+    TriPiTokenizer     *tok;
     int                 last_error;
     int                 reset_count;
     int                 prefill_count;
@@ -68,6 +82,252 @@ struct TriPiEngine {
     int32_t             last_prompt[16];
     int                 last_n_prompt;
 };
+
+/* Helper: encode GPT-2 byte-to-unicode UTF-8 string for all 256 byte values. */
+static char g_b2u_strs[256][4];
+static uint32_t g_b2u_lens[256];
+static bool g_b2u_ready = false;
+
+static void init_harness_b2u(void) {
+    if (g_b2u_ready) return;
+    uint8_t direct[256] = {0};
+    for (int b = '!'; b <= '~'; b++) direct[b] = 1;
+    for (int b = 0xA1; b <= 0xAC; b++) direct[b] = 1;
+    for (int b = 0xAE; b <= 0xFF; b++) direct[b] = 1;
+    uint32_t next_cp = 256u;
+    for (int b = 0; b < 256; b++) {
+        uint32_t cp = direct[b] ? (uint32_t)b : next_cp++;
+        if (cp < 0x80u) {
+            g_b2u_strs[b][0] = (char)cp;
+            g_b2u_lens[b] = 1u;
+        } else {
+            g_b2u_strs[b][0] = (char)(0xC0u | (cp >> 6));
+            g_b2u_strs[b][1] = (char)(0x80u | (cp & 0x3Fu));
+            g_b2u_lens[b] = 2u;
+        }
+        g_b2u_strs[b][g_b2u_lens[b]] = '\0';
+    }
+    g_b2u_ready = true;
+}
+
+/* BPE harness vocab:
+ *   0..255: GPT-2 byte-to-unicode single-byte tokens (for exact byte coverage)
+ *   256:    "<s>" (BOS, special, skipped on skip_special)
+ *   257:    "<|im_start|>" (special, skipped on skip_special)
+ *   258:    "<|im_end|>" (special, skipped on skip_special)
+ *   259:    "hello"
+ *   260:    "\xC4\xA0world" (" world" in GPT-2 BPE)
+ *   261:    partial UTF-8 lead bytes 0xF0 0x9F (first 2 bytes of U+1F600 😀)
+ *   262:    partial UTF-8 cont bytes 0x98 0x80 (last 2 bytes of U+1F600 😀)
+ *   263:    "" (empty piece)
+ */
+static char g_bpe_emoji_hi[8];
+static uint32_t g_bpe_emoji_hi_len = 0u;
+static char g_bpe_emoji_lo[8];
+static uint32_t g_bpe_emoji_lo_len = 0u;
+static TriPiTokenizer g_tok_bpe;
+static TriPiTokenizer g_tok_spm;
+static TriPiTokenizer g_tok_bytes;
+static char g_bytes_pool[256][2];
+static bool g_toks_ready = false;
+
+static void init_harness_tokenizers(void) {
+    if (g_toks_ready) return;
+    init_harness_b2u();
+
+    /* Build split 4-byte emoji 😀 (F0 9F 98 80) BPE pieces */
+    memcpy(g_bpe_emoji_hi, g_b2u_strs[0xF0], g_b2u_lens[0xF0]);
+    memcpy(g_bpe_emoji_hi + g_b2u_lens[0xF0], g_b2u_strs[0x9F], g_b2u_lens[0x9F]);
+    g_bpe_emoji_hi_len = g_b2u_lens[0xF0] + g_b2u_lens[0x9F];
+    g_bpe_emoji_hi[g_bpe_emoji_hi_len] = '\0';
+
+    memcpy(g_bpe_emoji_lo, g_b2u_strs[0x98], g_b2u_lens[0x98]);
+    memcpy(g_bpe_emoji_lo + g_b2u_lens[0x98], g_b2u_strs[0x80], g_b2u_lens[0x80]);
+    g_bpe_emoji_lo_len = g_b2u_lens[0x98] + g_b2u_lens[0x80];
+    g_bpe_emoji_lo[g_bpe_emoji_lo_len] = '\0';
+
+    memset(&g_tok_bpe, 0, sizeof(g_tok_bpe));
+    g_tok_bpe.mode = TRIPI_TOK_MODE_BPE;
+    g_tok_bpe.vocab_size = 264;
+    g_tok_bpe.bos_id = 256;
+    for (int b = 0; b < 256; b++) {
+        g_tok_bpe.pieces[b] = g_b2u_strs[b];
+        g_tok_bpe.lens[b] = g_b2u_lens[b];
+    }
+    g_tok_bpe.pieces[256] = "<s>";          g_tok_bpe.lens[256] = 3u;  g_tok_bpe.is_special[256] = 1; g_tok_bpe.skip_decode[256] = 1;
+    g_tok_bpe.pieces[257] = "<|im_start|>"; g_tok_bpe.lens[257] = 12u; g_tok_bpe.is_special[257] = 1; g_tok_bpe.skip_decode[257] = 1;
+    g_tok_bpe.pieces[258] = "<|im_end|>";   g_tok_bpe.lens[258] = 10u; g_tok_bpe.is_special[258] = 1; g_tok_bpe.skip_decode[258] = 1;
+    g_tok_bpe.pieces[259] = "hello";        g_tok_bpe.lens[259] = 5u;
+    g_tok_bpe.pieces[260] = "\xC4\xA0world";g_tok_bpe.lens[260] = 7u;
+    g_tok_bpe.pieces[261] = g_bpe_emoji_hi; g_tok_bpe.lens[261] = g_bpe_emoji_hi_len;
+    g_tok_bpe.pieces[262] = g_bpe_emoji_lo; g_tok_bpe.lens[262] = g_bpe_emoji_lo_len;
+    g_tok_bpe.pieces[263] = "";             g_tok_bpe.lens[263] = 0u;
+
+    /* SPM harness vocab */
+    memset(&g_tok_spm, 0, sizeof(g_tok_spm));
+    g_tok_spm.mode = TRIPI_TOK_MODE_SPM;
+    g_tok_spm.vocab_size = 8;
+    g_tok_spm.bos_id = 0;
+    g_tok_spm.pieces[0] = "<s>";                g_tok_spm.lens[0] = 3u; g_tok_spm.is_special[0] = 1; g_tok_spm.skip_decode[0] = 1;
+    g_tok_spm.pieces[1] = "\xE2\x96\x81world";  g_tok_spm.lens[1] = 8u;
+    g_tok_spm.pieces[2] = "<0xF0>";             g_tok_spm.lens[2] = 6u;
+    g_tok_spm.pieces[3] = "<0x9F>";             g_tok_spm.lens[3] = 6u;
+    g_tok_spm.pieces[4] = "<0x98>";             g_tok_spm.lens[4] = 6u;
+    g_tok_spm.pieces[5] = "<0x80>";             g_tok_spm.lens[5] = 6u;
+    g_tok_spm.pieces[6] = "<|im_start|>";       g_tok_spm.lens[6] = 12u; g_tok_spm.is_special[6] = 1; g_tok_spm.skip_decode[6] = 1;
+    g_tok_spm.pieces[7] = "abc";                g_tok_spm.lens[7] = 3u;
+
+    /* BYTES harness vocab (0..255 raw bytes + 256 EOS) */
+    memset(&g_tok_bytes, 0, sizeof(g_tok_bytes));
+    g_tok_bytes.mode = TRIPI_TOK_MODE_BYTES;
+    g_tok_bytes.vocab_size = 257;
+    g_tok_bytes.bos_id = -1;
+    for (int b = 0; b < 256; b++) {
+        g_bytes_pool[b][0] = (char)(uint8_t)b;
+        g_bytes_pool[b][1] = '\0';
+        g_tok_bytes.pieces[b] = g_bytes_pool[b];
+        g_tok_bytes.lens[b] = 1u;
+    }
+    g_tok_bytes.pieces[256] = ""; g_tok_bytes.lens[256] = 0u; g_tok_bytes.is_special[256] = 1; g_tok_bytes.skip_decode[256] = 1;
+
+    g_toks_ready = true;
+}
+
+const TriPiTokenizer *tripi_engine_tokenizer(const TriPiEngine *eng) {
+    return eng ? eng->tok : NULL;
+}
+
+int32_t tripi_tok_vocab_size(const TriPiTokenizer *tok) {
+    return tok ? tok->vocab_size : 0;
+}
+
+TriPiTokMode tripi_tok_mode(const TriPiTokenizer *tok) {
+    return tok ? tok->mode : TRIPI_TOK_MODE_BPE;
+}
+
+const char *tripi_tok_piece(const TriPiTokenizer *tok, int32_t id, uint32_t *out_len) {
+    if (!tok || id < 0 || id >= tok->vocab_size) {
+        if (out_len) *out_len = 0u;
+        return "";
+    }
+    if (out_len) *out_len = tok->lens[id];
+    return tok->pieces[id];
+}
+
+int32_t tripi_tok_encode(const TriPiTokenizer *tok, const char *text, size_t text_len,
+                         int add_bos, bool allow_special, int32_t **out_ids) {
+    if (!tok || !out_ids) return -1;
+    *out_ids = NULL;
+    size_t cap = text_len + 8u;
+    int32_t *ids = (int32_t *)malloc(cap * sizeof(int32_t));
+    if (!ids) return -1;
+    int32_t n = 0;
+    if (add_bos > 0 && tok->bos_id >= 0) {
+        ids[n++] = tok->bos_id;
+    }
+    size_t pos = 0u;
+    while (pos < text_len) {
+        if (allow_special) {
+            bool matched = false;
+            for (int32_t sid = 0; sid < tok->vocab_size; sid++) {
+                if (!tok->is_special[sid] || tok->lens[sid] == 0u) continue;
+                if (pos + tok->lens[sid] <= text_len &&
+                    memcmp(text + pos, tok->pieces[sid], tok->lens[sid]) == 0) {
+                    ids[n++] = sid;
+                    pos += tok->lens[sid];
+                    matched = true;
+                    break;
+                }
+            }
+            if (matched) continue;
+        }
+        if (tok->mode == TRIPI_TOK_MODE_BPE) {
+            if (pos + 5u <= text_len && memcmp(text + pos, "hello", 5u) == 0) {
+                ids[n++] = 259;
+                pos += 5u;
+            } else if (pos + 6u <= text_len && memcmp(text + pos, " world", 6u) == 0) {
+                ids[n++] = 260;
+                pos += 6u;
+            } else if (pos + 4u <= text_len &&
+                       (uint8_t)text[pos] == 0xF0u && (uint8_t)text[pos + 1] == 0x9Fu &&
+                       (uint8_t)text[pos + 2] == 0x98u && (uint8_t)text[pos + 3] == 0x80u) {
+                ids[n++] = 261;
+                ids[n++] = 262;
+                pos += 4u;
+            } else {
+                ids[n++] = (int32_t)(uint8_t)text[pos++];
+            }
+        } else {
+            ids[n++] = (int32_t)(uint8_t)text[pos++] % tok->vocab_size;
+        }
+    }
+    *out_ids = ids;
+    return n;
+}
+
+char *tripi_tok_decode(const TriPiTokenizer *tok, const int32_t *ids, int32_t n_ids,
+                       bool skip_special, size_t *out_len) {
+    if (!tok) return NULL;
+    /* Collect raw decoded bytes across tokens, then sanitize incomplete/invalid UTF-8 to U+FFFD */
+    size_t raw_cap = (size_t)(n_ids > 0 ? n_ids : 1) * 16u + 32u;
+    uint8_t *raw = (uint8_t *)malloc(raw_cap);
+    if (!raw) return NULL;
+    size_t raw_len = 0u;
+    for (int32_t i = 0; i < n_ids; i++) {
+        int32_t tid = ids[i];
+        if (tid < 0 || tid >= tok->vocab_size) continue;
+        if (skip_special && tok->skip_decode[tid]) continue;
+        if (tok->mode == TRIPI_TOK_MODE_BPE) {
+            if (tid >= 0 && tid < 256) {
+                raw[raw_len++] = (uint8_t)tid;
+            } else if (tid == 259) {
+                memcpy(raw + raw_len, "hello", 5u); raw_len += 5u;
+            } else if (tid == 260) {
+                memcpy(raw + raw_len, " world", 6u); raw_len += 6u;
+            } else if (tid == 261) {
+                raw[raw_len++] = 0xF0u; raw[raw_len++] = 0x9Fu;
+            } else if (tid == 262) {
+                raw[raw_len++] = 0x98u; raw[raw_len++] = 0x80u;
+            } else {
+                memcpy(raw + raw_len, tok->pieces[tid], tok->lens[tid]);
+                raw_len += tok->lens[tid];
+            }
+        } else {
+            memcpy(raw + raw_len, tok->pieces[tid], tok->lens[tid]);
+            raw_len += tok->lens[tid];
+        }
+    }
+
+    char *out = (char *)malloc(raw_len * 3u + 16u);
+    if (!out) { free(raw); return NULL; }
+    size_t olen = 0u;
+    size_t p = 0u;
+    while (p < raw_len) {
+        uint8_t c0 = raw[p];
+        size_t need = 0u;
+        if (c0 < 0x80u) need = 1u;
+        else if (c0 >= 0xC2u && c0 <= 0xDFu) need = 2u;
+        else if (c0 >= 0xE0u && c0 <= 0xEFu) need = 3u;
+        else if (c0 >= 0xF0u && c0 <= 0xF4u) need = 4u;
+        bool ok = (need > 0u && p + need <= raw_len);
+        for (size_t k = 1u; ok && k < need; k++) {
+            if ((raw[p + k] & 0xC0u) != 0x80u) ok = false;
+        }
+        if (ok) {
+            memcpy(out + olen, raw + p, need);
+            olen += need;
+            p += need;
+        } else {
+            memcpy(out + olen, "\xEF\xBF\xBD", 3u);
+            olen += 3u;
+            p += 1u;
+        }
+    }
+    out[olen] = '\0';
+    free(raw);
+    if (out_len) *out_len = olen;
+    return out;
+}
 
 static int               g_create_calls  = 0;
 static int               g_destroy_calls = 0;
@@ -147,7 +407,17 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
 
     TriPiEngine *eng = (TriPiEngine *)calloc(1, sizeof(TriPiEngine));
     if (!eng) return NULL;
+    init_harness_tokenizers();
     eng->cfg = *cfg;
+    if (strcmp(cfg->gguf_path, "/virtual/no_tok.gguf") == 0) {
+        eng->tok = NULL;
+    } else if (strcmp(cfg->gguf_path, "/virtual/spm.gguf") == 0) {
+        eng->tok = &g_tok_spm;
+    } else if (strcmp(cfg->gguf_path, "/virtual/bytes.gguf") == 0) {
+        eng->tok = &g_tok_bytes;
+    } else {
+        eng->tok = &g_tok_bpe;
+    }
     eng->info.family       = TRIPI_FAMILY_DENSE;
     snprintf(eng->info.arch, sizeof(eng->info.arch), "abi-harness-dense");
     eng->info.nl           = 12;
@@ -339,41 +609,42 @@ static NOINLINE TriPiAbiGenOptions pass_abi_opts_byval(TriPiAbiGenOptions o) {
  * ============================================================================ */
 static int test_version_negotiation(void) {
     uint32_t actual = 0xDEADBEEFu;
-    CHECK(tripi_engine_abi_version() == TRIPI_ENGINE_ABI_V1_1,
-          "runtime ABI version must be 0x00010001 (got 0x%08x)", tripi_engine_abi_version());
-    CHECK(TRIPI_ENGINE_ABI_MAJOR == 1u && TRIPI_ENGINE_ABI_MINOR == 1u,
-          "header ABI major/minor constants must be 1.1");
+    CHECK(tripi_engine_abi_version() == TRIPI_ENGINE_ABI_V1_2,
+          "runtime ABI version must be 0x00010002 (got 0x%08x)", tripi_engine_abi_version());
+    CHECK(TRIPI_ENGINE_ABI_MAJOR == 1u && TRIPI_ENGINE_ABI_MINOR == 2u,
+          "header ABI major/minor constants must be 1.2");
 
-    /* v1.0 caller accepted on v1.1 runtime */
+    /* v1.0, v1.1, and v1.2 callers accepted on v1.2 runtime */
     CHECK(tripi_engine_check_abi(TRIPI_ABI_V1_0_VERSION, &actual) == 0 &&
-          actual == TRIPI_ENGINE_ABI_V1_1, "v1.0 caller must be accepted by v1.1 runtime");
-
-    /* v1.1 caller accepted on v1.1 runtime */
+          actual == TRIPI_ENGINE_ABI_V1_2, "v1.0 caller must be accepted by v1.2 runtime");
     actual = 0;
     CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_V1_1, &actual) == 0 &&
-          actual == TRIPI_ENGINE_ABI_V1_1, "v1.1 caller must be accepted by v1.1 runtime");
+          actual == TRIPI_ENGINE_ABI_V1_2, "v1.1 caller must be accepted by v1.2 runtime");
+    actual = 0;
+    CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_V1_2, &actual) == 0 &&
+          actual == TRIPI_ENGINE_ABI_V1_2, "v1.2 caller must be accepted by v1.2 runtime");
 
     /* NULL out_actual safe on both pass and fail */
     CHECK(tripi_engine_check_abi(TRIPI_ABI_V1_0_VERSION, NULL) == 0, "NULL out_actual pass");
-    CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_MAKE_VERSION(1u, 2u), NULL) != 0,
+    CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_MAKE_VERSION(1u, 3u), NULL) != 0,
           "NULL out_actual fail");
 
     /* Newer minor rejected, actual still populated */
     actual = 0;
-    CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_MAKE_VERSION(1u, 2u), &actual) != 0 &&
-          actual == TRIPI_ENGINE_ABI_V1_1, "v1.2 caller must fail on v1.1 runtime");
+    CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_MAKE_VERSION(1u, 3u), &actual) != 0 &&
+          actual == TRIPI_ENGINE_ABI_V1_2, "v1.3 caller must fail on v1.2 runtime");
     CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_MAKE_VERSION(1u, 0xFFFFu), &actual) != 0 &&
-          actual == TRIPI_ENGINE_ABI_V1_1, "v1.65535 caller must fail");
+          actual == TRIPI_ENGINE_ABI_V1_2, "v1.65535 caller must fail");
 
     /* Mismatched major (older and newer) rejected */
     CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_MAKE_VERSION(0u, 0u), &actual) != 0 &&
-          actual == TRIPI_ENGINE_ABI_V1_1, "v0.0 caller must fail");
+          actual == TRIPI_ENGINE_ABI_V1_2, "v0.0 caller must fail");
     CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_MAKE_VERSION(0u, 1u), &actual) != 0 &&
-          actual == TRIPI_ENGINE_ABI_V1_1, "v0.1 caller must fail");
+          actual == TRIPI_ENGINE_ABI_V1_2, "v0.1 caller must fail");
     CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_MAKE_VERSION(2u, 0u), &actual) != 0 &&
-          actual == TRIPI_ENGINE_ABI_V1_1, "v2.0 caller must fail");
+          actual == TRIPI_ENGINE_ABI_V1_2, "v2.0 caller must fail");
     CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_MAKE_VERSION(2u, 1u), &actual) != 0 &&
-          actual == TRIPI_ENGINE_ABI_V1_1, "v2.1 caller must fail");
+          actual == TRIPI_ENGINE_ABI_V1_2, "v2.1 caller must fail");
 
     const char *vstr = tripi_engine_version_string();
     CHECK(vstr != NULL && strcmp(vstr, TRIPI_VERSION) == 0, "version string matches header");
@@ -562,7 +833,7 @@ static int test_sized_default_initializers(void) {
         memcpy(&sz,  hdr_heap + 0, 4);
         memcpy(&ver, hdr_heap + 4, 4);
         memcpy(&fl,  hdr_heap + 8, 8);
-        CHECK(sz == TRIPI_ABI_GEN_OPTIONS_HEADER_SIZE && ver == TRIPI_ENGINE_ABI_V1_1 && fl == 0ULL,
+        CHECK(sz == TRIPI_ABI_GEN_OPTIONS_HEADER_SIZE && ver == TRIPI_ENGINE_ABI_V1_2 && fl == 0ULL,
               "16B header opts fields incorrect");
         free(hdr_heap);
 
@@ -576,14 +847,14 @@ static int test_sized_default_initializers(void) {
               "16B opts must not write past byte 16");
         CHECK(guard_intact(g.post, GUARD_LEN, GUARD_BYTE), "16B opts post-guard");
 
-        /* Full v1.1 size (64 bytes) on tight heap buffer */
+        /* Full v1.1/v1.2 size (64 bytes) on tight heap buffer */
         TriPiAbiGenOptions *full_heap = (TriPiAbiGenOptions *)malloc(sizeof(*full_heap));
         CHECK(full_heap != NULL, "malloc 64B full opts");
         memset(full_heap, GUARD_BYTE, sizeof(*full_heap));
         CHECK(tripi_abi_gen_options_default_sized(full_heap, sizeof(*full_heap)) == 0,
               "gen_options_default_sized 64B must succeed");
         CHECK(full_heap->struct_size == TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE &&
-              full_heap->abi_version == TRIPI_ENGINE_ABI_V1_1 &&
+              full_heap->abi_version == TRIPI_ENGINE_ABI_V1_2 &&
               full_heap->flags == 0ULL, "64B full opts header fields");
         for (size_t i = 0; i < 6; i++) {
             CHECK(full_heap->reserved[i] == 0ULL, "64B full opts reserved[%zu] zeroed", i);
@@ -848,6 +1119,20 @@ static int test_padding_sizes_and_generate_ex(void) {
               "64B default opts must match legacy generate_ids");
         tripi_abi_free(ex_ids);
 
+        /* Preserved v1.1 caller abi_version must ALSO be accepted on v1.2 runtime */
+        opts.abi_version = TRIPI_ENGINE_ABI_V1_1;
+        ex_ids = NULL;
+        ex_n = 0;
+        memset(&ex_st, 0, sizeof(ex_st));
+        ex_st.struct_size = (uint32_t)sizeof(ex_st);
+        CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 4, &gp_clean, &opts,
+                                               NULL, NULL, &ex_ids, &ex_n, &ex_st) == 0,
+              "v1.1 caller opts.abi_version must stay accepted on v1.2 runtime");
+        CHECK(ex_n == ref_n && memcmp(ex_ids, ref_ids, (size_t)ref_n * sizeof(int32_t)) == 0,
+              "v1.1 opts parity on v1.2 runtime");
+        tripi_abi_free(ex_ids);
+        opts.abi_version = TRIPI_ENGINE_ABI_V1_2;
+
         /* Callback cancellation & NULL params (default params) */
         CbLog cancel_cb = { .cancel_after = 2 };
         ex_ids = NULL;
@@ -899,7 +1184,7 @@ static int test_padding_sizes_and_generate_ex(void) {
         const uint32_t bad_vers[] = {
             0u,
             TRIPI_ABI_V1_0_VERSION, /* options struct did not exist in v1.0 */
-            TRIPI_ENGINE_ABI_MAKE_VERSION(1u, 2u),
+            TRIPI_ENGINE_ABI_MAKE_VERSION(1u, 3u),
             TRIPI_ENGINE_ABI_MAKE_VERSION(2u, 0u),
             TRIPI_ENGINE_ABI_MAKE_VERSION(2u, 1u),
             0xFFFFFFFFu,
@@ -1074,12 +1359,275 @@ static int test_v1_0_snapshot_wire_and_byval(void) {
     return 0;
 }
 
+/* ============================================================================
+ * Test 6: ABI v1.2 narrow tokenizer wrappers (vocab_size, encode, decode, decode_piece)
+ * ============================================================================ */
+static int test_v1_2_tokenizer_abi(void) {
+    /* 6a. NULL engine & invalid args */
+    {
+        int32_t n_ids = 77;
+        size_t out_len = 77u;
+        int32_t dummy_id = 1;
+        CHECK(tripi_abi_engine_vocab_size(NULL) == -1, "vocab_size(NULL) == -1");
+        CHECK(tripi_abi_engine_encode(NULL, "hello", 5u, false, false, NULL, 0, &n_ids) ==
+              TRIPI_ABI_ERR_INVALID_ARG && n_ids == 0, "encode(NULL eng)");
+        CHECK(tripi_abi_engine_decode(NULL, &dummy_id, 1, true, NULL, 0u, &out_len) ==
+              TRIPI_ABI_ERR_INVALID_ARG && out_len == 0u, "decode(NULL eng)");
+        CHECK(tripi_abi_engine_decode_piece(NULL, 0, NULL, 0u, &out_len) ==
+              TRIPI_ABI_ERR_INVALID_ARG && out_len == 0u, "decode_piece(NULL eng)");
+    }
+
+    /* 6b. Engine with no attached tokenizer: vocab_size falls back to info.vocab, tok ops return NO_TOKENIZER */
+    {
+        TriPiAbiEngineConfig cfg;
+        tripi_abi_config_default(&cfg);
+        cfg.gguf_path = "/virtual/no_tok.gguf";
+        TriPiEngine *no_tok = tripi_abi_engine_create(&cfg);
+        CHECK(no_tok != NULL, "create no_tok engine");
+        CHECK(tripi_abi_engine_vocab_size(no_tok) == 1024, "vocab_size falls back to info.vocab");
+        int32_t n_ids = 9;
+        size_t out_len = 9u;
+        int32_t id0 = 0;
+        CHECK(tripi_abi_engine_encode(no_tok, "a", 1u, false, false, NULL, 0, &n_ids) ==
+              TRIPI_ABI_ERR_NO_TOKENIZER && n_ids == 0, "encode without tokenizer");
+        CHECK(tripi_abi_engine_decode(no_tok, &id0, 1, true, NULL, 0u, &out_len) ==
+              TRIPI_ABI_ERR_NO_TOKENIZER && out_len == 0u, "decode without tokenizer");
+        CHECK(tripi_abi_engine_decode_piece(no_tok, 0, NULL, 0u, &out_len) ==
+              TRIPI_ABI_ERR_NO_TOKENIZER && out_len == 0u, "decode_piece without tokenizer");
+        tripi_abi_engine_destroy(no_tok);
+    }
+
+    /* 6c. BPE tokenizer engine: BOS, special tokens, capacity queries, truncation, overflow, partial UTF-8 */
+    {
+        TriPiAbiEngineConfig cfg;
+        tripi_abi_config_default(&cfg);
+        cfg.gguf_path = "/virtual/bpe_tok.gguf";
+        TriPiEngine *eng = tripi_abi_engine_create(&cfg);
+        CHECK(eng != NULL, "create bpe engine");
+        CHECK(tripi_abi_engine_vocab_size(eng) == 264, "bpe vocab_size == 264");
+
+        /* Invalid arguments */
+        int32_t n_ids = 0;
+        int32_t tmp_ids[8];
+        CHECK(tripi_abi_engine_encode(eng, "hi", 2u, false, false, NULL, 4, &n_ids) ==
+              TRIPI_ABI_ERR_INVALID_ARG, "encode NULL out_ids with cap > 0 rejected");
+        CHECK(tripi_abi_engine_encode(eng, "hi", 2u, false, false, tmp_ids, -1, &n_ids) ==
+              TRIPI_ABI_ERR_INVALID_ARG, "encode negative cap rejected");
+        CHECK(tripi_abi_engine_encode(eng, NULL, 2u, false, false, NULL, 0, &n_ids) ==
+              TRIPI_ABI_ERR_INVALID_ARG, "encode NULL text with non-zero len rejected");
+        CHECK(tripi_abi_engine_encode(eng, "hi", 2u, false, false, tmp_ids, 8, NULL) ==
+              TRIPI_ABI_ERR_INVALID_ARG, "encode NULL out_n_ids rejected");
+        CHECK(tripi_abi_engine_encode(eng, "hi", (size_t)INT32_MAX, false, false, NULL, 0, &n_ids) ==
+              TRIPI_ABI_ERR_OVERFLOW, "encode INT32_MAX text_len overflow rejected");
+
+        /* Empty text: add_bos=false -> 0 tokens, add_bos=true -> [256] */
+        CHECK(tripi_abi_engine_encode(eng, NULL, 0u, false, false, NULL, 0, &n_ids) == TRIPI_ABI_OK &&
+              n_ids == 0, "empty NULL text without BOS -> 0 tokens");
+        CHECK(tripi_abi_engine_encode(eng, "", 0u, false, false, tmp_ids, 0, &n_ids) == TRIPI_ABI_OK &&
+              n_ids == 0, "empty text cap=0 succeeds when n==0");
+        CHECK(tripi_abi_engine_encode(eng, "", 0u, true, false, tmp_ids, 8, &n_ids) == TRIPI_ABI_OK &&
+              n_ids == 1 && tmp_ids[0] == 256, "empty text with BOS -> [256]");
+
+        /* BOS + parse_special=true vs parse_special=false */
+        const char *txt = "<|im_start|>hello world\xF0\x9F\x98\x80<|im_end|>";
+        size_t txt_len = strlen(txt);
+
+        /* Capacity query (out_ids == NULL, out_cap == 0) */
+        int32_t req_sp = 0;
+        CHECK(tripi_abi_engine_encode(eng, txt, txt_len, true, true, NULL, 0, &req_sp) == TRIPI_ABI_OK &&
+              req_sp == 7, "encode capacity query BOS+special == 7 (got %d)", req_sp);
+
+        /* Truncation rejection with guard bytes: cap == 0 and cap == req_sp - 1 write 0 bytes */
+        struct { uint8_t pre[GUARD_LEN]; int32_t ids[7]; uint8_t post[GUARD_LEN]; } enc_g;
+        memset(&enc_g, GUARD_BYTE, sizeof(enc_g));
+        CHECK(tripi_abi_engine_encode(eng, txt, txt_len, true, true, enc_g.ids, 0, &n_ids) ==
+              TRIPI_ABI_ERR_BUFFER_TOO_SMALL && n_ids == 7, "encode cap=0 returns BUFFER_TOO_SMALL");
+        CHECK(guard_intact((const uint8_t *)&enc_g, sizeof(enc_g), GUARD_BYTE),
+              "encode cap=0 left buffer untouched");
+        CHECK(tripi_abi_engine_encode(eng, txt, txt_len, true, true, enc_g.ids, 6, &n_ids) ==
+              TRIPI_ABI_ERR_BUFFER_TOO_SMALL && n_ids == 7, "encode cap=6 returns BUFFER_TOO_SMALL");
+        CHECK(guard_intact((const uint8_t *)&enc_g, sizeof(enc_g), GUARD_BYTE),
+              "encode cap=6 left buffer untouched");
+
+        /* Exact capacity write: [256(BOS), 257(<|im_start|>), 259(hello), 260( world), 261(F0 9F), 262(98 80), 258(<|im_end|>)] */
+        CHECK(tripi_abi_engine_encode(eng, txt, txt_len, true, true, enc_g.ids, 7, &n_ids) ==
+              TRIPI_ABI_OK && n_ids == 7, "encode exact capacity succeeds");
+        CHECK(guard_intact(enc_g.pre, GUARD_LEN, GUARD_BYTE) &&
+              guard_intact(enc_g.post, GUARD_LEN, GUARD_BYTE), "encode exact guard bytes");
+        const int32_t expected_sp[7] = { 256, 257, 259, 260, 261, 262, 258 };
+        CHECK(memcmp(enc_g.ids, expected_sp, sizeof(expected_sp)) == 0, "encode BOS+special IDs match");
+
+        /* parse_special=false treats <|im_start|> and <|im_end|> as literal bytes */
+        int32_t req_nosp = 0;
+        CHECK(tripi_abi_engine_encode(eng, txt, txt_len, false, false, NULL, 0, &req_nosp) ==
+              TRIPI_ABI_OK && req_nosp == 12 + 1 + 1 + 2 + 10,
+              "encode parse_special=false expands special strings to literal tokens");
+
+        /* Decode with skip_special=true -> "hello world😀" (15 bytes) */
+        size_t dec_need = 0u;
+        CHECK(tripi_abi_engine_decode(eng, expected_sp, 7, true, NULL, 0u, &dec_need) ==
+              TRIPI_ABI_OK && dec_need == 15u, "decode skip_special=true capacity == 15");
+
+        /* Decode truncation protection with guard bytes */
+        struct { uint8_t pre[GUARD_LEN]; char buf[32]; uint8_t post[GUARD_LEN]; } dec_g;
+        memset(&dec_g, GUARD_BYTE, sizeof(dec_g));
+        size_t dec_got = 0u;
+        CHECK(tripi_abi_engine_decode(eng, expected_sp, 7, true, dec_g.buf, 14u, &dec_got) ==
+              TRIPI_ABI_ERR_BUFFER_TOO_SMALL && dec_got == 15u, "decode short buffer fails cleanly");
+        CHECK(guard_intact((const uint8_t *)&dec_g, sizeof(dec_g), GUARD_BYTE),
+              "decode short buffer left all bytes untouched");
+
+        /* Exact-size tight malloc(15) under ASan: MUST NOT write NUL at byte 15! */
+        char *tight = (char *)malloc(15u);
+        CHECK(tight != NULL, "malloc tight 15");
+        CHECK(tripi_abi_engine_decode(eng, expected_sp, 7, true, tight, 15u, &dec_got) ==
+              TRIPI_ABI_OK && dec_got == 15u &&
+              memcmp(tight, "hello world\xF0\x9F\x98\x80", 15u) == 0,
+              "decode exact-fit tight buffer (no OOB NUL)");
+        free(tight);
+
+        /* out_cap > *out_len MUST NUL-terminate at buf[*out_len] */
+        memset(&dec_g, GUARD_BYTE, sizeof(dec_g));
+        CHECK(tripi_abi_engine_decode(eng, expected_sp, 7, true, dec_g.buf, 16u, &dec_got) ==
+              TRIPI_ABI_OK && dec_got == 15u && dec_g.buf[15] == '\0' &&
+              memcmp(dec_g.buf, "hello world\xF0\x9F\x98\x80", 16u) == 0,
+              "decode NUL-terminated when cap > len");
+        CHECK(guard_intact(dec_g.pre, GUARD_LEN, GUARD_BYTE) &&
+              guard_intact((const uint8_t *)dec_g.buf + 16, 16u, GUARD_BYTE) &&
+              guard_intact(dec_g.post, GUARD_LEN, GUARD_BYTE), "decode NUL-term guard bytes");
+
+        /* Decode with skip_special=false preserves <s>, <|im_start|>, <|im_end|> */
+        size_t full_need = 0u;
+        CHECK(tripi_abi_engine_decode(eng, expected_sp, 7, false, NULL, 0u, &full_need) ==
+              TRIPI_ABI_OK && full_need == 3u + 12u + 15u + 10u, "decode skip_special=false len");
+        char full_buf[64];
+        CHECK(tripi_abi_engine_decode(eng, expected_sp, 7, false, full_buf, sizeof(full_buf),
+                                      &dec_got) == TRIPI_ABI_OK &&
+              dec_got == full_need && full_buf[dec_got] == '\0' &&
+              strcmp(full_buf, "<s><|im_start|>hello world\xF0\x9F\x98\x80<|im_end|>") == 0,
+              "decode skip_special=false exact string");
+
+        /* Partial / incomplete UTF-8 token in decode() -> U+FFFD replacement */
+        const int32_t partial_only[1] = { 261 }; /* raw bytes F0 9F without 98 80 */
+        char rep_buf[16];
+        CHECK(tripi_abi_engine_decode(eng, partial_only, 1, true, rep_buf, sizeof(rep_buf),
+                                      &dec_got) == TRIPI_ABI_OK && dec_got > 0u &&
+              memcmp(rep_buf, "\xEF\xBF\xBD", 3u) == 0,
+              "decode incomplete UTF-8 emits U+FFFD replacement");
+
+        /* Empty ids array (n_ids == 0) */
+        dec_g.buf[0] = 'X';
+        CHECK(tripi_abi_engine_decode(eng, NULL, 0, true, dec_g.buf, sizeof(dec_g.buf), &dec_got) ==
+              TRIPI_ABI_OK && dec_got == 0u && dec_g.buf[0] == '\0', "decode n_ids=0");
+
+        /* Invalid token IDs & bad args in decode() */
+        const int32_t bad_neg[2] = { 259, -1 };
+        const int32_t bad_hi[2]  = { 259, 264 };
+        memset(&dec_g, GUARD_BYTE, sizeof(dec_g));
+        CHECK(tripi_abi_engine_decode(eng, bad_neg, 2, true, dec_g.buf, sizeof(dec_g.buf), &dec_got) ==
+              TRIPI_ABI_ERR_INVALID_TOKEN_ID && dec_got == 0u, "decode negative ID rejected");
+        CHECK(tripi_abi_engine_decode(eng, bad_hi, 2, true, dec_g.buf, sizeof(dec_g.buf), &dec_got) ==
+              TRIPI_ABI_ERR_INVALID_TOKEN_ID && dec_got == 0u, "decode >= vocab ID rejected");
+        CHECK(guard_intact((const uint8_t *)&dec_g, sizeof(dec_g), GUARD_BYTE),
+              "decode invalid ID did not mutate buffer");
+        CHECK(tripi_abi_engine_decode(eng, expected_sp, -1, true, NULL, 0u, &dec_got) ==
+              TRIPI_ABI_ERR_INVALID_ARG, "decode negative n_ids rejected");
+        CHECK(tripi_abi_engine_decode(eng, NULL, 2, true, NULL, 0u, &dec_got) ==
+              TRIPI_ABI_ERR_INVALID_ARG, "decode NULL ids with n_ids > 0 rejected");
+        CHECK(tripi_abi_engine_decode(eng, expected_sp, 1, true, NULL, 8u, &dec_got) ==
+              TRIPI_ABI_ERR_INVALID_ARG, "decode NULL out_utf8 with cap > 0 rejected");
+
+        /* decode_piece: verify ALL 256 GPT-2 byte-to-unicode tokens round-trip to exact raw byte! */
+        for (int b = 0; b < 256; b++) {
+            char rb[2] = { 0x55, 0x55 };
+            size_t rlen = 0u;
+            CHECK(tripi_abi_engine_decode_piece(eng, b, rb, 1u, &rlen) == TRIPI_ABI_OK &&
+                  rlen == 1u && (uint8_t)rb[0] == (uint8_t)b && rb[1] == 0x55,
+                  "BPE decode_piece byte %d round-trip (exact fit no OOB)", b);
+        }
+
+        /* decode_piece: raw partial UTF-8 bytes 261=[F0 9F] + 262=[98 80] assemble cleanly to 😀 */
+        char p1[4], p2[4];
+        size_t l1 = 0u, l2 = 0u;
+        CHECK(tripi_abi_engine_decode_piece(eng, 261, NULL, 0u, &l1) == TRIPI_ABI_OK && l1 == 2u,
+              "decode_piece partial hi capacity query == 2");
+        CHECK(tripi_abi_engine_decode_piece(eng, 261, p1, 1u, &l1) == TRIPI_ABI_ERR_BUFFER_TOO_SMALL &&
+              l1 == 2u, "decode_piece truncation error");
+        CHECK(tripi_abi_engine_decode_piece(eng, 261, p1, sizeof(p1), &l1) == TRIPI_ABI_OK &&
+              l1 == 2u && (uint8_t)p1[0] == 0xF0u && (uint8_t)p1[1] == 0x9Fu && p1[2] == '\0',
+              "decode_piece partial hi raw bytes");
+        CHECK(tripi_abi_engine_decode_piece(eng, 262, p2, sizeof(p2), &l2) == TRIPI_ABI_OK &&
+              l2 == 2u && (uint8_t)p2[0] == 0x98u && (uint8_t)p2[1] == 0x80u && p2[2] == '\0',
+              "decode_piece partial lo raw bytes");
+        char assembled[5];
+        memcpy(assembled, p1, 2u);
+        memcpy(assembled + 2, p2, 2u);
+        assembled[4] = '\0';
+        CHECK(strcmp(assembled, "\xF0\x9F\x98\x80") == 0, "decode_piece assembled partial UTF-8 emoji");
+
+        /* decode_piece: BPE space token "Ġworld" -> " world", empty piece 263 -> 0 bytes, invalid IDs */
+        char sp_buf[16];
+        size_t sp_len = 0u;
+        CHECK(tripi_abi_engine_decode_piece(eng, 260, sp_buf, sizeof(sp_buf), &sp_len) == TRIPI_ABI_OK &&
+              sp_len == 6u && strcmp(sp_buf, " world") == 0, "BPE decode_piece space token");
+        sp_buf[0] = 'Z';
+        CHECK(tripi_abi_engine_decode_piece(eng, 263, sp_buf, sizeof(sp_buf), &sp_len) == TRIPI_ABI_OK &&
+              sp_len == 0u && sp_buf[0] == '\0', "decode_piece empty piece");
+        CHECK(tripi_abi_engine_decode_piece(eng, -1, NULL, 0u, &sp_len) == TRIPI_ABI_ERR_INVALID_TOKEN_ID,
+              "decode_piece negative ID rejected");
+        CHECK(tripi_abi_engine_decode_piece(eng, 264, NULL, 0u, &sp_len) == TRIPI_ABI_ERR_INVALID_TOKEN_ID,
+              "decode_piece oob ID rejected");
+        CHECK(tripi_abi_engine_decode_piece(eng, 0, NULL, 4u, &sp_len) == TRIPI_ABI_ERR_INVALID_ARG,
+              "decode_piece NULL out_bytes with cap > 0 rejected");
+
+        tripi_abi_engine_destroy(eng);
+    }
+
+    /* 6d. SPM mode (<0xXX> partial UTF-8 bytes + ▁ underline) & BYTES mode */
+    {
+        TriPiAbiEngineConfig cfg;
+        tripi_abi_config_default(&cfg);
+        cfg.gguf_path = "/virtual/spm.gguf";
+        TriPiEngine *spm = tripi_abi_engine_create(&cfg);
+        CHECK(spm != NULL && tripi_abi_engine_vocab_size(spm) == 8, "create spm engine");
+
+        char buf[32];
+        size_t len = 0u;
+        CHECK(tripi_abi_engine_decode_piece(spm, 1, buf, sizeof(buf), &len) == TRIPI_ABI_OK &&
+              len == 6u && strcmp(buf, " world") == 0, "SPM ▁world -> ' world'");
+        uint8_t emoji[4];
+        for (int k = 0; k < 4; k++) {
+            CHECK(tripi_abi_engine_decode_piece(spm, 2 + k, (char *)&emoji[k], 1u, &len) == TRIPI_ABI_OK &&
+                  len == 1u, "SPM <0xXX> byte %d", k);
+        }
+        CHECK(memcmp(emoji, "\xF0\x9F\x98\x80", 4u) == 0, "SPM <0xXX> partial UTF-8 assembly");
+        CHECK(tripi_abi_engine_decode_piece(spm, 6, buf, sizeof(buf), &len) == TRIPI_ABI_OK &&
+              len == 12u && strcmp(buf, "<|im_start|>") == 0, "SPM special piece");
+        tripi_abi_engine_destroy(spm);
+
+        cfg.gguf_path = "/virtual/bytes.gguf";
+        TriPiEngine *byt = tripi_abi_engine_create(&cfg);
+        CHECK(byt != NULL && tripi_abi_engine_vocab_size(byt) == 257, "create bytes engine");
+        char b0 = 0x7F;
+        CHECK(tripi_abi_engine_decode_piece(byt, 0x00, &b0, 1u, &len) == TRIPI_ABI_OK &&
+              len == 1u && b0 == 0x00, "BYTES mode NUL byte");
+        CHECK(tripi_abi_engine_decode_piece(byt, 0xF0, &b0, 1u, &len) == TRIPI_ABI_OK &&
+              len == 1u && (uint8_t)b0 == 0xF0u, "BYTES mode lead UTF-8 byte");
+        CHECK(tripi_abi_engine_decode_piece(byt, 256, buf, sizeof(buf), &len) == TRIPI_ABI_OK &&
+              len == 0u, "BYTES mode EOS empty piece");
+        tripi_abi_engine_destroy(byt);
+    }
+
+    return 0;
+}
+
 int main(void) {
     if (test_version_negotiation() != 0) return 1;
     if (test_old_initializers_and_guard_bytes() != 0) return 1;
     if (test_sized_default_initializers() != 0) return 1;
     if (test_padding_sizes_and_generate_ex() != 0) return 1;
     if (test_v1_0_snapshot_wire_and_byval() != 0) return 1;
+    if (test_v1_2_tokenizer_abi() != 0) return 1;
 
     printf("test_abi_compat: PASS (ABI=0x%08x StreamStats=%zuB AbiGenParams=%zuB AbiGenOptions=%zuB)\n",
            tripi_engine_abi_version(), sizeof(TriPiStreamStats),

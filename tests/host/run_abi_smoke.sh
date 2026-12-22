@@ -37,20 +37,25 @@ if grep -q 'for_test' "$ROOT/csrc/tripi_v2.h"; then
     exit 1
 fi
 for sym in tripi_abi_config_default_sized tripi_abi_gen_params_default_sized \
-           tripi_abi_gen_options_default_sized tripi_abi_engine_generate_ids_ex; do
+           tripi_abi_gen_options_default_sized tripi_abi_engine_generate_ids_ex \
+           tripi_abi_engine_vocab_size tripi_abi_engine_encode \
+           tripi_abi_engine_decode tripi_abi_engine_decode_piece; do
     if ! grep -q "${sym};" "$MAP"; then
-        echo "FAIL: v1.1 ABI symbol ${sym} missing from $MAP" >&2
+        echo "FAIL: v1.1/v1.2 ABI symbol ${sym} missing from $MAP" >&2
         exit 1
     fi
 done
 
-# 2. Partial-linkage host-native libtripi_engine.so.1 sources
+# 2. Partial-linkage host-native libtripi_engine.so.1 sources (includes real GGUF + tokenizer)
 ENGINE_SRCS=(
     "$ROOT/csrc/tripi_config.c"
     "$ROOT/csrc/tripi_registry.c"
     "$ROOT/csrc/tripi_engine_c.c"
     "$ROOT/csrc/tripi_engine_abi.c"
     "$ROOT/csrc/tripi_sampler.c"
+    "$ROOT/csrc/tripi_tokenizer.c"
+    "$ROOT/csrc/tripi_gguf.c"
+    "$ROOT/csrc/tripi_hash.c"
 )
 
 # Extract TRIPI_V2_ABI_VERSION dynamically so partial-linkage stub matches tripi_v2.h
@@ -87,7 +92,6 @@ build_and_test() {
 #include "tripi_engine_c.h"
 
 uint32_t tripi_v2_abi_version(void) { return ${V2_ABI_VER}; }
-TriPiGguf *tripi_gguf_open(const char *p) { (void)p; return NULL; }
 bool tripi_pixel_is_model_path(const char *p) { (void)p; return false; }
 
 /* Partial-linkage synthetic-compatible generate_ids driven via engine prefill/step ops */
@@ -148,7 +152,7 @@ EOF
         while IFS= read -r sym; do
             [ -z "$sym" ] && continue
             case "$sym" in
-                tripi_v2_abi_version|tripi_gguf_open|tripi_pixel_is_model_path|tripi_engine_generate_ids)
+                tripi_v2_abi_version|tripi_pixel_is_model_path|tripi_engine_generate_ids)
                     continue ;;
             esac
             echo "int ${sym}(void) { return -1; }"
@@ -175,13 +179,16 @@ EOF
     grep -q '\$ORIGIN:\$ORIGIN/../lib' <<< "$dyn_out"
     grep -q 'TRIPI_ENGINE_1\.0' <<< "$ver_out"
     grep -q 'TRIPI_ENGINE_1\.1' <<< "$ver_out"
+    grep -q 'TRIPI_ENGINE_1\.2' <<< "$ver_out"
     if grep -qE 'for_test|tripi_eng_' <<< "$nm_out"; then
         echo "FAIL ($label): internal or test-hook symbol leaked in libtripi_engine.so" >&2
         exit 1
     fi
     for sym in tripi_engine_abi_version tripi_engine_check_abi \
                tripi_abi_config_default_sized tripi_abi_gen_params_default_sized \
-               tripi_abi_gen_options_default_sized tripi_abi_engine_generate_ids_ex; do
+               tripi_abi_gen_options_default_sized tripi_abi_engine_generate_ids_ex \
+               tripi_abi_engine_vocab_size tripi_abi_engine_encode \
+               tripi_abi_engine_decode tripi_abi_engine_decode_piece; do
         if ! grep -q " ${sym}@" <<< "$nm_out"; then
             echo "FAIL ($label): expected dynamic symbol ${sym} missing from libtripi_engine.so" >&2
             exit 1
@@ -194,7 +201,7 @@ EOF
     install -m 0644 "$ROOT/csrc/tripi_version.h" "$ROOT/csrc/tripi_engine_abi.h" \
         "$stage/usr/local/include/tripi/"
 
-    # 3. Compile external v1.1 C client strictly against installed headers ONLY (no -Icsrc!)
+    # 3. Compile external v1.2 C client strictly against installed headers ONLY (no -Icsrc!)
     "$CC" -std=gnu11 -O1 -g -Wall -Wextra -Werror "${extra_flags[@]}" \
         -I"$stage/usr/local/include/tripi" \
         "$ROOT/tests/test_abi_client.c" \
@@ -202,7 +209,7 @@ EOF
         -o "$stage/usr/local/bin/test_abi_client"
 
     # Run from /tmp with LD_LIBRARY_PATH unset to prove $ORIGIN/../lib RPATH works
-    echo "== [$label] running external v1.1 C client smoke test from /tmp (LD_LIBRARY_PATH unset)"
+    echo "== [$label] running external v1.2 C client smoke test from /tmp (LD_LIBRARY_PATH unset)"
     (cd /tmp && env -u LD_LIBRARY_PATH ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
         "$stage/usr/local/bin/test_abi_client")
 
@@ -280,11 +287,11 @@ EOF
 
 int main(void) {
     /* Compiled against frozen v1.0 header (TRIPI_ENGINE_ABI_VERSION == 0x00010000),
-     * running unmodified against the new v1.1 libtripi_engine.so.1! */
+     * running unmodified against the new v1.2 libtripi_engine.so.1! */
     CHECK(TRIPI_ENGINE_ABI_VERSION == 0x00010000u, "compiled as v1.0 client");
     uint32_t actual = 0;
-    CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_VERSION, &actual) == 0, "v1.0 client accepted by v1.1 DSO");
-    CHECK(actual == 0x00010001u && tripi_engine_abi_version() == 0x00010001u, "runtime DSO is v1.1");
+    CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_VERSION, &actual) == 0, "v1.0 client accepted by v1.2 DSO");
+    CHECK(actual == 0x00010002u && tripi_engine_abi_version() == 0x00010002u, "runtime DSO is v1.2");
 
     struct { uint8_t pre[16]; TriPiAbiEngineConfig cfg; uint8_t post[16]; } gc;
     memset(&gc, 0xA5, sizeof(gc));
@@ -327,16 +334,16 @@ EOF
         -L"$work/v10" -Wl,-rpath,'$ORIGIN/../lib' -ltripi_engine \
         -o "$stage/usr/local/bin/test_abi_v1_0_legacy"
 
-    # Verify the legacy binary binds ONLY to TRIPI_ENGINE_1.0 (never TRIPI_ENGINE_1.1)
+    # Verify the legacy binary binds ONLY to TRIPI_ENGINE_1.0 (never TRIPI_ENGINE_1.1 or 1.2)
     local leg_ver_out
     leg_ver_out="$(readelf -V "$stage/usr/local/bin/test_abi_v1_0_legacy")"
     grep -q 'TRIPI_ENGINE_1\.0' <<< "$leg_ver_out"
-    if grep -q 'TRIPI_ENGINE_1\.1' <<< "$leg_ver_out"; then
-        echo "FAIL ($label): v1.0 legacy binary unexpectedly depends on TRIPI_ENGINE_1.1" >&2
+    if grep -qE 'TRIPI_ENGINE_1\.(1|2)' <<< "$leg_ver_out"; then
+        echo "FAIL ($label): v1.0 legacy binary unexpectedly depends on TRIPI_ENGINE_1.1/1.2" >&2
         exit 1
     fi
 
-    echo "== [$label] running unmodified v1.0 legacy binary against NEW v1.1 libtripi_engine.so.1"
+    echo "== [$label] running unmodified v1.0 legacy binary against NEW v1.2 libtripi_engine.so.1"
     (cd /tmp && env -u LD_LIBRARY_PATH ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
         "$stage/usr/local/bin/test_abi_v1_0_legacy")
 
@@ -358,6 +365,10 @@ EOF
 
 typedef struct { int32_t state; int resets; } SynCtx;
 static void syn_reset(void *c) { SynCtx *s = (SynCtx *)c; s->state = 7; s->resets++; }
+static bool syn_match_bpe(const TriPiArchProbe *p) {
+    return p && p->arch && strcmp(p->arch, "abi_smoke_bpe") == 0;
+}
+static int syn_load_ok(struct TriPiEngine *eng) { (void)eng; return 0; }
 static int syn_prefill(void *c, const int32_t *ids, const float *em, int n, int pos0,
                        bool dh, float *oh, int32_t *ot) {
     (void)em; (void)oh;
@@ -458,14 +469,180 @@ int main(void) {
                                            NULL, NULL, NULL, NULL, NULL) != 0,
           "DSO unknown flags rejected");
 
+    /* Synthetic engine has no tokenizer: vocab_size falls back to info.vocab, tok ops return NO_TOKENIZER */
+    CHECK(tripi_abi_engine_vocab_size(eng) == 64, "synthetic vocab_size fallback");
+    {
+        int32_t tn = 0;
+        size_t tl = 0u;
+        int32_t tid0 = 0;
+        CHECK(tripi_abi_engine_encode(eng, "hi", 2u, false, false, NULL, 0, &tn) ==
+              TRIPI_ABI_ERR_NO_TOKENIZER, "synthetic encode NO_TOKENIZER");
+        CHECK(tripi_abi_engine_decode(eng, &tid0, 1, true, NULL, 0u, &tl) ==
+              TRIPI_ABI_ERR_NO_TOKENIZER, "synthetic decode NO_TOKENIZER");
+        CHECK(tripi_abi_engine_decode_piece(eng, 0, NULL, 0u, &tl) ==
+              TRIPI_ABI_ERR_NO_TOKENIZER, "synthetic decode_piece NO_TOKENIZER");
+    }
+
     tripi_abi_free(ids0);
     tripi_abi_free(ids1);
     tripi_abi_free(ids2);
     tripi_abi_engine_destroy(eng);
+
+    /* Real GGUF-backed BPE tokenizer through tripi_abi_engine_create + real tripi_tokenizer.c! */
+    {
+        /* Write minimal GGUF v3 file with real GPT-2 BPE vocab (256 byte tokens + BOS + specials + words + split emoji) */
+        const char *gpath = getenv("TRIPI_SMOKE_GGUF");
+        CHECK(gpath != NULL && gpath[0] != '\0', "TRIPI_SMOKE_GGUF path set");
+
+        TriPiArchDescriptor bpe_desc;
+        memset(&bpe_desc, 0, sizeof(bpe_desc));
+        bpe_desc.name = "abi-smoke-bpe";
+        bpe_desc.family = TRIPI_FAMILY_DENSE;
+        bpe_desc.caps = TRIPI_CAP_PREFILL | TRIPI_CAP_STEP | TRIPI_CAP_SYNTHETIC;
+        bpe_desc.supported_kv_mask = TRIPI_KV_FMT_F16;
+        bpe_desc.default_kv_type = 0;
+        bpe_desc.max_batch = 1;
+        bpe_desc.max_slots = 1;
+        bpe_desc.match = syn_match_bpe;
+        bpe_desc.load = syn_load_ok;
+        bpe_desc.ops.reset = syn_reset;
+        bpe_desc.ops.prefill = syn_prefill;
+        bpe_desc.ops.step = syn_step;
+        CHECK(tripi_registry_register(&bpe_desc) == 0, "register abi-smoke-bpe descriptor");
+
+        TriPiAbiEngineConfig bcfg;
+        CHECK(tripi_abi_config_default_sized(&bcfg, sizeof(bcfg)) == 0, "bpe cfg default");
+        bcfg.gguf_path = gpath;
+        bcfg.tmax = 128;
+        TriPiEngine *beng = tripi_abi_engine_create(&bcfg);
+        CHECK(beng != NULL, "create real-tokenizer GGUF engine through DSO");
+        CHECK(tripi_abi_engine_vocab_size(beng) == 264, "real GGUF BPE vocab_size == 264");
+
+        const char *prompt_txt = "<|im_start|>hi \xF0\x9F\x98\x80<|im_end|>";
+        int32_t req_n = 0;
+        CHECK(tripi_abi_engine_encode(beng, prompt_txt, strlen(prompt_txt), true, true,
+                                      NULL, 0, &req_n) == TRIPI_ABI_OK && req_n >= 5,
+              "real GGUF encode capacity query");
+        int32_t enc_ids[64];
+        int32_t got_n = 0;
+        CHECK(tripi_abi_engine_encode(beng, prompt_txt, strlen(prompt_txt), true, true,
+                                      enc_ids, req_n - 1, &got_n) == TRIPI_ABI_ERR_BUFFER_TOO_SMALL &&
+              got_n == req_n, "real GGUF encode truncation error");
+        CHECK(tripi_abi_engine_encode(beng, prompt_txt, strlen(prompt_txt), true, true,
+                                      enc_ids, 64, &got_n) == TRIPI_ABI_OK && got_n == req_n,
+              "real GGUF encode exact");
+        CHECK(enc_ids[0] == 256, "real GGUF encode add_bos=true prepends BOS=256");
+        CHECK(enc_ids[1] == 257, "real GGUF encode parse_special=true recognizes <|im_start|>");
+        CHECK(enc_ids[got_n - 1] == 258, "real GGUF encode parse_special=true recognizes <|im_end|>");
+
+        /* parse_special=false must NOT emit special token IDs 257/258 */
+        int32_t nosp_ids[64];
+        int32_t nosp_n = 0;
+        CHECK(tripi_abi_engine_encode(beng, prompt_txt, strlen(prompt_txt), false, false,
+                                      nosp_ids, 64, &nosp_n) == TRIPI_ABI_OK && nosp_n > got_n,
+              "real GGUF parse_special=false");
+        for (int32_t i = 0; i < nosp_n; i++) {
+            CHECK(nosp_ids[i] != 257 && nosp_ids[i] != 258, "parse_special=false avoids special IDs");
+        }
+
+        /* Decode round-trip with skip_special=true -> "hi 😀" */
+        char dec_buf[128];
+        size_t dec_len = 0u;
+        CHECK(tripi_abi_engine_decode(beng, enc_ids, got_n, true, NULL, 0u, &dec_len) ==
+              TRIPI_ABI_OK && dec_len == 7u, "real GGUF decode skip_special=true len == 7");
+        CHECK(tripi_abi_engine_decode(beng, enc_ids, got_n, true, dec_buf, 6u, &dec_len) ==
+              TRIPI_ABI_ERR_BUFFER_TOO_SMALL && dec_len == 7u, "real GGUF decode truncation error");
+        CHECK(tripi_abi_engine_decode(beng, enc_ids, got_n, true, dec_buf, sizeof(dec_buf), &dec_len) ==
+              TRIPI_ABI_OK && dec_len == 7u && dec_buf[7] == '\0' &&
+              strcmp(dec_buf, "hi \xF0\x9F\x98\x80") == 0, "real GGUF decode round-trip");
+
+        /* Partial UTF-8 via decode_piece on raw BPE byte tokens F0, 9F, 98, 80 */
+        const int32_t emoji_ids[4] = { 0xF0, 0x9F, 0x98, 0x80 };
+        char ebytes[4];
+        for (int k = 0; k < 4; k++) {
+            size_t pl = 0u;
+            CHECK(tripi_abi_engine_decode_piece(beng, emoji_ids[k], &ebytes[k], 1u, &pl) ==
+                  TRIPI_ABI_OK && pl == 1u, "real GGUF decode_piece partial UTF-8 byte");
+        }
+        CHECK(memcmp(ebytes, "\xF0\x9F\x98\x80", 4u) == 0, "real GGUF decode_piece assembled emoji");
+
+        /* Truncated partial UTF-8 in decode() -> U+FFFD replacement */
+        const int32_t trunc_utf8[2] = { 0xF0, 0x9F };
+        CHECK(tripi_abi_engine_decode(beng, trunc_utf8, 2, true, dec_buf, sizeof(dec_buf), &dec_len) ==
+              TRIPI_ABI_OK && dec_len == 3u && memcmp(dec_buf, "\xEF\xBF\xBD", 3u) == 0,
+              "real GGUF decode partial UTF-8 -> U+FFFD");
+
+        /* Invalid token ID rejection */
+        const int32_t inv_id = 264;
+        CHECK(tripi_abi_engine_decode(beng, &inv_id, 1, true, dec_buf, sizeof(dec_buf), &dec_len) ==
+              TRIPI_ABI_ERR_INVALID_TOKEN_ID, "real GGUF decode invalid ID rejected");
+        CHECK(tripi_abi_engine_decode_piece(beng, -1, dec_buf, sizeof(dec_buf), &dec_len) ==
+              TRIPI_ABI_ERR_INVALID_TOKEN_ID, "real GGUF decode_piece invalid ID rejected");
+
+        tripi_abi_engine_destroy(beng);
+        tripi_registry_unregister("abi-smoke-bpe");
+    }
+
     printf("dso_partial_link_test: PASS (resets=%d)\n", ctx.resets);
     return 0;
 }
 EOF
+    # Generate minimal valid GGUF v3 fixture with real GPT-2 BPE tokenizer for partial-link DSO test
+    python3 - "$work/smoke_bpe.gguf" <<'PYEOF'
+import struct, sys
+
+def b2u_table():
+    direct = set(range(ord("!"), ord("~") + 1)) | set(range(0xA1, 0xAD)) | set(range(0xAE, 0x100))
+    nxt = 256
+    out = []
+    for b in range(256):
+        cp = b if b in direct else nxt
+        if b not in direct:
+            nxt += 1
+        out.append(chr(cp).encode("utf-8"))
+    return out
+
+b2u = b2u_table()
+tokens = list(b2u) + [
+    b"<s>",
+    b"<|im_start|>",
+    b"<|im_end|>",
+    b"hi",
+    b"\xc4\xa0world",
+    b2u[0xF0] + b2u[0x9F],
+    b2u[0x98] + b2u[0x80],
+    b"",
+]
+# token_type: 1=normal, 3=control (BOS/specials)
+ttypes = [1] * 256 + [3, 3, 3, 1, 1, 1, 1, 1]
+
+def w_str(s: bytes) -> bytes:
+    return struct.pack("<Q", len(s)) + s
+
+def kv_str(k: str, v: bytes) -> bytes:
+    return w_str(k.encode()) + struct.pack("<I", 8) + w_str(v)
+
+def kv_u32(k: str, v: int) -> bytes:
+    return w_str(k.encode()) + struct.pack("<II", 4, v)
+
+def kv_str_arr(k: str, arr) -> bytes:
+    return w_str(k.encode()) + struct.pack("<IIQ", 9, 8, len(arr)) + b"".join(w_str(x) for x in arr)
+
+def kv_i32_arr(k: str, arr) -> bytes:
+    return w_str(k.encode()) + struct.pack("<IIQ", 9, 5, len(arr)) + struct.pack(f"<{len(arr)}i", *arr)
+
+kvs = [
+    kv_str("general.architecture", b"abi_smoke_bpe"),
+    kv_str("tokenizer.ggml.model", b"gpt2"),
+    kv_u32("tokenizer.ggml.bos_token_id", 256),
+    kv_u32("tokenizer.ggml.eos_token_id", 258),
+    kv_str_arr("tokenizer.ggml.tokens", tokens),
+    kv_i32_arr("tokenizer.ggml.token_type", ttypes),
+]
+data = b"GGUF" + struct.pack("<IQQ", 3, 0, len(kvs)) + b"".join(kvs)
+with open(sys.argv[1], "wb") as f:
+    f.write(data)
+PYEOF
     "$CC" -std=gnu11 -O1 -g -Wall -Wextra -Werror "${extra_flags[@]}" \
         -I"$ROOT/csrc" \
         "$work/dso_partial_link_test.c" \
@@ -473,7 +650,8 @@ EOF
         -o "$stage/usr/local/bin/test_dso_partial_link"
 
     echo "== [$label] running partial-linkage DSO real-engine compatibility test from /tmp"
-    (cd /tmp && env -u LD_LIBRARY_PATH ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+    (cd /tmp && env -u LD_LIBRARY_PATH TRIPI_SMOKE_GGUF="$work/smoke_bpe.gguf" \
+        ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
         "$stage/usr/local/bin/test_dso_partial_link")
 
     # 6. Verify Makefile uninstall removes installed libtripi_engine + headers cleanly

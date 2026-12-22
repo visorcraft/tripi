@@ -30,14 +30,16 @@ static int guard_eq(const uint8_t *p, size_t n, uint8_t v) {
 }
 
 int main(void) {
-    /* 1. ABI version check + v1.0/v1.1 negotiation + mismatch rejection */
+    /* 1. ABI version check + v1.0/v1.1/v1.2 negotiation + mismatch rejection */
     uint32_t actual = 0;
     CHECK(tripi_engine_abi_version() == TRIPI_ENGINE_ABI_VERSION, "abi version constant");
-    CHECK(TRIPI_ENGINE_ABI_VERSION == TRIPI_ENGINE_ABI_V1_1, "abi version is v1.1");
+    CHECK(TRIPI_ENGINE_ABI_VERSION == TRIPI_ENGINE_ABI_V1_2, "abi version is v1.2");
     CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_V1_0, &actual) == 0 &&
           actual == TRIPI_ENGINE_ABI_VERSION, "abi check v1.0 compat must pass");
+    CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_V1_1, &actual) == 0 &&
+          actual == TRIPI_ENGINE_ABI_VERSION, "abi check v1.1 compat must pass");
     CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_VERSION, &actual) == 0 &&
-          actual == TRIPI_ENGINE_ABI_VERSION, "abi check exact v1.1 match");
+          actual == TRIPI_ENGINE_ABI_VERSION, "abi check exact v1.2 match");
     CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_VERSION + (1u << 16), &actual) != 0 &&
           actual == TRIPI_ENGINE_ABI_VERSION, "abi check major mismatch must fail");
     CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_VERSION + 1u, &actual) != 0 &&
@@ -127,6 +129,31 @@ int main(void) {
                                            NULL, NULL, NULL, NULL, NULL) != 0,
           "unknown flags generate_ids_ex rejected");
 
+    /* 3b. ABI v1.2 tokenizer wrappers: NULL / invalid-argument safety */
+    {
+        int32_t n_ids = 99;
+        size_t out_len = 99u;
+        CHECK(tripi_abi_engine_vocab_size(NULL) == -1, "null engine vocab_size returns -1");
+        CHECK(tripi_abi_engine_encode(NULL, "hi", 2u, false, false, NULL, 0, &n_ids) ==
+              TRIPI_ABI_ERR_INVALID_ARG && n_ids == 0,
+              "null engine encode rejected");
+        CHECK(tripi_abi_engine_encode(NULL, "hi", 2u, false, false, NULL, 0, NULL) ==
+              TRIPI_ABI_ERR_INVALID_ARG,
+              "null out_n_ids encode rejected");
+        CHECK(tripi_abi_engine_decode(NULL, dummy_prompt, 2, true, NULL, 0u, &out_len) ==
+              TRIPI_ABI_ERR_INVALID_ARG && out_len == 0u,
+              "null engine decode rejected");
+        CHECK(tripi_abi_engine_decode(NULL, dummy_prompt, 2, true, NULL, 0u, NULL) ==
+              TRIPI_ABI_ERR_INVALID_ARG,
+              "null out_len decode rejected");
+        CHECK(tripi_abi_engine_decode_piece(NULL, 0, NULL, 0u, &out_len) ==
+              TRIPI_ABI_ERR_INVALID_ARG && out_len == 0u,
+              "null engine decode_piece rejected");
+        CHECK(tripi_abi_engine_decode_piece(NULL, 0, NULL, 0u, NULL) ==
+              TRIPI_ABI_ERR_INVALID_ARG,
+              "null out_len decode_piece rejected");
+    }
+
     /* 4. Registry introspection & resolved config JSON fallback */
     size_t n_reg = tripi_abi_registry_count();
     CHECK(n_reg >= 7, "built-in registry count >= 7");
@@ -159,6 +186,49 @@ int main(void) {
         memset(&minfo, 0, sizeof(minfo));
         minfo.struct_size = (uint32_t)sizeof(minfo);
         CHECK(tripi_abi_engine_info(eng, &minfo) == 0 && minfo.vocab > 0, "real model info");
+
+        int32_t v_sz = tripi_abi_engine_vocab_size(eng);
+        CHECK(v_sz > 0, "real model vocab_size");
+
+        /* Exercise v1.2 tokenizer encode -> decode -> decode_piece on live model */
+        const char *sample_txt = "Hello TriPi";
+        int32_t req_toks = 0;
+        CHECK(tripi_abi_engine_encode(eng, sample_txt, strlen(sample_txt), false, false,
+                                      NULL, 0, &req_toks) == TRIPI_ABI_OK && req_toks > 0,
+              "real model encode capacity query");
+        int32_t *enc_buf = (int32_t *)malloc((size_t)req_toks * sizeof(int32_t));
+        CHECK(enc_buf != NULL, "alloc enc_buf");
+        if (req_toks > 1) {
+            int32_t need_retry = 0;
+            CHECK(tripi_abi_engine_encode(eng, sample_txt, strlen(sample_txt), false, false,
+                                          enc_buf, req_toks - 1, &need_retry) ==
+                  TRIPI_ABI_ERR_BUFFER_TOO_SMALL && need_retry == req_toks,
+                  "real model encode truncation error");
+        }
+        int32_t got_toks = 0;
+        CHECK(tripi_abi_engine_encode(eng, sample_txt, strlen(sample_txt), false, false,
+                                      enc_buf, req_toks, &got_toks) == TRIPI_ABI_OK &&
+              got_toks == req_toks, "real model encode exact");
+
+        size_t dec_need = 0u;
+        CHECK(tripi_abi_engine_decode(eng, enc_buf, got_toks, true, NULL, 0u, &dec_need) ==
+              TRIPI_ABI_OK && dec_need > 0u, "real model decode capacity query");
+        char *dec_buf = (char *)malloc(dec_need + 1u);
+        CHECK(dec_buf != NULL, "alloc dec_buf");
+        size_t dec_got = 0u;
+        CHECK(tripi_abi_engine_decode(eng, enc_buf, got_toks, true, dec_buf, dec_need + 1u,
+                                      &dec_got) == TRIPI_ABI_OK &&
+              dec_got == dec_need && dec_buf[dec_got] == '\0', "real model decode exact");
+
+        size_t piece_need = 0u;
+        CHECK(tripi_abi_engine_decode_piece(eng, enc_buf[0], NULL, 0u, &piece_need) ==
+              TRIPI_ABI_OK, "real model decode_piece capacity query");
+        CHECK(tripi_abi_engine_decode_piece(eng, -1, NULL, 0u, &piece_need) ==
+              TRIPI_ABI_ERR_INVALID_TOKEN_ID, "real model decode_piece invalid id");
+        CHECK(tripi_abi_engine_decode_piece(eng, v_sz, NULL, 0u, &piece_need) ==
+              TRIPI_ABI_ERR_INVALID_TOKEN_ID, "real model decode_piece oob id");
+        free(dec_buf);
+        free(enc_buf);
 
         TriPiAbiGenParams mgp;
         CHECK(tripi_abi_gen_params_default_sized(&mgp, sizeof(mgp)) == 0, "model gp default");

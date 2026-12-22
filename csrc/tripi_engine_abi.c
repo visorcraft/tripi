@@ -7,6 +7,7 @@
 #include "tripi_config.h"
 #include "tripi_registry.h"
 
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -326,6 +327,271 @@ int tripi_abi_engine_generate_ids_ex(TriPiEngine *eng,
     return tripi_abi_engine_generate_ids(eng, prompt_ids, n_prompt, params,
                                          cb, cb_user,
                                          out_ids_opt, out_n_ids_opt, out_stats);
+}
+
+static const char ABI_SPIECE_UNDERLINE[3] = { (char)0xE2, (char)0x96, (char)0x81 };
+
+static int abi_parse_hex_byte_token(const char *s, uint32_t len) {
+    if (!s || len != 6u || s[0] != '<' || s[1] != '0' || s[2] != 'x' || s[5] != '>') {
+        return -1;
+    }
+    int hi = -1, lo = -1;
+    for (int k = 0; k < 2; k++) {
+        char c = s[3 + k];
+        int v = -1;
+        if (c >= '0' && c <= '9') v = c - '0';
+        else if (c >= 'a' && c <= 'f') v = 10 + (c - 'a');
+        else if (c >= 'A' && c <= 'F') v = 10 + (c - 'A');
+        if (v < 0) return -1;
+        if (k == 0) hi = v; else lo = v;
+    }
+    return (hi << 4) | lo;
+}
+
+static size_t abi_utf8_decode_one(const char *s, size_t rem, uint32_t *out_cp) {
+    uint8_t c0 = (uint8_t)s[0];
+    if (c0 < 0x80u) {
+        *out_cp = c0;
+        return 1u;
+    }
+    if ((c0 & 0xE0u) == 0xC0u && rem >= 2u && (((uint8_t)s[1] & 0xC0u) == 0x80u)) {
+        *out_cp = ((uint32_t)(c0 & 0x1Fu) << 6) | (uint32_t)((uint8_t)s[1] & 0x3Fu);
+        return 2u;
+    }
+    if ((c0 & 0xF0u) == 0xE0u && rem >= 3u &&
+        (((uint8_t)s[1] & 0xC0u) == 0x80u) && (((uint8_t)s[2] & 0xC0u) == 0x80u)) {
+        *out_cp = ((uint32_t)(c0 & 0x0Fu) << 12) |
+                  ((uint32_t)((uint8_t)s[1] & 0x3Fu) << 6) |
+                  (uint32_t)((uint8_t)s[2] & 0x3Fu);
+        return 3u;
+    }
+    if ((c0 & 0xF8u) == 0xF0u && rem >= 4u &&
+        (((uint8_t)s[1] & 0xC0u) == 0x80u) && (((uint8_t)s[2] & 0xC0u) == 0x80u) &&
+        (((uint8_t)s[3] & 0xC0u) == 0x80u)) {
+        *out_cp = ((uint32_t)(c0 & 0x07u) << 18) |
+                  ((uint32_t)((uint8_t)s[1] & 0x3Fu) << 12) |
+                  ((uint32_t)((uint8_t)s[2] & 0x3Fu) << 6) |
+                  (uint32_t)((uint8_t)s[3] & 0x3Fu);
+        return 4u;
+    }
+    *out_cp = 0xFFFDu;
+    return 1u;
+}
+
+/* Exact inverse of GPT-2 bytes_to_unicode() used by TRIPI_TOK_MODE_BPE (stateless, TSan-clean). */
+static inline int16_t abi_gpt2_u2b(uint32_t cp) {
+    if ((cp >= 0x21u && cp <= 0x7Eu) ||
+        (cp >= 0xA1u && cp <= 0xACu) ||
+        (cp >= 0xAEu && cp <= 0xFFu)) {
+        return (int16_t)cp;
+    }
+    if (cp >= 256u && cp <= 288u) return (int16_t)(cp - 256u);
+    if (cp >= 289u && cp <= 322u) return (int16_t)(0x7Fu + (cp - 289u));
+    if (cp == 323u)               return (int16_t)0xAD;
+    return -1;
+}
+
+int32_t tripi_abi_engine_vocab_size(const TriPiEngine *eng) {
+    if (!eng) return -1;
+    const TriPiTokenizer *tok = tripi_engine_tokenizer(eng);
+    if (tok) {
+        int32_t tv = tripi_tok_vocab_size(tok);
+        if (tv > 0) return tv;
+    }
+    TriPiEngineInfo info;
+    memset(&info, 0, sizeof(info));
+    tripi_engine_info(eng, &info);
+    return (info.vocab > 0) ? info.vocab : -1;
+}
+
+int tripi_abi_engine_encode(const TriPiEngine *eng,
+                            const char *text, size_t text_len,
+                            bool add_bos, bool parse_special,
+                            int32_t *out_ids, int32_t out_cap,
+                            int32_t *out_n_ids) {
+    if (!out_n_ids) return TRIPI_ABI_ERR_INVALID_ARG;
+    *out_n_ids = 0;
+
+    if (!eng || out_cap < 0) return TRIPI_ABI_ERR_INVALID_ARG;
+    if (!out_ids && out_cap > 0) return TRIPI_ABI_ERR_INVALID_ARG;
+    if (!text && text_len > 0u) return TRIPI_ABI_ERR_INVALID_ARG;
+    if (text_len > (size_t)(INT32_MAX - 1)) return TRIPI_ABI_ERR_OVERFLOW;
+
+    const TriPiTokenizer *tok = tripi_engine_tokenizer(eng);
+    if (!tok) return TRIPI_ABI_ERR_NO_TOKENIZER;
+
+    int32_t *tmp_ids = NULL;
+    int32_t n = tripi_tok_encode(tok, text ? text : "", text_len,
+                                 add_bos ? 1 : 0, parse_special, &tmp_ids);
+    if (n < 0 || (n > 0 && !tmp_ids)) {
+        free(tmp_ids);
+        return TRIPI_ABI_ERR_INTERNAL;
+    }
+
+    *out_n_ids = n;
+
+    if (!out_ids) {
+        /* Capacity query (out_ids == NULL && out_cap == 0) */
+        free(tmp_ids);
+        return TRIPI_ABI_OK;
+    }
+    if (out_cap < n) {
+        /* Never silently truncate: write 0 entries, report required count in *out_n_ids */
+        free(tmp_ids);
+        return TRIPI_ABI_ERR_BUFFER_TOO_SMALL;
+    }
+    if (n > 0) {
+        memcpy(out_ids, tmp_ids, (size_t)n * sizeof(int32_t));
+    }
+    free(tmp_ids);
+    return TRIPI_ABI_OK;
+}
+
+int tripi_abi_engine_decode(const TriPiEngine *eng,
+                            const int32_t *ids, int32_t n_ids,
+                            bool skip_special,
+                            char *out_utf8, size_t out_cap,
+                            size_t *out_len) {
+    if (!out_len) return TRIPI_ABI_ERR_INVALID_ARG;
+    *out_len = 0u;
+
+    if (!eng || n_ids < 0) return TRIPI_ABI_ERR_INVALID_ARG;
+    if (n_ids > 0 && !ids) return TRIPI_ABI_ERR_INVALID_ARG;
+    if (!out_utf8 && out_cap > 0u) return TRIPI_ABI_ERR_INVALID_ARG;
+
+    const TriPiTokenizer *tok = tripi_engine_tokenizer(eng);
+    if (!tok) return TRIPI_ABI_ERR_NO_TOKENIZER;
+
+    int32_t vocab = tripi_tok_vocab_size(tok);
+    if (vocab <= 0) return TRIPI_ABI_ERR_NO_TOKENIZER;
+
+    for (int32_t i = 0; i < n_ids; i++) {
+        if (ids[i] < 0 || ids[i] >= vocab) {
+            return TRIPI_ABI_ERR_INVALID_TOKEN_ID;
+        }
+    }
+
+    if (n_ids == 0) {
+        if (out_utf8 && out_cap > 0u) out_utf8[0] = '\0';
+        return TRIPI_ABI_OK;
+    }
+
+    size_t decoded_len = 0u;
+    char *decoded = tripi_tok_decode(tok, ids, n_ids, skip_special, &decoded_len);
+    if (!decoded) return TRIPI_ABI_ERR_INTERNAL;
+
+    *out_len = decoded_len;
+
+    if (!out_utf8) {
+        /* Capacity query (out_utf8 == NULL && out_cap == 0) */
+        free(decoded);
+        return TRIPI_ABI_OK;
+    }
+    if (out_cap < decoded_len) {
+        /* Never silently truncate: leave out_utf8 untouched, report exact byte length */
+        free(decoded);
+        return TRIPI_ABI_ERR_BUFFER_TOO_SMALL;
+    }
+    if (decoded_len > 0u) {
+        memcpy(out_utf8, decoded, decoded_len);
+    }
+    if (out_cap > decoded_len) {
+        out_utf8[decoded_len] = '\0';
+    }
+    free(decoded);
+    return TRIPI_ABI_OK;
+}
+
+int tripi_abi_engine_decode_piece(const TriPiEngine *eng,
+                                  int32_t token_id,
+                                  char *out_bytes, size_t out_cap,
+                                  size_t *out_len) {
+    if (!out_len) return TRIPI_ABI_ERR_INVALID_ARG;
+    *out_len = 0u;
+
+    if (!eng) return TRIPI_ABI_ERR_INVALID_ARG;
+    if (!out_bytes && out_cap > 0u) return TRIPI_ABI_ERR_INVALID_ARG;
+
+    const TriPiTokenizer *tok = tripi_engine_tokenizer(eng);
+    if (!tok) return TRIPI_ABI_ERR_NO_TOKENIZER;
+
+    int32_t vocab = tripi_tok_vocab_size(tok);
+    if (vocab <= 0) return TRIPI_ABI_ERR_NO_TOKENIZER;
+    if (token_id < 0 || token_id >= vocab) return TRIPI_ABI_ERR_INVALID_TOKEN_ID;
+
+    uint32_t slen = 0u;
+    const char *s = tripi_tok_piece(tok, token_id, &slen);
+    if (!s && slen > 0u) return TRIPI_ABI_ERR_INTERNAL;
+
+    if (slen == 0u) {
+        if (out_bytes && out_cap > 0u) out_bytes[0] = '\0';
+        return TRIPI_ABI_OK;
+    }
+
+    char stack_raw[256];
+    char *raw = (slen <= sizeof(stack_raw)) ? stack_raw : (char *)malloc((size_t)slen);
+    if (!raw) return TRIPI_ABI_ERR_INTERNAL;
+
+    size_t raw_len = 0u;
+    TriPiTokMode mode = tripi_tok_mode(tok);
+
+    if (mode == TRIPI_TOK_MODE_BYTES) {
+        memcpy(raw, s, slen);
+        raw_len = (size_t)slen;
+    } else {
+        int bv = abi_parse_hex_byte_token(s, slen);
+        if (bv >= 0) {
+            raw[0] = (char)(uint8_t)bv;
+            raw_len = 1u;
+        } else if (mode == TRIPI_TOK_MODE_BPE) {
+            size_t p = 0u;
+            while (p < (size_t)slen) {
+                uint32_t cp = 0u;
+                size_t cl = abi_utf8_decode_one(s + p, (size_t)slen - p, &cp);
+                int16_t b = abi_gpt2_u2b(cp);
+                if (b >= 0) {
+                    raw[raw_len++] = (char)(uint8_t)b;
+                } else {
+                    memcpy(raw + raw_len, s + p, cl);
+                    raw_len += cl;
+                }
+                p += cl;
+            }
+        } else {
+            /* TRIPI_TOK_MODE_SPM / TRIPI_TOK_MODE_SPM_BPE */
+            size_t p = 0u;
+            while (p < (size_t)slen) {
+                if (p + 3u <= (size_t)slen && memcmp(s + p, ABI_SPIECE_UNDERLINE, 3u) == 0) {
+                    raw[raw_len++] = ' ';
+                    p += 3u;
+                } else {
+                    raw[raw_len++] = s[p++];
+                }
+            }
+        }
+    }
+
+    *out_len = raw_len;
+
+    int rc = TRIPI_ABI_OK;
+    if (!out_bytes) {
+        /* Capacity query (out_bytes == NULL && out_cap == 0) */
+        rc = TRIPI_ABI_OK;
+    } else if (out_cap < raw_len) {
+        /* Never silently truncate */
+        rc = TRIPI_ABI_ERR_BUFFER_TOO_SMALL;
+    } else {
+        if (raw_len > 0u) {
+            memcpy(out_bytes, raw, raw_len);
+        }
+        if (out_cap > raw_len) {
+            out_bytes[raw_len] = '\0';
+        }
+        rc = TRIPI_ABI_OK;
+    }
+
+    if (raw != stack_raw) free(raw);
+    return rc;
 }
 
 void tripi_abi_free(void *ptr) {

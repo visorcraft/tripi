@@ -23,17 +23,29 @@ extern "C" {
 #endif
 
 #define TRIPI_ENGINE_ABI_MAJOR   1u
-#define TRIPI_ENGINE_ABI_MINOR   1u
+#define TRIPI_ENGINE_ABI_MINOR   2u
 #define TRIPI_ENGINE_ABI_MAKE_VERSION(maj, min) ((((uint32_t)(maj)) << 16) | ((uint32_t)(min)))
 #define TRIPI_ENGINE_ABI_VERSION TRIPI_ENGINE_ABI_MAKE_VERSION(TRIPI_ENGINE_ABI_MAJOR, TRIPI_ENGINE_ABI_MINOR)
 #define TRIPI_ENGINE_ABI_V1_0    TRIPI_ENGINE_ABI_MAKE_VERSION(1u, 0u)
 #define TRIPI_ENGINE_ABI_V1_1    TRIPI_ENGINE_ABI_MAKE_VERSION(1u, 1u)
+#define TRIPI_ENGINE_ABI_V1_2    TRIPI_ENGINE_ABI_MAKE_VERSION(1u, 2u)
 
 /* Signed policy values matching TriPiPolicy (-1=auto, 0=off, 1=on). */
 enum {
     TRIPI_ABI_POLICY_AUTO = -1,
     TRIPI_ABI_POLICY_OFF  =  0,
     TRIPI_ABI_POLICY_ON   =  1,
+};
+
+/* Status / error codes for narrow ABI v1.2+ wrappers (0 = ok, < 0 = error). */
+enum {
+    TRIPI_ABI_OK                   =  0,
+    TRIPI_ABI_ERR_INVALID_ARG      = -1,
+    TRIPI_ABI_ERR_BUFFER_TOO_SMALL = -2,
+    TRIPI_ABI_ERR_OVERFLOW         = -3,
+    TRIPI_ABI_ERR_NO_TOKENIZER     = -4,
+    TRIPI_ABI_ERR_INVALID_TOKEN_ID = -5,
+    TRIPI_ABI_ERR_INTERNAL         = -6,
 };
 
 /* Opaque engine handle. */
@@ -171,6 +183,59 @@ int tripi_abi_engine_generate_ids_ex(TriPiEngine *eng,
                                      TriPiAbiTokenCallback cb, void *cb_user,
                                      int32_t **out_ids_opt, int *out_n_ids_opt,
                                      TriPiAbiGenStats *out_stats);
+
+/* Tokenizer operations (ABI v1.2+)
+ *
+ * tripi_abi_engine_vocab_size:
+ *   Returns the tokenizer vocabulary size (> 0), falling back to model vocab
+ *   size if no tokenizer is attached, or -1 if eng is NULL/invalid.
+ *
+ * tripi_abi_engine_encode:
+ *   Encodes UTF-8 text[0..text_len) into token IDs.
+ *   - Capacity query: pass out_ids == NULL and out_cap == 0; sets *out_n_ids
+ *     to required token count and returns TRIPI_ABI_OK (0).
+ *   - Truncation/overflow protection: if out_ids != NULL and out_cap < required,
+ *     sets *out_n_ids to required, writes 0 entries, and returns
+ *     TRIPI_ABI_ERR_BUFFER_TOO_SMALL (-2). text_len > INT32_MAX - 1 returns
+ *     TRIPI_ABI_ERR_OVERFLOW (-3).
+ *
+ * tripi_abi_engine_decode:
+ *   Decodes ids[0..n_ids) into valid UTF-8 bytes with explicit byte length.
+ *   - Rejects any token ID outside [0, vocab_size) with
+ *     TRIPI_ABI_ERR_INVALID_TOKEN_ID (-5) without modifying out_utf8.
+ *   - Reassembles multi-token UTF-8 sequences; incomplete/invalid trailing or
+ *     orphan bytes are replaced with U+FFFD (EF BF BD) in BPE/SPM tokenizers
+ *     (or omitted in byte-identity mode matching the streaming decoder).
+ *   - Capacity query: pass out_utf8 == NULL and out_cap == 0; sets *out_len
+ *     to exact decoded byte length (excluding any NUL) and returns TRIPI_ABI_OK.
+ *   - Never truncates silently: if out_utf8 != NULL and out_cap < *out_len,
+ *     writes 0 bytes, sets *out_len to required length, and returns
+ *     TRIPI_ABI_ERR_BUFFER_TOO_SMALL (-2).
+ *   - NUL-terminates out_utf8[*out_len] = '\0' when out_cap > *out_len; when
+ *     out_cap == *out_len, copies exactly *out_len bytes without writing past out_cap.
+ *
+ * tripi_abi_engine_decode_piece:
+ *   Decodes a single token_id into its raw unvalidated piece bytes (without
+ *   U+FFFD replacement or leading-space stripping) for streaming partial UTF-8
+ *   assembly across token boundaries. Shares the exact capacity query,
+ *   no-silent-truncation, invalid-ID, and optional NUL-termination rules of
+ *   tripi_abi_engine_decode().
+ */
+int32_t tripi_abi_engine_vocab_size(const TriPiEngine *eng);
+int     tripi_abi_engine_encode(const TriPiEngine *eng,
+                                const char *text, size_t text_len,
+                                bool add_bos, bool parse_special,
+                                int32_t *out_ids, int32_t out_cap,
+                                int32_t *out_n_ids);
+int     tripi_abi_engine_decode(const TriPiEngine *eng,
+                                const int32_t *ids, int32_t n_ids,
+                                bool skip_special,
+                                char *out_utf8, size_t out_cap,
+                                size_t *out_len);
+int     tripi_abi_engine_decode_piece(const TriPiEngine *eng,
+                                      int32_t token_id,
+                                      char *out_bytes, size_t out_cap,
+                                      size_t *out_len);
 
 /* Free buffers returned by libtripi_engine (e.g. *out_ids_opt). */
 void tripi_abi_free(void *ptr);

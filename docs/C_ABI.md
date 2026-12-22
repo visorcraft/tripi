@@ -24,9 +24,10 @@ The narrow ABI version is packed into a `uint32_t` as `(MAJOR << 16) | MINOR`:
 | Constant | Value | Meaning |
 | :--- | :--- | :--- |
 | `TRIPI_ENGINE_ABI_MAJOR` | `1u` | Breaking ABI generation (matches SONAME `libtripi_engine.so.1`) |
-| `TRIPI_ENGINE_ABI_MINOR` | `1u` | Backward-compatible minor revision (`v1.0` frozen, `v1.1` sized defaults & `TriPiAbiGenOptions`) |
+| `TRIPI_ENGINE_ABI_MINOR` | `2u` | Backward-compatible minor revision (`v1.0` frozen, `v1.1` sized defaults & `TriPiAbiGenOptions`, `v1.2` narrow tokenizer wrappers) |
 | `TRIPI_ENGINE_ABI_V1_0` | `0x00010000u` | Initial frozen R4a narrow ABI |
 | `TRIPI_ENGINE_ABI_V1_1` | `0x00010001u` | A3 sized default initializers & `tripi_abi_engine_generate_ids_ex()` |
+| `TRIPI_ENGINE_ABI_V1_2` | `0x00010002u` | D1 narrow tokenizer wrappers (`vocab_size`, `encode`, `decode`, `decode_piece`) & status codes |
 
 Callers verify runtime compatibility immediately after load:
 
@@ -42,8 +43,8 @@ if (tripi_engine_check_abi(TRIPI_ENGINE_ABI_VERSION, &runtime_abi) != 0) {
 **Compatibility rule in `tripi_engine_check_abi(expected, &actual)`:**
 1. Always writes the runtime ABI version to `*out_actual` (if non-NULL), even on error.
 2. Succeeds (`0`) if and only if `runtime_major == expected_major` **and** `runtime_minor >= expected_minor`.
-3. A binary compiled against **v1.0** (`0x00010000u`) runs unmodified against a **v1.1** (`0x00010001u`) DSO (`TRIPI_ENGINE_1.0` symbols are preserved).
-4. A binary compiled against **v1.2** (`0x00010002u`) or **v2.0** (`0x00020000u`) is rejected (`-1`) by a **v1.1** runtime.
+3. A binary compiled against **v1.0** (`0x00010000u`) or **v1.1** (`0x00010001u`) runs unmodified against a **v1.2** (`0x00010002u`) DSO (`TRIPI_ENGINE_1.0` and `TRIPI_ENGINE_1.1` symbol nodes are preserved).
+4. A binary compiled against **v1.3** (`0x00010003u`) or **v2.0** (`0x00020000u`) is rejected (`-1`) by a **v1.2** runtime.
 
 ---
 
@@ -132,7 +133,7 @@ int tripi_abi_engine_generate_ids_ex(TriPiEngine *eng,
 1. **`opts == NULL`:** Executes with exact `tripi_abi_engine_generate_ids()` behavior.
 2. **Recognized sizes only:** Reads only the 4-byte `struct_size` header first. In ABI v1.1, accepted sizes are `16` (`TRIPI_ABI_GEN_OPTIONS_HEADER_SIZE`) and `64` (`TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE`). Any undersized, unrecognized intermediate, or oversized `struct_size` returns `-1` without invoking the backend or modifying `out_stats` / `out_ids_opt`.
 3. **Omitted fields default cleanly:** Only `opts->struct_size` bytes are copied into a default-initialized local `TriPiAbiGenOptions`; omitted trailing fields take their documented defaults without reading past the caller's allocation.
-4. **Supported versions only:** `opts->abi_version` must have `major == TRIPI_ENGINE_ABI_MAJOR` and `1 <= minor <= runtime_minor`. Version `0`, `v1.0` (predating `TriPiAbiGenOptions`), future minors (`v1.2+`), or wrong majors (`v2.0+`) return `-1`.
+4. **Supported versions only:** `opts->abi_version` must have `major == TRIPI_ENGINE_ABI_MAJOR` and `1 <= minor <= runtime_minor` (e.g., `v1.1` and `v1.2` are both accepted on a `v1.2` runtime). Version `0`, `v1.0` (predating `TriPiAbiGenOptions`), future minors (`v1.3+`), or wrong majors (`v2.0+`) return `-1`.
 5. **Fail-closed flags & reserved fields:** Unknown bits in `opts->flags` or non-zero entries in `opts->reserved[]` return `-1` cleanly so newer callers cannot have requested options silently ignored on an older runtime.
 
 ### 4.3 Example Usage (ABI v1.1 Consumer)
@@ -168,6 +169,56 @@ tripi_abi_free(out_ids);
 tripi_abi_engine_destroy(eng);
 ```
 
+### 4.4 Narrow Tokenizer Wrappers (`TRIPI_ENGINE_1.2`)
+
+ABI v1.2 exports four narrow tokenizer wrappers under symbol node `TRIPI_ENGINE_1.2` (inheriting `TRIPI_ENGINE_1.1`) along with explicit negative status codes (`0 = ok`, `< 0 = error`):
+
+```c
+enum {
+    TRIPI_ABI_OK                   =  0,
+    TRIPI_ABI_ERR_INVALID_ARG      = -1,
+    TRIPI_ABI_ERR_BUFFER_TOO_SMALL = -2,
+    TRIPI_ABI_ERR_OVERFLOW         = -3,
+    TRIPI_ABI_ERR_NO_TOKENIZER     = -4,
+    TRIPI_ABI_ERR_INVALID_TOKEN_ID = -5,
+    TRIPI_ABI_ERR_INTERNAL         = -6,
+};
+
+int32_t tripi_abi_engine_vocab_size(const TriPiEngine *eng);
+int     tripi_abi_engine_encode(const TriPiEngine *eng,
+                                const char *text, size_t text_len,
+                                bool add_bos, bool parse_special,
+                                int32_t *out_ids, int32_t out_cap,
+                                int32_t *out_n_ids);
+int     tripi_abi_engine_decode(const TriPiEngine *eng,
+                                const int32_t *ids, int32_t n_ids,
+                                bool skip_special,
+                                char *out_utf8, size_t out_cap,
+                                size_t *out_len);
+int     tripi_abi_engine_decode_piece(const TriPiEngine *eng,
+                                      int32_t token_id,
+                                      char *out_bytes, size_t out_cap,
+                                      size_t *out_len);
+```
+
+**Contract & buffer-safety rules:**
+- **`tripi_abi_engine_vocab_size(eng)`:** Returns the attached tokenizer's vocabulary size (`> 0`), falling back to `info.vocab` when no tokenizer is attached (e.g., synthetic descriptor engines), or `-1` if `eng == NULL`/invalid.
+- **`tripi_abi_engine_encode(...)`:**
+  - `add_bos`: `true` prepends the tokenizer's BOS token (when `bos_id >= 0`); `false` omits BOS.
+  - `parse_special`: `true` splits on recognized special/control tokens; `false` encodes special strings literally.
+  - **Capacity query:** Pass `out_ids == NULL` and `out_cap == 0`; returns `TRIPI_ABI_OK` (`0`) with exact token count in `*out_n_ids`.
+  - **No silent truncation / overflow:** If `out_ids != NULL` and `out_cap < required`, writes **0 entries** to `out_ids`, sets `*out_n_ids = required`, and returns `TRIPI_ABI_ERR_BUFFER_TOO_SMALL` (`-2`). `text_len > INT32_MAX - 1` returns `TRIPI_ABI_ERR_OVERFLOW` (`-3`).
+- **`tripi_abi_engine_decode(...)`:**
+  - Validates every `ids[i]` against `[0, vocab_size)`; any out-of-range ID returns `TRIPI_ABI_ERR_INVALID_TOKEN_ID` (`-5`) without modifying `out_utf8`.
+  - Assembles multi-token UTF-8 sequences across token boundaries; incomplete/invalid trailing or orphan bytes are replaced with `U+FFFD` (`EF BF BD`) in BPE/SPM tokenizers (or omitted in byte-identity mode matching `TriPiStreamDecoder`).
+  - **Capacity query:** Pass `out_utf8 == NULL` and `out_cap == 0`; sets `*out_len` to exact byte length (excluding any NUL) and returns `TRIPI_ABI_OK`.
+  - **No silent truncation & NUL termination:** If `out_utf8 != NULL` and `out_cap < *out_len`, writes **0 bytes** and returns `TRIPI_ABI_ERR_BUFFER_TOO_SMALL` (`-2`) with `*out_len` set to required length. When `out_cap > *out_len`, writes `out_utf8[*out_len] = '\0'`; when `out_cap == *out_len`, writes exactly `*out_len` bytes without writing past `out_cap`.
+- **`tripi_abi_engine_decode_piece(...)`:**
+  - Returns the **raw unvalidated piece bytes** for a single `token_id` (reversing GPT-2 byte-to-unicode in BPE mode, `<0xXX>` hex byte tokens and `▁` underline in SPM modes, or direct raw bytes in byte-identity mode) without `U+FFFD` substitution or leading-space stripping, enabling streaming clients to reassemble partial multi-byte UTF-8 characters across token boundaries.
+  - Uses the exact same invalid-ID, capacity-query, no-silent-truncation, and optional NUL-termination rules as `tripi_abi_engine_decode()`.
+
+For the pure-Python `ctypes` binding built on this narrow ABI, see [`docs/PYTHON.md`](PYTHON.md).
+
 ---
 
 ## 5. ABI Evolution Policy
@@ -193,19 +244,22 @@ Required for any incompatible change: removing or renaming exported symbols, cha
 ### Host-Native Verification (x86_64 & AArch64 Cross-Check)
 
 ```bash
-# External client, partial linkage, SONAME/RPATH, symbol versions, and unmodified v1.0 binary vs v1.1 DSO:
+# External client, partial linkage, SONAME/RPATH, symbol versions, and unmodified v1.0 binary vs v1.2 DSO:
 make test-abi-smoke
 
-# Full LP64 layout assertions, guard bytes, tail padding, sized defaults, and generate_ids_ex matrix (ASan+UBSan+LSan):
+# Full LP64 layout assertions, guard bytes, tail padding, sized defaults, generate_ids_ex, and v1.2 tokenizer matrix (ASan+UBSan+LSan):
 make test-abi-compat
+
+# Pure-Python ctypes binding layout parity (host + AArch64), wheel build/install, v1.0/v1.2 DSO negotiation, cancellation & exceptions:
+make test-python-abi-unit
 
 # Compile-time AArch64 layout & offset verification for Cortex-A720:
 zig cc -target aarch64-linux-gnu -mcpu=cortex_a720 -std=gnu11 -O2 \
-    -Wall -Wextra -Wno-unused-function -I csrc -c csrc/tripi_engine_abi.c -o /tmp/chk_abi.o
+    -Wall -Wextra -Werror -Wno-unused-function -I csrc -c csrc/tripi_engine_abi.c -o /tmp/chk_abi.o
 zig cc -target aarch64-linux-gnu -mcpu=cortex_a720 -std=gnu11 -O2 \
-    -Wall -Wextra -Wno-unused-function -I csrc -c tests/host/test_abi_compat.c -o /tmp/chk_compat.o
+    -Wall -Wextra -Werror -Wno-unused-function -I csrc -c tests/host/test_abi_compat.c -o /tmp/chk_compat.o
 ```
 
 ### CIX P1 Hardware Verification (Live Model)
 
-On a CIX P1 board with a built `libtripi_engine.so.1`, build a v1.0 client against [`tests/host/abi_v1_0_snapshot.h`](../tests/host/abi_v1_0_snapshot.h) (`-DTRIPI_ABI_V1_0_STANDALONE_CLIENT`) and the v1.1 client [`tests/test_abi_client.c`](../tests/test_abi_client.c), then run with `TRIPI_ABI_TEST_MODEL=/path/to/model.gguf` to compare `create`, `info`, `generate_ids`, `generate_ids_ex`, and `stats` end-to-end against the new DSO.
+On a CIX P1 board with a built `libtripi_engine.so.1`, build a v1.0 client against [`tests/host/abi_v1_0_snapshot.h`](../tests/host/abi_v1_0_snapshot.h) (`-DTRIPI_ABI_V1_0_STANDALONE_CLIENT`) and the v1.2 client [`tests/test_abi_client.c`](../tests/test_abi_client.c), then run with `TRIPI_ABI_TEST_MODEL=/path/to/model.gguf` to compare `create`, `info`, `vocab_size`, `encode`, `decode`, `decode_piece`, `generate_ids`, `generate_ids_ex`, and `stats` end-to-end against the new DSO. See [`docs/PYTHON.md`](PYTHON.md) for the matching Python wheel parity command.

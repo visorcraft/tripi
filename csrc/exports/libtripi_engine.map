@@ -251,3 +251,12 @@ TRIPI_ENGINE_1.1 {
         tripi_abi_gen_options_default_sized;
         tripi_abi_engine_generate_ids_ex;
 } TRIPI_ENGINE_1.0;
+
+TRIPI_ENGINE_1.2 {
+    global:
+        /* ABI v1.2 narrow tokenizer wrappers */
+        tripi_abi_engine_vocab_size;
+        tripi_abi_engine_encode;
+        tripi_abi_engine_decode;
+        tripi_abi_engine_decode_piece;
+} TRIPI_ENGINE_1.1;
