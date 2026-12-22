@@ -242,3 +242,12 @@ TRIPI_ENGINE_1.0 {
     local:
         *;
 };
+
+TRIPI_ENGINE_1.1 {
+    global:
+        /* ABI v1.1 sized defaults & versioned generation options */
+        tripi_abi_config_default_sized;
+        tripi_abi_gen_params_default_sized;
+        tripi_abi_gen_options_default_sized;
+        tripi_abi_engine_generate_ids_ex;
+} TRIPI_ENGINE_1.0;

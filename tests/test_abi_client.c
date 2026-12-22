@@ -1,11 +1,16 @@
 /*
- * test_abi_client.c - External C client smoke test for libtripi_engine (R4a).
+ * test_abi_client.c - External C client smoke test for libtripi_engine (R4a / A3).
  *
  * Compiled and linked strictly against installed public headers only
  * (-I<staged>/include/tripi -L<staged>/lib -ltripi_engine).
+ *
+ * Optional hardware/board mode: set TRIPI_ABI_TEST_MODEL=/path/to/model.gguf
+ * to also exercise create -> info -> generate_ids -> generate_ids_ex -> stats
+ * parity against a real model through the installed DSO.
  */
 #include <tripi_engine_abi.h>
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,21 +22,31 @@
     } \
 } while (0)
 
+static int guard_eq(const uint8_t *p, size_t n, uint8_t v) {
+    for (size_t i = 0; i < n; i++) {
+        if (p[i] != v) return 0;
+    }
+    return 1;
+}
+
 int main(void) {
-    /* 1. ABI version check + mismatch rejection */
+    /* 1. ABI version check + v1.0/v1.1 negotiation + mismatch rejection */
     uint32_t actual = 0;
     CHECK(tripi_engine_abi_version() == TRIPI_ENGINE_ABI_VERSION, "abi version constant");
+    CHECK(TRIPI_ENGINE_ABI_VERSION == TRIPI_ENGINE_ABI_V1_1, "abi version is v1.1");
+    CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_V1_0, &actual) == 0 &&
+          actual == TRIPI_ENGINE_ABI_VERSION, "abi check v1.0 compat must pass");
     CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_VERSION, &actual) == 0 &&
-          actual == TRIPI_ENGINE_ABI_VERSION, "abi check exact match");
+          actual == TRIPI_ENGINE_ABI_VERSION, "abi check exact v1.1 match");
     CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_VERSION + (1u << 16), &actual) != 0 &&
           actual == TRIPI_ENGINE_ABI_VERSION, "abi check major mismatch must fail");
-    CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_VERSION + 1u, &actual) != 0,
-          "abi check newer minor mismatch must fail");
+    CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_VERSION + 1u, &actual) != 0 &&
+          actual == TRIPI_ENGINE_ABI_VERSION, "abi check newer minor mismatch must fail");
 
     const char *ver = tripi_engine_version_string();
     CHECK(ver != NULL && strcmp(ver, TRIPI_VERSION) == 0, "version string matches header");
 
-    /* 2. Config / GenParams defaults + struct_size validation */
+    /* 2. Legacy defaults + v1.1 capacity-checked sized defaults with guard bytes */
     TriPiAbiEngineConfig cfg;
     tripi_abi_config_default(&cfg);
     CHECK(cfg.struct_size == sizeof(cfg), "config struct_size");
@@ -42,7 +57,49 @@ int main(void) {
     CHECK(gp.struct_size == sizeof(gp), "gen_params struct_size");
     CHECK(gp.max_new == 128 && gp.top_k == 40, "gen_params defaults");
 
-    /* 3. Invalid create inputs fail cleanly (NULL path, bad struct_size, missing model) */
+    {
+        uint8_t buf[128];
+        memset(buf, 0xA5, sizeof(buf));
+        CHECK(tripi_abi_config_default_sized((TriPiAbiEngineConfig *)buf, sizeof(cfg) - 1u) != 0,
+              "short config capacity rejected");
+        CHECK(guard_eq(buf, sizeof(buf), 0xA5), "short config capacity wrote 0 bytes");
+        CHECK(tripi_abi_config_default_sized((TriPiAbiEngineConfig *)buf, sizeof(buf)) == 0,
+              "oversized config capacity accepted");
+        CHECK(memcmp(buf, &cfg, sizeof(cfg)) == 0, "sized config matches legacy default");
+        CHECK(guard_eq(buf + sizeof(cfg), sizeof(buf) - sizeof(cfg), 0xA5),
+              "sized config preserved trailing guard bytes");
+
+        memset(buf, 0xA5, sizeof(buf));
+        CHECK(tripi_abi_gen_params_default_sized((TriPiAbiGenParams *)buf, sizeof(gp) - 1u) != 0,
+              "short gen_params capacity rejected");
+        CHECK(guard_eq(buf, sizeof(buf), 0xA5), "short gen_params capacity wrote 0 bytes");
+        CHECK(tripi_abi_gen_params_default_sized((TriPiAbiGenParams *)buf, sizeof(buf)) == 0,
+              "oversized gen_params capacity accepted");
+        CHECK(memcmp(buf, &gp, sizeof(gp)) == 0, "sized gen_params matches legacy default");
+        CHECK(guard_eq(buf + sizeof(gp), sizeof(buf) - sizeof(gp), 0xA5),
+              "sized gen_params preserved trailing guard bytes");
+
+        memset(buf, 0xA5, sizeof(buf));
+        CHECK(tripi_abi_gen_options_default_sized((TriPiAbiGenOptions *)buf, 15u) != 0 &&
+              tripi_abi_gen_options_default_sized((TriPiAbiGenOptions *)buf, 24u) != 0,
+              "bad gen_options capacities rejected");
+        CHECK(guard_eq(buf, sizeof(buf), 0xA5), "bad gen_options capacity wrote 0 bytes");
+        CHECK(tripi_abi_gen_options_default_sized((TriPiAbiGenOptions *)buf,
+                                                  TRIPI_ABI_GEN_OPTIONS_HEADER_SIZE) == 0,
+              "16B header gen_options capacity accepted");
+        CHECK(guard_eq(buf + TRIPI_ABI_GEN_OPTIONS_HEADER_SIZE,
+                       sizeof(buf) - TRIPI_ABI_GEN_OPTIONS_HEADER_SIZE, 0xA5),
+              "16B header gen_options preserved trailing guard bytes");
+
+        TriPiAbiGenOptions opts;
+        CHECK(tripi_abi_gen_options_default_sized(&opts, sizeof(opts)) == 0,
+              "full 64B gen_options initialized");
+        CHECK(opts.struct_size == TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE &&
+              opts.abi_version == TRIPI_ENGINE_ABI_VERSION &&
+              opts.flags == TRIPI_ABI_GEN_OPT_FLAG_NONE, "full gen_options defaults");
+    }
+
+    /* 3. Invalid create/info/generate_ids_ex inputs fail cleanly */
     CHECK(tripi_abi_engine_create(NULL) == NULL, "null config rejected");
     CHECK(tripi_abi_engine_create(&cfg) == NULL, "null gguf_path rejected");
 
@@ -53,6 +110,22 @@ int main(void) {
 
     cfg.gguf_path = "/nonexistent/tripi_abi_smoke_missing.gguf";
     CHECK(tripi_abi_engine_create(&cfg) == NULL, "missing gguf rejected cleanly");
+
+    TriPiAbiEngineInfo info;
+    memset(&info, 0, sizeof(info));
+    info.struct_size = (uint32_t)sizeof(info);
+    CHECK(tripi_abi_engine_info(NULL, &info) != 0, "null engine info rejected");
+
+    const int32_t dummy_prompt[2] = { 1, 2 };
+    TriPiAbiGenOptions opts;
+    CHECK(tripi_abi_gen_options_default_sized(&opts, sizeof(opts)) == 0, "opts default");
+    CHECK(tripi_abi_engine_generate_ids_ex(NULL, dummy_prompt, 2, &gp, &opts,
+                                           NULL, NULL, NULL, NULL, NULL) != 0,
+          "null engine generate_ids_ex rejected");
+    opts.flags = 1ULL;
+    CHECK(tripi_abi_engine_generate_ids_ex(NULL, dummy_prompt, 2, &gp, &opts,
+                                           NULL, NULL, NULL, NULL, NULL) != 0,
+          "unknown flags generate_ids_ex rejected");
 
     /* 4. Registry introspection & resolved config JSON fallback */
     size_t n_reg = tripi_abi_registry_count();
@@ -72,7 +145,54 @@ int main(void) {
     size_t jlen = tripi_abi_engine_resolved_config_json(NULL, jbuf, sizeof(jbuf));
     CHECK(jlen == 2 && strcmp(jbuf, "{}") == 0, "null engine config json fallback");
 
-    /* 5. NULL-safe destroy/reset/free */
+    /* 5. Optional real-model board smoke path (TRIPI_ABI_TEST_MODEL) */
+    const char *model_path = getenv("TRIPI_ABI_TEST_MODEL");
+    if (model_path && model_path[0]) {
+        TriPiAbiEngineConfig mcfg;
+        CHECK(tripi_abi_config_default_sized(&mcfg, sizeof(mcfg)) == 0, "model cfg default");
+        mcfg.gguf_path = model_path;
+        mcfg.tmax      = 256;
+        TriPiEngine *eng = tripi_abi_engine_create(&mcfg);
+        CHECK(eng != NULL, "real model create");
+
+        TriPiAbiEngineInfo minfo;
+        memset(&minfo, 0, sizeof(minfo));
+        minfo.struct_size = (uint32_t)sizeof(minfo);
+        CHECK(tripi_abi_engine_info(eng, &minfo) == 0 && minfo.vocab > 0, "real model info");
+
+        TriPiAbiGenParams mgp;
+        CHECK(tripi_abi_gen_params_default_sized(&mgp, sizeof(mgp)) == 0, "model gp default");
+        mgp.max_new     = 4;
+        mgp.temperature = 0.0f;
+        mgp.seed        = 42ULL;
+
+        TriPiAbiGenStats st0, st1;
+        memset(&st0, 0, sizeof(st0));
+        memset(&st1, 0, sizeof(st1));
+        st0.struct_size = (uint32_t)sizeof(st0);
+        st1.struct_size = (uint32_t)sizeof(st1);
+
+        int32_t *ids0 = NULL, *ids1 = NULL;
+        int n0 = 0, n1 = 0;
+        const int32_t p[2] = { 1, 2 };
+        CHECK(tripi_abi_engine_generate_ids(eng, p, 2, &mgp, NULL, NULL, &ids0, &n0, &st0) == 0,
+              "real model generate_ids");
+        tripi_abi_engine_reset(eng);
+
+        TriPiAbiGenOptions mopts;
+        CHECK(tripi_abi_gen_options_default_sized(&mopts, sizeof(mopts)) == 0, "model opts default");
+        CHECK(tripi_abi_engine_generate_ids_ex(eng, p, 2, &mgp, &mopts, NULL, NULL,
+                                               &ids1, &n1, &st1) == 0,
+              "real model generate_ids_ex");
+        CHECK(n0 == n1 && (n0 == 0 || memcmp(ids0, ids1, (size_t)n0 * sizeof(int32_t)) == 0),
+              "real model generate_ids vs generate_ids_ex parity");
+        tripi_abi_free(ids0);
+        tripi_abi_free(ids1);
+        tripi_abi_engine_destroy(eng);
+    }
+
+    /* 6. NULL-safe last_error/destroy/reset/free */
+    CHECK(tripi_abi_engine_last_error(NULL) == -1, "null engine last_error");
     tripi_abi_engine_reset(NULL);
     tripi_abi_engine_destroy(NULL);
     tripi_abi_free(NULL);

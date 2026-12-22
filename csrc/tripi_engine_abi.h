@@ -23,8 +23,11 @@ extern "C" {
 #endif
 
 #define TRIPI_ENGINE_ABI_MAJOR   1u
-#define TRIPI_ENGINE_ABI_MINOR   0u
-#define TRIPI_ENGINE_ABI_VERSION ((TRIPI_ENGINE_ABI_MAJOR << 16) | TRIPI_ENGINE_ABI_MINOR)
+#define TRIPI_ENGINE_ABI_MINOR   1u
+#define TRIPI_ENGINE_ABI_MAKE_VERSION(maj, min) ((((uint32_t)(maj)) << 16) | ((uint32_t)(min)))
+#define TRIPI_ENGINE_ABI_VERSION TRIPI_ENGINE_ABI_MAKE_VERSION(TRIPI_ENGINE_ABI_MAJOR, TRIPI_ENGINE_ABI_MINOR)
+#define TRIPI_ENGINE_ABI_V1_0    TRIPI_ENGINE_ABI_MAKE_VERSION(1u, 0u)
+#define TRIPI_ENGINE_ABI_V1_1    TRIPI_ENGINE_ABI_MAKE_VERSION(1u, 1u)
 
 /* Signed policy values matching TriPiPolicy (-1=auto, 0=off, 1=on). */
 enum {
@@ -99,14 +102,44 @@ typedef struct {
     char     finish_reason[32];
 } TriPiAbiGenStats;
 
+/*
+ * Versioned, size-stamped request options for tripi_abi_engine_generate_ids_ex() (ABI v1.1+).
+ *
+ * Recognized struct_size milestones in ABI v1.1:
+ *   - TRIPI_ABI_GEN_OPTIONS_HEADER_SIZE (16 bytes): header-only prefix
+ *     { struct_size, abi_version, flags }; omitted trailing fields take defaults.
+ *   - TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE (64 bytes, == sizeof(TriPiAbiGenOptions)):
+ *     full ABI v1.1 layout including zero-checked reserved fields.
+ *
+ * Unknown sizes, unsupported abi_version values, unknown flag bits, or non-zero
+ * reserved entries are rejected cleanly with an error. Passing opts == NULL
+ * selects exact tripi_abi_engine_generate_ids() behavior.
+ */
+#define TRIPI_ABI_GEN_OPTIONS_HEADER_SIZE  16u
+#define TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE    64u
+
+enum {
+    TRIPI_ABI_GEN_OPT_FLAG_NONE = 0ULL,
+};
+
+typedef struct {
+    uint32_t struct_size;          /* TRIPI_ABI_GEN_OPTIONS_HEADER_SIZE or sizeof(TriPiAbiGenOptions) */
+    uint32_t abi_version;          /* caller ABI version (TRIPI_ENGINE_ABI_VERSION) */
+    uint64_t flags;                /* bitmask of TRIPI_ABI_GEN_OPT_FLAG_* (must be 0 in v1.1) */
+    uint64_t reserved[6];          /* must be zero in v1.1; reserved for E2/E4/E5 extensions */
+} TriPiAbiGenOptions;
+
 /* ABI version & library identity */
 uint32_t    tripi_engine_abi_version(void);
 int         tripi_engine_check_abi(uint32_t expected_version, uint32_t *out_actual);
 const char *tripi_engine_version_string(void);
 
-/* Config / parameter defaults */
+/* Config / parameter defaults (v1.0 exact-size + v1.1 capacity-checked sized variants) */
 void tripi_abi_config_default(TriPiAbiEngineConfig *cfg);
 void tripi_abi_gen_params_default(TriPiAbiGenParams *params);
+int  tripi_abi_config_default_sized(TriPiAbiEngineConfig *cfg, size_t capacity);
+int  tripi_abi_gen_params_default_sized(TriPiAbiGenParams *params, size_t capacity);
+int  tripi_abi_gen_options_default_sized(TriPiAbiGenOptions *opts, size_t capacity);
 
 /* Engine lifecycle */
 TriPiEngine *tripi_abi_engine_create(const TriPiAbiEngineConfig *cfg);
@@ -131,6 +164,13 @@ int tripi_abi_engine_generate_ids(TriPiEngine *eng,
                                   TriPiAbiTokenCallback cb, void *cb_user,
                                   int32_t **out_ids_opt, int *out_n_ids_opt,
                                   TriPiAbiGenStats *out_stats);
+int tripi_abi_engine_generate_ids_ex(TriPiEngine *eng,
+                                     const int32_t *prompt_ids, int n_prompt,
+                                     const TriPiAbiGenParams *params,
+                                     const TriPiAbiGenOptions *opts,
+                                     TriPiAbiTokenCallback cb, void *cb_user,
+                                     int32_t **out_ids_opt, int *out_n_ids_opt,
+                                     TriPiAbiGenStats *out_stats);
 
 /* Free buffers returned by libtripi_engine (e.g. *out_ids_opt). */
 void tripi_abi_free(void *ptr);

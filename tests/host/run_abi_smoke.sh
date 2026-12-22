@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Host-native R4a public libtripi_engine ABI, SONAME, $ORIGIN RPATH, install/uninstall,
-# and external C client smoke test (normal + ASan/UBSan).
+# Host-native R4a / A3 public libtripi_engine ABI, SONAME, symbol versioning,
+# partial-linkage environment, preserved v1.0 legacy binary compatibility,
+# $ORIGIN RPATH, install/uninstall, and external C client smoke test (release + ASan/UBSan).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -11,31 +12,57 @@ CC="${CC:-gcc}"
 SOVERSION=1
 MAP="$ROOT/csrc/exports/libtripi_engine.map"
 
-# 1. Static contract checks: no wildcards in global:, no *_for_test in public headers/map
-echo "== Checking export map and public headers for wildcards and test hooks"
-if awk '/global:/,/local:/' "$MAP" | sed 's|/\*[^*]*\*/||g' | grep -q '\*'; then
+# 1. Static contract checks: no wildcards in any global: block, local: * present,
+#    no *_for_test or tripi_eng_* leaked into public headers/map, v1.1 symbols listed.
+echo "== Checking export map and public headers for wildcards, version nodes, and test hooks"
+if awk '
+    /global:/ { in_global = 1; next }
+    /local:/  { in_global = 0; next }
+    /\}[[:space:]]*[^;]*;/ { in_global = 0; next }
+    in_global { print }
+' "$MAP" | sed 's|/\*[^*]*\*/||g' | grep -q '\*'; then
     echo "FAIL: wildcard found in global section of $MAP" >&2
     exit 1
 fi
-if grep -q 'for_test' "$MAP" "$ROOT/csrc/tripi_engine_abi.h" "$ROOT/csrc/tripi_v2.h"; then
-    echo "FAIL: test hook leaked into public ABI contract" >&2
+if ! awk '/local:/,/};/' "$MAP" | grep -q '\*;'; then
+    echo "FAIL: local: *; hiding rule missing from $MAP" >&2
     exit 1
 fi
+if grep -qE 'for_test|tripi_eng_' "$MAP" "$ROOT/csrc/tripi_engine_abi.h"; then
+    echo "FAIL: internal or test hook leaked into public ABI map/header" >&2
+    exit 1
+fi
+if grep -q 'for_test' "$ROOT/csrc/tripi_v2.h"; then
+    echo "FAIL: test hook leaked into tripi_v2.h" >&2
+    exit 1
+fi
+for sym in tripi_abi_config_default_sized tripi_abi_gen_params_default_sized \
+           tripi_abi_gen_options_default_sized tripi_abi_engine_generate_ids_ex; do
+    if ! grep -q "${sym};" "$MAP"; then
+        echo "FAIL: v1.1 ABI symbol ${sym} missing from $MAP" >&2
+        exit 1
+    fi
+done
 
-# 2. Build host-native libtripi_engine.so.1 with the exact production version script & RPATH
+# 2. Partial-linkage host-native libtripi_engine.so.1 sources
 ENGINE_SRCS=(
     "$ROOT/csrc/tripi_config.c"
     "$ROOT/csrc/tripi_registry.c"
     "$ROOT/csrc/tripi_engine_c.c"
     "$ROOT/csrc/tripi_engine_abi.c"
+    "$ROOT/csrc/tripi_sampler.c"
 )
+
+# Extract TRIPI_V2_ABI_VERSION dynamically so partial-linkage stub matches tripi_v2.h
+V2_ABI_VER="$(sed -n 's/^#define[[:space:]]\+TRIPI_V2_ABI_VERSION[[:space:]]\+\(0x[0-9a-fA-F]\+u\?\)/\1/p' "$ROOT/csrc/tripi_v2.h" | head -n 1)"
+V2_ABI_VER="${V2_ABI_VER:-0x00040000u}"
 
 build_and_test() {
     local label="$1"; shift
     local extra_flags=("$@")
     local work="$TMP/$label"
     local stage="$work/stage"
-    mkdir -p "$work/obj" "$stage/usr/local/bin" "$stage/usr/local/lib" "$stage/usr/local/include/tripi"
+    mkdir -p "$work/obj" "$work/v10" "$stage/usr/local/bin" "$stage/usr/local/lib" "$stage/usr/local/include/tripi"
 
     local objs=()
     for s in "${ENGINE_SRCS[@]}"; do
@@ -45,19 +72,85 @@ build_and_test() {
         objs+=("$work/obj/${b}.o")
     done
 
-    # Stub only the backend/GGUF symbols not compiled into this host-native slice
+    # Stub only the backend/GGUF symbols not compiled into this partial-linkage host slice
     comm -23 \
         <(nm -u "${objs[@]}" | awk '/ U /{print $2}' | grep '^tripi_' | sort -u) \
         <(nm -g --defined-only "${objs[@]}" | awk 'NF==3 && $2 ~ /^[TDRB]$/{print $3}' | sort -u) \
         > "$work/undef.txt"
+    # Typed partial-linkage overrides (compiled with real headers)
+    cat > "$work/stubs_typed.c" <<EOF
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include "tripi_engine_c.h"
+
+uint32_t tripi_v2_abi_version(void) { return ${V2_ABI_VER}; }
+TriPiGguf *tripi_gguf_open(const char *p) { (void)p; return NULL; }
+bool tripi_pixel_is_model_path(const char *p) { (void)p; return false; }
+
+/* Partial-linkage synthetic-compatible generate_ids driven via engine prefill/step ops */
+int tripi_engine_generate_ids(TriPiEngine *eng,
+                              const int32_t *prompt_ids, int n_prompt,
+                              const TriPiGenParams *params,
+                              TriPiTokenCallback cb, void *cb_user,
+                              int32_t **out_ids_opt, int *out_n_ids_opt,
+                              TriPiGenStats *out_stats) {
+    if (!eng || !prompt_ids || n_prompt <= 0) return -1;
+    int max_new = (params && params->max_new > 0) ? params->max_new : 4;
+    if (max_new > 16) max_new = 16;
+    int32_t tok = -1;
+    if (tripi_engine_prefill_ex(eng, prompt_ids, n_prompt, 0, true, NULL, &tok) != 0 || tok < 0) {
+        return -1;
+    }
+    int32_t *ids = (int32_t *)malloc((size_t)max_new * sizeof(int32_t));
+    if (!ids) return -1;
+    int emitted = 0;
+    for (int i = 0; i < max_new; i++) {
+        ids[emitted++] = tok;
+        if (cb && cb(tok, "x", 1u, cb_user) != 0) break;
+        if (i + 1 < max_new) {
+            int32_t nt = -1;
+            if (tripi_engine_step_ex(eng, tok, n_prompt + i, NULL, &nt) != 0 || nt < 0) {
+                free(ids);
+                return -1;
+            }
+            tok = nt;
+        }
+    }
+    if (out_stats) {
+        memset(out_stats, 0, sizeof(*out_stats));
+        out_stats->prompt_tokens    = n_prompt;
+        out_stats->generated_tokens = emitted;
+        out_stats->prefill_s        = 0.005;
+        out_stats->decode_s         = 0.010;
+        out_stats->pp_tps           = (double)n_prompt / 0.005;
+        out_stats->decode_tps       = (double)emitted / 0.010;
+        out_stats->ttft_ms          = 5.0;
+        memcpy(out_stats->finish_reason, "length", 7u);
+    }
+    if (out_ids_opt) {
+        *out_ids_opt = ids;
+        if (out_n_ids_opt) *out_n_ids_opt = emitted;
+    } else {
+        if (out_n_ids_opt) *out_n_ids_opt = emitted;
+        free(ids);
+    }
+    return 0;
+}
+EOF
+    "$CC" -std=gnu11 -O1 -g -fPIC -Wall -Wextra -Werror -Wno-unused-parameter \
+        -I"$ROOT/csrc" "${extra_flags[@]}" -c "$work/stubs_typed.c" -o "$work/obj/stubs_typed.o"
+    objs+=("$work/obj/stubs_typed.o")
+
     {
-        echo '#include <stdint.h>'
-        echo 'int tripi_v2_check_abi(uint32_t *g, uint32_t *e) { if (g) *g = 0; if (e) *e = 0; return 0; }'
-        echo 'void *tripi_gguf_open(const char *p) { (void)p; return (void *)0; }'
         while IFS= read -r sym; do
             [ -z "$sym" ] && continue
-            [ "$sym" = "tripi_v2_check_abi" ] && continue
-            [ "$sym" = "tripi_gguf_open" ] && continue
+            case "$sym" in
+                tripi_v2_abi_version|tripi_gguf_open|tripi_pixel_is_model_path|tripi_engine_generate_ids)
+                    continue ;;
+            esac
             echo "int ${sym}(void) { return -1; }"
         done < "$work/undef.txt"
     } > "$work/stubs.c"
@@ -73,13 +166,27 @@ build_and_test() {
         -o "$work/libtripi_engine.so.${SOVERSION}"
     ln -sf "libtripi_engine.so.${SOVERSION}" "$work/libtripi_engine.so"
 
-    # Verify ELF SONAME, RPATH/RUNPATH, and dynamic symbol hygiene
-    readelf -d "$work/libtripi_engine.so.${SOVERSION}" | grep -q "SONAME.*\[libtripi_engine.so.${SOVERSION}\]"
-    readelf -d "$work/libtripi_engine.so.${SOVERSION}" | grep -q '\$ORIGIN:\$ORIGIN/../lib'
-    if nm -D --defined-only "$work/libtripi_engine.so.${SOVERSION}" | grep -qE 'for_test|tripi_eng_'; then
+    # Verify ELF SONAME, RPATH/RUNPATH, symbol version nodes, and dynamic symbol hygiene
+    local dyn_out ver_out nm_out
+    dyn_out="$(readelf -d "$work/libtripi_engine.so.${SOVERSION}")"
+    ver_out="$(readelf -V "$work/libtripi_engine.so.${SOVERSION}")"
+    nm_out="$(nm -D --defined-only "$work/libtripi_engine.so.${SOVERSION}")"
+    grep -q "SONAME.*\[libtripi_engine.so.${SOVERSION}\]" <<< "$dyn_out"
+    grep -q '\$ORIGIN:\$ORIGIN/../lib' <<< "$dyn_out"
+    grep -q 'TRIPI_ENGINE_1\.0' <<< "$ver_out"
+    grep -q 'TRIPI_ENGINE_1\.1' <<< "$ver_out"
+    if grep -qE 'for_test|tripi_eng_' <<< "$nm_out"; then
         echo "FAIL ($label): internal or test-hook symbol leaked in libtripi_engine.so" >&2
         exit 1
     fi
+    for sym in tripi_engine_abi_version tripi_engine_check_abi \
+               tripi_abi_config_default_sized tripi_abi_gen_params_default_sized \
+               tripi_abi_gen_options_default_sized tripi_abi_engine_generate_ids_ex; do
+        if ! grep -q " ${sym}@" <<< "$nm_out"; then
+            echo "FAIL ($label): expected dynamic symbol ${sym} missing from libtripi_engine.so" >&2
+            exit 1
+        fi
+    done
 
     # Stage installed headers + library (exact Makefile install layout)
     install -m 0755 "$work/libtripi_engine.so.${SOVERSION}" "$stage/usr/local/lib/"
@@ -87,7 +194,7 @@ build_and_test() {
     install -m 0644 "$ROOT/csrc/tripi_version.h" "$ROOT/csrc/tripi_engine_abi.h" \
         "$stage/usr/local/include/tripi/"
 
-    # Compile external C client strictly against installed headers ONLY (no -Icsrc!)
+    # 3. Compile external v1.1 C client strictly against installed headers ONLY (no -Icsrc!)
     "$CC" -std=gnu11 -O1 -g -Wall -Wextra -Werror "${extra_flags[@]}" \
         -I"$stage/usr/local/include/tripi" \
         "$ROOT/tests/test_abi_client.c" \
@@ -95,11 +202,281 @@ build_and_test() {
         -o "$stage/usr/local/bin/test_abi_client"
 
     # Run from /tmp with LD_LIBRARY_PATH unset to prove $ORIGIN/../lib RPATH works
-    echo "== [$label] running external C client smoke test from /tmp (LD_LIBRARY_PATH unset)"
+    echo "== [$label] running external v1.1 C client smoke test from /tmp (LD_LIBRARY_PATH unset)"
     (cd /tmp && env -u LD_LIBRARY_PATH ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
         "$stage/usr/local/bin/test_abi_client")
 
-    # Verify Makefile uninstall removes installed libtripi_engine + headers cleanly
+    # 4. Preserved v1.0 legacy binary compat test:
+    #    Build a pure v1.0-symbol-versioned stub DSO, compile & link a frozen v1.0 client
+    #    binary strictly against tests/host/abi_v1_0_snapshot.h (NO v1.1 headers or symbols),
+    #    then run that UNMODIFIED binary against the NEW v1.1 staged libtripi_engine.so.1!
+    cat > "$work/v10/v10.map" <<'EOF'
+TRIPI_ENGINE_1.0 {
+    global:
+        tripi_engine_abi_version;
+        tripi_engine_check_abi;
+        tripi_engine_version_string;
+        tripi_abi_config_default;
+        tripi_abi_gen_params_default;
+        tripi_abi_engine_create;
+        tripi_abi_engine_destroy;
+        tripi_abi_engine_reset;
+        tripi_abi_engine_last_error;
+        tripi_abi_engine_info;
+        tripi_abi_engine_resolved_config_json;
+        tripi_abi_registry_count;
+        tripi_abi_registry_name;
+        tripi_abi_engine_prefill;
+        tripi_abi_engine_step;
+        tripi_abi_engine_generate_ids;
+        tripi_abi_free;
+    local:
+        *;
+};
+EOF
+    cat > "$work/v10/v10_stub.c" <<'EOF'
+#define TRIPI_ABI_V1_0_STANDALONE_CLIENT
+#include "abi_v1_0_snapshot.h"
+uint32_t tripi_engine_abi_version(void) { return TRIPI_ENGINE_ABI_VERSION; }
+int tripi_engine_check_abi(uint32_t e, uint32_t *a) { (void)e; if (a) *a = TRIPI_ENGINE_ABI_VERSION; return 0; }
+const char *tripi_engine_version_string(void) { return "1.15.2"; }
+void tripi_abi_config_default(TriPiAbiEngineConfig *c) { (void)c; }
+void tripi_abi_gen_params_default(TriPiAbiGenParams *p) { (void)p; }
+TriPiEngine *tripi_abi_engine_create(const TriPiAbiEngineConfig *c) { (void)c; return NULL; }
+void tripi_abi_engine_destroy(TriPiEngine *e) { (void)e; }
+void tripi_abi_engine_reset(TriPiEngine *e) { (void)e; }
+int tripi_abi_engine_last_error(const TriPiEngine *e) { (void)e; return -1; }
+int tripi_abi_engine_info(const TriPiEngine *e, TriPiAbiEngineInfo *o) { (void)e; (void)o; return -1; }
+size_t tripi_abi_engine_resolved_config_json(const TriPiEngine *e, char *b, size_t c) { (void)e; (void)b; (void)c; return 0; }
+size_t tripi_abi_registry_count(void) { return 0; }
+const char *tripi_abi_registry_name(size_t i) { (void)i; return NULL; }
+int tripi_abi_engine_prefill(TriPiEngine *e, const int32_t *ids, int n, int pos0, bool dh, float *oh, int32_t *ot) {
+    (void)e; (void)ids; (void)n; (void)pos0; (void)dh; (void)oh; (void)ot; return -1;
+}
+int tripi_abi_engine_step(TriPiEngine *e, int32_t t, int p, float *oh, int32_t *ot) {
+    (void)e; (void)t; (void)p; (void)oh; (void)ot; return -1;
+}
+int tripi_abi_engine_generate_ids(TriPiEngine *e, const int32_t *ids, int n, const TriPiAbiGenParams *p,
+                                  TriPiAbiTokenCallback cb, void *u, int32_t **oi, int *on, TriPiAbiGenStats *st) {
+    (void)e; (void)ids; (void)n; (void)p; (void)cb; (void)u; (void)oi; (void)on; (void)st; return -1;
+}
+void tripi_abi_free(void *p) { (void)p; }
+EOF
+    "$CC" -std=gnu11 -O1 -g -fPIC "${extra_flags[@]}" -shared \
+        -I"$ROOT/tests/host" \
+        -Wl,-soname,"libtripi_engine.so.${SOVERSION}" \
+        -Wl,--version-script="$work/v10/v10.map" \
+        "$work/v10/v10_stub.c" -o "$work/v10/libtripi_engine.so.${SOVERSION}"
+    ln -sf "libtripi_engine.so.${SOVERSION}" "$work/v10/libtripi_engine.so"
+
+    cat > "$work/v10/legacy_v10_client.c" <<'EOF'
+#define TRIPI_ABI_V1_0_STANDALONE_CLIENT
+#include "abi_v1_0_snapshot.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#define CHECK(c, m) do { if (!(c)) { fprintf(stderr, "v1.0 legacy FAIL: %s\n", m); return 1; } } while (0)
+
+int main(void) {
+    /* Compiled against frozen v1.0 header (TRIPI_ENGINE_ABI_VERSION == 0x00010000),
+     * running unmodified against the new v1.1 libtripi_engine.so.1! */
+    CHECK(TRIPI_ENGINE_ABI_VERSION == 0x00010000u, "compiled as v1.0 client");
+    uint32_t actual = 0;
+    CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_VERSION, &actual) == 0, "v1.0 client accepted by v1.1 DSO");
+    CHECK(actual == 0x00010001u && tripi_engine_abi_version() == 0x00010001u, "runtime DSO is v1.1");
+
+    struct { uint8_t pre[16]; TriPiAbiEngineConfig cfg; uint8_t post[16]; } gc;
+    memset(&gc, 0xA5, sizeof(gc));
+    tripi_abi_config_default(&gc.cfg);
+    CHECK(gc.cfg.struct_size == 64u && gc.cfg.tmax == 4096, "v1.0 config_default");
+    for (int i = 0; i < 16; i++) CHECK(gc.pre[i] == 0xA5 && gc.post[i] == 0xA5, "v1.0 config guards");
+
+    /* Poison last 4 tail bytes [52..55] of LP64 56-byte TriPiAbiGenParams */
+    struct { uint8_t pre[16]; TriPiAbiGenParams gp; uint8_t post[16]; } gg;
+    memset(&gg, 0xA5, sizeof(gg));
+    tripi_abi_gen_params_default(&gg.gp);
+    CHECK(gg.gp.struct_size == 56u && gg.gp.max_new == 128, "v1.0 gen_params_default");
+    for (int i = 0; i < 16; i++) CHECK(gg.pre[i] == 0xA5 && gg.post[i] == 0xA5, "v1.0 gp guards");
+    memset(((uint8_t *)&gg.gp) + 52, 0xEE, 4);
+
+    gc.cfg.gguf_path = "/nonexistent/legacy_v10.gguf";
+    CHECK(tripi_abi_engine_create(&gc.cfg) == NULL, "v1.0 missing gguf rejected cleanly");
+    CHECK(tripi_abi_registry_count() >= 7 && tripi_abi_registry_name(0) != NULL, "v1.0 registry");
+
+    char jbuf[64];
+    CHECK(tripi_abi_engine_resolved_config_json(NULL, jbuf, sizeof(jbuf)) == 2 &&
+          strcmp(jbuf, "{}") == 0, "v1.0 config json");
+
+    const int32_t p[2] = { 1, 2 };
+    CHECK(tripi_abi_engine_generate_ids(NULL, p, 2, &gg.gp, NULL, NULL, NULL, NULL, NULL) != 0,
+          "v1.0 null engine generate_ids rejected");
+    CHECK(tripi_abi_engine_last_error(NULL) == -1, "v1.0 last_error");
+    tripi_abi_engine_reset(NULL);
+    tripi_abi_engine_destroy(NULL);
+    tripi_abi_free(NULL);
+
+    printf("legacy_v10_client: PASS (compiled=0x%08x runtime=0x%08x)\n",
+           TRIPI_ENGINE_ABI_VERSION, actual);
+    return 0;
+}
+EOF
+    "$CC" -std=gnu11 -O1 -g -Wall -Wextra -Werror "${extra_flags[@]}" \
+        -I"$ROOT/tests/host" \
+        "$work/v10/legacy_v10_client.c" \
+        -L"$work/v10" -Wl,-rpath,'$ORIGIN/../lib' -ltripi_engine \
+        -o "$stage/usr/local/bin/test_abi_v1_0_legacy"
+
+    # Verify the legacy binary binds ONLY to TRIPI_ENGINE_1.0 (never TRIPI_ENGINE_1.1)
+    local leg_ver_out
+    leg_ver_out="$(readelf -V "$stage/usr/local/bin/test_abi_v1_0_legacy")"
+    grep -q 'TRIPI_ENGINE_1\.0' <<< "$leg_ver_out"
+    if grep -q 'TRIPI_ENGINE_1\.1' <<< "$leg_ver_out"; then
+        echo "FAIL ($label): v1.0 legacy binary unexpectedly depends on TRIPI_ENGINE_1.1" >&2
+        exit 1
+    fi
+
+    echo "== [$label] running unmodified v1.0 legacy binary against NEW v1.1 libtripi_engine.so.1"
+    (cd /tmp && env -u LD_LIBRARY_PATH ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+        "$stage/usr/local/bin/test_abi_v1_0_legacy")
+
+    # 5. Partial-linkage DSO end-to-end check against REAL tripi_engine_c.c + tripi_engine_abi.c:
+    #    exercises real tripi_engine_config_default, tripi_gen_params_default,
+    #    tripi_canonicalize_sampler, tripi_engine_create_synthetic, tripi_abi_engine_info,
+    #    tripi_abi_engine_generate_ids, and tripi_abi_engine_generate_ids_ex through the DSO.
+    cat > "$work/dso_partial_link_test.c" <<'EOF'
+#include "tripi_engine_abi.h"
+#include "tripi_engine_c.h"
+#include "tripi_registry.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CHECK(c, m) do { if (!(c)) { fprintf(stderr, "DSO partial-link FAIL: %s\n", m); return 1; } } while (0)
+
+typedef struct { int32_t state; int resets; } SynCtx;
+static void syn_reset(void *c) { SynCtx *s = (SynCtx *)c; s->state = 7; s->resets++; }
+static int syn_prefill(void *c, const int32_t *ids, const float *em, int n, int pos0,
+                       bool dh, float *oh, int32_t *ot) {
+    (void)em; (void)oh;
+    SynCtx *s = (SynCtx *)c;
+    s->state = 7 + pos0;
+    for (int i = 0; i < n; i++) s->state = (s->state * 5 + ids[i]) % 64;
+    if (ot) *ot = dh ? s->state : -1;
+    return TRIPI_OPS_OK;
+}
+static int syn_step(void *c, int32_t tok, int pos, float *oh, int32_t *ot) {
+    (void)oh;
+    SynCtx *s = (SynCtx *)c;
+    s->state = (s->state * 3 + tok + pos + 1) % 64;
+    if (ot) *ot = s->state;
+    return TRIPI_OPS_OK;
+}
+static const TriPiArchDescriptor g_syn_desc = {
+    .name = "abi-smoke-syn", .family = TRIPI_FAMILY_DENSE,
+    .caps = TRIPI_CAP_PREFILL | TRIPI_CAP_STEP | TRIPI_CAP_SYNTHETIC,
+    .supported_kv_mask = TRIPI_KV_FMT_F16, .default_kv_type = 0,
+    .max_batch = 1, .max_slots = 1,
+    .ops = { .reset = syn_reset, .prefill = syn_prefill, .step = syn_step },
+};
+
+int main(void) {
+    /* Real tripi_engine_c.c old initializers + guard bytes */
+    struct { uint8_t pre[16]; TriPiEngineConfig c; uint8_t post[16]; } gc;
+    memset(&gc, 0xA5, sizeof(gc));
+    tripi_engine_config_default(&gc.c);
+    for (int i = 0; i < 16; i++) CHECK(gc.pre[i] == 0xA5 && gc.post[i] == 0xA5, "real engine_config_default guards");
+
+    struct { uint8_t pre[16]; TriPiGenParams p; uint8_t post[16]; } gp;
+    memset(&gp, 0xA5, sizeof(gp));
+    tripi_gen_params_default(&gp.p);
+    for (int i = 0; i < 16; i++) CHECK(gp.pre[i] == 0xA5 && gp.post[i] == 0xA5, "real gen_params_default guards");
+
+    struct { uint8_t pre[16]; TriPiCanonSampler cs; uint8_t post[16]; } gcs;
+    memset(&gcs, 0xA5, sizeof(gcs));
+    tripi_canonicalize_sampler(&gp.p, 64, &gcs.cs);
+    for (int i = 0; i < 16; i++) CHECK(gcs.pre[i] == 0xA5 && gcs.post[i] == 0xA5, "real canonicalize_sampler guards");
+
+    /* Real DSO synthetic engine through narrow ABI info/generate_ids/generate_ids_ex */
+    SynCtx ctx = { .state = 7, .resets = 0 };
+    TriPiEngineInfo einfo;
+    memset(&einfo, 0, sizeof(einfo));
+    einfo.family = TRIPI_FAMILY_DENSE;
+    snprintf(einfo.arch, sizeof(einfo.arch), "abi-smoke-syn");
+    einfo.H = 8; einfo.vocab = 64; einfo.tmax = 128;
+    TriPiEngine *eng = tripi_engine_create_synthetic(&g_syn_desc, &ctx, &einfo, NULL);
+    CHECK(eng != NULL, "synthetic engine create");
+
+    TriPiAbiEngineInfo ainfo;
+    memset(&ainfo, 0, sizeof(ainfo));
+    ainfo.struct_size = (uint32_t)sizeof(ainfo);
+    CHECK(tripi_abi_engine_info(eng, &ainfo) == 0 && ainfo.vocab == 64 &&
+          strcmp(ainfo.arch, "abi-smoke-syn") == 0, "DSO abi_engine_info");
+
+    TriPiAbiGenParams agp;
+    CHECK(tripi_abi_gen_params_default_sized(&agp, sizeof(agp)) == 0, "DSO sized gp");
+    agp.max_new = 5;
+    memset(((uint8_t *)&agp) + 52, 0xDD, 4); /* poison LP64 tail padding */
+
+    const int32_t prompt[3] = { 3, 5, 11 };
+    int32_t *ids0 = NULL, *ids1 = NULL, *ids2 = NULL;
+    int n0 = 0, n1 = 0, n2 = 0;
+    TriPiAbiGenStats st0, st1, st2;
+    memset(&st0, 0, sizeof(st0)); st0.struct_size = (uint32_t)sizeof(st0);
+    memset(&st1, 0, sizeof(st1)); st1.struct_size = (uint32_t)sizeof(st1);
+    memset(&st2, 0, sizeof(st2)); st2.struct_size = (uint32_t)sizeof(st2);
+
+    CHECK(tripi_abi_engine_generate_ids(eng, prompt, 3, &agp, NULL, NULL, &ids0, &n0, &st0) == 0,
+          "DSO generate_ids");
+    tripi_abi_engine_reset(eng);
+
+    uint8_t *hdr16 = (uint8_t *)malloc(TRIPI_ABI_GEN_OPTIONS_HEADER_SIZE);
+    CHECK(hdr16 != NULL, "malloc hdr16");
+    CHECK(tripi_abi_gen_options_default_sized((TriPiAbiGenOptions *)hdr16, 16u) == 0, "DSO hdr16 opts");
+    CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 3, &agp, (const TriPiAbiGenOptions *)hdr16,
+                                           NULL, NULL, &ids1, &n1, &st1) == 0,
+          "DSO generate_ids_ex 16B header");
+    free(hdr16);
+    tripi_abi_engine_reset(eng);
+
+    TriPiAbiGenOptions opts64;
+    CHECK(tripi_abi_gen_options_default_sized(&opts64, sizeof(opts64)) == 0, "DSO opts64");
+    CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 3, &agp, &opts64,
+                                           NULL, NULL, &ids2, &n2, &st2) == 0,
+          "DSO generate_ids_ex 64B");
+    CHECK(n0 == 5 && n1 == 5 && n2 == 5 &&
+          memcmp(ids0, ids1, 5 * sizeof(int32_t)) == 0 &&
+          memcmp(ids0, ids2, 5 * sizeof(int32_t)) == 0 &&
+          st0.generated_tokens == 5 && st2.generated_tokens == 5,
+          "DSO generate_ids / generate_ids_ex parity");
+
+    /* Unknown flags rejected through real DSO */
+    opts64.flags = 1ULL << 4;
+    CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 3, &agp, &opts64,
+                                           NULL, NULL, NULL, NULL, NULL) != 0,
+          "DSO unknown flags rejected");
+
+    tripi_abi_free(ids0);
+    tripi_abi_free(ids1);
+    tripi_abi_free(ids2);
+    tripi_abi_engine_destroy(eng);
+    printf("dso_partial_link_test: PASS (resets=%d)\n", ctx.resets);
+    return 0;
+}
+EOF
+    "$CC" -std=gnu11 -O1 -g -Wall -Wextra -Werror "${extra_flags[@]}" \
+        -I"$ROOT/csrc" \
+        "$work/dso_partial_link_test.c" \
+        -L"$stage/usr/local/lib" -Wl,-rpath,'$ORIGIN/../lib' -ltripi_engine \
+        -o "$stage/usr/local/bin/test_dso_partial_link"
+
+    echo "== [$label] running partial-linkage DSO real-engine compatibility test from /tmp"
+    (cd /tmp && env -u LD_LIBRARY_PATH ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+        "$stage/usr/local/bin/test_dso_partial_link")
+
+    # 6. Verify Makefile uninstall removes installed libtripi_engine + headers cleanly
     make -C "$ROOT" uninstall DESTDIR="$stage" PREFIX=/usr/local >/dev/null
     if [ -e "$stage/usr/local/lib/libtripi_engine.so" ] || \
        [ -e "$stage/usr/local/lib/libtripi_engine.so.${SOVERSION}" ] || \
