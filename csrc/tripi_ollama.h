@@ -78,6 +78,11 @@ typedef struct {
     char             recall_budget_mode[16];
     const char      *body_tenant;               /* borrowed from parsed request JSON */
     size_t           body_tenant_len;
+    /* S5 / S1 extensions (append-only, safe to zero-init) */
+    const char        *requested_model;         /* borrowed from parsed request JSON "model" */
+    const TriPiJson   *joptions;                /* borrowed from parsed request JSON "options" */
+    TriPiSchedPriority priority;                /* optional "tripi_priority" (default NORMAL) */
+    uint32_t           queue_timeout_ms;        /* optional "tripi_queue_timeout_ms" (0 = inherit) */
 } TriPiOllamaGenReq;
 
 typedef struct {
@@ -92,6 +97,10 @@ typedef struct {
     char                forced_tool_name[256];
     int                 max_tool_calls;
     int                 retry_after_s;
+    /* S5 extensions (append-only, zero-init falls back to legacy model_info) */
+    char                resolved_model[128];
+    char                resolved_arch[64];
+    int64_t             load_duration_ns;
 } TriPiOllamaSubmitOut;
 
 typedef struct {
@@ -127,6 +136,21 @@ typedef struct {
     void (*on_wire_chunk)(void *user, void *handle, size_t bytes_written);
     void (*on_infer_done)(void *user, void *handle, bool ok, bool cancelled,
                           const TriPiGenStats *st);
+
+    /* Optional S5 multi-model & S1 timeout extensions (append-only; NULL/false in legacy tests). */
+    bool multi_model_mode;
+    bool (*was_timed_out)(void *user, void *handle);
+    int  (*format_tags)(void *user, TriPiJsonBuf *jb);
+    int  (*format_ps)(void *user, TriPiJsonBuf *jb);
+    int  (*format_show)(void *user, const char *req_model_opt, TriPiJsonBuf *jb,
+                        int *err_status, char *err_msg, size_t err_cap);
+    int  (*handle_embed)(void *user, bool legacy_single, const char *body, size_t body_len,
+                         int *out_http_status, TriPiJsonBuf *out_jb);
+    int  (*handle_keep_alive_ping)(void *user, const char *req_model_opt, bool is_chat,
+                                   bool keep_alive_present, int64_t keep_alive_s,
+                                   char *out_model, size_t out_model_cap,
+                                   int64_t *out_load_ns,
+                                   int *err_status, char *err_msg, size_t err_cap);
 } TriPiOllamaBackend;
 
 typedef struct {
