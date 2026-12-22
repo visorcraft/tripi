@@ -561,6 +561,305 @@ void v2_run_attn(V2AttnCtx *ac) {
     else v2_attn_task(0, 1, ac);
 }
 
+typedef struct {
+    const V2AttnCtx *ac;
+    const uint32_t  *pages;
+    uint32_t         n_pages;
+    uint32_t         full_toks;
+    uint32_t         tail_beg;
+    uint32_t         total_kv;
+    int              G;
+    int              splits;
+} V2AttnM1PagedCtx;
+
+static inline uint32_t v2_paged_kpos(const V2AttnM1PagedCtx *pc, uint32_t idx) {
+    if (idx < pc->full_toks) {
+        return pc->pages[idx >> 4] * 16u + (idx & 15u);
+    }
+    return pc->tail_beg + (idx - pc->full_toks);
+}
+
+static void v2_attn_m1_paged_gqa_task(int tid, int nt, void *p) {
+    const V2AttnM1PagedCtx *pc = (const V2AttnM1PagedCtx *)p;
+    const V2AttnCtx *c = pc->ac;
+    const int NH = c->NH, NKV = c->NKV, HD = c->HD, gqa = NH / NKV;
+    const int G = pc->G, splits = pc->splits;
+    const uint32_t total_kv = pc->total_kv;
+    const int kv_type = c->kv_type;
+    const size_t kv_hb = v2_kv_head_bytes(HD, kv_type);
+    const size_t kv_rb = (size_t)NKV * kv_hb;
+    const uint8_t *k_base = (const uint8_t *)c->k_cache;
+    const uint8_t *v_base = (const uint8_t *)c->v_cache;
+    const float scale = c->scale;
+    const int n_groups = NH / G;
+    const int total_jobs = n_groups * splits;
+    const float32x4_t vzero = vdupq_n_f32(0.0f);
+    const float32x4_t vneg_lim = vdupq_n_f32(-1e29f);
+    float scores[8][V2_F22_TILE] __attribute__((aligned(64)));
+
+    for (int job = tid; job < total_jobs; job += nt) {
+        const int grp = job / splits;
+        const int sp  = job % splits;
+        const int h0  = grp * G;
+        const int kvh = h0 / gqa;
+        const uint32_t kv_lo = (uint32_t)(((uint64_t)total_kv * (uint64_t)sp) / (uint64_t)splits);
+        const uint32_t kv_hi = (uint32_t)(((uint64_t)total_kv * (uint64_t)(sp + 1)) / (uint64_t)splits);
+
+        const float *qs[8];
+        float *os[8];
+        float m_run[8], l_run[8];
+        for (int g = 0; g < G; g++) {
+            int h = h0 + g;
+            qs[g] = c->q_all + (size_t)h * HD;
+            os[g] = (splits == 1) ? (c->out_all + (size_t)h * HD) : (g_v2_fd_o + ((size_t)sp * NH + h) * HD);
+            memset(os[g], 0, (size_t)HD * sizeof(float));
+            m_run[g] = -1e30f;
+            l_run[g] = 0.0f;
+        }
+        if (kv_lo >= kv_hi) {
+            if (splits > 1) {
+                for (int g = 0; g < G; g++) {
+                    g_v2_fd_m[sp * NH + h0 + g] = -1e30f;
+                    g_v2_fd_l[sp * NH + h0 + g] = 0.0f;
+                }
+            }
+            continue;
+        }
+        for (uint32_t kb = kv_lo; kb < kv_hi; kb += (uint32_t)V2_F22_TILE) {
+            const uint32_t ke = (kb + (uint32_t)V2_F22_TILE < kv_hi) ? (kb + (uint32_t)V2_F22_TILE) : kv_hi;
+            const int tlen = (int)(ke - kb);
+            float tmx[8];
+            for (int g = 0; g < G; g++) tmx[g] = -1e30f;
+            for (int i = 0; i < tlen; i++) {
+                const uint32_t kpos = v2_paged_kpos(pc, kb + (uint32_t)i);
+                const uint8_t *kh_raw = k_base + (size_t)kpos * kv_rb + (size_t)kvh * kv_hb;
+                float ds[8];
+                if (kv_type == 1) {
+                    if (G == 4)      v2_dot4_f32_q8_0(qs[0], qs[1], qs[2], qs[3], kh_raw, HD, ds);
+                    else if (G == 2) v2_dot2_f32_q8_0(qs[0], qs[1], kh_raw, HD, ds);
+                    else             v2_dot8_f32_q8_0(qs, kh_raw, HD, ds);
+                } else {
+                    v2_dotG_f32_f16(qs, G, (const __fp16 *)kh_raw, HD, ds);
+                }
+                for (int g = 0; g < G; g++) {
+                    float s = ds[g] * scale;
+                    scores[g][i] = s;
+                    if (s > tmx[g]) tmx[g] = s;
+                }
+            }
+            for (int g = 0; g < G; g++) {
+                if (tmx[g] <= -1e29f) continue;
+                const float new_m = (tmx[g] > m_run[g]) ? tmx[g] : m_run[g];
+                if (l_run[g] > 0.0f && new_m > m_run[g]) {
+                    const float alpha = expf(m_run[g] - new_m);
+                    l_run[g] *= alpha;
+                    v2_scale_f32_vec(os[g], alpha, HD);
+                }
+                float32x4_t vmx = vdupq_n_f32(new_m);
+                float32x4_t vsum = vzero;
+                int i = 0;
+                for (; i + 4 <= tlen; i += 4) {
+                    float32x4_t vs = vld1q_f32(scores[g] + i);
+                    uint32x4_t vm = vcgtq_f32(vs, vneg_lim);
+                    float32x4_t e = vbslq_f32(vm, v2_fast_exp_f32x4(vsubq_f32(vs, vmx)), vzero);
+                    vst1q_f32(scores[g] + i, e);
+                    vsum = vaddq_f32(vsum, e);
+                }
+                float tsum = vaddvq_f32(vsum);
+                for (; i < tlen; i++) {
+                    float e = (scores[g][i] > -1e29f) ? expf(scores[g][i] - new_m) : 0.0f;
+                    scores[g][i] = e;
+                    tsum += e;
+                }
+                m_run[g] = new_m;
+                l_run[g] += tsum;
+            }
+            for (int i2 = 0; i2 < tlen; i2++) {
+                float ws[8];
+                int any_active = 0;
+                for (int g = 0; g < G; g++) {
+                    ws[g] = scores[g][i2];
+                    if (ws[g] >= 1e-12f) any_active = 1;
+                }
+                if (!any_active) continue;
+                const uint32_t kpos = v2_paged_kpos(pc, kb + (uint32_t)i2);
+                const uint8_t *vh_raw = v_base + (size_t)kpos * kv_rb + (size_t)kvh * kv_hb;
+                if (kv_type == 1) v2_axpyG_f32_q8_0(os, ws, G, vh_raw, HD);
+                else              v2_axpyG_f32_f16(os, ws, G, (const __fp16 *)vh_raw, HD);
+            }
+        }
+        if (splits == 1) {
+            for (int g = 0; g < G; g++) {
+                const float inv = (l_run[g] > 0.0f) ? (1.0f / l_run[g]) : 0.0f;
+                v2_scale_f32_vec(os[g], inv, HD);
+            }
+        } else {
+            for (int g = 0; g < G; g++) {
+                g_v2_fd_m[sp * NH + h0 + g] = m_run[g];
+                g_v2_fd_l[sp * NH + h0 + g] = l_run[g];
+            }
+        }
+    }
+}
+
+static void v2_attn_m1_paged_single_task(int tid, int nt, void *p) {
+    const V2AttnM1PagedCtx *pc = (const V2AttnM1PagedCtx *)p;
+    const V2AttnCtx *c = pc->ac;
+    const int NH = c->NH, NKV = c->NKV, HD = c->HD, gqa = NH / NKV;
+    const uint32_t total_kv = pc->total_kv;
+    const int kv_type = c->kv_type;
+    const size_t kv_hb = v2_kv_head_bytes(HD, kv_type);
+    const size_t kv_rb = (size_t)NKV * kv_hb;
+    const uint8_t *k_base = (const uint8_t *)c->k_cache;
+    const uint8_t *v_base = (const uint8_t *)c->v_cache;
+    const float scale = c->scale;
+    const float32x4_t vzero = vdupq_n_f32(0.0f);
+    const float32x4_t vneg_lim = vdupq_n_f32(-1e29f);
+    float scores[V2_ATTN_TILE] __attribute__((aligned(64)));
+
+    for (int h = tid; h < NH; h += nt) {
+        const int kvh = h / gqa;
+        const float *qh = c->q_all + (size_t)h * HD;
+        float *oh = c->out_all + (size_t)h * HD;
+        memset(oh, 0, (size_t)HD * sizeof(float));
+        float m_run = -1e30f;
+        float l_run = 0.0f;
+
+        for (uint32_t kb = 0u; kb < total_kv; kb += (uint32_t)V2_ATTN_TILE) {
+            const uint32_t ke = (kb + (uint32_t)V2_ATTN_TILE < total_kv) ? (kb + (uint32_t)V2_ATTN_TILE) : total_kv;
+            const int tlen = (int)(ke - kb);
+            float tmx = -1e30f;
+            for (int i = 0; i < tlen; i++) {
+                const uint32_t kpos = v2_paged_kpos(pc, kb + (uint32_t)i);
+                const uint8_t *kh_raw = k_base + (size_t)kpos * kv_rb + (size_t)kvh * kv_hb;
+                float s = (kv_type == 0)
+                    ? (v2_dot_f32_f16(qh, (const __fp16 *)kh_raw, HD) * scale)
+                    : (v2_dot_f32_q8_0(qh, kh_raw, HD) * scale);
+                scores[i] = s;
+                if (s > tmx) tmx = s;
+            }
+            if (tmx <= -1e29f) continue;
+            const float new_m = (tmx > m_run) ? tmx : m_run;
+            if (l_run > 0.0f && new_m > m_run) {
+                const float alpha = expf(m_run - new_m);
+                l_run *= alpha;
+                v2_scale_f32_vec(oh, alpha, HD);
+            }
+            float32x4_t vmx = vdupq_n_f32(new_m);
+            float32x4_t vsum = vzero;
+            int i = 0;
+            for (; i + 4 <= tlen; i += 4) {
+                float32x4_t vs = vld1q_f32(scores + i);
+                uint32x4_t vm = vcgtq_f32(vs, vneg_lim);
+                float32x4_t e = vbslq_f32(vm, v2_fast_exp_f32x4(vsubq_f32(vs, vmx)), vzero);
+                vst1q_f32(scores + i, e);
+                vsum = vaddq_f32(vsum, e);
+            }
+            float tsum = vaddvq_f32(vsum);
+            for (; i < tlen; i++) {
+                float e = (scores[i] > -1e29f) ? expf(scores[i] - new_m) : 0.0f;
+                scores[i] = e;
+                tsum += e;
+            }
+            m_run = new_m;
+            l_run += tsum;
+
+            for (int i2 = 0; i2 < tlen; i2++) {
+                float w = scores[i2];
+                if (w < 1e-12f) continue;
+                const uint32_t kpos = v2_paged_kpos(pc, kb + (uint32_t)i2);
+                const uint8_t *vh_raw = v_base + (size_t)kpos * kv_rb + (size_t)kvh * kv_hb;
+                if (kv_type == 0) v2_axpy_f32_f16(oh, (const __fp16 *)vh_raw, w, HD);
+                else              v2_axpy_f32_q8_0(oh, vh_raw, w, HD);
+            }
+        }
+        const float inv = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
+        v2_scale_f32_vec(oh, inv, HD);
+    }
+}
+
+int v2_run_attn_m1_paged(
+    const V2AttnCtx *ac,
+    const uint32_t  *selected_full_pages,
+    uint32_t         n_selected_full
+) {
+    if (!ac || !ac->q_all || !ac->k_cache || !ac->v_cache || !ac->out_all) return -1;
+    if (ac->M != 1 || ac->attn_mode != 0) return -1;
+    if (ac->swa_window != 0 || ac->kv_sinks != 0 || ac->kv_ring_cap != 0 || ac->kv_ring_sinks != 0) return -1;
+    if (ac->block_mask != NULL) return -1;
+    if (ac->kv_type != 0 && ac->kv_type != 1) return -1;
+    if (ac->NH <= 0 || ac->NKV <= 0 || (ac->NH % ac->NKV) != 0) return -1;
+    if (ac->HD <= 0 || (ac->HD & 7) != 0) return -1;
+    if (ac->kv_type == 1 && (ac->HD % 32) != 0) return -1;
+    if (ac->pos0 < 0 || !isfinite(ac->scale)) return -1;
+
+    const uint32_t seq_len = (uint32_t)ac->pos0 + 1u;
+    const uint32_t n_full = seq_len / 16u;
+    const uint32_t tail_beg = n_full * 16u;
+    const uint32_t tail_len = seq_len - tail_beg;
+    if (n_selected_full > 0u && !selected_full_pages) return -1;
+    if (n_selected_full > n_full) return -1;
+    for (uint32_t i = 0u; i < n_selected_full; i++) {
+        if (selected_full_pages[i] >= n_full) return -1;
+        if (i > 0u && selected_full_pages[i] <= selected_full_pages[i - 1u]) return -1;
+    }
+    const uint32_t full_toks = n_selected_full * 16u;
+    const uint32_t total_kv = full_toks + tail_len;
+    if (total_kv == 0u) return -1;
+
+    V2AttnM1PagedCtx pc;
+    pc.ac = ac;
+    pc.pages = selected_full_pages;
+    pc.n_pages = n_selected_full;
+    pc.full_toks = full_toks;
+    pc.tail_beg = tail_beg;
+    pc.total_kv = total_kv;
+    pc.G = 1;
+    pc.splits = 1;
+
+    const int gqa = ac->NH / ac->NKV;
+    if (gqa >= 2 && ac->NH <= V2_FD_MAX_NH && ac->HD <= V2_FD_MAX_HD) {
+        const int nt = v2_pool_active_nt();
+        int G = 1, splits = 1;
+        if ((gqa % 8) == 0 && total_kv >= 512u) {
+            G = 8;
+            int ng = ac->NH / 8;
+            splits = (ng < nt) ? ((nt + ng - 1) / ng) : 1;
+            if (splits > V2_FD_MAX_SPLITS) splits = V2_FD_MAX_SPLITS;
+        } else if ((gqa % 4) == 0) {
+            G = 4;
+            int ng = ac->NH / 4;
+            if (ng < nt && total_kv >= 512u) {
+                splits = (nt + ng - 1) / ng;
+                if (splits > V2_FD_MAX_SPLITS) splits = V2_FD_MAX_SPLITS;
+            }
+        } else if ((gqa % 2) == 0) {
+            G = 2;
+            int ng = ac->NH / 2;
+            if (ng < nt && total_kv >= 512u) {
+                splits = (nt + ng - 1) / ng;
+                if (splits > V2_FD_MAX_SPLITS) splits = V2_FD_MAX_SPLITS;
+            }
+        }
+        if (G >= 2 && (ac->NH / G) * splits < nt) {
+            if ((gqa % 2) == 0 && (ac->NH / 2) >= nt) { G = 2; splits = 1; }
+            else { G = 1; splits = 1; }
+        }
+        if (G >= 2 && (splits == 1 || total_kv >= (uint32_t)(splits * 128))) {
+            pc.G = G;
+            pc.splits = splits;
+            if (nt > 1) v2_parallel(v2_attn_m1_paged_gqa_task, &pc);
+            else v2_attn_m1_paged_gqa_task(0, 1, &pc);
+            if (splits > 1) v2_fd_merge_heads(ac->out_all, ac->NH, ac->HD, splits);
+            return 0;
+        }
+    }
+
+    if (v2_pool_active_nt() > 1) v2_parallel(v2_attn_m1_paged_single_task, &pc);
+    else v2_attn_m1_paged_single_task(0, 1, &pc);
+    return 0;
+}
+
 int tripi_v2_attn_f16_run_masked(
     const float *q_all, const uint16_t *k_cache, const uint16_t *v_cache,
     float *out_all, int NH, int NKV, int HD, int M, int pos0,

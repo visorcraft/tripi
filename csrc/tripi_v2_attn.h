@@ -7,6 +7,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "tripi_v2_internal.h"
+
 static inline float32x4_t v2_fast_exp_f32x4(float32x4_t x) {
     x = vmaxq_f32(x, vdupq_n_f32(-88.0f));
     x = vminq_f32(x, vdupq_n_f32(88.0f));
@@ -557,5 +559,17 @@ static inline void v2_scale_f32_vec(float *dst, float s, int n) {
     for (; d + 4 <= n; d += 4) vst1q_f32(dst + d, vmulq_f32(vld1q_f32(dst + d), vs));
     for (; d < n; d++) dst[d] *= s;
 }
+
+/* Wave 7B opt-in paged M=1 CPU decode attention over linear full F16/Q8_0 KV.
+ * Attends strictly over strictly ascending full 16-token pages in
+ * selected_full_pages[0..n_selected_full) plus the unconditionally dense trailing
+ * partial page [(seq_len / 16) * 16 .. seq_len), where seq_len = ac->pos0 + 1.
+ * Never reads padding slots >= seq_len.
+ * Fails closed (returns -1 without modifying out_all) if any precondition fails. */
+int v2_run_attn_m1_paged(
+    const V2AttnCtx *ac,
+    const uint32_t  *selected_full_pages,
+    uint32_t         n_selected_full
+);
 
 #endif /* TRIPI_V2_ATTN_H */

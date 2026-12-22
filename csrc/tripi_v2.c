@@ -14,6 +14,7 @@
 #include "tripi_quant.inc"
 #include "tripi_spec_moe_mask.h"
 #include "tripi_moe_prune.h"
+#include "tripi_kv_page.h"
 
 #include <pthread.h>
 #include <sched.h>
@@ -3960,6 +3961,47 @@ typedef struct {
 
     // General-purpose runtime PEFT/GGUF LoRA adapter (shared V2LoraRuntime)
     V2LoraRuntime    lora;
+
+    // Wave 7B strictly opt-in KV-page scoring M=1 CPU decode shadow/sparse hook (default OFF)
+    struct {
+        int                  mode;                /* 0=off, 1=shadow, 2=sparse */
+        int                  model_eligible;      /* 1 iff homogeneous pure-GQA full-attn model */
+        int                  approx_state;        /* 1 once any sparse attention step ran (forbids exact checkpoint publish) */
+        float                budget;              /* [0.10, 1.00], default 0.20 */
+        int                  stride;              /* scored-layer stride, default 6 */
+        uint32_t             pin_sink;            /* default 4 */
+        uint32_t             pin_recent;          /* default 8 */
+        uint32_t             log_every;           /* shadow log cadence (decode steps), default 64 */
+        int                  n_layers;            /* allocated per-layer table length (= M.spec.nl) */
+        uint32_t             kv_gen;              /* global monotonic generation (never 0) */
+        uint32_t            *layer_gen;           /* [n_layers] per-layer generation tag */
+        int                 *layer_hw;            /* [n_layers] committed KV high-water token count */
+        uint32_t            *layer_cap_pages;     /* [n_layers] allocated page summary capacity */
+        float              **summaries;           /* [n_layers][cap_pages * 2 * NKV * HD] FP32 [kmin|kmax] */
+        TriPiKvPageMeta    **page_meta;           /* [n_layers][cap_pages] */
+        float               *q_pool_buf;          /* [NKV * HD] */
+        float               *scores_buf;          /* [scratch_pages] */
+        uint32_t            *active_pages;        /* [scratch_pages] */
+        uint32_t            *own_pages;           /* [scratch_pages] (shadow cross-layer overlap) */
+        uint32_t             scratch_pages;
+        uint32_t             active_n_pages;
+        uint32_t             active_seq_len;
+        int                  active_scored_layer;
+        uint64_t             score_calls;
+        double               sum_score_us;
+        double               max_score_us;
+        uint64_t             shadow_steps;
+        uint64_t             shadow_evals;
+        double               sum_min_mass;
+        double               sum_p5_mass;
+        double               sum_med_mass;
+        float                worst_min_mass;
+        uint64_t             overlap_evals;
+        double               sum_jaccard;
+        double               sum_recall;
+        float                min_jaccard;
+        uint64_t             sparse_calls;
+    } kv_page;
 } V2Moe;
 
 #define V2_SPEC_MAX_M 64
@@ -4021,6 +4063,486 @@ static _Thread_local struct TriPiV2MoeCtx *g_cur_moe_ctx = &g_default_moe_ctx;
 #define M_TRANS_MIN_PROB_Q15  (g_cur_moe_ctx->trans_min_prob_q15)
 
 void tripi_v2_moe_slot_free_all(void);
+
+#define V2_KV_PAGE_MODE_OFF    0
+#define V2_KV_PAGE_MODE_SHADOW 1
+#define V2_KV_PAGE_MODE_SPARSE 2
+
+static int v2_kv_page_parse_float_env(const char *name, float def_val, float min_val, float max_val, float *out) {
+    const char *s = getenv(name);
+    if (!s || !s[0]) { *out = def_val; return 0; }
+    char *end = NULL;
+    float v = strtof(s, &end);
+    if (end == s || (end && *end != '\0') || !isfinite(v) || v < min_val || v > max_val) {
+        fprintf(stderr, "[kv-page] invalid %s='%s' (expected [%g, %g]); disabling KV-page scoring fail-closed\n",
+                name, s, (double)min_val, (double)max_val);
+        return -1;
+    }
+    *out = v;
+    return 0;
+}
+
+static int v2_kv_page_parse_int_env(const char *name, int def_val, int min_val, int max_val, int *out) {
+    const char *s = getenv(name);
+    if (!s || !s[0]) { *out = def_val; return 0; }
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (end == s || (end && *end != '\0') || v < (long)min_val || v > (long)max_val) {
+        fprintf(stderr, "[kv-page] invalid %s='%s' (expected [%d, %d]); disabling KV-page scoring fail-closed\n",
+                name, s, min_val, max_val);
+        return -1;
+    }
+    *out = (int)v;
+    return 0;
+}
+
+static inline void v2_kv_page_bump_gen(uint32_t *g) {
+    if (++(*g) == 0u) *g = 1u;
+}
+
+static int v2_moe_kv_page_check_model_eligible(void) {
+    if (M.spec.nl <= 0 || M.spec.num_loops > 1 || M.loopres_active) return 0;
+    if (M.spec.NH <= 0 || M.spec.NKV <= 0 || (M.spec.NH % M.spec.NKV) != 0) return 0;
+    if (M.spec.HD <= 0 || (M.spec.HD & 7) != 0) return 0;
+    if (M.kv_ring_cap != 0 || M.kv_window != 0 || M.kv_sinks != 0 || M.swa_ring_cap != 0) return 0;
+    if (M.kv_type != 0 && !(M.kv_type == 1 && (M.spec.HD % 32) == 0)) return 0;
+    for (int l = 0; l < M.spec.nl; l++) {
+        if (M.layers[l].is_conv != 0 || M.layers[l].is_swa != 0) return 0;
+    }
+    return 1;
+}
+
+static void v2_moe_kv_page_log_shadow(const char *tag) {
+    if (M.kv_page.shadow_evals == 0u) return;
+    const double inv_e = 1.0 / (double)M.kv_page.shadow_evals;
+    const double avg_us = (M.kv_page.score_calls > 0u)
+        ? (M.kv_page.sum_score_us / (double)M.kv_page.score_calls) : 0.0;
+    const double avg_jac = (M.kv_page.overlap_evals > 0u)
+        ? (M.kv_page.sum_jaccard / (double)M.kv_page.overlap_evals) : 1.0;
+    const double avg_rec = (M.kv_page.overlap_evals > 0u)
+        ? (M.kv_page.sum_recall / (double)M.kv_page.overlap_evals) : 1.0;
+    fprintf(stderr,
+            "[kv-page-shadow:%s] evals=%llu steps=%llu budget=%.2f stride=%d pins=%u/%u "
+            "mass(worst_min=%.4f avg_min=%.4f avg_p5=%.4f avg_med=%.4f) "
+            "overlap(n=%llu jac_avg=%.4f jac_min=%.4f rec_avg=%.4f) "
+            "score_us(n=%llu avg=%.1f max=%.1f)\n",
+            tag,
+            (unsigned long long)M.kv_page.shadow_evals,
+            (unsigned long long)M.kv_page.shadow_steps,
+            (double)M.kv_page.budget,
+            M.kv_page.stride,
+            M.kv_page.pin_sink,
+            M.kv_page.pin_recent,
+            (double)M.kv_page.worst_min_mass,
+            M.kv_page.sum_min_mass * inv_e,
+            M.kv_page.sum_p5_mass * inv_e,
+            M.kv_page.sum_med_mass * inv_e,
+            (unsigned long long)M.kv_page.overlap_evals,
+            avg_jac,
+            (double)M.kv_page.min_jaccard,
+            avg_rec,
+            (unsigned long long)M.kv_page.score_calls,
+            avg_us,
+            M.kv_page.max_score_us);
+}
+
+static void v2_moe_kv_page_init_from_env(void) {
+    memset(&M.kv_page, 0, sizeof(M.kv_page));
+    M.kv_page.active_scored_layer = -1;
+    M.kv_page.worst_min_mass = 1.0f;
+    M.kv_page.min_jaccard = 1.0f;
+    M.kv_page.kv_gen = 1u;
+
+    const char *ms = getenv("TRIPI_KV_PAGE_MODE");
+    if (!ms || !ms[0] || strcmp(ms, "0") == 0 || strcmp(ms, "off") == 0 ||
+        strcmp(ms, "OFF") == 0 || strcmp(ms, "none") == 0 || strcmp(ms, "false") == 0) {
+        return; /* Default OFF: zero overhead, zero allocations */
+    }
+    int mode = V2_KV_PAGE_MODE_OFF;
+    if (strcmp(ms, "shadow") == 0 || strcmp(ms, "SHADOW") == 0) {
+        mode = V2_KV_PAGE_MODE_SHADOW;
+    } else if (strcmp(ms, "sparse") == 0 || strcmp(ms, "SPARSE") == 0) {
+        mode = V2_KV_PAGE_MODE_SPARSE;
+    } else {
+        fprintf(stderr, "[kv-page] unknown TRIPI_KV_PAGE_MODE='%s' (expected off|shadow|sparse); disabled\n", ms);
+        return;
+    }
+
+    float budget = 0.20f;
+    int stride = 6, pin_sink = 4, pin_recent = 8, log_every = 64;
+    if (v2_kv_page_parse_float_env("TRIPI_KV_PAGE_BUDGET", 0.20f, 0.10f, 1.00f, &budget) != 0 ||
+        v2_kv_page_parse_int_env("TRIPI_KV_PAGE_STRIDE", 6, 1, 128, &stride) != 0 ||
+        v2_kv_page_parse_int_env("TRIPI_KV_PAGE_PIN_SINK", 4, 0, 1024, &pin_sink) != 0 ||
+        v2_kv_page_parse_int_env("TRIPI_KV_PAGE_PIN_RECENT", 8, 0, 1024, &pin_recent) != 0 ||
+        v2_kv_page_parse_int_env("TRIPI_KV_PAGE_LOG_EVERY", 64, 1, 1000000, &log_every) != 0) {
+        return; /* Fail-closed OFF */
+    }
+
+    M.kv_page.mode = mode;
+    M.kv_page.model_eligible = v2_moe_kv_page_check_model_eligible();
+    M.kv_page.budget = budget;
+    M.kv_page.stride = stride;
+    M.kv_page.pin_sink = (uint32_t)pin_sink;
+    M.kv_page.pin_recent = (uint32_t)pin_recent;
+    M.kv_page.log_every = (uint32_t)log_every;
+}
+
+static void v2_moe_kv_page_invalidate_layer(int l) {
+    if (M.kv_page.mode == V2_KV_PAGE_MODE_OFF) return;
+    if (l >= 0 && l < M.kv_page.n_layers) {
+        if (M.kv_page.layer_gen) v2_kv_page_bump_gen(&M.kv_page.layer_gen[l]);
+        if (M.kv_page.layer_hw)  M.kv_page.layer_hw[l] = 0;
+    }
+    M.kv_page.active_scored_layer = -1;
+}
+
+static void v2_moe_kv_page_invalidate_all(void) {
+    if (M.kv_page.mode == V2_KV_PAGE_MODE_OFF) return;
+    v2_kv_page_bump_gen(&M.kv_page.kv_gen);
+    for (int l = 0; l < M.kv_page.n_layers; l++) {
+        if (M.kv_page.layer_gen) v2_kv_page_bump_gen(&M.kv_page.layer_gen[l]);
+        if (M.kv_page.layer_hw)  M.kv_page.layer_hw[l] = 0;
+    }
+    M.kv_page.active_scored_layer = -1;
+    M.kv_page.active_n_pages = 0u;
+    M.kv_page.active_seq_len = 0u;
+}
+
+static void v2_moe_kv_page_reset_state(void) {
+    M.kv_page.approx_state = 0;
+    v2_moe_kv_page_invalidate_all();
+}
+
+static void v2_moe_kv_page_free(void) {
+    if (M.kv_page.mode == V2_KV_PAGE_MODE_SHADOW && M.kv_page.shadow_evals > 0u) {
+        v2_moe_kv_page_log_shadow("final");
+    }
+    if (M.kv_page.summaries) {
+        for (int l = 0; l < M.kv_page.n_layers; l++) free(M.kv_page.summaries[l]);
+        free(M.kv_page.summaries);
+    }
+    if (M.kv_page.page_meta) {
+        for (int l = 0; l < M.kv_page.n_layers; l++) free(M.kv_page.page_meta[l]);
+        free(M.kv_page.page_meta);
+    }
+    free(M.kv_page.layer_gen);
+    free(M.kv_page.layer_hw);
+    free(M.kv_page.layer_cap_pages);
+    free(M.kv_page.q_pool_buf);
+    free(M.kv_page.scores_buf);
+    free(M.kv_page.active_pages);
+    free(M.kv_page.own_pages);
+    memset(&M.kv_page, 0, sizeof(M.kv_page));
+    M.kv_page.active_scored_layer = -1;
+}
+
+/* Internal (non-exported, local under libtripi_v2.map) query for exact prefix
+ * checkpoint publishers: returns 1 when the current MoE context has executed
+ * approximate sparse KV-page attention and must NOT be saved as an exact checkpoint. */
+int v2_moe_kv_page_is_approx(void) {
+    return (M.active && M.kv_page.approx_state != 0) ? 1 : 0;
+}
+
+static int v2_moe_kv_page_ensure_tables(void) {
+    if (M.kv_page.summaries && M.kv_page.page_meta && M.kv_page.layer_gen &&
+        M.kv_page.layer_hw && M.kv_page.layer_cap_pages && M.kv_page.q_pool_buf) {
+        return 0;
+    }
+    const int nl = M.spec.nl;
+    const size_t E = (size_t)M.spec.NKV * (size_t)M.spec.HD;
+    if (nl <= 0 || E == 0u) return -1;
+    uint32_t *lg = (uint32_t *)calloc((size_t)nl, sizeof(uint32_t));
+    int *lhw = (int *)calloc((size_t)nl, sizeof(int));
+    uint32_t *lcap = (uint32_t *)calloc((size_t)nl, sizeof(uint32_t));
+    float **sums = (float **)calloc((size_t)nl, sizeof(float *));
+    TriPiKvPageMeta **metas = (TriPiKvPageMeta **)calloc((size_t)nl, sizeof(TriPiKvPageMeta *));
+    float *qpb = (float *)v2_aligned_alloc(E * sizeof(float));
+    if (!lg || !lhw || !lcap || !sums || !metas || !qpb) {
+        free(lg); free(lhw); free(lcap); free(sums); free(metas); free(qpb);
+        return -1;
+    }
+    for (int l = 0; l < nl; l++) lg[l] = M.kv_page.kv_gen ? M.kv_page.kv_gen : 1u;
+    M.kv_page.layer_gen       = lg;
+    M.kv_page.layer_hw        = lhw;
+    M.kv_page.layer_cap_pages = lcap;
+    M.kv_page.summaries       = sums;
+    M.kv_page.page_meta       = metas;
+    M.kv_page.q_pool_buf      = qpb;
+    M.kv_page.n_layers        = nl;
+    return 0;
+}
+
+static int v2_moe_kv_page_ensure_layer_pages(int l, uint32_t need_pages) {
+    if (v2_moe_kv_page_ensure_tables() != 0) return -1;
+    if (l < 0 || l >= M.kv_page.n_layers) return -1;
+    const uint32_t max_pages = (uint32_t)(M.spec.tmax / (int)TRIPI_KV_PAGE_TOKENS);
+    if (need_pages == 0u) return 0;
+    if (need_pages > max_pages) return -1;
+
+    if (need_pages > M.kv_page.scratch_pages) {
+        uint32_t nc = M.kv_page.scratch_pages ? M.kv_page.scratch_pages : 256u;
+        while (nc < need_pages) {
+            if (nc > max_pages / 2u) { nc = max_pages; break; }
+            nc *= 2u;
+        }
+        if (nc > max_pages) nc = max_pages;
+        float *ns = (float *)v2_aligned_alloc((size_t)nc * sizeof(float));
+        uint32_t *na = (uint32_t *)v2_aligned_alloc((size_t)nc * sizeof(uint32_t));
+        uint32_t *no = (M.kv_page.mode == V2_KV_PAGE_MODE_SHADOW)
+            ? (uint32_t *)v2_aligned_alloc((size_t)nc * sizeof(uint32_t)) : NULL;
+        if (!ns || !na || (M.kv_page.mode == V2_KV_PAGE_MODE_SHADOW && !no)) {
+            free(ns); free(na); free(no);
+            return -1;
+        }
+        if (M.kv_page.active_pages && M.kv_page.active_n_pages > 0u && M.kv_page.active_n_pages <= M.kv_page.scratch_pages) {
+            memcpy(na, M.kv_page.active_pages, (size_t)M.kv_page.active_n_pages * sizeof(uint32_t));
+        }
+        free(M.kv_page.scores_buf);
+        free(M.kv_page.active_pages);
+        free(M.kv_page.own_pages);
+        M.kv_page.scores_buf = ns;
+        M.kv_page.active_pages = na;
+        M.kv_page.own_pages = no;
+        M.kv_page.scratch_pages = nc;
+    }
+
+    if (need_pages > M.kv_page.layer_cap_pages[l]) {
+        uint32_t old_cap = M.kv_page.layer_cap_pages[l];
+        uint32_t nc = old_cap ? old_cap : 256u;
+        while (nc < need_pages) {
+            if (nc > max_pages / 2u) { nc = max_pages; break; }
+            nc *= 2u;
+        }
+        if (nc > max_pages) nc = max_pages;
+        const size_t stride = 2u * (size_t)M.spec.NKV * (size_t)M.spec.HD;
+        if (stride == 0u || (size_t)nc > SIZE_MAX / (stride * sizeof(float))) return -1;
+        float *new_sum = (float *)v2_aligned_alloc((size_t)nc * stride * sizeof(float));
+        TriPiKvPageMeta *new_meta = (TriPiKvPageMeta *)calloc((size_t)nc, sizeof(TriPiKvPageMeta));
+        if (!new_sum || !new_meta) {
+            free(new_sum);
+            free(new_meta);
+            return -1;
+        }
+        if (old_cap > 0u && M.kv_page.summaries[l] && M.kv_page.page_meta[l]) {
+            memcpy(new_sum, M.kv_page.summaries[l], (size_t)old_cap * stride * sizeof(float));
+            memcpy(new_meta, M.kv_page.page_meta[l], (size_t)old_cap * sizeof(TriPiKvPageMeta));
+        }
+        free(M.kv_page.summaries[l]);
+        free(M.kv_page.page_meta[l]);
+        M.kv_page.summaries[l] = new_sum;
+        M.kv_page.page_meta[l] = new_meta;
+        M.kv_page.layer_cap_pages[l] = nc;
+    }
+    return 0;
+}
+
+static void v2_moe_kv_page_note_kv_write(int l, int pos0, int n) {
+    if (M.kv_page.mode == V2_KV_PAGE_MODE_OFF) return;
+    if (l < 0 || pos0 < 0 || n <= 0) return;
+
+    /* Unconditionally clear approximate-state flag when a fresh non-verify sequence starts at pos0 == 0. */
+    if (!M.in_verify && !M.spec_capture && pos0 == 0 && l == 0) {
+        M.kv_page.approx_state = 0;
+    }
+
+    /* Speculative verify writes are uncommitted: invalidate any touched pages without advancing high-water. */
+    if (M.in_verify || M.gdn_spec_active || M.spec_capture) {
+        if (l < M.kv_page.n_layers && M.kv_page.page_meta && M.kv_page.page_meta[l]) {
+            uint32_t first_p = (uint32_t)(pos0 / (int)TRIPI_KV_PAGE_TOKENS);
+            uint32_t cap = M.kv_page.layer_cap_pages[l];
+            for (uint32_t p = first_p; p < cap; p++) {
+                M.kv_page.page_meta[l][p].valid_tokens = 0u;
+                M.kv_page.page_meta[l][p].page_gen = 0u;
+            }
+        }
+        M.kv_page.active_scored_layer = -1;
+        return;
+    }
+
+    if (!M.kv_page.layer_hw || l >= M.kv_page.n_layers) return;
+
+    if (pos0 < M.kv_page.layer_hw[l]) {
+        if (pos0 == 0) {
+            v2_kv_page_bump_gen(&M.kv_page.layer_gen[l]);
+        } else if (M.kv_page.page_meta && M.kv_page.page_meta[l]) {
+            uint32_t first_p = (uint32_t)(pos0 / (int)TRIPI_KV_PAGE_TOKENS);
+            uint32_t cap = M.kv_page.layer_cap_pages[l];
+            for (uint32_t p = first_p; p < cap; p++) {
+                M.kv_page.page_meta[l][p].valid_tokens = 0u;
+                M.kv_page.page_meta[l][p].page_gen = 0u;
+            }
+        }
+        M.kv_page.active_scored_layer = -1;
+    }
+    M.kv_page.layer_hw[l] = pos0 + n;
+}
+
+static int v2_moe_kv_page_sync_and_select(
+    int l, const float *q_m1, uint32_t n_full, int use_own_buf,
+    TriPiKvPageSelectStats *out_stats, double *out_score_us
+) {
+    if (v2_moe_kv_page_ensure_layer_pages(l, n_full) != 0) return -1;
+    uint32_t *out_ids = use_own_buf ? M.kv_page.own_pages : M.kv_page.active_pages;
+    if (!out_ids || M.kv_page.scratch_pages < n_full) return -1;
+    if (M.kv_page.layer_hw && M.kv_page.layer_hw[l] < (int)(n_full * TRIPI_KV_PAGE_TOKENS)) {
+        M.kv_page.layer_hw[l] = (int)(n_full * TRIPI_KV_PAGE_TOKENS);
+    }
+
+    const uint32_t NH = (uint32_t)M.spec.NH;
+    const uint32_t NKV = (uint32_t)M.spec.NKV;
+    const uint32_t HD = (uint32_t)M.spec.HD;
+    const size_t E = (size_t)NKV * (size_t)HD;
+    const size_t stride = 2u * E;
+    const size_t kv_rb = v2_kv_row_bytes(M.spec.NKV, M.spec.HD, M.kv_type);
+    const uint32_t cur_gen = M.kv_page.layer_gen[l];
+    float *sum_base = M.kv_page.summaries[l];
+    TriPiKvPageMeta *meta = M.kv_page.page_meta[l];
+
+    /* Incrementally build summaries ONLY for committed full 16-token pages. */
+    for (uint32_t p = 0u; p < n_full; p++) {
+        if (meta[p].page_gen == cur_gen && meta[p].valid_tokens == TRIPI_KV_PAGE_TOKENS) {
+            continue;
+        }
+        const uint8_t *k_page = M.k_cache[l] + (size_t)p * (size_t)TRIPI_KV_PAGE_TOKENS * kv_rb;
+        float *kmin = sum_base + (size_t)p * stride;
+        float *kmax = kmin + E;
+        int rc = (M.kv_type == 0)
+            ? tripi_kv_page_summarize_f16((const uint16_t *)k_page, TRIPI_KV_PAGE_TOKENS, NKV, HD, kmin, kmax)
+            : tripi_kv_page_summarize_q8_0(k_page, TRIPI_KV_PAGE_TOKENS, NKV, HD, kmin, kmax);
+        if (rc != TRIPI_KV_PAGE_OK) {
+            meta[p].valid_tokens = 0u;
+            meta[p].page_gen = 0u;
+            return -1;
+        }
+        meta[p].valid_tokens = TRIPI_KV_PAGE_TOKENS;
+        meta[p].page_gen = cur_gen;
+    }
+
+    double t0_us = v2_now_ms() * 1000.0;
+    if (tripi_kv_page_pool_query_gqa_m1(q_m1, NH, NKV, HD, M.kv_page.q_pool_buf) != TRIPI_KV_PAGE_OK) return -1;
+    if (tripi_kv_page_score_f32(M.kv_page.q_pool_buf, sum_base, n_full, NKV, HD, M.kv_page.scores_buf) != TRIPI_KV_PAGE_OK) return -1;
+    if (tripi_kv_page_select_full(
+            M.kv_page.scores_buf, n_full, M.kv_page.budget,
+            M.kv_page.pin_sink, M.kv_page.pin_recent,
+            out_ids, M.kv_page.scratch_pages, out_stats) != TRIPI_KV_PAGE_OK) {
+        return -1;
+    }
+    if (out_score_us) *out_score_us = v2_now_ms() * 1000.0 - t0_us;
+    return 0;
+}
+
+static void v2_moe_kv_page_run_attn(
+    int l, int l_w, const TriPiMoeLayer *L, int n, V2AttnCtx *ac, int ss_mode
+) {
+    /* Fail-closed Wave 7B eligibility checks: fall back to dense if ANY guard fails. */
+    if (!M.kv_page.model_eligible || n != 1 || ac->attn_mode != 0 || ss_mode != 0 ||
+        M.in_verify || M.gdn_spec_active || M.spec_capture ||
+        M.ss_has_pos_ids || M.ss_has_gdn_parents || M.ss_lora_active ||
+        M.loopres_active || M.spec.num_loops > 1 ||
+        l < 0 || l >= M.spec.nl || l != l_w ||
+        L->is_conv != 0 || L->is_swa != 0 ||
+        ac->swa_window != 0 || ac->kv_sinks != 0 || ac->kv_ring_cap != 0 || ac->kv_ring_sinks != 0 ||
+        M.kv_ring_cap != 0 || M.kv_window != 0 || M.kv_sinks != 0 ||
+        (ac->kv_type != 0 && ac->kv_type != 1) ||
+        (ac->kv_type == 1 && (ac->HD % 32) != 0) ||
+        ac->pos0 < 0 || ac->pos0 >= M.kv_phys_cap || ac->pos0 >= M.spec.tmax) {
+        v2_run_attn(ac);
+        return;
+    }
+
+    const uint32_t seq_len = (uint32_t)ac->pos0 + 1u;
+    const uint32_t n_full = seq_len / TRIPI_KV_PAGE_TOKENS;
+    if (n_full == 0u) {
+        v2_run_attn(ac);
+        return;
+    }
+
+    const int stride = M.kv_page.stride;
+    const int group_anchor = l - (l % stride);
+    const int is_scored = (l == group_anchor);
+
+    if (M.kv_page.mode == V2_KV_PAGE_MODE_SHADOW) {
+        /* Shadow mode ALWAYS runs unchanged dense attention. */
+        v2_run_attn(ac);
+        if (is_scored) {
+            TriPiKvPageSelectStats st;
+            double sc_us = 0.0;
+            if (v2_moe_kv_page_sync_and_select(l, ac->q_all, n_full, 0, &st, &sc_us) != 0) {
+                M.kv_page.active_scored_layer = -1;
+                return;
+            }
+            M.kv_page.active_scored_layer = l;
+            M.kv_page.active_seq_len = seq_len;
+            M.kv_page.active_n_pages = st.n_selected;
+            M.kv_page.score_calls++;
+            M.kv_page.sum_score_us += sc_us;
+            if (sc_us > M.kv_page.max_score_us) M.kv_page.max_score_us = sc_us;
+        }
+        if (M.kv_page.active_scored_layer == group_anchor && M.kv_page.active_seq_len == seq_len) {
+            TriPiKvPageRetainedMass rm;
+            if (tripi_kv_page_measure_retained_mass(
+                    ac->q_all, ac->k_cache, ac->kv_type, seq_len,
+                    (uint32_t)ac->NH, (uint32_t)ac->NKV, (uint32_t)ac->HD, ac->scale,
+                    M.kv_page.active_pages, M.kv_page.active_n_pages, NULL, &rm) == TRIPI_KV_PAGE_OK) {
+                M.kv_page.shadow_evals++;
+                M.kv_page.sum_min_mass += (double)rm.min_mass;
+                M.kv_page.sum_p5_mass  += (double)rm.p5_mass;
+                M.kv_page.sum_med_mass += (double)rm.median_mass;
+                if (rm.min_mass < M.kv_page.worst_min_mass) M.kv_page.worst_min_mass = rm.min_mass;
+            }
+            if (!is_scored) {
+                TriPiKvPageSelectStats own_st;
+                if (v2_moe_kv_page_sync_and_select(l, ac->q_all, n_full, 1, &own_st, NULL) == 0 &&
+                    M.kv_page.own_pages) {
+                    TriPiKvPageOverlapStats ov;
+                    if (tripi_kv_page_overlap(
+                            M.kv_page.active_pages, M.kv_page.active_n_pages,
+                            M.kv_page.own_pages, own_st.n_selected, &ov) == TRIPI_KV_PAGE_OK) {
+                        M.kv_page.overlap_evals++;
+                        M.kv_page.sum_jaccard += (double)ov.jaccard;
+                        M.kv_page.sum_recall  += (double)ov.recall_a_in_b;
+                        if (ov.jaccard < M.kv_page.min_jaccard) M.kv_page.min_jaccard = ov.jaccard;
+                    }
+                }
+            }
+            if (l == M.spec.nl - 1) {
+                M.kv_page.shadow_steps++;
+                if (M.kv_page.log_every > 0u && (M.kv_page.shadow_steps % M.kv_page.log_every) == 0u) {
+                    v2_moe_kv_page_log_shadow("step");
+                }
+            }
+        }
+        return;
+    }
+
+    /* V2_KV_PAGE_MODE_SPARSE */
+    if (is_scored) {
+        TriPiKvPageSelectStats st;
+        double sc_us = 0.0;
+        if (v2_moe_kv_page_sync_and_select(l, ac->q_all, n_full, 0, &st, &sc_us) != 0) {
+            M.kv_page.active_scored_layer = -1;
+            v2_run_attn(ac);
+            return;
+        }
+        M.kv_page.active_scored_layer = l;
+        M.kv_page.active_seq_len = seq_len;
+        M.kv_page.active_n_pages = st.n_selected;
+        M.kv_page.score_calls++;
+        M.kv_page.sum_score_us += sc_us;
+        if (sc_us > M.kv_page.max_score_us) M.kv_page.max_score_us = sc_us;
+    } else if (M.kv_page.active_scored_layer != group_anchor || M.kv_page.active_seq_len != seq_len) {
+        v2_run_attn(ac);
+        return;
+    }
+
+    if (v2_run_attn_m1_paged(ac, M.kv_page.active_pages, M.kv_page.active_n_pages) != 0) {
+        v2_run_attn(ac);
+        return;
+    }
+    M.kv_page.sparse_calls++;
+    /* Mark context approximate so exact prefix checkpoints NEVER publish sparse state. */
+    M.kv_page.approx_state = 1;
+}
 
 static inline int v2_moe_nl_mem(void) {
     return (M.nl_mem > 0) ? M.nl_mem : M.spec.nl;
@@ -4193,6 +4715,10 @@ static int v2_moe_realloc_kv_caches(int kv_type, int window, int sinks) {
     M.kv_phys_cap = phys_cap;
     M.kv_ring_cap = ring_cap;
     M.kv_ring_sinks = ring_sinks;
+    v2_moe_kv_page_reset_state();
+    if (M.kv_page.mode != V2_KV_PAGE_MODE_OFF) {
+        M.kv_page.model_eligible = v2_moe_kv_page_check_model_eligible();
+    }
     return 0;
 }
 
@@ -4422,6 +4948,7 @@ int tripi_v2_moe_init(const TriPiMoeSpec *spec) {
         M.sm_xm_f     = (float *)v2_aligned_alloc((size_t)V2_SM_MAX_PAIRS * (max_exp_ff / 32) * 4 * sizeof(float));
     }
     M.active = 1;
+    v2_moe_kv_page_init_from_env();
     return 0;
 }
 
@@ -4429,6 +4956,7 @@ void tripi_v2_moe_slot_free_all(void);
 
 void tripi_v2_moe_free(void) {
     if (!M.active) return;
+    v2_moe_kv_page_free();
     tripi_v2_moe_slot_free_all();
     const int nl_mem = v2_moe_nl_mem();
     v2_moe_free_spec_and_snap(nl_mem);
@@ -5439,11 +5967,13 @@ void tripi_v2_moe_reset_kv(void) {
     if (M.loopres_bank_n && M.loopres_num_bank > 0) {
         memset(M.loopres_bank_n, 0, (size_t)M.loopres_num_bank * sizeof(int32_t));
     }
+    v2_moe_kv_page_reset_state();
 }
 
 void tripi_v2_moe_set_kv_f16(int layer, int pos0, int n, const uint16_t *k_f16, const uint16_t *v_f16) {
     if (!M.active || layer < 0 || layer >= v2_moe_nl_mem() || !M.k_cache || !M.v_cache ||
         !M.k_cache[layer] || !M.v_cache[layer] || n <= 0) return;
+    v2_moe_kv_page_invalidate_layer(layer);
     const int NKV = M.spec.NKV, HD = M.spec.HD;
     const size_t kv_dim = (size_t)NKV * HD;
     const int pl = v2_moe_phys_layer(layer);
@@ -8284,7 +8814,12 @@ static void v2_moe_run_layer_attn_ex(int l, int n, int pos0, const int32_t *earl
             ss_mode, (ss_mode == 2) ? M.ss_block_mask : NULL, (ss_mode == 2) ? n : 0,
             M.kv_type, rcap, rsinks
         };
-        v2_run_attn(&ac);
+        if (__builtin_expect(M.kv_page.mode != V2_KV_PAGE_MODE_OFF, 0)) {
+            v2_moe_kv_page_note_kv_write(l, pos0, n);
+            v2_moe_kv_page_run_attn(l, l_w, L, n, &ac, ss_mode);
+        } else {
+            v2_run_attn(&ac);
+        }
         if (s->attn_q_gated == 3 && L->wattn_gate) {
             for (int t = 0; t < n; t++) {
                 const float *gt = M.gdn_z + (size_t)t * NH;
@@ -9505,6 +10040,7 @@ static void v2_rms_npu_task(int tid, int nt, void *p) {
 
 void tripi_v2_moe_import_npu_kv_f32(int layer, int pos0, int n, const float *k_va, const float *v_va) {
     if (!M.active || M.loopres_active || layer < 0 || layer >= M.spec.nl || n <= 0) return;
+    v2_moe_kv_page_invalidate_layer(layer);
     const int NKV = M.spec.NKV, HD = M.spec.HD;
     const size_t kv_dim = (size_t)NKV * HD;
     const size_t elems = (size_t)n * kv_dim;
@@ -10179,6 +10715,9 @@ void tripi_v2_moe_dense_attn_cpu(int layer, int n, int pos0, int attn_npu) {
             const int pk = v2_kv_phys_pos(pos0 + t, rcap, rsinks);
             v2_kv_store_row(M.k_cache[layer], M.v_cache[layer], pk, kt, vt, NKV, HD, M.kv_type);
         }
+        if (__builtin_expect(M.kv_page.mode != V2_KV_PAGE_MODE_OFF, 0)) {
+            v2_moe_kv_page_note_kv_write(layer, pos0, n);
+        }
     }
 }
 
@@ -10846,6 +11385,9 @@ int tripi_v2_moe_cpu_layer_prep_npu_ex(
             if (n >= 16 && P.nt > 1) v2_parallel(v2_moe_rope_kv_task, &rkc);
             else v2_moe_rope_kv_task(0, 1, &rkc);
         }
+        if (__builtin_expect(M.kv_page.mode != V2_KV_PAGE_MODE_OFF, 0)) {
+            v2_moe_kv_page_note_kv_write(layer, pos0, n);
+        }
         const int eff_win = L->is_swa ? s->swa_window : M.kv_window;
         const int eff_sinks = L->is_swa ? 0 : M.kv_sinks;
         const int rcap = v2_moe_layer_rcap(L);
@@ -11288,6 +11830,10 @@ void tripi_v2_moe_set_bounded_kv(int window, int sinks) {
     } else {
         M.kv_window = eff_win;
         M.kv_sinks  = eff_sinks;
+        v2_moe_kv_page_invalidate_all();
+        if (M.kv_page.mode != V2_KV_PAGE_MODE_OFF) {
+            M.kv_page.model_eligible = v2_moe_kv_page_check_model_eligible();
+        }
     }
 }
 
@@ -11362,6 +11908,7 @@ void tripi_v2_moe_snapshot_state(void) {
     M.next_verify_keep_rows = 0;
     M.spec_keep_rows = 0;
     M.spec_exact_replay = 0;
+    v2_moe_kv_page_invalidate_all();
 }
 
 void tripi_v2_moe_restore_state(void) {
@@ -11390,6 +11937,7 @@ void tripi_v2_moe_restore_state(void) {
     M.next_verify_keep_rows = 0;
     M.spec_keep_rows = 0;
     M.spec_exact_replay = 0;
+    v2_moe_kv_page_invalidate_all();
 }
 
 typedef struct {
@@ -11517,6 +12065,7 @@ void tripi_v2_moe_verify_batch(const int32_t *ids, int M_tok, int pos0,
 
 void tripi_v2_moe_commit_spec_state(const int32_t *accepted_ids, int pos0, int n_acc, int M_verified) {
     if (!M.active) return;
+    v2_moe_kv_page_invalidate_all();
     const TriPiMoeSpec *s = &M.spec;
     const int nl_mem = v2_moe_nl_mem();
     if (n_acc >= M_verified) {
@@ -11609,6 +12158,7 @@ void tripi_v2_moe_commit_spec_state(const int32_t *accepted_ids, int pos0, int n
 
 void tripi_v2_moe_commit_spec_path(const int32_t *node_path, int pos0, int path_len) {
     if (!M.active || !node_path || path_len <= 0) return;
+    v2_moe_kv_page_invalidate_all();
     const TriPiMoeSpec *s = &M.spec;
     const int nl_mem = v2_moe_nl_mem();
     const size_t kv_rb = v2_kv_row_bytes(s->NKV, s->HD, M.kv_type);
