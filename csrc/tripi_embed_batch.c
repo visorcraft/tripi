@@ -1235,7 +1235,8 @@ static void *batch_worker_main(void *arg) {
                     j->failed      = true;
                     j->fail_status = slot_st[s];
                     j->fail_detail = slot_dt[s];
-                    snprintf(j->fail_err, sizeof(j->fail_err), "%s", slot_err[s]);
+                    snprintf(j->fail_err, sizeof(j->fail_err), "%.*s",
+                             (int)(sizeof(j->fail_err) - 1u), slot_err[s]);
                 }
             } else {
                 j->completed_items++;

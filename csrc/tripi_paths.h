@@ -160,6 +160,7 @@ static inline void *tripi_dlopen_lib(const char *dir_opt, const char *base_so, i
             dl = dlopen(full, flags);
             if (dl) return dl;
         }
+        return NULL;
     }
     if (tripi_resolve_lib_dir(NULL, dir, sizeof(dir)) != NULL) {
         if (has_so1 && tripi_join_path(full, sizeof(full), dir, so1) == 0) {
