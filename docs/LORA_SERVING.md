@@ -114,3 +114,17 @@ zig cc -target aarch64-linux-gnu -mcpu=cortex_a720 -std=gnu11 -O2 \
     -Wall -Wextra -Werror -Wno-unused-function -I csrc \
     -c csrc/tripi_lora_registry.c -o /tmp/chk_lora_registry.o && rm -f /tmp/chk_lora_registry.o
 ```
+
+---
+
+## 7. Per-Request Memory-Conditioned LoRA Scale Routing (`7ab0dab`)
+
+For single-adapter runtime `--lora` deployments that want full adapter strength when memory context is present and a lighter scale on plain chat requests (for example, `1.0` with memory vs `0.5` plain):
+
+- **CLI flags (both default to `1.0`, finite range `[0.0, 16.0]`):**
+  - `--lora-memory-scale <f>` — applied when memory/recall context is injected (`mongrel_kv_v2_b64`, `mongrel_kv_page_handle`, auto-MKKV binding, or recall injection on OpenAI/Ollama/protocol routes).
+  - `--lora-plain-scale <f>` — applied to plain requests without memory context (and `/infill`).
+- **Optional per-request JSON override:** `"lora_scale": <f>` (finite `[0.0, 16.0]`) on OpenAI and Ollama request bodies. Returns HTTP `400` if invalid, combined with `adapters` / `base+adapter`, or sent to a model without runtime `--lora`.
+- **Health capability fields (`GET /health`):** exposes `"supports_per_request_lora_scale"` (`true` iff the primary model has runtime `--lora`), `"lora_memory_scale"`, and `"lora_plain_scale"`.
+- **Quiescent switching & isolation:** `tripi_scheduler.c` keeps `sched_req_adapters_match()` strict across canonical float32 scales (`+0.0f == -0.0f`), drains active batches before admitting a different scale, and invokes `tripi_engine_set_lora_scale_mult()` only at quiescent boundaries (single-stream launch or `n_active == 0 -> 1`). Backends (`dense`, `moe`, `qwen4`, `gptoss`, `flung`) skip LoRA matmuls completely when `scale_mult == 0.0f` and run the exact unscaled path when `scale_mult == 1.0f`.
+- **Fail-closed hardware caveat:** Models without runtime `--lora` — explicitly including **Gemma-4 (`TNPU0003/TNPU0004` fused Zhouyi V3 NPU graphs)** — reject `--lora-memory-scale` / `--lora-plain-scale` at startup (exit `2`) and per-request `"lora_scale"` with HTTP `400`. Use an offline-merged GGUF or a CPU projection backend when per-request scaling is required.
