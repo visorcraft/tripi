@@ -2619,7 +2619,7 @@ static void test_binary_mkkv_headers_and_body(void) {
         char hdr[256];
         int hl = snprintf(
             hdr, sizeof(hdr),
-            "POST /v1/mkkv/pages HTTP/1.1\r\n"
+            "POST /v1/mongrelkv/pages HTTP/1.1\r\n"
             "Host: 127.0.0.1:8080\r\n"
             "Content-Type: application/octet-stream\r\n"
             "X-TriPi-Mkkv-Handle: mkkv_0123456789abcdef0123456789abcdef\r\n"
@@ -2647,7 +2647,7 @@ static void test_binary_mkkv_headers_and_body(void) {
     /* (b) Duplicate Content-Type / X-TriPi-Mkkv-Handle flagged */
     {
         const char *dup_req =
-            "POST /v1/mkkv/pages HTTP/1.1\r\n"
+            "POST /v1/mongrelkv/pages HTTP/1.1\r\n"
             "Host: 127.0.0.1\r\n"
             "Content-Type: application/octet-stream\r\n"
             "Content-Type: application/json\r\n"
@@ -2668,7 +2668,7 @@ static void test_binary_mkkv_headers_and_body(void) {
         big_h[80] = '\0';
         char req_buf[256];
         snprintf(req_buf, sizeof(req_buf),
-                 "POST /v1/mkkv/pages HTTP/1.1\r\nHost: 127.0.0.1\r\nX-TriPi-Mkkv-Handle: %s\r\nContent-Length: 1\r\n\r\nX",
+                 "POST /v1/mongrelkv/pages HTTP/1.1\r\nHost: 127.0.0.1\r\nX-TriPi-Mkkv-Handle: %s\r\nContent-Length: 1\r\n\r\nX",
                  big_h);
         TriPiHttpParser p;
         size_t cons = 0;
@@ -2680,7 +2680,7 @@ static void test_binary_mkkv_headers_and_body(void) {
     /* (d) Forbidden trailer X-TriPi-Mkkv-Handle rejected */
     {
         const char *bad_tr =
-            "POST /v1/mkkv/pages HTTP/1.1\r\n"
+            "POST /v1/mongrelkv/pages HTTP/1.1\r\n"
             "Host: 127.0.0.1\r\n"
             "Transfer-Encoding: chunked\r\n\r\n"
             "1\r\nX\r\n0\r\n"

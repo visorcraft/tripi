@@ -1,10 +1,14 @@
-# TriPi Release History & Engineering Record (`v1.0.0` - `v1.16.1`)
+# TriPi Release History & Engineering Record (`v1.0.0` - `v1.16.2`)
 
 [TriPi documentation](../README.md) · [Docs Index](README.md)
 
-TriPi `v1.16.1` is the current release of the C11 and Vulkan SPIR-V 5-complex inference engine for CIX P1 (CD8180 Sky1) systems, covering 32 board-verified models (`101` scoreboard targets in [`bench/scoreboard.json`](../bench/scoreboard.json)) across 33 Valhall SPIR-V shaders, dual OpenAI (`/v1/*`, `/v1/responses`) / Anthropic (`/v1/messages`) / Gemini (`/v1beta/models/*`) / Ollama (`/api/*`) / llama-server (`/props`, `/slots`, `/tokenize`, `/detokenize`, `/infill`) HTTP serving, all 5 hardware complexes, the complete **68-task Waves 1–8 inference & serving roadmap**, and **KV-Page Scoring Wave 7A/7B**, backed by **90 portable host verification manifest entries** (`76` Make ASan/UBSan/LSan/TSan targets + `3` Section-9 programs + `1` standalone + `10` dry runs), **12 deterministic fuzz corpora**, **150 Makefile-derived AArch64 `cortex_a720` cross-check TUs**, **22/22 CI gate negative/safety self-tests**, and **CIX P1 live silicon verification (`17/17` GCC 16 `WERROR=1` binaries, `79/79` `strict-test`, `55/55` `sanitize WERROR=1`, live D8, T2, KV-Page Scoring `5.6K`, and Bolt-E4B live R5 pre-capture probe)**.
+TriPi `v1.16.2` is the current release of the C11 and Vulkan SPIR-V 5-complex inference engine for CIX P1 (CD8180 Sky1) systems, covering 32 board-verified models (`101` scoreboard targets in [`bench/scoreboard.json`](../bench/scoreboard.json)) across 33 Valhall SPIR-V shaders, dual OpenAI (`/v1/*`, `/v1/responses`) / Anthropic (`/v1/messages`) / Gemini (`/v1beta/models/*`) / Ollama (`/api/*`) / llama-server (`/props`, `/slots`, `/tokenize`, `/detokenize`, `/infill`) HTTP serving, all 5 hardware complexes, the complete **68-task Waves 1–8 inference & serving roadmap**, and **KV-Page Scoring Wave 7A/7B**, backed by **90 portable host verification manifest entries** (`76` Make ASan/UBSan/LSan/TSan targets + `3` Section-9 programs + `1` standalone + `10` dry runs), **12 deterministic fuzz corpora**, **150 Makefile-derived AArch64 `cortex_a720` cross-check TUs**, **22/22 CI gate negative/safety self-tests**, and **CIX P1 live silicon verification (`17/17` GCC 16 `WERROR=1` binaries, `79/79` `strict-test`, `55/55` `sanitize WERROR=1`, live D8, T2, KV-Page Scoring `5.6K`, and Bolt-E4B live R5 pre-capture probe)**.
 
 ---
+
+## Shipped in `v1.16.2`
+
+- **Canonical `MongrelKV` page endpoint (`/v1/mongrelkv/pages`):** Renamed `POST /v1/mkkv/pages` and `DELETE /v1/mkkv/pages/*` to `/v1/mongrelkv/pages` across server routing, metrics normalization, tests, and docs.
 
 ## Shipped in `v1.16.1`
 

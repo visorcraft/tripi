@@ -2,6 +2,14 @@
 
 All notable changes to TriPi are documented in this file.
 
+## v1.16.2
+
+### Changed
+- **Renamed `/v1/mkkv/pages` to `/v1/mongrelkv/pages`:**
+  - Updated HTTP route registration, model-scoped delete path parser, Prometheus route normalization, host unit tests, probe script, and serving documentation to use `/v1/mongrelkv/pages` and `/v1/mongrelkv/pages/{id}` canonically.
+
+---
+
 ## v1.16.1
 
 ### Added

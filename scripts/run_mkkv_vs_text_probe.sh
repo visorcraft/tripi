@@ -1166,7 +1166,7 @@ try:
         # Upload once and measure residency amortization
         b64_blob = base64.b64encode(blob).decode("ascii")
         up_status, up_doc, upload_ms = http_json(
-            f"{base_url}/v1/mkkv/pages",
+            f"{base_url}/v1/mongrelkv/pages",
             method="POST",
             payload={"mongrel_kv_v2_b64": b64_blob},
         )
@@ -1306,7 +1306,7 @@ try:
 
         # Clean up handle after cell
         try:
-            http_json(f"{base_url}/v1/mkkv/pages/{page_handle}", method="DELETE")
+            http_json(f"{base_url}/v1/mongrelkv/pages/{page_handle}", method="DELETE")
         except Exception:
             pass
 

@@ -38,7 +38,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 SERVER_NAME = "tripi-recall"
-SERVER_VERSION = "1.16.1"
+SERVER_VERSION = "1.16.2"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 
 _TENANT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")

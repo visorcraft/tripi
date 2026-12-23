@@ -279,7 +279,7 @@ static const char *const kCanonicalRoutes[] = {
     "/v1/recall/compress",
     "/v1/recall/range",
     "/v1/recall/reindex",
-    "/v1/mkkv/pages",
+    "/v1/mongrelkv/pages",
     "/v1/memory/session",
     "/v1/files",
     "/v1/batches",
@@ -356,8 +356,8 @@ void tripi_metrics_normalize_route(const char *raw_path, char *out, size_t out_c
         copy_bounded(out, out_cap, "/v1/models/{id}");
         return;
     }
-    if (has_prefix_n(raw_path, plen, "/v1/mkkv/pages/") && plen > strlen("/v1/mkkv/pages/")) {
-        copy_bounded(out, out_cap, "/v1/mkkv/pages/{id}");
+    if (has_prefix_n(raw_path, plen, "/v1/mongrelkv/pages/") && plen > strlen("/v1/mongrelkv/pages/")) {
+        copy_bounded(out, out_cap, "/v1/mongrelkv/pages/{id}");
         return;
     }
     if (has_prefix_n(raw_path, plen, "/v1beta/models/") && plen > strlen("/v1beta/models/")) {

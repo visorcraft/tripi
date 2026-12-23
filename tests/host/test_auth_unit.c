@@ -734,7 +734,7 @@ static void test_access_policy_matrix(void) {
     CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r_chat, NULL, &p, &dec), 0);
     CHECK_STREQ(p.tenant_id, "t-inf");
 
-    TriPiHttpReq r_mkkv = make_req("POST", "/v1/mkkv/pages", NULL, "tok-infer-only", NULL);
+    TriPiHttpReq r_mkkv = make_req("POST", "/v1/mongrelkv/pages", NULL, "tok-infer-only", NULL);
     CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r_mkkv, NULL, &p, &dec), 0);
     CHECK_STREQ(p.tenant_id, "t-inf");
 

@@ -2,7 +2,7 @@
 
 [TriPi Documentation](../README.md)
 
-Complete guide index for **TriPi** (`v1.16.1`), a C11 and Vulkan SPIR-V 5-complex inference engine for **CIX P1 (Sky1 / CD8180)** systems.
+Complete guide index for **TriPi** (`v1.16.2`), a C11 and Vulkan SPIR-V 5-complex inference engine for **CIX P1 (Sky1 / CD8180)** systems.
 
 ## Getting Started, Packaging & Hardware Setup
 
@@ -74,7 +74,7 @@ Complete guide index for **TriPi** (`v1.16.1`), a C11 and Vulkan SPIR-V 5-comple
 | [Python Binding & Wheel Packaging](PYTHON.md) | Zero-dependency `ctypes` binding (`bindings/python`), `make wheel` PEP 427 packaging, `libtripi_engine.so.1` discovery, ABI negotiation, and C-parity layout verification (D1). |
 | [CI, Testing & CIX P1 Hardware Gate](CI_AND_TESTING.md) | 90-entry portable host manifest (`make ci-host`), 12 fuzz corpora, 150-TU AArch64 cross-check (`make ci-crosscheck`), 33 SPIR-V shaders, CI gate self-tests (`make test-ci-gates`), safe board teardown, configuration precedence, and hardware gate record template (A1–A7). |
 | [Benchmarks](BENCHMARKS.md) | Verified 32-model / 101-target CIX P1 scoreboards, paired ABBA/BAAB comparisons, live `--recall-eval`, and `llama.cpp` / LiteRT-LM reference comparisons. |
-| [Release History & Roadmap](ROADMAP.md) | Complete `v1.0.0`–`v1.16.1` engineering record, delivered Waves 1–8 & KV-Page Scoring Wave 7A/7B summary, and hardware qualification gates. |
+| [Release History & Roadmap](ROADMAP.md) | Complete `v1.0.0`–`v1.16.2` engineering record, delivered Waves 1–8 & KV-Page Scoring Wave 7A/7B summary, and hardware qualification gates. |
 | [Changelog](../CHANGELOG.md) | Version-by-version release notes and Unreleased Waves 1–8 / KV-Page Scoring summary. |
 | [Contributing](../CONTRIBUTING.md) · [Agent Guide](../AGENTS.md) · [Security](../SECURITY.md) | Contributor standards, 90-entry portable host manifest, CIX P1 hardware gate, ABI invariants, and security/hardware safety policy. |
 

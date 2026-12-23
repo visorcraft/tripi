@@ -8487,8 +8487,8 @@ static int server_init_router(ServerState *srv) {
     if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/recall/compress",    false, TRIPI_HTTP_ROUTE_INFERENCE,                          route_recall_compress,        srv) != 0) return -1;
     if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/recall/range",       false, TRIPI_HTTP_ROUTE_INFERENCE,                          route_recall_range,           srv) != 0) return -1;
     if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/recall/reindex",     false, TRIPI_HTTP_ROUTE_INFERENCE,                          route_recall_reindex,         srv) != 0) return -1;
-    if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/mkkv/pages",         false, TRIPI_HTTP_ROUTE_INFERENCE,                          route_mkkv_page_put,          srv) != 0) return -1;
-    if (tripi_http_router_add_conn(&srv->router, "DELETE", "/v1/mkkv/pages/",      true,  TRIPI_HTTP_ROUTE_INFERENCE,                          route_mkkv_page_delete,       srv) != 0) return -1;
+    if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/mongrelkv/pages",         false, TRIPI_HTTP_ROUTE_INFERENCE,                          route_mkkv_page_put,          srv) != 0) return -1;
+    if (tripi_http_router_add_conn(&srv->router, "DELETE", "/v1/mongrelkv/pages/",      true,  TRIPI_HTTP_ROUTE_INFERENCE,                          route_mkkv_page_delete,       srv) != 0) return -1;
     if (tripi_http_router_add_conn(&srv->router, "DELETE", "/v1/memory/session",   false, TRIPI_HTTP_ROUTE_NONE,                               route_memory_session_delete,  srv) != 0) return -1;
 
     /* P4 llama-server convenience & FIM endpoints (/props, /slots, /tokenize, /detokenize, /infill) */
@@ -10186,7 +10186,7 @@ int main(int argc, char **argv) {
             "/v1/images/generations", "/v1/detect",
             "/v1/recall/ingest", "/v1/recall/query", "/v1/recall/compress",
             "/v1/recall/range", "/v1/recall/reindex",
-            "/v1/mkkv/pages", "/v1/mkkv/pages/*",
+            "/v1/mongrelkv/pages", "/v1/mongrelkv/pages/*",
             "/v1/memory/session",
             "/v1/admin/drain", "/v1/admin/resume", "/v1/admin/models/*",
             "/api/version", "/api/tags", "/api/ps", "/api/show",

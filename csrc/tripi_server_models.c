@@ -1549,7 +1549,7 @@ int tripi_server_models_parse_mkkv_delete_target(
     char *out_model, size_t model_cap,
     char *err_buf, size_t err_cap
 ) {
-    static const char k_prefix[] = "/v1/mkkv/pages/";
+    static const char k_prefix[] = "/v1/mongrelkv/pages/";
     if (err_buf && err_cap > 0u) err_buf[0] = '\0';
     if (out_handle && handle_cap > 0u) out_handle[0] = '\0';
     if (out_model && model_cap > 0u) out_model[0] = '\0';
@@ -1574,7 +1574,7 @@ int tripi_server_models_parse_mkkv_delete_target(
     memcpy(rest_buf, rest, rest_len);
     rest_buf[rest_len] = '\0';
 
-    /* Optional path-scoped selector: /v1/mkkv/pages/{model}/{handle}
+    /* Optional path-scoped selector: /v1/mongrelkv/pages/{model}/{handle}
      * Safe because MKKV handles strictly match [A-Za-z0-9._:-] and never contain '/'. */
     char path_model[TRIPI_CATALOG_ID_MAX_LEN + 1u];
     path_model[0] = '\0';

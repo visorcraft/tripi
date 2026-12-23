@@ -285,7 +285,7 @@ bash scripts/run_mkkv_vs_text_probe.sh \
 Automatic routing is strictly additive and can be rolled back immediately with zero data migration:
 
 - **Disable active routing:** Remove `--mkkv-auto-route` or set `TRIPI_MKKV_AUTO_ROUTE=off` (or switch to `--mkkv-auto-route-shadow` to keep collecting shadow diagnostics without affecting serving latency).
-- **Manual MKKV API remains intact:** Explicit `POST /v1/mkkv/pages`, `DELETE /v1/mkkv/pages/{handle}`, `mongrel_kv_page_handle`, and inline `mongrel_kv_v2_b64` continue to work identically regardless of R5/R6 state, and explicit manual handles always take precedence over automatic routing.
+- **Manual MKKV API remains intact:** Explicit `POST /v1/mongrelkv/pages`, `DELETE /v1/mongrelkv/pages/{handle}`, `mongrel_kv_page_handle`, and inline `mongrel_kv_v2_b64` continue to work identically regardless of R5/R6 state, and explicit manual handles always take precedence over automatic routing.
 
 ## Tenant & Conversation Isolation (R2)
 
@@ -307,7 +307,7 @@ Automatic routing is strictly additive and can be rolled back immediately with z
 
 ## Trusted MKKV Provenance (R4) & Cross-Process Prefix Index (R7)
 
-- **R4 Trusted Provenance (`csrc/tripi_mkkv_cache.{h,c}`):** Extends `POST /v1/mkkv/pages` with immutable `doc_id` and `compatible_prefix_sha256` metadata bound to model, tokenizer, adapter, template, tenant, revision, prefix digest, and position policy. Only server-captured provenance qualifies for R6 automatic lookup; client-supplied digests remain manual-only and are rejected for auto-route (`make test-mkkv-unit` ASan+TSan).
+- **R4 Trusted Provenance (`csrc/tripi_mkkv_cache.{h,c}`):** Extends `POST /v1/mongrelkv/pages` with immutable `doc_id` and `compatible_prefix_sha256` metadata bound to model, tokenizer, adapter, template, tenant, revision, prefix digest, and position policy. Only server-captured provenance qualifies for R6 automatic lookup; client-supplied digests remain manual-only and are rejected for auto-route (`make test-mkkv-unit` ASan+TSan).
 - **R7 Cross-Process Prefix Index (`--prefix-index-dir`, `csrc/tripi_prefix_index.{h,c}`):** Coordinates restartable, self-contained `.tpx2` checkpoints (`384`-byte checksummed header + exact token sequence + SHA-256 payload) over full E2 v2 context identity across processes using `flock` reader leases, atomic rename publication, orphan `.tmp.*` sweeping, and bounded quotas (`256` entries / `2 GiB` default), falling back cleanly to ordinary recompute on miss or corruption (`make test-prefix-index-unit` ASan+TSan+multi-process `fork()`).
 
 ## Recall Vector Migration (V5) & KV-Page Scoring Wave 7A/7B Experiment
@@ -321,6 +321,6 @@ Automatic routing is strictly additive and can be rolled back immediately with z
 | :--- | :--- | :--- | :--- |
 | **R2 Scoped Recall** | Server-derived `(tenant_id, conv_id)` partition; `ep::` reserved; zero shared PLD | Scoped document delete / tombstones | Disable `--recall-auto` / `--recall-dir` |
 | **R3 Episodic Archive** | Private `ep::` partition; zero drafts / cancelled turns / hidden reasoning | `DELETE /v1/memory/session` (immediate logical) + compaction (physical) | Omit `--episodic-archive` (default OFF) |
-| **R4 / R6 MKKV Pages** | Tenant-scoped immutable pages; R6 requires server provenance + `FULL_0_23@0` | `DELETE /v1/mkkv/pages/{handle}` / cache drain | Set `TRIPI_MKKV_AUTO_ROUTE=off` (default) |
+| **R4 / R6 MKKV Pages** | Tenant-scoped immutable pages; R6 requires server provenance + `FULL_0_23@0` | `DELETE /v1/mongrelkv/pages/{handle}` / cache drain | Set `TRIPI_MKKV_AUTO_ROUTE=off` (default) |
 | **R7 Prefix Index** | Full E2 v2 context + tenant/adapter/template identity + exact token check | Quota eviction respecting `flock` leases | Omit `--prefix-index-dir` (uses recompute) |
 | **KV-Page Scoring Wave 7A/7B** | In-RAM decode visibility only (`M=1` linear `F16`/`Q8_0`); zero cross-request sharing | Ephemeral per-sequence page summaries | Set `TRIPI_KV_PAGE_MODE=off` (default) |

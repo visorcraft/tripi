@@ -264,7 +264,7 @@ hardware_gate_record:
   date_utc: "<YYYY-MM-DDTHH:MM:SSZ or PENDING>"
   git_commit: "<full 40-char SHA>"
   git_dirty: false
-  version: "1.16.1"
+  version: "1.16.2"
   board_profile: "CIX P1 (Sky1 / CD8180), 32 GB RAM"
   software_stack:
     kernel: "<uname -srm>"

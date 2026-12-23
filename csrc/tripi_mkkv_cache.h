@@ -172,7 +172,7 @@ int tripi_mkkv_put_meta_set_server_verified(TriPiMkkvPutMeta *meta,
 void tripi_mkkv_ctx_compat_bind_parsed(TriPiMkkvCtxCompatInput *ctx_in,
                                        const TriPiMkkvParsed *parsed);
 
-/* ---- JSON metadata parser / serializer helpers for POST /v1/mkkv/pages ---- */
+/* ---- JSON metadata parser / serializer helpers for POST /v1/mongrelkv/pages ---- */
 
 /* Parse optional client metadata (doc_id, doc_rev, compatible_prefix_sha256) from raw JSON
  * request body without external JSON library linkage. Strictly rejects malformed JSON,

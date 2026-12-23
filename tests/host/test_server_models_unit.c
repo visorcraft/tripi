@@ -1497,7 +1497,7 @@ static void run_http_delete_extract_probe(const char *raw_http, DeleteExtractCap
     TriPiHttpRouter router;
     tripi_http_router_init(&router, &tp);
     tripi_http_router_set_limits(&router, &limits);
-    (void)tripi_http_router_add_conn(&router, "DELETE", "/v1/mkkv/pages/", true,
+    (void)tripi_http_router_add_conn(&router, "DELETE", "/v1/mongrelkv/pages/", true,
                                      TRIPI_HTTP_ROUTE_NONE, test_mkkv_del_route_cb, out);
     ssize_t wn = write(sv[1], raw_http, strlen(raw_http));
     (void)wn;
@@ -1585,13 +1585,13 @@ static void test_group7_mkkv_isolation_and_bodyless_delete(void) {
     {
         DeleteExtractCapture cap;
         run_http_delete_extract_probe(
-            "DELETE /v1/mkkv/pages/shared-h1?model=g4-a HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            "DELETE /v1/mongrelkv/pages/shared-h1?model=g4-a HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
             &cap);
         CHECK(cap.rc == 0 && strcmp(cap.handle, "shared-h1") == 0 && strcmp(cap.model, "g4-a") == 0,
               "query ?model= extraction failed (rc=%d h='%s' m='%s')", cap.rc, cap.handle, cap.model);
 
         run_http_delete_extract_probe(
-            "DELETE /v1/mkkv/pages/shared-h1 HTTP/1.1\r\nHost: localhost\r\nX-TriPi-Model: g4-b\r\nConnection: close\r\n\r\n",
+            "DELETE /v1/mongrelkv/pages/shared-h1 HTTP/1.1\r\nHost: localhost\r\nX-TriPi-Model: g4-b\r\nConnection: close\r\n\r\n",
             &cap);
         CHECK(cap.rc == 0 && strcmp(cap.handle, "shared-h1") == 0 && strcmp(cap.model, "g4-b") == 0,
               "X-TriPi-Model header extraction failed (rc=%d h='%s' m='%s')", cap.rc, cap.handle, cap.model);
@@ -1599,13 +1599,13 @@ static void test_group7_mkkv_isolation_and_bodyless_delete(void) {
         /* Conflicting ?model= and X-TriPi-Model -> MUST reject (400)! */
         char h[68] = {0}, m[129] = {0};
         CHECK(tripi_server_models_parse_mkkv_delete_target(
-                  "/v1/mkkv/pages/shared-h1", "model=g4-a", "g4-b", NULL, 0u,
+                  "/v1/mongrelkv/pages/shared-h1", "model=g4-a", "g4-b", NULL, 0u,
                   h, sizeof(h), m, sizeof(m), err, sizeof(err)) != 0,
               "conflicting delete model selectors MUST be rejected");
 
-        /* Path /v1/mkkv/pages/{model}/{handle} */
+        /* Path /v1/mongrelkv/pages/{model}/{handle} */
         CHECK(tripi_server_models_parse_mkkv_delete_target(
-                  "/v1/mkkv/pages/g4-a/shared-h1", NULL, NULL, NULL, 0u,
+                  "/v1/mongrelkv/pages/g4-a/shared-h1", NULL, NULL, NULL, 0u,
                   h, sizeof(h), m, sizeof(m), err, sizeof(err)) == 0 &&
               strcmp(h, "shared-h1") == 0 && strcmp(m, "g4-a") == 0,
               "path /{model}/{handle} parsing failed");

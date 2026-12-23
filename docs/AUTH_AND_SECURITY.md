@@ -158,7 +158,7 @@ Route classification runs before body allocation or reading, and blocks path-tra
 | Route Class | Examples | No-Auth Mode | Legacy `--api-key` | Scoped `--auth-config` |
 |---|---|---|---|---|
 | **Public** | `GET`/`HEAD` `/health`, `/ready`; valid `OPTIONS` preflight | Allow (`200`/`204`) | Allow (`200`/`204`) | Allow (`200`/`204`) |
-| **Inference** | `/v1/chat/completions`, `/v1/completions`, `/v1/models*`, `/v1/mkkv/pages*`, `/api/chat`, `/api/generate`, `/api/tags`, `/api/ps`, `/api/show`, unknown routes | Allow | `401` if invalid; Allow if valid | `401` if missing/invalid; `403` without `inference` scope; Allow with `inference` |
+| **Inference** | `/v1/chat/completions`, `/v1/completions`, `/v1/models*`, `/v1/mongrelkv/pages*`, `/api/chat`, `/api/generate`, `/api/tags`, `/api/ps`, `/api/show`, unknown routes | Allow | `401` if invalid; Allow if valid | `401` if missing/invalid; `403` without `inference` scope; Allow with `inference` |
 | **Metrics** | `/metrics`, `/metrics/prometheus` | Allow | `401` if invalid; Allow if valid | `401` if missing/invalid; `403` without `metrics` scope; Allow with `metrics` |
 | **Admin & Model Mutation** | `/v1/admin/*`, `/api/create`, `/api/copy`, `/api/delete`, `/api/pull`, `/api/push`, `/api/blobs/*` | **`503`** (disabled) | `401` if invalid; **`403`** if valid (**no implicit elevation!**) | `401` if missing/invalid; **`403`** without `admin` scope; **`503`** if `admin_enabled=false`; Allow only if `admin` scope + `admin_enabled=true` |
 | **Shared Recall & Tool Archives** | `/v1/recall/{ingest,query,compress,range,reindex}` (incl. MCP) | Allow | `401` if invalid; Allow if valid | `401` if missing/invalid; **`403`** until R2 tenant isolation lands |
@@ -223,7 +223,7 @@ In scoped mode, all API keys sharing a `tenant_id` share **one** thread-safe `Au
 
 ## 8. Scoped-Mode Recall & Tool-Archive Isolation (Until R2)
 
-TriPi's tenant-scoped MKKV page cache (`/v1/mkkv/pages*`), prefix cache keys, and conversation boundaries remain enforced in scoped mode. However, the shared MongrelDB recall store and `ToolOutputArchive` lack multi-tenant isolation until Roadmap task **R2** lands.
+TriPi's tenant-scoped MKKV page cache (`/v1/mongrelkv/pages*`), prefix cache keys, and conversation boundaries remain enforced in scoped mode. However, the shared MongrelDB recall store and `ToolOutputArchive` lack multi-tenant isolation until Roadmap task **R2** lands.
 
 Accordingly, in `--auth-config` scoped mode:
 

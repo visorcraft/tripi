@@ -1286,7 +1286,7 @@ static void test_mkkv_json_meta_helpers(void) {
     char pre[65];
     assert(tripi_mkkv_compute_token_prefix_sha256(toks, 3, pre) == 0);
 
-    /* 1. Valid POST /v1/mkkv/pages body with optional doc_id, doc_rev, compatible_prefix_sha256 */
+    /* 1. Valid POST /v1/mongrelkv/pages body with optional doc_id, doc_rev, compatible_prefix_sha256 */
     char body[1024];
     snprintf(body, sizeof(body),
              "{"

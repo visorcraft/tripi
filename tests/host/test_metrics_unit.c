@@ -1105,7 +1105,7 @@ static void test_bounded_cardinality_and_hygiene(void) {
     /* 2. Feed 100+ raw/secret/dynamic URLs AND >32 canonical routes */
     const char *dirty_urls[] = {
         "/v1/models/secret-model-42?api_key=sk-leaktest999999",
-        "/v1/mkkv/pages/handle-tenant-alpha-777?token=bearer_secret_xyz",
+        "/v1/mongrelkv/pages/handle-tenant-alpha-777?token=bearer_secret_xyz",
         "/v1/admin/models/private-model/reload?password=hunter2",
         "/v1/admin/models/private-model/unload#frag_secret",
         "/v1beta/models/gemini-custom-99:generateContent?key=AIzaSecret123",
@@ -1126,7 +1126,7 @@ static void test_bounded_cardinality_and_hygiene(void) {
         "/v1/messages", "/v1/messages/count_tokens", "/v1/embeddings", "/v1/rerank",
         "/v1/images/generations", "/v1/images/edits", "/v1/images/variations", "/v1/detect",
         "/v1/recall/ingest", "/v1/recall/query", "/v1/recall/compress", "/v1/recall/range",
-        "/v1/recall/reindex", "/v1/mkkv/pages", "/v1/mkkv/pages/p1", "/v1/memory/session",
+        "/v1/recall/reindex", "/v1/mongrelkv/pages", "/v1/mongrelkv/pages/p1", "/v1/memory/session",
         "/v1/files", "/v1/batches", "/v1/admin/drain", "/v1/admin/resume",
         "/api/version", "/api/tags", "/api/ps", "/api/show"
     };

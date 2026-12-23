@@ -29,7 +29,7 @@
  *   5. Non-forcing configured-vs-loaded snapshots (/v1/models, /v1/models/{id},
  *      /api/tags, /api/ps, /api/show, /health, /metrics) NEVER trigger lazy
  *      loads and NEVER borrow pointers into TriPiModelRuntime.
- *   6. Bodyless MKKV handle deletion (DELETE /v1/mkkv/pages/{id}) resolves an
+ *   6. Bodyless MKKV handle deletion (DELETE /v1/mongrelkv/pages/{id}) resolves an
  *      explicit model (?model=, X-TriPi-Model header, path /{model}/{id},
  *      optional body, or sole compatible default) and NEVER searches other
  *      models for a missing handle.
@@ -383,10 +383,10 @@ size_t tripi_server_models_pending_detached_ops(TriPiServerModels *sm);
 
 /* Parse target handle and optional explicit model selector from path, query (?model=),
  * X-TriPi-Model header, or optional JSON body. Supports:
- *   - /v1/mkkv/pages/{handle} + ?model=<id>
- *   - /v1/mkkv/pages/{handle} + X-TriPi-Model: <id>
- *   - /v1/mkkv/pages/{model}/{handle}
- *   - /v1/mkkv/pages/{handle} + optional JSON body {"model":"<id>"}
+ *   - /v1/mongrelkv/pages/{handle} + ?model=<id>
+ *   - /v1/mongrelkv/pages/{handle} + X-TriPi-Model: <id>
+ *   - /v1/mongrelkv/pages/{model}/{handle}
+ *   - /v1/mongrelkv/pages/{handle} + optional JSON body {"model":"<id>"}
  * Rejects malformed, duplicate, or conflicting selectors with -1 (HTTP 400). */
 int tripi_server_models_parse_mkkv_delete_target(
     const char *path,
@@ -399,7 +399,7 @@ int tripi_server_models_parse_mkkv_delete_target(
     char *err_buf, size_t err_cap
 );
 
-/* Extract handle and optional explicit model from an HTTP DELETE /v1/mkkv/pages/... request. */
+/* Extract handle and optional explicit model from an HTTP DELETE /v1/mongrelkv/pages/... request. */
 int tripi_server_models_extract_http_mkkv_delete(
     const TriPiHttpConn *conn,
     const TriPiHttpReq *req,
