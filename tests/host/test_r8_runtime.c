@@ -365,10 +365,22 @@ static void test_vk_common_error_propagation(void) {
     TriPiVkError err;
     TriPiVkContext *ctx = NULL;
 
-    /* 1. Default without Vulkan SDK on host propagates TRIPI_VK_ERR_NO_VULKAN cleanly (no abort) */
+    /* 1. Default without Vulkan SDK propagates TRIPI_VK_ERR_NO_VULKAN; on a live Vulkan host
+     *    it cleanly creates & destroys a native context (or returns a clean error without abort). */
     TriPiVkStatus st = tripi_vk_ctx_create(NULL, &ctx, &err);
+#if defined(TRIPI_HAS_VULKAN) || (defined(__has_include) && __has_include(<vulkan/vulkan.h>))
+    if (st == TRIPI_VK_OK) {
+        assert(ctx != NULL);
+        tripi_vk_ctx_destroy(ctx);
+        ctx = NULL;
+    } else {
+        assert(ctx == NULL && err.code == st);
+    }
+    assert(strcmp(tripi_vk_status_str(TRIPI_VK_ERR_NO_VULKAN), "NO_VULKAN") == 0);
+#else
     assert(st == TRIPI_VK_ERR_NO_VULKAN && ctx == NULL && err.code == TRIPI_VK_ERR_NO_VULKAN);
     assert(strcmp(tripi_vk_status_str(st), "NO_VULKAN") == 0);
+#endif
 
     /* 2. Device-not-found error propagation */
     MockVkState ms = { .fail_init = true };
