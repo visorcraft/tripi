@@ -1073,10 +1073,11 @@ static inline float lora_dot_f32(const float *a, const float *b, int n) {
     return sum;
 }
 
-void tripi_lora_apply_f32(const TriPiLoraMatrix *lm, const float *x, int n,
-                          float *dst, int dst_stride, int dst_col_off,
-                          float *mid_scratch) {
+void tripi_lora_apply_f32_scaled(const TriPiLoraMatrix *lm, const float *x, int n,
+                                 float *dst, int dst_stride, int dst_col_off,
+                                 float scale_mult, float *mid_scratch) {
     if (!lm || lm->rank <= 0 || !lm->a || !lm->b || !x || !dst || n <= 0) return;
+    if (!isfinite(scale_mult) || scale_mult == 0.0f) return;
     if (dst_col_off < 0 || dst_col_off + lm->out_dim > dst_stride) return;
     const int r = lm->rank;
     const int K = lm->in_dim;
@@ -1088,16 +1089,29 @@ void tripi_lora_apply_f32(const TriPiLoraMatrix *lm, const float *x, int n,
     float *mid = mid_scratch ? mid_scratch : ((r <= 128) ? stack_mid : (float *)malloc((size_t)r * sizeof(float)));
     if (!mid) return;
 
+    const bool unscaled = (scale_mult == 1.0f);
     for (int t = 0; t < n; t++) {
         const float *xt = x + (size_t)t * (size_t)K;
         for (int j = 0; j < r; j++) {
             mid[j] = lora_dot_f32(af + (size_t)j * (size_t)K, xt, K);
         }
         float *dt = dst + (size_t)t * (size_t)dst_stride + (size_t)dst_col_off;
-        for (int o = 0; o < N; o++) {
-            dt[o] += lora_dot_f32(bf + (size_t)o * (size_t)r, mid, r);
+        if (unscaled) {
+            for (int o = 0; o < N; o++) {
+                dt[o] += lora_dot_f32(bf + (size_t)o * (size_t)r, mid, r);
+            }
+        } else {
+            for (int o = 0; o < N; o++) {
+                dt[o] += scale_mult * lora_dot_f32(bf + (size_t)o * (size_t)r, mid, r);
+            }
         }
     }
 
     if (!mid_scratch && r > 128) free(mid);
+}
+
+void tripi_lora_apply_f32(const TriPiLoraMatrix *lm, const float *x, int n,
+                          float *dst, int dst_stride, int dst_col_off,
+                          float *mid_scratch) {
+    tripi_lora_apply_f32_scaled(lm, x, n, dst, dst_stride, dst_col_off, 1.0f, mid_scratch);
 }

@@ -2116,6 +2116,7 @@ struct TriPiFlung {
     int             lora_active;
     int             lora_nl;
     int             lora_max_rank;
+    float           lora_scale_mult;
     TriPiLoraLayer *lora_layers;
     float          *lora_mid;
 
@@ -3302,9 +3303,10 @@ int tripi_flung_set_lora(TriPiFlung *f, const TriPiLoraSpec *spec) {
     if (!f) return -1;
     free(f->lora_layers); f->lora_layers = NULL;
     free(f->lora_mid);    f->lora_mid    = NULL;
-    f->lora_active   = 0;
-    f->lora_nl       = 0;
-    f->lora_max_rank = 0;
+    f->lora_active     = 0;
+    f->lora_nl         = 0;
+    f->lora_max_rank   = 0;
+    f->lora_scale_mult = 1.0f;
     if (!spec || spec->nl <= 0 || !spec->layers) return 0;
     if (spec->nl > f->spec.nl) return -1;
 
@@ -3343,9 +3345,17 @@ int tripi_flung_set_lora(TriPiFlung *f, const TriPiLoraSpec *spec) {
         return -1;
     }
     memcpy(f->lora_layers, spec->layers, (size_t)spec->nl * sizeof(TriPiLoraLayer));
-    f->lora_nl       = spec->nl;
-    f->lora_max_rank = max_r;
-    f->lora_active   = 1;
+    f->lora_nl         = spec->nl;
+    f->lora_max_rank   = max_r;
+    f->lora_scale_mult = 1.0f;
+    f->lora_active     = 1;
+    return 0;
+}
+
+int tripi_flung_set_lora_scale(TriPiFlung *f, float scale_mult) {
+    if (!f || !f->lora_active) return -1;
+    if (!isfinite(scale_mult) || scale_mult < 0.0f || scale_mult > 16.0f) return -1;
+    f->lora_scale_mult = scale_mult;
     return 0;
 }
 
@@ -4137,10 +4147,10 @@ int tripi_flung_forward_block(
                              0, 3 * H, 0, H, NULL, f->qkv_buf, 3 * H, 0, 0);
             if (f->lora_active && l < f->lora_nl) {
                 const TriPiLoraLayer *ll = &f->lora_layers[l];
-                tripi_lora_apply_f32(&ll->slot[TRIPI_LORA_QKV], f->u_buf, n, f->qkv_buf, 3 * H, 0,     f->lora_mid);
-                tripi_lora_apply_f32(&ll->slot[TRIPI_LORA_Q],   f->u_buf, n, f->qkv_buf, 3 * H, 0,     f->lora_mid);
-                tripi_lora_apply_f32(&ll->slot[TRIPI_LORA_K],   f->u_buf, n, f->qkv_buf, 3 * H, H,     f->lora_mid);
-                tripi_lora_apply_f32(&ll->slot[TRIPI_LORA_V],   f->u_buf, n, f->qkv_buf, 3 * H, 2 * H, f->lora_mid);
+                tripi_lora_apply_f32_scaled(&ll->slot[TRIPI_LORA_QKV], f->u_buf, n, f->qkv_buf, 3 * H, 0,     f->lora_scale_mult, f->lora_mid);
+                tripi_lora_apply_f32_scaled(&ll->slot[TRIPI_LORA_Q],   f->u_buf, n, f->qkv_buf, 3 * H, 0,     f->lora_scale_mult, f->lora_mid);
+                tripi_lora_apply_f32_scaled(&ll->slot[TRIPI_LORA_K],   f->u_buf, n, f->qkv_buf, 3 * H, H,     f->lora_scale_mult, f->lora_mid);
+                tripi_lora_apply_f32_scaled(&ll->slot[TRIPI_LORA_V],   f->u_buf, n, f->qkv_buf, 3 * H, 2 * H, f->lora_scale_mult, f->lora_mid);
             }
         }
 
@@ -4172,8 +4182,8 @@ int tripi_flung_forward_block(
             flung_gemm_slice(&f->pool, &f->act_q, &lr->attn_output, f->attn_out, H, n,
                              0, H, 0, H, NULL, f->o_buf, H, 0, 0);
             if (f->lora_active && l < f->lora_nl) {
-                tripi_lora_apply_f32(&f->lora_layers[l].slot[TRIPI_LORA_O],
-                                     f->attn_out, n, f->o_buf, H, 0, f->lora_mid);
+                tripi_lora_apply_f32_scaled(&f->lora_layers[l].slot[TRIPI_LORA_O],
+                                            f->attn_out, n, f->o_buf, H, 0, f->lora_scale_mult, f->lora_mid);
             }
         }
 
@@ -4206,17 +4216,17 @@ int tripi_flung_forward_block(
                              0, 2 * FF, 0, H, NULL, f->gu_buf, 2 * FF, 0, 0);
             if (f->lora_active && l < f->lora_nl) {
                 const TriPiLoraLayer *ll = &f->lora_layers[l];
-                tripi_lora_apply_f32(&ll->slot[TRIPI_LORA_FFN_GATE_UP], f->u_buf, n, f->gu_buf, 2 * FF, 0,  f->lora_mid);
-                tripi_lora_apply_f32(&ll->slot[TRIPI_LORA_FFN_GATE],    f->u_buf, n, f->gu_buf, 2 * FF, 0,  f->lora_mid);
-                tripi_lora_apply_f32(&ll->slot[TRIPI_LORA_FFN_UP],      f->u_buf, n, f->gu_buf, 2 * FF, FF, f->lora_mid);
+                tripi_lora_apply_f32_scaled(&ll->slot[TRIPI_LORA_FFN_GATE_UP], f->u_buf, n, f->gu_buf, 2 * FF, 0,  f->lora_scale_mult, f->lora_mid);
+                tripi_lora_apply_f32_scaled(&ll->slot[TRIPI_LORA_FFN_GATE],    f->u_buf, n, f->gu_buf, 2 * FF, 0,  f->lora_scale_mult, f->lora_mid);
+                tripi_lora_apply_f32_scaled(&ll->slot[TRIPI_LORA_FFN_UP],      f->u_buf, n, f->gu_buf, 2 * FF, FF, f->lora_scale_mult, f->lora_mid);
             }
             FlungSwiGluCtx sc = { f->gu_buf, f->act_buf, n, FF, 2 * FF, FF, FF };
             flung_parallel(&f->pool, flung_swiglu_task, &sc);
             flung_gemm_slice(&f->pool, &f->act_q, &lr->ffn_down, f->act_buf, FF, n,
                              0, H, 0, FF, NULL, f->o_buf, H, 0, 0);
             if (f->lora_active && l < f->lora_nl) {
-                tripi_lora_apply_f32(&f->lora_layers[l].slot[TRIPI_LORA_FFN_DOWN],
-                                     f->act_buf, n, f->o_buf, H, 0, f->lora_mid);
+                tripi_lora_apply_f32_scaled(&f->lora_layers[l].slot[TRIPI_LORA_FFN_DOWN],
+                                            f->act_buf, n, f->o_buf, H, 0, f->lora_scale_mult, f->lora_mid);
             }
         }
 

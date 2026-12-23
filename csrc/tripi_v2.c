@@ -1955,6 +1955,7 @@ typedef struct {
     int             has_ffn;
     int             max_rank;
     int             max_out;
+    float           scale_mult;
     TriPiLoraLayer *layers; /* [nl] copied descriptors */
     float          *mid;    /* [V2_LORA_CHUNK_M * max_rank] */
     float          *out;    /* [V2_LORA_CHUNK_M * max_out] */
@@ -2167,7 +2168,15 @@ static int v2_lora_rt_init_ex(V2LoraRuntime *rt, const TriPiLoraSpec *spec, int 
     rt->has_ffn     = has_ffn;
     rt->max_rank    = max_r;
     rt->max_out     = max_o;
+    rt->scale_mult  = 1.0f;
     rt->active      = 1;
+    return 0;
+}
+
+static int v2_lora_rt_set_scale(V2LoraRuntime *rt, float scale_mult) {
+    if (!rt || !rt->active) return -1;
+    if (!isfinite(scale_mult) || scale_mult < 0.0f || scale_mult > 16.0f) return -1;
+    rt->scale_mult = scale_mult;
     return 0;
 }
 
@@ -2192,11 +2201,31 @@ static inline void v2_lora_add_vec_f32(float *dst, const float *src, int N) {
     for (; i < N; i++) dst[i] += src[i];
 }
 
+static inline void v2_lora_add_vec_scaled_f32(float *dst, const float *src, int N, float scale) {
+    if (scale == 0.0f) return;
+    if (scale == 1.0f) {
+        v2_lora_add_vec_f32(dst, src, N);
+        return;
+    }
+    int i = 0;
+    float32x4_t vs = vdupq_n_f32(scale);
+    for (; i + 8 <= N; i += 8) {
+        vst1q_f32(dst + i,     vfmaq_f32(vld1q_f32(dst + i),     vld1q_f32(src + i),     vs));
+        vst1q_f32(dst + i + 4, vfmaq_f32(vld1q_f32(dst + i + 4), vld1q_f32(src + i + 4), vs));
+    }
+    for (; i + 4 <= N; i += 4) {
+        vst1q_f32(dst + i, vfmaq_f32(vld1q_f32(dst + i), vld1q_f32(src + i), vs));
+    }
+    for (; i < N; i++) dst[i] += src[i] * scale;
+}
+
 static inline void v2_lora_rt_apply_off(
     const V2LoraRuntime *rt, int layer, int slot_idx,
     const float *x, int K, int n, float *dst, int dst_stride, int dst_col_off
 ) {
     if (!rt->active || layer < 0 || layer >= rt->nl || !rt->layers) return;
+    const float sm = rt->scale_mult;
+    if (!isfinite(sm) || sm == 0.0f) return;
     const TriPiLoraMatrix *lm = &rt->layers[layer].slot[slot_idx];
     if (lm->rank <= 0 || !lm->a || !lm->b || lm->in_dim != K) return;
     if (dst_col_off < 0 || dst_col_off + lm->out_dim > dst_stride) return;
@@ -2206,8 +2235,8 @@ static inline void v2_lora_rt_apply_off(
         v2_linear_batch(lm->a, fmt, r, K, tc, x + (size_t)t0 * K, rt->mid, r);
         v2_linear_batch(lm->b, fmt, N, r, tc, rt->mid, rt->out, N);
         for (int t = 0; t < tc; t++) {
-            v2_lora_add_vec_f32(dst + (size_t)(t0 + t) * dst_stride + dst_col_off,
-                                rt->out + (size_t)t * N, N);
+            v2_lora_add_vec_scaled_f32(dst + (size_t)(t0 + t) * dst_stride + dst_col_off,
+                                       rt->out + (size_t)t * N, N, sm);
         }
     }
 }
@@ -2225,6 +2254,8 @@ static inline void v2_lora_rt_apply_split3(
     float *d0, int n0, int s0, float *d1, int n1, int s1, float *d2, int n2, int s2
 ) {
     if (!rt->active || layer < 0 || layer >= rt->nl || !rt->layers) return;
+    const float sm = rt->scale_mult;
+    if (!isfinite(sm) || sm == 0.0f) return;
     const TriPiLoraMatrix *lm = &rt->layers[layer].slot[slot_idx];
     if (lm->rank <= 0 || !lm->a || !lm->b || lm->in_dim != K || lm->out_dim != n0 + n1 + n2) return;
     const int r = lm->rank, N = lm->out_dim, fmt = lm->fmt;
@@ -2234,9 +2265,9 @@ static inline void v2_lora_rt_apply_split3(
         v2_linear_batch(lm->b, fmt, N, r, tc, rt->mid, rt->out, N);
         for (int t = 0; t < tc; t++) {
             const float *lt = rt->out + (size_t)t * N;
-            v2_lora_add_vec_f32(d0 + (size_t)(t0 + t) * s0, lt,           n0);
-            v2_lora_add_vec_f32(d1 + (size_t)(t0 + t) * s1, lt + n0,      n1);
-            v2_lora_add_vec_f32(d2 + (size_t)(t0 + t) * s2, lt + n0 + n1, n2);
+            v2_lora_add_vec_scaled_f32(d0 + (size_t)(t0 + t) * s0, lt,           n0, sm);
+            v2_lora_add_vec_scaled_f32(d1 + (size_t)(t0 + t) * s1, lt + n0,      n1, sm);
+            v2_lora_add_vec_scaled_f32(d2 + (size_t)(t0 + t) * s2, lt + n0 + n1, n2, sm);
         }
     }
 }
@@ -2247,6 +2278,8 @@ static inline void v2_lora_rt_apply_split2(
     float *d0, int n0, int s0, float *d1, int n1, int s1
 ) {
     if (!rt->active || layer < 0 || layer >= rt->nl || !rt->layers) return;
+    const float sm = rt->scale_mult;
+    if (!isfinite(sm) || sm == 0.0f) return;
     const TriPiLoraMatrix *lm = &rt->layers[layer].slot[slot_idx];
     if (lm->rank <= 0 || !lm->a || !lm->b || lm->in_dim != K || lm->out_dim != n0 + n1) return;
     const int r = lm->rank, N = lm->out_dim, fmt = lm->fmt;
@@ -2256,8 +2289,8 @@ static inline void v2_lora_rt_apply_split2(
         v2_linear_batch(lm->b, fmt, N, r, tc, rt->mid, rt->out, N);
         for (int t = 0; t < tc; t++) {
             const float *lt = rt->out + (size_t)t * N;
-            v2_lora_add_vec_f32(d0 + (size_t)(t0 + t) * s0, lt,      n0);
-            v2_lora_add_vec_f32(d1 + (size_t)(t0 + t) * s1, lt + n0, n1);
+            v2_lora_add_vec_scaled_f32(d0 + (size_t)(t0 + t) * s0, lt,      n0, sm);
+            v2_lora_add_vec_scaled_f32(d1 + (size_t)(t0 + t) * s1, lt + n0, n1, sm);
         }
     }
 }
@@ -3579,6 +3612,11 @@ int tripi_v2_dense_set_lora(const TriPiLoraSpec *spec) {
         }
     }
     return v2_lora_rt_init(&D.lora, spec, D.spec.nl);
+}
+
+int tripi_v2_dense_set_lora_scale(float scale_mult) {
+    if (!D.active) return -1;
+    return v2_lora_rt_set_scale(&D.lora, scale_mult);
 }
 
 void tripi_v2_dense_reset_kv(void) {}
@@ -5195,6 +5233,11 @@ int tripi_v2_moe_set_lora(const TriPiLoraSpec *spec) {
     return v2_lora_rt_init_ex(&M.lora, spec, M.spec.nl,
                               gdn_tiled ? is_gdn_l : NULL,
                               ms->gdn_nk, ms->gdn_nv, ms->gdn_dk, ms->gdn_dv);
+}
+
+int tripi_v2_moe_set_lora_scale(float scale_mult) {
+    if (!M.active) return -1;
+    return v2_lora_rt_set_scale(&M.lora, scale_mult);
 }
 
 static inline int v2_moe_layer_has_ffn_gu_lora(int layer) {

@@ -291,6 +291,12 @@ int tripi_engine_attach_npu(TriPiEngine *eng, void *npu_runner);
 /* Last sticky error from prefill/step/generate (0 = ok, <0 = failure). */
 int tripi_engine_last_error(const TriPiEngine *eng);
 
+/* Set/get active runtime LoRA scale multiplier in [0.0, 16.0] (default 1.0f).
+ * Rejects non-finite/out-of-range values. When !info.has_lora (e.g. base model or
+ * Gemma-4 fused TNPU graphs), returns 0 for 1.0f and -1 for any other scale. */
+int   tripi_engine_set_lora_scale_mult(TriPiEngine *eng, float scale_mult);
+float tripi_engine_get_lora_scale_mult(const TriPiEngine *eng);
+
 /* Low-level prefill / decode / logits (explicit status separation via *_ex) */
 int     tripi_engine_prefill_embeds_ex(TriPiEngine *eng, const int32_t *ids, const float *embeds_opt,
                                        int n, int pos0, bool do_head, float *out_h, int32_t *out_tok);

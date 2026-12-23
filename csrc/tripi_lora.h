@@ -57,7 +57,17 @@ const TriPiLoraSpec *tripi_lora_spec(const TriPiLoraAdapter *ad);
 int                  tripi_lora_num_pairs(const TriPiLoraAdapter *ad);
 
 /*
- * Portable FP32 LoRA accumulation:
+ * Portable FP32 LoRA accumulation with runtime scale multiplier:
+ *   dst[t * dst_stride + dst_col_off .. +N) += scale_mult * ((x[t * K .. +K) @ A^T) @ B^T)
+ * Non-finite or 0.0f scale_mult is a no-op; 1.0f runs the exact unscaled path.
+ * mid_scratch must hold at least lm->rank floats (caller-provided or stack buffer).
+ */
+void tripi_lora_apply_f32_scaled(const TriPiLoraMatrix *lm, const float *x, int n,
+                                 float *dst, int dst_stride, int dst_col_off,
+                                 float scale_mult, float *mid_scratch);
+
+/*
+ * Portable FP32 LoRA accumulation (scale_mult = 1.0f):
  *   dst[t * dst_stride + dst_col_off .. +N) += (x[t * K .. +K) @ A^T) @ B^T
  * mid_scratch must hold at least lm->rank floats (caller-provided or stack buffer).
  */

@@ -420,6 +420,28 @@ static void test_lora_and_detect_open_buffer(void) {
         for (int i = 0; i < 16; i++) {
             CHECK(isfinite(y[i]), "lora_apply_f32 finite output[%d]", i);
         }
+        /* Verify tripi_lora_apply_f32_scaled at 0.0, 0.5, 1.0, 2.0, NaN, Inf */
+        float y0[16], y05[16], y10[16], y20[16], ynan[16], yinf[16];
+        for (int i = 0; i < 16; i++) {
+            y0[i] = y05[i] = y10[i] = y20[i] = ynan[i] = yinf[i] = 0.25f;
+        }
+        tripi_lora_apply_f32_scaled(lm, x, 1, y0,   16, 0, 0.0f,     NULL);
+        tripi_lora_apply_f32_scaled(lm, x, 1, y05,  16, 0, 0.5f,     NULL);
+        tripi_lora_apply_f32_scaled(lm, x, 1, y10,  16, 0, 1.0f,     NULL);
+        tripi_lora_apply_f32_scaled(lm, x, 1, y20,  16, 0, 2.0f,     NULL);
+        tripi_lora_apply_f32_scaled(lm, x, 1, ynan, 16, 0, NAN,      NULL);
+        tripi_lora_apply_f32_scaled(lm, x, 1, yinf, 16, 0, INFINITY, NULL);
+        int any_nz = 0;
+        for (int i = 0; i < 16; i++) {
+            if (fabsf(y[i]) > 1e-6f) any_nz = 1;
+            CHECK(y0[i]   == 0.25f, "scale 0.0 leaves dst untouched[%d]", i);
+            CHECK(ynan[i] == 0.25f, "scale NaN leaves dst untouched[%d]", i);
+            CHECK(yinf[i] == 0.25f, "scale Inf leaves dst untouched[%d]", i);
+            CHECK(fabsf((y10[i] - 0.25f) - y[i]) < 1e-6f, "scale 1.0 matches unscaled[%d]", i);
+            CHECK(fabsf((y05[i] - 0.25f) - 0.5f * y[i]) < 1e-5f, "scale 0.5 matches 0.5x[%d]", i);
+            CHECK(fabsf((y20[i] - 0.25f) - 2.0f * y[i]) < 1e-5f, "scale 2.0 matches 2.0x[%d]", i);
+        }
+        CHECK(any_nz, "lora_apply_f32 produced nonzero delta");
         tripi_lora_close(ad);
     }
     /* Negative check: wrong H fails closed */

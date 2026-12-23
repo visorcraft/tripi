@@ -211,6 +211,7 @@ struct TriPiEngine {
     float             *spec_h3;      /* [H] */
     float             *spec_hall;    /* [17 * H] */
     TriPiLoraAdapter  *lora;         /* optional runtime PEFT LoRA adapter (must outlive tripi_v2_moe_free) */
+    float              lora_scale_mult; /* active runtime LoRA scale multiplier (default 1.0f) */
     TriPiSpecGateStats spec_gate;    /* speculation auto-gate aggregate (W1); never reset per request */
     TriPiSpecEconPrior spec_prior;   /* per-engine persisted adaptive-k steady cost & weak acceptance prior */
     pthread_mutex_t    spec_prior_mu;/* protects spec_prior */

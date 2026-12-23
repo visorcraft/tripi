@@ -1478,6 +1478,122 @@ static void test_s1_pending_bounds_and_dequeue_expiry(void) {
     printf("ok (11) S1 pending pre-publication bounds + dequeue-time expiry before slot alloc (zero wasted slots)\n");
 }
 
+/* Mock hook for per-request LoRA scale switching (strong overrides weak in tripi_scheduler.c) */
+static int   g_lora_scale_calls = 0;
+static float g_lora_scale_last  = -1.0f;
+static int   g_lora_scale_rc    = 0;
+int tripi_engine_set_lora_scale_mult(TriPiEngine *eng, float scale_mult) {
+    (void)eng;
+    g_lora_scale_calls++;
+    if (g_lora_scale_rc != 0) return g_lora_scale_rc;
+    g_lora_scale_last = scale_mult;
+    return 0;
+}
+
+static void test_lora_scale_batch_isolation_and_sync(void) {
+    TriPiScheduler s;
+    owner_init(&s);
+    s.info.can_batch   = true;
+    s.info.has_lora    = true;
+    s.info.max_batch_cap = 4;
+    s.info.vocab       = 1024;
+    s.info.tmax        = 256;
+    s.cfg.max_batch    = 4;
+    s.cfg.max_total_slots = 4;
+    s.cfg.force_batch_path = true;
+    s.active_lora_scale_mult = 1.0f;
+    s.lora_scale_synced      = false;
+
+    g_lora_scale_calls = 0;
+    g_lora_scale_last  = -1.0f;
+    g_lora_scale_rc    = 0;
+
+    TriPiReqOptions o_mem, o_plain, o_plain2, o_neg0;
+    tripi_req_opts_init_default(&o_mem);
+    tripi_req_opts_init_default(&o_plain);
+    tripi_req_opts_init_default(&o_plain2);
+    tripi_req_opts_init_default(&o_neg0);
+    CHECK(tripi_req_opts_add_adapter(&o_mem,    "ad_a", 1.0f) == 0, "opt mem");
+    CHECK(tripi_req_opts_add_adapter(&o_plain,  "ad_a", 0.5f) == 0, "opt plain");
+    CHECK(tripi_req_opts_add_adapter(&o_plain2, "ad_a", 0.0f) == 0, "opt zero");
+    CHECK(tripi_req_opts_add_adapter(&o_neg0,   "ad_a", -0.0f) == 0, "opt neg0");
+
+    TriPiSchedReq r_mem, r_plain, r_plain2, r_neg0;
+    memset(&r_mem, 0, sizeof(r_mem));
+    memset(&r_plain, 0, sizeof(r_plain));
+    memset(&r_plain2, 0, sizeof(r_plain2));
+    memset(&r_neg0, 0, sizeof(r_neg0));
+    r_mem.opts    = o_mem;
+    r_plain.opts  = o_plain;
+    r_plain2.opts = o_plain2;
+    r_neg0.opts   = o_neg0;
+
+    CHECK(!sched_req_adapters_match(&r_mem, &r_plain), "different LoRA scales must not co-batch");
+    CHECK(sched_req_adapters_match(&r_plain2, &r_neg0), "canonical +0.0f and -0.0f must match");
+
+    /* When s->info.has_lora is false, sched_sync_lora_scale_for_req is a no-op. */
+    s.info.has_lora = false;
+    CHECK(sched_sync_lora_scale_for_req(&s, &r_plain) == 0, "no-lora sync returns 0");
+    CHECK(g_lora_scale_calls == 0, "no-lora sync does not call engine setter");
+    s.info.has_lora = true;
+
+    /* Queue r_mem (1.0f) and r_plain (0.5f): admission must admit ONLY r_mem, set scale 1.0f,
+     * and signal a drain before admitting r_plain. */
+    r_mem.req_gen = 1;
+    r_mem.tenant_idx = -1;
+    r_mem.n_prompt = 8;
+    r_plain.req_gen = 2;
+    r_plain.tenant_idx = -1;
+    r_plain.n_prompt = 8;
+
+    TriPiSchedReq *expired[4] = {0};
+    int n_exp = 0;
+    TriPiSchedReq *scale_failed = NULL;
+    pthread_mutex_lock(&s.mu);
+    sched_q_push(&s, &r_mem, NULL, false);
+    sched_q_push(&s, &r_plain, NULL, false);
+    sched_admit_batch_ex_locked(&s, expired, 4, &n_exp, &scale_failed);
+    pthread_mutex_unlock(&s.mu);
+    CHECK(scale_failed == NULL && n_exp == 0, "admit 1.0f succeeds cleanly");
+    CHECK(s.n_active == 1 && s.active[0] == &r_mem, "only 1.0f request admitted");
+    CHECK(s.n_waiting == 1 && s.wait_head == &r_plain, "0.5f request waits for drain");
+    CHECK(s.stats.queue_batch_drains >= 1, "drain counter incremented on scale mismatch");
+    CHECK(g_lora_scale_calls == 1 && g_lora_scale_last == 1.0f, "engine scale synced to 1.0f");
+
+    /* Drain r_mem, then admit r_plain -> engine scale switches to 0.5f at quiescent boundary. */
+    s.active[0] = NULL;
+    s.n_active  = 0;
+    s.slot_state[r_mem.slot_id] = 0;
+    pthread_mutex_lock(&s.mu);
+    sched_admit_batch_ex_locked(&s, expired, 4, &n_exp, &scale_failed);
+    pthread_mutex_unlock(&s.mu);
+    CHECK(scale_failed == NULL && n_exp == 0, "admit 0.5f succeeds cleanly");
+    CHECK(s.n_active == 1 && s.active[0] == &r_plain, "0.5f request admitted after drain");
+    CHECK(g_lora_scale_calls == 2 && g_lora_scale_last == 0.5f, "engine scale synced to 0.5f");
+
+    /* Fail-closed: if engine rejects a scale switch, admission returns it via out_scale_failed. */
+    s.active[0] = NULL;
+    s.n_active  = 0;
+    s.slot_state[r_plain.slot_id] = 0;
+    r_plain2.req_gen = 3;
+    r_plain2.tenant_idx = -1;
+    r_plain2.n_prompt = 8;
+    g_lora_scale_rc = -1;
+    pthread_mutex_lock(&s.mu);
+    sched_q_push(&s, &r_plain2, NULL, false);
+    sched_admit_batch_ex_locked(&s, expired, 4, &n_exp, &scale_failed);
+    pthread_mutex_unlock(&s.mu);
+    CHECK(scale_failed == &r_plain2 && n_exp == 0, "scale error reported via out_scale_failed, not timeout");
+    CHECK(s.n_active == 0, "failed request not admitted");
+
+    tripi_req_opts_destroy(&o_mem);
+    tripi_req_opts_destroy(&o_plain);
+    tripi_req_opts_destroy(&o_plain2);
+    tripi_req_opts_destroy(&o_neg0);
+    owner_destroy(&s);
+    printf("ok (12) LoRA scale batch isolation, quiescent sync & fail-closed admission\n");
+}
+
 typedef struct {
     const char *name;
     void      (*fn)(void);
@@ -1502,6 +1618,7 @@ static const TestGroup k_groups[] = {
     { "9",  test_async_disk_checkpoints_and_prefix_index },
     { "10", test_req_opts_mkkv_and_v2_keys },
     { "11", test_s1_pending_bounds_and_dequeue_expiry },
+    { "12", test_lora_scale_batch_isolation_and_sync },
 };
 
 int main(int argc, char **argv) {

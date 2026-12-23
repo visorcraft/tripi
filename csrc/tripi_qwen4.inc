@@ -3946,6 +3946,11 @@ int tripi_v2_q4_set_lora(const TriPiLoraSpec *spec) {
     return v2_lora_rt_init(&Q4.lora, spec, Q4.spec.nl);
 }
 
+int tripi_v2_q4_set_lora_scale(float scale_mult) {
+    if (!Q4.active) return -1;
+    return v2_lora_rt_set_scale(&Q4.lora, scale_mult);
+}
+
 void tripi_v2_q4_reset_kv(void) {
     if (!Q4.active) return;
     Q4.gdn_spec_active = 0;

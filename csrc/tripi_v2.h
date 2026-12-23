@@ -144,6 +144,7 @@ TriPiV2GptOssCtx *tripi_v2_gptoss_ctx_bind(TriPiV2GptOssCtx *ctx);
 
 int     tripi_v2_dense_init(const TriPiDenseSpec *spec);
 int     tripi_v2_dense_set_lora(const TriPiLoraSpec *spec);
+int     tripi_v2_dense_set_lora_scale(float scale_mult);
 void    tripi_v2_dense_free(void);
 void    tripi_v2_dense_reset_kv(void);
 // Full prefill of n tokens at pos0 -> returns argmax token id (or writes normed last hidden to out_h if non-NULL)
@@ -280,6 +281,7 @@ int     tripi_v2_moe_init(const TriPiMoeSpec *spec);
 void    tripi_v2_moe_free(void);
 void    tripi_v2_moe_reset_kv(void);
 int     tripi_v2_moe_set_lora(const TriPiLoraSpec *spec);
+int     tripi_v2_moe_set_lora_scale(float scale_mult);
 // Full token-grouped prefill of n tokens at pos0
 int32_t tripi_v2_moe_prefill(const int32_t *ids, int n, int pos0, float *out_h_opt, int do_head);
 int32_t tripi_v2_moe_prefill_embeds(const int32_t *ids, const float *embeds, int n, int pos0, float *out_h_opt, int do_head);
@@ -691,6 +693,7 @@ typedef struct {
 
 int     tripi_v2_q4_init(const TriPiQ4Spec *spec);
 int     tripi_v2_q4_set_lora(const TriPiLoraSpec *spec);
+int     tripi_v2_q4_set_lora_scale(float scale_mult);
 void    tripi_v2_q4_free(void);
 void    tripi_v2_q4_reset_kv(void);
 int32_t tripi_v2_q4_prefill(const int32_t *ids, int n, int pos0, float *out_h_final_opt, int do_head);
@@ -900,6 +903,7 @@ typedef struct {
 
 int     tripi_v2_gptoss_init(const TriPiGptOssSpec *spec);
 int     tripi_v2_gptoss_set_lora(const TriPiLoraSpec *spec);
+int     tripi_v2_gptoss_set_lora_scale(float scale_mult);
 void    tripi_v2_gptoss_free(void);
 void    tripi_v2_gptoss_reset_kv(void);
 void    tripi_v2_gptoss_set_stream_store(TriPiStreamStore *store, int prefetch_mode, int prefill_bypass);

@@ -1099,6 +1099,11 @@ int tripi_v2_gptoss_set_lora(const TriPiLoraSpec *spec) {
     return v2_lora_rt_init(&GO.lora, spec, GO.spec.nl);
 }
 
+int tripi_v2_gptoss_set_lora_scale(float scale_mult) {
+    if (!GO.active) return -1;
+    return v2_lora_rt_set_scale(&GO.lora, scale_mult);
+}
+
 void tripi_v2_gptoss_reset_kv(void) {
     if (!GO.active) return;
     memset(GO.markov_valid, 0, sizeof(GO.markov_valid));

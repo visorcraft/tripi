@@ -296,6 +296,7 @@ int tripi_flung_forward_block(
 );
 
 int tripi_flung_set_lora(TriPiFlung *f, const TriPiLoraSpec *spec);
+int tripi_flung_set_lora_scale(TriPiFlung *f, float scale_mult);
 
 /* Full semi-AR block-diffusion generation from rendered prompt token IDs.
  * Resets KV cache, prefills prompt in 128-aligned chunks with pad = (-prompt_len) % block_size,

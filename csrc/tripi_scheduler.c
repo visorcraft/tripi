@@ -65,6 +65,7 @@ extern __typeof__(tripi_engine_sample_ex_window)         tripi_engine_sample_ex_
 extern __typeof__(tripi_advanced_sampler_params_default) tripi_advanced_sampler_params_default __attribute__((weak));
 extern __typeof__(tripi_mirostat_v2_state_init)          tripi_mirostat_v2_state_init          __attribute__((weak));
 extern __typeof__(tripi_engine_sample_advanced)          tripi_engine_sample_advanced          __attribute__((weak));
+extern __typeof__(tripi_engine_set_lora_scale_mult)      tripi_engine_set_lora_scale_mult      __attribute__((weak));
 
 extern __typeof__(tripi_tok_vocab_size)                  tripi_tok_vocab_size                  __attribute__((weak));
 extern __typeof__(tripi_tok_bos_id)                      tripi_tok_bos_id                      __attribute__((weak));
@@ -451,6 +452,8 @@ struct TriPiScheduler {
     /* Active batch (inference thread exclusive; sized to max backend capability e.g. PixelLM B=64) */
     TriPiSchedReq        *active[TRIPI_SCHED_MAX_CAP_BATCH];
     int                   n_active;
+    float                 active_lora_scale_mult;
+    bool                  lora_scale_synced;
 
     /* Preallocated inference scratch (inference thread exclusive) */
     int32_t              *flat_ids;
@@ -989,6 +992,31 @@ static bool sched_req_adapters_match(const TriPiSchedReq *a, const TriPiSchedReq
         }
     }
     return true;
+}
+
+/* Synchronize engine LoRA scale multiplier at a quiescent boundary (single-stream launch or
+ * idle-batch n_active == 0 -> 1 admission). */
+static int sched_sync_lora_scale_for_req(TriPiScheduler *s, const TriPiSchedReq *r) {
+    if (!s || !r) return -1;
+    if (!s->info.has_lora) return 0;
+    float target = (r->opts.n_adapters > 0u) ? r->opts.adapters[0].scale : 1.0f;
+    if (s->lora_scale_synced &&
+        sched_canon_f32_bits(s->active_lora_scale_mult) == sched_canon_f32_bits(target)) {
+        return 0;
+    }
+#if defined(__GNUC__)
+    if (!tripi_engine_set_lora_scale_mult) {
+        s->active_lora_scale_mult = target;
+        s->lora_scale_synced      = true;
+        return 0;
+    }
+#endif
+    int rc = tripi_engine_set_lora_scale_mult(s->eng, target);
+    if (rc == 0) {
+        s->active_lora_scale_mult = target;
+        s->lora_scale_synced      = true;
+    }
+    return rc;
 }
 
 typedef struct {
@@ -3213,6 +3241,16 @@ static int single_token_cb(int32_t tok_id, const char *piece, size_t len, void *
 }
 
 static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
+    if (sched_sync_lora_scale_for_req(s, r) != 0) {
+        r->stats.finish_reason[0] = '\0';
+        snprintf(r->stats.finish_reason, sizeof(r->stats.finish_reason), "error");
+        pthread_mutex_lock(&s->mu);
+        s->single_active = NULL;
+        s->stats.active_requests = 0;
+        pthread_mutex_unlock(&s->mu);
+        req_finish(s, r, -EINVAL, "error");
+        return false;
+    }
     double t_req_pf_wall0 = sched_mono_sec();
     const uint8_t *mkkv_ptr = r->mkkv_v2_blob ? r->mkkv_v2_blob : r->mkkv_v2_ref_blob;
     bool is_mkkv = (mkkv_ptr != NULL && r->mkkv_v2_len > 0);
@@ -3781,7 +3819,9 @@ static int sched_adaptive_admission_cap_locked(TriPiScheduler *s, int base_eff) 
 static void sched_admit_batch_ex_locked(TriPiScheduler *s,
                                         TriPiSchedReq **out_expired,
                                         int max_expired,
-                                        int *io_n_expired) {
+                                        int *io_n_expired,
+                                        TriPiSchedReq **out_scale_failed) {
+    if (out_scale_failed) *out_scale_failed = NULL;
     /* W9.2: measure today's cap with no adaptive limit in force (the step cap is re-decided below,
      * still under s->mu), then apply this step's cap, which is never above it. */
     s->adaptive_cap_B = 0;
@@ -3802,6 +3842,21 @@ static void sched_admit_batch_ex_locked(TriPiScheduler *s,
         if (!r) {
             if (need_drain) s->stats.queue_batch_drains++;
             break;
+        }
+        if (s->n_active == 0) {
+            if (sched_sync_lora_scale_for_req(s, r) != 0) {
+                if (sid >= 0 && sid < TRIPI_SCHED_MAX_SLOTS) {
+                    s->slot_state[sid] = 0;
+                    s->slot_gen[sid]   = 0;
+                }
+                sched_q_mark_finished_locked(s, r);
+                if (out_scale_failed) {
+                    *out_scale_failed = r;
+                } else if (out_expired && io_n_expired && *io_n_expired < max_expired) {
+                    out_expired[(*io_n_expired)++] = r;
+                }
+                break;
+            }
         }
 
         r->slot_id    = sid;
@@ -3838,7 +3893,7 @@ static void sched_admit_batch_ex_locked(TriPiScheduler *s,
 }
 
 static inline void sched_admit_batch_locked(TriPiScheduler *s) {
-    sched_admit_batch_ex_locked(s, NULL, 0, NULL);
+    sched_admit_batch_ex_locked(s, NULL, 0, NULL, NULL);
 }
 
 static void sched_prepare_newly_admitted(TriPiScheduler *s) {
@@ -5213,10 +5268,16 @@ static void *scheduler_main(void *arg) {
             }
         }
 
-        sched_admit_batch_ex_locked(s, expired, TRIPI_SCHED_MAX_QUEUED_CAP, &n_exp);
+        TriPiSchedReq *scale_failed = NULL;
+        sched_admit_batch_ex_locked(s, expired, TRIPI_SCHED_MAX_QUEUED_CAP, &n_exp, &scale_failed);
         pthread_mutex_unlock(&s->mu);
         for (int i = 0; i < n_exp; i++) {
             req_finish_ex(s, expired[i], -ETIMEDOUT, TRIPI_FINISH_TIMEOUT, "timeout", false);
+        }
+        if (scale_failed) {
+            scale_failed->stats.finish_reason[0] = '\0';
+            snprintf(scale_failed->stats.finish_reason, sizeof(scale_failed->stats.finish_reason), "error");
+            req_finish_ex(s, scale_failed, -EINVAL, TRIPI_FINISH_ERROR, "error", false);
         }
 
         if (s->n_active > 0) {
@@ -5237,6 +5298,8 @@ TriPiScheduler *tripi_scheduler_create(TriPiEngine *eng, const TriPiSchedulerCon
     TriPiScheduler *s = (TriPiScheduler *)calloc(1, sizeof(TriPiScheduler));
     if (!s) return NULL;
     s->eng = eng;
+    s->active_lora_scale_mult = 1.0f;
+    s->lora_scale_synced      = false;
     tripi_engine_info(eng, &s->info);
     if (cfg_opt) s->cfg = *cfg_opt;
     else         tripi_scheduler_config_default(&s->cfg);

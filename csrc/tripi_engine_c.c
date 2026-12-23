@@ -1752,6 +1752,7 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
     TriPiEngine *eng = (TriPiEngine *)calloc(1, sizeof(TriPiEngine));
     if (!eng) return NULL;
     eng->dma_lat_fd = -1;
+    eng->lora_scale_mult = 1.0f;
     eng->w2_pf_allow_npu  = -1;
     eng->w2_pf_allow_gpu  = -1;
     eng->w2_dec_allow_gpu = -1;
@@ -2665,6 +2666,7 @@ TriPiEngine *tripi_engine_create_synthetic(const TriPiArchDescriptor *desc,
     TriPiEngine *eng = (TriPiEngine *)calloc(1, sizeof(TriPiEngine));
     if (!eng) return NULL;
     eng->dma_lat_fd = -1;
+    eng->lora_scale_mult = 1.0f;
     tripi_spec_econ_prior_reset(&eng->spec_prior);
     pthread_mutex_init(&eng->spec_prior_mu, NULL);
     if (cfg) eng->cfg = *cfg;
@@ -3134,6 +3136,57 @@ int tripi_engine_attach_npu(TriPiEngine *eng, void *npu_runner) {
 
 int tripi_engine_last_error(const TriPiEngine *eng) {
     return eng ? eng->last_error : -1;
+}
+
+int tripi_engine_set_lora_scale_mult(TriPiEngine *eng, float scale_mult) {
+    if (!eng) return -1;
+    if (!isfinite(scale_mult) || scale_mult < 0.0f || scale_mult > 16.0f) return -1;
+    if (!eng->info.has_lora) {
+        if (scale_mult == 1.0f) {
+            eng->lora_scale_mult = 1.0f;
+            return 0;
+        }
+        return -1;
+    }
+    int rc = -1;
+    switch (eng->info.family) {
+        case TRIPI_FAMILY_DENSE: {
+            TriPiV2DenseCtx *prev_d = eng->v2_dense_ctx ? tripi_v2_dense_ctx_bind(eng->v2_dense_ctx) : NULL;
+            rc = tripi_v2_dense_set_lora_scale(scale_mult);
+            if (eng->v2_dense_ctx) (void)tripi_v2_dense_ctx_bind(prev_d);
+            break;
+        }
+        case TRIPI_FAMILY_MOE: {
+            TriPiV2MoeCtx *prev_m = eng->v2_moe_ctx ? tripi_v2_moe_ctx_bind(eng->v2_moe_ctx) : NULL;
+            rc = tripi_v2_moe_set_lora_scale(scale_mult);
+            if (eng->v2_moe_ctx) (void)tripi_v2_moe_ctx_bind(prev_m);
+            break;
+        }
+        case TRIPI_FAMILY_QWEN4: {
+            TriPiV2Q4Ctx *prev_q = eng->v2_q4_ctx ? tripi_v2_q4_ctx_bind(eng->v2_q4_ctx) : NULL;
+            rc = tripi_v2_q4_set_lora_scale(scale_mult);
+            if (eng->v2_q4_ctx) (void)tripi_v2_q4_ctx_bind(prev_q);
+            break;
+        }
+        case TRIPI_FAMILY_GPTOSS: {
+            TriPiV2GptOssCtx *prev_g = eng->v2_gptoss_ctx ? tripi_v2_gptoss_ctx_bind(eng->v2_gptoss_ctx) : NULL;
+            rc = tripi_v2_gptoss_set_lora_scale(scale_mult);
+            if (eng->v2_gptoss_ctx) (void)tripi_v2_gptoss_ctx_bind(prev_g);
+            break;
+        }
+        case TRIPI_FAMILY_FLUNG:
+            rc = tripi_flung_set_lora_scale(eng->flung, scale_mult);
+            break;
+        default:
+            rc = -1;
+            break;
+    }
+    if (rc == 0) eng->lora_scale_mult = scale_mult;
+    return rc;
+}
+
+float tripi_engine_get_lora_scale_mult(const TriPiEngine *eng) {
+    return eng ? eng->lora_scale_mult : 1.0f;
 }
 
 static inline int32_t eng_g4_live_pos(const TriPiEngine *eng) {

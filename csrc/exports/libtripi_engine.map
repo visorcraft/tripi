@@ -79,6 +79,8 @@ TRIPI_ENGINE_1.0 {
         tripi_engine_reset;
         tripi_engine_attach_npu;
         tripi_engine_last_error;
+        tripi_engine_set_lora_scale_mult;
+        tripi_engine_get_lora_scale_mult;
         tripi_engine_prefill_embeds_ex;
         tripi_engine_prefill_ex;
         tripi_engine_prefill_all_h_ex;

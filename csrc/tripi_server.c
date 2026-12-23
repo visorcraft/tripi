@@ -247,6 +247,9 @@ typedef struct {
     bool                     gemini_inited;
     TriPiTlsCtx             *tls_ctx;             /* H6: NULL = plaintext default */
     TriPiLoraRegistry       *lora_registry;       /* S7: NULL = disabled */
+    float                    lora_memory_scale;   /* opt-in memory-injected LoRA scale (default 1.0f) */
+    float                    lora_plain_scale;    /* opt-in plain-chat LoRA scale (default 1.0f) */
+    bool                     lora_routing_configured;
     char                     prefix_index_dir[512]; /* R7: "" = disabled */
 
     pthread_mutex_t         stat_mu;
@@ -460,6 +463,34 @@ static void server_fill_prompt_model_ctx(const TriPiModelRuntime *rt, TriPiPromp
     if (rt && rt->eng && out) {
         out->gguf = tripi_engine_gguf(rt->eng);
     }
+}
+
+static bool server_parse_cli_lora_scale(const char *arg, float *out_scale) {
+    if (!arg || !arg[0] || !out_scale) return false;
+    errno = 0;
+    char *endp = NULL;
+    float v = strtof(arg, &endp);
+    if (errno != 0 || endp == arg || *endp != '\0' || !isfinite(v) || v < 0.0f || v > 16.0f) {
+        return false;
+    }
+    *out_scale = v;
+    return true;
+}
+
+/* Returns 0 if absent/null, 1 if present and valid, -1 if invalid. */
+static int server_parse_json_lora_scale(const TriPiJson *j, float *out_scale,
+                                        char *err_buf, size_t err_cap) {
+    if (!j) return 0;
+    const TriPiJson *jl = tripi_json_get(j, "lora_scale");
+    if (!jl || jl->type == TRIPI_JSON_NULL) return 0;
+    if (jl->type != TRIPI_JSON_NUMBER || !isfinite(jl->v.num) || jl->v.num < 0.0 || jl->v.num > 16.0) {
+        if (err_buf && err_cap > 0) {
+            snprintf(err_buf, err_cap, "lora_scale must be a finite number in [0.0, 16.0]");
+        }
+        return -1;
+    }
+    if (out_scale) *out_scale = (float)jl->v.num;
+    return 1;
 }
 
 static TriPiMetricsInferOutcome server_infer_outcome_from_stats(bool ok, bool cancelled,
@@ -1221,6 +1252,7 @@ static void handle_health(ServerState *srv, TriPiHttpConn *conn) {
         ",\"supports_mkkv_partial_inject\":%s"
         ",\"supports_mkkv_nonzero_offset\":%s"
         ",\"supports_literal_hints\":%s"
+        ",\"supports_per_request_lora_scale\":%s,\"lora_memory_scale\":%.4f,\"lora_plain_scale\":%.4f"
         ",\"vocab\":%d,\"has_npu\":%s,\"has_gpu_head\":%s"
         ",\"has_mtp\":%s,\"has_loopres\":%s,\"effective_nl\":%d,\"has_recall\":%s,\"recall_auto\":%s,\"recall_min_score\":%.2f"
         ",\"recall_arbiter\":\"%s\",\"tool_parser\":\"%s\",\"multimodal_ready\":%s,\"vision_gpu_active\":%s"
@@ -1244,6 +1276,9 @@ static void handle_health(ServerState *srv, TriPiHttpConn *conn) {
         hs.primary_supports_mkkv_kv_min_pos ? "true" : "false",
         hs.primary_supports_mkkv_kv_min_pos ? "true" : "false",
         (hs.primary_info.family == TRIPI_FAMILY_GEMMA4 && (hs.primary_info.has_drafter || hs.primary_info.has_fused_topk)) ? "true" : "false",
+        hs.primary_info.has_lora ? "true" : "false",
+        (double)srv->lora_memory_scale,
+        (double)srv->lora_plain_scale,
         hs.primary_info.vocab,
         hs.primary_info.has_npu ? "true" : "false",
         hs.primary_info.has_gpu_head ? "true" : "false",
@@ -4173,6 +4208,23 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
     const TriPiJson *jadapters = tripi_json_get(j, "adapters");
     bool has_lora_req = (jadapters && jadapters->type != TRIPI_JSON_NULL) ||
                         (req_model && strchr(req_model, '+') != NULL && srv->lora_registry != NULL);
+    float req_lora_scale = 1.0f;
+    char ls_err[128] = {0};
+    int ls_rc = server_parse_json_lora_scale(j, &req_lora_scale, ls_err, sizeof(ls_err));
+    if (ls_rc < 0) {
+        tripi_fim_request_free(&fim_req);
+        tripi_json_free(j);
+        (void)send_http_error_param(conn, 400, "Bad Request", "lora_scale", ls_err);
+        return;
+    }
+    bool has_req_lora_scale = (ls_rc > 0);
+    if (has_req_lora_scale && has_lora_req) {
+        tripi_fim_request_free(&fim_req);
+        tripi_json_free(j);
+        (void)send_http_error_param(conn, 400, "Bad Request", "lora_scale",
+                                    "lora_scale cannot be combined with per-request adapters");
+        return;
+    }
     if ((jadapters && jadapters->type != TRIPI_JSON_NULL) && !srv->lora_registry) {
         tripi_fim_request_free(&fim_req);
         tripi_json_free(j);
@@ -4206,6 +4258,17 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         return;
     }
     if (mguard) tripi_metrics_guard_set_model(mguard, rt->model_id);
+    if (has_req_lora_scale && !rt->info.has_lora) {
+        bool is_g4 = (rt->info.family == TRIPI_FAMILY_GEMMA4);
+        (void)tripi_server_models_release_lease(srv->models, &mlease);
+        tripi_fim_request_free(&fim_req);
+        tripi_json_free(j);
+        (void)send_http_error_param(conn, 400, "Bad Request", "lora_scale",
+                                    is_g4
+                                    ? "per-request lora_scale requires a runtime --lora adapter; Gemma-4 runs fused TNPU0003/TNPU0004 binary graphs (use an offline-merged GGUF)"
+                                    : "per-request lora_scale requires a runtime --lora adapter");
+        return;
+    }
 
     /* S7: Post-auth authorized LoRA resolution & refcounted lease acquisition */
     TriPiLoraSelection lora_sel;
@@ -4718,7 +4781,11 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         if (lora_sel.n_items > 0u) {
             if (tripi_lora_selection_apply_req_opts(&lora_sel, &req_opts) != 0) opts_ok = false;
         } else if (rt->adapter_digest[0]) {
-            if (tripi_req_opts_add_adapter(&req_opts, rt->adapter_digest, 1.0f) != 0) opts_ok = false;
+            bool has_memory_context = (eff_has_mkkv || rres.injected);
+            float eff_lora_scale = has_req_lora_scale
+                                 ? req_lora_scale
+                                 : (has_memory_context ? srv->lora_memory_scale : srv->lora_plain_scale);
+            if (tripi_req_opts_add_adapter(&req_opts, rt->adapter_digest, eff_lora_scale) != 0) opts_ok = false;
         }
     }
     if (!opts_ok) {
@@ -6019,6 +6086,18 @@ static int ollama_be_submit(void *user, const TriPiOllamaGenReq *oreq, TriPiOlla
     const char *base_model_sel = server_lora_extract_base_model(srv, req_mod_raw, base_model_buf);
     bool has_lora_req = (jadapters && jadapters->type != TRIPI_JSON_NULL) ||
                         (req_mod_raw && strchr(req_mod_raw, '+') != NULL && srv->lora_registry != NULL);
+    float req_lora_scale = 1.0f;
+    int ls_rc = server_parse_json_lora_scale(oj, &req_lora_scale, err_msg, err_cap);
+    if (ls_rc < 0) {
+        if (err_status) *err_status = 400;
+        return -1;
+    }
+    bool has_req_lora_scale = (ls_rc > 0);
+    if (has_req_lora_scale && has_lora_req) {
+        if (err_status) *err_status = 400;
+        snprintf(err_msg, err_cap, "lora_scale cannot be combined with per-request adapters");
+        return -1;
+    }
     if ((jadapters && jadapters->type != TRIPI_JSON_NULL) && !srv->lora_registry) {
         if (err_status) *err_status = 400;
         snprintf(err_msg, err_cap, "request-selected LoRA adapters require --lora-registry");
@@ -6074,6 +6153,16 @@ static int ollama_be_submit(void *user, const TriPiOllamaGenReq *oreq, TriPiOlla
         return -1;
     }
     if (mguard) tripi_metrics_guard_set_model(mguard, rt->model_id);
+    if (has_req_lora_scale && !rt->info.has_lora) {
+        bool is_g4 = (rt->info.family == TRIPI_FAMILY_GEMMA4);
+        (void)tripi_server_models_release_lease(srv->models, &mlease);
+        if (err_status) *err_status = 400;
+        snprintf(err_msg, err_cap, "%s",
+                 is_g4
+                 ? "per-request lora_scale requires a runtime --lora adapter; Gemma-4 runs fused TNPU0003/TNPU0004 binary graphs (use an offline-merged GGUF)"
+                 : "per-request lora_scale requires a runtime --lora adapter");
+        return -1;
+    }
 
     /* S7: Post-auth authorized LoRA resolution & refcounted lease acquisition */
     TriPiLoraSelection lora_sel;
@@ -6260,7 +6349,10 @@ static int ollama_be_submit(void *user, const TriPiOllamaGenReq *oreq, TriPiOlla
         if (lora_sel.n_items > 0u) {
             if (tripi_lora_selection_apply_req_opts(&lora_sel, &req_opts) != 0) opts_ok = false;
         } else if (rt->adapter_digest[0]) {
-            if (tripi_req_opts_add_adapter(&req_opts, rt->adapter_digest, 1.0f) != 0) opts_ok = false;
+            float eff_lora_scale = has_req_lora_scale
+                                 ? req_lora_scale
+                                 : (orres.injected ? srv->lora_memory_scale : srv->lora_plain_scale);
+            if (tripi_req_opts_add_adapter(&req_opts, rt->adapter_digest, eff_lora_scale) != 0) opts_ok = false;
         }
     }
     if (!opts_ok) {
@@ -7507,7 +7599,7 @@ static void route_infill(TriPiHttpConn *conn, const TriPiHttpReq *req, void *ctx
         }
     }
     if (rt->model_namespace[0]) (void)tripi_req_opts_set_model_namespace(&req_opts, rt->model_namespace);
-    if (rt->adapter_digest[0])  (void)tripi_req_opts_add_adapter(&req_opts, rt->adapter_digest, 1.0f);
+    if (rt->adapter_digest[0])  (void)tripi_req_opts_add_adapter(&req_opts, rt->adapter_digest, srv->lora_plain_scale);
 
     if (rctx && rctx->has_principal) {
         TriPiAuthQuotaResult qres;
@@ -7781,7 +7873,8 @@ static int server_pexec_submit(void *user, const TriPiPromptExecSubmitParams *pa
             return -1;
         }
     } else if (pl->rt->adapter_digest[0] && eff_opts.n_adapters == 0u) {
-        (void)tripi_req_opts_add_adapter(&eff_opts, pl->rt->adapter_digest, 1.0f);
+        float eff_lora_scale = params->prep->recall_injected ? srv->lora_memory_scale : srv->lora_plain_scale;
+        (void)tripi_req_opts_add_adapter(&eff_opts, pl->rt->adapter_digest, eff_lora_scale);
     }
 
     ServerReqCtx *rctx = server_current_req_ctx(NULL);
@@ -8954,6 +9047,8 @@ static void print_usage(const char *prog) {
         "  --template <name>          Override chat template (chatml, qwen35, qwen4, gemma4, gemma, llama3, ernie4_5, lfm3, flung, zaya1, harmony, muse-glimmer, pixellm, plain)\n"
         "  --lora <path[:scale]>      Optional runtime LoRA (.safetensors, .gguf, or dir; repeatable)\n"
         "  --lora-scale <f>           Scale multiplier for previous (or default) --lora (default: 1.0)\n"
+        "  --lora-memory-scale <f>    Runtime LoRA scale when memory/recall context is injected (0.0..16.0, default: 1.0)\n"
+        "  --lora-plain-scale <f>     Runtime LoRA scale for plain requests with no memory context (0.0..16.0, default: 1.0)\n"
         "  --detect-heads <path|dir>  EcoSlop-9B detector heads (enables POST /v1/detect)\n"
         "  --detect-meta <path>       Optional EcoSlop-9B meta.json calibration override\n"
         "  --npu-cache <dir>          Optional Zhouyi V3 NPU pack directory\n"
@@ -9090,6 +9185,9 @@ int main(int argc, char **argv) {
     const char *detect_heads = NULL;
     const char *detect_meta  = NULL;
     char        lora_path_bufs[TRIPI_MAX_LORAS][1024];
+    float       lora_memory_scale = 1.0f;
+    float       lora_plain_scale  = 1.0f;
+    bool        lora_routing_configured = false;
     int         use_vpu     = -1;
     const char *vpu_dev     = "/dev/video0";
     int         vis_size    = 0;
@@ -9279,6 +9377,20 @@ int main(int argc, char **argv) {
             float sc = strtof(argv[++i], NULL);
             if (cfg.n_loras > 0) cfg.lora_scales[cfg.n_loras - 1] = sc;
             else cfg.lora_scale = sc;
+        }
+        else if (strcmp(a, "--lora-memory-scale") == 0 && i + 1 < argc) {
+            if (!server_parse_cli_lora_scale(argv[++i], &lora_memory_scale)) {
+                fprintf(stderr, "[tripi-server] --lora-memory-scale must be a finite number in [0.0, 16.0]\n");
+                return 2;
+            }
+            lora_routing_configured = true;
+        }
+        else if (strcmp(a, "--lora-plain-scale") == 0 && i + 1 < argc) {
+            if (!server_parse_cli_lora_scale(argv[++i], &lora_plain_scale)) {
+                fprintf(stderr, "[tripi-server] --lora-plain-scale must be a finite number in [0.0, 16.0]\n");
+                return 2;
+            }
+            lora_routing_configured = true;
         }
         else if (strcmp(a, "--detect-heads") == 0 && i + 1 < argc) detect_heads = argv[++i];
         else if (strcmp(a, "--detect-meta") == 0 && i + 1 < argc) detect_meta = argv[++i];
@@ -9896,6 +10008,9 @@ int main(int argc, char **argv) {
     srv.recall_arbiter_mode       = recall_arbiter_mode;
     srv.tool_parser               = tool_parser;
     srv.default_include_stats     = inc_stats;
+    srv.lora_memory_scale         = lora_memory_scale;
+    srv.lora_plain_scale          = lora_plain_scale;
+    srv.lora_routing_configured   = lora_routing_configured;
     srv.max_body_bytes            = max_body;
     srv.start_time                = tripi_mono_sec();
     pthread_mutex_init(&srv.stat_mu, NULL);
@@ -10219,6 +10334,22 @@ int main(int argc, char **argv) {
                 cat_err[0] ? cat_err : "failed to load preloaded model(s)");
         server_cleanup_resources(&srv, false);
         return 1;
+    }
+    if (srv.lora_routing_configured) {
+        TriPiServerHealthSummary hs;
+        tripi_server_models_health_summary(srv.models, &hs);
+        if (!hs.has_primary || !hs.primary_info.has_lora) {
+            if (hs.has_primary && hs.primary_info.family == TRIPI_FAMILY_GEMMA4) {
+                fprintf(stderr,
+                        "[tripi-server] error: --lora-memory-scale/--lora-plain-scale require a runtime --lora adapter; "
+                        "Gemma-4 runs fused TNPU0003/TNPU0004 binary graphs (use an offline-merged GGUF)\n");
+            } else {
+                fprintf(stderr,
+                        "[tripi-server] error: --lora-memory-scale/--lora-plain-scale require a primary model loaded with runtime --lora\n");
+            }
+            server_cleanup_resources(&srv, false);
+            return 2;
+        }
     }
 
     srv.archive = tripi_tool_archive_create(256u, 32u * 1024u * 1024u, 2400u, 1200u);
