@@ -473,6 +473,30 @@ static int read_proc_thread_count(void) {
     return threads;
 }
 
+/* On Linux, pthread_join() returns before kernel release_task() decrements
+ * /proc/self/status Threads:; wait briefly for prior joined threads to reap. */
+static int wait_proc_thread_count_stable(void) {
+    int prev = read_proc_thread_count();
+    if (prev <= 0) return prev;
+    int stable = 0;
+    for (int i = 0; i < 100 && stable < 3; i++) {
+        usleep(1000);
+        int cur = read_proc_thread_count();
+        if (cur == prev) stable++;
+        else { prev = cur; stable = 0; }
+    }
+    return prev;
+}
+
+static int wait_proc_thread_count_eq(int expected, int max_ms) {
+    int cur = read_proc_thread_count();
+    for (int i = 0; i < max_ms && cur != expected; i++) {
+        usleep(1000);
+        cur = read_proc_thread_count();
+    }
+    return cur;
+}
+
 typedef struct {
     TriPiExecutor *ex;
     const float   *vals;
@@ -491,25 +515,33 @@ static void reduce_order_fn(int tid, int nt, void *p) {
 
 static void test_zero_extra_threads_and_reduction_order(void) {
     /* 1-thread executor spawns 0 worker threads */
-    int t0 = read_proc_thread_count();
+    int t0 = wait_proc_thread_count_stable();
     TriPiExecutorConfig cfg1;
     tripi_executor_config_default(&cfg1);
     cfg1.n_threads = 1;
     TriPiExecutor *ex1 = tripi_executor_create(&cfg1);
     assert(ex1 != NULL);
+    assert(tripi_executor_get_spawned_threads(ex1) == 1);
     if (t0 > 0) assert(read_proc_thread_count() == t0);
     tripi_executor_destroy(ex1);
 
     /* 4-thread executor spawns exactly 3 worker threads; scaling active threads spawns 0 extra */
-    int t_before = read_proc_thread_count();
+    int t_before = wait_proc_thread_count_stable();
     TriPiExecutorConfig cfg;
     tripi_executor_config_default(&cfg);
     cfg.n_threads  = 4;
     cfg.spin_limit = 100;
     TriPiExecutor *ex = tripi_executor_create(&cfg);
     assert(ex != NULL);
-    if (t_before > 0) {
-        assert(read_proc_thread_count() == t_before + 3);
+    assert(tripi_executor_get_spawned_threads(ex) == 4);
+    int t_steady = read_proc_thread_count();
+    if (t_before > 0 && t_steady > 0) {
+#if defined(__SANITIZE_THREAD__)
+        /* TSan may lazily spawn 1 persistent background thread on pthread_create. */
+        assert(t_steady >= t_before + 3 && t_steady <= t_before + 4);
+#else
+        assert(t_steady == t_before + 3);
+#endif
     }
 
     /* Deterministic reduction order across phase thread scaling (4 -> 2 -> 1 -> 4) */
@@ -525,8 +557,8 @@ static void test_zero_extra_threads_and_reduction_order(void) {
     for (int p = 0; p < 4; p++) {
         int want = phases[p];
         assert(tripi_executor_set_active_threads(ex, want) == want);
-        if (t_before > 0) {
-            assert(read_proc_thread_count() == t_before + 3);
+        if (t_steady > 0) {
+            assert(read_proc_thread_count() == t_steady);
         }
         ReduceOrderCtx rc;
         memset(&rc, 0, sizeof(rc));
@@ -540,8 +572,8 @@ static void test_zero_extra_threads_and_reduction_order(void) {
     }
 
     tripi_executor_destroy(ex);
-    if (t_before > 0) {
-        assert(read_proc_thread_count() == t_before);
+    if (t_steady > 0) {
+        assert(wait_proc_thread_count_eq(t_steady - 3, 250) == t_steady - 3);
     }
     printf("ok (4) zero extra threads across active-phase scaling + exact reduction order\n");
 }

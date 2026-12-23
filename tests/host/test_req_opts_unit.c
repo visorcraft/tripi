@@ -1730,6 +1730,7 @@ static void test_mkkv_ownership_and_lifecycle(void) {
  * ============================================================================ */
 typedef struct {
     TriPiScheduler   *sched;
+    TriPiSchedReq    *pre_req;
     TriPiSchedSubmit  sub;
     TriPiReqOptions   opts;
     int32_t           prompt[32];
@@ -1753,7 +1754,7 @@ static void job_drain_cb(int32_t tok, const char *data, size_t len, void *user) 
 
 static void *run_job_thread(void *arg) {
     WorkerJob *j = (WorkerJob *)arg;
-    TriPiSchedReq *r = tripi_scheduler_submit(j->sched, &j->sub);
+    TriPiSchedReq *r = j->pre_req ? j->pre_req : tripi_scheduler_submit(j->sched, &j->sub);
     CHECK(r != NULL, "worker submit");
     if (j->sub.stream) {
         int wfd = tripi_sched_req_wake_fd(r);
@@ -1882,17 +1883,26 @@ static void test_interleaved_disjoint_requests_parity(void) {
 
     /* Step 2: Interleaved concurrent B=4 execution across 4 submitter threads */
     TriPiEngine *eng = syn_engine_create(TRIPI_FAMILY_MOE, false);
-    ((SynBackend *)eng->ops_ctx)->step_delay_us = 200;
+    ((SynBackend *)eng->ops_ctx)->step_delay_us = 2000;
     TriPiSchedulerConfig scfg;
     tripi_scheduler_config_default(&scfg);
     scfg.max_batch        = 4;
     scfg.force_batch_path = true;
-    scfg.coalesce_us      = 2000;
+    scfg.coalesce_us      = 5000;
     TriPiScheduler *sched = tripi_scheduler_create(eng, &scfg);
     CHECK(sched != NULL, "create batch sched");
 
     WorkerJob conc[4];
     init_disjoint_jobs(conc, stop_a, stop_d);
+    /* Submit the two adapter-compatible jobs (2 & 3) adjacent in FIFO order so
+     * S7 head-of-line adapter isolation (ad_A / ad_B) cannot land between them
+     * and prevent co-batching, while all 4 jobs still execute and drain
+     * concurrently across 4 worker threads. */
+    conc[2].sched   = sched;
+    conc[3].sched   = sched;
+    conc[2].pre_req = tripi_scheduler_submit(sched, &conc[2].sub);
+    conc[3].pre_req = tripi_scheduler_submit(sched, &conc[3].sub);
+    CHECK(conc[2].pre_req != NULL && conc[3].pre_req != NULL, "submit batch pair");
     pthread_t th[4];
     for (int i = 0; i < 4; i++) {
         conc[i].sched = sched;
