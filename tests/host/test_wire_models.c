@@ -1395,7 +1395,8 @@ int main(void) {
     /* Cleanup temp files */
     char cmd[1280];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", tmp_dir);
-    (void)system(cmd);
+    int rm_rc = system(cmd);
+    (void)rm_rc;
 
     printf("test_wire_models: ALL %d SUITES PASSED\n", g_pass);
     return 0;

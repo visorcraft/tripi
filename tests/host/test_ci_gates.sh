@@ -257,14 +257,14 @@ int test_json(void) {
             sa.sa_handler = noop_sig;
             sigaction(SIGTERM, &sa, NULL);
             char c = 'R';
-            (void)write(ready_pipe[1], &c, 1);
+            ssize_t wn = write(ready_pipe[1], &c, 1); (void)wn;
             close(ready_pipe[1]);
             pause();
             _exit(0);
         }
         close(ready_pipe[1]);
         char c = 0;
-        (void)read(ready_pipe[0], &c, 1);
+        ssize_t rn = read(ready_pipe[0], &c, 1); (void)rn;
         close(ready_pipe[0]);
         int st = 0;
         double ms = 0.0;
@@ -285,14 +285,14 @@ int test_json(void) {
             sa.sa_handler = noop_sig;
             sigaction(SIGINT, &sa, NULL);
             char c = 'R';
-            (void)write(ready_pipe[1], &c, 1);
+            ssize_t wn = write(ready_pipe[1], &c, 1); (void)wn;
             close(ready_pipe[1]);
             pause();
             _exit(0);
         }
         close(ready_pipe[1]);
         char c = 0;
-        (void)read(ready_pipe[0], &c, 1);
+        ssize_t rn = read(ready_pipe[0], &c, 1); (void)rn;
         close(ready_pipe[0]);
         int st = 0;
         int rc = test_stop_server_safe(pid, "mock-int-ok", 150, 1000, &st, NULL);
@@ -310,7 +310,7 @@ int test_json(void) {
             signal(SIGTERM, SIG_IGN);
             signal(SIGINT, SIG_IGN);
             char c = 'R';
-            (void)write(ready_pipe[1], &c, 1);
+            ssize_t wn = write(ready_pipe[1], &c, 1); (void)wn;
             close(ready_pipe[1]);
             /* Wait until parent closes ctrl_pipe[1] on clean host harness exit */
             char b = 0;
@@ -321,7 +321,7 @@ int test_json(void) {
         close(ready_pipe[1]);
         close(ctrl_pipe[0]);
         char c = 0;
-        (void)read(ready_pipe[0], &c, 1);
+        ssize_t rn = read(ready_pipe[0], &c, 1); (void)rn;
         close(ready_pipe[0]);
 
         g_ctrl_wfd = ctrl_pipe[1];

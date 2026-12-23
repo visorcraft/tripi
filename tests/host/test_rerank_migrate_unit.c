@@ -95,7 +95,10 @@ static void make_temp_dir(char out[256], const char *tag) {
 static void write_dummy_file(const char *path, const char *content) {
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd >= 0) {
-        if (content && content[0]) (void)write(fd, content, strlen(content));
+        if (content && content[0]) {
+            ssize_t wn = write(fd, content, strlen(content));
+            (void)wn;
+        }
         close(fd);
     }
 }

@@ -31,6 +31,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     char *copy = (char *)malloc(size ? size : 1u);
     if (!copy) return 0;
     if (size > 0u) memcpy(copy, data, size);
+    else copy[0] = '\0';
 
     char err[192] = {0};
 

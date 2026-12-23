@@ -279,11 +279,15 @@ TriPiTokenizer *tripi_tok_create_byte_identity(const char *arch, int32_t eos_id)
     return t;
 }
 int  tripi_v2_dense_set_lora(const TriPiLoraSpec *s) { (void)s; return 0; }
+int  tripi_v2_dense_set_lora_scale(float s) { (void)s; return 0; }
 int  tripi_v2_moe_set_lora(const TriPiLoraSpec *s) { (void)s; return 0; }
+int  tripi_v2_moe_set_lora_scale(float s) { (void)s; return 0; }
 void tripi_v2_moe_set_aux_layers(const int32_t *l, int n) { (void)l;(void)n; }
 int  tripi_v2_q4_set_lora(const TriPiLoraSpec *s) { (void)s; return 0; }
+int  tripi_v2_q4_set_lora_scale(float s) { (void)s; return 0; }
 void tripi_v2_q4_set_aux_layers(const int32_t *l, int n) { (void)l;(void)n; }
 int  tripi_v2_gptoss_set_lora(const TriPiLoraSpec *s) { (void)s; return 0; }
+int  tripi_v2_gptoss_set_lora_scale(float s) { (void)s; return 0; }
 TriPiTokenizer *tripi_tok_from_gguf(const TriPiGguf *g) { (void)g; return NULL; }
 int32_t tripi_tok_vocab_size(const TriPiTokenizer *t) { return t ? (t->is_byte_identity ? TRIPI_PIXEL_VOCAB_SIZE : E3_VOCAB) : 0; }
 TriPiTokMode tripi_tok_mode(const TriPiTokenizer *t) { return (t && t->is_byte_identity) ? TRIPI_TOK_MODE_BYTES : TRIPI_TOK_MODE_BPE; }
@@ -972,6 +976,7 @@ int  tripi_flung_generate(TriPiFlung *f, const int32_t *pids, int plen, const Tr
     return 0;
 }
 int  tripi_flung_set_lora(TriPiFlung *f, const TriPiLoraSpec *s) { (void)f;(void)s; return -1; }
+int  tripi_flung_set_lora_scale(TriPiFlung *f, float s) { (void)f;(void)s; return -1; }
 int  tripi_flung_attach_npu_dir(TriPiFlung *f, const char *d, char *e, size_t ec) { (void)f;(void)d;(void)e;(void)ec; return -1; }
 void tripi_flung_detach_npu(TriPiFlung *f) { (void)f; }
 int  tripi_flung_attach_gpu_head(TriPiFlung *f, const TriPiFlungGpuHeadHooks *h) { (void)f;(void)h; return -1; }

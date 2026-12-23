@@ -3013,7 +3013,8 @@ static void bench_recall(TriPiJsonBuf *jb) {
     tripi_recall_store_close(rs);
     char cmd[256];
     snprintf(cmd, sizeof(cmd), "rm -rf %s", db_dir);
-    (void)system(cmd);
+    int rm_rc = system(cmd);
+    (void)rm_rc;
 }
 
 static void print_bench_usage(const char *prog) {

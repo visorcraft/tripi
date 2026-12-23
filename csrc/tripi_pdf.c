@@ -3232,9 +3232,13 @@ fail:
  * ============================================================================ */
 
 static void sanitize_label(const char *src, char *out, size_t out_cap) {
+    static const char k_default[] = "uploaded.pdf";
     if (!out || out_cap == 0u) return;
     if (!src || !src[0]) {
-        snprintf(out, out_cap, "uploaded.pdf");
+        size_t n = sizeof(k_default) - 1u;
+        if (n >= out_cap) n = out_cap - 1u;
+        memcpy(out, k_default, n);
+        out[n] = '\0';
         return;
     }
     size_t j = 0u;
@@ -3248,7 +3252,12 @@ static void sanitize_label(const char *src, char *out, size_t out_cap) {
         }
     }
     out[j] = '\0';
-    if (j == 0u) snprintf(out, out_cap, "uploaded.pdf");
+    if (j == 0u) {
+        size_t n = sizeof(k_default) - 1u;
+        if (n >= out_cap) n = out_cap - 1u;
+        memcpy(out, k_default, n);
+        out[n] = '\0';
+    }
 }
 
 typedef struct {

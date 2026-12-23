@@ -99,6 +99,7 @@ void tripi_v2_dense_ctx_destroy(TriPiV2DenseCtx *c) { (void)c; }
 void tripi_v2_dense_free(void) {}
 void tripi_v2_dense_reset_kv(void) {}
 int  tripi_v2_dense_set_lora(const TriPiLoraSpec *s) { (void)s; return 0; }
+int  tripi_v2_dense_set_lora_scale(float s) { (void)s; return 0; }
 int32_t tripi_v2_dense_prefill(const int32_t *i, int n, int p, float *h, int d) { (void)i;(void)n;(void)p;(void)h;(void)d; return 1; }
 int32_t tripi_v2_dense_prefill_embeds(const int32_t *i, const float *e, int n, int p, float *h, int d) { (void)i;(void)e;(void)n;(void)p;(void)h;(void)d; return 1; }
 int32_t tripi_v2_dense_step(int32_t t, int p, float *h, int r0, int r1, float *ov) { (void)t;(void)p;(void)h;(void)r0;(void)r1;(void)ov; return 1; }
@@ -112,6 +113,7 @@ void tripi_v2_moe_mtp_reset_kv(void) {}
 void tripi_v2_moe_clear_error(void) {}
 int  tripi_v2_moe_get_last_error(void) { return 0; }
 int  tripi_v2_moe_set_lora(const TriPiLoraSpec *s) { (void)s; return 0; }
+int  tripi_v2_moe_set_lora_scale(float s) { (void)s; return 0; }
 void tripi_v2_moe_set_aux_layers(const int32_t *l, int n) { (void)l;(void)n; }
 int32_t tripi_v2_moe_prefill(const int32_t *i, int n, int p, float *h, int d) { (void)i;(void)n;(void)p;(void)h;(void)d; return 1; }
 int32_t tripi_v2_moe_prefill_embeds(const int32_t *i, const float *e, int n, int p, float *h, int d) { (void)i;(void)e;(void)n;(void)p;(void)h;(void)d; return 1; }
@@ -162,6 +164,7 @@ void tripi_v2_q4_mtp_reset(void) {}
 void tripi_v2_q4_clear_error(void) {}
 int  tripi_v2_q4_get_last_error(void) { return 0; }
 int  tripi_v2_q4_set_lora(const TriPiLoraSpec *s) { (void)s; return 0; }
+int  tripi_v2_q4_set_lora_scale(float s) { (void)s; return 0; }
 void tripi_v2_q4_set_aux_layers(const int32_t *l, int n) { (void)l;(void)n; }
 int32_t tripi_v2_q4_prefill(const int32_t *i, int n, int p, float *h, int dh) { (void)i;(void)n;(void)p;(void)h;(void)dh; return 1; }
 int32_t tripi_v2_q4_prefill_embeds(const int32_t *i, const float *e, int n, int p, float *h, int dh) { (void)i;(void)e;(void)n;(void)p;(void)h;(void)dh; return 1; }
@@ -204,6 +207,7 @@ void tripi_v2_gptoss_reset_kv(void) {}
 void tripi_v2_gptoss_clear_error(void) {}
 int  tripi_v2_gptoss_get_last_error(void) { return 0; }
 int  tripi_v2_gptoss_set_lora(const TriPiLoraSpec *s) { (void)s; return 0; }
+int  tripi_v2_gptoss_set_lora_scale(float s) { (void)s; return 0; }
 int32_t tripi_v2_gptoss_prefill(const int32_t *i, int n, int p, float *h, int dh) { (void)i;(void)n;(void)p;(void)h;(void)dh; return 1; }
 int32_t tripi_v2_gptoss_step(int32_t t, int p, float *h, int r0, int r1, float *ov) { (void)t;(void)p;(void)h;(void)r0;(void)r1;(void)ov; return 1; }
 void tripi_v2_gptoss_logits(const float *h, float *o) { (void)h;(void)o; }
@@ -277,6 +281,7 @@ void tripi_flung_reset_kv(TriPiFlung *f) { (void)f; }
 void tripi_flung_info(const TriPiFlung *f, TriPiFlungInfo *o) { (void)f; if (o) memset(o, 0, sizeof(*o)); }
 int  tripi_flung_generate(TriPiFlung *f, const int32_t *pids, int plen, const TriPiFlungGenParams *p, TriPiFlungTokenCb cb, TriPiFlungBlockCb bcb, void *u, int32_t *ot, int mot, int *ont, TriPiFlungStats *st) { (void)f;(void)pids;(void)plen;(void)p;(void)cb;(void)bcb;(void)u;(void)ot;(void)mot;(void)ont;(void)st; return -1; }
 int  tripi_flung_set_lora(TriPiFlung *f, const TriPiLoraSpec *s) { (void)f;(void)s; return -1; }
+int  tripi_flung_set_lora_scale(TriPiFlung *f, float s) { (void)f;(void)s; return -1; }
 int  tripi_flung_attach_npu_dir(TriPiFlung *f, const char *d, char *e, size_t ec) { (void)f;(void)d;(void)e;(void)ec; return -1; }
 void tripi_flung_detach_npu(TriPiFlung *f) { (void)f; }
 int  tripi_flung_attach_gpu_head(TriPiFlung *f, const TriPiFlungGpuHeadHooks *h) { (void)f;(void)h; return -1; }

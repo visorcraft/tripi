@@ -708,9 +708,9 @@ static int test_d4_restart_crash_recovery(const char *root) {
     snprintf(p1, sizeof(p1), "%s/uploads/artifacts/.tmp/stale-crash.part", dir);
     snprintf(p2, sizeof(p2), "%s/meta/.tmp-meta-crash.tmp", dir);
     snprintf(p3, sizeof(p3), "%s/meta/file-deadbeefdeadbeefdeadbeefdeadbeef.json", dir);
-    int fd = open(p1, O_WRONLY | O_CREAT | O_TRUNC, 0600); CHECK(fd >= 0); (void)write(fd, "x", 1u); close(fd);
-    fd = open(p2, O_WRONLY | O_CREAT | O_TRUNC, 0600); CHECK(fd >= 0); (void)write(fd, "{", 1u); close(fd);
-    fd = open(p3, O_WRONLY | O_CREAT | O_TRUNC, 0600); CHECK(fd >= 0); (void)write(fd, "{corrupt", 8u); close(fd);
+    int fd = open(p1, O_WRONLY | O_CREAT | O_TRUNC, 0600); CHECK(fd >= 0); CHECK(write(fd, "x", 1u) == 1); close(fd);
+    fd = open(p2, O_WRONLY | O_CREAT | O_TRUNC, 0600); CHECK(fd >= 0); CHECK(write(fd, "{", 1u) == 1); close(fd);
+    fd = open(p3, O_WRONLY | O_CREAT | O_TRUNC, 0600); CHECK(fd >= 0); CHECK(write(fd, "{corrupt", 8u) == 8); close(fd);
 
     /* Advance wall clock 120s so short_lived expired across restart while durable survives */
     mock_art_advance(&mh, 120.0);
@@ -766,8 +766,7 @@ static int test_d4_restart_crash_recovery(const char *root) {
             uint8_t b = 0;
             if (pread(tfd, &b, 1u, 0) == 1) {
                 b ^= 0xFFu;
-                (void)pwrite(tfd, &b, 1u, 0);
-                flipped = true;
+                if (pwrite(tfd, &b, 1u, 0) == 1) flipped = true;
             }
             close(tfd);
             break;

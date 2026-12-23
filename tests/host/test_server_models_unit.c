@@ -1499,7 +1499,8 @@ static void run_http_delete_extract_probe(const char *raw_http, DeleteExtractCap
     tripi_http_router_set_limits(&router, &limits);
     (void)tripi_http_router_add_conn(&router, "DELETE", "/v1/mkkv/pages/", true,
                                      TRIPI_HTTP_ROUTE_NONE, test_mkkv_del_route_cb, out);
-    (void)write(sv[1], raw_http, strlen(raw_http));
+    ssize_t wn = write(sv[1], raw_http, strlen(raw_http));
+    (void)wn;
     (void)shutdown(sv[1], SHUT_WR);
 
     TriPiHttpConn conn;
@@ -2131,7 +2132,8 @@ static void send_ollama_http_req(const TriPiHttpRouter *router, const TriPiHttpT
     out_resp[0] = '\0';
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return;
-    (void)write(sv[1], raw_req, strlen(raw_req));
+    ssize_t wn = write(sv[1], raw_req, strlen(raw_req));
+    (void)wn;
 
     TriPiHttpConn conn;
     if (tripi_http_conn_init(&conn, tp, limits, sv[0]) == 0) {

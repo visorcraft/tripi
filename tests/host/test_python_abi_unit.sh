@@ -804,15 +804,15 @@ print('  Package-relative discovery PASS:', lib.path)
 )
 
 echo "== [6/6] Verifying PEP 517 build & offline pip wheel install compatibility (when available)"
-if "$PYTHON" -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('build') else 1)"; then
-    "$PYTHON" -m build --no-isolation --wheel --outdir "$TMP/pep517_dist" "$ROOT/bindings/python" >/dev/null
+if (cd /tmp && "$PYTHON" -c "import importlib.util, sys; s = importlib.util.find_spec('build'); sys.exit(0 if (s and s.origin and importlib.util.find_spec('build.__main__')) else 1)"); then
+    (cd /tmp && "$PYTHON" -m build --no-isolation --wheel --outdir "$TMP/pep517_dist" "$ROOT/bindings/python") >/dev/null
     test -f "$TMP/pep517_dist/tripi-$(tr -d ' \t\r\n' < "$ROOT/VERSION")-py3-none-any.whl"
     echo "  PEP 517 build --no-isolation --wheel: PASS"
 else
     echo "  PEP 517 build module not installed; stdlib build_wheel.py already verified"
 fi
-if "$PYTHON" -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('pip') else 1)"; then
-    "$PYTHON" -m pip install --quiet --no-index --no-deps --target "$TMP/pip_site" "$WHL_PATH"
+if (cd /tmp && "$PYTHON" -c "import importlib.util, sys; s = importlib.util.find_spec('pip'); sys.exit(0 if (s and s.origin and importlib.util.find_spec('pip.__main__')) else 1)"); then
+    (cd /tmp && "$PYTHON" -m pip install --quiet --no-index --no-deps --target "$TMP/pip_site" "$WHL_PATH")
     (
         cd /tmp
         "$PYTHON" -I -c "

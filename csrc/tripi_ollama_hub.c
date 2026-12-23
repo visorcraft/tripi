@@ -4505,7 +4505,9 @@ static void hub_resume_sink_reset(void *ctx) {
     HubResumeSink *rs = (HubResumeSink *)ctx;
     if (rs->fd >= 0) {
         (void)lseek(rs->fd, (off_t)rs->base_offset, SEEK_SET);
-        (void)ftruncate(rs->fd, (off_t)rs->base_offset);
+        if (ftruncate(rs->fd, (off_t)rs->base_offset) != 0) {
+            /* Best-effort rewind; next write/open handles any truncation failure. */
+        }
     }
     rs->staged_bytes = rs->base_offset;
     rs->bytes_this_hop = 0u;

@@ -110,8 +110,8 @@ static bool detect_cix_p1_topology(const cpu_set_t *allowed) {
     FILE *f0 = fopen("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq", "r");
     FILE *f1 = fopen("/sys/devices/system/cpu/cpu1/cpufreq/cpuinfo_max_freq", "r");
     int m0 = 0, m1 = 0;
-    if (f0) { (void)fscanf(f0, "%d", &m0); fclose(f0); }
-    if (f1) { (void)fscanf(f1, "%d", &m1); fclose(f1); }
+    if (f0) { if (fscanf(f0, "%d", &m0) != 1) m0 = 0; fclose(f0); }
+    if (f1) { if (fscanf(f1, "%d", &m1) != 1) m1 = 0; fclose(f1); }
     if (m0 > 0 && m1 > 0) return (m0 > m1);
     return true;
 }

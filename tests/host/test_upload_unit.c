@@ -535,19 +535,46 @@ static int test_bounded_rss_and_multi_gb(const char *root) {
         chunk_buf[i] = (uint8_t)((i * 31u + 7u) & 0xFFu);
     }
 
+    /* Warm up initial chunks so lazy sanitizer/page-fault startup is settled,
+     * then measure RSS delta across the remainder of the stream. */
+    const uint64_t warmup_bytes = 4ULL * 1024ULL * 1024ULL;
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    const uint64_t max_rss_delta = 8ULL * 1024ULL * 1024ULL;
+#else
+    const uint64_t max_rss_delta = 1024ULL * 1024ULL;
+#endif
+    uint64_t sent = 0u;
+    uint64_t rss_before = 0u;
+    uint64_t rss_peak = 0u;
+    struct stat sb;
+    TriPiUploadObject obj;
+    memset(&obj, 0, sizeof(obj));
+
     TriPiUploadSession *s = NULL;
-    CHECK(tripi_upload_begin(st, &req, &s, NULL, 0u) == TRIPI_UPLOAD_OK);
+    if (tripi_upload_begin(st, &req, &s, NULL, 0u) != TRIPI_UPLOAD_OK) {
+        fprintf(stderr, "FAIL %s:%d: tripi_upload_begin failed\n", __FILE__, __LINE__);
+        goto fail_5a;
+    }
 
-    /* Warm one write to settle page faults, then measure RSS delta across the stream. */
-    CHECK(tripi_upload_write_chunk(s, chunk_buf, TRIPI_UPLOAD_WRITE_BUF_BYTES, NULL, 0u) == TRIPI_UPLOAD_OK);
-    uint64_t rss_before = read_self_rss_bytes();
-    uint64_t rss_peak = rss_before;
+    while (sent < warmup_bytes && sent < real_bytes) {
+        size_t step = TRIPI_UPLOAD_WRITE_BUF_BYTES;
+        if (real_bytes - sent < step) step = (size_t)(real_bytes - sent);
+        if (tripi_upload_write_chunk(s, chunk_buf, step, NULL, 0u) != TRIPI_UPLOAD_OK) {
+            fprintf(stderr, "FAIL %s:%d: warmup tripi_upload_write_chunk failed\n", __FILE__, __LINE__);
+            goto fail_5a;
+        }
+        sent += step;
+    }
+    rss_before = read_self_rss_bytes();
+    rss_peak = rss_before;
 
-    uint64_t sent = TRIPI_UPLOAD_WRITE_BUF_BYTES;
     while (sent < real_bytes) {
         size_t step = TRIPI_UPLOAD_WRITE_BUF_BYTES;
         if (real_bytes - sent < step) step = (size_t)(real_bytes - sent);
-        CHECK(tripi_upload_write_chunk(s, chunk_buf, step, NULL, 0u) == TRIPI_UPLOAD_OK);
+        if (tripi_upload_write_chunk(s, chunk_buf, step, NULL, 0u) != TRIPI_UPLOAD_OK) {
+            fprintf(stderr, "FAIL %s:%d: tripi_upload_write_chunk failed\n", __FILE__, __LINE__);
+            goto fail_5a;
+        }
         sent += step;
         if ((sent % (32ULL * 1024ULL * 1024ULL)) == 0u) {
             uint64_t cur = read_self_rss_bytes();
@@ -557,20 +584,47 @@ static int test_bounded_rss_and_multi_gb(const char *root) {
     uint64_t rss_after = read_self_rss_bytes();
     if (rss_after > rss_peak) rss_peak = rss_after;
     uint64_t rss_delta = (rss_peak > rss_before) ? (rss_peak - rss_before) : 0u;
-    /* Strict O(1) RSS proof across 64..256 MiB streaming (< 1 MiB delta)! */
-    CHECK(rss_delta < (1024ULL * 1024ULL));
+    /* Strict O(1) RSS proof across 64..256 MiB streaming! */
+    if (rss_delta >= max_rss_delta) {
+        fprintf(stderr,
+                "FAIL %s:%d: rss_delta=%" PRIu64 " >= max_rss_delta=%" PRIu64
+                " (rss_before=%" PRIu64 ", rss_peak=%" PRIu64 ")\n",
+                __FILE__, __LINE__, rss_delta, max_rss_delta, rss_before, rss_peak);
+        goto fail_5a;
+    }
 
-    TriPiUploadObject obj;
-    CHECK(tripi_upload_commit(s, &obj, NULL, 0u) == TRIPI_UPLOAD_OK);
+    if (tripi_upload_commit(s, &obj, NULL, 0u) != TRIPI_UPLOAD_OK) {
+        fprintf(stderr, "FAIL %s:%d: tripi_upload_commit failed\n", __FILE__, __LINE__);
+        goto fail_5a;
+    }
     tripi_upload_session_destroy(s);
+    s = NULL;
 
-    struct stat sb;
-    CHECK(stat(obj.final_path, &sb) == 0 && (uint64_t)sb.st_size == real_bytes);
+    if (!(stat(obj.final_path, &sb) == 0 && (uint64_t)sb.st_size == real_bytes)) {
+        fprintf(stderr, "FAIL %s:%d: stat size mismatch\n", __FILE__, __LINE__);
+        goto fail_5a;
+    }
 
     /* Delete immediately to reclaim /tmp space */
-    CHECK(tripi_upload_delete_object(st, TRIPI_UPLOAD_NS_MODEL_BLOB, &admin,
-                                     obj.object_id, NULL, 0u) == TRIPI_UPLOAD_OK);
+    if (tripi_upload_delete_object(st, TRIPI_UPLOAD_NS_MODEL_BLOB, &admin,
+                                   obj.object_id, NULL, 0u) != TRIPI_UPLOAD_OK) {
+        fprintf(stderr, "FAIL %s:%d: tripi_upload_delete_object failed\n", __FILE__, __LINE__);
+        goto fail_5a;
+    }
     tripi_upload_store_destroy(st);
+    st = NULL;
+    goto ok_5a;
+
+fail_5a:
+    if (s) {
+        tripi_upload_abort(s);
+        tripi_upload_session_destroy(s);
+    }
+    free(chunk_buf);
+    tripi_upload_store_destroy(st);
+    return 1;
+
+ok_5a:
 
     /* 5b. Multi-GB 64-bit arithmetic & quota check (> UINT32_MAX: 5 GiB declared & chunked) */
     MockHooksCtx mctx;
