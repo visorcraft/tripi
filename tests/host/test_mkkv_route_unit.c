@@ -193,6 +193,18 @@ static void test_opt_in_off_default(void) {
     assert(tripi_mkkv_route_resolve_mode(true, true, NULL, &m) == -1);
     assert(tripi_mkkv_route_resolve_mode(false, false, "bogus", &m) == -1);
 
+    /* Canonical + legacy env resolution: matching dual envs allowed, conflicting rejected. */
+    assert(tripi_mkkv_route_resolve_mode_env(false, false, NULL, NULL, &m) == 0 && m == TRIPI_MKKV_ROUTE_MODE_OFF);
+    assert(tripi_mkkv_route_resolve_mode_env(false, false, "on", NULL, &m) == 0 && m == TRIPI_MKKV_ROUTE_MODE_ON);
+    assert(tripi_mkkv_route_resolve_mode_env(false, false, NULL, "shadow", &m) == 0 && m == TRIPI_MKKV_ROUTE_MODE_SHADOW);
+    assert(tripi_mkkv_route_resolve_mode_env(false, false, "shadow", "shadow", &m) == 0 && m == TRIPI_MKKV_ROUTE_MODE_SHADOW);
+    assert(tripi_mkkv_route_resolve_mode_env(false, false, "on", "shadow", &m) == -1);
+    assert(tripi_mkkv_route_resolve_mode_env(false, false, "bogus", "on", &m) == -1);
+    assert(tripi_mkkv_route_resolve_mode_env(false, false, "on", "bogus", &m) == -1);
+    assert(tripi_mkkv_route_resolve_mode_env(true, false, "off", "shadow", &m) == 0 && m == TRIPI_MKKV_ROUTE_MODE_ON);
+    assert(tripi_mkkv_route_resolve_mode_env(false, true, "on", "off", &m) == 0 && m == TRIPI_MKKV_ROUTE_MODE_SHADOW);
+    assert(tripi_mkkv_route_resolve_mode_env(true, true, "on", "on", &m) == -1);
+
     TriPiMkkvRouter *router = tripi_mkkv_router_create(&cfg);
     assert(router != NULL);
     assert(tripi_mkkv_router_mode(router) == TRIPI_MKKV_ROUTE_MODE_OFF);

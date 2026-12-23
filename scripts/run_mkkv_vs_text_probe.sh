@@ -76,7 +76,7 @@ Usage: scripts/run_mkkv_vs_text_probe.sh [options]
   --global-kv-window N     Global KV window (default: 2048)
   --tmax N                 Model max context length (default: 4096)
   --max-body-mb N          Server HTTP max body MiB (default: 32)
-  --mkkv-cache-mb N        Server resident MKKV cache cap MiB (default: 128)
+  --mongrelkv-cache-mb N   Server resident MongrelKV cache cap MiB (alias: --mkkv-cache-mb; default: 128)
   --tokens CSV             Token lengths to sweep (default: 128,256,512,1024)
   --quants CSV             Quantizations to sweep (default: BF16,INT8_G32,INT4_G32)
   --scopes CSV             Scopes@offset to sweep (default: FULL_0_23@0,TOP_17_23@0,FA_5_11_17_23@64)
@@ -115,7 +115,7 @@ while [[ $# -gt 0 ]]; do
         --global-kv-window) GLOBAL_KV_WINDOW="$2"; shift 2 ;;
         --tmax)             TMAX="$2"; shift 2 ;;
         --max-body-mb)      MAX_BODY_MB="$2"; shift 2 ;;
-        --mkkv-cache-mb)    MKKV_CACHE_MB="$2"; shift 2 ;;
+        --mongrelkv-cache-mb|--mkkv-cache-mb) MKKV_CACHE_MB="$2"; shift 2 ;;
         --tokens)           TOKEN_SWEEP="$2"; shift 2 ;;
         --quants)           QUANT_SWEEP="$2"; shift 2 ;;
         --scopes)           SCOPE_SWEEP="$2"; shift 2 ;;

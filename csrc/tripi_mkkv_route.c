@@ -163,6 +163,37 @@ int tripi_mkkv_route_resolve_mode(bool cli_on, bool cli_shadow,
     return 0;
 }
 
+int tripi_mkkv_route_resolve_mode_env(bool cli_on, bool cli_shadow,
+                                      const char *env_mongrelkv,
+                                      const char *env_legacy_mkkv,
+                                      TriPiMkkvRouteMode *out_mode) {
+    if (!out_mode) return -1;
+    if (cli_on && cli_shadow) return -1;
+    if (cli_on) {
+        *out_mode = TRIPI_MKKV_ROUTE_MODE_ON;
+        return 0;
+    }
+    if (cli_shadow) {
+        *out_mode = TRIPI_MKKV_ROUTE_MODE_SHADOW;
+        return 0;
+    }
+    bool has_new = (env_mongrelkv && env_mongrelkv[0]);
+    bool has_old = (env_legacy_mkkv && env_legacy_mkkv[0]);
+    if (has_new && has_old) {
+        TriPiMkkvRouteMode m_new = TRIPI_MKKV_ROUTE_MODE_OFF;
+        TriPiMkkvRouteMode m_old = TRIPI_MKKV_ROUTE_MODE_OFF;
+        if (tripi_mkkv_route_mode_parse(env_mongrelkv, &m_new) != 0) return -1;
+        if (tripi_mkkv_route_mode_parse(env_legacy_mkkv, &m_old) != 0) return -1;
+        if (m_new != m_old) return -1;
+        *out_mode = m_new;
+        return 0;
+    }
+    if (has_new) return tripi_mkkv_route_mode_parse(env_mongrelkv, out_mode);
+    if (has_old) return tripi_mkkv_route_mode_parse(env_legacy_mkkv, out_mode);
+    *out_mode = TRIPI_MKKV_ROUTE_MODE_OFF;
+    return 0;
+}
+
 /* ============================================================================
  * Overflow-Safe Checked Capacity Verification
  * ============================================================================ */

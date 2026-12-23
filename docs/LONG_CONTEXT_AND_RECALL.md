@@ -254,7 +254,7 @@ Because `tripi_gemma4_inject_mkkv_v2()` detaches, resets, and clears active KV r
 | Portable `--dry-run` harness validation | Exit 0, valid JSON, zero fabricated metrics, exact/approx separation, explicit skips | **PASS** (host-verified) |
 | Live Gemma-4 E2B layout guard (`own_lim=15, swa_stride=5`) | Skip all `0..23` Bolt-42L scopes cleanly with `layer_out_of_range_for_own_lim` / `global_layer_layout_mismatch` | **`MEASURED` (`0c34462`)** — `RC=0`, `verdict=NO_GO_RETAIN_MANUAL_ONLY` |
 | Standalone live Zhouyi V3 NPU page capture (`tripi-capture-mkkv` on `Nemotron-3.5-Bolt-E4B`, `own_lim=24`) | Capture & self-validate real DMA KV blob (`tripi_mkkv_parse` + numeric validation) | **`MEASURED` (`0c34462`)** — `RC=0`, `scope_id=0 (FULL_0_23)`, `INT8_G32`, `128t`, `24` layers, `3,899,988 B` (`3.8 MiB`), `capture=1,446.58 ms` (`prefill=634.35 ms`, `encode=812.22 ms`) |
-| Exact-replacement latency gain vs. Arm A (cold Turn 1 **and** warm repeated turns, `Bolt-E4B`) | `>= 15%` lower median E2E **OR** `>= 25%` lower median TTFT on verified `FULL_0_23@0` | **PENDING** (`scripts/run_mkkv_vs_text_probe.sh` reordered to pre-capture before launching `tripi-server`; paired Arm A vs. Arm B run queued; keep `--mkkv-auto-route off`) |
+| Exact-replacement latency gain vs. Arm A (cold Turn 1 **and** warm repeated turns, `Bolt-E4B`) | `>= 15%` lower median E2E **OR** `>= 25%` lower median TTFT on verified `FULL_0_23@0` | **PENDING** (`scripts/run_mkkv_vs_text_probe.sh` reordered to pre-capture before launching `tripi-server`; paired Arm A vs. Arm B run queued; keep `--mongrelkv-auto-route off`) |
 | Exact-match QA preservation (pre-declared strata, `n >= 24`) | `<= 1.0 pp` exact-match QA loss vs. Arm A | **PENDING** (paired Bolt-E4B board run queued) |
 | Approximate modes (`TOP_17_23`, nonzero-offset `FA_5_11_17_23`) | Strictly excluded from R6 promotion gate pending independent semantic proof | **ENFORCED** |
 
@@ -270,11 +270,11 @@ bash scripts/run_mkkv_vs_text_probe.sh \
 
 ## Automatic Resident-Page Routing (R6, Opt-In)
 
-[`csrc/tripi_mkkv_route.h`](../csrc/tripi_mkkv_route.h) and [`csrc/tripi_mkkv_route.c`](../csrc/tripi_mkkv_route.c) implement the server-only opt-in automatic resident-page router (`--mkkv-auto-route` / `--mkkv-auto-route-shadow`, `TRIPI_MKKV_AUTO_ROUTE=off|shadow|on`, default **`off`**; never exported in `libtripi_engine.map`).
+[`csrc/tripi_mkkv_route.h`](../csrc/tripi_mkkv_route.h) and [`csrc/tripi_mkkv_route.c`](../csrc/tripi_mkkv_route.c) implement the server-only opt-in automatic resident-page router (canonical `--mongrelkv-auto-route` / `--mongrelkv-auto-route-shadow`, `TRIPI_MONGRELKV_AUTO_ROUTE=off|shadow|on`, default **`off`**; legacy `--mkkv-auto-route` / `--mkkv-auto-route-shadow` / `TRIPI_MKKV_AUTO_ROUTE` aliases remain accepted; never exported in `libtripi_engine.map`; Tier-1 C symbols/metrics `tripi_mkkv_*` remain frozen).
 
 ### Safety, Provenance & Capacity Guarantees
 
-1. **Opt-in default `off` + shadow comparison:** Default execution never auto-routes resident pages. `--mkkv-auto-route-shadow` evaluates every gate and logs shadow comparisons against R5 outcomes (`tripi_mkkv_auto_route_shadow_r5_total`) without retaining page references or mutating request execution.
+1. **Opt-in default `off` + shadow comparison:** Default execution never auto-routes resident pages. `--mongrelkv-auto-route-shadow` (alias `--mkkv-auto-route-shadow`) evaluates every gate and logs shadow comparisons against R5 outcomes (`tripi_mkkv_auto_route_shadow_r5_total`) without retaining page references or mutating request execution.
 2. **Server-verified provenance only (R4 invariant):** Automatic lookup uses `tripi_mkkv_cache_lookup_auto_by_doc()` keyed on authenticated `(tenant_id, doc_id, ctx_compat_sha256, compatible_prefix_sha256)`. Client-uploaded pages (`TRIPI_MKKV_PROV_CLIENT_UNTRUSTED`) and forged metadata claims are rejected and never auto-routed.
 3. **Proven exact replacement only:** Restricted strictly to `TRIPI_MKKV_ROUTE_ALLOWED_FULL_ZERO_OFFSET` (`FULL_0_23` complete 24-layer prefix at `pos_offset == 0`) with bit-exact rendered prefix token verification and non-empty remaining tail (`tail_tokens >= 1`). Approximate partial-layer (`TOP_17_23`) and nonzero-offset (`FA_5_11_17_23`) pages are unconditionally excluded from automatic selection.
 4. **Pre-merge exclusion & checked capacity arithmetic:** Executed **before** merging recall text, falling back cleanly to text recall on explicit manual MKKV handles/blobs, multimodal media, count-only requests, unauthorized/non-dominant multi-doc candidates, or incompatible options (active LoRA adapters, grammar/JSON schema/regex constraints, beam search / multi-choice, literal hints). All capacity checks use overflow-safe `uint64_t` arithmetic verifying `offset + page <= local_kv_ring`, `offset + page + tail <= kv_window` (when bounded), strict `offset + page + tail < global_kv_ring`, and strict `< tmax` with positive generation room (`max_new >= 1`, `offset + page + tail + max_new <= tmax`).
@@ -284,7 +284,7 @@ bash scripts/run_mkkv_vs_text_probe.sh \
 
 Automatic routing is strictly additive and can be rolled back immediately with zero data migration:
 
-- **Disable active routing:** Remove `--mkkv-auto-route` or set `TRIPI_MKKV_AUTO_ROUTE=off` (or switch to `--mkkv-auto-route-shadow` to keep collecting shadow diagnostics without affecting serving latency).
+- **Disable active routing:** Remove `--mongrelkv-auto-route` (or legacy `--mkkv-auto-route`) or set `TRIPI_MONGRELKV_AUTO_ROUTE=off` (or switch to `--mongrelkv-auto-route-shadow` to keep collecting shadow diagnostics without affecting serving latency).
 - **Manual MKKV API remains intact:** Explicit `POST /v1/mongrelkv/pages`, `DELETE /v1/mongrelkv/pages/{handle}`, `mongrel_kv_page_handle`, and inline `mongrel_kv_v2_b64` continue to work identically regardless of R5/R6 state, and explicit manual handles always take precedence over automatic routing.
 
 ## Tenant & Conversation Isolation (R2)

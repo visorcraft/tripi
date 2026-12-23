@@ -134,7 +134,9 @@ typedef struct {
 } FileManifestEntry;
 
 /* Open-addressed Corpus Document-Frequency table for real-time IDF distillation */
-#define DF_BUCKETS 16384u
+#define DF_BUCKETS_INIT 4096u
+#define DF_BUCKETS_MAX  131072u
+#define DF_PROBE_MAX    32u
 typedef struct {
     uint64_t hash;
     uint32_t df;
@@ -190,6 +192,8 @@ struct TriPiRecallStore {
     size_t             n_manifest;
     size_t             cap_manifest;
     DfSlot            *df_tab;
+    uint32_t           df_cap;
+    uint32_t           df_used;
     uint32_t           df_total_chunks;
     uint32_t           df_doc_seq;
 
@@ -653,8 +657,73 @@ int tripi_recall_scope_derive_key(const TriPiRecallScope *scope, char out_key[TR
 /* ============================================================================
  * 3. Corpus-IDF Table Helpers
  * ============================================================================ */
+static bool df_grow_locked(TriPiRecallStore *rs, uint32_t target_cap) {
+    if (!rs || !rs->df_tab || rs->df_cap >= DF_BUCKETS_MAX) return false;
+    uint32_t new_cap = rs->df_cap ? rs->df_cap : DF_BUCKETS_INIT;
+    while (new_cap < target_cap && new_cap < DF_BUCKETS_MAX) {
+        new_cap <<= 1u;
+    }
+    if (new_cap > DF_BUCKETS_MAX) new_cap = DF_BUCKETS_MAX;
+    if (new_cap <= rs->df_cap) return false;
+
+    DfSlot *ntab = (DfSlot *)calloc(new_cap, sizeof(DfSlot));
+    if (!ntab) return false;
+
+    uint32_t mask = new_cap - 1u;
+    uint32_t used = 0u;
+    for (uint32_t i = 0u; i < rs->df_cap; i++) {
+        uint64_t h = rs->df_tab[i].hash;
+        if (h == 0u) continue;
+        uint32_t idx = (uint32_t)(h & mask);
+        for (uint32_t probe = 0u; probe < new_cap; probe++) {
+            DfSlot *sl = &ntab[(idx + probe) & mask];
+            if (sl->hash == 0u) {
+                *sl = rs->df_tab[i];
+                used++;
+                break;
+            }
+        }
+    }
+    free(rs->df_tab);
+    rs->df_tab  = ntab;
+    rs->df_cap  = new_cap;
+    rs->df_used = used;
+    return true;
+}
+
+static void df_put_raw_locked(TriPiRecallStore *rs, uint64_t h, uint32_t df, uint32_t last_doc_seq) {
+    if (!rs || !rs->df_tab || rs->df_cap == 0u || h == 0u) return;
+    if ((uint64_t)(rs->df_used + 1u) * 10u >= (uint64_t)rs->df_cap * 6u &&
+        rs->df_cap < DF_BUCKETS_MAX) {
+        (void)df_grow_locked(rs, rs->df_cap * 2u);
+    }
+    for (int attempt = 0; attempt < 2; attempt++) {
+        uint32_t mask = rs->df_cap - 1u;
+        uint32_t idx  = (uint32_t)(h & mask);
+        for (uint32_t probe = 0u; probe < DF_PROBE_MAX; probe++) {
+            DfSlot *sl = &rs->df_tab[(idx + probe) & mask];
+            if (sl->hash == 0u) {
+                sl->hash         = h;
+                sl->df           = df;
+                sl->last_doc_seq = last_doc_seq;
+                rs->df_used++;
+                return;
+            }
+            if (sl->hash == h) {
+                sl->df           = df;
+                sl->last_doc_seq = last_doc_seq;
+                return;
+            }
+        }
+        if (attempt == 0 && rs->df_cap < DF_BUCKETS_MAX && df_grow_locked(rs, rs->df_cap * 2u)) {
+            continue;
+        }
+        break;
+    }
+}
+
 static void df_record_chunk(TriPiRecallStore *rs, const char *text, size_t len) {
-    if (!rs || !rs->df_tab || !text || len == 0) return;
+    if (!rs || !rs->df_tab || rs->df_cap == 0u || !text || len == 0) return;
     uint32_t seq = ++rs->df_doc_seq;
     rs->df_total_chunks++;
     size_t i = 0;
@@ -663,48 +732,67 @@ static void df_record_chunk(TriPiRecallStore *rs, const char *text, size_t len) 
         size_t s = i;
         while (i < len && (isalnum((unsigned char)text[i]) || text[i] == '_')) i++;
         if (i - s >= 3u) {
+            if ((uint64_t)(rs->df_used + 1u) * 10u >= (uint64_t)rs->df_cap * 6u &&
+                rs->df_cap < DF_BUCKETS_MAX) {
+                (void)df_grow_locked(rs, rs->df_cap * 2u);
+            }
             uint64_t h = fnv1a_lower(text + s, i - s);
-            uint32_t idx = (uint32_t)(h & (DF_BUCKETS - 1u));
-            for (uint32_t probe = 0; probe < 16u; probe++) {
-                DfSlot *sl = &rs->df_tab[(idx + probe) & (DF_BUCKETS - 1u)];
-                if (sl->hash == 0) {
-                    sl->hash = h;
-                    sl->df   = 1u;
-                    sl->last_doc_seq = seq;
-                    break;
-                }
-                if (sl->hash == h) {
-                    if (sl->last_doc_seq != seq) {
-                        sl->df++;
+            for (int attempt = 0; attempt < 2; attempt++) {
+                uint32_t mask = rs->df_cap - 1u;
+                uint32_t idx  = (uint32_t)(h & mask);
+                bool placed   = false;
+                for (uint32_t probe = 0u; probe < DF_PROBE_MAX; probe++) {
+                    DfSlot *sl = &rs->df_tab[(idx + probe) & mask];
+                    if (sl->hash == 0u) {
+                        sl->hash         = h;
+                        sl->df           = 1u;
                         sl->last_doc_seq = seq;
+                        rs->df_used++;
+                        placed = true;
+                        break;
                     }
-                    break;
+                    if (sl->hash == h) {
+                        if (sl->last_doc_seq != seq) {
+                            sl->df++;
+                            sl->last_doc_seq = seq;
+                        }
+                        placed = true;
+                        break;
+                    }
                 }
+                if (placed) break;
+                if (attempt == 0 && rs->df_cap < DF_BUCKETS_MAX &&
+                    df_grow_locked(rs, rs->df_cap * 2u)) {
+                    continue;
+                }
+                break;
             }
         }
     }
 }
 
 static uint32_t df_lookup_raw(const TriPiRecallStore *rs, const char *term, size_t len) {
-    if (!rs || !rs->df_tab || rs->df_total_chunks < 4u || !term || len < 2u) return 0u;
-    uint64_t h = fnv1a_lower(term, len);
-    uint32_t idx = (uint32_t)(h & (DF_BUCKETS - 1u));
-    for (uint32_t probe = 0; probe < 16u; probe++) {
-        const DfSlot *sl = &rs->df_tab[(idx + probe) & (DF_BUCKETS - 1u)];
-        if (sl->hash == 0) break;
+    if (!rs || !rs->df_tab || rs->df_cap == 0u || rs->df_total_chunks < 4u || !term || len < 2u) return 0u;
+    uint64_t h    = fnv1a_lower(term, len);
+    uint32_t mask = rs->df_cap - 1u;
+    uint32_t idx  = (uint32_t)(h & mask);
+    for (uint32_t probe = 0u; probe < DF_PROBE_MAX; probe++) {
+        const DfSlot *sl = &rs->df_tab[(idx + probe) & mask];
+        if (sl->hash == 0u) break;
         if (sl->hash == h) return sl->df;
     }
     return 0u;
 }
 
 static double df_term_idf(const TriPiRecallStore *rs, const char *term, size_t len) {
-    if (!rs || !rs->df_tab || rs->df_total_chunks == 0 || len < 2u) return 1.0;
-    uint64_t h = fnv1a_lower(term, len);
-    uint32_t idx = (uint32_t)(h & (DF_BUCKETS - 1u));
-    uint32_t df = 0;
-    for (uint32_t probe = 0; probe < 16u; probe++) {
-        const DfSlot *sl = &rs->df_tab[(idx + probe) & (DF_BUCKETS - 1u)];
-        if (sl->hash == 0) break;
+    if (!rs || !rs->df_tab || rs->df_cap == 0u || rs->df_total_chunks == 0 || len < 2u) return 1.0;
+    uint64_t h    = fnv1a_lower(term, len);
+    uint32_t mask = rs->df_cap - 1u;
+    uint32_t idx  = (uint32_t)(h & mask);
+    uint32_t df   = 0;
+    for (uint32_t probe = 0u; probe < DF_PROBE_MAX; probe++) {
+        const DfSlot *sl = &rs->df_tab[(idx + probe) & mask];
+        if (sl->hash == 0u) break;
         if (sl->hash == h) { df = sl->df; break; }
     }
     return log(((double)rs->df_total_chunks + 1.0) / ((double)df + 1.0)) + 1.0;
@@ -821,7 +909,7 @@ static int recall_meta_save_locked(TriPiRecallStore *rs) {
 
     uint32_t n_plan_df = 0;
     if (rs->df_tab) {
-        for (uint32_t i = 0; i < DF_BUCKETS; i++) {
+        for (uint32_t i = 0; i < rs->df_cap; i++) {
             if (rs->df_tab[i].hash != 0) n_plan_df++;
         }
     }
@@ -891,7 +979,7 @@ static int recall_meta_save_locked(TriPiRecallStore *rs) {
         off += sizeof(dm);
     }
     if (rs->df_tab) {
-        for (uint32_t i = 0; i < DF_BUCKETS; i++) {
+        for (uint32_t i = 0; i < rs->df_cap; i++) {
             if (rs->df_tab[i].hash == 0) continue;
             PlanDfDisk pd;
             memset(&pd, 0, sizeof(pd));
@@ -998,7 +1086,7 @@ static int recall_meta_load_unlocked(TriPiRecallStore *rs) {
         return -1;
     }
     if (hdr.magic != TRIPI_RECALL_META_MAGIC || (hdr.version != 1u && hdr.version != 2u) ||
-        hdr.n_metas > TRIPI_RECALL_META_MAX_REC || hdr.n_plan_df > DF_BUCKETS ||
+        hdr.n_metas > TRIPI_RECALL_META_MAX_REC || hdr.n_plan_df > DF_BUCKETS_MAX ||
         hdr.n_recall_df > TRIPI_RECALL_META_MAX_REC || hdr.embed_dim < 0 || hdr.embed_dim > 8192) {
         close(fd);
         fprintf(stderr, "[tripi_recall_plan] ignoring invalid metadata sidecar %s\n", meta_path);
@@ -1091,22 +1179,27 @@ static int recall_meta_load_unlocked(TriPiRecallStore *rs) {
 
     /* Decode PlanDfDisk[] */
     if (rs->df_tab && hdr.n_plan_df > 0) {
-        memset(rs->df_tab, 0, DF_BUCKETS * sizeof(DfSlot));
+        uint32_t want_cap = DF_BUCKETS_INIT;
+        while (want_cap < DF_BUCKETS_MAX &&
+               (uint64_t)hdr.n_plan_df * 10u >= (uint64_t)want_cap * 6u) {
+            want_cap <<= 1u;
+        }
+        DfSlot *ntab = (DfSlot *)calloc(want_cap, sizeof(DfSlot));
+        if (ntab) {
+            free(rs->df_tab);
+            rs->df_tab  = ntab;
+            rs->df_cap  = want_cap;
+            rs->df_used = 0u;
+        } else {
+            memset(rs->df_tab, 0, rs->df_cap * sizeof(DfSlot));
+            rs->df_used = 0u;
+        }
         for (uint32_t i = 0; i < hdr.n_plan_df; i++) {
             PlanDfDisk pd;
             memcpy(&pd, payload + off, sizeof(pd));
             off += sizeof(pd);
-            if (pd.hash == 0) continue;
-            uint32_t idx = (uint32_t)(pd.hash & (DF_BUCKETS - 1u));
-            for (uint32_t probe = 0; probe < 16u; probe++) {
-                DfSlot *sl = &rs->df_tab[(idx + probe) & (DF_BUCKETS - 1u)];
-                if (sl->hash == 0 || sl->hash == pd.hash) {
-                    sl->hash         = pd.hash;
-                    sl->df           = pd.df;
-                    sl->last_doc_seq = pd.last_doc_seq;
-                    break;
-                }
-            }
+            if (pd.hash == 0u) continue;
+            df_put_raw_locked(rs, pd.hash, pd.df, pd.last_doc_seq);
         }
     } else {
         off += (size_t)hdr.n_plan_df * sizeof(PlanDfDisk);
@@ -1653,7 +1746,9 @@ static TriPiRecallStore *recall_store_open_internal(
         snprintf(rs->bound_scope_key, sizeof(rs->bound_scope_key), "%s", bound_scope_key_opt);
     }
     rs->embed_dim = (embed_dim > 0) ? embed_dim : 0;
-    rs->df_tab    = (DfSlot *)calloc(DF_BUCKETS, sizeof(DfSlot));
+    rs->df_cap    = DF_BUCKETS_INIT;
+    rs->df_used   = 0u;
+    rs->df_tab    = (DfSlot *)calloc(rs->df_cap, sizeof(DfSlot));
 
     /* Optional external libmongreldb.so remains dynamically loaded; in-tree
      * libtripi_recall.so uses centralized typed binding (R4b). */
@@ -3070,7 +3165,60 @@ void tripi_recall_rerank_hits(
 
     if (n_hits > 1) {
         qsort(entries, (size_t)n_hits, sizeof(RerankEntry), cmp_rerank_entry);
-        for (int i = 0; i < n_hits; i++) tmp[i] = hits[entries[i].orig_idx];
+        /* Per-file diversity damping over top-64 entries: preserves rank #0 strictly,
+         * keeps relevance_score untouched, and prevents one file's chunks from crowding
+         * out corroborating files in multi-file queries. */
+        int div_n = (n_hits < 64) ? n_hits : 64;
+        bool picked[64];
+        int  order[64];
+        memset(picked, 0, sizeof(picked));
+        picked[0] = true;
+        order[0]  = 0;
+
+        for (int pos = 1; pos < div_n; pos++) {
+            int    best_j   = -1;
+            double best_eff = -1e30;
+            for (int j = 0; j < div_n; j++) {
+                if (picked[j]) continue;
+                const char *cdoc = hits[entries[j].orig_idx].doc_id;
+                const char *cbase = strrchr(cdoc, '/');
+                cbase = cbase ? (cbase + 1) : cdoc;
+                const char *cdot = strrchr(cbase, '.');
+                size_t cstem_len = (cdot && cdot > cbase) ? (size_t)(cdot - cbase) : strlen(cbase);
+
+                int doc_cnt  = 0;
+                int stem_cnt = 0;
+                if (cdoc[0]) {
+                    for (int p = 0; p < pos; p++) {
+                        const char *pdoc = hits[entries[order[p]].orig_idx].doc_id;
+                        if (!pdoc[0]) continue;
+                        if (strcmp(cdoc, pdoc) == 0) doc_cnt++;
+                        const char *pbase = strrchr(pdoc, '/');
+                        pbase = pbase ? (pbase + 1) : pdoc;
+                        const char *pdot = strrchr(pbase, '.');
+                        size_t pstem_len = (pdot && pdot > pbase) ? (size_t)(pdot - pbase) : strlen(pbase);
+                        if (cstem_len > 0u && cstem_len == pstem_len &&
+                            memcmp(cbase, pbase, cstem_len) == 0) {
+                            stem_cnt++;
+                        }
+                    }
+                }
+                double mul = 1.0;
+                for (int k = 0; k < doc_cnt; k++) mul *= 0.65;
+                if (stem_cnt >= 2) {
+                    for (int k = 1; k < stem_cnt; k++) mul *= 0.85;
+                }
+                double eff = entries[j].score * mul;
+                if (best_j < 0 || eff > best_eff + 1e-12) {
+                    best_j   = j;
+                    best_eff = eff;
+                }
+            }
+            picked[best_j] = true;
+            order[pos]     = best_j;
+        }
+        for (int i = 0; i < div_n; i++) tmp[i] = hits[entries[order[i]].orig_idx];
+        for (int i = div_n; i < n_hits; i++) tmp[i] = hits[entries[i].orig_idx];
         memcpy(hits, tmp, (size_t)n_hits * sizeof(TriPiRecallHit));
     }
     free(entries);

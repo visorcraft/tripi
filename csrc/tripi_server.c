@@ -9033,8 +9033,8 @@ static void print_usage(const char *prog) {
         "  --episodic-state-dir <dir> Optional directory for persisted episodic archive FIFO/epoch metadata\n"
         "  --episodic-pressure-ratio <f> Logical context pressure trigger ratio (0.0..1.0, default: 0.70)\n"
         "  --episodic-tool-chars <n>  Oversized tool output archival threshold in UTF-8 chars (default: 2048)\n"
-        "  --mkkv-auto-route          Opt-in automatic resident Gemma-4 MKKV page routing (default: off)\n"
-        "  --mkkv-auto-route-shadow   Opt-in shadow evaluation for MKKV auto-routing (exclusive with --mkkv-auto-route)\n"
+        "  --mongrelkv-auto-route     Opt-in automatic resident Gemma-4 MongrelKV page routing (alias: --mkkv-auto-route; default: off)\n"
+        "  --mongrelkv-auto-route-shadow Opt-in shadow evaluation for MongrelKV auto-routing (alias: --mkkv-auto-route-shadow; exclusive with on)\n"
         "  --max-body-mb <1..4096>    Maximum HTTP request body size in MiB (default: 32)\n"
         "  --shutdown-grace-ms <ms>   Graceful drain wait before forced cancel (0..600000, default: 30000)\n"
         "  --http-keep-alive-ms <ms>  Opt-in HTTP/1.1 keep-alive idle timeout (0=off..300000, default: 0)\n"
@@ -9342,10 +9342,10 @@ int main(int argc, char **argv) {
             episodic_tool_chars = (size_t)tc;
             episodic_tool_chars_set = true;
         }
-        else if (strcmp(a, "--mkkv-auto-route") == 0) {
+        else if (strcmp(a, "--mongrelkv-auto-route") == 0 || strcmp(a, "--mkkv-auto-route") == 0) {
             mkkv_auto_cli_on = true;
         }
-        else if (strcmp(a, "--mkkv-auto-route-shadow") == 0) {
+        else if (strcmp(a, "--mongrelkv-auto-route-shadow") == 0 || strcmp(a, "--mkkv-auto-route-shadow") == 0) {
             mkkv_auto_cli_shadow = true;
         }
         else if (strcmp(a, "--template") == 0 && i + 1 < argc) tmpl = argv[++i];
@@ -9864,11 +9864,13 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* R6: Resolve MKKV auto-route mode (CLI > TRIPI_MKKV_AUTO_ROUTE env > default OFF) */
+    /* R6: Resolve MongrelKV auto-route mode (CLI > TRIPI_MONGRELKV_AUTO_ROUTE > TRIPI_MKKV_AUTO_ROUTE > OFF) */
     TriPiMkkvRouteMode mkkv_route_mode = TRIPI_MKKV_ROUTE_MODE_OFF;
-    if (tripi_mkkv_route_resolve_mode(mkkv_auto_cli_on, mkkv_auto_cli_shadow,
-                                      getenv("TRIPI_MKKV_AUTO_ROUTE"), &mkkv_route_mode) != 0) {
-        fprintf(stderr, "error: invalid or conflicting --mkkv-auto-route / --mkkv-auto-route-shadow / TRIPI_MKKV_AUTO_ROUTE\n");
+    if (tripi_mkkv_route_resolve_mode_env(mkkv_auto_cli_on, mkkv_auto_cli_shadow,
+                                          getenv("TRIPI_MONGRELKV_AUTO_ROUTE"),
+                                          getenv("TRIPI_MKKV_AUTO_ROUTE"),
+                                          &mkkv_route_mode) != 0) {
+        fprintf(stderr, "error: invalid or conflicting --mongrelkv-auto-route / --mongrelkv-auto-route-shadow (aliases: --mkkv-*) / TRIPI_MONGRELKV_AUTO_ROUTE / TRIPI_MKKV_AUTO_ROUTE\n");
         return 2;
     }
 

@@ -131,7 +131,7 @@ void tripi_recall_arbiter_config_default(TriPiRecallArbiterConfig *cfg) {
     cfg->default_pack_ms_per_tok    = 0.02;
     cfg->ewma_alpha                 = 0.20;
     cfg->evidence_value_ms_balanced = 160.0;
-    cfg->evidence_value_ms_strict   = 110.0;
+    cfg->evidence_value_ms_strict   = 155.0;
     cfg->strict_utility_margin_ms   = 20.0;
     cfg->explicit_min_score         = 0.0;
     cfg->explicit_min_score_set     = false;
@@ -275,7 +275,7 @@ TriPiRecallArbiter *tripi_recall_arbiter_create(const TriPiRecallArbiterConfig *
         arb->cfg.evidence_value_ms_balanced = 160.0;
     }
     if (!isfinite(arb->cfg.evidence_value_ms_strict) || arb->cfg.evidence_value_ms_strict <= 0.0) {
-        arb->cfg.evidence_value_ms_strict = 110.0;
+        arb->cfg.evidence_value_ms_strict = 155.0;
     }
     if (!isfinite(arb->cfg.strict_utility_margin_ms) || arb->cfg.strict_utility_margin_ms < 0.0) {
         arb->cfg.strict_utility_margin_ms = 20.0;

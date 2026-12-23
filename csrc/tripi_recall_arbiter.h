@@ -125,7 +125,7 @@ typedef struct {
     double                 default_pack_ms_per_tok;    /* default 0.02 */
     double                 ewma_alpha;                 /* default 0.20 */
     double                 evidence_value_ms_balanced; /* default 160.0 */
-    double                 evidence_value_ms_strict;   /* default 110.0 */
+    double                 evidence_value_ms_strict;   /* default 155.0 */
     double                 strict_utility_margin_ms;   /* default 20.0 */
     double                 explicit_min_score;         /* CLI --recall-min-score override */
     bool                   explicit_min_score_set;

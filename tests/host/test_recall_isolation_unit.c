@@ -1277,6 +1277,60 @@ static void test_concurrent_four_tenants_tsan(const char *root_dir) {
     tripi_recall_store_close(rs);
 }
 
+/* 7. Dynamic df_tab growth beyond legacy 16384-bucket cap + TRM1 sync/reopen round-trip */
+static void test_dynamic_df_tab_growth_and_reload(const char *root_dir) {
+    char db_dir[1024];
+    snprintf(db_dir, sizeof(db_dir), "%s/db_df_grow", root_dir);
+
+    TriPiRecallStore *rs = tripi_recall_store_open_ex(db_dir, NULL, "@self", true, 0, NULL);
+    CHECK(rs != NULL, "df grow open");
+
+    TriPiRecallScope sc;
+    CHECK(tripi_recall_scope_init_tenant(&sc, "df_grow_tenant", false) == 0, "df grow scope");
+
+    /* Generate > 17,500 distinct synthetic tokens in batches of 500 per chunk (36 chunks) */
+    const int n_chunks = 36;
+    const int toks_per_chunk = 500;
+    char *buf = (char *)malloc(16384u);
+    CHECK(buf != NULL, "df grow buf");
+    if (buf) {
+        int seq = 0;
+        for (int c = 0; c < n_chunks; c++) {
+            size_t off = 0u;
+            for (int k = 0; k < toks_per_chunk; k++) {
+                off += (size_t)snprintf(buf + off, 16384u - off, "dfgrowtok_%05d ", seq++);
+            }
+            char did[64];
+            snprintf(did, sizeof(did), "df_doc_%02d.txt", c);
+            int nc = tripi_recall_plan_ingest_scoped(rs, &sc, did, buf, off, NULL, NULL, 16000, 0);
+            CHECK(nc >= 1, "df grow ingest chunk %d (rc=%d)", c, nc);
+        }
+        free(buf);
+    }
+
+    uint32_t tot_chunks = tripi_recall_plan_scope_df_chunks(rs, &sc);
+    CHECK(tot_chunks >= 36u, "df grow total chunks=%u", tot_chunks);
+    const char *late_tok = "dfgrowtok_17990";
+    double expected_df1_idf = log(((double)tot_chunks + 1.0) / 2.0) + 1.0;
+    double late_idf = tripi_recall_plan_scope_term_idf(rs, &sc, late_tok, strlen(late_tok));
+    CHECK(fabs(late_idf - expected_df1_idf) < 1e-9,
+          "late token beyond 16384 cap must keep df=1 (got idf=%.9f expected=%.9f)",
+          late_idf, expected_df1_idf);
+
+    CHECK(tripi_recall_plan_sync_all(rs) == 0, "df grow sync");
+    tripi_recall_store_close(rs);
+
+    /* Reopen and verify grown df_tab round-trips cleanly from TRM1 sidecar */
+    rs = tripi_recall_store_open_ex(db_dir, NULL, "@self", false, 0, NULL);
+    CHECK(rs != NULL, "df grow reopen");
+    uint32_t tot_after = tripi_recall_plan_scope_df_chunks(rs, &sc);
+    double late_idf_after = tripi_recall_plan_scope_term_idf(rs, &sc, late_tok, strlen(late_tok));
+    CHECK(tot_after == tot_chunks && fabs(late_idf_after - expected_df1_idf) < 1e-9,
+          "reopened df_tab must preserve late token df=1 (chunks %u->%u idf %.9f->%.9f)",
+          tot_chunks, tot_after, expected_df1_idf, late_idf_after);
+    tripi_recall_store_close(rs);
+}
+
 int main(void) {
     char tmp_dir[256];
     snprintf(tmp_dir, sizeof(tmp_dir), "/tmp/tripi_recall_iso_test_%ld", (long)getpid());
@@ -1292,6 +1346,7 @@ int main(void) {
     test_forged_ep_filenames_in_index_path(tmp_dir);
     test_tool_archive_and_pld_privacy_guard(tmp_dir);
     test_concurrent_four_tenants_tsan(tmp_dir);
+    test_dynamic_df_tab_growth_and_reload(tmp_dir);
 
     rm_tree(tmp_dir);
 

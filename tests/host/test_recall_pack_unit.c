@@ -16,6 +16,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
 #include <string.h>
 
 /* Minimal link stubs for symbols referenced by other (untested) functions in tripi_recall_plan.c */
@@ -571,6 +572,45 @@ static void test_scope_stitch_isolation_and_ep_guard(void) {
           "reserved ep:: prefix detection failed");
 }
 
+/* 11. Per-file diversity damping preserves rank #0, promotes corroborating files, and is deterministic */
+static void test_rerank_per_file_diversity(void) {
+    const char *q = "tripi_div_symbol_alpha";
+    TriPiRecallHit h[5];
+    h[0] = make_hit(201, "csrc/tripi_mod_a.c",   0, 100,  1, 10, "[csrc/tripi_mod_a.c:L1-L10]\ntripi_div_symbol_alpha();\n");
+    h[1] = make_hit(202, "csrc/tripi_mod_a.c", 100, 200, 11, 20, "[csrc/tripi_mod_a.c:L11-L20]\ntripi_div_symbol_alpha();\n");
+    h[2] = make_hit(203, "csrc/tripi_mod_a.c", 200, 300, 21, 30, "[csrc/tripi_mod_a.c:L21-L30]\ntripi_div_symbol_alpha();\n");
+    h[3] = make_hit(204, "csrc/tripi_mod_a.c", 300, 400, 31, 40, "[csrc/tripi_mod_a.c:L31-L40]\ntripi_div_symbol_alpha();\n");
+    h[4] = make_hit(205, "csrc/tripi_mod_b.c",   0, 100,  1, 10, "[csrc/tripi_mod_b.c:L1-L10]\ntripi_div_symbol_alpha();\n");
+    uint8_t fm[5] = { 1, 1, 1, 1, 1 };
+    int     sp[5] = { 0, 1, 2, 3, 4 };
+    tripi_recall_rerank_hits(NULL, q, strlen(q), h, fm, sp, 5);
+
+    /* Rank #0 stays best tripi_mod_a.c chunk (201) */
+    CHECK(h[0].chunk_id == 201, "diversity must preserve rank #0 (got %lld)", (long long)h[0].chunk_id);
+    /* Second distinct file (205) must rise ahead of 2nd/3rd/4th chunks of tripi_mod_a.c into top-2 */
+    CHECK(h[1].chunk_id == 205, "corroborating file tripi_mod_b.c (205) must rise to rank #1 (got %lld)",
+          (long long)h[1].chunk_id);
+    /* Standalone relevance_score preserved identically for identical body evidence */
+    CHECK(fabs(h[0].relevance_score - h[1].relevance_score) < 1e-9,
+          "diversity must not mutate relevance_score (%.4f vs %.4f)",
+          h[0].relevance_score, h[1].relevance_score);
+
+    /* Permutation determinism */
+    TriPiRecallHit hp[5];
+    hp[0] = make_hit(204, "csrc/tripi_mod_a.c", 300, 400, 31, 40, "[csrc/tripi_mod_a.c:L31-L40]\ntripi_div_symbol_alpha();\n");
+    hp[1] = make_hit(205, "csrc/tripi_mod_b.c",   0, 100,  1, 10, "[csrc/tripi_mod_b.c:L1-L10]\ntripi_div_symbol_alpha();\n");
+    hp[2] = make_hit(202, "csrc/tripi_mod_a.c", 100, 200, 11, 20, "[csrc/tripi_mod_a.c:L11-L20]\ntripi_div_symbol_alpha();\n");
+    hp[3] = make_hit(201, "csrc/tripi_mod_a.c",   0, 100,  1, 10, "[csrc/tripi_mod_a.c:L1-L10]\ntripi_div_symbol_alpha();\n");
+    hp[4] = make_hit(203, "csrc/tripi_mod_a.c", 200, 300, 21, 30, "[csrc/tripi_mod_a.c:L21-L30]\ntripi_div_symbol_alpha();\n");
+    int spp[5] = { 3, 4, 1, 0, 2 };
+    tripi_recall_rerank_hits(NULL, q, strlen(q), hp, fm, spp, 5);
+    for (int i = 0; i < 5; i++) {
+        CHECK(hp[i].chunk_id == h[i].chunk_id,
+              "diversity order mismatch at pos %d (%lld vs %lld)",
+              i, (long long)hp[i].chunk_id, (long long)h[i].chunk_id);
+    }
+}
+
 int main(void) {
     test_rank_restoration_and_corroboration();
     test_strict_max_chars_and_rank_weights();
@@ -582,6 +622,7 @@ int main(void) {
     test_embed_hash_subword_similarity();
     test_relevance_floor_and_sources_csv();
     test_scope_stitch_isolation_and_ep_guard();
+    test_rerank_per_file_diversity();
 
     if (g_fail == 0) {
         printf("PASS: test_recall_pack_unit (%d checks)\n", g_pass);

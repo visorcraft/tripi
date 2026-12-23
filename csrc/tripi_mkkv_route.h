@@ -318,6 +318,15 @@ int tripi_mkkv_route_resolve_mode(bool cli_on, bool cli_shadow,
                                   const char *env_val,
                                   TriPiMkkvRouteMode *out_mode);
 
+/* Canonical + legacy env resolver:
+ *   CLI > TRIPI_MONGRELKV_AUTO_ROUTE > TRIPI_MKKV_AUTO_ROUTE (legacy) > OFF.
+ * When CLI is unset and both env vars are non-empty, both must parse cleanly and agree;
+ * contradictory values fail closed (-1). */
+int tripi_mkkv_route_resolve_mode_env(bool cli_on, bool cli_shadow,
+                                      const char *env_mongrelkv,
+                                      const char *env_legacy_mkkv,
+                                      TriPiMkkvRouteMode *out_mode);
+
 /* Checked unsigned 64-bit addition: returns true iff a + b overflows uint64_t. */
 bool tripi_mkkv_route_checked_add_u64(uint64_t a, uint64_t b, uint64_t *out);
 

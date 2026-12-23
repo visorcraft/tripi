@@ -526,6 +526,88 @@ static void test_post_search_floors_margins_ident_diversity(void) {
     tripi_recall_arbiter_destroy(str);
 }
 
+/* Cold-start default strict mode (pf=2.0 ms/tok, 1200B real chunk):
+ * high-signal exact-ID match injects COMPACT; weak non-exact-ID skips LOW_UTILITY. */
+static void test_strict_cold_start_calibration(void) {
+    TriPiRecallArbiterConfig scfg;
+    tripi_recall_arbiter_config_default(&scfg);
+    scfg.mode = TRIPI_RECALL_ARBITER_STRICT;
+    CHECK(fabs(scfg.evidence_value_ms_strict - 155.0) < 1e-9, "strict evidence scale 155.0");
+
+    TriPiRecallArbiter *str = tripi_recall_arbiter_create(&scfg);
+    MockTokCounter mc = { .base_overhead = 32, .bytes_per_tok = 3 };
+
+    /* 1200-byte chunk matching real ingest size */
+    char chunk_hi[1300];
+    size_t off = (size_t)snprintf(chunk_hi, sizeof(chunk_hi),
+        "[csrc/tripi_recall_plan.c:L100-L140]\n"
+        "int tripi_strict_exact_fn(int x) {\n");
+    while (off + 64u < 1200u) {
+        off += (size_t)snprintf(chunk_hi + off, sizeof(chunk_hi) - off,
+            "    /* line detail about tripi_strict_exact_fn behavior */\n");
+    }
+    snprintf(chunk_hi + off, sizeof(chunk_hi) - off, "    return x;\n}\n");
+
+    const char *q_hi = "How does tripi_strict_exact_fn behave?";
+    TriPiRecallHit h_hi = make_hit(80, "csrc/tripi_recall_plan.c", 100, 140, 12.0, chunk_hi);
+    TriPiRecallArbiterPostInput pin = {0};
+    pin.model_id          = "cold-strict";
+    pin.query             = q_hi;
+    pin.query_len         = strlen(q_hi);
+    pin.hits              = &h_hi;
+    pin.n_hits            = 1;
+    pin.tmax              = 8192;
+    pin.effective_ctx     = 8192;
+    pin.base_tokens       = mock_count_toks(q_hi, strlen(q_hi), &mc);
+    pin.max_new           = 256;
+    pin.measured_query_ms = 20.0;
+    pin.auto_triggered    = true;
+    pin.count_toks_fn     = mock_count_toks;
+    pin.count_ctx         = &mc;
+
+    TriPiRecallArbiterDecision dec;
+    char *merged = NULL;
+    size_t merged_len = 0u;
+    CHECK(tripi_recall_arbiter_evaluate_and_pack(str, &pin, &dec, &merged, &merged_len) == 0, "strict hi");
+    CHECK(dec.injected && dec.has_exact_ident_match &&
+          dec.chosen_tier == TRIPI_RECALL_TIER_COMPACT && merged != NULL,
+          "cold-start strict accepts high-signal exact-ID 1200B chunk (got %s util_c=%.1f)",
+          tripi_recall_arbiter_reason_str(dec.reason),
+          dec.tier_utility[TRIPI_RECALL_TIER_COMPACT]);
+    free(merged); merged = NULL;
+
+    /* Weak non-exact-ID hit (score 4.0, no exact ident) must still skip LOW_UTILITY */
+    const char *q_lo = "explain general memory allocation concepts";
+    TriPiRecallHit h_lo = make_hit(81, "csrc/notes.md", 1, 40, 4.0,
+        "[csrc/notes.md:L1-L40]\nGeneral commentary about memory buffers and pointers.\n"
+        "See documentation for more details about allocation lifetimes and pools.\n"
+        "This paragraph intentionally omits any exact identifier from the query.\n"
+        "Extra padding line one for realistic chunk byte budget estimation here.\n"
+        "Extra padding line two for realistic chunk byte budget estimation here.\n"
+        "Extra padding line three for realistic chunk byte budget estimation here.\n"
+        "Extra padding line four for realistic chunk byte budget estimation here.\n"
+        "Extra padding line five for realistic chunk byte budget estimation here.\n"
+        "Extra padding line six for realistic chunk byte budget estimation here.\n"
+        "Extra padding line seven for realistic chunk byte budget estimation here.\n"
+        "Extra padding line eight for realistic chunk byte budget estimation here.\n"
+        "Extra padding line nine for realistic chunk byte budget estimation here.\n"
+        "Extra padding line ten for realistic chunk byte budget estimation here.\n"
+        "Extra padding line eleven for realistic chunk byte budget estimation here.\n"
+        "Extra padding line twelve for realistic chunk byte budget estimation here.\n");
+    pin.query       = q_lo;
+    pin.query_len   = strlen(q_lo);
+    pin.hits        = &h_lo;
+    pin.n_hits      = 1;
+    pin.base_tokens = mock_count_toks(q_lo, strlen(q_lo), &mc);
+    CHECK(tripi_recall_arbiter_evaluate_and_pack(str, &pin, &dec, &merged, &merged_len) == 0, "strict lo");
+    CHECK(!dec.injected && dec.reason == TRIPI_RECALL_REASON_LOW_UTILITY && merged == NULL,
+          "cold-start strict skips weak non-exact-ID chunk as LOW_UTILITY (got %s util_c=%.1f)",
+          tripi_recall_arbiter_reason_str(dec.reason),
+          dec.tier_utility[TRIPI_RECALL_TIER_COMPACT]);
+
+    tripi_recall_arbiter_destroy(str);
+}
+
 /* ============================================================================
  * 4. Visible Active Window Answer-Line Overlap (Case-Sensitive, Symbol-Safe, Bounded)
  * ============================================================================ */
@@ -1121,6 +1203,8 @@ int main(void) {
     printf("  [PASS] (2) pre-search fast skip vs protected signals, non-English & explicit overrides\n");
     test_post_search_floors_margins_ident_diversity();
     printf("  [PASS] (3) post-search floors (2.5/3.5), noisy margins, case-sensitive idents & diversity\n");
+    test_strict_cold_start_calibration();
+    printf("  [PASS] (3b) cold-start strict calibration (exact-ID injects, weak skips LOW_UTILITY)\n");
     test_visible_window_overlap_case_sensitive_and_bounded();
     printf("  [PASS] (4) bounded case-sensitive visible-window answer-line overlap & symbol safety\n");
     test_four_tiers_ewma_sunk_search_and_utf8_exact_caps();
