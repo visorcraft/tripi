@@ -2,6 +2,17 @@
 
 All notable changes to TriPi are documented in this file.
 
+## v1.16.1
+
+### Added
+- **Per-Request Memory-Conditioned LoRA Scale Routing (`7ab0dab`):**
+  - Added `tripi_lora_apply_f32_scaled` and runtime scale setters across dense, MoE, Qwen4, gpt-oss, and FLUNG backends; exported `tripi_engine_set_lora_scale_mult` and `tripi_engine_get_lora_scale_mult` (failing closed when `!has_lora` and `scale != 1.0`).
+  - Synced active LoRA scale at quiescent scheduler boundaries (guarded on `has_lora`) with error reporting via `out_scale_failed`.
+  - Added `--lora-memory-scale`, `--lora-plain-scale`, optional request JSON `lora_scale`, and `/health` capability fields; fail closed for Gemma-4 fused TNPU graphs.
+  - Added host unit tests in `tests/host/test_safetensors_portable_unit.c` and `tests/host/test_sched_unit.c` (group 12).
+
+---
+
 ## v1.16.0
 
 ### Added

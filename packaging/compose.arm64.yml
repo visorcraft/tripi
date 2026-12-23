@@ -34,7 +34,7 @@ services:
   # ---------------------------------------------------------------------------
   tripi-gpu-free:
     platform: linux/arm64
-    image: ${TRIPI_IMAGE:-tripi:1.16.0-arm64}
+    image: ${TRIPI_IMAGE:-tripi:1.16.1-arm64}
     build:
       context: ..
       dockerfile: packaging/Dockerfile.arm64
@@ -105,7 +105,7 @@ services:
   # ---------------------------------------------------------------------------
   tripi-accel:
     platform: linux/arm64
-    image: ${TRIPI_IMAGE:-tripi:1.16.0-arm64}
+    image: ${TRIPI_IMAGE:-tripi:1.16.1-arm64}
     build:
       context: ..
       dockerfile: packaging/Dockerfile.arm64

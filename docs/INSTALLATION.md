@@ -172,7 +172,7 @@ Verify and unpack into any directory:
 ```bash
 (cd dist && sha256sum -c tripi-*-aarch64.tar.gz.sha256)
 tar -xzf dist/tripi-*-aarch64.tar.gz -C /opt
-export PKG_CONFIG_PATH="/opt/tripi-1.16.0-aarch64/lib/pkgconfig"
+export PKG_CONFIG_PATH="/opt/tripi-1.16.1-aarch64/lib/pkgconfig"
 ```
 
 ---
