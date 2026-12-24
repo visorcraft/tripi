@@ -75,6 +75,7 @@ const char *tripi_batch_reject_reason_str(TriPiBatchRejectReason reason) {
         case TRIPI_BATCH_REJECT_FIXED_GRAPH:          return "fixed_graph_unproven";
         case TRIPI_BATCH_REJECT_SPEC_UNVERIFIED:      return "speculative_verify_unproven";
         case TRIPI_BATCH_REJECT_UNSUPPORTED_GEOMETRY: return "unsupported_geometry";
+        case TRIPI_BATCH_REJECT_HYBRID_STATE_ACTIVE:  return "hybrid_state_single_stream_only";
         default:                                      return "unknown_reason";
     }
 }
@@ -140,6 +141,10 @@ bool tripi_batch_backend_eligible(
         if (q->has_mkkv) {
             return fail_elig(TRIPI_BATCH_REJECT_MKKV_ACTIVE, out_reason, err_buf, err_cap,
                              "MKKV-injected requests are restricted to B=1 single-stream");
+        }
+        if (q->has_hybrid_state) {
+            return fail_elig(TRIPI_BATCH_REJECT_HYBRID_STATE_ACTIVE, out_reason, err_buf, err_cap,
+                             "hybrid-state requests are restricted to B=1 single-stream");
         }
         if (q->has_literal_hints) {
             return fail_elig(TRIPI_BATCH_REJECT_LITERAL_HINT, out_reason, err_buf, err_cap,

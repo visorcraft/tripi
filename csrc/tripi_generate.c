@@ -1750,6 +1750,14 @@ static int generate_embeds_handoff_impl(
         eng->last_error = -1;
         return -1;
     }
+    /* T2B-1 hybrid-state continuation: a restored Cascade/Qwen4 hybrid page owns
+     * positions [0, resume_pos), so prefill must run ONLY the continuation tokens at
+     * pos0 = resume_pos and must never reset the restored state. Speculation stays off
+     * for these turns so token parity with the restored state holds. */
+    const bool hybrid_resume = (!g4_from_kv && resume_pos > 0 && resume_pos < n_prompt &&
+                                prompt_embeds_opt == NULL &&
+                                (eng->info.family == TRIPI_FAMILY_NEMOTRON_H ||
+                                 eng->info.family == TRIPI_FAMILY_QWEN4));
     int start_pos = 0;
     if (g4_from_kv) {
         if (resume_pos < 0 || resume_pos >= eng->info.tmax || n_prompt >= eng->info.tmax - resume_pos) return -2;
@@ -1922,7 +1930,8 @@ static int generate_embeds_handoff_impl(
         };
         tripi_config_request_resolve(&req_in, &req_cfg);
     }
-    bool opt_disable_spec = (opts && (opts->spec_disable_all == TRIPI_OPT_TRI_ON ||
+    bool opt_disable_spec = hybrid_resume ||
+                            (opts && (opts->spec_disable_all == TRIPI_OPT_TRI_ON ||
                                       opts->spec_prefill_mode == TRIPI_SPEC_PREFILL_OFF));
     bool zsf_env_on  = (req_cfg.src_zaya_sf == TRIPI_CFG_SRC_ENV && req_cfg.zaya_sf_override > 0);
     bool zsf_env_off = (req_cfg.src_zaya_sf == TRIPI_CFG_SRC_ENV && req_cfg.zaya_sf_override == 0);
@@ -2015,6 +2024,11 @@ static int generate_embeds_handoff_impl(
         }
     }
 
+    if (hybrid_resume) {
+        /* No MTP / PLD / DFlash / external drafter on hybrid-state turns. */
+        sg_dec.allowed_routes  = 0u;
+        sg_dec.bypassed_routes = 0u;
+    }
     bool can_spec_g4_pen = ((sg_dec.allowed_routes & TRIPI_SPEC_ROUTE_PENALIZED_VERIFY) != 0u) &&
                            eng->info.family == TRIPI_FAMILY_GEMMA4 && eng->drafter != NULL;
     bool use_drafter = (!opt_disable_spec && eng->drafter != NULL &&
@@ -2048,10 +2062,11 @@ static int generate_embeds_handoff_impl(
                          eng->info.family == TRIPI_FAMILY_GEMMA4 && eng->gemma4_runner != NULL);
     bool g4_resuming = (!g4_from_kv && resume_pos > 0 && resume_pos < n_prompt && !prompt_embeds_opt &&
                         eng->info.family == TRIPI_FAMILY_GEMMA4 && eng->gemma4_runner != NULL);
-    int pf_start = g4_resuming ? resume_pos : 0;
+    bool state_resuming = (g4_resuming || hybrid_resume);
+    int pf_start = state_resuming ? resume_pos : 0;
     int pf_len   = n_prompt - pf_start;
 
-    if (!g4_resuming && !g4_kv_active) {
+    if (!state_resuming && !g4_kv_active) {
         tripi_engine_reset(eng);
     } else {
         gen_g4_inval_cache(eng, TRIPI_G4_INVAL_SLOT_CHANGE);

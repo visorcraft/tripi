@@ -1,0 +1,563 @@
+/*
+ * test_hybridstate_route_unit.c - Host unit test for the shared hybrid-state control plane.
+ *
+ * Covers: common-envelope validation (CHSP/MHSP), handle alphabet, tenant isolation,
+ * idempotent re-put, handle conflict, cache-full, cross-family rejection, fingerprint
+ * fail-closed behavior, DELETE clear, and B=1 hybrid-state batch eligibility.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "tripi_batch_backends.h"
+#include "tripi_hybrid_cache.h"
+#include "tripi_server_http.h"
+
+static int g_checks = 0;
+static int g_fail   = 0;
+
+#define CHECK(cond) do {                                                     \
+    g_checks++;                                                              \
+    if (!(cond)) {                                                           \
+        g_fail++;                                                            \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);      \
+    }                                                                        \
+} while (0)
+
+static void wr_u16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void wr_u32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
+static void fill_fp(uint8_t out[32], uint8_t seed) {
+    for (int i = 0; i < 32; i++) out[i] = (uint8_t)(seed + i);
+}
+
+static size_t make_page(uint8_t *out, const char *magic, size_t payload_len,
+                        uint32_t n_pos, uint32_t tmax,
+                        const uint8_t mfp[32], const uint8_t tfp[32]) {
+    size_t total = (size_t)TRIPI_HYBRID_ENVELOPE_BYTES + payload_len;
+    memset(out, 0, total);
+    memcpy(out, magic, 4u);
+    wr_u16(out + 4, (uint16_t)TRIPI_HYBRID_VERSION_V1);
+    wr_u16(out + 6, 0u);
+    wr_u32(out + 8, (uint32_t)TRIPI_HYBRID_ENVELOPE_BYTES);
+    wr_u32(out + 12, (uint32_t)payload_len);
+    wr_u32(out + 16, n_pos);
+    wr_u32(out + 20, tmax);
+    memcpy(out + 24, mfp, 32u);
+    memcpy(out + 56, tfp, 32u);
+    /* adapter fingerprint stays all-zero (unadapted base model) */
+    for (int i = 0; i < 32; i++) out[120 + i] = (uint8_t)(0xA0 + i);
+    for (size_t i = 0; i < payload_len; i++) out[TRIPI_HYBRID_ENVELOPE_BYTES + i] = (uint8_t)(i & 0xFFu);
+    return total;
+}
+
+static void test_envelope(void) {
+    uint8_t mfp[32], tfp[32];
+    fill_fp(mfp, 0x10);
+    fill_fp(tfp, 0x40);
+    char mhex[TRIPI_SHA256_HEX], thex[TRIPI_SHA256_HEX];
+    tripi_sha256_hex(mfp, mhex);
+    tripi_sha256_hex(tfp, thex);
+
+    uint8_t page[512];
+    char err[256];
+    TriPiHybridEnvelope env;
+
+    size_t len = make_page(page, "CHSP", 64u, 128u, 8192u, mfp, tfp);
+    CHECK(tripi_hybrid_envelope_parse(page, len, &env, err, sizeof(err)) == TRIPI_HYBRID_OK);
+    CHECK(env.family == TRIPI_HYBRID_FAMILY_CASCADE);
+    CHECK(env.version == 1u && env.flags == 0u);
+    CHECK(env.header_bytes == TRIPI_HYBRID_ENVELOPE_BYTES && env.payload_bytes == 64u);
+    CHECK(env.n_pos == 128u && env.tmax == 8192u);
+    CHECK(memcmp(env.model_fingerprint, mfp, 32u) == 0);
+    CHECK(memcmp(env.tokenizer_fingerprint, tfp, 32u) == 0);
+
+    /* Short body */
+    CHECK(tripi_hybrid_envelope_parse(page, 151u, &env, err, sizeof(err)) == TRIPI_HYBRID_ERR_INVALID);
+
+    /* Unknown magic */
+    uint8_t bad[512];
+    size_t blen = make_page(bad, "MKKV", 64u, 128u, 8192u, mfp, tfp);
+    CHECK(tripi_hybrid_envelope_parse(bad, blen, &env, err, sizeof(err)) == TRIPI_HYBRID_ERR_INVALID);
+
+    /* Version != 1 */
+    blen = make_page(bad, "MHSP", 64u, 128u, 8192u, mfp, tfp);
+    wr_u16(bad + 4, 2u);
+    CHECK(tripi_hybrid_envelope_parse(bad, blen, &env, err, sizeof(err)) == TRIPI_HYBRID_ERR_INVALID);
+
+    /* enable_thinking bit must be 0 */
+    blen = make_page(bad, "MHSP", 64u, 128u, 8192u, mfp, tfp);
+    wr_u16(bad + 6, 0x0001u);
+    CHECK(tripi_hybrid_envelope_parse(bad, blen, &env, err, sizeof(err)) == TRIPI_HYBRID_ERR_INVALID);
+
+    /* Other reserved flag bits must be 0 */
+    blen = make_page(bad, "MHSP", 64u, 128u, 8192u, mfp, tfp);
+    wr_u16(bad + 6, 0x0002u);
+    CHECK(tripi_hybrid_envelope_parse(bad, blen, &env, err, sizeof(err)) == TRIPI_HYBRID_ERR_INVALID);
+
+    /* Declared length must equal the body length */
+    blen = make_page(bad, "MHSP", 64u, 128u, 8192u, mfp, tfp);
+    wr_u32(bad + 12, 65u);
+    CHECK(tripi_hybrid_envelope_parse(bad, blen, &env, err, sizeof(err)) == TRIPI_HYBRID_ERR_INVALID);
+
+    /* Overflow-safe length check */
+    blen = make_page(bad, "MHSP", 64u, 128u, 8192u, mfp, tfp);
+    wr_u32(bad + 8, 0xFFFFFFFFu);
+    wr_u32(bad + 12, 0xFFFFFFFFu);
+    CHECK(tripi_hybrid_envelope_parse(bad, blen, &env, err, sizeof(err)) == TRIPI_HYBRID_ERR_INVALID);
+
+    /* n_pos > tmax */
+    blen = make_page(bad, "MHSP", 64u, 9000u, 8192u, mfp, tfp);
+    CHECK(tripi_hybrid_envelope_parse(bad, blen, &env, err, sizeof(err)) == TRIPI_HYBRID_ERR_INVALID);
+
+    /* header_bytes below the envelope size */
+    blen = make_page(bad, "MHSP", 64u, 128u, 8192u, mfp, tfp);
+    wr_u32(bad + 8, 100u);
+    wr_u32(bad + 12, (uint32_t)(blen - 100u));
+    CHECK(tripi_hybrid_envelope_parse(bad, blen, &env, err, sizeof(err)) == TRIPI_HYBRID_ERR_INVALID);
+
+    /* Cross-family magic vs route */
+    TriPiHybridFingerprintPolicy pol = { mhex, thex, NULL };
+    blen = make_page(bad, "MHSP", 64u, 128u, 8192u, mfp, tfp);
+    CHECK(tripi_hybrid_envelope_validate(bad, blen, TRIPI_HYBRID_FAMILY_CASCADE, &pol,
+                                         &env, err, sizeof(err)) == TRIPI_HYBRID_ERR_CROSS_FAMILY);
+    CHECK(tripi_hybrid_status_http(TRIPI_HYBRID_ERR_CROSS_FAMILY) == 400);
+    CHECK(tripi_hybrid_envelope_validate(bad, blen, TRIPI_HYBRID_FAMILY_QWEN4, &pol,
+                                         &env, err, sizeof(err)) == TRIPI_HYBRID_OK);
+
+    /* Fingerprint mismatch */
+    uint8_t other[32];
+    fill_fp(other, 0x77);
+    blen = make_page(bad, "CHSP", 64u, 128u, 8192u, other, tfp);
+    CHECK(tripi_hybrid_envelope_validate(bad, blen, TRIPI_HYBRID_FAMILY_CASCADE, &pol,
+                                         &env, err, sizeof(err)) == TRIPI_HYBRID_ERR_FINGERPRINT);
+
+    /* Fail closed when fingerprints are not configured */
+    TriPiHybridFingerprintPolicy empty = { NULL, NULL, NULL };
+    blen = make_page(bad, "CHSP", 64u, 128u, 8192u, mfp, tfp);
+    CHECK(tripi_hybrid_envelope_validate(bad, blen, TRIPI_HYBRID_FAMILY_CASCADE, &empty,
+                                         &env, err, sizeof(err)) == TRIPI_HYBRID_ERR_NOT_CONFIGURED);
+    CHECK(tripi_hybrid_status_http(TRIPI_HYBRID_ERR_NOT_CONFIGURED) == 400);
+}
+
+static void test_handle_alphabet(void) {
+    CHECK(tripi_hybrid_handle_valid("hs_0123456789abcdef"));
+    CHECK(tripi_hybrid_handle_valid("A.b_c:d-e"));
+    CHECK(tripi_hybrid_handle_valid("x"));
+    CHECK(!tripi_hybrid_handle_valid(""));
+    CHECK(!tripi_hybrid_handle_valid(NULL));
+    CHECK(!tripi_hybrid_handle_valid("has space"));
+    CHECK(!tripi_hybrid_handle_valid("bad/slash"));
+    CHECK(!tripi_hybrid_handle_valid("bad+plus"));
+
+    char max_len[TRIPI_HYBRID_HANDLE_MAX_LEN + 1u];
+    memset(max_len, 'a', TRIPI_HYBRID_HANDLE_MAX_LEN);
+    max_len[TRIPI_HYBRID_HANDLE_MAX_LEN] = '\0';
+    CHECK(tripi_hybrid_handle_valid(max_len));
+
+    char too_long[TRIPI_HYBRID_HANDLE_MAX_LEN + 2u];
+    memset(too_long, 'a', TRIPI_HYBRID_HANDLE_MAX_LEN + 1u);
+    too_long[TRIPI_HYBRID_HANDLE_MAX_LEN + 1u] = '\0';
+    CHECK(!tripi_hybrid_handle_valid(too_long));
+
+    CHECK(tripi_hybrid_tenant_valid("mf_t42"));
+    CHECK(!tripi_hybrid_tenant_valid(""));
+    CHECK(!tripi_hybrid_tenant_valid(NULL));
+    CHECK(!tripi_hybrid_tenant_valid("bad tenant"));
+
+    CHECK(tripi_hybrid_sha256_hex_valid("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
+    CHECK(!tripi_hybrid_sha256_hex_valid("0123"));
+    CHECK(!tripi_hybrid_sha256_hex_valid("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"));
+}
+
+static void test_cache(void) {
+    uint8_t mfp[32], tfp[32];
+    fill_fp(mfp, 0x10);
+    fill_fp(tfp, 0x40);
+    char mhex[TRIPI_SHA256_HEX], thex[TRIPI_SHA256_HEX];
+    tripi_sha256_hex(mfp, mhex);
+    tripi_sha256_hex(tfp, thex);
+    TriPiHybridFingerprintPolicy pol = { mhex, thex, NULL };
+
+    uint8_t page[512];
+    size_t len = make_page(page, "CHSP", 64u, 128u, 8192u, mfp, tfp);
+
+    TriPiHybridCache *c = tripi_hybrid_cache_create(0u, 0u);
+    CHECK(c != NULL);
+
+    char err[256];
+    TriPiHybridPageInfo info;
+
+    /* Missing tenant / invalid handle fail closed with HTTP 400. */
+    CHECK(tripi_hybrid_cache_put(c, NULL, "h1", page, len, TRIPI_HYBRID_FAMILY_CASCADE,
+                                 &pol, &info, err, sizeof(err)) == TRIPI_HYBRID_ERR_TENANT);
+    CHECK(tripi_hybrid_status_http(TRIPI_HYBRID_ERR_TENANT) == 400);
+    CHECK(tripi_hybrid_cache_put(c, "mf_t1", "bad handle", page, len, TRIPI_HYBRID_FAMILY_CASCADE,
+                                 &pol, &info, err, sizeof(err)) == TRIPI_HYBRID_ERR_HANDLE);
+
+    /* Store + read back. */
+    CHECK(tripi_hybrid_cache_put(c, "mf_t1", "h1", page, len, TRIPI_HYBRID_FAMILY_CASCADE,
+                                 &pol, &info, err, sizeof(err)) == TRIPI_HYBRID_OK);
+    CHECK(info.n_pos == 128u && info.len == len);
+    CHECK(tripi_hybrid_cache_entries(c) == 1u);
+    CHECK(tripi_hybrid_cache_bytes(c) == len);
+
+    TriPiHybridPageInfo got;
+    memset(&got, 0, sizeof(got));
+    CHECK(tripi_hybrid_cache_get(c, "mf_t1", "h1", &got));
+    CHECK(strcmp(got.sha256_hex, info.sha256_hex) == 0);
+
+    /* Tenant isolation: another tenant can neither read nor delete. */
+    CHECK(!tripi_hybrid_cache_get(c, "mf_t2", "h1", &got));
+    CHECK(!tripi_hybrid_cache_delete(c, "mf_t2", "h1"));
+    CHECK(tripi_hybrid_cache_entries(c) == 1u);
+
+    /* Identical re-put is idempotent. */
+    CHECK(tripi_hybrid_cache_put(c, "mf_t1", "h1", page, len, TRIPI_HYBRID_FAMILY_CASCADE,
+                                 &pol, &info, err, sizeof(err)) == TRIPI_HYBRID_OK);
+    CHECK(tripi_hybrid_cache_entries(c) == 1u);
+
+    /* Same key with different bytes is a conflict (HTTP 409). */
+    uint8_t other[512];
+    size_t olen = make_page(other, "CHSP", 64u, 256u, 8192u, mfp, tfp);
+    CHECK(tripi_hybrid_cache_put(c, "mf_t1", "h1", other, olen, TRIPI_HYBRID_FAMILY_CASCADE,
+                                 &pol, &info, err, sizeof(err)) == TRIPI_HYBRID_ERR_CONFLICT);
+    CHECK(tripi_hybrid_status_http(TRIPI_HYBRID_ERR_CONFLICT) == 409);
+
+    /* Cross-family page on the Cascade route is rejected. */
+    uint8_t qpage[512];
+    size_t qlen = make_page(qpage, "MHSP", 64u, 128u, 8192u, mfp, tfp);
+    CHECK(tripi_hybrid_cache_put(c, "mf_t1", "h2", qpage, qlen, TRIPI_HYBRID_FAMILY_CASCADE,
+                                 &pol, &info, err, sizeof(err)) == TRIPI_HYBRID_ERR_CROSS_FAMILY);
+    CHECK(tripi_hybrid_cache_put(c, "mf_t1", "h2", qpage, qlen, TRIPI_HYBRID_FAMILY_QWEN4,
+                                 &pol, &info, err, sizeof(err)) == TRIPI_HYBRID_OK);
+
+    /* DELETE clears only the owning tenant's entry. */
+    CHECK(tripi_hybrid_cache_delete(c, "mf_t1", "h1"));
+    CHECK(!tripi_hybrid_cache_get(c, "mf_t1", "h1", &got));
+    CHECK(tripi_hybrid_cache_entries(c) == 1u);
+    CHECK(!tripi_hybrid_cache_delete(c, "mf_t1", "h1"));
+
+    tripi_hybrid_cache_destroy(c);
+
+    /* Entry cap -> HTTP 507. */
+    TriPiHybridCache *small = tripi_hybrid_cache_create(0u, 1u);
+    CHECK(small != NULL);
+    CHECK(tripi_hybrid_cache_put(small, "mf_t1", "h1", page, len, TRIPI_HYBRID_FAMILY_CASCADE,
+                                 &pol, &info, err, sizeof(err)) == TRIPI_HYBRID_OK);
+    CHECK(tripi_hybrid_cache_put(small, "mf_t1", "h2", page, len, TRIPI_HYBRID_FAMILY_CASCADE,
+                                 &pol, &info, err, sizeof(err)) == TRIPI_HYBRID_ERR_FULL);
+    CHECK(tripi_hybrid_status_http(TRIPI_HYBRID_ERR_FULL) == 507);
+    tripi_hybrid_cache_destroy(small);
+
+    /* Byte cap -> HTTP 507. */
+    TriPiHybridCache *tight = tripi_hybrid_cache_create(len, 8u);
+    CHECK(tight != NULL);
+    CHECK(tripi_hybrid_cache_put(tight, "mf_t1", "h1", page, len, TRIPI_HYBRID_FAMILY_CASCADE,
+                                 &pol, &info, err, sizeof(err)) == TRIPI_HYBRID_OK);
+    CHECK(tripi_hybrid_cache_put(tight, "mf_t1", "h2", page, len, TRIPI_HYBRID_FAMILY_CASCADE,
+                                 &pol, &info, err, sizeof(err)) == TRIPI_HYBRID_ERR_FULL);
+    tripi_hybrid_cache_destroy(tight);
+}
+
+static void test_batch_b1(void) {
+    TriPiBatchEligibilityQuery q;
+    memset(&q, 0, sizeof(q));
+    q.backend            = TRIPI_BATCH_BACKEND_NVME_MOE;
+    q.requested_batch    = 2;
+    q.backend_max_batch  = 8;
+    q.max_slots          = 8;
+    q.hidden_dim         = 64;
+    q.n_layers           = 4;
+    q.n_experts          = 8;
+    q.top_k              = 2;
+    q.has_hybrid_state   = true;
+
+    TriPiBatchRejectReason reason = TRIPI_BATCH_ELIGIBLE;
+    char err[256] = {0};
+    CHECK(!tripi_batch_backend_eligible(&q, &reason, err, sizeof(err)));
+    CHECK(reason == TRIPI_BATCH_REJECT_HYBRID_STATE_ACTIVE);
+    CHECK(strcmp(tripi_batch_reject_reason_str(reason), "hybrid_state_single_stream_only") == 0);
+
+    q.requested_batch = 1;
+    CHECK(tripi_batch_backend_eligible(&q, &reason, err, sizeof(err)));
+    CHECK(reason == TRIPI_BATCH_ELIGIBLE);
+
+    /* MKKV rejection stays unchanged. */
+    q.requested_batch = 2;
+    q.has_hybrid_state = false;
+    q.has_mkkv = true;
+    CHECK(!tripi_batch_backend_eligible(&q, &reason, err, sizeof(err)));
+    CHECK(reason == TRIPI_BATCH_REJECT_MKKV_ACTIVE);
+}
+
+/* ---- adapter-fingerprint policy ---- */
+
+static size_t make_page_ad(uint8_t *out, const char *magic, size_t payload_len,
+                           uint32_t n_pos, uint32_t tmax,
+                           const uint8_t mfp[32], const uint8_t tfp[32],
+                           const uint8_t afp[32]) {
+    size_t total = make_page(out, magic, payload_len, n_pos, tmax, mfp, tfp);
+    if (afp) memcpy(out + 88, afp, 32u);
+    return total;
+}
+
+static void test_adapter_policy(void) {
+    uint8_t mfp[32], tfp[32], afp[32];
+    fill_fp(mfp, 0x10);
+    fill_fp(tfp, 0x40);
+    fill_fp(afp, 0x70);
+    char mhex[TRIPI_SHA256_HEX], thex[TRIPI_SHA256_HEX], ahex[TRIPI_SHA256_HEX];
+    tripi_sha256_hex(mfp, mhex);
+    tripi_sha256_hex(tfp, thex);
+    tripi_sha256_hex(afp, ahex);
+
+    uint8_t page[512];
+    char err[256];
+    TriPiHybridEnvelope env;
+
+    /* No adapter loaded: the page must carry an all-zero adapter fingerprint. */
+    TriPiHybridFingerprintPolicy no_adapter = { mhex, thex, NULL };
+    size_t len = make_page_ad(page, "CHSP", 64u, 128u, 8192u, mfp, tfp, NULL);
+    CHECK(tripi_hybrid_envelope_validate(page, len, TRIPI_HYBRID_FAMILY_CASCADE, &no_adapter,
+                                         &env, err, sizeof(err)) == TRIPI_HYBRID_OK);
+
+    /* A page carrying an adapter fingerprint is rejected when no adapter is loaded. */
+    len = make_page_ad(page, "CHSP", 64u, 128u, 8192u, mfp, tfp, afp);
+    CHECK(tripi_hybrid_envelope_validate(page, len, TRIPI_HYBRID_FAMILY_CASCADE, &no_adapter,
+                                         &env, err, sizeof(err)) == TRIPI_HYBRID_ERR_FINGERPRINT);
+
+    /* The loaded adapter fingerprint must match exactly. */
+    TriPiHybridFingerprintPolicy with_adapter = { mhex, thex, ahex };
+    CHECK(tripi_hybrid_envelope_validate(page, len, TRIPI_HYBRID_FAMILY_CASCADE, &with_adapter,
+                                         &env, err, sizeof(err)) == TRIPI_HYBRID_OK);
+
+    uint8_t other[32];
+    fill_fp(other, 0x77);
+    char ohex[TRIPI_SHA256_HEX];
+    tripi_sha256_hex(other, ohex);
+    TriPiHybridFingerprintPolicy wrong_adapter = { mhex, thex, ohex };
+    CHECK(tripi_hybrid_envelope_validate(page, len, TRIPI_HYBRID_FAMILY_CASCADE, &wrong_adapter,
+                                         &env, err, sizeof(err)) == TRIPI_HYBRID_ERR_FINGERPRINT);
+
+    /* An adapter fingerprint that is not a 64-hex SHA-256 fails closed. */
+    TriPiHybridFingerprintPolicy bad_adapter = { mhex, thex, "not-a-sha256" };
+    CHECK(tripi_hybrid_envelope_validate(page, len, TRIPI_HYBRID_FAMILY_CASCADE, &bad_adapter,
+                                         &env, err, sizeof(err)) == TRIPI_HYBRID_ERR_NOT_CONFIGURED);
+}
+
+/* ---- admission: a rejected page never enters the cache ---- */
+
+static int reject_all_validator(void *user, const uint8_t *page, size_t len,
+                                char *err, size_t err_cap) {
+    (void)user; (void)page; (void)len;
+    snprintf(err, err_cap, "family codec rejected the page");
+    return -1;
+}
+
+static int accept_all_validator(void *user, const uint8_t *page, size_t len,
+                                char *err, size_t err_cap) {
+    (void)user; (void)page; (void)len; (void)err; (void)err_cap;
+    return 0;
+}
+
+static void test_admit_never_caches(void) {
+    uint8_t mfp[32], tfp[32];
+    fill_fp(mfp, 0x10);
+    fill_fp(tfp, 0x40);
+    char mhex[TRIPI_SHA256_HEX], thex[TRIPI_SHA256_HEX];
+    tripi_sha256_hex(mfp, mhex);
+    tripi_sha256_hex(tfp, thex);
+    TriPiHybridFingerprintPolicy pol = { mhex, thex, NULL };
+
+    uint8_t page[512];
+    size_t len = make_page(page, "CHSP", 64u, 128u, 8192u, mfp, tfp);
+
+    TriPiHybridCache *c = tripi_hybrid_cache_create(0u, 0u);
+    CHECK(c != NULL);
+    if (!c) return;
+
+    char err[256];
+    TriPiHybridEnvelope env;
+    TriPiHybridPageValidator reject = { reject_all_validator, NULL };
+    TriPiHybridPageValidator accept = { accept_all_validator, NULL };
+
+    /* Family-codec rejection -> HTTP 400 and nothing cached. */
+    CHECK(tripi_hybrid_admit_page(page, len, TRIPI_HYBRID_FAMILY_CASCADE, &pol, &reject,
+                                  &env, err, sizeof(err)) == TRIPI_HYBRID_ERR_INVALID);
+    CHECK(tripi_hybrid_status_http(TRIPI_HYBRID_ERR_INVALID) == 400);
+    CHECK(tripi_hybrid_cache_entries(c) == 0u);
+
+    /* Envelope-level rejection (cross family) also never caches. */
+    CHECK(tripi_hybrid_admit_page(page, len, TRIPI_HYBRID_FAMILY_QWEN4, &pol, &accept,
+                                  &env, err, sizeof(err)) == TRIPI_HYBRID_ERR_CROSS_FAMILY);
+    CHECK(tripi_hybrid_cache_entries(c) == 0u);
+
+    /* Admission without a validator still enforces the envelope contract. */
+    CHECK(tripi_hybrid_admit_page(page, len, TRIPI_HYBRID_FAMILY_CASCADE, &pol, NULL,
+                                  &env, err, sizeof(err)) == TRIPI_HYBRID_OK);
+    CHECK(env.n_pos == 128u && env.tmax == 8192u);
+
+    TriPiHybridPageInfo info;
+    memset(&info, 0, sizeof(info));
+    CHECK(tripi_hybrid_cache_put(c, "mf_t1", "h1", page, len, TRIPI_HYBRID_FAMILY_CASCADE,
+                                 &pol, &info, err, sizeof(err)) == TRIPI_HYBRID_OK);
+    CHECK(tripi_hybrid_cache_entries(c) == 1u);
+
+    tripi_hybrid_cache_destroy(c);
+}
+
+/* ---- per-route request-body cap ---- */
+
+static void dummy_conn_route(TriPiHttpConn *conn, const TriPiHttpReq *req, void *ctx) {
+    (void)conn; (void)req; (void)ctx;
+}
+
+/* Feed headers only, then resolve the body phase against cap. Returns the parser error
+ * status (e.g. 413) or 0 when the body phase was admitted. */
+static int parser_body_status(size_t content_length, size_t cap) {
+    char req[512];
+    int n = snprintf(req, sizeof(req),
+                     "POST /v1/hybridstate/cascade/load HTTP/1.1\r\n"
+                     "Host: localhost\r\n"
+                     "Content-Length: %zu\r\n"
+                     "\r\n", content_length);
+    if (n <= 0 || (size_t)n >= sizeof(req)) return -1;
+
+    TriPiHttpParser p;
+    tripi_http_parser_init(&p, 65536u);
+    size_t consumed = 0u;
+    TriPiHttpParseResult pr = tripi_http_parser_feed(&p, (const uint8_t *)req, (size_t)n, &consumed);
+    int status = -1;
+    if (pr == TRIPI_HTTP_PARSE_HEADERS_OK) {
+        TriPiHttpParseResult br = tripi_http_parser_begin_body(&p, cap);
+        status = (br == TRIPI_HTTP_PARSE_ERROR) ? p.err_status : 0;
+    }
+    tripi_http_parser_free(&p);
+    return status;
+}
+
+static void test_route_body_cap(void) {
+    TriPiHybridCache *c = tripi_hybrid_cache_create(0u, 0u);
+    CHECK(c != NULL);
+    if (!c) return;
+
+    const size_t cache_cap = tripi_hybrid_cache_max_bytes(c);
+    CHECK(cache_cap == (size_t)TRIPI_HYBRID_CACHE_DEFAULT_MAX_BYTES);
+
+    const size_t hs_cap = tripi_hybrid_route_max_body(cache_cap);
+    CHECK(hs_cap > (size_t)TRIPI_HTTP_DEFAULT_MAX_BODY_BYTES);
+    CHECK(hs_cap <= (size_t)TRIPI_HYBRID_MAX_PAGE_BYTES);
+    CHECK(hs_cap == cache_cap);
+
+    /* Bounded by the 256 MiB transport ceiling even for a huge cache. */
+    CHECK(tripi_hybrid_route_max_body((size_t)TRIPI_HYBRID_MAX_PAGE_BYTES * 2u)
+          == (size_t)TRIPI_HYBRID_MAX_PAGE_BYTES);
+    CHECK(tripi_hybrid_route_max_body(0u) == (size_t)TRIPI_HYBRID_CACHE_DEFAULT_MAX_BYTES);
+
+    TriPiHttpTransport tp;
+    memset(&tp, 0, sizeof(tp));
+    tp.max_body_bytes = TRIPI_HTTP_DEFAULT_MAX_BODY_BYTES;
+
+    TriPiHttpRouter router;
+    memset(&router, 0, sizeof(router));
+    tripi_http_router_init(&router, &tp);
+
+    CHECK(tripi_http_router_add_conn_body(&router, "POST", "/v1/hybridstate/cascade/load",
+                                          false, TRIPI_HTTP_ROUTE_INFERENCE, hs_cap,
+                                          dummy_conn_route, NULL) == 0);
+    CHECK(tripi_http_router_add_conn(&router, "POST", "/v1/chat/completions",
+                                     false, TRIPI_HTTP_ROUTE_INFERENCE, dummy_conn_route, NULL) == 0);
+
+    /* Hybrid load route uses its own cap; ordinary JSON routes keep the 32 MiB default. */
+    CHECK(tripi_http_router_body_limit(&router, "POST", "/v1/hybridstate/cascade/load",
+                                       TRIPI_HTTP_DEFAULT_MAX_BODY_BYTES) == hs_cap);
+    CHECK(tripi_http_router_body_limit(&router, "POST", "/v1/chat/completions",
+                                       TRIPI_HTTP_DEFAULT_MAX_BODY_BYTES)
+          == (size_t)TRIPI_HTTP_DEFAULT_MAX_BODY_BYTES);
+    CHECK(tripi_http_router_body_limit(&router, "POST", "/v1/unknown",
+                                       TRIPI_HTTP_DEFAULT_MAX_BODY_BYTES)
+          == (size_t)TRIPI_HTTP_DEFAULT_MAX_BODY_BYTES);
+
+    /* A real Cascade page (48-60 MiB) is accepted on the hybrid route and rejected (413)
+     * on an ordinary route. */
+    const size_t page_bytes = 48u * 1024u * 1024u;
+    CHECK(parser_body_status(page_bytes, hs_cap) == 0);
+    CHECK(parser_body_status(page_bytes, TRIPI_HTTP_DEFAULT_MAX_BODY_BYTES) == 413);
+
+    /* A page larger than the transport ceiling is still rejected. */
+    CHECK(parser_body_status((size_t)TRIPI_HYBRID_MAX_PAGE_BYTES + 1u, hs_cap) == 413);
+
+    tripi_hybrid_cache_destroy(c);
+}
+
+/* ---- capture-side guards ---- */
+
+static int byte_decode_one(void *user, int32_t tok_id, const char **out_ptr, size_t *out_len) {
+    char *buf = (char *)user;
+    buf[0] = (char)tok_id;
+    *out_ptr = buf;
+    *out_len = 1u;
+    return 0;
+}
+
+static void test_capture_guards(void) {
+    /* Separator must occur exactly once and end at the split boundary. */
+    const char *hay = "SYS\nEVIDENCE<SEP>QUESTION";
+    size_t end = 0u;
+    CHECK(tripi_hybrid_locate_unique(hay, strlen(hay), "<SEP>", 5u, &end) == 0);
+    CHECK(tripi_hybrid_separator_unique(hay, strlen(hay), "<SEP>", 5u, end) == 0);
+    CHECK(tripi_hybrid_separator_unique(hay, strlen(hay), "<SEP>", 5u, end + 1u) != 0);
+    CHECK(tripi_hybrid_separator_unique("A<SEP>B<SEP>C", 13u, "<SEP>", 5u, 13u) != 0);
+    CHECK(tripi_hybrid_separator_unique(hay, strlen(hay), "<NOPE>", 6u, end) != 0);
+
+    /* Rendered prefix bytes must equal the decoded prefix bytes. */
+    const int32_t ids[5] = { 'A', 'B', 'C', 'D', 'E' };
+    char decode_buf[8];
+    TriPiHybridTokenDecoder dec;
+    dec.decode_one = byte_decode_one;
+    dec.user       = decode_buf;
+
+    uint32_t n_pos = 0u;
+    uint8_t sha[TRIPI_SHA256_BYTES];
+    CHECK(tripi_hybrid_split_prefix_rendered(ids, 5, &dec, "BC", 2u, "ABCDE", 5u, 3u,
+                                            &n_pos, sha) == 0);
+    CHECK(n_pos == 3u);
+
+    /* A renderer/decoder disagreement fails closed. */
+    n_pos = 0u;
+    CHECK(tripi_hybrid_split_prefix_rendered(ids, 5, &dec, "BC", 2u, "ABXDE", 5u, 3u,
+                                            &n_pos, sha) != 0);
+    /* A rendered prompt shorter than the boundary fails closed. */
+    CHECK(tripi_hybrid_split_prefix_rendered(ids, 5, &dec, "BC", 2u, "AB", 2u, 3u,
+                                            &n_pos, sha) != 0);
+    /* A NULL rendered prompt fails closed on the rendered variant. */
+    CHECK(tripi_hybrid_split_prefix_rendered(ids, 5, &dec, "BC", 2u, NULL, 0u, 3u,
+                                            &n_pos, sha) != 0);
+    /* The legacy helper keeps its original contract. */
+    CHECK(tripi_hybrid_split_prefix(ids, 5, &dec, "BC", 2u, 3u, &n_pos, sha) == 0);
+
+    /* Context-budget gate: overflow and over-tmax budgets fail closed. */
+    CHECK(tripi_hybrid_budget_fits(100, 50, 200) == 0);
+    CHECK(tripi_hybrid_budget_fits(100, 100, 200) == 0);
+    CHECK(tripi_hybrid_budget_fits(100, 101, 200) != 0);
+    CHECK(tripi_hybrid_budget_fits(100, INT64_MAX, 200) != 0);
+    CHECK(tripi_hybrid_budget_fits(-1, 0, 200) != 0);
+    CHECK(tripi_hybrid_budget_fits(100, -1, 200) != 0);
+    CHECK(tripi_hybrid_budget_fits(100, 0, 0) != 0);
+}
+
+int main(void) {
+    test_envelope();
+    test_handle_alphabet();
+    test_cache();
+    test_batch_b1();
+    test_adapter_policy();
+    test_admit_never_caches();
+    test_route_body_cap();
+    test_capture_guards();
+    printf("hybridstate_route_unit: %d checks, %d failures\n", g_checks, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

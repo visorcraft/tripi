@@ -2119,11 +2119,11 @@ static int prompt_prepare_core(
                     working_msgs = ph_msgs;
                 }
             } else {
-                if (req->has_mkkv) {
+                if (req->has_mkkv || req->has_hybrid_state) {
                     if (jinja_tmpl && tripi_jinja_template_free) tripi_jinja_template_free(jinja_tmpl);
                     tripi_json_free(working_msgs);
                     tripi_json_free(synth_jtool_choice);
-                    prompt_set_err(err, err_cap, "mongrel_kv_v2 cannot be combined with multimodal media");
+                    prompt_set_err(err, err_cap, "mongrel_kv_v2 or hybrid state cannot be combined with multimodal media");
                     return -1;
                 }
                 if (!model->mm) {
@@ -2366,7 +2366,8 @@ static int prompt_prepare_core(
     /* 6. Determine private stable prefix boundary & render prefix strictly from private history
      *    (NO later messages, NO recall evidence, NO assistant prefill!) */
     size_t pmsgs = 0u;
-    if (!out->raw_mode && working_msgs && !has_media && !req->has_mkkv && !req->disable_prefix_reuse) {
+    if (!out->raw_mode && working_msgs && !has_media && !req->has_mkkv &&
+        !req->has_hybrid_state && !req->disable_prefix_reuse) {
         if (plan.use_tool_prompt || req->custom_render_fn || use_jinja) {
             pmsgs = tripi_tools_prefix_msg_count(working_msgs);
         } else {
@@ -2694,7 +2695,7 @@ static int prompt_prepare_core(
         out->prefix_reason = TRIPI_PREFIX_REUSE_DISABLED_RAW;
     } else if (has_media) {
         out->prefix_reason = TRIPI_PREFIX_REUSE_DISABLED_MEDIA;
-    } else if (req->has_mkkv) {
+    } else if (req->has_mkkv || req->has_hybrid_state) {
         out->prefix_reason = TRIPI_PREFIX_REUSE_DISABLED_MKKV;
     } else if (req->disable_prefix_reuse) {
         out->prefix_reason = TRIPI_PREFIX_REUSE_DISABLED_BY_OPT;
@@ -2731,6 +2732,7 @@ static int prompt_prepare_core(
     }
     out->tail_len = out->n_prompt - out->prefix_len;
     out->save_turn_checkpoint = (!out->raw_mode && !has_media && !req->has_mkkv &&
+                                 !req->has_hybrid_state &&
                                  out->prefix_len >= TRIPI_PROMPT_MIN_PREFIX_TOKENS);
 
     /* Populate TriPiPrefixIdentity (recall_digest ALWAYS empty at checkpoint boundary!) */
@@ -2761,6 +2763,14 @@ static int prompt_prepare_core(
     if (jinja_tmpl && tripi_jinja_template_free) tripi_jinja_template_free(jinja_tmpl);
     tripi_json_free(working_msgs);
     tripi_json_free(synth_jtool_choice);
+
+    /* Lowercase 64-hex SHA-256 of the final rendered prompt bytes (serving-contract audit). */
+    if (out->rendered_prompt && out->rendered_len > 0u) {
+        tripi_sha256_bytes_hex(out->rendered_prompt, out->rendered_len, out->prompt_sha256);
+    } else {
+        out->prompt_sha256[0] = '\0';
+    }
+
     out->prepare_ms = prompt_mono_ms() - t0;
     return 0;
 }

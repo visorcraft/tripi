@@ -31,6 +31,25 @@
 #include "tripi_tools.h"
 #include "tripi_v2.h"
 
+/* Weak linkage for the T2B-1 engine-side hybrid-state wrappers so partial-linkage
+ * host unit harnesses (test-sched-unit, test-sched-fairness-unit, ...) keep linking
+ * without Makefile edits while full binaries link tripi_engine_c.c. */
+#if defined(__GNUC__)
+extern int tripi_engine_nh_chsp_restore(struct TriPiEngine *eng, const uint8_t *buf, size_t len,
+                                     const uint8_t expected_model_fp[32],
+                                     const uint8_t expected_tok_fp[32],
+                                     const uint8_t expected_adapter_fp[32],
+                                     char *err, size_t err_cap) __attribute__((weak));
+extern void   tripi_engine_nh_chsp_reset(struct TriPiEngine *eng) __attribute__((weak));
+extern int32_t tripi_engine_nh_chsp_pos(const struct TriPiEngine *eng) __attribute__((weak));
+extern int tripi_engine_q4_mhsp_restore(struct TriPiEngine *eng, const uint8_t *buf, size_t len,
+                                     const uint8_t expected_model_fp[32],
+                                     const uint8_t expected_tok_fp[32],
+                                     const uint8_t expected_adapter_fp[32],
+                                     int *out_n_pos, char *err, size_t err_cap) __attribute__((weak));
+extern void tripi_engine_q4_mhsp_reset_slot(struct TriPiEngine *eng) __attribute__((weak));
+#endif
+
 /* Weak linkage for optional R7 prefix index, E5 grammar, and X2 extended sampler symbols
  * so partial-linkage host unit harnesses (test-sched-fairness-unit, test-server-models-unit,
  * test-req-opts-unit, etc.) link cleanly without Makefile edits while full binaries link all. */
@@ -214,6 +233,20 @@ struct TriPiSchedReq {
     void             (*mkkv_v2_ref_release)(void *ctx, void *ref);
     size_t             mkkv_v2_len;
     int32_t            mkkv_pos_offset;
+    /* T2B-1 hybrid-state continuation payload (ref transfers only on publication) */
+    uint8_t           *hybrid_state_blob;
+    const uint8_t     *hybrid_state_ref_blob;
+    void              *hybrid_state_ref;
+    void              *hybrid_state_ref_ctx;
+    void             (*hybrid_state_ref_release)(void *ctx, void *ref);
+    bool               hybrid_borrow_pending;
+    size_t             hybrid_state_len;
+    int32_t            hybrid_state_n_pos;
+    int                hybrid_state_family;
+    uint8_t            hybrid_expected_model_fp[32];
+    uint8_t            hybrid_expected_tok_fp[32];
+    uint8_t            hybrid_expected_adapter_fp[32];
+    bool               hybrid_restored;
     int32_t           *literal_hint_ids;
     int32_t            literal_hint_len;
     bool               mkkv_injected;
@@ -737,6 +770,11 @@ static void req_destroy(TriPiSchedReq *r) {
     if (r->mkkv_v2_ref && r->mkkv_v2_ref_release) {
         r->mkkv_v2_ref_release(r->mkkv_v2_ref_ctx, r->mkkv_v2_ref);
         r->mkkv_v2_ref = NULL;
+    }
+    free(r->hybrid_state_blob);
+    if (r->hybrid_state_ref && r->hybrid_state_ref_release) {
+        r->hybrid_state_ref_release(r->hybrid_state_ref_ctx, r->hybrid_state_ref);
+        r->hybrid_state_ref = NULL;
     }
     free(r->literal_hint_ids);
     for (int i = 0; i < r->n_stops; i++) free(r->stop_copies[i]);
@@ -2671,6 +2709,11 @@ static void sched_q_push(TriPiScheduler *s, TriPiSchedReq *r,
         r->mkkv_v2_ref_ctx     = sub->mkkv_v2_ref_ctx;
         r->mkkv_v2_ref_release = sub->mkkv_v2_ref_release;
     }
+    if (sub && r->hybrid_borrow_pending) {
+        r->hybrid_state_ref         = sub->hybrid_state_ref;
+        r->hybrid_state_ref_ctx     = sub->hybrid_state_ref_ctx;
+        r->hybrid_state_ref_release = sub->hybrid_state_ref_release;
+    }
     int tidx = r->tenant_idx;
     if (s->n_pending > 0) s->n_pending--;
     if (tidx >= 0 && tidx < TRIPI_SCHED_MAX_TENANTS && s->tenants[tidx].pending_count > 0) {
@@ -3240,6 +3283,14 @@ static int single_token_cb(int32_t tok_id, const char *piece, size_t len, void *
     return abort_req ? 1 : 0;
 }
 
+/* Reset any restored hybrid state so no page bytes can leak into the next turn.
+ * Both wrappers are family-guarded inside the engine, so calling both is safe. */
+static void sched_hybrid_reset(TriPiScheduler *s) {
+    if (!s || !s->eng) return;
+    if (tripi_engine_nh_chsp_reset)     tripi_engine_nh_chsp_reset(s->eng);
+    if (tripi_engine_q4_mhsp_reset_slot) tripi_engine_q4_mhsp_reset_slot(s->eng);
+}
+
 static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
     if (sched_sync_lora_scale_for_req(s, r) != 0) {
         r->stats.finish_reason[0] = '\0';
@@ -3255,7 +3306,9 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
     const uint8_t *mkkv_ptr = r->mkkv_v2_blob ? r->mkkv_v2_blob : r->mkkv_v2_ref_blob;
     bool is_mkkv = (mkkv_ptr != NULL && r->mkkv_v2_len > 0);
     bool has_hints = (r->literal_hint_ids != NULL && r->literal_hint_len > 0);
-    bool can_migrate = (!is_mkkv && !has_hints && s->info.can_batch && !s->info.has_stream &&
+    const uint8_t *hybrid_ptr = r->hybrid_state_blob ? r->hybrid_state_blob : r->hybrid_state_ref_blob;
+    bool is_hybrid = (hybrid_ptr != NULL && r->hybrid_state_len > 0);
+    bool can_migrate = (!is_mkkv && !is_hybrid && !has_hints && s->info.can_batch && !s->info.has_stream &&
                         s->info.kv_window == 0 && r->prompt_embeds == NULL);
     if (can_migrate && tripi_spec_gate_caps) {
         TriPiFamilyPhaseCaps hcaps;
@@ -3286,7 +3339,7 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
                           : NULL;
     int32_t resume_pos = 0;
     int32_t win_lim = (s->info.global_kv_window > 0) ? s->info.global_kv_window : s->info.tmax;
-    bool g4_ckpt_eligible = (!is_mkkv && g4 != NULL && r->prompt_embeds == NULL &&
+    bool g4_ckpt_eligible = (!is_mkkv && !is_hybrid && g4 != NULL && r->prompt_embeds == NULL &&
                              (r->opts.state_option_flags & TRIPI_STATE_OPT_NO_PREFIX_REUSE) == 0ULL &&
                              s->cfg.max_prefix_slots > 0 && r->ctx_key[0] != '\0');
     int32_t mkkv_kv_pos = 0;
@@ -3325,6 +3378,48 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
         r->mkkv_inject_ms  = mst.inject_ms;
         mkkv_kv_pos        = r->mkkv_pos_offset + mst.injected_tokens;
     }
+    if (is_hybrid) {
+        const int want_fam = r->hybrid_state_family;
+        const bool fam_ok = (want_fam == 1 && s->info.family == TRIPI_FAMILY_NEMOTRON_H) ||
+                            (want_fam == 2 && s->info.family == TRIPI_FAMILY_QWEN4);
+        char herr[256] = {0};
+        int hrc = -1;
+        int restored_pos = -1;
+        if (fam_ok && s->eng != NULL) {
+            if (want_fam == 1) {
+                if (tripi_engine_nh_chsp_restore) {
+                    hrc = tripi_engine_nh_chsp_restore(s->eng, hybrid_ptr, r->hybrid_state_len,
+                                                    r->hybrid_expected_model_fp,
+                                                    r->hybrid_expected_tok_fp,
+                                                    r->hybrid_expected_adapter_fp,
+                                                    herr, sizeof(herr));
+                }
+                if (hrc == 0 && tripi_engine_nh_chsp_pos) restored_pos = (int)tripi_engine_nh_chsp_pos(s->eng);
+            } else if (tripi_engine_q4_mhsp_restore) {
+                hrc = tripi_engine_q4_mhsp_restore(s->eng, hybrid_ptr, r->hybrid_state_len,
+                                                r->hybrid_expected_model_fp,
+                                                r->hybrid_expected_tok_fp,
+                                                r->hybrid_expected_adapter_fp,
+                                                &restored_pos, herr, sizeof(herr));
+            }
+        }
+        if (hrc != 0 || restored_pos != r->hybrid_state_n_pos) {
+            fprintf(stderr, "tripi-sched: hybrid-state restore failed: %s\n",
+                    herr[0] ? herr : (fam_ok ? "restored position mismatch" : "family mismatch"));
+            sched_hybrid_reset(s);
+            snprintf(r->stats.finish_reason, sizeof(r->stats.finish_reason), "error");
+            pthread_mutex_lock(&s->mu);
+            s->single_active = NULL;
+            s->stats.active_requests = s->n_active;
+            pthread_mutex_unlock(&s->mu);
+            req_finish(s, r, -1, "error");
+            return false;
+        }
+        r->hybrid_restored = true;
+        /* Prefill only the continuation tokens at pos0 = resume_pos. */
+        resume_pos = r->hybrid_state_n_pos;
+    }
+
     if (g4_ckpt_eligible && r->n_prompt > 16 && r->n_prompt <= win_lim) {
         int hit_idx = -1;
         int src_sid = -1;
@@ -3474,6 +3569,9 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
             &r->rng_state,
             &handoff,
             &out_ids, &n_out, &st);
+
+    /* Reset restored hybrid state on EVERY exit path (success, cancel, error). */
+    if (is_hybrid) sched_hybrid_reset(s);
 
     if (is_mkkv && g4) {
         /* Reset active KV positions on completion/cancel/error so subsequent requests
@@ -3631,6 +3729,7 @@ static inline bool sched_req_is_sampled(const TriPiScheduler *s, const TriPiSche
 
 static bool req_wants_single_stream(const TriPiScheduler *s, const TriPiSchedReq *r, int n_waiting) {
     if (r->mkkv_v2_blob != NULL || r->mkkv_v2_ref_blob != NULL || r->literal_hint_ids != NULL) return true;
+    if (r->hybrid_state_blob != NULL || r->hybrid_state_ref_blob != NULL) return true;
     if (!s->info.can_batch || s->info.has_stream || r->prompt_embeds != NULL) return true;
     if (s->cfg.force_batch_path) return false;
     /* Preserve Gemma-4 single-stream NPU + Mali GPU head + DFlash path even when prefix_len >= 16
@@ -3674,7 +3773,8 @@ static int batch_commit_dispatch(TriPiScheduler *s, int B, const int32_t *sids,
 static bool req_is_batch_eligible(const TriPiScheduler *s, const TriPiSchedReq *r) {
     return s->info.can_batch && !s->info.has_stream && r &&
            r->prompt_embeds == NULL && r->mkkv_v2_blob == NULL &&
-           r->mkkv_v2_ref_blob == NULL && r->literal_hint_ids == NULL;
+           r->mkkv_v2_ref_blob == NULL && r->literal_hint_ids == NULL &&
+           r->hybrid_state_blob == NULL && r->hybrid_state_ref_blob == NULL;
 }
 
 static int batch_head_argmax_dispatch(TriPiScheduler *s, int M_tok, const float *h_rows, int32_t *out_ids) {
@@ -5670,6 +5770,17 @@ TriPiSchedReq *tripi_scheduler_submit_ex(TriPiScheduler *s, const TriPiSchedSubm
         (sub->literal_hint_len > 0 && !sub->literal_hint_ids)) {
         return NULL;
     }
+    /* T2B-1 hybrid-state continuation: fail closed on every malformed combination. */
+    if ((sub->hybrid_state_len > 0u && !sub->hybrid_state_blob) ||
+        (sub->hybrid_state_blob && sub->hybrid_state_len == 0u)) {
+        return NULL;
+    }
+    if (sub->hybrid_state_blob) {
+        if (sub->hybrid_state_n_pos <= 0 || sub->hybrid_state_n_pos >= sub->n_prompt) return NULL;
+        if (sub->hybrid_state_family != 1 && sub->hybrid_state_family != 2) return NULL;
+        if (sub->mkkv_v2_blob || sub->mkkv_v2_len > 0u || sub->prompt_embeds ||
+            sub->literal_hint_ids || sub->literal_hint_len > 0) return NULL;
+    }
     if (sub->opts) {
         if (tripi_req_opts_validate(sub->opts, s->info.vocab, NULL, 0) != 0) {
             return NULL;
@@ -5801,6 +5912,26 @@ TriPiSchedReq *tripi_scheduler_submit_ex(TriPiScheduler *s, const TriPiSchedSubm
         r->mkkv_pos_offset = sub->mkkv_pos_offset;
     }
 
+    bool borrow_hybrid_ref = (sub->hybrid_state_ref != NULL && sub->hybrid_state_ref_release != NULL &&
+                              sub->hybrid_state_blob != NULL && sub->hybrid_state_len > 0u);
+    r->hybrid_borrow_pending = borrow_hybrid_ref;
+    if (borrow_hybrid_ref) {
+        r->hybrid_state_ref_blob = sub->hybrid_state_blob;
+        r->hybrid_state_len      = sub->hybrid_state_len;
+    } else if (sub->hybrid_state_blob && sub->hybrid_state_len > 0u) {
+        r->hybrid_state_blob = (uint8_t *)malloc(sub->hybrid_state_len);
+        if (!r->hybrid_state_blob) goto fail_oom;
+        memcpy(r->hybrid_state_blob, sub->hybrid_state_blob, sub->hybrid_state_len);
+        r->hybrid_state_len = sub->hybrid_state_len;
+    }
+    if (sub->hybrid_state_blob && sub->hybrid_state_len > 0u) {
+        r->hybrid_state_n_pos  = sub->hybrid_state_n_pos;
+        r->hybrid_state_family = sub->hybrid_state_family;
+        memcpy(r->hybrid_expected_model_fp, sub->hybrid_expected_model_fp, 32u);
+        memcpy(r->hybrid_expected_tok_fp, sub->hybrid_expected_tok_fp, 32u);
+        memcpy(r->hybrid_expected_adapter_fp, sub->hybrid_expected_adapter_fp, 32u);
+    }
+
     if (sub->literal_hint_ids && sub->literal_hint_len > 0) {
         size_t hbytes = (size_t)sub->literal_hint_len * sizeof(int32_t);
         r->literal_hint_ids = (int32_t *)malloc(hbytes);
@@ -5842,7 +5973,9 @@ TriPiSchedReq *tripi_scheduler_submit_ex(TriPiScheduler *s, const TriPiSchedSubm
         }
     }
 
-    bool no_prefix_reuse = ((r->opts.state_option_flags & TRIPI_STATE_OPT_NO_PREFIX_REUSE) != 0ULL);
+    bool is_hybrid_req = (r->hybrid_state_blob != NULL || r->hybrid_state_ref_blob != NULL);
+    bool no_prefix_reuse = is_hybrid_req ||
+                           ((r->opts.state_option_flags & TRIPI_STATE_OPT_NO_PREFIX_REUSE) != 0ULL);
     r->prefix_len = (!no_prefix_reuse && sub->prefix_len > 0 && sub->prefix_len < sub->n_prompt)
                   ? sub->prefix_len : 0;
     r->prefix_id  = sub->prefix_id;

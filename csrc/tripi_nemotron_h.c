@@ -36,6 +36,8 @@
 
 #include "tripi_nemotron_h.h"
 
+#include "tripi_hybrid_cache.h"
+
 #include <ctype.h>
 #include <float.h>
 #include <math.h>
@@ -3169,4 +3171,694 @@ void tripi_nh_parsed_response_free(TriPiNhParsedResponse *out) {
     free(out->thinking);
     free(out->content);
     memset(out, 0, sizeof(*out));
+}
+
+/* ============================================================================
+ * CHSP v1 self-describing hybrid-state page codec (Cascade family)
+ * ============================================================================ */
+
+#define NH_CHSP_FAMILY_FIXED_BYTES 58u /* 13 * u32 + kv_type + last_hidden_valid + 2 * u16 */
+#define NH_CHSP_KV_F16             0u
+#define NH_CHSP_KV_Q8_0            1u
+#define NH_CHSP_KV_F32_REJECTED    2u
+
+typedef struct {
+    uint32_t hidden;
+    uint32_t n_mamba;
+    uint32_t n_attn;
+    uint32_t n_heads;
+    uint32_t n_kv_heads;
+    uint32_t head_dim;
+    uint32_t rope_dim;
+    uint32_t ssm_conv_kernel;
+    uint32_t ssm_inner_size;
+    uint32_t ssm_n_groups;
+    uint32_t ssm_state_size;
+    uint32_t ssm_n_heads;
+    uint32_t ssm_head_dim;
+    uint8_t  kv_type;
+} NhChspGeom;
+
+typedef struct {
+    size_t conv_dim;
+    size_t conv_elems;
+    size_t ssm_elems;
+    size_t head_bytes;
+    size_t attn_row_bytes;
+    size_t attn_tensor_bytes;
+    size_t mamba_layer_bytes;
+    size_t family_header_bytes;
+    size_t payload_bytes;
+} NhChspLayout;
+
+static inline uint16_t nh_chsp_rd16(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | (uint16_t)((uint16_t)p[1] << 8));
+}
+
+static inline uint32_t nh_chsp_rd32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline void nh_chsp_wr16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
+static inline void nh_chsp_wr32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static inline void nh_chsp_wr_f32(uint8_t *p, float v) {
+    uint32_t bits;
+    memcpy(&bits, &v, sizeof(bits));
+    nh_chsp_wr32(p, bits);
+}
+
+static inline float nh_chsp_rd_f32(const uint8_t *p) {
+    uint32_t bits = nh_chsp_rd32(p);
+    float v;
+    memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+
+static int nh_chsp_mul_size(size_t a, size_t b, size_t *out) {
+    if (a != 0u && b > (SIZE_MAX / a)) return -1;
+    *out = a * b;
+    return 0;
+}
+
+static int nh_chsp_add_size(size_t a, size_t b, size_t *out) {
+    if (b > (SIZE_MAX - a)) return -1;
+    *out = a + b;
+    return 0;
+}
+
+/* Fill the wire geometry from the live model. Fails closed on a negative or
+ * zero field that the wire format cannot represent. */
+static int nh_chsp_geom_from_model(const TriPiNemotronH *m, NhChspGeom *g,
+                                   char *err, size_t err_cap) {
+    const TriPiNemotronHConfig *c = &m->cfg;
+    if (c->hidden_size <= 0 || c->n_mamba_layers < 0 || c->n_attn_layers < 0 ||
+        c->n_heads <= 0 || c->n_kv_heads <= 0 || c->head_dim <= 0 || c->rope_dim < 0 ||
+        c->ssm_conv_kernel <= 0 || c->ssm_inner_size <= 0 || c->ssm_n_groups < 0 ||
+        c->ssm_state_size <= 0 || c->ssm_n_heads <= 0 || c->ssm_head_dim <= 0) {
+        nh_set_err(err, err_cap, "CHSP: model geometry is not representable on the wire");
+        return -1;
+    }
+    g->hidden           = (uint32_t)c->hidden_size;
+    g->n_mamba          = (uint32_t)c->n_mamba_layers;
+    g->n_attn           = (uint32_t)c->n_attn_layers;
+    g->n_heads          = (uint32_t)c->n_heads;
+    g->n_kv_heads       = (uint32_t)c->n_kv_heads;
+    g->head_dim         = (uint32_t)c->head_dim;
+    g->rope_dim         = (uint32_t)c->rope_dim;
+    g->ssm_conv_kernel  = (uint32_t)c->ssm_conv_kernel;
+    g->ssm_inner_size   = (uint32_t)c->ssm_inner_size;
+    g->ssm_n_groups     = (uint32_t)c->ssm_n_groups;
+    g->ssm_state_size   = (uint32_t)c->ssm_state_size;
+    g->ssm_n_heads      = (uint32_t)c->ssm_n_heads;
+    g->ssm_head_dim     = (uint32_t)c->ssm_head_dim;
+    g->kv_type          = (uint8_t)m->opts.kv_type;
+    return 0;
+}
+
+/* Derive every section length with overflow-safe math. Fails closed on F32 KV,
+ * on Q8_0 with head_dim % 32 != 0 (never silently falls back to F16), and on a
+ * contract/pattern length above the u16 field. */
+static int nh_chsp_layout(const NhChspGeom *g, size_t n_pos, size_t pc_len, size_t lp_len,
+                          NhChspLayout *out, char *err, size_t err_cap) {
+    if (g->hidden == 0u || g->head_dim == 0u || g->n_kv_heads == 0u) {
+        nh_set_err(err, err_cap, "CHSP: hidden, head_dim, and n_kv_heads must be >= 1");
+        return -1;
+    }
+    if (g->ssm_conv_kernel == 0u) {
+        nh_set_err(err, err_cap, "CHSP: ssm_conv_kernel must be >= 1");
+        return -1;
+    }
+    if (pc_len > 0xFFFFu || lp_len > 0xFFFFu) {
+        nh_set_err(err, err_cap, "CHSP: position contract / layer pattern exceeds the u16 length field");
+        return -1;
+    }
+
+    size_t head_bytes = 0u;
+    if (g->kv_type == NH_CHSP_KV_F16) {
+        if (nh_chsp_mul_size((size_t)g->head_dim, 2u, &head_bytes) != 0) {
+            nh_set_err(err, err_cap, "CHSP: F16 head byte length overflow");
+            return -1;
+        }
+    } else if (g->kv_type == NH_CHSP_KV_Q8_0) {
+        if ((g->head_dim % 32u) != 0u) {
+            nh_set_err(err, err_cap, "CHSP: Q8_0 head_dim (%u) must be a multiple of 32", g->head_dim);
+            return -1;
+        }
+        if (nh_chsp_mul_size((size_t)(g->head_dim / 32u), 34u, &head_bytes) != 0) {
+            nh_set_err(err, err_cap, "CHSP: Q8_0 head byte length overflow");
+            return -1;
+        }
+    } else if (g->kv_type == NH_CHSP_KV_F32_REJECTED) {
+        nh_set_err(err, err_cap, "CHSP: kv_type 2 (F32) is rejected");
+        return -1;
+    } else {
+        nh_set_err(err, err_cap, "CHSP: unknown kv_type %u", (unsigned)g->kv_type);
+        return -1;
+    }
+
+    size_t group_term = 0u, conv_dim = 0u, conv_elems = 0u, ssm_elems = 0u;
+    if (nh_chsp_mul_size((size_t)g->ssm_n_groups, (size_t)g->ssm_state_size, &group_term) != 0 ||
+        nh_chsp_mul_size(group_term, 2u, &group_term) != 0 ||
+        nh_chsp_add_size((size_t)g->ssm_inner_size, group_term, &conv_dim) != 0) {
+        nh_set_err(err, err_cap, "CHSP: conv_dim overflow");
+        return -1;
+    }
+    if (nh_chsp_mul_size((size_t)(g->ssm_conv_kernel - 1u), conv_dim, &conv_elems) != 0) {
+        nh_set_err(err, err_cap, "CHSP: conv state length overflow");
+        return -1;
+    }
+    if (nh_chsp_mul_size((size_t)g->ssm_n_heads, (size_t)g->ssm_head_dim, &ssm_elems) != 0 ||
+        nh_chsp_mul_size(ssm_elems, (size_t)g->ssm_state_size, &ssm_elems) != 0) {
+        nh_set_err(err, err_cap, "CHSP: SSM state length overflow");
+        return -1;
+    }
+
+    size_t conv_bytes = 0u, ssm_bytes = 0u, mamba_layer = 0u, mamba_total = 0u;
+    if (nh_chsp_mul_size(conv_elems, sizeof(float), &conv_bytes) != 0 ||
+        nh_chsp_mul_size(ssm_elems, sizeof(float), &ssm_bytes) != 0 ||
+        nh_chsp_add_size(conv_bytes, ssm_bytes, &mamba_layer) != 0 ||
+        nh_chsp_mul_size((size_t)g->n_mamba, mamba_layer, &mamba_total) != 0) {
+        nh_set_err(err, err_cap, "CHSP: Mamba payload length overflow");
+        return -1;
+    }
+
+    size_t row = 0u, tensor = 0u, attn_layer = 0u, attn_total = 0u;
+    if (nh_chsp_mul_size((size_t)g->n_kv_heads, head_bytes, &row) != 0 ||
+        nh_chsp_mul_size(n_pos, row, &tensor) != 0 ||
+        nh_chsp_mul_size(tensor, 2u, &attn_layer) != 0 ||
+        nh_chsp_mul_size((size_t)g->n_attn, attn_layer, &attn_total) != 0) {
+        nh_set_err(err, err_cap, "CHSP: attention payload length overflow");
+        return -1;
+    }
+
+    size_t hidden_bytes = 0u, payload = 0u, variable = 0u, family_header = 0u;
+    if (nh_chsp_mul_size((size_t)g->hidden, sizeof(float), &hidden_bytes) != 0 ||
+        nh_chsp_add_size(mamba_total, attn_total, &payload) != 0 ||
+        nh_chsp_add_size(payload, hidden_bytes, &payload) != 0) {
+        nh_set_err(err, err_cap, "CHSP: payload length overflow");
+        return -1;
+    }
+    if (nh_chsp_add_size(pc_len, lp_len, &variable) != 0 ||
+        nh_chsp_add_size((size_t)NH_CHSP_FAMILY_FIXED_BYTES, variable, &family_header) != 0) {
+        nh_set_err(err, err_cap, "CHSP: header length overflow");
+        return -1;
+    }
+
+    out->conv_dim            = conv_dim;
+    out->conv_elems          = conv_elems;
+    out->ssm_elems           = ssm_elems;
+    out->head_bytes          = head_bytes;
+    out->attn_row_bytes      = row;
+    out->attn_tensor_bytes   = tensor;
+    out->mamba_layer_bytes   = mamba_layer;
+    out->family_header_bytes = family_header;
+    out->payload_bytes       = payload;
+    return 0;
+}
+
+static int nh_chsp_total_bytes(const NhChspLayout *lay, size_t *out_total,
+                               char *err, size_t err_cap) {
+    size_t header = 0u, total = 0u;
+    if (nh_chsp_add_size((size_t)TRIPI_HYBRID_ENVELOPE_BYTES, lay->family_header_bytes, &header) != 0 ||
+        nh_chsp_add_size(header, lay->payload_bytes, &total) != 0) {
+        nh_set_err(err, err_cap, "CHSP: page length overflow");
+        return -1;
+    }
+    if (total > (size_t)TRIPI_HYBRID_MAX_PAGE_BYTES) {
+        nh_set_err(err, err_cap, "CHSP: page exceeds the 256 MiB transport ceiling");
+        return -1;
+    }
+    *out_total = total;
+    return 0;
+}
+
+static int nh_chsp_f32_all_finite(const float *v, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (!isfinite(v[i])) return 0;
+    }
+    return 1;
+}
+
+size_t tripi_nh_chsp_size(const TriPiNemotronH *m,
+                          size_t position_contract_len,
+                          size_t layer_pattern_len) {
+    if (!m || m->pos < 1 || m->opts.max_seq_len < 1) return 0u;
+    NhChspGeom g;
+    NhChspLayout lay;
+    size_t total = 0u;
+    if (nh_chsp_geom_from_model(m, &g, NULL, 0) != 0) return 0u;
+    if (nh_chsp_layout(&g, (size_t)m->pos, position_contract_len, layer_pattern_len, &lay, NULL, 0) != 0) return 0u;
+    if (nh_chsp_total_bytes(&lay, &total, NULL, 0) != 0) return 0u;
+    return total;
+}
+
+int tripi_nh_chsp_serialize(const TriPiNemotronH *m,
+                            const uint8_t model_fp[32],
+                            const uint8_t tok_fp[32],
+                            const uint8_t adapter_fp[32],
+                            const uint8_t prefix_sha[32],
+                            const char *position_contract,
+                            const char *layer_pattern,
+                            uint8_t *out_buf,
+                            size_t out_cap,
+                            size_t *out_len) {
+    if (out_len) *out_len = 0u;
+    if (!m || !model_fp || !tok_fp || !prefix_sha || !out_buf || !out_len) return -1;
+    if (!position_contract || !layer_pattern) return -1;
+    if (m->pos < 1) return -2;
+    if (m->opts.max_seq_len < 1) return -2;
+    if ((size_t)m->pos > (size_t)m->opts.max_seq_len) return -2;
+    if (!m->last_hidden || !m->last_hidden_valid) return -3;
+
+    const size_t n_pos = (size_t)m->pos;
+    const size_t pc_len = strlen(position_contract);
+    const size_t lp_len = strlen(layer_pattern);
+
+    NhChspGeom g;
+    NhChspLayout lay;
+    size_t total = 0u;
+    if (nh_chsp_geom_from_model(m, &g, NULL, 0) != 0) return -4;
+    if (nh_chsp_layout(&g, n_pos, pc_len, lp_len, &lay, NULL, 0) != 0) return -4;
+    if (nh_chsp_total_bytes(&lay, &total, NULL, 0) != 0) return -4;
+    if (total > out_cap) return -5;
+
+    if (lay.conv_dim != (size_t)m->conv_dim) return -4;
+    if (g.n_mamba > 0u && !m->mamba_states) return -4;
+    if (g.n_attn > 0u && !m->kv_caches) return -4;
+
+    /* Validate every FP32 section before a single byte is written. */
+    for (uint32_t i = 0; i < g.n_mamba; i++) {
+        if (!m->mamba_states[i].conv_state || !m->mamba_states[i].ssm_state) return -4;
+        if (!nh_chsp_f32_all_finite(m->mamba_states[i].conv_state, lay.conv_elems)) return -6;
+        if (!nh_chsp_f32_all_finite(m->mamba_states[i].ssm_state, lay.ssm_elems)) return -6;
+    }
+    if (!nh_chsp_f32_all_finite(m->last_hidden, (size_t)g.hidden)) return -6;
+    for (uint32_t i = 0; i < g.n_attn; i++) {
+        if (!m->kv_caches[i].k_data || !m->kv_caches[i].v_data) return -4;
+        if (m->kv_caches[i].head_bytes != lay.head_bytes) return -4;
+    }
+
+    uint8_t *p = out_buf;
+    memcpy(p, "CHSP", 4u);
+    p += 4;
+    nh_chsp_wr16(p, (uint16_t)TRIPI_HYBRID_VERSION_V1);
+    p += 2;
+    nh_chsp_wr16(p, 0u); /* flags: enable_thinking and every reserved bit are 0 */
+    p += 2;
+    nh_chsp_wr32(p, (uint32_t)((size_t)TRIPI_HYBRID_ENVELOPE_BYTES + lay.family_header_bytes));
+    p += 4;
+    nh_chsp_wr32(p, (uint32_t)lay.payload_bytes);
+    p += 4;
+    nh_chsp_wr32(p, (uint32_t)n_pos);
+    p += 4;
+    nh_chsp_wr32(p, (uint32_t)m->opts.max_seq_len);
+    p += 4;
+    memcpy(p, model_fp, 32u);
+    p += 32;
+    memcpy(p, tok_fp, 32u);
+    p += 32;
+    if (adapter_fp) memcpy(p, adapter_fp, 32u);
+    else            memset(p, 0, 32u);
+    p += 32;
+    memcpy(p, prefix_sha, 32u);
+    p += 32;
+
+    /* Family header */
+    nh_chsp_wr32(p + 0,  g.hidden);
+    nh_chsp_wr32(p + 4,  g.n_mamba);
+    nh_chsp_wr32(p + 8,  g.n_attn);
+    nh_chsp_wr32(p + 12, g.n_heads);
+    nh_chsp_wr32(p + 16, g.n_kv_heads);
+    nh_chsp_wr32(p + 20, g.head_dim);
+    nh_chsp_wr32(p + 24, g.rope_dim);
+    nh_chsp_wr32(p + 28, g.ssm_conv_kernel);
+    nh_chsp_wr32(p + 32, g.ssm_inner_size);
+    nh_chsp_wr32(p + 36, g.ssm_n_groups);
+    nh_chsp_wr32(p + 40, g.ssm_state_size);
+    nh_chsp_wr32(p + 44, g.ssm_n_heads);
+    nh_chsp_wr32(p + 48, g.ssm_head_dim);
+    p[52] = g.kv_type;
+    p[53] = 1u; /* last_hidden_valid */
+    nh_chsp_wr16(p + 54, (uint16_t)pc_len);
+    nh_chsp_wr16(p + 56, (uint16_t)lp_len);
+    p += NH_CHSP_FAMILY_FIXED_BYTES;
+    if (pc_len > 0u) memcpy(p, position_contract, pc_len);
+    p += pc_len;
+    if (lp_len > 0u) memcpy(p, layer_pattern, lp_len);
+    p += lp_len;
+
+    /* Payload: Mamba conv then SSM, attention K then V, then last_hidden. */
+    for (uint32_t i = 0; i < g.n_mamba; i++) {
+        const float *conv = m->mamba_states[i].conv_state;
+        const float *ssm  = m->mamba_states[i].ssm_state;
+        for (size_t e = 0; e < lay.conv_elems; e++) {
+            nh_chsp_wr_f32(p, conv[e]);
+            p += sizeof(float);
+        }
+        for (size_t e = 0; e < lay.ssm_elems; e++) {
+            nh_chsp_wr_f32(p, ssm[e]);
+            p += sizeof(float);
+        }
+    }
+    for (uint32_t i = 0; i < g.n_attn; i++) {
+        memcpy(p, m->kv_caches[i].k_data, lay.attn_tensor_bytes);
+        p += lay.attn_tensor_bytes;
+        memcpy(p, m->kv_caches[i].v_data, lay.attn_tensor_bytes);
+        p += lay.attn_tensor_bytes;
+    }
+    for (uint32_t e = 0; e < g.hidden; e++) {
+        nh_chsp_wr_f32(p, m->last_hidden[e]);
+        p += sizeof(float);
+    }
+
+    if ((size_t)(p - out_buf) != total) return -7;
+    *out_len = total;
+    return 0;
+}
+
+typedef struct {
+    NhChspGeom     pg;
+    NhChspLayout   lay;
+    uint32_t       n_pos;
+    uint32_t       tmax;
+    uint32_t       header_bytes;
+    const uint8_t *payload;
+} NhChspParsed;
+
+/* Pure CHSP page validation against the served model: envelope, page tmax, model /
+ * tokenizer / adapter fingerprints, served geometry, derived section lengths, and FP32
+ * finiteness. Never mutates the model, so it is safe on the control plane before a page
+ * is admitted into a cache. Returns 0 and fills *out only when every invariant holds. */
+static int nh_chsp_parse_and_check(const TriPiNemotronH *m,
+                                   const uint8_t *buf,
+                                   size_t len,
+                                   const uint8_t *expected_model_fp,
+                                   const uint8_t *expected_tok_fp,
+                                   const uint8_t *expected_adapter_fp,
+                                   NhChspParsed *out,
+                                   char *err,
+                                   size_t err_cap) {
+    if (!m || !buf || !expected_model_fp || !expected_tok_fp || !out) {
+        nh_set_err(err, err_cap, "CHSP: null model, page, or expected fingerprint");
+        return -1;
+    }
+    if (len < (size_t)TRIPI_HYBRID_ENVELOPE_BYTES) {
+        nh_set_err(err, err_cap, "CHSP: page shorter than the 152-byte common envelope");
+        return -1;
+    }
+    if (len > (size_t)TRIPI_HYBRID_MAX_PAGE_BYTES) {
+        nh_set_err(err, err_cap, "CHSP: page exceeds the 256 MiB transport ceiling");
+        return -1;
+    }
+    if (memcmp(buf, "CHSP", 4u) != 0) {
+        nh_set_err(err, err_cap, "CHSP: page magic is not CHSP");
+        return -1;
+    }
+    const uint16_t version = nh_chsp_rd16(buf + 4);
+    if (version != (uint16_t)TRIPI_HYBRID_VERSION_V1) {
+        nh_set_err(err, err_cap, "CHSP: unsupported version %u", (unsigned)version);
+        return -1;
+    }
+    const uint16_t flags = nh_chsp_rd16(buf + 6);
+    if ((flags & (uint16_t)TRIPI_HYBRID_FLAG_ENABLE_THINKING) != 0u) {
+        nh_set_err(err, err_cap, "CHSP: enable_thinking must be 0 on a hybrid-state page");
+        return -1;
+    }
+    if (flags != 0u) {
+        nh_set_err(err, err_cap, "CHSP: reserved envelope flag bits must be zero");
+        return -1;
+    }
+
+    const uint32_t header_bytes  = nh_chsp_rd32(buf + 8);
+    const uint32_t payload_bytes = nh_chsp_rd32(buf + 12);
+    const uint64_t declared = (uint64_t)header_bytes + (uint64_t)payload_bytes;
+    if (declared != (uint64_t)len) {
+        nh_set_err(err, err_cap, "CHSP: header_bytes + payload_bytes does not equal the page length");
+        return -1;
+    }
+    if (declared > (uint64_t)TRIPI_HYBRID_MAX_PAGE_BYTES) {
+        nh_set_err(err, err_cap, "CHSP: declared page length exceeds the 256 MiB transport ceiling");
+        return -1;
+    }
+
+    const uint32_t n_pos = nh_chsp_rd32(buf + 16);
+    const uint32_t tmax  = nh_chsp_rd32(buf + 20);
+    if (n_pos < 1u) {
+        nh_set_err(err, err_cap, "CHSP: n_pos must be >= 1");
+        return -1;
+    }
+    if (tmax < 1u) {
+        nh_set_err(err, err_cap, "CHSP: tmax must be >= 1");
+        return -1;
+    }
+    if (n_pos > tmax) {
+        nh_set_err(err, err_cap, "CHSP: n_pos exceeds tmax");
+        return -1;
+    }
+    /* The page tmax must equal the served max_seq_len exactly: a page recorded against a
+     * different position budget can never be replayed into this slot. */
+    if (m->opts.max_seq_len < 1 || tmax != (uint32_t)m->opts.max_seq_len) {
+        nh_set_err(err, err_cap, "CHSP: page tmax does not match the served max_seq_len");
+        return -1;
+    }
+    if (n_pos > (uint32_t)m->opts.max_seq_len) {
+        nh_set_err(err, err_cap, "CHSP: n_pos exceeds the served max_seq_len");
+        return -1;
+    }
+    if (memcmp(buf + 24, expected_model_fp, 32u) != 0) {
+        nh_set_err(err, err_cap, "CHSP: model fingerprint mismatch");
+        return -1;
+    }
+    if (memcmp(buf + 56, expected_tok_fp, 32u) != 0) {
+        nh_set_err(err, err_cap, "CHSP: tokenizer fingerprint mismatch");
+        return -1;
+    }
+    if (expected_adapter_fp && memcmp(buf + 88, expected_adapter_fp, 32u) != 0) {
+        nh_set_err(err, err_cap, "CHSP: adapter fingerprint mismatch");
+        return -1;
+    }
+
+    if (header_bytes < (uint32_t)TRIPI_HYBRID_ENVELOPE_BYTES + NH_CHSP_FAMILY_FIXED_BYTES) {
+        nh_set_err(err, err_cap, "CHSP: header_bytes smaller than the envelope plus family header");
+        return -1;
+    }
+    const uint8_t *fam = buf + TRIPI_HYBRID_ENVELOPE_BYTES;
+    const size_t fam_len = (size_t)header_bytes - (size_t)TRIPI_HYBRID_ENVELOPE_BYTES;
+
+    NhChspGeom pg;
+    pg.hidden          = nh_chsp_rd32(fam + 0);
+    pg.n_mamba         = nh_chsp_rd32(fam + 4);
+    pg.n_attn          = nh_chsp_rd32(fam + 8);
+    pg.n_heads         = nh_chsp_rd32(fam + 12);
+    pg.n_kv_heads      = nh_chsp_rd32(fam + 16);
+    pg.head_dim        = nh_chsp_rd32(fam + 20);
+    pg.rope_dim        = nh_chsp_rd32(fam + 24);
+    pg.ssm_conv_kernel = nh_chsp_rd32(fam + 28);
+    pg.ssm_inner_size  = nh_chsp_rd32(fam + 32);
+    pg.ssm_n_groups    = nh_chsp_rd32(fam + 36);
+    pg.ssm_state_size  = nh_chsp_rd32(fam + 40);
+    pg.ssm_n_heads     = nh_chsp_rd32(fam + 44);
+    pg.ssm_head_dim    = nh_chsp_rd32(fam + 48);
+    pg.kv_type         = fam[52];
+    const uint8_t last_hidden_valid = fam[53];
+    const size_t pc_len = (size_t)nh_chsp_rd16(fam + 54);
+    const size_t lp_len = (size_t)nh_chsp_rd16(fam + 56);
+
+    if (pc_len + lp_len + (size_t)NH_CHSP_FAMILY_FIXED_BYTES != fam_len) {
+        nh_set_err(err, err_cap, "CHSP: family header length does not match header_bytes");
+        return -1;
+    }
+    if (pg.kv_type == NH_CHSP_KV_F32_REJECTED) {
+        nh_set_err(err, err_cap, "CHSP: kv_type 2 (F32) is rejected");
+        return -1;
+    }
+    if (pg.kv_type != NH_CHSP_KV_F16 && pg.kv_type != NH_CHSP_KV_Q8_0) {
+        nh_set_err(err, err_cap, "CHSP: unknown kv_type %u", (unsigned)pg.kv_type);
+        return -1;
+    }
+    if (last_hidden_valid != 1u) {
+        nh_set_err(err, err_cap, "CHSP: last_hidden_valid must be 1");
+        return -1;
+    }
+
+    NhChspGeom mg;
+    if (nh_chsp_geom_from_model(m, &mg, err, err_cap) != 0) return -1;
+    if (pg.hidden != mg.hidden || pg.n_mamba != mg.n_mamba || pg.n_attn != mg.n_attn ||
+        pg.n_heads != mg.n_heads || pg.n_kv_heads != mg.n_kv_heads || pg.head_dim != mg.head_dim ||
+        pg.rope_dim != mg.rope_dim || pg.ssm_conv_kernel != mg.ssm_conv_kernel ||
+        pg.ssm_inner_size != mg.ssm_inner_size || pg.ssm_n_groups != mg.ssm_n_groups ||
+        pg.ssm_state_size != mg.ssm_state_size || pg.ssm_n_heads != mg.ssm_n_heads ||
+        pg.ssm_head_dim != mg.ssm_head_dim) {
+        nh_set_err(err, err_cap, "CHSP: page geometry does not match the served model");
+        return -1;
+    }
+    if (pg.kv_type != mg.kv_type) {
+        nh_set_err(err, err_cap, "CHSP: page kv_type does not match the served kv_type");
+        return -1;
+    }
+
+    NhChspLayout lay;
+    if (nh_chsp_layout(&pg, (size_t)n_pos, pc_len, lp_len, &lay, err, err_cap) != 0) return -1;
+    if (lay.payload_bytes != (size_t)payload_bytes) {
+        nh_set_err(err, err_cap, "CHSP: payload_bytes does not match the derived section lengths");
+        return -1;
+    }
+    if (lay.conv_dim != (size_t)m->conv_dim) {
+        nh_set_err(err, err_cap, "CHSP: derived conv_dim does not match the served model");
+        return -1;
+    }
+    if (!m->last_hidden) {
+        nh_set_err(err, err_cap, "CHSP: model has no last_hidden buffer");
+        return -1;
+    }
+    if (mg.n_mamba > 0u && !m->mamba_states) {
+        nh_set_err(err, err_cap, "CHSP: model has no Mamba state");
+        return -1;
+    }
+    if (mg.n_attn > 0u && !m->kv_caches) {
+        nh_set_err(err, err_cap, "CHSP: model has no attention KV cache");
+        return -1;
+    }
+    for (uint32_t i = 0; i < pg.n_mamba; i++) {
+        if (!m->mamba_states[i].conv_state || !m->mamba_states[i].ssm_state) {
+            nh_set_err(err, err_cap, "CHSP: Mamba layer %u state buffer missing", i);
+            return -1;
+        }
+    }
+    for (uint32_t i = 0; i < pg.n_attn; i++) {
+        if (m->kv_caches[i].head_bytes != lay.head_bytes ||
+            !m->kv_caches[i].k_data || !m->kv_caches[i].v_data) {
+            nh_set_err(err, err_cap, "CHSP: attention layer %u KV geometry mismatch", i);
+            return -1;
+        }
+    }
+
+    const uint8_t *payload = buf + (size_t)header_bytes;
+    const uint8_t *p = payload;
+
+    /* Validate every FP32 section before the model is touched. */
+    for (uint32_t i = 0; i < pg.n_mamba; i++) {
+        for (size_t e = 0; e < lay.conv_elems; e++) {
+            if (!isfinite(nh_chsp_rd_f32(p + e * sizeof(float)))) {
+                nh_set_err(err, err_cap, "CHSP: non-finite FP32 in Mamba layer %u conv state", i);
+                return -1;
+            }
+        }
+        p += lay.conv_elems * sizeof(float);
+        for (size_t e = 0; e < lay.ssm_elems; e++) {
+            if (!isfinite(nh_chsp_rd_f32(p + e * sizeof(float)))) {
+                nh_set_err(err, err_cap, "CHSP: non-finite FP32 in Mamba layer %u SSM state", i);
+                return -1;
+            }
+        }
+        p += lay.ssm_elems * sizeof(float);
+    }
+    p += (size_t)pg.n_attn * 2u * lay.attn_tensor_bytes;
+    for (uint32_t e = 0; e < pg.hidden; e++) {
+        if (!isfinite(nh_chsp_rd_f32(p + (size_t)e * sizeof(float)))) {
+            nh_set_err(err, err_cap, "CHSP: non-finite FP32 in last_hidden");
+            return -1;
+        }
+    }
+
+    out->pg           = pg;
+    out->lay          = lay;
+    out->n_pos        = n_pos;
+    out->tmax         = tmax;
+    out->header_bytes = header_bytes;
+    out->payload      = payload;
+    return 0;
+}
+
+int tripi_nh_chsp_validate(const TriPiNemotronH *m,
+                           const uint8_t *buf,
+                           size_t len,
+                           const uint8_t expected_model_fp[32],
+                           const uint8_t expected_tok_fp[32],
+                           const uint8_t expected_adapter_fp[32],
+                           char *err,
+                           size_t err_cap) {
+    NhChspParsed pp;
+    return nh_chsp_parse_and_check(m, buf, len, expected_model_fp, expected_tok_fp,
+                                   expected_adapter_fp, &pp, err, err_cap);
+}
+
+static int nh_chsp_restore_impl(TriPiNemotronH *m,
+                                const uint8_t *buf,
+                                size_t len,
+                                const uint8_t *expected_model_fp,
+                                const uint8_t *expected_tok_fp,
+                                const uint8_t *expected_adapter_fp,
+                                bool attn_only,
+                                char *err,
+                                size_t err_cap) {
+    NhChspParsed pp;
+    if (nh_chsp_parse_and_check(m, buf, len, expected_model_fp, expected_tok_fp,
+                                expected_adapter_fp, &pp, err, err_cap) != 0) {
+        return -1;
+    }
+
+    /* Every invariant passed: mutate the model. */
+    const uint8_t *p = pp.payload;
+    for (uint32_t i = 0; i < pp.pg.n_mamba; i++) {
+        float *conv = m->mamba_states[i].conv_state;
+        float *ssm  = m->mamba_states[i].ssm_state;
+        if (attn_only) {
+            memset(conv, 0, pp.lay.conv_elems * sizeof(float));
+            memset(ssm, 0, pp.lay.ssm_elems * sizeof(float));
+        } else {
+            for (size_t e = 0; e < pp.lay.conv_elems; e++) conv[e] = nh_chsp_rd_f32(p + e * sizeof(float));
+            for (size_t e = 0; e < pp.lay.ssm_elems; e++) ssm[e] = nh_chsp_rd_f32(p + (pp.lay.conv_elems + e) * sizeof(float));
+        }
+        p += pp.lay.mamba_layer_bytes;
+    }
+
+    for (uint32_t i = 0; i < pp.pg.n_attn; i++) {
+        memcpy(m->kv_caches[i].k_data, p, pp.lay.attn_tensor_bytes);
+        p += pp.lay.attn_tensor_bytes;
+        memcpy(m->kv_caches[i].v_data, p, pp.lay.attn_tensor_bytes);
+        p += pp.lay.attn_tensor_bytes;
+    }
+
+    for (uint32_t e = 0; e < pp.pg.hidden; e++) {
+        m->last_hidden[e] = nh_chsp_rd_f32(p + (size_t)e * sizeof(float));
+    }
+
+    m->pos = (int32_t)pp.n_pos;
+    m->last_hidden_valid = true;
+    return 0;
+}
+
+int tripi_nh_chsp_restore(TriPiNemotronH *m,
+                          const uint8_t *buf,
+                          size_t len,
+                          const uint8_t expected_model_fp[32],
+                          const uint8_t expected_tok_fp[32],
+                          const uint8_t expected_adapter_fp[32],
+                          char *err,
+                          size_t err_cap) {
+    return nh_chsp_restore_impl(m, buf, len, expected_model_fp, expected_tok_fp,
+                                expected_adapter_fp, false, err, err_cap);
+}
+
+int tripi_nh_chsp_restore_attn_only(TriPiNemotronH *m,
+                                    const uint8_t *buf,
+                                    size_t len,
+                                    const uint8_t expected_model_fp[32],
+                                    const uint8_t expected_tok_fp[32],
+                                    const uint8_t expected_adapter_fp[32],
+                                    char *err,
+                                    size_t err_cap) {
+    return nh_chsp_restore_impl(m, buf, len, expected_model_fp, expected_tok_fp,
+                                expected_adapter_fp, true, err, err_cap);
 }

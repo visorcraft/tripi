@@ -2,7 +2,7 @@
 # scripts/ci_host_suites.sh - Authoritative portable host verification manifest for TriPi.
 #
 # Executes and reports separately every entry from the AGENTS.md host verification manifest:
-#   - 76 Make host sanitizer/TSan/script/fuzz-corpus/packaging targets (21 baseline + 7 W1 + 5 W2 + 7 W3 + 7 W4 + 6 W5 + 10 W6 + 6 W7A + 7 W7B/8)
+#   - 80 Make host sanitizer/TSan/script/fuzz-corpus/packaging targets (authoritative list in MAKE_MANIFEST below)
 #   -  3 Section 9 model programs from tests/host/run_section9_models.sh (individually)
 #   -  1 standalone decode-acceleration ASan+UBSan+LSan build (test_decode_accel_unit)
 #   - 10 script dry runs (agent gauntlet, recall-eval, recall-eval-matrix, PanVK Split-K probe, Gemma-4 spec prefill probe, MKKV vs text probe, embed eval probe, D8 deploy validation, T2 bottleneck probe, X5 replica router economics)
@@ -91,6 +91,10 @@ META_TEST_TARGETS = {"test-ci-gates"}
 
 # Authoritative Make targets from AGENTS.md with documented sanitizer coverage
 MAKE_MANIFEST = [
+    ("test-cascade-hybrid-unit",        "ASan+UBSan+LSan"),
+    ("test-qwen4-hybrid-unit",          "ASan+UBSan+LSan"),
+    ("test-hybridstate-route-unit",     "ASan+UBSan+LSan"),
+    ("test-cascade-server-renderer",    "ASan+UBSan+LSan"),
     ("test-r8-unit",                   "ASan+UBSan+LSan, TSan"),
     ("test-wire-models",               "ASan+UBSan+LSan"),
     ("test-stream-policy-unit",        "ASan+UBSan+LSan, TSan (+liburing if header present)"),
@@ -534,7 +538,7 @@ print(
 if CHECK_MANIFEST_ONLY:
     sys.exit(0)
 
-# Build flat runnable schedule of all 28 entries
+# Build flat runnable schedule of every manifest entry
 entries = []
 for target, san in MAKE_MANIFEST:
     entries.append({"group": "make", "id": target, "sanitizer": san, "kind": "make", "target": target})

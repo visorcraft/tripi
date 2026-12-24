@@ -762,6 +762,21 @@ int     tripi_v2_q4_slot_get_last_h(int slot_id, float *out_8192);
 size_t  tripi_v2_q4_slot_serialized_size(int slot_id);
 int     tripi_v2_q4_slot_serialize(int slot_id, void *buf, size_t buf_cap, size_t *out_bytes);
 int     tripi_v2_q4_slot_deserialize(int slot_id, const void *buf, size_t len, int *out_n_pos);
+
+// Qwen4 `MHSP` v1 hybrid-state page wrappers (pure-C codec lives in tripi_qwen4_mhsp.c)
+size_t  tripi_v2_q4_slot_mhsp_size(int slot_id);
+int     tripi_v2_q4_slot_mhsp_serialize(int slot_id,
+                                        const uint8_t *model_fp,
+                                        const uint8_t *tokenizer_fp,
+                                        const uint8_t *adapter_fp_opt,
+                                        const uint8_t *prefix_sha_opt,
+                                        void *buf, size_t buf_cap, size_t *out_bytes);
+int     tripi_v2_q4_slot_mhsp_restore(int slot_id, const void *page, size_t len,
+                                      const uint8_t *model_fp, const uint8_t *tokenizer_fp,
+                                      uint8_t *out_prefix_sha_opt, int *out_n_pos);
+int     tripi_v2_q4_slot_mhsp_restore_qsa_only(int slot_id, const void *page, size_t len,
+                                               const uint8_t *model_fp, const uint8_t *tokenizer_fp,
+                                               uint8_t *out_prefix_sha_opt, int *out_n_pos);
 int     tripi_v2_q4_batch_snapshot(int B, const int32_t *slot_ids);
 int     tripi_v2_q4_batch_forward(
     int B, const int32_t *slot_ids, const int32_t *pos0s, const int32_t *lens,

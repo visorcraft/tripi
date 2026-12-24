@@ -154,6 +154,80 @@ TriPiNemotronHState *tripi_nh_state_save(const TriPiNemotronH *m);
 int  tripi_nh_state_restore(TriPiNemotronH *m, const TriPiNemotronHState *st);
 void tripi_nh_state_free(TriPiNemotronHState *st);
 
+/* ============================================================================
+ * CHSP v1 self-describing hybrid-state page codec (Cascade family)
+ * ============================================================================
+ *
+ * Wire format: 152-byte little-endian common envelope (magic "CHSP", version 1,
+ * flags 0, header_bytes, payload_bytes, n_pos, tmax, four 32-byte fingerprints)
+ * followed by the family header (13 u32 geometry fields, kv_type u8,
+ * last_hidden_valid u8, position_contract_len u16, layer_pattern_len u16, then
+ * those two byte strings) and the payload (per Mamba layer conv then SSM FP32,
+ * per attention layer K then V in kv_type, then last_hidden FP32).
+ *
+ * Every length is bounds-checked before a copy and every rejection fails closed.
+ */
+
+/* Total CHSP byte length for the model's current position, or 0 when the page
+ * cannot be produced (no position, F32 KV, Q8_0 with head_dim % 32 != 0, or a
+ * contract/pattern length above the u16 field). */
+size_t tripi_nh_chsp_size(const TriPiNemotronH *m,
+                          size_t position_contract_len,
+                          size_t layer_pattern_len);
+
+/* Serialize the live state at m->pos into out_buf. adapter_fp may be NULL
+ * (all-zero adapter fingerprint). Returns 0 on success and writes *out_len;
+ * returns <0 and leaves the model untouched on any fail-closed condition. */
+int tripi_nh_chsp_serialize(const TriPiNemotronH *m,
+                            const uint8_t model_fp[32],
+                            const uint8_t tok_fp[32],
+                            const uint8_t adapter_fp[32],
+                            const uint8_t prefix_sha[32],
+                            const char *position_contract,
+                            const char *layer_pattern,
+                            uint8_t *out_buf,
+                            size_t out_cap,
+                            size_t *out_len);
+
+/* Pure validation of a CHSP page against this model: envelope, page tmax (which must
+ * equal the served max_seq_len), model / tokenizer / adapter fingerprints, served
+ * geometry, derived section lengths, and FP32 finiteness. Mutates nothing.
+ * expected_adapter_fp may be NULL to skip the adapter check.
+ * Returns 0 when the page is acceptable, <0 with a message in err otherwise. */
+int tripi_nh_chsp_validate(const TriPiNemotronH *m,
+                           const uint8_t *buf,
+                           size_t len,
+                           const uint8_t expected_model_fp[32],
+                           const uint8_t expected_tok_fp[32],
+                           const uint8_t expected_adapter_fp[32],
+                           char *err,
+                           size_t err_cap);
+
+/* Validate a CHSP page against this model and the expected fingerprints, then
+ * restore Mamba conv/SSM, attention K/V, last_hidden, pos, and last_hidden_valid.
+ * expected_adapter_fp may be NULL to skip the adapter check.
+ * Returns 0 on success, <0 with a message in err on any fail-closed condition. */
+int tripi_nh_chsp_restore(TriPiNemotronH *m,
+                          const uint8_t *buf,
+                          size_t len,
+                          const uint8_t expected_model_fp[32],
+                          const uint8_t expected_tok_fp[32],
+                          const uint8_t expected_adapter_fp[32],
+                          char *err,
+                          size_t err_cap);
+
+/* Same validation and attention/last_hidden restore as tripi_nh_chsp_restore,
+ * but Mamba conv and SSM state are zeroed before the attention KV is written so
+ * no stale recurrent state can leak into an attention-only ablation. */
+int tripi_nh_chsp_restore_attn_only(TriPiNemotronH *m,
+                                    const uint8_t *buf,
+                                    size_t len,
+                                    const uint8_t expected_model_fp[32],
+                                    const uint8_t expected_tok_fp[32],
+                                    const uint8_t expected_adapter_fp[32],
+                                    char *err,
+                                    size_t err_cap);
+
 /* Prefill n_tokens starting from current position.
  * If out_logits_opt != NULL, writes [vocab_size] FP32 logits for the last token.
  * If out_argmax_opt != NULL, writes the argmax token ID for the last token. */
