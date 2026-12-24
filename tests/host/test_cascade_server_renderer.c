@@ -699,6 +699,85 @@ static void test_cache_copy(void) {
     printf("ok (6) tripi_hybrid_cache_copy tenant isolation and missing-handle fail closed" NL);
 }
 
+typedef struct {
+    const TriPiTokenizer *tok;
+    TriPiStreamDecoder    sdec;
+    char                  buf[1024];
+} SdecAdapter;
+
+static int sdec_adapter_decode_one(void *user, int32_t tok_id,
+                                   const char **out_ptr, size_t *out_len) {
+    SdecAdapter *a = (SdecAdapter *)user;
+    if (!a || !a->tok) return -1;
+    size_t len = tripi_sdec_push(&a->sdec, tok_id, a->buf, sizeof(a->buf));
+    if (len + 1u >= sizeof(a->buf)) return -1;
+    *out_ptr = a->buf;
+    *out_len = len;
+    return 0;
+}
+
+static void test_stateful_utf8_and_skip_bos_prefix_split(void) {
+    TriPiTokenizer *tok = tripi_tok_create_byte_identity("nemotron_h_moe", 256);
+    CHECK(tok != NULL, "byte-identity tokenizer ready for stateful UTF-8 test");
+
+    /* 1) Multi-byte UTF-8 separator U+241F (E2 90 9F) decoded across byte tokens. */
+    const char *rendered = "ev\n\xE2\x90\x9FSPLIT\nq?";
+    const size_t rlen = strlen(rendered);
+    const char *needle = "ev\n\xE2\x90\x9FSPLIT\n";
+    const size_t nlen = strlen(needle);
+    size_t occ_end = 0u;
+    CHECK(tripi_hybrid_locate_unique(rendered, rlen, needle, nlen, &occ_end) == 0,
+          "UTF-8 needle located uniquely");
+    CHECK(occ_end == nlen, "occ_end matches needle length");
+
+    /* Simulate synthetic leading BOS token (id=256) not present in rendered text. */
+    int32_t full_ids[32];
+    const int32_t skip_bos = 1;
+    full_ids[0] = 256;
+    CHECK(rlen + (size_t)skip_bos <= 32u, "test prompt fits buffer");
+    for (size_t i = 0u; i < rlen; i++) {
+        full_ids[i + (size_t)skip_bos] = (int32_t)(uint8_t)rendered[i];
+    }
+    const int32_t n_full = (int32_t)rlen + skip_bos;
+
+    SdecAdapter ad;
+    memset(&ad, 0, sizeof(ad));
+    ad.tok = tok;
+    tripi_sdec_init(&ad.sdec, tok, false);
+    TriPiHybridTokenDecoder dec = { sdec_adapter_decode_one, &ad };
+
+    uint32_t sub_n_pos = 0u;
+    CHECK(tripi_hybrid_split_prefix_rendered(full_ids + skip_bos, n_full - skip_bos,
+                                             &dec, needle, nlen, rendered, rlen,
+                                             occ_end, &sub_n_pos, NULL) == 0,
+          "stateful UTF-8 split succeeds with synthetic BOS skipped");
+    CHECK(ad.sdec.pending_len == 0, "stateful UTF-8 decoder has zero pending bytes at boundary");
+    CHECK(sub_n_pos == (uint32_t)nlen, "sub_n_pos equals rendered byte count");
+
+    const uint32_t n_pos = sub_n_pos + (uint32_t)skip_bos;
+    uint8_t sha_with_bos[TRIPI_SHA256_BYTES];
+    uint8_t sha_without_bos[TRIPI_SHA256_BYTES];
+    tripi_hybrid_prefix_token_sha256(full_ids, n_pos, sha_with_bos);
+    tripi_hybrid_prefix_token_sha256(full_ids + skip_bos, sub_n_pos, sha_without_bos);
+    CHECK(memcmp(sha_with_bos, sha_without_bos, TRIPI_SHA256_BYTES) != 0,
+          "prefix SHA-256 commits to synthetic leading BOS matching restore path");
+
+    /* 2) Mid-UTF-8-char cut (ending after 0xE2 0x90) must fail closed. */
+    const char *half_needle = "ev\n\xE2\x90";
+    const size_t half_len = strlen(half_needle);
+    memset(&ad.sdec, 0, sizeof(ad.sdec));
+    tripi_sdec_init(&ad.sdec, tok, false);
+    uint32_t bad_pos = 0u;
+    int bad_rc = tripi_hybrid_split_prefix_rendered(full_ids + skip_bos, n_full - skip_bos,
+                                                    &dec, half_needle, half_len,
+                                                    rendered, rlen, half_len, &bad_pos, NULL);
+    CHECK(bad_rc != 0 || ad.sdec.pending_len != 0,
+          "mid-UTF-8-codepoint boundary fails closed");
+
+    tripi_tok_free(tok);
+    printf("ok (7) stateful UTF-8 TriPiStreamDecoder + synthetic skip_bos prefix split" NL);
+}
+
 int main(void) {
     TriPiTokenizer *tok = tripi_tok_create_byte_identity("qwen35", 256);
     CHECK(tok != NULL, "byte-identity tokenizer ready");
@@ -711,6 +790,7 @@ int main(void) {
     test_prefix_token_sha256();
     test_fp_from_hex();
     test_cache_copy();
+    test_stateful_utf8_and_skip_bos_prefix_split();
 
     printf("test_cascade_server_renderer: ALL PASS" NL);
     return 0;

@@ -7620,18 +7620,28 @@ static void handle_hybrid_state_load(ServerState *srv, TriPiHttpConn *conn, cons
 
 typedef struct {
     const TriPiTokenizer *tok;
+    TriPiStreamDecoder    sdec;
     char                 *buf;
+    size_t                buf_cap;
 } ServerHybridDecodeCtx;
 
 static int server_hybrid_decode_one(void *user, int32_t tok_id, const char **out_ptr, size_t *out_len) {
     ServerHybridDecodeCtx *d = (ServerHybridDecodeCtx *)user;
     if (!d || !d->tok) return -1;
-    size_t len = 0u;
-    char *s = tripi_tok_decode(d->tok, &tok_id, 1, false, &len);
-    if (!s) return -1;
-    free(d->buf);
-    d->buf = s;
-    if (out_ptr) *out_ptr = s;
+    if (tok_id < 0 || tok_id >= tripi_tok_vocab_size(d->tok)) return -1;
+    uint32_t plen = 0u;
+    (void)tripi_tok_piece(d->tok, tok_id, &plen);
+    size_t need = (size_t)plen + 64u;
+    if (need < 1024u) need = 1024u;
+    if (need > d->buf_cap) {
+        char *nb = (char *)realloc(d->buf, need);
+        if (!nb) return -1;
+        d->buf = nb;
+        d->buf_cap = need;
+    }
+    size_t len = tripi_sdec_push(&d->sdec, tok_id, d->buf, d->buf_cap);
+    if (len + 1u >= d->buf_cap) return -1; /* fail closed on buffer saturation */
+    if (out_ptr) *out_ptr = d->buf;
     if (out_len) *out_len = len;
     return 0;
 }
@@ -7966,16 +7976,42 @@ static void handle_hybrid_state_capture(ServerState *srv, TriPiHttpConn *conn, c
         ServerHybridDecodeCtx dctx;
         memset(&dctx, 0, sizeof(dctx));
         dctx.tok = rt->tok;
+        tripi_sdec_init(&dctx.sdec, rt->tok, false);
         TriPiHybridTokenDecoder dec;
         dec.decode_one = server_hybrid_decode_one;
         dec.user       = &dctx;
-        if (tripi_hybrid_split_prefix_rendered(prep.prompt_ids, prep.n_prompt, &dec,
-                                               needle, needle_len,
+
+        int32_t skip_bos = 0;
+        int eff_add_bos = (preq.add_bos >= -1) ? preq.add_bos : pmctx.default_add_bos;
+        bool use_bos = (eff_add_bos < 0) ? tripi_tok_add_bos_default(rt->tok) : (eff_add_bos != 0);
+        int32_t bos_id = tripi_tok_bos_id(rt->tok);
+        if (use_bos && bos_id >= 0 && prep.n_prompt >= 2 && prep.prompt_ids[0] == bos_id) {
+            size_t bos_dec_len = 0u;
+            char *bos_dec = tripi_tok_decode(rt->tok, &bos_id, 1, false, &bos_dec_len);
+            bool rendered_has_bos =
+                (bos_dec && bos_dec_len > 0u && prep.rendered_len >= bos_dec_len &&
+                 memcmp(prep.rendered_prompt, bos_dec, bos_dec_len) == 0);
+            free(bos_dec);
+            if (!rendered_has_bos) {
+                skip_bos = 1;
+            }
+        }
+
+        uint32_t sub_n_pos = 0u;
+        if (tripi_hybrid_split_prefix_rendered(prep.prompt_ids + skip_bos,
+                                               prep.n_prompt - skip_bos,
+                                               &dec, needle, needle_len,
                                                prep.rendered_prompt, prep.rendered_len,
-                                               occ_end, &n_pos, prefix_sha) != 0) {
+                                               occ_end, &sub_n_pos, NULL) != 0 ||
+            dctx.sdec.pending_len != 0) {
             cap_msg = "rendered prefix bytes do not match the decoded prefix tokens at a token boundary";
-        } else if (n_pos == 0u || (int32_t)n_pos >= prep.n_prompt) {
-            cap_msg = "prefix boundary must leave at least one trailing token";
+        } else {
+            n_pos = sub_n_pos + (uint32_t)skip_bos;
+            if (n_pos == 0u || (int32_t)n_pos >= prep.n_prompt) {
+                cap_msg = "prefix boundary must leave at least one trailing token";
+            } else {
+                tripi_hybrid_prefix_token_sha256(prep.prompt_ids, n_pos, prefix_sha);
+            }
         }
         free(dctx.buf);
     }
