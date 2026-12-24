@@ -25,117 +25,121 @@ make ci-host
 bash scripts/ci_host_suites.sh
 ```
 
-`scripts/ci_host_suites.sh` verifies `VERSION` / `csrc/tripi_version.h` sync, explicit `csrc/exports/libtripi_engine.map` hygiene, bidirectional manifest completeness against `Makefile` and `tests/host/run_section9_models.sh`, and `TRIPI_MODELS_DIR=/nonexistent` locality (strictly local to `anima_dit_unit` in `Makefile`'s `sanitize` target, never exported globally). It runs and reports all **90 manifest entries** separately with sanitizer mode tracking and unexpected-skip detection:
+`scripts/ci_host_suites.sh` verifies `VERSION` / `csrc/tripi_version.h` sync, explicit `csrc/exports/libtripi_engine.map` hygiene, bidirectional manifest completeness against `Makefile` and `tests/host/run_section9_models.sh`, and `TRIPI_MODELS_DIR=/nonexistent` locality (strictly local to `anima_dit_unit` in `Makefile`'s `sanitize` target, never exported globally). It runs and reports all **94 manifest entries** separately with sanitizer mode tracking and unexpected-skip detection:
 
-### 2.1 Make Host Targets (76 Entries)
+### 2.1 Make Host Targets (80 Entries)
 
 | # | Make Target | Sanitizer / Verification Mode |
 |---:|---|---|
-| 1 | `test-r8-unit` | ASan + UBSan + LSan, TSan |
-| 2 | `test-wire-models` | ASan + UBSan + LSan |
-| 3 | `test-stream-policy-unit` | ASan + UBSan + LSan, TSan (`+liburing` variant when `<liburing.h>` present; required in CI via `--require-uring`) |
-| 4 | `test-spec-econ-unit` | ASan + UBSan + LSan |
-| 5 | `test-placement-unit` | ASan + UBSan + LSan |
-| 6 | `test-ollama-unit` | ASan + UBSan + LSan, TSan |
-| 7 | `test-registry-unit` | ASan + UBSan + LSan, TSan |
-| 8 | `test-abi-smoke` | Release + ASan + UBSan + LSan (`libtripi_engine.so.1` SONAME, `$ORIGIN` RPATH, staged install/uninstall, external client, v1.0 legacy binary compat) |
-| 9 | `test-abi-compat` | ASan + UBSan + LSan (frozen v1.0 LP64 layout/padding + v1.1 versioned options) |
-| 10 | `test-multi-instance` | ASan + UBSan + LSan, TSan |
-| 11 | `test-npu-core-unit` | ASan + UBSan + LSan, TSan |
-| 12 | `test-tnpu-small-m` | ASan + UBSan + LSan |
-| 13 | `test-sched-unit` | ASan + UBSan + LSan (40-seed differential sweep), TSan |
-| 14 | `test-spec-moe-mask-unit` | ASan + UBSan + LSan |
-| 15 | `test-kv-hadamard-unit` | ASan + UBSan + LSan |
-| 16 | `test-kv-compact-unit` | ASan + UBSan + LSan |
-| 17 | `test-recall-pack-unit` | ASan + UBSan + LSan |
-| 18 | `test-moe-prune-unit` | ASan + UBSan + LSan |
-| 19 | `test-gauntlet-unit` | Shell / Python 3 mock HTTP + CLI harness |
-| 20 | `test-recall-mcp-unit` | Shell / Python 3 stdio JSON-RPC MCP harness |
-| 21 | `test-lfm3-vl-unit` | ASan + UBSan + LSan |
-| 22 | `test-mkkv-unit` | ASan + UBSan + LSan, TSan (MKKV v1/v2 wire, trusted provenance, secondary index, ref-counted drain) |
-| 23 | `test-sampler-golden` | ASan + UBSan + LSan (137 pointer-free sampler goldens from unchanged `tripi_sampler.c`) |
-| 24 | `test-api-transcript-goldens` | ASan + UBSan + LSan (CLI/OpenAI/Ollama transcript goldens) |
-| 25 | `test-eval-harness-unit` | Shell / Python 3 (`scripts/eval/ref_eval.py` & `board_eval_driver.py`) |
-| 26 | `test-fuzz-corpus` | ASan + UBSan + LSan (12 parser corpora: json, mkkv, gguf, safetensors, http, catalog, auth, grammar, jinja, upload, manifest, pdf) |
-| 27 | `test-strict-cfg-unit` | ASan + UBSan + LSan (`tripi_strict_cfg` strict JSON config reader) |
-| 28 | `test-safetensors-portable-unit` | ASan + UBSan + LSan (portable IEEE-754 FP16 & st/lora/detect buffer opens) |
-| 29 | `test-req-opts-unit` | ASan + UBSan + LSan, TSan (`TriPiReqOptions`, v2 keys, MKKV transfer, disjoint batches) |
-| 30 | `test-http-framing-unit` | ASan + UBSan + LSan, TSan (`TriPiHttpParser`, chunked bodies, `100-Continue`, opt-in keep-alive, idle eviction, pre-body authz) |
-| 31 | `test-python-abi-unit` | Host + AArch64 layout probe, PEP 427 wheel outside-tree install, ctypes ABI v1.0/v1.2 |
-| 32 | `test-model-catalog-unit` | ASan + UBSan + LSan (strict owned 32-model catalog parser & legacy synthesis) |
-| 33 | `test-hf-quantize-unit` | ASan + UBSan + LSan (HF SafeTensors validator, GGUF v3 converter, Q8_0/Q4_K/imatrix/recipes) |
-| 34 | `test-prompt-unit` | ASan + UBSan + LSan, TSan (shared prompt prep, `--tool-parser`, split-prefix verification, count-only) |
-| 35 | `test-auth-unit` | ASan + UBSan + LSan, TSan (strict auth config, constant-time digests, CORS, shared tenant quotas, recall guard) |
-| 36 | `test-metrics-unit` | ASan + UBSan + LSan, TSan (Prometheus 0.0.4, JSON `/metrics`, bounded cardinality, opt-in OTLP exporter) |
-| 37 | `test-server-lifecycle-unit` | ASan + UBSan + LSan, TSan (`STARTING`/`READY`/`DRAINING`/`STOPPING`, `/ready`, loopback SSE/NDJSON drain & grace) |
-| 38 | `test-head-select-unit` | ASan + UBSan + LSan, TSan (family-by-phase head routing, capability-first spec gate, Gemma-4 cache identity, PixelLM 257-way) |
-| 39 | `test-model-leases-unit` | ASan + UBSan + LSan, TSan (generation-checked leases, RAM/device admission, LRU/TTL eviction, reload/shutdown stress) |
-| 40 | `test-spec-prefill-unit` | ASan + UBSan + LSan (Gemma-4 speculative prefill cost attribution, break-even policy, drafter reuse safety) |
-| 41 | `test-recall-arbiter-unit` | ASan + UBSan + LSan, TSan (R1 cost-aware recall arbiter, visible-window overlap, 4-tier EWMA utility, H3 metrics) |
-| 42 | `test-sampler-controls-unit` | ASan + UBSan + LSan (E4 repeat/bias/presence/frequency/`min_p`/`typical_p`/`top_p` 10k float64 parity, exact logprobs) |
-| 43 | `test-sched-fairness-unit` | ASan + UBSan + LSan, TSan (S1 centralized admission, tenant fairness/aging, independent monotonic expiry timer) |
-| 44 | `test-embed-static-unit` | ASan + UBSan + LSan, TSan (V1 checked static embeddings across 13 GGML types, explicit role, zero silent hash fallback) |
-| 45 | `test-recall-isolation-unit` | ASan + UBSan + LSan, TSan (R2 partitioned tenant/conversation stores, `ep::` guard, PLD privacy scrub) |
-| 46 | `test-prefix-index-unit` | ASan + UBSan + LSan, TSan, multi-process `fork()` (R7 cross-process longest-prefix `.tpx2` index, leases & quotas) |
-| 47 | `test-packaging-unit` | Dual-prefix `pkg-config` + CMake consumer, install/uninstall symmetry, `.deb`/`.tar.gz`, systemd board safety |
-| 48 | `test-server-models-unit` | ASan + UBSan + LSan, TSan (S5 model-scoped runtime routing, lease drain, MKKV/Ollama isolation, 32-model metrics) |
-| 49 | `test-grammar-unit` | ASan + UBSan + LSan, TSan (E5 JSON Schema/GBNF/Regex constrained decoding, 200-prompt x 3-family corpus, rollback) |
-| 50 | `test-sampler-ext-unit` | ASan + UBSan + LSan (X2 extended penalty window, DRY/XTC/Mirostat v2, exact sparse top-k, speculative verify) |
-| 51 | `test-episodic-archive-unit` | ASan + UBSan + LSan, TSan (R3 off-path episodic archive, provenance filter, wipe-vs-write race, 12-turn recovery) |
-| 52 | `test-mkkv-route-unit` | ASan + UBSan + LSan, TSan (R5/R6 proven-page MKKV auto-route, provenance/overflow guards, shadow mode, dry-run probe) |
-| 53 | `test-jinja-unit` | ASan + UBSan + LSan (P3 bounded HuggingFace Jinja2 chat-template interpreter, 6-dialect parity fixtures, cache digest) |
-| 54 | `test-server-admin-unit` | ASan + UBSan + LSan, TSan (S6 real Ollama residency/TTL, scoped `/v1/admin/*` ops, R3/R6 CLI wiring) |
-| 55 | `test-gen-compat-unit` | ASan + UBSan + LSan, TSan (P2 unified OpenAI/Ollama/CLI validation, logprobs, E5/X2/P3 generate/prompt wiring) |
-| 56 | `test-upload-unit` | ASan + UBSan + LSan, TSan (H7 streaming authenticated O(1)-RSS upload sink, atomic quota/SHA-256 commit, orphan sweep) |
-| 57 | `test-tls-unit` | ASan + UBSan + LSan, TSan (H6 runtime-loaded OpenSSL TLS 1.2/1.3, monotonic live cert rotation, gRPC gateway self-test) |
-| 58 | `test-responses-unit` | ASan + UBSan + LSan, TSan (P5 stateless `/v1/responses` + P6 durable tenant-owned continuation store, linearizable stream persist) |
-| 59 | `test-anthropic-gemini-unit` | ASan + UBSan + LSan, TSan (P7 Anthropic Messages + counting, P8 Gemini v1beta adapter, H2 quotas, recorded traces) |
-| 60 | `test-fim-ctx-unit` | ASan + UBSan + LSan, TSan (P4 `/props`, redacted `/slots`, `/tokenize`/`/detokenize`, built-in FIM, context overflow policies) |
-| 61 | `test-lora-registry-unit` | ASan + UBSan + LSan, TSan (S7 authorized request-selected LoRA registry, fail-closed SHA-256, E2 keys, deferred unload) |
-| 62 | `test-embed-contextual-unit` | ASan + UBSan + LSan, TSan (V2 contextual embeddings, `0x7FC0BEEF` hidden sentinel check, Matryoshka, `TriPiEmbedOwner`) |
-| 63 | `test-bert-encoder-unit` | ASan + UBSan + LSan, TSan (V7 true bidirectional BERT/XLM-R encoder, float64 parity, pad-mask invariance, causal GGUF reject) |
-| 64 | `test-container-unit` | Shell / container packaging (D3 ARM64 Dockerfile, PID 1 SIGTERM forwarder, GPU-free guards, zero-SIGKILL teardown) |
-| 65 | `test-kv-batch-unit` | ASan + UBSan + LSan, TSan (X3 request-selectable KV profiles, X4 per-backend batching & routing prefetch) |
-| 66 | `test-ollama-hub-unit` | ASan + UBSan + LSan, TSan (S8 Ollama content-addressed blobs, manifest GC, live-lease protection, opt-in remote hub) |
-| 67 | `test-kv-page-unit` | ASan + UBSan + LSan, TSan (Wave 7A min-max KV-page scorer/selector & Wave 7B opt-in M=1 paged/shadow CPU attention) |
-| 68 | `test-rerank-migrate-unit` | ASan + UBSan + LSan, TSan (V3 embed micro-batching/co-residency, V4 cross-encoder rerank, V5 recall vector migration) |
-| 69 | `test-artifacts-fetch-unit` | ASan + UBSan + LSan, TSan (D4 authenticated `/v1/files` & `/v1/batches`, D6 guarded media fetch & SSRF/pixel-bomb limits) |
-| 70 | `test-fanout-unit` | ASan + UBSan + LSan, TSan (X1 bounded `n>1`/`best_of` fan-out, H2 aggregate ceilings, Wave 6/R7 server & scheduler wiring) |
-| 71 | `test-image-edits-unit` | ASan + UBSan + LSan, TSan (D5 image conditioning, masked latent edits/variations, streaming multipart, D4 artifact URLs) |
-| 72 | `test-pdf-webui-unit` | ASan + UBSan + LSan, TSan (D7 bounded opt-in PDF extraction, R2 scoped chunks, zero-XSS static Web UI security audit) |
-| 73 | `test-deploy-validation-unit` | Bash + C S3/H2 ASan+UBSan+LSan + loopback E2E (D8 deployment validation harness, secret redaction, zero-SIGKILL teardown) |
-| 74 | `test-perf-spec-train-unit` | ASan + UBSan + LSan, TSan (X6 offline frozen-backbone LoRA trainer, 7-method spec study, tenant-scoped recall utility) |
-| 75 | `test-distributed-unit` | ASan + UBSan + LSan, TSan, Python 3 (X5 `TCXT0001` HMAC checkpoint transfer manifest, loopback multi-replica HTTP/SSE router) |
-| 76 | `test-audio-video-unit` | ASan + UBSan + LSan, TSan (X7 separate ASR/TTS prototypes, X8 video LPDDR5 memory budgeter & Linlon input-only guard) |
+| 1 | `test-cascade-hybrid-unit` | ASan + UBSan + LSan (Cascade 3 `CHSP` v1 hybrid-state codec, validation, restore & attention-only zeroing) |
+| 2 | `test-qwen4-hybrid-unit` | ASan + UBSan + LSan (Qwen4 `MHSP` v1 hybrid-state codec, validation, restore & `qsa_only` zeroing) |
+| 3 | `test-hybridstate-route-unit` | ASan + UBSan + LSan (bounded tenant-scoped hybrid page cache, `256 MiB` load cap, admission & shutdown guards) |
+| 4 | `test-cascade-server-renderer` | ASan + UBSan + LSan (Cascade server renderer contract, unique prefix locator, token SHA-256 & cache copy isolation) |
+| 5 | `test-r8-unit` | ASan + UBSan + LSan, TSan |
+| 6 | `test-wire-models` | ASan + UBSan + LSan |
+| 7 | `test-stream-policy-unit` | ASan + UBSan + LSan, TSan (`+liburing` variant when `<liburing.h>` present; required in CI via `--require-uring`) |
+| 8 | `test-spec-econ-unit` | ASan + UBSan + LSan |
+| 9 | `test-placement-unit` | ASan + UBSan + LSan |
+| 10 | `test-ollama-unit` | ASan + UBSan + LSan, TSan |
+| 11 | `test-registry-unit` | ASan + UBSan + LSan, TSan |
+| 12 | `test-abi-smoke` | Release + ASan + UBSan + LSan (`libtripi_engine.so.1` SONAME, `$ORIGIN` RPATH, staged install/uninstall, external client, v1.0 legacy binary compat) |
+| 13 | `test-abi-compat` | ASan + UBSan + LSan (frozen v1.0 LP64 layout/padding + v1.1 versioned options) |
+| 14 | `test-multi-instance` | ASan + UBSan + LSan, TSan |
+| 15 | `test-npu-core-unit` | ASan + UBSan + LSan, TSan |
+| 16 | `test-tnpu-small-m` | ASan + UBSan + LSan |
+| 17 | `test-sched-unit` | ASan + UBSan + LSan (40-seed differential sweep), TSan |
+| 18 | `test-spec-moe-mask-unit` | ASan + UBSan + LSan |
+| 19 | `test-kv-hadamard-unit` | ASan + UBSan + LSan |
+| 20 | `test-kv-compact-unit` | ASan + UBSan + LSan |
+| 21 | `test-recall-pack-unit` | ASan + UBSan + LSan |
+| 22 | `test-moe-prune-unit` | ASan + UBSan + LSan |
+| 23 | `test-gauntlet-unit` | Shell / Python 3 mock HTTP + CLI harness |
+| 24 | `test-recall-mcp-unit` | Shell / Python 3 stdio JSON-RPC MCP harness |
+| 25 | `test-lfm3-vl-unit` | ASan + UBSan + LSan |
+| 26 | `test-mkkv-unit` | ASan + UBSan + LSan, TSan (MKKV v1/v2 wire, trusted provenance, secondary index, ref-counted drain) |
+| 27 | `test-sampler-golden` | ASan + UBSan + LSan (137 pointer-free sampler goldens from unchanged `tripi_sampler.c`) |
+| 28 | `test-api-transcript-goldens` | ASan + UBSan + LSan (CLI/OpenAI/Ollama transcript goldens) |
+| 29 | `test-eval-harness-unit` | Shell / Python 3 (`scripts/eval/ref_eval.py` & `board_eval_driver.py`) |
+| 30 | `test-fuzz-corpus` | ASan + UBSan + LSan (12 parser corpora: json, mkkv, gguf, safetensors, http, catalog, auth, grammar, jinja, upload, manifest, pdf) |
+| 31 | `test-strict-cfg-unit` | ASan + UBSan + LSan (`tripi_strict_cfg` strict JSON config reader) |
+| 32 | `test-safetensors-portable-unit` | ASan + UBSan + LSan (portable IEEE-754 FP16 & st/lora/detect buffer opens) |
+| 33 | `test-req-opts-unit` | ASan + UBSan + LSan, TSan (`TriPiReqOptions`, v2 keys, MKKV transfer, disjoint batches) |
+| 34 | `test-http-framing-unit` | ASan + UBSan + LSan, TSan (`TriPiHttpParser`, chunked bodies, `100-Continue`, opt-in keep-alive, idle eviction, pre-body authz) |
+| 35 | `test-python-abi-unit` | Host + AArch64 layout probe, PEP 427 wheel outside-tree install, ctypes ABI v1.0/v1.2 |
+| 36 | `test-model-catalog-unit` | ASan + UBSan + LSan (strict owned 32-model catalog parser & legacy synthesis) |
+| 37 | `test-hf-quantize-unit` | ASan + UBSan + LSan (HF SafeTensors validator, GGUF v3 converter, Q8_0/Q4_K/imatrix/recipes) |
+| 38 | `test-prompt-unit` | ASan + UBSan + LSan, TSan (shared prompt prep, `--tool-parser`, split-prefix verification, count-only) |
+| 39 | `test-auth-unit` | ASan + UBSan + LSan, TSan (strict auth config, constant-time digests, CORS, shared tenant quotas, recall guard) |
+| 40 | `test-metrics-unit` | ASan + UBSan + LSan, TSan (Prometheus 0.0.4, JSON `/metrics`, bounded cardinality, opt-in OTLP exporter) |
+| 41 | `test-server-lifecycle-unit` | ASan + UBSan + LSan, TSan (`STARTING`/`READY`/`DRAINING`/`STOPPING`, `/ready`, loopback SSE/NDJSON drain & grace) |
+| 42 | `test-head-select-unit` | ASan + UBSan + LSan, TSan (family-by-phase head routing, capability-first spec gate, Gemma-4 cache identity, PixelLM 257-way) |
+| 43 | `test-model-leases-unit` | ASan + UBSan + LSan, TSan (generation-checked leases, RAM/device admission, LRU/TTL eviction, reload/shutdown stress) |
+| 44 | `test-spec-prefill-unit` | ASan + UBSan + LSan (Gemma-4 speculative prefill cost attribution, break-even policy, drafter reuse safety) |
+| 45 | `test-recall-arbiter-unit` | ASan + UBSan + LSan, TSan (R1 cost-aware recall arbiter, visible-window overlap, 4-tier EWMA utility, H3 metrics) |
+| 46 | `test-sampler-controls-unit` | ASan + UBSan + LSan (E4 repeat/bias/presence/frequency/`min_p`/`typical_p`/`top_p` 10k float64 parity, exact logprobs) |
+| 47 | `test-sched-fairness-unit` | ASan + UBSan + LSan, TSan (S1 centralized admission, tenant fairness/aging, independent monotonic expiry timer) |
+| 48 | `test-embed-static-unit` | ASan + UBSan + LSan, TSan (V1 checked static embeddings across 13 GGML types, explicit role, zero silent hash fallback) |
+| 49 | `test-recall-isolation-unit` | ASan + UBSan + LSan, TSan (R2 partitioned tenant/conversation stores, `ep::` guard, PLD privacy scrub) |
+| 50 | `test-prefix-index-unit` | ASan + UBSan + LSan, TSan, multi-process `fork()` (R7 cross-process longest-prefix `.tpx2` index, leases & quotas) |
+| 51 | `test-packaging-unit` | Dual-prefix `pkg-config` + CMake consumer, install/uninstall symmetry, `.deb`/`.tar.gz`, systemd board safety |
+| 52 | `test-server-models-unit` | ASan + UBSan + LSan, TSan (S5 model-scoped runtime routing, lease drain, MKKV/Ollama isolation, 32-model metrics) |
+| 53 | `test-grammar-unit` | ASan + UBSan + LSan, TSan (E5 JSON Schema/GBNF/Regex constrained decoding, 200-prompt x 3-family corpus, rollback) |
+| 54 | `test-sampler-ext-unit` | ASan + UBSan + LSan (X2 extended penalty window, DRY/XTC/Mirostat v2, exact sparse top-k, speculative verify) |
+| 55 | `test-episodic-archive-unit` | ASan + UBSan + LSan, TSan (R3 off-path episodic archive, provenance filter, wipe-vs-write race, 12-turn recovery) |
+| 56 | `test-mkkv-route-unit` | ASan + UBSan + LSan, TSan (R5/R6 proven-page MKKV auto-route, provenance/overflow guards, shadow mode, dry-run probe) |
+| 57 | `test-jinja-unit` | ASan + UBSan + LSan (P3 bounded HuggingFace Jinja2 chat-template interpreter, 6-dialect parity fixtures, cache digest) |
+| 58 | `test-server-admin-unit` | ASan + UBSan + LSan, TSan (S6 real Ollama residency/TTL, scoped `/v1/admin/*` ops, R3/R6 CLI wiring) |
+| 59 | `test-gen-compat-unit` | ASan + UBSan + LSan, TSan (P2 unified OpenAI/Ollama/CLI validation, logprobs, E5/X2/P3 generate/prompt wiring) |
+| 60 | `test-upload-unit` | ASan + UBSan + LSan, TSan (H7 streaming authenticated O(1)-RSS upload sink, atomic quota/SHA-256 commit, orphan sweep) |
+| 61 | `test-tls-unit` | ASan + UBSan + LSan, TSan (H6 runtime-loaded OpenSSL TLS 1.2/1.3, monotonic live cert rotation, gRPC gateway self-test) |
+| 62 | `test-responses-unit` | ASan + UBSan + LSan, TSan (P5 stateless `/v1/responses` + P6 durable tenant-owned continuation store, linearizable stream persist) |
+| 63 | `test-anthropic-gemini-unit` | ASan + UBSan + LSan, TSan (P7 Anthropic Messages + counting, P8 Gemini v1beta adapter, H2 quotas, recorded traces) |
+| 64 | `test-fim-ctx-unit` | ASan + UBSan + LSan, TSan (P4 `/props`, redacted `/slots`, `/tokenize`/`/detokenize`, built-in FIM, context overflow policies) |
+| 65 | `test-lora-registry-unit` | ASan + UBSan + LSan, TSan (S7 authorized request-selected LoRA registry, fail-closed SHA-256, E2 keys, deferred unload) |
+| 66 | `test-embed-contextual-unit` | ASan + UBSan + LSan, TSan (V2 contextual embeddings, `0x7FC0BEEF` hidden sentinel check, Matryoshka, `TriPiEmbedOwner`) |
+| 67 | `test-bert-encoder-unit` | ASan + UBSan + LSan, TSan (V7 true bidirectional BERT/XLM-R encoder, float64 parity, pad-mask invariance, causal GGUF reject) |
+| 68 | `test-container-unit` | Shell / container packaging (D3 ARM64 Dockerfile, PID 1 SIGTERM forwarder, GPU-free guards, zero-SIGKILL teardown) |
+| 69 | `test-kv-batch-unit` | ASan + UBSan + LSan, TSan (X3 request-selectable KV profiles, X4 per-backend batching & routing prefetch) |
+| 70 | `test-ollama-hub-unit` | ASan + UBSan + LSan, TSan (S8 Ollama content-addressed blobs, manifest GC, live-lease protection, opt-in remote hub) |
+| 71 | `test-kv-page-unit` | ASan + UBSan + LSan, TSan (Wave 7A min-max KV-page scorer/selector & Wave 7B opt-in M=1 paged/shadow CPU attention) |
+| 72 | `test-rerank-migrate-unit` | ASan + UBSan + LSan, TSan (V3 embed micro-batching/co-residency, V4 cross-encoder rerank, V5 recall vector migration) |
+| 73 | `test-artifacts-fetch-unit` | ASan + UBSan + LSan, TSan (D4 authenticated `/v1/files` & `/v1/batches`, D6 guarded media fetch & SSRF/pixel-bomb limits) |
+| 74 | `test-fanout-unit` | ASan + UBSan + LSan, TSan (X1 bounded `n>1`/`best_of` fan-out, H2 aggregate ceilings, Wave 6/R7 server & scheduler wiring) |
+| 75 | `test-image-edits-unit` | ASan + UBSan + LSan, TSan (D5 image conditioning, masked latent edits/variations, streaming multipart, D4 artifact URLs) |
+| 76 | `test-pdf-webui-unit` | ASan + UBSan + LSan, TSan (D7 bounded opt-in PDF extraction, R2 scoped chunks, zero-XSS static Web UI security audit) |
+| 77 | `test-deploy-validation-unit` | Bash + C S3/H2 ASan+UBSan+LSan + loopback E2E (D8 deployment validation harness, secret redaction, zero-SIGKILL teardown) |
+| 78 | `test-perf-spec-train-unit` | ASan + UBSan + LSan, TSan (X6 offline frozen-backbone LoRA trainer, 7-method spec study, tenant-scoped recall utility) |
+| 79 | `test-distributed-unit` | ASan + UBSan + LSan, TSan, Python 3 (X5 `TCXT0001` HMAC checkpoint transfer manifest, loopback multi-replica HTTP/SSE router) |
+| 80 | `test-audio-video-unit` | ASan + UBSan + LSan, TSan (X7 separate ASR/TTS prototypes, X8 video LPDDR5 memory budgeter & Linlon input-only guard) |
 
 ### 2.2 Section 9 Model Host Programs (3 Separate Entries from `tests/host/run_section9_models.sh`)
 
 | # | Entry | Sanitizer Mode |
 |---:|---|---|
-| 77 | `section9:test_bonsai2_vision` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
-| 78 | `section9:test_nemotron_cascade3` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
-| 79 | `section9:test_ideogram4` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
+| 81 | `section9:test_bonsai2_vision` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
+| 82 | `section9:test_nemotron_cascade3` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
+| 83 | `section9:test_ideogram4` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
 
 ### 2.3 Standalone Decode-Acceleration Sanitizer Build (1 Entry)
 
 | # | Entry | Sanitizer Mode |
 |---:|---|---|
-| 80 | `standalone:test_decode_accel_unit` | ASan + UBSan + LSan (`tests/host/test_decode_accel_unit.c` + `csrc/tripi_sampler.c`) |
+| 84 | `standalone:test_decode_accel_unit` | ASan + UBSan + LSan (`tests/host/test_decode_accel_unit.c` + `csrc/tripi_sampler.c`) |
 
 ### 2.4 Script Dry Runs (10 Separate Entries)
 
 | # | Entry | Command |
 |---:|---|---|
-| 81 | `dry-run:agent-gauntlet` | `bash scripts/run_agent_gauntlet.sh --dry-run` |
-| 82 | `dry-run:agent-gauntlet-recall-eval` | `bash scripts/run_agent_gauntlet.sh --recall-eval --dry-run` |
-| 83 | `dry-run:agent-gauntlet-recall-eval-matrix` | `bash scripts/run_agent_gauntlet.sh --recall-eval-matrix --dry-run` |
-| 84 | `dry-run:panvk-splitk-probe` | `bash scripts/run_panvk_splitk_probe.sh --dry-run` |
-| 85 | `dry-run:gemma4-spec-prefill-probe` | `bash scripts/run_gemma4_spec_prefill_probe.sh --dry-run` |
-| 86 | `dry-run:mkkv-vs-text-probe` | `bash scripts/run_mkkv_vs_text_probe.sh --dry-run` |
-| 87 | `dry-run:embed-eval-probe` | `bash scripts/run_embed_eval_probe.sh --dry-run` |
-| 88 | `dry-run:deploy-validation` | `bash scripts/run_deploy_validation.sh --dry-run` |
-| 89 | `dry-run:t2-bottleneck-probe` | `bash scripts/run_t2_bottleneck_probe.sh --dry-run` |
-| 90 | `dry-run:replica-router-economics` | `PYTHONDONTWRITEBYTECODE=1 python3 tools/replica_router/router.py --probe-economics --json` |
+| 85 | `dry-run:agent-gauntlet` | `bash scripts/run_agent_gauntlet.sh --dry-run` |
+| 86 | `dry-run:agent-gauntlet-recall-eval` | `bash scripts/run_agent_gauntlet.sh --recall-eval --dry-run` |
+| 87 | `dry-run:agent-gauntlet-recall-eval-matrix` | `bash scripts/run_agent_gauntlet.sh --recall-eval-matrix --dry-run` |
+| 88 | `dry-run:panvk-splitk-probe` | `bash scripts/run_panvk_splitk_probe.sh --dry-run` |
+| 89 | `dry-run:gemma4-spec-prefill-probe` | `bash scripts/run_gemma4_spec_prefill_probe.sh --dry-run` |
+| 90 | `dry-run:mkkv-vs-text-probe` | `bash scripts/run_mkkv_vs_text_probe.sh --dry-run` |
+| 91 | `dry-run:embed-eval-probe` | `bash scripts/run_embed_eval_probe.sh --dry-run` |
+| 92 | `dry-run:deploy-validation` | `bash scripts/run_deploy_validation.sh --dry-run` |
+| 93 | `dry-run:t2-bottleneck-probe` | `bash scripts/run_t2_bottleneck_probe.sh --dry-run` |
+| 94 | `dry-run:replica-router-economics` | `PYTHONDONTWRITEBYTECODE=1 python3 tools/replica_router/router.py --probe-economics --json` |
 
 ### 2.5 CI Gate Negative & Safety Self-Tests
 
@@ -295,7 +299,7 @@ hardware_gate_record:
       command: "bash scripts/ci_host_suites.sh --require-uring"
       status: PENDING # PENDING | FAILED | MEASURED
       passed: null
-      total: 90
+      total: 94
   untested_paths:
     - "<explicitly enumerate any models/devices/features not exercised>"
   notes: "<link to logs or paired-ab artifacts; confirm ./scripts/perf_mode.sh off restored>"
@@ -310,3 +314,4 @@ hardware_gate_record:
 | `0c34462` / `c2bb782` (Waves 1–8 + KV-Page Scoring Wave 7A/7B) | Full ARM64 GCC 16.2.0 core gate, native ARM64 Wave 7B+8 & KV-page NEON suites, live D8, T2, and R5/NPU capture probes (`90`-entry `ci-host`, `12` fuzz corpora, `150`-TU `ci-crosscheck`, `33` SPIR-V shaders, `22/22` `test-ci-gates`) | `MEASURED` (`90/90` host + `142/142` cross-check + `22/22` CI gates) | `MEASURED` (**`79/79`** `strict-test`, **`55/55`** `sanitize WERROR=1` `0` warnings, **`0`** `[BOARD-UNSAFE]`, `33/33` shaders / `8/8` DSOs / `16/17` binaries `WERROR=1`, `6/7` native ARM64 Wave 7B+8 suites + `c2bb782` `test-kv-page-unit` `951/951` ASan/TSan & `1,142/1,142` NEON, **D8 7/7** live 2-CPU-model, **T2** Gemma-4 E2B & SmolSwarm-9B, standalone **Bolt-E4B** `tripi-capture-mkkv` live NPU, **Gemma-4 E2B** R5 layout guard) | Two TriPi board defects fixed off `c2bb782`: (A) GCC 16 LTO `-Werror=alloc-size-larger-than=` guard in `csrc/tripi_fanout.c`, and (C) `scripts/run_mkkv_vs_text_probe.sh` pre-capture before `tripi-server` launch to prevent `/dev/aipu` CMA double-allocation. Native ARM64 TSan `SIGILL` on `test-fanout-unit` (`pthread_cond_wait`) was diagnosed as an upstream Debian GCC 16 (`16.2.0-8`) BTI `libtsan.so.2` -> `libc.so.6!__sigsetjmp+0x0` (`bti c`) toolchain defect (see Section 4 note; `test-fanout-unit` passes `6/6` ARM64 ASan+UBSan+LSan and `6/6` x86_64 TSan). Confirmation re-run of fixes A & C + paired Bolt-E4B R5 Arm A/B sweep remain `PENDING`. |
 | `b62d287c616669f51d040af47c5020fcdc205dba` (`v1.16.2` recall + `mongrelkv` aliases) | Dynamic `df_tab` growth, per-file rerank diversity damping, `strict` arbiter cold-start calibration, canonical `--mongrelkv-auto-route*` / `TRIPI_MONGRELKV_AUTO_ROUTE` aliases & Tier-2 doc updates | `MEASURED` (`90/90` `ci-host`, `ci-crosscheck` PASS, `22/22` `test-ci-gates`, `test-abi-smoke` ALL PASS, GitHub Actions Portable CI Gate green `17m15s`) | `MEASURED` (`Linux 6.19.0-sky1-latest.r5 aarch64`, `gcc 16.2.0`, `mesa-vulkan-drivers=26.2.8-2`, AIPU KMD `v1.0.0`, `libmongreldb.so` SHA-256 `83555633...`: `make -j8 WERROR=1` **`0` warnings**; **`79/79`** `strict-test`, `0` skipped, `0` failed, `0` `[BOARD-UNSAFE]`; **`55/55`** `sanitize WERROR=1` `0` compiler warnings; native ARM64 `test-recall-pack-unit`, `test-recall-isolation-unit`, `test-recall-arbiter-unit`, `test-mkkv-route-unit` incl. TSan, and `test-abi-smoke` ALL PASS) | Live CIX P1 smoke (`--max-body-mb 128 --mongrelkv-auto-route-shadow`, `perf_mode.sh on/off`, graceful `SIGTERM`, `0` stray procs): `tripi-index --embed-dim 128` (`2` chunks, `5.41 ms`); `tripi-capture-mkkv` (`FULL_0_23`, `INT8_G32`, `128t`, `24L`, `3,899,988 B`, `prefill=585.308 ms`, `encode=786.216 ms`, `capture=1,371.524 ms`); `/health` `200` (`mkkv_auto_route="shadow"`), legacy `POST /v1/mkkv/pages` `404`, binary `POST /v1/mongrelkv/pages` `200` (`client_untrusted`, `auto_routable=false`), idempotent `DELETE` `200` (`true`/`false`), `POST /v1/recall/query` `200` (`6.277 ms`, `count=1`). Clocks restored (`schedutil` / `simple_ondemand` `72 MHz`). |
 | `8c411fc8d268b532b88a88edc9f6b2c61598a273` / `239a100806bfa5f2ea56e0c194be350818abf9fc` (`v1.16.2` final tag gate) | Full 90-entry ARM64 `ci_host_suites.sh --require-uring` + 3 host fixes (`tripi_paths.h` fail-closed explicit `lib_dir`, `tripi_embed_batch.c` bounded `snprintf`, `run_r8_unit.sh` `-lvulkan` + `test_r8_runtime.c` live Vulkan acceptance) + live NPU `35.9 MB` `413`-vs-`200` & `--recall-eval` / `--recall-eval-matrix` gauntlets | `MEASURED` (`8c411fc` GitHub Actions Portable CI Gate `success`; x86_64 `test-r8-unit`, `test-multi-instance`, `test-rerank-migrate-unit`, `ci-crosscheck`, `22/22` `test-ci-gates`, `test-abi-smoke`, `check-version` ALL PASS; `239a100` x86_64 `test-r8-unit` ASan+UBSan+LSan & TSan `7/7` PASS) | `MEASURED` (`8c411fc` CIX P1 `make -j8 WERROR=1` **`0` warnings**, **`79/79`** `strict-test` `0` skipped / `0` failed / `0` `[BOARD-UNSAFE]`, **`55/55`** `sanitize WERROR=1` **`0` warnings**; full ARM64 `ci_host_suites.sh --require-uring` `liburing.h=True`, `0` unexpected skips: baseline `b62d287` `68/90` passed + `19` Debian GCC `16.2.0-8` ARM64 BTI `libtsan.so.2` TSan-only `SIGILL` (`Error 132`) + `3` real host defects, all `3` re-verified `100%` PASS on ARM64 ASan+UBSan+LSan at `8c411fc`/`239a100` (`test-multi-instance`, `test-rerank-migrate-unit` `266/266`, `test-r8-unit` `7/7` w/ live PanVK) hitting the same TSan-only BTI `SIGILL` (`22/90` TSan-only, `0` TriPi defects)) | Live CIX P1 boundary & recall extras (`perf_mode.sh on/off`, graceful `SIGTERM`, `0` stray procs, clocks restored to `schedutil` / `simple_ondemand`): `35,860,596 B` (`4,120t`, `fa_5_11_17_23`, `int8_g32`) binary `POST /v1/mongrelkv/pages` returned **`HTTP 413`** at default `--max-body-mb 32` and **`HTTP 200`** (`client_untrusted`, `auto_routable=false`) + `DELETE` **`HTTP 200`** (`deleted=true`) at `--max-body-mb 64`. `tripi-index --embed-dim 128` (`355` files, `16,521` chunks, `19.74 s`); live `--recall-eval` (`Nemotron-3.5-Bolt-E4B-Q4_K_M`, `--recall-auto`): `recall_at_k=1.0`, `span_coverage=1.0`, `http_200_rate=1.0`, `avg_injected_tokens=928.67` (`1/3` strict verbatim identifier check due to base-model paraphrasing); live `--recall-eval-matrix` (`48/48` turns, `all_http_200=true`, **`pass=true`**): `disabled 0.625` (`0.0` cov, `383.83 ms` TTFT) vs `auto 0.750` (`0.625` cov, `272.80 ms` query, `5,356.27 ms` TTFT) vs `explicit 0.750` (`0.9375` cov, `198.92 ms` query, `5,229.80 ms` TTFT; `negative_injection_rate=1.0` with default `--recall-arbiter off`). |
+| `440e97959f3ba15f312e41c79c2f00dfa74001bf` (`v1.17.0` Cascade 3 `CHSP` v1 + Qwen4 `MHSP` v1) | Hybrid-state `CHSP` v1 / `MHSP` v1 codecs, bounded tenant-scoped page cache (`256 MiB` `/v1/hybridstate/{cascade|qwen4}/load` cap), `/health` hybrid capability flags, `tripi_stats.renderer_digest`/`prompt_sha256`, `B=1` exclusive-lease scheduler restore/reset, `libtripi_v2.so` `tripi_v2_q4_mhsp_validate` export fix, and `94`-entry portable host manifest | `MEASURED` (`94/94` `ci-host` at `3715990` + `export-check`/`test-abi-smoke`/`test-abi-compat`/`test-qwen4-hybrid-unit` at `440e979`; `144/144` AArch64 TUs + `33/33` SPIR-V shaders + `16/16` `.inc` files `ci-crosscheck`, `0` failed; `22/22` `test-ci-gates`) | `MEASURED` (`Linux 6.19.0-sky1-latest.r5 aarch64`, `gcc (Debian 16.2.0-8) 16.2.0`, `mesa-vulkan-drivers=26.2.8-2`: `make clean && make -j8 WERROR=1` **`0` warnings**, all 5 `mhsp` symbols exported in `build/libtripi_v2.so`; **`79/79`** `strict-test`, `0` skipped, `0` failed, `0` `[BOARD-UNSAFE]`; **`55/55`** `sanitize WERROR=1` **`0` warnings**; native ARM64 `test-cascade-hybrid-unit` `230/230`, `test-qwen4-hybrid-unit` PASS, `test-hybridstate-route-unit` `127/127`, `test-cascade-server-renderer` PASS, `test-abi-smoke` PASS, `test-mkkv-route-unit` PASS incl. TSan; `0` stray procs) | Synthetic unit & codec coverage verified across x86_64 and CIX P1. Live real-weights Cascade 3 / Qwen4 Approach 2 capture→restore parity on CIX P1 remains `PENDING` post-release hardware qualification. |
