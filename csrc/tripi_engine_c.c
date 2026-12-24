@@ -1400,6 +1400,13 @@ static int eng_check_gguf_tok_vocab(const TriPiGguf *g, int64_t *out_vocab, char
     return 0;
 }
 
+static uint32_t eng_tensor_eff_ndims(const TriPiGgufTensor *t) {
+    if (!t || t->ndims == 0 || t->ndims > 4u) return 0u;
+    uint32_t n = t->ndims;
+    while (n > 1u && t->dims[n - 1u] == 1u) n--;
+    return n;
+}
+
 static int eng_check_tensor_1d_norm(const TriPiGguf *g, const char *name, bool required,
                                     uint64_t exp_d0, char *err, size_t err_cap) {
     const TriPiGgufTensor *t = tripi_gguf_find_tensor(g, name);
@@ -1408,7 +1415,7 @@ static int eng_check_tensor_1d_norm(const TriPiGguf *g, const char *name, bool r
         snprintf(err, err_cap, "missing required 1D tensor '%s'", name);
         return -1;
     }
-    if (!t->ptr || t->nbytes == 0 || t->ndims != 1 || t->dims[0] != exp_d0) {
+    if (!t->ptr || t->nbytes == 0 || eng_tensor_eff_ndims(t) != 1 || t->dims[0] != exp_d0) {
         snprintf(err, err_cap, "tensor '%s' shape mismatch (ndims=%u d0=%llu expected [%llu])",
                  name, t->ndims, (unsigned long long)t->dims[0], (unsigned long long)exp_d0);
         return -1;
@@ -1437,7 +1444,7 @@ static int eng_check_tensor_2d_weight(const TriPiGguf *g, const char *name, bool
         snprintf(err, err_cap, "missing required 2D tensor '%s'", name);
         return -1;
     }
-    if (!t->ptr || t->nbytes == 0 || t->ndims != 2 || t->dims[0] != exp_k ||
+    if (!t->ptr || t->nbytes == 0 || eng_tensor_eff_ndims(t) != 2 || t->dims[0] != exp_k ||
         (allow_ge_n ? (t->dims[1] < exp_n) : (t->dims[1] != exp_n))) {
         snprintf(err, err_cap, "tensor '%s' shape mismatch (ndims=%u [%llu,%llu] expected [%llu,%s%llu])",
                  name, t->ndims, (unsigned long long)t->dims[0], (unsigned long long)t->dims[1],
@@ -1854,19 +1861,19 @@ static int eng_validate_gguf_layout(const TriPiGguf *g, const char *arch,
             return -1;
         }
         const TriPiGgufTensor *emb = tripi_gguf_find_tensor(g, "token_embd.weight");
-        if (!emb || !emb->ptr || emb->ndims != 2 || emb->dims[0] != (uint64_t)H || emb->dims[1] < (uint64_t)V) {
+        if (!emb || !emb->ptr || eng_tensor_eff_ndims(emb) != 2 || emb->dims[0] != (uint64_t)H || emb->dims[1] < (uint64_t)V) {
             snprintf(err, err_cap, "missing or mismatched token_embd.weight for H=%lld V=%lld",
                      (long long)H, (long long)V);
             return -1;
         }
         const TriPiGgufTensor *out = tripi_gguf_find_tensor(g, "output.weight");
-        if (out && (!out->ptr || out->ndims != 2 || out->dims[0] != (uint64_t)H || out->dims[1] < (uint64_t)V)) {
+        if (out && (!out->ptr || eng_tensor_eff_ndims(out) != 2 || out->dims[0] != (uint64_t)H || out->dims[1] < (uint64_t)V)) {
             snprintf(err, err_cap, "mismatched output.weight for H=%lld V=%lld", (long long)H, (long long)V);
             return -1;
         }
         const TriPiGgufTensor *onorm = tripi_gguf_find_tensor(g, "output_norm.weight");
         if (!onorm) onorm = tripi_gguf_find_tensor(g, "token_embd_norm.weight");
-        if (!onorm || !onorm->ptr || onorm->ndims != 1 || onorm->dims[0] != (uint64_t)H) {
+        if (!onorm || !onorm->ptr || eng_tensor_eff_ndims(onorm) != 1 || onorm->dims[0] != (uint64_t)H) {
             snprintf(err, err_cap, "missing or mismatched output_norm.weight for H=%lld", (long long)H);
             return -1;
         }
@@ -1888,7 +1895,7 @@ static int eng_validate_gguf_layout(const TriPiGguf *g, const char *arch,
             return -1;
         }
         const TriPiGgufTensor *emb = tripi_gguf_find_tensor(g, "token_embd.weight");
-        if (!emb || !emb->ptr || emb->ndims != 2 || emb->dims[0] != (uint64_t)H || emb->dims[1] < (uint64_t)V ||
+        if (!emb || !emb->ptr || eng_tensor_eff_ndims(emb) != 2 || emb->dims[0] != (uint64_t)H || emb->dims[1] < (uint64_t)V ||
             !tripi_gguf_find_tensor(g, "per_layer_token_embd.weight") ||
             !tripi_gguf_find_tensor(g, "output_hc_norm.weight") ||
             !tripi_gguf_find_tensor(g, "output_hc_down.weight") ||
@@ -1915,8 +1922,8 @@ static int eng_validate_gguf_layout(const TriPiGguf *g, const char *arch,
         }
         const TriPiGgufTensor *emb = tripi_gguf_find_tensor(g, "token_embd.weight");
         const TriPiGgufTensor *onorm = tripi_gguf_find_tensor(g, "output_norm.weight");
-        if (!emb || !emb->ptr || emb->ndims != 2 || emb->dims[0] != (uint64_t)H || emb->dims[1] < (uint64_t)V ||
-            !onorm || !onorm->ptr || onorm->ndims != 1 || onorm->dims[0] != (uint64_t)H) {
+        if (!emb || !emb->ptr || eng_tensor_eff_ndims(emb) != 2 || emb->dims[0] != (uint64_t)H || emb->dims[1] < (uint64_t)V ||
+            !onorm || !onorm->ptr || eng_tensor_eff_ndims(onorm) != 1 || onorm->dims[0] != (uint64_t)H) {
             snprintf(err, err_cap, "missing or mismatched gpt-oss global tensors");
             return -1;
         }
@@ -1930,7 +1937,7 @@ static int eng_validate_gguf_layout(const TriPiGguf *g, const char *arch,
         int64_t FF = tripi_gguf_arch_i64(g, "feed_forward_length", TRIPI_FLUNG_DEFAULT_FF);
         const TriPiGgufTensor *emb = tripi_gguf_find_tensor(g, "token_embd.weight");
         if (nl <= 0 || nl > ENG_VAL_MAX_NL || H <= 0 || H > ENG_VAL_MAX_K || NH <= 0 || FF <= 0 ||
-            !emb || !emb->ptr || emb->ndims != 2 || emb->dims[0] != (uint64_t)H || emb->dims[1] < (uint64_t)V) {
+            !emb || !emb->ptr || eng_tensor_eff_ndims(emb) != 2 || emb->dims[0] != (uint64_t)H || emb->dims[1] < (uint64_t)V) {
             snprintf(err, err_cap, "missing or mismatched flung dimensions or token_embd.weight");
             return -1;
         }
@@ -1953,8 +1960,8 @@ static int eng_validate_gguf_layout(const TriPiGguf *g, const char *arch,
         const TriPiGgufTensor *emb = tripi_gguf_find_tensor(g, "token_embd.weight");
         const TriPiGgufTensor *onorm = tripi_gguf_find_tensor(g, "output_norm.weight");
         if (nl <= 0 || H <= 0 ||
-            !emb || !emb->ptr || emb->ndims != 2 || emb->dims[0] != (uint64_t)H || emb->dims[1] < (uint64_t)V ||
-            !onorm || !onorm->ptr || onorm->ndims != 1 || onorm->dims[0] != (uint64_t)H) {
+            !emb || !emb->ptr || eng_tensor_eff_ndims(emb) != 2 || emb->dims[0] != (uint64_t)H || emb->dims[1] < (uint64_t)V ||
+            !onorm || !onorm->ptr || eng_tensor_eff_ndims(onorm) != 1 || onorm->dims[0] != (uint64_t)H) {
             snprintf(err, err_cap, "missing or mismatched nemotron_h global metadata/tensors");
             return -1;
         }
