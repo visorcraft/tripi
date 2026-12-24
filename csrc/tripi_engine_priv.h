@@ -294,6 +294,104 @@ int  tripi_eng_load_ideogram4_diag(TriPiEngine *eng);
 /* Nemotron-H MoE coarse backend ops (tripi_engine_c.c -> tripi_registry.c) */
 void tripi_eng_nh_ops_destroy(void *ctx);
 void tripi_eng_nh_ops_reset(void *ctx);
+
+/* CHSP v1 hybrid-state wrappers (tripi_engine_c.c). Both require a loaded
+ * Nemotron-H model; restore always clears nh_logits_ready so the next
+ * prefill/decode recomputes logits from the restored state. */
+size_t tripi_engine_nh_chsp_size(const struct TriPiEngine *eng,
+                               size_t position_contract_len,
+                               size_t layer_pattern_len);
+int tripi_engine_nh_chsp_serialize(const struct TriPiEngine *eng,
+                                const uint8_t model_fp[32],
+                                const uint8_t tok_fp[32],
+                                const uint8_t adapter_fp[32],
+                                const uint8_t prefix_sha[32],
+                                const char *position_contract,
+                                const char *layer_pattern,
+                                uint8_t *out_buf,
+                                size_t out_cap,
+                                size_t *out_len);
+/* Pure page validation against the served model: envelope, page tmax, geometry,
+ * model / tokenizer / adapter fingerprints, and every payload invariant.
+ * Mutates nothing; expected_adapter_fp may be NULL to skip the adapter check. */
+int tripi_engine_nh_chsp_validate(const struct TriPiEngine *eng,
+                               const uint8_t *buf,
+                               size_t len,
+                               const uint8_t expected_model_fp[32],
+                               const uint8_t expected_tok_fp[32],
+                               const uint8_t expected_adapter_fp[32],
+                               char *err,
+                               size_t err_cap);
+int tripi_engine_nh_chsp_restore(struct TriPiEngine *eng,
+                              const uint8_t *buf,
+                              size_t len,
+                              const uint8_t expected_model_fp[32],
+                              const uint8_t expected_tok_fp[32],
+                              const uint8_t expected_adapter_fp[32],
+                              char *err,
+                              size_t err_cap);
+int tripi_engine_nh_chsp_restore_attn_only(struct TriPiEngine *eng,
+                                        const uint8_t *buf,
+                                        size_t len,
+                                        const uint8_t expected_model_fp[32],
+                                        const uint8_t expected_tok_fp[32],
+                                        const uint8_t expected_adapter_fp[32],
+                                        char *err,
+                                        size_t err_cap);
+/* Qwen4 `MHSP` v1 hybrid-state wrappers (tripi_engine_c.c). Single-stream
+ * Qwen4 prefill/decode runs against the LIVE Q4 state, so a page is staged into
+ * the reserved hybrid scratch slot, copied into live state, and the scratch slot
+ * is reset immediately. Every entry point fails closed. */
+size_t tripi_engine_q4_mhsp_size(struct TriPiEngine *eng, int n_pos);
+int tripi_engine_q4_mhsp_serialize(struct TriPiEngine *eng,
+                                int n_pos,
+                                const uint8_t model_fp[32],
+                                const uint8_t tok_fp[32],
+                                const uint8_t adapter_fp_opt[32],
+                                const uint8_t prefix_sha_opt[32],
+                                uint8_t *out_buf,
+                                size_t out_cap,
+                                size_t *out_len);
+/* Pure page validation against the served Qwen4 spec (tripi_qwen4.inc): geometry, page
+ * tmax, model / tokenizer / adapter fingerprints, and every payload invariant.
+ * Mutates no slot and no live state; adapter_fp_opt may be NULL to skip the check. */
+int tripi_v2_q4_mhsp_validate(const void *page, size_t len,
+                              const uint8_t *model_fp, const uint8_t *tokenizer_fp,
+                              const uint8_t *adapter_fp_opt,
+                              char *err, size_t err_cap);
+int tripi_engine_q4_mhsp_validate(struct TriPiEngine *eng,
+                              const uint8_t *buf,
+                              size_t len,
+                              const uint8_t expected_model_fp[32],
+                              const uint8_t expected_tok_fp[32],
+                              const uint8_t expected_adapter_fp[32],
+                              char *err,
+                              size_t err_cap);
+int tripi_engine_q4_mhsp_restore(struct TriPiEngine *eng,
+                              const uint8_t *buf,
+                              size_t len,
+                              const uint8_t expected_model_fp[32],
+                              const uint8_t expected_tok_fp[32],
+                              const uint8_t expected_adapter_fp[32],
+                              int *out_n_pos,
+                              char *err,
+                              size_t err_cap);
+int tripi_engine_q4_mhsp_restore_qsa_only(struct TriPiEngine *eng,
+                                       const uint8_t *buf,
+                                       size_t len,
+                                       const uint8_t expected_model_fp[32],
+                                       const uint8_t expected_tok_fp[32],
+                                       const uint8_t expected_adapter_fp[32],
+                                       int *out_n_pos,
+                                       char *err,
+                                       size_t err_cap);
+void tripi_engine_q4_mhsp_reset_slot(struct TriPiEngine *eng);
+
+/* Cascade (Nemotron-H) hybrid-state helpers used by the scheduler on every
+ * hybrid-state request exit so no restored state can leak into the next turn. */
+void   tripi_engine_nh_chsp_reset(struct TriPiEngine *eng);
+int32_t tripi_engine_nh_chsp_pos(const struct TriPiEngine *eng);
+
 int  tripi_eng_nh_ops_prefill(void *ctx, const int32_t *ids, const float *embeds_opt,
                               int n, int pos0, bool do_head, float *out_h, int32_t *out_tok);
 int  tripi_eng_nh_ops_step(void *ctx, int32_t tok, int pos, float *out_h, int32_t *out_tok);

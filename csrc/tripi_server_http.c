@@ -317,6 +317,10 @@ void tripi_http_req_free(TriPiHttpReq *req) {
     req->has_mkkv_handle_hdr      = false;
     req->mkkv_handle_hdr_dup      = false;
     req->mkkv_handle_hdr_truncated = false;
+    req->hybrid_handle_hdr[0]         = '\0';
+    req->has_hybrid_handle_hdr        = false;
+    req->hybrid_handle_hdr_dup        = false;
+    req->hybrid_handle_hdr_truncated  = false;
 }
 
 void tripi_http_limits_default(TriPiHttpLimits *lim) {
@@ -1072,6 +1076,18 @@ static TriPiHttpParseResult parse_header_line(TriPiHttpParser *p) {
             } else {
                 memcpy(p->req.mkkv_handle_hdr, val, vlen);
                 p->req.mkkv_handle_hdr[vlen] = '\0';
+            }
+        }
+    } else if (colon == 21u && strncaseeq(s, "X-TriPi-Hybrid-Handle", 21u)) {
+        if (p->req.has_hybrid_handle_hdr) {
+            p->req.hybrid_handle_hdr_dup = true;
+        } else {
+            p->req.has_hybrid_handle_hdr = true;
+            if (vlen == 0u || vlen >= sizeof(p->req.hybrid_handle_hdr)) {
+                p->req.hybrid_handle_hdr_truncated = true;
+            } else {
+                memcpy(p->req.hybrid_handle_hdr, val, vlen);
+                p->req.hybrid_handle_hdr[vlen] = '\0';
             }
         }
     } else if (colon == 12u && strncaseeq(s, "X-Request-ID", 12u)) {
@@ -2590,7 +2606,7 @@ static bool routes_conflict(const TriPiHttpRoute *a, const char *method,
 }
 
 static int router_add_internal(TriPiHttpRouter *r, const char *method, const char *path,
-                               bool prefix, uint32_t flags,
+                               bool prefix, uint32_t flags, size_t max_body_bytes,
                                TriPiHttpRouteFn handler, TriPiHttpConnRouteFn conn_handler,
                                void *ctx) {
     if (!r || !method || !method[0] || !path || path[0] != '/') return -1;
@@ -2626,25 +2642,32 @@ static int router_add_internal(TriPiHttpRouter *r, const char *method, const cha
 
     TriPiHttpRoute *rt = &r->routes[r->n_routes++];
     memset(rt, 0, sizeof(*rt));
-    rt->method       = method;
-    rt->path         = path;
-    rt->prefix       = prefix;
-    rt->flags        = flags;
-    rt->handler      = handler;
-    rt->conn_handler = conn_handler;
-    rt->ctx          = ctx;
+    rt->method         = method;
+    rt->path           = path;
+    rt->prefix         = prefix;
+    rt->flags          = flags;
+    rt->max_body_bytes = max_body_bytes;
+    rt->handler        = handler;
+    rt->conn_handler   = conn_handler;
+    rt->ctx            = ctx;
     return 0;
 }
 
 int tripi_http_router_add(TriPiHttpRouter *r, const char *method, const char *path,
                           bool prefix, TriPiHttpRouteFn handler, void *ctx) {
-    return router_add_internal(r, method, path, prefix, TRIPI_HTTP_ROUTE_NONE, handler, NULL, ctx);
+    return router_add_internal(r, method, path, prefix, TRIPI_HTTP_ROUTE_NONE, 0u, handler, NULL, ctx);
 }
 
 int tripi_http_router_add_conn(TriPiHttpRouter *r, const char *method, const char *path,
                                bool prefix, uint32_t flags,
                                TriPiHttpConnRouteFn handler, void *ctx) {
-    return router_add_internal(r, method, path, prefix, flags, NULL, handler, ctx);
+    return router_add_internal(r, method, path, prefix, flags, 0u, NULL, handler, ctx);
+}
+
+int tripi_http_router_add_conn_body(TriPiHttpRouter *r, const char *method, const char *path,
+                                    bool prefix, uint32_t flags, size_t max_body_bytes,
+                                    TriPiHttpConnRouteFn handler, void *ctx) {
+    return router_add_internal(r, method, path, prefix, flags, max_body_bytes, NULL, handler, ctx);
 }
 
 /* Pure read-only route lookup; also collects Allow header if path exists for other methods. */
@@ -2688,6 +2711,14 @@ static const TriPiHttpRoute *router_match(const TriPiHttpRouter *r,
         }
     }
     return best;
+}
+
+size_t tripi_http_router_body_limit(const TriPiHttpRouter *r, const char *method,
+                                    const char *path, size_t default_bytes) {
+    if (!r || !method || !path) return default_bytes;
+    const TriPiHttpRoute *rt = router_match(r, method, path, NULL, NULL, 0u);
+    if (!rt || rt->max_body_bytes == 0u) return default_bytes;
+    return rt->max_body_bytes;
 }
 
 /* ============================================================================
@@ -3177,7 +3208,8 @@ int tripi_http_conn_dispatch_one(const TriPiHttpRouter *r, TriPiHttpConn *conn) 
     }
 
     /* 2.6 Pre-body size limit check & allocation via parser_begin_body */
-    size_t max_body = (rt->max_body_bytes > 0u) ? rt->max_body_bytes : conn->limits.max_body_bytes;
+    size_t max_body = tripi_http_router_body_limit(r, conn->req.method, conn->req.path,
+                                                   conn->limits.max_body_bytes);
     pr = tripi_http_parser_begin_body(&parser, max_body);
     if (pr == TRIPI_HTTP_PARSE_ERROR) {
         int st = parser.err_status > 0 ? parser.err_status : 413;

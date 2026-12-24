@@ -115,6 +115,21 @@ typedef struct {
     uint32_t             queue_timeout_ms; /* 0 = inherit server policy; >0 = capped by server policy when policy > 0 */
     const char          *tenant_id;        /* Optional authenticated tenant ID (must not conflict with prefix_id/opts) */
     /* Optional custom stop strings copied internally by submit() */
+    /* T2B-1 append-only hybrid-state continuation payload. NEVER insert or reorder
+     * fields above this point: TriPiSchedSubmit offsets are ABI-stable. */
+    const uint8_t       *hybrid_state_blob;      /* Borrowed or deep-copied page bytes */
+    size_t               hybrid_state_len;
+    int32_t              hybrid_state_n_pos;     /* Positions already owned by the page */
+    int                  hybrid_state_family;    /* 0 = none, 1 = cascade, 2 = qwen4 */
+    uint8_t              hybrid_expected_model_fp[32];
+    uint8_t              hybrid_expected_tok_fp[32];
+    void                *hybrid_state_ref;       /* Optional zero-copy handle (ownership
+                                                  * transfers ONLY on TRIPI_SCHED_OK) */
+    void                *hybrid_state_ref_ctx;
+    void               (*hybrid_state_ref_release)(void *ctx, void *ref);
+    /* Appended last: expected loaded-adapter fingerprint enforced on restore
+     * (all-zero when no adapter is loaded). */
+    uint8_t              hybrid_expected_adapter_fp[32];
 } TriPiSchedSubmit;
 
 typedef struct {

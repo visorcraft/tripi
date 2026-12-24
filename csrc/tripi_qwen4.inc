@@ -5139,6 +5139,253 @@ int tripi_v2_q4_slot_deserialize(int slot_id, const void *buf, size_t len, int *
     return 0;
 }
 
+// ----------------------------------------------------------------------------
+// Qwen4 `MHSP` v1 hybrid-state page wrappers (thin live-slot adapters).
+// The codec itself is pure C in tripi_qwen4_mhsp.c; these wrappers only map a
+// live slot to a codec view. Restore validates the whole page before any slot
+// mutation, and capture fails closed when mtp_pos != n_pos.
+// ----------------------------------------------------------------------------
+
+#include "tripi_qwen4_mhsp.h"
+
+static void q4_mhsp_geom_from_spec(TriPiQ4MhspGeometry *g) {
+    const TriPiQ4Spec *s = &Q4.spec;
+    memset(g, 0, sizeof(*g));
+    uint32_t n_qsa = 0, n_gdn = 0;
+    for (int l = 0; l < s->nl; l++) {
+        if (Q4.layers[l].is_recr) n_gdn++; else n_qsa++;
+    }
+    g->hidden      = (uint32_t)s->H;
+    g->n_layers    = (uint32_t)s->nl;
+    g->n_qsa       = n_qsa;
+    g->n_gdn       = n_gdn;
+    g->n_kv_heads  = (uint32_t)s->NKV;
+    g->head_dim    = (uint32_t)s->HD;
+    g->idx_hd      = (uint32_t)s->idx_hd;
+    g->idx_kpool   = (uint32_t)((s->idx_kpool > 0) ? s->idx_kpool : 4);
+    g->ple_index   = 0u; /* streaming PLE table index is not part of the served geometry */
+    g->hc          = (uint32_t)s->HC;
+    g->gdn_nk      = (uint32_t)s->gdn_nk;
+    g->gdn_nv      = (uint32_t)s->gdn_nv;
+    g->gdn_dk      = (uint32_t)s->gdn_dk;
+    g->gdn_dv      = (uint32_t)s->gdn_dv;
+    g->gdn_dconv   = (uint32_t)s->gdn_dconv;
+    g->ple_conv_k  = (uint32_t)s->ple_conv_k;
+    g->ple_ngram   = (uint32_t)s->ple_ngram;
+    g->vocab       = (uint32_t)s->vocab;
+    g->kv_type     = (uint8_t)Q4.kv_type;
+    g->has_mtp     = (uint8_t)(s->has_mtp ? 1 : 0);
+}
+
+static uint8_t q4_mhsp_layer_type(int l) {
+    if (l >= Q4.spec.nl) return TRIPI_Q4_MHSP_LAYER_TYPE_MTP;
+    return Q4.layers[l].is_recr ? TRIPI_Q4_MHSP_LAYER_TYPE_GDN : TRIPI_Q4_MHSP_LAYER_TYPE_QSA;
+}
+
+static void q4_mhsp_view_from_slot(TriPiQ4MhspView *v, TriPiQ4MhspLayer *layers,
+                                   Q4StateSlot *sl, int n_pos) {
+    const TriPiQ4Spec *s = &Q4.spec;
+    const int n_all = s->nl + (s->has_mtp ? 1 : 0);
+    memset(v, 0, sizeof(*v));
+    q4_mhsp_geom_from_spec(&v->geom);
+    v->n_pos   = (uint32_t)n_pos;
+    v->tmax    = (uint32_t)s->tmax;
+    v->mtp_pos = (uint32_t)sl->mtp_pos;
+    v->kv_cap  = (uint32_t)sl->kv_cap;
+    v->n_rows  = (uint32_t)n_all;
+    v->layers  = layers;
+    for (int l = 0; l < n_all; l++) {
+        TriPiQ4MhspLayer *L = &layers[l];
+        memset(L, 0, sizeof(*L));
+        L->layer_id    = (uint16_t)l;
+        L->layer_type  = q4_mhsp_layer_type(l);
+        L->pool_stride = (uint32_t)q4_layer_pool_stride(l);
+        if (Q4.k_cache[l] && sl->k_cache[l] && sl->v_cache[l] && n_pos > 0) {
+            L->presence |= TRIPI_Q4_MHSP_PRESENCE_KV;
+            L->k_bytes   = sl->k_cache[l];
+            L->v_bytes   = sl->v_cache[l];
+        }
+        if (Q4.idx_k_raw[l] && sl->idx_k_raw[l] && sl->idx_k_pool[l] && n_pos > 0) {
+            L->presence   |= TRIPI_Q4_MHSP_PRESENCE_INDEXER;
+            L->idx_ring    = sl->idx_k_raw[l];
+            L->idx_pooled  = sl->idx_k_pool[l];
+        }
+        if (Q4.conv_state[l] && sl->conv_state[l]) {
+            L->presence   |= TRIPI_Q4_MHSP_PRESENCE_CONV;
+            L->conv_state  = sl->conv_state[l];
+        }
+        if (Q4.gdn_state[l] && sl->gdn_state[l]) {
+            L->presence  |= TRIPI_Q4_MHSP_PRESENCE_GDN;
+            L->gdn_state  = sl->gdn_state[l];
+        }
+    }
+    v->ple_conv      = sl->ple_conv_state;
+    v->tok_hist      = sl->tok_hist;
+    v->last_h_nextn  = sl->last_h_nextn;
+}
+
+size_t tripi_v2_q4_slot_mhsp_size(int slot_id) {
+    if (!Q4.active || slot_id < 0 || slot_id >= Q4_MAX_SLOTS || !Q4_SLOTS[slot_id].valid) return 0;
+    Q4StateSlot *sl = &Q4_SLOTS[slot_id];
+    const int n_all = Q4.spec.nl + (Q4.spec.has_mtp ? 1 : 0);
+    TriPiQ4MhspLayer *layers = (TriPiQ4MhspLayer *)calloc((size_t)n_all, sizeof(TriPiQ4MhspLayer));
+    if (!layers) return 0;
+    TriPiQ4MhspView v;
+    q4_mhsp_view_from_slot(&v, layers, sl, sl->n_pos);
+    size_t need = tripi_q4_mhsp_size(&v, NULL, 0);
+    free(layers);
+    return need;
+}
+
+int tripi_v2_q4_slot_mhsp_serialize(int slot_id,
+                                    const uint8_t *model_fp,
+                                    const uint8_t *tokenizer_fp,
+                                    const uint8_t *adapter_fp_opt,
+                                    const uint8_t *prefix_sha_opt,
+                                    void *buf, size_t buf_cap, size_t *out_bytes) {
+    if (out_bytes) *out_bytes = 0;
+    if (!Q4.active || !buf || !model_fp || !tokenizer_fp ||
+        slot_id < 0 || slot_id >= Q4_MAX_SLOTS || !Q4_SLOTS[slot_id].valid) return -1;
+    Q4StateSlot *src = &Q4_SLOTS[slot_id];
+    if (src->mtp_pos != src->n_pos) return -2; /* fail closed: partial MTP state */
+    const int n_all = Q4.spec.nl + (Q4.spec.has_mtp ? 1 : 0);
+    TriPiQ4MhspLayer *layers = (TriPiQ4MhspLayer *)calloc((size_t)n_all, sizeof(TriPiQ4MhspLayer));
+    if (!layers) return -3;
+    TriPiQ4MhspView v;
+    q4_mhsp_view_from_slot(&v, layers, src, src->n_pos);
+    memcpy(v.model_fingerprint, model_fp, TRIPI_SHA256_BYTES);
+    memcpy(v.tokenizer_fingerprint, tokenizer_fp, TRIPI_SHA256_BYTES);
+    if (adapter_fp_opt) memcpy(v.adapter_fingerprint, adapter_fp_opt, TRIPI_SHA256_BYTES);
+    if (prefix_sha_opt) memcpy(v.prefix_token_sha256, prefix_sha_opt, TRIPI_SHA256_BYTES);
+    char err[160];
+    int rc = tripi_q4_mhsp_serialize(&v, (uint8_t *)buf, buf_cap, out_bytes, err, sizeof(err));
+    free(layers);
+    return rc == 0 ? 0 : -4;
+}
+
+static int q4_slot_mhsp_restore_common(int slot_id, const void *page, size_t len,
+                                       const uint8_t *model_fp, const uint8_t *tokenizer_fp,
+                                       uint8_t *out_prefix_sha_opt, int *out_n_pos,
+                                       int qsa_only) {
+    if (out_n_pos) *out_n_pos = 0;
+    if (!Q4.active || !page || !model_fp || !tokenizer_fp ||
+        slot_id < 0 || slot_id >= Q4_MAX_SLOTS) return -1;
+    const TriPiQ4Spec *s = &Q4.spec;
+    const int n_all = s->nl + (s->has_mtp ? 1 : 0);
+
+    TriPiQ4MhspLayer *layers = (TriPiQ4MhspLayer *)calloc((size_t)n_all, sizeof(TriPiQ4MhspLayer));
+    uint8_t *types = (uint8_t *)calloc((size_t)n_all, 1u);
+    if (!layers || !types) { free(layers); free(types); return -2; }
+
+    TriPiQ4MhspExpect expect;
+    memset(&expect, 0, sizeof(expect));
+    q4_mhsp_geom_from_spec(&expect.geom);
+    expect.tmax = (uint32_t)s->tmax;
+    memcpy(expect.model_fingerprint, model_fp, TRIPI_SHA256_BYTES);
+    memcpy(expect.tokenizer_fingerprint, tokenizer_fp, TRIPI_SHA256_BYTES);
+    expect.check_adapter = 0;
+    for (int l = 0; l < n_all; l++) types[l] = q4_mhsp_layer_type(l);
+    expect.layer_types = types;
+
+    char err[160];
+    /* Validate the whole page before touching the live slot. */
+    if (tripi_q4_mhsp_validate((const uint8_t *)page, len, &expect, err, sizeof(err)) != 0) {
+        free(layers); free(types);
+        return -3;
+    }
+    const uint8_t *p = (const uint8_t *)page;
+    const uint32_t n_pos = (uint32_t)p[16] | ((uint32_t)p[17] << 8) |
+                           ((uint32_t)p[18] << 16) | ((uint32_t)p[19] << 24);
+    if (q4_slot_ensure_internal(slot_id, (int)n_pos, 0) != 0) {
+        free(layers); free(types);
+        return -4;
+    }
+
+    Q4StateSlot *dst = &Q4_SLOTS[slot_id];
+    TriPiQ4MhspView v;
+    q4_mhsp_view_from_slot(&v, layers, dst, (int)n_pos);
+    int rc = qsa_only
+             ? tripi_q4_mhsp_restore_qsa_only(p, len, &expect, &v, err, sizeof(err))
+             : tripi_q4_mhsp_restore(p, len, &expect, &v, err, sizeof(err));
+    if (rc != 0) {
+        free(layers); free(types);
+        return -5;
+    }
+
+    dst->n_pos   = (int)v.n_pos;
+    dst->mtp_pos = (int)v.n_pos;
+    for (int i = dst->n_pos; i < dst->kv_cap; i++) dst->tok_hist[i] = -1;
+    dst->gdn_spec_active  = 0;
+    dst->gdn_spec_written = 0;
+    dst->valid = 1;
+    if (out_prefix_sha_opt) memcpy(out_prefix_sha_opt, v.prefix_token_sha256, TRIPI_SHA256_BYTES);
+    if (out_n_pos) *out_n_pos = dst->n_pos;
+    free(layers); free(types);
+    return 0;
+}
+
+int tripi_v2_q4_slot_mhsp_restore(int slot_id, const void *page, size_t len,
+                                  const uint8_t *model_fp, const uint8_t *tokenizer_fp,
+                                  uint8_t *out_prefix_sha_opt, int *out_n_pos) {
+    return q4_slot_mhsp_restore_common(slot_id, page, len, model_fp, tokenizer_fp,
+                                       out_prefix_sha_opt, out_n_pos, 0);
+}
+
+int tripi_v2_q4_slot_mhsp_restore_qsa_only(int slot_id, const void *page, size_t len,
+                                           const uint8_t *model_fp, const uint8_t *tokenizer_fp,
+                                           uint8_t *out_prefix_sha_opt, int *out_n_pos) {
+    return q4_slot_mhsp_restore_common(slot_id, page, len, model_fp, tokenizer_fp,
+                                       out_prefix_sha_opt, out_n_pos, 1);
+}
+
+/* Pure MHSP page validation against the served Qwen4 spec: geometry, page tmax,
+ * model / tokenizer / adapter fingerprints, and every payload invariant. Never touches
+ * a slot or live state, so it is safe on the control plane before a page is admitted.
+ * adapter_fp_opt may be NULL to skip the adapter fingerprint check.
+ * Returns 0 when the page is acceptable, <0 with a message in err otherwise. */
+int tripi_v2_q4_mhsp_validate(const void *page, size_t len,
+                              const uint8_t *model_fp, const uint8_t *tokenizer_fp,
+                              const uint8_t *adapter_fp_opt,
+                              char *err, size_t err_cap) {
+    if (err && err_cap > 0u) err[0] = ' ';
+    if (!page || !model_fp || !tokenizer_fp) {
+        if (err && err_cap > 0u) snprintf(err, err_cap, "qwen4 hybrid page validation: null argument");
+        return -1;
+    }
+    if (!Q4.active) {
+        if (err && err_cap > 0u) snprintf(err, err_cap, "qwen4 model is not loaded");
+        return -1;
+    }
+    const TriPiQ4Spec *s = &Q4.spec;
+    const int n_all = s->nl + (s->has_mtp ? 1 : 0);
+    if (n_all <= 0) {
+        if (err && err_cap > 0u) snprintf(err, err_cap, "qwen4 served layer count is empty");
+        return -1;
+    }
+    uint8_t *types = (uint8_t *)calloc((size_t)n_all, 1u);
+    if (!types) {
+        if (err && err_cap > 0u) snprintf(err, err_cap, "out of memory validating the qwen4 page");
+        return -2;
+    }
+
+    TriPiQ4MhspExpect expect;
+    memset(&expect, 0, sizeof(expect));
+    q4_mhsp_geom_from_spec(&expect.geom);
+    expect.tmax = (uint32_t)s->tmax;
+    memcpy(expect.model_fingerprint, model_fp, TRIPI_SHA256_BYTES);
+    memcpy(expect.tokenizer_fingerprint, tokenizer_fp, TRIPI_SHA256_BYTES);
+    if (adapter_fp_opt) {
+        memcpy(expect.adapter_fingerprint, adapter_fp_opt, TRIPI_SHA256_BYTES);
+        expect.check_adapter = 1;
+    }
+    for (int l = 0; l < n_all; l++) types[l] = q4_mhsp_layer_type(l);
+    expect.layer_types = types;
+
+    int rc = tripi_q4_mhsp_validate((const uint8_t *)page, len, &expect, err, err_cap);
+    free(types);
+    return rc == 0 ? 0 : -3;
+}
+
 int tripi_v2_q4_slot_save(int slot_id, int n_pos, const float *last_h_nextn_opt) {
     if (!Q4.active || slot_id < 0 || slot_id >= Q4_MAX_SLOTS || n_pos < 0 || n_pos > Q4.spec.tmax) return -1;
     if (q4_slot_ensure_internal(slot_id, n_pos, 0) != 0) return -1;

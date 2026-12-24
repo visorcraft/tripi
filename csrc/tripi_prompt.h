@@ -345,6 +345,10 @@ typedef struct TriPiPromptRequest {
     bool                      legacy_jinja_flag;         /* Deprecated --jinja flag (keeps built-in + notice) */
     bool                      has_jinja_timestamp;       /* Deterministic UTC timestamp for strftime_now() */
     int64_t                   jinja_unix_timestamp_utc;
+
+    /* Append-only: hybrid-state turn -> disables split-prefix reuse and turn checkpoints
+     * exactly like has_mkkv (engine capture/restore hooks are a later milestone). */
+    bool                      has_hybrid_state;
 } TriPiPromptRequest;
 
 void tripi_prompt_req_init_default(TriPiPromptRequest *req, TriPiPromptClient client);
@@ -472,6 +476,9 @@ typedef struct TriPiPromptPrepared {
     bool                      jinja_deprecation_notice;
     char                      jinja_notice[256];
     char                      jinja_digest_hex[TRIPI_SHA256_HEX];
+
+    /* Append-only: lowercase 64-hex SHA-256 of the final rendered prompt bytes. */
+    char                      prompt_sha256[TRIPI_SHA256_HEX];
 } TriPiPromptPrepared;
 
 typedef struct TriPiPromptCountResult {

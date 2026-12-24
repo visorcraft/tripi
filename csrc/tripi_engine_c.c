@@ -717,6 +717,239 @@ int tripi_eng_nh_ops_step(void *ctx, int32_t tok, int pos, float *out_h, int32_t
     return TRIPI_OPS_OK;
 }
 
+/* CHSP v1 hybrid-state wrappers. Restore clears nh_logits_ready so a stale
+ * head result can never survive a state page being written into the model. */
+size_t tripi_engine_nh_chsp_size(const TriPiEngine *eng,
+                               size_t position_contract_len,
+                               size_t layer_pattern_len) {
+    if (!eng || !eng->nh_model) return 0u;
+    return tripi_nh_chsp_size(eng->nh_model, position_contract_len, layer_pattern_len);
+}
+
+int tripi_engine_nh_chsp_serialize(const TriPiEngine *eng,
+                                const uint8_t model_fp[32],
+                                const uint8_t tok_fp[32],
+                                const uint8_t adapter_fp[32],
+                                const uint8_t prefix_sha[32],
+                                const char *position_contract,
+                                const char *layer_pattern,
+                                uint8_t *out_buf,
+                                size_t out_cap,
+                                size_t *out_len) {
+    if (!eng || !eng->nh_model) return TRIPI_OPS_ERR_INVAL;
+    return tripi_nh_chsp_serialize(eng->nh_model, model_fp, tok_fp, adapter_fp, prefix_sha,
+                                   position_contract, layer_pattern, out_buf, out_cap, out_len);
+}
+
+int tripi_engine_nh_chsp_validate(const TriPiEngine *eng,
+                               const uint8_t *buf,
+                               size_t len,
+                               const uint8_t expected_model_fp[32],
+                               const uint8_t expected_tok_fp[32],
+                               const uint8_t expected_adapter_fp[32],
+                               char *err,
+                               size_t err_cap) {
+    if (!eng || !eng->nh_model) return TRIPI_OPS_ERR_INVAL;
+    return tripi_nh_chsp_validate(eng->nh_model, buf, len, expected_model_fp,
+                                  expected_tok_fp, expected_adapter_fp, err, err_cap);
+}
+
+int tripi_engine_nh_chsp_restore(TriPiEngine *eng,
+                              const uint8_t *buf,
+                              size_t len,
+                              const uint8_t expected_model_fp[32],
+                              const uint8_t expected_tok_fp[32],
+                              const uint8_t expected_adapter_fp[32],
+                              char *err,
+                              size_t err_cap) {
+    if (!eng || !eng->nh_model) return TRIPI_OPS_ERR_INVAL;
+    eng->nh_logits_ready = false;
+    return tripi_nh_chsp_restore(eng->nh_model, buf, len, expected_model_fp, expected_tok_fp,
+                                 expected_adapter_fp, err, err_cap);
+}
+
+int tripi_engine_nh_chsp_restore_attn_only(TriPiEngine *eng,
+                                        const uint8_t *buf,
+                                        size_t len,
+                                        const uint8_t expected_model_fp[32],
+                                        const uint8_t expected_tok_fp[32],
+                                        const uint8_t expected_adapter_fp[32],
+                                        char *err,
+                                        size_t err_cap) {
+    if (!eng || !eng->nh_model) return TRIPI_OPS_ERR_INVAL;
+    eng->nh_logits_ready = false;
+    return tripi_nh_chsp_restore_attn_only(eng->nh_model, buf, len, expected_model_fp,
+                                           expected_tok_fp, expected_adapter_fp, err, err_cap);
+}
+
+/* ---------------------------------------------------------------------------
+ * Qwen4 `MHSP` v1 hybrid-state wrappers.
+ *
+ * Single-stream Qwen4 prefill/decode runs against the LIVE Q4 state (the same
+ * state tripi_v2_q4_prefill()/tripi_v2_q4_reset_kv() operate on), so a page is
+ * validated and staged into the reserved hybrid scratch slot, copied into live
+ * state, and the scratch slot is reset before returning. Capture mirrors that
+ * direction. Live Qwen4 state carries no position counter, so callers pass the
+ * live position explicitly.
+ *
+ * Every entry point fails closed: wrong family, busy scratch slot, invalid page,
+ * or a staging/load failure all leave live state untouched (or explicitly
+ * reset by tripi_engine_q4_mhsp_reset_slot()).
+ * ------------------------------------------------------------------------- */
+#define TRIPI_Q4_HYBRID_SCRATCH_SLOT 15
+
+static int eng_q4_mhsp_scratch_free(void) {
+    /* tripi_v2_q4_slot_get_pos() returns -1 for an unallocated/invalid slot. */
+    return tripi_v2_q4_slot_get_pos(TRIPI_Q4_HYBRID_SCRATCH_SLOT) < 0;
+}
+
+static int eng_q4_mhsp_stage_restore(struct TriPiEngine *eng,
+                                     const uint8_t *buf,
+                                     size_t len,
+                                     const uint8_t expected_model_fp[32],
+                                     const uint8_t expected_tok_fp[32],
+                                     const uint8_t expected_adapter_fp[32],
+                                     int qsa_only,
+                                     int *out_n_pos,
+                                     char *err,
+                                     size_t err_cap) {
+    if (err && err_cap > 0) err[0] = '\0';
+    if (!eng || !buf || len == 0 || !expected_model_fp || !expected_tok_fp) return TRIPI_OPS_ERR_INVAL;
+    if (eng->info.family != TRIPI_FAMILY_QWEN4) return TRIPI_OPS_ERR_UNSUPPORTED;
+    tripi_eng_bind_ctx(eng);
+    /* Validate the whole page (geometry, page tmax, model/tokenizer/adapter fingerprints)
+     * before any slot or live state is touched. */
+    if (tripi_v2_q4_mhsp_validate(buf, len, expected_model_fp, expected_tok_fp,
+                                  expected_adapter_fp, err, err_cap) != 0) {
+        return TRIPI_OPS_ERR_INVAL;
+    }
+    if (!eng_q4_mhsp_scratch_free()) {
+        if (err && err_cap > 0) snprintf(err, err_cap, "qwen4 hybrid scratch slot busy");
+        return TRIPI_OPS_ERR_INVAL;
+    }
+    int n_pos = 0;
+    int rc = qsa_only
+           ? tripi_v2_q4_slot_mhsp_restore_qsa_only(TRIPI_Q4_HYBRID_SCRATCH_SLOT, buf, len,
+                                                    expected_model_fp, expected_tok_fp, NULL, &n_pos)
+           : tripi_v2_q4_slot_mhsp_restore(TRIPI_Q4_HYBRID_SCRATCH_SLOT, buf, len,
+                                           expected_model_fp, expected_tok_fp, NULL, &n_pos);
+    if (rc != 0) {
+        (void)tripi_v2_q4_slot_reset(TRIPI_Q4_HYBRID_SCRATCH_SLOT);
+        if (err && err_cap > 0) snprintf(err, err_cap, "qwen4 hybrid page rejected (rc=%d)", rc);
+        return TRIPI_OPS_ERR_INVAL;
+    }
+    int loaded_pos = 0;
+    int lrc = tripi_v2_q4_slot_load(TRIPI_Q4_HYBRID_SCRATCH_SLOT, &loaded_pos, eng->h_nextn_buf);
+    /* Never leave page bytes behind in the staging slot. */
+    (void)tripi_v2_q4_slot_reset(TRIPI_Q4_HYBRID_SCRATCH_SLOT);
+    if (lrc != 0 || loaded_pos != n_pos) {
+        if (err && err_cap > 0) snprintf(err, err_cap, "qwen4 hybrid live load failed");
+        return TRIPI_OPS_ERR_BACKEND;
+    }
+    if (out_n_pos) *out_n_pos = n_pos;
+    return TRIPI_OPS_OK;
+}
+
+size_t tripi_engine_q4_mhsp_size(struct TriPiEngine *eng, int n_pos) {
+    if (!eng || n_pos <= 0) return 0;
+    if (eng->info.family != TRIPI_FAMILY_QWEN4) return 0;
+    tripi_eng_bind_ctx(eng);
+    if (!eng_q4_mhsp_scratch_free()) return 0;
+    if (tripi_v2_q4_slot_save(TRIPI_Q4_HYBRID_SCRATCH_SLOT, n_pos, eng->h_nextn_buf) != 0) return 0;
+    size_t need = tripi_v2_q4_slot_mhsp_size(TRIPI_Q4_HYBRID_SCRATCH_SLOT);
+    (void)tripi_v2_q4_slot_reset(TRIPI_Q4_HYBRID_SCRATCH_SLOT);
+    return need;
+}
+
+int tripi_engine_q4_mhsp_serialize(struct TriPiEngine *eng,
+                                int n_pos,
+                                const uint8_t model_fp[32],
+                                const uint8_t tok_fp[32],
+                                const uint8_t adapter_fp_opt[32],
+                                const uint8_t prefix_sha_opt[32],
+                                uint8_t *out_buf,
+                                size_t out_cap,
+                                size_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (!eng || !out_buf || out_cap == 0 || !model_fp || !tok_fp || n_pos <= 0) return TRIPI_OPS_ERR_INVAL;
+    if (eng->info.family != TRIPI_FAMILY_QWEN4) return TRIPI_OPS_ERR_UNSUPPORTED;
+    tripi_eng_bind_ctx(eng);
+    if (!eng_q4_mhsp_scratch_free()) return TRIPI_OPS_ERR_INVAL;
+    if (tripi_v2_q4_slot_save(TRIPI_Q4_HYBRID_SCRATCH_SLOT, n_pos, eng->h_nextn_buf) != 0) {
+        return TRIPI_OPS_ERR_BACKEND;
+    }
+    int rc = tripi_v2_q4_slot_mhsp_serialize(TRIPI_Q4_HYBRID_SCRATCH_SLOT, model_fp, tok_fp,
+                                             adapter_fp_opt, prefix_sha_opt,
+                                             out_buf, out_cap, out_len);
+    (void)tripi_v2_q4_slot_reset(TRIPI_Q4_HYBRID_SCRATCH_SLOT);
+    return rc == 0 ? TRIPI_OPS_OK : TRIPI_OPS_ERR_BACKEND;
+}
+
+int tripi_engine_q4_mhsp_validate(struct TriPiEngine *eng,
+                              const uint8_t *buf,
+                              size_t len,
+                              const uint8_t expected_model_fp[32],
+                              const uint8_t expected_tok_fp[32],
+                              const uint8_t expected_adapter_fp[32],
+                              char *err,
+                              size_t err_cap) {
+    if (err && err_cap > 0) err[0] = '\0';
+    if (!eng || !buf || len == 0 || !expected_model_fp || !expected_tok_fp) return TRIPI_OPS_ERR_INVAL;
+    if (eng->info.family != TRIPI_FAMILY_QWEN4) return TRIPI_OPS_ERR_UNSUPPORTED;
+    tripi_eng_bind_ctx(eng);
+    /* Pure: validates the page against the served spec without touching any slot. */
+    return tripi_v2_q4_mhsp_validate(buf, len, expected_model_fp, expected_tok_fp,
+                                     expected_adapter_fp, err, err_cap) == 0
+         ? TRIPI_OPS_OK : TRIPI_OPS_ERR_INVAL;
+}
+
+int tripi_engine_q4_mhsp_restore(struct TriPiEngine *eng,
+                              const uint8_t *buf,
+                              size_t len,
+                              const uint8_t expected_model_fp[32],
+                              const uint8_t expected_tok_fp[32],
+                              const uint8_t expected_adapter_fp[32],
+                              int *out_n_pos,
+                              char *err,
+                              size_t err_cap) {
+    return eng_q4_mhsp_stage_restore(eng, buf, len, expected_model_fp, expected_tok_fp,
+                                     expected_adapter_fp, 0, out_n_pos, err, err_cap);
+}
+
+int tripi_engine_q4_mhsp_restore_qsa_only(struct TriPiEngine *eng,
+                                       const uint8_t *buf,
+                                       size_t len,
+                                       const uint8_t expected_model_fp[32],
+                                       const uint8_t expected_tok_fp[32],
+                                       const uint8_t expected_adapter_fp[32],
+                                       int *out_n_pos,
+                                       char *err,
+                                       size_t err_cap) {
+    return eng_q4_mhsp_stage_restore(eng, buf, len, expected_model_fp, expected_tok_fp,
+                                     expected_adapter_fp, 1, out_n_pos, err, err_cap);
+}
+
+void tripi_engine_q4_mhsp_reset_slot(struct TriPiEngine *eng) {
+    if (!eng) return;
+    if (eng->info.family != TRIPI_FAMILY_QWEN4) return;
+    tripi_eng_bind_ctx(eng);
+    tripi_v2_q4_reset_kv();
+    tripi_v2_q4_mtp_reset();
+    (void)tripi_v2_q4_slot_reset(TRIPI_Q4_HYBRID_SCRATCH_SLOT);
+    tripi_eng_clear_backend_err(eng);
+}
+
+void tripi_engine_nh_chsp_reset(struct TriPiEngine *eng) {
+    if (!eng || !eng->nh_model) return;
+    tripi_nh_reset(eng->nh_model);
+    eng->nh_logits_ready = false;
+}
+
+int32_t tripi_engine_nh_chsp_pos(const struct TriPiEngine *eng) {
+    if (!eng || !eng->nh_model) return -1;
+    return tripi_nh_pos(eng->nh_model);
+}
+
 int tripi_eng_nh_ops_body_step(void *ctx, int32_t tok, int pos, float *out_h) {
     TriPiEngine *eng = (TriPiEngine *)ctx;
     if (!eng || !eng->nh_model || pos < 0 || pos != tripi_nh_pos(eng->nh_model)) {
@@ -3742,7 +3975,9 @@ int tripi_engine_prefill_embeds_ex(TriPiEngine *eng, const int32_t *ids, const f
             }
             break;
         case TRIPI_FAMILY_QWEN4:
-            if (n >= 256 && eng_npu_prefill_enabled(eng) &&
+            /* pos0 > 0 is a hybrid-state continuation: keep it on the state-preserving
+             * path so the restored live state is never reset by a chunk planner. */
+            if (pos0 == 0 && n >= 256 && eng_npu_prefill_enabled(eng) &&
                 (eng->npu_runner || tripi_eng_try_lazy_npu_init(eng)) &&
                 !tripi_npu_moe_is_quarantined(eng->npu_runner)) {
                 rc = tripi_eng_prefill_q4_hetero(eng, ids, embeds_opt, n, pos0, do_head, h, &tok);

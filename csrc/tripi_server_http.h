@@ -167,6 +167,12 @@ typedef struct {
     bool     has_mkkv_handle_hdr;
     bool     mkkv_handle_hdr_dup;
     bool     mkkv_handle_hdr_truncated;
+
+    /* Hybrid-state page handle header (internal non-ABI, cleared in tripi_http_req_free). */
+    char     hybrid_handle_hdr[65];
+    bool     has_hybrid_handle_hdr;
+    bool     hybrid_handle_hdr_dup;
+    bool     hybrid_handle_hdr_truncated;
 } TriPiHttpReq;
 
 #define TRIPI_HTTP_REQ_HAS_MODEL_SELECTOR 1
@@ -582,6 +588,16 @@ int  tripi_http_router_add(TriPiHttpRouter *r, const char *method, const char *p
 int  tripi_http_router_add_conn(TriPiHttpRouter *r, const char *method, const char *path,
                                 bool prefix, uint32_t flags,
                                 TriPiHttpConnRouteFn handler, void *ctx);
+/* Same as tripi_http_router_add_conn, with an explicit per-route request-body cap
+ * (0 -> inherit the connection/transport default). Used by the hybrid-state page
+ * load routes, whose pages are far larger than an ordinary JSON body. */
+int  tripi_http_router_add_conn_body(TriPiHttpRouter *r, const char *method, const char *path,
+                                     bool prefix, uint32_t flags, size_t max_body_bytes,
+                                     TriPiHttpConnRouteFn handler, void *ctx);
+/* Effective request-body cap for (method, path): the per-route override when one is
+ * registered, otherwise default_bytes. Returns default_bytes when no route matches. */
+size_t tripi_http_router_body_limit(const TriPiHttpRouter *r, const char *method,
+                                    const char *path, size_t default_bytes);
 
 /* Preserved one-dispatch wrapper for existing callers (wraps TriPiHttpConn lifecycle). */
 int  tripi_http_dispatch_fd(const TriPiHttpRouter *r, int fd);

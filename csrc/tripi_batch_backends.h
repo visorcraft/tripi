@@ -76,6 +76,7 @@ typedef enum {
     TRIPI_BATCH_REJECT_FIXED_GRAPH          = 7,
     TRIPI_BATCH_REJECT_SPEC_UNVERIFIED      = 8,
     TRIPI_BATCH_REJECT_UNSUPPORTED_GEOMETRY = 9,
+    TRIPI_BATCH_REJECT_HYBRID_STATE_ACTIVE  = 10, /* Append-only: hybrid-state turns are B=1 */
 } TriPiBatchRejectReason;
 
 typedef struct {
@@ -101,6 +102,7 @@ typedef struct {
     int32_t               flow_steps;               /* FLUNG (>= 2) */
     int32_t               proj_dim;                 /* MM prefill */
     int32_t               patch_step;               /* MM prefill (patch_size * n_merge) */
+    bool                  has_hybrid_state;          /* Append-only: rejects B > 1 */
 } TriPiBatchEligibilityQuery;
 
 bool tripi_batch_backend_eligible(

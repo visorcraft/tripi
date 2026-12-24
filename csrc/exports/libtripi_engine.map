@@ -343,6 +343,21 @@ TRIPI_ENGINE_1.0 {
         tripi_tool_stream_init;
         tripi_tool_stream_set_glimmer;
         tripi_tool_stream_set_mode;
+
+        /* Internal hybrid-state engine helpers (Tier-1 ABI headers unchanged) */
+        tripi_engine_nh_chsp_size;
+        tripi_engine_nh_chsp_serialize;
+        tripi_engine_nh_chsp_validate;
+        tripi_engine_nh_chsp_restore;
+        tripi_engine_nh_chsp_restore_attn_only;
+        tripi_engine_nh_chsp_reset;
+        tripi_engine_nh_chsp_pos;
+        tripi_engine_q4_mhsp_size;
+        tripi_engine_q4_mhsp_serialize;
+        tripi_engine_q4_mhsp_validate;
+        tripi_engine_q4_mhsp_restore;
+        tripi_engine_q4_mhsp_restore_qsa_only;
+        tripi_engine_q4_mhsp_reset_slot;
     local:
         *;
 };
