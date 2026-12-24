@@ -777,6 +777,10 @@ int     tripi_v2_q4_slot_mhsp_restore(int slot_id, const void *page, size_t len,
 int     tripi_v2_q4_slot_mhsp_restore_qsa_only(int slot_id, const void *page, size_t len,
                                                const uint8_t *model_fp, const uint8_t *tokenizer_fp,
                                                uint8_t *out_prefix_sha_opt, int *out_n_pos);
+int     tripi_v2_q4_mhsp_validate(const void *page, size_t len,
+                                  const uint8_t *model_fp, const uint8_t *tokenizer_fp,
+                                  const uint8_t *adapter_fp_opt,
+                                  char *err, size_t err_cap);
 int     tripi_v2_q4_batch_snapshot(int B, const int32_t *slot_ids);
 int     tripi_v2_q4_batch_forward(
     int B, const int32_t *slot_ids, const int32_t *pos0s, const int32_t *lens,

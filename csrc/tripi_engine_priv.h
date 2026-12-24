@@ -352,13 +352,8 @@ int tripi_engine_q4_mhsp_serialize(struct TriPiEngine *eng,
                                 uint8_t *out_buf,
                                 size_t out_cap,
                                 size_t *out_len);
-/* Pure page validation against the served Qwen4 spec (tripi_qwen4.inc): geometry, page
- * tmax, model / tokenizer / adapter fingerprints, and every payload invariant.
- * Mutates no slot and no live state; adapter_fp_opt may be NULL to skip the check. */
-int tripi_v2_q4_mhsp_validate(const void *page, size_t len,
-                              const uint8_t *model_fp, const uint8_t *tokenizer_fp,
-                              const uint8_t *adapter_fp_opt,
-                              char *err, size_t err_cap);
+/* tripi_v2_q4_mhsp_validate is declared in tripi_v2.h so libtripi_v2.so exports it
+ * under -fvisibility=hidden. */
 int tripi_engine_q4_mhsp_validate(struct TriPiEngine *eng,
                               const uint8_t *buf,
                               size_t len,
