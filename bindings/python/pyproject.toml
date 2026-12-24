@@ -5,7 +5,7 @@ backend-path = ["."]
 
 [project]
 name = "tripi"
-version = "1.17.0"
+version = "1.17.1"
 description = "Thin pure-Python ctypes binding for the TriPi C11 inference engine (libtripi_engine.so.1)"
 readme = "README.md"
 requires-python = ">=3.9"

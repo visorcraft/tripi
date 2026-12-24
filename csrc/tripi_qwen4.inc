@@ -3966,6 +3966,7 @@ void tripi_v2_q4_reset_kv(void) {
     for (int l = 0; l < n_all; l++) {
         if (Q4.conv_state[l]) memset(Q4.conv_state[l], 0, (size_t)(s->gdn_dconv - 1) * gdn_c * sizeof(float));
         if (Q4.gdn_state[l])  memset(Q4.gdn_state[l],  0, (size_t)s->gdn_nv * s->gdn_dk * s->gdn_dv * sizeof(float));
+        if (Q4.idx_k_raw[l])  memset(Q4.idx_k_raw[l],  0, (size_t)Q4_IDX_RAW_RING * (size_t)s->idx_hd * sizeof(float));
     }
     const int ple_hist = (s->ple_conv_k - 1) * s->ple_ngram;
     memset(Q4.ple_conv_state, 0, (size_t)ple_hist * s->HC * s->H * sizeof(float));
@@ -4289,7 +4290,18 @@ void tripi_v2_q4_commit_spec_state(const int32_t *accepted_ids, int pos0, int n_
 // Native Built-In MTP (blk.40) Speculative Drafter (qwen4exp.cpp:591-684)
 // ----------------------------------------------------------------------------
 void tripi_v2_q4_mtp_reset(void) {
-    /* MTP blk.40 is a pure QSA full-attention layer; KV/QSA entries are overwritten sequentially by pos! */
+    if (!Q4.active || !Q4.spec.has_mtp) return;
+    const TriPiQ4Spec *s = &Q4.spec;
+    const int il = s->nl;
+    const size_t kv_rb = v2_kv_row_bytes(s->NKV, s->HD, Q4.kv_type);
+    if (Q4.k_cache && Q4.k_cache[il]) memset(Q4.k_cache[il], 0, (size_t)s->tmax * kv_rb);
+    if (Q4.v_cache && Q4.v_cache[il]) memset(Q4.v_cache[il], 0, (size_t)s->tmax * kv_rb);
+    if (Q4.idx_k_raw && Q4.idx_k_raw[il]) {
+        memset(Q4.idx_k_raw[il], 0, (size_t)Q4_IDX_RAW_RING * (size_t)s->idx_hd * sizeof(float));
+    }
+    if (Q4.idx_k_pool && Q4.idx_k_pool[il]) {
+        memset(Q4.idx_k_pool[il], 0, (size_t)(s->tmax / 4 + 1) * (size_t)s->idx_hd * sizeof(float));
+    }
 }
 
 static void q4_mtp_forward_batch(const int32_t *toks, const float *h_in_rows, int n, int pos0, int kv_only) {
@@ -5420,6 +5432,7 @@ int tripi_v2_q4_slot_save(int slot_id, int n_pos, const float *last_h_nextn_opt)
     if (last_h_nextn_opt) memcpy(sl->last_h_nextn, last_h_nextn_opt, hn_sz);
     else memset(sl->last_h_nextn, 0, hn_sz);
     sl->n_pos = n_pos;
+    sl->mtp_pos = n_pos;
     sl->gdn_spec_active = 0;
     sl->gdn_spec_written = 0;
     sl->valid = 1;

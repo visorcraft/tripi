@@ -799,8 +799,9 @@ int tripi_engine_nh_chsp_restore_attn_only(TriPiEngine *eng,
 #define TRIPI_Q4_HYBRID_SCRATCH_SLOT 15
 
 static int eng_q4_mhsp_scratch_free(void) {
-    /* tripi_v2_q4_slot_get_pos() returns -1 for an unallocated/invalid slot. */
-    return tripi_v2_q4_slot_get_pos(TRIPI_Q4_HYBRID_SCRATCH_SLOT) < 0;
+    /* tripi_v2_q4_slot_get_pos() returns -1 for an unallocated/invalid slot,
+     * and 0 for an empty slot after tripi_v2_q4_slot_reset(). */
+    return tripi_v2_q4_slot_get_pos(TRIPI_Q4_HYBRID_SCRATCH_SLOT) <= 0;
 }
 
 static int eng_q4_mhsp_stage_restore(struct TriPiEngine *eng,
@@ -855,6 +856,7 @@ size_t tripi_engine_q4_mhsp_size(struct TriPiEngine *eng, int n_pos) {
     if (eng->info.family != TRIPI_FAMILY_QWEN4) return 0;
     tripi_eng_bind_ctx(eng);
     if (!eng_q4_mhsp_scratch_free()) return 0;
+    if (eng->h_nextn_buf) tripi_v2_q4_get_h_nextn(-1, eng->h_nextn_buf);
     if (tripi_v2_q4_slot_save(TRIPI_Q4_HYBRID_SCRATCH_SLOT, n_pos, eng->h_nextn_buf) != 0) return 0;
     size_t need = tripi_v2_q4_slot_mhsp_size(TRIPI_Q4_HYBRID_SCRATCH_SLOT);
     (void)tripi_v2_q4_slot_reset(TRIPI_Q4_HYBRID_SCRATCH_SLOT);
@@ -875,6 +877,7 @@ int tripi_engine_q4_mhsp_serialize(struct TriPiEngine *eng,
     if (eng->info.family != TRIPI_FAMILY_QWEN4) return TRIPI_OPS_ERR_UNSUPPORTED;
     tripi_eng_bind_ctx(eng);
     if (!eng_q4_mhsp_scratch_free()) return TRIPI_OPS_ERR_INVAL;
+    if (eng->h_nextn_buf) tripi_v2_q4_get_h_nextn(-1, eng->h_nextn_buf);
     if (tripi_v2_q4_slot_save(TRIPI_Q4_HYBRID_SCRATCH_SLOT, n_pos, eng->h_nextn_buf) != 0) {
         return TRIPI_OPS_ERR_BACKEND;
     }
@@ -935,6 +938,9 @@ void tripi_engine_q4_mhsp_reset_slot(struct TriPiEngine *eng) {
     tripi_eng_bind_ctx(eng);
     tripi_v2_q4_reset_kv();
     tripi_v2_q4_mtp_reset();
+    if (eng->h_nextn_buf && eng->HC > 0 && eng->info.H > 0) {
+        memset(eng->h_nextn_buf, 0, (size_t)eng->HC * (size_t)eng->info.H * sizeof(float));
+    }
     (void)tripi_v2_q4_slot_reset(TRIPI_Q4_HYBRID_SCRATCH_SLOT);
     tripi_eng_clear_backend_err(eng);
 }

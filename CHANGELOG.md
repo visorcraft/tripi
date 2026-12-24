@@ -2,6 +2,25 @@
 
 All notable changes to TriPi are documented in this file.
 
+## v1.17.1
+
+### Fixed
+- **Qwen4 (`qwen4exp`, `MHSP` v1) live hybrid-state capture, MTP state, and tenant isolation:**
+  - Fixed `eng_q4_mhsp_scratch_free()` in `csrc/tripi_engine_c.c` to treat empty-after-reset scratch slots (`tripi_v2_q4_slot_get_pos(...) <= 0`) as free instead of rejecting `0`.
+  - Refreshed `eng->h_nextn_buf` via `tripi_v2_q4_get_h_nextn(-1, eng->h_nextn_buf)` before `tripi_v2_q4_slot_save(...)` in `tripi_engine_q4_mhsp_size()` and `tripi_engine_q4_mhsp_serialize()`, and zeroed `eng->h_nextn_buf` in `tripi_engine_q4_mhsp_reset_slot()`.
+  - Set `sl->mtp_pos = n_pos;` in `tripi_v2_q4_slot_save()` (`csrc/tripi_qwen4.inc`) so captured slots satisfy the `mtp_pos == n_pos` MHSP invariant.
+  - Zeroed `Q4.idx_k_raw[l]` in `tripi_v2_q4_reset_kv()` and zeroed layer `il = s->nl`'s `k_cache`, `v_cache`, `idx_k_raw`, and `idx_k_pool` in `tripi_v2_q4_mtp_reset()` so prior-tenant MTP/indexer data never leaks into captured pages.
+- **Cascade 3 (`nemotron_h_moe`, `CHSP` v1) live capture prefix-split & GGUF layout fixes (included since `v1.17.0`):**
+  - `d8f2f97`: Added `eng_tensor_eff_ndims()` in `csrc/tripi_engine_c.c` to accept trailing-singleton 4D GGUF padding without altering SHA-256 fingerprints.
+  - `9040a2c`: Used persistent `TriPiStreamDecoder` with buffer-saturation guard, synthetic leading-BOS `skip_bos = 1`, `pending_len == 0` guard, and full-prefix SHA-256 during Cascade 3 `CHSP` v1 capture splitting (`tests/host/test_cascade_server_renderer.c` `ok (7)`).
+
+### Verification
+- **CIX P1 Live Real-Weights Hybrid-State Smokes (`make -j8 WERROR=1`, `0` warnings, `SIGTERM`, `0` stray procs):**
+  - **Cascade 3 `CHSP` v1 (`Nemotron-Labs-Cascade-3-30B-A3B-Q4_K_M.gguf`, `9040a2c`):** ASCII & UTF-8 separator capture HTTP `200` (`50,061,996 B`, `n_pos=37`), `LOAD` `563.8 ms`, `COLD` `25,742.0 ms` vs `WARM` `12,389.7 ms` (**`2.08×` faster**, `cold == warm`), cross-tenant `400`, `DELETE` `200`.
+  - **Qwen4 `MHSP` v1 (`Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf`):** ASCII & UTF-8 separator capture HTTP `200` (`67,058,316 B`, `n_pos=38`), `LOAD` `576.2 ms`, `COLD` `3,218.2 ms` vs `WARM` `2,677.5 ms` (**`1.20×` faster**, `cold == warm`), cross-tenant `400`, `DELETE` `200`.
+
+---
+
 ## v1.17.0
 
 ### Added

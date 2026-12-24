@@ -1,10 +1,14 @@
-# TriPi Release History & Engineering Record (`v1.0.0` - `v1.17.0`)
+# TriPi Release History & Engineering Record (`v1.0.0` - `v1.17.1`)
 
 [TriPi documentation](../README.md) · [Docs Index](README.md)
 
-TriPi `v1.17.0` is the current release of the C11 and Vulkan SPIR-V 5-complex inference engine for CIX P1 (CD8180 Sky1) systems, covering 32 board-verified models (`101` scoreboard targets in [`bench/scoreboard.json`](../bench/scoreboard.json)) across 33 Valhall SPIR-V shaders, dual OpenAI (`/v1/*`, `/v1/responses`) / Anthropic (`/v1/messages`) / Gemini (`/v1beta/models/*`) / Ollama (`/api/*`) / llama-server (`/props`, `/slots`, `/tokenize`, `/detokenize`, `/infill`) HTTP serving, all 5 hardware complexes, the complete **68-task Waves 1–8 inference & serving roadmap**, **KV-Page Scoring Wave 7A/7B**, and **Cascade 3 (`CHSP` v1) / Qwen4 (`MHSP` v1) hybrid-state serving**, backed by **94 portable host verification manifest entries**, **12 deterministic fuzz corpora**, **150 Makefile-derived AArch64 `cortex_a720` cross-check TUs**, and **CIX P1 live silicon verification**.
+TriPi `v1.17.1` is the current release of the C11 and Vulkan SPIR-V 5-complex inference engine for CIX P1 (CD8180 Sky1) systems, covering 32 board-verified models (`101` scoreboard targets in [`bench/scoreboard.json`](../bench/scoreboard.json)) across 33 Valhall SPIR-V shaders, dual OpenAI (`/v1/*`, `/v1/responses`) / Anthropic (`/v1/messages`) / Gemini (`/v1beta/models/*`) / Ollama (`/api/*`) / llama-server (`/props`, `/slots`, `/tokenize`, `/detokenize`, `/infill`) HTTP serving, all 5 hardware complexes, the complete **68-task Waves 1–8 inference & serving roadmap**, **KV-Page Scoring Wave 7A/7B**, and **Cascade 3 (`CHSP` v1) / Qwen4 (`MHSP` v1) hybrid-state serving**, backed by **94 portable host verification manifest entries**, **12 deterministic fuzz corpora**, **150 Makefile-derived AArch64 `cortex_a720` cross-check TUs**, and **CIX P1 live silicon verification**.
 
 ---
+
+## Shipped in `v1.17.1`
+
+- **Hybrid-state live CIX P1 fixes (`CHSP` v1 & `MHSP` v1):** Fixed trailing-singleton 4D GGUF dimension validation (`eng_tensor_eff_ndims`), Cascade 3 streaming UTF-8 capture splitting + synthetic leading-BOS skip (`ok (7)` regression test), and four Qwen4 `MHSP` v1 live-capture bugs (`eng_q4_mhsp_scratch_free` `<= 0` check, `sl->mtp_pos = n_pos` in `tripi_v2_q4_slot_save`, `tripi_v2_q4_get_h_nextn` refresh + `h_nextn_buf` reset, and `Q4.idx_k_raw` / `tripi_v2_q4_mtp_reset` zeroing for tenant isolation). Verified live on CIX P1 (`WERROR=1`, `0` warnings, `0` stray procs): Cascade 3 `2.08×` warm speedup (`cold == warm`, cross-tenant `400`, `DELETE 200`) and Qwen4 `1.20×` warm speedup (`cold == warm`, cross-tenant `400`, `DELETE 200`).
 
 ## Shipped in `v1.17.0`
 
