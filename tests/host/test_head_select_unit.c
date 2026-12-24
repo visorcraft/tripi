@@ -1133,6 +1133,13 @@ void tripi_v2_q4_finish_chunk_head(int c, float *h, float *hn) { (void)c;(void)h
 size_t tripi_v2_q4_slot_serialized_size(int s) { (void)s; return 0; }
 int  tripi_v2_q4_slot_serialize(int s, void *b, size_t c, size_t *o) { (void)s;(void)b;(void)c;(void)o; return -1; }
 int  tripi_v2_q4_slot_deserialize(int s, const void *b, size_t l, int *on) { (void)s;(void)b;(void)l;(void)on; return -1; }
+int  tripi_v2_q4_slot_load(int s, int *on, float *hn) { (void)s;(void)on;(void)hn; return -1; }
+int  tripi_v2_q4_slot_get_pos(int s) { (void)s; return -1; }
+size_t tripi_v2_q4_slot_mhsp_size(int s) { (void)s; return 0; }
+int  tripi_v2_q4_slot_mhsp_serialize(int s, const uint8_t *mfp, const uint8_t *tfp, const uint8_t *afp, const uint8_t *psha, void *b, size_t c, size_t *o) { (void)s;(void)mfp;(void)tfp;(void)afp;(void)psha;(void)b;(void)c;(void)o; return -1; }
+int  tripi_v2_q4_slot_mhsp_restore(int s, const void *p, size_t l, const uint8_t *mfp, const uint8_t *tfp, uint8_t *op, int *on) { (void)s;(void)p;(void)l;(void)mfp;(void)tfp;(void)op;(void)on; return -1; }
+int  tripi_v2_q4_slot_mhsp_restore_qsa_only(int s, const void *p, size_t l, const uint8_t *mfp, const uint8_t *tfp, uint8_t *op, int *on) { (void)s;(void)p;(void)l;(void)mfp;(void)tfp;(void)op;(void)on; return -1; }
+int  tripi_v2_q4_mhsp_validate(const void *p, size_t l, const uint8_t *mfp, const uint8_t *tfp, const uint8_t *afp, char *e, size_t ec) { (void)p;(void)l;(void)mfp;(void)tfp;(void)afp; if (e && ec) e[0] = '\0'; return -1; }
 
 TriPiV2GptOssCtx *tripi_v2_gptoss_ctx_bind(TriPiV2GptOssCtx *c) { return c; }
 void tripi_v2_gptoss_ctx_destroy(TriPiV2GptOssCtx *c) { (void)c; }
@@ -1168,6 +1175,11 @@ const float *tripi_nh_last_hidden(const TriPiNemotronH *m) { (void)m; return NUL
 int  tripi_nh_normalize_output(const TriPiNemotronH *m, const float *h, float *o) { (void)m;(void)h;(void)o; return -1; }
 int  tripi_nh_head_slice(TriPiNemotronH *m, const float *h, int32_t r0, int32_t r1, float *ov, int32_t *oi) { (void)m;(void)h;(void)r0;(void)r1;(void)ov;(void)oi; return -1; }
 int  tripi_nh_logits_from_hidden(TriPiNemotronH *m, const float *h, float *o) { (void)m;(void)h;(void)o; return -1; }
+size_t tripi_nh_chsp_size(const TriPiNemotronH *m, size_t pc, size_t lp) { (void)m;(void)pc;(void)lp; return 0; }
+int  tripi_nh_chsp_serialize(const TriPiNemotronH *m, const uint8_t mfp[32], const uint8_t tfp[32], const uint8_t afp[32], const uint8_t psha[32], const char *pc, const char *lp, uint8_t *ob, size_t oc, size_t *ol) { (void)m;(void)mfp;(void)tfp;(void)afp;(void)psha;(void)pc;(void)lp;(void)ob;(void)oc;(void)ol; return -1; }
+int  tripi_nh_chsp_validate(const TriPiNemotronH *m, const uint8_t *b, size_t l, const uint8_t mfp[32], const uint8_t tfp[32], const uint8_t afp[32], char *e, size_t ec) { (void)m;(void)b;(void)l;(void)mfp;(void)tfp;(void)afp; if (e && ec) e[0] = '\0'; return -1; }
+int  tripi_nh_chsp_restore(TriPiNemotronH *m, const uint8_t *b, size_t l, const uint8_t mfp[32], const uint8_t tfp[32], const uint8_t afp[32], char *e, size_t ec) { (void)m;(void)b;(void)l;(void)mfp;(void)tfp;(void)afp; if (e && ec) e[0] = '\0'; return -1; }
+int  tripi_nh_chsp_restore_attn_only(TriPiNemotronH *m, const uint8_t *b, size_t l, const uint8_t mfp[32], const uint8_t tfp[32], const uint8_t afp[32], char *e, size_t ec) { (void)m;(void)b;(void)l;(void)mfp;(void)tfp;(void)afp; if (e && ec) e[0] = '\0'; return -1; }
 
 /* Backend loaders / helpers referenced by tripi_engine_c.c */
 TriPiGguf *tripi_gguf_open(const char *p) { (void)p; return NULL; }

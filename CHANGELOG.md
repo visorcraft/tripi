@@ -2,6 +2,17 @@
 
 All notable changes to TriPi are documented in this file.
 
+## v1.17.0
+
+### Added
+- **Cascade 3 (`nemotron_h_moe`, `CHSP` v1) and Qwen4 (`qwen4exp`, `MHSP` v1) hybrid-state serving substrate:**
+  - Added self-describing `CHSP` v1 (`csrc/tripi_nemotron_h.{h,c}`) and `MHSP` v1 (`csrc/tripi_qwen4_mhsp.{h,c}`, `csrc/tripi_qwen4.inc`) binary page codecs with full geometry, `tmax`, model/tokenizer/adapter fingerprint validation, `qsa_only` zeroing, and `last_hidden` capture/restore.
+  - Added bounded tenant-scoped hybrid page cache (`csrc/tripi_hybrid_cache.{h,c}`) with per-route `256 MiB` load cap on `/v1/hybridstate/{cascade|qwen4}/load` (keeping ordinary JSON routes at `32 MiB`), full codec validation prior to cache admission, shutdown guard, and `DELETE` cleanup.
+  - Added HTTP routes `/v1/hybridstate/{cascade|qwen4}/{capture,load,pages/*}` with overflow-safe `generation_budget` checks, byte-exact rendered prefix verification, bounded post-parse `family` validation, real loaded adapter fingerprints, and `X-TriPi-Hybrid-Handle` / `X-TriPi-Hybrid-Model` headers.
+  - Added `/health` capability flags (`supports_cascade_hybrid_state`, `supports_qwen4_hybrid_state`, model/tokenizer fingerprints; `MKKV` flags remain Gemma-4 only), `tripi_stats.renderer_digest` / `prompt_sha256`, scheduler exclusive-lease restore/reset (`B=1` enforced, prefix reuse and speculation disabled on hybrid turns), and `4` new host unit suites (`94`-entry portable host manifest).
+
+---
+
 ## v1.16.2
 
 ### Changed

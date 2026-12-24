@@ -5347,7 +5347,7 @@ int tripi_v2_q4_mhsp_validate(const void *page, size_t len,
                               const uint8_t *model_fp, const uint8_t *tokenizer_fp,
                               const uint8_t *adapter_fp_opt,
                               char *err, size_t err_cap) {
-    if (err && err_cap > 0u) err[0] = ' ';
+    if (err && err_cap > 0u) err[0] = '\0';
     if (!page || !model_fp || !tokenizer_fp) {
         if (err && err_cap > 0u) snprintf(err, err_cap, "qwen4 hybrid page validation: null argument");
         return -1;

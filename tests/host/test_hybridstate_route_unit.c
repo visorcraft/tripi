@@ -457,6 +457,16 @@ static void test_route_body_cap(void) {
           == (size_t)TRIPI_HYBRID_MAX_PAGE_BYTES);
     CHECK(tripi_hybrid_route_max_body(0u) == (size_t)TRIPI_HYBRID_CACHE_DEFAULT_MAX_BYTES);
 
+    /* Server creates the hybrid cache at TRIPI_HYBRID_MAX_PAGE_BYTES so 256 MiB routes fit. */
+    TriPiHybridCache *c_full = tripi_hybrid_cache_create((size_t)TRIPI_HYBRID_MAX_PAGE_BYTES, 0u);
+    CHECK(c_full != NULL);
+    if (c_full) {
+        CHECK(tripi_hybrid_cache_max_bytes(c_full) == (size_t)TRIPI_HYBRID_MAX_PAGE_BYTES);
+        CHECK(tripi_hybrid_route_max_body(tripi_hybrid_cache_max_bytes(c_full))
+              == (size_t)TRIPI_HYBRID_MAX_PAGE_BYTES);
+        tripi_hybrid_cache_destroy(c_full);
+    }
+
     TriPiHttpTransport tp;
     memset(&tp, 0, sizeof(tp));
     tp.max_body_bytes = TRIPI_HTTP_DEFAULT_MAX_BODY_BYTES;

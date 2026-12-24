@@ -7740,23 +7740,6 @@ static void handle_hybrid_state_capture(ServerState *srv, TriPiHttpConn *conn, c
                                     "capture body must be a JSON object without embedded NUL bytes");
         return;
     }
-    const char *fam = strstr(req->body, "\"family\"");
-    if (fam) {
-        const char *colon = strchr(fam + 8, ':');
-        const char *v1    = colon ? strchr(colon, '"') : NULL;
-        const char *v2    = v1 ? strchr(v1 + 1, '"') : NULL;
-        if (v1 && v2 && (size_t)(v2 - (v1 + 1)) < 16u) {
-            char want[16];
-            size_t n = (size_t)(v2 - (v1 + 1));
-            memcpy(want, v1 + 1, n);
-            want[n] = '\0';
-            if (strcmp(want, tripi_hybrid_family_name(family)) != 0) {
-                (void)send_http_error_param(conn, 400, "Bad Request", "family",
-                                            "requested family does not match the capture route");
-                return;
-            }
-        }
-    }
     /* ---- T2B-2 live capture: render, split at a token boundary, prefill, serialize ---- */
     TriPiJson *j = tripi_json_parse(req->body, req->body_len);
     if (!j || j->type != TRIPI_JSON_OBJECT) {
@@ -7764,6 +7747,20 @@ static void handle_hybrid_state_capture(ServerState *srv, TriPiHttpConn *conn, c
         (void)send_http_error_param(conn, 400, "Bad Request", "body",
                                     "capture body must be a JSON object");
         return;
+    }
+    /* Validate optional "family" field after bounded JSON parsing (never scan raw body). */
+    const TriPiJson *jfam = tripi_json_get(j, "family");
+    if (jfam && jfam->type != TRIPI_JSON_NULL) {
+        const char *expected_fam = tripi_hybrid_family_name(family);
+        size_t expected_len = strlen(expected_fam);
+        if (jfam->type != TRIPI_JSON_STRING || !jfam->v.str.s ||
+            jfam->v.str.len != expected_len ||
+            memcmp(jfam->v.str.s, expected_fam, expected_len) != 0) {
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "family",
+                                        "requested family does not match the capture route");
+            return;
+        }
     }
     if (tripi_json_get_bool(j, "enable_thinking", false)) {
         tripi_json_free(j);
@@ -8060,13 +8057,18 @@ static void handle_hybrid_state_delete(ServerState *srv, TriPiHttpConn *conn, co
         (void)send_http_error(conn, 503, "Service Unavailable", "hybrid-state page cache is not initialized");
         return;
     }
+    if (!req || !prefix) {
+        (void)send_http_error_param(conn, 400, "Bad Request", "page_handle",
+                                    "delete target must be a valid page handle in the path");
+        return;
+    }
     if (!server_hybrid_tenant_from_hdr(req, tenant, sizeof(tenant), err, sizeof(err))) {
         (void)send_http_error_param(conn, 400, "Bad Request", "X-Tenant-Id",
                                     err[0] ? err : "invalid tenant");
         return;
     }
-    size_t plen = prefix ? strlen(prefix) : 0u;
-    if (!req || strncmp(req->path, prefix, plen) != 0 || req->path[plen] == '\0' ||
+    size_t plen = strlen(prefix);
+    if (strncmp(req->path, prefix, plen) != 0 || req->path[plen] == '\0' ||
         !tripi_hybrid_handle_valid(req->path + plen)) {
         (void)send_http_error_param(conn, 400, "Bad Request", "page_handle",
                                     "delete target must be a valid page handle in the path");
@@ -9385,7 +9387,7 @@ static int server_init_router(ServerState *srv) {
     srv->has_model_fingerprint     = (g_cli_model_fp[0] != '\0');
     srv->has_tokenizer_fingerprint = (g_cli_tokenizer_fp[0] != '\0');
     if (!srv->hybrid_cache) {
-        srv->hybrid_cache = tripi_hybrid_cache_create(0u, 0u);
+        srv->hybrid_cache = tripi_hybrid_cache_create((size_t)TRIPI_HYBRID_MAX_PAGE_BYTES, 0u);
         if (!srv->hybrid_cache) return -1;
     }
 

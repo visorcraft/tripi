@@ -1,10 +1,14 @@
-# TriPi Release History & Engineering Record (`v1.0.0` - `v1.16.2`)
+# TriPi Release History & Engineering Record (`v1.0.0` - `v1.17.0`)
 
 [TriPi documentation](../README.md) · [Docs Index](README.md)
 
-TriPi `v1.16.2` is the current release of the C11 and Vulkan SPIR-V 5-complex inference engine for CIX P1 (CD8180 Sky1) systems, covering 32 board-verified models (`101` scoreboard targets in [`bench/scoreboard.json`](../bench/scoreboard.json)) across 33 Valhall SPIR-V shaders, dual OpenAI (`/v1/*`, `/v1/responses`) / Anthropic (`/v1/messages`) / Gemini (`/v1beta/models/*`) / Ollama (`/api/*`) / llama-server (`/props`, `/slots`, `/tokenize`, `/detokenize`, `/infill`) HTTP serving, all 5 hardware complexes, the complete **68-task Waves 1–8 inference & serving roadmap**, and **KV-Page Scoring Wave 7A/7B**, backed by **90 portable host verification manifest entries** (`76` Make ASan/UBSan/LSan/TSan targets + `3` Section-9 programs + `1` standalone + `10` dry runs), **12 deterministic fuzz corpora**, **150 Makefile-derived AArch64 `cortex_a720` cross-check TUs**, **22/22 CI gate negative/safety self-tests**, and **CIX P1 live silicon verification (`17/17` GCC 16 `WERROR=1` binaries, `79/79` `strict-test`, `55/55` `sanitize WERROR=1`, live D8, T2, KV-Page Scoring `5.6K`, and Bolt-E4B live R5 pre-capture probe)**.
+TriPi `v1.17.0` is the current release of the C11 and Vulkan SPIR-V 5-complex inference engine for CIX P1 (CD8180 Sky1) systems, covering 32 board-verified models (`101` scoreboard targets in [`bench/scoreboard.json`](../bench/scoreboard.json)) across 33 Valhall SPIR-V shaders, dual OpenAI (`/v1/*`, `/v1/responses`) / Anthropic (`/v1/messages`) / Gemini (`/v1beta/models/*`) / Ollama (`/api/*`) / llama-server (`/props`, `/slots`, `/tokenize`, `/detokenize`, `/infill`) HTTP serving, all 5 hardware complexes, the complete **68-task Waves 1–8 inference & serving roadmap**, **KV-Page Scoring Wave 7A/7B**, and **Cascade 3 (`CHSP` v1) / Qwen4 (`MHSP` v1) hybrid-state serving**, backed by **94 portable host verification manifest entries**, **12 deterministic fuzz corpora**, **150 Makefile-derived AArch64 `cortex_a720` cross-check TUs**, and **CIX P1 live silicon verification**.
 
 ---
+
+## Shipped in `v1.17.0`
+
+- **Cascade 3 (`nemotron_h_moe`, `CHSP` v1) & Qwen4 (`qwen4exp`, `MHSP` v1) hybrid-state substrate:** Added self-describing `CHSP` v1 (`csrc/tripi_nemotron_h.{h,c}`) and `MHSP` v1 (`csrc/tripi_qwen4_mhsp.{h,c}`, `csrc/tripi_qwen4.inc`) codecs, tenant-scoped `csrc/tripi_hybrid_cache.{h,c}` (`256 MiB` per-route hybrid load cap vs `32 MiB` ordinary routes, shutdown guard), `/v1/hybridstate/{cascade|qwen4}/{capture,load,pages/*}` HTTP endpoints, `/health` capability flags & fingerprints, `tripi_stats.renderer_digest`/`prompt_sha256`, scheduler exclusive-lease restore/reset (`B=1`, speculation & prefix reuse disabled on hybrid turns), overflow-safe `generation_budget` check, bounded post-parse `family` validation, real loaded adapter fingerprints, and 4 new host unit test suites (`test-hybridstate-route-unit`, `test-cascade-hybrid-unit`, `test-qwen4-hybrid-unit`, `test-cascade-server-renderer`).
 
 ## Shipped in `v1.16.2`
 

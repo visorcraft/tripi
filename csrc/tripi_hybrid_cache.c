@@ -304,6 +304,7 @@ struct TriPiHybridCache {
     size_t              bytes;
     size_t              max_bytes;
     size_t              max_entries;
+    bool                shutting_down;
 };
 
 TriPiHybridCache *tripi_hybrid_cache_create(size_t max_bytes, size_t max_entries) {
@@ -323,6 +324,7 @@ TriPiHybridCache *tripi_hybrid_cache_create(size_t max_bytes, size_t max_entries
 void tripi_hybrid_cache_destroy(TriPiHybridCache *cache) {
     if (!cache) return;
     pthread_mutex_lock(&cache->mu);
+    cache->shutting_down = true;
     TriPiHybridEntry *e = cache->head;
     cache->head = NULL;
     cache->entries = 0u;
@@ -390,6 +392,10 @@ TriPiHybridStatus tripi_hybrid_cache_put(TriPiHybridCache *cache,
     tripi_sha256_bytes_hex(body, body_len, sha_hex);
 
     pthread_mutex_lock(&cache->mu);
+    if (cache->shutting_down) {
+        pthread_mutex_unlock(&cache->mu);
+        return TRIPI_HYBRID_ERR_NOT_CONFIGURED;
+    }
 
     TriPiHybridEntry *existing = hs_find(cache, tenant_id, handle);
     if (existing) {
@@ -447,6 +453,10 @@ bool tripi_hybrid_cache_get(TriPiHybridCache *cache,
         return false;
     }
     pthread_mutex_lock(&cache->mu);
+    if (cache->shutting_down) {
+        pthread_mutex_unlock(&cache->mu);
+        return false;
+    }
     TriPiHybridEntry *e = hs_find(cache, tenant_id, handle);
     bool found = (e != NULL);
     if (found) hs_fill_info(e, out_info);
@@ -459,6 +469,10 @@ bool tripi_hybrid_cache_delete(TriPiHybridCache *cache, const char *tenant_id, c
         return false;
     }
     pthread_mutex_lock(&cache->mu);
+    if (cache->shutting_down) {
+        pthread_mutex_unlock(&cache->mu);
+        return false;
+    }
     TriPiHybridEntry **pp = &cache->head;
     bool removed = false;
     while (*pp) {
@@ -664,6 +678,10 @@ bool tripi_hybrid_cache_copy(TriPiHybridCache *cache,
     size_t   len  = 0u;
 
     pthread_mutex_lock(&cache->mu);
+    if (cache->shutting_down) {
+        pthread_mutex_unlock(&cache->mu);
+        return false;
+    }
     TriPiHybridEntry *e = hs_find(cache, tenant_id, handle);
     if (e) {
         copy = (uint8_t *)malloc(e->len > 0u ? e->len : 1u);

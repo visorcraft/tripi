@@ -16,7 +16,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-DEFAULT_VERSION="1.16.2"
+DEFAULT_VERSION="1.17.0"
 if [[ -f "${ROOT_DIR}/VERSION" ]]; then
     DEFAULT_VERSION="$(tr -d ' \t\r\n' < "${ROOT_DIR}/VERSION")"
 fi

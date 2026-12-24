@@ -41,7 +41,7 @@ Operating containers on CIX P1 (Sky1 / CD8180) systems requires strict adherence
 # Standard ARM64 build (supports GPU-free immediately; logs Mesa version audit):
 podman build --platform linux/arm64 \
     -f packaging/Dockerfile.arm64 \
-    -t tripi:1.16.2-arm64 \
+    -t tripi:1.17.0-arm64 \
     .
 
 # Strict CIX P1 accelerated qualification build (enforces Mesa >= 26.2.7 + PanVK ICD):
@@ -50,14 +50,14 @@ podman build --platform linux/arm64 \
     --build-arg MESA_MIN_VERSION=26.2.7 \
     --build-arg MESA_REQUIRE_MIN_VERSION=1 \
     -f packaging/Dockerfile.arm64 \
-    -t tripi:1.16.2-arm64-accel \
+    -t tripi:1.17.0-arm64-accel \
     .
 ```
 
 Inspect the recorded build-time driver manifest inside a built image:
 
 ```bash
-podman run --rm --entrypoint cat tripi:1.16.2-arm64 \
+podman run --rm --entrypoint cat tripi:1.17.0-arm64 \
     /usr/local/share/tripi/container-driver-manifest.txt
 ```
 
@@ -229,7 +229,7 @@ container_hardware_gate_record:
   date_utc: "PENDING"
   git_commit: "PENDING"
   git_dirty: false
-  version: "1.16.2"
+  version: "1.17.0"
   board_profile: "CIX P1 (Sky1 / CD8180)"
   host_stack:
     kernel: "PENDING"
