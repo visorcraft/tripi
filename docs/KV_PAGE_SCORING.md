@@ -2,7 +2,7 @@
 
 [TriPi documentation](../README.md) · [Docs Index](README.md)
 
-> **Status:** Wave 7A/7B Implemented & Measured on CIX P1 (`bf3d553`, Post-Audit Spec) — **Strictly Opt-In (`default OFF`)**.
+> **Status:** Wave 7A/7B Implemented & Measured on CIX P1 — **Strictly Opt-In (`default OFF`)**. **Closed / do not pursue.** `5.6K` (`bf3d553`) and `12K–16K` (`239a100`) board results are `MEASURED`. Do not re-run these probes, budget sweeps, `64K` extensions, scorer follow-ons, or Wave 8A/8B expansions of this road. Do not promote `budget=0.20` or `0.50`. Long context stays on bounded KV + MongrelDB recall.
 > **Scope:** Hardware-physics audit, mathematical analysis, risk ledger, minimal C11 API (`csrc/tripi_kv_page.{h,c}`), and live CIX P1 (Sky1 / CD8180) silicon results for TriPi's **min-max KV-page scoring and paged CPU decode selection** stack (`8× Cortex-A720 + 4× Cortex-A520 + Zhouyi V3 NPU + Mali-G720 MC10 + 32 GiB LPDDR5-6400 + local PCIe Gen4 ×4 NVMe`).
 
 ---
@@ -16,15 +16,16 @@ When pure-GQA models such as `Qwen3-30B-A3B` decode at long context (`4K–64K+`
 2. **Component B:** Compute-slack / NVMe retrieval bandwidth budgeting for selective cold-KV restoration.
 3. **Component C:** A 64-byte cache-line segmented hybrid radix-tree + hash-table persistent prefix index with `1 MiB` coalescing extents.
 
-**Architectural Verdict (tightened after independent read-only adversarial codebase review — see §8):**
+**Architectural Verdict (tightened after independent read-only adversarial codebase review — see §8; closed after Wave 7B board results in §9):**
 - **NO-GO** for building a monolithic Wave 7 across all three components (page scoring + runtime NVMe budgeter + 64B segmented radix index + NVMe KV storage).
-- **GO** for a **small, stateless, independently testable Component A CPU decode-visibility experiment** (`csrc/tripi_kv_page.{h,c}` + host sanitizer/TSan tests + shadow-mode attention-mass measurement on `Qwen3-30B-A3B` CPU `Q8_0` `M=1` linear full KV) that answers one decisive question before committing to storage or scheduling complexity:
+- **GO, then closed:** a **small, stateless, independently testable Component A CPU decode-visibility experiment** (`csrc/tripi_kv_page.{h,c}` + host sanitizer/TSan tests + shadow-mode attention-mass measurement on `Qwen3-30B-A3B` CPU `Q8_0` `M=1` linear full KV) answered the decisive question:
   > *Can heuristic KV-page skipping cut real CIX P1 long-context LPDDR5 decode attention reads enough to deliver a measurable end-to-end speedup without unacceptable quality loss?*
+- **Answer:** decode speedup is real (`5.6K` `+57.6%` byte-exact; `12K–16K` `budget=0.20` ~`2.0×`), and quality fails at `12K–16K`. Full-budget sparse stayed byte-exact, so selection is the break. **Do not pursue this road further.**
 
 | Component | Fit on CIX P1 / TriPi | Decision | Hard Constraints |
 | :--- | :--- | :---: | :--- |
-| **Component A:** Cheap ARM64 NEON KV-page scoring (`16t` pages, `kmin`/`kmax`, GQA pooled `q` heuristic, deterministic pins) | **Promising heuristic** for CPU-attention pure-GQA decode (`Qwen3-30B-A3B` native `F16`/`Q8_0`) | **Wave 7A/7B (Narrow Scope)** | Explicitly a **heuristic** (pooled `q` + cross-head sum is NOT a per-head attention upper bound). Wave 7A uses FP32 reference summaries + scalar/NEON parity; Wave 7B runs shadow-mode retained softmax mass first on `Qwen3-30B-A3B` `M=1` linear full KV only. |
-| **Component B:** Compute-slack / NVMe bandwidth retrieval budgeting (fair-share allocator, `>0.95 -> 1.0` bypass, floor) | **Unproven on CIX P1** (single-request hybrid models like `SmolSwarm-9B` do not stall NVMe even at 128K; dependency chain exposes first scored layer; `W10` contention) | **Defer to Wave 8** | Requires real measured restore bottlenecks, scattered 17 KiB `O_DIRECT` I/O measurements, and a concrete overlap schedule. Hard-disable whenever `W10` weight streaming is active on the same physical SSD; preserve `sizeof(TriPiStreamStats) == 312`. |
+| **Component A:** Cheap ARM64 NEON KV-page scoring (`16t` pages, `kmin`/`kmax`, GQA pooled `q` heuristic, deterministic pins) | **Measured heuristic; quality fails at `12K–16K`** on CPU-attention pure-GQA decode (`Qwen3-30B-A3B` native `F16`/`Q8_0`) | **Closed (Wave 7A/7B done)** | Explicitly a **heuristic** (pooled `q` + cross-head sum is NOT a per-head attention upper bound). Keep default `off`. Do not pursue further. |
+| **Component B:** Compute-slack / NVMe bandwidth retrieval budgeting (fair-share allocator, `>0.95 -> 1.0` bypass, floor) | **Unproven on CIX P1** (single-request hybrid models like `SmolSwarm-9B` do not stall NVMe even at 128K; dependency chain exposes first scored layer; `W10` contention) | **Closed with this road** | Wave 7B did not prove quality-adjusted value at `12K–16K`. Do not start NVMe KV restore from these results. Hard-disable whenever `W10` weight streaming is active on the same physical SSD; preserve `sizeof(TriPiStreamStats) == 312`. |
 | **Component C:** 64B hybrid radix-tree + high-fanout hash table + 1 MiB coalescing extent allocator | **Premature** (R7 `tripi_prefix_index.{h,c}` is not yet wired into `tripi_scheduler.c`; no production trace proving checkpoint duplication or lookup bottleneck) | **Cut from Wave 7 (Wave 8+ Reference Spec)** | Wire and measure existing R7 first. If ever built, requires a transactional `reserve -> write+checksum -> publish -> lease -> retire -> reclaim` protocol, full v2 identity + `TriPiKvPageCompat`, exact token verification, and exclusion of recurrent models from fixed-512t boundaries. |
 | **Gemma-4 Zhouyi V3 NPU sparse page holes** | **Incompatible / Negative ROI** | **Explicit Non-Goal** | `gattn_part_f16` (`csrc/tripi_g4_kernels.c`) operates on contiguous ranges + scalar `kv_min_pos` (`91b7923`) under a `32 KiB` LSRAM ceiling; Gemma-4 E2B + A520 MongrelDB already achieves `100%` 10-task RULER 128K in `19.12 MiB` KV. |
 | **Qwen4 QSA replacement / Recurrent skipping** | **Regressive / Invalid** | **Explicit Non-Goal** | Never replace Qwen4's trained QSA indexer (`csrc/tripi_qwen4.inc:1625`); never selectively skip or reset GDN, ShortConv, Mamba-2, or CCA recurrent state. |
@@ -159,9 +160,9 @@ float score = vaddvq_f32(vaddq_f32(acc0, acc1));
 
 ---
 
-## 4. Component B — Compute-Slack / NVMe Retrieval Budgeting (Deferred to Wave 8)
+## 4. Component B — Compute-Slack / NVMe Retrieval Budgeting (Closed with this road)
 
-Component B is **deferred from Wave 7** until Wave 7B proves Component A's quality-adjusted value across longer contexts (`12K–64K`) and Wave 8 measures real NVMe restore bottlenecks and scattered page-read throughput on CIX P1. Below is the tightened architectural specification and risk ledger required before any Wave 8 implementation.
+Component B stayed out of Wave 7. Wave 7B then failed the `12K–16K` quality gate, so this NVMe restore road is **closed**. Do not implement Component B from the KV-page results. Below is the retained architectural specification and risk ledger.
 
 ### 4.1 Quality Risk & Fail-Closed Budget Policy
 
@@ -170,8 +171,8 @@ Because GQA-pooled min-max page scoring is an approximate heuristic (§3.1), agg
 | Budget `b` (`TRIPI_KV_PAGE_BUDGET`) | Policy & Risk Assessment |
 | :---: | :--- |
 | **`1.00`** | Full-page dense parity validation mode (`0` pages skipped; verifies zero-overhead paged kernel correctness against dense `v2_run_attn`). |
-| **`0.50`** | Conservative sparse operating point; still requires statistically powered TriPi A6 + long-context retrieval evaluation before assuming safety on sensitive coding/reasoning tasks. |
-| **`0.20`** *(Opt-In Default)* | Conservative engineering starting point when explicitly opted in (`TRIPI_KV_PAGE_MODE=sparse`); **must remain opt-in (`default off`)** unless full TriPi A6 / long-context qualification proves `<= 1.0 pp` regression across tasks. |
+| **`0.50`** | Measured at `12K` on `Qwen3-30B-A3B`: one retrieval prompt stayed byte-exact, and shadow `worst_min=0.0014` still dropped a head. **Not a promotion candidate.** Do not widen the feature from this budget. |
+| **`0.20`** *(Opt-In Default)* | Default budget only when a user explicitly sets `TRIPI_KV_PAGE_MODE=sparse`. `5.6K` was byte-exact; `12K–16K` lost byte-exact parity. **Do not promote. Must remain opt-in (`default off`).** |
 | **`0.10`** *(Hard Minimum)* | Lowest permitted opt-in budget; high risk of missed needles and single-head softmax collapse on needle-in-a-haystack or multi-hop reasoning tasks. |
 | **`< 0.10`** | **Forbidden** (`TRIPI_KV_PAGE_BUDGET < 0.10` or `> 1.00` or non-finite is rejected fail-closed, disabling KV-page selection cleanly). |
 
@@ -274,7 +275,7 @@ If production traces after R7 integration demonstrate real multi-turn duplicatio
 4. **Mali-G720 GPU Attention (`csrc/tripi_gpu_v4.inc:384–406`):** `tripi_gpu_attn_run()` derives tile count directly from `pos0 + M` with contiguous `HOST_COHERENT` KV buffers and no page-table push constants. Excluded from Wave 7.
 5. **Single-SSD Contention with `W10` Weight Streaming (`csrc/tripi_stream.c`):** Hard-disable NVMe KV storage whenever `W10` is active on the same physical SSD.
 6. **Speculative Verification, Continuous Batching & Bounded/Rebased KV:** Excluded from Wave 7 until explicit commit/rollback and page-generation contracts exist.
-7. **Default-On Activation:** Incompatible with heuristic quality risks on sensitive long-context tasks and pending `12K–64K` CIX P1 evaluation. Strictly opt-in (`default OFF`).
+7. **Default-On Activation:** Incompatible with heuristic quality risks on sensitive long-context tasks. `12K–16K` CIX P1 evaluation is closed: `budget=0.20` lost byte-exact parity, and `12K` `budget=0.50` still dropped a head. Strictly opt-in (`default OFF`). Do not re-run the closed probes. Do not pursue this road further.
 
 ---
 
@@ -292,7 +293,7 @@ Wave 7A builds **only Component A** as a small, stateless, zero-dependency inter
 | Shadow-mode per-head retained softmax mass & cross-layer overlap diagnostics | **Build (Wave 7B)** |
 | Opt-in `M=1` paged CPU decode hook (`TRIPI_KV_PAGE_MODE=off\|shadow\|sparse`, default `off`) | **Build (Wave 7B)** |
 | Generic multi-architecture layer scheduler | **Cut** |
-| Runtime NVMe retrieval budgeter | **Defer to Wave 8** |
+| Runtime NVMe retrieval budgeter | **Closed with this road** |
 | 64B radix tree, extent allocator, persistent NVMe store & backfill | **Cut from Wave 7** |
 
 **Wave 7A/7B C11 API (`csrc/tripi_kv_page.h`):**
@@ -420,7 +421,7 @@ Target strictly **one clean control**: **`Qwen3-30B-A3B` · CPU (`csrc/tripi_v2_
    - **Cross-layer selection overlap** across `l, l+1 .. l+5` (empirically validating or rejecting every-6th-layer reuse on Qwen3-30B!).
    - **Scoring + selection latency** on CIX P1 across target context lengths.
 2. **Step 2 — Opt-In Paged CPU Decode Attention (`v2_run_attn_m1_paged`):**
-   Proceed only if shadow mode confirms high retained softmax mass and meaningful reuse overlap. Benchmark on CIX P1 using `./scripts/perf_mode.sh on` (paired ABBA/BAAB blocks, restoring `off` on exit, graceful teardown only, zero AIPU devfreq writes) at `5.6K`–`64K` (adding `128K` only after validating model positional/memory config):
+   The `5.6K` and `12K–16K` board measurements in §9 completed this step and closed it. Do not extend the matrix to `64K` or `128K`. Historical plan:
    - Full-budget (`b = 1.0`) output agreement against dense `v2_run_attn()`.
    - Isolated attention duration **and** end-to-end decode tokens/s (respecting Amdahl's law: e.g., a `5×` speedup on a `20%` attention share is only `1.19×` E2E before scoring overhead!).
    - Continuation KL, perplexity, and statistically powered long-context retrieval/reasoning evaluation (not a 10-task pass/fail demo).
@@ -431,8 +432,8 @@ Each Wave 8 expansion requires its own independent empirical justification (a fa
 
 | Wave 8 Expansion | Independent Evidence Gate Required Before Implementation |
 | :--- | :--- |
-| **8A. Additional CPU models** (`Muse Glimmer 1.5` NoPE, `SmolSwarm-9B` / `Qwen3.8-27B` full-attn layers, `Nemotron-Cascade-3` 6 GQA layers) | Positive Wave 7B `Qwen3-30B-A3B` E2E decode gain + quality preservation across `12K–64K`, plus explicit per-backend eligibility & rollback contracts. |
-| **8B. NVMe selective restore & compute-slack budgeter** | Measured cold-restore TTFT bottleneck on CIX P1, measured scattered `17 KiB`/`20 KiB` `io_uring + O_DIRECT` NVMe throughput, explicit `W10` physical-device exclusion, and deterministic backfill/consistency semantics. |
+| **8A. Additional CPU models** (`Muse Glimmer 1.5` NoPE, `SmolSwarm-9B` / `Qwen3.8-27B` full-attn layers, `Nemotron-Cascade-3` 6 GQA layers) | **Closed / do not pursue.** Wave 7B `Qwen3-30B-A3B` gained decode speed at `12K–16K`, and `budget=0.20` lost byte-exact parity. |
+| **8B. NVMe selective restore & compute-slack budgeter** | **Closed with this road.** Wave 7B did not prove quality-adjusted value. Do not start NVMe KV restore from these results. |
 | **8C. Segmented persistent prefix index (Component C)** | Wire existing R7 (`csrc/tripi_prefix_index.{h,c}`) into `tripi_scheduler.c` first; require real production checkpoint traces demonstrating material multi-turn duplication or lookup latency bottlenecks, plus full transactional publication/reclamation protocol (§5.2). |
 
 ---
@@ -482,4 +483,40 @@ Executed on a 32 GB CIX P1 (Sky1 / CD8180) system under `./scripts/perf_mode.sh 
   - Retained softmax probability mass across heads: `avg_med=0.9606`, `avg_p5=0.8034`, `avg_min=0.6962`, `worst_min=0.0006`.
   - Cross-layer selection overlap (`n=2,280`): `jac_avg=0.4850`, `jac_min=0.1667`, `rec_avg=0.6445`.
   - Cortex-A720 NEON page-scoring latency (`n=456`): **`avg=127.6 µs`**, **`max=183.0 µs`** (`~1.02 ms/token` across `8` anchor layers).
-- **Status & Policy:** `TRIPI_KV_PAGE_MODE` remains strictly opt-in (`default off`). Longer-context (`12K–16K`) CIX P1 scaling measurements on `0c34462` remain `PENDING`.
+- **Status & Policy:** `TRIPI_KV_PAGE_MODE` remains strictly opt-in (`default off`). Do not promote `budget=0.20`.
+
+### 9.1 `12K–16K` scaling (`239a100`, `MEASURED`, closed)
+
+Same CIX P1 board, `./scripts/perf_mode.sh on` then `off`, `Qwen3-30B-A3B-Q4_K_M`, `--cpu-only --kv-type q8_0 --kv-window 0 --no-spec --threads 8 --temp 0.0`, `n_gen=58`. CPU prefill dominated wall time: `12K` ~`15 min` per pass (`~13.5 tok/s`), `16K` ~`26 min` per pass (`~10.6 tok/s`).
+
+| Length | Mode | Prefill (`tok/s`) | Decode (`tok/s`) | Speedup vs. Dense | Byte-exact vs. dense |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| `12,308` | `MODE=off` | `13.49` | `6.10` | `1.000×` | Reference |
+| `12,308` | `MODE=shadow BUDGET=0.20` | `13.62` | `0.16` *(diagnostic)* | N/A | **Yes** |
+| `12,308` | `MODE=sparse BUDGET=1.00` | `13.62` | `6.30` | `1.033×` | **Yes** |
+| `12,308` | `MODE=sparse BUDGET=0.20` | `13.64` | **`12.39`** | **`2.03×`** | **No** |
+| `16,403` | `MODE=off` | `10.64` | `5.39` | `1.000×` | Reference |
+| `16,403` | `MODE=shadow BUDGET=0.20` | `10.64` | `0.12` *(diagnostic)* | N/A | **Yes** |
+| `16,403` | `MODE=sparse BUDGET=1.00` | `10.62` | `5.13` | `0.952×` | **Yes** |
+| `16,403` | `MODE=sparse BUDGET=0.20` | `10.64` | **`11.16`** | **`2.07×`** | **No** |
+
+- Full-budget sparse stayed byte-exact, so `v2_run_attn_m1_paged` is not the quality break. Page selection is.
+- `12K` shadow `budget=0.20`: `avg_med=0.9580`, `avg_p5=0.8082`, `avg_min=0.7128`, `worst_min=0.0037`, score `avg=254.2 µs`.
+- `16K` shadow `budget=0.20`: `avg_med=0.9612`, `avg_p5=0.8190`, `avg_min=0.7269`, `worst_min=0.0022`, score `avg=333.3 µs`.
+- The `58`-token needle check was too short for a retrieval verdict: dense `12K` emitted only the start code, and dense `16K` emitted neither.
+
+### 9.2 `12K` `budget=0.50` retrieval follow-up (`239a100`, `MEASURED`, closed)
+
+Same model and CPU flags, plus `--chat`, `n_gen<=192`. Dense `2K` calibration emitted both needles in `29` tokens (`START=ALPHA-NEEDLE-7F3A`, `MID=BRAVO-NEEDLE-91C2`).
+
+| Mode (`12,303` prompt tokens) | Prefill (`tok/s`) | Decode (`tok/s`) | Needles | Byte-exact vs. dense |
+| :--- | ---: | ---: | :--- | :--- |
+| `MODE=off` | `13.64` | `6.57` | both | Reference |
+| `MODE=shadow BUDGET=0.50` | `13.63` | `0.15` | both | **Yes** |
+| `MODE=sparse BUDGET=0.50` | `13.61` | `8.61` (`1.31×`) | both | **Yes** |
+
+- Shadow `budget=0.50`: `avg_med=0.9789`, `avg_p5=0.8686`, `avg_min=0.7878`, **`worst_min=0.0014`**, score `avg=267.8 µs`.
+- `budget=0.50` recovered this one `12K` retrieval prompt and still dropped a head. That meets the stop-widening rule.
+- `16K` `budget=0.50` was started and then cancelled during dense prefill. No `16K` `budget=0.50` numbers exist. Do not restart that pass: `12K` already failed the head-mass gate. At `budget=0.20`, both `12K` and `16K` lost byte-exact parity, and `16K` worst-head mass was lower (`0.0022` vs `0.0037`).
+
+**Closed policy:** leave the feature in tree, default `off`. Do not promote `0.20` or `0.50`. Do not pursue this road further: no re-runs, no budget sweeps, no `64K` extension, no scorer follow-on, no Wave 8A/8B. Long context stays on bounded KV + MongrelDB recall (`docs/LONG_CONTEXT_AND_RECALL.md`).

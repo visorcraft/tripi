@@ -516,6 +516,6 @@ Configuration follows one authoritative precedence order: **explicit CLI/API arg
 | `TRIPI_PLACEMENT_AUTOTUNE` | `0` | Enable W2 real runtime phase placement probing and v2 cache persistence (`1` / `--placement-autotune`) |
 | `TRIPI_RECALL_ARBITER` | `off` | Opt-in R1 cost-aware recall arbiter (`off \| balanced \| strict`; default `off`) |
 | `TRIPI_MONGRELKV_AUTO_ROUTE` | `off` | Opt-in R6 proven-page MongrelKV auto-routing (`off \| shadow \| on`; legacy alias `TRIPI_MKKV_AUTO_ROUTE`; conflicting values fail closed) |
-| `TRIPI_KV_PAGE_MODE` | `off` | Opt-in Wave 7B `M=1` CPU paged KV-selection experiment (`off \| shadow \| sparse`; default `off`) |
+| `TRIPI_KV_PAGE_MODE` | `off` | Opt-in Wave 7B `M=1` CPU paged KV-selection experiment (`off \| shadow \| sparse`; default `off`). Closed / do not pursue: `12K–16K` `budget=0.20` lost byte-exact parity (`docs/KV_PAGE_SCORING.md` §9) |
 | `TRIPI_RESPONSES_STORE_DIR` | unset (OFF) | Opt-in P6 durable tenant-owned `/v1/responses` continuation store directory |
 | `TRIPI_PDF_ENABLED` / `TRIPI_MEDIA_FETCH_ENABLED` | `0` / `0` | Opt-in bounded PDF ingestion (D7) and guarded SSRF/pixel-bomb remote media fetch (D6); both strictly OFF by default |
