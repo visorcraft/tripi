@@ -18,6 +18,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -947,6 +948,14 @@ static const G4CompiledChain *g4_find_chain(const TriPiGemma4Runner *r, int kind
     return NULL;
 }
 
+static pthread_once_t g_g4_prof_once = PTHREAD_ONCE_INIT;
+static int            g_g4_prof_on   = 0;
+
+static void g4_prof_init_once(void) {
+    const char *pe = getenv("TRIPI_G4_PROFILE");
+    g_g4_prof_on = (pe && atoi(pe) != 0) ? 1 : 0;
+}
+
 /* Execute one TNPU0003 graph (coordinating in-chain CPU+GPU doorbell if split_mode) */
 static int g4_exec_graph(TriPiGemma4Runner *r, int kind, int real_m, uint32_t pos, double *out_s) {
     if (r->quarantined || tripi_npu_g4_is_quarantined(r->npu)) {
@@ -990,9 +999,8 @@ static int g4_exec_graph(TriPiGemma4Runner *r, int kind, int real_m, uint32_t po
             r->last_error  = -(1000 + cst.err);
             return r->last_error;
         }
-        static int prof_on = -1;
-        if (prof_on < 0) { const char *pe = getenv("TRIPI_G4_PROFILE"); prof_on = (pe && atoi(pe) != 0) ? 1 : 0; }
-        if (prof_on) {
+        pthread_once(&g_g4_prof_once, g4_prof_init_once);
+        if (g_g4_prof_on) {
             fprintf(stderr, "[g4_prof] kind=%d M=%d pos=%u exec=%.2fms | chain steps=%d wait=%.2fms comp=%.2fms copy=%.2fms gpu_steps=%d gpu_w=%.2fms | kw=[%.1f,%.1f,%.1f,%.1f] kc=[%.1f,%.1f,%.1f,%.1f]\n",
                     kind, real_m, pos, exec_s * 1e3, cst.steps_done, cst.wait_ms, cst.comp_ms, cst.copy_ms,
                     cst.gpu_steps, cst.gpu_wait_ms,
@@ -1030,6 +1038,7 @@ static int g4_stage_tokens(TriPiGemma4Runner *r, const int32_t *ids_padded, cons
         r->fn_stage_q8(va_x, r->emb_ptr, ids_padded, m_geom, H, H, emb_sc);
     } else if (r->emb_type == 8) {
         stage_q8_rows_fallback(va_x, r->emb_ptr, ids_padded, m_geom, H, H, emb_sc);
+        if (r->fn_clean) r->fn_clean(va_x, (size_t)m_geom * (size_t)H * sizeof(float));
     } else {
         tripi_v2_dequant_rows_f32(r->emb_ptr, r->emb_type, ids_padded, m_geom, H, va_x);
         const size_t n_el = (size_t)m_geom * (size_t)H;

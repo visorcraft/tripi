@@ -252,7 +252,16 @@ static int elf32_lift(const uint8_t *obj, size_t obj_len, TriPiV3Image *out,
     for (uint16_t i = 0; i < shnum; i++) {
         const uint8_t *p = obj + shoff + (size_t)i * shent;
         uint32_t nmo = rd_u32(p + 0);
-        secs[i].name    = (nmo < strsz) ? (const char *)(obj + stroff + nmo) : "";
+        if (nmo < strsz) {
+            const uint8_t *nm = obj + stroff + nmo;
+            if (!memchr(nm, '\0', (size_t)(strsz - nmo))) {
+                v3_err(err_buf, err_cap, "unterminated shstrtab name for section %u", i);
+                free(secs); free(pool_base); return -1;
+            }
+            secs[i].name = (const char *)nm;
+        } else {
+            secs[i].name = "";
+        }
         secs[i].typ     = rd_u32(p + 4);
         secs[i].flags   = rd_u32(p + 8);
         secs[i].addr    = rd_u32(p + 12);
@@ -285,8 +294,20 @@ static int elf32_lift(const uint8_t *obj, size_t obj_len, TriPiV3Image *out,
             v3_err(err_buf, err_cap, "rodata section out of bounds");
             free(secs); free(pool_base); return -1;
         }
-        size_t al = secs[i].align > 1 ? secs[i].align : 1;
-        pool_len = (pool_len + al - 1) & ~(al - 1);
+        size_t al = secs[i].align > 1 ? (size_t)secs[i].align : 1u;
+        if ((al & (al - 1u)) != 0 || al > (size_t)INT32_MAX) {
+            v3_err(err_buf, err_cap, "invalid non-power-of-2 alignment %u in section %u", secs[i].align, i);
+            free(secs); free(pool_base); return -1;
+        }
+        if (pool_len > (size_t)INT32_MAX - (al - 1u)) {
+            v3_err(err_buf, err_cap, "rodata pool alignment overflow");
+            free(secs); free(pool_base); return -1;
+        }
+        pool_len = (pool_len + al - 1u) & ~(al - 1u);
+        if (secs[i].size > (size_t)INT32_MAX - pool_len) {
+            v3_err(err_buf, err_cap, "rodata pool size overflow");
+            free(secs); free(pool_base); return -1;
+        }
         pool_base[i] = (int32_t)pool_len;
         pool_len += secs[i].size;
     }
@@ -323,7 +344,7 @@ static int elf32_lift(const uint8_t *obj, size_t obj_len, TriPiV3Image *out,
                 v3_err(err_buf, err_cap, "unsupported ELF reloc type=%u at .text+0x%x", r_typ, r_off);
                 free(text); free(rodata); free(secs); free(pool_base); return -1;
             }
-            if (r_si >= n_syms || r_off + 4 > text_len) {
+            if (r_si >= n_syms || (uint64_t)r_off + 4u > text_len) {
                 v3_err(err_buf, err_cap, "reloc out of bounds");
                 free(text); free(rodata); free(secs); free(pool_base); return -1;
             }

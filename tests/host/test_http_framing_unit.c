@@ -800,20 +800,36 @@ static void test_prebody_auth_request_id_and_logs(void) {
         raw_resp_free(&resp);
     }
 
-    /* 8. OPTIONS preflight (valid 204 with X-Request-ID, invalid method 405, body 400) */
+    /* 8. OPTIONS preflight (fail-closed cross-origin 403, same-origin 204 no '*', invalid method 405) */
     {
-        const char *opt_ok =
+        const char *opt_cross =
             "OPTIONS /v1/chat/completions HTTP/1.1\r\n"
             "Host: localhost\r\n"
             "Origin: https://example.com\r\n"
             "Access-Control-Request-Method: POST\r\n"
             "Access-Control-Request-Headers: Authorization, Content-Type\r\n"
-            "X-Request-ID: opt-204-id\r\n\r\n";
+            "X-Request-ID: opt-403-id\r\n\r\n";
         RawHttpResp resp;
+        exchange_raw(&r, opt_cross, strlen(opt_cross), 0u, &resp, NULL);
+        CHECK(resp.status == 403, "unconfigured cross-origin OPTIONS with api_key -> 403");
+        CHECK(strstr(resp.headers, "Access-Control-Allow-Origin:") == NULL,
+              "OPTIONS 403 never emits Access-Control-Allow-Origin");
+        char rid[65] = {0};
+        CHECK(extract_header_value(resp.headers, "X-Request-ID", rid, sizeof(rid)) &&
+              strcmp(rid, "opt-403-id") == 0, "X-Request-ID echoed on OPTIONS 403");
+        raw_resp_free(&resp);
+
+        const char *opt_ok =
+            "OPTIONS /v1/chat/completions HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Access-Control-Request-Method: POST\r\n"
+            "Access-Control-Request-Headers: Authorization, Content-Type\r\n"
+            "X-Request-ID: opt-204-id\r\n\r\n";
         exchange_raw(&r, opt_ok, strlen(opt_ok), 0u, &resp, NULL);
         CHECK(resp.status == 204 && resp.body_len == 0, "OPTIONS 204 no body");
         CHECK(strstr(resp.headers, "Content-Length:") == NULL, "204 omits Content-Length");
-        char rid[65] = {0};
+        CHECK(strstr(resp.headers, "Access-Control-Allow-Origin:") == NULL,
+              "standalone OPTIONS 204 never emits wildcard ACAO");
         CHECK(extract_header_value(resp.headers, "X-Request-ID", rid, sizeof(rid)) &&
               strcmp(rid, "opt-204-id") == 0, "X-Request-ID echoed on OPTIONS 204");
         raw_resp_free(&resp);
@@ -2694,6 +2710,283 @@ static void test_binary_mkkv_headers_and_body(void) {
     printf("ok (11) binary MKKV Content-Type, X-TriPi-Mkkv-Handle, dup/trunc & forbidden trailer\n");
 }
 
+/* ============================================================================
+ * Group 12: Phase 1.1 HTTP Hardening (Dynamic CORS via authz, X-TriPi-Tenant,
+ *           Origin dup/trunc, 414 query_truncated, header injection, chunk caps,
+ *           and total response write deadline)
+ * ============================================================================ */
+
+static void phase1_cors_authz_cb(TriPiHttpConn *conn, const TriPiHttpReq *req,
+                                 const TriPiHttpRoute *matched_route,
+                                 TriPiHttpAuthzDecision *decision, void *ctx) {
+    (void)conn; (void)matched_route;
+    const char *allowed_origin = (const char *)ctx;
+    memset(decision, 0, sizeof(*decision));
+    if (req->origin_dup || req->origin_truncated) {
+        decision->action      = TRIPI_HTTP_AUTHZ_DENY;
+        decision->status      = 400;
+        decision->status_text = "Bad Request";
+        decision->message     = "invalid Origin header";
+        return;
+    }
+    if (strcmp(req->method, "OPTIONS") == 0) {
+        if (req->origin[0] && allowed_origin && strcmp(req->origin, allowed_origin) == 0) {
+            decision->action                 = TRIPI_HTTP_AUTHZ_ALLOW;
+            decision->status                 = 204;
+            decision->status_text            = "No Content";
+            decision->cors_vary_origin       = true;
+            decision->cors_allow_credentials = true;
+            snprintf(decision->cors_allow_origin, sizeof(decision->cors_allow_origin), "%s", allowed_origin);
+            snprintf(decision->cors_preflight_headers, sizeof(decision->cors_preflight_headers),
+                     "Access-Control-Allow-Origin: %s\r\n"
+                     "Vary: Origin\r\n"
+                     "Access-Control-Allow-Credentials: true\r\n"
+                     "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                     "Access-Control-Allow-Headers: Authorization, Content-Type\r\n",
+                     allowed_origin);
+            return;
+        }
+        decision->action      = TRIPI_HTTP_AUTHZ_DENY;
+        decision->status      = 403;
+        decision->status_text = "Forbidden";
+        decision->message     = "CORS origin not allowed";
+        return;
+    }
+    if (req->origin[0]) {
+        if (allowed_origin && strcmp(req->origin, allowed_origin) == 0) {
+            decision->action                 = TRIPI_HTTP_AUTHZ_ALLOW;
+            decision->cors_vary_origin       = true;
+            decision->cors_allow_credentials = true;
+            snprintf(decision->cors_allow_origin, sizeof(decision->cors_allow_origin), "%s", allowed_origin);
+            return;
+        }
+        decision->action      = TRIPI_HTTP_AUTHZ_DENY;
+        decision->status      = 403;
+        decision->status_text = "Forbidden";
+        decision->message     = "CORS origin not allowed";
+        return;
+    }
+    decision->action = TRIPI_HTTP_AUTHZ_ALLOW;
+}
+
+static void phase1_echo_tenant_handler(TriPiHttpConn *conn, const TriPiHttpReq *req, void *ctx) {
+    (void)ctx;
+    char body[256];
+    int n = snprintf(body, sizeof(body), "{\"tenant\":\"%s\"}", req->tenant_hdr);
+    (void)tripi_http_conn_send_json(conn, 200, "OK", body, (size_t)n);
+}
+
+static void test_phase1_http_hardening(void) {
+    TriPiHttpTransport tp = { .shutdown_flag = NULL, .stop_efd = -1, .max_body_bytes = 4096u, .api_key = NULL };
+    TriPiHttpRouter r;
+    tripi_http_router_init(&r, &tp);
+    tripi_http_router_set_authz(&r, phase1_cors_authz_cb, (void *)"https://app.tripi.test");
+    CHECK(tripi_http_router_add_conn(&r, "GET", "/v1/echo", false, TRIPI_HTTP_ROUTE_NONE,
+                                     phase1_echo_tenant_handler, NULL) == 0, "register /v1/echo");
+    CHECK(tripi_http_router_add_conn(&r, "GET", "/health", false, TRIPI_HTTP_ROUTE_PUBLIC,
+                                     phase1_echo_tenant_handler, NULL) == 0, "register /health");
+
+    /* 1. X-TriPi-Tenant parsing, identical pair allowed, conflicting pair rejected 400 */
+    {
+        const char *req_ok =
+            "GET /v1/echo HTTP/1.1\r\nHost: localhost\r\nX-TriPi-Tenant: team-alpha\r\n\r\n";
+        RawHttpResp resp;
+        exchange_raw(&r, req_ok, strlen(req_ok), 0u, &resp, NULL);
+        CHECK(resp.status == 200 && strstr(resp.body, "\"team-alpha\"") != NULL,
+              "X-TriPi-Tenant parsed into req.tenant_hdr");
+        raw_resp_free(&resp);
+
+        const char *req_same =
+            "GET /v1/echo HTTP/1.1\r\nHost: localhost\r\n"
+            "X-Tenant-Id: team-alpha\r\nX-TriPi-Tenant: team-alpha\r\n\r\n";
+        exchange_raw(&r, req_same, strlen(req_same), 0u, &resp, NULL);
+        CHECK(resp.status == 200 && strstr(resp.body, "\"team-alpha\"") != NULL,
+              "identical X-Tenant-Id + X-TriPi-Tenant accepted");
+        raw_resp_free(&resp);
+
+        const char *req_conflict =
+            "GET /v1/echo HTTP/1.1\r\nHost: localhost\r\n"
+            "X-Tenant-Id: team-alpha\r\nX-TriPi-Tenant: team-beta\r\n\r\n";
+        exchange_raw(&r, req_conflict, strlen(req_conflict), 0u, &resp, NULL);
+        CHECK(resp.status == 400, "conflicting X-Tenant-Id + X-TriPi-Tenant rejected 400");
+        raw_resp_free(&resp);
+    }
+
+    /* 2. Dynamic CORS via r->authz (OPTIONS 204 & 403, GET 200 & 403, dup/trunc Origin 400) */
+    {
+        const char *opt_allow =
+            "OPTIONS /v1/echo HTTP/1.1\r\nHost: localhost\r\n"
+            "Origin: https://app.tripi.test\r\n"
+            "Access-Control-Request-Method: GET\r\n\r\n";
+        RawHttpResp resp;
+        exchange_raw(&r, opt_allow, strlen(opt_allow), 0u, &resp, NULL);
+        CHECK(resp.status == 204, "allowed OPTIONS -> 204");
+        CHECK(strstr(resp.headers, "Access-Control-Allow-Origin: https://app.tripi.test\r\n") != NULL,
+              "allowed OPTIONS echoes dynamic ACAO");
+        CHECK(strstr(resp.headers, "Vary: Origin\r\n") != NULL, "allowed OPTIONS emits Vary: Origin");
+        CHECK(strstr(resp.headers, "Access-Control-Allow-Credentials: true\r\n") != NULL,
+              "allowed OPTIONS emits Allow-Credentials");
+        CHECK(strstr(resp.headers, "Access-Control-Allow-Origin: *") == NULL, "no wildcard ACAO");
+        raw_resp_free(&resp);
+
+        const char *opt_deny =
+            "OPTIONS /v1/echo HTTP/1.1\r\nHost: localhost\r\n"
+            "Origin: https://evil.example\r\n"
+            "Access-Control-Request-Method: GET\r\n\r\n";
+        exchange_raw(&r, opt_deny, strlen(opt_deny), 0u, &resp, NULL);
+        CHECK(resp.status == 403, "disallowed OPTIONS -> 403");
+        CHECK(strstr(resp.headers, "Access-Control-Allow-Origin:") == NULL,
+              "denied OPTIONS emits zero ACAO");
+        raw_resp_free(&resp);
+
+        const char *get_allow =
+            "GET /v1/echo HTTP/1.1\r\nHost: localhost\r\n"
+            "Origin: https://app.tripi.test\r\n\r\n";
+        exchange_raw(&r, get_allow, strlen(get_allow), 0u, &resp, NULL);
+        CHECK(resp.status == 200, "allowed GET with Origin -> 200");
+        CHECK(strstr(resp.headers, "Access-Control-Allow-Origin: https://app.tripi.test\r\n") != NULL &&
+              strstr(resp.headers, "Vary: Origin\r\n") != NULL &&
+              strstr(resp.headers, "Access-Control-Allow-Credentials: true\r\n") != NULL,
+              "allowed GET emits dynamic CORS headers");
+        raw_resp_free(&resp);
+
+        const char *get_deny =
+            "GET /v1/echo HTTP/1.1\r\nHost: localhost\r\n"
+            "Origin: https://evil.example\r\n\r\n";
+        exchange_raw(&r, get_deny, strlen(get_deny), 0u, &resp, NULL);
+        CHECK(resp.status == 403 && strstr(resp.headers, "Access-Control-Allow-Origin:") == NULL,
+              "disallowed GET -> 403 with zero ACAO");
+        raw_resp_free(&resp);
+
+        const char *dup_origin =
+            "GET /v1/echo HTTP/1.1\r\nHost: localhost\r\n"
+            "Origin: https://app.tripi.test\r\nOrigin: https://evil.example\r\n\r\n";
+        exchange_raw(&r, dup_origin, strlen(dup_origin), 0u, &resp, NULL);
+        CHECK(resp.status == 400, "duplicate Origin rejected 400");
+        raw_resp_free(&resp);
+
+        char long_orig[320];
+        memset(long_orig, 'a', sizeof(long_orig) - 1u);
+        memcpy(long_orig, "https://", 8u);
+        long_orig[sizeof(long_orig) - 1u] = '\0';
+        char trunc_req[512];
+        snprintf(trunc_req, sizeof(trunc_req),
+                 "GET /v1/echo HTTP/1.1\r\nHost: localhost\r\nOrigin: %s\r\n\r\n", long_orig);
+        exchange_raw(&r, trunc_req, strlen(trunc_req), 0u, &resp, NULL);
+        CHECK(resp.status == 400, "oversized Origin rejected 400");
+        raw_resp_free(&resp);
+    }
+
+    /* 3. query_truncated -> 414 URI Too Long */
+    {
+        char big_q[700];
+        memset(big_q, 'q', 600u);
+        big_q[600] = '\0';
+        char req_q[800];
+        snprintf(req_q, sizeof(req_q), "GET /health?x=%s HTTP/1.1\r\nHost: localhost\r\n\r\n", big_q);
+        RawHttpResp resp;
+        exchange_raw(&r, req_q, strlen(req_q), 0u, &resp, NULL);
+        CHECK(resp.status == 414, "truncated query string -> 414 URI Too Long");
+        raw_resp_free(&resp);
+    }
+
+    /* 4. Header injection hardening in send_json_ex / send_text_ex */
+    {
+        int sv[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair for header injection");
+        TriPiHttpConn c;
+        CHECK(tripi_http_conn_init(&c, &tp, NULL, sv[0]) == 0, "conn_init");
+        CHECK(tripi_http_conn_send_json_ex(&c, 200, "OK", "\r\nX-Inject: 1\r\n", "{}", 2u) == TRIPI_HTTP_SEND_ERR_INVALID,
+              "leading CRLF in extra_headers rejected");
+        CHECK(tripi_http_conn_send_json_ex(&c, 200, "OK", "X-A: 1\r\n\r\nX-B: 2\r\n", "{}", 2u) == TRIPI_HTTP_SEND_ERR_INVALID,
+              "embedded CRLFCRLF in extra_headers rejected");
+        CHECK(tripi_http_conn_send_json_ex(&c, 200, "OK", "NotAHeader\r\n", "{}", 2u) == TRIPI_HTTP_SEND_ERR_INVALID,
+              "header line missing colon rejected");
+        CHECK(tripi_http_conn_send_json_ex(&c, 200, "OK", "X-Bad: a\x07" "b\r\n", "{}", 2u) == TRIPI_HTTP_SEND_ERR_INVALID,
+              "CTL in header value rejected");
+        CHECK(tripi_http_conn_send_text_ex(&c, 200, "OK\r\nX-Bad: 1", "text/plain", NULL, "hi", 2u) == TRIPI_HTTP_SEND_ERR_INVALID,
+              "CRLF in status_text rejected");
+        CHECK(tripi_http_conn_send_text_ex(&c, 200, "OK", "text/plain\r\nX-Bad: 1", NULL, "hi", 2u) == TRIPI_HTTP_SEND_ERR_INVALID,
+              "CRLF in content_type rejected");
+        tripi_http_conn_destroy(&c);
+        close(sv[0]);
+        close(sv[1]);
+    }
+
+    /* 5. Chunked wire-byte & chunk-count caps */
+    {
+        TriPiHttpParser p;
+        tripi_http_parser_init(&p, 8192u);
+        const char *hdr = "POST /v1/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n";
+        size_t cons = 0u;
+        CHECK(tripi_http_parser_feed(&p, (const uint8_t *)hdr, strlen(hdr), &cons) == TRIPI_HTTP_PARSE_HEADERS_OK,
+              "chunked headers parsed");
+        CHECK(tripi_http_parser_begin_body(&p, 1024u) == TRIPI_HTTP_PARSE_NEED_DATA, "begin chunked body");
+        /* Flood chunk extensions to exceed cumulative wire-byte cap while keeping decoded body small */
+        char small_ext[512];
+        small_ext[0] = '1';
+        small_ext[1] = ';';
+        memset(small_ext + 2, 'z', 480u);
+        memcpy(small_ext + 482, "\r\nA\r\n", 5u);
+        TriPiHttpParseResult pr = TRIPI_HTTP_PARSE_NEED_DATA;
+        for (int i = 0; i < 200; i++) {
+            pr = tripi_http_parser_feed(&p, (const uint8_t *)small_ext, 487u, &cons);
+            if (pr != TRIPI_HTTP_PARSE_NEED_DATA) break;
+        }
+        CHECK(pr == TRIPI_HTTP_PARSE_ERROR && p.err_code == TRIPI_HTTP_ERR_PAYLOAD_TOO_LARGE,
+              "chunked wire-byte cap rejects bloated chunk extensions with 413");
+        tripi_http_parser_free(&p);
+
+        /* Chunk-count cap (> 65536 chunks) rejected even with huge max_body */
+        TriPiHttpParser p2;
+        tripi_http_parser_init(&p2, 8192u);
+        CHECK(tripi_http_parser_feed(&p2, (const uint8_t *)hdr, strlen(hdr), &cons) == TRIPI_HTTP_PARSE_HEADERS_OK,
+              "chunk count headers parsed");
+        CHECK(tripi_http_parser_begin_body(&p2, 2u * 1024u * 1024u) == TRIPI_HTTP_PARSE_NEED_DATA, "begin p2 body");
+        const char *one_c = "1\r\nx\r\n";
+        char batch_c[6 * 256];
+        for (int i = 0; i < 256; i++) memcpy(batch_c + i * 6, one_c, 6u);
+        pr = TRIPI_HTTP_PARSE_NEED_DATA;
+        for (int b = 0; b < 300; b++) {
+            pr = tripi_http_parser_feed(&p2, (const uint8_t *)batch_c, sizeof(batch_c), &cons);
+            if (pr != TRIPI_HTTP_PARSE_NEED_DATA) break;
+        }
+        CHECK(pr == TRIPI_HTTP_PARSE_ERROR && p2.err_code == TRIPI_HTTP_ERR_PAYLOAD_TOO_LARGE,
+              "chunk-count cap (>65536 chunks) rejected with 413");
+        tripi_http_parser_free(&p2);
+    }
+
+    /* 6. Total response write deadline in tripi_http_conn_write_all() */
+    {
+        int sv[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair for write deadline");
+        int small_buf = 4096;
+        (void)setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &small_buf, sizeof(small_buf));
+        (void)setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, &small_buf, sizeof(small_buf));
+
+        TriPiHttpLimits lim;
+        tripi_http_limits_default(&lim);
+        lim.write_timeout_ms = 120;
+        TriPiHttpConn c;
+        CHECK(tripi_http_conn_init(&c, &tp, &lim, sv[0]) == 0, "conn_init for write deadline");
+        char *big = (char *)malloc(2u * 1024u * 1024u);
+        CHECK(big != NULL, "alloc 2 MiB write buffer");
+        memset(big, 'W', 2u * 1024u * 1024u);
+        double t0 = tripi_mono_sec();
+        int wrc = tripi_http_conn_write_all(&c, big, 2u * 1024u * 1024u);
+        double dt_ms = (tripi_mono_sec() - t0) * 1000.0;
+        CHECK(wrc == TRIPI_HTTP_SEND_ERR_IO && c.close_reason == TRIPI_HTTP_CLOSE_WRITE_TIMEOUT,
+              "stalled write_all fails with WRITE_TIMEOUT");
+        CHECK(dt_ms >= 90.0 && dt_ms < 1500.0, "total write deadline bounded");
+        free(big);
+        tripi_http_conn_destroy(&c);
+        close(sv[0]);
+        close(sv[1]);
+    }
+
+    printf("ok (12) Phase 1.1 hardening (X-TriPi-Tenant, dynamic CORS authz, 414 query, header injection, chunk caps, write deadline)\n");
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     test_pure_validators_and_logs();
@@ -2707,6 +3000,7 @@ int main(void) {
     test_keepalive_off_vs_on_drain_and_streams();
     test_idle_eviction_and_fd_ownership_races();
     test_binary_mkkv_headers_and_body();
-    printf("ALL PASS (test_http_framing_unit: 11 groups)\n");
+    test_phase1_http_hardening();
+    printf("ALL PASS (test_http_framing_unit: 12 groups)\n");
     return 0;
 }

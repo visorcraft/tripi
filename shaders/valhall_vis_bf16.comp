@@ -35,9 +35,9 @@ void main() {
     uint c0 = sg_id * 32u + lane;
     uint c1 = c0 + 16u;
     uint m_base = gl_WorkGroupID.y * 8u;
-    if (m_base >= M || c0 >= N_slice) return;
+    if (m_base >= M || N_slice == 0u || sg_id * 32u >= N_slice) return;
 
-    uint c0s = c0;
+    uint c0s = min(c0, N_slice - 1u);
     uint c1s = min(c1, N_slice - 1u);
     uint k_v4 = K >> 3;          // K / 8
     uint n_g16 = K >> 4;         // K / 16
@@ -103,12 +103,13 @@ void main() {
 
     uint g_c0 = col_off + c0;
     uint g_c1 = col_off + c1;
+    bool has_c0 = (c0 < N_slice);
     bool has_c1 = (c1 < N_slice);
 
     #define STORE_M(MI, AV) \
         if (m_base + (MI) < M) { \
             uint row = (m_base + (MI)) * N_total; \
-            y_buf[row + g_c0] = (AV).x; \
+            if (has_c0) y_buf[row + g_c0] = (AV).x; \
             if (has_c1) y_buf[row + g_c1] = (AV).y; \
         }
     STORE_M(0u, a0) STORE_M(1u, a1) STORE_M(2u, a2) STORE_M(3u, a3)

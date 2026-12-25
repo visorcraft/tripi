@@ -41,6 +41,7 @@ struct TriPiGguf {
     uint32_t        *t_hash;
     uint32_t         t_hash_mask;
 
+    uint64_t         meta_bytes;
     char             arch[64];
 };
 
@@ -119,6 +120,11 @@ int tripi_ggml_type_info(int32_t ggml_type, const char **out_name, uint32_t *out
         case 21:  nm = "IQ3_S";   be = 256; bb = 110; break;
         case 22:  nm = "IQ2_S";   be = 256; bb = 82;  break;
         case 23:  nm = "IQ4_XS";  be = 256; bb = 136; break;
+        case 24:  nm = "I8";      be = 1;   bb = 1;   break;
+        case 25:  nm = "I16";     be = 1;   bb = 2;   break;
+        case 26:  nm = "I32";     be = 1;   bb = 4;   break;
+        case 27:  nm = "I64";     be = 1;   bb = 8;   break;
+        case 28:  nm = "F64";     be = 1;   bb = 8;   break;
         case 29:  nm = "IQ1_M";   be = 256; bb = 56;  break;
         case 30:  nm = "BF16";    be = 1;   bb = 2;   break;
         case 34:  nm = "TQ1_0";   be = 256; bb = 54;  break;
@@ -155,7 +161,19 @@ typedef struct {
     const uint8_t *base;
     uint64_t       size;
     uint64_t       off;
+    uint64_t      *meta_bytes;
+    uint64_t       meta_limit;
 } BufReader;
+
+static int br_charge_meta(BufReader *r, uint64_t bytes) {
+    if (!r->meta_bytes) return 0;
+    uint64_t next = 0;
+    if (__builtin_add_overflow(*r->meta_bytes, bytes, &next) || next > r->meta_limit) {
+        return -1;
+    }
+    *r->meta_bytes = next;
+    return 0;
+}
 
 static int br_read(BufReader *r, void *dst, size_t n) {
     if (r->off > r->size || n > r->size - r->off) return -1;
@@ -172,7 +190,15 @@ static int br_str(BufReader *r, char **out_s, uint32_t *out_len, int alloc_str) 
     if (br_u64(r, &n) != 0) return -1;
     if (n > (1ULL << 30) || r->off > r->size || n > r->size - r->off) return -1;
     if (alloc_str) {
-        char *s = (char *)malloc((size_t)n + 1);
+        uint64_t alloc_sz = 0;
+        uint64_t charge = 0;
+        if (__builtin_add_overflow(n, 1ULL, &alloc_sz) ||
+            alloc_sz > (uint64_t)SIZE_MAX ||
+            __builtin_add_overflow(alloc_sz, 16ULL, &charge) ||
+            br_charge_meta(r, charge) != 0) {
+            return -1;
+        }
+        char *s = (char *)malloc((size_t)alloc_sz);
         if (!s) return -1;
         if (n > 0) memcpy(s, r->base + r->off, (size_t)n);
         s[n] = '\0';
@@ -223,6 +249,17 @@ static int br_val(BufReader *r, uint32_t vtype, TriPiGgufKv *kv, int store) {
             }
             TriPiGgufStr *arr = NULL;
             if (store && cnt > 0) {
+                uint64_t arr_bytes = 0;
+                uint64_t min_elem_bytes = 0;
+                if (__builtin_mul_overflow(cnt, (uint64_t)sizeof(TriPiGgufStr), &arr_bytes) ||
+                    br_charge_meta(r, arr_bytes) != 0) {
+                    return -1;
+                }
+                /* Fast-fail before allocating arr if minimal per-element overhead exceeds cap */
+                if (__builtin_mul_overflow(cnt, 17ULL, &min_elem_bytes) ||
+                    (r->meta_bytes && min_elem_bytes > r->meta_limit - *r->meta_bytes)) {
+                    return -1;
+                }
                 arr = (TriPiGgufStr *)calloc((size_t)cnt, sizeof(TriPiGgufStr));
                 if (!arr) return -1;
             }
@@ -250,22 +287,25 @@ static int br_val(BufReader *r, uint32_t vtype, TriPiGgufKv *kv, int store) {
         }
         size_t esz = gguf_scalar_size(et);
         if (esz == 0) return -1;
+        uint64_t total_bytes = 0;
         if (cnt > (1ULL << 30) || cnt > rem / (uint64_t)esz ||
-            cnt > (uint64_t)(SIZE_MAX / esz)) {
+            __builtin_mul_overflow(cnt, (uint64_t)esz, &total_bytes) ||
+            total_bytes > (uint64_t)SIZE_MAX) {
             return -1;
         }
         if (store) {
             void *buf = NULL;
             if (cnt > 0) {
-                buf = malloc((size_t)(cnt * esz));
+                if (br_charge_meta(r, total_bytes) != 0) return -1;
+                buf = malloc((size_t)total_bytes);
                 if (!buf) return -1;
-                memcpy(buf, r->base + r->off, (size_t)(cnt * esz));
+                memcpy(buf, r->base + r->off, (size_t)total_bytes);
             }
             kv->v.arr.elem_type = et;
             kv->v.arr.count     = cnt;
             kv->v.arr.data.raw  = buf;
         }
-        r->off += cnt * esz;
+        r->off += total_bytes;
         return 0;
     }
 
@@ -294,7 +334,7 @@ static int br_val(BufReader *r, uint32_t vtype, TriPiGgufKv *kv, int store) {
 
 static int parse_shard(TriPiGguf *g, int sidx, int parse_meta) {
     TriPiGgufShard *sh = &g->shards[sidx];
-    BufReader r = { sh->map, sh->size, 0 };
+    BufReader r = { sh->map, sh->size, 0, &g->meta_bytes, TRIPI_GGUF_MAX_META_BYTES };
     uint8_t magic[4];
     if (br_read(&r, magic, 4) != 0 || memcmp(magic, "GGUF", 4) != 0) {
         fprintf(stderr, "tripi_gguf: invalid GGUF magic in %s\n", sh->path);
@@ -317,7 +357,12 @@ static int parse_shard(TriPiGguf *g, int sidx, int parse_meta) {
 
     uint64_t align = 32;
     if (parse_meta && n_kv > 0) {
-        if (n_kv > (uint64_t)(SIZE_MAX / sizeof(TriPiGgufKv))) return -1;
+        uint64_t kv_bytes = 0;
+        if (__builtin_mul_overflow(n_kv, (uint64_t)sizeof(TriPiGgufKv), &kv_bytes) ||
+            kv_bytes > (uint64_t)SIZE_MAX ||
+            br_charge_meta(&r, kv_bytes) != 0) {
+            return -1;
+        }
         g->kvs = (TriPiGgufKv *)calloc((size_t)n_kv, sizeof(TriPiGgufKv));
         if (!g->kvs) return -1;
     }
@@ -375,19 +420,25 @@ static int parse_shard(TriPiGguf *g, int sidx, int parse_meta) {
         TriPiGgufTensor *t = &g->tensors[g->n_tensors];
         memset(t, 0, sizeof(*t));
         if (br_str(&r, &t->name, &t->name_len, 1) != 0) return -1;
-        if (br_u32(&r, &t->ndims) != 0 || t->ndims > 4) {
+        if (br_u32(&r, &t->ndims) != 0 || t->ndims == 0 || t->ndims > 4) {
             free(t->name);
             return -1;
         }
         for (uint32_t d = 0; d < t->ndims; d++) {
-            if (br_u64(&r, &t->dims[d]) != 0) {
+            if (br_u64(&r, &t->dims[d]) != 0 || t->dims[d] == 0) {
                 free(t->name);
                 return -1;
             }
         }
         uint32_t gt = 0;
         uint64_t rel_off = 0;
-        if (br_u32(&r, &gt) != 0 || br_u64(&r, &rel_off) != 0) {
+        if (br_u32(&r, &gt) != 0 || br_u64(&r, &rel_off) != 0 || gt > (uint32_t)INT32_MAX) {
+            free(t->name);
+            return -1;
+        }
+        uint32_t be_chk = 0, bb_chk = 0;
+        if (tripi_ggml_type_info((int32_t)gt, NULL, &be_chk, &bb_chk) != 0 ||
+            be_chk == 0 || bb_chk == 0) {
             free(t->name);
             return -1;
         }
@@ -398,24 +449,32 @@ static int parse_shard(TriPiGguf *g, int sidx, int parse_meta) {
         g->n_tensors++;
     }
 
-    if (align == 0ULL || align - 1ULL > UINT64_MAX - r.off) return -1;
-    uint64_t data_off = ((r.off + align - 1ULL) / align) * align;
+    uint64_t aligned_off = 0;
+    if (align == 0ULL || __builtin_add_overflow(r.off, align - 1ULL, &aligned_off)) return -1;
+    uint64_t data_off = (aligned_off / align) * align;
     if (g->n_tensors > t_start && data_off > sh->size) return -1;
     for (uint64_t i = t_start; i < g->n_tensors; i++) {
         TriPiGgufTensor *t = &g->tensors[i];
-        if (t->file_off > UINT64_MAX - data_off) return -1;
-        t->file_off += data_off;
-        uint32_t be = 1, bb = 0;
-        if (tripi_ggml_type_info(t->ggml_type, NULL, &be, &bb) == 0 && be > 0) {
-            uint64_t ne = 1;
-            for (uint32_t d = 0; d < t->ndims; d++) {
-                if (t->dims[d] > 0 && ne > UINT64_MAX / t->dims[d]) return -1;
-                ne *= t->dims[d];
-            }
-            uint64_t nblk = ne / be;
-            if (bb > 0 && nblk > UINT64_MAX / bb) return -1;
-            t->nbytes    = nblk * bb;
-            t->row_bytes = (t->ndims > 0) ? ((t->dims[0] / be) * bb) : 0;
+        if (__builtin_add_overflow(t->file_off, data_off, &t->file_off)) return -1;
+        uint32_t be = 0, bb = 0;
+        if (tripi_ggml_type_info(t->ggml_type, NULL, &be, &bb) != 0 || be == 0 || bb == 0) {
+            return -1;
+        }
+        uint64_t ne = 1;
+        for (uint32_t d = 0; d < t->ndims; d++) {
+            if (t->dims[d] == 0 || __builtin_mul_overflow(ne, t->dims[d], &ne)) return -1;
+        }
+        if ((t->dims[0] % (uint64_t)be) != 0ULL || (ne % (uint64_t)be) != 0ULL) {
+            fprintf(stderr, "tripi_gguf: unaligned tensor %s (dims[0]=%llu, ne=%llu, ggml_type=%d, blk=%u)\n",
+                    t->name, (unsigned long long)t->dims[0], (unsigned long long)ne,
+                    t->ggml_type, be);
+            return -1;
+        }
+        uint64_t nblk = ne / (uint64_t)be;
+        uint64_t row_blks = t->dims[0] / (uint64_t)be;
+        if (__builtin_mul_overflow(nblk, (uint64_t)bb, &t->nbytes) ||
+            __builtin_mul_overflow(row_blks, (uint64_t)bb, &t->row_bytes)) {
+            return -1;
         }
         if (t->file_off > sh->size || t->nbytes > sh->size - t->file_off) {
             return -1;
@@ -426,25 +485,43 @@ static int parse_shard(TriPiGguf *g, int sidx, int parse_meta) {
 }
 
 static int build_hash_tables(TriPiGguf *g) {
-    /* KV hash table (1-based indices, 0 = empty) */
+    /* KV hash table (1-based indices, 0 = empty); reject duplicate KV keys */
     uint32_t ksz = next_pow2_u32(g->n_kvs * 2 + 16);
     g->kv_hash = (uint32_t *)calloc(ksz, sizeof(uint32_t));
     if (!g->kv_hash) return -1;
     g->kv_hash_mask = ksz - 1;
     for (uint64_t i = 0; i < g->n_kvs; i++) {
         uint32_t slot = (uint32_t)fnv1a_bytes(g->kvs[i].key, g->kvs[i].key_len) & g->kv_hash_mask;
-        while (g->kv_hash[slot] != 0) slot = (slot + 1) & g->kv_hash_mask;
+        while (g->kv_hash[slot] != 0) {
+            const TriPiGgufKv *prev = &g->kvs[g->kv_hash[slot] - 1];
+            if (prev->key_len == g->kvs[i].key_len &&
+                memcmp(prev->key, g->kvs[i].key, prev->key_len) == 0) {
+                fprintf(stderr, "tripi_gguf: duplicate KV key: %.*s\n",
+                        (int)prev->key_len, prev->key);
+                return -1;
+            }
+            slot = (slot + 1) & g->kv_hash_mask;
+        }
         g->kv_hash[slot] = (uint32_t)(i + 1);
     }
 
-    /* Tensor hash table */
+    /* Tensor hash table; reject duplicate tensor names */
     uint32_t tsz = next_pow2_u32(g->n_tensors * 2 + 16);
     g->t_hash = (uint32_t *)calloc(tsz, sizeof(uint32_t));
     if (!g->t_hash) return -1;
     g->t_hash_mask = tsz - 1;
     for (uint64_t i = 0; i < g->n_tensors; i++) {
         uint32_t slot = (uint32_t)fnv1a_bytes(g->tensors[i].name, g->tensors[i].name_len) & g->t_hash_mask;
-        while (g->t_hash[slot] != 0) slot = (slot + 1) & g->t_hash_mask;
+        while (g->t_hash[slot] != 0) {
+            const TriPiGgufTensor *prev = &g->tensors[g->t_hash[slot] - 1];
+            if (prev->name_len == g->tensors[i].name_len &&
+                memcmp(prev->name, g->tensors[i].name, prev->name_len) == 0) {
+                fprintf(stderr, "tripi_gguf: duplicate tensor name: %.*s\n",
+                        (int)prev->name_len, prev->name);
+                return -1;
+            }
+            slot = (slot + 1) & g->t_hash_mask;
+        }
         g->t_hash[slot] = (uint32_t)(i + 1);
     }
     return 0;
@@ -473,26 +550,38 @@ static int detect_split_pattern(const char *path, char *prefix_out, size_t prefi
 }
 
 static int open_and_mmap_shard(TriPiGgufShard *sh, const char *path) {
-    int fd = open(path, O_RDONLY);
+    /* Allow symlinks to regular model files (e.g. HF cache blobs, shared shards);
+     * O_NONBLOCK + fstat(S_ISREG) rejects FIFOs, devices, sockets, and dirs TOCTOU-free. */
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
         fprintf(stderr, "tripi_gguf: failed to open %s: %s\n", path, strerror(errno));
         return -1;
     }
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        (uint64_t)st.st_size > (uint64_t)SIZE_MAX) {
+        fprintf(stderr, "tripi_gguf: invalid or non-regular file %s\n", path);
         close(fd);
         return -1;
     }
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
     void *m = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
     if (m == MAP_FAILED) {
         fprintf(stderr, "tripi_gguf: mmap failed on %s: %s\n", path, strerror(errno));
         close(fd);
         return -1;
     }
+    char *pdup = strdup(path);
+    if (!pdup) {
+        munmap(m, (size_t)st.st_size);
+        close(fd);
+        return -1;
+    }
     sh->fd   = fd;
     sh->map  = (uint8_t *)m;
     sh->size = (uint64_t)st.st_size;
-    sh->path = strdup(path);
+    sh->path = pdup;
     return 0;
 }
 
@@ -500,8 +589,12 @@ TriPiGguf *tripi_gguf_open(const char *path) {
     if (!path || !path[0]) return NULL;
     TriPiGguf *g = (TriPiGguf *)calloc(1, sizeof(TriPiGguf));
     if (!g) return NULL;
-    g->base_path = strdup(path);
     for (int i = 0; i < TRIPI_GGUF_MAX_SHARDS; i++) g->shards[i].fd = -1;
+    g->base_path = strdup(path);
+    if (!g->base_path) {
+        free(g);
+        return NULL;
+    }
 
     char prefix[4096];
     int total_shards = 1;
@@ -509,10 +602,15 @@ TriPiGguf *tripi_gguf_open(const char *path) {
 
     for (int s = 0; s < total_shards; s++) {
         char spath[4200];
+        int sn;
         if (is_split) {
-            snprintf(spath, sizeof(spath), "%s-%05d-of-%05d.gguf", prefix, s + 1, total_shards);
+            sn = snprintf(spath, sizeof(spath), "%s-%05d-of-%05d.gguf", prefix, s + 1, total_shards);
         } else {
-            snprintf(spath, sizeof(spath), "%s", path);
+            sn = snprintf(spath, sizeof(spath), "%s", path);
+        }
+        if (sn < 0 || (size_t)sn >= sizeof(spath)) {
+            tripi_gguf_close(g);
+            return NULL;
         }
         if (open_and_mmap_shard(&g->shards[s], spath) != 0) {
             tripi_gguf_close(g);
@@ -743,8 +841,9 @@ const TriPiGgufTensor *tripi_gguf_find_tensor_fmt(const TriPiGguf *g, const char
     char buf[256];
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(buf, sizeof(buf), fmt, ap);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
+    if (n < 0 || (size_t)n >= sizeof(buf)) return NULL;
     return tripi_gguf_find_tensor(g, buf);
 }
 
@@ -773,15 +872,32 @@ static void decode_k_scales_one(const uint8_t *sc, uint8_t scales[8], uint8_t mi
 }
 
 int tripi_gguf_dequant_f32(const TriPiGgufTensor *t, float *out) {
-    if (!t || !t->ptr || !out) return -1;
+    if (!t || !t->ptr || !out || t->ndims == 0 || t->ndims > 4) return -1;
     uint64_t ne = 1;
-    for (uint32_t d = 0; d < t->ndims; d++) ne *= t->dims[d];
+    for (uint32_t d = 0; d < t->ndims; d++) {
+        if (t->dims[d] == 0 || __builtin_mul_overflow(ne, t->dims[d], &ne)) return -1;
+    }
+    uint32_t be = 0, bb = 0;
+    if (tripi_ggml_type_info(t->ggml_type, NULL, &be, &bb) != 0 || be == 0 || bb == 0) return -1;
+    if ((t->dims[0] % (uint64_t)be) != 0ULL || (ne % (uint64_t)be) != 0ULL) return -1;
+    uint64_t nblk = ne / (uint64_t)be;
+    uint64_t exp_bytes = 0;
+    if (__builtin_mul_overflow(nblk, (uint64_t)bb, &exp_bytes) ||
+        (t->nbytes != 0 && exp_bytes > t->nbytes)) {
+        return -1;
+    }
     const uint8_t *p = t->ptr;
 
     switch (t->ggml_type) {
-        case 0: /* F32 */
-            memcpy(out, p, (size_t)ne * sizeof(float));
+        case 0: { /* F32 */
+            size_t copy_bytes = 0;
+            if (ne > (uint64_t)SIZE_MAX ||
+                __builtin_mul_overflow((size_t)ne, sizeof(float), &copy_bytes)) {
+                return -1;
+            }
+            memcpy(out, p, copy_bytes);
             return 0;
+        }
         case 1: /* F16 */
             for (uint64_t i = 0; i < ne; i++) {
                 uint16_t h;
@@ -1024,19 +1140,26 @@ int tripi_gguf_base_block_count(const TriPiGguf *g, int *out_n_mtp) {
 
 float *tripi_gguf_alloc_f32(const TriPiGguf *g, const char *name, size_t *out_ne) {
     const TriPiGgufTensor *t = tripi_gguf_find_tensor(g, name);
-    if (!t) return NULL;
-    uint64_t ne = 1;
-    for (uint32_t d = 0; d < t->ndims; d++) ne *= t->dims[d];
+    if (!t || t->ndims == 0 || t->ndims > 4) return NULL;
+    uint64_t ne64 = 1;
+    for (uint32_t d = 0; d < t->ndims; d++) {
+        if (t->dims[d] == 0 || __builtin_mul_overflow(ne64, t->dims[d], &ne64)) return NULL;
+    }
+    if (ne64 > (uint64_t)SIZE_MAX) return NULL;
+    size_t ne = (size_t)ne64;
+    size_t bytes = 0;
+    if (__builtin_mul_overflow(ne, sizeof(float), &bytes)) return NULL;
+    size_t padded = 0;
+    if (__builtin_add_overflow(bytes, (size_t)63u, &padded)) return NULL;
+    size_t alloc_bytes = (padded / 64u) * 64u;
+    if (alloc_bytes == 0) alloc_bytes = 64u;
     void *ptr = NULL;
-    size_t bytes = (size_t)ne * sizeof(float);
-    size_t alloc_bytes = ((bytes + 63u) / 64u) * 64u;
-    if (alloc_bytes == 0) alloc_bytes = 64;
     if (posix_memalign(&ptr, 64, alloc_bytes) != 0) return NULL;
     if (tripi_gguf_dequant_f32(t, (float *)ptr) != 0) {
         free(ptr);
         return NULL;
     }
-    if (out_ne) *out_ne = (size_t)ne;
+    if (out_ne) *out_ne = ne;
     return (float *)ptr;
 }
 
@@ -1044,27 +1167,39 @@ float *tripi_gguf_alloc_f32_fmt(const TriPiGguf *g, size_t *out_ne, const char *
     char buf[256];
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(buf, sizeof(buf), fmt, ap);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
+    if (n < 0 || (size_t)n >= sizeof(buf)) return NULL;
     return tripi_gguf_alloc_f32(g, buf, out_ne);
 }
 
 float *tripi_gguf_alloc_f32_transpose(const TriPiGguf *g, const char *name, size_t *out_rows, size_t *out_cols) {
     const TriPiGgufTensor *t = tripi_gguf_find_tensor(g, name);
-    if (!t || t->ndims < 2) return NULL;
+    if (!t || t->ndims != 2) return NULL;
     /* In GGUF, dims[0] is fastest-varying (cols), dims[1] is rows (shape in C/NumPy is [dims[1], dims[0]]). */
+    if (t->dims[0] == 0 || t->dims[1] == 0 ||
+        t->dims[0] > (uint64_t)SIZE_MAX || t->dims[1] > (uint64_t)SIZE_MAX) {
+        return NULL;
+    }
     size_t cols = (size_t)t->dims[0];
     size_t rows = (size_t)t->dims[1];
-    size_t ne = rows * cols;
-    float *tmp = (float *)malloc(ne * sizeof(float));
+    size_t ne = 0;
+    if (__builtin_mul_overflow(rows, cols, &ne)) return NULL;
+    size_t raw_bytes = 0;
+    if (__builtin_mul_overflow(ne, sizeof(float), &raw_bytes)) return NULL;
+    size_t padded = 0;
+    if (__builtin_add_overflow(raw_bytes, (size_t)63u, &padded)) return NULL;
+    size_t alloc_bytes = (padded / 64u) * 64u;
+    if (alloc_bytes == 0) alloc_bytes = 64u;
+
+    float *tmp = (float *)malloc(raw_bytes);
     if (!tmp) return NULL;
     if (tripi_gguf_dequant_f32(t, tmp) != 0) {
         free(tmp);
         return NULL;
     }
     void *out = NULL;
-    size_t bytes = ((ne * sizeof(float) + 63u) / 64u) * 64u;
-    if (posix_memalign(&out, 64, bytes ? bytes : 64) != 0) {
+    if (posix_memalign(&out, 64, alloc_bytes) != 0) {
         free(tmp);
         return NULL;
     }

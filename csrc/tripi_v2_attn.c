@@ -6,6 +6,7 @@
 
 #include <float.h>
 #include <math.h>
+#include <pthread.h>
 #include <string.h>
 
 static inline void v2_attn_single_query(
@@ -341,6 +342,20 @@ float g_v2_fd_o[V2_FD_MAX_SPLITS * V2_FD_MAX_NH * V2_FD_MAX_HD] __attribute__((a
 float g_v2_fd_m[V2_FD_MAX_SPLITS * V2_FD_MAX_NH] __attribute__((aligned(64)));
 float g_v2_fd_l[V2_FD_MAX_SPLITS * V2_FD_MAX_NH] __attribute__((aligned(64)));
 
+/* Protects g_v2_fd_{o,m,l} across v2_parallel() + v2_fd_merge_heads() whenever splits > 1.
+ * Lock ordering: g_v2_fd_mu -> g_v2_dispatch_mu. Nested v2_parallel callers always see
+ * v2_pool_active_nt() == 1 -> splits == 1, so g_v2_fd_mu is never acquired while holding
+ * g_v2_dispatch_mu. */
+static pthread_mutex_t g_v2_fd_mu = PTHREAD_MUTEX_INITIALIZER;
+
+void v2_fd_lock(void) {
+    pthread_mutex_lock(&g_v2_fd_mu);
+}
+
+void v2_fd_unlock(void) {
+    pthread_mutex_unlock(&g_v2_fd_mu);
+}
+
 typedef struct {
     const V2AttnCtx *ac;
     int              G;
@@ -551,9 +566,13 @@ void v2_run_attn(V2AttnCtx *ac) {
         if (G >= 2 && (splits == 1 || gc.total_kv >= splits * 128)) {
             gc.G = G;
             gc.splits = splits;
-            if (v2_pool_active_nt() > 1) v2_parallel(v2_attn_m1_gqa_task, &gc);
+            if (splits > 1) v2_fd_lock();
+            if (nt > 1) v2_parallel(v2_attn_m1_gqa_task, &gc);
             else v2_attn_m1_gqa_task(0, 1, &gc);
-            if (splits > 1) v2_fd_merge_heads(ac->out_all, ac->NH, ac->HD, splits);
+            if (splits > 1) {
+                v2_fd_merge_heads(ac->out_all, ac->NH, ac->HD, splits);
+                v2_fd_unlock();
+            }
             return;
         }
     }
@@ -848,9 +867,13 @@ int v2_run_attn_m1_paged(
         if (G >= 2 && (splits == 1 || total_kv >= (uint32_t)(splits * 128))) {
             pc.G = G;
             pc.splits = splits;
+            if (splits > 1) v2_fd_lock();
             if (nt > 1) v2_parallel(v2_attn_m1_paged_gqa_task, &pc);
             else v2_attn_m1_paged_gqa_task(0, 1, &pc);
-            if (splits > 1) v2_fd_merge_heads(ac->out_all, ac->NH, ac->HD, splits);
+            if (splits > 1) {
+                v2_fd_merge_heads(ac->out_all, ac->NH, ac->HD, splits);
+                v2_fd_unlock();
+            }
             return 0;
         }
     }

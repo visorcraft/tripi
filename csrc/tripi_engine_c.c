@@ -51,16 +51,22 @@ void tripi_proc_mem_mib(double *out_rss_mib, double *out_hwm_mib) {
     if (out_hwm_mib) *out_hwm_mib = hwm;
 }
 
-void tripi_eng_keep_add(KeepList *kl, void *p) {
-    if (!p) return;
+static int eng_keep_add_checked(KeepList *kl, void *p) {
+    if (!kl || !p) return -1;
     if (kl->len >= kl->cap) {
-        size_t ncap = kl->cap ? kl->cap * 2 : 128;
+        size_t ncap = kl->cap ? kl->cap * 2u : 128u;
+        if (ncap <= kl->cap || ncap > SIZE_MAX / sizeof(void *)) return -1;
         void **np = (void **)realloc(kl->ptrs, ncap * sizeof(void *));
-        if (!np) return;
+        if (!np) return -1;
         kl->ptrs = np;
         kl->cap = ncap;
     }
     kl->ptrs[kl->len++] = p;
+    return 0;
+}
+
+void tripi_eng_keep_add(KeepList *kl, void *p) {
+    (void)eng_keep_add_checked(kl, p);
 }
 
 void tripi_eng_keep_free_all(KeepList *kl) {
@@ -71,10 +77,13 @@ void tripi_eng_keep_free_all(KeepList *kl) {
 }
 
 const char *tripi_eng_keep_strdup(KeepList *kl, const char *s) {
-    if (!s || !s[0]) return NULL;
+    if (!kl || !s || !s[0]) return NULL;
     char *copy = strdup(s);
     if (!copy) return NULL;
-    tripi_eng_keep_add(kl, copy);
+    if (eng_keep_add_checked(kl, copy) != 0) {
+        free(copy);
+        return NULL;
+    }
     return copy;
 }
 
@@ -3610,6 +3619,7 @@ int32_t tripi_eng_run_moe_head(TriPiEngine *eng, const float *x_raw, const float
 }
 
 void tripi_eng_run_moe_head_batch(TriPiEngine *eng, const float *h_all, int m_ver, int32_t *out_ids) {
+    if (!eng || !h_all || !out_ids || m_ver <= 0) return;
     if (eng_gpu_head_enabled_for(eng, TRIPI_PHASE_DECODE) && m_ver >= 1 && m_ver <= 8) {
         bool tracked_job = false;
         if (eng->dev_lease.active && (eng->dev_lease.domains & TRIPI_LEASE_DEV_GPU_HEAD) != 0u &&
@@ -3654,8 +3664,14 @@ void tripi_eng_run_moe_head_batch(TriPiEngine *eng, const float *h_all, int m_ve
         }
     }
 moe_batch_cpu_full:;
-    float cvals[17];
-    tripi_v2_moe_head_batch_slice(h_all, m_ver, 0, eng->info.vocab, cvals, out_ids);
+    const int H = eng->info.H;
+    int done = 0;
+    while (done < m_ver) {
+        int cur = (m_ver - done > 16) ? 16 : (m_ver - done);
+        float cvals[16];
+        tripi_v2_moe_head_batch_slice(h_all + (size_t)done * (size_t)H, cur, 0, eng->info.vocab, cvals, out_ids + done);
+        done += cur;
+    }
 }
 
 

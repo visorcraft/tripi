@@ -3,15 +3,15 @@
 #ifndef TRIPI_GPU_V4_INC
 #define TRIPI_GPU_V4_INC
 
-static uint32_t v4_gpu_find_mem_type(VkPhysicalDevice phys, uint32_t type_bits, VkMemoryPropertyFlags req) {
+static int v4_gpu_find_mem_type(VkPhysicalDevice phys, uint32_t type_bits, VkMemoryPropertyFlags req) {
     VkPhysicalDeviceMemoryProperties mp;
     vkGetPhysicalDeviceMemoryProperties(phys, &mp);
     for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
         if ((type_bits & (1u << i)) && ((mp.memoryTypes[i].propertyFlags & req) == req)) {
-            return i;
+            return (int)i;
         }
     }
-    return 0;
+    return -1;
 }
 
 static TriPiVkStatus v4_mk_vbuf(size_t sz, VBuf *out, TriPiVkError *err) {
@@ -36,14 +36,24 @@ static TriPiVkStatus v4_mk_vbuf(size_t sz, VBuf *out, TriPiVkError *err) {
     }
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(S.dev, b.buf, &req);
-    uint32_t mt = v4_gpu_find_mem_type(
+    int mt = v4_gpu_find_mem_type(
         S.phys, req.memoryTypeBits,
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
     );
+    if (mt < 0) {
+        cix_vk_log(TRIPI_VK_ERR_OOM, VK_ERROR_FEATURE_NOT_PRESENT, "v4_mk_vbuf:v4_gpu_find_mem_type", __LINE__);
+        free_vbuf(&b);
+        if (err) {
+            err->code = TRIPI_VK_ERR_OOM;
+            err->vk_result = (int32_t)VK_ERROR_FEATURE_NOT_PRESENT;
+            snprintf(err->msg, sizeof(err->msg), "no HOST_VISIBLE|HOST_COHERENT memory type (bits=0x%x)", req.memoryTypeBits);
+        }
+        return TRIPI_VK_ERR_OOM;
+    }
     VkMemoryAllocateInfo ai = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .allocationSize = req.size,
-        .memoryTypeIndex = mt,
+        .memoryTypeIndex = (uint32_t)mt,
     };
     vr = vkAllocateMemory(S.dev, &ai, NULL, &b.mem);
     if (vr != VK_SUCCESS) {
@@ -71,17 +81,23 @@ static TriPiVkStatus v4_mk_vbuf(size_t sz, VBuf *out, TriPiVkError *err) {
 }
 
 static void v4_free_vbuf(VBuf *b) {
-    if (!b || !b->mem) return;
-    vkUnmapMemory(S.dev, b->mem);
-    vkDestroyBuffer(S.dev, b->buf, NULL);
-    vkFreeMemory(S.dev, b->mem, NULL);
+    if (!b || (!b->mem && !b->buf)) return;
+    if (S.dev) {
+        if (b->mem && b->map) vkUnmapMemory(S.dev, b->mem);
+        if (b->buf) vkDestroyBuffer(S.dev, b->buf, NULL);
+        if (b->mem) vkFreeMemory(S.dev, b->mem, NULL);
+    }
     memset(b, 0, sizeof(*b));
 }
 
 static void v4_free_vpipe(VPipe *p) {
     if (!p) return;
     if (S.dev) {
-        if (p->ds && S.dpool) vkFreeDescriptorSets(S.dev, S.dpool, 1, &p->ds);
+        if (p->ds && S.dpool) {
+            pthread_mutex_lock(&g_vk_q_mu);
+            vkFreeDescriptorSets(S.dev, S.dpool, 1, &p->ds);
+            pthread_mutex_unlock(&g_vk_q_mu);
+        }
         if (p->pipe) vkDestroyPipeline(S.dev, p->pipe, NULL);
         if (p->sm)   vkDestroyShaderModule(S.dev, p->sm, NULL);
         if (p->pl)   vkDestroyPipelineLayout(S.dev, p->pl, NULL);
@@ -214,9 +230,18 @@ typedef struct {
 } GAttnMergePC;
 
 void tripi_gpu_attn_free(void) {
+    if (__atomic_load_n(&G_ATTN.faulted, __ATOMIC_ACQUIRE)) {
+        G_ATTN.ready = 0;
+        return;
+    }
     if (S.vk_ready && S.dev) {
+        pthread_mutex_lock(&g_vk_q_mu);
         if (G_ATTN.ready) vkDeviceWaitIdle(S.dev);
-        if (G_ATTN.cb && S.pool) vkFreeCommandBuffers(S.dev, S.pool, 1, &G_ATTN.cb);
+        if (G_ATTN.cb && S.pool) {
+            vkFreeCommandBuffers(S.dev, S.pool, 1, &G_ATTN.cb);
+            G_ATTN.cb = VK_NULL_HANDLE;
+        }
+        pthread_mutex_unlock(&g_vk_q_mu);
         if (G_ATTN.fence) vkDestroyFence(S.dev, G_ATTN.fence, NULL);
         v4_free_vpipe(&G_ATTN.p_part);
         v4_free_vpipe(&G_ATTN.p_merge);
@@ -240,6 +265,8 @@ int tripi_gpu_attn_init(
     if (!spv_dir || NH == 0 || NKV == 0 || (NH % NKV) != 0 || !(HD == 64u || HD == 128u || HD == 256u)) return -1;
     if (kv_fmt > 1u || max_ctx == 0 || max_M == 0) return -1;
     if (tile_len == 0) tile_len = 256;
+    if (__atomic_load_n(&G_ATTN.faulted, __ATOMIC_ACQUIRE) ||
+        (__atomic_load_n(&g_cix_fault_mask, __ATOMIC_ACQUIRE) != 0u)) return -4;
     if (ensure_vk_init() != 0) return -2;
 
     TriPiGpuCaps caps;
@@ -316,7 +343,9 @@ int tripi_gpu_attn_init(
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = S.pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1,
     };
+    pthread_mutex_lock(&g_vk_q_mu);
     VkResult vr = vkAllocateCommandBuffers(S.dev, &cbai, &G_ATTN.cb);
+    pthread_mutex_unlock(&g_vk_q_mu);
     if (vr != VK_SUCCESS) {
         cix_vk_log(TRIPI_VK_ERR_VK_CALL, vr, "vkAllocateCommandBuffers(attn)", __LINE__);
         tripi_gpu_attn_free();
@@ -386,7 +415,9 @@ int tripi_gpu_attn_run(
     uint32_t first_head, uint32_t head_count,
     float scale, float *out_all, double *out_ms
 ) {
-    if (!G_ATTN.ready || G_ATTN.faulted || !q_all || !out_all || M == 0 || M > G_ATTN.max_M) return -1;
+    if (!G_ATTN.ready || __atomic_load_n(&G_ATTN.faulted, __ATOMIC_ACQUIRE) ||
+        (__atomic_load_n(&g_cix_fault_mask, __ATOMIC_ACQUIRE) != 0u) ||
+        !q_all || !out_all || M == 0 || M > G_ATTN.max_M) return -1;
     if (first_head + head_count > G_ATTN.NH || pos0 + M > G_ATTN.max_ctx) return -1;
     const uint32_t qpos_max = pos0 + M - 1u;
     const uint32_t n_tiles = (qpos_max + 1u + G_ATTN.tile_len - 1u) / G_ATTN.tile_len;
@@ -397,9 +428,12 @@ int tripi_gpu_attn_run(
     memcpy(G_ATTN.b_q.map, q_all, q_bytes);
 
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    pthread_mutex_lock(&g_vk_q_mu);
     if (vkResetCommandBuffer(G_ATTN.cb, 0) != VK_SUCCESS ||
         vkBeginCommandBuffer(G_ATTN.cb, &bi) != VK_SUCCESS) {
-        G_ATTN.faulted = 1;
+        pthread_mutex_unlock(&g_vk_q_mu);
+        __atomic_store_n(&G_ATTN.faulted, 1, __ATOMIC_RELEASE);
+        cix_record_gpu_fault(CIX_DEV_GPU_ALL_BITS, CIX_FAULT_GPU_SHARED_TO, "vkBeginCommandBuffer(attn) error");
         return -2;
     }
 
@@ -424,11 +458,18 @@ int tripi_gpu_attn_run(
     vkCmdDispatch(G_ATTN.cb, head_count, M, 1);
 
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &G_ATTN.cb };
-    if (vkEndCommandBuffer(G_ATTN.cb) != VK_SUCCESS ||
-        vkResetFences(S.dev, 1, &G_ATTN.fence) != VK_SUCCESS ||
-        vkQueueSubmit(S.q, 1, &si, G_ATTN.fence) != VK_SUCCESS ||
-        vkWaitForFences(S.dev, 1, &G_ATTN.fence, VK_TRUE, 5000000000ULL) != VK_SUCCESS) {
-        G_ATTN.faulted = 1;
+    int sub_fail = (vkEndCommandBuffer(G_ATTN.cb) != VK_SUCCESS ||
+                    vkResetFences(S.dev, 1, &G_ATTN.fence) != VK_SUCCESS ||
+                    vkQueueSubmit(S.q, 1, &si, G_ATTN.fence) != VK_SUCCESS);
+    pthread_mutex_unlock(&g_vk_q_mu);
+    if (sub_fail) {
+        __atomic_store_n(&G_ATTN.faulted, 1, __ATOMIC_RELEASE);
+        cix_record_gpu_fault(CIX_DEV_GPU_ALL_BITS, CIX_FAULT_GPU_SHARED_TO, "vkQueueSubmit(attn) error");
+        return -2;
+    }
+    if (vkWaitForFences(S.dev, 1, &G_ATTN.fence, VK_TRUE, 5000000000ULL) != VK_SUCCESS) {
+        __atomic_store_n(&G_ATTN.faulted, 1, __ATOMIC_RELEASE);
+        cix_record_gpu_fault(CIX_DEV_GPU_ALL_BITS, CIX_FAULT_GPU_SHARED_TO, "vkWaitForFences(attn) timeout/error");
         return -2;
     }
 
@@ -517,9 +558,18 @@ static void v4_repack_q8_coalesced_f16_to_f32s(
 }
 
 void tripi_gpu_shared_free(void) {
+    if (__atomic_load_n(&G_SH.faulted, __ATOMIC_ACQUIRE)) {
+        G_SH.ready = 0;
+        return;
+    }
     if (S.vk_ready && S.dev) {
+        pthread_mutex_lock(&g_vk_q_mu);
         if (G_SH.ready) vkDeviceWaitIdle(S.dev);
-        if (G_SH.cb && S.pool) vkFreeCommandBuffers(S.dev, S.pool, 1, &G_SH.cb);
+        if (G_SH.cb && S.pool) {
+            vkFreeCommandBuffers(S.dev, S.pool, 1, &G_SH.cb);
+            G_SH.cb = VK_NULL_HANDLE;
+        }
+        pthread_mutex_unlock(&g_vk_q_mu);
         if (G_SH.fence) vkDestroyFence(S.dev, G_SH.fence, NULL);
         v4_free_vpipe(&G_SH.p_gu);
         v4_free_vpipe(&G_SH.p_sw);
@@ -544,6 +594,8 @@ static int v4_gpu_shared_init_impl(
 ) {
     if (!spv_dir || H == 0 || FF == 0 || (H % 32u) != 0 || (FF % 32u) != 0 || max_M == 0) return -1;
     if (!wg_q || !wg_s || !wu_q || !wu_s || !wd_q || !wd_s) return -1;
+    if (__atomic_load_n(&G_SH.faulted, __ATOMIC_ACQUIRE) ||
+        (__atomic_load_n(&g_cix_fault_mask, __ATOMIC_ACQUIRE) != 0u)) return -4;
     if (ensure_vk_init() != 0) return -2;
 
     TriPiGpuCaps caps;
@@ -607,7 +659,9 @@ static int v4_gpu_shared_init_impl(
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = S.pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1,
     };
+    pthread_mutex_lock(&g_vk_q_mu);
     VkResult vr = vkAllocateCommandBuffers(S.dev, &cbai, &G_SH.cb);
+    pthread_mutex_unlock(&g_vk_q_mu);
     if (vr != VK_SUCCESS) {
         cix_vk_log(TRIPI_VK_ERR_VK_CALL, vr, "vkAllocateCommandBuffers(shared)", __LINE__);
         tripi_gpu_shared_free();
@@ -647,6 +701,8 @@ int tripi_gpu_shared_run(
     float *out_y, double *out_ms
 ) {
     if (!G_SH.ready || !x_in || !out_y || M == 0 || M > G_SH.max_M) return -1;
+    if (__atomic_load_n(&G_SH.faulted, __ATOMIC_ACQUIRE) ||
+        (__atomic_load_n(&g_cix_fault_mask, __ATOMIC_ACQUIRE) != 0u)) return -2;
     double t0 = now_s() * 1e3;
     const uint32_t H = G_SH.H, FF = G_SH.FF, nb_H = H / 32u;
 
@@ -671,11 +727,13 @@ int tripi_gpu_shared_run(
     }
     if (row_scale_opt) memcpy(G_SH.b_rscale.map, row_scale_opt, (size_t)M * sizeof(float));
 
-    if (G_SH.faulted) return -2;
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    pthread_mutex_lock(&g_vk_q_mu);
     if (vkResetCommandBuffer(G_SH.cb, 0) != VK_SUCCESS ||
         vkBeginCommandBuffer(G_SH.cb, &bi) != VK_SUCCESS) {
-        G_SH.faulted = 1;
+        pthread_mutex_unlock(&g_vk_q_mu);
+        __atomic_store_n(&G_SH.faulted, 1, __ATOMIC_RELEASE);
+        cix_record_gpu_fault(CIX_DEV_GPU_ALL_BITS, CIX_FAULT_GPU_SHARED_TO, "vkBeginCommandBuffer(shared) error");
         return -2;
     }
 
@@ -710,11 +768,18 @@ int tripi_gpu_shared_run(
     vkCmdDispatch(G_SH.cb, (H + 15u) / 16u, (M + 7u) / 8u, 1);
 
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &G_SH.cb };
-    if (vkEndCommandBuffer(G_SH.cb) != VK_SUCCESS ||
-        vkResetFences(S.dev, 1, &G_SH.fence) != VK_SUCCESS ||
-        vkQueueSubmit(S.q, 1, &si, G_SH.fence) != VK_SUCCESS ||
-        vkWaitForFences(S.dev, 1, &G_SH.fence, VK_TRUE, 5000000000ULL) != VK_SUCCESS) {
-        G_SH.faulted = 1;
+    int sub_fail = (vkEndCommandBuffer(G_SH.cb) != VK_SUCCESS ||
+                    vkResetFences(S.dev, 1, &G_SH.fence) != VK_SUCCESS ||
+                    vkQueueSubmit(S.q, 1, &si, G_SH.fence) != VK_SUCCESS);
+    pthread_mutex_unlock(&g_vk_q_mu);
+    if (sub_fail) {
+        __atomic_store_n(&G_SH.faulted, 1, __ATOMIC_RELEASE);
+        cix_record_gpu_fault(CIX_DEV_GPU_ALL_BITS, CIX_FAULT_GPU_SHARED_TO, "vkQueueSubmit(shared) error");
+        return -2;
+    }
+    if (vkWaitForFences(S.dev, 1, &G_SH.fence, VK_TRUE, 5000000000ULL) != VK_SUCCESS) {
+        __atomic_store_n(&G_SH.faulted, 1, __ATOMIC_RELEASE);
+        cix_record_gpu_fault(CIX_DEV_GPU_ALL_BITS, CIX_FAULT_GPU_SHARED_TO, "vkWaitForFences(shared) timeout/error");
         return -2;
     }
 
@@ -831,7 +896,9 @@ static TriPiVkStatus v4_mk_vpipe_only(const char *spv_path, int n_bind, uint32_t
 static void v4_gpu_shared_bank_destroy_locked(void) {
     if (S.vk_ready) {
         if (G_SHB.cb && S.pool) {
+            pthread_mutex_lock(&g_vk_q_mu);
             vkFreeCommandBuffers(S.dev, S.pool, 1, &G_SHB.cb);
+            pthread_mutex_unlock(&g_vk_q_mu);
             G_SHB.cb = VK_NULL_HANDLE;
         }
         if (G_SHB.fence) {
@@ -873,6 +940,8 @@ static void v4_gpu_shared_bank_free_locked(void) {
                 G_SHB.faulted = 1;
                 G_SHB.ready = 0;
                 G_SHB.owner_token = 0;
+                cix_record_gpu_fault(CIX_DEV_GPU_ALL_BITS, CIX_FAULT_GPU_SHARED_TO,
+                                     "vkWaitForFences(shb_free) timeout/error");
                 return;
             }
             G_SHB.in_flight = 0;
@@ -882,7 +951,9 @@ static void v4_gpu_shared_bank_free_locked(void) {
             G_SHB.owner_token = 0;
             return;
         }
+        pthread_mutex_lock(&g_vk_q_mu);
         vkDeviceWaitIdle(S.dev);
+        pthread_mutex_unlock(&g_vk_q_mu);
     }
     v4_gpu_shared_bank_destroy_locked();
 }
@@ -1132,7 +1203,10 @@ static int v4_gpu_shared_bank_init_impl(
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = S.pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1,
     };
-    if (vkAllocateCommandBuffers(S.dev, &cbai, &G_SHB.cb) != VK_SUCCESS) {
+    pthread_mutex_lock(&g_vk_q_mu);
+    VkResult cbvr = vkAllocateCommandBuffers(S.dev, &cbai, &G_SHB.cb);
+    pthread_mutex_unlock(&g_vk_q_mu);
+    if (cbvr != VK_SUCCESS) {
         goto init_fail;
     }
     VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
@@ -1180,8 +1254,12 @@ static int v4_gpu_shared_bank_set_layer_impl(
     const float *gate_inp_opt,
     int scales_are_f32
 ) {
-    if (!G_SHB.ready || layer >= G_SHB.n_layers) return -1;
     if (!wg_q || !wg_s || !wu_q || !wu_s || !wd_q || !wd_s) return -1;
+    pthread_mutex_lock(&g_shb_mu);
+    if (!G_SHB.ready || G_SHB.faulted || layer >= G_SHB.n_layers) {
+        pthread_mutex_unlock(&g_shb_mu);
+        return -1;
+    }
     const uint32_t H = G_SHB.H, FF = G_SHB.FF;
     int8_t *dgq = (int8_t *)((uint8_t *)G_SHB.b_wgq.map + layer * G_SHB.str_wq_gu);
     float  *dgs = (float  *)((uint8_t *)G_SHB.b_wgs.map + layer * G_SHB.str_ws_gu);
@@ -1202,10 +1280,14 @@ static int v4_gpu_shared_bank_set_layer_impl(
     G_SHB.gate_inp[layer] = NULL;
     if (gate_inp_opt) {
         G_SHB.gate_inp[layer] = (float *)malloc((size_t)H * sizeof(float));
-        if (!G_SHB.gate_inp[layer]) return -2;
+        if (!G_SHB.gate_inp[layer]) {
+            pthread_mutex_unlock(&g_shb_mu);
+            return -2;
+        }
         memcpy(G_SHB.gate_inp[layer], gate_inp_opt, (size_t)H * sizeof(float));
     }
     G_SHB.layer_set[layer] = 1;
+    pthread_mutex_unlock(&g_shb_mu);
     return 0;
 }
 
@@ -1230,8 +1312,14 @@ int tripi_gpu_shared_bank_set_layer_f32s(
 }
 
 int tripi_gpu_shared_bank_submit(int layer, const float *h_in, int M_in) {
-    if (!G_SHB.ready || G_SHB.faulted || G_SHB.in_flight || !h_in || layer < 0 || (uint32_t)layer >= G_SHB.n_layers) return -1;
-    if (!G_SHB.layer_set[layer] || M_in <= 0 || (uint32_t)M_in > G_SHB.max_M) return -1;
+    if (!h_in || layer < 0 || M_in <= 0) return -1;
+    pthread_mutex_lock(&g_shb_mu);
+    if (!G_SHB.ready || G_SHB.faulted || G_SHB.in_flight ||
+        (__atomic_load_n(&g_cix_fault_mask, __ATOMIC_ACQUIRE) != 0u) ||
+        (uint32_t)layer >= G_SHB.n_layers || !G_SHB.layer_set[layer] || (uint32_t)M_in > G_SHB.max_M) {
+        pthread_mutex_unlock(&g_shb_mu);
+        return -1;
+    }
 
     const uint32_t M = (uint32_t)M_in, H = G_SHB.H, FF = G_SHB.FF, nb_H = H / 32u;
     int8_t *xq = (int8_t *)G_SHB.b_xq.map;
@@ -1278,9 +1366,13 @@ int tripi_gpu_shared_bank_submit(int layer, const float *h_in, int M_in) {
     }
 
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    pthread_mutex_lock(&g_vk_q_mu);
     if (vkResetCommandBuffer(G_SHB.cb, 0) != VK_SUCCESS ||
         vkBeginCommandBuffer(G_SHB.cb, &bi) != VK_SUCCESS) {
+        pthread_mutex_unlock(&g_vk_q_mu);
         G_SHB.faulted = 1;
+        pthread_mutex_unlock(&g_shb_mu);
+        cix_record_gpu_fault(CIX_DEV_GPU_ALL_BITS, CIX_FAULT_GPU_SHARED_TO, "vkBeginCommandBuffer(shb) error");
         return -2;
     }
 
@@ -1329,22 +1421,34 @@ int tripi_gpu_shared_bank_submit(int layer, const float *h_in, int M_in) {
                          0, 0, NULL, 1, &bmb_host, 0, NULL);
 
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &G_SHB.cb };
-    if (vkEndCommandBuffer(G_SHB.cb) != VK_SUCCESS ||
-        vkResetFences(S.dev, 1, &G_SHB.fence) != VK_SUCCESS ||
-        vkQueueSubmit(S.q, 1, &si, G_SHB.fence) != VK_SUCCESS) {
+    int sub_fail = (vkEndCommandBuffer(G_SHB.cb) != VK_SUCCESS ||
+                    vkResetFences(S.dev, 1, &G_SHB.fence) != VK_SUCCESS ||
+                    vkQueueSubmit(S.q, 1, &si, G_SHB.fence) != VK_SUCCESS);
+    pthread_mutex_unlock(&g_vk_q_mu);
+    if (sub_fail) {
         G_SHB.faulted = 1;
+        pthread_mutex_unlock(&g_shb_mu);
+        cix_record_gpu_fault(CIX_DEV_GPU_ALL_BITS, CIX_FAULT_GPU_SHARED_TO, "vkQueueSubmit(shb) error");
         return -2;
     }
     G_SHB.in_flight = 1;
+    pthread_mutex_unlock(&g_shb_mu);
     return 0;
 }
 
 int tripi_gpu_shared_bank_wait_add(int M_in, float *out_accum) {
-    if (!G_SHB.ready || G_SHB.faulted || !G_SHB.in_flight || !out_accum || M_in <= 0 || (uint32_t)M_in > G_SHB.max_M) return -1;
+    if (!out_accum || M_in <= 0) return -1;
+    pthread_mutex_lock(&g_shb_mu);
+    if (!G_SHB.ready || G_SHB.faulted || !G_SHB.in_flight || (uint32_t)M_in > G_SHB.max_M) {
+        pthread_mutex_unlock(&g_shb_mu);
+        return -1;
+    }
     VkResult wr = vkWaitForFences(S.dev, 1, &G_SHB.fence, VK_TRUE, 5000000000ULL);
     if (wr != VK_SUCCESS) {
         /* Do NOT clear in_flight on fence error/timeout; quarantine so buffers are never reused/freed */
         G_SHB.faulted = 1;
+        pthread_mutex_unlock(&g_shb_mu);
+        cix_record_gpu_fault(CIX_DEV_GPU_ALL_BITS, CIX_FAULT_GPU_SHARED_TO, "vkWaitForFences(shb) timeout/error");
         return -2;
     }
     G_SHB.in_flight = 0;
@@ -1357,6 +1461,7 @@ int tripi_gpu_shared_bank_wait_add(int M_in, float *out_accum) {
         vst1q_f32(out_accum + i + 4u, vaddq_f32(vld1q_f32(out_accum + i + 4u), vld1q_f32(src + i + 4u)));
     }
     for (; i < total; i++) out_accum[i] += src[i];
+    pthread_mutex_unlock(&g_shb_mu);
     return 0;
 }
 
@@ -1382,14 +1487,19 @@ typedef struct {
 } GAnimaAttnPC;
 
 void tripi_gpu_anima_attn_free(void) {
-    if (G_ANIMA_ATTN.faulted || G_ANIMA_ATTN.in_flight) {
+    if (__atomic_load_n(&G_ANIMA_ATTN.faulted, __ATOMIC_ACQUIRE) || G_ANIMA_ATTN.in_flight) {
         /* Quarantine permanently if a fence/submit faulted so in-flight GPU buffers are never freed. */
         G_ANIMA_ATTN.ready = 0;
         return;
     }
     if (S.vk_ready && S.dev) {
+        pthread_mutex_lock(&g_vk_q_mu);
         if (G_ANIMA_ATTN.ready) vkDeviceWaitIdle(S.dev);
-        if (G_ANIMA_ATTN.cb && S.pool) vkFreeCommandBuffers(S.dev, S.pool, 1, &G_ANIMA_ATTN.cb);
+        if (G_ANIMA_ATTN.cb && S.pool) {
+            vkFreeCommandBuffers(S.dev, S.pool, 1, &G_ANIMA_ATTN.cb);
+            G_ANIMA_ATTN.cb = VK_NULL_HANDLE;
+        }
+        pthread_mutex_unlock(&g_vk_q_mu);
         if (G_ANIMA_ATTN.fence) vkDestroyFence(S.dev, G_ANIMA_ATTN.fence, NULL);
         v4_free_vpipe(&G_ANIMA_ATTN.p_attn);
         v4_free_vbuf(&G_ANIMA_ATTN.b_q);
@@ -1402,6 +1512,8 @@ void tripi_gpu_anima_attn_free(void) {
 
 int tripi_gpu_anima_attn_init(const char *spv_dir, uint32_t NH, uint32_t HD, uint32_t max_M) {
     if (!spv_dir || NH == 0 || HD != 128u || max_M == 0) return -1;
+    if (__atomic_load_n(&G_ANIMA_ATTN.faulted, __ATOMIC_ACQUIRE) ||
+        (__atomic_load_n(&g_cix_fault_mask, __ATOMIC_ACQUIRE) != 0u)) return -4;
     if (ensure_vk_init() != 0) return -2;
 
     TriPiGpuCaps caps;
@@ -1441,7 +1553,9 @@ int tripi_gpu_anima_attn_init(const char *spv_dir, uint32_t NH, uint32_t HD, uin
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = S.pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1,
     };
+    pthread_mutex_lock(&g_vk_q_mu);
     VkResult vr = vkAllocateCommandBuffers(S.dev, &cbai, &G_ANIMA_ATTN.cb);
+    pthread_mutex_unlock(&g_vk_q_mu);
     if (vr != VK_SUCCESS) {
         cix_vk_log(TRIPI_VK_ERR_VK_CALL, vr, "vkAllocateCommandBuffers(anima_attn)", __LINE__);
         tripi_gpu_anima_attn_free();
@@ -1462,7 +1576,9 @@ int tripi_gpu_anima_attn_submit(
     const float *q_f32, const float *k_f32, const float *v_f32,
     uint32_t M, uint32_t first_head, uint32_t head_count, float scale
 ) {
-    if (!G_ANIMA_ATTN.ready || G_ANIMA_ATTN.faulted || G_ANIMA_ATTN.in_flight ||
+    if (!G_ANIMA_ATTN.ready || __atomic_load_n(&G_ANIMA_ATTN.faulted, __ATOMIC_ACQUIRE) ||
+        (__atomic_load_n(&g_cix_fault_mask, __ATOMIC_ACQUIRE) != 0u) ||
+        G_ANIMA_ATTN.in_flight ||
         !q_f32 || !k_f32 || !v_f32 ||
         M == 0 || M > G_ANIMA_ATTN.max_M || head_count == 0 ||
         first_head + head_count > G_ANIMA_ATTN.NH) return -1;
@@ -1496,9 +1612,12 @@ int tripi_gpu_anima_attn_submit(
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
+    pthread_mutex_lock(&g_vk_q_mu);
     if (vkResetCommandBuffer(G_ANIMA_ATTN.cb, 0) != VK_SUCCESS ||
         vkBeginCommandBuffer(G_ANIMA_ATTN.cb, &bi) != VK_SUCCESS) {
-        G_ANIMA_ATTN.faulted = 1;
+        pthread_mutex_unlock(&g_vk_q_mu);
+        __atomic_store_n(&G_ANIMA_ATTN.faulted, 1, __ATOMIC_RELEASE);
+        cix_record_gpu_fault(CIX_DEV_GPU_ALL_BITS, CIX_FAULT_GPU_SHARED_TO, "vkBeginCommandBuffer(anima_attn) error");
         return -2;
     }
     GAnimaAttnPC pc = { NH, HD, M, scale_log2e, 0u, first_head };
@@ -1512,10 +1631,13 @@ int tripi_gpu_anima_attn_submit(
         .commandBufferCount = 1,
         .pCommandBuffers = &G_ANIMA_ATTN.cb,
     };
-    if (vkEndCommandBuffer(G_ANIMA_ATTN.cb) != VK_SUCCESS ||
-        vkResetFences(S.dev, 1, &G_ANIMA_ATTN.fence) != VK_SUCCESS ||
-        vkQueueSubmit(S.q, 1, &si, G_ANIMA_ATTN.fence) != VK_SUCCESS) {
-        G_ANIMA_ATTN.faulted = 1;
+    int sub_fail = (vkEndCommandBuffer(G_ANIMA_ATTN.cb) != VK_SUCCESS ||
+                    vkResetFences(S.dev, 1, &G_ANIMA_ATTN.fence) != VK_SUCCESS ||
+                    vkQueueSubmit(S.q, 1, &si, G_ANIMA_ATTN.fence) != VK_SUCCESS);
+    pthread_mutex_unlock(&g_vk_q_mu);
+    if (sub_fail) {
+        __atomic_store_n(&G_ANIMA_ATTN.faulted, 1, __ATOMIC_RELEASE);
+        cix_record_gpu_fault(CIX_DEV_GPU_ALL_BITS, CIX_FAULT_GPU_SHARED_TO, "vkQueueSubmit(anima_attn) error");
         return -2;
     }
     G_ANIMA_ATTN.in_flight = 1;
@@ -1525,10 +1647,12 @@ int tripi_gpu_anima_attn_submit(
 int tripi_gpu_anima_attn_wait(
     float *out_f32, uint32_t M, uint32_t first_head, uint32_t head_count
 ) {
-    if (!G_ANIMA_ATTN.ready || G_ANIMA_ATTN.faulted || !G_ANIMA_ATTN.in_flight || !out_f32) return -1;
+    if (!G_ANIMA_ATTN.ready || __atomic_load_n(&G_ANIMA_ATTN.faulted, __ATOMIC_ACQUIRE) ||
+        !G_ANIMA_ATTN.in_flight || !out_f32) return -1;
     VkResult wr = vkWaitForFences(S.dev, 1, &G_ANIMA_ATTN.fence, VK_TRUE, 5000000000ULL);
     if (wr != VK_SUCCESS) {
-        G_ANIMA_ATTN.faulted = 1;
+        __atomic_store_n(&G_ANIMA_ATTN.faulted, 1, __ATOMIC_RELEASE);
+        cix_record_gpu_fault(CIX_DEV_GPU_ALL_BITS, CIX_FAULT_GPU_SHARED_TO, "vkWaitForFences(anima_attn) timeout/error");
         return -2;
     }
     G_ANIMA_ATTN.in_flight = 0;

@@ -31,6 +31,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -102,6 +103,10 @@
 #include <math.h>
 
 extern const TriPiJson *tripi_ollama_current_request_json(void);
+
+static TriPiJson *server_json_parse_strict(const char *src, size_t len) {
+    return tripi_json_parse_ex(src, len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
+}
 
 static TriPiHttpTransport server_http_tp(TriPiServerLifecycle *lc, size_t max_body_bytes, const char *api_key) {
     TriPiHttpTransport tp;
@@ -208,7 +213,6 @@ typedef struct {
     /* Global server-level services (NEVER hold pointers into unloaded models!) */
     TriPiRecallStore       *recall;
     TriPiToolArchive       *archive;
-    char                    api_key[256];
     int                     recall_top_k;
     bool                    recall_auto;
     double                  recall_min_score;
@@ -234,6 +238,7 @@ typedef struct {
     TriPiMkkvRouteMode      mkkv_route_mode;
 
     TriPiHttpRouter         router;
+    TriPiHttpConnPool      *conn_pool;
     TriPiOllamaContext      ollama_ctx;
     TriPiServerAdminContext admin_ctx;
     TriPiServerLifecycle    lifecycle;
@@ -419,20 +424,23 @@ static void server_http_authz_cb(TriPiHttpConn *conn,
     rctx->has_principal = true;
 
     if (decision->action == TRIPI_HTTP_AUTHZ_ALLOW &&
-        (srv->cors_configured || tripi_auth_mode(&srv->auth) == TRIPI_AUTH_MODE_SCOPED) &&
-        req->origin[0] != '\0') {
-        char allow_origin[TRIPI_AUTH_CORS_ITEM_MAX_LEN + 1u];
-        bool vary = false, creds = false;
-        if (!tripi_auth_eval_cors_origin(&srv->auth, req->origin,
-                                         allow_origin, sizeof(allow_origin), &vary, &creds)) {
-            decision->action      = TRIPI_HTTP_AUTHZ_DENY;
-            decision->status      = 403;
-            decision->status_text = "Forbidden";
-            decision->message     = "CORS origin not allowed";
-        }
+        strcmp(req->method, "OPTIONS") != 0 &&
+        req->origin[0] != '\0' &&
+        decision->cors_allow_origin[0] == '\0') {
+        decision->action                    = TRIPI_HTTP_AUTHZ_DENY;
+        decision->status                    = 403;
+        decision->status_text               = "Forbidden";
+        decision->message                   = "CORS origin not allowed";
+        decision->cors_vary_origin          = false;
+        decision->cors_allow_credentials    = false;
+        decision->cors_preflight_headers[0] = '\0';
     }
 
     if (decision->action != TRIPI_HTTP_AUTHZ_ALLOW) {
+        decision->cors_allow_origin[0]      = '\0';
+        decision->cors_vary_origin          = false;
+        decision->cors_allow_credentials    = false;
+        decision->cors_preflight_headers[0] = '\0';
         int st = (decision->status >= 400 && decision->status <= 599) ? decision->status : 403;
         tripi_metrics_guard_set_default_outcome(&rctx->mguard, st,
                                                 server_transport_outcome_for_status(st));
@@ -619,7 +627,7 @@ static const TriPiJson *rf_extract_schema(const TriPiJson *jrf, int *out_mode) {
 
 static bool rf_validate_content(const char *content, size_t len, int rf_mode, const TriPiJson *rf_schema) {
     if (rf_mode == 0 || !content || len == 0) return true;
-    TriPiJson *parsed = tripi_json_parse(content, len);
+    TriPiJson *parsed = server_json_parse_strict(content, len);
     if (!parsed) return false;
     bool ok = true;
     if (rf_mode == 2 && rf_schema) {
@@ -651,7 +659,7 @@ static void server_validate_strict_tools(TriPiToolParseResult *tpres, const TriP
         }
         bool keep = true;
         if (is_strict) {
-            TriPiJson *parsed = tripi_json_parse(cargs, strlen(cargs));
+            TriPiJson *parsed = server_json_parse_strict(cargs, strlen(cargs));
             if (!parsed) {
                 keep = false;
             } else if (strict_params && strict_params->type == TRIPI_JSON_OBJECT) {
@@ -1241,10 +1249,29 @@ static void mkkv_cache_release_cb(void *ctx, void *ref) {
 }
 
 static void handle_health(ServerState *srv, TriPiHttpConn *conn) {
-    double rss = 0, hwm = 0;
-    tripi_proc_mem_mib(&rss, &hwm);
     TriPiLifecycleStats lst;
     tripi_lifecycle_get_stats(&srv->lifecycle, &lst);
+
+    /* Phase 1 Security Default: minimize unauthenticated /health to liveness-only
+     * JSON when authentication is enabled (LEGACY_KEY / SCOPED), while preserving
+     * full capability auto-discovery in auth=none mode and for authenticated callers. */
+    TriPiAuthMode auth_mode = tripi_auth_mode(&srv->auth);
+    ServerReqCtx *rctx = server_current_req_ctx(conn);
+    bool caller_authed = (rctx && rctx->has_principal && rctx->principal.authenticated);
+    if (auth_mode != TRIPI_AUTH_MODE_NONE && !caller_authed) {
+        char min_buf[96];
+        int n = snprintf(min_buf, sizeof(min_buf), "{\"status\":\"ok\",\"ready\":%s}",
+                         lst.ready ? "true" : "false");
+        if (n > 0 && (size_t)n < sizeof(min_buf)) {
+            (void)send_http_json(conn, 200, "OK", min_buf, (size_t)n);
+        } else {
+            (void)send_http_json(conn, 200, "OK", "{\"status\":\"ok\",\"ready\":false}", 30u);
+        }
+        return;
+    }
+
+    double rss = 0, hwm = 0;
+    tripi_proc_mem_mib(&rss, &hwm);
     TriPiServerHealthSummary hs;
     tripi_server_models_health_summary(srv->models, &hs);
 
@@ -1566,7 +1593,7 @@ static void handle_recall_ingest(ServerState *srv, TriPiHttpConn *conn, const Ht
         (void)send_http_error(conn, 503, "Service Unavailable", "recall store not enabled (pass --recall-dir)");
         return;
     }
-    TriPiJson *j = tripi_json_parse(req->body, req->body_len);
+    TriPiJson *j = server_json_parse_strict(req->body, req->body_len);
     if (!j || j->type != TRIPI_JSON_OBJECT) {
         tripi_json_free(j);
         (void)send_http_error(conn, 400, "Bad Request", "invalid JSON body");
@@ -1628,7 +1655,7 @@ static void handle_recall_query(ServerState *srv, TriPiHttpConn *conn, const Htt
         (void)send_http_error(conn, 503, "Service Unavailable", "recall store not enabled (pass --recall-dir)");
         return;
     }
-    TriPiJson *j = tripi_json_parse(req->body, req->body_len);
+    TriPiJson *j = server_json_parse_strict(req->body, req->body_len);
     if (!j || j->type != TRIPI_JSON_OBJECT) {
         tripi_json_free(j);
         (void)send_http_error(conn, 400, "Bad Request", "invalid JSON body");
@@ -1724,7 +1751,7 @@ static void handle_recall_compress(ServerState *srv, TriPiHttpConn *conn, const 
         (void)send_http_error(conn, 503, "Service Unavailable", "tool output archive not initialized");
         return;
     }
-    TriPiJson *j = tripi_json_parse(req->body, req->body_len);
+    TriPiJson *j = server_json_parse_strict(req->body, req->body_len);
     if (!j || j->type != TRIPI_JSON_OBJECT) {
         tripi_json_free(j);
         (void)send_http_error(conn, 400, "Bad Request", "invalid JSON body");
@@ -1798,7 +1825,7 @@ static void handle_recall_range(ServerState *srv, TriPiHttpConn *conn, const Htt
         (void)send_http_error(conn, 503, "Service Unavailable", "tool output archive not initialized");
         return;
     }
-    TriPiJson *j = tripi_json_parse(req->body, req->body_len);
+    TriPiJson *j = server_json_parse_strict(req->body, req->body_len);
     if (!j || j->type != TRIPI_JSON_OBJECT) {
         tripi_json_free(j);
         (void)send_http_error(conn, 400, "Bad Request", "invalid JSON body");
@@ -1852,7 +1879,7 @@ static void handle_recall_reindex(ServerState *srv, TriPiHttpConn *conn, const H
     }
     TriPiJson *j = NULL;
     if (req->body && req->body_len > 0u) {
-        j = tripi_json_parse(req->body, req->body_len);
+        j = server_json_parse_strict(req->body, req->body_len);
         if (!j || j->type != TRIPI_JSON_OBJECT) {
             tripi_json_free(j);
             (void)send_http_error(conn, 400, "Bad Request", "invalid JSON body");
@@ -1971,7 +1998,7 @@ static void handle_images_generations(ServerState *srv, TriPiHttpConn *conn, con
         tripi_metrics_guard_set_adapter(mguard, TRIPI_METRICS_API_OPENAI, "/v1/images/generations");
     }
 
-    TriPiJson *body = tripi_json_parse(req->body, req->body_len);
+    TriPiJson *body = server_json_parse_strict(req->body, req->body_len);
     if (!body || body->type != TRIPI_JSON_OBJECT) {
         tripi_json_free(body);
         (void)send_http_error(conn, 400, "Bad Request", "invalid JSON request body");
@@ -2279,7 +2306,7 @@ static void handle_embeddings(ServerState *srv, TriPiHttpConn *conn, const HttpR
         return;
     }
 
-    TriPiJson *j = tripi_json_parse(req->body, req->body_len);
+    TriPiJson *j = server_json_parse_strict(req->body, req->body_len);
     if (!j || j->type != TRIPI_JSON_OBJECT) {
         tripi_json_free(j);
         (void)send_http_error(conn, 400, "Bad Request", "invalid JSON request body");
@@ -2952,7 +2979,7 @@ static TriPiLoraRegistry *server_load_lora_registry_file(const char *path,
     }
     buf[flen] = '\0';
 
-    TriPiJson *root = tripi_json_parse(buf, flen);
+    TriPiJson *root = server_json_parse_strict(buf, flen);
     free(buf);
     if (!root || root->type != TRIPI_JSON_OBJECT) {
         tripi_json_free(root);
@@ -3257,7 +3284,7 @@ static const TriPiJson *server_compat_view_openai_json(const TriPiJson *j,
         tripi_jb_json(&jb, j->v.obj.vals[i]);
     }
     tripi_jb_putc(&jb, '}');
-    TriPiJson *filtered = tripi_json_parse(jb.buf, jb.len);
+    TriPiJson *filtered = server_json_parse_strict(jb.buf, jb.len);
     tripi_jb_free(&jb);
     *out_owned = filtered;
     return filtered ? filtered : j;
@@ -3398,7 +3425,7 @@ static int server_apply_ctx_overflow_for_chat(ServerState *srv,
         TriPiJsonBuf mjb;
         tripi_jb_init(&mjb, 512u);
         if (tripi_ctx_messages_to_json(cres.out_msgs, cres.n_out_msgs, &mjb) == 0) {
-            *out_modified_jmsgs = tripi_json_parse(mjb.buf, mjb.len);
+            *out_modified_jmsgs = server_json_parse_strict(mjb.buf, mjb.len);
         }
         tripi_jb_free(&mjb);
         *out_invalidate_ckpts = cres.invalidate_checkpoints;
@@ -3423,6 +3450,7 @@ typedef struct {
     bool                       has_media;
     TriPiSchedPriority         prio;
     uint32_t                   queue_timeout_ms;
+    bool                       sched_submit_failed;
 } ServerFanoutSchedCtx;
 
 typedef struct {
@@ -3467,6 +3495,7 @@ static int server_fanout_submit_choice(void *user,
     TriPiSchedSubmitStatus sub_st = TRIPI_SCHED_OK;
     TriPiSchedReq *sreq = tripi_scheduler_submit_ex(fc->rt->sched, &sub, &sub_st);
     if (!sreq) {
+        fc->sched_submit_failed = true;
         int retry_after = 0;
         TriPiMetricsQueueRejectReason qrej = TRIPI_METRICS_QREJECT_SHUTDOWN;
         bool is_to = false;
@@ -3717,7 +3746,11 @@ static void server_handle_completions_fanout(
         &fops, &fctx, &ferr);
     if (!fmgr) {
         int st = (ferr.http_status >= 400) ? ferr.http_status : 503;
-        tripi_server_models_note_queue_rejection(srv->models, model_entry_index, st == 408);
+        if (fctx.sched_submit_failed) {
+            tripi_server_models_note_runtime_stats(srv->models, model_entry_index, rt, srv->metrics);
+        } else {
+            tripi_server_models_note_queue_rejection(srv->models, model_entry_index, st == 408);
+        }
         if (mguard) {
             TriPiMetricsInferResult rej = {
                 .outcome = (st == 408) ? TRIPI_METRICS_INFER_TIMEOUT : TRIPI_METRICS_INFER_REJECTED
@@ -4011,7 +4044,7 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
                                         is_chat ? "/v1/chat/completions" : "/v1/completions");
     }
 
-    TriPiJson *j = tripi_json_parse(req->body, req->body_len);
+    TriPiJson *j = server_json_parse_strict(req->body, req->body_len);
     if (!j || j->type != TRIPI_JSON_OBJECT) {
         tripi_json_free(j);
         (void)send_http_error(conn, 400, "Bad Request", "invalid JSON request body");
@@ -5232,7 +5265,6 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         }
         if (is_to) tripi_metrics_inc_queue_timeout(srv->metrics);
         else       tripi_metrics_inc_queue_rejection(srv->metrics, qrej);
-        tripi_server_models_note_queue_rejection(srv->models, mlease.entry_index, is_to);
         tripi_server_models_note_runtime_stats(srv->models, mlease.entry_index, rt, srv->metrics);
         if (mguard) {
             TriPiMetricsInferResult rej = {
@@ -5313,7 +5345,6 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         int cached_s  = tripi_sched_req_cached_tokens(sreq);
         if (was_to) {
             tripi_metrics_inc_queue_timeout(srv->metrics);
-            tripi_server_models_note_queue_rejection(srv->models, mlease.entry_index, true);
         }
         tripi_server_models_unregister_active_req(srv->models, active_reg_id);
         tripi_sched_req_release(sreq);
@@ -5377,7 +5408,6 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
     double mkkv_inj_ms = tripi_sched_req_mkkv_inject_ms(sreq);
     if (was_to) {
         tripi_metrics_inc_queue_timeout(srv->metrics);
-        tripi_server_models_note_queue_rejection(srv->models, mlease.entry_index, true);
     }
     tripi_server_models_unregister_active_req(srv->models, active_reg_id);
     tripi_sched_req_release(sreq);
@@ -5659,7 +5689,7 @@ static void handle_detect(ServerState *srv, TriPiHttpConn *conn, const HttpReq *
         return;
     }
 
-    TriPiJson *j = tripi_json_parse(req->body, req->body_len);
+    TriPiJson *j = server_json_parse_strict(req->body, req->body_len);
     if (!j || j->type != TRIPI_JSON_OBJECT) {
         tripi_json_free(j);
         (void)send_http_error(conn, 400, "Bad Request", "invalid JSON object");
@@ -5973,7 +6003,7 @@ static int ollama_be_handle_embed(void *user, bool legacy_single,
         return 0;
     }
 
-    TriPiJson *j = tripi_json_parse(body, body_len);
+    TriPiJson *j = server_json_parse_strict(body, body_len);
     if (!j || j->type != TRIPI_JSON_OBJECT) {
         tripi_json_free(j);
         *out_http_status = 400;
@@ -6633,7 +6663,6 @@ static int ollama_be_submit(void *user, const TriPiOllamaGenReq *oreq, TriPiOlla
         }
         if (is_to) tripi_metrics_inc_queue_timeout(srv->metrics);
         else       tripi_metrics_inc_queue_rejection(srv->metrics, qrej);
-        tripi_server_models_note_queue_rejection(srv->models, mlease.entry_index, is_to);
         tripi_server_models_note_runtime_stats(srv->models, mlease.entry_index, rt, srv->metrics);
         if (mguard) {
             TriPiMetricsInferResult rej = {
@@ -6860,7 +6889,6 @@ static void ollama_be_on_infer_done(void *user, void *handle, bool ok, bool canc
     bool was_to  = (h->sreq) ? tripi_sched_req_was_timed_out(h->sreq) : false;
     if (was_to) {
         tripi_metrics_inc_queue_timeout(srv->metrics);
-        tripi_server_models_note_queue_rejection(srv->models, h->entry_index, true);
     }
     if (h->rt) {
         tripi_server_models_note_runtime_stats(srv->models, h->entry_index, h->rt, srv->metrics);
@@ -7091,7 +7119,7 @@ static void handle_mkkv_page_put(ServerState *srv, TriPiHttpConn *conn, const Tr
             return;
         }
     } else {
-        j = tripi_json_parse(req->body, req->body_len);
+        j = server_json_parse_strict(req->body, req->body_len);
         if (!j || j->type != TRIPI_JSON_OBJECT) {
             tripi_json_free(j);
             (void)send_http_error(conn, 400, "Bad Request", "invalid JSON body");
@@ -7750,7 +7778,7 @@ static void handle_hybrid_state_capture(ServerState *srv, TriPiHttpConn *conn, c
         return;
     }
     /* ---- T2B-2 live capture: render, split at a token boundary, prefill, serialize ---- */
-    TriPiJson *j = tripi_json_parse(req->body, req->body_len);
+    TriPiJson *j = server_json_parse_strict(req->body, req->body_len);
     if (!j || j->type != TRIPI_JSON_OBJECT) {
         tripi_json_free(j);
         (void)send_http_error_param(conn, 400, "Bad Request", "body",
@@ -8249,16 +8277,19 @@ static void handle_tokenize_or_detokenize(ServerState *srv, TriPiHttpConn *conn,
     char model_buf[128];
     model_buf[0] = '\0';
     if (req->body && req->body_len > 0u) {
-        TriPiJson *j = tripi_json_parse(req->body, req->body_len);
-        if (j && j->type == TRIPI_JSON_OBJECT) {
-            const TriPiJson *jm = tripi_json_get(j, "model");
-            const char *ms = NULL;
-            size_t mlen = 0u;
-            if (jm && jm->type != TRIPI_JSON_NULL && json_str_clean(jm, &ms, &mlen) &&
-                mlen > 0u && mlen < sizeof(model_buf)) {
-                memcpy(model_buf, ms, mlen + 1u);
-                req_model = model_buf;
-            }
+        TriPiJson *j = server_json_parse_strict(req->body, req->body_len);
+        if (!j || j->type != TRIPI_JSON_OBJECT) {
+            tripi_json_free(j);
+            (void)send_http_error(conn, 400, "Bad Request", "invalid JSON request body");
+            return;
+        }
+        const TriPiJson *jm = tripi_json_get(j, "model");
+        const char *ms = NULL;
+        size_t mlen = 0u;
+        if (jm && jm->type != TRIPI_JSON_NULL && json_str_clean(jm, &ms, &mlen) &&
+            mlen > 0u && mlen < sizeof(model_buf)) {
+            memcpy(model_buf, ms, mlen + 1u);
+            req_model = model_buf;
         }
         tripi_json_free(j);
     }
@@ -8314,7 +8345,7 @@ static void route_infill(TriPiHttpConn *conn, const TriPiHttpReq *req, void *ctx
     TriPiMetricsGuard *mguard = rctx ? &rctx->mguard : NULL;
     if (mguard) tripi_metrics_guard_set_adapter(mguard, TRIPI_METRICS_API_OPENAI, "/infill");
 
-    TriPiJson *j = tripi_json_parse(req->body, req->body_len);
+    TriPiJson *j = server_json_parse_strict(req->body, req->body_len);
     if (!j || j->type != TRIPI_JSON_OBJECT) {
         tripi_json_free(j);
         (void)send_http_error(conn, 400, "Bad Request", "invalid JSON request body");
@@ -8594,7 +8625,6 @@ static void route_infill(TriPiHttpConn *conn, const TriPiHttpReq *req, void *ctx
         }
         if (is_to) tripi_metrics_inc_queue_timeout(srv->metrics);
         else       tripi_metrics_inc_queue_rejection(srv->metrics, qrej);
-        tripi_server_models_note_queue_rejection(srv->models, mlease.entry_index, is_to);
         tripi_server_models_note_runtime_stats(srv->models, mlease.entry_index, rt, srv->metrics);
         if (mguard) {
             TriPiMetricsInferResult ir = {
@@ -9154,41 +9184,34 @@ static void gemini_be_release_model(void *user, TriPiPromptModelCtx *model) {
 }
 
 /* ============================================================================
- * H6 Opt-In Native TLS Accept & TriPiTransportOps Pump Loop
- * (Invoked ONLY when --tls-cert + --tls-key are configured; plaintext default
- *  continues to use tripi_lifecycle_serve_loop() untouched!)
+ * H6 Opt-In Native TLS Accept & Direct Single-Thread TriPiTransportOps Loop
+ * (Invoked ONLY when --tls-cert + --tls-key are configured; zero socketpair,
+ *  1 thread / 1 FD per connection; plaintext default uses tripi_lifecycle_serve_loop!)
  * ============================================================================ */
 
 typedef struct {
-    ServerState             *srv;
-    int                      sp_fd;
-    TriPiLifecycleServeOpts  opts;
-} ServerTlsRouterThreadArgs;
+    TriPiServerLifecycle *lc;
+    TriPiConnHandle       handle;
+} ServerTlsActivityCtx;
 
-static void *server_tls_router_thread(void *arg) {
-    ServerTlsRouterThreadArgs *a = (ServerTlsRouterThreadArgs *)arg;
-    if (!a || !a->srv) return NULL;
-    if (a->opts.worker_pin_fn) a->opts.worker_pin_fn();
-
-    TriPiHttpConn conn;
-    if (tripi_http_conn_init(&conn, &a->srv->router.tp, &a->srv->router.limits, a->sp_fd) == 0) {
-        tripi_http_conn_set_idle_stop_fd(&conn, tripi_lifecycle_idle_wake_fd(&a->srv->lifecycle));
-        tripi_http_conn_set_allow_keep_alive(&conn, a->opts.allow_keep_alive);
-        if (a->srv->router.server_cfg_set) {
-            tripi_http_conn_set_server_config(&conn, &a->srv->router.server_cfg);
-        }
-        (void)tripi_http_conn_serve(&a->srv->router, &conn);
-        tripi_http_conn_destroy(&conn);
+static void server_tls_conn_activity_cb(TriPiHttpConn *conn, bool active, void *ctx) {
+    (void)conn;
+    ServerTlsActivityCtx *a = (ServerTlsActivityCtx *)ctx;
+    if (a && a->lc) {
+        (void)tripi_lifecycle_conn_set_active(a->lc, a->handle, active);
     }
-    shutdown(a->sp_fd, SHUT_RDWR);
-    close(a->sp_fd);
-    return NULL;
+}
+
+static bool server_tls_conn_is_draining_cb(void *ctx) {
+    const TriPiServerLifecycle *lc = (const TriPiServerLifecycle *)ctx;
+    return lc ? (tripi_lifecycle_is_draining(lc) || tripi_lifecycle_is_stopping(lc)) : false;
 }
 
 typedef struct {
     ServerState             *srv;
     int                      cfd;
     TriPiConnHandle          handle;
+    TriPiHttpPoolHandle      pool_handle;
     TriPiLifecycleServeOpts  opts;
 } ServerTlsWorkerArgs;
 
@@ -9197,18 +9220,23 @@ static void *server_tls_worker_thread(void *arg) {
     ServerState *srv = w->srv;
     int cfd = w->cfd;
     TriPiConnHandle handle = w->handle;
+    TriPiHttpPoolHandle pool_handle = w->pool_handle;
     TriPiLifecycleServeOpts opts = w->opts;
     free(w);
 
     if (opts.worker_pin_fn) opts.worker_pin_fn();
-    (void)tripi_lifecycle_conn_set_active(&srv->lifecycle, handle, true);
 
+    /* Keep connection marked idle (active_req == false) during TLS handshake so
+     * stalled pre-handshake sockets never block graceful shutdown drain. */
     TriPiTlsConn *tconn = NULL;
     char terr[256] = {0};
     if (tripi_tls_accept(srv->tls_ctx, cfd, /*owns_fd=*/false, 0u,
                          &srv->lifecycle.forced_cancel_flag,
                          tripi_lifecycle_cancel_wake_fd(&srv->lifecycle),
                          &tconn, terr, sizeof(terr)) != TRIPI_TLS_OK || !tconn) {
+        if (opts.conn_pool && pool_handle.slot >= 0) {
+            tripi_http_conn_pool_unregister(opts.conn_pool, pool_handle);
+        }
         tripi_lifecycle_conn_close_and_unregister(&srv->lifecycle, handle);
         return NULL;
     }
@@ -9217,135 +9245,59 @@ static void *server_tls_worker_thread(void *arg) {
     memset(&tp, 0, sizeof(tp));
     if (tripi_transport_init_tls(&tp, tconn, /*owns_conn=*/true) != 0) {
         tripi_tls_conn_destroy(tconn);
+        if (opts.conn_pool && pool_handle.slot >= 0) {
+            tripi_http_conn_pool_unregister(opts.conn_pool, pool_handle);
+        }
         tripi_lifecycle_conn_close_and_unregister(&srv->lifecycle, handle);
         return NULL;
     }
 
-    int sp[2] = { -1, -1 };
-    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) != 0) {
-        (void)tripi_transport_shutdown(&tp, 1000);
+    TriPiHttpConn conn;
+    if (tripi_http_conn_init(&conn, &srv->router.tp, &srv->router.limits, cfd) == 0) {
+        if (tripi_http_conn_set_transport(&conn, &tp, /*owns_tp=*/true) != 0) {
+            (void)tripi_transport_shutdown(&tp, 500);
+            tripi_transport_destroy(&tp);
+            tripi_http_conn_destroy(&conn);
+        } else {
+            ServerTlsActivityCtx act = { &srv->lifecycle, handle };
+            tripi_http_conn_set_idle_stop_fd(&conn, tripi_lifecycle_idle_wake_fd(&srv->lifecycle));
+            tripi_http_conn_set_activity_hook(&conn, server_tls_conn_activity_cb, &act);
+            tripi_http_conn_set_draining_check(&conn, server_tls_conn_is_draining_cb, &srv->lifecycle);
+            if (srv->router.server_cfg_set) {
+                tripi_http_conn_set_server_config(&conn, &srv->router.server_cfg);
+            }
+            if (opts.allow_keep_alive) {
+                tripi_http_conn_set_allow_keep_alive(&conn, true);
+                if (opts.max_keep_alive_requests > 0) {
+                    conn.max_requests_per_conn = (uint32_t)opts.max_keep_alive_requests;
+                }
+            }
+            if (opts.conn_pool && pool_handle.slot >= 0) {
+                tripi_http_conn_attach_pool(&conn, opts.conn_pool, pool_handle);
+            }
+            (void)tripi_http_conn_serve(&srv->router, &conn);
+            tripi_http_conn_destroy(&conn);
+        }
+    } else {
+        (void)tripi_transport_shutdown(&tp, 500);
         tripi_transport_destroy(&tp);
-        tripi_lifecycle_conn_close_and_unregister(&srv->lifecycle, handle);
-        return NULL;
     }
 
-    ServerTlsRouterThreadArgs rargs;
-    rargs.srv   = srv;
-    rargs.sp_fd = sp[1];
-    rargs.opts  = opts;
-    pthread_t rthr;
-    if (pthread_create(&rthr, NULL, server_tls_router_thread, &rargs) != 0) {
-        close(sp[0]);
-        close(sp[1]);
-        (void)tripi_transport_shutdown(&tp, 1000);
-        tripi_transport_destroy(&tp);
-        tripi_lifecycle_conn_close_and_unregister(&srv->lifecycle, handle);
-        return NULL;
+    /* Unregister from connection pool BEFORE closing fd so evict_idle can never race close(). */
+    if (opts.conn_pool && pool_handle.slot >= 0) {
+        tripi_http_conn_pool_unregister(opts.conn_pool, pool_handle);
     }
-
-    /* Non-buffering bidirectional byte pump via TriPiTransportOps (preserves SSE/NDJSON latency) */
-    uint8_t buf[16384];
-    bool tls_eof = false;
-    bool app_eof = false;
-    int tls_fd   = tripi_transport_fd(&tp);
-    int stop_efd = tripi_lifecycle_cancel_wake_fd(&srv->lifecycle);
-
-    while (!app_eof && !tripi_lifecycle_forced_cancel_triggered(&srv->lifecycle)) {
-        /* Drain any buffered TLS record bytes immediately (SSL_pending() aware!) */
-        if (!tls_eof && tripi_transport_pending(&tp) > 0u) {
-            TriPiTransportIoStatus st = TRIPI_TP_IO_OK;
-            ssize_t nr = tripi_transport_read(&tp, buf, sizeof(buf), 100, &st);
-            if (nr > 0) {
-                size_t off = 0u;
-                while (off < (size_t)nr) {
-                    ssize_t nw = send(sp[0], buf + off, (size_t)nr - off, MSG_NOSIGNAL);
-                    if (nw > 0) { off += (size_t)nw; }
-                    else if (nw < 0 && errno == EINTR) { continue; }
-                    else { app_eof = true; break; }
-                }
-                continue;
-            }
-            if (st == TRIPI_TP_IO_EOF || st == TRIPI_TP_IO_ERROR || st == TRIPI_TP_IO_SHUTDOWN) {
-                tls_eof = true;
-                shutdown(sp[0], SHUT_WR);
-            }
-        }
-
-        struct pollfd pfds[3];
-        int nfds = 0;
-        int idx_tls = -1, idx_app = -1, idx_stop = -1;
-        if (!tls_eof && tls_fd >= 0) {
-            idx_tls = nfds;
-            pfds[nfds].fd      = tls_fd;
-            pfds[nfds].events  = POLLIN;
-            pfds[nfds].revents = 0;
-            nfds++;
-        }
-        idx_app = nfds;
-        pfds[nfds].fd      = sp[0];
-        pfds[nfds].events  = POLLIN;
-        pfds[nfds].revents = 0;
-        nfds++;
-        if (stop_efd >= 0) {
-            idx_stop = nfds;
-            pfds[nfds].fd      = stop_efd;
-            pfds[nfds].events  = POLLIN;
-            pfds[nfds].revents = 0;
-            nfds++;
-        }
-
-        int pr = poll(pfds, (nfds_t)nfds, 100);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (idx_stop >= 0 && (pfds[idx_stop].revents & POLLIN)) {
-            break;
-        }
-        if (idx_tls >= 0 && (pfds[idx_tls].revents & (POLLIN | POLLERR | POLLHUP))) {
-            TriPiTransportIoStatus st = TRIPI_TP_IO_OK;
-            ssize_t nr = tripi_transport_read(&tp, buf, sizeof(buf), 100, &st);
-            if (nr > 0) {
-                size_t off = 0u;
-                while (off < (size_t)nr) {
-                    ssize_t nw = send(sp[0], buf + off, (size_t)nr - off, MSG_NOSIGNAL);
-                    if (nw > 0) { off += (size_t)nw; }
-                    else if (nw < 0 && errno == EINTR) { continue; }
-                    else { app_eof = true; break; }
-                }
-            } else if (st == TRIPI_TP_IO_EOF || st == TRIPI_TP_IO_ERROR || st == TRIPI_TP_IO_SHUTDOWN) {
-                tls_eof = true;
-                shutdown(sp[0], SHUT_WR);
-            }
-        }
-        if (idx_app >= 0 && (pfds[idx_app].revents & (POLLIN | POLLERR | POLLHUP))) {
-            ssize_t nr = recv(sp[0], buf, sizeof(buf), 0);
-            if (nr > 0) {
-                TriPiTransportIoStatus st = TRIPI_TP_IO_OK;
-                if (tripi_transport_write_all(&tp, buf, (size_t)nr, 15000, &st) != 0) {
-                    app_eof = true;
-                    break;
-                }
-            } else if (nr == 0 || (nr < 0 && errno != EINTR && errno != EAGAIN)) {
-                app_eof = true;
-                break;
-            }
-        }
-    }
-
-    shutdown(sp[0], SHUT_RDWR);
-    close(sp[0]);
-    (void)pthread_join(rthr, NULL);
-    (void)tripi_transport_shutdown(&tp, 2000);
-    tripi_transport_destroy(&tp);
     tripi_lifecycle_conn_close_and_unregister(&srv->lifecycle, handle);
     return NULL;
 }
 
 static void server_tls_serve_loop(ServerState *srv, int listen_fd,
-                                  const TriPiLifecycleServeOpts *opts) {
+                                  const TriPiLifecycleServeOpts *opts_in) {
     if (!srv || !srv->tls_ctx || listen_fd < 0) return;
-    int poll_ms = (opts && opts->poll_interval_ms > 0) ? opts->poll_interval_ms : 200;
+    TriPiLifecycleServeOpts opts;
+    memset(&opts, 0, sizeof(opts));
+    if (opts_in) opts = *opts_in;
+    int poll_ms = (opts.poll_interval_ms > 0) ? opts.poll_interval_ms : 200;
     int sig_fd  = tripi_lifecycle_signal_wake_fd(&srv->lifecycle);
 
     while (!tripi_lifecycle_shutdown_signaled(&srv->lifecycle) &&
@@ -9378,32 +9330,189 @@ static void server_tls_serve_loop(ServerState *srv, int listen_fd,
         int one = 1;
         (void)setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 
+        TriPiHttpPoolHandle phandle = { -1, 0u };
+        if (opts.conn_pool) {
+            if (tripi_http_conn_pool_at_high_water(opts.conn_pool)) {
+                (void)tripi_http_conn_evict_idle(opts.conn_pool, 0u);
+            }
+            if (tripi_http_conn_pool_register(opts.conn_pool, cfd, &phandle) != 0) {
+                (void)tripi_http_conn_evict_idle(opts.conn_pool, 1u);
+                if (tripi_http_conn_pool_register(opts.conn_pool, cfd, &phandle) != 0) {
+                    close(cfd);
+                    continue;
+                }
+            }
+        }
+
         TriPiConnHandle handle;
         if (tripi_lifecycle_conn_register(&srv->lifecycle, cfd, true, &handle) != 0) {
-            close(cfd);
-            continue;
+            (void)tripi_lifecycle_reap_workers(&srv->lifecycle);
+            if (tripi_lifecycle_conn_register(&srv->lifecycle, cfd, true, &handle) != 0) {
+                if (opts.conn_pool && phandle.slot >= 0) {
+                    tripi_http_conn_pool_unregister(opts.conn_pool, phandle);
+                }
+                close(cfd);
+                continue;
+            }
         }
         ServerTlsWorkerArgs *w = (ServerTlsWorkerArgs *)calloc(1u, sizeof(ServerTlsWorkerArgs));
         if (!w) {
+            if (opts.conn_pool && phandle.slot >= 0) {
+                tripi_http_conn_pool_unregister(opts.conn_pool, phandle);
+            }
             tripi_lifecycle_conn_abort_register(&srv->lifecycle, handle);
-            close(cfd);
             continue;
         }
-        w->srv    = srv;
-        w->cfd    = cfd;
-        w->handle = handle;
-        if (opts) w->opts = *opts;
+        w->srv         = srv;
+        w->cfd         = cfd;
+        w->handle      = handle;
+        w->pool_handle = phandle;
+        w->opts        = opts;
 
         pthread_t thr;
         if (pthread_create(&thr, NULL, server_tls_worker_thread, w) != 0) {
             free(w);
+            if (opts.conn_pool && phandle.slot >= 0) {
+                tripi_http_conn_pool_unregister(opts.conn_pool, phandle);
+            }
             tripi_lifecycle_conn_abort_register(&srv->lifecycle, handle);
-            close(cfd);
             continue;
         }
         tripi_lifecycle_conn_set_thread(&srv->lifecycle, handle, thr);
     }
     (void)tripi_lifecycle_reap_workers(&srv->lifecycle);
+}
+
+/* Strict fail-closed bind helper using getaddrinfo() (supports localhost, IPv4, IPv6,
+ * and bracketed [IPv6]; never falls back to INADDR_ANY; returns actual bound IP + port). */
+static int server_bind_listen_socket(const char *host, int port,
+                                     int *out_fd, uint16_t *out_port,
+                                     char *out_bound_ip, size_t out_bound_ip_cap,
+                                     bool *out_is_ipv6,
+                                     char *err_buf, size_t err_cap) {
+    if (out_fd) *out_fd = -1;
+    if (out_port) *out_port = 0u;
+    if (out_bound_ip && out_bound_ip_cap > 0u) out_bound_ip[0] = '\0';
+    if (out_is_ipv6) *out_is_ipv6 = false;
+    if (err_buf && err_cap > 0u) err_buf[0] = '\0';
+
+    if (!host || !host[0]) {
+        if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "bind host must be non-empty");
+        return -1;
+    }
+    if (port < 0 || port > 65535) {
+        if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "port must be in [0, 65535]");
+        return -1;
+    }
+
+    char clean_host[256];
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags    = AI_PASSIVE;
+    hints.ai_family   = AF_UNSPEC;
+
+    size_t hlen = strlen(host);
+    if (hlen >= sizeof(clean_host)) {
+        if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "bind host name too long");
+        return -1;
+    }
+    if (host[0] == '[') {
+        if (hlen < 3u || host[hlen - 1u] != ']') {
+            if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "malformed bracketed IPv6 host '%s'", host);
+            return -1;
+        }
+        memcpy(clean_host, host + 1u, hlen - 2u);
+        clean_host[hlen - 2u] = '\0';
+        hints.ai_family = AF_INET6;
+        hints.ai_flags |= AI_NUMERICHOST;
+    } else {
+        memcpy(clean_host, host, hlen + 1u);
+    }
+
+    char port_str[16];
+    snprintf(port_str, sizeof(port_str), "%d", port);
+
+    struct addrinfo *res = NULL;
+    int grc = getaddrinfo(clean_host, port_str, &hints, &res);
+    if (grc != 0 || !res) {
+        if (err_buf && err_cap > 0u) {
+            snprintf(err_buf, err_cap, "invalid bind host '%s': %s", host, gai_strerror(grc));
+        }
+        return -1;
+    }
+
+    int lfd = -1;
+    int last_err = EADDRNOTAVAIL;
+    /* Pass 0 prefers AF_INET (deterministic for localhost); pass 1 accepts AF_INET6 / any. */
+    for (int pass = 0; pass < 2 && lfd < 0; pass++) {
+        for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+            if (pass == 0 && ai->ai_family != AF_INET) continue;
+            if (pass == 1 && ai->ai_family == AF_INET) continue;
+            if (ai->ai_family != AF_INET && ai->ai_family != AF_INET6) continue;
+
+            int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+            if (fd < 0) {
+                last_err = errno;
+                continue;
+            }
+            int opt = 1;
+            (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+            if (ai->ai_family == AF_INET6 && strcmp(clean_host, "::") != 0) {
+                (void)setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &opt, sizeof(opt));
+            }
+            if (bind(fd, ai->ai_addr, ai->ai_addrlen) == 0 && listen(fd, 64) == 0) {
+                lfd = fd;
+                break;
+            }
+            last_err = errno;
+            close(fd);
+        }
+    }
+    freeaddrinfo(res);
+
+    if (lfd < 0) {
+        if (err_buf && err_cap > 0u) {
+            snprintf(err_buf, err_cap, "bind/listen on '%s:%d' failed: %s",
+                     host, port, strerror(last_err));
+        }
+        return -1;
+    }
+
+    struct sockaddr_storage bound;
+    socklen_t blen = sizeof(bound);
+    memset(&bound, 0, sizeof(bound));
+    if (getsockname(lfd, (struct sockaddr *)&bound, &blen) != 0) {
+        int e = errno;
+        close(lfd);
+        if (err_buf && err_cap > 0u) {
+            snprintf(err_buf, err_cap, "getsockname failed: %s", strerror(e));
+        }
+        return -1;
+    }
+
+    uint16_t actual_port = 0u;
+    bool is_v6 = false;
+    char ip_buf[INET6_ADDRSTRLEN];
+    ip_buf[0] = '\0';
+    if (bound.ss_family == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)&bound;
+        actual_port = ntohs(sin->sin_port);
+        (void)inet_ntop(AF_INET, &sin->sin_addr, ip_buf, sizeof(ip_buf));
+    } else if (bound.ss_family == AF_INET6) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)&bound;
+        actual_port = ntohs(sin6->sin6_port);
+        (void)inet_ntop(AF_INET6, &sin6->sin6_addr, ip_buf, sizeof(ip_buf));
+        is_v6 = true;
+    }
+
+    if (out_fd) *out_fd = lfd;
+    if (out_port) *out_port = actual_port;
+    if (out_bound_ip && out_bound_ip_cap > 0u) {
+        snprintf(out_bound_ip, out_bound_ip_cap, "%s", ip_buf[0] ? ip_buf : clean_host);
+    }
+    if (out_is_ipv6) *out_is_ipv6 = is_v6;
+    return 0;
 }
 
 static int server_init_router(ServerState *srv) {
@@ -9946,6 +10055,10 @@ static void server_cleanup_resources(ServerState *srv, bool router_inited) {
         tripi_auth_destroy(&srv->auth);
         srv->auth_initialized = false;
     }
+    if (srv->conn_pool) {
+        tripi_http_conn_pool_destroy(srv->conn_pool);
+        srv->conn_pool = NULL;
+    }
     tripi_lifecycle_destroy(&srv->lifecycle);
     pthread_mutex_destroy(&srv->stat_mu);
 }
@@ -10131,10 +10244,12 @@ int tripi_server_app_init(TriPiServerApp **out_app,
             }
             srv->cors_configured = true;
         }
-        if (cfg->api_key && cfg->api_key[0]) {
-            snprintf(srv->api_key, sizeof(srv->api_key), "%.*s",
-                     (int)(sizeof(srv->api_key) - 1u), cfg->api_key);
-        }
+    }
+
+    srv->conn_pool = tripi_http_conn_pool_create(&app->http_cfg);
+    if (!srv->conn_pool) {
+        app_set_err(err_buf, err_cap, "failed to initialize HTTP connection pool");
+        goto fail;
     }
 
     /* Optional native TLS */
@@ -10356,40 +10471,15 @@ int tripi_server_app_bind(TriPiServerApp *app,
     }
 
     const char *bind_host = (host && host[0]) ? host : "127.0.0.1";
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port   = htons((uint16_t)port);
-    if (inet_pton(AF_INET, bind_host, &addr.sin_addr) != 1) {
-        app_set_err(err_buf, err_cap, "invalid IPv4 bind address");
-        return -1;
-    }
-
-    int lfd = socket(AF_INET, SOCK_STREAM, 0);
-    if (lfd < 0) {
-        app_set_err(err_buf, err_cap, strerror(errno));
-        return -1;
-    }
-    int opt = 1;
-    (void)setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-    if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(lfd, 64) != 0) {
-        app_set_err(err_buf, err_cap, strerror(errno));
-        close(lfd);
-        return -1;
-    }
-
-    struct sockaddr_in bound;
-    socklen_t blen = sizeof(bound);
-    memset(&bound, 0, sizeof(bound));
-    if (getsockname(lfd, (struct sockaddr *)&bound, &blen) != 0) {
-        app_set_err(err_buf, err_cap, strerror(errno));
-        close(lfd);
+    int lfd = -1;
+    uint16_t actual_port = 0u;
+    if (server_bind_listen_socket(bind_host, port, &lfd, &actual_port,
+                                  NULL, 0u, NULL, err_buf, err_cap) != 0) {
         return -1;
     }
 
     app->listen_fd  = lfd;
-    app->bound_port = ntohs(bound.sin_port);
+    app->bound_port = actual_port;
     if (out_port) *out_port = app->bound_port;
 
     TriPiServerHealthSummary hs;
@@ -10411,6 +10501,7 @@ int tripi_server_app_serve(TriPiServerApp *app) {
     sopts.allow_keep_alive        = (app->http_cfg.keep_alive_ms > 0u);
     sopts.max_keep_alive_requests = (int)app->http_cfg.max_requests_per_conn;
     sopts.poll_interval_ms        = (app->poll_interval_ms > 0) ? app->poll_interval_ms : 50;
+    sopts.conn_pool               = app->srv.conn_pool;
     if (app->srv.tls_ctx) {
         server_tls_serve_loop(&app->srv, app->listen_fd, &sopts);
         tripi_tls_ctx_begin_shutdown(app->srv.tls_ctx);
@@ -10774,7 +10865,12 @@ int tripi_server_app_main(int argc, char **argv) {
         else if (strcmp(a, "--port") == 0 && i + 1 < argc) port = atoi(argv[++i]);
         else if ((strcmp(a, "--model-name") == 0 || strcmp(a, "--alias") == 0) && i + 1 < argc) model_name = argv[++i];
         else if (strcmp(a, "--jinja") == 0) { /* built-in Qwen3.5 tool template is always active */ }
-        else if (strcmp(a, "--api-key") == 0 && i + 1 < argc) api_key = argv[++i];
+        else if (strcmp(a, "--api-key") == 0 && i + 1 < argc) {
+            api_key = argv[++i];
+            fprintf(stderr,
+                    "[tripi-server] warning: --api-key on CLI exposes secrets in process listings; "
+                    "prefer TRIPI_API_KEY env or --auth-config\n");
+        }
         else if (strcmp(a, "--auth-config") == 0 && i + 1 < argc) auth_config = argv[++i];
         else if (strcmp(a, "--enable-admin") == 0) enable_admin = true;
         else if (strcmp(a, "--cors-origin") == 0 && i + 1 < argc) {
@@ -11749,7 +11845,13 @@ int tripi_server_app_main(int argc, char **argv) {
         server_cleanup_resources(&srv, false);
         return 1;
     }
-    if (api_key) snprintf(srv.api_key, sizeof(srv.api_key), "%s", api_key);
+    api_key = NULL; /* Drop plaintext CLI secret reference now that TriPiAuth holds digest */
+    srv.conn_pool = tripi_http_conn_pool_create(&http_cfg);
+    if (!srv.conn_pool) {
+        fprintf(stderr, "[tripi-server] failed to initialize HTTP connection pool\n");
+        server_cleanup_resources(&srv, false);
+        return 1;
+    }
 
     /* S3 + S4 + S5: Build owned TriPiModelCatalog (from --models or synthesized legacy -m)
      * and initialize model-scoped runtime manager (TriPiServerModels). */
@@ -11976,25 +12078,15 @@ int tripi_server_app_main(int argc, char **argv) {
     }
     tripi_http_router_set_server_config(&srv.router, &http_cfg);
 
-    int lfd = socket(AF_INET, SOCK_STREAM, 0);
-    if (lfd < 0) {
-        fprintf(stderr, "[tripi-server] socket() failed: %s\n", strerror(errno));
-        server_cleanup_resources(&srv, true);
-        return 1;
-    }
-    int opt = 1;
-    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port   = htons((uint16_t)port);
-    if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
-        addr.sin_addr.s_addr = INADDR_ANY;
-    }
-    if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(lfd, 64) != 0) {
-        fprintf(stderr, "[tripi-server] bind/listen on %s:%d failed: %s\n", host, port, strerror(errno));
-        close(lfd);
+    int lfd = -1;
+    uint16_t bound_port = 0u;
+    char bound_ip[INET6_ADDRSTRLEN] = {0};
+    bool bound_is_v6 = false;
+    char bind_err[256] = {0};
+    if (server_bind_listen_socket(host, port, &lfd, &bound_port,
+                                  bound_ip, sizeof(bound_ip), &bound_is_v6,
+                                  bind_err, sizeof(bind_err)) != 0) {
+        fprintf(stderr, "[tripi-server] %s\n", bind_err[0] ? bind_err : "bind/listen failed");
         server_cleanup_resources(&srv, true);
         return 1;
     }
@@ -12018,12 +12110,19 @@ int tripi_server_app_main(int argc, char **argv) {
                             : (hs.primary_info.default_template[0] ? hs.primary_info.default_template : hs.primary_info.arch);
     const char *auth_mode_s = (tripi_auth_mode(&srv.auth) == TRIPI_AUTH_MODE_SCOPED) ? "scoped"
                             : ((tripi_auth_mode(&srv.auth) == TRIPI_AUTH_MODE_LEGACY_KEY) ? "api-key" : "none");
+    char listen_addr_str[INET6_ADDRSTRLEN + 16];
+    if (bound_is_v6) {
+        snprintf(listen_addr_str, sizeof(listen_addr_str), "[%s]:%u", bound_ip, (unsigned)bound_port);
+    } else {
+        snprintf(listen_addr_str, sizeof(listen_addr_str), "%s:%u",
+                 bound_ip[0] ? bound_ip : host, (unsigned)bound_port);
+    }
     fprintf(stderr,
-            "[tripi-server] Pure-C server listening on %s://%s:%d (mode=%s models=%zu loaded=%u "
+            "[tripi-server] Pure-C server listening on %s://%s (mode=%s models=%zu loaded=%u "
             "primary=%s arch=%s template=%s auth=%s tool_parser=%s recall_arbiter=%s otel=%d "
             "load=%.1fms eff_B=%d npu=%d gpu_head=%d mtp_policy=%s has_mtp=%d pld=%d recall=%d grace_ms=%u",
             srv.tls_ctx ? "https" : "http",
-            host, port,
+            listen_addr_str,
             hs.is_legacy_single ? "legacy" : "catalog",
             hs.models_configured, (unsigned)hs.models_loaded,
             hs.has_primary ? hs.primary_model_id : "(none)",
@@ -12049,6 +12148,7 @@ int tripi_server_app_main(int argc, char **argv) {
     sopts.allow_keep_alive        = (http_cfg.keep_alive_ms > 0u);
     sopts.max_keep_alive_requests = (int)http_cfg.max_requests_per_conn;
     sopts.poll_interval_ms        = 200;
+    sopts.conn_pool               = srv.conn_pool;
     if (srv.tls_ctx) {
         server_tls_serve_loop(&srv, lfd, &sopts);
         tripi_tls_ctx_begin_shutdown(srv.tls_ctx);

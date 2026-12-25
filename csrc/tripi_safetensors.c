@@ -274,6 +274,61 @@ static char *parse_json_string(StCursor *c, size_t *out_len) {
             if (!append_buf_bytes(&buf, &len, &cap, &out_ch, 1u)) { free(buf); return NULL; }
             continue;
         }
+        if (uch >= 0x80u) {
+            /* Strict RFC 3629 UTF-8 validation for multi-byte raw sequences */
+            char u8[4];
+            size_t u8n = 0;
+            if (uch >= 0xC2u && uch <= 0xDFu) {
+                if (c->end - c->p < 1) { free(buf); return NULL; }
+                unsigned char b1 = (unsigned char)c->p[0];
+                if ((b1 & 0xC0u) != 0x80u) { free(buf); return NULL; }
+                u8[0] = (char)uch;
+                u8[1] = (char)b1;
+                u8n = 2;
+                c->p += 1;
+            } else if (uch >= 0xE0u && uch <= 0xEFu) {
+                if (c->end - c->p < 2) { free(buf); return NULL; }
+                unsigned char b1 = (unsigned char)c->p[0];
+                unsigned char b2 = (unsigned char)c->p[1];
+                if ((b2 & 0xC0u) != 0x80u) { free(buf); return NULL; }
+                if (uch == 0xE0u) {
+                    if (b1 < 0xA0u || b1 > 0xBFu) { free(buf); return NULL; }
+                } else if (uch == 0xEDu) {
+                    if (b1 < 0x80u || b1 > 0x9Fu) { free(buf); return NULL; }
+                } else {
+                    if ((b1 & 0xC0u) != 0x80u) { free(buf); return NULL; }
+                }
+                u8[0] = (char)uch;
+                u8[1] = (char)b1;
+                u8[2] = (char)b2;
+                u8n = 3;
+                c->p += 2;
+            } else if (uch >= 0xF0u && uch <= 0xF4u) {
+                if (c->end - c->p < 3) { free(buf); return NULL; }
+                unsigned char b1 = (unsigned char)c->p[0];
+                unsigned char b2 = (unsigned char)c->p[1];
+                unsigned char b3 = (unsigned char)c->p[2];
+                if ((b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) { free(buf); return NULL; }
+                if (uch == 0xF0u) {
+                    if (b1 < 0x90u || b1 > 0xBFu) { free(buf); return NULL; }
+                } else if (uch == 0xF4u) {
+                    if (b1 < 0x80u || b1 > 0x8Fu) { free(buf); return NULL; }
+                } else {
+                    if ((b1 & 0xC0u) != 0x80u) { free(buf); return NULL; }
+                }
+                u8[0] = (char)uch;
+                u8[1] = (char)b1;
+                u8[2] = (char)b2;
+                u8[3] = (char)b3;
+                u8n = 4;
+                c->p += 3;
+            } else {
+                free(buf);
+                return NULL;
+            }
+            if (!append_buf_bytes(&buf, &len, &cap, u8, u8n)) { free(buf); return NULL; }
+            continue;
+        }
         char ch = (char)uch;
         if (!append_buf_bytes(&buf, &len, &cap, &ch, 1u)) { free(buf); return NULL; }
     }
@@ -567,16 +622,14 @@ static int parse_shard_buffer(TriPiSafetensors *st, const uint8_t *base, size_t 
     return 0;
 }
 
-static int add_file_shard(TriPiSafetensors *st, const char *path, char *err, size_t err_cap) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) { st_set_err(err, err_cap, "cannot open %s: %s", path, strerror(errno)); return -1; }
-    struct stat sb;
-    if (fstat(fd, &sb) != 0 || sb.st_size < 8) {
+static int add_fd_shard(TriPiSafetensors *st, int fd, const char *path,
+                        const struct stat *sb, char *err, size_t err_cap) {
+    if (!S_ISREG(sb->st_mode) || sb->st_size < 8 || (uint64_t)sb->st_size > (uint64_t)SIZE_MAX) {
         close(fd);
-        st_set_err(err, err_cap, "invalid safetensors file: %s", path);
+        st_set_err(err, err_cap, "invalid or non-regular safetensors file: %s", path);
         return -1;
     }
-    size_t sz = (size_t)sb.st_size;
+    size_t sz = (size_t)sb->st_size;
     uint8_t *base = (uint8_t *)mmap(NULL, sz, PROT_READ, MAP_SHARED, fd, 0);
     close(fd);
     if (base == MAP_FAILED) { st_set_err(err, err_cap, "mmap failed on %s", path); return -1; }
@@ -592,34 +645,61 @@ static int add_file_shard(TriPiSafetensors *st, const char *path, char *err, siz
     return parse_shard_buffer(st, base, sz, err, err_cap);
 }
 
+static int add_file_shard(TriPiSafetensors *st, const char *path, char *err, size_t err_cap) {
+    /* Allow symlinks to regular shard files (e.g. HuggingFace Hub snapshot -> blob links);
+     * O_NONBLOCK + fstat(S_ISREG) rejects FIFOs, devices, sockets, and dirs TOCTOU-free. */
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) { st_set_err(err, err_cap, "cannot open %s: %s", path, strerror(errno)); return -1; }
+    struct stat sb;
+    if (fstat(fd, &sb) != 0) {
+        close(fd);
+        st_set_err(err, err_cap, "fstat failed on %s: %s", path, strerror(errno));
+        return -1;
+    }
+    return add_fd_shard(st, fd, path, &sb, err, err_cap);
+}
+
 static int cmp_str_ptr(const void *a, const void *b) {
     return strcmp(*(const char *const *)a, *(const char *const *)b);
 }
 
 TriPiSafetensors *tripi_st_open(const char *path, char *err_buf, size_t err_cap) {
     if (!path || !path[0]) { st_set_err(err_buf, err_cap, "empty path"); return NULL; }
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) { st_set_err(err_buf, err_cap, "cannot open %s: %s", path, strerror(errno)); return NULL; }
     struct stat sb;
-    if (stat(path, &sb) != 0) { st_set_err(err_buf, err_cap, "stat failed: %s", path); return NULL; }
+    if (fstat(fd, &sb) != 0) {
+        close(fd);
+        st_set_err(err_buf, err_cap, "fstat failed: %s", path);
+        return NULL;
+    }
 
     TriPiSafetensors *st = (TriPiSafetensors *)calloc(1, sizeof(TriPiSafetensors));
-    if (!st) return NULL;
+    if (!st) { close(fd); return NULL; }
 
     if (S_ISREG(sb.st_mode)) {
-        if (add_file_shard(st, path, err_buf, err_cap) != 0) { tripi_st_close(st); return NULL; }
+        if (add_fd_shard(st, fd, path, &sb, err_buf, err_cap) != 0) { tripi_st_close(st); return NULL; }
         return st;
     }
     if (!S_ISDIR(sb.st_mode)) {
+        close(fd);
         tripi_st_close(st);
-        st_set_err(err_buf, err_cap, "not a file or directory: %s", path);
+        st_set_err(err_buf, err_cap, "not a regular file or directory: %s", path);
         return NULL;
     }
 
     /* Scan directory for sorted *.safetensors files */
-    DIR *dp = opendir(path);
-    if (!dp) { tripi_st_close(st); st_set_err(err_buf, err_cap, "opendir failed: %s", path); return NULL; }
+    DIR *dp = fdopendir(fd);
+    if (!dp) {
+        close(fd);
+        tripi_st_close(st);
+        st_set_err(err_buf, err_cap, "fdopendir failed: %s", path);
+        return NULL;
+    }
     char **files = NULL;
     int nf = 0, capf = 0;
     bool oom = false;
+    bool path_too_long = false;
     struct dirent *de;
     while ((de = readdir(dp)) != NULL) {
         size_t l = strlen(de->d_name);
@@ -632,13 +712,24 @@ TriPiSafetensors *tripi_st_open(const char *path, char *err_buf, size_t err_cap)
                 capf = ncap;
             }
             char full[1024];
-            snprintf(full, sizeof(full), "%s/%s", path, de->d_name);
+            int fn = snprintf(full, sizeof(full), "%s/%s", path, de->d_name);
+            if (fn < 0 || (size_t)fn >= sizeof(full)) {
+                path_too_long = true;
+                break;
+            }
             char *dup = strdup(full);
             if (!dup) { oom = true; break; }
             files[nf++] = dup;
         }
     }
     closedir(dp);
+    if (path_too_long) {
+        for (int i = 0; i < nf; i++) free(files[i]);
+        free(files);
+        tripi_st_close(st);
+        st_set_err(err_buf, err_cap, "safetensors shard path truncated/too long in %s", path);
+        return NULL;
+    }
     if (oom) {
         for (int i = 0; i < nf; i++) free(files[i]);
         free(files);
@@ -711,8 +802,9 @@ const TriPiStTensor *tripi_st_find_fmt(const TriPiSafetensors *st, const char *f
     char buf[512];
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(buf, sizeof(buf), fmt, ap);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
+    if (n < 0 || (size_t)n >= sizeof(buf)) return NULL;
     return tripi_st_find(st, buf);
 }
 

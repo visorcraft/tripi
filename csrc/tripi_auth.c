@@ -49,6 +49,17 @@ typedef struct {
     char            fingerprint[TRIPI_AUTH_FINGERPRINT_HEX_LEN + 1u];
 } AuthKeySlot;
 
+/* Sliding-window sub-bucket configuration: 600 buckets x 0.1s = 60.0s window
+ * with 0.1s granularity (eliminates fixed-window 2x boundary bursts while keeping
+ * exact integer request/token accounting and O(1) amortized updates). */
+#define TRIPI_AUTH_SLIDING_SLOTS    600u
+#define TRIPI_AUTH_SLIDING_TICK_SEC 0.1
+
+typedef struct {
+    uint64_t requests;
+    uint64_t tokens;
+} AuthWindowSlot;
+
 typedef struct {
     bool                  active;
     char                  tenant_id[TRIPI_AUTH_TENANT_MAX_LEN + 1u];
@@ -56,14 +67,16 @@ typedef struct {
     pthread_mutex_t       mu;
     bool                  mu_init;
 
-    /* Mutable quota window state (guarded by mu) */
+    /* Mutable sliding-window quota state (guarded by mu) */
     bool                  window_initialized;
     double                window_start_sec;
+    int64_t               cur_tick;          /* floor(now / TRIPI_AUTH_SLIDING_TICK_SEC) */
     uint64_t              window_epoch;
     uint64_t              in_flight;
     uint64_t              requests_in_window;
     uint64_t              tokens_in_window;
     uint64_t              next_lease_id;
+    AuthWindowSlot       *ring;              /* TRIPI_AUTH_SLIDING_SLOTS sub-buckets */
 
     /* Cumulative accounting counters (guarded by mu) */
     uint64_t              total_acquires;
@@ -79,6 +92,7 @@ typedef struct {
     char     origins[TRIPI_AUTH_CORS_MAX_ORIGINS][TRIPI_AUTH_CORS_ITEM_MAX_LEN + 1u];
     size_t   n_origins;
     bool     wildcard_origin;
+    bool     localhost_default; /* NONE mode default: non-wildcard loopback-only */
     char     methods[TRIPI_AUTH_CORS_MAX_METHODS][32];
     size_t   n_methods;
     char     headers[TRIPI_AUTH_CORS_MAX_HEADERS][128];
@@ -408,13 +422,33 @@ static bool auth_valid_cors_header_str(const char *s, size_t len) {
     return true;
 }
 
-static void auth_cors_init_defaults(AuthCorsState *cs, bool legacy_wildcard) {
-    memset(cs, 0, sizeof(*cs));
-    if (legacy_wildcard) {
-        snprintf(cs->origins[0], sizeof(cs->origins[0]), "*");
-        cs->n_origins       = 1u;
-        cs->wildcard_origin = true;
+static bool auth_is_localhost_origin(const char *s, size_t len) {
+    if (!auth_valid_cors_origin_str(s, len, false)) return false;
+    size_t pos = 0u;
+    if (len > 7u && memcmp(s, "http://", 7u) == 0) {
+        pos = 7u;
+    } else if (len > 8u && memcmp(s, "https://", 8u) == 0) {
+        pos = 8u;
+    } else {
+        return false;
     }
+    const char *rest = s + pos;
+    size_t rlen = len - pos;
+    if (rlen >= 9u && memcmp(rest, "localhost", 9u) == 0 && (rlen == 9u || rest[9] == ':')) {
+        return true;
+    }
+    if (rlen >= 9u && memcmp(rest, "127.0.0.1", 9u) == 0 && (rlen == 9u || rest[9] == ':')) {
+        return true;
+    }
+    if (rlen >= 5u && memcmp(rest, "[::1]", 5u) == 0 && (rlen == 5u || rest[5] == ':')) {
+        return true;
+    }
+    return false;
+}
+
+static void auth_cors_init_defaults(AuthCorsState *cs, bool localhost_safe_default) {
+    memset(cs, 0, sizeof(*cs));
+    cs->localhost_default = localhost_safe_default;
     static const char *const DEF_METHODS[] = { "GET", "POST", "DELETE", "HEAD", "OPTIONS" };
     for (size_t i = 0; i < sizeof(DEF_METHODS) / sizeof(DEF_METHODS[0]); i++) {
         snprintf(cs->methods[i], sizeof(cs->methods[i]), "%s", DEF_METHODS[i]);
@@ -786,7 +820,14 @@ static int auth_find_or_add_tenant(struct TriPiAuthImpl *impl,
     size_t idx = impl->n_tenants;
     AuthTenantBucket *tb = &impl->tenants[idx];
     memset(tb, 0, sizeof(*tb));
+    tb->ring = (AuthWindowSlot *)calloc(TRIPI_AUTH_SLIDING_SLOTS, sizeof(AuthWindowSlot));
+    if (!tb->ring) {
+        auth_set_err(err_buf, err_cap, "OOM allocating tenant sliding window");
+        return -1;
+    }
     if (pthread_mutex_init(&tb->mu, NULL) != 0) {
+        free(tb->ring);
+        tb->ring = NULL;
         auth_set_err(err_buf, err_cap, "failed to initialize tenant quota mutex");
         return -1;
     }
@@ -938,6 +979,8 @@ static void auth_impl_destroy(struct TriPiAuthImpl *impl) {
             (void)pthread_mutex_destroy(&impl->tenants[i].mu);
             impl->tenants[i].mu_init = false;
         }
+        free(impl->tenants[i].ring);
+        impl->tenants[i].ring = NULL;
     }
     auth_secure_zero(impl->legacy_key_digest, sizeof(impl->legacy_key_digest));
     auth_secure_zero(impl->legacy_bearer_sha256_hex, sizeof(impl->legacy_bearer_sha256_hex));
@@ -968,7 +1011,8 @@ int tripi_auth_init_none(TriPiAuth *auth, char *err_buf, size_t err_cap) {
     }
     impl->mode          = TRIPI_AUTH_MODE_NONE;
     impl->admin_enabled = false;
-    auth_cors_init_defaults(&impl->cors, true); /* preserve legacy wildcard default */
+    /* NONE mode: localhost-safe non-wildcard CORS default unless explicitly configured. */
+    auth_cors_init_defaults(&impl->cors, true);
     auth->impl = impl;
     return 0;
 }
@@ -1006,7 +1050,8 @@ int tripi_auth_init_legacy_key(TriPiAuth *auth, const char *api_key,
     }
     impl->mode          = TRIPI_AUTH_MODE_LEGACY_KEY;
     impl->admin_enabled = false; /* NEVER implicitly elevate legacy key to admin */
-    auth_cors_init_defaults(&impl->cors, true);
+    /* Authenticated modes default CORS to disabled (fail-closed) unless explicitly configured. */
+    auth_cors_init_defaults(&impl->cors, false);
 
     /* Hash raw api_key and "Bearer <api_key>" immediately; never store plaintext key! */
     TriPiSha256 sha;
@@ -1643,32 +1688,59 @@ int tripi_auth_extract_http_req(const TriPiHttpReq *req,
         hdrs[n].value_len = strnlen(req->tenant_hdr, sizeof(req->tenant_hdr));
         n++;
     }
-    if (req->origin[0] != '\0') {
-        hdrs[n].name      = "Origin";
-        hdrs[n].name_len  = 6u;
-        hdrs[n].value     = req->origin;
-        hdrs[n].value_len = strnlen(req->origin, sizeof(req->origin));
-        n++;
+    if (req->has_origin || req->origin[0] != '\0') {
+        if (req->origin_dup || req->origin_truncated || req->origin[0] == '\0') {
+            out->has_origin     = true;
+            out->origin_invalid = true;
+        } else {
+            hdrs[n].name      = "Origin";
+            hdrs[n].name_len  = 6u;
+            hdrs[n].value     = req->origin;
+            hdrs[n].value_len = strnlen(req->origin, sizeof(req->origin));
+            n++;
+        }
     }
-    if (req->cors_req_method[0] != '\0') {
-        hdrs[n].name      = "Access-Control-Request-Method";
-        hdrs[n].name_len  = 29u;
-        hdrs[n].value     = req->cors_req_method;
-        hdrs[n].value_len = strnlen(req->cors_req_method, sizeof(req->cors_req_method));
-        n++;
+    if (req->has_cors_req_method || req->cors_req_method[0] != '\0') {
+        if (req->cors_req_method_dup || req->cors_req_method[0] == '\0') {
+            out->has_cors_req_method     = true;
+            out->cors_req_method_invalid = true;
+        } else {
+            hdrs[n].name      = "Access-Control-Request-Method";
+            hdrs[n].name_len  = 29u;
+            hdrs[n].value     = req->cors_req_method;
+            hdrs[n].value_len = strnlen(req->cors_req_method, sizeof(req->cors_req_method));
+            n++;
+        }
     }
-    if (req->cors_req_headers[0] != '\0') {
-        hdrs[n].name      = "Access-Control-Request-Headers";
-        hdrs[n].name_len  = 30u;
-        hdrs[n].value     = req->cors_req_headers;
-        hdrs[n].value_len = strnlen(req->cors_req_headers, sizeof(req->cors_req_headers));
-        n++;
+    if (req->has_cors_req_headers || req->cors_req_headers[0] != '\0') {
+        if (req->cors_req_headers_dup || req->cors_req_headers_truncated) {
+            out->has_cors_req_headers     = true;
+            out->cors_req_headers_invalid = true;
+        } else {
+            hdrs[n].name      = "Access-Control-Request-Headers";
+            hdrs[n].name_len  = 30u;
+            hdrs[n].value     = req->cors_req_headers;
+            hdrs[n].value_len = strnlen(req->cors_req_headers, sizeof(req->cors_req_headers));
+            n++;
+        }
     }
 
     int rc = tripi_auth_parse_raw_headers(hdrs, n, out, err_buf, err_cap);
     if (req->tenant_hdr_truncated) {
         out->has_tenant_hdr     = true;
         out->tenant_hdr_invalid = true;
+    }
+    if (req->origin_dup || req->origin_truncated) {
+        out->has_origin     = true;
+        out->origin_invalid = true;
+    }
+    if (req->cors_req_method_dup) {
+        out->has_cors_req_method     = true;
+        out->cors_req_method_invalid = true;
+    }
+    if (req->cors_req_headers_dup || req->cors_req_headers_truncated) {
+        out->has_cors_req_headers     = true;
+        out->cors_req_headers_invalid = true;
     }
     return rc;
 }
@@ -1677,17 +1749,114 @@ int tripi_auth_extract_http_req(const TriPiHttpReq *req,
  * Route Classification & CORS Preflight Evaluation
  * ============================================================================ */
 
-static bool path_has_dotdot(const char *path) {
-    if (!path) return false;
-    const char *p = path;
-    while (*p && *p != '?') {
-        if (p[0] == '/' && p[1] == '.' && p[2] == '.' &&
-            (p[3] == '/' || p[3] == '?' || p[3] == '\0')) {
-            return true;
+/* Normalize path (up to '?') while detecting traversal/smuggling patterns:
+ *   - double slashes '//'
+ *   - backslashes '\' or '%5c'/'%5C'
+ *   - encoded slashes '%2f'/'%2F'
+ *   - dot/dotdot segments including case-insensitive '%2e' / '%2E' encodings
+ *   - malformed percent escapes or '%00'
+ * Populates canonical RFC 3986 dot-segment-resolved path into norm[] so both raw
+ * and resolved targets are checked against sensitive route classes (ADMIN/RECALL/METRICS),
+ * while PUBLIC routes are NEVER matched when *out_suspicious is true. */
+static void auth_normalize_path(const char *path, char *norm, size_t norm_cap,
+                                bool *out_suspicious) {
+    if (norm && norm_cap > 0u) norm[0] = '\0';
+    if (out_suspicious) *out_suspicious = false;
+    if (!path || !path[0]) return;
+
+    char decoded[512];
+    size_t dlen = 0u;
+    bool suspicious = false;
+
+    for (size_t i = 0u; path[i] != '\0' && path[i] != '?'; ) {
+        unsigned char ch = (unsigned char)path[i];
+        if (ch == '\\') {
+            suspicious = true;
+            if (dlen + 1u < sizeof(decoded)) decoded[dlen++] = '/';
+            i++;
+            continue;
         }
-        p++;
+        if (ch == '/' && path[i + 1u] == '/') {
+            suspicious = true;
+        }
+        if (ch == '%') {
+            int hi = (path[i + 1u] != '\0') ? auth_hex_val((unsigned char)path[i + 1u]) : -1;
+            int lo = (hi >= 0 && path[i + 2u] != '\0') ? auth_hex_val((unsigned char)path[i + 2u]) : -1;
+            if (hi < 0 || lo < 0) {
+                suspicious = true;
+                if (dlen + 1u < sizeof(decoded)) decoded[dlen++] = (char)ch;
+                i++;
+                continue;
+            }
+            unsigned char byte = (unsigned char)((hi << 4) | lo);
+            if (byte == 0u || byte == '/' || byte == '\\') {
+                suspicious = true;
+                if (byte != 0u && dlen + 1u < sizeof(decoded)) decoded[dlen++] = '/';
+                i += 3u;
+                continue;
+            }
+            if (byte == '.') {
+                suspicious = true;
+                if (dlen + 1u < sizeof(decoded)) decoded[dlen++] = '.';
+                i += 3u;
+                continue;
+            }
+            /* Preserve other percent-encodings verbatim (case-normalized not needed) */
+            for (size_t k = 0u; k < 3u && dlen + 1u < sizeof(decoded); k++) {
+                decoded[dlen++] = path[i + k];
+            }
+            i += 3u;
+            continue;
+        }
+        if (dlen + 1u < sizeof(decoded)) decoded[dlen++] = (char)ch;
+        i++;
     }
-    return false;
+    decoded[dlen] = '\0';
+
+    /* Collapse slashes and resolve '.' / '..' segments into norm[] */
+    size_t seg_starts[128];
+    size_t seg_lens[128];
+    size_t n_segs = 0u;
+    size_t pos = 0u;
+    while (pos < dlen) {
+        while (pos < dlen && decoded[pos] == '/') pos++;
+        if (pos >= dlen) break;
+        size_t start = pos;
+        while (pos < dlen && decoded[pos] != '/') pos++;
+        size_t slen = pos - start;
+        if (slen == 1u && decoded[start] == '.') {
+            suspicious = true;
+            continue;
+        }
+        if (slen == 2u && decoded[start] == '.' && decoded[start + 1u] == '.') {
+            suspicious = true;
+            if (n_segs > 0u) n_segs--;
+            continue;
+        }
+        if (n_segs < sizeof(seg_starts) / sizeof(seg_starts[0])) {
+            seg_starts[n_segs] = start;
+            seg_lens[n_segs]   = slen;
+            n_segs++;
+        } else {
+            suspicious = true;
+        }
+    }
+
+    if (out_suspicious) *out_suspicious = suspicious;
+    if (!norm || norm_cap == 0u) return;
+
+    if (n_segs == 0u) {
+        snprintf(norm, norm_cap, "/");
+        return;
+    }
+    size_t w = 0u;
+    for (size_t i = 0u; i < n_segs; i++) {
+        if (w + 1u + seg_lens[i] >= norm_cap) break;
+        norm[w++] = '/';
+        memcpy(norm + w, decoded + seg_starts[i], seg_lens[i]);
+        w += seg_lens[i];
+    }
+    norm[w] = '\0';
 }
 
 static bool path_exact_or_query(const char *path, const char *base) {
@@ -1702,6 +1871,16 @@ static bool path_exact_or_prefix(const char *path, const char *base) {
     return (path[blen] == '\0' || path[blen] == '/' || path[blen] == '?');
 }
 
+static bool path_is_admin_prefix(const char *p) {
+    return path_exact_or_prefix(p, "/v1/admin") ||
+           path_exact_or_prefix(p, "/api/create") ||
+           path_exact_or_prefix(p, "/api/copy") ||
+           path_exact_or_prefix(p, "/api/delete") ||
+           path_exact_or_prefix(p, "/api/pull") ||
+           path_exact_or_prefix(p, "/api/push") ||
+           path_exact_or_prefix(p, "/api/blobs");
+}
+
 TriPiAuthRouteClass tripi_auth_classify_route(const char *method, const char *path,
                                               const TriPiHttpRoute *matched_route) {
     if (method && strcmp(method, "OPTIONS") == 0) {
@@ -1709,24 +1888,20 @@ TriPiAuthRouteClass tripi_auth_classify_route(const char *method, const char *pa
     }
 
     const char *p = (path && path[0]) ? path : "";
-    bool has_traversal = path_has_dotdot(p);
+    char norm[512];
+    bool suspicious = false;
+    auth_normalize_path(p, norm, sizeof(norm), &suspicious);
 
-    /* Explicit admin flag or admin / model-mutation path prefix always wins */
+    /* Explicit admin flag or admin / model-mutation path prefix (raw OR normalized) always wins */
     if (matched_route && (matched_route->flags & TRIPI_HTTP_ROUTE_ADMIN)) {
         return TRIPI_AUTH_ROUTE_ADMIN;
     }
-    if (path_exact_or_prefix(p, "/v1/admin") ||
-        path_exact_or_prefix(p, "/api/create") ||
-        path_exact_or_prefix(p, "/api/copy") ||
-        path_exact_or_prefix(p, "/api/delete") ||
-        path_exact_or_prefix(p, "/api/pull") ||
-        path_exact_or_prefix(p, "/api/push") ||
-        path_exact_or_prefix(p, "/api/blobs")) {
+    if (path_is_admin_prefix(p) || path_is_admin_prefix(norm)) {
         return TRIPI_AUTH_ROUTE_ADMIN;
     }
 
-    /* Public liveness/readiness: strictly GET/HEAD exact /health or /ready, no traversal */
-    if (!has_traversal) {
+    /* Public liveness/readiness: strictly GET/HEAD exact /health or /ready, ZERO traversal or '//' */
+    if (!suspicious) {
         if (matched_route && (matched_route->flags & TRIPI_HTTP_ROUTE_PUBLIC)) {
             return TRIPI_AUTH_ROUTE_PUBLIC;
         }
@@ -1736,16 +1911,17 @@ TriPiAuthRouteClass tripi_auth_classify_route(const char *method, const char *pa
         }
     }
 
-    /* Metrics routes */
+    /* Metrics routes (raw OR normalized) */
     if (matched_route && (matched_route->flags & TRIPI_HTTP_ROUTE_METRICS)) {
         return TRIPI_AUTH_ROUTE_METRICS;
     }
-    if (!has_traversal && path_exact_or_prefix(p, "/metrics")) {
+    if ((!suspicious && path_exact_or_prefix(p, "/metrics")) ||
+        path_exact_or_prefix(norm, "/metrics")) {
         return TRIPI_AUTH_ROUTE_METRICS;
     }
 
-    /* Shared recall & tool archive routes (including MCP server HTTP path) */
-    if (path_exact_or_prefix(p, "/v1/recall")) {
+    /* Shared recall & tool archive routes (raw OR normalized) */
+    if (path_exact_or_prefix(p, "/v1/recall") || path_exact_or_prefix(norm, "/v1/recall")) {
         return TRIPI_AUTH_ROUTE_RECALL;
     }
 
@@ -1772,6 +1948,15 @@ static bool cors_origin_matches(const AuthCorsState *cs, const char *origin,
     if (!origin || !origin[0]) return false;
     size_t olen = strlen(origin);
     if (!auth_valid_cors_origin_str(origin, olen, false)) return false;
+
+    if (cs->localhost_default) {
+        if (auth_is_localhost_origin(origin, olen)) {
+            if (out_allow && out_cap > 0u) snprintf(out_allow, out_cap, "%s", origin);
+            if (out_vary) *out_vary = true;
+            return true;
+        }
+        return false;
+    }
 
     for (size_t i = 0; i < cs->n_origins; i++) {
         if (strcmp(cs->origins[i], origin) == 0) {
@@ -2048,6 +2233,21 @@ static void populate_legacy_principal(const struct TriPiAuthImpl *impl,
     }
 }
 
+static void populate_decision_cors_for_origin(const TriPiAuth *auth,
+                                              const TriPiAuthExtractedHeaders *ext,
+                                              TriPiHttpAuthzDecision *dec) {
+    if (!auth || !ext || !dec || dec->action != TRIPI_HTTP_AUTHZ_ALLOW) return;
+    if (!ext->has_origin || ext->origin_invalid || ext->origin[0] == '\0') return;
+    char allow_orig[TRIPI_AUTH_CORS_ITEM_MAX_LEN + 1u];
+    bool vary = false, creds = false;
+    if (tripi_auth_eval_cors_origin(auth, ext->origin, allow_orig, sizeof(allow_orig),
+                                    &vary, &creds)) {
+        snprintf(dec->cors_allow_origin, sizeof(dec->cors_allow_origin), "%s", allow_orig);
+        dec->cors_vary_origin       = vary;
+        dec->cors_allow_credentials = creds;
+    }
+}
+
 int tripi_auth_authorize_extracted(const TriPiAuth *auth,
                                    const char *method,
                                    const char *path,
@@ -2104,15 +2304,58 @@ int tripi_auth_authorize_extracted(const TriPiAuth *auth,
             return -1;
         }
         set_decision(out_decision, TRIPI_HTTP_AUTHZ_ALLOW, 204, "No Content", NULL, false);
+        if (out_decision) {
+            snprintf(out_decision->cors_allow_origin, sizeof(out_decision->cors_allow_origin),
+                     "%s", cdec.allow_origin);
+            out_decision->cors_vary_origin       = cdec.vary_origin;
+            out_decision->cors_allow_credentials = cdec.allow_credentials;
+            if (tripi_auth_format_cors_headers(&cdec, out_decision->cors_preflight_headers,
+                                               sizeof(out_decision->cors_preflight_headers)) < 0) {
+                out_decision->cors_preflight_headers[0] = '\0';
+            }
+        }
         return 0;
     }
 
-    /* 2. Public liveness (/health) and readiness (/ready) probes */
+    /* 1b. Duplicate or oversized Origin header fails closed on all methods */
+    if (ext->origin_invalid) {
+        set_decision(out_decision, TRIPI_HTTP_AUTHZ_DENY, 400, "Bad Request",
+                     "malformed, oversized, or duplicate Origin header", false);
+        return -1;
+    }
+
+    /* 2. Public liveness (/health) and readiness (/ready) probes:
+     *    Always allow unauthenticated liveness probes, while ALSO authenticating valid
+     *    credentials when presented so authenticated /health callers receive full metadata. */
     if (rclass == TRIPI_AUTH_ROUTE_PUBLIC) {
+        bool pub_authed = false;
         local_p.mode = impl->mode;
         snprintf(local_p.key_id, sizeof(local_p.key_id), "public");
+        if (ext->cred_status == TRIPI_AUTH_CRED_OK) {
+            if (impl->mode == TRIPI_AUTH_MODE_LEGACY_KEY &&
+                auth_ct_eq32(ext->token_digest, impl->legacy_key_digest) == 1u) {
+                populate_legacy_principal(impl, ext, true, &local_p);
+                pub_authed = true;
+            } else if (impl->mode == TRIPI_AUTH_MODE_SCOPED) {
+                uint32_t kidx = UINT32_MAX;
+                if (auth_match_scoped_key_ct(impl, ext->token_digest, &kidx) && kidx < impl->n_keys) {
+                    const AuthKeySlot      *ks = &impl->keys[kidx];
+                    const AuthTenantBucket *tb = &impl->tenants[ks->tenant_index];
+                    local_p.mode          = TRIPI_AUTH_MODE_SCOPED;
+                    local_p.authenticated = true;
+                    local_p.key_index     = kidx;
+                    local_p.tenant_index  = ks->tenant_index;
+                    local_p.scopes        = ks->scopes;
+                    snprintf(local_p.tenant_id, sizeof(local_p.tenant_id), "%s", tb->tenant_id);
+                    snprintf(local_p.key_id, sizeof(local_p.key_id), "%s", ks->key_id);
+                    snprintf(local_p.fingerprint, sizeof(local_p.fingerprint), "%s", ks->fingerprint);
+                    pub_authed = true;
+                }
+            }
+        }
         if (out_principal) *out_principal = local_p;
-        set_decision(out_decision, TRIPI_HTTP_AUTHZ_ALLOW, 200, "OK", NULL, false);
+        set_decision(out_decision, TRIPI_HTTP_AUTHZ_ALLOW, 200, "OK", NULL, pub_authed);
+        populate_decision_cors_for_origin(auth, ext, out_decision);
         return 0;
     }
 
@@ -2135,10 +2378,12 @@ int tripi_auth_authorize_extracted(const TriPiAuth *auth,
 
     /* 4. Mode-specific authentication & access policy matrix */
     if (impl->mode == TRIPI_AUTH_MODE_NONE) {
-        /* Reject duplicate/conflicting/invalid tenant headers even in legacy mode */
-        if (ext->has_tenant_hdr && (ext->tenant_hdr_conflicting || ext->tenant_hdr_invalid)) {
+        /* Reject duplicate/conflicting/invalid tenant headers across all modes */
+        if (ext->has_tenant_hdr &&
+            (ext->tenant_hdr_conflicting || ext->tenant_hdr_invalid || ext->tenant_hdr_empty ||
+             !tripi_auth_tenant_id_valid(ext->tenant_hdr, strlen(ext->tenant_hdr)))) {
             set_decision(out_decision, TRIPI_HTTP_AUTHZ_DENY, 400, "Bad Request",
-                         "invalid, oversized, or conflicting tenant header", false);
+                         "invalid, empty, oversized, or conflicting tenant header", false);
             return -1;
         }
         if (rclass == TRIPI_AUTH_ROUTE_ADMIN) {
@@ -2150,6 +2395,7 @@ int tripi_auth_authorize_extracted(const TriPiAuth *auth,
         populate_legacy_principal(impl, ext, false, &local_p);
         if (out_principal) *out_principal = local_p;
         set_decision(out_decision, TRIPI_HTTP_AUTHZ_ALLOW, 200, "OK", NULL, false);
+        populate_decision_cors_for_origin(auth, ext, out_decision);
         return 0;
     }
 
@@ -2168,9 +2414,11 @@ int tripi_auth_authorize_extracted(const TriPiAuth *auth,
         populate_legacy_principal(impl, ext, true, &local_p);
         if (out_principal) *out_principal = local_p;
 
-        if (ext->has_tenant_hdr && (ext->tenant_hdr_conflicting || ext->tenant_hdr_invalid)) {
+        if (ext->has_tenant_hdr &&
+            (ext->tenant_hdr_conflicting || ext->tenant_hdr_invalid || ext->tenant_hdr_empty ||
+             !tripi_auth_tenant_id_valid(ext->tenant_hdr, strlen(ext->tenant_hdr)))) {
             set_decision(out_decision, TRIPI_HTTP_AUTHZ_DENY, 400, "Bad Request",
-                         "invalid, oversized, or conflicting tenant header", true);
+                         "invalid, empty, oversized, or conflicting tenant header", true);
             return -1;
         }
         if (rclass == TRIPI_AUTH_ROUTE_ADMIN) {
@@ -2180,6 +2428,7 @@ int tripi_auth_authorize_extracted(const TriPiAuth *auth,
             return -1;
         }
         set_decision(out_decision, TRIPI_HTTP_AUTHZ_ALLOW, 200, "OK", NULL, true);
+        populate_decision_cors_for_origin(auth, ext, out_decision);
         return 0;
     }
 
@@ -2247,6 +2496,7 @@ int tripi_auth_authorize_extracted(const TriPiAuth *auth,
             return -1;
         }
         set_decision(out_decision, TRIPI_HTTP_AUTHZ_ALLOW, 200, "OK", NULL, true);
+        populate_decision_cors_for_origin(auth, ext, out_decision);
         return 0;
     }
 
@@ -2257,6 +2507,7 @@ int tripi_auth_authorize_extracted(const TriPiAuth *auth,
             return -1;
         }
         set_decision(out_decision, TRIPI_HTTP_AUTHZ_ALLOW, 200, "OK", NULL, true);
+        populate_decision_cors_for_origin(auth, ext, out_decision);
         return 0;
     }
 
@@ -2267,6 +2518,7 @@ int tripi_auth_authorize_extracted(const TriPiAuth *auth,
         return -1;
     }
     set_decision(out_decision, TRIPI_HTTP_AUTHZ_ALLOW, 200, "OK", NULL, true);
+    populate_decision_cors_for_origin(auth, ext, out_decision);
     return 0;
 }
 
@@ -2398,10 +2650,22 @@ int tripi_auth_resolve_tenant_parts(const TriPiAuth *auth,
         return 0;
     }
 
-    /* ---- Legacy modes (NONE / LEGACY_KEY): preserve exact namespace & length checks ---- */
+    /* ---- Legacy modes (NONE / LEGACY_KEY): enforce tripi_auth_tenant_id_valid() across ALL modes ---- */
     if (hdr_tenant_truncated) {
         if (out_http_status) *out_http_status = 400;
         auth_set_err(err_buf, err_cap, "tenant_id exceeds maximum length of 63 bytes");
+        return -1;
+    }
+    if (hdr_tenant_len > 0u && !tripi_auth_tenant_id_valid(hdr_tenant, hdr_tenant_len)) {
+        if (out_http_status) *out_http_status = 400;
+        auth_set_err(err_buf, err_cap,
+                     "invalid tenant header format (must match [A-Za-z0-9][A-Za-z0-9._-]{0,62} without '..')");
+        return -1;
+    }
+    if (body_tenant_len > 0u && !tripi_auth_tenant_id_valid(body_tenant, body_tenant_len)) {
+        if (out_http_status) *out_http_status = 400;
+        auth_set_err(err_buf, err_cap,
+                     "invalid tenant_id in request body (must match [A-Za-z0-9][A-Za-z0-9._-]{0,62} without '..')");
         return -1;
     }
 
@@ -2609,24 +2873,100 @@ bool tripi_auth_quota_lease_is_active(const TriPiAuthQuotaLease *lease) {
     return ((st & (LEASE_FLAG_ACQUIRED | LEASE_FLAG_RELEASED)) == LEASE_FLAG_ACQUIRED);
 }
 
+static int64_t sliding_tick_for_time(double now) {
+    if (!isfinite(now) || now <= 0.0) return 0;
+    double scaled = floor((now + 1e-9) / TRIPI_AUTH_SLIDING_TICK_SEC);
+    if (scaled >= (double)(INT64_MAX / 2)) return INT64_MAX / 2;
+    return (int64_t)scaled;
+}
+
+static size_t sliding_slot_index(int64_t tick) {
+    int64_t m = tick % (int64_t)TRIPI_AUTH_SLIDING_SLOTS;
+    if (m < 0) m += (int64_t)TRIPI_AUTH_SLIDING_SLOTS;
+    return (size_t)m;
+}
+
 static void refresh_window_locked(AuthTenantBucket *tb, double now) {
-    if (!tb->window_initialized || now < tb->window_start_sec ||
-        (now - tb->window_start_sec) >= TRIPI_AUTH_WINDOW_SECONDS) {
+    int64_t now_tick = sliding_tick_for_time(now);
+    if (!tb->window_initialized || now_tick < tb->cur_tick) {
+        if (tb->ring) {
+            memset(tb->ring, 0, TRIPI_AUTH_SLIDING_SLOTS * sizeof(AuthWindowSlot));
+        }
+        tb->cur_tick           = now_tick;
         tb->window_start_sec   = now;
         tb->window_epoch++;
         tb->requests_in_window = 0u;
         tb->tokens_in_window   = 0u;
         tb->window_initialized = true;
+        return;
     }
+
+    int64_t delta = now_tick - tb->cur_tick;
+    if (delta == 0) return;
+
+    if (delta >= (int64_t)TRIPI_AUTH_SLIDING_SLOTS) {
+        if (tb->ring) {
+            memset(tb->ring, 0, TRIPI_AUTH_SLIDING_SLOTS * sizeof(AuthWindowSlot));
+        }
+        tb->requests_in_window = 0u;
+        tb->tokens_in_window   = 0u;
+    } else if (tb->ring) {
+        for (int64_t step = 1; step <= delta; step++) {
+            size_t idx = sliding_slot_index(tb->cur_tick + step);
+            uint64_t old_r = tb->ring[idx].requests;
+            uint64_t old_t = tb->ring[idx].tokens;
+            tb->requests_in_window = (tb->requests_in_window >= old_r)
+                                   ? (tb->requests_in_window - old_r) : 0u;
+            tb->tokens_in_window   = (tb->tokens_in_window >= old_t)
+                                   ? (tb->tokens_in_window - old_t) : 0u;
+            tb->ring[idx].requests = 0u;
+            tb->ring[idx].tokens   = 0u;
+        }
+    }
+    tb->cur_tick         = now_tick;
+    tb->window_start_sec = (double)(now_tick - (int64_t)TRIPI_AUTH_SLIDING_SLOTS + 1) * TRIPI_AUTH_SLIDING_TICK_SEC;
+    if (tb->window_start_sec < 0.0) tb->window_start_sec = 0.0;
+    tb->window_epoch++;
 }
 
-static int compute_retry_after_window(const AuthTenantBucket *tb, double now) {
-    double elapsed = now - tb->window_start_sec;
-    double rem     = TRIPI_AUTH_WINDOW_SECONDS - elapsed;
-    int sec = (rem > 0.0) ? (int)ceil(rem) : 1;
-    if (sec < 1)  sec = 1;
-    if (sec > 60) sec = 60;
-    return sec;
+static int compute_retry_after_sliding(const AuthTenantBucket *tb, double now,
+                                       bool for_rpm, uint64_t needed_tokens) {
+    if (!tb || !tb->ring) return 1;
+    if (!for_rpm && needed_tokens > tb->limits.tpm) return 60;
+
+    int64_t oldest_tick = tb->cur_tick - (int64_t)TRIPI_AUTH_SLIDING_SLOTS + 1;
+    uint64_t freed_reqs = 0u;
+    uint64_t freed_toks = 0u;
+
+    for (uint32_t offset = 0u; offset < TRIPI_AUTH_SLIDING_SLOTS; offset++) {
+        int64_t t = oldest_tick + (int64_t)offset;
+        if (t < 0) continue;
+        const AuthWindowSlot *sl = &tb->ring[sliding_slot_index(t)];
+        if (sl->requests == 0u && sl->tokens == 0u) continue;
+        freed_reqs = sat_add_u64(freed_reqs, sl->requests);
+        freed_toks = sat_add_u64(freed_toks, sl->tokens);
+
+        bool enough = false;
+        if (for_rpm) {
+            uint64_t rem_reqs = (tb->requests_in_window > freed_reqs)
+                              ? (tb->requests_in_window - freed_reqs) : 0u;
+            enough = (rem_reqs < tb->limits.rpm);
+        } else {
+            uint64_t rem_toks = (tb->tokens_in_window > freed_toks)
+                              ? (tb->tokens_in_window - freed_toks) : 0u;
+            enough = (rem_toks <= tb->limits.tpm - needed_tokens);
+        }
+        if (enough) {
+            /* Slot `t` ages out at tick `t + TRIPI_AUTH_SLIDING_SLOTS`. */
+            double expire_sec = (double)(t + (int64_t)TRIPI_AUTH_SLIDING_SLOTS) * TRIPI_AUTH_SLIDING_TICK_SEC;
+            double rem = expire_sec - now;
+            int sec = (rem > 0.0) ? (int)ceil(rem) : 1;
+            if (sec < 1)  sec = 1;
+            if (sec > 60) sec = 60;
+            return sec;
+        }
+    }
+    return 60;
 }
 
 static void set_quota_res(TriPiAuthQuotaResult *out, TriPiAuthQuotaStatus status,
@@ -2704,9 +3044,9 @@ TriPiAuthQuotaStatus tripi_auth_quota_acquire(TriPiAuth *auth,
         return TRIPI_AUTH_QUOTA_DENY_CONCURRENT;
     }
 
-    /* 2. RPM check */
+    /* 2. RPM check (sliding window) */
     if (tb->requests_in_window >= tb->limits.rpm) {
-        int retry_s = compute_retry_after_window(tb, now);
+        int retry_s = compute_retry_after_sliding(tb, now, true, 0u);
         tb->denied_rpm++;
         pthread_mutex_unlock(&tb->mu);
         tripi_auth_quota_lease_init(lease);
@@ -2715,10 +3055,10 @@ TriPiAuthQuotaStatus tripi_auth_quota_acquire(TriPiAuth *auth,
         return TRIPI_AUTH_QUOTA_DENY_RPM;
     }
 
-    /* 3. Bounded token budget (TPM) check (overflow-safe) */
+    /* 3. Bounded token budget (TPM) check (overflow-safe sliding window) */
     if (reserved_tokens > tb->limits.tpm ||
         tb->tokens_in_window > tb->limits.tpm - reserved_tokens) {
-        int retry_s = compute_retry_after_window(tb, now);
+        int retry_s = compute_retry_after_sliding(tb, now, false, reserved_tokens);
         tb->denied_tpm++;
         pthread_mutex_unlock(&tb->mu);
         tripi_auth_quota_lease_init(lease);
@@ -2727,20 +3067,25 @@ TriPiAuthQuotaStatus tripi_auth_quota_acquire(TriPiAuth *auth,
         return TRIPI_AUTH_QUOTA_DENY_TPM;
     }
 
-    /* All three checks passed: commit atomically under tb->mu */
+    /* All three checks passed: commit atomically into current sliding sub-bucket */
     tb->in_flight++;
     tb->requests_in_window++;
     tb->tokens_in_window += reserved_tokens;
+    if (tb->ring) {
+        size_t sidx = sliding_slot_index(tb->cur_tick);
+        tb->ring[sidx].requests++;
+        tb->ring[sidx].tokens = sat_add_u64(tb->ring[sidx].tokens, reserved_tokens);
+    }
     tb->total_acquires++;
-    uint64_t lid   = ++tb->next_lease_id;
-    uint64_t epoch = tb->window_epoch;
+    uint64_t lid        = ++tb->next_lease_id;
+    uint64_t lease_tick = (uint64_t)(tb->cur_tick >= 0 ? tb->cur_tick : 0);
 
     pthread_mutex_unlock(&tb->mu);
 
     lease->auth              = auth;
     lease->tenant_index      = principal->tenant_index;
     lease->lease_id          = lid;
-    lease->window_epoch      = epoch;
+    lease->window_epoch      = lease_tick;
     lease->reserved_tokens   = reserved_tokens;
     lease->reconciled_tokens = 0u;
     __atomic_store_n(&lease->state, LEASE_FLAG_ACQUIRED, __ATOMIC_RELEASE);
@@ -2815,21 +3160,31 @@ TriPiAuthLeaseStatus tripi_auth_quota_reconcile(TriPiAuthQuotaLease *lease,
     refresh_window_locked(tb, now);
 
     uint64_t reserved = lease->reserved_tokens;
-    if (tb->window_epoch == lease->window_epoch) {
-        /* Same minute window: adjust reserved tokens to exact actual work */
+    int64_t  ltick    = (int64_t)lease->window_epoch;
+    bool     in_win   = (tb->cur_tick >= ltick &&
+                         (tb->cur_tick - ltick) < (int64_t)TRIPI_AUTH_SLIDING_SLOTS);
+    if (in_win && tb->ring) {
+        size_t sidx = sliding_slot_index(ltick);
         if (actual <= reserved) {
             uint64_t refund = reserved - actual;
-            tb->tokens_in_window = (tb->tokens_in_window >= refund)
-                                 ? (tb->tokens_in_window - refund) : 0u;
+            if (refund > tb->ring[sidx].tokens) refund = tb->ring[sidx].tokens;
+            tb->ring[sidx].tokens -= refund;
+            tb->tokens_in_window   = (tb->tokens_in_window >= refund)
+                                   ? (tb->tokens_in_window - refund) : 0u;
         } else {
             uint64_t extra = actual - reserved;
-            tb->tokens_in_window = sat_add_u64(tb->tokens_in_window, extra);
+            tb->ring[sidx].tokens = sat_add_u64(tb->ring[sidx].tokens, extra);
+            tb->tokens_in_window  = sat_add_u64(tb->tokens_in_window, extra);
         }
     } else {
-        /* Minute window rolled over during request execution:
-         * Never subtract old-window reservation from new window; charge only unreserved overrun. */
+        /* Lease's acquisition sub-bucket has aged out of the 60s sliding window:
+         * Never subtract old reservation from active window; charge only unreserved overrun. */
         if (actual > reserved) {
             uint64_t extra = actual - reserved;
+            if (tb->ring) {
+                size_t cidx = sliding_slot_index(tb->cur_tick);
+                tb->ring[cidx].tokens = sat_add_u64(tb->ring[cidx].tokens, extra);
+            }
             tb->tokens_in_window = sat_add_u64(tb->tokens_in_window, extra);
         }
     }
@@ -2899,6 +3254,9 @@ int tripi_auth_tenant_quota_snapshot(const TriPiAuth *auth, const char *tenant_i
         if (strcmp(tb->tenant_id, tenant_id) == 0) {
             memset(out, 0, sizeof(*out));
             pthread_mutex_lock(&tb->mu);
+            if (tb->window_initialized) {
+                refresh_window_locked(tb, auth_now_sec(impl));
+            }
             snprintf(out->tenant_id, sizeof(out->tenant_id), "%s", tb->tenant_id);
             out->limits                  = tb->limits;
             out->in_flight               = tb->in_flight;

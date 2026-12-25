@@ -189,7 +189,10 @@ static void *tripi_cix_dflash2_ctx_current(void) {
     return (g_cur_DF == &g_default_DF) ? NULL : (void *)g_cur_DF;
 }
 void *tripi_cix_dflash2_ctx_create(void) {
-    return calloc(1, sizeof(DFlash2State));
+    void *p = NULL;
+    if (posix_memalign(&p, 64, sizeof(DFlash2State)) != 0 || !p) return NULL;
+    memset(p, 0, sizeof(DFlash2State));
+    return p;
 }
 void *tripi_cix_dflash2_ctx_bind(void *ctx) {
     void *prev = (g_cur_DF == &g_default_DF) ? NULL : (void *)g_cur_DF;
@@ -2484,7 +2487,7 @@ int tripi_dflash2_init_ex(
     if (topk <= 0 || topk > DF_MAX_TOPK) return -1;
     if (has_sel && (rank <= 0 || rank > DF_MAX_RANK || (rank % 4) != 0)) return -1;
     if (!has_sel && (rank < 0 || rank > DF_MAX_RANK)) return -1;
-    if (!S.pool_ready) tripi_init_pool(7, NULL);
+    if (!S.pool_ready && tripi_init_pool(7, NULL) != 0) return -1;
     if (DF.active) tripi_dflash2_free();
     memset(&DF, 0, sizeof(DF));
     DF.active = 1;
@@ -2661,7 +2664,7 @@ int tripi_dspark_init(
                                 body_fmt, head_fmt, head_N, is_swa, fc_w, enc_norm,
                                 out_norm, head_w, emb_wq, emb_ws, layers) != 0) return -1;
     if (rank < 0 || rank > DF_MAX_RANK || (rank > 0 && (rank % 4) != 0)) return -1;
-    if (!S.pool_ready) tripi_init_pool(7, NULL);
+    if (!S.pool_ready && tripi_init_pool(7, NULL) != 0) return -1;
     if (DF.active) tripi_dflash2_free();
     memset(&DF, 0, sizeof(DF));
     DF.active = 1;
@@ -3094,7 +3097,10 @@ static void *tripi_cix_zaya_ctx_current(void) {
     return (g_cur_ZD == &g_default_ZD) ? NULL : (void *)g_cur_ZD;
 }
 void *tripi_cix_zaya_ctx_create(void) {
-    return calloc(1, sizeof(ZayaDraftState));
+    void *p = NULL;
+    if (posix_memalign(&p, 64, sizeof(ZayaDraftState)) != 0 || !p) return NULL;
+    memset(p, 0, sizeof(ZayaDraftState));
+    return p;
 }
 void *tripi_cix_zaya_ctx_bind(void *ctx) {
     void *prev = (g_cur_ZD == &g_default_ZD) ? NULL : (void *)g_cur_ZD;
@@ -3308,7 +3314,7 @@ int tripi_zaya_draft_init(
     const int8_t *mk_w1_wq, const uint16_t *mk_w1_ws,
     const int8_t *mk_w2_wq, const uint16_t *mk_w2_ws
 ) {
-    if (!S.pool_ready) tripi_init_pool(7, NULL);
+    if (!S.pool_ready && tripi_init_pool(7, NULL) != 0) return -1;
     if (ZD.active) tripi_zaya_draft_free();
     memset(&ZD, 0, sizeof(ZD));
     if (H <= 0 || H > DF_MAX_H || head_N <= 0 || (head_N & 3) != 0 || !head_w ||

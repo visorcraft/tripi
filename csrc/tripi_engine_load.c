@@ -58,8 +58,16 @@ typedef struct {
     int             n_jobs;
     int             cap;
     int             next;
+    bool            oom;
     pthread_mutex_t mu;
 } PackBatch;
+
+static int load_keep_add(KeepList *kl, void *p) {
+    if (!kl || !p) return -1;
+    size_t before = kl->len;
+    tripi_eng_keep_add(kl, p);
+    return (kl->len == before + 1u) ? 0 : -1;
+}
 
 static void pack_batch_init(PackBatch *pb) {
     memset(pb, 0, sizeof(*pb));
@@ -142,10 +150,20 @@ static void pack_batch_add_ex(PackBatch *pb, int gtype, const uint8_t *src, cons
                               int32_t *dst_fmt, uint64_t *dst_stride) {
     int32_t fmt = 0;
     size_t out_s = pack_mat_calc_bytes(gtype, N, K, &fmt);
-    if (!out_s || !src) return;
+    if (!out_s || !src || pb->oom) return;
     if (pb->n_jobs == pb->cap) {
-        pb->cap = pb->cap ? pb->cap * 2 : 128;
-        pb->jobs = (PackJob *)realloc(pb->jobs, (size_t)pb->cap * sizeof(PackJob));
+        int ncap = pb->cap ? pb->cap * 2 : 128;
+        if (ncap <= pb->cap || (size_t)ncap > SIZE_MAX / sizeof(PackJob)) {
+            pb->oom = true;
+            return;
+        }
+        PackJob *nj = (PackJob *)realloc(pb->jobs, (size_t)ncap * sizeof(PackJob));
+        if (!nj) {
+            pb->oom = true;
+            return;
+        }
+        pb->jobs = nj;
+        pb->cap = ncap;
     }
     PackJob *j = &pb->jobs[pb->n_jobs++];
     j->gtype      = gtype;
@@ -193,9 +211,13 @@ static void *pack_batch_worker(void *arg) {
     }
 }
 
-static void pack_batch_run_and_free(PackBatch *pb, KeepList *kl, int n_threads,
-                                    const char *model_fp, TriPiPackCache **out_cache,
-                                    TriPiLoadTimers *lt) {
+static int pack_batch_run_and_free(PackBatch *pb, KeepList *kl, int n_threads,
+                                   const char *model_fp, TriPiPackCache **out_cache,
+                                   TriPiLoadTimers *lt) {
+    if (pb->oom) {
+        pack_batch_abort(pb);
+        return -1;
+    }
     if (pb->n_jobs > 0) {
         TriPiPackItemDesc *descs = (TriPiPackItemDesc *)calloc((size_t)pb->n_jobs, sizeof(TriPiPackItemDesc));
         if (descs) {
@@ -228,7 +250,8 @@ static void pack_batch_run_and_free(PackBatch *pb, KeepList *kl, int n_threads,
             free(descs);
             pthread_mutex_destroy(&pb->mu);
             free(pb->jobs);
-            return;
+            memset(pb, 0, sizeof(*pb));
+            return 0;
         }
 
         double t_pk0 = tripi_eng_now_sec();
@@ -243,26 +266,48 @@ static void pack_batch_run_and_free(PackBatch *pb, KeepList *kl, int n_threads,
         int nt = (n_threads > 0 && n_threads <= 8) ? n_threads : 8;
         if (nt > pb->n_jobs) nt = pb->n_jobs;
         pthread_t th[8];
-        for (int t = 0; t < nt; t++) pthread_create(&th[t], NULL, pack_batch_worker, pb);
-        for (int t = 0; t < nt; t++) pthread_join(th[t], NULL);
+        int started = 0;
+        for (int t = 0; t < nt; t++) {
+            if (pthread_create(&th[started], NULL, pack_batch_worker, pb) == 0) {
+                started++;
+            }
+        }
+        if (started < nt) {
+            pack_batch_worker(pb);
+        }
+        for (int t = 0; t < started; t++) {
+            pthread_join(th[t], NULL);
+        }
+        bool keep_ok = true;
         for (int i = 0; i < pb->n_jobs; i++) {
             PackJob *j = &pb->jobs[i];
             if (j->out_buf) {
-                tripi_eng_keep_add(kl, j->out_buf);
+                if (load_keep_add(kl, j->out_buf) != 0) {
+                    free(j->out_buf);
+                    j->out_buf = NULL;
+                    keep_ok = false;
+                    continue;
+                }
                 if (j->dst_ptr)    *j->dst_ptr    = j->out_buf;
                 if (j->dst_fmt)    *j->dst_fmt    = j->out_fmt;
                 if (j->dst_stride) *j->dst_stride = (uint64_t)j->out_stride;
             }
         }
-        if (all_alloc_ok && descs && save_ptrs && model_fp && model_fp[0]) {
+        if (all_alloc_ok && keep_ok && descs && save_ptrs && model_fp && model_fp[0]) {
             (void)tripi_pack_cache_save(model_fp, "cpu_v1", descs, save_ptrs, (uint32_t)pb->n_jobs);
         }
         if (lt) lt->weight_pack_ms += (tripi_eng_now_sec() - t_pk0) * 1e3;
         free(save_ptrs);
         free(descs);
+        pthread_mutex_destroy(&pb->mu);
+        free(pb->jobs);
+        memset(pb, 0, sizeof(*pb));
+        return keep_ok ? 0 : -1;
     }
     pthread_mutex_destroy(&pb->mu);
     free(pb->jobs);
+    memset(pb, 0, sizeof(*pb));
+    return 0;
 }
 
 static uint8_t *pack_mat_v2(KeepList *kl, int32_t gtype, const uint8_t *ptr, int N, int K, int *out_fmt) {
@@ -273,7 +318,7 @@ static uint8_t *pack_mat_v2(KeepList *kl, int32_t gtype, const uint8_t *ptr, int
         uint8_t *buf = (uint8_t *)tripi_eng_aligned64_alloc(sz);
         if (!buf) return NULL;
         tripi_v2_pack_q4k_to_q4g32(ptr, N, K, buf);
-        tripi_eng_keep_add(kl, buf);
+        if (load_keep_add(kl, buf) != 0) { free(buf); return NULL; }
         *out_fmt = TRIPI_FMT_Q4_G32;
         return buf;
     }
@@ -284,7 +329,7 @@ static uint8_t *pack_mat_v2(KeepList *kl, int32_t gtype, const uint8_t *ptr, int
         if (gtype == 13)      tripi_v2_pack_q5k_to_q8i8mm4(ptr, N, K, buf);
         else if (gtype == 14) tripi_v2_pack_q6k_to_q8i8mm4(ptr, N, K, buf);
         else                  tripi_v2_pack_ggml_to_q8i8mm4(ptr, gtype, N, K, buf);
-        tripi_eng_keep_add(kl, buf);
+        if (load_keep_add(kl, buf) != 0) { free(buf); return NULL; }
         *out_fmt = TRIPI_FMT_Q8_I8MM4;
         return buf;
     }
@@ -293,7 +338,7 @@ static uint8_t *pack_mat_v2(KeepList *kl, int32_t gtype, const uint8_t *ptr, int
         uint8_t *buf = (uint8_t *)tripi_eng_aligned64_alloc(sz);
         if (!buf) return NULL;
         tripi_v2_pack_q8_0_to_q8i8mm4(ptr, N, K, buf);
-        tripi_eng_keep_add(kl, buf);
+        if (load_keep_add(kl, buf) != 0) { free(buf); return NULL; }
         *out_fmt = TRIPI_FMT_Q8_I8MM4;
         return buf;
     }
@@ -305,13 +350,13 @@ static const uint8_t *pin_raw_copy(KeepList *kl, const TriPiGgufTensor *t) {
     uint8_t *cp = (uint8_t *)tripi_eng_aligned64_alloc((size_t)t->nbytes);
     if (!cp) return t->ptr;
     memcpy(cp, t->ptr, (size_t)t->nbytes);
-    tripi_eng_keep_add(kl, cp);
+    if (load_keep_add(kl, cp) != 0) { free(cp); return t->ptr; }
     return cp;
 }
 
 static float *keep_f32_tensor(KeepList *kl, const TriPiGguf *g, const char *name) {
     float *f = tripi_gguf_alloc_f32(g, name, NULL);
-    if (f) tripi_eng_keep_add(kl, f);
+    if (f && load_keep_add(kl, f) != 0) { free(f); return NULL; }
     return f;
 }
 
@@ -325,15 +370,18 @@ static float *keep_f32_t_fmt(KeepList *kl, const TriPiGguf *g, const char *fmt, 
     char buf[256];
     snprintf(buf, sizeof(buf), fmt, idx);
     float *f = tripi_gguf_alloc_f32_transpose(g, buf, NULL, NULL);
-    if (f) tripi_eng_keep_add(kl, f);
+    if (f && load_keep_add(kl, f) != 0) { free(f); return NULL; }
     return f;
 }
 
-static void add_stream_fd(TriPiEngine *eng, int fd) {
+static int add_stream_fd(TriPiEngine *eng, int fd) {
+    if (!eng || fd < 0) return -1;
+    if ((size_t)eng->n_stream_fds >= SIZE_MAX / sizeof(int) - 1u) return -1;
     int *nf = (int *)realloc(eng->stream_fds, (size_t)(eng->n_stream_fds + 1) * sizeof(int));
-    if (!nf) return;
+    if (!nf) return -1;
     eng->stream_fds = nf;
     eng->stream_fds[eng->n_stream_fds++] = fd;
+    return 0;
 }
 
 static int init_stream_store(TriPiEngine *eng, int nl, int NE, bool has_biases) {
@@ -367,7 +415,12 @@ static int init_stream_store(TriPiEngine *eng, int nl, int NE, bool has_biases) 
         int tfd = open(cfg->tstream_path, open_flags);
         if (tfd < 0 && use_direct) tfd = open(cfg->tstream_path, O_RDONLY);
         if (tfd < 0) { tripi_json_free(m); free(descs); return -1; }
-        add_stream_fd(eng, tfd);
+        if (add_stream_fd(eng, tfd) != 0) {
+            close(tfd);
+            tripi_json_free(m);
+            free(descs);
+            return -1;
+        }
         struct stat st;
         if (fstat(tfd, &st) == 0) { mmap_fd = tfd; mmap_sz = (uint64_t)st.st_size; }
         max_exp = (uint32_t)tripi_json_get_i64(m, "max_aligned_bytes", 0);
@@ -1364,8 +1417,12 @@ int tripi_eng_load_moe_family(TriPiEngine *eng) {
 #undef MAYBE_ADD_TQ1
 #undef MAYBE_ADD_TQ1_SLICE
 #undef MAYBE_ADD_IQ1M_RAW
-    pack_batch_run_and_free(&pbatch, &eng->keep, eng->cfg.n_threads, eng->model_fp,
-                            &eng->cpu_pack_cache, &eng->info.load_timers);
+    if (pack_batch_run_and_free(&pbatch, &eng->keep, eng->cfg.n_threads, eng->model_fp,
+                                &eng->cpu_pack_cache, &eng->info.load_timers) != 0) {
+        for (int _pi = 0; _pi < n_post; _pi++) free(post_s[_pi]);
+        free(nkv_per);
+        return -1;
+    }
     for (int _pi = 0; _pi < n_post; _pi++) free(post_s[_pi]);
     if (n_tq1_jobs > 0 || n_iq1m_jobs > 0) {
         /* Release raw TQ1_0 / IQ1_M page cache pages now that lossless packed tensors are active */

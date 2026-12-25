@@ -749,8 +749,9 @@ static void test_incompatible_dense_layouts(const char *tmp_dir) {
 
     fixture_default(&s, "llama");
     s.H = 32; s.NH = 4; s.NKV = 2; s.HD = 8;
-    s.attn_q_ggml_type = 12; /* Q4_K needs K % 256 == 0, H=32 fails */
-    expect_rejected(tmp_dir, "dense_misaligned_q4k", &s, "unsupported weight ggml_type=12");
+    s.attn_q_ggml_type = 12; /* Q4_K needs K % 256 == 0, H=32 fails fail-closed at GGUF open */
+    expect_rejected(tmp_dir, "dense_misaligned_q4k", &s, "unaligned tensor");
+    expect_rejected(tmp_dir, "dense_misaligned_q4k_type", &s, "ggml_type=12");
 
     /* Qwen2 QKV bias present -> rejected so biases are never silently dropped */
     fixture_default(&s, "qwen2");

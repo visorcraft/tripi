@@ -629,8 +629,17 @@ TriPiNpuMoe *tripi_npu_moe_open(const char *npu_cache_dir, int split_e_override)
         lctx.dir = npu_cache_dir;
         pthread_mutex_init(&lctx.mu, NULL);
         pthread_t th[4];
-        for (int t = 0; t < 4; t++) pthread_create(&th[t], NULL, wbuf_loader_thread, &lctx);
-        for (int t = 0; t < 4; t++) pthread_join(th[t], NULL);
+        int n_created = 0;
+        for (int t = 0; t < 4; t++) {
+            if (pthread_create(&th[n_created], NULL, wbuf_loader_thread, &lctx) == 0) {
+                n_created++;
+            }
+        }
+        if (n_created == 0) {
+            wbuf_loader_thread(&lctx);
+        } else {
+            for (int t = 0; t < n_created; t++) pthread_join(th[t], NULL);
+        }
         pthread_mutex_destroy(&lctx.mu);
         if (lctx.err != 0) goto fail;
         tripi_npu_dev_unmap_wbuf_vas(&npu->dev);
@@ -1195,8 +1204,17 @@ TriPiNpuDense27B *tripi_npu_dense_open(const char *npu_cache_dir, char *err_buf,
     {
         DenseLoadCtx lctx = { npu, npu_cache_dir, 0, PTHREAD_MUTEX_INITIALIZER, 0 };
         pthread_t th[4];
-        for (int t = 0; t < 4; t++) pthread_create(&th[t], NULL, dense_wbuf_loader, &lctx);
-        for (int t = 0; t < 4; t++) pthread_join(th[t], NULL);
+        int n_created = 0;
+        for (int t = 0; t < 4; t++) {
+            if (pthread_create(&th[n_created], NULL, dense_wbuf_loader, &lctx) == 0) {
+                n_created++;
+            }
+        }
+        if (n_created == 0) {
+            dense_wbuf_loader(&lctx);
+        } else {
+            for (int t = 0; t < n_created; t++) pthread_join(th[t], NULL);
+        }
         pthread_mutex_destroy(&lctx.mu);
         if (lctx.err != 0) { set_err(err_buf, err_cap, "weight load failed"); goto fail; }
         tripi_npu_dev_unmap_wbuf_vas(&npu->dev);

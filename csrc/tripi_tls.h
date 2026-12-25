@@ -73,12 +73,13 @@ typedef enum {
 } TriPiTlsError;
 
 typedef enum {
-    TRIPI_TP_IO_OK       = 0,
-    TRIPI_TP_IO_EOF      = 1,
+    TRIPI_TP_IO_OK          = 0,
+    TRIPI_TP_IO_EOF         = 1,
     TRIPI_TP_IO_WOULD_BLOCK = 2,
-    TRIPI_TP_IO_TIMEOUT  = 3,
-    TRIPI_TP_IO_SHUTDOWN = 4,
-    TRIPI_TP_IO_ERROR    = -1,
+    TRIPI_TP_IO_TIMEOUT     = 3,
+    TRIPI_TP_IO_SHUTDOWN    = 4,
+    TRIPI_TP_IO_WANT_WRITE  = 5,
+    TRIPI_TP_IO_ERROR       = -1,
 } TriPiTransportIoStatus;
 
 /* ============================================================================
@@ -210,17 +211,20 @@ TriPiTlsError tripi_tls_accept(TriPiTlsCtx *ctx, int fd, bool owns_fd,
                                char *err_buf, size_t err_cap);
 
 /* Perform a bounded-deadline client TLS handshake on a connected TCP socket fd
- * (uses the same runtime-loaded libssl; supports optional CA verification, SNI,
- * and ALPN "http/1.1"). */
+ * (uses the same runtime-loaded libssl; enforces fail-closed peer verification,
+ * SNI + hostname/IP identity verification, and ALPN "http/1.1" by default).
+ * Callers connecting to a pre-resolved pinned IP socket pass the original URL
+ * hostname in server_name so SNI and certificate hostname verification match
+ * the requested authority rather than the pinned IP address. */
 typedef struct {
-    const char      *ca_path;             /* NULL -> no CA verify (for ephemeral self-signed tests) */
-    const char      *server_name;         /* Optional SNI hostname */
+    const char      *ca_path;             /* NULL -> system default CA trust store when verify_peer=true */
+    const char      *server_name;         /* Required when verify_peer=true: DNS hostname (SNI+SSL_set1_host) or IP literal */
     const char      *client_cert_path;    /* Optional mTLS client cert */
     const char      *client_key_path;     /* Optional mTLS client key */
     TriPiTlsVersion  min_version;         /* default TRIPI_TLS_VER_1_2 */
     uint32_t         handshake_timeout_ms;/* default 5000 */
     bool             alpn_http11;         /* default true */
-    bool             verify_peer;         /* default (ca_path != NULL) */
+    bool             verify_peer;         /* default true (fail-closed) */
 } TriPiTlsClientConfig;
 
 void tripi_tls_client_config_default(TriPiTlsClientConfig *cfg);

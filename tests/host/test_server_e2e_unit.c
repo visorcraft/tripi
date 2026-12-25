@@ -58,6 +58,7 @@
 #include "tripi_ideogram4.h"
 #include "tripi_json.h"
 #include "tripi_lora.h"
+#include "tripi_time.h"
 #include "tripi_mkkv.h"
 #include "tripi_mm.h"
 #include "tripi_model_manager.h"
@@ -915,6 +916,7 @@ static int e2e_http_request(uint16_t port,
         TriPiTlsClientConfig ccfg;
         tripi_tls_client_config_default(&ccfg);
         ccfg.ca_path              = tls_ca_path;
+        ccfg.server_name          = "localhost";
         ccfg.verify_peer          = (tls_ca_path != NULL);
         ccfg.min_version          = TRIPI_TLS_VER_1_2;
         ccfg.handshake_timeout_ms = 5000u;
@@ -925,7 +927,6 @@ static int e2e_http_request(uint16_t port,
         if (tripi_tls_client_connect(&ccfg, fd, true, &shut, -1, &tconn,
                                      terr, sizeof(terr)) != TRIPI_TLS_OK || !tconn) {
             fprintf(stderr, "TLS client connect failed: %s\n", terr);
-            close(fd);
             return -1;
         }
         tripi_tls_conn_alpn(tconn, out->alpn, sizeof(out->alpn));
@@ -1253,13 +1254,21 @@ static void run_plaintext_e2e_suite(const char *gguf_path) {
 
     HttpResp r;
 
-    /* 1. GET /health */
+    /* 1. GET /health (auth=none preserves full capability auto-discovery fields) */
     CHECK(e2e_http_request(port, false, NULL, "GET", "/health", NULL, NULL, &r) == 0 && r.status == 200,
           "GET /health -> 200");
     if (r.body) {
-        TriPiJson *j = tripi_json_parse(r.body, r.body_len);
+        TriPiJson *j = tripi_json_parse_ex(r.body, r.body_len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
         CHECK(j != NULL && strcmp(tripi_json_get_str(j, "status", ""), "ok") == 0, "/health status=ok");
         CHECK(j != NULL && strcmp(tripi_json_get_str(j, "model", ""), "e2e-qwen") == 0, "/health model=e2e-qwen");
+        CHECK(j != NULL && strcmp(tripi_json_get_str(j, "arch", ""), "qwen35moe") == 0, "/health arch=qwen35moe");
+        CHECK(j != NULL && tripi_json_get_i64(j, "effective_context_window", 0) == 4096, "/health effective_context_window=4096");
+        CHECK(j != NULL && tripi_json_get(j, "supports_mongrel_kv_v2") != NULL &&
+              tripi_json_get(j, "supports_literal_hints") != NULL &&
+              tripi_json_get(j, "supports_cascade_hybrid_state") != NULL &&
+              tripi_json_get(j, "supports_qwen4_hybrid_state") != NULL &&
+              tripi_json_get(j, "supports_per_request_lora_scale") != NULL,
+              "auth=none /health preserves all capability auto-discovery fields");
         CHECK(j != NULL && tripi_json_get_i64(j, "models_loaded", 0) == 1, "/health models_loaded=1");
         tripi_json_free(j);
     }
@@ -1597,7 +1606,8 @@ static bool generate_ephemeral_tls_cert(const char *dir, char cert_path[512], ch
     char cmd[2048];
     snprintf(cmd, sizeof(cmd),
              "openssl req -x509 -newkey rsa:2048 -nodes -keyout '%s' -out '%s' "
-             "-days 2 -subj '/CN=localhost' >/dev/null 2>&1",
+             "-days 2 -subj '/CN=localhost' "
+             "-addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' >/dev/null 2>&1",
              key_path, cert_path);
     rc = system(cmd);
     return (rc >= 0 && WIFEXITED(rc) && WEXITSTATUS(rc) == 0);
@@ -1695,13 +1705,233 @@ static void run_tls_e2e_suite(const char *workdir, const char *gguf_path) {
     CHECK(r.body && strstr(r.body, k_expected_reply) != NULL, "HTTPS /api/generate response matches");
     http_resp_free(&r);
 
-    /* 6. Clean graceful TLS shutdown */
+    /* 5b. TLS hostname mismatch is rejected fail-closed by client verifier */
+    {
+        int bad_fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        CHECK(bad_fd >= 0, "socket for TLS mismatch test");
+        if (bad_fd >= 0) {
+            struct sockaddr_in addr;
+            memset(&addr, 0, sizeof(addr));
+            addr.sin_family      = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port        = htons(port);
+            CHECK(connect(bad_fd, (struct sockaddr *)&addr, sizeof(addr)) == 0,
+                  "connect TCP for TLS mismatch test");
+            TriPiTlsClientConfig mcfg;
+            tripi_tls_client_config_default(&mcfg);
+            mcfg.ca_path              = cert_path;
+            mcfg.server_name          = "wrong-host.example.com";
+            mcfg.verify_peer          = true;
+            mcfg.handshake_timeout_ms = 3000u;
+            TriPiTlsConn *mconn = NULL;
+            volatile sig_atomic_t mshut = 0;
+            TriPiTlsError merr = tripi_tls_client_connect(&mcfg, bad_fd, true, &mshut, -1,
+                                                          &mconn, NULL, 0u);
+            CHECK(merr != TRIPI_TLS_OK && mconn == NULL,
+                  "TLS hostname mismatch rejected fail-closed");
+        }
+    }
+
+    /* 5c. Direct-TLS pre-handshake stalled client stays idle and NEVER delays graceful drain */
+    int stalled_fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (stalled_fd >= 0) {
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family      = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port        = htons(port);
+        if (connect(stalled_fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+            /* Give server accept loop a moment to register stalled pre-handshake socket */
+            struct timespec ts = { 0, 50 * 1000 * 1000 };
+            nanosleep(&ts, NULL);
+        }
+    }
+
+    /* 6. Clean graceful TLS shutdown (must complete well before 5000ms grace despite stalled client!) */
+    double t_shut0 = tripi_mono_sec();
     int shut_rc = tripi_server_app_shutdown(app);
+    double shut_ms = (tripi_mono_sec() - t_shut0) * 1000.0;
+    if (stalled_fd >= 0) close(stalled_fd);
     CHECK(shut_rc == 0, "TLS tripi_server_app_shutdown returned clean drain (rc=%d)", shut_rc);
+    CHECK(shut_ms < 2500.0, "TLS graceful shutdown unblocked stalled pre-handshake socket quickly (%.1f ms)", shut_ms);
     CHECK(atomic_load(&fctx.load_calls) == 1 && atomic_load(&fctx.destroy_calls) == 1,
           "TLS backend load/destroy balanced");
-    printf("  [PASS] Suite B native OpenSSL TLS (%s) loopback HTTPS E2E + graceful shutdown\n",
-           tinfo.libssl_loaded);
+    printf("  [PASS] Suite B native OpenSSL TLS (%s) loopback HTTPS E2E + graceful shutdown (%.1f ms)\n",
+           tinfo.libssl_loaded, shut_ms);
+}
+
+/* ============================================================================
+ * 9. Suite C: Phase 1.1 Security Defaults E2E (/health Redaction, Strict CORS,
+ *             Strict JSON + OpenAI-SDK Unknown Fields, Strict --host Binding)
+ * ============================================================================ */
+
+static void run_phase1_security_e2e_suite(const char *gguf_path) {
+    printf("=== Suite C: Phase 1.1 Security Defaults E2E ===\n");
+    TriPiModelCatalog cat;
+    char err[256] = {0};
+    REQUIRE(build_e2e_catalog(gguf_path, &cat, err, sizeof(err)) == 0,
+            "Phase 1 build_e2e_catalog failed: %s", err);
+
+    E2eFactoryCtx fctx;
+    memset(&fctx, 0, sizeof(fctx));
+    snprintf(fctx.gguf_path, sizeof(fctx.gguf_path), "%s", gguf_path);
+
+    TriPiServerBackendFactory bfac;
+    memset(&bfac, 0, sizeof(bfac));
+    bfac.load_backend   = e2e_load_backend;
+    bfac.destroy_aux    = e2e_destroy_aux;
+    bfac.destroy_engine = e2e_destroy_engine;
+    bfac.user           = &fctx;
+
+    /* C1. Invalid --host fails bind hard (zero silent fallback to INADDR_ANY) */
+    {
+        TriPiServerAppConfig bad_cfg;
+        tripi_server_app_config_default(&bad_cfg);
+        bad_cfg.catalog         = &cat;
+        bad_cfg.backend_factory = &bfac;
+        bad_cfg.ignore_env_auth = true;
+        bad_cfg.preload_models  = false;
+        bad_cfg.host            = "invalid..host.tripi.local";
+
+        TriPiServerApp *bad_app = NULL;
+        REQUIRE(tripi_server_app_init(&bad_app, &bad_cfg, err, sizeof(err)) == 0 && bad_app != NULL,
+                "init for invalid host test");
+        uint16_t bport = 0u;
+        CHECK(tripi_server_app_bind(bad_app, "invalid..host.tripi.local", 0, &bport, err, sizeof(err)) != 0,
+              "invalid --host fails bind hard instead of falling back to 0.0.0.0");
+        CHECK(tripi_server_app_shutdown(bad_app) == 0, "cleanup invalid host app");
+    }
+
+    /* C2. Authenticated server bound via --host localhost + explicit --cors-origin */
+    const char *allowed_origins[] = { "https://trusted.tripi.test" };
+    TriPiAuthCorsConfig cors_cfg;
+    memset(&cors_cfg, 0, sizeof(cors_cfg));
+    cors_cfg.allowed_origins   = allowed_origins;
+    cors_cfg.n_allowed_origins = 1u;
+    cors_cfg.allow_credentials = true;
+
+    TriPiServerAppConfig cfg;
+    tripi_server_app_config_default(&cfg);
+    cfg.catalog           = &cat;
+    cfg.backend_factory   = &bfac;
+    cfg.host              = "localhost";
+    cfg.api_key           = "phase1-secret-key";
+    cfg.cors_cfg          = &cors_cfg;
+    cfg.ignore_env_auth   = true;
+    cfg.preload_models    = true;
+    cfg.shutdown_grace_ms = 5000u;
+
+    TriPiServerApp *app = NULL;
+    REQUIRE(tripi_server_app_init(&app, &cfg, err, sizeof(err)) == 0 && app != NULL,
+            "Phase 1 authenticated app init failed: %s", err);
+    tripi_model_catalog_free(&cat);
+
+    uint16_t port = 0u;
+    REQUIRE(tripi_server_app_start_loopback(app, &port, err, sizeof(err)) == 0 && port > 0u,
+            "Phase 1 bind on --host localhost failed: %s", err);
+
+    HttpResp r;
+    const char *auth_hdr = "Authorization: Bearer phase1-secret-key\r\n";
+
+    /* 1. Unauthenticated /health in auth=legacy-key -> minimal liveness JSON ONLY */
+    CHECK(e2e_http_request(port, false, NULL, "GET", "/health", NULL, NULL, &r) == 0 && r.status == 200,
+          "unauthed GET /health -> 200");
+    CHECK(r.body && strcmp(r.body, "{\"status\":\"ok\",\"ready\":true}") == 0,
+          "unauthed /health redacted to liveness-only (got '%s')", r.body ? r.body : "");
+    CHECK(r.headers && strstr(r.headers, "Access-Control-Allow-Origin:") == NULL,
+          "no Origin -> no ACAO");
+    http_resp_free(&r);
+
+    /* 2. Authenticated /health -> FULL capability auto-discovery JSON */
+    CHECK(e2e_http_request(port, false, NULL, "GET", "/health", auth_hdr, NULL, &r) == 0 && r.status == 200,
+          "authed GET /health -> 200");
+    if (r.body) {
+        TriPiJson *j = tripi_json_parse_ex(r.body, r.body_len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
+        CHECK(j != NULL, "authed /health valid strict JSON");
+        CHECK(j && strcmp(tripi_json_get_str(j, "model", ""), "e2e-qwen") == 0,
+              "authed /health exposes model");
+        CHECK(j && strcmp(tripi_json_get_str(j, "arch", ""), "qwen35moe") == 0,
+              "authed /health exposes arch");
+        CHECK(j && tripi_json_get_i64(j, "effective_context_window", 0) == 4096,
+              "authed /health exposes effective_context_window");
+        CHECK(j && tripi_json_get(j, "supports_mongrel_kv_v2") != NULL &&
+              tripi_json_get(j, "supports_literal_hints") != NULL &&
+              tripi_json_get(j, "supports_cascade_hybrid_state") != NULL &&
+              tripi_json_get(j, "supports_qwen4_hybrid_state") != NULL &&
+              tripi_json_get(j, "supports_per_request_lora_scale") != NULL,
+              "authed /health preserves all capability auto-discovery flags");
+        tripi_json_free(j);
+    }
+    http_resp_free(&r);
+
+    /* 3. Dynamic CORS preflight & non-OPTIONS origin enforcement */
+    CHECK(e2e_http_request(port, false, NULL, "OPTIONS", "/v1/chat/completions",
+                           "Origin: https://trusted.tripi.test\r\n"
+                           "Access-Control-Request-Method: POST\r\n"
+                           "Access-Control-Request-Headers: Authorization, Content-Type\r\n",
+                           NULL, &r) == 0 && r.status == 204,
+          "allowed OPTIONS -> 204");
+    CHECK(r.headers &&
+          strstr(r.headers, "Access-Control-Allow-Origin: https://trusted.tripi.test\r\n") != NULL &&
+          strstr(r.headers, "Vary: Origin\r\n") != NULL &&
+          strstr(r.headers, "Access-Control-Allow-Credentials: true\r\n") != NULL &&
+          strstr(r.headers, "Access-Control-Allow-Origin: *") == NULL,
+          "allowed OPTIONS emits exact origin + Vary + Allow-Credentials, never '*'");
+    http_resp_free(&r);
+
+    CHECK(e2e_http_request(port, false, NULL, "OPTIONS", "/v1/chat/completions",
+                           "Origin: https://evil.example\r\n"
+                           "Access-Control-Request-Method: POST\r\n",
+                           NULL, &r) == 0 && r.status == 403,
+          "disallowed OPTIONS -> 403");
+    CHECK(r.headers && strstr(r.headers, "Access-Control-Allow-Origin:") == NULL,
+          "disallowed OPTIONS 403 emits zero ACAO");
+    http_resp_free(&r);
+
+    CHECK(e2e_http_request(port, false, NULL, "GET", "/v1/models",
+                           "Authorization: Bearer phase1-secret-key\r\n"
+                           "Origin: https://evil.example\r\n",
+                           NULL, &r) == 0 && r.status == 403,
+          "disallowed non-OPTIONS Origin -> 403");
+    CHECK(r.headers && strstr(r.headers, "Access-Control-Allow-Origin:") == NULL,
+          "disallowed non-OPTIONS 403 emits zero ACAO");
+    http_resp_free(&r);
+
+    CHECK(e2e_http_request(port, false, NULL, "GET", "/v1/models",
+                           "Authorization: Bearer phase1-secret-key\r\n"
+                           "Origin: https://trusted.tripi.test\r\n",
+                           NULL, &r) == 0 && r.status == 200,
+          "allowed non-OPTIONS Origin -> 200");
+    CHECK(r.headers &&
+          strstr(r.headers, "Access-Control-Allow-Origin: https://trusted.tripi.test\r\n") != NULL &&
+          strstr(r.headers, "Vary: Origin\r\n") != NULL,
+          "allowed GET emits exact ACAO + Vary: Origin");
+    http_resp_free(&r);
+
+    /* 4. Strict RFC 8259 JSON rejects duplicate keys & embedded NULs while accepting OpenAI SDK extras */
+    CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", auth_hdr,
+                           "{\"model\":\"e2e-qwen\",\"model\":\"e2e-qwen\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                           &r) == 0 && r.status == 400,
+          "duplicate JSON key rejected 400 (got %d)", r.status);
+    http_resp_free(&r);
+
+    CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", auth_hdr,
+                           "{\"model\":\"e2e-qwen\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\\u0000x\"}]}",
+                           &r) == 0 && r.status == 400,
+          "embedded NUL escape rejected 400 (got %d)", r.status);
+    http_resp_free(&r);
+
+    CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", auth_hdr,
+                           "{\"model\":\"e2e-qwen\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+                           "\"max_tokens\":32,\"stream_options\":{\"include_usage\":true},"
+                           "\"store\":false,\"metadata\":{\"sdk\":\"openai-python\"}}",
+                           &r) == 0 && r.status == 200,
+          "OpenAI SDK unknown optional fields accepted 200 (got %d body=%s)",
+          r.status, r.body ? r.body : "");
+    http_resp_free(&r);
+
+    CHECK(tripi_server_app_shutdown(app) == 0, "Phase 1 E2E app graceful shutdown");
+    printf("  [PASS] Suite C Phase 1.1 security defaults E2E\n");
 }
 
 int main(int argc, char **argv) {
@@ -1732,6 +1962,7 @@ int main(int argc, char **argv) {
 
     run_plaintext_e2e_suite(gguf_path);
     run_tls_e2e_suite(workdir, gguf_path);
+    run_phase1_security_e2e_suite(gguf_path);
 
     if (owned_dir[0]) rm_rf(owned_dir);
 

@@ -212,8 +212,10 @@ typedef struct {
     char key_v2[512];
     char cert_expired[512];
     char key_expired[512];
+    char cert_bad_chain[512];
     char corrupt_pem[512];
     bool has_expired;
+    bool has_bad_chain;
 } TestCerts;
 
 static bool generate_test_certs(const char *dir, TestCerts *tc) {
@@ -227,20 +229,29 @@ static bool generate_test_certs(const char *dir, TestCerts *tc) {
     snprintf(tc->key_v2,  sizeof(tc->key_v2),  "%s/v2.key", dir);
     snprintf(tc->cert_expired, sizeof(tc->cert_expired), "%s/exp.crt", dir);
     snprintf(tc->key_expired,  sizeof(tc->key_expired),  "%s/exp.key", dir);
+    snprintf(tc->cert_bad_chain, sizeof(tc->cert_bad_chain), "%s/bad_chain.pem", dir);
     snprintf(tc->corrupt_pem,  sizeof(tc->corrupt_pem),  "%s/corrupt.pem", dir);
 
     char cmd[4096];
     snprintf(cmd, sizeof(cmd),
              "openssl req -x509 -newkey rsa:2048 -nodes -keyout '%s' -out '%s' "
-             "-days 2 -subj '/CN=tripi-cert-v1.local' >/dev/null 2>&1",
+             "-days 2 -subj '/CN=tripi-cert-v1.local' "
+             "-addext 'subjectAltName=DNS:tripi-cert-v1.local,IP:127.0.0.1' >/dev/null 2>&1",
              tc->key_v1, tc->cert_v1);
     if (run_cmd_quiet(cmd) != 0) return false;
 
     snprintf(cmd, sizeof(cmd),
              "openssl req -x509 -newkey rsa:2048 -nodes -keyout '%s' -out '%s' "
-             "-days 2 -subj '/CN=tripi-cert-v2.local' >/dev/null 2>&1",
+             "-days 2 -subj '/CN=tripi-cert-v2.local' "
+             "-addext 'subjectAltName=DNS:tripi-cert-v2.local,IP:127.0.0.1' >/dev/null 2>&1",
              tc->key_v2, tc->cert_v2);
     if (run_cmd_quiet(cmd) != 0) return false;
+
+    /* Broken chain: valid leaf v1 concatenated with unrelated cert v2 (not its issuer) */
+    snprintf(cmd, sizeof(cmd), "cat '%s' '%s' > '%s'", tc->cert_v1, tc->cert_v2, tc->cert_bad_chain);
+    if (run_cmd_quiet(cmd) == 0) {
+        tc->has_bad_chain = true;
+    }
 
     /* Create corrupt PEM */
     FILE *cf = fopen(tc->corrupt_pem, "w");
@@ -380,7 +391,8 @@ static void *connect_thread(void *arg) {
     return NULL;
 }
 
-static int handshake_pair(TriPiTlsCtx *ctx, const char *ca_path, TriPiTlsVersion client_min_ver,
+static int handshake_pair(TriPiTlsCtx *ctx, const char *ca_path, const char *server_name,
+                          TriPiTlsVersion client_min_ver,
                           TriPiTlsConn **out_srv, TriPiTlsConn **out_cli, int sv[2]) {
     if (create_loopback_tcp_pair(sv) != 0) return -1;
     AcceptArg sa = { .ctx = ctx, .fd = sv[0], .timeout_ms = 3000u, .conn = NULL, .err = TRIPI_TLS_OK };
@@ -388,6 +400,7 @@ static int handshake_pair(TriPiTlsCtx *ctx, const char *ca_path, TriPiTlsVersion
     memset(&ca, 0, sizeof(ca));
     tripi_tls_client_config_default(&ca.cfg);
     ca.cfg.ca_path = ca_path;
+    ca.cfg.server_name = server_name;
     ca.cfg.verify_peer = (ca_path != NULL);
     ca.cfg.min_version = client_min_ver;
     ca.cfg.handshake_timeout_ms = 3000u;
@@ -444,7 +457,7 @@ static int test_tls_handshake_io_and_timeout(const TestCerts *tc) {
 
         int sv[2];
         TriPiTlsConn *sc = NULL, *cc = NULL;
-        CHECK(handshake_pair(ctx, tc->cert_v1, vers[vi], &sc, &cc, sv) == 0);
+        CHECK(handshake_pair(ctx, tc->cert_v1, "tripi-cert-v1.local", vers[vi], &sc, &cc, sv) == 0);
 
         char alpn[32], subj[256];
         tripi_tls_conn_alpn(sc, alpn, sizeof(alpn));
@@ -541,7 +554,7 @@ static int test_tls_live_rotation_and_failed_reload(const TestCerts *tc) {
     /* 1. Open active stream #1 on generation 1 (cert_v1) and keep it open! */
     int sv1[2];
     TriPiTlsConn *srv1 = NULL, *cli1 = NULL;
-    CHECK(handshake_pair(ctx, tc->cert_v1, TRIPI_TLS_VER_1_2, &srv1, &cli1, sv1) == 0);
+    CHECK(handshake_pair(ctx, tc->cert_v1, "tripi-cert-v1.local", TRIPI_TLS_VER_1_2, &srv1, &cli1, sv1) == 0);
     CHECK(tripi_tls_conn_bundle_generation(srv1) == 1u);
 
     char subj1[256];
@@ -603,7 +616,7 @@ static int test_tls_live_rotation_and_failed_reload(const TestCerts *tc) {
     /* 4. New client #2 immediately receives rotated cert_v2 */
     int sv2[2];
     TriPiTlsConn *srv2 = NULL, *cli2 = NULL;
-    CHECK(handshake_pair(ctx, tc->cert_v2, TRIPI_TLS_VER_1_2, &srv2, &cli2, sv2) == 0);
+    CHECK(handshake_pair(ctx, tc->cert_v2, "tripi-cert-v2.local", TRIPI_TLS_VER_1_2, &srv2, &cli2, sv2) == 0);
     CHECK(tripi_tls_conn_bundle_generation(srv2) == stats.current_generation);
 
     char subj2[256];
@@ -657,7 +670,7 @@ static void *tls_client_server_worker(void *arg) {
         int sv[2];
         TriPiTlsConn *sc = NULL, *cc = NULL;
         /* Server cert may rotate between v1 and v2; disable CA pin in race loop. */
-        if (handshake_pair(a->ctx, NULL, TRIPI_TLS_VER_1_2, &sc, &cc, sv) != 0) {
+        if (handshake_pair(a->ctx, NULL, NULL, TRIPI_TLS_VER_1_2, &sc, &cc, sv) != 0) {
             a->failed = 1;
             return NULL;
         }
@@ -763,6 +776,103 @@ static int test_tls_concurrent_tsan_stress(const TestCerts *tc) {
 }
 
 /* ============================================================================
+ * 5b. Phase 1.2 Security: verify_peer Default, SNI/Host/IP Verification & Chain
+ * ============================================================================ */
+
+static int test_tls_phase1_security(const TestCerts *tc) {
+    /* 1. Default client config fails closed with verify_peer = true */
+    TriPiTlsClientConfig dcfg;
+    tripi_tls_client_config_default(&dcfg);
+    CHECK(dcfg.verify_peer == true);
+
+    /* 2. verify_peer=true without server_name fails closed BEFORE handshake */
+    {
+        int sv[2];
+        CHECK(create_loopback_tcp_pair(sv) == 0);
+        TriPiTlsConn *cc = NULL;
+        char ebuf[256];
+        TriPiTlsError err = tripi_tls_client_connect(&dcfg, sv[1], false, NULL, -1,
+                                                     &cc, ebuf, sizeof(ebuf));
+        CHECK(err == TRIPI_TLS_ERR_INVALID_CONFIG && cc == NULL);
+        close(sv[0]);
+        close(sv[1]);
+    }
+
+    /* 3. Broken certificate chain rejected at server ctx creation */
+    if (tc->has_bad_chain) {
+        TriPiTlsConfig bcfg;
+        tripi_tls_config_default(&bcfg);
+        bcfg.cert_path = tc->cert_bad_chain;
+        bcfg.key_path  = tc->key_v1;
+        TriPiTlsError berr = TRIPI_TLS_OK;
+        char ebuf[256];
+        CHECK(tripi_tls_ctx_create(&bcfg, &berr, ebuf, sizeof(ebuf)) == NULL);
+        CHECK(berr == TRIPI_TLS_ERR_BAD_CERT);
+    }
+
+    /* 4. Hostname verification (SNI + SSL_set1_host) and IP SAN verification */
+    TriPiTlsConfig scfg;
+    tripi_tls_config_default(&scfg);
+    scfg.cert_path = tc->cert_v1;
+    scfg.key_path  = tc->key_v1;
+    TriPiTlsCtx *ctx = tripi_tls_ctx_create(&scfg, NULL, NULL, 0u);
+    CHECK(ctx != NULL);
+
+    /* 4a. Matching DNS SAN succeeds over loopback IP socket */
+    {
+        int sv[2];
+        TriPiTlsConn *sc = NULL, *cc = NULL;
+        CHECK(handshake_pair(ctx, tc->cert_v1, "tripi-cert-v1.local", TRIPI_TLS_VER_1_2, &sc, &cc, sv) == 0);
+        tripi_tls_conn_destroy(sc);
+        tripi_tls_conn_destroy(cc);
+        close(sv[0]);
+        close(sv[1]);
+    }
+
+    /* 4b. Mismatched DNS hostname rejected fail-closed */
+    {
+        int sv[2];
+        TriPiTlsConn *sc = NULL, *cc = NULL;
+        CHECK(handshake_pair(ctx, tc->cert_v1, "wrong-host.example.com", TRIPI_TLS_VER_1_2, &sc, &cc, sv) != 0);
+        CHECK(sc == NULL && cc == NULL);
+    }
+
+    /* 4c. Matching IP SAN (127.0.0.1) succeeds via X509_VERIFY_PARAM_set1_ip_asc */
+    {
+        int sv[2];
+        TriPiTlsConn *sc = NULL, *cc = NULL;
+        CHECK(handshake_pair(ctx, tc->cert_v1, "127.0.0.1", TRIPI_TLS_VER_1_2, &sc, &cc, sv) == 0);
+        tripi_tls_conn_destroy(sc);
+        tripi_tls_conn_destroy(cc);
+        close(sv[0]);
+        close(sv[1]);
+    }
+
+    /* 4d. Mismatched IP literal (127.0.0.2) rejected fail-closed */
+    {
+        int sv[2];
+        TriPiTlsConn *sc = NULL, *cc = NULL;
+        CHECK(handshake_pair(ctx, tc->cert_v1, "127.0.0.2", TRIPI_TLS_VER_1_2, &sc, &cc, sv) != 0);
+        CHECK(sc == NULL && cc == NULL);
+    }
+
+    /* 5. Repeated override_ssl probe after runtime loaded does not leak dlopen handles */
+    for (int i = 0; i < 4; i++) {
+        TriPiTlsConfig ocfg = scfg;
+        ocfg.libssl_path    = "/nonexistent/override_libssl.so";
+        ocfg.libcrypto_path = "/nonexistent/override_libcrypto.so";
+        TriPiTlsError oerr = TRIPI_TLS_OK;
+        CHECK(tripi_tls_ctx_create(&ocfg, &oerr, NULL, 0u) == NULL);
+        CHECK(oerr == TRIPI_TLS_ERR_NO_LIBRARY);
+    }
+
+    CHECK(tripi_tls_ctx_wait_drain(ctx, 1000u) == TRIPI_TLS_OK);
+    tripi_tls_ctx_destroy(ctx);
+    printf("  [PASS] test_tls_phase1_security\n");
+    return 0;
+}
+
+/* ============================================================================
  * 6. Python gRPC Gateway --dry-run & --self-test
  * ============================================================================ */
 
@@ -798,6 +908,7 @@ int main(void) {
             if (!rc) rc = test_tls_handshake_io_and_timeout(&tc);
             if (!rc) rc = test_tls_live_rotation_and_failed_reload(&tc);
             if (!rc) rc = test_tls_concurrent_tsan_stress(&tc);
+            if (!rc) rc = test_tls_phase1_security(&tc);
         } else {
             printf("  [INFO] openssl CLI unavailable; deterministic config/transport fallback ran\n");
         }

@@ -60,22 +60,21 @@ static bool strncaseeq(const char *a, const char *b, size_t n) {
     return true;
 }
 
-static bool ct_memeq(const void *a, const void *b, size_t n) {
-    const volatile unsigned char *va = (const volatile unsigned char *)a;
-    const volatile unsigned char *vb = (const volatile unsigned char *)b;
-    unsigned char diff = 0u;
-    for (size_t i = 0; i < n; i++) {
-        diff |= (unsigned char)(va[i] ^ vb[i]);
-    }
-    return diff == 0u;
-}
-
 static bool ct_streq(const char *a, const char *b) {
     if (!a || !b) return false;
+    const volatile unsigned char *va = (const volatile unsigned char *)a;
+    const volatile unsigned char *vb = (const volatile unsigned char *)b;
     size_t la = strlen(a);
     size_t lb = strlen(b);
-    if (la != lb) return false;
-    return ct_memeq(a, b, la);
+    size_t diff = la ^ lb;
+    size_t n = (la > lb) ? la : lb;
+    if (n < 320u) n = 320u;
+    for (size_t i = 0u; i < n; i++) {
+        unsigned char ca = (i < la) ? va[i] : 0u;
+        unsigned char cb = (i < lb) ? vb[i] : 0u;
+        diff |= (size_t)(ca ^ cb);
+    }
+    return diff == 0u;
 }
 
 /* RFC 9110 §5.6.2 tchar: "!" / "#" / "$" / "%" / "&" / "'" / "*" / "+" / "-" / "." /
@@ -251,19 +250,83 @@ static void parse_connection_tokens(const char *s, size_t len, bool *out_close, 
     }
 }
 
-static bool is_valid_header_block(const char *s) {
-    if (!s || !s[0]) return true;
-    for (size_t i = 0; s[i] != '\0'; i++) {
+static bool is_valid_header_value_line(const char *s) {
+    if (!s) return true;
+    for (size_t i = 0u; s[i] != '\0'; i++) {
         unsigned char c = (unsigned char)s[i];
-        if (c == '\r') {
-            if (s[i + 1u] != '\n') return false;
-            i++;
-            continue;
-        }
-        if (c == '\n') return false;
         if (!is_field_value_byte(c)) return false;
     }
     return true;
+}
+
+/* Validate an extra_headers block strictly as 1+ CRLF-separated "Field-Name: field-value"
+ * lines. Rejects leading CRLF, empty lines (\r\n\r\n response splitting), bare CR/LF,
+ * bare CTLs, invalid field names, and lines missing ':'. */
+static bool is_valid_header_block(const char *s) {
+    if (!s || !s[0]) return true;
+    size_t pos = 0u;
+    while (s[pos] != '\0') {
+        size_t line_start = pos;
+        /* Field-Name: 1+ RFC 9110 tchar followed immediately by ':' */
+        while (s[pos] != '\0' && s[pos] != ':' && s[pos] != '\r' && s[pos] != '\n') {
+            if (!is_tchar((unsigned char)s[pos])) return false;
+            pos++;
+        }
+        if (pos == line_start || s[pos] != ':') return false;
+        pos++; /* skip ':' */
+
+        /* Field-Value: only RFC 9110 field-value bytes until CRLF or NUL */
+        while (s[pos] != '\0' && s[pos] != '\r' && s[pos] != '\n') {
+            if (!is_field_value_byte((unsigned char)s[pos])) return false;
+            pos++;
+        }
+
+        if (s[pos] == '\r') {
+            if (s[pos + 1u] != '\n') return false;
+            pos += 2u;
+        } else if (s[pos] == '\n') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool is_localhost_origin_str(const char *s) {
+    if (!s || !s[0]) return false;
+    size_t len = strlen(s);
+    if (len >= 256u) return false;
+    size_t pos = 0u;
+    if (len > 7u && memcmp(s, "http://", 7u) == 0) {
+        pos = 7u;
+    } else if (len > 8u && memcmp(s, "https://", 8u) == 0) {
+        pos = 8u;
+    } else {
+        return false;
+    }
+    const char *rest = s + pos;
+    size_t rlen = len - pos;
+    size_t host_len = 0u;
+    if (rlen >= 9u && memcmp(rest, "localhost", 9u) == 0 &&
+        (rlen == 9u || rest[9] == ':')) {
+        host_len = 9u;
+    } else if (rlen >= 9u && memcmp(rest, "127.0.0.1", 9u) == 0 &&
+               (rlen == 9u || rest[9] == ':')) {
+        host_len = 9u;
+    } else if (rlen >= 5u && memcmp(rest, "[::1]", 5u) == 0 &&
+               (rlen == 5u || rest[5] == ':')) {
+        host_len = 5u;
+    } else {
+        return false;
+    }
+    if (host_len == rlen) return true;
+    size_t pstart = host_len + 1u;
+    if (pstart >= rlen || rlen - pstart > 5u) return false;
+    uint32_t port = 0u;
+    for (size_t i = pstart; i < rlen; i++) {
+        if (rest[i] < '0' || rest[i] > '9') return false;
+        port = port * 10u + (uint32_t)(rest[i] - '0');
+    }
+    return (port >= 1u && port <= 65535u);
 }
 
 static const char *default_status_text(int status) {
@@ -321,6 +384,17 @@ void tripi_http_req_free(TriPiHttpReq *req) {
     req->has_hybrid_handle_hdr        = false;
     req->hybrid_handle_hdr_dup        = false;
     req->hybrid_handle_hdr_truncated  = false;
+    req->origin[0]                    = '\0';
+    req->has_origin                   = false;
+    req->origin_dup                   = false;
+    req->origin_truncated             = false;
+    req->cors_req_method[0]           = '\0';
+    req->has_cors_req_method          = false;
+    req->cors_req_method_dup          = false;
+    req->cors_req_headers[0]          = '\0';
+    req->has_cors_req_headers         = false;
+    req->cors_req_headers_dup         = false;
+    req->cors_req_headers_truncated   = false;
 }
 
 void tripi_http_limits_default(TriPiHttpLimits *lim) {
@@ -1033,15 +1107,31 @@ static TriPiHttpParseResult parse_header_line(TriPiHttpParser *p) {
         p->req.has_api_key_hdr = true;
         memcpy(p->req.api_key_hdr, val, vlen);
         p->req.api_key_hdr[vlen] = '\0';
-    } else if (colon == 11u && strncaseeq(s, "X-Tenant-Id", 11u)) {
-        if (p->req.has_tenant_hdr || vlen >= sizeof(p->req.tenant_hdr)) {
+    } else if ((colon == 11u && strncaseeq(s, "X-Tenant-Id", 11u)) ||
+               (colon == 14u && strncaseeq(s, "X-TriPi-Tenant", 14u))) {
+        bool is_tripi_hdr = (colon == 14u);
+        if ((is_tripi_hdr && p->seen_x_tripi_tenant) ||
+            (!is_tripi_hdr && p->seen_x_tenant_id) ||
+            vlen >= sizeof(p->req.tenant_hdr)) {
             return parser_fail(p, TRIPI_HTTP_ERR_DUP_TENANT, 400,
-                               "invalid, oversized, or duplicate X-Tenant-Id header");
+                               "invalid, oversized, or duplicate tenant header");
         }
-        p->req.has_tenant_hdr       = true;
-        p->req.tenant_hdr_truncated = false;
-        memcpy(p->req.tenant_hdr, val, vlen);
-        p->req.tenant_hdr[vlen] = '\0';
+        if (is_tripi_hdr) p->seen_x_tripi_tenant = true;
+        else              p->seen_x_tenant_id    = true;
+
+        if (p->req.has_tenant_hdr) {
+            /* Both X-Tenant-Id and X-TriPi-Tenant present: require exact match. */
+            if (strlen(p->req.tenant_hdr) != vlen ||
+                (vlen > 0u && memcmp(p->req.tenant_hdr, val, vlen) != 0)) {
+                return parser_fail(p, TRIPI_HTTP_ERR_DUP_TENANT, 400,
+                                   "conflicting X-Tenant-Id and X-TriPi-Tenant headers");
+            }
+        } else {
+            p->req.has_tenant_hdr       = true;
+            p->req.tenant_hdr_truncated = false;
+            if (vlen > 0u) memcpy(p->req.tenant_hdr, val, vlen);
+            p->req.tenant_hdr[vlen] = '\0';
+        }
     } else if (colon == 13u && strncaseeq(s, "X-TriPi-Model", 13u)) {
         if (p->req.has_model_hdr) {
             p->req.model_hdr_dup = true;
@@ -1114,37 +1204,70 @@ static TriPiHttpParseResult parse_header_line(TriPiHttpParser *p) {
             p->req.expect_100_continue = false;
         }
     } else if (colon == 6u && strncaseeq(s, "Origin", 6u)) {
-        if (vlen < sizeof(p->req.origin)) {
-            memcpy(p->req.origin, val, vlen);
-            p->req.origin[vlen] = '\0';
+        if (p->req.has_origin) {
+            p->req.origin_dup = true;
+        } else {
+            p->req.has_origin = true;
+            if (vlen == 0u || vlen >= sizeof(p->req.origin)) {
+                p->req.origin_truncated = true;
+            } else {
+                memcpy(p->req.origin, val, vlen);
+                p->req.origin[vlen] = '\0';
+            }
         }
     } else if (colon == 29u && strncaseeq(s, "Access-Control-Request-Method", 29u)) {
-        if (vlen < sizeof(p->req.cors_req_method)) {
+        if (p->req.has_cors_req_method) {
+            p->req.cors_req_method_dup = true;
+        } else if (vlen < sizeof(p->req.cors_req_method)) {
+            p->req.has_cors_req_method = true;
             memcpy(p->req.cors_req_method, val, vlen);
             p->req.cors_req_method[vlen] = '\0';
         } else {
             return parser_fail(p, TRIPI_HTTP_ERR_BAD_REQUEST, 400, "oversized Access-Control-Request-Method");
         }
     } else if (colon == 30u && strncaseeq(s, "Access-Control-Request-Headers", 30u)) {
-        if (vlen < sizeof(p->req.cors_req_headers)) {
-            memcpy(p->req.cors_req_headers, val, vlen);
-            p->req.cors_req_headers[vlen] = '\0';
+        if (p->req.has_cors_req_headers) {
+            p->req.cors_req_headers_dup = true;
+        } else {
+            p->req.has_cors_req_headers = true;
+            if (vlen >= sizeof(p->req.cors_req_headers)) {
+                p->req.cors_req_headers_truncated = true;
+            } else {
+                memcpy(p->req.cors_req_headers, val, vlen);
+                p->req.cors_req_headers[vlen] = '\0';
+            }
         }
     }
 
     return TRIPI_HTTP_PARSE_NEED_DATA;
 }
 
+static size_t parser_chunk_wire_cap(const TriPiHttpParser *p) {
+    size_t overhead = TRIPI_HTTP_MAX_CHUNK_OVERHEAD + (p->max_body_bytes / 8u);
+    if (p->max_body_bytes > SIZE_MAX - overhead) return SIZE_MAX;
+    return p->max_body_bytes + overhead;
+}
+
 /* Strictly parse RFC 9112 §7.1 chunk-size [ chunk-ext ] line.
  * Rejects leading/trailing bare whitespace, non-hex digits, >16 hex digits or integer
  * overflow with 400 (INVALID_CHUNK), malformed chunk-ext syntax with 400 (INVALID_CHUNK),
- * and cumulative decoded body > max_body_bytes with 413 (PAYLOAD_TOO_LARGE) BEFORE alloc. */
+ * excessive chunk counts / cumulative wire bytes with 413 (PAYLOAD_TOO_LARGE), and
+ * cumulative decoded body > max_body_bytes with 413 (PAYLOAD_TOO_LARGE) BEFORE alloc. */
 static TriPiHttpParseResult parse_chunk_size_line(TriPiHttpParser *p) {
     const char *s   = p->line_buf;
     size_t      len = p->line_len;
     if (!s || len == 0u) {
         return parser_fail(p, TRIPI_HTTP_ERR_INVALID_CHUNK, 400, "empty chunk size line");
     }
+    if (p->chunk_wire_bytes > parser_chunk_wire_cap(p)) {
+        return parser_fail(p, TRIPI_HTTP_ERR_PAYLOAD_TOO_LARGE, 413,
+                           "chunked request wire size exceeds server limit");
+    }
+    if (p->chunk_count >= TRIPI_HTTP_MAX_CHUNKS) {
+        return parser_fail(p, TRIPI_HTTP_ERR_PAYLOAD_TOO_LARGE, 413,
+                           "chunked request exceeds maximum chunk count");
+    }
+    p->chunk_count++;
 
     size_t pos = 0u;
     size_t digits = 0u;
@@ -1377,13 +1500,22 @@ TriPiHttpParseResult tripi_http_parser_feed(TriPiHttpParser *p,
         size_t i = 0u;
         size_t max_trailer_bytes = TRIPI_HTTP_MAX_TRAILER_BYTES;
         if (p->max_header_bytes < max_trailer_bytes) max_trailer_bytes = p->max_header_bytes;
+        size_t max_wire_bytes = parser_chunk_wire_cap(p);
 
         while (i < len) {
             if (p->state == PSTATE_CHUNK_DATA) {
                 size_t avail = len - i;
                 size_t take  = (avail < p->chunk_rem) ? avail : p->chunk_rem;
-                if (take > 0u && p->req.body) {
-                    memcpy(p->req.body + p->body_received, data + i, take);
+                if (take > 0u) {
+                    if (take > max_wire_bytes || p->chunk_wire_bytes > max_wire_bytes - take) {
+                        if (consumed) *consumed = i;
+                        return parser_fail(p, TRIPI_HTTP_ERR_PAYLOAD_TOO_LARGE, 413,
+                                           "chunked request wire size exceeds server limit");
+                    }
+                    p->chunk_wire_bytes += take;
+                    if (p->req.body) {
+                        memcpy(p->req.body + p->body_received, data + i, take);
+                    }
                     p->body_received += take;
                     p->chunk_rem     -= take;
                     i                += take;
@@ -1396,6 +1528,12 @@ TriPiHttpParseResult tripi_http_parser_feed(TriPiHttpParser *p,
 
             uint8_t ch = data[i];
             i++;
+            if (p->chunk_wire_bytes >= max_wire_bytes) {
+                if (consumed) *consumed = i;
+                return parser_fail(p, TRIPI_HTTP_ERR_PAYLOAD_TOO_LARGE, 413,
+                                   "chunked request wire size exceeds server limit");
+            }
+            p->chunk_wire_bytes++;
 
             if (p->state == PSTATE_CHUNK_DATA_CR) {
                 if (ch != '\r') {
@@ -1560,16 +1698,18 @@ TriPiHttpParseResult tripi_http_parser_begin_body(TriPiHttpParser *p, size_t max
 
     p->max_body_bytes = max_body_bytes;
     if (p->req.transfer_encoding_chunked) {
-        p->req.body      = NULL;
-        p->req.body_len  = 0u;
-        p->body_received = 0u;
-        p->body_cap      = 0u;
-        p->chunk_rem     = 0u;
-        p->trailer_bytes = 0u;
-        p->trailer_count = 0u;
-        p->line_len      = 0u;
-        p->saw_cr        = false;
-        p->state         = PSTATE_CHUNK_SIZE;
+        p->req.body         = NULL;
+        p->req.body_len     = 0u;
+        p->body_received    = 0u;
+        p->body_cap         = 0u;
+        p->chunk_rem        = 0u;
+        p->chunk_wire_bytes = 0u;
+        p->chunk_count      = 0u;
+        p->trailer_bytes    = 0u;
+        p->trailer_count    = 0u;
+        p->line_len         = 0u;
+        p->saw_cr           = false;
+        p->state            = PSTATE_CHUNK_SIZE;
         return TRIPI_HTTP_PARSE_NEED_DATA;
     }
 
@@ -2035,6 +2175,29 @@ void tripi_http_conn_attach_pool(TriPiHttpConn *conn, TriPiHttpConnPool *pool,
     conn->pool_handle = handle;
 }
 
+int tripi_http_conn_set_transport(TriPiHttpConn *conn, const TriPiTransport *io_tp,
+                                  bool owns_tp) {
+    if (!conn || !io_tp || !io_tp->ops || !io_tp->ops->read || !io_tp->ops->write) {
+        return -1;
+    }
+    if (conn->owns_io_tp && conn->io_tp.ops && conn->io_tp.impl) {
+        if (conn->io_tp.ops->shutdown) (void)conn->io_tp.ops->shutdown(conn->io_tp.impl, 200);
+        if (conn->io_tp.ops->destroy)  conn->io_tp.ops->destroy(conn->io_tp.impl);
+    }
+    conn->io_tp      = *io_tp;
+    conn->owns_io_tp = owns_tp;
+    if (io_tp->ops->fd) {
+        int tfd = io_tp->ops->fd(io_tp->impl);
+        if (tfd >= 0) conn->fd = tfd;
+    }
+    return 0;
+}
+
+bool tripi_http_conn_is_tls(const TriPiHttpConn *conn) {
+    if (!conn || !conn->io_tp.ops || !conn->io_tp.ops->is_tls) return false;
+    return conn->io_tp.ops->is_tls(conn->io_tp.impl);
+}
+
 void tripi_http_conn_run_cleanups(TriPiHttpConn *conn) {
     if (!conn) return;
     /* Pop hooks in LIFO order before invoking each so nested/repeated calls are strictly idempotent */
@@ -2061,6 +2224,13 @@ void tripi_http_conn_destroy(TriPiHttpConn *conn) {
     if (!conn) return;
     tripi_http_conn_run_cleanups(conn);
     conn->principal_ctx = NULL;
+    if (conn->owns_io_tp && conn->io_tp.ops && conn->io_tp.impl) {
+        if (conn->io_tp.ops->shutdown) (void)conn->io_tp.ops->shutdown(conn->io_tp.impl, 500);
+        if (conn->io_tp.ops->destroy)  conn->io_tp.ops->destroy(conn->io_tp.impl);
+    }
+    conn->io_tp.ops  = NULL;
+    conn->io_tp.impl = NULL;
+    conn->owns_io_tp = false;
     tripi_http_req_free(&conn->req);
     if (conn->rx_buf) {
         http_secure_zero(conn->rx_buf, conn->rx_cap);
@@ -2105,7 +2275,55 @@ int tripi_http_conn_write_all(TriPiHttpConn *conn, const void *buf, size_t len) 
 
     const uint8_t *p = (const uint8_t *)buf;
     size_t sent = 0u;
-    double deadline = tripi_mono_sec() + (double)conn->limits.write_timeout_ms * 1e-3;
+    double now = tripi_mono_sec();
+    double deadline = 0.0;
+    if (!conn->stream_mode) {
+        /* Share one total response write deadline across all writes (headers + body). */
+        if (conn->write_deadline_mono <= 0.0) {
+            conn->write_deadline_mono = now + (double)conn->limits.write_timeout_ms * 1e-3;
+        }
+        deadline = conn->write_deadline_mono;
+    } else {
+        deadline = now + (double)conn->limits.write_timeout_ms * 1e-3;
+    }
+
+    if (conn->io_tp.ops && conn->io_tp.ops->write) {
+        while (sent < len) {
+            if (tripi_http_is_shutting_down(&conn->tp)) {
+                conn->write_error = true;
+                if (conn->close_reason == TRIPI_HTTP_CLOSE_NONE) {
+                    conn->close_reason = TRIPI_HTTP_CLOSE_SHUTDOWN;
+                }
+                return TRIPI_HTTP_SEND_ERR_IO;
+            }
+            double rem_ms = (deadline - tripi_mono_sec()) * 1000.0;
+            if (rem_ms <= 0.0) {
+                conn->write_error = true;
+                if (conn->close_reason == TRIPI_HTTP_CLOSE_NONE) {
+                    conn->close_reason = TRIPI_HTTP_CLOSE_WRITE_TIMEOUT;
+                }
+                return TRIPI_HTTP_SEND_ERR_IO;
+            }
+            int wait_ms = (rem_ms > (double)INT_MAX) ? INT_MAX : (int)(rem_ms + 0.999);
+            if (wait_ms <= 0) wait_ms = 1;
+            TriPiTransportIoStatus st = TRIPI_TP_IO_OK;
+            ssize_t n = conn->io_tp.ops->write(conn->io_tp.impl, p + sent, len - sent, wait_ms, &st);
+            if (n > 0) {
+                sent                      += (size_t)n;
+                conn->bytes_written       += (size_t)n;
+                conn->total_bytes_written += (size_t)n;
+                continue;
+            }
+            conn->write_error = true;
+            if (conn->close_reason == TRIPI_HTTP_CLOSE_NONE) {
+                if (st == TRIPI_TP_IO_TIMEOUT)       conn->close_reason = TRIPI_HTTP_CLOSE_WRITE_TIMEOUT;
+                else if (st == TRIPI_TP_IO_SHUTDOWN) conn->close_reason = TRIPI_HTTP_CLOSE_SHUTDOWN;
+                else                                 conn->close_reason = TRIPI_HTTP_CLOSE_WRITE_ERROR;
+            }
+            return TRIPI_HTTP_SEND_ERR_IO;
+        }
+        return TRIPI_HTTP_SEND_OK;
+    }
 
     while (sent < len) {
         if (tripi_http_is_shutting_down(&conn->tp)) {
@@ -2115,7 +2333,14 @@ int tripi_http_conn_write_all(TriPiHttpConn *conn, const void *buf, size_t len) 
             }
             return TRIPI_HTTP_SEND_ERR_IO;
         }
-        ssize_t n = send(conn->fd, p + sent, len - sent, MSG_NOSIGNAL);
+        if (tripi_mono_sec() >= deadline) {
+            conn->write_error = true;
+            if (conn->close_reason == TRIPI_HTTP_CLOSE_NONE) {
+                conn->close_reason = TRIPI_HTTP_CLOSE_WRITE_TIMEOUT;
+            }
+            return TRIPI_HTTP_SEND_ERR_IO;
+        }
+        ssize_t n = send(conn->fd, p + sent, len - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
         if (n < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -2162,6 +2387,26 @@ int tripi_http_conn_write_nonblock(TriPiHttpConn *conn, const void *buf, size_t 
         }
         return -1;
     }
+    if (conn->io_tp.ops && conn->io_tp.ops->write) {
+        TriPiTransportIoStatus st = TRIPI_TP_IO_OK;
+        ssize_t n = conn->io_tp.ops->write(conn->io_tp.impl, buf, len, 0, &st);
+        if (n > 0) {
+            conn->bytes_written       += (size_t)n;
+            conn->total_bytes_written += (size_t)n;
+            if (out_written) *out_written = (size_t)n;
+            return 1;
+        }
+        if (st == TRIPI_TP_IO_WOULD_BLOCK || st == TRIPI_TP_IO_WANT_WRITE) {
+            return 0;
+        }
+        conn->write_error = true;
+        if (conn->close_reason == TRIPI_HTTP_CLOSE_NONE) {
+            conn->close_reason = (st == TRIPI_TP_IO_SHUTDOWN)
+                               ? TRIPI_HTTP_CLOSE_SHUTDOWN
+                               : TRIPI_HTTP_CLOSE_WRITE_ERROR;
+        }
+        return -1;
+    }
     for (;;) {
         ssize_t n = send(conn->fd, buf, len, MSG_NOSIGNAL | MSG_DONTWAIT);
         if (n > 0) {
@@ -2182,12 +2427,37 @@ int tripi_http_conn_write_nonblock(TriPiHttpConn *conn, const void *buf, size_t 
     }
 }
 
+static void conn_format_dynamic_cors_hdrs(const TriPiHttpConn *conn, const char *extra_headers,
+                                          char *out, size_t out_cap) {
+    if (!out || out_cap == 0u) return;
+    out[0] = '\0';
+    if (!conn || conn->cors_allow_origin[0] == '\0') return;
+    if (!is_valid_header_value_line(conn->cors_allow_origin)) return;
+    /* Do not duplicate Access-Control-Allow-Origin if extra_headers already emits it (e.g. OPTIONS 204). */
+    if (extra_headers && strstr(extra_headers, "Access-Control-Allow-Origin:") != NULL) {
+        return;
+    }
+    int n = snprintf(out, out_cap,
+                     "Access-Control-Allow-Origin: %s\r\n"
+                     "%s%s",
+                     conn->cors_allow_origin,
+                     conn->cors_vary_origin ? "Vary: Origin\r\n" : "",
+                     conn->cors_allow_credentials ? "Access-Control-Allow-Credentials: true\r\n" : "");
+    if (n < 0 || (size_t)n >= out_cap) {
+        out[0] = '\0';
+    }
+}
+
 int tripi_http_conn_send_interim(TriPiHttpConn *conn, int status, const char *status_text) {
     if (!conn || conn->fd < 0 || status < 100 || status > 199) {
         return TRIPI_HTTP_SEND_ERR_INVALID;
     }
     if (conn->headers_sent) {
         return TRIPI_HTTP_SEND_ERR_ALREADY_SENT;
+    }
+    if (status_text && !is_valid_header_value_line(status_text)) {
+        conn->write_error = true;
+        return TRIPI_HTTP_SEND_ERR_INVALID;
     }
     const char *st = (status_text && status_text[0]) ? status_text : default_status_text(status);
     char hdr[128];
@@ -2213,7 +2483,9 @@ int tripi_http_conn_begin_stream(TriPiHttpConn *conn, int status, const char *st
     if (conn->headers_sent) {
         return TRIPI_HTTP_SEND_ERR_ALREADY_SENT;
     }
-    if (!is_valid_header_block(extra_headers)) {
+    if (!is_valid_header_block(extra_headers) ||
+        !is_valid_header_value_line(content_type) ||
+        (status_text && !is_valid_header_value_line(status_text))) {
         conn->write_error = true;
         return TRIPI_HTTP_SEND_ERR_INVALID;
     }
@@ -2231,6 +2503,8 @@ int tripi_http_conn_begin_stream(TriPiHttpConn *conn, int status, const char *st
     const char *expose = (eh[0] && strstr(eh, "X-TriPi-Recall-Sources:") != NULL)
                        ? "Access-Control-Expose-Headers: X-TriPi-Recall-Sources, X-Request-ID\r\n"
                        : "Access-Control-Expose-Headers: X-Request-ID\r\n";
+    char cors_hdrs[384];
+    conn_format_dynamic_cors_hdrs(conn, eh, cors_hdrs, sizeof(cors_hdrs));
 
     char local_hdr[2048];
     char  *dst     = out_hdr ? out_hdr : local_hdr;
@@ -2245,11 +2519,10 @@ int tripi_http_conn_begin_stream(TriPiHttpConn *conn, int status, const char *st
         "Content-Type: %s\r\n"
         "Cache-Control: no-cache\r\n"
         "X-Request-ID: %s\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
-        "%s%s%s"
+        "%s%s%s%s"
         "Connection: close\r\n\r\n",
         status, st, content_type, conn->req.request_id,
-        expose, eh, need_eh_crlf ? "\r\n" : "");
+        cors_hdrs, expose, eh, need_eh_crlf ? "\r\n" : "");
     if (hl <= 0 || (size_t)hl >= dst_cap) {
         conn->write_error = true;
         if (conn->close_reason == TRIPI_HTTP_CLOSE_NONE) {
@@ -2347,7 +2620,9 @@ int tripi_http_conn_send_text_ex(TriPiHttpConn *conn, int status, const char *st
     if (conn->headers_sent) {
         return TRIPI_HTTP_SEND_ERR_ALREADY_SENT;
     }
-    if (!is_valid_header_block(extra_headers)) {
+    if (!is_valid_header_block(extra_headers) ||
+        (content_type && !is_valid_header_value_line(content_type)) ||
+        (status_text && !is_valid_header_value_line(status_text))) {
         conn->write_error = true;
         return TRIPI_HTTP_SEND_ERR_INVALID;
     }
@@ -2365,6 +2640,8 @@ int tripi_http_conn_send_text_ex(TriPiHttpConn *conn, int status, const char *st
     const char *expose = (eh[0] && strstr(eh, "X-TriPi-Recall-Sources:") != NULL)
         ? "Access-Control-Expose-Headers: X-TriPi-Recall-Sources, X-Request-ID\r\n"
         : "Access-Control-Expose-Headers: X-Request-ID\r\n";
+    char cors_hdrs[384];
+    conn_format_dynamic_cors_hdrs(conn, eh, cors_hdrs, sizeof(cors_hdrs));
 
     uint32_t ka_rem = 0u;
     bool want_ka = conn_can_keep_alive(conn, status, &ka_rem);
@@ -2385,12 +2662,9 @@ int tripi_http_conn_send_text_ex(TriPiHttpConn *conn, int status, const char *st
         hl = snprintf(hdr, sizeof(hdr),
             "HTTP/1.1 %d %s\r\n"
             "X-Request-ID: %s\r\n"
-            "Access-Control-Allow-Origin: *\r\n"
-            "Access-Control-Allow-Methods: GET, POST, DELETE, HEAD, OPTIONS\r\n"
-            "Access-Control-Allow-Headers: Authorization, Content-Type, X-Tenant-Id, X-API-Key, X-Request-ID\r\n"
-            "%s%s%s%s"
+            "%s%s%s%s%s"
             "Connection: %s\r\n\r\n",
-            status, st, conn->req.request_id, expose, eh, need_eh_crlf ? "\r\n" : "", ka_hdr, conn_hdr);
+            status, st, conn->req.request_id, cors_hdrs, expose, eh, need_eh_crlf ? "\r\n" : "", ka_hdr, conn_hdr);
         body     = NULL;
         body_len = 0u;
     } else {
@@ -2400,12 +2674,10 @@ int tripi_http_conn_send_text_ex(TriPiHttpConn *conn, int status, const char *st
             "Content-Type: %s\r\n"
             "Content-Length: %zu\r\n"
             "X-Request-ID: %s\r\n"
-            "Access-Control-Allow-Origin: *\r\n"
-            "Access-Control-Allow-Headers: Authorization, Content-Type, X-Tenant-Id, X-API-Key, X-Request-ID\r\n"
-            "%s%s%s%s"
+            "%s%s%s%s%s"
             "Connection: %s\r\n\r\n",
             status, st, ct, body_len, conn->req.request_id,
-            expose, eh, need_eh_crlf ? "\r\n" : "", ka_hdr, conn_hdr);
+            cors_hdrs, expose, eh, need_eh_crlf ? "\r\n" : "", ka_hdr, conn_hdr);
     }
     /* Propagate header formatting truncation cleanly — never emit truncated HTTP headers */
     if (hl <= 0 || (size_t)hl >= sizeof(hdr)) {
@@ -2861,12 +3133,46 @@ static int conn_read_more(TriPiHttpConn *conn, double deadline_mono, size_t max_
         }
     }
 
+    size_t avail = conn->rx_cap - conn->rx_len;
+    if (max_read > 0u && avail > max_read) avail = max_read;
+
+    if (conn->io_tp.ops && conn->io_tp.ops->read) {
+        short want_ev = POLLIN;
+        for (;;) {
+            bool has_pending = (conn->io_tp.ops->pending &&
+                                conn->io_tp.ops->pending(conn->io_tp.impl) > 0u);
+            if (!has_pending) {
+                int pr = poll_fd_until_ex(&conn->tp, conn->fd, want_ev, deadline_mono, extra_stop_fd);
+                if (out_poll_rc) *out_poll_rc = pr;
+                if (pr <= 0) return -2;
+            }
+            TriPiTransportIoStatus st = TRIPI_TP_IO_OK;
+            ssize_t n = conn->io_tp.ops->read(conn->io_tp.impl, conn->rx_buf + conn->rx_len, avail, 0, &st);
+            if (n > 0) {
+                conn->rx_len += (size_t)n;
+                return 1;
+            }
+            if (n == 0 || st == TRIPI_TP_IO_EOF) return 0;
+            if (st == TRIPI_TP_IO_SHUTDOWN) {
+                if (out_poll_rc) *out_poll_rc = -1;
+                return -2;
+            }
+            if (st == TRIPI_TP_IO_WOULD_BLOCK || st == TRIPI_TP_IO_WANT_WRITE) {
+                if (tripi_mono_sec() >= deadline_mono) {
+                    if (out_poll_rc) *out_poll_rc = 0;
+                    return -2;
+                }
+                want_ev = (st == TRIPI_TP_IO_WANT_WRITE) ? POLLOUT : POLLIN;
+                continue;
+            }
+            if (out_poll_rc) *out_poll_rc = -2;
+            return -2;
+        }
+    }
+
     int pr = poll_fd_until_ex(&conn->tp, conn->fd, POLLIN, deadline_mono, extra_stop_fd);
     if (out_poll_rc) *out_poll_rc = pr;
     if (pr <= 0) return -2; /* timeout / shutdown / err */
-
-    size_t avail = conn->rx_cap - conn->rx_len;
-    if (max_read > 0u && avail > max_read) avail = max_read;
 
     for (;;) {
         ssize_t n = recv(conn->fd, conn->rx_buf + conn->rx_len, avail, 0);
@@ -2920,6 +3226,10 @@ int tripi_http_conn_dispatch_one(const TriPiHttpRouter *r, TriPiHttpConn *conn) 
     conn->bytes_written           = 0u;
     conn->close_reason            = TRIPI_HTTP_CLOSE_NONE;
     conn->req_start_mono          = tripi_mono_sec();
+    conn->cors_allow_origin[0]    = '\0';
+    conn->cors_vary_origin        = false;
+    conn->cors_allow_credentials  = false;
+    conn->write_deadline_mono     = 0.0;
 
     TriPiHttpParser parser;
     tripi_http_parser_init(&parser, conn->limits.max_header_bytes);
@@ -3068,7 +3378,29 @@ int tripi_http_conn_dispatch_one(const TriPiHttpRouter *r, TriPiHttpConn *conn) 
         conn->body_complete = true;
     }
 
-    /* 2.1 CORS preflight validation & response (before body read & before auth) */
+    /* 2.0 Reject truncated query string (414 URI Too Long) and duplicate/truncated Origin (400) */
+    if (conn->req.query_truncated) {
+        tripi_http_sanitize_route(conn->req.path, conn->sanitized_route, sizeof(conn->sanitized_route));
+        conn->close_reason = TRIPI_HTTP_CLOSE_PROTOCOL_ERROR;
+        int s_rc = tripi_http_conn_send_error_for_path(conn, conn->req.path, 414,
+                                                       "URI Too Long",
+                                                       "request query string exceeds server limit");
+        conn->requests_handled++;
+        ret = (s_rc == TRIPI_HTTP_SEND_OK) ? 0 : -1;
+        goto done;
+    }
+    if (conn->req.origin_dup || conn->req.origin_truncated) {
+        tripi_http_sanitize_route(conn->req.path, conn->sanitized_route, sizeof(conn->sanitized_route));
+        conn->close_reason = TRIPI_HTTP_CLOSE_PROTOCOL_ERROR;
+        int s_rc = tripi_http_conn_send_error_for_path(conn, conn->req.path, 400,
+                                                       "Bad Request",
+                                                       "malformed, oversized, or duplicate Origin header");
+        conn->requests_handled++;
+        ret = (s_rc == TRIPI_HTTP_SEND_OK) ? 0 : -1;
+        goto done;
+    }
+
+    /* 2.1 CORS preflight validation & response (before body read; routed through r->authz!) */
     if (strcmp(conn->req.method, "OPTIONS") == 0) {
         tripi_http_sanitize_route(conn->req.path, conn->sanitized_route, sizeof(conn->sanitized_route));
         if (has_req_body) {
@@ -3078,6 +3410,50 @@ int tripi_http_conn_dispatch_one(const TriPiHttpRouter *r, TriPiHttpConn *conn) 
             ret = (s_rc == TRIPI_HTTP_SEND_OK) ? 0 : -1;
             goto done;
         }
+        if (conn->req.cors_req_method_dup || conn->req.cors_req_headers_dup ||
+            conn->req.cors_req_headers_truncated) {
+            conn->close_reason = TRIPI_HTTP_CLOSE_PROTOCOL_ERROR;
+            int s_rc = tripi_http_conn_send_error_for_path(conn, conn->req.path, 400, "Bad Request",
+                                                           "malformed, oversized, or duplicate CORS preflight header");
+            ret = (s_rc == TRIPI_HTTP_SEND_OK) ? 0 : -1;
+            goto done;
+        }
+        if (r->authz) {
+            TriPiHttpAuthzDecision opt_dec;
+            memset(&opt_dec, 0, sizeof(opt_dec));
+            r->authz(conn, &conn->req, NULL, &opt_dec, r->authz_ctx);
+            if (opt_dec.action != TRIPI_HTTP_AUTHZ_ALLOW) {
+                int st = (opt_dec.status >= 400 && opt_dec.status <= 599) ? opt_dec.status : 403;
+                conn->auth_failed = true;
+                const char *st_text = (opt_dec.status_text && opt_dec.status_text[0])
+                                    ? opt_dec.status_text : default_status_text(st);
+                const char *emsg = (opt_dec.message && opt_dec.message[0])
+                                 ? opt_dec.message : "CORS preflight rejected";
+                const char *extra = (st == 405) ? "Allow: GET, POST, DELETE, HEAD, OPTIONS\r\n" : NULL;
+                int s_rc = conn_send_error_for_path_ex(conn, conn->req.path, st, st_text, extra, emsg);
+                conn->requests_handled++;
+                conn->close_reason = (s_rc == TRIPI_HTTP_SEND_OK)
+                                   ? TRIPI_HTTP_CLOSE_COMPLETE : TRIPI_HTTP_CLOSE_WRITE_ERROR;
+                ret = (s_rc == TRIPI_HTTP_SEND_OK) ? 0 : -1;
+                goto done;
+            }
+            const char *preflight_hdrs = opt_dec.cors_preflight_headers[0]
+                                       ? opt_dec.cors_preflight_headers : NULL;
+            if (!preflight_hdrs && opt_dec.cors_allow_origin[0]) {
+                snprintf(conn->cors_allow_origin, sizeof(conn->cors_allow_origin), "%s",
+                         opt_dec.cors_allow_origin);
+                conn->cors_vary_origin       = opt_dec.cors_vary_origin;
+                conn->cors_allow_credentials = opt_dec.cors_allow_credentials;
+            }
+            int s_rc = tripi_http_conn_send_text_ex(conn, 204, "No Content", NULL,
+                                                    preflight_hdrs, NULL, 0u);
+            conn->requests_handled++;
+            conn->close_reason = (s_rc == TRIPI_HTTP_SEND_OK)
+                               ? TRIPI_HTTP_CLOSE_COMPLETE : TRIPI_HTTP_CLOSE_WRITE_ERROR;
+            ret = (s_rc == TRIPI_HTTP_SEND_OK) ? 0 : -1;
+            goto done;
+        }
+        /* Standalone router without r->authz: strict fail-closed (never emit wildcard '*') */
         if (!cors_headers_list_valid(conn->req.cors_req_headers)) {
             conn->close_reason = TRIPI_HTTP_CLOSE_PROTOCOL_ERROR;
             int s_rc = tripi_http_conn_send_error_for_path(conn, conn->req.path, 400, "Bad Request",
@@ -3093,7 +3469,29 @@ int tripi_http_conn_dispatch_one(const TriPiHttpRouter *r, TriPiHttpConn *conn) 
             ret = (s_rc == TRIPI_HTTP_SEND_OK) ? 0 : -1;
             goto done;
         }
-        int s_rc = tripi_http_conn_send_text_ex(conn, 204, "No Content", NULL, NULL, NULL, 0u);
+        char standalone_cors[512];
+        standalone_cors[0] = '\0';
+        if (conn->req.has_origin) {
+            bool has_key = (r->tp.api_key && r->tp.api_key[0] != '\0');
+            if (has_key || !is_localhost_origin_str(conn->req.origin)) {
+                conn->auth_failed = true;
+                int s_rc = tripi_http_conn_send_error_for_path(conn, conn->req.path, 403, "Forbidden",
+                                                               "CORS origin not allowed");
+                conn->requests_handled++;
+                conn->close_reason = (s_rc == TRIPI_HTTP_SEND_OK)
+                                   ? TRIPI_HTTP_CLOSE_COMPLETE : TRIPI_HTTP_CLOSE_WRITE_ERROR;
+                ret = (s_rc == TRIPI_HTTP_SEND_OK) ? 0 : -1;
+                goto done;
+            }
+            snprintf(standalone_cors, sizeof(standalone_cors),
+                     "Access-Control-Allow-Origin: %s\r\n"
+                     "Vary: Origin\r\n"
+                     "Access-Control-Allow-Methods: GET, POST, DELETE, HEAD, OPTIONS\r\n"
+                     "Access-Control-Allow-Headers: Authorization, Content-Type, X-Tenant-Id, X-TriPi-Tenant, X-API-Key, X-Request-ID\r\n",
+                     conn->req.origin);
+        }
+        int s_rc = tripi_http_conn_send_text_ex(conn, 204, "No Content", NULL,
+                                                standalone_cors[0] ? standalone_cors : NULL, NULL, 0u);
         conn->requests_handled++;
         conn->close_reason = (s_rc == TRIPI_HTTP_SEND_OK)
                            ? TRIPI_HTTP_CLOSE_COMPLETE : TRIPI_HTTP_CLOSE_WRITE_ERROR;
@@ -3147,6 +3545,21 @@ int tripi_http_conn_dispatch_one(const TriPiHttpRouter *r, TriPiHttpConn *conn) 
                            ? TRIPI_HTTP_CLOSE_COMPLETE : TRIPI_HTTP_CLOSE_WRITE_ERROR;
         ret = (s_rc == TRIPI_HTTP_SEND_OK) ? 0 : -1;
         goto done;
+    }
+
+    /* Apply dynamic CORS headers ONLY after authz allowed the request (never on 401/403). */
+    if (auth_dec.cors_allow_origin[0] != '\0') {
+        snprintf(conn->cors_allow_origin, sizeof(conn->cors_allow_origin), "%s",
+                 auth_dec.cors_allow_origin);
+        conn->cors_vary_origin       = auth_dec.cors_vary_origin;
+        conn->cors_allow_credentials = auth_dec.cors_allow_credentials;
+    } else if (!r->authz && conn->req.has_origin &&
+               (!r->tp.api_key || !r->tp.api_key[0]) &&
+               is_localhost_origin_str(conn->req.origin)) {
+        snprintf(conn->cors_allow_origin, sizeof(conn->cors_allow_origin), "%s",
+                 conn->req.origin);
+        conn->cors_vary_origin       = true;
+        conn->cors_allow_credentials = false;
     }
 
     /* 2.4 Route existence check (BEFORE body allocation/read!) */

@@ -8,13 +8,19 @@
  */
 #define _GNU_SOURCE
 
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
+#include "tripi_gguf.h"
 #include "tripi_safetensors.h"
 #include "tripi_lora.h"
 #include "tripi_detect.h"
@@ -515,10 +521,519 @@ static void test_lora_and_detect_open_buffer(void) {
     printf("ok (3) tripi_lora_open_buffer & tripi_detect_open_buffer portable F16 checks\n");
 }
 
+/* ---- Phase 1.3a GGUF Hardening Regression Tests ---- */
+
+typedef struct {
+    uint8_t *data;
+    size_t   len;
+    size_t   cap;
+} ByteVec;
+
+static void bv_free(ByteVec *v) { free(v->data); v->data = NULL; v->len = v->cap = 0; }
+
+static void bv_put(ByteVec *v, const void *src, size_t n) {
+    if (n == 0) return;
+    if (v->len + n > v->cap) {
+        size_t ncap = v->cap ? v->cap * 2u : 256u;
+        while (ncap < v->len + n) ncap *= 2u;
+        uint8_t *nd = (uint8_t *)realloc(v->data, ncap);
+        CHECK(nd != NULL, "bv_put realloc");
+        v->data = nd;
+        v->cap  = ncap;
+    }
+    memcpy(v->data + v->len, src, n);
+    v->len += n;
+}
+
+static void bv_u32(ByteVec *v, uint32_t x) { bv_put(v, &x, 4); }
+static void bv_u64(ByteVec *v, uint64_t x) { bv_put(v, &x, 8); }
+static void bv_str(ByteVec *v, const char *s) {
+    uint64_t n = (uint64_t)strlen(s);
+    bv_u64(v, n);
+    bv_put(v, s, (size_t)n);
+}
+static void bv_pad32(ByteVec *v) {
+    size_t rem = v->len % 32u;
+    if (rem != 0u) {
+        uint8_t z[32] = {0};
+        bv_put(v, z, 32u - rem);
+    }
+}
+
+static int write_file_bytes(const char *path, const void *buf, size_t len) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return -1;
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, p + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        off += (size_t)w;
+    }
+    return close(fd);
+}
+
+static void test_gguf_hardening_regressions(void) {
+    char dir_tmpl[] = "/tmp/tripi_gguf_hard_XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    CHECK(dir != NULL, "mkdtemp gguf");
+    char path[512];
+
+    /* 1. Valid 2D + 3D + 4D + 1D F32 GGUF: open succeeds, alloc_f32 succeeds,
+     *    alloc_f32_transpose succeeds ONLY for 2D (with exact transposed values) and rejects 1D/3D/4D! */
+    {
+        ByteVec b = {0};
+        bv_put(&b, "GGUF", 4);
+        bv_u32(&b, 3); /* version */
+        bv_u64(&b, 4); /* n_tensors */
+        bv_u64(&b, 1); /* n_kv */
+        bv_str(&b, "general.architecture"); bv_u32(&b, TRIPI_GGUF_TYPE_STRING); bv_str(&b, "llama");
+
+        /* t2d: cols=3 (dims[0]), rows=2 (dims[1]) => 6 f32 = 24 bytes at rel_off 0 */
+        bv_str(&b, "t2d"); bv_u32(&b, 2); bv_u64(&b, 3); bv_u64(&b, 2); bv_u32(&b, 0); bv_u64(&b, 0);
+        /* t3d: [2, 3, 4] => 24 f32 = 96 bytes at rel_off 32 */
+        bv_str(&b, "t3d"); bv_u32(&b, 3); bv_u64(&b, 2); bv_u64(&b, 3); bv_u64(&b, 4); bv_u32(&b, 0); bv_u64(&b, 32);
+        /* t4d: [2, 2, 2, 2] => 16 f32 = 64 bytes at rel_off 128 */
+        bv_str(&b, "t4d"); bv_u32(&b, 4); bv_u64(&b, 2); bv_u64(&b, 2); bv_u64(&b, 2); bv_u64(&b, 2); bv_u32(&b, 0); bv_u64(&b, 128);
+        /* t1d: [4] => 4 f32 = 16 bytes at rel_off 192 */
+        bv_str(&b, "t1d"); bv_u32(&b, 1); bv_u64(&b, 4); bv_u32(&b, 0); bv_u64(&b, 192);
+        bv_pad32(&b);
+
+        float data[64];
+        for (int i = 0; i < 64; i++) data[i] = (float)(i + 1);
+        bv_put(&b, data, 208); /* covers [0..208) */
+
+        snprintf(path, sizeof(path), "%s/valid_dims.gguf", dir);
+        CHECK(write_file_bytes(path, b.data, b.len) == 0, "write valid_dims.gguf");
+        bv_free(&b);
+
+        TriPiGguf *g = tripi_gguf_open(path);
+        CHECK(g != NULL, "valid_dims.gguf opens");
+        if (g) {
+            size_t tr = 0, tc = 0;
+            float *ft2 = tripi_gguf_alloc_f32_transpose(g, "t2d", &tr, &tc);
+            CHECK(ft2 != NULL && tr == 3 && tc == 2, "2D transpose succeeded (tr=%zu tc=%zu)", tr, tc);
+            if (ft2) {
+                /* Original [rows=2, cols=3]: [[1,2,3],[4,5,6]] -> Transposed [3, 2]: [[1,4],[2,5],[3,6]] */
+                const float exp[6] = { 1.0f, 4.0f, 2.0f, 5.0f, 3.0f, 6.0f };
+                for (int i = 0; i < 6; i++) CHECK(ft2[i] == exp[i], "2D transpose val[%d]", i);
+                free(ft2);
+            }
+            size_t ne3 = 0, ne4 = 0;
+            float *f3 = tripi_gguf_alloc_f32(g, "t3d", &ne3);
+            float *f4 = tripi_gguf_alloc_f32(g, "t4d", &ne4);
+            CHECK(f3 != NULL && ne3 == 24, "3D alloc_f32 valid");
+            CHECK(f4 != NULL && ne4 == 16, "4D alloc_f32 valid");
+            free(f3);
+            free(f4);
+
+            /* 3D, 4D, and 1D MUST be rejected by tripi_gguf_alloc_f32_transpose (no heap overflow!) */
+            CHECK(tripi_gguf_alloc_f32_transpose(g, "t3d", &tr, &tc) == NULL, "3D transpose rejected");
+            CHECK(tripi_gguf_alloc_f32_transpose(g, "t4d", &tr, &tc) == NULL, "4D transpose rejected");
+            CHECK(tripi_gguf_alloc_f32_transpose(g, "t1d", &tr, &tc) == NULL, "1D transpose rejected");
+            tripi_gguf_close(g);
+        }
+
+        /* 2. Symlink-to-regular allowed (HF cache / shared shards), FIFO & symlink-to-FIFO/dir rejected */
+        char sym_path[512], fifo_path[512], sym_fifo[512], sym_dir[512];
+        snprintf(sym_path, sizeof(sym_path), "%s/link.gguf", dir);
+        CHECK(symlink(path, sym_path) == 0, "symlink gguf");
+        {
+            TriPiGguf *gs = tripi_gguf_open(sym_path);
+            CHECK(gs != NULL && tripi_gguf_num_tensors(gs) == 4u, "GGUF symlink to regular file opens cleanly");
+            tripi_gguf_close(gs);
+        }
+        unlink(sym_path);
+
+        snprintf(fifo_path, sizeof(fifo_path), "%s/pipe.gguf", dir);
+        CHECK(mkfifo(fifo_path, 0600) == 0, "mkfifo gguf");
+        CHECK(tripi_gguf_open(fifo_path) == NULL, "GGUF FIFO rejected immediately via O_NONBLOCK + S_ISREG");
+
+        snprintf(sym_fifo, sizeof(sym_fifo), "%s/link_pipe.gguf", dir);
+        CHECK(symlink(fifo_path, sym_fifo) == 0, "symlink gguf fifo");
+        CHECK(tripi_gguf_open(sym_fifo) == NULL, "GGUF symlink to FIFO rejected via O_NONBLOCK + S_ISREG");
+        unlink(sym_fifo);
+        unlink(fifo_path);
+
+        snprintf(sym_dir, sizeof(sym_dir), "%s/link_dir.gguf", dir);
+        CHECK(symlink(dir, sym_dir) == 0, "symlink gguf dir");
+        CHECK(tripi_gguf_open(sym_dir) == NULL, "GGUF symlink to directory rejected via S_ISREG");
+        unlink(sym_dir);
+
+        CHECK(tripi_gguf_open(dir) == NULL, "GGUF directory rejected via S_ISREG");
+        unlink(path);
+
+        /* Standard GGML scalar types 24..28 (I8, I16, I32, I64, F64) must be recognized */
+        {
+            const uint32_t scalar_types[5] = { 24, 25, 26, 27, 28 };
+            const uint32_t scalar_bytes[5] = { 1, 2, 4, 8, 8 };
+            for (int si = 0; si < 5; si++) {
+                uint32_t be = 0, bb = 0;
+                const char *nm = NULL;
+                CHECK(tripi_ggml_type_info((int32_t)scalar_types[si], &nm, &be, &bb) == 0 &&
+                      nm != NULL && be == 1u && bb == scalar_bytes[si],
+                      "GGML scalar type %u info valid", scalar_types[si]);
+            }
+            ByteVec gb = {0};
+            uint8_t z32[32] = {0};
+            bv_put(&gb, "GGUF", 4);
+            bv_u32(&gb, 3);
+            bv_u64(&gb, 1);
+            bv_u64(&gb, 0);
+            bv_str(&gb, "d2t"); bv_u32(&gb, 1); bv_u64(&gb, 4); bv_u32(&gb, 27 /* GGML_TYPE_I64 */); bv_u64(&gb, 0);
+            bv_pad32(&gb);
+            bv_put(&gb, z32, sizeof(z32));
+            snprintf(path, sizeof(path), "%s/i64_scalar.gguf", dir);
+            CHECK(write_file_bytes(path, gb.data, gb.len) == 0, "write i64_scalar.gguf");
+            bv_free(&gb);
+            TriPiGguf *gi = tripi_gguf_open(path);
+            const TriPiGgufTensor *td = gi ? tripi_gguf_find_tensor(gi, "d2t") : NULL;
+            CHECK(gi != NULL && tripi_gguf_num_tensors(gi) == 1u && td != NULL &&
+                  td->ggml_type == 27 && td->nbytes == 32u,
+                  "GGUF with GGML_TYPE_I64 tensor opens cleanly");
+            tripi_gguf_close(gi);
+            unlink(path);
+        }
+    }
+
+    /* 3. dims[i] == 0 and ndims == 0 rejections */
+    const struct {
+        const char *tag;
+        uint32_t    ndims;
+        uint64_t    dims[4];
+        uint32_t    gtype;
+        size_t      data_len;
+    } bad_tensors[] = {
+        { "ndims0",        0, {0, 0, 0, 0},                    0 /* F32 */,  64 },
+        { "dim0_zero",     1, {0, 0, 0, 0},                    0 /* F32 */,  64 },
+        { "dim1_zero",     2, {4, 0, 0, 0},                    0 /* F32 */,  64 },
+        { "dim_mid_zero",  3, {2, 0, 3, 0},                    0 /* F32 */,  64 },
+        { "unknown_type",  1, {4, 0, 0, 0},                  999 /* bad */,  64 },
+        { "neg_type",      1, {4, 0, 0, 0},           0xFFFFFFFFu /* bad */, 64 },
+        { "q8_ne_unalign", 1, {30, 0, 0, 0},                   8 /* Q8_0 */, 64 },
+        { "q8_d0_unalign", 2, {16, 2, 0, 0},                   8 /* Q8_0 */, 64 },
+        { "q4k_unalign",   1, {128, 0, 0, 0},                 12 /* Q4_K */, 256 },
+        { "ne_overflow",   2, {1ULL << 33, 1ULL << 33, 0, 0},  0 /* F32 */,  64 },
+        { "f32_nb_ovf",    1, {(UINT64_MAX / 4ULL) + 1ULL, 0, 0, 0}, 0,      64 },
+        { "q8_rb_ovf",     1, {((UINT64_MAX / 34ULL) + 1ULL) * 32ULL, 0, 0, 0}, 8, 64 },
+    };
+    for (size_t i = 0; i < sizeof(bad_tensors) / sizeof(bad_tensors[0]); i++) {
+        ByteVec b = {0};
+        bv_put(&b, "GGUF", 4);
+        bv_u32(&b, 3);
+        bv_u64(&b, 1);
+        bv_u64(&b, 0);
+        bv_str(&b, "w");
+        bv_u32(&b, bad_tensors[i].ndims);
+        for (uint32_t d = 0; d < bad_tensors[i].ndims; d++) bv_u64(&b, bad_tensors[i].dims[d]);
+        bv_u32(&b, bad_tensors[i].gtype);
+        bv_u64(&b, 0);
+        bv_pad32(&b);
+        uint8_t z[256] = {0};
+        bv_put(&b, z, bad_tensors[i].data_len);
+        snprintf(path, sizeof(path), "%s/bad_%s.gguf", dir, bad_tensors[i].tag);
+        CHECK(write_file_bytes(path, b.data, b.len) == 0, "write %s", bad_tensors[i].tag);
+        bv_free(&b);
+        TriPiGguf *g = tripi_gguf_open(path);
+        CHECK(g == NULL, "malformed GGUF '%s' must be rejected", bad_tensors[i].tag);
+        tripi_gguf_close(g);
+        unlink(path);
+    }
+
+    /* 4. Duplicate KV key rejection */
+    {
+        ByteVec b = {0};
+        bv_put(&b, "GGUF", 4);
+        bv_u32(&b, 3); bv_u64(&b, 0); bv_u64(&b, 2);
+        bv_str(&b, "general.name"); bv_u32(&b, TRIPI_GGUF_TYPE_STRING); bv_str(&b, "a");
+        bv_str(&b, "general.name"); bv_u32(&b, TRIPI_GGUF_TYPE_STRING); bv_str(&b, "b");
+        snprintf(path, sizeof(path), "%s/dup_kv.gguf", dir);
+        CHECK(write_file_bytes(path, b.data, b.len) == 0, "write dup_kv");
+        bv_free(&b);
+        CHECK(tripi_gguf_open(path) == NULL, "duplicate KV key rejected");
+        unlink(path);
+    }
+
+    /* 5. Duplicate tensor name rejection */
+    {
+        ByteVec b = {0};
+        bv_put(&b, "GGUF", 4);
+        bv_u32(&b, 3); bv_u64(&b, 2); bv_u64(&b, 0);
+        bv_str(&b, "dup.w"); bv_u32(&b, 1); bv_u64(&b, 4); bv_u32(&b, 0); bv_u64(&b, 0);
+        bv_str(&b, "dup.w"); bv_u32(&b, 1); bv_u64(&b, 4); bv_u32(&b, 0); bv_u64(&b, 16);
+        bv_pad32(&b);
+        uint8_t z[64] = {0};
+        bv_put(&b, z, sizeof(z));
+        snprintf(path, sizeof(path), "%s/dup_t.gguf", dir);
+        CHECK(write_file_bytes(path, b.data, b.len) == 0, "write dup_t");
+        bv_free(&b);
+        CHECK(tripi_gguf_open(path) == NULL, "duplicate tensor name rejected");
+        unlink(path);
+    }
+
+    /* 6. Cumulative metadata allocation cap:
+     *    (a) 10 KVs x 30 MiB UINT8 arrays in a sparse file (= 300 MiB > 256 MiB cap, each < 64 MiB)
+     *    (b) String-array bomb: 10M empty strings in sparse file (10M * 33B > 256 MiB cap)
+     *    (c) Valid 10,000-token tokenizer metadata succeeds cleanly */
+    {
+        snprintf(path, sizeof(path), "%s/meta_bomb_cumul.gguf", dir);
+        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        CHECK(fd >= 0, "create sparse cumul bomb");
+        const uint64_t chunk_sz = 30ULL * 1024ULL * 1024ULL;
+        const int n_kv_bomb = 10;
+        ByteVec hdr = {0};
+        bv_put(&hdr, "GGUF", 4);
+        bv_u32(&hdr, 3); bv_u64(&hdr, 0); bv_u64(&hdr, (uint64_t)n_kv_bomb);
+        CHECK(write(fd, hdr.data, hdr.len) == (ssize_t)hdr.len, "write hdr");
+        off_t pos = (off_t)hdr.len;
+        bv_free(&hdr);
+        for (int i = 0; i < n_kv_bomb; i++) {
+            ByteVec kh = {0};
+            char kname[32];
+            snprintf(kname, sizeof(kname), "blob.%d", i);
+            bv_str(&kh, kname);
+            bv_u32(&kh, TRIPI_GGUF_TYPE_ARRAY);
+            bv_u32(&kh, TRIPI_GGUF_TYPE_UINT8);
+            bv_u64(&kh, chunk_sz);
+            CHECK(lseek(fd, pos, SEEK_SET) == pos, "lseek");
+            CHECK(write(fd, kh.data, kh.len) == (ssize_t)kh.len, "write kv hdr");
+            pos += (off_t)kh.len + (off_t)chunk_sz;
+            bv_free(&kh);
+        }
+        CHECK(ftruncate(fd, pos) == 0, "ftruncate sparse cumul bomb");
+        close(fd);
+        CHECK(tripi_gguf_open(path) == NULL, "cumulative >256 MiB metadata bomb rejected without OOM");
+        unlink(path);
+    }
+    {
+        snprintf(path, sizeof(path), "%s/meta_bomb_strarr.gguf", dir);
+        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        CHECK(fd >= 0, "create sparse strarr bomb");
+        const uint64_t cnt = 10000000ULL; /* 10M empty strings: 80 MB sparse, >330 MiB heap */
+        ByteVec hdr = {0};
+        bv_put(&hdr, "GGUF", 4);
+        bv_u32(&hdr, 3); bv_u64(&hdr, 0); bv_u64(&hdr, 1);
+        bv_str(&hdr, "tokenizer.ggml.tokens");
+        bv_u32(&hdr, TRIPI_GGUF_TYPE_ARRAY);
+        bv_u32(&hdr, TRIPI_GGUF_TYPE_STRING);
+        bv_u64(&hdr, cnt);
+        CHECK(write(fd, hdr.data, hdr.len) == (ssize_t)hdr.len, "write strarr hdr");
+        off_t total_sz = (off_t)hdr.len + (off_t)(cnt * 8ULL);
+        bv_free(&hdr);
+        CHECK(ftruncate(fd, total_sz) == 0, "ftruncate strarr bomb");
+        close(fd);
+        CHECK(tripi_gguf_open(path) == NULL, "10M-element string-array metadata bomb rejected");
+        unlink(path);
+    }
+    {
+        ByteVec b = {0};
+        bv_put(&b, "GGUF", 4);
+        bv_u32(&b, 3); bv_u64(&b, 0); bv_u64(&b, 2);
+        bv_str(&b, "tokenizer.ggml.tokens");
+        bv_u32(&b, TRIPI_GGUF_TYPE_ARRAY);
+        bv_u32(&b, TRIPI_GGUF_TYPE_STRING);
+        bv_u64(&b, 10000);
+        for (int i = 0; i < 10000; i++) {
+            char tok[24];
+            snprintf(tok, sizeof(tok), "tok_%05d", i);
+            bv_str(&b, tok);
+        }
+        bv_str(&b, "tokenizer.ggml.scores");
+        bv_u32(&b, TRIPI_GGUF_TYPE_ARRAY);
+        bv_u32(&b, TRIPI_GGUF_TYPE_FLOAT32);
+        bv_u64(&b, 10000);
+        for (int i = 0; i < 10000; i++) {
+            float sc = -(float)i * 0.01f;
+            bv_put(&b, &sc, 4);
+        }
+        snprintf(path, sizeof(path), "%s/valid_vocab_10k.gguf", dir);
+        CHECK(write_file_bytes(path, b.data, b.len) == 0, "write valid_vocab_10k");
+        bv_free(&b);
+        TriPiGguf *g = tripi_gguf_open(path);
+        CHECK(g != NULL, "valid 10K tokenizer GGUF opens cleanly within cap");
+        if (g) {
+            const TriPiGgufKv *kv = tripi_gguf_find_kv(g, "tokenizer.ggml.tokens");
+            CHECK(kv != NULL && kv->vtype == TRIPI_GGUF_TYPE_ARRAY && kv->v.arr.count == 10000,
+                  "10K token array intact");
+            tripi_gguf_close(g);
+        }
+        unlink(path);
+    }
+
+    CHECK(rmdir(dir) == 0, "rmdir gguf tmp");
+    printf("ok (4) GGUF hardening: 3D/4D transpose, zero-dim, scalar I8-F64, unknown-type, block-align, overflow, dup-kv/tensor, meta-cap, symlink/FIFO S_ISREG\n");
+}
+
+/* ---- Phase 1.3a SafeTensors Hardening Regression Tests ---- */
+
+static void test_st_hardening_regressions(void) {
+    char err[256] = {0};
+    const uint8_t z4[4] = {0};
+
+    /* 1. Valid multi-byte UTF-8 tensor names & metadata (2-, 3-, 4-byte + surrogate pair) */
+    {
+        const char *valid_utf8_hdr =
+            "{\"__metadata__\":{\"note\":\"caf\\u00e9 \xC3\xA9 \xE2\x82\xAC \xF0\x9F\x98\x80\"},"
+            "\"w_\xC3\xA9_\xE4\xB8\xAD_\xF0\x9F\x98\x80\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}";
+        size_t sz = 0;
+        uint8_t *buf = make_raw_st(valid_utf8_hdr, z4, sizeof(z4), &sz);
+        TriPiSafetensors *st = tripi_st_open_buffer(buf, sz, err, sizeof(err));
+        CHECK(st != NULL, "valid UTF-8 safetensors accepted: %s", err);
+        tripi_st_close(st);
+        free(buf);
+    }
+
+    /* 2. Invalid raw UTF-8 sequences & escaped duplicate tensor names MUST be rejected */
+    const struct {
+        const char *tag;
+        const char *hdr;
+    } bad_utf8[] = {
+        { "lone_cont",      "{\"a\x80\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}" },
+        { "overlong_2_c0",  "{\"a\xC0\x80\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}" },
+        { "overlong_2_c1",  "{\"a\xC1\xBF\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}" },
+        { "trunc_2byte",    "{\"a\xC2\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}" },
+        { "overlong_3byte", "{\"a\xE0\x80\x80\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}" },
+        { "overlong_3_9f",  "{\"a\xE0\x9F\xBF\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}" },
+        { "utf8_surr_hi",   "{\"a\xED\xA0\x80\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}" },
+        { "utf8_surr_lo",   "{\"a\xED\xBF\xBF\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}" },
+        { "trunc_3byte",    "{\"a\xE2\x82\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}" },
+        { "overlong_4byte", "{\"a\xF0\x80\x80\x80\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}" },
+        { "above_10ffff",   "{\"a\xF4\x90\x80\x80\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}" },
+        { "bad_lead_f5",    "{\"a\xF5\x80\x80\x80\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}" },
+        { "bad_byte_ff",    "{\"a\xFF\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}" },
+        { "bad_utf8_meta",  "{\"__metadata__\":{\"k\":\"\xED\xA0\x80\"},\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}" },
+        { "escaped_dup",    "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"\\u0061\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}" },
+    };
+    for (size_t i = 0; i < sizeof(bad_utf8) / sizeof(bad_utf8[0]); i++) {
+        size_t sz = 0;
+        uint8_t *b = make_raw_st(bad_utf8[i].hdr, z4, sizeof(z4), &sz);
+        err[0] = '\0';
+        TriPiSafetensors *st = tripi_st_open_buffer(b, sz, err, sizeof(err));
+        CHECK(st == NULL, "invalid UTF-8 / escaped dup '%s' rejected", bad_utf8[i].tag);
+        tripi_st_close(st);
+        free(b);
+    }
+
+    /* 3. Filesystem tests: symlink-to-regular allowed, FIFO & symlink-to-FIFO/dir rejected, multi-shard dup, snprintf truncation */
+    char dir_tmpl[] = "/tmp/tripi_st_hard_XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    CHECK(dir != NULL, "mkdtemp st");
+
+    size_t a_sz = 0, b_sz = 0;
+    uint8_t *a_buf = make_raw_st("{\"t_a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}", z4, 4, &a_sz);
+    uint8_t *b_buf = make_raw_st("{\"t_b\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}", z4, 4, &b_sz);
+
+    char shard1[512], shard2[512], sym_file[512], sym_dir[512], fifo_path[512], sym_fifo[512], sym_sub[512];
+    snprintf(shard1, sizeof(shard1), "%s/model-00001.safetensors", dir);
+    snprintf(shard2, sizeof(shard2), "%s/model-00002.safetensors", dir);
+    CHECK(write_file_bytes(shard1, a_buf, a_sz) == 0, "write shard1");
+    CHECK(write_file_bytes(shard2, b_buf, b_sz) == 0, "write shard2");
+
+    /* Valid regular file and valid directory of shards both open cleanly */
+    TriPiSafetensors *st_f = tripi_st_open(shard1, err, sizeof(err));
+    CHECK(st_f != NULL && tripi_st_num_tensors(st_f) == 1, "regular safetensors file opens: %s", err);
+    tripi_st_close(st_f);
+
+    TriPiSafetensors *st_d = tripi_st_open(dir, err, sizeof(err));
+    CHECK(st_d != NULL && tripi_st_num_tensors(st_d) == 2, "regular safetensors dir opens: %s", err);
+    tripi_st_close(st_d);
+
+    /* Symlink to regular file opens cleanly (supports HF Hub snapshots -> blobs) */
+    snprintf(sym_file, sizeof(sym_file), "%s_link.safetensors", dir);
+    CHECK(symlink(shard1, sym_file) == 0, "symlink shard1");
+    {
+        TriPiSafetensors *st_sym = tripi_st_open(sym_file, err, sizeof(err));
+        CHECK(st_sym != NULL && tripi_st_num_tensors(st_sym) == 1, "symlink safetensors regular file opens: %s", err);
+        tripi_st_close(st_sym);
+    }
+    unlink(sym_file);
+
+    /* Symlink to directory opens cleanly (supports HF Hub snapshot dirs) */
+    snprintf(sym_dir, sizeof(sym_dir), "%s_symlink_dir", dir);
+    CHECK(symlink(dir, sym_dir) == 0, "symlink dir");
+    {
+        TriPiSafetensors *st_sdir = tripi_st_open(sym_dir, err, sizeof(err));
+        CHECK(st_sdir != NULL && tripi_st_num_tensors(st_sdir) == 2, "symlink safetensors dir opens: %s", err);
+        tripi_st_close(st_sdir);
+    }
+    unlink(sym_dir);
+
+    /* FIFO, symlink-to-FIFO, and symlink-to-dir named *.safetensors rejected immediately without blocking */
+    snprintf(fifo_path, sizeof(fifo_path), "%s/evil.safetensors", dir);
+    CHECK(mkfifo(fifo_path, 0600) == 0, "mkfifo st");
+    CHECK(tripi_st_open(fifo_path, err, sizeof(err)) == NULL, "FIFO safetensors rejected directly");
+    CHECK(tripi_st_open(dir, err, sizeof(err)) == NULL, "FIFO shard inside dir rejected");
+
+    snprintf(sym_fifo, sizeof(sym_fifo), "%s_link_fifo.safetensors", dir);
+    CHECK(symlink(fifo_path, sym_fifo) == 0, "symlink fifo st");
+    CHECK(tripi_st_open(sym_fifo, err, sizeof(err)) == NULL, "symlink to FIFO safetensors rejected");
+    unlink(sym_fifo);
+    unlink(fifo_path);
+
+    snprintf(sym_sub, sizeof(sym_sub), "%s/dir_shard.safetensors", dir);
+    CHECK(symlink(dir, sym_sub) == 0, "symlink dir as shard");
+    CHECK(tripi_st_open(dir, err, sizeof(err)) == NULL, "dir containing symlink-to-dir *.safetensors rejected via S_ISREG");
+    unlink(sym_sub);
+
+    /* Multi-shard duplicate tensor name rejected across shards */
+    CHECK(write_file_bytes(shard2, a_buf, a_sz) == 0, "overwrite shard2 with dup tensor");
+    err[0] = '\0';
+    CHECK(tripi_st_open(dir, err, sizeof(err)) == NULL && strstr(err, "duplicate") != NULL,
+          "cross-shard duplicate tensor rejected (err=%s)", err);
+    unlink(shard1);
+    unlink(shard2);
+
+    /* Directory + shard filename snprintf truncation (> 1024 bytes) rejected cleanly */
+    {
+        char nested[1400];
+        char levels[6][1400];
+        char seg[181];
+        memset(seg, 'd', 180);
+        seg[180] = '\0';
+        snprintf(nested, sizeof(nested), "%s", dir);
+        int depth = 0;
+        for (int k = 0; k < 5; k++) {
+            size_t cur_len = strlen(nested);
+            int n = snprintf(nested + cur_len, sizeof(nested) - cur_len, "/%s", seg);
+            CHECK(n > 0 && cur_len + (size_t)n < sizeof(nested), "build nested path");
+            CHECK(mkdir(nested, 0700) == 0, "mkdir nested level %d", k);
+            snprintf(levels[depth++], sizeof(levels[0]), "%s", nested);
+        }
+        /* nested is ~930 chars; shard name is 140 chars -> combined ~1071 >= 1024 */
+        char long_name[160];
+        memset(long_name, 's', 120);
+        snprintf(long_name + 120, sizeof(long_name) - 120, ".safetensors");
+        char long_shard[1600];
+        snprintf(long_shard, sizeof(long_shard), "%s/%s", nested, long_name);
+        CHECK(strlen(long_shard) >= 1024u, "combined path exceeds 1024 (%zu)", strlen(long_shard));
+        CHECK(write_file_bytes(long_shard, a_buf, a_sz) == 0, "write deep shard");
+
+        err[0] = '\0';
+        TriPiSafetensors *st_trunc = tripi_st_open(nested, err, sizeof(err));
+        CHECK(st_trunc == NULL && err[0] != '\0',
+              "overlong dir+shard path rejected instead of truncating (err=%s)", err);
+        tripi_st_close(st_trunc);
+
+        unlink(long_shard);
+        for (int k = depth - 1; k >= 0; k--) CHECK(rmdir(levels[k]) == 0, "rmdir nested %d", k);
+    }
+
+    free(a_buf);
+    free(b_buf);
+    CHECK(rmdir(dir) == 0, "rmdir st tmp");
+    printf("ok (5) SafeTensors hardening: UTF-8 validation, escaped/cross-shard dups, snprintf truncation, symlink/FIFO S_ISREG\n");
+}
+
 int main(void) {
     test_fp16_exhaustive();
     test_st_open_buffer_and_alloc();
     test_lora_and_detect_open_buffer();
+    test_gguf_hardening_regressions();
+    test_st_hardening_regressions();
 
     if (g_failures != 0) {
         fprintf(stderr, "test_safetensors_portable_unit: %d FAILURE(S)\n", g_failures);

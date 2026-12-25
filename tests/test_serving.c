@@ -137,8 +137,17 @@ int test_http_sse_server(void) {
     }
 
     int rc = 0;
-    if (!ready || strstr(resp, "\"engine\":\"tripi-pure-c\"") == NULL) {
-        fprintf(stderr, "  [FAIL] tripi-server did not become healthy\n");
+    if (!ready || strstr(resp, "\"status\":\"ok\"") == NULL || strstr(resp, "\"engine\"") != NULL) {
+        fprintf(stderr, "  [FAIL] unauthenticated /health did not return minimal liveness (ready=%d)\n", ready ? 1 : 0);
+        rc = -1;
+        goto cleanup;
+    }
+
+    /* 0b. Authenticated /health exposes full engine metadata */
+    if (http_exchange(port, "GET /health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret123\r\n\r\n",
+                      resp, sizeof(resp), &status) <= 0 ||
+        status != 200 || strstr(resp, "\"engine\":\"tripi-pure-c\"") == NULL) {
+        fprintf(stderr, "  [FAIL] authenticated /health did not return engine metadata (status=%d)\n", status);
         rc = -1;
         goto cleanup;
     }

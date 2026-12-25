@@ -1013,6 +1013,7 @@ typedef struct {
     const TriPiHttpRouter  *router;
     int                     client_fd;
     TriPiConnHandle         handle;
+    TriPiHttpPoolHandle     pool_handle;
     TriPiLifecycleServeOpts opts;
 } LcConnWorkerTask;
 
@@ -1028,13 +1029,19 @@ static void lc_conn_activity_cb(TriPiHttpConn *conn, bool active, void *ctx) {
     (void)tripi_lifecycle_conn_set_active(act->lc, act->handle, active);
 }
 
+static bool lc_conn_is_draining_cb(void *ctx) {
+    const TriPiServerLifecycle *lc = (const TriPiServerLifecycle *)ctx;
+    return tripi_lifecycle_is_shutdown_draining(lc) || tripi_lifecycle_is_stopping(lc);
+}
+
 static void *lc_conn_worker_main(void *arg) {
     LcConnWorkerTask *t = (LcConnWorkerTask *)arg;
-    TriPiServerLifecycle   *lc     = t->lc;
-    const TriPiHttpRouter  *router = t->router;
-    int                     fd     = t->client_fd;
-    TriPiConnHandle         handle = t->handle;
-    TriPiLifecycleServeOpts opts   = t->opts;
+    TriPiServerLifecycle   *lc          = t->lc;
+    const TriPiHttpRouter  *router      = t->router;
+    int                     fd          = t->client_fd;
+    TriPiConnHandle         handle      = t->handle;
+    TriPiHttpPoolHandle     pool_handle = t->pool_handle;
+    TriPiLifecycleServeOpts opts        = t->opts;
     free(t);
 
     if (opts.worker_pin_fn) {
@@ -1049,19 +1056,27 @@ static void *lc_conn_worker_main(void *arg) {
         LcConnActivityCtx act = { lc, handle };
         tripi_http_conn_set_idle_stop_fd(&conn, tripi_lifecycle_idle_wake_fd(lc));
         tripi_http_conn_set_activity_hook(&conn, lc_conn_activity_cb, &act);
+        tripi_http_conn_set_draining_check(&conn, lc_conn_is_draining_cb, lc);
+        if (router->server_cfg_set) {
+            tripi_http_conn_set_server_config(&conn, &router->server_cfg);
+        }
         if (opts.allow_keep_alive) {
             tripi_http_conn_set_allow_keep_alive(&conn, true);
+            if (opts.max_keep_alive_requests > 0) {
+                conn.max_requests_per_conn = (uint32_t)opts.max_keep_alive_requests;
+            }
+        }
+        if (opts.conn_pool && pool_handle.slot >= 0) {
+            tripi_http_conn_attach_pool(&conn, opts.conn_pool, pool_handle);
         }
 
-        int max_reqs = opts.allow_keep_alive
-                     ? (opts.max_keep_alive_requests > 0 ? opts.max_keep_alive_requests : 1000)
-                     : 1;
-        for (int i = 0; i < max_reqs; i++) {
-            int drc = tripi_http_conn_dispatch_one(router, &conn);
-            if (drc != 0 || !conn.keep_alive_next) break;
-            if (tripi_lifecycle_is_shutdown_draining(lc) || tripi_lifecycle_is_stopping(lc)) break;
-        }
+        (void)tripi_http_conn_serve(router, &conn);
         tripi_http_conn_destroy(&conn);
+    }
+
+    /* Unregister from connection pool BEFORE closing fd so evict_idle can never race close(). */
+    if (opts.conn_pool && pool_handle.slot >= 0) {
+        tripi_http_conn_pool_unregister(opts.conn_pool, pool_handle);
     }
 
     /* Atomically closes fd and clears registry slot under conn_mu */
@@ -1117,10 +1132,27 @@ void tripi_lifecycle_serve_loop(TriPiServerLifecycle *lc, int listen_fd,
             break;
         }
 
+        TriPiHttpPoolHandle phandle = { -1, 0u };
+        if (opts.conn_pool) {
+            if (tripi_http_conn_pool_at_high_water(opts.conn_pool)) {
+                (void)tripi_http_conn_evict_idle(opts.conn_pool, 0u);
+            }
+            if (tripi_http_conn_pool_register(opts.conn_pool, cfd, &phandle) != 0) {
+                (void)tripi_http_conn_evict_idle(opts.conn_pool, 1u);
+                if (tripi_http_conn_pool_register(opts.conn_pool, cfd, &phandle) != 0) {
+                    close(cfd);
+                    continue;
+                }
+            }
+        }
+
         TriPiConnHandle handle;
         if (tripi_lifecycle_conn_register(lc, cfd, true, &handle) != 0) {
             (void)tripi_lifecycle_reap_workers(lc);
             if (tripi_lifecycle_conn_register(lc, cfd, true, &handle) != 0) {
+                if (opts.conn_pool && phandle.slot >= 0) {
+                    tripi_http_conn_pool_unregister(opts.conn_pool, phandle);
+                }
                 close(cfd);
                 continue;
             }
@@ -1128,18 +1160,25 @@ void tripi_lifecycle_serve_loop(TriPiServerLifecycle *lc, int listen_fd,
 
         LcConnWorkerTask *task = (LcConnWorkerTask *)malloc(sizeof(LcConnWorkerTask));
         if (!task) {
+            if (opts.conn_pool && phandle.slot >= 0) {
+                tripi_http_conn_pool_unregister(opts.conn_pool, phandle);
+            }
             tripi_lifecycle_conn_abort_register(lc, handle);
             continue;
         }
-        task->lc        = lc;
-        task->router    = router;
-        task->client_fd = cfd;
-        task->handle    = handle;
-        task->opts      = opts;
+        task->lc          = lc;
+        task->router      = router;
+        task->client_fd   = cfd;
+        task->handle      = handle;
+        task->pool_handle = phandle;
+        task->opts        = opts;
 
         pthread_t th;
         if (pthread_create(&th, NULL, lc_conn_worker_main, task) != 0) {
             free(task);
+            if (opts.conn_pool && phandle.slot >= 0) {
+                tripi_http_conn_pool_unregister(opts.conn_pool, phandle);
+            }
             tripi_lifecycle_conn_abort_register(lc, handle);
             continue;
         }
@@ -1233,7 +1272,7 @@ static const TriPiJson *lc_rf_extract_schema(const TriPiJson *jrf, int *out_mode
 static bool lc_rf_validate_content(const char *content, size_t len, int rf_mode,
                                    const TriPiJson *rf_schema) {
     if (rf_mode == 0 || !content || len == 0u) return true;
-    TriPiJson *parsed = tripi_json_parse(content, len);
+    TriPiJson *parsed = tripi_json_parse_ex(content, len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
     if (!parsed) return false;
     bool ok = true;
     if (rf_mode == 2 && rf_schema) {

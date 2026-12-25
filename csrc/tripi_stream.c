@@ -47,6 +47,12 @@ static inline size_t align_up(size_t x, size_t a) {
     return (x + a - 1) & ~(a - 1);
 }
 
+static inline int align_up_checked(size_t x, size_t a, size_t *out) {
+    if (a == 0 || (a & (a - 1u)) != 0 || x > SIZE_MAX - (a - 1u)) return -1;
+    *out = (x + (a - 1u)) & ~(a - 1u);
+    return 0;
+}
+
 static inline uint64_t align_down_u64(uint64_t x, uint64_t a) {
     return x & ~(a - 1);
 }
@@ -56,10 +62,9 @@ static inline uint64_t align_down_u64(uint64_t x, uint64_t a) {
 // ----------------------------------------------------------------------------
 #if !defined(__ARM_FEATURE_CRC32)
 static uint32_t g_crc32c_tab[256];
-static int g_crc32c_ready = 0;
+static pthread_once_t g_crc32c_once = PTHREAD_ONCE_INIT;
 
-static void crc32c_init_table(void) {
-    if (g_crc32c_ready) return;
+static void crc32c_init_table_once(void) {
     for (uint32_t i = 0; i < 256; i++) {
         uint32_t c = i;
         for (int j = 0; j < 8; j++) {
@@ -67,7 +72,10 @@ static void crc32c_init_table(void) {
         }
         g_crc32c_tab[i] = c;
     }
-    g_crc32c_ready = 1;
+}
+
+static void crc32c_init_table(void) {
+    pthread_once(&g_crc32c_once, crc32c_init_table_once);
 }
 #endif
 
@@ -101,7 +109,7 @@ uint32_t tripi_crc32c(uint32_t crc, const void *data, size_t len) {
     }
     return ~crc;
 #else
-    if (!g_crc32c_ready) crc32c_init_table();
+    crc32c_init_table();
     for (size_t i = 0; i < len; i++) {
         crc = g_crc32c_tab[(crc ^ p[i]) & 0xFFu] ^ (crc >> 8);
     }
@@ -954,7 +962,8 @@ static void *stream_io_worker(void *arg) {
 // Arena Allocation & Eviction (Hybrid LFU + LRU with Quarantine Partition)
 // ----------------------------------------------------------------------------
 static uint8_t *alloc_huge_arena(size_t bytes, int use_hugepages) {
-    size_t sz = align_up(bytes, 2 * 1024 * 1024);
+    size_t sz = 0;
+    if (bytes == 0 || align_up_checked(bytes, 2u * 1024u * 1024u, &sz) != 0) return NULL;
     void *p = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) return NULL;
 #ifdef MADV_HUGEPAGE
@@ -1213,11 +1222,22 @@ static TriPiStreamStore *tripi_stream_create_internal(
         return st;
     }
 
-    size_t hot_stride = align_up((size_t)eff_hot_bytes, 4096);
-    size_t cold_stride = (cold_expert_bytes > 0) ? align_up((size_t)cold_expert_bytes, 4096) : 0;
+    size_t hot_stride = 0, cold_stride = 0;
+    if (align_up_checked((size_t)eff_hot_bytes, 4096u, &hot_stride) != 0 || hot_stride == 0) {
+        tripi_stream_destroy(st);
+        return NULL;
+    }
+    if (cold_expert_bytes > 0 && align_up_checked((size_t)cold_expert_bytes, 4096u, &cold_stride) != 0) {
+        tripi_stream_destroy(st);
+        return NULL;
+    }
     st->slot_stride = hot_stride;
     st->hot_slot_stride = hot_stride;
 
+    if ((size_t)st->n_layers > SIZE_MAX / (size_t)st->n_experts) {
+        tripi_stream_destroy(st);
+        return NULL;
+    }
     size_t total_exp = (size_t)st->n_layers * (size_t)st->n_experts;
     st->descs = (TriPiExpertDesc *)calloc(total_exp, sizeof(TriPiExpertDesc));
     st->prior_freq = (uint32_t *)calloc(total_exp, sizeof(uint32_t));
@@ -1247,22 +1267,45 @@ static TriPiStreamStore *tripi_stream_create_internal(
         uint64_t hot_budget = (uint64_t)((double)total_budget * (double)hfrac);
         uint64_t cold_budget = (total_budget > hot_budget) ? (total_budget - hot_budget) : 0;
 
-        int32_t hot_slots = (int32_t)(hot_budget / hot_stride);
-        int32_t cold_slots = (int32_t)(cold_budget / cold_stride);
+        uint64_t hot_slots_u64 = hot_budget / (uint64_t)hot_stride;
+        uint64_t cold_slots_u64 = cold_budget / (uint64_t)cold_stride;
+        if (hot_slots_u64 > (uint64_t)INT32_MAX || cold_slots_u64 > (uint64_t)INT32_MAX) {
+            tripi_stream_destroy(st);
+            return NULL;
+        }
+        int32_t hot_slots = (int32_t)hot_slots_u64;
+        int32_t cold_slots = (int32_t)cold_slots_u64;
         if (hot_slots < 8) hot_slots = 8;
         if (cold_slots < 8) cold_slots = 8;
+        if (hot_slots > INT32_MAX - cold_slots) {
+            tripi_stream_destroy(st);
+            return NULL;
+        }
+
+        if ((size_t)hot_slots > SIZE_MAX / hot_stride ||
+            (size_t)cold_slots > SIZE_MAX / cold_stride) {
+            tripi_stream_destroy(st);
+            return NULL;
+        }
+        size_t hot_aligned = 0, cold_aligned = 0;
+        if (align_up_checked((size_t)hot_slots * hot_stride, 2u * 1024u * 1024u, &hot_aligned) != 0 ||
+            align_up_checked((size_t)cold_slots * cold_stride, 2u * 1024u * 1024u, &cold_aligned) != 0 ||
+            hot_aligned > SIZE_MAX - cold_aligned) {
+            tripi_stream_destroy(st);
+            return NULL;
+        }
 
         st->dual_active = 1;
         st->hot_slots = hot_slots;
         st->cold_slots = cold_slots;
         st->cold_slot_stride = cold_stride;
         st->n_arena_slots = hot_slots + cold_slots;
-        st->n_quarantine_slots = (hot_slots >= 32) ? (hot_slots * qpct) / 100 : 0;
-        st->cold_quar_slots = (cold_slots >= 32) ? (cold_slots * qpct) / 100 : 0;
+        st->n_quarantine_slots = (hot_slots >= 32) ? (int32_t)(((int64_t)hot_slots * qpct) / 100) : 0;
+        st->cold_quar_slots = (cold_slots >= 32) ? (int32_t)(((int64_t)cold_slots * qpct) / 100) : 0;
 
-        st->hot_arena_bytes = align_up((size_t)hot_slots * hot_stride, 2 * 1024 * 1024);
-        st->cold_arena_bytes = align_up((size_t)cold_slots * cold_stride, 2 * 1024 * 1024);
-        st->arena_bytes = st->hot_arena_bytes + st->cold_arena_bytes;
+        st->hot_arena_bytes = hot_aligned;
+        st->cold_arena_bytes = cold_aligned;
+        st->arena_bytes = hot_aligned + cold_aligned;
         st->arena_mem = alloc_huge_arena(st->hot_arena_bytes, cfg->use_hugepages);
         st->cold_arena_mem = alloc_huge_arena(st->cold_arena_bytes, cfg->use_hugepages);
         st->arena_slots = (StreamSlot *)calloc((size_t)st->n_arena_slots, sizeof(StreamSlot));
@@ -1287,13 +1330,27 @@ static TriPiStreamStore *tripi_stream_create_internal(
         }
     } else if (!use_mmap) {
         // Uniform single-pool Tier-B expert cache arena (guarantee >= 16 slots so no step deadlocks)
-        int32_t n_slots = (int32_t)(cfg->cache_budget_bytes / st->slot_stride);
+        uint64_t n_slots_u64 = cfg->cache_budget_bytes / (uint64_t)st->slot_stride;
+        if (n_slots_u64 > (uint64_t)INT32_MAX) {
+            tripi_stream_destroy(st);
+            return NULL;
+        }
+        int32_t n_slots = (int32_t)n_slots_u64;
         if (n_slots < 16) n_slots = 16;
+        if ((size_t)n_slots > SIZE_MAX / st->slot_stride) {
+            tripi_stream_destroy(st);
+            return NULL;
+        }
+        size_t arena_aligned = 0;
+        if (align_up_checked((size_t)n_slots * st->slot_stride, 2u * 1024u * 1024u, &arena_aligned) != 0) {
+            tripi_stream_destroy(st);
+            return NULL;
+        }
         st->n_arena_slots = n_slots;
         st->hot_slots = n_slots;
-        st->n_quarantine_slots = (n_slots >= 32) ? (n_slots * qpct) / 100 : 0;
-        st->arena_bytes = align_up((size_t)n_slots * st->slot_stride, 2 * 1024 * 1024);
-        st->hot_arena_bytes = st->arena_bytes;
+        st->n_quarantine_slots = (n_slots >= 32) ? (int32_t)(((int64_t)n_slots * qpct) / 100) : 0;
+        st->arena_bytes = arena_aligned;
+        st->hot_arena_bytes = arena_aligned;
         st->arena_mem = alloc_huge_arena(st->arena_bytes, cfg->use_hugepages);
         st->arena_slots = (StreamSlot *)calloc((size_t)n_slots, sizeof(StreamSlot));
         if (!st->arena_mem || !st->arena_slots) {
@@ -1310,12 +1367,29 @@ static TriPiStreamStore *tripi_stream_create_internal(
     }
 
     // Allocate bounded prefill bypass staging ring
-    int32_t n_stg = (cfg->staging_bytes > 0) ? (int32_t)(cfg->staging_bytes / st->slot_stride) : 16;
-    if (n_stg < 16) n_stg = 16;
+    int32_t n_stg = 16;
+    if (!use_mmap && cfg->staging_bytes > 0) {
+        uint64_t n_stg_u64 = cfg->staging_bytes / (uint64_t)st->slot_stride;
+        if (n_stg_u64 > (uint64_t)INT32_MAX) {
+            tripi_stream_destroy(st);
+            return NULL;
+        }
+        n_stg = (int32_t)n_stg_u64;
+        if (n_stg < 16) n_stg = 16;
+    }
     if (use_mmap) n_stg = 0;
     if (n_stg > 0) {
+        if ((size_t)n_stg > SIZE_MAX / st->slot_stride) {
+            tripi_stream_destroy(st);
+            return NULL;
+        }
+        size_t stg_aligned = 0;
+        if (align_up_checked((size_t)n_stg * st->slot_stride, 2u * 1024u * 1024u, &stg_aligned) != 0) {
+            tripi_stream_destroy(st);
+            return NULL;
+        }
         st->n_staging_slots = n_stg;
-        st->staging_bytes = align_up((size_t)n_stg * st->slot_stride, 2 * 1024 * 1024);
+        st->staging_bytes = stg_aligned;
         st->staging_mem = alloc_huge_arena(st->staging_bytes, cfg->use_hugepages);
         st->staging_slots = (StreamSlot *)calloc((size_t)n_stg, sizeof(StreamSlot));
         if (!st->staging_mem || !st->staging_slots) {

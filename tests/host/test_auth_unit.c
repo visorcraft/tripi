@@ -592,20 +592,27 @@ static void test_cors_preflight(void) {
     CHECK_EQ_INT(cd.http_status, 400);
     tripi_auth_destroy(&auth);
 
-    /* Legacy mode default wildcard CORS works */
+    /* Phase 1 fail-closed defaults:
+     * - NONE mode defaults to localhost-only (non-wildcard, exact echo + Vary: Origin)
+     * - LEGACY_KEY mode defaults to CORS disabled (all origins rejected unless configured) */
     CHECK_EQ_INT(tripi_auth_init_none(&auth, err, sizeof(err)), 0);
-    CHECK_EQ_INT(tripi_auth_eval_cors_preflight_parts(&auth, "https://any.example", "POST", "Authorization", 0, &cd), 0);
-    CHECK(cd.allowed && !cd.vary_origin && !cd.allow_credentials);
-    CHECK_STREQ(cd.allow_origin, "*");
+    CHECK(tripi_auth_eval_cors_preflight_parts(&auth, "https://any.example", "POST", "Authorization", 0, &cd) != 0);
+    CHECK_EQ_INT(cd.http_status, 403);
+    CHECK_EQ_INT(tripi_auth_eval_cors_preflight_parts(&auth, "http://localhost:3000", "POST", "Authorization", 0, &cd), 0);
+    CHECK(cd.allowed && cd.vary_origin && !cd.allow_credentials);
+    CHECK_STREQ(cd.allow_origin, "http://localhost:3000");
+    CHECK_EQ_INT(tripi_auth_eval_cors_preflight_parts(&auth, "http://127.0.0.1:8080", "POST", "Content-Type", 0, &cd), 0);
+    CHECK(cd.allowed && cd.vary_origin && strcmp(cd.allow_origin, "http://127.0.0.1:8080") == 0);
+    CHECK_EQ_INT(tripi_auth_eval_cors_preflight_parts(&auth, "http://[::1]:5173", "GET", NULL, 0, &cd), 0);
+    CHECK(cd.allowed && cd.vary_origin && strcmp(cd.allow_origin, "http://[::1]:5173") == 0);
 
-    /* Regression #1: OPTIONS with invalid Authorization header must NEVER skip CORS checks
-     * (wildcard legacy mode AND wildcard scoped mode with narrow methods/headers) */
+    /* Regression #1: OPTIONS with invalid Authorization header must NEVER skip CORS checks */
     TriPiAuthPrincipal p;
     TriPiHttpAuthzDecision dec;
     TriPiHttpReq opt_bad_meth = make_req("OPTIONS", "/v1/chat/completions", NULL, NULL, NULL);
     opt_bad_meth.has_auth_hdr = true;
     snprintf(opt_bad_meth.auth, sizeof(opt_bad_meth.auth), "invalid");
-    snprintf(opt_bad_meth.origin, sizeof(opt_bad_meth.origin), "https://any.example");
+    snprintf(opt_bad_meth.origin, sizeof(opt_bad_meth.origin), "http://localhost:3000");
     snprintf(opt_bad_meth.cors_req_method, sizeof(opt_bad_meth.cors_req_method), "TRACE");
     CHECK(tripi_auth_authorize_http(&auth, &opt_bad_meth, NULL, &p, &dec) != 0);
     CHECK_EQ_INT(dec.status, 405);
@@ -613,7 +620,7 @@ static void test_cors_preflight(void) {
     TriPiHttpReq opt_bad_hdr = make_req("OPTIONS", "/v1/chat/completions", NULL, NULL, NULL);
     opt_bad_hdr.has_auth_hdr = true;
     snprintf(opt_bad_hdr.auth, sizeof(opt_bad_hdr.auth), "invalid");
-    snprintf(opt_bad_hdr.origin, sizeof(opt_bad_hdr.origin), "https://any.example");
+    snprintf(opt_bad_hdr.origin, sizeof(opt_bad_hdr.origin), "http://localhost:3000");
     snprintf(opt_bad_hdr.cors_req_method, sizeof(opt_bad_hdr.cors_req_method), "POST");
     snprintf(opt_bad_hdr.cors_req_headers, sizeof(opt_bad_hdr.cors_req_headers), "X-Evil-Header");
     CHECK(tripi_auth_authorize_http(&auth, &opt_bad_hdr, NULL, &p, &dec) != 0);
@@ -621,11 +628,20 @@ static void test_cors_preflight(void) {
 
     /* Structural header framing error (bare LF / bad header) on OPTIONS must reject 400 */
     TriPiAuthExtractedHeaders bad_ext;
-    const char *bad_lf_blk = "Authorization: bad\nOrigin: https://any.example\r\n\r\n";
+    const char *bad_lf_blk = "Authorization: bad\nOrigin: http://localhost:3000\r\n\r\n";
     CHECK(tripi_auth_parse_header_block(bad_lf_blk, strlen(bad_lf_blk), &bad_ext, err, sizeof(err)) != 0);
     CHECK(bad_ext.header_syntax_error);
     CHECK(tripi_auth_authorize_extracted(&auth, "OPTIONS", "/v1/chat/completions", 0, &bad_ext, NULL, &p, &dec) != 0);
     CHECK_EQ_INT(dec.status, 400);
+    tripi_auth_destroy(&auth);
+
+    /* Authenticated LEGACY_KEY mode defaults to CORS disabled (rejects even localhost unless configured) */
+    CHECK_EQ_INT(tripi_auth_init_legacy_key(&auth, "legacy-cors-key", err, sizeof(err)), 0);
+    CHECK(tripi_auth_eval_cors_preflight_parts(&auth, "https://any.example", "POST", "Authorization", 0, &cd) != 0);
+    CHECK_EQ_INT(cd.http_status, 403);
+    CHECK(tripi_auth_eval_cors_preflight_parts(&auth, "http://localhost:3000", "POST", "Authorization", 0, &cd) != 0);
+    CHECK_EQ_INT(cd.http_status, 403);
+    CHECK(!tripi_auth_eval_cors_origin(&auth, "http://localhost:3000", allow_orig, sizeof(allow_orig), &vary, &creds));
     tripi_auth_destroy(&auth);
 
     /* Wildcard-origin scoped mode with narrow methods/headers + invalid Authorization on OPTIONS */
@@ -762,7 +778,23 @@ static void test_access_policy_matrix(void) {
     CHECK_EQ_INT(tripi_auth_classify_route("GET",    "/metrics?format=prom", NULL), TRIPI_AUTH_ROUTE_METRICS);
     CHECK_EQ_INT(tripi_auth_classify_route("GET",    "/health?probe=1", NULL),     TRIPI_AUTH_ROUTE_PUBLIC);
     CHECK_EQ_INT(tripi_auth_classify_route("GET",    "/ready?probe=1", NULL),      TRIPI_AUTH_ROUTE_PUBLIC);
-    CHECK_EQ_INT(tripi_auth_classify_route("GET",    "/health/../v1/admin?x=1", NULL), TRIPI_AUTH_ROUTE_INFERENCE);
+    CHECK_EQ_INT(tripi_auth_classify_route("GET",    "/health/../v1/admin?x=1", NULL), TRIPI_AUTH_ROUTE_ADMIN);
+    /* Phase 1.1: percent-encoded traversal (%2e%2e / %2E%2E) & double-slash (//) normalization */
+    CHECK_EQ_INT(tripi_auth_classify_route("GET",    "/health/%2e%2e/v1/admin", NULL), TRIPI_AUTH_ROUTE_ADMIN);
+    CHECK_EQ_INT(tripi_auth_classify_route("GET",    "/health/%2E%2E/v1/admin/drain", NULL), TRIPI_AUTH_ROUTE_ADMIN);
+    CHECK_EQ_INT(tripi_auth_classify_route("POST",   "//v1/admin/drain", NULL), TRIPI_AUTH_ROUTE_ADMIN);
+    CHECK_EQ_INT(tripi_auth_classify_route("GET",    "//metrics", NULL), TRIPI_AUTH_ROUTE_METRICS);
+    CHECK_EQ_INT(tripi_auth_classify_route("GET",    "/health/%2e%2e/metrics", NULL), TRIPI_AUTH_ROUTE_METRICS);
+    CHECK_EQ_INT(tripi_auth_classify_route("POST",   "//v1/recall/query", NULL), TRIPI_AUTH_ROUTE_RECALL);
+    CHECK(tripi_auth_classify_route("GET", "//health", NULL) != TRIPI_AUTH_ROUTE_PUBLIC);
+    CHECK(tripi_auth_classify_route("GET", "/v1/admin/%2e%2e/health", NULL) != TRIPI_AUTH_ROUTE_PUBLIC);
+
+    /* Authenticated /health sets p.authenticated=true while unauthenticated /health stays false */
+    TriPiHttpReq r_health_auth = make_req("GET", "/health", "tok-infer-only", NULL, NULL);
+    CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r_health, NULL, &p, &dec), 0);
+    CHECK(!p.authenticated);
+    CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r_health_auth, NULL, &p, &dec), 0);
+    CHECK(p.authenticated);
 
     TriPiHttpReq r_del_q = make_req("DELETE", "/api/delete?force=1", "tok-infer-only", NULL, NULL);
     CHECK(tripi_auth_authorize_http(&auth, &r_del_q, NULL, &p, &dec) != 0);
@@ -943,15 +975,19 @@ static void test_tenant_spoof_and_legacy_parity(void) {
     CHECK_EQ_INT(tripi_auth_resolve_tenant(&auth, &p, &r_leg, "sub-tenant", 10, eff, sizeof(eff), &st, err, sizeof(err)), 0);
     CHECK_STREQ(eff, exp_out);
 
-    /* Legacy oversized (>63) rejected with 400 */
+    /* Legacy oversized (>63) or invalid tenant ID rejected with 400 across ALL modes */
     char long64[65];
     memset(long64, 'x', 64);
     long64[64] = '\0';
     CHECK(tripi_auth_resolve_tenant(&auth, &p, &r_leg, long64, 64, eff, sizeof(eff), &st, err, sizeof(err)) != 0);
     CHECK_EQ_INT(st, 400);
+    CHECK(tripi_auth_resolve_tenant(&auth, &p, &r_leg, "../escape", 9, eff, sizeof(eff), &st, err, sizeof(err)) != 0);
+    CHECK_EQ_INT(st, 400);
+    CHECK(tripi_auth_resolve_tenant(&auth, &p, &r_leg, "bad tenant", 10, eff, sizeof(eff), &st, err, sizeof(err)) != 0);
+    CHECK_EQ_INT(st, 400);
     tripi_auth_destroy(&auth);
 
-    /* Legacy no-auth tenant parity */
+    /* Legacy no-auth tenant parity + strict tenant_id_valid enforcement */
     CHECK_EQ_INT(tripi_auth_init_none(&auth, err, sizeof(err)), 0);
     TriPiHttpReq r_anon = make_req("POST", "/v1/chat/completions", NULL, NULL, NULL);
     CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r_anon, NULL, &p, &dec), 0);
@@ -959,6 +995,11 @@ static void test_tenant_spoof_and_legacy_parity(void) {
     CHECK_STREQ(eff, "default");
     CHECK_EQ_INT(tripi_auth_resolve_tenant(&auth, &p, &r_anon, "team-a", 6, eff, sizeof(eff), &st, err, sizeof(err)), 0);
     CHECK_STREQ(eff, "team-a");
+    CHECK(tripi_auth_resolve_tenant(&auth, &p, &r_anon, "../escape", 9, eff, sizeof(eff), &st, err, sizeof(err)) != 0);
+    CHECK_EQ_INT(st, 400);
+    TriPiHttpReq r_bad_hdr = make_req("POST", "/v1/chat/completions", NULL, NULL, "../bad");
+    CHECK(tripi_auth_authorize_http(&auth, &r_bad_hdr, NULL, &p, &dec) != 0);
+    CHECK_EQ_INT(dec.status, 400);
     tripi_auth_destroy(&auth);
 
     g_tests_run++;
@@ -1154,27 +1195,44 @@ static void test_shared_quotas_and_lease_invariants(void) {
     CHECK_EQ_INT(qr.http_status, 429);
     CHECK_EQ_INT(qr.retry_after_s, 1);
 
-    /* Window rollover at t=160.0s: RPM & TPM reset, while l3 STILL occupies 1 in-flight slot! */
+    /* Sliding window at t=160.1s: l1 & l2 (at t=100.0s) have expired, while l3 (at t=145.2s)
+     * REMAINS inside the 60s sliding window [100.1, 160.1] — preventing 2x boundary bursts! */
     fake_clock_advance(&fc, 0.2); /* t = 160.1s */
-    /* Reconcile l3 AFTER window rollover (reserved 550, actual 100): must NOT underflow new window! */
+    /* Reconcile l3 (reserved 550 at t=145.2s, actual 60+40=100): updates l3's live sliding bucket */
     CHECK_EQ_INT(tripi_auth_quota_reconcile(&l3, 60, 40), TRIPI_AUTH_LEASE_OK);
     CHECK_EQ_INT(tripi_auth_tenant_quota_snapshot(&auth, "acme", &snap), 0);
-    CHECK_EQ_U64(snap.tokens_in_window, 0);
-    CHECK_EQ_U64(snap.requests_in_window, 0);
+    CHECK_EQ_U64(snap.tokens_in_window, 100);
+    CHECK_EQ_U64(snap.requests_in_window, 1);
     CHECK_EQ_U64(snap.in_flight, 1); /* l3 still active */
 
-    /* New window accepts fresh acquires immediately */
+    /* Two more requests fit (total 3/3 RPM with l3), while a 4th in [145.2, 160.2] is DENIED */
     CHECK_EQ_INT(tripi_auth_quota_acquire(&auth, &pa1, 400, &l4, &qr), TRIPI_AUTH_QUOTA_OK);
     CHECK_EQ_INT(tripi_auth_quota_release(&l3), TRIPI_AUTH_LEASE_OK);
     CHECK_EQ_INT(tripi_auth_quota_reconcile(&l4, 100, 100), TRIPI_AUTH_LEASE_OK);
     CHECK_EQ_INT(tripi_auth_quota_release(&l4), TRIPI_AUTH_LEASE_OK);
 
+    TriPiAuthQuotaLease l5, l6;
+    tripi_auth_quota_lease_init(&l5);
+    tripi_auth_quota_lease_init(&l6);
+    CHECK_EQ_INT(tripi_auth_quota_acquire(&auth, &pa1, 50, &l5, &qr), TRIPI_AUTH_QUOTA_OK);
+    CHECK_EQ_INT(tripi_auth_quota_reconcile(&l5, 25, 25), TRIPI_AUTH_LEASE_OK);
+    CHECK_EQ_INT(tripi_auth_quota_release(&l5), TRIPI_AUTH_LEASE_OK);
+    /* Sliding-window boundary-burst check: l3(145.2) + l4(160.1) + l5(160.1) = 3/3 RPM -> DENY! */
+    CHECK_EQ_INT(tripi_auth_quota_acquire(&auth, &pa1, 10, &l6, &qr), TRIPI_AUTH_QUOTA_DENY_RPM);
+    CHECK_EQ_INT(qr.http_status, 429);
+    CHECK(qr.retry_after_s >= 44 && qr.retry_after_s <= 46);
+
     CHECK_EQ_INT(tripi_auth_tenant_quota_snapshot(&auth, "acme", &snap), 0);
     CHECK_EQ_U64(snap.in_flight, 0);
-    CHECK_EQ_U64(snap.total_acquires, 4);
-    CHECK_EQ_U64(snap.total_releases, 4);
-    CHECK_EQ_U64(snap.total_reconciles, 4);
-    CHECK_EQ_U64(snap.tokens_in_window, 200);
+    CHECK_EQ_U64(snap.total_acquires, 5);
+    CHECK_EQ_U64(snap.total_releases, 5);
+    CHECK_EQ_U64(snap.total_reconciles, 5);
+    CHECK_EQ_U64(snap.tokens_in_window, 350); /* l3(100) + l4(200) + l5(50) */
+
+    /* Advancing past t=205.3s expires l3 (at 145.2s), freeing 1 RPM slot */
+    fake_clock_set(&fc, 205.4);
+    CHECK_EQ_INT(tripi_auth_quota_acquire(&auth, &pa1, 10, &l6, &qr), TRIPI_AUTH_QUOTA_OK);
+    CHECK_EQ_INT(tripi_auth_quota_release(&l6), TRIPI_AUTH_LEASE_OK);
 
     tripi_auth_destroy(&auth);
     pthread_mutex_destroy(&fc.mu);

@@ -2652,6 +2652,7 @@ static void sched_q_unreserve_pending_locked(TriPiScheduler *s, int tidx) {
         s->tenants[tidx].pending_count--;
     }
     s->stats.pending_requests = s->n_pending;
+    if (s->n_pending == 0) pthread_cond_broadcast(&s->excl_cv);
 }
 
 static void sched_recompute_earliest_deadline_locked(TriPiScheduler *s) {
@@ -2719,6 +2720,7 @@ static void sched_q_push(TriPiScheduler *s, TriPiSchedReq *r,
     if (tidx >= 0 && tidx < TRIPI_SCHED_MAX_TENANTS && s->tenants[tidx].pending_count > 0) {
         s->tenants[tidx].pending_count--;
     }
+    if (s->n_pending == 0 && sched_is_stopped(s)) pthread_cond_broadcast(&s->excl_cv);
 
     r->enqueued_seq  = ++s->next_enq_seq;
     r->q_state       = REQ_STATE_QUEUED;
@@ -3267,7 +3269,7 @@ static int single_token_cb(int32_t tok_id, const char *piece, size_t len, void *
             if (rem < wait_ms) wait_ms = rem;
         }
         struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
+        clock_gettime(CLOCK_MONOTONIC, &ts);
         ts.tv_sec  += (time_t)(wait_ms / 1000ULL);
         ts.tv_nsec += (long)((wait_ms % 1000ULL) * 1000000ULL);
         if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
@@ -4729,7 +4731,7 @@ static void sched_step_active_batch(TriPiScheduler *s) {
     if (n_dec == 0) {
         /* All active requests are currently paused on SSE backpressure; wait on wake_cv for drain/cancel/arrival */
         struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
+        clock_gettime(CLOCK_MONOTONIC, &ts);
         ts.tv_nsec += 50000000L; /* 50 ms cap so stall deadlines still fire promptly */
         if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
         pthread_mutex_lock(&s->mu);
@@ -4941,10 +4943,11 @@ static void sched_step_pixellm_batch(TriPiScheduler *s) {
     if (!pm) return;
 
     TriPiSchedReq      *run_reqs[TRIPI_SCHED_MAX_CAP_BATCH];
+    int                 run_idx[TRIPI_SCHED_MAX_CAP_BATCH];
     TriPiPixelState    *run_states[TRIPI_SCHED_MAX_CAP_BATCH];
     TriPiPixelGenParams run_params[TRIPI_SCHED_MAX_CAP_BATCH];
     int                 out_ids[TRIPI_SCHED_MAX_CAP_BATCH];
-    TriPiSchedReq      *fin257_reqs[TRIPI_SCHED_MAX_CAP_BATCH];
+    int                 fin257_idx[TRIPI_SCHED_MAX_CAP_BATCH];
     int                 fin257_rc[TRIPI_SCHED_MAX_CAP_BATCH];
     const char         *fin257_reason[TRIPI_SCHED_MAX_CAP_BATCH];
     int n_run = 0;
@@ -4959,23 +4962,21 @@ static void sched_step_pixellm_batch(TriPiScheduler *s) {
         bool paused = r->paused;
         pthread_mutex_unlock(&r->mu);
         if (dead) {
-            s->active[i] = NULL;
-            req_finish(s, r, 0, r->stats.finish_reason[0] ? r->stats.finish_reason : "cancelled");
+            sched_finish_active_slot(s, i, 0,
+                r->stats.finish_reason[0] ? r->stats.finish_reason : "cancelled");
             continue;
         }
         if (!r->pixel_state) {
             r->t_pf_start = sched_mono_sec();
             r->pixel_state = tripi_pixel_state_create(pm);
             if (!r->pixel_state) {
-                s->active[i] = NULL;
-                req_finish(s, r, -1, "error");
+                sched_finish_active_slot(s, i, -1, "error");
                 continue;
             }
             uint8_t pbytes[TRIPI_PIXEL_DEFAULT_MAX_BYTES];
             if (r->n_prompt < 0 || r->n_prompt >= s->info.tmax ||
                 r->n_prompt > (int)sizeof(pbytes)) {
-                s->active[i] = NULL;
-                req_finish(s, r, -2, "error");
+                sched_finish_active_slot(s, i, -2, "error");
                 continue;
             }
             bool bad_id = false;
@@ -4984,8 +4985,7 @@ static void sched_step_pixellm_batch(TriPiScheduler *s) {
                 pbytes[k] = (uint8_t)r->prompt_ids[k];
             }
             if (bad_id || tripi_pixel_prefill(pm, r->pixel_state, pbytes, (size_t)r->n_prompt) != 0) {
-                s->active[i] = NULL;
-                req_finish(s, r, -1, "error");
+                sched_finish_active_slot(s, i, -1, "error");
                 continue;
             }
             r->pf_done    = r->n_prompt;
@@ -5003,8 +5003,7 @@ static void sched_step_pixellm_batch(TriPiScheduler *s) {
             if (s->eng && tripi_head_select_engine_set_error) {
                 tripi_head_select_engine_set_error(s->eng, pdec.error_msg);
             }
-            s->active[i] = NULL;
-            req_finish(s, r, TRIPI_OPS_ERR_UNSUPPORTED, "error");
+            sched_finish_active_slot(s, i, TRIPI_OPS_ERR_UNSUPPORTED, "error");
             continue;
         }
         if (proute == TRIPI_HEAD_ROUTE_FULL_LOGITS && pdec.use_native_257) {
@@ -5014,8 +5013,7 @@ static void sched_step_pixellm_batch(TriPiScheduler *s) {
                 (void)tripi_pixel_state_query_257(r->pixel_state, &cur_len, &ustate);
             }
             if (cur_len >= s->info.tmax) {
-                s->active[i] = NULL;
-                req_finish(s, r, 0, "length");
+                sched_finish_active_slot(s, i, 0, "length");
                 continue;
             }
             float px_logits[TRIPI_PIXEL_VOCAB_SIZE];
@@ -5023,8 +5021,7 @@ static void sched_step_pixellm_batch(TriPiScheduler *s) {
                     ? tripi_pixel_extract_logits_257(pm, r->pixel_state, true, px_logits, &ustate)
                     : TRIPI_OPS_ERR_UNSUPPORTED;
             if (lrc != 0) {
-                s->active[i] = NULL;
-                req_finish(s, r, lrc, "error");
+                sched_finish_active_slot(s, i, lrc, "error");
                 continue;
             }
             bool applied_rep = false;
@@ -5035,8 +5032,7 @@ static void sched_step_pixellm_batch(TriPiScheduler *s) {
                 if (tripi_head_apply_pre_rank_transforms(px_logits, TRIPI_PIXEL_VOCAB_SIZE,
                                                          &r->gp, &r->opts, r->gen_ids, r->n_gen,
                                                          NULL, NULL, &applied_rep) != 0) {
-                    s->active[i] = NULL;
-                    req_finish(s, r, -1, "error");
+                    sched_finish_active_slot(s, i, -1, "error");
                     continue;
                 }
                 if (tripi_pixel_apply_utf8_mask_257) {
@@ -5050,8 +5046,7 @@ static void sched_step_pixellm_batch(TriPiScheduler *s) {
             r->passes++;
             n_257_progressed++;
             if (cid == TRIPI_PIXEL_EOS_ID) {
-                s->active[i] = NULL;
-                fin257_reqs[n_fin257]   = r;
+                fin257_idx[n_fin257]    = i;
                 fin257_rc[n_fin257]     = 0;
                 fin257_reason[n_fin257] = "stop";
                 n_fin257++;
@@ -5059,8 +5054,7 @@ static void sched_step_pixellm_batch(TriPiScheduler *s) {
             }
             if (cid < 0 || cid > 255 || !tripi_pixel_advance_byte_257 ||
                 tripi_pixel_advance_byte_257(pm, r->pixel_state, (uint8_t)cid, NULL, NULL) != 0) {
-                s->active[i] = NULL;
-                fin257_reqs[n_fin257]   = r;
+                fin257_idx[n_fin257]    = i;
                 fin257_rc[n_fin257]     = -1;
                 fin257_reason[n_fin257] = "error";
                 n_fin257++;
@@ -5070,8 +5064,7 @@ static void sched_step_pixellm_batch(TriPiScheduler *s) {
             bool ok = req_record_token(s, r, cid, &stop);
             r->pos++;
             if (!ok || stop) {
-                s->active[i] = NULL;
-                fin257_reqs[n_fin257]   = r;
+                fin257_idx[n_fin257]    = i;
                 fin257_rc[n_fin257]     = ok ? 0 : -1;
                 fin257_reason[n_fin257] = r->stats.finish_reason[0]
                                         ? r->stats.finish_reason
@@ -5091,6 +5084,7 @@ static void sched_step_pixellm_batch(TriPiScheduler *s) {
         pp.use_pld       = 0;
 
         run_reqs[n_run]   = r;
+        run_idx[n_run]    = i;
         run_states[n_run] = r->pixel_state;
         run_params[n_run] = pp;
         n_run++;
@@ -5104,7 +5098,7 @@ static void sched_step_pixellm_batch(TriPiScheduler *s) {
             pthread_mutex_unlock(&s->mu);
         }
         for (int k = 0; k < n_fin257; k++) {
-            req_finish(s, fin257_reqs[k], fin257_rc[k], fin257_reason[k]);
+            sched_finish_active_slot(s, fin257_idx[k], fin257_rc[k], fin257_reason[k]);
         }
         sched_compact_active(s);
         if (n_257_progressed == 0) usleep(1000);
@@ -5120,14 +5114,10 @@ static void sched_step_pixellm_batch(TriPiScheduler *s) {
             pthread_mutex_unlock(&s->mu);
         }
         for (int k = 0; k < n_fin257; k++) {
-            req_finish(s, fin257_reqs[k], fin257_rc[k], fin257_reason[k]);
+            sched_finish_active_slot(s, fin257_idx[k], fin257_rc[k], fin257_reason[k]);
         }
         for (int i = 0; i < n_run; i++) {
-            TriPiSchedReq *r = run_reqs[i];
-            for (int j = 0; j < s->n_active; j++) {
-                if (s->active[j] == r) { s->active[j] = NULL; break; }
-            }
-            req_finish(s, r, -1, "error");
+            sched_finish_active_slot(s, run_idx[i], -1, "error");
         }
         sched_compact_active(s);
         return;
@@ -5141,7 +5131,7 @@ static void sched_step_pixellm_batch(TriPiScheduler *s) {
     pthread_mutex_unlock(&s->mu);
 
     for (int k = 0; k < n_fin257; k++) {
-        req_finish(s, fin257_reqs[k], fin257_rc[k], fin257_reason[k]);
+        sched_finish_active_slot(s, fin257_idx[k], fin257_rc[k], fin257_reason[k]);
     }
 
     for (int i = 0; i < n_run; i++) {
@@ -5149,28 +5139,19 @@ static void sched_step_pixellm_batch(TriPiScheduler *s) {
         int cid = out_ids[i];
         r->passes++;
         if (cid == TRIPI_PIXEL_EOS_ID) {
-            for (int j = 0; j < s->n_active; j++) {
-                if (s->active[j] == r) { s->active[j] = NULL; break; }
-            }
-            req_finish(s, r, 0, "stop");
+            sched_finish_active_slot(s, run_idx[i], 0, "stop");
             continue;
         }
         if (cid < 0 || cid > 255) {
-            for (int j = 0; j < s->n_active; j++) {
-                if (s->active[j] == r) { s->active[j] = NULL; break; }
-            }
-            req_finish(s, r, -1, "error");
+            sched_finish_active_slot(s, run_idx[i], -1, "error");
             continue;
         }
         bool stop = false;
         bool ok = req_record_token(s, r, (int32_t)cid, &stop);
         r->pos++;
         if (!ok || stop) {
-            for (int j = 0; j < s->n_active; j++) {
-                if (s->active[j] == r) { s->active[j] = NULL; break; }
-            }
-            req_finish(s, r, ok ? 0 : -1,
-                       r->stats.finish_reason[0] ? r->stats.finish_reason : (ok ? "length" : "error"));
+            sched_finish_active_slot(s, run_idx[i], ok ? 0 : -1,
+                r->stats.finish_reason[0] ? r->stats.finish_reason : (ok ? "length" : "error"));
         }
     }
 
@@ -5308,9 +5289,10 @@ static void *scheduler_main(void *arg) {
         /* Optional micro-coalescing ONLY when explicitly configured (>0) and batch starting */
         if (s->n_active == 0 && s->n_waiting == 1 && s->cfg.coalesce_us > 0 && s->info.can_batch) {
             struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_nsec += (long)s->cfg.coalesce_us * 1000L;
-            while (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            ts.tv_sec  += (time_t)(s->cfg.coalesce_us / 1000000);
+            ts.tv_nsec += (long)(s->cfg.coalesce_us % 1000000) * 1000L;
+            if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
             while (!sched_is_stopped(s) && s->n_waiting == 1 && !s->excl_job) {
                 if (pthread_cond_timedwait(&s->wake_cv, &s->mu, &ts) == ETIMEDOUT) break;
             }
@@ -5475,7 +5457,7 @@ TriPiScheduler *tripi_scheduler_create(TriPiEngine *eng, const TriPiSchedulerCon
     }
 
     pthread_mutex_init(&s->mu, NULL);
-    pthread_cond_init(&s->wake_cv, NULL);
+    sched_cond_init_monotonic(&s->wake_cv);
     pthread_cond_init(&s->excl_cv, NULL);
     sched_cond_init_monotonic(&s->timer_cv);
     s->timer_cv_init = true;
@@ -5597,9 +5579,9 @@ void tripi_scheduler_stop(TriPiScheduler *s) {
         pthread_join(s->thread, NULL);
         s->thread_started = false;
     }
-    /* Wait for any detached queued cancel currently finishing outside s->mu */
+    /* Wait for any detached queued cancel or in-flight submit_ex() finishing outside s->mu */
     pthread_mutex_lock(&s->mu);
-    while (s->in_flight_cancels > 0) {
+    while (s->in_flight_cancels > 0 || s->n_pending > 0) {
         pthread_cond_wait(&s->excl_cv, &s->mu);
     }
     pthread_mutex_unlock(&s->mu);
@@ -5864,7 +5846,7 @@ TriPiSchedReq *tripi_scheduler_submit_ex(TriPiScheduler *s, const TriPiSchedSubm
     r->stall_deadline_ms    = s->cfg.sse_stall_deadline_ms;
     pthread_mutex_init(&r->mu, NULL);
     pthread_cond_init(&r->done_cv, NULL);
-    pthread_cond_init(&r->drain_cv, NULL);
+    sched_cond_init_monotonic(&r->drain_cv);
     tripi_sdec_init(&r->sdec, tripi_engine_tokenizer(s->eng), true);
     tripi_req_opts_init_default(&r->opts);
     if (r->wake_efd < 0) goto fail_oom;
@@ -6032,19 +6014,23 @@ TriPiSchedReq *tripi_scheduler_submit_ex(TriPiScheduler *s, const TriPiSchedSubm
 
     pthread_mutex_lock(&s->mu);
     if (sched_is_stopped(s)) {
+        pthread_mutex_unlock(&s->mu);
+        sched_disk_prefetch_discard(s, assigned_gen);
+        pthread_mutex_lock(&s->mu);
         sched_q_unreserve_pending_locked(s, tidx);
         s->stats.queue_rejections_shutdown++;
         pthread_mutex_unlock(&s->mu);
-        sched_disk_prefetch_discard(s, assigned_gen);
         req_destroy(r);
         if (out_status) *out_status = TRIPI_SCHED_ERR_SHUTDOWN;
         return NULL;
     }
     if (r->has_deadline && sched_mono_ns() >= r->deadline_ns) {
+        pthread_mutex_unlock(&s->mu);
+        sched_disk_prefetch_discard(s, assigned_gen);
+        pthread_mutex_lock(&s->mu);
         sched_q_unreserve_pending_locked(s, tidx);
         s->stats.queue_timeouts++;
         pthread_mutex_unlock(&s->mu);
-        sched_disk_prefetch_discard(s, assigned_gen);
         req_destroy(r);
         if (out_status) *out_status = TRIPI_SCHED_ERR_EXPIRED;
         return NULL;

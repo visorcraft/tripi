@@ -33,11 +33,26 @@ static inline double v2_now_ms(void) {
     return ts.tv_sec * 1e3 + ts.tv_nsec * 1e-6;
 }
 
+static inline size_t v2_align64(size_t n) {
+    return (n + 63u) & ~(size_t)63u;
+}
+
 static inline void *v2_aligned_alloc(size_t nbytes) {
     if (nbytes == 0) nbytes = 64;
-    size_t sz = ((nbytes + 63u) & ~63u);
+    if (nbytes > SIZE_MAX - 63u) return NULL;
+    size_t sz = ((nbytes + 63u) & ~(size_t)63u);
     void *p = NULL;
     if (posix_memalign(&p, 64, sz) != 0) return NULL;
+    return p;
+}
+
+static inline void *v2_aligned_calloc(size_t nbytes) {
+    if (nbytes == 0) nbytes = 64;
+    if (nbytes > SIZE_MAX - 63u) return NULL;
+    size_t sz = ((nbytes + 63u) & ~(size_t)63u);
+    void *p = NULL;
+    if (posix_memalign(&p, 64, sz) != 0) return NULL;
+    memset(p, 0, sz);
     return p;
 }
 
@@ -114,15 +129,18 @@ static void v2_exec_trampoline(int tid, int nt, void *arg) {
 static _Atomic uint64_t g_v2_par_calls = 0;
 
 static inline int v2_par_stats_enabled(void) {
-    static int cached = -1;
-    if (cached < 0) {
+    static _Atomic int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
         const char *e = getenv("TRIPI_PAR_STATS");
-        cached = (e && e[0] != '0') ? 1 : 0;
+        v = (e && e[0] != '0') ? 1 : 0;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
     }
-    return cached;
+    return v;
 }
 
 int v2_pool_active_nt(void) {
+    if (v2_in_parallel) return 1;
     int inited = atomic_load_explicit(&P.initialized, memory_order_acquire);
     int nt     = atomic_load_explicit(&P.nt, memory_order_acquire);
     return (inited && nt > 1) ? nt : 1;
@@ -1835,13 +1853,15 @@ static void v2_lin_task(int tid, int nt, void *p) {
 }
 
 static inline int v2_pq48_block_rows(void) {
-    static int cached = -1;
-    if (cached < 0) {
+    static _Atomic int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
         const char *e = getenv("TRIPI_PQ48_BLOCK");
-        int v = e ? atoi(e) : 64;
-        cached = (v > 0 && (v & 1) == 0) ? v : 0;
+        int parsed = e ? atoi(e) : 64;
+        v = (parsed > 0 && (parsed & 1) == 0) ? parsed : 0;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
     }
-    return cached;
+    return v;
 }
 
 typedef struct {
@@ -2386,12 +2406,14 @@ static void v2_lin_swiglu_task(int tid, int nt, void *p) {
 }
 
 static inline int v2_pq48_fuse_sw_enabled(void) {
-    static int cached = -1;
-    if (cached < 0) {
+    static _Atomic int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
         const char *e = getenv("TRIPI_PQ48_FUSE_SW");
-        cached = (e && e[0] == '0') ? 0 : 1;
+        v = (e && e[0] == '0') ? 0 : 1;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
     }
-    return cached;
+    return v;
 }
 
 typedef struct {
@@ -3493,6 +3515,7 @@ typedef struct {
     float          *gu_buf;    // [max_pf, 2*FF]
     float          *gate_buf;  // [max_pf, FF]
     float          *up_buf;    // [max_pf, FF]
+    float          *h_last_buf;// [H]
     V2LoraRuntime   lora;
 } V2Dense;
 
@@ -3506,7 +3529,7 @@ static _Thread_local struct TriPiV2DenseCtx *g_cur_dense_ctx = &g_default_dense_
 #define D (g_cur_dense_ctx->dense)
 
 TriPiV2DenseCtx *tripi_v2_dense_ctx_create(void) {
-    return (TriPiV2DenseCtx *)calloc(1, sizeof(TriPiV2DenseCtx));
+    return (TriPiV2DenseCtx *)v2_aligned_calloc(sizeof(TriPiV2DenseCtx));
 }
 
 TriPiV2DenseCtx *tripi_v2_dense_ctx_bind(TriPiV2DenseCtx *ctx) {
@@ -3528,17 +3551,33 @@ void tripi_v2_dense_ctx_destroy(TriPiV2DenseCtx *ctx) {
     free(ctx);
 }
 
+static void v2_dense_free_partial(void) {
+    for (int l = 0; l < D.spec.nl; l++) {
+        if (D.k_cache) free(D.k_cache[l]);
+        if (D.v_cache) free(D.v_cache[l]);
+    }
+    free(D.k_cache); free(D.v_cache);
+    free(D.rope_cos); free(D.rope_sin);
+    free(D.x_buf); free(D.h_buf); free(D.q_buf); free(D.k_buf); free(D.v_buf);
+    free(D.qkv_buf); free(D.attn_buf); free(D.o_buf); free(D.gu_buf); free(D.gate_buf); free(D.up_buf);
+    free(D.h_last_buf);
+    v2_lora_rt_free(&D.lora);
+    free(D.layers);
+    memset(&D, 0, sizeof(D));
+}
+
 /* v2_tls_capture_to_pool / v2_tls_restore_from_pool defined at bottom of tripi_v2.c */
 
 int tripi_v2_dense_init(const TriPiDenseSpec *spec) {
     if (!spec || !spec->layers) return -1;
     if (spec->nl <= 0 || spec->H <= 0 || spec->H > V2_MAX_K || (spec->H & 3) != 0) return -1;
     if (spec->NH <= 0 || spec->NKV <= 0 || (spec->NH % spec->NKV) != 0) return -1;
-    if (spec->HD <= 0 || (spec->HD & 7) != 0 || spec->NH * spec->HD > V2_MAX_K) return -1;
+    if (spec->HD <= 0 || (spec->HD & 7) != 0 || spec->NH > V2_MAX_K / spec->HD) return -1;
     if (spec->FF <= 0 || spec->FF > V2_MAX_K || spec->tmax <= 0 || spec->vocab <= 0) return -1;
     tripi_v2_dense_free();
     D.spec = *spec;
     D.layers = (TriPiDenseLayer *)malloc((size_t)spec->nl * sizeof(TriPiDenseLayer));
+    if (!D.layers) goto fail;
     memcpy(D.layers, spec->layers, (size_t)spec->nl * sizeof(TriPiDenseLayer));
     D.spec.layers = D.layers;
 
@@ -3546,43 +3585,46 @@ int tripi_v2_dense_init(const TriPiDenseSpec *spec) {
     D.max_pf = 512;
     D.k_cache = (__fp16 **)calloc((size_t)nl, sizeof(__fp16 *));
     D.v_cache = (__fp16 **)calloc((size_t)nl, sizeof(__fp16 *));
-    const size_t kv_elems = (size_t)tmax * NKV * HD;
+    if (!D.k_cache || !D.v_cache) goto fail;
+    if ((size_t)tmax > SIZE_MAX / ((size_t)NKV * (size_t)HD * sizeof(__fp16))) goto fail;
+    const size_t kv_elems = (size_t)tmax * (size_t)NKV * (size_t)HD;
     for (int l = 0; l < nl; l++) {
         D.k_cache[l] = (__fp16 *)v2_aligned_alloc(kv_elems * sizeof(__fp16));
         D.v_cache[l] = (__fp16 *)v2_aligned_alloc(kv_elems * sizeof(__fp16));
+        if (!D.k_cache[l] || !D.v_cache[l]) goto fail;
     }
-    D.rope_cos = (float *)v2_aligned_alloc((size_t)tmax * (HD / 2) * sizeof(float));
-    D.rope_sin = (float *)v2_aligned_alloc((size_t)tmax * (HD / 2) * sizeof(float));
+    D.rope_cos = (float *)v2_aligned_alloc((size_t)tmax * (size_t)(HD / 2) * sizeof(float));
+    D.rope_sin = (float *)v2_aligned_alloc((size_t)tmax * (size_t)(HD / 2) * sizeof(float));
+    if (!D.rope_cos || !D.rope_sin) goto fail;
     v2_build_rope_table(tmax, HD, spec->rope_theta, D.rope_cos, D.rope_sin);
 
-    D.x_buf    = (float *)v2_aligned_alloc((size_t)D.max_pf * H * sizeof(float));
-    D.h_buf    = (float *)v2_aligned_alloc((size_t)D.max_pf * H * sizeof(float));
-    D.q_buf    = (float *)v2_aligned_alloc((size_t)D.max_pf * NH * HD * sizeof(float));
-    D.k_buf    = (float *)v2_aligned_alloc((size_t)D.max_pf * NKV * HD * sizeof(float));
-    D.v_buf    = (float *)v2_aligned_alloc((size_t)D.max_pf * NKV * HD * sizeof(float));
-    D.qkv_buf  = (float *)v2_aligned_alloc((size_t)D.max_pf * (NH + 2 * NKV) * HD * sizeof(float));
-    D.attn_buf = (float *)v2_aligned_alloc((size_t)D.max_pf * NH * HD * sizeof(float));
-    D.o_buf    = (float *)v2_aligned_alloc((size_t)D.max_pf * H * sizeof(float));
-    D.gu_buf   = (float *)v2_aligned_alloc((size_t)D.max_pf * 2 * FF * sizeof(float));
-    D.gate_buf = (float *)v2_aligned_alloc((size_t)D.max_pf * FF * sizeof(float));
-    D.up_buf   = (float *)v2_aligned_alloc((size_t)D.max_pf * FF * sizeof(float));
+    D.x_buf      = (float *)v2_aligned_alloc((size_t)D.max_pf * (size_t)H * sizeof(float));
+    D.h_buf      = (float *)v2_aligned_alloc((size_t)D.max_pf * (size_t)H * sizeof(float));
+    D.q_buf      = (float *)v2_aligned_alloc((size_t)D.max_pf * (size_t)NH * (size_t)HD * sizeof(float));
+    D.k_buf      = (float *)v2_aligned_alloc((size_t)D.max_pf * (size_t)NKV * (size_t)HD * sizeof(float));
+    D.v_buf      = (float *)v2_aligned_alloc((size_t)D.max_pf * (size_t)NKV * (size_t)HD * sizeof(float));
+    D.qkv_buf    = (float *)v2_aligned_alloc((size_t)D.max_pf * (size_t)(NH + 2 * NKV) * (size_t)HD * sizeof(float));
+    D.attn_buf   = (float *)v2_aligned_alloc((size_t)D.max_pf * (size_t)NH * (size_t)HD * sizeof(float));
+    D.o_buf      = (float *)v2_aligned_alloc((size_t)D.max_pf * (size_t)H * sizeof(float));
+    D.gu_buf     = (float *)v2_aligned_alloc((size_t)D.max_pf * 2u * (size_t)FF * sizeof(float));
+    D.gate_buf   = (float *)v2_aligned_alloc((size_t)D.max_pf * (size_t)FF * sizeof(float));
+    D.up_buf     = (float *)v2_aligned_alloc((size_t)D.max_pf * (size_t)FF * sizeof(float));
+    D.h_last_buf = (float *)v2_aligned_alloc((size_t)H * sizeof(float));
+    if (!D.x_buf || !D.h_buf || !D.q_buf || !D.k_buf || !D.v_buf || !D.qkv_buf ||
+        !D.attn_buf || !D.o_buf || !D.gu_buf || !D.gate_buf || !D.up_buf || !D.h_last_buf) {
+        goto fail;
+    }
     D.active = 1;
     return 0;
+
+fail:
+    v2_dense_free_partial();
+    return -1;
 }
 
 void tripi_v2_dense_free(void) {
     if (!D.active) return;
-    for (int l = 0; l < D.spec.nl; l++) {
-        free(D.k_cache[l]);
-        free(D.v_cache[l]);
-    }
-    free(D.k_cache); free(D.v_cache);
-    free(D.rope_cos); free(D.rope_sin);
-    free(D.x_buf); free(D.h_buf); free(D.q_buf); free(D.k_buf); free(D.v_buf);
-    free(D.qkv_buf); free(D.attn_buf); free(D.o_buf); free(D.gu_buf); free(D.gate_buf); free(D.up_buf);
-    v2_lora_rt_free(&D.lora);
-    free(D.layers);
-    memset(&D, 0, sizeof(D));
+    v2_dense_free_partial();
 }
 
 int tripi_v2_dense_set_lora(const TriPiLoraSpec *spec) {
@@ -3671,11 +3713,12 @@ static void v2_dense_forward_chunk_ex(const int32_t *ids, const float *embeds_op
     const int H = s->H, NH = s->NH, NKV = s->NKV, HD = s->HD, FF = s->FF;
     const int q_dim = NH * HD, kv_dim = NKV * HD, qkv_dim = q_dim + 2 * kv_dim;
     const size_t emb_rb = tripi_ggml_row_bytes(s->tok_embd_type, H);
-    static int m1_native_init = 0, m1_native = 0;
-    if (!m1_native_init) {
+    static _Atomic int m1_native_cached = -1;
+    int m1_native = atomic_load_explicit(&m1_native_cached, memory_order_relaxed);
+    if (m1_native < 0) {
         const char *e = getenv("TRIPI_DENSE_M1_NATIVE");
         m1_native = (e && atoi(e) != 0) ? 1 : 0;
-        m1_native_init = 1;
+        atomic_store_explicit(&m1_native_cached, m1_native, memory_order_relaxed);
     }
     const int allow_pf = (n > 1 || !m1_native);
 
@@ -3785,7 +3828,7 @@ int32_t tripi_v2_dense_prefill_embeds(const int32_t *ids, const float *embeds, i
         done += cur;
         last_n = cur;
     }
-    float h_last[V2_MAX_K];
+    float *h_last = D.h_last_buf;
     v2_rmsnorm(D.x_buf + (size_t)(last_n - 1) * s->H, s->out_norm, s->H, s->eps, h_last);
     if (out_h_opt) memcpy(out_h_opt, h_last, (size_t)s->H * sizeof(float));
     if (!do_head) return -1;
@@ -3799,7 +3842,7 @@ int32_t tripi_v2_dense_prefill(const int32_t *ids, int n, int pos0, float *out_h
 int32_t tripi_v2_dense_step(int32_t tok, int pos, float *out_h_opt, int head_r0, int head_r1, float *out_best_val) {
     const TriPiDenseSpec *s = &D.spec;
     v2_dense_forward_chunk(&tok, 1, pos);
-    float h_last[V2_MAX_K];
+    float *h_last = D.h_last_buf;
     v2_rmsnorm(D.x_buf, s->out_norm, s->H, s->eps, h_last);
     if (out_h_opt) memcpy(out_h_opt, h_last, (size_t)s->H * sizeof(float));
     if (head_r1 < 0) return -1;
@@ -3821,6 +3864,91 @@ void tripi_v2_dense_head_slice(const float *h_normed, int r0, int r1, float *out
 void tripi_v2_dense_logits(const float *h_normed, float *out_logits) {
     const TriPiDenseSpec *s = &D.spec;
     v2_run_head_slice(s->output_w, s->output_type, s->vocab, s->H, h_normed, 0, s->vocab, NULL, out_logits);
+}
+
+// ============================================================================
+// Dynamically sized 64B-aligned per-thread heap scratch for batched MoE tasks
+// (shared by V2Moe and TriPiQ4State; eliminates multi-MiB worker stack frames
+//  and >4096 / >1024 stack buffer overflows while keeping hot loops zero-alloc!)
+// ============================================================================
+typedef struct {
+    void   *slab;
+    size_t  per_thr_bytes;
+    int     cap_H;
+    int     cap_FF;
+    int     x8_stride;   /* (cap_H  + 255) / 256 */
+    int     m8_stride;   /* (cap_FF + 255) / 256 */
+    int     x80_stride;  /* (cap_H  + 31)  / 32  */
+    int     m80_stride;  /* (cap_FF + 31)  / 32  */
+    size_t  off_x8;
+    size_t  off_m8;
+    size_t  off_x80;
+    size_t  off_m80;
+    size_t  off_x_f32;
+    size_t  off_xq_h;
+    size_t  off_xs_h;
+    size_t  off_xm_h;
+    size_t  off_xq_f;
+    size_t  off_xs_f;
+    size_t  off_xm_f;
+    size_t  off_gate_b;
+    size_t  off_up_b;
+    size_t  off_mid8;
+    size_t  off_dn_b;
+} V2MoeBatchScratch;
+
+static void v2_moe_batch_scratch_free(V2MoeBatchScratch *bs) {
+    if (!bs) return;
+    free(bs->slab);
+    memset(bs, 0, sizeof(*bs));
+}
+
+static int v2_moe_batch_scratch_ensure(V2MoeBatchScratch *bs, int H, int FF) {
+    if (!bs || H <= 0 || FF <= 0) return -1;
+    if (bs->slab && bs->cap_H >= H && bs->cap_FF >= FF) return 0;
+    int cap_H  = (bs->cap_H  > H)  ? bs->cap_H  : H;
+    int cap_FF = (bs->cap_FF > FF) ? bs->cap_FF : FF;
+    if (cap_H  < 256) cap_H  = 256;
+    if (cap_FF < 256) cap_FF = 256;
+    int x8_st  = (cap_H  + 255) / 256;
+    int m8_st  = (cap_FF + 255) / 256;
+    int x80_st = (cap_H  + 31)  / 32;
+    int m80_st = (cap_FF + 31)  / 32;
+    size_t h_blk = ((size_t)x8_st * 8u > (size_t)x80_st) ? ((size_t)x8_st * 8u) : (size_t)x80_st;
+    size_t f_blk = ((size_t)m8_st * 8u > (size_t)m80_st) ? ((size_t)m8_st * 8u) : (size_t)m80_st;
+
+    V2MoeBatchScratch ns;
+    memset(&ns, 0, sizeof(ns));
+    ns.cap_H      = cap_H;
+    ns.cap_FF     = cap_FF;
+    ns.x8_stride  = x8_st;
+    ns.m8_stride  = m8_st;
+    ns.x80_stride = x80_st;
+    ns.m80_stride = m80_st;
+
+    size_t off = 0;
+    ns.off_x8     = off; off = v2_align64(off + 16u * (size_t)x8_st  * sizeof(TriPiQ8KBlock));
+    ns.off_m8     = off; off = v2_align64(off + 16u * (size_t)m8_st  * sizeof(TriPiQ8KBlock));
+    ns.off_x80    = off; off = v2_align64(off + 16u * (size_t)x80_st * sizeof(TriPiQ80Block));
+    ns.off_m80    = off; off = v2_align64(off + 16u * (size_t)m80_st * sizeof(TriPiQ80Block));
+    ns.off_x_f32  = off; off = v2_align64(off + 16u * (size_t)cap_H  * sizeof(float));
+    ns.off_xq_h   = off; off = v2_align64(off + 8u  * h_blk * 64u    * sizeof(int8_t));
+    ns.off_xs_h   = off; off = v2_align64(off + 8u  * h_blk * 4u     * sizeof(float));
+    ns.off_xm_h   = off; off = v2_align64(off + 8u  * h_blk * 4u     * sizeof(float));
+    ns.off_xq_f   = off; off = v2_align64(off + 8u  * f_blk * 64u    * sizeof(int8_t));
+    ns.off_xs_f   = off; off = v2_align64(off + 8u  * f_blk * 4u     * sizeof(float));
+    ns.off_xm_f   = off; off = v2_align64(off + 8u  * f_blk * 4u     * sizeof(float));
+    ns.off_gate_b = off; off = v2_align64(off + 16u * (size_t)cap_FF * sizeof(float));
+    ns.off_up_b   = off; off = v2_align64(off + 16u * (size_t)cap_FF * sizeof(float));
+    ns.off_mid8   = off; off = v2_align64(off + 16u * (size_t)cap_FF * sizeof(float));
+    ns.off_dn_b   = off; off = v2_align64(off + 8u  * (size_t)cap_H  * sizeof(float));
+    ns.per_thr_bytes = off;
+    if (ns.per_thr_bytes == 0 || ns.per_thr_bytes > SIZE_MAX / (size_t)V2_MAX_THREADS) return -1;
+    ns.slab = v2_aligned_alloc(ns.per_thr_bytes * (size_t)V2_MAX_THREADS);
+    if (!ns.slab) return -1;
+    free(bs->slab);
+    *bs = ns;
+    return 0;
 }
 
 // ============================================================================
@@ -3886,6 +4014,7 @@ typedef struct {
     float          *batch_top_wts;
     size_t          top_buf_cap;
     int             sm_max_ff;
+    int             max_dense_ff;
     float          *sm_mid_f32;
     float          *sm_slot_out;
     TriPiQ8KBlock  *sm_mid_q8k;
@@ -3896,6 +4025,9 @@ typedef struct {
     int8_t         *sm_xq_f;
     float          *sm_xs_f;
     float          *sm_xm_f;
+    V2MoeBatchScratch batch_scratch;
+    float          *tmp_h_buf;     // [H] scalar scratch (output norm / prefetch norm)
+    float          *tmp_h2_buf;    // [H] scalar scratch (Hadamard rotated head row)
 
     // Track 2A / Watch Your Norms / SoloSpec / Bounded-KV / Aux / Rollback state
     int             topk_override;
@@ -4071,9 +4203,12 @@ struct TriPiV2MoeCtx {
     uint16_t              trans_min_prob_q15;
     void                 *slots_buf; /* V2MoeStateSlot[MOE_MAX_SLOTS] */
     void                 *mtp_buf;   /* V2MoeMtp */
-    float                *mid_f32_buf;  /* [32 * 4096] per-instance M=1 MoE scratch (P0-1) */
-    TriPiQ8KBlock        *mid_q8k_buf;  /* [32 * 16] */
-    TriPiQ80Block        *mid_q80_buf;  /* [32 * 128] */
+    float                *mid_f32_buf;    /* [32 * mid_cap_ff] per-instance M=1 MoE scratch */
+    TriPiQ8KBlock        *mid_q8k_buf;    /* [32 * mid_q8k_stride] */
+    TriPiQ80Block        *mid_q80_buf;    /* [32 * mid_q80_stride] */
+    int                   mid_cap_ff;
+    int                   mid_q8k_stride;
+    int                   mid_q80_stride;
 };
 
 static struct TriPiV2MoeCtx g_default_moe_ctx = { .stream_prefill_bypass = 1 };
@@ -4807,193 +4942,9 @@ static uint16_t *v2_try_pack_exact_bf16(const float *src, size_t n_elems) {
     return dst;
 }
 
-int tripi_v2_moe_init(const TriPiMoeSpec *spec) {
-    if (!spec || !spec->layers) return -1;
-    if (spec->nl <= 0 || spec->H <= 0 || spec->H > V2_MAX_K || (spec->H & 3) != 0) return -1;
-    if (spec->NE < 0 || spec->NE > 512 || spec->TOPK < 0 || spec->TOPK > 32) return -1;
-    if (spec->NE > 0 && spec->TOPK > spec->NE) return -1;
-    if (spec->NH <= 0 || spec->NKV <= 0 || (spec->NH % spec->NKV) != 0) return -1;
-    if (spec->HD <= 0 || (spec->HD & 7) != 0 || spec->tmax <= 0 || spec->vocab <= 0) return -1;
-    for (int l = 0; l < spec->nl; l++) {
-        if (spec->layers[l].ff_exp > V2_MAX_K || spec->layers[l].shexp_ff > V2_MAX_K) return -1;
-    }
-    tripi_v2_moe_free();
-    M.spec = *spec;
-    const int n_loops = (spec->num_loops > 1) ? spec->num_loops : 1;
-    M.nl_mem = spec->nl * n_loops;
-    M.layers = (TriPiMoeLayer *)malloc((size_t)spec->nl * sizeof(TriPiMoeLayer));
-    memcpy(M.layers, spec->layers, (size_t)spec->nl * sizeof(TriPiMoeLayer));
-    M.spec.layers = M.layers;
-
-    const int nl = spec->nl, nl_mem = M.nl_mem, H = spec->H, NH = spec->NH, NKV = spec->NKV, HD = spec->HD, tmax = spec->tmax;
-    const int rot_dim = (spec->rope_dim > 0) ? spec->rope_dim : HD;
-    const int gdn_c = (spec->gdn_nv > 0) ? (2 * spec->gdn_nk * spec->gdn_dk + spec->gdn_nv * spec->gdn_dv) : 0;
-    const int gdn_zdim = (spec->gdn_nv > 0) ? (spec->gdn_nv * spec->gdn_dv) : 0;
-    M.shortconv_k_state = (spec->shortconv_l_cache > 1) ? (spec->shortconv_l_cache - 1) : 2;
-    M.max_pf = 512;
-    M.swa_ring_cap = (spec->swa_window > 0 && tmax > spec->swa_window + M.max_pf)
-                     ? (spec->swa_window + M.max_pf) : 0;
-    int has_cca = 0;
-    for (int l = 0; l < nl; l++) if (M.layers[l].is_conv == 3) { has_cca = 1; break; }
-    if (has_cca) {
-        M.cca_qk_dim = (NH + NKV) * HD;
-        M.cca_v_half = (NKV * HD) / 2;
-        M.cca_state_floats = 2 * M.cca_qk_dim + M.cca_v_half;
-    }
-    M.kv_type = (V2_MOE_NEXT_KV_TYPE == 1 && (HD % 32) == 0) ? 1 : 0;
-    M.kv_window = V2_MOE_NEXT_KV_WIN;
-    M.kv_sinks  = (V2_MOE_NEXT_KV_SINKS > 0 && V2_MOE_NEXT_KV_SINKS < M.kv_window) ? V2_MOE_NEXT_KV_SINKS : 0;
-    V2_MOE_NEXT_KV_TYPE = 0;
-    V2_MOE_NEXT_KV_WIN = 0;
-    V2_MOE_NEXT_KV_SINKS = 0;
-    v2_moe_compute_kv_layout(tmax, M.max_pf, M.kv_window, M.kv_sinks, &M.kv_phys_cap, &M.kv_ring_cap, &M.kv_ring_sinks);
-    M.k_cache = (uint8_t **)calloc((size_t)nl_mem, sizeof(uint8_t *));
-    M.v_cache = (uint8_t **)calloc((size_t)nl_mem, sizeof(uint8_t *));
-    M.conv_state = (float **)calloc((size_t)nl_mem, sizeof(float *));
-    M.gdn_state  = (float **)calloc((size_t)nl_mem, sizeof(float *));
-    M.router_bf16 = (uint16_t **)calloc((size_t)nl, sizeof(uint16_t *));
-    if (has_cca) {
-        M.cca_grp_f16   = (uint16_t **)calloc((size_t)nl, sizeof(uint16_t *));
-        M.zaya_spec_qk   = (float **)calloc((size_t)nl_mem, sizeof(float *));
-        M.zaya_spec_vdel = (float **)calloc((size_t)nl_mem, sizeof(float *));
-    }
-    const size_t kv_rb = v2_kv_row_bytes(NKV, HD, M.kv_type);
-    int max_dense_ff = spec->FF;
-    const int cca_keep_f32 = (getenv("TRIPI_ZAYA_CCA_F32") && atoi(getenv("TRIPI_ZAYA_CCA_F32")) != 0);
-    for (int l = 0; l < nl; l++) {
-        if (!M.layers[l].is_dense_ffn && M.layers[l].router_w && spec->NE > 0) {
-            const size_t r_rows = (spec->router_type == 1 && spec->router_hidden > 0)
-                                  ? (size_t)spec->router_hidden : (size_t)spec->NE;
-            M.router_bf16[l] = v2_try_pack_exact_bf16(M.layers[l].router_w, r_rows * (size_t)H);
-        }
-        if (M.layers[l].ff_exp > max_dense_ff) max_dense_ff = M.layers[l].ff_exp;
-        if (M.layers[l].shexp_ff > max_dense_ff) max_dense_ff = M.layers[l].shexp_ff;
-        if (has_cca && !cca_keep_f32 && M.layers[l].is_conv == 3 && M.layers[l].cca_conv_grp_w) {
-            const size_t n_grp_el = (size_t)2 * (size_t)(NH + NKV) * (size_t)HD * (size_t)HD;
-            M.cca_grp_f16[l] = (uint16_t *)v2_aligned_alloc(n_grp_el * sizeof(uint16_t));
-            if (M.cca_grp_f16[l]) {
-                v2_f32_to_f16_vec(M.layers[l].cca_conv_grp_w, (__fp16 *)M.cca_grp_f16[l], (int)n_grp_el);
-            }
-        }
-    }
-    for (int l = 0; l < nl_mem; l++) {
-        const int pl = l % nl;
-        if (M.layers[pl].is_conv == 1) {
-            const size_t csz = (size_t)M.shortconv_k_state * (size_t)H * sizeof(float);
-            M.conv_state[l] = (float *)v2_aligned_alloc(csz);
-            memset(M.conv_state[l], 0, csz);
-        } else if (M.layers[pl].is_conv == 2) {
-            M.conv_state[l] = (float *)v2_aligned_alloc((size_t)(spec->gdn_dconv - 1) * gdn_c * sizeof(float));
-            memset(M.conv_state[l], 0, (size_t)(spec->gdn_dconv - 1) * gdn_c * sizeof(float));
-            M.gdn_state[l]  = (float *)v2_aligned_alloc((size_t)spec->gdn_nv * spec->gdn_dk * spec->gdn_dv * sizeof(float));
-            memset(M.gdn_state[l], 0, (size_t)spec->gdn_nv * spec->gdn_dk * spec->gdn_dv * sizeof(float));
-        } else {
-            if (M.layers[pl].is_conv == 3) {
-                const size_t csz = (size_t)M.cca_state_floats * sizeof(float);
-                M.conv_state[l] = (float *)v2_aligned_alloc(csz);
-                memset(M.conv_state[l], 0, csz);
-                M.zaya_spec_qk[l]   = (float *)v2_aligned_alloc((size_t)V2_SPEC_MAX_M * (size_t)M.cca_qk_dim * sizeof(float));
-                M.zaya_spec_vdel[l] = (float *)v2_aligned_alloc((size_t)V2_SPEC_MAX_M * (size_t)M.cca_v_half * sizeof(float));
-            }
-            const int cap_l = v2_moe_layer_kv_cap(&M.layers[pl]);
-            const size_t kv_bytes_l = (size_t)cap_l * kv_rb;
-            M.k_cache[l] = (uint8_t *)v2_aligned_alloc(kv_bytes_l);
-            M.v_cache[l] = (uint8_t *)v2_aligned_alloc(kv_bytes_l);
-            memset(M.k_cache[l], 0, kv_bytes_l);
-            memset(M.v_cache[l], 0, kv_bytes_l);
-        }
-    }
-    if (has_cca) {
-        M.cca_qk_raw  = (float *)v2_aligned_alloc((size_t)M.max_pf * (size_t)M.cca_qk_dim * sizeof(float));
-        M.cca_dw_out  = (float *)v2_aligned_alloc((size_t)(M.max_pf + 1) * (size_t)M.cca_qk_dim * sizeof(float));
-        M.cca_grp_out = (float *)v2_aligned_alloc((size_t)M.max_pf * (size_t)M.cca_qk_dim * sizeof(float));
-    }
-    if (spec->router_type == 1 && spec->router_hidden > 0) {
-        M.zaya_router_state = (float *)v2_aligned_alloc((size_t)M.max_pf * (size_t)spec->router_hidden * sizeof(float));
-        M.zaya_router_tmp1  = (float *)v2_aligned_alloc((size_t)M.max_pf * (size_t)spec->router_hidden * sizeof(float));
-        M.zaya_router_tmp2  = (float *)v2_aligned_alloc((size_t)M.max_pf * (size_t)spec->router_hidden * sizeof(float));
-    }
-    M.conv_in    = (float *)v2_aligned_alloc((size_t)M.max_pf * 3 * H * sizeof(float));
-    M.conv_mid   = (float *)v2_aligned_alloc((size_t)M.max_pf * H * sizeof(float));
-    if (gdn_c > 0) {
-        M.gdn_qkv   = (float *)v2_aligned_alloc((size_t)M.max_pf * gdn_c * sizeof(float));
-        M.gdn_z     = (float *)v2_aligned_alloc((size_t)M.max_pf * (gdn_zdim > NH * HD ? gdn_zdim : NH * HD) * sizeof(float));
-        M.gdn_alpha = (float *)v2_aligned_alloc((size_t)M.max_pf * spec->gdn_nv * sizeof(float));
-        M.gdn_beta  = (float *)v2_aligned_alloc((size_t)M.max_pf * spec->gdn_nv * sizeof(float));
-        M.gdn_out   = (float *)v2_aligned_alloc((size_t)M.max_pf * gdn_zdim * sizeof(float));
-    }
-    if (spec->attn_q_gated) {
-        if (spec->attn_q_gated == 1) {
-            M.qg_buf = (float *)v2_aligned_alloc((size_t)M.max_pf * 2 * NH * HD * sizeof(float));
-        }
-        if (!M.gdn_z) M.gdn_z = (float *)v2_aligned_alloc((size_t)M.max_pf * NH * HD * sizeof(float));
-    }
-    M.dense_gate = (float *)v2_aligned_alloc((size_t)M.max_pf * max_dense_ff * sizeof(float));
-    M.dense_up   = (float *)v2_aligned_alloc((size_t)M.max_pf * max_dense_ff * sizeof(float));
-    M.rope_cos = (float *)v2_aligned_alloc((size_t)tmax * (rot_dim / 2) * sizeof(float));
-    M.rope_sin = (float *)v2_aligned_alloc((size_t)tmax * (rot_dim / 2) * sizeof(float));
-    v2_build_rope_table_ex(tmax, rot_dim, spec->rope_theta, spec->rope_freq_factors, M.rope_cos, M.rope_sin);
-    if (spec->swa_window > 0 && spec->rope_theta_swa > 0.0f &&
-        (spec->rope_theta_swa != spec->rope_theta || spec->rope_freq_factors != NULL)) {
-        M.rope_cos_swa = (float *)v2_aligned_alloc((size_t)tmax * (rot_dim / 2) * sizeof(float));
-        M.rope_sin_swa = (float *)v2_aligned_alloc((size_t)tmax * (rot_dim / 2) * sizeof(float));
-        v2_build_rope_table_ex(tmax, rot_dim, spec->rope_theta_swa, NULL, M.rope_cos_swa, M.rope_sin_swa);
-    }
-
-    M.x_buf     = (float *)v2_aligned_alloc((size_t)M.max_pf * H * sizeof(float));
-    M.h_buf     = (float *)v2_aligned_alloc((size_t)M.max_pf * H * sizeof(float));
-    M.q_buf     = (float *)v2_aligned_alloc((size_t)M.max_pf * NH * HD * sizeof(float));
-    M.k_buf     = (float *)v2_aligned_alloc((size_t)M.max_pf * NKV * HD * sizeof(float));
-    M.v_buf     = (float *)v2_aligned_alloc((size_t)M.max_pf * NKV * HD * sizeof(float));
-    M.attn_buf  = (float *)v2_aligned_alloc((size_t)M.max_pf * NH * HD * sizeof(float));
-    M.o_buf     = (float *)v2_aligned_alloc((size_t)M.max_pf * H * sizeof(float));
-    M.moe_out   = (float *)v2_aligned_alloc((size_t)M.max_pf * H * sizeof(float));
-    M.router_in = (float *)v2_aligned_alloc((size_t)M.max_pf * H * sizeof(float));
-    const int rlog_cols = (spec->NE > 0) ? (spec->NE + (spec->router_type == 1 ? 1 : 0)) : 1;
-    M.router_logits = (float *)v2_aligned_alloc((size_t)M.max_pf * (size_t)rlog_cols * sizeof(float));
-    M.m_q8k     = (TriPiQ8KBlock *)v2_aligned_alloc((size_t)M.max_pf * (H / 256) * sizeof(TriPiQ8KBlock));
-    M.m_q80     = (TriPiQ80Block *)v2_aligned_alloc((size_t)M.max_pf * (H / 32)  * sizeof(TriPiQ80Block));
-    {
-        const int acc_slots = (spec->TOPK > V2_MAX_THREADS) ? spec->TOPK : V2_MAX_THREADS;
-        M.thr_acc   = (float *)v2_aligned_alloc((size_t)acc_slots * H * sizeof(float));
-    }
-    if (spec->NE > 0) {
-        int max_exp_ff = 0;
-        for (int l = 0; l < nl; l++) {
-            if (!M.layers[l].is_dense_ffn && M.layers[l].ff_exp > max_exp_ff) max_exp_ff = M.layers[l].ff_exp;
-        }
-        if (max_exp_ff < 256) max_exp_ff = 256;
-        M.sm_max_ff   = max_exp_ff;
-        M.moe_thr_out   = (float *)v2_aligned_alloc((size_t)V2_MAX_THREADS * M.max_pf * H * sizeof(float));
-        M.moe_exp_tok   = (int32_t *)v2_aligned_alloc((size_t)M.max_pf * 32 * sizeof(int32_t));
-        M.moe_exp_wt    = (float *)v2_aligned_alloc((size_t)M.max_pf * 32 * sizeof(float));
-        M.npu_etok      = (int32_t *)v2_aligned_alloc((size_t)M.max_pf * 32 * sizeof(int32_t));
-        M.npu_ek        = (int32_t *)v2_aligned_alloc((size_t)M.max_pf * 32 * sizeof(int32_t));
-        M.npu_ewt       = (float *)v2_aligned_alloc((size_t)M.max_pf * 32 * sizeof(float));
-        const size_t top_cap = (size_t)M.max_pf * (size_t)(spec->TOPK > 32 ? spec->TOPK : 32);
-        M.batch_top_ids = (int32_t *)v2_aligned_alloc(top_cap * sizeof(int32_t));
-        M.batch_top_wts = (float *)v2_aligned_alloc(top_cap * sizeof(float));
-        M.top_buf_cap   = (M.batch_top_ids && M.batch_top_wts) ? top_cap : 0;
-        M.sm_mid_f32  = (float *)v2_aligned_alloc((size_t)V2_SM_MAX_SLOTS * max_exp_ff * sizeof(float));
-        M.sm_slot_out = (float *)v2_aligned_alloc((size_t)V2_SM_MAX_SLOTS * H * sizeof(float));
-        M.sm_mid_q8k  = (TriPiQ8KBlock *)v2_aligned_alloc((size_t)V2_SM_MAX_SLOTS * (max_exp_ff / 256) * sizeof(TriPiQ8KBlock));
-        M.sm_mid_q80  = (TriPiQ80Block *)v2_aligned_alloc((size_t)V2_SM_MAX_SLOTS * (max_exp_ff / 32)  * sizeof(TriPiQ80Block));
-        M.sm_xq_h     = (int8_t *)v2_aligned_alloc((size_t)V2_SM_MAX_PAIRS * 2 * H * sizeof(int8_t));
-        M.sm_xs_h     = (float *)v2_aligned_alloc((size_t)V2_SM_MAX_PAIRS * (H / 32) * 4 * sizeof(float));
-        M.sm_xm_h     = (float *)v2_aligned_alloc((size_t)V2_SM_MAX_PAIRS * (H / 32) * 4 * sizeof(float));
-        M.sm_xq_f     = (int8_t *)v2_aligned_alloc((size_t)V2_SM_MAX_PAIRS * 2 * max_exp_ff * sizeof(int8_t));
-        M.sm_xs_f     = (float *)v2_aligned_alloc((size_t)V2_SM_MAX_PAIRS * (max_exp_ff / 32) * 4 * sizeof(float));
-        M.sm_xm_f     = (float *)v2_aligned_alloc((size_t)V2_SM_MAX_PAIRS * (max_exp_ff / 32) * 4 * sizeof(float));
-    }
-    M.active = 1;
-    v2_moe_kv_page_init_from_env();
-    return 0;
-}
-
 void tripi_v2_moe_slot_free_all(void);
 
-void tripi_v2_moe_free(void) {
-    if (!M.active) return;
+static void v2_moe_free_partial(void) {
     v2_moe_kv_page_free();
     tripi_v2_moe_slot_free_all();
     const int nl_mem = v2_moe_nl_mem();
@@ -5029,6 +4980,8 @@ void tripi_v2_moe_free(void) {
     free(M.sm_mid_f32); free(M.sm_slot_out); free(M.sm_mid_q8k); free(M.sm_mid_q80);
     free(M.sm_xq_h); free(M.sm_xs_h); free(M.sm_xm_h);
     free(M.sm_xq_f); free(M.sm_xs_f); free(M.sm_xm_f);
+    v2_moe_batch_scratch_free(&M.batch_scratch);
+    free(M.tmp_h_buf); free(M.tmp_h2_buf);
     free(M.hdmd_layer_masks);
     for (int i = 0; i < M.hdmd_n_signs; i++) free(M.hdmd_sign_p[i]);
     free(M.hdmd_buf);
@@ -5043,7 +4996,253 @@ void tripi_v2_moe_free(void) {
     free(g_cur_moe_ctx->mid_f32_buf); g_cur_moe_ctx->mid_f32_buf = NULL;
     free(g_cur_moe_ctx->mid_q8k_buf); g_cur_moe_ctx->mid_q8k_buf = NULL;
     free(g_cur_moe_ctx->mid_q80_buf); g_cur_moe_ctx->mid_q80_buf = NULL;
+    g_cur_moe_ctx->mid_cap_ff = 0;
+    g_cur_moe_ctx->mid_q8k_stride = 0;
+    g_cur_moe_ctx->mid_q80_stride = 0;
     memset(&M, 0, sizeof(M));
+}
+
+int tripi_v2_moe_init(const TriPiMoeSpec *spec) {
+    if (!spec || !spec->layers) return -1;
+    if (spec->nl <= 0 || spec->H <= 0 || spec->H > V2_MAX_K || (spec->H & 3) != 0) return -1;
+    if (spec->NE < 0 || spec->NE > 512 || spec->TOPK < 0 || spec->TOPK > 32) return -1;
+    if (spec->NE > 0 && spec->TOPK > spec->NE) return -1;
+    if (spec->NH <= 0 || spec->NKV <= 0 || (spec->NH % spec->NKV) != 0) return -1;
+    if (spec->HD <= 0 || (spec->HD & 7) != 0 || spec->NH > V2_MAX_K / spec->HD) return -1;
+    if (spec->FF < 0 || spec->FF > V2_MAX_K || spec->tmax <= 0 || spec->vocab <= 0) return -1;
+    int has_gdn = 0;
+    for (int l = 0; l < spec->nl; l++) {
+        if (spec->layers[l].ff_exp < 0 || spec->layers[l].ff_exp > V2_MAX_K ||
+            spec->layers[l].shexp_ff < 0 || spec->layers[l].shexp_ff > V2_MAX_K) return -1;
+        if (spec->layers[l].is_conv == 2) has_gdn = 1;
+    }
+    if (has_gdn) {
+        if (spec->gdn_dconv < 2) return -1;
+        if (spec->gdn_nk <= 0 || spec->gdn_nv <= 0 || spec->gdn_dk <= 0 || spec->gdn_dv <= 0) return -1;
+    } else if (spec->gdn_nv > 0 && spec->gdn_dconv < 1) {
+        return -1;
+    }
+    if (spec->num_loops > V2_LOOPRES_MAX_LOOPS) return -1;
+    tripi_v2_moe_free();
+    M.spec = *spec;
+    const int n_loops = (spec->num_loops > 1) ? spec->num_loops : 1;
+    M.nl_mem = spec->nl * n_loops;
+    M.layers = (TriPiMoeLayer *)malloc((size_t)spec->nl * sizeof(TriPiMoeLayer));
+    if (!M.layers) goto fail;
+    memcpy(M.layers, spec->layers, (size_t)spec->nl * sizeof(TriPiMoeLayer));
+    M.spec.layers = M.layers;
+
+    const int nl = spec->nl, nl_mem = M.nl_mem, H = spec->H, NH = spec->NH, NKV = spec->NKV, HD = spec->HD, tmax = spec->tmax;
+    const int rot_dim = (spec->rope_dim > 0) ? spec->rope_dim : HD;
+    if (rot_dim < 2 || (rot_dim & 1) != 0 || rot_dim > HD) goto fail;
+    const int gdn_c = (spec->gdn_nv > 0) ? (2 * spec->gdn_nk * spec->gdn_dk + spec->gdn_nv * spec->gdn_dv) : 0;
+    const int gdn_zdim = (spec->gdn_nv > 0) ? (spec->gdn_nv * spec->gdn_dv) : 0;
+    M.shortconv_k_state = (spec->shortconv_l_cache > 1) ? (spec->shortconv_l_cache - 1) : 2;
+    M.max_pf = 512;
+    M.swa_ring_cap = (spec->swa_window > 0 && tmax > spec->swa_window + M.max_pf)
+                     ? (spec->swa_window + M.max_pf) : 0;
+    int has_cca = 0;
+    for (int l = 0; l < nl; l++) if (M.layers[l].is_conv == 3) { has_cca = 1; break; }
+    if (has_cca) {
+        M.cca_qk_dim = (NH + NKV) * HD;
+        M.cca_v_half = (NKV * HD) / 2;
+        M.cca_state_floats = 2 * M.cca_qk_dim + M.cca_v_half;
+    }
+    M.kv_type = (V2_MOE_NEXT_KV_TYPE == 1 && (HD % 32) == 0) ? 1 : 0;
+    M.kv_window = V2_MOE_NEXT_KV_WIN;
+    M.kv_sinks  = (V2_MOE_NEXT_KV_SINKS > 0 && V2_MOE_NEXT_KV_SINKS < M.kv_window) ? V2_MOE_NEXT_KV_SINKS : 0;
+    V2_MOE_NEXT_KV_TYPE = 0;
+    V2_MOE_NEXT_KV_WIN = 0;
+    V2_MOE_NEXT_KV_SINKS = 0;
+    v2_moe_compute_kv_layout(tmax, M.max_pf, M.kv_window, M.kv_sinks, &M.kv_phys_cap, &M.kv_ring_cap, &M.kv_ring_sinks);
+    M.k_cache     = (uint8_t  **)calloc((size_t)nl_mem, sizeof(uint8_t  *));
+    M.v_cache     = (uint8_t  **)calloc((size_t)nl_mem, sizeof(uint8_t  *));
+    M.conv_state  = (float    **)calloc((size_t)nl_mem, sizeof(float    *));
+    M.gdn_state   = (float    **)calloc((size_t)nl_mem, sizeof(float    *));
+    M.router_bf16 = (uint16_t **)calloc((size_t)nl, sizeof(uint16_t *));
+    if (!M.k_cache || !M.v_cache || !M.conv_state || !M.gdn_state || !M.router_bf16) goto fail;
+    if (has_cca) {
+        M.cca_grp_f16    = (uint16_t **)calloc((size_t)nl, sizeof(uint16_t *));
+        M.zaya_spec_qk   = (float    **)calloc((size_t)nl_mem, sizeof(float *));
+        M.zaya_spec_vdel = (float    **)calloc((size_t)nl_mem, sizeof(float *));
+        if (!M.cca_grp_f16 || !M.zaya_spec_qk || !M.zaya_spec_vdel) goto fail;
+    }
+    const size_t kv_rb = v2_kv_row_bytes(NKV, HD, M.kv_type);
+    int max_dense_ff = spec->FF;
+    const int cca_keep_f32 = (getenv("TRIPI_ZAYA_CCA_F32") && atoi(getenv("TRIPI_ZAYA_CCA_F32")) != 0);
+    for (int l = 0; l < nl; l++) {
+        if (!M.layers[l].is_dense_ffn && M.layers[l].router_w && spec->NE > 0) {
+            const size_t r_rows = (spec->router_type == 1 && spec->router_hidden > 0)
+                                  ? (size_t)spec->router_hidden : (size_t)spec->NE;
+            M.router_bf16[l] = v2_try_pack_exact_bf16(M.layers[l].router_w, r_rows * (size_t)H);
+        }
+        if (M.layers[l].ff_exp > max_dense_ff) max_dense_ff = M.layers[l].ff_exp;
+        if (M.layers[l].shexp_ff > max_dense_ff) max_dense_ff = M.layers[l].shexp_ff;
+        if (has_cca && !cca_keep_f32 && M.layers[l].is_conv == 3 && M.layers[l].cca_conv_grp_w) {
+            const size_t n_grp_el = (size_t)2 * (size_t)(NH + NKV) * (size_t)HD * (size_t)HD;
+            M.cca_grp_f16[l] = (uint16_t *)v2_aligned_alloc(n_grp_el * sizeof(uint16_t));
+            if (M.cca_grp_f16[l]) {
+                v2_f32_to_f16_vec(M.layers[l].cca_conv_grp_w, (__fp16 *)M.cca_grp_f16[l], (int)n_grp_el);
+            }
+        }
+    }
+    if (max_dense_ff < 1) max_dense_ff = 1;
+    M.max_dense_ff = max_dense_ff;
+    for (int l = 0; l < nl_mem; l++) {
+        const int pl = l % nl;
+        if (M.layers[pl].is_conv == 1) {
+            const size_t csz = (size_t)M.shortconv_k_state * (size_t)H * sizeof(float);
+            M.conv_state[l] = (float *)v2_aligned_alloc(csz);
+            if (!M.conv_state[l]) goto fail;
+            memset(M.conv_state[l], 0, csz);
+        } else if (M.layers[pl].is_conv == 2) {
+            const size_t conv_bytes = (size_t)(spec->gdn_dconv - 1) * (size_t)gdn_c * sizeof(float);
+            const size_t gdn_bytes  = (size_t)spec->gdn_nv * (size_t)spec->gdn_dk * (size_t)spec->gdn_dv * sizeof(float);
+            M.conv_state[l] = (float *)v2_aligned_alloc(conv_bytes);
+            M.gdn_state[l]  = (float *)v2_aligned_alloc(gdn_bytes);
+            if (!M.conv_state[l] || !M.gdn_state[l]) goto fail;
+            memset(M.conv_state[l], 0, conv_bytes);
+            memset(M.gdn_state[l], 0, gdn_bytes);
+        } else {
+            if (M.layers[pl].is_conv == 3) {
+                const size_t csz = (size_t)M.cca_state_floats * sizeof(float);
+                M.conv_state[l]     = (float *)v2_aligned_alloc(csz);
+                M.zaya_spec_qk[l]   = (float *)v2_aligned_alloc((size_t)V2_SPEC_MAX_M * (size_t)M.cca_qk_dim * sizeof(float));
+                M.zaya_spec_vdel[l] = (float *)v2_aligned_alloc((size_t)V2_SPEC_MAX_M * (size_t)M.cca_v_half * sizeof(float));
+                if (!M.conv_state[l] || !M.zaya_spec_qk[l] || !M.zaya_spec_vdel[l]) goto fail;
+                memset(M.conv_state[l], 0, csz);
+            }
+            const int cap_l = v2_moe_layer_kv_cap(&M.layers[pl]);
+            if (cap_l <= 0 || (size_t)cap_l > SIZE_MAX / kv_rb) goto fail;
+            const size_t kv_bytes_l = (size_t)cap_l * kv_rb;
+            M.k_cache[l] = (uint8_t *)v2_aligned_alloc(kv_bytes_l);
+            M.v_cache[l] = (uint8_t *)v2_aligned_alloc(kv_bytes_l);
+            if (!M.k_cache[l] || !M.v_cache[l]) goto fail;
+            memset(M.k_cache[l], 0, kv_bytes_l);
+            memset(M.v_cache[l], 0, kv_bytes_l);
+        }
+    }
+    if (has_cca) {
+        M.cca_qk_raw  = (float *)v2_aligned_alloc((size_t)M.max_pf * (size_t)M.cca_qk_dim * sizeof(float));
+        M.cca_dw_out  = (float *)v2_aligned_alloc((size_t)(M.max_pf + 1) * (size_t)M.cca_qk_dim * sizeof(float));
+        M.cca_grp_out = (float *)v2_aligned_alloc((size_t)M.max_pf * (size_t)M.cca_qk_dim * sizeof(float));
+        if (!M.cca_qk_raw || !M.cca_dw_out || !M.cca_grp_out) goto fail;
+    }
+    if (spec->router_type == 1 && spec->router_hidden > 0) {
+        M.zaya_router_state = (float *)v2_aligned_alloc((size_t)M.max_pf * (size_t)spec->router_hidden * sizeof(float));
+        M.zaya_router_tmp1  = (float *)v2_aligned_alloc((size_t)M.max_pf * (size_t)spec->router_hidden * sizeof(float));
+        M.zaya_router_tmp2  = (float *)v2_aligned_alloc((size_t)M.max_pf * (size_t)spec->router_hidden * sizeof(float));
+        if (!M.zaya_router_state || !M.zaya_router_tmp1 || !M.zaya_router_tmp2) goto fail;
+    }
+    M.conv_in    = (float *)v2_aligned_alloc((size_t)M.max_pf * 3u * (size_t)H * sizeof(float));
+    M.conv_mid   = (float *)v2_aligned_alloc((size_t)M.max_pf * (size_t)H * sizeof(float));
+    if (!M.conv_in || !M.conv_mid) goto fail;
+    if (gdn_c > 0) {
+        M.gdn_qkv   = (float *)v2_aligned_alloc((size_t)M.max_pf * (size_t)gdn_c * sizeof(float));
+        M.gdn_z     = (float *)v2_aligned_alloc((size_t)M.max_pf * (size_t)(gdn_zdim > NH * HD ? gdn_zdim : NH * HD) * sizeof(float));
+        M.gdn_alpha = (float *)v2_aligned_alloc((size_t)M.max_pf * (size_t)spec->gdn_nv * sizeof(float));
+        M.gdn_beta  = (float *)v2_aligned_alloc((size_t)M.max_pf * (size_t)spec->gdn_nv * sizeof(float));
+        M.gdn_out   = (float *)v2_aligned_alloc((size_t)M.max_pf * (size_t)gdn_zdim * sizeof(float));
+        if (!M.gdn_qkv || !M.gdn_z || !M.gdn_alpha || !M.gdn_beta || !M.gdn_out) goto fail;
+    }
+    if (spec->attn_q_gated) {
+        if (spec->attn_q_gated == 1) {
+            M.qg_buf = (float *)v2_aligned_alloc((size_t)M.max_pf * 2u * (size_t)NH * (size_t)HD * sizeof(float));
+            if (!M.qg_buf) goto fail;
+        }
+        if (!M.gdn_z) {
+            M.gdn_z = (float *)v2_aligned_alloc((size_t)M.max_pf * (size_t)NH * (size_t)HD * sizeof(float));
+            if (!M.gdn_z) goto fail;
+        }
+    }
+    M.dense_gate = (float *)v2_aligned_alloc((size_t)M.max_pf * (size_t)max_dense_ff * sizeof(float));
+    M.dense_up   = (float *)v2_aligned_alloc((size_t)M.max_pf * (size_t)max_dense_ff * sizeof(float));
+    M.rope_cos   = (float *)v2_aligned_alloc((size_t)tmax * (size_t)(rot_dim / 2) * sizeof(float));
+    M.rope_sin   = (float *)v2_aligned_alloc((size_t)tmax * (size_t)(rot_dim / 2) * sizeof(float));
+    if (!M.dense_gate || !M.dense_up || !M.rope_cos || !M.rope_sin) goto fail;
+    v2_build_rope_table_ex(tmax, rot_dim, spec->rope_theta, spec->rope_freq_factors, M.rope_cos, M.rope_sin);
+    if (spec->swa_window > 0 && spec->rope_theta_swa > 0.0f &&
+        (spec->rope_theta_swa != spec->rope_theta || spec->rope_freq_factors != NULL)) {
+        M.rope_cos_swa = (float *)v2_aligned_alloc((size_t)tmax * (size_t)(rot_dim / 2) * sizeof(float));
+        M.rope_sin_swa = (float *)v2_aligned_alloc((size_t)tmax * (size_t)(rot_dim / 2) * sizeof(float));
+        if (!M.rope_cos_swa || !M.rope_sin_swa) goto fail;
+        v2_build_rope_table_ex(tmax, rot_dim, spec->rope_theta_swa, NULL, M.rope_cos_swa, M.rope_sin_swa);
+    }
+
+    const size_t nb256_h = (size_t)((H + 255) / 256);
+    const size_t nb32_h  = (size_t)((H + 31)  / 32);
+    M.x_buf     = (float *)v2_aligned_alloc((size_t)M.max_pf * (size_t)H * sizeof(float));
+    M.h_buf     = (float *)v2_aligned_alloc((size_t)M.max_pf * (size_t)H * sizeof(float));
+    M.q_buf     = (float *)v2_aligned_alloc((size_t)M.max_pf * (size_t)NH * (size_t)HD * sizeof(float));
+    M.k_buf     = (float *)v2_aligned_alloc((size_t)M.max_pf * (size_t)NKV * (size_t)HD * sizeof(float));
+    M.v_buf     = (float *)v2_aligned_alloc((size_t)M.max_pf * (size_t)NKV * (size_t)HD * sizeof(float));
+    M.attn_buf  = (float *)v2_aligned_alloc((size_t)M.max_pf * (size_t)NH * (size_t)HD * sizeof(float));
+    M.o_buf     = (float *)v2_aligned_alloc((size_t)M.max_pf * (size_t)H * sizeof(float));
+    M.moe_out   = (float *)v2_aligned_alloc((size_t)M.max_pf * (size_t)H * sizeof(float));
+    M.router_in = (float *)v2_aligned_alloc((size_t)M.max_pf * (size_t)H * sizeof(float));
+    const int rlog_cols = (spec->NE > 0) ? (spec->NE + (spec->router_type == 1 ? 1 : 0)) : 1;
+    M.router_logits = (float *)v2_aligned_alloc((size_t)M.max_pf * (size_t)rlog_cols * sizeof(float));
+    M.m_q8k     = (TriPiQ8KBlock *)v2_aligned_alloc((size_t)M.max_pf * nb256_h * sizeof(TriPiQ8KBlock));
+    M.m_q80     = (TriPiQ80Block *)v2_aligned_alloc((size_t)M.max_pf * nb32_h  * sizeof(TriPiQ80Block));
+    M.tmp_h_buf  = (float *)v2_aligned_alloc((size_t)H * sizeof(float));
+    M.tmp_h2_buf = (float *)v2_aligned_alloc((size_t)H * sizeof(float));
+    {
+        const int acc_slots = (spec->TOPK > V2_MAX_THREADS) ? spec->TOPK : V2_MAX_THREADS;
+        M.thr_acc   = (float *)v2_aligned_alloc((size_t)acc_slots * (size_t)H * sizeof(float));
+    }
+    if (!M.x_buf || !M.h_buf || !M.q_buf || !M.k_buf || !M.v_buf || !M.attn_buf ||
+        !M.o_buf || !M.moe_out || !M.router_in || !M.router_logits || !M.m_q8k || !M.m_q80 ||
+        !M.tmp_h_buf || !M.tmp_h2_buf || !M.thr_acc) {
+        goto fail;
+    }
+    if (spec->NE > 0) {
+        int max_exp_ff = 0;
+        for (int l = 0; l < nl; l++) {
+            if (!M.layers[l].is_dense_ffn && M.layers[l].ff_exp > max_exp_ff) max_exp_ff = M.layers[l].ff_exp;
+        }
+        if (max_exp_ff < 256) max_exp_ff = 256;
+        M.sm_max_ff = max_exp_ff;
+        const size_t nb256_f = (size_t)((max_exp_ff + 255) / 256);
+        const size_t nb32_f  = (size_t)((max_exp_ff + 31)  / 32);
+        const size_t top_cap = (size_t)M.max_pf * (size_t)(spec->TOPK > 32 ? spec->TOPK : 32);
+        M.moe_thr_out   = (float   *)v2_aligned_alloc((size_t)V2_MAX_THREADS * (size_t)M.max_pf * (size_t)H * sizeof(float));
+        M.moe_exp_tok   = (int32_t *)v2_aligned_alloc(top_cap * sizeof(int32_t));
+        M.moe_exp_wt    = (float   *)v2_aligned_alloc(top_cap * sizeof(float));
+        M.npu_etok      = (int32_t *)v2_aligned_alloc(top_cap * sizeof(int32_t));
+        M.npu_ek        = (int32_t *)v2_aligned_alloc(top_cap * sizeof(int32_t));
+        M.npu_ewt       = (float   *)v2_aligned_alloc(top_cap * sizeof(float));
+        M.batch_top_ids = (int32_t *)v2_aligned_alloc(top_cap * sizeof(int32_t));
+        M.batch_top_wts = (float   *)v2_aligned_alloc(top_cap * sizeof(float));
+        M.sm_mid_f32    = (float   *)v2_aligned_alloc((size_t)V2_SM_MAX_SLOTS * (size_t)max_exp_ff * sizeof(float));
+        M.sm_slot_out   = (float   *)v2_aligned_alloc((size_t)V2_SM_MAX_SLOTS * (size_t)H * sizeof(float));
+        M.sm_mid_q8k    = (TriPiQ8KBlock *)v2_aligned_alloc((size_t)V2_SM_MAX_SLOTS * nb256_f * sizeof(TriPiQ8KBlock));
+        M.sm_mid_q80    = (TriPiQ80Block *)v2_aligned_alloc((size_t)V2_SM_MAX_SLOTS * nb32_f  * sizeof(TriPiQ80Block));
+        M.sm_xq_h       = (int8_t  *)v2_aligned_alloc((size_t)V2_SM_MAX_PAIRS * 2u * (size_t)H * sizeof(int8_t));
+        M.sm_xs_h       = (float   *)v2_aligned_alloc((size_t)V2_SM_MAX_PAIRS * nb32_h * 4u * sizeof(float));
+        M.sm_xm_h       = (float   *)v2_aligned_alloc((size_t)V2_SM_MAX_PAIRS * nb32_h * 4u * sizeof(float));
+        M.sm_xq_f       = (int8_t  *)v2_aligned_alloc((size_t)V2_SM_MAX_PAIRS * 2u * (size_t)max_exp_ff * sizeof(int8_t));
+        M.sm_xs_f       = (float   *)v2_aligned_alloc((size_t)V2_SM_MAX_PAIRS * nb32_f * 4u * sizeof(float));
+        M.sm_xm_f       = (float   *)v2_aligned_alloc((size_t)V2_SM_MAX_PAIRS * nb32_f * 4u * sizeof(float));
+        if (!M.moe_thr_out || !M.moe_exp_tok || !M.moe_exp_wt || !M.npu_etok || !M.npu_ek || !M.npu_ewt ||
+            !M.batch_top_ids || !M.batch_top_wts || !M.sm_mid_f32 || !M.sm_slot_out ||
+            !M.sm_mid_q8k || !M.sm_mid_q80 || !M.sm_xq_h || !M.sm_xs_h || !M.sm_xm_h ||
+            !M.sm_xq_f || !M.sm_xs_f || !M.sm_xm_f) {
+            goto fail;
+        }
+        M.top_buf_cap = top_cap;
+    }
+    M.active = 1;
+    v2_moe_kv_page_init_from_env();
+    return 0;
+
+fail:
+    v2_moe_free_partial();
+    return -1;
+}
+
+void tripi_v2_moe_free(void) {
+    if (!M.active) return;
+    v2_moe_free_partial();
 }
 
 // ============================================================================
@@ -5406,6 +5605,7 @@ void tripi_v2_moe_set_hadamard(
     if (block_size <= 0) return;
     if (nl > M.spec.nl) nl = M.spec.nl;
     M.hdmd_layer_masks = (uint32_t *)calloc((size_t)M.spec.nl, sizeof(uint32_t));
+    if (!M.hdmd_layer_masks) { M.hdmd_block_size = 0; return; }
     if (layer_masks && nl > 0) memcpy(M.hdmd_layer_masks, layer_masks, (size_t)nl * sizeof(uint32_t));
     int max_k = M.spec.H;
     if (M.spec.NH * M.spec.HD > max_k) max_k = M.spec.NH * M.spec.HD;
@@ -5417,13 +5617,25 @@ void tripi_v2_moe_set_hadamard(
     for (int i = 0; i < n_sign_widths; i++) {
         int w = sign_widths[i];
         if (w <= 0 || !sign_ptrs[i]) continue;
+        float *sp_buf = (float *)v2_aligned_alloc((size_t)w * sizeof(float));
+        if (!sp_buf) goto hdmd_fail;
         M.hdmd_sign_w[M.hdmd_n_signs] = w;
-        M.hdmd_sign_p[M.hdmd_n_signs] = (float *)v2_aligned_alloc((size_t)w * sizeof(float));
-        memcpy(M.hdmd_sign_p[M.hdmd_n_signs], sign_ptrs[i], (size_t)w * sizeof(float));
+        M.hdmd_sign_p[M.hdmd_n_signs] = sp_buf;
+        memcpy(sp_buf, sign_ptrs[i], (size_t)w * sizeof(float));
         if (w > max_k) max_k = w;
         M.hdmd_n_signs++;
     }
     M.hdmd_buf = (float *)v2_aligned_alloc((size_t)M.max_pf * (size_t)max_k * sizeof(float));
+    if (!M.hdmd_buf) goto hdmd_fail;
+    return;
+
+hdmd_fail:
+    free(M.hdmd_layer_masks); M.hdmd_layer_masks = NULL;
+    for (int i = 0; i < M.hdmd_n_signs; i++) { free(M.hdmd_sign_p[i]); M.hdmd_sign_p[i] = NULL; }
+    M.hdmd_n_signs = 0;
+    free(M.hdmd_buf); M.hdmd_buf = NULL;
+    M.hdmd_block_size = 0;
+    M.hdmd_global_mask = 0;
 }
 
 // ============================================================================
@@ -6311,9 +6523,11 @@ typedef struct {
     const float         *top_wts;
     int                  n_exp;
     int                  phase; // 0 = gate+up+act, 1 = down
-    TriPiQ8KBlock       *mid_q8k; // [n_exp, 16]
-    TriPiQ80Block       *mid_q80; // [n_exp, 128]
+    TriPiQ8KBlock       *mid_q8k; // [n_exp, mid_q8k_stride]
+    TriPiQ80Block       *mid_q80; // [n_exp, mid_q80_stride]
     float               *mid_f32; // [n_exp, FF]
+    int                  mid_q8k_stride;
+    int                  mid_q80_stride;
     _Atomic int          next_job;
 } V2MoeM1Ctx;
 
@@ -6445,8 +6659,8 @@ static void v2_moe_m1_task(int tid, int nt, void *p) {
                 }
             }
             if (can_fuse && r1 > r0) {
-                if (down_q80) tripi_quant_row_q8_0(mid + r0, r1 - r0, c->mid_q80 + (size_t)k * 128 + r0 / 32);
-                else          tripi_quant_row_q8_k(mid + r0, r1 - r0, c->mid_q8k + (size_t)k * 16  + r0 / 256);
+                if (down_q80) tripi_quant_row_q8_0(mid + r0, r1 - r0, c->mid_q80 + (size_t)k * c->mid_q80_stride + r0 / 32);
+                else          tripi_quant_row_q8_k(mid + r0, r1 - r0, c->mid_q8k + (size_t)k * c->mid_q8k_stride + r0 / 256);
             }
         }
     } else {
@@ -6470,8 +6684,8 @@ static void v2_moe_m1_task(int tid, int nt, void *p) {
                 continue;
             }
             const uint8_t *wd = L->wdown_exps + (size_t)e * L->down_stride;
-            const TriPiQ8KBlock *mq = c->mid_q8k + (size_t)k * 16;
-            const TriPiQ80Block *mq0 = c->mid_q80 + (size_t)k * 128;
+            const TriPiQ8KBlock *mq = c->mid_q8k + (size_t)k * c->mid_q8k_stride;
+            const TriPiQ80Block *mq0 = c->mid_q80 + (size_t)k * c->mid_q80_stride;
             for (int r = r0; r < r1; r += 4) {
                 float d4[4];
                 if (L->tdown == TRIPI_GGML_Q4_K) {
@@ -6707,32 +6921,38 @@ static void v2_moe_batch_task(int tid, int nt, void *p) {
     const int dn_packed_q8 = (L->wdown_pf_exps && L->tdown_pf == TRIPI_FMT_Q8_I8MM4);
     const int dn_packed_q4 = (L->wdown_pf_exps && L->tdown_pf == TRIPI_FMT_Q4_G32);
     const int gu_usmmla = (!gu_packed && (L->tgate == TRIPI_GGML_Q4_K || L->tgate == TRIPI_GGML_Q5_K) &&
-                           (L->tup == TRIPI_GGML_Q4_K || L->tup == TRIPI_GGML_Q5_K) && (FF & 1) == 0 && H <= 4096);
-    const int dn_usmmla = (!dn_packed_q8 && !dn_packed_q4 && (L->tdown == TRIPI_GGML_Q4_K || L->tdown == TRIPI_GGML_Q5_K) && (H & 1) == 0 && FF <= 4096);
+                           (L->tup == TRIPI_GGML_Q4_K || L->tup == TRIPI_GGML_Q5_K) && (FF & 1) == 0);
+    const int dn_usmmla = (!dn_packed_q8 && !dn_packed_q4 && (L->tdown == TRIPI_GGML_Q4_K || L->tdown == TRIPI_GGML_Q5_K) && (H & 1) == 0);
     const int gu_need_q80 = (!gu_packed && !gu_usmmla && (L->tgate == TRIPI_GGML_IQ4_NL || L->tup == TRIPI_GGML_IQ4_NL));
     const int dn_need_q80 = (!dn_packed_q8 && !dn_packed_q4 && !dn_usmmla && L->tdown == TRIPI_GGML_IQ4_NL);
-    const int gu_iq_smmla = (!gu_packed && !gu_usmmla && v2_fmt_uses_iq_smmla(L->tgate, H) && v2_fmt_uses_iq_smmla(L->tup, H) && (FF & 1) == 0 && H <= 4096);
-    const int dn_iq_smmla = (!dn_packed_q8 && !dn_packed_q4 && !dn_usmmla && v2_fmt_uses_iq_smmla(L->tdown, FF) && (H & 1) == 0 && FF <= 4096);
-    const int gu_iq4nl_m16 = (!gu_packed && !gu_usmmla && !gu_iq_smmla && L->tgate == TRIPI_GGML_IQ4_NL && L->tup == TRIPI_GGML_IQ4_NL && (FF & 1) == 0 && H <= 4096);
-    const int dn_iq4nl_m16 = (!dn_packed_q8 && !dn_packed_q4 && !dn_usmmla && !dn_iq_smmla && L->tdown == TRIPI_GGML_IQ4_NL && (H & 1) == 0 && FF <= 4096);
+    const int gu_iq_smmla = (!gu_packed && !gu_usmmla && v2_fmt_uses_iq_smmla(L->tgate, H) && v2_fmt_uses_iq_smmla(L->tup, H) && (FF & 1) == 0);
+    const int dn_iq_smmla = (!dn_packed_q8 && !dn_packed_q4 && !dn_usmmla && v2_fmt_uses_iq_smmla(L->tdown, FF) && (H & 1) == 0);
+    const int gu_iq4nl_m16 = (!gu_packed && !gu_usmmla && !gu_iq_smmla && L->tgate == TRIPI_GGML_IQ4_NL && L->tup == TRIPI_GGML_IQ4_NL && (FF & 1) == 0);
+    const int dn_iq4nl_m16 = (!dn_packed_q8 && !dn_packed_q4 && !dn_usmmla && !dn_iq_smmla && L->tdown == TRIPI_GGML_IQ4_NL && (H & 1) == 0);
     const int step_m = (dn_packed_q4) ? 4 :
                        (((gu_iq_smmla || gu_usmmla || gu_iq4nl_m16) && (dn_iq_smmla || dn_usmmla || dn_iq4nl_m16)) ? 16 : 8);
 
-    TriPiQ8KBlock x8[16][V2_MAX_K / 256];
-    TriPiQ8KBlock m8[16][16];
-    TriPiQ80Block x80[16][4096 / 32];
-    TriPiQ80Block m80[16][128];
-    float x_f32_16[16 * 4096] __attribute__((aligned(64)));
-    int8_t  xq_h[8 * (4096 / 32) * 64] __attribute__((aligned(64)));
-    float   xs_h[8 * (4096 / 32) * 4]  __attribute__((aligned(64)));
-    float   xm_h[8 * (4096 / 32) * 4]  __attribute__((aligned(64)));
-    int8_t  xq_f[8 * (4096 / 32) * 64] __attribute__((aligned(64)));
-    float   xs_f[8 * (4096 / 32) * 4]  __attribute__((aligned(64)));
-    float   xm_f[8 * (4096 / 32) * 4]  __attribute__((aligned(64)));
-    float gate_b[16 * 4096] __attribute__((aligned(64)));
-    float up_b[16 * 4096]   __attribute__((aligned(64)));
-    float mid8[16][4096]    __attribute__((aligned(64)));
-    float dn_b[8 * 4096]   __attribute__((aligned(64)));
+    const V2MoeBatchScratch *bs = &M.batch_scratch;
+    uint8_t *tbase = (uint8_t *)bs->slab + (size_t)tid * bs->per_thr_bytes;
+    const int x8_stride  = bs->x8_stride;
+    const int m8_stride  = bs->m8_stride;
+    const int x80_stride = bs->x80_stride;
+    const int m80_stride = bs->m80_stride;
+    TriPiQ8KBlock *x8       = (TriPiQ8KBlock *)(tbase + bs->off_x8);
+    TriPiQ8KBlock *m8       = (TriPiQ8KBlock *)(tbase + bs->off_m8);
+    TriPiQ80Block *x80      = (TriPiQ80Block *)(tbase + bs->off_x80);
+    TriPiQ80Block *m80      = (TriPiQ80Block *)(tbase + bs->off_m80);
+    float         *x_f32_16 = (float         *)(tbase + bs->off_x_f32);
+    int8_t        *xq_h     = (int8_t        *)(tbase + bs->off_xq_h);
+    float         *xs_h     = (float         *)(tbase + bs->off_xs_h);
+    float         *xm_h     = (float         *)(tbase + bs->off_xm_h);
+    int8_t        *xq_f     = (int8_t        *)(tbase + bs->off_xq_f);
+    float         *xs_f     = (float         *)(tbase + bs->off_xs_f);
+    float         *xm_f     = (float         *)(tbase + bs->off_xm_f);
+    float         *gate_b   = (float         *)(tbase + bs->off_gate_b);
+    float         *up_b     = (float         *)(tbase + bs->off_up_b);
+    float         *mid8     = (float         *)(tbase + bs->off_mid8);
+    float         *dn_b     = (float         *)(tbase + bs->off_dn_b);
 
     int local_step = 0;
     while (1) {
@@ -6770,8 +6990,8 @@ static void v2_moe_batch_task(int tid, int nt, void *p) {
                 wts[t]  = c->exp_wt[idx + t];
                 if (gu_packed || gu_usmmla) memcpy(x_f32_16 + (size_t)t * H, c->m_in_f32 + (size_t)toks[t] * H, (size_t)H * sizeof(float));
                 else {
-                    memcpy(x8[t], M.m_q8k + (size_t)toks[t] * nb_H, (size_t)nb_H * sizeof(TriPiQ8KBlock));
-                    if (gu_need_q80) tripi_quant_row_q8_0(c->m_in_f32 + (size_t)toks[t] * H, H, x80[t]);
+                    memcpy(x8 + (size_t)t * x8_stride, M.m_q8k + (size_t)toks[t] * nb_H, (size_t)nb_H * sizeof(TriPiQ8KBlock));
+                    if (gu_need_q80) tripi_quant_row_q8_0(c->m_in_f32 + (size_t)toks[t] * H, H, x80 + (size_t)t * x80_stride);
                 }
             }
             if (gu_packed) {
@@ -6789,7 +7009,7 @@ static void v2_moe_batch_task(int tid, int nt, void *p) {
                 for (int t = 0; t < mc; t++) {
                     const float *gt = gate_b + (size_t)t * FF;
                     const float *ut = up_b   + (size_t)t * FF;
-                    float *mt = mid8[t];
+                    float *mt = mid8 + (size_t)t * FF;
                     if (M.spec.act_type == 1) {
                         for (int r = 0; r < FF; r += 4) vst1q_f32(mt + r, vmulq_f32(vmaxq_f32(vld1q_f32(gt + r), zero), vld1q_f32(ut + r)));
                     } else {
@@ -6813,7 +7033,7 @@ static void v2_moe_batch_task(int tid, int nt, void *p) {
                 const float32x4_t one = vdupq_n_f32(1.0f), zero = vdupq_n_f32(0.0f);
                 for (int t = 0; t < mc; t++) {
                     const float *gt = gate_b + (size_t)t * FF, *ut = up_b + (size_t)t * FF;
-                    float *mt = mid8[t];
+                    float *mt = mid8 + (size_t)t * FF;
                     if (M.spec.act_type == 1) {
                         for (int r = 0; r < FF; r += 4) vst1q_f32(mt + r, vmulq_f32(vmaxq_f32(vld1q_f32(gt + r), zero), vld1q_f32(ut + r)));
                     } else {
@@ -6825,11 +7045,11 @@ static void v2_moe_batch_task(int tid, int nt, void *p) {
                 }
             } else if (mc == 1 && (FF & 3) == 0) {
                 const float32x4_t one = vdupq_n_f32(1.0f), zero = vdupq_n_f32(0.0f);
-                float *mt = mid8[0];
+                float *mt = mid8;
                 for (int r = 0; r < FF; r += 4) {
                     float g4[4], u4[4];
-                    v2_moe_dot_4rows_dispatch(wg + (size_t)r * rb_g, L->tgate, rb_g, H, x8[0], x80[0], g4);
-                    v2_moe_dot_4rows_dispatch(wu + (size_t)r * rb_u, L->tup,   rb_u, H, x8[0], x80[0], u4);
+                    v2_moe_dot_4rows_dispatch(wg + (size_t)r * rb_g, L->tgate, rb_g, H, x8, x80, g4);
+                    v2_moe_dot_4rows_dispatch(wu + (size_t)r * rb_u, L->tup,   rb_u, H, x8, x80, u4);
                     float32x4_t vg = vld1q_f32(g4), vu = vld1q_f32(u4);
                     if (M.spec.act_type == 1) {
                         vst1q_f32(mt + r, vmulq_f32(vmaxq_f32(vg, zero), vu));
@@ -6838,7 +7058,7 @@ static void v2_moe_batch_task(int tid, int nt, void *p) {
                     }
                 }
             } else if (mc > 1 && gu_iq_smmla) {
-                tripi_pack_q8k_smmla_m16(x8[0], V2_MAX_K / 256, nb_H, mc, xq_h, xs_h);
+                tripi_pack_q8k_smmla_m16(x8, x8_stride, nb_H, mc, xq_h, xs_h);
                 if (L->tgate == TRIPI_FMT_Q3K_FAST && L->tup == TRIPI_FMT_Q3K_FAST && (FF & 3) == 0) {
                     for (int r = 0; r < FF; r += 4) {
                         float g0[16], g1[16], g2[16], g3[16], u0[16], u1[16], u2[16], u3[16];
@@ -6864,7 +7084,7 @@ static void v2_moe_batch_task(int tid, int nt, void *p) {
                 const float32x4_t one = vdupq_n_f32(1.0f), zero = vdupq_n_f32(0.0f);
                 for (int t = 0; t < mc; t++) {
                     const float *gt = gate_b + (size_t)t * FF, *ut = up_b + (size_t)t * FF;
-                    float *mt = mid8[t];
+                    float *mt = mid8 + (size_t)t * FF;
                     if (M.spec.act_type == 1) {
                         for (int r = 0; r < FF; r += 4) vst1q_f32(mt + r, vmulq_f32(vmaxq_f32(vld1q_f32(gt + r), zero), vld1q_f32(ut + r)));
                     } else {
@@ -6875,7 +7095,7 @@ static void v2_moe_batch_task(int tid, int nt, void *p) {
                     }
                 }
             } else if (mc > 1 && gu_iq4nl_m16) {
-                tripi_pack_q80_smmla_m8(x80[0], 4096 / 32, nb32_H, mc, xq_h, xs_h);
+                tripi_pack_q80_smmla_m8(x80, x80_stride, nb32_H, mc, xq_h, xs_h);
                 for (int r = 0; r < FF; r += 2) {
                     float g0[16], g1[16], u0[16], u1[16];
                     tripi_iq4nl_smmla_2rows_m16(wg + (size_t)r * rb_g, wg + (size_t)(r + 1) * rb_g, nb32_H, mc, xq_h, xs_h, g0, g1);
@@ -6888,7 +7108,7 @@ static void v2_moe_batch_task(int tid, int nt, void *p) {
                 const float32x4_t one = vdupq_n_f32(1.0f), zero = vdupq_n_f32(0.0f);
                 for (int t = 0; t < mc; t++) {
                     const float *gt = gate_b + (size_t)t * FF, *ut = up_b + (size_t)t * FF;
-                    float *mt = mid8[t];
+                    float *mt = mid8 + (size_t)t * FF;
                     if (M.spec.act_type == 1) {
                         for (int r = 0; r < FF; r += 4) vst1q_f32(mt + r, vmulq_f32(vmaxq_f32(vld1q_f32(gt + r), zero), vld1q_f32(ut + r)));
                     } else {
@@ -6901,30 +7121,30 @@ static void v2_moe_batch_task(int tid, int nt, void *p) {
             } else {
                 for (int r = 0; r < FF; r++) {
                     float g8[8], u8[8];
-                    if (L->tgate == TRIPI_GGML_Q4_K)        tripi_gemm_q4k_m8(wg + (size_t)r * rb_g, x8[0], V2_MAX_K / 256, nb_H, mc, g8);
-                    else if (L->tgate == TRIPI_GGML_Q5_K)   tripi_gemm_q5k_m8(wg + (size_t)r * rb_g, x8[0], V2_MAX_K / 256, nb_H, mc, g8);
-                    else if (L->tgate == TRIPI_GGML_Q6_K)   tripi_gemm_q6k_m8(wg + (size_t)r * rb_g, x8[0], V2_MAX_K / 256, nb_H, mc, g8);
-                    else if (L->tgate == TRIPI_GGML_IQ2_XXS) tripi_gemm_iq2xxs_m8(wg + (size_t)r * rb_g, x8[0], V2_MAX_K / 256, nb_H, mc, g8);
-                    else if (L->tgate == TRIPI_GGML_IQ3_XXS) tripi_gemm_iq3xxs_m8(wg + (size_t)r * rb_g, x8[0], V2_MAX_K / 256, nb_H, mc, g8);
-                    else if (L->tgate == TRIPI_GGML_IQ3_S)  tripi_gemm_iq3s_m8(wg + (size_t)r * rb_g, x8[0], V2_MAX_K / 256, nb_H, mc, g8);
-                    else if (L->tgate == TRIPI_GGML_IQ2_S)  tripi_gemm_iq2s_m8(wg + (size_t)r * rb_g, x8[0], V2_MAX_K / 256, nb_H, mc, g8);
-                    else if (L->tgate == TRIPI_GGML_IQ2_XS) tripi_gemm_iq2xs_m8(wg + (size_t)r * rb_g, x8[0], V2_MAX_K / 256, nb_H, mc, g8);
-                    else if (L->tgate == TRIPI_GGML_IQ1_M)  tripi_gemm_iq1m_m8(wg + (size_t)r * rb_g, x8[0], V2_MAX_K / 256, nb_H, mc, g8);
-                    else if (L->tgate == TRIPI_GGML_IQ4_XS) tripi_gemm_iq4xs_m8(wg + (size_t)r * rb_g, x8[0], V2_MAX_K / 256, nb_H, mc, g8);
-                    else if (L->tgate == TRIPI_GGML_IQ4_NL) tripi_gemm_iq4nl_m8(wg + (size_t)r * rb_g, x80[0], 4096 / 32, nb32_H, mc, g8);
-                    else                                    tripi_gemm_q3k_m8(wg + (size_t)r * rb_g, x8[0], V2_MAX_K / 256, nb_H, mc, g8);
-                    if (L->tup == TRIPI_GGML_Q4_K)          tripi_gemm_q4k_m8(wu + (size_t)r * rb_u, x8[0], V2_MAX_K / 256, nb_H, mc, u8);
-                    else if (L->tup == TRIPI_GGML_Q5_K)     tripi_gemm_q5k_m8(wu + (size_t)r * rb_u, x8[0], V2_MAX_K / 256, nb_H, mc, u8);
-                    else if (L->tup == TRIPI_GGML_Q6_K)     tripi_gemm_q6k_m8(wu + (size_t)r * rb_u, x8[0], V2_MAX_K / 256, nb_H, mc, u8);
-                    else if (L->tup == TRIPI_GGML_IQ2_XXS)  tripi_gemm_iq2xxs_m8(wu + (size_t)r * rb_u, x8[0], V2_MAX_K / 256, nb_H, mc, u8);
-                    else if (L->tup == TRIPI_GGML_IQ3_XXS)  tripi_gemm_iq3xxs_m8(wu + (size_t)r * rb_u, x8[0], V2_MAX_K / 256, nb_H, mc, u8);
-                    else if (L->tup == TRIPI_GGML_IQ3_S)    tripi_gemm_iq3s_m8(wu + (size_t)r * rb_u, x8[0], V2_MAX_K / 256, nb_H, mc, u8);
-                    else if (L->tup == TRIPI_GGML_IQ2_S)    tripi_gemm_iq2s_m8(wu + (size_t)r * rb_u, x8[0], V2_MAX_K / 256, nb_H, mc, u8);
-                    else if (L->tup == TRIPI_GGML_IQ2_XS)   tripi_gemm_iq2xs_m8(wu + (size_t)r * rb_u, x8[0], V2_MAX_K / 256, nb_H, mc, u8);
-                    else if (L->tup == TRIPI_GGML_IQ1_M)    tripi_gemm_iq1m_m8(wu + (size_t)r * rb_u, x8[0], V2_MAX_K / 256, nb_H, mc, u8);
-                    else if (L->tup == TRIPI_GGML_IQ4_XS)   tripi_gemm_iq4xs_m8(wu + (size_t)r * rb_u, x8[0], V2_MAX_K / 256, nb_H, mc, u8);
-                    else if (L->tup == TRIPI_GGML_IQ4_NL)   tripi_gemm_iq4nl_m8(wu + (size_t)r * rb_u, x80[0], 4096 / 32, nb32_H, mc, u8);
-                    else                                    tripi_gemm_q3k_m8(wu + (size_t)r * rb_u, x8[0], V2_MAX_K / 256, nb_H, mc, u8);
+                    if (L->tgate == TRIPI_GGML_Q4_K)        tripi_gemm_q4k_m8(wg + (size_t)r * rb_g, x8, x8_stride, nb_H, mc, g8);
+                    else if (L->tgate == TRIPI_GGML_Q5_K)   tripi_gemm_q5k_m8(wg + (size_t)r * rb_g, x8, x8_stride, nb_H, mc, g8);
+                    else if (L->tgate == TRIPI_GGML_Q6_K)   tripi_gemm_q6k_m8(wg + (size_t)r * rb_g, x8, x8_stride, nb_H, mc, g8);
+                    else if (L->tgate == TRIPI_GGML_IQ2_XXS) tripi_gemm_iq2xxs_m8(wg + (size_t)r * rb_g, x8, x8_stride, nb_H, mc, g8);
+                    else if (L->tgate == TRIPI_GGML_IQ3_XXS) tripi_gemm_iq3xxs_m8(wg + (size_t)r * rb_g, x8, x8_stride, nb_H, mc, g8);
+                    else if (L->tgate == TRIPI_GGML_IQ3_S)  tripi_gemm_iq3s_m8(wg + (size_t)r * rb_g, x8, x8_stride, nb_H, mc, g8);
+                    else if (L->tgate == TRIPI_GGML_IQ2_S)  tripi_gemm_iq2s_m8(wg + (size_t)r * rb_g, x8, x8_stride, nb_H, mc, g8);
+                    else if (L->tgate == TRIPI_GGML_IQ2_XS) tripi_gemm_iq2xs_m8(wg + (size_t)r * rb_g, x8, x8_stride, nb_H, mc, g8);
+                    else if (L->tgate == TRIPI_GGML_IQ1_M)  tripi_gemm_iq1m_m8(wg + (size_t)r * rb_g, x8, x8_stride, nb_H, mc, g8);
+                    else if (L->tgate == TRIPI_GGML_IQ4_XS) tripi_gemm_iq4xs_m8(wg + (size_t)r * rb_g, x8, x8_stride, nb_H, mc, g8);
+                    else if (L->tgate == TRIPI_GGML_IQ4_NL) tripi_gemm_iq4nl_m8(wg + (size_t)r * rb_g, x80, x80_stride, nb32_H, mc, g8);
+                    else                                    tripi_gemm_q3k_m8(wg + (size_t)r * rb_g, x8, x8_stride, nb_H, mc, g8);
+                    if (L->tup == TRIPI_GGML_Q4_K)          tripi_gemm_q4k_m8(wu + (size_t)r * rb_u, x8, x8_stride, nb_H, mc, u8);
+                    else if (L->tup == TRIPI_GGML_Q5_K)     tripi_gemm_q5k_m8(wu + (size_t)r * rb_u, x8, x8_stride, nb_H, mc, u8);
+                    else if (L->tup == TRIPI_GGML_Q6_K)     tripi_gemm_q6k_m8(wu + (size_t)r * rb_u, x8, x8_stride, nb_H, mc, u8);
+                    else if (L->tup == TRIPI_GGML_IQ2_XXS)  tripi_gemm_iq2xxs_m8(wu + (size_t)r * rb_u, x8, x8_stride, nb_H, mc, u8);
+                    else if (L->tup == TRIPI_GGML_IQ3_XXS)  tripi_gemm_iq3xxs_m8(wu + (size_t)r * rb_u, x8, x8_stride, nb_H, mc, u8);
+                    else if (L->tup == TRIPI_GGML_IQ3_S)    tripi_gemm_iq3s_m8(wu + (size_t)r * rb_u, x8, x8_stride, nb_H, mc, u8);
+                    else if (L->tup == TRIPI_GGML_IQ2_S)    tripi_gemm_iq2s_m8(wu + (size_t)r * rb_u, x8, x8_stride, nb_H, mc, u8);
+                    else if (L->tup == TRIPI_GGML_IQ2_XS)   tripi_gemm_iq2xs_m8(wu + (size_t)r * rb_u, x8, x8_stride, nb_H, mc, u8);
+                    else if (L->tup == TRIPI_GGML_IQ1_M)    tripi_gemm_iq1m_m8(wu + (size_t)r * rb_u, x8, x8_stride, nb_H, mc, u8);
+                    else if (L->tup == TRIPI_GGML_IQ4_XS)   tripi_gemm_iq4xs_m8(wu + (size_t)r * rb_u, x8, x8_stride, nb_H, mc, u8);
+                    else if (L->tup == TRIPI_GGML_IQ4_NL)   tripi_gemm_iq4nl_m8(wu + (size_t)r * rb_u, x80, x80_stride, nb32_H, mc, u8);
+                    else                                    tripi_gemm_q3k_m8(wu + (size_t)r * rb_u, x8, x8_stride, nb_H, mc, u8);
                     for (int t = 0; t < mc; t++) {
                         gate_b[(size_t)t * FF + r] = g8[t];
                         up_b[(size_t)t * FF + r]   = u8[t];
@@ -6933,7 +7153,7 @@ static void v2_moe_batch_task(int tid, int nt, void *p) {
                 const float32x4_t one = vdupq_n_f32(1.0f), zero = vdupq_n_f32(0.0f);
                 for (int t = 0; t < mc; t++) {
                     const float *gt = gate_b + (size_t)t * FF, *ut = up_b + (size_t)t * FF;
-                    float *mt = mid8[t];
+                    float *mt = mid8 + (size_t)t * FF;
                     if (M.spec.act_type == 1) {
                         for (int r = 0; r < FF; r += 4) vst1q_f32(mt + r, vmulq_f32(vmaxq_f32(vld1q_f32(gt + r), zero), vld1q_f32(ut + r)));
                     } else {
@@ -6945,9 +7165,7 @@ static void v2_moe_batch_task(int tid, int nt, void *p) {
                 }
             }
             if (dn_packed_q8 || dn_packed_q4) {
-                float mid_flat[8 * 4096] __attribute__((aligned(64)));
-                for (int t = 0; t < mc; t++) memcpy(mid_flat + (size_t)t * FF, mid8[t], (size_t)FF * sizeof(float));
-                v2_quant_q4k_usmmla_acts(mid_flat, mc, FF, xq_f, xs_f, xm_f);
+                v2_quant_q4k_usmmla_acts(mid8, mc, FF, xq_f, xs_f, xm_f);
                 if (dn_packed_q8) v2_gemm_q8i8mm4_local_m8(wd_pf, H, FF, mc, xq_f, xs_f, dn_b, H);
                 else              v2_gemm_q4g32_local_m4(wd_pf, H, FF, mc, xq_f, xs_f, xm_f, dn_b, H);
                 for (int t = 0; t < mc; t++) {
@@ -6957,9 +7175,7 @@ static void v2_moe_batch_task(int tid, int nt, void *p) {
                     for (int r = 0; r < H; r += 4) vst1q_f32(dst + r, vfmaq_f32(vld1q_f32(dst + r), vld1q_f32(src + r), vw));
                 }
             } else if (dn_usmmla) {
-                float mid_flat[16 * 4096] __attribute__((aligned(64)));
-                for (int t = 0; t < mc; t++) memcpy(mid_flat + (size_t)t * FF, mid8[t], (size_t)FF * sizeof(float));
-                v2_quant_q4k_usmmla_acts(mid_flat, mc, FF, xq_f, xs_f, xm_f);
+                v2_quant_q4k_usmmla_acts(mid8, mc, FF, xq_f, xs_f, xm_f);
                 for (int r = 0; r < H; r += 2) {
                     float d0[16], d1[16];
                     v2_usmmla_2rows_dispatch_m16(wd + (size_t)r * rb_d, wd + (size_t)(r + 1) * rb_d, L->tdown, FF, mc, xq_f, xs_f, xm_f, d0, d1);
@@ -6969,18 +7185,18 @@ static void v2_moe_batch_task(int tid, int nt, void *p) {
                     }
                 }
             } else if (mc == 1 && (H & 3) == 0) {
-                if (dn_need_q80) tripi_quant_row_q8_0(mid8[0], FF, m80[0]);
-                else             tripi_quant_row_q8_k(mid8[0], FF, m8[0]);
+                if (dn_need_q80) tripi_quant_row_q8_0(mid8, FF, m80);
+                else             tripi_quant_row_q8_k(mid8, FF, m8);
                 float *dst = my_out + (size_t)toks[0] * H;
                 float32x4_t vw = vdupq_n_f32(wts[0]);
                 for (int r = 0; r < H; r += 4) {
                     float d4[4];
-                    v2_moe_dot_4rows_dispatch(wd + (size_t)r * rb_d, L->tdown, rb_d, FF, m8[0], m80[0], d4);
+                    v2_moe_dot_4rows_dispatch(wd + (size_t)r * rb_d, L->tdown, rb_d, FF, m8, m80, d4);
                     vst1q_f32(dst + r, vfmaq_f32(vld1q_f32(dst + r), vld1q_f32(d4), vw));
                 }
             } else if (mc > 1 && dn_iq_smmla) {
-                for (int t = 0; t < mc; t++) tripi_quant_row_q8_k(mid8[t], FF, m8[t]);
-                tripi_pack_q8k_smmla_m16(m8[0], 16, nb_FF, mc, xq_f, xs_f);
+                for (int t = 0; t < mc; t++) tripi_quant_row_q8_k(mid8 + (size_t)t * FF, FF, m8 + (size_t)t * m8_stride);
+                tripi_pack_q8k_smmla_m16(m8, m8_stride, nb_FF, mc, xq_f, xs_f);
                 if (L->tdown == TRIPI_FMT_Q3K_FAST && (H & 3) == 0) {
                     for (int r = 0; r < H; r += 4) {
                         float d0[16], d1[16], d2[16], d3[16];
@@ -7002,8 +7218,8 @@ static void v2_moe_batch_task(int tid, int nt, void *p) {
                     }
                 }
             } else if (mc > 1 && dn_iq4nl_m16) {
-                for (int t = 0; t < mc; t++) tripi_quant_row_q8_0(mid8[t], FF, m80[t]);
-                tripi_pack_q80_smmla_m8(m80[0], 128, nb32_FF, mc, xq_f, xs_f);
+                for (int t = 0; t < mc; t++) tripi_quant_row_q8_0(mid8 + (size_t)t * FF, FF, m80 + (size_t)t * m80_stride);
+                tripi_pack_q80_smmla_m8(m80, m80_stride, nb32_FF, mc, xq_f, xs_f);
                 for (int r = 0; r < H; r += 2) {
                     float d0[16], d1[16];
                     tripi_iq4nl_smmla_2rows_m16(wd + (size_t)r * rb_d, wd + (size_t)(r + 1) * rb_d, nb32_FF, mc, xq_f, xs_f, d0, d1);
@@ -7014,23 +7230,23 @@ static void v2_moe_batch_task(int tid, int nt, void *p) {
                 }
             } else {
                 if (dn_need_q80) {
-                    for (int t = 0; t < mc; t++) tripi_quant_row_q8_0(mid8[t], FF, m80[t]);
+                    for (int t = 0; t < mc; t++) tripi_quant_row_q8_0(mid8 + (size_t)t * FF, FF, m80 + (size_t)t * m80_stride);
                 } else {
-                    for (int t = 0; t < mc; t++) tripi_quant_row_q8_k(mid8[t], FF, m8[t]);
+                    for (int t = 0; t < mc; t++) tripi_quant_row_q8_k(mid8 + (size_t)t * FF, FF, m8  + (size_t)t * m8_stride);
                 }
                 for (int r = 0; r < H; r++) {
                     float d8[8];
-                    if (L->tdown == TRIPI_GGML_Q5_K)         tripi_gemm_q5k_m8(wd + (size_t)r * rb_d, m8[0], 16, nb_FF, mc, d8);
-                    else if (L->tdown == TRIPI_GGML_Q6_K)    tripi_gemm_q6k_m8(wd + (size_t)r * rb_d, m8[0], 16, nb_FF, mc, d8);
-                    else if (L->tdown == TRIPI_GGML_IQ2_XXS) tripi_gemm_iq2xxs_m8(wd + (size_t)r * rb_d, m8[0], 16, nb_FF, mc, d8);
-                    else if (L->tdown == TRIPI_GGML_IQ3_XXS) tripi_gemm_iq3xxs_m8(wd + (size_t)r * rb_d, m8[0], 16, nb_FF, mc, d8);
-                    else if (L->tdown == TRIPI_GGML_IQ3_S)   tripi_gemm_iq3s_m8(wd + (size_t)r * rb_d, m8[0], 16, nb_FF, mc, d8);
-                    else if (L->tdown == TRIPI_GGML_IQ2_S)   tripi_gemm_iq2s_m8(wd + (size_t)r * rb_d, m8[0], 16, nb_FF, mc, d8);
-                    else if (L->tdown == TRIPI_GGML_IQ2_XS)  tripi_gemm_iq2xs_m8(wd + (size_t)r * rb_d, m8[0], 16, nb_FF, mc, d8);
-                    else if (L->tdown == TRIPI_GGML_IQ1_M)   tripi_gemm_iq1m_m8(wd + (size_t)r * rb_d, m8[0], 16, nb_FF, mc, d8);
-                    else if (L->tdown == TRIPI_GGML_IQ4_XS)  tripi_gemm_iq4xs_m8(wd + (size_t)r * rb_d, m8[0], 16, nb_FF, mc, d8);
-                    else if (L->tdown == TRIPI_GGML_IQ4_NL)  tripi_gemm_iq4nl_m8(wd + (size_t)r * rb_d, m80[0], 128, nb32_FF, mc, d8);
-                    else                                     tripi_gemm_q3k_m8(wd + (size_t)r * rb_d, m8[0], 16, nb_FF, mc, d8);
+                    if (L->tdown == TRIPI_GGML_Q5_K)         tripi_gemm_q5k_m8(wd + (size_t)r * rb_d, m8, m8_stride, nb_FF, mc, d8);
+                    else if (L->tdown == TRIPI_GGML_Q6_K)    tripi_gemm_q6k_m8(wd + (size_t)r * rb_d, m8, m8_stride, nb_FF, mc, d8);
+                    else if (L->tdown == TRIPI_GGML_IQ2_XXS) tripi_gemm_iq2xxs_m8(wd + (size_t)r * rb_d, m8, m8_stride, nb_FF, mc, d8);
+                    else if (L->tdown == TRIPI_GGML_IQ3_XXS) tripi_gemm_iq3xxs_m8(wd + (size_t)r * rb_d, m8, m8_stride, nb_FF, mc, d8);
+                    else if (L->tdown == TRIPI_GGML_IQ3_S)   tripi_gemm_iq3s_m8(wd + (size_t)r * rb_d, m8, m8_stride, nb_FF, mc, d8);
+                    else if (L->tdown == TRIPI_GGML_IQ2_S)   tripi_gemm_iq2s_m8(wd + (size_t)r * rb_d, m8, m8_stride, nb_FF, mc, d8);
+                    else if (L->tdown == TRIPI_GGML_IQ2_XS)  tripi_gemm_iq2xs_m8(wd + (size_t)r * rb_d, m8, m8_stride, nb_FF, mc, d8);
+                    else if (L->tdown == TRIPI_GGML_IQ1_M)   tripi_gemm_iq1m_m8(wd + (size_t)r * rb_d, m8, m8_stride, nb_FF, mc, d8);
+                    else if (L->tdown == TRIPI_GGML_IQ4_XS)  tripi_gemm_iq4xs_m8(wd + (size_t)r * rb_d, m8, m8_stride, nb_FF, mc, d8);
+                    else if (L->tdown == TRIPI_GGML_IQ4_NL)  tripi_gemm_iq4nl_m8(wd + (size_t)r * rb_d, m80, m80_stride, nb32_FF, mc, d8);
+                    else                                     tripi_gemm_q3k_m8(wd + (size_t)r * rb_d, m8, m8_stride, nb_FF, mc, d8);
                     for (int t = 0; t < mc; t++) {
                         my_out[(size_t)toks[t] * H + r] += wts[t] * d8[t];
                     }
@@ -7052,39 +7268,47 @@ static inline int v2_sm_det_reduce_enabled(void) {
 }
 
 static inline int v2_early_route_pf_enabled(void) {
-    static int cached = -1;
-    if (cached < 0) {
+    static _Atomic int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
         const char *e = getenv("TRIPI_EARLY_ROUTE_PF");
-        cached = (!e || e[0] != '0') ? 1 : 0;
+        v = (!e || e[0] != '0') ? 1 : 0;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
     }
-    return cached;
+    return v;
 }
 
 static inline int v2_sm_packed_mode(void) {
-    static int cached = -999;
-    if (cached == -999) {
+    static _Atomic int cached = -999;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v == -999) {
         const char *e = getenv("TRIPI_SM_PACKED");
-        cached = e ? atoi(e) : 1;
+        v = e ? atoi(e) : 1;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
     }
-    return cached;
+    return v;
 }
 
 static inline int v2_sm_fused_single_enabled(void) {
-    static int cached = -1;
-    if (cached < 0) {
+    static _Atomic int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
         const char *e = getenv("TRIPI_SM_FUSED_SINGLE");
-        cached = (e && e[0] == '1') ? 1 : 0;
+        v = (e && e[0] == '1') ? 1 : 0;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
     }
-    return cached;
+    return v;
 }
 
 static inline int v2_moe_lpt_enabled(void) {
-    static int cached = -1;
-    if (cached < 0) {
+    static _Atomic int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
         const char *e = getenv("TRIPI_MOE_LPT");
-        cached = (!e || e[0] != '0') ? 1 : 0;
+        v = (!e || e[0] != '0') ? 1 : 0;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
     }
-    return cached;
+    return v;
 }
 
 typedef struct {
@@ -7197,8 +7421,10 @@ static void v2_moe_sm_task(int tid, int nt, void *p) {
                 const size_t qoff = (size_t)(r0 / 4) * (size_t)(H / 64) * 160;
                 const uint8_t *wgp = L->wgate_pf_exps + (size_t)e * L->gate_pf_stride + qoff;
                 const uint8_t *wup = L->wup_pf_exps   + (size_t)e * L->up_pf_stride   + qoff;
-                float gb[8 * 1024] __attribute__((aligned(64)));
-                float ub[8 * 1024] __attribute__((aligned(64)));
+                const V2MoeBatchScratch *bs = &M.batch_scratch;
+                uint8_t *tbase = (uint8_t *)bs->slab + (size_t)tid * bs->per_thr_bytes;
+                float *gb = (float *)(tbase + bs->off_gate_b);
+                float *ub = (float *)(tbase + bs->off_up_b);
                 const int m0 = (mc < 4) ? mc : 4;
                 v2_gemm_q4g32_local_m4(wgp, rc, H, m0, xq, xs, xm, gb, rc);
                 v2_gemm_q4g32_local_m4(wup, rc, H, m0, xq, xs, xm, ub, rc);
@@ -7301,9 +7527,12 @@ static void v2_moe_sm_task(int tid, int nt, void *p) {
         const int det = c->det_reduce;
         float *my_out = det ? NULL : (c->thr_out + (size_t)tid * c->n_tok * H);
         if (!det) memset(my_out, 0, (size_t)c->n_tok * H * sizeof(float));
-        float mid_s[4096] __attribute__((aligned(64)));
-        TriPiQ8KBlock mq_s[16];
-        TriPiQ80Block mq0_s[128];
+        const V2MoeBatchScratch *bs = &M.batch_scratch;
+        uint8_t *tbase = (uint8_t *)bs->slab + (size_t)tid * bs->per_thr_bytes;
+        float         *mid_s = (float         *)(tbase + bs->off_mid8);
+        TriPiQ8KBlock *mq_s  = (TriPiQ8KBlock *)(tbase + bs->off_m8);
+        TriPiQ80Block *mq0_s = (TriPiQ80Block *)(tbase + bs->off_m80);
+        float         *db    = (float         *)(tbase + bs->off_dn_b);
         while (1) {
             int job = atomic_fetch_add_explicit(&c->next_job, 1, memory_order_relaxed);
             if (job >= total_jobs) break;
@@ -7366,7 +7595,6 @@ static void v2_moe_sm_task(int tid, int nt, void *p) {
                     const float *xm = M.sm_xm_f + (size_t)mp_off * nb32_ff * 4;
                     const size_t qbytes = c->dn_packed_q8 ? (size_t)(FF / 64) * 272 : (size_t)(FF / 64) * 160;
                     const uint8_t *wdp = L->wdown_pf_exps + (size_t)e * L->down_pf_stride + (size_t)(r0 / 4) * qbytes;
-                    float db[8 * 1024] __attribute__((aligned(64)));
                     if (c->dn_packed_q8) {
                         v2_gemm_q8i8mm4_local_m8(wdp, rc, FF, mc, xq, xs, db, rc);
                     } else {
@@ -7515,8 +7743,8 @@ void tripi_v2_moe_run_experts_batch(
     const int raw_gu_usmmla   = ((L->tgate == TRIPI_GGML_Q4_K || L->tgate == TRIPI_GGML_Q5_K) &&
                                  (L->tup   == TRIPI_GGML_Q4_K || L->tup   == TRIPI_GGML_Q5_K));
     const int raw_dn_usmmla   = (L->tdown == TRIPI_GGML_Q4_K || L->tdown == TRIPI_GGML_Q5_K);
-    const int raw_gu_iq_smmla = (!raw_gu_usmmla && v2_fmt_uses_iq_smmla(L->tgate, H) && v2_fmt_uses_iq_smmla(L->tup, H) && (FF & 3) == 0 && H <= 4096);
-    const int raw_dn_iq_smmla = (!raw_dn_usmmla && v2_fmt_uses_iq_smmla(L->tdown, FF) && (H & 3) == 0 && FF <= 4096);
+    const int raw_gu_iq_smmla = (!raw_gu_usmmla && v2_fmt_uses_iq_smmla(L->tgate, H) && v2_fmt_uses_iq_smmla(L->tup, H) && (FF & 3) == 0);
+    const int raw_dn_iq_smmla = (!raw_dn_usmmla && v2_fmt_uses_iq_smmla(L->tdown, FF) && (H & 3) == 0);
     const int gu_usmmla    = (!gu_packed && raw_gu_usmmla);
 
     int32_t counts[512] = {0};
@@ -7530,8 +7758,21 @@ void tripi_v2_moe_run_experts_batch(
     const int total = exp_off[NE];
     if (total == 0) return;
 
-    int32_t *exp_tok = (M.moe_exp_tok && total <= M.max_pf * 32) ? M.moe_exp_tok : (int32_t *)malloc((size_t)total * sizeof(int32_t));
-    float   *exp_wt  = (M.moe_exp_wt  && total <= M.max_pf * 32) ? M.moe_exp_wt  : (float   *)malloc((size_t)total * sizeof(float));
+    if (v2_moe_batch_scratch_ensure(&M.batch_scratch, H, FF) != 0) {
+        M_STREAM_LAST_ERR = -12;
+        return;
+    }
+
+    int32_t *exp_tok = (M.moe_exp_tok && (size_t)total <= M.top_buf_cap) ? M.moe_exp_tok : (int32_t *)malloc((size_t)total * sizeof(int32_t));
+    float   *exp_wt  = (M.moe_exp_wt  && (size_t)total <= M.top_buf_cap) ? M.moe_exp_wt  : (float   *)malloc((size_t)total * sizeof(float));
+    float   *thr_out = (M.moe_thr_out && n_tok <= M.max_pf) ? M.moe_thr_out : (float *)v2_aligned_alloc((size_t)V2_MAX_THREADS * (size_t)n_tok * (size_t)H * sizeof(float));
+    if (!exp_tok || !exp_wt || !thr_out) {
+        if (thr_out && thr_out != M.moe_thr_out) free(thr_out);
+        if (exp_tok && exp_tok != M.moe_exp_tok) free(exp_tok);
+        if (exp_wt  && exp_wt  != M.moe_exp_wt)  free(exp_wt);
+        M_STREAM_LAST_ERR = -12;
+        return;
+    }
     int32_t rank_to_slot[8 * 32];
     const int track_r2s = (n_tok <= 8 && TOPK <= 32);
     if (track_r2s) {
@@ -7551,14 +7792,12 @@ void tripi_v2_moe_run_experts_batch(
         }
     }
 
-    float *thr_out = (M.moe_thr_out && n_tok <= M.max_pf) ? M.moe_thr_out : (float *)v2_aligned_alloc((size_t)V2_MAX_THREADS * n_tok * H * sizeof(float));
-
     // Fine-grained Small-M (2..8) MoE path (now supports packed LFM2 experts + fused L1 singletons!)
     const int sm_pk_mode = v2_sm_packed_mode(); // 1=packed in sm_task when available, 0=raw in sm_task, -1=legacy bypass
     const int allow_sm_pk = (sm_pk_mode == 1 && !M.in_verify);
-    const int sm_gu_packed    = (allow_sm_pk && gu_packed && FF <= 4096);
-    const int sm_dn_packed_q8 = (allow_sm_pk && dn_packed_q8 && H <= 4096);
-    const int sm_dn_packed_q4 = (allow_sm_pk && dn_packed_q4 && H <= 4096);
+    const int sm_gu_packed    = (allow_sm_pk && gu_packed);
+    const int sm_dn_packed_q8 = (allow_sm_pk && dn_packed_q8);
+    const int sm_dn_packed_q4 = (allow_sm_pk && dn_packed_q4);
     const int sm_gu_ok = (sm_pk_mode < 0) ? ((!gu_packed) && (raw_gu_usmmla || raw_gu_iq_smmla))
                                           : (sm_gu_packed || raw_gu_usmmla || raw_gu_iq_smmla);
     const int sm_dn_ok = (sm_pk_mode < 0) ? ((!dn_packed) && (raw_dn_usmmla || raw_dn_iq_smmla))
@@ -7602,23 +7841,26 @@ void tripi_v2_moe_run_experts_batch(
             const int sm_dn_iq_smmla = (!sm_dn_packed_q8 && !sm_dn_packed_q4 && !sm_dn_usmmla && raw_dn_iq_smmla);
             const int allow_fs = v2_sm_fused_single_enabled(); // Default 0: 4-chunk Phase 0/2 beats coarse whole-expert singletons on LFM2/Qwen3/Qwen4!
             const int n_single = n_act - n_multi;
-            const int fused_single = (allow_fs && n_single >= P.nt && FF <= 4096);
+            const int fused_single = (allow_fs && n_single >= v2_pool_active_nt());
 
             for (int t = 0; t < n_tok; t++) tripi_quant_row_q8_k(m_in + (size_t)t * H, H, M.m_q8k + (size_t)t * nb_H);
             if (n_multi > 0) {
+                const V2MoeBatchScratch *bs = &M.batch_scratch;
+                uint8_t *tbase0 = (uint8_t *)bs->slab;
                 if (sm_gu_packed || sm_gu_usmmla) {
-                    float xf[8 * 4096] __attribute__((aligned(64)));
+                    float *xf = (float *)(tbase0 + bs->off_x_f32);
                     for (int ae = 0; ae < n_multi; ae++) {
                         int a = act_a[ae], mc = act_mc[ae], mp_off = act_mp_off[ae];
                         for (int t = 0; t < mc; t++) memcpy(xf + (size_t)t * H, m_in + (size_t)exp_tok[a + t] * H, (size_t)H * sizeof(float));
                         v2_quant_q4k_usmmla_acts(xf, mc, H, M.sm_xq_h + (size_t)mp_off * 2 * H, M.sm_xs_h + (size_t)mp_off * nb32_H * 4, M.sm_xm_h + (size_t)mp_off * nb32_H * 4);
                     }
                 } else {
-                    TriPiQ8KBlock lx8[8][V2_MAX_K / 256];
+                    TriPiQ8KBlock *lx8 = (TriPiQ8KBlock *)(tbase0 + bs->off_x8);
+                    const int x8_st = bs->x8_stride;
                     for (int ae = 0; ae < n_multi; ae++) {
                         int a = act_a[ae], mc = act_mc[ae], mp_off = act_mp_off[ae];
-                        for (int t = 0; t < mc; t++) memcpy(lx8[t], M.m_q8k + (size_t)exp_tok[a + t] * nb_H, (size_t)nb_H * sizeof(TriPiQ8KBlock));
-                        tripi_pack_q8k_smmla_m16(lx8[0], V2_MAX_K / 256, nb_H, mc, M.sm_xq_h + (size_t)mp_off * 2 * H, M.sm_xs_h + (size_t)mp_off * nb_H * 4);
+                        for (int t = 0; t < mc; t++) memcpy(lx8 + (size_t)t * x8_st, M.m_q8k + (size_t)exp_tok[a + t] * nb_H, (size_t)nb_H * sizeof(TriPiQ8KBlock));
+                        tripi_pack_q8k_smmla_m16(lx8, x8_st, nb_H, mc, M.sm_xq_h + (size_t)mp_off * 2 * H, M.sm_xs_h + (size_t)mp_off * nb_H * 4);
                     }
                 }
             }
@@ -7834,22 +8076,26 @@ typedef struct {
 } V2GdnRecCtx;
 
 static inline int v2_gdn_overlap_enabled(void) {
-    static int cached = -1;
-    if (cached < 0) {
+    static _Atomic int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
         const char *e = getenv("TRIPI_GDN_OVERLAP");
-        cached = (!e || atoi(e) != 0) ? 1 : 0;
+        v = (!e || atoi(e) != 0) ? 1 : 0;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
     }
-    return cached;
+    return v;
 }
 
 static inline int v2_gdn_tile_rows(void) {
-    static int cached = -1;
-    if (cached < 0) {
+    static _Atomic int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
         const char *e = getenv("TRIPI_GDN_TILE");
-        int v = e ? atoi(e) : 32;
-        cached = (v > 0 && (v & 1) == 0) ? v : 0;
+        int parsed = e ? atoi(e) : 32;
+        v = (parsed > 0 && (parsed & 1) == 0) ? parsed : 0;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
     }
-    return cached;
+    return v;
 }
 
 static inline float v2_gdn_kq(const float *k, const float *q, int DK) {
@@ -8139,6 +8385,7 @@ static void v2_gdn_tree_recurrence_task(int tid, int nt, void *p) {
     const size_t need_elems = (size_t)(n_slots > 0 ? n_slots : 1) * tile_elems;
     float stack_buf[8192] __attribute__((aligned(64)));
     float *slot_buf = (need_elems <= 8192) ? stack_buf : (float *)v2_aligned_alloc(need_elems * sizeof(float));
+    if (!slot_buf) return;
     (void)tid; (void)nt;
 
     while (1) {
@@ -9085,7 +9332,7 @@ static void v2_moe_stream_prefetch_next(int l, const float *x_res, const int32_t
             score[best_e] = 0;
         }
     } else {
-        float tmp_n[V2_MAX_K];
+        float *tmp_n = M.tmp_h_buf;
         float pwts[32];
         v2_rmsnorm(x_res, Ln->ffn_norm, M.spec.H, M.spec.eps, tmp_n);
         v2_moe_route_tokens(Ln, tmp_n, 1, pids, pwts);
@@ -9231,12 +9478,16 @@ static void v2_moe_run_stream_layer(int l, int n, int pos0, const int32_t *top_i
     int32_t *exp_tok  = (int32_t *)malloc((size_t)total * sizeof(int32_t));
     int32_t *exp_rank = (int32_t *)malloc((size_t)total * sizeof(int32_t));
     float   *exp_wt   = (float   *)malloc((size_t)total * sizeof(float));
-    float   *e_in     = (float   *)v2_aligned_alloc((size_t)n * H * sizeof(float));
-    float   *e_gate   = (float   *)v2_aligned_alloc((size_t)n * FF * sizeof(float));
-    float   *e_up     = (float   *)v2_aligned_alloc((size_t)n * FF * sizeof(float));
-    float   *e_down   = (float   *)v2_aligned_alloc((size_t)n * H * sizeof(float));
+    float   *e_in     = (float   *)v2_aligned_alloc((size_t)n * (size_t)H * sizeof(float));
+    float   *e_gate   = (float   *)v2_aligned_alloc((size_t)n * (size_t)FF * sizeof(float));
+    float   *e_up     = (float   *)v2_aligned_alloc((size_t)n * (size_t)FF * sizeof(float));
+    float   *e_down   = (float   *)v2_aligned_alloc((size_t)n * (size_t)H * sizeof(float));
     const int use_det_rank = (n <= 64);
-    float   *rank_out = use_det_rank ? (float *)v2_aligned_alloc((size_t)n * TOPK * H * sizeof(float)) : NULL;
+    float   *rank_out = use_det_rank ? (float *)v2_aligned_alloc((size_t)n * (size_t)TOPK * (size_t)H * sizeof(float)) : NULL;
+    if (!exp_tok || !exp_rank || !exp_wt || !e_in || !e_gate || !e_up || !e_down) {
+        M_STREAM_LAST_ERR = -12;
+        goto cleanup;
+    }
 
     memcpy(cur, exp_off, (size_t)NE * sizeof(int32_t));
     for (int t = 0; t < n; t++) {
@@ -9523,25 +9774,40 @@ static void v2_moe_run_single_layer(
         if (L->tgate != TRIPI_GGML_IQ4_NL || L->tup != TRIPI_GGML_IQ4_NL) {
             tripi_quant_row_q8_k(M.h_buf, H, A_BUF.q8k);
         }
-        if (!g_cur_moe_ctx->mid_f32_buf) {
-            g_cur_moe_ctx->mid_f32_buf = (float *)v2_aligned_alloc(32u * 4096u * sizeof(float));
-        }
-        if (!g_cur_moe_ctx->mid_q8k_buf) {
-            g_cur_moe_ctx->mid_q8k_buf = (TriPiQ8KBlock *)v2_aligned_alloc(32u * 16u * sizeof(TriPiQ8KBlock));
-        }
-        if (!g_cur_moe_ctx->mid_q80_buf) {
-            g_cur_moe_ctx->mid_q80_buf = (TriPiQ80Block *)v2_aligned_alloc(32u * 128u * sizeof(TriPiQ80Block));
+        {
+            const int need_ff = (L->ff_exp > M.sm_max_ff) ? L->ff_exp : ((M.sm_max_ff > 4096) ? M.sm_max_ff : 4096);
+            if (!g_cur_moe_ctx->mid_f32_buf || !g_cur_moe_ctx->mid_q8k_buf || !g_cur_moe_ctx->mid_q80_buf ||
+                g_cur_moe_ctx->mid_cap_ff < need_ff) {
+                const int q8k_st = (need_ff + 255) / 256;
+                const int q80_st = (need_ff + 31) / 32;
+                float         *nf = (float         *)v2_aligned_alloc(32u * (size_t)need_ff * sizeof(float));
+                TriPiQ8KBlock *nk = (TriPiQ8KBlock *)v2_aligned_alloc(32u * (size_t)q8k_st  * sizeof(TriPiQ8KBlock));
+                TriPiQ80Block *n0 = (TriPiQ80Block *)v2_aligned_alloc(32u * (size_t)q80_st  * sizeof(TriPiQ80Block));
+                if (!nf || !nk || !n0) {
+                    free(nf); free(nk); free(n0);
+                    M_STREAM_LAST_ERR = -1;
+                    return;
+                }
+                free(g_cur_moe_ctx->mid_f32_buf);
+                free(g_cur_moe_ctx->mid_q8k_buf);
+                free(g_cur_moe_ctx->mid_q80_buf);
+                g_cur_moe_ctx->mid_f32_buf = nf;
+                g_cur_moe_ctx->mid_q8k_buf = nk;
+                g_cur_moe_ctx->mid_q80_buf = n0;
+                g_cur_moe_ctx->mid_cap_ff     = need_ff;
+                g_cur_moe_ctx->mid_q8k_stride = q8k_st;
+                g_cur_moe_ctx->mid_q80_stride = q80_st;
+            }
         }
         float *mid_f32_buf = g_cur_moe_ctx->mid_f32_buf;
         TriPiQ8KBlock *mid_q8k_buf = g_cur_moe_ctx->mid_q8k_buf;
         TriPiQ80Block *mid_q80_buf = g_cur_moe_ctx->mid_q80_buf;
-        if (!mid_f32_buf || !mid_q8k_buf || !mid_q80_buf) {
-            M_STREAM_LAST_ERR = -1;
-            return;
-        }
         V2MoeM1Ctx mc;
+        memset(&mc, 0, sizeof(mc));
         mc.L = L; mc.top_ids = top_ids; mc.top_wts = top_wts; mc.n_exp = TOPK;
         mc.mid_f32 = mid_f32_buf; mc.mid_q8k = mid_q8k_buf; mc.mid_q80 = mid_q80_buf;
+        mc.mid_q8k_stride = g_cur_moe_ctx->mid_q8k_stride;
+        mc.mid_q80_stride = g_cur_moe_ctx->mid_q80_stride;
         mc.phase = 0;
         atomic_store(&mc.next_job, 0);
         v2_parallel(v2_moe_m1_task, &mc);
@@ -9551,11 +9817,11 @@ static void v2_moe_run_single_layer(
             if (!((L->ff_exp >= qblk) && ((L->ff_exp % qblk) == 0))) {
                 if (down_q80) {
                     for (int k = 0; k < TOPK; k++) {
-                        tripi_quant_row_q8_0(mid_f32_buf + (size_t)k * L->ff_exp, L->ff_exp, mid_q80_buf + (size_t)k * 128);
+                        tripi_quant_row_q8_0(mid_f32_buf + (size_t)k * L->ff_exp, L->ff_exp, mid_q80_buf + (size_t)k * mc.mid_q80_stride);
                     }
                 } else {
                     for (int k = 0; k < TOPK; k++) {
-                        tripi_quant_row_q8_k(mid_f32_buf + (size_t)k * L->ff_exp, L->ff_exp, mid_q8k_buf + (size_t)k * 16);
+                        tripi_quant_row_q8_k(mid_f32_buf + (size_t)k * L->ff_exp, L->ff_exp, mid_q8k_buf + (size_t)k * mc.mid_q8k_stride);
                     }
                 }
             }
@@ -9758,6 +10024,10 @@ static void v2_moe_forward_chunk_ex(const int32_t *ids, const float *embeds_opt,
     float   *top_wts = (top_need > 0)
         ? ((M.batch_top_wts && top_need <= M.top_buf_cap) ? M.batch_top_wts : (float   *)malloc(top_need * sizeof(float)))
         : NULL;
+    if (top_need > 0 && (!top_ids || !top_wts)) {
+        M_STREAM_LAST_ERR = -12;
+        goto done_fwd;
+    }
     M.last_chunk_n = n;
     M.prof.calls++;
     M.prof.tokens_exec += (uint64_t)n;
@@ -9871,8 +10141,8 @@ int32_t tripi_v2_moe_prefill_embeds(const int32_t *ids, const float *embeds, int
         done += cur;
         last_n = cur;
     }
-    float h_last[V2_MAX_K];
-    float h_rot[V2_MAX_K];
+    float *h_last = M.tmp_h_buf;
+    float *h_rot  = M.tmp_h2_buf;
     v2_rmsnorm(M.x_buf + (size_t)(last_n - 1) * s->H, s->out_norm, s->H, s->eps, h_last);
     if (out_h_opt) memcpy(out_h_opt, h_last, (size_t)s->H * sizeof(float));
     if (!do_head) return -1;
@@ -9905,8 +10175,8 @@ int tripi_v2_moe_prefill_all_h(const int32_t *ids, int n, int pos0, float *out_a
 int32_t tripi_v2_moe_step(int32_t tok, int pos, float *out_h_opt, int head_r0, int head_r1, float *out_best_val) {
     const TriPiMoeSpec *s = &M.spec;
     v2_moe_forward_chunk(&tok, 1, pos);
-    float h_last[V2_MAX_K];
-    float h_rot[V2_MAX_K];
+    float *h_last = M.tmp_h_buf;
+    float *h_rot  = M.tmp_h2_buf;
     v2_rmsnorm(M.x_buf, s->out_norm, s->H, s->eps, h_last);
     if (out_h_opt) memcpy(out_h_opt, h_last, (size_t)s->H * sizeof(float));
     if (head_r1 < 0) return -1;
@@ -9923,19 +10193,26 @@ void tripi_v2_moe_body_step(int32_t tok, int pos, float *out_x_raw, float *out_h
 
 void tripi_v2_moe_head_slice(const float *h_normed, int r0, int r1, float *out_val, int32_t *out_id) {
     const TriPiMoeSpec *s = &M.spec;
-    float h_rot[V2_MAX_K];
+    float *h_rot = M.tmp_h2_buf;
     const float *h_in = v2_hdmd_prep_head_row(h_normed, h_rot, s->H);
     *out_id = v2_run_head_slice(s->output_w, s->output_type, s->vocab, s->H, h_in, r0, r1, out_val, NULL);
 }
 
 void tripi_v2_moe_head_batch_slice(const float *h_all, int M_tok, int r0, int r1, float *out_vals, int32_t *out_ids) {
+    if (!M.active || !h_all || !out_ids || M_tok <= 0) return;
     const TriPiMoeSpec *s = &M.spec;
-    const float *h_in = h_all;
-    if (M.hdmd_block_size > 0 && (M.hdmd_global_mask & TRIPI_HDMD_OUTPUT)) {
-        v2_hdmd_transform_batch(h_all, M.hdmd_buf, M_tok, s->H, 0, 0, 0);
-        h_in = M.hdmd_buf;
+    int done = 0;
+    while (done < M_tok) {
+        int cur = (M_tok - done > M.max_pf) ? M.max_pf : (M_tok - done);
+        const float *h_in = h_all + (size_t)done * (size_t)s->H;
+        if (M.hdmd_block_size > 0 && (M.hdmd_global_mask & TRIPI_HDMD_OUTPUT)) {
+            v2_hdmd_transform_batch(h_in, M.hdmd_buf, cur, s->H, 0, 0, 0);
+            h_in = M.hdmd_buf;
+        }
+        v2_run_head_batch_argmax_slice(s->output_w, s->output_type, s->vocab, s->H, h_in, cur, r0, r1,
+                                       out_vals ? (out_vals + done) : NULL, out_ids + done);
+        done += cur;
     }
-    v2_run_head_batch_argmax_slice(s->output_w, s->output_type, s->vocab, s->H, h_in, M_tok, r0, r1, out_vals, out_ids);
 }
 
 void tripi_v2_moe_prep_head_rows(const float *h_normed, int M_tok, float *out_h_rot) {
@@ -9964,7 +10241,7 @@ void tripi_v2_moe_head_batch_topk(
 
 void tripi_v2_moe_logits(const float *h_normed, float *out_logits) {
     const TriPiMoeSpec *s = &M.spec;
-    float h_rot[V2_MAX_K];
+    float *h_rot = M.tmp_h2_buf;
     const float *h_in = v2_hdmd_prep_head_row(h_normed, h_rot, s->H);
     v2_run_head_slice(s->output_w, s->output_type, s->vocab, s->H, h_in, 0, s->vocab, NULL, out_logits);
     if (s->logit_scale > 0.0f && s->logit_scale != 1.0f) {
@@ -10372,12 +10649,14 @@ int tripi_v2_moe_set_spec_capture(int enable, int M_tok) {
 }
 
 static int v2_npu_nc_maint_enabled(void) {
-    static int cached = -1;
-    if (cached < 0) {
+    static _Atomic int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
         const char *e = getenv("TRIPI_NPU_NC_MAINT");
-        cached = (e && atoi(e) != 0) ? 1 : 0;
+        v = (e && atoi(e) != 0) ? 1 : 0;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
     }
-    return cached;
+    return v;
 }
 
 typedef struct {
@@ -11919,28 +12198,36 @@ void tripi_v2_moe_snapshot_state(void) {
     const int nl_mem = v2_moe_nl_mem();
     const int gdn_c = (s->gdn_nv > 0) ? (2 * s->gdn_nk * s->gdn_dk + s->gdn_nv * s->gdn_dv) : 0;
     const size_t gdn_sz = (s->gdn_nv > 0) ? ((size_t)s->gdn_nv * s->gdn_dk * s->gdn_dv * sizeof(float)) : 0;
-    const size_t conv2_sz = (s->gdn_nv > 0) ? ((size_t)(s->gdn_dconv - 1) * gdn_c * sizeof(float)) : 0;
+    const size_t conv2_sz = (s->gdn_nv > 0 && s->gdn_dconv > 1) ? ((size_t)(s->gdn_dconv - 1) * gdn_c * sizeof(float)) : 0;
     const size_t conv1_sz = (size_t)M.shortconv_k_state * (size_t)s->H * sizeof(float);
     const size_t conv3_sz = (size_t)M.cca_state_floats * sizeof(float);
     if (!M.conv_snap) M.conv_snap = (float **)calloc((size_t)nl_mem, sizeof(float *));
     if (!M.gdn_snap)  M.gdn_snap  = (float **)calloc((size_t)nl_mem, sizeof(float *));
+    if (!M.conv_snap || !M.gdn_snap) {
+        M_STREAM_LAST_ERR = -12;
+        return;
+    }
     for (int l = 0; l < nl_mem; l++) {
         const int pl = v2_moe_phys_layer(l);
         if (M.layers[pl].is_conv == 1 && M.conv_state[l]) {
             if (!M.conv_snap[l]) M.conv_snap[l] = (float *)v2_aligned_alloc(conv1_sz);
+            if (!M.conv_snap[l]) { M_STREAM_LAST_ERR = -12; return; }
             memcpy(M.conv_snap[l], M.conv_state[l], conv1_sz);
         } else if (M.layers[pl].is_conv == 3 && M.conv_state[l]) {
             if (!M.conv_snap[l]) M.conv_snap[l] = (float *)v2_aligned_alloc(conv3_sz);
+            if (!M.conv_snap[l]) { M_STREAM_LAST_ERR = -12; return; }
             memcpy(M.conv_snap[l], M.conv_state[l], conv3_sz);
         } else if (M.layers[pl].is_conv == 2) {
-            if (M.conv_state[l]) {
+            if (M.conv_state[l] && conv2_sz > 0) {
                 if (!M.conv_snap[l]) M.conv_snap[l] = (float *)v2_aligned_alloc(conv2_sz);
+                if (!M.conv_snap[l]) { M_STREAM_LAST_ERR = -12; return; }
                 memcpy(M.conv_snap[l], M.conv_state[l], conv2_sz);
             }
-            if (M.gdn_state[l]) {
+            if (M.gdn_state[l] && gdn_sz > 0) {
                 // Zero-copy double-buffering: allocate & fault gdn_snap ONCE, keep gdn_state immutable during verify!
                 if (!M.gdn_snap[l]) {
                     M.gdn_snap[l] = (float *)v2_aligned_alloc(gdn_sz);
+                    if (!M.gdn_snap[l]) { M_STREAM_LAST_ERR = -12; return; }
                     memset(M.gdn_snap[l], 0, gdn_sz);
                 }
             }
@@ -11960,7 +12247,7 @@ void tripi_v2_moe_restore_state(void) {
     const int nl_mem = v2_moe_nl_mem();
     const int gdn_c = (s->gdn_nv > 0) ? (2 * s->gdn_nk * s->gdn_dk + s->gdn_nv * s->gdn_dv) : 0;
     const size_t gdn_sz = (s->gdn_nv > 0) ? ((size_t)s->gdn_nv * s->gdn_dk * s->gdn_dv * sizeof(float)) : 0;
-    const size_t conv2_sz = (s->gdn_nv > 0) ? ((size_t)(s->gdn_dconv - 1) * gdn_c * sizeof(float)) : 0;
+    const size_t conv2_sz = (s->gdn_nv > 0 && s->gdn_dconv > 1) ? ((size_t)(s->gdn_dconv - 1) * gdn_c * sizeof(float)) : 0;
     const size_t conv1_sz = (size_t)M.shortconv_k_state * (size_t)s->H * sizeof(float);
     const size_t conv3_sz = (size_t)M.cca_state_floats * sizeof(float);
     for (int l = 0; l < nl_mem; l++) {
@@ -12215,7 +12502,11 @@ void tripi_v2_moe_commit_spec_path(const int32_t *node_path, int pos0, int path_
     }
     uint8_t *kv_tmp = NULL;
     if (!safe_inplace) {
-        kv_tmp = (uint8_t *)v2_aligned_alloc((size_t)2 * path_len * kv_rb);
+        kv_tmp = (uint8_t *)v2_aligned_alloc((size_t)2 * (size_t)path_len * kv_rb);
+        if (!kv_tmp) {
+            M_STREAM_LAST_ERR = -12;
+            return;
+        }
     }
 
     // Restore conv_state from snapshot only if an active snapshot exists; tree verify leaves conv_state/gdn_state immutable.
@@ -12457,30 +12748,58 @@ typedef struct {
     __fp16         *v_cache;
     float          *eh_in;   // [max_pf, 2*H]
     float          *x;       // [max_pf, H]
+    float          *e_tmp;   // [H]
+    float          *h_last;  // [H]
+    float          *h_rot;   // [H]
 } V2MoeMtp;
 
 static V2MoeMtp g_default_moe_mtp;
 static _Thread_local V2MoeMtp *g_cur_moe_mtp = &g_default_moe_mtp;
 #define MTP (*g_cur_moe_mtp)
 
-void tripi_v2_moe_mtp_free(void) {
-    if (!MTP.active) return;
+static void v2_moe_mtp_free_partial(void) {
     free(MTP.k_cache);
     free(MTP.v_cache);
     free(MTP.eh_in);
     free(MTP.x);
+    free(MTP.e_tmp);
+    free(MTP.h_last);
+    free(MTP.h_rot);
     memset(&MTP, 0, sizeof(MTP));
+}
+
+void tripi_v2_moe_mtp_free(void) {
+    if (!MTP.active) return;
+    v2_moe_mtp_free_partial();
 }
 
 int tripi_v2_moe_mtp_init(const TriPiMoeMtpSpec *spec) {
     tripi_v2_moe_mtp_free();
     if (!M.active || !spec || M.spec.attn_q_gated == 2) return -1;
+    if (spec->ff <= 0 || spec->ff > V2_MAX_K) return -1;
+    if (spec->ff > M.max_dense_ff) {
+        float *ng = (float *)v2_aligned_alloc((size_t)M.max_pf * (size_t)spec->ff * sizeof(float));
+        float *nu = (float *)v2_aligned_alloc((size_t)M.max_pf * (size_t)spec->ff * sizeof(float));
+        if (!ng || !nu) { free(ng); free(nu); return -1; }
+        free(M.dense_gate); free(M.dense_up);
+        M.dense_gate = ng;  M.dense_up = nu;
+        M.max_dense_ff = spec->ff;
+    }
+    if ((size_t)M.spec.tmax > SIZE_MAX / ((size_t)M.spec.NKV * (size_t)M.spec.HD * sizeof(__fp16))) return -1;
     MTP.spec = *spec;
-    const size_t kv_elems = (size_t)M.spec.tmax * M.spec.NKV * M.spec.HD;
+    const size_t kv_elems = (size_t)M.spec.tmax * (size_t)M.spec.NKV * (size_t)M.spec.HD;
     MTP.k_cache = (__fp16 *)v2_aligned_alloc(kv_elems * sizeof(__fp16));
     MTP.v_cache = (__fp16 *)v2_aligned_alloc(kv_elems * sizeof(__fp16));
-    MTP.eh_in   = (float  *)v2_aligned_alloc((size_t)M.max_pf * 2 * M.spec.H * sizeof(float));
-    MTP.x       = (float  *)v2_aligned_alloc((size_t)M.max_pf * M.spec.H * sizeof(float));
+    MTP.eh_in   = (float  *)v2_aligned_alloc((size_t)M.max_pf * 2u * (size_t)M.spec.H * sizeof(float));
+    MTP.x       = (float  *)v2_aligned_alloc((size_t)M.max_pf * (size_t)M.spec.H * sizeof(float));
+    MTP.e_tmp   = (float  *)v2_aligned_alloc((size_t)M.spec.H * sizeof(float));
+    MTP.h_last  = (float  *)v2_aligned_alloc((size_t)M.spec.H * sizeof(float));
+    MTP.h_rot   = (float  *)v2_aligned_alloc((size_t)M.spec.H * sizeof(float));
+    if (!MTP.k_cache || !MTP.v_cache || !MTP.eh_in || !MTP.x ||
+        !MTP.e_tmp || !MTP.h_last || !MTP.h_rot) {
+        v2_moe_mtp_free_partial();
+        return -1;
+    }
     MTP.active = 1;
     return 0;
 }
@@ -12493,8 +12812,12 @@ void tripi_v2_moe_mtp_reset_kv(void) {
 }
 
 int32_t tripi_v2_moe_mtp_step(const int32_t *toks, const float *h_in, int n, int pos0, int do_head, float *out_h_opt) {
-    if (!MTP.active || !M.active || n <= 0) return -1;
+    if (!MTP.active || !M.active || !toks || !h_in || n <= 0) return -1;
     const TriPiMoeSpec *s = &M.spec;
+    if (pos0 < 0 || n > s->tmax - pos0) return -1;
+    for (int i = 0; i < n; i++) {
+        if (toks[i] < 0 || toks[i] >= s->vocab) return -1;
+    }
     const TriPiMoeMtpSpec *ms = &MTP.spec;
     const int H = s->H, NH = s->NH, NKV = s->NKV, HD = s->HD;
     const int q_dim = NH * HD, kv_dim = NKV * HD, dff = ms->ff;
@@ -12502,7 +12825,7 @@ int32_t tripi_v2_moe_mtp_step(const int32_t *toks, const float *h_in, int n, int
     const int inv_emb = (M.hdmd_block_size > 0 && (M.hdmd_global_mask & TRIPI_HDMD_EMBD));
 
     // Process in chunks <= M.max_pf
-    float e_tmp[V2_MAX_K];
+    float *e_tmp = MTP.e_tmp;
     int done = 0, last_n = 0;
     while (done < n) {
         int cur = (n - done < M.max_pf) ? (n - done) : M.max_pf;
@@ -12583,8 +12906,8 @@ int32_t tripi_v2_moe_mtp_step(const int32_t *toks, const float *h_in, int n, int
         last_n = cur;
     }
 
-    float h_last[V2_MAX_K];
-    float h_rot[V2_MAX_K];
+    float *h_last = MTP.h_last;
+    float *h_rot  = MTP.h_rot;
     const float *sh_norm = ms->shared_head_norm ? ms->shared_head_norm : s->out_norm;
     v2_rmsnorm(MTP.x + (size_t)(last_n - 1) * H, sh_norm, H, s->eps, h_last);
     if (out_h_opt) memcpy(out_h_opt, h_last, (size_t)H * sizeof(float));
@@ -12602,15 +12925,19 @@ int32_t tripi_v2_moe_mtp_step(const int32_t *toks, const float *h_in, int n, int
 // KV-only MTP cache refresh (prompt priming & accepted-token KV update).
 // Skips unused Q, attention, sigmoid gate, O-proj, SwiGLU FFN, and output norm -> byte-identical MTP KV cache!
 void tripi_v2_moe_mtp_append_kv(const int32_t *toks, const float *h_in, int n, int pos0) {
-    if (!MTP.active || !M.active || n <= 0) return;
+    if (!MTP.active || !M.active || !toks || !h_in || n <= 0) return;
     const TriPiMoeSpec *s = &M.spec;
+    if (pos0 < 0 || n > s->tmax - pos0) return;
+    for (int i = 0; i < n; i++) {
+        if (toks[i] < 0 || toks[i] >= s->vocab) return;
+    }
     const TriPiMoeMtpSpec *ms = &MTP.spec;
     const int H = s->H, NKV = s->NKV, HD = s->HD;
     const int kv_dim = NKV * HD;
     const size_t emb_rb = tripi_ggml_row_bytes(s->tok_embd_type, H);
     const int inv_emb = (M.hdmd_block_size > 0 && (M.hdmd_global_mask & TRIPI_HDMD_EMBD));
 
-    float e_tmp[V2_MAX_K];
+    float *e_tmp = MTP.e_tmp;
     int done = 0;
     while (done < n) {
         int cur = (n - done < M.max_pf) ? (n - done) : M.max_pf;

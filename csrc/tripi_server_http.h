@@ -18,6 +18,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "tripi_tls.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -29,6 +31,8 @@ extern "C" {
 #define TRIPI_HTTP_MAX_HEADERS           128u    /* max header fields per request */
 #define TRIPI_HTTP_MAX_CHUNK_LINE_BYTES  4096u   /* max chunk-size [+ chunk-ext] line */
 #define TRIPI_HTTP_MAX_CHUNK_HEX_DIGITS  16u     /* bounded uint64 hex chunk size */
+#define TRIPI_HTTP_MAX_CHUNKS            65536u  /* max chunks per chunked request body */
+#define TRIPI_HTTP_MAX_CHUNK_OVERHEAD    (64u * 1024u) /* base framing overhead above max_body_bytes */
 #define TRIPI_HTTP_MAX_TRAILER_BYTES     16384u  /* 16 KiB strict trailer section ceiling */
 #define TRIPI_HTTP_MAX_TRAILERS          32u     /* max trailer fields per chunked body */
 #define TRIPI_HTTP_MAX_REQ_ID_LEN        64u     /* [A-Za-z0-9._-]{1,64} */
@@ -173,6 +177,16 @@ typedef struct {
     bool     has_hybrid_handle_hdr;
     bool     hybrid_handle_hdr_dup;
     bool     hybrid_handle_hdr_truncated;
+
+    /* Strict Origin & CORS preflight header anomaly flags (cleared in tripi_http_req_free). */
+    bool     has_origin;
+    bool     origin_dup;
+    bool     origin_truncated;
+    bool     has_cors_req_method;
+    bool     cors_req_method_dup;
+    bool     has_cors_req_headers;
+    bool     cors_req_headers_dup;
+    bool     cors_req_headers_truncated;
 } TriPiHttpReq;
 
 #define TRIPI_HTTP_REQ_HAS_MODEL_SELECTOR 1
@@ -248,6 +262,11 @@ typedef struct {
     const char          *message;       /* safe public error message */
     int                  retry_after_s; /* optional >0 -> emits Retry-After header */
     bool                 authenticated; /* true if caller presented valid credentials */
+    /* Dynamic CORS response fields populated by authz ONLY when origin/preflight is allowed. */
+    char                 cors_allow_origin[256];
+    bool                 cors_vary_origin;
+    bool                 cors_allow_credentials;
+    char                 cors_preflight_headers[1024]; /* complete CRLF block for 204 OPTIONS */
 } TriPiHttpAuthzDecision;
 
 /* Pre-body auth/authz hook invoked after header parsing & route lookup, BEFORE reading body. */
@@ -293,6 +312,8 @@ typedef struct {
     bool                saw_cr;
     bool                seen_req_id;
     bool                dup_req_id;
+    bool                seen_x_tenant_id;
+    bool                seen_x_tripi_tenant;
     bool                te_saw_chunked;
     bool                te_saw_unknown;
     size_t              max_header_bytes;
@@ -301,6 +322,8 @@ typedef struct {
     size_t              body_received;
     size_t              body_cap;
     size_t              chunk_rem;
+    size_t              chunk_wire_bytes;
+    uint32_t            chunk_count;
     size_t              trailer_bytes;
     uint32_t            trailer_count;
     char               *line_buf;
@@ -368,6 +391,17 @@ struct TriPiHttpConn {
     void                   *is_draining_ctx;
     TriPiHttpConnPool      *pool;                   /* optional thread-safe connection pool */
     TriPiHttpPoolHandle     pool_handle;            /* slot + generation ID in pool (slot=-1 if none) */
+
+    /* Dynamic per-request CORS headers (cleared between requests; NEVER set on 403/denied). */
+    char                    cors_allow_origin[256];
+    bool                    cors_vary_origin;
+    bool                    cors_allow_credentials;
+
+    /* Optional direct TriPiTransportOps transport (e.g. single-thread native TLS, zero socketpair).
+     * When io_tp.ops == NULL, raw socket send/recv/poll on conn->fd are used. */
+    TriPiTransport          io_tp;
+    bool                    owns_io_tp;
+    double                  write_deadline_mono;    /* total non-streaming response write deadline */
 };
 
 struct TriPiHttpRoute {
@@ -484,6 +518,9 @@ void   tripi_http_conn_set_principal(TriPiHttpConn *conn, void *principal);
 void  *tripi_http_conn_get_principal(const TriPiHttpConn *conn);
 void   tripi_http_conn_attach_pool(TriPiHttpConn *conn, TriPiHttpConnPool *pool,
                                    TriPiHttpPoolHandle handle);
+int    tripi_http_conn_set_transport(TriPiHttpConn *conn, const TriPiTransport *io_tp,
+                                     bool owns_tp);
+bool   tripi_http_conn_is_tls(const TriPiHttpConn *conn);
 
 /* Thread-safe Connection Pool & Capacity-Pressure Idle Eviction (H5).
  * Coordinates FD ownership, shutdown(SHUT_RDWR), and close(fd) under one mutex

@@ -12,8 +12,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
 #include "tripi_gguf.h"
@@ -39,19 +37,8 @@ static int create_bounded_backing(const uint8_t *data, size_t size,
     *out_fd = -1;
     *out_unlink = 0;
 
-#if defined(__linux__) && defined(SYS_memfd_create)
-    int mfd = (int)syscall(SYS_memfd_create, "tripi_fuzz_gguf", 1u /* MFD_CLOEXEC */);
-    if (mfd >= 0) {
-        if (size > 0 && write_all_fd(mfd, data, size) != 0) {
-            close(mfd);
-            return -1;
-        }
-        snprintf(out_path, path_cap, "/proc/self/fd/%d", mfd);
-        *out_fd = mfd;
-        return 0;
-    }
-#endif
-
+    /* Use a real regular file (not /proc/self/fd magic symlink) because tripi_gguf_open
+     * enforces O_NOFOLLOW + fstat(S_ISREG) to reject symlink/FIFO/device paths. */
     snprintf(out_path, path_cap, "/tmp/tripi_fuzz_gguf_XXXXXX");
     int tfd = mkstemp(out_path);
     if (tfd < 0) return -1;
@@ -117,6 +104,18 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                     if (tmp) {
                         (void)tripi_gguf_dequant_f32(t, tmp);
                         free(tmp);
+                    }
+                    if (t->name) {
+                        size_t got_ne = 0;
+                        float *f = tripi_gguf_alloc_f32(g, t->name, &got_ne);
+                        free(f);
+                        size_t tr = 0, tc = 0;
+                        float *ft = tripi_gguf_alloc_f32_transpose(g, t->name, &tr, &tc);
+                        /* 3D/4D/1D tensors MUST be rejected by tripi_gguf_alloc_f32_transpose */
+                        if (t->ndims != 2 && ft != NULL) {
+                            abort();
+                        }
+                        free(ft);
                     }
                 }
             }

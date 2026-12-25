@@ -39,6 +39,12 @@ typedef struct {
     float            *exp_tmp;    // [GO_MAX_TOPK, H] (M=1 deterministic rank accumulation)
     float            *rank_out;   // [GO_RANK_MAX_M * GO_MAX_TOPK, H] (bit-exact M<=64 rank accumulation)
     float            *scores_buf; // [V2_MAX_THREADS, tmax]
+    float            *tmp_h_buf;  // [H] scratch for prefetch/trace/output RMSNorm
+    int32_t          *tok_eids_buf; // [GO_MAX_PF * GO_MAX_TOPK]
+    float            *tok_ewts_buf; // [GO_MAX_PF * GO_MAX_TOPK]
+    int32_t          *pair_tok_buf; // [GO_MAX_PF * GO_MAX_TOPK]
+    int32_t          *pair_rnk_buf; // [GO_MAX_PF * GO_MAX_TOPK]
+    float            *pair_wt_buf;  // [GO_MAX_PF * GO_MAX_TOPK]
 
     // Eagle3 tapped hidden states [GO_MAX_PF, 3 * H]
     float            *tap_buf;
@@ -82,12 +88,13 @@ static _Thread_local struct TriPiV2GptOssCtx *g_cur_go_ctx = &g_default_go_ctx;
 #define GO (g_cur_go_ctx->go)
 
 // Exact YaRN RoPE cos/sin table matching llama.cpp (ggml_rope_yarn_corr_dims + rope_yarn)
-static void go_build_yarn_tables(
+static int go_build_yarn_tables(
     int tmax, int HD, float freq_base, float factor, int orig_ctx,
     float beta_fast, float beta_slow, float attn_factor, float log_mul,
     float *cos_tab, float *sin_tab
 ) {
     const int half = HD / 2;
+    if (tmax <= 0 || half <= 0 || !cos_tab || !sin_tab) return -1;
     const float freq_scale = (factor > 1.0f) ? (1.0f / factor) : 1.0f;
     const float ext_factor = (factor > 1.0f) ? 1.0f : 0.0f;
 
@@ -111,7 +118,8 @@ static void go_build_yarn_tables(
         corr_end   = (e > (float)(HD - 1)) ? (float)(HD - 1) : e;
     }
 
-    float eff_freq[128];
+    float *eff_freq = (float *)malloc((size_t)half * sizeof(float));
+    if (!eff_freq) return -1;
     const float denom_ramp = (corr_end - corr_start > 0.001f) ? (corr_end - corr_start) : 0.001f;
     for (int j = 0; j < half; j++) {
         const float inv_freq = powf(freq_base, -2.0f * (float)j / (float)HD);
@@ -136,6 +144,8 @@ static void go_build_yarn_tables(
             sp[j] = sinf(th) * mscale;
         }
     }
+    free(eff_freq);
+    return 0;
 }
 
 // Norm (interleaved pairs 2*j, 2*j+1) RoPE in-place on [n_heads, HD] (used by Eagle3)
@@ -419,8 +429,8 @@ static void go_issue_next_layer_prefetch(int l, const float *ffn_inp, const int3
         int32_t early_ids[GO_MAX_TOPK];
         float   early_probs[GO_MAX_TOPK];
         int     n_early = 0;
-        if ((GO.prefetch_mode == 1 || GO.prefetch_mode == 3) && ffn_inp) {
-            float tmp_n[4096];
+        if ((GO.prefetch_mode == 1 || GO.prefetch_mode == 3) && ffn_inp && GO.tmp_h_buf) {
+            float *tmp_n = GO.tmp_h_buf;
             float wts[GO_MAX_TOPK];
             const TriPiGptOssLayer *Ln = &GO.layers[nl_next];
             v2_rmsnorm(ffn_inp, Ln->post_attn_norm, s->H, s->eps, tmp_n);
@@ -466,9 +476,9 @@ static void go_issue_next_layer_prefetch(int l, const float *ffn_inp, const int3
     int np = 0;
     const int32_t cur_top0 = (cur_eids && cur_k > 0) ? cur_eids[0] : -1;
 
-    if (GO.prefetch_mode == 1 || GO.prefetch_mode == 3) {
+    if ((GO.prefetch_mode == 1 || GO.prefetch_mode == 3) && ffn_inp && GO.tmp_h_buf) {
         // Early-router prediction: apply layer l+1's post_attn_norm & router to layer l's ffn_inp
-        float tmp_n[4096];
+        float *tmp_n = GO.tmp_h_buf;
         int32_t ids[GO_MAX_TOPK];
         float   wts[GO_MAX_TOPK];
         const TriPiGptOssLayer *Ln = &GO.layers[nl_next];
@@ -551,8 +561,8 @@ static void go_trace_record(int l, int pos, const int32_t *ids, const float *wts
     int32_t pids[GO_MAX_TOPK];
     float   pwts[GO_MAX_TOPK];
     memset(pids, -1, sizeof(pids));
-    if (l + 1 < GO.spec.nl && ffn_inp) {
-        float tmp_n[4096];
+    if (l + 1 < GO.spec.nl && ffn_inp && GO.tmp_h_buf) {
+        float *tmp_n = GO.tmp_h_buf;
         const TriPiGptOssLayer *Ln = &GO.layers[l + 1];
         v2_rmsnorm(ffn_inp, Ln->post_attn_norm, GO.spec.H, GO.spec.eps, tmp_n);
         go_route_one(tmp_n, Ln->router_w, Ln->router_b, GO.spec.H, GO.spec.NE, K, pids, pwts);
@@ -748,22 +758,25 @@ static void go_forward_chunk(const int32_t *ids, int M, int pos0) {
             prev_top0 = eids[0];
         } else {
             // M >= 2: Expert-major grouped execution (Verify M=2..32 OR Wave-Streaming Prefill M>32)
-            int32_t tok_eids[GO_MAX_PF][GO_MAX_TOPK];
-            float   tok_ewts[GO_MAX_PF][GO_MAX_TOPK];
+            int32_t *tok_eids = GO.tok_eids_buf;
+            float   *tok_ewts = GO.tok_ewts_buf;
             int32_t exp_cnt[GO_MAX_NE];
             int32_t exp_off[GO_MAX_NE + 1];
             memset(exp_cnt, 0, (size_t)NE * sizeof(int32_t));
 
             for (int t = 0; t < M; t++) {
-                go_route_one(GO.xn_buf + (size_t)t * H, L->router_w, L->router_b, H, NE, TOPK, tok_eids[t], tok_ewts[t]);
+                go_route_one(GO.xn_buf + (size_t)t * H, L->router_w, L->router_b, H, NE, TOPK,
+                             tok_eids + (size_t)t * GO_MAX_TOPK, tok_ewts + (size_t)t * GO_MAX_TOPK);
             }
             if (GO.in_verify && GO.spec_keep_rows >= 2 && GO.spec_keep_rows < M) {
                 (void)tripi_spec_moe_mask_tail_strided(M, TOPK, GO_MAX_TOPK, GO.spec_keep_rows,
-                                                       &tok_eids[0][0], &tok_ewts[0][0]);
+                                                       tok_eids, tok_ewts);
             }
             for (int t = 0; t < M; t++) {
-                for (int k = 0; k < TOPK; k++) exp_cnt[tok_eids[t][k]]++;
-                if (GO.trace_fp) go_trace_record(l, pos0 + t, tok_eids[t], tok_ewts[t], TOPK, GO.x_buf + (size_t)t * H, 0);
+                const int32_t *te = tok_eids + (size_t)t * GO_MAX_TOPK;
+                const float   *tw = tok_ewts + (size_t)t * GO_MAX_TOPK;
+                for (int k = 0; k < TOPK; k++) exp_cnt[te[k]]++;
+                if (GO.trace_fp) go_trace_record(l, pos0 + t, te, tw, TOPK, GO.x_buf + (size_t)t * H, 0);
             }
 
             // Build CSR list of (token, weight) per expert
@@ -777,18 +790,20 @@ static void go_forward_chunk(const int32_t *ids, int M, int pos0) {
             }
             exp_off[NE] = total_pairs;
 
-            int32_t pair_tok[GO_MAX_PF * GO_MAX_TOPK];
-            int32_t pair_rnk[GO_MAX_PF * GO_MAX_TOPK];
-            float   pair_wt [GO_MAX_PF * GO_MAX_TOPK];
+            int32_t *pair_tok = GO.pair_tok_buf;
+            int32_t *pair_rnk = GO.pair_rnk_buf;
+            float   *pair_wt  = GO.pair_wt_buf;
             int32_t exp_cur[GO_MAX_NE];
             memcpy(exp_cur, exp_off, (size_t)NE * sizeof(int32_t));
             for (int t = 0; t < M; t++) {
+                const int32_t *te = tok_eids + (size_t)t * GO_MAX_TOPK;
+                const float   *tw = tok_ewts + (size_t)t * GO_MAX_TOPK;
                 for (int k = 0; k < TOPK; k++) {
-                    int e = tok_eids[t][k];
+                    int e = te[k];
                     int p = exp_cur[e]++;
                     pair_tok[p] = t;
                     pair_rnk[p] = k;
-                    pair_wt[p]  = tok_ewts[t][k];
+                    pair_wt[p]  = tw[k];
                 }
             }
 
@@ -891,7 +906,8 @@ static void go_forward_chunk(const int32_t *ids, int M, int pos0) {
                         }
                         // On last chunk of verify batch, prefetch layer l+1 for last token!
                         if (!is_prefill && base + cnt_w >= n_active) {
-                            go_issue_next_layer_prefetch(l, GO.x_buf + (size_t)(M - 1) * H, tok_eids[M - 1], TOPK);
+                            go_issue_next_layer_prefetch(l, GO.x_buf + (size_t)(M - 1) * H,
+                                                         tok_eids + (size_t)(M - 1) * GO_MAX_TOPK, TOPK);
                         }
                         for (int pass = 0; pass < 2; pass++) {
                             if (pass == 1 && n_hits < cnt_w) {
@@ -973,11 +989,12 @@ static void go_forward_chunk(const int32_t *ids, int M, int pos0) {
             if (use_rank) {
                 for (int t = 0; t < M; t++) {
                     float *xt = GO.x_buf + (size_t)t * H;
+                    const float *tw = tok_ewts + (size_t)t * GO_MAX_TOPK;
                     for (int i = 0; i < H; i += 4) {
                         float32x4_t acc = vld1q_f32(xt + i);
                         for (int j = 0; j < TOPK; j++) {
                             const float *rj = GO.rank_out + ((size_t)t * TOPK + j) * H;
-                            acc = vfmaq_f32(acc, vdupq_n_f32(tok_ewts[t][j]), vld1q_f32(rj + i));
+                            acc = vfmaq_f32(acc, vdupq_n_f32(tw[j]), vld1q_f32(rj + i));
                         }
                         vst1q_f32(xt + i, acc);
                     }
@@ -1005,58 +1022,7 @@ static void go_forward_chunk(const int32_t *ids, int M, int pos0) {
     GO.last_n = M;
 }
 
-int tripi_v2_gptoss_init(const TriPiGptOssSpec *spec) {
-    tripi_v2_gptoss_free();
-    memset(&GO, 0, sizeof(GO));
-    GO.spec = *spec;
-    const int nl = spec->nl, H = spec->H, NH = spec->NH, NKV = spec->NKV, HD = spec->HD;
-    const int FF = spec->FF, tmax = spec->tmax;
-    if (nl <= 0 || nl > GO_MAX_NL || spec->NE > GO_MAX_NE || spec->TOPK > GO_MAX_TOPK) return -1;
-
-    GO.q_dim = NH * HD;
-    GO.kv_dim = NKV * HD;
-    GO.n_rep = NH / NKV;
-    GO.half_d = HD / 2;
-
-    GO.layers = (TriPiGptOssLayer *)calloc((size_t)nl, sizeof(TriPiGptOssLayer));
-    memcpy(GO.layers, spec->layers, (size_t)nl * sizeof(TriPiGptOssLayer));
-
-    GO.rope_cos = (float *)v2_aligned_alloc((size_t)tmax * GO.half_d * sizeof(float));
-    GO.rope_sin = (float *)v2_aligned_alloc((size_t)tmax * GO.half_d * sizeof(float));
-    go_build_yarn_tables(
-        tmax, HD, spec->rope_theta, spec->rope_factor, spec->rope_orig_ctx,
-        spec->yarn_beta_fast, spec->yarn_beta_slow, spec->yarn_attn_factor, spec->yarn_log_mul,
-        GO.rope_cos, GO.rope_sin
-    );
-
-    GO.k_cache    = (__fp16 *)v2_aligned_alloc((size_t)nl * tmax * GO.kv_dim * sizeof(__fp16));
-    GO.v_cache    = (__fp16 *)v2_aligned_alloc((size_t)nl * tmax * GO.kv_dim * sizeof(__fp16));
-    GO.x_buf      = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * H * sizeof(float));
-    GO.xn_buf     = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * H * sizeof(float));
-    GO.q_buf      = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * GO.q_dim * sizeof(float));
-    GO.k_buf      = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * GO.kv_dim * sizeof(float));
-    GO.v_buf      = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * GO.kv_dim * sizeof(float));
-    GO.attn_buf   = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * GO.q_dim * sizeof(float));
-    GO.o_buf      = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * H * sizeof(float));
-    GO.moe_out    = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * H * sizeof(float));
-    GO.exp_gate   = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * FF * sizeof(float));
-    GO.exp_up     = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * FF * sizeof(float));
-    GO.exp_in     = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * H * sizeof(float));
-    GO.exp_down   = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * H * sizeof(float));
-    GO.exp_tmp    = (float *)v2_aligned_alloc((size_t)GO_MAX_TOPK * H * sizeof(float));
-    GO.rank_out   = (float *)v2_aligned_alloc((size_t)GO_RANK_MAX_M * spec->TOPK * H * sizeof(float));
-    GO.scores_buf = (float *)v2_aligned_alloc((size_t)V2_MAX_THREADS * tmax * sizeof(float));
-    if (spec->tap_layers[0] >= 0) {
-        GO.tap_buf = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * 3 * H * sizeof(float));
-    }
-
-    GO.prefill_bypass = 1;
-    GO.active = 1;
-    return 0;
-}
-
-void tripi_v2_gptoss_free(void) {
-    if (!GO.active) return;
+static void go_free_partial(void) {
     if (GO.stream_policy) { tripi_stream_policy_destroy(GO.stream_policy); GO.stream_policy = NULL; }
     if (GO.trace_fp) { fclose(GO.trace_fp); GO.trace_fp = NULL; }
     free(GO.layers);
@@ -1068,10 +1034,103 @@ void tripi_v2_gptoss_free(void) {
     free(GO.exp_gate); free(GO.exp_up);
     free(GO.exp_in);   free(GO.exp_down); free(GO.exp_tmp); free(GO.rank_out);
     free(GO.scores_buf);
+    free(GO.tmp_h_buf);
+    free(GO.tok_eids_buf); free(GO.tok_ewts_buf);
+    free(GO.pair_tok_buf); free(GO.pair_rnk_buf); free(GO.pair_wt_buf);
     free(GO.tap_buf);
     free(GO.trans_table);
     v2_lora_rt_free(&GO.lora);
     memset(&GO, 0, sizeof(GO));
+}
+
+int tripi_v2_gptoss_init(const TriPiGptOssSpec *spec) {
+    if (!spec || !spec->layers) return -1;
+    const int nl = spec->nl, H = spec->H, NH = spec->NH, NKV = spec->NKV, HD = spec->HD;
+    const int FF = spec->FF, tmax = spec->tmax;
+    if (nl <= 0 || nl > GO_MAX_NL) return -1;
+    if (H <= 0 || H > V2_MAX_K || (H & 3) != 0) return -1;
+    if (HD <= 0 || (HD & 7) != 0) return -1;
+    if (NH <= 0 || NKV <= 0 || (NH % NKV) != 0 || NH > V2_MAX_K / HD) return -1;
+    if (FF <= 0 || FF > V2_MAX_K) return -1;
+    if (spec->NE <= 0 || spec->NE > GO_MAX_NE) return -1;
+    if (spec->TOPK <= 0 || spec->TOPK > GO_MAX_TOPK || spec->TOPK > spec->NE) return -1;
+    if (tmax <= 0 || spec->vocab <= 0) return -1;
+
+    const int q_dim = NH * HD;
+    const int kv_dim = NKV * HD;
+    const int half_d = HD / 2;
+    if ((size_t)tmax > SIZE_MAX / ((size_t)nl * (size_t)kv_dim * sizeof(__fp16))) return -1;
+    if ((size_t)tmax > SIZE_MAX / ((size_t)V2_MAX_THREADS * sizeof(float))) return -1;
+
+    tripi_v2_gptoss_free();
+    memset(&GO, 0, sizeof(GO));
+    GO.spec = *spec;
+    GO.q_dim = q_dim;
+    GO.kv_dim = kv_dim;
+    GO.n_rep = NH / NKV;
+    GO.half_d = half_d;
+
+    GO.layers = (TriPiGptOssLayer *)calloc((size_t)nl, sizeof(TriPiGptOssLayer));
+    if (!GO.layers) goto fail;
+    memcpy(GO.layers, spec->layers, (size_t)nl * sizeof(TriPiGptOssLayer));
+    GO.spec.layers = GO.layers;
+
+    GO.rope_cos = (float *)v2_aligned_alloc((size_t)tmax * (size_t)GO.half_d * sizeof(float));
+    GO.rope_sin = (float *)v2_aligned_alloc((size_t)tmax * (size_t)GO.half_d * sizeof(float));
+    if (!GO.rope_cos || !GO.rope_sin) goto fail;
+    if (go_build_yarn_tables(
+            tmax, HD, spec->rope_theta, spec->rope_factor, spec->rope_orig_ctx,
+            spec->yarn_beta_fast, spec->yarn_beta_slow, spec->yarn_attn_factor, spec->yarn_log_mul,
+            GO.rope_cos, GO.rope_sin
+        ) != 0) goto fail;
+
+    GO.k_cache      = (__fp16 *)v2_aligned_alloc((size_t)nl * (size_t)tmax * (size_t)GO.kv_dim * sizeof(__fp16));
+    GO.v_cache      = (__fp16 *)v2_aligned_alloc((size_t)nl * (size_t)tmax * (size_t)GO.kv_dim * sizeof(__fp16));
+    GO.x_buf        = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * (size_t)H * sizeof(float));
+    GO.xn_buf       = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * (size_t)H * sizeof(float));
+    GO.q_buf        = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * (size_t)GO.q_dim * sizeof(float));
+    GO.k_buf        = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * (size_t)GO.kv_dim * sizeof(float));
+    GO.v_buf        = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * (size_t)GO.kv_dim * sizeof(float));
+    GO.attn_buf     = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * (size_t)GO.q_dim * sizeof(float));
+    GO.o_buf        = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * (size_t)H * sizeof(float));
+    GO.moe_out      = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * (size_t)H * sizeof(float));
+    GO.exp_gate     = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * (size_t)FF * sizeof(float));
+    GO.exp_up       = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * (size_t)FF * sizeof(float));
+    GO.exp_in       = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * (size_t)H * sizeof(float));
+    GO.exp_down     = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * (size_t)H * sizeof(float));
+    GO.exp_tmp      = (float *)v2_aligned_alloc((size_t)GO_MAX_TOPK * (size_t)H * sizeof(float));
+    GO.rank_out     = (float *)v2_aligned_alloc((size_t)GO_RANK_MAX_M * (size_t)spec->TOPK * (size_t)H * sizeof(float));
+    GO.scores_buf   = (float *)v2_aligned_alloc((size_t)V2_MAX_THREADS * (size_t)tmax * sizeof(float));
+    GO.tmp_h_buf    = (float *)v2_aligned_alloc((size_t)H * sizeof(float));
+    GO.tok_eids_buf = (int32_t *)v2_aligned_alloc((size_t)GO_MAX_PF * (size_t)GO_MAX_TOPK * sizeof(int32_t));
+    GO.tok_ewts_buf = (float   *)v2_aligned_alloc((size_t)GO_MAX_PF * (size_t)GO_MAX_TOPK * sizeof(float));
+    GO.pair_tok_buf = (int32_t *)v2_aligned_alloc((size_t)GO_MAX_PF * (size_t)GO_MAX_TOPK * sizeof(int32_t));
+    GO.pair_rnk_buf = (int32_t *)v2_aligned_alloc((size_t)GO_MAX_PF * (size_t)GO_MAX_TOPK * sizeof(int32_t));
+    GO.pair_wt_buf  = (float   *)v2_aligned_alloc((size_t)GO_MAX_PF * (size_t)GO_MAX_TOPK * sizeof(float));
+    if (!GO.k_cache || !GO.v_cache || !GO.x_buf || !GO.xn_buf || !GO.q_buf ||
+        !GO.k_buf || !GO.v_buf || !GO.attn_buf || !GO.o_buf || !GO.moe_out ||
+        !GO.exp_gate || !GO.exp_up || !GO.exp_in || !GO.exp_down || !GO.exp_tmp ||
+        !GO.rank_out || !GO.scores_buf || !GO.tmp_h_buf ||
+        !GO.tok_eids_buf || !GO.tok_ewts_buf || !GO.pair_tok_buf || !GO.pair_rnk_buf || !GO.pair_wt_buf) {
+        goto fail;
+    }
+    if (spec->tap_layers[0] >= 0) {
+        GO.tap_buf = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * 3u * (size_t)H * sizeof(float));
+        if (!GO.tap_buf) goto fail;
+    }
+
+    GO.prefill_bypass = 1;
+    GO.active = 1;
+    return 0;
+
+fail:
+    go_free_partial();
+    return -1;
+}
+
+void tripi_v2_gptoss_free(void) {
+    if (!GO.active) return;
+    go_free_partial();
 }
 
 int tripi_v2_gptoss_set_lora(const TriPiLoraSpec *spec) {
@@ -1224,9 +1283,15 @@ void tripi_v2_gptoss_reset_prefetch_stats(void) {
 
 int32_t tripi_v2_gptoss_prefill(const int32_t *ids, int n, int pos0, float *out_h_opt, int do_head) {
     const TriPiGptOssSpec *s = &GO.spec;
-    if (!GO.active || n <= 0 || pos0 < 0 || pos0 + n > s->tmax) {
+    if (!GO.active || !ids || n <= 0 || pos0 < 0 || n > s->tmax - pos0) {
         GO.last_err = -2;
         return -1;
+    }
+    for (int i = 0; i < n; i++) {
+        if (ids[i] < 0 || ids[i] >= s->vocab) {
+            GO.last_err = -2;
+            return -1;
+        }
     }
     int done = 0;
     while (done < n) {
@@ -1237,7 +1302,7 @@ int32_t tripi_v2_gptoss_prefill(const int32_t *ids, int n, int pos0, float *out_
         done += cur;
     }
     const float *last_x = GO.x_buf + (size_t)(GO.last_n - 1) * s->H;
-    float h_norm[4096];
+    float *h_norm = GO.tmp_h_buf;
     v2_rmsnorm(last_x, s->output_norm, s->H, s->eps, h_norm);
     if (out_h_opt) memcpy(out_h_opt, h_norm, (size_t)s->H * sizeof(float));
     if (!do_head) return -1;
@@ -1246,13 +1311,13 @@ int32_t tripi_v2_gptoss_prefill(const int32_t *ids, int n, int pos0, float *out_
 
 int32_t tripi_v2_gptoss_step(int32_t tok, int pos, float *out_h_opt, int head_r0, int head_r1, float *out_best_val) {
     const TriPiGptOssSpec *s = &GO.spec;
-    if (!GO.active || pos < 0 || pos >= s->tmax) {
+    if (!GO.active || pos < 0 || pos >= s->tmax || tok < 0 || tok >= s->vocab) {
         GO.last_err = -2;
         return -1;
     }
     go_forward_chunk(&tok, 1, pos);
     if (GO.last_err != 0) return -1;
-    float h_norm[4096];
+    float *h_norm = GO.tmp_h_buf;
     v2_rmsnorm(GO.x_buf, s->output_norm, s->H, s->eps, h_norm);
     if (out_h_opt) memcpy(out_h_opt, h_norm, (size_t)s->H * sizeof(float));
     if (head_r1 <= head_r0) return -1;
@@ -1266,12 +1331,21 @@ void tripi_v2_gptoss_logits(const float *h_final, float *out_logits) {
 
 void tripi_v2_gptoss_verify_batch(const int32_t *ids, int M_tok, int pos0, int32_t *out_argmax, float *out_h_opt) {
     const TriPiGptOssSpec *s = &GO.spec;
-    if (!GO.active || M_tok <= 0 || M_tok > GO_MAX_PF || pos0 < 0 || pos0 + M_tok > s->tmax) {
+    if (!GO.active || !ids || M_tok <= 0 || M_tok > GO_MAX_PF || pos0 < 0 || M_tok > s->tmax - pos0) {
         GO.last_err = -2;
         if (out_argmax && M_tok > 0) {
             for (int i = 0; i < M_tok; i++) out_argmax[i] = -1;
         }
         return;
+    }
+    for (int i = 0; i < M_tok; i++) {
+        if (ids[i] < 0 || ids[i] >= s->vocab) {
+            GO.last_err = -2;
+            if (out_argmax) {
+                for (int j = 0; j < M_tok; j++) out_argmax[j] = -1;
+            }
+            return;
+        }
     }
     GO.in_verify = 1;
     GO.spec_keep_rows = 0; /* GPT-OSS masking remains disabled until full non-KV snapshot/restore exists */
@@ -1329,6 +1403,9 @@ typedef struct {
     float          *ff_up;      // [GO_MAX_PF, FF]
     float          *enc_tmp;    // [GO_MAX_PF, H_in_enc]
     float          *scores_buf; // [V2_MAX_THREADS, tmax]
+    float          *e_tmp;      // [H]
+    float          *ffn_inp;    // [H]
+    float          *h_norm;     // [H]
 } TriPiEagle3State;
 
 static TriPiEagle3State g_default_e3_state;
@@ -1336,7 +1413,7 @@ static _Thread_local TriPiEagle3State *g_cur_e3_state = &g_default_e3_state;
 #define E3 (*g_cur_e3_state)
 
 TriPiV2GptOssCtx *tripi_v2_gptoss_ctx_create(void) {
-    TriPiV2GptOssCtx *ctx = (TriPiV2GptOssCtx *)calloc(1, sizeof(TriPiV2GptOssCtx));
+    TriPiV2GptOssCtx *ctx = (TriPiV2GptOssCtx *)v2_aligned_calloc(sizeof(TriPiV2GptOssCtx));
     if (!ctx) return NULL;
     ctx->e3_buf = calloc(1, sizeof(TriPiEagle3State));
     if (!ctx->e3_buf) {
@@ -1356,55 +1433,90 @@ TriPiV2GptOssCtx *tripi_v2_gptoss_ctx_bind(TriPiV2GptOssCtx *ctx) {
 
 void tripi_v2_gptoss_ctx_destroy(TriPiV2GptOssCtx *ctx) {
     if (!ctx) return;
+    V2ActBuf *prev_abuf = g_cur_ABUF;
     TriPiV2GptOssCtx *prev = tripi_v2_gptoss_ctx_bind(ctx);
     tripi_v2_eagle3_free();
     tripi_v2_gptoss_free();
     tripi_v2_gptoss_ctx_bind(prev == ctx ? NULL : prev);
+    if (prev_abuf && prev_abuf != &ctx->act_buf) {
+        g_cur_ABUF = prev_abuf;
+    }
     free(ctx->e3_buf);
     free(ctx);
 }
 
-int tripi_v2_eagle3_init(const TriPiEagle3Spec *spec) {
-    tripi_v2_eagle3_free();
-    memset(&E3, 0, sizeof(E3));
-    E3.spec = *spec;
-    E3.q_dim = spec->NH * spec->HD;
-    E3.kv_dim = spec->NKV * spec->HD;
-    E3.half_d = spec->HD / 2;
-
-    E3.rope_cos = (float *)v2_aligned_alloc((size_t)spec->tmax * E3.half_d * sizeof(float));
-    E3.rope_sin = (float *)v2_aligned_alloc((size_t)spec->tmax * E3.half_d * sizeof(float));
-    go_build_yarn_tables(
-        spec->tmax, spec->HD, spec->rope_theta, spec->rope_factor, spec->rope_orig_ctx,
-        spec->yarn_beta_fast, spec->yarn_beta_slow, spec->yarn_attn_factor, spec->yarn_log_mul,
-        E3.rope_cos, E3.rope_sin
-    );
-
-    E3.k_cache    = (__fp16 *)v2_aligned_alloc((size_t)spec->tmax * E3.kv_dim * sizeof(__fp16));
-    E3.v_cache    = (__fp16 *)v2_aligned_alloc((size_t)spec->tmax * E3.kv_dim * sizeof(__fp16));
-    E3.cat_buf    = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * (2 * spec->H) * sizeof(float));
-    E3.q_buf      = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * E3.q_dim * sizeof(float));
-    E3.k_buf      = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * E3.kv_dim * sizeof(float));
-    E3.v_buf      = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * E3.kv_dim * sizeof(float));
-    E3.attn_buf   = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * E3.q_dim * sizeof(float));
-    E3.h_buf      = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * spec->H * sizeof(float));
-    E3.ff_gate    = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * spec->FF * sizeof(float));
-    E3.ff_up      = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * spec->FF * sizeof(float));
-    E3.enc_tmp    = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * spec->H_in_enc * sizeof(float));
-    E3.scores_buf = (float *)v2_aligned_alloc((size_t)V2_MAX_THREADS * spec->tmax * sizeof(float));
-    E3.active = 1;
-    return 0;
-}
-
-void tripi_v2_eagle3_free(void) {
-    if (!E3.active) return;
+static void e3_free_partial(void) {
     free(E3.rope_cos); free(E3.rope_sin);
     free(E3.k_cache);  free(E3.v_cache);
     free(E3.cat_buf);  free(E3.q_buf); free(E3.k_buf); free(E3.v_buf);
     free(E3.attn_buf); free(E3.h_buf);
     free(E3.ff_gate);  free(E3.ff_up);
     free(E3.enc_tmp);  free(E3.scores_buf);
+    free(E3.e_tmp);    free(E3.ffn_inp); free(E3.h_norm);
     memset(&E3, 0, sizeof(E3));
+}
+
+int tripi_v2_eagle3_init(const TriPiEagle3Spec *spec) {
+    if (!spec) return -1;
+    if (spec->H <= 0 || spec->H > V2_MAX_K / 2 || (spec->H & 3) != 0) return -1;
+    if (spec->H_in_enc <= 0 || spec->H_in_enc > V2_MAX_K) return -1;
+    if (spec->HD <= 0 || (spec->HD & 7) != 0) return -1;
+    if (spec->NH <= 0 || spec->NKV <= 0 || (spec->NH % spec->NKV) != 0 || spec->NH > V2_MAX_K / spec->HD) return -1;
+    if (spec->FF <= 0 || spec->FF > V2_MAX_K) return -1;
+    if (spec->tmax <= 0 || spec->vocab <= 0) return -1;
+
+    const int q_dim = spec->NH * spec->HD;
+    const int kv_dim = spec->NKV * spec->HD;
+    if ((size_t)spec->tmax > SIZE_MAX / ((size_t)kv_dim * sizeof(__fp16))) return -1;
+    if ((size_t)spec->tmax > SIZE_MAX / ((size_t)V2_MAX_THREADS * sizeof(float))) return -1;
+
+    tripi_v2_eagle3_free();
+    memset(&E3, 0, sizeof(E3));
+    E3.spec = *spec;
+    E3.q_dim = q_dim;
+    E3.kv_dim = kv_dim;
+    E3.half_d = spec->HD / 2;
+
+    E3.rope_cos = (float *)v2_aligned_alloc((size_t)spec->tmax * (size_t)E3.half_d * sizeof(float));
+    E3.rope_sin = (float *)v2_aligned_alloc((size_t)spec->tmax * (size_t)E3.half_d * sizeof(float));
+    if (!E3.rope_cos || !E3.rope_sin) goto fail;
+    if (go_build_yarn_tables(
+            spec->tmax, spec->HD, spec->rope_theta, spec->rope_factor, spec->rope_orig_ctx,
+            spec->yarn_beta_fast, spec->yarn_beta_slow, spec->yarn_attn_factor, spec->yarn_log_mul,
+            E3.rope_cos, E3.rope_sin
+        ) != 0) goto fail;
+
+    E3.k_cache    = (__fp16 *)v2_aligned_alloc((size_t)spec->tmax * (size_t)E3.kv_dim * sizeof(__fp16));
+    E3.v_cache    = (__fp16 *)v2_aligned_alloc((size_t)spec->tmax * (size_t)E3.kv_dim * sizeof(__fp16));
+    E3.cat_buf    = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * (size_t)(2 * spec->H) * sizeof(float));
+    E3.q_buf      = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * (size_t)E3.q_dim * sizeof(float));
+    E3.k_buf      = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * (size_t)E3.kv_dim * sizeof(float));
+    E3.v_buf      = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * (size_t)E3.kv_dim * sizeof(float));
+    E3.attn_buf   = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * (size_t)E3.q_dim * sizeof(float));
+    E3.h_buf      = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * (size_t)spec->H * sizeof(float));
+    E3.ff_gate    = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * (size_t)spec->FF * sizeof(float));
+    E3.ff_up      = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * (size_t)spec->FF * sizeof(float));
+    E3.enc_tmp    = (float *)v2_aligned_alloc((size_t)GO_MAX_PF * (size_t)spec->H_in_enc * sizeof(float));
+    E3.scores_buf = (float *)v2_aligned_alloc((size_t)V2_MAX_THREADS * (size_t)spec->tmax * sizeof(float));
+    E3.e_tmp      = (float *)v2_aligned_alloc((size_t)spec->H * sizeof(float));
+    E3.ffn_inp    = (float *)v2_aligned_alloc((size_t)spec->H * sizeof(float));
+    E3.h_norm     = (float *)v2_aligned_alloc((size_t)spec->H * sizeof(float));
+    if (!E3.k_cache || !E3.v_cache || !E3.cat_buf || !E3.q_buf || !E3.k_buf || !E3.v_buf ||
+        !E3.attn_buf || !E3.h_buf || !E3.ff_gate || !E3.ff_up || !E3.enc_tmp || !E3.scores_buf ||
+        !E3.e_tmp || !E3.ffn_inp || !E3.h_norm) {
+        goto fail;
+    }
+    E3.active = 1;
+    return 0;
+
+fail:
+    e3_free_partial();
+    return -1;
+}
+
+void tripi_v2_eagle3_free(void) {
+    if (!E3.active) return;
+    e3_free_partial();
 }
 
 void tripi_v2_eagle3_reset_kv(void) {
@@ -1412,6 +1524,7 @@ void tripi_v2_eagle3_reset_kv(void) {
 }
 
 void tripi_v2_eagle3_encode(const float *feats_3h, int M, float *out_g) {
+    if (!E3.active || !feats_3h || !out_g || M <= 0) return;
     const TriPiEagle3Spec *s = &E3.spec;
     int done = 0;
     while (done < M) {
@@ -1431,10 +1544,15 @@ void tripi_v2_eagle3_encode(const float *feats_3h, int M, float *out_g) {
 }
 
 void tripi_v2_eagle3_feed_batch(const int32_t *toks, const float *g_rows, int M, int pos0) {
+    if (!E3.active || !toks || !g_rows || M <= 0) return;
     const TriPiEagle3Spec *s = &E3.spec;
+    if (pos0 < 0 || M > s->tmax - pos0) return;
+    for (int i = 0; i < M; i++) {
+        if (toks[i] < 0 || toks[i] >= s->vocab) return;
+    }
     const int H = s->H, NKV = s->NKV, HD = s->HD;
     const size_t emb_rb = tripi_ggml_row_bytes(s->tok_embd_type, H);
-    float e_tmp[4096];
+    float *e_tmp = E3.e_tmp;
     int done = 0;
     while (done < M) {
         int cur = (M - done > GO_MAX_PF) ? GO_MAX_PF : (M - done);
@@ -1460,10 +1578,12 @@ int32_t tripi_v2_eagle3_step(
     int32_t tok, int pos, const float *g_in, float *out_h_next,
     int head_r0, int head_r1, float *out_best_val
 ) {
+    if (!E3.active || !g_in) return -1;
     const TriPiEagle3Spec *s = &E3.spec;
+    if (pos < 0 || pos >= s->tmax || tok < 0 || tok >= s->vocab) return -1;
     const int H = s->H, NH = s->NH, NKV = s->NKV, HD = s->HD, FF = s->FF;
     const size_t emb_rb = tripi_ggml_row_bytes(s->tok_embd_type, H);
-    float e_tmp[4096], ffn_inp[4096], h_norm[4096];
+    float *e_tmp = E3.e_tmp, *ffn_inp = E3.ffn_inp, *h_norm = E3.h_norm;
 
     tripi_dequant_row(s->tok_embd + (size_t)tok * emb_rb, s->tok_embd_type, H, e_tmp);
     v2_rmsnorm(e_tmp, s->attn_norm,   H, s->eps, E3.cat_buf);

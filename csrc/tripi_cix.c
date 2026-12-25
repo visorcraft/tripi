@@ -11,6 +11,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,16 +37,30 @@ static inline void line_inval(const volatile void *p) { __asm__ volatile("dc civ
 static inline void dsb_sy(void) { __asm__ volatile("dsb sy" ::: "memory"); }
 
 void tripi_inval(void *ptr, size_t nbytes) {
-    uintptr_t p = (uintptr_t)ptr & ~(uintptr_t)63;
-    uintptr_t end = ((uintptr_t)ptr + nbytes + 63) & ~(uintptr_t)63;
-    for (; p < end; p += 64) line_inval((const void *)p);
+    if (!ptr || nbytes == 0) return;
+    uintptr_t start = (uintptr_t)ptr;
+    if (nbytes - 1u > UINTPTR_MAX - start) return;
+    uintptr_t p = start & ~(uintptr_t)63u;
+    uintptr_t end_line = (start + (nbytes - 1u)) & ~(uintptr_t)63u;
+    for (;;) {
+        line_inval((const void *)p);
+        if (p == end_line) break;
+        p += 64u;
+    }
     dsb_sy();
 }
 
 void tripi_clean(void *ptr, size_t nbytes) {
-    uintptr_t p = (uintptr_t)ptr & ~(uintptr_t)63;
-    uintptr_t end = ((uintptr_t)ptr + nbytes + 63) & ~(uintptr_t)63;
-    for (; p < end; p += 64) line_clean((const void *)p);
+    if (!ptr || nbytes == 0) return;
+    uintptr_t start = (uintptr_t)ptr;
+    if (nbytes - 1u > UINTPTR_MAX - start) return;
+    uintptr_t p = start & ~(uintptr_t)63u;
+    uintptr_t end_line = (start + (nbytes - 1u)) & ~(uintptr_t)63u;
+    for (;;) {
+        line_clean((const void *)p);
+        if (p == end_line) break;
+        p += 64u;
+    }
     dsb_sy();
 }
 
@@ -725,6 +740,8 @@ static struct {
     float   *cpu_head_xs_vec;
     float   *cpu_head_xs_us;
     float   *cpu_head_xsum_us;
+    float   *head_h_norm;
+    size_t   head_h_norm_cap;
     int      head_cur_M;
     double   cpu_head_t0, cpu_head_last_ms;
 
@@ -885,6 +902,11 @@ static void cix_record_gpu_fault(uint32_t dom_mask, int reason, const char *deta
     if (cb) cb(dom_mask, reason, detail);
 }
 
+/* Leaf mutex synchronizing all Vulkan S.q, S.pool, S.dpool, vkDeviceWaitIdle, and
+ * ensure_vk_init() operations across tripi_cix.c and tripi_gpu_v4.inc.
+ * Strict lock hierarchy: g_cix_pool_mu -> g_shb_mu -> g_vk_q_mu (never invert). */
+static pthread_mutex_t g_vk_q_mu = PTHREAD_MUTEX_INITIALIZER;
+
 // =========================================================================
 // Vulkan helpers (R8 TriPiVkCommon error propagation, zero library abort())
 // =========================================================================
@@ -903,7 +925,11 @@ static void free_vbuf(VBuf *b) {
 static void free_vpipe(VPipe *p) {
     if (!p) return;
     if (S.dev) {
-        if (p->ds && S.dpool) vkFreeDescriptorSets(S.dev, S.dpool, 1, &p->ds);
+        if (p->ds && S.dpool) {
+            pthread_mutex_lock(&g_vk_q_mu);
+            vkFreeDescriptorSets(S.dev, S.dpool, 1, &p->ds);
+            pthread_mutex_unlock(&g_vk_q_mu);
+        }
         if (p->pipe) vkDestroyPipeline(S.dev, p->pipe, NULL);
         if (p->sm)   vkDestroyShaderModule(S.dev, p->sm, NULL);
         if (p->pl)   vkDestroyPipelineLayout(S.dev, p->pl, NULL);
@@ -1024,7 +1050,9 @@ static TriPiVkStatus mk_vpipe(const char *spv_path, int n_bind, VBuf **arr, uint
     }
 
     VkDescriptorSetAllocateInfo dsai = { .sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool=S.dpool, .descriptorSetCount=1, .pSetLayouts=&p.dsl };
+    pthread_mutex_lock(&g_vk_q_mu);
     vr = vkAllocateDescriptorSets(S.dev, &dsai, &p.ds);
+    pthread_mutex_unlock(&g_vk_q_mu);
     if (vr != VK_SUCCESS) {
         free_vpipe(&p);
         cix_vk_log(TRIPI_VK_ERR_PIPELINE, vr, "vkAllocateDescriptorSets", __LINE__);
@@ -1050,16 +1078,27 @@ static int ensure_vk_init(void) {
                 (unsigned)__atomic_load_n(&g_cix_fault_mask, __ATOMIC_ACQUIRE));
         return -1;
     }
-    if (S.vk_ready) return 0;
+    pthread_mutex_lock(&g_vk_q_mu);
+    if (S.vk_ready) {
+        pthread_mutex_unlock(&g_vk_q_mu);
+        return 0;
+    }
     VkApplicationInfo app = { .sType=VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion=VK_API_VERSION_1_3 };
     VkInstanceCreateInfo ici = { .sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo=&app };
-    VK_CHECK_RET(vkCreateInstance(&ici, NULL, &S.inst));
+    VkResult vr = vkCreateInstance(&ici, NULL, &S.inst);
+    if (vr != VK_SUCCESS) {
+        cix_vk_log(TRIPI_VK_ERR_VK_CALL, vr, "vkCreateInstance", __LINE__);
+        S.inst = VK_NULL_HANDLE;
+        pthread_mutex_unlock(&g_vk_q_mu);
+        return -1;
+    }
     uint32_t nd = 0;
-    VkResult vr = vkEnumeratePhysicalDevices(S.inst, &nd, NULL);
+    vr = vkEnumeratePhysicalDevices(S.inst, &nd, NULL);
     if (vr != VK_SUCCESS || nd == 0) {
         cix_vk_log(TRIPI_VK_ERR_NO_DEVICE, vr, "vkEnumeratePhysicalDevices", __LINE__);
         vkDestroyInstance(S.inst, NULL);
         S.inst = VK_NULL_HANDLE;
+        pthread_mutex_unlock(&g_vk_q_mu);
         return -2;
     }
     if (nd > 8) nd = 8;
@@ -1069,6 +1108,7 @@ static int ensure_vk_init(void) {
         cix_vk_log(TRIPI_VK_ERR_NO_DEVICE, vr, "vkEnumeratePhysicalDevices", __LINE__);
         vkDestroyInstance(S.inst, NULL);
         S.inst = VK_NULL_HANDLE;
+        pthread_mutex_unlock(&g_vk_q_mu);
         return -2;
     }
     S.phys = VK_NULL_HANDLE;
@@ -1080,6 +1120,7 @@ static int ensure_vk_init(void) {
         cix_vk_log(TRIPI_VK_ERR_NO_DEVICE, VK_SUCCESS, "integrated GPU lookup", __LINE__);
         vkDestroyInstance(S.inst, NULL);
         S.inst = VK_NULL_HANDLE;
+        pthread_mutex_unlock(&g_vk_q_mu);
         return -2;
     }
     uint32_t nq = 0; vkGetPhysicalDeviceQueueFamilyProperties(S.phys, &nq, NULL);
@@ -1092,6 +1133,7 @@ static int ensure_vk_init(void) {
         vkDestroyInstance(S.inst, NULL);
         S.inst = VK_NULL_HANDLE;
         S.phys = VK_NULL_HANDLE;
+        pthread_mutex_unlock(&g_vk_q_mu);
         return -2;
     }
     float prio = 1.0f;
@@ -1113,6 +1155,7 @@ static int ensure_vk_init(void) {
         vkDestroyInstance(S.inst, NULL);
         S.inst = VK_NULL_HANDLE;
         S.phys = VK_NULL_HANDLE;
+        pthread_mutex_unlock(&g_vk_q_mu);
         return -1;
     }
     vkGetDeviceQueue(S.dev, S.qf, 0, &S.q);
@@ -1123,6 +1166,7 @@ static int ensure_vk_init(void) {
         vkDestroyDevice(S.dev, NULL);
         vkDestroyInstance(S.inst, NULL);
         S.dev = VK_NULL_HANDLE; S.inst = VK_NULL_HANDLE; S.phys = VK_NULL_HANDLE;
+        pthread_mutex_unlock(&g_vk_q_mu);
         return -1;
     }
     VkDescriptorPoolSize dps = { .type=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount=256 };
@@ -1134,9 +1178,11 @@ static int ensure_vk_init(void) {
         vkDestroyDevice(S.dev, NULL);
         vkDestroyInstance(S.inst, NULL);
         S.pool = VK_NULL_HANDLE; S.dev = VK_NULL_HANDLE; S.inst = VK_NULL_HANDLE; S.phys = VK_NULL_HANDLE;
+        pthread_mutex_unlock(&g_vk_q_mu);
         return -1;
     }
     S.vk_ready = 1;
+    pthread_mutex_unlock(&g_vk_q_mu);
     return 0;
 }
 
@@ -3305,9 +3351,13 @@ static void worker_run_chain(WorkerState *w) {
                     *gflag = 0;
                     dsb_sy();
                     VkSubmitInfo sbi = { .sType=VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount=1, .pCommandBuffers=&S.gc_cur_cbs[s] };
+                    pthread_mutex_lock(&g_vk_q_mu);
                     VkResult svr = vkQueueSubmit(S.q, 1, &sbi, S.gc_use_fence ? S.gc_fence : VK_NULL_HANDLE);
+                    pthread_mutex_unlock(&g_vk_q_mu);
                     if (svr != VK_SUCCESS) {
                         cix_vk_log(TRIPI_VK_ERR_VK_CALL, svr, "vkQueueSubmit(chain)", __LINE__);
+                        __atomic_store_n(&S.gc_faulted, 1, __ATOMIC_RELEASE);
+                        cix_record_gpu_fault(CIX_DEV_GPU_ALL_BITS, CIX_FAULT_GPU_CHAIN_TO, "vkQueueSubmit(chain) error");
                         __atomic_store_n(&S.chain_gpu_err, 1, __ATOMIC_RELEASE);
                         if (S.chain_stats.err == 0) S.chain_stats.err = -(s + 1);
                         __atomic_store_n(&S.chain_gpu_ready, 1, __ATOMIC_RELEASE);
@@ -4346,8 +4396,10 @@ static int q6_k_fp32_topk_range(const uint8_t *emb, const float *hn, int v0, int
 // =========================================================================
 static void *pool_worker_fn(void *arg) {
     WorkerState *w = (WorkerState *)arg;
-    cpu_set_t cs; CPU_ZERO(&cs); CPU_SET(w->cpu_id, &cs);
-    pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
+    if (w->cpu_id >= 0 && w->cpu_id < CPU_SETSIZE) {
+        cpu_set_t cs; CPU_ZERO(&cs); CPU_SET(w->cpu_id, &cs);
+        pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
+    }
 
     int last = 0;
     while (1) {
@@ -4436,8 +4488,10 @@ static void *pool_worker_fn(void *arg) {
 
 static void *prep_a520_worker_fn(void *arg) {
     int cid = *(int *)arg;
-    cpu_set_t cs; CPU_ZERO(&cs); CPU_SET(cid, &cs);
-    pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
+    if (cid >= 0 && cid < CPU_SETSIZE) {
+        cpu_set_t cs; CPU_ZERO(&cs); CPU_SET(cid, &cs);
+        pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
+    }
     int last_ep = 0;
     while (1) {
         int ep;
@@ -4862,7 +4916,7 @@ static double read_cpu_max_mhz(int cpu) {
     return mhz;
 }
 
-int tripi_init_pool(int n_threads, const int *cpu_ids) {
+static int tripi_init_pool_locked(int n_threads, const int *cpu_ids) {
     if (S.pool_ready) return 0;
     /* S is static zero-initialized (and zeroed by tripi_shutdown); preserve any
      * already-initialized Vulkan / GPU-head / drafter state when initializing the pool lazily. */
@@ -4872,16 +4926,25 @@ int tripi_init_pool(int n_threads, const int *cpu_ids) {
     S.a520_gen = 0;
     S.a520_job = 0;
     S.a520_done = 0;
+    S.nt_a520 = 0;
+    S.prep_a520_ready = 0;
     S.dn_blks_skipped = 0;
     S.dn_blks_total = 0;
     S.head_a520_quads = 0;
     S.head_a720_quads = 0;
     static const int legacy_cpus[7] = { 9, 10, 11, 5, 6, 7, 8 };
+    static const int legacy_extra[5] = { 0, 1, 2, 3, 4 };
+    const int n_def = (int)(sizeof(legacy_cpus) / sizeof(legacy_cpus[0]));
+    const int n_extra = (int)(sizeof(legacy_extra) / sizeof(legacy_extra[0]));
     const TriPiCpuTopo *topo = tripi_cpu_topo();
     const int *def_cpus = topo->valid ? topo->workers : legacy_cpus;
     if (n_threads <= 0) n_threads = 7;
     if (n_threads > MAX_THREADS) n_threads = MAX_THREADS;
     S.nt = n_threads;
+
+    int created_main = 0;
+    int created_a520 = 0;
+    int created_prep = 0;
 
     S.chain_xq_i8mm  = aligned_alloc(64, 24 * (MAX_K_CHAIN / 32) * 64);
     S.chain_xs       = aligned_alloc(64, 48 * (MAX_K_CHAIN / 32) * 4);
@@ -4889,6 +4952,11 @@ int tripi_init_pool(int n_threads, const int *cpu_ids) {
     S.chain_xs_us    = aligned_alloc(64, 24 * (MAX_K_CHAIN / 32) * 16);
     S.chain_xsum_us  = aligned_alloc(64, 24 * (MAX_K_CHAIN / 32) * 16);
     S.chain_blk_skip = aligned_alloc(64, (MAX_K_CHAIN / 64 + 63) & ~63ULL);
+    if (!S.chain_xq_i8mm || !S.chain_xs || !S.chain_xs_vec ||
+        !S.chain_xs_us || !S.chain_xsum_us || !S.chain_blk_skip) {
+        fprintf(stderr, "[tripi_cix] tripi_init_pool: aligned_alloc failed\n");
+        goto fail;
+    }
     const char *sp_env = getenv("TRIPI_DN_SPARSE_THRESH");
     S.dn_sparse_thresh = sp_env ? (float)atof(sp_env) : 0.0f;
     const char *qbs = getenv("TRIPI_QBLK_SMALL");
@@ -4909,10 +4977,28 @@ int tripi_init_pool(int n_threads, const int *cpu_ids) {
     // Compute clock-weighted prefix sums so 1.9 / 1.8 / 1.6 GHz A720 clusters finish simultaneously!
     double tot_w = 0.0, cw[MAX_THREADS];
     for (int i = 0; i < S.nt; i++) {
-        int cid = cpu_ids ? cpu_ids[i] : def_cpus[i];
+        int cid;
+        if (cpu_ids) {
+            cid = cpu_ids[i];
+        } else if (i < n_def) {
+            cid = def_cpus[i];
+        } else if (topo->valid) {
+            int ex = i - n_def;
+            if (ex == 0) {
+                cid = topo->host;
+            } else if (topo->n_little > 0) {
+                cid = topo->little[(ex - 1) % topo->n_little];
+            } else {
+                cid = def_cpus[i % n_def];
+            }
+        } else {
+            int ex = i - n_def;
+            cid = legacy_extra[ex % n_extra];
+        }
         S.ws[i].tid = i;
         S.ws[i].cpu_id = cid;
         cw[i] = read_cpu_max_mhz(cid);
+        if (cw[i] <= 0.0) cw[i] = 1000.0;
         tot_w += cw[i];
     }
     S.w_pref[0] = 0.0;
@@ -4954,36 +5040,94 @@ int tripi_init_pool(int n_threads, const int *cpu_ids) {
     }
 
     for (int i = 0; i < S.nt; i++) {
-        pthread_create(&S.threads[i], NULL, pool_worker_fn, &S.ws[i]);
+        if (pthread_create(&S.threads[i], NULL, pool_worker_fn, &S.ws[i]) != 0) {
+            fprintf(stderr, "[tripi_cix] pthread_create(pool_worker %d/%d) failed\n", i, S.nt);
+            goto fail;
+        }
+        created_main++;
     }
     const char *a520_env = getenv("TRIPI_A520_HEAD");
     S.a520_head_mode = a520_env ? atoi(a520_env) : 0;
     int a520_cpus[4] = { 1, 2, 3, 4 };
-    if (topo->valid) for (int i = 0; i < 4; i++) a520_cpus[i] = topo->little[i < topo->n_little ? i : topo->n_little - 1];
+    if (topo->valid && topo->n_little > 0) {
+        for (int i = 0; i < 4; i++) a520_cpus[i] = topo->little[i < topo->n_little ? i : topo->n_little - 1];
+    }
     if (S.a520_head_mode == 1) {
         S.nt_a520 = 4;
         for (int i = 0; i < S.nt_a520; i++) {
             S.ws_a520[i].tid = i;
             S.ws_a520[i].cpu_id = a520_cpus[i];
-            pthread_create(&S.a520_threads[i], NULL, a520_worker_fn, &S.ws_a520[i]);
+            if (pthread_create(&S.a520_threads[i], NULL, a520_worker_fn, &S.ws_a520[i]) != 0) {
+                fprintf(stderr, "[tripi_cix] pthread_create(a520_worker %d/%d) failed\n", i, S.nt_a520);
+                goto fail;
+            }
+            created_a520++;
         }
     }
     if (S.a520_prep_mode == 2) {
         int pcpus[3] = { 2, 3, 4 };
-        if (topo->valid) for (int i = 0; i < 3; i++) pcpus[i] = topo->little[(i + 1) < topo->n_little ? i + 1 : topo->n_little - 1];
+        if (topo->valid && topo->n_little > 0) {
+            for (int i = 0; i < 3; i++) pcpus[i] = topo->little[(i + 1) < topo->n_little ? i + 1 : topo->n_little - 1];
+        }
         S.prep_a520_epoch = 0;
         for (int i = 0; i < 3; i++) {
             S.prep_a520_cpus[i] = pcpus[i];
-            pthread_create(&S.prep_a520_threads[i], NULL, prep_a520_worker_fn, &S.prep_a520_cpus[i]);
+            if (pthread_create(&S.prep_a520_threads[i], NULL, prep_a520_worker_fn, &S.prep_a520_cpus[i]) != 0) {
+                fprintf(stderr, "[tripi_cix] pthread_create(prep_a520_worker %d/3) failed\n", i);
+                goto fail;
+            }
+            created_prep++;
         }
         S.prep_a520_ready = 1;
     }
     S.pool_ready = 1;
     return 0;
+
+fail:
+    if (created_prep > 0) {
+        __atomic_store_n(&S.prep_a520_epoch, -1, __ATOMIC_RELEASE);
+        syscall(SYS_futex, &S.prep_a520_epoch, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+        for (int i = 0; i < created_prep; i++) pthread_join(S.prep_a520_threads[i], NULL);
+        S.prep_a520_ready = 0;
+        S.prep_a520_epoch = 0;
+    }
+    if (created_a520 > 0) {
+        S.nt_a520 = created_a520;
+        dispatch_a520(JOB_STOP);
+        for (int i = 0; i < created_a520; i++) pthread_join(S.a520_threads[i], NULL);
+    }
+    S.nt_a520 = 0;
+    if (created_main > 0) {
+        dispatch_pool(JOB_STOP);
+        for (int i = 0; i < created_main; i++) pthread_join(S.threads[i], NULL);
+    }
+    free(S.chain_xq_i8mm);  S.chain_xq_i8mm  = NULL;
+    free(S.chain_xs);       S.chain_xs       = NULL;
+    free(S.chain_xs_vec);   S.chain_xs_vec   = NULL;
+    free(S.chain_xs_us);    S.chain_xs_us    = NULL;
+    free(S.chain_xsum_us);  S.chain_xsum_us  = NULL;
+    free(S.chain_blk_skip); S.chain_blk_skip = NULL;
+    S.nt = 0;
+    S.pool_ready = 0;
+    S.job_gen = 0; S.job_type = 0; S.job_done = 0;
+    S.a520_gen = 0; S.a520_job = 0; S.a520_done = 0;
+    return -1;
+}
+
+int tripi_init_pool(int n_threads, const int *cpu_ids) {
+    pthread_mutex_lock(&g_cix_pool_mu);
+    int rc = tripi_init_pool_locked(n_threads, cpu_ids);
+    pthread_mutex_unlock(&g_cix_pool_mu);
+    return rc;
 }
 
 void tripi_set_worker_weights(int geo_bucket, const double *weights) {
-    if (!S.pool_ready || !weights) return;
+    if (!weights) return;
+    pthread_mutex_lock(&g_cix_pool_mu);
+    if (!S.pool_ready) {
+        pthread_mutex_unlock(&g_cix_pool_mu);
+        return;
+    }
     double tot = 0.0;
     for (int i = 0; i < S.nt; i++) tot += (weights[i] > 1e-6 ? weights[i] : 1e-6);
     double pref[MAX_THREADS + 1];
@@ -5001,6 +5145,7 @@ void tripi_set_worker_weights(int geo_bucket, const double *weights) {
     } else if (geo_bucket < 4) {
         for (int i = 0; i <= S.nt; i++) S.w_pref_m[geo_bucket][i] = pref[i];
     }
+    pthread_mutex_unlock(&g_cix_pool_mu);
 }
 
 int tripi_head_init(const char *spv_dir, int K,
@@ -5140,9 +5285,22 @@ static int init_gpu_head(const char *spv_dir, int K,
 
             VkCommandBufferAllocateInfo ai = { .sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
                 .commandPool=S.pool, .level=VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount=1 };
-            VK_CHECK_RET(vkAllocateCommandBuffers(S.dev, &ai, &S.cbs[m]));
+            pthread_mutex_lock(&g_vk_q_mu);
+            VkResult cbvr = vkAllocateCommandBuffers(S.dev, &ai, &S.cbs[m]);
+            if (cbvr != VK_SUCCESS) {
+                pthread_mutex_unlock(&g_vk_q_mu);
+                cix_vk_log(TRIPI_VK_ERR_VK_CALL, cbvr, "vkAllocateCommandBuffers(head_q4)", __LINE__);
+                return -1;
+            }
             VkCommandBufferBeginInfo bi = { .sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-            VK_CHECK_RET(vkBeginCommandBuffer(S.cbs[m], &bi));
+            cbvr = vkBeginCommandBuffer(S.cbs[m], &bi);
+            if (cbvr != VK_SUCCESS) {
+                vkFreeCommandBuffers(S.dev, S.pool, 1, &S.cbs[m]);
+                S.cbs[m] = VK_NULL_HANDLE;
+                pthread_mutex_unlock(&g_vk_q_mu);
+                cix_vk_log(TRIPI_VK_ERR_VK_CALL, cbvr, "vkBeginCommandBuffer(head_q4)", __LINE__);
+                return -1;
+            }
 
             vkCmdBindPipeline(S.cbs[m], VK_PIPELINE_BIND_POINT_COMPUTE, S.pipe_m8.pipe);
             vkCmdBindDescriptorSets(S.cbs[m], VK_PIPELINE_BIND_POINT_COMPUTE, S.pipe_m8.pl, 0, 1, &S.pipe_m8.ds, 0, NULL);
@@ -5178,7 +5336,15 @@ static int init_gpu_head(const char *spv_dir, int K,
                 .srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask=VK_ACCESS_HOST_READ_BIT };
             vkCmdPipelineBarrier(S.cbs[m], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                                  0, 1, &mb3, 0, NULL, 0, NULL);
-            VK_CHECK_RET(vkEndCommandBuffer(S.cbs[m]));
+            cbvr = vkEndCommandBuffer(S.cbs[m]);
+            if (cbvr != VK_SUCCESS) {
+                vkFreeCommandBuffers(S.dev, S.pool, 1, &S.cbs[m]);
+                S.cbs[m] = VK_NULL_HANDLE;
+                pthread_mutex_unlock(&g_vk_q_mu);
+                cix_vk_log(TRIPI_VK_ERR_VK_CALL, cbvr, "vkEndCommandBuffer(head_q4)", __LINE__);
+                return -1;
+            }
+            pthread_mutex_unlock(&g_vk_q_mu);
         }
         return 0;
     }
@@ -5272,9 +5438,22 @@ static int init_gpu_head(const char *spv_dir, int K,
 
         VkCommandBufferAllocateInfo ai = { .sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
             .commandPool=S.pool, .level=VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount=1 };
-        VK_CHECK_RET(vkAllocateCommandBuffers(S.dev, &ai, &S.cbs[m]));
+        pthread_mutex_lock(&g_vk_q_mu);
+        VkResult cbvr = vkAllocateCommandBuffers(S.dev, &ai, &S.cbs[m]);
+        if (cbvr != VK_SUCCESS) {
+            pthread_mutex_unlock(&g_vk_q_mu);
+            cix_vk_log(TRIPI_VK_ERR_VK_CALL, cbvr, "vkAllocateCommandBuffers(head)", __LINE__);
+            return -1;
+        }
         VkCommandBufferBeginInfo bi = { .sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-        VK_CHECK_RET(vkBeginCommandBuffer(S.cbs[m], &bi));
+        cbvr = vkBeginCommandBuffer(S.cbs[m], &bi);
+        if (cbvr != VK_SUCCESS) {
+            vkFreeCommandBuffers(S.dev, S.pool, 1, &S.cbs[m]);
+            S.cbs[m] = VK_NULL_HANDLE;
+            pthread_mutex_unlock(&g_vk_q_mu);
+            cix_vk_log(TRIPI_VK_ERR_VK_CALL, cbvr, "vkBeginCommandBuffer(head)", __LINE__);
+            return -1;
+        }
 
         VPipe *vp = (m == 1) ? &S.pipe_m1 : (m <= 4 ? &S.pipe_m4 : &S.pipe_m8);
         vkCmdBindPipeline(S.cbs[m], VK_PIPELINE_BIND_POINT_COMPUTE, vp->pipe);
@@ -5293,7 +5472,15 @@ static int init_gpu_head(const char *spv_dir, int K,
         uint32_t pcr[2] = { n_sg, (uint32_t)m };
         vkCmdPushConstants(S.cbs[m], S.pipe_red.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8, pcr);
         vkCmdDispatch(S.cbs[m], (uint32_t)m, 1, 1);
-        VK_CHECK_RET(vkEndCommandBuffer(S.cbs[m]));
+        cbvr = vkEndCommandBuffer(S.cbs[m]);
+        if (cbvr != VK_SUCCESS) {
+            vkFreeCommandBuffers(S.dev, S.pool, 1, &S.cbs[m]);
+            S.cbs[m] = VK_NULL_HANDLE;
+            pthread_mutex_unlock(&g_vk_q_mu);
+            cix_vk_log(TRIPI_VK_ERR_VK_CALL, cbvr, "vkEndCommandBuffer(head)", __LINE__);
+            return -1;
+        }
+        pthread_mutex_unlock(&g_vk_q_mu);
     }
     return 0;
 }
@@ -5304,7 +5491,7 @@ int tripi_head_init_fmt(const char *spv_dir, int K,
                        uint32_t cpu_buf_off, uint32_t cpu_buf_N,
                        const int8_t *cpu_wq_src, const uint16_t *cpu_ws_src,
                        const TriPiHeadSplit splits[13], int cpu_fmt) {
-    if (!S.pool_ready && cpu_buf_N > 0) tripi_init_pool(7, NULL);
+    if (!S.pool_ready && cpu_buf_N > 0 && tripi_init_pool(7, NULL) != 0) return -1;
     S.head_K = K;
     S.head_nb = K / 32;
     S.cpu_head_fmt = cpu_fmt;
@@ -5365,7 +5552,7 @@ int tripi_head_init_q4_g32(const char *spv_dir, int K,
                           uint32_t cpu_buf_off, uint32_t cpu_buf_N,
                           const uint8_t *cpu_u_src, const uint16_t *cpu_a_src, const uint16_t *cpu_b_src,
                           const TriPiHeadSplit splits[13]) {
-    if (!S.pool_ready && cpu_buf_N > 0) tripi_init_pool(7, NULL);
+    if (!S.pool_ready && cpu_buf_N > 0 && tripi_init_pool(7, NULL) != 0) return -1;
     S.head_K = K;
     S.head_nb = K / 32;
     S.cpu_head_fmt = 2;
@@ -5412,7 +5599,7 @@ int tripi_head_init_q4_hgsq(const char *spv_dir, int K,
                            const float *s_col, const float *h_diag,
                            const TriPiHeadSplit splits[13]) {
     (void)spv_dir;
-    if (!S.pool_ready && cpu_buf_N > 0) tripi_init_pool(7, NULL);
+    if (!S.pool_ready && cpu_buf_N > 0 && tripi_init_pool(7, NULL) != 0) return -1;
     S.head_K = K;
     S.head_nb = K / 32;
     S.cpu_head_fmt = 1;
@@ -5441,7 +5628,7 @@ int tripi_head_init_q4_g128_3way(const char *spv_dir, int K,
                                 const int8_t *cpu_wq_src, const uint16_t *cpu_ws_src,
                                 const float *s_col, const float *h_diag, int gsq_mode,
                                 const TriPiHeadSplit splits[13]) {
-    if (!S.pool_ready && cpu_buf_N > 0) tripi_init_pool(7, NULL);
+    if (!S.pool_ready && cpu_buf_N > 0 && tripi_init_pool(7, NULL) != 0) return -1;
     S.head_K = K;
     S.head_nb = K / 32;
     S.cpu_head_fmt = 1;
@@ -5502,7 +5689,7 @@ int tripi_head_init_prepacked(const char *spv_dir, int K, int cpu_fmt, int gpu_f
                              const uint8_t *cpu_w4_prepacked,
                              const int8_t *cpu_wq_flat_opt, const uint16_t *cpu_ws_opt,
                              const TriPiHeadSplit splits[13]) {
-    if (!S.pool_ready && cpu_buf_N > 0) tripi_init_pool(7, NULL);
+    if (!S.pool_ready && cpu_buf_N > 0 && tripi_init_pool(7, NULL) != 0) return -1;
     S.head_K = K;
     S.head_nb = K / 32;
     S.cpu_head_fmt = cpu_fmt;
@@ -5567,7 +5754,26 @@ void tripi_head_launch(const float *h_raw, const float *w_out, float eps, int M)
         return;
     }
 
-    float h_norm[12 * 8192] __attribute__((aligned(64)));
+    size_t need_floats = (size_t)M * (size_t)K;
+    if (!S.head_h_norm || S.head_h_norm_cap < need_floats) {
+        size_t alloc_floats = (size_t)12 * (size_t)K;
+        if (alloc_floats < need_floats) alloc_floats = need_floats;
+        size_t alloc_bytes = ((alloc_floats * sizeof(float)) + 63u) & ~(size_t)63u;
+        float *nbuf = (float *)aligned_alloc(64, alloc_bytes);
+        if (!nbuf) {
+            fprintf(stderr, "[tripi_cix] tripi_head_launch OOM allocating %zu bytes for h_norm\n", alloc_bytes);
+            g_tls_head_locked  = 1;
+            g_tls_head_M       = M;
+            g_tls_head_run_cpu = 0;
+            g_tls_head_run_gpu = 0;
+            g_tls_head_gpu_err = 1;
+            return;
+        }
+        free(S.head_h_norm);
+        S.head_h_norm = nbuf;
+        S.head_h_norm_cap = alloc_bytes / sizeof(float);
+    }
+    float *h_norm = S.head_h_norm;
     int8_t *gxq = run_gpu ? (int8_t *)S.b_xq.map : NULL;
     float  *gxs = run_gpu ? (float *)S.b_xs.map  : NULL;
     float   tmp_xs[256] __attribute__((aligned(64)));
@@ -5699,7 +5905,9 @@ void tripi_head_launch(const float *h_raw, const float *w_out, float eps, int M)
         if (S.gpu_head_q4 == 2) {
             *(volatile uint32_t *)S.b_hflag.map = 0;
             dsb_sy();
+            pthread_mutex_lock(&g_vk_q_mu);
             VkResult svr = vkQueueSubmit(S.q, 1, &si, VK_NULL_HANDLE);
+            pthread_mutex_unlock(&g_vk_q_mu);
             if (svr != VK_SUCCESS) {
                 cix_vk_log(TRIPI_VK_ERR_VK_CALL, svr, "vkQueueSubmit(head_q4)", __LINE__);
                 __atomic_store_n(&S.gpu_head_faulted, 1, __ATOMIC_RELEASE);
@@ -5709,7 +5917,9 @@ void tripi_head_launch(const float *h_raw, const float *w_out, float eps, int M)
                 gpu_submit_err = 1;
             }
         } else {
+            pthread_mutex_lock(&g_vk_q_mu);
             VkResult svr = vkQueueSubmit(S.q, 1, &si, S.fence);
+            pthread_mutex_unlock(&g_vk_q_mu);
             if (svr != VK_SUCCESS) {
                 cix_vk_log(TRIPI_VK_ERR_VK_CALL, svr, "vkQueueSubmit(head)", __LINE__);
                 __atomic_store_n(&S.gpu_head_faulted, 1, __ATOMIC_RELEASE);
@@ -5870,7 +6080,9 @@ static void *vk_a520_worker_fn(void *arg) {
             *gflag = 0;
             dsb_sy();
             VkSubmitInfo sbi = { .sType=VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount=1, .pCommandBuffers=&S.gc_cur_cbs[s] };
+            pthread_mutex_lock(&g_vk_q_mu);
             VkResult svr = vkQueueSubmit(S.q, 1, &sbi, S.gc_use_fence ? S.gc_fence : VK_NULL_HANDLE);
+            pthread_mutex_unlock(&g_vk_q_mu);
             S.vk_sub_ms_acc += (now_s() - ts0) * 1e3;
             if (svr != VK_SUCCESS) {
                 cix_vk_log(TRIPI_VK_ERR_VK_CALL, svr, "vkQueueSubmit(a520)", __LINE__);
@@ -5930,7 +6142,7 @@ int tripi_gpu_chain_init(const char *spv_dir, size_t total_wq_bytes, size_t tota
     char spv_buf[1024];
     spv_dir = tripi_resolve_spv_dir(spv_dir, spv_buf, sizeof(spv_buf));
     if (!spv_dir) return -1;
-    if (!S.pool_ready) tripi_init_pool(7, NULL);
+    if (!S.pool_ready && tripi_init_pool(7, NULL) != 0) return -1;
     int rc = ensure_vk_init();
     if (rc != 0) return rc;
 
@@ -5998,8 +6210,13 @@ int tripi_gpu_chain_init(const char *spv_dir, size_t total_wq_bytes, size_t tota
         S.vk_chain_active = 0;
         S.vk_step_gen = 0;
         S.vk_step_idx = -1;
-        pthread_create(&S.vk_thread, NULL, vk_a520_worker_fn, NULL);
-        S.vk_thr_ready = 1;
+        if (pthread_create(&S.vk_thread, NULL, vk_a520_worker_fn, NULL) != 0) {
+            fprintf(stderr, "[tripi_hetero] pthread_create(vk_a520_worker) failed; falling back to inline GPU submit\n");
+            S.use_a520_vk = 0;
+            S.vk_thr_ready = 0;
+        } else {
+            S.vk_thr_ready = 1;
+        }
     }
     return 0;
 }
@@ -6101,6 +6318,7 @@ static VkCommandBuffer *gc_get_or_record_cbs(const TriPiChainStep *steps, int n_
 
     VkCommandBuffer *cbs = calloc((size_t)n_steps, sizeof(VkCommandBuffer));
     if (!cbs) return NULL;
+    pthread_mutex_lock(&g_vk_q_mu);
     for (int s = 0; s < n_steps; s++) {
         const TriPiChainStep *st = &steps[s];
         if (st->gpu_N <= 0 || st->gpu_slot < 0) continue;
@@ -6120,6 +6338,7 @@ static VkCommandBuffer *gc_get_or_record_cbs(const TriPiChainStep *steps, int n_
         if (cbvr != VK_SUCCESS) {
             cix_vk_log(TRIPI_VK_ERR_VK_CALL, cbvr, "vkAllocateCommandBuffers(chain)", __LINE__);
             for (int k = 0; k < s; k++) if (cbs[k]) vkFreeCommandBuffers(S.dev, S.pool, 1, &cbs[k]);
+            pthread_mutex_unlock(&g_vk_q_mu);
             free(cbs);
             return NULL;
         }
@@ -6128,6 +6347,7 @@ static VkCommandBuffer *gc_get_or_record_cbs(const TriPiChainStep *steps, int n_
         if (cbvr != VK_SUCCESS) {
             cix_vk_log(TRIPI_VK_ERR_VK_CALL, cbvr, "vkBeginCommandBuffer(chain)", __LINE__);
             for (int k = 0; k <= s; k++) if (cbs[k]) vkFreeCommandBuffers(S.dev, S.pool, 1, &cbs[k]);
+            pthread_mutex_unlock(&g_vk_q_mu);
             free(cbs);
             return NULL;
         }
@@ -6177,10 +6397,12 @@ static VkCommandBuffer *gc_get_or_record_cbs(const TriPiChainStep *steps, int n_
         if (cbvr != VK_SUCCESS) {
             cix_vk_log(TRIPI_VK_ERR_VK_CALL, cbvr, "vkEndCommandBuffer(chain)", __LINE__);
             for (int k = 0; k <= s; k++) if (cbs[k]) vkFreeCommandBuffers(S.dev, S.pool, 1, &cbs[k]);
+            pthread_mutex_unlock(&g_vk_q_mu);
             free(cbs);
             return NULL;
         }
     }
+    pthread_mutex_unlock(&g_vk_q_mu);
     int idx = S.gc_cb_ncache++;
     S.gc_cb_cache[idx].sig     = sig;
     S.gc_cb_cache[idx].n_steps = n_steps;
@@ -6269,7 +6491,7 @@ int tripi_chain_wait(TriPiChainStats *out_stats) {
 }
 
 int tripi_mtp_head_init(int vocab, int K, const int8_t *wq_src, const uint16_t *ws_src) {
-    if (!S.pool_ready) tripi_init_pool(7, NULL);
+    if (!S.pool_ready && tripi_init_pool(7, NULL) != 0) return -1;
     S.use_mtp = 1;
     S.mtp_vocab = vocab;
     S.mtp_K = K;
@@ -6440,8 +6662,8 @@ int tripi_mtp_full_init(int vocab, int H, int H_out, int NH, int FF, int W_swa, 
                        const float *w_out,
                        const TriPiMtpLayer layers[4],
                        const float *cs_loc, const float *cs_glo, int tmax) {
-    if (!S.pool_ready) tripi_init_pool(7, NULL);
-    tripi_mtp_head_init(vocab, H, head_wq, head_ws);
+    if (!S.pool_ready && tripi_init_pool(7, NULL) != 0) return -1;
+    if (tripi_mtp_head_init(vocab, H, head_wq, head_ws) != 0) return -1;
 
     S.use_mtp_full = 0;
     S.mf_vocab = vocab; S.mf_H = H; S.mf_H_out = H_out; S.mf_NH = NH;
@@ -6557,10 +6779,15 @@ double tripi_bench_gemm(const uint8_t *w_packed, int fmt, int N, int K, int M,
     int nb = K / 32, mpairs = (M + 1) / 2, rt = (M <= 4) ? 1 : 2;
     int ng = (N + 47) / 48, gstride = 1152;
     float *ct = aligned_alloc(64, (size_t)ng * gstride * 4);
+    if (!ct) return -1.0;
     memset(ct, 0, (size_t)ng * gstride * 4);
 
     pthread_mutex_lock(&g_cix_pool_mu);
-    if (!S.pool_ready) tripi_init_pool(7, NULL);
+    if (!S.pool_ready && tripi_init_pool_locked(7, NULL) != 0) {
+        pthread_mutex_unlock(&g_cix_pool_mu);
+        free(ct);
+        return -1.0;
+    }
     // Quantize x_f32 [M, K] into S.chain_xq_i8mm + S.chain_xs_vec / S.chain_xs_us
     int8_t xq[8][MAX_K_CHAIN];
     memset(xq, 0, sizeof(xq));
@@ -6702,6 +6929,9 @@ void tripi_shutdown(void) {
         }
         free(S.chain_xq_i8mm); free(S.chain_xs); free(S.chain_xs_vec); free(S.chain_xs_us); free(S.chain_xsum_us); free(S.chain_blk_skip);
     }
+    free(S.head_h_norm);
+    S.head_h_norm = NULL;
+    S.head_h_norm_cap = 0;
     if (S.use_cpu_head) {
         if (!S.cpu_head_borrowed) {
             free(S.cpu_head_wq_flat); free(S.cpu_head_w4); free(S.cpu_head_ws);
@@ -6728,7 +6958,10 @@ void tripi_shutdown(void) {
         pthread_mutex_lock(&g_shb_mu);
         int shb_faulted = G_SHB.faulted;
         pthread_mutex_unlock(&g_shb_mu);
-        int v4_faulted = shb_faulted || G_ATTN.faulted || G_SH.faulted || G_ANIMA_ATTN.faulted;
+        int v4_faulted = shb_faulted ||
+                         __atomic_load_n(&G_ATTN.faulted, __ATOMIC_ACQUIRE) ||
+                         __atomic_load_n(&G_SH.faulted, __ATOMIC_ACQUIRE) ||
+                         __atomic_load_n(&G_ANIMA_ATTN.faulted, __ATOMIC_ACQUIRE);
         if (v4_faulted) {
             cix_record_gpu_fault(CIX_DEV_GPU_ALL_BITS, CIX_FAULT_GPU_SHARED_TO,
                                  "tripi_gpu_v4 subsystem faulted prior to shutdown");
@@ -6753,28 +6986,28 @@ void tripi_shutdown(void) {
             tripi_gpu_anima_attn_free();
             tripi_gpu_shared_free();
             tripi_gpu_shared_bank_free();
+            pthread_mutex_lock(&g_vk_q_mu);
             vkDeviceWaitIdle(S.dev);
             if (S.use_gpu) {
-                vkDestroyFence(S.dev, S.fence, NULL);
+                if (S.fence) vkDestroyFence(S.dev, S.fence, NULL);
                 VPipe *ps[5] = { &S.pipe_m1, &S.pipe_m4, &S.pipe_m8, &S.pipe_red, &S.pipe_hnop };
                 for (int i = 0; i < 5; i++) {
-                    if (!ps[i]->pipe) continue;
-                    vkDestroyPipeline(S.dev, ps[i]->pipe, NULL);
-                    vkDestroyPipelineLayout(S.dev, ps[i]->pl, NULL);
-                    vkDestroyDescriptorSetLayout(S.dev, ps[i]->dsl, NULL);
-                    vkDestroyShaderModule(S.dev, ps[i]->sm, NULL);
+                    if (ps[i]->pipe) vkDestroyPipeline(S.dev, ps[i]->pipe, NULL);
+                    if (ps[i]->pl)   vkDestroyPipelineLayout(S.dev, ps[i]->pl, NULL);
+                    if (ps[i]->dsl)  vkDestroyDescriptorSetLayout(S.dev, ps[i]->dsl, NULL);
+                    if (ps[i]->sm)   vkDestroyShaderModule(S.dev, ps[i]->sm, NULL);
                 }
                 VBuf *bs[9] = { &S.b_wq, &S.b_ws, &S.b_xq, &S.b_xs, &S.b_omax, &S.b_oid, &S.b_fmax, &S.b_fid, &S.b_hflag };
                 for (int i = 0; i < 9; i++) {
-                    if (!bs[i]->mem) continue;
-                    vkUnmapMemory(S.dev, bs[i]->mem);
-                    vkDestroyBuffer(S.dev, bs[i]->buf, NULL);
-                    vkFreeMemory(S.dev, bs[i]->mem, NULL);
+                    if (!bs[i]->mem && !bs[i]->buf) continue;
+                    if (bs[i]->mem && bs[i]->map) vkUnmapMemory(S.dev, bs[i]->mem);
+                    if (bs[i]->buf) vkDestroyBuffer(S.dev, bs[i]->buf, NULL);
+                    if (bs[i]->mem) vkFreeMemory(S.dev, bs[i]->mem, NULL);
                 }
             }
             if (S.use_gpu_chain) {
                 for (int c = 0; c < S.gc_cb_ncache; c++) free(S.gc_cb_cache[c].cbs);
-                vkDestroyFence(S.dev, S.gc_fence, NULL);
+                if (S.gc_fence) vkDestroyFence(S.dev, S.gc_fence, NULL);
                 VPipe *gps[6] = { &S.gc_pipe_gu, &S.gc_pipe_dn, &S.gc_pipe_gu_ws48, &S.gc_pipe_dn_ws48, &S.gc_pipe_skred, &S.gc_pipe_nop };
                 for (int i = 0; i < 6; i++) {
                     if (gps[i]->pipe) vkDestroyPipeline(S.dev, gps[i]->pipe, NULL);
@@ -6784,15 +7017,23 @@ void tripi_shutdown(void) {
                 }
                 VBuf *gbs[7] = { &S.gc_wq, &S.gc_ws, &S.gc_xq, &S.gc_xs, &S.gc_part, &S.gc_out, &S.gc_flag };
                 for (int i = 0; i < 7; i++) {
-                    vkUnmapMemory(S.dev, gbs[i]->mem);
-                    vkDestroyBuffer(S.dev, gbs[i]->buf, NULL);
-                    vkFreeMemory(S.dev, gbs[i]->mem, NULL);
+                    if (!gbs[i]->mem && !gbs[i]->buf) continue;
+                    if (gbs[i]->mem && gbs[i]->map) vkUnmapMemory(S.dev, gbs[i]->mem);
+                    if (gbs[i]->buf) vkDestroyBuffer(S.dev, gbs[i]->buf, NULL);
+                    if (gbs[i]->mem) vkFreeMemory(S.dev, gbs[i]->mem, NULL);
                 }
             }
-            vkDestroyDescriptorPool(S.dev, S.dpool, NULL);
-            vkDestroyCommandPool(S.dev, S.pool, NULL);
+            if (S.dpool) vkDestroyDescriptorPool(S.dev, S.dpool, NULL);
+            if (S.pool)  vkDestroyCommandPool(S.dev, S.pool, NULL);
             vkDestroyDevice(S.dev, NULL);
             vkDestroyInstance(S.inst, NULL);
+            S.vk_ready = 0;
+            S.dpool = VK_NULL_HANDLE;
+            S.pool  = VK_NULL_HANDLE;
+            S.q     = VK_NULL_HANDLE;
+            S.dev   = VK_NULL_HANDLE;
+            S.inst  = VK_NULL_HANDLE;
+            pthread_mutex_unlock(&g_vk_q_mu);
         }
     }
     memset(&S, 0, sizeof(S));

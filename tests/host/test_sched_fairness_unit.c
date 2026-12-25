@@ -540,11 +540,61 @@ int  tripi_flung_generate(TriPiFlung *f, const int32_t *p, int np, const TriPiFl
                           int32_t *oi, int cap, int *on, TriPiFlungStats *st) {
     (void)f; (void)p; (void)np; (void)gp; (void)cb; (void)bcb; (void)u; (void)oi; (void)cap; (void)on; (void)st; return -1;
 }
+typedef struct TriPiPixelModel {
+    _Atomic int step_delay_us;
+    _Atomic int create_counter;
+    _Atomic int batch_counter;
+    _Atomic int fail_create_every;
+    _Atomic int fail_batch_every;
+} SynPixelModel;
+
+struct TriPiPixelState {
+    int  steps;
+    int  eos_after;
+    int  oob_step;
+};
+
 void tripi_pixel_gen_params_default(TriPiPixelGenParams *p) { if (p) memset(p, 0, sizeof(*p)); }
-TriPiPixelState *tripi_pixel_state_create(const TriPiPixelModel *m) { (void)m; return NULL; }
-void tripi_pixel_state_destroy(TriPiPixelState *s) { (void)s; }
-int  tripi_pixel_prefill(TriPiPixelModel *m, TriPiPixelState *s, const uint8_t *b, size_t n) { (void)m; (void)s; (void)b; (void)n; return -1; }
-int  tripi_pixel_step_batch(TriPiPixelModel *m, TriPiPixelState **s, const TriPiPixelGenParams *p, int B, int *o) { (void)m; (void)s; (void)p; (void)B; (void)o; return -1; }
+TriPiPixelState *tripi_pixel_state_create(const TriPiPixelModel *m) {
+    if (!m) return NULL;
+    int c = atomic_fetch_add(&((SynPixelModel *)m)->create_counter, 1) + 1;
+    int fe = atomic_load(&((SynPixelModel *)m)->fail_create_every);
+    if (fe > 0 && (c % fe) == 0) return NULL;
+    TriPiPixelState *st = (TriPiPixelState *)calloc(1, sizeof(TriPiPixelState));
+    if (!st) return NULL;
+    st->eos_after = 1 + (c % 3);
+    st->oob_step  = ((c % 11) == 0) ? 1 : 0;
+    return st;
+}
+void tripi_pixel_state_destroy(TriPiPixelState *s) { free(s); }
+int  tripi_pixel_prefill(TriPiPixelModel *m, TriPiPixelState *s, const uint8_t *b, size_t n) {
+    if (!m || !s) return -1;
+    for (size_t i = 0; i < n; i++) {
+        if (b[i] == 254u) return -1; /* deterministic prefill error trigger */
+    }
+    return 0;
+}
+int  tripi_pixel_step_batch(TriPiPixelModel *m, TriPiPixelState **s, const TriPiPixelGenParams *p, int B, int *o) {
+    (void)p;
+    if (!m || !s || !o || B <= 0) return -1;
+    int delay = atomic_load(&m->step_delay_us);
+    if (delay > 0) usleep((useconds_t)delay);
+    int bc = atomic_fetch_add(&m->batch_counter, 1) + 1;
+    int fb = atomic_load(&m->fail_batch_every);
+    if (fb > 0 && (bc % fb) == 0) return -1;
+    for (int i = 0; i < B; i++) {
+        if (!s[i]) { o[i] = -1; continue; }
+        s[i]->steps++;
+        if (s[i]->oob_step && s[i]->steps == s[i]->oob_step) {
+            o[i] = -5; /* exercise out-of-range cid error path */
+        } else if (s[i]->steps >= s[i]->eos_after) {
+            o[i] = TRIPI_PIXEL_EOS_ID;
+        } else {
+            o[i] = (int)('A' + ((s[i]->steps + i) % 26));
+        }
+    }
+    return 0;
+}
 int  tripi_pixel_generate(TriPiPixelModel *m, TriPiPixelState *s, const uint8_t *b, size_t n,
                           const TriPiPixelGenParams *p, uint8_t *o, size_t oc,
                           TriPiPixelByteCb cb, void *u, TriPiPixelStats *st) {
@@ -1807,6 +1857,252 @@ static void test_group7_tsan_race_torture(void) {
            total_ok, total_to, total_can, total_sd, total_norm, total_rej_g, total_rej_t, total_rej_sd);
 }
 
+/* ============================================================================
+ * Group 8 (Phase 1.3a): Concurrent PixelLM Batch Completion vs tripi_scheduler_stop()
+ *
+ * Exercises all completion/error paths inside sched_step_pixellm_batch() (EOS, length,
+ * state_create fail, bad prompt byte, prefill fail, step_batch fail, OOB cid, cancel)
+ * concurrently with tripi_scheduler_stop() under ASan+UBSan+LSan & TSan.
+ * ============================================================================ */
+typedef struct {
+    TriPiScheduler *sched;
+    int             tid;
+    int             n_iters;
+    _Atomic int     submitted;
+    _Atomic int     finished;
+    _Atomic int     rej_shutdown;
+} PixelRaceWorker;
+
+static void *pixel_race_worker_main(void *arg) {
+    PixelRaceWorker *w = (PixelRaceWorker *)arg;
+    uint32_t rng = 0x51A7u ^ ((uint32_t)w->tid * 2654435761u);
+    for (int it = 0; it < w->n_iters; it++) {
+        rng = rng * 1664525u + 1013904223u;
+        int32_t prompt[4] = { 65, 66, 67, 68 };
+        if ((it % 13) == 0) prompt[0] = 300;      /* bad byte > 255 -> prefill reject */
+        else if ((it % 17) == 0) prompt[1] = 254; /* sentinel -> tripi_pixel_prefill fail */
+
+        TriPiSchedSubmit sub;
+        memset(&sub, 0, sizeof(sub));
+        tripi_gen_params_default(&sub.gp);
+        sub.prompt_ids  = prompt;
+        sub.n_prompt    = 4;
+        sub.stream      = ((rng & 1u) != 0u);
+        sub.gp.max_new  = 1 + (int)(rng % 3u);
+
+        TriPiSchedSubmitStatus st = TRIPI_SCHED_ERR_INVALID;
+        TriPiSchedReq *r = tripi_scheduler_submit_ex(w->sched, &sub, &st);
+        if (!r) {
+            if (st == TRIPI_SCHED_ERR_SHUTDOWN) {
+                atomic_fetch_add(&w->rej_shutdown, 1);
+                break;
+            }
+            usleep(100);
+            continue;
+        }
+        atomic_fetch_add(&w->submitted, 1);
+        if ((it % 9) == 0) {
+            tripi_sched_req_cancel(r, "pixel_race_cancel");
+        }
+        (void)tripi_sched_req_wait_done(r, NULL, NULL, NULL);
+        /* Immediately release caller's ref so any unlocked s->active[i] access in stop() trips ASan/TSan! */
+        tripi_sched_req_release(r);
+        atomic_fetch_add(&w->finished, 1);
+    }
+    return NULL;
+}
+
+static void test_group8_pixellm_batch_stop_race(void) {
+    int total_sub = 0, total_fin = 0, total_sd = 0;
+
+    for (int cycle = 0; cycle < 16; cycle++) {
+        TriPiEngine *eng = syn_engine_create(false);
+        SynPixelModel *pm = (SynPixelModel *)calloc(1, sizeof(SynPixelModel));
+        CHECK(pm != NULL, "calloc SynPixelModel");
+        atomic_init(&pm->step_delay_us, 150);
+        atomic_init(&pm->create_counter, 0);
+        atomic_init(&pm->batch_counter, 0);
+        atomic_init(&pm->fail_create_every, 19);
+        atomic_init(&pm->fail_batch_every, 23);
+
+        eng->pixel_model        = pm;
+        eng->info.family        = TRIPI_FAMILY_PIXELLM;
+        eng->info.can_batch     = false;
+        eng->info.max_batch_cap = 64;
+        eng->info.vocab         = 257;
+        eng->info.tmax          = 256;
+
+        TriPiSchedulerConfig cfg;
+        tripi_scheduler_config_default(&cfg);
+        cfg.max_batch        = 16;
+        cfg.force_batch_path = true;
+        cfg.max_queued       = 64;
+        TriPiScheduler *sched = tripi_scheduler_create(eng, &cfg);
+        CHECK(sched != NULL, "create pixellm sched");
+
+        enum { NW = 6 };
+        PixelRaceWorker workers[NW];
+        pthread_t ths[NW];
+        for (int t = 0; t < NW; t++) {
+            memset(&workers[t], 0, sizeof(workers[t]));
+            workers[t].sched   = sched;
+            workers[t].tid     = cycle * 16 + t;
+            workers[t].n_iters = 40;
+            CHECK(pthread_create(&ths[t], NULL, pixel_race_worker_main, &workers[t]) == 0, "spawn px %d", t);
+        }
+
+        usleep((useconds_t)(1000 + (cycle % 5) * 800));
+        tripi_scheduler_stop(sched);
+
+        for (int t = 0; t < NW; t++) {
+            CHECK(pthread_join(ths[t], NULL) == 0, "join px %d", t);
+            total_sub += atomic_load(&workers[t].submitted);
+            total_fin += atomic_load(&workers[t].finished);
+            total_sd  += atomic_load(&workers[t].rej_shutdown);
+        }
+
+        TriPiSchedStats sst;
+        tripi_scheduler_stats(sched, &sst);
+        CHECK(sst.pending_requests == 0 && sst.queued_requests == 0 && sst.active_requests == 0,
+              "pixellm cycle %d leak: pending=%d queued=%d active=%d",
+              cycle, sst.pending_requests, sst.queued_requests, sst.active_requests);
+        CHECK(sst.total_submitted == sst.total_completed + sst.total_cancelled + sst.total_expired,
+              "pixellm cycle %d accounting mismatch", cycle);
+
+        tripi_scheduler_destroy(sched);
+        eng->pixel_model = NULL;
+        free(pm);
+        syn_engine_destroy(eng);
+    }
+
+    CHECK(total_sub > 0 && total_sub == total_fin,
+          "pixellm race sub=%d fin=%d sd=%d", total_sub, total_fin, total_sd);
+    printf("ok (8) Phase 1.3a PixelLM batch completion vs stop() TSan/ASan stress (16 cycles x 6 threads): "
+           "sub=%d fin=%d rej_sd=%d\n", total_sub, total_fin, total_sd);
+}
+
+/* ============================================================================
+ * Group 9 (Phase 1.3a): Concurrent tripi_scheduler_submit_ex() vs stop()/destroy()
+ *
+ * Hammers submit_ex() (with prefix hashing, TriPiReqOptions clones, and disk prefetch
+ * enabled) from 8 threads while racing tripi_scheduler_stop() + verifying n_pending==0
+ * immediately upon return from stop() across 20 rapid stop/destroy cycles.
+ * ============================================================================ */
+typedef struct {
+    TriPiScheduler *sched;
+    int             tid;
+    _Atomic int    *go;
+    _Atomic int     ok_count;
+    _Atomic int     sd_count;
+} SubmitStopWorker;
+
+static void *submit_stop_worker_main(void *arg) {
+    SubmitStopWorker *w = (SubmitStopWorker *)arg;
+    while (atomic_load_explicit(w->go, memory_order_acquire) == 0) {
+        usleep(50);
+    }
+    int32_t prompt[32];
+    for (int i = 0; i < 32; i++) prompt[i] = 100 + w->tid + i;
+    for (int it = 0; it < 40; it++) {
+        TriPiReqOptions opts;
+        tripi_req_opts_init_default(&opts);
+        (void)tripi_req_opts_set_tenant_id(&opts, (w->tid & 1) ? "ta" : "tb");
+
+        TriPiSchedSubmit sub;
+        memset(&sub, 0, sizeof(sub));
+        tripi_gen_params_default(&sub.gp);
+        sub.prompt_ids = prompt;
+        sub.n_prompt   = 32;
+        sub.prefix_len = ((it & 1) == 0) ? 20 : 0;
+        sub.stream     = true;
+        sub.gp.max_new = 2;
+        sub.opts       = &opts;
+        snprintf(sub.prefix_id.conversation_id, sizeof(sub.prefix_id.conversation_id), "c-%d", w->tid);
+
+        TriPiSchedSubmitStatus st = TRIPI_SCHED_ERR_INVALID;
+        TriPiSchedReq *r = tripi_scheduler_submit_ex(w->sched, &sub, &st);
+        tripi_req_opts_destroy(&opts);
+        if (!r) {
+            CHECK(st == TRIPI_SCHED_ERR_SHUTDOWN || st == TRIPI_SCHED_ERR_FULL_GLOBAL ||
+                  st == TRIPI_SCHED_ERR_FULL_TENANT, "unexpected submit status %d", (int)st);
+            if (st == TRIPI_SCHED_ERR_SHUTDOWN) {
+                atomic_fetch_add(&w->sd_count, 1);
+                break;
+            }
+            continue;
+        }
+        atomic_fetch_add(&w->ok_count, 1);
+        (void)tripi_sched_req_wait_done(r, NULL, NULL, NULL);
+        tripi_sched_req_release(r);
+    }
+    return NULL;
+}
+
+static void test_group9_submit_stop_destroy_race(void) {
+    int total_ok = 0, total_sd = 0;
+
+    for (int cycle = 0; cycle < 20; cycle++) {
+        char dir_tmpl[] = "/tmp/tripi_sched_p13_sub_XXXXXX";
+        char *dir = mkdtemp(dir_tmpl);
+        CHECK(dir != NULL, "mkdtemp sub race");
+
+        TriPiEngine *eng = syn_engine_create(true);
+        SynBackend *sb = (SynBackend *)eng->ops_ctx;
+        atomic_store(&sb->step_delay_us, 500);
+
+        TriPiSchedulerConfig cfg;
+        tripi_scheduler_config_default(&cfg);
+        cfg.max_batch      = 4;
+        cfg.max_queued     = 32;
+        cfg.checkpoint_dir = dir;
+        TriPiScheduler *sched = tripi_scheduler_create(eng, &cfg);
+        CHECK(sched != NULL, "create submit-stop sched");
+
+        _Atomic int go = 0;
+        enum { NW = 8 };
+        SubmitStopWorker workers[NW];
+        pthread_t ths[NW];
+        for (int t = 0; t < NW; t++) {
+            memset(&workers[t], 0, sizeof(workers[t]));
+            workers[t].sched = sched;
+            workers[t].tid   = cycle * 16 + t;
+            workers[t].go    = &go;
+            CHECK(pthread_create(&ths[t], NULL, submit_stop_worker_main, &workers[t]) == 0, "spawn ss %d", t);
+        }
+
+        atomic_store_explicit(&go, 1, memory_order_release);
+        usleep((useconds_t)(200 + (cycle % 6) * 400));
+        tripi_scheduler_stop(sched);
+
+        /* Immediately upon stop() returning, n_pending MUST already be 0! */
+        TriPiSchedStats mid_st;
+        tripi_scheduler_stats(sched, &mid_st);
+        CHECK(mid_st.pending_requests == 0,
+              "cycle %d stop() returned with pending_requests=%d", cycle, mid_st.pending_requests);
+
+        for (int t = 0; t < NW; t++) {
+            CHECK(pthread_join(ths[t], NULL) == 0, "join ss %d", t);
+            total_ok += atomic_load(&workers[t].ok_count);
+            total_sd += atomic_load(&workers[t].sd_count);
+        }
+
+        TriPiSchedStats sst;
+        tripi_scheduler_stats(sched, &sst);
+        CHECK(sst.pending_requests == 0 && sst.queued_requests == 0 && sst.active_requests == 0,
+              "cycle %d leak: p=%d q=%d a=%d", cycle, sst.pending_requests, sst.queued_requests, sst.active_requests);
+        CHECK(sst.total_submitted == sst.total_completed + sst.total_cancelled + sst.total_expired,
+              "cycle %d accounting drift", cycle);
+
+        tripi_scheduler_destroy(sched);
+        syn_engine_destroy(eng);
+        rm_temp_dir_strict(dir);
+    }
+
+    CHECK(total_sd > 0, "expected shutdown rejections during submit-vs-stop stress");
+    printf("ok (9) Phase 1.3a submit_ex() vs stop()/destroy() TSan/ASan stress (20 cycles x 8 threads): "
+           "ok=%d rej_sd=%d\n", total_ok, total_sd);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     test_group1_equal_priority_tenant_alternation();
@@ -1816,6 +2112,8 @@ int main(void) {
     test_group5_nonhead_expiry_while_blocked_in_engine();
     test_group6_caps_statuses_and_validation();
     test_group7_tsan_race_torture();
-    printf("test_sched_fairness_unit: ALL PASS (7 groups)\n");
+    test_group8_pixellm_batch_stop_race();
+    test_group9_submit_stop_destroy_race();
+    printf("test_sched_fairness_unit: ALL PASS (9 groups)\n");
     return 0;
 }

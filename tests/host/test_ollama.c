@@ -551,10 +551,39 @@ static void test_metadata_and_coexistence(void) {
     tripi_json_free(jerr);
     http_resp_free(&resp);
 
-    /* 3. CORS OPTIONS */
+    /* 3. CORS OPTIONS (Phase 1 fail-closed: no wildcard ACAO, cross-origin denied when unconfigured) */
     do_http(&router, "OPTIONS", "/api/chat", NULL, NULL, &resp);
-    CHECK(resp.status == 204 && strstr(resp.headers, "Access-Control-Allow-Origin: *") != NULL, "CORS 204");
+    CHECK(resp.status == 204 && strstr(resp.headers, "Access-Control-Allow-Origin:") == NULL,
+          "CORS 204 without wildcard ACAO");
     http_resp_free(&resp);
+
+    {
+        int sv[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair for CORS deny");
+        DispatchArg da = { &router, sv[1] };
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, dispatch_thread_fn, &da) == 0, "spawn CORS deny thread");
+        const char *opt_cross =
+            "OPTIONS /api/chat HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Origin: https://untrusted.example\r\n"
+            "Access-Control-Request-Method: POST\r\n\r\n";
+        ssize_t nw = write(sv[0], opt_cross, strlen(opt_cross));
+        CHECK(nw == (ssize_t)strlen(opt_cross), "write OPTIONS cross-origin");
+        shutdown(sv[0], SHUT_WR);
+        char raw[2048];
+        size_t got = 0u;
+        for (;;) {
+            ssize_t nr = read(sv[0], raw + got, sizeof(raw) - 1u - got);
+            if (nr <= 0) break;
+            got += (size_t)nr;
+        }
+        raw[got] = '\0';
+        close(sv[0]);
+        pthread_join(th, NULL);
+        CHECK(strstr(raw, "HTTP/1.1 403 Forbidden") != NULL, "unconfigured cross-origin OPTIONS -> 403");
+        CHECK(strstr(raw, "Access-Control-Allow-Origin:") == NULL, "403 OPTIONS emits zero ACAO");
+    }
 
     const char *auth = "Bearer secret-key";
 

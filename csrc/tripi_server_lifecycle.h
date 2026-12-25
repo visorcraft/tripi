@@ -149,6 +149,7 @@ typedef struct {
     bool   allow_keep_alive;         /* default false (preserves Connection: close) */
     int    max_keep_alive_requests;  /* default 1000 when allow_keep_alive is true */
     int    poll_interval_ms;         /* accept loop poll cadence for worker reaping (default 200) */
+    TriPiHttpConnPool *conn_pool;    /* optional H5 connection pool for high-water idle eviction */
 } TriPiLifecycleServeOpts;
 
 /* ============================================================================

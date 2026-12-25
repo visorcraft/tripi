@@ -27,6 +27,7 @@
 static __thread unsigned long t_allocs;
 static __thread int           t_allocs_until_fail = -1; /* >= 0: let this many succeed, then fail exactly ONE */
 static __thread int           t_in_wrap;
+static __thread void        (*t_on_calloc_hook)(void);
 
 void *__real_malloc(size_t);
 void *__real_calloc(size_t, size_t);
@@ -43,7 +44,14 @@ static int alloc_fail(void) { /* counts one allocation; returns 1 if it is the o
     return 0;
 }
 void *__wrap_malloc(size_t n)              { return alloc_fail() ? NULL : __real_malloc(n); }
-void *__wrap_calloc(size_t a, size_t b)    { return alloc_fail() ? NULL : __real_calloc(a, b); }
+void *__wrap_calloc(size_t a, size_t b) {
+    if (t_on_calloc_hook) {
+        void (*fn)(void) = t_on_calloc_hook;
+        t_on_calloc_hook = NULL;
+        fn();
+    }
+    return alloc_fail() ? NULL : __real_calloc(a, b);
+}
 void *__wrap_realloc(void *p, size_t n)    { return alloc_fail() ? NULL : __real_realloc(p, n); }
 void  __wrap_free(void *p)                 { __real_free(p); }
 
@@ -65,7 +73,7 @@ static TriPiScheduler g_owner;
 static void owner_init(TriPiScheduler *s) {
     memset(s, 0, sizeof(*s));
     pthread_mutex_init(&s->mu, NULL);
-    pthread_cond_init(&s->wake_cv, NULL);
+    sched_cond_init_monotonic(&s->wake_cv);
     pthread_cond_init(&s->excl_cv, NULL);
     sched_cond_init_monotonic(&s->timer_cv);
     s->timer_cv_init = true;
@@ -103,7 +111,7 @@ static TriPiSchedReq *mk_req(size_t high, size_t hard, int stall_ms) {
     CHECK(r->wake_efd >= 0, "eventfd");
     pthread_mutex_init(&r->mu, NULL);
     pthread_cond_init(&r->done_cv, NULL);
-    pthread_cond_init(&r->drain_cv, NULL);
+    sched_cond_init_monotonic(&r->drain_cv);
     CHECK(sse_ring_init(r, hard) == 0, "sse_ring_init");
     return r;
 }
@@ -1594,6 +1602,141 @@ static void test_lora_scale_batch_isolation_and_sync(void) {
     printf("ok (12) LoRA scale batch isolation, quiescent sync & fail-closed admission\n");
 }
 
+/* ================================================================= (13) Phase 1.3a submit/stop/destroy pending race & CLOCK_MONOTONIC */
+static _Atomic int g_p13_in_pending;
+static _Atomic int g_p13_release;
+
+static void p13_pending_calloc_hook(void) {
+    atomic_store_explicit(&g_p13_in_pending, 1, memory_order_release);
+    /* Hold inside submit_ex() AFTER sched_q_reserve_pending_locked() incremented s->n_pending
+     * until stop() has entered and is waiting on n_pending == 0. */
+    while (atomic_load_explicit(&g_p13_release, memory_order_acquire) == 0) {
+        usleep(500);
+    }
+}
+
+typedef struct {
+    TriPiScheduler        *sched;
+    bool                   use_prefix;
+    TriPiSchedReq         *ret;
+    TriPiSchedSubmitStatus status;
+} P13SubmitCtx;
+
+static void *p13_submit_thread(void *arg) {
+    P13SubmitCtx *ctx = (P13SubmitCtx *)arg;
+    int32_t ids[32];
+    for (int i = 0; i < 32; i++) ids[i] = 10 + i;
+    TriPiSchedSubmit sub;
+    memset(&sub, 0, sizeof(sub));
+    sub.prompt_ids = ids;
+    sub.n_prompt   = 32;
+    sub.prefix_len = ctx->use_prefix ? 20 : 0;
+    sub.stream     = true;
+    t_on_calloc_hook = p13_pending_calloc_hook;
+    ctx->status = TRIPI_SCHED_OK;
+    ctx->ret = tripi_scheduler_submit_ex(ctx->sched, &sub, &ctx->status);
+    return NULL;
+}
+
+typedef struct {
+    TriPiScheduler *sched;
+    _Atomic int     stop_done;
+} P13StopCtx;
+
+static void *p13_stop_destroy_thread(void *arg) {
+    P13StopCtx *sc = (P13StopCtx *)arg;
+    tripi_scheduler_stop(sc->sched);
+    atomic_store_explicit(&sc->stop_done, 1, memory_order_release);
+    /* Immediately destroy s (destroying s->mu and s->disk_mu and freeing s) BEFORE joining submitter! */
+    tripi_scheduler_destroy(sc->sched);
+    return NULL;
+}
+
+static void test_submit_pending_vs_stop_destroy_and_monotonic(void) {
+    /* Subtest A: Both non-disk-prefetch and disk-prefetch paths of submit_ex() racing with stop()+destroy() */
+    for (int mode = 0; mode < 2; mode++) {
+        char dir_tmpl[] = "/tmp/tripi_sched_p13_XXXXXX";
+        char *dir = (mode == 1) ? mkdtemp(dir_tmpl) : NULL;
+        if (mode == 1) CHECK(dir != NULL, "mkdtemp p13");
+
+        TriPiScheduler *s = (TriPiScheduler *)calloc(1, sizeof(TriPiScheduler));
+        CHECK(s != NULL, "calloc sched");
+        owner_init(s);
+        s->info.family            = TRIPI_FAMILY_DENSE;
+        s->info.nl                = 4;
+        s->info.H                 = 32;
+        s->info.NH                = 2;
+        s->info.NKV               = 2;
+        s->info.HD                = 16;
+        s->info.vocab             = 1024;
+        s->info.tmax              = 256;
+        s->cfg.max_batch          = 2;
+        s->cfg.max_queued         = 8;
+        s->cfg.sse_high_water_bytes  = 4096;
+        s->cfg.sse_hard_water_bytes  = 16384;
+        s->cfg.sse_stall_deadline_ms = 5000;
+        if (dir) {
+            snprintf(s->checkpoint_dir, sizeof(s->checkpoint_dir), "%s", dir);
+            CHECK(sched_disk_worker_start(s) == 0, "sched_disk_worker_start p13");
+        }
+
+        atomic_store(&g_p13_in_pending, 0);
+        atomic_store(&g_p13_release, 0);
+
+        P13SubmitCtx sctx = { s, mode == 1, NULL, TRIPI_SCHED_OK };
+        pthread_t sub_th, stop_th;
+        CHECK(pthread_create(&sub_th, NULL, p13_submit_thread, &sctx) == 0, "spawn submit");
+
+        /* Wait until submitter has reserved s->n_pending == 1 */
+        while (atomic_load_explicit(&g_p13_in_pending, memory_order_acquire) == 0) {
+            usleep(200);
+        }
+        pthread_mutex_lock(&s->mu);
+        CHECK(s->n_pending == 1, "expected n_pending==1 (got %d)", s->n_pending);
+        pthread_mutex_unlock(&s->mu);
+
+        /* Spawn stopper that calls tripi_scheduler_stop(s) + immediate tripi_scheduler_destroy(s) */
+        P13StopCtx stop_ctx = { s, 0 };
+        CHECK(pthread_create(&stop_th, NULL, p13_stop_destroy_thread, &stop_ctx) == 0, "spawn stop");
+
+        /* Verify stop() stays blocked while n_pending == 1 */
+        usleep(12000);
+        CHECK(atomic_load_explicit(&stop_ctx.stop_done, memory_order_acquire) == 0,
+              "tripi_scheduler_stop() returned prematurely while n_pending == 1 (mode=%d)", mode);
+
+        /* Release submitter; stopper must now finish stop() + destroy() cleanly with zero race/UAF */
+        atomic_store_explicit(&g_p13_release, 1, memory_order_release);
+        CHECK(pthread_join(stop_th, NULL) == 0, "join stop");
+        CHECK(pthread_join(sub_th, NULL) == 0, "join submit");
+        CHECK(sctx.ret == NULL && sctx.status == TRIPI_SCHED_ERR_SHUTDOWN,
+              "submitter must observe ERR_SHUTDOWN (ret=%p st=%d)", (void *)sctx.ret, (int)sctx.status);
+
+        if (dir) CHECK(rmdir(dir) == 0, "rmdir p13");
+    }
+
+    /* Subtest B: Verify wake_cv uses CLOCK_MONOTONIC (a +15 ms monotonic deadline must genuinely wait,
+     * not return ETIMEDOUT immediately as it would if wake_cv were CLOCK_REALTIME!) */
+    {
+        TriPiScheduler s;
+        owner_init(&s);
+        uint64_t t0 = sched_mono_ns();
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        ts.tv_nsec += 15000000L; /* +15 ms */
+        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+        pthread_mutex_lock(&s.mu);
+        int wrc = pthread_cond_timedwait(&s.wake_cv, &s.mu, &ts);
+        pthread_mutex_unlock(&s.mu);
+        uint64_t dt_ms = (sched_mono_ns() - t0) / 1000000ULL;
+        CHECK(wrc == ETIMEDOUT && dt_ms >= 10ULL,
+              "wake_cv CLOCK_MONOTONIC timedwait failed (wrc=%d dt_ms=%llu)",
+              wrc, (unsigned long long)dt_ms);
+        owner_destroy(&s);
+    }
+
+    printf("ok (13) Phase 1.3a submit_ex(n_pending) vs stop()+destroy() race barrier & CLOCK_MONOTONIC wake_cv/drain_cv\n");
+}
+
 typedef struct {
     const char *name;
     void      (*fn)(void);
@@ -1619,6 +1762,7 @@ static const TestGroup k_groups[] = {
     { "10", test_req_opts_mkkv_and_v2_keys },
     { "11", test_s1_pending_bounds_and_dequeue_expiry },
     { "12", test_lora_scale_batch_isolation_and_sync },
+    { "13", test_submit_pending_vs_stop_destroy_and_monotonic },
 };
 
 int main(int argc, char **argv) {

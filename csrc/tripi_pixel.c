@@ -130,16 +130,9 @@ static inline float px_rand_f32(uint64_t *state) {
 /* ---- Exact 8-state RFC-3629 UTF-8 FSM ---- */
 
 static int8_t g_utf8_trans[8][257];
-static int    g_utf8_init = 0;
+static pthread_once_t g_utf8_once = PTHREAD_ONCE_INIT;
 
-static void px_utf8_init_table(void) {
-    if (__atomic_load_n(&g_utf8_init, __ATOMIC_ACQUIRE) == 2) return;
-    int expect = 0;
-    if (!__atomic_compare_exchange_n(&g_utf8_init, &expect, 1, 0,
-                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        while (__atomic_load_n(&g_utf8_init, __ATOMIC_ACQUIRE) != 2) {}
-        return;
-    }
+static void px_utf8_init_table_once(void) {
     memset(g_utf8_trans, -1, sizeof(g_utf8_trans));
     for (int b = 0x00; b < 0x80; b++) g_utf8_trans[0][b] = 0;
     for (int b = 0xC2; b < 0xE0; b++) g_utf8_trans[0][b] = 1;
@@ -159,7 +152,10 @@ static void px_utf8_init_table(void) {
     for (int b = 0x80; b < 0xA0; b++) g_utf8_trans[5][b] = 1;
     for (int b = 0x90; b < 0xC0; b++) g_utf8_trans[6][b] = 2;
     for (int b = 0x80; b < 0x90; b++) g_utf8_trans[7][b] = 2;
-    __atomic_store_n(&g_utf8_init, 2, __ATOMIC_RELEASE);
+}
+
+static void px_utf8_init_table(void) {
+    (void)pthread_once(&g_utf8_once, px_utf8_init_table_once);
 }
 
 int tripi_pixel_utf8_next_state(int state, int class_id) {

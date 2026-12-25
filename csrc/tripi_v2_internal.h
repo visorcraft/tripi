@@ -35,17 +35,30 @@ extern float g_v2_fd_o[V2_FD_MAX_SPLITS * V2_FD_MAX_NH * V2_FD_MAX_HD];
 extern float g_v2_fd_m[V2_FD_MAX_SPLITS * V2_FD_MAX_NH];
 extern float g_v2_fd_l[V2_FD_MAX_SPLITS * V2_FD_MAX_NH];
 
+void v2_fd_lock(void);
+void v2_fd_unlock(void);
 void v2_fd_merge_heads(float *out_all, int NH, int HD, int splits);
 void v2_run_attn(V2AttnCtx *ac);
 
 static inline int v2_validate_batch_slots(int B, int max_batch, int max_slots, const int32_t *sids) {
-    if (B <= 0 || B > max_batch || !sids) return -1;
-    uint32_t seen = 0;
+    if (B <= 0 || max_batch <= 0 || max_slots <= 0 || B > max_batch || !sids) return -1;
+    if (max_slots <= 64) {
+        uint64_t seen = 0;
+        for (int b = 0; b < B; b++) {
+            int sid = sids[b];
+            if (sid < 0 || sid >= max_slots) return -2;
+            uint64_t bit = 1ULL << (unsigned)sid;
+            if (seen & bit) return -3;
+            seen |= bit;
+        }
+        return 0;
+    }
     for (int b = 0; b < B; b++) {
         int sid = sids[b];
         if (sid < 0 || sid >= max_slots) return -2;
-        if (seen & (1u << sid)) return -3;
-        seen |= (1u << sid);
+        for (int j = 0; j < b; j++) {
+            if (sids[j] == sid) return -3;
+        }
     }
     return 0;
 }

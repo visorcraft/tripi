@@ -68,9 +68,18 @@ static inline int dev_ioctl(const NpuDev *d, unsigned long req, void *arg) {
     return d->io.ioctl_fn(d->fd, req, arg, d->io.ctx);
 }
 
+static inline bool npu_align_up_u64(uint64_t val, uint64_t align, uint64_t *out) {
+    if (align == 0 || (align & (align - 1u)) != 0 || val > UINT64_MAX - (align - 1u)) return false;
+    *out = (val + (align - 1u)) & ~(align - 1u);
+    return true;
+}
+
 static inline uint64_t mapped_extent(uint64_t nbytes) {
-    uint64_t need = (nbytes ? nbytes : 1u) + TRIPI_LOAD_OVERHANG;
-    return (need + TRIPI_PAGE_BYTES - 1u) & ~(uint64_t)(TRIPI_PAGE_BYTES - 1u);
+    uint64_t base = nbytes ? nbytes : 1u;
+    if (base > UINT64_MAX - TRIPI_LOAD_OVERHANG) return 0u;
+    uint64_t aligned = 0u;
+    if (!npu_align_up_u64(base + TRIPI_LOAD_OVERHANG, TRIPI_PAGE_BYTES, &aligned)) return 0u;
+    return aligned;
 }
 
 static void set_err(char *err_buf, size_t err_cap, const char *fmt, ...) {
@@ -179,7 +188,13 @@ void tripi_npu_dev_cache_invalidate(NpuDev *d, uint32_t bid) {
 
 int tripi_npu_dev_req_buf(NpuDev *d, uint64_t nbytes, uint32_t data_type, bool is_gm, NpuBuf *out) {
     memset(out, 0, sizeof(*out));
+    if (is_gm) {
+        if (nbytes > TRIPI_GM_WINDOW) return -1;
+    } else if (nbytes > UINT64_MAX - 16ULL) {
+        return -1;
+    }
     uint64_t req_bytes = is_gm ? mapped_extent(2u * TRIPI_GM_WINDOW) : mapped_extent(nbytes + 16ULL);
+    if (req_bytes == 0u || req_bytes > (uint64_t)SIZE_MAX) return -1;
     struct aipu_buf_request rq;
     memset(&rq, 0, sizeof(rq));
     rq.bytes         = req_bytes;
@@ -213,7 +228,12 @@ int tripi_npu_dev_req_buf(NpuDev *d, uint64_t nbytes, uint32_t data_type, bool i
     out->raw_va = va;
     out->nbytes = nbytes;
     if (is_gm) {
-        uint64_t aligned_pa = (rq.desc.pa + TRIPI_GM_WINDOW - 1u) & ~(uint64_t)(TRIPI_GM_WINDOW - 1u);
+        uint64_t aligned_pa = 0u;
+        if (!npu_align_up_u64(rq.desc.pa, TRIPI_GM_WINDOW, &aligned_pa)) {
+            d->io.munmap_fn(va, (size_t)rq.desc.bytes, d->io.ctx);
+            (void)dev_ioctl(d, AIPU_IOCTL_FREE_BUF, &rq.desc);
+            return -1;
+        }
         uint64_t off = aligned_pa - rq.desc.pa;
         if (off + TRIPI_GM_WINDOW > rq.desc.bytes || !tripi_npu_dev_pa_in_asid0(d, aligned_pa, TRIPI_GM_WINDOW)) {
             d->io.munmap_fn(va, (size_t)rq.desc.bytes, d->io.ctx);
@@ -407,6 +427,12 @@ static void *ext_buf_loader(void *arg) {
         pthread_mutex_unlock(&ctx->mu);
 
         const TriPiNpuBufDesc *bd = &ctx->bdescs[idx];
+        if (!ctx->pay || !ctx->d->bufs[idx].va) {
+            pthread_mutex_lock(&ctx->mu);
+            ctx->err = -1;
+            pthread_mutex_unlock(&ctx->mu);
+            return NULL;
+        }
         const char *fname = (const char *)(ctx->pay + bd->init_off);
         char path[1024];
         snprintf(path, sizeof(path), "%s/%s", ctx->cache_dir, fname);
@@ -424,8 +450,10 @@ static void *ext_buf_loader(void *arg) {
 
 static int dev_alloc_pinned_chunk(NpuDev *d, uint64_t bytes, NpuPinnedChunk *out) {
     memset(out, 0, sizeof(*out));
-    uint64_t chunk_sz = (bytes + 0x1FFFFFULL) & ~0x1FFFFFULL;
+    uint64_t chunk_sz = 0u;
+    if (!npu_align_up_u64(bytes, 0x200000ULL, &chunk_sz)) return -1;
     if (chunk_sz == 0) chunk_sz = 0x200000ULL;
+    if (chunk_sz > (uint64_t)SIZE_MAX) return -1;
 
     struct aipu_wbuf_req wr;
     memset(&wr, 0, sizeof(wr));
@@ -494,6 +522,8 @@ int tripi_npu_dev_map_all_pinned(NpuDev *d, bool unmap_va) {
 int tripi_npu_dev_alloc_and_reloc_dir(NpuDev *d, const TriPiNpuBufDesc *bdescs, uint32_t n_bufs,
                                       const TriPiNpuReloc *relocs, uint32_t n_relocs,
                                       const uint8_t *pay, const char *cache_dir) {
+    if (!d || (!bdescs && n_bufs > 0) || (!relocs && n_relocs > 0)) return -1;
+    if (n_bufs == 0) return (n_relocs == 0) ? 0 : -1;
     d->bufs = (NpuBuf *)calloc(n_bufs, sizeof(NpuBuf));
     if (!d->bufs) return -1;
     d->n_bufs = n_bufs;
@@ -502,7 +532,7 @@ int tripi_npu_dev_alloc_and_reloc_dir(NpuDev *d, const TriPiNpuBufDesc *bdescs, 
     uint32_t *p_bids = (uint32_t *)malloc(n_bufs * sizeof(uint32_t));
     uint64_t *p_offs = (uint64_t *)malloc(n_bufs * sizeof(uint64_t));
     uint32_t *p_cidx = (uint32_t *)malloc(n_bufs * sizeof(uint32_t));
-    uint64_t *c_szs  = (uint64_t *)calloc(n_bufs + 1u, sizeof(uint64_t));
+    uint64_t *c_szs  = (uint64_t *)calloc((size_t)n_bufs + 1u, sizeof(uint64_t));
     if (!p_bids || !p_offs || !p_cidx || !c_szs) {
         free(p_bids); free(p_offs); free(p_cidx); free(c_szs);
         return -1;
@@ -517,11 +547,21 @@ int tripi_npu_dev_alloc_and_reloc_dir(NpuDev *d, const TriPiNpuBufDesc *bdescs, 
             if (!cache_dir) { free(p_bids); free(p_offs); free(p_cidx); free(c_szs); return -1; }
             has_ext = true;
         }
-        uint64_t need = (bdescs[i].nbytes + 16ULL + 4095ULL) & ~4095ULL;
-        if (n_chunks == 0 || (c_szs[n_chunks - 1] > 0 && c_szs[n_chunks - 1] + need > MAX_CHUNK)) {
+        uint64_t need = 0u;
+        if (bdescs[i].nbytes > UINT64_MAX - 16ULL ||
+            !npu_align_up_u64(bdescs[i].nbytes + 16ULL, 4096ULL, &need)) {
+            free(p_bids); free(p_offs); free(p_cidx); free(c_szs);
+            return -1;
+        }
+        if (n_chunks == 0 ||
+            (c_szs[n_chunks - 1] > 0 && (need > MAX_CHUNK || c_szs[n_chunks - 1] > MAX_CHUNK - need))) {
             n_chunks++;
         }
         uint32_t ci = n_chunks - 1;
+        if (c_szs[ci] > UINT64_MAX - need) {
+            free(p_bids); free(p_offs); free(p_cidx); free(c_szs);
+            return -1;
+        }
         p_bids[n_pbuf] = i;
         p_cidx[n_pbuf] = ci;
         p_offs[n_pbuf] = c_szs[ci];
@@ -542,6 +582,11 @@ int tripi_npu_dev_alloc_and_reloc_dir(NpuDev *d, const TriPiNpuBufDesc *bdescs, 
             uint32_t i  = p_bids[k];
             uint32_t ci = p_cidx[k];
             uint64_t of = p_offs[k];
+            if (!d->pinned[ci].va || of > d->pinned[ci].bytes ||
+                bdescs[i].nbytes > d->pinned[ci].bytes - of) {
+                free(p_bids); free(p_offs); free(p_cidx); free(c_szs);
+                return -1;
+            }
             d->bufs[i].raw_va   = NULL;
             d->bufs[i].va       = (uint8_t *)d->pinned[ci].va + of;
             d->bufs[i].pa       = d->pinned[ci].pa + of;
@@ -556,18 +601,21 @@ int tripi_npu_dev_alloc_and_reloc_dir(NpuDev *d, const TriPiNpuBufDesc *bdescs, 
         uint32_t fl = bdescs[i].flags;
         if (fl & (TRIPI_NPU_BFLAG_EXT_FILE | TRIPI_NPU_BFLAG_WBUF_PINNED)) {
             if ((fl & TRIPI_NPU_BFLAG_HAS_INIT) && bdescs[i].init_len > 0 && !(fl & TRIPI_NPU_BFLAG_EXT_FILE)) {
+                if (!pay || !d->bufs[i].va || bdescs[i].init_len > d->bufs[i].nbytes) return -1;
                 memcpy(d->bufs[i].va, pay + bdescs[i].init_off, (size_t)bdescs[i].init_len);
             }
             continue;
         }
         bool is_gm = (fl & TRIPI_NPU_BFLAG_GM_WINDOW) != 0;
         if (tripi_npu_dev_req_buf(d, bdescs[i].nbytes, bdescs[i].data_type, is_gm, &d->bufs[i]) != 0) return -1;
+        if (!d->bufs[i].va) return -1;
         if ((fl & TRIPI_NPU_BFLAG_HAS_INIT) && bdescs[i].init_len > 0) {
+            if (!pay || bdescs[i].init_len > d->bufs[i].nbytes) return -1;
             memcpy(d->bufs[i].va, pay + bdescs[i].init_off, (size_t)bdescs[i].init_len);
             if (bdescs[i].init_len < bdescs[i].nbytes) {
                 memset(d->bufs[i].va + bdescs[i].init_len, 0, (size_t)(bdescs[i].nbytes - bdescs[i].init_len));
             }
-        } else {
+        } else if (bdescs[i].nbytes > 0) {
             memset(d->bufs[i].va, 0, (size_t)bdescs[i].nbytes);
         }
         tripi_npu_dev_cache_invalidate(d, i);
@@ -576,8 +624,17 @@ int tripi_npu_dev_alloc_and_reloc_dir(NpuDev *d, const TriPiNpuBufDesc *bdescs, 
     if (has_ext) {
         ExtBufLoadCtx lctx = { d, bdescs, n_bufs, pay, cache_dir, 0, PTHREAD_MUTEX_INITIALIZER, 0 };
         pthread_t th[4];
-        for (int t = 0; t < 4; t++) pthread_create(&th[t], NULL, ext_buf_loader, &lctx);
-        for (int t = 0; t < 4; t++) pthread_join(th[t], NULL);
+        int n_created = 0;
+        for (int t = 0; t < 4; t++) {
+            if (pthread_create(&th[n_created], NULL, ext_buf_loader, &lctx) == 0) {
+                n_created++;
+            }
+        }
+        if (n_created == 0) {
+            ext_buf_loader(&lctx);
+        } else {
+            for (int t = 0; t < n_created; t++) pthread_join(th[t], NULL);
+        }
         pthread_mutex_destroy(&lctx.mu);
         if (lctx.err != 0) return -1;
     }
@@ -586,7 +643,35 @@ int tripi_npu_dev_alloc_and_reloc_dir(NpuDev *d, const TriPiNpuBufDesc *bdescs, 
     for (uint32_t r = 0; r < n_relocs; r++) {
         const TriPiNpuReloc *rl = &relocs[r];
         if (rl->dst_bid >= d->n_bufs) return -1;
-        uint8_t *dst = d->bufs[rl->dst_bid].va + rl->dst_off;
+        uint8_t *base = d->bufs[rl->dst_bid].va;
+        uint64_t dst_sz = d->bufs[rl->dst_bid].nbytes;
+        if (!base) return -1;
+        uint64_t write_sz = 0u;
+        switch (rl->src_kind) {
+            case TRIPI_NPU_RELOC_BUF_ASID0_U32:
+            case TRIPI_NPU_RELOC_SLOT_ASID0_U32:
+            case TRIPI_NPU_RELOC_GRID_ID_HI16:
+                write_sz = 4u;
+                break;
+            case TRIPI_NPU_RELOC_GRID_ASID01_64:
+                write_sz = 16u;
+                break;
+            case TRIPI_NPU_RELOC_GRID_GM_PA_64:
+                write_sz = 8u;
+                break;
+            case TRIPI_NPU_RELOC_TASK_GRID_ID16:
+                write_sz = 2u;
+                break;
+            default:
+                fprintf(stderr, "[tripi_npu] unknown reloc kind %u\n", rl->src_kind);
+                return -1;
+        }
+        if ((uint64_t)rl->dst_off > dst_sz || write_sz > dst_sz - (uint64_t)rl->dst_off) {
+            fprintf(stderr, "[tripi_npu] reloc %u out of bounds (bid=%u off=%u need=%llu nbytes=%llu)\n",
+                    r, rl->dst_bid, rl->dst_off, (unsigned long long)write_sz, (unsigned long long)dst_sz);
+            return -1;
+        }
+        uint8_t *dst = base + rl->dst_off;
         switch (rl->src_kind) {
             case TRIPI_NPU_RELOC_BUF_ASID0_U32: {
                 if (rl->src_id >= d->n_bufs) return -1;

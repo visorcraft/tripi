@@ -11,6 +11,7 @@
 #include "tripi_tls.h"
 #include "tripi_time.h"
 
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -44,6 +45,7 @@
 
 #define OSSL_CTRL_MODE                        33
 #define OSSL_CTRL_SET_TLSEXT_HOSTNAME         55
+#define OSSL_CTRL_GET_EXTRA_CHAIN_CERTS       82
 #define OSSL_CTRL_SET_MIN_PROTO_VERSION       123
 #define OSSL_CTRL_SET_MAX_PROTO_VERSION       124
 #define OSSL_TLSEXT_NAMETYPE_HOST_NAME        0
@@ -55,18 +57,22 @@
 #define OSSL_OP_NO_COMPRESSION                (1ULL << 17)
 #define OSSL_OP_NO_TLSv1                      (1ULL << 26)
 #define OSSL_OP_NO_TLSv1_1                    (1ULL << 28)
+#define OSSL_OP_NO_RENEGOTIATION              (1ULL << 30)
 
 #define OSSL_NPN_NEGOTIATED                   1
 #define OSSL_TLSEXT_ERR_OK                    0
 #define OSSL_TLSEXT_ERR_NOACK                 3
 
 /* Opaque OpenSSL forward types */
-typedef struct ossl_ssl_method_st OsslMethod;
-typedef struct ossl_ssl_ctx_st    OsslCtx;
-typedef struct ossl_ssl_st        OsslSsl;
-typedef struct ossl_x509_st       OsslX509;
-typedef struct ossl_x509_name_st  OsslX509Name;
-typedef struct ossl_asn1_time_st  OsslAsn1Time;
+typedef struct ossl_ssl_method_st        OsslMethod;
+typedef struct ossl_ssl_ctx_st           OsslCtx;
+typedef struct ossl_ssl_st               OsslSsl;
+typedef struct ossl_x509_st              OsslX509;
+typedef struct ossl_x509_name_st         OsslX509Name;
+typedef struct ossl_asn1_time_st         OsslAsn1Time;
+typedef struct ossl_x509_verify_param_st OsslX509VerifyParam;
+typedef struct ossl_evp_pkey_st          OsslEvpPkey;
+typedef struct ossl_stack_st             OsslStack;
 
 typedef int (*OsslAlpnSelectCb)(OsslSsl *ssl,
                                 const unsigned char **out, unsigned char *outlen,
@@ -92,6 +98,7 @@ typedef struct {
     int              (*SSL_CTX_use_PrivateKey_file)(OsslCtx *ctx, const char *file, int type);
     int              (*SSL_CTX_check_private_key)(const OsslCtx *ctx);
     int              (*SSL_CTX_load_verify_locations)(OsslCtx *ctx, const char *cafile, const char *capath);
+    int              (*SSL_CTX_set_default_verify_paths)(OsslCtx *ctx);
     void             (*SSL_CTX_set_verify)(OsslCtx *ctx, int mode, void *cb);
     OsslX509        *(*SSL_CTX_get0_certificate)(const OsslCtx *ctx);
     void             (*SSL_CTX_set_alpn_select_cb)(OsslCtx *ctx, OsslAlpnSelectCb cb, void *arg);
@@ -104,6 +111,8 @@ typedef struct {
     void             (*SSL_free)(OsslSsl *ssl);
     int              (*SSL_set_fd)(OsslSsl *ssl, int fd);
     long             (*SSL_ctrl)(OsslSsl *ssl, int cmd, long larg, void *parg);
+    int              (*SSL_set1_host)(OsslSsl *ssl, const char *hostname);
+    OsslX509VerifyParam *(*SSL_get0_param)(OsslSsl *ssl);
     int              (*SSL_accept)(OsslSsl *ssl);
     int              (*SSL_connect)(OsslSsl *ssl);
     int              (*SSL_read)(OsslSsl *ssl, void *buf, int num);
@@ -126,6 +135,12 @@ typedef struct {
     const OsslX509Name  *(*X509_get_subject_name)(const OsslX509 *x);
     char                *(*X509_NAME_oneline)(const OsslX509Name *a, char *buf, int size);
     void                 (*X509_free)(OsslX509 *x);
+    int                  (*X509_VERIFY_PARAM_set1_ip_asc)(OsslX509VerifyParam *param, const char *ipasc);
+    int                  (*OPENSSL_sk_num)(const OsslStack *st);
+    void                *(*OPENSSL_sk_value)(const OsslStack *st, int idx);
+    OsslEvpPkey         *(*X509_get0_pubkey)(const OsslX509 *x);
+    int                  (*X509_verify)(OsslX509 *a, OsslEvpPkey *r);
+    int                  (*X509_check_issued)(OsslX509 *issuer, OsslX509 *subject);
 } OsslApi;
 
 static pthread_mutex_t g_ossl_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -280,6 +295,7 @@ static bool tls_resolve_symbols(OsslApi *api, void *ssl_h, void *crypto_h,
     LOAD_SYM(ssl_h, SSL_CTX_use_PrivateKey_file, "SSL_CTX_use_PrivateKey_file");
     LOAD_SYM(ssl_h, SSL_CTX_check_private_key, "SSL_CTX_check_private_key");
     LOAD_SYM(ssl_h, SSL_CTX_load_verify_locations, "SSL_CTX_load_verify_locations");
+    LOAD_SYM(ssl_h, SSL_CTX_set_default_verify_paths, "SSL_CTX_set_default_verify_paths");
     LOAD_SYM(ssl_h, SSL_CTX_set_verify, "SSL_CTX_set_verify");
     LOAD_SYM(ssl_h, SSL_CTX_get0_certificate, "SSL_CTX_get0_certificate");
     LOAD_SYM(ssl_h, SSL_CTX_set_alpn_select_cb, "SSL_CTX_set_alpn_select_cb");
@@ -290,6 +306,8 @@ static bool tls_resolve_symbols(OsslApi *api, void *ssl_h, void *crypto_h,
     LOAD_SYM(ssl_h, SSL_free, "SSL_free");
     LOAD_SYM(ssl_h, SSL_set_fd, "SSL_set_fd");
     LOAD_SYM(ssl_h, SSL_ctrl, "SSL_ctrl");
+    LOAD_SYM(ssl_h, SSL_set1_host, "SSL_set1_host");
+    LOAD_SYM(ssl_h, SSL_get0_param, "SSL_get0_param");
     LOAD_SYM(ssl_h, SSL_accept, "SSL_accept");
     LOAD_SYM(ssl_h, SSL_connect, "SSL_connect");
     LOAD_SYM(ssl_h, SSL_read, "SSL_read");
@@ -319,6 +337,12 @@ static bool tls_resolve_symbols(OsslApi *api, void *ssl_h, void *crypto_h,
     LOAD_SYM(ch, X509_get_subject_name, "X509_get_subject_name");
     LOAD_SYM(ch, X509_NAME_oneline, "X509_NAME_oneline");
     LOAD_SYM(ch, X509_free, "X509_free");
+    LOAD_SYM(ch, X509_VERIFY_PARAM_set1_ip_asc, "X509_VERIFY_PARAM_set1_ip_asc");
+    LOAD_SYM(ch, OPENSSL_sk_num, "OPENSSL_sk_num");
+    LOAD_SYM(ch, OPENSSL_sk_value, "OPENSSL_sk_value");
+    LOAD_SYM(ch, X509_get0_pubkey, "X509_get0_pubkey");
+    LOAD_SYM(ch, X509_verify, "X509_verify");
+    LOAD_SYM(ch, X509_check_issued, "X509_check_issued");
 
     #undef LOAD_SYM
     #undef LOAD_OPT_SYM
@@ -326,7 +350,7 @@ static bool tls_resolve_symbols(OsslApi *api, void *ssl_h, void *crypto_h,
 }
 
 static bool tls_try_load_pair(OsslApi *api, const char *ssl_soname, const char *crypto_soname,
-                              char *err_buf, size_t err_cap) {
+                              bool init_ssl, char *err_buf, size_t err_cap) {
     void *ch = NULL;
     if (crypto_soname && crypto_soname[0] != '\0') {
         ch = dlopen(crypto_soname, RTLD_NOW | RTLD_LOCAL);
@@ -355,7 +379,7 @@ static bool tls_try_load_pair(OsslApi *api, const char *ssl_soname, const char *
         return false;
     }
 
-    if (tmp.OPENSSL_init_ssl) {
+    if (init_ssl && tmp.OPENSSL_init_ssl) {
         (void)tmp.OPENSSL_init_ssl(0u, NULL);
     }
     tmp.loaded = true;
@@ -371,26 +395,30 @@ static bool tls_try_load_pair(OsslApi *api, const char *ssl_soname, const char *
 static const OsslApi *tls_get_api(const char *override_ssl, const char *override_crypto,
                                   char *err_buf, size_t err_cap) {
     /* If caller passed an explicit library override path, validate it strictly without
-     * polluting the cached system loader (lets tests verify missing-library fail-closed). */
+     * polluting the cached system loader or leaking dlopen handles. */
     if (override_ssl && override_ssl[0] != '\0') {
         pthread_mutex_lock(&g_ossl_mu);
         if (g_ossl.loaded && strcmp(g_ossl.libssl_name, override_ssl) == 0) {
             pthread_mutex_unlock(&g_ossl_mu);
             return &g_ossl;
         }
-        /* Probe the custom library path; fail closed if unavailable. */
+        bool need_init = !g_ossl.loaded;
         OsslApi custom;
         memset(&custom, 0, sizeof(custom));
-        if (!tls_try_load_pair(&custom, override_ssl, override_crypto, err_buf, err_cap)) {
+        if (!tls_try_load_pair(&custom, override_ssl, override_crypto, need_init,
+                               err_buf, err_cap)) {
             pthread_mutex_unlock(&g_ossl_mu);
             return NULL;
         }
-        if (!g_ossl.loaded) {
+        if (need_init) {
             g_ossl = custom;
             pthread_mutex_unlock(&g_ossl_mu);
             return &g_ossl;
         }
-        /* Keep loaded global OpenSSL (never dlclose initialized OpenSSL). */
+        /* Global OpenSSL is already loaded; release temporary probe handles (OPENSSL_init_ssl
+         * was NOT invoked on the probe) so dlopen refcounts never leak. */
+        if (custom.libssl_handle) (void)dlclose(custom.libssl_handle);
+        if (custom.libcrypto_handle) (void)dlclose(custom.libcrypto_handle);
         pthread_mutex_unlock(&g_ossl_mu);
         return &g_ossl;
     }
@@ -413,7 +441,7 @@ static const OsslApi *tls_get_api(const char *override_ssl, const char *override
     char last_err[256];
     last_err[0] = '\0';
     for (size_t i = 0u; i < sizeof(kPairs) / sizeof(kPairs[0]); i++) {
-        if (tls_try_load_pair(&g_ossl, kPairs[i].ssl_so, kPairs[i].crypto_so,
+        if (tls_try_load_pair(&g_ossl, kPairs[i].ssl_so, kPairs[i].crypto_so, true,
                               last_err, sizeof(last_err))) {
             pthread_mutex_unlock(&g_ossl_mu);
             return &g_ossl;
@@ -664,6 +692,86 @@ static TriPiTlsError tls_validate_config(const TriPiTlsConfig *cfg,
     return TRIPI_TLS_OK;
 }
 
+static TriPiTlsError tls_validate_x509_time(const OsslApi *api, const OsslX509 *cert,
+                                            const char *label,
+                                            char *err_buf, size_t err_cap) {
+    if (!cert) {
+        tls_set_err(err_buf, err_cap, "missing %s certificate", label);
+        return TRIPI_TLS_ERR_BAD_CERT;
+    }
+    const OsslAsn1Time *not_before = api->X509_get0_notBefore(cert);
+    const OsslAsn1Time *not_after  = api->X509_get0_notAfter(cert);
+    if (!not_before || !not_after) {
+        tls_set_err(err_buf, err_cap, "%s certificate missing validity timestamps", label);
+        return TRIPI_TLS_ERR_BAD_CERT;
+    }
+    int cmp_nb = api->X509_cmp_current_time(not_before);
+    if (cmp_nb == 0) {
+        tls_set_err(err_buf, err_cap, "%s certificate has invalid notBefore timestamp", label);
+        return TRIPI_TLS_ERR_BAD_CERT;
+    }
+    if (cmp_nb > 0) {
+        tls_set_err(err_buf, err_cap, "TLS %s certificate is not yet valid (notBefore in future)", label);
+        return TRIPI_TLS_ERR_CERT_NOT_YET_VALID;
+    }
+    int cmp_na = api->X509_cmp_current_time(not_after);
+    if (cmp_na == 0) {
+        tls_set_err(err_buf, err_cap, "%s certificate has invalid notAfter timestamp", label);
+        return TRIPI_TLS_ERR_BAD_CERT;
+    }
+    if (cmp_na < 0) {
+        tls_set_err(err_buf, err_cap, "TLS %s certificate has expired (notAfter in past)", label);
+        return TRIPI_TLS_ERR_CERT_EXPIRED;
+    }
+    return TRIPI_TLS_OK;
+}
+
+/* Validate the loaded leaf certificate plus every intermediate in the server certificate chain.
+ * When verify_links is true (bundle creation / reload), also validates issuer & cryptographic
+ * signature linkage along the chain. When verify_links is false (per-accept ongoing expiry check),
+ * re-verifies current validity windows across the entire chain. */
+static TriPiTlsError tls_validate_ctx_chain(const OsslApi *api, OsslCtx *sctx,
+                                            bool verify_links,
+                                            char *err_buf, size_t err_cap) {
+    OsslX509 *leaf = api->SSL_CTX_get0_certificate(sctx);
+    if (!leaf) {
+        tls_set_err(err_buf, err_cap, "failed to inspect loaded leaf certificate");
+        return TRIPI_TLS_ERR_BAD_CERT;
+    }
+    TriPiTlsError err = tls_validate_x509_time(api, leaf, "leaf", err_buf, err_cap);
+    if (err != TRIPI_TLS_OK) return err;
+
+    OsslStack *extra = NULL;
+    (void)api->SSL_CTX_ctrl(sctx, OSSL_CTRL_GET_EXTRA_CHAIN_CERTS, 0L, &extra);
+    if (!extra) return TRIPI_TLS_OK;
+
+    int n_extra = api->OPENSSL_sk_num(extra);
+    OsslX509 *prev = leaf;
+    for (int i = 0; i < n_extra; i++) {
+        OsslX509 *chain_cert = (OsslX509 *)api->OPENSSL_sk_value(extra, i);
+        char lbl[32];
+        (void)snprintf(lbl, sizeof(lbl), "chain[%d]", i);
+        err = tls_validate_x509_time(api, chain_cert, lbl, err_buf, err_cap);
+        if (err != TRIPI_TLS_OK) return err;
+
+        if (verify_links) {
+            if (api->X509_check_issued(chain_cert, prev) != 0) {
+                tls_set_err(err_buf, err_cap,
+                            "TLS certificate chain broken at %s (issuer mismatch)", lbl);
+                return TRIPI_TLS_ERR_BAD_CERT;
+            }
+            OsslEvpPkey *pub = api->X509_get0_pubkey(chain_cert);
+            if (!pub || api->X509_verify(prev, pub) != 1) {
+                tls_format_ossl_err(api, "TLS certificate chain signature verification failed",
+                                    err_buf, err_cap);
+                return TRIPI_TLS_ERR_BAD_CERT;
+            }
+        }
+        prev = chain_cert;
+    }
+    return TRIPI_TLS_OK;
+}
+
 static TriPiTlsBundle *tls_build_bundle(const OsslApi *api,
                                         const TriPiTlsConfig *cfg,
                                         uint64_t generation,
@@ -701,9 +809,12 @@ static TriPiTlsBundle *tls_build_bundle(const OsslApi *api,
         return NULL;
     }
 
-    /* Enforce TLS 1.2+ minimum, disable compression and legacy protocols. */
+    /* Enforce TLS 1.2+ minimum, disable compression, legacy protocols, and renegotiation. */
     (void)api->SSL_CTX_set_options(sctx,
-                                   OSSL_OP_NO_COMPRESSION | OSSL_OP_NO_TLSv1 | OSSL_OP_NO_TLSv1_1);
+                                   OSSL_OP_NO_COMPRESSION |
+                                   OSSL_OP_NO_TLSv1 |
+                                   OSSL_OP_NO_TLSv1_1 |
+                                   OSSL_OP_NO_RENEGOTIATION);
     if (api->SSL_CTX_ctrl(sctx, OSSL_CTRL_SET_MIN_PROTO_VERSION,
                           (long)cfg->min_version, NULL) != 1L) {
         tls_format_ossl_err(api, "failed to enforce minimum TLS protocol version", err_buf, err_cap);
@@ -746,48 +857,14 @@ static TriPiTlsBundle *tls_build_bundle(const OsslApi *api,
         return NULL;
     }
 
-    /* Fail closed on expired or not-yet-valid leaf certificate. */
+    /* Fail closed on expired, not-yet-valid, or broken full certificate chain. */
+    TriPiTlsError cerr = tls_validate_ctx_chain(api, sctx, true, err_buf, err_cap);
+    if (cerr != TRIPI_TLS_OK) {
+        api->SSL_CTX_free(sctx);
+        if (out_err) *out_err = cerr;
+        return NULL;
+    }
     OsslX509 *leaf = api->SSL_CTX_get0_certificate(sctx);
-    if (!leaf) {
-        tls_set_err(err_buf, err_cap, "failed to inspect loaded leaf certificate");
-        api->SSL_CTX_free(sctx);
-        if (out_err) *out_err = TRIPI_TLS_ERR_BAD_CERT;
-        return NULL;
-    }
-    const OsslAsn1Time *not_before = api->X509_get0_notBefore(leaf);
-    const OsslAsn1Time *not_after  = api->X509_get0_notAfter(leaf);
-    if (!not_before || !not_after) {
-        tls_set_err(err_buf, err_cap, "leaf certificate missing validity timestamps");
-        api->SSL_CTX_free(sctx);
-        if (out_err) *out_err = TRIPI_TLS_ERR_BAD_CERT;
-        return NULL;
-    }
-    int cmp_nb = api->X509_cmp_current_time(not_before);
-    if (cmp_nb == 0) {
-        tls_set_err(err_buf, err_cap, "leaf certificate has invalid notBefore timestamp");
-        api->SSL_CTX_free(sctx);
-        if (out_err) *out_err = TRIPI_TLS_ERR_BAD_CERT;
-        return NULL;
-    }
-    if (cmp_nb > 0) {
-        tls_set_err(err_buf, err_cap, "TLS certificate is not yet valid (notBefore in future)");
-        api->SSL_CTX_free(sctx);
-        if (out_err) *out_err = TRIPI_TLS_ERR_CERT_NOT_YET_VALID;
-        return NULL;
-    }
-    int cmp_na = api->X509_cmp_current_time(not_after);
-    if (cmp_na == 0) {
-        tls_set_err(err_buf, err_cap, "leaf certificate has invalid notAfter timestamp");
-        api->SSL_CTX_free(sctx);
-        if (out_err) *out_err = TRIPI_TLS_ERR_BAD_CERT;
-        return NULL;
-    }
-    if (cmp_na < 0) {
-        tls_set_err(err_buf, err_cap, "TLS certificate has expired (notAfter in past)");
-        api->SSL_CTX_free(sctx);
-        if (out_err) *out_err = TRIPI_TLS_ERR_CERT_EXPIRED;
-        return NULL;
-    }
 
     /* Optional CA bundle / mTLS client verification. */
     if (cfg->ca_path && cfg->ca_path[0] != '\0') {
@@ -1080,6 +1157,7 @@ static TriPiTlsError tls_drive_handshake(const OsslApi *api, OsslSsl *ssl, int f
             tls_set_err(err_buf, err_cap, "TLS handshake aborted by shutdown");
             return TRIPI_TLS_ERR_SHUTDOWN;
         }
+        api->ERR_clear_error();
         int rc = is_server ? api->SSL_accept(ssl) : api->SSL_connect(ssl);
         if (rc == 1) {
             return TRIPI_TLS_OK;
@@ -1143,6 +1221,22 @@ TriPiTlsError tripi_tls_accept(TriPiTlsCtx *ctx, int fd, bool owns_fd,
     pthread_mutex_unlock(&ctx->mu);
 
     uint32_t tms = timeout_ms_override ? timeout_ms_override : bundle->handshake_timeout_ms;
+
+    /* Ongoing certificate expiry check: fail closed if the active leaf or chain
+     * certificate has expired since startup/reload. */
+    TriPiTlsError exp_err = tls_validate_ctx_chain(api, bundle->ssl_ctx, false, err_buf, err_cap);
+    if (exp_err != TRIPI_TLS_OK) {
+        if (owns_fd) (void)close(fd);
+        pthread_mutex_lock(&ctx->mu);
+        ctx->handshakes_failed++;
+        if (ctx->active_conns > 0u) ctx->active_conns--;
+        if (ctx->active_conns == 0u) pthread_cond_broadcast(&ctx->drain_cv);
+        pthread_mutex_unlock(&ctx->mu);
+        tls_bundle_unref(bundle);
+        tls_ctx_unref_locked_or_free(ctx);
+        return exp_err;
+    }
+
     (void)tls_set_nonblock(fd, true, NULL);
 
     OsslSsl *ssl = api->SSL_new(bundle->ssl_ctx);
@@ -1209,13 +1303,64 @@ TriPiTlsError tripi_tls_accept(TriPiTlsCtx *ctx, int fd, bool owns_fd,
     return TRIPI_TLS_OK;
 }
 
+static bool tls_classify_server_name(const char *server_name, char ip_out[64], bool *out_is_ip) {
+    if (ip_out) ip_out[0] = '\0';
+    if (out_is_ip) *out_is_ip = false;
+    if (!server_name || server_name[0] == '\0') return false;
+    size_t slen = strlen(server_name);
+    if (slen > 255u) return false;
+    for (size_t i = 0u; i < slen; i++) {
+        unsigned char ch = (unsigned char)server_name[i];
+        if (ch <= 0x20u || ch >= 0x7Fu) return false;
+    }
+
+    /* Handle optional bracketed IPv6 literal such as "[::1]" */
+    const char *cand = server_name;
+    char unbracket[64];
+    if (server_name[0] == '[') {
+        if (slen < 3u || server_name[slen - 1u] != ']' || (slen - 2u) >= sizeof(unbracket)) {
+            return false;
+        }
+        memcpy(unbracket, server_name + 1u, slen - 2u);
+        unbracket[slen - 2u] = '\0';
+        struct in6_addr v6;
+        if (inet_pton(AF_INET6, unbracket, &v6) != 1) return false;
+        if (ip_out) (void)snprintf(ip_out, 64u, "%s", unbracket);
+        if (out_is_ip) *out_is_ip = true;
+        return true;
+    }
+
+    struct in_addr v4;
+    if (inet_pton(AF_INET, cand, &v4) == 1) {
+        if (ip_out) (void)snprintf(ip_out, 64u, "%s", cand);
+        if (out_is_ip) *out_is_ip = true;
+        return true;
+    }
+    struct in6_addr v6;
+    if (inet_pton(AF_INET6, cand, &v6) == 1) {
+        if (ip_out) (void)snprintf(ip_out, 64u, "%s", cand);
+        if (out_is_ip) *out_is_ip = true;
+        return true;
+    }
+
+    /* DNS hostname: disallow brackets, colons, slashes, and path delimiters */
+    for (size_t i = 0u; i < slen; i++) {
+        char ch = server_name[i];
+        if (ch == '[' || ch == ']' || ch == ':' || ch == '/' || ch == '\\' ||
+            ch == '?' || ch == '#' || ch == '@') {
+            return false;
+        }
+    }
+    return true;
+}
+
 void tripi_tls_client_config_default(TriPiTlsClientConfig *cfg) {
     if (!cfg) return;
     memset(cfg, 0, sizeof(*cfg));
     cfg->min_version          = TRIPI_TLS_VER_1_2;
     cfg->handshake_timeout_ms = TRIPI_TLS_DEFAULT_HANDSHAKE_TIMEOUT_MS;
     cfg->alpn_http11          = true;
-    cfg->verify_peer          = false;
+    cfg->verify_peer          = true;
 }
 
 TriPiTlsError tripi_tls_client_connect(const TriPiTlsClientConfig *cfg,
@@ -1234,6 +1379,25 @@ TriPiTlsError tripi_tls_client_connect(const TriPiTlsClientConfig *cfg,
     tripi_tls_client_config_default(&def);
     const TriPiTlsClientConfig *c = cfg ? cfg : &def;
 
+    bool has_sname = (c->server_name && c->server_name[0] != '\0');
+    bool sname_is_ip = false;
+    char sname_ip[64];
+    sname_ip[0] = '\0';
+    if (c->verify_peer) {
+        if (!has_sname || !tls_classify_server_name(c->server_name, sname_ip, &sname_is_ip)) {
+            if (owns_fd) (void)close(fd);
+            tls_set_err(err_buf, err_cap,
+                        "TLS verify_peer=true requires a valid server_name (hostname or IP literal)");
+            return TRIPI_TLS_ERR_INVALID_CONFIG;
+        }
+    } else if (has_sname) {
+        if (!tls_classify_server_name(c->server_name, sname_ip, &sname_is_ip)) {
+            if (owns_fd) (void)close(fd);
+            tls_set_err(err_buf, err_cap, "invalid TLS client server_name");
+            return TRIPI_TLS_ERR_INVALID_CONFIG;
+        }
+    }
+
     const OsslApi *api = tls_get_api(NULL, NULL, err_buf, err_cap);
     if (!api) {
         if (owns_fd) (void)close(fd);
@@ -1248,23 +1412,39 @@ TriPiTlsError tripi_tls_client_connect(const TriPiTlsClientConfig *cfg,
         return TRIPI_TLS_ERR_OOM;
     }
     (void)api->SSL_CTX_set_options(cctx,
-                                   OSSL_OP_NO_COMPRESSION | OSSL_OP_NO_TLSv1 | OSSL_OP_NO_TLSv1_1);
+                                   OSSL_OP_NO_COMPRESSION |
+                                   OSSL_OP_NO_TLSv1 |
+                                   OSSL_OP_NO_TLSv1_1 |
+                                   OSSL_OP_NO_RENEGOTIATION);
     TriPiTlsVersion min_v = c->min_version ? c->min_version : TRIPI_TLS_VER_1_2;
-    (void)api->SSL_CTX_ctrl(cctx, OSSL_CTRL_SET_MIN_PROTO_VERSION, (long)min_v, NULL);
+    if (api->SSL_CTX_ctrl(cctx, OSSL_CTRL_SET_MIN_PROTO_VERSION, (long)min_v, NULL) != 1L) {
+        tls_format_ossl_err(api, "client failed to enforce minimum TLS protocol version", err_buf, err_cap);
+        api->SSL_CTX_free(cctx);
+        if (owns_fd) (void)close(fd);
+        return TRIPI_TLS_ERR_INVALID_CONFIG;
+    }
     (void)api->SSL_CTX_ctrl(cctx, OSSL_CTRL_MODE,
                             OSSL_MODE_ENABLE_PARTIAL_WRITE |
                             OSSL_MODE_ACCEPT_MOVING_WRITE_BUFFER |
                             OSSL_MODE_AUTO_RETRY, NULL);
 
-    if (c->ca_path && c->ca_path[0] != '\0') {
-        if (api->SSL_CTX_load_verify_locations(cctx, c->ca_path, NULL) != 1) {
-            tls_format_ossl_err(api, "client failed loading CA bundle", err_buf, err_cap);
-            api->SSL_CTX_free(cctx);
-            if (owns_fd) (void)close(fd);
-            return TRIPI_TLS_ERR_BAD_CA;
+    if (c->verify_peer) {
+        if (c->ca_path && c->ca_path[0] != '\0') {
+            if (api->SSL_CTX_load_verify_locations(cctx, c->ca_path, NULL) != 1) {
+                tls_format_ossl_err(api, "client failed loading CA bundle", err_buf, err_cap);
+                api->SSL_CTX_free(cctx);
+                if (owns_fd) (void)close(fd);
+                return TRIPI_TLS_ERR_BAD_CA;
+            }
+        } else {
+            if (api->SSL_CTX_set_default_verify_paths(cctx) != 1) {
+                tls_format_ossl_err(api, "client failed loading default system CA trust store",
+                                    err_buf, err_cap);
+                api->SSL_CTX_free(cctx);
+                if (owns_fd) (void)close(fd);
+                return TRIPI_TLS_ERR_BAD_CA;
+            }
         }
-        api->SSL_CTX_set_verify(cctx, OSSL_VERIFY_PEER, NULL);
-    } else if (c->verify_peer) {
         api->SSL_CTX_set_verify(cctx, OSSL_VERIFY_PEER, NULL);
     } else {
         api->SSL_CTX_set_verify(cctx, OSSL_VERIFY_NONE, NULL);
@@ -1294,9 +1474,41 @@ TriPiTlsError tripi_tls_client_connect(const TriPiTlsClientConfig *cfg,
         if (owns_fd) (void)close(fd);
         return TRIPI_TLS_ERR_OOM;
     }
-    if (c->server_name && c->server_name[0] != '\0') {
-        (void)api->SSL_ctrl(ssl, OSSL_CTRL_SET_TLSEXT_HOSTNAME,
-                            OSSL_TLSEXT_NAMETYPE_HOST_NAME, (void *)c->server_name);
+
+    /* Send SNI for DNS hostnames (never IP literals per RFC 6066 §3). */
+    if (has_sname && !sname_is_ip) {
+        if (api->SSL_ctrl(ssl, OSSL_CTRL_SET_TLSEXT_HOSTNAME,
+                          OSSL_TLSEXT_NAMETYPE_HOST_NAME, (void *)c->server_name) != 1L) {
+            tls_format_ossl_err(api, "failed setting TLS SNI server_name", err_buf, err_cap);
+            api->SSL_free(ssl);
+            api->SSL_CTX_free(cctx);
+            if (owns_fd) (void)close(fd);
+            return TRIPI_TLS_ERR_INVALID_CONFIG;
+        }
+    }
+
+    /* Enforce peer hostname or IP identity verification against the server certificate. */
+    if (c->verify_peer) {
+        if (sname_is_ip) {
+            OsslX509VerifyParam *vp = api->SSL_get0_param(ssl);
+            if (!vp || api->X509_VERIFY_PARAM_set1_ip_asc(vp, sname_ip) != 1) {
+                tls_format_ossl_err(api, "failed configuring TLS IP certificate verification",
+                                    err_buf, err_cap);
+                api->SSL_free(ssl);
+                api->SSL_CTX_free(cctx);
+                if (owns_fd) (void)close(fd);
+                return TRIPI_TLS_ERR_INVALID_CONFIG;
+            }
+        } else {
+            if (api->SSL_set1_host(ssl, c->server_name) != 1) {
+                tls_format_ossl_err(api, "failed configuring TLS hostname verification",
+                                    err_buf, err_cap);
+                api->SSL_free(ssl);
+                api->SSL_CTX_free(cctx);
+                if (owns_fd) (void)close(fd);
+                return TRIPI_TLS_ERR_INVALID_CONFIG;
+            }
+        }
     }
 
     uint32_t tms = c->handshake_timeout_ms
@@ -1373,6 +1585,7 @@ int tripi_tls_conn_shutdown(TriPiTlsConn *conn, int timeout_ms) {
 
     double deadline = (timeout_ms >= 0) ? (tripi_mono_sec() + (double)timeout_ms * 1e-3) : -1.0;
     for (int step = 0; step < 8; step++) {
+        conn->api->ERR_clear_error();
         int rc = conn->api->SSL_shutdown(conn->ssl);
         if (rc == 1) return 0;
         if (rc == 0) {
@@ -1666,6 +1879,7 @@ static ssize_t tls_tp_read(void *impl, void *buf, size_t len, int timeout_ms,
             if (out_status) *out_status = TRIPI_TP_IO_SHUTDOWN;
             return -1;
         }
+        c->api->ERR_clear_error();
         int n = c->api->SSL_read(c->ssl, buf, req);
         if (n > 0) return (ssize_t)n;
 
@@ -1676,7 +1890,10 @@ static ssize_t tls_tp_read(void *impl, void *buf, size_t len, int timeout_ms,
         }
         if (err == OSSL_ERROR_WANT_READ || err == OSSL_ERROR_WANT_WRITE) {
             if (timeout_ms == 0) {
-                if (out_status) *out_status = TRIPI_TP_IO_WOULD_BLOCK;
+                if (out_status) {
+                    *out_status = (err == OSSL_ERROR_WANT_WRITE)
+                                ? TRIPI_TP_IO_WANT_WRITE : TRIPI_TP_IO_WOULD_BLOCK;
+                }
                 return -1;
             }
             int wait_ms = -1;
@@ -1733,13 +1950,17 @@ static ssize_t tls_tp_write(void *impl, const void *buf, size_t len, int timeout
             if (out_status) *out_status = TRIPI_TP_IO_SHUTDOWN;
             return -1;
         }
+        c->api->ERR_clear_error();
         int n = c->api->SSL_write(c->ssl, buf, req);
         if (n > 0) return (ssize_t)n;
 
         int err = c->api->SSL_get_error(c->ssl, n);
         if (err == OSSL_ERROR_WANT_READ || err == OSSL_ERROR_WANT_WRITE) {
             if (timeout_ms == 0) {
-                if (out_status) *out_status = TRIPI_TP_IO_WOULD_BLOCK;
+                if (out_status) {
+                    *out_status = (err == OSSL_ERROR_WANT_WRITE)
+                                ? TRIPI_TP_IO_WANT_WRITE : TRIPI_TP_IO_WOULD_BLOCK;
+                }
                 return -1;
             }
             int wait_ms = -1;

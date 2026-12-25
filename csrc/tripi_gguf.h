@@ -16,7 +16,8 @@
 extern "C" {
 #endif
 
-#define TRIPI_GGUF_MAX_SHARDS 64
+#define TRIPI_GGUF_MAX_SHARDS     64
+#define TRIPI_GGUF_MAX_META_BYTES (256ULL * 1024ULL * 1024ULL)
 
 typedef enum {
     TRIPI_GGUF_TYPE_UINT8   = 0,

@@ -95,13 +95,18 @@ void main() {
 
     #define RED_M(MOFF, AV) if (m_base + (MOFF) < M) { \
         uint mm = m_base + (MOFF); \
-        float v0 = ok0 ? (AV).x : -3.4e38; \
-        float v1 = ok1 ? (AV).y : -3.4e38; \
+        float v0 = ok0 ? (AV).x : -3.402823466e+38; \
+        float v1 = ok1 ? (AV).y : -3.402823466e+38; \
         float bv = (v1 > v0) ? v1 : v0; \
         uint  bi = row_off + ((v1 > v0) ? c1 : c0); \
         float sm = subgroupMax(bv); \
-        uint w = subgroupBallotFindLSB(subgroupBallot(bv == sm)); \
-        if (lane == w) { out_val[mm * n_sg + sg_idx] = sm; out_id[mm * n_sg + sg_idx] = bi; } \
+        uvec4 bal = subgroupBallot(bv == sm); \
+        if ((bal.x | bal.y | bal.z | bal.w) == 0u) { \
+            if (lane == 0u) { out_val[mm * n_sg + sg_idx] = -3.402823466e+38; out_id[mm * n_sg + sg_idx] = 0u; } \
+        } else { \
+            uint w = subgroupBallotFindLSB(bal); \
+            if (lane == w) { out_val[mm * n_sg + sg_idx] = sm; out_id[mm * n_sg + sg_idx] = bi; } \
+        } \
     }
     RED_M(0u, a0) RED_M(1u, a1) RED_M(2u, a2) RED_M(3u, a3)
     RED_M(4u, a4) RED_M(5u, a5) RED_M(6u, a6) RED_M(7u, a7)

@@ -2,6 +2,31 @@
 
 All notable changes to TriPi are documented in this file.
 
+## v1.19.0
+
+### Security
+- **Phase 1.1 & 1.2 — HTTP, CORS, Auth, Server Hardening & Direct OpenSSL TLS (`csrc/tripi_server_http.{h,c}`, `csrc/tripi_auth.c`, `csrc/tripi_server_lifecycle.{h,c}`, `csrc/tripi_server_app.c`, `csrc/tripi_tls.{h,c}`):**
+  - Removed all hardcoded `Access-Control-Allow-Origin: *` headers and routed `OPTIONS` preflight through `tripi_auth_eval_cors_preflight_parts()` (defaulting CORS to disabled in authenticated `LEGACY_KEY`/`SCOPED` modes and exact localhost-only echo with `Vary: Origin` in `NONE` mode; never emitting wildcard `*` on errors or unauthorized origins).
+  - Hardened HTTP framing & routing: parsed `X-TriPi-Tenant` alongside `X-Tenant-Id` (rejecting conflicts/duplicates with `400`), rejected `origin_dup`/`origin_truncated` (`400`) and `query_truncated` (`414 URI Too Long`), hardened `is_valid_header_block()` and `status_text`/`content_type` against CR/LF/CTL injection, eliminated `ct_streq()` early length-mismatch timing leaks, enforced cumulative chunked wire-byte and chunk-count (`65536`) caps, and enforced total response write deadlines.
+  - Enforced `tripi_auth_tenant_id_valid()` across all auth modes, flagged/normalized traversal and encoding hazards (`%2e%2e`, `//`, `\\`, `%2f`, `%5c`, `%00`) in `tripi_auth_classify_route()`, and replaced the 60s tumbling rate-limit window with a 600-slot sliding-window ring buffer.
+  - Wired `TriPiHttpConnPool` high-water idle eviction into plaintext and TLS serve loops, replaced silent `INADDR_ANY` bind fallback with strict `getaddrinfo()` binding and `getsockname()`/`inet_ntop()` logging, switched all server JSON parse sites to `TRIPI_JSON_PARSE_STRICT` (preserving OpenAI-SDK optional fields), fixed double-counted queue rejections/timeouts, removed plaintext `api_key` storage after auth init (with CLI deprecation warning), and minimized unauthenticated `/health` to liveness-only when authentication is enabled while preserving full capability auto-discovery on `/health` in `auth=none` mode and on authenticated `/health`, `/props`, and `/v1/models`.
+  - Replaced the 2-thread + `socketpair` TLS bridge with single-thread direct `TriPiTransport` inside `TriPiHttpConn` (marking connections active only after TLS handshake completes), defaulted TLS client `verify_peer = true` with SNI (`SSL_set_tlsext_host_name`), hostname/IP verification (`SSL_set1_host` / `X509_VERIFY_PARAM_set1_ip_asc`), default CA paths, `OSSL_OP_NO_RENEGOTIATION`, pre-call `ERR_clear_error()`, full chain/expiry validation, and fixed the `override_ssl` `dlopen` handle leak.
+
+### Fixed
+- **Phase 1.3a — GGUF/SafeTensors Loader & Scheduler Concurrency Hardening (`csrc/tripi_gguf.{h,c}`, `csrc/tripi_safetensors.c`, `csrc/tripi_scheduler.c`):**
+  - Fixed `tripi_gguf_alloc_f32_transpose()` heap buffer overflow (`ndims == 2` + checked overflow math), added checked overflow math across GGUF shard/allocation paths, added standard GGML scalar types `I8`/`I16`/`I32`/`I64`/`F64` (`24..28`), rejected zero-dim / unknown `ggml_type` / non-block-aligned tensors / duplicate KV keys / duplicate tensor names, enforced a `256 MiB` cumulative metadata allocation cap, and opened GGUF & SafeTensors files with `O_RDONLY | O_CLOEXEC | O_NONBLOCK` + `fstat` `S_ISREG`/`S_ISDIR` (blocking FIFOs/devices/sockets TOCTOU-free while preserving symlinked shards and HuggingFace Hub caches).
+  - Added strict RFC 3629 UTF-8 validation, duplicate tensor name rejection, and `snprintf`/`vsnprintf` truncation checks in `csrc/tripi_safetensors.c`; added 9 new GGUF & SafeTensors fuzz corpus seeds.
+  - Fixed all 15 unlocked `s->active[i]` mutations in `sched_step_pixellm_batch()` via locked `sched_finish_active_slot()`, fixed the `tripi_scheduler_stop()`/`destroy()` vs in-flight `submit_ex()` race (`n_pending == 0` & `in_flight_cancels == 0` wait), and switched `wake_cv`/`drain_cv` and `pthread_cond_timedwait` deadlines to `CLOCK_MONOTONIC`.
+- **Phase 1.3b — Core v2/Qwen4/GptOss/Engine Memory Safety & Race Fixes (`csrc/tripi_v2.c`, `csrc/tripi_v2_attn.c`, `csrc/tripi_v2_internal.h`, `csrc/tripi_qwen4.inc`, `csrc/tripi_gptoss.inc`, `csrc/tripi_moe_batch.inc`, `csrc/tripi_engine_load.c`, `csrc/tripi_engine_c.c`, `csrc/tripi_pixel.c`):**
+  - Moved multi-MiB and fixed-size worker stack buffers in `v2_moe_batch_task`, `q4_moe_batch_task`, `tripi_gptoss.inc`, `tripi_v2_moe_mtp_*`, and state paths into dynamically sized 64-byte-aligned heap scratch.
+  - Added full init spec and `tok`/`pos` bounds checks, guarded `(gdn_dconv - 1)`/`(ple_conv_k - 1)` underflow and `v2_validate_batch_slots` shift UB, checked all heap allocations with clean OOM rollback (fixing `realloc` clobbers and unchecked `pthread_create()`), replaced over-aligned `calloc()` of v2 contexts with 64-byte `posix_memalign` + `memset`, and restored `prev_abuf` in context destructors.
+  - Synchronized Flash-Decode `g_v2_fd_{o,m,l}` via `g_v2_fd_mu` (strict lock order `g_v2_fd_mu -> g_v2_dispatch_mu`) and fixed static lazy-init races via `_Atomic` and `pthread_once`.
+- **Phase 1.3c — CIX P1 GPU/NPU/Gemma-4/V3-ASM/Stream Hardening & Valhall Shaders (`csrc/tripi_cix.c`, `csrc/tripi_gpu_v4.inc`, `csrc/tripi_dflash2.inc`, `csrc/tripi_gemma4.c`, `csrc/tripi_npu.c`, `csrc/tripi_npu_core.c`, `csrc/tripi_v3_asm.c`, `csrc/tripi_stream.c`, `shaders/valhall_head_q4_g128_m8.comp`, `shaders/valhall_vis_bf16.comp`):**
+  - Added leaf `g_vk_q_mu` queue synchronization (lock order `g_cix_pool_mu -> g_shb_mu -> g_vk_q_mu`), mutex-protected `tripi_init_pool()` with checked allocations/threads, moved `h_norm` off stack, hardened GPU fault quarantine (`S.gc_faulted`, `G_SHB.faulted`) and `v4_gpu_find_mem_type()` error checks, guarded cache-maintenance overflow, and used 64-byte `posix_memalign` for `DFlash2State`/`ZayaDraftState`.
+  - Added missing cache clean after `stage_q8_rows_fallback` in `csrc/tripi_gemma4.c`, checked NPU `pthread_create()` / align-up wraparound / reloc & init bounds, verified `.shstrtab` NUL-termination & alignment in `csrc/tripi_v3_asm.c`, fixed `g_crc32c_tab` lazy-init & slot-count truncation in `csrc/tripi_stream.c`, guarded all-NaN subgroups in `shaders/valhall_head_q4_g128_m8.comp`, and replaced divergent early returns with subgroup-uniform guards in `shaders/valhall_vis_bf16.comp`.
+
+---
+
 ## v1.18.0
 
 ### Added
