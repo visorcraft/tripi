@@ -1,7 +1,7 @@
-// TriPi v4 Explicit Execution Workspace (Per-Lane Activation & Scratch Ownership).
+// TriPi v4 Explicit Execution Workspace (Per-Lane Activation, Flash-Decode & Scratch Ownership).
 #define _GNU_SOURCE
 #include "tripi_v4_internal.h"
-#include "tripi_quant.inc"
+#include "tripi_v4_kernels.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -35,6 +35,78 @@ static int ws_add_cap(size_t *total, size_t nbytes) {
     if (sz == 0 || *total > SIZE_MAX - sz) return -1;
     *total += sz;
     return 0;
+}
+
+/* ============================================================================
+ * Standalone Flash-Decode Scratch Lifecycle (zero globals, 64B aligned)
+ * ============================================================================ */
+
+int tripi_v4_fd_scratch_init(TriPiV4FlashDecodeScratch *fd, int max_splits, int max_nh, int max_hd) {
+    if (!fd) return TRIPI_EINVAL;
+    memset(fd, 0, sizeof(*fd));
+    if (max_splits <= 0) max_splits = TRIPI_V4_FD_MAX_SPLITS;
+    if (max_splits > TRIPI_V4_FD_MAX_SPLITS) max_splits = TRIPI_V4_FD_MAX_SPLITS;
+    if (max_nh <= 0) max_nh = 1;
+    if (max_hd <= 0) max_hd = 8;
+
+    size_t sn = 0, sz_o = 0, sz_ml = 0;
+    if (ws_mul_sz((size_t)max_splits, (size_t)max_nh, &sn) != 0 ||
+        ws_mul3_sz(sn, (size_t)max_hd, sizeof(float), &sz_o) != 0 ||
+        ws_mul_sz(sn, sizeof(float), &sz_ml) != 0) {
+        return TRIPI_ENOMEM;
+    }
+    size_t off_m = ws_align64(sz_o);
+    size_t off_l = 0, total = 0;
+    size_t al_ml = ws_align64(sz_ml);
+    if (off_m == 0 || al_ml == 0 ||
+        ws_add_sz(off_m, al_ml, &off_l) != 0 ||
+        ws_add_sz(off_l, al_ml, &total) != 0) {
+        return TRIPI_ENOMEM;
+    }
+
+    void *slab = NULL;
+    if (posix_memalign(&slab, 64, total) != 0 || !slab) {
+        return TRIPI_ENOMEM;
+    }
+    fd->o            = (float *)slab;
+    fd->m            = (float *)((uint8_t *)slab + off_m);
+    fd->l            = (float *)((uint8_t *)slab + off_l);
+    fd->max_splits   = max_splits;
+    fd->max_nh       = max_nh;
+    fd->max_hd       = max_hd;
+    fd->owned_bytes  = total;
+    fd->arena_backed = 0;
+    return TRIPI_OK;
+}
+
+int tripi_v4_fd_scratch_ensure(TriPiV4FlashDecodeScratch *fd, int min_splits, int min_nh, int min_hd) {
+    if (!fd) return TRIPI_EINVAL;
+    if (min_splits <= 0) min_splits = TRIPI_V4_FD_MAX_SPLITS;
+    if (min_splits > TRIPI_V4_FD_MAX_SPLITS) min_splits = TRIPI_V4_FD_MAX_SPLITS;
+    if (fd->o && fd->m && fd->l &&
+        fd->max_splits >= min_splits && fd->max_nh >= min_nh && fd->max_hd >= min_hd) {
+        return TRIPI_OK;
+    }
+    if (fd->arena_backed) {
+        return TRIPI_ECAPACITY;
+    }
+    int ns = (min_splits > fd->max_splits) ? min_splits : fd->max_splits;
+    int nh = (min_nh     > fd->max_nh)     ? min_nh     : fd->max_nh;
+    int hd = (min_hd     > fd->max_hd)     ? min_hd     : fd->max_hd;
+    TriPiV4FlashDecodeScratch next;
+    int rc = tripi_v4_fd_scratch_init(&next, ns, nh, hd);
+    if (rc != TRIPI_OK) return rc;
+    tripi_v4_fd_scratch_free(fd);
+    *fd = next;
+    return TRIPI_OK;
+}
+
+void tripi_v4_fd_scratch_free(TriPiV4FlashDecodeScratch *fd) {
+    if (!fd) return;
+    if (!fd->arena_backed && fd->o) {
+        free(fd->o);
+    }
+    memset(fd, 0, sizeof(*fd));
 }
 
 /* Atomically reserve nbytes against rt->ram_limit_bytes using CAS (overflow-safe). */
@@ -109,6 +181,12 @@ int tripi_workspace_create(TriPiModel *model, uint32_t max_tokens, TriPiWorkspac
     size_t sz_x = 0, sz_q = 0, sz_qg = 0, sz_kv = 0, sz_ff = 0, sz_rlog = 0;
     size_t sz_slot_out = 0, sz_conv_in = 0, sz_q8k = 0, sz_q80 = 0;
     size_t sz_gdn_qkv = 0, sz_gdn_z = 0, sz_gdn_ab = 0, sz_gdn_out = 0;
+    size_t sz_fd_o = 0, sz_fd_ml = 0;
+
+    const int fd_splits = TRIPI_V4_FD_MAX_SPLITS;
+    const size_t fd_nh = (NH > 0u) ? NH : 1u;
+    const size_t fd_hd = (HD > 0u) ? HD : 8u;
+    size_t fd_sn = 0;
 
     if (ws_mul_sz(mt, TOPK, &max_slots) != 0 ||
         ws_mul_sz(2u, q_dim, &qg_dim) != 0 ||
@@ -122,7 +200,10 @@ int tripi_workspace_create(TriPiModel *model, uint32_t max_tokens, TriPiWorkspac
         ws_mul3_sz(max_slots, H, sizeof(float), &sz_slot_out) != 0 ||
         ws_mul3_sz(mt, conv_dim, sizeof(float), &sz_conv_in) != 0 ||
         ws_mul3_sz(mt, max_k_aligned / 256u, sizeof(TriPiQ8KBlock), &sz_q8k) != 0 ||
-        ws_mul3_sz(mt, max_k_aligned / 32u, sizeof(TriPiQ80Block), &sz_q80) != 0) {
+        ws_mul3_sz(mt, max_k_aligned / 32u, sizeof(TriPiQ80Block), &sz_q80) != 0 ||
+        ws_mul_sz((size_t)fd_splits, fd_nh, &fd_sn) != 0 ||
+        ws_mul3_sz(fd_sn, fd_hd, sizeof(float), &sz_fd_o) != 0 ||
+        ws_mul_sz(fd_sn, sizeof(float), &sz_fd_ml) != 0) {
         return TRIPI_ENOMEM;
     }
 
@@ -138,7 +219,7 @@ int tripi_workspace_create(TriPiModel *model, uint32_t max_tokens, TriPiWorkspac
         sz_gdn_z = sz_q;
     }
 
-    const int n_workers = (rt && rt->nt > 0) ? rt->nt : 1;
+    const int n_workers = (rt && rt->n_spawned > 0) ? rt->n_spawned : 1;
     size_t worker_raw = 0, sz_worker_scratch = 0;
     if (ws_mul_sz((H > 0 ? H : 16u), sizeof(float), &worker_raw) != 0) return TRIPI_ENOMEM;
     const size_t worker_slice_bytes = ws_align64(worker_raw);
@@ -170,6 +251,9 @@ int tripi_workspace_create(TriPiModel *model, uint32_t max_tokens, TriPiWorkspac
                        ws_add_cap(&total_cap, sz_gdn_ab) != 0 ||
                        ws_add_cap(&total_cap, sz_gdn_ab) != 0 ||
                        ws_add_cap(&total_cap, sz_gdn_out) != 0)) ||
+        ws_add_cap(&total_cap, sz_fd_o) != 0 ||     /* fd.o */
+        ws_add_cap(&total_cap, sz_fd_ml) != 0 ||    /* fd.m */
+        ws_add_cap(&total_cap, sz_fd_ml) != 0 ||    /* fd.l */
         ws_add_cap(&total_cap, sz_worker_scratch) != 0) {
         return TRIPI_ENOMEM;
     }
@@ -177,7 +261,7 @@ int tripi_workspace_create(TriPiModel *model, uint32_t max_tokens, TriPiWorkspac
     size_t arena_cap = ws_align64(total_cap);
     if (arena_cap == 0) return TRIPI_ENOMEM;
 
-    /* P1-3: Reserve budget atomically via CAS before allocating backing storage. */
+    /* Reserve budget atomically via CAS before allocating backing storage. */
     if (ws_ram_reserve(rt, (uint64_t)arena_cap) != 0) {
         return TRIPI_ENOMEM;
     }
@@ -235,6 +319,15 @@ int tripi_workspace_create(TriPiModel *model, uint32_t max_tokens, TriPiWorkspac
         ws->gdn_z = (float *)tripi_arena_alloc(ws->batch_arena, sz_gdn_z, false);
     }
 
+    ws->fd.o            = (float *)tripi_arena_alloc(ws->batch_arena, sz_fd_o, false);
+    ws->fd.m            = (float *)tripi_arena_alloc(ws->batch_arena, sz_fd_ml, false);
+    ws->fd.l            = (float *)tripi_arena_alloc(ws->batch_arena, sz_fd_ml, false);
+    ws->fd.max_splits   = fd_splits;
+    ws->fd.max_nh       = (int)fd_nh;
+    ws->fd.max_hd       = (int)fd_hd;
+    ws->fd.owned_bytes  = 0;
+    ws->fd.arena_backed = 1;
+
     int ws_rc = tripi_arena_alloc_worker_scratch(ws->batch_arena, n_workers, worker_slice_bytes,
                                                  false, &ws->worker_scratch);
 
@@ -242,6 +335,7 @@ int tripi_workspace_create(TriPiModel *model, uint32_t max_tokens, TriPiWorkspac
         !ws->v_buf || !ws->attn_buf || !ws->o_buf || !ws->gate_buf || !ws->up_buf ||
         !ws->moe_out || !ws->router_in || !ws->router_logits || !ws->sm_slot_out ||
         !ws->conv_in || !ws->conv_mid || !ws->q8k_buf || !ws->q80_buf || !ws->gdn_z ||
+        !ws->fd.o || !ws->fd.m || !ws->fd.l ||
         (gdn_c > 0 && (!ws->gdn_qkv || !ws->gdn_alpha || !ws->gdn_beta || !ws->gdn_out))) {
         tripi_arena_destroy(ws->batch_arena);
         ws->batch_arena = NULL;
@@ -264,6 +358,7 @@ void tripi_workspace_destroy(TriPiWorkspace *ws) {
     TriPiRuntime *rt = ws->rt;
     uint64_t acct = ws->allocated_bytes;
     int accounted = ws->accounted;
+    tripi_v4_fd_scratch_free(&ws->fd);
     tripi_arena_destroy(ws->batch_arena);
     ws->batch_arena = NULL;
     memset(&ws->worker_scratch, 0, sizeof(ws->worker_scratch));

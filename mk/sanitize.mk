@@ -25,7 +25,7 @@ $(BUILD_SAN)/libtripi_v2.so.$(SOVERSION): $(V2_SAN_OBJS) $(SAN_PIC)/tripi_stream
 	$(call LINK_SHLIB,$(SAN_FLAGS),csrc/exports/libtripi_v2.map,$(V2_SAN_OBJS) $(SAN_PIC)/tripi_stream.o $(SAN_PIC)/tripi_stream_policy.o,-lm -pthread $(URING_LDFLAGS))
 
 $(BUILD_SAN)/libtripi_v4.so.$(SOVERSION): $(V4_SAN_OBJS) csrc/exports/libtripi_v4.map | $(BUILD_SAN)
-	$(call LINK_SHLIB,$(SAN_FLAGS),csrc/exports/libtripi_v4.map,$(V4_SAN_OBJS),-lm -pthread)
+	$(call LINK_SHLIB,$(SAN_FLAGS),csrc/exports/libtripi_v4.map,$(V4_SAN_OBJS),-lm -pthread $(URING_LDFLAGS))
 
 $(BUILD_SAN)/libtripi_npu.so.$(SOVERSION): $(SAN_PIC)/tripi_npu.o $(SAN_PIC)/tripi_npu_core.o $(SAN_PIC)/tripi_hash.o csrc/exports/libtripi_npu.map | $(BUILD_SAN)
 	$(call LINK_SHLIB,$(SAN_FLAGS),csrc/exports/libtripi_npu.map,$(SAN_PIC)/tripi_npu.o $(SAN_PIC)/tripi_npu_core.o $(SAN_PIC)/tripi_hash.o,-lm -pthread)

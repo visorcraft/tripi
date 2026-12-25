@@ -253,6 +253,11 @@ uint32_t tripi_v4_abi_version(void);
 int      tripi_runtime_create(const TriPiRuntimeConfig *cfg, TriPiRuntime **out);
 void     tripi_runtime_destroy(TriPiRuntime *rt);
 int      tripi_runtime_stats(const TriPiRuntime *rt, TriPiRuntimeStats *out);
+int      tripi_runtime_set_active_threads(TriPiRuntime *rt, int n_active);
+int      tripi_runtime_get_active_threads(const TriPiRuntime *rt);
+int      tripi_runtime_get_spawned_threads(const TriPiRuntime *rt);
+void     tripi_runtime_pin_caller(TriPiRuntime *rt);
+void     tripi_runtime_restore_caller_affinity(TriPiRuntime *rt);
 
 // --- Model Lifecycle ---
 int      tripi_model_create(TriPiRuntime *rt, const TriPiModelSpec *spec, TriPiModel **out);

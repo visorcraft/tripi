@@ -1,18 +1,16 @@
 {
     global:
+        tripi_crc32c;
+        tripi_fwht_inplace;
         tripi_kv_*;
         tripi_model_*;
         tripi_runtime_*;
         tripi_sequence_*;
         tripi_snapshot_*;
-        tripi_workspace_*;
+        tripi_stream_*;
         tripi_v4_abi_version;
-        tripi_v4_mxfp4_*;
-        tripi_v4_fp8_*;
-        tripi_v4_verify_tree_validate;
-        tripi_v4_kv_attention;
-        tripi_v4_kv_attention_rt;
-        tripi_v4_mla_forward;
+        tripi_v4_*;
+        tripi_workspace_*;
     local:
         *;
 };
