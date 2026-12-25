@@ -25,6 +25,8 @@ concurrency:
 env:
   ZIG_VERSION: "0.14.0"
   ZIG_TARBALL_SHA256: "473ec26806133cf4d1918caf1a410f8403a13d979726a9045b421b685031a982"
+  GLSLANG_VERSION: "16.7.0"
+  GLSLANG_TARBALL_SHA256: "d0b5b4e5c49555481787cbe609dc1852e5b3c2c077d2ff2c1c1286f2d8697b9c"
 
 jobs:
   hygiene-and-abi:
@@ -87,10 +89,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Vulkan, liburing, and SPIR-V shader headers/tools
+      - name: Install Vulkan and liburing headers
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential libvulkan-dev liburing-dev glslang-tools python3 curl xz-utils
+          sudo apt-get install -y --no-install-recommends build-essential libvulkan-dev liburing-dev python3 curl xz-utils
 
       - name: Cache reproducible pinned Zig toolchain tarball
         id: cache-zig
@@ -109,6 +111,24 @@ jobs:
           echo "${ZIG_TARBALL_SHA256}  ${TARBALL}" | sha256sum -c -
           tar -xf "$TARBALL" -C "$HOME/.local/zig" --strip-components=1
           echo "$HOME/.local/zig" >> "$GITHUB_PATH"
+
+      - name: Cache reproducible pinned KhronosGroup glslang tarball
+        id: cache-glslang
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/tripi-ci-glslang
+          key: glslang-${{ runner.os }}-${{ runner.arch }}-${{ env.GLSLANG_VERSION }}-${{ env.GLSLANG_TARBALL_SHA256 }}
+
+      - name: Install pinned KhronosGroup glslang (SHA-256 verified)
+        run: |
+          mkdir -p "$HOME/.cache/tripi-ci-glslang" "$HOME/.local/glslang"
+          TARBALL="$HOME/.cache/tripi-ci-glslang/glslang-${GLSLANG_VERSION}-linux-x86_64-release.tar.gz"
+          if [ ! -f "$TARBALL" ]; then
+            curl -fsSL "https://github.com/KhronosGroup/glslang/releases/download/${GLSLANG_VERSION}/glslang-${GLSLANG_VERSION}-linux-x86_64-release.tar.gz" -o "$TARBALL"
+          fi
+          echo "${GLSLANG_TARBALL_SHA256}  ${TARBALL}" | sha256sum -c -
+          tar -xzf "$TARBALL" -C "$HOME/.local/glslang"
+          echo "$HOME/.local/glslang/bin" >> "$GITHUB_PATH"
 
       - name: Run full AArch64 cross-check, cross-link, SPIR-V shader & reachability gate
         run: bash scripts/ci_crosscheck.sh --werror --require-vulkan --require-uring --require-shaders --cross-link --check-reachability --json /tmp/ci_crosscheck_report.json

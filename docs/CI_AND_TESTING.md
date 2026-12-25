@@ -192,11 +192,11 @@ make sanitize WERROR=1         # Warning-free native ARM64 ASan+UBSan build & su
 `.github/workflows/ci.yml` enforces:
 - Read-only permissions (`permissions: contents: read`; never `pull_request_target`).
 - Automatic cancellation of obsolete portable jobs (`concurrency.cancel-in-progress: true`).
-- Reproducible caching only: the pinned Zig toolchain tarball verified by SHA-256 checksum (no mutable `build/` or cross-PR `ccache` reuse).
+- Reproducible caching only: the pinned Zig toolchain and KhronosGroup `glslang 16.7.0` tarballs verified by SHA-256 checksum (no mutable `build/` or cross-PR `ccache` reuse).
 - Jobs:
   1. `hygiene-and-abi`: `git diff --check`, `make check-version`, explicit 8-map export-contract check (`--check-exports`), manifest completeness check (`--check-manifest-only`), `make test-abi-smoke`.
   2. `host-manifest`: installs `build-essential`, `liburing-dev`, `libssl-dev`, and `python3`, and runs `bash scripts/ci_host_suites.sh --require-uring --json /tmp/ci_host_report.json` on `ubuntu-24.04` (covering all **95** entries, including `test-fuzz-corpus` across all **12** deterministic parser corpora and `test-server-e2e-unit` loopback HTTP + OpenSSL TLS).
-  3. `aarch64-crosscheck`: installs `libvulkan-dev`, `liburing-dev`, and `glslang-tools`, runs `bash scripts/ci_crosscheck.sh --werror --require-vulkan --require-uring --require-shaders --cross-link --check-reachability --json /tmp/ci_crosscheck_report.json`, and runs `bash tests/host/test_ci_gates.sh`.
+  3. `aarch64-crosscheck`: installs `libvulkan-dev` and `liburing-dev` plus pinned SHA-256 verified KhronosGroup `glslang 16.7.0` (supporting `GL_EXT_integer_dot_product` for all `33/33` Valhall SPIR-V shaders), runs `bash scripts/ci_crosscheck.sh --werror --require-vulkan --require-uring --require-shaders --cross-link --check-reachability --json /tmp/ci_crosscheck_report.json`, and runs `bash tests/host/test_ci_gates.sh`.
 
 Where native ARM64 cloud runners (such as `ubuntu-24.04-arm`) are available, run the same portable `scripts/ci_host_suites.sh` manifest natively on ARM64 for host-side ARM64 coverage while keeping untrusted PRs strictly off CIX P1 hardware runners.
 
