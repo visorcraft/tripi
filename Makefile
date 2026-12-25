@@ -92,7 +92,6 @@ $(shell $(call UPDATE_STAMP,$(SANPIC_STAMP),$(CC_CMD) $(SAN_FLAGS) $(PIC_CFLAGS)
 endif
 endif
 
-V2_SRCS    := csrc/tripi_v2.c csrc/tripi_v2_pack.c csrc/tripi_v2_attn.c csrc/tripi_kv_page.c csrc/tripi_quant_common.c csrc/tripi_executor.c csrc/tripi_kv_hadamard.c csrc/tripi_qwen4_mhsp.c csrc/tripi_hybrid_cache.c csrc/tripi_hash.c
 V4_SRCS    := csrc/tripi_runtime.c csrc/tripi_workspace.c csrc/tripi_sequence.c csrc/tripi_v4_model.c \
               csrc/tripi_v4_pack.c csrc/tripi_v4_attn.c csrc/tripi_v4_dense.c \
               csrc/tripi_v4_gdn.c csrc/tripi_v4_moe.c csrc/tripi_v4_spec.c \
@@ -125,15 +124,13 @@ TEST_SRCS     := tests/test_json.c tests/test_pld_tok.c tests/test_spec_econ.c t
 TEST_OBJS     := $(patsubst tests/%.c,$(TEST_OBJ)/%.o,$(TEST_SRCS))
 TEST_SAN_OBJS := $(patsubst tests/%.c,$(SAN_TEST_OBJ)/%.o,$(TEST_SRCS))
 
-V2_PIC_OBJS    := $(patsubst csrc/%.c,$(OBJ_PIC)/%.o,$(V2_SRCS))
-V2_SAN_OBJS    := $(patsubst csrc/%.c,$(SAN_PIC)/%.o,$(V2_SRCS))
 V4_PIC_OBJS    := $(patsubst csrc/%.c,$(OBJ_PIC)/%.o,$(V4_SRCS))
 V4_SAN_OBJS    := $(patsubst csrc/%.c,$(SAN_PIC)/%.o,$(V4_SRCS))
 
 # Support both pre-split tripi_server.c and split tripi_server.c + tripi_server_app.c cleanly.
 SERVER_APP_OBJ := $(if $(wildcard csrc/tripi_server_app.c),$(OBJ)/tripi_server_app.o,)
 
-LIB_NAMES := cix v2 v4 npu recall vpu vision runtime_int engine
+LIB_NAMES := cix v4 npu recall vpu vision runtime_int engine
 LIBS_SO   := $(patsubst %,$(BUILD)/libtripi_%.so.$(SOVERSION),$(LIB_NAMES))
 LIBS      := $(patsubst %,$(BUILD)/libtripi_%.so,$(LIB_NAMES))
 
@@ -154,7 +151,7 @@ BENCHES := $(BUILD)/arch_bench \
            $(BUILD)/dmabuf_ct_probe
 
 # Installed public headers matching the installed shared libraries (all self-contained in INCLUDEDIR)
-PUB_HDRS := csrc/tripi_version.h csrc/tripi_engine_abi.h csrc/tripi_v2.h csrc/tripi_lora_types.h csrc/tripi_stream.h csrc/tripi_stream_policy.h csrc/tripi_v4.h \
+PUB_HDRS := csrc/tripi_version.h csrc/tripi_engine_abi.h csrc/tripi_lora_types.h csrc/tripi_stream.h csrc/tripi_stream_policy.h csrc/tripi_v4.h \
             csrc/tripi_kv.h csrc/tripi_kv_hadamard.h csrc/tripi_npu.h csrc/tripi_cix.h csrc/tripi_vision.h \
             csrc/tripi_vpu.h csrc/tripi_recall.h
 
@@ -170,7 +167,8 @@ check-version:
 	min=$$(sed -n 's/^#define[[:space:]]\+TRIPI_VERSION_MINOR[[:space:]]\+\([0-9]\+\)/\1/p' csrc/tripi_version.h); \
 	pat=$$(sed -n 's/^#define[[:space:]]\+TRIPI_VERSION_PATCH[[:space:]]\+\([0-9]\+\)/\1/p' csrc/tripi_version.h); \
 	vnum="$$maj.$$min.$$pat"; \
-	if [ "$$vfile" != "$$vhdr" ] || [ "$$vfile" != "$$vnum" ]; then \
+	vcore="$${vfile%%[-+]*}"; \
+	if [ -z "$$vfile" ] || [ "$$vfile" != "$$vhdr" ] || [ "$$vcore" != "$$vnum" ]; then \
 	  echo "error: version mismatch: VERSION='$$vfile' TRIPI_VERSION='$$vhdr' MAJOR.MINOR.PATCH='$$vnum'" >&2; \
 	  exit 1; \
 	fi
@@ -222,9 +220,6 @@ $(BUILD)/libtripi_%.so: $(BUILD)/libtripi_%.so.$(SOVERSION)
 
 $(BUILD)/libtripi_cix.so.$(SOVERSION): $(OBJ_PIC)/tripi_cix.o $(OBJ_PIC)/tripi_vk_common.o $(OBJ_PIC)/tripi_executor.o csrc/exports/libtripi_cix.map | $(BUILD)
 	$(call LINK_SHLIB,$(CFLAGS),csrc/exports/libtripi_cix.map,$(OBJ_PIC)/tripi_cix.o $(OBJ_PIC)/tripi_vk_common.o $(OBJ_PIC)/tripi_executor.o,$(LDFLAGS))
-
-$(BUILD)/libtripi_v2.so.$(SOVERSION): $(V2_PIC_OBJS) $(OBJ_PIC)/tripi_stream.o $(OBJ_PIC)/tripi_stream_policy.o csrc/exports/libtripi_v2.map | $(BUILD)
-	$(call LINK_SHLIB,$(CFLAGS),csrc/exports/libtripi_v2.map,$(V2_PIC_OBJS) $(OBJ_PIC)/tripi_stream.o $(OBJ_PIC)/tripi_stream_policy.o,-lm -pthread $(URING_LDFLAGS))
 
 $(BUILD)/libtripi_v4.so.$(SOVERSION): $(V4_PIC_OBJS) csrc/exports/libtripi_v4.map | $(BUILD)
 	$(call LINK_SHLIB,$(CFLAGS),csrc/exports/libtripi_v4.map,$(V4_PIC_OBJS),-lm -pthread $(URING_LDFLAGS))

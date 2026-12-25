@@ -6,7 +6,7 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
 # Resolve TriPi via its relocatable CMake config package (TriPiConfig.cmake).
-find_package(TriPi 1.15 REQUIRED CONFIG)
+find_package(TriPi 2.0 REQUIRED CONFIG)
 
 if(NOT TARGET TriPi::engine)
     message(FATAL_ERROR "TriPiConfig.cmake did not define imported target TriPi::engine")
@@ -27,7 +27,7 @@ target_compile_options(tripi_consumer_cmake PRIVATE -Wall -Wextra -Werror)
 option(TRIPI_EXAMPLE_BUILD_PKGCONFIG "Also build an executable linked via pkg-config tripi.pc" OFF)
 if(TRIPI_EXAMPLE_BUILD_PKGCONFIG)
     find_package(PkgConfig REQUIRED)
-    pkg_check_modules(TRIPI_PC REQUIRED IMPORTED_TARGET tripi>=1.15)
+    pkg_check_modules(TRIPI_PC REQUIRED IMPORTED_TARGET tripi>=2.0)
     add_executable(tripi_consumer_pkgconfig main.c)
     target_link_libraries(tripi_consumer_pkgconfig PRIVATE PkgConfig::TRIPI_PC)
     target_compile_options(tripi_consumer_pkgconfig PRIVATE -Wall -Wextra -Werror)

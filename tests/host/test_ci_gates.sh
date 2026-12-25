@@ -3,9 +3,9 @@
 #
 # Proves that the portable CI gates FAIL on:
 #   1. Missing host test target in Makefile / mk/host_tests.mk or missing Section-9 program
-#   2. Unintended symbol export across ALL 9 csrc/exports/*.map files (wildcard in engine or
-#      runtime_int map, leaked internal symbol in engine map, empty version node, bare catch-all '*'
-#      in any map, *_for_test, tripi_eng_*, missing local: *;, missing map file)
+#   2. Unintended symbol export across ALL 8 csrc/exports/*.map files (wildcard in engine,
+#      runtime_int, or v4 map, leaked internal symbol in engine map, empty version node, bare
+#      catch-all '*' in any map, *_for_test, tripi_eng_*, missing local: *;, missing map file)
 #   3. Compiler error & -Werror diagnostic under scripts/ci_crosscheck.sh, plus Makefile
 #      WERROR=1 immediate-expansion wiring into CFLAGS, SAN_FLAGS, PROV_CFLAGS, and stamps
 #   4. Empty board test filter selection in csrc/tripi_test.c (--filter nonexistent)
@@ -86,14 +86,14 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 2. Explicit 9-map export contract (positive + negative across engine, runtime_int & companion maps)
+# 2. Explicit 8-map export contract (positive + negative across engine, runtime_int, v4 & companion maps)
 # ---------------------------------------------------------------------------
 if bash "$ROOT/scripts/ci_host_suites.sh" --check-exports >"$TMP/pos2a.log" 2>&1 \
-    && grep -q "9/9 export maps" "$TMP/pos2a.log"; then
-    pass "2a. Production 9/9 csrc/exports/*.map files pass export contract"
+    && grep -q "8/8 export maps" "$TMP/pos2a.log"; then
+    pass "2a. Production 8/8 csrc/exports/*.map files pass export contract"
 else
     cat "$TMP/pos2a.log" >&2 || true
-    fail "2a. Production 9/9 csrc/exports/*.map files failed export contract"
+    fail "2a. Production 8/8 csrc/exports/*.map files failed export contract"
 fi
 
 sed 's/tripi_abi_free;/tripi_*;/' "$ROOT/csrc/exports/libtripi_engine.map" > "$TMP/map.wildcard"
@@ -157,9 +157,9 @@ else
     pass "2h. *_for_test export in non-engine map rejected"
 fi
 
-sed 's/tripi_v2_\*;/tripi_v2_*;\n        tripi_eng_secret;/' "$ROOT/csrc/exports/libtripi_v2.map" > "$TMP/libtripi_v2.eng.map"
-if bash "$ROOT/scripts/ci_host_suites.sh" --check-exports "$TMP/libtripi_v2.eng.map" >"$TMP/neg2i.log" 2>&1; then
-    fail "2i. tripi_eng_* leak in non-engine map (libtripi_v2.map) was NOT rejected"
+sed 's/tripi_npu_\*;/tripi_npu_*;\n        tripi_eng_secret;/' "$ROOT/csrc/exports/libtripi_npu.map" > "$TMP/libtripi_npu.eng.map"
+if bash "$ROOT/scripts/ci_host_suites.sh" --check-exports "$TMP/libtripi_npu.eng.map" >"$TMP/neg2i.log" 2>&1; then
+    fail "2i. tripi_eng_* leak in non-engine map (libtripi_npu.map) was NOT rejected"
 else
     pass "2i. tripi_eng_* leak in non-engine map rejected"
 fi
@@ -222,6 +222,14 @@ if bash "$ROOT/scripts/ci_host_suites.sh" --check-exports "$TMP/libtripi_engine.
     fail "2n. Empty TRIPI_ENGINE_1.3 version node in libtripi_engine.map was NOT rejected"
 else
     pass "2n. Empty TRIPI_ENGINE_1.3 version node in libtripi_engine.map rejected"
+fi
+
+# 2o. Negative: wildcard in global: of libtripi_v4.map must be rejected
+sed 's/tripi_v4_abi_version;/tripi_v4_*;/' "$ROOT/csrc/exports/libtripi_v4.map" > "$TMP/libtripi_v4.wildcard.map"
+if bash "$ROOT/scripts/ci_host_suites.sh" --check-exports "$TMP/libtripi_v4.wildcard.map" >"$TMP/neg2o.log" 2>&1; then
+    fail "2o. Wildcard in global: of libtripi_v4.map was NOT rejected"
+else
+    pass "2o. Wildcard in global: of libtripi_v4.map rejected"
 fi
 
 # ---------------------------------------------------------------------------

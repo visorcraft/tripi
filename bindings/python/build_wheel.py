@@ -74,6 +74,15 @@ def _read_init_version() -> str:
     return m.group(1)
 
 
+def _pep440_version(ver: str) -> str:
+    """Normalize SemVer prerelease versions (e.g. 2.0.0-alpha.1 -> 2.0.0a1) for PEP 427/440."""
+    m = re.match(r"^([0-9]+(?:\.[0-9]+)*)-(alpha|a|beta|b|rc)\.?([0-9]+)$", ver)
+    if not m:
+        return ver
+    tag = {"alpha": "a", "a": "a", "beta": "b", "b": "b", "rc": "rc"}[m.group(2)]
+    return f"{m.group(1)}{tag}{m.group(3)}"
+
+
 def _validated_metadata() -> Dict[str, str]:
     meta = _parse_pyproject_minimal(PYPROJECT_PATH)
     version = meta["version"]
@@ -88,6 +97,7 @@ def _validated_metadata() -> Dict[str, str]:
             raise RuntimeError(
                 f"Version mismatch: repo VERSION={repo_ver!r} != pyproject.toml={version!r}"
             )
+    meta["pep440_version"] = _pep440_version(version)
     return meta
 
 
@@ -96,7 +106,7 @@ def _render_metadata(meta: Dict[str, str]) -> bytes:
     lines = [
         "Metadata-Version: 2.1",
         f"Name: {meta['name']}",
-        f"Version: {meta['version']}",
+        f"Version: {meta['pep440_version']}",
         f"Summary: {meta['description']}",
         "License: MIT",
         f"Requires-Python: {meta['requires-python']}",
@@ -142,7 +152,7 @@ def get_requires_for_build_sdist(config_settings=None) -> List[str]:
 
 def prepare_metadata_for_build_wheel(metadata_directory: str, config_settings=None) -> str:
     meta = _validated_metadata()
-    dist_info = f"{meta['name']}-{meta['version']}.dist-info"
+    dist_info = f"{meta['name']}-{meta['pep440_version']}.dist-info"
     dest = Path(metadata_directory) / dist_info
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "METADATA").write_bytes(_render_metadata(meta))
@@ -158,7 +168,7 @@ def build_wheel(
 ) -> str:
     meta = _validated_metadata()
     name = meta["name"]
-    version = meta["version"]
+    version = meta["pep440_version"]
     wheel_name = f"{name}-{version}-py3-none-any.whl"
     dist_info = f"{name}-{version}.dist-info"
 
@@ -196,7 +206,7 @@ def build_wheel(
 def build_sdist(sdist_directory: str, config_settings=None) -> str:
     meta = _validated_metadata()
     name = meta["name"]
-    version = meta["version"]
+    version = meta["pep440_version"]
     stem = f"{name}-{version}"
     sdist_name = f"{stem}.tar.gz"
     out_dir = Path(sdist_directory)

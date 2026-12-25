@@ -34,12 +34,13 @@ record_artifacts() {
     local tag="$1"
     local dir="${OUT_DIR}/${tag}"
     mkdir -p "$dir"
-    size "${ROOT}"/build/libtripi_v2.so.1 "${ROOT}"/build/libtripi_v4.so.1 \
+    size "${ROOT}"/build/libtripi_v4.so.1 "${ROOT}"/build/libtripi_runtime_int.so.1 \
+         "${ROOT}"/build/libtripi_engine.so.1 \
          "${ROOT}"/build/tripi-cli "${ROOT}"/build/tripi-server "${ROOT}"/build/tripi-bench \
          > "${dir}/size.txt" 2>&1 || true
     if command -v objdump >/dev/null 2>&1; then
-        objdump -d --disassemble=tripi_v2_moe_decode "${ROOT}/build/libtripi_v2.so.1" \
-            > "${dir}/disasm_moe_decode.s" 2>/dev/null || true
+        objdump -d --disassemble=tripi_v4_moe_step "${ROOT}/build/libtripi_v4.so.1" \
+            > "${dir}/disasm_moe_step.s" 2>/dev/null || true
     fi
 }
 
@@ -81,7 +82,7 @@ build_variant() {
     local t0 t1
     t0=$(date +%s)
     make -C "$ROOT" clean >/dev/null
-    make -C "$ROOT" -j"$JOBS" "$@" build/libtripi_v2.so build/libtripi_v4.so build/tripi-cli build/tripi-server build/tripi-bench
+    make -C "$ROOT" -j"$JOBS" "$@" build/libtripi_v4.so build/libtripi_runtime_int.so build/libtripi_engine.so build/tripi-cli build/tripi-server build/tripi-bench
     t1=$(date +%s)
     mkdir -p "${OUT_DIR}/${tag}"
     echo "build_sec=$((t1 - t0))" > "${OUT_DIR}/${tag}/build_time.txt"

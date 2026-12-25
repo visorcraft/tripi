@@ -196,14 +196,18 @@ from pathlib import Path
 
 whl_path = Path(sys.argv[1])
 repo_ver = Path(sys.argv[2]).read_text(encoding="utf-8").strip()
+import re as _re
+_tag_map = {"alpha": "a", "a": "a", "beta": "b", "b": "b", "rc": "rc"}
+_m = _re.match(r"^([0-9]+(?:\.[0-9]+)*)-(alpha|a|beta|b|rc)\.?([0-9]+)$", repo_ver)
+pep440_ver = f"{_m.group(1)}{_tag_map[_m.group(2)]}{_m.group(3)}" if _m else repo_ver
 site_dir = Path(sys.argv[3])
 site_dir.mkdir(parents=True, exist_ok=True)
 
-assert whl_path.name == f"tripi-{repo_ver}-py3-none-any.whl", f"unexpected wheel name: {whl_path.name}"
+assert whl_path.name == f"tripi-{pep440_ver}-py3-none-any.whl", f"unexpected wheel name: {whl_path.name}"
 
 with zipfile.ZipFile(whl_path, "r") as zf:
     names = set(zf.namelist())
-    dist_info = f"tripi-{repo_ver}.dist-info"
+    dist_info = f"tripi-{pep440_ver}.dist-info"
     for req in (
         "tripi/__init__.py",
         "tripi/_abi.py",
@@ -1056,7 +1060,8 @@ print('  Package-relative discovery PASS:', lib.path)
 echo "== [6/6] Verifying PEP 517 build & offline pip wheel install compatibility (when available)"
 if (cd /tmp && "$PYTHON" -c "import importlib.util, sys; s = importlib.util.find_spec('build'); sys.exit(0 if (s and s.origin and importlib.util.find_spec('build.__main__')) else 1)"); then
     (cd /tmp && "$PYTHON" -m build --no-isolation --wheel --outdir "$TMP/pep517_dist" "$ROOT/bindings/python") >/dev/null
-    test -f "$TMP/pep517_dist/tripi-$(tr -d ' \t\r\n' < "$ROOT/VERSION")-py3-none-any.whl"
+    PEP440_VER="$("$PYTHON" -c 'import re, pathlib, sys; tm={"alpha":"a","a":"a","beta":"b","b":"b","rc":"rc"}; v=pathlib.Path(sys.argv[1]).read_text().strip(); m=re.match(r"^([0-9]+(?:\.[0-9]+)*)-(alpha|a|beta|b|rc)\.?([0-9]+)$", v); print(f"{m.group(1)}{tm[m.group(2)]}{m.group(3)}" if m else v)' "$ROOT/VERSION")"
+    test -f "$TMP/pep517_dist/tripi-${PEP440_VER}-py3-none-any.whl"
     echo "  PEP 517 build --no-isolation --wheel: PASS"
 else
     echo "  PEP 517 build module not installed; stdlib build_wheel.py already verified"

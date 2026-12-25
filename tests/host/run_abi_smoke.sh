@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Host-native Phase 3A-4 public/internal DSO split ABI smoke harness:
 #   - Compiles REAL libtripi_npu.so.1 (3 real TUs)
-#   - Compiles host libtripi_v2.so.1 (portable V2 TUs + explicit header-checked typed
+#   - Compiles host libtripi_v4.so.1 (portable V4 TUs + explicit header-checked typed
 #     ARM64-NEON host-unavailable shims returning typed error codes — ZERO abort() stubs)
 #   - Compiles REAL libtripi_runtime_int.so.1 (ALL 41 portable RUNTIME_INT_SRCS + explicit
 #     typed ARM64-NEON host-unavailable shims for tripi_anima_dit.c — ZERO abort() stubs)
@@ -29,15 +29,15 @@ V4_MAP="$ROOT/csrc/exports/libtripi_v4.map"
 NPU_MAP="$ROOT/csrc/exports/libtripi_npu.map"
 JOBS="$(nproc 2>/dev/null || echo 4)"
 
-# 1. Static export-map & public header contract verification (all 9 maps + strict engine/runtime_int checks)
-echo "== Checking all 9 export maps and public headers"
+# 1. Static export-map & public header contract verification (all 8 maps + strict engine/runtime_int/v4 checks)
+echo "== Checking all 8 export maps and public headers"
 bash "$ROOT/scripts/ci_host_suites.sh" --check-exports
-if grep -qE 'for_test|tripi_eng_' "$ENG_MAP" "$RT_MAP" "$ROOT/csrc/tripi_engine_abi.h"; then
-    echo "FAIL: internal or test hook leaked into ABI/runtime_int map or header" >&2
+if grep -qE 'for_test|tripi_eng_' "$ENG_MAP" "$RT_MAP" "$V4_MAP" "$ROOT/csrc/tripi_engine_abi.h"; then
+    echo "FAIL: internal or test hook leaked into ABI/runtime_int/v4 map or header" >&2
     exit 1
 fi
-if grep -q 'for_test' "$ROOT/csrc/tripi_v2.h"; then
-    echo "FAIL: test hook leaked into tripi_v2.h" >&2
+if grep -q 'for_test' "$ROOT/csrc/tripi_v4.h" "$ROOT/csrc/tripi_v4_families.h"; then
+    echo "FAIL: test hook leaked into tripi_v4.h or tripi_v4_families.h" >&2
     exit 1
 fi
 if grep -qE '^[[:space:]]*TRIPI_ENGINE_1\.3[[:space:]]*\{' "$ENG_MAP"; then
@@ -46,7 +46,7 @@ if grep -qE '^[[:space:]]*TRIPI_ENGINE_1\.3[[:space:]]*\{' "$ENG_MAP"; then
 fi
 
 # 2. Generate explicit, header-checked typed host-unavailable shims for strictly ARM64-NEON-only
-#    kernels (tripi_v2*.c and tripi_anima_dit.c). ZERO abort() calls; every prototype is checked
+#    kernels (tripi_v4 family shims and tripi_anima_dit.c). ZERO abort() calls; every prototype is checked
 #    against real headers with -Wall -Wextra -Werror.
 cat > "$TMP/host_anima_dit_arm64_shims.c" <<'EOF'
 #include "tripi_anima.h"
@@ -389,6 +389,10 @@ build_and_test() {
         echo "FAIL ($label): forbidden symbol leaked into libtripi_runtime_int.so" >&2
         exit 1
     fi
+
+    local v4_ver
+    v4_ver="$(readelf -V "$work/libtripi_v4.so.${SOVERSION}")"
+    grep -q 'TRIPI_V4_2\.0' <<< "$v4_ver"
 
     # Stage installed headers + all 4 DSOs (exact Makefile install layout)
     for libname in npu v4 runtime_int engine; do

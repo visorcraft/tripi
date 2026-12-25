@@ -21,9 +21,6 @@ $(SAN_TEST_OBJ)/%.o: tests/%.c $(SANFLAGS_STAMP) | $(SAN_TEST_OBJ)
 $(BUILD_SAN)/libtripi_%.so: $(BUILD_SAN)/libtripi_%.so.$(SOVERSION)
 	ln -sf $(notdir $<) $@
 
-$(BUILD_SAN)/libtripi_v2.so.$(SOVERSION): $(V2_SAN_OBJS) $(SAN_PIC)/tripi_stream.o $(SAN_PIC)/tripi_stream_policy.o csrc/exports/libtripi_v2.map | $(BUILD_SAN)
-	$(call LINK_SHLIB,$(SAN_FLAGS),csrc/exports/libtripi_v2.map,$(V2_SAN_OBJS) $(SAN_PIC)/tripi_stream.o $(SAN_PIC)/tripi_stream_policy.o,-lm -pthread $(URING_LDFLAGS))
-
 $(BUILD_SAN)/libtripi_v4.so.$(SOVERSION): $(V4_SAN_OBJS) csrc/exports/libtripi_v4.map | $(BUILD_SAN)
 	$(call LINK_SHLIB,$(SAN_FLAGS),csrc/exports/libtripi_v4.map,$(V4_SAN_OBJS),-lm -pthread $(URING_LDFLAGS))
 
@@ -48,7 +45,7 @@ $(BUILD_SAN)/libtripi_runtime_int.so.$(SOVERSION): $(RUNTIME_INT_SAN_OBJS) csrc/
 $(BUILD_SAN)/libtripi_engine.so.$(SOVERSION): $(ENGINE_SAN_OBJS) csrc/exports/libtripi_engine.map $(BUILD_SAN)/libtripi_runtime_int.so | $(BUILD_SAN)
 	$(call LINK_SHLIB,$(SAN_FLAGS),csrc/exports/libtripi_engine.map,$(ENGINE_SAN_OBJS),-L$(BUILD_SAN) $(RPATH_FLAGS) -ltripi_runtime_int)
 
-SAN_LIBS := $(BUILD_SAN)/libtripi_v2.so $(BUILD_SAN)/libtripi_v4.so $(BUILD_SAN)/libtripi_npu.so \
+SAN_LIBS := $(BUILD_SAN)/libtripi_v4.so $(BUILD_SAN)/libtripi_npu.so \
             $(BUILD_SAN)/libtripi_vpu.so $(BUILD_SAN)/libtripi_recall.so $(BUILD_SAN)/libtripi_cix.so \
             $(BUILD_SAN)/libtripi_vision.so $(BUILD_SAN)/libtripi_runtime_int.so $(BUILD_SAN)/libtripi_engine.so
 
@@ -122,7 +119,7 @@ sanitize: check-version $(SPVS) $(BUILD_SAN)/tripi-abi-test-san $(BUILD_SAN)/tri
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter glimmer_math_parity
 	$(SAN_ENV) TRIPI_TEST_VISION_LIB=./$(BUILD_SAN)/libtripi_vision.so ./$(BUILD_SAN)/tripi-test-san --filter glimmer_vision_parity
 	$(SAN_ENV) TRIPI_TEST_VISION_LIB=./$(BUILD_SAN)/libtripi_vision.so ./$(BUILD_SAN)/tripi-test-san --filter lfm3vl_vision_parity
-	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter v2_attn_parity
+	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter v4_attn_parity
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter anima_png_and_base64
 	$(SAN_ENV) TRIPI_MODELS_DIR=/nonexistent ./$(BUILD_SAN)/tripi-test-san --filter anima_dit_unit
 	$(SAN_ENV) ./$(BUILD_SAN)/tripi-test-san --filter detect_pool_heads_unit

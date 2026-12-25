@@ -544,7 +544,7 @@ def parse_makefile_model(makefile_path, has_uring):
 
     # Detect OBJ_PIC TUs (compiled with -fPIC -fvisibility=hidden -DTRIPI_QUANT_USE_COMMON)
     pic_tus = set()
-    for vname in ("V2_SRCS", "V4_SRCS"):
+    for vname in ("V4_SRCS",):
         if vname in vars_map:
             for tok in eval_make_expr(vars_map[vname], vars_map, ROOT).split():
                 if tok.endswith(".c") and os.path.isfile(os.path.join(ROOT, tok)):
@@ -978,11 +978,8 @@ def run_cross_link_gate(model, obj_paths, has_vulkan, has_uring, tmpdir):
         audit_errs = []
         if not public_defs:
             audit_errs.append("DSO exports 0 public dynamic symbols (check visibility/version-script)")
-        # Legacy libtripi_v2.so (scheduled for removal in Phase 3D) retains one internal test hook
-        # used by tests/test_npu.c via tripi_v2_test_hooks.h; ban all other *_for_test exports.
-        legacy_v2_test_hooks = {"tripi_v2_moe_set_spec_alloc_fail_for_test"}
         for sym in public_defs:
-            if "for_test" in sym and not (name == "v2" and sym in legacy_v2_test_hooks):
+            if "for_test" in sym:
                 audit_errs.append(f"forbidden test hook exported in DSO: {sym}")
             if sym.startswith("tripi_eng_") or sym.startswith("tripi_server_") or sym.startswith("tripi_sched_"):
                 audit_errs.append(f"forbidden internal symbol exported in DSO: {sym}")

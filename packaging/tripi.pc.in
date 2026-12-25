@@ -10,12 +10,12 @@ recipesdir=${datadir}/recipes
 soversion=@SOVERSION@
 soname_engine=libtripi_engine.so.${soversion}
 soname_runtime_int=libtripi_runtime_int.so.${soversion}
-shared_libs=engine runtime_int v2 v4 npu cix vision vpu recall
+shared_libs=engine runtime_int v4 npu cix vision vpu recall
 
 Name: TriPi
 Description: TriPi C11 and Vulkan SPIR-V heterogeneous 5-complex inference engine
 URL: https://github.com/visorcraft/tripi
 Version: @VERSION@
 Libs: -L${libdir} -ltripi_engine
-Libs.private: -ltripi_runtime_int -ltripi_v2 -ltripi_npu -ldl -lm -pthread
+Libs.private: -ltripi_runtime_int -ltripi_v4 -ltripi_npu -ldl -lm -pthread
 Cflags: -I${includedir}

@@ -167,7 +167,7 @@ def inspect_build_dir(bdir, label):
     dsos = sorted(glob.glob(os.path.join(abs_dir, "libtripi_*.so*")))
     spvs = sorted(glob.glob(os.path.join(abs_dir, "*.spv")))
     if not allow_mock:
-        req = ["libtripi_engine.so", "libtripi_v2.so", "libtripi_npu.so"]
+        req = ["libtripi_engine.so", "libtripi_runtime_int.so", "libtripi_v4.so", "libtripi_npu.so"]
         missing = [r for r in req if not os.path.exists(os.path.join(abs_dir, r))]
         if missing:
             raise RuntimeError(

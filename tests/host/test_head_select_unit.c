@@ -1307,6 +1307,7 @@ static TriPiEngine *mk_test_engine(TriPiModelFamily fam, bool with_pld, bool g4_
         ms->fail_logits_after = -1;
         ms->use_outsider_profile = true;
         g_moe = ms;
+        eng->v4_moe  = (TriPiV4Moe *)ms;
         eng->ops_ctx = ms; /* stored only for test teardown; eng->ops stays NULL! */
         if (with_pld) eng->pld = tripi_pld_create(3, 6, 3);
     } else if (fam == TRIPI_FAMILY_GEMMA4) {
@@ -1343,6 +1344,7 @@ static TriPiEngine *mk_test_engine(TriPiModelFamily fam, bool with_pld, bool g4_
 static void free_test_engine(TriPiEngine *eng) {
     if (!eng) return;
     if (eng->info.family == TRIPI_FAMILY_MOE) {
+        eng->v4_moe = NULL;
         free(eng->ops_ctx);
         eng->ops_ctx = NULL;
         g_moe = NULL;

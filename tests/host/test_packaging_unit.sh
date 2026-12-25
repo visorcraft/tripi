@@ -143,7 +143,7 @@ else
     fail "1-pre. Split libtripi_engine.so.${SOVERSION} check failed (count=$ENG_PUB_CNT)"
 fi
 
-# Build minimal valid ELF shared-library stubs for the 7 sibling runtime DSOs
+# Build minimal valid ELF shared-library stubs for the 6 sibling runtime DSOs
 # so CMake's 8 imported targets and ELF dependency scanners are exercised fully.
 # Give stub libtripi_cix.so.1 a real DT_NEEDED on libvulkan.so.1 (linked against a
 # build-time-only dummy library that is NEVER staged) so build_deb.sh proves that
@@ -156,7 +156,7 @@ EOF
     "$WORK/fake_vk/fake_vk.c" -o "$WORK/fake_vk/libvulkan.so.1"
 ln -sf libvulkan.so.1 "$WORK/fake_vk/libvulkan.so"
 
-for comp in v2 v4 npu cix vision vpu recall; do
+for comp in v4 npu cix vision vpu recall; do
     if [[ "$comp" == "cix" ]]; then
         cat > "$WORK/stub_${comp}.c" <<'EOF'
 extern int vkEnumerateInstanceVersion(unsigned *v);
@@ -226,7 +226,7 @@ stage_prefix() {
     ln -sf "libtripi_runtime_int.so.${SOVERSION}" "$dst/lib/libtripi_runtime_int.so"
 
     if [[ "$include_siblings" -eq 1 ]]; then
-        for comp in v2 v4 npu cix vision vpu recall; do
+        for comp in v4 npu cix vision vpu recall; do
             install -m 0755 "$WORK/libs/libtripi_${comp}.so.${SOVERSION}" "$dst/lib/"
             ln -sf "libtripi_${comp}.so.${SOVERSION}" "$dst/lib/libtripi_${comp}.so"
         done
@@ -434,22 +434,30 @@ cp -a "$PREFIX1" "$RELOC_PFX"
 verify_pkgconfig_prefix "2e-relocated" "$RELOC_PFX"
 verify_cmake_prefix     "2f-relocated" "$RELOC_PFX"
 
-# Verify all 9 CMake imported targets, version negotiation (exact, compat, reject 2.0/1.99),
+# Verify all 8 CMake imported targets, version negotiation (exact, compat, reject next major/minor),
 # and minimal engine+runtime_int prefix behavior (using real CMake configure mode so IMPORTED targets work).
 if command -v cmake >/dev/null 2>&1; then
     MIN_PFX="$WORK/minimal_engine_only"
     stage_prefix "$MIN_PFX" 0
+    NEXT_MAJOR=$((VER_MAJOR + 1))
+    VER_NUM="${VER_MAJOR}.${VER_MINOR}.${VER_PATCH}"
 
     mkdir -p "$WORK/target_probe"
     cat > "$WORK/target_probe/CMakeLists.txt" <<EOF
 cmake_minimum_required(VERSION 3.16)
 project(tripi_target_probe LANGUAGES C)
 
-# 1. All 9 imported targets + shaders/recipes components in PREFIX1
+# 1. All 8 imported targets + shaders/recipes components in PREFIX1 (and TriPi::v2 removed)
 set(CMAKE_PREFIX_PATH "${PREFIX1}")
-find_package(TriPi ${VERSION} EXACT REQUIRED CONFIG
-    COMPONENTS engine runtime_int v2 v4 npu cix vision vpu recall shaders recipes)
-foreach(comp IN ITEMS engine runtime_int v2 v4 npu cix vision vpu recall)
+find_package(TriPi ${VER_NUM} EXACT REQUIRED CONFIG
+    COMPONENTS engine runtime_int v4 npu cix vision vpu recall shaders recipes)
+if(NOT TriPi_VERSION STREQUAL "${VERSION}")
+    message(FATAL_ERROR "Expected TriPi_VERSION=${VERSION}, got \${TriPi_VERSION}")
+endif()
+if(TARGET TriPi::v2)
+    message(FATAL_ERROR "Removed legacy target TriPi::v2 should not exist")
+endif()
+foreach(comp IN ITEMS engine runtime_int v4 npu cix vision vpu recall)
     if(NOT TARGET "TriPi::\${comp}")
         message(FATAL_ERROR "Missing imported target TriPi::\${comp}")
     endif()
@@ -459,22 +467,22 @@ foreach(comp IN ITEMS engine runtime_int v2 v4 npu cix vision vpu recall)
     endif()
 endforeach()
 
-# 2. Version incompatibility checks (major 2.0 and future minor 1.99 must NOT match)
+# 2. Version incompatibility checks (next major and future minor must NOT match)
 unset(TriPi_FOUND)
 unset(TriPi_DIR CACHE)
-find_package(TriPi 2.0 QUIET CONFIG)
+find_package(TriPi ${NEXT_MAJOR}.0 QUIET CONFIG)
 if(TriPi_FOUND)
-    message(FATAL_ERROR "TriPi 2.0 should have been rejected by TriPiConfigVersion.cmake")
+    message(FATAL_ERROR "TriPi ${NEXT_MAJOR}.0 should have been rejected by TriPiConfigVersion.cmake")
 endif()
 
 unset(TriPi_FOUND)
 unset(TriPi_DIR CACHE)
-find_package(TriPi 1.99 QUIET CONFIG)
+find_package(TriPi ${VER_MAJOR}.99 QUIET CONFIG)
 if(TriPi_FOUND)
-    message(FATAL_ERROR "TriPi 1.99 should have been rejected by TriPiConfigVersion.cmake")
+    message(FATAL_ERROR "TriPi ${VER_MAJOR}.99 should have been rejected by TriPiConfigVersion.cmake")
 endif()
 
-# 3. Unknown component must fail cleanly
+# 3. Unknown / removed legacy component must fail cleanly
 unset(TriPi_FOUND)
 unset(TriPi_DIR CACHE)
 find_package(TriPi QUIET CONFIG COMPONENTS nonexistent_component)
@@ -482,12 +490,19 @@ if(TriPi_FOUND)
     message(FATAL_ERROR "Unknown CMake component should have been rejected")
 endif()
 
+unset(TriPi_FOUND)
+unset(TriPi_DIR CACHE)
+find_package(TriPi QUIET CONFIG COMPONENTS v2)
+if(TriPi_FOUND)
+    message(FATAL_ERROR "Removed legacy CMake component v2 should have been rejected")
+endif()
+
 # 4. Minimal engine+runtime_int staged prefix: default find_package(TriPi) succeeds, COMPONENTS cix fails
 set(CMAKE_PREFIX_PATH "${MIN_PFX}")
 unset(TriPi_FOUND)
 unset(TriPi_cix_FOUND)
 unset(TriPi_DIR CACHE)
-find_package(TriPi 1.15 QUIET CONFIG)
+find_package(TriPi ${VER_MAJOR}.0 QUIET CONFIG)
 if(NOT TriPi_FOUND)
     message(FATAL_ERROR "Minimal engine+runtime_int prefix failed default find_package(TriPi): \${TriPi_NOT_FOUND_MESSAGE}")
 endif()
@@ -502,13 +517,13 @@ if(TriPi_FOUND)
     message(FATAL_ERROR "Minimal engine+runtime_int prefix should reject missing required component cix")
 endif()
 
-message(STATUS "ALL_9_TARGETS_AND_VERSION_CHECKS_OK")
+message(STATUS "ALL_8_TARGETS_AND_VERSION_CHECKS_OK")
 EOF
     if cmake -S "$WORK/target_probe" -B "$WORK/target_probe_build" \
             -DCMAKE_C_COMPILER="$CC" \
             -DCMAKE_IGNORE_PREFIX_PATH="/usr/local" >"$WORK/cmake_targets.log" 2>&1 \
-        && grep -q "ALL_9_TARGETS_AND_VERSION_CHECKS_OK" "$WORK/cmake_targets.log"; then
-        pass "2g. All 9 CMake imported targets (engine,runtime_int,v2,v4,npu,cix,vision,vpu,recall), EXACT/2.0/1.99 version checks, and minimal-prefix gating PASS"
+        && grep -q "ALL_8_TARGETS_AND_VERSION_CHECKS_OK" "$WORK/cmake_targets.log"; then
+        pass "2g. All 8 CMake imported targets (engine,runtime_int,v4,npu,cix,vision,vpu,recall), EXACT/${NEXT_MAJOR}.0/${VER_MAJOR}.99 version checks, v2 removal, and minimal-prefix gating PASS"
     else
         cat "$WORK/cmake_targets.log" >&2
         fail "2g. CMake imported targets / version checks failed"
@@ -668,18 +683,25 @@ verify_deb_archive() {
         'usr/lib/cmake/TriPi/TriPiConfig.cmake' \
         'usr/lib/cmake/TriPi/TriPiConfigVersion.cmake' \
         'usr/include/tripi/tripi_engine_abi.h' \
+        'usr/include/tripi/tripi_v4.h' \
         'usr/include/tripi/tripi_version.h' \
         'usr/share/tripi/shaders/' \
         'usr/share/tripi/recipes/' \
         "usr/lib/libtripi_engine.so.${SOVERSION}" \
         'usr/lib/libtripi_engine.so' \
         "usr/lib/libtripi_runtime_int.so.${SOVERSION}" \
-        'usr/lib/libtripi_runtime_int.so'; do
+        'usr/lib/libtripi_runtime_int.so' \
+        "usr/lib/libtripi_v4.so.${SOVERSION}" \
+        'usr/lib/libtripi_v4.so'; do
         if ! grep -qF "$req_entry" <<< "$data_list"; then
             echo "missing entry in .deb data archive: $req_entry" >&2
             ok=0
         fi
     done
+    if grep -qE 'libtripi_v2\.so|tripi_v2\.h' <<< "$data_list"; then
+        echo "unexpected removed v2 artifact in .deb data archive" >&2
+        ok=0
+    fi
 
     if [[ "$ok" -eq 1 ]]; then
         pass "${label} valid .deb (${exp_arch}) with control, conffiles, service, pkg-config, CMake, headers, shaders, recipes & DSOs"
@@ -725,17 +747,23 @@ if [[ -f "$TAR_PATH" && -f "${TAR_PATH}.sha256" ]] \
         "tripi-${VERSION}-${HOST_ARCH}/lib/cmake/TriPi/TriPiConfig.cmake" \
         "tripi-${VERSION}-${HOST_ARCH}/lib/cmake/TriPi/TriPiConfigVersion.cmake" \
         "tripi-${VERSION}-${HOST_ARCH}/include/tripi/tripi_engine_abi.h" \
+        "tripi-${VERSION}-${HOST_ARCH}/include/tripi/tripi_v4.h" \
         "tripi-${VERSION}-${HOST_ARCH}/share/tripi/shaders/" \
         "tripi-${VERSION}-${HOST_ARCH}/share/tripi/recipes/" \
         "tripi-${VERSION}-${HOST_ARCH}/share/tripi/systemd/tripi-server.service" \
         "tripi-${VERSION}-${HOST_ARCH}/share/tripi/systemd/tripi-server.env.example" \
         "tripi-${VERSION}-${HOST_ARCH}/lib/libtripi_engine.so.${SOVERSION}" \
-        "tripi-${VERSION}-${HOST_ARCH}/lib/libtripi_runtime_int.so.${SOVERSION}"; do
+        "tripi-${VERSION}-${HOST_ARCH}/lib/libtripi_runtime_int.so.${SOVERSION}" \
+        "tripi-${VERSION}-${HOST_ARCH}/lib/libtripi_v4.so.${SOVERSION}"; do
         if ! grep -qF "$req_t" <<< "$TAR_LIST"; then
             echo "missing entry in tarball: $req_t" >&2
             TAR_OK=0
         fi
     done
+    if grep -qE 'libtripi_v2\.so|tripi_v2\.h' <<< "$TAR_LIST"; then
+        echo "unexpected removed v2 artifact in tarball" >&2
+        TAR_OK=0
+    fi
     if [[ "$TAR_OK" -eq 1 ]]; then
         pass "4c. Relocatable release tarball + SHA-256 verified with complete layout"
     else

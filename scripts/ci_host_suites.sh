@@ -2,7 +2,7 @@
 # scripts/ci_host_suites.sh - Authoritative portable host verification manifest for TriPi.
 #
 # Executes and reports separately every entry from the AGENTS.md host verification manifest:
-#   - 81 Make host sanitizer/TSan/script/fuzz-corpus/packaging targets (authoritative list in MAKE_MANIFEST below)
+#   - 82 Make host sanitizer/TSan/script/fuzz-corpus/packaging targets (authoritative list in MAKE_MANIFEST below)
 #   -  3 Section 9 model programs from tests/host/run_section9_models.sh (individually)
 #   -  1 standalone decode-acceleration ASan+UBSan+LSan build (test_decode_accel_unit)
 #   - 10 script dry runs (agent gauntlet, recall-eval, recall-eval-matrix, PanVK Split-K probe,
@@ -183,6 +183,7 @@ MAKE_MANIFEST = [
     ("test-perf-spec-train-unit",      "ASan+UBSan+LSan, TSan"),
     ("test-distributed-unit",          "ASan+UBSan+LSan, TSan, Python3"),
     ("test-audio-video-unit",          "ASan+UBSan+LSan, TSan"),
+    ("test-v4-families-unit",          "ASan+UBSan+LSan, TSan (19 portable v4 TUs, 13 suites)"),
     ("test-server-e2e-unit",           "ASan+UBSan+LSan, TSan (50 real TUs, loopback HTTP+TLS)"),
 ]
 
@@ -293,7 +294,7 @@ def load_makefile_tree(makefile_path):
 
 def check_public_headers_for_test_hooks(makefile_text=None):
     errors = []
-    hdrs = ["csrc/tripi_engine_abi.h", "csrc/tripi_v2.h"]
+    hdrs = ["csrc/tripi_engine_abi.h", "csrc/tripi_v4.h", "csrc/tripi_v4_families.h"]
     if makefile_text:
         joined = re.sub(r"\\\n[ \t]*", " ", makefile_text)
         m_pub = re.search(r"^PUB_HDRS\s*:=\s*(.*)$", joined, re.M)
@@ -356,8 +357,9 @@ def check_single_export_map(map_path, strict_no_wildcards=None):
     base = os.path.basename(map_path)
     is_engine_map = (base == "libtripi_engine.map" or "TRIPI_ENGINE_" in stripped)
     is_runtime_int_map = (base == "libtripi_runtime_int.map" or "TRIPI_RUNTIME_INT_" in stripped)
+    is_v4_map = (base == "libtripi_v4.map" or "TRIPI_V4_" in stripped)
     if strict_no_wildcards is None:
-        strict_no_wildcards = is_engine_map or is_runtime_int_map
+        strict_no_wildcards = is_engine_map or is_runtime_int_map or is_v4_map
 
     # Reject empty version nodes (e.g. an empty TRIPI_ENGINE_1.3 { } TRIPI_ENGINE_1.2;)
     for m_node in re.finditer(r"([A-Za-z0-9_.-]+)?\s*\{([^}]*)\}", stripped, flags=re.S):
@@ -487,7 +489,9 @@ def check_version_sync():
     m_pat = re.search(r"^#define\s+TRIPI_VERSION_PATCH\s+([0-9]+)", hdr, re.M)
     vhdr = m_str.group(1) if m_str else ""
     vnum = f"{m_maj.group(1)}.{m_min.group(1)}.{m_pat.group(1)}" if (m_maj and m_min and m_pat) else ""
-    ok = bool(vfile) and (vfile == vhdr == vnum)
+    vcore = re.split(r"[-+]", vfile, maxsplit=1)[0] if vfile else ""
+    semver_ok = bool(re.match(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$", vfile))
+    ok = semver_ok and (vfile == vhdr) and (vcore == vnum)
     return {"ok": ok, "version_file": vfile, "header_str": vhdr, "header_num": vnum}
 
 

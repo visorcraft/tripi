@@ -1038,7 +1038,7 @@ int test_lfm3vl_vision_parity(void) {
     return 0;
 }
 
-int test_v2_attn_parity(void) {
+int test_v4_attn_parity(void) {
     /* Verify M=2,3,4,5,8,16 FP16 attention matches M=1 across the 128-token tile boundary and SWA (with & without sinks). */
     const int NH = 8, NKV = 2, HD = 64, TMAX = 192;
     const float scale = 1.0f / sqrtf((float)HD);

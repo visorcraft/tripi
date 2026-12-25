@@ -40,7 +40,7 @@ SRCS=(
 )
 
 # Generate explicit, header-checked typed host-unavailable shims (compiled with -Wall -Wextra -Werror
-# against real TriPi headers) for the ARM64-only tripi_v2 kernels and mock-companion backend helpers
+# against real TriPi headers) for the ARM64-only tripi_v4 kernels and mock-companion backend helpers
 # not already defined by SRCS or test_multi_instance.c's instrumented mocks. ZERO abort() calls!
 python3 - "$ROOT" "$TMP/host_mi_typed_shims.c" <<'PYEOF'
 import os, re, subprocess, sys, tempfile
