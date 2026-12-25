@@ -9,11 +9,13 @@
 #include "tripi_video_gen.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #define TRIPI_VIDEO_PI 3.14159265358979323846
 #define TRIPI_VIDEO_PSNR_INF_CAP_DB 120.0
@@ -129,6 +131,29 @@ void tripi_video_model_spec_default_lowres(TriPiVideoModelSpec *spec) {
     spec->vae_peak_channels      = 256u;
     spec->resident_weights_bytes = 2560ULL * 1024ULL * 1024ULL; /* 2.5 GiB quantized/streamed resident */
     spec->streaming_buffer_bytes =  512ULL * 1024ULL * 1024ULL; /* 512 MiB layer streaming ring */
+    spec->attention_flash_tiled  = true;
+    spec->attention_block_q      = 128u;
+}
+
+void tripi_video_model_spec_wan21_1_3b(TriPiVideoModelSpec *spec) {
+    if (!spec) return;
+    memset(spec, 0, sizeof(*spec));
+    snprintf(spec->model_id, sizeof(spec->model_id), "%s", "wan2.1-t2v-1.3b");
+    spec->latent_channels        = 16u;
+    spec->spatial_downsample     = 8u;
+    spec->temporal_downsample    = 4u;
+    spec->patch_t                = 1u;
+    spec->patch_h                = 2u;
+    spec->patch_w                = 2u;
+    spec->hidden_dim             = 1536u;
+    spec->n_heads                = 12u;
+    spec->n_layers               = 30u;
+    spec->dtype_bytes            = 2u;  /* BF16 weights in RAM */
+    spec->vae_peak_channels      = 384u;
+    /* Phase-sequential Stage 2 DiT BF16 resident (~2.84 GiB) + staging buffer;
+     * Stage 1 UMT5-XXL (~9.3 GiB BF16 with on-demand embed lookup) is unloaded before Stage 2. */
+    spec->resident_weights_bytes = 2910ULL * 1024ULL * 1024ULL;
+    spec->streaming_buffer_bytes =  512ULL * 1024ULL * 1024ULL;
     spec->attention_flash_tiled  = true;
     spec->attention_block_q      = 128u;
 }
@@ -1041,4 +1066,678 @@ TriPiVideoError tripi_video_run_job(const TriPiVideoModelSpec *spec,
     out_res->wall_s                  = wall_s;
     out_res->ms_per_frame            = (wall_s * 1000.0) / (double)req->n_frames;
     return TRIPI_VIDEO_OK;
+}
+
+/* ============================================================================
+ * 5. Phase-Sequential Async Video Job Queue & Progress Tracking
+ * ============================================================================ */
+
+const char *tripi_video_job_status_str(TriPiVideoJobStatus st) {
+    switch (st) {
+        case TRIPI_VIDEO_JOB_QUEUED:    return "queued";
+        case TRIPI_VIDEO_JOB_RUNNING:   return "running";
+        case TRIPI_VIDEO_JOB_COMPLETED: return "completed";
+        case TRIPI_VIDEO_JOB_FAILED:    return "failed";
+        case TRIPI_VIDEO_JOB_CANCELLED: return "cancelled";
+        default:                        return "unknown";
+    }
+}
+
+const char *tripi_video_job_phase_str(TriPiVideoJobPhase ph) {
+    switch (ph) {
+        case TRIPI_VIDEO_PHASE_NONE:        return "none";
+        case TRIPI_VIDEO_PHASE_TEXT_ENCODE: return "text_encode";
+        case TRIPI_VIDEO_PHASE_DENOISE:     return "denoise";
+        case TRIPI_VIDEO_PHASE_VAE_DECODE:  return "vae_decode";
+        case TRIPI_VIDEO_PHASE_MUX:         return "mux";
+        case TRIPI_VIDEO_PHASE_DONE:        return "done";
+        default:                            return "unknown";
+    }
+}
+
+const char *tripi_video_format_str(TriPiVideoContainerFormat fmt) {
+    switch (fmt) {
+        case TRIPI_VIDEO_FMT_AVI_MJPEG:  return "avi";
+        case TRIPI_VIDEO_FMT_PNG_SEQ:    return "png_sequence";
+        case TRIPI_VIDEO_FMT_MP4_FFMPEG: return "mp4";
+        default:                         return "unknown";
+    }
+}
+
+void tripi_video_async_output_free(TriPiVideoAsyncOutput *out) {
+    if (!out) return;
+    free(out->data);
+    free(out->poster_png);
+    memset(out, 0, sizeof(*out));
+}
+
+void tripi_video_queue_config_default(TriPiVideoJobQueueConfig *cfg) {
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->max_jobs   = TRIPI_VIDEO_QUEUE_DEFAULT_MAX;
+    cfg->max_queued = 32u;
+    tripi_video_model_spec_wan21_1_3b(&cfg->model_spec);
+    tripi_video_mem_limits_default(&cfg->mem_limits);
+    tripi_video_codec_policy_default(&cfg->codec_policy);
+}
+
+typedef struct {
+    bool                  in_use;
+    uint64_t              seq;
+    TriPiVideoCancelToken cancel;
+
+    /* Owned request copy */
+    char                 *prompt;
+    char                 *negative_prompt;
+    char                  output_dir[TRIPI_VIDEO_PATH_MAX];
+    TriPiVideoAsyncReq    req;
+
+    /* Live metadata + terminal output */
+    TriPiVideoJobSnapshot snap;
+    TriPiVideoAsyncOutput output;
+} VideoJobEntry;
+
+struct TriPiVideoJobQueue {
+    TriPiVideoJobQueueConfig cfg;
+    VideoJobEntry           *jobs;
+    uint32_t                 max_jobs;
+    uint32_t                 max_queued;
+    uint32_t                *pending_idx;
+    uint32_t                 pending_head;
+    uint32_t                 pending_tail;
+    uint32_t                 pending_count;
+    uint64_t                 next_seq;
+
+    pthread_mutex_t          mu;
+    pthread_cond_t           cv_work;
+    pthread_cond_t           cv_done;
+    pthread_t                worker;
+    bool                     worker_started;
+    bool                     stopping;
+};
+
+static void video_job_entry_clear(VideoJobEntry *e) {
+    if (!e) return;
+    free(e->prompt);
+    free(e->negative_prompt);
+    tripi_video_async_output_free(&e->output);
+    memset(e, 0, sizeof(*e));
+}
+
+static void video_gen_job_id(uint64_t seq, char out[TRIPI_VIDEO_JOB_ID_MAX]) {
+    uint8_t rnd[16];
+    tripi_csprng_bytes(rnd, sizeof(rnd));
+    struct timespec ts;
+    memset(&ts, 0, sizeof(ts));
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    char meta[128];
+    int n = snprintf(meta, sizeof(meta), "tripi.vid.id.v1:%d:%llu:%ld:%ld",
+                     (int)getpid(), (unsigned long long)seq,
+                     (long)ts.tv_sec, (long)ts.tv_nsec);
+    TriPiSha256 sha;
+    uint8_t dig[TRIPI_SHA256_BYTES];
+    char hex[TRIPI_SHA256_HEX];
+    tripi_sha256_init(&sha);
+    tripi_sha256_update(&sha, rnd, sizeof(rnd));
+    tripi_sha256_update(&sha, meta, n > 0 ? (size_t)n : 0u);
+    tripi_sha256_final(&sha, dig);
+    tripi_sha256_hex(dig, hex);
+    snprintf(out, TRIPI_VIDEO_JOB_ID_MAX, "vid-%.32s", hex);
+}
+
+static bool video_tenant_matches(const char *job_tenant, const char *req_tenant) {
+    const char *jt = (job_tenant && job_tenant[0]) ? job_tenant : "default";
+    const char *rt = (req_tenant && req_tenant[0]) ? req_tenant : "default";
+    return strcmp(jt, rt) == 0;
+}
+
+typedef struct {
+    TriPiVideoJobQueue *q;
+    uint32_t            slot;
+} VideoProgressGlue;
+
+static void video_progress_cb(const TriPiVideoProgress *prog, void *user) {
+    VideoProgressGlue *g = (VideoProgressGlue *)user;
+    if (!g || !g->q || !prog) return;
+    pthread_mutex_lock(&g->q->mu);
+    VideoJobEntry *e = &g->q->jobs[g->slot];
+    if (e->in_use && e->snap.status == TRIPI_VIDEO_JOB_RUNNING) {
+        e->snap.phase        = prog->phase;
+        e->snap.current_step = prog->current_step;
+        if (prog->total_steps > 0u) e->snap.total_steps = prog->total_steps;
+        double p = prog->progress;
+        if (p < 0.0) p = 0.0;
+        if (p > 1.0) p = 1.0;
+        e->snap.progress = p;
+        if (prog->phase == TRIPI_VIDEO_PHASE_TEXT_ENCODE &&
+            prog->stage_rss_bytes > e->snap.peak_rss_stage1_bytes) {
+            e->snap.peak_rss_stage1_bytes = prog->stage_rss_bytes;
+        } else if (prog->phase == TRIPI_VIDEO_PHASE_DENOISE &&
+                   prog->stage_rss_bytes > e->snap.peak_rss_stage2_bytes) {
+            e->snap.peak_rss_stage2_bytes = prog->stage_rss_bytes;
+        } else if (prog->phase == TRIPI_VIDEO_PHASE_VAE_DECODE &&
+                   prog->stage_rss_bytes > e->snap.peak_rss_stage3_bytes) {
+            e->snap.peak_rss_stage3_bytes = prog->stage_rss_bytes;
+        }
+    }
+    pthread_mutex_unlock(&g->q->mu);
+}
+
+static void *video_queue_worker_main(void *arg) {
+    TriPiVideoJobQueue *q = (TriPiVideoJobQueue *)arg;
+    for (;;) {
+        pthread_mutex_lock(&q->mu);
+        while (!q->stopping && q->pending_count == 0u) {
+            pthread_cond_wait(&q->cv_work, &q->mu);
+        }
+        if (q->stopping && q->pending_count == 0u) {
+            pthread_mutex_unlock(&q->mu);
+            break;
+        }
+
+        uint32_t slot = q->pending_idx[q->pending_head];
+        q->pending_head = (q->pending_head + 1u) % q->max_queued;
+        q->pending_count--;
+
+        VideoJobEntry *e = &q->jobs[slot];
+        if (!e->in_use || e->snap.status != TRIPI_VIDEO_JOB_QUEUED) {
+            pthread_mutex_unlock(&q->mu);
+            continue;
+        }
+        if (q->stopping || tripi_video_cancel_is_set(&e->cancel)) {
+            e->snap.status      = TRIPI_VIDEO_JOB_CANCELLED;
+            e->snap.finished_at = (int64_t)time(NULL);
+            snprintf(e->snap.error_message, sizeof(e->snap.error_message), "%s", "video job cancelled");
+            pthread_cond_broadcast(&q->cv_done);
+            pthread_mutex_unlock(&q->mu);
+            continue;
+        }
+
+        e->snap.status     = TRIPI_VIDEO_JOB_RUNNING;
+        e->snap.phase      = TRIPI_VIDEO_PHASE_TEXT_ENCODE;
+        e->snap.started_at = (int64_t)time(NULL);
+
+        /* Snapshot request pointers (immutable while job is running) */
+        TriPiVideoAsyncReq req_copy = e->req;
+        TriPiVideoCancelToken *cancel_ptr = &e->cancel;
+        char job_id_copy[TRIPI_VIDEO_JOB_ID_MAX];
+        char tenant_copy[TRIPI_VIDEO_TENANT_ID_MAX];
+        memcpy(job_id_copy, e->snap.job_id, sizeof(job_id_copy));
+        memcpy(tenant_copy, e->snap.tenant_id, sizeof(tenant_copy));
+        TriPiVideoBackendExecFn exec_fn = q->cfg.exec_fn;
+        void *backend_ctx = q->cfg.backend_ctx;
+        TriPiVideoOnCompleteFn on_complete_fn = q->cfg.on_complete_fn;
+        void *on_complete_ctx = q->cfg.on_complete_ctx;
+        pthread_mutex_unlock(&q->mu);
+
+        TriPiVideoAsyncOutput out;
+        memset(&out, 0, sizeof(out));
+        char err_buf[TRIPI_VIDEO_ERR_MSG_MAX];
+        err_buf[0] = '\0';
+        VideoProgressGlue glue = { q, slot };
+
+        TriPiVideoError rc = TRIPI_VIDEO_ERR_BACKEND_FAILED;
+        if (exec_fn) {
+            rc = exec_fn(&req_copy, cancel_ptr, video_progress_cb, &glue,
+                         &out, backend_ctx, err_buf, sizeof(err_buf));
+        } else {
+            snprintf(err_buf, sizeof(err_buf), "%s", "no video backend configured");
+        }
+
+        /* Compute SHA-256 of output bytes if backend did not already populate it */
+        if (rc == TRIPI_VIDEO_OK && out.data && out.data_len > 0u && out.sha256_hex[0] == '\0') {
+            tripi_sha256_bytes_hex(out.data, out.data_len, out.sha256_hex);
+        }
+
+        char art_id[TRIPI_VIDEO_JOB_ID_MAX] = {0};
+        char dl_url[TRIPI_VIDEO_URL_MAX]    = {0};
+        char poster_id[TRIPI_VIDEO_JOB_ID_MAX] = {0};
+        char poster_url[TRIPI_VIDEO_URL_MAX]   = {0};
+        if (rc == TRIPI_VIDEO_OK && on_complete_fn) {
+            on_complete_fn(job_id_copy, tenant_copy, &out,
+                           art_id, dl_url, poster_id, poster_url,
+                           on_complete_ctx);
+        }
+
+        pthread_mutex_lock(&q->mu);
+        e = &q->jobs[slot];
+        e->snap.finished_at = (int64_t)time(NULL);
+        if (rc == TRIPI_VIDEO_OK && !tripi_video_cancel_is_set(&e->cancel)) {
+            tripi_video_async_output_free(&e->output);
+            e->output = out;
+            e->snap.status   = TRIPI_VIDEO_JOB_COMPLETED;
+            e->snap.phase    = TRIPI_VIDEO_PHASE_DONE;
+            e->snap.progress = 1.0;
+            e->snap.current_step = e->snap.total_steps;
+            e->snap.size_bytes   = e->output.data_len;
+            snprintf(e->snap.content_type, sizeof(e->snap.content_type), "%s", e->output.content_type);
+            snprintf(e->snap.filename, sizeof(e->snap.filename), "%s", e->output.filename);
+            snprintf(e->snap.sha256_hex, sizeof(e->snap.sha256_hex), "%s", e->output.sha256_hex);
+            snprintf(e->snap.artifact_id, sizeof(e->snap.artifact_id), "%s", art_id);
+            if (dl_url[0]) {
+                snprintf(e->snap.download_url, sizeof(e->snap.download_url), "%s", dl_url);
+            } else {
+                snprintf(e->snap.download_url, sizeof(e->snap.download_url),
+                         "/v1/videos/generations/%s/content", e->snap.job_id);
+            }
+            snprintf(e->snap.poster_artifact_id, sizeof(e->snap.poster_artifact_id), "%s", poster_id);
+            snprintf(e->snap.poster_url, sizeof(e->snap.poster_url), "%s", poster_url);
+            e->snap.text_encode_ms        = e->output.text_encode_ms;
+            e->snap.dit_ms                = e->output.dit_ms;
+            e->snap.vae_ms                = e->output.vae_ms;
+            e->snap.mux_ms                = e->output.mux_ms;
+            e->snap.total_ms              = e->output.total_ms;
+            e->snap.peak_rss_stage1_bytes = e->output.peak_rss_stage1_bytes;
+            e->snap.peak_rss_stage2_bytes = e->output.peak_rss_stage2_bytes;
+            e->snap.peak_rss_stage3_bytes = e->output.peak_rss_stage3_bytes;
+            e->snap.steps_executed        = e->output.steps_executed;
+            e->snap.teacache_skipped      = e->output.teacache_skipped;
+        } else {
+            tripi_video_async_output_free(&out);
+            if (rc == TRIPI_VIDEO_ERR_CANCELLED || tripi_video_cancel_is_set(&e->cancel)) {
+                e->snap.status = TRIPI_VIDEO_JOB_CANCELLED;
+                snprintf(e->snap.error_message, sizeof(e->snap.error_message), "%s",
+                         err_buf[0] ? err_buf : "video job cancelled");
+            } else {
+                e->snap.status = TRIPI_VIDEO_JOB_FAILED;
+                snprintf(e->snap.error_message, sizeof(e->snap.error_message), "%s",
+                         err_buf[0] ? err_buf : tripi_video_strerror(rc));
+            }
+        }
+        pthread_cond_broadcast(&q->cv_done);
+        pthread_mutex_unlock(&q->mu);
+    }
+    return NULL;
+}
+
+TriPiVideoJobQueue *tripi_video_queue_create(const TriPiVideoJobQueueConfig *cfg,
+                                             char *err,
+                                             size_t err_cap) {
+    if (!cfg || !cfg->exec_fn) {
+        set_err(err, err_cap, "video job queue requires exec_fn");
+        return NULL;
+    }
+    uint32_t max_jobs = cfg->max_jobs ? cfg->max_jobs : TRIPI_VIDEO_QUEUE_DEFAULT_MAX;
+    if (max_jobs > 1024u) max_jobs = 1024u;
+    uint32_t max_queued = cfg->max_queued ? cfg->max_queued : max_jobs;
+    if (max_queued > max_jobs) max_queued = max_jobs;
+
+    TriPiVideoJobQueue *q = (TriPiVideoJobQueue *)calloc(1u, sizeof(*q));
+    if (!q) {
+        set_err(err, err_cap, "OOM allocating video job queue");
+        return NULL;
+    }
+    q->cfg         = *cfg;
+    q->max_jobs    = max_jobs;
+    q->max_queued  = max_queued;
+    q->jobs        = (VideoJobEntry *)calloc(max_jobs, sizeof(VideoJobEntry));
+    q->pending_idx = (uint32_t *)calloc(max_queued, sizeof(uint32_t));
+    if (!q->jobs || !q->pending_idx) {
+        free(q->jobs);
+        free(q->pending_idx);
+        free(q);
+        set_err(err, err_cap, "OOM allocating video job slots");
+        return NULL;
+    }
+    if (pthread_mutex_init(&q->mu, NULL) != 0) {
+        free(q->jobs);
+        free(q->pending_idx);
+        free(q);
+        set_err(err, err_cap, "mutex init failed");
+        return NULL;
+    }
+    if (pthread_cond_init(&q->cv_work, NULL) != 0 ||
+        pthread_cond_init(&q->cv_done, NULL) != 0) {
+        pthread_mutex_destroy(&q->mu);
+        free(q->jobs);
+        free(q->pending_idx);
+        free(q);
+        set_err(err, err_cap, "cond init failed");
+        return NULL;
+    }
+    if (pthread_create(&q->worker, NULL, video_queue_worker_main, q) != 0) {
+        pthread_cond_destroy(&q->cv_work);
+        pthread_cond_destroy(&q->cv_done);
+        pthread_mutex_destroy(&q->mu);
+        free(q->jobs);
+        free(q->pending_idx);
+        free(q);
+        set_err(err, err_cap, "failed to start video worker thread");
+        return NULL;
+    }
+    q->worker_started = true;
+    return q;
+}
+
+void tripi_video_queue_destroy(TriPiVideoJobQueue *q) {
+    if (!q) return;
+    pthread_mutex_lock(&q->mu);
+    q->stopping = true;
+    for (uint32_t i = 0u; i < q->max_jobs; i++) {
+        if (q->jobs[i].in_use) {
+            tripi_video_cancel_signal(&q->jobs[i].cancel);
+        }
+    }
+    pthread_cond_broadcast(&q->cv_work);
+    pthread_cond_broadcast(&q->cv_done);
+    pthread_mutex_unlock(&q->mu);
+
+    if (q->worker_started) {
+        pthread_join(q->worker, NULL);
+        q->worker_started = false;
+    }
+
+    for (uint32_t i = 0u; i < q->max_jobs; i++) {
+        if (q->jobs[i].in_use) video_job_entry_clear(&q->jobs[i]);
+    }
+    pthread_cond_destroy(&q->cv_work);
+    pthread_cond_destroy(&q->cv_done);
+    pthread_mutex_destroy(&q->mu);
+    free(q->jobs);
+    free(q->pending_idx);
+    free(q);
+}
+
+static int video_queue_find_slot_locked(TriPiVideoJobQueue *q) {
+    /* Prefer an unused slot; otherwise evict oldest terminal job. */
+    for (uint32_t i = 0u; i < q->max_jobs; i++) {
+        if (!q->jobs[i].in_use) return (int)i;
+    }
+    int best = -1;
+    uint64_t best_seq = UINT64_MAX;
+    for (uint32_t i = 0u; i < q->max_jobs; i++) {
+        TriPiVideoJobStatus st = q->jobs[i].snap.status;
+        if (st == TRIPI_VIDEO_JOB_COMPLETED ||
+            st == TRIPI_VIDEO_JOB_FAILED ||
+            st == TRIPI_VIDEO_JOB_CANCELLED) {
+            if (q->jobs[i].seq < best_seq) {
+                best_seq = q->jobs[i].seq;
+                best = (int)i;
+            }
+        }
+    }
+    if (best >= 0) video_job_entry_clear(&q->jobs[best]);
+    return best;
+}
+
+static TriPiVideoError video_queue_submit_internal(TriPiVideoJobQueue *q,
+                                                   const TriPiVideoAsyncReq *req,
+                                                   uint32_t *out_slot,
+                                                   uint64_t *out_seq,
+                                                   TriPiVideoJobSnapshot *out_snap,
+                                                   char *err,
+                                                   size_t err_cap) {
+    if (!q || !req || !req->prompt || req->width == 0u || req->height == 0u || req->n_frames == 0u) {
+        set_err(err, err_cap, "invalid async video request");
+        return TRIPI_VIDEO_ERR_INVALID_ARG;
+    }
+    if (req->format == TRIPI_VIDEO_FMT_MP4_FFMPEG && !req->allow_ffmpeg_mux) {
+        set_err(err, err_cap, "mp4 output requires opt-in --allow-ffmpeg-mux");
+        return TRIPI_VIDEO_ERR_CODEC_UNSUPPORTED;
+    }
+
+    /* Pre-load unified LPDDR5 budget admission BEFORE queueing */
+    TriPiVideoJobRequest breq;
+    memset(&breq, 0, sizeof(breq));
+    breq.width                  = req->width;
+    breq.height                 = req->height;
+    breq.n_frames               = req->n_frames;
+    breq.fps                    = req->fps ? req->fps : 16u;
+    breq.temporal_window_frames = req->n_frames;
+    breq.spatial_tile_w         = req->vae_tiling ? 256u : 0u;
+    breq.spatial_tile_h         = req->vae_tiling ? 256u : 0u;
+    breq.use_cfg                = (req->cfg_scale > 1.0f);
+
+    TriPiVideoMemBudget budget;
+    TriPiVideoError brc = tripi_video_estimate_budget(&q->cfg.model_spec, &breq,
+                                                      &q->cfg.mem_limits, &budget,
+                                                      err, err_cap);
+    if (brc != TRIPI_VIDEO_OK) return brc;
+
+    char *prompt_dup = strdup(req->prompt);
+    char *neg_dup    = strdup(req->negative_prompt ? req->negative_prompt : "");
+    if (!prompt_dup || !neg_dup) {
+        free(prompt_dup);
+        free(neg_dup);
+        set_err(err, err_cap, "OOM copying video prompts");
+        return TRIPI_VIDEO_ERR_OOM;
+    }
+
+    pthread_mutex_lock(&q->mu);
+    if (q->stopping) {
+        pthread_mutex_unlock(&q->mu);
+        free(prompt_dup);
+        free(neg_dup);
+        set_err(err, err_cap, "video job queue is shutting down");
+        return TRIPI_VIDEO_ERR_CANCELLED;
+    }
+    if (q->pending_count >= q->max_queued) {
+        pthread_mutex_unlock(&q->mu);
+        free(prompt_dup);
+        free(neg_dup);
+        set_err(err, err_cap, "video job queue is full");
+        return TRIPI_VIDEO_ERR_BUDGET_EXCEEDED;
+    }
+
+    int slot = video_queue_find_slot_locked(q);
+    if (slot < 0) {
+        pthread_mutex_unlock(&q->mu);
+        free(prompt_dup);
+        free(neg_dup);
+        set_err(err, err_cap, "video job table is full");
+        return TRIPI_VIDEO_ERR_BUDGET_EXCEEDED;
+    }
+
+    uint64_t seq = ++q->next_seq;
+    VideoJobEntry *e = &q->jobs[slot];
+    memset(e, 0, sizeof(*e));
+    e->in_use          = true;
+    e->seq             = seq;
+    e->prompt          = prompt_dup;
+    e->negative_prompt = neg_dup;
+    tripi_video_cancel_init(&e->cancel);
+
+    e->req                 = *req;
+    e->req.prompt          = e->prompt;
+    e->req.negative_prompt = e->negative_prompt;
+    if (req->output_dir && req->output_dir[0]) {
+        snprintf(e->output_dir, sizeof(e->output_dir), "%s", req->output_dir);
+        e->req.output_dir = e->output_dir;
+    } else {
+        e->output_dir[0]  = '\0';
+        e->req.output_dir = NULL;
+    }
+
+    video_gen_job_id(seq, e->snap.job_id);
+    snprintf(e->snap.tenant_id, sizeof(e->snap.tenant_id), "%s",
+             (req->tenant_id && req->tenant_id[0]) ? req->tenant_id : "default");
+    snprintf(e->snap.model_id, sizeof(e->snap.model_id), "%s",
+             (req->model_id && req->model_id[0]) ? req->model_id : q->cfg.model_spec.model_id);
+    e->req.tenant_id    = e->snap.tenant_id;
+    e->req.model_id     = e->snap.model_id;
+    e->snap.status      = TRIPI_VIDEO_JOB_QUEUED;
+    e->snap.phase       = TRIPI_VIDEO_PHASE_NONE;
+    e->snap.format      = req->format;
+    e->snap.width       = req->width;
+    e->snap.height      = req->height;
+    e->snap.n_frames    = req->n_frames;
+    e->snap.fps         = req->fps ? req->fps : 16u;
+    e->snap.total_steps = req->steps ? req->steps : 20u;
+    e->snap.created_at  = (int64_t)time(NULL);
+
+    q->pending_idx[q->pending_tail] = (uint32_t)slot;
+    q->pending_tail = (q->pending_tail + 1u) % q->max_queued;
+    q->pending_count++;
+
+    if (out_slot) *out_slot = (uint32_t)slot;
+    if (out_seq)  *out_seq  = seq;
+    if (out_snap) *out_snap = e->snap;
+
+    pthread_cond_signal(&q->cv_work);
+    pthread_mutex_unlock(&q->mu);
+    return TRIPI_VIDEO_OK;
+}
+
+TriPiVideoError tripi_video_queue_submit(TriPiVideoJobQueue *q,
+                                         const TriPiVideoAsyncReq *req,
+                                         TriPiVideoJobSnapshot *out_snap,
+                                         char *err,
+                                         size_t err_cap) {
+    return video_queue_submit_internal(q, req, NULL, NULL, out_snap, err, err_cap);
+}
+
+TriPiVideoError tripi_video_queue_run_sync(TriPiVideoJobQueue *q,
+                                           const TriPiVideoAsyncReq *req,
+                                           TriPiVideoJobSnapshot *out_snap,
+                                           char *err,
+                                           size_t err_cap) {
+    uint32_t slot = 0u;
+    uint64_t seq  = 0u;
+    TriPiVideoError rc = video_queue_submit_internal(q, req, &slot, &seq, out_snap, err, err_cap);
+    if (rc != TRIPI_VIDEO_OK) return rc;
+
+    pthread_mutex_lock(&q->mu);
+    for (;;) {
+        VideoJobEntry *e = &q->jobs[slot];
+        if (!e->in_use || e->seq != seq) {
+            pthread_mutex_unlock(&q->mu);
+            set_err(err, err_cap, "video job evicted before completion");
+            return TRIPI_VIDEO_ERR_CANCELLED;
+        }
+        if (e->snap.status == TRIPI_VIDEO_JOB_COMPLETED ||
+            e->snap.status == TRIPI_VIDEO_JOB_FAILED ||
+            e->snap.status == TRIPI_VIDEO_JOB_CANCELLED) {
+            if (out_snap) *out_snap = e->snap;
+            TriPiVideoJobStatus st = e->snap.status;
+            if (st != TRIPI_VIDEO_JOB_COMPLETED && e->snap.error_message[0]) {
+                set_err(err, err_cap, "%s", e->snap.error_message);
+            }
+            pthread_mutex_unlock(&q->mu);
+            if (st == TRIPI_VIDEO_JOB_COMPLETED) return TRIPI_VIDEO_OK;
+            if (st == TRIPI_VIDEO_JOB_CANCELLED) return TRIPI_VIDEO_ERR_CANCELLED;
+            return TRIPI_VIDEO_ERR_BACKEND_FAILED;
+        }
+        pthread_cond_wait(&q->cv_done, &q->mu);
+    }
+}
+
+static VideoJobEntry *video_queue_lookup_locked(TriPiVideoJobQueue *q,
+                                                const char *job_id,
+                                                const char *tenant_id) {
+    if (!q || !job_id || !job_id[0]) return NULL;
+    for (uint32_t i = 0u; i < q->max_jobs; i++) {
+        VideoJobEntry *e = &q->jobs[i];
+        if (e->in_use && strcmp(e->snap.job_id, job_id) == 0) {
+            if (!video_tenant_matches(e->snap.tenant_id, tenant_id)) return NULL;
+            return e;
+        }
+    }
+    return NULL;
+}
+
+TriPiVideoError tripi_video_queue_get(TriPiVideoJobQueue *q,
+                                      const char *job_id,
+                                      const char *tenant_id,
+                                      TriPiVideoJobSnapshot *out_snap) {
+    if (!q || !job_id || !out_snap) return TRIPI_VIDEO_ERR_INVALID_ARG;
+    pthread_mutex_lock(&q->mu);
+    VideoJobEntry *e = video_queue_lookup_locked(q, job_id, tenant_id);
+    if (!e) {
+        pthread_mutex_unlock(&q->mu);
+        return TRIPI_VIDEO_ERR_INVALID_ARG;
+    }
+    *out_snap = e->snap;
+    pthread_mutex_unlock(&q->mu);
+    return TRIPI_VIDEO_OK;
+}
+
+TriPiVideoError tripi_video_queue_get_content(TriPiVideoJobQueue *q,
+                                              const char *job_id,
+                                              const char *tenant_id,
+                                              uint8_t **out_data,
+                                              size_t *out_len,
+                                              char out_content_type[TRIPI_VIDEO_CONTENT_TYPE_MAX],
+                                              char out_sha256[TRIPI_SHA256_HEX]) {
+    if (!q || !job_id || !out_data || !out_len) return TRIPI_VIDEO_ERR_INVALID_ARG;
+    *out_data = NULL;
+    *out_len  = 0u;
+    pthread_mutex_lock(&q->mu);
+    VideoJobEntry *e = video_queue_lookup_locked(q, job_id, tenant_id);
+    if (!e || e->snap.status != TRIPI_VIDEO_JOB_COMPLETED ||
+        !e->output.data || e->output.data_len == 0u) {
+        pthread_mutex_unlock(&q->mu);
+        return TRIPI_VIDEO_ERR_INVALID_ARG;
+    }
+    uint8_t *copy = (uint8_t *)malloc(e->output.data_len);
+    if (!copy) {
+        pthread_mutex_unlock(&q->mu);
+        return TRIPI_VIDEO_ERR_OOM;
+    }
+    memcpy(copy, e->output.data, e->output.data_len);
+    *out_data = copy;
+    *out_len  = e->output.data_len;
+    if (out_content_type) {
+        snprintf(out_content_type, TRIPI_VIDEO_CONTENT_TYPE_MAX, "%s", e->snap.content_type);
+    }
+    if (out_sha256) {
+        snprintf(out_sha256, TRIPI_SHA256_HEX, "%s", e->snap.sha256_hex);
+    }
+    pthread_mutex_unlock(&q->mu);
+    return TRIPI_VIDEO_OK;
+}
+
+TriPiVideoError tripi_video_queue_cancel(TriPiVideoJobQueue *q,
+                                         const char *job_id,
+                                         const char *tenant_id,
+                                         TriPiVideoJobSnapshot *out_snap) {
+    if (!q || !job_id) return TRIPI_VIDEO_ERR_INVALID_ARG;
+    pthread_mutex_lock(&q->mu);
+    VideoJobEntry *e = video_queue_lookup_locked(q, job_id, tenant_id);
+    if (!e) {
+        pthread_mutex_unlock(&q->mu);
+        return TRIPI_VIDEO_ERR_INVALID_ARG;
+    }
+    tripi_video_cancel_signal(&e->cancel);
+    if (e->snap.status == TRIPI_VIDEO_JOB_QUEUED) {
+        e->snap.status      = TRIPI_VIDEO_JOB_CANCELLED;
+        e->snap.finished_at = (int64_t)time(NULL);
+        snprintf(e->snap.error_message, sizeof(e->snap.error_message), "%s", "video job cancelled");
+        pthread_cond_broadcast(&q->cv_done);
+    }
+    if (out_snap) *out_snap = e->snap;
+    pthread_mutex_unlock(&q->mu);
+    return TRIPI_VIDEO_OK;
+}
+
+size_t tripi_video_queue_list(TriPiVideoJobQueue *q,
+                              const char *tenant_id,
+                              TriPiVideoJobSnapshot *out_items,
+                              size_t max_items) {
+    if (!q || !out_items || max_items == 0u) return 0u;
+    pthread_mutex_lock(&q->mu);
+    size_t count = 0u;
+    /* Collect matching slots sorted by seq descending */
+    for (uint32_t pass = 0u; pass < q->max_jobs && count < max_items; pass++) {
+        int best = -1;
+        uint64_t best_seq = 0u;
+        for (uint32_t i = 0u; i < q->max_jobs; i++) {
+            VideoJobEntry *e = &q->jobs[i];
+            if (!e->in_use || !video_tenant_matches(e->snap.tenant_id, tenant_id)) continue;
+            bool already = false;
+            for (size_t k = 0u; k < count; k++) {
+                if (strcmp(out_items[k].job_id, e->snap.job_id) == 0) {
+                    already = true;
+                    break;
+                }
+            }
+            if (!already && e->seq > best_seq) {
+                best_seq = e->seq;
+                best = (int)i;
+            }
+        }
+        if (best < 0) break;
+        out_items[count++] = q->jobs[best].snap;
+    }
+    pthread_mutex_unlock(&q->mu);
+    return count;
 }

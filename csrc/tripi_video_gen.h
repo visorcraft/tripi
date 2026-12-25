@@ -174,6 +174,7 @@ typedef struct {
 } TriPiVideoMemBudget;
 
 void tripi_video_model_spec_default_lowres(TriPiVideoModelSpec *spec);
+void tripi_video_model_spec_wan21_1_3b(TriPiVideoModelSpec *spec);
 void tripi_video_mem_limits_default(TriPiVideoMemLimits *limits);
 
 /* Overflow-checked pre-load memory budget estimator.
@@ -393,6 +394,231 @@ TriPiVideoError tripi_video_run_job(const TriPiVideoModelSpec *spec,
                                     TriPiVideoJobResult *out_res,
                                     char *err,
                                     size_t err_cap);
+
+/* ============================================================================
+ * 5. Phase-Sequential Async Video Job Queue & Progress Tracking
+ * ============================================================================ */
+
+#define TRIPI_VIDEO_JOB_ID_MAX            64u
+#define TRIPI_VIDEO_TENANT_ID_MAX         64u
+#define TRIPI_VIDEO_ERR_MSG_MAX           256u
+#define TRIPI_VIDEO_URL_MAX               256u
+#define TRIPI_VIDEO_FILENAME_MAX          128u
+#define TRIPI_VIDEO_CONTENT_TYPE_MAX      64u
+#define TRIPI_VIDEO_PATH_MAX              512u
+#define TRIPI_VIDEO_QUEUE_DEFAULT_MAX     64u
+
+typedef enum {
+    TRIPI_VIDEO_JOB_QUEUED    = 0,
+    TRIPI_VIDEO_JOB_RUNNING   = 1,
+    TRIPI_VIDEO_JOB_COMPLETED = 2,
+    TRIPI_VIDEO_JOB_FAILED    = 3,
+    TRIPI_VIDEO_JOB_CANCELLED = 4,
+} TriPiVideoJobStatus;
+
+typedef enum {
+    TRIPI_VIDEO_PHASE_NONE        = 0,
+    TRIPI_VIDEO_PHASE_TEXT_ENCODE = 1,
+    TRIPI_VIDEO_PHASE_DENOISE     = 2,
+    TRIPI_VIDEO_PHASE_VAE_DECODE  = 3,
+    TRIPI_VIDEO_PHASE_MUX         = 4,
+    TRIPI_VIDEO_PHASE_DONE        = 5,
+} TriPiVideoJobPhase;
+
+typedef enum {
+    TRIPI_VIDEO_FMT_AVI_MJPEG  = 0, /* Pure-C11 self-contained MJPEG-in-AVI (default) */
+    TRIPI_VIDEO_FMT_PNG_SEQ    = 1, /* PNG sequence export + frame-0 PNG */
+    TRIPI_VIDEO_FMT_MP4_FFMPEG = 2, /* Opt-in --allow-ffmpeg-mux H.264/MP4 */
+} TriPiVideoContainerFormat;
+
+const char *tripi_video_job_status_str(TriPiVideoJobStatus st);
+const char *tripi_video_job_phase_str(TriPiVideoJobPhase ph);
+const char *tripi_video_format_str(TriPiVideoContainerFormat fmt);
+
+typedef struct {
+    TriPiVideoJobPhase phase;
+    uint32_t           current_step;
+    uint32_t           total_steps;
+    double             progress; /* [0.0, 1.0] */
+    uint64_t           stage_rss_bytes;
+    uint64_t           peak_rss_bytes;
+} TriPiVideoProgress;
+
+typedef void (*TriPiVideoProgressFn)(const TriPiVideoProgress *prog, void *user);
+
+typedef struct {
+    const char               *prompt;
+    const char               *negative_prompt;
+    const char               *model_id;
+    const char               *tenant_id;
+    uint32_t                  width;
+    uint32_t                  height;
+    uint32_t                  n_frames;
+    uint32_t                  fps;
+    uint32_t                  steps;
+    float                     cfg_scale;
+    float                     flow_shift;
+    uint64_t                  seed;
+    float                     teacache_thresh;
+    bool                      use_unipc;
+    TriPiVideoContainerFormat format;
+    bool                      allow_ffmpeg_mux;
+    bool                      vae_tiling;
+    int                       n_threads;
+    const char               *output_dir; /* Optional output dir for PNG-seq/MP4 */
+} TriPiVideoAsyncReq;
+
+typedef struct {
+    uint8_t  *data;
+    size_t    data_len;
+    char      content_type[TRIPI_VIDEO_CONTENT_TYPE_MAX];
+    char      filename[TRIPI_VIDEO_FILENAME_MAX];
+    char      sha256_hex[TRIPI_SHA256_HEX];
+    uint8_t  *poster_png;
+    size_t    poster_png_len;
+    char      output_dir[TRIPI_VIDEO_PATH_MAX];
+    uint32_t  width;
+    uint32_t  height;
+    uint32_t  n_frames;
+    uint32_t  fps;
+    double    text_encode_ms;
+    double    dit_ms;
+    double    vae_ms;
+    double    mux_ms;
+    double    total_ms;
+    uint64_t  peak_rss_stage1_bytes;
+    uint64_t  peak_rss_stage2_bytes;
+    uint64_t  peak_rss_stage3_bytes;
+    uint32_t  steps_executed;
+    uint32_t  teacache_skipped;
+} TriPiVideoAsyncOutput;
+
+void tripi_video_async_output_free(TriPiVideoAsyncOutput *out);
+
+typedef struct {
+    char                      job_id[TRIPI_VIDEO_JOB_ID_MAX];
+    char                      tenant_id[TRIPI_VIDEO_TENANT_ID_MAX];
+    char                      model_id[TRIPI_VIDEO_MODEL_ID_MAX];
+    TriPiVideoJobStatus       status;
+    TriPiVideoJobPhase        phase;
+    TriPiVideoContainerFormat format;
+    uint32_t                  width;
+    uint32_t                  height;
+    uint32_t                  n_frames;
+    uint32_t                  fps;
+    uint32_t                  current_step;
+    uint32_t                  total_steps;
+    double                    progress;
+    int64_t                   created_at;
+    int64_t                   started_at;
+    int64_t                   finished_at;
+    char                      error_message[TRIPI_VIDEO_ERR_MSG_MAX];
+    char                      artifact_id[TRIPI_VIDEO_JOB_ID_MAX];
+    char                      download_url[TRIPI_VIDEO_URL_MAX];
+    char                      poster_artifact_id[TRIPI_VIDEO_JOB_ID_MAX];
+    char                      poster_url[TRIPI_VIDEO_URL_MAX];
+    char                      content_type[TRIPI_VIDEO_CONTENT_TYPE_MAX];
+    char                      filename[TRIPI_VIDEO_FILENAME_MAX];
+    char                      sha256_hex[TRIPI_SHA256_HEX];
+    size_t                    size_bytes;
+    double                    text_encode_ms;
+    double                    dit_ms;
+    double                    vae_ms;
+    double                    mux_ms;
+    double                    total_ms;
+    uint64_t                  peak_rss_stage1_bytes;
+    uint64_t                  peak_rss_stage2_bytes;
+    uint64_t                  peak_rss_stage3_bytes;
+    uint32_t                  steps_executed;
+    uint32_t                  teacache_skipped;
+} TriPiVideoJobSnapshot;
+
+typedef TriPiVideoError (*TriPiVideoBackendExecFn)(
+    const TriPiVideoAsyncReq *req,
+    const TriPiVideoCancelToken *cancel,
+    TriPiVideoProgressFn on_progress,
+    void *progress_ctx,
+    TriPiVideoAsyncOutput *out,
+    void *backend_ctx,
+    char *err,
+    size_t err_cap);
+
+/* Optional hook run on worker thread immediately after backend succeeds and
+ * BEFORE the job transitions to COMPLETED, allowing server routes to publish
+ * the output into D4 TriPiArtifactStore and populate artifact_id/download_url. */
+typedef void (*TriPiVideoOnCompleteFn)(
+    const char *job_id,
+    const char *tenant_id,
+    const TriPiVideoAsyncOutput *out,
+    char artifact_id[TRIPI_VIDEO_JOB_ID_MAX],
+    char download_url[TRIPI_VIDEO_URL_MAX],
+    char poster_artifact_id[TRIPI_VIDEO_JOB_ID_MAX],
+    char poster_url[TRIPI_VIDEO_URL_MAX],
+    void *user_ctx);
+
+typedef struct {
+    uint32_t                max_jobs;
+    uint32_t                max_queued;
+    TriPiVideoModelSpec     model_spec;
+    TriPiVideoMemLimits     mem_limits;
+    TriPiVideoCodecPolicy   codec_policy;
+    TriPiVideoBackendExecFn exec_fn;
+    void                   *backend_ctx;
+    TriPiVideoOnCompleteFn  on_complete_fn;
+    void                   *on_complete_ctx;
+} TriPiVideoJobQueueConfig;
+
+typedef struct TriPiVideoJobQueue TriPiVideoJobQueue;
+
+void tripi_video_queue_config_default(TriPiVideoJobQueueConfig *cfg);
+
+TriPiVideoJobQueue *tripi_video_queue_create(const TriPiVideoJobQueueConfig *cfg,
+                                             char *err,
+                                             size_t err_cap);
+void tripi_video_queue_destroy(TriPiVideoJobQueue *q);
+
+/* Submit an asynchronous video generation job (enforces pre-load LPDDR5 memory
+ * budget and codec policy before queueing). Populates out_snap if non-NULL. */
+TriPiVideoError tripi_video_queue_submit(TriPiVideoJobQueue *q,
+                                         const TriPiVideoAsyncReq *req,
+                                         TriPiVideoJobSnapshot *out_snap,
+                                         char *err,
+                                         size_t err_cap);
+
+/* Submit and wait until terminal state (for "async": false smoke clips). */
+TriPiVideoError tripi_video_queue_run_sync(TriPiVideoJobQueue *q,
+                                           const TriPiVideoAsyncReq *req,
+                                           TriPiVideoJobSnapshot *out_snap,
+                                           char *err,
+                                           size_t err_cap);
+
+/* Tenant-authorized job status snapshot lookup. Returns TRIPI_VIDEO_OK or
+ * TRIPI_VIDEO_ERR_INVALID_ARG if not found / wrong tenant. */
+TriPiVideoError tripi_video_queue_get(TriPiVideoJobQueue *q,
+                                      const char *job_id,
+                                      const char *tenant_id,
+                                      TriPiVideoJobSnapshot *out_snap);
+
+/* Copy completed output bytes for direct download endpoint. Caller frees *out_data. */
+TriPiVideoError tripi_video_queue_get_content(TriPiVideoJobQueue *q,
+                                              const char *job_id,
+                                              const char *tenant_id,
+                                              uint8_t **out_data,
+                                              size_t *out_len,
+                                              char out_content_type[TRIPI_VIDEO_CONTENT_TYPE_MAX],
+                                              char out_sha256[TRIPI_SHA256_HEX]);
+
+/* Tenant-authorized cooperative cancellation (signals job's TriPiVideoCancelToken). */
+TriPiVideoError tripi_video_queue_cancel(TriPiVideoJobQueue *q,
+                                         const char *job_id,
+                                         const char *tenant_id,
+                                         TriPiVideoJobSnapshot *out_snap);
+
+/* List jobs visible to tenant_id (most recent first, up to max_items). */
+size_t tripi_video_queue_list(TriPiVideoJobQueue *q,
+                              const char *tenant_id,
+                              TriPiVideoJobSnapshot *out_items,
+                              size_t max_items);
 
 #ifdef __cplusplus
 }
