@@ -287,6 +287,7 @@ static void print_usage(const char *prog) {
         "  --index-dir <path>         Incrementally index directory into recall store before querying\n"
         "  --recall-top-k <n>         Recall top-K hits (default: 4)\n"
         "  --recall-min-score <f>     Minimum relevance score for recall injection (default: 0.0)\n"
+        "  --recall-corpus-stats      Opt-in programmatic lexical term counter (tripi_stats_top_terms; default: off; distinct from LLM-only aggregation)\n"
         "\n"
         "Prompt & Generation Options:\n"
         "  -p, --prompt <text>        Prompt text\n"
@@ -694,6 +695,8 @@ int main(int argc, char **argv) {
     bool        allow_ffmpeg_mux  = false;
     int         recall_top_k  = 4;
     double      recall_min_sc = 0.0;
+    bool        recall_corpus_stats = false;
+    bool        recall_corpus_stats_cli_set = false;
     char        lora_path_bufs[TRIPI_MAX_LORAS][1024];
     TriPiAnimaGenConfig acfg;
     tripi_anima_config_default(&acfg);
@@ -775,6 +778,12 @@ int main(int argc, char **argv) {
             recall_top_k = atoi(argv[++i]);
         } else if (strcmp(a, "--recall-min-score") == 0 && i + 1 < argc) {
             recall_min_sc = strtod(argv[++i], NULL);
+        } else if (strcmp(a, "--recall-corpus-stats") == 0) {
+            recall_corpus_stats = true;
+            recall_corpus_stats_cli_set = true;
+        } else if (strcmp(a, "--no-recall-corpus-stats") == 0) {
+            recall_corpus_stats = false;
+            recall_corpus_stats_cli_set = true;
         } else if (strcmp(a, "--draft-heads") == 0 && i + 1 < argc) {
             cfg.draft_heads_path = argv[++i];
             gp.use_zaya_sf = true;
@@ -1845,6 +1854,14 @@ int main(int argc, char **argv) {
 
     const TriPiTokenizer *tok = tripi_engine_tokenizer(eng);
 
+    if (!recall_corpus_stats_cli_set) {
+        const char *env_rcs = getenv("TRIPI_RECALL_CORPUS_STATS");
+        if (env_rcs && (strcmp(env_rcs, "1") == 0 || strcasecmp(env_rcs, "true") == 0 ||
+                        strcasecmp(env_rcs, "on") == 0)) {
+            recall_corpus_stats = true;
+        }
+    }
+
     TriPiRecallStore *rs = NULL;
     char *mm_recall_merged = NULL;
     if ((recall_dir && recall_dir[0]) || (index_dir && index_dir[0])) {
@@ -1862,6 +1879,11 @@ int main(int argc, char **argv) {
         }
         rs = tripi_recall_store_open_ex(eff_rdb, NULL, NULL, false, init_edim, NULL);
         if (rs) {
+            if (recall_corpus_stats) {
+                if (tripi_recall_store_set_corpus_stats(rs, true) != 0) {
+                    fprintf(stderr, "[tripi-cli] warning: --recall-corpus-stats unavailable in loaded libtripi_recall\n");
+                }
+            }
             if (index_dir && index_dir[0]) {
                 TriPiRecallIndexStats ist;
                 (void)tripi_recall_store_index_path(rs, index_dir, tok, tripi_engine_pld(eng),
@@ -1879,26 +1901,58 @@ int main(int argc, char **argv) {
                     info.tmax, info.effective_context_window, base_toks, gp.max_new,
                     &max_prompt_toks, &dyn_max_chars);
                 if (avail_toks > 0 && dyn_max_chars > 0u) {
-                    TriPiRecallHit *hits = NULL;
-                    int nh = 0;
+                    bool mm_handled_stats = false;
                     char rs_csv[512] = {0};
-                    if (tripi_recall_store_query(rs, prompt, prompt_len, recall_top_k, true, &hits, &nh) == 0 && nh > 0) {
-                        if (recall_min_sc <= 0.0 || hits[0].relevance_score >= recall_min_sc) {
-                            size_t mlen = 0u;
-                            if (tripi_recall_pack_user_turn_ex(rs, prompt, prompt_len, hits, nh,
-                                                               dyn_max_chars, max_prompt_toks,
-                                                               NULL, NULL, false,
-                                                               &mm_recall_merged, &mlen,
-                                                               rs_csv, sizeof(rs_csv)) == 0 &&
-                                mm_recall_merged) {
-                                prompt = mm_recall_merged;
-                                prompt_len = mlen;
-                                if (!quiet && rs_csv[0]) {
-                                    fprintf(stderr, "[tripi-cli] recall sources: %s\n", rs_csv);
+                    if (recall_corpus_stats && tripi_recall_store_corpus_stats_enabled(rs)) {
+                        size_t stats_k = 10u;
+                        if (tripi_recall_query_wants_corpus_stats(prompt, prompt_len, &stats_k)) {
+                            TriPiRecallCorpusStatsResult cstats;
+                            memset(&cstats, 0, sizeof(cstats));
+                            if (tripi_recall_store_query_corpus_stats(
+                                    rs, NULL, stats_k, false, true, 2u, &cstats) == 0 &&
+                                cstats.count > 0u) {
+                                size_t mlen = 0u;
+                                if (tripi_recall_pack_corpus_stats_turn(
+                                        &cstats, prompt, prompt_len, dyn_max_chars, max_prompt_toks,
+                                        NULL, NULL, &mm_recall_merged, &mlen,
+                                        rs_csv, sizeof(rs_csv)) == 0 && mm_recall_merged) {
+                                    prompt = mm_recall_merged;
+                                    prompt_len = mlen;
+                                    mm_handled_stats = true;
+                                    if (!quiet) {
+                                        fprintf(stderr,
+                                                "[tripi-cli] recall corpus stats active "
+                                                "(mode=%s, total_terms=%llu, distinct_terms=%llu)\n",
+                                                TRIPI_RECALL_CORPUS_STATS_MODE,
+                                                (unsigned long long)cstats.total_terms,
+                                                (unsigned long long)cstats.distinct_terms);
+                                    }
                                 }
                             }
+                            tripi_recall_corpus_stats_result_free(&cstats);
                         }
-                        tripi_recall_hits_free(hits, nh);
+                    }
+                    if (!mm_handled_stats) {
+                        TriPiRecallHit *hits = NULL;
+                        int nh = 0;
+                        if (tripi_recall_store_query(rs, prompt, prompt_len, recall_top_k, true, &hits, &nh) == 0 && nh > 0) {
+                            if (recall_min_sc <= 0.0 || hits[0].relevance_score >= recall_min_sc) {
+                                size_t mlen = 0u;
+                                if (tripi_recall_pack_user_turn_ex(rs, prompt, prompt_len, hits, nh,
+                                                                   dyn_max_chars, max_prompt_toks,
+                                                                   NULL, NULL, false,
+                                                                   &mm_recall_merged, &mlen,
+                                                                   rs_csv, sizeof(rs_csv)) == 0 &&
+                                    mm_recall_merged) {
+                                    prompt = mm_recall_merged;
+                                    prompt_len = mlen;
+                                    if (!quiet && rs_csv[0]) {
+                                        fprintf(stderr, "[tripi-cli] recall sources: %s\n", rs_csv);
+                                    }
+                                }
+                            }
+                            tripi_recall_hits_free(hits, nh);
+                        }
                     }
                 }
                 tripi_recall_store_close(rs);
@@ -1995,6 +2049,7 @@ int main(int argc, char **argv) {
     preq.recall_top_k         = recall_top_k;
     preq.recall_min_score     = recall_min_sc;
     preq.recall_min_score_explicit = (recall_min_sc > 0.0);
+    preq.recall_corpus_stats  = recall_corpus_stats;
 
     TriPiPromptPrepared prep;
     memset(&prep, 0, sizeof(prep));
@@ -2027,6 +2082,14 @@ int main(int argc, char **argv) {
     }
     if (!quiet && prep.recall_injected && prep.recall_sources_csv[0]) {
         fprintf(stderr, "[tripi-cli] recall sources: %s\n", prep.recall_sources_csv);
+    }
+    if (!quiet && prep.recall_corpus_stats_used) {
+        fprintf(stderr,
+                "[tripi-cli] recall corpus stats active "
+                "(mode=%s, distinct_from_llm_aggregation=true, total_terms=%llu, distinct_terms=%llu)\n",
+                TRIPI_RECALL_CORPUS_STATS_MODE,
+                (unsigned long long)prep.recall_corpus_total_terms,
+                (unsigned long long)prep.recall_corpus_distinct_terms);
     }
 
     tripi_prompt_apply_to_gen_params(&prep, &gp);

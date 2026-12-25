@@ -10,7 +10,7 @@ This document specifies the stable C11 Application Binary Interface (ABI) expose
 
 - **Shared library & SONAME:** `libtripi_engine.so.1` (`SOVERSION = 1`), linked with `-Wl,-soname,libtripi_engine.so.1` and relocatable `-Wl,-rpath,'$ORIGIN:$ORIGIN/../lib'`.
 - **Installed narrow ABI headers:** `tripi_engine_abi.h` and `tripi_version.h` (self-contained C11/C++ headers depending only on `<stdbool.h>`, `<stddef.h>`, `<stdint.h>`).
-- **Explicit linker version script:** [`csrc/exports/libtripi_engine.map`](../csrc/exports/libtripi_engine.map) exports only explicitly named symbols under versioned ELF nodes (`TRIPI_ENGINE_1.0`, `TRIPI_ENGINE_1.1`, ...) and hides every unlisted symbol via `local: *;`.
+- **Explicit linker version script:** [`csrc/exports/libtripi_engine.map`](../csrc/exports/libtripi_engine.map) exports strictly the `25` explicitly named public symbols declared in `csrc/tripi_engine_abi.h` under versioned ELF nodes (`TRIPI_ENGINE_1.0`, `TRIPI_ENGINE_1.1`, `TRIPI_ENGINE_1.2`) and hides every unlisted symbol via `local: *;`. Internal runtime symbols shared by TriPi binaries live in `libtripi_runtime_int.so.1` (`csrc/exports/libtripi_runtime_int.map`), and explicit handle-based kernel/streaming APIs live in `libtripi_v4.so.1` (`csrc/exports/libtripi_v4.map`).
   - Global wildcards (`*`), internal helpers (`tripi_eng_*`), and test hooks (`*for_test*`) are **forbidden** in `libtripi_engine.map` and public headers.
   - Private execution state (`TriPiEngine` internals) stays behind the opaque `TriPiEngine *` handle.
   - Library code must never call `abort()` or `exit()`.
@@ -70,9 +70,9 @@ All v1.0 narrow ABI structs, their `sizeof`, `_Alignof`, field offsets, exact-si
 - **`TriPiAbiEngineInfo` (144 B):** `struct_size@0`, `family@4`, `arch[64]@8`, `nl@72`, `H@76`, `NH@80`, `NKV@84`, `HD@88`, `NE@92`, `TOPK@96`, `FF@100`, `vocab@104`, `tmax@108`, `kv_type@112`, `kv_bytes@120`, `has_npu@128`, `has_gpu_head@129`, `has_mtp@130`, `can_batch@131`, `load_s@136`.
 - **`TriPiAbiGenStats` (88 B):** `struct_size@0`, `prompt_tokens@4`, `generated_tokens@8`, `prefill_s@16`, `decode_s@24`, `pp_tps@32`, `decode_tps@40`, `ttft_ms@48`, `finish_reason[32]@56`.
 
-### 3.2 Protected Legacy Engine & Streaming Structs
+### 3.2 Protected Internal Engine & Streaming Structs
 
-The legacy engine wrappers exported by `libtripi_engine.so.1` (`csrc/tripi_engine_c.h`) and the streaming telemetry contract in `libtripi_v2.so.1` (`csrc/tripi_stream.h`) are also frozen, including by-value passing and returning:
+The internal engine wrappers exported by `libtripi_runtime_int.so.1` (`csrc/tripi_engine_c.h`) and the streaming telemetry contract in `libtripi_v4.so.1` (`csrc/tripi_stream.h`) are also frozen, including by-value passing and returning:
 
 | Struct | Header | `sizeof` | `_Alignof` | Notes |
 | :--- | :--- | ---: | ---: | :--- |

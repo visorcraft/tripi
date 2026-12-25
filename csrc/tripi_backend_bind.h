@@ -45,6 +45,17 @@ typedef struct {
     int32_t  status;
 } TriPiRecallRawResult;
 
+/* Matches tripi_term_result_t in csrc/tripi_recall.h */
+typedef struct {
+    size_t    count;
+    uint64_t  total_terms;
+    uint64_t  distinct_terms;
+    char     *text_buf;
+    uint64_t *text_offs;
+    uint64_t *text_lens;
+    uint64_t *freqs;
+} TriPiRecallTermResult;
+
 #define TRIPI_BACKEND_BIND_ABI_VERSION 0x00010000u
 
 /* Optional cross-DSO fault notification callback signature (tripi_cix / tripi_vision -> device lease). */
@@ -163,6 +174,20 @@ typedef struct {
     void     (*result_free)(void *res);
     size_t   (*export_df)(void *ctx, uint64_t *out_docs, uint32_t *out_keys, uint32_t *out_vals, size_t cap);
     int32_t  (*import_df)(void *ctx, uint64_t docs, const uint32_t *keys, const uint32_t *vals, size_t count);
+    /* Optional corpus lexical term-frequency counter ops (tripi_stats_* in libtripi_recall.so). */
+    void    *(*stats_create)(void);
+    void    *(*stats_create_scoped)(const char *scope_key);
+    void     (*stats_reset)(void *st);
+    void     (*stats_free)(void *st);
+    int32_t  (*stats_ingest_utf8)(void *st, const uint8_t *text, size_t len, int end_of_doc);
+    int32_t  (*stats_import_counts)(void *st, const uint8_t *text_buf, size_t text_buf_len,
+                                    const uint64_t *offs, const uint64_t *lens,
+                                    const uint64_t *freqs, size_t count);
+    uint64_t (*stats_term_count)(const void *st, const uint8_t *term, size_t len);
+    void     (*stats_summary)(const void *st, uint64_t *out_total, uint64_t *out_distinct);
+    void     (*stats_result_free)(TriPiRecallTermResult *res);
+    TriPiRecallTermResult *(*stats_top_terms)(const void *st, size_t k, int include_numeric,
+                                              int exclude_stopwords, size_t min_len);
 } TriPiRecallOps;
 
 /* Centralized bind helpers (return 0 on success, <0 if DSO absent, ABI mismatch, or required symbols missing). */

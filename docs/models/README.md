@@ -2,9 +2,9 @@
 
 [TriPi Documentation](../../README.md) | [Docs Index](../README.md) | [Quick Start](../QUICKSTART.md) | [Benchmarks](../BENCHMARKS.md)
 
-Per-model setup, NPU/NVMe preparation, verified 32 GB CIX P1 (`Sky1 / CD8180`, LPDDR5, `./scripts/perf_mode.sh on`) speed trade-offs from [`bench/scoreboard.json`](../../bench/scoreboard.json), and model-specific gotchas for all 32 supported models.
+Per-model setup, NPU/NVMe preparation, verified 32 GB CIX P1 (`Sky1 / CD8180`, LPDDR5, `./scripts/perf_mode.sh on`) speed trade-offs from [`bench/scoreboard.json`](../../bench/scoreboard.json) (**`32` models / `101` targets**), and model-specific gotchas for all 32 supported models.
 
-Rates are in tokens per second (`*` = lossless speculative verification, `GeoMean` = 3-prompt chat `tg128` across prose, code, and math; `pixelLM-10M` reports generated UTF-8 bytes per second; `Anima-Gem-2.9B` reports diffusion step and 28-step image latency; `EcoSlop-9B` reports classification prefill and docs/min throughput; `Bonsai 2 Vision` reports Mali/CPU ViT encode plus multimodal prefill/decode; `Ideogram 4` reports `256px` DiT step, VAE, and 1-step E2E latency).
+All rates report **medians** in tokens per second (`*` = lossless speculative verification, `GeoMean` = 3-prompt chat `tg128` across prose, code, and math; `pixelLM-10M` reports generated UTF-8 bytes per second; `Anima-Gem-2.9B` reports diffusion step and 28-step image latency; `EcoSlop-9B` reports classification prefill and docs/min throughput; `Bonsai 2 Vision` reports Mali/CPU ViT encode plus multimodal prefill/decode; `Ideogram 4` reports `256px` DiT step, VAE, and 1-step E2E latency).
 
 | Model | Quant / Format | Best `pp512` | Warm TTFT | Best `tg` | RAM (`RSS` + `WBUF`) | Recommended Mode |
 | :--- | :--- | ---: | ---: | ---: | :--- | :--- |
@@ -15,7 +15,7 @@ Rates are in tokens per second (`*` = lossless speculative verification, `GeoMea
 | [LFM3-1.7B](lfm3-1.7b.md) | GGUF `QAD-Q4_0` (`Q4_K_M`) + DFlash2 (`B=16`) | **`236.67`** | `2.16 s` | **`67.86*`** (`+90.4%`, `tau=3.63`) | `1.14 / 2.06 GiB` | `8x A720` CPU + DFlash2 (`k=3`) |
 | [LFM3-VL-2B](lfm3-vl-2b.md) | GGUF `QAD-Q4_0` + `mmproj-Q8_0` + DFlash2 | **`238.66`** (`567.3 ms` Mali ViT) | `0.83 s` (`384px`) | **`51.48*`** (`+44.0%`, `tau=2.57`) | `2.36 GiB` | `8x A720` + Mali ViT (`0.24`) + DFlash2 (`k=3`) |
 | [ZAYA1.5-8B-Diffusion](zaya1.5-8b-diffusion.md) | GGUF `Q4_K_M` | **`169.70`** | `3.02 s` | **`29.38`** GeoMean | `5.73 GiB` | `8x A720` CPU AR plain |
-| [LFM2-8B-A1B](lfm2-8b-a1b.md) | GGUF `Q4_K_M` | `152.82` warm (`141.49` med) | `3.35 s` | **`35.93`** warm (`30.88` med) | `9.59 GiB` | `8x A720` CPU (+ optional `--pld`) |
+| [LFM2-8B-A1B](lfm2-8b-a1b.md) | GGUF `Q4_K_M` | **`141.49`** med (`152.82` warm) | `3.64 s` | **`30.88`** med (`35.93` warm) | `9.59 GiB` | `8x A720` CPU (+ optional `--pld`) |
 | [MiniCPM5-15B-A2.5B](minicpm5-15b-a2.5b.md) | GGUF `Q4_K_M` | **`123.76`** | `4.14 s` | **`21.83`** (`tg128`) | `8.59 + 5.80 GiB` | Direct-C `TNPU0001` (`split112`, `--split-e 64`) |
 | [Qwen3.5-35B-A3B](qwen3.5-35b-a3b.md) | GGUF `UD-IQ2_XXS` | **`107.71`** | `4.75 s` | **`17.34`** (`tg128`) | `9.52 GiB` (`9.21 + 10.94` NPU) | `8x A720` CPU + `Q8_0` KV (+ `--pld`) |
 | [Qwen4-35B-A3B (`UD-IQ4_NL`)](qwen4-35b-a3b-iq4-nl.md) | 2-shard GGUF `UD-IQ4_NL` | **`95.19`** | `5.38 s` | **`13.96*`** (`tg128`) | `14.82 + 8.59 GiB` | Direct-C `TNPU0001` (`split112`) + `Q8_0` KV + MTP+PLD |

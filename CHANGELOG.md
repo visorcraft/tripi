@@ -2,6 +2,24 @@
 
 All notable changes to TriPi are documented in this file.
 
+## v2.0.0-rc.1 (Wave 6B CIX P1 Hardware Gate Pending)
+
+### Added
+- **Phase 6A — Opt-In Programmatic `--recall-corpus-stats`, `tripi-bench` `runs >= 3` + Phase 5 Targets & Automated Doc-Sync CI Gate (`scripts/ci_check_docs.py`):**
+  - Wired `tripi_stats_top_terms()` / `tripi_stats_term_count()` (`csrc/tripi_recall.c`) into `csrc/tripi_recall_plan.{h,c}`, `csrc/tripi_prompt.{h,c}`, `csrc/tripi_cli.c`, and `csrc/tripi_server_app.{h,c}` behind opt-in `--recall-corpus-stats` / `TRIPI_RECALL_CORPUS_STATS` (default OFF across CLI and server, fail-closed `HTTP 400` on `POST /v1/recall/query {"corpus_stats":true}` when OFF, scope-isolated per R2 partition with opt-in `TCS1` v1 persistence, and explicitly tagged `mode="programmatic_lexical_counter"` / `distinct_from_llm_aggregation=true`). Added ASan+UBSan+LSan unit coverage in `tests/host/test_recall_pack_unit.c`.
+  - Upgraded `csrc/tripi_bench.c` to enforce `runs >= 3` across all benchmark targets (reporting medians consistently), add untimed warmup passes to vision/Anima/Ideogram4 targets, eliminate Ideogram 4 linear step extrapolation and Anima 896 VAE pixel-ratio extrapolation, mark regressing opt-in `spec`/`accel` comparison tracks (`recommended_default: false`), and add 8 real Phase 5/4B workload targets (`whisper-small`, `whisper-large-v3-turbo`, `kokoro-82m`, `wan21-1.3b-t2v`, `anima-edit`, `bge-small-embed`, `minilm-rerank`, `ernie-0.3b-lora-train`) linked into `build/tripi-bench` with `100%` ELF reachability (`allowlisted=0`) and clean AArch64 `-Wl,--no-undefined` cross-link.
+  - Added zero-dependency `scripts/ci_check_docs.py` (`make check-docs`), wired into `.github/workflows/ci.yml` (`hygiene-and-abi`) and positively + negatively self-tested in `tests/host/test_ci_gates.sh`.
+- **Phase 5 — Real End-to-End Checkpoint Transfer, Image Edits/Variations, Audio (Whisper/Kokoro), and Video (Wan 2.1) Serving & CLI:**
+  - Wired `--enable-ckpt-transfer` (`POST /v1/internal/checkpoints/{export,import}`), `POST /v1/images/{edits,variations}`, `POST /v1/audio/{transcriptions,translations,speech}`, `POST/GET/DELETE /v1/videos/generations*`, CLI `--transcribe`/`--speak`/`--video-out`, `test-whisper-kokoro-unit`, `test-wan21-unit`, and loopback E2E Suites M/N/O/P (`98` portable host manifest entries, `53/53` `kCanonicalRoutes[]`, empty `scripts/ci_reachability_allowlist.json`).
+
+### Changed
+- **Phase 3 — Unified `libtripi_v4.so.1` Runtime & Narrow `25`-Symbol `libtripi_engine.so.1` ABI:**
+  - Retired legacy `libtripi_v2` in favor of explicit handle-based `libtripi_v4.so.1` (`354` explicit non-wildcard symbols) and internal sibling `libtripi_runtime_int.so.1` (zero wildcards), keeping public `csrc/exports/libtripi_engine.map` strictly at the `25` public `tripi_engine_abi.h` symbols.
+- **Documentation & Benchmark Hygiene:**
+  - Purged all retired pre-Pure-C legacy Python benchmark numbers from `docs/BENCHMARKS.md` and `README.md`, aligned the LiteRT-LM table verbatim with `bench/litert_lm_op6p_results.json`, separated CPU-vs-CPU from heterogeneous `llama.cpp` rows, separated `no_llm` retrieval-span coverage across both unseen seeds (`20261216` and `v441`, incl. `v441` `78.34%` / `qa_1 39.0%`) from live LLM RULER (`PENDING` Wave 6B `N >= 20`/task), and synchronized all counts (`98` host manifest, `170` AArch64 TUs, `25` public ABI symbols, `79` `tripi-test`, `55` sanitize, `32` models / `101` targets) across public docs with zero internal hostnames or private LAN URLs.
+
+---
+
 ## v1.20.0
 
 ### Security

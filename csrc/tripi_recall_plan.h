@@ -146,6 +146,87 @@ int      tripi_recall_store_build_info(TriPiRecallStore *rs, char *out, size_t o
 int      tripi_recall_store_sync(TriPiRecallStore *rs);
 int      tripi_recall_store_delete_doc(TriPiRecallStore *rs, const char *doc_id);
 
+typedef int32_t (*TriPiRecallCountToksFn)(const char *merged_user, size_t merged_len, void *ctx);
+
+/* ============================================================================
+ * Opt-in Programmatic Lexical Corpus Statistics (--recall-corpus-stats, default OFF)
+ *
+ * Wired directly to tripi_stats_top_terms() in libtripi_recall.so. Explicitly
+ * tagged as "programmatic_lexical_counter" and distinct from LLM-only aggregation.
+ * ============================================================================ */
+#define TRIPI_RECALL_CORPUS_STATS_MODE "programmatic_lexical_counter"
+
+typedef struct {
+    char    *term;
+    uint64_t freq;
+} TriPiRecallCorpusTerm;
+
+typedef struct {
+    size_t                 count;
+    uint64_t               total_terms;
+    uint64_t               distinct_terms;
+    TriPiRecallCorpusTerm *terms;
+    bool                   exclude_stopwords;
+    bool                   include_numeric;
+    size_t                 min_len;
+    char                   mode[48]; /* TRIPI_RECALL_CORPUS_STATS_MODE */
+} TriPiRecallCorpusStatsResult;
+
+/* Enable or disable opt-in programmatic lexical term counting on `rs` (default OFF).
+ * Returns 0 on success, -EINVAL on NULL store, or -ENOTSUP if libtripi_recall stats
+ * symbols are unavailable. */
+int  tripi_recall_store_set_corpus_stats(TriPiRecallStore *rs, bool enabled);
+bool tripi_recall_store_corpus_stats_enabled(const TriPiRecallStore *rs);
+
+/* Conservative intent detector for corpus-wide lexical frequency queries
+ * (e.g. "most common words", "most frequent terms", "top 10 words", "word frequency").
+ * Writes clamped requested top-K in [1..64] (default 10) into *out_top_k_opt if non-NULL. */
+bool tripi_recall_query_wants_corpus_stats(
+    const char *query,
+    size_t query_len,
+    size_t *out_top_k_opt
+);
+
+/* Query top-K lexical terms via tripi_stats_top_terms() on `rs` (or the authorized private
+ * partition when `scope_opt` is a private scope). Fails closed with -EPERM when corpus stats
+ * is not enabled on `rs` and -ENOTSUP when the stats backend is absent. */
+int  tripi_recall_store_query_corpus_stats(
+    TriPiRecallStore *rs,
+    const TriPiRecallScope *scope_opt,
+    size_t top_k,
+    bool include_numeric,
+    bool exclude_stopwords,
+    size_t min_len,
+    TriPiRecallCorpusStatsResult *out
+);
+
+/* Query exact count for a single lexical term (returns 0 when disabled or not found). */
+uint64_t tripi_recall_store_corpus_term_count(
+    TriPiRecallStore *rs,
+    const TriPiRecallScope *scope_opt,
+    const char *term,
+    size_t term_len
+);
+
+void tripi_recall_corpus_stats_result_free(TriPiRecallCorpusStatsResult *res);
+
+/* Format programmatic lexical corpus stats into a <tripi_recall>-wrapped user turn
+ * explicitly tagged as mode="programmatic_lexical_counter" (distinct from LLM-only
+ * aggregation), respecting init_max_chars and max_prompt_toks via count_toks_fn. */
+int  tripi_recall_pack_corpus_stats_turn(
+    const TriPiRecallCorpusStatsResult *stats,
+    const char *user_query,
+    size_t user_query_len,
+    size_t init_max_chars,
+    int32_t max_prompt_toks,
+    TriPiRecallCountToksFn count_toks_fn,
+    void *count_ctx,
+    char **out_merged,
+    size_t *out_merged_len,
+    char *out_sources_csv,
+    size_t sources_cap
+);
+
 /* Recursively index a directory or single file into rs.
  * When incremental=true, unchanged files (matching mtime+size or SHA-256) are skipped,
  * modified files tombstone old chunks before re-ingest, and when prune_missing=true
@@ -321,8 +402,6 @@ int tripi_recall_stitch_and_distill(
     int *out_n_spans
 );
 void tripi_recall_spans_free(TriPiRecallSpan *spans, int n_spans);
-
-typedef int32_t (*TriPiRecallCountToksFn)(const char *merged_user, size_t merged_len, void *ctx);
 
 /* Compute context/headroom-aware recall budget.
  * Returns available recall token budget (> 0 to inject recall, 0 to skip recall cleanly).

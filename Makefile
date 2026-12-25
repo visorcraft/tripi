@@ -155,7 +155,7 @@ PUB_HDRS := csrc/tripi_version.h csrc/tripi_engine_abi.h csrc/tripi_lora_types.h
             csrc/tripi_kv.h csrc/tripi_kv_hadamard.h csrc/tripi_npu.h csrc/tripi_cix.h csrc/tripi_vision.h \
             csrc/tripi_vpu.h csrc/tripi_recall.h
 
-.PHONY: all clean check-version test strict-test bench install install-tools uninstall \
+.PHONY: all clean check-version check-docs test strict-test bench install install-tools uninstall \
         ci-host ci-crosscheck test-ci-gates fuzz fuzz-smoke wheel deb package
 
 all: check-version $(SPVS) $(LIBS) $(ALL_BINS) $(BENCHES)
@@ -270,8 +270,8 @@ $(BUILD)/tripi-lora-train: $(OBJ)/tripi_lora_train_tool.o $(OBJ)/tripi_lora_trai
 $(BUILD)/tripi-capture-mkkv: $(OBJ)/tripi_capture_mkkv_tool.o $(BUILD)/libtripi_engine.so $(BUILD)/libtripi_runtime_int.so $(BUILD)/libtripi_v4.so $(BUILD)/libtripi_npu.so $(BUILD)/libtripi_vpu.so | $(BUILD)
 	$(CC) $(CFLAGS) $(OBJ)/tripi_capture_mkkv_tool.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_engine -ltripi_runtime_int -ltripi_v4 -ltripi_npu -ltripi_vpu -ldl -lm -pthread -o $@
 
-$(BUILD)/tripi-bench: $(OBJ)/tripi_bench.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_prefix_index.o $(OBJ)/tripi_spec_study.o $(BUILD)/libtripi_engine.so $(BUILD)/libtripi_runtime_int.so $(BUILD)/libtripi_v4.so $(BUILD)/libtripi_npu.so | $(BUILD)
-	$(CC) $(CFLAGS) $(OBJ)/tripi_bench.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_prefix_index.o $(OBJ)/tripi_spec_study.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_engine -ltripi_runtime_int -ltripi_v4 -ltripi_npu -ldl -lm -pthread -o $@
+$(BUILD)/tripi-bench: $(OBJ)/tripi_bench.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_prefix_index.o $(OBJ)/tripi_spec_study.o $(OBJ)/tripi_audio.o $(OBJ)/tripi_whisper.o $(OBJ)/tripi_kokoro.o $(OBJ)/tripi_video_gen.o $(OBJ)/tripi_wan21_vae.o $(OBJ)/tripi_wan21.o $(OBJ)/tripi_bert_enc.o $(OBJ)/tripi_rerank.o $(OBJ)/tripi_lora_train.o $(BUILD)/libtripi_engine.so $(BUILD)/libtripi_runtime_int.so $(BUILD)/libtripi_v4.so $(BUILD)/libtripi_npu.so | $(BUILD)
+	$(CC) $(CFLAGS) $(OBJ)/tripi_bench.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_prefix_index.o $(OBJ)/tripi_spec_study.o $(OBJ)/tripi_audio.o $(OBJ)/tripi_whisper.o $(OBJ)/tripi_kokoro.o $(OBJ)/tripi_video_gen.o $(OBJ)/tripi_wan21_vae.o $(OBJ)/tripi_wan21.o $(OBJ)/tripi_bert_enc.o $(OBJ)/tripi_rerank.o $(OBJ)/tripi_lora_train.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_engine -ltripi_runtime_int -ltripi_v4 -ltripi_npu -ldl -lm -pthread -o $@
 
 $(BUILD)/tripi-test: $(OBJ)/tripi_test.o $(TEST_OBJS) $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_prefix_index.o $(BUILD)/libtripi_engine.so $(BUILD)/libtripi_runtime_int.so $(BUILD)/libtripi_v4.so $(BUILD)/libtripi_npu.so $(BUILD)/libtripi_vpu.so | $(BUILD)
 	$(CC) $(CFLAGS) $(OBJ)/tripi_test.o $(TEST_OBJS) $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_prefix_index.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_engine -ltripi_runtime_int -ltripi_v4 -ltripi_npu -ltripi_vpu -ldl -lm -pthread -o $@
@@ -315,6 +315,9 @@ bench: check-version $(BUILD)/tripi-bench $(LIBS) $(SPVS)
 	./$(BUILD)/tripi-bench
 
 # ---- Portable Host CI, Fuzzing & Python Wheel Targets ----
+check-docs:
+	python3 scripts/ci_check_docs.py
+
 ci-host:
 	bash scripts/ci_host_suites.sh
 

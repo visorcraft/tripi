@@ -349,6 +349,10 @@ typedef struct TriPiPromptRequest {
     /* Append-only: hybrid-state turn -> disables split-prefix reuse and turn checkpoints
      * exactly like has_mkkv (engine capture/restore hooks are a later milestone). */
     bool                      has_hybrid_state;
+
+    /* Append-only: opt-in programmatic lexical corpus statistics (--recall-corpus-stats,
+     * default OFF; explicitly distinct from LLM-only aggregation). */
+    bool                      recall_corpus_stats;
 } TriPiPromptRequest;
 
 void tripi_prompt_req_init_default(TriPiPromptRequest *req, TriPiPromptClient client);
@@ -479,6 +483,11 @@ typedef struct TriPiPromptPrepared {
 
     /* Append-only: lowercase 64-hex SHA-256 of the final rendered prompt bytes. */
     char                      prompt_sha256[TRIPI_SHA256_HEX];
+
+    /* Append-only: opt-in programmatic lexical corpus statistics telemetry. */
+    bool                      recall_corpus_stats_used;
+    uint64_t                  recall_corpus_total_terms;
+    uint64_t                  recall_corpus_distinct_terms;
 } TriPiPromptPrepared;
 
 typedef struct TriPiPromptCountResult {

@@ -25,9 +25,9 @@ make ci-host
 bash scripts/ci_host_suites.sh
 ```
 
-`scripts/ci_host_suites.sh` verifies `VERSION` / `csrc/tripi_version.h` sync, explicit `csrc/exports/*.map` hygiene across all `8` DSO export maps, bidirectional manifest completeness against `Makefile` (+ `mk/*.mk`) and `tests/host/run_section9_models.sh`, and `TRIPI_MODELS_DIR=/nonexistent` locality (strictly local to `anima_dit_unit` in `mk/sanitize.mk`'s `sanitize` target, never exported globally). It runs and reports all **95 manifest entries** separately with sanitizer mode tracking and unexpected-skip detection:
+`scripts/ci_host_suites.sh` verifies `VERSION` / `csrc/tripi_version.h` sync, explicit `csrc/exports/*.map` hygiene across all `8` DSO export maps (strictly `25` public symbols in `csrc/exports/libtripi_engine.map`), bidirectional manifest completeness against `Makefile` (+ `mk/*.mk`) and `tests/host/run_section9_models.sh`, and `TRIPI_MODELS_DIR=/nonexistent` locality (strictly local to `anima_dit_unit` in `mk/sanitize.mk`'s `sanitize` target, never exported globally). It runs and reports all **98 manifest entries** separately with sanitizer mode tracking and unexpected-skip detection:
 
-### 2.1 Make Host Targets (81 Entries)
+### 2.1 Make Host Targets (84 Entries)
 
 | # | Make Target | Sanitizer / Verification Mode |
 |---:|---|---|
@@ -111,42 +111,47 @@ bash scripts/ci_host_suites.sh
 | 78 | `test-perf-spec-train-unit` | ASan + UBSan + LSan, TSan (X6 offline frozen-backbone LoRA trainer, 7-method spec study, tenant-scoped recall utility) |
 | 79 | `test-distributed-unit` | ASan + UBSan + LSan, TSan, Python 3 (X5 `TCXT0001` HMAC checkpoint transfer manifest, loopback multi-replica HTTP/SSE router) |
 | 80 | `test-audio-video-unit` | ASan + UBSan + LSan, TSan (X7 separate ASR/TTS prototypes, X8 video LPDDR5 memory budgeter & Linlon input-only guard) |
-| 81 | `test-server-e2e-unit` | ASan + UBSan + LSan, TSan (50 real TUs, loopback HTTP + native OpenSSL TLS E2E harness over `TriPiServerApp`) |
+| 81 | `test-whisper-kokoro-unit` | ASan + UBSan + LSan, TSan (Whisper 80/128-mel ASR & Kokoro-82M 24 kHz TTS runtime unit suites) |
+| 82 | `test-wan21-unit` | ASan + UBSan + LSan, TSan (Wan 2.1 1.3B T2V DiT + 3D VAE + video-generation pipeline unit suite) |
+| 83 | `test-v4-families-unit` | ASan + UBSan + LSan, TSan (19 portable `libtripi_v4` TUs, 13 family/pack/attn/KV/stream suites) |
+| 84 | `test-server-e2e-unit` | ASan + UBSan + LSan, TSan (83 real TUs, loopback HTTP + native OpenSSL TLS + Phase 5 E2E harness over `TriPiServerApp`) |
 
 ### 2.2 Section 9 Model Host Programs (3 Separate Entries from `tests/host/run_section9_models.sh`)
 
 | # | Entry | Sanitizer Mode |
 |---:|---|---|
-| 82 | `section9:test_bonsai2_vision` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
-| 83 | `section9:test_nemotron_cascade3` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
-| 84 | `section9:test_ideogram4` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
+| 85 | `section9:test_bonsai2_vision` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
+| 86 | `section9:test_nemotron_cascade3` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
+| 87 | `section9:test_ideogram4` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
 
 ### 2.3 Standalone Decode-Acceleration Sanitizer Build (1 Entry)
 
 | # | Entry | Sanitizer Mode |
 |---:|---|---|
-| 85 | `standalone:test_decode_accel_unit` | ASan + UBSan + LSan (`tests/host/test_decode_accel_unit.c` + `csrc/tripi_sampler.c`) |
+| 88 | `standalone:test_decode_accel_unit` | ASan + UBSan + LSan (`tests/host/test_decode_accel_unit.c` + `csrc/tripi_sampler.c`) |
 
 ### 2.4 Script Dry Runs (10 Separate Entries)
 
 | # | Entry | Command |
 |---:|---|---|
-| 86 | `dry-run:agent-gauntlet` | `bash scripts/run_agent_gauntlet.sh --dry-run` |
-| 87 | `dry-run:agent-gauntlet-recall-eval` | `bash scripts/run_agent_gauntlet.sh --recall-eval --dry-run` |
-| 88 | `dry-run:agent-gauntlet-recall-eval-matrix` | `bash scripts/run_agent_gauntlet.sh --recall-eval-matrix --dry-run` |
-| 89 | `dry-run:panvk-splitk-probe` | `bash scripts/run_panvk_splitk_probe.sh --dry-run` |
-| 90 | `dry-run:gemma4-spec-prefill-probe` | `bash scripts/run_gemma4_spec_prefill_probe.sh --dry-run` |
-| 91 | `dry-run:mkkv-vs-text-probe` | `bash scripts/run_mkkv_vs_text_probe.sh --dry-run` |
-| 92 | `dry-run:embed-eval-probe` | `bash scripts/run_embed_eval_probe.sh --dry-run` |
-| 93 | `dry-run:deploy-validation` | `bash scripts/run_deploy_validation.sh --dry-run` |
-| 94 | `dry-run:t2-bottleneck-probe` | `bash scripts/run_t2_bottleneck_probe.sh --dry-run` |
-| 95 | `dry-run:replica-router-economics` | `PYTHONDONTWRITEBYTECODE=1 python3 tools/replica_router/router.py --probe-economics --json` |
+| 89 | `dry-run:agent-gauntlet` | `bash scripts/run_agent_gauntlet.sh --dry-run` |
+| 90 | `dry-run:agent-gauntlet-recall-eval` | `bash scripts/run_agent_gauntlet.sh --recall-eval --dry-run` |
+| 91 | `dry-run:agent-gauntlet-recall-eval-matrix` | `bash scripts/run_agent_gauntlet.sh --recall-eval-matrix --dry-run` |
+| 92 | `dry-run:panvk-splitk-probe` | `bash scripts/run_panvk_splitk_probe.sh --dry-run` |
+| 93 | `dry-run:gemma4-spec-prefill-probe` | `bash scripts/run_gemma4_spec_prefill_probe.sh --dry-run` |
+| 94 | `dry-run:mkkv-vs-text-probe` | `bash scripts/run_mkkv_vs_text_probe.sh --dry-run` |
+| 95 | `dry-run:embed-eval-probe` | `bash scripts/run_embed_eval_probe.sh --dry-run` |
+| 96 | `dry-run:deploy-validation` | `bash scripts/run_deploy_validation.sh --dry-run` |
+| 97 | `dry-run:t2-bottleneck-probe` | `bash scripts/run_t2_bottleneck_probe.sh --dry-run` |
+| 98 | `dry-run:replica-router-economics` | `PYTHONDONTWRITEBYTECODE=1 python3 tools/replica_router/router.py --probe-economics --json` |
 
-### 2.5 CI Gate Negative & Safety Self-Tests
+### 2.5 Doc-Sync Hygiene & CI Gate Negative / Safety Self-Tests
+
+Run `make check-docs` (`python3 scripts/ci_check_docs.py`) to verify live synchronization between code/JSON truth and public docs (`98` host manifest entries, `79` `tripi-test` registrations, `55` `mk/sanitize.mk` filters, `25` public symbols in `csrc/exports/libtripi_engine.map`, `32` models / `101` targets in `bench/scoreboard.json`, verbatim LiteRT-LM metrics and zero legacy Python tables in `docs/BENCHMARKS.md`, dual-seed `20261216` + `v441` `no_llm` reporting in `docs/LONG_CONTEXT_AND_RECALL.md`, zero internal hostnames / private LAN URLs in public docs, and `VERSION` == `csrc/tripi_version.h`).
 
 Run `make test-ci-gates` (`bash tests/host/test_ci_gates.sh`) to verify that gates fail on:
 - Missing Make test targets (across `Makefile` and `mk/*.mk`) or missing Section-9 programs
-- Unintended exports across all `8` `csrc/exports/*.map` files vs `Makefile`'s `LIB_NAMES` (wildcards in `libtripi_engine.map`, bare catch-all `*;`, `*_for_test`, `tripi_eng_*`, `tripi_server_*`, `tripi_sched_*`, missing `local: *;`, or missing map files)
+- Unintended exports across all `8` `csrc/exports/*.map` files vs `Makefile`'s `LIB_NAMES` (wildcards in `libtripi_engine.map`, `libtripi_runtime_int.map`, or `libtripi_v4.map`, bare catch-all `*;`, `*_for_test`, `tripi_eng_*`, `tripi_server_*`, `tripi_sched_*`, missing `local: *;`, or missing map files)
 - Compiler errors and `--werror` diagnostics in `scripts/ci_crosscheck.sh`
 - `Makefile` `WERROR=1` immediate-expansion wiring into `CFLAGS`, `SAN_FLAGS`, `PROV_CFLAGS`, and all 5 build stamps
 - Empty `--filter` board test selection in `csrc/tripi_test.c`
@@ -154,6 +159,7 @@ Run `make test-ci-gates` (`bash tests/host/test_ci_gates.sh`) to verify that gat
 - `--require-shaders` missing shader compiler or broken Valhall GLSL shaders (`glslc` and `glslangValidator` fallback)
 - `--cross-link` unresolved DSO symbols (`-Wl,--no-undefined`), 0-symbol version scripts, or undefined exported symbols
 - `--check-reachability` un-allowlisted dead `.o` modules, phantom `kCanonicalRoutes[]` entries, or invalid allowlist phase tags
+- `scripts/ci_check_docs.py` doc-sync regressions (injected internal hostname, LiteRT-LM metric mismatch, or manifest-count drift)
 
 ---
 
@@ -168,7 +174,7 @@ bash scripts/ci_crosscheck.sh --werror --require-vulkan --require-uring --requir
 ```
 
 `scripts/ci_crosscheck.sh`:
-- Derives all C translation units dynamically from `Makefile` and included `mk/*.mk` (CLI, server + `tripi_server_app.c`, scheduler, V2, V4, engine, offline packers/tools, benchmarks, `tests/test_abi_client.c`, and `tests/*.c`).
+- Derives all C translation units dynamically from `Makefile` and included `mk/*.mk` (`170` Makefile-derived C translation units across CLI, server + `tripi_server_app.c`, scheduler, V4, runtime_int, engine, offline packers/tools, benchmarks, `tests/test_abi_client.c`, and `tests/*.c`).
 - Scans transitive `#include` edges for every `csrc/*.inc` file so `.inc` changes map cleanly to every parent translation unit (`--changed <file>` expands `.inc` edits automatically).
 - Compiles each TU with `zig cc -target aarch64-linux-gnu.2.35 -mcpu=cortex_a720 -std=gnu11 -O2 -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -I csrc -c <file.c> -o <unique.o>` into isolated unique object paths under `/tmp`.
 - Stages arch-independent `<vulkan/vulkan.h>` and `<liburing.h>` headers when present (never exposing x86_64 glibc headers) and compiles all `33/33` `shaders/*.comp` Valhall SPIR-V shaders via `glslc` with `glslangValidator -V --target-env vulkan1.3` fallback (failing hard when `--require-shaders` is set and no compiler is available).
@@ -194,8 +200,8 @@ make sanitize WERROR=1         # Warning-free native ARM64 ASan+UBSan build & su
 - Automatic cancellation of obsolete portable jobs (`concurrency.cancel-in-progress: true`).
 - Reproducible caching only: the pinned Zig toolchain and KhronosGroup `glslang 16.7.0` tarballs verified by SHA-256 checksum (no mutable `build/` or cross-PR `ccache` reuse).
 - Jobs:
-  1. `hygiene-and-abi`: `git diff --check`, `make check-version`, explicit 8-map export-contract check (`--check-exports`), manifest completeness check (`--check-manifest-only`), `make test-abi-smoke`.
-  2. `host-manifest`: installs `build-essential`, `liburing-dev`, `libssl-dev`, and `python3`, and runs `bash scripts/ci_host_suites.sh --require-uring --json /tmp/ci_host_report.json` on `ubuntu-24.04` (covering all **95** entries, including `test-fuzz-corpus` across all **12** deterministic parser corpora and `test-server-e2e-unit` loopback HTTP + OpenSSL TLS).
+  1. `hygiene-and-abi`: `git diff --check`, `make check-version`, explicit 8-map export-contract check (`--check-exports`), manifest completeness check (`--check-manifest-only`), automated doc-sync gate (`python3 scripts/ci_check_docs.py`), `make test-abi-smoke`.
+  2. `host-manifest`: installs `build-essential`, `liburing-dev`, `libssl-dev`, and `python3`, and runs `bash scripts/ci_host_suites.sh --require-uring --json /tmp/ci_host_report.json` on `ubuntu-24.04` (covering all **98** entries, including `test-fuzz-corpus` across all **12** deterministic parser corpora and `test-server-e2e-unit` loopback HTTP + OpenSSL TLS).
   3. `aarch64-crosscheck`: installs `libvulkan-dev` and `liburing-dev` plus pinned SHA-256 verified KhronosGroup `glslang 16.7.0` (supporting `GL_EXT_integer_dot_product` for all `33/33` Valhall SPIR-V shaders), runs `bash scripts/ci_crosscheck.sh --werror --require-vulkan --require-uring --require-shaders --cross-link --check-reachability --json /tmp/ci_crosscheck_report.json`, and runs `bash tests/host/test_ci_gates.sh`.
 
 Where native ARM64 cloud runners (such as `ubuntu-24.04-arm`) are available, run the same portable `scripts/ci_host_suites.sh` manifest natively on ARM64 for host-side ARM64 coverage while keeping untrusted PRs strictly off CIX P1 hardware runners.
@@ -273,7 +279,7 @@ hardware_gate_record:
   date_utc: "<YYYY-MM-DDTHH:MM:SSZ or PENDING>"
   git_commit: "<full 40-char SHA>"
   git_dirty: false
-  version: "1.20.0"
+  version: "2.0.0-rc.1"
   board_profile: "CIX P1 (Sky1 / CD8180), 32 GB RAM"
   software_stack:
     kernel: "<uname -srm>"
@@ -304,7 +310,7 @@ hardware_gate_record:
       command: "bash scripts/ci_host_suites.sh --require-uring"
       status: PENDING # PENDING | FAILED | MEASURED
       passed: null
-      total: 95
+      total: 98
   untested_paths:
     - "<explicitly enumerate any models/devices/features not exercised>"
   notes: "<link to logs or paired-ab artifacts; confirm ./scripts/perf_mode.sh off restored>"
@@ -321,3 +327,4 @@ hardware_gate_record:
 | `8c411fc8d268b532b88a88edc9f6b2c61598a273` / `239a100806bfa5f2ea56e0c194be350818abf9fc` (`v1.16.2` final tag gate) | Full 90-entry ARM64 `ci_host_suites.sh --require-uring` + 3 host fixes (`tripi_paths.h` fail-closed explicit `lib_dir`, `tripi_embed_batch.c` bounded `snprintf`, `run_r8_unit.sh` `-lvulkan` + `test_r8_runtime.c` live Vulkan acceptance) + live NPU `35.9 MB` `413`-vs-`200` & `--recall-eval` / `--recall-eval-matrix` gauntlets | `MEASURED` (`8c411fc` GitHub Actions Portable CI Gate `success`; x86_64 `test-r8-unit`, `test-multi-instance`, `test-rerank-migrate-unit`, `ci-crosscheck`, `22/22` `test-ci-gates`, `test-abi-smoke`, `check-version` ALL PASS; `239a100` x86_64 `test-r8-unit` ASan+UBSan+LSan & TSan `7/7` PASS) | `MEASURED` (`8c411fc` CIX P1 `make -j8 WERROR=1` **`0` warnings**, **`79/79`** `strict-test` `0` skipped / `0` failed / `0` `[BOARD-UNSAFE]`, **`55/55`** `sanitize WERROR=1` **`0` warnings**; full ARM64 `ci_host_suites.sh --require-uring` `liburing.h=True`, `0` unexpected skips: baseline `b62d287` `68/90` passed + `19` Debian GCC `16.2.0-8` ARM64 BTI `libtsan.so.2` TSan-only `SIGILL` (`Error 132`) + `3` real host defects, all `3` re-verified `100%` PASS on ARM64 ASan+UBSan+LSan at `8c411fc`/`239a100` (`test-multi-instance`, `test-rerank-migrate-unit` `266/266`, `test-r8-unit` `7/7` w/ live PanVK) hitting the same TSan-only BTI `SIGILL` (`22/90` TSan-only, `0` TriPi defects)) | Live CIX P1 boundary & recall extras (`perf_mode.sh on/off`, graceful `SIGTERM`, `0` stray procs, clocks restored to `schedutil` / `simple_ondemand`): `35,860,596 B` (`4,120t`, `fa_5_11_17_23`, `int8_g32`) binary `POST /v1/mongrelkv/pages` returned **`HTTP 413`** at default `--max-body-mb 32` and **`HTTP 200`** (`client_untrusted`, `auto_routable=false`) + `DELETE` **`HTTP 200`** (`deleted=true`) at `--max-body-mb 64`. `tripi-index --embed-dim 128` (`355` files, `16,521` chunks, `19.74 s`); live `--recall-eval` (`Nemotron-3.5-Bolt-E4B-Q4_K_M`, `--recall-auto`): `recall_at_k=1.0`, `span_coverage=1.0`, `http_200_rate=1.0`, `avg_injected_tokens=928.67` (`1/3` strict verbatim identifier check due to base-model paraphrasing); live `--recall-eval-matrix` (`48/48` turns, `all_http_200=true`, **`pass=true`**): `disabled 0.625` (`0.0` cov, `383.83 ms` TTFT) vs `auto 0.750` (`0.625` cov, `272.80 ms` query, `5,356.27 ms` TTFT) vs `explicit 0.750` (`0.9375` cov, `198.92 ms` query, `5,229.80 ms` TTFT; `negative_injection_rate=1.0` with default `--recall-arbiter off`). |
 | `440e97959f3ba15f312e41c79c2f00dfa74001bf` (`v1.17.0` Cascade 3 `CHSP` v1 + Qwen4 `MHSP` v1) | Hybrid-state `CHSP` v1 / `MHSP` v1 codecs, bounded tenant-scoped page cache (`256 MiB` `/v1/hybridstate/{cascade|qwen4}/load` cap), `/health` hybrid capability flags, `tripi_stats.renderer_digest`/`prompt_sha256`, `B=1` exclusive-lease scheduler restore/reset, `libtripi_v2.so` `tripi_v2_q4_mhsp_validate` export fix, and `94`-entry portable host manifest | `MEASURED` (`94/94` `ci-host` at `3715990` + `export-check`/`test-abi-smoke`/`test-abi-compat`/`test-qwen4-hybrid-unit` at `440e979`; `144/144` AArch64 TUs + `33/33` SPIR-V shaders + `16/16` `.inc` files `ci-crosscheck`, `0` failed; `22/22` `test-ci-gates`) | `MEASURED` (`Linux 6.19.0-sky1-latest.r5 aarch64`, `gcc (Debian 16.2.0-8) 16.2.0`, `mesa-vulkan-drivers=26.2.8-2`: `make clean && make -j8 WERROR=1` **`0` warnings**, all 5 `mhsp` symbols exported in `build/libtripi_v2.so`; **`79/79`** `strict-test`, `0` skipped, `0` failed, `0` `[BOARD-UNSAFE]`; **`55/55`** `sanitize WERROR=1` **`0` warnings**; native ARM64 `test-cascade-hybrid-unit` `230/230`, `test-qwen4-hybrid-unit` PASS, `test-hybridstate-route-unit` `127/127`, `test-cascade-server-renderer` PASS, `test-abi-smoke` PASS, `test-mkkv-route-unit` PASS incl. TSan; `0` stray procs) | Synthetic unit & codec coverage verified across x86_64 and CIX P1. Live real-weights Cascade 3 / Qwen4 capture→restore parity subsequently verified in `v1.17.1`. |
 | `v1.17.1` (post-`9040a2c` live hybrid-state fixes) | `eng_tensor_eff_ndims()` trailing-singleton 4D GGUF check (`d8f2f97`), Cascade 3 streaming UTF-8 capture split + synthetic BOS skip (`9040a2c`), and 4 Qwen4 `MHSP` v1 live-capture/MTP/isolation fixes | `MEASURED` (host ASan+UBSan+LSan `qwen4_hybrid_unit`, `cascade_hybrid_unit 230/230`, `hybridstate_route_unit 127/127`, `test_cascade_server_renderer ok (1)-(7)`, `packaging`/`python-abi`/`recall-mcp`/`container` units; `ci-crosscheck` `144/144` AArch64 TUs + `33/33` SPIR-V shaders; `check-version` PASS) | `MEASURED` (CIX P1 `make -j8 WERROR=1` **`0` warnings**, graceful `SIGTERM`, `0` stray procs: Cascade 3 `CHSP` v1 `Nemotron-Labs-Cascade-3-30B-A3B-Q4_K_M.gguf` ASCII+UTF-8 HTTP `200`, `50,061,996 B`, `n_pos=37`, `LOAD 563.8 ms`, `COLD 25,742.0 ms` vs `WARM 12,389.7 ms` = **`2.08×`**, `cold == warm`, cross-tenant `400`, `DELETE 200`; Qwen4 `MHSP` v1 `Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf` ASCII+UTF-8 HTTP `200`, `67,058,316 B`, `n_pos=38`, `LOAD 576.2 ms`, `COLD 3,218.2 ms` vs `WARM 2,677.5 ms` = **`1.20×`**, `cold == warm`, cross-tenant `400`, `DELETE 200`) | Both live real-weights hybrid-state capture→load→warm parity→tenant-isolation→delete smokes PASS on CIX P1. |
+| `v2.0.0-rc.1` (Phases 0–6A) | `libtripi_v4` unified runtime (`libtripi_v2` removed), `25`-symbol `libtripi_engine.so.1` + `libtripi_runtime_int.so.1`, Phase 5 audio/video/imgedit/ckpt-transfer end-to-end wiring (`0` allowlisted reachability), opt-in `--recall-corpus-stats`, `tripi-bench` `runs >= 3` + warmup + zero extrapolation + 8 Phase 5/4B targets, legacy Python benchmark purge, and `scripts/ci_check_docs.py` (`98` host manifest entries, `170` AArch64 TUs) | `MEASURED` (`make test-recall-pack-unit`, `make check-docs`, `make test-ci-gates`, `make WERROR=1 ci-crosscheck` `0` warnings / `tripi-bench 14/14` / `0` allowlisted) | **`PENDING`** (Wave 6B: CIX P1 `make -j8 WERROR=1`, `strict-test`, `sanitize`, `runs >= 3` `make bench`, and live `N >= 20`/task Pure-C LLM RULER 128K) | `VERSION` stays `2.0.0-rc.1` until Wave 6B board gate completes; bump to `2.0.0` follows live CIX P1 verification. |

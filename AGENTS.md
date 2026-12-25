@@ -9,18 +9,19 @@ TriPi is a C11 and Vulkan SPIR-V heterogeneous 5-complex inference engine for CI
 - `tests/`: Modular hardware verification suite (`tripi-test`, `make strict-test`, `make sanitize`).
 - `tests/host/`: Host-native (x86_64/ARM64) sanitizer test suites (ASan + UBSan + LSan + TSan).
 - `scripts/`: Setup, clock/governor control (`perf_mode.sh`), agentic coding gauntlet (`run_agent_gauntlet.sh`), PanVK Split-K attention crossover probe (`run_panvk_splitk_probe.sh`), and zero-dependency stdio MCP recall server (`tripi_recall_mcp.py`).
-- `docs/` & `docs/models/`: Board-agnostic CIX P1 architecture, quickstart, benchmark, Ollama API, and per-model guides (32 models).
+- `docs/` & `docs/models/`: Board-agnostic CIX P1 architecture, quickstart, benchmark, Ollama API, and per-model guides (`32` models / `101` targets in `bench/scoreboard.json`).
 - `bench/`: Verified ARM64 benchmark scoreboards (`scoreboard.json`) and experiment logs (`iterations.jsonl`).
 - `recipes/` & `driver/`: Gemma-4 mixed-precision JSON recipes and `aipu.ko` patches.
 
 ## Build & Verification Commands
 
 ### Host-Native Verification (ASan + UBSan + LSan + TSan)
-Run the full **96-entry portable host verification manifest** (`82` Make targets + `3` Section-9 programs from `tests/host/run_section9_models.sh` + `1` standalone decode-acceleration sanitizer build + `10` dry runs) via `make ci-host` (`bash scripts/ci_host_suites.sh`), plus CI gate negative/safety self-tests via `make test-ci-gates` (`bash tests/host/test_ci_gates.sh`). Note that `make strict-test` executes **only** the CIX P1 hardware binary (`tripi-test`) and does **not** run host suites.
+Run the full **98-entry portable host verification manifest** (`84` Make targets + `3` Section-9 programs from `tests/host/run_section9_models.sh` + `1` standalone decode-acceleration sanitizer build + `10` dry runs) via `make ci-host` (`bash scripts/ci_host_suites.sh`), doc-sync hygiene via `make check-docs` (`python3 scripts/ci_check_docs.py`), and CI gate negative/safety self-tests via `make test-ci-gates` (`bash tests/host/test_ci_gates.sh`). Note that `make strict-test` executes **only** the CIX P1 hardware binary (`tripi-test`) and does **not** run host suites.
 
 ```bash
-# Preferred manifest runner (reports all 95 entries separately, sanitizer modes, skips, and live tripi-test inventory):
+# Preferred manifest runner (reports all 98 entries separately, sanitizer modes, skips, and live tripi-test inventory):
 make ci-host
+make check-docs
 make test-ci-gates
 
 # Equivalent explicit commands:
@@ -49,6 +50,7 @@ make test-cascade-hybrid-unit test-qwen4-hybrid-unit test-hybridstate-route-unit
      test-rerank-migrate-unit test-artifacts-fetch-unit test-fanout-unit \
      test-image-edits-unit test-pdf-webui-unit test-deploy-validation-unit \
      test-perf-spec-train-unit test-distributed-unit test-audio-video-unit \
+     test-whisper-kokoro-unit test-wan21-unit \
      test-v4-families-unit test-server-e2e-unit
 bash tests/host/run_section9_models.sh
 bash scripts/run_agent_gauntlet.sh --dry-run
@@ -68,7 +70,7 @@ gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
 ```
 
 ### ARM64 Cross-Compile Check (on x86_64 host)
-Note: x86_64 runs portable host tests and AArch64 cross-checks only; unconditional NEON and ARM FP16 paths preclude treating x86_64 as a production build.
+Note: x86_64 runs portable host tests and AArch64 cross-checks only (`170` Makefile-derived C translation units, `33` Valhall SPIR-V shaders, AArch64 `-Wl,--no-undefined` cross-link, and 100% ELF reachability); unconditional NEON and ARM FP16 paths preclude treating x86_64 as a production build.
 ```bash
 # Full Makefile-derived AArch64 cross-check (with .inc dependency awareness and unique /tmp outputs):
 make ci-crosscheck
@@ -93,7 +95,7 @@ make bench               # Fleet benchmark scoreboard
 1. **Versioning & Public ABI:**
    - Keep `VERSION` and `csrc/tripi_version.h` (`TRIPI_VERSION_MAJOR/MINOR/PATCH`, `TRIPI_VERSION`) strictly synchronized.
    - Preserve the `312`-byte `TriPiStreamStats` ABI layout (compile-time asserted).
-   - Keep `csrc/exports/libtripi_engine.map` explicit: never add wildcards (`*`) or internal/test symbols (`for_test`, `tripi_eng_*`). Verify via `make test-abi-smoke`.
+   - Keep `csrc/exports/libtripi_engine.map` strictly at the `25` explicit public `tripi_engine_abi.h` symbols: never add wildcards (`*`) or internal/test symbols (`for_test`, `tripi_eng_*`). Verify via `make test-abi-smoke` and `make check-docs`.
 2. **Runtime Services & Concurrency:**
    - Prefer shared `TriPiExecutor`, `TriPiArena`, and `TriPiVkCommon` services; never call `abort()` or `exit()` from library code.
    - Preserve lock and TLS contracts: `g_cix_pool_mu` (held across `tripi_head_launch()` -> `tripi_head_wait()`), `g_shb_mu` (shared-expert GPU bank lifecycle), and per-executor TLS affinity table (`g_exec_tls_aff`) in `csrc/tripi_executor.c`.

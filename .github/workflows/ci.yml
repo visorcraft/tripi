@@ -49,10 +49,11 @@ jobs:
       - name: Verify VERSION and csrc/tripi_version.h synchronization
         run: make check-version
 
-      - name: Verify explicit export map contract and manifest integrity
+      - name: Verify explicit export map contract, manifest integrity, and doc-sync gate
         run: |
           bash scripts/ci_host_suites.sh --check-exports
           bash scripts/ci_host_suites.sh --check-manifest-only
+          python3 scripts/ci_check_docs.py
 
       - name: Run public libtripi_engine ABI smoke test (release + ASan/UBSan/LSan)
         run: make test-abi-smoke

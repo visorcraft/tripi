@@ -31,8 +31,13 @@
 #include "tripi_anima.h"
 #include "tripi_anima_dit.h"
 #include "tripi_anima_npu.h"
+#include "tripi_anima_vae.h"
+#include "tripi_audio.h"
+#include "tripi_bert_enc.h"
 #include "tripi_detect.h"
 #include "tripi_ideogram4.h"
+#include "tripi_kokoro.h"
+#include "tripi_lora_train.h"
 #include "tripi_mm.h"
 #include "tripi_png.h"
 #include "tripi_pixel.h"
@@ -40,11 +45,17 @@
 #include "tripi_json.h"
 #include "tripi_pmu.h"
 #include "tripi_recall_plan.h"
+#include "tripi_rerank.h"
 #include "tripi_scheduler.h"
 #include "tripi_spec_study.h"
 #include "tripi_tokenizer.h"
 #include "tripi_v4.h"
 #include "tripi_version.h"
+#include "tripi_video_gen.h"
+#include "tripi_wan21.h"
+#include "tripi_whisper.h"
+
+#define TRIPI_BENCH_MIN_RUNS 3
 
 #ifndef TRIPI_GIT_REV
 #define TRIPI_GIT_REV "unknown"
@@ -326,6 +337,7 @@ typedef struct {
     const char *rel_mmproj;     /* Non-NULL: multimodal vision benchmark target (mmproj GGUF) */
     float       vis_gpu_frac;   /* Mali-G720 ViT offload fraction (0.0f = CPU-only, e.g. 0.24f) */
     bool        optional_staged;/* Skip quietly without counting toward skipped_targets if unstaged and !filter */
+    const char *bench_note;     /* Optional transparency note (e.g. opt-in comparison track that regresses vs plain) */
 } BenchTarget;
 
 /* Build an exact n_target-token prompt without underflow; measure real tokenization latency on exact text */
@@ -401,21 +413,29 @@ static const BenchTarget TARGETS[] = {
     { "minicpm5-15b-accel-plain",     "accel-plain", "bench_models/minicpm5-15b-a2.5b/MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
       "minicpm5-15b-npu112", NULL, NULL, 8, 2048, 0, 0.0f, 64, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
     { "minicpm5-15b-accel-spec",      "accel-spec",  "bench_models/minicpm5-15b-a2.5b/MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
-      "minicpm5-15b-npu112", NULL, NULL, 8, 2048, 0, 0.0f, 64, false, true,  false, false, 0.0, 0, 0, 128, 0, 0, NULL },
-    /* 5. Qwen3-30B-A3B (CPU plain, CPU+PLD adaptive backoff, CPU+DSpark) */
+      "minicpm5-15b-npu112", NULL, NULL, 8, 2048, 0, 0.0f, 64, false, true,  false, false, 0.0, 0, 0, 128, 0, 0, NULL,
+      NULL, NULL, 0, false, NULL, 0.0f, false,
+      "opt-in comparison track: PLD slightly trails accel-plain on non-repeating diverse_512 (default: accel-plain)" },
+    /* 5. Qwen3-30B-A3B (CPU plain, CPU+DSpark opt-in comparison) */
     { "qwen3-30b-a3b-cpu-plain",      "cpu-plain",   "bench_models/qwen3-30b-a3b/Qwen3-30B-A3B-Q4_K_M.gguf",
       NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
     { "qwen3-30b-a3b-cpu-spec",       "cpu-spec",    "bench_models/qwen3-30b-a3b/Qwen3-30B-A3B-Q4_K_M.gguf",
-      NULL, NULL, "drafters/qwen3-30b-dspark", 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
-    /* 6. Qwen3.5-35B-A3B (CPU plain, CPU+DSpark, NPU plain, NPU+DSpark) */
+      NULL, NULL, "drafters/qwen3-30b-dspark", 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL,
+      NULL, NULL, 0, false, NULL, 0.0f, false,
+      "opt-in comparison track: DSpark regresses vs cpu-plain on diverse_512 (13.17 vs 17.45 tok/s; default: cpu-plain)" },
+    /* 6. Qwen3.5-35B-A3B (CPU plain, CPU+DSpark opt-in, NPU plain, NPU+DSpark opt-in) */
     { "qwen3.5-35b-a3b-cpu-plain",    "cpu-plain",   "bench_models/qwen3.5-35b-a3b/Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf",
       NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
     { "qwen3.5-35b-a3b-cpu-spec",     "cpu-spec",    "bench_models/qwen3.5-35b-a3b/Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf",
-      NULL, NULL, "drafters/qwen35-35b-dspark", 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
+      NULL, NULL, "drafters/qwen35-35b-dspark", 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL,
+      NULL, NULL, 0, false, NULL, 0.0f, false,
+      "opt-in comparison track: DSpark regresses vs cpu-plain on diverse_512 (15.55 vs 17.34 tok/s; default: cpu-plain)" },
     { "qwen3.5-35b-a3b-accel-plain",  "accel-plain", "bench_models/qwen3.5-35b-a3b/Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf",
       "qwen35-35b-a3b-npu", NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
     { "qwen3.5-35b-a3b-accel-spec",   "accel-spec",  "bench_models/qwen3.5-35b-a3b/Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf",
-      "qwen35-35b-a3b-npu", NULL, "drafters/qwen35-35b-dspark", 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
+      "qwen35-35b-a3b-npu", NULL, "drafters/qwen35-35b-dspark", 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL,
+      NULL, NULL, 0, false, NULL, 0.0f, false,
+      "opt-in comparison track: NPU+DSpark regresses vs plain on diverse_512 (14.97 vs 17.05 tok/s; default: cpu-plain/accel-plain)" },
     { "qwen3.5-35b-a3b-gpu-shared-m1", "accel-plain", "bench_models/qwen3.5-35b-a3b/Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf",
       NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL, NULL, NULL, 0, true },
     /* 7. Qwen4-35B-A3B GSQ-RCO-IQ3_XXS (with 64 MiB resident PLE cache + MTP + NPU) */
@@ -426,7 +446,9 @@ static const BenchTarget TARGETS[] = {
     { "qwen4-35b-rco-accel-plain",    "accel-plain", "bench_models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
       "qwen4-gsq-rco-npu", NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 64, 128, 0, 0, NULL },
     { "qwen4-35b-rco-accel-spec",     "accel-spec",  "bench_models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
-      "qwen4-gsq-rco-npu", NULL, NULL, 8, 2048, 1, 0.0f, 0, true,  true,  false, false, 0.0, 0, 64, 128, 0, 0, NULL },
+      "qwen4-gsq-rco-npu", NULL, NULL, 8, 2048, 1, 0.0f, 0, true,  true,  false, false, 0.0, 0, 64, 128, 0, 0, NULL,
+      NULL, NULL, 0, false, NULL, 0.0f, false,
+      "opt-in comparison track: NPU+MTP+PLD regresses on diverse_512 vs cpu-spec (11.61 vs 17.17 tok/s; default: cpu-spec)" },
     { "qwen4-35b-rco-gpu-shared-m1",  "accel-plain", "bench_models/qwen4-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
       NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 64, 128, 0, 0, NULL, NULL, NULL, 0, true },
     /* 8. Qwen4-35B-A3B UD-IQ2_S */
@@ -510,7 +532,9 @@ static const BenchTarget TARGETS[] = {
     { "gpt-oss-120b-stream-plain",    "cpu-plain",   "streaming_models/gpt-oss-120b/gpt-oss-120b-MXFP4.gguf",
       NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, true,  14.0, 2, 0, 64, 0, 0, NULL },
     { "gpt-oss-120b-stream-spec",     "cpu-spec",    "streaming_models/gpt-oss-120b/gpt-oss-120b-MXFP4.gguf",
-      NULL, "streaming_models/gpt-oss-120b/eagle3-gpt-oss-120b-Q8_0.gguf", NULL, 8, 2048, 0, 0.0f, 0, false, false, true, true, 14.0, 2, 0, 64, 0, 0, NULL },
+      NULL, "streaming_models/gpt-oss-120b/eagle3-gpt-oss-120b-Q8_0.gguf", NULL, 8, 2048, 0, 0.0f, 0, false, false, true, true, 14.0, 2, 0, 64, 0, 0, NULL,
+      NULL, NULL, 0, false, NULL, 0.0f, false,
+      "opt-in comparison track: Eagle3 under NVMe streaming regresses vs stream-plain (1.52 vs 4.67 tok/s; default: stream-plain)" },
     /* 14. Qwen3.8-Flash-Next GSQ-RCO-Q2_0 (Tiered NVMe Streaming) */
     { "qwen3.8-flash-stream-plain",   "cpu-plain",   "streaming_models/qwen38-flash-next/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf",
       NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, true,  14.0, 4, 64, 64, 0, 0, NULL },
@@ -573,9 +597,13 @@ static const BenchTarget TARGETS[] = {
     { "zaya1.5-8b-cpu-plain",         "cpu-plain",   "zaya1.5-8b-diffusion/Zaya1.5-8B-Diffusion-Q4_K_M.gguf",
       NULL, NULL, NULL, 8, 2048, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
     { "zaya1.5-8b-accel-plain",       "accel-plain", "zaya1.5-8b-diffusion/Zaya1.5-8B-Diffusion-Q4_K_M.gguf",
-      "zaya1.5-8b-npu-q4m", NULL, NULL, 8, 2048, 0, 0.50f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
+      "zaya1.5-8b-npu-q4m", NULL, NULL, 8, 2048, 0, 0.50f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL,
+      NULL, NULL, 0, false, NULL, 0.0f, false,
+      "opt-in comparison track: NPU+GPU head trails cpu-plain on decode (26.65 vs 28.92 tok/s; default: cpu-plain)" },
     { "zaya1.5-8b-accel-sf",          "accel-spec",  "zaya1.5-8b-diffusion/Zaya1.5-8B-Diffusion-Q4_K_M.gguf",
-      "zaya1.5-8b-npu-q4m", NULL, NULL, 8, 2048, 0, 0.50f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, "zaya1.5-8b-diffusion/draft-heads.safetensors" },
+      "zaya1.5-8b-npu-q4m", NULL, NULL, 8, 2048, 0, 0.50f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, "zaya1.5-8b-diffusion/draft-heads.safetensors",
+      NULL, NULL, 0, false, NULL, 0.0f, false,
+      "opt-in comparison track: single-forward draft heads regress vs cpu-plain (8.00 vs 28.92 tok/s; default: cpu-plain)" },
     /* 21. SmolSwarm-9B (32L GDN 3:1 + Gated Full-Attn, Q8_0 KV, NPU dense-q4t + Mali-G720 GPU head + PLD) */
     { "smolswarm-9b-cpu-plain",       "cpu-plain",   "smolswarm-9b/SmolSwarm-9B-Q4_K_M.gguf",
       NULL, NULL, NULL, 8, 2048, 1, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 128, 0, 0, NULL },
@@ -591,7 +619,9 @@ static const BenchTarget TARGETS[] = {
     { "pixellm-10m-q8",               "cpu-plain",   "pixellm-10m/model.safetensors",
       NULL, NULL, NULL, 8, 768, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 120, 0, 0, NULL },
     { "pixellm-10m-q8-pld",           "cpu-spec",    "pixellm-10m/model.safetensors",
-      NULL, NULL, NULL, 8, 768, 0, 0.0f, 0, false, true,  false, false, 0.0, 0, 0, 120, 0, 0, NULL },
+      NULL, NULL, NULL, 8, 768, 0, 0.0f, 0, false, true,  false, false, 0.0, 0, 0, 120, 0, 0, NULL,
+      NULL, NULL, 0, false, NULL, 0.0f, false,
+      "opt-in comparison track: PLD overhead exceeds benefit on 10M byte-level decode (5787 vs 7408 B/s; default: pixellm-10m-q8)" },
     { "pixellm-10m-q8-batch8",        "cpu-batch8",  "pixellm-10m/model.safetensors",
       NULL, NULL, NULL, 8, 768, 0, 0.0f, 0, false, false, false, false, 0.0, 0, 0, 120, 0, 0, NULL },
     /* 23. Muse-Glimmer-1.5-30B (52L 3:1 SWA+RoPE / Full+NoPE gated attn + sandwich norm + NPU dense-q4t + GPU head + DFlash2) */
@@ -662,14 +692,53 @@ static const BenchTarget TARGETS[] = {
       .rel_mmproj = "bonsai-2-vision/Ternary-Bonsai-2-9B-mmproj-Q8_0.gguf",
       .n_threads = 8, .tmax = 4096, .kv_type = 0, .use_mtp = true,  .n_decode = 128, .vis_gpu_frac = 0.24f,
       .optional_staged = true },
-    /* 30. Ideogram 4 NF4 (9.3B Single-Stream DiT + streaming Qwen3-VL-8B NF4 + FLUX.2 32-ch KL VAE) */
+    /* 30. Ideogram 4 NF4 (9.3B Single-Stream DiT + streaming Qwen3-VL-8B NF4 + FLUX.2 32-ch KL VAE; real 4-step measured, zero extrapolation) */
     { .id = "ideogram-4-nf4-cpu",            .config_class = "cpu-nf4",
       .rel_gguf = "ideogram-4-nf4",
-      .n_threads = 8, .tmax = 256, .kv_type = 0, .n_decode = 1 },
+      .n_threads = 8, .tmax = 256, .kv_type = 0, .n_decode = 4 },
     /* 31. DeepSeek / Kimi MLA (optional staged target, runs when staged or requested via --filter) */
     { .id = "deepseek-mla-cpu-plain",        .config_class = "cpu-plain",
       .rel_gguf = "deepseek-mla/DeepSeek-MLA-Q4_K_M.gguf",
       .n_threads = 8, .tmax = 4096, .kv_type = 0, .n_decode = 128,
+      .optional_staged = true },
+    /* 32. Phase 5E-Audio: Whisper Small (80-mel ASR RTF) & Whisper Large-v3-Turbo (128-mel ASR RTF) */
+    { .id = "whisper-small",                 .config_class = "cpu-asr",
+      .rel_gguf = "whisper-small",
+      .n_threads = 8, .tmax = 0, .kv_type = 0, .n_decode = 0,
+      .optional_staged = true },
+    { .id = "whisper-large-v3-turbo",        .config_class = "cpu-asr",
+      .rel_gguf = "whisper-large-v3-turbo",
+      .n_threads = 8, .tmax = 0, .kv_type = 0, .n_decode = 0,
+      .optional_staged = true },
+    /* 33. Phase 5E-Audio: Kokoro-82M (24 kHz Pure-C TTS RTF) */
+    { .id = "kokoro-82m",                    .config_class = "cpu-tts",
+      .rel_gguf = "kokoro-82m",
+      .n_threads = 8, .tmax = 0, .kv_type = 0, .n_decode = 0,
+      .optional_staged = true },
+    /* 34. Phase 5E-Video: Wan 2.1 1.3B T2V (short clip timing & per-stage peak RSS) */
+    { .id = "wan21-1.3b-t2v",                .config_class = "cpu-t2v",
+      .rel_gguf = "wan2.1-t2v-1.3b",
+      .n_threads = 8, .tmax = 0, .kv_type = 0, .n_decode = 4,
+      .optional_staged = true },
+    /* 35. Phase 5C: Anima-Gem-2.9B Masked Img2Img Edit (VAE encode + masked DiT denoise + VAE decode) */
+    { .id = "anima-edit",                    .config_class = "cpu-imgedit",
+      .rel_gguf = "anima-gem-2.9b",
+      .n_threads = 8, .tmax = 512, .kv_type = 0, .n_decode = 4,
+      .optional_staged = true },
+    /* 36. Phase 4B: BGE-Small-EN-v1.5 NEON Bidirectional BERT Embeddings */
+    { .id = "bge-small-embed",               .config_class = "cpu-embed",
+      .rel_gguf = "bge-small-en-v1.5-f32.gguf",
+      .n_threads = 8, .tmax = 512, .kv_type = 0, .n_decode = 0,
+      .optional_staged = true },
+    /* 37. Phase 4B: MS-MARCO MiniLM-L-6-v2 Cross-Encoder Reranking */
+    { .id = "minilm-rerank",                 .config_class = "cpu-rerank",
+      .rel_gguf = "ms-marco-MiniLM-L-6-v2-f32.gguf",
+      .n_threads = 8, .tmax = 512, .kv_type = 0, .n_decode = 0,
+      .optional_staged = true },
+    /* 38. Phase 5D: ERNIE-4.5-0.3B Offline Frozen-Backbone LoRA Training Step */
+    { .id = "ernie-0.3b-lora-train",         .config_class = "cpu-lora-train",
+      .rel_gguf = "bench_models/ernie-4.5-0.3b/ERNIE-4.5-0.3B-PT-Q8_0.gguf",
+      .n_threads = 6, .tmax = 64, .kv_type = 0, .n_decode = 0,
       .optional_staged = true },
 };
 #pragma GCC diagnostic pop
@@ -1200,18 +1269,33 @@ static int run_anima_target_json(const BenchTarget *bt, const char *root, int ru
     }
     double load_ms = (mono_sec() - t_ld0) * 1e3;
 
-    double step512[16], step896[16];
-    int n_runs = (runs > 16) ? 16 : runs;
+    double step512[16], step896[16], vae512_arr[16], vae896_arr[16];
+    int n_runs = (runs < TRIPI_BENCH_MIN_RUNS) ? TRIPI_BENCH_MIN_RUNS : ((runs > 16) ? 16 : runs);
     uint64_t npu_jobs_step = 0, npu_fb_step = 0, gpu_disp_step = 0;
     uint64_t w_bytes = 0, wbuf_bytes = 0;
     float *lat512 = (float *)calloc(16u * 64u * 64u, sizeof(float));
     float *lat896 = (float *)calloc(16u * 144u * 112u, sizeof(float));
     if (!lat512 || !lat896) { free(lat512); free(lat896); free(cond); tripi_anima_dit_free(dit); return -1; }
 
+    /* Untimed warmup passes for 512x512 and 896x1152 before timed median collection */
+    {
+        TriPiAnimaDitParams dp;
+        memset(&dp, 0, sizeof(dp));
+        dp.width = 512; dp.height = 512; dp.steps = 1; dp.cfg_scale = 4.5f; dp.shift = 3.0f; dp.seed = 41; dp.init_noise = 1;
+        TriPiAnimaDitStats dst;
+        if (tripi_anima_dit_denoise_ex(dit, &dp, cond, NULL, TRIPI_ANIMA_TEXT_SEQ_LEN, lat512, &dst) != 0) {
+            free(lat512); free(lat896); free(cond); tripi_anima_dit_free(dit); return -1;
+        }
+        dp.width = 896; dp.height = 1152;
+        if (tripi_anima_dit_denoise_ex(dit, &dp, cond, NULL, TRIPI_ANIMA_TEXT_SEQ_LEN, lat896, &dst) != 0) {
+            free(lat512); free(lat896); free(cond); tripi_anima_dit_free(dit); return -1;
+        }
+    }
+
     for (int r = 0; r < n_runs; r++) {
         TriPiAnimaDitParams dp;
         memset(&dp, 0, sizeof(dp));
-        dp.width = 512; dp.height = 512; dp.steps = 1; dp.cfg_scale = 4.5f; dp.shift = 3.0f; dp.seed = 42; dp.init_noise = 1;
+        dp.width = 512; dp.height = 512; dp.steps = 1; dp.cfg_scale = 4.5f; dp.shift = 3.0f; dp.seed = 42u + (uint64_t)r; dp.init_noise = 1;
         TriPiAnimaDitStats dst;
         if (tripi_anima_dit_denoise_ex(dit, &dp, cond, NULL, TRIPI_ANIMA_TEXT_SEQ_LEN, lat512, &dst) != 0) {
             free(lat512); free(lat896); free(cond); tripi_anima_dit_free(dit); return -1;
@@ -1225,18 +1309,17 @@ static int run_anima_target_json(const BenchTarget *bt, const char *root, int ru
         fprintf(stderr, "  [%s] 512x512 run %d/%d: %.1f ms (gemm=%.1f sa=%.1f ca=%.1f)\n",
                 bt->id, r + 1, n_runs, dst.step_avg_ms, dst.gemm_ms, dst.self_attn_ms, dst.cross_attn_ms);
     }
-    /* 1 timed 896x1152 run (M=4032) alongside n_runs 512x512 runs */
-    {
+    for (int r = 0; r < n_runs; r++) {
         TriPiAnimaDitParams dp;
         memset(&dp, 0, sizeof(dp));
-        dp.width = 896; dp.height = 1152; dp.steps = 1; dp.cfg_scale = 4.5f; dp.shift = 3.0f; dp.seed = 42; dp.init_noise = 1;
+        dp.width = 896; dp.height = 1152; dp.steps = 1; dp.cfg_scale = 4.5f; dp.shift = 3.0f; dp.seed = 42u + (uint64_t)r; dp.init_noise = 1;
         TriPiAnimaDitStats dst;
         if (tripi_anima_dit_denoise_ex(dit, &dp, cond, NULL, TRIPI_ANIMA_TEXT_SEQ_LEN, lat896, &dst) != 0) {
             free(lat512); free(lat896); free(cond); tripi_anima_dit_free(dit); return -1;
         }
-        step896[0] = dst.step_avg_ms;
-        fprintf(stderr, "  [%s] 896x1152 run 1/1: %.1f ms (gemm=%.1f sa=%.1f ca=%.1f)\n",
-                bt->id, dst.step_avg_ms, dst.gemm_ms, dst.self_attn_ms, dst.cross_attn_ms);
+        step896[r] = dst.step_avg_ms;
+        fprintf(stderr, "  [%s] 896x1152 run %d/%d: %.1f ms (gemm=%.1f sa=%.1f ca=%.1f)\n",
+                bt->id, r + 1, n_runs, dst.step_avg_ms, dst.gemm_ms, dst.self_attn_ms, dst.cross_attn_ms);
     }
     tripi_anima_dit_free(dit);
     free(cond);
@@ -1245,12 +1328,28 @@ static int run_anima_target_json(const BenchTarget *bt, const char *root, int ru
     double vae512_ms = 0.0, vae896_ms = 0.0;
     if (vae) {
         uint8_t *rgb512 = (uint8_t *)malloc(512u * 512u * 3u);
+        uint8_t *rgb896 = (uint8_t *)malloc(896u * 1152u * 3u);
         if (rgb512) {
-            double tv0 = mono_sec();
+            /* Warmup + n_runs real 512x512 VAE decode */
             (void)tripi_anima_vae_decode(vae, lat512, 64, 64, true, false, NULL, rgb512, err, sizeof(err));
-            vae512_ms = (mono_sec() - tv0) * 1e3;
-            vae896_ms = vae512_ms * ((896.0 * 1152.0) / (512.0 * 512.0));
+            for (int r = 0; r < n_runs; r++) {
+                double tv0 = mono_sec();
+                (void)tripi_anima_vae_decode(vae, lat512, 64, 64, true, false, NULL, rgb512, err, sizeof(err));
+                vae512_arr[r] = (mono_sec() - tv0) * 1e3;
+            }
+            vae512_ms = median_dbl(vae512_arr, n_runs);
             free(rgb512);
+        }
+        if (rgb896) {
+            /* Warmup + n_runs real 896x1152 VAE decode (no pixel-ratio extrapolation) */
+            (void)tripi_anima_vae_decode(vae, lat896, 144, 112, true, true, NULL, rgb896, err, sizeof(err));
+            for (int r = 0; r < n_runs; r++) {
+                double tv0 = mono_sec();
+                (void)tripi_anima_vae_decode(vae, lat896, 144, 112, true, true, NULL, rgb896, err, sizeof(err));
+                vae896_arr[r] = (mono_sec() - tv0) * 1e3;
+            }
+            vae896_ms = median_dbl(vae896_arr, n_runs);
+            free(rgb896);
         }
         tripi_anima_vae_free(vae);
     }
@@ -1258,7 +1357,7 @@ static int run_anima_target_json(const BenchTarget *bt, const char *root, int ru
     free(lat896);
 
     double med512 = median_dbl(step512, n_runs);
-    double med896 = step896[0];
+    double med896 = median_dbl(step896, n_runs);
     double img512_28s = (text_ms + med512 * 28.0 + vae512_ms) / 1e3;
     double img896_28s = (text_ms + med896 * 28.0 + vae896_ms) / 1e3;
 
@@ -1271,18 +1370,19 @@ static int run_anima_target_json(const BenchTarget *bt, const char *root, int ru
     struct stat st_f;
     uint64_t ckpt_bytes = (stat(ckpt_path, &st_f) == 0) ? (uint64_t)st_f.st_size : 0;
 
-    fprintf(stderr, "[bench] OK   %-28s 512x512=%.1f ms/step (28s=%.1fs) | 896x1152=%.1f ms/step (28s=%.1fs) | vae=%.1f/%.1f ms | npu=%llu(fb=%llu) gpu=%llu\n",
-            bt->id, med512, img512_28s, med896, img896_28s, vae512_ms, vae896_ms,
+    fprintf(stderr, "[bench] OK   %-28s runs=%d (warmup=1) | 512x512=%.1f ms/step | 896x1152=%.1f ms/step | vae_med=%.1f/%.1f ms | npu=%llu(fb=%llu) gpu=%llu\n",
+            bt->id, n_runs, med512, med896, vae512_ms, vae896_ms,
             (unsigned long long)(npu_jobs_step * 28u), (unsigned long long)npu_fb_step,
             (unsigned long long)(gpu_disp_step * 28u));
 
     tripi_jb_printf(jb,
         "{\"id\":\"%s\",\"config_class\":\"%s\",\"arch\":\"cosmos-dit\","
         "\"model_rel_path\":\"%s\",\"model_size_bytes\":%llu,"
-        "\"npu_rel_path\":%s%s%s,\"runs\":%d,\"batch\":1,\"threads\":%d,"
+        "\"npu_rel_path\":%s%s%s,\"warmup_runs\":1,\"runs\":%d,\"batch\":1,\"threads\":%d,"
         "\"load_ms\":%.2f,\"text_encode_ms\":%.2f,"
         "\"step_512_med_ms\":%.2f,\"img_512_28step_s\":%.2f,\"vae_512_ms\":%.2f,"
         "\"step_896x1152_med_ms\":%.2f,\"img_896x1152_28step_s\":%.2f,\"vae_896x1152_ms\":%.2f,"
+        "\"vae_896_extrapolated\":false,"
         "\"npu_jobs_per_step\":%llu,\"npu_jobs_28step\":%llu,\"npu_fallbacks\":%llu,"
         "\"gpu_attn_dispatches_per_step\":%llu,\"gpu_attn_dispatches_28step\":%llu,"
         "\"has_npu\":%s,\"has_gpu_attn\":%s,"
@@ -1390,7 +1490,7 @@ static int run_detect_target_json(const BenchTarget *bt, const char *root, int r
         return -1;
     }
 
-    int n_runs = (runs < 1) ? 1 : ((runs > 64) ? 64 : runs);
+    int n_runs = (runs < TRIPI_BENCH_MIN_RUNS) ? TRIPI_BENCH_MIN_RUNS : ((runs > 64) ? 64 : runs);
     double pp512_arr[64], pp1536_arr[64], h512_arr[64], h1536_arr[64], tot512_arr[64], tot1536_arr[64];
     for (int r = 0; r < n_runs; r++) {
         if (tripi_detect_score_text(eng, det, txt511, len511, bt->config_class, &res512, derr, sizeof(derr)) != 0 ||
@@ -1488,7 +1588,6 @@ static uint64_t dir_tree_bytes(const char *dir_path) {
 }
 
 static int run_ideogram4_target_json(const BenchTarget *bt, const char *root, int runs, TriPiJsonBuf *jb) {
-    (void)runs;
     char model_dir[1024];
     snprintf(model_dir, sizeof(model_dir), "%s/%s", root, bt->rel_gguf);
     if (!tripi_i4_is_model_dir(model_dir)) {
@@ -1496,39 +1595,77 @@ static int run_ideogram4_target_json(const BenchTarget *bt, const char *root, in
         return 2;
     }
 
-    TriPiIdeogram4GenConfig gcfg;
-    tripi_i4_gen_config_preset(&gcfg, TRIPI_I4_PRESET_DEFAULT_20);
-    gcfg.width     = 256;
-    gcfg.height    = 256;
-    gcfg.num_steps = (bt->n_decode > 0) ? bt->n_decode : 1;
-    gcfg.seed      = 42;
-    gcfg.n_threads = bt->n_threads;
-
+    int n_runs = (runs < TRIPI_BENCH_MIN_RUNS) ? TRIPI_BENCH_MIN_RUNS : ((runs > 16) ? 16 : runs);
+    int real_steps = (bt->n_decode >= 4) ? bt->n_decode : 4;
     const char *prompt =
         "A warm sunlit wooden workshop with brass tools and a glowing glass lantern, photorealistic editorial photography";
-    uint8_t *png_buf = NULL;
-    size_t png_len = 0;
-    TriPiIdeogram4Stats i4st;
-    memset(&i4st, 0, sizeof(i4st));
-    char err[256] = {0};
 
-    double t0 = mono_sec();
-    int rc = tripi_i4_generate_png(model_dir, prompt, &gcfg, &png_buf, &png_len, &i4st, err, sizeof(err));
-    double wall_ms = (mono_sec() - t0) * 1e3;
-    if (rc != 0 || !png_buf || png_len <= 8u) {
-        fprintf(stderr, "[bench] ERR  %-28s Ideogram 4 failed: %s\n", bt->id, err[0] ? err : "invalid PNG");
-        free(png_buf);
-        return -1;
+    /* Untimed warmup pass (1 real step) before timed multi-step runs */
+    {
+        TriPiIdeogram4GenConfig wcfg;
+        tripi_i4_gen_config_preset(&wcfg, TRIPI_I4_PRESET_DEFAULT_20);
+        wcfg.width     = 256;
+        wcfg.height    = 256;
+        wcfg.num_steps = 1;
+        wcfg.seed      = 41;
+        wcfg.n_threads = bt->n_threads;
+        uint8_t *wpng = NULL;
+        size_t wlen = 0u;
+        TriPiIdeogram4Stats wst;
+        memset(&wst, 0, sizeof(wst));
+        char werr[256] = {0};
+        int wrc = tripi_i4_generate_png(model_dir, prompt, &wcfg, &wpng, &wlen, &wst, werr, sizeof(werr));
+        free(wpng);
+        if (wrc != 0 || wlen <= 8u) {
+            fprintf(stderr, "[bench] ERR  %-28s Ideogram 4 warmup failed: %s\n",
+                    bt->id, werr[0] ? werr : "invalid PNG");
+            return -1;
+        }
     }
-    free(png_buf);
 
-    double text_and_load_ms = (wall_ms > i4st.total_ms) ? (wall_ms - i4st.total_ms) : 0.0;
-    double step_ms          = i4st.dit_step_avg_ms;
-    double vae_ms           = i4st.vae_decode_ms;
-    double png_ms           = i4st.png_encode_ms;
-    double img_4s           = (text_and_load_ms + step_ms * 4.0  + vae_ms + png_ms) / 1e3;
-    double img_12s          = (text_and_load_ms + step_ms * 12.0 + vae_ms + png_ms) / 1e3;
-    double img_20s          = (text_and_load_ms + step_ms * 20.0 + vae_ms + png_ms) / 1e3;
+    double text_load_arr[16], step_arr[16], vae_arr[16], png_arr[16], wall_arr[16];
+    size_t last_png_len = 0u;
+    TriPiIdeogram4Stats last_i4st;
+    memset(&last_i4st, 0, sizeof(last_i4st));
+
+    for (int r = 0; r < n_runs; r++) {
+        TriPiIdeogram4GenConfig gcfg;
+        tripi_i4_gen_config_preset(&gcfg, TRIPI_I4_PRESET_DEFAULT_20);
+        gcfg.width     = 256;
+        gcfg.height    = 256;
+        gcfg.num_steps = real_steps;
+        gcfg.seed      = 42u + (uint64_t)r;
+        gcfg.n_threads = bt->n_threads;
+
+        uint8_t *png_buf = NULL;
+        size_t png_len = 0u;
+        TriPiIdeogram4Stats i4st;
+        memset(&i4st, 0, sizeof(i4st));
+        char err[256] = {0};
+
+        double t0 = mono_sec();
+        int rc = tripi_i4_generate_png(model_dir, prompt, &gcfg, &png_buf, &png_len, &i4st, err, sizeof(err));
+        double wall_ms = (mono_sec() - t0) * 1e3;
+        free(png_buf);
+        if (rc != 0 || png_len <= 8u) {
+            fprintf(stderr, "[bench] ERR  %-28s Ideogram 4 run %d/%d failed: %s\n",
+                    bt->id, r + 1, n_runs, err[0] ? err : "invalid PNG");
+            return -1;
+        }
+        text_load_arr[r] = (wall_ms > i4st.total_ms) ? (wall_ms - i4st.total_ms) : 0.0;
+        step_arr[r]      = i4st.dit_step_avg_ms;
+        vae_arr[r]       = i4st.vae_decode_ms;
+        png_arr[r]       = i4st.png_encode_ms;
+        wall_arr[r]      = wall_ms;
+        last_png_len     = png_len;
+        last_i4st        = i4st;
+    }
+
+    double med_tl   = median_dbl(text_load_arr, n_runs);
+    double med_step = median_dbl(step_arr, n_runs);
+    double med_vae  = median_dbl(vae_arr, n_runs);
+    double med_png  = median_dbl(png_arr, n_runs);
+    double med_wall = median_dbl(wall_arr, n_runs);
 
     uint64_t model_bytes = dir_tree_bytes(model_dir);
     double rss_mib = 0.0, hwm_mib = 0.0;
@@ -1538,26 +1675,27 @@ static int run_ideogram4_target_json(const BenchTarget *bt, const char *root, in
     sample_board_telemetry(&cpu0_mhz, &gpu_mhz, &temp_c);
 
     fprintf(stderr,
-            "[bench] OK   %-28s 256x256 step=%.1f ms (4s=%.1fs 12s=%.1fs) | vae=%.1f ms | txt+ld=%.1f ms | png=%zu B | hwm=%.0fMiB\n",
-            bt->id, step_ms, img_4s, img_12s, vae_ms, text_and_load_ms, png_len, hwm_mib);
+            "[bench] OK   %-28s 256x256 runs=%d (warmup=1) steps=%d (real, no extrap) | wall_med=%.2fs (step_med=%.1fms vae_med=%.1fms) | png=%zu B | hwm=%.0fMiB\n",
+            bt->id, n_runs, last_i4st.steps_executed, med_wall / 1e3, med_step, med_vae, last_png_len, hwm_mib);
 
     tripi_jb_printf(jb,
         "{\"id\":\"%s\",\"config_class\":\"%s\",\"arch\":\"ideogram4\","
         "\"model_rel_path\":\"%s\",\"model_size_bytes\":%llu,"
-        "\"runs\":1,\"batch\":1,\"threads\":%d,"
-        "\"width\":%d,\"height\":%d,\"steps_measured\":%d,\"teacache_skipped\":%d,"
-        "\"png_bytes\":%zu,\"text_and_load_ms\":%.2f,"
-        "\"dit_step_256_ms\":%.2f,\"vae_256_ms\":%.2f,\"png_encode_ms\":%.2f,\"wall_ms\":%.2f,"
-        "\"img_256_4step_s\":%.2f,\"img_256_12step_s\":%.2f,\"img_256_20step_s\":%.2f,"
+        "\"warmup_runs\":1,\"runs\":%d,\"batch\":1,\"threads\":%d,"
+        "\"width\":256,\"height\":256,\"steps_requested\":%d,\"steps_measured\":%d,\"teacache_skipped\":%d,"
+        "\"extrapolated\":false,"
+        "\"png_bytes\":%zu,\"text_and_load_med_ms\":%.2f,"
+        "\"dit_step_256_med_ms\":%.2f,\"vae_256_med_ms\":%.2f,\"png_encode_med_ms\":%.2f,"
+        "\"wall_med_ms\":%.2f,\"wall_med_s\":%.2f,"
         "\"weight_mib\":%.1f,\"rss_mib\":%.1f,\"hwm_mib\":%.1f,"
         "\"cpu0_mhz\":%d,\"gpu_mhz\":%d,\"soc_temp_c\":%.1f}",
         bt->id, bt->config_class, bt->rel_gguf, (unsigned long long)model_bytes,
-        bt->n_threads,
-        gcfg.width, gcfg.height, i4st.steps_executed, i4st.teacache_skipped_steps,
-        png_len, text_and_load_ms,
-        step_ms, vae_ms, png_ms, wall_ms,
-        img_4s, img_12s, img_20s,
-        (double)i4st.weight_bytes / (1024.0 * 1024.0), rss_mib, hwm_mib,
+        n_runs, bt->n_threads,
+        real_steps, last_i4st.steps_executed, last_i4st.teacache_skipped_steps,
+        last_png_len, med_tl,
+        med_step, med_vae, med_png,
+        med_wall, med_wall / 1e3,
+        (double)last_i4st.weight_bytes / (1024.0 * 1024.0), rss_mib, hwm_mib,
         cpu0_mhz, gpu_mhz, temp_c);
     return 0;
 }
@@ -1695,7 +1833,7 @@ static int run_vision_target_json(const BenchTarget *bt, const char *root, int r
         return -1;
     }
 
-    int n_runs = (runs < 1) ? 1 : ((runs > 16) ? 16 : runs);
+    int n_runs = (runs < TRIPI_BENCH_MIN_RUNS) ? TRIPI_BENCH_MIN_RUNS : ((runs > 16) ? 16 : runs);
     double enc_arr[16], prep_arr[16], pp_arr[16], ttft_arr[16];
     double dec_arr[16], tau_arr[16], itl50_arr[16], pass50_arr[16], e2e_arr[16], gen_arr[16];
     double sum_enc = 0.0, best_enc = 1e18;
@@ -1705,9 +1843,11 @@ static int run_vision_target_json(const BenchTarget *bt, const char *root, int r
     int min_gen_toks = 0, max_gen_toks = 0, early_stop_runs = 0;
     char last_finish[32] = "unknown";
 
-    for (int r = 0; r < n_runs; r++) {
+    /* r == -1 is an untimed warmup pass (ViT + splice + prefill/decode) before timed runs 0..n_runs-1 */
+    for (int r = -1; r < n_runs; r++) {
+        int img_seed = (r < 0) ? 99 : r;
         size_t ppm_len = 0;
-        uint8_t *ppm = build_shapes_ppm_384(r, &ppm_len);
+        uint8_t *ppm = build_shapes_ppm_384(img_seed, &ppm_len);
         if (!ppm) { tripi_mm_close(mm); tripi_engine_destroy(eng); return -1; }
         size_t b64_len = 0;
         char *b64 = tripi_base64_encode(ppm, ppm_len, &b64_len);
@@ -1773,6 +1913,11 @@ static int run_vision_target_json(const BenchTarget *bt, const char *root, int r
             tripi_mm_close(mm);
             tripi_engine_destroy(eng);
             return -1;
+        }
+
+        if (r < 0) {
+            tripi_mm_prepared_free(&mprep);
+            continue;
         }
 
         enc_arr[r]    = mprep.encode_ms;
@@ -1851,7 +1996,7 @@ static int run_vision_target_json(const BenchTarget *bt, const char *root, int r
         tripi_jb_cstr(jb, drafter_fhash);
     }
     tripi_jb_printf(jb,
-        ",\"mmproj_size_bytes\":%llu,\"runs\":%d,\"batch\":1,\"kv_type\":%d,\"threads\":%d"
+        ",\"mmproj_size_bytes\":%llu,\"warmup_runs\":1,\"runs\":%d,\"batch\":1,\"kv_type\":%d,\"threads\":%d"
         ",\"load_ms\":%.2f,\"mmproj_open_ms\":%.2f"
         ",\"vis_w\":384,\"vis_h\":384,\"vis_tokens\":%d,\"prompt_tokens\":%d"
         ",\"vis_encode_med_ms\":%.2f,\"vis_encode_avg_ms\":%.2f,\"vis_encode_best_ms\":%.2f,\"vis_prep_med_ms\":%.2f"
@@ -1890,8 +2035,1014 @@ static int run_vision_target_json(const BenchTarget *bt, const char *root, int r
     return 0;
 }
 
+/* ============================================================================
+ * Phase 5 & Phase 4B Workload Benchmark Runners (Warmup + runs >= 3 + Medians)
+ * ============================================================================ */
+
+static bool resolve_bench_candidate_path(const char *root, const char *rel_primary,
+                                         const char *const *extra_rels, size_t n_extra,
+                                         char *out, size_t out_cap) {
+    char cand[1024];
+    if (rel_primary && rel_primary[0]) {
+        snprintf(cand, sizeof(cand), "%s/%s", root, rel_primary);
+        if (path_exists(cand)) { snprintf(out, out_cap, "%s", cand); return true; }
+    }
+    for (size_t i = 0u; i < n_extra; i++) {
+        if (!extra_rels[i] || !extra_rels[i][0]) continue;
+        snprintf(cand, sizeof(cand), "%s/%s", root, extra_rels[i]);
+        if (path_exists(cand)) { snprintf(out, out_cap, "%s", cand); return true; }
+    }
+    return false;
+}
+
+static bool resolve_optional_staged_target(const BenchTarget *bt, const char *root,
+                                           char *out_path, size_t out_cap) {
+    if (strcmp(bt->id, "whisper-small") == 0) {
+        static const char *const ALTS[] = { "bench_models/whisper-small", "audio/whisper-small", "whisper/whisper-small" };
+        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, 3u, out_path, out_cap);
+    }
+    if (strcmp(bt->id, "whisper-large-v3-turbo") == 0) {
+        static const char *const ALTS[] = { "bench_models/whisper-large-v3-turbo", "audio/whisper-large-v3-turbo", "whisper/whisper-large-v3-turbo" };
+        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, 3u, out_path, out_cap);
+    }
+    if (strcmp(bt->id, "kokoro-82m") == 0) {
+        static const char *const ALTS[] = { "bench_models/kokoro-82m", "audio/kokoro-82m", "tts/kokoro-82m" };
+        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, 3u, out_path, out_cap);
+    }
+    if (strcmp(bt->id, "wan21-1.3b-t2v") == 0) {
+        static const char *const ALTS[] = { "bench_models/wan2.1-t2v-1.3b", "video/wan2.1-t2v-1.3b", "Wan2.1-T2V-1.3B-Diffusers" };
+        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, 3u, out_path, out_cap);
+    }
+    if (strcmp(bt->id, "bge-small-embed") == 0) {
+        static const char *const ALTS[] = {
+            "bench_models/bge-small-en-v1.5-f32.gguf",
+            "bench_models/bge-small-en-v1.5/bge-small-en-v1.5-f32.gguf",
+            "bge-small-en-v1.5/bge-small-en-v1.5-f32.gguf",
+            "embeddings/bge-small-en-v1.5-f32.gguf"
+        };
+        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, 4u, out_path, out_cap);
+    }
+    if (strcmp(bt->id, "minilm-rerank") == 0) {
+        static const char *const ALTS[] = {
+            "bench_models/ms-marco-MiniLM-L-6-v2-f32.gguf",
+            "bench_models/ms-marco-MiniLM-L-6-v2/ms-marco-MiniLM-L-6-v2-f32.gguf",
+            "ms-marco-MiniLM-L-6-v2/ms-marco-MiniLM-L-6-v2-f32.gguf",
+            "rerank/ms-marco-MiniLM-L-6-v2-f32.gguf"
+        };
+        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, 4u, out_path, out_cap);
+    }
+    snprintf(out_path, out_cap, "%s/%s", root, bt->rel_gguf);
+    return path_exists(out_path);
+}
+
+static int run_whisper_target_json(const BenchTarget *bt, const char *root, int runs, TriPiJsonBuf *jb) {
+    char model_path[1024];
+    if (!resolve_optional_staged_target(bt, root, model_path, sizeof(model_path))) {
+        fprintf(stderr, "[bench] SKIP %-28s (Whisper checkpoint not found)\n", bt->id);
+        return 2;
+    }
+
+    TriPiWhisperLoadOptions lopts;
+    tripi_whisper_load_options_default(&lopts);
+    lopts.n_threads = bt->n_threads;
+    lopts.model_id  = bt->id;
+
+    char err[256] = {0};
+    double t_ld0 = mono_sec();
+    TriPiWhisper *w = NULL;
+    if (tripi_whisper_load(model_path, &lopts, &w, err, sizeof(err)) != TRIPI_AUDIO_OK || !w) {
+        fprintf(stderr, "[bench] ERR  %-28s tripi_whisper_load failed: %s\n", bt->id, err);
+        return -1;
+    }
+    double load_ms = (mono_sec() - t_ld0) * 1e3;
+    const TriPiWhisperConfig *wcfg = tripi_whisper_config(w);
+
+    /* Deterministic 5.0 s 16 kHz voiced multi-harmonic synthetic audio clip */
+    const uint32_t sr = 16000u;
+    const double audio_dur_s = 5.0;
+    const size_t n_samples = (size_t)(sr * 5u);
+    float *pcm = (float *)malloc(n_samples * sizeof(float));
+    if (!pcm) { tripi_whisper_free(w); return -1; }
+    for (size_t i = 0u; i < n_samples; i++) {
+        double t = (double)i / (double)sr;
+        double env = 0.5 + 0.5 * sin(2.0 * 3.14159265358979323846 * 3.2 * t);
+        double sig = 0.35 * sin(2.0 * 3.14159265358979323846 * 165.0 * t)
+                   + 0.22 * sin(2.0 * 3.14159265358979323846 * 495.0 * t)
+                   + 0.14 * sin(2.0 * 3.14159265358979323846 * 1120.0 * t);
+        pcm[i] = (float)(env * sig);
+    }
+
+    TriPiWhisperDecodeOptions dopts;
+    tripi_whisper_decode_options_default(&dopts);
+    snprintf(dopts.language, sizeof(dopts.language), "en");
+    dopts.temperatures[0] = 0.0f;
+    dopts.n_temperatures  = 1u;
+
+    /* Warmup */
+    {
+        TriPiAsrResult wres;
+        memset(&wres, 0, sizeof(wres));
+        TriPiAudioError wrc = tripi_whisper_transcribe_pcm(w, pcm, n_samples, sr, &dopts, NULL, &wres, err, sizeof(err));
+        tripi_audio_asr_result_free(&wres);
+        if (wrc != TRIPI_AUDIO_OK) {
+            fprintf(stderr, "[bench] ERR  %-28s warmup transcribe failed: %s\n", bt->id, err);
+            free(pcm); tripi_whisper_free(w); return -1;
+        }
+    }
+
+    int n_runs = (runs < TRIPI_BENCH_MIN_RUNS) ? TRIPI_BENCH_MIN_RUNS : ((runs > 16) ? 16 : runs);
+    double ms_arr[16], rtf_arr[16];
+    for (int r = 0; r < n_runs; r++) {
+        TriPiAsrResult res;
+        memset(&res, 0, sizeof(res));
+        double t0 = mono_sec();
+        TriPiAudioError rc = tripi_whisper_transcribe_pcm(w, pcm, n_samples, sr, &dopts, NULL, &res, err, sizeof(err));
+        double dt_s = mono_sec() - t0;
+        tripi_audio_asr_result_free(&res);
+        if (rc != TRIPI_AUDIO_OK) {
+            fprintf(stderr, "[bench] ERR  %-28s run %d/%d failed: %s\n", bt->id, r + 1, n_runs, err);
+            free(pcm); tripi_whisper_free(w); return -1;
+        }
+        ms_arr[r]  = dt_s * 1e3;
+        rtf_arr[r] = dt_s / audio_dur_s;
+    }
+
+    double med_ms  = median_dbl(ms_arr, n_runs);
+    double med_rtf = median_dbl(rtf_arr, n_runs);
+    double x_rt    = (med_rtf > 1e-9) ? (1.0 / med_rtf) : 0.0;
+    uint64_t model_bytes = dir_tree_bytes(model_path);
+    if (model_bytes == 0u) {
+        struct stat st;
+        if (stat(model_path, &st) == 0) model_bytes = (uint64_t)st.st_size;
+    }
+    double rss_mib = 0.0, hwm_mib = 0.0, temp_c = 0.0;
+    int cpu0_mhz = 0, gpu_mhz = 0;
+    tripi_proc_mem_mib(&rss_mib, &hwm_mib);
+    sample_board_telemetry(&cpu0_mhz, &gpu_mhz, &temp_c);
+
+    fprintf(stderr, "[bench] OK   %-28s runs=%d (warmup=1) n_mels=%u | %.1fs audio -> med=%.1fms (RTF=%.3f, %.2fx RT) | rss=%.0fMiB hwm=%.0fMiB\n",
+            bt->id, n_runs, wcfg ? wcfg->n_mels : 0u, audio_dur_s, med_ms, med_rtf, x_rt, rss_mib, hwm_mib);
+
+    tripi_jb_printf(jb,
+        "{\"id\":\"%s\",\"config_class\":\"%s\",\"arch\":\"whisper\","
+        "\"model_rel_path\":\"%s\",\"model_size_bytes\":%llu,"
+        "\"warmup_runs\":1,\"runs\":%d,\"batch\":1,\"threads\":%d,"
+        "\"n_mels\":%u,\"d_model\":%u,\"n_enc_layers\":%u,\"n_dec_layers\":%u,"
+        "\"load_ms\":%.2f,\"audio_dur_s\":%.2f,\"transcribe_med_ms\":%.2f,"
+        "\"rtf_med\":%.4f,\"x_realtime_med\":%.2f,"
+        "\"rss_mib\":%.1f,\"hwm_mib\":%.1f,\"cpu0_mhz\":%d,\"gpu_mhz\":%d,\"soc_temp_c\":%.1f}",
+        bt->id, bt->config_class, bt->rel_gguf, (unsigned long long)model_bytes,
+        n_runs, bt->n_threads,
+        wcfg ? wcfg->n_mels : 0u, wcfg ? wcfg->d_model : 0u,
+        wcfg ? wcfg->n_enc_layers : 0u, wcfg ? wcfg->n_dec_layers : 0u,
+        load_ms, audio_dur_s, med_ms, med_rtf, x_rt,
+        rss_mib, hwm_mib, cpu0_mhz, gpu_mhz, temp_c);
+
+    free(pcm);
+    tripi_whisper_free(w);
+    return 0;
+}
+
+static int run_kokoro_target_json(const BenchTarget *bt, const char *root, int runs, TriPiJsonBuf *jb) {
+    char model_path[1024];
+    if (!resolve_optional_staged_target(bt, root, model_path, sizeof(model_path))) {
+        fprintf(stderr, "[bench] SKIP %-28s (Kokoro-82M checkpoint not found)\n", bt->id);
+        return 2;
+    }
+
+    TriPiKokoroLoadOptions lopts;
+    tripi_kokoro_load_options_default(&lopts);
+    lopts.n_threads = bt->n_threads;
+    lopts.model_id  = bt->id;
+
+    char err[256] = {0};
+    double t_ld0 = mono_sec();
+    TriPiKokoro *k = NULL;
+    if (tripi_kokoro_load(model_path, &lopts, &k, err, sizeof(err)) != TRIPI_AUDIO_OK || !k) {
+        fprintf(stderr, "[bench] ERR  %-28s tripi_kokoro_load failed: %s\n", bt->id, err);
+        return -1;
+    }
+    double load_ms = (mono_sec() - t_ld0) * 1e3;
+
+    const char *tts_text =
+        "Heterogeneous edge inference runs speech synthesis cleanly in pure C eleven on ARM sixty-four cores without Python.";
+    TriPiKokoroSynthOptions sopts;
+    tripi_kokoro_synth_options_default(&sopts);
+    sopts.voice = (tripi_kokoro_num_voices(k) > 0u) ? tripi_kokoro_voice_name(k, 0u) : "af_heart";
+    sopts.speed = 1.0f;
+    sopts.seed  = 42ULL;
+
+    /* Warmup */
+    {
+        float *wpcm = NULL;
+        size_t wns = 0u;
+        TriPiAudioError wrc = tripi_kokoro_synthesize_pcm(k, tts_text, &sopts, NULL, &wpcm, &wns, err, sizeof(err));
+        free(wpcm);
+        if (wrc != TRIPI_AUDIO_OK || wns == 0u) {
+            fprintf(stderr, "[bench] ERR  %-28s warmup synth failed: %s\n", bt->id, err);
+            tripi_kokoro_free(k); return -1;
+        }
+    }
+
+    int n_runs = (runs < TRIPI_BENCH_MIN_RUNS) ? TRIPI_BENCH_MIN_RUNS : ((runs > 16) ? 16 : runs);
+    double ms_arr[16], dur_arr[16], rtf_arr[16];
+    for (int r = 0; r < n_runs; r++) {
+        float *pcm = NULL;
+        size_t ns = 0u;
+        sopts.seed = 42ULL + (uint64_t)r;
+        double t0 = mono_sec();
+        TriPiAudioError rc = tripi_kokoro_synthesize_pcm(k, tts_text, &sopts, NULL, &pcm, &ns, err, sizeof(err));
+        double dt_s = mono_sec() - t0;
+        free(pcm);
+        if (rc != TRIPI_AUDIO_OK || ns == 0u) {
+            fprintf(stderr, "[bench] ERR  %-28s synth run %d/%d failed: %s\n", bt->id, r + 1, n_runs, err);
+            tripi_kokoro_free(k); return -1;
+        }
+        double dur_s = (double)ns / (double)TRIPI_KOKORO_SAMPLE_RATE;
+        ms_arr[r]  = dt_s * 1e3;
+        dur_arr[r] = dur_s;
+        rtf_arr[r] = (dur_s > 1e-9) ? (dt_s / dur_s) : 0.0;
+    }
+
+    double med_ms  = median_dbl(ms_arr, n_runs);
+    double med_dur = median_dbl(dur_arr, n_runs);
+    double med_rtf = median_dbl(rtf_arr, n_runs);
+    double x_rt    = (med_rtf > 1e-9) ? (1.0 / med_rtf) : 0.0;
+    uint64_t model_bytes = dir_tree_bytes(model_path);
+    double rss_mib = 0.0, hwm_mib = 0.0, temp_c = 0.0;
+    int cpu0_mhz = 0, gpu_mhz = 0;
+    tripi_proc_mem_mib(&rss_mib, &hwm_mib);
+    sample_board_telemetry(&cpu0_mhz, &gpu_mhz, &temp_c);
+
+    fprintf(stderr, "[bench] OK   %-28s runs=%d (warmup=1) voice=%s | med=%.1fms -> %.2fs @ 24kHz (RTF=%.3f, %.2fx RT) | rss=%.0fMiB hwm=%.0fMiB\n",
+            bt->id, n_runs, sopts.voice ? sopts.voice : "default", med_ms, med_dur, med_rtf, x_rt, rss_mib, hwm_mib);
+
+    tripi_jb_printf(jb,
+        "{\"id\":\"%s\",\"config_class\":\"%s\",\"arch\":\"kokoro-82m\","
+        "\"model_rel_path\":\"%s\",\"model_size_bytes\":%llu,"
+        "\"warmup_runs\":1,\"runs\":%d,\"batch\":1,\"threads\":%d,"
+        "\"sample_rate\":%u,\"load_ms\":%.2f,\"synth_med_ms\":%.2f,"
+        "\"audio_dur_med_s\":%.3f,\"rtf_med\":%.4f,\"x_realtime_med\":%.2f,"
+        "\"rss_mib\":%.1f,\"hwm_mib\":%.1f,\"cpu0_mhz\":%d,\"gpu_mhz\":%d,\"soc_temp_c\":%.1f}",
+        bt->id, bt->config_class, bt->rel_gguf, (unsigned long long)model_bytes,
+        n_runs, bt->n_threads, (unsigned)TRIPI_KOKORO_SAMPLE_RATE,
+        load_ms, med_ms, med_dur, med_rtf, x_rt,
+        rss_mib, hwm_mib, cpu0_mhz, gpu_mhz, temp_c);
+
+    tripi_kokoro_free(k);
+    return 0;
+}
+
+static int run_wan21_target_json(const BenchTarget *bt, const char *root, int runs, TriPiJsonBuf *jb) {
+    char model_dir[1024];
+    if (!resolve_optional_staged_target(bt, root, model_dir, sizeof(model_dir)) ||
+        !tripi_wan21_is_model_dir(model_dir)) {
+        fprintf(stderr, "[bench] SKIP %-28s (Wan 2.1 1.3B model dir not found)\n", bt->id);
+        return 2;
+    }
+
+    int n_runs = (runs < TRIPI_BENCH_MIN_RUNS) ? TRIPI_BENCH_MIN_RUNS : ((runs > 8) ? 8 : runs);
+    uint32_t steps = (bt->n_decode >= 4) ? (uint32_t)bt->n_decode : 4u;
+    const char *prompt = "A calm mountain lake at sunrise with gentle ripples and warm golden light";
+
+    /* Untimed warmup pass (2 steps, short 5-frame clip) */
+    {
+        TriPiWan21GenConfig wcfg;
+        tripi_wan21_config_default(&wcfg);
+        wcfg.prompt    = prompt;
+        wcfg.width     = 256u;
+        wcfg.height    = 160u;
+        wcfg.n_frames  = 5u;
+        wcfg.fps       = 16u;
+        wcfg.steps     = 2u;
+        wcfg.cfg_scale = 5.0f;
+        wcfg.seed      = 41ULL;
+        wcfg.n_threads = bt->n_threads;
+        wcfg.format    = TRIPI_VIDEO_FMT_AVI_MJPEG;
+        TriPiVideoAsyncOutput wout;
+        memset(&wout, 0, sizeof(wout));
+        TriPiWan21Stats wst;
+        memset(&wst, 0, sizeof(wst));
+        char werr[256] = {0};
+        TriPiVideoError wrc = tripi_wan21_generate(model_dir, &wcfg, &wout, &wst, werr, sizeof(werr));
+        tripi_video_async_output_free(&wout);
+        if (wrc != TRIPI_VIDEO_OK) {
+            fprintf(stderr, "[bench] ERR  %-28s Wan 2.1 warmup failed: %s\n", bt->id, werr);
+            return -1;
+        }
+    }
+
+    double txt_arr[8], dit_arr[8], vae_arr[8], mux_arr[8], tot_arr[8];
+    double s1_rss_arr[8], s2_rss_arr[8], s3_rss_arr[8];
+    uint64_t sim_peak_w = 0u;
+    size_t last_avi_bytes = 0u;
+
+    for (int r = 0; r < n_runs; r++) {
+        TriPiWan21GenConfig gcfg;
+        tripi_wan21_config_default(&gcfg);
+        gcfg.prompt    = prompt;
+        gcfg.width     = 256u;
+        gcfg.height    = 160u;
+        gcfg.n_frames  = 5u;
+        gcfg.fps       = 16u;
+        gcfg.steps     = steps;
+        gcfg.cfg_scale = 5.0f;
+        gcfg.seed      = 42ULL + (uint64_t)r;
+        gcfg.n_threads = bt->n_threads;
+        gcfg.format    = TRIPI_VIDEO_FMT_AVI_MJPEG;
+
+        TriPiVideoAsyncOutput out;
+        memset(&out, 0, sizeof(out));
+        TriPiWan21Stats st;
+        memset(&st, 0, sizeof(st));
+        char err[256] = {0};
+        TriPiVideoError rc = tripi_wan21_generate(model_dir, &gcfg, &out, &st, err, sizeof(err));
+        last_avi_bytes = out.data_len;
+        tripi_video_async_output_free(&out);
+        if (rc != TRIPI_VIDEO_OK) {
+            fprintf(stderr, "[bench] ERR  %-28s Wan 2.1 run %d/%d failed: %s\n", bt->id, r + 1, n_runs, err);
+            return -1;
+        }
+        txt_arr[r]    = st.text_encode_ms;
+        dit_arr[r]    = st.dit_ms;
+        vae_arr[r]    = st.vae_ms;
+        mux_arr[r]    = st.mux_ms;
+        tot_arr[r]    = st.total_ms;
+        s1_rss_arr[r] = (double)st.peak_rss_stage1_bytes / (1024.0 * 1024.0);
+        s2_rss_arr[r] = (double)st.peak_rss_stage2_bytes / (1024.0 * 1024.0);
+        s3_rss_arr[r] = (double)st.peak_rss_stage3_bytes / (1024.0 * 1024.0);
+        if (st.simultaneous_peak_weight_bytes > sim_peak_w) sim_peak_w = st.simultaneous_peak_weight_bytes;
+    }
+
+    double med_txt = median_dbl(txt_arr, n_runs);
+    double med_dit = median_dbl(dit_arr, n_runs);
+    double med_vae = median_dbl(vae_arr, n_runs);
+    double med_mux = median_dbl(mux_arr, n_runs);
+    double med_tot = median_dbl(tot_arr, n_runs);
+    double med_s1  = median_dbl(s1_rss_arr, n_runs);
+    double med_s2  = median_dbl(s2_rss_arr, n_runs);
+    double med_s3  = median_dbl(s3_rss_arr, n_runs);
+
+    uint64_t model_bytes = dir_tree_bytes(model_dir);
+    double rss_mib = 0.0, hwm_mib = 0.0, temp_c = 0.0;
+    int cpu0_mhz = 0, gpu_mhz = 0;
+    tripi_proc_mem_mib(&rss_mib, &hwm_mib);
+    sample_board_telemetry(&cpu0_mhz, &gpu_mhz, &temp_c);
+
+    fprintf(stderr,
+            "[bench] OK   %-28s runs=%d (warmup=1) 256x160x5f steps=%u | tot=%.2fs (umt5=%.1fs dit=%.1fs vae=%.1fs mux=%.1fms) | stage_rss=%.0f/%.0f/%.0f MiB hwm=%.0fMiB\n",
+            bt->id, n_runs, steps, med_tot / 1e3, med_txt / 1e3, med_dit / 1e3, med_vae / 1e3, med_mux,
+            med_s1, med_s2, med_s3, hwm_mib);
+
+    tripi_jb_printf(jb,
+        "{\"id\":\"%s\",\"config_class\":\"%s\",\"arch\":\"wan21-1.3b\","
+        "\"model_rel_path\":\"%s\",\"model_size_bytes\":%llu,"
+        "\"warmup_runs\":1,\"runs\":%d,\"batch\":1,\"threads\":%d,"
+        "\"width\":256,\"height\":160,\"n_frames\":5,\"fps\":16,\"steps_measured\":%u,\"extrapolated\":false,"
+        "\"avi_bytes\":%zu,"
+        "\"text_encode_med_ms\":%.2f,\"dit_med_ms\":%.2f,\"vae_med_ms\":%.2f,\"mux_med_ms\":%.2f,\"total_med_ms\":%.2f,"
+        "\"peak_rss_stage1_mib\":%.1f,\"peak_rss_stage2_mib\":%.1f,\"peak_rss_stage3_mib\":%.1f,"
+        "\"simultaneous_peak_weight_mib\":%.1f,\"rss_mib\":%.1f,\"hwm_mib\":%.1f,"
+        "\"cpu0_mhz\":%d,\"gpu_mhz\":%d,\"soc_temp_c\":%.1f}",
+        bt->id, bt->config_class, bt->rel_gguf, (unsigned long long)model_bytes,
+        n_runs, bt->n_threads, steps, last_avi_bytes,
+        med_txt, med_dit, med_vae, med_mux, med_tot,
+        med_s1, med_s2, med_s3,
+        (double)sim_peak_w / (1024.0 * 1024.0), rss_mib, hwm_mib,
+        cpu0_mhz, gpu_mhz, temp_c);
+    return 0;
+}
+
+static int run_anima_edit_target_json(const BenchTarget *bt, const char *root, int runs, TriPiJsonBuf *jb) {
+    char model_dir[1024];
+    snprintf(model_dir, sizeof(model_dir), "%s/%s", root, bt->rel_gguf);
+    if (!tripi_anima_is_model_dir(model_dir)) {
+        fprintf(stderr, "[bench] SKIP %-28s (Anima model dir not found)\n", bt->id);
+        return 2;
+    }
+
+    char err[256] = {0};
+    double t_ld0 = mono_sec();
+    TriPiAnimaVae *vae = tripi_anima_vae_load_ex(model_dir, bt->n_threads, true, err, sizeof(err));
+    if (!vae || !tripi_anima_vae_has_encoder(vae)) {
+        fprintf(stderr, "[bench] SKIP %-28s (Anima VAE encoder unavailable: %s)\n", bt->id, err);
+        tripi_anima_vae_free(vae);
+        return 2;
+    }
+
+    TriPiAnimaGenConfig acfg;
+    tripi_anima_config_default(&acfg);
+    acfg.prompt    = "masterpiece, best quality, glowing lantern added to a wooden workshop table, soft light";
+    acfg.width     = 512;
+    acfg.height    = 512;
+    acfg.steps     = (bt->n_decode >= 4) ? bt->n_decode : 4;
+    acfg.cfg_scale = 4.5f;
+    acfg.shift     = 3.0f;
+    acfg.seed      = 42;
+    acfg.quant     = TRIPI_ANIMA_QUANT_Q8;
+    acfg.use_npu   = false;
+    acfg.use_gpu   = false;
+    acfg.n_threads = bt->n_threads;
+
+    float *cond = (float *)calloc((size_t)TRIPI_ANIMA_TEXT_SEQ_LEN * TRIPI_ANIMA_TEXT_DIM, sizeof(float));
+    if (!cond) { tripi_anima_vae_free(vae); return -1; }
+    TriPiAnimaTextEncoder *enc = tripi_anima_text_load(model_dir, NULL, bt->n_threads, err, sizeof(err));
+    if (!enc || tripi_anima_text_encode(enc, acfg.prompt, cond, NULL, err, sizeof(err)) != 0) {
+        fprintf(stderr, "[bench] ERR  %-28s text encode failed: %s\n", bt->id, err);
+        tripi_anima_text_free(enc); free(cond); tripi_anima_vae_free(vae); return -1;
+    }
+    tripi_anima_text_free(enc);
+
+    TriPiAnimaDit *dit = tripi_anima_dit_load(model_dir, &acfg, err, sizeof(err));
+    double load_ms = (mono_sec() - t_ld0) * 1e3;
+    if (!dit) {
+        fprintf(stderr, "[bench] ERR  %-28s DiT load failed: %s\n", bt->id, err);
+        free(cond); tripi_anima_vae_free(vae); return -1;
+    }
+
+    const int W = 512, H = 512, LH = 64, LW = 64;
+    const size_t lat_elems = 16u * (size_t)LH * (size_t)LW;
+    uint8_t *src_rgb = (uint8_t *)malloc((size_t)W * (size_t)H * 3u);
+    uint8_t *out_rgb = (uint8_t *)malloc((size_t)W * (size_t)H * 3u);
+    float   *z_init  = (float *)malloc(lat_elems * sizeof(float));
+    float   *z_edit  = (float *)malloc(lat_elems * sizeof(float));
+    if (!src_rgb || !out_rgb || !z_init || !z_edit) {
+        free(src_rgb); free(out_rgb); free(z_init); free(z_edit);
+        free(cond); tripi_anima_dit_free(dit); tripi_anima_vae_free(vae);
+        return -1;
+    }
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            size_t off = ((size_t)y * (size_t)W + (size_t)x) * 3u;
+            src_rgb[off + 0] = (uint8_t)((x * 255) / W);
+            src_rgb[off + 1] = (uint8_t)((y * 255) / H);
+            src_rgb[off + 2] = (uint8_t)(((x ^ y) * 255) / W);
+        }
+    }
+
+    int n_runs = (runs < TRIPI_BENCH_MIN_RUNS) ? TRIPI_BENCH_MIN_RUNS : ((runs > 16) ? 16 : runs);
+    double vae_enc_arr[16], dit_arr[16], vae_dec_arr[16], e2e_arr[16];
+
+    /* r == -1 is untimed warmup (1 step), r == 0..n_runs-1 measure real acfg.steps */
+    for (int r = -1; r < n_runs; r++) {
+        double t0 = mono_sec();
+        if (tripi_anima_vae_encode_rgb_u8(vae, src_rgb, H, W, true, true, z_init, err, sizeof(err)) != 0) {
+            fprintf(stderr, "[bench] ERR  %-28s VAE encode failed: %s\n", bt->id, err);
+            free(src_rgb); free(out_rgb); free(z_init); free(z_edit);
+            free(cond); tripi_anima_dit_free(dit); tripi_anima_vae_free(vae);
+            return -1;
+        }
+        double enc_ms = (mono_sec() - t0) * 1e3;
+
+        memcpy(z_edit, z_init, lat_elems * sizeof(float));
+        TriPiAnimaDitParams dp;
+        memset(&dp, 0, sizeof(dp));
+        dp.width      = W;
+        dp.height     = H;
+        dp.steps      = (r < 0) ? 1 : acfg.steps;
+        dp.cfg_scale  = 4.5f;
+        dp.shift      = 3.0f;
+        dp.seed       = 42u + (uint64_t)(r + 1);
+        dp.init_noise = 0;
+        TriPiAnimaDitStats dst;
+        double td0 = mono_sec();
+        if (tripi_anima_dit_denoise_ex(dit, &dp, cond, NULL, TRIPI_ANIMA_TEXT_SEQ_LEN, z_edit, &dst) != 0) {
+            fprintf(stderr, "[bench] ERR  %-28s DiT masked img2img failed\n", bt->id);
+            free(src_rgb); free(out_rgb); free(z_init); free(z_edit);
+            free(cond); tripi_anima_dit_free(dit); tripi_anima_vae_free(vae);
+            return -1;
+        }
+        /* Apply center 50% edit mask blend in latent space (outside mask preserves z_init verbatim) */
+        for (int c = 0; c < 16; c++) {
+            for (int ly = 0; ly < LH; ly++) {
+                for (int lx = 0; lx < LW; lx++) {
+                    bool in_mask = (ly >= LH / 4 && ly < (3 * LH) / 4 && lx >= LW / 4 && lx < (3 * LW) / 4);
+                    size_t idx = ((size_t)c * (size_t)LH + (size_t)ly) * (size_t)LW + (size_t)lx;
+                    if (!in_mask) z_edit[idx] = z_init[idx];
+                }
+            }
+        }
+        double dit_ms = (mono_sec() - td0) * 1e3;
+
+        double tv0 = mono_sec();
+        if (tripi_anima_vae_decode(vae, z_edit, LH, LW, true, false, NULL, out_rgb, err, sizeof(err)) != 0) {
+            fprintf(stderr, "[bench] ERR  %-28s VAE decode failed: %s\n", bt->id, err);
+            free(src_rgb); free(out_rgb); free(z_init); free(z_edit);
+            free(cond); tripi_anima_dit_free(dit); tripi_anima_vae_free(vae);
+            return -1;
+        }
+        double dec_ms = (mono_sec() - tv0) * 1e3;
+
+        if (r >= 0) {
+            vae_enc_arr[r] = enc_ms;
+            dit_arr[r]     = dit_ms;
+            vae_dec_arr[r] = dec_ms;
+            e2e_arr[r]     = enc_ms + dit_ms + dec_ms;
+        }
+    }
+
+    double med_enc = median_dbl(vae_enc_arr, n_runs);
+    double med_dit = median_dbl(dit_arr, n_runs);
+    double med_dec = median_dbl(vae_dec_arr, n_runs);
+    double med_e2e = median_dbl(e2e_arr, n_runs);
+
+    uint64_t model_bytes = dir_tree_bytes(model_dir);
+    double rss_mib = 0.0, hwm_mib = 0.0, temp_c = 0.0;
+    int cpu0_mhz = 0, gpu_mhz = 0;
+    tripi_proc_mem_mib(&rss_mib, &hwm_mib);
+    sample_board_telemetry(&cpu0_mhz, &gpu_mhz, &temp_c);
+
+    fprintf(stderr,
+            "[bench] OK   %-28s runs=%d (warmup=1) 512x512 steps=%d | vae_enc=%.1fms dit=%.1fms vae_dec=%.1fms e2e=%.2fs | hwm=%.0fMiB\n",
+            bt->id, n_runs, acfg.steps, med_enc, med_dit, med_dec, med_e2e / 1e3, hwm_mib);
+
+    tripi_jb_printf(jb,
+        "{\"id\":\"%s\",\"config_class\":\"%s\",\"arch\":\"cosmos-dit-imgedit\","
+        "\"model_rel_path\":\"%s\",\"model_size_bytes\":%llu,"
+        "\"warmup_runs\":1,\"runs\":%d,\"batch\":1,\"threads\":%d,"
+        "\"width\":%d,\"height\":%d,\"steps_measured\":%d,\"extrapolated\":false,"
+        "\"load_ms\":%.2f,\"vae_encode_med_ms\":%.2f,\"dit_med_ms\":%.2f,\"vae_decode_med_ms\":%.2f,"
+        "\"e2e_med_ms\":%.2f,\"rss_mib\":%.1f,\"hwm_mib\":%.1f,"
+        "\"cpu0_mhz\":%d,\"gpu_mhz\":%d,\"soc_temp_c\":%.1f}",
+        bt->id, bt->config_class, bt->rel_gguf, (unsigned long long)model_bytes,
+        n_runs, bt->n_threads, W, H, acfg.steps,
+        load_ms, med_enc, med_dit, med_dec, med_e2e, rss_mib, hwm_mib,
+        cpu0_mhz, gpu_mhz, temp_c);
+
+    free(src_rgb); free(out_rgb); free(z_init); free(z_edit);
+    free(cond); tripi_anima_dit_free(dit); tripi_anima_vae_free(vae);
+    return 0;
+}
+
+static int bench_load_gguf_f32_tensor(const TriPiGguf *g, const char *name,
+                                      float **out_buf, size_t *out_elems) {
+    if (out_buf) *out_buf = NULL;
+    if (out_elems) *out_elems = 0u;
+    const TriPiGgufTensor *t = tripi_gguf_find_tensor(g, name);
+    if (!t || !t->ptr) return -1;
+    size_t n = 1u;
+    for (uint32_t d = 0u; d < t->ndims && d < 4u; d++) {
+        if (t->dims[d] == 0u || n > SIZE_MAX / (size_t)t->dims[d]) return -1;
+        n *= (size_t)t->dims[d];
+    }
+    if (n == 0u || n > (64u * 1024u * 1024u)) return -1;
+    float *buf = (float *)malloc(n * sizeof(float));
+    if (!buf) return -1;
+    if (tripi_gguf_dequant_f32(t, buf) != 0) {
+        free(buf);
+        return -1;
+    }
+    if (out_buf) *out_buf = buf;
+    if (out_elems) *out_elems = n;
+    return 0;
+}
+
+static int run_bert_embed_target_json(const BenchTarget *bt, const char *root, int runs, TriPiJsonBuf *jb) {
+    char gguf_path[1024];
+    if (!resolve_optional_staged_target(bt, root, gguf_path, sizeof(gguf_path)) || !file_exists(gguf_path)) {
+        fprintf(stderr, "[bench] SKIP %-28s (BERT embed GGUF not found)\n", bt->id);
+        return 2;
+    }
+
+    char err[256] = {0};
+    double t_ld0 = mono_sec();
+    TriPiBertEncoder *enc = tripi_bert_enc_open_gguf(gguf_path, err, sizeof(err));
+    if (!enc) {
+        fprintf(stderr, "[bench] ERR  %-28s tripi_bert_enc_open_gguf failed: %s\n", bt->id, err);
+        return -1;
+    }
+    (void)tripi_bert_enc_set_threads(enc, bt->n_threads);
+    double load_ms = (mono_sec() - t_ld0) * 1e3;
+
+    const TriPiBertConfig *bcfg = tripi_bert_enc_config(enc);
+    const TriPiBertVocab  *voc  = tripi_bert_enc_vocab(enc);
+    TriPiBertCaps bcaps;
+    tripi_bert_enc_caps(enc, &bcaps);
+
+    int32_t max_seq = (bcfg && bcfg->max_position_embeddings > 0) ? bcfg->max_position_embeddings : 512;
+    if (max_seq > 512) max_seq = 512;
+    TriPiBertPreparedSeq seq;
+    memset(&seq, 0, sizeof(seq));
+    if (tripi_bert_tokenize_and_prepare(bcfg, voc, PROMPT_DIVERSE, strlen(PROMPT_DIVERSE),
+                                        NULL, 0u, max_seq, 0, &seq, err, sizeof(err)) != TRIPI_BERT_OK) {
+        fprintf(stderr, "[bench] ERR  %-28s BERT tokenize/prepare failed: %s\n", bt->id, err);
+        tripi_bert_enc_destroy(enc);
+        return -1;
+    }
+
+    int32_t H = bcfg ? bcfg->hidden_dim : 384;
+    float *pooled = (float *)malloc((size_t)H * sizeof(float));
+    if (!pooled) { tripi_bert_prepared_free(&seq); tripi_bert_enc_destroy(enc); return -1; }
+
+    /* Warmup */
+    if (tripi_bert_enc_forward(enc, &seq, TRIPI_BERT_POOL_CLS, true, NULL, NULL, pooled, err, sizeof(err)) != TRIPI_BERT_OK) {
+        fprintf(stderr, "[bench] ERR  %-28s BERT warmup forward failed: %s\n", bt->id, err);
+        free(pooled); tripi_bert_prepared_free(&seq); tripi_bert_enc_destroy(enc);
+        return -1;
+    }
+
+    int n_runs = (runs < TRIPI_BENCH_MIN_RUNS) ? TRIPI_BENCH_MIN_RUNS : ((runs > 64) ? 64 : runs);
+    double ms_arr[64], tps_arr[64];
+    for (int r = 0; r < n_runs; r++) {
+        double t0 = mono_sec();
+        TriPiBertStatus rc = tripi_bert_enc_forward(enc, &seq, TRIPI_BERT_POOL_CLS, true, NULL, NULL, pooled, err, sizeof(err));
+        double dt_s = mono_sec() - t0;
+        if (rc != TRIPI_BERT_OK) {
+            fprintf(stderr, "[bench] ERR  %-28s BERT forward run %d/%d failed: %s\n", bt->id, r + 1, n_runs, err);
+            free(pooled); tripi_bert_prepared_free(&seq); tripi_bert_enc_destroy(enc);
+            return -1;
+        }
+        ms_arr[r]  = dt_s * 1e3;
+        tps_arr[r] = (dt_s > 1e-9) ? ((double)seq.seq_len / dt_s) : 0.0;
+    }
+
+    double med_ms  = median_dbl(ms_arr, n_runs);
+    double med_tps = median_dbl(tps_arr, n_runs);
+    uint64_t model_bytes = 0u;
+    char model_hash[TRIPI_SHA256_HEX];
+    hash_path_and_size(gguf_path, &model_bytes, model_hash);
+    double rss_mib = 0.0, hwm_mib = 0.0, temp_c = 0.0;
+    int cpu0_mhz = 0, gpu_mhz = 0;
+    tripi_proc_mem_mib(&rss_mib, &hwm_mib);
+    sample_board_telemetry(&cpu0_mhz, &gpu_mhz, &temp_c);
+
+    fprintf(stderr,
+            "[bench] OK   %-28s runs=%d (warmup=1) seq=%d H=%d mode=%s | med=%.2fms (%.1f tok/s) | rss=%.0fMiB\n",
+            bt->id, n_runs, (int)seq.seq_len, (int)H, bcaps.active_mode, med_ms, med_tps, rss_mib);
+
+    tripi_jb_printf(jb,
+        "{\"id\":\"%s\",\"config_class\":\"%s\",\"arch\":\"%s\","
+        "\"model_rel_path\":\"%s\",\"model_size_bytes\":%llu,"
+        "\"warmup_runs\":1,\"runs\":%d,\"batch\":1,\"threads\":%d,"
+        "\"seq_len\":%d,\"embed_dim\":%d,\"neon_simd\":%s,\"active_mode\":\"%s\","
+        "\"load_ms\":%.2f,\"embed_med_ms\":%.2f,\"embed_med_tps\":%.2f,"
+        "\"rss_mib\":%.1f,\"hwm_mib\":%.1f,\"cpu0_mhz\":%d,\"gpu_mhz\":%d,\"soc_temp_c\":%.1f}",
+        bt->id, bt->config_class, bcfg ? tripi_bert_arch_name(bcfg->arch) : "bert",
+        bt->rel_gguf, (unsigned long long)model_bytes,
+        n_runs, bt->n_threads, (int)seq.seq_len, (int)H,
+        bcaps.neon_simd ? "true" : "false", bcaps.active_mode,
+        load_ms, med_ms, med_tps, rss_mib, hwm_mib, cpu0_mhz, gpu_mhz, temp_c);
+
+    free(pooled);
+    tripi_bert_prepared_free(&seq);
+    tripi_bert_enc_destroy(enc);
+    return 0;
+}
+
+static int run_minilm_rerank_target_json(const BenchTarget *bt, const char *root, int runs, TriPiJsonBuf *jb) {
+    char gguf_path[1024];
+    if (!resolve_optional_staged_target(bt, root, gguf_path, sizeof(gguf_path)) || !file_exists(gguf_path)) {
+        fprintf(stderr, "[bench] SKIP %-28s (MiniLM reranker GGUF not found)\n", bt->id);
+        return 2;
+    }
+
+    char err[256] = {0};
+    double t_ld0 = mono_sec();
+    TriPiBertEncoder *enc = tripi_bert_enc_open_gguf(gguf_path, err, sizeof(err));
+    if (!enc) {
+        fprintf(stderr, "[bench] ERR  %-28s tripi_bert_enc_open_gguf failed: %s\n", bt->id, err);
+        return -1;
+    }
+    (void)tripi_bert_enc_set_threads(enc, bt->n_threads);
+    const TriPiBertConfig *bcfg = tripi_bert_enc_config(enc);
+    int32_t H = bcfg ? bcfg->hidden_dim : 384;
+
+    TriPiGguf *g = tripi_gguf_open(gguf_path);
+    if (!g) {
+        tripi_bert_enc_destroy(enc);
+        return -1;
+    }
+
+    static const char *const kHeadWNames[] = {
+        "cls.output.weight", "cls.weight", "classifier.out_proj.weight",
+        "classifier.weight", "score.weight", "output.weight"
+    };
+    static const char *const kHeadBNames[] = {
+        "cls.output.bias", "cls.bias", "classifier.out_proj.bias",
+        "classifier.bias", "score.bias", "output.bias"
+    };
+    float *head_w = NULL, *head_b = NULL, *pooler_w = NULL, *pooler_b = NULL;
+    size_t w_elems = 0u, b_elems = 0u, pw_elems = 0u, pb_elems = 0u;
+    int32_t n_classes = 0;
+    const char *matched_head = NULL;
+    for (size_t i = 0u; i < sizeof(kHeadWNames) / sizeof(kHeadWNames[0]); i++) {
+        float *cw = NULL;
+        size_t ce = 0u;
+        if (bench_load_gguf_f32_tensor(g, kHeadWNames[i], &cw, &ce) == 0) {
+            int32_t nc = (H > 0 && ce > 0u && (ce % (size_t)H) == 0u) ? (int32_t)(ce / (size_t)H) : 0;
+            if (nc == 1 || nc == 2) {
+                head_w = cw; w_elems = ce; n_classes = nc; matched_head = kHeadWNames[i];
+                (void)bench_load_gguf_f32_tensor(g, kHeadBNames[i], &head_b, &b_elems);
+                break;
+            }
+            free(cw);
+        }
+    }
+    (void)w_elems;
+    if (!head_w || (n_classes != 1 && n_classes != 2)) {
+        fprintf(stderr, "[bench] ERR  %-28s GGUF lacks 1- or 2-class cross-encoder head\n", bt->id);
+        free(head_w); free(head_b); tripi_gguf_close(g); tripi_bert_enc_destroy(enc);
+        return -1;
+    }
+
+    static const char *const kPoolerWNames[] = {
+        "pooler.dense.weight", "bert.pooler.dense.weight", "classifier.dense.weight",
+        "cls_pooler.weight", "cls.dense.weight", "cls.weight", "roberta.pooler.dense.weight"
+    };
+    static const char *const kPoolerBNames[] = {
+        "pooler.dense.bias", "bert.pooler.dense.bias", "classifier.dense.bias",
+        "cls_pooler.bias", "cls.dense.bias", "cls.bias", "roberta.pooler.dense.bias"
+    };
+    for (size_t i = 0u; i < sizeof(kPoolerWNames) / sizeof(kPoolerWNames[0]); i++) {
+        if (matched_head && strcmp(kPoolerWNames[i], matched_head) == 0) continue;
+        const TriPiGgufTensor *pt = tripi_gguf_find_tensor(g, kPoolerWNames[i]);
+        if (!pt || !pt->ptr || pt->ndims != 2u || (int32_t)pt->dims[0] != H || (int32_t)pt->dims[1] != H) continue;
+        if (bench_load_gguf_f32_tensor(g, kPoolerWNames[i], &pooler_w, &pw_elems) == 0 &&
+            pw_elems == (size_t)H * (size_t)H) {
+            if (bench_load_gguf_f32_tensor(g, kPoolerBNames[i], &pooler_b, &pb_elems) == 0 &&
+                pb_elems != (size_t)H) {
+                free(pooler_b); pooler_b = NULL;
+            }
+            break;
+        }
+        free(pooler_w); pooler_w = NULL;
+    }
+    tripi_gguf_close(g);
+
+    TriPiRerankBertCtx bctx;
+    memset(&bctx, 0, sizeof(bctx));
+    bctx.encoder         = enc;
+    bctx.vocab_opt       = tripi_bert_enc_vocab(enc);
+    bctx.pooling         = TRIPI_BERT_POOL_CLS;
+    bctx.head_weight     = head_w;
+    bctx.head_bias_opt   = (b_elems == (size_t)n_classes) ? head_b : NULL;
+    bctx.hidden_dim      = H;
+    bctx.num_classes     = n_classes;
+    bctx.pooler_weight   = pooler_w;
+    bctx.pooler_bias_opt = pooler_b;
+
+    TriPiRerankConfig rcfg;
+    tripi_rerank_config_init(&rcfg);
+    rcfg.role       = TRIPI_RERANK_ROLE_CROSS_ENCODER;
+    rcfg.score_mode = (n_classes == 2) ? TRIPI_RERANK_SCORE_CLS_SOFTMAX2 : TRIPI_RERANK_SCORE_CLS_SIGMOID;
+
+    TriPiReranker *rr = tripi_reranker_create(bt->id, tripi_rerank_bert_score_fn, &bctx, &rcfg, err, sizeof(err));
+    double load_ms = (mono_sec() - t_ld0) * 1e3;
+    if (!rr) {
+        fprintf(stderr, "[bench] ERR  %-28s tripi_reranker_create failed: %s\n", bt->id, err);
+        free(pooler_w); free(pooler_b); free(head_w); free(head_b); tripi_bert_enc_destroy(enc);
+        return -1;
+    }
+
+    static const char *const kDocs[8] = {
+        "TriPi runs heterogeneous inference across eight Cortex-A720 cores, four Cortex-A520 cores, Zhouyi V3 NPU, and Mali-G720 GPU.",
+        "Sourdough bread fermentation depends on wild yeast, lactic acid bacteria, ambient temperature, and hydration ratio.",
+        "Cross-encoder rerankers jointly attend across query and candidate passage tokens to produce calibrated relevance logits.",
+        "Unified LPDDR5-6400 memory bandwidth limits single-stream autoregressive decode throughput on edge ARM64 SoCs.",
+        "Mountain biking trail suspension tuning balances low-speed compression damping against rebound speed.",
+        "Bounded KV ring caches with fixed attention sinks pair with Cortex-A520 MongrelDB retrieval for 128K contexts.",
+        "Solar eclipses occur when the Moon passes directly between Earth and the Sun along the ecliptic plane.",
+        "Speculative decoding verifies multiple draft tokens in one forward pass to amortize weight memory traffic."
+    };
+    TriPiRerankDocView dviews[8];
+    for (int i = 0; i < 8; i++) { dviews[i].text = kDocs[i]; dviews[i].len = strlen(kDocs[i]); }
+    const char *rq = "How does TriPi handle memory bandwidth and cross-encoder relevance on ARM64?";
+    TriPiRerankRequest rreq;
+    tripi_rerank_request_init(&rreq);
+    rreq.model       = bt->id;
+    rreq.query       = rq;
+    rreq.query_len   = strlen(rq);
+    rreq.documents   = dviews;
+    rreq.n_documents = 8u;
+    rreq.top_n       = 8u;
+
+    /* Warmup */
+    {
+        TriPiRerankResponse wresp;
+        memset(&wresp, 0, sizeof(wresp));
+        TriPiRerankStatus wrc = tripi_reranker_score(rr, &rreq, NULL, NULL, &wresp, err, sizeof(err));
+        tripi_rerank_response_free(&wresp);
+        if (wrc != TRIPI_RERANK_OK) {
+            fprintf(stderr, "[bench] ERR  %-28s rerank warmup failed: %s\n", bt->id, err);
+            tripi_reranker_destroy(rr); free(pooler_w); free(pooler_b); free(head_w); free(head_b);
+            tripi_bert_enc_destroy(enc); return -1;
+        }
+    }
+
+    int n_runs = (runs < TRIPI_BENCH_MIN_RUNS) ? TRIPI_BENCH_MIN_RUNS : ((runs > 64) ? 64 : runs);
+    double ms_arr[64];
+    double top_score = 0.0;
+    for (int r = 0; r < n_runs; r++) {
+        TriPiRerankResponse resp;
+        memset(&resp, 0, sizeof(resp));
+        double t0 = mono_sec();
+        TriPiRerankStatus rc = tripi_reranker_score(rr, &rreq, NULL, NULL, &resp, err, sizeof(err));
+        double dt_ms = (mono_sec() - t0) * 1e3;
+        if (rc != TRIPI_RERANK_OK) {
+            tripi_rerank_response_free(&resp);
+            fprintf(stderr, "[bench] ERR  %-28s rerank run %d/%d failed: %s\n", bt->id, r + 1, n_runs, err);
+            tripi_reranker_destroy(rr); free(pooler_w); free(pooler_b); free(head_w); free(head_b);
+            tripi_bert_enc_destroy(enc); return -1;
+        }
+        if (resp.n_results > 0u) top_score = resp.results[0].relevance_score;
+        tripi_rerank_response_free(&resp);
+        ms_arr[r] = dt_ms;
+    }
+
+    double med_ms     = median_dbl(ms_arr, n_runs);
+    double ms_per_doc = med_ms / 8.0;
+    double docs_per_s = (med_ms > 1e-9) ? (8000.0 / med_ms) : 0.0;
+    uint64_t model_bytes = 0u;
+    char model_hash[TRIPI_SHA256_HEX];
+    hash_path_and_size(gguf_path, &model_bytes, model_hash);
+    double rss_mib = 0.0, hwm_mib = 0.0, temp_c = 0.0;
+    int cpu0_mhz = 0, gpu_mhz = 0;
+    tripi_proc_mem_mib(&rss_mib, &hwm_mib);
+    sample_board_telemetry(&cpu0_mhz, &gpu_mhz, &temp_c);
+
+    fprintf(stderr,
+            "[bench] OK   %-28s runs=%d (warmup=1) 8 docs | med=%.2fms (%.2fms/doc, %.1f docs/s) top=%.4f | rss=%.0fMiB\n",
+            bt->id, n_runs, med_ms, ms_per_doc, docs_per_s, top_score, rss_mib);
+
+    tripi_jb_printf(jb,
+        "{\"id\":\"%s\",\"config_class\":\"%s\",\"arch\":\"bert-rerank\","
+        "\"model_rel_path\":\"%s\",\"model_size_bytes\":%llu,"
+        "\"warmup_runs\":1,\"runs\":%d,\"batch\":1,\"threads\":%d,"
+        "\"n_docs\":8,\"num_classes\":%d,\"load_ms\":%.2f,"
+        "\"rerank_med_ms\":%.2f,\"ms_per_doc_med\":%.2f,\"docs_per_sec_med\":%.2f,\"top_score\":%.4f,"
+        "\"rss_mib\":%.1f,\"hwm_mib\":%.1f,\"cpu0_mhz\":%d,\"gpu_mhz\":%d,\"soc_temp_c\":%.1f}",
+        bt->id, bt->config_class, bt->rel_gguf, (unsigned long long)model_bytes,
+        n_runs, bt->n_threads, (int)n_classes, load_ms,
+        med_ms, ms_per_doc, docs_per_s, top_score,
+        rss_mib, hwm_mib, cpu0_mhz, gpu_mhz, temp_c);
+
+    tripi_reranker_destroy(rr);
+    free(pooler_w);
+    free(pooler_b);
+    free(head_w);
+    free(head_b);
+    tripi_bert_enc_destroy(enc);
+    return 0;
+}
+
+static int run_lora_train_target_json(const BenchTarget *bt, const char *root, int runs, TriPiJsonBuf *jb) {
+    char gguf_path[1024];
+    snprintf(gguf_path, sizeof(gguf_path), "%s/%s", root, bt->rel_gguf);
+    if (!file_exists(gguf_path)) {
+        fprintf(stderr, "[bench] SKIP %-28s (base GGUF not found)\n", bt->id);
+        return 2;
+    }
+
+    int n_runs = (runs < TRIPI_BENCH_MIN_RUNS) ? TRIPI_BENCH_MIN_RUNS : ((runs > 16) ? 16 : runs);
+    TriPiLoraModelConfig lcfg;
+    tripi_lora_model_config_default(&lcfg);
+    lcfg.model_path       = gguf_path;
+    lcfg.rank             = 8;
+    lcfg.alpha            = 16.0f;
+    lcfg.seq_len          = 64;
+    lcfg.grad_accum_steps = 1;
+    lcfg.n_threads        = bt->n_threads;
+    lcfg.total_steps      = (uint32_t)(n_runs + 1);
+    lcfg.seed             = 42ULL;
+
+    char err[256] = {0};
+    if (tripi_lora_parse_target_modules("q_proj,v_proj", &lcfg.target_slot_mask, err, sizeof(err)) != 0) {
+        fprintf(stderr, "[bench] ERR  %-28s target module parse failed: %s\n", bt->id, err);
+        return -1;
+    }
+
+    double t_ld0 = mono_sec();
+    TriPiLoraModelTrainer *mt = tripi_lora_model_create(&lcfg, err, sizeof(err));
+    double load_ms = (mono_sec() - t_ld0) * 1e3;
+    if (!mt) {
+        fprintf(stderr, "[bench] ERR  %-28s tripi_lora_model_create failed: %s\n", bt->id, err);
+        return -1;
+    }
+    const TriPiLoraModelInfo *minfo = tripi_lora_model_info(mt);
+
+    /* Write deterministic 1-sample JSONL temp file to exercise real dataset loader */
+    char ds_path[128];
+    snprintf(ds_path, sizeof(ds_path), "/tmp/tripi_bench_lora_%ld.jsonl", (long)getpid());
+    FILE *df = fopen(ds_path, "wb");
+    if (!df) { tripi_lora_model_destroy(mt); return -1; }
+    fprintf(df, "{\"text\":\"Heterogeneous ARM64 inference on Cortex-A720 and Zhouyi V3 NPU uses frozen-backbone LoRA adapters with exact analytic backward gradients, cosine learning rate scheduling, and deterministic AdamW updates in pure C11 without Python.\"}\n");
+    fclose(df);
+
+    TriPiLoraDataset ds;
+    memset(&ds, 0, sizeof(ds));
+    int drc = tripi_lora_dataset_load_jsonl(mt, ds_path, lcfg.seq_len, false, &ds, err, sizeof(err));
+    unlink(ds_path);
+    if (drc != 0 || ds.n_samples < 1) {
+        fprintf(stderr, "[bench] ERR  %-28s dataset load failed: %s\n", bt->id, err);
+        tripi_lora_dataset_free(&ds);
+        tripi_lora_model_destroy(mt);
+        return -1;
+    }
+    const TriPiLoraSample *samp = &ds.samples[0];
+
+    /* Warmup step */
+    {
+        double nll = 0.0;
+        uint64_t ltoks = 0u;
+        tripi_lora_model_zero_grad(mt);
+        if (tripi_lora_model_forward_backward_sample(mt, samp->tokens, samp->loss_mask,
+                                                     samp->n_tokens, 1.0f, &nll, &ltoks, err, sizeof(err)) != 0 ||
+            tripi_lora_model_step(mt, NULL) != 0) {
+            fprintf(stderr, "[bench] ERR  %-28s LoRA warmup step failed: %s\n", bt->id, err);
+            tripi_lora_dataset_free(&ds);
+            tripi_lora_model_destroy(mt);
+            return -1;
+        }
+    }
+
+    double step_ms_arr[16], tps_arr[16];
+    double loss_first = 0.0, loss_last = 0.0;
+    for (int r = 0; r < n_runs; r++) {
+        double nll = 0.0;
+        uint64_t ltoks = 0u;
+        TriPiLoraStepMetrics sm;
+        memset(&sm, 0, sizeof(sm));
+        double t0 = mono_sec();
+        tripi_lora_model_zero_grad(mt);
+        int frc = tripi_lora_model_forward_backward_sample(mt, samp->tokens, samp->loss_mask,
+                                                           samp->n_tokens, 1.0f, &nll, &ltoks, err, sizeof(err));
+        int src = (frc == 0) ? tripi_lora_model_step(mt, &sm) : -1;
+        double dt_s = mono_sec() - t0;
+        if (frc != 0 || src != 0) {
+            fprintf(stderr, "[bench] ERR  %-28s LoRA step %d/%d failed: %s\n", bt->id, r + 1, n_runs, err);
+            tripi_lora_dataset_free(&ds);
+            tripi_lora_model_destroy(mt);
+            return -1;
+        }
+        double mean_loss = (ltoks > 0u) ? (nll / (double)ltoks) : 0.0;
+        if (r == 0) loss_first = mean_loss;
+        loss_last = mean_loss;
+        step_ms_arr[r] = dt_s * 1e3;
+        tps_arr[r]     = (dt_s > 1e-9) ? ((double)samp->n_tokens / dt_s) : 0.0;
+    }
+
+    double med_ms  = median_dbl(step_ms_arr, n_runs);
+    double med_tps = median_dbl(tps_arr, n_runs);
+    uint64_t model_bytes = 0u;
+    char model_hash[TRIPI_SHA256_HEX];
+    hash_path_and_size(gguf_path, &model_bytes, model_hash);
+    double rss_mib = 0.0, hwm_mib = 0.0, temp_c = 0.0;
+    int cpu0_mhz = 0, gpu_mhz = 0;
+    tripi_proc_mem_mib(&rss_mib, &hwm_mib);
+    sample_board_telemetry(&cpu0_mhz, &gpu_mhz, &temp_c);
+
+    fprintf(stderr,
+            "[bench] OK   %-28s runs=%d (warmup=1) seq=%d r=%d params=%llu | step_med=%.2fms (%.1f tok/s) loss=%.3f->%.3f | rss=%.0fMiB hwm=%.0fMiB\n",
+            bt->id, n_runs, (int)samp->n_tokens, (int)lcfg.rank,
+            (unsigned long long)(minfo ? minfo->trainable_params : 0u),
+            med_ms, med_tps, loss_first, loss_last, rss_mib, hwm_mib);
+
+    tripi_jb_printf(jb,
+        "{\"id\":\"%s\",\"config_class\":\"%s\",\"arch\":\"%s\","
+        "\"model_rel_path\":\"%s\",\"model_size_bytes\":%llu,"
+        "\"warmup_runs\":1,\"runs\":%d,\"batch\":1,\"threads\":%d,"
+        "\"seq_len\":%d,\"rank\":%d,\"trainable_params\":%llu,"
+        "\"load_ms\":%.2f,\"step_med_ms\":%.2f,\"toks_per_sec_med\":%.2f,"
+        "\"loss_first\":%.4f,\"loss_last\":%.4f,"
+        "\"working_ram_mib\":%.1f,\"rss_mib\":%.1f,\"hwm_mib\":%.1f,"
+        "\"cpu0_mhz\":%d,\"gpu_mhz\":%d,\"soc_temp_c\":%.1f}",
+        bt->id, bt->config_class, minfo ? minfo->arch : "ernie4_5",
+        bt->rel_gguf, (unsigned long long)model_bytes,
+        n_runs, bt->n_threads, (int)samp->n_tokens, (int)lcfg.rank,
+        (unsigned long long)(minfo ? minfo->trainable_params : 0u),
+        load_ms, med_ms, med_tps, loss_first, loss_last,
+        minfo ? ((double)minfo->working_ram_bytes / (1024.0 * 1024.0)) : 0.0,
+        rss_mib, hwm_mib, cpu0_mhz, gpu_mhz, temp_c);
+
+    tripi_lora_dataset_free(&ds);
+    tripi_lora_model_destroy(mt);
+    return 0;
+}
+
 static int run_one_target_json(const BenchTarget *bt, const char *root, int runs, int n_prompt,
                                bool geomean_suite, const BenchRunOpts *opts, TriPiJsonBuf *jb) {
+    if (runs < TRIPI_BENCH_MIN_RUNS) runs = TRIPI_BENCH_MIN_RUNS;
+    if (strcmp(bt->id, "whisper-small") == 0 || strcmp(bt->id, "whisper-large-v3-turbo") == 0) {
+        return run_whisper_target_json(bt, root, runs, jb);
+    }
+    if (strcmp(bt->id, "kokoro-82m") == 0) {
+        return run_kokoro_target_json(bt, root, runs, jb);
+    }
+    if (strcmp(bt->id, "wan21-1.3b-t2v") == 0) {
+        return run_wan21_target_json(bt, root, runs, jb);
+    }
+    if (strcmp(bt->id, "anima-edit") == 0) {
+        return run_anima_edit_target_json(bt, root, runs, jb);
+    }
+    if (strcmp(bt->id, "bge-small-embed") == 0) {
+        return run_bert_embed_target_json(bt, root, runs, jb);
+    }
+    if (strcmp(bt->id, "minilm-rerank") == 0) {
+        return run_minilm_rerank_target_json(bt, root, runs, jb);
+    }
+    if (strcmp(bt->id, "ernie-0.3b-lora-train") == 0) {
+        return run_lora_train_target_json(bt, root, runs, jb);
+    }
     if (bt->batch > 1 &&
         (strncmp(bt->id, "anima-gem-2.9b-", 15) == 0 ||
          strncmp(bt->id, "ideogram-4-", 11) == 0 ||
@@ -2080,6 +3231,7 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
     gp.use_drafter    = (cfg.drafter_path != NULL);
     gp.mtp_policy     = bt->use_mtp ? TRIPI_POLICY_ON : TRIPI_POLICY_OFF;
     gp.pld_policy     = bt->use_pld ? TRIPI_POLICY_ON : TRIPI_POLICY_OFF;
+    gp.eagle3_policy  = bt->use_eagle3 ? TRIPI_POLICY_ON : TRIPI_POLICY_OFF;
     gp.drafter_policy = (cfg.drafter_path != NULL) ? TRIPI_POLICY_ON : TRIPI_POLICY_OFF;
     gp.drafter_k      = bt->drafter_k; /* 0 = auto native drafter block_size - 1 */
     if (bt->flung_steps > 0) gp.flung_steps = bt->flung_steps;
@@ -2467,6 +3619,10 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
     tripi_jb_puts(jb, "],\"realized_output_tokens\":[");
     for (int i = 0; i < n_ok; i++) tripi_jb_printf(jb, "%s%.0f", i ? "," : "", gen_arr[i]);
     tripi_jb_puts(jb, "]}");
+    if (bt->bench_note && bt->bench_note[0]) {
+        tripi_jb_puts(jb, ",\"recommended_default\":false,\"bench_note\":");
+        tripi_jb_cstr(jb, bt->bench_note);
+    }
     if (info.family == TRIPI_FAMILY_PIXELLM) {
         tripi_jb_printf(jb,
             ",\"unit\":\"bytes/s\",\"batch_size\":%d"
@@ -3205,8 +4361,8 @@ static void print_bench_usage(const char *prog) {
         "  -o, --out FILE             Output JSON path (default: bench/scoreboard.json)\n"
         "  --filter CSV               Run targets matching comma-separated substrings\n"
         "  --child TARGET             Run one isolated target and emit JSON to stdout\n"
-        "  --runs N                   Warm runs per target (default: 3)\n"
-        "  --quick                    Shortcut for --runs 1\n"
+        "  --runs N                   Warm runs per target (minimum: 3, default: 3)\n"
+        "  --quick                    [deprecated] Clamped to --runs 3 (medians require runs >= 3)\n"
         "  --prompt-tokens N          Target prompt length in tokens (default: 512)\n"
         "  --prompt-len N             Alias for --prompt-tokens (T1 matched prompt control)\n"
         "  --max-tokens N             Override target decode output cap (T1 matched output control)\n"
@@ -3314,7 +4470,11 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--include-streaming") == 0) include_stream = true;
         else if (strcmp(argv[i], "--geomean") == 0) geomean = true;
         else if (strcmp(argv[i], "--in-process") == 0) in_process = true;
-        else if (strcmp(argv[i], "--quick") == 0) runs = 1;
+        else if (strcmp(argv[i], "--quick") == 0) {
+            fprintf(stderr, "[bench] notice: --quick is deprecated; enforcing minimum --runs %d for median reporting\n",
+                    TRIPI_BENCH_MIN_RUNS);
+            runs = TRIPI_BENCH_MIN_RUNS;
+        }
         else if (strcmp(argv[i], "--list-targets") == 0) list_targets = true;
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             print_bench_usage(argv[0]);
@@ -3350,7 +4510,11 @@ int main(int argc, char **argv) {
     }
 
     if (!bench_run_opts_finalize(&run_opts)) return 2;
-    if (runs < 1) runs = 1;
+    if (runs < TRIPI_BENCH_MIN_RUNS) {
+        fprintf(stderr, "[bench] notice: clamping --runs %d -> %d (minimum %d warm runs required for median reporting)\n",
+                runs, TRIPI_BENCH_MIN_RUNS, TRIPI_BENCH_MIN_RUNS);
+        runs = TRIPI_BENCH_MIN_RUNS;
+    }
     if (run_opts.prompt_len_explicit) {
         if (n_prompt < 1) {
             fprintf(stderr, "[bench] ERR invalid --prompt-len / --prompt-tokens: %d (must be >= 1)\n", n_prompt);
@@ -3411,8 +4575,7 @@ int main(int argc, char **argv) {
         if (TARGETS[i].stream_mode && !include_stream && !filter) continue;
         if (TARGETS[i].optional_staged && !filter) {
             char opt_path[1024];
-            snprintf(opt_path, sizeof(opt_path), "%s/%s", root, TARGETS[i].rel_gguf);
-            bool staged = path_exists(opt_path);
+            bool staged = resolve_optional_staged_target(&TARGETS[i], root, opt_path, sizeof(opt_path));
             if (staged && TARGETS[i].rel_mmproj && TARGETS[i].rel_mmproj[0]) {
                 char mm_path[1024];
                 snprintf(mm_path, sizeof(mm_path), "%s/%s", root, TARGETS[i].rel_mmproj);

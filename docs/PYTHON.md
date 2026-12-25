@@ -19,7 +19,7 @@ make -j8
 sudo make install PREFIX=/usr/local   # or DESTDIR=/opt/tripi PREFIX=/usr/local
 ```
 
-Because `libtripi_engine.so.1` is linked with `-Wl,-rpath,'$ORIGIN:$ORIGIN/../lib'`, loading `libtripi_engine.so.1` from a staged directory or `build/` automatically resolves sibling `libtripi_v2.so.1` and `libtripi_npu.so.1` in the same directory without setting `LD_LIBRARY_PATH`.
+Because `libtripi_engine.so.1` is linked with `-Wl,-rpath,'$ORIGIN:$ORIGIN/../lib'`, loading `libtripi_engine.so.1` from a staged directory or `build/` automatically resolves sibling `libtripi_runtime_int.so.1`, `libtripi_v4.so.1`, and `libtripi_npu.so.1` in the same directory without setting `LD_LIBRARY_PATH`.
 
 ### Build & Install the Pure-Python Wheel
 

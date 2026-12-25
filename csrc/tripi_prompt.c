@@ -2502,31 +2502,65 @@ static int prompt_prepare_core(
                         }
                         if (out_dynamic_recall_resolved) *out_dynamic_recall_resolved = true;
                     } else if (req->recall_store) {
-                        TriPiRecallHit *hits = NULL;
-                        int nh = 0;
-                        int top_k = (req->recall_top_k > 0) ? req->recall_top_k : 4;
-                        int qrc = tripi_recall_store_query(req->recall_store, query_s, query_len,
-                                                           top_k, true, &hits, &nh);
-                        out->recall_query_ms = prompt_mono_ms() - qt0;
-                        if (out_dynamic_recall_resolved) *out_dynamic_recall_resolved = true;
-                        if (qrc == 0 && nh > 0) {
-                            out->recall_top_score = hits[0].relevance_score;
-                            double eff_min = req->recall_min_score_explicit
-                                           ? req->recall_min_score
-                                           : (req->recall_auto_triggered ? TRIPI_RECALL_DEFAULT_MIN_SCORE : 0.0);
-                            if (eff_min <= 0.0 || out->recall_top_score >= eff_min) {
-                                if (tripi_recall_pack_user_turn_ex(
-                                        req->recall_store, query_s, query_len,
-                                        hits, nh, dyn_max_chars, max_prompt_toks,
-                                        prompt_recall_count_toks_cb, &rctx, false,
-                                        &recall_merged_turn, &recall_merged_len,
-                                        out->recall_sources_csv, sizeof(out->recall_sources_csv)) == 0 &&
-                                    recall_merged_turn) {
-                                    out->recall_injected = true;
+                        bool handled_corpus_stats = false;
+                        if (req->recall_corpus_stats &&
+                            tripi_recall_store_corpus_stats_enabled(req->recall_store)) {
+                            size_t stats_k = 10u;
+                            if (tripi_recall_query_wants_corpus_stats(query_s, query_len, &stats_k)) {
+                                TriPiRecallCorpusStatsResult cstats;
+                                memset(&cstats, 0, sizeof(cstats));
+                                if (tripi_recall_store_query_corpus_stats(
+                                        req->recall_store, NULL, stats_k,
+                                        false, true, 2u, &cstats) == 0 &&
+                                    cstats.count > 0u) {
+                                    out->recall_query_ms = prompt_mono_ms() - qt0;
+                                    if (out_dynamic_recall_resolved) *out_dynamic_recall_resolved = true;
+                                    if (tripi_recall_pack_corpus_stats_turn(
+                                            &cstats, query_s, query_len,
+                                            dyn_max_chars, max_prompt_toks,
+                                            prompt_recall_count_toks_cb, &rctx,
+                                            &recall_merged_turn, &recall_merged_len,
+                                            out->recall_sources_csv,
+                                            sizeof(out->recall_sources_csv)) == 0 &&
+                                        recall_merged_turn) {
+                                        out->recall_injected              = true;
+                                        out->recall_top_score             = 100.0;
+                                        out->recall_corpus_stats_used     = true;
+                                        out->recall_corpus_total_terms    = cstats.total_terms;
+                                        out->recall_corpus_distinct_terms = cstats.distinct_terms;
+                                        handled_corpus_stats              = true;
+                                    }
                                 }
+                                tripi_recall_corpus_stats_result_free(&cstats);
                             }
                         }
-                        tripi_recall_hits_free(hits, nh);
+                        if (!handled_corpus_stats) {
+                            TriPiRecallHit *hits = NULL;
+                            int nh = 0;
+                            int top_k = (req->recall_top_k > 0) ? req->recall_top_k : 4;
+                            int qrc = tripi_recall_store_query(req->recall_store, query_s, query_len,
+                                                               top_k, true, &hits, &nh);
+                            out->recall_query_ms = prompt_mono_ms() - qt0;
+                            if (out_dynamic_recall_resolved) *out_dynamic_recall_resolved = true;
+                            if (qrc == 0 && nh > 0) {
+                                out->recall_top_score = hits[0].relevance_score;
+                                double eff_min = req->recall_min_score_explicit
+                                               ? req->recall_min_score
+                                               : (req->recall_auto_triggered ? TRIPI_RECALL_DEFAULT_MIN_SCORE : 0.0);
+                                if (eff_min <= 0.0 || out->recall_top_score >= eff_min) {
+                                    if (tripi_recall_pack_user_turn_ex(
+                                            req->recall_store, query_s, query_len,
+                                            hits, nh, dyn_max_chars, max_prompt_toks,
+                                            prompt_recall_count_toks_cb, &rctx, false,
+                                            &recall_merged_turn, &recall_merged_len,
+                                            out->recall_sources_csv, sizeof(out->recall_sources_csv)) == 0 &&
+                                        recall_merged_turn) {
+                                        out->recall_injected = true;
+                                    }
+                                }
+                            }
+                            tripi_recall_hits_free(hits, nh);
+                        }
                     }
                 }
             }

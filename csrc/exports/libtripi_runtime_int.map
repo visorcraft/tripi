@@ -249,18 +249,26 @@ TRIPI_RUNTIME_INT_1.0 {
 
         /* GGUF, SafeTensors, LoRA & SoloSpec loaders */
         tripi_ggml_type_info;
+        tripi_gguf_alloc_f32;
+        tripi_gguf_alloc_f32_fmt;
+        tripi_gguf_alloc_f32_transpose;
         tripi_gguf_arch;
+        tripi_gguf_arch_f64;
         tripi_gguf_arch_i64;
+        tripi_gguf_arch_kv;
+        tripi_gguf_arr_i64;
         tripi_gguf_base_block_count;
         tripi_gguf_close;
         tripi_gguf_dequant_f32;
         tripi_gguf_find_kv;
         tripi_gguf_find_tensor;
+        tripi_gguf_find_tensor_fmt;
         tripi_gguf_get_i64;
         tripi_gguf_get_str;
         tripi_gguf_num_shards;
         tripi_gguf_num_tensors;
         tripi_gguf_open;
+        tripi_gguf_shard_size;
         tripi_lora_apply_f32;
         tripi_lora_close;
         tripi_lora_num_pairs;

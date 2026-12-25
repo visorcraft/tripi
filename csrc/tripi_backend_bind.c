@@ -292,6 +292,16 @@ int tripi_bind_recall_ops(const char *lib_dir_opt, TriPiRecallOps *out, char *er
     TRIPI_BIND_RAW(out->result_free,    dl, "tripi_recall_result_free");
     TRIPI_BIND_RAW(out->export_df,      dl, "tripi_recall_export_df");
     TRIPI_BIND_RAW(out->import_df,      dl, "tripi_recall_import_df");
+    TRIPI_BIND_RAW(out->stats_create,        dl, "tripi_stats_create");
+    TRIPI_BIND_RAW(out->stats_create_scoped, dl, "tripi_stats_create_scoped");
+    TRIPI_BIND_RAW(out->stats_reset,         dl, "tripi_stats_reset");
+    TRIPI_BIND_RAW(out->stats_free,          dl, "tripi_stats_free");
+    TRIPI_BIND_RAW(out->stats_ingest_utf8,   dl, "tripi_stats_ingest_utf8");
+    TRIPI_BIND_RAW(out->stats_import_counts, dl, "tripi_stats_import_counts");
+    TRIPI_BIND_RAW(out->stats_term_count,    dl, "tripi_stats_term_count");
+    TRIPI_BIND_RAW(out->stats_summary,       dl, "tripi_stats_summary");
+    TRIPI_BIND_RAW(out->stats_result_free,   dl, "tripi_stats_result_free");
+    TRIPI_BIND_RAW(out->stats_top_terms,     dl, "tripi_stats_top_terms");
     if (!out->init || !out->free_idx || !out->bulk_load_flat || !out->query_flat_ex || !out->result_free) {
         bind_set_err(err, err_cap, "libtripi_recall.so missing required symbols");
         memset(out, 0, sizeof(*out));

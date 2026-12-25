@@ -70,9 +70,20 @@ extern void    tripi_recall_result_free(void *res);
 extern size_t  tripi_recall_export_df(void *, uint64_t *, uint32_t *, uint32_t *, size_t);
 extern int32_t tripi_recall_import_df(void *, uint64_t, const uint32_t *, const uint32_t *, size_t);
 extern uint64_t tripi_recall_doc_count(void *ctx);
+extern void   *tripi_stats_create(void);
 extern void   *tripi_stats_create_scoped(const char *scope_key);
 extern const char *tripi_stats_scope_key(const void *st);
+extern void    tripi_stats_reset(void *st);
 extern void    tripi_stats_free(void *st);
+extern int32_t tripi_stats_ingest_utf8(void *st, const uint8_t *text, size_t len, int end_of_doc);
+extern int32_t tripi_stats_import_counts(void *st, const uint8_t *text_buf, size_t text_buf_len,
+                                         const uint64_t *offs, const uint64_t *lens,
+                                         const uint64_t *freqs, size_t count);
+extern uint64_t tripi_stats_term_count(const void *st, const uint8_t *term, size_t len);
+extern void    tripi_stats_summary(const void *st, uint64_t *out_total, uint64_t *out_distinct);
+extern void    tripi_stats_result_free(TriPiRecallTermResult *res);
+extern TriPiRecallTermResult *tripi_stats_top_terms(const void *st, size_t k, int include_numeric,
+                                                    int exclude_stopwords, size_t min_len);
 
 int tripi_bind_recall_ops(const char *lib_dir_opt, TriPiRecallOps *out, char *err, size_t err_cap) {
     (void)lib_dir_opt;
@@ -88,6 +99,16 @@ int tripi_bind_recall_ops(const char *lib_dir_opt, TriPiRecallOps *out, char *er
     out->result_free    = tripi_recall_result_free;
     out->export_df      = tripi_recall_export_df;
     out->import_df      = tripi_recall_import_df;
+    out->stats_create        = tripi_stats_create;
+    out->stats_create_scoped = tripi_stats_create_scoped;
+    out->stats_reset         = tripi_stats_reset;
+    out->stats_free          = tripi_stats_free;
+    out->stats_ingest_utf8   = tripi_stats_ingest_utf8;
+    out->stats_import_counts = tripi_stats_import_counts;
+    out->stats_term_count    = tripi_stats_term_count;
+    out->stats_summary       = tripi_stats_summary;
+    out->stats_result_free   = tripi_stats_result_free;
+    out->stats_top_terms     = tripi_stats_top_terms;
     return 0;
 }
 

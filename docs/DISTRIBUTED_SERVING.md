@@ -60,8 +60,8 @@ Precedence follows TriPi's standard order (highest to lowest):
 python3 tools/replica_router/router.py \
   --host 127.0.0.1 --port 8080 \
   --api-keys-sha256 "$(printf '%s' "$CLIENT_KEY" | sha256sum | awk '{print $1}')" \
-  --replica id=board-a,url=http://10.0.0.11:8080,models=smolswarm-9b;qwen3-30b-a3b,max_inflight=4 \
-  --replica id=board-b,url=http://10.0.0.12:8080,models=smolswarm-9b;qwen3-30b-a3b,max_inflight=4 \
+  --replica id=board-a,url=http://192.0.2.11:8080,models=smolswarm-9b;qwen3-30b-a3b,max_inflight=4 \
+  --replica id=board-b,url=http://192.0.2.12:8080,models=smolswarm-9b;qwen3-30b-a3b,max_inflight=4 \
   --probe-interval 2.0 --circuit-failures 2 --max-retries 2
 
 # Analytical transfer-vs-recompute & disaggregation crossover probe (offline)

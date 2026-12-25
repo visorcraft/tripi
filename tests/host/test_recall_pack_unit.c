@@ -16,14 +16,127 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <errno.h>
 #include <math.h>
 #include <string.h>
+#include <unistd.h>
 
-/* Minimal link stubs for symbols referenced by other (untested) functions in tripi_recall_plan.c */
+/* Real tripi_recall.c symbols linked directly into this ASan+UBSan host test binary */
+extern void *tripi_recall_init(const char *libmongreldb_path);
+extern void  tripi_recall_free(void *ctx);
+extern int32_t tripi_recall_bulk_load_flat(
+    void *, void *, int64_t, size_t,
+    const int64_t *, const int64_t *,
+    const uint8_t *, size_t, const uint64_t *, const uint64_t *,
+    const uint32_t *, size_t, const uint64_t *, const uint64_t *,
+    const float *, size_t, size_t, int);
+extern void *tripi_recall_query_flat_ex(
+    void *, void *, int, int,
+    const uint8_t *, size_t, const uint8_t *, size_t,
+    const float *, size_t, size_t, int64_t,
+    double, double, uint32_t, int, int);
+extern void    tripi_recall_result_free(void *res);
+extern size_t  tripi_recall_export_df(void *, uint64_t *, uint32_t *, uint32_t *, size_t);
+extern int32_t tripi_recall_import_df(void *, uint64_t, const uint32_t *, const uint32_t *, size_t);
+extern void   *tripi_stats_create(void);
+extern void   *tripi_stats_create_scoped(const char *scope_key);
+extern void    tripi_stats_reset(void *st);
+extern void    tripi_stats_free(void *st);
+extern int32_t tripi_stats_ingest_utf8(void *st, const uint8_t *text, size_t len, int end_of_doc);
+extern int32_t tripi_stats_import_counts(void *st, const uint8_t *text_buf, size_t text_buf_len,
+                                         const uint64_t *offs, const uint64_t *lens,
+                                         const uint64_t *freqs, size_t count);
+extern uint64_t tripi_stats_term_count(const void *st, const uint8_t *term, size_t len);
+extern void    tripi_stats_summary(const void *st, uint64_t *out_total, uint64_t *out_distinct);
+extern void    tripi_stats_result_free(TriPiRecallTermResult *res);
+extern TriPiRecallTermResult *tripi_stats_top_terms(const void *st, size_t k, int include_numeric,
+                                                    int exclude_stopwords, size_t min_len);
+
+/* Minimal in-process MongrelDB ABI stub exported via -rdynamic for "@self" store tests */
+typedef struct { uint64_t rows; } StubMdbDb;
+void *mongreldb_create(const char *dir) { (void)dir; return calloc(1, sizeof(StubMdbDb)); }
+void *mongreldb_open(const char *dir) { (void)dir; return calloc(1, sizeof(StubMdbDb)); }
+int32_t mongreldb_database_close(void *db) { (void)db; return 0; }
+void mongreldb_database_free(void *db) { free(db); }
+int32_t mongreldb_database_set_history_retention_epochs(void *db, uint64_t e) { (void)db; (void)e; return 0; }
+void *mongreldb_schema_begin(void) { return calloc(1, 8); }
+int32_t mongreldb_schema_add_column(void *b, const void *c) { (void)b; (void)c; return 0; }
+int32_t mongreldb_schema_add_index(void *b, const void *idx) { (void)b; (void)idx; return 0; }
+void *mongreldb_schema_build(void *b) { (void)b; return calloc(1, 8); }
+void mongreldb_schema_builder_free(void *b) { free(b); }
+int32_t mongreldb_create_table(void *db, const char *name, void *schema, uint64_t *tid) {
+    (void)db; (void)name; free(schema); if (tid) *tid = 1u; return 0;
+}
+void *mongreldb_database_table(void *db, const char *name) {
+    (void)name;
+    StubMdbDb *copy = (StubMdbDb *)calloc(1, sizeof(StubMdbDb));
+    if (copy && db) copy->rows = ((StubMdbDb *)db)->rows;
+    return copy;
+}
+void mongreldb_table_free(void *tbl) { free(tbl); }
+int32_t mongreldb_table_flush(void *tbl) { (void)tbl; return 0; }
+int32_t mongreldb_table_count(void *tbl, uint64_t *out) {
+    if (out) *out = tbl ? ((StubMdbDb *)tbl)->rows : 0u;
+    return 0;
+}
+int32_t mongreldb_table_insert_batch(void *tbl, const void *rows, size_t n_rows) {
+    (void)rows;
+    if (tbl) ((StubMdbDb *)tbl)->rows += (uint64_t)n_rows;
+    return 0;
+}
+int32_t mongreldb_sparse_encode_text_v1(const uint8_t *text, size_t text_len, uint32_t max_terms,
+                                        uint8_t **out_bytes, size_t *out_len) {
+    (void)text; (void)text_len; (void)max_terms;
+    if (out_bytes) *out_bytes = (uint8_t *)calloc(1, 4);
+    if (out_len) *out_len = 4u;
+    return 0;
+}
+void mongreldb_free_bytes(uint8_t *p, size_t len) { (void)len; free(p); }
+typedef struct { const void *data; size_t len; } StubMdbRowInputArr;
+int32_t mongreldb_table_bulk_load(void *tbl, const StubMdbRowInputArr *rows) {
+    if (tbl && rows) ((StubMdbDb *)tbl)->rows += (uint64_t)rows->len;
+    return 0;
+}
+void *mongreldb_query_begin(void) { return NULL; }
+int32_t mongreldb_query_add(void *q, const void *c) { (void)q; (void)c; return 0; }
+int32_t mongreldb_query_set_projection(void *q, const uint16_t *cols, size_t n) { (void)q; (void)cols; (void)n; return 0; }
+int32_t mongreldb_query_set_limit(void *q, uint64_t l) { (void)q; (void)l; return 0; }
+void mongreldb_query_free(void *q) { (void)q; }
+void *mongreldb_table_query(void *tbl, void *q) { (void)tbl; (void)q; return NULL; }
+void *mongreldb_table_search(void *tbl, const void *req) { (void)tbl; (void)req; return NULL; }
+size_t mongreldb_result_count(void *r) { (void)r; return 0u; }
+int32_t mongreldb_result_row(void *r, size_t i, void *out) { (void)r; (void)i; (void)out; return -1; }
+size_t mongreldb_row_cell_count(const void *row) { (void)row; return 0u; }
+int32_t mongreldb_row_cell(const void *row, size_t i, void *out) { (void)row; (void)i; (void)out; return -1; }
+void mongreldb_result_free(void *r) { (void)r; }
+char *mongreldb_build_info(void) { return strdup("stub-mdb-pack-unit"); }
+void mongreldb_free_string(char *s) { free(s); }
+
+/* Bind real tripi_recall.c + tripi_stats_* functions into tripi_recall_plan.c */
 int tripi_bind_recall_ops(const char *lib_dir_opt, TriPiRecallOps *out, char *err, size_t err_cap) {
-    (void)lib_dir_opt; (void)out;
+    (void)lib_dir_opt;
     if (err && err_cap > 0) err[0] = '\0';
-    return -1;
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    out->abi_version         = TRIPI_BACKEND_BIND_ABI_VERSION;
+    out->init                = tripi_recall_init;
+    out->free_idx            = tripi_recall_free;
+    out->bulk_load_flat      = tripi_recall_bulk_load_flat;
+    out->query_flat_ex       = tripi_recall_query_flat_ex;
+    out->result_free         = tripi_recall_result_free;
+    out->export_df           = tripi_recall_export_df;
+    out->import_df           = tripi_recall_import_df;
+    out->stats_create        = tripi_stats_create;
+    out->stats_create_scoped = tripi_stats_create_scoped;
+    out->stats_reset         = tripi_stats_reset;
+    out->stats_free          = tripi_stats_free;
+    out->stats_ingest_utf8   = tripi_stats_ingest_utf8;
+    out->stats_import_counts = tripi_stats_import_counts;
+    out->stats_term_count    = tripi_stats_term_count;
+    out->stats_summary       = tripi_stats_summary;
+    out->stats_result_free   = tripi_stats_result_free;
+    out->stats_top_terms     = tripi_stats_top_terms;
+    return 0;
 }
 TriPiGguf *tripi_gguf_open(const char *path) { (void)path; return NULL; }
 void tripi_gguf_close(TriPiGguf *g) { (void)g; }
@@ -611,6 +724,147 @@ static void test_rerank_per_file_diversity(void) {
     }
 }
 
+/* 12. Opt-in --recall-corpus-stats: default OFF, real tripi_stats_top_terms,
+ *     explicit programmatic_lexical_counter tagging, persistence, scope isolation & budget shrinking */
+static void test_opt_in_recall_corpus_stats(void) {
+    /* 12a. Intent detector + top-K extraction */
+    size_t k = 0u;
+    CHECK(tripi_recall_query_wants_corpus_stats(
+              "What are the top 5 most common words in this corpus?", 51u, &k) && k == 5u,
+          "expected corpus-stats intent match with k=5 (got k=%zu)", k);
+    CHECK(tripi_recall_query_wants_corpus_stats(
+              "List the most frequent terms.", 29u, &k) && k == 10u,
+          "expected default k=10 for most frequent terms (got k=%zu)", k);
+    CHECK(tripi_recall_query_wants_corpus_stats(
+              "Show word frequency counts for the indexed files", 48u, &k) && k == 10u,
+          "expected word frequency intent match");
+    CHECK(!tripi_recall_query_wants_corpus_stats(
+              "Where is tripi_utf8_snap_boundary defined?", 42u, &k),
+          "ordinary symbol lookup must NOT trigger corpus stats");
+
+    /* 12b. Store default OFF fails closed with -EPERM */
+    char db_dir[128];
+    snprintf(db_dir, sizeof(db_dir), "/tmp/tripi_corpus_stats_unit_%ld", (long)getpid());
+    TriPiRecallStore *rs = tripi_recall_store_open_ex(db_dir, NULL, "@self", true, 0, NULL);
+    CHECK(rs != NULL, "failed to open @self recall store for corpus stats test");
+    if (!rs) return;
+
+    CHECK(!tripi_recall_store_corpus_stats_enabled(rs), "corpus stats MUST default to OFF");
+    TriPiRecallCorpusStatsResult cstats;
+    memset(&cstats, 0, sizeof(cstats));
+    int rc = tripi_recall_store_query_corpus_stats(rs, NULL, 5u, false, true, 2u, &cstats);
+    CHECK(rc == -EPERM, "query_corpus_stats must fail closed (-EPERM) when OFF (got %d)", rc);
+    CHECK(tripi_recall_store_corpus_term_count(rs, NULL, "quartz", 6u) == 0u,
+          "term_count must return 0 when OFF");
+
+    /* 12c. Opt-in ON: ingest documents and verify real tripi_stats_top_terms ranking */
+    rc = tripi_recall_store_set_corpus_stats(rs, true);
+    CHECK(rc == 0 && tripi_recall_store_corpus_stats_enabled(rs),
+          "enabling corpus stats failed (rc=%d)", rc);
+
+    const char *doc1 =
+        "The quartz engine runs quartz quartz quartz quartz on 12345 12345 12345 12345 12345.\n"
+        "The cobalt scheduler runs cobalt cobalt cobalt with the and for.\n";
+    const char *doc2 =
+        "amber amber quartz cobalt scheduler scheduler\n";
+    CHECK(tripi_recall_store_ingest(rs, "doc1.txt", doc1, strlen(doc1), NULL, NULL, 200, 40) > 0,
+          "doc1 ingest failed");
+    CHECK(tripi_recall_store_ingest(rs, "doc2.txt", doc2, strlen(doc2), NULL, NULL, 200, 40) > 0,
+          "doc2 ingest failed");
+
+    /* Exact term frequencies (quartz=6, cobalt=5, scheduler=3, amber=2, 12345=5) */
+    CHECK(tripi_recall_store_corpus_term_count(rs, NULL, "quartz", 6u) == 6u,
+          "expected quartz=6 (got %llu)",
+          (unsigned long long)tripi_recall_store_corpus_term_count(rs, NULL, "quartz", 6u));
+    CHECK(tripi_recall_store_corpus_term_count(rs, NULL, "cobalt", 6u) == 5u,
+          "expected cobalt=5");
+    CHECK(tripi_recall_store_corpus_term_count(rs, NULL, "scheduler", 9u) == 3u,
+          "expected scheduler=3");
+
+    /* Exclude numeric + stopwords: quartz(6) > cobalt(5) > scheduler(3) > amber(2) */
+    rc = tripi_recall_store_query_corpus_stats(rs, NULL, 4u, false, true, 2u, &cstats);
+    CHECK(rc == 0 && cstats.count == 4u, "expected 4 top terms (rc=%d count=%zu)", rc, cstats.count);
+    CHECK(strcmp(cstats.mode, TRIPI_RECALL_CORPUS_STATS_MODE) == 0,
+          "mode tag must be programmatic_lexical_counter (got %s)", cstats.mode);
+    if (rc == 0 && cstats.count >= 4u) {
+        CHECK(strcmp(cstats.terms[0].term, "quartz") == 0 && cstats.terms[0].freq == 6u,
+              "rank 0 expected quartz:6, got %s:%llu",
+              cstats.terms[0].term, (unsigned long long)cstats.terms[0].freq);
+        CHECK(strcmp(cstats.terms[1].term, "cobalt") == 0 && cstats.terms[1].freq == 5u,
+              "rank 1 expected cobalt:5, got %s:%llu",
+              cstats.terms[1].term, (unsigned long long)cstats.terms[1].freq);
+        CHECK(strcmp(cstats.terms[2].term, "scheduler") == 0 && cstats.terms[2].freq == 3u,
+              "rank 2 expected scheduler:3, got %s:%llu",
+              cstats.terms[2].term, (unsigned long long)cstats.terms[2].freq);
+        CHECK(strcmp(cstats.terms[3].term, "amber") == 0 && cstats.terms[3].freq == 2u,
+              "rank 3 expected amber:2, got %s:%llu",
+              cstats.terms[3].term, (unsigned long long)cstats.terms[3].freq);
+    }
+
+    /* 12d. Pack corpus stats turn: explicit provenance tags + budget shrinking */
+    char *merged = NULL;
+    size_t mlen = 0u;
+    char csv[256] = {0};
+    const char *q = "What are the top 4 most common words?";
+    rc = tripi_recall_pack_corpus_stats_turn(
+        &cstats, q, strlen(q), 2048u, 0, NULL, NULL, &merged, &mlen, csv, sizeof(csv));
+    CHECK(rc == 0 && merged != NULL && mlen > 0u, "pack_corpus_stats_turn failed");
+    if (merged) {
+        CHECK(strstr(merged, "<tripi_recall>") != NULL &&
+              strstr(merged, "mode=\"programmatic_lexical_counter\"") != NULL &&
+              strstr(merged, "distinct_from_llm_aggregation=\"true\"") != NULL &&
+              strstr(merged, "source=\"tripi_stats_top_terms\"") != NULL &&
+              strstr(merged, "1. quartz: 6") != NULL,
+              "packed corpus stats missing explicit provenance or top term: %s", merged);
+        CHECK(strcmp(csv, "programmatic_lexical_counter:corpus_stats") == 0,
+              "unexpected sources_csv: [%s]", csv);
+        free(merged);
+    }
+
+    /* Tight token budget: shrinks term list or cleanly omits without overflowing */
+    MockTokCtx tight = { 490, 2u, 0 };
+    merged = NULL;
+    mlen = 0u;
+    rc = tripi_recall_pack_corpus_stats_turn(
+        &cstats, q, strlen(q), 2048u, 500, mock_count_toks, &tight, &merged, &mlen, csv, sizeof(csv));
+    CHECK(rc == 0 && merged == NULL && mlen == 0u,
+          "ultra-tight corpus stats pack must omit cleanly instead of overflowing");
+    tripi_recall_corpus_stats_result_free(&cstats);
+
+    /* 12e. Scope isolation: private scope terms MUST NOT leak into repo corpus stats */
+    TriPiRecallScope sc_a;
+    CHECK(tripi_recall_scope_init_conversation(&sc_a, "tenant_alpha", "conv_1", false) == 0,
+          "init private scope failed");
+    const char *priv_doc = "secret_obsidian secret_obsidian secret_obsidian secret_obsidian\n";
+    CHECK(tripi_recall_plan_ingest_scoped(rs, &sc_a, "priv.txt", priv_doc, strlen(priv_doc),
+                                          NULL, NULL, 200, 40) > 0,
+          "private scoped ingest failed");
+    CHECK(tripi_recall_store_corpus_term_count(rs, NULL, "secret_obsidian", 15u) == 0u,
+          "private scope term leaked into repo corpus stats!");
+    CHECK(tripi_recall_store_corpus_term_count(rs, &sc_a, "secret_obsidian", 15u) == 4u,
+          "private scope corpus stats missing expected term count");
+
+    /* 12f. Persistence round-trip via tripi_corpus_stats.bin */
+    CHECK(tripi_recall_store_sync(rs) == 0, "sync failed");
+    tripi_recall_store_close(rs);
+
+    rs = tripi_recall_store_open_ex(db_dir, NULL, "@self", false, 0, NULL);
+    CHECK(rs != NULL, "reopen failed");
+    if (rs) {
+        CHECK(!tripi_recall_store_corpus_stats_enabled(rs),
+              "reopened store must still default OFF until opted in");
+        CHECK(tripi_recall_store_set_corpus_stats(rs, true) == 0, "re-enable corpus stats failed");
+        CHECK(tripi_recall_store_corpus_term_count(rs, NULL, "quartz", 6u) == 6u,
+              "persisted quartz frequency mismatch after reopen (got %llu)",
+              (unsigned long long)tripi_recall_store_corpus_term_count(rs, NULL, "quartz", 6u));
+        tripi_recall_store_close(rs);
+    }
+    /* Cleanup temp directory */
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "rm -rf %s", db_dir);
+    (void)system(cmd);
+}
+
 int main(void) {
     test_rank_restoration_and_corroboration();
     test_strict_max_chars_and_rank_weights();
@@ -623,6 +877,7 @@ int main(void) {
     test_relevance_floor_and_sources_csv();
     test_scope_stitch_isolation_and_ep_guard();
     test_rerank_per_file_diversity();
+    test_opt_in_recall_corpus_stats();
 
     if (g_fail == 0) {
         printf("PASS: test_recall_pack_unit (%d checks)\n", g_pass);

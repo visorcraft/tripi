@@ -258,6 +258,7 @@ typedef struct {
     bool                    recall_auto;
     double                  recall_min_score;
     bool                    recall_min_score_explicit;
+    bool                    recall_corpus_stats;
     char                    recall_index_dir[1024];
     bool                    default_include_stats;
     size_t                  max_body_bytes;
@@ -984,6 +985,9 @@ typedef struct {
     double                     query_ms;
     char                       sources_csv[512];
     TriPiRecallArbiterDecision decision;
+    bool                       corpus_stats_used;
+    uint64_t                   corpus_total_terms;
+    uint64_t                   corpus_distinct_terms;
 } ServerRecallInjectResult;
 
 static void jb_append_recall_stats(TriPiJsonBuf *jb, const ServerRecallInjectResult *rres) {
@@ -1013,10 +1017,20 @@ static void jb_append_recall_stats(TriPiJsonBuf *jb, const ServerRecallInjectRes
     tripi_jb_cstr(jb, tripi_recall_budget_tier_name(d->chosen_tier));
     tripi_jb_printf(jb,
         ",\"visible_overlap\":%.4f,\"score_margin\":%.3f,\"injected_tokens\":%d"
-        ",\"search_executed\":%s,\"false_skip_tracked\":%s}",
+        ",\"search_executed\":%s,\"false_skip_tracked\":%s",
         d->visible_overlap, d->score_margin, d->actual_injected_tokens,
         d->search_executed ? "true" : "false",
         d->false_skip_tracked ? "true" : "false");
+    if (rres->corpus_stats_used) {
+        tripi_jb_printf(jb,
+            ",\"corpus_stats_used\":true,\"corpus_stats_mode\":\"%s\""
+            ",\"corpus_stats_distinct_from_llm_aggregation\":true"
+            ",\"corpus_total_terms\":%llu,\"corpus_distinct_terms\":%llu",
+            TRIPI_RECALL_CORPUS_STATS_MODE,
+            (unsigned long long)rres->corpus_total_terms,
+            (unsigned long long)rres->corpus_distinct_terms);
+    }
+    tripi_jb_putc(jb, '}');
 }
 
 typedef struct {
@@ -1593,7 +1607,7 @@ static void handle_health(ServerState *srv, TriPiHttpConn *conn) {
         ",\"supports_literal_hints\":%s"
         ",\"supports_per_request_lora_scale\":%s,\"lora_memory_scale\":%.4f,\"lora_plain_scale\":%.4f"
         ",\"vocab\":%d,\"has_npu\":%s,\"has_gpu_head\":%s"
-        ",\"has_mtp\":%s,\"has_loopres\":%s,\"effective_nl\":%d,\"has_recall\":%s,\"recall_auto\":%s,\"recall_min_score\":%.2f"
+        ",\"has_mtp\":%s,\"has_loopres\":%s,\"effective_nl\":%d,\"has_recall\":%s,\"recall_auto\":%s,\"recall_min_score\":%.2f,\"recall_corpus_stats\":%s"
         ",\"recall_arbiter\":\"%s\",\"tool_parser\":\"%s\",\"multimodal_ready\":%s,\"vision_gpu_active\":%s"
         ",\"vpu_enabled\":%s,\"image_gen_ready\":%s,\"can_batch\":%s,\"effective_batch_cap\":%d"
         ",\"kv_mib\":%.2f,\"rss_mib\":%.2f,\"uptime_s\":%.1f"
@@ -1628,6 +1642,7 @@ static void handle_health(ServerState *srv, TriPiHttpConn *conn) {
         srv->recall ? "true" : "false",
         (srv->recall && srv->recall_auto) ? "true" : "false",
         srv->recall_min_score_explicit ? srv->recall_min_score : (srv->recall_auto ? TRIPI_RECALL_DEFAULT_MIN_SCORE : 0.0),
+        (srv->recall && srv->recall_corpus_stats) ? "true" : "false",
         tripi_recall_arbiter_mode_name(srv->recall_arbiter_mode),
         tripi_tool_parser_mode_name(srv->tool_parser),
         hs.primary_has_mm ? "true" : "false",
@@ -2230,6 +2245,13 @@ static void handle_recall_query(ServerState *srv, TriPiHttpConn *conn, const Htt
     if (top_k > 64) top_k = 64;
     bool allow_fm   = tripi_json_get_bool(j, "allow_fm", true);
     bool distill    = tripi_json_get_bool(j, "distill", false);
+    bool want_corpus_stats = tripi_json_get_bool(j, "corpus_stats", false);
+    if (want_corpus_stats && (!srv->recall_corpus_stats || !tripi_recall_store_corpus_stats_enabled(srv->recall))) {
+        tripi_json_free(j);
+        (void)send_http_error(conn, 400, "Bad Request",
+                              "corpus_stats requires server opt-in (--recall-corpus-stats)");
+        return;
+    }
     int64_t raw_mc  = tripi_json_get_i64(j, "max_chars", 6000);
     size_t max_ch   = (raw_mc > 0 && raw_mc <= 65536) ? (size_t)raw_mc : 6000u;
 
@@ -2359,6 +2381,41 @@ static void handle_recall_query(ServerState *srv, TriPiHttpConn *conn, const Htt
             tripi_jb_putc(&jb, ']');
             tripi_recall_spans_free(spans, n_spans);
         }
+    }
+
+    if (want_corpus_stats) {
+        int64_t raw_sk = tripi_json_get_i64(j, "corpus_stats_top_k", 10);
+        if (raw_sk < 1) raw_sk = 1;
+        if (raw_sk > 64) raw_sk = 64;
+        bool cs_inc_num   = tripi_json_get_bool(j, "corpus_stats_include_numeric", false);
+        bool cs_exc_stop  = tripi_json_get_bool(j, "corpus_stats_exclude_stopwords", true);
+        int64_t cs_minlen = tripi_json_get_i64(j, "corpus_stats_min_len", 2);
+        if (cs_minlen < 1) cs_minlen = 1;
+        if (cs_minlen > 32) cs_minlen = 32;
+        TriPiRecallCorpusStatsResult cstats;
+        memset(&cstats, 0, sizeof(cstats));
+        if (tripi_recall_store_query_corpus_stats(
+                srv->recall, is_priv ? &scope : NULL, (size_t)raw_sk,
+                cs_inc_num, cs_exc_stop, (size_t)cs_minlen, &cstats) == 0) {
+            tripi_jb_printf(&jb,
+                ",\"corpus_stats\":{\"mode\":\"%s\",\"distinct_from_llm_aggregation\":true"
+                ",\"source\":\"tripi_stats_top_terms\",\"total_terms\":%llu,\"distinct_terms\":%llu"
+                ",\"exclude_stopwords\":%s,\"include_numeric\":%s,\"min_len\":%zu,\"top_terms\":[",
+                cstats.mode[0] ? cstats.mode : TRIPI_RECALL_CORPUS_STATS_MODE,
+                (unsigned long long)cstats.total_terms,
+                (unsigned long long)cstats.distinct_terms,
+                cstats.exclude_stopwords ? "true" : "false",
+                cstats.include_numeric ? "true" : "false",
+                cstats.min_len);
+            for (size_t ci = 0u; ci < cstats.count; ci++) {
+                if (ci > 0u) tripi_jb_putc(&jb, ',');
+                tripi_jb_puts(&jb, "{\"term\":");
+                tripi_jb_cstr(&jb, cstats.terms[ci].term ? cstats.terms[ci].term : "");
+                tripi_jb_printf(&jb, ",\"freq\":%llu}", (unsigned long long)cstats.terms[ci].freq);
+            }
+            tripi_jb_puts(&jb, "]}");
+        }
+        tripi_recall_corpus_stats_result_free(&cstats);
     }
 
     tripi_jb_putc(&jb, '}');
@@ -3244,6 +3301,64 @@ static int server_recall_prompt_query_cb(
     ServerState *srv = c->srv;
     c->rres->attempted = true;
 
+    /* Opt-in programmatic lexical corpus statistics (--recall-corpus-stats, default OFF).
+     * Distinct from LLM-only aggregation: queries tripi_stats_top_terms() in libtripi_recall. */
+    if (srv->recall_corpus_stats && tripi_recall_store_corpus_stats_enabled(srv->recall)) {
+        size_t stats_k = 10u;
+        if (tripi_recall_query_wants_corpus_stats(query_text, query_len, &stats_k)) {
+            double qt0 = tripi_mono_sec();
+            TriPiRecallCorpusStatsResult cstats;
+            memset(&cstats, 0, sizeof(cstats));
+            int crc = tripi_recall_store_query_corpus_stats(
+                srv->recall, c->has_private_scope ? &c->scope : NULL,
+                stats_k, false, true, 2u, &cstats);
+            double query_ms = (tripi_mono_sec() - qt0) * 1e3;
+            if (crc == 0 && cstats.count > 0u) {
+                char *merged = NULL;
+                size_t merged_len = 0u;
+                char src_csv[256] = {0};
+                size_t eff_mc = (dyn_max_chars > 0u) ? dyn_max_chars : 2048u;
+                if (tripi_recall_pack_corpus_stats_turn(
+                        &cstats, query_text, query_len, eff_mc, max_prompt_toks,
+                        count_toks_fn, count_ctx, &merged, &merged_len,
+                        src_csv, sizeof(src_csv)) == 0 && merged && merged_len > 0u) {
+                    pthread_mutex_lock(&srv->stat_mu);
+                    srv->recall_queries++;
+                    if (c->auto_triggered) srv->recall_auto_injects++;
+                    pthread_mutex_unlock(&srv->stat_mu);
+
+                    c->rres->injected              = true;
+                    c->rres->top_score             = 100.0;
+                    c->rres->query_ms              = query_ms;
+                    c->rres->corpus_stats_used     = true;
+                    c->rres->corpus_total_terms    = cstats.total_terms;
+                    c->rres->corpus_distinct_terms = cstats.distinct_terms;
+                    snprintf(c->rres->sources_csv, sizeof(c->rres->sources_csv), "%s", src_csv);
+                    c->rres->decision.injected          = true;
+                    c->rres->decision.top_score         = 100.0;
+                    c->rres->decision.measured_query_ms = query_ms;
+                    snprintf(c->rres->decision.sources_csv,
+                             sizeof(c->rres->decision.sources_csv), "%s", src_csv);
+
+                    tripi_metrics_observe_recall_query_duration(srv->metrics, query_ms * 1e-3);
+                    tripi_metrics_inc_recall_query(srv->metrics, true, 0u);
+                    if (out_top_score) *out_top_score = 100.0;
+                    if (out_injected) *out_injected = true;
+                    if (out_merged_turn) *out_merged_turn = merged;
+                    else free(merged);
+                    if (out_merged_len) *out_merged_len = merged_len;
+                    if (out_sources_csv && sources_cap > 0u) {
+                        snprintf(out_sources_csv, sources_cap, "%s", src_csv);
+                    }
+                    tripi_recall_corpus_stats_result_free(&cstats);
+                    return 0;
+                }
+                free(merged);
+            }
+            tripi_recall_corpus_stats_result_free(&cstats);
+        }
+    }
+
     /* Phase 4.5 (R2+R3): Scoped dual episodic/repo readback with adaptive 40/60 budget + rollover */
     if (c->has_private_scope) {
         TriPiRecallHit *ep_hits = NULL, *repo_hits = NULL;
@@ -3491,8 +3606,16 @@ static void server_prepare_recall_for_json_msgs(
     pre_in.budget_mode          = budget_mode;
     pre_in.budget_mode_explicit = budget_mode_explicit;
 
-    /* Pre-search fast skip runs BEFORE extra recall token count or store lookup! */
-    if (!tripi_recall_arbiter_pre_check(srv->arbiter, &pre_in, &out->decision)) {
+    /* Pre-search fast skip runs BEFORE extra recall token count or store lookup!
+     * Bypass pre-check when opt-in --recall-corpus-stats is enabled and the query explicitly
+     * asks for corpus lexical term statistics (unless caller explicitly disabled recall). */
+    bool bypass_for_corpus_stats =
+        (srv->recall_corpus_stats &&
+         tripi_recall_store_corpus_stats_enabled(srv->recall) &&
+         (!use_recall_explicit || use_recall) &&
+         tripi_recall_query_wants_corpus_stats(last_jc->v.str.s, last_jc->v.str.len, NULL));
+    if (!bypass_for_corpus_stats &&
+        !tripi_recall_arbiter_pre_check(srv->arbiter, &pre_in, &out->decision)) {
         out->attempted = (out->decision.reason != TRIPI_RECALL_REASON_EXPLICIT_DISABLED);
         out->injected  = false;
         out->top_score = 0.0;
@@ -12833,6 +12956,7 @@ int tripi_server_app_init(TriPiServerApp **out_app,
     srv->recall_auto               = cfg->recall_auto;
     srv->recall_min_score          = cfg->recall_min_score;
     srv->recall_min_score_explicit = cfg->recall_min_score_explicit;
+    srv->recall_corpus_stats       = cfg->recall_corpus_stats;
     srv->recall_arbiter_mode       = cfg->recall_arbiter_mode;
     srv->tool_parser               = cfg->tool_parser;
     srv->default_include_stats     = cfg->default_include_stats;
@@ -13067,6 +13191,12 @@ int tripi_server_app_init(TriPiServerApp **out_app,
         if (!srv->recall) {
             app_set_err(err_buf, err_cap, "failed to open recall store");
             goto fail;
+        }
+        if (srv->recall_corpus_stats) {
+            if (tripi_recall_store_set_corpus_stats(srv->recall, true) != 0) {
+                app_set_err(err_buf, err_cap, "failed to enable --recall-corpus-stats on recall store");
+                goto fail;
+            }
         }
     }
 
@@ -13460,6 +13590,7 @@ static void print_usage(const char *prog) {
         "  --index-dir <path>         Incrementally index directory on startup (enables recall; default DB <path>/.tripi-recall)\n"
         "  --recall-auto              Auto-inject recall on /v1/chat/completions and /api/chat unless use_recall=false\n"
         "  --recall-min-score <f>     Minimum relevance score for recall injection (default: 2.5 with --recall-auto, 0.0 explicit)\n"
+        "  --recall-corpus-stats      Opt-in programmatic lexical term counter (tripi_stats_top_terms; default: off; distinct from LLM-only aggregation)\n"
         "  --recall-overwrite         Clear recall directory on startup\n"
         "  --recall-top-k <n>         Default recall top-K (default: 4)\n"
         "  --recall-embed-dim <n>     Enable HNSW dense recall embeddings (e.g. 128)\n"
@@ -13581,6 +13712,8 @@ int tripi_server_app_main(int argc, char **argv) {
     bool        recall_auto = false;
     double      recall_min_score = TRIPI_RECALL_DEFAULT_MIN_SCORE;
     bool        recall_min_score_explicit = false;
+    bool        recall_corpus_stats = false;
+    bool        recall_corpus_stats_cli_set = false;
     int         recall_k    = 4;
     int         recall_edim = 0;
     bool        recall_edim_explicit = false;
@@ -13849,6 +13982,14 @@ int tripi_server_app_main(int argc, char **argv) {
         else if (strcmp(a, "--recall-min-score") == 0 && i + 1 < argc) {
             recall_min_score = strtod(argv[++i], NULL);
             recall_min_score_explicit = true;
+        }
+        else if (strcmp(a, "--recall-corpus-stats") == 0) {
+            recall_corpus_stats = true;
+            recall_corpus_stats_cli_set = true;
+        }
+        else if (strcmp(a, "--no-recall-corpus-stats") == 0) {
+            recall_corpus_stats = false;
+            recall_corpus_stats_cli_set = true;
         }
         else if (strcmp(a, "--recall-overwrite") == 0) recall_ow = true;
         else if (strcmp(a, "--recall-top-k") == 0 && i + 1 < argc) recall_k = atoi(argv[++i]);
@@ -14376,6 +14517,13 @@ int tripi_server_app_main(int argc, char **argv) {
             }
         }
     }
+    if (!recall_corpus_stats_cli_set) {
+        const char *env_rcs = getenv("TRIPI_RECALL_CORPUS_STATS");
+        if (env_rcs && (strcmp(env_rcs, "1") == 0 || strcasecmp(env_rcs, "true") == 0 ||
+                        strcasecmp(env_rcs, "on") == 0)) {
+            recall_corpus_stats = true;
+        }
+    }
     if (!otel_endpoint) {
         const char *env_oe = getenv("TRIPI_OTEL_ENDPOINT");
         if (env_oe && env_oe[0]) otel_endpoint = env_oe;
@@ -14573,6 +14721,7 @@ int tripi_server_app_main(int argc, char **argv) {
     srv.recall_auto               = recall_auto;
     srv.recall_min_score          = recall_min_score;
     srv.recall_min_score_explicit = recall_min_score_explicit;
+    srv.recall_corpus_stats       = recall_corpus_stats;
     srv.recall_arbiter_mode       = recall_arbiter_mode;
     srv.tool_parser               = tool_parser;
     srv.default_include_stats     = inc_stats;
@@ -14932,6 +15081,14 @@ int tripi_server_app_main(int argc, char **argv) {
         tripi_pin_recall_a520();
         srv.recall = tripi_recall_store_open_ex(recall_dir, NULL, NULL, recall_ow, recall_edim, recall_egguf);
         if (has_saved) (void)pthread_setaffinity_np(pthread_self(), sizeof(saved_mask), &saved_mask);
+        if (srv.recall && srv.recall_corpus_stats) {
+            if (tripi_recall_store_set_corpus_stats(srv.recall, true) == 0) {
+                fprintf(stderr, "[tripi-server] opt-in recall corpus stats enabled (mode=%s, distinct_from_llm_aggregation=true)\n",
+                        TRIPI_RECALL_CORPUS_STATS_MODE);
+            } else {
+                fprintf(stderr, "[tripi-server] warning: --recall-corpus-stats unavailable in loaded libtripi_recall\n");
+            }
+        }
         if (srv.recall && srv.recall_index_dir[0] &&
             tripi_auth_mode(&srv.auth) != TRIPI_AUTH_MODE_SCOPED) {
             TriPiModelLease rlease;

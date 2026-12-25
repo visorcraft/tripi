@@ -2,7 +2,7 @@
 
 [TriPi documentation](../README.md) · [Docs Index](README.md)
 
-TriPi keeps attention memory fixed as the session grows. The default `W_global=2048, S=64` reserves 64 positions for the start of the prompt and keeps recent tokens in the remaining slots. Cortex-A520 cores retrieve older passages with MongrelDB v0.70.4 using a persistent `TRM1` v2 sidecar (DF tables, chunk coordinates, file manifest, and tombstones), identifier sub-tokenization (`snake_case`, `CamelCase`, `UTF-8`), multi-signal top-K re-ranking with mixed symbol+NL fusion and a casual-chat relevance floor (`--recall-min-score 2.5`), canonical coordinate span stitching with post-stitch retrieval rank & corroboration restoration (`best_rank`, `hit_count`), strict rank-weighted token-budgeted distillation (`tripi_recall_compute_budget()` / `tripi_recall_pack_user_turn_ex()` verified against `min(tmax, effective_context_window)` so recall never triggers HTTP 400 overflows), and budgeted multi-hop planning. For global word-frequency and occurrence-count questions that sparse top-k retrieval alone cannot solve, TriPi also provides an explicit opt-in single-pass A520 lexical statistics engine (`enable_corpus_stats=True`, off by default), and `scripts/run_agent_gauntlet.sh --recall-eval` provides reproducible retrieval-quality evaluation (live CIX P1 `SmolSwarm-9B + NPU` at `--tmax 2048` with `--index-dir csrc --recall-auto` over `172` files / `7,720` chunks, `embed_dim=128`: cold index **`6.61 s`**, incremental `POST /v1/recall/reindex` **`4.50 ms`**, **`100%` HTTP 200**, **`100%` `recall_at_k`**, **`100%` `span_coverage`**, and **`66.7%` `task_pass_rate`** (`2/3`)).
+TriPi keeps attention memory fixed as the session grows. The default `W_global=2048, S=64` reserves 64 positions for the start of the prompt and keeps recent tokens in the remaining slots. Cortex-A520 cores retrieve older passages with MongrelDB v0.70.4 using a persistent `TRM1` v2 sidecar (DF tables, chunk coordinates, file manifest, and tombstones), identifier sub-tokenization (`snake_case`, `CamelCase`, `UTF-8`), multi-signal top-K re-ranking with mixed symbol+NL fusion and a casual-chat relevance floor (`--recall-min-score 2.5`), canonical coordinate span stitching with post-stitch retrieval rank & corroboration restoration (`best_rank`, `hit_count`), strict rank-weighted token-budgeted distillation (`tripi_recall_compute_budget()` / `tripi_recall_pack_user_turn_ex()` verified against `min(tmax, effective_context_window)` so recall never triggers HTTP 400 overflows), and budgeted multi-hop planning. For global word-frequency and occurrence-count questions that sparse top-k retrieval alone cannot solve, TriPi provides an explicit opt-in **programmatic lexical term counter** (`--recall-corpus-stats` / `TRIPI_RECALL_CORPUS_STATS=1`, **default OFF** across CLI and server; distinct from LLM-only aggregation and explicitly tagged `"mode": "programmatic_lexical_counter"` in prompt output and JSON telemetry). `scripts/run_agent_gauntlet.sh --recall-eval` provides reproducible retrieval-quality evaluation (live CIX P1 `SmolSwarm-9B + NPU` at `--tmax 2048` with `--index-dir csrc --recall-auto` over `172` files / `7,720` chunks, `embed_dim=128`: cold index **`6.61 s`**, incremental `POST /v1/recall/reindex` **`4.50 ms`**, **`100%` HTTP 200**, **`100%` `recall_at_k`**, **`100%` `span_coverage`**, and **`66.7%` `task_pass_rate`** (`2/3`)).
 
 ## Where the 19.12 MiB goes
 
@@ -61,13 +61,37 @@ Removing sinks roughly triples the perplexity penalty (+41.3% versus +13.4%). At
 
 Keep the default for general sessions. Set `TRIPI_GLOBAL_KV_WINDOW=8192` for the 55.12 MiB tier if you need KL < 0.30, dPPL < 10% or 5/7 native recall without retrieval.
 
+## Opt-In Programmatic Corpus Statistics (`--recall-corpus-stats`)
+
+Global word-frequency and occurrence-count queries (e.g., RULER `cwe` / `fwe`) cannot be answered by sparse top-K passage retrieval alone because no small subset of chunks contains the full corpus histogram. TriPi wires `tripi_stats_top_terms()` and `tripi_stats_term_count()` (`csrc/tripi_recall.c`) into `csrc/tripi_recall_plan.c` behind an explicit opt-in **programmatic lexical term counter** that is **strictly OFF by default** across both `tripi-cli` and `tripi-server`:
+
+- **Explicit opt-in & precedence (`CLI > env > default OFF`):** Enable via `--recall-corpus-stats` (disable explicitly with `--no-recall-corpus-stats`) or `TRIPI_RECALL_CORPUS_STATS=1`. When disabled (default), zero stats sidecars are written, prompt packing ignores frequency queries, and `POST /v1/recall/query` with `{"corpus_stats": true}` fails closed with `HTTP 400`.
+- **Distinct from LLM-only aggregation (explicit provenance tagging):** Every prompt injection, CLI stderr log, and HTTP JSON payload labels results explicitly as **`mode: "programmatic_lexical_counter"`**, **`distinct_from_llm_aggregation: true`**, and **`source: "tripi_stats_top_terms"`** (`tripi_stats.recall.corpus_stats_used`, `corpus_stats_mode`, `corpus_stats_total_terms`, `corpus_stats_distinct_terms`; `/health` exposes `"recall_corpus_stats": true|false`). Benchmark reports must never conflate Track C (programmatic lexical counter ON) with Track B (retrieval-only, LLM aggregation).
+- **Scope isolation & checksummed persistence:** Each R2 `(tenant_id, conversation_id)` partition maintains its own isolated `tripi_stats_t` histogram; when enabled, counts persist atomically to a checksummed `tripi_corpus_stats.bin` (`TCS1` v1) sidecar alongside `TRM1`.
+
+```bash
+# CLI: opt-in programmatic lexical term counter (default OFF)
+./build/tripi-cli -m /path/to/model.gguf --recall-dir /path/to/store \
+  --recall-corpus-stats --chat -n 128 -p "What are the 10 most frequent words in the indexed corpus?"
+
+# Server: opt-in programmatic lexical term counter + explicit JSON query
+./build/tripi-server -m /path/to/model.gguf --index-dir /path/to/repo \
+  --recall-auto --recall-corpus-stats --host 127.0.0.1 --port 8000
+
+curl -s http://127.0.0.1:8000/v1/recall/query \
+  -H "Content-Type: application/json" \
+  -d '{"query":"most common words","corpus_stats":true,"top_k":10}'
+```
+
 ## RULER 128K at 131,072 tokens
 
-The [3-track evaluation](../bench/ruler_128k_results_v2.json) (and [historical v1 baseline](../bench/ruler_128k_results.json)) covers ten tasks across four NVIDIA RULER categories. Each test prefills 131,072 tokens once on `Gemma 4 E2B (fast)` with `thinking=False` and automatic RoPE rebasing (`3` rebases in `0.38-0.58 s`, ~`0.16%` overhead), then snapshots the exact `19.12 MiB` FP16 KV state (~12 ms) so all three tracks run from bit-identical 128K KV state:
+### Historical 10-Task Live LLM Evaluation (`N=1` / Task)
+
+The historical [3-track evaluation](../bench/ruler_128k_results_v2.json) (and [v1 baseline](../bench/ruler_128k_results.json)) ran `N=1` sample per task across ten tasks (`10` samples total) at `131,072` tokens on `Gemma 4 E2B (fast)` with `thinking=False` and automatic RoPE rebasing (`3` rebases in `0.38-0.58 s`, ~`0.16%` overhead), snapshotting the exact `19.12 MiB` FP16 KV state (~12 ms) so all three tracks ran from bit-identical 128K KV state:
 
 1. **Track A (Bounded-KV Only, `19.12 MiB`):** No recall. Tests what survives inside the 2,048-token global window plus 64 sinks.
-2. **Track B (Retrieval-Only A520):** `MongrelDB v0.70.4` with native C BM25 corpus-IDF weighting, domain-separated hyphenated compound/UUID hashing, canonical `uint32` coordinate stitching (`neighbor_tokens=48`), corpus-IDF salient sentence distillation, and budgeted multi-hop bridge planning (`enable_corpus_stats=False`).
-3. **Track C (Retrieval + Opt-In A520 Corpus Stats):** Track B plus the explicit single-pass A520 lexical counter (`enable_corpus_stats=True`), which activates only on explicit global frequency or count queries (`stats=False` on the other 9 tasks).
+2. **Track B (Retrieval-Only A520):** `MongrelDB v0.70.4` with native C BM25 corpus-IDF weighting, domain-separated hyphenated compound/UUID hashing, canonical `uint32` coordinate stitching (`neighbor_tokens=48`), corpus-IDF salient sentence distillation, and budgeted multi-hop bridge planning (`--recall-corpus-stats` OFF).
+3. **Track C (Retrieval + Opt-In Programmatic Lexical Counter):** Track B plus `--recall-corpus-stats` (`mode="programmatic_lexical_counter"`, distinct from LLM-only aggregation), which activates only on explicit global frequency or count queries (`stats=False` on the other 9 tasks).
 
 **Sustained 128K Systems Performance:** **`453.8-456.8 tok/s`** prefill (`455.6 tok/s` mean, `286.9-288.8 s`), constant **`19.12 MiB`** resident FP16 KV (`+0.50 MiB` canonical `uint32` token store and ~2-3 MiB A520 DF/frequency tables at 128K), **`4.49 GiB`** peak RSS/HWM (unchanged from v1), **`158-267 ms`** exposed A520 flush after async overlap during prefill, **`8.2-29.6 ms`** A520 query latency, and **`39-59 tok/s`** DSpark decode on multi-token answers. Both substring and strict whole-token scoring agree identically across every task.
 
@@ -102,22 +126,37 @@ The [3-track evaluation](../bench/ruler_128k_results_v2.json) (and [historical v
 
 Historical 128K evaluation JSONs are archived in [`bench/ruler_128k_results_v2.json`](../bench/ruler_128k_results_v2.json).
 
-## Official 13-task blind 128K coverage (`1,300` unseen samples)
+### PENDING (Wave 6B): Live Pure-C LLM RULER 128K Evaluation (`N >= 20` / Task)
 
-To test generalization beyond the 10-task live suite, our blind 13-task coverage harness evaluated all 13 official NVIDIA/RULER task schemas (`100` fresh `131,072`-token samples per task = `1,300` total samples per run) using real Paul Graham essays, SQuAD v2, and HotpotQA supporting facts.
+Because the historical `bench/ruler_128k_results_v2.json` run above used `N=1` sample per task, a statistically powered **live Pure-C LLM RULER 128K** run (`N >= 20` samples per task across NVIDIA RULER categories on CIX P1 hardware) is scheduled for **Wave 6B**:
 
-After auditing the initial blind baseline ([`bench/ruler_13task_128k_v440_blind.json`](../bench/ruler_13task_128k_v440_blind.json)) and fixing all five TriPi-side retrieval gaps (domain-separated `0x1F`-prefixed compound-ID/UUID hashing in [`csrc/tripi_recall.c`](../csrc/tripi_recall.c), `pthread_rwlock_t` DF concurrency protection, atomic DF/stats sidecar persistence on reopen, Unicode proper-noun and FM-Index routing, direct-over-bridge ranking priority, intact compact paragraph retention, and cardinal-word `fwe` intent parsing), the code was locked and run once on a brand-new unseen seed (`20261216`, [`bench/ruler_13task_128k_p1_unseen_20261216.json`](../bench/ruler_13task_128k_p1_unseen_20261216.json)):
+| Wave 6B Track | Configuration | Scope & Reporting Rule | Status |
+| :--- | :--- | :--- | :--- |
+| **Track A (Bounded-KV Only)** | Pure-C `tripi-cli` / `tripi-server`, `19.12 MiB` KV, no recall | `N >= 20` samples/task, live LLM generation | **`PENDING` (Wave 6B CIX P1)** |
+| **Track B (Retrieval-Only A520)** | Pure-C + MongrelDB `v0.70.4`, `--recall-corpus-stats` **OFF** | `N >= 20` samples/task, live LLM generation | **`PENDING` (Wave 6B CIX P1)** |
+| **Track C (+ Opt-In Programmatic Counter)** | Track B + `--recall-corpus-stats` **ON** | Reported strictly separately as `programmatic_lexical_counter` (distinct from LLM-only aggregation) | **`PENDING` (Wave 6B CIX P1)** |
 
-| Metric (`1,300` fresh 128K samples, `13` official tasks) | Initial Blind Baseline (`seed=20261215`) | Locked Unseen Seed (`seed=20261216`) | Change |
+## Retrieval-Only Coverage (`no_llm`, No LLM Generation) — Unseen Blind 13-Task 128K Seeds
+
+> [!IMPORTANT]
+> The table below measures **`no_llm` retrieval-span coverage only** (`blind_a520_retrieval_only_coverage_no_llm` — checking whether retrieved spans contain the ground-truth answer/gold documents **without** running an LLM forward pass). These numbers are strictly separated from live end-to-end LLM RULER accuracy above.
+
+Each run evaluates all 13 official NVIDIA/RULER task schemas (`100` fresh `131,072`-token samples per task = `1,300` samples per seed) using real Paul Graham essays, SQuAD v2, and HotpotQA supporting facts. After auditing the initial blind baseline ([`bench/ruler_13task_128k_v440_blind.json`](../bench/ruler_13task_128k_v440_blind.json)) and fixing all five TriPi-side retrieval gaps, the retrieval planner was evaluated on **both** locked unseen blind seeds — **`20261216`** ([`bench/ruler_13task_128k_p1_unseen_20261216.json`](../bench/ruler_13task_128k_p1_unseen_20261216.json)) and **`v441`** ([`bench/ruler_13task_128k_v441_unseen_blind.json`](../bench/ruler_13task_128k_v441_unseen_blind.json)):
+
+| `no_llm` Retrieval Coverage (`1,300` samples/seed, `13` tasks) | Initial Blind Baseline (`v440`) | Unseen Blind Seed `20261216` | Unseen Blind Seed `v441` |
 | :--- | ---: | ---: | ---: |
-| **Track B (Retrieval-Only A520) Macro Coverage** | `70.74%` (`63.46%` all-match) | **`84.64%`** (`82.08%` all-match) | **`+13.90 pts`** |
-| **Track B Non-Aggregation Tasks (`11/13` avg)** | `83.54%` | **`97.27%`** | **`+13.73 pts`** |
-| **Track C (+ Opt-In A520 Stats) Macro Coverage** | `78.28%` (`71.15%` all-match) | **`97.69%`** (`97.00%` all-match) | **`+19.41 pts`** |
-| `niah_multikey_2` / `niah_multikey_3` | `40.0%` / `55.0%` | **`100.0%`** / **`100.0%`** | `+60.0` / `+45.0 pts` |
-| `vt` (5-variable multi-hop tracking) | `81.0%` (`5.0%` all-5) | **`100.0%`** (**`100.0%` all-5**) | `+19.0 pts` (`+95%` all-5) |
-| `cwe` / `fwe` (Track C opt-in stats) | `98.7%` / `0.67%` | **`100.0%`** / **`100.0%`** | `+1.3` / `+99.33 pts` |
-| `qa_1` (SQuAD v2 128K, strict doc+answer) | `66.0%` | **`80.0%`** (`90.0%` gold-doc, `83.0%` ans) | `+14.0 pts` |
-| `qa_2` (HotpotQA 2-hop 128K, both docs) | `75.5%` (`61.0%` both) | **`90.5%`** (**`83.0%` both**) | `+15.0 pts` (`+22%` both) |
+| **Track B (Retrieval-Only A520) Macro Coverage** | `70.74%` (`63.46%` all-match) | **`84.64%`** (`82.08%` all-match) | **`78.34%`** (`77.08%` all-match) |
+| **Track C (+ Opt-In Programmatic Counter) Macro Coverage** | `78.28%` (`71.15%` all-match) | **`97.69%`** (`97.00%` all-match) | **`93.62%`** (`92.46%` all-match) |
+| `niah_single_1` / `single_2` / `single_3` | `100.0%` / `100.0%` / `100.0%` | `100.0%` / `100.0%` / `100.0%` | `100.0%` / `100.0%` / `100.0%` |
+| `niah_multikey_1` / `multikey_2` / `multikey_3` | `100.0%` / `40.0%` / `55.0%` | `100.0%` / `100.0%` / `100.0%` | `100.0%` / `100.0%` / `100.0%` |
+| `niah_multivalue` / `niah_multiquery` | `100.0%` / `99.50%` | `99.75%` / `99.75%` | `99.50%` / `100.0%` |
+| `vt` (5-variable multi-hop tracking) | `81.0%` (`5.0%` all-5) | `100.0%` (`100.0%` all-5) | `100.0%` (`100.0%` all-5) |
+| `cwe` (Track B -> Track C programmatic counter) | `2.00%` -> `100.0%` | `2.70%` -> `100.0%` | `0.80%` -> `100.0%` |
+| `fwe` (Track B -> Track C programmatic counter) | `0.67%` -> `0.67%` | `27.67%` -> `100.0%` | `0.67%` -> `100.0%` |
+| `qa_1` (SQuAD v2 128K, strict doc+answer) | `66.0%` (`72.0%` doc) | **`80.0%`** (`90.0%` doc, `83.0%` ans) | **`39.0%`** (`44.0%` doc, `44.0%` ans) |
+| `qa_2` (HotpotQA 2-hop 128K, both docs) | `75.5%` (`61.0%` both) | **`90.5%`** (`83.0%` both) | **`78.5%`** (`65.0%` both) |
+
+**Seed variance note (`20261216` vs `v441`):** Both unseen blind seeds achieve `99.5%–100.0%` across all 9 NIAH + variable-tracking tasks and `100.0%` on `cwe`/`fwe` only when the opt-in programmatic lexical counter (Track C) is enabled (`0.67%–27.67%` retrieval-only Track B). On open-domain QA, lexical-only BM25 shows strong seed sensitivity — dropping on `v441` from `80.0%` to **`39.0%`** on `qa_1` (`44.0%` gold-doc) and `90.5%` to **`78.5%`** on `qa_2` (`65.0%` both docs) when SQuAD/Hotpot questions paraphrase entities with low lexical overlap, lowering overall `v441` Track B macro coverage to **`78.34%`** (`93.62%` Track C). Hybrid semantic HNSW embeddings + cross-encoder reranking address low-lexical-overlap QA (see below).
 
 ## Persistent recall on three Cortex-A520 cores
 
@@ -313,7 +352,7 @@ Automatic routing is strictly additive and can be rolled back immediately with z
 ## Recall Vector Migration (V5) & KV-Page Scoring Wave 7A/7B Experiment
 
 - **V5 Recall Vector Migration (`csrc/tripi_recall_migrate.{h,c}`):** Persists embedding provider, weights, tokenizer, dimension, pooling, instruction, and normalization identity per recall index, detects legacy static/hash stores, and performs side-by-side rebuilds with atomic swap and rollback ([Rerank & Recall Migration](RERANK_AND_RECALL_MIGRATION.md)).
-- **KV-Page Scoring Wave 7A/7B (`csrc/tripi_kv_page.{h,c}`, `csrc/tripi_v2_attn.c`, [KV-Page Scoring Design](KV_PAGE_SCORING.md)):** Strictly opt-in (`TRIPI_KV_PAGE_MODE=off|shadow|sparse`, default **`off`**) stateless FP32 min-max KV-page heuristic scorer (`16`-token pages, `kmin`/`kmax`, deterministic sink + recent + partial-tail pinning, branchless ARM64 NEON fast path) and shadow-mode per-head retained softmax mass measurement scoped strictly to `M == 1` linear full KV (`F16`/`Q8_0`, single-stream, non-speculative, non-bounded/non-rebased). Verified on host & native ARM64 (`make test-kv-page-unit` `951` ASan/TSan + `1,142` NEON checks) and live CIX P1 silicon. At `bf3d553`, `Qwen3-30B-A3B-Q4_K_M` `n_prompt=5,600`: `sparse BUDGET=0.20` decode **`+57.6%`** (`9.76 -> 15.38 tok/s`) with **`58/58` byte-exact parity**. At `239a100`, `12K–16K` `budget=0.20` roughly doubled decode (`12K` `6.10 -> 12.39 tok/s`, `16K` `5.39 -> 11.16 tok/s`) and **lost byte-exact parity**; full-budget sparse stayed byte-exact. A `12K` `budget=0.50` retrieval follow-up stayed byte-exact on one needle prompt (`6.57 -> 8.61 tok/s`) and still dropped a head (`worst_min=0.0014`). These probes are `MEASURED` and closed: keep default **`off`**, do not promote `budget=0.20` or `0.50`, do not re-run them, and do not pursue this road further. Long context stays on bounded KV + MongrelDB recall. Roll back immediately by unsetting `TRIPI_KV_PAGE_MODE` or setting `TRIPI_KV_PAGE_MODE=off`.
+- **KV-Page Scoring Wave 7A/7B (`csrc/tripi_kv_page.{h,c}`, `csrc/tripi_v4_attn.c`, [KV-Page Scoring Design](KV_PAGE_SCORING.md)):** Strictly opt-in (`TRIPI_KV_PAGE_MODE=off|shadow|sparse`, default **`off`**) stateless FP32 min-max KV-page heuristic scorer (`16`-token pages, `kmin`/`kmax`, deterministic sink + recent + partial-tail pinning, branchless ARM64 NEON fast path) and shadow-mode per-head retained softmax mass measurement scoped strictly to `M == 1` linear full KV (`F16`/`Q8_0`, single-stream, non-speculative, non-bounded/non-rebased). Verified on host & native ARM64 (`make test-kv-page-unit` `951` ASan/TSan + `1,142` NEON checks) and live CIX P1 silicon. At `bf3d553`, `Qwen3-30B-A3B-Q4_K_M` `n_prompt=5,600`: `sparse BUDGET=0.20` decode **`+57.6%`** (`9.76 -> 15.38 tok/s`) with **`58/58` byte-exact parity**. At `239a100`, `12K–16K` `budget=0.20` roughly doubled decode (`12K` `6.10 -> 12.39 tok/s`, `16K` `5.39 -> 11.16 tok/s`) and **lost byte-exact parity**; full-budget sparse stayed byte-exact. A `12K` `budget=0.50` retrieval follow-up stayed byte-exact on one needle prompt (`6.57 -> 8.61 tok/s`) and still dropped a head (`worst_min=0.0014`). These probes are `MEASURED` and closed: keep default **`off`**, do not promote `budget=0.20` or `0.50`, do not re-run them, and do not pursue this road further. Long context stays on bounded KV + MongrelDB recall. Roll back immediately by unsetting `TRIPI_KV_PAGE_MODE` or setting `TRIPI_KV_PAGE_MODE=off`.
 
 ## Privacy, Retention & Rollback Summary
 

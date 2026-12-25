@@ -84,13 +84,13 @@ pkg-config --variable=recipesdir tripi
 | CMake Target | Shared Library | Primary Header |
 | :--- | :--- | :--- |
 | `TriPi::engine` | `libtripi_engine.so.1` | `tripi_engine_abi.h` |
-| `TriPi::v2` | `libtripi_v2.so.1` | `tripi_v2.h` |
+| `TriPi::runtime_int` | `libtripi_runtime_int.so.1` | *(internal runtime DSO)* |
 | `TriPi::v4` | `libtripi_v4.so.1` | `tripi_v4.h` |
 | `TriPi::npu` | `libtripi_npu.so.1` | `tripi_npu.h` |
 | `TriPi::cix` | `libtripi_cix.so.1` | `tripi_cix.h` |
 | `TriPi::vision` | `libtripi_vision.so.1` | `tripi_vision.h` |
 | `TriPi::vpu` | `libtripi_vpu.so.1` | `tripi_vpu.h` |
-| `TriPi::recall` | `libtripi_recall.so.1` | `tripi_version.h` |
+| `TriPi::recall` | `libtripi_recall.so.1` | `tripi_recall.h` |
 
 It also validates and exports `TriPi_PREFIX`, `TriPi_INCLUDE_DIR`, `TriPi_LIBRARY_DIR`, `TriPi_SHADER_DIR`, `TriPi_RECIPE_DIR`, `TriPi_VERSION`, and `TriPi_SOVERSION`.
 
@@ -98,9 +98,9 @@ It also validates and exports `TriPi_PREFIX`, `TriPi_INCLUDE_DIR`, `TriPi_LIBRAR
 cmake_minimum_required(VERSION 3.16)
 project(my_tripi_app LANGUAGES C)
 
-find_package(TriPi 1.15 REQUIRED CONFIG)
+find_package(TriPi 2.0 REQUIRED CONFIG)
 # Optional: require additional components explicitly:
-# find_package(TriPi 1.15 REQUIRED CONFIG COMPONENTS engine v2 npu cix)
+# find_package(TriPi 2.0 REQUIRED CONFIG COMPONENTS engine runtime_int v4 npu cix)
 
 add_executable(my_tripi_app main.c)
 target_link_libraries(my_tripi_app PRIVATE TriPi::engine)

@@ -112,6 +112,17 @@ typedef tripi_recall_raw_result_t *(*fn_tr_query_ex_t)(
 typedef void (*fn_tr_res_free_t)(tripi_recall_raw_result_t *);
 typedef size_t  (*fn_tr_export_df_t)(void *, uint64_t *, uint32_t *, uint32_t *, size_t);
 typedef int32_t (*fn_tr_import_df_t)(void *, uint64_t, const uint32_t *, const uint32_t *, size_t);
+typedef void *(*fn_tr_stats_create_t)(void);
+typedef void *(*fn_tr_stats_create_scoped_t)(const char *);
+typedef void  (*fn_tr_stats_reset_t)(void *);
+typedef void  (*fn_tr_stats_free_t)(void *);
+typedef int32_t (*fn_tr_stats_ingest_t)(void *, const uint8_t *, size_t, int);
+typedef int32_t (*fn_tr_stats_import_t)(void *, const uint8_t *, size_t,
+                                        const uint64_t *, const uint64_t *, const uint64_t *, size_t);
+typedef uint64_t (*fn_tr_stats_term_count_t)(const void *, const uint8_t *, size_t);
+typedef void  (*fn_tr_stats_summary_t)(const void *, uint64_t *, uint64_t *);
+typedef void  (*fn_tr_stats_res_free_t)(TriPiRecallTermResult *);
+typedef TriPiRecallTermResult *(*fn_tr_stats_top_terms_t)(const void *, size_t, int, int, size_t);
 
 /* Per-chunk source coordinate record (indexed by chunk_id) */
 typedef struct {
@@ -223,6 +234,21 @@ struct TriPiRecallStore {
     fn_tr_res_free_t  tr_res_free;
     fn_tr_export_df_t tr_export_df;
     fn_tr_import_df_t tr_import_df;
+
+    /* Opt-in programmatic lexical corpus counter (tripi_stats_* in libtripi_recall.so; default OFF) */
+    bool                       corpus_stats_enabled;
+    bool                       corpus_stats_dirty;
+    void                      *corpus_stats;
+    fn_tr_stats_create_t       stats_create;
+    fn_tr_stats_create_scoped_t stats_create_scoped;
+    fn_tr_stats_reset_t        stats_reset;
+    fn_tr_stats_free_t         stats_free;
+    fn_tr_stats_ingest_t       stats_ingest_utf8;
+    fn_tr_stats_import_t       stats_import_counts;
+    fn_tr_stats_term_count_t   stats_term_count;
+    fn_tr_stats_summary_t      stats_summary;
+    fn_tr_stats_res_free_t     stats_result_free;
+    fn_tr_stats_top_terms_t    stats_top_terms;
 };
 
 /* ============================================================================
@@ -1286,6 +1312,179 @@ static int recall_meta_load_unlocked(TriPiRecallStore *rs) {
     return 0;
 }
 
+/* ============================================================================
+ * 3b. Opt-In Corpus Lexical Counter Sidecar Persistence (tripi_corpus_stats.bin)
+ * ============================================================================ */
+#define TRIPI_CORPUS_STATS_MAGIC     0x31534354u /* "TCS1" */
+#define TRIPI_CORPUS_STATS_VERSION   1u
+#define TRIPI_CORPUS_STATS_MAX_TERMS 2000000u
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t n_terms;
+    uint32_t reserved;
+    uint64_t payload_fnv64;
+} CorpusStatsDiskHdr;
+
+typedef struct {
+    uint32_t term_len;
+    uint32_t reserved;
+    uint64_t freq;
+} CorpusStatsDiskRec;
+
+static int corpus_stats_save_locked(TriPiRecallStore *rs) {
+    if (!rs || !rs->corpus_stats_enabled || !rs->corpus_stats || !rs->db_dir[0] ||
+        !rs->stats_summary || !rs->stats_top_terms || !rs->stats_result_free) {
+        return 0;
+    }
+    uint64_t total_terms = 0u, distinct_terms = 0u;
+    rs->stats_summary(rs->corpus_stats, &total_terms, &distinct_terms);
+    (void)total_terms;
+    if (distinct_terms > TRIPI_CORPUS_STATS_MAX_TERMS) {
+        distinct_terms = TRIPI_CORPUS_STATS_MAX_TERMS;
+    }
+    TriPiRecallTermResult *tr = rs->stats_top_terms(rs->corpus_stats, (size_t)distinct_terms, 1, 0, 1u);
+    if (!tr) return -1;
+
+    size_t payload_bytes = 0u;
+    for (size_t i = 0; i < tr->count; i++) {
+        if (tr->text_lens[i] == 0u || tr->text_lens[i] > 256u) continue;
+        payload_bytes += sizeof(CorpusStatsDiskRec) + (size_t)tr->text_lens[i];
+    }
+    uint8_t *payload = payload_bytes ? (uint8_t *)malloc(payload_bytes) : NULL;
+    if (payload_bytes > 0u && !payload) {
+        rs->stats_result_free(tr);
+        return -1;
+    }
+    size_t off = 0u;
+    uint32_t n_written = 0u;
+    for (size_t i = 0; i < tr->count; i++) {
+        uint64_t ln = tr->text_lens[i];
+        if (ln == 0u || ln > 256u) continue;
+        CorpusStatsDiskRec rec;
+        rec.term_len = (uint32_t)ln;
+        rec.reserved = 0u;
+        rec.freq     = tr->freqs[i];
+        memcpy(payload + off, &rec, sizeof(rec));
+        off += sizeof(rec);
+        memcpy(payload + off, tr->text_buf + tr->text_offs[i], (size_t)ln);
+        off += (size_t)ln;
+        n_written++;
+    }
+    rs->stats_result_free(tr);
+
+    CorpusStatsDiskHdr hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic         = TRIPI_CORPUS_STATS_MAGIC;
+    hdr.version       = TRIPI_CORPUS_STATS_VERSION;
+    hdr.n_terms       = n_written;
+    hdr.payload_fnv64 = payload_bytes ? fnv1a_bytes64(payload, off) : fnv1a_bytes64("", 0u);
+
+    char path[1152], tmp[1216];
+    int pn = snprintf(path, sizeof(path), "%s/tripi_corpus_stats.bin", rs->db_dir);
+    int tn = snprintf(tmp,  sizeof(tmp),  "%s/tripi_corpus_stats.bin.tmp.%ld",
+                      rs->db_dir, (long)getpid());
+    if (pn < 0 || (size_t)pn >= sizeof(path) || tn < 0 || (size_t)tn >= sizeof(tmp)) {
+        free(payload);
+        return -1;
+    }
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        free(payload);
+        return -1;
+    }
+    int rc = write_all_fd(fd, &hdr, sizeof(hdr));
+    if (rc == 0 && off > 0u) rc = write_all_fd(fd, payload, off);
+    if (rc == 0 && fsync(fd) != 0) rc = -1;
+    if (close(fd) != 0) rc = -1;
+    free(payload);
+    if (rc != 0) { unlink(tmp); return -1; }
+    if (rename(tmp, path) != 0) { unlink(tmp); return -1; }
+    return 0;
+}
+
+static int corpus_stats_load_locked(TriPiRecallStore *rs) {
+    if (!rs || !rs->corpus_stats || !rs->db_dir[0] || !rs->stats_import_counts) return 0;
+    char path[1152];
+    int pn = snprintf(path, sizeof(path), "%s/tripi_corpus_stats.bin", rs->db_dir);
+    if (pn < 0 || (size_t)pn >= sizeof(path)) return -1;
+
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return (errno == ENOENT) ? 0 : -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(CorpusStatsDiskHdr)) {
+        close(fd);
+        return -1;
+    }
+    CorpusStatsDiskHdr hdr;
+    if (read_all_fd(fd, &hdr, sizeof(hdr)) != 0 ||
+        hdr.magic != TRIPI_CORPUS_STATS_MAGIC || hdr.version != TRIPI_CORPUS_STATS_VERSION ||
+        hdr.n_terms > TRIPI_CORPUS_STATS_MAX_TERMS) {
+        close(fd);
+        return -1;
+    }
+    uint64_t payload_u64 = (uint64_t)st.st_size - (uint64_t)sizeof(hdr);
+    if (payload_u64 > (uint64_t)256u * 1024u * 1024u) {
+        close(fd);
+        return -1;
+    }
+    size_t payload_bytes = (size_t)payload_u64;
+    uint8_t *payload = payload_bytes ? (uint8_t *)malloc(payload_bytes) : NULL;
+    if (payload_bytes > 0u && !payload) {
+        close(fd);
+        return -1;
+    }
+    if (payload_bytes > 0u && read_all_fd(fd, payload, payload_bytes) != 0) {
+        free(payload);
+        close(fd);
+        return -1;
+    }
+    close(fd);
+
+    uint64_t expect_fnv = payload_bytes ? fnv1a_bytes64(payload, payload_bytes) : fnv1a_bytes64("", 0u);
+    if (expect_fnv != hdr.payload_fnv64) {
+        free(payload);
+        return -1;
+    }
+    if (hdr.n_terms == 0u) {
+        free(payload);
+        return 0;
+    }
+
+    uint64_t *offs  = (uint64_t *)malloc((size_t)hdr.n_terms * sizeof(uint64_t));
+    uint64_t *lens  = (uint64_t *)malloc((size_t)hdr.n_terms * sizeof(uint64_t));
+    uint64_t *freqs = (uint64_t *)malloc((size_t)hdr.n_terms * sizeof(uint64_t));
+    if (!offs || !lens || !freqs) {
+        free(offs); free(lens); free(freqs); free(payload);
+        return -1;
+    }
+    size_t off = 0u;
+    size_t valid_cnt = 0u;
+    for (uint32_t i = 0u; i < hdr.n_terms; i++) {
+        if (off + sizeof(CorpusStatsDiskRec) > payload_bytes) {
+            free(offs); free(lens); free(freqs); free(payload);
+            return -1;
+        }
+        CorpusStatsDiskRec rec;
+        memcpy(&rec, payload + off, sizeof(rec));
+        off += sizeof(rec);
+        if (rec.term_len == 0u || rec.term_len > 256u || off + (size_t)rec.term_len > payload_bytes) {
+            free(offs); free(lens); free(freqs); free(payload);
+            return -1;
+        }
+        offs[valid_cnt]  = (uint64_t)off;
+        lens[valid_cnt]  = (uint64_t)rec.term_len;
+        freqs[valid_cnt] = rec.freq;
+        off += (size_t)rec.term_len;
+        valid_cnt++;
+    }
+    int32_t irc = rs->stats_import_counts(rs->corpus_stats, payload, payload_bytes,
+                                          offs, lens, freqs, valid_cnt);
+    free(offs); free(lens); free(freqs); free(payload);
+    return (irc == 0) ? 0 : -1;
+}
+
 bool tripi_recall_parse_chunk_header(
     const char *text, size_t text_len,
     char *out_doc_id, size_t doc_cap,
@@ -1793,6 +1992,16 @@ static TriPiRecallStore *recall_store_open_internal(
     rs->tr_res_free      = (fn_tr_res_free_t)(void *)rops.result_free;
     rs->tr_export_df     = rops.export_df;
     rs->tr_import_df     = rops.import_df;
+    rs->stats_create        = rops.stats_create;
+    rs->stats_create_scoped = rops.stats_create_scoped;
+    rs->stats_reset         = rops.stats_reset;
+    rs->stats_free          = rops.stats_free;
+    rs->stats_ingest_utf8   = rops.stats_ingest_utf8;
+    rs->stats_import_counts = rops.stats_import_counts;
+    rs->stats_term_count    = rops.stats_term_count;
+    rs->stats_summary       = rops.stats_summary;
+    rs->stats_result_free   = rops.stats_result_free;
+    rs->stats_top_terms     = rops.stats_top_terms;
     snprintf(rs->db_dir, sizeof(rs->db_dir), "%s", db_dir);
     if (lib_dir && lib_dir[0]) snprintf(rs->lib_dir, sizeof(rs->lib_dir), "%s", lib_dir);
     snprintf(rs->mdb_lib_path, sizeof(rs->mdb_lib_path), "%s", eff_mdb_path);
@@ -1882,6 +2091,17 @@ static TriPiRecallStore *recall_store_open_internal(
         (void)recall_meta_load_unlocked(rs);
         if (!is_partition) {
             (void)scope_registry_load_unlocked(rs);
+        }
+    }
+    if (parent_opt && parent_opt->corpus_stats_enabled &&
+        rs->stats_create && rs->stats_free && rs->stats_ingest_utf8 &&
+        rs->stats_top_terms && rs->stats_result_free && rs->stats_summary) {
+        rs->corpus_stats = (rs->is_partition && rs->bound_scope_key[0] && rs->stats_create_scoped)
+                         ? rs->stats_create_scoped(rs->bound_scope_key)
+                         : rs->stats_create();
+        if (rs->corpus_stats) {
+            rs->corpus_stats_enabled = true;
+            if (!is_new) (void)corpus_stats_load_locked(rs);
         }
     }
     return rs;
@@ -2035,6 +2255,11 @@ static int recall_store_sync_single(TriPiRecallStore *rs) {
         rc = recall_meta_save_locked(rs);
         if (rc == 0) rs->meta_dirty = false;
     }
+    if (rs->corpus_stats_enabled && rs->corpus_stats_dirty && rs->db_dir[0]) {
+        int src = corpus_stats_save_locked(rs);
+        if (src == 0) rs->corpus_stats_dirty = false;
+        else if (rc == 0) rc = src;
+    }
     pthread_rwlock_unlock(&rs->lock);
     return rc;
 }
@@ -2106,8 +2331,12 @@ void tripi_recall_store_close(TriPiRecallStore *rs) {
         pthread_mutex_destroy(&rs->scope_mu);
         rs->scope_mu_init = false;
     }
-    if ((rs->meta_dirty || rs->table_dirty) && rs->db_dir[0] && rs->tr_ctx) {
+    if ((rs->meta_dirty || rs->table_dirty || rs->corpus_stats_dirty) && rs->db_dir[0] && rs->tr_ctx) {
         (void)recall_store_sync_single(rs);
+    }
+    if (rs->corpus_stats && rs->stats_free) {
+        rs->stats_free(rs->corpus_stats);
+        rs->corpus_stats = NULL;
     }
     if (rs->tr_ctx && rs->tr_free) rs->tr_free(rs->tr_ctx);
     if (rs->tbl && rs->mdb_table_free) rs->mdb_table_free(rs->tbl);
@@ -2341,6 +2570,11 @@ static int tripi_recall_store_ingest_impl(
         for (size_t i = 0; i < n_rows; i++) {
             df_record_chunk(rs, (const char *)(t_buf + t_off[i]), (size_t)t_len[i]);
             meta_push(rs, &cmeta[i]);
+        }
+        if (rs->corpus_stats_enabled && rs->corpus_stats && rs->stats_ingest_utf8) {
+            if (rs->stats_ingest_utf8(rs->corpus_stats, (const uint8_t *)text, text_len, 1) == 0) {
+                rs->corpus_stats_dirty = true;
+            }
         }
         if (flush_now) {
             if (rs->mdb_table_flush) rs->mdb_table_flush(rs->tbl);
@@ -4796,6 +5030,383 @@ int tripi_recall_pack_user_turn(
         rs, user_query, user_query_len, hits, n_hits,
         init_max_chars, max_prompt_toks, count_toks_fn, count_ctx,
         force_raw_fallback, out_merged, out_merged_len, NULL, 0u);
+}
+
+/* ============================================================================
+ * 5b. Opt-In Programmatic Lexical Corpus Statistics (--recall-corpus-stats)
+ * ============================================================================ */
+static int recall_store_set_corpus_stats_single(TriPiRecallStore *rs, bool enabled) {
+    if (!rs) return -EINVAL;
+    pthread_rwlock_wrlock(&rs->lock);
+    if (!enabled) {
+        rs->corpus_stats_enabled = false;
+        rs->corpus_stats_dirty   = false;
+        if (rs->corpus_stats && rs->stats_free) {
+            rs->stats_free(rs->corpus_stats);
+        }
+        rs->corpus_stats = NULL;
+        pthread_rwlock_unlock(&rs->lock);
+        return 0;
+    }
+    if (!rs->stats_create || !rs->stats_free || !rs->stats_ingest_utf8 ||
+        !rs->stats_top_terms || !rs->stats_result_free || !rs->stats_summary) {
+        pthread_rwlock_unlock(&rs->lock);
+        return -ENOTSUP;
+    }
+    if (!rs->corpus_stats) {
+        rs->corpus_stats = (rs->is_partition && rs->bound_scope_key[0] && rs->stats_create_scoped)
+                         ? rs->stats_create_scoped(rs->bound_scope_key)
+                         : rs->stats_create();
+        if (!rs->corpus_stats) {
+            pthread_rwlock_unlock(&rs->lock);
+            return -ENOMEM;
+        }
+        (void)corpus_stats_load_locked(rs);
+    }
+    rs->corpus_stats_enabled = true;
+    pthread_rwlock_unlock(&rs->lock);
+    return 0;
+}
+
+int tripi_recall_store_set_corpus_stats(TriPiRecallStore *rs, bool enabled) {
+    if (!rs) return -EINVAL;
+    int rc = recall_store_set_corpus_stats_single(rs, enabled);
+    if (rc != 0) return rc;
+    if (!rs->is_partition && rs->scope_mu_init) {
+        ScopePartition **snap = NULL;
+        size_t n_snap = 0u;
+        pthread_mutex_lock(&rs->scope_mu);
+        if (rs->n_scopes > 0u) {
+            snap = (ScopePartition **)malloc(rs->n_scopes * sizeof(ScopePartition *));
+            if (snap) {
+                for (size_t i = 0u; i < rs->n_scopes; i++) {
+                    ScopePartition *p = rs->scopes[i];
+                    if (p && !p->deleted && p->store) {
+                        atomic_fetch_add_explicit(&p->refcount, 1, memory_order_relaxed);
+                        snap[n_snap++] = p;
+                    }
+                }
+            }
+        }
+        pthread_mutex_unlock(&rs->scope_mu);
+        for (size_t i = 0u; i < n_snap; i++) {
+            (void)recall_store_set_corpus_stats_single(snap[i]->store, enabled);
+            scope_part_release(snap[i]);
+        }
+        free(snap);
+    }
+    return 0;
+}
+
+bool tripi_recall_store_corpus_stats_enabled(const TriPiRecallStore *rs) {
+    if (!rs) return false;
+    TriPiRecallStore *m = (TriPiRecallStore *)rs;
+    pthread_rwlock_rdlock(&m->lock);
+    bool en = m->corpus_stats_enabled && m->corpus_stats != NULL;
+    pthread_rwlock_unlock(&m->lock);
+    return en;
+}
+
+static size_t parse_top_k_from_query(const char *q, size_t qlen) {
+    size_t best_k = 10u;
+    for (size_t i = 0u; i < qlen; i++) {
+        if (!isdigit((unsigned char)q[i])) continue;
+        if (i > 0u && (isalnum((unsigned char)q[i - 1u]) || q[i - 1u] == '_')) continue;
+        size_t j = i;
+        uint64_t val = 0u;
+        while (j < qlen && isdigit((unsigned char)q[j]) && val < 1000u) {
+            val = val * 10u + (uint64_t)(q[j] - '0');
+            j++;
+        }
+        if (j < qlen && (isalnum((unsigned char)q[j]) || q[j] == '_')) {
+            i = j;
+            continue;
+        }
+        if (val >= 1u && val <= 64u) {
+            /* Accept numbers preceded by "top " or followed by " most"/" common"/" frequent"/" word"/" term" */
+            bool ctx_ok = false;
+            size_t lo = (i >= 12u) ? (i - 12u) : 0u;
+            size_t hi = (j + 24u <= qlen) ? (j + 24u) : qlen;
+            if (mem_contains_ci(q + lo, i - lo, "top", 3u) ||
+                mem_contains_ci(q + lo, i - lo, "list", 4u) ||
+                mem_contains_ci(q + j, hi - j, "most", 4u) ||
+                mem_contains_ci(q + j, hi - j, "common", 6u) ||
+                mem_contains_ci(q + j, hi - j, "frequent", 8u) ||
+                mem_contains_ci(q + j, hi - j, "word", 4u) ||
+                mem_contains_ci(q + j, hi - j, "term", 4u)) {
+                ctx_ok = true;
+            }
+            if (ctx_ok) {
+                best_k = (size_t)val;
+                break;
+            }
+        }
+        i = j;
+    }
+    if (best_k < 1u) best_k = 1u;
+    if (best_k > 64u) best_k = 64u;
+    return best_k;
+}
+
+bool tripi_recall_query_wants_corpus_stats(
+    const char *query,
+    size_t query_len,
+    size_t *out_top_k_opt
+) {
+    if (out_top_k_opt) *out_top_k_opt = 10u;
+    if (!query || query_len < 8u) return false;
+
+    static const char *const DIRECT_PHRASES[] = {
+        "most common word",
+        "most frequent word",
+        "most common term",
+        "most frequent term",
+        "most common token",
+        "most frequent token",
+        "common words",
+        "frequent words",
+        "common terms",
+        "frequent terms",
+        "word frequency",
+        "word frequencies",
+        "term frequency",
+        "term frequencies",
+        "frequency count",
+        "lexical frequency",
+        "corpus stats",
+        "corpus statistics",
+    };
+    bool matched = false;
+    for (size_t i = 0u; i < sizeof(DIRECT_PHRASES) / sizeof(DIRECT_PHRASES[0]); i++) {
+        size_t plen = strlen(DIRECT_PHRASES[i]);
+        if (mem_contains_ci(query, query_len, DIRECT_PHRASES[i], plen)) {
+            matched = true;
+            break;
+        }
+    }
+    if (!matched && mem_contains_ci(query, query_len, "top ", 4u)) {
+        if (mem_contains_ci(query, query_len, "word", 4u) ||
+            mem_contains_ci(query, query_len, "term", 4u) ||
+            mem_contains_ci(query, query_len, "frequent", 8u) ||
+            mem_contains_ci(query, query_len, "common", 6u)) {
+            matched = true;
+        }
+    }
+    if (matched && out_top_k_opt) {
+        *out_top_k_opt = parse_top_k_from_query(query, query_len);
+    }
+    return matched;
+}
+
+void tripi_recall_corpus_stats_result_free(TriPiRecallCorpusStatsResult *res) {
+    if (!res) return;
+    if (res->terms) {
+        for (size_t i = 0u; i < res->count; i++) {
+            free(res->terms[i].term);
+        }
+        free(res->terms);
+    }
+    memset(res, 0, sizeof(*res));
+}
+
+static int recall_store_query_corpus_stats_single(
+    TriPiRecallStore *rs,
+    size_t top_k,
+    bool include_numeric,
+    bool exclude_stopwords,
+    size_t min_len,
+    TriPiRecallCorpusStatsResult *out
+) {
+    if (!rs || !out) return -EINVAL;
+    memset(out, 0, sizeof(*out));
+    snprintf(out->mode, sizeof(out->mode), "%s", TRIPI_RECALL_CORPUS_STATS_MODE);
+    out->include_numeric   = include_numeric;
+    out->exclude_stopwords = exclude_stopwords;
+    out->min_len           = (min_len > 0u) ? min_len : 1u;
+    if (top_k == 0u) top_k = 10u;
+    if (top_k > 64u) top_k = 64u;
+
+    pthread_rwlock_rdlock(&rs->lock);
+    if (!rs->corpus_stats_enabled || !rs->corpus_stats) {
+        pthread_rwlock_unlock(&rs->lock);
+        return -EPERM;
+    }
+    if (!rs->stats_top_terms || !rs->stats_result_free) {
+        pthread_rwlock_unlock(&rs->lock);
+        return -ENOTSUP;
+    }
+    TriPiRecallTermResult *tr = rs->stats_top_terms(
+        rs->corpus_stats, top_k, include_numeric ? 1 : 0,
+        exclude_stopwords ? 1 : 0, out->min_len);
+    pthread_rwlock_unlock(&rs->lock);
+
+    if (!tr) return -ENOMEM;
+    out->total_terms    = tr->total_terms;
+    out->distinct_terms = tr->distinct_terms;
+    if (tr->count > 0u) {
+        out->terms = (TriPiRecallCorpusTerm *)calloc(tr->count, sizeof(TriPiRecallCorpusTerm));
+        if (!out->terms) {
+            rs->stats_result_free(tr);
+            return -ENOMEM;
+        }
+        for (size_t i = 0u; i < tr->count; i++) {
+            size_t tlen = (size_t)tr->text_lens[i];
+            char *cp = (char *)malloc(tlen + 1u);
+            if (!cp) {
+                rs->stats_result_free(tr);
+                tripi_recall_corpus_stats_result_free(out);
+                return -ENOMEM;
+            }
+            if (tlen > 0u) memcpy(cp, tr->text_buf + tr->text_offs[i], tlen);
+            cp[tlen] = '\0';
+            out->terms[i].term = cp;
+            out->terms[i].freq = tr->freqs[i];
+            out->count++;
+        }
+    }
+    rs->stats_result_free(tr);
+    return 0;
+}
+
+int tripi_recall_store_query_corpus_stats(
+    TriPiRecallStore *rs,
+    const TriPiRecallScope *scope_opt,
+    size_t top_k,
+    bool include_numeric,
+    bool exclude_stopwords,
+    size_t min_len,
+    TriPiRecallCorpusStatsResult *out
+) {
+    if (!rs || !out) return -EINVAL;
+    if (!scope_opt || scope_opt->mode == TRIPI_RECALL_SCOPE_REPO) {
+        return recall_store_query_corpus_stats_single(
+            rs, top_k, include_numeric, exclude_stopwords, min_len, out);
+    }
+    if (!tripi_recall_scope_validate(scope_opt)) return -EINVAL;
+    if (!tripi_recall_store_corpus_stats_enabled(rs)) return -EPERM;
+
+    ScopePartition *part = scope_part_acquire(rs, scope_opt, false);
+    if (!part || !part->store) {
+        if (part) scope_part_release(part);
+        if (scope_opt->allow_repo) {
+            return recall_store_query_corpus_stats_single(
+                rs, top_k, include_numeric, exclude_stopwords, min_len, out);
+        }
+        memset(out, 0, sizeof(*out));
+        snprintf(out->mode, sizeof(out->mode), "%s", TRIPI_RECALL_CORPUS_STATS_MODE);
+        out->include_numeric   = include_numeric;
+        out->exclude_stopwords = exclude_stopwords;
+        out->min_len           = (min_len > 0u) ? min_len : 1u;
+        return 0;
+    }
+    int rc = recall_store_query_corpus_stats_single(
+        part->store, top_k, include_numeric, exclude_stopwords, min_len, out);
+    scope_part_release(part);
+    return rc;
+}
+
+uint64_t tripi_recall_store_corpus_term_count(
+    TriPiRecallStore *rs,
+    const TriPiRecallScope *scope_opt,
+    const char *term,
+    size_t term_len
+) {
+    if (!rs || !term || term_len == 0u) return 0u;
+    TriPiRecallStore *target = rs;
+    ScopePartition *part = NULL;
+    if (scope_opt && tripi_recall_scope_is_private(scope_opt)) {
+        if (!tripi_recall_scope_validate(scope_opt)) return 0u;
+        part = scope_part_acquire(rs, scope_opt, false);
+        if (!part || !part->store) {
+            if (part) scope_part_release(part);
+            return 0u;
+        }
+        target = part->store;
+    }
+    uint64_t freq = 0u;
+    pthread_rwlock_rdlock(&target->lock);
+    if (target->corpus_stats_enabled && target->corpus_stats && target->stats_term_count) {
+        freq = target->stats_term_count(target->corpus_stats, (const uint8_t *)term, term_len);
+    }
+    pthread_rwlock_unlock(&target->lock);
+    if (part) scope_part_release(part);
+    return freq;
+}
+
+int tripi_recall_pack_corpus_stats_turn(
+    const TriPiRecallCorpusStatsResult *stats,
+    const char *user_query,
+    size_t user_query_len,
+    size_t init_max_chars,
+    int32_t max_prompt_toks,
+    TriPiRecallCountToksFn count_toks_fn,
+    void *count_ctx,
+    char **out_merged,
+    size_t *out_merged_len,
+    char *out_sources_csv,
+    size_t sources_cap
+) {
+    if (!out_merged || !out_merged_len) return -EINVAL;
+    *out_merged     = NULL;
+    *out_merged_len = 0u;
+    if (out_sources_csv && sources_cap > 0u) out_sources_csv[0] = '\0';
+    if (!stats || stats->count == 0u || !user_query || user_query_len == 0u || init_max_chars == 0u) {
+        return 0;
+    }
+
+    const char *mode_tag = stats->mode[0] ? stats->mode : TRIPI_RECALL_CORPUS_STATS_MODE;
+    for (size_t take = stats->count; take >= 1u; take--) {
+        RecallStrBuf rb;
+        rsb_init(&rb, init_max_chars + user_query_len + 256u);
+        char hdr[320];
+        int hl = snprintf(
+            hdr, sizeof(hdr),
+            "<tripi_recall>\n"
+            "<tripi_corpus_stats mode=\"%s\" source=\"tripi_stats_top_terms\" "
+            "distinct_from_llm_aggregation=\"true\" total_terms=\"%llu\" distinct_terms=\"%llu\" "
+            "exclude_stopwords=\"%s\" include_numeric=\"%s\" min_len=\"%zu\">\n"
+            "Programmatic lexical term counts (computed by tripi_stats_top_terms, not LLM-only aggregation):\n",
+            mode_tag,
+            (unsigned long long)stats->total_terms,
+            (unsigned long long)stats->distinct_terms,
+            stats->exclude_stopwords ? "true" : "false",
+            stats->include_numeric ? "true" : "false",
+            stats->min_len);
+        if (hl > 0) rsb_append(&rb, hdr, (size_t)hl < sizeof(hdr) ? (size_t)hl : sizeof(hdr) - 1u);
+        for (size_t i = 0u; i < take; i++) {
+            char line[320];
+            int ll = snprintf(line, sizeof(line), "%zu. %s: %llu\n",
+                              i + 1u,
+                              stats->terms[i].term ? stats->terms[i].term : "",
+                              (unsigned long long)stats->terms[i].freq);
+            if (ll > 0) rsb_append(&rb, line, (size_t)ll < sizeof(line) ? (size_t)ll : sizeof(line) - 1u);
+        }
+        rsb_puts(&rb, "</tripi_corpus_stats>\n</tripi_recall>\n\nUser query:\n");
+        rsb_append(&rb, user_query, user_query_len);
+
+        if (!rb.oom && rb.buf) {
+            size_t stats_block_len = (rb.len > user_query_len) ? (rb.len - user_query_len) : 0u;
+            bool fits_chars = (stats_block_len <= init_max_chars + 256u);
+            bool fits_toks  = true;
+            if (fits_chars && count_toks_fn && max_prompt_toks > 0) {
+                int32_t nt = count_toks_fn(rb.buf, rb.len, count_ctx);
+                fits_toks = (nt > 0 && nt <= max_prompt_toks);
+            }
+            if (fits_chars && fits_toks) {
+                if (out_sources_csv && sources_cap > 0u) {
+                    size_t slen = 0u;
+                    out_sources_csv[0] = '\0';
+                    append_sanitized_csv_item(out_sources_csv, sources_cap, &slen,
+                                              "programmatic_lexical_counter:corpus_stats");
+                }
+                *out_merged     = rb.buf;
+                *out_merged_len = rb.len;
+                return 0;
+            }
+        }
+        free(rb.buf);
+    }
+    return 0;
 }
 
 /* ============================================================================

@@ -18,6 +18,8 @@
 #   9. --cross-link (AArch64 DSO & binary cross-link, unresolved symbol fail, empty export map fail)
 #  10. --check-reachability (production allowlist pass, empty allowlist fail, new dead .o fail,
 #      new phantom kCanonicalRoutes[] route fail, invalid allowlist phase tag fail)
+#  11. scripts/ci_check_docs.py doc-sync gate (positive real repo pass + negative: injected
+#      internal hostname, LiteRT-LM mismatch, and manifest-count drift)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -832,6 +834,76 @@ else
     else
         cat "$TMP/neg10e.log" >&2 || true
         fail "10e. Failed without naming invalid phase tag"
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# 11. scripts/ci_check_docs.py automated doc-sync gate (positive + negative self-tests)
+# ---------------------------------------------------------------------------
+if python3 "$ROOT/scripts/ci_check_docs.py" --root "$ROOT" >"$TMP/pos11a.log" 2>&1 \
+    && grep -q "ci_check_docs.py: PASS" "$TMP/pos11a.log"; then
+    pass "11a. scripts/ci_check_docs.py passes on real repository"
+else
+    cat "$TMP/pos11a.log" >&2 || true
+    fail "11a. scripts/ci_check_docs.py failed on real repository"
+fi
+
+# Helper to clone minimal repository files needed by ci_check_docs.py into an isolated temp root
+setup_doc_gate_copy() {
+    local dst="$1"
+    mkdir -p "$dst/scripts" "$dst/csrc/exports" "$dst/bench" "$dst/docs" "$dst/mk" "$dst/tests/host"
+    cp "$ROOT/VERSION" "$ROOT/Makefile" "$ROOT/README.md" "$ROOT/AGENTS.md" "$ROOT/CHANGELOG.md" "$dst/"
+    cp "$ROOT/mk/"*.mk "$dst/mk/"
+    cp "$ROOT/scripts/ci_host_suites.sh" "$ROOT/scripts/ci_check_docs.py" "$dst/scripts/"
+    cp "$ROOT/tests/host/run_section9_models.sh" "$dst/tests/host/"
+    cp "$ROOT/tests/"*.c "$dst/tests/"
+    cp "$ROOT/csrc/"*.h "$ROOT/csrc/tripi_test.c" "$dst/csrc/"
+    cp "$ROOT/csrc/exports/"*.map "$dst/csrc/exports/"
+    cp "$ROOT/bench/scoreboard.json" "$ROOT/bench/litert_lm_op6p_results.json" \
+       "$ROOT/bench/ruler_13task_128k_p1_unseen_20261216.json" \
+       "$ROOT/bench/ruler_13task_128k_v441_unseen_blind.json" "$dst/bench/"
+    cp -r "$ROOT/docs/." "$dst/docs/"
+}
+
+# 11b. Negative: injected internal hostname in a public doc MUST fail
+setup_doc_gate_copy "$TMP/doc_neg_host"
+printf '\nDo not publish agent-orange internal hostnames.\n' >> "$TMP/doc_neg_host/docs/QUICKSTART.md"
+if python3 "$ROOT/scripts/ci_check_docs.py" --root "$TMP/doc_neg_host" >"$TMP/neg11b.log" 2>&1; then
+    fail "11b. scripts/ci_check_docs.py did NOT fail on injected internal hostname"
+else
+    if grep -q "agent-orange" "$TMP/neg11b.log"; then
+        pass "11b. scripts/ci_check_docs.py catches injected internal hostname in public docs"
+    else
+        cat "$TMP/neg11b.log" >&2 || true
+        fail "11b. Failed without naming injected internal hostname"
+    fi
+fi
+
+# 11c. Negative: LiteRT-LM metric mismatch in docs/BENCHMARKS.md MUST fail
+setup_doc_gate_copy "$TMP/doc_neg_litert"
+sed -i 's/483\.28/480.00/g' "$TMP/doc_neg_litert/docs/BENCHMARKS.md"
+if python3 "$ROOT/scripts/ci_check_docs.py" --root "$TMP/doc_neg_litert" >"$TMP/neg11c.log" 2>&1; then
+    fail "11c. scripts/ci_check_docs.py did NOT fail on LiteRT-LM metric mismatch"
+else
+    if grep -q "483.28" "$TMP/neg11c.log"; then
+        pass "11c. scripts/ci_check_docs.py catches LiteRT-LM metric mismatch in docs/BENCHMARKS.md"
+    else
+        cat "$TMP/neg11c.log" >&2 || true
+        fail "11c. Failed without naming missing verbatim LiteRT-LM value 483.28"
+    fi
+fi
+
+# 11d. Negative: host manifest count drift in AGENTS.md MUST fail
+setup_doc_gate_copy "$TMP/doc_neg_manifest"
+sed -i 's/98-entry/95-entry/g' "$TMP/doc_neg_manifest/AGENTS.md"
+if python3 "$ROOT/scripts/ci_check_docs.py" --root "$TMP/doc_neg_manifest" >"$TMP/neg11d.log" 2>&1; then
+    fail "11d. scripts/ci_check_docs.py did NOT fail on host manifest count drift"
+else
+    if grep -q "98-entry" "$TMP/neg11d.log"; then
+        pass "11d. scripts/ci_check_docs.py catches manifest-count drift in AGENTS.md"
+    else
+        cat "$TMP/neg11d.log" >&2 || true
+        fail "11d. Failed without naming expected 98-entry count"
     fi
 fi
 

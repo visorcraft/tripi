@@ -105,7 +105,7 @@ test-kv-compact-unit:
 	$(call RUN_HOST_ASAN,$(HOST_TEST_CFLAGS),tests/host/test_kv_compact_unit.c -lm,)
 
 test-recall-pack-unit:
-	$(call RUN_HOST_ASAN,$(HOST_TEST_CFLAGS),tests/host/test_recall_pack_unit.c csrc/tripi_recall_plan.c -lm -ldl -lpthread,)
+	$(call RUN_HOST_ASAN,$(HOST_TEST_CFLAGS) -rdynamic,tests/host/test_recall_pack_unit.c csrc/tripi_recall_plan.c csrc/tripi_recall.c -lm -ldl -lpthread,)
 
 test-moe-prune-unit:
 	$(call RUN_HOST_ASAN,$(HOST_TEST_O2_CFLAGS),tests/host/test_moe_prune_unit.c -lm,)

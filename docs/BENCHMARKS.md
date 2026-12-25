@@ -2,9 +2,9 @@
 
 [TriPi documentation](../README.md) · [Docs Index](README.md)
 
-Compare [EcoSlop-9B](#ecoslop-9b-ecogptdualdet-v3-9b-ai-detector--universal-runtime-lora), [SuperMuse Glimmer 1.5](#supermuse-glimmer-15-52l-q4_k_m--50l-vit-vision--3-way-npu--dflash-2), [Anima-Gem-2.9B](#anima-gem-29b-40l-cosmos-dit-text-to-image--zhouyi-v3-tnpu0005--wan-21-bfmmla-vae), [Muse Glimmer 1.5 30B](#muse-glimmer-15-30b-52l-31-swarope--fullnope--3-way-npu--dflash-2), [pixelLM-10M](#pixellm-10m-1030m-tokenizer-free-byte-level-looped-video-dit-x-pixelomni-safetensors), [SmolSwarm-9B](#smolswarm-9b-32l-gdn-31--gated-full-attn--vision--b4-batched), the [Six-Model Expansion Scoreboard](#six-model-expansion-scoreboard-quokka-40b-nanbeige43-lfm3-nemotron-bolt-e4b-flung-8b-zaya15), [Roadmap Final Fleet Comparison (`v1.0.0 -> v1.1.0`)](#roadmap-final-fleet-comparison-v100-to-v110), [Sabi-Noema-1.5 LoopRes 96L](#sabi-noema-15-27b-loopres-r2-96-effective-layers), the [Pure-C v1.0.0 Full 5-Complex 15-model scoreboard](#pure-c-v100-full-5-complex-15-model-scoreboard-preserved-baseline), and the [Bonsai 2.5 27B vs Loyal 6GB head-to-head](#prismml-bonsai-25-27b-vs-loyal-ai-loyal-6gb) with the [reference 13-model llama.cpp comparison](#reference-13-model-llamacpp-comparison), then check [Gemma against LiteRT-LM](#gemma-4-e2b-versus-google-litert-lm), [27B dense models](#cooperative-inference-on-27b-dense-models) or [two concurrent agents](#two-concurrent-agents). Separate experiments use different prompts and configurations, so their rates can differ from the headline run.
+Compare [EcoSlop-9B](#ecoslop-9b-ecogptdualdet-v3-9b-ai-detector--universal-runtime-lora), [SuperMuse Glimmer 1.5](#supermuse-glimmer-15-52l-q4_k_m--50l-vit-vision--3-way-npu--dflash-2), [Anima-Gem-2.9B](#anima-gem-29b-40l-cosmos-dit-text-to-image--zhouyi-v3-tnpu0005--wan-21-bfmmla-vae), [Muse Glimmer 1.5 30B](#muse-glimmer-15-30b-52l-31-swarope--fullnope--3-way-npu--dflash-2), [pixelLM-10M](#pixellm-10m-1030m-tokenizer-free-byte-level-looped-video-dit-x-pixelomni-safetensors), [SmolSwarm-9B](#smolswarm-9b-32l-gdn-31--gated-full-attn--vision--b4-batched), the [Six-Model Expansion Scoreboard](#six-model-expansion-scoreboard-quokka-40b-nanbeige43-lfm3-nemotron-bolt-e4b-flung-8b-zaya15), [Roadmap Final Fleet Comparison (`v1.0.0` to `v1.1.0`)](#roadmap-final-fleet-comparison-v100-to-v110), [Sabi-Noema-1.5 LoopRes 96L](#sabi-noema-15-27b-loopres-r2-96-effective-layers), the [Bonsai 2.5 27B vs Loyal 6GB head-to-head](#prismml-bonsai-25-27b-vs-loyal-ai-loyal-6gb), the [Pure-C `llama.cpp` comparison](#pure-c-llamacpp-comparison-cpu-vs-cpu-and-heterogeneous), [Gemma 4 E2B versus Google LiteRT-LM](#gemma-4-e2b-versus-google-litert-lm), [opt-in comparison tracks where spec/accel regresses](#opt-in-comparison-tracks-non-default), and the [Wave 6B `runs >= 3` & Phase 5 target queue](#pending-wave-6b-runs--3-refresh--phase-5-4b-targets).
 
-All measurements below were collected on a 32 GB CIX P1 (Sky1 / CD8180) system (Orange Pi 6 Plus reference board) with `./scripts/perf_mode.sh on`. For models larger than RAM, see [NVMe streaming](NVME_STREAMING.md). For long prompts, see [RULER 128K](LONG_CONTEXT_AND_RECALL.md). For statistically rigorous fresh-process A/B comparisons with interleaved ABBA/BAAB ordering, default 3-pair A/A noise calibration, 95% Student-t CI, and phase breakdown, run `./build/tripi-bench --paired-ab <target> --env-a "..." --env-b "..."`.
+All live fleet measurements come from Pure-C [`build/tripi-bench`](../csrc/tripi_bench.c) recorded in [`bench/scoreboard.json`](../bench/scoreboard.json) (**`32` models / `101` targets**, `0` skipped, `0` failed, `0` NPU fallbacks) on a 32 GB CIX P1 (Sky1 / CD8180) system with `./scripts/perf_mode.sh on`. All tables report **medians** consistently (never headlining a single warm `tg_best`). Starting in `v2.0.0-rc.1`, `tripi-bench` enforces `runs >= 3` across all targets, runs an untimed warmup pass before vision/diffusion timings, and measures real multi-step Ideogram 4 and Anima VAE timings with zero linear extrapolation. Retired pre-Pure-C Python benchmark tables have been removed. For models larger than RAM, see [NVMe streaming](NVME_STREAMING.md). For long prompts, see [RULER 128K](LONG_CONTEXT_AND_RECALL.md). For statistically rigorous fresh-process A/B comparisons with interleaved ABBA/BAAB ordering, default 3-pair A/A noise calibration, 95% Student-t CI, and phase breakdown, run `./build/tripi-bench --paired-ab <target> --env-a "..." --env-b "..."`.
 
 ## `v1.12.0`–`v1.14.0` Additions (LFM3-1.7B DFlash2 `B=16`, LFM3-VL-2B Vision, Async I/O Pipeline, Adaptive-`k` Prior Reuse, Ideogram 4 Zero-Copy `mmap` & Tier 1–3 Auto-Recall)
 
@@ -311,239 +311,117 @@ Measured on 32 GB CIX P1 (Sky1 / CD8180, `./scripts/perf_mode.sh on`, `2600 MHz`
 
 ## PrismML Bonsai 2.5 27B vs Loyal AI Loyal 6GB
 
-Both models compress the 27B hybrid GDN + Full-Attention `Qwen3.5/3.8-27B` architecture into 6 to 7.5 GB ternary GGUFs (`64` layers: `48` Gated DeltaNet + `16` Gated Full-Attention, `H=5120`, `FF=17408`). TriPi folds Loyal 6GB's `explicit-post` Hadamard signs losslessly into `TQ1_0 -> PQ2_0` trits at load/pack time (cached in `~/.cache/tripi/packs/` for `0.30 s` warm opens) and runs both on the exact same Wave 3.5 `PQ2_0` ARMv9.2 `USMMLA` CPU kernels and `dense-tern` Zhouyi V3 NPU bundles (`ff=8192`, `attn=8064/6144`, `wo=2304`, `0` fallbacks). Latest 27B numbers live in [`bench/scoreboard.json`](../bench/scoreboard.json) (chat `tg128` reasoning-off GeoMean across prose, code, and math at `2600 MHz`).
+Both models compress the 27B hybrid GDN + Full-Attention `Qwen3.5/3.8-27B` architecture into 6 to 7.5 GB ternary GGUFs (`64` layers: `48` Gated DeltaNet + `16` Gated Full-Attention, `H=5120`, `FF=17408`). TriPi folds Loyal 6GB's `explicit-post` Hadamard signs losslessly into `TQ1_0 -> PQ2_0` trits at load/pack time (cached in `~/.cache/tripi/packs/` for `0.30 s` warm opens) and runs both on the exact same `PQ2_0` ARMv9.2 `USMMLA` CPU kernels and `dense-tern` Zhouyi V3 NPU bundles (`ff=8192`, `attn=8064/6144`, `wo=2304`, `0` fallbacks). All rows below are **verbatim medians** from [`bench/scoreboard.json`](../bench/scoreboard.json) (chat `tg128` reasoning-off GeoMean across prose, code, and math at `2600 MHz`):
 
-| Model & Configuration | Disk GGUF | `pp512` (tok/s) | Warm TTFT | `tg128` GeoMean | Prose (`tau`) | Code (`tau`) | Math (`tau`) | RSS + WBUF |
+| Model & Configuration | Disk GGUF | `pp512` med (tok/s) | Warm TTFT | `tg128` GeoMean | Prose | Code | Math (`tau_gm`) | RSS + WBUF |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Loyal 6GB** CPU Plain (`8x A720`) | `6.16 GB` | `17.63` | `29.04 s` | `5.08` | `5.09` (`1.00`) | `5.08` (`1.00`) | `5.07` (`1.00`) | `7.69 GiB` |
-| **Loyal 6GB** 3-Way NPU Plain | `6.16 GB` | **`25.45`** (`25.57` 2-run) | **`20.12 s`** | `4.76` | `4.77` (`1.00`) | `4.77` (`1.00`) | `4.76` (`1.00`) | `7.55 + 3.13 GiB` |
-| **Loyal 6GB** CPU + DFlash2 (`k=7`) | `6.16 GB` | `17.55` | `29.17 s` | **`6.49*`** (`3.08`) | `5.25*` (`2.44`) | `6.30*` (`2.95`) | **`8.25*`** (`3.85`) | `10.07 GiB` |
-| **Loyal 6GB** 3-Way NPU + DFlash2 (`k=7`) | `6.16 GB` | `25.24` | `20.29 s` | **`5.64*`** (`3.04`) | `4.53*` (`2.40`) | `5.47*` (`2.89`) | **`7.24*`** (`3.85`) | `9.82 + 3.13 GiB` |
-| **Bonsai 2.5 27B** CPU Plain (`8x A720`) | `7.54 GB` | `17.56` | `29.16 s` | **`5.23`** | `5.24` (`1.00`) | `5.23` (`1.00`) | `5.22` (`1.00`) | `7.00 GiB` |
-| **Bonsai 2.5 27B** 3-Way NPU Plain | `7.54 GB` | **`25.15`** (`25.39` 2-run) | `20.36 s` | `4.95` | `4.96` (`1.00`) | `4.95` (`1.00`) | `4.94` (`1.00`) | `6.87 + 3.13 GiB` |
-| **Bonsai 2.5 27B** CPU + DFlash2 (`k=7`) | `7.54 GB` | `17.44` | `29.36 s` | `6.34*` (`2.87`) | `5.31*` (`2.35`) | `6.85*` (`3.10`) | `7.01*` (`3.17`) | `9.34 GiB` |
-| **Bonsai 2.5 27B** 3-Way NPU + DFlash2 (`k=7`) | `7.54 GB` | `25.10` | `20.40 s` | `5.51*` (`2.83`) | `4.43*` (`2.23`) | `6.10*` (`3.10`) | `6.19*` (`3.17`) | `9.15 + 3.13 GiB` |
-| **Bonsai 2.5 27B** CPU + Native MTP (`k=3`) | `7.54 GB` | `17.41` | `29.40 s` | **`8.23*`** (`2.39`) | **`7.70*`** (`2.23`) | **`7.96*`** (`2.31`) | **`9.11*`** (`2.65`) | **`7.48 GiB`** |
-| **Bonsai 2.5 27B** 3-Way NPU + Native MTP (`k=3`) | `7.54 GB` | **`25.25`** | **`20.28 s`** | `6.38*` (`2.39`) | `5.68*` (`2.12`) | `6.31*` (`2.35`) | `7.25*` (`2.70`) | `5.51 + 3.13 GiB` |
-| *Ref: Qwen3.8-27B `UD-Q4_K_M` NPU+GPU + DFlash2* | `16.56 GB` | `16.65` | `30.75 s` | `4.30*` (`3.01`) | `3.54*` (`2.44`) | `4.66*` (`3.26`) | `4.84*` (`3.34`) | `12.17 + 5.88 GiB` |
-| *Ref: Stock `llama.cpp` 8T (`Q2_0`, external)* | `~9.6 GB` | `2.84` | `180.56 s` | `2.49` (`tg64`) | N/A | N/A | N/A | N/A |
+| **Loyal 6GB** CPU Plain (`8x A720`) | `6.16 GB` | `17.70` | `28.93 s` | `5.18` | `5.19` | `5.18` | `5.18` (`1.00`) | `7.69 GiB` |
+| **Loyal 6GB** 3-Way NPU Plain | `6.16 GB` | **`25.81`** | **`19.84 s`** | `5.17` | `5.17` | `5.17` | `5.17` (`1.00`) | `7.45 + 3.13 GiB` |
+| **Loyal 6GB** CPU + DFlash2 (`k=3`) | `6.16 GB` | `17.53` | `29.21 s` | `8.42*` | `7.21*` | `8.04*` | **`10.29*`** (`2.60`) | `9.95 GiB` |
+| **Loyal 6GB** 3-Way NPU + DFlash2 (`k=3`) | `6.16 GB` | `25.47` | `20.10 s` | `8.47*` | `6.93*` | `8.56*` | `10.23*` (`2.62`) | `9.45 + 3.13 GiB` |
+| **Bonsai 2.5 27B** CPU Plain (`8x A720`) | `7.54 GB` | `17.58` | `29.12 s` | **`5.33`** | `5.33` | `5.33` | `5.33` (`1.00`) | `6.99 GiB` |
+| **Bonsai 2.5 27B** 3-Way NPU Plain | `7.54 GB` | `25.27` | `20.26 s` | `5.32` | `5.33` | `5.32` | `5.32` (`1.00`) | `6.86 + 3.13 GiB` |
+| **Bonsai 2.5 27B** CPU + DFlash2 (`k=3`) | `7.54 GB` | `17.44` | `29.35 s` | `8.41*` | `7.41*` | `8.74*` | `9.19*` (`2.48`) | `9.31 GiB` |
+| **Bonsai 2.5 27B** 3-Way NPU + DFlash2 (`k=3`) | `7.54 GB` | `25.42` | `20.14 s` | `8.37*` | `7.38*` | `8.73*` | `9.10*` (`2.48`) | `9.08 + 3.13 GiB` |
+| **Bonsai 2.5 27B** CPU + Native MTP (`k=3`) | `7.54 GB` | `17.52` | `29.22 s` | `8.27*` | `7.73*` | `8.00*` | `9.14*` (`2.39`) | `7.47 GiB` |
+| **Bonsai 2.5 27B** 3-Way NPU + Native MTP (`k=3`) | `7.54 GB` | `25.58` | `20.01 s` | **`8.55*`** | **`8.18*`** | `8.16*` | `9.37*` (`2.46`) | **`7.36 + 3.13 GiB`** |
+| *Ref: Qwen3.8-27B `UD-Q4_K_M` NPU+GPU + DFlash2* | `16.56 GB` | `17.14` | `29.87 s` | `5.42*` | `4.77*` | `5.60*` | `5.97*` (`2.62`) | `11.78 + 5.88 GiB` |
 
 Head-to-head takeaways:
-- **Prefill (`pp512`):** Virtual tie with Loyal 6GB edging ahead by `+0.7% to +1.2%` (`25.45-25.57` vs `25.15-25.39 tok/s` on 3-Way Zhouyi V3 NPU, **`8.96x-9.00x`** faster than stock `llama.cpp` `Q2_0`).
-- **Plain decode:** Bonsai 2.5 leads by `+3.0%` (`5.23` vs `5.08 tok/s`) because Loyal 6GB stores `96` GDN `ssm_alpha`/`ssm_beta` matrices in `F16` and `output.weight` in `Q3_K` instead of `PQ2_0`.
-- **Same-drafter `DFlash2` (`k=7`):** **Loyal 6GB wins** (`6.49*` vs `6.34*` CPU GeoMean, **`8.25*`** vs `7.01*` math) because its predictions stay closer to the upstream `Qwen3.8-27B` teacher (`tau = 3.08` vs `2.87`, math `tau = 3.85` vs `3.17`) while taking **`18.3%` less disk space** (`6.16 GB` vs `7.54 GB`).
-- **Overall speculative decode:** **Bonsai 2.5 wins** (`8.23*` GeoMean, **`9.11*` math**, only `7.48 GiB` RSS) because it retains the built-in `blk.64` MTP draft layer that Loyal 6GB strips to fit under 6.2 GB.
+- **Prefill (`pp512`):** Loyal 6GB (`25.81` plain / `25.47` spec) and Bonsai 2.5 (`25.27` plain / `25.58` spec) tie within ~2% on 3-Way Zhouyi V3 NPU.
+- **Plain decode:** Bonsai 2.5 leads by `+2.9%` (`5.33` vs `5.18 tok/s`) because Loyal 6GB stores `96` GDN `ssm_alpha`/`ssm_beta` matrices in `F16` and `output.weight` in `Q3_K` instead of `PQ2_0`.
+- **Same-drafter `DFlash2` (`k=3`):** **Loyal 6GB wins** (`8.47*` vs `8.37*` NPU GeoMean, **`10.23*`–`10.29*`** math) while taking **`18.3%` less disk space** (`6.16 GB` vs `7.54 GB`).
+- **Overall speculative decode:** **Bonsai 2.5 wins** (`8.55*` NPU+MTP GeoMean, **`7.36 + 3.13 GiB`** RAM) using its built-in `blk.64` Auto-MTP layer with zero external drafter weight overhead.
 
-## Pure-C baseline 9-target scoreboard (archived)
+## Pure-C `llama.cpp` Comparison (CPU-vs-CPU and Heterogeneous)
 
-Measured on 32 GB CIX P1 (Sky1 / CD8180, `./scripts/perf_mode.sh on`, 3 runs per model) using [`csrc/tripi_bench.c`](../csrc/tripi_bench.c) (`make bench`).
+To keep hardware comparisons apples-to-apples, CPU-only plain decode runs are separated strictly from heterogeneous Zhouyi V3 NPU + Mali-G720 GPU + lossless speculative decode runs. Every number below comes **verbatim** from [`bench/llama_cpp_baselines.json`](../bench/llama_cpp_baselines.json) (`stock llama.cpp CPU 8T`, KleidiAI, `8x A720` boosted) and live Pure-C medians in [`bench/scoreboard.json`](../bench/scoreboard.json) (isolated subprocess per target, `./scripts/perf_mode.sh on`). Rates are in tokens per second; `*` marks 100% lossless speculative verification.
 
-| Model / Configuration | Load | Tok512 | `pp512` avg (best) | TTFT | `tg128` avg (best) | `tau` | KV MiB | RSS MiB |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `ernie-4.5-0.3b-q8` (CPU) | `0.20 s` | `2,367 us` | `1,156.14` (`1,165.72`) | `442.9 ms` | `88.10` (`88.29`) | `1.000` | `36.0` | `853` |
-| `lfm2-8b-a1b-q4km` (CPU) | `7.28 s` | `172 us` | `153.56` (`154.12`) | `3,334.3 ms` | `35.67` (`35.75`) | `1.000` | `24.0` | `10,344` |
-| `smallthinker-21b-q3ks` (CPU) | `13.01 s` | `932 us` | `79.01` (`79.31`) | `6,480.5 ms` | `16.62` (`16.64`) | `1.000` | `208.0` | `11,825` |
-| `qwen3-30b-a3b-q4km` (CPU + PLD) | `0.51 s` | `66 us` | `70.16` (`79.46`) | `7,588.1 ms` | `20.80*` (`21.73*`) | `1.984` | `192.0` | `15,804` |
-| `qwen3.5-35b-a3b-cpu` (`Q8_0` KV + PLD) | `5.74 s` | `70 us` | **`114.94`** (`116.02`) | `4,455.1 ms` | **`21.94*`** (`22.24*`) | `1.608` | `21.2` | `10,405` |
-| `qwen3.5-35b-a3b-npu` (Direct-C NPU + `Q8_0` KV + PLD) | `15.58 s` | `1,051 us` | `107.21` (`107.84`) | `4,775.9 ms` | `21.93*` (`22.48*`) | `1.716` | `21.2` | `10,139` |
-| `qwen4-35b-a3b-cpu-hyb` (2-shard, `Q8_0` KV + Hybrid PLD/MTP) | `0.26 s` | `74 us` | `79.76` (`80.93`) | `6,422.0 ms` | **`18.47*`** (`18.64*`) | `3.231` | `26.5` | `12,154` |
-| `qwen4-35b-a3b-npu-hyb` (Direct-C NPU + `Q8_0` KV + Hybrid PLD/MTP) | `14.40 s` | `182 us` | `75.11` (`76.32`) | `6,818.0 ms` | `17.85*` (`21.08*`) | `3.818` | `26.5` | `10,567` |
-| `qwen3.5-35b-stream-2g` (NVMe `io_uring_direct`, 2 GiB cache, `mode=4`) | `5.87 s` | `70 us` | `83.66` (`94.81`) | `6,372.6 ms` | `9.85` (`12.43`, `tg64`) | `1.000` | `21.2` | `5,330` |
+### A. Apples-to-Apples CPU-vs-CPU (`8x Cortex-A720`, Plain Decode Only)
 
-**Cortex-A520 Pure-C MongrelDB `v0.70.0` Recall (`tripi-bench`):** `80` chunks (`79.8 KB`) ingested in **`13.72 ms`**, FM-Index average query **`0.068 ms`** (`20/20` exact hits), Sparse BM25 average query **`0.110 ms`** (`20/20` exact hits).
+| Model (Exact Same GGUF) | Stock `llama.cpp` 8T (`pp512` / `tg128`) | TriPi Pure-C CPU Plain (`pp512` med / `tg128` med) | Speedup (`pp512` / `tg128`) | `tripi-bench` Target |
+| :--- | ---: | ---: | ---: | :--- |
+| `ERNIE-4.5-0.3B-PT Q8_0` | `464.37 / 92.43` | **`921.88`** / `90.63` (`6T`) | `1.99x / 0.98x` | `ernie-4.5-0.3b-cpu-plain` |
+| `LFM2-8B-A1B Q4_K_M` | `95.02 / 35.99` | **`141.49`** / `30.88` *(2-run med; cold run 1)* | `1.49x / 0.86x` | `lfm2-8b-a1b-cpu-plain` |
+| `SmallThinker-21B-A3B Q3_K_S` | `18.14 / 14.84` | **`78.03`** / **`16.58`** | `4.30x / 1.12x` | `smallthinker-21b-cpu-plain` |
+| `Qwen3-30B-A3B Q4_K_M` | `33.10 / 17.42` | **`71.78`** / **`17.45`** | `2.17x / 1.00x` | `qwen3-30b-a3b-cpu-plain` |
+| `Qwen3.5-35B-A3B UD-IQ2_XXS` | `33.46 / 14.13` | **`104.29`** / **`17.34`** | `3.12x / 1.23x` | `qwen3.5-35b-a3b-cpu-plain` |
+| `Qwen4-35B-A3B UD-IQ2_S` | `27.06 / 10.76` | **`77.66`** / **`13.37`** | `2.87x / 1.24x` | `qwen4-35b-iq2s-cpu-plain` |
+| `Qwen4-35B-A3B UD-IQ4_NL` | `49.17 / 10.47` | **`94.81`** / **`12.33`** | `1.93x / 1.18x` | `qwen4-35b-iq4nl-cpu-plain` |
 
-### Where Pure C speeds up TriPi vs where LPDDR5 is the ceiling
+### B. Heterogeneous NPU + GPU + Lossless Speculative Decode (`bench/scoreboard.json` Medians)
 
-- **GGUF open & header parse (`10x to 19.6x` faster):** `csrc/tripi_gguf.c` maps tensors with zero heap object creation (`877 ms -> 64 ms` on Qwen3.5-35B; `0.26 s` split 2-shard load on Qwen4-35B).
-- **Tokenization (`6.1x to 11.5x` faster):** `csrc/tripi_tokenizer.c` encodes 512 tokens in `66 to 172 us` on Qwen/LFM2 BPE with 100% exact token-ID parity.
-- **Direct-C `/dev/aipu` NPU cold-to-ready startup (`2.94x` faster):** Replaying `.tnpu` bundles in `libtripi_npu.so` cuts Qwen4-35B NPU cold-to-ready time from `16.37 s` (Python + TinyGrad + TinyJit warmup) down to `5.57 s` warm / `14.40 s` cold (`14.26 GB` `.tnpu` + GGUF mmap) with 100% bit-exact parity.
-- **Why NPU `pp512` sits slightly below CPU on `tripi-bench`'s prompt:** `tripi-bench` builds its 512-token prompt by repeating one ~100-word technical paragraph 5 times. That concentrates routing onto fewer active experts, which pure CPU skips dynamically while the NPU executes its fixed minimum ladder rung (`160` / `208` slots). On diverse real prompts where all 256 experts activate, the 3-way NPU+CPU split overtakes CPU while also saving **`1.59 GiB` host RSS** on Qwen4 (`12,154 -> 10,567 MiB`).
-- **Raw `tg128` decode throughput:** Matrix-vector decode was already >99.9% native C (`libtripi_v2.so`) and remains bounded by LPDDR5-6400 memory bandwidth (`~102.4 GB/s` theoretical, `~70.2 GB/s` empirical). Removing Python eliminates interpreter/GIL jitter and startup overhead while pushing `Qwen3.5-35B-A3B` CPU `pp512` to a new high (`114.94 avg / 116.02 best tok/s`).
+These rows use Zhouyi V3 NPU offload, Mali-G720 GPU LM head offload, and/or 100% lossless speculative verification (`*`) on the same 32 GB CIX P1 board; they are **not** CPU-vs-CPU apples-to-apples comparisons:
 
-## Reference 13-model llama.cpp comparison
-
-We measured all 13 configurations on 32 GB CIX P1 (Sky1 / CD8180, LPDDR5, `4096` ctx, reasoning off, `./scripts/perf_mode.sh on`, isolated subprocess per model). Latest TriPi fleet JSON lives in [`bench/scoreboard.json`](../bench/scoreboard.json) and subsystem telemetry in [`bench/`](../bench/).
-
-Rates are tokens per second. `pp512` measures prompt processing for 512 tokens and `tg` measures generation. An asterisk marks [speculative decoding](SPECULATIVE_DECODING.md). The two speedups use the same order. HWM means peak resident memory.
-
-| Model | Stock `llama.cpp` 8T (pp512 / tg) | TriPi (pp512 / tg) | Speedup (pp512 / tg) |
-| :--- | ---: | ---: | ---: |
-| Gemma 4 E2B-it (`fast`, `4.125 bpw`, KL=0.14) | `182.00 / 21.97` (`Q4_K_M`) | `741.95 / 88.47*` | `4.08x / 4.03x*` |
-| Gemma 4 E2B-it (`balanced`, `4.6 bpw`, KL=0.023) | `182.00 / 21.97` (`Q4_K_M`) | `683.66 / 84.11*` | `3.76x / 3.83x*` |
-| Gemma 4 E2B-it (`lossless`, `Q8_0`, KL=0.000) | `251.10 / 15.40` (`Q8_0`) | `509.07 / 62.64*` | `2.03x / 4.07x*` |
-| Ternary-Bonsai-2.5-27B | `2.84 / 2.49` (`Q2_0`) | `25.36 / 11.34*` | `8.93x / 4.55x*` |
-| Qwen3.8-27B | `4.18 / 2.41` (`UD-Q4_K_M`) | `17.13 / 7.41*` | `4.10x / 3.07x*` |
-| Qwen3.5-35B-A3B UD-IQ2_XXS | `33.46 / 14.13` | `111.49 / 20.28*` | `3.33x / 1.44x*` |
-| Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS | `31.60 / 11.40` | `86.55 / 17.61*` | `2.74x / 1.54x*` |
-| Qwen4-35B-A3B UD-IQ4_NL | `49.17 / 10.47` | `99.35 / 18.85*` | `2.02x / 1.80x*` |
-| SmallThinker-21B-A3B Q3_K_S | `18.14 / 14.84` | `85.85 / 19.10` | `4.73x / 1.29x` |
-| Qwen3-30B-A3B Q4_K_M | `33.10 / 17.42` | `85.53 / 18.45` | `2.58x / 1.06x` |
-| LFM2-8B-A1B Q4_K_M | `95.02 / 35.99` | `159.36 / 40.11*-85.45*` | `1.68x / 1.11x-2.37x*` |
-| ERNIE-4.5-0.3B-PT Q4_K_M | `355.52 / 119.32` | `877.18 / 142.23` | `2.47x / 1.19x` |
-| ERNIE-4.5-0.3B-PT Q8_0 | `464.37 / 92.43` | `1,165.01 / 99.91` | `2.51x / 1.08x` |
-
-Speculative runs used 100% lossless target verification. See the [backend breakdowns](#backend-and-workload-breakdowns) for plain rates and the drafter used by each model.
+| Model & Pure-C `tripi-bench` Target | Hardware / Spec Mode | `pp512` med (tok/s) | `tg` med (tok/s) | `tg128` GeoMean | vs `llama.cpp` 8T CPU (`pp` / `tg`) |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `gemma4-fast-accel-plain` (`4.125 bpw`) | 4-Complex NPU + `7x A720` | **`656.45`** | `27.52` (`tg128`) | — | — |
+| `gemma4-fast-accel-spec` (`4.125 bpw`) | 4-Complex NPU + DSpark (`k=3`) | `406.97` | **`42.47*`** (`tg128`, `tau=2.15`) | — | — |
+| `gemma4-balanced-accel-plain` / `spec` (`4.6 bpw`) | 4-Complex NPU (+ DSpark `k=3`) | **`613.89`** / `396.23` | `25.62` / **`38.07*`** | — | — |
+| `gemma4-lossless-accel-plain` / `spec` (`Q8_0`) | 4-Complex NPU (+ DSpark `k=3`) | **`464.62`** / `291.71` | `16.84` / **`28.29*`** | — | — |
+| `bonsai-27b-accel-spec` (`PQ2_0-mtp`) | 3-Way NPU + Auto-MTP (`k=3`) | **`25.58`** | `7.57*` (`diverse_512`) | **`8.55*`** | — |
+| `loyal-6gb-accel-spec` (`TQ1_0`) | 3-Way NPU + DFlash2 (`k=3`) | **`25.47`** | `5.81*` (`diverse_512`) | **`8.47*`** | — |
+| `qwen3.8-27b-accel-spec` (`UD-Q4_K_M`) | 3-Way NPU + Mali GPU + DFlash2 | **`17.14`** | `4.40*` (`diverse_512`) | **`5.42*`** | — |
+| `qwen3.5-35b-a3b-accel-plain` (`UD-IQ2_XXS`) | Direct-C NPU + `8x A720` | **`105.47`** | **`17.05`** (`tg128`) | — | `3.15x / 1.21x` |
+| `qwen4-35b-iq2s-accel-spec` (`UD-IQ2_S`) | Direct-C NPU + Auto-MTP | **`76.04`** | **`15.02*`** (`tg128`) | — | `2.81x / 1.40x*` |
+| `qwen4-35b-iq4nl-accel-spec` (`UD-IQ4_NL`) | Direct-C NPU + Auto-MTP | **`95.19`** | **`13.96*`** (`tg128`) | — | `1.94x / 1.33x*` |
 
 ## Gemma 4 E2B versus Google LiteRT-LM
 
-The [head-to-head run](../bench/litert_lm_op6p_results.json) used the same board with different weight formats and thread counts.
+All Google `LiteRT-LM 0.20.1` numbers below are **verbatim** from [`bench/litert_lm_op6p_results.json`](../bench/litert_lm_op6p_results.json), and all TriPi Pure-C numbers are **verbatim medians** from [`bench/scoreboard.json`](../bench/scoreboard.json) on the same 32 GB CIX P1 (Sky1 / CD8180) board (`./scripts/perf_mode.sh on`). CPU-only LiteRT-LM rows and heterogeneous NPU+GPU+Spec TriPi rows are separated explicitly because they use different weight formats, prompt lengths, and hardware complexes:
 
-| Engine (on the same 32 GB CIX P1 board) | Weight Quality | `256t` / `512t` / `1024t` Prefill | Plain Decode | Speculative Decode |
-| :--- | :--- | ---: | ---: | ---: |
-| **Google `LiteRT-LM` CPU** (`4T`, stock) | Lossier 2/4/8-bit mix | `- / - / 100.3` | `18.8 tok/s` | N/A |
-| **Google `LiteRT-LM` CPU** (`7T` YNNPACK + MTP) | Lossier 2/4/8-bit mix | `160.1 / - / 137.0` | `22.9 tok/s` | `62.6 tok/s` (`256t`), `59.4` (`1024t`) |
-| **`llama.cpp` KleidiAI** (`8T`, `Q4_K_M`) | `Q4_K_M` | `210.2 / 182.0 / -` | `21.97 tok/s` | N/A |
-| **`TriPi` (`fast` `q4t-hgsq0`)** | **4.125-bit `Q4_g128` + HGSQ** (`0.14 KL`) | **`811.4`** / **`742.5`** / **`623.1`** | **`31.3 tok/s`** | **`79.4-96.4 tok/s`** |
+### A. Google `LiteRT-LM 0.20.1` CPU & GPU Baselines (`bench/litert_lm_op6p_results.json`)
 
-- `TriPi` beats Google's own `LiteRT-LM` (7T YNNPACK + MTP) on 32 GB CIX P1 by `5.07x` on `256t` prefill (`811.4` vs `160.1`), `4.55x` on `1024t` prefill (`623.1` vs `137.0`), `1.37x` on plain decode (`31.3` vs `22.9`), and `1.49x` on speculative decode, using higher-precision 4.125-bit weights.
+| LiteRT-LM Configuration (`2/4/8-bit` `.litertlm`) | Prefill (`256t` / `1024t`, tok/s) | CLI Decode (tok/s) | Real-Text 128-Tok GeoMean (tok/s) | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| **CPU `4T`** (`cpu_4t_fastest_a720_p1024_spec_off`) | `- / 207.88` | `21.35` | — | `ttft = 4.9727 s` (`runs=3`) |
+| **CPU `7T` YNNPACK** (`cpu_7t_ynnpack_p256/p1024_spec_off`) | **`483.28`** / **`549.28`** | `27.2` / `25.59` | **`30.87`** (plain: `30.87 / 30.99 / 30.75`) | `ttft = 0.5665 s` (`256t`) / `1.9034 s` (`1024t`) |
+| **CPU `7T` YNNPACK + MTP** (`real_text_python_api_7t_ynnpack_128tok`) | — | — | **`44.2`** (`46.68 / 37.62 / 49.17`) | `mtp_accept_rate = 0.4948`; adaptive `43.98` (`0.5022`) |
+| **CPU `8T` YNNPACK** (`cpu_8t_ynnpack_p256_spec_off`) | `509.04 / -` | `26.98` | — | `ttft = 0.54 s` |
+| **GPU Mali-G720 PanVK** (`gpu_mali_g720_panvk`) | `FAILED` | `FAILED` | `FAILED` | `VK_ERROR_DEVICE_LOST` (timeout abort) |
 
-## Backend and workload breakdowns
+### B. TriPi Pure-C Heterogeneous NPU + GPU + Speculative (`bench/scoreboard.json` Medians)
 
-These are the configurations behind the 13 rows above. Rates are in tok/s. Aggregate throughput (`agg`) combines all requests in batch `B`. Geometry-specific results and speedups apply to the named workload.
-
-### Gemma 4 E2B-it (`fast`, `4.125 bpw`, KL=0.14)
-
-5-Complex Hetero (Zhouyi V3 NPU + Mali-G720 GPU + 7x A720 + A520 MongrelDB HNSW + Linlon VPU + DSpark/LiteTree)
-
-`812.66` @ 256t, `120.8` math, `108.8` edit, `81.0` geo6, `30.5` plain. **`94.3` agg `B=2`** *(math `5.50x`)*
-
-### Gemma 4 E2B-it (`balanced`, `4.6 bpw`, KL=0.023)
-
-4-Complex Hetero (Zhouyi V3 NPU + Mali-G720 GPU + 7x A720 + DSpark)
-
-`721.13` @ 256t, `114.2` math, `78.8` geo6, `28.8` plain
-
-### Gemma 4 E2B-it (`lossless`, `Q8_0`, KL=0.000)
-
-4-Complex Hetero (Zhouyi V3 NPU + Mali-G720 GPU + 7x A720 + DSpark)
-
-`531.05` @ 256t, `90.9` math, `59.5` geo6, `17.6` plain
-
-### Ternary-Bonsai-2.5-27B (`PQ2_0-mtp`, `2.125 bpw`, `7.29 GiB` HWM)
-
-3-Way Three-Phase Hetero (Wave 3.5 Lossless `tern` NPU `ff=8192+attn=8064/6144+wo=2304` || 7x A720 `PQ2_0` USMMLA + Mali-G720 GPU Head + MTP/DFlash2 + VPU/GPU ViT)
-
-**`13.57` code**, `13.34` math DFlash2 `k=7`. `11.25` MTP `k=3`. `4.59` hetero / `5.22` CPU plain *(code `5.45x`)*
-
-### Qwen3.8-27B (`UD-Q4_K_M`, `16.56 GB`, `12.84 GiB` HWM)
-
-3-Way Dual-Phase Hetero (`q4t` NPU `ff=9984+attn=6144` || 7x A720 `Q4_K` M16 USMMLA + Mali-G720 GPU Head + MTP/DFlash2 + VPU/GPU ViT)
-
-**`8.64` code**, `7.90` math DFlash2 `k=7`. `5.51` MTP `k=3`. `2.31` plain *(code `3.59x`)*
-
-### Qwen3.5-35B-A3B UD-IQ2_XXS (`qwen35moe`, `split_e=144`, `11.47 GiB` HWM)
-
-3-Way Hetero (NPU Dynamic Ladder `[0..144)` || 8x A720 L1-Fused GDN + Continuous Batching + `jinzex/DSpark`)
-
-`22.21` math DSpark `k=5`, `14.20` plain. **`31.16` agg `B=4` NEON** *(`B=4` `2.21x`)*
-
-### Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS (`qwen4exp`, `split_e=128`, `13.06 GiB` HWM)
-
-5-Complex Hetero (Streaming NVMe PLE + L1-Tiled GDN + NPU Ladder `[0..128)` || 8x A720 + Native MTP `blk.40` + HTTP Linlon VPU/GPU ViT)
-
-`18.38` math MTP `k=3`, `10.92` plain. **`28.52` agg `B=4`** *(`B=4` `2.50x`)*
-
-### Qwen4-35B-A3B UD-IQ4_NL (`qwen4exp`, `33.1 GB` → **`17.25 GiB` HWM**)
-
-3-Way Hetero (Streaming PLE + NPU `[0..112)` || 8x A720 `M16` `Q4_K`/`Q5_K`/`IQ4_NL` + LPT + Deterministic `M=1` + MTP)
-
-`19.79` math MTP `k=3`, `10.39` plain
-
-### SmallThinker-21B-A3B Q3_K_S (`smallthinker`, `13.26 GiB` HWM)
-
-8x A720 Compact 4-Row `Q3K_FAST` (`+5.45%` RAM, bit-exact) + LPT + Early Pre-Attn Routing & L2 Prefetch
-
-Generation used 128 tokens (`tg128`).
-
-### Qwen3-30B-A3B Q4_K_M (`qwen3moe`, `17.22 GiB` HWM)
-
-8x A720 `M16` `Q4_K` USMMLA + LPT (or NPU `[0..32)` 3-Way) + Mali-G720 GPU Head + Adaptive WYN/PLD
-
-`Q8_0` 32K KV `-46.9%` RAM, `1.30x-1.62x` faster attn
-
-### LFM2-8B-A1B Q4_K_M (`lfm2moe`, `10.14 GiB` HWM)
-
-8x A720 ShortConv + Prepacked `Q4_g32`/`Q8_i8mm4` + LPT + Packed `v2_moe_sm_task` + Adaptive PLD/Self-Spec
-
-`36.48` plain. **`1.10x-2.34x`** lossless PLD
-
-### ERNIE-4.5-0.3B-PT Q4_K_M (`ernie4_5`, `0.57 GiB` HWM)
-
-8x A720 `USMMLA`/`SMMLA` + Zero-Copy Fused QKV + NEON NORM RoPE & Head Argmax
-
-Generation used 128 tokens (`tg128`).
-
-### ERNIE-4.5-0.3B-PT Q8_0 (`ernie4_5`, `0.93 GiB` HWM)
-
-8x A720 `SMMLA` + Zero-Copy Fused QKV + NEON NORM RoPE & Head Argmax
-
-Generation used 128 tokens (`tg128`).
-
-## Cooperative inference on 27B dense models
-
-The archived runs are in [`bench/bonsai25_27b_results.json`](../bench/bonsai25_27b_results.json) and [`bench/qwen38_27b_results.json`](../bench/qwen38_27b_results.json).
-
-### Dual-Phase NPU and CPU Execution
-
-Across all 64 layers (48 GDN + 16 Gated Full-Attn), the Zhouyi V3 NPU computes `attn_gate [6144, 5120]` / `attn_q[:6144]` concurrently with 7x A720 QKV/Conv1D/L2-norm, then computes `ffn[0..ff_npu)` concurrently with 7x A720 `ffn[ff_npu..17408)`.
-
-Both phases share the same 2-slot ping-pong SMMU buffers with zero extra `slot_map` calls and 7-core `MT_NORMAL_NC` burst reads (`13-16 ms` merge).
-
-### Ternary-Bonsai-2.5-27B (Wave 3.5)
-
-Lossless `PQ2_0-mtp` uses 2.125 bpw with PrismML Hadamard transforms.
-
-- `pp512`: **`25.51 tok/s` (`20.07 s`)** (`+26.7%` vs Wave 1 `20.13 tok/s`. **`8.98x` stock `llama.cpp` `2.84 tok/s`**. `4.34x` fewer AIPU IRQs `29,184 → 6,720`), `pp2048 = 23.89 tok/s`, all-geometry `cos = 0.999915-0.999989` lossless parity.
-  Wave 3.5 combines DMA-fused `had_sw_a32d_nrb_src` (`6.0x` faster), geometry-adaptive `attn_npu` (`8064` @ `M>=24` / zero-copy `6144` prefix @ `M<24`), Dual-WO `wo_npu=2304`, hybrid `groupsched` (`M=16/48`) + `zip` (`M<=8`), L1-fused SwiGLU+Hadamard+pack (`TRIPI_PQ48_BLOCK=64`), and 32-row L1-tiled GDN recurrence (`TRIPI_GDN_TILE=32`, also ported bitwise-exact to `Qwen4-35B-A3B` for `77.41 → 78.12 tok/s` 3-way `PP512`).
-- `tg128` Plain: **`5.22 tok/s`** (8x A720 CPU `PQ2_0`) / **`4.78 tok/s`** (7x A720 hetero, `M=1` verify latency cut `-35.1%` from `341.2 → 221.5 ms`), **`2.09x` `llama.cpp`** (`2.49`) and **`2.49x` NPU-only** (`2.1`).
-- `tg128` Built-in MTP (`k=3`): **`11.59 tok/s` GeoMean** (**`12.29` math**, **`12.01` code**, `10.52` prose. `+11.2%` vs Wave 1 `10.42`), beating Samsung Galaxy S26 Ultra Hexagon NPU (`8.79 tok/s`) by `+31.9%`.
-- `tg128` Official `Qwen3.8-27B-DFlash2` (`k=7`): **`11.21 tok/s` GeoMean** (**`13.50-14.24` code**, **`13.18` math**), **`4.50x` GeoMean / `5.72x` code** faster than `llama.cpp`.
-- 4-Accelerator Vision VQA: Linlon VPU `62.5 ms` (`RGBM`) → Mali-G720 GPU ViT **`547.1 ms`** (`49` vis toks), Peak RSS/HWM **`7.49 / 8.08 GiB`**.
-
-### Qwen3.8-27B (UD-Q4_K_M, 16.56 GB)
-
-- `pp512`: **`17.18 tok/s`** (`29.81 s`), **`4.11x` `llama.cpp` (`4.18 tok/s`)** and **`10.74x` NPU-only (`1.6 tok/s`)**.
-- Built-in MTP (`k=3`): **`5.78 tok/s` GeoMean** (`6.33` code, `5.65` math, `5.40` prose) with **exact greedy parity**.
-- Official `Qwen3.8-27B-DFlash2` (`k=7` + PLD, default fastest): **`7.70 tok/s` GeoMean** (**`8.96` code**, **`8.23` math**, `6.20` prose), **exact greedy parity**, **`3.18x` Plain (`2.42 tok/s`)**, **`3.20x` `llama.cpp` (`2.41 tok/s`)**, and **`3.50x`** NPU-only DFlash2 (`2.20 tok/s`).
-- 4-Accelerator Vision VQA: Linlon VPU `23.79 ms` → Mali-G720 GPU ViT **`347.9 ms`** (`6.01x` faster than CPU F16), Peak RSS **`15.67 GiB`**.
-
-See the [SoloSpec comparison](SPECULATIVE_DECODING.md) for the adapter-only alternative.
-
-## Two concurrent agents
-
-We ran the unmodified [`github.com/Weschera/qwen4-mac-agents`](https://github.com/Weschera/qwen4-mac-agents) `bench.py --generic` (two concurrent agents, 6 rounds each = 12 `read_file` tool calls + 12 strict `json_schema` evals = 24 graded turns) against TriPi's continuous-batched Qwen4 agent server (`Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`, streaming NVMe PLE, continuous-batching scheduler `--max-batch 4 --coalesce-ms 15`, 8-slot prefix cache + 4 live decode slots for KV+QSA+GDN+Conv+PLE+MTP, batched MTP `blk.40` + lossless structured speculation).
-
-Full JSONs in [`bench/weschera_qwen4_agents_results.json`](../bench/weschera_qwen4_agents_results.json) and [`bench/qwen4_batched_dflash2_results.json`](../bench/qwen4_batched_dflash2_results.json).
-
-| System & Engine | Hardware Class | Agent Wall Time | Accuracy | Prefix Reuse | Peak Memory |
+| TriPi Pure-C Target (4-Complex Zhouyi V3 NPU + `7x A720`) | Weight Precision | `pp512` med (tok/s) | Warm TTFT | `tg128` med (`diverse_512`, tok/s) | RSS + WBUF (MiB) |
 | :--- | :--- | ---: | ---: | ---: | ---: |
-| **TriPi Continuous Batched (`Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`)** | **32 GB CIX P1 (Sky1 / CD8180)** | **`47.49 s`** *(was `53.17 s` serialized)* | **`24/24`** | **`78.2%`** (`8,700 / 11,130`, `avg_pf_B=1.92`, `avg_ver_B=1.87`) | **`13.88 GiB`** |
-| `mlx-exl3` (`2.65bpw EXL3` + disk Engram) | Apple M4 Mac mini (24 GB, ~$800) | `33.42 s` | `24/24` | `72.7%` (`8,257 / 11,364`) | `<24 GiB` |
-| `mlx-exl3` (`2.65bpw EXL3` + disk Engram) | Apple M4 Max Mac Studio (128 GB, ~$4,000+) | `9.77 s` | `24/24` | `72.7%` | `18.39 GiB` |
-| `MLX-Serve 26.12.2` (`oQ4e-mtp`) | Apple M4 Max Mac Studio (128 GB) | `9.27 s` | `24/24` | N/A | `37.16 GiB` |
-| `oMLX 0.8.5` (`oQ4e-mtp`) | Apple M4 Max Mac Studio (128 GB) | `7.80 s` | `24/24` | N/A | `36.98 GiB` |
+| `gemma4-fast-accel-plain` | `4.125 bpw` `Q4_g128` + HGSQ (`KL=0.14`) | **`656.45`** | **`0.78 s`** | `27.52` | `1,032.6 + 1,256.0` |
+| `gemma4-fast-accel-spec` (+ DSpark `k=3`) | `4.125 bpw` `Q4_g128` + HGSQ | `406.97` | `1.26 s` | **`42.47*`** (`tau=2.15`) | `1,285.8 + 1,256.0` |
+| `gemma4-balanced-accel-plain` | `4.6 bpw` mixed (`KL=0.023`) | **`613.89`** | `0.83 s` | `25.62` | `1,107.6 + 1,374.0` |
+| `gemma4-balanced-accel-spec` (+ DSpark `k=3`) | `4.6 bpw` mixed | `396.23` | `1.29 s` | **`38.07*`** (`tau=2.05`) | `1,366.4 + 1,374.0` |
+| `gemma4-lossless-accel-plain` | `Q8_0` lossless (`KL=0.000`) | **`464.62`** | `1.10 s` | `16.84` | `1,751.3 + 2,448.0` |
+| `gemma4-lossless-accel-spec` (+ DSpark `k=3`) | `Q8_0` lossless | `291.71` | `1.76 s` | **`28.29*`** (`tau=2.12`) | `2,278.3 + 2,448.0` |
 
-## Continuous batching
+Key takeaways:
+- **Prefill & accelerator utilization:** TriPi's Pure-C 4-Complex Zhouyi V3 NPU reaches **`656.45 tok/s`** (`fast`) and **`613.89 tok/s`** (`balanced`) on `512`-token prompts using higher-precision `4.125–4.6 bpw` weights, ahead of LiteRT-LM's `7T` YNNPACK CPU (`483.28 tok/s` at `256t`, `549.28 tok/s` at `1024t`, `509.04 tok/s` at `8T 256t`), while LiteRT-LM's Mali-G720 PanVK GPU backend fails with `VK_ERROR_DEVICE_LOST`.
+- **Decode & prompt methodology:** On real-text `128`-token generation (`fib`/`sky`/`math`), LiteRT-LM `7T` CPU (`2/4/8-bit` `.litertlm`) reaches `30.87 tok/s` plain GeoMean and `44.2 tok/s` MTP GeoMean (`43.98` adaptive), whereas TriPi's Pure-C `diverse_512` medians on higher-precision `4.125 bpw` weights are `27.52 tok/s` plain and `42.47* tok/s` with DSpark (`k=3`). A matched `runs >= 3` Gemma 4 E2B 3-prompt chat GeoMean pass is queued in Wave 6B.
 
-- **Continuous Batched Qwen4-35B-A3B Aggregate Decode (`n_gen=128`, `14.46 GiB` Peak HWM, 1-thread bit-exact parity verified):**
-  - Plain batched: `B=1` `12.19 tok/s` → `B=2` **`17.32 tok/s`** (`8.66/req`) → `B=4` **`23.03 tok/s`** (`5.76/req`, `1.89x`).
-  - Batched Native MTP `blk.40` (`k=2/3`): `B=1` `17.45 / 19.55 tok/s` → `B=2` **`24.35 tok/s`** (`12.18/req`, `acc=0.797`) → `B=4` **`28.52 tok/s`** (`7.13/req`, `acc=0.687`, **`2.39x`** over `B=1` plain, beating official `RadixArk/Qwen4-35B-A3B-Dflash2` `18.51 tok/s` by `+54%` on `GSQ-RCO-IQ3_XXS`).
+## Opt-In Comparison Tracks (Non-Default)
 
-## NEON stochastic verification
+Nine targets registered in `csrc/tripi_bench.c` are retained explicitly as opt-in comparison tracks (`"recommended_default": false` in `tripi-bench` JSON) because their `spec` or `accel` configuration regresses vs plain CPU on `diverse_512` in [`bench/scoreboard.json`](../bench/scoreboard.json):
 
-- **Vectorized 8-Core NEON Batched Stochastic Speculative Verify (`tripi_v2_verify_stochastic_batch_f16`, `V=248,320-262,144`, `FP16/FP32`, `k=3/7`, `sparse16`, C/NEON analog of `jundot/omlx#6203`):**
-  - `Qwen4-35B-A3B` (`V=248,320`, `topk=20, top_p=0.95`): **`0.097 ms` @ `B=2`** (**`5.88x`** faster than Apple M5 Ultra `0.57 ms`, `4.02x` M4 Max `0.39 ms`), **`0.173 ms` @ `B=4`** (**`2.66x`** M5 Ultra `0.46 ms`, `2.37x` M4 Max `0.41 ms`), **`0.627 ms` @ `B=8`**.
-  - **Fleet-Wide Rollout (live-verified on 32 GB CIX P1):**
-    - **`Qwen3.5-35B-A3B` ([`csrc/tripi_moe_batch.inc`](../csrc/tripi_moe_batch.inc), [`bench/qwen35_batch_bench.json`](../bench/qwen35_batch_bench.json)):** `B=1` `16.45 tok/s` (`64/64` exact parity) → `B=2` **`21.53 agg tok/s`** (`1.31x`) → `B=4` Greedy **`30.76 agg tok/s`** (`1.87x`) → **`B=4` Stochastic NEON (`T=0.7, p=0.9, k=40`) `31.16 agg tok/s` (`1.89x`, `0.161 ms/step` NEON verify)**.
-    - **`Gemma 4 E2B` OpenAI Server ([`bench/gemma4_batch_bench.json`](../bench/gemma4_batch_bench.json)):** `B=1` warm `71.37 tok/s` (`0.092 s` TTFT) → **`B=2` Greedy `94.27 agg tok/s`** (`47.13/req`, `1.32x`) → **`B=4` Greedy `74.20 agg tok/s`** → **`B=4` Shared-System-Prefix `55.60 agg tok/s`** (`83`-token prefix reuse, `4/4` distinct answers). Stochastic `B=1..4` `100%` seed parity (`154/154` NEON calls, `0` NumPy fallbacks), with `V=262,144` NEON microbench at **`0.088 / 0.092 / 0.161 ms`** (`B=1/2/4` FP16, **`45x-79x`** faster than NumPy. `0.096 ms` FP32 `B=1` = **`114.1x`** faster).
+| Comparison Target | Plain Median (`tg`) | Opt-In Median (`tg`) | Why Kept Non-Default |
+| :--- | ---: | ---: | :--- |
+| `minicpm5-15b-accel-spec` | `21.83` (`accel-plain`) | `21.61*` | PLD acceptance (`tau=1.06`) does not offset verify overhead on `diverse_512` |
+| `qwen3-30b-a3b-cpu-spec` | `17.45` (`cpu-plain`) | `13.17*` | DSpark verify bandwidth exceeds plain decode on `diverse_512` (`TRIPI_SPEC_GATE=1` auto-disables) |
+| `qwen3.5-35b-a3b-cpu-spec` / `accel-spec` | `17.34` / `17.05` | `15.55*` / `14.97*` | DSpark `diverse_512` verify cost exceeds plain decode; `TRIPI_SPEC_GATE=1` auto-gates |
+| `qwen4-35b-rco-accel-spec` | `12.23` (`accel-plain`) | `11.61*` | NPU-only MTP lags `qwen4-35b-rco-cpu-spec` (`17.17*` PLD+MTP) |
+| `gpt-oss-120b-stream-spec` | `4.67` (`stream-plain`) | `1.52*` | Streamed Eagle3 amplifies out-of-core NVMe expert misses |
+| `zaya1.5-8b-accel-plain` / `accel-sf` | `28.92` (`cpu-plain`) | `26.65` / `8.00*` | Active 1.3B top-1 MoE favors pure `8x A720` AR; `single_forward` activates ~16x more experts |
+| `pixellm-10m-q8-pld` | `7,407.6 B/s` (`q8`) | `5,787.4 B/s` | L3-resident plain `Q8_0` SDOT beats PLD on non-repetitive prose |
 
-## Fleet optimization pass
+## PENDING (Wave 6B): `runs >= 3` Refresh & Phase 5 / 4B Targets
 
-The [optimization log](../bench/fleet_top10_opt_results.json) tracks changes relative to earlier TriPi builds.
+`csrc/tripi_bench.c` now enforces `runs >= 3` across all targets, adds untimed warmup to vision/Anima/Ideogram4 targets, removes Ideogram 4 linear step extrapolation and Anima 896 VAE pixel-ratio extrapolation, and registers **8 new Phase 5 & Phase 4B real-workload targets** (`optional_staged = true`, compiled and cross-linked with 100% ELF reachability on AArch64). Live CIX P1 board execution is **`PENDING` (Wave 6B)** — no numbers are fabricated before hardware runs complete:
 
-- **SmallThinker-21B-A3B `Q3_K_S`**: Hoisted half-outer `Q3_K` (`31.06 → 69.77`), LPT active-expert scheduling (`-> 81.28`), compact 4-row bit-exact `Q3K_FAST` (`+5.45%` RAM, `-> 85.99 tok/s pp512`, **`2.77x`** vs prior TriPi / **`4.74x`** vs `llama.cpp`), and early pre-attention routing + L2 expert prefetch (`tg128` `14.94 → 19.07 tok/s`, **`+27.6%`**, `32/32` exact).
-- **Qwen4-35B-A3B `UD-IQ4_NL`**: `M16` `Q4_K`/`Q5_K` USMMLA + bit-exact `M16` `IQ4_NL` SMMLA + LPT + deterministic `Q4.thr_acc[k]` `M=1` reduction lifted `pp512` `57.81 → 90.78 tok/s` (`94.58` peak, **`+57%..+64%`**) and native `MTP k=3` GeoMean `16.74 → 21.82 tok/s` (**`+30.3%`**, `WYN r=6 + MTP k=3 = 22.28` / `25.20` code, `verify_match=True`).
-- **Qwen3-30B-A3B `Q4_K_M`**: `M16` `Q4_K` USMMLA + LPT lifted CPU+GPU `pp512` `55.16 → 86.24 tok/s` (**`+56.3%`**, beating old 3-way hetero `66.72` while saving ~8 GB NPU RAM) and rebalanced 3-way `split_e=32` `65.13 → 84.48 tok/s`. `tg128` reached `18.15 tok/s` (`18.04` PLD / `17.80` WYN+PLD exact with wall-time adaptive controller).
-- **LFM2-8B-A1B `Q4_K_M`**: LPT lifted `pp512` `143.38 → 159.31 tok/s` (`+11.1%`). Packed `v2_moe_sm_task` lifted `code_edit` PLD `37.85 → 41.14 tok/s` (`1.16x`) and `open_ended` PLD/self-spec to `75.10-83.11 tok/s` (`2.08x-2.30x`).
-- **ERNIE-4.5-0.3B (`Q4_K_M` / `Q8_0`)**: NEON NORM RoPE, zero-copy fused QKV (`q_stride`), NEON `vmaxq_f32` LM-head argmax fast-skip, and parallel prefill prep lifted `Q8_0` `pp512` `1,101.8 → 1,167.1 tok/s` (`+5.9%`, `tg128` `100.5` @ `nt=6`) and `Q4_K_M` `pp512` `840.8 → 881.8 tok/s` (`+4.9%`, `tg128` `142.6` packed / `145.4` native M1).
-- *Hardware-Verified Rejection:* Fused whole-expert singletons (`TRIPI_SM_FUSED_SINGLE=1`) regressed LFM2, Qwen3, and Qwen4 verify due to coarse tail stragglers and was locked to default `0`.
+| New `tripi-bench` Target | Workload / Model | Primary Measured Metrics | Status |
+| :--- | :--- | :--- | :--- |
+| `whisper-small` | `whisper-small` 80-mel ASR | Real-time factor (RTF), encode/decode ms, RSS/HWM (`runs >= 3`) | `PENDING` (Wave 6B) |
+| `whisper-large-v3-turbo` | `whisper-large-v3-turbo` 128-mel ASR | Real-time factor (RTF), encode/decode ms, RSS/HWM (`runs >= 3`) | `PENDING` (Wave 6B) |
+| `kokoro-82m` | `kokoro-82m` 24 kHz TTS | Real-time factor (RTF), synthesis ms, audio sec, RSS/HWM (`runs >= 3`) | `PENDING` (Wave 6B) |
+| `wan21-1.3b-t2v` | `wan2.1-t2v-1.3b` short clip | Per-stage text/DiT/VAE ms & peak RSS/HWM (`runs >= 3`) | `PENDING` (Wave 6B) |
+| `anima-edit` | `anima-gem-2.9b` VAE encode + masked img2img | VAE encode ms, DiT step ms, VAE decode ms, HWM (`runs >= 3`) | `PENDING` (Wave 6B) |
+| `bge-small-embed` | `bge-small-en-v1.5-f32.gguf` NEON BERT | Embedding tok/s, median latency ms, RSS (`runs >= 3`) | `PENDING` (Wave 6B) |
+| `minilm-rerank` | `ms-marco-MiniLM-L-6-v2-f32.gguf` cross-encoder | Rerank query latency ms, pairs/s, RSS (`runs >= 3`) | `PENDING` (Wave 6B) |
+| `ernie-0.3b-lora-train` | `ERNIE-4.5-0.3B` frozen-backbone LoRA trainer | Real training step ms, initial/final loss, RSS/HWM (`runs >= 3`) | `PENDING` (Wave 6B) |
+
+**Cortex-A520 Pure-C MongrelDB `v0.70.4` Recall (`tripi-bench`):** `80` chunks (`79.8 KB`) ingested in **`20.44 ms`**, FM-Index average query **`0.068 ms`** (`20/20` exact hits), Sparse BM25 average query **`0.111 ms`** (`20/20` exact hits).

@@ -142,6 +142,29 @@ TriPiRerankStatus tripi_rerank_check_role(
     return TRIPI_RERANK_ERR_UNSUPPORTED_MODEL;
 }
 
+static const char *rr_catalog_role_name(TriPiModelRole role) {
+    switch (role) {
+        case TRIPI_MODEL_ROLE_CHAT:         return "chat";
+        case TRIPI_MODEL_ROLE_COMPLETION:   return "completion";
+        case TRIPI_MODEL_ROLE_EMBED_STATIC: return "embed_static";
+        case TRIPI_MODEL_ROLE_EMBED:        return "embed";
+        case TRIPI_MODEL_ROLE_RERANK:       return "rerank";
+        case TRIPI_MODEL_ROLE_VISION:       return "vision";
+        case TRIPI_MODEL_ROLE_IMAGE:        return "image";
+        case TRIPI_MODEL_ROLE_DETECT:       return "detect";
+    }
+    return "unknown";
+}
+
+static const char *rr_embed_role_name(TriPiEmbedRole role) {
+    switch (role) {
+        case TRIPI_EMBED_ROLE_STATIC:     return "static";
+        case TRIPI_EMBED_ROLE_CONTEXTUAL: return "contextual";
+        case TRIPI_EMBED_ROLE_NONE:
+        default:                          return "none";
+    }
+}
+
 TriPiRerankStatus tripi_rerank_check_catalog_and_embed_role(
     TriPiModelRole catalog_role,
     TriPiEmbedRole embed_role,
@@ -155,14 +178,14 @@ TriPiRerankStatus tripi_rerank_check_catalog_and_embed_role(
         rr_set_err(err_buf, err_cap,
                    "embedding-only role (catalog=%s, embed=%s) is rejected for reranking; "
                    "cosine similarity is never substituted for a cross-encoder score",
-                   tripi_model_role_name(catalog_role),
-                   tripi_embed_role_name(embed_role));
+                   rr_catalog_role_name(catalog_role),
+                   rr_embed_role_name(embed_role));
         return TRIPI_RERANK_ERR_EMBED_NOT_RERANKER;
     }
     if (catalog_role != TRIPI_MODEL_ROLE_RERANK) {
         rr_set_err(err_buf, err_cap,
                    "catalog model role \"%s\" is not \"rerank\"",
-                   tripi_model_role_name(catalog_role));
+                   rr_catalog_role_name(catalog_role));
         return TRIPI_RERANK_ERR_UNSUPPORTED_MODEL;
     }
     return TRIPI_RERANK_OK;

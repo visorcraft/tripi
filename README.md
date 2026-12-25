@@ -30,7 +30,7 @@ Start with any supported GGUF, build with `make -j8`, and run directly from nati
 
 ## Headline benchmarks
 
-Measured on a 32 GB CIX P1 (Sky1 / CD8180; Orange Pi 6 Plus reference board, `./scripts/perf_mode.sh on`, isolated subprocess per target, `0` skipped, `0` failed, `0` NPU fallbacks) via `./build/tripi-bench` in [bench/scoreboard.json](bench/scoreboard.json). Rates are tokens per second (`pp512` = 512-token prompt, `tg` = generation, `*` = lossless speculative verification, `GeoMean` = 3-prompt chat `tg128` prose/code/math).
+Measured on a 32 GB CIX P1 (Sky1 / CD8180, `./scripts/perf_mode.sh on`, isolated subprocess per target, **`32` models / `101` targets**, `0` skipped, `0` failed, `0` NPU fallbacks) via Pure-C `./build/tripi-bench` in [bench/scoreboard.json](bench/scoreboard.json). All rates report **medians** consistently in tokens per second (`pp512` = 512-token prompt, `tg` = generation, `*` = lossless speculative verification, `GeoMean` = 3-prompt chat `tg128` prose/code/math).
 
 | Model | Best `pp512` (CPU -> Full Accel) | Warm TTFT | Best `tg` (Plain / Spec) | Accelerators & Memory (`RSS` + `WBUF`) |
 | :--- | ---: | ---: | ---: | :--- |
@@ -41,7 +41,7 @@ Measured on a 32 GB CIX P1 (Sky1 / CD8180; Orange Pi 6 Plus reference board, `./
 | [**LFM3-1.7B**](docs/models/lfm3-1.7b.md) `QAD-Q4_0` + DFlash2 (`B=16`) | **`236.67`** (`233.14` spec) | `2.16 s` | **`67.86*`** (`+90.4%`, `tau=3.63`) | `8x A720` (`2.06 GiB`) |
 | [**LFM3-VL-2B**](docs/models/lfm3-vl-2b.md) `QAD-Q4_0` + `mmproj-Q8_0` + DFlash2 | **`238.66`** (`567.3 ms` Mali ViT) | `0.83 s` (`384px`) | **`51.48*`** (`+44.0%`, `tau=2.57`) | `8x A720` + Mali ViT (`2.36 GiB`) |
 | [**ZAYA1.5-8B-Diffusion**](docs/models/zaya1.5-8b-diffusion.md) `Q4_K_M` | **`169.70`** (`108.26` NPU+GPU) | `3.02 s` | **`29.38`** GeoMean (`26.86` NPU+GPU, `8.00*` `sf`) | `8x A720` / `TNPU0001` + GPU Head (`5.73 GiB`) |
-| [LFM2-8B-A1B](docs/models/lfm2-8b-a1b.md) `Q4_K_M` | `152.82` warm (`141.49` med) | `3.35 s` | **`35.93`** warm (`30.88` med, `tg128`) | `8x A720` (`9.59 GiB`) |
+| [LFM2-8B-A1B](docs/models/lfm2-8b-a1b.md) `Q4_K_M` | **`141.49`** med (`152.82` warm) | `3.64 s` | **`30.88`** med (`35.93` warm, `tg128`) | `8x A720` (`9.59 GiB`) |
 | [MiniCPM5-15B-A2.5B](docs/models/minicpm5-15b-a2.5b.md) `Q4_K_M` | `101.95` -> **`123.76`** (`+21.4%`) | `4.14 s` | **`21.83`** (`tg128`) | Direct-C NPU (`54` jobs) + `8x A720` (`8.59 + 5.80 GiB`) |
 | [Qwen3.5-35B-A3B](docs/models/qwen3.5-35b-a3b.md) `UD-IQ2_XXS` | **`107.71`** (`107.17` NPU) | `4.75 s` | **`17.34`** (`17.05` NPU, `Q8_0` KV) | Direct-C NPU (`40` jobs) + `8x A720` (`9.21 + 10.94 GiB`) |
 | [Qwen4-35B-A3B `UD-IQ4_NL`](docs/models/qwen4-35b-a3b-iq4-nl.md) | `94.81` -> **`95.19`** (NPU) | `5.38 s` | `12.33` / **`13.96*`** (Auto-MTP) | Direct-C NPU (`40` jobs) + `8x A720` (`14.82 + 8.59 GiB`) |
@@ -53,9 +53,9 @@ Measured on a 32 GB CIX P1 (Sky1 / CD8180; Orange Pi 6 Plus reference board, `./
 | [**Nanbeige4.3-3B**](docs/models/nanbeige4.3-3b.md) `Q4_K_M` (`22L` x2 Loop) | `41.88` -> **`56.07`** (`+33.9%`, `55.62` spec) | `9.13 s` | `8.85` / **`13.77*`** GeoMean (`14.62*` math, NPU+GPU+DF2) | 3-Way NPU (`3,344` jobs) + Mali GPU Head + `7x A720` (`5.38 + 0.64 GiB`) |
 | [**SmolSwarm-9B**](docs/models/smolswarm-9b.md) `Q4_K_M` (`32L` GDN 3:1 + Vision) | `31.78` -> **`45.97`** (`+44.7%`, `45.91` spec) | `11.14 s` | `8.97` / **`9.15*`** GeoMean (`9.54*` code, `23.20` B=4) | 3-Way NPU (`8,768` jobs) + Mali GPU Head + `Q8_0` KV (`3.82 + 1.56 GiB`) |
 | [**EcoSlop-9B**](docs/models/ecoslop-9b.md) ([EcoGPT](https://ecogpt.com), AI Detector) | `32.71` -> **`47.23`** (`46.05` `pp1536`, `41.41` LoRA `Q8_0`) | `10.99 s/doc` | **`5.46 docs/min`** (`4.95` `Q8_0`, `4.78` LoRA `Q8_0`) | `TNPU0002` (`0` fb, `3.40 + 1.56 GiB`) or `8x A720` `Q8_0`/LoRA (`7.43-7.94 GiB`) |
-| [**PrismML Bonsai 2.5 27B**](docs/models/bonsai-2.5-27b.md) (`PQ2_0-mtp`, 27B) | `17.58` -> **`25.73`** (`25.59` spec, `9.06x` `llama.cpp`) | `19.90 s` | `5.33` / **`8.55*`** GeoMean (`9.37*` math, NPU+Auto-MTP) | 3-Way NPU (`2,240` jobs) + `7x/8x A720` (`7.36 + 3.13 GiB`) |
-| [**Loyal AI Loyal 6GB**](docs/models/loyal-6gb.md) (`TQ1_0`, 27B) | `17.70` -> **`25.81`** (`25.51` spec, `9.09x` `llama.cpp`) | `19.84 s` | `5.18` / **`8.47*`** GeoMean (**`10.23*`** math, NPU+DF2) | 3-Way NPU (`2,240` jobs) + `7x/8x A720` (`9.66 + 3.13 GiB`) |
-| [Qwen3.8-27B](docs/models/qwen3.8-27b.md) `UD-Q4_K_M` (27B) | `11.76` -> **`17.14`** (`+45.7%`, `4.10x` `llama.cpp`) | `29.87 s` | `2.59` / **`5.42*`** GeoMean (`5.97*` math, NPU+GPU+DF2) | 3-Way NPU + Mali-G720 GPU Head (`12.42 + 5.88 GiB`) |
+| [**PrismML Bonsai 2.5 27B**](docs/models/bonsai-2.5-27b.md) (`PQ2_0-mtp`, 27B) | `17.58` -> **`25.58`** (NPU+MTP) | `20.01 s` | `5.33` / **`8.55*`** GeoMean (`9.37*` math, NPU+Auto-MTP) | 3-Way NPU (`2,240` jobs) + `7x/8x A720` (`7.36 + 3.13 GiB`) |
+| [**Loyal AI Loyal 6GB**](docs/models/loyal-6gb.md) (`TQ1_0`, 27B) | `17.70` -> **`25.81`** (`25.47` spec) | `19.84 s` | `5.18` / **`8.47*`** GeoMean (**`10.23*`** math, NPU+DF2) | 3-Way NPU (`2,240` jobs) + `7x/8x A720` (`9.45 + 3.13 GiB`) |
+| [Qwen3.8-27B](docs/models/qwen3.8-27b.md) `UD-Q4_K_M` (27B) | `11.76` -> **`17.14`** (`+45.7%`) | `29.87 s` | `2.59` / **`5.42*`** GeoMean (`5.97*` math, NPU+GPU+DF2) | 3-Way NPU + Mali-G720 GPU Head (`11.78 + 5.88 GiB`) |
 | [**Muse Glimmer 1.5 30B**](docs/models/muse-glimmer-1.5-30b.md) `INT4-Q4_K` (`52L` 3:1 SWA/NoPE) | `8.54` -> **`13.27`** (`+55.4%`, `13.23` spec) | `38.57 s` | `2.64` / **`5.61*`** GeoMean (**`6.57*`** math, NPU+GPU+DF2) | 3-Way NPU (`7,020` jobs) + Mali GPU Head + `Q8_0` KV (`14.74 + 6.80 GiB`) |
 | [**SuperMuse Glimmer 1.5**](docs/models/supermuse-glimmer-1.5.md) `Q4_K_M` (`52L` + 50L ViT) | `9.05` -> **`14.20`** (`+56.9%`, `14.15` spec) | `36.06 s` | `2.41` / **`5.42*`** GeoMean (**`6.71*`** math, NPU+GPU+DF2) | 3-Way NPU (`7,228` jobs) + Mali Q8 GPU Head + `Q8_0` KV (`17.34 + 6.80 GiB`) |
 | [**Sabi-Noema-1.5**](docs/models/sabi-noema-1.5.md) `Q4_K_M` (27B LoopRes `96L`) | `6.15` -> **`10.12`** (`10.00` spec, `+64.6%` vs CPU) | `50.57 s` | `1.79` / **`3.91*`** GeoMean (`5.05*` math, NPU+GPU+DF2) | 3-Way NPU (`9,408` jobs) + Mali GPU Head (`12.53 + 5.88 GiB`) |
@@ -75,8 +75,8 @@ Key architecture highlights on CIX P1 (Sky1):
 - **6 GB Ternary 27B head-to-head (Loyal 6GB vs Bonsai 2.5 27B):** Both convert cleanly into TriPi's Wave 3.5 ternary CPU `USMMLA` and 3-Way Zhouyi V3 NPU kernels (`25.81` vs `25.73 tok/s pp512`). With phase-adaptive `7T <-> 8T` threading and 8-core ternary verify, both achieve peak prefill and peak decode in a single NPU+Spec run: **Bonsai 2.5** (`7.54 GB` disk) hits **`8.55*` GeoMean** (`9.37*` math, `25.59 pp512`) automatically via its built-in `blk.64` Auto-MTP head with zero extra drafter RAM, while **Loyal 6GB** (`6.16 GB` disk) hits **`8.47*` GeoMean** and **`10.23*` math** (`25.51 pp512`) with `Qwen3.8-27B-DFlash2`.
 - **Startup & tokenization:** Fast mmap GGUF open, native BPE/SentencePiece tokenization (`17.5-200 us`), and Direct-C `.tnpu` binary replay cut cold-to-ready startup time cleanly.
 
-For release notes and version-by-version changes, see [CHANGELOG.md](CHANGELOG.md). For complete benchmark breakdowns and `llama.cpp` / Google LiteRT-LM comparisons, see [Benchmarks](docs/BENCHMARKS.md).
-At 128K context (`131,072` tokens, `19.12 MiB` resident FP16 KV), Cortex-A520 `MongrelDB v0.70.4` recall lifts Gemma 4 E2B from `0.0%` KV-only to **`90.0%` strict** retrieval-only (`9/10` tasks at `100%`) and **`100.0%` strict** with opt-in corpus statistics, and across all 13 official NVIDIA/RULER tasks (`1,300` fresh unseen samples) reaches **`84.64%` Track B** (`97.27%` non-aggregation) and **`97.69%` Track C** ([RULER 128K](docs/LONG_CONTEXT_AND_RECALL.md#ruler-128k-at-131072-tokens)).
+For release notes and version-by-version changes, see [CHANGELOG.md](CHANGELOG.md). For complete Pure-C benchmark breakdowns and apples-to-apples `llama.cpp` / Google LiteRT-LM comparisons, see [Benchmarks](docs/BENCHMARKS.md).
+At 128K context (`131,072` tokens, `19.12 MiB` resident FP16 KV), Cortex-A520 `MongrelDB v0.70.4` recall lifts historical 10-task (`N=1`/task) live Gemma 4 E2B RULER from `0.0%` KV-only to **`90.0%` strict** retrieval-only (`9/10` tasks at `100%`) and **`100.0%` strict** with the opt-in programmatic lexical counter (`--recall-corpus-stats`, default OFF; live `N >= 20`/task Pure-C LLM RULER 128K is `PENDING` Wave 6B). Separately, `no_llm` retrieval-only span coverage across all 13 official NVIDIA/RULER tasks (`1,300` unseen samples/seed, no LLM generation) reaches **`84.64%` Track B / `97.69%` Track C** on unseen seed `20261216` (`qa_1 80.0%`) and **`78.34%` Track B / `93.62%` Track C** on unseen seed `v441` (`qa_1 39.0%`) ([RULER 128K](docs/LONG_CONTEXT_AND_RECALL.md#ruler-128k-at-131072-tokens)).
 
 ## Choosing the right binary
 
@@ -93,8 +93,8 @@ At 128K context (`131,072` tokens, `19.12 MiB` resident FP16 KV), Cortex-A520 `M
 | Repack an MoE GGUF into `.tstream` for NVMe streaming | `./build/tripi-pack-stream /path/to/model.gguf -o /path/to/model_4k.tstream` |
 | Pack MoE, Dense, FLUNG, Gemma 4, or Anima weights for Zhouyi V3 NPU | `./build/tripi-pack-npu --mode dense-tern -m /path/to/model.gguf -o /path/to/npu_dir` |
 | Compile a `.tnpu` binary replay graph (`TNPU0001/2/3/4/5`) | `./build/tripi-build-tnpu --mode dense27b --cache /path/to/npu_dir` |
-| Run the portable host verification manifest (90 entries: 76 Make targets + 3 Section-9 programs + 1 standalone ASan/UBSan + 10 dry runs) | `make ci-host` (or `bash scripts/ci_host_suites.sh`) |
-| Run the AArch64 Cortex-A720 cross-compilation check (`zig cc`) and CI gate self-tests | `make ci-crosscheck` and `make test-ci-gates` |
+| Run the portable host verification manifest (98 entries: 84 Make targets + 3 Section-9 programs + 1 standalone ASan/UBSan + 10 dry runs) | `make ci-host` (or `bash scripts/ci_host_suites.sh`) |
+| Run the AArch64 Cortex-A720 cross-check (`170` Makefile-derived TUs, `33` SPIR-V shaders, `25` public ABI symbols), doc-sync gate, and CI self-tests | `make ci-crosscheck`, `make check-docs`, and `make test-ci-gates` |
 | Run the CIX P1 ARM64 hardware suite (79 registered cases, zero skips; does **not** run host suites) | `make strict-test` (and `make sanitize` for 55 board ASan/UBSan cases) |
 | Run fleet benchmarks or paired ABBA/BAAB A/B comparisons | `make bench` or `./build/tripi-bench --paired-ab <target> --env-a "..." --env-b "..."` |
 
@@ -149,7 +149,7 @@ For [out-of-core MoE models](docs/NVME_STREAMING.md) larger than RAM, pack exper
 ## Repository layout
 
 - [csrc/](csrc/) contains the C11 inference engine, shared runtime services (`TriPiExecutor`, `TriPiArena`, `TriPiVkCommon`), GGUF and SafeTensors loaders (`pixelLM-10M`, `Anima-Gem-2.9B`, `Ideogram 4` 9.3B DiT + FLUX.2 VAE, `Nemotron-Labs-Cascade-3-30B-A3B` Mamba-2+MoE), BPE/SentencePiece tokenizer, Direct-C `/dev/aipu` NPU runtime, Vulkan Mali-G720 GPU runtime, `io_uring` NVMe streamer, MongrelDB recall engine, OpenAI + Ollama HTTP/1.1 + SSE/NDJSON server, offline packers, and benchmark suite (`tripi-bench`).
-- [tests/](tests/) contains the modular verification suite linked into `tripi-test` (`79` registered CIX P1 board cases via `make test` / `make strict-test`, `55` filtered board ASan+UBSan cases via `make sanitize`) plus the separate `90`-entry portable host manifest in `tests/host/` (`make ci-host` / `scripts/ci_host_suites.sh`: `76` Make sanitizer/TSan/fuzz-corpus/ABI/packaging targets, `3` Section-9 programs, `1` standalone decode-accel build, and `10` dry runs). See [CI, Testing & Hardware Gate](docs/CI_AND_TESTING.md).
+- [tests/](tests/) contains the modular verification suite linked into `tripi-test` (`79` registered CIX P1 board cases via `make test` / `make strict-test`, `55` filtered board ASan+UBSan cases via `make sanitize`) plus the separate `98`-entry portable host manifest in `tests/host/` (`make ci-host` / `scripts/ci_host_suites.sh`: `84` Make sanitizer/TSan/fuzz-corpus/ABI/packaging targets, `3` Section-9 programs, `1` standalone decode-accel build, and `10` dry runs). See [CI, Testing & Hardware Gate](docs/CI_AND_TESTING.md).
 - [shaders/](shaders/) contains Valhall Mali-G720 GLSL compute shaders compiled to SPIR-V (`glslc`).
 - [scripts/](scripts/) and [driver/](driver/) contain bash setup utilities, clock/governor scripts (`perf_mode.sh`), agentic coding gauntlet (`run_agent_gauntlet.sh`), PanVK Split-K crossover probe (`run_panvk_splitk_probe.sh`), zero-dependency stdio MCP recall server (`tripi_recall_mcp.py`), and `aipu.ko` driver patches.
 - [bench/](bench/) stores verified ARM64 JSON benchmark scoreboards and telemetry.
@@ -165,6 +165,7 @@ Configuration follows one authoritative precedence order: **explicit CLI/API opt
 | `TRIPI_SPV_DIR` / `TRIPI_LIB_DIR` | auto (`$ORIGIN`) | Override SPIR-V shader or shared-library lookup directory |
 | `TRIPI_MODELS_DIR` | `~/ai_models` | Root directory for GGUF checkpoints and optional NPU `.tnpu` packs |
 | `TRIPI_MONGRELDB_LIB` | `vendor/mongreldb/libmongreldb.so` | Path to optional `libmongreldb.so` (`MongrelDB v0.70.4`) for Cortex-A520 recall |
+| `TRIPI_RECALL_CORPUS_STATS` | `0` | Opt-in programmatic lexical term counter (`--recall-corpus-stats`, default OFF; distinct from LLM-only aggregation) |
 | `TRIPI_GLOBAL_KV_WINDOW` / `TRIPI_GLOBAL_KV_SINKS` | `2048` / `64` | Bounded-KV window and sink count (`19.12 MiB` @ 1M+ on Gemma 4 E2B) |
 | `TRIPI_NPU_WAIT_STATUS` / `TRIPI_NPU_BUSY_POLL` | `1` / `1` | Enables single-ioctl completion wait on custom `aipu.ko` |
 | `TRIPI_SPEC_GATE` / `TRIPI_SPEC_ADAPTIVE_K` | `1` / `0` | Measured speculation auto-gate (default ON) and opt-in multi-width adaptive draft (`k=0..4`) |

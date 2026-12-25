@@ -130,6 +130,7 @@ typedef struct TriPiServerAppConfig {
     bool                             recall_auto;
     double                           recall_min_score;
     bool                             recall_min_score_explicit;
+    bool                             recall_corpus_stats;       /* default false (--recall-corpus-stats) */
     bool                             default_include_stats;
 
     /* Runtime lifecycle controls */
