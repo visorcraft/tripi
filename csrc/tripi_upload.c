@@ -1101,8 +1101,9 @@ TriPiUploadError tripi_upload_sweep_orphans(TriPiUploadStore *store,
 }
 
 void tripi_upload_store_get_stats(TriPiUploadStore *store, TriPiUploadStoreStats *out) {
-    if (!store || !out) return;
+    if (!out) return;
     memset(out, 0, sizeof(*out));
+    if (!store) return;
     pthread_mutex_lock(&store->mu);
     out->global_quota_bytes      = store->global_quota_bytes;
     out->global_used_bytes       = store->global_used_bytes;

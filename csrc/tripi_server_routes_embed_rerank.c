@@ -286,6 +286,20 @@ static int p4_load_gguf_f32_tensor(const TriPiGguf *g, const char *name,
     return 0;
 }
 
+typedef struct {
+    TriPiRerankBertCtx ctx; /* MUST remain first member for TriPiRerankScorerFn callback */
+    float             *owned_pooler_weight;
+    float             *owned_pooler_bias;
+} P4OwnedRerankBertCtx;
+
+static void p4_destroy_owned_rerank_bert_ctx(void *p) {
+    P4OwnedRerankBertCtx *ow = (P4OwnedRerankBertCtx *)p;
+    if (!ow) return;
+    free(ow->owned_pooler_weight);
+    free(ow->owned_pooler_bias);
+    free(ow);
+}
+
 int tripi_server_p4_factory_load_rerank(const TriPiCatalogModelSpec *spec,
                                         TriPiModelRuntime *rt,
                                         uint64_t *out_actual_bytes,
@@ -328,22 +342,44 @@ int tripi_server_p4_factory_load_rerank(const TriPiCatalogModelSpec *spec,
         }
 
         static const char *const kHeadWNames[] = {
-            "cls.weight", "classifier.weight", "classifier.out_proj.weight", "score.weight", "output.weight"
+            "cls.output.weight",
+            "cls.weight",
+            "classifier.out_proj.weight",
+            "classifier.weight",
+            "score.weight",
+            "output.weight"
         };
         static const char *const kHeadBNames[] = {
-            "cls.bias", "classifier.bias", "classifier.out_proj.bias", "score.bias", "output.bias"
+            "cls.output.bias",
+            "cls.bias",
+            "classifier.out_proj.bias",
+            "classifier.bias",
+            "score.bias",
+            "output.bias"
         };
         size_t w_elems = 0u, b_elems = 0u;
+        const char *matched_head_w = NULL;
+        int32_t n_classes = 0;
         for (size_t i = 0u; i < sizeof(kHeadWNames) / sizeof(kHeadWNames[0]); i++) {
+            float *cand_w = NULL;
+            size_t cand_elems = 0u;
             if (p4_load_gguf_f32_tensor(ext->owned_gguf, kHeadWNames[i],
-                                        &ext->owned_head_weight, &w_elems) == 0) {
-                (void)p4_load_gguf_f32_tensor(ext->owned_gguf, kHeadBNames[i],
-                                              &ext->owned_head_bias, &b_elems);
-                break;
+                                        &cand_w, &cand_elems) == 0) {
+                int32_t nc = (H > 0 && cand_elems > 0u && (cand_elems % (size_t)H) == 0u)
+                           ? (int32_t)(cand_elems / (size_t)H) : 0;
+                if (nc == 1 || nc == 2) {
+                    ext->owned_head_weight = cand_w;
+                    w_elems                = cand_elems;
+                    n_classes              = nc;
+                    matched_head_w         = kHeadWNames[i];
+                    (void)p4_load_gguf_f32_tensor(ext->owned_gguf, kHeadBNames[i],
+                                                  &ext->owned_head_bias, &b_elems);
+                    break;
+                }
+                free(cand_w);
             }
         }
-        int32_t n_classes = (H > 0 && w_elems > 0u && (w_elems % (size_t)H) == 0u)
-                          ? (int32_t)(w_elems / (size_t)H) : 0;
+        (void)w_elems;
         if (!ext->owned_head_weight || (n_classes != 1 && n_classes != 2)) {
             tripi_bert_enc_destroy(benc);
             tripi_gguf_close(ext->owned_gguf);
@@ -358,9 +394,62 @@ int tripi_server_p4_factory_load_rerank(const TriPiCatalogModelSpec *spec,
             return -1;
         }
 
-        TriPiRerankBertCtx *bctx = (TriPiRerankBertCtx *)calloc(1u, sizeof(TriPiRerankBertCtx));
-        ext->rerank_bert_ctx = bctx;
-        if (!bctx) {
+        /* Load optional BERT/RoBERTa cross-encoder pooler dense projection (tanh(W*h_cls + b)) */
+        static const char *const kPoolerWNames[] = {
+            "pooler.dense.weight",
+            "bert.pooler.dense.weight",
+            "classifier.dense.weight",
+            "cls_pooler.weight",
+            "cls.dense.weight",
+            "cls.weight",
+            "roberta.pooler.dense.weight"
+        };
+        static const char *const kPoolerBNames[] = {
+            "pooler.dense.bias",
+            "bert.pooler.dense.bias",
+            "classifier.dense.bias",
+            "cls_pooler.bias",
+            "cls.dense.bias",
+            "cls.bias",
+            "roberta.pooler.dense.bias"
+        };
+        float *pooler_w = NULL;
+        float *pooler_b = NULL;
+        size_t pw_elems = 0u, pb_elems = 0u;
+        size_t expected_pw = (H > 0) ? ((size_t)H * (size_t)H) : 0u;
+        if (expected_pw > 0u) {
+            for (size_t i = 0u; i < sizeof(kPoolerWNames) / sizeof(kPoolerWNames[0]); i++) {
+                if (matched_head_w && strcmp(kPoolerWNames[i], matched_head_w) == 0) {
+                    continue;
+                }
+                const TriPiGgufTensor *pt = tripi_gguf_find_tensor(ext->owned_gguf, kPoolerWNames[i]);
+                if (!pt || !pt->ptr || pt->ndims != 2u ||
+                    (int32_t)pt->dims[0] != H || (int32_t)pt->dims[1] != H) {
+                    continue;
+                }
+                if (p4_load_gguf_f32_tensor(ext->owned_gguf, kPoolerWNames[i],
+                                            &pooler_w, &pw_elems) == 0) {
+                    if (pw_elems == expected_pw) {
+                        if (p4_load_gguf_f32_tensor(ext->owned_gguf, kPoolerBNames[i],
+                                                    &pooler_b, &pb_elems) == 0 &&
+                            pb_elems != (size_t)H) {
+                            free(pooler_b);
+                            pooler_b = NULL;
+                            pb_elems = 0u;
+                        }
+                        break;
+                    }
+                    free(pooler_w);
+                    pooler_w = NULL;
+                    pw_elems = 0u;
+                }
+            }
+        }
+
+        P4OwnedRerankBertCtx *ow = (P4OwnedRerankBertCtx *)calloc(1u, sizeof(P4OwnedRerankBertCtx));
+        if (!ow) {
+            free(pooler_w);
+            free(pooler_b);
             tripi_bert_enc_destroy(benc);
             tripi_gguf_close(ext->owned_gguf);
             free(ext->owned_head_weight);
@@ -369,24 +458,30 @@ int tripi_server_p4_factory_load_rerank(const TriPiCatalogModelSpec *spec,
             if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "OOM allocating TriPiRerankBertCtx");
             return -1;
         }
-        bctx->encoder       = benc;
-        bctx->vocab_opt     = tripi_bert_enc_vocab(benc);
-        bctx->pooling       = TRIPI_BERT_POOL_CLS;
-        bctx->head_weight   = ext->owned_head_weight;
-        bctx->head_bias_opt = (b_elems == (size_t)n_classes) ? ext->owned_head_bias : NULL;
-        bctx->hidden_dim    = H;
-        bctx->num_classes   = n_classes;
+        ow->owned_pooler_weight = pooler_w;
+        ow->owned_pooler_bias   = pooler_b;
+        ow->ctx.encoder         = benc;
+        ow->ctx.vocab_opt       = tripi_bert_enc_vocab(benc);
+        ow->ctx.pooling         = TRIPI_BERT_POOL_CLS;
+        ow->ctx.head_weight     = ext->owned_head_weight;
+        ow->ctx.head_bias_opt   = (b_elems == (size_t)n_classes) ? ext->owned_head_bias : NULL;
+        ow->ctx.hidden_dim      = H;
+        ow->ctx.num_classes     = n_classes;
+        ow->ctx.pooler_weight   = pooler_w;
+        ow->ctx.pooler_bias_opt = pooler_b;
 
         TriPiRerankConfig rcfg;
         tripi_rerank_config_init(&rcfg);
-        rcfg.role        = TRIPI_RERANK_ROLE_CROSS_ENCODER;
-        rcfg.score_mode  = (n_classes == 2) ? TRIPI_RERANK_SCORE_CLS_SOFTMAX2 : TRIPI_RERANK_SCORE_CLS_SIGMOID;
-        rcfg.own_backend = false;
+        rcfg.role            = TRIPI_RERANK_ROLE_CROSS_ENCODER;
+        rcfg.score_mode      = (n_classes == 2) ? TRIPI_RERANK_SCORE_CLS_SOFTMAX2 : TRIPI_RERANK_SCORE_CLS_SIGMOID;
+        rcfg.own_backend     = true;
+        rcfg.destroy_backend = p4_destroy_owned_rerank_bert_ctx;
 
         rt->bert_enc = benc;
         rt->reranker = tripi_reranker_create(spec->id, tripi_rerank_bert_score_fn,
-                                             bctx, &rcfg, err_buf, err_cap);
+                                             ow, &rcfg, err_buf, err_cap);
         if (!rt->reranker) {
+            p4_destroy_owned_rerank_bert_ctx(ow);
             rt->user_runtime = ext;
             tripi_server_p4_factory_destroy_embed_rerank(rt);
             return -1;
@@ -651,6 +746,141 @@ static void p4_free_parsed_embed_inputs(TriPiEmbedInput *in, int32_t **tarrs, si
     free(in);
 }
 
+/* Pre-tokenize TRIPI_EMBED_INPUT_TEXT items for bidirectional BERT/RoBERTa/XLM-R runtimes
+ * whose TriPiBertEncoder carries a GGUF WordPiece/Unigram vocabulary (so tok_opt == NULL
+ * in TriPiEmbedProvider / TriPiEmbedBatchScheduler). Frames each sequence once with
+ * [CLS]...[SEP] (or <s>...</s>) via tripi_bert_prepare_tokens() and converts it to
+ * TRIPI_EMBED_INPUT_TOKENS so downstream contextual embedders do NOT double-add BOS/EOS. */
+static TriPiEmbedStatus p4_pretokenize_bert_embed_inputs(
+    const TriPiModelRuntime *rt,
+    TriPiEmbedInput *inputs,
+    size_t n_inputs,
+    TriPiEmbedTruncation truncation,
+    int32_t ***io_tok_arrays,
+    size_t *io_n_tok_arrays,
+    char *err_buf,
+    size_t err_cap) {
+    if (!rt || !rt->bert_enc || !inputs || n_inputs == 0u || !io_tok_arrays || !io_n_tok_arrays) {
+        return TRIPI_EMBED_OK;
+    }
+    const TriPiBertVocab  *bvoc = tripi_bert_enc_vocab(rt->bert_enc);
+    const TriPiBertConfig *bcfg = tripi_bert_enc_config(rt->bert_enc);
+    if (!bvoc || !bcfg) {
+        return TRIPI_EMBED_OK;
+    }
+
+    size_t n_text = 0u;
+    size_t total_text_bytes = 0u;
+    for (size_t i = 0u; i < n_inputs; i++) {
+        if (inputs[i].kind != TRIPI_EMBED_INPUT_TEXT) continue;
+        if (!inputs[i].text || inputs[i].text_len == 0u) {
+            if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "input[%zu] is empty text", i);
+            return TRIPI_EMBED_ERR_EMPTY_INPUT;
+        }
+        if (inputs[i].text_len > TRIPI_EMBED_DEFAULT_MAX_INPUT_BYTES) {
+            if (err_buf && err_cap > 0u) {
+                snprintf(err_buf, err_cap, "input[%zu] byte length %zu exceeds limit %u",
+                         i, inputs[i].text_len, (unsigned)TRIPI_EMBED_DEFAULT_MAX_INPUT_BYTES);
+            }
+            return TRIPI_EMBED_ERR_BUDGET_EXCEEDED;
+        }
+        if (inputs[i].text_len > TRIPI_EMBED_DEFAULT_MAX_TOTAL_BYTES - total_text_bytes) {
+            if (err_buf && err_cap > 0u) {
+                snprintf(err_buf, err_cap, "aggregate input bytes exceed limit %u",
+                         (unsigned)TRIPI_EMBED_DEFAULT_MAX_TOTAL_BYTES);
+            }
+            return TRIPI_EMBED_ERR_BUDGET_EXCEEDED;
+        }
+        total_text_bytes += inputs[i].text_len;
+        n_text++;
+    }
+    if (n_text == 0u) {
+        return TRIPI_EMBED_OK;
+    }
+
+    int32_t max_seq = bcfg->max_position_embeddings - bcfg->pos_offset;
+    if (rt->embed_ctx) {
+        const TriPiEmbedModelMeta *em = tripi_embed_provider_meta(rt->embed_ctx);
+        if (em && em->context_length > 0 && em->context_length < max_seq) {
+            max_seq = em->context_length;
+        }
+    }
+    if (max_seq > TRIPI_EMBED_CTX_DEFAULT_MAX_TOKENS) {
+        max_seq = TRIPI_EMBED_CTX_DEFAULT_MAX_TOKENS;
+    }
+    if (max_seq < 2) {
+        if (err_buf && err_cap > 0u) {
+            snprintf(err_buf, err_cap, "BERT max_seq_len=%d too small for special token framing", max_seq);
+        }
+        return TRIPI_EMBED_ERR_INVALID_ARG;
+    }
+
+    size_t cur_nta = *io_n_tok_arrays;
+    if (n_text > SIZE_MAX - cur_nta || (cur_nta + n_text) > SIZE_MAX / sizeof(int32_t *)) {
+        if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "BERT token array count overflow");
+        return TRIPI_EMBED_ERR_OOM;
+    }
+    int32_t **grown = (int32_t **)realloc(*io_tok_arrays, (cur_nta + n_text) * sizeof(int32_t *));
+    if (!grown) {
+        if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "out of memory preparing BERT token arrays");
+        return TRIPI_EMBED_ERR_OOM;
+    }
+    *io_tok_arrays = grown;
+
+    for (size_t i = 0u; i < n_inputs; i++) {
+        if (inputs[i].kind != TRIPI_EMBED_INPUT_TEXT) continue;
+
+        int32_t *raw_ids = NULL;
+        int32_t n_raw = tripi_bert_vocab_encode(bvoc, inputs[i].text, inputs[i].text_len, &raw_ids);
+        if (n_raw < 0) {
+            free(raw_ids);
+            if (err_buf && err_cap > 0u) {
+                snprintf(err_buf, err_cap, "BERT tokenization failed for input[%zu]", i);
+            }
+            return TRIPI_EMBED_ERR_TOKENIZE;
+        }
+        if (truncation == TRIPI_EMBED_TRUNC_REJECT && (int64_t)n_raw + 2LL > (int64_t)max_seq) {
+            free(raw_ids);
+            if (err_buf && err_cap > 0u) {
+                snprintf(err_buf, err_cap, "input[%zu] has %lld tokens (exceeds max_tokens=%d)",
+                         i, (long long)n_raw + 2LL, max_seq);
+            }
+            return TRIPI_EMBED_ERR_TOO_LONG;
+        }
+
+        TriPiBertPreparedSeq bseq;
+        memset(&bseq, 0, sizeof(bseq));
+        char berr[192] = {0};
+        TriPiBertStatus bst = tripi_bert_prepare_tokens(
+            bcfg, raw_ids, n_raw, NULL, 0, max_seq, 0, &bseq, berr, sizeof(berr));
+        free(raw_ids);
+        if (bst != TRIPI_BERT_OK || !bseq.token_ids || bseq.seq_len <= 0) {
+            tripi_bert_prepared_free(&bseq);
+            if (err_buf && err_cap > 0u) {
+                snprintf(err_buf, err_cap, "BERT token framing failed for input[%zu]: %s",
+                         i, berr[0] ? berr : tripi_bert_status_name(bst));
+            }
+            if (bst == TRIPI_BERT_ERR_OOM)          return TRIPI_EMBED_ERR_OOM;
+            if (bst == TRIPI_BERT_ERR_BAD_TOKEN_ID) return TRIPI_EMBED_ERR_INVALID_TOKEN_ID;
+            if (bst == TRIPI_BERT_ERR_SEQ_TOO_LONG) return TRIPI_EMBED_ERR_TOO_LONG;
+            return TRIPI_EMBED_ERR_TOKENIZE;
+        }
+
+        int32_t *framed   = bseq.token_ids;
+        size_t   n_framed = (size_t)bseq.seq_len;
+        bseq.token_ids    = NULL;
+        tripi_bert_prepared_free(&bseq);
+
+        (*io_tok_arrays)[(*io_n_tok_arrays)++] = framed;
+        inputs[i].kind      = TRIPI_EMBED_INPUT_TOKENS;
+        inputs[i].text      = NULL;
+        inputs[i].text_len  = 0u;
+        inputs[i].token_ids = framed;
+        inputs[i].n_tokens  = n_framed;
+    }
+    return TRIPI_EMBED_OK;
+}
+
 TriPiEmbedStatus tripi_server_p4_handle_contextual_embed_openai(
     TriPiModelRuntime *rt,
     const char *tenant_id_opt,
@@ -661,8 +891,8 @@ TriPiEmbedStatus tripi_server_p4_handle_contextual_embed_openai(
     if (!rt || !out_http_status || !out_jb) return TRIPI_EMBED_ERR_INVALID_ARG;
 
     TriPiServerP4RtExt *ext = p4_rt_ext(rt);
-    if (ext && ext->embed_batch_sched) {
-        /* Execute via fair multi-tenant V4 micro-batch embedding scheduler */
+    if ((ext && ext->embed_batch_sched) || (rt->embed_owner && rt->bert_enc)) {
+        /* Execute via fair multi-tenant V4 micro-batch scheduler (or single-owner BERT worker) */
         TriPiJson *j = tripi_json_parse_ex(body, body_len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
         if (!j || j->type != TRIPI_JSON_OBJECT) {
             tripi_json_free(j);
@@ -722,8 +952,17 @@ TriPiEmbedStatus tripi_server_p4_handle_contextual_embed_openai(
         memset(&eresp, 0, sizeof(eresp));
         TriPiEmbedCtxDetail detail = TRIPI_EMBED_CTX_OK;
         char eerr[256] = {0};
-        TriPiEmbedStatus est = tripi_embed_batch_encode_sync(
-            ext->embed_batch_sched, tenant_id_opt, &ereq, 0u, &eresp, &detail, eerr, sizeof(eerr));
+        TriPiEmbedStatus est = p4_pretokenize_bert_embed_inputs(
+            rt, inputs, n_inputs, ereq.truncation, &tarrs, &nta, eerr, sizeof(eerr));
+        if (est == TRIPI_EMBED_OK) {
+            if (ext && ext->embed_batch_sched) {
+                est = tripi_embed_batch_encode_sync(
+                    ext->embed_batch_sched, tenant_id_opt, &ereq, 0u, &eresp, &detail, eerr, sizeof(eerr));
+            } else {
+                est = tripi_embed_owner_encode_sync(
+                    rt->embed_owner, &ereq, 0u, &eresp, &detail, eerr, sizeof(eerr));
+            }
+        }
         p4_free_parsed_embed_inputs(inputs, tarrs, nta);
         tripi_json_free(j);
 
@@ -762,7 +1001,7 @@ TriPiEmbedStatus tripi_server_p4_handle_contextual_embed_ollama(
     if (!rt || !out_http_status || !out_jb) return TRIPI_EMBED_ERR_INVALID_ARG;
 
     TriPiServerP4RtExt *ext = p4_rt_ext(rt);
-    if (ext && ext->embed_batch_sched) {
+    if ((ext && ext->embed_batch_sched) || (rt->embed_owner && rt->bert_enc)) {
         double t0 = tripi_mono_sec();
         TriPiJson *j = tripi_json_parse_ex(body, body_len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
         if (!j || j->type != TRIPI_JSON_OBJECT) {
@@ -812,8 +1051,17 @@ TriPiEmbedStatus tripi_server_p4_handle_contextual_embed_ollama(
         memset(&eresp, 0, sizeof(eresp));
         TriPiEmbedCtxDetail detail = TRIPI_EMBED_CTX_OK;
         char eerr[256] = {0};
-        TriPiEmbedStatus est = tripi_embed_batch_encode_sync(
-            ext->embed_batch_sched, tenant_id_opt, &ereq, 0u, &eresp, &detail, eerr, sizeof(eerr));
+        TriPiEmbedStatus est = p4_pretokenize_bert_embed_inputs(
+            rt, inputs, n_inputs, ereq.truncation, &tarrs, &nta, eerr, sizeof(eerr));
+        if (est == TRIPI_EMBED_OK) {
+            if (ext && ext->embed_batch_sched) {
+                est = tripi_embed_batch_encode_sync(
+                    ext->embed_batch_sched, tenant_id_opt, &ereq, 0u, &eresp, &detail, eerr, sizeof(eerr));
+            } else {
+                est = tripi_embed_owner_encode_sync(
+                    rt->embed_owner, &ereq, 0u, &eresp, &detail, eerr, sizeof(eerr));
+            }
+        }
         p4_free_parsed_embed_inputs(inputs, tarrs, nta);
         tripi_json_free(j);
 
@@ -1095,23 +1343,29 @@ static int p4_migrate_encoder_cb(void *ctx,
     TriPiEmbedResponse eresp;
     memset(&eresp, 0, sizeof(eresp));
     TriPiEmbedStatus est = TRIPI_EMBED_ERR_UNSUPPORTED_MODEL;
+    int32_t **tarrs = NULL;
+    size_t nta = 0u;
 
     if (want_role == TRIPI_MODEL_ROLE_EMBED_STATIC && rt->embed_static) {
         ereq.required_role = TRIPI_EMBED_ROLE_STATIC;
         est = tripi_embed_static_encode(rt->embed_static, &ereq, &eresp, err_buf, err_cap);
     } else if (want_role == TRIPI_MODEL_ROLE_EMBED) {
         ereq.required_role = TRIPI_EMBED_ROLE_CONTEXTUAL;
-        TriPiServerP4RtExt *ext = p4_rt_ext(rt);
-        if (ext && ext->embed_batch_sched) {
-            est = tripi_embed_batch_encode_sync(ext->embed_batch_sched, "migrate", &ereq, 0u,
-                                                &eresp, NULL, err_buf, err_cap);
-        } else if (rt->embed_owner) {
-            est = tripi_embed_owner_encode_sync(rt->embed_owner, &ereq, 0u,
-                                                &eresp, NULL, err_buf, err_cap);
+        est = p4_pretokenize_bert_embed_inputs(rt, inputs, n_texts, ereq.truncation,
+                                               &tarrs, &nta, err_buf, err_cap);
+        if (est == TRIPI_EMBED_OK) {
+            TriPiServerP4RtExt *ext = p4_rt_ext(rt);
+            if (ext && ext->embed_batch_sched) {
+                est = tripi_embed_batch_encode_sync(ext->embed_batch_sched, "migrate", &ereq, 0u,
+                                                    &eresp, NULL, err_buf, err_cap);
+            } else if (rt->embed_owner) {
+                est = tripi_embed_owner_encode_sync(rt->embed_owner, &ereq, 0u,
+                                                    &eresp, NULL, err_buf, err_cap);
+            }
         }
     }
 
-    free(inputs);
+    p4_free_parsed_embed_inputs(inputs, tarrs, nta);
     (void)tripi_server_models_release_lease(mc->p4->models, &mlease);
 
     if (est != TRIPI_EMBED_OK || !eresp.vectors || (uint32_t)eresp.dim != expected_dim ||

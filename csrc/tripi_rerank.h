@@ -374,6 +374,8 @@ typedef struct {
     int32_t                 num_classes;      /* 1 (CLS_SIGMOID) or 2 (CLS_SOFTMAX2: [neg, pos]) */
     int32_t                 max_seq_len;      /* 0 -> encoder max_position_embeddings */
     int32_t                 max_query_tokens; /* 0 -> preserve full query up to content budget */
+    const float            *pooler_weight;    /* optional [hidden_dim * hidden_dim], row-major: tanh(W*h + b) (borrowed) */
+    const float            *pooler_bias_opt;  /* optional [hidden_dim], applied when pooler_weight != NULL (borrowed) */
 } TriPiRerankBertCtx;
 
 /* Drop-in TriPiRerankScorerFn using a genuine bidirectional BERT/RoBERTa/XLM-R encoder

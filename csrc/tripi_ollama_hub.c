@@ -3094,6 +3094,7 @@ TriPiHubError tripi_ollama_hub_blob_begin(TriPiOllamaHub *hub,
     /* Check hub-level blob quota accounting (covers recovered pre-existing blobs + active pull staging). */
     if (check_size && hub->cfg.blob_quota_bytes > 0u) {
         TriPiUploadStoreStats ust;
+        memset(&ust, 0, sizeof(ust));
         tripi_upload_store_get_stats(hub->upload_store, &ust);
         pthread_mutex_lock(&hub->mu);
         bool exists = (hub_find_blob_locked(hub, digest) != NULL);
@@ -5671,6 +5672,7 @@ static TriPiHubError hub_pull_quota_reserve(TriPiOllamaHub *hub, uint64_t add_by
     }
 
     TriPiUploadStoreStats ust;
+    memset(&ust, 0, sizeof(ust));
     tripi_upload_store_get_stats(hub->upload_store, &ust);
     pthread_mutex_lock(&hub->mu);
     uint64_t new_staged = 0u;

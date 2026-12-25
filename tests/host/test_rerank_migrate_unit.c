@@ -1047,6 +1047,213 @@ static void test_v4_native_bert_cross_encoder_hook(void) {
     tripi_bert_vocab_destroy(voc);
 }
 
+static void test_v4_bert_cross_encoder_pooler_dense_tanh(void) {
+    printf("[V4] Testing BERT cross-encoder pooler.dense + tanh() before classification head...\n");
+    const int32_t H = 8, FF = 16, V = 16, MAXP = 32;
+    TriPiBertConfig bcfg;
+    tripi_bert_config_init(&bcfg, TRIPI_BERT_ARCH_BERT);
+    bcfg.n_layers                = 1;
+    bcfg.hidden_dim              = H;
+    bcfg.n_heads                 = 2;
+    bcfg.ffn_dim                 = FF;
+    bcfg.vocab_size              = V;
+    bcfg.max_position_embeddings = MAXP;
+    bcfg.type_vocab_size         = 2;
+    bcfg.cls_id                  = 1;
+    bcfg.sep_id                  = 2;
+    bcfg.pad_id                  = 0;
+    bcfg.unk_id                  = 3;
+
+    const char *vocab_toks[16] = {
+        "[PAD]", "[CLS]", "[SEP]", "[UNK]",
+        "capital", "france", "paris", "berlin",
+        "germany", "river", "seine", "is",
+        "the", "of", "city", "europe"
+    };
+    char err[256] = {0};
+    TriPiBertVocab *voc = tripi_bert_vocab_create(
+        TRIPI_BERT_TOK_WORDPIECE, vocab_toks, NULL, V, 3, true, err, sizeof(err));
+    CHECK(voc != NULL, "pooler BERT vocab create failed: %s", err);
+
+    float tok_w[16 * 8], pos_w[32 * 8], type_w[2 * 8], norm_w[8], norm_b[8];
+    float wq[8 * 8], wk[8 * 8], wv[8 * 8], wo[8 * 8];
+    float w_up[16 * 8], w_dn[8 * 16];
+    for (int i = 0; i < 16 * 8; i++) tok_w[i]  = 0.15f * sinf((float)(i + 1) * 0.37f);
+    for (int i = 0; i < 32 * 8; i++) pos_w[i]  = 0.05f * cosf((float)(i + 1) * 0.19f);
+    for (int i = 0; i < 2 * 8;  i++) type_w[i] = (i < 8) ? 0.02f : -0.02f;
+    for (int i = 0; i < 8; i++)      { norm_w[i] = 1.0f; norm_b[i] = 0.0f; }
+    for (int i = 0; i < 64; i++) {
+        wq[i] = 0.1f * sinf((float)(i + 3) * 0.21f);
+        wk[i] = 0.1f * cosf((float)(i + 5) * 0.23f);
+        wv[i] = 0.1f * sinf((float)(i + 7) * 0.29f);
+        wo[i] = 0.1f * cosf((float)(i + 11) * 0.31f);
+    }
+    for (int i = 0; i < 128; i++) {
+        w_up[i] = 0.08f * sinf((float)(i + 13) * 0.17f);
+        w_dn[i] = 0.08f * cosf((float)(i + 17) * 0.13f);
+    }
+
+    TriPiBertLayerWeights lw;
+    memset(&lw, 0, sizeof(lw));
+    lw.wq          = (TriPiBertMatrix){ wq,   sizeof(wq),   H,  H,  TRIPI_BERT_DTYPE_F32 };
+    lw.wk          = (TriPiBertMatrix){ wk,   sizeof(wk),   H,  H,  TRIPI_BERT_DTYPE_F32 };
+    lw.wv          = (TriPiBertMatrix){ wv,   sizeof(wv),   H,  H,  TRIPI_BERT_DTYPE_F32 };
+    lw.wo          = (TriPiBertMatrix){ wo,   sizeof(wo),   H,  H,  TRIPI_BERT_DTYPE_F32 };
+    lw.attn_norm_w = norm_w; lw.attn_norm_b = norm_b;
+    lw.w_up        = (TriPiBertMatrix){ w_up, sizeof(w_up), FF, H,  TRIPI_BERT_DTYPE_F32 };
+    lw.w_down      = (TriPiBertMatrix){ w_dn, sizeof(w_dn), H,  FF, TRIPI_BERT_DTYPE_F32 };
+    lw.ffn_norm_w  = norm_w; lw.ffn_norm_b = norm_b;
+
+    TriPiBertWeights bw;
+    memset(&bw, 0, sizeof(bw));
+    bw.token_embd  = (TriPiBertMatrix){ tok_w,  sizeof(tok_w),  V,    H, TRIPI_BERT_DTYPE_F32 };
+    bw.pos_embd    = (TriPiBertMatrix){ pos_w,  sizeof(pos_w),  MAXP, H, TRIPI_BERT_DTYPE_F32 };
+    bw.type_embd   = (TriPiBertMatrix){ type_w, sizeof(type_w), 2,    H, TRIPI_BERT_DTYPE_F32 };
+    bw.embd_norm_w = norm_w; bw.embd_norm_b = norm_b;
+    bw.layers      = &lw;
+
+    TriPiBertEncoder *enc = tripi_bert_enc_create(&bcfg, &bw, err, sizeof(err));
+    CHECK(enc != NULL, "pooler BERT encoder create failed: %s", err);
+
+    float pooler_w[8 * 8];
+    float pooler_b[8];
+    for (int i = 0; i < 64; i++) pooler_w[i] = 0.45f * sinf((float)(i + 2) * 0.41f);
+    for (int i = 0; i < 8;  i++) pooler_b[i] = 0.30f * cosf((float)(i + 1) * 0.53f);
+
+    float head1_w[8] = { 0.8f, -0.5f, 0.7f, -0.4f, 0.9f, -0.6f, 0.5f, -0.3f };
+    float head1_b[1] = { -0.15f };
+
+    TriPiRerankDocView docs[2] = {
+        { "paris is the capital of france", 30u },
+        { "berlin is the capital of germany", 32u },
+    };
+    TriPiRerankRequest req;
+    tripi_rerank_request_init(&req);
+    req.model       = "minilm-pooler-test";
+    req.query       = "capital of france";
+    req.query_len   = 17u;
+    req.documents   = docs;
+    req.n_documents = 2u;
+
+    /* 1. 1-class CLS_SIGMOID with pooler_weight + pooler_bias_opt (like ms-marco-MiniLM-L-6-v2) */
+    TriPiRerankBertCtx bctx = {
+        .encoder          = enc,
+        .vocab_opt        = voc,
+        .pooling          = TRIPI_BERT_POOL_CLS,
+        .head_weight      = head1_w,
+        .head_bias_opt    = head1_b,
+        .hidden_dim       = H,
+        .num_classes      = 1,
+        .max_seq_len      = 16,
+        .max_query_tokens = 8,
+        .pooler_weight    = pooler_w,
+        .pooler_bias_opt  = pooler_b,
+    };
+    TriPiRerankConfig rcfg;
+    tripi_rerank_config_init(&rcfg);
+    rcfg.role       = TRIPI_RERANK_ROLE_CROSS_ENCODER;
+    rcfg.score_mode = TRIPI_RERANK_SCORE_CLS_SIGMOID;
+
+    TriPiReranker *rr = tripi_reranker_create("minilm-pooler-test",
+                                              tripi_rerank_bert_score_fn, &bctx,
+                                              &rcfg, err, sizeof(err));
+    CHECK(rr != NULL, "pooler BERT reranker create failed: %s", err);
+
+    TriPiRerankResponse resp;
+    CHECK(tripi_reranker_score(rr, &req, NULL, NULL, &resp, err, sizeof(err)) == TRIPI_RERANK_OK,
+          "pooler BERT reranker score failed: %s", err);
+    CHECK(resp.n_results == 2u, "expected 2 rerank results");
+
+    for (size_t d = 0u; d < 2u; d++) {
+        TriPiBertPreparedSeq ref_seq;
+        CHECK(tripi_bert_tokenize_and_prepare(&bcfg, voc, req.query, req.query_len,
+                                              docs[d].text, docs[d].len, 16, 0, &ref_seq,
+                                              err, sizeof(err)) == TRIPI_BERT_OK,
+              "pooler ref prepare failed for doc %zu", d);
+        float h_cls[8];
+        CHECK(tripi_bert_enc_forward(enc, &ref_seq, TRIPI_BERT_POOL_CLS, false,
+                                     NULL, NULL, h_cls, err, sizeof(err)) == TRIPI_BERT_OK,
+              "pooler ref forward failed for doc %zu", d);
+        tripi_bert_prepared_free(&ref_seq);
+
+        /* Explicit manual head(tanh(Wp * h_cls + bp)) */
+        float pooled_ref[8];
+        for (int i = 0; i < H; i++) {
+            double acc = (double)pooler_b[i];
+            for (int j = 0; j < H; j++) {
+                acc += (double)pooler_w[i * H + j] * (double)h_cls[j];
+            }
+            pooled_ref[i] = tanhf((float)acc);
+        }
+        double logit_pooler = (double)head1_b[0];
+        double logit_raw    = (double)head1_b[0];
+        for (int i = 0; i < H; i++) {
+            logit_pooler += (double)head1_w[i] * (double)pooled_ref[i];
+            logit_raw    += (double)head1_w[i] * (double)h_cls[i];
+        }
+        double ref_prob_pooler = 1.0 / (1.0 + exp(-logit_pooler));
+        double ref_prob_raw    = 1.0 / (1.0 + exp(-logit_raw));
+        CHECK(fabs(ref_prob_pooler - ref_prob_raw) > 1e-3,
+              "test fixture must distinguish pooler vs raw h_cls (%.6f vs %.6f)",
+              ref_prob_pooler, ref_prob_raw);
+
+        bool matched = false;
+        for (size_t r = 0u; r < resp.n_results; r++) {
+            if (resp.results[r].index == d) {
+                CHECK(fabs(resp.results[r].relevance_score - ref_prob_pooler) < 1e-6,
+                      "doc %zu pooler score %.12f != manual head(tanh(Wp*h+bp)) %.12f",
+                      d, resp.results[r].relevance_score, ref_prob_pooler);
+                matched = true;
+            }
+        }
+        CHECK(matched, "doc %zu missing from pooler rerank results", d);
+    }
+    tripi_rerank_response_free(&resp);
+    tripi_reranker_destroy(rr);
+
+    /* 2. Pooler without bias (pooler_bias_opt == NULL) also matches manual head(tanh(Wp * h_cls)) */
+    bctx.pooler_bias_opt = NULL;
+    rr = tripi_reranker_create("minilm-pooler-test", tripi_rerank_bert_score_fn, &bctx,
+                               &rcfg, err, sizeof(err));
+    CHECK(rr != NULL, "bias-free pooler reranker create failed: %s", err);
+    CHECK(tripi_reranker_score(rr, &req, NULL, NULL, &resp, err, sizeof(err)) == TRIPI_RERANK_OK,
+          "bias-free pooler score failed: %s", err);
+    {
+        TriPiBertPreparedSeq ref_seq;
+        CHECK(tripi_bert_tokenize_and_prepare(&bcfg, voc, req.query, req.query_len,
+                                              docs[0].text, docs[0].len, 16, 0, &ref_seq,
+                                              err, sizeof(err)) == TRIPI_BERT_OK,
+              "bias-free ref prepare failed");
+        float h_cls[8];
+        CHECK(tripi_bert_enc_forward(enc, &ref_seq, TRIPI_BERT_POOL_CLS, false,
+                                     NULL, NULL, h_cls, err, sizeof(err)) == TRIPI_BERT_OK,
+              "bias-free ref forward failed");
+        tripi_bert_prepared_free(&ref_seq);
+        double logit = (double)head1_b[0];
+        for (int i = 0; i < H; i++) {
+            double acc = 0.0;
+            for (int j = 0; j < H; j++) acc += (double)pooler_w[i * H + j] * (double)h_cls[j];
+            logit += (double)head1_w[i] * (double)tanhf((float)acc);
+        }
+        double ref_prob = 1.0 / (1.0 + exp(-logit));
+        bool matched = false;
+        for (size_t r = 0u; r < resp.n_results; r++) {
+            if (resp.results[r].index == 0u) {
+                CHECK(fabs(resp.results[r].relevance_score - ref_prob) < 1e-6,
+                      "bias-free pooler score %.12f != manual %.12f",
+                      resp.results[r].relevance_score, ref_prob);
+                matched = true;
+            }
+        }
+        CHECK(matched, "doc 0 missing from bias-free pooler results");
+    }
+    tripi_rerank_response_free(&resp);
+    tripi_reranker_destroy(rr);
+
+    tripi_bert_enc_destroy(enc);
+    tripi_bert_vocab_destroy(voc);
+}
+
 typedef struct {
     int32_t yes_id;
     int32_t no_id;
@@ -1882,6 +2089,7 @@ int main(void) {
 
     test_v4_pair_formatting_and_reference_math();
     test_v4_native_bert_cross_encoder_hook();
+    test_v4_bert_cross_encoder_pooler_dense_tanh();
     test_v4_native_causal_label_logit_hook();
     test_v4_ties_topn_json_bounds_cancel_and_embed_rejection();
 

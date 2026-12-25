@@ -1094,14 +1094,35 @@ int tripi_rerank_bert_score_fn(
         return -1;
     }
 
+    const float *feat = pooled;
+    float *pooler_out = NULL;
+    if (bctx->pooler_weight) {
+        pooler_out = (float *)malloc((size_t)bctx->hidden_dim * sizeof(float));
+        if (!pooler_out) {
+            free(pooled);
+            rr_set_err(err_buf, err_cap, "out of memory allocating BERT pooler buffer");
+            return -1;
+        }
+        for (int32_t i = 0; i < bctx->hidden_dim; i++) {
+            const float *prow = bctx->pooler_weight + (size_t)i * (size_t)bctx->hidden_dim;
+            double acc = bctx->pooler_bias_opt ? (double)bctx->pooler_bias_opt[i] : 0.0;
+            for (int32_t h = 0; h < bctx->hidden_dim; h++) {
+                acc += (double)prow[h] * (double)pooled[h];
+            }
+            pooler_out[i] = tanhf((float)acc);
+        }
+        feat = pooler_out;
+    }
+
     for (int32_t c = 0; c < bctx->num_classes; c++) {
         const float *wrow = bctx->head_weight + (size_t)c * (size_t)bctx->hidden_dim;
         double acc = bctx->head_bias_opt ? (double)bctx->head_bias_opt[c] : 0.0;
         for (int32_t h = 0; h < bctx->hidden_dim; h++) {
-            acc += (double)wrow[h] * (double)pooled[h];
+            acc += (double)wrow[h] * (double)feat[h];
         }
         out_raw->logits[c] = acc;
     }
+    free(pooler_out);
     free(pooled);
 
     out_raw->n_logits          = bctx->num_classes;

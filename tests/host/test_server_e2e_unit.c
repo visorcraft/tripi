@@ -2807,6 +2807,445 @@ static void run_p10b_mkkv_attn_sculpt_e2e_suite(const char *gguf_path) {
 
 #include "test_server_e2e_p4b.h"
 
+/* ============================================================================
+ * Suite L: Gate 3 Production BERT GGUF Embed (tok_opt==NULL) & Rerank Pooler E2E
+ * ============================================================================ */
+
+static void g3_gb_pad32(GgufBuf *b) {
+    uint8_t z = 0u;
+    while ((b->len % 32u) != 0u) (void)gb_bytes(b, &z, 1u);
+}
+
+static int g3_gb_kv_f32(GgufBuf *b, const char *k, float v) {
+    return (gb_str(b, k) == 0 && gb_u32(b, (uint32_t)TRIPI_GGUF_TYPE_FLOAT32) == 0 &&
+            gb_bytes(b, &v, 4u) == 0) ? 0 : -1;
+}
+
+static int g3_gb_ten2d_f32(GgufBuf *ti, GgufBuf *td, uint64_t *nt,
+                           const char *nm, int32_t rows, int32_t cols, const float *data) {
+    if (gb_str(ti, nm) != 0 || gb_u32(ti, 2u) != 0 ||
+        gb_u64(ti, (uint64_t)cols) != 0 || gb_u64(ti, (uint64_t)rows) != 0 ||
+        gb_u32(ti, 0u) != 0 || gb_u64(ti, (uint64_t)td->len) != 0) {
+        return -1;
+    }
+    if (gb_bytes(td, data, (size_t)rows * (size_t)cols * sizeof(float)) != 0) return -1;
+    g3_gb_pad32(td);
+    (*nt)++;
+    return 0;
+}
+
+static int g3_gb_ten1d_f32(GgufBuf *ti, GgufBuf *td, uint64_t *nt,
+                           const char *nm, int32_t n, const float *data) {
+    if (gb_str(ti, nm) != 0 || gb_u32(ti, 1u) != 0 ||
+        gb_u64(ti, (uint64_t)n) != 0 || gb_u32(ti, 0u) != 0 ||
+        gb_u64(ti, (uint64_t)td->len) != 0) {
+        return -1;
+    }
+    if (gb_bytes(td, data, (size_t)n * sizeof(float)) != 0) return -1;
+    g3_gb_pad32(td);
+    (*nt)++;
+    return 0;
+}
+
+typedef struct {
+    float pooler_w[8 * 8];
+    float pooler_b[8];
+    float cls_w[8];
+    float cls_b[1];
+} Gate3BertHeadParams;
+
+static int write_synthetic_bert_gguf(const char *path,
+                                     uint32_t pooling_type,
+                                     bool include_rerank_pooler,
+                                     Gate3BertHeadParams *out_head) {
+    const int32_t V = 16, H = 8, FF = 16, MAXP = 16;
+    const char *vocab[16] = {
+        "[PAD]", "[UNK]", "[CLS]", "[SEP]",
+        "hello", "world", "goodbye", "tri",
+        "##pi", "capital", "of", "france",
+        "paris", "berlin", "germany", "is"
+    };
+
+    float tok_w[16 * 8], pos_w[16 * 8], typ_w[2 * 8], nw[8], nb[8];
+    float wq[8 * 8], wk[8 * 8], wv[8 * 8], wo[8 * 8];
+    float bq[8], bk[8], bv[8], bo[8];
+    float w_up[16 * 8], b_up[16], w_dn[8 * 16], b_dn[8];
+    for (int i = 0; i < 16 * 8; i++) tok_w[i] = 0.22f * sinf((float)(i + 1) * 0.43f);
+    for (int i = 0; i < 16 * 8; i++) pos_w[i] = 0.06f * cosf((float)(i + 2) * 0.29f);
+    for (int i = 0; i < 2 * 8;  i++) typ_w[i] = (i < 8) ? 0.03f : -0.03f;
+    for (int i = 0; i < 8; i++) {
+        nw[i] = 1.0f; nb[i] = 0.0f;
+        bq[i] = 0.01f * (float)i; bk[i] = -0.01f * (float)i;
+        bv[i] = 0.02f * (float)(i - 3); bo[i] = 0.0f;
+        b_dn[i] = 0.0f;
+    }
+    for (int i = 0; i < 64; i++) {
+        wq[i] = 0.42f * sinf((float)(i + 3) * 0.19f);
+        wk[i] = 0.42f * cosf((float)(i + 5) * 0.23f);
+        wv[i] = 0.42f * sinf((float)(i + 7) * 0.31f);
+        wo[i] = 0.42f * cosf((float)(i + 11) * 0.37f);
+    }
+    for (int i = 0; i < 128; i++) {
+        w_up[i] = 0.11f * sinf((float)(i + 13) * 0.17f);
+        w_dn[i] = 0.11f * cosf((float)(i + 17) * 0.13f);
+    }
+    for (int i = 0; i < 16; i++) b_up[i] = 0.01f * sinf((float)i);
+
+    GgufBuf kv = {0}, ti = {0}, td = {0}, out = {0};
+    uint64_t nkv = 0u, nt = 0u;
+    int rc = 0;
+    rc |= gb_kv_str(&kv, "general.architecture", "bert"); nkv++;
+    rc |= gb_kv_u32(&kv, "bert.block_count", 1u); nkv++;
+    rc |= gb_kv_u32(&kv, "bert.embedding_length", (uint32_t)H); nkv++;
+    rc |= gb_kv_u32(&kv, "bert.attention.head_count", 2u); nkv++;
+    rc |= gb_kv_u32(&kv, "bert.feed_forward_length", (uint32_t)FF); nkv++;
+    rc |= gb_kv_u32(&kv, "bert.context_length", (uint32_t)MAXP); nkv++;
+    rc |= g3_gb_kv_f32(&kv, "bert.attention.layer_norm_epsilon", 1e-12f); nkv++;
+    rc |= gb_kv_u32(&kv, "bert.pooling_type", pooling_type); nkv++;
+    rc |= gb_kv_u32(&kv, "tokenizer.ggml.padding_token_id", 0u); nkv++;
+    rc |= gb_kv_u32(&kv, "tokenizer.ggml.unknown_token_id", 1u); nkv++;
+    rc |= gb_kv_u32(&kv, "tokenizer.ggml.cls_token_id", 2u); nkv++;
+    rc |= gb_kv_u32(&kv, "tokenizer.ggml.sep_token_id", 3u); nkv++;
+    rc |= gb_kv_str_arr(&kv, "tokenizer.ggml.tokens", vocab, (size_t)V); nkv++;
+
+    rc |= g3_gb_ten2d_f32(&ti, &td, &nt, "token_embd.weight", V, H, tok_w);
+    rc |= g3_gb_ten2d_f32(&ti, &td, &nt, "position_embd.weight", MAXP, H, pos_w);
+    rc |= g3_gb_ten2d_f32(&ti, &td, &nt, "token_types.weight", 2, H, typ_w);
+    rc |= g3_gb_ten1d_f32(&ti, &td, &nt, "token_embd_norm.weight", H, nw);
+    rc |= g3_gb_ten1d_f32(&ti, &td, &nt, "token_embd_norm.bias", H, nb);
+    rc |= g3_gb_ten2d_f32(&ti, &td, &nt, "blk.0.attn_q.weight", H, H, wq);
+    rc |= g3_gb_ten1d_f32(&ti, &td, &nt, "blk.0.attn_q.bias", H, bq);
+    rc |= g3_gb_ten2d_f32(&ti, &td, &nt, "blk.0.attn_k.weight", H, H, wk);
+    rc |= g3_gb_ten1d_f32(&ti, &td, &nt, "blk.0.attn_k.bias", H, bk);
+    rc |= g3_gb_ten2d_f32(&ti, &td, &nt, "blk.0.attn_v.weight", H, H, wv);
+    rc |= g3_gb_ten1d_f32(&ti, &td, &nt, "blk.0.attn_v.bias", H, bv);
+    rc |= g3_gb_ten2d_f32(&ti, &td, &nt, "blk.0.attn_output.weight", H, H, wo);
+    rc |= g3_gb_ten1d_f32(&ti, &td, &nt, "blk.0.attn_output.bias", H, bo);
+    rc |= g3_gb_ten1d_f32(&ti, &td, &nt, "blk.0.attn_output_norm.weight", H, nw);
+    rc |= g3_gb_ten1d_f32(&ti, &td, &nt, "blk.0.attn_output_norm.bias", H, nb);
+    rc |= g3_gb_ten2d_f32(&ti, &td, &nt, "blk.0.ffn_up.weight", FF, H, w_up);
+    rc |= g3_gb_ten1d_f32(&ti, &td, &nt, "blk.0.ffn_up.bias", FF, b_up);
+    rc |= g3_gb_ten2d_f32(&ti, &td, &nt, "blk.0.ffn_down.weight", H, FF, w_dn);
+    rc |= g3_gb_ten1d_f32(&ti, &td, &nt, "blk.0.ffn_down.bias", H, b_dn);
+    rc |= g3_gb_ten1d_f32(&ti, &td, &nt, "blk.0.layer_output_norm.weight", H, nw);
+    rc |= g3_gb_ten1d_f32(&ti, &td, &nt, "blk.0.layer_output_norm.bias", H, nb);
+
+    if (include_rerank_pooler) {
+        Gate3BertHeadParams hp;
+        for (int i = 0; i < 64; i++) hp.pooler_w[i] = 0.55f * sinf((float)(i + 1) * 0.37f);
+        for (int i = 0; i < 8;  i++) hp.pooler_b[i] = 0.25f * cosf((float)(i + 2) * 0.49f);
+        for (int i = 0; i < 8;  i++) hp.cls_w[i]    = 0.75f * sinf((float)(i + 3) * 0.61f);
+        hp.cls_b[0] = -0.20f;
+        rc |= g3_gb_ten2d_f32(&ti, &td, &nt, "pooler.dense.weight", H, H, hp.pooler_w);
+        rc |= g3_gb_ten1d_f32(&ti, &td, &nt, "pooler.dense.bias", H, hp.pooler_b);
+        rc |= g3_gb_ten2d_f32(&ti, &td, &nt, "cls.weight", 1, H, hp.cls_w);
+        rc |= g3_gb_ten1d_f32(&ti, &td, &nt, "cls.bias", 1, hp.cls_b);
+        if (out_head) *out_head = hp;
+    }
+
+    rc |= gb_bytes(&out, "GGUF", 4u);
+    rc |= gb_u32(&out, 3u);
+    rc |= gb_u64(&out, nt);
+    rc |= gb_u64(&out, nkv);
+    rc |= gb_bytes(&out, kv.buf, kv.len);
+    rc |= gb_bytes(&out, ti.buf, ti.len);
+    g3_gb_pad32(&out);
+    rc |= gb_bytes(&out, td.buf, td.len);
+
+    bool ok = false;
+    if (rc == 0) {
+        FILE *fp = fopen(path, "wb");
+        if (fp) {
+            ok = (fwrite(out.buf, 1u, out.len, fp) == out.len);
+            fclose(fp);
+        }
+    }
+    free(kv.buf); free(ti.buf); free(td.buf); free(out.buf);
+    return ok ? 0 : -1;
+}
+
+typedef struct {
+    E2eFactoryCtx base;
+    _Atomic int   bert_embed_tok_null_verified;
+} Gate3FactoryCtx;
+
+static int g3_load_backend(const TriPiCatalogModelSpec *spec,
+                           void *dev_handle,
+                           TriPiModelRuntime *rt,
+                           uint64_t *out_actual_bytes,
+                           char *err_buf, size_t err_cap,
+                           void *user) {
+    Gate3FactoryCtx *gfc = (Gate3FactoryCtx *)user;
+    if (spec->role == TRIPI_MODEL_ROLE_EMBED) {
+        int rc = tripi_server_p4_factory_load_embed(spec, NULL, rt, out_actual_bytes, err_buf, err_cap);
+        if (rc == 0 && rt->tok == NULL && rt->bert_enc != NULL &&
+            tripi_bert_enc_vocab(rt->bert_enc) != NULL) {
+            atomic_fetch_add(&gfc->bert_embed_tok_null_verified, 1);
+        }
+        return rc;
+    }
+    if (spec->role == TRIPI_MODEL_ROLE_RERANK) {
+        return tripi_server_p4_factory_load_rerank(spec, rt, out_actual_bytes, err_buf, err_cap);
+    }
+    return e2e_load_backend(spec, dev_handle, rt, out_actual_bytes, err_buf, err_cap, &gfc->base);
+}
+
+static void g3_destroy_aux(const TriPiCatalogModelSpec *spec, TriPiModelRuntime *rt, void *user) {
+    (void)spec; (void)user;
+    tripi_server_p4_factory_destroy_embed_rerank(rt);
+}
+
+static void g3_destroy_engine(const TriPiCatalogModelSpec *spec, TriPiModelRuntime *rt, void *user) {
+    Gate3FactoryCtx *gfc = (Gate3FactoryCtx *)user;
+    if (spec && (spec->role == TRIPI_MODEL_ROLE_EMBED || spec->role == TRIPI_MODEL_ROLE_RERANK)) return;
+    e2e_destroy_engine(spec, rt, &gfc->base);
+}
+
+static bool g3_extract_vec_and_check_l2(const TriPiJson *jarr, float out_vec[8]) {
+    if (!jarr || jarr->type != TRIPI_JSON_ARRAY || jarr->v.arr.len != 8u) return false;
+    double ss = 0.0;
+    for (size_t i = 0u; i < 8u; i++) {
+        const TriPiJson *el = jarr->v.arr.items[i];
+        if (!el || el->type != TRIPI_JSON_NUMBER || !isfinite(el->v.num)) return false;
+        out_vec[i] = (float)el->v.num;
+        ss += el->v.num * el->v.num;
+    }
+    return isfinite(ss) && fabs(sqrt(ss) - 1.0) < 1e-4;
+}
+
+static void run_p4_gate3_bert_gguf_e2e_suite(const char *workdir, const char *qwen_gguf_path) {
+    printf("  [Suite L] Gate 3 real BERT GGUF text embeddings (tok_opt==NULL) & pooler.dense+tanh rerank E2E...\n");
+    char bert_emb_path[512], bert_rr_path[512], cat_path[512];
+    snprintf(bert_emb_path, sizeof(bert_emb_path), "%s/gate3_bert_embed.gguf",  workdir);
+    snprintf(bert_rr_path,  sizeof(bert_rr_path),  "%s/gate3_bert_rerank.gguf", workdir);
+    snprintf(cat_path,      sizeof(cat_path),      "%s/gate3_models.json",      workdir);
+
+    Gate3BertHeadParams hp;
+    memset(&hp, 0, sizeof(hp));
+    REQUIRE(write_synthetic_bert_gguf(bert_emb_path, 2u, false, NULL) == 0,
+            "Suite L write BERT CLS embed GGUF");
+    REQUIRE(write_synthetic_bert_gguf(bert_rr_path, 4u, true, &hp) == 0,
+            "Suite L write BERT RANK pooler rerank GGUF");
+
+    FILE *cfp = fopen(cat_path, "wb");
+    REQUIRE(cfp != NULL, "Suite L open catalog");
+    fprintf(cfp,
+        "{\n"
+        "  \"ram_budget_bytes\": 1073741824,\n"
+        "  \"models\": [\n"
+        "    {\"id\":\"g3-chat\",\"model_path\":\"%s\",\"role\":\"chat\",\"resident_bytes\":33554432,\"preload\":true,\"device_policy\":\"cpu\"},\n"
+        "    {\"id\":\"g3-bge-small\",\"model_path\":\"%s\",\"role\":\"embed\",\"resident_bytes\":16777216,\"preload\":true,\"device_policy\":\"cpu\"},\n"
+        "    {\"id\":\"g3-minilm-rr\",\"model_path\":\"%s\",\"role\":\"rerank\",\"resident_bytes\":16777216,\"preload\":true,\"device_policy\":\"cpu\"}\n"
+        "  ]\n"
+        "}\n",
+        qwen_gguf_path, bert_emb_path, bert_rr_path);
+    fclose(cfp);
+
+    Gate3FactoryCtx gfc;
+    memset(&gfc, 0, sizeof(gfc));
+    snprintf(gfc.base.gguf_path, sizeof(gfc.base.gguf_path), "%s", qwen_gguf_path);
+    TriPiServerBackendFactory bf = {
+        .load_backend   = g3_load_backend,
+        .destroy_aux    = g3_destroy_aux,
+        .destroy_engine = g3_destroy_engine,
+        .user           = &gfc,
+    };
+
+    TriPiServerAppConfig cfg;
+    tripi_server_app_config_default(&cfg);
+    cfg.models_catalog_path = cat_path;
+    cfg.backend_factory     = &bf;
+
+    TriPiServerApp *app = NULL;
+    uint16_t port = 0u;
+    char err[256] = {0};
+    REQUIRE(tripi_server_app_init(&app, &cfg, err, sizeof(err)) == 0, "Suite L init: %s", err);
+    REQUIRE(tripi_server_app_start_loopback(app, &port, err, sizeof(err)) == 0, "Suite L bind: %s", err);
+    CHECK(atomic_load(&gfc.bert_embed_tok_null_verified) == 1,
+          "Suite L verified production BERT embedder loaded with tok_opt==NULL and GGUF BertVocab");
+
+    /* Compute independent reference embeddings directly from bert_emb_path */
+    TriPiBertEncoder *ref_emb_enc = tripi_bert_enc_open_gguf(bert_emb_path, err, sizeof(err));
+    REQUIRE(ref_emb_enc != NULL && tripi_bert_enc_vocab(ref_emb_enc) != NULL,
+            "Suite L open ref BERT embedder: %s", err);
+    float ref_v0[8], ref_v1[8];
+    {
+        TriPiBertPreparedSeq s0, s1;
+        REQUIRE(tripi_bert_tokenize_and_prepare(tripi_bert_enc_config(ref_emb_enc),
+                                                tripi_bert_enc_vocab(ref_emb_enc),
+                                                "hello world", 11u, NULL, 0u, 16, 0, &s0,
+                                                err, sizeof(err)) == TRIPI_BERT_OK,
+                "Suite L ref prepare hello world");
+        REQUIRE(tripi_bert_enc_forward(ref_emb_enc, &s0, TRIPI_BERT_POOL_CLS, true,
+                                       NULL, NULL, ref_v0, err, sizeof(err)) == TRIPI_BERT_OK,
+                "Suite L ref forward hello world");
+        tripi_bert_prepared_free(&s0);
+
+        REQUIRE(tripi_bert_tokenize_and_prepare(tripi_bert_enc_config(ref_emb_enc),
+                                                tripi_bert_enc_vocab(ref_emb_enc),
+                                                "goodbye world", 13u, NULL, 0u, 16, 0, &s1,
+                                                err, sizeof(err)) == TRIPI_BERT_OK,
+                "Suite L ref prepare goodbye world");
+        REQUIRE(tripi_bert_enc_forward(ref_emb_enc, &s1, TRIPI_BERT_POOL_CLS, true,
+                                       NULL, NULL, ref_v1, err, sizeof(err)) == TRIPI_BERT_OK,
+                "Suite L ref forward goodbye world");
+        tripi_bert_prepared_free(&s1);
+    }
+    tripi_bert_enc_destroy(ref_emb_enc);
+
+    HttpResp r;
+    float oai_v0[8] = {0}, oai_v1[8] = {0};
+
+    /* L1. POST /v1/embeddings with TEXT array against real BERT encoder (tok_opt == NULL) */
+    CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/embeddings", NULL,
+                           "{\"model\":\"g3-bge-small\",\"input\":[\"hello world\",\"goodbye world\"]}",
+                           &r) == 0 && r.status == 200,
+          "L1 POST /v1/embeddings BERT text array -> 200 (got %d body=%s)",
+          r.status, r.body ? r.body : "");
+    if (r.status == 200 && r.body) {
+        TriPiJson *jr = tripi_json_parse_ex(r.body, r.body_len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
+        const TriPiJson *jdata = jr ? tripi_json_get(jr, "data") : NULL;
+        CHECK(jdata && jdata->type == TRIPI_JSON_ARRAY && jdata->v.arr.len == 2u,
+              "L1 /v1/embeddings returned 2 embedding entries");
+        if (jdata && jdata->type == TRIPI_JSON_ARRAY && jdata->v.arr.len == 2u) {
+            CHECK(g3_extract_vec_and_check_l2(tripi_json_get(jdata->v.arr.items[0], "embedding"), oai_v0),
+                  "L1 /v1/embeddings[0] finite L2-normalized 8-dim vector");
+            CHECK(g3_extract_vec_and_check_l2(tripi_json_get(jdata->v.arr.items[1], "embedding"), oai_v1),
+                  "L1 /v1/embeddings[1] finite L2-normalized 8-dim vector");
+            double max_d0 = 0.0, max_d1 = 0.0, diff_01 = 0.0;
+            for (int i = 0; i < 8; i++) {
+                double d0 = fabs((double)oai_v0[i] - (double)ref_v0[i]);
+                double d1 = fabs((double)oai_v1[i] - (double)ref_v1[i]);
+                double dv = fabs((double)oai_v0[i] - (double)oai_v1[i]);
+                if (d0 > max_d0) max_d0 = d0;
+                if (d1 > max_d1) max_d1 = d1;
+                if (dv > diff_01) diff_01 = dv;
+            }
+            CHECK(max_d0 < 1e-5 && max_d1 < 1e-5,
+                  "L1 /v1/embeddings matches direct BERT CLS forward (err0=%.3e err1=%.3e)", max_d0, max_d1);
+            CHECK(diff_01 > 1e-3, "L1 hello world vs goodbye world produce distinct embeddings (diff=%.3e)", diff_01);
+        }
+        tripi_json_free(jr);
+    }
+    http_resp_free(&r);
+
+    /* L2. POST /api/embed with TEXT array against real BERT encoder (tok_opt == NULL) */
+    CHECK(e2e_http_request(port, false, NULL, "POST", "/api/embed", NULL,
+                           "{\"model\":\"g3-bge-small\",\"input\":[\"hello world\",\"goodbye world\"]}",
+                           &r) == 0 && r.status == 200,
+          "L2 POST /api/embed BERT text array -> 200 (got %d body=%s)",
+          r.status, r.body ? r.body : "");
+    if (r.status == 200 && r.body) {
+        TriPiJson *jr = tripi_json_parse_ex(r.body, r.body_len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
+        const TriPiJson *jembs = jr ? tripi_json_get(jr, "embeddings") : NULL;
+        CHECK(jembs && jembs->type == TRIPI_JSON_ARRAY && jembs->v.arr.len == 2u,
+              "L2 /api/embed returned 2 embeddings");
+        if (jembs && jembs->type == TRIPI_JSON_ARRAY && jembs->v.arr.len == 2u) {
+            float ol_v0[8] = {0}, ol_v1[8] = {0};
+            CHECK(g3_extract_vec_and_check_l2(jembs->v.arr.items[0], ol_v0),
+                  "L2 /api/embed[0] finite L2-normalized 8-dim vector");
+            CHECK(g3_extract_vec_and_check_l2(jembs->v.arr.items[1], ol_v1),
+                  "L2 /api/embed[1] finite L2-normalized 8-dim vector");
+            double max_d = 0.0;
+            for (int i = 0; i < 8; i++) {
+                double d0 = fabs((double)ol_v0[i] - (double)oai_v0[i]);
+                double d1 = fabs((double)ol_v1[i] - (double)oai_v1[i]);
+                if (d0 > max_d) max_d = d0;
+                if (d1 > max_d) max_d = d1;
+            }
+            CHECK(max_d < 1e-5, "L2 /api/embed vectors match /v1/embeddings (max_diff=%.3e)", max_d);
+        }
+        tripi_json_free(jr);
+    }
+    http_resp_free(&r);
+
+    /* L3. POST /api/embeddings (legacy single prompt) + empty/truncate error checks */
+    CHECK(e2e_http_request(port, false, NULL, "POST", "/api/embeddings", NULL,
+                           "{\"model\":\"g3-bge-small\",\"prompt\":\"hello world\"}",
+                           &r) == 0 && r.status == 200,
+          "L3 POST /api/embeddings BERT single text -> 200 (got %d body=%s)",
+          r.status, r.body ? r.body : "");
+    http_resp_free(&r);
+
+    CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/embeddings", NULL,
+                           "{\"model\":\"g3-bge-small\",\"input\":[\"\"]}",
+                           &r) == 0 && r.status == 400,
+          "L3 empty text rejected cleanly 400 (got %d)", r.status);
+    http_resp_free(&r);
+
+    CHECK(e2e_http_request(port, false, NULL, "POST", "/api/embed", NULL,
+                           "{\"model\":\"g3-bge-small\","
+                           "\"input\":\"hello world goodbye hello world goodbye hello world goodbye "
+                           "hello world goodbye hello world goodbye\",\"truncate\":false}",
+                           &r) == 0 && r.status == 400,
+          "L3 truncate=false oversized BERT text rejected cleanly 400 (got %d)", r.status);
+    http_resp_free(&r);
+
+    /* L4. POST /v1/rerank via real production tripi_server_p4_factory_load_rerank with pooler.dense + tanh() */
+    TriPiBertEncoder *ref_rr_enc = tripi_bert_enc_open_gguf(bert_rr_path, err, sizeof(err));
+    REQUIRE(ref_rr_enc != NULL && tripi_bert_enc_vocab(ref_rr_enc) != NULL,
+            "Suite L open ref BERT reranker: %s", err);
+    const char *rr_q = "capital of france";
+    const char *rr_docs[2] = { "paris is capital of france", "berlin is capital of germany" };
+    double ref_rr_scores[2] = { 0.0, 0.0 };
+    for (int d = 0; d < 2; d++) {
+        TriPiBertPreparedSeq pseq;
+        REQUIRE(tripi_bert_tokenize_and_prepare(tripi_bert_enc_config(ref_rr_enc),
+                                                tripi_bert_enc_vocab(ref_rr_enc),
+                                                rr_q, strlen(rr_q), rr_docs[d], strlen(rr_docs[d]),
+                                                16, 0, &pseq, err, sizeof(err)) == TRIPI_BERT_OK,
+                "Suite L ref rerank prepare doc %d", d);
+        float h_cls[8];
+        REQUIRE(tripi_bert_enc_forward(ref_rr_enc, &pseq, TRIPI_BERT_POOL_CLS, false,
+                                       NULL, NULL, h_cls, err, sizeof(err)) == TRIPI_BERT_OK,
+                "Suite L ref rerank forward doc %d", d);
+        tripi_bert_prepared_free(&pseq);
+
+        double logit = (double)hp.cls_b[0];
+        for (int i = 0; i < 8; i++) {
+            double acc = (double)hp.pooler_b[i];
+            for (int j = 0; j < 8; j++) acc += (double)hp.pooler_w[i * 8 + j] * (double)h_cls[j];
+            logit += (double)hp.cls_w[i] * (double)tanhf((float)acc);
+        }
+        ref_rr_scores[d] = 1.0 / (1.0 + exp(-logit));
+    }
+    tripi_bert_enc_destroy(ref_rr_enc);
+
+    CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/rerank", NULL,
+                           "{\"model\":\"g3-minilm-rr\",\"query\":\"capital of france\","
+                           "\"documents\":[\"paris is capital of france\",\"berlin is capital of germany\"]}",
+                           &r) == 0 && r.status == 200,
+          "L4 POST /v1/rerank production pooler.dense GGUF -> 200 (got %d body=%s)",
+          r.status, r.body ? r.body : "");
+    if (r.status == 200 && r.body) {
+        TriPiJson *jr = tripi_json_parse_ex(r.body, r.body_len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
+        const TriPiJson *jres = jr ? tripi_json_get(jr, "results") : NULL;
+        CHECK(jres && jres->type == TRIPI_JSON_ARRAY && jres->v.arr.len == 2u,
+              "L4 /v1/rerank returned 2 scored results");
+        if (jres && jres->type == TRIPI_JSON_ARRAY && jres->v.arr.len == 2u) {
+            for (size_t k = 0u; k < 2u; k++) {
+                const TriPiJson *it = jres->v.arr.items[k];
+                int64_t idx = -1;
+                const TriPiJson *jsc = tripi_json_get(it, "relevance_score");
+                CHECK(tripi_json_as_i64_exact(tripi_json_get(it, "index"), &idx) &&
+                      (idx == 0 || idx == 1) && jsc && jsc->type == TRIPI_JSON_NUMBER &&
+                      isfinite(jsc->v.num),
+                      "L4 result[%zu] valid index & finite score", k);
+                if ((idx == 0 || idx == 1) && jsc && jsc->type == TRIPI_JSON_NUMBER) {
+                    CHECK(fabs(jsc->v.num - ref_rr_scores[idx]) < 1e-6,
+                          "L4 /v1/rerank doc %lld score %.12f != manual pooler.dense+tanh %.12f",
+                          (long long)idx, jsc->v.num, ref_rr_scores[idx]);
+                }
+            }
+        }
+        tripi_json_free(jr);
+    }
+    http_resp_free(&r);
+
+    CHECK(tripi_server_app_shutdown(app) == 0, "Suite L graceful shutdown");
+    printf("  [PASS] Suite L Gate 3 real BERT GGUF text embeddings (tok_opt==NULL) & pooler.dense+tanh rerank\n");
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
 
@@ -2844,6 +3283,7 @@ int main(int argc, char **argv) {
     run_p4b_media_pdf_suite(workdir, gguf_path);
     run_p4b_ollama_hub_suite(workdir, gguf_path);
     run_p4b_scoped_recall_episodic_mcp_suite(workdir, gguf_path);
+    run_p4_gate3_bert_gguf_e2e_suite(workdir, gguf_path);
 
     if (owned_dir[0]) rm_rf(owned_dir);
 
